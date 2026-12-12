@@ -9,6 +9,7 @@
 pub mod config;
 pub mod dsl;
 pub mod graph;
+pub mod lang;
 
 pub use config::{
     GenericConfig, KvFormat, LmHeadFormat, LoopConfig, ModelArch, ModelConfig, Qwen4Config,

@@ -338,13 +338,9 @@ impl TileSchedule {
         estimated.max(self.occupancy.max_dynamic_smem)
     }
 
-    /// Validates all schedule and kernel invariants against real hardware laws for `arch`.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Checks all per-architecture hardware invariants in one cohesive match."
-    )]
-    pub fn validate(&self, body: &KernelBody, arch: TargetArch) -> anyhow::Result<()> {
-        validate_body(body, arch)?;
+    /// Validates architecture-independent structural schedule and body invariants.
+    pub fn validate_structural(&self, body: &KernelBody) -> anyhow::Result<()> {
+        validate_body_structural(body)?;
 
         ensure!(
             self.block_threads > 0 && self.block_threads <= 1024,
@@ -371,13 +367,6 @@ impl TileSchedule {
             "vec_bytes ({}) must be a power of two in 1..=64",
             self.vec_bytes
         );
-        if !arch.is_cpu() {
-            ensure!(
-                self.vec_bytes <= 16,
-                "vec_bytes ({}) exceeds 16-byte vector load width on {arch}",
-                self.vec_bytes
-            );
-        }
         ensure!(self.stages >= 1, "stages must be >= 1");
         ensure!(
             self.preload_stages <= self.stages,
@@ -394,6 +383,27 @@ impl TileSchedule {
             "occupancy.max_spills ({}) must be 0 (register spills are forbidden on Siphon hot kernels)",
             self.occupancy.max_spills
         );
+        Ok(())
+    }
+
+    /// Validates all schedule and kernel invariants against real hardware laws for `arch`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Checks all per-architecture hardware invariants in one cohesive match."
+    )]
+    pub fn validate(&self, body: &KernelBody, arch: TargetArch) -> anyhow::Result<()> {
+        self.validate_structural(body)?;
+        if let KernelBody::Custom(custom) = body {
+            custom.validate_for_arch(arch)?;
+        }
+
+        if !arch.is_cpu() {
+            ensure!(
+                self.vec_bytes <= 16,
+                "vec_bytes ({}) exceeds 16-byte vector load width on {arch}",
+                self.vec_bytes
+            );
+        }
 
         match arch {
             TargetArch::CudaSm89 => {
@@ -648,7 +658,7 @@ impl TileSchedule {
     }
 }
 
-fn validate_body(body: &KernelBody, arch: TargetArch) -> anyhow::Result<()> {
+fn validate_body_structural(body: &KernelBody) -> anyhow::Result<()> {
     match body {
         KernelBody::QuantGemv {
             m,
@@ -722,7 +732,7 @@ fn validate_body(body: &KernelBody, arch: TargetArch) -> anyhow::Result<()> {
             );
         }
         KernelBody::Custom(custom) => {
-            custom.validate_for_arch(arch)?;
+            custom.validate_structural()?;
         }
     }
     Ok(())

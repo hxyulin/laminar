@@ -407,6 +407,30 @@ class TestJitOverrides(unittest.TestCase):
             self.assertTrue(res["pdl_audit"]["ok"])
             m_eval.assert_called_once()
 
+            # Also verify `.lam` file input + `--kernel` selector works seamlessly.
+            lam_file = Path(tmp) / "custom.lam"
+            lam_file.write_text(
+                'kernel custom_k { op moe_combine(hidden = 64, top_k = 4, weight = nvfp4); '
+                'schedule { threads: 128, tile: (16, 1, 64) } }\n'
+            )
+            with (
+                mock.patch("laminar_opt.jit.run_shell", return_value=emit_cp) as m_run2,
+                mock.patch("laminar_opt.jit.gate_compile_ptxas", return_value=fake_comp),
+                mock.patch("laminar_opt.jit.audit_pdl_source", return_value=fake_pdl),
+            ):
+                res_lam = dsl_eval(
+                    preset=str(lam_file),
+                    kernel_name="custom_k",
+                    arch="cuda-sm120a",
+                    mode="nvrtc",
+                    out_dir=jit_dir,
+                    laminar_bin="laminar",
+                )
+            self.assertTrue(res_lam["ok"])
+            cmd_used = m_run2.call_args.args[0]
+            self.assertIn(str(lam_file), cmd_used)
+            self.assertIn("--kernel custom_k", cmd_used)
+
 
 class TestDslBench(unittest.TestCase):
     def test_schedules_and_codegen_emitters(self) -> None:

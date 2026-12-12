@@ -621,6 +621,7 @@ def audit_pdl_source(
 def dsl_eval(
     *,
     preset: str,
+    kernel_name: str | None = None,
     arch: str = "cuda-sm120a",
     mode: str = "nvrtc",
     fn_name: str | None = None,
@@ -647,18 +648,33 @@ def dsl_eval(
     remote_dir: str | None = None,
     lock: str | None = "/tmp/gpu.lock",
 ) -> dict[str, Any]:
-    """Emit a Laminar DSL kernel, audit with nvcc + pdl_audit.py, deploy to Siphon JIT cache, and eval live."""
+    """Emit a Laminar DSL kernel (stdlib name or `.lam` file), audit with nvcc + pdl_audit.py, deploy to Siphon JIT cache, and eval live."""
     dsl_arch, nvcc_arch = normalize_dsl_arch(arch)
     resolved_laminar = laminar_bin if (laminar_bin or ssh) else find_laminar_bin(None)
     if not resolved_laminar:
         resolved_laminar = "laminar"
 
-    # 1. Emit `.cu` + metadata via `laminar emit <preset> --arch <dsl_arch> --adapt --json`.
+    # 1. Emit `.cu` + metadata via `laminar emit <name-or-file.lam> --arch <dsl_arch> --adapt --json`.
+    remote_tmp_lam: str | None = None
+    emit_spec = preset
+    local_lam = Path(preset)
+    if ssh and local_lam.is_file() and local_lam.suffix.lower() == ".lam":
+        lam_bytes = local_lam.read_bytes()
+        lam_tag = sha256_bytes(lam_bytes)[:12]
+        remote_tmp_lam = f"/tmp/laminar_eval_{local_lam.stem}_{lam_tag}.lam"
+        _write_remote_file(remote_tmp_lam, lam_bytes, ssh=ssh, remote_dir=remote_dir)
+        emit_spec = remote_tmp_lam
+
+    kernel_flag = f" --kernel {shlex.quote(kernel_name)}" if kernel_name else ""
     emit_cmd = (
-        f"{shlex.quote(resolved_laminar)} emit {shlex.quote(preset)} "
-        f"--arch {shlex.quote(dsl_arch)} --adapt --json"
+        f"{shlex.quote(resolved_laminar)} emit {shlex.quote(emit_spec)}"
+        f"{kernel_flag} --arch {shlex.quote(dsl_arch)} --adapt --json"
     )
-    emit_proc = run_shell(emit_cmd, ssh=ssh, remote_dir=remote_dir, use_pixi=False, timeout=120)
+    try:
+        emit_proc = run_shell(emit_cmd, ssh=ssh, remote_dir=remote_dir, use_pixi=False, timeout=120)
+    finally:
+        if remote_tmp_lam:
+            run_shell(f"rm -f {shlex.quote(remote_tmp_lam)}", ssh=ssh, remote_dir=remote_dir, timeout=30)
     if emit_proc.returncode != 0:
         return {
             "ok": False,

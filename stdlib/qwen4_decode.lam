@@ -1,0 +1,399 @@
+#[doc("Qwen 4 NVFP4 decode GEMV (K=2048) with L2 evict-first streaming, 2-stage weight preload before PDL wait, and fused residual add.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(1))]
+#[occupancy(min_blocks = 4, max_regs = 64, max_spills = 0, max_smem = 8192)]
+kernel qwen4_nvfp4_gemv_k2048 {
+    op quant_gemv(
+        m = 2048,
+        k = 2048,
+        weight = nvfp4,
+        act = bf16,
+        out = bf16,
+    );
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 4,
+        tile: (16, 1, 256),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 2,
+        preload: 2,
+        reduce: warp,
+        mma: none,
+    }
+
+    epilogue {
+        scale_outer();
+        add_residual();
+    }
+}
+
+#[doc("Qwen 4 fused NVFP4 gate+up projection with inline SiLU*up SwiGLU activation and PDL weight preload.")]
+#[pdl(wait_after_preload = true, trigger = before_epilogue)]
+#[occupancy(min_blocks = 4, max_regs = 72, max_spills = 0, max_smem = 8192)]
+kernel qwen4_nvfp4_gate_up_swiglu {
+    op swiglu_fused(
+        hidden = 2048,
+        intermediate = 6144,
+        weight = nvfp4,
+        act = bf16,
+        out = bf16,
+    );
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 2,
+        tile: (8, 1, 256),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 2,
+        preload: 2,
+        reduce: warp,
+        mma: none,
+    }
+
+    epilogue {
+        scale_outer();
+        silu_mul_gate();
+    }
+}
+
+#[doc("Drop-in ABI-compatible Qwen 4 35B-A3B decode NVFP4 routed expert gate+up+SwiGLU (K=2048, N=512, top_k=8), zero SMEM, PDL-safe, 100% bit-exact.")]
+#[pdl(wait_after_preload = false, trigger = early_stage(0))]
+#[occupancy(min_blocks = 8, max_spills = 0)]
+kernel qwen4_experts_gate_up_nvfp4_decode {
+    op swiglu_fused(
+        hidden = 2048,
+        intermediate = 512,
+        weight = nvfp4,
+        act = bf16,
+        out = bf16,
+        grouped_experts = 8,
+    );
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 1,
+        tile: (4, 1, 2048),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 2,
+        preload: 2,
+        reduce: warp,
+        mma: none,
+    }
+
+    epilogue {
+        scale_outer();
+        silu_mul_gate();
+    }
+}
+
+#[doc("Self-hosted exact-ABI Qwen 4 down_combine NVFP4 decode kernel with 40-load pre-pdl_wait() preload and Blackwell cvt.rn / Ada prmt.b32 E2M1 decoding.")]
+#[entry("qwen4_experts_down_combine_nvfp4_decode")]
+#[op_doc("Exact-ABI Qwen 4 35B-A3B decode NVFP4 routed expert down_combine + shared expert sigmoid combine with 40-load pre-pdl_wait() preload.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 4, max_spills = 0)]
+kernel stdlib_qwen4_experts_down_combine_nvfp4_decode(
+    act mid: bf16,
+    meta topk_ids: i32,
+    meta topk_weights: f32,
+    weight down_w: nvfp4,
+    weight down_s: fp8_e4m3,
+    weight down_s2: f32,
+    act shared_out: bf16,
+    act shared_gate: bf16,
+    out out: bf16,
+    param top_k: i32,
+    param inter: i32,
+    param hidden: i32,
+) {
+    grid (512, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 1,
+        tile: (4, 1, 512),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 2,
+        preload: 2,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 89, pdl = true) {
+        body r#"    const int d = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const uint32_t* mid_u32 = reinterpret_cast<const uint32_t*>(mid);
+
+    if (top_k == 8 && inter == 512) {
+        const uint64_t pol = siphon_dsl::evict_first_policy();
+        const int dc = min(d, hidden - 1);
+        int32_t e_r[8];
+        float tw_r[8];
+        uint2 dw_r[8];
+        uint8_t ds_r[8];
+        float s2_r[8];
+
+        // Pre-wait 40-load preload: topk_ids (8) + topk_weights (8) + down_w (8) + down_s (8) + down_s2 (8).
+#pragma unroll
+        for (int slot = 0; slot < 8; ++slot) {
+            const int e = topk_ids[slot];
+            e_r[slot] = e;
+            tw_r[slot] = topk_weights[slot];
+            const uint64_t row_idx = static_cast<uint64_t>(e) * static_cast<uint64_t>(hidden) + static_cast<uint64_t>(dc);
+            dw_r[slot] = siphon_dsl::load_weight_u2_evict(
+                reinterpret_cast<const uint2*>(down_w + row_idx * 256ull) + lane, pol);
+            ds_r[slot] = down_s[row_idx * 32ull + static_cast<uint64_t>(lane)];
+            s2_r[slot] = down_s2[e];
+        }
+        asm volatile(""
+                     :
+                     : "r"(e_r[0]), "r"(dw_r[0].x), "r"(dw_r[7].x), "r"(static_cast<uint32_t>(ds_r[0])),
+                       "f"(s2_r[0]), "f"(tw_r[0]));
+
+        siphon_dsl::pdl_wait();
+        siphon_dsl::pdl_trigger();
+        if (d >= hidden) return;
+
+        float total = 0.0f;
+#pragma unroll
+        for (int slot = 0; slot < 8; ++slot) {
+            const uint32_t* mp = mid_u32 + slot * 256 + lane * 8;
+            const float dot = siphon_dsl::dot16_e2m1_bf16(mp, dw_r[slot].x, dw_r[slot].y);
+            const float acc = siphon_dsl::warp_reduce_sum(dot * siphon_dsl::e4m3_to_f32(ds_r[slot])) * s2_r[slot];
+            const float exp_bf = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(acc));
+            total = fmaf(exp_bf, tw_r[slot], total);
+        }
+        if (lane == 0) {
+            const float sg = siphon_dsl::sigmoidf_fast(siphon_dsl::bf16_to_f32(shared_gate[0]));
+            const float sh = siphon_dsl::bf16_to_f32(shared_out[d]);
+            out[d] = siphon_dsl::f32_to_bf16(fmaf(sg, sh, total));
+        }
+        return;
+    }
+
+    siphon_dsl::pdl_wait();
+    siphon_dsl::pdl_trigger();
+    if (d >= hidden) return;
+    const uint64_t w_row_bytes = static_cast<uint64_t>(inter >> 1);
+    const uint64_t s_row_bytes = static_cast<uint64_t>(inter >> 4);
+    const int groups = inter >> 4;
+    float total = 0.0f;
+    for (int slot = 0; slot < top_k; ++slot) {
+        const int e = topk_ids[slot];
+        const uint64_t row_idx = static_cast<uint64_t>(e) * static_cast<uint64_t>(hidden) + static_cast<uint64_t>(d);
+        const uint2* dw = reinterpret_cast<const uint2*>(down_w + row_idx * w_row_bytes);
+        const uint8_t* ds = down_s + row_idx * s_row_bytes;
+        const uint32_t* mp = mid_u32 + static_cast<size_t>(slot) * static_cast<size_t>(inter >> 1);
+        float acc = 0.0f;
+        for (int grp = lane; grp < groups; grp += 32) {
+            const uint2 dv = siphon_dsl::load_weight_u2(dw + grp);
+            acc = fmaf(siphon_dsl::dot16_e2m1_bf16(&mp[grp * 8], dv.x, dv.y),
+                       siphon_dsl::e4m3_to_f32(ds[grp]), acc);
+        }
+        acc = siphon_dsl::warp_reduce_sum(acc) * down_s2[e];
+        const float exp_bf = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(acc));
+        total = fmaf(exp_bf, topk_weights[slot], total);
+    }
+    if (lane == 0) {
+        const float sg = siphon_dsl::sigmoidf_fast(siphon_dsl::bf16_to_f32(shared_gate[0]));
+        const float sh = siphon_dsl::bf16_to_f32(shared_out[d]);
+        out[d] = siphon_dsl::f32_to_bf16(fmaf(sg, sh, total));
+    }"#;
+    }
+
+    intrinsic metal {
+        body r#"    int d = int(tgid.x) * 4 + int(sg);
+    if (d >= p.hidden) return;
+    int groups = p.inter >> 4;
+    size_t w_row_bytes = size_t(p.inter >> 1);
+    size_t s_row_bytes = size_t(groups);
+    float total = 0.0f;
+    for (int slot = 0; slot < p.top_k; ++slot) {
+        int e = topk_ids[slot];
+        size_t row_idx = size_t(e) * size_t(p.hidden) + size_t(d);
+        device const uchar* w_row = down_w + row_idx * w_row_bytes;
+        device const uchar* s_row = down_s + row_idx * s_row_bytes;
+        device const bfloat* mp = mid + size_t(slot) * size_t(p.inter);
+        float acc = 0.0f;
+        for (int g = int(lane); g < groups; g += 32) {
+            float sc = e4m3_to_f32(s_row[g]);
+            float gsum = 0.0f;
+            for (int bi = 0; bi < 8; ++bi) {
+                uchar pk = w_row[g * 8 + bi];
+                gsum = fma(e2m1_decode(pk & 0xfu), float(mp[g * 16 + bi * 2]), gsum);
+                gsum = fma(e2m1_decode(pk >> 4), float(mp[g * 16 + bi * 2 + 1]), gsum);
+            }
+            acc = fma(sc, gsum, acc);
+        }
+        float exp_val = float(bfloat(simd_sum(acc) * down_s2[e]));
+        total = fma(exp_val, topk_weights[slot], total);
+    }
+    if (lane == 0u) {
+        float sg_val = 1.0f / (1.0f + exp(-float(shared_gate[0])));
+        out[d] = bfloat(fma(sg_val, float(shared_out[d]), total));
+    }"#;
+    }
+
+    intrinsic vulkan {
+        body r#"    uint d = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    if (int(d) >= pc.hidden) return;
+    uint lane = gl_SubgroupInvocationID;
+    uint sg_size = gl_SubgroupSize;
+    uint words_per_row = uint(pc.inter) >> 3u;
+    uint groups = uint(pc.inter) >> 4u;
+    float total = 0.0;
+    for (int slot = 0; slot < pc.top_k; ++slot) {
+        uint e = uint(topk_ids[slot]);
+        uint grow = e * uint(pc.hidden) + d;
+        float acc = 0.0;
+        for (uint wi = lane; wi < words_per_row; wi += sg_size) {
+            uint wd = down_w[grow * words_per_row + wi];
+            uint g = (wi * 8u) >> 4u;
+            uint sb = grow * groups + g;
+            float sc = e4m3_to_f32((down_s[sb >> 2u] >> ((sb & 3u) * 8u)) & 255u);
+            float ls = 0.0;
+            for (uint ni = 0u; ni < 8u; ++ni) {
+                uint m_idx = uint(slot * pc.inter) + wi * 8u + ni;
+                ls = fma(e2m1_decode((wd >> (ni * 4u)) & 15u), uintBitsToFloat(mid[m_idx]), ls);
+            }
+            acc = fma(sc, ls, acc);
+        }
+        total = fma(subgroupAdd(acc) * down_s2[e], topk_weights[slot], total);
+    }
+    if (subgroupElect()) {
+        float sg_v = 1.0 / (1.0 + exp(-uintBitsToFloat(shared_gate[0])));
+        out[d] = floatBitsToUint(fma(sg_v, uintBitsToFloat(shared_out[d]), total));
+    }"#;
+    }
+
+    intrinsic cpu {
+        body r#"    const int groups = inter / 16;
+    const size_t w_row_bytes = static_cast<size_t>(inter / 2);
+    const size_t s_row_bytes = static_cast<size_t>(groups);
+    std::vector<float> xf(static_cast<size_t>(inter));
+    std::vector<float> wf(static_cast<size_t>(inter));
+    const float sg = 1.0f / (1.0f + std::exp(-bf16_to_f32(shared_gate[0])));
+    for (int d = 0; d < hidden; ++d) {
+        float total = 0.0f;
+        for (int slot = 0; slot < top_k; ++slot) {
+            const int e = topk_ids[slot];
+            const size_t row_idx = static_cast<size_t>(e) * static_cast<size_t>(hidden) + static_cast<size_t>(d);
+            const uint8_t* wr = down_w + row_idx * w_row_bytes;
+            const uint8_t* sr = down_s + row_idx * s_row_bytes;
+            for (int c = 0; c < inter; ++c) {
+                xf[c] = bf16_to_f32(mid[static_cast<size_t>(slot) * inter + c]);
+            }
+            for (int g = 0; g < groups; ++g) {
+                const float sc = e4m3_to_f32(sr[g]);
+                for (int bi = 0; bi < 8; ++bi) {
+                    const uint8_t pk = wr[g * 8 + bi];
+                    wf[g * 16 + bi * 2] = kE2m1Lut[pk & 0xfu] * sc;
+                    wf[g * 16 + bi * 2 + 1] = kE2m1Lut[pk >> 4] * sc;
+                }
+            }
+            const float acc = simd_dot_f32(wf.data(), xf.data(), inter) * down_s2[e];
+            const float exp_bf = bf16_to_f32(f32_to_bf16_bits(acc));
+            total += exp_bf * topk_weights[slot];
+        }
+        out[d] = f32_to_bf16_bits(total + sg * bf16_to_f32(shared_out[d]));
+    }"#;
+    }
+}
+
+#[doc("Qwen 4 fused residual-add + (1+w) RMSNorm with inline warp-32 MXFP8 (E4M3 + UE8M0) quantization epilogue.")]
+#[pdl(wait_after_preload = false, trigger = before_epilogue)]
+#[occupancy(min_blocks = 4, max_regs = 48, max_spills = 0, max_smem = 1024)]
+kernel qwen4_rms_norm_quant_mxfp8 {
+    op rms_norm(
+        hidden = 2048,
+        eps = 1e-6,
+        one_plus_weight = true,
+        residual_add = true,
+    );
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 2048, 2048),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: block,
+        mma: none,
+    }
+
+    epilogue {
+        quantize_out(mxfp8);
+    }
+}
+
+#[doc("Qwen 4 MoE top-8 NVFP4 expert down-projection with outer scale and weighted atomic scatter-add combine.")]
+#[pdl(wait_after_preload = true, trigger = after_store)]
+#[occupancy(min_blocks = 4, max_regs = 64, max_spills = 0, max_smem = 2048)]
+kernel qwen4_moe_down_combine_nvfp4 {
+    op moe_combine(
+        hidden = 2048,
+        top_k = 8,
+        weight = nvfp4,
+    );
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 4,
+        tile: (16, 1, 128),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 2,
+        preload: 2,
+        reduce: warp,
+        mma: none,
+    }
+
+    epilogue {
+        scale_outer();
+        weighted_scatter_add();
+    }
+}
+
+#[doc("Qwen 4 QSA split-KV (4x) FP8 E4M3 grouped-query decode attention with online softmax and partial LSE output.")]
+#[occupancy(min_blocks = 2, max_regs = 96, max_spills = 0, max_smem = 2048)]
+kernel qwen4_qsa_decode_splitkv {
+    op attention_decode(
+        head_dim = 256,
+        q_heads = 16,
+        kv_heads = 2,
+        kv = fp8_e4m3,
+        split_kv = 4,
+    );
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 256, 64),
+        split_k: 4,
+        vec_bytes: 16,
+        unroll: 4,
+        load: cached_ca,
+        stages: 2,
+        preload: 1,
+        reduce: warp,
+        mma: none,
+    }
+}

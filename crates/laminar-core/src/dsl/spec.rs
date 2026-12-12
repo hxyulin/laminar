@@ -1,14 +1,13 @@
-//! Kernel program specification and quantized tensor algebra for Siphon's Tile-Schedule DSL.
+//! Kernel program specification and quantized tensor algebra for Laminar's Tile-Schedule DSL.
 //!
 //! A [`KernelProgram`] pairs an abstract [`KernelBody`] (quantized GEMV, tiled GEMM, fused
-//! RMSNorm, SwiGLU, MoE combine, split-KV decode attention, or recurrent Gated DeltaNet step)
-//! with a hardware [`TileSchedule`] and composable [`EpilogueOp`] chain. Programs serialize
-//! cleanly to and from JSON so external autotuners (such as `siphon-opt`) can mutate schedules
-//! and emit backend code deterministically.
+//! RMSNorm, SwiGLU, MoE combine, split-KV decode attention, recurrent Gated DeltaNet step, or
+//! [`CustomKernelOp`]) with a hardware [`TileSchedule`] and composable [`EpilogueOp`] chain.
+//! Programs are authored in Laminar's `.lam` language ([`crate::lang`]) and lower cleanly across
+//! CUDA, Metal, Vulkan, and CPU SIMD.
 
 use std::fmt;
 
-use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 
 use crate::dsl::{
@@ -396,14 +395,24 @@ pub struct KernelProgram {
 }
 
 impl KernelProgram {
-    /// Serializes this kernel program to pretty-printed JSON.
-    pub fn to_json_pretty(&self) -> anyhow::Result<String> {
-        serde_json::to_string_pretty(self).context("serializing KernelProgram to JSON")
+    /// Formats this kernel program as canonical `.lam` source.
+    #[must_use]
+    pub fn to_lam(&self) -> String {
+        crate::lang::format_lam(self)
     }
 
-    /// Parses a [`KernelProgram`] from a JSON string.
-    pub fn from_json(json: &str) -> anyhow::Result<Self> {
-        serde_json::from_str(json).context("deserializing KernelProgram from JSON")
+    /// Parses a single [`KernelProgram`] from `.lam` source text.
+    pub fn from_lam(src: &str) -> anyhow::Result<Self> {
+        crate::lang::parse_lam_single(src).map_err(anyhow::Error::new)
+    }
+
+    /// Validates architecture-independent structural invariants of this program.
+    pub fn validate_structural(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.name.trim().is_empty(),
+            "kernel program name must not be empty"
+        );
+        self.schedule.validate_structural(&self.body)
     }
 
     /// Validates that this program's schedule and body obey all hardware laws for `arch`.

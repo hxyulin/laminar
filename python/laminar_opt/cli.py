@@ -144,7 +144,8 @@ def main(argv: list[str] | None = None) -> int:
         "dsl-eval",
         help="Emit a Laminar DSL kernel, audit with nvcc + pdl_audit.py, deploy to ~/.cache/siphon/kernels/<arch>/ (or --out-dir), and eval live",
     )
-    p_de.add_argument("preset", help="Laminar stdlib kernel name or path to a KernelProgram JSON file")
+    p_de.add_argument("preset", help="Laminar stdlib kernel name or path to a .lam kernel file")
+    p_de.add_argument("--kernel", help="Select a specific kernel name when emitting from a multi-kernel .lam file")
     p_de.add_argument("--arch", default="cuda-sm120a", help="Target arch (cuda-sm120a, sm_120a, cuda-sm89, sm_89)")
     p_de.add_argument("--format", default="nvrtc", choices=("nvrtc", "cu", "cubin", "ptx"))
     p_de.add_argument("--fn", help="Override target kernel symbol name (default: emitted entry_symbol)")
@@ -299,6 +300,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "dsl-eval":
         res = dsl_eval(
             preset=args.preset,
+            kernel_name=args.kernel,
             arch=args.arch,
             mode=args.format,
             fn_name=args.fn,

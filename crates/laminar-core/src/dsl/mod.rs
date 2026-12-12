@@ -29,9 +29,9 @@ pub use schedule::{
 };
 pub use spec::{ArgRole, KernelArgSpec, KernelBody, KernelProgram, MemLayout, QuantEncoding};
 pub use stdlib::{
-    KernelStdlib, STDLIB_CUSTOM_NAMES, STDLIB_PATH_ENV, StdlibEntry, StdlibOrigin,
-    all_stdlib_custom_kernels, stdlib_flash_decode_splitkv, stdlib_q4_g64_affine_gemv,
-    stdlib_qwen4_experts_down_combine_nvfp4_decode,
+    KernelStdlib, STDLIB_CUSTOM_NAMES, STDLIB_EMBEDDED_SOURCES, STDLIB_PATH_ENV, StdlibEntry,
+    StdlibOrigin, all_stdlib_custom_kernels, builtin_program, stdlib_flash_decode_splitkv,
+    stdlib_q4_g64_affine_gemv, stdlib_qwen4_experts_down_combine_nvfp4_decode,
 };
 
 /// Emitted backend source artifact and launch metadata returned by all DSL lowerers.
@@ -64,11 +64,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn kernel_program_json_round_trip() {
-        for preset in all_presets() {
-            let json = preset.to_json_pretty().expect("serialize preset to JSON");
-            let parsed = KernelProgram::from_json(&json).expect("deserialize preset from JSON");
-            assert_eq!(preset, parsed, "round-trip mismatch for {}", preset.name);
+    fn kernel_program_lam_round_trip() {
+        let stdlib = KernelStdlib::with_builtins();
+        assert_eq!(stdlib.len(), 12);
+        for entry in stdlib.entries() {
+            let lam = entry.program.to_lam();
+            let parsed = KernelProgram::from_lam(&lam).expect("parse program from .lam");
+            assert_eq!(
+                entry.program, parsed,
+                "round-trip mismatch for {}",
+                entry.program.name
+            );
+        }
+        // Verify all embedded stdlib/*.lam files are canonically formatted.
+        for &(file, src) in STDLIB_EMBEDDED_SOURCES {
+            let progs = crate::lang::parse_lam(src)
+                .unwrap_or_else(|e| panic!("embedded stdlib/{file} failed to parse: {e}"));
+            assert_eq!(
+                crate::lang::format_lam_file(&progs),
+                src,
+                "embedded stdlib/{file} is not canonically formatted"
+            );
         }
     }
 
@@ -483,12 +499,10 @@ mod tests {
         assert!(!body.contains("__shared__"));
         assert!(!body.contains("__syncthreads"));
 
-        // Verify backward-compatible JSON deserialization when `grouped_experts` is omitted.
-        let legacy_json = presets::qwen4_nvfp4_gate_up_swiglu()
-            .to_json_pretty()
-            .expect("serialize legacy swiglu");
-        assert!(!legacy_json.contains("grouped_experts"));
-        let parsed = KernelProgram::from_json(&legacy_json).expect("deserialize legacy swiglu");
+        // Verify .lam omits `grouped_experts` when None and round-trips cleanly.
+        let non_grouped_lam = presets::qwen4_nvfp4_gate_up_swiglu().to_lam();
+        assert!(!non_grouped_lam.contains("grouped_experts"));
+        let parsed = KernelProgram::from_lam(&non_grouped_lam).expect("parse swiglu .lam");
         assert_eq!(parsed, presets::qwen4_nvfp4_gate_up_swiglu());
     }
 
@@ -650,9 +664,9 @@ mod tests {
     }
 
     #[test]
-    fn kernel_stdlib_json_export_and_reload_round_trip() {
+    fn kernel_stdlib_lam_export_and_reload_round_trip() {
         let dir = std::env::temp_dir().join(format!(
-            "siphon_dsl_stdlib_roundtrip_{}",
+            "laminar_dsl_stdlib_roundtrip_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -660,12 +674,12 @@ mod tests {
         assert_eq!(original.len(), 12);
 
         let exported = original
-            .export_json_dir(&dir)
-            .expect("export stdlib JSON dir");
+            .export_lam_dir(&dir)
+            .expect("export stdlib .lam dir");
         assert_eq!(exported, 12);
 
         let mut reloaded = KernelStdlib::new();
-        let loaded = reloaded.load_dir(&dir).expect("load stdlib JSON dir");
+        let loaded = reloaded.load_dir(&dir).expect("load stdlib .lam dir");
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(loaded, 12);
         assert_eq!(reloaded.names(), original.names());
@@ -674,11 +688,11 @@ mod tests {
             assert_eq!(
                 original.get(name),
                 reloaded.get(name),
-                "JSON round-trip mismatch for stdlib kernel {name}"
+                ".lam round-trip mismatch for stdlib kernel {name}"
             );
             assert_eq!(
                 reloaded.entry(name).expect("entry").origin,
-                StdlibOrigin::ExternalJson
+                StdlibOrigin::ExternalLam
             );
         }
     }

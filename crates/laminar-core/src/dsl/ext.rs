@@ -10,7 +10,7 @@
 //!   `dot16_e2m1_bf16`, `mma_mxf4nvf4_m16n8k64`, `cp_async16_cg`, etc.)
 //! - Schedule validation (`min_sm`, SMEM budgets, thread-block invariants, `max_spills == 0`)
 //! - Optional inline `// @EPILOGUE` expansion hooks
-//! - Deterministic `serde_json` serialization for external inspection and mutation.
+//! - Clean, lossless `.lam` authoring and formatting via [`crate::lang`].
 
 use std::collections::BTreeMap;
 

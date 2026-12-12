@@ -1,0 +1,1642 @@
+//! Deterministic LL(1) / LALR(1) parser for Laminar's `.lam` kernel language.
+//!
+//! Parses one or more `kernel` items into [`KernelProgram`] values with precise
+//! `line:col` [`ParseError`] diagnostics.
+
+use std::collections::BTreeMap;
+
+use crate::dsl::{
+    ArgRole, CustomKernelOp, EpilogueOp, InlineTarget, KernelArgSpec, KernelBody, KernelProgram,
+    LoadPolicy, MemLayout, MmaInst, OccupancyContract, PdlPolicy, PdlTrigger, QuantEncoding,
+    ReduceScope, TileSchedule,
+};
+
+use super::{
+    ParseError, Span,
+    lexer::{Token, TokenKind, tokenize},
+};
+
+/// Parses a `.lam` source file containing zero or more `kernel` items.
+pub fn parse_programs(src: &str) -> Result<Vec<KernelProgram>, ParseError> {
+    let tokens = tokenize(src)?;
+    let mut parser = Parser::new(tokens);
+    let mut programs = Vec::new();
+    while !parser.at_eof() {
+        programs.push(parser.parse_kernel()?);
+    }
+    Ok(programs)
+}
+
+struct Parser {
+    tokens: Vec<Token>,
+    pos: usize,
+}
+
+#[derive(Default)]
+struct KernelAttrs {
+    doc: Option<String>,
+    entry: Option<String>,
+    op_doc: Option<String>,
+    pdl: Option<PdlPolicy>,
+    occupancy: Option<OccupancyContract>,
+}
+
+struct ParsedParams {
+    args: Vec<KernelArgSpec>,
+    scalar_params: Vec<(String, String)>,
+}
+
+impl Parser {
+    const fn new(tokens: Vec<Token>) -> Self {
+        Self { tokens, pos: 0 }
+    }
+
+    fn peek(&self) -> &Token {
+        &self.tokens[self.pos.min(self.tokens.len() - 1)]
+    }
+
+    fn at_eof(&self) -> bool {
+        self.peek().kind == TokenKind::Eof
+    }
+
+    fn at(&self, kind: &TokenKind) -> bool {
+        &self.peek().kind == kind
+    }
+
+    fn bump(&mut self) -> Token {
+        let tok = self.peek().clone();
+        if self.pos + 1 < self.tokens.len() {
+            self.pos += 1;
+        }
+        tok
+    }
+
+    fn expect(&mut self, expected: &TokenKind) -> Result<Span, ParseError> {
+        let tok = self.peek();
+        if &tok.kind == expected {
+            let sp = tok.span;
+            self.bump();
+            Ok(sp)
+        } else {
+            Err(ParseError::new(
+                tok.span,
+                format!(
+                    "expected {}, found {}",
+                    expected.describe(),
+                    tok.kind.describe()
+                ),
+            ))
+        }
+    }
+
+    fn expect_ident(&mut self, what: &str) -> Result<(String, Span), ParseError> {
+        let tok = self.peek().clone();
+        if let TokenKind::Ident(s) = tok.kind {
+            self.bump();
+            Ok((s, tok.span))
+        } else {
+            Err(ParseError::new(
+                tok.span,
+                format!("expected {what}, found {}", tok.kind.describe()),
+            ))
+        }
+    }
+
+    fn expect_keyword(&mut self, kw: &str) -> Result<Span, ParseError> {
+        let tok = self.peek().clone();
+        if let TokenKind::Ident(ref s) = tok.kind
+            && s == kw
+        {
+            self.bump();
+            return Ok(tok.span);
+        }
+        Err(ParseError::new(
+            tok.span,
+            format!("expected `{kw}`, found {}", tok.kind.describe()),
+        ))
+    }
+
+    fn expect_string(&mut self, what: &str) -> Result<(String, Span), ParseError> {
+        let tok = self.peek().clone();
+        if let TokenKind::String(s) = tok.kind {
+            self.bump();
+            Ok((s, tok.span))
+        } else {
+            Err(ParseError::new(
+                tok.span,
+                format!("expected {what}, found {}", tok.kind.describe()),
+            ))
+        }
+    }
+
+    fn expect_u64(&mut self, what: &str) -> Result<(u64, Span), ParseError> {
+        let tok = self.peek().clone();
+        if let TokenKind::Int(n) = tok.kind {
+            self.bump();
+            Ok((n, tok.span))
+        } else {
+            Err(ParseError::new(
+                tok.span,
+                format!("expected {what}, found {}", tok.kind.describe()),
+            ))
+        }
+    }
+
+    fn expect_u32(&mut self, what: &str) -> Result<u32, ParseError> {
+        let (n, span) = self.expect_u64(what)?;
+        u32::try_from(n)
+            .map_err(|_| ParseError::new(span, format!("{what} value `{n}` overflows u32")))
+    }
+
+    fn expect_u8(&mut self, what: &str) -> Result<u8, ParseError> {
+        let (n, span) = self.expect_u64(what)?;
+        u8::try_from(n)
+            .map_err(|_| ParseError::new(span, format!("{what} value `{n}` overflows u8")))
+    }
+
+    fn expect_usize(&mut self, what: &str) -> Result<usize, ParseError> {
+        let (n, span) = self.expect_u64(what)?;
+        usize::try_from(n)
+            .map_err(|_| ParseError::new(span, format!("{what} value `{n}` overflows usize")))
+    }
+
+    fn expect_bool(&mut self, what: &str) -> Result<bool, ParseError> {
+        let (ident, span) = self.expect_ident(what)?;
+        match ident.as_str() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => Err(ParseError::new(
+                span,
+                format!("expected `true` or `false` for {what}, found `{ident}`"),
+            )),
+        }
+    }
+
+    fn expect_f32(&mut self, what: &str) -> Result<f32, ParseError> {
+        let neg = if self.at(&TokenKind::Minus) {
+            self.bump();
+            true
+        } else {
+            false
+        };
+        let tok = self.peek().clone();
+        let val = match tok.kind {
+            TokenKind::Float(f) => {
+                self.bump();
+                f
+            }
+            TokenKind::Int(n) => {
+                self.bump();
+                n as f64
+            }
+            _ => {
+                return Err(ParseError::new(
+                    tok.span,
+                    format!("expected {what}, found {}", tok.kind.describe()),
+                ));
+            }
+        };
+        let signed = if neg { -val } else { val };
+        Ok(signed as f32)
+    }
+
+    fn expect_encoding(&mut self) -> Result<QuantEncoding, ParseError> {
+        let (ident, span) = self.expect_ident("quantization encoding")?;
+        parse_encoding(&ident, span)
+    }
+
+    fn parse_string_list(&mut self, what: &str) -> Result<Vec<String>, ParseError> {
+        self.expect(&TokenKind::LBracket)?;
+        let mut items = Vec::new();
+        while !self.at(&TokenKind::RBracket) {
+            let (s, _) = self.expect_string(what)?;
+            items.push(s);
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBracket)?;
+        Ok(items)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Top-level kernel parser dispatches all member forms and validates structured vs custom assembly."
+    )]
+    fn parse_kernel(&mut self) -> Result<KernelProgram, ParseError> {
+        let attrs = self.parse_attrs()?;
+        let kernel_span = self.expect_keyword("kernel")?;
+        let (name, _) = self.expect_ident("kernel name")?;
+
+        let (has_param_list, parsed_params) = if self.at(&TokenKind::LParen) {
+            (true, self.parse_param_list()?)
+        } else {
+            (
+                false,
+                ParsedParams {
+                    args: Vec::new(),
+                    scalar_params: Vec::new(),
+                },
+            )
+        };
+        let args = parsed_params.args;
+        let scalar_params = parsed_params.scalar_params;
+
+        self.expect(&TokenKind::LBrace)?;
+
+        let mut op_body: Option<KernelBody> = None;
+        let mut grid: Option<[u32; 3]> = None;
+        let mut smem: Option<usize> = None;
+        let mut schedule: Option<TileSchedule> = None;
+        let mut epilogue: Option<Vec<EpilogueOp>> = None;
+        let mut targets: BTreeMap<String, InlineTarget> = BTreeMap::new();
+
+        while !self.at(&TokenKind::RBrace) {
+            let (kw, kw_span) = self.expect_ident(
+                "kernel member (`op`, `grid`, `smem`, `schedule`, `epilogue`, or `intrinsic`)",
+            )?;
+            match kw.as_str() {
+                "op" => {
+                    if op_body.is_some() {
+                        return Err(ParseError::new(
+                            kw_span,
+                            format!("duplicate `op` declaration in kernel `{name}`"),
+                        ));
+                    }
+                    op_body = Some(self.parse_op_decl()?);
+                }
+                "grid" => {
+                    if grid.is_some() {
+                        return Err(ParseError::new(
+                            kw_span,
+                            format!("duplicate `grid` declaration in kernel `{name}`"),
+                        ));
+                    }
+                    self.expect(&TokenKind::LParen)?;
+                    let gx = self.expect_u32("grid x")?;
+                    self.expect(&TokenKind::Comma)?;
+                    let gy = self.expect_u32("grid y")?;
+                    self.expect(&TokenKind::Comma)?;
+                    let gz = self.expect_u32("grid z")?;
+                    if self.at(&TokenKind::Comma) {
+                        self.bump();
+                    }
+                    self.expect(&TokenKind::RParen)?;
+                    self.expect(&TokenKind::Semi)?;
+                    grid = Some([gx, gy, gz]);
+                }
+                "smem" => {
+                    if smem.is_some() {
+                        return Err(ParseError::new(
+                            kw_span,
+                            format!("duplicate `smem` declaration in kernel `{name}`"),
+                        ));
+                    }
+                    let bytes = self.expect_usize("smem bytes")?;
+                    self.expect(&TokenKind::Semi)?;
+                    smem = Some(bytes);
+                }
+                "schedule" => {
+                    if schedule.is_some() {
+                        return Err(ParseError::new(
+                            kw_span,
+                            format!("duplicate `schedule` block in kernel `{name}`"),
+                        ));
+                    }
+                    schedule = Some(self.parse_schedule_block(
+                        attrs.pdl.unwrap_or_else(PdlPolicy::disabled),
+                        attrs.occupancy.unwrap_or_default(),
+                    )?);
+                }
+                "epilogue" => {
+                    if epilogue.is_some() {
+                        return Err(ParseError::new(
+                            kw_span,
+                            format!("duplicate `epilogue` block in kernel `{name}`"),
+                        ));
+                    }
+                    epilogue = Some(self.parse_epilogue_block()?);
+                }
+                "intrinsic" => {
+                    let (key, target, key_span) = self.parse_intrinsic_block()?;
+                    if targets.insert(key.clone(), target).is_some() {
+                        return Err(ParseError::new(
+                            key_span,
+                            format!("duplicate `intrinsic` target `{key}` in kernel `{name}`"),
+                        ));
+                    }
+                }
+                other => {
+                    return Err(ParseError::new(
+                        kw_span,
+                        format!(
+                            "unexpected kernel member `{other}`; expected `op`, `grid`, `smem`, `schedule`, `epilogue`, or `intrinsic`"
+                        ),
+                    ));
+                }
+            }
+        }
+        self.expect(&TokenKind::RBrace)?;
+
+        let Some(schedule) = schedule else {
+            return Err(ParseError::new(
+                kernel_span,
+                format!("kernel `{name}` is missing a `schedule {{ ... }}` block"),
+            ));
+        };
+
+        let has_custom = has_param_list
+            || grid.is_some()
+            || smem.is_some()
+            || !targets.is_empty()
+            || attrs.entry.is_some()
+            || attrs.op_doc.is_some();
+
+        let body = match (op_body, has_custom) {
+            (Some(body), false) => body,
+            (Some(_), true) => {
+                return Err(ParseError::new(
+                    kernel_span,
+                    format!(
+                        "kernel `{name}` cannot combine `op ...;` with custom parameters, `grid`, `smem`, or `intrinsic` blocks"
+                    ),
+                ));
+            }
+            (None, false) => {
+                return Err(ParseError::new(
+                    kernel_span,
+                    format!(
+                        "kernel `{name}` must define either an `op ...;` declaration or `intrinsic` target block(s)"
+                    ),
+                ));
+            }
+            (None, true) => {
+                if targets.is_empty() {
+                    return Err(ParseError::new(
+                        kernel_span,
+                        format!(
+                            "custom kernel `{name}` must define at least one `intrinsic` target block"
+                        ),
+                    ));
+                }
+                KernelBody::Custom(CustomKernelOp {
+                    op_name: attrs.entry.unwrap_or_else(|| name.clone()),
+                    args,
+                    scalar_params,
+                    grid_expr: grid.unwrap_or([1, 1, 1]),
+                    smem_bytes: smem.unwrap_or(0),
+                    targets,
+                    doc: attrs.op_doc.unwrap_or_default(),
+                })
+            }
+        };
+
+        Ok(KernelProgram {
+            name,
+            body,
+            schedule,
+            epilogue: epilogue.unwrap_or_default(),
+            description: attrs.doc.unwrap_or_default(),
+        })
+    }
+
+    fn parse_attrs(&mut self) -> Result<KernelAttrs, ParseError> {
+        let mut attrs = KernelAttrs::default();
+        while self.at(&TokenKind::Hash) {
+            self.bump();
+            self.expect(&TokenKind::LBracket)?;
+            let (attr_name, attr_span) = self.expect_ident("attribute name")?;
+            match attr_name.as_str() {
+                "doc" => {
+                    if attrs.doc.is_some() {
+                        return Err(ParseError::new(
+                            attr_span,
+                            "duplicate `#[doc(...)]` attribute",
+                        ));
+                    }
+                    self.expect(&TokenKind::LParen)?;
+                    let (s, _) = self.expect_string("doc string")?;
+                    self.expect(&TokenKind::RParen)?;
+                    attrs.doc = Some(s);
+                }
+                "entry" => {
+                    if attrs.entry.is_some() {
+                        return Err(ParseError::new(
+                            attr_span,
+                            "duplicate `#[entry(...)]` attribute",
+                        ));
+                    }
+                    self.expect(&TokenKind::LParen)?;
+                    let (s, _) = self.expect_string("entry symbol name")?;
+                    self.expect(&TokenKind::RParen)?;
+                    attrs.entry = Some(s);
+                }
+                "op_doc" => {
+                    if attrs.op_doc.is_some() {
+                        return Err(ParseError::new(
+                            attr_span,
+                            "duplicate `#[op_doc(...)]` attribute",
+                        ));
+                    }
+                    self.expect(&TokenKind::LParen)?;
+                    let (s, _) = self.expect_string("custom op doc string")?;
+                    self.expect(&TokenKind::RParen)?;
+                    attrs.op_doc = Some(s);
+                }
+                "pdl" => {
+                    if attrs.pdl.is_some() {
+                        return Err(ParseError::new(
+                            attr_span,
+                            "duplicate `#[pdl(...)]` attribute",
+                        ));
+                    }
+                    attrs.pdl = Some(self.parse_pdl_attr()?);
+                }
+                "occupancy" => {
+                    if attrs.occupancy.is_some() {
+                        return Err(ParseError::new(
+                            attr_span,
+                            "duplicate `#[occupancy(...)]` attribute",
+                        ));
+                    }
+                    attrs.occupancy = Some(self.parse_occupancy_attr()?);
+                }
+                other => {
+                    return Err(ParseError::new(
+                        attr_span,
+                        format!(
+                            "unknown attribute `#[{other}]`; expected `doc`, `entry`, `op_doc`, `pdl`, or `occupancy`"
+                        ),
+                    ));
+                }
+            }
+            self.expect(&TokenKind::RBracket)?;
+        }
+        Ok(attrs)
+    }
+
+    fn parse_pdl_attr(&mut self) -> Result<PdlPolicy, ParseError> {
+        let mut policy = PdlPolicy {
+            enabled: true,
+            wait_after_preload: false,
+            trigger: PdlTrigger::None,
+        };
+        if !self.at(&TokenKind::LParen) {
+            return Ok(policy);
+        }
+        self.bump();
+        let mut seen_enabled = false;
+        let mut seen_wait = false;
+        let mut seen_trigger = false;
+        while !self.at(&TokenKind::RParen) {
+            let (key, key_span) = self.expect_ident("pdl option")?;
+            self.expect(&TokenKind::Eq)?;
+            match key.as_str() {
+                "enabled" => {
+                    if seen_enabled {
+                        return Err(ParseError::new(key_span, "duplicate `enabled` in `#[pdl]`"));
+                    }
+                    seen_enabled = true;
+                    policy.enabled = self.expect_bool("pdl enabled")?;
+                }
+                "wait_after_preload" => {
+                    if seen_wait {
+                        return Err(ParseError::new(
+                            key_span,
+                            "duplicate `wait_after_preload` in `#[pdl]`",
+                        ));
+                    }
+                    seen_wait = true;
+                    policy.wait_after_preload = self.expect_bool("wait_after_preload")?;
+                }
+                "trigger" => {
+                    if seen_trigger {
+                        return Err(ParseError::new(key_span, "duplicate `trigger` in `#[pdl]`"));
+                    }
+                    seen_trigger = true;
+                    policy.trigger = self.parse_pdl_trigger()?;
+                }
+                other => {
+                    return Err(ParseError::new(
+                        key_span,
+                        format!(
+                            "unknown `#[pdl]` option `{other}`; expected `enabled`, `wait_after_preload`, or `trigger`"
+                        ),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+        Ok(policy)
+    }
+
+    fn parse_pdl_trigger(&mut self) -> Result<PdlTrigger, ParseError> {
+        let (ident, span) = self.expect_ident("pdl trigger")?;
+        match ident.as_str() {
+            "none" => Ok(PdlTrigger::None),
+            "before_epilogue" => Ok(PdlTrigger::BeforeEpilogue),
+            "after_store" => Ok(PdlTrigger::AfterStore),
+            "early_stage" => {
+                self.expect(&TokenKind::LParen)?;
+                let stage = self.expect_u8("early_stage index")?;
+                self.expect(&TokenKind::RParen)?;
+                Ok(PdlTrigger::EarlyStage(stage))
+            }
+            other => Err(ParseError::new(
+                span,
+                format!(
+                    "unknown pdl trigger `{other}`; expected `none`, `early_stage(N)`, `before_epilogue`, or `after_store`"
+                ),
+            )),
+        }
+    }
+
+    fn parse_occupancy_attr(&mut self) -> Result<OccupancyContract, ParseError> {
+        let mut contract = OccupancyContract::default();
+        self.expect(&TokenKind::LParen)?;
+        let mut seen_blocks = false;
+        let mut seen_regs = false;
+        let mut seen_spills = false;
+        let mut seen_smem = false;
+        while !self.at(&TokenKind::RParen) {
+            let (key, key_span) = self.expect_ident("occupancy field")?;
+            self.expect(&TokenKind::Eq)?;
+            match key.as_str() {
+                "min_blocks" => {
+                    if seen_blocks {
+                        return Err(ParseError::new(
+                            key_span,
+                            "duplicate `min_blocks` in `#[occupancy]`",
+                        ));
+                    }
+                    seen_blocks = true;
+                    contract.min_blocks_per_sm = self.expect_u32("min_blocks")?;
+                }
+                "max_regs" => {
+                    if seen_regs {
+                        return Err(ParseError::new(
+                            key_span,
+                            "duplicate `max_regs` in `#[occupancy]`",
+                        ));
+                    }
+                    seen_regs = true;
+                    if let TokenKind::Ident(ref s) = self.peek().kind
+                        && s == "none"
+                    {
+                        self.bump();
+                        contract.max_registers = None;
+                    } else {
+                        contract.max_registers = Some(self.expect_u32("max_regs")?);
+                    }
+                }
+                "max_spills" => {
+                    if seen_spills {
+                        return Err(ParseError::new(
+                            key_span,
+                            "duplicate `max_spills` in `#[occupancy]`",
+                        ));
+                    }
+                    seen_spills = true;
+                    contract.max_spills = self.expect_u32("max_spills")?;
+                }
+                "max_smem" => {
+                    if seen_smem {
+                        return Err(ParseError::new(
+                            key_span,
+                            "duplicate `max_smem` in `#[occupancy]`",
+                        ));
+                    }
+                    seen_smem = true;
+                    contract.max_dynamic_smem = self.expect_usize("max_smem")?;
+                }
+                other => {
+                    return Err(ParseError::new(
+                        key_span,
+                        format!(
+                            "unknown `#[occupancy]` field `{other}`; expected `min_blocks`, `max_regs`, `max_spills`, or `max_smem`"
+                        ),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+        Ok(contract)
+    }
+
+    fn parse_param_list(&mut self) -> Result<ParsedParams, ParseError> {
+        self.expect(&TokenKind::LParen)?;
+        let mut args = Vec::new();
+        let mut scalars = Vec::new();
+        while !self.at(&TokenKind::RParen) {
+            let (role_kw, role_span) = self.expect_ident(
+                "parameter role (`weight`, `act`, `out`, `scratch`, `state`, `meta`, or `param`)",
+            )?;
+            if role_kw == "param" {
+                let (pname, _) = self.expect_ident("scalar parameter name")?;
+                self.expect(&TokenKind::Colon)?;
+                let pty = self.parse_scalar_type()?;
+                scalars.push((pty, pname));
+            } else {
+                let role = parse_arg_role(&role_kw, role_span)?;
+                let mut read_only = default_read_only(role);
+                let mut layout = MemLayout::RowMajor;
+                if self.at(&TokenKind::LParen) {
+                    self.bump();
+                    while !self.at(&TokenKind::RParen) {
+                        let (m, m_span) = self.expect_ident("argument modifier")?;
+                        match m.as_str() {
+                            "const" => read_only = true,
+                            "mut" => read_only = false,
+                            "row_major" => layout = MemLayout::RowMajor,
+                            "col_major" => layout = MemLayout::ColMajor,
+                            "paired_mma" => layout = MemLayout::PairedMma,
+                            "paged_kv" => layout = MemLayout::PagedKv,
+                            other => {
+                                return Err(ParseError::new(
+                                    m_span,
+                                    format!(
+                                        "unknown argument modifier `{other}`; expected `const`, `mut`, `row_major`, `col_major`, `paired_mma`, or `paged_kv`"
+                                    ),
+                                ));
+                            }
+                        }
+                        if self.at(&TokenKind::Comma) {
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(&TokenKind::RParen)?;
+                }
+                let (aname, _) = self.expect_ident("argument name")?;
+                self.expect(&TokenKind::Colon)?;
+                let encoding = self.expect_encoding()?;
+                args.push(KernelArgSpec {
+                    name: aname,
+                    role,
+                    encoding,
+                    layout,
+                    read_only,
+                });
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+        Ok(ParsedParams {
+            args,
+            scalar_params: scalars,
+        })
+    }
+
+    fn parse_scalar_type(&mut self) -> Result<String, ParseError> {
+        let tok = self.peek().clone();
+        match tok.kind {
+            TokenKind::Ident(s) => {
+                self.bump();
+                Ok(lam_scalar_to_c_type(&s).to_owned())
+            }
+            TokenKind::String(s) => {
+                self.bump();
+                Ok(s)
+            }
+            _ => Err(ParseError::new(
+                tok.span,
+                format!("expected scalar type, found {}", tok.kind.describe()),
+            )),
+        }
+    }
+
+    fn parse_op_decl(&mut self) -> Result<KernelBody, ParseError> {
+        let (kind, kind_span) = self.expect_ident("op kind")?;
+        self.expect(&TokenKind::LParen)?;
+        let body = match kind.as_str() {
+            "quant_gemv" => self.parse_op_quant_gemv(kind_span)?,
+            "tiled_gemm" => self.parse_op_tiled_gemm(kind_span)?,
+            "rms_norm" => self.parse_op_rms_norm(kind_span)?,
+            "swiglu_fused" => self.parse_op_swiglu_fused(kind_span)?,
+            "moe_combine" => self.parse_op_moe_combine(kind_span)?,
+            "attention_decode" => self.parse_op_attention_decode(kind_span)?,
+            "recurrent_gdn_step" => self.parse_op_recurrent_gdn_step(kind_span)?,
+            other => {
+                return Err(ParseError::new(
+                    kind_span,
+                    format!(
+                        "unknown op kind `{other}`; expected `quant_gemv`, `tiled_gemm`, `rms_norm`, `swiglu_fused`, `moe_combine`, `attention_decode`, or `recurrent_gdn_step`"
+                    ),
+                ));
+            }
+        };
+        self.expect(&TokenKind::RParen)?;
+        self.expect(&TokenKind::Semi)?;
+        Ok(body)
+    }
+
+    fn parse_optional_usize(&mut self, what: &str) -> Result<Option<usize>, ParseError> {
+        if let TokenKind::Ident(ref s) = self.peek().kind
+            && s == "none"
+        {
+            self.bump();
+            return Ok(None);
+        }
+        self.expect_usize(what).map(Some)
+    }
+
+    fn parse_op_quant_gemv(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
+        let mut m = None;
+        let mut k = None;
+        let mut weight = None;
+        let mut act = None;
+        let mut out = None;
+        let mut grouped_experts = None;
+        let mut seen_grouped = false;
+
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("quant_gemv field")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "m" => set_once(&mut m, self.expect_usize("m")?, "m", fspan)?,
+                "k" => set_once(&mut k, self.expect_usize("k")?, "k", fspan)?,
+                "weight" => set_once(&mut weight, self.expect_encoding()?, "weight", fspan)?,
+                "act" => set_once(&mut act, self.expect_encoding()?, "act", fspan)?,
+                "out" => set_once(&mut out, self.expect_encoding()?, "out", fspan)?,
+                "grouped_experts" => {
+                    if seen_grouped {
+                        return Err(ParseError::new(fspan, "duplicate field `grouped_experts`"));
+                    }
+                    seen_grouped = true;
+                    grouped_experts = self.parse_optional_usize("grouped_experts")?;
+                }
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `quant_gemv` field `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+
+        Ok(KernelBody::QuantGemv {
+            m: require_field(m, "m", "quant_gemv", op_span)?,
+            k: require_field(k, "k", "quant_gemv", op_span)?,
+            weight_enc: require_field(weight, "weight", "quant_gemv", op_span)?,
+            act_enc: require_field(act, "act", "quant_gemv", op_span)?,
+            out_enc: require_field(out, "out", "quant_gemv", op_span)?,
+            grouped_experts,
+        })
+    }
+
+    fn parse_op_tiled_gemm(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
+        let mut m = None;
+        let mut n = None;
+        let mut k = None;
+        let mut weight = None;
+        let mut act = None;
+        let mut out = None;
+
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("tiled_gemm field")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "m" => set_once(&mut m, self.expect_usize("m")?, "m", fspan)?,
+                "n" => set_once(&mut n, self.expect_usize("n")?, "n", fspan)?,
+                "k" => set_once(&mut k, self.expect_usize("k")?, "k", fspan)?,
+                "weight" => set_once(&mut weight, self.expect_encoding()?, "weight", fspan)?,
+                "act" => set_once(&mut act, self.expect_encoding()?, "act", fspan)?,
+                "out" => set_once(&mut out, self.expect_encoding()?, "out", fspan)?,
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `tiled_gemm` field `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+
+        Ok(KernelBody::TiledGemm {
+            m: require_field(m, "m", "tiled_gemm", op_span)?,
+            n: require_field(n, "n", "tiled_gemm", op_span)?,
+            k: require_field(k, "k", "tiled_gemm", op_span)?,
+            weight_enc: require_field(weight, "weight", "tiled_gemm", op_span)?,
+            act_enc: require_field(act, "act", "tiled_gemm", op_span)?,
+            out_enc: require_field(out, "out", "tiled_gemm", op_span)?,
+        })
+    }
+
+    fn parse_op_rms_norm(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
+        let mut hidden = None;
+        let mut eps = None;
+        let mut one_plus_weight = None;
+        let mut residual_add = None;
+
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("rms_norm field")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "hidden" => set_once(&mut hidden, self.expect_usize("hidden")?, "hidden", fspan)?,
+                "eps" => set_once(&mut eps, self.expect_f32("eps")?, "eps", fspan)?,
+                "one_plus_weight" => set_once(
+                    &mut one_plus_weight,
+                    self.expect_bool("one_plus_weight")?,
+                    "one_plus_weight",
+                    fspan,
+                )?,
+                "residual_add" => set_once(
+                    &mut residual_add,
+                    self.expect_bool("residual_add")?,
+                    "residual_add",
+                    fspan,
+                )?,
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `rms_norm` field `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+
+        Ok(KernelBody::RmsNorm {
+            hidden: require_field(hidden, "hidden", "rms_norm", op_span)?,
+            eps: eps.unwrap_or(1e-6),
+            one_plus_weight: one_plus_weight.unwrap_or(false),
+            residual_add: residual_add.unwrap_or(false),
+        })
+    }
+
+    fn parse_op_swiglu_fused(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
+        let mut hidden = None;
+        let mut intermediate = None;
+        let mut weight = None;
+        let mut act = None;
+        let mut out = None;
+        let mut grouped_experts = None;
+        let mut seen_grouped = false;
+
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("swiglu_fused field")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "hidden" => set_once(&mut hidden, self.expect_usize("hidden")?, "hidden", fspan)?,
+                "intermediate" => set_once(
+                    &mut intermediate,
+                    self.expect_usize("intermediate")?,
+                    "intermediate",
+                    fspan,
+                )?,
+                "weight" => set_once(&mut weight, self.expect_encoding()?, "weight", fspan)?,
+                "act" => set_once(&mut act, self.expect_encoding()?, "act", fspan)?,
+                "out" => set_once(&mut out, self.expect_encoding()?, "out", fspan)?,
+                "grouped_experts" => {
+                    if seen_grouped {
+                        return Err(ParseError::new(fspan, "duplicate field `grouped_experts`"));
+                    }
+                    seen_grouped = true;
+                    grouped_experts = self.parse_optional_usize("grouped_experts")?;
+                }
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `swiglu_fused` field `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+
+        Ok(KernelBody::SwiGluFused {
+            hidden: require_field(hidden, "hidden", "swiglu_fused", op_span)?,
+            intermediate: require_field(intermediate, "intermediate", "swiglu_fused", op_span)?,
+            weight_enc: require_field(weight, "weight", "swiglu_fused", op_span)?,
+            act_enc: require_field(act, "act", "swiglu_fused", op_span)?,
+            out_enc: require_field(out, "out", "swiglu_fused", op_span)?,
+            grouped_experts,
+        })
+    }
+
+    fn parse_op_moe_combine(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
+        let mut hidden = None;
+        let mut top_k = None;
+        let mut weight = None;
+
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("moe_combine field")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "hidden" => set_once(&mut hidden, self.expect_usize("hidden")?, "hidden", fspan)?,
+                "top_k" => set_once(&mut top_k, self.expect_usize("top_k")?, "top_k", fspan)?,
+                "weight" => set_once(&mut weight, self.expect_encoding()?, "weight", fspan)?,
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `moe_combine` field `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+
+        Ok(KernelBody::MoeCombine {
+            hidden: require_field(hidden, "hidden", "moe_combine", op_span)?,
+            top_k: require_field(top_k, "top_k", "moe_combine", op_span)?,
+            weight_enc: require_field(weight, "weight", "moe_combine", op_span)?,
+        })
+    }
+
+    fn parse_op_attention_decode(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
+        let mut head_dim = None;
+        let mut q_heads = None;
+        let mut kv_heads = None;
+        let mut kv = None;
+        let mut split_kv = None;
+
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("attention_decode field")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "head_dim" => {
+                    set_once(
+                        &mut head_dim,
+                        self.expect_usize("head_dim")?,
+                        "head_dim",
+                        fspan,
+                    )?;
+                }
+                "q_heads" => {
+                    set_once(
+                        &mut q_heads,
+                        self.expect_usize("q_heads")?,
+                        "q_heads",
+                        fspan,
+                    )?;
+                }
+                "kv_heads" => {
+                    set_once(
+                        &mut kv_heads,
+                        self.expect_usize("kv_heads")?,
+                        "kv_heads",
+                        fspan,
+                    )?;
+                }
+                "kv" => set_once(&mut kv, self.expect_encoding()?, "kv", fspan)?,
+                "split_kv" => {
+                    set_once(
+                        &mut split_kv,
+                        self.expect_usize("split_kv")?,
+                        "split_kv",
+                        fspan,
+                    )?;
+                }
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `attention_decode` field `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+
+        Ok(KernelBody::AttentionDecode {
+            head_dim: require_field(head_dim, "head_dim", "attention_decode", op_span)?,
+            num_q_heads: require_field(q_heads, "q_heads", "attention_decode", op_span)?,
+            num_kv_heads: require_field(kv_heads, "kv_heads", "attention_decode", op_span)?,
+            kv_enc: require_field(kv, "kv", "attention_decode", op_span)?,
+            split_kv: split_kv.unwrap_or(1),
+        })
+    }
+
+    fn parse_op_recurrent_gdn_step(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
+        let mut head_dim = None;
+        let mut heads = None;
+        let mut state = None;
+
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("recurrent_gdn_step field")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "head_dim" => {
+                    set_once(
+                        &mut head_dim,
+                        self.expect_usize("head_dim")?,
+                        "head_dim",
+                        fspan,
+                    )?;
+                }
+                "heads" => set_once(&mut heads, self.expect_usize("heads")?, "heads", fspan)?,
+                "state" => set_once(&mut state, self.expect_encoding()?, "state", fspan)?,
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `recurrent_gdn_step` field `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+
+        Ok(KernelBody::RecurrentGdnStep {
+            head_dim: require_field(head_dim, "head_dim", "recurrent_gdn_step", op_span)?,
+            num_heads: require_field(heads, "heads", "recurrent_gdn_step", op_span)?,
+            state_enc: require_field(state, "state", "recurrent_gdn_step", op_span)?,
+        })
+    }
+
+    fn parse_schedule_block(
+        &mut self,
+        pdl: PdlPolicy,
+        occupancy: OccupancyContract,
+    ) -> Result<TileSchedule, ParseError> {
+        let block_span = self.expect(&TokenKind::LBrace)?;
+        let mut threads = None;
+        let mut rows_per_warp = None;
+        let mut tile = None;
+        let mut split_k = None;
+        let mut vec_bytes = None;
+        let mut unroll = None;
+        let mut load = None;
+        let mut stages = None;
+        let mut preload = None;
+        let mut reduce = None;
+        let mut mma = None;
+
+        while !self.at(&TokenKind::RBrace) {
+            let (field, fspan) = self.expect_ident("schedule field")?;
+            self.expect(&TokenKind::Colon)?;
+            match field.as_str() {
+                "threads" => set_once(&mut threads, self.expect_u32("threads")?, "threads", fspan)?,
+                "rows_per_warp" => set_once(
+                    &mut rows_per_warp,
+                    self.expect_u32("rows_per_warp")?,
+                    "rows_per_warp",
+                    fspan,
+                )?,
+                "tile" => {
+                    self.expect(&TokenKind::LParen)?;
+                    let tm = self.expect_u32("tile_m")?;
+                    self.expect(&TokenKind::Comma)?;
+                    let tn = self.expect_u32("tile_n")?;
+                    self.expect(&TokenKind::Comma)?;
+                    let tk = self.expect_u32("tile_k")?;
+                    if self.at(&TokenKind::Comma) {
+                        self.bump();
+                    }
+                    self.expect(&TokenKind::RParen)?;
+                    set_once(&mut tile, (tm, tn, tk), "tile", fspan)?;
+                }
+                "split_k" => set_once(&mut split_k, self.expect_u32("split_k")?, "split_k", fspan)?,
+                "vec_bytes" => {
+                    set_once(
+                        &mut vec_bytes,
+                        self.expect_u32("vec_bytes")?,
+                        "vec_bytes",
+                        fspan,
+                    )?;
+                }
+                "unroll" => set_once(&mut unroll, self.expect_u32("unroll")?, "unroll", fspan)?,
+                "load" => set_once(&mut load, self.parse_load_policy()?, "load", fspan)?,
+                "stages" => set_once(&mut stages, self.expect_u32("stages")?, "stages", fspan)?,
+                "preload" => set_once(&mut preload, self.expect_u32("preload")?, "preload", fspan)?,
+                "reduce" => set_once(&mut reduce, self.parse_reduce_scope()?, "reduce", fspan)?,
+                "mma" => set_once(&mut mma, self.parse_mma_inst()?, "mma", fspan)?,
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `schedule` field `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBrace)?;
+
+        let (tile_m, tile_n, tile_k) = require_field(tile, "tile", "schedule", block_span)?;
+        Ok(TileSchedule {
+            block_threads: require_field(threads, "threads", "schedule", block_span)?,
+            rows_per_warp: rows_per_warp.unwrap_or(1),
+            tile_m,
+            tile_n,
+            tile_k,
+            split_k: split_k.unwrap_or(1),
+            vec_bytes: vec_bytes.unwrap_or(16),
+            unroll: unroll.unwrap_or(1),
+            load_policy: load.unwrap_or(LoadPolicy::CachedCa),
+            stages: stages.unwrap_or(1),
+            preload_stages: preload.unwrap_or(0),
+            pdl,
+            reduce_scope: reduce.unwrap_or(ReduceScope::Warp),
+            mma: mma.unwrap_or(MmaInst::None),
+            occupancy,
+        })
+    }
+
+    fn parse_load_policy(&mut self) -> Result<LoadPolicy, ParseError> {
+        let (ident, span) = self.expect_ident("load policy")?;
+        match ident.as_str() {
+            "cached_ca" => Ok(LoadPolicy::CachedCa),
+            "streaming_cs" => Ok(LoadPolicy::StreamingCs),
+            "evict_first_l2" => Ok(LoadPolicy::EvictFirstL2),
+            "cp_async" => Ok(LoadPolicy::CpAsync),
+            "tma_bulk" => Ok(LoadPolicy::TmaBulk),
+            other => Err(ParseError::new(
+                span,
+                format!(
+                    "unknown load policy `{other}`; expected `cached_ca`, `streaming_cs`, `evict_first_l2`, `cp_async`, or `tma_bulk`"
+                ),
+            )),
+        }
+    }
+
+    fn parse_reduce_scope(&mut self) -> Result<ReduceScope, ParseError> {
+        let (ident, span) = self.expect_ident("reduce scope")?;
+        match ident.as_str() {
+            "warp" => Ok(ReduceScope::Warp),
+            "block" => Ok(ReduceScope::Block),
+            "cluster" => {
+                self.expect(&TokenKind::LParen)?;
+                let size = self.expect_u8("cluster size")?;
+                self.expect(&TokenKind::RParen)?;
+                Ok(ReduceScope::Cluster { size })
+            }
+            other => Err(ParseError::new(
+                span,
+                format!(
+                    "unknown reduce scope `{other}`; expected `warp`, `block`, or `cluster(N)`"
+                ),
+            )),
+        }
+    }
+
+    fn parse_mma_inst(&mut self) -> Result<MmaInst, ParseError> {
+        let (ident, span) = self.expect_ident("mma instruction")?;
+        match ident.as_str() {
+            "none" => Ok(MmaInst::None),
+            "cuda_m16n8k16_bf16" => Ok(MmaInst::CudaM16n8k16Bf16),
+            "cuda_m16n8k16_f16" => Ok(MmaInst::CudaM16n8k16F16),
+            "cuda_mxf4nvf4_sm120" => Ok(MmaInst::CudaMxf4Nvf4Sm120),
+            "cuda_mxf8_sm120" => Ok(MmaInst::CudaMxf8Sm120),
+            "metal_simdgroup_8x8" => Ok(MmaInst::MetalSimdgroup8x8),
+            "vulkan_coopmat_16x16" => Ok(MmaInst::VulkanCoopMat16x16),
+            other => Err(ParseError::new(
+                span,
+                format!("unknown mma instruction `{other}`"),
+            )),
+        }
+    }
+
+    fn parse_epilogue_block(&mut self) -> Result<Vec<EpilogueOp>, ParseError> {
+        self.expect(&TokenKind::LBrace)?;
+        let mut ops = Vec::new();
+        while !self.at(&TokenKind::RBrace) {
+            let (name, span) = self.expect_ident("epilogue op")?;
+            self.expect(&TokenKind::LParen)?;
+            let op = match name.as_str() {
+                "scale_outer" => EpilogueOp::ScaleOuter,
+                "add_residual" => EpilogueOp::AddResidual,
+                "bias_add" => EpilogueOp::BiasAdd,
+                "silu" => EpilogueOp::Silu,
+                "silu_mul_gate" => EpilogueOp::SiluMulGate,
+                "gelu" => EpilogueOp::Gelu,
+                "weighted_scatter_add" => EpilogueOp::WeightedScatterAdd,
+                "split_k_atomic_add" => EpilogueOp::SplitKAtomicAdd,
+                "quantize_out" => EpilogueOp::QuantizeOut(self.expect_encoding()?),
+                "clamp" => {
+                    let mut min = None;
+                    let mut max = None;
+                    while !self.at(&TokenKind::RParen) {
+                        let (k, kspan) = self.expect_ident("clamp bound (`min` or `max`)")?;
+                        self.expect(&TokenKind::Eq)?;
+                        match k.as_str() {
+                            "min" => set_once(&mut min, self.expect_f32("min")?, "min", kspan)?,
+                            "max" => set_once(&mut max, self.expect_f32("max")?, "max", kspan)?,
+                            other => {
+                                return Err(ParseError::new(
+                                    kspan,
+                                    format!(
+                                        "unknown `clamp` argument `{other}`; expected `min` or `max`"
+                                    ),
+                                ));
+                            }
+                        }
+                        if self.at(&TokenKind::Comma) {
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    EpilogueOp::Clamp {
+                        min: require_field(min, "min", "clamp", span)?,
+                        max: require_field(max, "max", "clamp", span)?,
+                    }
+                }
+                other => {
+                    return Err(ParseError::new(
+                        span,
+                        format!("unknown epilogue op `{other}`"),
+                    ));
+                }
+            };
+            self.expect(&TokenKind::RParen)?;
+            self.expect(&TokenKind::Semi)?;
+            ops.push(op);
+        }
+        self.expect(&TokenKind::RBrace)?;
+        Ok(ops)
+    }
+
+    fn parse_intrinsic_block(&mut self) -> Result<(String, InlineTarget, Span), ParseError> {
+        let (family, family_span) =
+            self.expect_ident("intrinsic backend (`cuda`, `metal`, `vulkan`, or `cpu`)")?;
+        match family.as_str() {
+            "cuda" => self.parse_intrinsic_cuda(family_span),
+            "metal" => self.parse_intrinsic_metal(family_span),
+            "vulkan" => self.parse_intrinsic_vulkan(family_span),
+            "cpu" => self.parse_intrinsic_cpu(family_span),
+            other => Err(ParseError::new(
+                family_span,
+                format!(
+                    "unknown intrinsic backend `{other}`; expected `cuda`, `metal`, `vulkan`, or `cpu`"
+                ),
+            )),
+        }
+    }
+
+    fn parse_intrinsic_body_members(
+        &mut self,
+        block_span: Span,
+    ) -> Result<(String, String), ParseError> {
+        self.expect(&TokenKind::LBrace)?;
+        let mut helper: Option<String> = None;
+        let mut body: Option<String> = None;
+        while !self.at(&TokenKind::RBrace) {
+            let (member, mspan) = self.expect_ident("intrinsic member (`helper` or `body`)")?;
+            match member.as_str() {
+                "helper" => {
+                    let (s, _) = self.expect_string("helper code string")?;
+                    self.expect(&TokenKind::Semi)?;
+                    set_once(&mut helper, s, "helper", mspan)?;
+                }
+                "body" => {
+                    let (s, _) = self.expect_string("body code string")?;
+                    self.expect(&TokenKind::Semi)?;
+                    set_once(&mut body, s, "body", mspan)?;
+                }
+                other => {
+                    return Err(ParseError::new(
+                        mspan,
+                        format!("unknown intrinsic member `{other}`; expected `helper` or `body`"),
+                    ));
+                }
+            }
+        }
+        self.expect(&TokenKind::RBrace)?;
+        let body = require_field(body, "body", "intrinsic", block_span)?;
+        Ok((helper.unwrap_or_default(), body))
+    }
+
+    fn parse_intrinsic_cuda(
+        &mut self,
+        span: Span,
+    ) -> Result<(String, InlineTarget, Span), ParseError> {
+        let mut arch_key: Option<String> = None;
+        let mut min_sm: Option<u32> = None;
+        let mut uses_pdl: Option<bool> = None;
+        let mut includes: Option<Vec<String>> = None;
+
+        if self.at(&TokenKind::LParen) {
+            self.bump();
+            while !self.at(&TokenKind::RParen) {
+                let (k, kspan) = self.expect_ident("cuda intrinsic option")?;
+                self.expect(&TokenKind::Eq)?;
+                match k.as_str() {
+                    "arch" => {
+                        let (s, _) = self.expect_string("arch key")?;
+                        set_once(&mut arch_key, s, "arch", kspan)?;
+                    }
+                    "min_sm" => set_once(&mut min_sm, self.expect_u32("min_sm")?, "min_sm", kspan)?,
+                    "pdl" => set_once(&mut uses_pdl, self.expect_bool("pdl")?, "pdl", kspan)?,
+                    "includes" => set_once(
+                        &mut includes,
+                        self.parse_string_list("include header")?,
+                        "includes",
+                        kspan,
+                    )?,
+                    other => {
+                        return Err(ParseError::new(
+                            kspan,
+                            format!(
+                                "unknown `intrinsic cuda` option `{other}`; expected `arch`, `min_sm`, `pdl`, or `includes`"
+                            ),
+                        ));
+                    }
+                }
+                if self.at(&TokenKind::Comma) {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RParen)?;
+        }
+
+        let (helper_code, body_code) = self.parse_intrinsic_body_members(span)?;
+        let key = arch_key.unwrap_or_else(|| "cuda".to_owned());
+        Ok((
+            key,
+            InlineTarget::CudaPtx {
+                min_sm: min_sm.unwrap_or(89),
+                includes: includes.unwrap_or_default(),
+                helper_code,
+                body_code,
+                uses_pdl: uses_pdl.unwrap_or(false),
+            },
+            span,
+        ))
+    }
+
+    fn parse_intrinsic_metal(
+        &mut self,
+        span: Span,
+    ) -> Result<(String, InlineTarget, Span), ParseError> {
+        let mut arch_key: Option<String> = None;
+        if self.at(&TokenKind::LParen) {
+            self.bump();
+            while !self.at(&TokenKind::RParen) {
+                let (k, kspan) = self.expect_ident("metal intrinsic option")?;
+                self.expect(&TokenKind::Eq)?;
+                match k.as_str() {
+                    "arch" => {
+                        let (s, _) = self.expect_string("arch key")?;
+                        set_once(&mut arch_key, s, "arch", kspan)?;
+                    }
+                    other => {
+                        return Err(ParseError::new(
+                            kspan,
+                            format!("unknown `intrinsic metal` option `{other}`; expected `arch`"),
+                        ));
+                    }
+                }
+                if self.at(&TokenKind::Comma) {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RParen)?;
+        }
+
+        let (helper_code, body_code) = self.parse_intrinsic_body_members(span)?;
+        let key = arch_key.unwrap_or_else(|| "metal".to_owned());
+        Ok((
+            key,
+            InlineTarget::MetalMsl {
+                helper_code,
+                body_code,
+            },
+            span,
+        ))
+    }
+
+    fn parse_intrinsic_vulkan(
+        &mut self,
+        span: Span,
+    ) -> Result<(String, InlineTarget, Span), ParseError> {
+        let mut arch_key: Option<String> = None;
+        let mut extensions: Option<Vec<String>> = None;
+
+        if self.at(&TokenKind::LParen) {
+            self.bump();
+            while !self.at(&TokenKind::RParen) {
+                let (k, kspan) = self.expect_ident("vulkan intrinsic option")?;
+                self.expect(&TokenKind::Eq)?;
+                match k.as_str() {
+                    "arch" => {
+                        let (s, _) = self.expect_string("arch key")?;
+                        set_once(&mut arch_key, s, "arch", kspan)?;
+                    }
+                    "ext" | "extensions" => set_once(
+                        &mut extensions,
+                        self.parse_string_list("GLSL extension name")?,
+                        "ext",
+                        kspan,
+                    )?,
+                    other => {
+                        return Err(ParseError::new(
+                            kspan,
+                            format!(
+                                "unknown `intrinsic vulkan` option `{other}`; expected `arch` or `ext`"
+                            ),
+                        ));
+                    }
+                }
+                if self.at(&TokenKind::Comma) {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RParen)?;
+        }
+
+        let (helper_code, body_code) = self.parse_intrinsic_body_members(span)?;
+        let key = arch_key.unwrap_or_else(|| "vulkan".to_owned());
+        Ok((
+            key,
+            InlineTarget::VulkanGlsl {
+                extensions: extensions.unwrap_or_default(),
+                helper_code,
+                body_code,
+            },
+            span,
+        ))
+    }
+
+    fn parse_intrinsic_cpu(
+        &mut self,
+        span: Span,
+    ) -> Result<(String, InlineTarget, Span), ParseError> {
+        let mut arch_key: Option<String> = None;
+        let mut target_attr: Option<String> = None;
+        let mut includes: Option<Vec<String>> = None;
+
+        if self.at(&TokenKind::LParen) {
+            self.bump();
+            while !self.at(&TokenKind::RParen) {
+                let (k, kspan) = self.expect_ident("cpu intrinsic option")?;
+                self.expect(&TokenKind::Eq)?;
+                match k.as_str() {
+                    "arch" => {
+                        let (s, _) = self.expect_string("arch key")?;
+                        set_once(&mut arch_key, s, "arch", kspan)?;
+                    }
+                    "target" => {
+                        let (s, _) = self.expect_string("CPU target attribute")?;
+                        set_once(&mut target_attr, s, "target", kspan)?;
+                    }
+                    "includes" => set_once(
+                        &mut includes,
+                        self.parse_string_list("include header")?,
+                        "includes",
+                        kspan,
+                    )?,
+                    other => {
+                        return Err(ParseError::new(
+                            kspan,
+                            format!(
+                                "unknown `intrinsic cpu` option `{other}`; expected `arch`, `target`, or `includes`"
+                            ),
+                        ));
+                    }
+                }
+                if self.at(&TokenKind::Comma) {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RParen)?;
+        }
+
+        let (helper_code, body_code) = self.parse_intrinsic_body_members(span)?;
+        let key = arch_key.unwrap_or_else(|| "cpu".to_owned());
+        Ok((
+            key,
+            InlineTarget::CpuSimd {
+                target_attr,
+                includes: includes.unwrap_or_default(),
+                helper_code,
+                body_code,
+            },
+            span,
+        ))
+    }
+}
+
+fn set_once<T>(slot: &mut Option<T>, val: T, name: &str, span: Span) -> Result<(), ParseError> {
+    if slot.is_some() {
+        return Err(ParseError::new(span, format!("duplicate field `{name}`")));
+    }
+    *slot = Some(val);
+    Ok(())
+}
+
+fn require_field<T>(
+    slot: Option<T>,
+    field: &str,
+    container: &str,
+    span: Span,
+) -> Result<T, ParseError> {
+    slot.ok_or_else(|| {
+        ParseError::new(
+            span,
+            format!("missing required field `{field}` in `{container}`"),
+        )
+    })
+}
+
+fn parse_encoding(ident: &str, span: Span) -> Result<QuantEncoding, ParseError> {
+    match ident {
+        "f32" => Ok(QuantEncoding::F32),
+        "bf16" => Ok(QuantEncoding::Bf16),
+        "f16" => Ok(QuantEncoding::F16),
+        "fp8_e4m3" => Ok(QuantEncoding::Fp8E4m3),
+        "mxfp8" => Ok(QuantEncoding::Mxfp8),
+        "nvfp4" => Ok(QuantEncoding::Nvfp4),
+        "int4_g32" => Ok(QuantEncoding::Int4G32),
+        "int4_g64" => Ok(QuantEncoding::Int4G64),
+        "i32" => Ok(QuantEncoding::I32),
+        "u32" => Ok(QuantEncoding::U32),
+        other => Err(ParseError::new(
+            span,
+            format!(
+                "unknown encoding `{other}`; expected `f32`, `bf16`, `f16`, `fp8_e4m3`, `mxfp8`, `nvfp4`, `int4_g32`, `int4_g64`, `i32`, or `u32`"
+            ),
+        )),
+    }
+}
+
+fn parse_arg_role(ident: &str, span: Span) -> Result<ArgRole, ParseError> {
+    match ident {
+        "weight" => Ok(ArgRole::ReadOnlyWeight),
+        "act" => Ok(ArgRole::ActivationIn),
+        "out" => Ok(ArgRole::Output),
+        "scratch" => Ok(ArgRole::Scratch),
+        "state" => Ok(ArgRole::State),
+        "meta" => Ok(ArgRole::Metadata),
+        other => Err(ParseError::new(
+            span,
+            format!(
+                "unknown parameter role `{other}`; expected `weight`, `act`, `out`, `scratch`, `state`, `meta`, or `param`"
+            ),
+        )),
+    }
+}
+
+pub(super) const fn default_read_only(role: ArgRole) -> bool {
+    matches!(
+        role,
+        ArgRole::ReadOnlyWeight | ArgRole::ActivationIn | ArgRole::Metadata
+    )
+}
+
+fn lam_scalar_to_c_type(ty: &str) -> &str {
+    match ty {
+        "i32" => "int",
+        "f32" => "float",
+        "u32" => "uint32_t",
+        "i64" => "int64_t",
+        "u64" => "uint64_t",
+        "usize" => "size_t",
+        other => other,
+    }
+}

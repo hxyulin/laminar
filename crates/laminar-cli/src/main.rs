@@ -1,6 +1,6 @@
-//! `laminar` CLI binary for listing, validating, exporting, and lowering Tile-Schedule DSL
-//! kernels (`list`, `emit`, `validate`, `export-stdlib`) and planning fused `ModelGraph`
-//! activation arenas (`graph`).
+//! `laminar` CLI binary for listing, checking, formatting, exporting, and lowering `.lam`
+//! Tile-Schedule DSL kernels (`list`, `emit`, `check`, `fmt`, `export-stdlib`) and planning
+//! fused `ModelGraph` activation arenas (`graph`).
 
 use std::{
     fs,
@@ -8,12 +8,13 @@ use std::{
     process::ExitCode,
 };
 
-use anyhow::{Context as _, bail};
+use anyhow::{Context as _, bail, ensure};
 use clap::{Arg, ArgAction, Command, ValueHint, value_parser};
 use laminar_core::{
     ModelConfig,
     dsl::{KernelProgram, KernelStdlib, TargetArch},
     graph,
+    lang::{format_lam_file, parse_lam},
 };
 
 fn stdlib_arg() -> Arg {
@@ -22,16 +23,18 @@ fn stdlib_arg() -> Arg {
         .value_name("DIR")
         .value_hint(ValueHint::DirPath)
         .value_parser(value_parser!(PathBuf))
-        .help(
-            "Load additional KernelProgram *.json specs from DIR (also honors LAMINAR_STDLIB_PATH)",
-        )
+        .help("Load additional *.lam kernel files from DIR (also honors LAMINAR_STDLIB_PATH)")
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Declarative clap CLI specification for all laminar subcommands."
+)]
 fn command() -> Command {
     Command::new("laminar")
         .bin_name("laminar")
         .version(env!("CARGO_PKG_VERSION"))
-        .about("Tile-Schedule Kernel DSL compiler and ModelGraph fusion/arena planner")
+        .about("Laminar .lam kernel compiler, formatter, and ModelGraph fusion/arena planner")
         .subcommand_required(true)
         .arg_required_else_help(true)
         .subcommands([
@@ -39,11 +42,11 @@ fn command() -> Command {
                 .about("List registered KernelStdlib programs and supported target architectures")
                 .arg(stdlib_arg()),
             Command::new("emit")
-                .about("Lower a stdlib kernel or JSON KernelProgram to backend source code")
+                .about("Lower a stdlib kernel or .lam file to backend source code")
                 .arg(
                     Arg::new("spec")
-                        .value_name("STDLIB_OR_JSON")
-                        .help("KernelStdlib program name or path to a KernelProgram JSON file")
+                        .value_name("NAME_OR_LAM")
+                        .help("KernelStdlib program name or path to a .lam kernel file")
                         .required(true),
                 )
                 .arg(
@@ -53,6 +56,12 @@ fn command() -> Command {
                         .value_parser(value_parser!(TargetArch))
                         .help("Target architecture (cuda-sm89, cuda-sm120a, metal, vulkan, cpu-avx512, cpu-avx2, cpu-neon)")
                         .required(true),
+                )
+                .arg(
+                    Arg::new("kernel")
+                        .long("kernel")
+                        .value_name("NAME")
+                        .help("Select a specific kernel name when emitting from a multi-kernel .lam file"),
                 )
                 .arg(
                     Arg::new("out")
@@ -75,12 +84,14 @@ fn command() -> Command {
                         .help("Emit full EmittedKernelSource metadata + source as JSON"),
                 )
                 .arg(stdlib_arg()),
-            Command::new("validate")
-                .about("Validate a stdlib kernel or KernelProgram JSON spec against target hardware invariants")
+            Command::new("check")
+                .alias("validate")
+                .about("Parse and validate .lam file(s) or stdlib kernels with line:col diagnostics")
                 .arg(
-                    Arg::new("spec")
-                        .value_name("STDLIB_OR_JSON")
-                        .help("KernelStdlib program name or path to a KernelProgram JSON file")
+                    Arg::new("specs")
+                        .value_name("FILE_OR_NAME")
+                        .help("One or more .lam files or KernelStdlib program names")
+                        .num_args(1..)
                         .required(true),
                 )
                 .arg(
@@ -88,19 +99,44 @@ fn command() -> Command {
                         .long("arch")
                         .value_name("ARCH")
                         .value_parser(value_parser!(TargetArch))
-                        .help("Target architecture to validate against")
-                        .required(true),
+                        .help("Optional target architecture to validate hardware invariants against"),
                 )
                 .arg(stdlib_arg()),
+            Command::new("fmt")
+                .about("Format .lam kernel source file(s) canonically")
+                .arg(
+                    Arg::new("files")
+                        .value_name("FILE")
+                        .value_hint(ValueHint::FilePath)
+                        .value_parser(value_parser!(PathBuf))
+                        .help("One or more .lam files to format")
+                        .num_args(1..)
+                        .required(true),
+                )
+                .arg(
+                    Arg::new("write")
+                        .short('w')
+                        .long("write")
+                        .action(ArgAction::SetTrue)
+                        .conflicts_with("check")
+                        .help("Write formatted output back to files in place"),
+                )
+                .arg(
+                    Arg::new("check")
+                        .long("check")
+                        .action(ArgAction::SetTrue)
+                        .conflicts_with("write")
+                        .help("Exit non-zero if any file is not canonically formatted"),
+                ),
             Command::new("export-stdlib")
-                .about("Export all registered KernelStdlib programs as human-readable JSON specs")
+                .about("Export all registered KernelStdlib programs as canonical .lam files")
                 .arg(
                     Arg::new("out_dir")
                         .long("out-dir")
                         .value_name("DIR")
                         .value_hint(ValueHint::DirPath)
                         .value_parser(value_parser!(PathBuf))
-                        .help("Destination directory where <name>.json files will be written")
+                        .help("Destination directory where <name>.lam files will be written")
                         .required(true),
                 )
                 .arg(stdlib_arg()),
@@ -187,21 +223,39 @@ fn main() -> ExitCode {
             let arch = sub_m
                 .remove_one::<TargetArch>("arch")
                 .expect("--arch is required");
+            let kernel_name = sub_m.remove_one::<String>("kernel");
             let out_path = sub_m.remove_one::<PathBuf>("out");
             let adapt = sub_m.get_flag("adapt");
             let json = sub_m.get_flag("json");
-            load_stdlib(stdlib_dir.as_deref())
-                .and_then(|stdlib| run_emit(&stdlib, &spec, arch, out_path.as_deref(), adapt, json))
+            load_stdlib(stdlib_dir.as_deref()).and_then(|stdlib| {
+                run_emit(
+                    &stdlib,
+                    &spec,
+                    arch,
+                    kernel_name.as_deref(),
+                    out_path.as_deref(),
+                    adapt,
+                    json,
+                )
+            })
         }
-        "validate" => {
+        "check" => {
             let stdlib_dir = sub_m.remove_one::<PathBuf>("stdlib");
-            let spec = sub_m
-                .remove_one::<String>("spec")
-                .expect("spec is required");
-            let arch = sub_m
-                .remove_one::<TargetArch>("arch")
-                .expect("--arch is required");
-            load_stdlib(stdlib_dir.as_deref()).and_then(|stdlib| run_validate(&stdlib, &spec, arch))
+            let specs: Vec<String> = sub_m
+                .remove_many::<String>("specs")
+                .expect("at least one spec is required")
+                .collect();
+            let arch = sub_m.remove_one::<TargetArch>("arch");
+            load_stdlib(stdlib_dir.as_deref()).and_then(|stdlib| run_check(&stdlib, &specs, arch))
+        }
+        "fmt" => {
+            let files: Vec<PathBuf> = sub_m
+                .remove_many::<PathBuf>("files")
+                .expect("at least one file is required")
+                .collect();
+            let write = sub_m.get_flag("write");
+            let check = sub_m.get_flag("check");
+            run_fmt(&files, write, check)
         }
         "export-stdlib" => {
             let stdlib_dir = sub_m.remove_one::<PathBuf>("stdlib");
@@ -283,19 +337,52 @@ fn run_list(stdlib: &KernelStdlib) {
     }
 }
 
-fn load_program(stdlib: &KernelStdlib, spec: &str) -> anyhow::Result<KernelProgram> {
+fn parse_lam_file(path: &Path) -> anyhow::Result<Vec<KernelProgram>> {
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("reading .lam source from {}", path.display()))?;
+    parse_lam(&text).map_err(|err| anyhow::anyhow!("{}:{err}", path.display()))
+}
+
+fn load_program(
+    stdlib: &KernelStdlib,
+    spec: &str,
+    kernel_name: Option<&str>,
+) -> anyhow::Result<KernelProgram> {
     if let Some(prog) = stdlib.get(spec) {
         return Ok(prog.clone());
     }
     let path = Path::new(spec);
     if path.is_file() {
-        let text = fs::read_to_string(path)
-            .with_context(|| format!("reading KernelProgram JSON from {}", path.display()))?;
-        return KernelProgram::from_json(&text)
-            .with_context(|| format!("parsing KernelProgram JSON from {}", path.display()));
+        let programs = parse_lam_file(path)?;
+        ensure!(
+            !programs.is_empty(),
+            "{}: file contains no `kernel` definitions",
+            path.display()
+        );
+        if let Some(target_name) = kernel_name {
+            return programs
+                .into_iter()
+                .find(|p| p.name == target_name)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{}: kernel `{target_name}` not found in file",
+                        path.display()
+                    )
+                });
+        }
+        if programs.len() == 1 {
+            return Ok(programs.into_iter().next().expect("single program"));
+        }
+        let names: Vec<&str> = programs.iter().map(|p| p.name.as_str()).collect();
+        bail!(
+            "{} defines {} kernels ({}); pass `--kernel <name>` to select one",
+            path.display(),
+            names.len(),
+            names.join(", ")
+        );
     }
     bail!(
-        "unknown stdlib kernel or missing JSON file {spec:?}; run `laminar list` to see available programs"
+        "unknown stdlib kernel or missing .lam file {spec:?}; run `laminar list` to see available programs"
     );
 }
 
@@ -303,11 +390,12 @@ fn run_emit(
     stdlib: &KernelStdlib,
     spec: &str,
     arch: TargetArch,
+    kernel_name: Option<&str>,
     out_path: Option<&Path>,
     adapt: bool,
     json: bool,
 ) -> anyhow::Result<()> {
-    let mut program = load_program(stdlib, spec)?;
+    let mut program = load_program(stdlib, spec, kernel_name)?;
     if adapt {
         program = program.adapted_for(arch);
     }
@@ -346,27 +434,99 @@ fn run_emit(
     Ok(())
 }
 
-fn run_validate(stdlib: &KernelStdlib, spec: &str, arch: TargetArch) -> anyhow::Result<()> {
-    let program = load_program(stdlib, spec)?;
-    program.validate(arch)?;
-    let smem = program.schedule.estimate_smem_bytes(&program.body);
-    println!(
-        "ok: {} ({}) is valid for {arch} (block={}, stages={}, preload={}, pdl={}, est_smem={}B)",
-        program.name,
-        program.body.kind_name(),
-        program.schedule.block_threads,
-        program.schedule.stages,
-        program.schedule.preload_stages,
-        program.schedule.pdl.enabled,
-        smem,
-    );
+fn run_check(
+    stdlib: &KernelStdlib,
+    specs: &[String],
+    arch: Option<TargetArch>,
+) -> anyhow::Result<()> {
+    for spec in specs {
+        let path = Path::new(spec);
+        let programs = if path.is_file() {
+            let parsed = parse_lam_file(path)?;
+            ensure!(
+                !parsed.is_empty(),
+                "{}: file contains no `kernel` definitions",
+                path.display()
+            );
+            parsed
+        } else if let Some(prog) = stdlib.get(spec) {
+            vec![prog.clone()]
+        } else {
+            bail!(
+                "unknown stdlib kernel or missing .lam file {spec:?}; run `laminar list` to see available programs"
+            );
+        };
+
+        for program in programs {
+            if let Some(target_arch) = arch {
+                program.validate(target_arch)?;
+                let smem = program.schedule.estimate_smem_bytes(&program.body);
+                println!(
+                    "ok: {} ({}) is valid for {target_arch} (block={}, stages={}, preload={}, pdl={}, est_smem={}B)",
+                    program.name,
+                    program.body.kind_name(),
+                    program.schedule.block_threads,
+                    program.schedule.stages,
+                    program.schedule.preload_stages,
+                    program.schedule.pdl.enabled,
+                    smem,
+                );
+            } else {
+                program.validate_structural()?;
+                let smem = program.schedule.estimate_smem_bytes(&program.body);
+                println!(
+                    "ok: {} ({}) syntax & schedule valid (block={}, stages={}, preload={}, pdl={}, est_smem={}B)",
+                    program.name,
+                    program.body.kind_name(),
+                    program.schedule.block_threads,
+                    program.schedule.stages,
+                    program.schedule.preload_stages,
+                    program.schedule.pdl.enabled,
+                    smem,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_fmt(files: &[PathBuf], write: bool, check: bool) -> anyhow::Result<()> {
+    let mut unformatted = Vec::new();
+    for path in files {
+        let original = fs::read_to_string(path)
+            .with_context(|| format!("reading .lam source from {}", path.display()))?;
+        let programs =
+            parse_lam(&original).map_err(|err| anyhow::anyhow!("{}:{err}", path.display()))?;
+        let formatted = format_lam_file(&programs);
+        if check {
+            if original != formatted {
+                eprintln!("{}: needs formatting", path.display());
+                unformatted.push(path.display().to_string());
+            }
+        } else if write {
+            if original != formatted {
+                fs::write(path, &formatted)
+                    .with_context(|| format!("writing formatted .lam to {}", path.display()))?;
+                eprintln!("formatted {}", path.display());
+            }
+        } else {
+            print!("{formatted}");
+        }
+    }
+    if check && !unformatted.is_empty() {
+        bail!(
+            "{} file(s) need formatting ({}); run `laminar fmt --write`",
+            unformatted.len(),
+            unformatted.join(", ")
+        );
+    }
     Ok(())
 }
 
 fn run_export_stdlib(stdlib: &KernelStdlib, out_dir: &Path) -> anyhow::Result<()> {
-    let count = stdlib.export_json_dir(out_dir)?;
+    let count = stdlib.export_lam_dir(out_dir)?;
     println!(
-        "exported {count} KernelStdlib JSON specs to {}",
+        "exported {count} KernelStdlib .lam files to {}",
         out_dir.display()
     );
     Ok(())
@@ -446,15 +606,23 @@ mod tests {
         assert!(sub_m.get_flag("adapt"));
         assert!(sub_m.get_flag("json"));
 
-        let vm = command()
-            .try_get_matches_from(["laminar", "validate", "/tmp/kernel.json", "--arch", "metal"])
-            .expect("validate should parse");
-        let (vsub, vsub_m) = vm.subcommand().expect("validate");
-        assert_eq!(vsub, "validate");
+        let cm = command()
+            .try_get_matches_from(["laminar", "check", "/tmp/kernel.lam", "--arch", "metal"])
+            .expect("check should parse");
+        let (csub, csub_m) = cm.subcommand().expect("check");
+        assert_eq!(csub, "check");
         assert_eq!(
-            vsub_m.get_one::<TargetArch>("arch"),
+            csub_m.get_one::<TargetArch>("arch"),
             Some(&TargetArch::Metal)
         );
+
+        let fm = command()
+            .try_get_matches_from(["laminar", "fmt", "--check", "stdlib/qwen4_decode.lam"])
+            .expect("fmt should parse");
+        let (fsub, fsub_m) = fm.subcommand().expect("fmt");
+        assert_eq!(fsub, "fmt");
+        assert!(fsub_m.get_flag("check"));
+        assert!(!fsub_m.get_flag("write"));
 
         let em = command()
             .try_get_matches_from(["laminar", "export-stdlib", "--out-dir", "/tmp/dsl_stdlib"])
@@ -496,7 +664,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_emit_export_stdlib_and_graph_roundtrip_on_disk() {
+    fn check_fmt_emit_export_stdlib_and_graph_roundtrip_on_disk() {
         let dir = tempfile::tempdir().expect("tempdir");
         let stdlib = KernelStdlib::with_builtins();
         assert_eq!(stdlib.len(), 12);
@@ -507,21 +675,51 @@ mod tests {
         let loaded_count = reloaded.load_dir(&export_dir).expect("reload exported dir");
         assert_eq!(loaded_count, 12);
 
-        let spec_path = export_dir.join("qwen4_nvfp4_gemv_k2048.json");
-        let spec_str = spec_path.to_str().expect("utf8 path");
-        assert!(run_validate(&reloaded, spec_str, TargetArch::CudaSm89).is_err());
-        run_validate(&reloaded, spec_str, TargetArch::CudaSm120a).expect("valid on sm_120a");
+        let spec_path = export_dir.join("qwen4_nvfp4_gemv_k2048.lam");
+        let spec_str = spec_path.to_str().expect("utf8 path").to_owned();
+        run_check(&reloaded, std::slice::from_ref(&spec_str), None)
+            .expect("structural check succeeds");
+        assert!(
+            run_check(
+                &reloaded,
+                std::slice::from_ref(&spec_str),
+                Some(TargetArch::CudaSm89)
+            )
+            .is_err()
+        );
+        run_check(
+            &reloaded,
+            std::slice::from_ref(&spec_str),
+            Some(TargetArch::CudaSm120a),
+        )
+        .expect("valid on sm_120a");
 
+        // Verify `fmt --check` passes on exported canonical file, detects messy formatting, and `--write` fixes it.
+        run_fmt(std::slice::from_ref(&spec_path), false, true).expect("exported .lam is formatted");
+        let messy_path = dir.path().join("messy.lam");
+        fs::write(
+            &messy_path,
+            "kernel messy { op moe_combine(hidden=64, top_k=4, weight=nvfp4); schedule { threads: 128, tile: (16, 1, 64) } }\n",
+        )
+        .expect("write messy.lam");
+        assert!(run_fmt(std::slice::from_ref(&messy_path), false, true).is_err());
+        run_fmt(std::slice::from_ref(&messy_path), true, false).expect("fmt --write");
+        run_fmt(std::slice::from_ref(&messy_path), false, true)
+            .expect("fmt --check passes after --write");
+
+        // Verify emitting directly from a .lam file works.
         let out_path = dir.path().join("down_combine_sm89.cu");
+        let dc_lam = export_dir.join("stdlib_qwen4_experts_down_combine_nvfp4_decode.lam");
         run_emit(
             &reloaded,
-            "stdlib_qwen4_experts_down_combine_nvfp4_decode",
+            dc_lam.to_str().expect("utf8 path"),
             TargetArch::CudaSm89,
+            None,
             Some(&out_path),
             true,
             false,
         )
-        .expect("adapted emit succeeds");
+        .expect("adapted emit from .lam succeeds");
         let emitted = fs::read_to_string(&out_path).expect("read emitted cu");
         assert!(emitted.contains("void qwen4_experts_down_combine_nvfp4_decode("));
         assert!(emitted.contains("e2m1x2_to_f16x2_sm89"));
