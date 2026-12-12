@@ -64,7 +64,7 @@ kernel qwen4_nvfp4_gate_up_swiglu {
 
 #[doc("Drop-in ABI-compatible Qwen 4 35B-A3B decode NVFP4 routed expert gate+up+SwiGLU (K=2048, N=512, top_k=8), zero SMEM, PDL-safe, 100% bit-exact.")]
 #[pdl(wait_after_preload = false, trigger = early_stage(0))]
-#[occupancy(min_blocks = 8, max_spills = 0)]
+#[occupancy(min_blocks = 6, max_spills = 0)]
 kernel qwen4_experts_gate_up_nvfp4_decode {
     op swiglu_fused(
         hidden = 2048,
