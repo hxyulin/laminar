@@ -544,7 +544,7 @@ kernel sample_gemv {
         //    for all 11 hot Qwen 4 decode kernels in stdlib/qwen4_hot_decode.lam.
         let hot_src = include_str!("../../../../stdlib/qwen4_hot_decode.lam");
         let hot_mod = parse_lam_module(hot_src).expect("parse stdlib/qwen4_hot_decode.lam");
-        assert_eq!(hot_mod.kernels.len(), 11);
+        assert_eq!(hot_mod.kernels.len(), 18);
         let formatted_hot = format_lam_module(&hot_mod);
         let reparsed_hot = parse_lam_module(&formatted_hot).expect("reparse formatted hot decode");
         assert_eq!(hot_mod, reparsed_hot);

@@ -568,6 +568,52 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
          __device__ __forceinline__ __nv_bfloat16 f32_to_bf16(float x) {{ return __float2bfloat16_rn(x); }}\n\
          __device__ __forceinline__ float sigmoidf_fast(float x) {{ return 1.0f / (1.0f + expf(-x)); }}\n\
          __device__ __forceinline__ float siluf(float x) {{ return x * sigmoidf_fast(x); }}\n\
+         __device__ __forceinline__ float softplusf(float x) {{ return (x > 20.0f) ? x : log1pf(expf(x)); }}\n\
+         \n\
+         __device__ __forceinline__ uint16_t ld_global_cs_u16(const void* p) {{\n\
+             uint16_t v;\n\
+             asm volatile(\"ld.global.cs.u16 %0, [%1];\" : \"=h\"(v) : \"l\"(p));\n\
+             return v;\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ void st_global_cs_u16(void* p, uint16_t v) {{\n\
+             asm volatile(\"st.global.cs.u16 [%0], %1;\" : : \"l\"(p), \"h\"(v) : \"memory\");\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ float2 e4m3x2_to_float2(uint32_t pair) {{\n\
+             const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(\n\
+                 static_cast<__nv_fp8x2_storage_t>(pair), __NV_E4M3);\n\
+             return __half22float2(__half2(h));\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2_scaled(uint32_t pair, uint32_t scale_pair) {{\n\
+             const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(\n\
+                 static_cast<__nv_fp8x2_storage_t>(pair), __NV_E4M3);\n\
+             const uint32_t u = static_cast<uint32_t>(h.x) | (static_cast<uint32_t>(h.y) << 16);\n\
+             const uint32_t scaled = ((u & 0x7fff7fffu) >> 3) | (u & 0x80008000u);\n\
+             return bf16x2_mul(scaled, scale_pair);\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ uint16_t pack_e4m3x2_f32(float a, float b) {{\n\
+             return static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(a, b), __NV_SATFINITE, __NV_E4M3));\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ float2 unpack_e4m3x2_scaled(uint16_t raw, float s0, float s1) {{\n\
+             const float2 v = e4m3x2_to_float2(static_cast<uint32_t>(raw));\n\
+             return make_float2(v.x * s0, v.y * s1);\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* p) {{\n\
+             asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%0,%1,%2,%3}}, [%4];\"\n\
+                          : \"=r\"(r[0]), \"=r\"(r[1]), \"=r\"(r[2]), \"=r\"(r[3])\n\
+                          : \"r\"(smem_addr(p)));\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ void ldmatrix_x4_trans(uint32_t (&r)[4], const void* p) {{\n\
+             asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{%0,%1,%2,%3}}, [%4];\"\n\
+                          : \"=r\"(r[0]), \"=r\"(r[1]), \"=r\"(r[2]), \"=r\"(r[3])\n\
+                          : \"r\"(smem_addr(p)));\n\
+         }}\n\
          \n\
          // Exact 4-way ILP 16-element E2M1 x BF16 dot product matching qwen4.cu bit-for-bit.\n\
          __device__ __forceinline__ float dot16_e2m1_bf16(\n\
