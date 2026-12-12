@@ -70,6 +70,8 @@ pub enum DType {
     Int4,
     /// Unsigned 32-bit integer (4 B/elem).
     U32,
+    /// Unsigned 64-bit integer / device pointer table entry (8 B/elem).
+    U64,
     /// Signed 32-bit integer (4 B/elem).
     I32,
 }
@@ -80,6 +82,7 @@ impl DType {
     #[must_use]
     pub const fn bytes_for(self, elems: usize) -> usize {
         match self {
+            Self::U64 => elems.saturating_mul(8),
             Self::F32 | Self::U32 | Self::I32 => elems.saturating_mul(4),
             Self::Bf16 | Self::F16 => elems.saturating_mul(2),
             Self::Fp8E4m3 => elems,
@@ -142,6 +145,7 @@ impl DType {
             Self::Nvfp4 => "nvfp4",
             Self::Int4 => "int4",
             Self::U32 => "u32",
+            Self::U64 => "u64",
             Self::I32 => "i32",
         }
     }

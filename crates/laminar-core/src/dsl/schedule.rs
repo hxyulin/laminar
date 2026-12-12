@@ -375,8 +375,9 @@ impl TileSchedule {
             self.stages
         );
         ensure!(
-            self.occupancy.min_blocks_per_sm >= 1,
-            "occupancy.min_blocks_per_sm must be >= 1"
+            self.occupancy.min_blocks_per_sm <= 32,
+            "occupancy.min_blocks_per_sm ({}) must be <= 32 (0 = auto/omit __launch_bounds__)",
+            self.occupancy.min_blocks_per_sm
         );
         ensure!(
             self.occupancy.max_spills == 0,
@@ -536,7 +537,6 @@ impl TileSchedule {
         s.unroll = s.unroll.max(1);
         s.stages = s.stages.max(1);
         s.preload_stages = s.preload_stages.min(s.stages);
-        s.occupancy.min_blocks_per_sm = s.occupancy.min_blocks_per_sm.max(1);
         s.occupancy.max_spills = 0;
 
         match arch {

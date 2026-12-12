@@ -594,6 +594,7 @@ pub const fn encoding_to_dtype(enc: QuantEncoding) -> DType {
         QuantEncoding::Int4G32 | QuantEncoding::Int4G64 => DType::Int4,
         QuantEncoding::I32 => DType::I32,
         QuantEncoding::U32 => DType::U32,
+        QuantEncoding::U64 => DType::U64,
     }
 }
 

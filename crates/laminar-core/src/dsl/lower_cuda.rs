@@ -255,6 +255,17 @@ fn cluster_attr(sched: &TileSchedule, is_sm89: bool) -> String {
     }
 }
 
+fn launch_bounds_attr(sched: &TileSchedule) -> String {
+    if sched.occupancy.min_blocks_per_sm == 0 {
+        String::new()
+    } else {
+        format!(
+            "__launch_bounds__({}, {})",
+            sched.block_threads, sched.occupancy.min_blocks_per_sm
+        )
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "Emits self-contained CUDA PTX helper prologue matching Siphon headers."
@@ -880,10 +891,9 @@ fn emit_quant_gemv(
 
     let _ = writeln!(
         out,
-        "\nextern \"C\" __global__ {}__launch_bounds__({}, {})\nvoid {sym}(\n    {}\n) {{",
+        "\nextern \"C\" __global__ {}{}\nvoid {sym}(\n    {}\n) {{",
         cluster_attr(sched, is_sm89),
-        sched.block_threads,
-        sched.occupancy.min_blocks_per_sm,
+        launch_bounds_attr(sched),
         params.join(",\n    ")
     );
     let _ = writeln!(
@@ -960,7 +970,7 @@ fn emit_quant_gemv(
         }
         QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => "static_cast<size_t>(K)",
         QuantEncoding::Bf16 | QuantEncoding::F16 => "static_cast<size_t>(K) * 2",
-        QuantEncoding::F32 | QuantEncoding::I32 | QuantEncoding::U32 => {
+        QuantEncoding::F32 | QuantEncoding::I32 | QuantEncoding::U32 | QuantEncoding::U64 => {
             "static_cast<size_t>(K) * 4"
         }
     };
@@ -1234,7 +1244,7 @@ fn emit_cuda_gemv_chunk_body(out: &mut String, weight_enc: QuantEncoding, load_c
             );
             ""
         }
-        QuantEncoding::F32 | QuantEncoding::I32 | QuantEncoding::U32 => {
+        QuantEncoding::F32 | QuantEncoding::I32 | QuantEncoding::U32 | QuantEncoding::U64 => {
             "        auto accumulate_chunk = [&](uint4 wv, int vec_idx) {\n\
                  const int col0 = vec_idx * 4;\n\
                  const float4 wf = *reinterpret_cast<const float4*>(&wv);\n\
@@ -1355,10 +1365,9 @@ fn emit_tiled_gemm(
 
     let _ = writeln!(
         out,
-        "\nextern \"C\" __global__ {}__launch_bounds__({}, {})\nvoid {sym}(\n    {}\n) {{",
+        "\nextern \"C\" __global__ {}{}\nvoid {sym}(\n    {}\n) {{",
         cluster_attr(sched, is_sm89),
-        sched.block_threads,
-        sched.occupancy.min_blocks_per_sm,
+        launch_bounds_attr(sched),
         params.join(",\n    ")
     );
     let _ = writeln!(
@@ -1626,10 +1635,9 @@ fn emit_tiled_gemm_mxf4nvf4(
     let use_cp_async = sched.load_policy == LoadPolicy::CpAsync && stages >= 2;
     let _ = writeln!(
         out,
-        "\nextern \"C\" __global__ {}__launch_bounds__({}, {})\nvoid {sym}(\n    {}\n) {{",
+        "\nextern \"C\" __global__ {}{}\nvoid {sym}(\n    {}\n) {{",
         cluster_attr(sched, is_sm89),
-        sched.block_threads,
-        sched.occupancy.min_blocks_per_sm,
+        launch_bounds_attr(sched),
         params.join(",\n    ")
     );
     let _ = writeln!(
@@ -1900,10 +1908,9 @@ fn emit_rms_norm(
 
     let _ = writeln!(
         out,
-        "\nextern \"C\" __global__ {}__launch_bounds__({}, {})\nvoid {sym}(\n    {}\n) {{",
+        "\nextern \"C\" __global__ {}{}\nvoid {sym}(\n    {}\n) {{",
         cluster_attr(sched, is_sm89),
-        sched.block_threads,
-        sched.occupancy.min_blocks_per_sm,
+        launch_bounds_attr(sched),
         params.join(",\n    ")
     );
     let _ = writeln!(
@@ -2083,17 +2090,16 @@ fn emit_swiglu_fused(
         }
         QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => "static_cast<size_t>(hidden)",
         QuantEncoding::Bf16 | QuantEncoding::F16 => "static_cast<size_t>(hidden) * 2",
-        QuantEncoding::F32 | QuantEncoding::I32 | QuantEncoding::U32 => {
+        QuantEncoding::F32 | QuantEncoding::I32 | QuantEncoding::U32 | QuantEncoding::U64 => {
             "static_cast<size_t>(hidden) * 4"
         }
     };
 
     let _ = writeln!(
         out,
-        "\nextern \"C\" __global__ {}__launch_bounds__({}, {})\nvoid {sym}(\n    {}\n) {{",
+        "\nextern \"C\" __global__ {}{}\nvoid {sym}(\n    {}\n) {{",
         cluster_attr(sched, is_sm89),
-        sched.block_threads,
-        sched.occupancy.min_blocks_per_sm,
+        launch_bounds_attr(sched),
         params.join(",\n    ")
     );
     let _ = writeln!(
@@ -2521,10 +2527,9 @@ fn emit_moe_combine(
 
     let _ = writeln!(
         out,
-        "\nextern \"C\" __global__ {}__launch_bounds__({}, {})\nvoid {sym}(\n    {}\n) {{",
+        "\nextern \"C\" __global__ {}{}\nvoid {sym}(\n    {}\n) {{",
         cluster_attr(sched, is_sm89),
-        sched.block_threads,
-        sched.occupancy.min_blocks_per_sm,
+        launch_bounds_attr(sched),
         params.join(",\n    ")
     );
     let _ = writeln!(
@@ -2658,10 +2663,9 @@ fn emit_attention_decode(
 
     let _ = writeln!(
         out,
-        "\nextern \"C\" __global__ {}__launch_bounds__({}, {})\nvoid {sym}(\n    {}\n) {{",
+        "\nextern \"C\" __global__ {}{}\nvoid {sym}(\n    {}\n) {{",
         cluster_attr(sched, is_sm89),
-        sched.block_threads,
-        sched.occupancy.min_blocks_per_sm,
+        launch_bounds_attr(sched),
         params.join(",\n    ")
     );
     let _ = writeln!(
@@ -2807,10 +2811,9 @@ fn emit_recurrent_gdn(
 
     let _ = writeln!(
         out,
-        "\nextern \"C\" __global__ {}__launch_bounds__({}, {})\nvoid {sym}(\n    {}\n) {{",
+        "\nextern \"C\" __global__ {}{}\nvoid {sym}(\n    {}\n) {{",
         cluster_attr(sched, is_sm89),
-        sched.block_threads,
-        sched.occupancy.min_blocks_per_sm,
+        launch_bounds_attr(sched),
         params.join(",\n    ")
     );
     let _ = writeln!(
@@ -2978,10 +2981,9 @@ fn emit_custom_cuda(
 
     let _ = writeln!(
         out,
-        "\nextern \"C\" __global__ {}__launch_bounds__({}, {})\nvoid {sym}(\n    {}\n) {{",
+        "\nextern \"C\" __global__ {}{}\nvoid {sym}(\n    {}\n) {{",
         cluster_attr(sched, is_sm89),
-        sched.block_threads,
-        sched.occupancy.min_blocks_per_sm,
+        launch_bounds_attr(sched),
         params.join(",\n    ")
     );
 

@@ -2026,10 +2026,11 @@ fn parse_encoding(ident: &str, span: Span) -> Result<QuantEncoding, ParseError> 
         "int4_g64" => Ok(QuantEncoding::Int4G64),
         "i32" => Ok(QuantEncoding::I32),
         "u32" => Ok(QuantEncoding::U32),
+        "u64" => Ok(QuantEncoding::U64),
         other => Err(ParseError::new(
             span,
             format!(
-                "unknown encoding `{other}`; expected `f32`, `bf16`, `f16`, `fp8_e4m3`, `mxfp8`, `nvfp4`, `int4_g32`, `int4_g64`, `i32`, or `u32`"
+                "unknown encoding `{other}`; expected `f32`, `bf16`, `f16`, `fp8_e4m3`, `mxfp8`, `nvfp4`, `int4_g32`, `int4_g64`, `i32`, `u32`, or `u64`"
             ),
         )),
     }

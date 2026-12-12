@@ -542,5 +542,60 @@ class TestDslBench(unittest.TestCase):
             m_nvrtc.assert_called_once()
 
 
+class LamSweepTests(unittest.TestCase):
+    def test_index_and_mutate_lam_attrs_and_schedule(self) -> None:
+        from laminar_opt.lam_sweep import LamMutation, apply_lam_mutations, index_lam_kernels
+
+        src = (
+            '#[entry("qwen4_experts_down_combine_nvfp4_decode")]\n'
+            '#[pdl(wait_after_preload = true, trigger = early_stage(0))]\n'
+            '#[occupancy(min_blocks = 4, max_spills = 0)]\n'
+            'kernel stdlib_down(\n'
+            '    out out: bf16,\n'
+            ') {\n'
+            '    schedule {\n'
+            '        threads: 128,\n'
+            '        load: evict_first_l2,\n'
+            '    }\n'
+            '}\n'
+        )
+        spans = index_lam_kernels(src)
+        self.assertIn("stdlib_down", spans)
+        self.assertIn("qwen4_experts_down_combine_nvfp4_decode", spans)
+        self.assertEqual(spans["stdlib_down"].entry_symbol, "qwen4_experts_down_combine_nvfp4_decode")
+
+        out = apply_lam_mutations(
+            src,
+            [
+                LamMutation(
+                    target="qwen4_experts_down_combine_nvfp4_decode",
+                    min_blocks=6,
+                    max_regs=80,
+                    pdl_trigger="before_epilogue",
+                    schedule_overrides={"load": "streaming_l2"},
+                )
+            ],
+        )
+        self.assertIn("#[occupancy(min_blocks = 6, max_spills = 0, max_regs = 80)]", out)
+        self.assertIn("#[pdl(wait_after_preload = true, trigger = before_epilogue)]", out)
+        self.assertIn("load: streaming_l2,", out)
+
+        cleared = apply_lam_mutations(
+            out,
+            [LamMutation(target="stdlib_down", min_blocks=5, clear_max_regs=True)],
+        )
+        self.assertIn("#[occupancy(min_blocks = 5, max_spills = 0)]", cleared)
+        self.assertNotIn("max_regs", cleared)
+
+    def test_extract_generated_ids(self) -> None:
+        from laminar_opt.lam_sweep import extract_generated_ids
+
+        self.assertEqual(
+            extract_generated_ids("prefill 17\ngenerated_ids=760,1156,682\ndecode 58 steps"),
+            "760,1156,682",
+        )
+        self.assertIsNone(extract_generated_ids("no ids here"))
+
+
 if __name__ == "__main__":
     unittest.main()

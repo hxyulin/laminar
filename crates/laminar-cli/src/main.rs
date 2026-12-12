@@ -146,13 +146,14 @@ fn command() -> Command {
                 )
                 .arg(stdlib_arg()),
             Command::new("bindgen")
-                .about("Emit strongly-typed Rust host bindings and static graph arena plans from a .lam module")
+                .about("Emit strongly-typed Rust host bindings and static graph arena plans from one or more .lam modules")
                 .arg(
-                    Arg::new("file")
+                    Arg::new("files")
                         .value_name("FILE")
                         .value_hint(ValueHint::FilePath)
                         .value_parser(value_parser!(PathBuf))
-                        .help("Path to a .lam source file")
+                        .help("One or more .lam source files")
+                        .num_args(1..)
                         .required(true),
                 )
                 .arg(
@@ -178,6 +179,20 @@ fn command() -> Command {
                         .help("Generated Rust struct identifier"),
                 )
                 .arg(
+                    Arg::new("only_entry")
+                        .long("only")
+                        .value_name("NAME")
+                        .action(ArgAction::Append)
+                        .help("Restrict binding emission to specific kernel name(s)"),
+                )
+                .arg(
+                    Arg::new("exclude_entry")
+                        .long("exclude")
+                        .value_name("NAME")
+                        .action(ArgAction::Append)
+                        .help("Exclude specific kernel name(s) from binding emission"),
+                )
+                .arg(
                     Arg::new("out")
                         .long("out")
                         .value_name("FILE")
@@ -186,13 +201,14 @@ fn command() -> Command {
                         .help("Write generated Rust bindings to FILE instead of stdout"),
                 ),
             Command::new("build")
-                .about("Compile a .lam module into a drop-in kernel bundle (sources + manifest.json + optional Rust bindings)")
+                .about("Compile one or more .lam modules into a drop-in kernel bundle (sources + manifest.json + optional Rust bindings)")
                 .arg(
-                    Arg::new("file")
+                    Arg::new("files")
                         .value_name("FILE")
                         .value_hint(ValueHint::FilePath)
                         .value_parser(value_parser!(PathBuf))
-                        .help("Path to a .lam source file")
+                        .help("One or more .lam source files")
+                        .num_args(1..)
                         .required(true),
                 )
                 .arg(
@@ -237,6 +253,13 @@ fn command() -> Command {
                         .value_name("NAME")
                         .action(ArgAction::Append)
                         .help("Restrict bundle emission to specific kernel name(s)"),
+                )
+                .arg(
+                    Arg::new("exclude_entry")
+                        .long("exclude")
+                        .value_name("NAME")
+                        .action(ArgAction::Append)
+                        .help("Exclude specific kernel name(s) from bundle emission"),
                 ),
             graph_command(),
         ])
@@ -368,9 +391,10 @@ fn main() -> ExitCode {
                 .and_then(|stdlib| run_export_stdlib(&stdlib, &out_dir))
         }
         "bindgen" => {
-            let file = sub_m
-                .remove_one::<PathBuf>("file")
-                .expect("file argument is required");
+            let files: Vec<PathBuf> = sub_m
+                .remove_many::<PathBuf>("files")
+                .expect("at least one file argument is required")
+                .collect();
             let host_str = sub_m
                 .remove_one::<String>("host")
                 .unwrap_or_else(|| "cuda-rust".to_owned());
@@ -380,14 +404,32 @@ fn main() -> ExitCode {
             let struct_name = sub_m
                 .remove_one::<String>("struct_name")
                 .unwrap_or_else(|| "LaminarKernels".to_owned());
+            let only: Vec<String> = sub_m
+                .remove_many::<String>("only_entry")
+                .map(Iterator::collect)
+                .unwrap_or_default();
+            let exclude: Vec<String> = sub_m
+                .remove_many::<String>("exclude_entry")
+                .map(Iterator::collect)
+                .unwrap_or_default();
             let out_path = sub_m.remove_one::<PathBuf>("out");
-            HostCodegenTarget::parse(&host_str)
-                .and_then(|host| run_bindgen(&file, host, arch, &struct_name, out_path.as_deref()))
+            HostCodegenTarget::parse(&host_str).and_then(|host| {
+                run_bindgen(
+                    &files,
+                    host,
+                    arch,
+                    &struct_name,
+                    &only,
+                    &exclude,
+                    out_path.as_deref(),
+                )
+            })
         }
         "build" => {
-            let file = sub_m
-                .remove_one::<PathBuf>("file")
-                .expect("file argument is required");
+            let files: Vec<PathBuf> = sub_m
+                .remove_many::<PathBuf>("files")
+                .expect("at least one file argument is required")
+                .collect();
             let arch = sub_m
                 .remove_one::<TargetArch>("arch")
                 .expect("--arch is required");
@@ -406,7 +448,22 @@ fn main() -> ExitCode {
                 .remove_many::<String>("only_entry")
                 .map(Iterator::collect)
                 .unwrap_or_default();
-            host.and_then(|host| run_build(&file, arch, &out_dir, host, &struct_name, adapt, &only))
+            let exclude: Vec<String> = sub_m
+                .remove_many::<String>("exclude_entry")
+                .map(Iterator::collect)
+                .unwrap_or_default();
+            host.and_then(|host| {
+                run_build(
+                    &files,
+                    arch,
+                    &out_dir,
+                    host,
+                    &struct_name,
+                    adapt,
+                    &only,
+                    &exclude,
+                )
+            })
         }
         "graph" => {
             let model = sub_m
@@ -704,14 +761,54 @@ fn run_fmt(files: &[PathBuf], write: bool, check: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn parse_lam_modules(
+    files: &[PathBuf],
+    only: &[String],
+    exclude: &[String],
+) -> anyhow::Result<LamModule> {
+    let mut merged = LamModule {
+        kernels: Vec::new(),
+        graphs: Vec::new(),
+    };
+    for path in files {
+        let mut parsed = parse_lam_module_file(path)?;
+        merged.kernels.append(&mut parsed.kernels);
+        merged.graphs.append(&mut parsed.graphs);
+    }
+    if !only.is_empty() {
+        merged.kernels.retain(|k| {
+            let entry = match &k.body {
+                KernelBody::Custom(c) => c.op_name.as_str(),
+                _ => k.name.as_str(),
+            };
+            only.iter()
+                .any(|wanted| wanted == &k.name || wanted == entry)
+        });
+    }
+    if !exclude.is_empty() {
+        merged.kernels.retain(|k| {
+            let entry = match &k.body {
+                KernelBody::Custom(c) => c.op_name.as_str(),
+                _ => k.name.as_str(),
+            };
+            !exclude
+                .iter()
+                .any(|blocked| blocked == &k.name || blocked == entry)
+        });
+    }
+    Ok(merged)
+}
+
 fn run_bindgen(
-    file: &Path,
+    files: &[PathBuf],
     host: HostCodegenTarget,
     arch: TargetArch,
     struct_name: &str,
+    only: &[String],
+    exclude: &[String],
     out_path: Option<&Path>,
 ) -> anyhow::Result<()> {
-    let module = parse_lam_module_file(file)?;
+    let module = parse_lam_modules(files, only, exclude)?;
     let rust_src = emit_rust_bindings(&module, host, arch, struct_name)?;
     if let Some(path) = out_path {
         if let Some(parent) = path.parent()
@@ -734,27 +831,22 @@ fn run_bindgen(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI build entrypoint forwards parsed bundle options."
+)]
 fn run_build(
-    file: &Path,
+    files: &[PathBuf],
     arch: TargetArch,
     out_dir: &Path,
     host: Option<HostCodegenTarget>,
     struct_name: &str,
     adapt: bool,
     only: &[String],
+    exclude: &[String],
 ) -> anyhow::Result<()> {
-    let mut module = parse_lam_module_file(file)?;
+    let module = parse_lam_modules(files, only, exclude)?;
     typecheck_module(&module)?;
-    if !only.is_empty() {
-        module.kernels.retain(|k| {
-            let entry = match &k.body {
-                KernelBody::Custom(c) => c.op_name.as_str(),
-                _ => k.name.as_str(),
-            };
-            only.iter()
-                .any(|wanted| wanted == &k.name || wanted == entry)
-        });
-    }
     fs::create_dir_all(out_dir)
         .with_context(|| format!("creating bundle directory {}", out_dir.display()))?;
 
@@ -767,18 +859,31 @@ fn run_build(
             k.clone()
         };
         let emitted = prog.emit(arch)?;
-        let fname = format!("{}.{ext}", emitted.entry_symbol);
+        let artifact_stem = if emitted.entry_symbol == "main" {
+            prog.name.as_str()
+        } else {
+            emitted.entry_symbol.as_str()
+        };
+        let fname = format!("{artifact_stem}.{ext}");
         let dst = out_dir.join(&fname);
         fs::write(&dst, &emitted.source)
             .with_context(|| format!("writing emitted kernel to {}", dst.display()))?;
-        let mut entry = serde_json::json!({
-            "artifact": fname,
-            "format": ext,
-        });
+        let mut entry = if arch == TargetArch::Metal {
+            serde_json::json!({
+                "artifact": fname,
+                "source": fname,
+                "format": ext,
+            })
+        } else {
+            serde_json::json!({
+                "artifact": fname,
+                "format": ext,
+            })
+        };
         if emitted.dynamic_smem_bytes > 0 {
             entry["max_dynamic_smem"] = serde_json::json!(emitted.dynamic_smem_bytes);
         }
-        functions.insert(emitted.entry_symbol.clone(), entry);
+        functions.insert(artifact_stem.to_owned(), entry);
     }
 
     let manifest_arch = match arch {

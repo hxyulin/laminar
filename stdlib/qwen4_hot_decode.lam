@@ -163,7 +163,7 @@ kernel qwen4_hc_inject<B: dim = 1, HC: dim = 4, H: dim = 2048>(
 
 #[doc("Exact-ABI Qwen 4 fused Hyper-Connections residual inject + 1-centered RMSNorm with PDL preload of norm_w/hyper/inj_w.")]
 #[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 4, max_spills = 0)]
+#[occupancy(min_blocks = 1, max_spills = 0)]
 kernel qwen4_hc_inject_rms_norm_1p<B: dim = 1, HC: dim = 4, H: dim = 2048>(
     state hyper: Tensor<[B, HC, H], bf16>,
     act block_out: Tensor<[B, H], bf16>,
@@ -412,6 +412,16 @@ kernel qwen4_hc_down_splitk_fp8_rows_t8<B: dim = 1>(
              : nullptr;
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
+    uint4 xa_pre[4], xb_pre[4];
+    if (!is_inj) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int c = 4 * j + t;
+            xa_pre[j] = live ? hn_row[2 * c] : make_uint4(0u, 0u, 0u, 0u);
+            xb_pre[j] = live ? hn_row[2 * c + 1] : make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+
     siphon_dsl::cp_async_wait<0>();
     __syncwarp();
 
@@ -421,14 +431,12 @@ kernel qwen4_hc_down_splitk_fp8_rows_t8<B: dim = 1>(
             const int c = 4 * j + t;
             const uint4 a = smem.w_fp8[warp][g][c ^ (g & 3)];
             const uint32_t aw[4] = {a.x, a.y, a.z, a.w};
-            const uint4 xa = live ? hn_row[2 * c] : make_uint4(0u, 0u, 0u, 0u);
-            const uint4 xb = live ? hn_row[2 * c + 1] : make_uint4(0u, 0u, 0u, 0u);
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
                 const uint32_t a0 = siphon_dsl::e4m3x2_to_bf16x2(aw[q] & 0xffffu);
                 const uint32_t a2 = siphon_dsl::e4m3x2_to_bf16x2(aw[q] >> 16);
-                const uint32_t x0 = (q == 0) ? xa.x : (q == 1) ? xa.z : (q == 2) ? xb.x : xb.z;
-                const uint32_t x1 = (q == 0) ? xa.y : (q == 1) ? xa.w : (q == 2) ? xb.y : xb.w;
+                const uint32_t x0 = (q == 0) ? xa_pre[j].x : (q == 1) ? xa_pre[j].z : (q == 2) ? xb_pre[j].x : xb_pre[j].z;
+                const uint32_t x1 = (q == 0) ? xa_pre[j].y : (q == 1) ? xa_pre[j].w : (q == 2) ? xb_pre[j].y : xb_pre[j].w;
                 siphon_dsl::mma_bf16_m16n8k16(acc, a0, 0u, a2, 0u, x0, x1);
             }
         }
@@ -1203,7 +1211,7 @@ kernel qwen4_linear_nvfp4_k2048_rows<B: dim = 1, N0: dim = 4096>(
 
 #[doc("Exact-ABI Qwen 4 4-segment fused NVFP4 Tensor Core linear (K=4096, 4 warps, 8 rows/CTA, 2-slot pipelined cp.async, PDL).")]
 #[pdl(wait_after_preload = true, trigger = early_stage(0))]
-#[occupancy(min_blocks = 4, max_spills = 0)]
+#[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_linear_nvfp4_k4096_rows<B: dim = 1, N0: dim = 2048>(
     weight w0: Tensor<[N0, 2048], nvfp4>,
     weight s0: Tensor<[N0, 256], fp8_e4m3>,

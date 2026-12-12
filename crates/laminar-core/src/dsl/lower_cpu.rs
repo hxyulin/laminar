@@ -469,7 +469,7 @@ fn emit_quant_gemv(
                  for (int c = 0; c < K; ++c) w_row_f32[c] = bf16_to_f32(wr[c]);"
             );
         }
-        QuantEncoding::F32 | QuantEncoding::I32 | QuantEncoding::U32 => {
+        QuantEncoding::F32 | QuantEncoding::I32 | QuantEncoding::U32 | QuantEncoding::U64 => {
             let _ = writeln!(
                 out,
                 "        const float* wr = w + static_cast<size_t>(row) * static_cast<size_t>(K);\n\

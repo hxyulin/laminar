@@ -45,6 +45,8 @@ pub enum QuantEncoding {
     I32,
     /// Unsigned 32-bit integer metadata/packed-word element (`uint32_t`).
     U32,
+    /// Unsigned 64-bit integer pointer-table / device-address element (`uint64_t`).
+    U64,
 }
 
 impl QuantEncoding {
@@ -52,6 +54,7 @@ impl QuantEncoding {
     #[must_use]
     pub const fn payload_bits(self) -> usize {
         match self {
+            Self::U64 => 64,
             Self::F32 | Self::I32 | Self::U32 => 32,
             Self::Bf16 | Self::F16 => 16,
             Self::Fp8E4m3 | Self::Mxfp8 => 8,
@@ -66,7 +69,13 @@ impl QuantEncoding {
             Self::Int4G64 => Some(64),
             Self::Mxfp8 | Self::Int4G32 => Some(32),
             Self::Nvfp4 => Some(16),
-            Self::F32 | Self::Bf16 | Self::F16 | Self::Fp8E4m3 | Self::I32 | Self::U32 => None,
+            Self::F32
+            | Self::Bf16
+            | Self::F16
+            | Self::Fp8E4m3
+            | Self::I32
+            | Self::U32
+            | Self::U64 => None,
         }
     }
 
@@ -103,6 +112,7 @@ impl QuantEncoding {
             Self::F16 => "__half",
             Self::Fp8E4m3 | Self::Mxfp8 | Self::Nvfp4 | Self::Int4G32 => "uint8_t",
             Self::Int4G64 | Self::U32 => "uint32_t",
+            Self::U64 => "uint64_t",
             Self::I32 => "int32_t",
         }
     }
@@ -116,6 +126,7 @@ impl QuantEncoding {
             Self::F16 => "half",
             Self::Fp8E4m3 | Self::Mxfp8 | Self::Nvfp4 | Self::Int4G32 => "uchar",
             Self::Int4G64 | Self::U32 => "uint",
+            Self::U64 => "ulong",
             Self::I32 => "int",
         }
     }
@@ -134,6 +145,7 @@ impl QuantEncoding {
             | Self::Int4G32
             | Self::Int4G64
             | Self::U32 => "uint",
+            Self::U64 => "uint64_t",
         }
     }
 
@@ -145,6 +157,7 @@ impl QuantEncoding {
             Self::Bf16 | Self::F16 => "uint16_t",
             Self::Fp8E4m3 | Self::Mxfp8 | Self::Nvfp4 | Self::Int4G32 => "uint8_t",
             Self::Int4G64 | Self::U32 => "uint32_t",
+            Self::U64 => "uint64_t",
             Self::I32 => "int32_t",
         }
     }
@@ -163,6 +176,7 @@ impl QuantEncoding {
             Self::Int4G64 => "int4_g64",
             Self::I32 => "i32",
             Self::U32 => "u32",
+            Self::U64 => "u64",
         }
     }
 }

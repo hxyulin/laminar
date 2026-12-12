@@ -217,7 +217,7 @@ __device__ __forceinline__ void q4_u4_accum_hfma2(
         }
         float val = subgroupAdd(acc);
         if (subgroupElect()) {
-            out[row] = float16_t(val);
+            out_buf[row] = float16_t(val);
         }
     }"#;
     }

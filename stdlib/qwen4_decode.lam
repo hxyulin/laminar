@@ -138,8 +138,8 @@ kernel stdlib_qwen4_experts_down_combine_nvfp4_decode(
 
     if (top_k == 8 && inter == 512) {
         const uint64_t pol = siphon_dsl::evict_first_policy();
+#if !SIPHON_SM89
         const int dc = min(d, hidden - 1);
-        int32_t e_r[8];
         float tw_r[8];
         uint2 dw_r[8];
         uint8_t ds_r[8];
@@ -149,7 +149,6 @@ kernel stdlib_qwen4_experts_down_combine_nvfp4_decode(
 #pragma unroll
         for (int slot = 0; slot < 8; ++slot) {
             const int e = topk_ids[slot];
-            e_r[slot] = e;
             tw_r[slot] = topk_weights[slot];
             const uint64_t row_idx = static_cast<uint64_t>(e) * static_cast<uint64_t>(hidden) + static_cast<uint64_t>(dc);
             dw_r[slot] = siphon_dsl::load_weight_u2_evict(
@@ -159,7 +158,7 @@ kernel stdlib_qwen4_experts_down_combine_nvfp4_decode(
         }
         asm volatile(""
                      :
-                     : "r"(e_r[0]), "r"(dw_r[0].x), "r"(dw_r[7].x), "r"(static_cast<uint32_t>(ds_r[0])),
+                     : "r"(dw_r[0].x), "r"(dw_r[7].x), "r"(static_cast<uint32_t>(ds_r[0])),
                        "f"(s2_r[0]), "f"(tw_r[0]));
 
         siphon_dsl::pdl_wait();
@@ -181,6 +180,50 @@ kernel stdlib_qwen4_experts_down_combine_nvfp4_decode(
             out[d] = siphon_dsl::f32_to_bf16(fmaf(sg, sh, total));
         }
         return;
+#else
+        // Ada (sm_89) has no PDL: avoid holding all 8 experts' weights simultaneously (which blows
+        // to 208 regs / 2 CTAs/SM); instead software-pipeline 2 experts at a time (~64 regs, 8 CTAs/SM).
+        if (d >= hidden) return;
+        float total = 0.0f;
+        int e_cur = topk_ids[0];
+        float tw_cur = topk_weights[0];
+        uint64_t row_cur = static_cast<uint64_t>(e_cur) * static_cast<uint64_t>(hidden) + static_cast<uint64_t>(d);
+        uint2 dw_cur = siphon_dsl::load_weight_u2_evict(
+            reinterpret_cast<const uint2*>(down_w + row_cur * 256ull) + lane, pol);
+        uint8_t ds_cur = down_s[row_cur * 32ull + static_cast<uint64_t>(lane)];
+        float s2_cur = down_s2[e_cur];
+#pragma unroll 1
+        for (int slot = 0; slot < 8; ++slot) {
+            uint2 dw_nxt = dw_cur;
+            uint8_t ds_nxt = ds_cur;
+            float s2_nxt = s2_cur;
+            float tw_nxt = tw_cur;
+            if (slot + 1 < 8) {
+                const int e_n = topk_ids[slot + 1];
+                tw_nxt = topk_weights[slot + 1];
+                const uint64_t row_n = static_cast<uint64_t>(e_n) * static_cast<uint64_t>(hidden) + static_cast<uint64_t>(d);
+                dw_nxt = siphon_dsl::load_weight_u2_evict(
+                    reinterpret_cast<const uint2*>(down_w + row_n * 256ull) + lane, pol);
+                ds_nxt = down_s[row_n * 32ull + static_cast<uint64_t>(lane)];
+                s2_nxt = down_s2[e_n];
+            }
+            const uint32_t* mp = mid_u32 + slot * 256 + lane * 8;
+            const float dot = siphon_dsl::dot16_e2m1_bf16(mp, dw_cur.x, dw_cur.y);
+            const float acc = siphon_dsl::warp_reduce_sum(dot * siphon_dsl::e4m3_to_f32(ds_cur)) * s2_cur;
+            const float exp_bf = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(acc));
+            total = fmaf(exp_bf, tw_cur, total);
+            dw_cur = dw_nxt;
+            ds_cur = ds_nxt;
+            s2_cur = s2_nxt;
+            tw_cur = tw_nxt;
+        }
+        if (lane == 0) {
+            const float sg = siphon_dsl::sigmoidf_fast(siphon_dsl::bf16_to_f32(shared_gate[0]));
+            const float sh = siphon_dsl::bf16_to_f32(shared_out[d]);
+            out[d] = siphon_dsl::f32_to_bf16(fmaf(sg, sh, total));
+        }
+        return;
+#endif
     }
 
     siphon_dsl::pdl_wait();

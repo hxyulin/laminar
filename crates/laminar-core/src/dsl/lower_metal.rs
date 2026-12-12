@@ -384,7 +384,8 @@ fn emit_quant_gemv(
         | QuantEncoding::Bf16
         | QuantEncoding::F16
         | QuantEncoding::I32
-        | QuantEncoding::U32 => {
+        | QuantEncoding::U32
+        | QuantEncoding::U64 => {
             let _ = writeln!(
                 out,
                 "        device const {w_ty}* w_row = w + size_t(row) * size_t(p.K);\n\

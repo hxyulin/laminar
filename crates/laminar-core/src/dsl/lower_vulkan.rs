@@ -249,6 +249,7 @@ fn emit_quant_gemv(
             | QuantEncoding::Int4G32
             | QuantEncoding::Int4G64
             | QuantEncoding::U32
+            | QuantEncoding::U64
     ) {
         "uint"
     } else {
@@ -985,11 +986,11 @@ fn emit_custom_vulkan(
             "buffer"
         };
         let elem_ty = arg.encoding.glsl_storage_type();
-        let block_name = format!("Buf_{idx}_{}", arg.name);
+        let ident = sanitize_glsl_ident(&arg.name);
+        let block_name = format!("Buf_{idx}_{ident}");
         let _ = writeln!(
             out,
-            "layout(std430, binding = {idx}) {qual} {block_name} {{ {elem_ty} {}[]; }};",
-            arg.name
+            "layout(std430, binding = {idx}) {qual} {block_name} {{ {elem_ty} {ident}[]; }};"
         );
     }
 
@@ -1045,4 +1046,16 @@ fn emit_custom_vulkan(
     }
     let _ = writeln!(out, "}}");
     Ok(custom.grid_expr)
+}
+
+/// Escapes GLSL reserved keywords (`out`, `in`, `shared`, `buffer`, `sample`) for SSBO member names.
+fn sanitize_glsl_ident(name: &str) -> String {
+    match name {
+        "out" => "out_buf".to_owned(),
+        "in" => "in_buf".to_owned(),
+        "shared" => "shared_buf".to_owned(),
+        "buffer" => "buf_data".to_owned(),
+        "sample" => "sample_buf".to_owned(),
+        other => other.to_owned(),
+    }
 }

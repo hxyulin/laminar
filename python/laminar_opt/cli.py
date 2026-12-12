@@ -10,6 +10,7 @@ from typing import Any
 
 from .codegen import EMITTERS, KERNEL_SPECS, emit_kernel
 from .jit import deploy_override, dsl_eval, eval_override
+from .lam_sweep import LamMutation, coordinate_sweep_lam
 from .oracle import evaluate_all
 from .probe import TIERS, probe_hardware, resolve_tier
 from .tuner import eval_candidate, list_cached_profiles, sweep_kernel, tune_profile
@@ -168,6 +169,27 @@ def main(argv: list[str] | None = None) -> int:
     p_de.add_argument("--no-cluster16", action="store_true", help="Compile with -DSIPHON_CLUSTER16=0")
     p_de.add_argument("--allow-spills", action="store_true", help="Allow register spills")
     _add_remote_args(p_de)
+
+    p_ls = sub.add_parser(
+        "lam-sweep",
+        help="Coordinate-ascent autotune #[occupancy]/#[pdl]/schedule knobs in a .lam file against a live bundle",
+    )
+    p_ls.add_argument("lam_file", help="Path to local .lam file to sweep")
+    p_ls.add_argument("--kernel", action="append", required=True, help="Target kernel or #[entry] name (repeatable)")
+    p_ls.add_argument("--min-blocks", default="4,6,8", help="Comma-separated min_blocks candidates")
+    p_ls.add_argument("--max-regs", default="", help="Optional comma-separated max_regs candidates (e.g. 64,72,80)")
+    p_ls.add_argument("--bundle-dir", required=True, help="Target JIT bundle directory on target host")
+    p_ls.add_argument("--model", required=True, help="Model checkpoint directory on target host")
+    p_ls.add_argument("--arch", default="cuda-sm120a")
+    p_ls.add_argument("--laminar-dir", default="~/dev/laminar")
+    p_ls.add_argument("--siphon-dir", default="~/dev/siphon-mirrors/dsl-dropin")
+    p_ls.add_argument("--siphon-bin", default="./target/release/siphon")
+    p_ls.add_argument("--steps", type=int, default=120)
+    p_ls.add_argument("--min-gain", type=float, default=0.8)
+    p_ls.add_argument("--extra-arg", action="append", help="Extra flag passed to siphon bench (default: --no-mtp)")
+    p_ls.add_argument("--archive", help="Append-only JSONL archive path")
+    p_ls.add_argument("--apply", action="store_true", help="Write winning mutations back to lam_file")
+    _add_remote_args(p_ls)
 
     args = ap.parse_args(argv)
 
@@ -329,4 +351,39 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
 
+    if args.cmd == "lam-sweep":
+        mb_vals = [int(v.strip()) for v in args.min_blocks.split(",") if v.strip()]
+        mr_vals = [int(v.strip()) for v in args.max_regs.split(",") if v.strip()]
+        space: list[tuple[str, list[LamMutation]]] = []
+        for kname in args.kernel:
+            cands: list[LamMutation] = []
+            for mb in mb_vals:
+                cands.append(LamMutation(target=kname, min_blocks=mb, clear_max_regs=True))
+                for mr in mr_vals:
+                    cands.append(LamMutation(target=kname, min_blocks=mb, max_regs=mr))
+            space.append((kname, cands))
+        res = coordinate_sweep_lam(
+            lam_path=Path(args.lam_file),
+            search_space=space,
+            bundle_dir=args.bundle_dir,
+            model_path=args.model,
+            arch=args.arch,
+            ssh=args.ssh,
+            laminar_dir=args.laminar_dir,
+            siphon_dir=args.siphon_dir,
+            siphon_bin=args.siphon_bin,
+            steps=args.steps,
+            extra_args=args.extra_arg,
+            min_gain_tok_s=args.min_gain,
+            lock=args.lock or None,
+            archive=Path(args.archive) if args.archive else None,
+            apply_winners=args.apply,
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
     return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
