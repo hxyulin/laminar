@@ -17,9 +17,12 @@ use std::collections::BTreeMap;
 use anyhow::{bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::dsl::{
-    schedule::TargetArch,
-    spec::{ArgRole, KernelArgSpec, QuantEncoding},
+use crate::{
+    dsl::{
+        schedule::TargetArch,
+        spec::{ArgRole, KernelArgSpec, QuantEncoding},
+    },
+    lang::types::{DimExpr, DimParam},
 };
 
 /// Backend-specific inline kernel implementation / hardware intrinsic payload.
@@ -113,14 +116,24 @@ impl InlineTarget {
 pub struct CustomKernelOp {
     /// Emitted entry-point symbol / operator name (e.g., `"qwen4_experts_down_combine_nvfp4_decode"`).
     pub op_name: String,
+    /// Optional symbolic dimension generic parameters (`<B: dim = 1, H: dim = 2048>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dim_params: Vec<DimParam>,
     /// Typed pointer arguments with semantic [`ArgRole`] metadata driving PDL `__restrict__` hygiene.
     #[serde(default)]
     pub args: Vec<KernelArgSpec>,
     /// Scalar parameters as `(type_name, param_name)` pairs (e.g., `("int", "hidden")`).
     #[serde(default)]
     pub scalar_params: Vec<(String, String)>,
-    /// Suggested launch grid dimensions `[x, y, z]`.
+    /// Optional exact ABI parameter interleaving order (`true` = next pointer arg, `false` = next
+    /// scalar param). Empty means all pointer args followed by all scalar params.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_order: Vec<bool>,
+    /// Suggested concrete launch grid dimensions `[x, y, z]`.
     pub grid_expr: [u32; 3],
+    /// Optional symbolic launch grid dimensions (e.g. `(ceil_div(H, 4), B, 1)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_sym: Option<[DimExpr; 3]>,
     /// Required dynamic shared/threadgroup memory in bytes.
     #[serde(default)]
     pub smem_bytes: usize,

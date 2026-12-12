@@ -3,6 +3,7 @@
 //! fused `ModelGraph` activation arenas (`graph`).
 
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -12,9 +13,13 @@ use anyhow::{Context as _, bail, ensure};
 use clap::{Arg, ArgAction, Command, ValueHint, value_parser};
 use laminar_core::{
     ModelConfig,
-    dsl::{KernelProgram, KernelStdlib, TargetArch},
+    codegen_rust::{HostCodegenTarget, emit_rust_bindings},
+    dsl::{KernelBody, KernelProgram, KernelStdlib, TargetArch},
     graph,
-    lang::{format_lam_file, parse_lam},
+    lang::{
+        LamModule, format_lam_module, lower_checked_graph_to_ir, parse_lam, parse_lam_module,
+        typecheck_module,
+    },
 };
 
 fn stdlib_arg() -> Arg {
@@ -140,6 +145,99 @@ fn command() -> Command {
                         .required(true),
                 )
                 .arg(stdlib_arg()),
+            Command::new("bindgen")
+                .about("Emit strongly-typed Rust host bindings and static graph arena plans from a .lam module")
+                .arg(
+                    Arg::new("file")
+                        .value_name("FILE")
+                        .value_hint(ValueHint::FilePath)
+                        .value_parser(value_parser!(PathBuf))
+                        .help("Path to a .lam source file")
+                        .required(true),
+                )
+                .arg(
+                    Arg::new("host")
+                        .long("host")
+                        .value_name("HOST")
+                        .default_value("cuda-rust")
+                        .help("Host binding target (cuda-rust or metal-rust)"),
+                )
+                .arg(
+                    Arg::new("arch")
+                        .long("arch")
+                        .value_name("ARCH")
+                        .default_value("cuda-sm120a")
+                        .value_parser(value_parser!(TargetArch))
+                        .help("Target device architecture for launch configs and graph fusion"),
+                )
+                .arg(
+                    Arg::new("struct_name")
+                        .long("struct")
+                        .value_name("IDENT")
+                        .default_value("LaminarKernels")
+                        .help("Generated Rust struct identifier"),
+                )
+                .arg(
+                    Arg::new("out")
+                        .long("out")
+                        .value_name("FILE")
+                        .value_hint(ValueHint::FilePath)
+                        .value_parser(value_parser!(PathBuf))
+                        .help("Write generated Rust bindings to FILE instead of stdout"),
+                ),
+            Command::new("build")
+                .about("Compile a .lam module into a drop-in kernel bundle (sources + manifest.json + optional Rust bindings)")
+                .arg(
+                    Arg::new("file")
+                        .value_name("FILE")
+                        .value_hint(ValueHint::FilePath)
+                        .value_parser(value_parser!(PathBuf))
+                        .help("Path to a .lam source file")
+                        .required(true),
+                )
+                .arg(
+                    Arg::new("arch")
+                        .long("arch")
+                        .value_name("ARCH")
+                        .value_parser(value_parser!(TargetArch))
+                        .help("Target architecture (cuda-sm89, cuda-sm120a, metal, vulkan, cpu-avx512, cpu-avx2, cpu-neon)")
+                        .required(true),
+                )
+                .arg(
+                    Arg::new("out_dir")
+                        .long("out-dir")
+                        .value_name("DIR")
+                        .value_hint(ValueHint::DirPath)
+                        .value_parser(value_parser!(PathBuf))
+                        .help("Destination bundle directory")
+                        .required(true),
+                )
+                .arg(
+                    Arg::new("host")
+                        .long("host")
+                        .value_name("HOST")
+                        .help("Optional Rust host binding target (cuda-rust or metal-rust) written to bindings.rs"),
+                )
+                .arg(
+                    Arg::new("struct_name")
+                        .long("struct")
+                        .value_name("IDENT")
+                        .default_value("LaminarKernels")
+                        .help("Generated Rust struct identifier when --host is set"),
+                )
+                .arg(
+                    Arg::new("adapt")
+                        .long("adapt")
+                        .action(ArgAction::SetTrue)
+                        .help("Automatically adapt schedules (PDL, TMA, MMA, SMEM) for --arch"),
+                )
+                .arg(
+                    Arg::new("only_entry")
+                        .long("only")
+                        .value_name("NAME")
+                        .action(ArgAction::Append)
+                        .help("Restrict bundle emission to specific kernel name(s)"),
+                ),
             graph_command(),
         ])
 }
@@ -203,6 +301,10 @@ fn graph_command() -> Command {
         )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Top-level CLI dispatch covers all subcommands (list, emit, check, fmt, export-stdlib, bindgen, build, graph)."
+)]
 fn main() -> ExitCode {
     let mut cmd = command();
     let (sub, mut sub_m) = cmd
@@ -264,6 +366,47 @@ fn main() -> ExitCode {
                 .expect("--out-dir is required");
             load_stdlib(stdlib_dir.as_deref())
                 .and_then(|stdlib| run_export_stdlib(&stdlib, &out_dir))
+        }
+        "bindgen" => {
+            let file = sub_m
+                .remove_one::<PathBuf>("file")
+                .expect("file argument is required");
+            let host_str = sub_m
+                .remove_one::<String>("host")
+                .unwrap_or_else(|| "cuda-rust".to_owned());
+            let arch = sub_m
+                .remove_one::<TargetArch>("arch")
+                .unwrap_or(TargetArch::CudaSm120a);
+            let struct_name = sub_m
+                .remove_one::<String>("struct_name")
+                .unwrap_or_else(|| "LaminarKernels".to_owned());
+            let out_path = sub_m.remove_one::<PathBuf>("out");
+            HostCodegenTarget::parse(&host_str)
+                .and_then(|host| run_bindgen(&file, host, arch, &struct_name, out_path.as_deref()))
+        }
+        "build" => {
+            let file = sub_m
+                .remove_one::<PathBuf>("file")
+                .expect("file argument is required");
+            let arch = sub_m
+                .remove_one::<TargetArch>("arch")
+                .expect("--arch is required");
+            let out_dir = sub_m
+                .remove_one::<PathBuf>("out_dir")
+                .expect("--out-dir is required");
+            let host = sub_m
+                .remove_one::<String>("host")
+                .map(|s| HostCodegenTarget::parse(&s))
+                .transpose();
+            let struct_name = sub_m
+                .remove_one::<String>("struct_name")
+                .unwrap_or_else(|| "LaminarKernels".to_owned());
+            let adapt = sub_m.get_flag("adapt");
+            let only: Vec<String> = sub_m
+                .remove_many::<String>("only_entry")
+                .map(Iterator::collect)
+                .unwrap_or_default();
+            host.and_then(|host| run_build(&file, arch, &out_dir, host, &struct_name, adapt, &only))
         }
         "graph" => {
             let model = sub_m
@@ -434,6 +577,12 @@ fn run_emit(
     Ok(())
 }
 
+fn parse_lam_module_file(path: &Path) -> anyhow::Result<LamModule> {
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("reading .lam source from {}", path.display()))?;
+    parse_lam_module(&text).map_err(|err| anyhow::anyhow!("{}:{err}", path.display()))
+}
+
 fn run_check(
     stdlib: &KernelStdlib,
     specs: &[String],
@@ -441,28 +590,33 @@ fn run_check(
 ) -> anyhow::Result<()> {
     for spec in specs {
         let path = Path::new(spec);
-        let programs = if path.is_file() {
-            let parsed = parse_lam_file(path)?;
+        let module = if path.is_file() {
+            let parsed = parse_lam_module_file(path)?;
             ensure!(
-                !parsed.is_empty(),
-                "{}: file contains no `kernel` definitions",
+                !parsed.kernels.is_empty() || !parsed.graphs.is_empty(),
+                "{}: file contains no `kernel` or `graph` definitions",
                 path.display()
             );
             parsed
         } else if let Some(prog) = stdlib.get(spec) {
-            vec![prog.clone()]
+            LamModule {
+                kernels: vec![prog.clone()],
+                graphs: Vec::new(),
+            }
         } else {
             bail!(
                 "unknown stdlib kernel or missing .lam file {spec:?}; run `laminar list` to see available programs"
             );
         };
 
-        for program in programs {
+        let checked_graphs = typecheck_module(&module)?;
+
+        for program in &module.kernels {
             if let Some(target_arch) = arch {
                 program.validate(target_arch)?;
                 let smem = program.schedule.estimate_smem_bytes(&program.body);
                 println!(
-                    "ok: {} ({}) is valid for {target_arch} (block={}, stages={}, preload={}, pdl={}, est_smem={}B)",
+                    "ok: kernel {} ({}) valid & typechecked for {target_arch} (block={}, stages={}, preload={}, pdl={}, est_smem={}B)",
                     program.name,
                     program.body.kind_name(),
                     program.schedule.block_threads,
@@ -475,7 +629,7 @@ fn run_check(
                 program.validate_structural()?;
                 let smem = program.schedule.estimate_smem_bytes(&program.body);
                 println!(
-                    "ok: {} ({}) syntax & schedule valid (block={}, stages={}, preload={}, pdl={}, est_smem={}B)",
+                    "ok: kernel {} ({}) syntax, types & schedule valid (block={}, stages={}, preload={}, pdl={}, est_smem={}B)",
                     program.name,
                     program.body.kind_name(),
                     program.schedule.block_threads,
@@ -486,6 +640,33 @@ fn run_check(
                 );
             }
         }
+
+        let profile = match arch {
+            Some(TargetArch::CudaSm89) => graph::BackendProfile::CudaSm89,
+            Some(TargetArch::Metal) => graph::BackendProfile::Metal,
+            Some(TargetArch::VulkanCoopMat) => graph::BackendProfile::Vulkan,
+            Some(TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon) => {
+                graph::BackendProfile::CpuSimd
+            }
+            Some(TargetArch::CudaSm120a) | None => graph::BackendProfile::CudaSm120,
+        };
+        for cg in &checked_graphs {
+            let ir = lower_checked_graph_to_ir(cg)?;
+            let report = graph::optimize_graph(&ir, &profile.caps());
+            let batch = cg.defaults.get("B").copied().unwrap_or(1) as usize;
+            let seq = cg.defaults.get("S").copied().unwrap_or(1) as usize;
+            let plan = graph::plan_memory(&report.graph, batch, seq, graph::DEFAULT_BUFFER_ALIGN)?;
+            println!(
+                "ok: graph {} typechecked & planned ({} -> {} nodes after {} fusion(s), arena={} B, naive={} B, reuse={:.2}x)",
+                cg.def.name,
+                report.original_nodes,
+                report.optimized_nodes,
+                report.fused_count,
+                plan.arena_bytes,
+                plan.naive_bytes,
+                plan.reuse_ratio,
+            );
+        }
     }
     Ok(())
 }
@@ -495,9 +676,9 @@ fn run_fmt(files: &[PathBuf], write: bool, check: bool) -> anyhow::Result<()> {
     for path in files {
         let original = fs::read_to_string(path)
             .with_context(|| format!("reading .lam source from {}", path.display()))?;
-        let programs =
-            parse_lam(&original).map_err(|err| anyhow::anyhow!("{}:{err}", path.display()))?;
-        let formatted = format_lam_file(&programs);
+        let module = parse_lam_module(&original)
+            .map_err(|err| anyhow::anyhow!("{}:{err}", path.display()))?;
+        let formatted = format_lam_module(&module);
         if check {
             if original != formatted {
                 eprintln!("{}: needs formatting", path.display());
@@ -520,6 +701,121 @@ fn run_fmt(files: &[PathBuf], write: bool, check: bool) -> anyhow::Result<()> {
             unformatted.join(", ")
         );
     }
+    Ok(())
+}
+
+fn run_bindgen(
+    file: &Path,
+    host: HostCodegenTarget,
+    arch: TargetArch,
+    struct_name: &str,
+    out_path: Option<&Path>,
+) -> anyhow::Result<()> {
+    let module = parse_lam_module_file(file)?;
+    let rust_src = emit_rust_bindings(&module, host, arch, struct_name)?;
+    if let Some(path) = out_path {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("creating parent directory {}", parent.display()))?;
+        }
+        fs::write(path, &rust_src)
+            .with_context(|| format!("writing Rust bindings to {}", path.display()))?;
+        eprintln!(
+            "wrote {} ({} kernels, {} graphs, host={host:?}, arch={arch})",
+            path.display(),
+            module.kernels.len(),
+            module.graphs.len()
+        );
+    } else {
+        print!("{rust_src}");
+    }
+    Ok(())
+}
+
+fn run_build(
+    file: &Path,
+    arch: TargetArch,
+    out_dir: &Path,
+    host: Option<HostCodegenTarget>,
+    struct_name: &str,
+    adapt: bool,
+    only: &[String],
+) -> anyhow::Result<()> {
+    let mut module = parse_lam_module_file(file)?;
+    typecheck_module(&module)?;
+    if !only.is_empty() {
+        module.kernels.retain(|k| {
+            let entry = match &k.body {
+                KernelBody::Custom(c) => c.op_name.as_str(),
+                _ => k.name.as_str(),
+            };
+            only.iter()
+                .any(|wanted| wanted == &k.name || wanted == entry)
+        });
+    }
+    fs::create_dir_all(out_dir)
+        .with_context(|| format!("creating bundle directory {}", out_dir.display()))?;
+
+    let ext = arch.file_ext();
+    let mut functions = BTreeMap::new();
+    for k in &module.kernels {
+        let prog = if adapt {
+            k.adapted_for(arch)
+        } else {
+            k.clone()
+        };
+        let emitted = prog.emit(arch)?;
+        let fname = format!("{}.{ext}", emitted.entry_symbol);
+        let dst = out_dir.join(&fname);
+        fs::write(&dst, &emitted.source)
+            .with_context(|| format!("writing emitted kernel to {}", dst.display()))?;
+        let mut entry = serde_json::json!({
+            "artifact": fname,
+            "format": ext,
+        });
+        if emitted.dynamic_smem_bytes > 0 {
+            entry["max_dynamic_smem"] = serde_json::json!(emitted.dynamic_smem_bytes);
+        }
+        functions.insert(emitted.entry_symbol.clone(), entry);
+    }
+
+    let manifest_arch = match arch {
+        TargetArch::CudaSm120a => "sm_120a",
+        TargetArch::CudaSm89 => "sm_89",
+        _ => arch.as_str(),
+    };
+    let manifest = serde_json::json!({
+        "schema_version": 1,
+        "arch": manifest_arch,
+        "functions": functions,
+    });
+    let manifest_path = out_dir.join("manifest.json");
+    fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).context("serializing manifest.json")?,
+    )
+    .with_context(|| format!("writing {}", manifest_path.display()))?;
+
+    if let Some(host_target) = host {
+        let rust_src = emit_rust_bindings(&module, host_target, arch, struct_name)?;
+        let bindings_path = out_dir.join("bindings.rs");
+        fs::write(&bindings_path, rust_src)
+            .with_context(|| format!("writing {}", bindings_path.display()))?;
+    }
+
+    eprintln!(
+        "built bundle in {} ({} kernels, {} graphs, arch={arch}, manifest=manifest.json{})",
+        out_dir.display(),
+        module.kernels.len(),
+        module.graphs.len(),
+        if host.is_some() {
+            ", host=bindings.rs"
+        } else {
+            ""
+        }
+    );
     Ok(())
 }
 

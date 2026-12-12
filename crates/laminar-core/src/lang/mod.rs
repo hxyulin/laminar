@@ -6,13 +6,21 @@
 //! hardware tile/PDL/occupancy schedules, and extensible custom kernels with typed
 //! pointer roles and per-backend raw-string inline PTX/MSL/GLSL/C++ intrinsics.
 
+pub mod graph_ast;
 pub mod lexer;
 pub mod parser;
 pub mod printer;
+pub mod typecheck;
+pub mod types;
 
 use std::fmt;
 
 use crate::dsl::KernelProgram;
+pub use graph_ast::{GraphAttrValue, GraphDef, GraphParam, GraphStmt, LamModule};
+pub use typecheck::{
+    CheckedGraph, lower_checked_graph_to_ir, typecheck_graph, typecheck_kernel, typecheck_module,
+};
+pub use types::{DimExpr, DimParam, TensorType};
 
 /// 1-based source location used in `.lam` lexer and parser diagnostics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -57,6 +65,11 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
+/// Parses a `.lam` source file containing zero or more `kernel` and `graph` definitions.
+pub fn parse_lam_module(src: &str) -> Result<LamModule, ParseError> {
+    parser::parse_module(src)
+}
+
 /// Parses a `.lam` source file containing zero or more `kernel` definitions.
 pub fn parse_lam(src: &str) -> Result<Vec<KernelProgram>, ParseError> {
     parser::parse_programs(src)
@@ -88,6 +101,12 @@ pub fn format_lam(program: &KernelProgram) -> String {
 #[must_use]
 pub fn format_lam_file(programs: &[KernelProgram]) -> String {
     printer::format_programs(programs)
+}
+
+/// Formats a complete [`LamModule`] (`kernel` + `graph` items) into canonical `.lam` source.
+#[must_use]
+pub fn format_lam_module(module: &LamModule) -> String {
+    printer::format_module(module)
 }
 
 #[cfg(test)]
@@ -345,6 +364,7 @@ mod tests {
             name: "custom_tricky_raw".to_owned(),
             body: KernelBody::Custom(CustomKernelOp {
                 op_name: "tricky_entry_sym".to_owned(),
+                dim_params: Vec::new(),
                 args: vec![
                     KernelArgSpec {
                         name: "x".to_owned(),
@@ -352,6 +372,7 @@ mod tests {
                         encoding: QuantEncoding::Bf16,
                         layout: MemLayout::ColMajor,
                         read_only: false,
+                        shape: None,
                     },
                     KernelArgSpec {
                         name: "kv".to_owned(),
@@ -359,6 +380,7 @@ mod tests {
                         encoding: QuantEncoding::F16,
                         layout: MemLayout::PagedKv,
                         read_only: true,
+                        shape: None,
                     },
                     KernelArgSpec {
                         name: "w".to_owned(),
@@ -366,6 +388,7 @@ mod tests {
                         encoding: QuantEncoding::Int4G64,
                         layout: MemLayout::PairedMma,
                         read_only: true,
+                        shape: None,
                     },
                     KernelArgSpec {
                         name: "out".to_owned(),
@@ -373,13 +396,16 @@ mod tests {
                         encoding: QuantEncoding::F32,
                         layout: MemLayout::RowMajor,
                         read_only: false,
+                        shape: None,
                     },
                 ],
                 scalar_params: vec![
                     ("int".to_owned(), "M".to_owned()),
                     ("unsigned int".to_owned(), "flags".to_owned()),
                 ],
+                param_order: Vec::new(),
                 grid_expr: [64, 2, 1],
+                grid_sym: None,
                 smem_bytes: 2048,
                 targets,
                 doc: "ABI contract doc".to_owned(),
@@ -481,5 +507,125 @@ kernel sample_gemv {
         let err = parse_lam(missing_sched).expect_err("missing schedule");
         assert_eq!(err.span.line, 1);
         assert!(err.message.contains("missing a `schedule"));
+    }
+
+    #[test]
+    fn typechecks_lowers_and_codegen_stdlib_graphs_and_qwen4_hot_decode() {
+        use crate::{
+            codegen_rust::{HostCodegenTarget, emit_rust_bindings},
+            dsl::TargetArch,
+            graph::{BackendProfile, DEFAULT_BUFFER_ALIGN, optimize_graph, plan_memory},
+        };
+
+        // 1. Parse, format round-trip, typecheck, fuse, and arena-plan stdlib/graphs.lam
+        let graphs_src = include_str!("../../../../stdlib/graphs.lam");
+        let graphs_mod = parse_lam_module(graphs_src).expect("parse stdlib/graphs.lam");
+        assert_eq!(graphs_mod.graphs.len(), 3);
+        let formatted_graphs = format_lam_module(&graphs_mod);
+        let reparsed_graphs =
+            parse_lam_module(&formatted_graphs).expect("reparse formatted graphs");
+        assert_eq!(graphs_mod, reparsed_graphs);
+
+        let checked = typecheck_module(&graphs_mod).expect("typecheck stdlib/graphs.lam");
+        assert_eq!(checked.len(), 3);
+        for cg in &checked {
+            let ir = lower_checked_graph_to_ir(cg).expect("lower .lam graph to ModelGraph");
+            let report = optimize_graph(&ir, &BackendProfile::CudaSm120.caps());
+            assert!(report.optimized_nodes <= report.original_nodes);
+            let plan = plan_memory(&report.graph, 1, 1, DEFAULT_BUFFER_ALIGN)
+                .expect("plan arena for .lam graph");
+            plan.arena
+                .verify_no_overlap()
+                .expect("arena allocations must not overlap");
+            assert!(plan.arena_bytes > 0);
+        }
+
+        // 2. Parse, format round-trip, typecheck, emit CUDA sm120a/sm89, and generate Rust bindings
+        //    for all 11 hot Qwen 4 decode kernels in stdlib/qwen4_hot_decode.lam.
+        let hot_src = include_str!("../../../../stdlib/qwen4_hot_decode.lam");
+        let hot_mod = parse_lam_module(hot_src).expect("parse stdlib/qwen4_hot_decode.lam");
+        assert_eq!(hot_mod.kernels.len(), 11);
+        let formatted_hot = format_lam_module(&hot_mod);
+        let reparsed_hot = parse_lam_module(&formatted_hot).expect("reparse formatted hot decode");
+        assert_eq!(hot_mod, reparsed_hot);
+        typecheck_module(&hot_mod).expect("typecheck stdlib/qwen4_hot_decode.lam");
+
+        for k in &hot_mod.kernels {
+            let e120 = k
+                .emit(TargetArch::CudaSm120a)
+                .unwrap_or_else(|err| panic!("emit sm120a {}: {err}", k.name));
+            assert!(e120.source.contains(&k.name));
+            let e89 = k
+                .adapted_for(TargetArch::CudaSm89)
+                .emit(TargetArch::CudaSm89)
+                .unwrap_or_else(|err| panic!("emit sm89 {}: {err}", k.name));
+            assert!(e89.source.contains(&k.name));
+        }
+
+        let rust_cuda = emit_rust_bindings(
+            &hot_mod,
+            HostCodegenTarget::CudaRust,
+            TargetArch::CudaSm120a,
+            "Qwen4LaminarKernels",
+        )
+        .expect("emit CUDA Rust bindings");
+        assert!(rust_cuda.contains("pub struct Qwen4LaminarKernels"));
+        assert!(rust_cuda.contains("pub fn launch_qwen4_hc_inject_rms_norm_1p"));
+        assert!(rust_cuda.contains("pub fn launch_qwen4_linear_nvfp4_k2048_rows"));
+        assert!(rust_cuda.contains("args.launch_pdl"));
+
+        let rust_graphs = emit_rust_bindings(
+            &graphs_mod,
+            HostCodegenTarget::CudaRust,
+            TargetArch::CudaSm120a,
+            "GraphOnly",
+        )
+        .expect("emit graph arena plans");
+        assert!(rust_graphs.contains("pub struct Qwen4MoeDecodePlan"));
+        assert!(rust_graphs.contains("pub struct Llama3DecodeLayerPlan"));
+        assert!(rust_graphs.contains("pub const ARENA_BYTES: usize"));
+    }
+
+    #[test]
+    fn typechecker_rejects_shape_mismatch_undeclared_dim_and_bad_nvfp4_alignment() {
+        let bad_shape_graph = r"
+graph bad_mm<B: dim = 1, H: dim = 2048, Wrong: dim = 512>(
+    x: Tensor<[B, H], bf16>,
+    w: weight Tensor<[H, Wrong], bf16>,
+) -> Tensor<[B, H], bf16> {
+    let y: Tensor<[B, H], bf16> = linear(x, w);
+    return y;
+}
+";
+        let m = parse_lam_module(bad_shape_graph).expect("parse bad_shape_graph");
+        let err = typecheck_module(&m).expect_err("must reject inner dim K mismatch");
+        assert!(err.to_string().contains("inner dim K mismatch"), "{err}");
+
+        let bad_annot_graph = r"
+graph bad_annot<B: dim = 1, H: dim = 2048>(
+    x: Tensor<[B, H], bf16>,
+    w: weight Tensor<[H], bf16>,
+) -> Tensor<[B, H], bf16> {
+    let y: Tensor<[B, H], f32> = rms_norm(x, w, eps = 1e-6);
+    return y;
+}
+";
+        let m2 = parse_lam_module(bad_annot_graph).expect("parse bad_annot_graph");
+        let err2 = typecheck_module(&m2).expect_err("must reject dtype annotation mismatch");
+        assert!(err2.to_string().contains("dtype mismatch"), "{err2}");
+
+        let bad_nvfp4_kernel = r##"
+kernel bad_align<N: dim = 10>(
+    weight w: Tensor<[N, 10], nvfp4>,
+) {
+    grid (1, 1, 1);
+    smem 0;
+    schedule { threads: 32, rows_per_warp: 1, tile: (1, 1, 10) }
+    intrinsic cuda(min_sm = 89) { body r#"return;"#; }
+}
+"##;
+        let m3 = parse_lam_module(bad_nvfp4_kernel).expect("parse bad_nvfp4_kernel");
+        let err3 = typecheck_module(&m3).expect_err("must reject non-16-aligned nvfp4 dim");
+        assert!(err3.to_string().contains("not divisible by 16"), "{err3}");
     }
 }

@@ -430,6 +430,104 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
                           : \"memory\");\n\
          }}\n\
          \n\
+         __device__ __forceinline__ void cp_async16_cg_evict(void* dst, const void* src, uint64_t policy) {{\n\
+             asm volatile(\"cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\"\n\
+                          ::\"r\"(smem_addr(dst)), \"l\"(src), \"l\"(policy)\n\
+                          : \"memory\");\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ void cp_async16_cg_w(void* dst, const void* src, uint64_t policy) {{\n\
+         #if SIPHON_SM89\n\
+             cp_async16_cg_evict(dst, src, policy);\n\
+         #else\n\
+             (void)policy;\n\
+             cp_async16_cg(dst, src);\n\
+         #endif\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ uint32_t prmt_b32(uint32_t a, uint32_t b, uint32_t sel) {{\n\
+             uint32_t r;\n\
+             asm(\"prmt.b32 %0, %1, %2, %3;\" : \"=r\"(r) : \"r\"(a), \"r\"(b), \"r\"(sel));\n\
+             return r;\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ uint32_t bf16x2_mul(uint32_t a, uint32_t b) {{\n\
+             __nv_bfloat162 ha = *reinterpret_cast<const __nv_bfloat162*>(&a);\n\
+             __nv_bfloat162 hb = *reinterpret_cast<const __nv_bfloat162*>(&b);\n\
+             __nv_bfloat162 hr = __hmul2(ha, hb);\n\
+             return *reinterpret_cast<const uint32_t*>(&hr);\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t bits) {{\n\
+             const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(\n\
+                 static_cast<__nv_fp8x2_storage_t>(bits), __NV_E4M3);\n\
+             const uint32_t u = static_cast<uint32_t>(h.x) | (static_cast<uint32_t>(h.y) << 16);\n\
+             const uint32_t scaled = ((u & 0x7fff7fffu) >> 3) | (u & 0x80008000u);\n\
+             return bf16x2_mul(scaled, 0x77807780u);\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ void e4m3x2_bf16_pairs(uint32_t bits, uint32_t& lo_pair, uint32_t& hi_pair) {{\n\
+             const uint32_t bp = e4m3x2_to_bf16x2(bits);\n\
+             const uint32_t lo = bp & 0xffffu;\n\
+             const uint32_t hi = bp >> 16;\n\
+             lo_pair = lo | (lo << 16);\n\
+             hi_pair = hi | (hi << 16);\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ uint4 e2m1x8_to_bf16x8(uint32_t w) {{\n\
+             const uint32_t mag = w & 0x77777777u;\n\
+             const uint32_t up = w << 4;\n\
+             const uint32_t sign0 = prmt_b32(up, w, 0xd9c8u) & 0x80808080u;\n\
+             const uint32_t sign1 = prmt_b32(up, w, 0xfbeau) & 0x80808080u;\n\
+             const uint32_t hi0 = prmt_b32(0x3f3f3f00u, 0x40404040u, mag) | sign0;\n\
+             const uint32_t lo0 = prmt_b32(0xc0800000u, 0xc0804000u, mag);\n\
+             const uint32_t hi1 = prmt_b32(0x3f3f3f00u, 0x40404040u, mag >> 16) | sign1;\n\
+             const uint32_t lo1 = prmt_b32(0xc0800000u, 0xc0804000u, mag >> 16);\n\
+             return make_uint4(\n\
+                 prmt_b32(lo0, hi0, 0x5140u), prmt_b32(lo0, hi0, 0x7362u),\n\
+                 prmt_b32(lo1, hi1, 0x5140u), prmt_b32(lo1, hi1, 0x7362u));\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ float warp_reduce_max(float v) {{\n\
+         #pragma unroll\n\
+             for (int offset = 16; offset >= 1; offset >>= 1) {{\n\
+                 v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, offset));\n\
+             }}\n\
+             return v;\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ float block_sum_256(float v, float* smem) {{\n\
+             const int tid = static_cast<int>(threadIdx.x);\n\
+             const int warp = tid >> 5;\n\
+             const int lane = tid & 31;\n\
+         #pragma unroll\n\
+             for (int offset = 16; offset >= 1; offset >>= 1) {{\n\
+                 v += __shfl_xor_sync(0xffffffffu, v, offset);\n\
+             }}\n\
+             if (lane == 0) smem[warp] = v;\n\
+             __syncthreads();\n\
+             if (warp == 0) {{\n\
+                 float t = (lane < 8) ? smem[lane] : 0.0f;\n\
+         #pragma unroll\n\
+                 for (int offset = 4; offset >= 1; offset >>= 1) {{\n\
+                     t += __shfl_xor_sync(0xffffffffu, t, offset);\n\
+                 }}\n\
+                 if (lane == 0) smem[0] = t;\n\
+             }}\n\
+             __syncthreads();\n\
+             return smem[0];\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ bool argmax_better(float a, int ia, float b, int ib) {{\n\
+             const bool na = (a != a);\n\
+             const bool nb = (b != b);\n\
+             if (na || nb) {{\n\
+                 if (na && nb) return ia < ib;\n\
+                 return na;\n\
+             }}\n\
+             return (a > b) || (a == b && ia < ib);\n\
+         }}\n\
+         \n\
          __device__ __forceinline__ void cp_async_commit() {{\n\
              asm volatile(\"cp.async.commit_group;\" ::: \"memory\");\n\
          }}\n\
@@ -2793,21 +2891,43 @@ fn emit_custom_cuda(
         let _ = writeln!(out, "\n{helper_code}");
     }
 
-    let mut params: Vec<String> = custom
-        .args
-        .iter()
-        .map(|arg| {
-            ptr_param(
+    let mut params: Vec<String> =
+        Vec::with_capacity(custom.args.len() + custom.scalar_params.len());
+    if custom.param_order.len() == custom.args.len() + custom.scalar_params.len()
+        && !custom.param_order.is_empty()
+    {
+        let mut ai = 0usize;
+        let mut si = 0usize;
+        for &is_arg in &custom.param_order {
+            if is_arg {
+                let arg = &custom.args[ai];
+                params.push(ptr_param(
+                    arg.encoding.cuda_storage_type(),
+                    &arg.name,
+                    arg.role,
+                    arg.read_only,
+                    effective_pdl,
+                ));
+                ai += 1;
+            } else {
+                let (ty, name) = &custom.scalar_params[si];
+                params.push(format!("{ty} {name}"));
+                si += 1;
+            }
+        }
+    } else {
+        for arg in &custom.args {
+            params.push(ptr_param(
                 arg.encoding.cuda_storage_type(),
                 &arg.name,
                 arg.role,
                 arg.read_only,
                 effective_pdl,
-            )
-        })
-        .collect();
-    for (ty, name) in &custom.scalar_params {
-        params.push(format!("{ty} {name}"));
+            ));
+        }
+        for (ty, name) in &custom.scalar_params {
+            params.push(format!("{ty} {name}"));
+        }
     }
 
     let _ = writeln!(

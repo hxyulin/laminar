@@ -10,12 +10,15 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::dsl::{
-    EmittedKernelSource,
-    epilogue::EpilogueOp,
-    ext::CustomKernelOp,
-    lower_cpu, lower_cuda, lower_metal, lower_vulkan,
-    schedule::{TargetArch, TileSchedule},
+use crate::{
+    dsl::{
+        EmittedKernelSource,
+        epilogue::EpilogueOp,
+        ext::CustomKernelOp,
+        lower_cpu, lower_cuda, lower_metal, lower_vulkan,
+        schedule::{TargetArch, TileSchedule},
+    },
+    lang::types::DimExpr,
 };
 
 /// Element / block-quantized tensor encoding supported by Siphon's kernels.
@@ -246,9 +249,16 @@ pub struct KernelArgSpec {
     pub layout: MemLayout,
     /// Whether the buffer is read-only (`const` in C++/CUDA/MSL, `readonly` in GLSL).
     pub read_only: bool,
+    /// Optional symbolic tensor shape (`Tensor<[B, H], bf16>`). `None` denotes an unshaped buffer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<Vec<DimExpr>>,
 }
 
 /// Declarative algorithmic kernel body lowered across CUDA, Metal, Vulkan, and CPU SIMD.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "CustomKernelOp is stored inline to keep KernelBody pattern matching ergonomic; only a few dozen programs exist at compile time."
+)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum KernelBody {

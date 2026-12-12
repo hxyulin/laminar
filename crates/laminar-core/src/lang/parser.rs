@@ -13,18 +13,44 @@ use crate::dsl::{
 
 use super::{
     ParseError, Span,
+    graph_ast::{GraphAttrValue, GraphDef, GraphParam, GraphStmt, LamModule},
     lexer::{Token, TokenKind, tokenize},
+    types::{DimExpr, DimParam, TensorType},
 };
+
+/// Parses a `.lam` source file containing zero or more `kernel` and `graph` definitions.
+pub fn parse_module(src: &str) -> Result<LamModule, ParseError> {
+    let tokens = tokenize(src)?;
+    let mut parser = Parser::new(tokens);
+    let mut module = LamModule::default();
+    while !parser.at_eof() {
+        let attrs = parser.parse_attrs()?;
+        let tok = parser.peek().clone();
+        match &tok.kind {
+            TokenKind::Ident(kw) if kw == "kernel" => {
+                module.kernels.push(parser.parse_kernel_with_attrs(attrs)?);
+            }
+            TokenKind::Ident(kw) if kw == "graph" => {
+                module.graphs.push(parser.parse_graph_with_attrs(attrs)?);
+            }
+            _ => {
+                return Err(ParseError::new(
+                    tok.span,
+                    format!(
+                        "expected `kernel` or `graph`, found {}",
+                        tok.kind.describe()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(module)
+}
 
 /// Parses a `.lam` source file containing zero or more `kernel` items.
 pub fn parse_programs(src: &str) -> Result<Vec<KernelProgram>, ParseError> {
-    let tokens = tokenize(src)?;
-    let mut parser = Parser::new(tokens);
-    let mut programs = Vec::new();
-    while !parser.at_eof() {
-        programs.push(parser.parse_kernel()?);
-    }
-    Ok(programs)
+    let module = parse_module(src)?;
+    Ok(module.kernels)
 }
 
 struct Parser {
@@ -44,6 +70,7 @@ struct KernelAttrs {
 struct ParsedParams {
     args: Vec<KernelArgSpec>,
     scalar_params: Vec<(String, String)>,
+    param_order: Vec<bool>,
 }
 
 impl Parser {
@@ -53,6 +80,10 @@ impl Parser {
 
     fn peek(&self) -> &Token {
         &self.tokens[self.pos.min(self.tokens.len() - 1)]
+    }
+
+    fn peek_next(&self) -> &Token {
+        &self.tokens[(self.pos + 1).min(self.tokens.len() - 1)]
     }
 
     fn at_eof(&self) -> bool {
@@ -225,10 +256,15 @@ impl Parser {
         clippy::too_many_lines,
         reason = "Top-level kernel parser dispatches all member forms and validates structured vs custom assembly."
     )]
-    fn parse_kernel(&mut self) -> Result<KernelProgram, ParseError> {
-        let attrs = self.parse_attrs()?;
+    fn parse_kernel_with_attrs(&mut self, attrs: KernelAttrs) -> Result<KernelProgram, ParseError> {
         let kernel_span = self.expect_keyword("kernel")?;
         let (name, _) = self.expect_ident("kernel name")?;
+
+        let dim_params = if self.at(&TokenKind::Lt) {
+            self.parse_dim_params()?
+        } else {
+            Vec::new()
+        };
 
         let (has_param_list, parsed_params) = if self.at(&TokenKind::LParen) {
             (true, self.parse_param_list()?)
@@ -238,16 +274,18 @@ impl Parser {
                 ParsedParams {
                     args: Vec::new(),
                     scalar_params: Vec::new(),
+                    param_order: Vec::new(),
                 },
             )
         };
         let args = parsed_params.args;
         let scalar_params = parsed_params.scalar_params;
+        let param_order = parsed_params.param_order;
 
         self.expect(&TokenKind::LBrace)?;
 
         let mut op_body: Option<KernelBody> = None;
-        let mut grid: Option<[u32; 3]> = None;
+        let mut grid_exprs: Option<[DimExpr; 3]> = None;
         let mut smem: Option<usize> = None;
         let mut schedule: Option<TileSchedule> = None;
         let mut epilogue: Option<Vec<EpilogueOp>> = None;
@@ -268,24 +306,24 @@ impl Parser {
                     op_body = Some(self.parse_op_decl()?);
                 }
                 "grid" => {
-                    if grid.is_some() {
+                    if grid_exprs.is_some() {
                         return Err(ParseError::new(
                             kw_span,
                             format!("duplicate `grid` declaration in kernel `{name}`"),
                         ));
                     }
                     self.expect(&TokenKind::LParen)?;
-                    let gx = self.expect_u32("grid x")?;
+                    let gx = self.parse_dim_expr()?;
                     self.expect(&TokenKind::Comma)?;
-                    let gy = self.expect_u32("grid y")?;
+                    let gy = self.parse_dim_expr()?;
                     self.expect(&TokenKind::Comma)?;
-                    let gz = self.expect_u32("grid z")?;
+                    let gz = self.parse_dim_expr()?;
                     if self.at(&TokenKind::Comma) {
                         self.bump();
                     }
                     self.expect(&TokenKind::RParen)?;
                     self.expect(&TokenKind::Semi)?;
-                    grid = Some([gx, gy, gz]);
+                    grid_exprs = Some([gx, gy, gz]);
                 }
                 "smem" => {
                     if smem.is_some() {
@@ -348,7 +386,8 @@ impl Parser {
         };
 
         let has_custom = has_param_list
-            || grid.is_some()
+            || !dim_params.is_empty()
+            || grid_exprs.is_some()
             || smem.is_some()
             || !targets.is_empty()
             || attrs.entry.is_some()
@@ -381,11 +420,35 @@ impl Parser {
                         ),
                     ));
                 }
+                let mut dim_env = BTreeMap::new();
+                for dp in &dim_params {
+                    dim_env.insert(dp.name.clone(), dp.default.unwrap_or(1));
+                }
+                let (grid_expr, grid_sym) = if let Some(exprs) = grid_exprs {
+                    let all_const = exprs.iter().all(|e| matches!(e, DimExpr::Const(_)));
+                    let mut concrete = [1u32; 3];
+                    for (i, expr) in exprs.iter().enumerate() {
+                        let val = expr.eval(&dim_env).unwrap_or(1).max(1);
+                        concrete[i] = u32::try_from(val).map_err(|_| {
+                            ParseError::new(
+                                kernel_span,
+                                format!("grid dimension {i} value `{val}` overflows u32"),
+                            )
+                        })?;
+                    }
+                    let sym = if all_const { None } else { Some(exprs) };
+                    (concrete, sym)
+                } else {
+                    ([1, 1, 1], None)
+                };
                 KernelBody::Custom(CustomKernelOp {
                     op_name: attrs.entry.unwrap_or_else(|| name.clone()),
+                    dim_params,
                     args,
                     scalar_params,
-                    grid_expr: grid.unwrap_or([1, 1, 1]),
+                    param_order,
+                    grid_expr,
+                    grid_sym,
                     smem_bytes: smem.unwrap_or(0),
                     targets,
                     doc: attrs.op_doc.unwrap_or_default(),
@@ -639,6 +702,7 @@ impl Parser {
         self.expect(&TokenKind::LParen)?;
         let mut args = Vec::new();
         let mut scalars = Vec::new();
+        let mut raw_order = Vec::new();
         while !self.at(&TokenKind::RParen) {
             let (role_kw, role_span) = self.expect_ident(
                 "parameter role (`weight`, `act`, `out`, `scratch`, `state`, `meta`, or `param`)",
@@ -648,6 +712,7 @@ impl Parser {
                 self.expect(&TokenKind::Colon)?;
                 let pty = self.parse_scalar_type()?;
                 scalars.push((pty, pname));
+                raw_order.push(false);
             } else {
                 let role = parse_arg_role(&role_kw, role_span)?;
                 let mut read_only = default_read_only(role);
@@ -682,14 +747,22 @@ impl Parser {
                 }
                 let (aname, _) = self.expect_ident("argument name")?;
                 self.expect(&TokenKind::Colon)?;
-                let encoding = self.expect_encoding()?;
+                let (encoding, shape) = if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "Tensor")
+                {
+                    let tt = self.parse_tensor_type()?;
+                    (tt.dtype, Some(tt.shape))
+                } else {
+                    (self.expect_encoding()?, None)
+                };
                 args.push(KernelArgSpec {
                     name: aname,
                     role,
                     encoding,
                     layout,
                     read_only,
+                    shape,
                 });
+                raw_order.push(true);
             }
             if self.at(&TokenKind::Comma) {
                 self.bump();
@@ -698,9 +771,17 @@ impl Parser {
             }
         }
         self.expect(&TokenKind::RParen)?;
+        // Only store `param_order` when pointers and scalars are actually interleaved.
+        let saw_scalar_before_ptr = raw_order.windows(2).any(|w| !w[0] && w[1]);
+        let param_order = if saw_scalar_before_ptr {
+            raw_order
+        } else {
+            Vec::new()
+        };
         Ok(ParsedParams {
             args,
             scalar_params: scalars,
+            param_order,
         })
     }
 
@@ -719,6 +800,355 @@ impl Parser {
                 tok.span,
                 format!("expected scalar type, found {}", tok.kind.describe()),
             )),
+        }
+    }
+
+    fn parse_dim_params(&mut self) -> Result<Vec<DimParam>, ParseError> {
+        self.expect(&TokenKind::Lt)?;
+        let mut params = Vec::new();
+        while !self.at(&TokenKind::Gt) {
+            let (name, _) = self.expect_ident("symbolic dimension name")?;
+            self.expect(&TokenKind::Colon)?;
+            self.expect_keyword("dim")?;
+            let default = if self.at(&TokenKind::Eq) {
+                self.bump();
+                let (v, _) = self.expect_u64("dimension default value")?;
+                Some(v)
+            } else {
+                None
+            };
+            params.push(DimParam { name, default });
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::Gt)?;
+        Ok(params)
+    }
+
+    fn parse_dim_expr(&mut self) -> Result<DimExpr, ParseError> {
+        let mut lhs = self.parse_dim_term()?;
+        loop {
+            if self.at(&TokenKind::Plus) {
+                self.bump();
+                let rhs = self.parse_dim_term()?;
+                lhs = DimExpr::Add(Box::new(lhs), Box::new(rhs));
+            } else if self.at(&TokenKind::Minus) {
+                self.bump();
+                let rhs = self.parse_dim_term()?;
+                lhs = DimExpr::Sub(Box::new(lhs), Box::new(rhs));
+            } else {
+                break;
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_dim_term(&mut self) -> Result<DimExpr, ParseError> {
+        let mut lhs = self.parse_dim_atom()?;
+        loop {
+            if self.at(&TokenKind::Star) {
+                self.bump();
+                let rhs = self.parse_dim_atom()?;
+                lhs = DimExpr::Mul(Box::new(lhs), Box::new(rhs));
+            } else if self.at(&TokenKind::Slash) {
+                self.bump();
+                let rhs = self.parse_dim_atom()?;
+                lhs = DimExpr::Div(Box::new(lhs), Box::new(rhs));
+            } else {
+                break;
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_dim_atom(&mut self) -> Result<DimExpr, ParseError> {
+        let tok = self.peek().clone();
+        match tok.kind {
+            TokenKind::Int(n) => {
+                self.bump();
+                Ok(DimExpr::Const(n))
+            }
+            TokenKind::Ident(s) => {
+                self.bump();
+                if s == "ceil_div" && self.at(&TokenKind::LParen) {
+                    self.bump();
+                    let a = self.parse_dim_expr()?;
+                    self.expect(&TokenKind::Comma)?;
+                    let b = self.parse_dim_expr()?;
+                    self.expect(&TokenKind::RParen)?;
+                    Ok(DimExpr::CeilDiv(Box::new(a), Box::new(b)))
+                } else {
+                    Ok(DimExpr::Sym(s))
+                }
+            }
+            TokenKind::LParen => {
+                self.bump();
+                let inner = self.parse_dim_expr()?;
+                self.expect(&TokenKind::RParen)?;
+                Ok(inner)
+            }
+            _ => Err(ParseError::new(
+                tok.span,
+                format!(
+                    "expected dimension expression, found {}",
+                    tok.kind.describe()
+                ),
+            )),
+        }
+    }
+
+    fn parse_tensor_type(&mut self) -> Result<TensorType, ParseError> {
+        self.expect_keyword("Tensor")?;
+        self.expect(&TokenKind::Lt)?;
+        self.expect(&TokenKind::LBracket)?;
+        let mut shape = Vec::new();
+        while !self.at(&TokenKind::RBracket) {
+            shape.push(self.parse_dim_expr()?);
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBracket)?;
+        self.expect(&TokenKind::Comma)?;
+        let dtype = self.expect_encoding()?;
+        self.expect(&TokenKind::Gt)?;
+        Ok(TensorType::new(shape, dtype))
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Parses a complete typed SSA dataflow `graph` definition with inputs, outputs, let statements, and return."
+    )]
+    fn parse_graph_with_attrs(&mut self, attrs: KernelAttrs) -> Result<GraphDef, ParseError> {
+        let graph_span = self.expect_keyword("graph")?;
+        if attrs.pdl.is_some()
+            || attrs.occupancy.is_some()
+            || attrs.entry.is_some()
+            || attrs.op_doc.is_some()
+        {
+            return Err(ParseError::new(
+                graph_span,
+                "`graph` items only accept `#[doc(...)]` attributes",
+            ));
+        }
+        let (name, _) = self.expect_ident("graph name")?;
+        let dim_params = if self.at(&TokenKind::Lt) {
+            self.parse_dim_params()?
+        } else {
+            Vec::new()
+        };
+
+        self.expect(&TokenKind::LParen)?;
+        let mut inputs = Vec::new();
+        while !self.at(&TokenKind::RParen) {
+            let (pname, _) = self.expect_ident("graph parameter name")?;
+            self.expect(&TokenKind::Colon)?;
+            let role = match &self.peek().kind {
+                TokenKind::Ident(kw) if kw != "Tensor" => {
+                    let (rkw, rspan) = self.expect_ident("graph parameter role")?;
+                    parse_arg_role(&rkw, rspan)?
+                }
+                _ => ArgRole::ActivationIn,
+            };
+            let ty = self.parse_tensor_type()?;
+            inputs.push(GraphParam {
+                name: pname,
+                role,
+                ty,
+            });
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+
+        self.expect(&TokenKind::Arrow)?;
+        let mut outputs = Vec::new();
+        if self.at(&TokenKind::LParen) {
+            self.bump();
+            while !self.at(&TokenKind::RParen) {
+                outputs.push(self.parse_tensor_type()?);
+                if self.at(&TokenKind::Comma) {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RParen)?;
+        } else {
+            outputs.push(self.parse_tensor_type()?);
+        }
+
+        self.expect(&TokenKind::LBrace)?;
+        let mut stmts = Vec::new();
+        let mut return_values: Option<Vec<String>> = None;
+        while !self.at(&TokenKind::RBrace) {
+            let (kw, kw_span) = self.expect_ident("graph statement (`let` or `return`)")?;
+            match kw.as_str() {
+                "let" => {
+                    if return_values.is_some() {
+                        return Err(ParseError::new(
+                            kw_span,
+                            "unreachable `let` statement after `return`",
+                        ));
+                    }
+                    let mut bindings = Vec::new();
+                    if self.at(&TokenKind::LParen) {
+                        self.bump();
+                        while !self.at(&TokenKind::RParen) {
+                            let (bname, _) = self.expect_ident("binding name")?;
+                            let ty = if self.at(&TokenKind::Colon) {
+                                self.bump();
+                                Some(self.parse_tensor_type()?)
+                            } else {
+                                None
+                            };
+                            bindings.push((bname, ty));
+                            if self.at(&TokenKind::Comma) {
+                                self.bump();
+                            } else {
+                                break;
+                            }
+                        }
+                        self.expect(&TokenKind::RParen)?;
+                    } else {
+                        let (bname, _) = self.expect_ident("binding name")?;
+                        let ty = if self.at(&TokenKind::Colon) {
+                            self.bump();
+                            Some(self.parse_tensor_type()?)
+                        } else {
+                            None
+                        };
+                        bindings.push((bname, ty));
+                    }
+                    self.expect(&TokenKind::Eq)?;
+                    let (op, _) = self.expect_ident("operator or kernel name")?;
+                    self.expect(&TokenKind::LParen)?;
+                    let mut args = Vec::new();
+                    let mut op_attrs = BTreeMap::new();
+                    while !self.at(&TokenKind::RParen) {
+                        if matches!(&self.peek().kind, TokenKind::Ident(_))
+                            && self.peek_next().kind == TokenKind::Eq
+                        {
+                            let (ak, ak_span) = self.expect_ident("attribute key")?;
+                            self.expect(&TokenKind::Eq)?;
+                            let av = self.parse_graph_attr_value()?;
+                            if op_attrs.insert(ak.clone(), av).is_some() {
+                                return Err(ParseError::new(
+                                    ak_span,
+                                    format!("duplicate attribute `{ak}` in call to `{op}`"),
+                                ));
+                            }
+                        } else {
+                            let (arg_name, _) = self.expect_ident("tensor argument name")?;
+                            args.push(arg_name);
+                        }
+                        if self.at(&TokenKind::Comma) {
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(&TokenKind::RParen)?;
+                    self.expect(&TokenKind::Semi)?;
+                    stmts.push(GraphStmt {
+                        bindings,
+                        op,
+                        args,
+                        attrs: op_attrs,
+                    });
+                }
+                "return" => {
+                    if return_values.is_some() {
+                        return Err(ParseError::new(
+                            kw_span,
+                            format!("duplicate `return` statement in graph `{name}`"),
+                        ));
+                    }
+                    let mut vals = Vec::new();
+                    if self.at(&TokenKind::LParen) {
+                        self.bump();
+                        while !self.at(&TokenKind::RParen) {
+                            let (v, _) = self.expect_ident("return value name")?;
+                            vals.push(v);
+                            if self.at(&TokenKind::Comma) {
+                                self.bump();
+                            } else {
+                                break;
+                            }
+                        }
+                        self.expect(&TokenKind::RParen)?;
+                    } else {
+                        let (v, _) = self.expect_ident("return value name")?;
+                        vals.push(v);
+                    }
+                    self.expect(&TokenKind::Semi)?;
+                    return_values = Some(vals);
+                }
+                other => {
+                    return Err(ParseError::new(
+                        kw_span,
+                        format!("unexpected graph statement `{other}`; expected `let` or `return`"),
+                    ));
+                }
+            }
+        }
+        self.expect(&TokenKind::RBrace)?;
+
+        let return_values = return_values.ok_or_else(|| {
+            ParseError::new(
+                graph_span,
+                format!("graph `{name}` is missing a `return ...;` statement"),
+            )
+        })?;
+
+        Ok(GraphDef {
+            name,
+            doc: attrs.doc.unwrap_or_default(),
+            dim_params,
+            inputs,
+            outputs,
+            stmts,
+            return_values,
+        })
+    }
+
+    fn parse_graph_attr_value(&mut self) -> Result<GraphAttrValue, ParseError> {
+        let tok = self.peek().clone();
+        match tok.kind {
+            TokenKind::String(s) => {
+                self.bump();
+                Ok(GraphAttrValue::Str(s))
+            }
+            TokenKind::Float(f) => {
+                self.bump();
+                Ok(GraphAttrValue::Float(f))
+            }
+            TokenKind::Minus => {
+                let f = self.expect_f32("negative float attribute")?;
+                Ok(GraphAttrValue::Float(f64::from(f)))
+            }
+            TokenKind::Ident(ref s) if s == "true" || s == "false" => {
+                let b = s == "true";
+                self.bump();
+                Ok(GraphAttrValue::Bool(b))
+            }
+            TokenKind::Ident(ref s) if parse_encoding(s, tok.span).is_ok() => {
+                let enc = parse_encoding(s, tok.span)?;
+                self.bump();
+                Ok(GraphAttrValue::Encoding(enc))
+            }
+            _ => {
+                let d = self.parse_dim_expr()?;
+                Ok(GraphAttrValue::Dim(d))
+            }
         }
     }
 

@@ -40,8 +40,20 @@ pub enum TokenKind {
     Semi,
     /// `=`
     Eq,
+    /// `+`
+    Plus,
     /// `-`
     Minus,
+    /// `*`
+    Star,
+    /// `/`
+    Slash,
+    /// `<`
+    Lt,
+    /// `>`
+    Gt,
+    /// `->`
+    Arrow,
     /// End of input.
     Eof,
 }
@@ -66,7 +78,13 @@ impl TokenKind {
             Self::Colon => "`:`".to_owned(),
             Self::Semi => "`;`".to_owned(),
             Self::Eq => "`=`".to_owned(),
+            Self::Plus => "`+`".to_owned(),
             Self::Minus => "`-`".to_owned(),
+            Self::Star => "`*`".to_owned(),
+            Self::Slash => "`/`".to_owned(),
+            Self::Lt => "`<`".to_owned(),
+            Self::Gt => "`>`".to_owned(),
+            Self::Arrow => "`->`".to_owned(),
             Self::Eof => "end of file".to_owned(),
         }
     }
@@ -246,9 +264,34 @@ impl<'a> Lexer<'a> {
                 self.bump();
                 TokenKind::Eq
             }
+            '+' => {
+                self.bump();
+                TokenKind::Plus
+            }
             '-' => {
                 self.bump();
-                TokenKind::Minus
+                if self.peek() == Some('>') {
+                    self.bump();
+                    TokenKind::Arrow
+                } else {
+                    TokenKind::Minus
+                }
+            }
+            '*' => {
+                self.bump();
+                TokenKind::Star
+            }
+            '/' => {
+                self.bump();
+                TokenKind::Slash
+            }
+            '<' => {
+                self.bump();
+                TokenKind::Lt
+            }
+            '>' => {
+                self.bump();
+                TokenKind::Gt
             }
             '"' => self.lex_quoted_string(span)?,
             'r' if matches!(self.peek_second(), Some('"' | '#')) => self.lex_raw_string(span)?,

@@ -11,7 +11,37 @@ use crate::dsl::{
     TileSchedule,
 };
 
-use super::parser::default_read_only;
+use super::{
+    graph_ast::{GraphAttrValue, GraphDef, LamModule},
+    parser::default_read_only,
+    types::TensorType,
+};
+
+/// Formats a complete [`LamModule`] (`kernel` + `graph` items) as canonical `.lam` source.
+#[must_use]
+pub fn format_module(module: &LamModule) -> String {
+    if module.kernels.is_empty() && module.graphs.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut first = true;
+    for program in &module.kernels {
+        if !first {
+            out.push_str("\n\n");
+        }
+        first = false;
+        write_program(&mut out, program);
+    }
+    for graph in &module.graphs {
+        if !first {
+            out.push_str("\n\n");
+        }
+        first = false;
+        write_graph(&mut out, graph);
+    }
+    out.push('\n');
+    out
+}
 
 /// Formats a single [`KernelProgram`] as canonical `.lam` source ending with a newline.
 #[must_use]
@@ -63,8 +93,12 @@ fn write_program(out: &mut String, program: &KernelProgram) {
     match &program.body {
         KernelBody::Custom(custom) => {
             write_custom_header(out, &program.name, custom);
-            let [gx, gy, gz] = custom.grid_expr;
-            let _ = writeln!(out, "    grid ({gx}, {gy}, {gz});");
+            if let Some([gx, gy, gz]) = &custom.grid_sym {
+                let _ = writeln!(out, "    grid ({gx}, {gy}, {gz});");
+            } else {
+                let [gx, gy, gz] = custom.grid_expr;
+                let _ = writeln!(out, "    grid ({gx}, {gy}, {gz});");
+            }
             let _ = writeln!(out, "    smem {};", custom.smem_bytes);
             out.push('\n');
             write_schedule(out, &program.schedule);
@@ -123,16 +157,39 @@ fn write_occupancy_attr(out: &mut String, occ: OccupancyContract) {
 }
 
 fn write_custom_header(out: &mut String, name: &str, custom: &CustomKernelOp) {
+    let generics = if custom.dim_params.is_empty() {
+        String::new()
+    } else {
+        let items: Vec<String> = custom.dim_params.iter().map(ToString::to_string).collect();
+        format!("<{}>", items.join(", "))
+    };
     if custom.args.is_empty() && custom.scalar_params.is_empty() {
-        let _ = writeln!(out, "kernel {name}() {{");
+        let _ = writeln!(out, "kernel {name}{generics}() {{");
         return;
     }
-    let _ = writeln!(out, "kernel {name}(");
-    for arg in &custom.args {
-        write_arg_spec(out, arg);
-    }
-    for (ty, pname) in &custom.scalar_params {
-        let _ = writeln!(out, "    param {pname}: {},", format_scalar_type(ty));
+    let _ = writeln!(out, "kernel {name}{generics}(");
+    if custom.param_order.len() == custom.args.len() + custom.scalar_params.len()
+        && !custom.param_order.is_empty()
+    {
+        let mut ai = 0usize;
+        let mut si = 0usize;
+        for &is_arg in &custom.param_order {
+            if is_arg {
+                write_arg_spec(out, &custom.args[ai]);
+                ai += 1;
+            } else {
+                let (ty, pname) = &custom.scalar_params[si];
+                let _ = writeln!(out, "    param {pname}: {},", format_scalar_type(ty));
+                si += 1;
+            }
+        }
+    } else {
+        for arg in &custom.args {
+            write_arg_spec(out, arg);
+        }
+        for (ty, pname) in &custom.scalar_params {
+            let _ = writeln!(out, "    param {pname}: {},", format_scalar_type(ty));
+        }
     }
     out.push_str(") {\n");
 }
@@ -160,17 +217,100 @@ fn write_arg_spec(out: &mut String, arg: &KernelArgSpec) {
         });
     }
 
+    let ty_str = match &arg.shape {
+        Some(shape) => TensorType::new(shape.clone(), arg.encoding).to_string(),
+        None => arg.encoding.to_string(),
+    };
+
     if mods.is_empty() {
-        let _ = writeln!(out, "    {role_str} {}: {},", arg.name, arg.encoding);
+        let _ = writeln!(out, "    {role_str} {}: {ty_str},", arg.name);
     } else {
         let _ = writeln!(
             out,
-            "    {role_str}({}) {}: {},",
+            "    {role_str}({}) {}: {ty_str},",
             mods.join(", "),
-            arg.name,
-            arg.encoding
+            arg.name
         );
     }
+}
+
+fn write_graph(out: &mut String, graph: &GraphDef) {
+    if !graph.doc.is_empty() {
+        let _ = writeln!(out, "#[doc({})]", format_quoted_string(&graph.doc));
+    }
+    let generics = if graph.dim_params.is_empty() {
+        String::new()
+    } else {
+        let items: Vec<String> = graph.dim_params.iter().map(ToString::to_string).collect();
+        format!("<{}>", items.join(", "))
+    };
+    let ret_str = if graph.outputs.len() == 1 {
+        graph.outputs[0].to_string()
+    } else {
+        let items: Vec<String> = graph.outputs.iter().map(ToString::to_string).collect();
+        format!("({})", items.join(", "))
+    };
+    if graph.inputs.is_empty() {
+        let _ = writeln!(out, "graph {}{generics}() -> {ret_str} {{", graph.name);
+    } else {
+        let _ = writeln!(out, "graph {}{generics}(", graph.name);
+        for inp in &graph.inputs {
+            let role_prefix = match inp.role {
+                ArgRole::ActivationIn => "",
+                ArgRole::ReadOnlyWeight => "weight ",
+                ArgRole::State => "state ",
+                ArgRole::Metadata => "meta ",
+                ArgRole::Scratch => "scratch ",
+                ArgRole::Output => "out ",
+            };
+            let _ = writeln!(out, "    {}: {role_prefix}{},", inp.name, inp.ty);
+        }
+        let _ = writeln!(out, ") -> {ret_str} {{");
+    }
+
+    for stmt in &graph.stmts {
+        let lhs = if stmt.bindings.len() == 1 {
+            let (b, ty) = &stmt.bindings[0];
+            match ty {
+                Some(t) => format!("{b}: {t}"),
+                None => b.clone(),
+            }
+        } else {
+            let parts: Vec<String> = stmt
+                .bindings
+                .iter()
+                .map(|(b, ty)| match ty {
+                    Some(t) => format!("{b}: {t}"),
+                    None => b.clone(),
+                })
+                .collect();
+            format!("({})", parts.join(", "))
+        };
+        let mut call_parts: Vec<String> = stmt.args.clone();
+        for (k, v) in &stmt.attrs {
+            let vs = match v {
+                GraphAttrValue::Bool(b) => b.to_string(),
+                GraphAttrValue::Dim(d) => d.to_string(),
+                GraphAttrValue::Float(f) => format_f32(*f as f32),
+                GraphAttrValue::Encoding(e) => e.to_string(),
+                GraphAttrValue::Str(s) => format_quoted_string(s),
+            };
+            call_parts.push(format!("{k} = {vs}"));
+        }
+        let _ = writeln!(
+            out,
+            "    let {lhs} = {}({});",
+            stmt.op,
+            call_parts.join(", ")
+        );
+    }
+
+    if graph.return_values.len() == 1 {
+        let _ = writeln!(out, "    return {};", graph.return_values[0]);
+    } else {
+        let _ = writeln!(out, "    return ({});", graph.return_values.join(", "));
+    }
+    out.push('}');
 }
 
 #[expect(

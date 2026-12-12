@@ -595,6 +595,7 @@ mod tests {
             name: "custom_tcgen05_probe".to_owned(),
             body: KernelBody::Custom(CustomKernelOp {
                 op_name: "custom_tcgen05_probe".to_owned(),
+                dim_params: Vec::new(),
                 args: vec![
                     KernelArgSpec {
                         name: "weight".to_owned(),
@@ -602,6 +603,7 @@ mod tests {
                         encoding: QuantEncoding::F32,
                         layout: MemLayout::RowMajor,
                         read_only: true,
+                        shape: None,
                     },
                     KernelArgSpec {
                         name: "act_in".to_owned(),
@@ -609,6 +611,7 @@ mod tests {
                         encoding: QuantEncoding::F32,
                         layout: MemLayout::RowMajor,
                         read_only: true,
+                        shape: None,
                     },
                     KernelArgSpec {
                         name: "out".to_owned(),
@@ -616,10 +619,13 @@ mod tests {
                         encoding: QuantEncoding::F32,
                         layout: MemLayout::RowMajor,
                         read_only: false,
+                        shape: None,
                     },
                 ],
                 scalar_params: Vec::new(),
+                param_order: Vec::new(),
                 grid_expr: [1, 1, 1],
+                grid_sym: None,
                 smem_bytes: 0,
                 targets: sm120_only_targets,
                 doc: "Blackwell-only custom PTX probe".to_owned(),

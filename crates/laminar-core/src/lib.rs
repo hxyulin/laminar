@@ -6,6 +6,7 @@
 //! checkpoints into fused SSA [`graph::ModelGraph`] representations with static activation
 //! arena plans.
 
+pub mod codegen_rust;
 pub mod config;
 pub mod dsl;
 pub mod graph;
