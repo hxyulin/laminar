@@ -1,0 +1,16 @@
+[package]
+name = "laminar-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme.workspace = true
+description = "Tile-Schedule Kernel DSL, Graph IR, fusion passes, and static activation arena planner"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
