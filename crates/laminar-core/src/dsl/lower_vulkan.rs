@@ -93,11 +93,73 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
             num_kv_heads,
             kv_enc,
             split_kv,
+            sliding_window,
+            sink_tokens,
+            logit_softcap,
+            gqa_group_shared,
+            output_gate,
+            paged_block_size,
         } => emit_attention_decode(
             &mut src,
             *head_dim,
             *num_q_heads,
             *num_kv_heads,
+            *kv_enc,
+            *split_kv,
+            *sliding_window,
+            *sink_tokens,
+            *logit_softcap,
+            *gqa_group_shared,
+            *output_gate,
+            *paged_block_size,
+            program,
+            req,
+        ),
+        KernelBody::AttentionSplitReduce {
+            head_dim,
+            num_q_heads,
+            split_kv,
+            out_enc,
+        } => emit_attention_split_reduce(
+            &mut src,
+            *head_dim,
+            *num_q_heads,
+            *split_kv,
+            *out_enc,
+            program,
+            req,
+        ),
+        KernelBody::AttentionPrefill {
+            head_dim,
+            num_q_heads,
+            num_kv_heads,
+            sliding_window,
+            logit_softcap,
+            causal,
+        } => emit_attention_prefill(
+            &mut src,
+            *head_dim,
+            *num_q_heads,
+            *num_kv_heads,
+            *sliding_window,
+            *logit_softcap,
+            *causal,
+            program,
+            req,
+        ),
+        KernelBody::MlaDecode {
+            kv_lora_rank,
+            qk_rope_head_dim,
+            v_head_dim,
+            num_q_heads,
+            kv_enc,
+            split_kv,
+        } => emit_mla_decode(
+            &mut src,
+            *kv_lora_rank,
+            *qk_rope_head_dim,
+            *v_head_dim,
+            *num_q_heads,
             *kv_enc,
             *split_kv,
             program,
@@ -106,8 +168,62 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
         KernelBody::RecurrentGdnStep {
             head_dim,
             num_heads,
+            num_k_heads,
+            l2_norm_qk,
+            gated_rmsnorm,
             ..
-        } => emit_recurrent_gdn(&mut src, *head_dim, *num_heads, program, req),
+        } => emit_recurrent_gdn(
+            &mut src,
+            *head_dim,
+            *num_heads,
+            *num_k_heads,
+            *l2_norm_qk,
+            *gated_rmsnorm,
+            program,
+            req,
+        ),
+        KernelBody::CausalConv1dStep {
+            channels,
+            kernel_size,
+            silu,
+            act_enc,
+        } => emit_causal_conv1d(
+            &mut src,
+            *channels,
+            *kernel_size,
+            *silu,
+            *act_enc,
+            program,
+            req,
+        ),
+        KernelBody::RecurrentSsmStep {
+            num_heads,
+            head_dim,
+            d_state,
+            ..
+        } => emit_recurrent_ssm(&mut src, *num_heads, *head_dim, *d_state, program, req),
+        KernelBody::RopeQkNormKvWrite {
+            head_dim,
+            num_q_heads,
+            num_kv_heads,
+            rot_dim,
+            rope_theta,
+            one_plus_weight,
+            qk_norm,
+            kv_enc,
+        } => emit_rope_qknorm_kv_write(
+            &mut src,
+            *head_dim,
+            *num_q_heads,
+            *num_kv_heads,
+            *rot_dim,
+            *rope_theta,
+            *one_plus_weight,
+            *qk_norm,
+            *kv_enc,
+            program,
+            req,
+        ),
         KernelBody::Custom(custom) => emit_custom_vulkan(&mut src, custom, program, req)?,
     };
 
@@ -192,13 +308,19 @@ fn emit_quant_helpers(out: &mut String) {
          uint f32_to_fp8_e4m3_bits(float v) {{\n\
              uint sign = (v < 0.0) ? 0x80u : 0u;\n\
              float a = clamp(abs(v), 0.0, 448.0);\n\
-             if (a < 1.953125e-3) return sign;\n\
+             if (a < 0.015625) {{\n\
+                 int sm = int(roundEven(a * 512.0));\n\
+                 if (sm <= 0) return sign;\n\
+                 if (sm >= 8) return sign | (1u << 3u);\n\
+                 return sign | uint(sm);\n\
+             }}\n\
              int e;\n\
              float m = frexp(a, e);\n\
-             int exp_biased = clamp(e + 6, 0, 15);\n\
-             uint mant = uint(clamp(round((m * 2.0 - 1.0) * 8.0), 0.0, 7.0));\n\
-             if (exp_biased == 15 && mant == 7u) mant = 6u;\n\
-             return sign | (uint(exp_biased) << 3u) | mant;\n\
+             int exp_biased = e + 6;\n\
+             int mant = int(roundEven((m * 2.0 - 1.0) * 8.0));\n\
+             if (mant >= 8) {{ mant = 0; exp_biased += 1; }}\n\
+             if (exp_biased >= 15) {{ exp_biased = 15; if (mant > 6) mant = 6; }}\n\
+             return sign | (uint(exp_biased) << 3u) | uint(mant);\n\
          }}\n\
          \n\
          uint f32_to_e2m1_nibble(float v) {{\n\
@@ -208,7 +330,11 @@ fn emit_quant_helpers(out: &mut String) {
                          (a < 1.75) ? 3u : (a < 2.50) ? 4u : (a < 3.50) ? 5u :\n\
                          (a < 5.00) ? 6u : 7u;\n\
              return sign | code;\n\
-         }}\n"
+         }}\n\
+         \n\
+         float sigmoid_f32(float x) {{ return 1.0 / (1.0 + exp(-x)); }}\n\
+         float silu_f32(float x) {{ return x * sigmoid_f32(x); }}\n\
+         float softplus_f32(float x) {{ return (x > 20.0) ? x : log(1.0 + exp(x)); }}\n"
     );
 }
 
@@ -759,8 +885,26 @@ fn emit_moe_combine(
     [grid_x, top_k as u32, 1]
 }
 
+fn glsl_out_elem(enc: QuantEncoding) -> &'static str {
+    if matches!(
+        enc,
+        QuantEncoding::Fp8E4m3
+            | QuantEncoding::Mxfp8
+            | QuantEncoding::Nvfp4
+            | QuantEncoding::Int4G32
+            | QuantEncoding::Int4G64
+            | QuantEncoding::U32
+            | QuantEncoding::U64
+    ) {
+        "uint"
+    } else {
+        "float"
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "Passes unpacked KernelBody::AttentionDecode fields directly for GLSL codegen."
 )]
 fn emit_attention_decode(
@@ -770,12 +914,21 @@ fn emit_attention_decode(
     num_kv_heads: usize,
     kv_enc: QuantEncoding,
     split_kv: usize,
+    sliding_window: Option<usize>,
+    sink_tokens: usize,
+    logit_softcap: Option<f32>,
+    gqa_group_shared: bool,
+    output_gate: bool,
+    paged_block_size: Option<usize>,
     program: &KernelProgram,
     req: EpilogueRequirements,
 ) -> [u32; 3] {
     emit_common_preamble(out, program, &[]);
     let is_fp8 = matches!(kv_enc, QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8);
     let kv_ty = if is_fp8 { "uint" } else { "float" };
+    let threads = program.schedule.block_threads;
+    let gqa_ratio = (num_q_heads / num_kv_heads.max(1)).max(1);
+
     let _ = writeln!(
         out,
         "layout(std430, binding = 0) readonly buffer InQ {{ float q[]; }};\n\
@@ -783,10 +936,44 @@ fn emit_attention_decode(
          layout(std430, binding = 2) readonly buffer VCache {{ {kv_ty} v_cache[]; }};\n\
          layout(std430, binding = 3) readonly buffer KvScales {{ float kv_scales[]; }};\n\
          layout(std430, binding = 4) writeonly buffer OutPartial {{ float out_partial[]; }};\n\
-         layout(std430, binding = 5) writeonly buffer LsePartial {{ float lse_partial[]; }};\n\
-         layout(push_constant) uniform Params {{ uint seq_len; float inv_sqrt_d; }} pc;\n\
-         shared float q_smem[{head_dim}];\n"
+         layout(std430, binding = 5) writeonly buffer LsePartial {{ float lse_partial[]; }};"
     );
+    let mut next_binding = 6usize;
+    if output_gate {
+        let _ = writeln!(
+            out,
+            "layout(std430, binding = {next_binding}) readonly buffer InGate {{ float gate_in[]; }};"
+        );
+        next_binding += 1;
+    }
+    if paged_block_size.is_some() {
+        let _ = writeln!(
+            out,
+            "layout(std430, binding = {next_binding}) readonly buffer BlockTable {{ int block_table[]; }};"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "layout(push_constant) uniform Params {{ uint seq_len; float inv_sqrt_d; }} pc;"
+    );
+    if gqa_group_shared {
+        let q_smem_len = gqa_ratio * head_dim;
+        let _ = writeln!(
+            out,
+            "shared float q_smem[{q_smem_len}];\n\
+             shared float o_smem[{q_smem_len}];\n\
+             shared float k_smem[{head_dim}];\n\
+             shared float v_smem[{head_dim}];\n\
+             shared float m_smem[{gqa_ratio}];\n\
+             shared float l_smem[{gqa_ratio}];\n"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "shared float q_smem[{head_dim}];\n\
+             shared float o_smem[{head_dim}];\n"
+        );
+    }
     emit_quant_helpers(out);
 
     let k_read = if is_fp8 {
@@ -795,9 +982,9 @@ fn emit_attention_decode(
         "k_cache[kv_base + d]"
     };
     let v_read = if is_fp8 {
-        "e4m3_to_f32((v_cache[(kv_base + tid) >> 2u] >> (((kv_base + tid) & 3u) * 8u)) & 255u)"
+        "e4m3_to_f32((v_cache[(kv_base + d) >> 2u] >> (((kv_base + d) & 3u) * 8u)) & 255u)"
     } else {
-        "v_cache[kv_base + tid]"
+        "v_cache[kv_base + d]"
     };
 
     let _ = writeln!(
@@ -806,43 +993,485 @@ fn emit_attention_decode(
              const uint kHeadDim = {head_dim}u;\n\
              const uint kNumQHeads = {num_q_heads}u;\n\
              const uint kNumKvHeads = {num_kv_heads}u;\n\
+             const uint kGqaRatio = {gqa_ratio}u;\n\
              const uint kSplitKv = {split_kv}u;\n\
-             uint q_head = gl_WorkGroupID.x;\n\
              uint split_id = gl_WorkGroupID.z;\n\
-             uint kv_head = q_head / (kNumQHeads / kNumKvHeads);\n\
+             uint tid = gl_LocalInvocationID.x;\n\
+             uint lane = gl_SubgroupInvocationID;\n\
+             uint sg_size = gl_SubgroupSize;"
+    );
+
+    if let Some(win) = sliding_window {
+        let _ = writeln!(
+            out,
+            "    uint win_start = (pc.seq_len > {win}u) ? (pc.seq_len - {win}u) : 0u;\n\
+             uint sinks = ({sink_tokens}u < win_start) ? {sink_tokens}u : win_start;\n\
+             uint active_len = sinks + (pc.seq_len - win_start);\n\
+             uint i_begin = (active_len * split_id) / kSplitKv;\n\
+             uint i_end = (active_len * (split_id + 1u)) / kSplitKv;"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "    uint active_len = pc.seq_len;\n\
+             uint i_begin = (active_len * split_id) / kSplitKv;\n\
+             uint i_end = (active_len * (split_id + 1u)) / kSplitKv;"
+        );
+    }
+
+    let logical_t_expr = if sliding_window.is_some() {
+        "((i < sinks) ? i : (win_start + (i - sinks)))"
+    } else {
+        "i"
+    };
+    let phys_t_stmt = if let Some(bs) = paged_block_size {
+        format!(
+            "uint logical_t = {logical_t_expr};\n\
+             uint phys_t = uint(block_table[logical_t / {bs}u]) * {bs}u + (logical_t % {bs}u);"
+        )
+    } else {
+        format!("uint phys_t = {logical_t_expr};")
+    };
+    let softcap_stmt = if let Some(cap) = logit_softcap {
+        format!("qk = {cap:?} * tanh(qk / {cap:?});")
+    } else {
+        String::new()
+    };
+
+    if gqa_group_shared {
+        let _ = writeln!(
+            out,
+            "    uint kv_head = gl_WorkGroupID.x;\n\
+             if (kv_head >= kNumKvHeads) return;\n\
+             uint q_head_base = kv_head * kGqaRatio;\n\
+             uint sg_id = gl_SubgroupID;\n\
+             uint num_sg = gl_NumSubgroups;\n\
+             for (uint idx = tid; idx < kGqaRatio * kHeadDim; idx += {threads}u) {{\n\
+                 uint g = idx / kHeadDim;\n\
+                 uint d = idx - g * kHeadDim;\n\
+                 q_smem[idx] = q[(q_head_base + g) * kHeadDim + d];\n\
+                 o_smem[idx] = 0.0;\n\
+             }}\n\
+             if (tid < kGqaRatio) {{\n\
+                 m_smem[tid] = -1.0e30;\n\
+                 l_smem[tid] = 0.0;\n\
+             }}\n\
+             barrier();\n\
+             for (uint i = i_begin; i < i_end; ++i) {{\n\
+                 {phys_t_stmt}\n\
+                 uint kv_base = (phys_t * kNumKvHeads + kv_head) * kHeadDim;\n\
+                 float k_sc = kv_scales[phys_t * kNumKvHeads + kv_head];\n\
+                 for (uint d = tid; d < kHeadDim; d += {threads}u) {{\n\
+                     k_smem[d] = ({k_read}) * k_sc;\n\
+                     v_smem[d] = ({v_read}) * k_sc;\n\
+                 }}\n\
+                 barrier();\n\
+                 for (uint g = sg_id; g < kGqaRatio; g += num_sg) {{\n\
+                     float qk = 0.0;\n\
+                     for (uint d = lane; d < kHeadDim; d += sg_size) {{\n\
+                         qk = fma(q_smem[g * kHeadDim + d], k_smem[d], qk);\n\
+                     }}\n\
+                     qk = subgroupAdd(qk) * pc.inv_sqrt_d;\n\
+                     {softcap_stmt}\n\
+                     float m_old = m_smem[g];\n\
+                     float l_old = l_smem[g];\n\
+                     float m_new = max(m_old, qk);\n\
+                     float alpha = exp(m_old - m_new);\n\
+                     float pv = exp(qk - m_new);\n\
+                     for (uint d = lane; d < kHeadDim; d += sg_size) {{\n\
+                         o_smem[g * kHeadDim + d] = fma(pv, v_smem[d], o_smem[g * kHeadDim + d] * alpha);\n\
+                     }}\n\
+                     if (lane == 0u) {{\n\
+                         m_smem[g] = m_new;\n\
+                         l_smem[g] = l_old * alpha + pv;\n\
+                     }}\n\
+                 }}\n\
+                 barrier();\n\
+             }}\n\
+             for (uint idx = tid; idx < kGqaRatio * kHeadDim; idx += {threads}u) {{\n\
+                 uint g = idx / kHeadDim;\n\
+                 uint d = idx - g * kHeadDim;\n\
+                 uint q_head = q_head_base + g;\n\
+                 float l_g = l_smem[g];\n\
+                 float val = (l_g > 0.0) ? (o_smem[idx] / l_g) : 0.0;"
+        );
+        if output_gate {
+            let _ = writeln!(
+                out,
+                "        val *= sigmoid_f32(gate_in[q_head * kHeadDim + d]);"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "        uint out_idx = (split_id * kNumQHeads + q_head) * kHeadDim + d;"
+        );
+        let epilogue_ctx = EpilogueContext {
+            acc: "val",
+            gate: "val",
+            outer_scale: "1.0",
+            residual_expr: "0.0",
+            bias_expr: "0.0",
+            scatter_weight: "1.0",
+            out_buf: "out_partial",
+            out_scale_buf: "out_partial",
+            out_idx: "out_idx",
+            default_out_enc: req.quantize_out.unwrap_or(QuantEncoding::F32),
+            indent: "        ",
+        };
+        out.push_str(&emit_vulkan_epilogue(&program.epilogue, &epilogue_ctx));
+        let _ = writeln!(
+            out,
+            "    }}\n\
+             if (tid < kGqaRatio) {{\n\
+                 uint q_head = q_head_base + tid;\n\
+                 lse_partial[split_id * kNumQHeads + q_head] = m_smem[tid] + log(max(l_smem[tid], 1.0e-30));\n\
+             }}\n\
+             }}"
+        );
+        [num_kv_heads as u32, 1, split_kv as u32]
+    } else {
+        let _ = writeln!(
+            out,
+            "    uint q_head = gl_WorkGroupID.x;\n\
+             if (q_head >= kNumQHeads) return;\n\
+             uint kv_head = q_head / kGqaRatio;\n\
+             for (uint d = tid; d < kHeadDim; d += {threads}u) {{\n\
+                 q_smem[d] = q[q_head * kHeadDim + d];\n\
+                 o_smem[d] = 0.0;\n\
+             }}\n\
+             barrier();\n\
+             float m_i = -1.0e30;\n\
+             float l_i = 0.0;\n\
+             for (uint i = i_begin; i < i_end; ++i) {{\n\
+                 {phys_t_stmt}\n\
+                 uint kv_base = (phys_t * kNumKvHeads + kv_head) * kHeadDim;\n\
+                 float k_sc = kv_scales[phys_t * kNumKvHeads + kv_head];\n\
+                 float qk = 0.0;\n\
+                 for (uint d = lane; d < kHeadDim; d += sg_size) {{\n\
+                     qk = fma(q_smem[d], ({k_read}) * k_sc, qk);\n\
+                 }}\n\
+                 qk = subgroupAdd(qk) * pc.inv_sqrt_d;\n\
+                 {softcap_stmt}\n\
+                 float m_new = max(m_i, qk);\n\
+                 float alpha = exp(m_i - m_new);\n\
+                 float pv = exp(qk - m_new);\n\
+                 l_i = l_i * alpha + pv;\n\
+                 for (uint d = tid; d < kHeadDim; d += {threads}u) {{\n\
+                     o_smem[d] = fma(pv, ({v_read}) * k_sc, o_smem[d] * alpha);\n\
+                 }}\n\
+                 m_i = m_new;\n\
+             }}\n\
+             barrier();\n\
+             for (uint d = tid; d < kHeadDim; d += {threads}u) {{\n\
+                 uint out_idx = (split_id * kNumQHeads + q_head) * kHeadDim + d;\n\
+                 float val = (l_i > 0.0) ? (o_smem[d] / l_i) : 0.0;"
+        );
+        if output_gate {
+            let _ = writeln!(
+                out,
+                "        val *= sigmoid_f32(gate_in[q_head * kHeadDim + d]);"
+            );
+        }
+        let epilogue_ctx = EpilogueContext {
+            acc: "val",
+            gate: "val",
+            outer_scale: "1.0",
+            residual_expr: "0.0",
+            bias_expr: "0.0",
+            scatter_weight: "1.0",
+            out_buf: "out_partial",
+            out_scale_buf: "out_partial",
+            out_idx: "out_idx",
+            default_out_enc: req.quantize_out.unwrap_or(QuantEncoding::F32),
+            indent: "        ",
+        };
+        out.push_str(&emit_vulkan_epilogue(&program.epilogue, &epilogue_ctx));
+        let _ = writeln!(
+            out,
+            "    }}\n\
+             if (tid == 0u) {{\n\
+                 lse_partial[split_id * kNumQHeads + q_head] = m_i + log(max(l_i, 1.0e-30));\n\
+             }}\n\
+             }}"
+        );
+        [num_q_heads as u32, 1, split_kv as u32]
+    }
+}
+
+fn emit_attention_split_reduce(
+    out: &mut String,
+    head_dim: usize,
+    num_q_heads: usize,
+    split_kv: usize,
+    out_enc: QuantEncoding,
+    program: &KernelProgram,
+    req: EpilogueRequirements,
+) -> [u32; 3] {
+    emit_common_preamble(out, program, &[]);
+    let effective_out = req.quantize_out.unwrap_or(out_enc);
+    let out_elem = glsl_out_elem(effective_out);
+    let threads = program.schedule.block_threads;
+    let _ = writeln!(
+        out,
+        "layout(std430, binding = 0) readonly buffer OutPartial {{ float out_partial[]; }};\n\
+         layout(std430, binding = 1) readonly buffer LsePartial {{ float lse_partial[]; }};\n\
+         layout(std430, binding = 2) writeonly buffer OutY {{ {out_elem} out_y[]; }};\n\
+         layout(push_constant) uniform Params {{ uint num_splits; }} pc;\n"
+    );
+    emit_quant_helpers(out);
+    let _ = writeln!(
+        out,
+        "void main() {{\n\
+             const uint kHeadDim = {head_dim}u;\n\
+             const uint kNumQHeads = {num_q_heads}u;\n\
+             const uint kMaxSplits = {split_kv}u;\n\
+             uint q_head = gl_WorkGroupID.x;\n\
+             if (q_head >= kNumQHeads) return;\n\
+             uint tid = gl_LocalInvocationID.x;\n\
+             uint splits = (pc.num_splits > 0u && pc.num_splits <= kMaxSplits) ? pc.num_splits : kMaxSplits;\n\
+             float m_max = -1.0e30;\n\
+             for (uint s = 0u; s < splits; ++s) {{\n\
+                 m_max = max(m_max, lse_partial[s * kNumQHeads + q_head]);\n\
+             }}\n\
+             float sum_exp = 0.0;\n\
+             for (uint s = 0u; s < splits; ++s) {{\n\
+                 sum_exp += exp(lse_partial[s * kNumQHeads + q_head] - m_max);\n\
+             }}\n\
+             float inv_sum = (sum_exp > 0.0) ? (1.0 / sum_exp) : 0.0;\n\
+             for (uint d = tid; d < kHeadDim; d += {threads}u) {{\n\
+                 float acc = 0.0;\n\
+                 for (uint s = 0u; s < splits; ++s) {{\n\
+                     float w = exp(lse_partial[s * kNumQHeads + q_head] - m_max);\n\
+                     acc = fma(w, out_partial[(s * kNumQHeads + q_head) * kHeadDim + d], acc);\n\
+                 }}\n\
+                 float val = acc * inv_sum;\n\
+                 uint out_idx = q_head * kHeadDim + d;"
+    );
+    let epilogue_ctx = EpilogueContext {
+        acc: "val",
+        gate: "val",
+        outer_scale: "1.0",
+        residual_expr: "0.0",
+        bias_expr: "0.0",
+        scatter_weight: "1.0",
+        out_buf: "out_y",
+        out_scale_buf: "out_y",
+        out_idx: "out_idx",
+        default_out_enc: effective_out,
+        indent: "        ",
+    };
+    out.push_str(&emit_vulkan_epilogue(&program.epilogue, &epilogue_ctx));
+    let _ = writeln!(out, "    }}\n}}");
+    [num_q_heads as u32, 1, 1]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Passes unpacked KernelBody::AttentionPrefill fields directly for GLSL codegen."
+)]
+fn emit_attention_prefill(
+    out: &mut String,
+    head_dim: usize,
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    sliding_window: Option<usize>,
+    logit_softcap: Option<f32>,
+    causal: bool,
+    program: &KernelProgram,
+    req: EpilogueRequirements,
+) -> [u32; 3] {
+    emit_common_preamble(out, program, &[]);
+    let threads = program.schedule.block_threads;
+    let gqa_ratio = (num_q_heads / num_kv_heads.max(1)).max(1);
+    let _ = writeln!(
+        out,
+        "layout(std430, binding = 0) readonly buffer InQ {{ float q[]; }};\n\
+         layout(std430, binding = 1) readonly buffer InK {{ float k[]; }};\n\
+         layout(std430, binding = 2) readonly buffer InV {{ float v[]; }};\n\
+         layout(std430, binding = 3) writeonly buffer OutY {{ float out_y[]; }};\n\
+         layout(push_constant) uniform Params {{ uint seq_q; uint seq_kv; uint q_offset; float inv_sqrt_d; }} pc;\n\
+         shared float q_smem[{head_dim}];\n\
+         shared float o_smem[{head_dim}];\n"
+    );
+    emit_quant_helpers(out);
+
+    let kv_max_expr = if causal {
+        "min(pc.seq_kv, pc.q_offset + q_pos + 1u)"
+    } else {
+        "pc.seq_kv"
+    };
+    let kv_min_expr = if let Some(win) = sliding_window {
+        format!("((kv_max > {win}u) ? (kv_max - {win}u) : 0u)")
+    } else {
+        "0u".to_owned()
+    };
+    let softcap_stmt = if let Some(cap) = logit_softcap {
+        format!("qk = {cap:?} * tanh(qk / {cap:?});")
+    } else {
+        String::new()
+    };
+    let _ = writeln!(
+        out,
+        "void main() {{\n\
+             const uint kHeadDim = {head_dim}u;\n\
+             const uint kNumQHeads = {num_q_heads}u;\n\
+             const uint kNumKvHeads = {num_kv_heads}u;\n\
+             const uint kGqaRatio = {gqa_ratio}u;\n\
+             uint q_head = gl_WorkGroupID.x;\n\
+             uint q_pos = gl_WorkGroupID.y;\n\
+             if (q_head >= kNumQHeads || q_pos >= pc.seq_q) return;\n\
+             uint kv_head = q_head / kGqaRatio;\n\
              uint tid = gl_LocalInvocationID.x;\n\
              uint lane = gl_SubgroupInvocationID;\n\
              uint sg_size = gl_SubgroupSize;\n\
-             for (uint d = tid; d < kHeadDim; d += {}u) {{\n\
-                 q_smem[d] = q[q_head * kHeadDim + d];\n\
+             uint q_base = (q_pos * kNumQHeads + q_head) * kHeadDim;\n\
+             for (uint d = tid; d < kHeadDim; d += {threads}u) {{\n\
+                 q_smem[d] = q[q_base + d];\n\
+                 o_smem[d] = 0.0;\n\
+             }}\n\
+             barrier();\n\
+             uint kv_max = {kv_max_expr};\n\
+             uint kv_min = {kv_min_expr};\n\
+             float m_i = -1.0e30;\n\
+             float l_i = 0.0;\n\
+             for (uint kv_pos = kv_min; kv_pos < kv_max; ++kv_pos) {{\n\
+                 uint kv_base = (kv_pos * kNumKvHeads + kv_head) * kHeadDim;\n\
+                 float qk = 0.0;\n\
+                 for (uint d = lane; d < kHeadDim; d += sg_size) {{\n\
+                     qk = fma(q_smem[d], k[kv_base + d], qk);\n\
+                 }}\n\
+                 qk = subgroupAdd(qk) * pc.inv_sqrt_d;\n\
+                 {softcap_stmt}\n\
+                 float m_new = max(m_i, qk);\n\
+                 float alpha = exp(m_i - m_new);\n\
+                 float pv = exp(qk - m_new);\n\
+                 l_i = l_i * alpha + pv;\n\
+                 for (uint d = tid; d < kHeadDim; d += {threads}u) {{\n\
+                     o_smem[d] = fma(pv, v[kv_base + d], o_smem[d] * alpha);\n\
+                 }}\n\
+                 m_i = m_new;\n\
+             }}\n\
+             barrier();\n\
+             for (uint d = tid; d < kHeadDim; d += {threads}u) {{\n\
+                 uint out_idx = q_base + d;\n\
+                 float val = (l_i > 0.0) ? (o_smem[d] / l_i) : 0.0;"
+    );
+    let epilogue_ctx = EpilogueContext {
+        acc: "val",
+        gate: "val",
+        outer_scale: "1.0",
+        residual_expr: "0.0",
+        bias_expr: "0.0",
+        scatter_weight: "1.0",
+        out_buf: "out_y",
+        out_scale_buf: "out_y",
+        out_idx: "out_idx",
+        default_out_enc: req.quantize_out.unwrap_or(QuantEncoding::F32),
+        indent: "        ",
+    };
+    out.push_str(&emit_vulkan_epilogue(&program.epilogue, &epilogue_ctx));
+    let _ = writeln!(out, "    }}\n}}");
+    [num_q_heads as u32, program.schedule.tile_m, 1]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Passes unpacked KernelBody::MlaDecode fields directly for GLSL codegen."
+)]
+fn emit_mla_decode(
+    out: &mut String,
+    kv_lora_rank: usize,
+    qk_rope_head_dim: usize,
+    v_head_dim: usize,
+    num_q_heads: usize,
+    kv_enc: QuantEncoding,
+    split_kv: usize,
+    program: &KernelProgram,
+    req: EpilogueRequirements,
+) -> [u32; 3] {
+    emit_common_preamble(out, program, &[]);
+    let is_fp8 = matches!(kv_enc, QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8);
+    let kv_ty = if is_fp8 { "uint" } else { "float" };
+    let threads = program.schedule.block_threads;
+    let _ = writeln!(
+        out,
+        "layout(std430, binding = 0) readonly buffer InQNope {{ float q_nope[]; }};\n\
+         layout(std430, binding = 1) readonly buffer InQPe {{ float q_pe[]; }};\n\
+         layout(std430, binding = 2) readonly buffer LatentCKv {{ {kv_ty} c_kv[]; }};\n\
+         layout(std430, binding = 3) readonly buffer KeyPe {{ {kv_ty} k_pe[]; }};\n\
+         layout(std430, binding = 4) readonly buffer KvScales {{ float kv_scales[]; }};\n\
+         layout(std430, binding = 5) writeonly buffer OutPartial {{ float out_partial[]; }};\n\
+         layout(std430, binding = 6) writeonly buffer LsePartial {{ float lse_partial[]; }};\n\
+         layout(push_constant) uniform Params {{ uint seq_len; float inv_sqrt_d; }} pc;\n\
+         shared float q_nope_smem[{kv_lora_rank}];\n\
+         shared float q_pe_smem[{qk_rope_head_dim}];\n\
+         shared float o_smem[{kv_lora_rank}];\n"
+    );
+    emit_quant_helpers(out);
+
+    let c_read = if is_fp8 {
+        "e4m3_to_f32((c_kv[(c_base + r) >> 2u] >> (((c_base + r) & 3u) * 8u)) & 255u)"
+    } else {
+        "c_kv[c_base + r]"
+    };
+    let pe_read = if is_fp8 {
+        "e4m3_to_f32((k_pe[(pe_base + d) >> 2u] >> (((pe_base + d) & 3u) * 8u)) & 255u)"
+    } else {
+        "k_pe[pe_base + d]"
+    };
+
+    let _ = writeln!(
+        out,
+        "void main() {{\n\
+             const uint kKvLoraRank = {kv_lora_rank}u;\n\
+             const uint kQkRopeDim = {qk_rope_head_dim}u;\n\
+             const uint kVHeadDim = {v_head_dim}u;\n\
+             const uint kNumQHeads = {num_q_heads}u;\n\
+             const uint kSplitKv = {split_kv}u;\n\
+             uint q_head = gl_WorkGroupID.x;\n\
+             uint split_id = gl_WorkGroupID.z;\n\
+             if (q_head >= kNumQHeads || kVHeadDim == 0u) return;\n\
+             uint tid = gl_LocalInvocationID.x;\n\
+             uint lane = gl_SubgroupInvocationID;\n\
+             uint sg_size = gl_SubgroupSize;\n\
+             for (uint r = tid; r < kKvLoraRank; r += {threads}u) {{\n\
+                 q_nope_smem[r] = q_nope[q_head * kKvLoraRank + r];\n\
+                 o_smem[r] = 0.0;\n\
+             }}\n\
+             for (uint d = tid; d < kQkRopeDim; d += {threads}u) {{\n\
+                 q_pe_smem[d] = q_pe[q_head * kQkRopeDim + d];\n\
              }}\n\
              barrier();\n\
              uint tok_begin = (pc.seq_len * split_id) / kSplitKv;\n\
              uint tok_end = (pc.seq_len * (split_id + 1u)) / kSplitKv;\n\
              float m_i = -1.0e30;\n\
              float l_i = 0.0;\n\
-             float acc_o = 0.0;\n\
              for (uint t = tok_begin; t < tok_end; ++t) {{\n\
-                 uint kv_base = (t * kNumKvHeads + kv_head) * kHeadDim;\n\
-                 float k_sc = kv_scales[t * kNumKvHeads + kv_head];\n\
+                 uint c_base = t * kKvLoraRank;\n\
+                 uint pe_base = t * kQkRopeDim;\n\
+                 float sc = kv_scales[t];\n\
                  float qk = 0.0;\n\
-                 for (uint d = lane; d < kHeadDim; d += sg_size) {{\n\
-                     qk = fma(q_smem[d], ({k_read}) * k_sc, qk);\n\
+                 for (uint r = lane; r < kKvLoraRank; r += sg_size) {{\n\
+                     qk = fma(q_nope_smem[r], ({c_read}) * sc, qk);\n\
+                 }}\n\
+                 for (uint d = lane; d < kQkRopeDim; d += sg_size) {{\n\
+                     qk = fma(q_pe_smem[d], ({pe_read}) * sc, qk);\n\
                  }}\n\
                  qk = subgroupAdd(qk) * pc.inv_sqrt_d;\n\
                  float m_new = max(m_i, qk);\n\
                  float alpha = exp(m_i - m_new);\n\
                  float pv = exp(qk - m_new);\n\
                  l_i = l_i * alpha + pv;\n\
-                 if (tid < kHeadDim) {{\n\
-                     acc_o = acc_o * alpha + pv * (({v_read}) * k_sc);\n\
+                 for (uint r = tid; r < kKvLoraRank; r += {threads}u) {{\n\
+                     o_smem[r] = fma(pv, ({c_read}) * sc, o_smem[r] * alpha);\n\
                  }}\n\
                  m_i = m_new;\n\
              }}\n\
-             if (tid < kHeadDim) {{\n\
-                 uint out_idx = (split_id * kNumQHeads + q_head) * kHeadDim + tid;\n\
-                 float val = (l_i > 0.0) ? (acc_o / l_i) : 0.0;",
-        program.schedule.block_threads
+             barrier();\n\
+             for (uint r = tid; r < kKvLoraRank; r += {threads}u) {{\n\
+                 uint out_idx = (split_id * kNumQHeads + q_head) * kKvLoraRank + r;\n\
+                 float val = (l_i > 0.0) ? (o_smem[r] / l_i) : 0.0;"
     );
     let epilogue_ctx = EpilogueContext {
         acc: "val",
@@ -869,14 +1498,30 @@ fn emit_attention_decode(
     [num_q_heads as u32, 1, split_kv as u32]
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Passes unpacked KernelBody::RecurrentGdnStep fields directly for GLSL codegen."
+)]
 fn emit_recurrent_gdn(
     out: &mut String,
     head_dim: usize,
     num_heads: usize,
+    num_k_heads: usize,
+    l2_norm_qk: bool,
+    gated_rmsnorm: bool,
     program: &KernelProgram,
     req: EpilogueRequirements,
 ) -> [u32; 3] {
     emit_common_preamble(out, program, &[]);
+    let threads = program.schedule.block_threads;
+    let eff_k_heads = if num_k_heads == 0 {
+        num_heads
+    } else {
+        num_k_heads
+    };
+    let head_ratio = (num_heads / eff_k_heads).max(1);
+
     // State buffer is read-modify-write -> NEVER `writeonly`!
     let _ = writeln!(
         out,
@@ -886,43 +1531,119 @@ fn emit_recurrent_gdn(
          layout(std430, binding = 3) readonly buffer AlphaGate {{ float alpha_gate[]; }};\n\
          layout(std430, binding = 4) readonly buffer BetaGate {{ float beta_gate[]; }};\n\
          layout(std430, binding = 5) buffer RecurrentState {{ float state[]; }};\n\
-         layout(std430, binding = 6) writeonly buffer OutY {{ float out_y[]; }};\n\
-         shared float k_smem[{head_dim}];\n\
-         shared float q_smem[{head_dim}];\n"
+         layout(std430, binding = 6) writeonly buffer OutY {{ float out_y[]; }};"
     );
+    if gated_rmsnorm {
+        let _ = writeln!(
+            out,
+            "layout(std430, binding = 7) readonly buffer ZGate {{ float z_gate[]; }};\n\
+             layout(std430, binding = 8) readonly buffer NormWeight {{ float norm_weight[]; }};"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "shared float k_smem[{head_dim}];\n\
+         shared float q_smem[{head_dim}];\n\
+         shared float red_smem[64];"
+    );
+    if gated_rmsnorm {
+        let _ = writeln!(out, "shared float o_smem[{head_dim}];");
+    }
+    out.push('\n');
     emit_quant_helpers(out);
 
     let _ = writeln!(
         out,
-        "void main() {{\n\
-             const uint kHeadDim = {head_dim}u;\n\
-             const uint kNumHeads = {num_heads}u;\n\
-             uint h = gl_WorkGroupID.x;\n\
-             if (h >= kNumHeads) return;\n\
-             uint tid = gl_LocalInvocationID.x;\n\
-             for (uint d = tid; d < kHeadDim; d += {}u) {{\n\
-                 k_smem[d] = k[h * kHeadDim + d];\n\
-                 q_smem[d] = q[h * kHeadDim + d];\n\
+        "float wg_reduce_sum(float v) {{\n\
+             uint sg = gl_SubgroupID;\n\
+             uint lane = gl_SubgroupInvocationID;\n\
+             uint num_sg = gl_NumSubgroups;\n\
+             v = subgroupAdd(v);\n\
+             if (lane == 0u) red_smem[sg] = v;\n\
+             barrier();\n\
+             if (sg == 0u) {{\n\
+                 float t = (lane < num_sg) ? red_smem[lane] : 0.0;\n\
+                 t = subgroupAdd(t);\n\
+                 if (lane == 0u) red_smem[0] = t;\n\
              }}\n\
              barrier();\n\
-             float alpha = alpha_gate[h];\n\
-             float beta = beta_gate[h];\n\
-             for (uint row = tid; row < kHeadDim; row += {}u) {{\n\
-                 uint s_base = (h * kHeadDim + row) * kHeadDim;\n\
-                 float pred = 0.0;\n\
-                 for (uint col = 0u; col < kHeadDim; ++col) {{\n\
-                     pred = fma(state[s_base + col], k_smem[col], pred);\n\
-                 }}\n\
-                 float delta = beta * (v[h * kHeadDim + row] - pred);\n\
-                 float val = 0.0;\n\
-                 for (uint col = 0u; col < kHeadDim; ++col) {{\n\
-                     float s_new = fma(delta, k_smem[col], alpha * state[s_base + col]);\n\
-                     state[s_base + col] = s_new;\n\
-                     val = fma(s_new, q_smem[col], val);\n\
-                 }}\n\
-                 uint out_idx = h * kHeadDim + row;",
-        program.schedule.block_threads, program.schedule.block_threads
+             float res = red_smem[0];\n\
+             barrier();\n\
+             return res;\n\
+         }}\n\
+         \n\
+         void main() {{\n\
+             const uint kHeadDim = {head_dim}u;\n\
+             const uint kNumHeads = {num_heads}u;\n\
+             const uint kHeadRatio = {head_ratio}u;\n\
+             uint h = gl_WorkGroupID.x;\n\
+             if (h >= kNumHeads) return;\n\
+             uint k_head = h / kHeadRatio;\n\
+             uint tid = gl_LocalInvocationID.x;\n\
+             for (uint d = tid; d < kHeadDim; d += {threads}u) {{\n\
+                 k_smem[d] = k[k_head * kHeadDim + d];\n\
+                 q_smem[d] = q[k_head * kHeadDim + d];\n\
+             }}\n\
+             barrier();"
     );
+
+    if l2_norm_qk {
+        let _ = writeln!(
+            out,
+            "    float k_sq = 0.0;\n\
+             float q_sq = 0.0;\n\
+             for (uint d = tid; d < kHeadDim; d += {threads}u) {{\n\
+                 k_sq = fma(k_smem[d], k_smem[d], k_sq);\n\
+                 q_sq = fma(q_smem[d], q_smem[d], q_sq);\n\
+             }}\n\
+             float inv_k = inversesqrt(wg_reduce_sum(k_sq) + 1.0e-6);\n\
+             float inv_q = inversesqrt(wg_reduce_sum(q_sq) + 1.0e-6);\n\
+             for (uint d = tid; d < kHeadDim; d += {threads}u) {{\n\
+                 k_smem[d] *= inv_k;\n\
+                 q_smem[d] *= inv_q;\n\
+             }}\n\
+             barrier();"
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "    float alpha = alpha_gate[h];\n\
+         float beta = beta_gate[h];\n\
+         for (uint row = tid; row < kHeadDim; row += {threads}u) {{\n\
+             uint s_base = (h * kHeadDim + row) * kHeadDim;\n\
+             float pred = 0.0;\n\
+             for (uint col = 0u; col < kHeadDim; ++col) {{\n\
+                 pred = fma(alpha * state[s_base + col], k_smem[col], pred);\n\
+             }}\n\
+             float delta = beta * (v[h * kHeadDim + row] - pred);\n\
+             float val = 0.0;\n\
+             for (uint col = 0u; col < kHeadDim; ++col) {{\n\
+                 float s_new = fma(delta, k_smem[col], alpha * state[s_base + col]);\n\
+                 state[s_base + col] = s_new;\n\
+                 val = fma(s_new, q_smem[col], val);\n\
+             }}"
+    );
+    if gated_rmsnorm {
+        let _ = writeln!(
+            out,
+            "        o_smem[row] = val;\n\
+             }}\n\
+             barrier();\n\
+             float o_sq = 0.0;\n\
+             for (uint d = tid; d < kHeadDim; d += {threads}u) {{\n\
+                 o_sq = fma(o_smem[d], o_smem[d], o_sq);\n\
+             }}\n\
+             float inv_rms = inversesqrt(wg_reduce_sum(o_sq) / float(kHeadDim) + 1.0e-6);\n\
+             for (uint row = tid; row < kHeadDim; row += {threads}u) {{\n\
+                 float z_val = z_gate[h * kHeadDim + row];\n\
+                 float val = o_smem[row] * inv_rms * norm_weight[row] * silu_f32(z_val);\n\
+                 uint out_idx = h * kHeadDim + row;"
+        );
+    } else {
+        let _ = writeln!(out, "        uint out_idx = h * kHeadDim + row;");
+    }
+
     let epilogue_ctx = EpilogueContext {
         acc: "val",
         gate: "val",
@@ -939,6 +1660,366 @@ fn emit_recurrent_gdn(
     out.push_str(&emit_vulkan_epilogue(&program.epilogue, &epilogue_ctx));
     let _ = writeln!(out, "    }}\n}}");
     [num_heads as u32, 1, 1]
+}
+
+fn emit_causal_conv1d(
+    out: &mut String,
+    channels: usize,
+    kernel_size: usize,
+    silu: bool,
+    act_enc: QuantEncoding,
+    program: &KernelProgram,
+    req: EpilogueRequirements,
+) -> [u32; 3] {
+    emit_common_preamble(out, program, &[]);
+    let effective_out = req.quantize_out.unwrap_or(act_enc);
+    let out_elem = glsl_out_elem(effective_out);
+    let grid_x = (channels as u32).div_ceil(program.schedule.block_threads);
+    let _ = writeln!(
+        out,
+        "layout(std430, binding = 0) readonly buffer InX {{ float x[]; }};\n\
+         layout(std430, binding = 1) readonly buffer Weight {{ float weight[]; }};\n\
+         layout(std430, binding = 2) readonly buffer Bias {{ float bias[]; }};\n\
+         layout(std430, binding = 3) buffer ConvState {{ float conv_state[]; }};\n\
+         layout(std430, binding = 4) writeonly buffer OutY {{ {out_elem} out_y[]; }};\n"
+    );
+    emit_quant_helpers(out);
+    let _ = writeln!(
+        out,
+        "void main() {{\n\
+             const uint kChannels = {channels}u;\n\
+             const uint kKernelSize = {kernel_size}u;\n\
+             uint c = gl_GlobalInvocationID.x;\n\
+             if (c >= kChannels) return;\n\
+             float acc = bias[c];\n\
+             uint w_base = c * kKernelSize;"
+    );
+    if kernel_size > 1 {
+        let state_len = kernel_size - 1;
+        let _ = writeln!(
+            out,
+            "    uint st_base = c * {state_len}u;\n\
+             for (uint k = 0u; k < {state_len}u; ++k) {{\n\
+                 float s_k = conv_state[st_base + k];\n\
+                 acc = fma(s_k, weight[w_base + k], acc);\n\
+                 if (k + 1u < {state_len}u) {{\n\
+                     conv_state[st_base + k] = conv_state[st_base + k + 1u];\n\
+                 }}\n\
+             }}\n\
+             float x_cur = x[c];\n\
+             acc = fma(x_cur, weight[w_base + {state_len}u], acc);\n\
+             conv_state[st_base + {}u] = x_cur;",
+            state_len - 1
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "    float x_cur = x[c];\n\
+             acc = fma(x_cur, weight[w_base], acc);"
+        );
+    }
+    if silu {
+        let _ = writeln!(out, "    acc = silu_f32(acc);");
+    }
+    let epilogue_ctx = EpilogueContext {
+        acc: "acc",
+        gate: "acc",
+        outer_scale: "1.0",
+        residual_expr: "0.0",
+        bias_expr: "0.0",
+        scatter_weight: "1.0",
+        out_buf: "out_y",
+        out_scale_buf: "out_y",
+        out_idx: "c",
+        default_out_enc: effective_out,
+        indent: "    ",
+    };
+    out.push_str(&emit_vulkan_epilogue(&program.epilogue, &epilogue_ctx));
+    let _ = writeln!(out, "}}");
+    [grid_x, 1, 1]
+}
+
+fn emit_recurrent_ssm(
+    out: &mut String,
+    num_heads: usize,
+    head_dim: usize,
+    d_state: usize,
+    program: &KernelProgram,
+    req: EpilogueRequirements,
+) -> [u32; 3] {
+    emit_common_preamble(out, program, &[]);
+    let threads = program.schedule.block_threads;
+    let _ = writeln!(
+        out,
+        "layout(std430, binding = 0) readonly buffer InX {{ float x[]; }};\n\
+         layout(std430, binding = 1) readonly buffer DtIn {{ float dt_in[]; }};\n\
+         layout(std430, binding = 2) readonly buffer DtBias {{ float dt_bias[]; }};\n\
+         layout(std430, binding = 3) readonly buffer AParam {{ float a_param[]; }};\n\
+         layout(std430, binding = 4) readonly buffer BIn {{ float b_in[]; }};\n\
+         layout(std430, binding = 5) readonly buffer CIn {{ float c_in[]; }};\n\
+         layout(std430, binding = 6) readonly buffer DSkip {{ float d_skip[]; }};\n\
+         layout(std430, binding = 7) buffer SsmState {{ float state[]; }};\n\
+         layout(std430, binding = 8) writeonly buffer OutY {{ float out_y[]; }};\n\
+         shared float b_smem[{d_state}];\n\
+         shared float c_smem[{d_state}];\n"
+    );
+    emit_quant_helpers(out);
+    let _ = writeln!(
+        out,
+        "void main() {{\n\
+             const uint kNumHeads = {num_heads}u;\n\
+             const uint kHeadDim = {head_dim}u;\n\
+             const uint kDState = {d_state}u;\n\
+             uint h = gl_WorkGroupID.x;\n\
+             if (h >= kNumHeads) return;\n\
+             uint tid = gl_LocalInvocationID.x;\n\
+             for (uint s = tid; s < kDState; s += {threads}u) {{\n\
+                 b_smem[s] = b_in[h * kDState + s];\n\
+                 c_smem[s] = c_in[h * kDState + s];\n\
+             }}\n\
+             barrier();\n\
+             float dt = softplus_f32(dt_in[h] + dt_bias[h]);\n\
+             float decay = exp(a_param[h] * dt);\n\
+             float d_val = d_skip[h];\n\
+             for (uint p = tid; p < kHeadDim; p += {threads}u) {{\n\
+                 float x_val = x[h * kHeadDim + p];\n\
+                 float dt_x = dt * x_val;\n\
+                 uint s_base = (h * kHeadDim + p) * kDState;\n\
+                 float y = d_val * x_val;\n\
+                 for (uint s = 0u; s < kDState; ++s) {{\n\
+                     float h_new = fma(dt_x, b_smem[s], decay * state[s_base + s]);\n\
+                     state[s_base + s] = h_new;\n\
+                     y = fma(c_smem[s], h_new, y);\n\
+                 }}\n\
+                 uint out_idx = h * kHeadDim + p;"
+    );
+    let epilogue_ctx = EpilogueContext {
+        acc: "y",
+        gate: "y",
+        outer_scale: "1.0",
+        residual_expr: "0.0",
+        bias_expr: "0.0",
+        scatter_weight: "1.0",
+        out_buf: "out_y",
+        out_scale_buf: "out_y",
+        out_idx: "out_idx",
+        default_out_enc: req.quantize_out.unwrap_or(QuantEncoding::F32),
+        indent: "        ",
+    };
+    out.push_str(&emit_vulkan_epilogue(&program.epilogue, &epilogue_ctx));
+    let _ = writeln!(out, "    }}\n}}");
+    [num_heads as u32, 1, 1]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Passes unpacked KernelBody::RopeQkNormKvWrite fields directly for GLSL codegen."
+)]
+fn emit_rope_qknorm_kv_write(
+    out: &mut String,
+    head_dim: usize,
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    rot_dim: usize,
+    rope_theta: f32,
+    one_plus_weight: bool,
+    qk_norm: bool,
+    kv_enc: QuantEncoding,
+    program: &KernelProgram,
+    _req: EpilogueRequirements,
+) -> [u32; 3] {
+    emit_common_preamble(out, program, &[]);
+    let is_fp8 = matches!(kv_enc, QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8);
+    let kv_ty = if is_fp8 { "uint" } else { "float" };
+    let threads = program.schedule.block_threads;
+
+    let _ = writeln!(
+        out,
+        "layout(std430, binding = 0) buffer InOutQ {{ float q[]; }};\n\
+         layout(std430, binding = 1) readonly buffer InK {{ float k[]; }};\n\
+         layout(std430, binding = 2) readonly buffer InV {{ float v[]; }};"
+    );
+    let mut next_binding = 3usize;
+    if qk_norm {
+        let _ = writeln!(
+            out,
+            "layout(std430, binding = {next_binding}) readonly buffer QNormW {{ float q_norm_w[]; }};"
+        );
+        next_binding += 1;
+        let _ = writeln!(
+            out,
+            "layout(std430, binding = {next_binding}) readonly buffer KNormW {{ float k_norm_w[]; }};"
+        );
+        next_binding += 1;
+    }
+    let _ = writeln!(
+        out,
+        "layout(std430, binding = {next_binding}) buffer KCache {{ {kv_ty} k_cache[]; }};\n\
+         layout(std430, binding = {}) buffer VCache {{ {kv_ty} v_cache[]; }};\n\
+         layout(std430, binding = {}) buffer KvScales {{ float kv_scales[]; }};\n\
+         layout(push_constant) uniform Params {{ uint pos; float eps; }} pc;\n\
+         shared float vec_smem[{head_dim}];\n\
+         shared float v_smem[{head_dim}];\n\
+         shared float red_smem[64];\n",
+        next_binding + 1,
+        next_binding + 2
+    );
+    emit_quant_helpers(out);
+
+    let _ = writeln!(
+        out,
+        "float wg_reduce_sum(float val) {{\n\
+             uint sg = gl_SubgroupID;\n\
+             uint lane = gl_SubgroupInvocationID;\n\
+             uint num_sg = gl_NumSubgroups;\n\
+             val = subgroupAdd(val);\n\
+             if (lane == 0u) red_smem[sg] = val;\n\
+             barrier();\n\
+             if (sg == 0u) {{\n\
+                 float t = (lane < num_sg) ? red_smem[lane] : 0.0;\n\
+                 t = subgroupAdd(t);\n\
+                 if (lane == 0u) red_smem[0] = t;\n\
+             }}\n\
+             barrier();\n\
+             float res = red_smem[0];\n\
+             barrier();\n\
+             return res;\n\
+         }}\n\
+         \n\
+         float wg_reduce_max(float val) {{\n\
+             uint sg = gl_SubgroupID;\n\
+             uint lane = gl_SubgroupInvocationID;\n\
+             uint num_sg = gl_NumSubgroups;\n\
+             val = subgroupMax(val);\n\
+             if (lane == 0u) red_smem[sg] = val;\n\
+             barrier();\n\
+             if (sg == 0u) {{\n\
+                 float t = (lane < num_sg) ? red_smem[lane] : -1.0e30;\n\
+                 t = subgroupMax(t);\n\
+                 if (lane == 0u) red_smem[0] = t;\n\
+             }}\n\
+             barrier();\n\
+             float res = red_smem[0];\n\
+             barrier();\n\
+             return res;\n\
+         }}\n\
+         \n\
+         void main() {{\n\
+             const uint kHeadDim = {head_dim}u;\n\
+             const uint kNumQHeads = {num_q_heads}u;\n\
+             const uint kNumKvHeads = {num_kv_heads}u;\n\
+             const uint kRotDim = {rot_dim}u;\n\
+             const uint kHalfRot = kRotDim / 2u;\n\
+             const float kRopeTheta = {rope_theta:?};\n\
+             uint head_idx = gl_WorkGroupID.x;\n\
+             if (head_idx >= kNumQHeads + kNumKvHeads) return;\n\
+             uint tid = gl_LocalInvocationID.x;\n\
+             bool is_q = head_idx < kNumQHeads;\n\
+             uint local_h = is_q ? head_idx : (head_idx - kNumQHeads);\n\
+             for (uint d = tid; d < kHeadDim; d += {threads}u) {{\n\
+                 vec_smem[d] = is_q ? q[local_h * kHeadDim + d] : k[local_h * kHeadDim + d];\n\
+             }}\n\
+             barrier();"
+    );
+
+    if qk_norm {
+        let q_w = if one_plus_weight {
+            "(1.0 + q_norm_w[d])"
+        } else {
+            "q_norm_w[d]"
+        };
+        let k_w = if one_plus_weight {
+            "(1.0 + k_norm_w[d])"
+        } else {
+            "k_norm_w[d]"
+        };
+        let _ = writeln!(
+            out,
+            "    float sq = 0.0;\n\
+             for (uint d = tid; d < kHeadDim; d += {threads}u) {{\n\
+                 sq = fma(vec_smem[d], vec_smem[d], sq);\n\
+             }}\n\
+             float inv_rms = inversesqrt(wg_reduce_sum(sq) / float(kHeadDim) + pc.eps);\n\
+             for (uint d = tid; d < kHeadDim; d += {threads}u) {{\n\
+                 float w = is_q ? {q_w} : {k_w};\n\
+                 vec_smem[d] *= inv_rms * w;\n\
+             }}\n\
+             barrier();"
+        );
+    }
+
+    if rot_dim > 0 {
+        let _ = writeln!(
+            out,
+            "    for (uint i = tid; i < kHalfRot; i += {threads}u) {{\n\
+                 float freq = pow(kRopeTheta, -2.0 * float(i) / float(kRotDim));\n\
+                 float angle = float(pc.pos) * freq;\n\
+                 float s = sin(angle);\n\
+                 float c = cos(angle);\n\
+                 float x0 = vec_smem[i];\n\
+                 float x1 = vec_smem[i + kHalfRot];\n\
+                 vec_smem[i] = fma(x0, c, -x1 * s);\n\
+                 vec_smem[i + kHalfRot] = fma(x0, s, x1 * c);\n\
+             }}\n\
+             barrier();"
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "    if (is_q) {{\n\
+             for (uint d = tid; d < kHeadDim; d += {threads}u) {{\n\
+                 q[local_h * kHeadDim + d] = vec_smem[d];\n\
+             }}\n\
+         }} else {{\n\
+             uint kv_base = (pc.pos * kNumKvHeads + local_h) * kHeadDim;\n\
+             for (uint d = tid; d < kHeadDim; d += {threads}u) {{\n\
+                 v_smem[d] = v[local_h * kHeadDim + d];\n\
+             }}\n\
+             barrier();"
+    );
+
+    if is_fp8 {
+        let _ = writeln!(
+            out,
+            "        float local_max = 0.0;\n\
+             for (uint d = tid; d < kHeadDim; d += {threads}u) {{\n\
+                 local_max = max(local_max, max(abs(vec_smem[d]), abs(v_smem[d])));\n\
+             }}\n\
+             float amax = wg_reduce_max(local_max);\n\
+             float sc = max(amax / 448.0, 1.0e-6);\n\
+             float inv_sc = 1.0 / sc;\n\
+             if (tid == 0u) {{\n\
+                 kv_scales[pc.pos * kNumKvHeads + local_h] = sc;\n\
+             }}\n\
+             for (uint d4 = tid * 4u; d4 + 3u < kHeadDim; d4 += {threads}u * 4u) {{\n\
+                 uint pk = f32_to_fp8_e4m3_bits(vec_smem[d4] * inv_sc)\n\
+                         | (f32_to_fp8_e4m3_bits(vec_smem[d4 + 1u] * inv_sc) << 8u)\n\
+                         | (f32_to_fp8_e4m3_bits(vec_smem[d4 + 2u] * inv_sc) << 16u)\n\
+                         | (f32_to_fp8_e4m3_bits(vec_smem[d4 + 3u] * inv_sc) << 24u);\n\
+                 uint pv = f32_to_fp8_e4m3_bits(v_smem[d4] * inv_sc)\n\
+                         | (f32_to_fp8_e4m3_bits(v_smem[d4 + 1u] * inv_sc) << 8u)\n\
+                         | (f32_to_fp8_e4m3_bits(v_smem[d4 + 2u] * inv_sc) << 16u)\n\
+                         | (f32_to_fp8_e4m3_bits(v_smem[d4 + 3u] * inv_sc) << 24u);\n\
+                 k_cache[(kv_base + d4) >> 2u] = pk;\n\
+                 v_cache[(kv_base + d4) >> 2u] = pv;\n\
+             }}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "        if (tid == 0u) {{\n\
+                 kv_scales[pc.pos * kNumKvHeads + local_h] = 1.0;\n\
+             }}\n\
+             for (uint d = tid; d < kHeadDim; d += {threads}u) {{\n\
+                 k_cache[kv_base + d] = vec_smem[d];\n\
+                 v_cache[kv_base + d] = v_smem[d];\n\
+             }}"
+        );
+    }
+    let _ = writeln!(out, "    }}\n}}");
+    [(num_q_heads + num_kv_heads) as u32, 1, 1]
 }
 
 fn glsl_scalar_type(ty: &str) -> &str {

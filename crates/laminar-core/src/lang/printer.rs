@@ -416,11 +416,86 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             num_kv_heads,
             kv_enc,
             split_kv,
+            sliding_window,
+            sink_tokens,
+            logit_softcap,
+            gqa_group_shared,
+            output_gate,
+            paged_block_size,
         } => {
             out.push_str("    op attention_decode(\n");
             let _ = writeln!(out, "        head_dim = {head_dim},");
             let _ = writeln!(out, "        q_heads = {num_q_heads},");
             let _ = writeln!(out, "        kv_heads = {num_kv_heads},");
+            let _ = writeln!(out, "        kv = {kv_enc},");
+            let _ = writeln!(out, "        split_kv = {split_kv},");
+            if let Some(w) = sliding_window {
+                let _ = writeln!(out, "        sliding_window = {w},");
+            }
+            if *sink_tokens > 0 {
+                let _ = writeln!(out, "        sink_tokens = {sink_tokens},");
+            }
+            if let Some(cap) = logit_softcap {
+                let _ = writeln!(out, "        logit_softcap = {},", format_f32(*cap));
+            }
+            if *gqa_group_shared {
+                out.push_str("        gqa_group_shared = true,\n");
+            }
+            if *output_gate {
+                out.push_str("        output_gate = true,\n");
+            }
+            if let Some(bs) = paged_block_size {
+                let _ = writeln!(out, "        paged_block_size = {bs},");
+            }
+            out.push_str("    );\n");
+        }
+        KernelBody::AttentionSplitReduce {
+            head_dim,
+            num_q_heads,
+            split_kv,
+            out_enc,
+        } => {
+            out.push_str("    op attention_split_reduce(\n");
+            let _ = writeln!(out, "        head_dim = {head_dim},");
+            let _ = writeln!(out, "        q_heads = {num_q_heads},");
+            let _ = writeln!(out, "        split_kv = {split_kv},");
+            let _ = writeln!(out, "        out = {out_enc},");
+            out.push_str("    );\n");
+        }
+        KernelBody::AttentionPrefill {
+            head_dim,
+            num_q_heads,
+            num_kv_heads,
+            sliding_window,
+            logit_softcap,
+            causal,
+        } => {
+            out.push_str("    op attention_prefill(\n");
+            let _ = writeln!(out, "        head_dim = {head_dim},");
+            let _ = writeln!(out, "        q_heads = {num_q_heads},");
+            let _ = writeln!(out, "        kv_heads = {num_kv_heads},");
+            if let Some(w) = sliding_window {
+                let _ = writeln!(out, "        sliding_window = {w},");
+            }
+            if let Some(cap) = logit_softcap {
+                let _ = writeln!(out, "        logit_softcap = {},", format_f32(*cap));
+            }
+            let _ = writeln!(out, "        causal = {causal},");
+            out.push_str("    );\n");
+        }
+        KernelBody::MlaDecode {
+            kv_lora_rank,
+            qk_rope_head_dim,
+            v_head_dim,
+            num_q_heads,
+            kv_enc,
+            split_kv,
+        } => {
+            out.push_str("    op mla_decode(\n");
+            let _ = writeln!(out, "        kv_lora_rank = {kv_lora_rank},");
+            let _ = writeln!(out, "        qk_rope_head_dim = {qk_rope_head_dim},");
+            let _ = writeln!(out, "        v_head_dim = {v_head_dim},");
+            let _ = writeln!(out, "        q_heads = {num_q_heads},");
             let _ = writeln!(out, "        kv = {kv_enc},");
             let _ = writeln!(out, "        split_kv = {split_kv},");
             out.push_str("    );\n");
@@ -429,11 +504,70 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             head_dim,
             num_heads,
             state_enc,
+            num_k_heads,
+            l2_norm_qk,
+            gated_rmsnorm,
         } => {
             out.push_str("    op recurrent_gdn_step(\n");
             let _ = writeln!(out, "        head_dim = {head_dim},");
             let _ = writeln!(out, "        heads = {num_heads},");
             let _ = writeln!(out, "        state = {state_enc},");
+            if *num_k_heads > 0 {
+                let _ = writeln!(out, "        k_heads = {num_k_heads},");
+            }
+            if *l2_norm_qk {
+                out.push_str("        l2_norm_qk = true,\n");
+            }
+            if *gated_rmsnorm {
+                out.push_str("        gated_rmsnorm = true,\n");
+            }
+            out.push_str("    );\n");
+        }
+        KernelBody::CausalConv1dStep {
+            channels,
+            kernel_size,
+            silu,
+            act_enc,
+        } => {
+            out.push_str("    op causal_conv1d_step(\n");
+            let _ = writeln!(out, "        channels = {channels},");
+            let _ = writeln!(out, "        kernel_size = {kernel_size},");
+            let _ = writeln!(out, "        silu = {silu},");
+            let _ = writeln!(out, "        act = {act_enc},");
+            out.push_str("    );\n");
+        }
+        KernelBody::RecurrentSsmStep {
+            num_heads,
+            head_dim,
+            d_state,
+            state_enc,
+        } => {
+            out.push_str("    op recurrent_ssm_step(\n");
+            let _ = writeln!(out, "        heads = {num_heads},");
+            let _ = writeln!(out, "        head_dim = {head_dim},");
+            let _ = writeln!(out, "        d_state = {d_state},");
+            let _ = writeln!(out, "        state = {state_enc},");
+            out.push_str("    );\n");
+        }
+        KernelBody::RopeQkNormKvWrite {
+            head_dim,
+            num_q_heads,
+            num_kv_heads,
+            rot_dim,
+            rope_theta,
+            one_plus_weight,
+            qk_norm,
+            kv_enc,
+        } => {
+            out.push_str("    op rope_qknorm_kv_write(\n");
+            let _ = writeln!(out, "        head_dim = {head_dim},");
+            let _ = writeln!(out, "        q_heads = {num_q_heads},");
+            let _ = writeln!(out, "        kv_heads = {num_kv_heads},");
+            let _ = writeln!(out, "        rot_dim = {rot_dim},");
+            let _ = writeln!(out, "        rope_theta = {},", format_f32(*rope_theta));
+            let _ = writeln!(out, "        one_plus_weight = {one_plus_weight},");
+            let _ = writeln!(out, "        qk_norm = {qk_norm},");
+            let _ = writeln!(out, "        kv = {kv_enc},");
             out.push_str("    );\n");
         }
         KernelBody::Custom(_) => unreachable!("Custom body handled separately"),

@@ -270,10 +270,6 @@ pub struct KernelArgSpec {
 }
 
 /// Declarative algorithmic kernel body lowered across CUDA, Metal, Vulkan, and CPU SIMD.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "CustomKernelOp is stored inline to keep KernelBody pattern matching ergonomic; only a few dozen programs exist at compile time."
-)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum KernelBody {
@@ -355,15 +351,130 @@ pub enum KernelBody {
         kv_enc: QuantEncoding,
         /// Number of K/V sequence splits computed in parallel across blocks.
         split_kv: usize,
+        /// Optional sliding window size (`None` = full causal; `Some(W)` = attend to last `W` tokens).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sliding_window: Option<usize>,
+        /// Number of initial attention sink tokens (`[0 .. sink_tokens)`) always attended in addition to `sliding_window`.
+        #[serde(default)]
+        sink_tokens: usize,
+        /// Optional Gemma 2/3 logit softcap (`cap * tanhf(qk / cap)`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        logit_softcap: Option<f32>,
+        /// When `true`, one CTA/TG handles all `G = num_q_heads / num_kv_heads` query heads per KV head, loading K/V once.
+        #[serde(default)]
+        gqa_group_shared: bool,
+        /// When `true`, applies Qwen 3.5/4 output gating `o * sigmoid(gate)`.
+        #[serde(default)]
+        output_gate: bool,
+        /// Optional paged KV-cache block size (`Some(B)` indexes via `block_table[t / B] * B + (t % B)`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paged_block_size: Option<usize>,
+    },
+    /// FlashDecoding stage-2 log-sum-exp reduction combining `out_partial` + `lse_partial` across KV splits.
+    AttentionSplitReduce {
+        /// Per-head dimension (`D`).
+        head_dim: usize,
+        /// Number of query heads.
+        num_q_heads: usize,
+        /// Maximum / static number of KV splits.
+        split_kv: usize,
+        /// Final reduced output encoding (`Bf16`, `F16`, `F32`).
+        out_enc: QuantEncoding,
+    },
+    /// Tiled causal FlashAttention-style prefill kernel with optional sliding window and softcap.
+    AttentionPrefill {
+        /// Per-head dimension (`D`).
+        head_dim: usize,
+        /// Number of query heads.
+        num_q_heads: usize,
+        /// Number of KV heads (`num_q_heads % num_kv_heads == 0`).
+        num_kv_heads: usize,
+        /// Optional sliding window size.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sliding_window: Option<usize>,
+        /// Optional Gemma 2/3 logit softcap (`cap * tanhf(qk / cap)`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        logit_softcap: Option<f32>,
+        /// Whether causal masking (`kv_pos <= q_pos`) is enforced.
+        #[serde(default = "default_true")]
+        causal: bool,
+    },
+    /// Absorbed Multi-Head Latent Attention (MLA) decode over compressed latent cache (DeepSeek-V2/V3/R1, Kimi K2).
+    MlaDecode {
+        /// Compressed KV latent dimension (`c_kv` width, e.g. `512`).
+        kv_lora_rank: usize,
+        /// Decoupled RoPE key/query head dimension (e.g. `64`).
+        qk_rope_head_dim: usize,
+        /// Value head dimension for downstream `W_UV` projection metadata (e.g. `128`).
+        v_head_dim: usize,
+        /// Number of query heads (e.g. `128`).
+        num_q_heads: usize,
+        /// Compressed latent cache encoding (`Fp8E4m3`, `Bf16`, `F16`, `F32`).
+        kv_enc: QuantEncoding,
+        /// Number of parallel sequence splits across blocks.
+        split_kv: usize,
     },
     /// Recurrent Gated DeltaNet (GDN) linear-attention state update step.
     RecurrentGdnStep {
-        /// Per-head state dimension (`D`, state is `[D, D]` per head).
+        /// Per-head state dimension (`D`, state is `[D, D]` per value head).
         head_dim: usize,
-        /// Number of recurrent heads.
+        /// Number of recurrent value heads (`V`).
         num_heads: usize,
         /// Recurrent state encoding (`F32`, `Bf16`, `F16`).
         state_enc: QuantEncoding,
+        /// Number of key/query heads (`0` means equal to `num_heads`; non-zero maps `k_head = v_head / (num_heads / num_k_heads)`).
+        #[serde(default)]
+        num_k_heads: usize,
+        /// When `true`, fuses per-head L2 normalization on `q` and `k` before the delta rule.
+        #[serde(default)]
+        l2_norm_qk: bool,
+        /// When `true`, fuses gated RMSNorm (`rmsnorm(o) * norm_w * silu(z)`) on the output.
+        #[serde(default)]
+        gated_rmsnorm: bool,
+    },
+    /// Depthwise causal 1D convolution decode step with in-place state shift (shared by GDN & Mamba-2).
+    CausalConv1dStep {
+        /// Number of depthwise channels.
+        channels: usize,
+        /// Convolution kernel width (`K`, state stores previous `K - 1` tokens).
+        kernel_size: usize,
+        /// Whether to apply fused SiLU activation to the convolution output.
+        #[serde(default)]
+        silu: bool,
+        /// Activation input/output encoding (`Bf16`, `F16`, `F32`).
+        act_enc: QuantEncoding,
+    },
+    /// Mamba-2 / SSD recurrent state-space model step (`dt = softplus(dt_in + dt_bias)`, `h = exp(A*dt)*h + dt*B*x`).
+    RecurrentSsmStep {
+        /// Number of SSM heads.
+        num_heads: usize,
+        /// Per-head channel dimension (`P`).
+        head_dim: usize,
+        /// Per-head SSM state dimension (`N` / `d_state`).
+        d_state: usize,
+        /// Recurrent state storage encoding (`F32`, `Bf16`, `F16`).
+        state_enc: QuantEncoding,
+    },
+    /// Fused partial RoPE (`rot_dim <= head_dim`), optional `(1 + w)` QK-RMSNorm, and quantized KV cache write.
+    RopeQkNormKvWrite {
+        /// Per-head dimension (`D`).
+        head_dim: usize,
+        /// Number of query heads.
+        num_q_heads: usize,
+        /// Number of KV heads.
+        num_kv_heads: usize,
+        /// Number of leading rotary dimensions (`rot_dim <= head_dim`, even).
+        rot_dim: usize,
+        /// RoPE base frequency (`theta`, e.g. `10_000_000.0`).
+        rope_theta: f32,
+        /// Uses `(1.0 + weight[i])` when `true`, or `weight[i]` when `false` for QK-RMSNorm.
+        #[serde(default)]
+        one_plus_weight: bool,
+        /// Enables per-head QK-RMSNorm before RoPE.
+        #[serde(default)]
+        qk_norm: bool,
+        /// Target KV cache storage encoding (`Fp8E4m3`, `Bf16`, `F16`, `F32`).
+        kv_enc: QuantEncoding,
     },
     /// Open extension operator carrying typed per-backend inline intrinsics while inheriting
     /// all DSL safety contracts (PDL `__restrict__` hygiene, `__launch_bounds__`, validation).
@@ -381,7 +492,13 @@ impl KernelBody {
             Self::SwiGluFused { .. } => "swiglu_fused",
             Self::MoeCombine { .. } => "moe_combine",
             Self::AttentionDecode { .. } => "attention_decode",
+            Self::AttentionSplitReduce { .. } => "attention_split_reduce",
+            Self::AttentionPrefill { .. } => "attention_prefill",
+            Self::MlaDecode { .. } => "mla_decode",
             Self::RecurrentGdnStep { .. } => "recurrent_gdn_step",
+            Self::CausalConv1dStep { .. } => "causal_conv1d_step",
+            Self::RecurrentSsmStep { .. } => "recurrent_ssm_step",
+            Self::RopeQkNormKvWrite { .. } => "rope_qknorm_kv_write",
             Self::Custom(_) => "custom",
         }
     }
@@ -394,12 +511,22 @@ impl KernelBody {
             | Self::TiledGemm { weight_enc, .. }
             | Self::SwiGluFused { weight_enc, .. }
             | Self::MoeCombine { weight_enc, .. } => *weight_enc,
-            Self::RmsNorm { .. } => QuantEncoding::Bf16,
-            Self::AttentionDecode { kv_enc, .. } => *kv_enc,
-            Self::RecurrentGdnStep { state_enc, .. } => *state_enc,
+            Self::RmsNorm { .. } | Self::AttentionPrefill { .. } => QuantEncoding::Bf16,
+            Self::AttentionDecode { kv_enc, .. }
+            | Self::MlaDecode { kv_enc, .. }
+            | Self::RopeQkNormKvWrite { kv_enc, .. } => *kv_enc,
+            Self::AttentionSplitReduce { out_enc, .. } => *out_enc,
+            Self::RecurrentGdnStep { state_enc, .. } | Self::RecurrentSsmStep { state_enc, .. } => {
+                *state_enc
+            }
+            Self::CausalConv1dStep { act_enc, .. } => *act_enc,
             Self::Custom(custom) => custom.primary_encoding(),
         }
     }
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 /// Complete declarative kernel program combining algorithm, hardware tile schedule, and epilogue.

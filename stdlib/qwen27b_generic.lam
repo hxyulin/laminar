@@ -1,0 +1,358 @@
+#[doc("Qwen 3.5/3.8 27B dense NVFP4 decode GEMV (H=5120 -> H=5120) with L2 evict-first weight streaming and PDL overlap.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(1))]
+#[occupancy(min_blocks = 4, max_regs = 64, max_spills = 0, max_smem = 12288)]
+kernel qwen27b_nvfp4_gemv_k5120 {
+    op quant_gemv(
+        m = 5120,
+        k = 5120,
+        weight = nvfp4,
+        act = bf16,
+        out = bf16,
+    );
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 4,
+        tile: (16, 1, 256),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 2,
+        preload: 2,
+        reduce: warp,
+        mma: none,
+    }
+
+    epilogue {
+        scale_outer();
+        add_residual();
+    }
+
+    tune {
+        min_blocks in [0, 2, 4, 6] default 4;
+        split_k in [1, 2] default 1;
+        use_pdl in [false, true];
+        where (!use_pdl || target.pdl_overlap) && 12288 <= target.max_smem;
+    }
+}
+
+#[doc("Qwen 3.5/3.8 27B portable Q4G64 affine GEMV (H=5120 -> H=5120) for Apple Silicon Metal, Vulkan, and CPU SIMD.")]
+#[occupancy(min_blocks = 2, max_spills = 0, max_smem = 12288)]
+kernel qwen27b_q4_g64_gemv_k5120 {
+    op quant_gemv(
+        m = 5120,
+        k = 5120,
+        weight = int4_g64,
+        act = bf16,
+        out = bf16,
+    );
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 4,
+        tile: (16, 1, 256),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 2,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    epilogue {
+        add_residual();
+    }
+
+    tune {
+        threads in [128, 256] default 128;
+        rows_per_warp in [2, 4] default 4;
+        where threads % target.subgroup_size == 0 && 12288 <= target.max_smem;
+    }
+}
+
+#[doc("Qwen 3.5/3.8 27B dense NVFP4 FFN down projection (I=17408 -> H=5120) with split-K=2 so activation SMEM fits all GPUs.")]
+#[pdl(wait_after_preload = true, trigger = before_epilogue)]
+#[occupancy(min_blocks = 4, max_regs = 64, max_spills = 0, max_smem = 20480)]
+kernel qwen27b_nvfp4_ffn_down_k17408 {
+    op quant_gemv(
+        m = 5120,
+        k = 17408,
+        weight = nvfp4,
+        act = bf16,
+        out = bf16,
+    );
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 4,
+        tile: (16, 1, 256),
+        split_k: 2,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 2,
+        preload: 2,
+        reduce: warp,
+        mma: none,
+    }
+
+    epilogue {
+        scale_outer();
+        add_residual();
+    }
+
+    tune {
+        min_blocks in [2, 4, 6] default 4;
+        split_k in [2, 4] default 2;
+        use_pdl in [false, true];
+        where (!use_pdl || target.pdl_overlap) && 20480 <= target.max_smem;
+    }
+}
+
+#[doc("Qwen 3.5/3.8 27B dense fused SwiGLU gate+up projection (H=5120 -> I=17408) in NVFP4.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(1))]
+#[occupancy(min_blocks = 4, max_regs = 64, max_spills = 0, max_smem = 12288)]
+kernel qwen27b_nvfp4_swiglu_5120_17408 {
+    op swiglu_fused(
+        hidden = 5120,
+        intermediate = 17408,
+        weight = nvfp4,
+        act = bf16,
+        out = bf16,
+    );
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 4,
+        tile: (16, 1, 256),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 2,
+        preload: 2,
+        reduce: warp,
+        mma: none,
+    }
+
+    epilogue {
+        silu_mul_gate();
+    }
+
+    tune {
+        min_blocks in [2, 4, 6] default 4;
+        use_pdl in [false, true];
+        where (!use_pdl || target.pdl_overlap) && 12288 <= target.max_smem;
+    }
+}
+
+#[doc("Qwen 3.5/3.8 27B fused residual-add + (1+w) RMSNorm (H=5120, eps=1e-6).")]
+#[pdl(wait_after_preload = false, trigger = after_store)]
+#[occupancy(min_blocks = 4, max_spills = 0)]
+kernel qwen27b_rmsnorm_1plusw_5120 {
+    op rms_norm(
+        hidden = 5120,
+        eps = 1e-6,
+        one_plus_weight = true,
+        residual_add = true,
+    );
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 5120, 5120),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: block,
+        mma: none,
+    }
+
+    tune {
+        threads in [128, 256, 512] default 256;
+        min_blocks in [2, 4, 8] default 4;
+        use_pdl in [false, true];
+        where (!use_pdl || target.pdl_overlap) && threads % target.subgroup_size == 0;
+    }
+}
+
+#[doc("Qwen 3.5/3.8 27B Gated DeltaNet recurrent step (48 linear layers, 16K/48V, hd=128) with fused L2-norm and gated RMSNorm.")]
+#[pdl(wait_after_preload = false, trigger = after_store)]
+#[occupancy(min_blocks = 2, max_spills = 0, max_smem = 4096)]
+kernel qwen27b_gdn_step_16k_48v {
+    op recurrent_gdn_step(
+        head_dim = 128,
+        heads = 48,
+        state = f32,
+        k_heads = 16,
+        l2_norm_qk = true,
+        gated_rmsnorm = true,
+    );
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 1,
+        tile: (128, 128, 128),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 2,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    tune {
+        threads in [64, 128, 256] default 128;
+        min_blocks in [2, 4] default 2;
+        use_pdl in [false, true];
+        where (!use_pdl || target.pdl_overlap) && threads % target.subgroup_size == 0;
+    }
+}
+
+#[doc("Qwen 3.5/3.8 27B GDN depthwise causal conv1d + SiLU (10240 QKV channels, k=4).")]
+#[pdl(wait_after_preload = false, trigger = after_store)]
+#[occupancy(min_blocks = 4, max_spills = 0)]
+kernel qwen27b_gdn_conv1d_silu {
+    op causal_conv1d_step(
+        channels = 10240,
+        kernel_size = 4,
+        silu = true,
+        act = bf16,
+    );
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (256, 1, 4),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    tune {
+        threads in [128, 256] default 256;
+        min_blocks in [2, 4, 8] default 4;
+        use_pdl in [false, true];
+        where (!use_pdl || target.pdl_overlap) && threads % target.subgroup_size == 0;
+    }
+}
+
+#[doc("Qwen 3.5/3.8 27B full-attention partial RoPE (rot_dim=64), (1+w) QK-RMSNorm, and FP8 KV write (24Q/4KV, hd=256).")]
+#[pdl(wait_after_preload = false, trigger = after_store)]
+#[occupancy(min_blocks = 2, max_spills = 0, max_smem = 4096)]
+kernel qwen27b_rope_qknorm_kv_write {
+    op rope_qknorm_kv_write(
+        head_dim = 256,
+        q_heads = 24,
+        kv_heads = 4,
+        rot_dim = 64,
+        rope_theta = 10000000.0,
+        one_plus_weight = true,
+        qk_norm = true,
+        kv = fp8_e4m3,
+    );
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 1,
+        tile: (1, 256, 64),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 2,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    tune {
+        threads in [128, 256] default 128;
+        min_blocks in [2, 4] default 2;
+        use_pdl in [false, true];
+        where (!use_pdl || target.pdl_overlap) && threads % target.subgroup_size == 0;
+    }
+}
+
+#[doc("Qwen 3.5/3.8 27B Gated GQA-6 decode attention (16 full layers, 24Q/4KV, hd=256) with shared KV loads and sigmoid output gate.")]
+#[pdl(wait_after_preload = false, trigger = after_store)]
+#[occupancy(min_blocks = 2, max_spills = 0, max_smem = 16384)]
+kernel qwen27b_gated_gqa_decode_24q_4kv {
+    op attention_decode(
+        head_dim = 256,
+        q_heads = 24,
+        kv_heads = 4,
+        kv = fp8_e4m3,
+        split_kv = 4,
+        gqa_group_shared = true,
+        output_gate = true,
+    );
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (6, 256, 64),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 2,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    tune {
+        threads in [128, 256] default 256;
+        min_blocks in [1, 2, 4] default 2;
+        use_pdl in [false, true];
+        where (!use_pdl || target.pdl_overlap) && threads % target.subgroup_size == 0;
+        where 16384 <= target.max_smem;
+    }
+}
+
+#[doc("Qwen 3.5/3.8 27B FlashDecoding stage-2 split-KV LSE reduction (24Q, hd=256, split_kv=4 -> bf16).")]
+#[pdl(wait_after_preload = false, trigger = after_store)]
+#[occupancy(min_blocks = 4, max_spills = 0)]
+kernel qwen27b_gated_gqa_split_reduce {
+    op attention_split_reduce(
+        head_dim = 256,
+        q_heads = 24,
+        split_kv = 4,
+        out = bf16,
+    );
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 1,
+        tile: (1, 256, 4),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 2,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    tune {
+        threads in [64, 128, 256] default 128;
+        min_blocks in [2, 4, 8] default 4;
+        use_pdl in [false, true];
+        where (!use_pdl || target.pdl_overlap) && threads % target.subgroup_size == 0;
+    }
+}

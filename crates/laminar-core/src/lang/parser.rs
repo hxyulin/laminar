@@ -1204,12 +1204,18 @@ impl Parser {
             "swiglu_fused" => self.parse_op_swiglu_fused(kind_span)?,
             "moe_combine" => self.parse_op_moe_combine(kind_span)?,
             "attention_decode" => self.parse_op_attention_decode(kind_span)?,
+            "attention_split_reduce" => self.parse_op_attention_split_reduce(kind_span)?,
+            "attention_prefill" => self.parse_op_attention_prefill(kind_span)?,
+            "mla_decode" => self.parse_op_mla_decode(kind_span)?,
             "recurrent_gdn_step" => self.parse_op_recurrent_gdn_step(kind_span)?,
+            "causal_conv1d_step" => self.parse_op_causal_conv1d_step(kind_span)?,
+            "recurrent_ssm_step" => self.parse_op_recurrent_ssm_step(kind_span)?,
+            "rope_qknorm_kv_write" => self.parse_op_rope_qknorm_kv_write(kind_span)?,
             other => {
                 return Err(ParseError::new(
                     kind_span,
                     format!(
-                        "unknown op kind `{other}`; expected `quant_gemv`, `tiled_gemm`, `rms_norm`, `swiglu_fused`, `moe_combine`, `attention_decode`, or `recurrent_gdn_step`"
+                        "unknown op kind `{other}`; expected `quant_gemv`, `tiled_gemm`, `rms_norm`, `swiglu_fused`, `moe_combine`, `attention_decode`, `attention_split_reduce`, `attention_prefill`, `mla_decode`, `recurrent_gdn_step`, `causal_conv1d_step`, `recurrent_ssm_step`, or `rope_qknorm_kv_write`"
                     ),
                 ));
             }
@@ -1227,6 +1233,16 @@ impl Parser {
             return Ok(None);
         }
         self.expect_usize(what).map(Some)
+    }
+
+    fn parse_optional_f32(&mut self, what: &str) -> Result<Option<f32>, ParseError> {
+        if let TokenKind::Ident(ref s) = self.peek().kind
+            && s == "none"
+        {
+            self.bump();
+            return Ok(None);
+        }
+        self.expect_f32(what).map(Some)
     }
 
     fn parse_op_quant_gemv(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
@@ -1453,12 +1469,25 @@ impl Parser {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Parses all attention_decode fields including optional SWA, sinks, softcap, GQA sharing, output gate, and paged KV."
+    )]
     fn parse_op_attention_decode(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
         let mut head_dim = None;
         let mut q_heads = None;
         let mut kv_heads = None;
         let mut kv = None;
         let mut split_kv = None;
+        let mut sliding_window = None;
+        let mut seen_sliding_window = false;
+        let mut sink_tokens = None;
+        let mut logit_softcap = None;
+        let mut seen_softcap = false;
+        let mut gqa_group_shared = None;
+        let mut output_gate = None;
+        let mut paged_block_size = None;
+        let mut seen_paged = false;
 
         while !self.at(&TokenKind::RParen) {
             let (field, fspan) = self.expect_ident("attention_decode field")?;
@@ -1497,6 +1526,54 @@ impl Parser {
                         fspan,
                     )?;
                 }
+                "sliding_window" => {
+                    if seen_sliding_window {
+                        return Err(ParseError::new(fspan, "duplicate field `sliding_window`"));
+                    }
+                    seen_sliding_window = true;
+                    sliding_window = match self.parse_optional_usize("sliding_window")? {
+                        Some(0) | None => None,
+                        Some(w) => Some(w),
+                    };
+                }
+                "sink_tokens" => {
+                    set_once(
+                        &mut sink_tokens,
+                        self.expect_usize("sink_tokens")?,
+                        "sink_tokens",
+                        fspan,
+                    )?;
+                }
+                "logit_softcap" => {
+                    if seen_softcap {
+                        return Err(ParseError::new(fspan, "duplicate field `logit_softcap`"));
+                    }
+                    seen_softcap = true;
+                    logit_softcap = self.parse_optional_f32("logit_softcap")?;
+                }
+                "gqa_group_shared" => {
+                    set_once(
+                        &mut gqa_group_shared,
+                        self.expect_bool("gqa_group_shared")?,
+                        "gqa_group_shared",
+                        fspan,
+                    )?;
+                }
+                "output_gate" => {
+                    set_once(
+                        &mut output_gate,
+                        self.expect_bool("output_gate")?,
+                        "output_gate",
+                        fspan,
+                    )?;
+                }
+                "paged_block_size" => {
+                    if seen_paged {
+                        return Err(ParseError::new(fspan, "duplicate field `paged_block_size`"));
+                    }
+                    seen_paged = true;
+                    paged_block_size = self.parse_optional_usize("paged_block_size")?;
+                }
                 other => {
                     return Err(ParseError::new(
                         fspan,
@@ -1517,6 +1594,209 @@ impl Parser {
             num_kv_heads: require_field(kv_heads, "kv_heads", "attention_decode", op_span)?,
             kv_enc: require_field(kv, "kv", "attention_decode", op_span)?,
             split_kv: split_kv.unwrap_or(1),
+            sliding_window,
+            sink_tokens: sink_tokens.unwrap_or(0),
+            logit_softcap,
+            gqa_group_shared: gqa_group_shared.unwrap_or(false),
+            output_gate: output_gate.unwrap_or(false),
+            paged_block_size,
+        })
+    }
+
+    fn parse_op_attention_split_reduce(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
+        let mut head_dim = None;
+        let mut q_heads = None;
+        let mut split_kv = None;
+        let mut out = None;
+
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("attention_split_reduce field")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "head_dim" => set_once(
+                    &mut head_dim,
+                    self.expect_usize("head_dim")?,
+                    "head_dim",
+                    fspan,
+                )?,
+                "q_heads" => set_once(
+                    &mut q_heads,
+                    self.expect_usize("q_heads")?,
+                    "q_heads",
+                    fspan,
+                )?,
+                "split_kv" => set_once(
+                    &mut split_kv,
+                    self.expect_usize("split_kv")?,
+                    "split_kv",
+                    fspan,
+                )?,
+                "out" => set_once(&mut out, self.expect_encoding()?, "out", fspan)?,
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `attention_split_reduce` field `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+
+        Ok(KernelBody::AttentionSplitReduce {
+            head_dim: require_field(head_dim, "head_dim", "attention_split_reduce", op_span)?,
+            num_q_heads: require_field(q_heads, "q_heads", "attention_split_reduce", op_span)?,
+            split_kv: require_field(split_kv, "split_kv", "attention_split_reduce", op_span)?,
+            out_enc: require_field(out, "out", "attention_split_reduce", op_span)?,
+        })
+    }
+
+    fn parse_op_attention_prefill(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
+        let mut head_dim = None;
+        let mut q_heads = None;
+        let mut kv_heads = None;
+        let mut sliding_window = None;
+        let mut seen_sliding_window = false;
+        let mut logit_softcap = None;
+        let mut seen_softcap = false;
+        let mut causal = None;
+
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("attention_prefill field")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "head_dim" => set_once(
+                    &mut head_dim,
+                    self.expect_usize("head_dim")?,
+                    "head_dim",
+                    fspan,
+                )?,
+                "q_heads" => set_once(
+                    &mut q_heads,
+                    self.expect_usize("q_heads")?,
+                    "q_heads",
+                    fspan,
+                )?,
+                "kv_heads" => set_once(
+                    &mut kv_heads,
+                    self.expect_usize("kv_heads")?,
+                    "kv_heads",
+                    fspan,
+                )?,
+                "sliding_window" => {
+                    if seen_sliding_window {
+                        return Err(ParseError::new(fspan, "duplicate field `sliding_window`"));
+                    }
+                    seen_sliding_window = true;
+                    sliding_window = match self.parse_optional_usize("sliding_window")? {
+                        Some(0) | None => None,
+                        Some(w) => Some(w),
+                    };
+                }
+                "logit_softcap" => {
+                    if seen_softcap {
+                        return Err(ParseError::new(fspan, "duplicate field `logit_softcap`"));
+                    }
+                    seen_softcap = true;
+                    logit_softcap = self.parse_optional_f32("logit_softcap")?;
+                }
+                "causal" => set_once(&mut causal, self.expect_bool("causal")?, "causal", fspan)?,
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `attention_prefill` field `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+
+        Ok(KernelBody::AttentionPrefill {
+            head_dim: require_field(head_dim, "head_dim", "attention_prefill", op_span)?,
+            num_q_heads: require_field(q_heads, "q_heads", "attention_prefill", op_span)?,
+            num_kv_heads: require_field(kv_heads, "kv_heads", "attention_prefill", op_span)?,
+            sliding_window,
+            logit_softcap,
+            causal: causal.unwrap_or(true),
+        })
+    }
+
+    fn parse_op_mla_decode(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
+        let mut kv_lora_rank = None;
+        let mut qk_rope_head_dim = None;
+        let mut v_head_dim = None;
+        let mut q_heads = None;
+        let mut kv = None;
+        let mut split_kv = None;
+
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("mla_decode field")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "kv_lora_rank" => set_once(
+                    &mut kv_lora_rank,
+                    self.expect_usize("kv_lora_rank")?,
+                    "kv_lora_rank",
+                    fspan,
+                )?,
+                "qk_rope_head_dim" => set_once(
+                    &mut qk_rope_head_dim,
+                    self.expect_usize("qk_rope_head_dim")?,
+                    "qk_rope_head_dim",
+                    fspan,
+                )?,
+                "v_head_dim" => set_once(
+                    &mut v_head_dim,
+                    self.expect_usize("v_head_dim")?,
+                    "v_head_dim",
+                    fspan,
+                )?,
+                "q_heads" => set_once(
+                    &mut q_heads,
+                    self.expect_usize("q_heads")?,
+                    "q_heads",
+                    fspan,
+                )?,
+                "kv" => set_once(&mut kv, self.expect_encoding()?, "kv", fspan)?,
+                "split_kv" => set_once(
+                    &mut split_kv,
+                    self.expect_usize("split_kv")?,
+                    "split_kv",
+                    fspan,
+                )?,
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `mla_decode` field `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+
+        Ok(KernelBody::MlaDecode {
+            kv_lora_rank: require_field(kv_lora_rank, "kv_lora_rank", "mla_decode", op_span)?,
+            qk_rope_head_dim: require_field(
+                qk_rope_head_dim,
+                "qk_rope_head_dim",
+                "mla_decode",
+                op_span,
+            )?,
+            v_head_dim: require_field(v_head_dim, "v_head_dim", "mla_decode", op_span)?,
+            num_q_heads: require_field(q_heads, "q_heads", "mla_decode", op_span)?,
+            kv_enc: require_field(kv, "kv", "mla_decode", op_span)?,
+            split_kv: split_kv.unwrap_or(1),
         })
     }
 
@@ -1524,6 +1804,9 @@ impl Parser {
         let mut head_dim = None;
         let mut heads = None;
         let mut state = None;
+        let mut num_k_heads = None;
+        let mut l2_norm_qk = None;
+        let mut gated_rmsnorm = None;
 
         while !self.at(&TokenKind::RParen) {
             let (field, fspan) = self.expect_ident("recurrent_gdn_step field")?;
@@ -1539,6 +1822,24 @@ impl Parser {
                 }
                 "heads" => set_once(&mut heads, self.expect_usize("heads")?, "heads", fspan)?,
                 "state" => set_once(&mut state, self.expect_encoding()?, "state", fspan)?,
+                "k_heads" | "num_k_heads" => set_once(
+                    &mut num_k_heads,
+                    self.expect_usize("k_heads")?,
+                    "k_heads",
+                    fspan,
+                )?,
+                "l2_norm_qk" => set_once(
+                    &mut l2_norm_qk,
+                    self.expect_bool("l2_norm_qk")?,
+                    "l2_norm_qk",
+                    fspan,
+                )?,
+                "gated_rmsnorm" => set_once(
+                    &mut gated_rmsnorm,
+                    self.expect_bool("gated_rmsnorm")?,
+                    "gated_rmsnorm",
+                    fspan,
+                )?,
                 other => {
                     return Err(ParseError::new(
                         fspan,
@@ -1557,6 +1858,183 @@ impl Parser {
             head_dim: require_field(head_dim, "head_dim", "recurrent_gdn_step", op_span)?,
             num_heads: require_field(heads, "heads", "recurrent_gdn_step", op_span)?,
             state_enc: require_field(state, "state", "recurrent_gdn_step", op_span)?,
+            num_k_heads: num_k_heads.unwrap_or(0),
+            l2_norm_qk: l2_norm_qk.unwrap_or(false),
+            gated_rmsnorm: gated_rmsnorm.unwrap_or(false),
+        })
+    }
+
+    fn parse_op_causal_conv1d_step(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
+        let mut channels = None;
+        let mut kernel_size = None;
+        let mut silu = None;
+        let mut act = None;
+
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("causal_conv1d_step field")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "channels" => set_once(
+                    &mut channels,
+                    self.expect_usize("channels")?,
+                    "channels",
+                    fspan,
+                )?,
+                "kernel_size" => set_once(
+                    &mut kernel_size,
+                    self.expect_usize("kernel_size")?,
+                    "kernel_size",
+                    fspan,
+                )?,
+                "silu" => set_once(&mut silu, self.expect_bool("silu")?, "silu", fspan)?,
+                "act" => set_once(&mut act, self.expect_encoding()?, "act", fspan)?,
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `causal_conv1d_step` field `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+
+        Ok(KernelBody::CausalConv1dStep {
+            channels: require_field(channels, "channels", "causal_conv1d_step", op_span)?,
+            kernel_size: require_field(kernel_size, "kernel_size", "causal_conv1d_step", op_span)?,
+            silu: silu.unwrap_or(false),
+            act_enc: require_field(act, "act", "causal_conv1d_step", op_span)?,
+        })
+    }
+
+    fn parse_op_recurrent_ssm_step(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
+        let mut heads = None;
+        let mut head_dim = None;
+        let mut d_state = None;
+        let mut state = None;
+
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("recurrent_ssm_step field")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "heads" | "num_heads" => {
+                    set_once(&mut heads, self.expect_usize("heads")?, "heads", fspan)?;
+                }
+                "head_dim" => set_once(
+                    &mut head_dim,
+                    self.expect_usize("head_dim")?,
+                    "head_dim",
+                    fspan,
+                )?,
+                "d_state" => set_once(
+                    &mut d_state,
+                    self.expect_usize("d_state")?,
+                    "d_state",
+                    fspan,
+                )?,
+                "state" => set_once(&mut state, self.expect_encoding()?, "state", fspan)?,
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `recurrent_ssm_step` field `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+
+        Ok(KernelBody::RecurrentSsmStep {
+            num_heads: require_field(heads, "heads", "recurrent_ssm_step", op_span)?,
+            head_dim: require_field(head_dim, "head_dim", "recurrent_ssm_step", op_span)?,
+            d_state: require_field(d_state, "d_state", "recurrent_ssm_step", op_span)?,
+            state_enc: require_field(state, "state", "recurrent_ssm_step", op_span)?,
+        })
+    }
+
+    fn parse_op_rope_qknorm_kv_write(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
+        let mut head_dim = None;
+        let mut q_heads = None;
+        let mut kv_heads = None;
+        let mut rot_dim = None;
+        let mut rope_theta = None;
+        let mut one_plus_weight = None;
+        let mut qk_norm = None;
+        let mut kv = None;
+
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("rope_qknorm_kv_write field")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "head_dim" => set_once(
+                    &mut head_dim,
+                    self.expect_usize("head_dim")?,
+                    "head_dim",
+                    fspan,
+                )?,
+                "q_heads" => set_once(
+                    &mut q_heads,
+                    self.expect_usize("q_heads")?,
+                    "q_heads",
+                    fspan,
+                )?,
+                "kv_heads" => set_once(
+                    &mut kv_heads,
+                    self.expect_usize("kv_heads")?,
+                    "kv_heads",
+                    fspan,
+                )?,
+                "rot_dim" => set_once(
+                    &mut rot_dim,
+                    self.expect_usize("rot_dim")?,
+                    "rot_dim",
+                    fspan,
+                )?,
+                "rope_theta" => set_once(
+                    &mut rope_theta,
+                    self.expect_f32("rope_theta")?,
+                    "rope_theta",
+                    fspan,
+                )?,
+                "one_plus_weight" => set_once(
+                    &mut one_plus_weight,
+                    self.expect_bool("one_plus_weight")?,
+                    "one_plus_weight",
+                    fspan,
+                )?,
+                "qk_norm" => {
+                    set_once(&mut qk_norm, self.expect_bool("qk_norm")?, "qk_norm", fspan)?;
+                }
+                "kv" => set_once(&mut kv, self.expect_encoding()?, "kv", fspan)?,
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `rope_qknorm_kv_write` field `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+
+        Ok(KernelBody::RopeQkNormKvWrite {
+            head_dim: require_field(head_dim, "head_dim", "rope_qknorm_kv_write", op_span)?,
+            num_q_heads: require_field(q_heads, "q_heads", "rope_qknorm_kv_write", op_span)?,
+            num_kv_heads: require_field(kv_heads, "kv_heads", "rope_qknorm_kv_write", op_span)?,
+            rot_dim: require_field(rot_dim, "rot_dim", "rope_qknorm_kv_write", op_span)?,
+            rope_theta: rope_theta.unwrap_or(1_000_000.0),
+            one_plus_weight: one_plus_weight.unwrap_or(false),
+            qk_norm: qk_norm.unwrap_or(false),
+            kv_enc: require_field(kv, "kv", "rope_qknorm_kv_write", op_span)?,
         })
     }
 

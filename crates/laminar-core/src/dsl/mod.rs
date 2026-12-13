@@ -356,6 +356,9 @@ mod tests {
                 head_dim: 128,
                 num_heads: 16,
                 state_enc: QuantEncoding::F32,
+                num_k_heads: 0,
+                l2_norm_qk: false,
+                gated_rmsnorm: false,
             },
             schedule: TileSchedule {
                 block_threads: 128,
@@ -711,6 +714,208 @@ mod tests {
                 reloaded.entry(name).expect("entry").origin,
                 StdlibOrigin::ExternalLam
             );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verifies all new/upgraded attention, MLA, GDN, conv1d, SSM, and RoPE ops across all 7 TargetArchs."
+    )]
+    fn generic_attention_and_sequence_mixing_ops_emit_across_all_backends() {
+        let base_sched = TileSchedule {
+            block_threads: 128,
+            rows_per_warp: 1,
+            tile_m: 16,
+            tile_n: 32,
+            tile_k: 64,
+            split_k: 1,
+            vec_bytes: 16,
+            unroll: 2,
+            load_policy: LoadPolicy::CachedCa,
+            stages: 1,
+            preload_stages: 0,
+            pdl: PdlPolicy {
+                enabled: true,
+                wait_after_preload: false,
+                trigger: PdlTrigger::AfterStore,
+            },
+            reduce_scope: ReduceScope::Warp,
+            mma: MmaInst::None,
+            occupancy: OccupancyContract::default(),
+        };
+
+        let programs = vec![
+            KernelProgram {
+                name: "test_gqa_shared_gated".to_owned(),
+                body: KernelBody::AttentionDecode {
+                    head_dim: 256,
+                    num_q_heads: 24,
+                    num_kv_heads: 4,
+                    kv_enc: QuantEncoding::Fp8E4m3,
+                    split_kv: 4,
+                    sliding_window: None,
+                    sink_tokens: 0,
+                    logit_softcap: None,
+                    gqa_group_shared: true,
+                    output_gate: true,
+                    paged_block_size: None,
+                },
+                schedule: base_sched.clone(),
+                epilogue: Vec::new(),
+                tune_space: None,
+                description: "GQA-6 shared KV gated attention".to_owned(),
+            },
+            KernelProgram {
+                name: "test_gqa_swa_sink_softcap_paged".to_owned(),
+                body: KernelBody::AttentionDecode {
+                    head_dim: 128,
+                    num_q_heads: 32,
+                    num_kv_heads: 8,
+                    kv_enc: QuantEncoding::Bf16,
+                    split_kv: 4,
+                    sliding_window: Some(4096),
+                    sink_tokens: 4,
+                    logit_softcap: Some(50.0),
+                    gqa_group_shared: false,
+                    output_gate: false,
+                    paged_block_size: Some(16),
+                },
+                schedule: base_sched.clone(),
+                epilogue: Vec::new(),
+                tune_space: None,
+                description: "SWA + sinks + softcap + paged KV decode".to_owned(),
+            },
+            KernelProgram {
+                name: "test_split_reduce".to_owned(),
+                body: KernelBody::AttentionSplitReduce {
+                    head_dim: 256,
+                    num_q_heads: 24,
+                    split_kv: 4,
+                    out_enc: QuantEncoding::Bf16,
+                },
+                schedule: base_sched.clone(),
+                epilogue: Vec::new(),
+                tune_space: None,
+                description: "FlashDecoding stage-2 LSE reduce".to_owned(),
+            },
+            KernelProgram {
+                name: "test_prefill_gqa".to_owned(),
+                body: KernelBody::AttentionPrefill {
+                    head_dim: 128,
+                    num_q_heads: 24,
+                    num_kv_heads: 4,
+                    sliding_window: Some(4096),
+                    logit_softcap: Some(30.0),
+                    causal: true,
+                },
+                schedule: base_sched.clone(),
+                epilogue: Vec::new(),
+                tune_space: None,
+                description: "Causal GQA prefill".to_owned(),
+            },
+            KernelProgram {
+                name: "test_mla_deepseek".to_owned(),
+                body: KernelBody::MlaDecode {
+                    kv_lora_rank: 512,
+                    qk_rope_head_dim: 64,
+                    v_head_dim: 128,
+                    num_q_heads: 128,
+                    kv_enc: QuantEncoding::Fp8E4m3,
+                    split_kv: 4,
+                },
+                schedule: base_sched.clone(),
+                epilogue: Vec::new(),
+                tune_space: None,
+                description: "DeepSeek MLA absorbed decode".to_owned(),
+            },
+            KernelProgram {
+                name: "test_gdn_qwen27b".to_owned(),
+                body: KernelBody::RecurrentGdnStep {
+                    head_dim: 128,
+                    num_heads: 48,
+                    state_enc: QuantEncoding::F32,
+                    num_k_heads: 16,
+                    l2_norm_qk: true,
+                    gated_rmsnorm: true,
+                },
+                schedule: base_sched.clone(),
+                epilogue: Vec::new(),
+                tune_space: None,
+                description: "Qwen 27B 16K/48V GDN step".to_owned(),
+            },
+            KernelProgram {
+                name: "test_causal_conv1d".to_owned(),
+                body: KernelBody::CausalConv1dStep {
+                    channels: 10240,
+                    kernel_size: 4,
+                    silu: true,
+                    act_enc: QuantEncoding::Bf16,
+                },
+                schedule: base_sched.clone(),
+                epilogue: Vec::new(),
+                tune_space: None,
+                description: "Depthwise causal conv1d + SiLU".to_owned(),
+            },
+            KernelProgram {
+                name: "test_mamba2_ssm".to_owned(),
+                body: KernelBody::RecurrentSsmStep {
+                    num_heads: 64,
+                    head_dim: 64,
+                    d_state: 128,
+                    state_enc: QuantEncoding::F32,
+                },
+                schedule: base_sched.clone(),
+                epilogue: Vec::new(),
+                tune_space: None,
+                description: "Mamba-2 SSD recurrent step".to_owned(),
+            },
+            KernelProgram {
+                name: "test_rope_qknorm_kv_write".to_owned(),
+                body: KernelBody::RopeQkNormKvWrite {
+                    head_dim: 256,
+                    num_q_heads: 24,
+                    num_kv_heads: 4,
+                    rot_dim: 64,
+                    rope_theta: 10_000_000.0,
+                    one_plus_weight: true,
+                    qk_norm: true,
+                    kv_enc: QuantEncoding::Fp8E4m3,
+                },
+                schedule: base_sched,
+                epilogue: Vec::new(),
+                tune_space: None,
+                description: "Partial RoPE + 1+w QK-RMSNorm + FP8 KV write".to_owned(),
+            },
+        ];
+
+        for prog in &programs {
+            // Verify .lam round-trip idempotency.
+            let lam = prog.to_lam();
+            let parsed = KernelProgram::from_lam(&lam)
+                .unwrap_or_else(|e| panic!("failed to round-trip {}: {e}", prog.name));
+            assert_eq!(&parsed, prog, "round-trip mismatch for {}", prog.name);
+
+            for arch in TargetArch::ALL {
+                let adapted = prog.adapted_for(arch);
+                let emitted = adapted
+                    .emit(arch)
+                    .unwrap_or_else(|e| panic!("failed to emit {} for {arch}: {e:#}", prog.name));
+                assert_ne!(emitted.source, "");
+                assert!(emitted.pdl_safe);
+                if arch == TargetArch::CudaSm120a {
+                    assert!(
+                        emitted.source.contains("siphon_dsl::pdl_wait();"),
+                        "{} missing pdl_wait on sm_120a",
+                        prog.name
+                    );
+                    assert!(
+                        !emitted.source.contains("ld.global.nc"),
+                        "{} emitted forbidden ld.global.nc under PDL",
+                        prog.name
+                    );
+                }
+            }
         }
     }
 }

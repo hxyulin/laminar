@@ -285,7 +285,8 @@ impl TileSchedule {
         let warps = (self.block_threads as usize).div_ceil(32);
         let estimated = match body {
             KernelBody::QuantGemv { k, act_enc, .. } => {
-                let x_bytes = act_enc.payload_row_bytes(*k);
+                let chunk_k = (*k).div_ceil((self.split_k as usize).max(1));
+                let x_bytes = act_enc.payload_row_bytes(chunk_k);
                 let reduce_bytes = if matches!(
                     self.reduce_scope,
                     ReduceScope::Block | ReduceScope::Cluster { .. }
@@ -331,8 +332,40 @@ impl TileSchedule {
                 }
             }
             KernelBody::MoeCombine { .. } => warps * (self.rows_per_warp as usize) * 4 + 256,
-            KernelBody::AttentionDecode { head_dim, .. } => *head_dim * 4 + warps * 8,
-            KernelBody::RecurrentGdnStep { head_dim, .. } => *head_dim * 4 * 2 + warps * 4,
+            KernelBody::AttentionDecode {
+                head_dim,
+                num_q_heads,
+                num_kv_heads,
+                gqa_group_shared,
+                ..
+            } => {
+                if *gqa_group_shared {
+                    let g = (*num_q_heads / (*num_kv_heads).max(1)).max(1);
+                    // q_smem[G*D] + o_smem[G*D] + k_smem[D] + v_smem[D] + m_smem[G] + l_smem[G]
+                    (2 * g + 2) * (*head_dim) * 4 + g * 8 + warps * 8
+                } else {
+                    // q_smem[D] + o_smem[D]
+                    2 * (*head_dim) * 4 + warps * 8
+                }
+            }
+            KernelBody::AttentionSplitReduce { .. } => warps * 8 + 64,
+            KernelBody::AttentionPrefill { head_dim, .. } => 2 * (*head_dim) * 4 + warps * 8,
+            KernelBody::MlaDecode {
+                kv_lora_rank,
+                qk_rope_head_dim,
+                ..
+            } => (2 * (*kv_lora_rank) + *qk_rope_head_dim) * 4 + warps * 8,
+            KernelBody::RecurrentGdnStep {
+                head_dim,
+                gated_rmsnorm,
+                ..
+            } => {
+                let bufs = if *gated_rmsnorm { 3 } else { 2 };
+                (*head_dim) * 4 * bufs + warps * 8 + 64
+            }
+            KernelBody::CausalConv1dStep { .. } => 0,
+            KernelBody::RecurrentSsmStep { d_state, .. } => (*d_state) * 4 * 2 + warps * 4,
+            KernelBody::RopeQkNormKvWrite { head_dim, .. } => 2 * (*head_dim) * 4 + warps * 8 + 64,
             KernelBody::Custom(custom) => custom.smem_bytes,
         };
         estimated.max(self.occupancy.max_dynamic_smem)
@@ -651,6 +684,8 @@ impl TileSchedule {
                 self.tile_n /= 2;
             } else if self.tile_m > 16 {
                 self.tile_m /= 2;
+            } else if matches!(body, KernelBody::QuantGemv { .. }) && self.split_k < 16 {
+                self.split_k *= 2;
             } else {
                 break;
             }
@@ -658,6 +693,10 @@ impl TileSchedule {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Validates structural invariants for all KernelBody variants in one cohesive match."
+)]
 fn validate_body_structural(body: &KernelBody) -> anyhow::Result<()> {
     match body {
         KernelBody::QuantGemv {
@@ -712,6 +751,9 @@ fn validate_body_structural(body: &KernelBody) -> anyhow::Result<()> {
             num_q_heads,
             num_kv_heads,
             split_kv,
+            sliding_window,
+            logit_softcap,
+            paged_block_size,
             ..
         } => {
             ensure!(*head_dim > 0, "AttentionDecode head_dim must be > 0");
@@ -720,15 +762,130 @@ fn validate_body_structural(body: &KernelBody) -> anyhow::Result<()> {
                 "AttentionDecode num_q_heads ({num_q_heads}) must be a positive multiple of num_kv_heads ({num_kv_heads})"
             );
             ensure!(*split_kv > 0, "AttentionDecode split_kv must be > 0");
+            if let Some(w) = *sliding_window {
+                ensure!(w > 0, "AttentionDecode sliding_window ({w}) must be > 0");
+            }
+            if let Some(cap) = *logit_softcap {
+                ensure!(
+                    cap.is_finite() && cap > 0.0,
+                    "AttentionDecode logit_softcap ({cap}) must be finite and > 0"
+                );
+            }
+            if let Some(bs) = *paged_block_size {
+                ensure!(
+                    bs > 0,
+                    "AttentionDecode paged_block_size ({bs}) must be > 0"
+                );
+            }
+        }
+        KernelBody::AttentionSplitReduce {
+            head_dim,
+            num_q_heads,
+            split_kv,
+            ..
+        } => {
+            ensure!(
+                *head_dim > 0 && *num_q_heads > 0 && *split_kv > 0,
+                "AttentionSplitReduce head_dim ({head_dim}), num_q_heads ({num_q_heads}), and split_kv ({split_kv}) must be > 0"
+            );
+        }
+        KernelBody::AttentionPrefill {
+            head_dim,
+            num_q_heads,
+            num_kv_heads,
+            sliding_window,
+            logit_softcap,
+            ..
+        } => {
+            ensure!(*head_dim > 0, "AttentionPrefill head_dim must be > 0");
+            ensure!(
+                *num_q_heads > 0 && *num_kv_heads > 0 && num_q_heads % num_kv_heads == 0,
+                "AttentionPrefill num_q_heads ({num_q_heads}) must be a positive multiple of num_kv_heads ({num_kv_heads})"
+            );
+            if let Some(w) = *sliding_window {
+                ensure!(w > 0, "AttentionPrefill sliding_window ({w}) must be > 0");
+            }
+            if let Some(cap) = *logit_softcap {
+                ensure!(
+                    cap.is_finite() && cap > 0.0,
+                    "AttentionPrefill logit_softcap ({cap}) must be finite and > 0"
+                );
+            }
+        }
+        KernelBody::MlaDecode {
+            kv_lora_rank,
+            qk_rope_head_dim,
+            v_head_dim,
+            num_q_heads,
+            split_kv,
+            ..
+        } => {
+            ensure!(
+                *kv_lora_rank > 0
+                    && *qk_rope_head_dim > 0
+                    && *v_head_dim > 0
+                    && *num_q_heads > 0
+                    && *split_kv > 0,
+                "MlaDecode dimensions (kv_lora_rank={kv_lora_rank}, qk_rope_head_dim={qk_rope_head_dim}, v_head_dim={v_head_dim}, num_q_heads={num_q_heads}, split_kv={split_kv}) must all be > 0"
+            );
         }
         KernelBody::RecurrentGdnStep {
             head_dim,
             num_heads,
+            num_k_heads,
             ..
         } => {
             ensure!(
                 *head_dim > 0 && *num_heads > 0,
                 "RecurrentGdnStep head_dim ({head_dim}) and num_heads ({num_heads}) must be > 0"
+            );
+            if *num_k_heads > 0 {
+                ensure!(
+                    num_heads % num_k_heads == 0,
+                    "RecurrentGdnStep num_heads ({num_heads}) must be a multiple of num_k_heads ({num_k_heads})"
+                );
+            }
+        }
+        KernelBody::CausalConv1dStep {
+            channels,
+            kernel_size,
+            ..
+        } => {
+            ensure!(
+                *channels > 0 && *kernel_size > 0,
+                "CausalConv1dStep channels ({channels}) and kernel_size ({kernel_size}) must be > 0"
+            );
+        }
+        KernelBody::RecurrentSsmStep {
+            num_heads,
+            head_dim,
+            d_state,
+            ..
+        } => {
+            ensure!(
+                *num_heads > 0 && *head_dim > 0 && *d_state > 0,
+                "RecurrentSsmStep num_heads ({num_heads}), head_dim ({head_dim}), and d_state ({d_state}) must be > 0"
+            );
+        }
+        KernelBody::RopeQkNormKvWrite {
+            head_dim,
+            num_q_heads,
+            num_kv_heads,
+            rot_dim,
+            rope_theta,
+            ..
+        } => {
+            ensure!(
+                *head_dim > 0 && *num_q_heads > 0 && *num_kv_heads > 0,
+                "RopeQkNormKvWrite head_dim ({head_dim}), num_q_heads ({num_q_heads}), and num_kv_heads ({num_kv_heads}) must be > 0"
+            );
+            ensure!(
+                *rot_dim <= *head_dim && rot_dim % 2 == 0,
+                "RopeQkNormKvWrite rot_dim ({rot_dim}) must be even and <= head_dim ({head_dim})"
+            );
+            ensure!(
+                rope_theta.is_finite() && *rope_theta > 0.0,
+                "RopeQkNormKvWrite rope_theta ({rope_theta}) must be finite and > 0"
             );
         }
         KernelBody::Custom(custom) => {

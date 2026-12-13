@@ -142,12 +142,83 @@ pub fn emit_cuda(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Em
             num_kv_heads,
             kv_enc,
             split_kv,
+            sliding_window,
+            sink_tokens,
+            logit_softcap,
+            gqa_group_shared,
+            output_gate,
+            paged_block_size,
         } => emit_attention_decode(
             &mut src,
             &entry_symbol,
             *head_dim,
             *num_q_heads,
             *num_kv_heads,
+            *kv_enc,
+            *split_kv,
+            *sliding_window,
+            *sink_tokens,
+            *logit_softcap,
+            *gqa_group_shared,
+            *output_gate,
+            *paged_block_size,
+            program,
+            is_sm89,
+            pdl_enabled,
+            req,
+        ),
+        KernelBody::AttentionSplitReduce {
+            head_dim,
+            num_q_heads,
+            split_kv,
+            out_enc,
+        } => emit_attention_split_reduce(
+            &mut src,
+            &entry_symbol,
+            *head_dim,
+            *num_q_heads,
+            *split_kv,
+            *out_enc,
+            program,
+            is_sm89,
+            pdl_enabled,
+            req,
+        ),
+        KernelBody::AttentionPrefill {
+            head_dim,
+            num_q_heads,
+            num_kv_heads,
+            sliding_window,
+            logit_softcap,
+            causal,
+        } => emit_attention_prefill(
+            &mut src,
+            &entry_symbol,
+            *head_dim,
+            *num_q_heads,
+            *num_kv_heads,
+            *sliding_window,
+            *logit_softcap,
+            *causal,
+            program,
+            is_sm89,
+            pdl_enabled,
+            req,
+        ),
+        KernelBody::MlaDecode {
+            kv_lora_rank,
+            qk_rope_head_dim,
+            v_head_dim,
+            num_q_heads,
+            kv_enc,
+            split_kv,
+        } => emit_mla_decode(
+            &mut src,
+            &entry_symbol,
+            *kv_lora_rank,
+            *qk_rope_head_dim,
+            *v_head_dim,
+            *num_q_heads,
             *kv_enc,
             *split_kv,
             program,
@@ -159,12 +230,77 @@ pub fn emit_cuda(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Em
             head_dim,
             num_heads,
             state_enc,
+            num_k_heads,
+            l2_norm_qk,
+            gated_rmsnorm,
         } => emit_recurrent_gdn(
             &mut src,
             &entry_symbol,
             *head_dim,
             *num_heads,
             *state_enc,
+            *num_k_heads,
+            *l2_norm_qk,
+            *gated_rmsnorm,
+            program,
+            is_sm89,
+            pdl_enabled,
+            req,
+        ),
+        KernelBody::CausalConv1dStep {
+            channels,
+            kernel_size,
+            silu,
+            act_enc,
+        } => emit_causal_conv1d(
+            &mut src,
+            &entry_symbol,
+            *channels,
+            *kernel_size,
+            *silu,
+            *act_enc,
+            program,
+            is_sm89,
+            pdl_enabled,
+            req,
+        ),
+        KernelBody::RecurrentSsmStep {
+            num_heads,
+            head_dim,
+            d_state,
+            state_enc,
+        } => emit_recurrent_ssm(
+            &mut src,
+            &entry_symbol,
+            *num_heads,
+            *head_dim,
+            *d_state,
+            *state_enc,
+            program,
+            is_sm89,
+            pdl_enabled,
+            req,
+        ),
+        KernelBody::RopeQkNormKvWrite {
+            head_dim,
+            num_q_heads,
+            num_kv_heads,
+            rot_dim,
+            rope_theta,
+            one_plus_weight,
+            qk_norm,
+            kv_enc,
+        } => emit_rope_qknorm_kv_write(
+            &mut src,
+            &entry_symbol,
+            *head_dim,
+            *num_q_heads,
+            *num_kv_heads,
+            *rot_dim,
+            *rope_theta,
+            *one_plus_weight,
+            *qk_norm,
+            *kv_enc,
             program,
             is_sm89,
             pdl_enabled,
@@ -526,7 +662,9 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
                  if (lane == 0) smem[0] = t;\n\
              }}\n\
              __syncthreads();\n\
-             return smem[0];\n\
+             const float res = smem[0];\n\
+             __syncthreads();\n\
+             return res;\n\
          }}\n\
          \n\
          __device__ __forceinline__ bool argmax_better(float a, int ia, float b, int ib) {{\n\
@@ -760,6 +898,54 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
          __device__ __forceinline__ float load_act_f32(const __half* p, int i) {{ return __half2float(p[i]); }}\n\
          __device__ __forceinline__ float load_act_f32(const float* p, int i) {{ return p[i]; }}\n\
          __device__ __forceinline__ float load_act_f32(const uint8_t* p, int i) {{ return e4m3_to_f32(p[i]); }}\n\
+         \n\
+         __device__ __forceinline__ float load_kv_f32(const __nv_bfloat16* p, size_t i) {{ return __bfloat162float(p[i]); }}\n\
+         __device__ __forceinline__ float load_kv_f32(const __half* p, size_t i) {{ return __half2float(p[i]); }}\n\
+         __device__ __forceinline__ float load_kv_f32(const float* p, size_t i) {{ return p[i]; }}\n\
+         __device__ __forceinline__ float load_kv_f32(const uint8_t* p, size_t i) {{ return e4m3_to_f32(p[i]); }}\n\
+         \n\
+         __device__ __forceinline__ void store_elem(__nv_bfloat16* p, size_t i, float v) {{ p[i] = __float2bfloat16_rn(v); }}\n\
+         __device__ __forceinline__ void store_elem(__half* p, size_t i, float v) {{ p[i] = __float2half_rn(v); }}\n\
+         __device__ __forceinline__ void store_elem(float* p, size_t i, float v) {{ p[i] = v; }}\n\
+         __device__ __forceinline__ void store_elem(uint8_t* p, size_t i, float v) {{ p[i] = f32_to_fp8_e4m3_bits(v); }}\n\
+         \n\
+         __device__ __forceinline__ float block_reduce_sum(float v, float* red_smem) {{\n\
+             const int tid = static_cast<int>(threadIdx.x);\n\
+             const int warp = tid >> 5;\n\
+             const int lane = tid & 31;\n\
+             const int nwarps = (static_cast<int>(blockDim.x) + 31) >> 5;\n\
+             v = warp_reduce_sum(v);\n\
+             if (lane == 0) red_smem[warp] = v;\n\
+             __syncthreads();\n\
+             if (warp == 0) {{\n\
+                 float t = (lane < nwarps) ? red_smem[lane] : 0.0f;\n\
+                 t = warp_reduce_sum(t);\n\
+                 if (lane == 0) red_smem[0] = t;\n\
+             }}\n\
+             __syncthreads();\n\
+             const float res = red_smem[0];\n\
+             __syncthreads();\n\
+             return res;\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ float block_reduce_max(float v, float* red_smem) {{\n\
+             const int tid = static_cast<int>(threadIdx.x);\n\
+             const int warp = tid >> 5;\n\
+             const int lane = tid & 31;\n\
+             const int nwarps = (static_cast<int>(blockDim.x) + 31) >> 5;\n\
+             v = warp_reduce_max(v);\n\
+             if (lane == 0) red_smem[warp] = v;\n\
+             __syncthreads();\n\
+             if (warp == 0) {{\n\
+                 float t = (lane < nwarps) ? red_smem[lane] : -1.0e30f;\n\
+                 t = warp_reduce_max(t);\n\
+                 if (lane == 0) red_smem[0] = t;\n\
+             }}\n\
+             __syncthreads();\n\
+             const float res = red_smem[0];\n\
+             __syncthreads();\n\
+             return res;\n\
+         }}\n\
          \n\
          }}  // namespace siphon_dsl\n",
         program.name,
@@ -2625,6 +2811,7 @@ fn emit_moe_combine(
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
+    clippy::fn_params_excessive_bools,
     reason = "Passes unpacked KernelBody::AttentionDecode fields directly for CUDA codegen."
 )]
 fn emit_attention_decode(
@@ -2635,6 +2822,12 @@ fn emit_attention_decode(
     num_kv_heads: usize,
     kv_enc: QuantEncoding,
     split_kv: usize,
+    sliding_window: Option<usize>,
+    sink_tokens: usize,
+    logit_softcap: Option<f32>,
+    gqa_group_shared: bool,
+    output_gate: bool,
+    paged_block_size: Option<usize>,
     program: &KernelProgram,
     is_sm89: bool,
     pdl_enabled: bool,
@@ -2643,7 +2836,7 @@ fn emit_attention_decode(
     let sched = &program.schedule;
     let kv_ty = kv_enc.cuda_storage_type();
 
-    let params = [
+    let mut params = vec![
         ptr_param(
             "__nv_bfloat16",
             "q",
@@ -2656,10 +2849,28 @@ fn emit_attention_decode(
         ptr_param("float", "kv_scales", ArgRole::State, true, pdl_enabled),
         ptr_param("float", "out_partial", ArgRole::Output, false, pdl_enabled),
         ptr_param("float", "lse_partial", ArgRole::Scratch, false, pdl_enabled),
-        "int seq_len".to_owned(),
-        "float inv_sqrt_d".to_owned(),
-        "int pdl_active".to_owned(),
     ];
+    if output_gate {
+        params.push(ptr_param(
+            "__nv_bfloat16",
+            "gate",
+            ArgRole::ActivationIn,
+            true,
+            pdl_enabled,
+        ));
+    }
+    if paged_block_size.is_some() {
+        params.push(ptr_param(
+            "int32_t",
+            "block_table",
+            ArgRole::Metadata,
+            true,
+            pdl_enabled,
+        ));
+    }
+    params.push("int seq_len".to_owned());
+    params.push("float inv_sqrt_d".to_owned());
+    params.push("int pdl_active".to_owned());
 
     let _ = writeln!(
         out,
@@ -2675,12 +2886,12 @@ fn emit_attention_decode(
          constexpr int kNumKvHeads = {num_kv_heads};\n\
          constexpr int kGqaRatio = kNumQHeads / kNumKvHeads;\n\
          constexpr int kSplitKv = {split_kv};\n\
-         const int q_head = static_cast<int>(blockIdx.x);\n\
          const int split_id = static_cast<int>(blockIdx.z);\n\
-         const int kv_head = q_head / kGqaRatio;\n\
          const int tid = static_cast<int>(threadIdx.x);\n\
          const int lane = tid & 31;\n\
-         (void)kSplitKv;"
+         const int warp_id = tid >> 5;\n\
+         const int num_warps = static_cast<int>(blockDim.x) >> 5;\n\
+         (void)kSplitKv; (void)warp_id; (void)num_warps;"
     );
     if pdl_enabled {
         let _ = writeln!(out, "    if (pdl_active) {{ siphon_dsl::pdl_wait(); }}");
@@ -2688,40 +2899,574 @@ fn emit_attention_decode(
         let _ = writeln!(out, "    (void)pdl_active;");
     }
 
+    // Active token range with optional sliding window + attention sinks.
+    if let Some(win) = sliding_window {
+        let _ = writeln!(
+            out,
+            "    const int win_start = (seq_len > {win}) ? (seq_len - {win}) : 0;\n\
+             const int sinks = ({sink_tokens} < win_start) ? {sink_tokens} : win_start;\n\
+             const int active_len = sinks + (seq_len - win_start);\n\
+             const int i_begin = (active_len * split_id) / static_cast<int>(gridDim.z);\n\
+             const int i_end = (active_len * (split_id + 1)) / static_cast<int>(gridDim.z);"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "    const int active_len = seq_len;\n\
+             const int i_begin = (active_len * split_id) / static_cast<int>(gridDim.z);\n\
+             const int i_end = (active_len * (split_id + 1)) / static_cast<int>(gridDim.z);"
+        );
+    }
+
+    let logical_t_expr = if sliding_window.is_some() {
+        "((i < sinks) ? i : (win_start + (i - sinks)))"
+    } else {
+        "i"
+    };
+    let phys_t_stmt = if let Some(bs) = paged_block_size {
+        format!(
+            "const int logical_t = {logical_t_expr};\n\
+             const int phys_t = block_table[logical_t / {bs}] * {bs} + (logical_t % {bs});"
+        )
+    } else {
+        format!("const int phys_t = {logical_t_expr};")
+    };
+    let softcap_stmt = if let Some(cap) = logit_softcap {
+        format!("qk = {cap:?}f * tanhf(qk / {cap:?}f);")
+    } else {
+        String::new()
+    };
+
+    if gqa_group_shared {
+        let _ = writeln!(
+            out,
+            "    const int kv_head = static_cast<int>(blockIdx.x);\n\
+             if (kv_head >= kNumKvHeads) return;\n\
+             const int q_head_base = kv_head * kGqaRatio;\n\
+             extern __shared__ float smem[];\n\
+             float* q_smem = smem;\n\
+             float* o_smem = q_smem + kGqaRatio * kHeadDim;\n\
+             float* k_smem = o_smem + kGqaRatio * kHeadDim;\n\
+             float* v_smem = k_smem + kHeadDim;\n\
+             float* m_smem = v_smem + kHeadDim;\n\
+             float* l_smem = m_smem + kGqaRatio;\n\
+             for (int idx = tid; idx < kGqaRatio * kHeadDim; idx += static_cast<int>(blockDim.x)) {{\n\
+                 const int g = idx / kHeadDim;\n\
+                 const int d = idx - g * kHeadDim;\n\
+                 q_smem[idx] = __bfloat162float(q[(q_head_base + g) * kHeadDim + d]);\n\
+                 o_smem[idx] = 0.0f;\n\
+             }}\n\
+             if (tid < kGqaRatio) {{\n\
+                 m_smem[tid] = -1.0e30f;\n\
+                 l_smem[tid] = 0.0f;\n\
+             }}\n\
+             __syncthreads();\n\
+             for (int i = i_begin; i < i_end; ++i) {{\n\
+                 {phys_t_stmt}\n\
+                 const size_t kv_base = (static_cast<size_t>(phys_t) * kNumKvHeads + static_cast<size_t>(kv_head)) * kHeadDim;\n\
+                 const float k_sc = kv_scales ? kv_scales[static_cast<size_t>(phys_t) * kNumKvHeads + static_cast<size_t>(kv_head)] : 1.0f;\n\
+                 for (int d = tid; d < kHeadDim; d += static_cast<int>(blockDim.x)) {{\n\
+                     k_smem[d] = siphon_dsl::load_kv_f32(k_cache, kv_base + static_cast<size_t>(d)) * k_sc;\n\
+                     v_smem[d] = siphon_dsl::load_kv_f32(v_cache, kv_base + static_cast<size_t>(d)) * k_sc;\n\
+                 }}\n\
+                 __syncthreads();\n\
+                 for (int g = warp_id; g < kGqaRatio; g += num_warps) {{\n\
+                     float qk = 0.0f;\n\
+                     for (int d = lane; d < kHeadDim; d += 32) {{\n\
+                         qk = fmaf(q_smem[g * kHeadDim + d], k_smem[d], qk);\n\
+                     }}\n\
+                     qk = siphon_dsl::warp_reduce_sum(qk) * inv_sqrt_d;\n\
+                     {softcap_stmt}\n\
+                     const float m_old = m_smem[g];\n\
+                     const float l_old = l_smem[g];\n\
+                     const float m_new = fmaxf(m_old, qk);\n\
+                     const float alpha = __expf(m_old - m_new);\n\
+                     const float p = __expf(qk - m_new);\n\
+                     for (int d = lane; d < kHeadDim; d += 32) {{\n\
+                         o_smem[g * kHeadDim + d] = fmaf(p, v_smem[d], o_smem[g * kHeadDim + d] * alpha);\n\
+                     }}\n\
+                     if (lane == 0) {{\n\
+                         m_smem[g] = m_new;\n\
+                         l_smem[g] = l_old * alpha + p;\n\
+                     }}\n\
+                 }}\n\
+                 __syncthreads();\n\
+             }}\n\
+             for (int idx = tid; idx < kGqaRatio * kHeadDim; idx += static_cast<int>(blockDim.x)) {{\n\
+                 const int g = idx / kHeadDim;\n\
+                 const int d = idx - g * kHeadDim;\n\
+                 const int q_head = q_head_base + g;\n\
+                 const float l_g = l_smem[g];\n\
+                 float val = (l_g > 0.0f) ? (o_smem[idx] / l_g) : 0.0f;"
+        );
+        if output_gate {
+            let _ = writeln!(
+                out,
+                "        val *= siphon_dsl::sigmoidf_fast(__bfloat162float(gate[q_head * kHeadDim + d]));"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "        const int out_idx = (split_id * kNumQHeads + q_head) * kHeadDim + d;"
+        );
+        let epilogue_ctx = EpilogueContext {
+            acc: "val",
+            gate: "val",
+            outer_scale: "1.0f",
+            residual_expr: "0.0f",
+            bias_expr: "0.0f",
+            scatter_weight: "1.0f",
+            out_buf: "out_partial",
+            out_scale_buf: "nullptr",
+            out_idx: "out_idx",
+            default_out_enc: req.quantize_out.unwrap_or(QuantEncoding::F32),
+            indent: "        ",
+        };
+        out.push_str(&emit_cuda_epilogue(&program.epilogue, &epilogue_ctx));
+        let _ = writeln!(
+            out,
+            "    }}\n\
+             if (tid < kGqaRatio) {{\n\
+                 const int q_head = q_head_base + tid;\n\
+                 lse_partial[split_id * kNumQHeads + q_head] = m_smem[tid] + logf(fmaxf(l_smem[tid], 1.0e-30f));\n\
+             }}"
+        );
+        if pdl_enabled && matches!(sched.pdl.trigger, PdlTrigger::AfterStore) {
+            let _ = writeln!(out, "    siphon_dsl::pdl_trigger();");
+        }
+        let _ = writeln!(out, "}}");
+        [num_kv_heads as u32, 1, split_kv as u32]
+    } else {
+        let _ = writeln!(
+            out,
+            "    const int q_head = static_cast<int>(blockIdx.x);\n\
+             if (q_head >= kNumQHeads) return;\n\
+             const int kv_head = q_head / kGqaRatio;\n\
+             extern __shared__ float smem[];\n\
+             float* q_smem = smem;\n\
+             float* o_smem = q_smem + kHeadDim;\n\
+             for (int d = tid; d < kHeadDim; d += static_cast<int>(blockDim.x)) {{\n\
+                 q_smem[d] = __bfloat162float(q[q_head * kHeadDim + d]);\n\
+                 o_smem[d] = 0.0f;\n\
+             }}\n\
+             __syncthreads();\n\
+             float m_i = -1.0e30f;\n\
+             float l_i = 0.0f;\n\
+             for (int i = i_begin; i < i_end; ++i) {{\n\
+                 {phys_t_stmt}\n\
+                 const size_t kv_base = (static_cast<size_t>(phys_t) * kNumKvHeads + static_cast<size_t>(kv_head)) * kHeadDim;\n\
+                 const float k_sc = kv_scales ? kv_scales[static_cast<size_t>(phys_t) * kNumKvHeads + static_cast<size_t>(kv_head)] : 1.0f;\n\
+                 float qk = 0.0f;\n\
+                 for (int d = lane; d < kHeadDim; d += 32) {{\n\
+                     qk = fmaf(q_smem[d], siphon_dsl::load_kv_f32(k_cache, kv_base + static_cast<size_t>(d)) * k_sc, qk);\n\
+                 }}\n\
+                 qk = siphon_dsl::warp_reduce_sum(qk) * inv_sqrt_d;\n\
+                 {softcap_stmt}\n\
+                 const float m_new = fmaxf(m_i, qk);\n\
+                 const float alpha = __expf(m_i - m_new);\n\
+                 const float p = __expf(qk - m_new);\n\
+                 l_i = l_i * alpha + p;\n\
+                 for (int d = tid; d < kHeadDim; d += static_cast<int>(blockDim.x)) {{\n\
+                     const float vv = siphon_dsl::load_kv_f32(v_cache, kv_base + static_cast<size_t>(d)) * k_sc;\n\
+                     o_smem[d] = fmaf(p, vv, o_smem[d] * alpha);\n\
+                 }}\n\
+                 m_i = m_new;\n\
+             }}\n\
+             __syncthreads();\n\
+             for (int d = tid; d < kHeadDim; d += static_cast<int>(blockDim.x)) {{\n\
+                 const int out_idx = (split_id * kNumQHeads + q_head) * kHeadDim + d;\n\
+                 float val = (l_i > 0.0f) ? (o_smem[d] / l_i) : 0.0f;"
+        );
+        if output_gate {
+            let _ = writeln!(
+                out,
+                "        val *= siphon_dsl::sigmoidf_fast(__bfloat162float(gate[q_head * kHeadDim + d]));"
+            );
+        }
+        let epilogue_ctx = EpilogueContext {
+            acc: "val",
+            gate: "val",
+            outer_scale: "1.0f",
+            residual_expr: "0.0f",
+            bias_expr: "0.0f",
+            scatter_weight: "1.0f",
+            out_buf: "out_partial",
+            out_scale_buf: "nullptr",
+            out_idx: "out_idx",
+            default_out_enc: req.quantize_out.unwrap_or(QuantEncoding::F32),
+            indent: "        ",
+        };
+        out.push_str(&emit_cuda_epilogue(&program.epilogue, &epilogue_ctx));
+        let _ = writeln!(
+            out,
+            "    }}\n\
+             if (tid == 0) {{\n\
+                 lse_partial[split_id * kNumQHeads + q_head] = m_i + logf(fmaxf(l_i, 1.0e-30f));\n\
+             }}"
+        );
+        if pdl_enabled && matches!(sched.pdl.trigger, PdlTrigger::AfterStore) {
+            let _ = writeln!(out, "    siphon_dsl::pdl_trigger();");
+        }
+        let _ = writeln!(out, "}}");
+        [num_q_heads as u32, 1, split_kv as u32]
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Passes unpacked KernelBody::AttentionSplitReduce fields directly for CUDA codegen."
+)]
+fn emit_attention_split_reduce(
+    out: &mut String,
+    sym: &str,
+    head_dim: usize,
+    num_q_heads: usize,
+    split_kv: usize,
+    out_enc: QuantEncoding,
+    program: &KernelProgram,
+    is_sm89: bool,
+    pdl_enabled: bool,
+    req: EpilogueRequirements,
+) -> [u32; 3] {
+    let sched = &program.schedule;
+    let out_ty = out_enc.cuda_storage_type();
+    let params = [
+        ptr_param("float", "out_partial", ArgRole::Scratch, true, pdl_enabled),
+        ptr_param("float", "lse_partial", ArgRole::Scratch, true, pdl_enabled),
+        ptr_param(out_ty, "out", ArgRole::Output, false, pdl_enabled),
+        "int num_splits".to_owned(),
+        "int pdl_active".to_owned(),
+    ];
     let _ = writeln!(
         out,
-        "    extern __shared__ float q_smem[];\n\
+        "\nextern \"C\" __global__ {}{}\nvoid {sym}(\n    {}\n) {{",
+        cluster_attr(sched, is_sm89),
+        launch_bounds_attr(sched),
+        params.join(",\n    ")
+    );
+    let _ = writeln!(
+        out,
+        "    constexpr int kHeadDim = {head_dim};\n\
+         constexpr int kNumQHeads = {num_q_heads};\n\
+         constexpr int kMaxSplits = {split_kv};\n\
+         const int q_head = static_cast<int>(blockIdx.x);\n\
+         if (q_head >= kNumQHeads) return;\n\
+         const int tid = static_cast<int>(threadIdx.x);\n\
+         const int splits = (num_splits > 0 && num_splits <= kMaxSplits) ? num_splits : kMaxSplits;"
+    );
+    if pdl_enabled {
+        let _ = writeln!(out, "    if (pdl_active) {{ siphon_dsl::pdl_wait(); }}");
+    } else {
+        let _ = writeln!(out, "    (void)pdl_active;");
+    }
+    let _ = writeln!(
+        out,
+        "    float m_max = -1.0e30f;\n\
+         for (int s = 0; s < splits; ++s) {{\n\
+             m_max = fmaxf(m_max, lse_partial[s * kNumQHeads + q_head]);\n\
+         }}\n\
+         float sum_exp = 0.0f;\n\
+         for (int s = 0; s < splits; ++s) {{\n\
+             sum_exp += __expf(lse_partial[s * kNumQHeads + q_head] - m_max);\n\
+         }}\n\
+         const float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;\n\
          for (int d = tid; d < kHeadDim; d += static_cast<int>(blockDim.x)) {{\n\
-             q_smem[d] = __bfloat162float(q[q_head * kHeadDim + d]);\n\
+             float acc = 0.0f;\n\
+             for (int s = 0; s < splits; ++s) {{\n\
+                 const float w = __expf(lse_partial[s * kNumQHeads + q_head] - m_max);\n\
+                 acc = fmaf(w, out_partial[(s * kNumQHeads + q_head) * kHeadDim + d], acc);\n\
+             }}\n\
+             float val = acc * inv_sum;\n\
+             const int out_idx = q_head * kHeadDim + d;"
+    );
+    let epilogue_ctx = EpilogueContext {
+        acc: "val",
+        gate: "val",
+        outer_scale: "1.0f",
+        residual_expr: "0.0f",
+        bias_expr: "0.0f",
+        scatter_weight: "1.0f",
+        out_buf: "out",
+        out_scale_buf: "nullptr",
+        out_idx: "out_idx",
+        default_out_enc: req.quantize_out.unwrap_or(out_enc),
+        indent: "        ",
+    };
+    out.push_str(&emit_cuda_epilogue(&program.epilogue, &epilogue_ctx));
+    let _ = writeln!(out, "    }}");
+    if pdl_enabled && matches!(sched.pdl.trigger, PdlTrigger::AfterStore) {
+        let _ = writeln!(out, "    siphon_dsl::pdl_trigger();");
+    }
+    let _ = writeln!(out, "}}");
+    [num_q_heads as u32, 1, 1]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Passes unpacked KernelBody::AttentionPrefill fields directly for CUDA codegen."
+)]
+fn emit_attention_prefill(
+    out: &mut String,
+    sym: &str,
+    head_dim: usize,
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    sliding_window: Option<usize>,
+    logit_softcap: Option<f32>,
+    causal: bool,
+    program: &KernelProgram,
+    is_sm89: bool,
+    pdl_enabled: bool,
+    req: EpilogueRequirements,
+) -> [u32; 3] {
+    let sched = &program.schedule;
+    let params = [
+        ptr_param(
+            "__nv_bfloat16",
+            "q",
+            ArgRole::ActivationIn,
+            true,
+            pdl_enabled,
+        ),
+        ptr_param(
+            "__nv_bfloat16",
+            "k",
+            ArgRole::ActivationIn,
+            true,
+            pdl_enabled,
+        ),
+        ptr_param(
+            "__nv_bfloat16",
+            "v",
+            ArgRole::ActivationIn,
+            true,
+            pdl_enabled,
+        ),
+        ptr_param("float", "out", ArgRole::Output, false, pdl_enabled),
+        "int seq_q".to_owned(),
+        "int seq_kv".to_owned(),
+        "int q_offset".to_owned(),
+        "float inv_sqrt_d".to_owned(),
+        "int pdl_active".to_owned(),
+    ];
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" __global__ {}{}\nvoid {sym}(\n    {}\n) {{",
+        cluster_attr(sched, is_sm89),
+        launch_bounds_attr(sched),
+        params.join(",\n    ")
+    );
+    let _ = writeln!(
+        out,
+        "    constexpr int kHeadDim = {head_dim};\n\
+         constexpr int kNumQHeads = {num_q_heads};\n\
+         constexpr int kNumKvHeads = {num_kv_heads};\n\
+         constexpr int kGqaRatio = kNumQHeads / kNumKvHeads;\n\
+         const int q_head = static_cast<int>(blockIdx.x);\n\
+         const int q_pos = static_cast<int>(blockIdx.y);\n\
+         if (q_head >= kNumQHeads || q_pos >= seq_q) return;\n\
+         const int kv_head = q_head / kGqaRatio;\n\
+         const int tid = static_cast<int>(threadIdx.x);\n\
+         const int lane = tid & 31;"
+    );
+    if pdl_enabled {
+        let _ = writeln!(out, "    if (pdl_active) {{ siphon_dsl::pdl_wait(); }}");
+    } else {
+        let _ = writeln!(out, "    (void)pdl_active;");
+    }
+
+    let kv_max_expr = if causal {
+        "((q_offset + q_pos + 1 < seq_kv) ? (q_offset + q_pos + 1) : seq_kv)"
+    } else {
+        "seq_kv"
+    };
+    let kv_min_expr = if let Some(win) = sliding_window {
+        format!("((kv_max > {win}) ? (kv_max - {win}) : 0)")
+    } else {
+        "0".to_owned()
+    };
+    let softcap_stmt = if let Some(cap) = logit_softcap {
+        format!("qk = {cap:?}f * tanhf(qk / {cap:?}f);")
+    } else {
+        String::new()
+    };
+
+    let _ = writeln!(
+        out,
+        "    extern __shared__ float smem[];\n\
+         float* q_smem = smem;\n\
+         float* o_smem = q_smem + kHeadDim;\n\
+         const size_t q_base = (static_cast<size_t>(q_pos) * kNumQHeads + static_cast<size_t>(q_head)) * kHeadDim;\n\
+         for (int d = tid; d < kHeadDim; d += static_cast<int>(blockDim.x)) {{\n\
+             q_smem[d] = __bfloat162float(q[q_base + static_cast<size_t>(d)]);\n\
+             o_smem[d] = 0.0f;\n\
+         }}\n\
+         __syncthreads();\n\
+         const int kv_max = {kv_max_expr};\n\
+         const int kv_min = {kv_min_expr};\n\
+         float m_i = -1.0e30f;\n\
+         float l_i = 0.0f;\n\
+         for (int kv_pos = kv_min; kv_pos < kv_max; ++kv_pos) {{\n\
+             const size_t kv_base = (static_cast<size_t>(kv_pos) * kNumKvHeads + static_cast<size_t>(kv_head)) * kHeadDim;\n\
+             float qk = 0.0f;\n\
+             for (int d = lane; d < kHeadDim; d += 32) {{\n\
+                 qk = fmaf(q_smem[d], __bfloat162float(k[kv_base + static_cast<size_t>(d)]), qk);\n\
+             }}\n\
+             qk = siphon_dsl::warp_reduce_sum(qk) * inv_sqrt_d;\n\
+             {softcap_stmt}\n\
+             const float m_new = fmaxf(m_i, qk);\n\
+             const float alpha = __expf(m_i - m_new);\n\
+             const float p = __expf(qk - m_new);\n\
+             l_i = l_i * alpha + p;\n\
+             for (int d = tid; d < kHeadDim; d += static_cast<int>(blockDim.x)) {{\n\
+                 const float vv = __bfloat162float(v[kv_base + static_cast<size_t>(d)]);\n\
+                 o_smem[d] = fmaf(p, vv, o_smem[d] * alpha);\n\
+             }}\n\
+             m_i = m_new;\n\
+         }}\n\
+         __syncthreads();\n\
+         for (int d = tid; d < kHeadDim; d += static_cast<int>(blockDim.x)) {{\n\
+             const size_t out_idx = q_base + static_cast<size_t>(d);\n\
+             float val = (l_i > 0.0f) ? (o_smem[d] / l_i) : 0.0f;"
+    );
+    let epilogue_ctx = EpilogueContext {
+        acc: "val",
+        gate: "val",
+        outer_scale: "1.0f",
+        residual_expr: "0.0f",
+        bias_expr: "0.0f",
+        scatter_weight: "1.0f",
+        out_buf: "out",
+        out_scale_buf: "nullptr",
+        out_idx: "out_idx",
+        default_out_enc: req.quantize_out.unwrap_or(QuantEncoding::F32),
+        indent: "        ",
+    };
+    out.push_str(&emit_cuda_epilogue(&program.epilogue, &epilogue_ctx));
+    let _ = writeln!(out, "    }}");
+    if pdl_enabled && matches!(sched.pdl.trigger, PdlTrigger::AfterStore) {
+        let _ = writeln!(out, "    siphon_dsl::pdl_trigger();");
+    }
+    let _ = writeln!(out, "}}");
+    [num_q_heads as u32, sched.tile_m, 1]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Passes unpacked KernelBody::MlaDecode fields directly for CUDA codegen."
+)]
+fn emit_mla_decode(
+    out: &mut String,
+    sym: &str,
+    kv_lora_rank: usize,
+    qk_rope_head_dim: usize,
+    v_head_dim: usize,
+    num_q_heads: usize,
+    kv_enc: QuantEncoding,
+    split_kv: usize,
+    program: &KernelProgram,
+    is_sm89: bool,
+    pdl_enabled: bool,
+    req: EpilogueRequirements,
+) -> [u32; 3] {
+    let sched = &program.schedule;
+    let kv_ty = kv_enc.cuda_storage_type();
+    let params = [
+        ptr_param(
+            "__nv_bfloat16",
+            "q_nope",
+            ArgRole::ActivationIn,
+            true,
+            pdl_enabled,
+        ),
+        ptr_param(
+            "__nv_bfloat16",
+            "q_pe",
+            ArgRole::ActivationIn,
+            true,
+            pdl_enabled,
+        ),
+        ptr_param(kv_ty, "c_kv", ArgRole::State, true, pdl_enabled),
+        ptr_param(kv_ty, "k_pe", ArgRole::State, true, pdl_enabled),
+        ptr_param("float", "kv_scales", ArgRole::State, true, pdl_enabled),
+        ptr_param("float", "out_partial", ArgRole::Output, false, pdl_enabled),
+        ptr_param("float", "lse_partial", ArgRole::Scratch, false, pdl_enabled),
+        "int seq_len".to_owned(),
+        "float inv_sqrt_d".to_owned(),
+        "int pdl_active".to_owned(),
+    ];
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" __global__ {}{}\nvoid {sym}(\n    {}\n) {{",
+        cluster_attr(sched, is_sm89),
+        launch_bounds_attr(sched),
+        params.join(",\n    ")
+    );
+    let _ = writeln!(
+        out,
+        "    constexpr int kKvLoraRank = {kv_lora_rank};\n\
+         constexpr int kQkRopeDim = {qk_rope_head_dim};\n\
+         constexpr int kVHeadDim = {v_head_dim};\n\
+         constexpr int kNumQHeads = {num_q_heads};\n\
+         constexpr int kSplitKv = {split_kv};\n\
+         (void)kVHeadDim; (void)kSplitKv;\n\
+         const int q_head = static_cast<int>(blockIdx.x);\n\
+         const int split_id = static_cast<int>(blockIdx.z);\n\
+         if (q_head >= kNumQHeads) return;\n\
+         const int tid = static_cast<int>(threadIdx.x);\n\
+         const int lane = tid & 31;"
+    );
+    if pdl_enabled {
+        let _ = writeln!(out, "    if (pdl_active) {{ siphon_dsl::pdl_wait(); }}");
+    } else {
+        let _ = writeln!(out, "    (void)pdl_active;");
+    }
+    let _ = writeln!(
+        out,
+        "    extern __shared__ float smem[];\n\
+         float* q_nope_smem = smem;\n\
+         float* q_pe_smem = q_nope_smem + kKvLoraRank;\n\
+         float* o_smem = q_pe_smem + kQkRopeDim;\n\
+         for (int r = tid; r < kKvLoraRank; r += static_cast<int>(blockDim.x)) {{\n\
+             q_nope_smem[r] = __bfloat162float(q_nope[q_head * kKvLoraRank + r]);\n\
+             o_smem[r] = 0.0f;\n\
+         }}\n\
+         for (int d = tid; d < kQkRopeDim; d += static_cast<int>(blockDim.x)) {{\n\
+             q_pe_smem[d] = __bfloat162float(q_pe[q_head * kQkRopeDim + d]);\n\
          }}\n\
          __syncthreads();\n\
          const int tok_begin = (seq_len * split_id) / static_cast<int>(gridDim.z);\n\
          const int tok_end = (seq_len * (split_id + 1)) / static_cast<int>(gridDim.z);\n\
          float m_i = -1.0e30f;\n\
          float l_i = 0.0f;\n\
-         float acc_o = 0.0f;\n\
-         const int my_d = tid;\n\
          for (int t = tok_begin; t < tok_end; ++t) {{\n\
-             const size_t kv_base = (static_cast<size_t>(t) * kNumKvHeads + static_cast<size_t>(kv_head)) * kHeadDim;\n\
-             const float k_sc = kv_scales ? kv_scales[t * kNumKvHeads + kv_head] : 1.0f;\n\
+             const size_t c_base = static_cast<size_t>(t) * kKvLoraRank;\n\
+             const size_t pe_base = static_cast<size_t>(t) * kQkRopeDim;\n\
+             const float sc = kv_scales ? kv_scales[t] : 1.0f;\n\
              float qk = 0.0f;\n\
-             for (int d = lane; d < kHeadDim; d += 32) {{\n\
-                 qk = fmaf(q_smem[d], siphon_dsl::load_act_f32(k_cache, static_cast<int>(kv_base) + d) * k_sc, qk);\n\
+             for (int r = lane; r < kKvLoraRank; r += 32) {{\n\
+                 qk = fmaf(q_nope_smem[r], siphon_dsl::load_kv_f32(c_kv, c_base + static_cast<size_t>(r)) * sc, qk);\n\
+             }}\n\
+             for (int d = lane; d < kQkRopeDim; d += 32) {{\n\
+                 qk = fmaf(q_pe_smem[d], siphon_dsl::load_kv_f32(k_pe, pe_base + static_cast<size_t>(d)) * sc, qk);\n\
              }}\n\
              qk = siphon_dsl::warp_reduce_sum(qk) * inv_sqrt_d;\n\
              const float m_new = fmaxf(m_i, qk);\n\
              const float alpha = __expf(m_i - m_new);\n\
              const float p = __expf(qk - m_new);\n\
              l_i = l_i * alpha + p;\n\
-             if (my_d < kHeadDim) {{\n\
-                 const float vv = siphon_dsl::load_act_f32(v_cache, static_cast<int>(kv_base) + my_d) * k_sc;\n\
-                 acc_o = acc_o * alpha + p * vv;\n\
+             for (int r = tid; r < kKvLoraRank; r += static_cast<int>(blockDim.x)) {{\n\
+                 const float cv = siphon_dsl::load_kv_f32(c_kv, c_base + static_cast<size_t>(r)) * sc;\n\
+                 o_smem[r] = fmaf(p, cv, o_smem[r] * alpha);\n\
              }}\n\
              m_i = m_new;\n\
          }}\n\
-         if (my_d < kHeadDim) {{\n\
-             const int out_idx = (split_id * kNumQHeads + q_head) * kHeadDim + my_d;\n\
-             float val = (l_i > 0.0f) ? (acc_o / l_i) : 0.0f;"
+         __syncthreads();\n\
+         for (int r = tid; r < kKvLoraRank; r += static_cast<int>(blockDim.x)) {{\n\
+             const int out_idx = (split_id * kNumQHeads + q_head) * kKvLoraRank + r;\n\
+             float val = (l_i > 0.0f) ? (o_smem[r] / l_i) : 0.0f;"
     );
     let epilogue_ctx = EpilogueContext {
         acc: "val",
@@ -2742,16 +3487,19 @@ fn emit_attention_decode(
         "    }}\n\
          if (tid == 0) {{\n\
              lse_partial[split_id * kNumQHeads + q_head] = m_i + logf(fmaxf(l_i, 1.0e-30f));\n\
-         }}\n\
          }}"
     );
-
+    if pdl_enabled && matches!(sched.pdl.trigger, PdlTrigger::AfterStore) {
+        let _ = writeln!(out, "    siphon_dsl::pdl_trigger();");
+    }
+    let _ = writeln!(out, "}}");
     [num_q_heads as u32, 1, split_kv as u32]
 }
 
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
+    clippy::fn_params_excessive_bools,
     reason = "Passes unpacked KernelBody::RecurrentGdnStep fields directly for CUDA codegen."
 )]
 fn emit_recurrent_gdn(
@@ -2760,6 +3508,9 @@ fn emit_recurrent_gdn(
     head_dim: usize,
     num_heads: usize,
     state_enc: QuantEncoding,
+    num_k_heads: usize,
+    l2_norm_qk: bool,
+    gated_rmsnorm: bool,
     program: &KernelProgram,
     is_sm89: bool,
     pdl_enabled: bool,
@@ -2767,8 +3518,14 @@ fn emit_recurrent_gdn(
 ) -> [u32; 3] {
     let sched = &program.schedule;
     let st_ty = state_enc.cuda_storage_type();
+    let eff_k_heads = if num_k_heads == 0 {
+        num_heads
+    } else {
+        num_k_heads
+    };
+    let head_ratio = (num_heads / eff_k_heads).max(1);
 
-    let params = [
+    let mut params = vec![
         ptr_param(
             "__nv_bfloat16",
             "q",
@@ -2806,8 +3563,24 @@ fn emit_recurrent_gdn(
         ),
         ptr_param(st_ty, "state", ArgRole::State, false, pdl_enabled),
         ptr_param("float", "out", ArgRole::Output, false, pdl_enabled),
-        "int pdl_active".to_owned(),
     ];
+    if gated_rmsnorm {
+        params.push(ptr_param(
+            "__nv_bfloat16",
+            "z_gate",
+            ArgRole::ActivationIn,
+            true,
+            pdl_enabled,
+        ));
+        params.push(ptr_param(
+            "__nv_bfloat16",
+            "norm_weight",
+            ArgRole::ReadOnlyWeight,
+            true,
+            pdl_enabled,
+        ));
+    }
+    params.push("int pdl_active".to_owned());
 
     let _ = writeln!(
         out,
@@ -2820,8 +3593,10 @@ fn emit_recurrent_gdn(
         out,
         "    constexpr int kHeadDim = {head_dim};\n\
          constexpr int kNumHeads = {num_heads};\n\
+         constexpr int kHeadRatio = {head_ratio};\n\
          const int h = static_cast<int>(blockIdx.x);\n\
          if (h >= kNumHeads) return;\n\
+         const int k_head = h / kHeadRatio;\n\
          const int tid = static_cast<int>(threadIdx.x);"
     );
     if pdl_enabled {
@@ -2840,30 +3615,76 @@ fn emit_recurrent_gdn(
         out,
         "    extern __shared__ float smem_kv[];\n\
          float* k_smem = smem_kv;\n\
-         float* q_smem = smem_kv + kHeadDim;\n\
+         float* q_smem = k_smem + kHeadDim;\n\
+         float* o_smem = q_smem + kHeadDim;\n\
+         float* red_smem = o_smem + {};\n\
+         (void)o_smem; (void)red_smem;\n\
          for (int d = tid; d < kHeadDim; d += static_cast<int>(blockDim.x)) {{\n\
-             k_smem[d] = __bfloat162float(k[h * kHeadDim + d]);\n\
-             q_smem[d] = __bfloat162float(q[h * kHeadDim + d]);\n\
+             k_smem[d] = __bfloat162float(k[k_head * kHeadDim + d]);\n\
+             q_smem[d] = __bfloat162float(q[k_head * kHeadDim + d]);\n\
          }}\n\
-         __syncthreads();\n\
-         const float alpha = alpha_gate[h];\n\
+         __syncthreads();",
+        if gated_rmsnorm { head_dim } else { 0 }
+    );
+    if l2_norm_qk {
+        let _ = writeln!(
+            out,
+            "    float k_sq = 0.0f, q_sq = 0.0f;\n\
+             for (int d = tid; d < kHeadDim; d += static_cast<int>(blockDim.x)) {{\n\
+                 k_sq = fmaf(k_smem[d], k_smem[d], k_sq);\n\
+                 q_sq = fmaf(q_smem[d], q_smem[d], q_sq);\n\
+             }}\n\
+             const float inv_k = rsqrtf(siphon_dsl::block_reduce_sum(k_sq, red_smem) + 1.0e-6f);\n\
+             const float inv_q = rsqrtf(siphon_dsl::block_reduce_sum(q_sq, red_smem) + 1.0e-6f);\n\
+             for (int d = tid; d < kHeadDim; d += static_cast<int>(blockDim.x)) {{\n\
+                 k_smem[d] *= inv_k;\n\
+                 q_smem[d] *= inv_q;\n\
+             }}\n\
+             __syncthreads();"
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "    const float alpha = alpha_gate[h];\n\
          const float beta = beta_gate[h];\n\
          for (int row = tid; row < kHeadDim; row += static_cast<int>(blockDim.x)) {{\n\
-             const int s_base = (h * kHeadDim + row) * kHeadDim;\n\
+             const size_t s_base = (static_cast<size_t>(h) * kHeadDim + static_cast<size_t>(row)) * kHeadDim;\n\
              float pred = 0.0f;\n\
+             #pragma unroll 4\n\
              for (int col = 0; col < kHeadDim; ++col) {{\n\
-                 pred = fmaf(siphon_dsl::load_act_f32(state, s_base + col), k_smem[col], pred);\n\
+                 pred = fmaf(alpha * siphon_dsl::load_kv_f32(state, s_base + static_cast<size_t>(col)), k_smem[col], pred);\n\
              }}\n\
              const float delta = beta * (__bfloat162float(v[h * kHeadDim + row]) - pred);\n\
              float val = 0.0f;\n\
+             #pragma unroll 4\n\
              for (int col = 0; col < kHeadDim; ++col) {{\n\
-                 const float s_old = siphon_dsl::load_act_f32(state, s_base + col);\n\
+                 const float s_old = siphon_dsl::load_kv_f32(state, s_base + static_cast<size_t>(col));\n\
                  const float s_new = fmaf(delta, k_smem[col], alpha * s_old);\n\
-                 state[s_base + col] = {state_store};\n\
+                 state[s_base + static_cast<size_t>(col)] = {state_store};\n\
                  val = fmaf(s_new, q_smem[col], val);\n\
-             }}\n\
-             const int out_idx = h * kHeadDim + row;"
+             }}"
     );
+
+    if gated_rmsnorm {
+        let _ = writeln!(
+            out,
+            "        o_smem[row] = val;\n\
+             }}\n\
+             __syncthreads();\n\
+             float o_sq = 0.0f;\n\
+             for (int d = tid; d < kHeadDim; d += static_cast<int>(blockDim.x)) {{\n\
+                 o_sq = fmaf(o_smem[d], o_smem[d], o_sq);\n\
+             }}\n\
+             const float inv_rms = rsqrtf(siphon_dsl::block_reduce_sum(o_sq, red_smem) / static_cast<float>(kHeadDim) + 1.0e-6f);\n\
+             for (int row = tid; row < kHeadDim; row += static_cast<int>(blockDim.x)) {{\n\
+                 const float z_val = __bfloat162float(z_gate[h * kHeadDim + row]);\n\
+                 float val = o_smem[row] * inv_rms * __bfloat162float(norm_weight[row]) * siphon_dsl::siluf(z_val);\n\
+                 const int out_idx = h * kHeadDim + row;"
+        );
+    } else {
+        let _ = writeln!(out, "        const int out_idx = h * kHeadDim + row;");
+    }
 
     let epilogue_ctx = EpilogueContext {
         acc: "val",
@@ -2879,9 +3700,466 @@ fn emit_recurrent_gdn(
         indent: "        ",
     };
     out.push_str(&emit_cuda_epilogue(&program.epilogue, &epilogue_ctx));
-    let _ = writeln!(out, "    }}\n}}");
+    let _ = writeln!(out, "    }}");
+    if pdl_enabled && matches!(sched.pdl.trigger, PdlTrigger::AfterStore) {
+        let _ = writeln!(out, "    siphon_dsl::pdl_trigger();");
+    }
+    let _ = writeln!(out, "}}");
 
     [num_heads as u32, 1, 1]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Passes unpacked KernelBody::CausalConv1dStep fields directly for CUDA codegen."
+)]
+fn emit_causal_conv1d(
+    out: &mut String,
+    sym: &str,
+    channels: usize,
+    kernel_size: usize,
+    silu: bool,
+    act_enc: QuantEncoding,
+    program: &KernelProgram,
+    is_sm89: bool,
+    pdl_enabled: bool,
+    req: EpilogueRequirements,
+) -> [u32; 3] {
+    let sched = &program.schedule;
+    let act_ty = act_enc.cuda_storage_type();
+    let grid_x = (channels as u32).div_ceil(sched.block_threads);
+    let params = [
+        ptr_param(act_ty, "x", ArgRole::ActivationIn, true, pdl_enabled),
+        ptr_param(
+            "float",
+            "weight",
+            ArgRole::ReadOnlyWeight,
+            true,
+            pdl_enabled,
+        ),
+        ptr_param("float", "bias", ArgRole::ReadOnlyWeight, true, pdl_enabled),
+        ptr_param("float", "conv_state", ArgRole::State, false, pdl_enabled),
+        ptr_param(act_ty, "out", ArgRole::Output, false, pdl_enabled),
+        "int pdl_active".to_owned(),
+    ];
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" __global__ {}{}\nvoid {sym}(\n    {}\n) {{",
+        cluster_attr(sched, is_sm89),
+        launch_bounds_attr(sched),
+        params.join(",\n    ")
+    );
+    let _ = writeln!(
+        out,
+        "    constexpr int kChannels = {channels};\n\
+         constexpr int kKernelSize = {kernel_size};\n\
+         const int c = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);\n\
+         if (c >= kChannels) return;"
+    );
+    if pdl_enabled {
+        let _ = writeln!(out, "    if (pdl_active) {{ siphon_dsl::pdl_wait(); }}");
+    } else {
+        let _ = writeln!(out, "    (void)pdl_active;");
+    }
+    let _ = writeln!(
+        out,
+        "    float acc = bias ? bias[c] : 0.0f;\n\
+         const int w_base = c * kKernelSize;"
+    );
+    if kernel_size > 1 {
+        let state_len = kernel_size - 1;
+        let _ = writeln!(
+            out,
+            "    const int st_base = c * {state_len};\n\
+             #pragma unroll\n\
+             for (int k = 0; k < {state_len}; ++k) {{\n\
+                 const float s_k = conv_state[st_base + k];\n\
+                 acc = fmaf(s_k, weight[w_base + k], acc);\n\
+                 if (k + 1 < {state_len}) {{\n\
+                     conv_state[st_base + k] = conv_state[st_base + k + 1];\n\
+                 }}\n\
+             }}\n\
+             const float x_cur = siphon_dsl::load_kv_f32(x, static_cast<size_t>(c));\n\
+             acc = fmaf(x_cur, weight[w_base + {state_len}], acc);\n\
+             conv_state[st_base + {}] = x_cur;",
+            state_len - 1
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "    (void)conv_state;\n\
+             const float x_cur = siphon_dsl::load_kv_f32(x, static_cast<size_t>(c));\n\
+             acc = fmaf(x_cur, weight[w_base], acc);"
+        );
+    }
+    if silu {
+        let _ = writeln!(out, "    acc = siphon_dsl::siluf(acc);");
+    }
+    let epilogue_ctx = EpilogueContext {
+        acc: "acc",
+        gate: "acc",
+        outer_scale: "1.0f",
+        residual_expr: "0.0f",
+        bias_expr: "0.0f",
+        scatter_weight: "1.0f",
+        out_buf: "out",
+        out_scale_buf: "nullptr",
+        out_idx: "c",
+        default_out_enc: req.quantize_out.unwrap_or(act_enc),
+        indent: "    ",
+    };
+    out.push_str(&emit_cuda_epilogue(&program.epilogue, &epilogue_ctx));
+    if pdl_enabled && matches!(sched.pdl.trigger, PdlTrigger::AfterStore) {
+        let _ = writeln!(out, "    siphon_dsl::pdl_trigger();");
+    }
+    let _ = writeln!(out, "}}");
+    [grid_x, 1, 1]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Passes unpacked KernelBody::RecurrentSsmStep fields directly for CUDA codegen."
+)]
+fn emit_recurrent_ssm(
+    out: &mut String,
+    sym: &str,
+    num_heads: usize,
+    head_dim: usize,
+    d_state: usize,
+    state_enc: QuantEncoding,
+    program: &KernelProgram,
+    is_sm89: bool,
+    pdl_enabled: bool,
+    req: EpilogueRequirements,
+) -> [u32; 3] {
+    let sched = &program.schedule;
+    let st_ty = state_enc.cuda_storage_type();
+    let state_store = match state_enc {
+        QuantEncoding::Bf16 => "__float2bfloat16_rn(h_new)",
+        QuantEncoding::F16 => "__float2half_rn(h_new)",
+        _ => "h_new",
+    };
+    let params = [
+        ptr_param(
+            "__nv_bfloat16",
+            "x",
+            ArgRole::ActivationIn,
+            true,
+            pdl_enabled,
+        ),
+        ptr_param("float", "dt_in", ArgRole::ActivationIn, true, pdl_enabled),
+        ptr_param(
+            "float",
+            "dt_bias",
+            ArgRole::ReadOnlyWeight,
+            true,
+            pdl_enabled,
+        ),
+        ptr_param(
+            "float",
+            "a_param",
+            ArgRole::ReadOnlyWeight,
+            true,
+            pdl_enabled,
+        ),
+        ptr_param("float", "b_in", ArgRole::ActivationIn, true, pdl_enabled),
+        ptr_param("float", "c_in", ArgRole::ActivationIn, true, pdl_enabled),
+        ptr_param(
+            "float",
+            "d_skip",
+            ArgRole::ReadOnlyWeight,
+            true,
+            pdl_enabled,
+        ),
+        ptr_param(st_ty, "state", ArgRole::State, false, pdl_enabled),
+        ptr_param("float", "out", ArgRole::Output, false, pdl_enabled),
+        "int pdl_active".to_owned(),
+    ];
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" __global__ {}{}\nvoid {sym}(\n    {}\n) {{",
+        cluster_attr(sched, is_sm89),
+        launch_bounds_attr(sched),
+        params.join(",\n    ")
+    );
+    let _ = writeln!(
+        out,
+        "    constexpr int kNumHeads = {num_heads};\n\
+         constexpr int kHeadDim = {head_dim};\n\
+         constexpr int kDState = {d_state};\n\
+         const int h = static_cast<int>(blockIdx.x);\n\
+         if (h >= kNumHeads) return;\n\
+         const int tid = static_cast<int>(threadIdx.x);"
+    );
+    if pdl_enabled {
+        let _ = writeln!(out, "    if (pdl_active) {{ siphon_dsl::pdl_wait(); }}");
+    } else {
+        let _ = writeln!(out, "    (void)pdl_active;");
+    }
+    let _ = writeln!(
+        out,
+        "    extern __shared__ float smem_bc[];\n\
+         float* b_smem = smem_bc;\n\
+         float* c_smem = b_smem + kDState;\n\
+         for (int s = tid; s < kDState; s += static_cast<int>(blockDim.x)) {{\n\
+             b_smem[s] = b_in[h * kDState + s];\n\
+             c_smem[s] = c_in[h * kDState + s];\n\
+         }}\n\
+         __syncthreads();\n\
+         const float dt = siphon_dsl::softplusf(dt_in[h] + dt_bias[h]);\n\
+         const float decay = __expf(a_param[h] * dt);\n\
+         const float d_val = d_skip[h];\n\
+         for (int p = tid; p < kHeadDim; p += static_cast<int>(blockDim.x)) {{\n\
+             const float x_val = __bfloat162float(x[h * kHeadDim + p]);\n\
+             const float dt_x = dt * x_val;\n\
+             const size_t s_base = (static_cast<size_t>(h) * kHeadDim + static_cast<size_t>(p)) * kDState;\n\
+             float y = d_val * x_val;\n\
+             #pragma unroll 4\n\
+             for (int s = 0; s < kDState; ++s) {{\n\
+                 const float h_old = siphon_dsl::load_kv_f32(state, s_base + static_cast<size_t>(s));\n\
+                 const float h_new = fmaf(dt_x, b_smem[s], decay * h_old);\n\
+                 state[s_base + static_cast<size_t>(s)] = {state_store};\n\
+                 y = fmaf(c_smem[s], h_new, y);\n\
+             }}\n\
+             const int out_idx = h * kHeadDim + p;"
+    );
+    let epilogue_ctx = EpilogueContext {
+        acc: "y",
+        gate: "y",
+        outer_scale: "1.0f",
+        residual_expr: "0.0f",
+        bias_expr: "0.0f",
+        scatter_weight: "1.0f",
+        out_buf: "out",
+        out_scale_buf: "nullptr",
+        out_idx: "out_idx",
+        default_out_enc: req.quantize_out.unwrap_or(QuantEncoding::F32),
+        indent: "        ",
+    };
+    out.push_str(&emit_cuda_epilogue(&program.epilogue, &epilogue_ctx));
+    let _ = writeln!(out, "    }}");
+    if pdl_enabled && matches!(sched.pdl.trigger, PdlTrigger::AfterStore) {
+        let _ = writeln!(out, "    siphon_dsl::pdl_trigger();");
+    }
+    let _ = writeln!(out, "}}");
+    [num_heads as u32, 1, 1]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::fn_params_excessive_bools,
+    reason = "Passes unpacked KernelBody::RopeQkNormKvWrite fields directly for CUDA codegen."
+)]
+fn emit_rope_qknorm_kv_write(
+    out: &mut String,
+    sym: &str,
+    head_dim: usize,
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    rot_dim: usize,
+    rope_theta: f32,
+    one_plus_weight: bool,
+    qk_norm: bool,
+    kv_enc: QuantEncoding,
+    program: &KernelProgram,
+    is_sm89: bool,
+    pdl_enabled: bool,
+    _req: EpilogueRequirements,
+) -> [u32; 3] {
+    let sched = &program.schedule;
+    let kv_ty = kv_enc.cuda_storage_type();
+    let is_fp8 = matches!(kv_enc, QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8);
+    let mut params = vec![
+        ptr_param("__nv_bfloat16", "q", ArgRole::Output, false, pdl_enabled),
+        ptr_param(
+            "__nv_bfloat16",
+            "k",
+            ArgRole::ActivationIn,
+            true,
+            pdl_enabled,
+        ),
+        ptr_param(
+            "__nv_bfloat16",
+            "v",
+            ArgRole::ActivationIn,
+            true,
+            pdl_enabled,
+        ),
+    ];
+    if qk_norm {
+        params.push(ptr_param(
+            "__nv_bfloat16",
+            "q_norm_w",
+            ArgRole::ReadOnlyWeight,
+            true,
+            pdl_enabled,
+        ));
+        params.push(ptr_param(
+            "__nv_bfloat16",
+            "k_norm_w",
+            ArgRole::ReadOnlyWeight,
+            true,
+            pdl_enabled,
+        ));
+    }
+    params.push(ptr_param(
+        kv_ty,
+        "k_cache",
+        ArgRole::State,
+        false,
+        pdl_enabled,
+    ));
+    params.push(ptr_param(
+        kv_ty,
+        "v_cache",
+        ArgRole::State,
+        false,
+        pdl_enabled,
+    ));
+    params.push(ptr_param(
+        "float",
+        "kv_scales",
+        ArgRole::State,
+        false,
+        pdl_enabled,
+    ));
+    params.push("int pos".to_owned());
+    params.push("float eps".to_owned());
+    params.push("int pdl_active".to_owned());
+
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" __global__ {}{}\nvoid {sym}(\n    {}\n) {{",
+        cluster_attr(sched, is_sm89),
+        launch_bounds_attr(sched),
+        params.join(",\n    ")
+    );
+    let _ = writeln!(
+        out,
+        "    constexpr int kHeadDim = {head_dim};\n\
+         constexpr int kNumQHeads = {num_q_heads};\n\
+         constexpr int kNumKvHeads = {num_kv_heads};\n\
+         constexpr int kRotDim = {rot_dim};\n\
+         constexpr int kHalfRot = kRotDim / 2;\n\
+         constexpr float kRopeTheta = {rope_theta:?}f;\n\
+         const int head_idx = static_cast<int>(blockIdx.x);\n\
+         if (head_idx >= kNumQHeads + kNumKvHeads) return;\n\
+         const int tid = static_cast<int>(threadIdx.x);\n\
+         (void)kHalfRot; (void)kRopeTheta; (void)eps;"
+    );
+    if pdl_enabled {
+        let _ = writeln!(out, "    if (pdl_active) {{ siphon_dsl::pdl_wait(); }}");
+    } else {
+        let _ = writeln!(out, "    (void)pdl_active;");
+    }
+
+    let weight_expr = if one_plus_weight {
+        "(1.0f + __bfloat162float(norm_w[d]))"
+    } else {
+        "__bfloat162float(norm_w[d])"
+    };
+
+    let _ = writeln!(
+        out,
+        "    extern __shared__ float smem[];\n\
+         float* vec_smem = smem;\n\
+         float* v_smem = vec_smem + kHeadDim;\n\
+         float* red_smem = v_smem + kHeadDim;\n\
+         (void)v_smem; (void)red_smem;\n\
+         const bool is_q = head_idx < kNumQHeads;\n\
+         const int local_h = is_q ? head_idx : (head_idx - kNumQHeads);\n\
+         for (int d = tid; d < kHeadDim; d += static_cast<int>(blockDim.x)) {{\n\
+             vec_smem[d] = __bfloat162float(is_q ? q[local_h * kHeadDim + d] : k[local_h * kHeadDim + d]);\n\
+         }}\n\
+         __syncthreads();"
+    );
+
+    if qk_norm {
+        let _ = writeln!(
+            out,
+            "    const __nv_bfloat16* norm_w = is_q ? q_norm_w : k_norm_w;\n\
+             float sq = 0.0f;\n\
+             for (int d = tid; d < kHeadDim; d += static_cast<int>(blockDim.x)) {{\n\
+                 sq = fmaf(vec_smem[d], vec_smem[d], sq);\n\
+             }}\n\
+             const float inv_rms = rsqrtf(siphon_dsl::block_reduce_sum(sq, red_smem) / static_cast<float>(kHeadDim) + eps);\n\
+             for (int d = tid; d < kHeadDim; d += static_cast<int>(blockDim.x)) {{\n\
+                 vec_smem[d] *= inv_rms * {weight_expr};\n\
+             }}\n\
+             __syncthreads();"
+        );
+    }
+
+    if rot_dim > 0 {
+        let _ = writeln!(
+            out,
+            "    for (int i = tid; i < kHalfRot; i += static_cast<int>(blockDim.x)) {{\n\
+                 const float freq = powf(kRopeTheta, -2.0f * static_cast<float>(i) / static_cast<float>(kRotDim));\n\
+                 const float angle = static_cast<float>(pos) * freq;\n\
+                 float s, c;\n\
+                 sincosf(angle, &s, &c);\n\
+                 const float x0 = vec_smem[i];\n\
+                 const float x1 = vec_smem[i + kHalfRot];\n\
+                 vec_smem[i] = fmaf(x0, c, -x1 * s);\n\
+                 vec_smem[i + kHalfRot] = fmaf(x0, s, x1 * c);\n\
+             }}\n\
+             __syncthreads();"
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "    if (is_q) {{\n\
+             for (int d = tid; d < kHeadDim; d += static_cast<int>(blockDim.x)) {{\n\
+                 q[local_h * kHeadDim + d] = __float2bfloat16_rn(vec_smem[d]);\n\
+             }}\n\
+         }} else {{\n\
+             const size_t kv_base = (static_cast<size_t>(pos) * kNumKvHeads + static_cast<size_t>(local_h)) * kHeadDim;\n\
+             for (int d = tid; d < kHeadDim; d += static_cast<int>(blockDim.x)) {{\n\
+                 v_smem[d] = __bfloat162float(v[local_h * kHeadDim + d]);\n\
+             }}\n\
+             __syncthreads();"
+    );
+
+    if is_fp8 {
+        let _ = writeln!(
+            out,
+            "        float local_max = 0.0f;\n\
+             for (int d = tid; d < kHeadDim; d += static_cast<int>(blockDim.x)) {{\n\
+                 local_max = fmaxf(local_max, fmaxf(fabsf(vec_smem[d]), fabsf(v_smem[d])));\n\
+             }}\n\
+             const float amax = siphon_dsl::block_reduce_max(local_max, red_smem);\n\
+             const float sc = fmaxf(amax / 448.0f, 1.0e-6f);\n\
+             const float inv_sc = 1.0f / sc;\n\
+             if (tid == 0 && kv_scales) {{\n\
+                 kv_scales[static_cast<size_t>(pos) * kNumKvHeads + static_cast<size_t>(local_h)] = sc;\n\
+             }}\n\
+             for (int d = tid; d < kHeadDim; d += static_cast<int>(blockDim.x)) {{\n\
+                 siphon_dsl::store_elem(k_cache, kv_base + static_cast<size_t>(d), vec_smem[d] * inv_sc);\n\
+                 siphon_dsl::store_elem(v_cache, kv_base + static_cast<size_t>(d), v_smem[d] * inv_sc);\n\
+             }}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "        if (tid == 0 && kv_scales) {{\n\
+                 kv_scales[static_cast<size_t>(pos) * kNumKvHeads + static_cast<size_t>(local_h)] = 1.0f;\n\
+             }}\n\
+             for (int d = tid; d < kHeadDim; d += static_cast<int>(blockDim.x)) {{\n\
+                 siphon_dsl::store_elem(k_cache, kv_base + static_cast<size_t>(d), vec_smem[d]);\n\
+                 siphon_dsl::store_elem(v_cache, kv_base + static_cast<size_t>(d), v_smem[d]);\n\
+             }}"
+        );
+    }
+
+    let _ = writeln!(out, "    }}");
+    if pdl_enabled && matches!(sched.pdl.trigger, PdlTrigger::AfterStore) {
+        let _ = writeln!(out, "    siphon_dsl::pdl_trigger();");
+    }
+    let _ = writeln!(out, "}}");
+    [(num_q_heads + num_kv_heads) as u32, 1, 1]
 }
 
 #[expect(

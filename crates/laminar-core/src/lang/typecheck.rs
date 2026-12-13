@@ -71,6 +71,7 @@ pub fn typecheck_kernel(program: &KernelProgram) -> anyhow::Result<()> {
     }
 
     let KernelBody::Custom(custom) = &program.body else {
+        program.validate_structural()?;
         return Ok(());
     };
 

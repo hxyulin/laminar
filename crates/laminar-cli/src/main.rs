@@ -405,7 +405,7 @@ fn solve_command() -> Command {
         .arg(
             Arg::new("model")
                 .value_name("CONFIG_JSON_OR_PRESET")
-                .help("Path to config.json / model directory, or built-in preset (qwen4-35b-a3b, llama3-8b, qwen3-30b-a3b, qwen3-4b, inkling2-mini)")
+                .help("Path to config.json / model directory, or built-in preset (qwen4-35b-a3b, qwen27b, deepseek-v3, gemma3-27b, llama3-8b, qwen3-30b-a3b, qwen3-4b, inkling2-mini)")
                 .required(true),
         )
         .arg(

@@ -41,6 +41,9 @@ pub const DEFAULT_SAFETY_MARGIN_GIB: f64 = 0.75;
 /// Built-in model preset names supported by [`model_config_preset`] and `laminar solve`.
 pub const MODEL_PRESET_NAMES: &[&str] = &[
     "qwen4-35b-a3b",
+    "qwen27b",
+    "deepseek-v3",
+    "gemma3-27b",
     "llama3-8b",
     "qwen3-30b-a3b",
     "qwen3-4b",
@@ -193,15 +196,27 @@ impl ModelMemoryProfile {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Derives full hybrid dense/MoE memory profile from Qwen4Config in one cohesive pass."
+    )]
     fn from_qwen4_config(q: &Qwen4Config) -> Self {
         let h = q.hidden_size as u64;
         let full_layers = q.num_full_attention_layers();
         let linear_layers = q.num_linear_attention_layers();
         let total_layers = q.num_hidden_layers;
 
+        let is_moe = q.num_experts > 0 && q.moe_intermediate_size > 0;
+        let num_moe_layers = if is_moe { total_layers } else { 0 };
+
         // Routed experts: 3 matrices (gate, up, down) * E * H * I per layer.
-        let routed_per_layer = 3 * (q.num_experts as u64) * h * (q.moe_intermediate_size as u64);
-        let shared_per_layer = 3 * h * (q.shared_expert_intermediate_size as u64);
+        let routed_per_layer = if is_moe {
+            3 * (q.num_experts as u64) * h * (q.moe_intermediate_size as u64)
+        } else {
+            0
+        };
+        let ffn_dense_per_layer = 3 * h * (q.shared_expert_intermediate_size as u64);
+        let shared_per_layer = if is_moe { ffn_dense_per_layer } else { 0 };
 
         // Linear-attention (Gated DeltaNet) dense weights per layer:
         // qkv_proj (H -> 2*key_dim + val_dim), z_proj (H -> val_dim), out_proj (val_dim -> H),
@@ -214,24 +229,30 @@ impl ModelMemoryProfile {
             + 2 * h * (q.linear_num_value_heads as u64)
             + lin_conv_dim * (q.linear_conv_kernel_dim as u64);
 
-        // Full-attention (QSA) dense weights per layer:
-        // q_proj (gated 2x if output_gate_type is set), k_proj, v_proj, o_proj, indexer proj.
+        // Full-attention (Gated GQA / QSA) dense weights per layer:
+        // q_proj (gated 2x if output_gate_type is set), k_proj, v_proj, o_proj, optional indexer proj.
         let q_dim = (q.num_attention_heads * q.head_dim) as u64;
         let kv_dim = (q.num_key_value_heads * q.head_dim) as u64;
         let q_mult = if q.output_gate_type.is_some() { 2 } else { 1 };
         let idx_dim = (q.indexer_n_heads * q.indexer_head_dim) as u64;
-        let full_attn_per_layer = h * (q_dim * q_mult)
-            + 2 * h * kv_dim
-            + q_dim * h
-            + h * (idx_dim + q.indexer_head_dim as u64);
+        let idx_proj = if q.indexer_n_heads > 0 {
+            h * (idx_dim + q.indexer_head_dim as u64)
+        } else {
+            0
+        };
+        let full_attn_per_layer = h * (q_dim * q_mult) + 2 * h * kv_dim + q_dim * h + idx_proj;
 
-        // Router + Hyper-Connections mixers + shared expert per layer.
-        let gate_router_per_layer = h * (q.num_experts as u64);
+        // Router + Hyper-Connections mixers + shared/dense FFN per layer.
+        let gate_router_per_layer = if is_moe {
+            h * (q.num_experts as u64)
+        } else {
+            0
+        };
         let hc_per_layer = 2 * ((q.hc_count as u64) * h * (q.hc_lowrank as u64));
 
         let dense_params = (linear_layers as u64) * lin_attn_per_layer
             + (full_layers as u64) * full_attn_per_layer
-            + (total_layers as u64) * (shared_per_layer + gate_router_per_layer + hc_per_layer);
+            + (total_layers as u64) * (ffn_dense_per_layer + gate_router_per_layer + hc_per_layer);
 
         let vocab_h = (q.vocab_size as u64) * h;
         let has_ple = !q.ple_layer_ids.is_empty();
@@ -250,8 +271,14 @@ impl ModelMemoryProfile {
             * (q.linear_num_value_heads * q.linear_key_head_dim * q.linear_value_head_dim
                 + q.linear_conv_dim() * q.linear_conv_kernel_dim.saturating_sub(1));
 
-        let indexer_elems_per_pos = full_layers
-            * (q.indexer_kv_heads * q.indexer_head_dim).div_ceil(q.indexer_compress_ratio.max(1));
+        let has_indexer = full_layers > 0 && q.indexer_n_heads > 0;
+        let indexer_elems_per_pos = if has_indexer {
+            full_layers
+                * (q.indexer_kv_heads * q.indexer_head_dim)
+                    .div_ceil(q.indexer_compress_ratio.max(1))
+        } else {
+            0
+        };
 
         let has_mtp = q.mtp_num_hidden_layers > 0;
         let mtp_extra_vram_gib = if has_mtp {
@@ -261,27 +288,50 @@ impl ModelMemoryProfile {
             0.0
         };
 
+        let (model_name, arch_label) = if is_moe {
+            (
+                format!(
+                    "qwen4-{}L-E{}x{}",
+                    q.num_hidden_layers, q.num_experts, q.num_experts_per_tok
+                ),
+                ModelArch::Qwen4Moe.label().to_owned(),
+            )
+        } else {
+            (
+                format!(
+                    "qwen-hybrid-dense-{}L-h{}",
+                    q.num_hidden_layers, q.hidden_size
+                ),
+                "qwen_hybrid_dense".to_owned(),
+            )
+        };
+
         Self {
-            model_name: format!(
-                "qwen4-{}L-E{}x{}",
-                q.num_hidden_layers, q.num_experts, q.num_experts_per_tok
-            ),
-            arch_label: ModelArch::Qwen4Moe.label().to_owned(),
+            model_name,
+            arch_label,
             hidden_size: q.hidden_size,
             vocab_size: q.vocab_size,
             num_layers: total_layers,
             layer_visits: total_layers,
-            num_moe_layers: total_layers,
+            num_moe_layers,
             num_experts: q.num_experts,
             num_experts_per_tok: q.num_experts_per_tok,
             expert_intermediate_size: q.moe_intermediate_size,
-            has_shared_expert: q.shared_expert_intermediate_size > 0,
-            shared_expert_intermediate_size: q.shared_expert_intermediate_size,
+            has_shared_expert: is_moe && q.shared_expert_intermediate_size > 0,
+            shared_expert_intermediate_size: if is_moe {
+                q.shared_expert_intermediate_size
+            } else {
+                0
+            },
             num_full_attn_layers: full_layers,
             num_linear_attn_layers: linear_layers,
             kv_heads: q.num_key_value_heads,
             head_dim: q.head_dim,
-            effective_attn_window: Some(q.indexer_budget),
+            effective_attn_window: if has_indexer {
+                Some(q.indexer_budget)
+            } else {
+                None
+            },
             routed_expert_params_per_layer: routed_per_layer,
             dense_params,
             active_dense_params_per_tok: dense_params,
@@ -292,7 +342,7 @@ impl ModelMemoryProfile {
             ple_table_gib,
             has_mtp,
             mtp_extra_vram_gib,
-            has_indexer: full_layers > 0 && q.indexer_n_heads > 0,
+            has_indexer,
             indexer_elems_per_pos,
             recurrent_state_elems_per_stream: recurrent_state_elems,
             max_position_embeddings: q.max_position_embeddings,
@@ -303,26 +353,70 @@ impl ModelMemoryProfile {
     fn from_transformer_config(arch: ModelArch, t: &TransformerConfig) -> Self {
         let h = t.hidden_size as u64;
         let layers = t.num_hidden_layers;
+        let is_deepseek_mla = arch == ModelArch::DeepSeek;
+        let is_gemma3 = arch == ModelArch::Gemma && t.model_type.contains("gemma3");
+
         let q_dim = (t.num_attention_heads * t.head_dim()) as u64;
         let kv_dim = (t.kv_heads() * t.head_dim()) as u64;
-        let attn_per_layer = h * q_dim + 2 * h * kv_dim + q_dim * h;
+        let attn_per_layer = if is_deepseek_mla {
+            // MLA projections: q_a (H->1536), q_b (1536->H_q*192), kv_a (H->576), kv_b (512->H_q*256), o_proj (H_q*128->H)
+            let nh = t.num_attention_heads as u64;
+            h * 1536 + 1536 * nh * 192 + h * 576 + 512 * nh * 256 + nh * 128 * h
+        } else {
+            h * q_dim + 2 * h * kv_dim + q_dim * h
+        };
 
         let is_moe = t.num_experts.is_some_and(|e| e > 1);
         let num_experts = t.num_experts.unwrap_or(0);
         let top_k = t.num_experts_per_tok.unwrap_or(0);
         let expert_inter = t.moe_intermediate_size.or(t.intermediate_size).unwrap_or(0);
 
-        let (num_moe_layers, routed_per_layer, ffn_dense_per_layer) = if is_moe {
+        let (
+            num_moe_layers,
+            routed_per_layer,
+            has_shared_expert,
+            shared_inter,
+            shared_per_layer,
+            dense_params,
+        ) = if is_deepseek_mla && is_moe {
+            // DeepSeek-V3 / R1: first 3 dense FFN layers + remaining MoE layers with 1 shared expert.
+            let dense_layers = 3usize.min(layers);
+            let moe_layers = layers.saturating_sub(dense_layers);
+            let expert_params = 3 * (num_experts as u64) * h * (expert_inter as u64);
+            let shared_params = 3 * h * (expert_inter as u64);
+            let gate_params = h * (num_experts as u64);
+            let dense_inter = t.intermediate_size.unwrap_or(t.hidden_size * 4) as u64;
+            let total_dense = (layers as u64) * attn_per_layer
+                + (dense_layers as u64) * (3 * h * dense_inter)
+                + (moe_layers as u64) * (shared_params + gate_params);
+            (
+                moe_layers,
+                expert_params,
+                true,
+                expert_inter,
+                shared_params,
+                total_dense,
+            )
+        } else if is_moe {
             let expert_params = 3 * (num_experts as u64) * h * (expert_inter as u64);
             let gate_params = h * (num_experts as u64);
-            (layers, expert_params, gate_params)
+            let total_dense = (layers as u64) * (attn_per_layer + gate_params);
+            (layers, expert_params, false, 0, 0, total_dense)
         } else {
             let dense_inter = t.intermediate_size.unwrap_or(t.hidden_size * 4) as u64;
-            (0, 0, 3 * h * dense_inter)
+            let total_dense = (layers as u64) * (attn_per_layer + 3 * h * dense_inter);
+            (0, 0, false, 0, 0, total_dense)
         };
 
-        let dense_params = (layers as u64) * (attn_per_layer + ffn_dense_per_layer);
         let vocab_h = (t.vocab_size as u64) * h;
+        // DeepSeek MLA compresses per-layer KV cache to (kv_lora_rank=512 + qk_rope_head_dim=64) = 576 elems
+        // (represented as 1 KV head * 288 head_dim so 2 * kv_heads * head_dim == 576).
+        let (eff_kv_heads, eff_head_dim) = if is_deepseek_mla {
+            (1, 288)
+        } else {
+            (t.kv_heads(), t.head_dim())
+        };
+        let effective_attn_window = if is_gemma3 { Some(1024) } else { None };
 
         Self {
             model_name: if t.model_type.is_empty() {
@@ -339,17 +433,17 @@ impl ModelMemoryProfile {
             num_experts,
             num_experts_per_tok: top_k,
             expert_intermediate_size: if is_moe { expert_inter } else { 0 },
-            has_shared_expert: false,
-            shared_expert_intermediate_size: 0,
+            has_shared_expert,
+            shared_expert_intermediate_size: shared_inter,
             num_full_attn_layers: layers,
             num_linear_attn_layers: 0,
-            kv_heads: t.kv_heads(),
-            head_dim: t.head_dim(),
-            effective_attn_window: None,
+            kv_heads: eff_kv_heads,
+            head_dim: eff_head_dim,
+            effective_attn_window,
             routed_expert_params_per_layer: routed_per_layer,
             dense_params,
             active_dense_params_per_tok: dense_params,
-            shared_expert_params_per_layer: 0,
+            shared_expert_params_per_layer: shared_per_layer,
             lm_head_params: vocab_h,
             embed_params: if t.tie_word_embeddings { 0 } else { vocab_h },
             has_ple: false,
@@ -965,10 +1059,16 @@ pub fn evaluate_candidate(
 ) -> (SolvedOffloadPlan, bool, bool) {
     let batch = batch.max(1);
     let context_len = context_len.max(1);
-    let offload_layers = (cfg.cpu_simd_layers + cfg.gpu_uva_layers).min(model.num_moe_layers);
+    let is_dense_offload = model.num_moe_layers == 0;
+    let max_offload_layers = if is_dense_offload {
+        model.num_layers
+    } else {
+        model.num_moe_layers
+    };
+    let offload_layers = (cfg.cpu_simd_layers + cfg.gpu_uva_layers).min(max_offload_layers);
     let cpu_layers = cfg.cpu_simd_layers.min(offload_layers);
     let uva_layers = offload_layers.saturating_sub(cpu_layers);
-    let hot_frac = if offload_layers > 0 {
+    let hot_frac = if !is_dense_offload && offload_layers > 0 {
         cfg.hot_expert_vram_fraction.clamp(0.0, 0.5)
     } else {
         0.0
@@ -981,12 +1081,29 @@ pub fn evaluate_candidate(
 
     // 1. Device VRAM breakdown (GiB)
     let routed_layer_gib = (model.routed_expert_params_per_layer as f64 * routed_bpp) / GIB;
-    let gpu_full_moe_layers = model.num_moe_layers.saturating_sub(offload_layers) as f64;
-    let gpu_hot_moe_equiv = (offload_layers as f64) * hot_frac;
+    let dense_layer_params = (model.dense_params as f64) / (model.num_layers.max(1) as f64);
+    let dense_layer_gib = (dense_layer_params * dense_bpp) / GIB;
+    let gpu_full_moe_layers = if is_dense_offload {
+        0.0
+    } else {
+        model.num_moe_layers.saturating_sub(offload_layers) as f64
+    };
+    let gpu_hot_moe_equiv = if is_dense_offload {
+        0.0
+    } else {
+        (offload_layers as f64) * hot_frac
+    };
     let routed_vram_gib = routed_layer_gib * (gpu_full_moe_layers + gpu_hot_moe_equiv);
 
+    let offloaded_dense_gib = if is_dense_offload {
+        dense_layer_gib * (offload_layers as f64)
+    } else {
+        0.0
+    };
     let dense_vram_gib =
-        (model.dense_params as f64 * dense_bpp + model.embed_params as f64 * embed_bpp) / GIB;
+        ((model.dense_params as f64 * dense_bpp + model.embed_params as f64 * embed_bpp) / GIB
+            - offloaded_dense_gib)
+            .max(0.0);
     let lm_vram_gib = (model.lm_head_params as f64 * lm_bpp) / GIB;
 
     let gdn_bpe = if cfg.gdn_state == "fp8" { 1.05 } else { 2.0 };
@@ -1055,7 +1172,11 @@ pub fn evaluate_candidate(
     };
 
     // 2. Host pinned RAM breakdown (GiB) — critical OOM guard for 31 GiB hosts.
-    let offloaded_routed_gib = routed_layer_gib * (offload_layers as f64) * (1.0 - hot_frac);
+    let offloaded_routed_gib = if is_dense_offload {
+        offloaded_dense_gib
+    } else {
+        routed_layer_gib * (offload_layers as f64) * (1.0 - hot_frac)
+    };
     let ple_pinned_gib = if model.has_ple && cfg.ple_mode == "pinned" {
         model.ple_table_gib
     } else {
@@ -1092,7 +1213,14 @@ pub fn evaluate_candidate(
         (gpu_full_moe_layers + (offload_layers as f64) * zipf_hit) * visit_ratio;
     let gpu_routed_active_gb = routed_active_per_layer_gb * gpu_routed_equiv_layers;
 
-    let dense_active_gb = (model.active_dense_params_per_tok as f64 * dense_bpp) / DECIMAL_GB;
+    let dense_active_per_layer_gb = (dense_layer_params * dense_bpp) / DECIMAL_GB;
+    let gpu_dense_active_gb = if is_dense_offload {
+        ((model.active_dense_params_per_tok as f64 * dense_bpp) / DECIMAL_GB
+            - (offload_layers as f64) * visit_ratio * dense_active_per_layer_gb)
+            .max(0.0)
+    } else {
+        (model.active_dense_params_per_tok as f64 * dense_bpp) / DECIMAL_GB
+    };
     let lm_active_gb = (model.lm_head_params as f64 * lm_bpp) / DECIMAL_GB;
     // Recurrent state is read + written once per step.
     let state_traffic_gb =
@@ -1105,7 +1233,7 @@ pub fn evaluate_candidate(
             / DECIMAL_GB;
 
     let gpu_active_gb =
-        gpu_routed_active_gb + dense_active_gb + lm_active_gb + state_traffic_gb + kv_read_gb;
+        gpu_routed_active_gb + gpu_dense_active_gb + lm_active_gb + state_traffic_gb + kv_read_gb;
 
     let eff_gpu_bw = (target.hbm_bw_gbs * gpu_bw_efficiency(target, cfg.weights_format)).max(1.0);
     let t_gpu_bw_ms = (gpu_active_gb / eff_gpu_bw) * 1000.0;
@@ -1138,12 +1266,15 @@ pub fn evaluate_candidate(
         + ple_overhead_ms
         + host_kv_overhead_ms;
 
-    // Offloaded expert latency across CPU-SIMD (DDR + L3 boost) and GPU-UVA (PCIe),
+    // Offloaded expert/layer latency across CPU-SIMD (DDR + L3 boost) and GPU-UVA (PCIe),
     // with shared-expert GPU stream overlap.
-    let cpu_cold_gb =
-        (cpu_layers as f64) * visit_ratio * routed_active_per_layer_gb * cold_miss_frac;
-    let uva_cold_gb =
-        (uva_layers as f64) * visit_ratio * routed_active_per_layer_gb * cold_miss_frac;
+    let offload_unit_gb = if is_dense_offload {
+        dense_active_per_layer_gb
+    } else {
+        routed_active_per_layer_gb * cold_miss_frac
+    };
+    let cpu_cold_gb = (cpu_layers as f64) * visit_ratio * offload_unit_gb;
+    let uva_cold_gb = (uva_layers as f64) * visit_ratio * offload_unit_gb;
 
     let cpu_simd_eff = target.cpu_simd.gemv_bw_efficiency();
     let cpu_ws_bytes = cpu_cold_gb * DECIMAL_GB;
@@ -1296,9 +1427,17 @@ pub fn evaluate_candidate(
     bench_flags.push("--batch".to_owned());
     bench_flags.push(batch.to_string());
     if offload_layers > 0 {
-        bench_flags.push("--offload-experts".to_owned());
+        bench_flags.push(if is_dense_offload {
+            "--offload-layers".to_owned()
+        } else {
+            "--offload-experts".to_owned()
+        });
         bench_flags.push(offload_layers.to_string());
-        bench_flags.push("--offload-experts-mode".to_owned());
+        bench_flags.push(if is_dense_offload {
+            "--offload-mode".to_owned()
+        } else {
+            "--offload-experts-mode".to_owned()
+        });
         bench_flags.push(offload_mode_str.to_owned());
         if cpu_layers > 0 && uva_layers > 0 {
             bench_flags.push("--offload-cpu-layers".to_owned());
@@ -1345,9 +1484,17 @@ pub fn evaluate_candidate(
     serve_flags.push("--streams".to_owned());
     serve_flags.push(batch.to_string());
     if offload_layers > 0 {
-        serve_flags.push("--offload-experts".to_owned());
+        serve_flags.push(if is_dense_offload {
+            "--offload-layers".to_owned()
+        } else {
+            "--offload-experts".to_owned()
+        });
         serve_flags.push(offload_layers.to_string());
-        serve_flags.push("--offload-experts-mode".to_owned());
+        serve_flags.push(if is_dense_offload {
+            "--offload-mode".to_owned()
+        } else {
+            "--offload-experts-mode".to_owned()
+        });
         serve_flags.push(offload_mode_str.to_owned());
         if cpu_layers > 0 && uva_layers > 0 {
             serve_flags.push("--offload-cpu-layers".to_owned());
@@ -1482,8 +1629,21 @@ pub fn solve_offload(req: &SolveRequest) -> anyhow::Result<SolveResult> {
     let mut feasible: Vec<SolvedOffloadPlan> = Vec::new();
 
     for &wf in weights_formats {
-        let (routed_bpp, _, _) = weight_bytes_per_param(wf);
+        let (routed_bpp, dense_bpp, _) = weight_bytes_per_param(wf);
         let routed_layer_gib = (model.routed_expert_params_per_layer as f64 * routed_bpp) / GIB;
+        let dense_layer_gib =
+            ((model.dense_params as f64 / model.num_layers.max(1) as f64) * dense_bpp) / GIB;
+        let is_dense_model = model.num_moe_layers == 0;
+        let offload_layer_gib = if is_dense_model {
+            dense_layer_gib
+        } else {
+            routed_layer_gib
+        };
+        let offload_max_layers = if is_dense_model {
+            model.num_layers
+        } else {
+            model.num_moe_layers
+        };
 
         for &lhf in lm_head_formats {
             for &kvm in kv_modes {
@@ -1519,19 +1679,20 @@ pub fn solve_offload(req: &SolveRequest) -> anyhow::Result<SolveResult> {
                                     feasible.push(base_plan.clone());
                                 }
 
-                                // Unified-memory or dense models do not offload MoE layers.
-                                if target.unified_memory
-                                    || model.num_moe_layers == 0
-                                    || routed_layer_gib <= 1e-9
-                                {
+                                // Unified-memory targets do not offload layers across PCIe/DDR.
+                                // Dense models only probe partial dense-layer offload when VRAM overflows.
+                                if target.unified_memory || offload_layer_gib <= 1e-9 {
                                     continue;
                                 }
 
                                 let excess_gib =
                                     (base_plan.est_vram_gib - effective_vram_limit_gib).max(0.0);
+                                if is_dense_model && excess_gib <= 0.0 {
+                                    continue;
+                                }
 
                                 for &hot in hot_fractions {
-                                    let saved_per_layer = routed_layer_gib * (1.0 - hot);
+                                    let saved_per_layer = offload_layer_gib * (1.0 - hot);
                                     if saved_per_layer <= 1e-9 {
                                         continue;
                                     }
@@ -1548,16 +1709,16 @@ pub fn solve_offload(req: &SolveRequest) -> anyhow::Result<SolveResult> {
                                         }
                                         2
                                     };
-                                    if min_off == 0 || min_off > model.num_moe_layers {
+                                    if min_off == 0 || min_off > offload_max_layers {
                                         continue;
                                     }
 
                                     let mut off_counts = Vec::with_capacity(3);
                                     off_counts.push(min_off);
-                                    if min_off + 2 <= model.num_moe_layers {
+                                    if min_off + 2 <= offload_max_layers {
                                         off_counts.push(min_off + 2);
                                     }
-                                    if excess_gib > 0.0 && min_off + 4 <= model.num_moe_layers {
+                                    if excess_gib > 0.0 && min_off + 4 <= offload_max_layers {
                                         off_counts.push(min_off + 4);
                                     }
 
@@ -1761,6 +1922,99 @@ pub fn model_config_preset(name: &str) -> Option<ModelConfig> {
                 mtp_num_hidden_layers: 1,
             })))
         }
+        "qwen27b" | "qwen3.5-27b" | "qwen3.8-27b" | "qwen-27b" => {
+            let mut layer_types = Vec::with_capacity(64);
+            for i in 0..64 {
+                if (i + 1) % 4 == 0 {
+                    layer_types.push(Qwen4LayerType::FullAttention);
+                } else {
+                    layer_types.push(Qwen4LayerType::LinearAttention);
+                }
+            }
+            Some(ModelConfig::Qwen4Moe(Box::new(Qwen4Config {
+                hidden_size: 5120,
+                num_hidden_layers: 64,
+                vocab_size: 248_320,
+                eos_token_id: TokenIdOrList::Single(248_044),
+                bos_token_id: Some(248_044),
+                layer_types,
+                hc_count: 0,
+                hc_lowrank: 0,
+                rms_norm_eps: 1e-6,
+                max_position_embeddings: 262_144,
+                num_attention_heads: 24,
+                num_key_value_heads: 4,
+                head_dim: 256,
+                indexer_n_heads: 0,
+                indexer_kv_heads: 0,
+                indexer_head_dim: 0,
+                indexer_compress_ratio: 1,
+                indexer_budget: 0,
+                partial_rotary_factor: 0.25,
+                rope_parameters: Qwen4RopeParameters::default(),
+                linear_conv_kernel_dim: 4,
+                linear_num_key_heads: 16,
+                linear_key_head_dim: 128,
+                linear_num_value_heads: 48,
+                linear_value_head_dim: 128,
+                output_gate_type: Some("sigmoid".to_owned()),
+                num_experts: 0,
+                num_experts_per_tok: 0,
+                moe_intermediate_size: 0,
+                shared_expert_intermediate_size: 17_408,
+                norm_topk_prob: false,
+                ple_layer_ids: Vec::new(),
+                ple_embed_dim: None,
+                ple_conv_kernel_size: 0,
+                ngram_size: 0,
+                heads_per_ngram: 0,
+                ngram_vocab_size_base: 0,
+                split_ngram_parts: 0,
+                make_ngram_vocab_size_divisible_by: 0,
+                seed: 0,
+                mtp_num_hidden_layers: 0,
+            })))
+        }
+        "deepseek-v3" | "deepseek-r1" | "deepseekv3" | "dsv3" => Some(ModelConfig::Transformer(
+            ModelArch::DeepSeek,
+            Box::new(TransformerConfig {
+                model_type: "deepseek_v3".to_owned(),
+                hidden_size: 7168,
+                num_hidden_layers: 61,
+                vocab_size: 129_280,
+                num_attention_heads: 128,
+                num_key_value_heads: Some(128),
+                head_dim: Some(128),
+                intermediate_size: Some(18_432),
+                moe_intermediate_size: Some(2048),
+                num_experts: Some(256),
+                num_experts_per_tok: Some(8),
+                max_position_embeddings: 163_840,
+                rms_norm_eps: 1e-6,
+                rope_theta: 10_000.0,
+                tie_word_embeddings: false,
+            }),
+        )),
+        "gemma3-27b" | "gemma-3-27b" | "gemma3" => Some(ModelConfig::Transformer(
+            ModelArch::Gemma,
+            Box::new(TransformerConfig {
+                model_type: "gemma3_text".to_owned(),
+                hidden_size: 5376,
+                num_hidden_layers: 62,
+                vocab_size: 262_144,
+                num_attention_heads: 32,
+                num_key_value_heads: Some(16),
+                head_dim: Some(128),
+                intermediate_size: Some(21_504),
+                moe_intermediate_size: None,
+                num_experts: None,
+                num_experts_per_tok: None,
+                max_position_embeddings: 131_072,
+                rms_norm_eps: 1e-6,
+                rope_theta: 1_000_000.0,
+                tie_word_embeddings: true,
+            }),
+        )),
         "llama3-8b" | "llama-3-8b" => Some(ModelConfig::Transformer(
             ModelArch::Llama,
             Box::new(TransformerConfig {
@@ -2280,6 +2534,97 @@ mod tests {
             assert!(
                 res.feasible_count > 0,
                 "expected feasible plan for {preset} on rtx5080"
+            );
+        }
+    }
+
+    #[test]
+    fn qwen27b_deepseek_v3_and_gemma3_27b_presets_solve_cleanly() {
+        // 1. Qwen 27B Dense Hybrid (and aliases qwen3.5-27b / qwen3.8-27b)
+        let q27_cfg = model_config_preset("qwen27b").expect("qwen27b preset");
+        assert_eq!(model_config_preset("qwen3.5-27b"), Some(q27_cfg.clone()));
+        assert_eq!(model_config_preset("qwen3.8-27b"), Some(q27_cfg.clone()));
+        let q27 = ModelMemoryProfile::from_config(&q27_cfg);
+        assert_eq!(q27.num_layers, 64);
+        assert_eq!(q27.num_full_attn_layers, 16);
+        assert_eq!(q27.num_linear_attn_layers, 48);
+        assert_eq!(q27.num_moe_layers, 0);
+        assert_eq!(q27.hidden_size, 5120);
+        let q27_b = q27.total_params() as f64 / 1e9;
+        assert!(
+            (26.0..=28.0).contains(&q27_b),
+            "expected ~26.9B params for qwen27b, got {q27_b:.2}B"
+        );
+
+        // RTX 5090 (32 GB) & RTX 4090 (24 GB): fits with ZERO offloading!
+        for target_name in ["rtx5090", "rtx4090", "metal-m5-max"] {
+            let target = TargetSpec::from_preset(target_name).expect("target preset");
+            let res =
+                solve_offload(&SolveRequest::new(target, q27.clone())).expect("solve qwen27b");
+            assert!(
+                res.feasible_count > 0,
+                "expected feasible qwen27b plan on {target_name}"
+            );
+            let top = &res.candidates[0];
+            assert_eq!(
+                top.offload_layers, 0,
+                "qwen27b should fit on {target_name} with zero offloading, got offload={}",
+                top.offload_layers
+            );
+        }
+
+        // RTX 5080 (16 GB): fits tightly via NVFP4 + partial dense-layer offload.
+        let rtx5080 = TargetSpec::from_preset("rtx5080").expect("rtx5080");
+        let res_5080 =
+            solve_offload(&SolveRequest::new(rtx5080, q27)).expect("solve qwen27b on rtx5080");
+        assert!(
+            res_5080.feasible_count > 0,
+            "expected feasible qwen27b plan on 16GB rtx5080"
+        );
+        assert!(
+            res_5080.candidates[0].est_vram_gib <= res_5080.effective_vram_limit_gib,
+            "rtx5080 plan must respect VRAM limit"
+        );
+
+        // 2. DeepSeek-V3 (671B MLA + MoE)
+        let dsv3_cfg = model_config_preset("deepseek-v3").expect("deepseek-v3 preset");
+        let dsv3 = ModelMemoryProfile::from_config(&dsv3_cfg);
+        assert_eq!(dsv3.num_layers, 61);
+        assert_eq!(dsv3.num_moe_layers, 58);
+        assert_eq!(dsv3.num_experts, 256);
+        assert_eq!(dsv3.kv_heads * dsv3.head_dim * 2, 576); // MLA compressed latent + RoPE key
+        let dsv3_b = dsv3.total_params() as f64 / 1e9;
+        assert!(
+            (660.0..=685.0).contains(&dsv3_b),
+            "expected ~671B params for deepseek-v3, got {dsv3_b:.2}B"
+        );
+        let mut big_host = TargetSpec::from_preset("rtxpro6000").expect("rtxpro6000");
+        big_host.host_ram_gib = 768.0;
+        let dsv3_res =
+            solve_offload(&SolveRequest::new(big_host, dsv3)).expect("solve deepseek-v3");
+        assert!(
+            dsv3_res.feasible_count > 0,
+            "expected feasible deepseek-v3 offload plan on RTX PRO 6000 + 768 GiB RAM"
+        );
+
+        // 3. Gemma 3 27B (Dense SWA + Softcap)
+        let g3_cfg = model_config_preset("gemma3-27b").expect("gemma3-27b preset");
+        let g3 = ModelMemoryProfile::from_config(&g3_cfg);
+        assert_eq!(g3.num_layers, 62);
+        assert_eq!(g3.num_moe_layers, 0);
+        assert_eq!(g3.effective_attn_window, Some(1024));
+        let g3_b = g3.total_params() as f64 / 1e9;
+        assert!(
+            (26.5..=28.0).contains(&g3_b),
+            "expected ~27B params for gemma3-27b, got {g3_b:.2}B"
+        );
+        for target_name in ["rtx5090", "rtx4090", "rtx5080", "metal-m5-max"] {
+            let target = TargetSpec::from_preset(target_name).expect("target");
+            let res =
+                solve_offload(&SolveRequest::new(target, g3.clone())).expect("solve gemma3-27b");
+            assert!(
+                res.feasible_count > 0,
+                "expected feasible gemma3-27b plan on {target_name}"
             );
         }
     }

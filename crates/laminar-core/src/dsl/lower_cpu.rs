@@ -126,12 +126,80 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             num_kv_heads,
             kv_enc,
             split_kv,
+            sliding_window,
+            sink_tokens,
+            logit_softcap,
+            gqa_group_shared,
+            output_gate,
+            paged_block_size,
         } => emit_attention_decode(
             &mut src,
             &entry_symbol,
             *head_dim,
             *num_q_heads,
             *num_kv_heads,
+            *kv_enc,
+            *split_kv,
+            *sliding_window,
+            *sink_tokens,
+            *logit_softcap,
+            *gqa_group_shared,
+            *output_gate,
+            *paged_block_size,
+            program,
+            arch,
+            req,
+        ),
+        KernelBody::AttentionSplitReduce {
+            head_dim,
+            num_q_heads,
+            split_kv,
+            out_enc,
+        } => emit_attention_split_reduce(
+            &mut src,
+            &entry_symbol,
+            *head_dim,
+            *num_q_heads,
+            *split_kv,
+            *out_enc,
+            program,
+            arch,
+            req,
+        ),
+        KernelBody::AttentionPrefill {
+            head_dim,
+            num_q_heads,
+            num_kv_heads,
+            sliding_window,
+            logit_softcap,
+            causal,
+        } => emit_attention_prefill(
+            &mut src,
+            &entry_symbol,
+            *head_dim,
+            *num_q_heads,
+            *num_kv_heads,
+            *sliding_window,
+            *logit_softcap,
+            *causal,
+            program,
+            arch,
+            req,
+        ),
+        KernelBody::MlaDecode {
+            kv_lora_rank,
+            qk_rope_head_dim,
+            v_head_dim,
+            num_q_heads,
+            kv_enc,
+            split_kv,
+        } => emit_mla_decode(
+            &mut src,
+            &entry_symbol,
+            *kv_lora_rank,
+            *qk_rope_head_dim,
+            *v_head_dim,
+            *num_q_heads,
             *kv_enc,
             *split_kv,
             program,
@@ -142,12 +210,74 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             head_dim,
             num_heads,
             state_enc,
+            num_k_heads,
+            l2_norm_qk,
+            gated_rmsnorm,
         } => emit_recurrent_gdn(
             &mut src,
             &entry_symbol,
             *head_dim,
             *num_heads,
             *state_enc,
+            *num_k_heads,
+            *l2_norm_qk,
+            *gated_rmsnorm,
+            program,
+            arch,
+            req,
+        ),
+        KernelBody::CausalConv1dStep {
+            channels,
+            kernel_size,
+            silu,
+            act_enc,
+        } => emit_causal_conv1d(
+            &mut src,
+            &entry_symbol,
+            *channels,
+            *kernel_size,
+            *silu,
+            *act_enc,
+            program,
+            arch,
+            req,
+        ),
+        KernelBody::RecurrentSsmStep {
+            num_heads,
+            head_dim,
+            d_state,
+            state_enc,
+        } => emit_recurrent_ssm(
+            &mut src,
+            &entry_symbol,
+            *num_heads,
+            *head_dim,
+            *d_state,
+            *state_enc,
+            program,
+            arch,
+            req,
+        ),
+        KernelBody::RopeQkNormKvWrite {
+            head_dim,
+            num_q_heads,
+            num_kv_heads,
+            rot_dim,
+            rope_theta,
+            one_plus_weight,
+            qk_norm,
+            kv_enc,
+        } => emit_rope_qknorm_kv_write(
+            &mut src,
+            &entry_symbol,
+            *head_dim,
+            *num_q_heads,
+            *num_kv_heads,
+            *rot_dim,
+            *rope_theta,
+            *one_plus_weight,
+            *qk_norm,
+            *kv_enc,
             program,
             arch,
             req,
@@ -338,13 +468,19 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch) {
          static inline uint8_t f32_to_fp8_e4m3_bits(float v) {{\n\
              uint32_t sign = (v < 0.0f) ? 0x80u : 0u;\n\
              float a = std::clamp(std::fabs(v), 0.0f, 448.0f);\n\
-             if (a < 1.953125e-3f) return static_cast<uint8_t>(sign);\n\
+             if (a < 0.015625f) {{\n\
+                 int sm = static_cast<int>(std::nearbyint(a * 512.0f));\n\
+                 if (sm <= 0) return static_cast<uint8_t>(sign);\n\
+                 if (sm >= 8) return static_cast<uint8_t>(sign | (1u << 3));\n\
+                 return static_cast<uint8_t>(sign | static_cast<uint32_t>(sm));\n\
+             }}\n\
              int e;\n\
              float m = std::frexp(a, &e);\n\
-             int exp_biased = std::clamp(e + 6, 0, 15);\n\
-             uint32_t mant = static_cast<uint32_t>(std::clamp(std::nearbyint((m * 2.0f - 1.0f) * 8.0f), 0.0f, 7.0f));\n\
-             if (exp_biased == 15 && mant == 7u) mant = 6u;\n\
-             return static_cast<uint8_t>(sign | (static_cast<uint32_t>(exp_biased) << 3) | mant);\n\
+             int exp_biased = e + 6;\n\
+             int mant = static_cast<int>(std::nearbyint((m * 2.0f - 1.0f) * 8.0f));\n\
+             if (mant >= 8) {{ mant = 0; exp_biased += 1; }}\n\
+             if (exp_biased >= 15) {{ exp_biased = 15; if (mant > 6) mant = 6; }}\n\
+             return static_cast<uint8_t>(sign | (static_cast<uint32_t>(exp_biased) << 3) | static_cast<uint32_t>(mant));\n\
          }}\n\
          \n\
          static inline uint8_t f32_to_e2m1_nibble(float v) {{\n\
@@ -355,6 +491,10 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch) {
                             (a < 5.00f) ? 6u : 7u;\n\
              return static_cast<uint8_t>(sign | code);\n\
          }}\n\
+         \n\
+         static inline float sigmoid_f32(float x) {{ return 1.0f / (1.0f + std::exp(-x)); }}\n\
+         static inline float silu_f32(float x) {{ return x * sigmoid_f32(x); }}\n\
+         static inline float softplus_f32(float x) {{ return (x > 20.0f) ? x : std::log1p(std::exp(x)); }}\n\
          \n\
          {simd_dot_impl}\n\
          \n\
@@ -448,7 +588,7 @@ fn emit_quant_gemv(
         QuantEncoding::Int4G32 | QuantEncoding::Int4G64 => {
             let _ = writeln!(
                 out,
-                "        const uint8_t* wr = w + static_cast<size_t>(row) * static_cast<size_t>(K / 2);\n\
+                "        const uint8_t* wr = reinterpret_cast<const uint8_t*>(w) + static_cast<size_t>(row) * static_cast<size_t>(K / 2);\n\
                  for (int i = 0; i < K / 2; ++i) {{\n\
                      w_row_f32[i * 2] = static_cast<float>(static_cast<int>(wr[i] & 0xfu) - 8);\n\
                      w_row_f32[i * 2 + 1] = static_cast<float>(static_cast<int>(wr[i] >> 4) - 8);\n\
@@ -831,8 +971,26 @@ fn emit_moe_combine(
     [1, 1, 1]
 }
 
+fn cpp_load_fn(enc: QuantEncoding) -> &'static str {
+    match enc {
+        QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => "e4m3_to_f32",
+        QuantEncoding::Bf16 | QuantEncoding::F16 => "bf16_to_f32",
+        _ => "static_cast<float>",
+    }
+}
+
+fn cpp_store_expr(enc: QuantEncoding, val: &str) -> String {
+    match enc {
+        QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => format!("f32_to_fp8_e4m3_bits({val})"),
+        QuantEncoding::Bf16 => format!("f32_to_bf16_bits({val})"),
+        QuantEncoding::F16 => format!("f32_to_f16_bits({val})"),
+        _ => format!("static_cast<{}>({val})", enc.cpp_storage_type()),
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "Passes unpacked KernelBody::AttentionDecode fields directly for C++ SIMD codegen."
 )]
 fn emit_attention_decode(
@@ -843,53 +1001,181 @@ fn emit_attention_decode(
     num_kv_heads: usize,
     kv_enc: QuantEncoding,
     split_kv: usize,
+    sliding_window: Option<usize>,
+    sink_tokens: usize,
+    logit_softcap: Option<f32>,
+    gqa_group_shared: bool,
+    output_gate: bool,
+    paged_block_size: Option<usize>,
     program: &KernelProgram,
     arch: TargetArch,
     req: EpilogueRequirements,
 ) -> [u32; 3] {
     let kv_ty = kv_enc.cpp_storage_type();
-    let kv_load = if matches!(kv_enc, QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8) {
-        "e4m3_to_f32"
-    } else {
-        "static_cast<float>"
-    };
+    let kv_load = cpp_load_fn(kv_enc);
+    let gqa_ratio = (num_q_heads / num_kv_heads.max(1)).max(1);
+
+    let mut params = vec![
+        "const uint16_t* q".to_owned(),
+        format!("const {kv_ty}* k_cache"),
+        format!("const {kv_ty}* v_cache"),
+        "const float* kv_scales".to_owned(),
+        "float* out_partial".to_owned(),
+        "float* lse_partial".to_owned(),
+    ];
+    if output_gate {
+        params.push("const uint16_t* gate".to_owned());
+    }
+    if paged_block_size.is_some() {
+        params.push("const int32_t* block_table".to_owned());
+    }
+    params.push("int seq_len".to_owned());
+    params.push("float inv_sqrt_d".to_owned());
 
     let _ = writeln!(
         out,
-        "extern \"C\" {}void {sym}(\n\
-             const uint16_t* q,\n\
-             const {kv_ty}* k_cache,\n\
-             const {kv_ty}* v_cache,\n\
-             const float* kv_scales,\n\
-             float* out_partial,\n\
-             float* lse_partial,\n\
-             int seq_len,\n\
-             float inv_sqrt_d\n\
-         ) {{\n\
+        "extern \"C\" {}void {sym}(\n    {}\n) {{\n\
              constexpr int kHeadDim = {head_dim};\n\
              constexpr int kNumQHeads = {num_q_heads};\n\
              constexpr int kNumKvHeads = {num_kv_heads};\n\
+             constexpr int kGqaRatio = {gqa_ratio};\n\
              constexpr int kSplitKv = {split_kv};\n\
-             std::vector<float> qf(kHeadDim);\n\
-             std::vector<float> kf(kHeadDim);\n\
-             std::vector<float> acc_o(kHeadDim);\n\
              const float inv_block_scale = 1.0f;\n\
              const uint8_t block_ue8m0 = 127u;\n\
-             (void)inv_block_scale; (void)block_ue8m0;\n\
+             (void)inv_block_scale; (void)block_ue8m0;",
+        target_attr(arch),
+        params.join(",\n    ")
+    );
+
+    if let Some(win) = sliding_window {
+        let _ = writeln!(
+            out,
+            "    const int win_start = (seq_len > {win}) ? (seq_len - {win}) : 0;\n\
+             const int sinks = ({sink_tokens} < win_start) ? {sink_tokens} : win_start;\n\
+             const int active_len = sinks + (seq_len - win_start);"
+        );
+    } else {
+        let _ = writeln!(out, "    const int active_len = seq_len;");
+    }
+
+    let logical_t_expr = if sliding_window.is_some() {
+        "((i < sinks) ? i : (win_start + (i - sinks)))"
+    } else {
+        "i"
+    };
+    let phys_t_stmt = if let Some(bs) = paged_block_size {
+        format!(
+            "const int logical_t = {logical_t_expr};\n\
+             const int phys_t = block_table[logical_t / {bs}] * {bs} + (logical_t % {bs});"
+        )
+    } else {
+        format!("const int phys_t = {logical_t_expr};")
+    };
+    let softcap_stmt = if let Some(cap) = logit_softcap {
+        format!("qk = {cap:?}f * std::tanh(qk / {cap:?}f);")
+    } else {
+        String::new()
+    };
+
+    if gqa_group_shared {
+        let _ = writeln!(
+            out,
+            "    std::vector<float> qf(kGqaRatio * kHeadDim);\n\
+             std::vector<float> kf(kHeadDim);\n\
+             std::vector<float> vf(kHeadDim);\n\
+             std::vector<float> acc_o(kGqaRatio * kHeadDim);\n\
+             std::vector<float> m_i(kGqaRatio);\n\
+             std::vector<float> l_i(kGqaRatio);\n\
+             for (int kvh = 0; kvh < kNumKvHeads; ++kvh) {{\n\
+                 const int q_base_h = kvh * kGqaRatio;\n\
+                 for (int g = 0; g < kGqaRatio; ++g) {{\n\
+                     for (int d = 0; d < kHeadDim; ++d) {{\n\
+                         qf[g * kHeadDim + d] = bf16_to_f32(q[(q_base_h + g) * kHeadDim + d]);\n\
+                     }}\n\
+                 }}\n\
+                 for (int sp = 0; sp < kSplitKv; ++sp) {{\n\
+                     const int i0 = (active_len * sp) / kSplitKv;\n\
+                     const int i1 = (active_len * (sp + 1)) / kSplitKv;\n\
+                     std::fill(m_i.begin(), m_i.end(), -1.0e30f);\n\
+                     std::fill(l_i.begin(), l_i.end(), 0.0f);\n\
+                     std::fill(acc_o.begin(), acc_o.end(), 0.0f);\n\
+                     for (int i = i0; i < i1; ++i) {{\n\
+                         {phys_t_stmt}\n\
+                         const size_t base = (static_cast<size_t>(phys_t) * kNumKvHeads + kvh) * kHeadDim;\n\
+                         const float sc = kv_scales ? kv_scales[static_cast<size_t>(phys_t) * kNumKvHeads + kvh] : 1.0f;\n\
+                         for (int d = 0; d < kHeadDim; ++d) {{\n\
+                             kf[d] = {kv_load}(k_cache[base + d]) * sc;\n\
+                             vf[d] = {kv_load}(v_cache[base + d]) * sc;\n\
+                         }}\n\
+                         for (int g = 0; g < kGqaRatio; ++g) {{\n\
+                             float qk = simd_dot_f32(qf.data() + g * kHeadDim, kf.data(), kHeadDim) * inv_sqrt_d;\n\
+                             {softcap_stmt}\n\
+                             const float m_new = std::max(m_i[g], qk);\n\
+                             const float alpha = std::exp(m_i[g] - m_new);\n\
+                             const float pv = std::exp(qk - m_new);\n\
+                             l_i[g] = l_i[g] * alpha + pv;\n\
+                             float* og = acc_o.data() + g * kHeadDim;\n\
+                             for (int d = 0; d < kHeadDim; ++d) og[d] = og[d] * alpha + pv * vf[d];\n\
+                             m_i[g] = m_new;\n\
+                         }}\n\
+                     }}\n\
+                     for (int g = 0; g < kGqaRatio; ++g) {{\n\
+                         const int qh = q_base_h + g;\n\
+                         for (int d = 0; d < kHeadDim; ++d) {{\n\
+                             const size_t out_idx = static_cast<size_t>((sp * kNumQHeads + qh) * kHeadDim + d);\n\
+                             float val = (l_i[g] > 0.0f) ? (acc_o[g * kHeadDim + d] / l_i[g]) : 0.0f;"
+        );
+        if output_gate {
+            let _ = writeln!(
+                out,
+                "                    val *= sigmoid_f32(bf16_to_f32(gate[qh * kHeadDim + d]));"
+            );
+        }
+        let epilogue_ctx = EpilogueContext {
+            acc: "val",
+            gate: "val",
+            outer_scale: "1.0f",
+            residual_expr: "0.0f",
+            bias_expr: "0.0f",
+            scatter_weight: "1.0f",
+            out_buf: "out_partial",
+            out_scale_buf: "nullptr",
+            out_idx: "out_idx",
+            default_out_enc: req.quantize_out.unwrap_or(QuantEncoding::F32),
+            indent: "                    ",
+        };
+        out.push_str(&emit_cpu_epilogue(&program.epilogue, &epilogue_ctx));
+        let _ = writeln!(
+            out,
+            "                }}\n\
+                 lse_partial[sp * kNumQHeads + qh] = m_i[g] + std::log(std::max(l_i[g], 1.0e-30f));\n\
+             }}\n\
+         }}\n\
+     }}\n\
+ }}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "    std::vector<float> qf(kHeadDim);\n\
+             std::vector<float> kf(kHeadDim);\n\
+             std::vector<float> acc_o(kHeadDim);\n\
              for (int qh = 0; qh < kNumQHeads; ++qh) {{\n\
-                 const int kvh = qh / (kNumQHeads / kNumKvHeads);\n\
+                 const int kvh = qh / kGqaRatio;\n\
                  for (int d = 0; d < kHeadDim; ++d) qf[d] = bf16_to_f32(q[qh * kHeadDim + d]);\n\
                  for (int sp = 0; sp < kSplitKv; ++sp) {{\n\
-                     const int t0 = (seq_len * sp) / kSplitKv;\n\
-                     const int t1 = (seq_len * (sp + 1)) / kSplitKv;\n\
+                     const int i0 = (active_len * sp) / kSplitKv;\n\
+                     const int i1 = (active_len * (sp + 1)) / kSplitKv;\n\
                      float m_i = -1.0e30f;\n\
                      float l_i = 0.0f;\n\
                      std::fill(acc_o.begin(), acc_o.end(), 0.0f);\n\
-                     for (int t = t0; t < t1; ++t) {{\n\
-                         const size_t base = (static_cast<size_t>(t) * kNumKvHeads + kvh) * kHeadDim;\n\
-                         const float sc = kv_scales ? kv_scales[t * kNumKvHeads + kvh] : 1.0f;\n\
+                     for (int i = i0; i < i1; ++i) {{\n\
+                         {phys_t_stmt}\n\
+                         const size_t base = (static_cast<size_t>(phys_t) * kNumKvHeads + kvh) * kHeadDim;\n\
+                         const float sc = kv_scales ? kv_scales[static_cast<size_t>(phys_t) * kNumKvHeads + kvh] : 1.0f;\n\
                          for (int d = 0; d < kHeadDim; ++d) kf[d] = {kv_load}(k_cache[base + d]) * sc;\n\
-                         const float qk = simd_dot_f32(qf.data(), kf.data(), kHeadDim) * inv_sqrt_d;\n\
+                         float qk = simd_dot_f32(qf.data(), kf.data(), kHeadDim) * inv_sqrt_d;\n\
+                         {softcap_stmt}\n\
                          const float m_new = std::max(m_i, qk);\n\
                          const float alpha = std::exp(m_i - m_new);\n\
                          const float pv = std::exp(qk - m_new);\n\
@@ -901,7 +1187,279 @@ fn emit_attention_decode(
                      }}\n\
                      for (int d = 0; d < kHeadDim; ++d) {{\n\
                          const size_t out_idx = static_cast<size_t>((sp * kNumQHeads + qh) * kHeadDim + d);\n\
+                         float val = (l_i > 0.0f) ? (acc_o[d] / l_i) : 0.0f;"
+        );
+        if output_gate {
+            let _ = writeln!(
+                out,
+                "                val *= sigmoid_f32(bf16_to_f32(gate[qh * kHeadDim + d]));"
+            );
+        }
+        let epilogue_ctx = EpilogueContext {
+            acc: "val",
+            gate: "val",
+            outer_scale: "1.0f",
+            residual_expr: "0.0f",
+            bias_expr: "0.0f",
+            scatter_weight: "1.0f",
+            out_buf: "out_partial",
+            out_scale_buf: "nullptr",
+            out_idx: "out_idx",
+            default_out_enc: req.quantize_out.unwrap_or(QuantEncoding::F32),
+            indent: "                ",
+        };
+        out.push_str(&emit_cpu_epilogue(&program.epilogue, &epilogue_ctx));
+        let _ = writeln!(
+            out,
+            "            }}\n\
+             lse_partial[sp * kNumQHeads + qh] = m_i + std::log(std::max(l_i, 1.0e-30f));\n\
+         }}\n\
+     }}\n\
+ }}"
+        );
+    }
+    [1, 1, 1]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Passes unpacked KernelBody::AttentionSplitReduce fields directly for C++ SIMD codegen."
+)]
+fn emit_attention_split_reduce(
+    out: &mut String,
+    sym: &str,
+    head_dim: usize,
+    num_q_heads: usize,
+    split_kv: usize,
+    out_enc: QuantEncoding,
+    program: &KernelProgram,
+    arch: TargetArch,
+    req: EpilogueRequirements,
+) -> [u32; 3] {
+    let out_ty = out_enc.cpp_storage_type();
+    let _ = writeln!(
+        out,
+        "extern \"C\" {}void {sym}(\n\
+             const float* out_partial,\n\
+             const float* lse_partial,\n\
+             {out_ty}* out,\n\
+             int num_splits\n\
+         ) {{\n\
+             constexpr int kHeadDim = {head_dim};\n\
+             constexpr int kNumQHeads = {num_q_heads};\n\
+             constexpr int kMaxSplits = {split_kv};\n\
+             const int splits = (num_splits > 0 && num_splits <= kMaxSplits) ? num_splits : kMaxSplits;\n\
+             const float inv_block_scale = 1.0f;\n\
+             const uint8_t block_ue8m0 = 127u;\n\
+             (void)inv_block_scale; (void)block_ue8m0;\n\
+             std::vector<float> w_buf(splits);\n\
+             for (int qh = 0; qh < kNumQHeads; ++qh) {{\n\
+                 float m_max = -1.0e30f;\n\
+                 for (int s = 0; s < splits; ++s) {{\n\
+                     m_max = std::max(m_max, lse_partial[s * kNumQHeads + qh]);\n\
+                 }}\n\
+                 float sum_exp = 0.0f;\n\
+                 for (int s = 0; s < splits; ++s) {{\n\
+                     w_buf[s] = std::exp(lse_partial[s * kNumQHeads + qh] - m_max);\n\
+                     sum_exp += w_buf[s];\n\
+                 }}\n\
+                 const float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;\n\
+                 for (int d = 0; d < kHeadDim; ++d) {{\n\
+                     float acc = 0.0f;\n\
+                     for (int s = 0; s < splits; ++s) {{\n\
+                         acc += w_buf[s] * out_partial[(s * kNumQHeads + qh) * kHeadDim + d];\n\
+                     }}\n\
+                     float val = acc * inv_sum;\n\
+                     const size_t out_idx = static_cast<size_t>(qh * kHeadDim + d);",
+        target_attr(arch)
+    );
+    let epilogue_ctx = EpilogueContext {
+        acc: "val",
+        gate: "val",
+        outer_scale: "1.0f",
+        residual_expr: "0.0f",
+        bias_expr: "0.0f",
+        scatter_weight: "1.0f",
+        out_buf: "out",
+        out_scale_buf: "nullptr",
+        out_idx: "out_idx",
+        default_out_enc: req.quantize_out.unwrap_or(out_enc),
+        indent: "            ",
+    };
+    out.push_str(&emit_cpu_epilogue(&program.epilogue, &epilogue_ctx));
+    let _ = writeln!(out, "        }}\n    }}\n}}");
+    [1, 1, 1]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Passes unpacked KernelBody::AttentionPrefill fields directly for C++ SIMD codegen."
+)]
+fn emit_attention_prefill(
+    out: &mut String,
+    sym: &str,
+    head_dim: usize,
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    sliding_window: Option<usize>,
+    logit_softcap: Option<f32>,
+    causal: bool,
+    program: &KernelProgram,
+    arch: TargetArch,
+    req: EpilogueRequirements,
+) -> [u32; 3] {
+    let gqa_ratio = (num_q_heads / num_kv_heads.max(1)).max(1);
+    let kv_max_expr = if causal {
+        "std::min(seq_kv, q_offset + q_pos + 1)"
+    } else {
+        "seq_kv"
+    };
+    let kv_min_expr = if let Some(win) = sliding_window {
+        format!("std::max(0, kv_max - {win})")
+    } else {
+        "0".to_owned()
+    };
+    let softcap_stmt = if let Some(cap) = logit_softcap {
+        format!("qk = {cap:?}f * std::tanh(qk / {cap:?}f);")
+    } else {
+        String::new()
+    };
+    let _ = writeln!(
+        out,
+        "extern \"C\" {}void {sym}(\n\
+             const uint16_t* q,\n\
+             const uint16_t* k,\n\
+             const uint16_t* v,\n\
+             float* out,\n\
+             int seq_q,\n\
+             int seq_kv,\n\
+             int q_offset,\n\
+             float inv_sqrt_d\n\
+         ) {{\n\
+             constexpr int kHeadDim = {head_dim};\n\
+             constexpr int kNumQHeads = {num_q_heads};\n\
+             constexpr int kNumKvHeads = {num_kv_heads};\n\
+             constexpr int kGqaRatio = {gqa_ratio};\n\
+             const float inv_block_scale = 1.0f;\n\
+             const uint8_t block_ue8m0 = 127u;\n\
+             (void)inv_block_scale; (void)block_ue8m0; (void)q_offset;\n\
+             std::vector<float> qf(kHeadDim), kf(kHeadDim), acc_o(kHeadDim);\n\
+             for (int q_pos = 0; q_pos < seq_q; ++q_pos) {{\n\
+                 const int kv_max = {kv_max_expr};\n\
+                 const int kv_min = {kv_min_expr};\n\
+                 for (int qh = 0; qh < kNumQHeads; ++qh) {{\n\
+                     const int kvh = qh / kGqaRatio;\n\
+                     const size_t q_base = (static_cast<size_t>(q_pos) * kNumQHeads + qh) * kHeadDim;\n\
+                     for (int d = 0; d < kHeadDim; ++d) qf[d] = bf16_to_f32(q[q_base + d]);\n\
+                     float m_i = -1.0e30f;\n\
+                     float l_i = 0.0f;\n\
+                     std::fill(acc_o.begin(), acc_o.end(), 0.0f);\n\
+                     for (int kv_pos = kv_min; kv_pos < kv_max; ++kv_pos) {{\n\
+                         const size_t kv_base = (static_cast<size_t>(kv_pos) * kNumKvHeads + kvh) * kHeadDim;\n\
+                         for (int d = 0; d < kHeadDim; ++d) kf[d] = bf16_to_f32(k[kv_base + d]);\n\
+                         float qk = simd_dot_f32(qf.data(), kf.data(), kHeadDim) * inv_sqrt_d;\n\
+                         {softcap_stmt}\n\
+                         const float m_new = std::max(m_i, qk);\n\
+                         const float alpha = std::exp(m_i - m_new);\n\
+                         const float pv = std::exp(qk - m_new);\n\
+                         l_i = l_i * alpha + pv;\n\
+                         for (int d = 0; d < kHeadDim; ++d) {{\n\
+                             acc_o[d] = acc_o[d] * alpha + pv * bf16_to_f32(v[kv_base + d]);\n\
+                         }}\n\
+                         m_i = m_new;\n\
+                     }}\n\
+                     for (int d = 0; d < kHeadDim; ++d) {{\n\
+                         const size_t out_idx = q_base + d;\n\
                          float val = (l_i > 0.0f) ? (acc_o[d] / l_i) : 0.0f;",
+        target_attr(arch)
+    );
+    let epilogue_ctx = EpilogueContext {
+        acc: "val",
+        gate: "val",
+        outer_scale: "1.0f",
+        residual_expr: "0.0f",
+        bias_expr: "0.0f",
+        scatter_weight: "1.0f",
+        out_buf: "out",
+        out_scale_buf: "nullptr",
+        out_idx: "out_idx",
+        default_out_enc: req.quantize_out.unwrap_or(QuantEncoding::F32),
+        indent: "                ",
+    };
+    out.push_str(&emit_cpu_epilogue(&program.epilogue, &epilogue_ctx));
+    let _ = writeln!(out, "            }}\n        }}\n    }}\n}}");
+    [1, 1, 1]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Passes unpacked KernelBody::MlaDecode fields directly for C++ SIMD codegen."
+)]
+fn emit_mla_decode(
+    out: &mut String,
+    sym: &str,
+    kv_lora_rank: usize,
+    qk_rope_head_dim: usize,
+    v_head_dim: usize,
+    num_q_heads: usize,
+    kv_enc: QuantEncoding,
+    split_kv: usize,
+    program: &KernelProgram,
+    arch: TargetArch,
+    req: EpilogueRequirements,
+) -> [u32; 3] {
+    let kv_ty = kv_enc.cpp_storage_type();
+    let kv_load = cpp_load_fn(kv_enc);
+    let _ = writeln!(
+        out,
+        "extern \"C\" {}void {sym}(\n\
+             const uint16_t* q_nope,\n\
+             const uint16_t* q_pe,\n\
+             const {kv_ty}* c_kv,\n\
+             const {kv_ty}* k_pe,\n\
+             const float* kv_scales,\n\
+             float* out_partial,\n\
+             float* lse_partial,\n\
+             int seq_len,\n\
+             float inv_sqrt_d\n\
+         ) {{\n\
+             constexpr int kKvLoraRank = {kv_lora_rank};\n\
+             constexpr int kQkRopeDim = {qk_rope_head_dim};\n\
+             constexpr int kVHeadDim = {v_head_dim};\n\
+             constexpr int kNumQHeads = {num_q_heads};\n\
+             constexpr int kSplitKv = {split_kv};\n\
+             (void)kVHeadDim;\n\
+             const float inv_block_scale = 1.0f;\n\
+             const uint8_t block_ue8m0 = 127u;\n\
+             (void)inv_block_scale; (void)block_ue8m0;\n\
+             std::vector<float> qn(kKvLoraRank), qp(kQkRopeDim), cf(kKvLoraRank), pf(kQkRopeDim), acc_o(kKvLoraRank);\n\
+             for (int qh = 0; qh < kNumQHeads; ++qh) {{\n\
+                 for (int r = 0; r < kKvLoraRank; ++r) qn[r] = bf16_to_f32(q_nope[qh * kKvLoraRank + r]);\n\
+                 for (int d = 0; d < kQkRopeDim; ++d) qp[d] = bf16_to_f32(q_pe[qh * kQkRopeDim + d]);\n\
+                 for (int sp = 0; sp < kSplitKv; ++sp) {{\n\
+                     const int t0 = (seq_len * sp) / kSplitKv;\n\
+                     const int t1 = (seq_len * (sp + 1)) / kSplitKv;\n\
+                     float m_i = -1.0e30f;\n\
+                     float l_i = 0.0f;\n\
+                     std::fill(acc_o.begin(), acc_o.end(), 0.0f);\n\
+                     for (int t = t0; t < t1; ++t) {{\n\
+                         const size_t c_base = static_cast<size_t>(t) * kKvLoraRank;\n\
+                         const size_t pe_base = static_cast<size_t>(t) * kQkRopeDim;\n\
+                         const float sc = kv_scales ? kv_scales[t] : 1.0f;\n\
+                         for (int r = 0; r < kKvLoraRank; ++r) cf[r] = {kv_load}(c_kv[c_base + r]) * sc;\n\
+                         for (int d = 0; d < kQkRopeDim; ++d) pf[d] = {kv_load}(k_pe[pe_base + d]) * sc;\n\
+                         const float qk = (simd_dot_f32(qn.data(), cf.data(), kKvLoraRank)\n\
+                                         + simd_dot_f32(qp.data(), pf.data(), kQkRopeDim)) * inv_sqrt_d;\n\
+                         const float m_new = std::max(m_i, qk);\n\
+                         const float alpha = std::exp(m_i - m_new);\n\
+                         const float pv = std::exp(qk - m_new);\n\
+                         l_i = l_i * alpha + pv;\n\
+                         for (int r = 0; r < kKvLoraRank; ++r) acc_o[r] = acc_o[r] * alpha + pv * cf[r];\n\
+                         m_i = m_new;\n\
+                     }}\n\
+                     for (int r = 0; r < kKvLoraRank; ++r) {{\n\
+                         const size_t out_idx = static_cast<size_t>((sp * kNumQHeads + qh) * kKvLoraRank + r);\n\
+                         float val = (l_i > 0.0f) ? (acc_o[r] / l_i) : 0.0f;",
         target_attr(arch)
     );
     let epilogue_ctx = EpilogueContext {
@@ -939,48 +1497,97 @@ fn emit_recurrent_gdn(
     head_dim: usize,
     num_heads: usize,
     state_enc: QuantEncoding,
+    num_k_heads: usize,
+    l2_norm_qk: bool,
+    gated_rmsnorm: bool,
     program: &KernelProgram,
     arch: TargetArch,
     req: EpilogueRequirements,
 ) -> [u32; 3] {
     let st_ty = state_enc.cpp_storage_type();
+    let st_load = cpp_load_fn(state_enc);
+    let st_store = cpp_store_expr(state_enc, "sf[col]");
+    let eff_k_heads = if num_k_heads == 0 {
+        num_heads
+    } else {
+        num_k_heads
+    };
+    let head_ratio = (num_heads / eff_k_heads).max(1);
+
+    let mut params = vec![
+        "const uint16_t* q".to_owned(),
+        "const uint16_t* k".to_owned(),
+        "const uint16_t* v".to_owned(),
+        "const float* alpha_gate".to_owned(),
+        "const float* beta_gate".to_owned(),
+        format!("{st_ty}* state"),
+        "float* out".to_owned(),
+    ];
+    if gated_rmsnorm {
+        params.push("const uint16_t* z_gate".to_owned());
+        params.push("const uint16_t* norm_weight".to_owned());
+    }
+
     let _ = writeln!(
         out,
-        "extern \"C\" {}void {sym}(\n\
-             const uint16_t* q,\n\
-             const uint16_t* k,\n\
-             const uint16_t* v,\n\
-             const float* alpha_gate,\n\
-             const float* beta_gate,\n\
-             {st_ty}* state,\n\
-             float* out\n\
-         ) {{\n\
+        "extern \"C\" {}void {sym}(\n    {}\n) {{\n\
              constexpr int kHeadDim = {head_dim};\n\
              constexpr int kNumHeads = {num_heads};\n\
-             std::vector<float> kf(kHeadDim), qf(kHeadDim), sf(kHeadDim);\n\
+             constexpr int kHeadRatio = {head_ratio};\n\
+             std::vector<float> kf(kHeadDim), qf(kHeadDim), sf(kHeadDim), of(kHeadDim);\n\
              const float inv_block_scale = 1.0f;\n\
              const uint8_t block_ue8m0 = 127u;\n\
              (void)inv_block_scale; (void)block_ue8m0;\n\
              for (int h = 0; h < kNumHeads; ++h) {{\n\
+                 const int k_head = h / kHeadRatio;\n\
                  for (int d = 0; d < kHeadDim; ++d) {{\n\
-                     kf[d] = bf16_to_f32(k[h * kHeadDim + d]);\n\
-                     qf[d] = bf16_to_f32(q[h * kHeadDim + d]);\n\
-                 }}\n\
-                 const float alpha = alpha_gate[h];\n\
-                 const float beta = beta_gate[h];\n\
-                 for (int row = 0; row < kHeadDim; ++row) {{\n\
-                     const size_t s_base = static_cast<size_t>((h * kHeadDim + row) * kHeadDim);\n\
-                     for (int col = 0; col < kHeadDim; ++col) sf[col] = static_cast<float>(state[s_base + col]);\n\
-                     const float pred = simd_dot_f32(sf.data(), kf.data(), kHeadDim);\n\
-                     const float delta = beta * (bf16_to_f32(v[h * kHeadDim + row]) - pred);\n\
-                     for (int col = 0; col < kHeadDim; ++col) {{\n\
-                         sf[col] = alpha * sf[col] + delta * kf[col];\n\
-                         state[s_base + col] = static_cast<{st_ty}>(sf[col]);\n\
-                     }}\n\
-                     float val = simd_dot_f32(sf.data(), qf.data(), kHeadDim);\n\
-                     const size_t out_idx = static_cast<size_t>(h * kHeadDim + row);",
-        target_attr(arch)
+                     kf[d] = bf16_to_f32(k[k_head * kHeadDim + d]);\n\
+                     qf[d] = bf16_to_f32(q[k_head * kHeadDim + d]);\n\
+                 }}",
+        target_attr(arch),
+        params.join(",\n    ")
     );
+    if l2_norm_qk {
+        let _ = writeln!(
+            out,
+            "        const float inv_k = 1.0f / std::sqrt(simd_dot_f32(kf.data(), kf.data(), kHeadDim) + 1.0e-6f);\n\
+             const float inv_q = 1.0f / std::sqrt(simd_dot_f32(qf.data(), qf.data(), kHeadDim) + 1.0e-6f);\n\
+             for (int d = 0; d < kHeadDim; ++d) {{ kf[d] *= inv_k; qf[d] *= inv_q; }}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "        const float alpha = alpha_gate[h];\n\
+         const float beta = beta_gate[h];\n\
+         for (int row = 0; row < kHeadDim; ++row) {{\n\
+             const size_t s_base = static_cast<size_t>((h * kHeadDim + row) * kHeadDim);\n\
+             for (int col = 0; col < kHeadDim; ++col) sf[col] = alpha * {st_load}(state[s_base + col]);\n\
+             const float pred = simd_dot_f32(sf.data(), kf.data(), kHeadDim);\n\
+             const float delta = beta * (bf16_to_f32(v[h * kHeadDim + row]) - pred);\n\
+             for (int col = 0; col < kHeadDim; ++col) {{\n\
+                 sf[col] += delta * kf[col];\n\
+                 state[s_base + col] = {st_store};\n\
+             }}\n\
+             of[row] = simd_dot_f32(sf.data(), qf.data(), kHeadDim);\n\
+         }}"
+    );
+    if gated_rmsnorm {
+        let _ = writeln!(
+            out,
+            "        const float inv_rms = 1.0f / std::sqrt(simd_dot_f32(of.data(), of.data(), kHeadDim) / static_cast<float>(kHeadDim) + 1.0e-6f);\n\
+             for (int row = 0; row < kHeadDim; ++row) {{\n\
+                 const float z_val = bf16_to_f32(z_gate[h * kHeadDim + row]);\n\
+                 float val = of[row] * inv_rms * bf16_to_f32(norm_weight[row]) * silu_f32(z_val);\n\
+                 const size_t out_idx = static_cast<size_t>(h * kHeadDim + row);"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "        for (int row = 0; row < kHeadDim; ++row) {{\n\
+                 float val = of[row];\n\
+                 const size_t out_idx = static_cast<size_t>(h * kHeadDim + row);"
+        );
+    }
     let epilogue_ctx = EpilogueContext {
         acc: "val",
         gate: "val",
@@ -996,6 +1603,304 @@ fn emit_recurrent_gdn(
     };
     out.push_str(&emit_cpu_epilogue(&program.epilogue, &epilogue_ctx));
     let _ = writeln!(out, "        }}\n    }}\n}}");
+    [1, 1, 1]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Passes unpacked KernelBody::CausalConv1dStep fields directly for C++ SIMD codegen."
+)]
+fn emit_causal_conv1d(
+    out: &mut String,
+    sym: &str,
+    channels: usize,
+    kernel_size: usize,
+    silu: bool,
+    act_enc: QuantEncoding,
+    program: &KernelProgram,
+    arch: TargetArch,
+    req: EpilogueRequirements,
+) -> [u32; 3] {
+    let act_ty = act_enc.cpp_storage_type();
+    let act_load = cpp_load_fn(act_enc);
+    let _ = writeln!(
+        out,
+        "extern \"C\" {}void {sym}(\n\
+             const {act_ty}* x,\n\
+             const float* weight,\n\
+             const float* bias,\n\
+             float* conv_state,\n\
+             {act_ty}* out\n\
+         ) {{\n\
+             constexpr int kChannels = {channels};\n\
+             constexpr int kKernelSize = {kernel_size};\n\
+             const float inv_block_scale = 1.0f;\n\
+             const uint8_t block_ue8m0 = 127u;\n\
+             (void)inv_block_scale; (void)block_ue8m0;\n\
+             for (int c = 0; c < kChannels; ++c) {{\n\
+                 float acc = bias ? bias[c] : 0.0f;\n\
+                 const int w_base = c * kKernelSize;",
+        target_attr(arch)
+    );
+    if kernel_size > 1 {
+        let state_len = kernel_size - 1;
+        let _ = writeln!(
+            out,
+            "        const int st_base = c * {state_len};\n\
+             for (int k = 0; k < {state_len}; ++k) {{\n\
+                 const float s_k = conv_state[st_base + k];\n\
+                 acc += s_k * weight[w_base + k];\n\
+                 if (k + 1 < {state_len}) conv_state[st_base + k] = conv_state[st_base + k + 1];\n\
+             }}\n\
+             const float x_cur = {act_load}(x[c]);\n\
+             acc += x_cur * weight[w_base + {state_len}];\n\
+             conv_state[st_base + {}] = x_cur;",
+            state_len - 1
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "        (void)conv_state;\n\
+             const float x_cur = {act_load}(x[c]);\n\
+             acc += x_cur * weight[w_base];"
+        );
+    }
+    if silu {
+        let _ = writeln!(out, "        acc = silu_f32(acc);");
+    }
+    let _ = writeln!(
+        out,
+        "        const size_t out_idx = static_cast<size_t>(c);"
+    );
+    let epilogue_ctx = EpilogueContext {
+        acc: "acc",
+        gate: "acc",
+        outer_scale: "1.0f",
+        residual_expr: "0.0f",
+        bias_expr: "0.0f",
+        scatter_weight: "1.0f",
+        out_buf: "out",
+        out_scale_buf: "nullptr",
+        out_idx: "out_idx",
+        default_out_enc: req.quantize_out.unwrap_or(act_enc),
+        indent: "        ",
+    };
+    out.push_str(&emit_cpu_epilogue(&program.epilogue, &epilogue_ctx));
+    let _ = writeln!(out, "    }}\n}}");
+    [1, 1, 1]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Passes unpacked KernelBody::RecurrentSsmStep fields directly for C++ SIMD codegen."
+)]
+fn emit_recurrent_ssm(
+    out: &mut String,
+    sym: &str,
+    num_heads: usize,
+    head_dim: usize,
+    d_state: usize,
+    state_enc: QuantEncoding,
+    program: &KernelProgram,
+    arch: TargetArch,
+    req: EpilogueRequirements,
+) -> [u32; 3] {
+    let st_ty = state_enc.cpp_storage_type();
+    let st_load = cpp_load_fn(state_enc);
+    let st_store = cpp_store_expr(state_enc, "hf[s]");
+    let _ = writeln!(
+        out,
+        "extern \"C\" {}void {sym}(\n\
+             const uint16_t* x,\n\
+             const float* dt_in,\n\
+             const float* dt_bias,\n\
+             const float* a_param,\n\
+             const float* b_in,\n\
+             const float* c_in,\n\
+             const float* d_skip,\n\
+             {st_ty}* state,\n\
+             float* out\n\
+         ) {{\n\
+             constexpr int kNumHeads = {num_heads};\n\
+             constexpr int kHeadDim = {head_dim};\n\
+             constexpr int kDState = {d_state};\n\
+             const float inv_block_scale = 1.0f;\n\
+             const uint8_t block_ue8m0 = 127u;\n\
+             (void)inv_block_scale; (void)block_ue8m0;\n\
+             std::vector<float> hf(kDState);\n\
+             for (int h = 0; h < kNumHeads; ++h) {{\n\
+                 const float dt = softplus_f32(dt_in[h] + dt_bias[h]);\n\
+                 const float decay = std::exp(a_param[h] * dt);\n\
+                 const float d_val = d_skip[h];\n\
+                 const float* b_h = b_in + h * kDState;\n\
+                 const float* c_h = c_in + h * kDState;\n\
+                 for (int p = 0; p < kHeadDim; ++p) {{\n\
+                     const float x_val = bf16_to_f32(x[h * kHeadDim + p]);\n\
+                     const float dt_x = dt * x_val;\n\
+                     const size_t s_base = (static_cast<size_t>(h) * kHeadDim + p) * kDState;\n\
+                     for (int s = 0; s < kDState; ++s) {{\n\
+                         hf[s] = decay * {st_load}(state[s_base + s]) + dt_x * b_h[s];\n\
+                         state[s_base + s] = {st_store};\n\
+                     }}\n\
+                     float y = d_val * x_val + simd_dot_f32(c_h, hf.data(), kDState);\n\
+                     const size_t out_idx = static_cast<size_t>(h * kHeadDim + p);",
+        target_attr(arch)
+    );
+    let epilogue_ctx = EpilogueContext {
+        acc: "y",
+        gate: "y",
+        outer_scale: "1.0f",
+        residual_expr: "0.0f",
+        bias_expr: "0.0f",
+        scatter_weight: "1.0f",
+        out_buf: "out",
+        out_scale_buf: "nullptr",
+        out_idx: "out_idx",
+        default_out_enc: req.quantize_out.unwrap_or(QuantEncoding::F32),
+        indent: "            ",
+    };
+    out.push_str(&emit_cpu_epilogue(&program.epilogue, &epilogue_ctx));
+    let _ = writeln!(out, "        }}\n    }}\n}}");
+    [1, 1, 1]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Passes unpacked KernelBody::RopeQkNormKvWrite fields directly for C++ SIMD codegen."
+)]
+fn emit_rope_qknorm_kv_write(
+    out: &mut String,
+    sym: &str,
+    head_dim: usize,
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    rot_dim: usize,
+    rope_theta: f32,
+    one_plus_weight: bool,
+    qk_norm: bool,
+    kv_enc: QuantEncoding,
+    _program: &KernelProgram,
+    arch: TargetArch,
+    _req: EpilogueRequirements,
+) -> [u32; 3] {
+    let kv_ty = kv_enc.cpp_storage_type();
+    let is_fp8 = matches!(kv_enc, QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8);
+    let mut params = vec![
+        "uint16_t* q".to_owned(),
+        "const uint16_t* k".to_owned(),
+        "const uint16_t* v".to_owned(),
+    ];
+    if qk_norm {
+        params.push("const uint16_t* q_norm_w".to_owned());
+        params.push("const uint16_t* k_norm_w".to_owned());
+    }
+    params.push(format!("{kv_ty}* k_cache"));
+    params.push(format!("{kv_ty}* v_cache"));
+    params.push("float* kv_scales".to_owned());
+    params.push("int pos".to_owned());
+    params.push("float eps".to_owned());
+
+    let _ = writeln!(
+        out,
+        "extern \"C\" {}void {sym}(\n    {}\n) {{\n\
+             constexpr int kHeadDim = {head_dim};\n\
+             constexpr int kNumQHeads = {num_q_heads};\n\
+             constexpr int kNumKvHeads = {num_kv_heads};\n\
+             constexpr int kRotDim = {rot_dim};\n\
+             constexpr int kHalfRot = kRotDim / 2;\n\
+             constexpr float kRopeTheta = {rope_theta:?}f;\n\
+             (void)kHalfRot; (void)kRopeTheta; (void)eps;\n\
+             std::vector<float> buf(kHeadDim), vbuf(kHeadDim);\n\
+             auto apply_rope = [&](std::vector<float>& vec) {{\n\
+                 for (int i = 0; i < kHalfRot; ++i) {{\n\
+                     const float freq = std::pow(kRopeTheta, -2.0f * static_cast<float>(i) / static_cast<float>(kRotDim));\n\
+                     const float angle = static_cast<float>(pos) * freq;\n\
+                     const float s = std::sin(angle);\n\
+                     const float c = std::cos(angle);\n\
+                     const float x0 = vec[i];\n\
+                     const float x1 = vec[i + kHalfRot];\n\
+                     vec[i] = x0 * c - x1 * s;\n\
+                     vec[i + kHalfRot] = x0 * s + x1 * c;\n\
+                 }}\n\
+             }};",
+        target_attr(arch),
+        params.join(",\n    ")
+    );
+
+    let q_norm_block = if qk_norm {
+        let w_expr = if one_plus_weight {
+            "(1.0f + bf16_to_f32(q_norm_w[d]))"
+        } else {
+            "bf16_to_f32(q_norm_w[d])"
+        };
+        format!(
+            "        const float inv_rms = 1.0f / std::sqrt(simd_dot_f32(buf.data(), buf.data(), kHeadDim) / static_cast<float>(kHeadDim) + eps);\n\
+             for (int d = 0; d < kHeadDim; ++d) buf[d] *= inv_rms * {w_expr};"
+        )
+    } else {
+        String::new()
+    };
+    let k_norm_block = if qk_norm {
+        let w_expr = if one_plus_weight {
+            "(1.0f + bf16_to_f32(k_norm_w[d]))"
+        } else {
+            "bf16_to_f32(k_norm_w[d])"
+        };
+        format!(
+            "        const float inv_rms = 1.0f / std::sqrt(simd_dot_f32(buf.data(), buf.data(), kHeadDim) / static_cast<float>(kHeadDim) + eps);\n\
+             for (int d = 0; d < kHeadDim; ++d) buf[d] *= inv_rms * {w_expr};"
+        )
+    } else {
+        String::new()
+    };
+
+    let _ = writeln!(
+        out,
+        "    for (int qh = 0; qh < kNumQHeads; ++qh) {{\n\
+             for (int d = 0; d < kHeadDim; ++d) buf[d] = bf16_to_f32(q[qh * kHeadDim + d]);\n\
+             {q_norm_block}\n\
+             if (kHalfRot > 0) apply_rope(buf);\n\
+             for (int d = 0; d < kHeadDim; ++d) q[qh * kHeadDim + d] = f32_to_bf16_bits(buf[d]);\n\
+         }}\n\
+         for (int kvh = 0; kvh < kNumKvHeads; ++kvh) {{\n\
+             for (int d = 0; d < kHeadDim; ++d) {{\n\
+                 buf[d] = bf16_to_f32(k[kvh * kHeadDim + d]);\n\
+                 vbuf[d] = bf16_to_f32(v[kvh * kHeadDim + d]);\n\
+             }}\n\
+             {k_norm_block}\n\
+             if (kHalfRot > 0) apply_rope(buf);\n\
+             const size_t kv_base = (static_cast<size_t>(pos) * kNumKvHeads + kvh) * kHeadDim;"
+    );
+
+    if is_fp8 {
+        let k_st = cpp_store_expr(kv_enc, "buf[d] * inv_sc");
+        let v_st = cpp_store_expr(kv_enc, "vbuf[d] * inv_sc");
+        let _ = writeln!(
+            out,
+            "        float amax = 0.0f;\n\
+             for (int d = 0; d < kHeadDim; ++d) amax = std::max(amax, std::max(std::fabs(buf[d]), std::fabs(vbuf[d])));\n\
+             const float sc = std::max(amax / 448.0f, 1.0e-6f);\n\
+             const float inv_sc = 1.0f / sc;\n\
+             if (kv_scales) kv_scales[static_cast<size_t>(pos) * kNumKvHeads + kvh] = sc;\n\
+             for (int d = 0; d < kHeadDim; ++d) {{\n\
+                 k_cache[kv_base + d] = {k_st};\n\
+                 v_cache[kv_base + d] = {v_st};\n\
+             }}"
+        );
+    } else {
+        let k_st = cpp_store_expr(kv_enc, "buf[d]");
+        let v_st = cpp_store_expr(kv_enc, "vbuf[d]");
+        let _ = writeln!(
+            out,
+            "        if (kv_scales) kv_scales[static_cast<size_t>(pos) * kNumKvHeads + kvh] = 1.0f;\n\
+             for (int d = 0; d < kHeadDim; ++d) {{\n\
+                 k_cache[kv_base + d] = {k_st};\n\
+                 v_cache[kv_base + d] = {v_st};\n\
+             }}"
+        );
+    }
+    let _ = writeln!(out, "    }}\n}}");
     [1, 1, 1]
 }
 

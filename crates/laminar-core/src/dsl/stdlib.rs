@@ -307,8 +307,14 @@ fn classify_program(program: &KernelProgram) -> (String, Vec<String>) {
         KernelBody::RmsNorm { .. } => "norm",
         KernelBody::SwiGluFused { .. } => "swiglu",
         KernelBody::MoeCombine { .. } => "moe",
-        KernelBody::AttentionDecode { .. } => "attention",
-        KernelBody::RecurrentGdnStep { .. } => "recurrent",
+        KernelBody::AttentionDecode { .. }
+        | KernelBody::AttentionSplitReduce { .. }
+        | KernelBody::AttentionPrefill { .. }
+        | KernelBody::MlaDecode { .. }
+        | KernelBody::RopeQkNormKvWrite { .. } => "attention",
+        KernelBody::RecurrentGdnStep { .. }
+        | KernelBody::CausalConv1dStep { .. }
+        | KernelBody::RecurrentSsmStep { .. } => "recurrent",
         KernelBody::Custom(custom) => {
             tags.push("custom".to_owned());
             if custom.op_name.contains("gemv") {
