@@ -741,6 +741,17 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
              return r;\n\
          }}\n\
          \n\
+         // Transposes a 16-row x 8-col FP8 tile in-place across 4-lane quads (xor 4, xor 8) into\n\
+         // mma.m16n8k32 fragment layout using only 2 shfl + 2 prmt: lane (g=lane>>2, q=lane&3)\n\
+         // loads row r_t = q*4 + (g&3), cols (g&4)+0..3 and receives [M(q*4+0..3, g)].\n\
+         __device__ __forceinline__ uint32_t transpose_fp8_8x16_frag(uint32_t v, int lane) {{\n\
+             const int g_lo = (lane >> 2) & 3;\n\
+             const uint32_t v1 = __shfl_xor_sync(0xffffffffu, v, 4);\n\
+             const uint32_t t = (g_lo & 1) ? prmt_b32(v1, v, 0x7351u) : prmt_b32(v, v1, 0x6240u);\n\
+             const uint32_t t2 = __shfl_xor_sync(0xffffffffu, t, 8);\n\
+             return (g_lo & 2) ? prmt_b32(t2, t, 0x7632u) : prmt_b32(t, t2, 0x5410u);\n\
+         }}\n\
+         \n\
          __device__ __forceinline__ uint32_t bf16x2_mul(uint32_t a, uint32_t b) {{\n\
              __nv_bfloat162 ha = *reinterpret_cast<const __nv_bfloat162*>(&a);\n\
              __nv_bfloat162 hb = *reinterpret_cast<const __nv_bfloat162*>(&b);\n\
@@ -1988,11 +1999,8 @@ fn emit_tiled_gemm(
             req,
         );
     }
-    let is_fp8_nt = act_enc == QuantEncoding::Fp8E4m3
-        && weight_enc == QuantEncoding::Fp8E4m3
-        && !trans_a
-        && trans_b;
-    if is_fp8_nt {
+    let is_fp8 = act_enc == QuantEncoding::Fp8E4m3 && weight_enc == QuantEncoding::Fp8E4m3;
+    if is_fp8 {
         return emit_tiled_gemm_fp8_sm89(
             out,
             sym,
@@ -2000,6 +2008,8 @@ fn emit_tiled_gemm(
             n,
             k,
             out_enc,
+            trans_a,
+            trans_b,
             accumulate,
             program,
             is_sm89,
@@ -2855,7 +2865,8 @@ fn emit_cuda_gemm_epilogue_store(
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "Emits native Ada sm_89 / Blackwell sm_120a FP8 E4M3 m16n8k32 Tensor Core GEMM with CUTLASS-pipelined unrolled cp.async + ldmatrix."
+    clippy::fn_params_excessive_bools,
+    reason = "Emits native Ada sm_89 / Blackwell sm_120a FP8 E4M3 m16n8k32 Tensor Core GEMM across NT/NN/TN/TT + accumulate."
 )]
 fn emit_tiled_gemm_fp8_sm89(
     out: &mut String,
@@ -2864,6 +2875,8 @@ fn emit_tiled_gemm_fp8_sm89(
     n: usize,
     k: usize,
     out_enc: QuantEncoding,
+    trans_a: bool,
+    trans_b: bool,
     accumulate: bool,
     program: &KernelProgram,
     is_sm89: bool,
@@ -2884,10 +2897,16 @@ fn emit_tiled_gemm_fp8_sm89(
     let sub_n = (tn / 8) / warp_cols;
     let active_warps = warp_rows * warp_cols;
     let chunks_k = tk / 16;
+    let chunks_m = (tm / 16).max(1);
+    let chunks_n = (tn / 16).max(1);
     let swizzle_k = swizzle_expr_for_chunks(chunks_k);
+    let swizzle_m = swizzle_expr_for_chunks(chunks_m);
+    let swizzle_n = swizzle_expr_for_chunks(chunks_n);
     let total_smem_bytes = (stages as usize) * ((tm + tn) as usize) * (tk as usize);
     let use_dynamic_smem = total_smem_bytes > 49_152;
     let k_steps = tk / 32;
+    let ta_lit = if trans_a { "true" } else { "false" };
+    let tb_lit = if trans_b { "true" } else { "false" };
 
     let grid_x = (n as u32).div_ceil(tn);
     let grid_y = (m as u32).div_ceil(tm);
@@ -2944,12 +2963,26 @@ fn emit_tiled_gemm_fp8_sm89(
         launch_bounds_attr(sched),
         params.join(",\n    ")
     );
+    let lhs_swizzle_decl = if trans_a {
+        format!("         auto swizzle_m = [](int r, int c8) -> int {{ return {swizzle_m}; }};\n")
+    } else {
+        String::new()
+    };
+    let rhs_swizzle_decl = if trans_b {
+        String::new()
+    } else {
+        format!("         auto swizzle_n = [](int r, int c8) -> int {{ return {swizzle_n}; }};\n")
+    };
     let _ = writeln!(
         out,
         "    constexpr int kTileM = {tm};\n\
          constexpr int kTileN = {tn};\n\
          constexpr int kTileK = {tk};\n\
          constexpr int kChunksK = {chunks_k};\n\
+         constexpr int kChunksM = {chunks_m};\n\
+         constexpr int kChunksN = {chunks_n};\n\
+         constexpr bool kTransA = {ta_lit};\n\
+         constexpr bool kTransB = {tb_lit};\n\
          constexpr int kStages = {stages};\n\
          constexpr int kBlockThreads = {};\n\
          constexpr int kSubM = {sub_m};\n\
@@ -2973,6 +3006,9 @@ fn emit_tiled_gemm_fp8_sm89(
          const int warp = tid >> 5;\n\
          const int lane = tid & 31;\n\
          auto swizzle_k = [](int r, int c8) -> int {{ return {swizzle_k}; }};\n\
+{lhs_swizzle_decl}\
+{rhs_swizzle_decl}\
+         (void)kChunksM; (void)kChunksN; (void)kTransA; (void)kTransB;\n\
          {smem_decl}",
         sched.block_threads
     );
@@ -2987,7 +3023,9 @@ fn emit_tiled_gemm_fp8_sm89(
     let use_fast = active_warps == num_warps
         && (sub_m * sub_n) <= 8
         && lhs_tile_vecs.is_multiple_of(sched.block_threads)
-        && rhs_tile_vecs.is_multiple_of(sched.block_threads);
+        && rhs_tile_vecs.is_multiple_of(sched.block_threads)
+        && (!trans_a || tm.is_multiple_of(16))
+        && (trans_b || tn.is_multiple_of(16));
     let pending = stages.saturating_sub(2);
 
     let _ = writeln!(
@@ -3012,30 +3050,153 @@ fn emit_tiled_gemm_fp8_sm89(
     if use_fast {
         let lhs_vecs_pt = lhs_tile_vecs / sched.block_threads;
         let rhs_vecs_pt = rhs_tile_vecs / sched.block_threads;
-        let b_loads = sub_n.div_ceil(2);
-        let odd_b_init = if sub_n.is_multiple_of(2) {
-            ""
+        let b_loads = if trans_b { sub_n.div_ceil(2) } else { sub_n };
+        let a_cp_init = if trans_a {
+            "                     const int r = v / kChunksM;\n\
+                     const int c8 = v % kChunksM;\n\
+                     const int sc8 = swizzle_m(r, c8);\n\
+                     a_cp_smem[i] = smem_a_base + static_cast<uint32_t>((r * kChunksM + sc8) * 16);\n\
+                     a_cp_ptr[i] = a + static_cast<size_t>(r) * M + (tile_m0 + c8 * 16);"
         } else {
-            "                 {\n\
+            "                     const int r = v / kChunksK;\n\
+                     const int c8 = v % kChunksK;\n\
+                     const int sc8 = swizzle_k(r, c8);\n\
+                     a_cp_smem[i] = smem_a_base + static_cast<uint32_t>((r * kChunksK + sc8) * 16);\n\
+                     a_cp_ptr[i] = a + static_cast<size_t>(tile_m0 + r) * K + c8 * 16;"
+        };
+        let b_cp_init = if trans_b {
+            "                     const int r = v / kChunksK;\n\
+                     const int c8 = v % kChunksK;\n\
+                     const int sc8 = swizzle_k(r, c8);\n\
+                     b_cp_smem[i] = smem_b_base + static_cast<uint32_t>((r * kChunksK + sc8) * 16);\n\
+                     b_cp_ptr[i] = b + static_cast<size_t>(tile_n0 + r) * K + c8 * 16;"
+        } else {
+            "                     const int r = v / kChunksN;\n\
+                     const int c8 = v % kChunksN;\n\
+                     const int sc8 = swizzle_n(r, c8);\n\
+                     b_cp_smem[i] = smem_b_base + static_cast<uint32_t>((r * kChunksN + sc8) * 16);\n\
+                     b_cp_ptr[i] = b + static_cast<size_t>(r) * N + (tile_n0 + c8 * 16);"
+        };
+        let a_cp_step = if trans_a {
+            "static_cast<size_t>(kTileK) * M"
+        } else {
+            "kTileK"
+        };
+        let b_cp_step = if trans_b {
+            "kTileK"
+        } else {
+            "static_cast<size_t>(kTileK) * N"
+        };
+        let a_ld_init = if trans_a {
+            "                 uint32_t a_ld_base[kSubM * 2];\n\
+                 {\n\
+                     const int r_t = (lane & 3) * 4 + ((lane >> 2) & 3);\n\
+                     const int col_in8 = (lane >> 4) * 4;\n\
+                     #pragma unroll\n\
+                     for (int mi = 0; mi < kSubM; ++mi) {\n\
+                         #pragma unroll\n\
+                         for (int mh = 0; mh < 2; ++mh) {\n\
+                             const int col_b = warp_m0 + mi * 16 + mh * 8 + col_in8;\n\
+                             const int sc16 = swizzle_m(r_t, col_b >> 4);\n\
+                             a_ld_base[mi * 2 + mh] = smem_a_base + static_cast<uint32_t>((r_t * kChunksM + sc16) * 16 + (col_b & 15));\n\
+                         }\n\
+                     }\n\
+                 }"
+        } else {
+            "                 uint32_t a_ld_base[kSubM];\n\
+                 #pragma unroll\n\
+                 for (int mi = 0; mi < kSubM; ++mi) {\n\
+                     const int ar = warp_m0 + mi * 16 + a_lane_row;\n\
+                     const int asc8 = swizzle_k(ar, a_lane_c8);\n\
+                     a_ld_base[mi] = smem_a_base + static_cast<uint32_t>((ar * kChunksK + asc8) * 16);\n\
+                 }"
+        };
+        let b_ld_init = if trans_b {
+            let odd_b = if sub_n.is_multiple_of(2) {
+                ""
+            } else {
+                "                 {\n\
                      const int br = warp_n0 + (kSubN - 1) * 8 + (lane & 7);\n\
                      const int bsc8 = swizzle_k(br, b_lane_c8);\n\
                      b_ld_base[kBLoads - 1] = smem_b_base + static_cast<uint32_t>((br * kChunksK + bsc8) * 16);\n\
-                 }\n"
-        };
-        let odd_b_load = if sub_n.is_multiple_of(2) {
-            ""
+                 }"
+            };
+            format!(
+                "                 uint32_t b_ld_base[kBLoads];\n\
+                 #pragma unroll\n\
+                 for (int bi = 0; bi < kSubN / 2; ++bi) {{\n\
+                     const int br = warp_n0 + bi * 16 + b_lane_row4;\n\
+                     const int bsc8 = swizzle_k(br, b_lane_c8);\n\
+                     b_ld_base[bi] = smem_b_base + static_cast<uint32_t>((br * kChunksK + bsc8) * 16);\n\
+                 }}\n\
+{odd_b}"
+            )
         } else {
-            "                     siphon_dsl::ldmatrix_x2_smem(fb[buf][kSubN - 1], (b_ld_base[kBLoads - 1] + b_soff) ^ (ks_idx * 32u));\n"
+            "                 uint32_t b_ld_base[kSubN];\n\
+                 {\n\
+                     const int r_t = (lane & 3) * 4 + ((lane >> 2) & 3);\n\
+                     const int col_in8 = (lane >> 4) * 4;\n\
+                     #pragma unroll\n\
+                     for (int ni = 0; ni < kSubN; ++ni) {\n\
+                         const int col_b = warp_n0 + ni * 8 + col_in8;\n\
+                         const int sc16 = swizzle_n(r_t, col_b >> 4);\n\
+                         b_ld_base[ni] = smem_b_base + static_cast<uint32_t>((r_t * kChunksN + sc16) * 16 + (col_b & 15));\n\
+                     }\n\
+                 }"
+            .to_owned()
+        };
+        let a_frag_load = if trans_a {
+            "                     const uint32_t a_koff = a_soff + ks_idx * static_cast<uint32_t>(32 * kTileM);\n\
+                     constexpr uint32_t kAK16Bytes = static_cast<uint32_t>(16 * kTileM);\n\
+                     #pragma unroll\n\
+                     for (int mi = 0; mi < kSubM; ++mi) {\n\
+                         fa[buf][mi][0] = siphon_dsl::transpose_fp8_8x16_frag(siphon_dsl::lds_u32_smem(a_ld_base[mi * 2]     + a_koff), lane);\n\
+                         fa[buf][mi][1] = siphon_dsl::transpose_fp8_8x16_frag(siphon_dsl::lds_u32_smem(a_ld_base[mi * 2 + 1] + a_koff), lane);\n\
+                         fa[buf][mi][2] = siphon_dsl::transpose_fp8_8x16_frag(siphon_dsl::lds_u32_smem(a_ld_base[mi * 2]     + a_koff + kAK16Bytes), lane);\n\
+                         fa[buf][mi][3] = siphon_dsl::transpose_fp8_8x16_frag(siphon_dsl::lds_u32_smem(a_ld_base[mi * 2 + 1] + a_koff + kAK16Bytes), lane);\n\
+                     }"
+        } else {
+            "                     #pragma unroll\n\
+                     for (int mi = 0; mi < kSubM; ++mi) {\n\
+                         siphon_dsl::ldmatrix_x4_smem(fa[buf][mi], (a_ld_base[mi] + a_soff) ^ (ks_idx * 32u));\n\
+                     }"
+        };
+        let b_frag_load = if trans_b {
+            let odd_b = if sub_n.is_multiple_of(2) {
+                ""
+            } else {
+                "                     siphon_dsl::ldmatrix_x2_smem(fb[buf][kSubN - 1], (b_ld_base[kBLoads - 1] + b_soff) ^ (ks_idx * 32u));"
+            };
+            format!(
+                "                     #pragma unroll\n\
+                     for (int bi = 0; bi < kSubN / 2; ++bi) {{\n\
+                         uint32_t fb4[4];\n\
+                         siphon_dsl::ldmatrix_x4_smem(fb4, (b_ld_base[bi] + b_soff) ^ (ks_idx * 32u));\n\
+                         fb[buf][bi * 2][0] = fb4[0]; fb[buf][bi * 2][1] = fb4[1];\n\
+                         fb[buf][bi * 2 + 1][0] = fb4[2]; fb[buf][bi * 2 + 1][1] = fb4[3];\n\
+                     }}\n\
+{odd_b}"
+            )
+        } else {
+            "                     const uint32_t b_koff = b_soff + ks_idx * static_cast<uint32_t>(32 * kTileN);\n\
+                     constexpr uint32_t kBK16Bytes = static_cast<uint32_t>(16 * kTileN);\n\
+                     #pragma unroll\n\
+                     for (int ni = 0; ni < kSubN; ++ni) {\n\
+                         fb[buf][ni][0] = siphon_dsl::transpose_fp8_8x16_frag(siphon_dsl::lds_u32_smem(b_ld_base[ni] + b_koff), lane);\n\
+                         fb[buf][ni][1] = siphon_dsl::transpose_fp8_8x16_frag(siphon_dsl::lds_u32_smem(b_ld_base[ni] + b_koff + kBK16Bytes), lane);\n\
+                     }"
+            .to_owned()
         };
         let _ = writeln!(
             out,
-            "\n    // Native Ada sm_89 / Blackwell sm_120a FP8 E4M3 m16n8k32 CUTLASS-pipelined unrolled mainloop (354 TF/s ceiling).\n\
+            "\n    // Native Ada sm_89 / Blackwell sm_120a FP8 E4M3 m16n8k32 CUTLASS-pipelined unrolled mainloop (NT/NN/TN/TT, 354 TF/s ceiling).\n\
              const bool full_m = (tile_m0 + kTileM <= M);\n\
              const bool full_n = (tile_n0 + kTileN <= N);\n\
-             if (full_m && full_n && ((K % kTileK) == 0) && num_k_tiles >= kStages) {{\n\
+             if (full_m && full_n && ((K % kTileK) == 0) && (!kTransA || ((M & 15) == 0)) && (kTransB || ((N & 15) == 0)) && num_k_tiles >= kStages) {{\n\
                  constexpr int kAVecsPT = {lhs_vecs_pt};\n\
                  constexpr int kBVecsPT = {rhs_vecs_pt};\n\
                  constexpr int kBLoads = {b_loads};\n\
+                 (void)kBLoads;\n\
                  constexpr uint32_t kStageABytes = kTileM * kTileK;\n\
                  constexpr uint32_t kStageBBytes = kTileN * kTileK;\n\
                  const uint32_t smem_a_base = siphon_dsl::smem_addr(&smem_a[0][0]);\n\
@@ -3045,66 +3206,35 @@ fn emit_tiled_gemm_fp8_sm89(
                  #pragma unroll\n\
                  for (int i = 0; i < kAVecsPT; ++i) {{\n\
                      const int v = tid + i * kBlockThreads;\n\
-                     const int r = v / kChunksK;\n\
-                     const int c8 = v % kChunksK;\n\
-                     const int sc8 = swizzle_k(r, c8);\n\
-                     a_cp_smem[i] = smem_a_base + static_cast<uint32_t>((r * kChunksK + sc8) * 16);\n\
-                     a_cp_ptr[i] = a + static_cast<size_t>(tile_m0 + r) * K + c8 * 16;\n\
+{a_cp_init}\n\
                  }}\n\
                  uint32_t b_cp_smem[kBVecsPT];\n\
                  const uint8_t* b_cp_ptr[kBVecsPT];\n\
                  #pragma unroll\n\
                  for (int i = 0; i < kBVecsPT; ++i) {{\n\
                      const int v = tid + i * kBlockThreads;\n\
-                     const int r = v / kChunksK;\n\
-                     const int c8 = v % kChunksK;\n\
-                     const int sc8 = swizzle_k(r, c8);\n\
-                     b_cp_smem[i] = smem_b_base + static_cast<uint32_t>((r * kChunksK + sc8) * 16);\n\
-                     b_cp_ptr[i] = b + static_cast<size_t>(tile_n0 + r) * K + c8 * 16;\n\
+{b_cp_init}\n\
                  }}\n\
-                 uint32_t a_ld_base[kSubM];\n\
-                 #pragma unroll\n\
-                 for (int mi = 0; mi < kSubM; ++mi) {{\n\
-                     const int ar = warp_m0 + mi * 16 + a_lane_row;\n\
-                     const int asc8 = swizzle_k(ar, a_lane_c8);\n\
-                     a_ld_base[mi] = smem_a_base + static_cast<uint32_t>((ar * kChunksK + asc8) * 16);\n\
-                 }}\n\
-                 uint32_t b_ld_base[kBLoads];\n\
-                 #pragma unroll\n\
-                 for (int bi = 0; bi < kSubN / 2; ++bi) {{\n\
-                     const int br = warp_n0 + bi * 16 + b_lane_row4;\n\
-                     const int bsc8 = swizzle_k(br, b_lane_c8);\n\
-                     b_ld_base[bi] = smem_b_base + static_cast<uint32_t>((br * kChunksK + bsc8) * 16);\n\
-                 }}\n\
-{odd_b_init}\
+{a_ld_init}\n\
+{b_ld_init}\n\
                  uint32_t fa[2][kSubM][4];\n\
                  uint32_t fb[2][kSubN][2];\n\
                  auto load_frag_fast = [&](int buf, uint32_t a_soff, uint32_t b_soff, uint32_t ks_idx) {{\n\
-                     #pragma unroll\n\
-                     for (int mi = 0; mi < kSubM; ++mi) {{\n\
-                         siphon_dsl::ldmatrix_x4_smem(fa[buf][mi], (a_ld_base[mi] + a_soff) ^ (ks_idx * 32u));\n\
-                     }}\n\
-                     #pragma unroll\n\
-                     for (int bi = 0; bi < kSubN / 2; ++bi) {{\n\
-                         uint32_t fb4[4];\n\
-                         siphon_dsl::ldmatrix_x4_smem(fb4, (b_ld_base[bi] + b_soff) ^ (ks_idx * 32u));\n\
-                         fb[buf][bi * 2][0] = fb4[0]; fb[buf][bi * 2][1] = fb4[1];\n\
-                         fb[buf][bi * 2 + 1][0] = fb4[2]; fb[buf][bi * 2 + 1][1] = fb4[3];\n\
-                     }}\n\
-{odd_b_load}\
+{a_frag_load}\n\
+{b_frag_load}\n\
                  }};\n\
                  auto issue_a = [&](uint32_t a_soff) {{\n\
                      #pragma unroll\n\
                      for (int i = 0; i < kAVecsPT; ++i) {{\n\
                          siphon_dsl::cp_async16_cg_smem(a_cp_smem[i] + a_soff, a_cp_ptr[i]);\n\
-                         a_cp_ptr[i] += kTileK;\n\
+                         a_cp_ptr[i] += {a_cp_step};\n\
                      }}\n\
                  }};\n\
                  auto issue_b = [&](uint32_t b_soff) {{\n\
                      #pragma unroll\n\
                      for (int i = 0; i < kBVecsPT; ++i) {{\n\
                          siphon_dsl::cp_async16_cg_smem(b_cp_smem[i] + b_soff, b_cp_ptr[i]);\n\
-                         b_cp_ptr[i] += kTileK;\n\
+                         b_cp_ptr[i] += {b_cp_step};\n\
                      }}\n\
                  }};\n\
                  auto run_mma = [&](int cur) {{\n\
@@ -3259,13 +3389,13 @@ fn emit_tiled_gemm_fp8_sm89(
                  const int r = idx / kTileK;\n\
                  const int c = idx % kTileK;\n\
                  const int sc8 = swizzle_k(r, c >> 4);\n\
-                 smem_a[stage][(r * kChunksK + sc8) * 16 + (c & 15)] = (tile_m0 + r < M && k0 + c < K) ? a[static_cast<size_t>(tile_m0 + r) * K + (k0 + c)] : 0u;\n\
+                 smem_a[stage][(r * kChunksK + sc8) * 16 + (c & 15)] = (tile_m0 + r < M && k0 + c < K) ? a[kTransA ? (static_cast<size_t>(k0 + c) * M + (tile_m0 + r)) : (static_cast<size_t>(tile_m0 + r) * K + (k0 + c))] : 0u;\n\
              }}\n\
              for (int idx = tid; idx < kTileN * kTileK; idx += kBlockThreads) {{\n\
                  const int r = idx / kTileK;\n\
                  const int c = idx % kTileK;\n\
                  const int sc8 = swizzle_k(r, c >> 4);\n\
-                 smem_b[stage][(r * kChunksK + sc8) * 16 + (c & 15)] = (tile_n0 + r < N && k0 + c < K) ? b[static_cast<size_t>(tile_n0 + r) * K + (k0 + c)] : 0u;\n\
+                 smem_b[stage][(r * kChunksK + sc8) * 16 + (c & 15)] = (tile_n0 + r < N && k0 + c < K) ? b[kTransB ? (static_cast<size_t>(tile_n0 + r) * K + (k0 + c)) : (static_cast<size_t>(k0 + c) * N + (tile_n0 + r))] : 0u;\n\
              }}\n\
              __syncthreads();\n\
              if (warp < kActiveWarps) {{\n\
@@ -4031,7 +4161,10 @@ fn emit_rms_norm(
         let _ = writeln!(out, "    (void)pdl_active;");
     }
 
-    if program.epilogue.is_empty() && effective_out_enc == QuantEncoding::Bf16 {
+    let rms_fast_bf16 = program.epilogue.is_empty() && effective_out_enc == QuantEncoding::Bf16;
+    let rms_fast_fp8 =
+        program.epilogue.len() == 1 && req.quantize_out == Some(QuantEncoding::Fp8E4m3);
+    if rms_fast_bf16 || rms_fast_fp8 {
         let w_bias = if one_plus_weight { "1.0f + " } else { "" };
         let pdl_before_epi =
             if pdl_enabled && matches!(sched.pdl.trigger, PdlTrigger::BeforeEpilogue) {
@@ -4049,6 +4182,20 @@ fn emit_rms_norm(
             "uint4* x_v = reinterpret_cast<uint4*>(x) + base_v;"
         } else {
             "const uint4* x_v = reinterpret_cast<const uint4*>(x) + base_v;"
+        };
+        let out_v_decl = if rms_fast_fp8 {
+            "uint2* out_v = reinterpret_cast<uint2*>(out) + base_v;"
+        } else {
+            "uint4* out_v = reinterpret_cast<uint4*>(out) + base_v;"
+        };
+        let out_store_stmt = if rms_fast_fp8 {
+            "const uint32_t p0 = siphon_dsl::pack_e4m3x2_f32(o0, o1);\n\
+             const uint32_t p1 = siphon_dsl::pack_e4m3x2_f32(o2, o3);\n\
+             const uint32_t p2 = siphon_dsl::pack_e4m3x2_f32(o4, o5);\n\
+             const uint32_t p3 = siphon_dsl::pack_e4m3x2_f32(o6, o7);\n\
+             out_v[v] = make_uint2(p0 | (p1 << 16), p2 | (p3 << 16));"
+        } else {
+            "out_v[v] = make_uint4(pack_bf16x2(o0, o1), pack_bf16x2(o2, o3), pack_bf16x2(o4, o5), pack_bf16x2(o6, o7));"
         };
         let res_decl = if residual_add {
             "        const uint4* res_v = reinterpret_cast<const uint4*>(residual) + base_v;\n"
@@ -4077,20 +4224,25 @@ fn emit_rms_norm(
                              sum_sq = fmaf(f0, f0, fmaf(f1, f1, fmaf(f2, f2, fmaf(f3, f3, sum_sq))));\n\
                              sum_sq = fmaf(f4, f4, fmaf(f5, f5, fmaf(f6, f6, fmaf(f7, f7, sum_sq))));"
         };
-        let _ = writeln!(
-            out,
-            "    // Vectorized uint4 (8x BF16) register-cached fast path (0 second pass over x).\n\
-             constexpr int kMaxRegVecs = 4;\n\
-             if ((hidden & 7) == 0 && (hidden >> 3) <= kBlockThreads * kMaxRegVecs) {{\n\
-                 auto pack_bf16x2 = [](float a, float b) -> uint32_t {{\n\
+        let pack_bf16_decl = if !rms_fast_fp8 || residual_add {
+            "                 auto pack_bf16x2 = [](float a, float b) -> uint32_t {\n\
                      const __nv_bfloat162 p = __floats2bfloat162_rn(a, b);\n\
                      return *reinterpret_cast<const uint32_t*>(&p);\n\
-                 }};\n\
+                 };\n"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "    // Vectorized uint4 (8x BF16) register-cached fast path (0 second pass over x; supports BF16 & fused FP8 E4M3 out).\n\
+             constexpr int kMaxRegVecs = 4;\n\
+             if ((hidden & 7) == 0 && (hidden >> 3) <= kBlockThreads * kMaxRegVecs) {{\n\
+{pack_bf16_decl}\
                  const int vecs = hidden >> 3;\n\
                  const size_t base_v = (static_cast<size_t>(row) * static_cast<size_t>(hidden)) >> 3;\n\
                  {x_v_decl}\n\
                  const uint4* w_v = reinterpret_cast<const uint4*>(weight);\n\
-                 uint4* out_v = reinterpret_cast<uint4*>(out) + base_v;\n\
+                 {out_v_decl}\n\
 {res_decl}\
                  uint4 cached[kMaxRegVecs];\n\
                  float sum_sq = 0.0f;\n\
@@ -4124,7 +4276,7 @@ fn emit_rms_norm(
                          const float o5 = siphon_dsl::bf16_hi(xv.z) * inv_rms * ({w_bias}siphon_dsl::bf16_hi(wv.z));\n\
                          const float o6 = siphon_dsl::bf16_lo(xv.w) * inv_rms * ({w_bias}siphon_dsl::bf16_lo(wv.w));\n\
                          const float o7 = siphon_dsl::bf16_hi(xv.w) * inv_rms * ({w_bias}siphon_dsl::bf16_hi(wv.w));\n\
-                         out_v[v] = make_uint4(pack_bf16x2(o0, o1), pack_bf16x2(o2, o3), pack_bf16x2(o4, o5), pack_bf16x2(o6, o7));\n\
+                         {out_store_stmt}\n\
                      }}\n\
                  }}\n\
 {pdl_after_store}\
@@ -8088,8 +8240,9 @@ fn emit_cross_entropy_loss(
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     clippy::similar_names,
-    reason = "Passes unpacked KernelBody::RmsNormBwd fields and standard ML gradient names (d_y, d_x, d_w) for CUDA codegen."
+    reason = "Passes unpacked KernelBody::RmsNormBwd fields and standard ML gradient names (d_y, d_x, d_w) for vectorized CUDA codegen."
 )]
 fn emit_rms_norm_bwd(
     out: &mut String,
@@ -8114,6 +8267,124 @@ fn emit_rms_norm_bwd(
     let lw = cuda_to_f32(act_enc, "weight[c]");
     let sdx = cuda_from_f32(act_enc, "dxv");
     let opw_lit = if one_plus_weight { "true" } else { "false" };
+    let w_bias = if one_plus_weight { "1.0f + " } else { "" };
+
+    let max_reg_vecs = ((hidden as u32).div_ceil(threads * 8)).clamp(1, 4);
+    let bf16_fast = if act_enc == QuantEncoding::Bf16 {
+        format!(
+            "    // Vectorized uint4 (8x BF16) persistent multi-row fast path:\n\
+                 // Caches x & d_y in registers (L1 __ldg on weight), accumulates d_w across all rows per CTA (1 atomicAdd/col/CTA).\n\
+                 constexpr int kMaxRegVecs = {max_reg_vecs};\n\
+                 if ((hidden & 7) == 0 && (hidden >> 3) <= kBlockThreads * kMaxRegVecs) {{\n\
+                     auto pack_bf16x2 = [](float a, float b) -> uint32_t {{\n\
+                         const __nv_bfloat162 p = __floats2bfloat162_rn(a, b);\n\
+                         return *reinterpret_cast<const uint32_t*>(&p);\n\
+                     }};\n\
+                     const int vecs = hidden >> 3;\n\
+                     const uint4* w_v = reinterpret_cast<const uint4*>(weight);\n\
+                     float dw_acc[kMaxRegVecs][8];\n\
+                     #pragma unroll\n\
+                     for (int it = 0; it < kMaxRegVecs; ++it) {{\n\
+                         #pragma unroll\n\
+                         for (int j = 0; j < 8; ++j) dw_acc[it][j] = 0.0f;\n\
+                     }}\n\
+                     const float inv_h = 1.0f / static_cast<float>(hidden);\n\
+                     for (int row = static_cast<int>(blockIdx.x); row < num_rows; row += static_cast<int>(gridDim.x)) {{\n\
+                         const size_t base_v = (static_cast<size_t>(row) * static_cast<size_t>(hidden)) >> 3;\n\
+                         const uint4* x_v = reinterpret_cast<const uint4*>(x) + base_v;\n\
+                         const uint4* dy_v = reinterpret_cast<const uint4*>(d_y) + base_v;\n\
+                         uint4* dx_v = reinterpret_cast<uint4*>(d_x) + base_v;\n\
+                         uint4 x_c[kMaxRegVecs];\n\
+                         uint4 dy_c[kMaxRegVecs];\n\
+                         float lsq = 0.0f, ldot = 0.0f;\n\
+                         #pragma unroll\n\
+                         for (int it = 0; it < kMaxRegVecs; ++it) {{\n\
+                             const int v = tid + it * kBlockThreads;\n\
+                             if (v < vecs) {{\n\
+                                 const uint4 xv = x_v[v];\n\
+                                 const uint4 dyv = dy_v[v];\n\
+                                 const uint4 wv = __ldg(w_v + v);\n\
+                                 x_c[it] = xv; dy_c[it] = dyv;\n\
+                                 const float x0 = siphon_dsl::bf16_lo(xv.x), x1 = siphon_dsl::bf16_hi(xv.x);\n\
+                                 const float x2 = siphon_dsl::bf16_lo(xv.y), x3 = siphon_dsl::bf16_hi(xv.y);\n\
+                                 const float x4 = siphon_dsl::bf16_lo(xv.z), x5 = siphon_dsl::bf16_hi(xv.z);\n\
+                                 const float x6 = siphon_dsl::bf16_lo(xv.w), x7 = siphon_dsl::bf16_hi(xv.w);\n\
+                                 lsq = fmaf(x0, x0, fmaf(x1, x1, fmaf(x2, x2, fmaf(x3, x3, lsq))));\n\
+                                 lsq = fmaf(x4, x4, fmaf(x5, x5, fmaf(x6, x6, fmaf(x7, x7, lsq))));\n\
+                                 ldot = fmaf(siphon_dsl::bf16_lo(dyv.x) * ({w_bias}siphon_dsl::bf16_lo(wv.x)), x0, ldot);\n\
+                                 ldot = fmaf(siphon_dsl::bf16_hi(dyv.x) * ({w_bias}siphon_dsl::bf16_hi(wv.x)), x1, ldot);\n\
+                                 ldot = fmaf(siphon_dsl::bf16_lo(dyv.y) * ({w_bias}siphon_dsl::bf16_lo(wv.y)), x2, ldot);\n\
+                                 ldot = fmaf(siphon_dsl::bf16_hi(dyv.y) * ({w_bias}siphon_dsl::bf16_hi(wv.y)), x3, ldot);\n\
+                                 ldot = fmaf(siphon_dsl::bf16_lo(dyv.z) * ({w_bias}siphon_dsl::bf16_lo(wv.z)), x4, ldot);\n\
+                                 ldot = fmaf(siphon_dsl::bf16_hi(dyv.z) * ({w_bias}siphon_dsl::bf16_hi(wv.z)), x5, ldot);\n\
+                                 ldot = fmaf(siphon_dsl::bf16_lo(dyv.w) * ({w_bias}siphon_dsl::bf16_lo(wv.w)), x6, ldot);\n\
+                                 ldot = fmaf(siphon_dsl::bf16_hi(dyv.w) * ({w_bias}siphon_dsl::bf16_hi(wv.w)), x7, ldot);\n\
+                             }}\n\
+                         }}\n\
+                         lsq = siphon_dsl::warp_reduce_sum(lsq);\n\
+                         ldot = siphon_dsl::warp_reduce_sum(ldot);\n\
+                         if (lane == 0) {{ s_sq[wid] = lsq; s_dot[wid] = ldot; }}\n\
+                         __syncthreads();\n\
+                         float tsq = (lane < kWarps) ? s_sq[lane] : 0.0f;\n\
+                         float tdot = (lane < kWarps) ? s_dot[lane] : 0.0f;\n\
+                         tsq = siphon_dsl::warp_reduce_sum(tsq);\n\
+                         tdot = siphon_dsl::warp_reduce_sum(tdot);\n\
+                         const float inv_rms = rsqrtf(tsq * inv_h + eps);\n\
+                         const float coeff = tdot * inv_rms * inv_rms * inv_rms * inv_h;\n\
+                         #pragma unroll\n\
+                         for (int it = 0; it < kMaxRegVecs; ++it) {{\n\
+                             const int v = tid + it * kBlockThreads;\n\
+                             if (v < vecs) {{\n\
+                                 const uint4 xv = x_c[it];\n\
+                                 const uint4 dyv = dy_c[it];\n\
+                                 const uint4 wv = __ldg(w_v + v);\n\
+                                 const float x0 = siphon_dsl::bf16_lo(xv.x), x1 = siphon_dsl::bf16_hi(xv.x);\n\
+                                 const float x2 = siphon_dsl::bf16_lo(xv.y), x3 = siphon_dsl::bf16_hi(xv.y);\n\
+                                 const float x4 = siphon_dsl::bf16_lo(xv.z), x5 = siphon_dsl::bf16_hi(xv.z);\n\
+                                 const float x6 = siphon_dsl::bf16_lo(xv.w), x7 = siphon_dsl::bf16_hi(xv.w);\n\
+                                 const float d0 = siphon_dsl::bf16_lo(dyv.x), d1 = siphon_dsl::bf16_hi(dyv.x);\n\
+                                 const float d2 = siphon_dsl::bf16_lo(dyv.y), d3 = siphon_dsl::bf16_hi(dyv.y);\n\
+                                 const float d4 = siphon_dsl::bf16_lo(dyv.z), d5 = siphon_dsl::bf16_hi(dyv.z);\n\
+                                 const float d6 = siphon_dsl::bf16_lo(dyv.w), d7 = siphon_dsl::bf16_hi(dyv.w);\n\
+                                 const float dx0 = fmaf(d0 * ({w_bias}siphon_dsl::bf16_lo(wv.x)), inv_rms, -x0 * coeff);\n\
+                                 const float dx1 = fmaf(d1 * ({w_bias}siphon_dsl::bf16_hi(wv.x)), inv_rms, -x1 * coeff);\n\
+                                 const float dx2 = fmaf(d2 * ({w_bias}siphon_dsl::bf16_lo(wv.y)), inv_rms, -x2 * coeff);\n\
+                                 const float dx3 = fmaf(d3 * ({w_bias}siphon_dsl::bf16_hi(wv.y)), inv_rms, -x3 * coeff);\n\
+                                 const float dx4 = fmaf(d4 * ({w_bias}siphon_dsl::bf16_lo(wv.z)), inv_rms, -x4 * coeff);\n\
+                                 const float dx5 = fmaf(d5 * ({w_bias}siphon_dsl::bf16_hi(wv.z)), inv_rms, -x5 * coeff);\n\
+                                 const float dx6 = fmaf(d6 * ({w_bias}siphon_dsl::bf16_lo(wv.w)), inv_rms, -x6 * coeff);\n\
+                                 const float dx7 = fmaf(d7 * ({w_bias}siphon_dsl::bf16_hi(wv.w)), inv_rms, -x7 * coeff);\n\
+                                 dx_v[v] = make_uint4(pack_bf16x2(dx0, dx1), pack_bf16x2(dx2, dx3), pack_bf16x2(dx4, dx5), pack_bf16x2(dx6, dx7));\n\
+                                 dw_acc[it][0] = fmaf(d0 * x0, inv_rms, dw_acc[it][0]);\n\
+                                 dw_acc[it][1] = fmaf(d1 * x1, inv_rms, dw_acc[it][1]);\n\
+                                 dw_acc[it][2] = fmaf(d2 * x2, inv_rms, dw_acc[it][2]);\n\
+                                 dw_acc[it][3] = fmaf(d3 * x3, inv_rms, dw_acc[it][3]);\n\
+                                 dw_acc[it][4] = fmaf(d4 * x4, inv_rms, dw_acc[it][4]);\n\
+                                 dw_acc[it][5] = fmaf(d5 * x5, inv_rms, dw_acc[it][5]);\n\
+                                 dw_acc[it][6] = fmaf(d6 * x6, inv_rms, dw_acc[it][6]);\n\
+                                 dw_acc[it][7] = fmaf(d7 * x7, inv_rms, dw_acc[it][7]);\n\
+                             }}\n\
+                         }}\n\
+                         __syncthreads();\n\
+                     }}\n\
+                     #pragma unroll\n\
+                     for (int it = 0; it < kMaxRegVecs; ++it) {{\n\
+                         const int v = tid + it * kBlockThreads;\n\
+                         if (v < vecs) {{\n\
+                             const int c0 = v << 3;\n\
+                             #pragma unroll\n\
+                             for (int j = 0; j < 8; ++j) {{\n\
+                                 atomicAdd(&d_w[c0 + j], dw_acc[it][j]);\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                     return;\n\
+                 }}\n"
+        )
+    } else {
+        String::new()
+    };
+
     let _ = writeln!(
         out,
         "\nextern \"C\" __global__ __launch_bounds__({threads}, 2)\n\
@@ -8122,46 +8393,51 @@ fn emit_rms_norm_bwd(
              int num_rows, int hidden, float eps\n\
          ) {{\n\
              constexpr bool kOnePlusWeight = {opw_lit};\n\
+             constexpr int kBlockThreads = {threads};\n\
+             constexpr int kWarps = {warps};\n\
              (void)sizeof(int[{hidden}]); (void){eps:?}f;\n\
-             int row = static_cast<int>(blockIdx.x);\n\
-             if (row >= num_rows) return;\n\
              int tid = static_cast<int>(threadIdx.x), lane = tid & 31, wid = tid >> 5;\n\
-             const {ty}* xr = x + static_cast<size_t>(row) * hidden;\n\
-             const {ty}* dyr = d_y + static_cast<size_t>(row) * hidden;\n\
-             {ty}* dxr = d_x + static_cast<size_t>(row) * hidden;\n\
              __shared__ float s_sq[{warps}], s_dot[{warps}];\n\
-             float lsq = 0.f, ldot = 0.f;\n\
-             for (int c = tid; c < hidden; c += blockDim.x) {{\n\
-                 float xv = {lx}, dyv = {ldy}, wv = {lw};\n\
-                 float ew = kOnePlusWeight ? (1.f + wv) : wv;\n\
-                 lsq += xv * xv;\n\
-                 ldot += dyv * ew * xv;\n\
-             }}\n\
-             for (int off = 16; off > 0; off >>= 1) {{\n\
-                 lsq += __shfl_xor_sync(0xffffffffu, lsq, off);\n\
-                 ldot += __shfl_xor_sync(0xffffffffu, ldot, off);\n\
-             }}\n\
-             if (lane == 0) {{ s_sq[wid] = lsq; s_dot[wid] = ldot; }}\n\
-             __syncthreads();\n\
-             float tsq = 0.f, tdot = 0.f;\n\
-             for (int w = 0; w < {warps}; ++w) {{ tsq += s_sq[w]; tdot += s_dot[w]; }}\n\
-             float inv_rms = rsqrtf(tsq / static_cast<float>(hidden) + eps);\n\
-             float coeff = tdot * inv_rms * inv_rms * inv_rms / static_cast<float>(hidden);\n\
-             for (int c = tid; c < hidden; c += blockDim.x) {{\n\
-                 float xv = {lx}, dyv = {ldy}, wv = {lw};\n\
-                 float ew = kOnePlusWeight ? (1.f + wv) : wv;\n\
-                 float dxv = dyv * ew * inv_rms - xv * coeff;\n\
-                 dxr[c] = {sdx};\n\
-                 atomicAdd(&d_w[c], dyv * xv * inv_rms);\n\
+{bf16_fast}\
+             for (int row = static_cast<int>(blockIdx.x); row < num_rows; row += static_cast<int>(gridDim.x)) {{\n\
+                 const {ty}* xr = x + static_cast<size_t>(row) * hidden;\n\
+                 const {ty}* dyr = d_y + static_cast<size_t>(row) * hidden;\n\
+                 {ty}* dxr = d_x + static_cast<size_t>(row) * hidden;\n\
+                 float lsq = 0.f, ldot = 0.f;\n\
+                 for (int c = tid; c < hidden; c += blockDim.x) {{\n\
+                     float xv = {lx}, dyv = {ldy}, wv = {lw};\n\
+                     float ew = kOnePlusWeight ? (1.f + wv) : wv;\n\
+                     lsq += xv * xv;\n\
+                     ldot += dyv * ew * xv;\n\
+                 }}\n\
+                 for (int off = 16; off > 0; off >>= 1) {{\n\
+                     lsq += __shfl_xor_sync(0xffffffffu, lsq, off);\n\
+                     ldot += __shfl_xor_sync(0xffffffffu, ldot, off);\n\
+                 }}\n\
+                 if (lane == 0) {{ s_sq[wid] = lsq; s_dot[wid] = ldot; }}\n\
+                 __syncthreads();\n\
+                 float tsq = 0.f, tdot = 0.f;\n\
+                 for (int w = 0; w < {warps}; ++w) {{ tsq += s_sq[w]; tdot += s_dot[w]; }}\n\
+                 float inv_rms = rsqrtf(tsq / static_cast<float>(hidden) + eps);\n\
+                 float coeff = tdot * inv_rms * inv_rms * inv_rms / static_cast<float>(hidden);\n\
+                 for (int c = tid; c < hidden; c += blockDim.x) {{\n\
+                     float xv = {lx}, dyv = {ldy}, wv = {lw};\n\
+                     float ew = kOnePlusWeight ? (1.f + wv) : wv;\n\
+                     float dxv = dyv * ew * inv_rms - xv * coeff;\n\
+                     dxr[c] = {sdx};\n\
+                     atomicAdd(&d_w[c], dyv * xv * inv_rms);\n\
+                 }}\n\
+                 __syncthreads();\n\
              }}\n\
          }}"
     );
-    [1, 1, 1]
+    [128, 1, 1]
 }
 
 #[expect(
+    clippy::too_many_lines,
     clippy::similar_names,
-    reason = "Standard ML gradient parameter names (d_y, d_gate, d_up) for CUDA codegen."
+    reason = "Standard ML gradient parameter names (d_y, d_gate, d_up) and vectorized BF16/F32 CUDA codegen."
 )]
 fn emit_silu_mul_bwd(
     out: &mut String,
@@ -8178,6 +8454,96 @@ fn emit_silu_mul_bwd(
     let u_p = ptr_param(ty, "up", ArgRole::ActivationIn, true, pdl_enabled);
     let dg_p = ptr_param(ty, "d_gate", ArgRole::Output, false, pdl_enabled);
     let du_p = ptr_param(ty, "d_up", ArgRole::Output, false, pdl_enabled);
+    if act_enc == QuantEncoding::Bf16 {
+        let _ = writeln!(
+            out,
+            "\nextern \"C\" __global__ __launch_bounds__({threads}, 2)\n\
+             void {sym}({dy_p}, {g_p}, {u_p}, {dg_p}, {du_p}, int num_elems) {{\n\
+                 (void)sizeof(int[{hidden}]);\n\
+                 const int gid = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);\n\
+                 const int stride = static_cast<int>(gridDim.x * blockDim.x);\n\
+                 const int vec_n = num_elems >> 3;\n\
+                 const uint4* dy_v = reinterpret_cast<const uint4*>(d_y);\n\
+                 const uint4* g_v  = reinterpret_cast<const uint4*>(gate);\n\
+                 const uint4* u_v  = reinterpret_cast<const uint4*>(up);\n\
+                 uint4* dg_v = reinterpret_cast<uint4*>(d_gate);\n\
+                 uint4* du_v = reinterpret_cast<uint4*>(d_up);\n\
+                 auto eval_pair = [](uint32_t dyp, uint32_t gp, uint32_t up_, uint32_t& dgp, uint32_t& dup) {{\n\
+                     const float dy0 = siphon_dsl::bf16_lo(dyp), dy1 = siphon_dsl::bf16_hi(dyp);\n\
+                     const float g0  = siphon_dsl::bf16_lo(gp),  g1  = siphon_dsl::bf16_hi(gp);\n\
+                     const float u0  = siphon_dsl::bf16_lo(up_), u1  = siphon_dsl::bf16_hi(up_);\n\
+                     const float sig0 = 1.0f / (1.0f + expf(-g0));\n\
+                     const float sig1 = 1.0f / (1.0f + expf(-g1));\n\
+                     const float dg0 = dy0 * u0 * sig0 * fmaf(g0, 1.0f - sig0, 1.0f);\n\
+                     const float dg1 = dy1 * u1 * sig1 * fmaf(g1, 1.0f - sig1, 1.0f);\n\
+                     const float du0 = dy0 * g0 * sig0;\n\
+                     const float du1 = dy1 * g1 * sig1;\n\
+                     const __nv_bfloat162 pg = __floats2bfloat162_rn(dg0, dg1);\n\
+                     const __nv_bfloat162 pu = __floats2bfloat162_rn(du0, du1);\n\
+                     dgp = *reinterpret_cast<const uint32_t*>(&pg);\n\
+                     dup = *reinterpret_cast<const uint32_t*>(&pu);\n\
+                 }};\n\
+                 for (int idx = gid; idx < vec_n; idx += stride) {{\n\
+                     const uint4 dv = dy_v[idx], gv = g_v[idx], uv = u_v[idx];\n\
+                     uint4 og, ou;\n\
+                     eval_pair(dv.x, gv.x, uv.x, og.x, ou.x);\n\
+                     eval_pair(dv.y, gv.y, uv.y, og.y, ou.y);\n\
+                     eval_pair(dv.z, gv.z, uv.z, og.z, ou.z);\n\
+                     eval_pair(dv.w, gv.w, uv.w, og.w, ou.w);\n\
+                     dg_v[idx] = og;\n\
+                     du_v[idx] = ou;\n\
+                 }}\n\
+                 for (int i = (vec_n << 3) + gid; i < num_elems; i += stride) {{\n\
+                     const float dy = __bfloat162float(d_y[i]);\n\
+                     const float g = __bfloat162float(gate[i]);\n\
+                     const float u = __bfloat162float(up[i]);\n\
+                     const float sig = 1.0f / (1.0f + expf(-g));\n\
+                     d_gate[i] = __float2bfloat16_rn(dy * u * sig * fmaf(g, 1.0f - sig, 1.0f));\n\
+                     d_up[i] = __float2bfloat16_rn(dy * g * sig);\n\
+                 }}\n\
+             }}"
+        );
+        return [(hidden as u32).div_ceil(threads * 8).max(1), 1, 1];
+    }
+    if act_enc == QuantEncoding::F32 {
+        let _ = writeln!(
+            out,
+            "\nextern \"C\" __global__ __launch_bounds__({threads}, 2)\n\
+             void {sym}({dy_p}, {g_p}, {u_p}, {dg_p}, {du_p}, int num_elems) {{\n\
+                 (void)sizeof(int[{hidden}]);\n\
+                 const int gid = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);\n\
+                 const int stride = static_cast<int>(gridDim.x * blockDim.x);\n\
+                 const int vec_n = num_elems >> 2;\n\
+                 const float4* dy_v = reinterpret_cast<const float4*>(d_y);\n\
+                 const float4* g_v  = reinterpret_cast<const float4*>(gate);\n\
+                 const float4* u_v  = reinterpret_cast<const float4*>(up);\n\
+                 float4* dg_v = reinterpret_cast<float4*>(d_gate);\n\
+                 float4* du_v = reinterpret_cast<float4*>(d_up);\n\
+                 auto eval1 = [](float dy, float g, float u, float& dg, float& du) {{\n\
+                     const float sig = 1.0f / (1.0f + expf(-g));\n\
+                     dg = dy * u * sig * fmaf(g, 1.0f - sig, 1.0f);\n\
+                     du = dy * g * sig;\n\
+                 }};\n\
+                 for (int idx = gid; idx < vec_n; idx += stride) {{\n\
+                     const float4 dv = dy_v[idx], gv = g_v[idx], uv = u_v[idx];\n\
+                     float4 og, ou;\n\
+                     eval1(dv.x, gv.x, uv.x, og.x, ou.x);\n\
+                     eval1(dv.y, gv.y, uv.y, og.y, ou.y);\n\
+                     eval1(dv.z, gv.z, uv.z, og.z, ou.z);\n\
+                     eval1(dv.w, gv.w, uv.w, og.w, ou.w);\n\
+                     dg_v[idx] = og;\n\
+                     du_v[idx] = ou;\n\
+                 }}\n\
+                 for (int i = (vec_n << 2) + gid; i < num_elems; i += stride) {{\n\
+                     const float dy = d_y[i], g = gate[i], u = up[i];\n\
+                     const float sig = 1.0f / (1.0f + expf(-g));\n\
+                     d_gate[i] = dy * u * sig * fmaf(g, 1.0f - sig, 1.0f);\n\
+                     d_up[i] = dy * g * sig;\n\
+                 }}\n\
+             }}"
+        );
+        return [(hidden as u32).div_ceil(threads * 4).max(1), 1, 1];
+    }
     let ldy = cuda_to_f32(act_enc, "d_y[gid]");
     let lg = cuda_to_f32(act_enc, "gate[gid]");
     let lu = cuda_to_f32(act_enc, "up[gid]");

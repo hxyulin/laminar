@@ -991,4 +991,35 @@ kernel fa2_bwd_kv_outer {
         assert!(bwd_cu.source.contains("void fa2_bwd_kv_outer("));
         assert!(bwd_cu.source.contains("void fa2_bwd_kv_outer_dq_cast("));
     }
+
+    #[test]
+    fn fp8_transpose_and_vec_bwd_cuda_emit() {
+        let fp8_tn = KernelProgram::from_lam(
+            r"
+kernel fp8_dw {
+    op tiled_gemm(m = 4096, n = 4096, k = 2048, weight = fp8_e4m3, act = fp8_e4m3, out = bf16, trans_a = true, trans_b = false, accumulate = true);
+    schedule { threads: 256, tile: (64, 128, 64), rows_per_warp: 1, split_k: 1, vec_bytes: 16, unroll: 4, load: cp_async, stages: 4, preload: 0, reduce: warp, mma: cuda_m16n8k16_bf16, }
+}
+",
+        )
+        .expect("parse fp8_dw");
+        let fp8_cu = fp8_tn.emit(TargetArch::CudaSm89).expect("emit fp8_dw");
+        assert!(fp8_cu.source.contains("transpose_fp8_8x16_frag"));
+        assert!(fp8_cu.source.contains("mma_fp8_m16n8k32"));
+
+        let rms_fp8 = KernelProgram::from_lam(
+            r"
+kernel rms_fp8_out {
+    op rms_norm(hidden = 4096, eps = 1e-5, one_plus_weight = false);
+    schedule { threads: 256, tile: (1, 1, 4096), rows_per_warp: 1, split_k: 1, vec_bytes: 16, unroll: 4, load: cached_ca, stages: 1, preload: 0, reduce: block, mma: none, }
+    epilogue { quantize_out(fp8_e4m3); }
+}
+",
+        )
+        .expect("parse rms_fp8_out");
+        let rms_cu = rms_fp8
+            .emit(TargetArch::CudaSm89)
+            .expect("emit rms_fp8_out");
+        assert!(rms_cu.source.contains("pack_e4m3x2_f32"));
+    }
 }
