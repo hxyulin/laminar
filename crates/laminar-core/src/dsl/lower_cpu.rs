@@ -58,6 +58,9 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             weight_enc,
             act_enc,
             out_enc,
+            trans_a,
+            trans_b,
+            accumulate,
         } => emit_tiled_gemm(
             &mut src,
             &entry_symbol,
@@ -67,6 +70,9 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             *weight_enc,
             *act_enc,
             *out_enc,
+            *trans_a,
+            *trans_b,
+            *accumulate,
             program,
             arch,
             req,
@@ -282,6 +288,61 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             arch,
             req,
         ),
+        KernelBody::CrossEntropyLoss {
+            vocab_size,
+            act_enc,
+            backward,
+        } => emit_cross_entropy_loss(&mut src, &entry_symbol, *vocab_size, *act_enc, *backward),
+        KernelBody::RmsNormBwd {
+            hidden,
+            eps,
+            one_plus_weight,
+            act_enc,
+        } => emit_rms_norm_bwd(
+            &mut src,
+            &entry_symbol,
+            *hidden,
+            *eps,
+            *one_plus_weight,
+            *act_enc,
+        ),
+        KernelBody::SiluMulBwd { hidden, act_enc } => {
+            emit_silu_mul_bwd(&mut src, &entry_symbol, *hidden, *act_enc)
+        }
+        KernelBody::RopeBwd {
+            head_dim,
+            rot_dim,
+            rope_theta,
+            act_enc,
+            ..
+        } => emit_rope_bwd(
+            &mut src,
+            &entry_symbol,
+            *head_dim,
+            *rot_dim,
+            *rope_theta,
+            *act_enc,
+        ),
+        KernelBody::AttentionBwd {
+            head_dim,
+            causal,
+            sliding_window,
+            act_enc,
+            ..
+        } => emit_attention_bwd(
+            &mut src,
+            &entry_symbol,
+            *head_dim,
+            *causal,
+            *sliding_window,
+            *act_enc,
+        ),
+        KernelBody::AdamWStep {
+            num_elems,
+            param_enc,
+            state_enc,
+            ..
+        } => emit_adamw_step(&mut src, &entry_symbol, *num_elems, *param_enc, *state_enc),
         KernelBody::Custom(custom) => {
             emit_custom_cpu(&mut src, &entry_symbol, custom, program, arch, req)?
         }
@@ -788,10 +849,18 @@ fn emit_tiled_gemm(
     weight_enc: QuantEncoding,
     act_enc: QuantEncoding,
     out_enc: QuantEncoding,
+    trans_a: bool,
+    trans_b: bool,
+    accumulate: bool,
     program: &KernelProgram,
     arch: TargetArch,
     req: EpilogueRequirements,
 ) -> [u32; 3] {
+    if trans_a || !trans_b || accumulate {
+        return emit_tiled_gemm_general(
+            out, sym, m, n, k, weight_enc, act_enc, out_enc, trans_a, trans_b, accumulate,
+        );
+    }
     let act_ty = act_enc.cpp_storage_type();
     let w_ty = weight_enc.cpp_storage_type();
     let effective_out = req.quantize_out.unwrap_or(out_enc);
@@ -1160,7 +1229,8 @@ fn emit_moe_combine(
 fn cpp_load_fn(enc: QuantEncoding) -> &'static str {
     match enc {
         QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => "e4m3_to_f32",
-        QuantEncoding::Bf16 | QuantEncoding::F16 => "bf16_to_f32",
+        QuantEncoding::Bf16 => "bf16_to_f32",
+        QuantEncoding::F16 => "f16_to_f32",
         _ => "static_cast<float>",
     }
 }
@@ -2237,4 +2307,368 @@ fn emit_custom_cpu(
     }
     let _ = writeln!(out, "}}");
     Ok([1, 1, 1])
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "General transposed/accumulating C++20 tiled GEMM for training dX and dW."
+)]
+fn emit_tiled_gemm_general(
+    out: &mut String,
+    sym: &str,
+    m: usize,
+    n: usize,
+    k: usize,
+    weight_enc: QuantEncoding,
+    act_enc: QuantEncoding,
+    out_enc: QuantEncoding,
+    trans_a: bool,
+    trans_b: bool,
+    accumulate: bool,
+) -> [u32; 3] {
+    let act_ty = act_enc.cpp_storage_type();
+    let w_ty = weight_enc.cpp_storage_type();
+    let out_ty = out_enc.cpp_storage_type();
+    let al = cpp_load_fn(act_enc);
+    let bl = cpp_load_fn(weight_enc);
+    let cl = cpp_load_fn(out_enc);
+    let cs = cpp_store_expr(out_enc, "val");
+    let ta_lit = if trans_a { "true" } else { "false" };
+    let tb_lit = if trans_b { "true" } else { "false" };
+    let acc_lit = if accumulate { "true" } else { "false" };
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" void {sym}(\n\
+             const {act_ty}* __restrict a,\n\
+             const {w_ty}* __restrict b,\n\
+             {out_ty}* __restrict out,\n\
+             int M, int N, int K\n\
+         ) {{\n\
+             constexpr bool kTransA = {ta_lit}, kTransB = {tb_lit}, kAccum = {acc_lit};\n\
+             (void)sizeof(int[{m}]); (void)sizeof(int[{n}]); (void)sizeof(int[{k}]);\n\
+             for (int r = 0; r < M; ++r) {{\n\
+                 for (int c = 0; c < N; ++c) {{\n\
+                     float acc = 0.0f;\n\
+                     for (int kk = 0; kk < K; ++kk) {{\n\
+                         float av = kTransA ? {al}(a[static_cast<size_t>(kk) * M + r]) : {al}(a[static_cast<size_t>(r) * K + kk]);\n\
+                         float bv = kTransB ? {bl}(b[static_cast<size_t>(c) * K + kk]) : {bl}(b[static_cast<size_t>(kk) * N + c]);\n\
+                         acc += av * bv;\n\
+                     }}\n\
+                     size_t idx = static_cast<size_t>(r) * N + c;\n\
+                     float val = kAccum ? ({cl}(out[idx]) + acc) : acc;\n\
+                     out[idx] = {cs};\n\
+                 }}\n\
+             }}\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
+fn emit_cross_entropy_loss(
+    out: &mut String,
+    sym: &str,
+    vocab_size: usize,
+    act_enc: QuantEncoding,
+    backward: bool,
+) -> [u32; 3] {
+    let ty = act_enc.cpp_storage_type();
+    let lf = cpp_load_fn(act_enc);
+    let sf = cpp_store_expr(act_enc, "g");
+    let bwd_lit = if backward { "true" } else { "false" };
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" void {sym}(\n\
+             const {ty}* __restrict logits,\n\
+             const uint32_t* __restrict targets,\n\
+             float* __restrict loss_out,\n\
+             {ty}* __restrict d_logits,\n\
+             int num_rows, int vocab_size, uint32_t ignore_index, float grad_scale\n\
+         ) {{\n\
+             constexpr bool kBackward = {bwd_lit};\n\
+             (void)sizeof(int[{vocab_size}]);\n\
+             for (int r = 0; r < num_rows; ++r) {{\n\
+                 uint32_t tgt = targets[r];\n\
+                 const {ty}* lrow = logits + static_cast<size_t>(r) * vocab_size;\n\
+                 if (tgt == ignore_index || static_cast<int>(tgt) >= vocab_size) {{\n\
+                     loss_out[r] = 0.0f;\n\
+                     if (kBackward) {{\n\
+                         {ty}* drow = d_logits + static_cast<size_t>(r) * vocab_size;\n\
+                         float g = 0.0f;\n\
+                         for (int c = 0; c < vocab_size; ++c) drow[c] = {sf};\n\
+                     }}\n\
+                     continue;\n\
+                 }}\n\
+                 float rmax = -1e30f;\n\
+                 for (int c = 0; c < vocab_size; ++c) rmax = std::max(rmax, {lf}(lrow[c]));\n\
+                 double sum_exp = 0.0;\n\
+                 for (int c = 0; c < vocab_size; ++c) sum_exp += std::exp(static_cast<double>({lf}(lrow[c]) - rmax));\n\
+                 loss_out[r] = static_cast<float>(static_cast<double>(rmax) + std::log(sum_exp) - static_cast<double>({lf}(lrow[tgt])));\n\
+                 if (kBackward) {{\n\
+                     double inv_s = 1.0 / sum_exp;\n\
+                     {ty}* drow = d_logits + static_cast<size_t>(r) * vocab_size;\n\
+                     for (int c = 0; c < vocab_size; ++c) {{\n\
+                         double p = std::exp(static_cast<double>({lf}(lrow[c]) - rmax)) * inv_s;\n\
+                         float g = static_cast<float>((c == static_cast<int>(tgt) ? (p - 1.0) : p) * static_cast<double>(grad_scale));\n\
+                         drow[c] = {sf};\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
+fn emit_rms_norm_bwd(
+    out: &mut String,
+    sym: &str,
+    hidden: usize,
+    eps: f32,
+    one_plus_weight: bool,
+    act_enc: QuantEncoding,
+) -> [u32; 3] {
+    let ty = act_enc.cpp_storage_type();
+    let lf = cpp_load_fn(act_enc);
+    let sf = cpp_store_expr(act_enc, "dxv");
+    let opw_lit = if one_plus_weight { "true" } else { "false" };
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" void {sym}(\n\
+             const {ty}* __restrict d_y,\n\
+             const {ty}* __restrict x,\n\
+             const {ty}* __restrict weight,\n\
+             {ty}* __restrict d_x,\n\
+             float* __restrict d_w,\n\
+             int num_rows, int hidden, float eps\n\
+         ) {{\n\
+             constexpr bool kOnePlusWeight = {opw_lit};\n\
+             (void)sizeof(int[{hidden}]); (void){eps:?}f;\n\
+             for (int r = 0; r < num_rows; ++r) {{\n\
+                 const {ty}* xr = x + static_cast<size_t>(r) * hidden;\n\
+                 const {ty}* dyr = d_y + static_cast<size_t>(r) * hidden;\n\
+                 {ty}* dxr = d_x + static_cast<size_t>(r) * hidden;\n\
+                 double sq = 0.0, dot = 0.0;\n\
+                 for (int c = 0; c < hidden; ++c) {{\n\
+                     double xv = {lf}(xr[c]), dyv = {lf}(dyr[c]), wv = {lf}(weight[c]);\n\
+                     double ew = kOnePlusWeight ? (1.0 + wv) : wv;\n\
+                     sq += xv * xv;\n\
+                     dot += dyv * ew * xv;\n\
+                 }}\n\
+                 double inv_rms = 1.0 / std::sqrt(sq / static_cast<double>(hidden) + static_cast<double>(eps));\n\
+                 double coeff = dot * inv_rms * inv_rms * inv_rms / static_cast<double>(hidden);\n\
+                 for (int c = 0; c < hidden; ++c) {{\n\
+                     double xv = {lf}(xr[c]), dyv = {lf}(dyr[c]), wv = {lf}(weight[c]);\n\
+                     double ew = kOnePlusWeight ? (1.0 + wv) : wv;\n\
+                     float dxv = static_cast<float>(dyv * ew * inv_rms - xv * coeff);\n\
+                     dxr[c] = {sf};\n\
+                     d_w[c] += static_cast<float>(dyv * xv * inv_rms);\n\
+                 }}\n\
+             }}\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
+fn emit_silu_mul_bwd(
+    out: &mut String,
+    sym: &str,
+    hidden: usize,
+    act_enc: QuantEncoding,
+) -> [u32; 3] {
+    let ty = act_enc.cpp_storage_type();
+    let lf = cpp_load_fn(act_enc);
+    let sdg = cpp_store_expr(act_enc, "dg");
+    let sdu = cpp_store_expr(act_enc, "du");
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" void {sym}(\n\
+             const {ty}* __restrict d_y,\n\
+             const {ty}* __restrict gate,\n\
+             const {ty}* __restrict up,\n\
+             {ty}* __restrict d_gate,\n\
+             {ty}* __restrict d_up,\n\
+             int num_elems\n\
+         ) {{\n\
+             (void)sizeof(int[{hidden}]);\n\
+             for (int i = 0; i < num_elems; ++i) {{\n\
+                 float dy = {lf}(d_y[i]), g = {lf}(gate[i]), u = {lf}(up[i]);\n\
+                 float sig = 1.0f / (1.0f + std::exp(-g));\n\
+                 float s = g * sig;\n\
+                 float dg = dy * u * sig * (1.0f + g * (1.0f - sig));\n\
+                 float du = dy * s;\n\
+                 d_gate[i] = {sdg};\n\
+                 d_up[i] = {sdu};\n\
+             }}\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
+fn emit_rope_bwd(
+    out: &mut String,
+    sym: &str,
+    head_dim: usize,
+    rot_dim: usize,
+    rope_theta: f32,
+    act_enc: QuantEncoding,
+) -> [u32; 3] {
+    let ty = act_enc.cpp_storage_type();
+    let lf = cpp_load_fn(act_enc);
+    let s0 = cpp_store_expr(act_enc, "o0");
+    let s1 = cpp_store_expr(act_enc, "o1");
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" void {sym}(\n\
+             const {ty}* __restrict d_q,\n\
+             const {ty}* __restrict d_k,\n\
+             {ty}* __restrict d_q_in,\n\
+             {ty}* __restrict d_k_in,\n\
+             int batch, int seq_len, int num_q_heads, int num_kv_heads, int head_dim, int rot_dim, float rope_theta\n\
+         ) {{\n\
+             (void)sizeof(int[{head_dim}]); (void)sizeof(int[{rot_dim}]); (void){rope_theta:?}f;\n\
+             int half_r = rot_dim / 2;\n\
+             auto run_one = [&](const {ty}* src_all, {ty}* dst_all, int heads) {{\n\
+                 for (int b = 0; b < batch; ++b) {{\n\
+                     for (int s = 0; s < seq_len; ++s) {{\n\
+                         int row = b * seq_len + s;\n\
+                         for (int h = 0; h < heads; ++h) {{\n\
+                             const {ty}* src = src_all + (static_cast<size_t>(row) * heads + h) * head_dim;\n\
+                             {ty}* dst = dst_all + (static_cast<size_t>(row) * heads + h) * head_dim;\n\
+                             for (int i = 0; i < half_r; ++i) {{\n\
+                                 double freq = 1.0 / std::pow(static_cast<double>(rope_theta), static_cast<double>(2 * i) / static_cast<double>(rot_dim));\n\
+                                 double angle = static_cast<double>(s) * freq;\n\
+                                 float ca = static_cast<float>(std::cos(angle)), sa = static_cast<float>(std::sin(angle));\n\
+                                 float dy0 = {lf}(src[i]), dy1 = {lf}(src[i + half_r]);\n\
+                                 float o0 = dy0 * ca + dy1 * sa;\n\
+                                 float o1 = -dy0 * sa + dy1 * ca;\n\
+                                 dst[i] = {s0}; dst[i + half_r] = {s1};\n\
+                             }}\n\
+                             for (int i = rot_dim; i < head_dim; ++i) dst[i] = src[i];\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+             }};\n\
+             run_one(d_q, d_q_in, num_q_heads);\n\
+             run_one(d_k, d_k_in, num_kv_heads);\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
+fn emit_attention_bwd(
+    out: &mut String,
+    sym: &str,
+    head_dim: usize,
+    causal: bool,
+    sliding_window: Option<usize>,
+    act_enc: QuantEncoding,
+) -> [u32; 3] {
+    let ty = act_enc.cpp_storage_type();
+    let lf = cpp_load_fn(act_enc);
+    let sdq = cpp_store_expr(act_enc, "dqv");
+    let causal_lit = if causal { "true" } else { "false" };
+    let sw = sliding_window.unwrap_or(0);
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" void {sym}(\n\
+             const {ty}* __restrict d_out,\n\
+             const {ty}* __restrict q,\n\
+             const {ty}* __restrict k,\n\
+             const {ty}* __restrict v,\n\
+             const {ty}* __restrict fwd_out,\n\
+             {ty}* __restrict d_q,\n\
+             float* __restrict d_k,\n\
+             float* __restrict d_v,\n\
+             int batch, int seq_len, int num_q_heads, int num_kv_heads, int head_dim, int sliding_window\n\
+         ) {{\n\
+             constexpr bool kCausal = {causal_lit};\n\
+             (void)sizeof(int[{head_dim}]); (void){sw};\n\
+             int group = num_q_heads / num_kv_heads;\n\
+             double scale = 1.0 / std::sqrt(static_cast<double>(head_dim));\n\
+             for (int b = 0; b < batch; ++b) {{\n\
+                 for (int qp = 0; qp < seq_len; ++qp) {{\n\
+                     int k_end = kCausal ? (qp + 1) : seq_len;\n\
+                     int k_start = (sliding_window > 0 && k_end > sliding_window) ? (k_end - sliding_window) : 0;\n\
+                     for (int qh = 0; qh < num_q_heads; ++qh) {{\n\
+                         int kvh = qh / group;\n\
+                         size_t q_off = (static_cast<size_t>(b * seq_len + qp) * num_q_heads + qh) * head_dim;\n\
+                         double d_scalar = 0.0;\n\
+                         for (int d = 0; d < head_dim; ++d) d_scalar += static_cast<double>({lf}(d_out[q_off + d])) * static_cast<double>({lf}(fwd_out[q_off + d]));\n\
+                         double max_s = -1e30;\n\
+                         for (int kp = k_start; kp < k_end; ++kp) {{\n\
+                             size_t kv_off = (static_cast<size_t>(b * seq_len + kp) * num_kv_heads + kvh) * head_dim;\n\
+                             double dot = 0.0;\n\
+                             for (int d = 0; d < head_dim; ++d) dot += static_cast<double>({lf}(q[q_off + d])) * static_cast<double>({lf}(k[kv_off + d]));\n\
+                             max_s = std::max(max_s, dot * scale);\n\
+                         }}\n\
+                         double sum_exp = 0.0;\n\
+                         for (int kp = k_start; kp < k_end; ++kp) {{\n\
+                             size_t kv_off = (static_cast<size_t>(b * seq_len + kp) * num_kv_heads + kvh) * head_dim;\n\
+                             double dot = 0.0;\n\
+                             for (int d = 0; d < head_dim; ++d) dot += static_cast<double>({lf}(q[q_off + d])) * static_cast<double>({lf}(k[kv_off + d]));\n\
+                             sum_exp += std::exp(dot * scale - max_s);\n\
+                         }}\n\
+                         double dq_acc[256];\n\
+                         for (int d = 0; d < head_dim; ++d) dq_acc[d] = 0.0;\n\
+                         for (int kp = k_start; kp < k_end; ++kp) {{\n\
+                             size_t kv_off = (static_cast<size_t>(b * seq_len + kp) * num_kv_heads + kvh) * head_dim;\n\
+                             double dot = 0.0, dp = 0.0;\n\
+                             for (int d = 0; d < head_dim; ++d) {{\n\
+                                 dot += static_cast<double>({lf}(q[q_off + d])) * static_cast<double>({lf}(k[kv_off + d]));\n\
+                                 dp += static_cast<double>({lf}(d_out[q_off + d])) * static_cast<double>({lf}(v[kv_off + d]));\n\
+                             }}\n\
+                             double prob = std::exp(dot * scale - max_s) / sum_exp;\n\
+                             double ds = prob * (dp - d_scalar) * scale;\n\
+                             for (int d = 0; d < head_dim; ++d) {{\n\
+                                 dq_acc[d] += ds * static_cast<double>({lf}(k[kv_off + d]));\n\
+                                 d_k[kv_off + d] += static_cast<float>(ds * static_cast<double>({lf}(q[q_off + d])));\n\
+                                 d_v[kv_off + d] += static_cast<float>(prob * static_cast<double>({lf}(d_out[q_off + d])));\n\
+                             }}\n\
+                         }}\n\
+                         for (int d = 0; d < head_dim; ++d) {{ float dqv = static_cast<float>(dq_acc[d]); d_q[q_off + d] = {sdq}; }}\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
+fn emit_adamw_step(
+    out: &mut String,
+    sym: &str,
+    num_elems: usize,
+    param_enc: QuantEncoding,
+    state_enc: QuantEncoding,
+) -> [u32; 3] {
+    let p_ty = param_enc.cpp_storage_type();
+    let s_ty = state_enc.cpp_storage_type();
+    let pl = cpp_load_fn(param_enc);
+    let sl = cpp_load_fn(state_enc);
+    let ps = cpp_store_expr(param_enc, "w");
+    let ms = cpp_store_expr(state_enc, "m");
+    let vs = cpp_store_expr(state_enc, "v");
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" void {sym}(\n\
+             {p_ty}* __restrict param,\n\
+             const {p_ty}* __restrict grad,\n\
+             {s_ty}* __restrict exp_avg,\n\
+             {s_ty}* __restrict exp_avg_sq,\n\
+             int num_elems, float lr, float beta1, float beta2, float eps, float weight_decay, float inv_bc1, float inv_bc2\n\
+         ) {{\n\
+             (void)sizeof(int[{num_elems}]);\n\
+             for (int i = 0; i < num_elems; ++i) {{\n\
+                 float w = {pl}(param[i]), g = {pl}(grad[i]);\n\
+                 float m = beta1 * {sl}(exp_avg[i]) + (1.0f - beta1) * g;\n\
+                 float v = beta2 * {sl}(exp_avg_sq[i]) + (1.0f - beta2) * g * g;\n\
+                 float m_hat = m * inv_bc1;\n\
+                 float v_hat = v * inv_bc2;\n\
+                 w = w * (1.0f - lr * weight_decay) - lr * m_hat / (std::sqrt(v_hat) + eps);\n\
+                 param[i] = {ps};\n\
+                 exp_avg[i] = {ms};\n\
+                 exp_avg_sq[i] = {vs};\n\
+             }}\n\
+         }}"
+    );
+    [1, 1, 1]
 }

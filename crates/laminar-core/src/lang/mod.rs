@@ -224,6 +224,9 @@ mod tests {
                     weight_enc: QuantEncoding::Fp8E4m3,
                     act_enc: QuantEncoding::Mxfp8,
                     out_enc: QuantEncoding::F32,
+                    trans_a: false,
+                    trans_b: true,
+                    accumulate: false,
                 },
                 schedule: sched(
                     LoadPolicy::TmaBulk,

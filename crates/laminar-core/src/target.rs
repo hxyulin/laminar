@@ -643,15 +643,316 @@ impl TargetSpec {
             feats.join("+")
         }
     }
+
+    /// Probes the local machine (Apple Metal, NVIDIA CUDA, Intel/AMD Vulkan, or host CPU SIMD)
+    /// and returns a best-fit [`TargetSpec`] tuned to the detected device and memory capacity.
+    #[must_use]
+    pub fn detect_local() -> Self {
+        Self::detect_local_report().target
+    }
+
+    /// Probes the local machine and returns both the selected [`TargetSpec`] and diagnostic
+    /// hardware probe details suitable for `laminar doctor`.
+    #[must_use]
+    pub fn detect_local_report() -> DetectedHostReport {
+        detect_local_host()
+    }
+
+    /// Looks up a named preset or auto-detects the local machine when `name` is `"auto"`.
+    #[must_use]
+    pub fn from_preset_or_auto(name: &str) -> Option<Self> {
+        if name.trim().eq_ignore_ascii_case("auto") {
+            Some(Self::detect_local())
+        } else {
+            Self::from_preset(name)
+        }
+    }
+}
+
+/// Diagnostic hardware probe output returned by [`TargetSpec::detect_local_report`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DetectedHostReport {
+    /// Selected [`TargetSpec`] for the local host.
+    pub target: TargetSpec,
+    /// Short description of how the target was detected (e.g. `"macos-sysctl-metal"`, `"linux-drm-intel"`).
+    pub detection_source: String,
+    /// Raw detected accelerator / CPU brand string, if available.
+    pub device_name: String,
+    /// Detected operating system (`"macos"`, `"linux"`, etc.).
+    pub os: String,
+    /// Detected CPU architecture (`"aarch64"`, `"x86_64"`, etc.).
+    pub cpu_arch: String,
+    /// Detected host RAM in GiB (if readable).
+    pub host_ram_gib: Option<f64>,
+    /// Available toolchain binaries discovered on `PATH` (e.g. `clang++`, `nvcc`, `glslc`).
+    pub toolchains: Vec<String>,
+}
+
+fn probe_cmd_stdout(program: &str, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn probe_toolchains() -> Vec<String> {
+    let candidates = [
+        ("clang++", "--version"),
+        ("g++", "--version"),
+        ("nvcc", "--version"),
+        ("glslc", "--version"),
+        ("spirv-val", "--version"),
+        ("vulkaninfo", "--summary"),
+        ("python3", "--version"),
+    ];
+    let mut found = Vec::new();
+    for (bin, flag) in candidates {
+        if std::process::Command::new(bin)
+            .arg(flag)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            found.push(bin.to_owned());
+        }
+    }
+    found
+}
+
+fn probe_host_ram_gib() -> Option<f64> {
+    #[cfg(target_os = "macos")]
+    {
+        let raw = probe_cmd_stdout("sysctl", &["-n", "hw.memsize"])?;
+        let bytes: u64 = raw.parse().ok()?;
+        Some(bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let content = std::fs::read_to_string("/proc/meminfo").ok()?;
+        for line in content.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb as f64 / (1024.0 * 1024.0));
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "multi-OS hardware detection across macOS Metal, NVIDIA CUDA, Linux DRM Intel/AMD Vulkan, and CPU SIMD"
+)]
+fn detect_local_host() -> DetectedHostReport {
+    let os = std::env::consts::OS.to_owned();
+    let cpu_arch = std::env::consts::ARCH.to_owned();
+    let host_ram_gib = probe_host_ram_gib();
+    let toolchains = probe_toolchains();
+
+    // 1. Apple Silicon macOS -> Metal preset tuned to actual unified memory.
+    #[cfg(target_os = "macos")]
+    if cpu_arch == "aarch64" {
+        let brand = probe_cmd_stdout("sysctl", &["-n", "machdep.cpu.brand_string"])
+            .unwrap_or_else(|| "Apple Silicon".to_owned());
+        let lower = brand.to_ascii_lowercase();
+        let preset_id = if lower.contains("m5") {
+            "metal-m5-max"
+        } else if lower.contains("m4") {
+            "metal-m4-max"
+        } else if lower.contains("m3") || lower.contains("m2") || lower.contains("m1") {
+            "metal-m3-max"
+        } else {
+            "metal-m5-max"
+        };
+        let mut target = TargetSpec::from_preset(preset_id)
+            .or_else(|| TargetSpec::from_preset("metal-m5-max"))
+            .expect("metal preset exists");
+        if let Some(ram) = host_ram_gib
+            && ram > 1.0
+        {
+            target = target.with_vram_gib(ram);
+        }
+        return DetectedHostReport {
+            target,
+            detection_source: "macos-sysctl-metal".to_owned(),
+            device_name: brand,
+            os,
+            cpu_arch,
+            host_ram_gib,
+            toolchains,
+        };
+    }
+
+    // 2. NVIDIA GPU via nvidia-smi (Linux / Windows).
+    if let Some(out) = probe_cmd_stdout(
+        "nvidia-smi",
+        &[
+            "--query-gpu=name,memory.total",
+            "--format=csv,noheader,nounits",
+        ],
+    ) && let Some(first_line) = out.lines().next()
+    {
+        let mut parts = first_line.split(',');
+        let name = parts.next().unwrap_or("NVIDIA GPU").trim().to_owned();
+        let vram_mib: Option<f64> = parts.next().and_then(|s| s.trim().parse().ok());
+        let lower = name.to_ascii_lowercase();
+        let preset_id = if lower.contains("5090") {
+            "rtx5090"
+        } else if lower.contains("5080") {
+            "rtx5080"
+        } else if lower.contains("4090") {
+            "rtx4090"
+        } else if lower.contains("4080") {
+            "rtx4080"
+        } else if lower.contains("b200") || lower.contains("b100") || lower.contains("50") {
+            "rtx5090"
+        } else {
+            "rtx4090"
+        };
+        let mut target = TargetSpec::from_preset(preset_id).expect("cuda preset exists");
+        if let Some(mib) = vram_mib
+            && mib > 512.0
+        {
+            target = target.with_vram_gib(mib / 1024.0);
+        }
+        if let Some(ram) = host_ram_gib
+            && ram > 1.0
+        {
+            target = target.with_host_ram_gib(ram);
+        }
+        return DetectedHostReport {
+            target,
+            detection_source: "nvidia-smi".to_owned(),
+            device_name: name,
+            os,
+            cpu_arch,
+            host_ram_gib,
+            toolchains,
+        };
+    }
+
+    // 3. Linux DRM PCI vendor probe (Intel Xe / Iris Xe / AMD RADV).
+    #[cfg(target_os = "linux")]
+    if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+        let mut vendors = Vec::new();
+        for entry in entries.flatten() {
+            let vendor_path = entry.path().join("device/vendor");
+            if let Ok(v) = std::fs::read_to_string(vendor_path) {
+                vendors.push(v.trim().to_ascii_lowercase());
+            }
+        }
+        if vendors.iter().any(|v| v == "0x8086") {
+            let vk_summary = probe_cmd_stdout("vulkaninfo", &["--summary"]).unwrap_or_default();
+            let is_discrete_arc = vk_summary.to_ascii_lowercase().contains("arc(tm) a")
+                || vk_summary.to_ascii_lowercase().contains("arc(tm) b");
+            let preset_id = if is_discrete_arc {
+                "vulkan-intel"
+            } else {
+                "intel-iris-xe"
+            };
+            let mut target = TargetSpec::from_preset(preset_id).expect("intel preset exists");
+            if let Some(ram) = host_ram_gib
+                && ram > 1.0
+            {
+                if target.unified_memory {
+                    target = target.with_vram_gib(ram);
+                } else {
+                    target = target.with_host_ram_gib(ram);
+                }
+            }
+            return DetectedHostReport {
+                target,
+                detection_source: "linux-drm-intel".to_owned(),
+                device_name: if is_discrete_arc {
+                    "Intel Arc Discrete GPU".to_owned()
+                } else {
+                    "Intel Iris Xe Integrated GPU".to_owned()
+                },
+                os,
+                cpu_arch,
+                host_ram_gib,
+                toolchains,
+            };
+        }
+        if vendors.iter().any(|v| v == "0x1002") {
+            let mut target = TargetSpec::from_preset("vulkan-radv").expect("radv preset exists");
+            if let Some(ram) = host_ram_gib
+                && ram > 1.0
+            {
+                target = target.with_host_ram_gib(ram);
+            }
+            return DetectedHostReport {
+                target,
+                detection_source: "linux-drm-amd".to_owned(),
+                device_name: "AMD Radeon (RADV Vulkan)".to_owned(),
+                os,
+                cpu_arch,
+                host_ram_gib,
+                toolchains,
+            };
+        }
+    }
+
+    // 4. Host CPU SIMD fallback.
+    let mut target = if cpu_arch == "aarch64" {
+        TargetSpec::from_preset("cpu-neon").expect("cpu-neon preset exists")
+    } else {
+        #[cfg(target_os = "linux")]
+        {
+            let mut cpu = TargetSpec::from_preset("cpu-avx512").expect("cpu-avx512 preset exists");
+            if let Ok(info) = std::fs::read_to_string("/proc/cpuinfo")
+                && !info.contains("avx512f")
+            {
+                cpu.arch = TargetArch::CpuAvx2;
+                cpu.cpu_simd = CpuSimdKind::Avx2;
+                "cpu-avx2".clone_into(&mut cpu.id);
+                "Host x86-64 CPU (AVX2 + FMA)".clone_into(&mut cpu.name);
+            }
+            cpu
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            TargetSpec::from_preset("cpu-avx512").expect("cpu-avx512 preset exists")
+        }
+    };
+    if let Some(ram) = host_ram_gib
+        && ram > 1.0
+    {
+        target = target.with_vram_gib(ram);
+    }
+    DetectedHostReport {
+        target,
+        detection_source: "cpu-fallback".to_owned(),
+        device_name: format!("Host CPU ({cpu_arch})"),
+        os,
+        cpu_arch,
+        host_ram_gib,
+        toolchains,
+    }
 }
 
 impl FromStr for TargetSpec {
     type Err = anyhow::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::from_preset(s).ok_or_else(|| {
+        Self::from_preset_or_auto(s).ok_or_else(|| {
             anyhow::anyhow!(
-                "unknown target preset {s:?}; available presets: {}",
+                "unknown target preset {s:?}; available presets: auto, {}",
                 Self::PRESET_IDS.join(", ")
             )
         })

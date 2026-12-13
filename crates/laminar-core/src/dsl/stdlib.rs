@@ -315,6 +315,12 @@ fn classify_program(program: &KernelProgram) -> (String, Vec<String>) {
         KernelBody::RecurrentGdnStep { .. }
         | KernelBody::CausalConv1dStep { .. }
         | KernelBody::RecurrentSsmStep { .. } => "recurrent",
+        KernelBody::CrossEntropyLoss { .. }
+        | KernelBody::RmsNormBwd { .. }
+        | KernelBody::SiluMulBwd { .. }
+        | KernelBody::RopeBwd { .. }
+        | KernelBody::AttentionBwd { .. }
+        | KernelBody::AdamWStep { .. } => "training",
         KernelBody::Custom(custom) => {
             tags.push("custom".to_owned());
             if custom.op_name.contains("gemv") {

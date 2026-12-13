@@ -288,20 +288,30 @@ pub enum KernelBody {
         /// Optional number of routed experts sharing the weight tensor layout.
         grouped_experts: Option<usize>,
     },
-    /// Prefill / speculative-verify tiled matrix-matrix multiplication `C = A @ B^T`.
+    /// Prefill / speculative-verify / training tiled matrix-matrix multiplication:
+    /// `C (+)= op(A) @ op(B)` (default `trans_a=false, trans_b=true` computes `C = A @ B^T`).
     TiledGemm {
-        /// Batch / sequence rows (`M`).
+        /// Output rows (`M`).
         m: usize,
-        /// Output features (`N`).
+        /// Output columns (`N`).
         n: usize,
         /// Inner reduction dimension (`K`).
         k: usize,
-        /// Weight matrix encoding (`B`).
+        /// Weight / RHS matrix encoding (`B`).
         weight_enc: QuantEncoding,
-        /// Activation matrix encoding (`A`).
+        /// Activation / LHS matrix encoding (`A`).
         act_enc: QuantEncoding,
         /// Output matrix encoding (`C`).
         out_enc: QuantEncoding,
+        /// Transpose LHS matrix `A` (`A` stored as `[K, M]` when `true`, `[M, K]` when `false`).
+        #[serde(default)]
+        trans_a: bool,
+        /// Transpose RHS matrix `B` (`B` stored as `[N, K]` when `true`, `[K, N]` when `false`).
+        #[serde(default = "default_true")]
+        trans_b: bool,
+        /// Accumulate into output `C += acc` instead of overwriting (gradient accumulation).
+        #[serde(default)]
+        accumulate: bool,
     },
     /// RMS normalization with optional `(1 + w)` offset (Qwen/Gemma style) and fused residual add.
     RmsNorm {
@@ -476,6 +486,86 @@ pub enum KernelBody {
         /// Target KV cache storage encoding (`Fp8E4m3`, `Bf16`, `F16`, `F32`).
         kv_enc: QuantEncoding,
     },
+    /// Fused online log-sum-exp cross-entropy loss (and optional fused `d_logits` backward)
+    /// without materializing `[B*S, vocab]` softmax probabilities.
+    CrossEntropyLoss {
+        /// Vocabulary size (`V`).
+        vocab_size: usize,
+        /// Logits / gradient encoding (`F32`, `Bf16`, `F16`).
+        act_enc: QuantEncoding,
+        /// When `true`, also writes scaled `d_logits = (softmax(logits) - one_hot(target)) / N`.
+        #[serde(default)]
+        backward: bool,
+    },
+    /// Backward pass of RMSNorm computing `d_x` and reducing `d_w` across rows.
+    RmsNormBwd {
+        /// Hidden dimension (`K`).
+        hidden: usize,
+        /// RMSNorm epsilon.
+        eps: f32,
+        /// Uses `(1 + weight)` when `true`.
+        one_plus_weight: bool,
+        /// Activation / gradient encoding (`F32`, `Bf16`, `F16`).
+        act_enc: QuantEncoding,
+    },
+    /// Elementwise fused SwiGLU backward (`d_gate = d_y * up * silu'(gate)`, `d_up = d_y * silu(gate)`).
+    SiluMulBwd {
+        /// Hidden / intermediate width per row.
+        hidden: usize,
+        /// Activation / gradient encoding (`F32`, `Bf16`, `F16`).
+        act_enc: QuantEncoding,
+    },
+    /// Inverse Rotary Position Embedding backward (`[[cos, sin], [-sin, cos]]`) on `d_q` and `d_k`.
+    RopeBwd {
+        /// Per-head dimension (`D`).
+        head_dim: usize,
+        /// Number of query heads.
+        num_q_heads: usize,
+        /// Number of KV heads.
+        num_kv_heads: usize,
+        /// Leading rotary dimension (`rot_dim <= head_dim`, even).
+        rot_dim: usize,
+        /// RoPE base frequency (`theta`).
+        rope_theta: f32,
+        /// Gradient encoding (`F32`, `Bf16`, `F16`).
+        act_enc: QuantEncoding,
+    },
+    /// FlashAttention-style recompute backward pass computing `dQ`, `dK`, `dV`.
+    AttentionBwd {
+        /// Per-head dimension (`D`).
+        head_dim: usize,
+        /// Number of query heads.
+        num_q_heads: usize,
+        /// Number of KV heads.
+        num_kv_heads: usize,
+        /// Whether causal masking is active.
+        #[serde(default = "default_true")]
+        causal: bool,
+        /// Optional sliding window size.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sliding_window: Option<usize>,
+        /// Activation / gradient encoding (`F32`, `Bf16`, `F16`).
+        act_enc: QuantEncoding,
+    },
+    /// Single-pass fused decoupled AdamW parameter + moment update kernel.
+    AdamWStep {
+        /// Static parameter element count (runtime `n` overrides when dynamic).
+        num_elems: usize,
+        /// Learning rate.
+        lr: f32,
+        /// First-moment decay (`beta1`).
+        beta1: f32,
+        /// Second-moment decay (`beta2`).
+        beta2: f32,
+        /// Numerical stability epsilon.
+        eps: f32,
+        /// Decoupled weight decay coefficient.
+        weight_decay: f32,
+        /// Parameter & gradient encoding (`F32`, `Bf16`, `F16`).
+        param_enc: QuantEncoding,
+        /// Optimizer state (`m`, `v`) encoding (`F32`, `Bf16`, `F16`).
+        state_enc: QuantEncoding,
+    },
     /// Open extension operator carrying typed per-backend inline intrinsics while inheriting
     /// all DSL safety contracts (PDL `__restrict__` hygiene, `__launch_bounds__`, validation).
     Custom(CustomKernelOp),
@@ -499,6 +589,12 @@ impl KernelBody {
             Self::CausalConv1dStep { .. } => "causal_conv1d_step",
             Self::RecurrentSsmStep { .. } => "recurrent_ssm_step",
             Self::RopeQkNormKvWrite { .. } => "rope_qknorm_kv_write",
+            Self::CrossEntropyLoss { .. } => "cross_entropy_loss",
+            Self::RmsNormBwd { .. } => "rms_norm_bwd",
+            Self::SiluMulBwd { .. } => "silu_mul_bwd",
+            Self::RopeBwd { .. } => "rope_bwd",
+            Self::AttentionBwd { .. } => "attention_bwd",
+            Self::AdamWStep { .. } => "adamw_step",
             Self::Custom(_) => "custom",
         }
     }
@@ -519,7 +615,13 @@ impl KernelBody {
             Self::RecurrentGdnStep { state_enc, .. } | Self::RecurrentSsmStep { state_enc, .. } => {
                 *state_enc
             }
-            Self::CausalConv1dStep { act_enc, .. } => *act_enc,
+            Self::CausalConv1dStep { act_enc, .. }
+            | Self::CrossEntropyLoss { act_enc, .. }
+            | Self::RmsNormBwd { act_enc, .. }
+            | Self::SiluMulBwd { act_enc, .. }
+            | Self::RopeBwd { act_enc, .. }
+            | Self::AttentionBwd { act_enc, .. } => *act_enc,
+            Self::AdamWStep { param_enc, .. } => *param_enc,
             Self::Custom(custom) => custom.primary_encoding(),
         }
     }

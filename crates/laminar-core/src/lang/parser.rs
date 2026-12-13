@@ -1211,6 +1211,12 @@ impl Parser {
             "causal_conv1d_step" => self.parse_op_causal_conv1d_step(kind_span)?,
             "recurrent_ssm_step" => self.parse_op_recurrent_ssm_step(kind_span)?,
             "rope_qknorm_kv_write" => self.parse_op_rope_qknorm_kv_write(kind_span)?,
+            "cross_entropy_loss" => self.parse_op_cross_entropy_loss(kind_span)?,
+            "rms_norm_bwd" => self.parse_op_rms_norm_bwd(kind_span)?,
+            "silu_mul_bwd" => self.parse_op_silu_mul_bwd(kind_span)?,
+            "rope_bwd" => self.parse_op_rope_bwd(kind_span)?,
+            "attention_bwd" => self.parse_op_attention_bwd(kind_span)?,
+            "adamw_step" => self.parse_op_adamw_step(kind_span)?,
             other => {
                 return Err(ParseError::new(
                     kind_span,
@@ -1302,6 +1308,10 @@ impl Parser {
         let mut act = None;
         let mut out = None;
 
+        let mut trans_a = None;
+        let mut trans_b = None;
+        let mut accumulate = None;
+
         while !self.at(&TokenKind::RParen) {
             let (field, fspan) = self.expect_ident("tiled_gemm field")?;
             self.expect(&TokenKind::Eq)?;
@@ -1312,6 +1322,18 @@ impl Parser {
                 "weight" => set_once(&mut weight, self.expect_encoding()?, "weight", fspan)?,
                 "act" => set_once(&mut act, self.expect_encoding()?, "act", fspan)?,
                 "out" => set_once(&mut out, self.expect_encoding()?, "out", fspan)?,
+                "trans_a" => {
+                    set_once(&mut trans_a, self.expect_bool("trans_a")?, "trans_a", fspan)?;
+                }
+                "trans_b" => {
+                    set_once(&mut trans_b, self.expect_bool("trans_b")?, "trans_b", fspan)?;
+                }
+                "accumulate" => set_once(
+                    &mut accumulate,
+                    self.expect_bool("accumulate")?,
+                    "accumulate",
+                    fspan,
+                )?,
                 other => {
                     return Err(ParseError::new(
                         fspan,
@@ -1333,6 +1355,9 @@ impl Parser {
             weight_enc: require_field(weight, "weight", "tiled_gemm", op_span)?,
             act_enc: require_field(act, "act", "tiled_gemm", op_span)?,
             out_enc: require_field(out, "out", "tiled_gemm", op_span)?,
+            trans_a: trans_a.unwrap_or(false),
+            trans_b: trans_b.unwrap_or(true),
+            accumulate: accumulate.unwrap_or(false),
         })
     }
 
@@ -2035,6 +2060,296 @@ impl Parser {
             one_plus_weight: one_plus_weight.unwrap_or(false),
             qk_norm: qk_norm.unwrap_or(false),
             kv_enc: require_field(kv, "kv", "rope_qknorm_kv_write", op_span)?,
+        })
+    }
+
+    fn parse_op_cross_entropy_loss(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
+        let mut vocab_size = None;
+        let mut act = None;
+        let mut backward = None;
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("cross_entropy_loss field")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "vocab_size" => set_once(
+                    &mut vocab_size,
+                    self.expect_usize("vocab_size")?,
+                    "vocab_size",
+                    fspan,
+                )?,
+                "act" => set_once(&mut act, self.expect_encoding()?, "act", fspan)?,
+                "backward" => set_once(
+                    &mut backward,
+                    self.expect_bool("backward")?,
+                    "backward",
+                    fspan,
+                )?,
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `cross_entropy_loss` field `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        Ok(KernelBody::CrossEntropyLoss {
+            vocab_size: require_field(vocab_size, "vocab_size", "cross_entropy_loss", op_span)?,
+            act_enc: act.unwrap_or(QuantEncoding::F32),
+            backward: backward.unwrap_or(false),
+        })
+    }
+
+    fn parse_op_rms_norm_bwd(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
+        let mut hidden = None;
+        let mut eps = None;
+        let mut one_plus_weight = None;
+        let mut act = None;
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("rms_norm_bwd field")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "hidden" => set_once(&mut hidden, self.expect_usize("hidden")?, "hidden", fspan)?,
+                "eps" => set_once(&mut eps, self.expect_f32("eps")?, "eps", fspan)?,
+                "one_plus_weight" => set_once(
+                    &mut one_plus_weight,
+                    self.expect_bool("one_plus_weight")?,
+                    "one_plus_weight",
+                    fspan,
+                )?,
+                "act" => set_once(&mut act, self.expect_encoding()?, "act", fspan)?,
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `rms_norm_bwd` field `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        Ok(KernelBody::RmsNormBwd {
+            hidden: require_field(hidden, "hidden", "rms_norm_bwd", op_span)?,
+            eps: eps.unwrap_or(1e-6),
+            one_plus_weight: one_plus_weight.unwrap_or(false),
+            act_enc: act.unwrap_or(QuantEncoding::F32),
+        })
+    }
+
+    fn parse_op_silu_mul_bwd(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
+        let mut hidden = None;
+        let mut act = None;
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("silu_mul_bwd field")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "hidden" => set_once(&mut hidden, self.expect_usize("hidden")?, "hidden", fspan)?,
+                "act" => set_once(&mut act, self.expect_encoding()?, "act", fspan)?,
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `silu_mul_bwd` field `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        Ok(KernelBody::SiluMulBwd {
+            hidden: require_field(hidden, "hidden", "silu_mul_bwd", op_span)?,
+            act_enc: act.unwrap_or(QuantEncoding::F32),
+        })
+    }
+
+    fn parse_op_rope_bwd(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
+        let mut head_dim = None;
+        let mut q_heads = None;
+        let mut kv_heads = None;
+        let mut rot_dim = None;
+        let mut rope_theta = None;
+        let mut act = None;
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("rope_bwd field")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "head_dim" => set_once(
+                    &mut head_dim,
+                    self.expect_usize("head_dim")?,
+                    "head_dim",
+                    fspan,
+                )?,
+                "q_heads" => set_once(
+                    &mut q_heads,
+                    self.expect_usize("q_heads")?,
+                    "q_heads",
+                    fspan,
+                )?,
+                "kv_heads" => set_once(
+                    &mut kv_heads,
+                    self.expect_usize("kv_heads")?,
+                    "kv_heads",
+                    fspan,
+                )?,
+                "rot_dim" => set_once(
+                    &mut rot_dim,
+                    self.expect_usize("rot_dim")?,
+                    "rot_dim",
+                    fspan,
+                )?,
+                "rope_theta" => set_once(
+                    &mut rope_theta,
+                    self.expect_f32("rope_theta")?,
+                    "rope_theta",
+                    fspan,
+                )?,
+                "act" => set_once(&mut act, self.expect_encoding()?, "act", fspan)?,
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `rope_bwd` field `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        let hd = require_field(head_dim, "head_dim", "rope_bwd", op_span)?;
+        Ok(KernelBody::RopeBwd {
+            head_dim: hd,
+            num_q_heads: require_field(q_heads, "q_heads", "rope_bwd", op_span)?,
+            num_kv_heads: require_field(kv_heads, "kv_heads", "rope_bwd", op_span)?,
+            rot_dim: rot_dim.unwrap_or(hd),
+            rope_theta: rope_theta.unwrap_or(1_000_000.0),
+            act_enc: act.unwrap_or(QuantEncoding::F32),
+        })
+    }
+
+    fn parse_op_attention_bwd(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
+        let mut head_dim = None;
+        let mut q_heads = None;
+        let mut kv_heads = None;
+        let mut causal = None;
+        let mut sliding_window = None;
+        let mut act = None;
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("attention_bwd field")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "head_dim" => set_once(
+                    &mut head_dim,
+                    self.expect_usize("head_dim")?,
+                    "head_dim",
+                    fspan,
+                )?,
+                "q_heads" => set_once(
+                    &mut q_heads,
+                    self.expect_usize("q_heads")?,
+                    "q_heads",
+                    fspan,
+                )?,
+                "kv_heads" => set_once(
+                    &mut kv_heads,
+                    self.expect_usize("kv_heads")?,
+                    "kv_heads",
+                    fspan,
+                )?,
+                "causal" => set_once(&mut causal, self.expect_bool("causal")?, "causal", fspan)?,
+                "sliding_window" => set_once(
+                    &mut sliding_window,
+                    self.expect_usize("sliding_window")?,
+                    "sliding_window",
+                    fspan,
+                )?,
+                "act" => set_once(&mut act, self.expect_encoding()?, "act", fspan)?,
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `attention_bwd` field `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        Ok(KernelBody::AttentionBwd {
+            head_dim: require_field(head_dim, "head_dim", "attention_bwd", op_span)?,
+            num_q_heads: require_field(q_heads, "q_heads", "attention_bwd", op_span)?,
+            num_kv_heads: require_field(kv_heads, "kv_heads", "attention_bwd", op_span)?,
+            causal: causal.unwrap_or(true),
+            sliding_window,
+            act_enc: act.unwrap_or(QuantEncoding::F32),
+        })
+    }
+
+    fn parse_op_adamw_step(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
+        let mut num_elems = None;
+        let mut lr = None;
+        let mut beta1 = None;
+        let mut beta2 = None;
+        let mut eps = None;
+        let mut weight_decay = None;
+        let mut param = None;
+        let mut state = None;
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("adamw_step field")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "num_elems" => set_once(
+                    &mut num_elems,
+                    self.expect_usize("num_elems")?,
+                    "num_elems",
+                    fspan,
+                )?,
+                "lr" => set_once(&mut lr, self.expect_f32("lr")?, "lr", fspan)?,
+                "beta1" => set_once(&mut beta1, self.expect_f32("beta1")?, "beta1", fspan)?,
+                "beta2" => set_once(&mut beta2, self.expect_f32("beta2")?, "beta2", fspan)?,
+                "eps" => set_once(&mut eps, self.expect_f32("eps")?, "eps", fspan)?,
+                "weight_decay" => set_once(
+                    &mut weight_decay,
+                    self.expect_f32("weight_decay")?,
+                    "weight_decay",
+                    fspan,
+                )?,
+                "param" => set_once(&mut param, self.expect_encoding()?, "param", fspan)?,
+                "state" => set_once(&mut state, self.expect_encoding()?, "state", fspan)?,
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `adamw_step` field `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        Ok(KernelBody::AdamWStep {
+            num_elems: require_field(num_elems, "num_elems", "adamw_step", op_span)?,
+            lr: lr.unwrap_or(1e-4),
+            beta1: beta1.unwrap_or(0.9),
+            beta2: beta2.unwrap_or(0.999),
+            eps: eps.unwrap_or(1e-8),
+            weight_decay: weight_decay.unwrap_or(0.01),
+            param_enc: param.unwrap_or(QuantEncoding::F32),
+            state_enc: state.unwrap_or(QuantEncoding::F32),
         })
     }
 

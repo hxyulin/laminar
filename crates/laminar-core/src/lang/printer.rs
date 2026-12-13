@@ -357,6 +357,9 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             weight_enc,
             act_enc,
             out_enc,
+            trans_a,
+            trans_b,
+            accumulate,
         } => {
             out.push_str("    op tiled_gemm(\n");
             let _ = writeln!(out, "        m = {m},");
@@ -365,6 +368,15 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             let _ = writeln!(out, "        weight = {weight_enc},");
             let _ = writeln!(out, "        act = {act_enc},");
             let _ = writeln!(out, "        out = {out_enc},");
+            if *trans_a {
+                out.push_str("        trans_a = true,\n");
+            }
+            if !*trans_b {
+                out.push_str("        trans_b = false,\n");
+            }
+            if *accumulate {
+                out.push_str("        accumulate = true,\n");
+            }
             out.push_str("    );\n");
         }
         KernelBody::RmsNorm {
@@ -568,6 +580,93 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             let _ = writeln!(out, "        one_plus_weight = {one_plus_weight},");
             let _ = writeln!(out, "        qk_norm = {qk_norm},");
             let _ = writeln!(out, "        kv = {kv_enc},");
+            out.push_str("    );\n");
+        }
+        KernelBody::CrossEntropyLoss {
+            vocab_size,
+            act_enc,
+            backward,
+        } => {
+            out.push_str("    op cross_entropy_loss(\n");
+            let _ = writeln!(out, "        vocab_size = {vocab_size},");
+            let _ = writeln!(out, "        act = {act_enc},");
+            let _ = writeln!(out, "        backward = {backward},");
+            out.push_str("    );\n");
+        }
+        KernelBody::RmsNormBwd {
+            hidden,
+            eps,
+            one_plus_weight,
+            act_enc,
+        } => {
+            out.push_str("    op rms_norm_bwd(\n");
+            let _ = writeln!(out, "        hidden = {hidden},");
+            let _ = writeln!(out, "        eps = {},", format_f32(*eps));
+            let _ = writeln!(out, "        one_plus_weight = {one_plus_weight},");
+            let _ = writeln!(out, "        act = {act_enc},");
+            out.push_str("    );\n");
+        }
+        KernelBody::SiluMulBwd { hidden, act_enc } => {
+            out.push_str("    op silu_mul_bwd(\n");
+            let _ = writeln!(out, "        hidden = {hidden},");
+            let _ = writeln!(out, "        act = {act_enc},");
+            out.push_str("    );\n");
+        }
+        KernelBody::RopeBwd {
+            head_dim,
+            num_q_heads,
+            num_kv_heads,
+            rot_dim,
+            rope_theta,
+            act_enc,
+        } => {
+            out.push_str("    op rope_bwd(\n");
+            let _ = writeln!(out, "        head_dim = {head_dim},");
+            let _ = writeln!(out, "        q_heads = {num_q_heads},");
+            let _ = writeln!(out, "        kv_heads = {num_kv_heads},");
+            let _ = writeln!(out, "        rot_dim = {rot_dim},");
+            let _ = writeln!(out, "        rope_theta = {},", format_f32(*rope_theta));
+            let _ = writeln!(out, "        act = {act_enc},");
+            out.push_str("    );\n");
+        }
+        KernelBody::AttentionBwd {
+            head_dim,
+            num_q_heads,
+            num_kv_heads,
+            causal,
+            sliding_window,
+            act_enc,
+        } => {
+            out.push_str("    op attention_bwd(\n");
+            let _ = writeln!(out, "        head_dim = {head_dim},");
+            let _ = writeln!(out, "        q_heads = {num_q_heads},");
+            let _ = writeln!(out, "        kv_heads = {num_kv_heads},");
+            let _ = writeln!(out, "        causal = {causal},");
+            if let Some(w) = sliding_window {
+                let _ = writeln!(out, "        sliding_window = {w},");
+            }
+            let _ = writeln!(out, "        act = {act_enc},");
+            out.push_str("    );\n");
+        }
+        KernelBody::AdamWStep {
+            num_elems,
+            lr,
+            beta1,
+            beta2,
+            eps,
+            weight_decay,
+            param_enc,
+            state_enc,
+        } => {
+            out.push_str("    op adamw_step(\n");
+            let _ = writeln!(out, "        num_elems = {num_elems},");
+            let _ = writeln!(out, "        lr = {},", format_f32(*lr));
+            let _ = writeln!(out, "        beta1 = {},", format_f32(*beta1));
+            let _ = writeln!(out, "        beta2 = {},", format_f32(*beta2));
+            let _ = writeln!(out, "        eps = {},", format_f32(*eps));
+            let _ = writeln!(out, "        weight_decay = {},", format_f32(*weight_decay));
+            let _ = writeln!(out, "        param = {param_enc},");
+            let _ = writeln!(out, "        state = {state_enc},");
             out.push_str("    );\n");
         }
         KernelBody::Custom(_) => unreachable!("Custom body handled separately"),

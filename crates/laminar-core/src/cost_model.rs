@@ -668,6 +668,7 @@ fn workload_for_body(
             weight_enc,
             act_enc,
             out_enc,
+            ..
         } => {
             let eff_m = m.saturating_mul(batch);
             let tm = (schedule.tile_m as usize).max(1);
@@ -1112,6 +1113,134 @@ fn workload_for_body(
                 bytes_written,
                 flops,
                 est_regs: 36,
+                extra_reduce_us: 0.0,
+            }
+        }
+        KernelBody::CrossEntropyLoss {
+            vocab_size,
+            act_enc,
+            backward,
+        } => {
+            let rows = batch.max(1);
+            let gx = u32::try_from(rows).unwrap_or(u32::MAX);
+            let row_bytes = quant_encoding_bytes(*act_enc, *vocab_size);
+            let bytes_read = row_bytes.saturating_mul(rows as u64);
+            let bytes_written = if *backward {
+                row_bytes.saturating_mul(rows as u64)
+            } else {
+                (rows as u64).saturating_mul(4)
+            };
+            let flops = (*vocab_size as u64)
+                .saturating_mul(rows as u64)
+                .saturating_mul(if *backward { 8 } else { 5 });
+            BodyWorkload {
+                grid_dims: [gx, 1, 1],
+                bytes_read,
+                bytes_written,
+                flops,
+                est_regs: 32,
+                extra_reduce_us: 0.0,
+            }
+        }
+        KernelBody::RmsNormBwd {
+            hidden, act_enc, ..
+        } => {
+            let rows = batch.max(1);
+            let gx = u32::try_from(rows).unwrap_or(u32::MAX);
+            let row_bytes = quant_encoding_bytes(*act_enc, *hidden);
+            let bytes_read = row_bytes.saturating_mul(rows as u64).saturating_mul(2) + row_bytes;
+            let bytes_written = row_bytes.saturating_mul(rows as u64) + (*hidden as u64) * 4;
+            let flops = (*hidden as u64)
+                .saturating_mul(rows as u64)
+                .saturating_mul(8);
+            BodyWorkload {
+                grid_dims: [gx, 1, 1],
+                bytes_read,
+                bytes_written,
+                flops,
+                est_regs: 32,
+                extra_reduce_us: 0.0,
+            }
+        }
+        KernelBody::SiluMulBwd { hidden, act_enc } => {
+            let elems = hidden.saturating_mul(batch.max(1));
+            let blocks = elems.div_ceil((schedule.block_threads.max(1)) as usize);
+            let gx = u32::try_from(blocks.max(1)).unwrap_or(u32::MAX);
+            let buf_bytes = quant_encoding_bytes(*act_enc, elems);
+            BodyWorkload {
+                grid_dims: [gx, 1, 1],
+                bytes_read: buf_bytes.saturating_mul(3),
+                bytes_written: buf_bytes.saturating_mul(2),
+                flops: (elems as u64).saturating_mul(10),
+                est_regs: 24,
+                extra_reduce_us: 0.0,
+            }
+        }
+        KernelBody::RopeBwd {
+            head_dim,
+            num_q_heads,
+            num_kv_heads,
+            act_enc,
+            ..
+        } => {
+            let total_heads = num_q_heads.saturating_add(*num_kv_heads).max(1);
+            let gx = u32::try_from(total_heads).unwrap_or(u32::MAX);
+            let gy = u32::try_from(batch.max(1)).unwrap_or(u32::MAX);
+            let total_bytes = quant_encoding_bytes(*act_enc, total_heads * *head_dim)
+                .saturating_mul(batch.max(1) as u64);
+            BodyWorkload {
+                grid_dims: [gx, gy, 1],
+                bytes_read: total_bytes,
+                bytes_written: total_bytes,
+                flops: (total_heads as u64)
+                    .saturating_mul(*head_dim as u64)
+                    .saturating_mul(6)
+                    .saturating_mul(batch.max(1) as u64),
+                est_regs: 28,
+                extra_reduce_us: 0.0,
+            }
+        }
+        KernelBody::AttentionBwd {
+            head_dim,
+            num_q_heads,
+            num_kv_heads,
+            act_enc,
+            ..
+        } => {
+            let seq = ctx.prefill_seq_len.max(1);
+            let gx = u32::try_from(seq.div_ceil(16).max(1)).unwrap_or(u32::MAX);
+            let gy = u32::try_from((*num_q_heads).max(1)).unwrap_or(u32::MAX);
+            let q_bytes = quant_encoding_bytes(*act_enc, seq * *num_q_heads * *head_dim);
+            let kv_bytes = quant_encoding_bytes(*act_enc, seq * *num_kv_heads * *head_dim);
+            BodyWorkload {
+                grid_dims: [gx, gy, 1],
+                bytes_read: q_bytes.saturating_mul(3) + kv_bytes.saturating_mul(2),
+                bytes_written: q_bytes + kv_bytes.saturating_mul(2),
+                flops: 5u64
+                    .saturating_mul(*num_q_heads as u64)
+                    .saturating_mul(seq as u64)
+                    .saturating_mul(seq as u64)
+                    .saturating_mul(*head_dim as u64),
+                est_regs: 64,
+                extra_reduce_us: 0.0,
+            }
+        }
+        KernelBody::AdamWStep {
+            num_elems,
+            param_enc,
+            state_enc,
+            ..
+        } => {
+            let blocks = num_elems.div_ceil((schedule.block_threads.max(1)) as usize);
+            let gx = u32::try_from(blocks.max(1)).unwrap_or(u32::MAX);
+            let p_bytes = quant_encoding_bytes(*param_enc, *num_elems);
+            let s_bytes = quant_encoding_bytes(*state_enc, *num_elems);
+            BodyWorkload {
+                grid_dims: [gx, 1, 1],
+                bytes_read: p_bytes.saturating_mul(2) + s_bytes.saturating_mul(2),
+                bytes_written: p_bytes + s_bytes.saturating_mul(2),
+                flops: (*num_elems as u64).saturating_mul(16),
+                est_regs: 28,
                 extra_reduce_us: 0.0,
             }
         }

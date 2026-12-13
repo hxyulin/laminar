@@ -12,7 +12,9 @@ pub mod cost_model;
 pub mod dsl;
 pub mod graph;
 pub mod lang;
+pub mod nn;
 pub mod target;
+pub mod tensor;
 
 pub use config::{
     GenericConfig, KvFormat, LmHeadFormat, LoopConfig, ModelArch, ModelConfig, Qwen4Config,
@@ -24,4 +26,5 @@ pub use cost_model::{
     auto_schedule, auto_schedule_with_context, estimate_kernel_cost,
     estimate_kernel_cost_with_context,
 };
-pub use target::{CpuSimdKind, TargetSpec};
+pub use target::{CpuSimdKind, DetectedHostReport, TargetSpec};
+pub use tensor::{CompiledTrainingPlan, CpuInputsBuilder, GradCheckReport, Graph, Tensor};

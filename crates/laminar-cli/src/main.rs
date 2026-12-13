@@ -272,7 +272,169 @@ fn command() -> Command {
             auto_schedule_command(),
             coopt_command(),
             compile_model_command(),
+            doctor_command(),
+            compile_graph_command(),
+            eval_graph_command(),
         ])
+}
+
+fn doctor_command() -> Command {
+    Command::new("doctor")
+        .about("Probe local hardware (Metal/CUDA/Vulkan/CPU SIMD), memory capacity, and installed toolchains")
+        .arg(
+            Arg::new("json")
+                .long("json")
+                .action(ArgAction::SetTrue)
+                .help("Emit DetectedHostReport as JSON"),
+        )
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Declarative clap CLI specification for compile-graph and training flags."
+)]
+fn compile_graph_command() -> Command {
+    Command::new("compile-graph")
+        .about("Compile a serialized ModelGraph JSON for inference or reverse-mode training (--train-loss)")
+        .arg(
+            Arg::new("graph_json")
+                .value_name("GRAPH_JSON")
+                .value_hint(ValueHint::FilePath)
+                .value_parser(value_parser!(PathBuf))
+                .required(true)
+                .help("Path to a serialized ModelGraph JSON file"),
+        )
+        .arg(
+            Arg::new("target")
+                .long("target")
+                .value_name("PRESET_OR_AUTO")
+                .default_value("auto")
+                .value_parser(value_parser!(TargetSpec))
+                .help("Target hardware preset or `auto` to probe the local host"),
+        )
+        .arg(
+            Arg::new("batch")
+                .long("batch")
+                .value_name("N")
+                .default_value("1")
+                .value_parser(value_parser!(usize)),
+        )
+        .arg(
+            Arg::new("seq_len")
+                .long("seq-len")
+                .value_name("N")
+                .default_value("1")
+                .value_parser(value_parser!(usize)),
+        )
+        .arg(
+            Arg::new("out_dir")
+                .long("out-dir")
+                .value_name("DIR")
+                .value_hint(ValueHint::DirPath)
+                .value_parser(value_parser!(PathBuf)),
+        )
+        .arg(
+            Arg::new("struct_name")
+                .long("struct")
+                .value_name("IDENT")
+                .default_value("LaminarModel"),
+        )
+        .arg(
+            Arg::new("train_loss")
+                .long("train-loss")
+                .value_name("TENSOR_ID")
+                .value_parser(value_parser!(u32))
+                .help("Enable training compilation (autodiff + optimizer) wrt scalar loss TensorId"),
+        )
+        .arg(
+            Arg::new("optimizer")
+                .long("optimizer")
+                .value_name("OPT")
+                .default_value("adamw")
+                .help("Optimizer kind when --train-loss is set: adamw, sgd, or none"),
+        )
+        .arg(
+            Arg::new("lr")
+                .long("lr")
+                .value_name("F32")
+                .default_value("0.0001")
+                .value_parser(value_parser!(f32)),
+        )
+        .arg(
+            Arg::new("weight_decay")
+                .long("weight-decay")
+                .value_name("F32")
+                .default_value("0.01")
+                .value_parser(value_parser!(f32)),
+        )
+        .arg(
+            Arg::new("grad_clip")
+                .long("grad-clip")
+                .value_name("F32")
+                .value_parser(value_parser!(f32)),
+        )
+        .arg(
+            Arg::new("checkpointing")
+                .long("checkpointing")
+                .value_name("POLICY")
+                .default_value("none")
+                .help("Activation checkpointing policy: none, explicit, every-layer, or auto-vram"),
+        )
+        .arg(
+            Arg::new("offload")
+                .long("offload")
+                .value_name("POLICY")
+                .default_value("device-only")
+                .help("Optimizer state offload policy: device-only, host-pinned, or auto"),
+        )
+        .arg(
+            Arg::new("checkpoint_spans")
+                .long("checkpoint-spans")
+                .value_name("SPANS_JSON")
+                .value_hint(ValueHint::FilePath)
+                .value_parser(value_parser!(PathBuf))
+                .help("Optional JSON array of CheckpointSpan objects for explicit rematerialization"),
+        )
+        .arg(
+            Arg::new("json")
+                .long("json")
+                .action(ArgAction::SetTrue)
+                .help("Emit CompiledModelPlan or CompiledTrainingPlan JSON to stdout"),
+        )
+}
+
+fn eval_graph_command() -> Command {
+    Command::new("eval-graph")
+        .about("Evaluate a serialized ModelGraph JSON on the pure-Rust f32 CPU reference interpreter (with optional finite-difference gradcheck)")
+        .arg(
+            Arg::new("graph_json")
+                .value_name("GRAPH_JSON")
+                .value_hint(ValueHint::FilePath)
+                .value_parser(value_parser!(PathBuf))
+                .required(true),
+        )
+        .arg(
+            Arg::new("inputs_json")
+                .long("inputs")
+                .value_name("INPUTS_JSON")
+                .value_hint(ValueHint::FilePath)
+                .value_parser(value_parser!(PathBuf))
+                .required(true),
+        )
+        .arg(
+            Arg::new("check_grad_loss")
+                .long("check-grad-loss")
+                .value_name("TENSOR_ID")
+                .value_parser(value_parser!(u32))
+                .help("Run autodiff vs central finite-difference gradcheck against scalar loss TensorId"),
+        )
+        .arg(
+            Arg::new("eps")
+                .long("eps")
+                .value_name("F32")
+                .default_value("0.001")
+                .value_parser(value_parser!(f32)),
+        )
 }
 
 fn auto_schedule_command() -> Command {
@@ -1045,6 +1207,67 @@ fn main() -> ExitCode {
                 &struct_name,
                 json,
             )
+        }
+        "doctor" => {
+            let json = sub_m.get_flag("json");
+            run_doctor(json)
+        }
+        "compile-graph" => {
+            let graph_path = sub_m
+                .remove_one::<PathBuf>("graph_json")
+                .expect("graph_json is required");
+            let target = sub_m
+                .remove_one::<TargetSpec>("target")
+                .unwrap_or_else(TargetSpec::detect_local);
+            let batch = sub_m.remove_one::<usize>("batch").unwrap_or(1);
+            let seq_len = sub_m.remove_one::<usize>("seq_len").unwrap_or(1);
+            let out_dir = sub_m.remove_one::<PathBuf>("out_dir");
+            let struct_name = sub_m
+                .remove_one::<String>("struct_name")
+                .unwrap_or_else(|| "LaminarModel".to_owned());
+            let train_loss = sub_m.remove_one::<u32>("train_loss");
+            let optimizer = sub_m
+                .remove_one::<String>("optimizer")
+                .unwrap_or_else(|| "adamw".to_owned());
+            let lr = sub_m.remove_one::<f32>("lr").unwrap_or(1e-4);
+            let weight_decay = sub_m.remove_one::<f32>("weight_decay").unwrap_or(0.01);
+            let grad_clip = sub_m.remove_one::<f32>("grad_clip");
+            let checkpointing = sub_m
+                .remove_one::<String>("checkpointing")
+                .unwrap_or_else(|| "none".to_owned());
+            let offload = sub_m
+                .remove_one::<String>("offload")
+                .unwrap_or_else(|| "device-only".to_owned());
+            let spans_path = sub_m.remove_one::<PathBuf>("checkpoint_spans");
+            let json = sub_m.get_flag("json");
+            run_compile_graph(
+                &graph_path,
+                &target,
+                batch,
+                seq_len,
+                out_dir.as_deref(),
+                &struct_name,
+                train_loss,
+                &optimizer,
+                lr,
+                weight_decay,
+                grad_clip,
+                &checkpointing,
+                &offload,
+                spans_path.as_deref(),
+                json,
+            )
+        }
+        "eval-graph" => {
+            let graph_path = sub_m
+                .remove_one::<PathBuf>("graph_json")
+                .expect("graph_json is required");
+            let inputs_path = sub_m
+                .remove_one::<PathBuf>("inputs_json")
+                .expect("--inputs is required");
+            let check_grad_loss = sub_m.remove_one::<u32>("check_grad_loss");
+            let eps = sub_m.remove_one::<f32>("eps").unwrap_or(1e-3);
+            run_eval_graph(&graph_path, &inputs_path, check_grad_loss, eps)
         }
         other => unreachable!("clap accepted unknown subcommand {other}"),
     };
@@ -2034,6 +2257,342 @@ fn run_compile_model(
     } else {
         print!("{}", plan.formatted_summary());
     }
+    Ok(())
+}
+
+fn run_doctor(json: bool) -> anyhow::Result<()> {
+    let report = TargetSpec::detect_local_report();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("Laminar Local Hardware Doctor");
+        println!(
+            "  device     : {} ({})",
+            report.device_name, report.detection_source
+        );
+        println!("  host       : {} / {}", report.os, report.cpu_arch);
+        if let Some(ram) = report.host_ram_gib {
+            println!("  host RAM   : {ram:.1} GiB");
+        }
+        println!(
+            "  target     : {} [{}] ({})",
+            report.target.id,
+            report.target.arch,
+            report.target.feature_summary()
+        );
+        println!(
+            "  memory     : {:.1} GiB usable VRAM ({:.1} GiB total), {:.1} GB/s BW",
+            report.target.usable_vram_gib, report.target.vram_gib, report.target.hbm_bw_gbs
+        );
+        println!(
+            "  toolchains : {}",
+            if report.toolchains.is_empty() {
+                "none detected".to_owned()
+            } else {
+                report.toolchains.join(", ")
+            }
+        );
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI handler wiring all compile-graph and training flags directly."
+)]
+fn run_compile_graph(
+    graph_path: &Path,
+    target: &TargetSpec,
+    batch: usize,
+    seq_len: usize,
+    out_dir: Option<&Path>,
+    struct_name: &str,
+    train_loss: Option<u32>,
+    optimizer: &str,
+    lr: f32,
+    weight_decay: f32,
+    grad_clip: Option<f32>,
+    checkpointing: &str,
+    offload: &str,
+    spans_path: Option<&Path>,
+    json: bool,
+) -> anyhow::Result<()> {
+    let raw = fs::read_to_string(graph_path)
+        .with_context(|| format!("reading graph JSON {}", graph_path.display()))?;
+    let model_graph: graph::ModelGraph = serde_json::from_str(&raw)
+        .with_context(|| format!("parsing ModelGraph JSON {}", graph_path.display()))?;
+    model_graph.validate()?;
+
+    if let Some(loss_id_raw) = train_loss {
+        let mut cfg = match optimizer.to_ascii_lowercase().as_str() {
+            "adamw" => graph::TrainConfig::adamw(lr).weight_decay(weight_decay),
+            "sgd" => graph::TrainConfig::sgd(lr).weight_decay(weight_decay),
+            "none" | "grads" | "grads-only" => graph::TrainConfig::grads_only(),
+            other => bail!("unknown optimizer {other:?}; expected adamw, sgd, or none"),
+        }
+        .shape(batch, seq_len);
+        if let Some(clip) = grad_clip {
+            cfg = cfg.grad_clip(clip);
+        }
+        cfg = cfg.checkpointing(match checkpointing.to_ascii_lowercase().as_str() {
+            "none" => graph::CheckpointPolicy::None,
+            "explicit" => graph::CheckpointPolicy::Explicit,
+            "every-layer" => graph::CheckpointPolicy::EveryLayer,
+            "auto-vram" => graph::CheckpointPolicy::AutoVram,
+            other => bail!(
+                "unknown checkpointing policy {other:?}; expected none, explicit, every-layer, or auto-vram"
+            ),
+        });
+        cfg = cfg.optimizer_offload(match offload.to_ascii_lowercase().as_str() {
+            "device-only" => graph::OffloadPolicy::DeviceOnly,
+            "host-pinned" => graph::OffloadPolicy::HostPinned,
+            "auto" => graph::OffloadPolicy::Auto,
+            other => {
+                bail!(
+                    "unknown offload policy {other:?}; expected device-only, host-pinned, or auto"
+                )
+            }
+        });
+        if let Some(sp) = spans_path {
+            let sraw = fs::read_to_string(sp)
+                .with_context(|| format!("reading checkpoint spans {}", sp.display()))?;
+            cfg.checkpoint_spans = serde_json::from_str(&sraw)?;
+        }
+
+        let training = graph::build_training_graph(
+            &model_graph,
+            graph::TensorId(loss_id_raw),
+            &cfg,
+            Some(target),
+        )?;
+        let opts = graph::CompileModelOptions {
+            batch,
+            seq_len,
+            ..graph::CompileModelOptions::default()
+        };
+        let compiled = graph::compile_model_graph(&training.graph, target, opts)?;
+        if let Some(dir) = out_dir {
+            compiled.write_bundle(dir, Some(struct_name))?;
+            fs::write(
+                dir.join("training_plan.json"),
+                serde_json::to_string_pretty(&training)?,
+            )?;
+        }
+        let bundle = laminar_core::CompiledTrainingPlan { training, compiled };
+        if json {
+            println!("{}", serde_json::to_string_pretty(&bundle)?);
+        } else {
+            print!("{}", bundle.compiled.formatted_summary());
+            println!(
+                "  training  : trainable={} ({} elems), frozen={} ({} elems), opt_tier={}, recomputed_spans={}",
+                bundle.training.trainable_param_count,
+                bundle.training.trainable_param_elems,
+                bundle.training.frozen_param_count,
+                bundle.training.frozen_param_elems,
+                bundle.training.optimizer_state_tier,
+                bundle.training.recomputed_spans.len(),
+            );
+        }
+    } else {
+        let opts = graph::CompileModelOptions {
+            batch,
+            seq_len,
+            ..graph::CompileModelOptions::default()
+        };
+        let plan = graph::compile_model_graph(&model_graph, target, opts)?;
+        if let Some(dir) = out_dir {
+            plan.write_bundle(dir, Some(struct_name))?;
+        }
+        if json {
+            println!("{}", plan.to_json_pretty()?);
+        } else {
+            print!("{}", plan.formatted_summary());
+        }
+    }
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct CliEvalInputs {
+    batch: usize,
+    seq_len: usize,
+    #[serde(default)]
+    f32_inputs: BTreeMap<u32, Vec<f32>>,
+    #[serde(default)]
+    u32_inputs: BTreeMap<u32, Vec<u32>>,
+    #[serde(default)]
+    weights: BTreeMap<String, Vec<f32>>,
+    #[serde(default)]
+    optimizer_states: BTreeMap<String, Vec<f32>>,
+}
+
+#[derive(serde::Serialize)]
+struct CliEvalOutputs {
+    f32_outputs: BTreeMap<u32, Vec<f32>>,
+    u32_outputs: BTreeMap<u32, Vec<u32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grad_check: Option<laminar_core::GradCheckReport>,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "CLI eval-graph driver supporting CPU execution and central finite-difference gradcheck."
+)]
+fn run_eval_graph(
+    graph_path: &Path,
+    inputs_path: &Path,
+    check_grad_loss: Option<u32>,
+    eps: f32,
+) -> anyhow::Result<()> {
+    let raw = fs::read_to_string(graph_path)
+        .with_context(|| format!("reading graph JSON {}", graph_path.display()))?;
+    let mut model_graph: graph::ModelGraph = serde_json::from_str(&raw)?;
+    model_graph.validate()?;
+
+    let in_raw = fs::read_to_string(inputs_path)
+        .with_context(|| format!("reading inputs JSON {}", inputs_path.display()))?;
+    let cli_in: CliEvalInputs = serde_json::from_str(&in_raw)?;
+
+    let mut inputs = graph::GraphInputs {
+        batch: cli_in.batch,
+        seq_len: cli_in.seq_len,
+        tensors: std::collections::HashMap::new(),
+        weights: cli_in.weights.into_iter().collect(),
+        optimizer_states: cli_in.optimizer_states.into_iter().collect(),
+    };
+    for (id, data) in cli_in.f32_inputs {
+        inputs
+            .tensors
+            .insert(graph::TensorId(id), graph::TensorData::F32(data));
+    }
+    for (id, data) in cli_in.u32_inputs {
+        inputs
+            .tensors
+            .insert(graph::TensorId(id), graph::TensorData::U32(data));
+    }
+
+    let grad_check = if let Some(loss_raw) = check_grad_loss {
+        let loss_id = graph::TensorId(loss_raw);
+        let cfg = graph::TrainConfig::grads_only().shape(inputs.batch, inputs.seq_len);
+        let mut train_res = graph::build_training_graph(&model_graph, loss_id, &cfg, None)?;
+        for desc in &mut train_res.graph.tensors {
+            if !matches!(
+                desc.dtype,
+                graph::DType::U32 | graph::DType::I32 | graph::DType::U64
+            ) {
+                desc.dtype = graph::DType::F32;
+            }
+        }
+        let train_plan = graph::plan_memory(&train_res.graph, inputs.batch, inputs.seq_len, 0)?;
+        let mut backend = graph::ReferenceCpuBackend::new();
+        let analytic_out =
+            graph::GraphBackend::execute(&mut backend, &train_res.graph, &train_plan, &inputs)?;
+
+        let mut fwd_eval = model_graph.clone();
+        fwd_eval.mark_output(loss_id);
+        for desc in &mut fwd_eval.tensors {
+            if !matches!(
+                desc.dtype,
+                graph::DType::U32 | graph::DType::I32 | graph::DType::U64
+            ) {
+                desc.dtype = graph::DType::F32;
+            }
+        }
+        let fwd_plan = graph::plan_memory(&fwd_eval, inputs.batch, inputs.seq_len, 0)?;
+        let mut max_abs_err = 0.0_f64;
+        let mut max_rel_err = 0.0_f64;
+        let mut checked_elems = 0usize;
+        let mut per_param = BTreeMap::new();
+        let mut passed = true;
+
+        for (key, &grad_id) in &train_res.param_grads {
+            let analytic = analytic_out
+                .tensors
+                .get(&grad_id)
+                .with_context(|| format!("missing grad output for {key:?}"))?
+                .as_f32()?;
+            let base_w = inputs
+                .weights
+                .get(key)
+                .with_context(|| format!("missing weight {key:?}"))?;
+            let mut p_abs = 0.0_f64;
+            let mut p_rel = 0.0_f64;
+            let mut perturbed = inputs.clone();
+            for i in 0..base_w.len() {
+                perturbed.weights.get_mut(key).expect("present")[i] = base_w[i] + eps;
+                let lp =
+                    graph::GraphBackend::execute(&mut backend, &fwd_eval, &fwd_plan, &perturbed)?
+                        .tensors
+                        .get(&loss_id)
+                        .context("missing loss")?
+                        .as_f32()?[0];
+                perturbed.weights.get_mut(key).expect("present")[i] = base_w[i] - eps;
+                let lm =
+                    graph::GraphBackend::execute(&mut backend, &fwd_eval, &fwd_plan, &perturbed)?
+                        .tensors
+                        .get(&loss_id)
+                        .context("missing loss")?
+                        .as_f32()?[0];
+                perturbed.weights.get_mut(key).expect("present")[i] = base_w[i];
+                let num = f64::from(lp - lm) / (2.0 * f64::from(eps));
+                let a = f64::from(analytic[i]);
+                let ae = (a - num).abs();
+                let re = ae / num.abs().max(a.abs()).max(1e-8);
+                p_abs = p_abs.max(ae);
+                p_rel = p_rel.max(re);
+                if ae > 1e-2 + 2e-2 * num.abs().max(a.abs()) {
+                    passed = false;
+                }
+                checked_elems += 1;
+            }
+            max_abs_err = max_abs_err.max(p_abs);
+            max_rel_err = max_rel_err.max(p_rel);
+            per_param.insert(key.clone(), (p_abs, p_rel));
+        }
+
+        Some(laminar_core::GradCheckReport {
+            max_abs_err,
+            max_rel_err,
+            per_param,
+            checked_elems,
+            passed,
+        })
+    } else {
+        None
+    };
+
+    for desc in &mut model_graph.tensors {
+        if !matches!(
+            desc.dtype,
+            graph::DType::U32 | graph::DType::I32 | graph::DType::U64
+        ) {
+            desc.dtype = graph::DType::F32;
+        }
+    }
+    let plan = graph::plan_memory(&model_graph, inputs.batch, inputs.seq_len, 0)?;
+    let mut backend = graph::ReferenceCpuBackend::new();
+    let out = graph::GraphBackend::execute(&mut backend, &model_graph, &plan, &inputs)?;
+    let mut f32_outputs = BTreeMap::new();
+    let mut u32_outputs = BTreeMap::new();
+    for (tid, val) in out.tensors {
+        match val {
+            graph::TensorData::F32(v) => {
+                f32_outputs.insert(tid.0, v);
+            }
+            graph::TensorData::U32(v) => {
+                u32_outputs.insert(tid.0, v);
+            }
+            graph::TensorData::I32(_) => {}
+        }
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&CliEvalOutputs {
+            f32_outputs,
+            u32_outputs,
+            grad_check,
+        })?
+    );
     Ok(())
 }
 

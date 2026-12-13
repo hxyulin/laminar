@@ -162,16 +162,22 @@ impl fmt::Display for DType {
 pub enum BufferKind {
     /// Transient intermediate activation eligible for static arena reuse.
     Activation,
-    /// Immutable model parameter loaded from a checkpoint.
+    /// Immutable model parameter loaded from a checkpoint (or updated by an optimizer step).
     Weight,
     /// Persistent per-stream attention key/value cache.
     KvCache,
     /// Persistent per-stream recurrent or causal-convolution state.
     RecurrentState,
-    /// Caller-supplied graph input (e.g. token IDs, positions).
+    /// Caller-supplied graph input (e.g. token IDs, positions, training targets).
     Input,
     /// Graph output retained past the final node.
     Output,
+    /// Forward activation retained for reverse-mode backward pass (packed in arena with extended liveness).
+    SavedActivation,
+    /// Parameter or activation gradient tensor produced during reverse-mode autodiff.
+    Gradient,
+    /// Persistent optimizer state buffer (e.g. AdamW `m`/`v` moments, SGD velocity, FP32 master weights).
+    OptimizerState,
 }
 
 /// Physical memory tier where a tensor buffer resides.
@@ -467,6 +473,9 @@ pub struct TensorDesc {
     /// Physical memory tier placement for VRAM vs. host/NVMe planning.
     #[serde(default)]
     pub placement: MemoryTier,
+    /// Whether reverse-mode autodiff should compute gradients with respect to this tensor.
+    #[serde(default)]
+    pub requires_grad: bool,
 }
 
 /// Direction of a distributed KV-cache transfer for disaggregated prefill/decode.
@@ -651,6 +660,89 @@ pub enum OpKind {
         top_k: usize,
         norm_topk_prob: bool,
     },
+
+    // -- Training, Loss, Backward & Optimizer Operators --
+    /// Elementwise constant scaling `x * factor` (e.g. LoRA `alpha / rank`, loss scaling):
+    /// `inputs = [x]`, `outputs = [out]`.
+    Scale { factor: f32 },
+    /// Fused online log-sum-exp cross-entropy loss:
+    /// `inputs = [logits, targets]`, `outputs = [loss]` (scalar `[1]` mean loss).
+    CrossEntropyLoss {
+        vocab_size: usize,
+        ignore_index: Option<u32>,
+    },
+    /// Backward pass wrt input of `Linear`: `dX = dY @ W`:
+    /// `inputs = [d_y, weight]`, `outputs = [d_x]`.
+    LinearBwdInput {
+        in_features: usize,
+        out_features: usize,
+        weight_dtype: DType,
+    },
+    /// Backward pass wrt weight of `Linear`: `dW (+)= dY^T @ X`:
+    /// `inputs = [d_y, x]`, `outputs = [d_w]`.
+    LinearBwdWeight {
+        in_features: usize,
+        out_features: usize,
+        accumulate: bool,
+    },
+    /// Backward pass of `RmsNorm`:
+    /// `inputs = [d_y, x, weight]`, `outputs = [d_x, d_w]`.
+    RmsNormBwd { eps: f32, one_plus_weight: bool },
+    /// Backward pass of `SiluMul`:
+    /// `inputs = [d_y, gate, up]`, `outputs = [d_gate, d_up]`.
+    SiluMulBwd,
+    /// Backward pass of `Gelu`:
+    /// `inputs = [d_y, x]`, `outputs = [d_x]`.
+    GeluBwd,
+    /// Backward pass of `Rope`:
+    /// `inputs = [d_q, d_k]`, `outputs = [d_q_in, d_k_in]`.
+    RopeBwd {
+        head_dim: usize,
+        rope_theta: f64,
+        partial_rotary_dim: Option<usize>,
+        mrope: bool,
+    },
+    /// FlashAttention-style recompute backward pass of `Sdpa`:
+    /// `inputs = [d_out, q, k, v, out]`, `outputs = [d_q, d_k, d_v]`.
+    SdpaBwd {
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        causal: bool,
+        sliding_window: Option<usize>,
+    },
+    /// Backward pass of `Embed` (scatter-add into vocabulary gradient table):
+    /// `inputs = [d_hidden, token_ids]`, `outputs = [d_embed]`.
+    EmbedBwd {
+        vocab_size: usize,
+        hidden_size: usize,
+    },
+    /// Backward pass of `CrossEntropyLoss`:
+    /// `inputs = [logits, targets, d_loss]`, `outputs = [d_logits]`.
+    CrossEntropyBwd {
+        vocab_size: usize,
+        ignore_index: Option<u32>,
+    },
+    /// Global L2 gradient clipping `g * min(1.0, max_norm / ||g||_2)`:
+    /// `inputs = [grad]`, `outputs = [clipped_grad]`.
+    GradClipNorm { max_norm: f32 },
+    /// Decoupled AdamW parameter update step:
+    /// `inputs = [param, grad, exp_avg, exp_avg_sq]`, `outputs = [param_out, exp_avg_out, exp_avg_sq_out]`.
+    AdamWStep {
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        eps: f32,
+        weight_decay: f32,
+        step: u32,
+    },
+    /// SGD (with optional momentum & weight decay) parameter update step:
+    /// `inputs = [param, grad(, velocity)]`, `outputs = [param_out(, velocity_out)]`.
+    SgdStep {
+        lr: f32,
+        momentum: f32,
+        weight_decay: f32,
+    },
 }
 
 impl OpKind {
@@ -692,6 +784,20 @@ impl OpKind {
             Self::FusedHorizontalLinear { .. } => "FusedHorizontalLinear",
             Self::FusedConv1dGdn { .. } => "FusedConv1dGdn",
             Self::FusedRouterTopK { .. } => "FusedRouterTopK",
+            Self::Scale { .. } => "Scale",
+            Self::CrossEntropyLoss { .. } => "CrossEntropyLoss",
+            Self::LinearBwdInput { .. } => "LinearBwdInput",
+            Self::LinearBwdWeight { .. } => "LinearBwdWeight",
+            Self::RmsNormBwd { .. } => "RmsNormBwd",
+            Self::SiluMulBwd => "SiluMulBwd",
+            Self::GeluBwd => "GeluBwd",
+            Self::RopeBwd { .. } => "RopeBwd",
+            Self::SdpaBwd { .. } => "SdpaBwd",
+            Self::EmbedBwd { .. } => "EmbedBwd",
+            Self::CrossEntropyBwd { .. } => "CrossEntropyBwd",
+            Self::GradClipNorm { .. } => "GradClipNorm",
+            Self::AdamWStep { .. } => "AdamWStep",
+            Self::SgdStep { .. } => "SgdStep",
         }
     }
 
@@ -792,7 +898,63 @@ impl ModelGraph {
             weight_key,
             align: align.max(1),
             placement: MemoryTier::Vram,
+            requires_grad: false,
         });
+        id
+    }
+
+    /// Updates whether reverse-mode autodiff should differentiate with respect to `id`.
+    pub fn set_requires_grad(&mut self, id: TensorId, requires_grad: bool) {
+        self.tensors[id.index()].requires_grad = requires_grad;
+    }
+
+    /// Declares a trainable parameter weight (`requires_grad = true`) with an optional checkpoint key.
+    pub fn add_trainable_weight(
+        &mut self,
+        name: impl Into<String>,
+        dtype: DType,
+        shape: Shape,
+        weight_key: Option<String>,
+    ) -> TensorId {
+        let id = self.add_weight(name, dtype, shape, weight_key);
+        self.set_requires_grad(id, true);
+        id
+    }
+
+    /// Declares a gradient tensor produced by reverse-mode autodiff.
+    pub fn add_gradient(
+        &mut self,
+        name: impl Into<String>,
+        dtype: DType,
+        shape: Shape,
+    ) -> TensorId {
+        self.add_tensor(
+            name,
+            dtype,
+            shape,
+            BufferKind::Gradient,
+            None,
+            DEFAULT_BUFFER_ALIGN,
+        )
+    }
+
+    /// Declares a persistent optimizer state tensor (e.g. AdamW `m` or `v`, SGD velocity).
+    pub fn add_optimizer_state(
+        &mut self,
+        name: impl Into<String>,
+        dtype: DType,
+        shape: Shape,
+        placement: MemoryTier,
+    ) -> TensorId {
+        let id = self.add_tensor(
+            name,
+            dtype,
+            shape,
+            BufferKind::OptimizerState,
+            None,
+            DEFAULT_BUFFER_ALIGN,
+        );
+        self.set_tensor_placement(id, placement);
         id
     }
 
@@ -1001,6 +1163,7 @@ impl ModelGraph {
                     | BufferKind::Weight
                     | BufferKind::KvCache
                     | BufferKind::RecurrentState
+                    | BufferKind::OptimizerState
             ) {
                 defined[desc.id.index()] = true;
             }
@@ -1053,7 +1216,10 @@ impl ModelGraph {
                             desc.name
                         );
                     }
-                    BufferKind::Activation | BufferKind::Output => {
+                    BufferKind::Activation
+                    | BufferKind::Output
+                    | BufferKind::SavedActivation
+                    | BufferKind::Gradient => {
                         if let Some(prev) = producer[out_id.index()] {
                             bail!(
                                 "SSA violation: tensor {out_id} ({}) defined twice by {prev} and {}",
@@ -1064,7 +1230,9 @@ impl ModelGraph {
                         producer[out_id.index()] = Some(node.id);
                         defined[out_id.index()] = true;
                     }
-                    BufferKind::KvCache | BufferKind::RecurrentState => {
+                    BufferKind::KvCache
+                    | BufferKind::RecurrentState
+                    | BufferKind::OptimizerState => {
                         defined[out_id.index()] = true;
                     }
                 }

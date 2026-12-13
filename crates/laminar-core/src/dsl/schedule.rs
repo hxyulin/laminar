@@ -348,7 +348,9 @@ impl TileSchedule {
                     2 * (*head_dim) * 4 + warps * 8
                 }
             }
-            KernelBody::AttentionSplitReduce { .. } => warps * 8 + 64,
+            KernelBody::AttentionSplitReduce { .. }
+            | KernelBody::CrossEntropyLoss { .. }
+            | KernelBody::RmsNormBwd { .. } => warps * 8 + 64,
             KernelBody::AttentionPrefill { head_dim, .. } => 2 * (*head_dim) * 4 + warps * 8,
             KernelBody::MlaDecode {
                 kv_lora_rank,
@@ -363,9 +365,13 @@ impl TileSchedule {
                 let bufs = if *gated_rmsnorm { 3 } else { 2 };
                 (*head_dim) * 4 * bufs + warps * 8 + 64
             }
-            KernelBody::CausalConv1dStep { .. } => 0,
+            KernelBody::CausalConv1dStep { .. }
+            | KernelBody::SiluMulBwd { .. }
+            | KernelBody::RopeBwd { .. }
+            | KernelBody::AdamWStep { .. } => 0,
             KernelBody::RecurrentSsmStep { d_state, .. } => (*d_state) * 4 * 2 + warps * 4,
             KernelBody::RopeQkNormKvWrite { head_dim, .. } => 2 * (*head_dim) * 4 + warps * 8 + 64,
+            KernelBody::AttentionBwd { head_dim, .. } => 4 * (*head_dim) * 4 + warps * 8,
             KernelBody::Custom(custom) => custom.smem_bytes,
         };
         estimated.max(self.occupancy.max_dynamic_smem)
@@ -582,7 +588,25 @@ impl TileSchedule {
                     s.reduce_scope = ReduceScope::Block;
                 }
                 s.mma = match s.mma {
-                    MmaInst::None => MmaInst::None,
+                    MmaInst::None => {
+                        if matches!(
+                            body,
+                            KernelBody::TiledGemm {
+                                trans_a: false,
+                                trans_b: true,
+                                accumulate: false,
+                                ..
+                            }
+                        ) {
+                            if matches!(body.primary_encoding(), QuantEncoding::F16) {
+                                MmaInst::CudaM16n8k16F16
+                            } else {
+                                MmaInst::CudaM16n8k16Bf16
+                            }
+                        } else {
+                            MmaInst::None
+                        }
+                    }
                     MmaInst::CudaM16n8k16Bf16 | MmaInst::CudaM16n8k16F16 => s.mma,
                     MmaInst::CudaMxf4Nvf4Sm120
                     | MmaInst::CudaMxf8Sm120
@@ -615,8 +639,22 @@ impl TileSchedule {
                 if matches!(
                     s.mma,
                     MmaInst::MetalSimdgroup8x8 | MmaInst::VulkanCoopMat16x16
-                ) {
-                    s.mma = MmaInst::CudaM16n8k16Bf16;
+                ) || (s.mma == MmaInst::None
+                    && matches!(
+                        body,
+                        KernelBody::TiledGemm {
+                            trans_a: false,
+                            trans_b: true,
+                            accumulate: false,
+                            ..
+                        }
+                    ))
+                {
+                    s.mma = if matches!(body.primary_encoding(), QuantEncoding::F16) {
+                        MmaInst::CudaM16n8k16F16
+                    } else {
+                        MmaInst::CudaM16n8k16Bf16
+                    };
                 }
                 s.vec_bytes = s.vec_bytes.clamp(4, 16).next_power_of_two().min(16);
                 s.clamp_smem_for_limit(body, CUDA_MAX_SMEM_BYTES);
@@ -886,6 +924,79 @@ fn validate_body_structural(body: &KernelBody) -> anyhow::Result<()> {
             ensure!(
                 rope_theta.is_finite() && *rope_theta > 0.0,
                 "RopeQkNormKvWrite rope_theta ({rope_theta}) must be finite and > 0"
+            );
+        }
+        KernelBody::CrossEntropyLoss { vocab_size, .. } => {
+            ensure!(
+                *vocab_size > 0,
+                "CrossEntropyLoss vocab_size ({vocab_size}) must be > 0"
+            );
+        }
+        KernelBody::RmsNormBwd { hidden, eps, .. } => {
+            ensure!(*hidden > 0, "RmsNormBwd hidden ({hidden}) must be > 0");
+            ensure!(
+                eps.is_finite() && *eps > 0.0,
+                "RmsNormBwd eps ({eps}) must be finite and > 0"
+            );
+        }
+        KernelBody::SiluMulBwd { hidden, .. } => {
+            ensure!(*hidden > 0, "SiluMulBwd hidden ({hidden}) must be > 0");
+        }
+        KernelBody::RopeBwd {
+            head_dim,
+            num_q_heads,
+            num_kv_heads,
+            rot_dim,
+            rope_theta,
+            ..
+        } => {
+            ensure!(
+                *head_dim > 0 && *num_q_heads > 0 && *num_kv_heads > 0,
+                "RopeBwd head_dim ({head_dim}), num_q_heads ({num_q_heads}), and num_kv_heads ({num_kv_heads}) must be > 0"
+            );
+            ensure!(
+                *rot_dim <= *head_dim && rot_dim % 2 == 0,
+                "RopeBwd rot_dim ({rot_dim}) must be even and <= head_dim ({head_dim})"
+            );
+            ensure!(
+                rope_theta.is_finite() && *rope_theta > 0.0,
+                "RopeBwd rope_theta ({rope_theta}) must be finite and > 0"
+            );
+        }
+        KernelBody::AttentionBwd {
+            head_dim,
+            num_q_heads,
+            num_kv_heads,
+            ..
+        } => {
+            ensure!(
+                *head_dim > 0 && *num_q_heads > 0 && *num_kv_heads > 0,
+                "AttentionBwd head_dim ({head_dim}), num_q_heads ({num_q_heads}), and num_kv_heads ({num_kv_heads}) must be > 0"
+            );
+            ensure!(
+                num_q_heads.is_multiple_of(*num_kv_heads),
+                "AttentionBwd num_q_heads ({num_q_heads}) must be divisible by num_kv_heads ({num_kv_heads})"
+            );
+        }
+        KernelBody::AdamWStep {
+            num_elems,
+            lr,
+            beta1,
+            beta2,
+            eps,
+            ..
+        } => {
+            ensure!(
+                *num_elems > 0,
+                "AdamWStep num_elems ({num_elems}) must be > 0"
+            );
+            ensure!(
+                lr.is_finite() && *lr >= 0.0 && eps.is_finite() && *eps > 0.0,
+                "AdamWStep lr ({lr}) and eps ({eps}) must be valid"
+            );
+            ensure!(
+                (0.0..1.0).contains(beta1) && (0.0..1.0).contains(beta2),
+                "AdamWStep beta1 ({beta1}) and beta2 ({beta2}) must be in [0, 1)"
             );
         }
         KernelBody::Custom(custom) => {

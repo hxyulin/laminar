@@ -13,6 +13,7 @@
 //! 4. **Execute** the planned graph on any [`GraphBackend`] (starting with
 //!    [`ReferenceCpuBackend`] for pure-Rust `f32` parity testing).
 
+pub mod autodiff;
 pub mod compile;
 pub mod coopt;
 pub mod exec;
@@ -23,6 +24,10 @@ pub mod planner;
 pub mod solver;
 pub mod stdlib;
 
+pub use autodiff::{
+    CheckpointPolicy, CheckpointSpan, OffloadPolicy, OptimizerKind, TrainConfig,
+    TrainingGraphResult, build_training_graph, scalar_loss_shape,
+};
 pub use compile::{
     CompanionScaleLayout, CompileModelOptions, CompiledModelPlan, CompiledStep, TensorBinding,
     WeightLayoutEntry, WeightLayoutPlan, WeightTransform, block_quant_for_target,
@@ -570,6 +575,7 @@ mod tests {
             seq_len,
             tensors: HashMap::new(),
             weights: weights.clone(),
+            optimizer_states: HashMap::new(),
         };
         unfused_inputs
             .tensors
@@ -580,6 +586,7 @@ mod tests {
             seq_len,
             tensors: HashMap::new(),
             weights,
+            optimizer_states: HashMap::new(),
         };
         fused_inputs
             .tensors
@@ -647,6 +654,7 @@ mod tests {
             seq_len,
             tensors: HashMap::new(),
             weights: weights.clone(),
+            optimizer_states: HashMap::new(),
         };
         in_a.tensors
             .insert(unfused.inputs[0], TensorData::U32(tokens.clone()));
@@ -656,6 +664,7 @@ mod tests {
             seq_len,
             tensors: HashMap::new(),
             weights,
+            optimizer_states: HashMap::new(),
         };
         in_b.tensors
             .insert(fused.inputs[0], TensorData::U32(tokens));
@@ -736,6 +745,7 @@ mod tests {
             seq_len: 1,
             tensors: HashMap::new(),
             weights: weights.clone(),
+            optimizer_states: HashMap::new(),
         };
         in_a.tensors
             .insert(g.inputs[0], TensorData::F32(x_data.clone()));
@@ -745,6 +755,7 @@ mod tests {
             seq_len: 1,
             tensors: HashMap::new(),
             weights,
+            optimizer_states: HashMap::new(),
         };
         in_b.tensors
             .insert(opt.graph.inputs[0], TensorData::F32(x_data));
@@ -855,6 +866,7 @@ mod tests {
             seq_len,
             tensors: HashMap::new(),
             weights: weights.clone(),
+            optimizer_states: HashMap::new(),
         };
         in_a.tensors
             .insert(unfused.inputs[0], TensorData::U32(tokens.clone()));
@@ -863,6 +875,7 @@ mod tests {
             seq_len,
             tensors: HashMap::new(),
             weights,
+            optimizer_states: HashMap::new(),
         };
         in_b.tensors
             .insert(fused.inputs[0], TensorData::U32(tokens));
@@ -1047,6 +1060,7 @@ mod tests {
             seq_len: 2,
             tensors: HashMap::new(),
             weights: HashMap::new(),
+            optimizer_states: HashMap::new(),
         };
         inputs.tensors.insert(
             x,

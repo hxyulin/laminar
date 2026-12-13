@@ -172,16 +172,26 @@ pub struct MemoryPlan {
     /// Total bytes placed in [`MemoryTier::Unified`] (coherent CPU/GPU unified memory).
     #[serde(default)]
     pub unified_bytes: usize,
+    /// Total bytes of [`BufferKind::SavedActivation`] tensors retained across forward->backward.
+    #[serde(default)]
+    pub saved_activation_bytes: usize,
+    /// Total bytes of [`BufferKind::Gradient`] parameter gradient tensors.
+    #[serde(default)]
+    pub gradient_bytes: usize,
+    /// Device-resident [`BufferKind::OptimizerState`] bytes (offloaded states count toward `host_pinned_bytes`).
+    #[serde(default)]
+    pub optimizer_state_bytes: usize,
 }
 
 impl MemoryPlan {
-    /// Total device-resident bytes (`device_weight_bytes + arena_bytes + state_bytes + kv_cache_bytes`).
+    /// Total device-resident bytes (`device_weight_bytes + arena_bytes + state_bytes + kv_cache_bytes + optimizer_state_bytes`).
     #[must_use]
     pub const fn total_device_bytes(&self) -> usize {
         self.device_weight_bytes
             .saturating_add(self.arena_bytes)
             .saturating_add(self.state_bytes)
             .saturating_add(self.kv_cache_bytes)
+            .saturating_add(self.optimizer_state_bytes)
     }
 
     /// Returns `true` if [`Self::total_device_bytes`] fits within `budget_gib` GiB of VRAM.
@@ -239,6 +249,18 @@ impl MemoryPlan {
             "  kv cache         : {:>8.2} GiB",
             self.kv_cache_bytes as f64 / GIB
         );
+        if self.saved_activation_bytes > 0
+            || self.gradient_bytes > 0
+            || self.optimizer_state_bytes > 0
+        {
+            let _ = writeln!(
+                out,
+                "  training buffers : {:>8.2} MiB saved acts | {:>6.2} MiB grads | {:>6.2} GiB opt states",
+                self.saved_activation_bytes as f64 / MIB,
+                self.gradient_bytes as f64 / MIB,
+                self.optimizer_state_bytes as f64 / GIB
+            );
+        }
         let _ = writeln!(
             out,
             "  total device     : {:>8.2} GiB",
@@ -300,18 +322,25 @@ pub fn plan_memory(
     let num_nodes = graph.nodes.len();
     let outputs: HashSet<TensorId> = graph.outputs.iter().copied().collect();
 
-    // 1. Compute live intervals [def_step, last_use_step] for Activation tensors.
+    // 1. Compute live intervals [def_step, last_use_step] for arena-packed tensors
+    //    (transient activations, saved backward activations, and parameter gradients).
+    let is_arena_kind = |kind: BufferKind| {
+        matches!(
+            kind,
+            BufferKind::Activation | BufferKind::SavedActivation | BufferKind::Gradient
+        )
+    };
     let mut intervals: HashMap<TensorId, (usize, usize)> = HashMap::new();
     for (step, node) in graph.nodes.iter().enumerate() {
         for &in_id in &node.inputs {
-            if graph.tensor(in_id).kind == BufferKind::Activation
+            if is_arena_kind(graph.tensor(in_id).kind)
                 && let Some(entry) = intervals.get_mut(&in_id)
             {
                 entry.1 = entry.1.max(step);
             }
         }
         for &out_id in &node.outputs {
-            if graph.tensor(out_id).kind == BufferKind::Activation {
+            if is_arena_kind(graph.tensor(out_id).kind) {
                 let last = if outputs.contains(&out_id) {
                     num_nodes
                 } else {
@@ -432,6 +461,9 @@ pub fn plan_memory(
     let mut host_mmap_bytes = 0usize;
     let mut nvme_bytes = 0usize;
     let mut unified_bytes = 0usize;
+    let mut saved_activation_bytes = 0usize;
+    let mut gradient_bytes = 0usize;
+    let mut optimizer_state_bytes = 0usize;
 
     for desc in &graph.tensors {
         match desc.kind {
@@ -495,6 +527,33 @@ pub fn plan_memory(
                     MemoryTier::Nvme => nvme_bytes = nvme_bytes.saturating_add(sz),
                 }
             }
+            BufferKind::SavedActivation => {
+                let sz = desc.shape.byte_size(desc.dtype, batch, seq_len);
+                saved_activation_bytes = saved_activation_bytes.saturating_add(sz);
+            }
+            BufferKind::Gradient => {
+                let sz = desc.shape.byte_size(desc.dtype, batch, seq_len);
+                gradient_bytes = gradient_bytes.saturating_add(sz);
+            }
+            BufferKind::OptimizerState => {
+                let sz = desc.shape.byte_size(desc.dtype, 1, 1);
+                match desc.placement {
+                    MemoryTier::Vram => {
+                        optimizer_state_bytes = optimizer_state_bytes.saturating_add(sz);
+                    }
+                    MemoryTier::Unified => {
+                        optimizer_state_bytes = optimizer_state_bytes.saturating_add(sz);
+                        unified_bytes = unified_bytes.saturating_add(sz);
+                    }
+                    MemoryTier::HostPinned => {
+                        host_pinned_bytes = host_pinned_bytes.saturating_add(sz);
+                    }
+                    MemoryTier::HostMmap => {
+                        host_mmap_bytes = host_mmap_bytes.saturating_add(sz);
+                    }
+                    MemoryTier::Nvme => nvme_bytes = nvme_bytes.saturating_add(sz),
+                }
+            }
             BufferKind::Activation | BufferKind::Input | BufferKind::Output => {}
         }
     }
@@ -517,6 +576,9 @@ pub fn plan_memory(
         host_mmap_bytes,
         nvme_bytes,
         unified_bytes,
+        saved_activation_bytes,
+        gradient_bytes,
+        optimizer_state_bytes,
     })
 }
 

@@ -61,6 +61,9 @@ pub fn emit_metal(program: &KernelProgram) -> anyhow::Result<EmittedKernelSource
             weight_enc,
             act_enc,
             out_enc,
+            trans_a,
+            trans_b,
+            accumulate,
         } => emit_tiled_gemm(
             &mut src,
             &entry_symbol,
@@ -70,6 +73,9 @@ pub fn emit_metal(program: &KernelProgram) -> anyhow::Result<EmittedKernelSource
             *weight_enc,
             *act_enc,
             *out_enc,
+            *trans_a,
+            *trans_b,
+            *accumulate,
             program,
             req,
         ),
@@ -272,6 +278,93 @@ pub fn emit_metal(program: &KernelProgram) -> anyhow::Result<EmittedKernelSource
             *kv_enc,
             program,
             req,
+        ),
+        KernelBody::CrossEntropyLoss {
+            vocab_size,
+            act_enc,
+            backward,
+        } => emit_cross_entropy_loss(
+            &mut src,
+            &entry_symbol,
+            *vocab_size,
+            *act_enc,
+            *backward,
+            program,
+        ),
+        KernelBody::RmsNormBwd {
+            hidden,
+            eps,
+            one_plus_weight,
+            act_enc,
+        } => emit_rms_norm_bwd(
+            &mut src,
+            &entry_symbol,
+            *hidden,
+            *eps,
+            *one_plus_weight,
+            *act_enc,
+            program,
+        ),
+        KernelBody::SiluMulBwd { hidden, act_enc } => {
+            emit_silu_mul_bwd(&mut src, &entry_symbol, *hidden, *act_enc, program)
+        }
+        KernelBody::RopeBwd {
+            head_dim,
+            num_q_heads,
+            num_kv_heads,
+            rot_dim,
+            rope_theta,
+            act_enc,
+        } => emit_rope_bwd(
+            &mut src,
+            &entry_symbol,
+            *head_dim,
+            *num_q_heads,
+            *num_kv_heads,
+            *rot_dim,
+            *rope_theta,
+            *act_enc,
+            program,
+        ),
+        KernelBody::AttentionBwd {
+            head_dim,
+            num_q_heads,
+            num_kv_heads,
+            causal,
+            sliding_window,
+            act_enc,
+        } => emit_attention_bwd(
+            &mut src,
+            &entry_symbol,
+            *head_dim,
+            *num_q_heads,
+            *num_kv_heads,
+            *causal,
+            *sliding_window,
+            *act_enc,
+            program,
+        ),
+        KernelBody::AdamWStep {
+            num_elems,
+            lr,
+            beta1,
+            beta2,
+            eps,
+            weight_decay,
+            param_enc,
+            state_enc,
+        } => emit_adamw_step(
+            &mut src,
+            &entry_symbol,
+            *num_elems,
+            *lr,
+            *beta1,
+            *beta2,
+            *eps,
+            *weight_decay,
+            *param_enc,
+            *state_enc,
+            program,
         ),
         KernelBody::Custom(custom) => {
             emit_custom_metal(&mut src, &entry_symbol, custom, program, req)?
@@ -1059,9 +1152,17 @@ fn emit_tiled_gemm(
     weight_enc: QuantEncoding,
     act_enc: QuantEncoding,
     out_enc: QuantEncoding,
+    trans_a: bool,
+    trans_b: bool,
+    accumulate: bool,
     program: &KernelProgram,
     req: EpilogueRequirements,
 ) -> [u32; 3] {
+    if trans_a || !trans_b || accumulate {
+        return emit_tiled_gemm_general(
+            out, sym, m, n, k, weight_enc, act_enc, out_enc, trans_a, trans_b, accumulate, program,
+        );
+    }
     let sched = &program.schedule;
     let tm = (sched.tile_m.clamp(16, 64) / 8) * 8;
     let tn = (sched.tile_n.clamp(16, 64) / 8) * 8;
@@ -2137,6 +2238,15 @@ fn msl_load_fn(enc: QuantEncoding) -> &'static str {
         "e4m3_to_f32"
     } else {
         "float"
+    }
+}
+
+fn msl_store_fn(enc: QuantEncoding) -> &'static str {
+    match enc {
+        QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => "f32_to_fp8_e4m3_bits",
+        QuantEncoding::Bf16 => "bfloat",
+        QuantEncoding::F16 => "half",
+        _ => "float",
     }
 }
 
@@ -4824,4 +4934,669 @@ fn emit_custom_metal(
     }
     let _ = writeln!(out, "}}");
     Ok(custom.grid_expr)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "General transposed / accumulating Metal simdgroup_matrix GEMM for training dX and dW."
+)]
+fn emit_tiled_gemm_general(
+    out: &mut String,
+    sym: &str,
+    m: usize,
+    n: usize,
+    k: usize,
+    weight_enc: QuantEncoding,
+    act_enc: QuantEncoding,
+    out_enc: QuantEncoding,
+    trans_a: bool,
+    trans_b: bool,
+    accumulate: bool,
+    program: &KernelProgram,
+) -> [u32; 3] {
+    let sched = &program.schedule;
+    let tm: u32 = 32;
+    let tn: u32 = 32;
+    let tk: u32 = 16;
+    let stride_a = tk + 8;
+    let stride_b = tk + 8;
+    let grid_x = (n as u32).div_ceil(tn);
+    let grid_y = (m as u32).div_ceil(tm);
+    let act_ty = act_enc.metal_storage_type();
+    let w_ty = weight_enc.metal_storage_type();
+    let out_ty = out_enc.metal_storage_type();
+    let a_load = msl_load_fn(act_enc);
+    let b_load = msl_load_fn(weight_enc);
+    let c_store = msl_store_fn(out_enc);
+    let c_load = msl_load_fn(out_enc);
+    let ta_lit = if trans_a { "true" } else { "false" };
+    let tb_lit = if trans_b { "true" } else { "false" };
+    let acc_lit = if accumulate { "true" } else { "false" };
+    let is_quant_b = matches!(
+        weight_enc,
+        QuantEncoding::Nvfp4
+            | QuantEncoding::Int4G64
+            | QuantEncoding::Int4G32
+            | QuantEncoding::Fp8E4m3
+            | QuantEncoding::Mxfp8
+    );
+    let quant_extra = if is_quant_b {
+        ",\n    device const uchar* w_scales [[buffer(5)]],\n    device const float* w_outer [[buffer(6)]]"
+    } else {
+        ""
+    };
+    let b_elem_expr = if is_quant_b {
+        match weight_enc {
+            QuantEncoding::Fp8E4m3 => "decode_e4m3(b[b_row * b_cols + b_col])".to_owned(),
+            QuantEncoding::Mxfp8 => {
+                "decode_e4m3(b[b_row * b_cols + b_col]) * decode_ue8m0(w_scales[b_row * (b_cols / 32u) + (b_col / 32u)])".to_owned()
+            }
+            QuantEncoding::Nvfp4 => {
+                "decode_e2m1((b[b_row * (b_cols / 2u) + (b_col / 2u)] >> ((b_col & 1u) * 4u)) & 0xFu) * decode_e4m3(w_scales[b_row * (b_cols / 16u) + (b_col / 16u)]) * (w_outer ? w_outer[0] : 1.0f)".to_owned()
+            }
+            QuantEncoding::Int4G64 => {
+                "(float((b[b_row * (b_cols / 8u) + (b_col / 8u)] >> ((b_col & 7u) * 4u)) & 0xFu) * float(((device const half*)w_scales)[(b_row * (b_cols / 64u) + (b_col / 64u)) * 2u]) + float(((device const half*)w_scales)[(b_row * (b_cols / 64u) + (b_col / 64u)) * 2u + 1u]))".to_owned()
+            }
+            QuantEncoding::Int4G32 => {
+                "(float(int((b[b_row * (b_cols / 2u) + (b_col / 2u)] >> ((b_col & 1u) * 4u)) & 0xFu) - 8) * float(((device const half*)w_scales)[b_row * (b_cols / 32u) + (b_col / 32u)]))".to_owned()
+            }
+            _ => format!("{b_load}(b[b_row * b_cols + b_col])"),
+        }
+    } else {
+        format!("{b_load}(b[b_row * b_cols + b_col])")
+    };
+
+    let _ = writeln!(
+        out,
+        "struct {sym}_params {{\n\
+             uint M;\n\
+             uint N;\n\
+             uint K;\n\
+         }};\n\
+         \n\
+         kernel void {sym}(\n\
+             device const {act_ty}* a [[buffer(0)]],\n\
+             device const {w_ty}* b [[buffer(1)]],\n\
+             device {out_ty}* out [[buffer(2)]],\n\
+             device const {act_ty}* residual [[buffer(3)]],\n\
+             constant {sym}_params& p [[buffer(4)]]{quant_extra},\n\
+             uint2 tgid [[threadgroup_position_in_grid]],\n\
+             uint tid [[thread_index_in_threadgroup]],\n\
+             uint sg [[simdgroup_index_in_threadgroup]],\n\
+             uint lane [[thread_index_in_simdgroup]]\n\
+         ) {{\n\
+             constexpr uint kTileM = {tm}u;\n\
+             constexpr uint kTileN = {tn}u;\n\
+             constexpr uint kTileK = {tk}u;\n\
+             constexpr uint kStrideA = {stride_a}u;\n\
+             constexpr uint kStrideB = {stride_b}u;\n\
+             constexpr bool kTransA = {ta_lit};\n\
+             constexpr bool kTransB = {tb_lit};\n\
+             constexpr bool kAccum = {acc_lit};\n\
+             constexpr uint kDefaultM = {m}u;\n\
+             constexpr uint kDefaultN = {n}u;\n\
+             constexpr uint kDefaultK = {k}u;\n\
+             (void)residual; (void)lane; (void)kDefaultM; (void)kDefaultN; (void)kDefaultK;\n\
+             threadgroup float a_tile[kTileM * kStrideA];\n\
+             threadgroup float b_tile[kTileN * kStrideB];\n\
+             threadgroup float sg_out[4 * 64];\n\
+             uint m0 = tgid.y * kTileM;\n\
+             uint n0 = tgid.x * kTileN;\n\
+             simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n\
+             simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n\
+             simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n\
+             simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n\
+             uint sg_r = (sg / 2u) * 16u;\n\
+             uint sg_c = (sg & 1u) * 16u;\n\
+             for (uint k0 = 0; k0 < p.K; k0 += kTileK) {{\n\
+                 for (uint idx = tid; idx < kTileM * kTileK; idx += {threads}u) {{\n\
+                     uint r = idx / kTileK;\n\
+                     uint c = idx % kTileK;\n\
+                     uint gm = m0 + r;\n\
+                     uint gk = k0 + c;\n\
+                     float v = 0.0f;\n\
+                     if (gm < p.M && gk < p.K) {{\n\
+                         v = kTransA ? {a_load}(a[gk * p.M + gm]) : {a_load}(a[gm * p.K + gk]);\n\
+                     }}\n\
+                     a_tile[r * kStrideA + c] = v;\n\
+                 }}\n\
+                 for (uint idx = tid; idx < kTileN * kTileK; idx += {threads}u) {{\n\
+                     uint r = idx / kTileK;\n\
+                     uint c = idx % kTileK;\n\
+                     uint gn = n0 + r;\n\
+                     uint gk = k0 + c;\n\
+                     float v = 0.0f;\n\
+                     if (gn < p.N && gk < p.K) {{\n\
+                         uint b_row = kTransB ? gn : gk;\n\
+                         uint b_col = kTransB ? gk : gn;\n\
+                         uint b_cols = kTransB ? p.K : p.N;\n\
+                         v = {b_elem_expr};\n\
+                     }}\n\
+                     b_tile[r * kStrideB + c] = v;\n\
+                 }}\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 if (sg < 4u) {{\n\
+                     for (uint kk = 0; kk < kTileK; kk += 8u) {{\n\
+                         simdgroup_float8x8 ma0, ma1, mb0, mb1;\n\
+                         simdgroup_load(ma0, &a_tile[(sg_r + 0u) * kStrideA + kk], kStrideA);\n\
+                         simdgroup_load(ma1, &a_tile[(sg_r + 8u) * kStrideA + kk], kStrideA);\n\
+                         simdgroup_load(mb0, &b_tile[(sg_c + 0u) * kStrideB + kk], kStrideB, ulong2(0, 0), true);\n\
+                         simdgroup_load(mb1, &b_tile[(sg_c + 8u) * kStrideB + kk], kStrideB, ulong2(0, 0), true);\n\
+                         simdgroup_multiply_accumulate(acc00, ma0, mb0, acc00);\n\
+                         simdgroup_multiply_accumulate(acc01, ma0, mb1, acc01);\n\
+                         simdgroup_multiply_accumulate(acc10, ma1, mb0, acc10);\n\
+                         simdgroup_multiply_accumulate(acc11, ma1, mb1, acc11);\n\
+                     }}\n\
+                 }}\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             }}\n\
+             if (sg < 4u) {{\n\
+                 threadgroup float* sbuf = &sg_out[sg * 64u];\n\
+                 simdgroup_float8x8 mats[4] = {{ acc00, acc01, acc10, acc11 }};\n\
+                 for (uint q = 0; q < 4u; ++q) {{\n\
+                     uint mr = sg_r + (q / 2u) * 8u;\n\
+                     uint nc = sg_c + (q & 1u) * 8u;\n\
+                     simdgroup_store(mats[q], sbuf, 8u);\n\
+                     simdgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     for (uint e = lane; e < 64u; e += 32u) {{\n\
+                         uint rr = e / 8u;\n\
+                         uint cc = e % 8u;\n\
+                         uint gm = m0 + mr + rr;\n\
+                         uint gn = n0 + nc + cc;\n\
+                         if (gm < p.M && gn < p.N) {{\n\
+                             float val = sbuf[e];\n\
+                             if (kAccum) val += {c_load}(out[gm * p.N + gn]);\n\
+                             out[gm * p.N + gn] = {c_store}(val);\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+         }}",
+        threads = sched.block_threads.max(128),
+    );
+    [grid_x.max(1), grid_y.max(1), 1]
+}
+
+fn emit_metal_atomic_add_f32_helper(out: &mut String) {
+    let _ = writeln!(
+        out,
+        "inline void atomic_add_f32(device atomic_uint* addr, float val) {{\n\
+             uint expected = atomic_load_explicit(addr, memory_order_relaxed);\n\
+             while (true) {{\n\
+                 uint desired = as_type<uint>(as_type<float>(expected) + val);\n\
+                 if (atomic_compare_exchange_weak_explicit(\n\
+                         addr, &expected, desired, memory_order_relaxed, memory_order_relaxed)) {{\n\
+                     break;\n\
+                 }}\n\
+             }}\n\
+         }}\n"
+    );
+}
+
+fn emit_cross_entropy_loss(
+    out: &mut String,
+    sym: &str,
+    vocab_size: usize,
+    act_enc: QuantEncoding,
+    backward: bool,
+    program: &KernelProgram,
+) -> [u32; 3] {
+    let threads = program.schedule.block_threads.max(32);
+    let num_sg = threads.div_ceil(32);
+    let ty = act_enc.metal_storage_type();
+    let load_fn = msl_load_fn(act_enc);
+    let store_fn = msl_store_fn(act_enc);
+    let bwd_lit = if backward { "true" } else { "false" };
+    let _ = writeln!(
+        out,
+        "struct {sym}_params {{\n\
+             uint num_rows;\n\
+             uint vocab_size;\n\
+             uint ignore_index;\n\
+             float grad_scale;\n\
+         }};\n\
+         \n\
+         kernel void {sym}(\n\
+             device const {ty}* logits [[buffer(0)]],\n\
+             device const uint* targets [[buffer(1)]],\n\
+             device float* loss_out [[buffer(2)]],\n\
+             device {ty}* d_logits [[buffer(3)]],\n\
+             constant {sym}_params& p [[buffer(4)]],\n\
+             uint tgid [[threadgroup_position_in_grid]],\n\
+             uint tid [[thread_index_in_threadgroup]],\n\
+             uint sg [[simdgroup_index_in_threadgroup]],\n\
+             uint lane [[thread_index_in_simdgroup]]\n\
+         ) {{\n\
+             constexpr uint kDefaultVocab = {vocab_size}u;\n\
+             constexpr bool kBackward = {bwd_lit};\n\
+             (void)kDefaultVocab;\n\
+             uint row = tgid;\n\
+             if (row >= p.num_rows) return;\n\
+             uint tgt = targets[row];\n\
+             uint V = p.vocab_size;\n\
+             device const {ty}* lrow = logits + ulong(row) * ulong(V);\n\
+             if (tgt == p.ignore_index || tgt >= V) {{\n\
+                 if (tid == 0u) loss_out[row] = 0.0f;\n\
+                 if (kBackward) {{\n\
+                     device {ty}* drow = d_logits + ulong(row) * ulong(V);\n\
+                     for (uint c = tid; c < V; c += {threads}u) drow[c] = {store_fn}(0.0f);\n\
+                 }}\n\
+                 return;\n\
+             }}\n\
+             threadgroup float smem_max[{num_sg}];\n\
+             threadgroup float smem_sum[{num_sg}];\n\
+             float local_max = -INFINITY;\n\
+             for (uint c = tid; c < V; c += {threads}u) {{\n\
+                 local_max = max(local_max, {load_fn}(lrow[c]));\n\
+             }}\n\
+             local_max = simd_max(local_max);\n\
+             if (lane == 0u) smem_max[sg] = local_max;\n\
+             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             float row_max = -INFINITY;\n\
+             for (uint s = 0; s < {num_sg}u; ++s) row_max = max(row_max, smem_max[s]);\n\
+             float local_sum = 0.0f;\n\
+             for (uint c = tid; c < V; c += {threads}u) {{\n\
+                 local_sum += exp({load_fn}(lrow[c]) - row_max);\n\
+             }}\n\
+             local_sum = simd_sum(local_sum);\n\
+             if (lane == 0u) smem_sum[sg] = local_sum;\n\
+             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             float sum_exp = 0.0f;\n\
+             for (uint s = 0; s < {num_sg}u; ++s) sum_exp += smem_sum[s];\n\
+             if (tid == 0u) {{\n\
+                 float lse = row_max + log(sum_exp);\n\
+                 loss_out[row] = lse - {load_fn}(lrow[tgt]);\n\
+             }}\n\
+             if (kBackward) {{\n\
+                 float inv_sum = 1.0f / sum_exp;\n\
+                 float gscale = p.grad_scale;\n\
+                 device {ty}* drow = d_logits + ulong(row) * ulong(V);\n\
+                 for (uint c = tid; c < V; c += {threads}u) {{\n\
+                     float prob = exp({load_fn}(lrow[c]) - row_max) * inv_sum;\n\
+                     float g = (c == tgt ? (prob - 1.0f) : prob) * gscale;\n\
+                     drow[c] = {store_fn}(g);\n\
+                 }}\n\
+             }}\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
+fn emit_rms_norm_bwd(
+    out: &mut String,
+    sym: &str,
+    hidden: usize,
+    eps: f32,
+    one_plus_weight: bool,
+    act_enc: QuantEncoding,
+    program: &KernelProgram,
+) -> [u32; 3] {
+    emit_metal_atomic_add_f32_helper(out);
+    let threads = program.schedule.block_threads.max(32);
+    let num_sg = threads.div_ceil(32);
+    let ty = act_enc.metal_storage_type();
+    let load_fn = msl_load_fn(act_enc);
+    let store_fn = msl_store_fn(act_enc);
+    let opw_lit = if one_plus_weight { "true" } else { "false" };
+    let _ = writeln!(
+        out,
+        "struct {sym}_params {{\n\
+             uint num_rows;\n\
+             uint hidden;\n\
+             float eps;\n\
+         }};\n\
+         \n\
+         kernel void {sym}(\n\
+             device const {ty}* d_y [[buffer(0)]],\n\
+             device const {ty}* x [[buffer(1)]],\n\
+             device const {ty}* weight [[buffer(2)]],\n\
+             device {ty}* d_x [[buffer(3)]],\n\
+             device atomic_uint* d_w [[buffer(4)]],\n\
+             constant {sym}_params& p [[buffer(5)]],\n\
+             uint tgid [[threadgroup_position_in_grid]],\n\
+             uint tid [[thread_index_in_threadgroup]],\n\
+             uint sg [[simdgroup_index_in_threadgroup]],\n\
+             uint lane [[thread_index_in_simdgroup]]\n\
+         ) {{\n\
+             constexpr uint kDefaultHidden = {hidden}u;\n\
+             constexpr float kDefaultEps = {eps:?}f;\n\
+             constexpr bool kOnePlusWeight = {opw_lit};\n\
+             (void)kDefaultHidden; (void)kDefaultEps;\n\
+             uint row = tgid;\n\
+             if (row >= p.num_rows) return;\n\
+             uint H = p.hidden;\n\
+             device const {ty}* xr = x + ulong(row) * ulong(H);\n\
+             device const {ty}* dyr = d_y + ulong(row) * ulong(H);\n\
+             device {ty}* dxr = d_x + ulong(row) * ulong(H);\n\
+             threadgroup float smem_sq[{num_sg}];\n\
+             threadgroup float smem_dot[{num_sg}];\n\
+             float sum_sq = 0.0f;\n\
+             float sum_dot = 0.0f;\n\
+             for (uint c = tid; c < H; c += {threads}u) {{\n\
+                 float xv = {load_fn}(xr[c]);\n\
+                 float dyv = {load_fn}(dyr[c]);\n\
+                 float wv = {load_fn}(weight[c]);\n\
+                 float ew = kOnePlusWeight ? (1.0f + wv) : wv;\n\
+                 sum_sq += xv * xv;\n\
+                 sum_dot += dyv * ew * xv;\n\
+             }}\n\
+             sum_sq = simd_sum(sum_sq);\n\
+             sum_dot = simd_sum(sum_dot);\n\
+             if (lane == 0u) {{ smem_sq[sg] = sum_sq; smem_dot[sg] = sum_dot; }}\n\
+             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             float tot_sq = 0.0f;\n\
+             float tot_dot = 0.0f;\n\
+             for (uint s = 0; s < {num_sg}u; ++s) {{ tot_sq += smem_sq[s]; tot_dot += smem_dot[s]; }}\n\
+             float inv_rms = rsqrt(tot_sq / float(H) + p.eps);\n\
+             float coeff = tot_dot * inv_rms * inv_rms * inv_rms / float(H);\n\
+             for (uint c = tid; c < H; c += {threads}u) {{\n\
+                 float xv = {load_fn}(xr[c]);\n\
+                 float dyv = {load_fn}(dyr[c]);\n\
+                 float wv = {load_fn}(weight[c]);\n\
+                 float ew = kOnePlusWeight ? (1.0f + wv) : wv;\n\
+                 dxr[c] = {store_fn}(dyv * ew * inv_rms - xv * coeff);\n\
+                 atomic_add_f32(&d_w[c], dyv * xv * inv_rms);\n\
+             }}\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
+fn emit_silu_mul_bwd(
+    out: &mut String,
+    sym: &str,
+    hidden: usize,
+    act_enc: QuantEncoding,
+    program: &KernelProgram,
+) -> [u32; 3] {
+    let threads = program.schedule.block_threads.max(32);
+    let ty = act_enc.metal_storage_type();
+    let load_fn = msl_load_fn(act_enc);
+    let store_fn = msl_store_fn(act_enc);
+    let _ = writeln!(
+        out,
+        "struct {sym}_params {{\n\
+             uint num_elems;\n\
+         }};\n\
+         \n\
+         kernel void {sym}(\n\
+             device const {ty}* d_y [[buffer(0)]],\n\
+             device const {ty}* gate [[buffer(1)]],\n\
+             device const {ty}* up [[buffer(2)]],\n\
+             device {ty}* d_gate [[buffer(3)]],\n\
+             device {ty}* d_up [[buffer(4)]],\n\
+             constant {sym}_params& p [[buffer(5)]],\n\
+             uint gid [[thread_position_in_grid]]\n\
+         ) {{\n\
+             constexpr uint kDefaultHidden = {hidden}u;\n\
+             (void)kDefaultHidden;\n\
+             if (gid >= p.num_elems) return;\n\
+             float dy = {load_fn}(d_y[gid]);\n\
+             float g = {load_fn}(gate[gid]);\n\
+             float u = {load_fn}(up[gid]);\n\
+             float sig = 1.0f / (1.0f + exp(-g));\n\
+             float s = g * sig;\n\
+             float dsilu = sig * (1.0f + g * (1.0f - sig));\n\
+             d_gate[gid] = {store_fn}(dy * u * dsilu);\n\
+             d_up[gid] = {store_fn}(dy * s);\n\
+         }}"
+    );
+    [(hidden as u32).div_ceil(threads).max(1), 1, 1]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Passes unpacked KernelBody::RopeBwd fields directly for MSL codegen."
+)]
+fn emit_rope_bwd(
+    out: &mut String,
+    sym: &str,
+    head_dim: usize,
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    rot_dim: usize,
+    rope_theta: f32,
+    act_enc: QuantEncoding,
+    _program: &KernelProgram,
+) -> [u32; 3] {
+    let ty = act_enc.metal_storage_type();
+    let load_fn = msl_load_fn(act_enc);
+    let store_fn = msl_store_fn(act_enc);
+    let _ = writeln!(
+        out,
+        "struct {sym}_params {{\n\
+             uint batch;\n\
+             uint seq_len;\n\
+             uint num_q_heads;\n\
+             uint num_kv_heads;\n\
+             uint head_dim;\n\
+             uint rot_dim;\n\
+             float rope_theta;\n\
+         }};\n\
+         \n\
+         kernel void {sym}(\n\
+             device const {ty}* d_q [[buffer(0)]],\n\
+             device const {ty}* d_k [[buffer(1)]],\n\
+             device {ty}* d_q_in [[buffer(2)]],\n\
+             device {ty}* d_k_in [[buffer(3)]],\n\
+             constant {sym}_params& p [[buffer(4)]],\n\
+             uint2 tgid [[threadgroup_position_in_grid]],\n\
+             uint tid [[thread_index_in_threadgroup]]\n\
+         ) {{\n\
+             constexpr uint kDefaultHeadDim = {head_dim}u;\n\
+             constexpr uint kDefaultRotDim = {rot_dim}u;\n\
+             constexpr float kDefaultTheta = {rope_theta:?}f;\n\
+             (void)kDefaultHeadDim; (void)kDefaultRotDim; (void)kDefaultTheta;\n\
+             uint head_idx = tgid.x;\n\
+             uint row = tgid.y;\n\
+             uint total_rows = p.batch * p.seq_len;\n\
+             if (row >= total_rows) return;\n\
+             uint pos = row % p.seq_len;\n\
+             bool is_q = head_idx < p.num_q_heads;\n\
+             uint h = is_q ? head_idx : (head_idx - p.num_q_heads);\n\
+             if (!is_q && h >= p.num_kv_heads) return;\n\
+             uint heads = is_q ? p.num_q_heads : p.num_kv_heads;\n\
+             device const {ty}* src = (is_q ? d_q : d_k) + (ulong(row) * ulong(heads) + ulong(h)) * ulong(p.head_dim);\n\
+             device {ty}* dst = (is_q ? d_q_in : d_k_in) + (ulong(row) * ulong(heads) + ulong(h)) * ulong(p.head_dim);\n\
+             uint half_r = p.rot_dim / 2u;\n\
+             if (tid < half_r) {{\n\
+                 float freq = 1.0f / pow(p.rope_theta, float(2u * tid) / float(p.rot_dim));\n\
+                 float angle = float(pos) * freq;\n\
+                 float ca = cos(angle);\n\
+                 float sa = sin(angle);\n\
+                 float dy0 = {load_fn}(src[tid]);\n\
+                 float dy1 = {load_fn}(src[tid + half_r]);\n\
+                 dst[tid] = {store_fn}(dy0 * ca + dy1 * sa);\n\
+                 dst[tid + half_r] = {store_fn}(-dy0 * sa + dy1 * ca);\n\
+             }} else if (tid >= p.rot_dim && tid < p.head_dim) {{\n\
+                 dst[tid] = src[tid];\n\
+             }}\n\
+         }}"
+    );
+    [(num_q_heads + num_kv_heads) as u32, 1, 1]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Passes unpacked KernelBody::AttentionBwd fields directly for MSL codegen."
+)]
+fn emit_attention_bwd(
+    out: &mut String,
+    sym: &str,
+    head_dim: usize,
+    num_q_heads: usize,
+    _num_kv_heads: usize,
+    causal: bool,
+    sliding_window: Option<usize>,
+    act_enc: QuantEncoding,
+    _program: &KernelProgram,
+) -> [u32; 3] {
+    emit_metal_atomic_add_f32_helper(out);
+    let ty = act_enc.metal_storage_type();
+    let load_fn = msl_load_fn(act_enc);
+    let store_fn = msl_store_fn(act_enc);
+    let causal_lit = if causal { "true" } else { "false" };
+    let sw = sliding_window.unwrap_or(0);
+    let _ = writeln!(
+        out,
+        "struct {sym}_params {{\n\
+             uint batch;\n\
+             uint seq_len;\n\
+             uint num_q_heads;\n\
+             uint num_kv_heads;\n\
+             uint head_dim;\n\
+             uint sliding_window;\n\
+         }};\n\
+         \n\
+         kernel void {sym}(\n\
+             device const {ty}* d_out [[buffer(0)]],\n\
+             device const {ty}* q [[buffer(1)]],\n\
+             device const {ty}* k [[buffer(2)]],\n\
+             device const {ty}* v [[buffer(3)]],\n\
+             device const {ty}* fwd_out [[buffer(4)]],\n\
+             device {ty}* d_q [[buffer(5)]],\n\
+             device atomic_uint* d_k [[buffer(6)]],\n\
+             device atomic_uint* d_v [[buffer(7)]],\n\
+             constant {sym}_params& p [[buffer(8)]],\n\
+             uint3 tgid [[threadgroup_position_in_grid]],\n\
+             uint tid [[thread_index_in_threadgroup]]\n\
+         ) {{\n\
+             constexpr uint kDefaultHeadDim = {head_dim}u;\n\
+             constexpr bool kCausal = {causal_lit};\n\
+             constexpr uint kDefaultWindow = {sw}u;\n\
+             (void)kDefaultHeadDim; (void)kDefaultWindow;\n\
+             uint q_pos = tgid.x;\n\
+             uint qh = tgid.y;\n\
+             uint b = tgid.z;\n\
+             if (b >= p.batch || q_pos >= p.seq_len || qh >= p.num_q_heads) return;\n\
+             uint D = p.head_dim;\n\
+             bool active = tid < D;\n\
+             uint group = p.num_q_heads / p.num_kv_heads;\n\
+             uint kvh = qh / group;\n\
+             ulong q_off = (ulong(b * p.seq_len + q_pos) * ulong(p.num_q_heads) + ulong(qh)) * ulong(D);\n\
+             float q_val = active ? {load_fn}(q[q_off + tid]) : 0.0f;\n\
+             float do_val = active ? {load_fn}(d_out[q_off + tid]) : 0.0f;\n\
+             float o_val = active ? {load_fn}(fwd_out[q_off + tid]) : 0.0f;\n\
+             float scale = rsqrt(float(D));\n\
+             threadgroup float s_red[256];\n\
+             if (active) s_red[tid] = do_val * o_val;\n\
+             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             float d_scalar = 0.0f;\n\
+             for (uint i = 0; i < D; ++i) d_scalar += s_red[i];\n\
+             uint k_end = kCausal ? (q_pos + 1u) : p.seq_len;\n\
+             uint win = p.sliding_window;\n\
+             uint k_start = (win > 0u && k_end > win) ? (k_end - win) : 0u;\n\
+             float max_s = -INFINITY;\n\
+             for (uint kp = k_start; kp < k_end; ++kp) {{\n\
+                 ulong kv_off = (ulong(b * p.seq_len + kp) * ulong(p.num_kv_heads) + ulong(kvh)) * ulong(D);\n\
+                 if (active) s_red[tid] = q_val * {load_fn}(k[kv_off + tid]);\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 float dot = 0.0f;\n\
+                 for (uint i = 0; i < D; ++i) dot += s_red[i];\n\
+                 max_s = max(max_s, dot * scale);\n\
+             }}\n\
+             float sum_exp = 0.0f;\n\
+             for (uint kp = k_start; kp < k_end; ++kp) {{\n\
+                 ulong kv_off = (ulong(b * p.seq_len + kp) * ulong(p.num_kv_heads) + ulong(kvh)) * ulong(D);\n\
+                 if (active) s_red[tid] = q_val * {load_fn}(k[kv_off + tid]);\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 float dot = 0.0f;\n\
+                 for (uint i = 0; i < D; ++i) dot += s_red[i];\n\
+                 sum_exp += exp(dot * scale - max_s);\n\
+             }}\n\
+             float dq_acc = 0.0f;\n\
+             for (uint kp = k_start; kp < k_end; ++kp) {{\n\
+                 ulong kv_off = (ulong(b * p.seq_len + kp) * ulong(p.num_kv_heads) + ulong(kvh)) * ulong(D);\n\
+                 float kv_k = active ? {load_fn}(k[kv_off + tid]) : 0.0f;\n\
+                 float kv_v = active ? {load_fn}(v[kv_off + tid]) : 0.0f;\n\
+                 if (active) s_red[tid] = q_val * kv_k;\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 float dot = 0.0f;\n\
+                 for (uint i = 0; i < D; ++i) dot += s_red[i];\n\
+                 float prob = exp(dot * scale - max_s) / sum_exp;\n\
+                 if (active) s_red[tid] = do_val * kv_v;\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 float dp = 0.0f;\n\
+                 for (uint i = 0; i < D; ++i) dp += s_red[i];\n\
+                 float ds = prob * (dp - d_scalar) * scale;\n\
+                 if (active) {{\n\
+                     dq_acc += ds * kv_k;\n\
+                     atomic_add_f32(&d_k[kv_off + tid], ds * q_val);\n\
+                     atomic_add_f32(&d_v[kv_off + tid], prob * do_val);\n\
+                 }}\n\
+             }}\n\
+             if (active) d_q[q_off + tid] = {store_fn}(dq_acc);\n\
+         }}"
+    );
+    [1, num_q_heads as u32, 1]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Passes unpacked KernelBody::AdamWStep fields directly for MSL codegen."
+)]
+fn emit_adamw_step(
+    out: &mut String,
+    sym: &str,
+    num_elems: usize,
+    lr: f32,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    weight_decay: f32,
+    param_enc: QuantEncoding,
+    state_enc: QuantEncoding,
+    program: &KernelProgram,
+) -> [u32; 3] {
+    let threads = program.schedule.block_threads.max(32);
+    let p_ty = param_enc.metal_storage_type();
+    let s_ty = state_enc.metal_storage_type();
+    let p_load = msl_load_fn(param_enc);
+    let p_store = msl_store_fn(param_enc);
+    let s_load = msl_load_fn(state_enc);
+    let s_store = msl_store_fn(state_enc);
+    let _ = writeln!(
+        out,
+        "struct {sym}_params {{\n\
+             uint num_elems;\n\
+             float lr;\n\
+             float beta1;\n\
+             float beta2;\n\
+             float eps;\n\
+             float weight_decay;\n\
+             float inv_bc1;\n\
+             float inv_bc2;\n\
+         }};\n\
+         \n\
+         kernel void {sym}(\n\
+             device {p_ty}* param [[buffer(0)]],\n\
+             device const {p_ty}* grad [[buffer(1)]],\n\
+             device {s_ty}* exp_avg [[buffer(2)]],\n\
+             device {s_ty}* exp_avg_sq [[buffer(3)]],\n\
+             constant {sym}_params& p [[buffer(4)]],\n\
+             uint gid [[thread_position_in_grid]]\n\
+         ) {{\n\
+             constexpr uint kDefaultN = {num_elems}u;\n\
+             constexpr float kDefaultLr = {lr:?}f;\n\
+             constexpr float kDefaultBeta1 = {beta1:?}f;\n\
+             constexpr float kDefaultBeta2 = {beta2:?}f;\n\
+             constexpr float kDefaultEps = {eps:?}f;\n\
+             constexpr float kDefaultWd = {weight_decay:?}f;\n\
+             (void)kDefaultN; (void)kDefaultLr; (void)kDefaultBeta1;\n\
+             (void)kDefaultBeta2; (void)kDefaultEps; (void)kDefaultWd;\n\
+             if (gid >= p.num_elems) return;\n\
+             float w = {p_load}(param[gid]);\n\
+             float g = {p_load}(grad[gid]);\n\
+             float m = p.beta1 * {s_load}(exp_avg[gid]) + (1.0f - p.beta1) * g;\n\
+             float v = p.beta2 * {s_load}(exp_avg_sq[gid]) + (1.0f - p.beta2) * g * g;\n\
+             float m_hat = m * p.inv_bc1;\n\
+             float v_hat = v * p.inv_bc2;\n\
+             w = w * (1.0f - p.lr * p.weight_decay) - p.lr * m_hat / (sqrt(v_hat) + p.eps);\n\
+             param[gid] = {p_store}(w);\n\
+             exp_avg[gid] = {s_store}(m);\n\
+             exp_avg_sq[gid] = {s_store}(v);\n\
+         }}"
+    );
+    [(num_elems as u32).div_ceil(threads).max(1), 1, 1]
 }

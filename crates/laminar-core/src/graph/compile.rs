@@ -1306,6 +1306,9 @@ fn lower_node_to_kernel(
                     weight_enc: w_enc,
                     act_enc,
                     out_enc,
+                    trans_a: false,
+                    trans_b: true,
+                    accumulate: false,
                 };
                 Some((
                     name.clone(),
@@ -1370,6 +1373,9 @@ fn lower_node_to_kernel(
                     weight_enc: w_enc,
                     act_enc,
                     out_enc,
+                    trans_a: false,
+                    trans_b: true,
+                    accumulate: false,
                 };
                 Some((
                     name.clone(),
@@ -1435,6 +1441,9 @@ fn lower_node_to_kernel(
                     weight_enc: w_enc,
                     act_enc,
                     out_enc,
+                    trans_a: false,
+                    trans_b: true,
+                    accumulate: false,
                 };
                 Some((
                     name.clone(),
@@ -1967,6 +1976,263 @@ fn lower_node_to_kernel(
                 Vec::new(),
             ))
         }
+        OpKind::CrossEntropyLoss { vocab_size, .. } => {
+            let name = format!("cross_entropy_fwd_v{vocab_size}");
+            let body = KernelBody::CrossEntropyLoss {
+                vocab_size: *vocab_size,
+                act_enc: QuantEncoding::F32,
+                backward: false,
+            };
+            Some((
+                name.clone(),
+                make_prog(
+                    name,
+                    body,
+                    Vec::new(),
+                    format!("Fused online log-sum-exp cross-entropy forward V={vocab_size}"),
+                ),
+                Vec::new(),
+            ))
+        }
+        OpKind::CrossEntropyBwd { vocab_size, .. } => {
+            let name = format!("cross_entropy_bwd_v{vocab_size}");
+            let body = KernelBody::CrossEntropyLoss {
+                vocab_size: *vocab_size,
+                act_enc: QuantEncoding::F32,
+                backward: true,
+            };
+            Some((
+                name.clone(),
+                make_prog(
+                    name,
+                    body,
+                    Vec::new(),
+                    format!("Fused online log-sum-exp cross-entropy backward V={vocab_size}"),
+                ),
+                Vec::new(),
+            ))
+        }
+        OpKind::LinearBwdInput {
+            in_features,
+            out_features,
+            weight_dtype,
+        } => {
+            let w_enc = block_quant_for_target(*weight_dtype, target.arch).to_quant_encoding();
+            let name = format!(
+                "gemm_bwd_x_{}_m{}_n{}_k{}",
+                w_enc.short_name(),
+                m_tok,
+                in_features,
+                out_features
+            );
+            let body = KernelBody::TiledGemm {
+                m: m_tok,
+                n: *in_features,
+                k: *out_features,
+                weight_enc: w_enc,
+                act_enc,
+                out_enc,
+                trans_a: false,
+                trans_b: false,
+                accumulate: false,
+            };
+            Some((
+                name.clone(),
+                make_prog(
+                    name,
+                    body,
+                    Vec::new(),
+                    format!("Linear backward dX = dY @ W [{m_tok}x{in_features}x{out_features}]"),
+                ),
+                Vec::new(),
+            ))
+        }
+        OpKind::LinearBwdWeight {
+            in_features,
+            out_features,
+            accumulate,
+        } => {
+            let acc_tag = if *accumulate { "_acc" } else { "" };
+            let name = format!("gemm_bwd_w{acc_tag}_m{out_features}_n{in_features}_k{m_tok}");
+            let body = KernelBody::TiledGemm {
+                m: *out_features,
+                n: *in_features,
+                k: m_tok,
+                weight_enc: act_enc,
+                act_enc,
+                out_enc: QuantEncoding::F32,
+                trans_a: true,
+                trans_b: false,
+                accumulate: *accumulate,
+            };
+            Some((
+                name.clone(),
+                make_prog(
+                    name,
+                    body,
+                    Vec::new(),
+                    format!("Linear backward dW = dY^T @ X [{out_features}x{in_features}x{m_tok}]"),
+                ),
+                Vec::new(),
+            ))
+        }
+        OpKind::RmsNormBwd {
+            eps,
+            one_plus_weight,
+        } => {
+            let hidden = node
+                .inputs
+                .get(2)
+                .map_or(2048, |&id| graph.tensor(id).shape.numel(1, 1));
+            let opw = if *one_plus_weight { "1pw" } else { "std" };
+            let name = format!("rmsnorm_bwd_{opw}_h{hidden}");
+            let body = KernelBody::RmsNormBwd {
+                hidden,
+                eps: *eps,
+                one_plus_weight: *one_plus_weight,
+                act_enc,
+            };
+            Some((
+                name.clone(),
+                make_prog(
+                    name,
+                    body,
+                    Vec::new(),
+                    format!("RMSNorm backward H={hidden}"),
+                ),
+                Vec::new(),
+            ))
+        }
+        OpKind::SiluMulBwd => {
+            let hidden = node
+                .inputs
+                .first()
+                .map_or(2048, |&id| graph.tensor(id).shape.numel(1, 1));
+            let name = format!("silu_mul_bwd_h{hidden}");
+            let body = KernelBody::SiluMulBwd { hidden, act_enc };
+            Some((
+                name.clone(),
+                make_prog(
+                    name,
+                    body,
+                    Vec::new(),
+                    format!("SwiGLU backward H={hidden}"),
+                ),
+                Vec::new(),
+            ))
+        }
+        OpKind::RopeBwd {
+            head_dim,
+            rope_theta,
+            partial_rotary_dim,
+            ..
+        } => {
+            let q_elems = node
+                .outputs
+                .first()
+                .map_or(*head_dim, |&id| graph.tensor(id).shape.numel(1, 1));
+            let k_elems = node
+                .outputs
+                .get(1)
+                .map_or(*head_dim, |&id| graph.tensor(id).shape.numel(1, 1));
+            let num_q_heads = (q_elems / (*head_dim).max(1)).max(1);
+            let num_kv_heads = (k_elems / (*head_dim).max(1)).max(1).min(num_q_heads);
+            let rot_dim = partial_rotary_dim.unwrap_or(*head_dim).min(*head_dim);
+            let name = format!("rope_bwd_{num_q_heads}q_{num_kv_heads}kv_d{head_dim}_r{rot_dim}");
+            let body = KernelBody::RopeBwd {
+                head_dim: *head_dim,
+                num_q_heads,
+                num_kv_heads,
+                rot_dim,
+                rope_theta: *rope_theta as f32,
+                act_enc,
+            };
+            Some((
+                name.clone(),
+                make_prog(
+                    name,
+                    body,
+                    Vec::new(),
+                    format!("RoPE backward {num_q_heads}Q/{num_kv_heads}KV d={head_dim}"),
+                ),
+                Vec::new(),
+            ))
+        }
+        OpKind::SdpaBwd {
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            causal,
+            sliding_window,
+        } => {
+            let name = format!("attn_bwd_{num_q_heads}q_{num_kv_heads}kv_d{head_dim}");
+            let body = KernelBody::AttentionBwd {
+                head_dim: *head_dim,
+                num_q_heads: *num_q_heads,
+                num_kv_heads: *num_kv_heads,
+                causal: *causal,
+                sliding_window: *sliding_window,
+                act_enc,
+            };
+            Some((
+                name.clone(),
+                make_prog(
+                    name,
+                    body,
+                    Vec::new(),
+                    format!("FlashAttention backward {num_q_heads}Q/{num_kv_heads}KV d={head_dim}"),
+                ),
+                Vec::new(),
+            ))
+        }
+        OpKind::AdamWStep {
+            lr,
+            beta1,
+            beta2,
+            eps,
+            weight_decay,
+            ..
+        } => {
+            let num_elems = node
+                .inputs
+                .first()
+                .map_or(1, |&id| graph.tensor(id).shape.numel(1, 1).max(1));
+            let param_enc = node.inputs.first().map_or(QuantEncoding::F32, |&id| {
+                block_quant_for_target(graph.tensor(id).dtype, target.arch).to_quant_encoding()
+            });
+            let state_enc = node.inputs.get(2).map_or(QuantEncoding::F32, |&id| {
+                block_quant_for_target(graph.tensor(id).dtype, target.arch).to_quant_encoding()
+            });
+            let name = format!(
+                "adamw_{}_{}",
+                param_enc.short_name(),
+                state_enc.short_name()
+            );
+            let body = KernelBody::AdamWStep {
+                num_elems,
+                lr: *lr,
+                beta1: *beta1,
+                beta2: *beta2,
+                eps: *eps,
+                weight_decay: *weight_decay,
+                param_enc,
+                state_enc,
+            };
+            Some((
+                name.clone(),
+                make_prog(
+                    name,
+                    body,
+                    Vec::new(),
+                    format!(
+                        "Fused AdamW update ({}/{})",
+                        param_enc.short_name(),
+                        state_enc.short_name()
+                    ),
+                ),
+                Vec::new(),
+            ))
+        }
         // Lightweight elementwise / lookup / sampling / host-control primitives stay builtin.
         _ => None,
     }
@@ -2125,6 +2391,7 @@ mod tests {
             seq_len: 3,
             tensors: HashMap::new(),
             weights: weights.clone(),
+            optimizer_states: HashMap::new(),
         };
         in_a.tensors
             .insert(unfused.inputs[0], TensorData::U32(tokens.clone()));
@@ -2133,6 +2400,7 @@ mod tests {
             seq_len: 3,
             tensors: HashMap::new(),
             weights,
+            optimizer_states: HashMap::new(),
         };
         in_b.tensors
             .insert(rewritten.graph.inputs[0], TensorData::U32(tokens));
@@ -2240,6 +2508,7 @@ mod tests {
             seq_len: 2,
             tensors: HashMap::new(),
             weights: w_hyb.clone(),
+            optimizer_states: HashMap::new(),
         };
         h_in_a
             .tensors
@@ -2249,6 +2518,7 @@ mod tests {
             seq_len: 2,
             tensors: HashMap::new(),
             weights: w_hyb,
+            optimizer_states: HashMap::new(),
         };
         h_in_b
             .tensors
