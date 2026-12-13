@@ -8,6 +8,7 @@
 
 pub mod codegen_rust;
 pub mod config;
+pub mod cost_model;
 pub mod dsl;
 pub mod graph;
 pub mod lang;
@@ -17,5 +18,10 @@ pub use config::{
     GenericConfig, KvFormat, LmHeadFormat, LoopConfig, ModelArch, ModelConfig, Qwen4Config,
     Qwen4LayerType, Qwen4RopeParameters, TextConfig, TokenIdOrList, TransformerConfig,
     WeightFormat, detect_model_arch, detect_model_arch_str,
+};
+pub use cost_model::{
+    AutoScheduleReport, CostContext, CostEstimate, KernelBottleneck, RankedSchedule, WaveMetrics,
+    auto_schedule, auto_schedule_with_context, estimate_kernel_cost,
+    estimate_kernel_cost_with_context,
 };
 pub use target::{CpuSimdKind, TargetSpec};

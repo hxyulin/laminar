@@ -7,7 +7,7 @@ kernel generic_gqa_decode_shared_kv {
         q_heads = 24,
         kv_heads = 4,
         kv = fp8_e4m3,
-        split_kv = 4,
+        split_kv = 32,
         gqa_group_shared = true,
         output_gate = true,
     );
@@ -29,6 +29,7 @@ kernel generic_gqa_decode_shared_kv {
     tune {
         threads in [128, 256] default 256;
         min_blocks in [1, 2, 4] default 2;
+        split_kv in [4, 8, 16, 32] default 32;
         use_pdl in [false, true];
         where (!use_pdl || target.pdl_overlap) && threads % target.subgroup_size == 0;
         where 16384 <= target.max_smem;
@@ -44,7 +45,7 @@ kernel generic_gqa_swa_softcap_decode {
         q_heads = 32,
         kv_heads = 8,
         kv = bf16,
-        split_kv = 4,
+        split_kv = 32,
         sliding_window = 4096,
         sink_tokens = 4,
         logit_softcap = 50.0,
@@ -68,6 +69,7 @@ kernel generic_gqa_swa_softcap_decode {
     tune {
         threads in [64, 128, 256] default 128;
         min_blocks in [2, 4] default 2;
+        split_kv in [4, 8, 16, 32] default 32;
         use_pdl in [false, true];
         where (!use_pdl || target.pdl_overlap) && threads % target.subgroup_size == 0;
     }
@@ -80,14 +82,14 @@ kernel generic_attention_split_reduce {
     op attention_split_reduce(
         head_dim = 256,
         q_heads = 24,
-        split_kv = 4,
+        split_kv = 32,
         out = bf16,
     );
 
     schedule {
         threads: 128,
         rows_per_warp: 1,
-        tile: (1, 256, 4),
+        tile: (1, 256, 32),
         split_k: 1,
         vec_bytes: 16,
         unroll: 2,
@@ -139,7 +141,7 @@ kernel generic_attention_prefill_gqa {
 
 #[doc("DeepSeek-V2/V3/R1 absorbed Multi-Head Latent Attention (MLA) decode over compressed c_kv (rank 512) and k_pe (dim 64) across 128 query heads.")]
 #[pdl(wait_after_preload = false, trigger = after_store)]
-#[occupancy(min_blocks = 2, max_spills = 0, max_smem = 8192)]
+#[occupancy(min_blocks = 2, max_spills = 0, max_smem = 12288)]
 kernel generic_mla_decode_deepseek {
     op mla_decode(
         kv_lora_rank = 512,
@@ -147,7 +149,7 @@ kernel generic_mla_decode_deepseek {
         v_head_dim = 128,
         q_heads = 128,
         kv = fp8_e4m3,
-        split_kv = 4,
+        split_kv = 16,
     );
 
     schedule {
@@ -167,9 +169,10 @@ kernel generic_mla_decode_deepseek {
     tune {
         threads in [128, 256] default 256;
         min_blocks in [1, 2, 4] default 2;
+        split_kv in [4, 8, 16, 32] default 16;
         use_pdl in [false, true];
         where (!use_pdl || target.pdl_overlap) && threads % target.subgroup_size == 0;
-        where 8192 <= target.max_smem;
+        where 12288 <= target.max_smem;
     }
 }
 

@@ -782,5 +782,206 @@ class LamSweepTests(unittest.TestCase):
         self.assertTrue(all(pt["split_k"] <= 2 for pt in smetal.valid_points))
 
 
+class SurrogateTests(unittest.TestCase):
+    def test_surrogate_fit_predict_loocv_and_ucb_ranking(self) -> None:
+        from laminar_opt.surrogate import SweepSurrogate, pairwise_ranking_accuracy, spearman_rank_corr
+
+        # Synthetic realistic sweep log: optimal around min_blocks=4, split_k=2, use_pdl=True.
+        def true_tok_s(mb: int, sk: int, pdl: bool) -> float:
+            peak = 360.0
+            pen_mb = 4.5 * ((mb - 4) ** 2)
+            pen_sk = 12.0 * ((sk - 2) ** 2)
+            pdl_bonus = 18.0 if pdl else 0.0
+            return peak - pen_mb - pen_sk + pdl_bonus
+
+        records = []
+        for mb in (1, 2, 4, 6, 8):
+            for sk in (1, 2, 4):
+                for pdl in (False, True):
+                    # Leave out (4, 2, True) and (6, 4, False) to test generalization & uncertainty.
+                    if (mb, sk, pdl) in ((4, 2, True), (6, 4, False)):
+                        continue
+                    records.append(
+                        {
+                            "ok": True,
+                            "mutations": [
+                                {
+                                    "target": "tunable_nvfp4_gemv_k2048",
+                                    "min_blocks": mb,
+                                    "pdl_enabled": pdl,
+                                    "schedule_overrides": {"split_k": str(sk)},
+                                }
+                            ],
+                            "decode_tok_s": true_tok_s(mb, sk, pdl),
+                            "smem_bytes": sk * 16384,
+                        }
+                    )
+        # Also include a failed record that must be ignored during fitting.
+        records.append({"ok": False, "reason": "register spills", "mutations": [{"min_blocks": 8}]})
+
+        sur = SweepSurrogate()
+        stats = sur.fit(records, target_metric="decode_tok_s")
+        self.assertTrue(sur.is_fitted)
+        self.assertEqual(stats.n_samples, 28)
+        self.assertGreater(stats.spearman_rho, 0.85)
+        self.assertGreater(stats.pairwise_accuracy, 0.85)
+        self.assertLess(stats.mae, 15.0)
+        self.assertGreater(spearman_rank_corr([1, 2, 3, 4], [1, 2, 3, 4]), 0.99)
+        self.assertEqual(pairwise_ranking_accuracy([1, 2, 3], [1, 2, 3]), 1.0)
+
+        # Held-out optimum (mb=4, sk=2, pdl=True) must predict higher than poor (mb=1, sk=4, pdl=False).
+        pred_opt, std_opt = sur.predict({"min_blocks": 4, "split_k": 2, "use_pdl": True})
+        pred_bad, _ = sur.predict({"min_blocks": 1, "split_k": 4, "use_pdl": False})
+        self.assertGreater(pred_opt, pred_bad + 40.0)
+
+        # Far-out unseen point should have higher uncertainty than an observed training point.
+        _, std_seen = sur.predict({"min_blocks": 4, "split_k": 1, "use_pdl": True})
+        _, std_far = sur.predict({"min_blocks": 16, "split_k": 8, "use_pdl": True})
+        self.assertGreater(std_far, std_seen)
+        self.assertGreater(std_opt, 0.0)
+
+        # UCB ranking over full 30-point space with top_k=6 & explore_frac=0.2 keeps top-1 optimum
+        # and reserves exploration slot(s).
+        all_cands = [
+            {"min_blocks": mb, "split_k": sk, "use_pdl": pdl}
+            for mb in (1, 2, 4, 6, 8)
+            for sk in (1, 2, 4)
+            for pdl in (False, True)
+        ]
+        all_cands.append({"min_blocks": 16, "split_k": 8, "use_pdl": True})  # high-uncertainty explore point
+        ranked = sur.rank_candidates(all_cands, top_k=6, explore_frac=0.2)
+        self.assertEqual(len(ranked), 6)
+        # Top-3 must include the true held-out optimum (4, 2, True)
+        top3_pts = [r.candidate for r in ranked[:3]]
+        self.assertIn({"min_blocks": 4, "split_k": 2, "use_pdl": True}, top3_pts)
+        self.assertTrue(any(r.is_exploration for r in ranked))
+
+    def test_surrogate_jsonl_and_lam_sweep_warm_start_integration(self) -> None:
+        from laminar_opt.lam_sweep import (
+            LamMutation,
+            build_arg_parser,
+            rank_mutations_with_surrogate,
+        )
+        from laminar_opt.surrogate import SweepSurrogate
+
+        # Verify CLI parser accepts --use-surrogate, --auto-schedule, --surrogate-log, --top-k
+        ap = build_arg_parser()
+        parsed = ap.parse_args(
+            [
+                "stdlib/tunable_demo.lam",
+                "--kernel",
+                "tunable_nvfp4_gemv_k2048",
+                "--bundle-dir",
+                "/tmp/b",
+                "--model",
+                "/models/m",
+                "--use-surrogate",
+                "--auto-schedule",
+                "--surrogate-log",
+                "/tmp/log.jsonl",
+                "--top-k",
+                "5",
+                "--explore-frac",
+                "0.25",
+            ]
+        )
+        self.assertTrue(parsed.use_surrogate)
+        self.assertTrue(parsed.warm_start_analytical)
+        self.assertEqual(parsed.surrogate_log, "/tmp/log.jsonl")
+        self.assertEqual(parsed.top_k, 5)
+        self.assertAlmostEqual(parsed.explore_frac, 0.25)
+
+        mutations = [
+            LamMutation(target="tunable_nvfp4_gemv_k2048", min_blocks=mb, pdl_enabled=pdl, schedule_overrides={"split_k": str(sk)})
+            for mb in (2, 4, 6)
+            for sk in (1, 2)
+            for pdl in (False, True)
+        ]
+        self.assertEqual(len(mutations), 12)
+
+        fake_auto_sched = {
+            "source": "stdlib/tunable_demo.lam",
+            "target": {"id": "rtx5090", "sm_count": 170, "hbm_bw_gbs": 1697.5},
+            "kernels": [
+                {
+                    "kernel_name": "tunable_nvfp4_gemv_k2048",
+                    "entry_symbol": "tunable_nvfp4_gemv_k2048",
+                    "candidates": [
+                        {
+                            "rank": 1,
+                            "params": {"min_blocks": 4, "split_k": 2, "use_pdl": True},
+                            "estimate": {"predicted_us": 4.2},
+                        },
+                        {
+                            "rank": 2,
+                            "params": {"min_blocks": 6, "split_k": 2, "use_pdl": True},
+                            "estimate": {"predicted_us": 4.5},
+                        },
+                        {
+                            "rank": 3,
+                            "params": {"min_blocks": 2, "split_k": 1, "use_pdl": False},
+                            "estimate": {"predicted_us": 8.9},
+                        },
+                    ],
+                }
+            ],
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "history.jsonl"
+            hist = [
+                {"ok": True, "mutations": [{"min_blocks": 2, "pdl_enabled": False, "schedule_overrides": {"split_k": "1"}}], "decode_tok_s": 310.0},
+                {"ok": True, "mutations": [{"min_blocks": 4, "pdl_enabled": True, "schedule_overrides": {"split_k": "2"}}], "decode_tok_s": 355.0},
+                {"ok": True, "mutations": [{"min_blocks": 6, "pdl_enabled": True, "schedule_overrides": {"split_k": "1"}}], "decode_tok_s": 342.0},
+                {"ok": True, "mutations": [{"min_blocks": 2, "pdl_enabled": True, "schedule_overrides": {"split_k": "2"}}], "decode_tok_s": 335.0},
+            ]
+            log_path.write_text("\n".join(json.dumps(r) for r in hist) + "\n")
+
+            # Test fit_jsonl directly
+            sur = SweepSurrogate()
+            fstats = sur.fit_jsonl(log_path)
+            self.assertEqual(fstats.n_samples, 4)
+
+            # Test combined surrogate + analytical warm-start pruning 12 -> 4 candidates (3x reduction)
+            fake_proc = mock.Mock(stdout=json.dumps(fake_auto_sched), stderr="", returncode=0)
+            with mock.patch("laminar_opt.lam_sweep.subprocess.run", return_value=fake_proc) as m_run:
+                selected, ranked = rank_mutations_with_surrogate(
+                    mutations,
+                    surrogate_log=log_path,
+                    warm_start_analytical=True,
+                    lam_path="stdlib/tunable_demo.lam",
+                    kernel="tunable_nvfp4_gemv_k2048",
+                    target="rtx5090",
+                    top_k=4,
+                    explore_frac=0.25,
+                    laminar_bin="/usr/bin/laminar",
+                )
+            m_run.assert_called_once()
+            self.assertEqual(len(selected), 4)
+            self.assertEqual(len(ranked), 4)
+            # Both top analytical/surrogate winners (min_blocks=4 and 6, split_k=2, pdl=True) must be in top-2.
+            top2_pairs = {(m.min_blocks, m.pdl_enabled, m.schedule_overrides.get("split_k")) for m in selected[:2]}
+            self.assertIn((4, True, "2"), top2_pairs)
+            self.assertIn((6, True, "2"), top2_pairs)
+            # And the slow (min_blocks=2, split_k=1, pdl=False) candidate must be pruned out of top-2.
+            self.assertNotIn((2, False, "1"), top2_pairs)
+
+            # With analytical-only warm-start (no surrogate log), rank #1 follows `laminar auto-schedule` strictly.
+            with mock.patch("laminar_opt.lam_sweep.subprocess.run", return_value=fake_proc):
+                ws_only, _ = rank_mutations_with_surrogate(
+                    mutations,
+                    warm_start_analytical=True,
+                    lam_path="stdlib/tunable_demo.lam",
+                    kernel="tunable_nvfp4_gemv_k2048",
+                    target="rtx5090",
+                    top_k=3,
+                    laminar_bin="/usr/bin/laminar",
+                )
+            self.assertEqual(len(ws_only), 3)
+            self.assertEqual(ws_only[0].min_blocks, 4)
+            self.assertIs(ws_only[0].pdl_enabled, True)
+            self.assertEqual(ws_only[0].schedule_overrides.get("split_k"), "2")
+
+
 if __name__ == "__main__":
     unittest.main()

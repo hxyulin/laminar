@@ -14,6 +14,7 @@ use clap::{Arg, ArgAction, Command, ValueHint, value_parser};
 use laminar_core::{
     ModelConfig, TargetSpec,
     codegen_rust::{HostCodegenTarget, emit_rust_bindings},
+    cost_model,
     dsl::{
         KernelBody, KernelProgram, KernelStdlib, LaminarManifest, TargetArch, schedule_context_for,
     },
@@ -268,7 +269,98 @@ fn command() -> Command {
             solve_command(),
             inspect_command(),
             manifest_command(),
+            auto_schedule_command(),
+            coopt_command(),
         ])
+}
+
+fn auto_schedule_command() -> Command {
+    Command::new("auto-schedule")
+        .about("Analytically score and rank legal schedules for .lam kernel(s) on a target hardware preset")
+        .arg(
+            Arg::new("spec")
+                .value_name("FILE")
+                .help("Path to a .lam file or a KernelStdlib program name")
+                .required(true),
+        )
+        .arg(
+            Arg::new("target")
+                .long("target")
+                .value_name("PRESET")
+                .default_value("rtx5090")
+                .value_parser(value_parser!(TargetSpec))
+                .help("TargetSpec hardware preset (e.g. rtx5090, rtx4090, metal-m5-max, vulkan-radv, cpu-avx512)"),
+        )
+        .arg(
+            Arg::new("kernel")
+                .long("kernel")
+                .value_name("NAME")
+                .help("Filter to a specific kernel name or #[entry] symbol"),
+        )
+        .arg(
+            Arg::new("top")
+                .long("top")
+                .value_name("N")
+                .default_value("5")
+                .value_parser(value_parser!(usize))
+                .help("Number of top ranked schedules to return per kernel"),
+        )
+        .arg(
+            Arg::new("json")
+                .long("json")
+                .action(ArgAction::SetTrue)
+                .help("Emit structured AutoScheduleReport(s) as JSON"),
+        )
+        .arg(stdlib_arg())
+}
+
+fn coopt_command() -> Command {
+    Command::new("co-opt")
+        .about("Run whole-model graph co-optimization (vertical fusion, horizontal packing, concurrent overlap, wave-split)")
+        .arg(
+            Arg::new("model")
+                .value_name("MODEL_OR_CONFIG_JSON")
+                .help("Built-in model preset (qwen4-35b-a3b, qwen27b, qwen3-4b, llama3-8b, gemma3-27b, deepseek-v3) or config.json path")
+                .required(true),
+        )
+        .arg(
+            Arg::new("target")
+                .long("target")
+                .value_name("PRESET")
+                .default_value("rtx5090")
+                .value_parser(value_parser!(TargetSpec))
+                .help("TargetSpec hardware preset (e.g. rtx5090, rtx4090, metal-m5-max)"),
+        )
+        .arg(
+            Arg::new("batch")
+                .long("batch")
+                .value_name("N")
+                .default_value("1")
+                .value_parser(value_parser!(usize))
+                .help("Decode batch size"),
+        )
+        .arg(
+            Arg::new("context")
+                .long("context")
+                .value_name("N")
+                .default_value("4096")
+                .value_parser(value_parser!(usize))
+                .help("Active KV-cache context length in tokens"),
+        )
+        .arg(
+            Arg::new("seq_len")
+                .long("seq-len")
+                .value_name("N")
+                .default_value("1")
+                .value_parser(value_parser!(usize))
+                .help("Sequence length per step (1 for decode, >1 for prefill/verify)"),
+        )
+        .arg(
+            Arg::new("json")
+                .long("json")
+                .action(ArgAction::SetTrue)
+                .help("Emit full CoOptReport as JSON"),
+        )
 }
 
 fn inspect_command() -> Command {
@@ -812,6 +904,36 @@ fn main() -> ExitCode {
                 &only,
                 &exclude,
             )
+        }
+        "auto-schedule" => {
+            let stdlib_dir = sub_m.remove_one::<PathBuf>("stdlib");
+            let spec = sub_m
+                .remove_one::<String>("spec")
+                .expect("spec argument is required");
+            let target = sub_m
+                .remove_one::<TargetSpec>("target")
+                .unwrap_or_else(|| TargetSpec::from_preset("rtx5090").expect("rtx5090 preset"));
+            let kernel = sub_m.remove_one::<String>("kernel");
+            let top = sub_m.remove_one::<usize>("top").unwrap_or(5);
+            let json = sub_m.get_flag("json");
+            load_stdlib(stdlib_dir.as_deref()).and_then(|stdlib| {
+                run_auto_schedule(&stdlib, &spec, &target, kernel.as_deref(), top, json)
+            })
+        }
+        "co-opt" => {
+            let model = sub_m
+                .remove_one::<String>("model")
+                .expect("model preset or config.json path is required");
+            let target = sub_m
+                .remove_one::<TargetSpec>("target")
+                .unwrap_or_else(|| TargetSpec::from_preset("rtx5090").expect("rtx5090 preset"));
+            let batch = sub_m.remove_one::<usize>("batch").unwrap_or(1);
+            let context = sub_m
+                .remove_one::<usize>("context")
+                .unwrap_or(graph::DEFAULT_COOPT_CONTEXT_LEN);
+            let seq_len = sub_m.remove_one::<usize>("seq_len").unwrap_or(1);
+            let json = sub_m.get_flag("json");
+            run_coopt(&model, &target, batch, seq_len, context, json)
         }
         other => unreachable!("clap accepted unknown subcommand {other}"),
     };
@@ -1665,6 +1787,83 @@ fn run_manifest(
     Ok(())
 }
 
+fn run_auto_schedule(
+    stdlib: &KernelStdlib,
+    spec: &str,
+    target: &TargetSpec,
+    kernel_filter: Option<&str>,
+    top: usize,
+    json: bool,
+) -> anyhow::Result<()> {
+    let programs = load_programs_for_inspect(stdlib, spec, kernel_filter)?;
+    let reports: Vec<cost_model::AutoScheduleReport> = programs
+        .iter()
+        .map(|prog| cost_model::auto_schedule(prog, target, top.max(1)))
+        .collect();
+
+    if json {
+        let payload = serde_json::json!({
+            "source": spec,
+            "target": {
+                "id": target.id,
+                "name": target.name,
+                "arch": target.arch.as_str(),
+                "sm_count": target.sm_count,
+                "hbm_bw_gbs": target.hbm_bw_gbs,
+                "max_smem_per_block": target.max_smem_per_block,
+                "pdl_overlap": target.pdl_overlap,
+            },
+            "kernels": reports,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+
+    println!(
+        "Laminar Analytical Auto-Scheduler | target={} ({}, {} SMs, {:.1} GB/s, smem={} KiB, features={})",
+        target.id,
+        target.arch.as_str(),
+        target.sm_count,
+        target.hbm_bw_gbs,
+        target.max_smem_per_block / 1024,
+        target.feature_summary(),
+    );
+    for report in &reports {
+        println!();
+        print!("{}", report.format_summary());
+    }
+    Ok(())
+}
+
+fn run_coopt(
+    model_spec: &str,
+    target: &TargetSpec,
+    batch: usize,
+    seq_len: usize,
+    context_len: usize,
+    json: bool,
+) -> anyhow::Result<()> {
+    let report = if graph::model_config_preset(model_spec).is_some() {
+        graph::coopt_model_preset(model_spec, target, batch, seq_len, context_len)?
+    } else {
+        let path = Path::new(model_spec);
+        ensure!(
+            path.exists(),
+            "unknown model preset or missing config path {model_spec:?}; built-in presets: {}",
+            graph::MODEL_PRESET_NAMES.join(", ")
+        );
+        let cfg = ModelConfig::load(path)?;
+        graph::coopt_model_config(&cfg, target, batch, seq_len, context_len)?
+    };
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", report.formatted_summary());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2033,5 +2232,68 @@ kernel demo_tunable {
         let emitted_rs = fs::read_to_string(&rust_path).expect("read dispatch.rs");
         assert!(emitted_rs.contains("pub struct DemoDispatch;"));
         assert!(emitted_rs.contains("pub fn resolve_artifact("));
+    }
+
+    #[test]
+    fn parses_and_runs_auto_schedule_and_coopt_subcommands() {
+        let am = command()
+            .try_get_matches_from([
+                "laminar",
+                "auto-schedule",
+                "stdlib/generic_attention.lam",
+                "--target",
+                "rtx5090",
+                "--kernel",
+                "generic_gqa_decode_shared_kv",
+                "--top",
+                "3",
+                "--json",
+            ])
+            .expect("auto-schedule should parse");
+        let (asub, am_args) = am.subcommand().expect("auto-schedule");
+        assert_eq!(asub, "auto-schedule");
+        assert_eq!(
+            am_args
+                .get_one::<TargetSpec>("target")
+                .map(|t| t.id.as_str()),
+            Some("rtx5090")
+        );
+        assert_eq!(am_args.get_one::<usize>("top"), Some(&3));
+        assert!(am_args.get_flag("json"));
+
+        let cm = command()
+            .try_get_matches_from([
+                "laminar",
+                "co-opt",
+                "qwen4-35b-a3b",
+                "--target",
+                "metal-m5-max",
+                "--batch",
+                "2",
+                "--context",
+                "8192",
+                "--json",
+            ])
+            .expect("co-opt should parse");
+        let (csub, cm_args) = cm.subcommand().expect("co-opt");
+        assert_eq!(csub, "co-opt");
+        assert_eq!(
+            cm_args
+                .get_one::<TargetSpec>("target")
+                .map(|t| t.id.as_str()),
+            Some("metal-m5-max")
+        );
+        assert_eq!(cm_args.get_one::<usize>("batch"), Some(&2));
+        assert_eq!(cm_args.get_one::<usize>("context"), Some(&8192));
+        assert!(cm_args.get_flag("json"));
+
+        let m5 = TargetSpec::from_preset("metal-m5-max").expect("metal-m5-max");
+        run_coopt("qwen4-35b-a3b", &m5, 1, 1, 4096, false).expect("run_coopt qwen4");
+        run_coopt("qwen3-4b", &m5, 1, 1, 4096, true).expect("run_coopt qwen3-4b json");
+
+        let stdlib = KernelStdlib::with_builtins();
+        let rtx5090 = TargetSpec::from_preset("rtx5090").expect("rtx5090");
+        run_auto_schedule(&stdlib, "qwen4_nvfp4_gemv_k2048", &rtx5090, None, 3, false)
+            .expect("run_auto_schedule stdlib kernel");
     }
 }

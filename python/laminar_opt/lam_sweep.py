@@ -21,6 +21,7 @@ from typing import Any
 
 from .oracle import parse_bench_output, parse_pdl_audit, parse_ptxas
 from .probe import run_shell
+from .surrogate import RankedCandidate, SweepSurrogate, load_sweep_jsonl
 
 _RE_ENTRY = re.compile(r'#\[entry\("([^"]+)"\)\]')
 _RE_KERNEL_DECL = re.compile(r"^\s*kernel\s+([A-Za-z_][A-Za-z0-9_]*)\b")
@@ -420,6 +421,147 @@ def load_native_tune_space(
     )
 
 
+def _arch_to_target_preset(arch: str) -> str:
+    a = arch.strip().lower()
+    if "89" in a:
+        return "rtx4090"
+    if "metal" in a:
+        return "metal-m5-max"
+    if "vulkan" in a:
+        return "vulkan-radv"
+    if "avx512" in a:
+        return "cpu-avx512"
+    if "neon" in a:
+        return "cpu-neon"
+    return "rtx5090"
+
+
+def load_analytical_schedule(
+    lam_path: Path | str,
+    kernel: str | None = None,
+    *,
+    target: str = "rtx5090",
+    top_k: int = 32,
+    laminar_bin: str | Path | None = None,
+) -> dict[str, Any]:
+    """Invoke `laminar auto-schedule --json` to get analytically ranked schedules and physics estimates."""
+    exe = _resolve_laminar_bin(laminar_bin)
+    cmd = [
+        exe,
+        "auto-schedule",
+        str(lam_path),
+        "--target",
+        target,
+        "--top",
+        str(max(1, top_k)),
+        "--json",
+    ]
+    if kernel is not None:
+        cmd.extend(["--kernel", kernel])
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return json.loads(proc.stdout)
+
+
+def _analytical_scores_for_mutations(
+    mutations: list[LamMutation],
+    auto_sched_payload: dict[str, Any],
+) -> tuple[list[float] | None, dict[str, Any] | None]:
+    """Map `laminar auto-schedule --json` candidate predictions onto a list of `LamMutation`s."""
+    target_spec = auto_sched_payload.get("target") if isinstance(auto_sched_payload, dict) else None
+    kernels = auto_sched_payload.get("kernels", []) if isinstance(auto_sched_payload, dict) else []
+    if not kernels:
+        return None, target_spec if isinstance(target_spec, dict) else None
+
+    # Build lookup by canonicalized mutation label (using both kernel_name and entry_symbol).
+    score_by_label: dict[str, float] = {}
+    for krep in kernels:
+        kname = str(krep.get("kernel_name", ""))
+        entry = str(krep.get("entry_symbol", kname))
+        for cand in krep.get("candidates", []):
+            params = cand.get("params")
+            est = cand.get("estimate")
+            if not isinstance(params, dict) or not isinstance(est, dict):
+                continue
+            pred_us = est.get("predicted_us")
+            if not isinstance(pred_us, (int, float)) or pred_us <= 0:
+                continue
+            # Higher analytical prior score = lower predicted latency (`-predicted_us`).
+            score = -float(pred_us)
+            for name in {kname, entry}:
+                if name:
+                    m = tune_point_to_mutation(name, params)
+                    score_by_label[m.label()] = score
+
+    if not score_by_label:
+        return None, target_spec if isinstance(target_spec, dict) else None
+
+    fallback = min(score_by_label.values()) - 1.0
+    scores = [score_by_label.get(m.label(), fallback) for m in mutations]
+    return scores, target_spec if isinstance(target_spec, dict) else None
+
+
+def rank_mutations_with_surrogate(
+    mutations: list[LamMutation],
+    *,
+    surrogate: SweepSurrogate | None = None,
+    surrogate_log: Path | str | None = None,
+    warm_start_analytical: bool = False,
+    lam_path: Path | str | None = None,
+    kernel: str | None = None,
+    target: str = "rtx5090",
+    top_k: int | None = None,
+    explore_frac: float = 0.2,
+    ucb_beta: float = 1.5,
+    laminar_bin: str | Path | None = None,
+) -> tuple[list[LamMutation], list[RankedCandidate]]:
+    """Pre-rank candidate `LamMutation`s using a learned `SweepSurrogate` and/or `laminar auto-schedule`."""
+    if not mutations:
+        return [], []
+
+    analytical_scores: list[float] | None = None
+    target_spec: dict[str, Any] | None = None
+    if warm_start_analytical and lam_path is not None:
+        payload = load_analytical_schedule(
+            lam_path,
+            kernel=kernel,
+            target=target,
+            top_k=max(len(mutations), 64),
+            laminar_bin=laminar_bin,
+        )
+        analytical_scores, target_spec = _analytical_scores_for_mutations(mutations, payload)
+
+    model = surrogate if surrogate is not None else SweepSurrogate()
+    if not model.is_fitted and surrogate_log is not None:
+        records = load_sweep_jsonl(surrogate_log)
+        if records:
+            model.fit(records, target_spec=target_spec)
+
+    if not model.is_fitted and analytical_scores is None:
+        limit = len(mutations) if top_k is None else max(1, min(top_k, len(mutations)))
+        chosen = mutations[:limit]
+        ranked = [
+            RankedCandidate(
+                index=i,
+                candidate=m,
+                predicted_score=0.0,
+                uncertainty=1.0,
+                ucb_score=0.0,
+            )
+            for i, m in enumerate(chosen)
+        ]
+        return chosen, ranked
+
+    ranked = model.rank_candidates(
+        mutations,
+        top_k=top_k,
+        explore_frac=explore_frac,
+        ucb_beta=ucb_beta,
+        target_spec=target_spec,
+        analytical_scores=analytical_scores,
+    )
+    return [r.candidate for r in ranked], ranked
+
+
 def eval_lam_candidate_remote(
     *,
     lam_path: Path,
@@ -647,9 +789,40 @@ def coordinate_sweep_lam(
     lock: str | None = "/tmp/gpu.lock",
     archive: Path | None = None,
     apply_winners: bool = False,
+    use_surrogate: bool = False,
+    surrogate_log: Path | None = None,
+    warm_start_analytical: bool = False,
+    surrogate_top_k: int | None = None,
+    explore_frac: float = 0.2,
+    target_preset: str | None = None,
+    laminar_bin: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Run greedy coordinate ascent over `.lam` kernel occupancy/schedule mutations."""
+    """Run greedy coordinate ascent over `.lam` kernel occupancy/schedule mutations.
+
+    When `use_surrogate=True` and/or `warm_start_analytical=True`, each coordinate group's
+    candidates are pre-ranked by `SweepSurrogate` (trained on `surrogate_log` + online
+    trials) and/or `laminar auto-schedule --json` before live GPU evaluation.
+    """
     working_src = lam_path.read_text()
+    resolved_target = target_preset or _arch_to_target_preset(arch)
+    surrogate_model: SweepSurrogate | None = None
+    surrogate_records: list[dict[str, Any]] = []
+    if use_surrogate:
+        surrogate_model = SweepSurrogate()
+        if surrogate_log is not None:
+            surrogate_records = load_sweep_jsonl(surrogate_log)
+            if surrogate_records:
+                try:
+                    stats = surrogate_model.fit(surrogate_records)
+                    print(
+                        f"[lam-sweep] surrogate trained on {stats.n_samples} records "
+                        f"(LOO spearman={stats.spearman_rho:.3f}, mae={stats.mae:.2f})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                except ValueError:
+                    pass
+
     baseline_res, expected_ids = eval_lam_candidate_remote(
         lam_path=lam_path,
         mutations=[],
@@ -680,7 +853,29 @@ def coordinate_sweep_lam(
         with archive.open("a") as fh:
             fh.write(json.dumps({"stage": "baseline", **baseline_res.to_dict()}) + "\n")
 
-    for group_name, candidates in search_space:
+    for group_name, raw_candidates in search_space:
+        candidates = list(raw_candidates)
+        if use_surrogate or warm_start_analytical:
+            kernel_hint = candidates[0].target if candidates else None
+            candidates, ranked_meta = rank_mutations_with_surrogate(
+                candidates,
+                surrogate=surrogate_model if use_surrogate else None,
+                warm_start_analytical=warm_start_analytical,
+                lam_path=lam_path,
+                kernel=kernel_hint,
+                target=resolved_target,
+                top_k=surrogate_top_k,
+                explore_frac=explore_frac,
+                laminar_bin=laminar_bin,
+            )
+            if len(candidates) < len(raw_candidates):
+                print(
+                    f"[lam-sweep] {group_name}: surrogate/analytical pruned {len(raw_candidates)} -> {len(candidates)} candidates "
+                    f"(explore={sum(1 for r in ranked_meta if r.is_exploration)})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
         group_best_mut: LamMutation | None = None
         group_best_tok = best_tok_s
         for cand in candidates:
@@ -713,6 +908,13 @@ def coordinate_sweep_lam(
             )
             rec = {"stage": group_name, **res.to_dict()}
             trials.append(rec)
+            if use_surrogate and surrogate_model is not None and res.ok and res.decode_tok_s is not None:
+                surrogate_records.append(rec)
+                if len(surrogate_records) >= 3:
+                    try:
+                        surrogate_model.fit(surrogate_records)
+                    except ValueError:
+                        pass
             if archive:
                 with archive.open("a") as fh:
                     fh.write(json.dumps(rec) + "\n")
@@ -761,3 +963,91 @@ done
         "accepted": [asdict(m) for m in accepted],
         "trials": trials,
     }
+
+
+def build_arg_parser() -> "Any":
+    """Build CLI argument parser for standalone `python3 -m laminar_opt.lam_sweep` execution."""
+    import argparse
+
+    ap = argparse.ArgumentParser(
+        prog="lam_sweep",
+        description="Coordinate-ascent & surrogate-guided autotuner for Laminar `.lam` kernels",
+    )
+    ap.add_argument("lam_file", help="Path to local `.lam` file")
+    ap.add_argument("--kernel", action="append", required=True, help="Target kernel or #[entry] name")
+    ap.add_argument("--bundle-dir", required=True, help="Target JIT bundle directory on target host")
+    ap.add_argument("--model", required=True, help="Model checkpoint path on target host")
+    ap.add_argument("--arch", default="cuda-sm120a")
+    ap.add_argument("--target", help="TargetSpec preset (defaults from --arch, e.g. rtx5090, rtx4090, metal-m5-max)")
+    ap.add_argument("--ssh", help="Optional remote SSH host")
+    ap.add_argument("--laminar-dir", default="~/dev/laminar")
+    ap.add_argument("--siphon-dir", default="~/dev/siphon-mirrors/dsl-dropin")
+    ap.add_argument("--siphon-bin", default="./target/release/siphon")
+    ap.add_argument("--steps", type=int, default=120)
+    ap.add_argument("--min-gain", type=float, default=0.8)
+    ap.add_argument("--archive", help="Append-only JSONL archive path")
+    ap.add_argument("--apply", action="store_true", help="Write winning mutations back to lam_file")
+    ap.add_argument(
+        "--use-surrogate",
+        action="store_true",
+        help="Pre-rank candidate schedules with the learned Ridge+RBF UCB surrogate",
+    )
+    ap.add_argument(
+        "--surrogate-log",
+        help="Historical JSONL sweep telemetry log used to train the surrogate before live runs",
+    )
+    ap.add_argument(
+        "--warm-start-analytical",
+        "--auto-schedule",
+        dest="warm_start_analytical",
+        action="store_true",
+        help="Warm-start candidate ranking via `laminar auto-schedule --json`",
+    )
+    ap.add_argument("--top-k", type=int, help="Keep only top-K surrogate/analytical candidates per group")
+    ap.add_argument("--explore-frac", type=float, default=0.2, help="UCB exploration fraction (default: 0.2)")
+    ap.add_argument("--laminar-bin", help="Explicit path to `laminar` CLI binary")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_arg_parser()
+    args = ap.parse_args(argv)
+    lam_path = Path(args.lam_file)
+    target = args.target or _arch_to_target_preset(args.arch)
+    search_space: list[tuple[str, list[LamMutation]]] = []
+    for kname in args.kernel:
+        space = load_native_tune_space(
+            lam_path,
+            kernel=kname,
+            target=target,
+            laminar_bin=args.laminar_bin,
+        )
+        search_space.append((kname, space.to_mutations()))
+    res = coordinate_sweep_lam(
+        lam_path=lam_path,
+        search_space=search_space,
+        bundle_dir=args.bundle_dir,
+        model_path=args.model,
+        arch=args.arch,
+        ssh=args.ssh,
+        laminar_dir=args.laminar_dir,
+        siphon_dir=args.siphon_dir,
+        siphon_bin=args.siphon_bin,
+        steps=args.steps,
+        min_gain_tok_s=args.min_gain,
+        archive=Path(args.archive) if args.archive else None,
+        apply_winners=args.apply,
+        use_surrogate=args.use_surrogate,
+        surrogate_log=Path(args.surrogate_log) if args.surrogate_log else None,
+        warm_start_analytical=args.warm_start_analytical,
+        surrogate_top_k=args.top_k,
+        explore_frac=args.explore_frac,
+        target_preset=target,
+        laminar_bin=args.laminar_bin,
+    )
+    print(json.dumps(res, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

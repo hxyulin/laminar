@@ -296,7 +296,7 @@ kernel qwen27b_gated_gqa_decode_24q_4kv {
         q_heads = 24,
         kv_heads = 4,
         kv = fp8_e4m3,
-        split_kv = 4,
+        split_kv = 32,
         gqa_group_shared = true,
         output_gate = true,
     );
@@ -318,27 +318,28 @@ kernel qwen27b_gated_gqa_decode_24q_4kv {
     tune {
         threads in [128, 256] default 256;
         min_blocks in [1, 2, 4] default 2;
+        split_kv in [4, 8, 16, 32] default 32;
         use_pdl in [false, true];
         where (!use_pdl || target.pdl_overlap) && threads % target.subgroup_size == 0;
         where 16384 <= target.max_smem;
     }
 }
 
-#[doc("Qwen 3.5/3.8 27B FlashDecoding stage-2 split-KV LSE reduction (24Q, hd=256, split_kv=4 -> bf16).")]
+#[doc("Qwen 3.5/3.8 27B FlashDecoding stage-2 split-KV LSE reduction (24Q, hd=256, split_kv=32 -> bf16).")]
 #[pdl(wait_after_preload = false, trigger = after_store)]
 #[occupancy(min_blocks = 4, max_spills = 0)]
 kernel qwen27b_gated_gqa_split_reduce {
     op attention_split_reduce(
         head_dim = 256,
         q_heads = 24,
-        split_kv = 4,
+        split_kv = 32,
         out = bf16,
     );
 
     schedule {
         threads: 128,
         rows_per_warp: 1,
-        tile: (1, 256, 4),
+        tile: (1, 256, 32),
         split_k: 1,
         vec_bytes: 16,
         unroll: 2,
