@@ -19,7 +19,9 @@ use std::{
 use anyhow::bail;
 use serde::{Deserialize, Serialize};
 
-use super::ir::{BufferKind, ExecTarget, ModelGraph, Node, NodeId, OpKind, TensorId};
+use super::ir::{
+    BufferKind, ExecTarget, ModelGraph, Node, NodeId, OpKind, PointwiseOp, PointwiseStep, TensorId,
+};
 
 /// Named hardware backend profile used to derive default [`BackendCaps`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -102,6 +104,8 @@ pub struct BackendCaps {
     pub fused_gate_up_silu: bool,
     /// Supports fusing `Linear -> Add` into `FusedLinearAdd`.
     pub fused_linear_add: bool,
+    /// Supports Inductor-lite fusion of consecutive pointwise elementwise chains into `FusedPointwise`.
+    pub fused_pointwise: bool,
     /// Whether MoE expert layers may be offloaded onto host CPU SIMD.
     pub cpu_offload_moe: bool,
     /// Whether Programmatic Dependent Launch (`sm_120a` PDL) overlap is supported.
@@ -121,6 +125,7 @@ impl BackendCaps {
             fused_rmsnorm_quant: true,
             fused_gate_up_silu: true,
             fused_linear_add: true,
+            fused_pointwise: true,
             cpu_offload_moe: false,
             pdl_overlap: true,
             offload_experts: 0,
@@ -133,9 +138,10 @@ impl BackendCaps {
         Self {
             profile: BackendProfile::CudaSm89,
             fused_add_rmsnorm: true,
-            fused_rmsnorm_quant: false,
+            fused_rmsnorm_quant: true,
             fused_gate_up_silu: true,
             fused_linear_add: true,
+            fused_pointwise: true,
             cpu_offload_moe: false,
             pdl_overlap: false,
             offload_experts: 0,
@@ -151,6 +157,7 @@ impl BackendCaps {
             fused_rmsnorm_quant: false,
             fused_gate_up_silu: true,
             fused_linear_add: true,
+            fused_pointwise: true,
             cpu_offload_moe: false,
             pdl_overlap: false,
             offload_experts: 0,
@@ -166,6 +173,7 @@ impl BackendCaps {
             fused_rmsnorm_quant: false,
             fused_gate_up_silu: true,
             fused_linear_add: false,
+            fused_pointwise: true,
             cpu_offload_moe: true,
             pdl_overlap: false,
             offload_experts: usize::MAX,
@@ -181,6 +189,7 @@ impl BackendCaps {
             fused_rmsnorm_quant: false,
             fused_gate_up_silu: true,
             fused_linear_add: true,
+            fused_pointwise: true,
             cpu_offload_moe: false,
             pdl_overlap: false,
             offload_experts: 0,
@@ -194,6 +203,7 @@ impl BackendCaps {
         self.fused_rmsnorm_quant = false;
         self.fused_gate_up_silu = false;
         self.fused_linear_add = false;
+        self.fused_pointwise = false;
         self
     }
 
@@ -253,6 +263,12 @@ pub fn optimize_graph(graph: &ModelGraph, caps: &BackendCaps) -> OptimizationRep
 
     if caps.fused_linear_add {
         let (next, count) = fuse_linear_add(&current, &mut rewrites);
+        current = next;
+        fused_count += count;
+    }
+
+    if caps.fused_pointwise {
+        let (next, count) = fuse_pointwise_chains(&current, &mut rewrites);
         current = next;
         fused_count += count;
     }
@@ -624,6 +640,256 @@ fn apply_moe_placement(
     }
 
     offload_layer_count + offloaded_unlayered.len()
+}
+
+/// Decomposes a single-output elementwise op into its canonical `(num_inputs, steps)` micro-DAG.
+fn as_pointwise_dag(op: &OpKind, num_inputs: usize) -> Option<(usize, Vec<PointwiseStep>, usize)> {
+    match op {
+        OpKind::Add if num_inputs == 2 => Some((
+            2,
+            vec![PointwiseStep {
+                op: PointwiseOp::Add,
+                args: vec![0, 1],
+            }],
+            0,
+        )),
+        OpKind::Mul if num_inputs == 2 => Some((
+            2,
+            vec![PointwiseStep {
+                op: PointwiseOp::Mul,
+                args: vec![0, 1],
+            }],
+            0,
+        )),
+        OpKind::Scale { factor } if num_inputs == 1 => Some((
+            1,
+            vec![PointwiseStep {
+                op: PointwiseOp::Scale(*factor),
+                args: vec![0],
+            }],
+            0,
+        )),
+        OpKind::Gelu if num_inputs == 1 => Some((
+            1,
+            vec![PointwiseStep {
+                op: PointwiseOp::Gelu,
+                args: vec![0],
+            }],
+            0,
+        )),
+        OpKind::SiluMul if num_inputs == 2 => Some((
+            2,
+            vec![
+                PointwiseStep {
+                    op: PointwiseOp::Silu,
+                    args: vec![0],
+                },
+                PointwiseStep {
+                    op: PointwiseOp::Mul,
+                    args: vec![2, 1],
+                },
+            ],
+            1,
+        )),
+        OpKind::Unary { op } if num_inputs == 1 => Some((
+            1,
+            vec![PointwiseStep {
+                op: *op,
+                args: vec![0],
+            }],
+            0,
+        )),
+        OpKind::Binary { op } if num_inputs == 2 => Some((
+            2,
+            vec![PointwiseStep {
+                op: *op,
+                args: vec![0, 1],
+            }],
+            0,
+        )),
+        OpKind::Where if num_inputs == 3 => Some((
+            3,
+            vec![PointwiseStep {
+                op: PointwiseOp::Where,
+                args: vec![0, 1, 2],
+            }],
+            0,
+        )),
+        OpKind::FusedPointwise {
+            num_inputs: k,
+            steps,
+            output_steps,
+        } if *k == num_inputs && output_steps.len() == 1 => {
+            Some((*k, steps.clone(), output_steps[0]))
+        }
+        _ => None,
+    }
+}
+
+/// Fuses consecutive single-consumer elementwise ops of matching shape/dtype into a single
+/// [`OpKind::FusedPointwise`] micro-DAG kernel (Inductor-lite pointwise fusion).
+#[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Fixed-point pointwise DAG fusion combines producer/consumer inputs and remaps SSA operand indices"
+)]
+pub fn fuse_pointwise_chains(
+    graph: &ModelGraph,
+    rewrites: &mut Vec<String>,
+) -> (ModelGraph, usize) {
+    let mut current = graph.clone();
+    let mut total_fused = 0usize;
+
+    loop {
+        let (consumers, producers, outputs) = consumer_and_producer_tables(&current);
+        let mut deleted = vec![false; current.nodes.len()];
+        let mut replacements: Vec<Option<Node>> = vec![None; current.nodes.len()];
+        let mut pass_count = 0usize;
+
+        for (idx, node) in current.nodes.iter().enumerate() {
+            if deleted[idx] || node.outputs.len() != 1 {
+                continue;
+            }
+            let Some((_, c_steps, c_out)) = as_pointwise_dag(&node.op, node.inputs.len()) else {
+                continue;
+            };
+            let out_desc = current.tensor(node.outputs[0]);
+            // Ensure all consumer inputs match output shape (avoid fusing across broadcasts).
+            if !node
+                .inputs
+                .iter()
+                .all(|&tid| current.tensor(tid).shape == out_desc.shape)
+            {
+                continue;
+            }
+
+            // Find the first single-use pointwise producer that feeds this node.
+            let mut matched_slot = None;
+            for (slot, &in_id) in node.inputs.iter().enumerate() {
+                if !is_single_use_activation(&current, in_id, &consumers, &outputs) {
+                    continue;
+                }
+                let Some(p_idx) = producers[in_id.index()] else {
+                    continue;
+                };
+                if p_idx == idx || deleted[p_idx] || replacements[p_idx].is_some() {
+                    continue;
+                }
+                let p_node = &current.nodes[p_idx];
+                if p_node.outputs.len() != 1 || p_node.stream != node.stream {
+                    continue;
+                }
+                if as_pointwise_dag(&p_node.op, p_node.inputs.len()).is_none() {
+                    continue;
+                }
+                if !p_node
+                    .inputs
+                    .iter()
+                    .all(|&tid| current.tensor(tid).shape == out_desc.shape)
+                {
+                    continue;
+                }
+                matched_slot = Some((slot, p_idx));
+                break;
+            }
+
+            let Some((slot, p_idx)) = matched_slot else {
+                continue;
+            };
+            let p_node = &current.nodes[p_idx];
+            let Some((_, p_steps, p_out)) = as_pointwise_dag(&p_node.op, p_node.inputs.len())
+            else {
+                continue;
+            };
+
+            // Build deduplicated combined input list and remap step operand indices.
+            let mut combined_inputs: Vec<TensorId> = Vec::new();
+            let mut add_input = |tid: TensorId| -> usize {
+                if let Some(pos) = combined_inputs.iter().position(|&x| x == tid) {
+                    pos
+                } else {
+                    let pos = combined_inputs.len();
+                    combined_inputs.push(tid);
+                    pos
+                }
+            };
+
+            let p_in_map: Vec<usize> = p_node.inputs.iter().map(|&t| add_input(t)).collect();
+            let mut c_in_map: Vec<Option<usize>> = Vec::with_capacity(node.inputs.len());
+            for (i, &t) in node.inputs.iter().enumerate() {
+                if i == slot {
+                    c_in_map.push(None);
+                } else {
+                    c_in_map.push(Some(add_input(t)));
+                }
+            }
+
+            let k_total = combined_inputs.len();
+            let p_k = p_node.inputs.len();
+            let c_k = node.inputs.len();
+            let mut combined_steps: Vec<PointwiseStep> =
+                Vec::with_capacity(p_steps.len() + c_steps.len());
+
+            for step in &p_steps {
+                let args = step
+                    .args
+                    .iter()
+                    .map(|&a| {
+                        if a < p_k {
+                            p_in_map[a]
+                        } else {
+                            k_total + (a - p_k)
+                        }
+                    })
+                    .collect();
+                combined_steps.push(PointwiseStep { op: step.op, args });
+            }
+
+            let p_out_val_idx = k_total + p_out;
+            let c_step_base = k_total + p_steps.len();
+            for step in &c_steps {
+                let args = step
+                    .args
+                    .iter()
+                    .map(|&a| {
+                        if a < c_k {
+                            c_in_map[a].unwrap_or(p_out_val_idx)
+                        } else {
+                            c_step_base + (a - c_k)
+                        }
+                    })
+                    .collect();
+                combined_steps.push(PointwiseStep { op: step.op, args });
+            }
+
+            let final_out_step = p_steps.len() + c_out;
+            deleted[p_idx] = true;
+            let label = format!("fused_pw({})", node.label);
+            replacements[idx] = Some(Node {
+                id: node.id,
+                op: OpKind::FusedPointwise {
+                    num_inputs: k_total,
+                    steps: combined_steps,
+                    output_steps: vec![final_out_step],
+                },
+                inputs: combined_inputs,
+                outputs: node.outputs.clone(),
+                layer: node.layer,
+                label: label.clone(),
+                stream: node.stream,
+            });
+            rewrites.push(format!("FusedPointwise: {label} (2 -> 1 nodes)"));
+            pass_count += 1;
+        }
+
+        if pass_count == 0 {
+            break;
+        }
+        current = rebuild_nodes(&current, &deleted, replacements);
+        total_fused += pass_count;
+    }
+
+    (current, total_fused)
 }
 
 fn rebuild_nodes(

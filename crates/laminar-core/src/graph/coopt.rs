@@ -749,6 +749,7 @@ fn build_hybrid_dense_qwen_graph(
                         causal: true,
                         sliding_window: None,
                         kv_dtype: opts.kv_dtype,
+                        varlen: false,
                     },
                     vec![q_rot, k_rot, v, kv_cache],
                     vec![ctx],

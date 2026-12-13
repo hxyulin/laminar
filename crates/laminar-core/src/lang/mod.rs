@@ -354,6 +354,7 @@ mod tests {
                     logit_softcap: Some(30.0),
                     causal: true,
                     save_lse: false,
+                    varlen: false,
                 },
                 schedule: sched(
                     LoadPolicy::CachedCa,

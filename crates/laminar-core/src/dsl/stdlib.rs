@@ -320,7 +320,14 @@ fn classify_program(program: &KernelProgram) -> (String, Vec<String>) {
         | KernelBody::SiluMulBwd { .. }
         | KernelBody::RopeBwd { .. }
         | KernelBody::AttentionBwd { .. }
-        | KernelBody::AdamWStep { .. } => "training",
+        | KernelBody::AdamWStep { .. }
+        | KernelBody::EmbedBwd { .. }
+        | KernelBody::GradClipNorm { .. }
+        | KernelBody::LayerNormBwd { .. } => "training",
+        KernelBody::FusedElementwise { .. }
+        | KernelBody::EmbedLookup { .. }
+        | KernelBody::LayerNorm { .. }
+        | KernelBody::Softmax { .. } => "elementwise",
         KernelBody::Custom(custom) => {
             tags.push("custom".to_owned());
             if custom.op_name.contains("gemv") {

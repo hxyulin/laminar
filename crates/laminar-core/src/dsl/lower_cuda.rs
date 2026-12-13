@@ -11,12 +11,15 @@
 
 use std::fmt::Write as _;
 
-use crate::dsl::{
-    EmittedKernelSource,
-    epilogue::{EpilogueContext, EpilogueRequirements, emit_cuda_epilogue},
-    ext::{CustomKernelOp, InlineTarget},
-    schedule::{LoadPolicy, MmaInst, PdlTrigger, ReduceScope, TargetArch, TileSchedule},
-    spec::{ArgRole, KernelBody, KernelProgram, QuantEncoding},
+use crate::{
+    dsl::{
+        EmittedKernelSource,
+        epilogue::{EpilogueContext, EpilogueRequirements, emit_cuda_epilogue},
+        ext::{CustomKernelOp, InlineTarget},
+        schedule::{LoadPolicy, MmaInst, PdlTrigger, ReduceScope, TargetArch, TileSchedule},
+        spec::{ArgRole, KernelBody, KernelProgram, QuantEncoding},
+    },
+    graph::{PointwiseOp, PointwiseStep},
 };
 
 /// Lowers `program` into CUDA C++ for `arch` (`CudaSm89` or `CudaSm120a`).
@@ -198,21 +201,39 @@ pub fn emit_cuda(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Em
             logit_softcap,
             causal,
             save_lse,
-        } => emit_attention_prefill(
-            &mut src,
-            &entry_symbol,
-            *head_dim,
-            *num_q_heads,
-            *num_kv_heads,
-            *sliding_window,
-            *logit_softcap,
-            *causal,
-            *save_lse,
-            program,
-            is_sm89,
-            pdl_enabled,
-            req,
-        ),
+            varlen,
+        } => {
+            if *varlen {
+                emit_attention_prefill_varlen(
+                    &mut src,
+                    &entry_symbol,
+                    *head_dim,
+                    *num_q_heads,
+                    *num_kv_heads,
+                    *sliding_window,
+                    *causal,
+                    *save_lse,
+                    program,
+                    pdl_enabled,
+                )
+            } else {
+                emit_attention_prefill(
+                    &mut src,
+                    &entry_symbol,
+                    *head_dim,
+                    *num_q_heads,
+                    *num_kv_heads,
+                    *sliding_window,
+                    *logit_softcap,
+                    *causal,
+                    *save_lse,
+                    program,
+                    is_sm89,
+                    pdl_enabled,
+                    req,
+                )
+            }
+        }
         KernelBody::MlaDecode {
             kv_lora_rank,
             qk_rope_head_dim,
@@ -377,19 +398,37 @@ pub fn emit_cuda(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Em
             sliding_window,
             act_enc,
             use_lse,
-        } => emit_attention_bwd(
-            &mut src,
-            &entry_symbol,
-            *head_dim,
-            *num_q_heads,
-            *num_kv_heads,
-            *causal,
-            *sliding_window,
-            *act_enc,
-            *use_lse,
-            program,
-            pdl_enabled,
-        ),
+            varlen,
+        } => {
+            if *varlen {
+                emit_attention_bwd_varlen(
+                    &mut src,
+                    &entry_symbol,
+                    *head_dim,
+                    *num_q_heads,
+                    *num_kv_heads,
+                    *causal,
+                    *sliding_window,
+                    *act_enc,
+                    program,
+                    pdl_enabled,
+                )
+            } else {
+                emit_attention_bwd(
+                    &mut src,
+                    &entry_symbol,
+                    *head_dim,
+                    *num_q_heads,
+                    *num_kv_heads,
+                    *causal,
+                    *sliding_window,
+                    *act_enc,
+                    *use_lse,
+                    program,
+                    pdl_enabled,
+                )
+            }
+        }
         KernelBody::AdamWStep {
             num_elems,
             lr,
@@ -410,6 +449,105 @@ pub fn emit_cuda(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Em
             *weight_decay,
             *param_enc,
             *state_enc,
+            program,
+            pdl_enabled,
+        ),
+        KernelBody::FusedElementwise {
+            num_inputs,
+            steps,
+            output_steps,
+            act_enc,
+        } => emit_fused_elementwise(
+            &mut src,
+            &entry_symbol,
+            *num_inputs,
+            steps,
+            output_steps,
+            *act_enc,
+            program,
+            pdl_enabled,
+        ),
+        KernelBody::EmbedLookup {
+            vocab_size,
+            hidden,
+            weight_enc,
+            out_enc,
+        } => emit_embed_lookup(
+            &mut src,
+            &entry_symbol,
+            *vocab_size,
+            *hidden,
+            *weight_enc,
+            *out_enc,
+            program,
+            pdl_enabled,
+        ),
+        KernelBody::EmbedBwd {
+            vocab_size,
+            hidden,
+            act_enc,
+        } => emit_embed_bwd(
+            &mut src,
+            &entry_symbol,
+            *vocab_size,
+            *hidden,
+            *act_enc,
+            program,
+            pdl_enabled,
+        ),
+        KernelBody::GradClipNorm {
+            num_elems,
+            max_norm,
+            act_enc,
+        } => emit_grad_clip_norm(
+            &mut src,
+            &entry_symbol,
+            *num_elems,
+            *max_norm,
+            *act_enc,
+            program,
+            pdl_enabled,
+        ),
+        KernelBody::LayerNorm {
+            hidden,
+            eps,
+            has_bias,
+            act_enc,
+        } => emit_layer_norm(
+            &mut src,
+            &entry_symbol,
+            *hidden,
+            *eps,
+            *has_bias,
+            *act_enc,
+            program,
+            pdl_enabled,
+        ),
+        KernelBody::LayerNormBwd {
+            hidden,
+            eps,
+            has_bias,
+            act_enc,
+        } => emit_layer_norm_bwd(
+            &mut src,
+            &entry_symbol,
+            *hidden,
+            *eps,
+            *has_bias,
+            *act_enc,
+            program,
+            pdl_enabled,
+        ),
+        KernelBody::Softmax {
+            cols,
+            act_enc,
+            backward,
+        } => emit_softmax(
+            &mut src,
+            &entry_symbol,
+            *cols,
+            *act_enc,
+            *backward,
             program,
             pdl_enabled,
         ),
@@ -10511,6 +10649,914 @@ fn emit_adamw_step(
          }}"
     );
     [(num_elems as u32).div_ceil(threads).max(1), 1, 1]
+}
+
+fn cuda_pointwise_expr(op: PointwiseOp, args: &[String]) -> String {
+    match op {
+        PointwiseOp::Neg => format!("(-{})", args[0]),
+        PointwiseOp::Abs => format!("fabsf({})", args[0]),
+        PointwiseOp::Exp => format!("expf({})", args[0]),
+        PointwiseOp::Log => format!("logf({})", args[0]),
+        PointwiseOp::Sqrt => format!("sqrtf({})", args[0]),
+        PointwiseOp::Rsqrt => format!("rsqrtf({})", args[0]),
+        PointwiseOp::Sin => format!("sinf({})", args[0]),
+        PointwiseOp::Cos => format!("cosf({})", args[0]),
+        PointwiseOp::Tanh => format!("tanhf({})", args[0]),
+        PointwiseOp::Sigmoid => format!("(1.0f / (1.0f + expf(-{})))", args[0]),
+        PointwiseOp::Relu => format!("fmaxf({}, 0.0f)", args[0]),
+        PointwiseOp::Silu => format!("({a} / (1.0f + expf(-{a})))", a = args[0]),
+        PointwiseOp::Gelu => format!(
+            "(0.5f * {a} * (1.0f + tanhf(0.7978845608f * ({a} + 0.044715f * {a} * {a} * {a}))))",
+            a = args[0]
+        ),
+        PointwiseOp::Square => format!("({a} * {a})", a = args[0]),
+        PointwiseOp::Recip => format!("(1.0f / {})", args[0]),
+        PointwiseOp::Scale(c) => format!("({} * {c:?}f)", args[0]),
+        PointwiseOp::AddScalar(c) => format!("({} + {c:?}f)", args[0]),
+        PointwiseOp::Clamp { min, max } => {
+            format!("fminf(fmaxf({}, {min:?}f), {max:?}f)", args[0])
+        }
+        PointwiseOp::LeakyRelu(alpha) => {
+            format!("({a} >= 0.0f ? {a} : ({a} * {alpha:?}f))", a = args[0])
+        }
+        PointwiseOp::Cast(_) => args[0].clone(),
+        PointwiseOp::Add => format!("({} + {})", args[0], args[1]),
+        PointwiseOp::Sub => format!("({} - {})", args[0], args[1]),
+        PointwiseOp::Mul => format!("({} * {})", args[0], args[1]),
+        PointwiseOp::Div => format!("({} / {})", args[0], args[1]),
+        PointwiseOp::Max => format!("fmaxf({}, {})", args[0], args[1]),
+        PointwiseOp::Min => format!("fminf({}, {})", args[0], args[1]),
+        PointwiseOp::Pow => format!("powf({}, {})", args[0], args[1]),
+        PointwiseOp::Where => format!("({} != 0.0f ? {} : {})", args[0], args[1], args[2]),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Passes unpacked KernelBody::FusedElementwise fields and emits 128-bit vectorized BF16/F32 + scalar tail CUDA paths."
+)]
+fn emit_fused_elementwise(
+    out: &mut String,
+    sym: &str,
+    num_inputs: usize,
+    steps: &[PointwiseStep],
+    output_steps: &[usize],
+    act_enc: QuantEncoding,
+    program: &KernelProgram,
+    pdl_enabled: bool,
+) -> [u32; 3] {
+    let threads = program.schedule.block_threads.max(32);
+    let ty = act_enc.cuda_storage_type();
+    let mut params = Vec::new();
+    for i in 0..num_inputs {
+        params.push(ptr_param(
+            ty,
+            &format!("in_{i}"),
+            ArgRole::ActivationIn,
+            true,
+            pdl_enabled,
+        ));
+    }
+    for o in 0..output_steps.len() {
+        params.push(ptr_param(
+            ty,
+            &format!("out_{o}"),
+            ArgRole::Output,
+            false,
+            pdl_enabled,
+        ));
+    }
+    params.push("int num_elems".to_owned());
+
+    let mut body = String::new();
+    for i in 0..num_inputs {
+        let load = cuda_to_f32(act_enc, &format!("in_{i}[idx]"));
+        let _ = writeln!(body, "        float v{i} = {load};");
+    }
+    for (si, step) in steps.iter().enumerate() {
+        let vid = num_inputs + si;
+        let arg_names: Vec<String> = step.args.iter().map(|&a| format!("v{a}")).collect();
+        let expr = cuda_pointwise_expr(step.op, &arg_names);
+        let _ = writeln!(body, "        float v{vid} = {expr};");
+    }
+    for (oi, &ostep) in output_steps.iter().enumerate() {
+        let vid = num_inputs + ostep;
+        let store = cuda_from_f32(act_enc, &format!("v{vid}"));
+        let _ = writeln!(body, "        out_{oi}[idx] = {store};");
+    }
+
+    let mut vec_loop = String::new();
+    if act_enc == QuantEncoding::Bf16 {
+        let mut v_body = String::new();
+        for i in 0..num_inputs {
+            let _ = writeln!(
+                v_body,
+                "        const uint4 raw_in_{i} = reinterpret_cast<const uint4*>(in_{i})[vidx];\n\
+                 float in_arr_{i}[8];\n\
+                 {{ const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&raw_in_{i});\n\
+                 #pragma unroll\n\
+                 for (int lane = 0; lane < 4; ++lane) {{ float2 f2 = __bfloat1622float2(p2[lane]); in_arr_{i}[lane*2] = f2.x; in_arr_{i}[lane*2+1] = f2.y; }} }}"
+            );
+        }
+        for o in 0..output_steps.len() {
+            let _ = writeln!(v_body, "        float out_arr_{o}[8];");
+        }
+        v_body.push_str("        #pragma unroll\n        for (int u = 0; u < 8; ++u) {\n");
+        for i in 0..num_inputs {
+            let _ = writeln!(v_body, "            float v{i} = in_arr_{i}[u];");
+        }
+        for (si, step) in steps.iter().enumerate() {
+            let vid = num_inputs + si;
+            let arg_names: Vec<String> = step.args.iter().map(|&a| format!("v{a}")).collect();
+            let expr = cuda_pointwise_expr(step.op, &arg_names);
+            let _ = writeln!(v_body, "            float v{vid} = {expr};");
+        }
+        for (oi, &ostep) in output_steps.iter().enumerate() {
+            let vid = num_inputs + ostep;
+            let _ = writeln!(v_body, "            out_arr_{oi}[u] = v{vid};");
+        }
+        v_body.push_str("        }\n");
+        for o in 0..output_steps.len() {
+            let _ = writeln!(
+                v_body,
+                "        uint4 raw_out_{o};\n\
+                 {{ __nv_bfloat162* p2 = reinterpret_cast<__nv_bfloat162*>(&raw_out_{o});\n\
+                 #pragma unroll\n\
+                 for (int lane = 0; lane < 4; ++lane) p2[lane] = __floats2bfloat162_rn(out_arr_{o}[lane*2], out_arr_{o}[lane*2+1]); }}\n\
+                 reinterpret_cast<uint4*>(out_{o})[vidx] = raw_out_{o};"
+            );
+        }
+        let _ = writeln!(
+            vec_loop,
+            "    const int vec_n = num_elems >> 3;\n\
+             for (int vidx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); vidx < vec_n; vidx += stride) {{\n\
+             {v_body}    }}\n\
+             for (int idx = (vec_n << 3) + static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); idx < num_elems; idx += stride) {{\n\
+             {body}    }}"
+        );
+    } else if act_enc == QuantEncoding::F32 {
+        let mut v_body = String::new();
+        for i in 0..num_inputs {
+            let _ = writeln!(
+                v_body,
+                "        const float4 raw_in_{i} = reinterpret_cast<const float4*>(in_{i})[vidx];\n\
+                 float in_arr_{i}[4] = {{raw_in_{i}.x, raw_in_{i}.y, raw_in_{i}.z, raw_in_{i}.w}};"
+            );
+        }
+        for o in 0..output_steps.len() {
+            let _ = writeln!(v_body, "        float out_arr_{o}[4];");
+        }
+        v_body.push_str("        #pragma unroll\n        for (int u = 0; u < 4; ++u) {\n");
+        for i in 0..num_inputs {
+            let _ = writeln!(v_body, "            float v{i} = in_arr_{i}[u];");
+        }
+        for (si, step) in steps.iter().enumerate() {
+            let vid = num_inputs + si;
+            let arg_names: Vec<String> = step.args.iter().map(|&a| format!("v{a}")).collect();
+            let expr = cuda_pointwise_expr(step.op, &arg_names);
+            let _ = writeln!(v_body, "            float v{vid} = {expr};");
+        }
+        for (oi, &ostep) in output_steps.iter().enumerate() {
+            let vid = num_inputs + ostep;
+            let _ = writeln!(v_body, "            out_arr_{oi}[u] = v{vid};");
+        }
+        v_body.push_str("        }\n");
+        for o in 0..output_steps.len() {
+            let _ = writeln!(
+                v_body,
+                "        reinterpret_cast<float4*>(out_{o})[vidx] = make_float4(out_arr_{o}[0], out_arr_{o}[1], out_arr_{o}[2], out_arr_{o}[3]);"
+            );
+        }
+        let _ = writeln!(
+            vec_loop,
+            "    const int vec_n = num_elems >> 2;\n\
+             for (int vidx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); vidx < vec_n; vidx += stride) {{\n\
+             {v_body}    }}\n\
+             for (int idx = (vec_n << 2) + static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); idx < num_elems; idx += stride) {{\n\
+             {body}    }}"
+        );
+    } else {
+        let _ = writeln!(
+            vec_loop,
+            "    for (int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); idx < num_elems; idx += stride) {{\n\
+             {body}    }}"
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" __global__ __launch_bounds__({threads}, 2)\n\
+         void {sym}(\n    {}\n) {{\n\
+             const int stride = static_cast<int>(gridDim.x * blockDim.x);\n\
+         {vec_loop}}}",
+        params.join(",\n    ")
+    );
+    [64, 1, 1]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Passes unpacked KernelBody::EmbedLookup fields for CUDA codegen."
+)]
+fn emit_embed_lookup(
+    out: &mut String,
+    sym: &str,
+    vocab_size: usize,
+    hidden: usize,
+    weight_enc: QuantEncoding,
+    out_enc: QuantEncoding,
+    program: &KernelProgram,
+    pdl_enabled: bool,
+) -> [u32; 3] {
+    let threads = program.schedule.block_threads.max(32);
+    let w_ty = weight_enc.cuda_storage_type();
+    let o_ty = out_enc.cuda_storage_type();
+    let tok_p = ptr_param(
+        "uint32_t",
+        "token_ids",
+        ArgRole::Metadata,
+        true,
+        pdl_enabled,
+    );
+    let w_p = ptr_param(w_ty, "weight", ArgRole::ReadOnlyWeight, true, pdl_enabled);
+    let o_p = ptr_param(o_ty, "out", ArgRole::Output, false, pdl_enabled);
+    let load = cuda_to_f32(weight_enc, "weight[static_cast<size_t>(tok) * hidden + d]");
+    let store = cuda_from_f32(out_enc, &load);
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" __global__ __launch_bounds__({threads}, 2)\n\
+         void {sym}(\n\
+             {tok_p}, {w_p}, {o_p}, int num_tokens, int hidden, int vocab_size\n\
+         ) {{\n\
+             (void)sizeof(int[{vocab_size}]); (void)sizeof(int[{hidden}]);\n\
+             const int row = static_cast<int>(blockIdx.x);\n\
+             if (row >= num_tokens) return;\n\
+             const uint32_t tok = token_ids[row];\n\
+             if (static_cast<int>(tok) >= vocab_size) return;\n\
+             for (int d = static_cast<int>(threadIdx.x); d < hidden; d += static_cast<int>(blockDim.x)) {{\n\
+                 out[static_cast<size_t>(row) * hidden + d] = {store};\n\
+             }}\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
+#[expect(
+    clippy::similar_names,
+    reason = "dy_p/dw_p follow standard gradient pointer naming"
+)]
+fn emit_embed_bwd(
+    out: &mut String,
+    sym: &str,
+    vocab_size: usize,
+    hidden: usize,
+    act_enc: QuantEncoding,
+    program: &KernelProgram,
+    pdl_enabled: bool,
+) -> [u32; 3] {
+    let threads = program.schedule.block_threads.max(32);
+    let ty = act_enc.cuda_storage_type();
+    let dy_p = ptr_param(ty, "d_out", ArgRole::ActivationIn, true, pdl_enabled);
+    let tok_p = ptr_param(
+        "uint32_t",
+        "token_ids",
+        ArgRole::Metadata,
+        true,
+        pdl_enabled,
+    );
+    let dw_p = ptr_param("float", "d_weight", ArgRole::Output, false, pdl_enabled);
+    let load = cuda_to_f32(act_enc, "d_out[static_cast<size_t>(row) * hidden + d]");
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" __global__ __launch_bounds__({threads}, 2)\n\
+         void {sym}(\n\
+             {dy_p}, {tok_p}, {dw_p}, int num_tokens, int hidden, int vocab_size\n\
+         ) {{\n\
+             (void)sizeof(int[{vocab_size}]); (void)sizeof(int[{hidden}]);\n\
+             const int row = static_cast<int>(blockIdx.x);\n\
+             if (row >= num_tokens) return;\n\
+             const uint32_t tok = token_ids[row];\n\
+             if (static_cast<int>(tok) >= vocab_size) return;\n\
+             for (int d = static_cast<int>(threadIdx.x); d < hidden; d += static_cast<int>(blockDim.x)) {{\n\
+                 siphon_dsl::red_global_add_f32(&d_weight[static_cast<size_t>(tok) * hidden + d], {load});\n\
+             }}\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
+fn emit_grad_clip_norm(
+    out: &mut String,
+    sym: &str,
+    num_elems: usize,
+    max_norm: f32,
+    act_enc: QuantEncoding,
+    program: &KernelProgram,
+    pdl_enabled: bool,
+) -> [u32; 3] {
+    let threads = program.schedule.block_threads.max(32);
+    let warps = (threads / 32).max(1);
+    let ty = act_enc.cuda_storage_type();
+    let g_in = ptr_param(ty, "grad", ArgRole::ActivationIn, true, pdl_enabled);
+    let g_out = ptr_param(ty, "out_grad", ArgRole::Output, false, pdl_enabled);
+    let load = cuda_to_f32(act_enc, "grad[i]");
+    let store = cuda_from_f32(act_enc, "val");
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" __global__ __launch_bounds__({threads}, 2)\n\
+         void {sym}_norm_sq({g_in}, float* norm_sq_acc, int num_elems) {{\n\
+             (void)sizeof(int[{num_elems}]);\n\
+             float acc = 0.0f;\n\
+             const int stride = static_cast<int>(gridDim.x * blockDim.x);\n\
+             for (int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); i < num_elems; i += stride) {{\n\
+                 float v = {load};\n\
+                 acc = fmaf(v, v, acc);\n\
+             }}\n\
+             for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);\n\
+             __shared__ float smem[{warps}];\n\
+             const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;\n\
+             if (lane == 0) smem[wid] = acc;\n\
+             __syncthreads();\n\
+             if (wid == 0) {{\n\
+                 float s = (lane < {warps}) ? smem[lane] : 0.0f;\n\
+                 for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);\n\
+                 if (lane == 0) siphon_dsl::red_global_add_f32(norm_sq_acc, s);\n\
+             }}\n\
+         }}\n\
+         \n\
+         extern \"C\" __global__ __launch_bounds__({threads}, 2)\n\
+         void {sym}({g_in}, {g_out}, const float* norm_sq_acc, int num_elems, float max_norm) {{\n\
+             (void){max_norm:?}f;\n\
+             const float norm = sqrtf(fmaxf(*norm_sq_acc, 0.0f));\n\
+             const float scale = (norm > max_norm && norm > 1e-6f) ? (max_norm / (norm + 1e-6f)) : 1.0f;\n\
+             const int stride = static_cast<int>(gridDim.x * blockDim.x);\n\
+             for (int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); i < num_elems; i += stride) {{\n\
+                 float val = {load} * scale;\n\
+                 out_grad[i] = {store};\n\
+             }}\n\
+         }}"
+    );
+    [(num_elems as u32).div_ceil(threads).clamp(1, 256), 1, 1]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Passes unpacked KernelBody::LayerNorm fields for CUDA codegen."
+)]
+fn emit_layer_norm(
+    out: &mut String,
+    sym: &str,
+    hidden: usize,
+    eps: f32,
+    has_bias: bool,
+    act_enc: QuantEncoding,
+    program: &KernelProgram,
+    pdl_enabled: bool,
+) -> [u32; 3] {
+    let threads = program.schedule.block_threads.max(32);
+    let warps = (threads / 32).max(1);
+    let ty = act_enc.cuda_storage_type();
+    let x_p = ptr_param(ty, "x", ArgRole::ActivationIn, true, pdl_enabled);
+    let w_p = ptr_param(ty, "weight", ArgRole::ReadOnlyWeight, true, pdl_enabled);
+    let b_p = if has_bias {
+        format!(
+            ", {}",
+            ptr_param(ty, "bias", ArgRole::ReadOnlyWeight, true, pdl_enabled)
+        )
+    } else {
+        String::new()
+    };
+    let o_p = ptr_param(ty, "out", ArgRole::Output, false, pdl_enabled);
+    let lx = cuda_to_f32(act_enc, "row_x[d]");
+    let lw = cuda_to_f32(act_enc, "weight[d]");
+    let lb = if has_bias {
+        format!(" + {}", cuda_to_f32(act_enc, "bias[d]"))
+    } else {
+        String::new()
+    };
+    let so = cuda_from_f32(act_enc, "val");
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" __global__ __launch_bounds__({threads}, 2)\n\
+         void {sym}({x_p}, {w_p}{b_p}, {o_p}, int num_rows, int hidden, float eps) {{\n\
+             (void)sizeof(int[{hidden}]); (void){eps:?}f;\n\
+             const int row = static_cast<int>(blockIdx.x);\n\
+             if (row >= num_rows) return;\n\
+             const {ty}* row_x = x + static_cast<size_t>(row) * hidden;\n\
+             {ty}* row_o = out + static_cast<size_t>(row) * hidden;\n\
+             float sum = 0.0f, sq = 0.0f;\n\
+             for (int d = static_cast<int>(threadIdx.x); d < hidden; d += static_cast<int>(blockDim.x)) {{\n\
+                 float v = {lx};\n\
+                 sum += v; sq = fmaf(v, v, sq);\n\
+             }}\n\
+             for (int off = 16; off > 0; off >>= 1) {{\n\
+                 sum += __shfl_xor_sync(0xffffffffu, sum, off);\n\
+                 sq  += __shfl_xor_sync(0xffffffffu, sq, off);\n\
+             }}\n\
+             __shared__ float sm_s[{warps}], sm_q[{warps}];\n\
+             const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;\n\
+             if (lane == 0) {{ sm_s[wid] = sum; sm_q[wid] = sq; }}\n\
+             __syncthreads();\n\
+             if (wid == 0) {{\n\
+                 float s = (lane < {warps}) ? sm_s[lane] : 0.0f;\n\
+                 float q = (lane < {warps}) ? sm_q[lane] : 0.0f;\n\
+                 for (int off = 16; off > 0; off >>= 1) {{\n\
+                     s += __shfl_xor_sync(0xffffffffu, s, off);\n\
+                     q += __shfl_xor_sync(0xffffffffu, q, off);\n\
+                 }}\n\
+                 if (lane == 0) {{ sm_s[0] = s; sm_q[0] = q; }}\n\
+             }}\n\
+             __syncthreads();\n\
+             const float inv_h = 1.0f / static_cast<float>(hidden);\n\
+             const float mean = sm_s[0] * inv_h;\n\
+             const float var = fmaxf(sm_q[0] * inv_h - mean * mean, 0.0f);\n\
+             const float inv = rsqrtf(var + eps);\n\
+             for (int d = static_cast<int>(threadIdx.x); d < hidden; d += static_cast<int>(blockDim.x)) {{\n\
+                 float val = ({lx} - mean) * inv * {lw}{lb};\n\
+                 row_o[d] = {so};\n\
+             }}\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::similar_names,
+    reason = "Passes unpacked KernelBody::LayerNormBwd fields and standard dy/dx/dw/db naming."
+)]
+fn emit_layer_norm_bwd(
+    out: &mut String,
+    sym: &str,
+    hidden: usize,
+    eps: f32,
+    has_bias: bool,
+    act_enc: QuantEncoding,
+    program: &KernelProgram,
+    pdl_enabled: bool,
+) -> [u32; 3] {
+    let threads = program.schedule.block_threads.max(32);
+    let warps = (threads / 32).max(1);
+    let ty = act_enc.cuda_storage_type();
+    let dy_p = ptr_param(ty, "d_y", ArgRole::ActivationIn, true, pdl_enabled);
+    let x_p = ptr_param(ty, "x", ArgRole::ActivationIn, true, pdl_enabled);
+    let w_p = ptr_param(ty, "weight", ArgRole::ReadOnlyWeight, true, pdl_enabled);
+    let dx_p = ptr_param(ty, "d_x", ArgRole::Output, false, pdl_enabled);
+    let dw_p = ptr_param("float", "d_w", ArgRole::Output, false, pdl_enabled);
+    let db_p = if has_bias {
+        format!(
+            ", {}",
+            ptr_param("float", "d_b", ArgRole::Output, false, pdl_enabled)
+        )
+    } else {
+        String::new()
+    };
+    let db_accum = if has_bias {
+        "siphon_dsl::red_global_add_f32(&d_b[d], dy_v);\n"
+    } else {
+        ""
+    };
+    let lx = cuda_to_f32(act_enc, "row_x[d]");
+    let ldy = cuda_to_f32(act_enc, "row_dy[d]");
+    let lw = cuda_to_f32(act_enc, "weight[d]");
+    let sdx = cuda_from_f32(act_enc, "dx_v");
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" __global__ __launch_bounds__({threads}, 2)\n\
+         void {sym}({dy_p}, {x_p}, {w_p}, {dx_p}, {dw_p}{db_p}, int num_rows, int hidden, float eps) {{\n\
+             (void)sizeof(int[{hidden}]); (void){eps:?}f;\n\
+             const int row = static_cast<int>(blockIdx.x);\n\
+             if (row >= num_rows) return;\n\
+             const {ty}* row_x = x + static_cast<size_t>(row) * hidden;\n\
+             const {ty}* row_dy = d_y + static_cast<size_t>(row) * hidden;\n\
+             {ty}* row_dx = d_x + static_cast<size_t>(row) * hidden;\n\
+             float sum = 0.0f, sq = 0.0f;\n\
+             for (int d = static_cast<int>(threadIdx.x); d < hidden; d += static_cast<int>(blockDim.x)) {{\n\
+                 float v = {lx}; sum += v; sq = fmaf(v, v, sq);\n\
+             }}\n\
+             for (int off = 16; off > 0; off >>= 1) {{\n\
+                 sum += __shfl_xor_sync(0xffffffffu, sum, off);\n\
+                 sq  += __shfl_xor_sync(0xffffffffu, sq, off);\n\
+             }}\n\
+             __shared__ float sm_a[{warps}], sm_b[{warps}];\n\
+             const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;\n\
+             if (lane == 0) {{ sm_a[wid] = sum; sm_b[wid] = sq; }}\n\
+             __syncthreads();\n\
+             if (wid == 0) {{\n\
+                 float s = (lane < {warps}) ? sm_a[lane] : 0.0f;\n\
+                 float q = (lane < {warps}) ? sm_b[lane] : 0.0f;\n\
+                 for (int off = 16; off > 0; off >>= 1) {{\n\
+                     s += __shfl_xor_sync(0xffffffffu, s, off);\n\
+                     q += __shfl_xor_sync(0xffffffffu, q, off);\n\
+                 }}\n\
+                 if (lane == 0) {{ sm_a[0] = s; sm_b[0] = q; }}\n\
+             }}\n\
+             __syncthreads();\n\
+             const float inv_h = 1.0f / static_cast<float>(hidden);\n\
+             const float mean = sm_a[0] * inv_h;\n\
+             const float inv = rsqrtf(fmaxf(sm_b[0] * inv_h - mean * mean, 0.0f) + eps);\n\
+             float s1 = 0.0f, s2 = 0.0f;\n\
+             for (int d = static_cast<int>(threadIdx.x); d < hidden; d += static_cast<int>(blockDim.x)) {{\n\
+                 float xh = ({lx} - mean) * inv;\n\
+                 float dy_v = {ldy};\n\
+                 float dyw = dy_v * {lw};\n\
+                 s1 += dyw; s2 = fmaf(dyw, xh, s2);\n\
+                 siphon_dsl::red_global_add_f32(&d_w[d], dy_v * xh);\n\
+                 {db_accum}\
+             }}\n\
+             for (int off = 16; off > 0; off >>= 1) {{\n\
+                 s1 += __shfl_xor_sync(0xffffffffu, s1, off);\n\
+                 s2 += __shfl_xor_sync(0xffffffffu, s2, off);\n\
+             }}\n\
+             if (lane == 0) {{ sm_a[wid] = s1; sm_b[wid] = s2; }}\n\
+             __syncthreads();\n\
+             if (wid == 0) {{\n\
+                 float a = (lane < {warps}) ? sm_a[lane] : 0.0f;\n\
+                 float b = (lane < {warps}) ? sm_b[lane] : 0.0f;\n\
+                 for (int off = 16; off > 0; off >>= 1) {{\n\
+                     a += __shfl_xor_sync(0xffffffffu, a, off);\n\
+                     b += __shfl_xor_sync(0xffffffffu, b, off);\n\
+                 }}\n\
+                 if (lane == 0) {{ sm_a[0] = a * inv_h; sm_b[0] = b * inv_h; }}\n\
+             }}\n\
+             __syncthreads();\n\
+             const float m1 = sm_a[0], m2 = sm_b[0];\n\
+             for (int d = static_cast<int>(threadIdx.x); d < hidden; d += static_cast<int>(blockDim.x)) {{\n\
+                 float xh = ({lx} - mean) * inv;\n\
+                 float dx_v = inv * ({ldy} * {lw} - m1 - xh * m2);\n\
+                 row_dx[d] = {sdx};\n\
+             }}\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
+#[expect(
+    clippy::similar_names,
+    reason = "dy_p/dx_p follow standard gradient pointer naming"
+)]
+fn emit_softmax(
+    out: &mut String,
+    sym: &str,
+    cols: usize,
+    act_enc: QuantEncoding,
+    backward: bool,
+    program: &KernelProgram,
+    pdl_enabled: bool,
+) -> [u32; 3] {
+    let threads = program.schedule.block_threads.max(32);
+    let warps = (threads / 32).max(1);
+    let ty = act_enc.cuda_storage_type();
+    if backward {
+        let dy_p = ptr_param(ty, "d_y", ArgRole::ActivationIn, true, pdl_enabled);
+        let y_p = ptr_param(ty, "y", ArgRole::ActivationIn, true, pdl_enabled);
+        let dx_p = ptr_param(ty, "d_x", ArgRole::Output, false, pdl_enabled);
+        let ldy = cuda_to_f32(act_enc, "row_dy[c]");
+        let ly = cuda_to_f32(act_enc, "row_y[c]");
+        let sdx = cuda_from_f32(act_enc, "dx_v");
+        let _ = writeln!(
+            out,
+            "\nextern \"C\" __global__ __launch_bounds__({threads}, 2)\n\
+             void {sym}({dy_p}, {y_p}, {dx_p}, int num_rows, int cols) {{\n\
+                 (void)sizeof(int[{cols}]);\n\
+                 const int row = static_cast<int>(blockIdx.x);\n\
+                 if (row >= num_rows) return;\n\
+                 const {ty}* row_dy = d_y + static_cast<size_t>(row) * cols;\n\
+                 const {ty}* row_y = y + static_cast<size_t>(row) * cols;\n\
+                 {ty}* row_dx = d_x + static_cast<size_t>(row) * cols;\n\
+                 float dot = 0.0f;\n\
+                 for (int c = static_cast<int>(threadIdx.x); c < cols; c += static_cast<int>(blockDim.x)) {{\n\
+                     dot = fmaf({ldy}, {ly}, dot);\n\
+                 }}\n\
+                 for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);\n\
+                 __shared__ float sm[{warps}];\n\
+                 const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;\n\
+                 if (lane == 0) sm[wid] = dot;\n\
+                 __syncthreads();\n\
+                 if (wid == 0) {{\n\
+                     float s = (lane < {warps}) ? sm[lane] : 0.0f;\n\
+                     for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);\n\
+                     if (lane == 0) sm[0] = s;\n\
+                 }}\n\
+                 __syncthreads();\n\
+                 const float row_dot = sm[0];\n\
+                 for (int c = static_cast<int>(threadIdx.x); c < cols; c += static_cast<int>(blockDim.x)) {{\n\
+                     float dx_v = {ly} * ({ldy} - row_dot);\n\
+                     row_dx[c] = {sdx};\n\
+                 }}\n\
+             }}"
+        );
+    } else {
+        let x_p = ptr_param(ty, "x", ArgRole::ActivationIn, true, pdl_enabled);
+        let o_p = ptr_param(ty, "out", ArgRole::Output, false, pdl_enabled);
+        let lx = cuda_to_f32(act_enc, "row_x[c]");
+        let so = cuda_from_f32(act_enc, "val");
+        let _ = writeln!(
+            out,
+            "\nextern \"C\" __global__ __launch_bounds__({threads}, 2)\n\
+             void {sym}({x_p}, {o_p}, int num_rows, int cols) {{\n\
+                 (void)sizeof(int[{cols}]);\n\
+                 const int row = static_cast<int>(blockIdx.x);\n\
+                 if (row >= num_rows) return;\n\
+                 const {ty}* row_x = x + static_cast<size_t>(row) * cols;\n\
+                 {ty}* row_o = out + static_cast<size_t>(row) * cols;\n\
+                 float mx = -3.402823466e+38f;\n\
+                 for (int c = static_cast<int>(threadIdx.x); c < cols; c += static_cast<int>(blockDim.x)) {{\n\
+                     mx = fmaxf(mx, {lx});\n\
+                 }}\n\
+                 for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));\n\
+                 __shared__ float sm[{warps}];\n\
+                 const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;\n\
+                 if (lane == 0) sm[wid] = mx;\n\
+                 __syncthreads();\n\
+                 if (wid == 0) {{\n\
+                     float m = (lane < {warps}) ? sm[lane] : -3.402823466e+38f;\n\
+                     for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));\n\
+                     if (lane == 0) sm[0] = m;\n\
+                 }}\n\
+                 __syncthreads();\n\
+                 const float row_max = sm[0];\n\
+                 float denom = 0.0f;\n\
+                 for (int c = static_cast<int>(threadIdx.x); c < cols; c += static_cast<int>(blockDim.x)) {{\n\
+                     denom += expf({lx} - row_max);\n\
+                 }}\n\
+                 for (int off = 16; off > 0; off >>= 1) denom += __shfl_xor_sync(0xffffffffu, denom, off);\n\
+                 if (lane == 0) sm[wid] = denom;\n\
+                 __syncthreads();\n\
+                 if (wid == 0) {{\n\
+                     float d = (lane < {warps}) ? sm[lane] : 0.0f;\n\
+                     for (int off = 16; off > 0; off >>= 1) d += __shfl_xor_sync(0xffffffffu, d, off);\n\
+                     if (lane == 0) sm[0] = 1.0f / fmaxf(d, 1e-30f);\n\
+                 }}\n\
+                 __syncthreads();\n\
+                 const float inv = sm[0];\n\
+                 for (int c = static_cast<int>(threadIdx.x); c < cols; c += static_cast<int>(blockDim.x)) {{\n\
+                     float val = expf({lx} - row_max) * inv;\n\
+                     row_o[c] = {so};\n\
+                 }}\n\
+             }}"
+        );
+    }
+    [1, 1, 1]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Varlen packed FlashAttention-2 forward kernel emitter."
+)]
+fn emit_attention_prefill_varlen(
+    out: &mut String,
+    sym: &str,
+    head_dim: usize,
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    sliding_window: Option<usize>,
+    causal: bool,
+    save_lse: bool,
+    program: &KernelProgram,
+    pdl_enabled: bool,
+) -> [u32; 3] {
+    let threads = program.schedule.block_threads.clamp(32, 256);
+    let warps = (threads / 32).max(1);
+    let group = (num_q_heads / num_kv_heads.max(1)).max(1);
+    let sw = sliding_window.unwrap_or(0);
+    let q_p = ptr_param(
+        "__nv_bfloat16",
+        "q",
+        ArgRole::ActivationIn,
+        true,
+        pdl_enabled,
+    );
+    let k_p = ptr_param(
+        "__nv_bfloat16",
+        "k",
+        ArgRole::ActivationIn,
+        true,
+        pdl_enabled,
+    );
+    let v_p = ptr_param(
+        "__nv_bfloat16",
+        "v",
+        ArgRole::ActivationIn,
+        true,
+        pdl_enabled,
+    );
+    let o_p = ptr_param("float", "out", ArgRole::Output, false, pdl_enabled);
+    let cu_p = ptr_param(
+        "uint32_t",
+        "cu_seqlens",
+        ArgRole::Metadata,
+        true,
+        pdl_enabled,
+    );
+    let lse_param = if save_lse {
+        format!(
+            ", {}",
+            ptr_param("float", "lse_out", ArgRole::Output, false, pdl_enabled)
+        )
+    } else {
+        String::new()
+    };
+    let lse_store = if save_lse {
+        "if (lane == 0) lse_out[static_cast<size_t>(q_tok) * num_q_heads + qh] = m_i + logf(fmaxf(l_i, 1e-30f));"
+    } else {
+        ""
+    };
+    let causal_flag = i32::from(causal);
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" __global__ __launch_bounds__({threads}, 2)\n\
+         void {sym}(\n\
+             {q_p}, {k_p}, {v_p}, {o_p}, {cu_p}{lse_param},\n\
+             int batch, int max_seqlen, int num_q_heads, int num_kv_heads, float scale\n\
+         ) {{\n\
+             (void)sizeof(int[{head_dim}]); (void)sizeof(int[{num_q_heads}]); (void)sizeof(int[{num_kv_heads}]);\n\
+             const int b = static_cast<int>(blockIdx.z);\n\
+             const int qh = static_cast<int>(blockIdx.y);\n\
+             if (b >= batch || qh >= num_q_heads) return;\n\
+             const int s0 = static_cast<int>(cu_seqlens[b]);\n\
+             const int s1 = static_cast<int>(cu_seqlens[b + 1]);\n\
+             const int slen = s1 - s0;\n\
+             const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;\n\
+             const int q_local = static_cast<int>(blockIdx.x) * {warps} + wid;\n\
+             if (q_local >= slen || q_local >= max_seqlen) return;\n\
+             const int q_tok = s0 + q_local;\n\
+             const int kvh = qh / {group};\n\
+             const __nv_bfloat16* q_row = q + (static_cast<size_t>(q_tok) * num_q_heads + qh) * {head_dim};\n\
+             float* o_row = out + (static_cast<size_t>(q_tok) * num_q_heads + qh) * {head_dim};\n\
+             float q_reg[4] = {{0,0,0,0}}, acc[4] = {{0,0,0,0}};\n\
+             const int elems_per_lane = ({head_dim} + 31) / 32;\n\
+             for (int e = 0; e < elems_per_lane; ++e) {{\n\
+                 int d = e * 32 + lane;\n\
+                 if (d < {head_dim}) q_reg[e] = __bfloat162float(q_row[d]) * scale;\n\
+             }}\n\
+             const int k_end = {causal_flag} ? (q_local + 1) : slen;\n\
+             const int k_start = ({sw} > 0 && q_local + 1 > {sw}) ? (q_local + 1 - {sw}) : 0;\n\
+             float m_i = -3.402823466e+38f, l_i = 0.0f;\n\
+             for (int kp = k_start; kp < k_end; ++kp) {{\n\
+                 const int k_tok = s0 + kp;\n\
+                 const __nv_bfloat16* k_row = k + (static_cast<size_t>(k_tok) * num_kv_heads + kvh) * {head_dim};\n\
+                 const __nv_bfloat16* v_row = v + (static_cast<size_t>(k_tok) * num_kv_heads + kvh) * {head_dim};\n\
+                 float dot = 0.0f;\n\
+                 for (int e = 0; e < elems_per_lane; ++e) {{\n\
+                     int d = e * 32 + lane;\n\
+                     if (d < {head_dim}) dot = fmaf(q_reg[e], __bfloat162float(k_row[d]), dot);\n\
+                 }}\n\
+                 for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);\n\
+                 float m_new = fmaxf(m_i, dot);\n\
+                 float alpha = expf(m_i - m_new);\n\
+                 float p = expf(dot - m_new);\n\
+                 l_i = l_i * alpha + p;\n\
+                 for (int e = 0; e < elems_per_lane; ++e) {{\n\
+                     int d = e * 32 + lane;\n\
+                     float vv = (d < {head_dim}) ? __bfloat162float(v_row[d]) : 0.0f;\n\
+                     acc[e] = acc[e] * alpha + p * vv;\n\
+                 }}\n\
+                 m_i = m_new;\n\
+             }}\n\
+             const float inv_l = 1.0f / fmaxf(l_i, 1e-30f);\n\
+             for (int e = 0; e < elems_per_lane; ++e) {{\n\
+                 int d = e * 32 + lane;\n\
+                 if (d < {head_dim}) o_row[d] = acc[e] * inv_l;\n\
+             }}\n\
+             {lse_store}\n\
+         }}"
+    );
+    [1, num_q_heads as u32, 1]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::similar_names,
+    reason = "Varlen packed FlashAttention-2 backward kernel emitter with do/dq/dk/dv pointers."
+)]
+fn emit_attention_bwd_varlen(
+    out: &mut String,
+    sym: &str,
+    head_dim: usize,
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    causal: bool,
+    sliding_window: Option<usize>,
+    act_enc: QuantEncoding,
+    program: &KernelProgram,
+    pdl_enabled: bool,
+) -> [u32; 3] {
+    let threads = program.schedule.block_threads.clamp(32, 256);
+    let warps = (threads / 32).max(1);
+    let group = (num_q_heads / num_kv_heads.max(1)).max(1);
+    let sw = sliding_window.unwrap_or(0);
+    let ty = act_enc.cuda_storage_type();
+    let do_p = ptr_param(ty, "d_out", ArgRole::ActivationIn, true, pdl_enabled);
+    let q_p = ptr_param(ty, "q", ArgRole::ActivationIn, true, pdl_enabled);
+    let k_p = ptr_param(ty, "k", ArgRole::ActivationIn, true, pdl_enabled);
+    let v_p = ptr_param(ty, "v", ArgRole::ActivationIn, true, pdl_enabled);
+    let o_p = ptr_param(ty, "o", ArgRole::ActivationIn, true, pdl_enabled);
+    let cu_p = ptr_param(
+        "uint32_t",
+        "cu_seqlens",
+        ArgRole::Metadata,
+        true,
+        pdl_enabled,
+    );
+    let dq_p = ptr_param("float", "d_q", ArgRole::Output, false, pdl_enabled);
+    let dk_p = ptr_param("float", "d_k", ArgRole::Output, false, pdl_enabled);
+    let dv_p = ptr_param("float", "d_v", ArgRole::Output, false, pdl_enabled);
+    let lq = cuda_to_f32(act_enc, "q_row[d]");
+    let ldo = cuda_to_f32(act_enc, "do_row[d]");
+    let lo = cuda_to_f32(act_enc, "o_row[d]");
+    let lk = cuda_to_f32(act_enc, "k_row[d]");
+    let lv = cuda_to_f32(act_enc, "v_row[d]");
+    let causal_flag = i32::from(causal);
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" __global__ __launch_bounds__({threads}, 2)\n\
+         void {sym}(\n\
+             {do_p}, {q_p}, {k_p}, {v_p}, {o_p}, {cu_p}, {dq_p}, {dk_p}, {dv_p},\n\
+             int batch, int max_seqlen, int num_q_heads, int num_kv_heads, float scale\n\
+         ) {{\n\
+             (void)sizeof(int[{head_dim}]); (void)sizeof(int[{num_q_heads}]); (void)sizeof(int[{num_kv_heads}]);\n\
+             const int b = static_cast<int>(blockIdx.z);\n\
+             const int qh = static_cast<int>(blockIdx.y);\n\
+             if (b >= batch || qh >= num_q_heads) return;\n\
+             const int s0 = static_cast<int>(cu_seqlens[b]);\n\
+             const int s1 = static_cast<int>(cu_seqlens[b + 1]);\n\
+             const int slen = s1 - s0;\n\
+             const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;\n\
+             const int q_local = static_cast<int>(blockIdx.x) * {warps} + wid;\n\
+             if (q_local >= slen || q_local >= max_seqlen) return;\n\
+             const int q_tok = s0 + q_local;\n\
+             const int kvh = qh / {group};\n\
+             const size_t q_base = (static_cast<size_t>(q_tok) * num_q_heads + qh) * {head_dim};\n\
+             const {ty}* q_row = q + q_base;\n\
+             const {ty}* do_row = d_out + q_base;\n\
+             const {ty}* o_row = o + q_base;\n\
+             float q_reg[4] = {{0,0,0,0}}, do_reg[4] = {{0,0,0,0}}, dq_reg[4] = {{0,0,0,0}};\n\
+             const int elems_per_lane = ({head_dim} + 31) / 32;\n\
+             float D_i = 0.0f;\n\
+             for (int e = 0; e < elems_per_lane; ++e) {{\n\
+                 int d = e * 32 + lane;\n\
+                 if (d < {head_dim}) {{\n\
+                     q_reg[e] = {lq};\n\
+                     do_reg[e] = {ldo};\n\
+                     D_i = fmaf(do_reg[e], {lo}, D_i);\n\
+                 }}\n\
+             }}\n\
+             for (int off = 16; off > 0; off >>= 1) D_i += __shfl_xor_sync(0xffffffffu, D_i, off);\n\
+             const int k_end = {causal_flag} ? (q_local + 1) : slen;\n\
+             const int k_start = ({sw} > 0 && q_local + 1 > {sw}) ? (q_local + 1 - {sw}) : 0;\n\
+             float m_i = -3.402823466e+38f, l_i = 0.0f;\n\
+             for (int kp = k_start; kp < k_end; ++kp) {{\n\
+                 const {ty}* k_row = k + (static_cast<size_t>(s0 + kp) * num_kv_heads + kvh) * {head_dim};\n\
+                 float dot = 0.0f;\n\
+                 for (int e = 0; e < elems_per_lane; ++e) {{\n\
+                     int d = e * 32 + lane;\n\
+                     if (d < {head_dim}) dot = fmaf(q_reg[e], {lk}, dot);\n\
+                 }}\n\
+                 for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);\n\
+                 dot *= scale;\n\
+                 float m_new = fmaxf(m_i, dot);\n\
+                 l_i = l_i * expf(m_i - m_new) + expf(dot - m_new);\n\
+                 m_i = m_new;\n\
+             }}\n\
+             const float inv_l = 1.0f / fmaxf(l_i, 1e-30f);\n\
+             for (int kp = k_start; kp < k_end; ++kp) {{\n\
+                 const size_t kv_base = (static_cast<size_t>(s0 + kp) * num_kv_heads + kvh) * {head_dim};\n\
+                 const {ty}* k_row = k + kv_base;\n\
+                 const {ty}* v_row = v + kv_base;\n\
+                 float dot = 0.0f, dp = 0.0f;\n\
+                 for (int e = 0; e < elems_per_lane; ++e) {{\n\
+                     int d = e * 32 + lane;\n\
+                     if (d < {head_dim}) {{\n\
+                         dot = fmaf(q_reg[e], {lk}, dot);\n\
+                         dp  = fmaf(do_reg[e], {lv}, dp);\n\
+                     }}\n\
+                 }}\n\
+                 for (int off = 16; off > 0; off >>= 1) {{\n\
+                     dot += __shfl_xor_sync(0xffffffffu, dot, off);\n\
+                     dp  += __shfl_xor_sync(0xffffffffu, dp, off);\n\
+                 }}\n\
+                 float p = expf(dot * scale - m_i) * inv_l;\n\
+                 float ds = p * (dp - D_i) * scale;\n\
+                 for (int e = 0; e < elems_per_lane; ++e) {{\n\
+                     int d = e * 32 + lane;\n\
+                     if (d < {head_dim}) {{\n\
+                         dq_reg[e] = fmaf(ds, {lk}, dq_reg[e]);\n\
+                         siphon_dsl::red_global_add_f32(&d_k[kv_base + d], ds * q_reg[e]);\n\
+                         siphon_dsl::red_global_add_f32(&d_v[kv_base + d], p * do_reg[e]);\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+             for (int e = 0; e < elems_per_lane; ++e) {{\n\
+                 int d = e * 32 + lane;\n\
+                 if (d < {head_dim}) d_q[q_base + d] = dq_reg[e];\n\
+             }}\n\
+         }}"
+    );
+    [1, num_q_heads as u32, 1]
 }
 
 fn emit_standalone_harness(out: &mut String, sym: &str) {

@@ -749,6 +749,7 @@ pub fn lower_checked_graph_to_ir(checked: &CheckedGraph) -> anyhow::Result<Model
                         .and_then(|d| d.eval(defaults).ok())
                         .map(|v| v as usize),
                     kv_dtype: encoding_to_dtype(kv_ty.dtype),
+                    varlen: attr_bool(stmt, "varlen", false),
                 }
             }
             "qsa" => {

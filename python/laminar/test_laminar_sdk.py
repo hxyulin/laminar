@@ -156,6 +156,54 @@ class TestLaminarPythonSdk(unittest.TestCase):
         )
         self.assertGreater(gc.checked_elems, 250)
 
+    def test_inprocess_runtime_safetensors_and_custom_op(self) -> None:
+        caps = laminar.capabilities()
+        self.assertIn("version", caps)
+        self.assertIn("metal_available", caps)
+
+        g = laminar.Graph("inprocess_general")
+        x = g.input("x", [laminar.Dim.BATCH_SEQ, laminar.Dim.const(4)], laminar.DType.F32)
+        target = g.input("target", [laminar.Dim.BATCH_SEQ, laminar.Dim.const(4)], laminar.DType.F32)
+        ln_w = g.trainable_param("ln.weight", [laminar.Dim.const(4)], laminar.DType.F32)
+        ln_b = g.trainable_param("ln.bias", [laminar.Dim.const(4)], laminar.DType.F32)
+        y = x.layer_norm(ln_w, ln_b, eps=1e-5).unary("silu").softmax(-1)
+        loss = y.mse_loss(target)
+        g.output(loss)
+
+        out = g.eval_inprocess(
+            batch=1,
+            seq_len=2,
+            inputs={x: [0.5, -0.25, 1.0, 0.1, -0.4, 0.8, 0.2, -0.9], target: [0.25] * 8},
+            weights={ln_w: [1.0] * 4, ln_b: [0.0] * 4},
+        )
+        self.assertIn(loss.id, out)
+        self.assertTrue(math.isfinite(out[loss.id][0]))
+
+        # Safetensors checkpoint round-trip (F32 + BF16 + metadata)
+        with tempfile.TemporaryDirectory(prefix="laminar_st_") as tmp:
+            ckpt = Path(tmp) / "step_10.safetensors"
+            laminar.save_safetensors(
+                ckpt,
+                {"w": [[1.0, -2.5], [0.5, 3.25]], "w_bf16": [1.0, -2.5, 0.5, 3.25]},
+                metadata={"step": "10", "optimizer": "adamw"},
+                dtypes={"w": "F32", "w_bf16": "BF16"},
+            )
+            tensors, meta = laminar.load_safetensors(ckpt)
+            self.assertEqual(meta["step"], "10")
+            self.assertEqual(tensors["w"]["shape"], [2, 2])
+            self.assertAlmostEqual(tensors["w"]["data"][1], -2.5, places=5)
+            self.assertAlmostEqual(tensors["w_bf16"]["data"][3], 3.25, places=2)
+
+        # @laminar.custom_op registration
+        @laminar.custom_op("py_custom_act", vjp_op="py_custom_act_bwd")
+        def _my_act(vals):
+            return vals
+
+        self.assertIn("py_custom_act", laminar.list_custom_ops())
+        reg = laminar.get_custom_op("py_custom_act")
+        self.assertIsNotNone(reg)
+        self.assertEqual(reg.vjp_op, "py_custom_act_bwd")
+
 
 if __name__ == "__main__":
     unittest.main()

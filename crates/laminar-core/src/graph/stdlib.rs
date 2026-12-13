@@ -553,6 +553,7 @@ fn gqa_attention_block_with_kv_len(
             causal: true,
             sliding_window: spec.sliding_window,
             kv_dtype: spec.kv_dtype,
+            varlen: false,
         },
         vec![q_rot, k_rot, v, kv_cache],
         vec![attn_ctx],

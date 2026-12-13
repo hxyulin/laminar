@@ -29,9 +29,10 @@ use serde::{Deserialize, Serialize};
 use crate::{
     ModelConfig, TargetSpec,
     graph::{
-        BufferKind, CheckpointSpan, CompileModelOptions, CompiledModelPlan, DType, Dim, ExecTarget,
-        GraphBackend as _, GraphInputs, GraphOutputs, MemoryTier, ModelGraph, OpKind,
-        ReferenceCpuBackend, Shape, TensorId, TrainConfig, TrainingGraphResult,
+        BufferKind, CheckpointSpan, CompileModelOptions, CompiledModelPlan, CustomAttr, DType, Dim,
+        DistributedConfig, DistributedGraphReport, ExecTarget, GraphBackend as _, GraphInputs,
+        GraphOutputs, MemoryTier, ModelGraph, OpKind, PointwiseOp, ReduceOp, ReferenceCpuBackend,
+        Shape, TensorId, TrainConfig, TrainingGraphResult, apply_distributed_pass,
         build_training_graph, compile_model_graph, plan_memory,
     },
 };
@@ -897,6 +898,7 @@ impl Tensor {
                 causal,
                 sliding_window,
                 kv_dtype,
+                varlen: false,
             },
             inputs,
             vec![("attn_out", self.dtype(), self.shape())],
@@ -962,6 +964,267 @@ impl Tensor {
             "cross_entropy",
         )[0]
         .clone()
+    }
+
+    /// Mean-squared error loss `mean((self - target)^2)` returning scalar `[1]`.
+    #[must_use]
+    pub fn mse_loss(&self, target: &Self) -> Self {
+        self.graph.emit_op(
+            OpKind::MseLoss,
+            vec![self.id, target.id],
+            vec![("mse_loss", DType::F32, Shape(vec![Dim::Const(1)]))],
+            "mse_loss",
+        )[0]
+        .clone()
+    }
+
+    /// Standard LayerNorm `(x - mean) * rsqrt(var + eps) * weight (+ bias)`.
+    #[must_use]
+    pub fn layer_norm(&self, weight: &Self, bias: Option<&Self>, eps: f32) -> Self {
+        let mut ins = vec![self.id, weight.id];
+        if let Some(b) = bias {
+            ins.push(b.id);
+        }
+        self.graph.emit_op(
+            OpKind::LayerNorm {
+                eps,
+                has_bias: bias.is_some(),
+            },
+            ins,
+            vec![("ln", self.dtype(), self.shape())],
+            "layer_norm",
+        )[0]
+        .clone()
+    }
+
+    /// Numerically stable softmax along `axis` (default `-1`).
+    #[must_use]
+    pub fn softmax(&self, axis: i32) -> Self {
+        self.graph.emit_op(
+            OpKind::Softmax { axis },
+            vec![self.id],
+            vec![("softmax", self.dtype(), self.shape())],
+            "softmax",
+        )[0]
+        .clone()
+    }
+
+    /// Deterministic Philox-seeded dropout for activation-checkpoint-safe training.
+    #[must_use]
+    pub fn dropout(&self, p: f32, seed: u64) -> Self {
+        self.graph.emit_op(
+            OpKind::Dropout { p, seed },
+            vec![self.id],
+            vec![("dropout", self.dtype(), self.shape())],
+            "dropout",
+        )[0]
+        .clone()
+    }
+
+    /// Generic unary elementwise operation.
+    #[must_use]
+    pub fn unary(&self, op: PointwiseOp) -> Self {
+        self.graph.emit_op(
+            OpKind::Unary { op },
+            vec![self.id],
+            vec![(op.label(), self.dtype(), self.shape())],
+            op.label(),
+        )[0]
+        .clone()
+    }
+
+    /// Generic binary elementwise operation.
+    #[must_use]
+    pub fn binary(&self, rhs: &Self, op: PointwiseOp) -> Self {
+        self.graph.emit_op(
+            OpKind::Binary { op },
+            vec![self.id, rhs.id],
+            vec![(op.label(), self.dtype(), self.shape())],
+            op.label(),
+        )[0]
+        .clone()
+    }
+
+    /// Ternary select `self != 0 ? a : b`.
+    #[must_use]
+    pub fn where_select(&self, a: &Self, b: &Self) -> Self {
+        self.graph.emit_op(
+            OpKind::Where,
+            vec![self.id, a.id, b.id],
+            vec![("where", a.dtype(), a.shape())],
+            "where",
+        )[0]
+        .clone()
+    }
+
+    /// General axis reduction (`Sum`, `Mean`, `Max`, `Min`).
+    #[must_use]
+    pub fn reduce(&self, op: ReduceOp, axis: i32, keep_dim: bool) -> Self {
+        let mut dims = self.shape().0;
+        let rank = dims.len();
+        let ax = if axis < 0 {
+            rank.saturating_sub(usize::try_from(-axis).unwrap_or(1))
+        } else {
+            usize::try_from(axis)
+                .unwrap_or(0)
+                .min(rank.saturating_sub(1))
+        };
+        if keep_dim {
+            if let Some(d) = dims.get_mut(ax) {
+                *d = Dim::Const(1);
+            }
+        } else if ax < dims.len() {
+            dims.remove(ax);
+            if dims.is_empty() {
+                dims.push(Dim::Const(1));
+            }
+        }
+        self.graph.emit_op(
+            OpKind::AxisReduce { op, axis, keep_dim },
+            vec![self.id],
+            vec![(op.label(), self.dtype(), Shape(dims))],
+            op.label(),
+        )[0]
+        .clone()
+    }
+
+    /// Batched matrix multiplication `op(self) @ op(rhs)`.
+    #[must_use]
+    pub fn bmm(&self, rhs: &Self, trans_a: bool, trans_b: bool) -> Self {
+        let a_dims = self.shape().0;
+        let b_dims = rhs.shape().0;
+        let mut out_dims = a_dims[..a_dims.len().saturating_sub(2)].to_vec();
+        let m = if trans_a {
+            a_dims[a_dims.len() - 1].clone()
+        } else {
+            a_dims[a_dims.len() - 2].clone()
+        };
+        let n = if trans_b {
+            b_dims[b_dims.len() - 2].clone()
+        } else {
+            b_dims[b_dims.len() - 1].clone()
+        };
+        out_dims.push(m);
+        out_dims.push(n);
+        self.graph.emit_op(
+            OpKind::Bmm { trans_a, trans_b },
+            vec![self.id, rhs.id],
+            vec![("bmm", self.dtype(), Shape(out_dims))],
+            "bmm",
+        )[0]
+        .clone()
+    }
+
+    /// Logical reshape preserving element count.
+    #[must_use]
+    pub fn reshape(&self, target_shape: impl Into<Vec<Dim>>) -> Self {
+        let shape = Shape(target_shape.into());
+        self.graph.emit_op(
+            OpKind::Reshape {
+                target_shape: shape.clone(),
+            },
+            vec![self.id],
+            vec![("reshape", self.dtype(), shape)],
+            "reshape",
+        )[0]
+        .clone()
+    }
+
+    /// Swaps `axis0` and `axis1`.
+    #[must_use]
+    pub fn transpose(&self, axis0: usize, axis1: usize) -> Self {
+        let mut shape_dims = self.shape().0;
+        if axis0 < shape_dims.len() && axis1 < shape_dims.len() {
+            shape_dims.swap(axis0, axis1);
+        }
+        self.graph.emit_op(
+            OpKind::Transpose {
+                dim0: axis0,
+                dim1: axis1,
+            },
+            vec![self.id],
+            vec![("transpose", self.dtype(), Shape(shape_dims))],
+            "transpose",
+        )[0]
+        .clone()
+    }
+
+    /// Packed variable-length FlashAttention-2 indexed by `cu_seqlens` (`U32 [B + 1]`).
+    #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors canonical varlen FlashAttention signature"
+    )]
+    pub fn sdpa_varlen(
+        &self,
+        k: &Self,
+        v: &Self,
+        cu_seqlens: &Self,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        causal: bool,
+        sliding_window: Option<usize>,
+    ) -> Self {
+        self.graph.emit_op(
+            OpKind::Sdpa {
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                causal,
+                sliding_window,
+                kv_dtype: k.dtype(),
+                varlen: true,
+            },
+            vec![self.id, k.id, v.id, k.id, cu_seqlens.id],
+            vec![("attn_varlen", self.dtype(), self.shape())],
+            "sdpa_varlen",
+        )[0]
+        .clone()
+    }
+
+    /// User-registered custom op with typed attributes and optional reverse-mode `vjp_op`.
+    #[must_use]
+    pub fn custom_op(
+        graph: &Graph,
+        name: impl Into<String>,
+        inputs: &[&Self],
+        outputs: Vec<(&str, DType, Shape)>,
+        attrs: BTreeMap<String, CustomAttr>,
+        vjp_op: Option<String>,
+    ) -> Vec<Self> {
+        let op_name = name.into();
+        let in_ids: Vec<TensorId> = inputs.iter().map(|t| t.id).collect();
+        graph.emit_op(
+            OpKind::Custom {
+                name: op_name.clone(),
+                attrs,
+                vjp_op,
+            },
+            in_ids,
+            outputs,
+            &op_name,
+        )
+    }
+
+    /// Collective `AllReduce` across `world_size` ranks.
+    #[must_use]
+    pub fn all_reduce(&self, world_size: usize) -> Self {
+        self.graph.emit_op(
+            OpKind::AllReduce { world_size },
+            vec![self.id],
+            vec![("allreduce", self.dtype(), self.shape())],
+            "all_reduce",
+        )[0]
+        .clone()
+    }
+
+    /// Applies an SPMD distributed sharding pass to this graph's immutable snapshot.
+    pub fn apply_distributed(
+        graph: &Graph,
+        cfg: &DistributedConfig,
+    ) -> anyhow::Result<DistributedGraphReport> {
+        apply_distributed_pass(&graph.build()?, cfg)
     }
 
     /// Mixture-of-Experts top-k router returning `(expert_indices, expert_weights)`.

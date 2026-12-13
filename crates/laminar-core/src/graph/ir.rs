@@ -247,6 +247,9 @@ impl StreamId {
     /// Secondary concurrent device compute stream (`s3`) for independent DAG branches
     /// (e.g. `shared_expert` overlapped with `routed_moe` via Metal concurrent encoder / CUDA dual-stream).
     pub const CONCURRENT: Self = Self(3);
+    /// Asynchronous collective communication stream (`s4`) for overlapped NCCL / ring collectives
+    /// (DDP `AllReduce`, FSDP `AllGather` / `ReduceScatter`, EP `AllToAll`).
+    pub const COMM: Self = Self(4);
 }
 
 impl fmt::Display for StreamId {
@@ -255,14 +258,18 @@ impl fmt::Display for StreamId {
     }
 }
 
-/// Reduction operator for [`OpKind::WarpReduce`].
+/// Reduction operator for [`OpKind::WarpReduce`] and [`OpKind::AxisReduce`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReduceOp {
     /// Sum across lanes/elements.
     Sum,
+    /// Arithmetic mean across lanes/elements.
+    Mean,
     /// Maximum value across lanes/elements.
     Max,
+    /// Minimum value across lanes/elements.
+    Min,
     /// Index of the maximum value across lanes/elements.
     ArgMax,
 }
@@ -273,10 +280,149 @@ impl ReduceOp {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Sum => "sum",
+            Self::Mean => "mean",
             Self::Max => "max",
+            Self::Min => "min",
             Self::ArgMax => "argmax",
         }
     }
+}
+
+/// Scalar/elementwise micro-op used inside [`OpKind::Unary`], [`OpKind::Binary`], and
+/// backend-fused [`OpKind::FusedPointwise`] DAGs.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", content = "arg", rename_all = "snake_case")]
+pub enum PointwiseOp {
+    /// Unary negation `-x`.
+    Neg,
+    /// Unary absolute value `|x|`.
+    Abs,
+    /// Natural exponential `exp(x)`.
+    Exp,
+    /// Natural logarithm `ln(x)`.
+    Log,
+    /// Square root `sqrt(x)`.
+    Sqrt,
+    /// Reciprocal square root `1 / sqrt(x)`.
+    Rsqrt,
+    /// Sine `sin(x)`.
+    Sin,
+    /// Cosine `cos(x)`.
+    Cos,
+    /// Hyperbolic tangent `tanh(x)`.
+    Tanh,
+    /// Logistic sigmoid `1 / (1 + exp(-x))`.
+    Sigmoid,
+    /// Rectified linear unit `max(0, x)`.
+    Relu,
+    /// SiLU / Swish activation `x * sigmoid(x)`.
+    Silu,
+    /// Approximate GELU activation.
+    Gelu,
+    /// Square `x * x`.
+    Square,
+    /// Reciprocal `1 / x`.
+    Recip,
+    /// Multiply by constant `x * c`.
+    Scale(f32),
+    /// Add constant `x + c`.
+    AddScalar(f32),
+    /// Clamp to `[min, max]`.
+    Clamp { min: f32, max: f32 },
+    /// Leaky ReLU `x >= 0 ? x : alpha * x`.
+    LeakyRelu(f32),
+    /// Elementwise cast to `dtype` (compute remains in FP32 inside fused DAGs).
+    Cast(DType),
+    /// Binary addition `a + b`.
+    Add,
+    /// Binary subtraction `a - b`.
+    Sub,
+    /// Binary multiplication `a * b`.
+    Mul,
+    /// Binary division `a / b`.
+    Div,
+    /// Binary maximum `max(a, b)`.
+    Max,
+    /// Binary minimum `min(a, b)`.
+    Min,
+    /// Binary power `pow(a, b)`.
+    Pow,
+    /// Ternary select `cond != 0 ? a : b`.
+    Where,
+}
+
+impl PointwiseOp {
+    /// Expected number of operands for this micro-op.
+    #[must_use]
+    pub const fn arity(self) -> usize {
+        match self {
+            Self::Add | Self::Sub | Self::Mul | Self::Div | Self::Max | Self::Min | Self::Pow => 2,
+            Self::Where => 3,
+            _ => 1,
+        }
+    }
+
+    /// Short canonical identifier.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Neg => "neg",
+            Self::Abs => "abs",
+            Self::Exp => "exp",
+            Self::Log => "log",
+            Self::Sqrt => "sqrt",
+            Self::Rsqrt => "rsqrt",
+            Self::Sin => "sin",
+            Self::Cos => "cos",
+            Self::Tanh => "tanh",
+            Self::Sigmoid => "sigmoid",
+            Self::Relu => "relu",
+            Self::Silu => "silu",
+            Self::Gelu => "gelu",
+            Self::Square => "square",
+            Self::Recip => "recip",
+            Self::Scale(_) => "scale",
+            Self::AddScalar(_) => "add_scalar",
+            Self::Clamp { .. } => "clamp",
+            Self::LeakyRelu(_) => "leaky_relu",
+            Self::Cast(_) => "cast",
+            Self::Add => "add",
+            Self::Sub => "sub",
+            Self::Mul => "mul",
+            Self::Div => "div",
+            Self::Max => "max",
+            Self::Min => "min",
+            Self::Pow => "pow",
+            Self::Where => "where",
+        }
+    }
+}
+
+/// One SSA micro-operation inside a fused [`OpKind::FusedPointwise`] kernel.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PointwiseStep {
+    /// Elementwise operator to execute.
+    pub op: PointwiseOp,
+    /// Operand value indices into `[input_0, ..., input_{K-1}, step_0, ..., step_{i-1}]`.
+    pub args: Vec<usize>,
+}
+
+/// Typed static attribute value attached to [`OpKind::Custom`] nodes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum CustomAttr {
+    /// Signed 64-bit integer attribute.
+    Int(i64),
+    /// 64-bit floating-point attribute.
+    Float(f64),
+    /// Boolean flag attribute.
+    Bool(bool),
+    /// String attribute.
+    Str(String),
+    /// Integer list attribute.
+    IntList(Vec<i64>),
+    /// Float list attribute.
+    FloatList(Vec<f64>),
 }
 
 impl fmt::Display for ReduceOp {
@@ -517,7 +663,8 @@ pub enum OpKind {
         partial_rotary_dim: Option<usize>,
         mrope: bool,
     },
-    /// Scaled dot-product attention (MHA/GQA, full or sliding-window): `inputs = [q, k, v, kv_cache]`, `outputs = [attn_out]`.
+    /// Scaled dot-product attention (MHA/GQA, full or sliding-window, padded or packed varlen):
+    /// `inputs = [q, k, v, kv_cache(, cu_seqlens)]`, `outputs = [attn_out]`.
     Sdpa {
         num_q_heads: usize,
         num_kv_heads: usize,
@@ -525,6 +672,9 @@ pub enum OpKind {
         causal: bool,
         sliding_window: Option<usize>,
         kv_dtype: DType,
+        /// Packed variable-length sequences indexed by `cu_seqlens` (`U32 [B + 1]`).
+        #[serde(default)]
+        varlen: bool,
     },
     /// Qwen Sparse Attention (compressed indexer + top-k sparse attention): `inputs = [q, k, v, kv_cache]`, `outputs = [attn_out]`.
     Qsa {
@@ -703,13 +853,16 @@ pub enum OpKind {
         mrope: bool,
     },
     /// FlashAttention-style recompute backward pass of `Sdpa`:
-    /// `inputs = [d_out, q, k, v, out]`, `outputs = [d_q, d_k, d_v]`.
+    /// `inputs = [d_out, q, k, v, out(, cu_seqlens)]`, `outputs = [d_q, d_k, d_v]`.
     SdpaBwd {
         num_q_heads: usize,
         num_kv_heads: usize,
         head_dim: usize,
         causal: bool,
         sliding_window: Option<usize>,
+        /// Packed variable-length sequences indexed by `cu_seqlens` (`U32 [B + 1]`).
+        #[serde(default)]
+        varlen: bool,
     },
     /// Backward pass of `Embed` (scatter-add into vocabulary gradient table):
     /// `inputs = [d_hidden, token_ids]`, `outputs = [d_embed]`.
@@ -742,6 +895,105 @@ pub enum OpKind {
         lr: f32,
         momentum: f32,
         weight_decay: f32,
+    },
+    /// Row-sum bias gradient reduction for `Linear` with `has_bias = true`:
+    /// `inputs = [d_y]`, `outputs = [d_bias]`.
+    BiasBwd { features: usize },
+
+    // -- General Tensor Algebra, Norms, Losses, Layout & Fusable Pointwise IR --
+    /// Constant scalar fill producing a tensor filled with `value`: `inputs = []`, `outputs = [out]`.
+    Fill { value: f32 },
+    /// Generic unary elementwise op: `inputs = [x]`, `outputs = [out]`.
+    Unary { op: PointwiseOp },
+    /// Generic binary elementwise op (supports last-dim broadcasting): `inputs = [lhs, rhs]`, `outputs = [out]`.
+    Binary { op: PointwiseOp },
+    /// Elementwise ternary select `cond != 0 ? a : b`: `inputs = [cond, a, b]`, `outputs = [out]`.
+    Where,
+    /// Backend-fused arbitrary elementwise micro-DAG ("Inductor-lite"):
+    /// `inputs = [in_0, ..., in_{num_inputs-1}]`, `outputs = [out_0, ...]`.
+    FusedPointwise {
+        num_inputs: usize,
+        steps: Vec<PointwiseStep>,
+        output_steps: Vec<usize>,
+    },
+    /// General axis reduction (`Sum`, `Mean`, `Max`, `Min`):
+    /// `inputs = [x]`, `outputs = [reduced]`.
+    AxisReduce {
+        op: ReduceOp,
+        axis: i32,
+        keep_dim: bool,
+    },
+    /// Backward pass of [`OpKind::AxisReduce`]:
+    /// `inputs = [d_out, x(, out)]`, `outputs = [d_x]`.
+    AxisReduceBwd {
+        op: ReduceOp,
+        axis: i32,
+        reduce_len: usize,
+    },
+    /// Standard LayerNorm `(x - mean) / sqrt(var + eps) * weight (+ bias)`:
+    /// `inputs = [x, weight(, bias)]`, `outputs = [out]`.
+    LayerNorm { eps: f32, has_bias: bool },
+    /// Backward pass of [`OpKind::LayerNorm`]:
+    /// `inputs = [d_y, x, weight]`, `outputs = [d_x(, d_w)(, d_b)]`.
+    LayerNormBwd { eps: f32, has_bias: bool },
+    /// Numerically stable softmax along `axis` (default `-1`):
+    /// `inputs = [x]`, `outputs = [probs]`.
+    Softmax { axis: i32 },
+    /// Backward pass of [`OpKind::Softmax`]:
+    /// `inputs = [d_y, probs]`, `outputs = [d_x]`.
+    SoftmaxBwd { axis: i32 },
+    /// Deterministic Philox-seeded dropout `mask(seed, idx) ? x / (1 - p) : 0`:
+    /// `inputs = [x]`, `outputs = [out]`.
+    Dropout { p: f32, seed: u64 },
+    /// Backward pass of [`OpKind::Dropout`] (re-generates identical Philox mask):
+    /// `inputs = [d_y]`, `outputs = [d_x]`.
+    DropoutBwd { p: f32, seed: u64 },
+    /// Mean-squared error loss `mean((pred - target)^2)`:
+    /// `inputs = [pred, target]`, `outputs = [loss]` (scalar `[1]`).
+    MseLoss,
+    /// Backward pass of [`OpKind::MseLoss`]:
+    /// `inputs = [pred, target, d_loss]`, `outputs = [d_pred]`.
+    MseLossBwd,
+    /// Batched matrix multiplication `op(A) @ op(B)` over leading batch dimensions:
+    /// `inputs = [a, b]`, `outputs = [c]`.
+    Bmm { trans_a: bool, trans_b: bool },
+    /// Zero-copy/logical reshape preserving element count: `inputs = [x]`, `outputs = [out]`.
+    Reshape { target_shape: Shape },
+    /// Axis transpose swapping `dim0` and `dim1`: `inputs = [x]`, `outputs = [out]`.
+    Transpose { dim0: usize, dim1: usize },
+    /// Contiguous slice along `axis` for `[start .. start + len)`: `inputs = [x]`, `outputs = [out]`.
+    Slice {
+        axis: usize,
+        start: usize,
+        len: usize,
+    },
+    /// Concatenation of multiple tensors along `axis`: `inputs = [x0, x1, ...]`, `outputs = [out]`.
+    Concat { axis: usize },
+
+    // -- Distributed Collectives (SPMD: DDP / FSDP / ZeRO / TP / EP) --
+    /// Collective all-gather across `world_size` ranks concatenating along `axis`:
+    /// `inputs = [local_shard]`, `outputs = [gathered]`.
+    AllGather { world_size: usize, axis: usize },
+    /// Collective reduce-scatter across `world_size` ranks summing and sharding along `axis`:
+    /// `inputs = [full_tensor]`, `outputs = [local_shard]`.
+    ReduceScatter { world_size: usize, axis: usize },
+    /// Collective all-to-all exchange across `world_size` ranks (Expert / Context Parallelism):
+    /// `inputs = [x]`, `outputs = [out]`.
+    AllToAll {
+        world_size: usize,
+        split_axis: usize,
+        concat_axis: usize,
+    },
+
+    // -- Open Extensibility --
+    /// User-registered custom operator with typed static attributes and optional reverse-mode
+    /// VJP operator name (backed by `CustomKernelOp` / `.lam` inline lowering).
+    Custom {
+        name: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        attrs: BTreeMap<String, CustomAttr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vjp_op: Option<String>,
     },
 }
 
@@ -798,6 +1050,31 @@ impl OpKind {
             Self::GradClipNorm { .. } => "GradClipNorm",
             Self::AdamWStep { .. } => "AdamWStep",
             Self::SgdStep { .. } => "SgdStep",
+            Self::BiasBwd { .. } => "BiasBwd",
+            Self::Fill { .. } => "Fill",
+            Self::Unary { .. } => "Unary",
+            Self::Binary { .. } => "Binary",
+            Self::Where => "Where",
+            Self::FusedPointwise { .. } => "FusedPointwise",
+            Self::AxisReduce { .. } => "AxisReduce",
+            Self::AxisReduceBwd { .. } => "AxisReduceBwd",
+            Self::LayerNorm { .. } => "LayerNorm",
+            Self::LayerNormBwd { .. } => "LayerNormBwd",
+            Self::Softmax { .. } => "Softmax",
+            Self::SoftmaxBwd { .. } => "SoftmaxBwd",
+            Self::Dropout { .. } => "Dropout",
+            Self::DropoutBwd { .. } => "DropoutBwd",
+            Self::MseLoss => "MseLoss",
+            Self::MseLossBwd => "MseLossBwd",
+            Self::Bmm { .. } => "Bmm",
+            Self::Reshape { .. } => "Reshape",
+            Self::Transpose { .. } => "Transpose",
+            Self::Slice { .. } => "Slice",
+            Self::Concat { .. } => "Concat",
+            Self::AllGather { .. } => "AllGather",
+            Self::ReduceScatter { .. } => "ReduceScatter",
+            Self::AllToAll { .. } => "AllToAll",
+            Self::Custom { .. } => "Custom",
         }
     }
 
@@ -813,6 +1090,7 @@ impl OpKind {
                 | Self::FusedHorizontalLinear { .. }
                 | Self::FusedConv1dGdn { .. }
                 | Self::FusedRouterTopK { .. }
+                | Self::FusedPointwise { .. }
         )
     }
 

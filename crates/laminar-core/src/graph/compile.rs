@@ -43,7 +43,7 @@ use super::{
     },
     ir::{
         BufferKind, DEFAULT_BUFFER_ALIGN, DType, ExecTarget, MemoryTier, ModelGraph, Node, NodeId,
-        OpKind, StreamId, TensorId,
+        OpKind, PointwiseOp, PointwiseStep, StreamId, TensorId,
     },
     planner::{MemoryPlan, plan_memory},
     solver::{MODEL_PRESET_NAMES, model_config_preset},
@@ -1743,10 +1743,15 @@ fn lower_node_to_kernel(
             causal,
             sliding_window,
             kv_dtype,
+            varlen,
         } => {
             let kv_enc = block_quant_for_target(*kv_dtype, target.arch).to_quant_encoding();
             if opts.seq_len > 1 {
                 let name = format!("attn_prefill_{num_q_heads}q_{num_kv_heads}kv_d{head_dim}");
+                let has_bwd = graph
+                    .nodes
+                    .iter()
+                    .any(|n| matches!(n.op, OpKind::SdpaBwd { .. }));
                 let body = KernelBody::AttentionPrefill {
                     head_dim: *head_dim,
                     num_q_heads: *num_q_heads,
@@ -1754,7 +1759,8 @@ fn lower_node_to_kernel(
                     sliding_window: *sliding_window,
                     logit_softcap: None,
                     causal: *causal,
-                    save_lse: false,
+                    save_lse: has_bwd && !*varlen && target.arch.is_cuda(),
+                    varlen: *varlen,
                 };
                 Some((
                     name.clone(),
@@ -2165,6 +2171,7 @@ fn lower_node_to_kernel(
             head_dim,
             causal,
             sliding_window,
+            varlen,
         } => {
             let name = format!("attn_bwd_{num_q_heads}q_{num_kv_heads}kv_d{head_dim}");
             let body = KernelBody::AttentionBwd {
@@ -2174,7 +2181,8 @@ fn lower_node_to_kernel(
                 causal: *causal,
                 sliding_window: *sliding_window,
                 act_enc,
-                use_lse: false,
+                use_lse: !*varlen && target.arch.is_cuda() && (*head_dim == 64 || *head_dim == 128),
+                varlen: *varlen,
             };
             Some((
                 name.clone(),
@@ -2235,7 +2243,309 @@ fn lower_node_to_kernel(
                 Vec::new(),
             ))
         }
-        // Lightweight elementwise / lookup / sampling / host-control primitives stay builtin.
+        OpKind::Embed {
+            vocab_size,
+            hidden_size,
+        } => {
+            let weight_enc = node.inputs.get(1).map_or(QuantEncoding::Bf16, |&id| {
+                block_quant_for_target(graph.tensor(id).dtype, target.arch).to_quant_encoding()
+            });
+            let out_enc = node.outputs.first().map_or(weight_enc, |&id| {
+                block_quant_for_target(graph.tensor(id).dtype, target.arch).to_quant_encoding()
+            });
+            let name = format!(
+                "embed_v{vocab_size}_h{hidden_size}_{}",
+                weight_enc.short_name()
+            );
+            let body = KernelBody::EmbedLookup {
+                vocab_size: *vocab_size,
+                hidden: *hidden_size,
+                weight_enc,
+                out_enc,
+            };
+            Some((
+                name.clone(),
+                make_prog(
+                    name,
+                    body,
+                    Vec::new(),
+                    format!("Embedding lookup V={vocab_size} H={hidden_size}"),
+                ),
+                Vec::new(),
+            ))
+        }
+        OpKind::EmbedBwd {
+            vocab_size,
+            hidden_size,
+        } => {
+            let act_enc = node.inputs.first().map_or(QuantEncoding::F32, |&id| {
+                block_quant_for_target(graph.tensor(id).dtype, target.arch).to_quant_encoding()
+            });
+            let name = format!(
+                "embed_bwd_v{vocab_size}_h{hidden_size}_{}",
+                act_enc.short_name()
+            );
+            let body = KernelBody::EmbedBwd {
+                vocab_size: *vocab_size,
+                hidden: *hidden_size,
+                act_enc,
+            };
+            Some((
+                name.clone(),
+                make_prog(
+                    name,
+                    body,
+                    Vec::new(),
+                    format!("Embedding backward scatter-add V={vocab_size} H={hidden_size}"),
+                ),
+                Vec::new(),
+            ))
+        }
+        OpKind::GradClipNorm { max_norm } => {
+            let num_elems = node
+                .inputs
+                .first()
+                .map_or(1, |&id| graph.tensor(id).shape.numel(1, 1).max(1));
+            let act_enc = node.inputs.first().map_or(QuantEncoding::F32, |&id| {
+                block_quant_for_target(graph.tensor(id).dtype, target.arch).to_quant_encoding()
+            });
+            let name = format!("grad_clip_norm_{}", act_enc.short_name());
+            let body = KernelBody::GradClipNorm {
+                num_elems,
+                max_norm: *max_norm,
+                act_enc,
+            };
+            Some((
+                name.clone(),
+                make_prog(
+                    name,
+                    body,
+                    Vec::new(),
+                    format!("Global L2 gradient clipping (max_norm={max_norm})"),
+                ),
+                Vec::new(),
+            ))
+        }
+        OpKind::LayerNorm { eps, has_bias } => {
+            let hidden = node
+                .inputs
+                .get(1)
+                .map_or(128, |&id| graph.tensor(id).shape.numel(1, 1).max(1));
+            let act_enc = node.inputs.first().map_or(QuantEncoding::F32, |&id| {
+                block_quant_for_target(graph.tensor(id).dtype, target.arch).to_quant_encoding()
+            });
+            let bias_tag = if *has_bias { "bias" } else { "nobias" };
+            let name = format!("layer_norm_h{hidden}_{bias_tag}_{}", act_enc.short_name());
+            let body = KernelBody::LayerNorm {
+                hidden,
+                eps: *eps,
+                has_bias: *has_bias,
+                act_enc,
+            };
+            Some((
+                name.clone(),
+                make_prog(name, body, Vec::new(), format!("LayerNorm H={hidden}")),
+                Vec::new(),
+            ))
+        }
+        OpKind::LayerNormBwd { eps, has_bias } => {
+            let hidden = node
+                .inputs
+                .get(2)
+                .map_or(128, |&id| graph.tensor(id).shape.numel(1, 1).max(1));
+            let act_enc = node.inputs.first().map_or(QuantEncoding::F32, |&id| {
+                block_quant_for_target(graph.tensor(id).dtype, target.arch).to_quant_encoding()
+            });
+            let bias_tag = if *has_bias { "bias" } else { "nobias" };
+            let name = format!(
+                "layer_norm_bwd_h{hidden}_{bias_tag}_{}",
+                act_enc.short_name()
+            );
+            let body = KernelBody::LayerNormBwd {
+                hidden,
+                eps: *eps,
+                has_bias: *has_bias,
+                act_enc,
+            };
+            Some((
+                name.clone(),
+                make_prog(
+                    name,
+                    body,
+                    Vec::new(),
+                    format!("LayerNorm backward H={hidden}"),
+                ),
+                Vec::new(),
+            ))
+        }
+        OpKind::Softmax { .. } | OpKind::SoftmaxBwd { .. } => {
+            let backward = matches!(node.op, OpKind::SoftmaxBwd { .. });
+            let cols = node.inputs.first().map_or(128, |&id| {
+                graph
+                    .tensor(id)
+                    .shape
+                    .0
+                    .last()
+                    .map_or(128, |d| d.resolve(1, 1).max(1))
+            });
+            let act_enc = node.inputs.first().map_or(QuantEncoding::F32, |&id| {
+                block_quant_for_target(graph.tensor(id).dtype, target.arch).to_quant_encoding()
+            });
+            let tag = if backward { "bwd" } else { "fwd" };
+            let name = format!("softmax_{tag}_c{cols}_{}", act_enc.short_name());
+            let body = KernelBody::Softmax {
+                cols,
+                act_enc,
+                backward,
+            };
+            Some((
+                name.clone(),
+                make_prog(name, body, Vec::new(), format!("Softmax {tag} C={cols}")),
+                Vec::new(),
+            ))
+        }
+        OpKind::FusedPointwise {
+            num_inputs,
+            steps,
+            output_steps,
+        } => {
+            let act_enc = node.outputs.first().map_or(QuantEncoding::F32, |&id| {
+                block_quant_for_target(graph.tensor(id).dtype, target.arch).to_quant_encoding()
+            });
+            let sig = steps
+                .iter()
+                .map(|s| s.op.label())
+                .collect::<Vec<_>>()
+                .join("_");
+            let hash = &sha256_hex(format!("{sig}:{num_inputs}:{output_steps:?}").as_bytes())[..8];
+            let name = format!("fused_pw_{}_{}", hash, act_enc.short_name());
+            let body = KernelBody::FusedElementwise {
+                num_inputs: *num_inputs,
+                steps: steps.clone(),
+                output_steps: output_steps.clone(),
+                act_enc,
+            };
+            Some((
+                name.clone(),
+                make_prog(
+                    name,
+                    body,
+                    Vec::new(),
+                    format!("Fused pointwise DAG ({} steps)", steps.len()),
+                ),
+                Vec::new(),
+            ))
+        }
+        OpKind::Add
+        | OpKind::Mul
+        | OpKind::Scale { .. }
+        | OpKind::Gelu
+        | OpKind::SiluMul
+        | OpKind::Unary { .. }
+        | OpKind::Binary { .. }
+        | OpKind::Where => {
+            let act_enc = node.outputs.first().map_or(QuantEncoding::F32, |&id| {
+                block_quant_for_target(graph.tensor(id).dtype, target.arch).to_quant_encoding()
+            });
+            let (num_inputs, steps, out_step) = match &node.op {
+                OpKind::Add => (
+                    2,
+                    vec![PointwiseStep {
+                        op: PointwiseOp::Add,
+                        args: vec![0, 1],
+                    }],
+                    0,
+                ),
+                OpKind::Mul => (
+                    2,
+                    vec![PointwiseStep {
+                        op: PointwiseOp::Mul,
+                        args: vec![0, 1],
+                    }],
+                    0,
+                ),
+                OpKind::Scale { factor } => (
+                    1,
+                    vec![PointwiseStep {
+                        op: PointwiseOp::Scale(*factor),
+                        args: vec![0],
+                    }],
+                    0,
+                ),
+                OpKind::Gelu => (
+                    1,
+                    vec![PointwiseStep {
+                        op: PointwiseOp::Gelu,
+                        args: vec![0],
+                    }],
+                    0,
+                ),
+                OpKind::SiluMul => (
+                    2,
+                    vec![
+                        PointwiseStep {
+                            op: PointwiseOp::Silu,
+                            args: vec![0],
+                        },
+                        PointwiseStep {
+                            op: PointwiseOp::Mul,
+                            args: vec![2, 1],
+                        },
+                    ],
+                    1,
+                ),
+                OpKind::Unary { op } => (
+                    1,
+                    vec![PointwiseStep {
+                        op: *op,
+                        args: vec![0],
+                    }],
+                    0,
+                ),
+                OpKind::Binary { op } => (
+                    2,
+                    vec![PointwiseStep {
+                        op: *op,
+                        args: vec![0, 1],
+                    }],
+                    0,
+                ),
+                OpKind::Where => (
+                    3,
+                    vec![PointwiseStep {
+                        op: PointwiseOp::Where,
+                        args: vec![0, 1, 2],
+                    }],
+                    0,
+                ),
+                _ => unreachable!(),
+            };
+            let sig = format!("{:?}", node.op);
+            let hash = &sha256_hex(sig.as_bytes())[..8];
+            let name = format!(
+                "pw_{}_{}_{}",
+                node.op.canonical_name().to_ascii_lowercase(),
+                hash,
+                act_enc.short_name()
+            );
+            let body = KernelBody::FusedElementwise {
+                num_inputs,
+                steps,
+                output_steps: vec![out_step],
+                act_enc,
+            };
+            Some((
+                name.clone(),
+                make_prog(
+                    name,
+                    body,
+                    Vec::new(),
+                    format!("Pointwise {}", node.op.canonical_name()),
+                ),
+                Vec::new(),
+            ))
+        }
+        // Lightweight host-control / collective / shape-view primitives stay builtin.
         _ => None,
     }
 }

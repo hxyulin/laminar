@@ -16,6 +16,7 @@
 pub mod autodiff;
 pub mod compile;
 pub mod coopt;
+pub mod distributed;
 pub mod exec;
 pub mod ir;
 pub mod lowering;
@@ -39,12 +40,20 @@ pub use coopt::{
     apply_coopt_rewrites, build_graph_for_coopt, coopt_graph, coopt_model_config,
     coopt_model_preset,
 };
-pub use exec::{GraphBackend, GraphInputs, GraphOutputs, ReferenceCpuBackend, TensorData};
-pub use ir::{
-    BufferKind, DEFAULT_BUFFER_ALIGN, DType, Dim, ExecTarget, KvTransferDirection, MemoryTier,
-    ModelGraph, Node, NodeId, OpKind, ReduceOp, Shape, StreamId, TensorDesc, TensorId,
+pub use distributed::{
+    DistributedConfig, DistributedGraphReport, ShardingStrategy, apply_distributed_pass,
 };
-pub use lowering::{BackendCaps, BackendProfile, OptimizationReport, optimize_graph};
+pub use exec::{
+    CustomCpuFn, GraphBackend, GraphInputs, GraphOutputs, ReferenceCpuBackend, TensorData,
+};
+pub use ir::{
+    BufferKind, CustomAttr, DEFAULT_BUFFER_ALIGN, DType, Dim, ExecTarget, KvTransferDirection,
+    MemoryTier, ModelGraph, Node, NodeId, OpKind, PointwiseOp, PointwiseStep, ReduceOp, Shape,
+    StreamId, TensorDesc, TensorId,
+};
+pub use lowering::{
+    BackendCaps, BackendProfile, OptimizationReport, fuse_pointwise_chains, optimize_graph,
+};
 pub use models::{
     GraphBuildOptions, build_inkling2_graph, build_model_graph, build_qwen4_graph,
     build_transformer_graph,

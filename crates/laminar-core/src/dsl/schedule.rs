@@ -350,7 +350,11 @@ impl TileSchedule {
             }
             KernelBody::AttentionSplitReduce { .. }
             | KernelBody::CrossEntropyLoss { .. }
-            | KernelBody::RmsNormBwd { .. } => warps * 8 + 64,
+            | KernelBody::RmsNormBwd { .. }
+            | KernelBody::GradClipNorm { .. }
+            | KernelBody::LayerNorm { .. }
+            | KernelBody::LayerNormBwd { .. }
+            | KernelBody::Softmax { .. } => warps * 8 + 64,
             KernelBody::AttentionPrefill { head_dim, .. } => 2 * (*head_dim) * 4 + warps * 8,
             KernelBody::MlaDecode {
                 kv_lora_rank,
@@ -368,7 +372,10 @@ impl TileSchedule {
             KernelBody::CausalConv1dStep { .. }
             | KernelBody::SiluMulBwd { .. }
             | KernelBody::RopeBwd { .. }
-            | KernelBody::AdamWStep { .. } => 0,
+            | KernelBody::AdamWStep { .. }
+            | KernelBody::FusedElementwise { .. }
+            | KernelBody::EmbedLookup { .. }
+            | KernelBody::EmbedBwd { .. } => 0,
             KernelBody::RecurrentSsmStep { d_state, .. } => (*d_state) * 4 * 2 + warps * 4,
             KernelBody::RopeQkNormKvWrite { head_dim, .. } => 2 * (*head_dim) * 4 + warps * 8 + 64,
             KernelBody::AttentionBwd { head_dim, .. } => 4 * (*head_dim) * 4 + warps * 8,
@@ -1016,6 +1023,64 @@ fn validate_body_structural(body: &KernelBody) -> anyhow::Result<()> {
                 (0.0..1.0).contains(beta1) && (0.0..1.0).contains(beta2),
                 "AdamWStep beta1 ({beta1}) and beta2 ({beta2}) must be in [0, 1)"
             );
+        }
+        KernelBody::FusedElementwise {
+            num_inputs,
+            steps,
+            output_steps,
+            ..
+        } => {
+            ensure!(
+                !steps.is_empty() && !output_steps.is_empty(),
+                "FusedElementwise requires >= 1 step and >= 1 output"
+            );
+            for (i, step) in steps.iter().enumerate() {
+                let max_idx = num_inputs + i;
+                for &arg in &step.args {
+                    ensure!(
+                        arg < max_idx,
+                        "FusedElementwise step {i} references out-of-range arg {arg} (limit {max_idx})"
+                    );
+                }
+            }
+            for &o in output_steps {
+                ensure!(
+                    o < steps.len(),
+                    "FusedElementwise output_step {o} out of range ({})",
+                    steps.len()
+                );
+            }
+        }
+        KernelBody::EmbedLookup {
+            vocab_size, hidden, ..
+        }
+        | KernelBody::EmbedBwd {
+            vocab_size, hidden, ..
+        } => {
+            ensure!(
+                *vocab_size > 0 && *hidden > 0,
+                "Embed vocab_size ({vocab_size}) and hidden ({hidden}) must be > 0"
+            );
+        }
+        KernelBody::GradClipNorm {
+            num_elems,
+            max_norm,
+            ..
+        } => {
+            ensure!(
+                *num_elems > 0 && max_norm.is_finite() && *max_norm > 0.0,
+                "GradClipNorm num_elems ({num_elems}) and max_norm ({max_norm}) must be > 0"
+            );
+        }
+        KernelBody::LayerNorm { hidden, eps, .. }
+        | KernelBody::LayerNormBwd { hidden, eps, .. } => {
+            ensure!(
+                *hidden > 0 && eps.is_finite() && *eps > 0.0,
+                "LayerNorm hidden ({hidden}) and eps ({eps}) must be > 0"
+            );
+        }
+        KernelBody::Softmax { cols, .. } => {
+            ensure!(*cols > 0, "Softmax cols ({cols}) must be > 0");
         }
         KernelBody::Custom(custom) => {
             custom.validate_structural()?;

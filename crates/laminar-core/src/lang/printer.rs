@@ -482,6 +482,7 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             logit_softcap,
             causal,
             save_lse,
+            varlen,
         } => {
             out.push_str("    op attention_prefill(\n");
             let _ = writeln!(out, "        head_dim = {head_dim},");
@@ -496,6 +497,9 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             let _ = writeln!(out, "        causal = {causal},");
             if *save_lse {
                 out.push_str("        save_lse = true,\n");
+            }
+            if *varlen {
+                out.push_str("        varlen = true,\n");
             }
             out.push_str("    );\n");
         }
@@ -641,6 +645,7 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             sliding_window,
             act_enc,
             use_lse,
+            varlen,
         } => {
             out.push_str("    op attention_bwd(\n");
             let _ = writeln!(out, "        head_dim = {head_dim},");
@@ -653,6 +658,9 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             let _ = writeln!(out, "        act = {act_enc},");
             if *use_lse {
                 out.push_str("        use_lse = true,\n");
+            }
+            if *varlen {
+                out.push_str("        varlen = true,\n");
             }
             out.push_str("    );\n");
         }
@@ -675,6 +683,93 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             let _ = writeln!(out, "        weight_decay = {},", format_f32(*weight_decay));
             let _ = writeln!(out, "        param = {param_enc},");
             let _ = writeln!(out, "        state = {state_enc},");
+            out.push_str("    );\n");
+        }
+        KernelBody::FusedElementwise {
+            num_inputs,
+            steps,
+            output_steps,
+            act_enc,
+        } => {
+            out.push_str("    op fused_elementwise(\n");
+            let _ = writeln!(out, "        num_inputs = {num_inputs},");
+            let _ = writeln!(out, "        num_steps = {},", steps.len());
+            let _ = writeln!(out, "        num_outputs = {},", output_steps.len());
+            let _ = writeln!(out, "        act = {act_enc},");
+            out.push_str("    );\n");
+        }
+        KernelBody::EmbedLookup {
+            vocab_size,
+            hidden,
+            weight_enc,
+            out_enc,
+        } => {
+            out.push_str("    op embed_lookup(\n");
+            let _ = writeln!(out, "        vocab_size = {vocab_size},");
+            let _ = writeln!(out, "        hidden = {hidden},");
+            let _ = writeln!(out, "        weight = {weight_enc},");
+            let _ = writeln!(out, "        out = {out_enc},");
+            out.push_str("    );\n");
+        }
+        KernelBody::EmbedBwd {
+            vocab_size,
+            hidden,
+            act_enc,
+        } => {
+            out.push_str("    op embed_bwd(\n");
+            let _ = writeln!(out, "        vocab_size = {vocab_size},");
+            let _ = writeln!(out, "        hidden = {hidden},");
+            let _ = writeln!(out, "        act = {act_enc},");
+            out.push_str("    );\n");
+        }
+        KernelBody::GradClipNorm {
+            num_elems,
+            max_norm,
+            act_enc,
+        } => {
+            out.push_str("    op grad_clip_norm(\n");
+            let _ = writeln!(out, "        num_elems = {num_elems},");
+            let _ = writeln!(out, "        max_norm = {},", format_f32(*max_norm));
+            let _ = writeln!(out, "        act = {act_enc},");
+            out.push_str("    );\n");
+        }
+        KernelBody::LayerNorm {
+            hidden,
+            eps,
+            has_bias,
+            act_enc,
+        } => {
+            out.push_str("    op layer_norm(\n");
+            let _ = writeln!(out, "        hidden = {hidden},");
+            let _ = writeln!(out, "        eps = {},", format_f32(*eps));
+            let _ = writeln!(out, "        has_bias = {has_bias},");
+            let _ = writeln!(out, "        act = {act_enc},");
+            out.push_str("    );\n");
+        }
+        KernelBody::LayerNormBwd {
+            hidden,
+            eps,
+            has_bias,
+            act_enc,
+        } => {
+            out.push_str("    op layer_norm_bwd(\n");
+            let _ = writeln!(out, "        hidden = {hidden},");
+            let _ = writeln!(out, "        eps = {},", format_f32(*eps));
+            let _ = writeln!(out, "        has_bias = {has_bias},");
+            let _ = writeln!(out, "        act = {act_enc},");
+            out.push_str("    );\n");
+        }
+        KernelBody::Softmax {
+            cols,
+            act_enc,
+            backward,
+        } => {
+            out.push_str("    op softmax(\n");
+            let _ = writeln!(out, "        cols = {cols},");
+            let _ = writeln!(out, "        act = {act_enc},");
+            if *backward {
+                out.push_str("        backward = true,\n");
+            }
             out.push_str("    );\n");
         }
         KernelBody::Custom(_) => unreachable!("Custom body handled separately"),

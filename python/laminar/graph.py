@@ -542,6 +542,125 @@ class Tensor:
             "cross_entropy",
         )[0]
 
+    def mse_loss(self, target: "Tensor") -> "Tensor":
+        return self._graph._emit_op(
+            "MseLoss",
+            [self.id, target.id],
+            [("mse_loss", DType.F32, [Dim.const(1)])],
+            "mse_loss",
+        )[0]
+
+    def layer_norm(
+        self,
+        weight: "Tensor",
+        bias: "Tensor | None" = None,
+        eps: float = 1e-5,
+    ) -> "Tensor":
+        inputs = [self.id, weight.id] + ([bias.id] if bias is not None else [])
+        return self._graph._emit_op(
+            {"LayerNorm": {"eps": float(eps), "has_bias": bias is not None}},
+            inputs,
+            [("ln", self.dtype, self.shape)],
+            "layer_norm",
+        )[0]
+
+    def softmax(self, axis: int = -1) -> "Tensor":
+        return self._graph._emit_op(
+            {"Softmax": {"axis": int(axis)}},
+            [self.id],
+            [("softmax", self.dtype, self.shape)],
+            "softmax",
+        )[0]
+
+    def dropout(self, p: float = 0.1, *, seed: int = 0) -> "Tensor":
+        return self._graph._emit_op(
+            {"Dropout": {"p": float(p), "seed": int(seed)}},
+            [self.id],
+            [("dropout", self.dtype, self.shape)],
+            "dropout",
+        )[0]
+
+    def unary(self, op: str, arg: Any = None) -> "Tensor":
+        payload: dict[str, Any] = {"op": op}
+        if arg is not None:
+            payload["arg"] = arg
+        return self._graph._emit_op(
+            {"Unary": {"op": payload}},
+            [self.id],
+            [(op, self.dtype, self.shape)],
+            op,
+        )[0]
+
+    def binary(self, rhs: "Tensor", op: str) -> "Tensor":
+        return self._graph._emit_op(
+            {"Binary": {"op": {"op": op}}},
+            [self.id, rhs.id],
+            [(op, self.dtype, self.shape)],
+            op,
+        )[0]
+
+    def where(self, a: "Tensor", b: "Tensor") -> "Tensor":
+        return self._graph._emit_op(
+            "Where",
+            [self.id, a.id, b.id],
+            [("where", a.dtype, a.shape)],
+            "where",
+        )[0]
+
+    def reduce(self, op: str = "mean", axis: int = -1, *, keep_dim: bool = False) -> "Tensor":
+        dims = list(self.shape)
+        ax = axis if axis >= 0 else max(0, len(dims) + axis)
+        if keep_dim:
+            if ax < len(dims):
+                dims[ax] = Dim.const(1)
+        elif ax < len(dims):
+            dims.pop(ax)
+            if not dims:
+                dims = [Dim.const(1)]
+        return self._graph._emit_op(
+            {"AxisReduce": {"op": op, "axis": int(axis), "keep_dim": bool(keep_dim)}},
+            [self.id],
+            [(op, self.dtype, dims)],
+            op,
+        )[0]
+
+    def sdpa_varlen(
+        self,
+        k: "Tensor",
+        v: "Tensor",
+        cu_seqlens: "Tensor",
+        *,
+        num_q_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        causal: bool = True,
+        sliding_window: int | None = None,
+    ) -> "Tensor":
+        return self._graph._emit_op(
+            {
+                "Sdpa": {
+                    "num_q_heads": int(num_q_heads),
+                    "num_kv_heads": int(num_kv_heads),
+                    "head_dim": int(head_dim),
+                    "causal": bool(causal),
+                    "sliding_window": sliding_window,
+                    "kv_dtype": k.dtype,
+                    "varlen": True,
+                }
+            },
+            [self.id, k.id, v.id, k.id, cu_seqlens.id],
+            [("attn_varlen", self.dtype, self.shape)],
+            "sdpa_varlen",
+        )[0]
+
+    def all_reduce(self, world_size: int) -> "Tensor":
+        return self._graph._emit_op(
+            {"AllReduce": {"world_size": int(world_size)}},
+            [self.id],
+            [("allreduce", self.dtype, self.shape)],
+            "all_reduce",
+        )[0]
+
     def moe_route(
         self,
         router_weight: "Tensor",
@@ -894,6 +1013,82 @@ class Graph:
         for k, v in res.get("u32_outputs", {}).items():
             out[int(k)] = v
         return out
+
+    def eval_inprocess(
+        self,
+        *,
+        batch: int,
+        seq_len: int,
+        inputs: Mapping[Tensor, Any],
+        weights: Mapping[Tensor | str, Any],
+        optimizer_states: Mapping[str, Any] | None = None,
+    ) -> dict[int, list[float] | list[int]]:
+        """Execute this graph in-process via ``liblaminar_runtime`` (zero subprocess overhead)."""
+        from .runtime import get_runtime
+
+        inputs_f32: dict[str, list[float]] = {}
+        inputs_u32: dict[str, list[int]] = {}
+        for t, arr in inputs.items():
+            flat = _to_flat_list(arr)
+            if t.dtype == DType.U32:
+                inputs_u32[str(t.id)] = [int(v) for v in flat]
+            else:
+                inputs_f32[str(t.id)] = [float(v) for v in flat]
+        w_map: dict[str, list[float]] = {}
+        for k, arr in weights.items():
+            key = (k.desc.get("weight_key") or k.name) if isinstance(k, Tensor) else str(k)
+            w_map[key] = [float(v) for v in _to_flat_list(arr)]
+        opt_map = {
+            str(k): [float(v) for v in _to_flat_list(arr)]
+            for k, arr in (optimizer_states or {}).items()
+        }
+        res = get_runtime().eval_graph(
+            {
+                "graph": json.loads(self.to_json()),
+                "batch": int(batch),
+                "seq_len": int(seq_len),
+                "inputs_f32": inputs_f32,
+                "inputs_u32": inputs_u32,
+                "weights": w_map,
+                "optimizer_states": opt_map,
+            }
+        )
+        out: dict[int, list[float] | list[int]] = {}
+        for k, v in res.get("outputs_f32", {}).items():
+            out[int(k)] = v
+        for k, v in res.get("outputs_u32", {}).items():
+            out[int(k)] = v
+        return out
+
+    def custom_op(
+        self,
+        name: str,
+        inputs: Sequence[Tensor],
+        outputs: Sequence[tuple[str, str, Sequence[DimSpec]]],
+        *,
+        attrs: Mapping[str, Any] | None = None,
+        vjp_op: str | None = None,
+    ) -> list[Tensor]:
+        """Emit an extensible ``OpKind::Custom`` node with typed attributes and optional VJP."""
+        enc_attrs: dict[str, Any] = {}
+        for k, v in (attrs or {}).items():
+            if isinstance(v, bool):
+                enc_attrs[k] = {"type": "bool", "value": v}
+            elif isinstance(v, int):
+                enc_attrs[k] = {"type": "int", "value": v}
+            elif isinstance(v, float):
+                enc_attrs[k] = {"type": "float", "value": v}
+            elif isinstance(v, str):
+                enc_attrs[k] = {"type": "str", "value": v}
+            elif isinstance(v, (list, tuple)) and all(isinstance(x, int) for x in v):
+                enc_attrs[k] = {"type": "int_list", "value": list(v)}
+            elif isinstance(v, (list, tuple)):
+                enc_attrs[k] = {"type": "float_list", "value": [float(x) for x in v]}
+        op_body: dict[str, Any] = {"name": name, "attrs": enc_attrs}
+        if vjp_op is not None:
+            op_body["vjp_op"] = vjp_op
+        out_specs = [(n, dt, [Dim.encode(d) for d in sh]) for n, dt, sh in outputs]
+        return self._emit_op({"Custom": op_body}, [t.id for t in inputs], out_specs, name)
 
     def check_gradients_cpu(
         self,

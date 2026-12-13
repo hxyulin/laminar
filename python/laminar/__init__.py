@@ -16,7 +16,8 @@ from .graph import (
     doctor,
     find_laminar_bin,
 )
-from . import nn
+from . import checkpoint, nn, runtime, torch_backend
+from .checkpoint import load_safetensors, save_safetensors
 from .nn import (
     GqaAttention,
     Linear,
@@ -27,21 +28,48 @@ from .nn import (
     TransformerBlock,
     TransformerBlockConfig,
 )
+from .runtime import (
+    CudaKernelRunner,
+    CustomOpRegistration,
+    capabilities,
+    custom_op,
+    find_runtime_lib,
+    get_custom_op,
+    get_runtime,
+    list_custom_ops,
+)
+from .torch_backend import LaminarTorchCompiler, laminar_backend, register_torch_backend
 
 __all__ = [
     "CompiledPlan",
     "CompiledTrainingPlan",
+    "CudaKernelRunner",
+    "CustomOpRegistration",
     "DType",
     "Dim",
     "GradCheckReport",
     "Graph",
+    "LaminarTorchCompiler",
     "MemoryTier",
     "Tensor",
     "TrainConfig",
+    "capabilities",
+    "checkpoint",
     "compile_model",
+    "custom_op",
     "doctor",
     "find_laminar_bin",
+    "find_runtime_lib",
+    "get_custom_op",
+    "get_runtime",
+    "laminar_backend",
+    "list_custom_ops",
+    "load_safetensors",
     "nn",
+    "register_torch_backend",
+    "runtime",
+    "save_safetensors",
+    "torch_backend",
     "GqaAttention",
     "Linear",
     "LoRALinear",

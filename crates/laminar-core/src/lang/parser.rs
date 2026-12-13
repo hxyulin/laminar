@@ -1758,6 +1758,7 @@ impl Parser {
             logit_softcap,
             causal: causal.unwrap_or(true),
             save_lse: save_lse.unwrap_or(false),
+            varlen: false,
         })
     }
 
@@ -2307,6 +2308,7 @@ impl Parser {
             sliding_window,
             act_enc: act.unwrap_or(QuantEncoding::F32),
             use_lse: use_lse.unwrap_or(false),
+            varlen: false,
         })
     }
 

@@ -5,12 +5,15 @@
 
 use std::fmt::Write as _;
 
-use crate::dsl::{
-    EmittedKernelSource,
-    epilogue::{EpilogueContext, EpilogueRequirements, emit_cpu_epilogue},
-    ext::{CustomKernelOp, InlineTarget},
-    schedule::TargetArch,
-    spec::{ArgRole, KernelBody, KernelProgram, QuantEncoding},
+use crate::{
+    dsl::{
+        EmittedKernelSource,
+        epilogue::{EpilogueContext, EpilogueRequirements, emit_cpu_epilogue},
+        ext::{CustomKernelOp, InlineTarget},
+        schedule::TargetArch,
+        spec::{ArgRole, KernelBody, KernelProgram, QuantEncoding},
+    },
+    graph::{PointwiseOp, PointwiseStep},
 };
 
 /// Lowers `program` into C++20 SIMD source for `arch` (`CpuAvx512`, `CpuAvx2`, or `CpuNeon`).
@@ -344,6 +347,59 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             state_enc,
             ..
         } => emit_adamw_step(&mut src, &entry_symbol, *num_elems, *param_enc, *state_enc),
+        KernelBody::FusedElementwise {
+            num_inputs,
+            steps,
+            output_steps,
+            act_enc,
+        } => emit_fused_elementwise(
+            &mut src,
+            &entry_symbol,
+            *num_inputs,
+            steps,
+            output_steps,
+            *act_enc,
+        ),
+        KernelBody::EmbedLookup {
+            vocab_size,
+            hidden,
+            weight_enc,
+            out_enc,
+        } => emit_embed_lookup(
+            &mut src,
+            &entry_symbol,
+            *vocab_size,
+            *hidden,
+            *weight_enc,
+            *out_enc,
+        ),
+        KernelBody::EmbedBwd {
+            vocab_size,
+            hidden,
+            act_enc,
+        } => emit_embed_bwd(&mut src, &entry_symbol, *vocab_size, *hidden, *act_enc),
+        KernelBody::GradClipNorm {
+            num_elems,
+            max_norm,
+            act_enc,
+        } => emit_grad_clip_norm(&mut src, &entry_symbol, *num_elems, *max_norm, *act_enc),
+        KernelBody::LayerNorm {
+            hidden,
+            eps,
+            has_bias,
+            act_enc,
+        } => emit_layer_norm(&mut src, &entry_symbol, *hidden, *eps, *has_bias, *act_enc),
+        KernelBody::LayerNormBwd {
+            hidden,
+            eps,
+            has_bias,
+            act_enc,
+        } => emit_layer_norm_bwd(&mut src, &entry_symbol, *hidden, *eps, *has_bias, *act_enc),
+        KernelBody::Softmax {
+            cols,
+            act_enc,
+            backward,
+        } => emit_softmax(&mut src, &entry_symbol, *cols, *act_enc, *backward),
         KernelBody::Custom(custom) => {
             emit_custom_cpu(&mut src, &entry_symbol, custom, program, arch, req)?
         }
@@ -2671,5 +2727,330 @@ fn emit_adamw_step(
              }}\n\
          }}"
     );
+    [1, 1, 1]
+}
+
+fn cpp_pointwise_expr(op: PointwiseOp, args: &[String]) -> String {
+    match op {
+        PointwiseOp::Neg => format!("(-{})", args[0]),
+        PointwiseOp::Abs => format!("std::fabs({})", args[0]),
+        PointwiseOp::Exp => format!("std::exp({})", args[0]),
+        PointwiseOp::Log => format!("std::log({})", args[0]),
+        PointwiseOp::Sqrt => format!("std::sqrt({})", args[0]),
+        PointwiseOp::Rsqrt => format!("(1.0f / std::sqrt({}))", args[0]),
+        PointwiseOp::Sin => format!("std::sin({})", args[0]),
+        PointwiseOp::Cos => format!("std::cos({})", args[0]),
+        PointwiseOp::Tanh => format!("std::tanh({})", args[0]),
+        PointwiseOp::Sigmoid => format!("(1.0f / (1.0f + std::exp(-{})))", args[0]),
+        PointwiseOp::Relu => format!("({a} > 0.0f ? {a} : 0.0f)", a = args[0]),
+        PointwiseOp::Silu => format!("({a} / (1.0f + std::exp(-{a})))", a = args[0]),
+        PointwiseOp::Gelu => format!(
+            "(0.5f * {a} * (1.0f + std::tanh(0.7978845608f * ({a} + 0.044715f * {a} * {a} * {a}))))",
+            a = args[0]
+        ),
+        PointwiseOp::Square => format!("({a} * {a})", a = args[0]),
+        PointwiseOp::Recip => format!("(1.0f / {})", args[0]),
+        PointwiseOp::Scale(c) => format!("({} * {c:?}f)", args[0]),
+        PointwiseOp::AddScalar(c) => format!("({} + {c:?}f)", args[0]),
+        PointwiseOp::Clamp { min, max } => {
+            format!("std::fmin(std::fmax({}, {min:?}f), {max:?}f)", args[0])
+        }
+        PointwiseOp::LeakyRelu(alpha) => {
+            format!("({a} >= 0.0f ? {a} : ({a} * {alpha:?}f))", a = args[0])
+        }
+        PointwiseOp::Cast(_) => args[0].clone(),
+        PointwiseOp::Add => format!("({} + {})", args[0], args[1]),
+        PointwiseOp::Sub => format!("({} - {})", args[0], args[1]),
+        PointwiseOp::Mul => format!("({} * {})", args[0], args[1]),
+        PointwiseOp::Div => format!("({} / {})", args[0], args[1]),
+        PointwiseOp::Max => format!("std::fmax({}, {})", args[0], args[1]),
+        PointwiseOp::Min => format!("std::fmin({}, {})", args[0], args[1]),
+        PointwiseOp::Pow => format!("std::pow({}, {})", args[0], args[1]),
+        PointwiseOp::Where => format!("({} != 0.0f ? {} : {})", args[0], args[1], args[2]),
+    }
+}
+
+fn emit_fused_elementwise(
+    out: &mut String,
+    sym: &str,
+    num_inputs: usize,
+    steps: &[PointwiseStep],
+    output_steps: &[usize],
+    act_enc: QuantEncoding,
+) -> [u32; 3] {
+    let ty = act_enc.cpp_storage_type();
+    let load = cpp_load_fn(act_enc);
+    let mut params = Vec::new();
+    for i in 0..num_inputs {
+        params.push(format!("const {ty}* __restrict in_{i}"));
+    }
+    for o in 0..output_steps.len() {
+        params.push(format!("{ty}* __restrict out_{o}"));
+    }
+    params.push("int num_elems".to_owned());
+
+    let mut body = String::new();
+    for i in 0..num_inputs {
+        let _ = writeln!(body, "        float v{i} = {load}(in_{i}[i]);");
+    }
+    for (si, step) in steps.iter().enumerate() {
+        let vid = num_inputs + si;
+        let arg_names: Vec<String> = step.args.iter().map(|&a| format!("v{a}")).collect();
+        let expr = cpp_pointwise_expr(step.op, &arg_names);
+        let _ = writeln!(body, "        float v{vid} = {expr};");
+    }
+    for (oi, &ostep) in output_steps.iter().enumerate() {
+        let vid = num_inputs + ostep;
+        let store = cpp_store_expr(act_enc, &format!("v{vid}"));
+        let _ = writeln!(body, "        out_{oi}[i] = {store};");
+    }
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" void {sym}(\n    {}\n) {{\n    for (int i = 0; i < num_elems; ++i) {{\n{body}    }}\n}}",
+        params.join(",\n    ")
+    );
+    [1, 1, 1]
+}
+
+fn emit_embed_lookup(
+    out: &mut String,
+    sym: &str,
+    vocab_size: usize,
+    hidden: usize,
+    weight_enc: QuantEncoding,
+    out_enc: QuantEncoding,
+) -> [u32; 3] {
+    let w_ty = weight_enc.cpp_storage_type();
+    let o_ty = out_enc.cpp_storage_type();
+    let w_load = cpp_load_fn(weight_enc);
+    let o_store = cpp_store_expr(out_enc, "v");
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" void {sym}(\n\
+             const uint32_t* __restrict token_ids,\n\
+             const {w_ty}* __restrict weight,\n\
+             {o_ty}* __restrict out,\n\
+             int num_tokens, int hidden, int vocab_size\n\
+         ) {{\n\
+             (void)sizeof(int[{vocab_size}]); (void)sizeof(int[{hidden}]);\n\
+             for (int r = 0; r < num_tokens; ++r) {{\n\
+                 uint32_t tok = token_ids[r];\n\
+                 if (static_cast<int>(tok) >= vocab_size) continue;\n\
+                 for (int d = 0; d < hidden; ++d) {{\n\
+                     float v = {w_load}(weight[static_cast<size_t>(tok) * hidden + d]);\n\
+                     out[static_cast<size_t>(r) * hidden + d] = {o_store};\n\
+                 }}\n\
+             }}\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
+fn emit_embed_bwd(
+    out: &mut String,
+    sym: &str,
+    vocab_size: usize,
+    hidden: usize,
+    act_enc: QuantEncoding,
+) -> [u32; 3] {
+    let ty = act_enc.cpp_storage_type();
+    let load = cpp_load_fn(act_enc);
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" void {sym}(\n\
+             const {ty}* __restrict d_out,\n\
+             const uint32_t* __restrict token_ids,\n\
+             float* __restrict d_weight,\n\
+             int num_tokens, int hidden, int vocab_size\n\
+         ) {{\n\
+             (void)sizeof(int[{vocab_size}]); (void)sizeof(int[{hidden}]);\n\
+             for (int r = 0; r < num_tokens; ++r) {{\n\
+                 uint32_t tok = token_ids[r];\n\
+                 if (static_cast<int>(tok) >= vocab_size) continue;\n\
+                 for (int d = 0; d < hidden; ++d) {{\n\
+                     d_weight[static_cast<size_t>(tok) * hidden + d] += {load}(d_out[static_cast<size_t>(r) * hidden + d]);\n\
+                 }}\n\
+             }}\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
+fn emit_grad_clip_norm(
+    out: &mut String,
+    sym: &str,
+    num_elems: usize,
+    max_norm: f32,
+    act_enc: QuantEncoding,
+) -> [u32; 3] {
+    let ty = act_enc.cpp_storage_type();
+    let load = cpp_load_fn(act_enc);
+    let store = cpp_store_expr(act_enc, "val");
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" void {sym}(\n\
+             const {ty}* __restrict grad, {ty}* __restrict out_grad,\n\
+             int num_elems, float max_norm\n\
+         ) {{\n\
+             (void)sizeof(int[{num_elems}]); (void){max_norm:?}f;\n\
+             double sq = 0.0;\n\
+             for (int i = 0; i < num_elems; ++i) {{ double v = {load}(grad[i]); sq += v * v; }}\n\
+             float norm = static_cast<float>(std::sqrt(sq));\n\
+             float scale = (norm > max_norm && norm > 1e-6f) ? (max_norm / (norm + 1e-6f)) : 1.0f;\n\
+             for (int i = 0; i < num_elems; ++i) {{ float val = {load}(grad[i]) * scale; out_grad[i] = {store}; }}\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
+fn emit_layer_norm(
+    out: &mut String,
+    sym: &str,
+    hidden: usize,
+    eps: f32,
+    has_bias: bool,
+    act_enc: QuantEncoding,
+) -> [u32; 3] {
+    let ty = act_enc.cpp_storage_type();
+    let load = cpp_load_fn(act_enc);
+    let store = cpp_store_expr(act_enc, "val");
+    let b_param = if has_bias {
+        format!(", const {ty}* __restrict bias")
+    } else {
+        String::new()
+    };
+    let b_add = if has_bias {
+        format!(" + {load}(bias[d])")
+    } else {
+        String::new()
+    };
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" void {sym}(\n\
+             const {ty}* __restrict x, const {ty}* __restrict weight{b_param},\n\
+             {ty}* __restrict out, int num_rows, int hidden, float eps\n\
+         ) {{\n\
+             (void)sizeof(int[{hidden}]); (void){eps:?}f;\n\
+             for (int r = 0; r < num_rows; ++r) {{\n\
+                 const {ty}* rx = x + static_cast<size_t>(r) * hidden;\n\
+                 {ty}* ro = out + static_cast<size_t>(r) * hidden;\n\
+                 double s = 0.0, q = 0.0;\n\
+                 for (int d = 0; d < hidden; ++d) {{ double v = {load}(rx[d]); s += v; q += v * v; }}\n\
+                 float mean = static_cast<float>(s / hidden);\n\
+                 float var = static_cast<float>(q / hidden) - mean * mean;\n\
+                 float inv = 1.0f / std::sqrt((var > 0.0f ? var : 0.0f) + eps);\n\
+                 for (int d = 0; d < hidden; ++d) {{\n\
+                     float val = ({load}(rx[d]) - mean) * inv * {load}(weight[d]){b_add};\n\
+                     ro[d] = {store};\n\
+                 }}\n\
+             }}\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
+fn emit_layer_norm_bwd(
+    out: &mut String,
+    sym: &str,
+    hidden: usize,
+    eps: f32,
+    has_bias: bool,
+    act_enc: QuantEncoding,
+) -> [u32; 3] {
+    let ty = act_enc.cpp_storage_type();
+    let load = cpp_load_fn(act_enc);
+    let store = cpp_store_expr(act_enc, "dx_v");
+    let b_param = if has_bias {
+        ", float* __restrict d_b"
+    } else {
+        ""
+    };
+    let b_add = if has_bias { "d_b[d] += dy_v;" } else { "" };
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" void {sym}(\n\
+             const {ty}* __restrict d_y, const {ty}* __restrict x, const {ty}* __restrict weight,\n\
+             {ty}* __restrict d_x, float* __restrict d_w{b_param},\n\
+             int num_rows, int hidden, float eps\n\
+         ) {{\n\
+             (void)sizeof(int[{hidden}]); (void){eps:?}f;\n\
+             for (int r = 0; r < num_rows; ++r) {{\n\
+                 const {ty}* rx = x + static_cast<size_t>(r) * hidden;\n\
+                 const {ty}* rdy = d_y + static_cast<size_t>(r) * hidden;\n\
+                 {ty}* rdx = d_x + static_cast<size_t>(r) * hidden;\n\
+                 double s = 0.0, q = 0.0;\n\
+                 for (int d = 0; d < hidden; ++d) {{ double v = {load}(rx[d]); s += v; q += v * v; }}\n\
+                 float mean = static_cast<float>(s / hidden);\n\
+                 float var = static_cast<float>(q / hidden) - mean * mean;\n\
+                 float inv = 1.0f / std::sqrt((var > 0.0f ? var : 0.0f) + eps);\n\
+                 double s1 = 0.0, s2 = 0.0;\n\
+                 for (int d = 0; d < hidden; ++d) {{\n\
+                     float xh = ({load}(rx[d]) - mean) * inv;\n\
+                     float dy_v = {load}(rdy[d]);\n\
+                     float dyw = dy_v * {load}(weight[d]);\n\
+                     s1 += dyw; s2 += dyw * xh;\n\
+                     d_w[d] += dy_v * xh; {b_add}\n\
+                 }}\n\
+                 float m1 = static_cast<float>(s1 / hidden), m2 = static_cast<float>(s2 / hidden);\n\
+                 for (int d = 0; d < hidden; ++d) {{\n\
+                     float xh = ({load}(rx[d]) - mean) * inv;\n\
+                     float dx_v = inv * ({load}(rdy[d]) * {load}(weight[d]) - m1 - xh * m2);\n\
+                     rdx[d] = {store};\n\
+                 }}\n\
+             }}\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
+fn emit_softmax(
+    out: &mut String,
+    sym: &str,
+    cols: usize,
+    act_enc: QuantEncoding,
+    backward: bool,
+) -> [u32; 3] {
+    let ty = act_enc.cpp_storage_type();
+    let load = cpp_load_fn(act_enc);
+    let store = cpp_store_expr(act_enc, "val");
+    if backward {
+        let _ = writeln!(
+            out,
+            "\nextern \"C\" void {sym}(\n\
+                 const {ty}* __restrict d_y, const {ty}* __restrict y, {ty}* __restrict d_x,\n\
+                 int num_rows, int cols\n\
+             ) {{\n\
+                 (void)sizeof(int[{cols}]);\n\
+                 for (int r = 0; r < num_rows; ++r) {{\n\
+                     const {ty}* rdy = d_y + static_cast<size_t>(r) * cols;\n\
+                     const {ty}* ry = y + static_cast<size_t>(r) * cols;\n\
+                     {ty}* rdx = d_x + static_cast<size_t>(r) * cols;\n\
+                     double dot = 0.0;\n\
+                     for (int c = 0; c < cols; ++c) dot += {load}(rdy[c]) * {load}(ry[c]);\n\
+                     float rd = static_cast<float>(dot);\n\
+                     for (int c = 0; c < cols; ++c) {{ float val = {load}(ry[c]) * ({load}(rdy[c]) - rd); rdx[c] = {store}; }}\n\
+                 }}\n\
+             }}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "\nextern \"C\" void {sym}(\n\
+                 const {ty}* __restrict x, {ty}* __restrict out, int num_rows, int cols\n\
+             ) {{\n\
+                 (void)sizeof(int[{cols}]);\n\
+                 for (int r = 0; r < num_rows; ++r) {{\n\
+                     const {ty}* rx = x + static_cast<size_t>(r) * cols;\n\
+                     {ty}* ro = out + static_cast<size_t>(r) * cols;\n\
+                     float mx = -3.402823466e+38f;\n\
+                     for (int c = 0; c < cols; ++c) {{ float v = {load}(rx[c]); if (v > mx) mx = v; }}\n\
+                     double denom = 0.0;\n\
+                     for (int c = 0; c < cols; ++c) denom += std::exp({load}(rx[c]) - mx);\n\
+                     float inv = 1.0f / static_cast<float>(denom > 1e-30 ? denom : 1e-30);\n\
+                     for (int c = 0; c < cols; ++c) {{ float val = std::exp({load}(rx[c]) - mx) * inv; ro[c] = {store}; }}\n\
+                 }}\n\
+             }}"
+        );
+    }
     [1, 1, 1]
 }

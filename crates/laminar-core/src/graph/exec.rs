@@ -6,15 +6,25 @@
 //! [`ReferenceCpuBackend`] executes directly on the planned shared activation arena buffer,
 //! validating both numerical equivalence across fusion passes and arena zero-aliasing at runtime.
 
-use std::collections::HashMap;
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use anyhow::{Context as _, bail, ensure};
 
 use super::{
-    ir::{BufferKind, ModelGraph, OpKind, ReduceOp, TensorId},
+    ir::{BufferKind, CustomAttr, ModelGraph, OpKind, PointwiseOp, ReduceOp, TensorId},
     lowering::BackendCaps,
     planner::MemoryPlan,
 };
+
+/// Callback type for user-registered [`OpKind::Custom`] CPU reference execution.
+pub type CustomCpuFn = Arc<
+    dyn Fn(&[Vec<f32>], &BTreeMap<String, CustomAttr>) -> anyhow::Result<Vec<Vec<f32>>>
+        + Send
+        + Sync,
+>;
 
 /// Host-side typed tensor payload passed into or returned from a [`GraphBackend`].
 #[derive(Debug, Clone, PartialEq)]
@@ -85,9 +95,19 @@ pub trait GraphBackend {
 }
 
 /// Pure-Rust `f32` reference graph interpreter executing directly on [`MemoryPlan::arena`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ReferenceCpuBackend {
     caps: BackendCaps,
+    custom_ops: HashMap<String, CustomCpuFn>,
+}
+
+impl std::fmt::Debug for ReferenceCpuBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReferenceCpuBackend")
+            .field("caps", &self.caps)
+            .field("custom_ops", &self.custom_ops.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 impl Default for ReferenceCpuBackend {
@@ -100,16 +120,31 @@ impl ReferenceCpuBackend {
     /// Creates a reference CPU backend advertising full fusion support so both unfused and
     /// fused graphs can be executed and numerically compared.
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             caps: BackendCaps::cpu_simd(),
+            custom_ops: HashMap::new(),
         }
     }
 
     /// Creates a reference CPU backend with custom [`BackendCaps`].
     #[must_use]
-    pub const fn with_caps(caps: BackendCaps) -> Self {
-        Self { caps }
+    pub fn with_caps(caps: BackendCaps) -> Self {
+        Self {
+            caps,
+            custom_ops: HashMap::new(),
+        }
+    }
+
+    /// Registers a CPU reference evaluator for [`OpKind::Custom`] with operator `name`.
+    pub fn register_custom_op<F>(&mut self, name: impl Into<String>, f: F)
+    where
+        F: Fn(&[Vec<f32>], &BTreeMap<String, CustomAttr>) -> anyhow::Result<Vec<Vec<f32>>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.custom_ops.insert(name.into(), Arc::new(f));
     }
 }
 
@@ -284,23 +319,39 @@ impl GraphBackend for ReferenceCpuBackend {
                     head_dim,
                     causal,
                     sliding_window,
+                    varlen,
                     ..
                 } => {
                     let q = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[0])?;
                     let k = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[1])?;
                     let v = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[2])?;
-                    let out = sdpa_f32(
-                        &q,
-                        &k,
-                        &v,
-                        inputs.batch,
-                        inputs.seq_len,
-                        *num_q_heads,
-                        *num_kv_heads,
-                        *head_dim,
-                        *causal,
-                        *sliding_window,
-                    )?;
+                    let out = if *varlen && node.inputs.len() >= 5 {
+                        let cu = read_u32(graph, plan, inputs, &arena, node.inputs[4])?;
+                        sdpa_varlen_f32(
+                            &q,
+                            &k,
+                            &v,
+                            &cu,
+                            *num_q_heads,
+                            *num_kv_heads,
+                            *head_dim,
+                            *causal,
+                            *sliding_window,
+                        )?
+                    } else {
+                        sdpa_f32(
+                            &q,
+                            &k,
+                            &v,
+                            inputs.batch,
+                            inputs.seq_len,
+                            *num_q_heads,
+                            *num_kv_heads,
+                            *head_dim,
+                            *causal,
+                            *sliding_window,
+                        )?
+                    };
                     write_f32(
                         graph,
                         plan,
@@ -680,6 +731,20 @@ impl GraphBackend for ReferenceCpuBackend {
                                 &out,
                             )?;
                         }
+                        ReduceOp::Mean => {
+                            let inv = 1.0 / (cols as f32);
+                            let out: Vec<f32> = (0..rows)
+                                .map(|r| x[r * cols..(r + 1) * cols].iter().sum::<f32>() * inv)
+                                .collect();
+                            write_f32(
+                                graph,
+                                plan,
+                                &mut arena,
+                                &mut side_f32,
+                                node.outputs[0],
+                                &out,
+                            )?;
+                        }
                         ReduceOp::Max => {
                             let out: Vec<f32> = (0..rows)
                                 .map(|r| {
@@ -687,6 +752,24 @@ impl GraphBackend for ReferenceCpuBackend {
                                         .iter()
                                         .copied()
                                         .fold(f32::NEG_INFINITY, f32::max)
+                                })
+                                .collect();
+                            write_f32(
+                                graph,
+                                plan,
+                                &mut arena,
+                                &mut side_f32,
+                                node.outputs[0],
+                                &out,
+                            )?;
+                        }
+                        ReduceOp::Min => {
+                            let out: Vec<f32> = (0..rows)
+                                .map(|r| {
+                                    x[r * cols..(r + 1) * cols]
+                                        .iter()
+                                        .copied()
+                                        .fold(f32::INFINITY, f32::min)
                                 })
                                 .collect();
                             write_f32(
@@ -907,26 +990,44 @@ impl GraphBackend for ReferenceCpuBackend {
                     head_dim,
                     causal,
                     sliding_window,
+                    varlen,
                 } => {
                     let d_out = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[0])?;
                     let q = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[1])?;
                     let k = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[2])?;
                     let v = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[3])?;
                     let out = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[4])?;
-                    let (dq, dk, dv) = sdpa_bwd_f32(
-                        &d_out,
-                        &q,
-                        &k,
-                        &v,
-                        &out,
-                        inputs.batch,
-                        inputs.seq_len,
-                        *num_q_heads,
-                        *num_kv_heads,
-                        *head_dim,
-                        *causal,
-                        *sliding_window,
-                    )?;
+                    let (dq, dk, dv) = if *varlen && node.inputs.len() >= 6 {
+                        let cu = read_u32(graph, plan, inputs, &arena, node.inputs[5])?;
+                        sdpa_varlen_bwd_f32(
+                            &d_out,
+                            &q,
+                            &k,
+                            &v,
+                            &out,
+                            &cu,
+                            *num_q_heads,
+                            *num_kv_heads,
+                            *head_dim,
+                            *causal,
+                            *sliding_window,
+                        )?
+                    } else {
+                        sdpa_bwd_f32(
+                            &d_out,
+                            &q,
+                            &k,
+                            &v,
+                            &out,
+                            inputs.batch,
+                            inputs.seq_len,
+                            *num_q_heads,
+                            *num_kv_heads,
+                            *head_dim,
+                            *causal,
+                            *sliding_window,
+                        )?
+                    };
                     write_f32(graph, plan, &mut arena, &mut side_f32, node.outputs[0], &dq)?;
                     write_f32(graph, plan, &mut arena, &mut side_f32, node.outputs[1], &dk)?;
                     write_f32(graph, plan, &mut arena, &mut side_f32, node.outputs[2], &dv)?;
@@ -1095,6 +1196,604 @@ impl GraphBackend for ReferenceCpuBackend {
                     )?;
                     if let Some(&v_id) = node.outputs.get(1) {
                         write_f32(graph, plan, &mut arena, &mut side_f32, v_id, &v_out)?;
+                    }
+                }
+
+                OpKind::BiasBwd { features } => {
+                    let dy = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[0])?;
+                    ensure!(
+                        *features > 0 && dy.len().is_multiple_of(*features),
+                        "BiasBwd shape mismatch: len={}, features={features}",
+                        dy.len()
+                    );
+                    let r = dy.len() / *features;
+                    let mut db = vec![0.0_f32; *features];
+                    for row in 0..r {
+                        for j in 0..*features {
+                            db[j] += dy[row * *features + j];
+                        }
+                    }
+                    write_f32(graph, plan, &mut arena, &mut side_f32, node.outputs[0], &db)?;
+                }
+
+                OpKind::Fill { value } => {
+                    let n = graph
+                        .tensor(node.outputs[0])
+                        .shape
+                        .numel(inputs.batch, inputs.seq_len);
+                    let out = vec![*value; n];
+                    write_f32(
+                        graph,
+                        plan,
+                        &mut arena,
+                        &mut side_f32,
+                        node.outputs[0],
+                        &out,
+                    )?;
+                }
+
+                OpKind::Unary { op } => {
+                    let x = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[0])?;
+                    let out: Vec<f32> = x.iter().map(|&v| eval_pointwise(*op, &[v])).collect();
+                    write_f32(
+                        graph,
+                        plan,
+                        &mut arena,
+                        &mut side_f32,
+                        node.outputs[0],
+                        &out,
+                    )?;
+                }
+
+                OpKind::Binary { op } => {
+                    let lhs = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[0])?;
+                    let rhs = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[1])?;
+                    let n = lhs.len().max(rhs.len());
+                    let out: Vec<f32> = (0..n)
+                        .map(|i| {
+                            let a = lhs[i % lhs.len()];
+                            let b = rhs[i % rhs.len()];
+                            eval_pointwise(*op, &[a, b])
+                        })
+                        .collect();
+                    write_f32(
+                        graph,
+                        plan,
+                        &mut arena,
+                        &mut side_f32,
+                        node.outputs[0],
+                        &out,
+                    )?;
+                }
+
+                OpKind::Where => {
+                    let cond = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[0])?;
+                    let a = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[1])?;
+                    let b = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[2])?;
+                    let n = a.len().max(b.len());
+                    let out: Vec<f32> = (0..n)
+                        .map(|i| {
+                            if cond[i % cond.len()] == 0.0 {
+                                b[i % b.len()]
+                            } else {
+                                a[i % a.len()]
+                            }
+                        })
+                        .collect();
+                    write_f32(
+                        graph,
+                        plan,
+                        &mut arena,
+                        &mut side_f32,
+                        node.outputs[0],
+                        &out,
+                    )?;
+                }
+
+                OpKind::FusedPointwise {
+                    num_inputs,
+                    steps,
+                    output_steps,
+                } => {
+                    ensure!(
+                        node.inputs.len() == *num_inputs,
+                        "FusedPointwise expected {num_inputs} inputs, got {}",
+                        node.inputs.len()
+                    );
+                    let mut ins = Vec::with_capacity(*num_inputs);
+                    for &tid in &node.inputs {
+                        ins.push(read_f32(graph, plan, inputs, &arena, &side_f32, tid)?);
+                    }
+                    let n = ins.iter().map(Vec::len).max().unwrap_or(0);
+                    let mut outs: Vec<Vec<f32>> =
+                        output_steps.iter().map(|_| vec![0.0_f32; n]).collect();
+                    let mut vals = vec![0.0_f32; num_inputs + steps.len()];
+                    let mut args_buf = [0.0_f32; 4];
+                    for i in 0..n {
+                        for k in 0..*num_inputs {
+                            vals[k] = ins[k][i % ins[k].len()];
+                        }
+                        for (si, step) in steps.iter().enumerate() {
+                            for (ai, &arg_idx) in step.args.iter().enumerate() {
+                                args_buf[ai] = vals[arg_idx];
+                            }
+                            vals[num_inputs + si] =
+                                eval_pointwise(step.op, &args_buf[..step.args.len()]);
+                        }
+                        for (oi, &out_step) in output_steps.iter().enumerate() {
+                            outs[oi][i] = vals[num_inputs + out_step];
+                        }
+                    }
+                    for (oid, data) in node.outputs.iter().zip(outs.iter()) {
+                        write_f32(graph, plan, &mut arena, &mut side_f32, *oid, data)?;
+                    }
+                }
+
+                OpKind::AxisReduce { op, axis, .. } => {
+                    let x = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[0])?;
+                    let x_dims: Vec<usize> = graph
+                        .tensor(node.inputs[0])
+                        .shape
+                        .0
+                        .iter()
+                        .map(|d| d.resolve(inputs.batch, inputs.seq_len).max(1))
+                        .collect();
+                    let out = axis_reduce_f32(&x, &x_dims, *op, *axis)?;
+                    write_f32(
+                        graph,
+                        plan,
+                        &mut arena,
+                        &mut side_f32,
+                        node.outputs[0],
+                        &out,
+                    )?;
+                }
+
+                OpKind::AxisReduceBwd {
+                    op,
+                    axis,
+                    reduce_len,
+                } => {
+                    let dy = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[0])?;
+                    let x = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[1])?;
+                    let y = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[2])?;
+                    let x_dims: Vec<usize> = graph
+                        .tensor(node.inputs[1])
+                        .shape
+                        .0
+                        .iter()
+                        .map(|d| d.resolve(inputs.batch, inputs.seq_len).max(1))
+                        .collect();
+                    let dx = axis_reduce_bwd_f32(&dy, &x, &y, &x_dims, *op, *axis, *reduce_len)?;
+                    write_f32(graph, plan, &mut arena, &mut side_f32, node.outputs[0], &dx)?;
+                }
+
+                OpKind::LayerNorm { eps, has_bias } => {
+                    let x = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[0])?;
+                    let w = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[1])?;
+                    let b = if *has_bias && node.inputs.len() >= 3 {
+                        Some(read_f32(
+                            graph,
+                            plan,
+                            inputs,
+                            &arena,
+                            &side_f32,
+                            node.inputs[2],
+                        )?)
+                    } else {
+                        None
+                    };
+                    let cols = w.len();
+                    ensure!(
+                        cols > 0 && x.len().is_multiple_of(cols),
+                        "LayerNorm mismatch"
+                    );
+                    let r = x.len() / cols;
+                    let mut out = vec![0.0_f32; x.len()];
+                    for row in 0..r {
+                        let base = row * cols;
+                        let mean = x[base..base + cols].iter().sum::<f32>() / (cols as f32);
+                        let var = x[base..base + cols]
+                            .iter()
+                            .map(|&v| {
+                                let d = v - mean;
+                                d * d
+                            })
+                            .sum::<f32>()
+                            / (cols as f32);
+                        let inv = 1.0 / (var + *eps).sqrt();
+                        for c in 0..cols {
+                            let mut val = (x[base + c] - mean) * inv * w[c];
+                            if let Some(ref bias) = b {
+                                val += bias[c];
+                            }
+                            out[base + c] = val;
+                        }
+                    }
+                    write_f32(
+                        graph,
+                        plan,
+                        &mut arena,
+                        &mut side_f32,
+                        node.outputs[0],
+                        &out,
+                    )?;
+                }
+
+                OpKind::LayerNormBwd { eps, has_bias } => {
+                    let dy = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[0])?;
+                    let x = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[1])?;
+                    let w = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[2])?;
+                    let cols = w.len();
+                    ensure!(
+                        cols > 0 && x.len().is_multiple_of(cols),
+                        "LayerNormBwd mismatch"
+                    );
+                    let r = x.len() / cols;
+                    let mut dx = vec![0.0_f32; x.len()];
+                    let mut dw = vec![0.0_f32; cols];
+                    let mut db = vec![0.0_f32; cols];
+                    for row in 0..r {
+                        let base = row * cols;
+                        let mean = x[base..base + cols].iter().sum::<f32>() / (cols as f32);
+                        let var = x[base..base + cols]
+                            .iter()
+                            .map(|&v| {
+                                let d = v - mean;
+                                d * d
+                            })
+                            .sum::<f32>()
+                            / (cols as f32);
+                        let inv = 1.0 / (var + *eps).sqrt();
+                        let mut sum_dy_w = 0.0_f32;
+                        let mut sum_dy_w_xh = 0.0_f32;
+                        for c in 0..cols {
+                            let xh = (x[base + c] - mean) * inv;
+                            let dyw = dy[base + c] * w[c];
+                            sum_dy_w += dyw;
+                            sum_dy_w_xh += dyw * xh;
+                            dw[c] += dy[base + c] * xh;
+                            if *has_bias {
+                                db[c] += dy[base + c];
+                            }
+                        }
+                        let inv_cols = 1.0 / (cols as f32);
+                        for c in 0..cols {
+                            let xh = (x[base + c] - mean) * inv;
+                            let dyw = dy[base + c] * w[c];
+                            dx[base + c] =
+                                inv * (dyw - sum_dy_w * inv_cols - xh * sum_dy_w_xh * inv_cols);
+                        }
+                    }
+                    write_f32(graph, plan, &mut arena, &mut side_f32, node.outputs[0], &dx)?;
+                    if let Some(&dw_id) = node.outputs.get(1) {
+                        write_f32(graph, plan, &mut arena, &mut side_f32, dw_id, &dw)?;
+                    }
+                    if *has_bias && let Some(&db_id) = node.outputs.get(2) {
+                        write_f32(graph, plan, &mut arena, &mut side_f32, db_id, &db)?;
+                    }
+                }
+
+                OpKind::Softmax { .. } => {
+                    let x = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[0])?;
+                    let cols = graph
+                        .tensor(node.inputs[0])
+                        .shape
+                        .0
+                        .last()
+                        .map_or(x.len(), |d| d.resolve(inputs.batch, inputs.seq_len).max(1));
+                    let r = x.len() / cols;
+                    let mut out = vec![0.0_f32; x.len()];
+                    for row in 0..r {
+                        let base = row * cols;
+                        let mx = x[base..base + cols]
+                            .iter()
+                            .copied()
+                            .fold(f32::NEG_INFINITY, f32::max);
+                        let mut sum = 0.0_f32;
+                        for c in 0..cols {
+                            let e = (x[base + c] - mx).exp();
+                            out[base + c] = e;
+                            sum += e;
+                        }
+                        let inv = 1.0 / sum;
+                        for c in 0..cols {
+                            out[base + c] *= inv;
+                        }
+                    }
+                    write_f32(
+                        graph,
+                        plan,
+                        &mut arena,
+                        &mut side_f32,
+                        node.outputs[0],
+                        &out,
+                    )?;
+                }
+
+                OpKind::SoftmaxBwd { .. } => {
+                    let dy = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[0])?;
+                    let y = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[1])?;
+                    let cols = graph
+                        .tensor(node.inputs[1])
+                        .shape
+                        .0
+                        .last()
+                        .map_or(y.len(), |d| d.resolve(inputs.batch, inputs.seq_len).max(1));
+                    let r = y.len() / cols;
+                    let mut dx = vec![0.0_f32; y.len()];
+                    for row in 0..r {
+                        let base = row * cols;
+                        let dot: f32 = (0..cols).map(|c| dy[base + c] * y[base + c]).sum();
+                        for c in 0..cols {
+                            dx[base + c] = y[base + c] * (dy[base + c] - dot);
+                        }
+                    }
+                    write_f32(graph, plan, &mut arena, &mut side_f32, node.outputs[0], &dx)?;
+                }
+
+                OpKind::Dropout { p, seed } => {
+                    let x = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[0])?;
+                    let scale = if *p < 1.0 { 1.0 / (1.0 - *p) } else { 0.0 };
+                    let out: Vec<f32> = x
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &v)| {
+                            if philox_uniform(*seed, i as u64) >= *p {
+                                v * scale
+                            } else {
+                                0.0
+                            }
+                        })
+                        .collect();
+                    write_f32(
+                        graph,
+                        plan,
+                        &mut arena,
+                        &mut side_f32,
+                        node.outputs[0],
+                        &out,
+                    )?;
+                }
+
+                OpKind::DropoutBwd { p, seed } => {
+                    let dy = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[0])?;
+                    let scale = if *p < 1.0 { 1.0 / (1.0 - *p) } else { 0.0 };
+                    let dx: Vec<f32> = dy
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &v)| {
+                            if philox_uniform(*seed, i as u64) >= *p {
+                                v * scale
+                            } else {
+                                0.0
+                            }
+                        })
+                        .collect();
+                    write_f32(graph, plan, &mut arena, &mut side_f32, node.outputs[0], &dx)?;
+                }
+
+                OpKind::MseLoss => {
+                    let pred = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[0])?;
+                    let target = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[1])?;
+                    ensure!(pred.len() == target.len(), "MseLoss length mismatch");
+                    let n = pred.len().max(1) as f32;
+                    let loss: f32 = pred
+                        .iter()
+                        .zip(&target)
+                        .map(|(&p, &t)| {
+                            let d = p - t;
+                            d * d
+                        })
+                        .sum::<f32>()
+                        / n;
+                    write_f32(
+                        graph,
+                        plan,
+                        &mut arena,
+                        &mut side_f32,
+                        node.outputs[0],
+                        &[loss],
+                    )?;
+                }
+
+                OpKind::MseLossBwd => {
+                    let pred = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[0])?;
+                    let target = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[1])?;
+                    let d_loss = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[2])?;
+                    let dl = d_loss.first().copied().unwrap_or(1.0);
+                    let scale = 2.0 * dl / (pred.len().max(1) as f32);
+                    let d_pred: Vec<f32> = pred
+                        .iter()
+                        .zip(&target)
+                        .map(|(&p, &t)| (p - t) * scale)
+                        .collect();
+                    write_f32(
+                        graph,
+                        plan,
+                        &mut arena,
+                        &mut side_f32,
+                        node.outputs[0],
+                        &d_pred,
+                    )?;
+                }
+
+                OpKind::Bmm { trans_a, trans_b } => {
+                    let a = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[0])?;
+                    let b = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[1])?;
+                    let a_dims: Vec<usize> = graph
+                        .tensor(node.inputs[0])
+                        .shape
+                        .0
+                        .iter()
+                        .map(|d| d.resolve(inputs.batch, inputs.seq_len).max(1))
+                        .collect();
+                    let b_dims: Vec<usize> = graph
+                        .tensor(node.inputs[1])
+                        .shape
+                        .0
+                        .iter()
+                        .map(|d| d.resolve(inputs.batch, inputs.seq_len).max(1))
+                        .collect();
+                    ensure!(a_dims.len() >= 2 && b_dims.len() >= 2, "Bmm requires >= 2D");
+                    let (a_r, a_c) = (a_dims[a_dims.len() - 2], a_dims[a_dims.len() - 1]);
+                    let (b_r, b_c) = (b_dims[b_dims.len() - 2], b_dims[b_dims.len() - 1]);
+                    let (m, k_a) = if *trans_a { (a_c, a_r) } else { (a_r, a_c) };
+                    let (k_b, n) = if *trans_b { (b_c, b_r) } else { (b_r, b_c) };
+                    ensure!(k_a == k_b, "Bmm K mismatch: {k_a} vs {k_b}");
+                    let batches = a.len() / (a_r * a_c);
+                    let mut out = vec![0.0_f32; batches * m * n];
+                    for batch in 0..batches {
+                        let a_off = batch * a_r * a_c;
+                        let b_off = batch * b_r * b_c;
+                        let c_off = batch * m * n;
+                        for i in 0..m {
+                            for j in 0..n {
+                                let mut acc = 0.0_f32;
+                                for kk in 0..k_a {
+                                    let av = if *trans_a {
+                                        a[a_off + kk * a_c + i]
+                                    } else {
+                                        a[a_off + i * a_c + kk]
+                                    };
+                                    let bv = if *trans_b {
+                                        b[b_off + j * b_c + kk]
+                                    } else {
+                                        b[b_off + kk * b_c + j]
+                                    };
+                                    acc += av * bv;
+                                }
+                                out[c_off + i * n + j] = acc;
+                            }
+                        }
+                    }
+                    write_f32(
+                        graph,
+                        plan,
+                        &mut arena,
+                        &mut side_f32,
+                        node.outputs[0],
+                        &out,
+                    )?;
+                }
+
+                OpKind::Reshape { .. }
+                | OpKind::AllReduce { .. }
+                | OpKind::AllGather { .. }
+                | OpKind::ReduceScatter { .. }
+                | OpKind::AllToAll { .. } => {
+                    let x = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[0])?;
+                    let target_len = graph
+                        .tensor(node.outputs[0])
+                        .shape
+                        .numel(inputs.batch, inputs.seq_len);
+                    let out = match x.len().cmp(&target_len) {
+                        std::cmp::Ordering::Equal => x,
+                        std::cmp::Ordering::Greater => x[..target_len].to_vec(),
+                        std::cmp::Ordering::Less => {
+                            let mut v = vec![0.0_f32; target_len];
+                            for (i, dst) in v.iter_mut().enumerate() {
+                                *dst = x[i % x.len()];
+                            }
+                            v
+                        }
+                    };
+                    write_f32(
+                        graph,
+                        plan,
+                        &mut arena,
+                        &mut side_f32,
+                        node.outputs[0],
+                        &out,
+                    )?;
+                }
+
+                OpKind::Transpose { dim0, dim1 } => {
+                    let x = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[0])?;
+                    let dims: Vec<usize> = graph
+                        .tensor(node.inputs[0])
+                        .shape
+                        .0
+                        .iter()
+                        .map(|d| d.resolve(inputs.batch, inputs.seq_len).max(1))
+                        .collect();
+                    let out = transpose_nd(&x, &dims, *dim0, *dim1)?;
+                    write_f32(
+                        graph,
+                        plan,
+                        &mut arena,
+                        &mut side_f32,
+                        node.outputs[0],
+                        &out,
+                    )?;
+                }
+
+                OpKind::Slice { axis, start, len } => {
+                    let x = read_f32(graph, plan, inputs, &arena, &side_f32, node.inputs[0])?;
+                    let dims: Vec<usize> = graph
+                        .tensor(node.inputs[0])
+                        .shape
+                        .0
+                        .iter()
+                        .map(|d| d.resolve(inputs.batch, inputs.seq_len).max(1))
+                        .collect();
+                    let out = slice_nd(&x, &dims, *axis, *start, *len)?;
+                    write_f32(
+                        graph,
+                        plan,
+                        &mut arena,
+                        &mut side_f32,
+                        node.outputs[0],
+                        &out,
+                    )?;
+                }
+
+                OpKind::Concat { axis } => {
+                    let mut parts = Vec::with_capacity(node.inputs.len());
+                    let mut shapes = Vec::with_capacity(node.inputs.len());
+                    for &tid in &node.inputs {
+                        parts.push(read_f32(graph, plan, inputs, &arena, &side_f32, tid)?);
+                        shapes.push(
+                            graph
+                                .tensor(tid)
+                                .shape
+                                .0
+                                .iter()
+                                .map(|d| d.resolve(inputs.batch, inputs.seq_len).max(1))
+                                .collect::<Vec<_>>(),
+                        );
+                    }
+                    let out = concat_nd(&parts, &shapes, *axis)?;
+                    write_f32(
+                        graph,
+                        plan,
+                        &mut arena,
+                        &mut side_f32,
+                        node.outputs[0],
+                        &out,
+                    )?;
+                }
+
+                OpKind::Custom { name, attrs, .. } => {
+                    let Some(func) = self.custom_ops.get(name) else {
+                        bail!(
+                            "ReferenceCpuBackend has no registered CustomCpuFn for custom op {name:?} (node {})",
+                            node.label
+                        );
+                    };
+                    let mut ins = Vec::with_capacity(node.inputs.len());
+                    for &tid in &node.inputs {
+                        ins.push(read_f32(graph, plan, inputs, &arena, &side_f32, tid)?);
+                    }
+                    let outs = func(&ins, attrs)?;
+                    ensure!(
+                        outs.len() == node.outputs.len(),
+                        "custom op {name:?} returned {} outputs, expected {}",
+                        outs.len(),
+                        node.outputs.len()
+                    );
+                    for (&oid, data) in node.outputs.iter().zip(outs.iter()) {
+                        write_f32(graph, plan, &mut arena, &mut side_f32, oid, data)?;
                     }
                 }
 
@@ -1989,6 +2688,344 @@ fn sdpa_bwd_f32(
                 }
             }
         }
+    }
+    Ok((dq, dk, dv))
+}
+
+fn eval_pointwise(op: PointwiseOp, args: &[f32]) -> f32 {
+    match op {
+        PointwiseOp::Neg => -args[0],
+        PointwiseOp::Abs => args[0].abs(),
+        PointwiseOp::Exp => args[0].exp(),
+        PointwiseOp::Log => args[0].ln(),
+        PointwiseOp::Sqrt => args[0].sqrt(),
+        PointwiseOp::Rsqrt => 1.0 / args[0].sqrt(),
+        PointwiseOp::Sin => args[0].sin(),
+        PointwiseOp::Cos => args[0].cos(),
+        PointwiseOp::Tanh => args[0].tanh(),
+        PointwiseOp::Sigmoid => 1.0 / (1.0 + (-args[0]).exp()),
+        PointwiseOp::Relu => args[0].max(0.0),
+        PointwiseOp::Silu => args[0] / (1.0 + (-args[0]).exp()),
+        PointwiseOp::Gelu => {
+            let x = args[0];
+            let k = 0.797_884_6_f32 * (x + 0.044_715_f32 * x * x * x);
+            0.5 * x * (1.0 + k.tanh())
+        }
+        PointwiseOp::Square => args[0] * args[0],
+        PointwiseOp::Recip => 1.0 / args[0],
+        PointwiseOp::Scale(c) => args[0] * c,
+        PointwiseOp::AddScalar(c) => args[0] + c,
+        PointwiseOp::Clamp { min, max } => args[0].clamp(min, max),
+        PointwiseOp::LeakyRelu(alpha) => {
+            if args[0] >= 0.0 {
+                args[0]
+            } else {
+                args[0] * alpha
+            }
+        }
+        PointwiseOp::Cast(_) => args[0],
+        PointwiseOp::Add => args[0] + args[1],
+        PointwiseOp::Sub => args[0] - args[1],
+        PointwiseOp::Mul => args[0] * args[1],
+        PointwiseOp::Div => args[0] / args[1],
+        PointwiseOp::Max => args[0].max(args[1]),
+        PointwiseOp::Min => args[0].min(args[1]),
+        PointwiseOp::Pow => args[0].powf(args[1]),
+        PointwiseOp::Where => {
+            if args[0] == 0.0 {
+                args[2]
+            } else {
+                args[1]
+            }
+        }
+    }
+}
+
+/// Deterministic counter-based Philox-style uniform PRNG in `[0, 1)` matching GPU/CPU lowering.
+fn philox_uniform(seed: u64, idx: u64) -> f32 {
+    let mut x = seed.wrapping_add(idx.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    let bits = (x >> 40) as u32;
+    (bits as f32) * (1.0_f32 / 16_777_216.0_f32)
+}
+
+fn normalize_axis(axis: i32, rank: usize) -> usize {
+    if rank == 0 {
+        return 0;
+    }
+    if axis < 0 {
+        rank.saturating_sub(usize::try_from(-axis).unwrap_or(1))
+    } else {
+        usize::try_from(axis).unwrap_or(0).min(rank - 1)
+    }
+}
+
+fn axis_reduce_f32(x: &[f32], dims: &[usize], op: ReduceOp, axis: i32) -> anyhow::Result<Vec<f32>> {
+    let ax = normalize_axis(axis, dims.len());
+    let outer: usize = dims[..ax].iter().product::<usize>().max(1);
+    let reduce_len = dims.get(ax).copied().unwrap_or(1).max(1);
+    let inner: usize = dims[ax + 1..].iter().product::<usize>().max(1);
+    ensure!(
+        outer * reduce_len * inner == x.len(),
+        "AxisReduce shape mismatch: {} vs {}",
+        outer * reduce_len * inner,
+        x.len()
+    );
+    let mut out = vec![0.0_f32; outer * inner];
+    for o in 0..outer {
+        for inn in 0..inner {
+            let mut acc = match op {
+                ReduceOp::Sum | ReduceOp::Mean => 0.0_f32,
+                ReduceOp::Max | ReduceOp::ArgMax => f32::NEG_INFINITY,
+                ReduceOp::Min => f32::INFINITY,
+            };
+            let mut best_idx = 0usize;
+            for r in 0..reduce_len {
+                let v = x[(o * reduce_len + r) * inner + inn];
+                match op {
+                    ReduceOp::Sum | ReduceOp::Mean => acc += v,
+                    ReduceOp::Max => acc = acc.max(v),
+                    ReduceOp::Min => acc = acc.min(v),
+                    ReduceOp::ArgMax => {
+                        if v > acc {
+                            acc = v;
+                            best_idx = r;
+                        }
+                    }
+                }
+            }
+            out[o * inner + inn] = match op {
+                ReduceOp::Mean => acc / (reduce_len as f32),
+                ReduceOp::ArgMax => best_idx as f32,
+                _ => acc,
+            };
+        }
+    }
+    Ok(out)
+}
+
+fn axis_reduce_bwd_f32(
+    dy: &[f32],
+    x: &[f32],
+    y: &[f32],
+    dims: &[usize],
+    op: ReduceOp,
+    axis: i32,
+    reduce_len: usize,
+) -> anyhow::Result<Vec<f32>> {
+    let ax = normalize_axis(axis, dims.len());
+    let outer: usize = dims[..ax].iter().product::<usize>().max(1);
+    let rlen = dims.get(ax).copied().unwrap_or(reduce_len).max(1);
+    let inner: usize = dims[ax + 1..].iter().product::<usize>().max(1);
+    ensure!(
+        outer * rlen * inner == x.len(),
+        "AxisReduceBwd input shape mismatch"
+    );
+    let mut dx = vec![0.0_f32; x.len()];
+    let inv = 1.0 / (rlen as f32);
+    for o in 0..outer {
+        for inn in 0..inner {
+            let g = dy[o * inner + inn];
+            let target_y = y[o * inner + inn];
+            match op {
+                ReduceOp::Sum => {
+                    for r in 0..rlen {
+                        dx[(o * rlen + r) * inner + inn] = g;
+                    }
+                }
+                ReduceOp::Mean => {
+                    for r in 0..rlen {
+                        dx[(o * rlen + r) * inner + inn] = g * inv;
+                    }
+                }
+                ReduceOp::Max | ReduceOp::Min => {
+                    let mut count = 0usize;
+                    for r in 0..rlen {
+                        if (x[(o * rlen + r) * inner + inn] - target_y).abs() <= 1e-7 {
+                            count += 1;
+                        }
+                    }
+                    let share = if count > 0 { g / (count as f32) } else { 0.0 };
+                    for r in 0..rlen {
+                        if (x[(o * rlen + r) * inner + inn] - target_y).abs() <= 1e-7 {
+                            dx[(o * rlen + r) * inner + inn] = share;
+                        }
+                    }
+                }
+                ReduceOp::ArgMax => {}
+            }
+        }
+    }
+    Ok(dx)
+}
+
+fn transpose_nd(
+    x: &[f32],
+    shape: &[usize],
+    axis0: usize,
+    axis1: usize,
+) -> anyhow::Result<Vec<f32>> {
+    let rank = shape.len();
+    ensure!(axis0 < rank && axis1 < rank, "Transpose dims out of bounds");
+    if axis0 == axis1 {
+        return Ok(x.to_vec());
+    }
+    let mut out_dims = shape.to_vec();
+    out_dims.swap(axis0, axis1);
+    let mut in_strides = vec![1usize; rank];
+    let mut out_strides = vec![1usize; rank];
+    for i in (0..rank.saturating_sub(1)).rev() {
+        in_strides[i] = in_strides[i + 1] * shape[i + 1];
+        out_strides[i] = out_strides[i + 1] * out_dims[i + 1];
+    }
+    let mut out = vec![0.0_f32; x.len()];
+    let mut coord = vec![0usize; rank];
+    for (flat, &val) in x.iter().enumerate() {
+        let mut rem = flat;
+        for d in 0..rank {
+            coord[d] = rem / in_strides[d];
+            rem %= in_strides[d];
+        }
+        coord.swap(axis0, axis1);
+        let dst: usize = coord.iter().zip(&out_strides).map(|(&c, &s)| c * s).sum();
+        out[dst] = val;
+    }
+    Ok(out)
+}
+
+fn slice_nd(
+    x: &[f32],
+    dims: &[usize],
+    axis: usize,
+    start: usize,
+    len: usize,
+) -> anyhow::Result<Vec<f32>> {
+    ensure!(axis < dims.len(), "Slice axis out of bounds");
+    ensure!(start + len <= dims[axis], "Slice range exceeds axis dim");
+    let outer: usize = dims[..axis].iter().product::<usize>().max(1);
+    let ax_dim = dims[axis];
+    let inner: usize = dims[axis + 1..].iter().product::<usize>().max(1);
+    let mut out = Vec::with_capacity(outer * len * inner);
+    for o in 0..outer {
+        let base = (o * ax_dim + start) * inner;
+        out.extend_from_slice(&x[base..base + len * inner]);
+    }
+    Ok(out)
+}
+
+fn concat_nd(parts: &[Vec<f32>], shapes: &[Vec<usize>], axis: usize) -> anyhow::Result<Vec<f32>> {
+    ensure!(!parts.is_empty(), "Concat requires >= 1 input");
+    let rank = shapes[0].len();
+    ensure!(axis < rank, "Concat axis out of bounds");
+    let outer: usize = shapes[0][..axis].iter().product::<usize>().max(1);
+    let inner: usize = shapes[0][axis + 1..].iter().product::<usize>().max(1);
+    let total_ax: usize = shapes.iter().map(|s| s[axis]).sum();
+    let mut out = Vec::with_capacity(outer * total_ax * inner);
+    for o in 0..outer {
+        for (p, s) in parts.iter().zip(shapes) {
+            let chunk = s[axis] * inner;
+            let off = o * chunk;
+            out.extend_from_slice(&p[off..off + chunk]);
+        }
+    }
+    Ok(out)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "varlen packed SDPA reference mirrors canonical FlashAttention varlen signature"
+)]
+fn sdpa_varlen_f32(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    cu_seqlens: &[u32],
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    causal: bool,
+    sliding_window: Option<usize>,
+) -> anyhow::Result<Vec<f32>> {
+    ensure!(cu_seqlens.len() >= 2, "cu_seqlens must have >= 2 entries");
+    let total_tokens = cu_seqlens[cu_seqlens.len() - 1] as usize;
+    let q_stride = num_q_heads * head_dim;
+    let kv_stride = num_kv_heads * head_dim;
+    let mut out = vec![0.0_f32; total_tokens * q_stride];
+    for b in 0..cu_seqlens.len() - 1 {
+        let s0 = cu_seqlens[b] as usize;
+        let s1 = cu_seqlens[b + 1] as usize;
+        if s1 <= s0 {
+            continue;
+        }
+        let slen = s1 - s0;
+        let sub = sdpa_f32(
+            &q[s0 * q_stride..s1 * q_stride],
+            &k[s0 * kv_stride..s1 * kv_stride],
+            &v[s0 * kv_stride..s1 * kv_stride],
+            1,
+            slen,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            causal,
+            sliding_window,
+        )?;
+        out[s0 * q_stride..s1 * q_stride].copy_from_slice(&sub);
+    }
+    Ok(out)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::similar_names,
+    reason = "varlen packed SDPA backward reference mirrors canonical FlashAttention varlen signature"
+)]
+fn sdpa_varlen_bwd_f32(
+    d_out: &[f32],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    out: &[f32],
+    cu_seqlens: &[u32],
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    causal: bool,
+    sliding_window: Option<usize>,
+) -> anyhow::Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+    ensure!(cu_seqlens.len() >= 2, "cu_seqlens must have >= 2 entries");
+    let total_tokens = cu_seqlens[cu_seqlens.len() - 1] as usize;
+    let q_stride = num_q_heads * head_dim;
+    let kv_stride = num_kv_heads * head_dim;
+    let mut dq = vec![0.0_f32; total_tokens * q_stride];
+    let mut dk = vec![0.0_f32; total_tokens * kv_stride];
+    let mut dv = vec![0.0_f32; total_tokens * kv_stride];
+    for b in 0..cu_seqlens.len() - 1 {
+        let s0 = cu_seqlens[b] as usize;
+        let s1 = cu_seqlens[b + 1] as usize;
+        if s1 <= s0 {
+            continue;
+        }
+        let slen = s1 - s0;
+        let (sub_dq, sub_dk, sub_dv) = sdpa_bwd_f32(
+            &d_out[s0 * q_stride..s1 * q_stride],
+            &q[s0 * q_stride..s1 * q_stride],
+            &k[s0 * kv_stride..s1 * kv_stride],
+            &v[s0 * kv_stride..s1 * kv_stride],
+            &out[s0 * q_stride..s1 * q_stride],
+            1,
+            slen,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            causal,
+            sliding_window,
+        )?;
+        dq[s0 * q_stride..s1 * q_stride].copy_from_slice(&sub_dq);
+        dk[s0 * kv_stride..s1 * kv_stride].copy_from_slice(&sub_dk);
+        dv[s0 * kv_stride..s1 * kv_stride].copy_from_slice(&sub_dv);
     }
     Ok((dq, dk, dv))
 }

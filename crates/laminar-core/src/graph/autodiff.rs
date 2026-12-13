@@ -21,7 +21,10 @@ use serde::{Deserialize, Serialize};
 use crate::TargetSpec;
 
 use super::{
-    ir::{BufferKind, DType, Dim, MemoryTier, ModelGraph, OpKind, Shape, StreamId, TensorId},
+    ir::{
+        BufferKind, DType, Dim, MemoryTier, ModelGraph, OpKind, PointwiseOp, Shape, StreamId,
+        TensorId,
+    },
     planner::{MemoryPlan, plan_memory},
 };
 
@@ -524,6 +527,24 @@ fn build_training_graph_pass(
         let produces_loss = fwd_node.outputs.contains(&loss_tensor);
         if produces_loss {
             loss_seeded = true;
+            if !matches!(fwd_node.op, OpKind::CrossEntropyLoss { .. })
+                && !grads.contains_key(&loss_tensor)
+            {
+                let ldesc = forward.tensor(loss_tensor);
+                let ones = g.add_activation(
+                    format!("{}.d_loss_seed", ldesc.name),
+                    ldesc.dtype,
+                    ldesc.shape.clone(),
+                );
+                g.add_node(
+                    OpKind::Fill { value: 1.0 },
+                    Vec::new(),
+                    vec![ones],
+                    fwd_node.layer,
+                    format!("{}_seed_ones", fwd_node.label),
+                );
+                grads.insert(loss_tensor, ones);
+            }
         }
 
         // Skip nodes that have no gradient flowing into any output (unless it is the loss op itself).
@@ -643,7 +664,7 @@ fn build_training_graph_pass(
                 in_features,
                 out_features,
                 weight_dtype,
-                ..
+                has_bias,
             } => {
                 let x_id = fwd_node.inputs[0];
                 let w_id = fwd_node.inputs[1];
@@ -695,6 +716,27 @@ fn build_training_graph_pass(
                         format!("{lbl}_bwd_w"),
                     );
                     accumulate_grad(&mut g, &mut grads, w_id, d_w, layer, lbl);
+                }
+                if *has_bias && fwd_node.inputs.len() >= 3 {
+                    let b_id = fwd_node.inputs[2];
+                    if needs_grad[b_id.index()] {
+                        let bdesc = forward.tensor(b_id);
+                        let d_b = g.add_gradient(
+                            format!("{}.grad", bdesc.name),
+                            bdesc.dtype,
+                            bdesc.shape.clone(),
+                        );
+                        g.add_node(
+                            OpKind::BiasBwd {
+                                features: *out_features,
+                            },
+                            vec![d_y],
+                            vec![d_b],
+                            layer,
+                            format!("{lbl}_bwd_b"),
+                        );
+                        accumulate_grad(&mut g, &mut grads, b_id, d_b, layer, lbl);
+                    }
                 }
             }
 
@@ -991,6 +1033,7 @@ fn build_training_graph_pass(
                 head_dim,
                 causal,
                 sliding_window,
+                varlen,
                 ..
             } => {
                 let q_id = fwd_node.inputs[0];
@@ -1022,6 +1065,10 @@ fn build_training_graph_pass(
                     vdesc.dtype,
                     vdesc.shape.clone(),
                 );
+                let mut bwd_inputs = vec![d_out, q_ref, k_ref, v_ref, out_ref];
+                if *varlen && fwd_node.inputs.len() >= 5 {
+                    bwd_inputs.push(fwd_node.inputs[4]);
+                }
                 g.add_node(
                     OpKind::SdpaBwd {
                         num_q_heads: *num_q_heads,
@@ -1029,8 +1076,9 @@ fn build_training_graph_pass(
                         head_dim: *head_dim,
                         causal: *causal,
                         sliding_window: *sliding_window,
+                        varlen: *varlen,
                     },
-                    vec![d_out, q_ref, k_ref, v_ref, out_ref],
+                    bwd_inputs,
                     vec![d_q, d_k, d_v],
                     layer,
                     format!("{lbl}_bwd"),
@@ -1082,6 +1130,728 @@ fn build_training_graph_pass(
                     && needs_grad[x_id.index()]
                 {
                     accumulate_grad(&mut g, &mut grads, x_id, d_y, layer, lbl);
+                }
+            }
+
+            OpKind::Fill { .. } => {}
+
+            OpKind::MseLoss => {
+                let pred_id = fwd_node.inputs[0];
+                let target_id = fwd_node.inputs[1];
+                let Some(&d_loss) = grads.get(&fwd_node.outputs[0]) else {
+                    continue;
+                };
+                if needs_grad[pred_id.index()] {
+                    let pred_ref = resolve_fwd(pred_id, &mut saved_fwd_activations);
+                    let pdesc = forward.tensor(pred_id);
+                    let d_pred = g.add_activation(
+                        format!("{}.grad_{}", pdesc.name, g.nodes.len()),
+                        pdesc.dtype,
+                        pdesc.shape.clone(),
+                    );
+                    g.add_node(
+                        OpKind::MseLossBwd,
+                        vec![pred_ref, target_id, d_loss],
+                        vec![d_pred],
+                        layer,
+                        format!("{lbl}_bwd"),
+                    );
+                    accumulate_grad(&mut g, &mut grads, pred_id, d_pred, layer, lbl);
+                }
+            }
+
+            OpKind::LayerNorm { eps, has_bias } => {
+                let x_id = fwd_node.inputs[0];
+                let w_id = fwd_node.inputs[1];
+                let Some(&d_y) = grads.get(&fwd_node.outputs[0]) else {
+                    continue;
+                };
+                let x_ref = resolve_fwd(x_id, &mut saved_fwd_activations);
+                let xdesc = forward.tensor(x_id);
+                let wdesc = forward.tensor(w_id);
+                let d_x = g.add_activation(
+                    format!("{}.grad_{}", xdesc.name, g.nodes.len()),
+                    xdesc.dtype,
+                    xdesc.shape.clone(),
+                );
+                let d_w = g.add_gradient(
+                    format!("{}.grad", wdesc.name),
+                    wdesc.dtype,
+                    wdesc.shape.clone(),
+                );
+                let mut outs = vec![d_x, d_w];
+                let d_b_opt = if *has_bias && fwd_node.inputs.len() >= 3 {
+                    let b_id = fwd_node.inputs[2];
+                    let bdesc = forward.tensor(b_id);
+                    let d_b = g.add_gradient(
+                        format!("{}.grad", bdesc.name),
+                        bdesc.dtype,
+                        bdesc.shape.clone(),
+                    );
+                    outs.push(d_b);
+                    Some((b_id, d_b))
+                } else {
+                    None
+                };
+                g.add_node(
+                    OpKind::LayerNormBwd {
+                        eps: *eps,
+                        has_bias: *has_bias,
+                    },
+                    vec![d_y, x_ref, w_id],
+                    outs,
+                    layer,
+                    format!("{lbl}_bwd"),
+                );
+                if needs_grad[x_id.index()] {
+                    accumulate_grad(&mut g, &mut grads, x_id, d_x, layer, lbl);
+                }
+                if needs_grad[w_id.index()] {
+                    accumulate_grad(&mut g, &mut grads, w_id, d_w, layer, lbl);
+                }
+                if let Some((b_id, d_b)) = d_b_opt
+                    && needs_grad[b_id.index()]
+                {
+                    accumulate_grad(&mut g, &mut grads, b_id, d_b, layer, lbl);
+                }
+            }
+
+            OpKind::Softmax { axis } => {
+                let x_id = fwd_node.inputs[0];
+                let y_id = fwd_node.outputs[0];
+                let Some(&d_y) = grads.get(&y_id) else {
+                    continue;
+                };
+                if needs_grad[x_id.index()] {
+                    let y_ref = resolve_fwd(y_id, &mut saved_fwd_activations);
+                    let xdesc = forward.tensor(x_id);
+                    let d_x = g.add_activation(
+                        format!("{}.grad_{}", xdesc.name, g.nodes.len()),
+                        xdesc.dtype,
+                        xdesc.shape.clone(),
+                    );
+                    g.add_node(
+                        OpKind::SoftmaxBwd { axis: *axis },
+                        vec![d_y, y_ref],
+                        vec![d_x],
+                        layer,
+                        format!("{lbl}_bwd"),
+                    );
+                    accumulate_grad(&mut g, &mut grads, x_id, d_x, layer, lbl);
+                }
+            }
+
+            OpKind::Dropout { p, seed } => {
+                let x_id = fwd_node.inputs[0];
+                let Some(&d_y) = grads.get(&fwd_node.outputs[0]) else {
+                    continue;
+                };
+                if needs_grad[x_id.index()] {
+                    let xdesc = forward.tensor(x_id);
+                    let d_x = g.add_activation(
+                        format!("{}.grad_{}", xdesc.name, g.nodes.len()),
+                        xdesc.dtype,
+                        xdesc.shape.clone(),
+                    );
+                    g.add_node(
+                        OpKind::DropoutBwd { p: *p, seed: *seed },
+                        vec![d_y],
+                        vec![d_x],
+                        layer,
+                        format!("{lbl}_bwd"),
+                    );
+                    accumulate_grad(&mut g, &mut grads, x_id, d_x, layer, lbl);
+                }
+            }
+
+            OpKind::AxisReduce { op, axis, .. } => {
+                let x_id = fwd_node.inputs[0];
+                let y_id = fwd_node.outputs[0];
+                let Some(&d_y) = grads.get(&y_id) else {
+                    continue;
+                };
+                if needs_grad[x_id.index()] {
+                    let x_ref = resolve_fwd(x_id, &mut saved_fwd_activations);
+                    let y_ref = resolve_fwd(y_id, &mut saved_fwd_activations);
+                    let xdesc = forward.tensor(x_id);
+                    let rank = xdesc.shape.rank();
+                    let norm_axis = if *axis < 0 {
+                        rank.saturating_sub(usize::try_from(-*axis).unwrap_or(1))
+                    } else {
+                        usize::try_from(*axis)
+                            .unwrap_or(0)
+                            .min(rank.saturating_sub(1))
+                    };
+                    let reduce_len = xdesc
+                        .shape
+                        .0
+                        .get(norm_axis)
+                        .map_or(1, |d| d.resolve(cfg.batch, cfg.seq_len).max(1));
+                    let d_x = g.add_activation(
+                        format!("{}.grad_{}", xdesc.name, g.nodes.len()),
+                        xdesc.dtype,
+                        xdesc.shape.clone(),
+                    );
+                    g.add_node(
+                        OpKind::AxisReduceBwd {
+                            op: *op,
+                            axis: *axis,
+                            reduce_len,
+                        },
+                        vec![d_y, x_ref, y_ref],
+                        vec![d_x],
+                        layer,
+                        format!("{lbl}_bwd"),
+                    );
+                    accumulate_grad(&mut g, &mut grads, x_id, d_x, layer, lbl);
+                }
+            }
+
+            OpKind::Unary { op } => {
+                let x_id = fwd_node.inputs[0];
+                let y_id = fwd_node.outputs[0];
+                let Some(&d_y) = grads.get(&y_id) else {
+                    continue;
+                };
+                if needs_grad[x_id.index()] {
+                    let x_ref = resolve_fwd(x_id, &mut saved_fwd_activations);
+                    let y_ref = resolve_fwd(y_id, &mut saved_fwd_activations);
+                    let xdesc = forward.tensor(x_id);
+                    let d_x = emit_unary_bwd(
+                        &mut g,
+                        *op,
+                        d_y,
+                        x_ref,
+                        y_ref,
+                        xdesc.dtype,
+                        &xdesc.shape,
+                        layer,
+                        lbl,
+                    )?;
+                    accumulate_grad(&mut g, &mut grads, x_id, d_x, layer, lbl);
+                }
+            }
+
+            OpKind::Binary { op } => {
+                let lhs_id = fwd_node.inputs[0];
+                let rhs_id = fwd_node.inputs[1];
+                let y_id = fwd_node.outputs[0];
+                let Some(&d_y) = grads.get(&y_id) else {
+                    continue;
+                };
+                let lhs_ref = resolve_fwd(lhs_id, &mut saved_fwd_activations);
+                let rhs_ref = resolve_fwd(rhs_id, &mut saved_fwd_activations);
+                let y_ref = resolve_fwd(y_id, &mut saved_fwd_activations);
+                let ldesc = forward.tensor(lhs_id).clone();
+                let rdesc = forward.tensor(rhs_id).clone();
+                match op {
+                    PointwiseOp::Add => {
+                        if needs_grad[lhs_id.index()] {
+                            accumulate_grad(&mut g, &mut grads, lhs_id, d_y, layer, lbl);
+                        }
+                        if needs_grad[rhs_id.index()] {
+                            accumulate_grad(&mut g, &mut grads, rhs_id, d_y, layer, lbl);
+                        }
+                    }
+                    PointwiseOp::Sub => {
+                        if needs_grad[lhs_id.index()] {
+                            accumulate_grad(&mut g, &mut grads, lhs_id, d_y, layer, lbl);
+                        }
+                        if needs_grad[rhs_id.index()] {
+                            let neg_dy = g.add_activation(
+                                format!("{}.grad_{}", rdesc.name, g.nodes.len()),
+                                rdesc.dtype,
+                                rdesc.shape.clone(),
+                            );
+                            g.add_node(
+                                OpKind::Unary {
+                                    op: PointwiseOp::Neg,
+                                },
+                                vec![d_y],
+                                vec![neg_dy],
+                                layer,
+                                format!("{lbl}_bwd_rhs"),
+                            );
+                            accumulate_grad(&mut g, &mut grads, rhs_id, neg_dy, layer, lbl);
+                        }
+                    }
+                    PointwiseOp::Mul => {
+                        if needs_grad[lhs_id.index()] {
+                            let d_lhs = g.add_activation(
+                                format!("{}.grad_{}", ldesc.name, g.nodes.len()),
+                                ldesc.dtype,
+                                ldesc.shape.clone(),
+                            );
+                            g.add_node(
+                                OpKind::Mul,
+                                vec![d_y, rhs_ref],
+                                vec![d_lhs],
+                                layer,
+                                format!("{lbl}_bwd_lhs"),
+                            );
+                            accumulate_grad(&mut g, &mut grads, lhs_id, d_lhs, layer, lbl);
+                        }
+                        if needs_grad[rhs_id.index()] {
+                            let d_rhs = g.add_activation(
+                                format!("{}.grad_{}", rdesc.name, g.nodes.len()),
+                                rdesc.dtype,
+                                rdesc.shape.clone(),
+                            );
+                            g.add_node(
+                                OpKind::Mul,
+                                vec![d_y, lhs_ref],
+                                vec![d_rhs],
+                                layer,
+                                format!("{lbl}_bwd_rhs"),
+                            );
+                            accumulate_grad(&mut g, &mut grads, rhs_id, d_rhs, layer, lbl);
+                        }
+                    }
+                    PointwiseOp::Div => {
+                        if needs_grad[lhs_id.index()] {
+                            let d_lhs = g.add_activation(
+                                format!("{}.grad_{}", ldesc.name, g.nodes.len()),
+                                ldesc.dtype,
+                                ldesc.shape.clone(),
+                            );
+                            g.add_node(
+                                OpKind::Binary {
+                                    op: PointwiseOp::Div,
+                                },
+                                vec![d_y, rhs_ref],
+                                vec![d_lhs],
+                                layer,
+                                format!("{lbl}_bwd_lhs"),
+                            );
+                            accumulate_grad(&mut g, &mut grads, lhs_id, d_lhs, layer, lbl);
+                        }
+                        if needs_grad[rhs_id.index()] {
+                            // d_rhs = -d_y * y / rhs
+                            let prod = g.add_activation(
+                                format!("{}.bwd_div_p_{}", rdesc.name, g.nodes.len()),
+                                rdesc.dtype,
+                                rdesc.shape.clone(),
+                            );
+                            g.add_node(
+                                OpKind::Mul,
+                                vec![d_y, y_ref],
+                                vec![prod],
+                                layer,
+                                format!("{lbl}_bwd_rhs_mul"),
+                            );
+                            let q = g.add_activation(
+                                format!("{}.bwd_div_q_{}", rdesc.name, g.nodes.len()),
+                                rdesc.dtype,
+                                rdesc.shape.clone(),
+                            );
+                            g.add_node(
+                                OpKind::Binary {
+                                    op: PointwiseOp::Div,
+                                },
+                                vec![prod, rhs_ref],
+                                vec![q],
+                                layer,
+                                format!("{lbl}_bwd_rhs_div"),
+                            );
+                            let d_rhs = g.add_activation(
+                                format!("{}.grad_{}", rdesc.name, g.nodes.len()),
+                                rdesc.dtype,
+                                rdesc.shape.clone(),
+                            );
+                            g.add_node(
+                                OpKind::Unary {
+                                    op: PointwiseOp::Neg,
+                                },
+                                vec![q],
+                                vec![d_rhs],
+                                layer,
+                                format!("{lbl}_bwd_rhs_neg"),
+                            );
+                            accumulate_grad(&mut g, &mut grads, rhs_id, d_rhs, layer, lbl);
+                        }
+                    }
+                    other => {
+                        bail!(
+                            "autodiff does not yet have a binary backward rule for {} (node {lbl})",
+                            other.label()
+                        );
+                    }
+                }
+            }
+
+            OpKind::Where => {
+                let cond_id = fwd_node.inputs[0];
+                let a_id = fwd_node.inputs[1];
+                let b_id = fwd_node.inputs[2];
+                let Some(&d_y) = grads.get(&fwd_node.outputs[0]) else {
+                    continue;
+                };
+                let zeros = g.add_activation(
+                    format!("{lbl}.zeros_{}", g.nodes.len()),
+                    forward.tensor(a_id).dtype,
+                    forward.tensor(a_id).shape.clone(),
+                );
+                g.add_node(
+                    OpKind::Fill { value: 0.0 },
+                    Vec::new(),
+                    vec![zeros],
+                    layer,
+                    format!("{lbl}_bwd_zeros"),
+                );
+                if needs_grad[a_id.index()] {
+                    let adesc = forward.tensor(a_id);
+                    let d_a = g.add_activation(
+                        format!("{}.grad_{}", adesc.name, g.nodes.len()),
+                        adesc.dtype,
+                        adesc.shape.clone(),
+                    );
+                    g.add_node(
+                        OpKind::Where,
+                        vec![cond_id, d_y, zeros],
+                        vec![d_a],
+                        layer,
+                        format!("{lbl}_bwd_a"),
+                    );
+                    accumulate_grad(&mut g, &mut grads, a_id, d_a, layer, lbl);
+                }
+                if needs_grad[b_id.index()] {
+                    let bdesc = forward.tensor(b_id);
+                    let d_b = g.add_activation(
+                        format!("{}.grad_{}", bdesc.name, g.nodes.len()),
+                        bdesc.dtype,
+                        bdesc.shape.clone(),
+                    );
+                    g.add_node(
+                        OpKind::Where,
+                        vec![cond_id, zeros, d_y],
+                        vec![d_b],
+                        layer,
+                        format!("{lbl}_bwd_b"),
+                    );
+                    accumulate_grad(&mut g, &mut grads, b_id, d_b, layer, lbl);
+                }
+            }
+
+            OpKind::Bmm { trans_a, trans_b } => {
+                let a_id = fwd_node.inputs[0];
+                let b_id = fwd_node.inputs[1];
+                let Some(&d_c) = grads.get(&fwd_node.outputs[0]) else {
+                    continue;
+                };
+                let a_ref = resolve_fwd(a_id, &mut saved_fwd_activations);
+                let b_ref = resolve_fwd(b_id, &mut saved_fwd_activations);
+                if needs_grad[a_id.index()] {
+                    let adesc = forward.tensor(a_id);
+                    let d_a = g.add_activation(
+                        format!("{}.grad_{}", adesc.name, g.nodes.len()),
+                        adesc.dtype,
+                        adesc.shape.clone(),
+                    );
+                    let (lhs, rhs, ta, tb) = if *trans_a {
+                        // C = A^T @ op(B) => dA = op(B) @ dC^T
+                        (b_ref, d_c, *trans_b, true)
+                    } else {
+                        // C = A @ op(B) => dA = dC @ op(B)^T
+                        (d_c, b_ref, false, !*trans_b)
+                    };
+                    g.add_node(
+                        OpKind::Bmm {
+                            trans_a: ta,
+                            trans_b: tb,
+                        },
+                        vec![lhs, rhs],
+                        vec![d_a],
+                        layer,
+                        format!("{lbl}_bwd_a"),
+                    );
+                    accumulate_grad(&mut g, &mut grads, a_id, d_a, layer, lbl);
+                }
+                if needs_grad[b_id.index()] {
+                    let bdesc = forward.tensor(b_id);
+                    let d_b = g.add_activation(
+                        format!("{}.grad_{}", bdesc.name, g.nodes.len()),
+                        bdesc.dtype,
+                        bdesc.shape.clone(),
+                    );
+                    let (lhs, rhs, ta, tb) = if *trans_b {
+                        // C = op(A) @ B^T => dB = dC^T @ op(A)
+                        (d_c, a_ref, true, *trans_a)
+                    } else {
+                        // C = op(A) @ B => dB = op(A)^T @ dC
+                        (a_ref, d_c, !*trans_a, false)
+                    };
+                    g.add_node(
+                        OpKind::Bmm {
+                            trans_a: ta,
+                            trans_b: tb,
+                        },
+                        vec![lhs, rhs],
+                        vec![d_b],
+                        layer,
+                        format!("{lbl}_bwd_b"),
+                    );
+                    accumulate_grad(&mut g, &mut grads, b_id, d_b, layer, lbl);
+                }
+            }
+
+            OpKind::Reshape { .. } => {
+                let x_id = fwd_node.inputs[0];
+                let Some(&d_y) = grads.get(&fwd_node.outputs[0]) else {
+                    continue;
+                };
+                if needs_grad[x_id.index()] {
+                    let xdesc = forward.tensor(x_id);
+                    let d_x = g.add_activation(
+                        format!("{}.grad_{}", xdesc.name, g.nodes.len()),
+                        xdesc.dtype,
+                        xdesc.shape.clone(),
+                    );
+                    g.add_node(
+                        OpKind::Reshape {
+                            target_shape: xdesc.shape.clone(),
+                        },
+                        vec![d_y],
+                        vec![d_x],
+                        layer,
+                        format!("{lbl}_bwd"),
+                    );
+                    accumulate_grad(&mut g, &mut grads, x_id, d_x, layer, lbl);
+                }
+            }
+
+            OpKind::Transpose { dim0, dim1 } => {
+                let x_id = fwd_node.inputs[0];
+                let Some(&d_y) = grads.get(&fwd_node.outputs[0]) else {
+                    continue;
+                };
+                if needs_grad[x_id.index()] {
+                    let xdesc = forward.tensor(x_id);
+                    let d_x = g.add_activation(
+                        format!("{}.grad_{}", xdesc.name, g.nodes.len()),
+                        xdesc.dtype,
+                        xdesc.shape.clone(),
+                    );
+                    g.add_node(
+                        OpKind::Transpose {
+                            dim0: *dim0,
+                            dim1: *dim1,
+                        },
+                        vec![d_y],
+                        vec![d_x],
+                        layer,
+                        format!("{lbl}_bwd"),
+                    );
+                    accumulate_grad(&mut g, &mut grads, x_id, d_x, layer, lbl);
+                }
+            }
+
+            OpKind::Concat { axis } => {
+                let Some(&d_y) = grads.get(&fwd_node.outputs[0]) else {
+                    continue;
+                };
+                let mut offset = 0usize;
+                for (i, &in_id) in fwd_node.inputs.iter().enumerate() {
+                    let idesc = forward.tensor(in_id);
+                    let len = idesc
+                        .shape
+                        .0
+                        .get(*axis)
+                        .map_or(1, |d| d.resolve(cfg.batch, cfg.seq_len));
+                    if needs_grad[in_id.index()] {
+                        let d_in = g.add_activation(
+                            format!("{}.grad_{}", idesc.name, g.nodes.len()),
+                            idesc.dtype,
+                            idesc.shape.clone(),
+                        );
+                        g.add_node(
+                            OpKind::Slice {
+                                axis: *axis,
+                                start: offset,
+                                len,
+                            },
+                            vec![d_y],
+                            vec![d_in],
+                            layer,
+                            format!("{lbl}_bwd_{i}"),
+                        );
+                        accumulate_grad(&mut g, &mut grads, in_id, d_in, layer, lbl);
+                    }
+                    offset += len;
+                }
+            }
+
+            OpKind::AllReduce { world_size } => {
+                let x_id = fwd_node.inputs[0];
+                let Some(&d_y) = grads.get(&fwd_node.outputs[0]) else {
+                    continue;
+                };
+                if needs_grad[x_id.index()] {
+                    let xdesc = forward.tensor(x_id);
+                    let d_x = g.add_activation(
+                        format!("{}.grad_{}", xdesc.name, g.nodes.len()),
+                        xdesc.dtype,
+                        xdesc.shape.clone(),
+                    );
+                    g.add_node_on_stream(
+                        OpKind::AllReduce {
+                            world_size: *world_size,
+                        },
+                        vec![d_y],
+                        vec![d_x],
+                        layer,
+                        StreamId::COMM,
+                        format!("{lbl}_bwd"),
+                    );
+                    accumulate_grad(&mut g, &mut grads, x_id, d_x, layer, lbl);
+                }
+            }
+
+            OpKind::AllGather { world_size, axis } => {
+                let x_id = fwd_node.inputs[0];
+                let Some(&d_y) = grads.get(&fwd_node.outputs[0]) else {
+                    continue;
+                };
+                if needs_grad[x_id.index()] {
+                    let xdesc = forward.tensor(x_id);
+                    let d_x = g.add_activation(
+                        format!("{}.grad_{}", xdesc.name, g.nodes.len()),
+                        xdesc.dtype,
+                        xdesc.shape.clone(),
+                    );
+                    g.add_node_on_stream(
+                        OpKind::ReduceScatter {
+                            world_size: *world_size,
+                            axis: *axis,
+                        },
+                        vec![d_y],
+                        vec![d_x],
+                        layer,
+                        StreamId::COMM,
+                        format!("{lbl}_bwd"),
+                    );
+                    accumulate_grad(&mut g, &mut grads, x_id, d_x, layer, lbl);
+                }
+            }
+
+            OpKind::ReduceScatter { world_size, axis } => {
+                let x_id = fwd_node.inputs[0];
+                let Some(&d_y) = grads.get(&fwd_node.outputs[0]) else {
+                    continue;
+                };
+                if needs_grad[x_id.index()] {
+                    let xdesc = forward.tensor(x_id);
+                    let d_x = g.add_activation(
+                        format!("{}.grad_{}", xdesc.name, g.nodes.len()),
+                        xdesc.dtype,
+                        xdesc.shape.clone(),
+                    );
+                    g.add_node_on_stream(
+                        OpKind::AllGather {
+                            world_size: *world_size,
+                            axis: *axis,
+                        },
+                        vec![d_y],
+                        vec![d_x],
+                        layer,
+                        StreamId::COMM,
+                        format!("{lbl}_bwd"),
+                    );
+                    accumulate_grad(&mut g, &mut grads, x_id, d_x, layer, lbl);
+                }
+            }
+
+            OpKind::AllToAll {
+                world_size,
+                split_axis,
+                concat_axis,
+            } => {
+                let x_id = fwd_node.inputs[0];
+                let Some(&d_y) = grads.get(&fwd_node.outputs[0]) else {
+                    continue;
+                };
+                if needs_grad[x_id.index()] {
+                    let xdesc = forward.tensor(x_id);
+                    let d_x = g.add_activation(
+                        format!("{}.grad_{}", xdesc.name, g.nodes.len()),
+                        xdesc.dtype,
+                        xdesc.shape.clone(),
+                    );
+                    g.add_node_on_stream(
+                        OpKind::AllToAll {
+                            world_size: *world_size,
+                            split_axis: *concat_axis,
+                            concat_axis: *split_axis,
+                        },
+                        vec![d_y],
+                        vec![d_x],
+                        layer,
+                        StreamId::COMM,
+                        format!("{lbl}_bwd"),
+                    );
+                    accumulate_grad(&mut g, &mut grads, x_id, d_x, layer, lbl);
+                }
+            }
+
+            OpKind::Custom {
+                name,
+                attrs,
+                vjp_op,
+            } => {
+                let Some(bwd_name) = vjp_op else {
+                    bail!(
+                        "custom op {name:?} (node {lbl}) has no vjp_op registered; \
+                         supply vjp_op or freeze upstream parameters"
+                    );
+                };
+                let mut bwd_inputs: Vec<TensorId> = Vec::new();
+                for &oid in &fwd_node.outputs {
+                    if let Some(&dy) = grads.get(&oid) {
+                        bwd_inputs.push(dy);
+                    }
+                }
+                for &iid in &fwd_node.inputs {
+                    bwd_inputs.push(resolve_fwd(iid, &mut saved_fwd_activations));
+                }
+                for &oid in &fwd_node.outputs {
+                    bwd_inputs.push(resolve_fwd(oid, &mut saved_fwd_activations));
+                }
+                let mut bwd_outputs: Vec<TensorId> = Vec::new();
+                let mut grad_targets: Vec<TensorId> = Vec::new();
+                for &iid in &fwd_node.inputs {
+                    if needs_grad[iid.index()] {
+                        let idesc = forward.tensor(iid);
+                        let d_in = if idesc.kind == BufferKind::Weight {
+                            g.add_gradient(
+                                format!("{}.grad", idesc.name),
+                                idesc.dtype,
+                                idesc.shape.clone(),
+                            )
+                        } else {
+                            g.add_activation(
+                                format!("{}.grad_{}", idesc.name, g.nodes.len()),
+                                idesc.dtype,
+                                idesc.shape.clone(),
+                            )
+                        };
+                        bwd_outputs.push(d_in);
+                        grad_targets.push(iid);
+                    }
+                }
+                if !bwd_outputs.is_empty() {
+                    g.add_node(
+                        OpKind::Custom {
+                            name: bwd_name.clone(),
+                            attrs: attrs.clone(),
+                            vjp_op: None,
+                        },
+                        bwd_inputs,
+                        bwd_outputs.clone(),
+                        layer,
+                        format!("{lbl}_vjp"),
+                    );
+                    for (target, d_in) in grad_targets.into_iter().zip(bwd_outputs) {
+                        accumulate_grad(&mut g, &mut grads, target, d_in, layer, lbl);
+                    }
                 }
             }
 
@@ -1261,6 +2031,378 @@ fn build_training_graph_pass(
         trainable_param_elems,
         frozen_param_elems,
     })
+}
+
+/// Emits a single fused backward node for a [`PointwiseOp`] unary forward op.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "SSA reverse-mode unary derivative emitter covers all canonical PointwiseOp variants"
+)]
+fn emit_unary_bwd(
+    g: &mut ModelGraph,
+    op: PointwiseOp,
+    d_y: TensorId,
+    x_ref: TensorId,
+    y_ref: TensorId,
+    dtype: DType,
+    shape: &Shape,
+    layer: Option<usize>,
+    lbl: &str,
+) -> anyhow::Result<TensorId> {
+    use super::ir::PointwiseStep;
+
+    let d_x = g.add_activation(format!("{lbl}.d_x_{}", g.nodes.len()), dtype, shape.clone());
+    match op {
+        PointwiseOp::Neg => {
+            g.add_node(
+                OpKind::Unary {
+                    op: PointwiseOp::Neg,
+                },
+                vec![d_y],
+                vec![d_x],
+                layer,
+                format!("{lbl}_bwd"),
+            );
+        }
+        PointwiseOp::Scale(c) => {
+            g.add_node(
+                OpKind::Scale { factor: c },
+                vec![d_y],
+                vec![d_x],
+                layer,
+                format!("{lbl}_bwd"),
+            );
+        }
+        PointwiseOp::AddScalar(_) | PointwiseOp::Cast(_) => {
+            g.add_node(
+                OpKind::Scale { factor: 1.0 },
+                vec![d_y],
+                vec![d_x],
+                layer,
+                format!("{lbl}_bwd"),
+            );
+        }
+        PointwiseOp::Exp => {
+            // d_x = d_y * y
+            g.add_node(
+                OpKind::Mul,
+                vec![d_y, y_ref],
+                vec![d_x],
+                layer,
+                format!("{lbl}_bwd"),
+            );
+        }
+        PointwiseOp::Log => {
+            // d_x = d_y / x
+            g.add_node(
+                OpKind::Binary {
+                    op: PointwiseOp::Div,
+                },
+                vec![d_y, x_ref],
+                vec![d_x],
+                layer,
+                format!("{lbl}_bwd"),
+            );
+        }
+        PointwiseOp::Square => {
+            // d_x = d_y * (2 * x)
+            g.add_node(
+                OpKind::FusedPointwise {
+                    num_inputs: 2,
+                    steps: vec![
+                        PointwiseStep {
+                            op: PointwiseOp::Scale(2.0),
+                            args: vec![1],
+                        },
+                        PointwiseStep {
+                            op: PointwiseOp::Mul,
+                            args: vec![0, 2],
+                        },
+                    ],
+                    output_steps: vec![1],
+                },
+                vec![d_y, x_ref],
+                vec![d_x],
+                layer,
+                format!("{lbl}_bwd"),
+            );
+        }
+        PointwiseOp::Sqrt => {
+            // d_x = d_y * (0.5 / y)
+            g.add_node(
+                OpKind::FusedPointwise {
+                    num_inputs: 2,
+                    steps: vec![
+                        PointwiseStep {
+                            op: PointwiseOp::Scale(2.0),
+                            args: vec![1],
+                        },
+                        PointwiseStep {
+                            op: PointwiseOp::Div,
+                            args: vec![0, 2],
+                        },
+                    ],
+                    output_steps: vec![1],
+                },
+                vec![d_y, y_ref],
+                vec![d_x],
+                layer,
+                format!("{lbl}_bwd"),
+            );
+        }
+        PointwiseOp::Rsqrt => {
+            // y = x^(-1/2), d_x = -0.5 * d_y * y^3
+            g.add_node(
+                OpKind::FusedPointwise {
+                    num_inputs: 2,
+                    steps: vec![
+                        PointwiseStep {
+                            op: PointwiseOp::Square,
+                            args: vec![1],
+                        },
+                        PointwiseStep {
+                            op: PointwiseOp::Mul,
+                            args: vec![2, 1],
+                        },
+                        PointwiseStep {
+                            op: PointwiseOp::Scale(-0.5),
+                            args: vec![3],
+                        },
+                        PointwiseStep {
+                            op: PointwiseOp::Mul,
+                            args: vec![0, 4],
+                        },
+                    ],
+                    output_steps: vec![3],
+                },
+                vec![d_y, y_ref],
+                vec![d_x],
+                layer,
+                format!("{lbl}_bwd"),
+            );
+        }
+        PointwiseOp::Sin => {
+            // d_x = d_y * cos(x)
+            g.add_node(
+                OpKind::FusedPointwise {
+                    num_inputs: 2,
+                    steps: vec![
+                        PointwiseStep {
+                            op: PointwiseOp::Cos,
+                            args: vec![1],
+                        },
+                        PointwiseStep {
+                            op: PointwiseOp::Mul,
+                            args: vec![0, 2],
+                        },
+                    ],
+                    output_steps: vec![1],
+                },
+                vec![d_y, x_ref],
+                vec![d_x],
+                layer,
+                format!("{lbl}_bwd"),
+            );
+        }
+        PointwiseOp::Cos => {
+            // d_x = -d_y * sin(x)
+            g.add_node(
+                OpKind::FusedPointwise {
+                    num_inputs: 2,
+                    steps: vec![
+                        PointwiseStep {
+                            op: PointwiseOp::Sin,
+                            args: vec![1],
+                        },
+                        PointwiseStep {
+                            op: PointwiseOp::Neg,
+                            args: vec![2],
+                        },
+                        PointwiseStep {
+                            op: PointwiseOp::Mul,
+                            args: vec![0, 3],
+                        },
+                    ],
+                    output_steps: vec![2],
+                },
+                vec![d_y, x_ref],
+                vec![d_x],
+                layer,
+                format!("{lbl}_bwd"),
+            );
+        }
+        PointwiseOp::Tanh => {
+            // d_x = d_y * (1 - y^2)
+            g.add_node(
+                OpKind::FusedPointwise {
+                    num_inputs: 2,
+                    steps: vec![
+                        PointwiseStep {
+                            op: PointwiseOp::Square,
+                            args: vec![1],
+                        },
+                        PointwiseStep {
+                            op: PointwiseOp::Neg,
+                            args: vec![2],
+                        },
+                        PointwiseStep {
+                            op: PointwiseOp::AddScalar(1.0),
+                            args: vec![3],
+                        },
+                        PointwiseStep {
+                            op: PointwiseOp::Mul,
+                            args: vec![0, 4],
+                        },
+                    ],
+                    output_steps: vec![3],
+                },
+                vec![d_y, y_ref],
+                vec![d_x],
+                layer,
+                format!("{lbl}_bwd"),
+            );
+        }
+        PointwiseOp::Sigmoid => {
+            // d_x = d_y * y * (1 - y)
+            g.add_node(
+                OpKind::FusedPointwise {
+                    num_inputs: 2,
+                    steps: vec![
+                        PointwiseStep {
+                            op: PointwiseOp::Neg,
+                            args: vec![1],
+                        },
+                        PointwiseStep {
+                            op: PointwiseOp::AddScalar(1.0),
+                            args: vec![2],
+                        },
+                        PointwiseStep {
+                            op: PointwiseOp::Mul,
+                            args: vec![1, 3],
+                        },
+                        PointwiseStep {
+                            op: PointwiseOp::Mul,
+                            args: vec![0, 4],
+                        },
+                    ],
+                    output_steps: vec![3],
+                },
+                vec![d_y, y_ref],
+                vec![d_x],
+                layer,
+                format!("{lbl}_bwd"),
+            );
+        }
+        PointwiseOp::Silu => {
+            // s = sigmoid(x), d_x = d_y * s * (1 + x * (1 - s))
+            g.add_node(
+                OpKind::FusedPointwise {
+                    num_inputs: 2,
+                    steps: vec![
+                        PointwiseStep {
+                            op: PointwiseOp::Sigmoid,
+                            args: vec![1],
+                        }, // 2: s
+                        PointwiseStep {
+                            op: PointwiseOp::Neg,
+                            args: vec![2],
+                        }, // 3: -s
+                        PointwiseStep {
+                            op: PointwiseOp::AddScalar(1.0),
+                            args: vec![3],
+                        }, // 4: 1 - s
+                        PointwiseStep {
+                            op: PointwiseOp::Mul,
+                            args: vec![1, 4],
+                        }, // 5: x * (1 - s)
+                        PointwiseStep {
+                            op: PointwiseOp::AddScalar(1.0),
+                            args: vec![5],
+                        }, // 6: 1 + x*(1-s)
+                        PointwiseStep {
+                            op: PointwiseOp::Mul,
+                            args: vec![2, 6],
+                        }, // 7: s*(1+x*(1-s))
+                        PointwiseStep {
+                            op: PointwiseOp::Mul,
+                            args: vec![0, 7],
+                        }, // 8: d_y * ...
+                    ],
+                    output_steps: vec![6],
+                },
+                vec![d_y, x_ref],
+                vec![d_x],
+                layer,
+                format!("{lbl}_bwd"),
+            );
+        }
+        PointwiseOp::Gelu => {
+            g.add_node(
+                OpKind::GeluBwd,
+                vec![d_y, x_ref],
+                vec![d_x],
+                layer,
+                format!("{lbl}_bwd"),
+            );
+        }
+        PointwiseOp::Relu => {
+            // mask = relu(x) > 0? approximated cleanly via where(relu(x), d_y, 0)
+            let zeros = g.add_activation(
+                format!("{lbl}.zeros_{}", g.nodes.len()),
+                dtype,
+                shape.clone(),
+            );
+            g.add_node(
+                OpKind::Fill { value: 0.0 },
+                Vec::new(),
+                vec![zeros],
+                layer,
+                format!("{lbl}_bwd_zeros"),
+            );
+            g.add_node(
+                OpKind::Where,
+                vec![y_ref, d_y, zeros],
+                vec![d_x],
+                layer,
+                format!("{lbl}_bwd"),
+            );
+        }
+        PointwiseOp::Recip => {
+            // d_x = -d_y * y^2
+            g.add_node(
+                OpKind::FusedPointwise {
+                    num_inputs: 2,
+                    steps: vec![
+                        PointwiseStep {
+                            op: PointwiseOp::Square,
+                            args: vec![1],
+                        },
+                        PointwiseStep {
+                            op: PointwiseOp::Neg,
+                            args: vec![2],
+                        },
+                        PointwiseStep {
+                            op: PointwiseOp::Mul,
+                            args: vec![0, 3],
+                        },
+                    ],
+                    output_steps: vec![2],
+                },
+                vec![d_y, y_ref],
+                vec![d_x],
+                layer,
+                format!("{lbl}_bwd"),
+            );
+        }
+        other => {
+            bail!(
+                "autodiff does not yet have a unary backward rule for {} (node {lbl})",
+                other.label()
+            );
+        }
+    }
+    Ok(d_x)
 }
 
 /// Convenience helper: creates a scalar `[1]` F32 shape for loss tensors.

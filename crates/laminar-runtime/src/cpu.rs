@@ -1,0 +1,112 @@
+//! Live in-process C++20 CPU SIMD kernel compiler & loader (`clang++`/`g++` -> cached `.dylib`/`.so`).
+
+use std::{ffi::c_void, fs, path::PathBuf, process::Command};
+
+use anyhow::{Context as _, bail};
+use laminar_core::dsl::{KernelProgram, TargetArch};
+
+use crate::{cache::KernelCache, dynlib::DynLib};
+
+/// Loaded shared library holding one or more compiled C++20 CPU SIMD kernels.
+pub struct CompiledCpuKernel {
+    lib: DynLib,
+    entry_symbol: String,
+    artifact_path: PathBuf,
+}
+
+impl CompiledCpuKernel {
+    /// Returns the resolved C function pointer for the entry symbol.
+    pub fn symbol_ptr(&self) -> anyhow::Result<*mut c_void> {
+        self.lib.symbol(&self.entry_symbol)
+    }
+
+    /// Resolves any secondary helper symbol inside the compiled shared object.
+    pub fn lookup(&self, name: &str) -> anyhow::Result<*mut c_void> {
+        self.lib.symbol(name)
+    }
+
+    /// Returns the cached shared library path on disk.
+    #[must_use]
+    pub fn artifact_path(&self) -> &PathBuf {
+        &self.artifact_path
+    }
+}
+
+/// Compiles and loads C++20 CPU SIMD kernels (`NEON`, `AVX-512`, `AVX2`) with disk caching.
+#[derive(Debug, Clone)]
+pub struct CpuSimdRuntime {
+    cache: KernelCache,
+    arch: TargetArch,
+}
+
+impl CpuSimdRuntime {
+    /// Creates a CPU SIMD runtime targeting the host CPU architecture (`CpuNeon` on ARM64, `CpuAvx2` on x86_64).
+    #[must_use]
+    pub fn detect_local(cache: KernelCache) -> Self {
+        let arch = if cfg!(target_arch = "aarch64") {
+            TargetArch::CpuNeon
+        } else {
+            TargetArch::CpuAvx2
+        };
+        Self { cache, arch }
+    }
+
+    /// Creates a CPU SIMD runtime targeting an explicit [`TargetArch`].
+    #[must_use]
+    pub const fn with_arch(cache: KernelCache, arch: TargetArch) -> Self {
+        Self { cache, arch }
+    }
+
+    /// Emits, compiles (with disk caching), and loads `program` in-process.
+    pub fn compile_and_load(&self, program: &KernelProgram) -> anyhow::Result<CompiledCpuKernel> {
+        let emitted = program.emit(self.arch)?;
+        let ext = if cfg!(target_os = "macos") {
+            "dylib"
+        } else {
+            "so"
+        };
+        let arch_tag = match self.arch {
+            TargetArch::CpuNeon => "cpu_neon",
+            TargetArch::CpuAvx512 => "cpu_avx512",
+            _ => "cpu_avx2",
+        };
+        let lib_path = self.cache.artifact_path(arch_tag, &emitted.source, ext);
+        if !lib_path.is_file() {
+            let compiler = if cfg!(target_os = "macos") {
+                "clang++"
+            } else {
+                "g++"
+            };
+            let pid = std::process::id();
+            let cpp_tmp = lib_path.with_extension(format!("tmp.{pid}.cpp"));
+            let out_tmp = lib_path.with_extension(format!("tmp.{pid}.{ext}"));
+            fs::write(&cpp_tmp, &emitted.source)?;
+            let mut cmd = Command::new(compiler);
+            cmd.args(["-std=c++20", "-O3", "-shared", "-fPIC"]);
+            for flag in &emitted.compile_flags {
+                if flag != "-std=c++20" && flag != "-O3" {
+                    cmd.arg(flag);
+                }
+            }
+            cmd.arg("-o").arg(&out_tmp).arg(&cpp_tmp);
+            let output = cmd
+                .output()
+                .with_context(|| format!("failed to invoke {compiler}"))?;
+            let _ = fs::remove_file(&cpp_tmp);
+            if !output.status.success() {
+                let _ = fs::remove_file(&out_tmp);
+                bail!(
+                    "{compiler} failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            fs::rename(&out_tmp, &lib_path)?;
+        }
+        let lib = DynLib::open_path(&lib_path)?;
+        Ok(CompiledCpuKernel {
+            lib,
+            entry_symbol: emitted.entry_symbol,
+            artifact_path: lib_path,
+        })
+    }
+}

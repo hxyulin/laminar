@@ -7,12 +7,15 @@
 
 use std::fmt::Write as _;
 
-use crate::dsl::{
-    EmittedKernelSource,
-    epilogue::{EpilogueContext, EpilogueRequirements, emit_metal_epilogue},
-    ext::{CustomKernelOp, InlineTarget},
-    schedule::{MmaInst, TargetArch},
-    spec::{ArgRole, KernelBody, KernelProgram, QuantEncoding},
+use crate::{
+    dsl::{
+        EmittedKernelSource,
+        epilogue::{EpilogueContext, EpilogueRequirements, emit_metal_epilogue},
+        ext::{CustomKernelOp, InlineTarget},
+        schedule::{MmaInst, TargetArch},
+        spec::{ArgRole, KernelBody, KernelProgram, QuantEncoding},
+    },
+    graph::{PointwiseOp, PointwiseStep},
 };
 
 /// Lowers `program` into Apple Silicon MSL 3.x source code.
@@ -368,6 +371,91 @@ pub fn emit_metal(program: &KernelProgram) -> anyhow::Result<EmittedKernelSource
             *state_enc,
             program,
         ),
+        KernelBody::FusedElementwise {
+            num_inputs,
+            steps,
+            output_steps,
+            act_enc,
+        } => emit_fused_elementwise(
+            &mut src,
+            &entry_symbol,
+            *num_inputs,
+            steps,
+            output_steps,
+            *act_enc,
+            program,
+        ),
+        KernelBody::EmbedLookup {
+            vocab_size,
+            hidden,
+            weight_enc,
+            out_enc,
+        } => emit_embed_lookup(
+            &mut src,
+            &entry_symbol,
+            *vocab_size,
+            *hidden,
+            *weight_enc,
+            *out_enc,
+            program,
+        ),
+        KernelBody::EmbedBwd {
+            vocab_size,
+            hidden,
+            act_enc,
+        } => emit_embed_bwd(
+            &mut src,
+            &entry_symbol,
+            *vocab_size,
+            *hidden,
+            *act_enc,
+            program,
+        ),
+        KernelBody::GradClipNorm {
+            num_elems,
+            max_norm,
+            act_enc,
+        } => emit_grad_clip_norm(
+            &mut src,
+            &entry_symbol,
+            *num_elems,
+            *max_norm,
+            *act_enc,
+            program,
+        ),
+        KernelBody::LayerNorm {
+            hidden,
+            eps,
+            has_bias,
+            act_enc,
+        } => emit_layer_norm(
+            &mut src,
+            &entry_symbol,
+            *hidden,
+            *eps,
+            *has_bias,
+            *act_enc,
+            program,
+        ),
+        KernelBody::LayerNormBwd {
+            hidden,
+            eps,
+            has_bias,
+            act_enc,
+        } => emit_layer_norm_bwd(
+            &mut src,
+            &entry_symbol,
+            *hidden,
+            *eps,
+            *has_bias,
+            *act_enc,
+            program,
+        ),
+        KernelBody::Softmax {
+            cols,
+            act_enc,
+            backward,
+        } => emit_softmax(&mut src, &entry_symbol, *cols, *act_enc, *backward, program),
         KernelBody::Custom(custom) => {
             emit_custom_metal(&mut src, &entry_symbol, custom, program, req)?
         }
@@ -5601,4 +5689,470 @@ fn emit_adamw_step(
          }}"
     );
     [(num_elems as u32).div_ceil(threads).max(1), 1, 1]
+}
+
+fn msl_pointwise_expr(op: PointwiseOp, args: &[String]) -> String {
+    match op {
+        PointwiseOp::Neg => format!("(-{})", args[0]),
+        PointwiseOp::Abs => format!("fabs({})", args[0]),
+        PointwiseOp::Exp => format!("exp({})", args[0]),
+        PointwiseOp::Log => format!("log({})", args[0]),
+        PointwiseOp::Sqrt => format!("sqrt({})", args[0]),
+        PointwiseOp::Rsqrt => format!("rsqrt({})", args[0]),
+        PointwiseOp::Sin => format!("sin({})", args[0]),
+        PointwiseOp::Cos => format!("cos({})", args[0]),
+        PointwiseOp::Tanh => format!("tanh({})", args[0]),
+        PointwiseOp::Sigmoid => format!("(1.0f / (1.0f + exp(-{})))", args[0]),
+        PointwiseOp::Relu => format!("max({}, 0.0f)", args[0]),
+        PointwiseOp::Silu => format!("({a} / (1.0f + exp(-{a})))", a = args[0]),
+        PointwiseOp::Gelu => format!(
+            "(0.5f * {a} * (1.0f + tanh(0.7978845608f * ({a} + 0.044715f * {a} * {a} * {a}))))",
+            a = args[0]
+        ),
+        PointwiseOp::Square => format!("({a} * {a})", a = args[0]),
+        PointwiseOp::Recip => format!("(1.0f / {})", args[0]),
+        PointwiseOp::Scale(c) => format!("({} * {c:?}f)", args[0]),
+        PointwiseOp::AddScalar(c) => format!("({} + {c:?}f)", args[0]),
+        PointwiseOp::Clamp { min, max } => format!("clamp({}, {min:?}f, {max:?}f)", args[0]),
+        PointwiseOp::LeakyRelu(alpha) => {
+            format!("({a} >= 0.0f ? {a} : ({a} * {alpha:?}f))", a = args[0])
+        }
+        PointwiseOp::Cast(_) => args[0].clone(),
+        PointwiseOp::Add => format!("({} + {})", args[0], args[1]),
+        PointwiseOp::Sub => format!("({} - {})", args[0], args[1]),
+        PointwiseOp::Mul => format!("({} * {})", args[0], args[1]),
+        PointwiseOp::Div => format!("({} / {})", args[0], args[1]),
+        PointwiseOp::Max => format!("max({}, {})", args[0], args[1]),
+        PointwiseOp::Min => format!("min({}, {})", args[0], args[1]),
+        PointwiseOp::Pow => format!("pow({}, {})", args[0], args[1]),
+        PointwiseOp::Where => format!("({} != 0.0f ? {} : {})", args[0], args[1], args[2]),
+    }
+}
+
+fn emit_fused_elementwise(
+    out: &mut String,
+    sym: &str,
+    num_inputs: usize,
+    steps: &[PointwiseStep],
+    output_steps: &[usize],
+    act_enc: QuantEncoding,
+    program: &KernelProgram,
+) -> [u32; 3] {
+    let threads = program.schedule.block_threads.max(32);
+    let ty = act_enc.metal_storage_type();
+    let load = msl_load_fn(act_enc);
+    let store = msl_store_fn(act_enc);
+    let mut params = Vec::new();
+    let mut buf_idx = 0usize;
+    for i in 0..num_inputs {
+        params.push(format!("device const {ty}* in_{i} [[buffer({buf_idx})]]"));
+        buf_idx += 1;
+    }
+    for o in 0..output_steps.len() {
+        params.push(format!("device {ty}* out_{o} [[buffer({buf_idx})]]"));
+        buf_idx += 1;
+    }
+    params.push(format!("constant uint& num_elems [[buffer({buf_idx})]]"));
+    params.push("uint gid [[thread_position_in_grid]]".to_owned());
+
+    let mut body = String::new();
+    for i in 0..num_inputs {
+        let _ = writeln!(body, "    float v{i} = {load}(in_{i}[gid]);");
+    }
+    for (si, step) in steps.iter().enumerate() {
+        let vid = num_inputs + si;
+        let arg_names: Vec<String> = step.args.iter().map(|&a| format!("v{a}")).collect();
+        let expr = msl_pointwise_expr(step.op, &arg_names);
+        let _ = writeln!(body, "    float v{vid} = {expr};");
+    }
+    for (oi, &ostep) in output_steps.iter().enumerate() {
+        let vid = num_inputs + ostep;
+        let _ = writeln!(body, "    out_{oi}[gid] = {store}(v{vid});");
+    }
+    let _ = writeln!(
+        out,
+        "\nkernel void {sym}(\n    {}\n) {{\n    if (gid >= num_elems) return;\n{body}}}",
+        params.join(",\n    ")
+    );
+    [threads.max(1), 1, 1]
+}
+
+fn emit_embed_lookup(
+    out: &mut String,
+    sym: &str,
+    vocab_size: usize,
+    hidden: usize,
+    weight_enc: QuantEncoding,
+    out_enc: QuantEncoding,
+    _program: &KernelProgram,
+) -> [u32; 3] {
+    let w_ty = weight_enc.metal_storage_type();
+    let o_ty = out_enc.metal_storage_type();
+    let w_load = msl_load_fn(weight_enc);
+    let o_store = msl_store_fn(out_enc);
+    let _ = writeln!(
+        out,
+        "\nstruct {sym}_params {{ uint num_tokens; uint hidden; uint vocab_size; }};\n\
+         kernel void {sym}(\n\
+             device const uint* token_ids [[buffer(0)]],\n\
+             device const {w_ty}* weight [[buffer(1)]],\n\
+             device {o_ty}* out [[buffer(2)]],\n\
+             constant {sym}_params& p [[buffer(3)]],\n\
+             uint row [[threadgroup_position_in_grid]],\n\
+             uint tid [[thread_position_in_threadgroup]],\n\
+             uint tpg [[threads_per_threadgroup]]\n\
+         ) {{\n\
+             (void){vocab_size}u; (void){hidden}u;\n\
+             if (row >= p.num_tokens) return;\n\
+             uint tok = token_ids[row];\n\
+             if (tok >= p.vocab_size) return;\n\
+             for (uint d = tid; d < p.hidden; d += tpg) {{\n\
+                 out[(ulong)row * p.hidden + d] = {o_store}({w_load}(weight[(ulong)tok * p.hidden + d]));\n\
+             }}\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
+fn emit_embed_bwd(
+    out: &mut String,
+    sym: &str,
+    vocab_size: usize,
+    hidden: usize,
+    act_enc: QuantEncoding,
+    _program: &KernelProgram,
+) -> [u32; 3] {
+    emit_metal_atomic_add_f32_helper(out);
+    let ty = act_enc.metal_storage_type();
+    let load = msl_load_fn(act_enc);
+    let _ = writeln!(
+        out,
+        "\nstruct {sym}_params {{ uint num_tokens; uint hidden; uint vocab_size; }};\n\
+         kernel void {sym}(\n\
+             device const {ty}* d_out [[buffer(0)]],\n\
+             device const uint* token_ids [[buffer(1)]],\n\
+             device atomic_uint* d_weight [[buffer(2)]],\n\
+             constant {sym}_params& p [[buffer(3)]],\n\
+             uint row [[threadgroup_position_in_grid]],\n\
+             uint tid [[thread_position_in_threadgroup]],\n\
+             uint tpg [[threads_per_threadgroup]]\n\
+         ) {{\n\
+             (void){vocab_size}u; (void){hidden}u;\n\
+             if (row >= p.num_tokens) return;\n\
+             uint tok = token_ids[row];\n\
+             if (tok >= p.vocab_size) return;\n\
+             for (uint d = tid; d < p.hidden; d += tpg) {{\n\
+                 siphon_atomic_add_f32(&d_weight[(ulong)tok * p.hidden + d], {load}(d_out[(ulong)row * p.hidden + d]));\n\
+             }}\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
+fn emit_grad_clip_norm(
+    out: &mut String,
+    sym: &str,
+    num_elems: usize,
+    max_norm: f32,
+    act_enc: QuantEncoding,
+    program: &KernelProgram,
+) -> [u32; 3] {
+    emit_metal_atomic_add_f32_helper(out);
+    let threads = program.schedule.block_threads.max(32);
+    let ty = act_enc.metal_storage_type();
+    let load = msl_load_fn(act_enc);
+    let store = msl_store_fn(act_enc);
+    let _ = writeln!(
+        out,
+        "\nstruct {sym}_params {{ uint num_elems; float max_norm; }};\n\
+         kernel void {sym}_norm_sq(\n\
+             device const {ty}* grad [[buffer(0)]],\n\
+             device atomic_uint* norm_sq_acc [[buffer(1)]],\n\
+             constant {sym}_params& p [[buffer(2)]],\n\
+             uint gid [[thread_position_in_grid]],\n\
+             uint tid [[thread_position_in_threadgroup]],\n\
+             uint sg [[simdgroup_index_in_threadgroup]],\n\
+             uint lane [[thread_index_in_simdgroup]]\n\
+         ) {{\n\
+             (void){num_elems}u;\n\
+             float v = (gid < p.num_elems) ? {load}(grad[gid]) : 0.0f;\n\
+             float s = simd_sum(v * v);\n\
+             threadgroup float sm[32];\n\
+             if (lane == 0) sm[sg] = s;\n\
+             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             if (sg == 0) {{\n\
+                 float t = (lane < 32) ? sm[lane] : 0.0f;\n\
+                 t = simd_sum(t);\n\
+                 if (lane == 0) siphon_atomic_add_f32(norm_sq_acc, t);\n\
+             }}\n\
+         }}\n\
+         kernel void {sym}(\n\
+             device const {ty}* grad [[buffer(0)]],\n\
+             device {ty}* out_grad [[buffer(1)]],\n\
+             device const float* norm_sq_acc [[buffer(2)]],\n\
+             constant {sym}_params& p [[buffer(3)]],\n\
+             uint gid [[thread_position_in_grid]]\n\
+         ) {{\n\
+             (void){max_norm:?}f;\n\
+             if (gid >= p.num_elems) return;\n\
+             float norm = sqrt(max(*norm_sq_acc, 0.0f));\n\
+             float scale = (norm > p.max_norm && norm > 1e-6f) ? (p.max_norm / (norm + 1e-6f)) : 1.0f;\n\
+             out_grad[gid] = {store}({load}(grad[gid]) * scale);\n\
+         }}"
+    );
+    [(num_elems as u32).div_ceil(threads).max(1), 1, 1]
+}
+
+fn emit_layer_norm(
+    out: &mut String,
+    sym: &str,
+    hidden: usize,
+    eps: f32,
+    has_bias: bool,
+    act_enc: QuantEncoding,
+    _program: &KernelProgram,
+) -> [u32; 3] {
+    let ty = act_enc.metal_storage_type();
+    let load = msl_load_fn(act_enc);
+    let store = msl_store_fn(act_enc);
+    let (b_param, o_idx, p_idx, b_expr) = if has_bias {
+        (
+            format!("device const {ty}* bias [[buffer(2)]],\n    "),
+            3,
+            4,
+            format!(" + {load}(bias[d])"),
+        )
+    } else {
+        (String::new(), 2, 3, String::new())
+    };
+    let _ = writeln!(
+        out,
+        "\nstruct {sym}_params {{ uint num_rows; uint hidden; float eps; }};\n\
+         kernel void {sym}(\n\
+             device const {ty}* x [[buffer(0)]],\n\
+             device const {ty}* weight [[buffer(1)]],\n\
+             {b_param}device {ty}* out [[buffer({o_idx})]],\n\
+             constant {sym}_params& p [[buffer({p_idx})]],\n\
+             uint row [[threadgroup_position_in_grid]],\n\
+             uint tid [[thread_position_in_threadgroup]],\n\
+             uint tpg [[threads_per_threadgroup]],\n\
+             uint sg [[simdgroup_index_in_threadgroup]],\n\
+             uint lane [[thread_index_in_simdgroup]]\n\
+         ) {{\n\
+             (void){hidden}u; (void){eps:?}f;\n\
+             if (row >= p.num_rows) return;\n\
+             device const {ty}* rx = x + (ulong)row * p.hidden;\n\
+             device {ty}* ro = out + (ulong)row * p.hidden;\n\
+             float s = 0.0f, q = 0.0f;\n\
+             for (uint d = tid; d < p.hidden; d += tpg) {{\n\
+                 float v = {load}(rx[d]); s += v; q += v * v;\n\
+             }}\n\
+             s = simd_sum(s); q = simd_sum(q);\n\
+             threadgroup float sm_s[32], sm_q[32];\n\
+             if (tid < 32) {{ sm_s[tid] = 0.0f; sm_q[tid] = 0.0f; }}\n\
+             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             if (lane == 0) {{ sm_s[sg] = s; sm_q[sg] = q; }}\n\
+             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             if (sg == 0) {{\n\
+                 float ts = simd_sum(sm_s[lane]);\n\
+                 float tq = simd_sum(sm_q[lane]);\n\
+                 if (lane == 0) {{ sm_s[0] = ts; sm_q[0] = tq; }}\n\
+             }}\n\
+             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             float inv_h = 1.0f / float(p.hidden);\n\
+             float mean = sm_s[0] * inv_h;\n\
+             float inv = rsqrt(max(sm_q[0] * inv_h - mean * mean, 0.0f) + p.eps);\n\
+             for (uint d = tid; d < p.hidden; d += tpg) {{\n\
+                 float val = ({load}(rx[d]) - mean) * inv * {load}(weight[d]){b_expr};\n\
+                 ro[d] = {store}(val);\n\
+             }}\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
+fn emit_layer_norm_bwd(
+    out: &mut String,
+    sym: &str,
+    hidden: usize,
+    eps: f32,
+    has_bias: bool,
+    act_enc: QuantEncoding,
+    _program: &KernelProgram,
+) -> [u32; 3] {
+    emit_metal_atomic_add_f32_helper(out);
+    let ty = act_enc.metal_storage_type();
+    let load = msl_load_fn(act_enc);
+    let store = msl_store_fn(act_enc);
+    let (db_param, p_idx, db_accum) = if has_bias {
+        (
+            "device atomic_uint* d_b [[buffer(5)]],\n    ".to_owned(),
+            6,
+            "siphon_atomic_add_f32(&d_b[d], dy_v);",
+        )
+    } else {
+        (String::new(), 5, "")
+    };
+    let _ = writeln!(
+        out,
+        "\nstruct {sym}_params {{ uint num_rows; uint hidden; float eps; }};\n\
+         kernel void {sym}(\n\
+             device const {ty}* d_y [[buffer(0)]],\n\
+             device const {ty}* x [[buffer(1)]],\n\
+             device const {ty}* weight [[buffer(2)]],\n\
+             device {ty}* d_x [[buffer(3)]],\n\
+             device atomic_uint* d_w [[buffer(4)]],\n\
+             {db_param}constant {sym}_params& p [[buffer({p_idx})]],\n\
+             uint row [[threadgroup_position_in_grid]],\n\
+             uint tid [[thread_position_in_threadgroup]],\n\
+             uint tpg [[threads_per_threadgroup]],\n\
+             uint sg [[simdgroup_index_in_threadgroup]],\n\
+             uint lane [[thread_index_in_simdgroup]]\n\
+         ) {{\n\
+             (void){hidden}u; (void){eps:?}f;\n\
+             if (row >= p.num_rows) return;\n\
+             device const {ty}* rx = x + (ulong)row * p.hidden;\n\
+             device const {ty}* rdy = d_y + (ulong)row * p.hidden;\n\
+             device {ty}* rdx = d_x + (ulong)row * p.hidden;\n\
+             float s = 0.0f, q = 0.0f;\n\
+             for (uint d = tid; d < p.hidden; d += tpg) {{\n\
+                 float v = {load}(rx[d]); s += v; q += v * v;\n\
+             }}\n\
+             s = simd_sum(s); q = simd_sum(q);\n\
+             threadgroup float sm_a[32], sm_b[32];\n\
+             if (tid < 32) {{ sm_a[tid] = 0.0f; sm_b[tid] = 0.0f; }}\n\
+             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             if (lane == 0) {{ sm_a[sg] = s; sm_b[sg] = q; }}\n\
+             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             if (sg == 0) {{\n\
+                 float ta = simd_sum(sm_a[lane]);\n\
+                 float tb = simd_sum(sm_b[lane]);\n\
+                 if (lane == 0) {{ sm_a[0] = ta; sm_b[0] = tb; }}\n\
+             }}\n\
+             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             float inv_h = 1.0f / float(p.hidden);\n\
+             float mean = sm_a[0] * inv_h;\n\
+             float inv = rsqrt(max(sm_b[0] * inv_h - mean * mean, 0.0f) + p.eps);\n\
+             float s1 = 0.0f, s2 = 0.0f;\n\
+             for (uint d = tid; d < p.hidden; d += tpg) {{\n\
+                 float xh = ({load}(rx[d]) - mean) * inv;\n\
+                 float dy_v = {load}(rdy[d]);\n\
+                 float dyw = dy_v * {load}(weight[d]);\n\
+                 s1 += dyw; s2 += dyw * xh;\n\
+                 siphon_atomic_add_f32(&d_w[d], dy_v * xh);\n\
+                 {db_accum}\n\
+             }}\n\
+             s1 = simd_sum(s1); s2 = simd_sum(s2);\n\
+             if (tid < 32) {{ sm_a[tid] = 0.0f; sm_b[tid] = 0.0f; }}\n\
+             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             if (lane == 0) {{ sm_a[sg] = s1; sm_b[sg] = s2; }}\n\
+             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             if (sg == 0) {{\n\
+                 float ta = simd_sum(sm_a[lane]);\n\
+                 float tb = simd_sum(sm_b[lane]);\n\
+                 if (lane == 0) {{ sm_a[0] = ta * inv_h; sm_b[0] = tb * inv_h; }}\n\
+             }}\n\
+             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             float m1 = sm_a[0], m2 = sm_b[0];\n\
+             for (uint d = tid; d < p.hidden; d += tpg) {{\n\
+                 float xh = ({load}(rx[d]) - mean) * inv;\n\
+                 float dx_v = inv * ({load}(rdy[d]) * {load}(weight[d]) - m1 - xh * m2);\n\
+                 rdx[d] = {store}(dx_v);\n\
+             }}\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
+fn emit_softmax(
+    out: &mut String,
+    sym: &str,
+    cols: usize,
+    act_enc: QuantEncoding,
+    backward: bool,
+    _program: &KernelProgram,
+) -> [u32; 3] {
+    let ty = act_enc.metal_storage_type();
+    let load = msl_load_fn(act_enc);
+    let store = msl_store_fn(act_enc);
+    if backward {
+        let _ = writeln!(
+            out,
+            "\nstruct {sym}_params {{ uint num_rows; uint cols; }};\n\
+             kernel void {sym}(\n\
+                 device const {ty}* d_y [[buffer(0)]],\n\
+                 device const {ty}* y [[buffer(1)]],\n\
+                 device {ty}* d_x [[buffer(2)]],\n\
+                 constant {sym}_params& p [[buffer(3)]],\n\
+                 uint row [[threadgroup_position_in_grid]],\n\
+                 uint tid [[thread_position_in_threadgroup]],\n\
+                 uint tpg [[threads_per_threadgroup]],\n\
+                 uint sg [[simdgroup_index_in_threadgroup]],\n\
+                 uint lane [[thread_index_in_simdgroup]]\n\
+             ) {{\n\
+                 (void){cols}u;\n\
+                 if (row >= p.num_rows) return;\n\
+                 device const {ty}* rdy = d_y + (ulong)row * p.cols;\n\
+                 device const {ty}* ry = y + (ulong)row * p.cols;\n\
+                 device {ty}* rdx = d_x + (ulong)row * p.cols;\n\
+                 float dot = 0.0f;\n\
+                 for (uint c = tid; c < p.cols; c += tpg) dot += {load}(rdy[c]) * {load}(ry[c]);\n\
+                 dot = simd_sum(dot);\n\
+                 threadgroup float sm[32];\n\
+                 if (tid < 32) sm[tid] = 0.0f;\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 if (lane == 0) sm[sg] = dot;\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 if (sg == 0) {{ float t = simd_sum(sm[lane]); if (lane == 0) sm[0] = t; }}\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 float rd = sm[0];\n\
+                 for (uint c = tid; c < p.cols; c += tpg) {{\n\
+                     rdx[c] = {store}({load}(ry[c]) * ({load}(rdy[c]) - rd));\n\
+                 }}\n\
+             }}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "\nstruct {sym}_params {{ uint num_rows; uint cols; }};\n\
+             kernel void {sym}(\n\
+                 device const {ty}* x [[buffer(0)]],\n\
+                 device {ty}* out [[buffer(1)]],\n\
+                 constant {sym}_params& p [[buffer(2)]],\n\
+                 uint row [[threadgroup_position_in_grid]],\n\
+                 uint tid [[thread_position_in_threadgroup]],\n\
+                 uint tpg [[threads_per_threadgroup]],\n\
+                 uint sg [[simdgroup_index_in_threadgroup]],\n\
+                 uint lane [[thread_index_in_simdgroup]]\n\
+             ) {{\n\
+                 (void){cols}u;\n\
+                 if (row >= p.num_rows) return;\n\
+                 device const {ty}* rx = x + (ulong)row * p.cols;\n\
+                 device {ty}* ro = out + (ulong)row * p.cols;\n\
+                 float mx = -3.402823466e+38f;\n\
+                 for (uint c = tid; c < p.cols; c += tpg) mx = max(mx, {load}(rx[c]));\n\
+                 mx = simd_max(mx);\n\
+                 threadgroup float sm[32];\n\
+                 if (tid < 32) sm[tid] = -3.402823466e+38f;\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 if (lane == 0) sm[sg] = mx;\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 if (sg == 0) {{ float t = simd_max(sm[lane]); if (lane == 0) sm[0] = t; }}\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 float rmax = sm[0];\n\
+                 float denom = 0.0f;\n\
+                 for (uint c = tid; c < p.cols; c += tpg) denom += exp({load}(rx[c]) - rmax);\n\
+                 denom = simd_sum(denom);\n\
+                 if (tid < 32) sm[tid] = 0.0f;\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 if (lane == 0) sm[sg] = denom;\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 if (sg == 0) {{ float t = simd_sum(sm[lane]); if (lane == 0) sm[0] = 1.0f / max(t, 1e-30f); }}\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 float inv = sm[0];\n\
+                 for (uint c = tid; c < p.cols; c += tpg) ro[c] = {store}(exp({load}(rx[c]) - rmax) * inv);\n\
+             }}"
+        );
+    }
+    [1, 1, 1]
 }

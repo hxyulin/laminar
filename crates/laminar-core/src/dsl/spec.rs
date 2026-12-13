@@ -19,6 +19,7 @@ use crate::{
         schedule::{TargetArch, TileSchedule},
         tune::TuneSpace,
     },
+    graph::PointwiseStep,
     lang::types::DimExpr,
 };
 
@@ -411,6 +412,9 @@ pub enum KernelBody {
         /// Whether to write per-row natural log-sum-exp (`[batch, num_q_heads, seq_q]`) for KV-outer FA2 backward.
         #[serde(default)]
         save_lse: bool,
+        /// Packed variable-length sequences indexed by `cu_seqlens` (`u32 [batch + 1]`).
+        #[serde(default)]
+        varlen: bool,
     },
     /// Absorbed Multi-Head Latent Attention (MLA) decode over compressed latent cache (DeepSeek-V2/V3/R1, Kimi K2).
     MlaDecode {
@@ -553,6 +557,9 @@ pub enum KernelBody {
         /// consuming saved `lse` from `AttentionPrefill(save_lse = true)` with zero Pass-1 recomputation and zero `dK`/`dV` atomics.
         #[serde(default)]
         use_lse: bool,
+        /// Packed variable-length sequences indexed by `cu_seqlens` (`u32 [batch + 1]`).
+        #[serde(default)]
+        varlen: bool,
     },
     /// Single-pass fused decoupled AdamW parameter + moment update kernel.
     AdamWStep {
@@ -572,6 +579,78 @@ pub enum KernelBody {
         param_enc: QuantEncoding,
         /// Optimizer state (`m`, `v`) encoding (`F32`, `Bf16`, `F16`).
         state_enc: QuantEncoding,
+    },
+    /// Generic Inductor-lite fused elementwise micro-DAG kernel across `num_inputs` tensors.
+    FusedElementwise {
+        /// Number of input tensors bound to slots `0..num_inputs`.
+        num_inputs: usize,
+        /// Sequence of SSA pointwise micro-operations.
+        steps: Vec<PointwiseStep>,
+        /// Step indices written to output buffers.
+        output_steps: Vec<usize>,
+        /// Element storage encoding (`F32`, `Bf16`, `F16`).
+        act_enc: QuantEncoding,
+    },
+    /// Token embedding table lookup `out[t, d] = weight[token_ids[t], d]`.
+    EmbedLookup {
+        /// Vocabulary table row count.
+        vocab_size: usize,
+        /// Embedding width (`hidden_size`).
+        hidden: usize,
+        /// Embedding table weight encoding (`F32`, `Bf16`, `F16`).
+        weight_enc: QuantEncoding,
+        /// Output activation encoding (`F32`, `Bf16`, `F16`).
+        out_enc: QuantEncoding,
+    },
+    /// Embedding table backward scatter-add `d_weight[token_ids[t], d] += d_out[t, d]`.
+    EmbedBwd {
+        /// Vocabulary table row count.
+        vocab_size: usize,
+        /// Embedding width (`hidden_size`).
+        hidden: usize,
+        /// Upstream gradient encoding (`F32`, `Bf16`, `F16`).
+        act_enc: QuantEncoding,
+    },
+    /// Global / per-tensor L2 gradient norm clipping (`{sym}_norm_sq` + `{sym}` scale kernel).
+    GradClipNorm {
+        /// Static element count (runtime `n` overrides when dynamic).
+        num_elems: usize,
+        /// Maximum allowed L2 norm.
+        max_norm: f32,
+        /// Gradient encoding (`F32`, `Bf16`, `F16`).
+        act_enc: QuantEncoding,
+    },
+    /// Standard LayerNorm `(x - mean) * rsqrt(var + eps) * weight (+ bias)`.
+    LayerNorm {
+        /// Hidden row width.
+        hidden: usize,
+        /// Variance epsilon.
+        eps: f32,
+        /// Whether an additive bias vector is applied.
+        has_bias: bool,
+        /// Input/output encoding (`F32`, `Bf16`, `F16`).
+        act_enc: QuantEncoding,
+    },
+    /// Standard LayerNorm backward computing `d_x`, `d_w`, and optional `d_b`.
+    LayerNormBwd {
+        /// Hidden row width.
+        hidden: usize,
+        /// Variance epsilon.
+        eps: f32,
+        /// Whether bias gradients are accumulated.
+        has_bias: bool,
+        /// Activation/gradient encoding (`F32`, `Bf16`, `F16`).
+        act_enc: QuantEncoding,
+    },
+    /// Numerically stable row-wise softmax (or softmax backward when `backward = true`).
+    Softmax {
+        /// Row width along the softmax reduction axis.
+        cols: usize,
+        /// Activation/gradient encoding (`F32`, `Bf16`, `F16`).
+        act_enc: QuantEncoding,
+        /// When `true`, computes `d_x = y * (d_y - dot(d_y, y))`.
+        #[serde(default)]
+        backward: bool,
     },
     /// Open extension operator carrying typed per-backend inline intrinsics while inheriting
     /// all DSL safety contracts (PDL `__restrict__` hygiene, `__launch_bounds__`, validation).
@@ -602,6 +681,13 @@ impl KernelBody {
             Self::RopeBwd { .. } => "rope_bwd",
             Self::AttentionBwd { .. } => "attention_bwd",
             Self::AdamWStep { .. } => "adamw_step",
+            Self::FusedElementwise { .. } => "fused_elementwise",
+            Self::EmbedLookup { .. } => "embed_lookup",
+            Self::EmbedBwd { .. } => "embed_bwd",
+            Self::GradClipNorm { .. } => "grad_clip_norm",
+            Self::LayerNorm { .. } => "layer_norm",
+            Self::LayerNormBwd { .. } => "layer_norm_bwd",
+            Self::Softmax { .. } => "softmax",
             Self::Custom(_) => "custom",
         }
     }
@@ -613,7 +699,8 @@ impl KernelBody {
             Self::QuantGemv { weight_enc, .. }
             | Self::TiledGemm { weight_enc, .. }
             | Self::SwiGluFused { weight_enc, .. }
-            | Self::MoeCombine { weight_enc, .. } => *weight_enc,
+            | Self::MoeCombine { weight_enc, .. }
+            | Self::EmbedLookup { weight_enc, .. } => *weight_enc,
             Self::RmsNorm { .. } | Self::AttentionPrefill { .. } => QuantEncoding::Bf16,
             Self::AttentionDecode { kv_enc, .. }
             | Self::MlaDecode { kv_enc, .. }
@@ -627,7 +714,13 @@ impl KernelBody {
             | Self::RmsNormBwd { act_enc, .. }
             | Self::SiluMulBwd { act_enc, .. }
             | Self::RopeBwd { act_enc, .. }
-            | Self::AttentionBwd { act_enc, .. } => *act_enc,
+            | Self::AttentionBwd { act_enc, .. }
+            | Self::FusedElementwise { act_enc, .. }
+            | Self::EmbedBwd { act_enc, .. }
+            | Self::GradClipNorm { act_enc, .. }
+            | Self::LayerNorm { act_enc, .. }
+            | Self::LayerNormBwd { act_enc, .. }
+            | Self::Softmax { act_enc, .. } => *act_enc,
             Self::AdamWStep { param_enc, .. } => *param_enc,
             Self::Custom(custom) => custom.primary_encoding(),
         }

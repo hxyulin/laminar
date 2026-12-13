@@ -7,12 +7,15 @@
 
 use std::fmt::Write as _;
 
-use crate::dsl::{
-    EmittedKernelSource,
-    epilogue::{EpilogueContext, EpilogueRequirements, emit_vulkan_epilogue},
-    ext::{CustomKernelOp, InlineTarget},
-    schedule::{MmaInst, TargetArch},
-    spec::{ArgRole, KernelBody, KernelProgram, QuantEncoding},
+use crate::{
+    dsl::{
+        EmittedKernelSource,
+        epilogue::{EpilogueContext, EpilogueRequirements, emit_vulkan_epilogue},
+        ext::{CustomKernelOp, InlineTarget},
+        schedule::{MmaInst, TargetArch},
+        spec::{ArgRole, KernelBody, KernelProgram, QuantEncoding},
+    },
+    graph::{PointwiseOp, PointwiseStep},
 };
 
 /// Lowers `program` into a Vulkan GLSL 4.60 compute shader.
@@ -302,6 +305,38 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
             *weight_decay,
             program,
         ),
+        KernelBody::FusedElementwise {
+            num_inputs,
+            steps,
+            output_steps,
+            ..
+        } => emit_fused_elementwise(&mut src, *num_inputs, steps, output_steps, program),
+        KernelBody::EmbedLookup {
+            vocab_size, hidden, ..
+        } => emit_embed_lookup(&mut src, *vocab_size, *hidden, program),
+        KernelBody::EmbedBwd {
+            vocab_size, hidden, ..
+        } => emit_embed_bwd(&mut src, *vocab_size, *hidden, program),
+        KernelBody::GradClipNorm {
+            num_elems,
+            max_norm,
+            ..
+        } => emit_grad_clip_norm(&mut src, *num_elems, *max_norm, program),
+        KernelBody::LayerNorm {
+            hidden,
+            eps,
+            has_bias,
+            ..
+        } => emit_layer_norm(&mut src, *hidden, *eps, *has_bias, program),
+        KernelBody::LayerNormBwd {
+            hidden,
+            eps,
+            has_bias,
+            ..
+        } => emit_layer_norm_bwd(&mut src, *hidden, *eps, *has_bias, program),
+        KernelBody::Softmax { cols, backward, .. } => {
+            emit_softmax(&mut src, *cols, *backward, program)
+        }
         KernelBody::Custom(custom) => emit_custom_vulkan(&mut src, custom, program, req)?,
     };
 
@@ -3851,6 +3886,364 @@ fn emit_adamw_step(
          }}"
     );
     [(num_elems as u32).div_ceil(threads).max(1), 1, 1]
+}
+
+fn glsl_pointwise_expr(op: PointwiseOp, args: &[String]) -> String {
+    match op {
+        PointwiseOp::Neg => format!("(-{})", args[0]),
+        PointwiseOp::Abs => format!("abs({})", args[0]),
+        PointwiseOp::Exp => format!("exp({})", args[0]),
+        PointwiseOp::Log => format!("log({})", args[0]),
+        PointwiseOp::Sqrt => format!("sqrt({})", args[0]),
+        PointwiseOp::Rsqrt => format!("inversesqrt({})", args[0]),
+        PointwiseOp::Sin => format!("sin({})", args[0]),
+        PointwiseOp::Cos => format!("cos({})", args[0]),
+        PointwiseOp::Tanh => format!("tanh({})", args[0]),
+        PointwiseOp::Sigmoid => format!("(1.0 / (1.0 + exp(-{})))", args[0]),
+        PointwiseOp::Relu => format!("max({}, 0.0)", args[0]),
+        PointwiseOp::Silu => format!("({a} / (1.0 + exp(-{a})))", a = args[0]),
+        PointwiseOp::Gelu => format!(
+            "(0.5 * {a} * (1.0 + tanh(0.7978845608 * ({a} + 0.044715 * {a} * {a} * {a}))))",
+            a = args[0]
+        ),
+        PointwiseOp::Square => format!("({a} * {a})", a = args[0]),
+        PointwiseOp::Recip => format!("(1.0 / {})", args[0]),
+        PointwiseOp::Scale(c) => format!("({} * {c:?})", args[0]),
+        PointwiseOp::AddScalar(c) => format!("({} + {c:?})", args[0]),
+        PointwiseOp::Clamp { min, max } => format!("clamp({}, {min:?}, {max:?})", args[0]),
+        PointwiseOp::LeakyRelu(alpha) => {
+            format!("({a} >= 0.0 ? {a} : ({a} * {alpha:?}))", a = args[0])
+        }
+        PointwiseOp::Cast(_) => args[0].clone(),
+        PointwiseOp::Add => format!("({} + {})", args[0], args[1]),
+        PointwiseOp::Sub => format!("({} - {})", args[0], args[1]),
+        PointwiseOp::Mul => format!("({} * {})", args[0], args[1]),
+        PointwiseOp::Div => format!("({} / {})", args[0], args[1]),
+        PointwiseOp::Max => format!("max({}, {})", args[0], args[1]),
+        PointwiseOp::Min => format!("min({}, {})", args[0], args[1]),
+        PointwiseOp::Pow => format!("pow({}, {})", args[0], args[1]),
+        PointwiseOp::Where => format!("({} != 0.0 ? {} : {})", args[0], args[1], args[2]),
+    }
+}
+
+fn emit_fused_elementwise(
+    out: &mut String,
+    num_inputs: usize,
+    steps: &[PointwiseStep],
+    output_steps: &[usize],
+    program: &KernelProgram,
+) -> [u32; 3] {
+    let threads = program.schedule.block_threads.max(32);
+    let _ = writeln!(
+        out,
+        "layout(local_size_x = {threads}, local_size_y = 1, local_size_z = 1) in;"
+    );
+    let mut binding = 0usize;
+    for i in 0..num_inputs {
+        let _ = writeln!(
+            out,
+            "layout(set = 0, binding = {binding}) readonly buffer In{i} {{ float in_{i}[]; }};"
+        );
+        binding += 1;
+    }
+    for o in 0..output_steps.len() {
+        let _ = writeln!(
+            out,
+            "layout(set = 0, binding = {binding}) buffer Out{o} {{ float out_{o}[]; }};"
+        );
+        binding += 1;
+    }
+    let _ = writeln!(
+        out,
+        "layout(push_constant) uniform PC {{ uint num_elems; }} pc;"
+    );
+    let _ = writeln!(
+        out,
+        "void main() {{\n    uint idx = gl_GlobalInvocationID.x;\n    if (idx >= pc.num_elems) return;"
+    );
+    for i in 0..num_inputs {
+        let _ = writeln!(out, "    float v{i} = in_{i}[idx];");
+    }
+    for (si, step) in steps.iter().enumerate() {
+        let vid = num_inputs + si;
+        let arg_names: Vec<String> = step.args.iter().map(|&a| format!("v{a}")).collect();
+        let expr = glsl_pointwise_expr(step.op, &arg_names);
+        let _ = writeln!(out, "    float v{vid} = {expr};");
+    }
+    for (oi, &ostep) in output_steps.iter().enumerate() {
+        let vid = num_inputs + ostep;
+        let _ = writeln!(out, "    out_{oi}[idx] = v{vid};");
+    }
+    let _ = writeln!(out, "}}");
+    [64, 1, 1]
+}
+
+fn emit_embed_lookup(
+    out: &mut String,
+    vocab_size: usize,
+    hidden: usize,
+    program: &KernelProgram,
+) -> [u32; 3] {
+    let threads = program.schedule.block_threads.max(32);
+    let _ = writeln!(
+        out,
+        "layout(local_size_x = {threads}, local_size_y = 1, local_size_z = 1) in;\n\
+         layout(set = 0, binding = 0) readonly buffer Toks {{ uint token_ids[]; }};\n\
+         layout(set = 0, binding = 1) readonly buffer Weights {{ float weight[]; }};\n\
+         layout(set = 0, binding = 2) buffer Out {{ float out_buf[]; }};\n\
+         layout(push_constant) uniform PC {{ uint num_tokens; uint hidden; uint vocab_size; }} pc;\n\
+         void main() {{\n\
+             const uint kV = {vocab_size}u; const uint kH = {hidden}u;\n\
+             uint row = gl_WorkGroupID.x;\n\
+             if (row >= pc.num_tokens) return;\n\
+             uint tok = token_ids[row];\n\
+             if (tok >= (pc.vocab_size > 0u ? pc.vocab_size : kV)) return;\n\
+             uint h = pc.hidden > 0u ? pc.hidden : kH;\n\
+             for (uint d = gl_LocalInvocationID.x; d < h; d += {threads}u) {{\n\
+                 out_buf[row * h + d] = weight[tok * h + d];\n\
+             }}\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
+fn emit_embed_bwd(
+    out: &mut String,
+    vocab_size: usize,
+    hidden: usize,
+    program: &KernelProgram,
+) -> [u32; 3] {
+    let threads = program.schedule.block_threads.max(32);
+    let _ = writeln!(
+        out,
+        "layout(local_size_x = {threads}, local_size_y = 1, local_size_z = 1) in;\n\
+         layout(set = 0, binding = 0) readonly buffer Dout {{ float d_out[]; }};\n\
+         layout(set = 0, binding = 1) readonly buffer Toks {{ uint token_ids[]; }};\n\
+         layout(set = 0, binding = 2) buffer Dw {{ uint d_weight_bits[]; }};\n\
+         layout(push_constant) uniform PC {{ uint num_tokens; uint hidden; uint vocab_size; }} pc;\n\
+         void atomicAddF(uint idx, float val) {{\n\
+             uint old = d_weight_bits[idx];\n\
+             while (true) {{\n\
+                 uint next = floatBitsToUint(uintBitsToFloat(old) + val);\n\
+                 uint prev = atomicCompSwap(d_weight_bits[idx], old, next);\n\
+                 if (prev == old) break;\n\
+                 old = prev;\n\
+             }}\n\
+         }}\n\
+         void main() {{\n\
+             const uint kV = {vocab_size}u; const uint kH = {hidden}u;\n\
+             uint row = gl_WorkGroupID.x;\n\
+             if (row >= pc.num_tokens) return;\n\
+             uint tok = token_ids[row];\n\
+             if (tok >= (pc.vocab_size > 0u ? pc.vocab_size : kV)) return;\n\
+             uint h = pc.hidden > 0u ? pc.hidden : kH;\n\
+             for (uint d = gl_LocalInvocationID.x; d < h; d += {threads}u) {{\n\
+                 atomicAddF(tok * h + d, d_out[row * h + d]);\n\
+             }}\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
+fn emit_grad_clip_norm(
+    out: &mut String,
+    num_elems: usize,
+    max_norm: f32,
+    program: &KernelProgram,
+) -> [u32; 3] {
+    let threads = program.schedule.block_threads.max(32);
+    let _ = writeln!(
+        out,
+        "layout(local_size_x = {threads}, local_size_y = 1, local_size_z = 1) in;\n\
+         layout(set = 0, binding = 0) readonly buffer Grad {{ float grad[]; }};\n\
+         layout(set = 0, binding = 1) buffer OutGrad {{ float out_grad[]; }};\n\
+         layout(set = 0, binding = 2) readonly buffer NormSq {{ float norm_sq_acc[]; }};\n\
+         layout(push_constant) uniform PC {{ uint num_elems; float max_norm; }} pc;\n\
+         void main() {{\n\
+             const float kMaxNorm = {max_norm:?};\n\
+             uint gid = gl_GlobalInvocationID.x;\n\
+             if (gid >= pc.num_elems) return;\n\
+             float mn = pc.max_norm > 0.0 ? pc.max_norm : kMaxNorm;\n\
+             float norm = sqrt(max(norm_sq_acc[0], 0.0));\n\
+             float scale = (norm > mn && norm > 1e-6) ? (mn / (norm + 1e-6)) : 1.0;\n\
+             out_grad[gid] = grad[gid] * scale;\n\
+         }}"
+    );
+    [(num_elems as u32).div_ceil(threads).max(1), 1, 1]
+}
+
+fn emit_layer_norm(
+    out: &mut String,
+    hidden: usize,
+    eps: f32,
+    has_bias: bool,
+    program: &KernelProgram,
+) -> [u32; 3] {
+    let threads = program.schedule.block_threads.max(32);
+    let (b_buf, o_bind, b_add) = if has_bias {
+        (
+            "layout(set = 0, binding = 2) readonly buffer Bias { float bias[]; };\n",
+            3,
+            " + bias[d]",
+        )
+    } else {
+        ("", 2, "")
+    };
+    let _ = writeln!(
+        out,
+        "layout(local_size_x = {threads}, local_size_y = 1, local_size_z = 1) in;\n\
+         layout(set = 0, binding = 0) readonly buffer InX {{ float x[]; }};\n\
+         layout(set = 0, binding = 1) readonly buffer Weight {{ float weight[]; }};\n\
+         {b_buf}layout(set = 0, binding = {o_bind}) buffer Out {{ float out_buf[]; }};\n\
+         layout(push_constant) uniform PC {{ uint num_rows; uint hidden; float eps; }} pc;\n\
+         shared float sm_s[{threads}];\n\
+         shared float sm_q[{threads}];\n\
+         void main() {{\n\
+             const uint kH = {hidden}u; const float kEps = {eps:?};\n\
+             uint row = gl_WorkGroupID.x; uint tid = gl_LocalInvocationID.x;\n\
+             if (row >= pc.num_rows) return;\n\
+             uint h = pc.hidden > 0u ? pc.hidden : kH;\n\
+             float e = pc.eps > 0.0 ? pc.eps : kEps;\n\
+             float s = 0.0, q = 0.0;\n\
+             for (uint d = tid; d < h; d += {threads}u) {{ float v = x[row * h + d]; s += v; q += v * v; }}\n\
+             sm_s[tid] = s; sm_q[tid] = q; barrier();\n\
+             for (uint st = {threads}u >> 1; st > 0u; st >>= 1) {{\n\
+                 if (tid < st) {{ sm_s[tid] += sm_s[tid + st]; sm_q[tid] += sm_q[tid + st]; }}\n\
+                 barrier();\n\
+             }}\n\
+             float inv_h = 1.0 / float(h);\n\
+             float mean = sm_s[0] * inv_h;\n\
+             float inv = inversesqrt(max(sm_q[0] * inv_h - mean * mean, 0.0) + e);\n\
+             for (uint d = tid; d < h; d += {threads}u) {{\n\
+                 out_buf[row * h + d] = (x[row * h + d] - mean) * inv * weight[d]{b_add};\n\
+             }}\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
+fn emit_layer_norm_bwd(
+    out: &mut String,
+    hidden: usize,
+    eps: f32,
+    has_bias: bool,
+    program: &KernelProgram,
+) -> [u32; 3] {
+    let threads = program.schedule.block_threads.max(32);
+    let _ = has_bias;
+    let _ = writeln!(
+        out,
+        "layout(local_size_x = {threads}, local_size_y = 1, local_size_z = 1) in;\n\
+         layout(set = 0, binding = 0) readonly buffer Dy {{ float d_y[]; }};\n\
+         layout(set = 0, binding = 1) readonly buffer InX {{ float x[]; }};\n\
+         layout(set = 0, binding = 2) readonly buffer Weight {{ float weight[]; }};\n\
+         layout(set = 0, binding = 3) buffer Dx {{ float d_x[]; }};\n\
+         layout(push_constant) uniform PC {{ uint num_rows; uint hidden; float eps; }} pc;\n\
+         shared float sm_a[{threads}];\n\
+         shared float sm_b[{threads}];\n\
+         void main() {{\n\
+             const uint kH = {hidden}u; const float kEps = {eps:?};\n\
+             uint row = gl_WorkGroupID.x; uint tid = gl_LocalInvocationID.x;\n\
+             if (row >= pc.num_rows) return;\n\
+             uint h = pc.hidden > 0u ? pc.hidden : kH;\n\
+             float e = pc.eps > 0.0 ? pc.eps : kEps;\n\
+             float s = 0.0, q = 0.0;\n\
+             for (uint d = tid; d < h; d += {threads}u) {{ float v = x[row * h + d]; s += v; q += v * v; }}\n\
+             sm_a[tid] = s; sm_b[tid] = q; barrier();\n\
+             for (uint st = {threads}u >> 1; st > 0u; st >>= 1) {{\n\
+                 if (tid < st) {{ sm_a[tid] += sm_a[tid + st]; sm_b[tid] += sm_b[tid + st]; }}\n\
+                 barrier();\n\
+             }}\n\
+             float inv_h = 1.0 / float(h);\n\
+             float mean = sm_a[0] * inv_h;\n\
+             float inv = inversesqrt(max(sm_b[0] * inv_h - mean * mean, 0.0) + e);\n\
+             float s1 = 0.0, s2 = 0.0;\n\
+             for (uint d = tid; d < h; d += {threads}u) {{\n\
+                 float xh = (x[row * h + d] - mean) * inv;\n\
+                 float dyw = d_y[row * h + d] * weight[d];\n\
+                 s1 += dyw; s2 += dyw * xh;\n\
+             }}\n\
+             sm_a[tid] = s1; sm_b[tid] = s2; barrier();\n\
+             for (uint st = {threads}u >> 1; st > 0u; st >>= 1) {{\n\
+                 if (tid < st) {{ sm_a[tid] += sm_a[tid + st]; sm_b[tid] += sm_b[tid + st]; }}\n\
+                 barrier();\n\
+             }}\n\
+             float m1 = sm_a[0] * inv_h, m2 = sm_b[0] * inv_h;\n\
+             for (uint d = tid; d < h; d += {threads}u) {{\n\
+                 float xh = (x[row * h + d] - mean) * inv;\n\
+                 d_x[row * h + d] = inv * (d_y[row * h + d] * weight[d] - m1 - xh * m2);\n\
+             }}\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
+fn emit_softmax(
+    out: &mut String,
+    cols: usize,
+    backward: bool,
+    program: &KernelProgram,
+) -> [u32; 3] {
+    let threads = program.schedule.block_threads.max(32);
+    if backward {
+        let _ = writeln!(
+            out,
+            "layout(local_size_x = {threads}, local_size_y = 1, local_size_z = 1) in;\n\
+             layout(set = 0, binding = 0) readonly buffer Dy {{ float d_y[]; }};\n\
+             layout(set = 0, binding = 1) readonly buffer InY {{ float y[]; }};\n\
+             layout(set = 0, binding = 2) buffer Dx {{ float d_x[]; }};\n\
+             layout(push_constant) uniform PC {{ uint num_rows; uint cols; }} pc;\n\
+             shared float sm[{threads}];\n\
+             void main() {{\n\
+                 const uint kC = {cols}u;\n\
+                 uint row = gl_WorkGroupID.x; uint tid = gl_LocalInvocationID.x;\n\
+                 if (row >= pc.num_rows) return;\n\
+                 uint cmax = pc.cols > 0u ? pc.cols : kC;\n\
+                 float dot = 0.0;\n\
+                 for (uint c = tid; c < cmax; c += {threads}u) dot += d_y[row * cmax + c] * y[row * cmax + c];\n\
+                 sm[tid] = dot; barrier();\n\
+                 for (uint st = {threads}u >> 1; st > 0u; st >>= 1) {{\n\
+                     if (tid < st) sm[tid] += sm[tid + st];\n\
+                     barrier();\n\
+                 }}\n\
+                 float rd = sm[0];\n\
+                 for (uint c = tid; c < cmax; c += {threads}u) d_x[row * cmax + c] = y[row * cmax + c] * (d_y[row * cmax + c] - rd);\n\
+             }}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "layout(local_size_x = {threads}, local_size_y = 1, local_size_z = 1) in;\n\
+             layout(set = 0, binding = 0) readonly buffer InX {{ float x[]; }};\n\
+             layout(set = 0, binding = 1) buffer Out {{ float out_buf[]; }};\n\
+             layout(push_constant) uniform PC {{ uint num_rows; uint cols; }} pc;\n\
+             shared float sm[{threads}];\n\
+             void main() {{\n\
+                 const uint kC = {cols}u;\n\
+                 uint row = gl_WorkGroupID.x; uint tid = gl_LocalInvocationID.x;\n\
+                 if (row >= pc.num_rows) return;\n\
+                 uint cmax = pc.cols > 0u ? pc.cols : kC;\n\
+                 float mx = -3.402823466e+38;\n\
+                 for (uint c = tid; c < cmax; c += {threads}u) mx = max(mx, x[row * cmax + c]);\n\
+                 sm[tid] = mx; barrier();\n\
+                 for (uint st = {threads}u >> 1; st > 0u; st >>= 1) {{\n\
+                     if (tid < st) sm[tid] = max(sm[tid], sm[tid + st]);\n\
+                     barrier();\n\
+                 }}\n\
+                 float rmax = sm[0];\n\
+                 float denom = 0.0;\n\
+                 for (uint c = tid; c < cmax; c += {threads}u) denom += exp(x[row * cmax + c] - rmax);\n\
+                 sm[tid] = denom; barrier();\n\
+                 for (uint st = {threads}u >> 1; st > 0u; st >>= 1) {{\n\
+                     if (tid < st) sm[tid] += sm[tid + st];\n\
+                     barrier();\n\
+                 }}\n\
+                 float inv = 1.0 / max(sm[0], 1e-30);\n\
+                 for (uint c = tid; c < cmax; c += {threads}u) out_buf[row * cmax + c] = exp(x[row * cmax + c] - rmax) * inv;\n\
+             }}"
+        );
+    }
+    [1, 1, 1]
 }
 
 /// Escapes GLSL reserved keywords (`out`, `in`, `shared`, `buffer`, `sample`) for SSBO member names.

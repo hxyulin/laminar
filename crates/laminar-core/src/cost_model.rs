@@ -1244,6 +1244,106 @@ fn workload_for_body(
                 extra_reduce_us: 0.0,
             }
         }
+        KernelBody::FusedElementwise {
+            num_inputs,
+            steps,
+            output_steps,
+            act_enc,
+        } => {
+            let elems = ctx
+                .batch
+                .max(1)
+                .saturating_mul(ctx.prefill_seq_len.max(1))
+                .saturating_mul(1024);
+            let blocks = elems.div_ceil((schedule.block_threads.max(1)) as usize);
+            let gx = u32::try_from(blocks.max(1)).unwrap_or(u32::MAX);
+            let b = quant_encoding_bytes(*act_enc, elems);
+            BodyWorkload {
+                grid_dims: [gx, 1, 1],
+                bytes_read: b.saturating_mul((*num_inputs).max(1) as u64),
+                bytes_written: b.saturating_mul(output_steps.len().max(1) as u64),
+                flops: (elems as u64).saturating_mul(steps.len().max(1) as u64 * 2),
+                est_regs: 24,
+                extra_reduce_us: 0.0,
+            }
+        }
+        KernelBody::EmbedLookup {
+            hidden,
+            weight_enc,
+            out_enc,
+            ..
+        } => {
+            let rows = ctx.batch.max(1).saturating_mul(ctx.prefill_seq_len.max(1));
+            let elems = rows.saturating_mul(*hidden);
+            BodyWorkload {
+                grid_dims: [u32::try_from(rows.max(1)).unwrap_or(u32::MAX), 1, 1],
+                bytes_read: quant_encoding_bytes(*weight_enc, elems) + (rows as u64 * 4),
+                bytes_written: quant_encoding_bytes(*out_enc, elems),
+                flops: elems as u64,
+                est_regs: 16,
+                extra_reduce_us: 0.0,
+            }
+        }
+        KernelBody::EmbedBwd {
+            hidden, act_enc, ..
+        } => {
+            let rows = ctx.batch.max(1).saturating_mul(ctx.prefill_seq_len.max(1));
+            let elems = rows.saturating_mul(*hidden);
+            BodyWorkload {
+                grid_dims: [u32::try_from(rows.max(1)).unwrap_or(u32::MAX), 1, 1],
+                bytes_read: quant_encoding_bytes(*act_enc, elems) + (rows as u64 * 4),
+                bytes_written: (elems as u64) * 4,
+                flops: elems as u64,
+                est_regs: 20,
+                extra_reduce_us: 0.0,
+            }
+        }
+        KernelBody::GradClipNorm {
+            num_elems, act_enc, ..
+        } => {
+            let blocks = num_elems.div_ceil((schedule.block_threads.max(1)) as usize);
+            let gx = u32::try_from(blocks.max(1)).unwrap_or(u32::MAX);
+            let b = quant_encoding_bytes(*act_enc, *num_elems);
+            BodyWorkload {
+                grid_dims: [gx, 1, 1],
+                bytes_read: b.saturating_mul(2),
+                bytes_written: b,
+                flops: (*num_elems as u64).saturating_mul(3),
+                est_regs: 20,
+                extra_reduce_us: 0.0,
+            }
+        }
+        KernelBody::LayerNorm {
+            hidden, act_enc, ..
+        }
+        | KernelBody::LayerNormBwd {
+            hidden, act_enc, ..
+        } => {
+            let rows = ctx.batch.max(1).saturating_mul(ctx.prefill_seq_len.max(1));
+            let elems = rows.saturating_mul(*hidden);
+            let b = quant_encoding_bytes(*act_enc, elems);
+            BodyWorkload {
+                grid_dims: [u32::try_from(rows.max(1)).unwrap_or(u32::MAX), 1, 1],
+                bytes_read: b.saturating_mul(2),
+                bytes_written: b,
+                flops: (elems as u64).saturating_mul(8),
+                est_regs: 32,
+                extra_reduce_us: 0.0,
+            }
+        }
+        KernelBody::Softmax { cols, act_enc, .. } => {
+            let rows = ctx.batch.max(1).saturating_mul(ctx.prefill_seq_len.max(1));
+            let elems = rows.saturating_mul(*cols);
+            let b = quant_encoding_bytes(*act_enc, elems);
+            BodyWorkload {
+                grid_dims: [u32::try_from(rows.max(1)).unwrap_or(u32::MAX), 1, 1],
+                bytes_read: b,
+                bytes_written: b,
+                flops: (elems as u64).saturating_mul(5),
+                est_regs: 28,
+                extra_reduce_us: 0.0,
+            }
+        }
         KernelBody::Custom(custom) => {
             let gx = custom.grid_expr[0].max(1);
             let gy = custom.grid_expr[1].max(1);
