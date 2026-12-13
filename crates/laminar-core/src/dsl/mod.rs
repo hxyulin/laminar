@@ -1004,7 +1004,8 @@ kernel fp8_dw {
         )
         .expect("parse fp8_dw");
         let fp8_cu = fp8_tn.emit(TargetArch::CudaSm89).expect("emit fp8_dw");
-        assert!(fp8_cu.source.contains("transpose_fp8_8x16_frag"));
+        assert!(fp8_cu.source.contains("ldmatrix_x4_trans_smem"));
+        assert!(fp8_cu.source.contains("0x6420u"));
         assert!(fp8_cu.source.contains("mma_fp8_m16n8k32"));
 
         let rms_fp8 = KernelProgram::from_lam(
