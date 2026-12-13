@@ -700,6 +700,11 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
                           : \"memory\");\n\
          }}\n\
          \n\
+         __device__ __forceinline__ void cp_async16_cg_smem(uint32_t smem_dst, const void* src) {{\n\
+             asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16;\" ::\"r\"(smem_dst), \"l\"(src)\n\
+                          : \"memory\");\n\
+         }}\n\
+         \n\
          __device__ __forceinline__ void cp_async16_cg_evict(void* dst, const void* src, uint64_t policy) {{\n\
              asm volatile(\"cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\"\n\
                           ::\"r\"(smem_addr(dst)), \"l\"(src), \"l\"(policy)\n\
@@ -901,10 +906,22 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
                           : \"r\"(smem_addr(p)));\n\
          }}\n\
          \n\
+         __device__ __forceinline__ void ldmatrix_x2_smem(uint32_t (&r)[2], uint32_t smem_src) {{\n\
+             asm volatile(\"ldmatrix.sync.aligned.m8n8.x2.shared.b16 {{%0,%1}}, [%2];\"\n\
+                          : \"=r\"(r[0]), \"=r\"(r[1])\n\
+                          : \"r\"(smem_src));\n\
+         }}\n\
+         \n\
          __device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* p) {{\n\
              asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%0,%1,%2,%3}}, [%4];\"\n\
                           : \"=r\"(r[0]), \"=r\"(r[1]), \"=r\"(r[2]), \"=r\"(r[3])\n\
                           : \"r\"(smem_addr(p)));\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ void ldmatrix_x4_smem(uint32_t (&r)[4], uint32_t smem_src) {{\n\
+             asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%0,%1,%2,%3}}, [%4];\"\n\
+                          : \"=r\"(r[0]), \"=r\"(r[1]), \"=r\"(r[2]), \"=r\"(r[3])\n\
+                          : \"r\"(smem_src));\n\
          }}\n\
          \n\
          __device__ __forceinline__ void ldmatrix_x4_trans(uint32_t (&r)[4], const void* p) {{\n\
@@ -2017,12 +2034,12 @@ fn emit_tiled_gemm(
         params.join(",\n    ")
     );
     let smem_decl = if use_dynamic_smem {
-        "extern __shared__ __align__(16) uint16_t dyn_smem[];\n\
+        "extern __shared__ __align__(128) uint16_t dyn_smem[];\n\
          uint16_t (*smem_a)[kTileM * kTileK] = reinterpret_cast<uint16_t (*)[kTileM * kTileK]>(dyn_smem);\n\
          uint16_t (*smem_b)[kTileN * kTileK] = reinterpret_cast<uint16_t (*)[kTileN * kTileK]>(dyn_smem + kStages * kTileM * kTileK);"
     } else {
-        "__shared__ alignas(16) uint16_t smem_a[kStages][kTileM * kTileK];\n\
-         __shared__ alignas(16) uint16_t smem_b[kStages][kTileN * kTileK];"
+        "__shared__ alignas(128) uint16_t smem_a[kStages][kTileM * kTileK];\n\
+         __shared__ alignas(128) uint16_t smem_b[kStages][kTileN * kTileK];"
     };
     let _ = writeln!(
         out,
@@ -2064,17 +2081,289 @@ fn emit_tiled_gemm(
         let _ = writeln!(out, "    (void)pdl_active;");
     }
 
+    let is_mma = matches!(
+        sched.mma,
+        MmaInst::CudaM16n8k16Bf16
+            | MmaInst::CudaM16n8k16F16
+            | MmaInst::CudaMxf4Nvf4Sm120
+            | MmaInst::CudaMxf8Sm120
+    );
+    let double_buf_kk = tk >= 32 && (sub_m * sub_n) <= 8;
+    let lhs_tile_vecs = (tm * tk) / 8;
+    let rhs_tile_vecs = (tn * tk) / 8;
+    let use_cutlass_fast_path = use_cp_async
+        && is_mma
+        && double_buf_kk
+        && active_warps == num_warps
+        && lhs_tile_vecs.is_multiple_of(sched.block_threads)
+        && rhs_tile_vecs.is_multiple_of(sched.block_threads);
+
+    let _ = writeln!(
+        out,
+        "\n    float acc[kSubM][kSubN][4];\n\
+         #pragma unroll\n\
+         for (int mi = 0; mi < kSubM; ++mi) {{\n\
+             #pragma unroll\n\
+             for (int ni = 0; ni < kSubN; ++ni) {{\n\
+                 acc[mi][ni][0] = 0.0f; acc[mi][ni][1] = 0.0f; acc[mi][ni][2] = 0.0f; acc[mi][ni][3] = 0.0f;\n\
+             }}\n\
+         }}\n\
+         const int warp_m0 = (warp / kWnGrid) * (kSubM * 16);\n\
+         const int warp_n0 = (warp % kWnGrid) * (kSubN * 8);\n\
+         const int a_lane_row = lane & 15;\n\
+         const int a_lane_c8 = lane >> 4;\n\
+         const int b_lane_row4 = ((lane >> 4) * 8) + (lane & 7);\n\
+         const int b_lane_c8 = (lane >> 3) & 1;\n\
+         (void)a_lane_row; (void)a_lane_c8; (void)b_lane_row4; (void)b_lane_c8;\n\
+         const int num_k_tiles = (K + kTileK - 1) / kTileK;"
+    );
+
+    if use_cutlass_fast_path {
+        let pending = stages.saturating_sub(2);
+        let k_steps = tk / 16;
+        let lhs_vecs_pt = lhs_tile_vecs / sched.block_threads;
+        let rhs_vecs_pt = rhs_tile_vecs / sched.block_threads;
+        let b_loads = sub_n.div_ceil(2);
+        let odd_b_init = if sub_n.is_multiple_of(2) {
+            ""
+        } else {
+            "        {\n\
+                     const int br = warp_n0 + (kSubN - 1) * 8 + (lane & 7);\n\
+                     const int bsc8 = swizzle_c8(br, b_lane_c8);\n\
+                     b_ld_base[kBLoads - 1] = smem_b_base + static_cast<uint32_t>((br * kChunksK + bsc8) * 16);\n\
+                 }\n"
+        };
+        let odd_b_load = if sub_n.is_multiple_of(2) {
+            ""
+        } else {
+            "            siphon_dsl::ldmatrix_x2_smem(fb[buf][kSubN - 1], (b_ld_base[kBLoads - 1] + b_soff) ^ ks_xor);\n"
+        };
+        let _ = writeln!(
+            out,
+            "\n    // CUTLASS-grade branchless unrolled mainloop for interior tiles: precomputed uint32_t SMEM offsets,\n\
+             // XOR-stepped ldmatrix, compile-time stage rotation, and interleaved cp.async + HMMA.\n\
+             const bool full_m = (tile_m0 + kTileM <= M);\n\
+             const bool full_n = (tile_n0 + kTileN <= N);\n\
+             if (full_m && full_n && ((K % kTileK) == 0) && num_k_tiles >= kStages) {{\n\
+                 constexpr int kAVecsPT = {lhs_vecs_pt};\n\
+                 constexpr int kBVecsPT = {rhs_vecs_pt};\n\
+                 constexpr int kBLoads = {b_loads};\n\
+                 constexpr uint32_t kStageABytes = kTileM * kTileK * 2;\n\
+                 constexpr uint32_t kStageBBytes = kTileN * kTileK * 2;\n\
+                 const uint32_t smem_a_base = siphon_dsl::smem_addr(&smem_a[0][0]);\n\
+                 const uint32_t smem_b_base = siphon_dsl::smem_addr(&smem_b[0][0]);\n\
+                 uint32_t a_cp_smem[kAVecsPT];\n\
+                 const uint16_t* a_cp_ptr[kAVecsPT];\n\
+                 #pragma unroll\n\
+                 for (int i = 0; i < kAVecsPT; ++i) {{\n\
+                     const int v = tid + i * kBlockThreads;\n\
+                     const int r = v / kChunksK;\n\
+                     const int c8 = v % kChunksK;\n\
+                     const int sc8 = swizzle_c8(r, c8);\n\
+                     a_cp_smem[i] = smem_a_base + static_cast<uint32_t>((r * kChunksK + sc8) * 16);\n\
+                     a_cp_ptr[i] = reinterpret_cast<const uint16_t*>(a) + static_cast<size_t>(tile_m0 + r) * K + c8 * 8;\n\
+                 }}\n\
+                 uint32_t b_cp_smem[kBVecsPT];\n\
+                 const uint16_t* b_cp_ptr[kBVecsPT];\n\
+                 #pragma unroll\n\
+                 for (int i = 0; i < kBVecsPT; ++i) {{\n\
+                     const int v = tid + i * kBlockThreads;\n\
+                     const int r = v / kChunksK;\n\
+                     const int c8 = v % kChunksK;\n\
+                     const int sc8 = swizzle_c8(r, c8);\n\
+                     b_cp_smem[i] = smem_b_base + static_cast<uint32_t>((r * kChunksK + sc8) * 16);\n\
+                     b_cp_ptr[i] = reinterpret_cast<const uint16_t*>(b) + static_cast<size_t>(tile_n0 + r) * K + c8 * 8;\n\
+                 }}\n\
+                 uint32_t a_ld_base[kSubM];\n\
+                 #pragma unroll\n\
+                 for (int mi = 0; mi < kSubM; ++mi) {{\n\
+                     const int ar = warp_m0 + mi * 16 + a_lane_row;\n\
+                     const int asc8 = swizzle_c8(ar, a_lane_c8);\n\
+                     a_ld_base[mi] = smem_a_base + static_cast<uint32_t>((ar * kChunksK + asc8) * 16);\n\
+                 }}\n\
+                 uint32_t b_ld_base[kBLoads];\n\
+                 #pragma unroll\n\
+                 for (int bi = 0; bi < kSubN / 2; ++bi) {{\n\
+                     const int br = warp_n0 + bi * 16 + b_lane_row4;\n\
+                     const int bsc8 = swizzle_c8(br, b_lane_c8);\n\
+                     b_ld_base[bi] = smem_b_base + static_cast<uint32_t>((br * kChunksK + bsc8) * 16);\n\
+                 }}\n\
+{odd_b_init}\
+                 uint32_t fa[2][kSubM][4];\n\
+                 uint32_t fb[2][kSubN][2];\n\
+                 auto load_frag_fast = [&](int buf, uint32_t a_soff, uint32_t b_soff, uint32_t ks_xor) {{\n\
+                     #pragma unroll\n\
+                     for (int mi = 0; mi < kSubM; ++mi) {{\n\
+                         siphon_dsl::ldmatrix_x4_smem(fa[buf][mi], (a_ld_base[mi] + a_soff) ^ ks_xor);\n\
+                     }}\n\
+                     #pragma unroll\n\
+                     for (int bi = 0; bi < kSubN / 2; ++bi) {{\n\
+                         uint32_t fb4[4];\n\
+                         siphon_dsl::ldmatrix_x4_smem(fb4, (b_ld_base[bi] + b_soff) ^ ks_xor);\n\
+                         fb[buf][bi * 2][0] = fb4[0]; fb[buf][bi * 2][1] = fb4[1];\n\
+                         fb[buf][bi * 2 + 1][0] = fb4[2]; fb[buf][bi * 2 + 1][1] = fb4[3];\n\
+                     }}\n\
+{odd_b_load}\
+                 }};\n\
+                 auto issue_a = [&](uint32_t a_soff) {{\n\
+                     #pragma unroll\n\
+                     for (int i = 0; i < kAVecsPT; ++i) {{\n\
+                         siphon_dsl::cp_async16_cg_smem(a_cp_smem[i] + a_soff, a_cp_ptr[i]);\n\
+                         a_cp_ptr[i] += kTileK;\n\
+                     }}\n\
+                 }};\n\
+                 auto issue_b = [&](uint32_t b_soff) {{\n\
+                     #pragma unroll\n\
+                     for (int i = 0; i < kBVecsPT; ++i) {{\n\
+                         siphon_dsl::cp_async16_cg_smem(b_cp_smem[i] + b_soff, b_cp_ptr[i]);\n\
+                         b_cp_ptr[i] += kTileK;\n\
+                     }}\n\
+                 }};\n\
+                 auto run_mma = [&](int cur) {{\n\
+                     #pragma unroll\n\
+                     for (int mi = 0; mi < kSubM; ++mi) {{\n\
+                         #pragma unroll\n\
+                         for (int nj = 0; nj < kSubN; ++nj) {{\n\
+                             const int ni = (mi & 1) ? (kSubN - 1 - nj) : nj;\n\
+                             {mma_call}(acc[mi][ni], fa[cur][mi][0], fa[cur][mi][1], fa[cur][mi][2], fa[cur][mi][3], fb[cur][ni][0], fb[cur][ni][1]);\n\
+                         }}\n\
+                     }}\n\
+                 }};\n\
+                 // Prologue: fill first kStages - 1 stages and preload stage 0, ks=0.\n\
+                 #pragma unroll\n\
+                 for (uint32_t s = 0; s < kStages - 1; ++s) {{\n\
+                     issue_a(s * kStageABytes);\n\
+                     issue_b(s * kStageBBytes);\n\
+                     siphon_dsl::cp_async_commit();\n\
+                 }}\n\
+                 siphon_dsl::cp_async_wait<{pending}>();\n\
+                 __syncthreads();\n\
+                 load_frag_fast(0, 0u, 0u, 0u);\n\
+                 const int main_iters = num_k_tiles - (kStages - 1);\n\
+                 int kt = 0;\n\
+                 for (; kt + kStages <= main_iters; kt += kStages) {{"
+        );
+        for s in 0..stages {
+            let w_stage = (s + stages - 1) % stages;
+            let next_r = (s + 1) % stages;
+            for ks in 0..k_steps {
+                let cur = ks & 1;
+                let nxt = (ks + 1) & 1;
+                if ks == 0 {
+                    let _ = writeln!(
+                        out,
+                        "            load_frag_fast(1, {s}u * kStageABytes, {s}u * kStageBBytes, 32u);\n\
+                         issue_a({w_stage}u * kStageABytes);\n\
+                         run_mma(0);"
+                    );
+                } else if ks + 1 < k_steps {
+                    let next_xor = (ks + 1) * 32;
+                    let _ = writeln!(
+                        out,
+                        "            load_frag_fast({nxt}, {s}u * kStageABytes, {s}u * kStageBBytes, {next_xor}u);\n\
+                         run_mma({cur});"
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "            issue_b({w_stage}u * kStageBBytes);\n\
+                         siphon_dsl::cp_async_commit();\n\
+                         run_mma({cur});"
+                    );
+                }
+            }
+            let _ = writeln!(
+                out,
+                "            siphon_dsl::cp_async_wait<{pending}>();\n\
+                 __syncthreads();\n\
+                 load_frag_fast(0, {next_r}u * kStageABytes, {next_r}u * kStageBBytes, 0u);"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "        }}\n\
+             for (; kt < main_iters; ++kt) {{\n\
+                 const uint32_t s = static_cast<uint32_t>(kt % kStages);\n\
+                 const uint32_t ws = static_cast<uint32_t>((kt + kStages - 1) % kStages);\n\
+                 const uint32_t ns = static_cast<uint32_t>((kt + 1) % kStages);\n\
+                 const uint32_t a_so = s * kStageABytes;\n\
+                 const uint32_t b_so = s * kStageBBytes;"
+        );
+        for ks in 0..k_steps {
+            let cur = ks & 1;
+            let nxt = (ks + 1) & 1;
+            if ks == 0 {
+                let _ = writeln!(
+                    out,
+                    "            load_frag_fast(1, a_so, b_so, 32u);\n\
+                     issue_a(ws * kStageABytes);\n\
+                     run_mma(0);"
+                );
+            } else if ks + 1 < k_steps {
+                let next_xor = (ks + 1) * 32;
+                let _ = writeln!(
+                    out,
+                    "            load_frag_fast({nxt}, a_so, b_so, {next_xor}u);\n\
+                     run_mma({cur});"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "            issue_b(ws * kStageBBytes);\n\
+                     siphon_dsl::cp_async_commit();\n\
+                     run_mma({cur});"
+                );
+            }
+        }
+        let _ = writeln!(
+            out,
+            "            siphon_dsl::cp_async_wait<{pending}>();\n\
+             __syncthreads();\n\
+             load_frag_fast(0, ns * kStageABytes, ns * kStageBBytes, 0u);\n\
+         }}\n\
+         for (; kt < num_k_tiles; ++kt) {{\n\
+             const uint32_t s = static_cast<uint32_t>(kt % kStages);\n\
+             const uint32_t a_so = s * kStageABytes;\n\
+             const uint32_t b_so = s * kStageBBytes;"
+        );
+        for ks in 0..k_steps {
+            let cur = ks & 1;
+            let nxt = (ks + 1) & 1;
+            if ks + 1 < k_steps {
+                let next_xor = (ks + 1) * 32;
+                let _ = writeln!(
+                    out,
+                    "            load_frag_fast({nxt}, a_so, b_so, {next_xor}u);\n\
+                     run_mma({cur});"
+                );
+            } else {
+                let _ = writeln!(out, "            run_mma({cur});");
+            }
+        }
+        let _ = writeln!(
+            out,
+            "            if (kt + 1 < num_k_tiles) {{\n\
+                 const uint32_t ns = static_cast<uint32_t>((kt + 1) % kStages);\n\
+                 siphon_dsl::cp_async_wait<0>();\n\
+                 __syncthreads();\n\
+                 load_frag_fast(0, ns * kStageABytes, ns * kStageBBytes, 0u);\n\
+             }}\n\
+         }}\n\
+     }} else {{"
+        );
+    }
+
     if use_cp_async {
         let pending = stages.saturating_sub(2);
         let _ = writeln!(
             out,
             "\n    // Multi-stage cp.async.cg.shared.global software pipeline ({stages} stages, XOR-swizzled 0-bank-conflict SMEM).\n\
-             const bool full_m = (tile_m0 + kTileM <= M);\n\
-             const bool full_n = (tile_n0 + kTileN <= N);\n\
+             const bool full_m_g = (tile_m0 + kTileM <= M);\n\
+             const bool full_n_g = (tile_n0 + kTileN <= N);\n\
              auto issue_stage = [&](int stage, int k0) {{\n\
                  const bool full_k = (k0 + kTileK <= K);\n\
                  constexpr int kTotalAVecs = (kTileM * kTileK) / 8;\n\
-                 if (full_m && full_k) {{\n\
+                 if (full_m_g && full_k) {{\n\
                      const uint16_t* a_base = reinterpret_cast<const uint16_t*>(a) + static_cast<size_t>(tile_m0) * K + k0;\n\
                      #pragma unroll\n\
                      for (int v = tid; v < kTotalAVecs; v += kBlockThreads) {{\n\
@@ -2106,7 +2395,7 @@ fn emit_tiled_gemm(
                      }}\n\
                  }}\n\
                  constexpr int kTotalBVecs = (kTileN * kTileK) / 8;\n\
-                 if (full_n && full_k) {{\n\
+                 if (full_n_g && full_k) {{\n\
                      const uint16_t* b_base = reinterpret_cast<const uint16_t*>(b) + static_cast<size_t>(tile_n0) * K + k0;\n\
                      #pragma unroll\n\
                      for (int v = tid; v < kTotalBVecs; v += kBlockThreads) {{\n\
@@ -2138,11 +2427,7 @@ fn emit_tiled_gemm(
                      }}\n\
                  }}\n\
                  siphon_dsl::cp_async_commit();\n\
-             }};"
-        );
-        let _ = writeln!(
-            out,
-            "    const int num_k_tiles = (K + kTileK - 1) / kTileK;\n\
+             }};\n\
              #pragma unroll\n\
              for (int s = 0; s < kStages - 1; ++s) {{\n\
                  if (s < num_k_tiles) {{\n\
@@ -2197,29 +2482,13 @@ fn emit_tiled_gemm(
                      smem_b[stage][(r * kChunksK + sc8) * 8 + (c & 7)] = (tile_n0 + r < N && k0 + c < K) ? ({b_to_u16}) : 0u;\n\
                  }}\n\
                  __syncthreads();\n\
-             }};\n\
-             const int num_k_tiles = (K + kTileK - 1) / kTileK;"
+             }};"
         );
     }
 
     let _ = writeln!(
         out,
-        "\n    float acc[kSubM][kSubN][4];\n\
-         #pragma unroll\n\
-         for (int mi = 0; mi < kSubM; ++mi) {{\n\
-             #pragma unroll\n\
-             for (int ni = 0; ni < kSubN; ++ni) {{\n\
-                 acc[mi][ni][0] = 0.0f; acc[mi][ni][1] = 0.0f; acc[mi][ni][2] = 0.0f; acc[mi][ni][3] = 0.0f;\n\
-             }}\n\
-         }}\n\
-         const int warp_m0 = (warp / kWnGrid) * (kSubM * 16);\n\
-         const int warp_n0 = (warp % kWnGrid) * (kSubN * 8);\n\
-         const int a_lane_row = lane & 15;\n\
-         const int a_lane_c8 = lane >> 4;\n\
-         const int b_lane_row4 = ((lane >> 4) * 8) + (lane & 7);\n\
-         const int b_lane_c8 = (lane >> 3) & 1;\n\
-         (void)a_lane_row; (void)a_lane_c8; (void)b_lane_row4; (void)b_lane_c8;\n\
-         for (int kt = 0; kt < num_k_tiles; ++kt) {{\n\
+        "    for (int kt = 0; kt < num_k_tiles; ++kt) {{\n\
              const int stage = kt % kStages;"
     );
 
@@ -2235,13 +2504,7 @@ fn emit_tiled_gemm(
         let _ = writeln!(out, "        load_stage_sync(stage, kt * kTileK);");
     }
 
-    if matches!(
-        sched.mma,
-        MmaInst::CudaM16n8k16Bf16
-            | MmaInst::CudaM16n8k16F16
-            | MmaInst::CudaMxf4Nvf4Sm120
-            | MmaInst::CudaMxf8Sm120
-    ) {
+    if is_mma {
         let odd_b_code = if sub_n.is_multiple_of(2) {
             ""
         } else {
@@ -2252,7 +2515,6 @@ fn emit_tiled_gemm(
                           siphon_dsl::ldmatrix_x2(fb_buf[ni], &smem_b[stage][(br * kChunksK + bsc8) * 8]);\n\
                       }}\n"
         };
-        let double_buf_kk = tk >= 32 && (sub_m * sub_n) <= 8;
         if double_buf_kk {
             let k_steps = tk / 16;
             let _ = writeln!(
@@ -2379,6 +2641,9 @@ fn emit_tiled_gemm(
         );
     } else {
         let _ = writeln!(out, "        __syncthreads();\n    }}");
+    }
+    if use_cutlass_fast_path {
+        let _ = writeln!(out, "    }}");
     }
 
     let fast_vec2_store = program.epilogue.is_empty()
