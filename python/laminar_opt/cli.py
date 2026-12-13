@@ -13,6 +13,7 @@ from .jit import deploy_override, dsl_eval, eval_override
 from .lam_sweep import LamMutation, coordinate_sweep_lam
 from .oracle import evaluate_all
 from .probe import TIERS, probe_hardware, resolve_tier
+from .tune_generic import tune_generic_lam
 from .tuner import eval_candidate, list_cached_profiles, sweep_kernel, tune_profile
 
 
@@ -190,6 +191,25 @@ def main(argv: list[str] | None = None) -> int:
     p_ls.add_argument("--archive", help="Append-only JSONL archive path")
     p_ls.add_argument("--apply", action="store_true", help="Write winning mutations back to lam_file")
     _add_remote_args(p_ls)
+
+    p_tg = sub.add_parser(
+        "tune-generic",
+        help="Checkpoint-free generic micro-autotuner over .lam tune { ... } spaces using auto-schedule + SweepSurrogate -> LaminarManifest",
+    )
+    p_tg.add_argument("lam_file", help="Path to .lam file with generic kernels / tune { ... } spaces")
+    p_tg.add_argument("--target", default="metal-m5-max", help="TargetSpec hardware preset (e.g. metal-m5-max, rtx5090, rtx4090, cpu-neon)")
+    p_tg.add_argument("--kernel", action="append", help="Restrict tuning to specific kernel name(s) (repeatable)")
+    p_tg.add_argument("--budget", type=int, default=8, help="Max hardware micro-bench evaluations per kernel")
+    p_tg.add_argument("--batch-size", type=int, default=2, help="Candidates evaluated per surrogate refit iteration")
+    p_tg.add_argument("--explore-frac", type=float, default=0.25, help="Surrogate UCB exploration fraction")
+    p_tg.add_argument("--ucb-beta", type=float, default=1.5, help="Surrogate UCB exploration weight")
+    p_tg.add_argument("--dry-run", action="store_true", help="Rank via auto-schedule + emit manifest without running GPU/CPU micro-benches")
+    p_tg.add_argument("--out-manifest", help="Destination path for tuned LaminarManifest JSON")
+    p_tg.add_argument("--out-dir", help="Destination directory for winning kernel sources + manifest.json")
+    p_tg.add_argument("--archive", help="Append-only JSONL micro-bench archive for surrogate warm-start")
+    p_tg.add_argument("--laminar-bin", help="Path to `laminar` CLI binary (auto-detected if omitted)")
+    p_tg.add_argument("--apply", action="store_true", help="Write winning schedules back into lam_file")
+    p_tg.add_argument("--no-keel-lock", action="store_true", help="Disable automatic ~/.local/bin/keel-lock -x wrapping on macOS")
 
     args = ap.parse_args(argv)
 
@@ -378,6 +398,26 @@ def main(argv: list[str] | None = None) -> int:
             lock=args.lock or None,
             archive=Path(args.archive) if args.archive else None,
             apply_winners=args.apply,
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "tune-generic":
+        res = tune_generic_lam(
+            lam_path=Path(args.lam_file),
+            target=args.target,
+            kernels=args.kernel,
+            budget=args.budget,
+            batch_size=args.batch_size,
+            explore_frac=args.explore_frac,
+            ucb_beta=args.ucb_beta,
+            dry_run=args.dry_run,
+            out_manifest=Path(args.out_manifest) if args.out_manifest else None,
+            out_dir=Path(args.out_dir) if args.out_dir else None,
+            archive=Path(args.archive) if args.archive else None,
+            apply_winners=args.apply,
+            laminar_bin=args.laminar_bin,
+            use_keel_lock=not args.no_keel_lock,
         )
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1

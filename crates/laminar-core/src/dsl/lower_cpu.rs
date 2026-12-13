@@ -429,6 +429,27 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch) {
              return f;\n\
          }}\n\
          \n\
+         static inline float f16_to_f32(uint16_t bits) {{\n\
+             uint32_t sign = (static_cast<uint32_t>(bits) & 0x8000u) << 16;\n\
+             uint32_t exp_v = (bits >> 10) & 0x1fu;\n\
+             uint32_t mant = bits & 0x3ffu;\n\
+             uint32_t u = 0u;\n\
+             if (exp_v == 0u) {{\n\
+                 if (mant != 0u) {{\n\
+                     float v = std::ldexp(static_cast<float>(mant), -24);\n\
+                     return sign ? -v : v;\n\
+                 }}\n\
+                 u = sign;\n\
+             }} else if (exp_v == 31u) {{\n\
+                 u = sign | 0x7f800000u | (mant << 13);\n\
+             }} else {{\n\
+                 u = sign | ((exp_v + 112u) << 23) | (mant << 13);\n\
+             }}\n\
+             float f;\n\
+             std::memcpy(&f, &u, sizeof(f));\n\
+             return f;\n\
+         }}\n\
+         \n\
          static inline uint16_t f32_to_bf16_bits(float v) {{\n\
              uint32_t u;\n\
              std::memcpy(&u, &v, sizeof(u));\n\
@@ -436,10 +457,17 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch) {
          }}\n\
          \n\
          static inline uint16_t f32_to_f16_bits(float v) {{\n\
-             return f32_to_bf16_bits(v);\n\
+             uint32_t u;\n\
+             std::memcpy(&u, &v, sizeof(u));\n\
+             uint32_t sign = (u >> 16) & 0x8000u;\n\
+             int32_t exp_v = static_cast<int32_t>((u >> 23) & 0xffu) - 112;\n\
+             uint32_t mant = u & 0x7fffffu;\n\
+             if (exp_v <= 0) return static_cast<uint16_t>(sign);\n\
+             if (exp_v >= 31) return static_cast<uint16_t>(sign | 0x7bffu);\n\
+             return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp_v) << 10) | ((mant + 0x1000u) >> 13));\n\
          }}\n\
          \n\
-         static inline float e4m3_to_f32(uint8_t bits) {{\n\
+         static inline float e4m3_to_f32_slow(uint8_t bits) {{\n\
              uint32_t sign = (bits >> 7) & 1u;\n\
              uint32_t exp_v = (bits >> 3) & 0xfu;\n\
              uint32_t mant = bits & 0x7u;\n\
@@ -448,6 +476,18 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch) {
                  : ((exp_v == 15u && mant == 7u) ? 0.0f : std::ldexp(1.0f + static_cast<float>(mant) * 0.125f, static_cast<int>(exp_v) - 7));\n\
              return sign ? -val : val;\n\
          }}\n\
+         \n\
+         static inline const float* e4m3_lut() {{\n\
+             static float lut[256];\n\
+             static bool init = false;\n\
+             if (!init) {{\n\
+                 for (int i = 0; i < 256; ++i) lut[i] = e4m3_to_f32_slow(static_cast<uint8_t>(i));\n\
+                 init = true;\n\
+             }}\n\
+             return lut;\n\
+         }}\n\
+         \n\
+         static inline float e4m3_to_f32(uint8_t bits) {{ return e4m3_lut()[bits]; }}\n\
          \n\
          static inline float ue8m0_to_f32(uint8_t bits) {{\n\
              uint32_t u = bits == 0u ? 0x00400000u : (static_cast<uint32_t>(bits) << 23);\n\
@@ -498,6 +538,101 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch) {
          \n\
          {simd_dot_impl}\n\
          \n\
+         static inline float simd_dot16_f32(const float* a, const float* b) {{\n\
+             return simd_dot_f32(a, b, 16);\n\
+         }}\n\
+         \n\
+         static inline float dot_nvfp4_row(const uint8_t* wr, const uint8_t* sr, const float* xf, int K) {{\n\
+             const float* lut = e4m3_lut();\n\
+             float acc = 0.0f;\n\
+             alignas(64) float tmp[16];\n\
+             const int groups = K >> 4;\n\
+             for (int g = 0; g < groups; ++g) {{\n\
+                 const float sc = sr ? lut[sr[g]] : 1.0f;\n\
+                 const uint8_t* gp = wr + static_cast<size_t>(g) * 8;\n\
+                 for (int bi = 0; bi < 8; ++bi) {{\n\
+                     const uint8_t pk = gp[bi];\n\
+                     tmp[bi * 2] = kE2m1Lut[pk & 0xfu];\n\
+                     tmp[bi * 2 + 1] = kE2m1Lut[pk >> 4];\n\
+                 }}\n\
+                 acc = std::fma(sc, simd_dot16_f32(tmp, xf + g * 16), acc);\n\
+             }}\n\
+             return acc;\n\
+         }}\n\
+         \n\
+         static inline float dot_q4g64_row(const uint8_t* wr, const uint16_t* sb, const float* xf, int K) {{\n\
+             float acc = 0.0f;\n\
+             alignas(64) float tmp[64];\n\
+             const int groups = K >> 6;\n\
+             for (int g = 0; g < groups; ++g) {{\n\
+                 const float sc = sb ? f16_to_f32(sb[g * 2]) : 1.0f;\n\
+                 const float bi = sb ? f16_to_f32(sb[g * 2 + 1]) : -8.0f;\n\
+                 const uint8_t* gp = wr + static_cast<size_t>(g) * 32;\n\
+                 for (int i = 0; i < 32; ++i) {{\n\
+                     const uint8_t pk = gp[i];\n\
+                     tmp[i * 2] = static_cast<float>(pk & 0xfu) * sc + bi;\n\
+                     tmp[i * 2 + 1] = static_cast<float>(pk >> 4) * sc + bi;\n\
+                 }}\n\
+                 acc += simd_dot_f32(tmp, xf + g * 64, 64);\n\
+             }}\n\
+             return acc;\n\
+         }}\n\
+         \n\
+         static inline float dot_q4g32_row(const uint8_t* wr, const uint16_t* sr, const float* xf, int K) {{\n\
+             float acc = 0.0f;\n\
+             alignas(64) float tmp[32];\n\
+             const int groups = K >> 5;\n\
+             for (int g = 0; g < groups; ++g) {{\n\
+                 const float sc = sr ? f16_to_f32(sr[g]) : 1.0f;\n\
+                 const uint8_t* gp = wr + static_cast<size_t>(g) * 16;\n\
+                 for (int i = 0; i < 16; ++i) {{\n\
+                     const uint8_t pk = gp[i];\n\
+                     tmp[i * 2] = static_cast<float>(static_cast<int>(pk & 0xfu) - 8);\n\
+                     tmp[i * 2 + 1] = static_cast<float>(static_cast<int>(pk >> 4) - 8);\n\
+                 }}\n\
+                 acc = std::fma(sc, simd_dot_f32(tmp, xf + g * 32, 32), acc);\n\
+             }}\n\
+             return acc;\n\
+         }}\n\
+         \n\
+         static inline float dot_fp8_row(const uint8_t* wr, const uint8_t* sr, const float* xf, int K, bool is_mx) {{\n\
+             const float* lut = e4m3_lut();\n\
+             float acc = 0.0f;\n\
+             alignas(64) float tmp[32];\n\
+             int c = 0;\n\
+             for (; c + 32 <= K; c += 32) {{\n\
+                 for (int i = 0; i < 32; ++i) tmp[i] = lut[wr[c + i]];\n\
+                 const float sc = (is_mx && sr) ? ue8m0_to_f32(sr[c >> 5]) : 1.0f;\n\
+                 acc = std::fma(sc, simd_dot_f32(tmp, xf + c, 32), acc);\n\
+             }}\n\
+             for (; c < K; ++c) acc = std::fma(lut[wr[c]], xf[c], acc);\n\
+             return acc;\n\
+         }}\n\
+         \n\
+         static inline float dot_bf16_row(const uint16_t* wr, const float* xf, int K) {{\n\
+             float acc = 0.0f;\n\
+             alignas(64) float tmp[32];\n\
+             int c = 0;\n\
+             for (; c + 32 <= K; c += 32) {{\n\
+                 for (int i = 0; i < 32; ++i) tmp[i] = bf16_to_f32(wr[c + i]);\n\
+                 acc += simd_dot_f32(tmp, xf + c, 32);\n\
+             }}\n\
+             for (; c < K; ++c) acc = std::fma(bf16_to_f32(wr[c]), xf[c], acc);\n\
+             return acc;\n\
+         }}\n\
+         \n\
+         static inline float dot_f16_row(const uint16_t* wr, const float* xf, int K) {{\n\
+             float acc = 0.0f;\n\
+             alignas(64) float tmp[32];\n\
+             int c = 0;\n\
+             for (; c + 32 <= K; c += 32) {{\n\
+                 for (int i = 0; i < 32; ++i) tmp[i] = f16_to_f32(wr[c + i]);\n\
+                 acc += simd_dot_f32(tmp, xf + c, 32);\n\
+             }}\n\
+             for (; c < K; ++c) acc = std::fma(f16_to_f32(wr[c]), xf[c], acc);\n\
+             return acc;\n\
+         }}\n\
+         \n\
          }}  // namespace\n",
         program.name,
         program.body.kind_name(),
@@ -532,12 +667,14 @@ fn emit_quant_gemv(
         effective_out.cpp_storage_type()
     };
     let act_load = match act_enc {
-        QuantEncoding::Bf16 | QuantEncoding::F16 => "bf16_to_f32(x[c])",
+        QuantEncoding::Bf16 => "bf16_to_f32(x[c])",
+        QuantEncoding::F16 => "f16_to_f32(x[c])",
         QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => "e4m3_to_f32(x[c])",
         _ => "static_cast<float>(x[c])",
     };
     let res_load = match act_enc {
-        QuantEncoding::Bf16 | QuantEncoding::F16 => "bf16_to_f32(residual[row])",
+        QuantEncoding::Bf16 => "bf16_to_f32(residual[row])",
+        QuantEncoding::F16 => "f16_to_f32(residual[row])",
         _ => "static_cast<float>(residual[row])",
     };
 
@@ -555,13 +692,12 @@ fn emit_quant_gemv(
              int M,\n\
              int K\n\
          ) {{\n\
-             (void)w_scales; (void)bias; (void)out_scales;\n\
+             (void)w_scales; (void)bias; (void)out_scales; (void)residual;\n\
              constexpr int kDefaultM = {m};\n\
              constexpr int kDefaultK = {k};\n\
              (void)kDefaultM; (void)kDefaultK;\n\
              std::vector<float> x_f32(static_cast<size_t>(K));\n\
              for (int c = 0; c < K; ++c) x_f32[c] = {act_load};\n\
-             std::vector<float> w_row_f32(static_cast<size_t>(K));\n\
              const float inv_block_scale = 1.0f;\n\
              const uint8_t block_ue8m0 = 127u;\n\
              (void)inv_block_scale; (void)block_ue8m0;\n\
@@ -569,58 +705,56 @@ fn emit_quant_gemv(
         target_attr(arch)
     );
 
-    match weight_enc {
+    let val_expr = match weight_enc {
         QuantEncoding::Nvfp4 => {
-            let _ = writeln!(
-                out,
-                "        const uint8_t* wr = w + static_cast<size_t>(row) * static_cast<size_t>(K / 2);\n\
-                 const uint8_t* sr = w_scales + static_cast<size_t>(row) * static_cast<size_t>(K / 16);\n\
-                 for (int g = 0; g < K / 16; ++g) {{\n\
-                     const float sc = w_scales ? e4m3_to_f32(sr[g]) : 1.0f;\n\
-                     for (int bi = 0; bi < 8; ++bi) {{\n\
-                         const uint8_t pk = wr[g * 8 + bi];\n\
-                         w_row_f32[g * 16 + bi * 2] = kE2m1Lut[pk & 0xfu] * sc;\n\
-                         w_row_f32[g * 16 + bi * 2 + 1] = kE2m1Lut[pk >> 4] * sc;\n\
-                     }}\n\
-                 }}"
-            );
+            "dot_nvfp4_row(\n\
+                 reinterpret_cast<const uint8_t*>(w) + static_cast<size_t>(row) * static_cast<size_t>(K >> 1),\n\
+                 w_scales ? (w_scales + static_cast<size_t>(row) * static_cast<size_t>(K >> 4)) : nullptr,\n\
+                 x_f32.data(), K)"
         }
-        QuantEncoding::Int4G32 | QuantEncoding::Int4G64 => {
-            let _ = writeln!(
-                out,
-                "        const uint8_t* wr = reinterpret_cast<const uint8_t*>(w) + static_cast<size_t>(row) * static_cast<size_t>(K / 2);\n\
-                 for (int i = 0; i < K / 2; ++i) {{\n\
-                     w_row_f32[i * 2] = static_cast<float>(static_cast<int>(wr[i] & 0xfu) - 8);\n\
-                     w_row_f32[i * 2 + 1] = static_cast<float>(static_cast<int>(wr[i] >> 4) - 8);\n\
-                 }}"
-            );
+        QuantEncoding::Int4G64 => {
+            "dot_q4g64_row(\n\
+                 reinterpret_cast<const uint8_t*>(w) + static_cast<size_t>(row) * static_cast<size_t>(K >> 1),\n\
+                 w_scales ? (reinterpret_cast<const uint16_t*>(w_scales) + static_cast<size_t>(row) * static_cast<size_t>(K >> 5)) : nullptr,\n\
+                 x_f32.data(), K)"
         }
-        QuantEncoding::Mxfp8 | QuantEncoding::Fp8E4m3 => {
-            let _ = writeln!(
-                out,
-                "        const uint8_t* wr = w + static_cast<size_t>(row) * static_cast<size_t>(K);\n\
-                 for (int c = 0; c < K; ++c) w_row_f32[c] = e4m3_to_f32(wr[c]);"
-            );
+        QuantEncoding::Int4G32 => {
+            "dot_q4g32_row(\n\
+                 reinterpret_cast<const uint8_t*>(w) + static_cast<size_t>(row) * static_cast<size_t>(K >> 1),\n\
+                 w_scales ? (reinterpret_cast<const uint16_t*>(w_scales) + static_cast<size_t>(row) * static_cast<size_t>(K >> 5)) : nullptr,\n\
+                 x_f32.data(), K)"
         }
-        QuantEncoding::Bf16 | QuantEncoding::F16 => {
-            let _ = writeln!(
-                out,
-                "        const uint16_t* wr = w + static_cast<size_t>(row) * static_cast<size_t>(K);\n\
-                 for (int c = 0; c < K; ++c) w_row_f32[c] = bf16_to_f32(wr[c]);"
-            );
+        QuantEncoding::Mxfp8 => {
+            "dot_fp8_row(\n\
+                 reinterpret_cast<const uint8_t*>(w) + static_cast<size_t>(row) * static_cast<size_t>(K),\n\
+                 w_scales ? (w_scales + static_cast<size_t>(row) * static_cast<size_t>(K >> 5)) : nullptr,\n\
+                 x_f32.data(), K, true)"
+        }
+        QuantEncoding::Fp8E4m3 => {
+            "dot_fp8_row(\n\
+                 reinterpret_cast<const uint8_t*>(w) + static_cast<size_t>(row) * static_cast<size_t>(K),\n\
+                 nullptr, x_f32.data(), K, false)"
+        }
+        QuantEncoding::Bf16 => {
+            "dot_bf16_row(\n\
+                 reinterpret_cast<const uint16_t*>(w) + static_cast<size_t>(row) * static_cast<size_t>(K),\n\
+                 x_f32.data(), K)"
+        }
+        QuantEncoding::F16 => {
+            "dot_f16_row(\n\
+                 reinterpret_cast<const uint16_t*>(w) + static_cast<size_t>(row) * static_cast<size_t>(K),\n\
+                 x_f32.data(), K)"
         }
         QuantEncoding::F32 | QuantEncoding::I32 | QuantEncoding::U32 | QuantEncoding::U64 => {
-            let _ = writeln!(
-                out,
-                "        const float* wr = w + static_cast<size_t>(row) * static_cast<size_t>(K);\n\
-                 std::memcpy(w_row_f32.data(), wr, static_cast<size_t>(K) * sizeof(float));"
-            );
+            "simd_dot_f32(\n\
+                 reinterpret_cast<const float*>(w) + static_cast<size_t>(row) * static_cast<size_t>(K),\n\
+                 x_f32.data(), K)"
         }
-    }
+    };
 
     let _ = writeln!(
         out,
-        "        float val = simd_dot_f32(w_row_f32.data(), x_f32.data(), K);\n\
+        "        float val = {val_expr};\n\
          const float outer_scale = w_outer ? w_outer[row] : 1.0f;"
     );
     let epilogue_ctx = EpilogueContext {
@@ -643,7 +777,7 @@ fn emit_quant_gemv(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Passes unpacked KernelBody::TiledGemm fields directly for C++ SIMD codegen."
+    reason = "Passes unpacked KernelBody::TiledGemm fields directly for cache-blocked C++ SIMD codegen."
 )]
 fn emit_tiled_gemm(
     out: &mut String,
@@ -662,20 +796,26 @@ fn emit_tiled_gemm(
     let w_ty = weight_enc.cpp_storage_type();
     let effective_out = req.quantize_out.unwrap_or(out_enc);
     let out_ty = effective_out.cpp_storage_type();
-    let a_load = if matches!(act_enc, QuantEncoding::Bf16 | QuantEncoding::F16) {
-        "bf16_to_f32(a[static_cast<size_t>(r) * K + kk])"
-    } else {
-        "static_cast<float>(a[static_cast<size_t>(r) * K + kk])"
+    let a_load = match act_enc {
+        QuantEncoding::Bf16 => "bf16_to_f32(a[static_cast<size_t>(r) * K + kk])",
+        QuantEncoding::F16 => "f16_to_f32(a[static_cast<size_t>(r) * K + kk])",
+        QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => {
+            "e4m3_to_f32(a[static_cast<size_t>(r) * K + kk])"
+        }
+        _ => "static_cast<float>(a[static_cast<size_t>(r) * K + kk])",
     };
-    let b_load = if matches!(weight_enc, QuantEncoding::Bf16 | QuantEncoding::F16) {
-        "bf16_to_f32(b[static_cast<size_t>(c) * K + kk])"
-    } else {
-        "static_cast<float>(b[static_cast<size_t>(c) * K + kk])"
+    let b_load = match weight_enc {
+        QuantEncoding::Bf16 => "bf16_to_f32(b[static_cast<size_t>(c) * K + kk])",
+        QuantEncoding::F16 => "f16_to_f32(b[static_cast<size_t>(c) * K + kk])",
+        QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => {
+            "e4m3_to_f32(b[static_cast<size_t>(c) * K + kk])"
+        }
+        _ => "static_cast<float>(b[static_cast<size_t>(c) * K + kk])",
     };
-    let res_load = if matches!(act_enc, QuantEncoding::Bf16 | QuantEncoding::F16) {
-        "bf16_to_f32(residual[out_idx])"
-    } else {
-        "static_cast<float>(residual[out_idx])"
+    let res_load = match act_enc {
+        QuantEncoding::Bf16 => "bf16_to_f32(residual[out_idx])",
+        QuantEncoding::F16 => "f16_to_f32(residual[out_idx])",
+        _ => "static_cast<float>(residual[out_idx])",
     };
 
     let _ = writeln!(
@@ -693,18 +833,35 @@ fn emit_tiled_gemm(
              constexpr int kDefaultM = {m};\n\
              constexpr int kDefaultN = {n};\n\
              constexpr int kDefaultK = {k};\n\
+             constexpr int kTileM = 4;\n\
+             constexpr int kTileN = 4;\n\
              (void)kDefaultM; (void)kDefaultN; (void)kDefaultK;\n\
-             std::vector<float> row_a(static_cast<size_t>(K));\n\
-             std::vector<float> row_b(static_cast<size_t>(K));\n\
+             // Cache-blocked 4x4 panel SIMD GEMM reusing unpacked A & B panels in L1.\n\
+             std::vector<float> panel_a(static_cast<size_t>(kTileM) * static_cast<size_t>(K));\n\
+             std::vector<float> panel_b(static_cast<size_t>(kTileN) * static_cast<size_t>(K));\n\
              const float inv_block_scale = 1.0f;\n\
              const uint8_t block_ue8m0 = 127u;\n\
              (void)inv_block_scale; (void)block_ue8m0;\n\
-             for (int r = 0; r < M; ++r) {{\n\
-                 for (int kk = 0; kk < K; ++kk) row_a[kk] = {a_load};\n\
-                 for (int c = 0; c < N; ++c) {{\n\
-                     for (int kk = 0; kk < K; ++kk) row_b[kk] = {b_load};\n\
-                     float val = simd_dot_f32(row_a.data(), row_b.data(), K);\n\
-                     const size_t out_idx = static_cast<size_t>(r) * static_cast<size_t>(N) + static_cast<size_t>(c);",
+             for (int r0 = 0; r0 < M; r0 += kTileM) {{\n\
+                 const int rm = std::min(kTileM, M - r0);\n\
+                 for (int ri = 0; ri < rm; ++ri) {{\n\
+                     const int r = r0 + ri;\n\
+                     float* dst = panel_a.data() + static_cast<size_t>(ri) * K;\n\
+                     for (int kk = 0; kk < K; ++kk) dst[kk] = {a_load};\n\
+                 }}\n\
+                 for (int c0 = 0; c0 < N; c0 += kTileN) {{\n\
+                     const int cn = std::min(kTileN, N - c0);\n\
+                     for (int ci = 0; ci < cn; ++ci) {{\n\
+                         const int c = c0 + ci;\n\
+                         float* dst = panel_b.data() + static_cast<size_t>(ci) * K;\n\
+                         for (int kk = 0; kk < K; ++kk) dst[kk] = {b_load};\n\
+                     }}\n\
+                     for (int ri = 0; ri < rm; ++ri) {{\n\
+                         const float* pa = panel_a.data() + static_cast<size_t>(ri) * K;\n\
+                         for (int ci = 0; ci < cn; ++ci) {{\n\
+                             const float* pb = panel_b.data() + static_cast<size_t>(ci) * K;\n\
+                             float val = simd_dot_f32(pa, pb, K);\n\
+                             const size_t out_idx = static_cast<size_t>(r0 + ri) * static_cast<size_t>(N) + static_cast<size_t>(c0 + ci);",
         target_attr(arch)
     );
     let epilogue_ctx = EpilogueContext {
@@ -718,10 +875,13 @@ fn emit_tiled_gemm(
         out_scale_buf: "nullptr",
         out_idx: "out_idx",
         default_out_enc: effective_out,
-        indent: "            ",
+        indent: "                    ",
     };
     out.push_str(&emit_cpu_epilogue(&program.epilogue, &epilogue_ctx));
-    let _ = writeln!(out, "        }}\n    }}\n}}");
+    let _ = writeln!(
+        out,
+        "                }}\n            }}\n        }}\n    }}\n}}"
+    );
     [1, 1, 1]
 }
 
@@ -836,6 +996,47 @@ fn emit_swiglu_fused(
     let effective_out = req.quantize_out.unwrap_or(out_enc);
     let out_ty = effective_out.cpp_storage_type();
 
+    let act_load = match act_enc {
+        QuantEncoding::Bf16 => "bf16_to_f32(static_cast<uint16_t>(x[c]))",
+        QuantEncoding::F16 => "f16_to_f32(static_cast<uint16_t>(x[c]))",
+        QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => "e4m3_to_f32(static_cast<uint8_t>(x[c]))",
+        _ => "static_cast<float>(x[c])",
+    };
+    let (gate_dot, up_dot) = match weight_enc {
+        QuantEncoding::Nvfp4 => (
+            "dot_nvfp4_row(reinterpret_cast<const uint8_t*>(w_gate) + static_cast<size_t>(row) * static_cast<size_t>(hidden >> 1), gate_scales ? (gate_scales + static_cast<size_t>(row) * static_cast<size_t>(hidden >> 4)) : nullptr, xf.data(), hidden)",
+            "dot_nvfp4_row(reinterpret_cast<const uint8_t*>(w_up) + static_cast<size_t>(row) * static_cast<size_t>(hidden >> 1), up_scales ? (up_scales + static_cast<size_t>(row) * static_cast<size_t>(hidden >> 4)) : nullptr, xf.data(), hidden)",
+        ),
+        QuantEncoding::Int4G64 => (
+            "dot_q4g64_row(reinterpret_cast<const uint8_t*>(w_gate) + static_cast<size_t>(row) * static_cast<size_t>(hidden >> 1), gate_scales ? (reinterpret_cast<const uint16_t*>(gate_scales) + static_cast<size_t>(row) * static_cast<size_t>(hidden >> 5)) : nullptr, xf.data(), hidden)",
+            "dot_q4g64_row(reinterpret_cast<const uint8_t*>(w_up) + static_cast<size_t>(row) * static_cast<size_t>(hidden >> 1), up_scales ? (reinterpret_cast<const uint16_t*>(up_scales) + static_cast<size_t>(row) * static_cast<size_t>(hidden >> 5)) : nullptr, xf.data(), hidden)",
+        ),
+        QuantEncoding::Int4G32 => (
+            "dot_q4g32_row(reinterpret_cast<const uint8_t*>(w_gate) + static_cast<size_t>(row) * static_cast<size_t>(hidden >> 1), gate_scales ? (reinterpret_cast<const uint16_t*>(gate_scales) + static_cast<size_t>(row) * static_cast<size_t>(hidden >> 5)) : nullptr, xf.data(), hidden)",
+            "dot_q4g32_row(reinterpret_cast<const uint8_t*>(w_up) + static_cast<size_t>(row) * static_cast<size_t>(hidden >> 1), up_scales ? (reinterpret_cast<const uint16_t*>(up_scales) + static_cast<size_t>(row) * static_cast<size_t>(hidden >> 5)) : nullptr, xf.data(), hidden)",
+        ),
+        QuantEncoding::Mxfp8 => (
+            "dot_fp8_row(reinterpret_cast<const uint8_t*>(w_gate) + static_cast<size_t>(row) * static_cast<size_t>(hidden), gate_scales ? (gate_scales + static_cast<size_t>(row) * static_cast<size_t>(hidden >> 5)) : nullptr, xf.data(), hidden, true)",
+            "dot_fp8_row(reinterpret_cast<const uint8_t*>(w_up) + static_cast<size_t>(row) * static_cast<size_t>(hidden), up_scales ? (up_scales + static_cast<size_t>(row) * static_cast<size_t>(hidden >> 5)) : nullptr, xf.data(), hidden, true)",
+        ),
+        QuantEncoding::Fp8E4m3 => (
+            "dot_fp8_row(reinterpret_cast<const uint8_t*>(w_gate) + static_cast<size_t>(row) * static_cast<size_t>(hidden), nullptr, xf.data(), hidden, false)",
+            "dot_fp8_row(reinterpret_cast<const uint8_t*>(w_up) + static_cast<size_t>(row) * static_cast<size_t>(hidden), nullptr, xf.data(), hidden, false)",
+        ),
+        QuantEncoding::Bf16 => (
+            "dot_bf16_row(reinterpret_cast<const uint16_t*>(w_gate) + static_cast<size_t>(row) * static_cast<size_t>(hidden), xf.data(), hidden)",
+            "dot_bf16_row(reinterpret_cast<const uint16_t*>(w_up) + static_cast<size_t>(row) * static_cast<size_t>(hidden), xf.data(), hidden)",
+        ),
+        QuantEncoding::F16 => (
+            "dot_f16_row(reinterpret_cast<const uint16_t*>(w_gate) + static_cast<size_t>(row) * static_cast<size_t>(hidden), xf.data(), hidden)",
+            "dot_f16_row(reinterpret_cast<const uint16_t*>(w_up) + static_cast<size_t>(row) * static_cast<size_t>(hidden), xf.data(), hidden)",
+        ),
+        _ => (
+            "simd_dot_f32(reinterpret_cast<const float*>(w_gate) + static_cast<size_t>(row) * static_cast<size_t>(hidden), xf.data(), hidden)",
+            "simd_dot_f32(reinterpret_cast<const float*>(w_up) + static_cast<size_t>(row) * static_cast<size_t>(hidden), xf.data(), hidden)",
+        ),
+    };
+
     let _ = writeln!(
         out,
         "extern \"C\" {}void {sym}(\n\
@@ -850,33 +1051,18 @@ fn emit_swiglu_fused(
              int intermediate,\n\
              int hidden\n\
          ) {{\n\
+             (void)gate_scales; (void)up_scales;\n\
              constexpr int kDefaultHidden = {hidden};\n\
              constexpr int kDefaultInter = {intermediate};\n\
              (void)kDefaultHidden; (void)kDefaultInter;\n\
              std::vector<float> xf(static_cast<size_t>(hidden));\n\
-             std::vector<float> wg_f(static_cast<size_t>(hidden));\n\
-             std::vector<float> wu_f(static_cast<size_t>(hidden));\n\
-             for (int c = 0; c < hidden; ++c) xf[c] = bf16_to_f32(static_cast<uint16_t>(x[c]));\n\
+             for (int c = 0; c < hidden; ++c) xf[c] = {act_load};\n\
              const float inv_block_scale = 1.0f;\n\
              const uint8_t block_ue8m0 = 127u;\n\
              (void)inv_block_scale; (void)block_ue8m0;\n\
              for (int row = 0; row < intermediate; ++row) {{\n\
-                 const uint8_t* wg = reinterpret_cast<const uint8_t*>(w_gate) + static_cast<size_t>(row) * static_cast<size_t>(hidden / 2);\n\
-                 const uint8_t* wu = reinterpret_cast<const uint8_t*>(w_up) + static_cast<size_t>(row) * static_cast<size_t>(hidden / 2);\n\
-                 for (int g = 0; g < hidden / 16; ++g) {{\n\
-                     const float sg = gate_scales ? e4m3_to_f32(gate_scales[static_cast<size_t>(row) * static_cast<size_t>(hidden / 16) + g]) : 1.0f;\n\
-                     const float su = up_scales ? e4m3_to_f32(up_scales[static_cast<size_t>(row) * static_cast<size_t>(hidden / 16) + g]) : 1.0f;\n\
-                     for (int bi = 0; bi < 8; ++bi) {{\n\
-                         const uint8_t pg = wg[g * 8 + bi];\n\
-                         const uint8_t pu = wu[g * 8 + bi];\n\
-                         wg_f[g * 16 + bi * 2] = kE2m1Lut[pg & 0xfu] * sg;\n\
-                         wg_f[g * 16 + bi * 2 + 1] = kE2m1Lut[pg >> 4] * sg;\n\
-                         wu_f[g * 16 + bi * 2] = kE2m1Lut[pu & 0xfu] * su;\n\
-                         wu_f[g * 16 + bi * 2 + 1] = kE2m1Lut[pu >> 4] * su;\n\
-                     }}\n\
-                 }}\n\
-                 float gate_val = simd_dot_f32(wg_f.data(), xf.data(), hidden) * (gate_outer ? gate_outer[row] : 1.0f);\n\
-                 float val = simd_dot_f32(wu_f.data(), xf.data(), hidden);\n\
+                 float gate_val = {gate_dot} * (gate_outer ? gate_outer[row] : 1.0f);\n\
+                 float val = {up_dot};\n\
                  const float outer_scale = up_outer ? up_outer[row] : 1.0f;",
         target_attr(arch)
     );
@@ -1293,7 +1479,8 @@ fn emit_attention_split_reduce(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Passes unpacked KernelBody::AttentionPrefill fields directly for C++ SIMD codegen."
+    clippy::too_many_lines,
+    reason = "Emits GQA-reused cache-blocked FlashAttention prefill C++ SIMD kernel."
 )]
 fn emit_attention_prefill(
     out: &mut String,
@@ -1340,37 +1527,71 @@ fn emit_attention_prefill(
              constexpr int kNumQHeads = {num_q_heads};\n\
              constexpr int kNumKvHeads = {num_kv_heads};\n\
              constexpr int kGqaRatio = {gqa_ratio};\n\
+             constexpr int kBc = 32;\n\
              const float inv_block_scale = 1.0f;\n\
              const uint8_t block_ue8m0 = 127u;\n\
              (void)inv_block_scale; (void)block_ue8m0; (void)q_offset;\n\
-             std::vector<float> qf(kHeadDim), kf(kHeadDim), acc_o(kHeadDim);\n\
+             // Cache-blocked FlashAttention prefill with GQA K/V reuse across kGqaRatio Q heads.\n\
+             std::vector<float> qf(static_cast<size_t>(kGqaRatio) * kHeadDim);\n\
+             std::vector<float> kf_tile(static_cast<size_t>(kBc) * kHeadDim);\n\
+             std::vector<float> vf_tile(static_cast<size_t>(kBc) * kHeadDim);\n\
+             std::vector<float> acc_o(static_cast<size_t>(kGqaRatio) * kHeadDim);\n\
+             std::vector<float> m_i(kGqaRatio), l_i(kGqaRatio);\n\
              for (int q_pos = 0; q_pos < seq_q; ++q_pos) {{\n\
                  const int kv_max = {kv_max_expr};\n\
                  const int kv_min = {kv_min_expr};\n\
-                 for (int qh = 0; qh < kNumQHeads; ++qh) {{\n\
-                     const int kvh = qh / kGqaRatio;\n\
-                     const size_t q_base = (static_cast<size_t>(q_pos) * kNumQHeads + qh) * kHeadDim;\n\
-                     for (int d = 0; d < kHeadDim; ++d) qf[d] = bf16_to_f32(q[q_base + d]);\n\
-                     float m_i = -1.0e30f;\n\
-                     float l_i = 0.0f;\n\
-                     std::fill(acc_o.begin(), acc_o.end(), 0.0f);\n\
-                     for (int kv_pos = kv_min; kv_pos < kv_max; ++kv_pos) {{\n\
-                         const size_t kv_base = (static_cast<size_t>(kv_pos) * kNumKvHeads + kvh) * kHeadDim;\n\
-                         for (int d = 0; d < kHeadDim; ++d) kf[d] = bf16_to_f32(k[kv_base + d]);\n\
-                         float qk = simd_dot_f32(qf.data(), kf.data(), kHeadDim) * inv_sqrt_d;\n\
-                         {softcap_stmt}\n\
-                         const float m_new = std::max(m_i, qk);\n\
-                         const float alpha = std::exp(m_i - m_new);\n\
-                         const float pv = std::exp(qk - m_new);\n\
-                         l_i = l_i * alpha + pv;\n\
-                         for (int d = 0; d < kHeadDim; ++d) {{\n\
-                             acc_o[d] = acc_o[d] * alpha + pv * bf16_to_f32(v[kv_base + d]);\n\
-                         }}\n\
-                         m_i = m_new;\n\
+                 for (int kvh = 0; kvh < kNumKvHeads; ++kvh) {{\n\
+                     const int qh0 = kvh * kGqaRatio;\n\
+                     for (int g = 0; g < kGqaRatio; ++g) {{\n\
+                         const size_t q_base = (static_cast<size_t>(q_pos) * kNumQHeads + (qh0 + g)) * kHeadDim;\n\
+                         for (int d = 0; d < kHeadDim; ++d) qf[g * kHeadDim + d] = bf16_to_f32(q[q_base + d]);\n\
+                         m_i[g] = -1.0e30f;\n\
+                         l_i[g] = 0.0f;\n\
                      }}\n\
-                     for (int d = 0; d < kHeadDim; ++d) {{\n\
-                         const size_t out_idx = q_base + d;\n\
-                         float val = (l_i > 0.0f) ? (acc_o[d] / l_i) : 0.0f;",
+                     std::fill(acc_o.begin(), acc_o.end(), 0.0f);\n\
+                     for (int kv0 = kv_min; kv0 < kv_max; kv0 += kBc) {{\n\
+                         const int tlen = std::min(kBc, kv_max - kv0);\n\
+                         for (int t = 0; t < tlen; ++t) {{\n\
+                             const size_t kv_base = (static_cast<size_t>(kv0 + t) * kNumKvHeads + kvh) * kHeadDim;\n\
+                             float* kp = kf_tile.data() + static_cast<size_t>(t) * kHeadDim;\n\
+                             float* vp = vf_tile.data() + static_cast<size_t>(t) * kHeadDim;\n\
+                             for (int d = 0; d < kHeadDim; ++d) {{\n\
+                                 kp[d] = bf16_to_f32(k[kv_base + d]);\n\
+                                 vp[d] = bf16_to_f32(v[kv_base + d]);\n\
+                             }}\n\
+                         }}\n\
+                         for (int g = 0; g < kGqaRatio; ++g) {{\n\
+                             const float* qp = qf.data() + static_cast<size_t>(g) * kHeadDim;\n\
+                             float* op = acc_o.data() + static_cast<size_t>(g) * kHeadDim;\n\
+                             float scores[kBc];\n\
+                             float m_tile = -1.0e30f;\n\
+                             for (int t = 0; t < tlen; ++t) {{\n\
+                                 float qk = simd_dot_f32(qp, kf_tile.data() + static_cast<size_t>(t) * kHeadDim, kHeadDim) * inv_sqrt_d;\n\
+                                 {softcap_stmt}\n\
+                                 scores[t] = qk;\n\
+                                 m_tile = std::max(m_tile, qk);\n\
+                             }}\n\
+                             const float m_new = std::max(m_i[g], m_tile);\n\
+                             const float alpha = (l_i[g] > 0.0f) ? std::exp(m_i[g] - m_new) : 0.0f;\n\
+                             for (int d = 0; d < kHeadDim; ++d) op[d] *= alpha;\n\
+                             float l_tile = 0.0f;\n\
+                             for (int t = 0; t < tlen; ++t) {{\n\
+                                 const float pv = std::exp(scores[t] - m_new);\n\
+                                 l_tile += pv;\n\
+                                 const float* vp = vf_tile.data() + static_cast<size_t>(t) * kHeadDim;\n\
+                                 for (int d = 0; d < kHeadDim; ++d) op[d] = std::fma(pv, vp[d], op[d]);\n\
+                             }}\n\
+                             l_i[g] = l_i[g] * alpha + l_tile;\n\
+                             m_i[g] = m_new;\n\
+                         }}\n\
+                     }}\n\
+                     for (int g = 0; g < kGqaRatio; ++g) {{\n\
+                         const size_t q_base = (static_cast<size_t>(q_pos) * kNumQHeads + (qh0 + g)) * kHeadDim;\n\
+                         const float inv_l = (l_i[g] > 0.0f) ? (1.0f / l_i[g]) : 0.0f;\n\
+                         const float* op = acc_o.data() + static_cast<size_t>(g) * kHeadDim;\n\
+                         for (int d = 0; d < kHeadDim; ++d) {{\n\
+                             const size_t out_idx = q_base + d;\n\
+                             float val = op[d] * inv_l;",
         target_attr(arch)
     );
     let epilogue_ctx = EpilogueContext {
@@ -1384,10 +1605,13 @@ fn emit_attention_prefill(
         out_scale_buf: "nullptr",
         out_idx: "out_idx",
         default_out_enc: req.quantize_out.unwrap_or(QuantEncoding::F32),
-        indent: "                ",
+        indent: "                    ",
     };
     out.push_str(&emit_cpu_epilogue(&program.epilogue, &epilogue_ctx));
-    let _ = writeln!(out, "            }}\n        }}\n    }}\n}}");
+    let _ = writeln!(
+        out,
+        "                }}\n            }}\n        }}\n    }}\n}}"
+    );
     [1, 1, 1]
 }
 

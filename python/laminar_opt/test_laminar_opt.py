@@ -983,5 +983,169 @@ class SurrogateTests(unittest.TestCase):
             self.assertEqual(ws_only[0].schedule_overrides.get("split_k"), "2")
 
 
+class TestTuneGeneric(unittest.TestCase):
+    def test_body_spec_parsing_and_metal_harness_generation(self) -> None:
+        from laminar_opt.tune_generic import (
+            apply_body_param_overrides,
+            generate_metal_microbench_mm,
+            parse_kernel_body_spec,
+        )
+
+        lam_src = Path("stdlib/qwen27b_generic.lam").read_text()
+        spec = parse_kernel_body_spec(lam_src, "qwen27b_q4_g64_gemv_k5120")
+        self.assertIsNotNone(spec)
+        assert spec is not None
+        self.assertEqual(spec.op_kind, "quant_gemv")
+        self.assertEqual(spec.get_int("m", 0), 5120)
+        self.assertEqual(spec.get_int("k", 0), 5120)
+        self.assertEqual(spec.get_str("weight", ""), "int4_g64")
+
+        mutated = apply_body_param_overrides(
+            lam_src, "qwen27b_gated_gqa_decode_24q_4kv", {"split_kv": 16}
+        )
+        spec_gqa = parse_kernel_body_spec(mutated, "qwen27b_gated_gqa_decode_24q_4kv")
+        assert spec_gqa is not None
+        self.assertEqual(spec_gqa.get_int("split_kv", 0), 16)
+
+        emitted_stub = {
+            "entry_symbol": "qwen27b_q4_g64_gemv_k5120",
+            "launch_grid": [320, 1, 1],
+            "launch_block": [256, 1, 1],
+            "source": "kernel void qwen27b_q4_g64_gemv_k5120() { float(residual[row]); }",
+        }
+        mm = generate_metal_microbench_mm(spec, emitted_stub, Path("/tmp/test.metal"))
+        self.assertIsNotNone(mm)
+        assert mm is not None
+        self.assertIn("BENCH_JSON=", mm)
+        self.assertIn("compile_msl", mm)
+
+    def test_tune_generic_closed_loop_emits_manifest_and_filters_failures(self) -> None:
+        from laminar_opt.cli import main as cli_main
+        from laminar_opt.tune_generic import tune_generic_lam
+
+        fake_reports = [
+            {
+                "kernel_name": "qwen27b_q4_g64_gemv_k5120",
+                "entry_symbol": "qwen27b_q4_g64_gemv_k5120",
+                "op_kind": "quant_gemv",
+                "target_id": "metal-m5-max",
+                "target_arch": "metal",
+                "default_estimate": {"predicted_us": 42.0, "predicted_bw_gbs": 350.0},
+                "candidates": [
+                    {
+                        "rank": 1,
+                        "params": {"threads": 256, "rows_per_warp": 2},
+                        "estimate": {"predicted_us": 33.0, "predicted_bw_gbs": 445.0},
+                    },
+                    {
+                        "rank": 2,
+                        "params": {"threads": 128, "rows_per_warp": 4},
+                        "estimate": {"predicted_us": 38.0, "predicted_bw_gbs": 390.0},
+                    },
+                    {
+                        "rank": 3,
+                        "params": {"threads": 128, "rows_per_warp": 2},
+                        "estimate": {"predicted_us": 40.0, "predicted_bw_gbs": 370.0},
+                    },
+                ],
+            }
+        ]
+
+        def fake_emit(src: str, kname: str, params: dict, arch: str, **kwargs: object) -> dict:
+            t = params.get("threads", 128)
+            r = params.get("rows_per_warp", 2)
+            return {
+                "entry_symbol": kname,
+                "file_ext": "metal",
+                "dynamic_smem_bytes": 0,
+                "launch_grid": [320, 1, 1],
+                "launch_block": [t, 1, 1],
+                "source": f"// threads={t} rpw={r}\nkernel void {kname}() {{}}\n",
+            }
+
+        def fake_metal_eval(body: object, emitted: dict, **kwargs: object) -> tuple[bool, str, dict]:
+            if "threads=256" in emitted["source"]:
+                return True, "", {"us": 31.2, "gb_s": 472.5, "pct_bw": 88.8, "max_err": 0.002, "parity_ok": True}
+            if "rows_per_warp=4" in emitted["source"] or "rpw=4" in emitted["source"]:
+                # Simulate parity failure that must be rejected!
+                return True, "", {"us": 20.0, "gb_s": 700.0, "pct_bw": 131.0, "max_err": 1.25, "parity_ok": False}
+            return True, "", {"us": 39.5, "gb_s": 373.0, "pct_bw": 70.1, "max_err": 0.002, "parity_ok": True}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            lam_copy = tmp_dir / "qwen27b.lam"
+            lam_copy.write_text(Path("stdlib/qwen27b_generic.lam").read_text())
+            out_dir = tmp_dir / "tuned_bundle"
+            archive_path = tmp_dir / "tune.jsonl"
+
+            with (
+                mock.patch("laminar_opt.tune_generic.run_auto_schedule", return_value=fake_reports),
+                mock.patch("laminar_opt.tune_generic.load_native_tune_space", side_effect=RuntimeError("mocked")),
+                mock.patch("laminar_opt.tune_generic.emit_mutated_kernel", side_effect=fake_emit),
+                mock.patch("laminar_opt.tune_generic._eval_metal_candidate", side_effect=fake_metal_eval),
+            ):
+                res = tune_generic_lam(
+                    lam_copy,
+                    target="metal-m5-max",
+                    kernels=["qwen27b_q4_g64_gemv_k5120"],
+                    budget=3,
+                    batch_size=2,
+                    out_dir=out_dir,
+                    archive=archive_path,
+                    apply_winners=True,
+                )
+
+            self.assertTrue(res["ok"])
+            k0 = res["kernels"][0]
+            self.assertEqual(k0["evaluated"], 3)
+            self.assertEqual(k0["valid_count"], 2)  # parity failure rejected!
+            self.assertEqual(k0["winner"]["params"]["threads"], 256)
+            self.assertAlmostEqual(k0["winner"]["gb_s"], 472.5)
+            self.assertTrue((out_dir / "manifest.json").is_file())
+            self.assertTrue((out_dir / "metal-m5-max" / "qwen27b_q4_g64_gemv_k5120.metal").is_file())
+            manifest = json.loads((out_dir / "manifest.json").read_text())
+            self.assertEqual(manifest["schema_version"], 1)
+            self.assertEqual(manifest["entries"][0]["block_threads"], 256)
+            self.assertEqual(len(manifest["entries"][0]["sha256"]), 64)
+            self.assertEqual(len(archive_path.read_text().splitlines()), 3)
+
+            # Verify CLI dry-run path.
+            out_manifest = tmp_dir / "dry_manifest.json"
+            with (
+                mock.patch("laminar_opt.tune_generic.run_auto_schedule", return_value=fake_reports),
+                mock.patch("laminar_opt.tune_generic.load_native_tune_space", side_effect=RuntimeError("mocked")),
+                mock.patch("laminar_opt.tune_generic.emit_mutated_kernel", side_effect=fake_emit),
+            ):
+                rc = cli_main([
+                    "tune-generic",
+                    str(lam_copy),
+                    "--target", "metal-m5-max",
+                    "--kernel", "qwen27b_q4_g64_gemv_k5120",
+                    "--dry-run",
+                    "--out-manifest", str(out_manifest),
+                ])
+            self.assertEqual(rc, 0)
+            self.assertTrue(out_manifest.is_file())
+
+    def test_run_auto_schedule_unwraps_kernels_envelope(self) -> None:
+        from laminar_opt.tune_generic import run_auto_schedule
+
+        envelope = {
+            "source": "stdlib/qwen27b_generic.lam",
+            "target": "metal-m5-max",
+            "kernels": [
+                {"kernel_name": "qwen27b_q4_g64_gemv_k5120", "target_id": "metal-m5-max", "candidates": []},
+                {"kernel_name": "qwen27b_nvfp4_swiglu_5120_17408", "target_id": "metal-m5-max", "candidates": []},
+            ],
+        }
+        cp = mock.Mock(returncode=0, stdout=json.dumps(envelope), stderr="")
+        with mock.patch("laminar_opt.tune_generic.subprocess.run", return_value=cp):
+            reps = run_auto_schedule("stdlib/qwen27b_generic.lam", "metal-m5-max", laminar_bin="laminar")
+        self.assertEqual([r["kernel_name"] for r in reps], [
+            "qwen27b_q4_g64_gemv_k5120",
+            "qwen27b_nvfp4_swiglu_5120_17408",
+        ])
+
+
 if __name__ == "__main__":
     unittest.main()

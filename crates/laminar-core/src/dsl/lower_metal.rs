@@ -313,7 +313,7 @@ fn sanitize_ident(name: &str) -> String {
 
 #[expect(
     clippy::too_many_lines,
-    reason = "Emits self-contained MSL 3.x quant, activation, and threadgroup reduction helpers."
+    reason = "Emits self-contained MSL 3.x branchless ALU quant, activation, and threadgroup reduction helpers."
 )]
 fn emit_header(out: &mut String, program: &KernelProgram) {
     let _ = writeln!(
@@ -326,32 +326,79 @@ fn emit_header(out: &mut String, program: &KernelProgram) {
          #include <metal_simdgroup_matrix>\n\
          using namespace metal;\n\
          \n\
-         constant float kE2m1Lut[16] = {{\n\
-              0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,\n\
-             -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f\n\
-         }};\n\
-         \n\
-         static inline float e2m1_decode(uchar nibble) {{\n\
-             return kE2m1Lut[nibble & 0xfu];\n\
+         // Branchless vector ALU E2M1 (NVFP4) 4-nibble decoder (zero constant-cache LUT serialization).\n\
+         static inline float4 e2m1_nib4(uint4 nib) {{\n\
+             uint4 sign = (nib & 8u) << 28u;\n\
+             uint4 m = nib & 7u;\n\
+             uint4 norm = (m + 252u) << 22u;\n\
+             uint4 sub = m * 0x3f000000u;\n\
+             return as_type<float4>(sign | select(norm, sub, m < 2u));\n\
          }}\n\
          \n\
+         static inline float e2m1_decode(uchar nibble) {{\n\
+             uint n = uint(nibble) & 0xfu;\n\
+             uint sign = (n & 8u) << 28u;\n\
+             uint m = n & 7u;\n\
+             uint norm = (m + 252u) << 22u;\n\
+             uint sub = (m == 1u) ? 0x3f000000u : 0u;\n\
+             return as_type<float>(sign | select(norm, sub, m < 2u));\n\
+         }}\n\
+         \n\
+         // Branchless ALU E4M3 (FP8) decoder: zero LUT loads, 100% SIMD ALU.\n\
          static inline float e4m3_to_f32(uchar bits) {{\n\
-             uint u = uint(bits);\n\
-             uint sign = (u & 0x80u) << 24;\n\
-             uint em = u & 0x7fu;\n\
-             float norm = as_type<float>(sign | ((em + 960u) << 20));\n\
+             uint b = uint(bits);\n\
+             uint sign = (b & 0x80u) << 24u;\n\
+             uint em = b & 0x7fu;\n\
+             float norm = as_type<float>(sign | ((em + 960u) << 20u));\n\
              float sub = as_type<float>(sign | as_type<uint>(float(em) * 0.001953125f));\n\
-             return (em == 127u) ? 0.0f : ((em < 8u) ? sub : norm);\n\
+             return select(select(norm, sub, em < 8u), 0.0f, em == 127u);\n\
+         }}\n\
+         \n\
+         static inline float4 decode_e4m3x4_f4(uint w) {{\n\
+             uint4 b = uint4(w & 0xffu, (w >> 8u) & 0xffu, (w >> 16u) & 0xffu, w >> 24u);\n\
+             uint4 sign = (b & 0x80u) << 24u;\n\
+             uint4 em = b & 0x7fu;\n\
+             float4 norm = as_type<float4>(sign | ((em + 960u) << 20u));\n\
+             float4 sub = as_type<float4>(sign | as_type<uint4>(float4(em) * 0.001953125f));\n\
+             return select(select(norm, sub, em < 8u), float4(0.0f), em == 127u);\n\
          }}\n\
          \n\
          static inline float bf16_lo(uint pair) {{ return as_type<float>((pair & 0xffffu) << 16); }}\n\
          static inline float bf16_hi(uint pair) {{ return as_type<float>(pair & 0xffff0000u); }}\n\
          \n\
+         static inline float4 bf16x4_to_f4(uint2 u) {{\n\
+             return float4(bf16_lo(u.x), bf16_hi(u.x), bf16_lo(u.y), bf16_hi(u.y));\n\
+         }}\n\
+         \n\
+         static inline float e2m1_u32_dot(uint w, float4 xa, float4 xb) {{\n\
+             float4 wa = e2m1_nib4(uint4(w, w >> 4u, w >> 8u, w >> 12u));\n\
+             float4 wb = e2m1_nib4(uint4(w >> 16u, w >> 20u, w >> 24u, w >> 28u));\n\
+             return dot(xa, wa) + dot(xb, wb);\n\
+         }}\n\
+         \n\
+         static inline float q4_u32_dot(uint w, float4 xa, float4 xb) {{\n\
+             float4 qa = float4(\n\
+                 float(w & 0xfu),\n\
+                 float((w >> 4u) & 0xfu),\n\
+                 float((w >> 8u) & 0xfu),\n\
+                 float((w >> 12u) & 0xfu)\n\
+             );\n\
+             float4 qb = float4(\n\
+                 float((w >> 16u) & 0xfu),\n\
+                 float((w >> 20u) & 0xfu),\n\
+                 float((w >> 24u) & 0xfu),\n\
+                 float(w >> 28u)\n\
+             );\n\
+             return dot(xa, qa) + dot(xb, qb);\n\
+         }}\n\
+         \n\
+         static inline float fp8_u32_dot(uint w, float4 xv) {{\n\
+             return dot(xv, decode_e4m3x4_f4(w));\n\
+         }}\n\
+         \n\
          static inline void decode_e4m3x4(uint w, thread float* dst) {{\n\
-             dst[0] = e4m3_to_f32(uchar(w & 0xffu));\n\
-             dst[1] = e4m3_to_f32(uchar((w >> 8) & 0xffu));\n\
-             dst[2] = e4m3_to_f32(uchar((w >> 16) & 0xffu));\n\
-             dst[3] = e4m3_to_f32(uchar(w >> 24));\n\
+             float4 v = decode_e4m3x4_f4(w);\n\
+             dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;\n\
          }}\n\
          \n\
          static inline void decode_bf16x4(uint2 w, thread float* dst) {{\n\
@@ -452,10 +499,86 @@ fn emit_header(out: &mut String, program: &KernelProgram) {
     );
 }
 
+fn emit_msl_load_x_f4(
+    var_prefix: &str,
+    idx_expr: &str,
+    count_f4: usize,
+    act_enc: QuantEncoding,
+    indent: &str,
+) -> String {
+    let mut s = String::new();
+    match act_enc {
+        QuantEncoding::Bf16 => {
+            // Load 2 float4s (8 bfloats) per 128-bit uint4 transaction whenever count_f4 is even.
+            let mut i = 0usize;
+            while i + 1 < count_f4 {
+                let u4_off = i / 2;
+                let _ = writeln!(
+                    s,
+                    "{indent}uint4 _{var_prefix}_u{u4_off} = x_u4[({idx_expr}) * {}u + {u4_off}u];\n\
+                     {indent}float4 {var_prefix}{i} = bf16x4_to_f4(uint2(_{var_prefix}_u{u4_off}.x, _{var_prefix}_u{u4_off}.y));\n\
+                     {indent}float4 {var_prefix}{} = bf16x4_to_f4(uint2(_{var_prefix}_u{u4_off}.z, _{var_prefix}_u{u4_off}.w));",
+                    count_f4 / 2,
+                    i + 1
+                );
+                i += 2;
+            }
+            if i < count_f4 {
+                let _ = writeln!(
+                    s,
+                    "{indent}float4 {var_prefix}{i} = bf16x4_to_f4(x_u2[({idx_expr}) * {count_f4}u + {i}u]);"
+                );
+            }
+        }
+        QuantEncoding::F16 => {
+            for i in 0..count_f4 {
+                let _ = writeln!(
+                    s,
+                    "{indent}float4 {var_prefix}{i} = float4(x_h4[({idx_expr}) * {count_f4}u + {i}u]);"
+                );
+            }
+        }
+        QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => {
+            for i in 0..count_f4 {
+                let _ = writeln!(
+                    s,
+                    "{indent}uint _{var_prefix}_p{i} = x_u1[({idx_expr}) * {count_f4}u + {i}u];\n\
+                     {indent}float4 {var_prefix}{i} = decode_e4m3x4_f4(_{var_prefix}_p{i});"
+                );
+            }
+        }
+        _ => {
+            for i in 0..count_f4 {
+                let _ = writeln!(
+                    s,
+                    "{indent}float4 {var_prefix}{i} = x_f4[({idx_expr}) * {count_f4}u + {i}u];"
+                );
+            }
+        }
+    }
+    s
+}
+
+fn emit_msl_x_ptrs(act_enc: QuantEncoding) -> &'static str {
+    match act_enc {
+        QuantEncoding::Bf16 => {
+            "    device const uint4* x_u4 = (device const uint4*)x;\n\
+                 device const uint2* x_u2 = (device const uint2*)x;\n\
+                 (void)x_u4; (void)x_u2;"
+        }
+        QuantEncoding::F16 => "    device const half4* x_h4 = (device const half4*)x;",
+        QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => {
+            "    device const uint* x_u1 = (device const uint*)x;"
+        }
+        _ => "    device const float4* x_f4 = (device const float4*)x;",
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "Passes unpacked KernelBody::QuantGemv fields directly for MSL codegen."
+    clippy::similar_names,
+    reason = "Vectorized multi-row uint4 MSL codegen for all QuantEncoding formats."
 )]
 fn emit_quant_gemv(
     out: &mut String,
@@ -471,7 +594,8 @@ fn emit_quant_gemv(
 ) -> [u32; 3] {
     let sched = &program.schedule;
     let sg_count = (sched.block_threads / 32).max(1);
-    let rows_per_tg = sg_count * sched.rows_per_warp;
+    let rps = sched.rows_per_warp.max(1);
+    let rows_per_tg = sg_count * rps;
     let grid_x = (m as u32).div_ceil(rows_per_tg);
     let grid_y = grouped_experts.unwrap_or(1) as u32;
 
@@ -483,6 +607,7 @@ fn emit_quant_gemv(
     } else {
         effective_out.metal_storage_type()
     };
+    let x_ptrs = emit_msl_x_ptrs(act_enc);
 
     let _ = writeln!(
         out,
@@ -500,122 +625,430 @@ fn emit_quant_gemv(
              device const {act_ty}* residual [[buffer(5)]],\n\
              device const float* bias [[buffer(6)]],\n\
              constant {sym}_params& p [[buffer(7)]],\n\
-             uint2 tgid [[threadgroup_position_in_grid]],\n\
+             uint3 tgid [[threadgroup_position_in_grid]],\n\
+             uint3 grid_dims [[threadgroups_per_grid]],\n\
              uint sg [[simdgroup_index_in_threadgroup]],\n\
              uint lane [[thread_index_in_simdgroup]]\n\
          ) {{\n\
-             constexpr uint kRowsPerSg = {};\n\
+             constexpr uint kRowsPerSg = {rps}u;\n\
+             constexpr uint kSgsPerTg = {sg_count}u;\n\
              constexpr uint kDefaultM = {m}u;\n\
              constexpr uint kDefaultK = {k}u;\n\
              (void)kDefaultM; (void)kDefaultK;\n\
-             uint row0 = (tgid.x * {sg_count}u + sg) * kRowsPerSg;\n\
-             for (uint r = 0u; r < kRowsPerSg; ++r) {{\n\
-                 uint row = row0 + r;\n\
-                 if (row >= p.M) continue;\n\
-                 float acc = 0.0f;",
-        sched.rows_per_warp
+             uint row0 = (tgid.x * kSgsPerTg + sg) * kRowsPerSg;\n\
+             if (row0 >= p.M) return;\n\
+             uint k_splits = max(grid_dims.z, 1u);\n\
+             uint k_split_id = tgid.z;\n\
+             size_t expert_row_off = size_t(tgid.y) * size_t(p.M);\n\
+         {x_ptrs}"
     );
+    // Unrolled scalar row variables (no thread-local pointer arrays -> zero Metal AGX stack spills).
+    for r in 0..rps {
+        let _ = writeln!(
+            out,
+            "    bool live_{r} = (row0 + {r}u) < p.M;\n\
+             float acc_{r} = 0.0f;\n\
+             size_t gr_{r} = expert_row_off + size_t(live_{r} ? (row0 + {r}u) : row0);"
+        );
+    }
 
     match weight_enc {
         QuantEncoding::Nvfp4 => {
+            // 1 uint2 = 8 B = 16 nibbles = 1 NVFP4 scale group of 16 -> 4 float4s per step (zero spills on 2x unroll).
+            let load_xa = emit_msl_load_x_f4("xa", "v", 4, act_enc, "        ");
+            let load_xb = emit_msl_load_x_f4("xb", "vb", 4, act_enc, "        ");
+            let load_xt = emit_msl_load_x_f4("xt", "v", 4, act_enc, "        ");
             let _ = writeln!(
                 out,
-                "        uint row_bytes = p.K >> 1;\n\
-                 uint scale_stride = p.K >> 4;\n\
-                 device const uchar* w_row = w + size_t(row) * size_t(row_bytes);\n\
-                 device const uchar* s_row = w_scales + size_t(row) * size_t(scale_stride);\n\
-                 for (uint g = lane; g < scale_stride; g += 32u) {{\n\
-                     float sc = e4m3_to_f32(s_row[g]);\n\
-                     float gsum = 0.0f;\n\
-                     uint b0 = g * 8u;\n\
-                     uint c0 = g * 16u;\n\
-                     for (uint bi = 0u; bi < 8u; ++bi) {{\n\
-                         uchar packed = w_row[b0 + bi];\n\
-                         gsum = fma(e2m1_decode(packed & 0xfu), float(x[c0 + bi * 2u]), gsum);\n\
-                         gsum = fma(e2m1_decode(packed >> 4), float(x[c0 + bi * 2u + 1u]), gsum);\n\
-                     }}\n\
-                     acc = fma(sc, gsum, acc);\n\
-                 }}"
+                "    // Zero-spill NVFP4: 1 uint2 = 16 nibbles = 1 group of 16; 2x K-unroll, branchless ALU decode.\n\
+                 uint u2_per_row = p.K >> 4;\n\
+                 uint v_begin = (u2_per_row * k_split_id) / k_splits;\n\
+                 uint v_end = (u2_per_row * (k_split_id + 1u)) / k_splits;\n\
+                 device const uint2* w_u2 = (device const uint2*)w;"
             );
+            for r in 0..rps {
+                let _ = writeln!(
+                    out,
+                    "    device const uint2* wr_{r} = w_u2 + gr_{r} * size_t(u2_per_row);\n\
+                     device const uchar* sr_{r} = w_scales + gr_{r} * size_t(u2_per_row);"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "    uint v = v_begin + lane;\n\
+                 for (; v + 32u < v_end; v += 64u) {{\n\
+                     uint vb = v + 32u;\n\
+                 {load_xa}\
+                 {load_xb}"
+            );
+            for r in 0..rps {
+                let _ = writeln!(
+                    out,
+                    "        uint2 wa_{r} = wr_{r}[v];\n\
+                     uint2 wb_{r} = wr_{r}[vb];\n\
+                     float sa_{r} = e4m3_to_f32(sr_{r}[v]);\n\
+                     float sb_{r} = e4m3_to_f32(sr_{r}[vb]);\n\
+                     float da_{r} = e2m1_u32_dot(wa_{r}.x, xa0, xa1) + e2m1_u32_dot(wa_{r}.y, xa2, xa3);\n\
+                     float db_{r} = e2m1_u32_dot(wb_{r}.x, xb0, xb1) + e2m1_u32_dot(wb_{r}.y, xb2, xb3);\n\
+                     acc_{r} = fma(sa_{r}, da_{r}, fma(sb_{r}, db_{r}, acc_{r}));"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "    }}\n\
+                 for (; v < v_end; v += 32u) {{\n\
+                 {load_xt}"
+            );
+            for r in 0..rps {
+                let _ = writeln!(
+                    out,
+                    "        uint2 wt_{r} = wr_{r}[v];\n\
+                     float st_{r} = e4m3_to_f32(sr_{r}[v]);\n\
+                     float dt_{r} = e2m1_u32_dot(wt_{r}.x, xt0, xt1) + e2m1_u32_dot(wt_{r}.y, xt2, xt3);\n\
+                     acc_{r} = fma(st_{r}, dt_{r}, acc_{r});"
+                );
+            }
+            let _ = writeln!(out, "    }}");
         }
-        QuantEncoding::Int4G32 | QuantEncoding::Int4G64 => {
+        QuantEncoding::Int4G64 => {
+            // Proven M5 Max peak-BW pattern: 1 uint2 = 16 nibbles, 2x K-unroll, scalar row pointers.
+            let load_xa = emit_msl_load_x_f4("xa", "v", 4, act_enc, "        ");
+            let load_xb = emit_msl_load_x_f4("xb", "vb", 4, act_enc, "        ");
+            let load_xt = emit_msl_load_x_f4("xt", "v", 4, act_enc, "        ");
             let _ = writeln!(
                 out,
-                "        uint blocks = p.K >> 5;\n\
-                 device const uchar* w_row = (device const uchar*)w + size_t(row) * size_t(p.K >> 1);\n\
-                 device const half* s_row = (device const half*)w_scales + size_t(row) * size_t(blocks);\n\
-                 for (uint g = lane; g < blocks; g += 32u) {{\n\
-                     float sc = float(s_row[g]);\n\
-                     float gsum = 0.0f;\n\
-                     for (uint bi = 0u; bi < 16u; ++bi) {{\n\
-                         uchar packed = w_row[g * 16u + bi];\n\
-                         gsum = fma(float(int(packed & 0xfu) - 8), float(x[g * 32u + bi * 2u]), gsum);\n\
-                         gsum = fma(float(int(packed >> 4) - 8), float(x[g * 32u + bi * 2u + 1u]), gsum);\n\
-                     }}\n\
-                     acc = fma(sc, gsum, acc);\n\
-                 }}"
+                "    // Zero-spill affine Q4G64 (1 uint2 = 16 nibbles, half2 split-SOA scales/biases, 2x K-unroll).\n\
+                 uint u2_per_row = p.K >> 4;\n\
+                 uint groups_per_row = p.K >> 6;\n\
+                 uint v_begin = (u2_per_row * k_split_id) / k_splits;\n\
+                 uint v_end = (u2_per_row * (k_split_id + 1u)) / k_splits;\n\
+                 device const uint2* w_u2 = (device const uint2*)w;\n\
+                 device const half2* sb_all = (device const half2*)w_scales;"
             );
+            for r in 0..rps {
+                let _ = writeln!(
+                    out,
+                    "    device const uint2* wr_{r} = w_u2 + gr_{r} * size_t(u2_per_row);\n\
+                     device const half2* sbr_{r} = sb_all + gr_{r} * size_t(groups_per_row);"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "    uint v = v_begin + lane;\n\
+                 for (; v + 32u < v_end; v += 64u) {{\n\
+                     uint vb = v + 32u;\n\
+                 {load_xa}\
+                 {load_xb}\
+                     float4 xsa = (xa0 + xa1) + (xa2 + xa3);\n\
+                     float xsum_a = (xsa.x + xsa.y) + (xsa.z + xsa.w);\n\
+                     float4 xsb = (xb0 + xb1) + (xb2 + xb3);\n\
+                     float xsum_b = (xsb.x + xsb.y) + (xsb.z + xsb.w);\n\
+                     uint ga = v >> 2;\n\
+                     uint gb = vb >> 2;"
+            );
+            for r in 0..rps {
+                let _ = writeln!(
+                    out,
+                    "        uint2 wa_{r} = wr_{r}[v];\n\
+                     uint2 wb_{r} = wr_{r}[vb];\n\
+                     half2 sba_{r} = sbr_{r}[ga];\n\
+                     half2 sbb_{r} = sbr_{r}[gb];\n\
+                     float da_{r} = q4_u32_dot(wa_{r}.x, xa0, xa1) + q4_u32_dot(wa_{r}.y, xa2, xa3);\n\
+                     float db_{r} = q4_u32_dot(wb_{r}.x, xb0, xb1) + q4_u32_dot(wb_{r}.y, xb2, xb3);\n\
+                     acc_{r} = fma(da_{r}, float(sba_{r}.x), fma(xsum_a, float(sba_{r}.y), acc_{r}));\n\
+                     acc_{r} = fma(db_{r}, float(sbb_{r}.x), fma(xsum_b, float(sbb_{r}.y), acc_{r}));"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "    }}\n\
+                 for (; v < v_end; v += 32u) {{\n\
+                 {load_xt}\
+                     float4 xst = (xt0 + xt1) + (xt2 + xt3);\n\
+                     float xsum = (xst.x + xst.y) + (xst.z + xst.w);\n\
+                     uint g = v >> 2;"
+            );
+            for r in 0..rps {
+                let _ = writeln!(
+                    out,
+                    "        uint2 wt_{r} = wr_{r}[v];\n\
+                     half2 sbt_{r} = sbr_{r}[g];\n\
+                     float dt_{r} = q4_u32_dot(wt_{r}.x, xt0, xt1) + q4_u32_dot(wt_{r}.y, xt2, xt3);\n\
+                     acc_{r} = fma(dt_{r}, float(sbt_{r}.x), fma(xsum, float(sbt_{r}.y), acc_{r}));"
+                );
+            }
+            let _ = writeln!(out, "    }}");
+        }
+        QuantEncoding::Int4G32 => {
+            let load_xa = emit_msl_load_x_f4("xa", "v", 4, act_enc, "        ");
+            let load_xb = emit_msl_load_x_f4("xb", "vb", 4, act_enc, "        ");
+            let load_xt = emit_msl_load_x_f4("xt", "v", 4, act_enc, "        ");
+            let _ = writeln!(
+                out,
+                "    // Zero-spill symmetric Q4G32: 1 uint2 = 16 nibbles, half scale per 32 weights, -8 * xsum fold.\n\
+                 uint u2_per_row = p.K >> 4;\n\
+                 uint groups_per_row = p.K >> 5;\n\
+                 uint v_begin = (u2_per_row * k_split_id) / k_splits;\n\
+                 uint v_end = (u2_per_row * (k_split_id + 1u)) / k_splits;\n\
+                 device const uint2* w_u2 = (device const uint2*)w;\n\
+                 device const half* s_all = (device const half*)w_scales;"
+            );
+            for r in 0..rps {
+                let _ = writeln!(
+                    out,
+                    "    device const uint2* wr_{r} = w_u2 + gr_{r} * size_t(u2_per_row);\n\
+                     device const half* sr_{r} = s_all + gr_{r} * size_t(groups_per_row);"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "    uint v = v_begin + lane;\n\
+                 for (; v + 32u < v_end; v += 64u) {{\n\
+                     uint vb = v + 32u;\n\
+                 {load_xa}\
+                 {load_xb}\
+                     float4 xsa = (xa0 + xa1) + (xa2 + xa3);\n\
+                     float xsum_a = (xsa.x + xsa.y) + (xsa.z + xsa.w);\n\
+                     float4 xsb = (xb0 + xb1) + (xb2 + xb3);\n\
+                     float xsum_b = (xsb.x + xsb.y) + (xsb.z + xsb.w);\n\
+                     uint ga = v >> 1;\n\
+                     uint gb = vb >> 1;"
+            );
+            for r in 0..rps {
+                let _ = writeln!(
+                    out,
+                    "        uint2 wa_{r} = wr_{r}[v];\n\
+                     uint2 wb_{r} = wr_{r}[vb];\n\
+                     float da_{r} = q4_u32_dot(wa_{r}.x, xa0, xa1) + q4_u32_dot(wa_{r}.y, xa2, xa3);\n\
+                     float db_{r} = q4_u32_dot(wb_{r}.x, xb0, xb1) + q4_u32_dot(wb_{r}.y, xb2, xb3);\n\
+                     acc_{r} = fma(float(sr_{r}[ga]), fma(-8.0f, xsum_a, da_{r}), acc_{r});\n\
+                     acc_{r} = fma(float(sr_{r}[gb]), fma(-8.0f, xsum_b, db_{r}), acc_{r});"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "    }}\n\
+                 for (; v < v_end; v += 32u) {{\n\
+                 {load_xt}\
+                     float4 xst = (xt0 + xt1) + (xt2 + xt3);\n\
+                     float xsum = (xst.x + xst.y) + (xst.z + xst.w);\n\
+                     uint g = v >> 1;"
+            );
+            for r in 0..rps {
+                let _ = writeln!(
+                    out,
+                    "        uint2 wt_{r} = wr_{r}[v];\n\
+                     float dt_{r} = q4_u32_dot(wt_{r}.x, xt0, xt1) + q4_u32_dot(wt_{r}.y, xt2, xt3);\n\
+                     acc_{r} = fma(float(sr_{r}[g]), fma(-8.0f, xsum, dt_{r}), acc_{r});"
+                );
+            }
+            let _ = writeln!(out, "    }}");
         }
         QuantEncoding::Mxfp8 | QuantEncoding::Fp8E4m3 => {
-            let sc_expr = if weight_enc == QuantEncoding::Mxfp8 {
-                "ue8m0_to_f32(w_scales[size_t(row) * size_t(p.K >> 5) + (c >> 5)])"
-            } else {
-                "1.0f"
-            };
+            let load_xa = emit_msl_load_x_f4("xa", "v", 4, act_enc, "        ");
+            let load_xb = emit_msl_load_x_f4("xb", "vb", 4, act_enc, "        ");
+            let load_xt = emit_msl_load_x_f4("xt", "v", 4, act_enc, "        ");
+            let is_mx = weight_enc == QuantEncoding::Mxfp8;
             let _ = writeln!(
                 out,
-                "        device const uchar* w_row = w + size_t(row) * size_t(p.K);\n\
-                 for (uint c = lane; c < p.K; c += 32u) {{\n\
-                     acc = fma(e4m3_to_f32(w_row[c]) * {sc_expr}, float(x[c]), acc);\n\
-                 }}"
+                "    // Zero-spill FP8/MXFP8: 1 uint4 = 16 E4M3 weights, branchless vector ALU decode, scalar row pointers.\n\
+                 uint u4_per_row = p.K >> 4;\n\
+                 uint v_begin = (u4_per_row * k_split_id) / k_splits;\n\
+                 uint v_end = (u4_per_row * (k_split_id + 1u)) / k_splits;\n\
+                 device const uint4* w_u4 = (device const uint4*)w;"
             );
+            for r in 0..rps {
+                let _ = writeln!(
+                    out,
+                    "    device const uint4* wr_{r} = w_u4 + gr_{r} * size_t(u4_per_row);"
+                );
+                if is_mx {
+                    let _ = writeln!(
+                        out,
+                        "    device const uchar* sr_{r} = w_scales + gr_{r} * size_t(p.K >> 5);"
+                    );
+                }
+            }
+            let _ = writeln!(
+                out,
+                "    uint v = v_begin + lane;\n\
+                 for (; v + 32u < v_end; v += 64u) {{\n\
+                     uint vb = v + 32u;\n\
+                 {load_xa}\
+                 {load_xb}"
+            );
+            for r in 0..rps {
+                let _ = writeln!(
+                    out,
+                    "        uint4 wa_{r} = wr_{r}[v];\n\
+                     uint4 wb_{r} = wr_{r}[vb];\n\
+                     float da_{r} = (fp8_u32_dot(wa_{r}.x, xa0) + fp8_u32_dot(wa_{r}.y, xa1)) +\n\
+                                    (fp8_u32_dot(wa_{r}.z, xa2) + fp8_u32_dot(wa_{r}.w, xa3));\n\
+                     float db_{r} = (fp8_u32_dot(wb_{r}.x, xb0) + fp8_u32_dot(wb_{r}.y, xb1)) +\n\
+                                    (fp8_u32_dot(wb_{r}.z, xb2) + fp8_u32_dot(wb_{r}.w, xb3));"
+                );
+                if is_mx {
+                    let _ = writeln!(
+                        out,
+                        "        acc_{r} = fma(ue8m0_to_f32(sr_{r}[v >> 1]), da_{r}, acc_{r});\n\
+                         acc_{r} = fma(ue8m0_to_f32(sr_{r}[vb >> 1]), db_{r}, acc_{r});"
+                    );
+                } else {
+                    let _ = writeln!(out, "        acc_{r} += da_{r} + db_{r};");
+                }
+            }
+            let _ = writeln!(
+                out,
+                "    }}\n\
+                 for (; v < v_end; v += 32u) {{\n\
+                 {load_xt}"
+            );
+            for r in 0..rps {
+                let _ = writeln!(
+                    out,
+                    "        uint4 wt_{r} = wr_{r}[v];\n\
+                     float dt_{r} = (fp8_u32_dot(wt_{r}.x, xt0) + fp8_u32_dot(wt_{r}.y, xt1)) +\n\
+                                    (fp8_u32_dot(wt_{r}.z, xt2) + fp8_u32_dot(wt_{r}.w, xt3));"
+                );
+                if is_mx {
+                    let _ = writeln!(
+                        out,
+                        "        acc_{r} = fma(ue8m0_to_f32(sr_{r}[v >> 1]), dt_{r}, acc_{r});"
+                    );
+                } else {
+                    let _ = writeln!(out, "        acc_{r} += dt_{r};");
+                }
+            }
+            let _ = writeln!(out, "    }}");
         }
-        QuantEncoding::F32
-        | QuantEncoding::Bf16
-        | QuantEncoding::F16
-        | QuantEncoding::I32
-        | QuantEncoding::U32
-        | QuantEncoding::U64 => {
+        QuantEncoding::Bf16 | QuantEncoding::F16 => {
+            let load_xt = emit_msl_load_x_f4("xt", "v", 2, act_enc, "        ");
             let _ = writeln!(
                 out,
-                "        device const {w_ty}* w_row = w + size_t(row) * size_t(p.K);\n\
-                 for (uint c = lane * 4u; c + 3u < p.K; c += 128u) {{\n\
-                     float4 wv = float4(float(w_row[c]), float(w_row[c + 1u]), float(w_row[c + 2u]), float(w_row[c + 3u]));\n\
-                     float4 xv = float4(float(x[c]), float(x[c + 1u]), float(x[c + 2u]), float(x[c + 3u]));\n\
-                     acc += dot(wv, xv);\n\
-                 }}"
+                "    uint u4_per_row = p.K >> 3;\n\
+                 uint v_begin = (u4_per_row * k_split_id) / k_splits;\n\
+                 uint v_end = (u4_per_row * (k_split_id + 1u)) / k_splits;\n\
+                 device const uint4* w_u4 = (device const uint4*)w;"
             );
+            for r in 0..rps {
+                let _ = writeln!(
+                    out,
+                    "    device const uint4* wr_{r} = w_u4 + gr_{r} * size_t(u4_per_row);"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "    for (uint v = v_begin + lane; v < v_end; v += 32u) {{\n\
+                 {load_xt}"
+            );
+            for r in 0..rps {
+                if weight_enc == QuantEncoding::Bf16 {
+                    let _ = writeln!(
+                        out,
+                        "        uint4 wt_{r} = wr_{r}[v];\n\
+                         acc_{r} += dot(bf16x4_to_f4(uint2(wt_{r}.x, wt_{r}.y)), xt0) + dot(bf16x4_to_f4(uint2(wt_{r}.z, wt_{r}.w)), xt1);"
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "        uint4 wt_{r} = wr_{r}[v];\n\
+                         acc_{r} += dot(float4(as_type<half4>(uint2(wt_{r}.x, wt_{r}.y))), xt0) + dot(float4(as_type<half4>(uint2(wt_{r}.z, wt_{r}.w))), xt1);"
+                    );
+                }
+            }
+            let _ = writeln!(out, "    }}");
+        }
+        QuantEncoding::F32 | QuantEncoding::I32 | QuantEncoding::U32 | QuantEncoding::U64 => {
+            let load_xt = emit_msl_load_x_f4("xt", "v", 1, act_enc, "        ");
+            let _ = writeln!(
+                out,
+                "    uint f4_per_row = p.K >> 2;\n\
+                 uint v_begin = (f4_per_row * k_split_id) / k_splits;\n\
+                 uint v_end = (f4_per_row * (k_split_id + 1u)) / k_splits;\n\
+                 device const float4* w_f4 = (device const float4*)w;"
+            );
+            for r in 0..rps {
+                let _ = writeln!(
+                    out,
+                    "    device const float4* wr_{r} = w_f4 + gr_{r} * size_t(f4_per_row);"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "    for (uint v = v_begin + lane; v < v_end; v += 32u) {{\n\
+                 {load_xt}"
+            );
+            for r in 0..rps {
+                let _ = writeln!(out, "        acc_{r} += dot(wr_{r}[v], xt0);");
+            }
+            let _ = writeln!(out, "    }}");
         }
     }
 
-    let _ = writeln!(
-        out,
-        "        float val = simd_sum(acc);\n\
-         float outer_scale = w_outer[row];\n\
-         if (lane == 0u) {{"
-    );
+    let outer_expr = if weight_enc.has_outer_scale() || req.needs_outer_scale {
+        "w_outer[out_idx]"
+    } else {
+        "1.0f"
+    };
     let epilogue_ctx = EpilogueContext {
         acc: "val",
         gate: "val",
         outer_scale: "outer_scale",
-        residual_expr: "float(residual[row])",
-        bias_expr: "bias[row]",
+        residual_expr: "float(residual[out_idx])",
+        bias_expr: "bias[out_idx]",
         scatter_weight: "1.0f",
         out_buf: "out",
         out_scale_buf: "w_scales",
-        out_idx: "row",
+        out_idx: "out_idx",
         default_out_enc: effective_out,
         indent: "            ",
     };
-    out.push_str(&emit_metal_epilogue(&program.epilogue, &epilogue_ctx));
-    let _ = writeln!(out, "        }}\n    }}\n}}");
+    let epilogue_src = emit_metal_epilogue(&program.epilogue, &epilogue_ctx);
+    for r in 0..rps {
+        let _ = writeln!(
+            out,
+            "    if (live_{r}) {{\n\
+                 uint row = row0 + {r}u;\n\
+                 size_t out_idx = expert_row_off + size_t(row);\n\
+                 float val = simd_sum(acc_{r});\n\
+                 float outer_scale = {outer_expr};\n\
+                 if (lane == 0u) {{"
+        );
+        out.push_str(&epilogue_src);
+        let _ = writeln!(out, "        }}\n    }}");
+    }
+    let _ = writeln!(out, "}}");
     [grid_x, grid_y, sched.split_k]
+}
+
+fn pick_msl_sg_grid(row_tiles: u32, col_tiles: u32, sg_count: u32) -> (u32, u32) {
+    let mut best = (1u32, 1u32);
+    let mut best_prod = 1u32;
+    for sm in 1..=row_tiles {
+        if !row_tiles.is_multiple_of(sm) {
+            continue;
+        }
+        for sn in 1..=col_tiles {
+            if !col_tiles.is_multiple_of(sn) {
+                continue;
+            }
+            let prod = sm * sn;
+            if prod <= sg_count
+                && (prod > best_prod
+                    || (prod == best_prod && sm.abs_diff(sn) < best.0.abs_diff(best.1)))
+            {
+                best = (sm, sn);
+                best_prod = prod;
+            }
+        }
+    }
+    best
 }
 
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "Passes unpacked KernelBody::TiledGemm fields directly for MSL simdgroup_matrix codegen."
+    reason = "Passes unpacked KernelBody::TiledGemm fields directly for scalar-unrolled vectorized & W4A16/W8A16 MSL simdgroup_matrix codegen."
 )]
 fn emit_tiled_gemm(
     out: &mut String,
@@ -630,9 +1063,9 @@ fn emit_tiled_gemm(
     req: EpilogueRequirements,
 ) -> [u32; 3] {
     let sched = &program.schedule;
-    let tm = sched.tile_m.clamp(8, 32);
-    let tn = sched.tile_n.clamp(8, 32);
-    let tk = sched.tile_k.clamp(8, 32);
+    let tm = (sched.tile_m.clamp(16, 64) / 8) * 8;
+    let tn = (sched.tile_n.clamp(16, 64) / 8) * 8;
+    let tk = (sched.tile_k.clamp(16, 32) / 8) * 8;
     let grid_x = (n as u32).div_ceil(tn);
     let grid_y = (m as u32).div_ceil(tm);
 
@@ -640,7 +1073,43 @@ fn emit_tiled_gemm(
     let w_ty = weight_enc.metal_storage_type();
     let effective_out = req.quantize_out.unwrap_or(out_enc);
     let out_ty = effective_out.metal_storage_type();
-    let use_simdgroup = sched.mma == MmaInst::MetalSimdgroup8x8;
+    let is_quant_weight = matches!(
+        weight_enc,
+        QuantEncoding::Nvfp4
+            | QuantEncoding::Int4G64
+            | QuantEncoding::Int4G32
+            | QuantEncoding::Fp8E4m3
+            | QuantEncoding::Mxfp8
+    );
+    let use_simdgroup = sched.mma == MmaInst::MetalSimdgroup8x8 || is_quant_weight;
+    let sg_count = (sched.block_threads / 32).max(1);
+    let (sg_m, sg_n) = pick_msl_sg_grid(tm / 8, tn / 8, sg_count);
+    let sub_m = (tm / 8) / sg_m;
+    let sub_n = (tn / 8) / sg_n;
+    let active_sgs = sg_m * sg_n;
+
+    let a_load_fn = msl_load_fn(act_enc);
+    let b_load_fn = msl_load_fn(weight_enc);
+    // Both a_tile [kTileM, kTileK] and b_tile [kTileN, kTileK] are stored K-contiguous so
+    // global memory loads on BOTH A and B (including quantized W4/W8) are 100% coalesced,
+    // while Apple GPU Matrix Units perform the transpose on b_tile for free in simdgroup_load.
+    let stride_a = tk + 8;
+    let stride_b = tk + 8;
+    let use_half_ab = use_simdgroup
+        && (!matches!(act_enc, QuantEncoding::F32) || !matches!(weight_enc, QuantEncoding::F32));
+    let ab_ty = if use_half_ab { "half" } else { "float" };
+    let ab_vec4_ty = if use_half_ab { "half4" } else { "float4" };
+    let ab_mat_ty = if use_simdgroup && use_half_ab {
+        "simdgroup_half8x8"
+    } else {
+        "simdgroup_float8x8"
+    };
+
+    let quant_extra_args = if is_quant_weight {
+        ",\n    device const uchar* w_scales [[buffer(5)]],\n    device const float* w_outer [[buffer(6)]]"
+    } else {
+        ""
+    };
 
     let _ = writeln!(
         out,
@@ -655,84 +1124,362 @@ fn emit_tiled_gemm(
              device const {w_ty}* b [[buffer(1)]],\n\
              device {out_ty}* out [[buffer(2)]],\n\
              device const {act_ty}* residual [[buffer(3)]],\n\
-             constant {sym}_params& p [[buffer(4)]],\n\
+             constant {sym}_params& p [[buffer(4)]]{quant_extra_args},\n\
              uint2 tgid [[threadgroup_position_in_grid]],\n\
              uint tid [[thread_index_in_threadgroup]],\n\
-             uint sg [[simdgroup_index_in_threadgroup]]\n\
+             uint sg [[simdgroup_index_in_threadgroup]],\n\
+             uint lane [[thread_index_in_simdgroup]]\n\
          ) {{\n\
              constexpr uint kTileM = {tm}u;\n\
              constexpr uint kTileN = {tn}u;\n\
              constexpr uint kTileK = {tk}u;\n\
+             constexpr uint kStrideA = {stride_a}u;\n\
+             constexpr uint kStrideB = {stride_b}u;\n\
              constexpr uint kDefaultM = {m}u;\n\
              constexpr uint kDefaultN = {n}u;\n\
              constexpr uint kDefaultK = {k}u;\n\
-             (void)kDefaultM; (void)kDefaultN; (void)kDefaultK;\n\
-             threadgroup float a_tile[kTileM * kTileK];\n\
-             threadgroup float b_tile[kTileK * kTileN];\n\
-             threadgroup float c_tile[kTileM * kTileN];\n\
+             (void)kDefaultM; (void)kDefaultN; (void)kDefaultK; (void)lane;\n\
+             threadgroup {ab_ty} a_tile[kTileM * kStrideA];\n\
+             threadgroup {ab_ty} b_tile[kTileN * kStrideB];\n\
              uint m0 = tgid.y * kTileM;\n\
              uint n0 = tgid.x * kTileN;"
     );
 
     if use_simdgroup {
-        let _ = writeln!(
-            out,
-            "    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n\
-             uint sg_r = (sg / 2u) * 8u;\n\
-             uint sg_c = (sg % 2u) * 8u;\n\
-             for (uint k0 = 0u; k0 < p.K; k0 += kTileK) {{\n\
-                 for (uint i = tid; i < kTileM * kTileK; i += {}u) {{\n\
+        let a_vec4_load = match act_enc {
+            QuantEncoding::Bf16 => format!(
+                "{ab_vec4_ty}(bf16x4_to_f4(*((device const uint2*)(a + size_t(m0 + r) * p.K + k0 + c4))))"
+            ),
+            QuantEncoding::F16 => format!(
+                "{ab_vec4_ty}(*((device const half4*)(a + size_t(m0 + r) * p.K + k0 + c4)))"
+            ),
+            QuantEncoding::F32 => format!(
+                "{ab_vec4_ty}(*((device const float4*)(a + size_t(m0 + r) * p.K + k0 + c4)))"
+            ),
+            _ => format!(
+                "{ab_vec4_ty}({a_load_fn}(a[size_t(m0 + r) * p.K + k0 + c4]), \
+                              {a_load_fn}(a[size_t(m0 + r) * p.K + k0 + c4 + 1u]), \
+                              {a_load_fn}(a[size_t(m0 + r) * p.K + k0 + c4 + 2u]), \
+                              {a_load_fn}(a[size_t(m0 + r) * p.K + k0 + c4 + 3u]))"
+            ),
+        };
+        let b_tile_load = match weight_enc {
+            QuantEncoding::Bf16 => format!(
+                "if (n0 + kTileN <= p.N && k0 + kTileK <= p.K && (p.K & 3u) == 0u) {{\n\
+                     for (uint i = tid; i < kTileN * (kTileK >> 2); i += {}u) {{\n\
+                         uint r = i / (kTileK >> 2);\n\
+                         uint c4 = (i - r * (kTileK >> 2)) << 2;\n\
+                         *((threadgroup {ab_vec4_ty}*)(b_tile + r * kStrideB + c4)) = {ab_vec4_ty}(bf16x4_to_f4(*((device const uint2*)(b + size_t(n0 + r) * p.K + k0 + c4))));\n\
+                     }}\n\
+                 }} else {{\n\
+                     for (uint i = tid; i < kTileN * kTileK; i += {}u) {{\n\
+                         uint r = i / kTileK;\n\
+                         uint c = i - r * kTileK;\n\
+                         float v = (n0 + r < p.N && k0 + c < p.K) ? float(b[size_t(n0 + r) * p.K + k0 + c]) : 0.0f;\n\
+                         b_tile[r * kStrideB + c] = {ab_ty}(v);\n\
+                     }}\n\
+                 }}",
+                sched.block_threads, sched.block_threads
+            ),
+            QuantEncoding::F16 => format!(
+                "if (n0 + kTileN <= p.N && k0 + kTileK <= p.K && (p.K & 3u) == 0u) {{\n\
+                     for (uint i = tid; i < kTileN * (kTileK >> 2); i += {}u) {{\n\
+                         uint r = i / (kTileK >> 2);\n\
+                         uint c4 = (i - r * (kTileK >> 2)) << 2;\n\
+                         *((threadgroup {ab_vec4_ty}*)(b_tile + r * kStrideB + c4)) = {ab_vec4_ty}(*((device const half4*)(b + size_t(n0 + r) * p.K + k0 + c4)));\n\
+                     }}\n\
+                 }} else {{\n\
+                     for (uint i = tid; i < kTileN * kTileK; i += {}u) {{\n\
+                         uint r = i / kTileK;\n\
+                         uint c = i - r * kTileK;\n\
+                         float v = (n0 + r < p.N && k0 + c < p.K) ? float(b[size_t(n0 + r) * p.K + k0 + c]) : 0.0f;\n\
+                         b_tile[r * kStrideB + c] = {ab_ty}(v);\n\
+                     }}\n\
+                 }}",
+                sched.block_threads, sched.block_threads
+            ),
+            QuantEncoding::F32 => format!(
+                "if (n0 + kTileN <= p.N && k0 + kTileK <= p.K && (p.K & 3u) == 0u) {{\n\
+                     for (uint i = tid; i < kTileN * (kTileK >> 2); i += {}u) {{\n\
+                         uint r = i / (kTileK >> 2);\n\
+                         uint c4 = (i - r * (kTileK >> 2)) << 2;\n\
+                         *((threadgroup {ab_vec4_ty}*)(b_tile + r * kStrideB + c4)) = {ab_vec4_ty}(*((device const float4*)(b + size_t(n0 + r) * p.K + k0 + c4)));\n\
+                     }}\n\
+                 }} else {{\n\
+                     for (uint i = tid; i < kTileN * kTileK; i += {}u) {{\n\
+                         uint r = i / kTileK;\n\
+                         uint c = i - r * kTileK;\n\
+                         float v = (n0 + r < p.N && k0 + c < p.K) ? b[size_t(n0 + r) * p.K + k0 + c] : 0.0f;\n\
+                         b_tile[r * kStrideB + c] = {ab_ty}(v);\n\
+                     }}\n\
+                 }}",
+                sched.block_threads, sched.block_threads
+            ),
+            QuantEncoding::Fp8E4m3 => format!(
+                "device const uchar* b_u8 = (device const uchar*)b;\n\
+                 (void)w_scales; (void)w_outer;\n\
+                 for (uint i = tid; i < kTileN * (kTileK >> 2); i += {}u) {{\n\
+                     uint r = i / (kTileK >> 2);\n\
+                     uint c4 = (i - r * (kTileK >> 2)) << 2;\n\
+                     {ab_vec4_ty} v = {ab_vec4_ty}(0.0f);\n\
+                     if (n0 + r < p.N && k0 + c4 + 3u < p.K) {{\n\
+                         uint raw = *((device const uint*)(b_u8 + size_t(n0 + r) * p.K + k0 + c4));\n\
+                         v = {ab_vec4_ty}(decode_e4m3x4_f4(raw));\n\
+                     }} else if (n0 + r < p.N) {{\n\
+                         float4 vf = float4(0.0f);\n\
+                         if (k0 + c4 + 0u < p.K) vf.x = e4m3_to_f32(b_u8[size_t(n0 + r) * p.K + k0 + c4 + 0u]);\n\
+                         if (k0 + c4 + 1u < p.K) vf.y = e4m3_to_f32(b_u8[size_t(n0 + r) * p.K + k0 + c4 + 1u]);\n\
+                         if (k0 + c4 + 2u < p.K) vf.z = e4m3_to_f32(b_u8[size_t(n0 + r) * p.K + k0 + c4 + 2u]);\n\
+                         if (k0 + c4 + 3u < p.K) vf.w = e4m3_to_f32(b_u8[size_t(n0 + r) * p.K + k0 + c4 + 3u]);\n\
+                         v = {ab_vec4_ty}(vf);\n\
+                     }}\n\
+                     *((threadgroup {ab_vec4_ty}*)(b_tile + r * kStrideB + c4)) = v;\n\
+                 }}",
+                sched.block_threads
+            ),
+            QuantEncoding::Mxfp8 => format!(
+                "device const uchar* b_u8 = (device const uchar*)b;\n\
+                 (void)w_outer;\n\
+                 for (uint i = tid; i < kTileN * (kTileK >> 2); i += {}u) {{\n\
+                     uint r = i / (kTileK >> 2);\n\
+                     uint c4 = (i - r * (kTileK >> 2)) << 2;\n\
+                     {ab_vec4_ty} v = {ab_vec4_ty}(0.0f);\n\
+                     if (n0 + r < p.N && k0 + c4 + 3u < p.K) {{\n\
+                         uint raw = *((device const uint*)(b_u8 + size_t(n0 + r) * p.K + k0 + c4));\n\
+                         float sc = ue8m0_to_f32(w_scales[size_t(n0 + r) * (p.K >> 5) + ((k0 + c4) >> 5)]);\n\
+                         v = {ab_vec4_ty}(decode_e4m3x4_f4(raw) * sc);\n\
+                     }}\n\
+                     *((threadgroup {ab_vec4_ty}*)(b_tile + r * kStrideB + c4)) = v;\n\
+                 }}",
+                sched.block_threads
+            ),
+            QuantEncoding::Nvfp4 => format!(
+                "device const uchar* b_u8 = (device const uchar*)b;\n\
+                 for (uint i = tid; i < kTileN * (kTileK >> 3); i += {}u) {{\n\
+                     uint r = i / (kTileK >> 3);\n\
+                     uint c8 = (i - r * (kTileK >> 3)) << 3;\n\
+                     {ab_vec4_ty} v0 = {ab_vec4_ty}(0.0f);\n\
+                     {ab_vec4_ty} v1 = {ab_vec4_ty}(0.0f);\n\
+                     if (n0 + r < p.N && k0 + c8 + 7u < p.K) {{\n\
+                         uint pk = *((device const uint*)(b_u8 + size_t(n0 + r) * (p.K >> 1) + ((k0 + c8) >> 1)));\n\
+                         float sc = e4m3_to_f32(w_scales[size_t(n0 + r) * (p.K >> 4) + ((k0 + c8) >> 4)]);\n\
+                         v0 = {ab_vec4_ty}(e2m1_nib4(uint4(pk, pk >> 4u, pk >> 8u, pk >> 12u)) * sc);\n\
+                         v1 = {ab_vec4_ty}(e2m1_nib4(uint4(pk >> 16u, pk >> 20u, pk >> 24u, pk >> 28u)) * sc);\n\
+                     }}\n\
+                     *((threadgroup {ab_vec4_ty}*)(b_tile + r * kStrideB + c8)) = v0;\n\
+                     *((threadgroup {ab_vec4_ty}*)(b_tile + r * kStrideB + c8 + 4u)) = v1;\n\
+                 }}",
+                sched.block_threads
+            ),
+            QuantEncoding::Int4G64 => format!(
+                "device const uchar* b_u8 = (device const uchar*)b;\n\
+                 device const half2* sb_ptr = (device const half2*)w_scales;\n\
+                 (void)w_outer;\n\
+                 for (uint i = tid; i < kTileN * (kTileK >> 3); i += {}u) {{\n\
+                     uint r = i / (kTileK >> 3);\n\
+                     uint c8 = (i - r * (kTileK >> 3)) << 3;\n\
+                     {ab_vec4_ty} v0 = {ab_vec4_ty}(0.0f);\n\
+                     {ab_vec4_ty} v1 = {ab_vec4_ty}(0.0f);\n\
+                     if (n0 + r < p.N && k0 + c8 + 7u < p.K) {{\n\
+                         uint pk = *((device const uint*)(b_u8 + size_t(n0 + r) * (p.K >> 1) + ((k0 + c8) >> 1)));\n\
+                         half2 sb = sb_ptr[size_t(n0 + r) * (p.K >> 6) + ((k0 + c8) >> 6)];\n\
+                         float sc = float(sb.x);\n\
+                         float bs = float(sb.y);\n\
+                         float4 q0 = float4(float(pk & 0xfu), float((pk >> 4u) & 0xfu), float((pk >> 8u) & 0xfu), float((pk >> 12u) & 0xfu));\n\
+                         float4 q1 = float4(float((pk >> 16u) & 0xfu), float((pk >> 20u) & 0xfu), float((pk >> 24u) & 0xfu), float(pk >> 28u));\n\
+                         v0 = {ab_vec4_ty}(fma(q0, sc, bs));\n\
+                         v1 = {ab_vec4_ty}(fma(q1, sc, bs));\n\
+                     }}\n\
+                     *((threadgroup {ab_vec4_ty}*)(b_tile + r * kStrideB + c8)) = v0;\n\
+                     *((threadgroup {ab_vec4_ty}*)(b_tile + r * kStrideB + c8 + 4u)) = v1;\n\
+                 }}",
+                sched.block_threads
+            ),
+            QuantEncoding::Int4G32 => format!(
+                "device const uchar* b_u8 = (device const uchar*)b;\n\
+                 device const half* sc_ptr = (device const half*)w_scales;\n\
+                 (void)w_outer;\n\
+                 for (uint i = tid; i < kTileN * (kTileK >> 3); i += {}u) {{\n\
+                     uint r = i / (kTileK >> 3);\n\
+                     uint c8 = (i - r * (kTileK >> 3)) << 3;\n\
+                     {ab_vec4_ty} v0 = {ab_vec4_ty}(0.0f);\n\
+                     {ab_vec4_ty} v1 = {ab_vec4_ty}(0.0f);\n\
+                     if (n0 + r < p.N && k0 + c8 + 7u < p.K) {{\n\
+                         uint pk = *((device const uint*)(b_u8 + size_t(n0 + r) * (p.K >> 1) + ((k0 + c8) >> 1)));\n\
+                         float sc = float(sc_ptr[size_t(n0 + r) * (p.K >> 5) + ((k0 + c8) >> 5)]);\n\
+                         float4 q0 = float4(float(pk & 0xfu), float((pk >> 4u) & 0xfu), float((pk >> 8u) & 0xfu), float((pk >> 12u) & 0xfu)) - 8.0f;\n\
+                         float4 q1 = float4(float((pk >> 16u) & 0xfu), float((pk >> 20u) & 0xfu), float((pk >> 24u) & 0xfu), float(pk >> 28u)) - 8.0f;\n\
+                         v0 = {ab_vec4_ty}(q0 * sc);\n\
+                         v1 = {ab_vec4_ty}(q1 * sc);\n\
+                     }}\n\
+                     *((threadgroup {ab_vec4_ty}*)(b_tile + r * kStrideB + c8)) = v0;\n\
+                     *((threadgroup {ab_vec4_ty}*)(b_tile + r * kStrideB + c8 + 4u)) = v1;\n\
+                 }}",
+                sched.block_threads
+            ),
+            _ => format!(
+                "for (uint i = tid; i < kTileN * kTileK; i += {}u) {{\n\
                      uint r = i / kTileK;\n\
-                     uint c = i % kTileK;\n\
-                     a_tile[i] = (m0 + r < p.M && k0 + c < p.K) ? float(a[(m0 + r) * p.K + k0 + c]) : 0.0f;\n\
-                 }}\n\
-                 for (uint i = tid; i < kTileK * kTileN; i += {}u) {{\n\
-                     uint r = i / kTileN;\n\
-                     uint c = i % kTileN;\n\
-                     b_tile[i] = (n0 + c < p.N && k0 + r < p.K) ? float(b[(n0 + c) * p.K + k0 + r]) : 0.0f;\n\
-                 }}\n\
-                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
-                 for (uint kk = 0u; kk < kTileK; kk += 8u) {{\n\
-                     simdgroup_float8x8 ma;\n\
-                     simdgroup_float8x8 mb;\n\
-                     simdgroup_load(ma, a_tile + (sg_r % kTileM) * kTileK + kk, kTileK);\n\
-                     simdgroup_load(mb, b_tile + kk * kTileN + (sg_c % kTileN), kTileN);\n\
-                     simdgroup_multiply_accumulate(acc, ma, mb, acc);\n\
-                 }}\n\
-                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
-             }}\n\
-             simdgroup_store(acc, c_tile + (sg_r % kTileM) * kTileN + (sg_c % kTileN), kTileN);\n\
-             threadgroup_barrier(mem_flags::mem_threadgroup);",
-            sched.block_threads, sched.block_threads
-        );
-    } else {
+                     uint c = i - r * kTileK;\n\
+                     float v = (n0 + r < p.N && k0 + c < p.K) ? {b_load_fn}(b[size_t(n0 + r) * p.K + k0 + c]) : 0.0f;\n\
+                     b_tile[r * kStrideB + c] = {ab_ty}(v);\n\
+                 }}",
+                sched.block_threads
+            ),
+        };
+
         let _ = writeln!(
             out,
-            "    for (uint i = tid; i < kTileM * kTileN; i += {}u) {{\n\
-                 uint r = m0 + i / kTileN;\n\
-                 uint c = n0 + i % kTileN;\n\
-                 float s = 0.0f;\n\
-                 if (r < p.M && c < p.N) {{\n\
-                     for (uint kk = 0u; kk < p.K; ++kk) {{\n\
-                         s = fma(float(a[r * p.K + kk]), float(b[c * p.K + kk]), s);\n\
+            "    constexpr uint kSgM = {sg_m}u;\n\
+             constexpr uint kSgN = {sg_n}u;\n\
+             constexpr uint kSubM = {sub_m}u;\n\
+             constexpr uint kSubN = {sub_n}u;\n\
+             (void)kSgM; (void)kSubM; (void)kSubN;\n\
+             threadgroup float sg_out[{active_sgs}u * 64u];\n\
+             uint sg_r0 = (sg / kSgN) * (kSubM * 8u);\n\
+             uint sg_c0 = (sg % kSgN) * (kSubN * 8u);"
+        );
+        // Scalar-unrolled simdgroup accumulators (zero local arrays -> zero Apple AGX register spills).
+        for mi in 0..sub_m {
+            for ni in 0..sub_n {
+                let _ = writeln!(
+                    out,
+                    "    simdgroup_float8x8 acc_{mi}_{ni} = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);"
+                );
+            }
+        }
+        let _ = writeln!(
+            out,
+            "    for (uint k0 = 0u; k0 < p.K; k0 += kTileK) {{\n\
+                 if (m0 + kTileM <= p.M && k0 + kTileK <= p.K && (p.K & 3u) == 0u) {{\n\
+                     for (uint i = tid; i < kTileM * (kTileK >> 2); i += {}u) {{\n\
+                         uint r = i / (kTileK >> 2);\n\
+                         uint c4 = (i - r * (kTileK >> 2)) << 2;\n\
+                         *((threadgroup {ab_vec4_ty}*)(a_tile + r * kStrideA + c4)) = {a_vec4_load};\n\
+                     }}\n\
+                 }} else {{\n\
+                     for (uint i = tid; i < kTileM * kTileK; i += {}u) {{\n\
+                         uint r = i / kTileK;\n\
+                         uint c = i - r * kTileK;\n\
+                         float v = (m0 + r < p.M && k0 + c < p.K) ? {a_load_fn}(a[size_t(m0 + r) * p.K + k0 + c]) : 0.0f;\n\
+                         a_tile[r * kStrideA + c] = {ab_ty}(v);\n\
                      }}\n\
                  }}\n\
-                 c_tile[i] = s;\n\
-             }}\n\
-             threadgroup_barrier(mem_flags::mem_threadgroup);",
-            sched.block_threads
+                 {b_tile_load}\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 if (sg < {active_sgs}u) {{\n\
+                     for (uint kk = 0u; kk < kTileK; kk += 8u) {{",
+            sched.block_threads, sched.block_threads
         );
+        for mi in 0..sub_m {
+            let mo = mi * 8;
+            let _ = writeln!(
+                out,
+                "                {ab_mat_ty} ma_{mi};\n\
+                 simdgroup_load(ma_{mi}, a_tile + (sg_r0 + {mo}u) * kStrideA + kk, kStrideA);"
+            );
+        }
+        for ni in 0..sub_n {
+            let no = ni * 8;
+            let _ = writeln!(
+                out,
+                "                {ab_mat_ty} mb_{ni};\n\
+                 simdgroup_load(mb_{ni}, b_tile + (sg_c0 + {no}u) * kStrideB + kk, kStrideB, ulong2(0), true);"
+            );
+        }
+        for mi in 0..sub_m {
+            for ni in 0..sub_n {
+                let _ = writeln!(
+                    out,
+                    "                simdgroup_multiply_accumulate(acc_{mi}_{ni}, ma_{mi}, mb_{ni}, acc_{mi}_{ni});"
+                );
+            }
+        }
+        let _ = writeln!(
+            out,
+            "            }}\n\
+                 }}\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             }}"
+        );
+
+        let outer_expr = if matches!(weight_enc, QuantEncoding::Nvfp4) {
+            "w_outer[c]"
+        } else {
+            "1.0f"
+        };
+        let epilogue_ctx = EpilogueContext {
+            acc: "val",
+            gate: "val",
+            outer_scale: outer_expr,
+            residual_expr: "float(residual[out_idx])",
+            bias_expr: "0.0f",
+            scatter_weight: "1.0f",
+            out_buf: "out",
+            out_scale_buf: "nullptr",
+            out_idx: "out_idx",
+            default_out_enc: effective_out,
+            indent: "                    ",
+        };
+        let epilogue_src = emit_metal_epilogue(&program.epilogue, &epilogue_ctx);
+        let _ = writeln!(
+            out,
+            "    if (sg < {active_sgs}u) {{\n\
+                 threadgroup float* w_out = sg_out + sg * 64u;"
+        );
+        for mi in 0..sub_m {
+            let mo = mi * 8;
+            for ni in 0..sub_n {
+                let no = ni * 8;
+                let _ = writeln!(
+                    out,
+                    "        {{\n\
+                         simdgroup_store(acc_{mi}_{ni}, w_out, 8u);\n\
+                         simdgroup_barrier(mem_flags::mem_threadgroup);\n\
+                         for (uint e = 0u; e < 2u; ++e) {{\n\
+                             uint idx = lane + e * 32u;\n\
+                             uint r = m0 + sg_r0 + {mo}u + (idx >> 3);\n\
+                             uint c = n0 + sg_c0 + {no}u + (idx & 7u);\n\
+                             if (r < p.M && c < p.N) {{\n\
+                                 uint out_idx = r * p.N + c;\n\
+                                 float val = w_out[idx];"
+                );
+                out.push_str(&epilogue_src);
+                let _ = writeln!(
+                    out,
+                    "                }}\n\
+                         }}\n\
+                         simdgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     }}"
+                );
+            }
+        }
+        let _ = writeln!(out, "    }}\n}}");
+        return [grid_x, grid_y, 1];
     }
 
     let _ = writeln!(
         out,
-        "    for (uint i = tid; i < kTileM * kTileN; i += {}u) {{\n\
+        "    threadgroup float c_tile[kTileM * kTileN];\n\
+         for (uint i = tid; i < kTileM * kTileN; i += {}u) {{\n\
+             uint r = m0 + i / kTileN;\n\
+             uint c = n0 + i % kTileN;\n\
+             float s = 0.0f;\n\
+             if (r < p.M && c < p.N) {{\n\
+                 for (uint kk = 0u; kk < p.K; ++kk) {{\n\
+                     s = fma({a_load_fn}(a[size_t(r) * p.K + kk]), {b_load_fn}(b[size_t(c) * p.K + kk]), s);\n\
+                 }}\n\
+             }}\n\
+             c_tile[i] = s;\n\
+         }}\n\
+         threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+         for (uint i = tid; i < kTileM * kTileN; i += {}u) {{\n\
              uint r = m0 + i / kTileN;\n\
              uint c = n0 + i % kTileN;\n\
              if (r < p.M && c < p.N) {{\n\
                  uint out_idx = r * p.N + c;\n\
                  float val = c_tile[i];",
-        sched.block_threads
+        sched.block_threads, sched.block_threads
     );
     let epilogue_ctx = EpilogueContext {
         acc: "val",
@@ -754,7 +1501,8 @@ fn emit_tiled_gemm(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Passes unpacked KernelBody::RmsNorm fields directly for MSL codegen."
+    clippy::too_many_lines,
+    reason = "Passes unpacked KernelBody::RmsNorm fields directly for vectorized MSL codegen."
 )]
 fn emit_rms_norm(
     out: &mut String,
@@ -774,6 +1522,12 @@ fn emit_rms_norm(
     } else {
         "float(weight[c])"
     };
+    let weight_vec_expr = if one_plus_weight {
+        "1.0f + bf16x4_to_f4(*((device const uint2*)(weight + c)))"
+    } else {
+        "bf16x4_to_f4(*((device const uint2*)(weight + c)))"
+    };
+    let fast_bf16_out = program.epilogue.is_empty() && effective_out == QuantEncoding::Bf16;
 
     let _ = writeln!(
         out,
@@ -803,28 +1557,68 @@ fn emit_rms_norm(
              threadgroup float sg_sum[kSgs];\n\
              uint base = row * p.hidden;\n\
              float sum_sq = 0.0f;\n\
-             for (uint c = tid; c < p.hidden; c += kBlockThreads) {{\n\
-                 float xv = float(x[base + c]);",
+             if ((p.hidden & 3u) == 0u) {{\n\
+                 for (uint c = tid << 2; c < p.hidden; c += kBlockThreads << 2) {{\n\
+                     float4 xv = bf16x4_to_f4(*((device const uint2*)(x + base + c)));",
         sched.block_threads
     );
     if residual_add {
         let _ = writeln!(
             out,
-            "        xv += float(residual[base + c]);\n\
+            "            xv += bf16x4_to_f4(*((device const uint2*)(residual + base + c)));\n\
+             x[base + c + 0u] = bfloat(xv.x);\n\
+             x[base + c + 1u] = bfloat(xv.y);\n\
+             x[base + c + 2u] = bfloat(xv.z);\n\
+             x[base + c + 3u] = bfloat(xv.w);"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "            sum_sq += dot(xv, xv);\n\
+             }}\n\
+         }} else {{\n\
+             for (uint c = tid; c < p.hidden; c += kBlockThreads) {{\n\
+                 float xv = float(x[base + c]);"
+    );
+    if residual_add {
+        let _ = writeln!(
+            out,
+            "            xv += float(residual[base + c]);\n\
              x[base + c] = bfloat(xv);"
         );
     }
     let _ = writeln!(
         out,
-        "        sum_sq = fma(xv, xv, sum_sq);\n\
+        "            sum_sq = fma(xv, xv, sum_sq);\n\
+             }}\n\
          }}\n\
          float ss = simd_sum(sum_sq);\n\
          if (lane == 0u) sg_sum[sg] = ss;\n\
          threadgroup_barrier(mem_flags::mem_threadgroup);\n\
          float total_sq = (lane < kSgs) ? sg_sum[lane] : 0.0f;\n\
          total_sq = simd_sum(total_sq);\n\
-         float inv_rms = rsqrt(total_sq / float(p.hidden) + kEps);\n\
-         for (uint c = tid; c < p.hidden; c += kBlockThreads) {{\n\
+         float inv_rms = rsqrt(total_sq / float(p.hidden) + kEps);"
+    );
+    if fast_bf16_out {
+        let _ = writeln!(
+            out,
+            "    if ((p.hidden & 3u) == 0u) {{\n\
+                 for (uint c = tid << 2; c < p.hidden; c += kBlockThreads << 2) {{\n\
+                     float4 xv = bf16x4_to_f4(*((device const uint2*)(x + base + c)));\n\
+                     float4 wv = {weight_vec_expr};\n\
+                     float4 yv = xv * inv_rms * wv;\n\
+                     out[base + c + 0u] = bfloat(yv.x);\n\
+                     out[base + c + 1u] = bfloat(yv.y);\n\
+                     out[base + c + 2u] = bfloat(yv.z);\n\
+                     out[base + c + 3u] = bfloat(yv.w);\n\
+                 }}\n\
+                 return;\n\
+             }}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "    for (uint c = tid; c < p.hidden; c += kBlockThreads) {{\n\
              uint out_idx = base + c;\n\
              float val = float(x[out_idx]) * inv_rms * ({weight_expr});"
     );
@@ -848,7 +1642,9 @@ fn emit_rms_norm(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Passes unpacked KernelBody::SwiGluFused fields directly for MSL codegen."
+    clippy::too_many_lines,
+    clippy::similar_names,
+    reason = "Passes unpacked KernelBody::SwiGluFused fields directly for vectorized MSL codegen."
 )]
 fn emit_swiglu_fused(
     out: &mut String,
@@ -863,11 +1659,13 @@ fn emit_swiglu_fused(
 ) -> [u32; 3] {
     let sched = &program.schedule;
     let sg_count = (sched.block_threads / 32).max(1);
-    let grid_x = (intermediate as u32).div_ceil(sg_count * sched.rows_per_warp);
+    let rps = sched.rows_per_warp.max(1);
+    let grid_x = (intermediate as u32).div_ceil(sg_count * rps);
     let w_ty = weight_enc.metal_storage_type();
     let act_ty = act_enc.metal_storage_type();
     let effective_out = req.quantize_out.unwrap_or(out_enc);
     let out_ty = effective_out.metal_storage_type();
+    let x_ptrs = emit_msl_x_ptrs(act_enc);
 
     let _ = writeln!(
         out,
@@ -890,43 +1688,336 @@ fn emit_swiglu_fused(
              uint sg [[simdgroup_index_in_threadgroup]],\n\
              uint lane [[thread_index_in_simdgroup]]\n\
          ) {{\n\
-             constexpr uint kRowsPerSg = {};\n\
+             constexpr uint kRowsPerSg = {rps}u;\n\
              constexpr uint kDefaultHidden = {hidden}u;\n\
              constexpr uint kDefaultInter = {intermediate}u;\n\
              (void)kDefaultHidden; (void)kDefaultInter;\n\
              uint row0 = (tgid * {sg_count}u + sg) * kRowsPerSg;\n\
-             uint scale_stride = p.hidden >> 4;\n\
-             for (uint r = 0u; r < kRowsPerSg; ++r) {{\n\
-                 uint row = row0 + r;\n\
-                 if (row >= p.intermediate) continue;\n\
-                 float acc_g = 0.0f;\n\
-                 float acc_u = 0.0f;\n\
-                 device const uchar* wg = (device const uchar*)w_gate + size_t(row) * size_t(p.hidden >> 1);\n\
-                 device const uchar* wu = (device const uchar*)w_up + size_t(row) * size_t(p.hidden >> 1);\n\
-                 for (uint g = lane; g < scale_stride; g += 32u) {{\n\
-                     float sg_val = e4m3_to_f32(gate_scales[size_t(row) * size_t(scale_stride) + g]);\n\
-                     float su_val = e4m3_to_f32(up_scales[size_t(row) * size_t(scale_stride) + g]);\n\
-                     float gg = 0.0f;\n\
-                     float uu = 0.0f;\n\
-                     for (uint bi = 0u; bi < 8u; ++bi) {{\n\
-                         uchar pg = wg[g * 8u + bi];\n\
-                         uchar pu = wu[g * 8u + bi];\n\
-                         float x0 = float(x[g * 16u + bi * 2u]);\n\
-                         float x1 = float(x[g * 16u + bi * 2u + 1u]);\n\
-                         gg = fma(e2m1_decode(pg & 0xfu), x0, gg);\n\
-                         gg = fma(e2m1_decode(pg >> 4), x1, gg);\n\
-                         uu = fma(e2m1_decode(pu & 0xfu), x0, uu);\n\
-                         uu = fma(e2m1_decode(pu >> 4), x1, uu);\n\
-                     }}\n\
-                     acc_g = fma(sg_val, gg, acc_g);\n\
-                     acc_u = fma(su_val, uu, acc_u);\n\
-                 }}\n\
-                 float gate_val = simd_sum(acc_g) * gate_outer[row];\n\
-                 float val = simd_sum(acc_u);\n\
-                 float outer_scale = up_outer[row];\n\
-                 if (lane == 0u) {{",
-        sched.rows_per_warp
+             if (row0 >= p.intermediate) return;\n\
+         {x_ptrs}"
     );
+    for r in 0..rps {
+        let _ = writeln!(
+            out,
+            "    bool live_{r} = (row0 + {r}u) < p.intermediate;\n\
+             float acc_g_{r} = 0.0f;\n\
+             float acc_u_{r} = 0.0f;\n\
+             size_t rr_{r} = size_t(live_{r} ? (row0 + {r}u) : row0);"
+        );
+    }
+
+    match weight_enc {
+        QuantEncoding::Nvfp4 => {
+            let load_xa = emit_msl_load_x_f4("xa", "v", 4, act_enc, "        ");
+            let load_xb = emit_msl_load_x_f4("xb", "vb", 4, act_enc, "        ");
+            let load_xt = emit_msl_load_x_f4("xt", "v", 4, act_enc, "        ");
+            let _ = writeln!(
+                out,
+                "    // Zero-spill fused gate+up NVFP4: 1 uint2 = 16 nibbles = 1 scale group, scalar row pointers.\n\
+                 uint u2_per_row = p.hidden >> 4;\n\
+                 device const uint2* wg_u2 = (device const uint2*)w_gate;\n\
+                 device const uint2* wu_u2 = (device const uint2*)w_up;"
+            );
+            for r in 0..rps {
+                let _ = writeln!(
+                    out,
+                    "    device const uint2* wgr_{r} = wg_u2 + rr_{r} * size_t(u2_per_row);\n\
+                     device const uint2* wur_{r} = wu_u2 + rr_{r} * size_t(u2_per_row);\n\
+                     device const uchar* sgr_{r} = gate_scales + rr_{r} * size_t(u2_per_row);\n\
+                     device const uchar* sur_{r} = up_scales + rr_{r} * size_t(u2_per_row);"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "    uint v = lane;\n\
+                 for (; v + 32u < u2_per_row; v += 64u) {{\n\
+                     uint vb = v + 32u;\n\
+                 {load_xa}\
+                 {load_xb}"
+            );
+            for r in 0..rps {
+                let _ = writeln!(
+                    out,
+                    "        uint2 wga_{r} = wgr_{r}[v], wgb_{r} = wgr_{r}[vb];\n\
+                     uint2 wua_{r} = wur_{r}[v], wub_{r} = wur_{r}[vb];\n\
+                     float sga_{r} = e4m3_to_f32(sgr_{r}[v]), sgb_{r} = e4m3_to_f32(sgr_{r}[vb]);\n\
+                     float sua_{r} = e4m3_to_f32(sur_{r}[v]), sub_{r} = e4m3_to_f32(sur_{r}[vb]);\n\
+                     float dga_{r} = e2m1_u32_dot(wga_{r}.x, xa0, xa1) + e2m1_u32_dot(wga_{r}.y, xa2, xa3);\n\
+                     float dgb_{r} = e2m1_u32_dot(wgb_{r}.x, xb0, xb1) + e2m1_u32_dot(wgb_{r}.y, xb2, xb3);\n\
+                     float dua_{r} = e2m1_u32_dot(wua_{r}.x, xa0, xa1) + e2m1_u32_dot(wua_{r}.y, xa2, xa3);\n\
+                     float dub_{r} = e2m1_u32_dot(wub_{r}.x, xb0, xb1) + e2m1_u32_dot(wub_{r}.y, xb2, xb3);\n\
+                     acc_g_{r} = fma(sga_{r}, dga_{r}, fma(sgb_{r}, dgb_{r}, acc_g_{r}));\n\
+                     acc_u_{r} = fma(sua_{r}, dua_{r}, fma(sub_{r}, dub_{r}, acc_u_{r}));"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "    }}\n\
+                 for (; v < u2_per_row; v += 32u) {{\n\
+                 {load_xt}"
+            );
+            for r in 0..rps {
+                let _ = writeln!(
+                    out,
+                    "        uint2 wgt_{r} = wgr_{r}[v], wut_{r} = wur_{r}[v];\n\
+                     float dgt_{r} = e2m1_u32_dot(wgt_{r}.x, xt0, xt1) + e2m1_u32_dot(wgt_{r}.y, xt2, xt3);\n\
+                     float dut_{r} = e2m1_u32_dot(wut_{r}.x, xt0, xt1) + e2m1_u32_dot(wut_{r}.y, xt2, xt3);\n\
+                     acc_g_{r} = fma(e4m3_to_f32(sgr_{r}[v]), dgt_{r}, acc_g_{r});\n\
+                     acc_u_{r} = fma(e4m3_to_f32(sur_{r}[v]), dut_{r}, acc_u_{r});"
+                );
+            }
+            let _ = writeln!(out, "    }}");
+        }
+        QuantEncoding::Int4G64 => {
+            let load_xa = emit_msl_load_x_f4("xa", "v", 4, act_enc, "        ");
+            let load_xb = emit_msl_load_x_f4("xb", "vb", 4, act_enc, "        ");
+            let load_xt = emit_msl_load_x_f4("xt", "v", 4, act_enc, "        ");
+            let _ = writeln!(
+                out,
+                "    // Zero-spill fused gate+up affine Q4G64: 1 uint2 = 16 nibbles, half2 split-SOA scales/biases.\n\
+                 uint u2_per_row = p.hidden >> 4;\n\
+                 uint groups_per_row = p.hidden >> 6;\n\
+                 device const uint2* wg_u2 = (device const uint2*)w_gate;\n\
+                 device const uint2* wu_u2 = (device const uint2*)w_up;\n\
+                 device const half2* sg_all = (device const half2*)gate_scales;\n\
+                 device const half2* su_all = (device const half2*)up_scales;"
+            );
+            for r in 0..rps {
+                let _ = writeln!(
+                    out,
+                    "    device const uint2* wgr_{r} = wg_u2 + rr_{r} * size_t(u2_per_row);\n\
+                     device const uint2* wur_{r} = wu_u2 + rr_{r} * size_t(u2_per_row);\n\
+                     device const half2* sgr_{r} = sg_all + rr_{r} * size_t(groups_per_row);\n\
+                     device const half2* sur_{r} = su_all + rr_{r} * size_t(groups_per_row);"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "    uint v = lane;\n\
+                 for (; v + 32u < u2_per_row; v += 64u) {{\n\
+                     uint vb = v + 32u;\n\
+                 {load_xa}\
+                 {load_xb}\
+                     float4 xsa = (xa0 + xa1) + (xa2 + xa3);\n\
+                     float xsum_a = (xsa.x + xsa.y) + (xsa.z + xsa.w);\n\
+                     float4 xsb = (xb0 + xb1) + (xb2 + xb3);\n\
+                     float xsum_b = (xsb.x + xsb.y) + (xsb.z + xsb.w);\n\
+                     uint ga = v >> 2;\n\
+                     uint gb = vb >> 2;"
+            );
+            for r in 0..rps {
+                let _ = writeln!(
+                    out,
+                    "        uint2 wga_{r} = wgr_{r}[v], wgb_{r} = wgr_{r}[vb];\n\
+                     uint2 wua_{r} = wur_{r}[v], wub_{r} = wur_{r}[vb];\n\
+                     half2 sbga_{r} = sgr_{r}[ga], sbgb_{r} = sgr_{r}[gb];\n\
+                     half2 sbua_{r} = sur_{r}[ga], sbub_{r} = sur_{r}[gb];\n\
+                     float dga_{r} = q4_u32_dot(wga_{r}.x, xa0, xa1) + q4_u32_dot(wga_{r}.y, xa2, xa3);\n\
+                     float dgb_{r} = q4_u32_dot(wgb_{r}.x, xb0, xb1) + q4_u32_dot(wgb_{r}.y, xb2, xb3);\n\
+                     float dua_{r} = q4_u32_dot(wua_{r}.x, xa0, xa1) + q4_u32_dot(wua_{r}.y, xa2, xa3);\n\
+                     float dub_{r} = q4_u32_dot(wub_{r}.x, xb0, xb1) + q4_u32_dot(wub_{r}.y, xb2, xb3);\n\
+                     acc_g_{r} = fma(dga_{r}, float(sbga_{r}.x), fma(xsum_a, float(sbga_{r}.y), acc_g_{r}));\n\
+                     acc_g_{r} = fma(dgb_{r}, float(sbgb_{r}.x), fma(xsum_b, float(sbgb_{r}.y), acc_g_{r}));\n\
+                     acc_u_{r} = fma(dua_{r}, float(sbua_{r}.x), fma(xsum_a, float(sbua_{r}.y), acc_u_{r}));\n\
+                     acc_u_{r} = fma(dub_{r}, float(sbub_{r}.x), fma(xsum_b, float(sbub_{r}.y), acc_u_{r}));"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "    }}\n\
+                 for (; v < u2_per_row; v += 32u) {{\n\
+                 {load_xt}\
+                     float4 xst = (xt0 + xt1) + (xt2 + xt3);\n\
+                     float xsum = (xst.x + xst.y) + (xst.z + xst.w);\n\
+                     uint g = v >> 2;"
+            );
+            for r in 0..rps {
+                let _ = writeln!(
+                    out,
+                    "        uint2 wgt_{r} = wgr_{r}[v], wut_{r} = wur_{r}[v];\n\
+                     half2 sbgt_{r} = sgr_{r}[g], sbut_{r} = sur_{r}[g];\n\
+                     float dgt_{r} = q4_u32_dot(wgt_{r}.x, xt0, xt1) + q4_u32_dot(wgt_{r}.y, xt2, xt3);\n\
+                     float dut_{r} = q4_u32_dot(wut_{r}.x, xt0, xt1) + q4_u32_dot(wut_{r}.y, xt2, xt3);\n\
+                     acc_g_{r} = fma(dgt_{r}, float(sbgt_{r}.x), fma(xsum, float(sbgt_{r}.y), acc_g_{r}));\n\
+                     acc_u_{r} = fma(dut_{r}, float(sbut_{r}.x), fma(xsum, float(sbut_{r}.y), acc_u_{r}));"
+                );
+            }
+            let _ = writeln!(out, "    }}");
+        }
+        QuantEncoding::Int4G32 => {
+            let load_xt = emit_msl_load_x_f4("xt", "v", 4, act_enc, "        ");
+            let _ = writeln!(
+                out,
+                "    uint u2_per_row = p.hidden >> 4;\n\
+                 uint groups_per_row = p.hidden >> 5;\n\
+                 device const uint2* wg_u2 = (device const uint2*)w_gate;\n\
+                 device const uint2* wu_u2 = (device const uint2*)w_up;\n\
+                 device const half* sg_all = (device const half*)gate_scales;\n\
+                 device const half* su_all = (device const half*)up_scales;"
+            );
+            for r in 0..rps {
+                let _ = writeln!(
+                    out,
+                    "    device const uint2* wgr_{r} = wg_u2 + rr_{r} * size_t(u2_per_row);\n\
+                     device const uint2* wur_{r} = wu_u2 + rr_{r} * size_t(u2_per_row);\n\
+                     device const half* sgr_{r} = sg_all + rr_{r} * size_t(groups_per_row);\n\
+                     device const half* sur_{r} = su_all + rr_{r} * size_t(groups_per_row);"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "    for (uint v = lane; v < u2_per_row; v += 32u) {{\n\
+                 {load_xt}\
+                     float4 xst = (xt0 + xt1) + (xt2 + xt3);\n\
+                     float xsum = (xst.x + xst.y) + (xst.z + xst.w);\n\
+                     uint g = v >> 1;"
+            );
+            for r in 0..rps {
+                let _ = writeln!(
+                    out,
+                    "        uint2 wgt_{r} = wgr_{r}[v], wut_{r} = wur_{r}[v];\n\
+                     float dgt_{r} = q4_u32_dot(wgt_{r}.x, xt0, xt1) + q4_u32_dot(wgt_{r}.y, xt2, xt3);\n\
+                     float dut_{r} = q4_u32_dot(wut_{r}.x, xt0, xt1) + q4_u32_dot(wut_{r}.y, xt2, xt3);\n\
+                     acc_g_{r} = fma(float(sgr_{r}[g]), fma(-8.0f, xsum, dgt_{r}), acc_g_{r});\n\
+                     acc_u_{r} = fma(float(sur_{r}[g]), fma(-8.0f, xsum, dut_{r}), acc_u_{r});"
+                );
+            }
+            let _ = writeln!(out, "    }}");
+        }
+        QuantEncoding::Mxfp8 | QuantEncoding::Fp8E4m3 => {
+            let load_xt = emit_msl_load_x_f4("xt", "v", 4, act_enc, "        ");
+            let is_mx = weight_enc == QuantEncoding::Mxfp8;
+            let _ = writeln!(
+                out,
+                "    // Zero-spill fused gate+up FP8/MXFP8: 1 uint4 = 16 E4M3 weights, branchless ALU decode, scalar row pointers.\n\
+                 uint u4_per_row = p.hidden >> 4;\n\
+                 device const uint4* wg_u4 = (device const uint4*)w_gate;\n\
+                 device const uint4* wu_u4 = (device const uint4*)w_up;"
+            );
+            for r in 0..rps {
+                let _ = writeln!(
+                    out,
+                    "    device const uint4* wgr_{r} = wg_u4 + rr_{r} * size_t(u4_per_row);\n\
+                     device const uint4* wur_{r} = wu_u4 + rr_{r} * size_t(u4_per_row);"
+                );
+                if is_mx {
+                    let _ = writeln!(
+                        out,
+                        "    device const uchar* sgr_{r} = gate_scales + rr_{r} * size_t(p.hidden >> 5);\n\
+                         device const uchar* sur_{r} = up_scales + rr_{r} * size_t(p.hidden >> 5);"
+                    );
+                }
+            }
+            let _ = writeln!(
+                out,
+                "    for (uint v = lane; v < u4_per_row; v += 32u) {{\n\
+                 {load_xt}"
+            );
+            for r in 0..rps {
+                let _ = writeln!(
+                    out,
+                    "        uint4 wgt_{r} = wgr_{r}[v], wut_{r} = wur_{r}[v];\n\
+                     float dgt_{r} = (fp8_u32_dot(wgt_{r}.x, xt0) + fp8_u32_dot(wgt_{r}.y, xt1)) +\n\
+                                     (fp8_u32_dot(wgt_{r}.z, xt2) + fp8_u32_dot(wgt_{r}.w, xt3));\n\
+                     float dut_{r} = (fp8_u32_dot(wut_{r}.x, xt0) + fp8_u32_dot(wut_{r}.y, xt1)) +\n\
+                                     (fp8_u32_dot(wut_{r}.z, xt2) + fp8_u32_dot(wut_{r}.w, xt3));"
+                );
+                if is_mx {
+                    let _ = writeln!(
+                        out,
+                        "        acc_g_{r} = fma(ue8m0_to_f32(sgr_{r}[v >> 1]), dgt_{r}, acc_g_{r});\n\
+                         acc_u_{r} = fma(ue8m0_to_f32(sur_{r}[v >> 1]), dut_{r}, acc_u_{r});"
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "        acc_g_{r} += dgt_{r};\n\
+                         acc_u_{r} += dut_{r};"
+                    );
+                }
+            }
+            let _ = writeln!(out, "    }}");
+        }
+        QuantEncoding::Bf16 | QuantEncoding::F16 => {
+            let load_xt = emit_msl_load_x_f4("xt", "v", 2, act_enc, "        ");
+            let _ = writeln!(
+                out,
+                "    uint u4_per_row = p.hidden >> 3;\n\
+                 device const uint4* wg_u4 = (device const uint4*)w_gate;\n\
+                 device const uint4* wu_u4 = (device const uint4*)w_up;"
+            );
+            for r in 0..rps {
+                let _ = writeln!(
+                    out,
+                    "    device const uint4* wgr_{r} = wg_u4 + rr_{r} * size_t(u4_per_row);\n\
+                     device const uint4* wur_{r} = wu_u4 + rr_{r} * size_t(u4_per_row);"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "    for (uint v = lane; v < u4_per_row; v += 32u) {{\n\
+                 {load_xt}"
+            );
+            for r in 0..rps {
+                if weight_enc == QuantEncoding::Bf16 {
+                    let _ = writeln!(
+                        out,
+                        "        uint4 wgt_{r} = wgr_{r}[v], wut_{r} = wur_{r}[v];\n\
+                         acc_g_{r} += dot(bf16x4_to_f4(uint2(wgt_{r}.x, wgt_{r}.y)), xt0) + dot(bf16x4_to_f4(uint2(wgt_{r}.z, wgt_{r}.w)), xt1);\n\
+                         acc_u_{r} += dot(bf16x4_to_f4(uint2(wut_{r}.x, wut_{r}.y)), xt0) + dot(bf16x4_to_f4(uint2(wut_{r}.z, wut_{r}.w)), xt1);"
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "        uint4 wgt_{r} = wgr_{r}[v], wut_{r} = wur_{r}[v];\n\
+                         acc_g_{r} += dot(float4(as_type<half4>(uint2(wgt_{r}.x, wgt_{r}.y))), xt0) + dot(float4(as_type<half4>(uint2(wgt_{r}.z, wgt_{r}.w))), xt1);\n\
+                         acc_u_{r} += dot(float4(as_type<half4>(uint2(wut_{r}.x, wut_{r}.y))), xt0) + dot(float4(as_type<half4>(uint2(wut_{r}.z, wut_{r}.w))), xt1);"
+                    );
+                }
+            }
+            let _ = writeln!(out, "    }}");
+        }
+        QuantEncoding::F32 | QuantEncoding::I32 | QuantEncoding::U32 | QuantEncoding::U64 => {
+            let load_xt = emit_msl_load_x_f4("xt", "v", 1, act_enc, "        ");
+            let _ = writeln!(
+                out,
+                "    uint f4_per_row = p.hidden >> 2;\n\
+                 device const float4* wg_f4 = (device const float4*)w_gate;\n\
+                 device const float4* wu_f4 = (device const float4*)w_up;"
+            );
+            for r in 0..rps {
+                let _ = writeln!(
+                    out,
+                    "    device const float4* wgr_{r} = wg_f4 + rr_{r} * size_t(f4_per_row);\n\
+                     device const float4* wur_{r} = wu_f4 + rr_{r} * size_t(f4_per_row);"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "    for (uint v = lane; v < f4_per_row; v += 32u) {{\n\
+                 {load_xt}"
+            );
+            for r in 0..rps {
+                let _ = writeln!(
+                    out,
+                    "        acc_g_{r} += dot(wgr_{r}[v], xt0);\n\
+                     acc_u_{r} += dot(wur_{r}[v], xt0);"
+                );
+            }
+            let _ = writeln!(out, "    }}");
+        }
+    }
+
+    let gate_outer_expr = if weight_enc.has_outer_scale() || req.needs_outer_scale {
+        "gate_outer[row]"
+    } else {
+        "1.0f"
+    };
+    let up_outer_expr = if weight_enc.has_outer_scale() || req.needs_outer_scale {
+        "up_outer[row]"
+    } else {
+        "1.0f"
+    };
     let epilogue_ctx = EpilogueContext {
         acc: "val",
         gate: "gate_val",
@@ -940,8 +2031,21 @@ fn emit_swiglu_fused(
         default_out_enc: effective_out,
         indent: "            ",
     };
-    out.push_str(&emit_metal_epilogue(&program.epilogue, &epilogue_ctx));
-    let _ = writeln!(out, "        }}\n    }}\n}}");
+    let epilogue_src = emit_metal_epilogue(&program.epilogue, &epilogue_ctx);
+    for r in 0..rps {
+        let _ = writeln!(
+            out,
+            "    if (live_{r}) {{\n\
+                 uint row = row0 + {r}u;\n\
+                 float gate_val = simd_sum(acc_g_{r}) * {gate_outer_expr};\n\
+                 float val = simd_sum(acc_u_{r});\n\
+                 float outer_scale = {up_outer_expr};\n\
+                 if (lane == 0u) {{"
+        );
+        out.push_str(&epilogue_src);
+        let _ = writeln!(out, "        }}\n    }}");
+    }
+    let _ = writeln!(out, "}}");
     [grid_x, 1, 1]
 }
 
@@ -1811,7 +2915,8 @@ fn emit_attention_split_reduce(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Passes unpacked KernelBody::AttentionPrefill fields directly for MSL codegen."
+    clippy::too_many_lines,
+    reason = "Emits FlashAttention-2 simdgroup_matrix tiled prefill and fallback MSL kernels."
 )]
 fn emit_attention_prefill(
     out: &mut String,
@@ -1826,6 +2931,496 @@ fn emit_attention_prefill(
     req: EpilogueRequirements,
 ) -> [u32; 3] {
     let threads = program.schedule.block_threads;
+    let threads_usize = threads as usize;
+    let num_sgs = (threads_usize / 32).max(1);
+    let use_flash = head_dim.is_multiple_of(8)
+        && head_dim <= 256
+        && threads_usize >= 128
+        && threads_usize.is_multiple_of(32);
+
+    let softcap_stmt = if let Some(cap) = logit_softcap {
+        format!("qk = {cap:?}f * tanh(qk / {cap:?}f);")
+    } else {
+        String::new()
+    };
+
+    if use_flash {
+        let use_reg_flash = (head_dim == 64 || head_dim == 128) && threads_usize == 128;
+        if use_reg_flash {
+            // Register-resident FlashAttention-2 (Br=16, Bc=32, 4 simdgroups = 128 threads):
+            // - 15.2 KB SMEM (< 16 KB -> 2+ TGs/core on Apple Silicon) by aliasing s_smem as
+            //   warp-private 8x8 scratch during lazy O-rescaling and final writeback.
+            // - Coalesced uint2 (4 bf16) loads for Q, K, V; 2x mq reuse across Bc=32;
+            //   scalar-unrolled acc_0..half_d_tiles-1 (zero AGX register spills!).
+            let br: usize = 16;
+            let bc: usize = 32;
+            let half_d = head_dim / 2;
+            let half_d_tiles = half_d / 8;
+            let d_vec4 = head_dim / 4;
+            let q_vec4_total = br * d_vec4;
+            let kv_vec4_total = bc * d_vec4;
+
+            let kv_block_end_expr = if causal {
+                "min(p.seq_kv, p.q_offset + min(q0 + kBr, p.seq_q))"
+            } else {
+                "p.seq_kv"
+            };
+            let kv_block_start_expr = if let Some(win) = sliding_window {
+                format!(
+                    "(((p.q_offset + q0 + 1u) > {win}u) ? (p.q_offset + q0 + 1u - {win}u) : 0u)"
+                )
+            } else {
+                "0u".to_owned()
+            };
+            let valid_cond = match (causal, sliding_window) {
+                (true, Some(win)) => format!(
+                    "(q_pos < p.seq_q) && (kv_pos < p.seq_kv) && (kv_pos <= p.q_offset + q_pos) && (kv_pos + {win}u > p.q_offset + q_pos)"
+                ),
+                (true, None) => {
+                    "(q_pos < p.seq_q) && (kv_pos < p.seq_kv) && (kv_pos <= p.q_offset + q_pos)"
+                        .to_owned()
+                }
+                (false, Some(win)) => format!(
+                    "(q_pos < p.seq_q) && (kv_pos < p.seq_kv) && (kv_pos + {win}u > p.seq_kv)"
+                ),
+                (false, None) => "(q_pos < p.seq_q) && (kv_pos < p.seq_kv)".to_owned(),
+            };
+
+            let _ = writeln!(
+                out,
+                "struct {sym}_params {{\n\
+                     uint seq_q;\n\
+                     uint seq_kv;\n\
+                     uint q_offset;\n\
+                     float inv_sqrt_d;\n\
+                 }};\n\
+                 \n\
+                 // Register-resident FlashAttention-2 prefill (Br=16, Bc=32, 15.2 KB SMEM, uint2 loads).\n\
+                 kernel void {sym}(\n\
+                     device const bfloat* q [[buffer(0)]],\n\
+                     device const bfloat* k [[buffer(1)]],\n\
+                     device const bfloat* v [[buffer(2)]],\n\
+                     device float* out [[buffer(3)]],\n\
+                     constant {sym}_params& p [[buffer(4)]],\n\
+                     uint3 tgid [[threadgroup_position_in_grid]],\n\
+                     uint tid [[thread_index_in_threadgroup]],\n\
+                     uint sg [[simdgroup_index_in_threadgroup]],\n\
+                     uint lane [[thread_index_in_simdgroup]]\n\
+                 ) {{\n\
+                     constexpr uint kHeadDim = {head_dim}u;\n\
+                     constexpr uint kDVec4 = {d_vec4}u;\n\
+                     constexpr uint kNumQHeads = {num_q_heads}u;\n\
+                     constexpr uint kNumKvHeads = {num_kv_heads}u;\n\
+                     constexpr uint kGqaRatio = kNumQHeads / kNumKvHeads;\n\
+                     constexpr uint kBr = 16u;\n\
+                     constexpr uint kBc = 32u;\n\
+                     uint q_head = tgid.x;\n\
+                     uint q0 = tgid.y * kBr;\n\
+                     if (q_head >= kNumQHeads || q0 >= p.seq_q) return;\n\
+                     uint kv_head = q_head / kGqaRatio;\n\
+                     threadgroup half q_smem[16u * kHeadDim];\n\
+                     threadgroup half kv_smem[32u * kHeadDim];\n\
+                     threadgroup float s_smem[16u * 32u];\n\
+                     threadgroup half p_smem[16u * 32u];\n\
+                     threadgroup float m_smem[16u];\n\
+                     threadgroup float l_smem[16u];\n\
+                     threadgroup float alpha_smem[16u];\n\
+                     threadgroup half4* q_smem4 = (threadgroup half4*)q_smem;\n\
+                     threadgroup half4* kv_smem4 = (threadgroup half4*)kv_smem;\n\
+                     for (uint idx = tid; idx < {q_vec4_total}u; idx += 128u) {{\n\
+                         uint r = idx / kDVec4;\n\
+                         uint d4 = (idx - r * kDVec4) << 2;\n\
+                         uint qp = q0 + r;\n\
+                         q_smem4[idx] = (qp < p.seq_q)\n\
+                             ? half4(bf16x4_to_f4(*((device const uint2*)(q + (size_t(qp) * kNumQHeads + q_head) * kHeadDim + d4))))\n\
+                             : half4(0.0h);\n\
+                     }}\n\
+                     if (tid < 16u) {{\n\
+                         m_smem[tid] = -1.0e30f;\n\
+                         l_smem[tid] = 0.0f;\n\
+                         alpha_smem[tid] = 1.0f;\n\
+                     }}\n\
+                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     uint sg_r = (sg >> 1) * 8u;\n\
+                     uint sg_d = (sg & 1u) * {half_d}u;\n\
+                     uint sg_kc = (sg & 1u) * 16u;\n\
+                     threadgroup float* w_scratch = s_smem + sg * 64u;"
+            );
+            for k in 0..half_d_tiles {
+                let _ = writeln!(
+                    out,
+                    "    simdgroup_float8x8 acc_{k} = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "    uint kv_block_start = {kv_block_start_expr};\n\
+                 uint kv_block_end = {kv_block_end_expr};\n\
+                 for (uint kv0 = kv_block_start; kv0 < kv_block_end; kv0 += kBc) {{\n\
+                     // Stage K tile [32, kHeadDim] via coalesced uint2 loads.\n\
+                     for (uint idx = tid; idx < {kv_vec4_total}u; idx += 128u) {{\n\
+                         uint c = idx / kDVec4;\n\
+                         uint d4 = (idx - c * kDVec4) << 2;\n\
+                         uint kp = kv0 + c;\n\
+                         kv_smem4[idx] = (kp < kv_block_end)\n\
+                             ? half4(bf16x4_to_f4(*((device const uint2*)(k + (size_t(kp) * kNumKvHeads + kv_head) * kHeadDim + d4))))\n\
+                             : half4(0.0h);\n\
+                     }}\n\
+                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     // Phase 1: S [16, 32] = Q @ K^T (2x mq reuse per warp).\n\
+                     simdgroup_float8x8 s_acc_0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n\
+                     simdgroup_float8x8 s_acc_1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n\
+                     for (uint kk = 0u; kk < kHeadDim; kk += 8u) {{\n\
+                         simdgroup_half8x8 mq, mk0, mk1;\n\
+                         simdgroup_load(mq, q_smem + sg_r * kHeadDim + kk, kHeadDim);\n\
+                         simdgroup_load(mk0, kv_smem + sg_kc * kHeadDim + kk, kHeadDim, ulong2(0), true);\n\
+                         simdgroup_load(mk1, kv_smem + (sg_kc + 8u) * kHeadDim + kk, kHeadDim, ulong2(0), true);\n\
+                         simdgroup_multiply_accumulate(s_acc_0, mq, mk0, s_acc_0);\n\
+                         simdgroup_multiply_accumulate(s_acc_1, mq, mk1, s_acc_1);\n\
+                     }}\n\
+                     simdgroup_store(s_acc_0, s_smem + sg_r * 32u + sg_kc, 32u);\n\
+                     simdgroup_store(s_acc_1, s_smem + sg_r * 32u + sg_kc + 8u, 32u);\n\
+                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     // Phase 2: Online softmax (4 rows per warp, 32 lanes = 32 KV cols) + overlap V load.\n\
+                     for (uint r = sg; r < 16u; r += 4u) {{\n\
+                         uint q_pos = q0 + r;\n\
+                         uint kv_pos = kv0 + lane;\n\
+                         bool valid = {valid_cond};\n\
+                         float qk = valid ? (s_smem[r * 32u + lane] * p.inv_sqrt_d) : -1.0e30f;\n\
+                         {softcap_stmt}\n\
+                         if (!valid) qk = -1.0e30f;\n\
+                         float m_tile = simd_max(qk);\n\
+                         float m_old = m_smem[r];\n\
+                         float l_old = l_smem[r];\n\
+                         float alpha = 1.0f;\n\
+                         float pv = 0.0f;\n\
+                         float m_new = m_old;\n\
+                         float l_new = l_old;\n\
+                         if (m_tile > -1.0e29f) {{\n\
+                             m_new = max(m_old, m_tile);\n\
+                             alpha = (l_old > 0.0f) ? exp(m_old - m_new) : 0.0f;\n\
+                             pv = valid ? exp(qk - m_new) : 0.0f;\n\
+                             l_new = l_old * alpha + simd_sum(pv);\n\
+                         }}\n\
+                         p_smem[r * 32u + lane] = half(pv);\n\
+                         if (lane == 0u) {{\n\
+                             m_smem[r] = m_new;\n\
+                             l_smem[r] = l_new;\n\
+                             alpha_smem[r] = alpha;\n\
+                         }}\n\
+                     }}\n\
+                     for (uint idx = tid; idx < {kv_vec4_total}u; idx += 128u) {{\n\
+                         uint c = idx / kDVec4;\n\
+                         uint d4 = (idx - c * kDVec4) << 2;\n\
+                         uint kp = kv0 + c;\n\
+                         kv_smem4[idx] = (kp < kv_block_end)\n\
+                             ? half4(bf16x4_to_f4(*((device const uint2*)(v + (size_t(kp) * kNumKvHeads + kv_head) * kHeadDim + d4))))\n\
+                             : half4(0.0h);\n\
+                     }}\n\
+                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     // Phase 3: Lazy O-rescale via aliased s_smem + O += P @ V.\n\
+                     bool need_rescale = (kv0 > kv_block_start) && (\n\
+                         alpha_smem[sg_r + 0u] < 0.999999f || alpha_smem[sg_r + 1u] < 0.999999f ||\n\
+                         alpha_smem[sg_r + 2u] < 0.999999f || alpha_smem[sg_r + 3u] < 0.999999f ||\n\
+                         alpha_smem[sg_r + 4u] < 0.999999f || alpha_smem[sg_r + 5u] < 0.999999f ||\n\
+                         alpha_smem[sg_r + 6u] < 0.999999f || alpha_smem[sg_r + 7u] < 0.999999f);\n\
+                     if (need_rescale) {{\n\
+                         uint r0 = lane >> 3;\n\
+                         uint c0 = lane & 7u;\n\
+                         float a0 = alpha_smem[sg_r + r0];\n\
+                         float a1 = alpha_smem[sg_r + r0 + 4u];"
+            );
+            for k in 0..half_d_tiles {
+                let _ = writeln!(
+                    out,
+                    "            simdgroup_store(acc_{k}, w_scratch, 8u);\n\
+                     simdgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     w_scratch[r0 * 8u + c0] *= a0;\n\
+                     w_scratch[(r0 + 4u) * 8u + c0] *= a1;\n\
+                     simdgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     simdgroup_load(acc_{k}, w_scratch, 8u);"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "        }}\n\
+                 for (uint kk = 0u; kk < 32u; kk += 8u) {{\n\
+                     simdgroup_half8x8 mp, mv;\n\
+                     simdgroup_load(mp, p_smem + sg_r * 32u + kk, 32u);"
+            );
+            for k in 0..half_d_tiles {
+                let off = k * 8;
+                let _ = writeln!(
+                    out,
+                    "            simdgroup_load(mv, kv_smem + kk * kHeadDim + sg_d + {off}u, kHeadDim);\n\
+                     simdgroup_multiply_accumulate(acc_{k}, mp, mv, acc_{k});"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "        }}\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             }}"
+            );
+
+            let epilogue_ctx = EpilogueContext {
+                acc: "val",
+                gate: "val",
+                outer_scale: "1.0f",
+                residual_expr: "0.0f",
+                bias_expr: "0.0f",
+                scatter_weight: "1.0f",
+                out_buf: "out",
+                out_scale_buf: "nullptr",
+                out_idx: "out_idx",
+                default_out_enc: req.quantize_out.unwrap_or(QuantEncoding::F32),
+                indent: "                ",
+            };
+            let epilogue_src = emit_metal_epilogue(&program.epilogue, &epilogue_ctx);
+            for k in 0..half_d_tiles {
+                let off = k * 8;
+                let _ = writeln!(
+                    out,
+                    "    {{\n\
+                     simdgroup_store(acc_{k}, w_scratch, 8u);\n\
+                     simdgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     for (uint e = 0u; e < 2u; ++e) {{\n\
+                         uint idx = lane + e * 32u;\n\
+                         uint r = sg_r + (idx >> 3);\n\
+                         uint d = sg_d + {off}u + (idx & 7u);\n\
+                         uint qp = q0 + r;\n\
+                         if (qp < p.seq_q) {{\n\
+                             float l_r = l_smem[r];\n\
+                             float val = (l_r > 0.0f) ? (w_scratch[idx] / l_r) : 0.0f;\n\
+                             size_t out_idx = (size_t(qp) * kNumQHeads + q_head) * kHeadDim + d;"
+                );
+                out.push_str(&epilogue_src);
+                let _ = writeln!(
+                    out,
+                    "            }}\n\
+                     }}\n\
+                     simdgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     }}"
+                );
+            }
+            let _ = writeln!(out, "}}");
+            return [
+                num_q_heads as u32,
+                program.schedule.tile_m.div_ceil(br as u32).max(1),
+                1,
+            ];
+        }
+
+        // Choose (Br, Bc) to stay safely under Apple GPU's 32 KB threadgroup memory budget.
+        let (br, bc): (usize, usize) = if head_dim <= 128 { (16, 32) } else { (8, 16) };
+        let pad_d = head_dim + 8;
+        let q_tiles = br / 8;
+        let kv_tiles = bc / 8;
+        let d_tiles = head_dim / 8;
+        let score_tiles = q_tiles * kv_tiles;
+        let out_tiles = q_tiles * d_tiles;
+
+        let kv_block_end_expr = if causal {
+            "min(p.seq_kv, p.q_offset + min(q0 + kBr, p.seq_q))"
+        } else {
+            "p.seq_kv"
+        };
+        let kv_block_start_expr = if let Some(win) = sliding_window {
+            format!("(((p.q_offset + q0 + 1u) > {win}u) ? (p.q_offset + q0 + 1u - {win}u) : 0u)")
+        } else {
+            "0u".to_owned()
+        };
+        let valid_cond = match (causal, sliding_window) {
+            (true, Some(win)) => format!(
+                "(lane < kBc) && (q_pos < p.seq_q) && (kv_pos < p.seq_kv) && (kv_pos <= p.q_offset + q_pos) && (kv_pos + {win}u > p.q_offset + q_pos)"
+            ),
+            (true, None) => {
+                "(lane < kBc) && (q_pos < p.seq_q) && (kv_pos < p.seq_kv) && (kv_pos <= p.q_offset + q_pos)".to_owned()
+            }
+            (false, Some(win)) => format!(
+                "(lane < kBc) && (q_pos < p.seq_q) && (kv_pos < p.seq_kv) && (kv_pos + {win}u > p.seq_kv)"
+            ),
+            (false, None) => "(lane < kBc) && (q_pos < p.seq_q) && (kv_pos < p.seq_kv)".to_owned(),
+        };
+
+        let _ = writeln!(
+            out,
+            "struct {sym}_params {{\n\
+                 uint seq_q;\n\
+                 uint seq_kv;\n\
+                 uint q_offset;\n\
+                 float inv_sqrt_d;\n\
+             }};\n\
+             \n\
+             // FlashAttention-2 tiled prefill using simdgroup_half8x8 -> simdgroup_float8x8 MMA.\n\
+             // Dispatch grid: [kNumQHeads, ceil(seq_q / {br}), 1].\n\
+             kernel void {sym}(\n\
+                 device const bfloat* q [[buffer(0)]],\n\
+                 device const bfloat* k [[buffer(1)]],\n\
+                 device const bfloat* v [[buffer(2)]],\n\
+                 device float* out [[buffer(3)]],\n\
+                 constant {sym}_params& p [[buffer(4)]],\n\
+                 uint3 tgid [[threadgroup_position_in_grid]],\n\
+                 uint tid [[thread_index_in_threadgroup]],\n\
+                 uint sg [[simdgroup_index_in_threadgroup]],\n\
+                 uint lane [[thread_index_in_simdgroup]]\n\
+             ) {{\n\
+                 constexpr uint kHeadDim = {head_dim}u;\n\
+                 constexpr uint kPadD = {pad_d}u;\n\
+                 constexpr uint kNumQHeads = {num_q_heads}u;\n\
+                 constexpr uint kNumKvHeads = {num_kv_heads}u;\n\
+                 constexpr uint kGqaRatio = kNumQHeads / kNumKvHeads;\n\
+                 constexpr uint kBr = {br}u;\n\
+                 constexpr uint kBc = {bc}u;\n\
+                 constexpr uint kNumSgs = {num_sgs}u;\n\
+                 constexpr uint kBcTiles = {kv_tiles}u;\n\
+                 constexpr uint kDTiles = {d_tiles}u;\n\
+                 constexpr uint kQkTiles = {score_tiles}u;\n\
+                 constexpr uint kPvTiles = {out_tiles}u;\n\
+                 uint q_head = tgid.x;\n\
+                 uint q0 = tgid.y * kBr;\n\
+                 if (q_head >= kNumQHeads || q0 >= p.seq_q) return;\n\
+                 uint kv_head = q_head / kGqaRatio;\n\
+                 threadgroup half q_smem[kBr * kPadD];\n\
+                 threadgroup half kv_smem[kBc * kPadD];\n\
+                 threadgroup float s_smem[kBr * kBc];\n\
+                 threadgroup half p_smem[kBr * kBc];\n\
+                 threadgroup float o_smem[kBr * kHeadDim];\n\
+                 threadgroup float m_smem[kBr];\n\
+                 threadgroup float l_smem[kBr];\n\
+                 threadgroup float alpha_smem[kBr];\n\
+                 for (uint idx = tid; idx < kBr * kHeadDim; idx += {threads}u) {{\n\
+                     uint r = idx / kHeadDim;\n\
+                     uint d = idx - r * kHeadDim;\n\
+                     uint qp = q0 + r;\n\
+                     float qv = (qp < p.seq_q) ? float(q[(size_t(qp) * kNumQHeads + q_head) * kHeadDim + d]) : 0.0f;\n\
+                     q_smem[r * kPadD + d] = half(qv);\n\
+                     o_smem[idx] = 0.0f;\n\
+                 }}\n\
+                 if (tid < kBr) {{\n\
+                     m_smem[tid] = -1.0e30f;\n\
+                     l_smem[tid] = 0.0f;\n\
+                     alpha_smem[tid] = 1.0f;\n\
+                 }}\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 uint kv_block_start = {kv_block_start_expr};\n\
+                 uint kv_block_end = {kv_block_end_expr};\n\
+                 for (uint kv0 = kv_block_start; kv0 < kv_block_end; kv0 += kBc) {{\n\
+                     // Stage K tile [kBc, kHeadDim] into kv_smem.\n\
+                     for (uint idx = tid; idx < kBc * kHeadDim; idx += {threads}u) {{\n\
+                         uint c = idx / kHeadDim;\n\
+                         uint d = idx - c * kHeadDim;\n\
+                         uint kp = kv0 + c;\n\
+                         float kv = (kp < kv_block_end) ? float(k[(size_t(kp) * kNumKvHeads + kv_head) * kHeadDim + d]) : 0.0f;\n\
+                         kv_smem[c * kPadD + d] = half(kv);\n\
+                     }}\n\
+                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     // Compute S = Q @ K^T via simdgroup_half8x8 -> simdgroup_float8x8 (hardware transpose on K).\n\
+                     for (uint tile_i = sg; tile_i < kQkTiles; tile_i += kNumSgs) {{\n\
+                         uint tr = (tile_i / kBcTiles) * 8u;\n\
+                         uint tc = (tile_i % kBcTiles) * 8u;\n\
+                         simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n\
+                         for (uint kk = 0u; kk < kHeadDim; kk += 8u) {{\n\
+                             simdgroup_half8x8 mq;\n\
+                             simdgroup_half8x8 mk;\n\
+                             simdgroup_load(mq, q_smem + tr * kPadD + kk, kPadD);\n\
+                             simdgroup_load(mk, kv_smem + tc * kPadD + kk, kPadD, ulong2(0), true);\n\
+                             simdgroup_multiply_accumulate(acc, mq, mk, acc);\n\
+                         }}\n\
+                         simdgroup_store(acc, s_smem + tr * kBc + tc, kBc);\n\
+                     }}\n\
+                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     // Online softmax across Bc columns (1 simdgroup per row, 1 lane per column).\n\
+                     for (uint r = sg; r < kBr; r += kNumSgs) {{\n\
+                         uint q_pos = q0 + r;\n\
+                         uint kv_pos = kv0 + lane;\n\
+                         bool valid = {valid_cond};\n\
+                         float qk = valid ? (s_smem[r * kBc + lane] * p.inv_sqrt_d) : -1.0e30f;\n\
+                         {softcap_stmt}\n\
+                         if (!valid) qk = -1.0e30f;\n\
+                         float m_tile = simd_max(qk);\n\
+                         float m_old = m_smem[r];\n\
+                         float l_old = l_smem[r];\n\
+                         float alpha = 1.0f;\n\
+                         float pv = 0.0f;\n\
+                         float m_new = m_old;\n\
+                         float l_new = l_old;\n\
+                         if (m_tile > -1.0e29f) {{\n\
+                             m_new = max(m_old, m_tile);\n\
+                             alpha = (l_old > 0.0f) ? exp(m_old - m_new) : 0.0f;\n\
+                             pv = valid ? exp(qk - m_new) : 0.0f;\n\
+                             l_new = l_old * alpha + simd_sum(pv);\n\
+                         }}\n\
+                         if (lane < kBc) p_smem[r * kBc + lane] = half(pv);\n\
+                         if (lane == 0u) {{\n\
+                             m_smem[r] = m_new;\n\
+                             l_smem[r] = l_new;\n\
+                             alpha_smem[r] = alpha;\n\
+                         }}\n\
+                     }}\n\
+                     // Stage V tile into kv_smem (independent of s_smem/p_smem after K MMA barrier).\n\
+                     for (uint idx = tid; idx < kBc * kHeadDim; idx += {threads}u) {{\n\
+                         uint c = idx / kHeadDim;\n\
+                         uint d = idx - c * kHeadDim;\n\
+                         uint kp = kv0 + c;\n\
+                         float vv = (kp < kv_block_end) ? float(v[(size_t(kp) * kNumKvHeads + kv_head) * kHeadDim + d]) : 0.0f;\n\
+                         kv_smem[c * kPadD + d] = half(vv);\n\
+                     }}\n\
+                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     // Rescale O in-place by alpha before P @ V accumulation.\n\
+                     for (uint idx = tid; idx < kBr * kHeadDim; idx += {threads}u) {{\n\
+                         uint r = idx / kHeadDim;\n\
+                         o_smem[idx] *= alpha_smem[r];\n\
+                     }}\n\
+                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     // Compute O += P @ V via simdgroup_half8x8 -> simdgroup_float8x8.\n\
+                     for (uint tile_i = sg; tile_i < kPvTiles; tile_i += kNumSgs) {{\n\
+                         uint tr = (tile_i / kDTiles) * 8u;\n\
+                         uint td = (tile_i % kDTiles) * 8u;\n\
+                         simdgroup_float8x8 acc;\n\
+                         simdgroup_load(acc, o_smem + tr * kHeadDim + td, kHeadDim);\n\
+                         for (uint kk = 0u; kk < kBc; kk += 8u) {{\n\
+                             simdgroup_half8x8 mp;\n\
+                             simdgroup_half8x8 mv;\n\
+                             simdgroup_load(mp, p_smem + tr * kBc + kk, kBc);\n\
+                             simdgroup_load(mv, kv_smem + kk * kPadD + td, kPadD);\n\
+                             simdgroup_multiply_accumulate(acc, mp, mv, acc);\n\
+                         }}\n\
+                         simdgroup_store(acc, o_smem + tr * kHeadDim + td, kHeadDim);\n\
+                     }}\n\
+                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 }}\n\
+                 for (uint idx = tid; idx < kBr * kHeadDim; idx += {threads}u) {{\n\
+                     uint r = idx / kHeadDim;\n\
+                     uint d = idx - r * kHeadDim;\n\
+                     uint qp = q0 + r;\n\
+                     if (qp >= p.seq_q) continue;\n\
+                     float l_r = l_smem[r];\n\
+                     float val = (l_r > 0.0f) ? (o_smem[idx] / l_r) : 0.0f;\n\
+                     size_t out_idx = (size_t(qp) * kNumQHeads + q_head) * kHeadDim + d;"
+        );
+        let epilogue_ctx = EpilogueContext {
+            acc: "val",
+            gate: "val",
+            outer_scale: "1.0f",
+            residual_expr: "0.0f",
+            bias_expr: "0.0f",
+            scatter_weight: "1.0f",
+            out_buf: "out",
+            out_scale_buf: "nullptr",
+            out_idx: "out_idx",
+            default_out_enc: req.quantize_out.unwrap_or(QuantEncoding::F32),
+            indent: "        ",
+        };
+        out.push_str(&emit_metal_epilogue(&program.epilogue, &epilogue_ctx));
+        let _ = writeln!(out, "    }}\n}}");
+        return [
+            num_q_heads as u32,
+            program.schedule.tile_m.div_ceil(br as u32).max(1),
+            1,
+        ];
+    }
+
     let kv_max_expr = if causal {
         "min(p.seq_kv, p.q_offset + q_pos + 1u)"
     } else {
@@ -1835,11 +3430,6 @@ fn emit_attention_prefill(
         format!("((kv_max > {win}u) ? (kv_max - {win}u) : 0u)")
     } else {
         "0u".to_owned()
-    };
-    let softcap_stmt = if let Some(cap) = logit_softcap {
-        format!("qk = {cap:?}f * tanh(qk / {cap:?}f);")
-    } else {
-        String::new()
     };
     let _ = writeln!(
         out,
@@ -1958,14 +3548,32 @@ fn emit_mla_decode(
         && threads_usize.is_multiple_of(32)
         && elem_bytes > 0;
     let q_group = if fast_shape {
-        [8usize, 4, 2]
-            .into_iter()
-            .find(|&g| num_q_heads.is_multiple_of(g) && (g == num_warps || g == 2 * num_warps))
-            .unwrap_or(1)
+        // 1 Q head per simdgroup (q_group == num_warps) keeps RF at ~36 regs/thread -> 0 spills & max occupancy.
+        if num_q_heads.is_multiple_of(num_warps) {
+            num_warps
+        } else {
+            [4usize, 2]
+                .into_iter()
+                .find(|&g| num_q_heads.is_multiple_of(g) && g <= num_warps)
+                .unwrap_or(1)
+        }
     } else {
         1
     };
-    let use_fast_grouped = fast_shape && q_group > 1;
+    let use_fast_grouped = fast_shape && q_group > 1 && q_group == num_warps;
+
+    let use_flash_mla = kv_lora_rank == 512
+        && qk_rope_head_dim == 64
+        && num_q_heads.is_multiple_of(8)
+        && threads_usize == 128
+        && matches!(
+            kv_enc,
+            QuantEncoding::Fp8E4m3
+                | QuantEncoding::Mxfp8
+                | QuantEncoding::Bf16
+                | QuantEncoding::F16
+                | QuantEncoding::F32
+        );
 
     let _ = writeln!(
         out,
@@ -2000,130 +3608,426 @@ fn emit_mla_decode(
              (void)warp_id;"
     );
 
-    if use_fast_grouped {
-        let q_per_warp = q_group / num_warps;
-        let tile_t = if kv_lora_rank <= 512 { 4usize } else { 2usize };
-        let chunks_per_tok = kv_lora_rank / 8;
-        let halves = kv_lora_rank / 256;
-        let vec4_per_lane = elems_r / 4;
-        let c_load8 = emit_msl_kv_vec_load(
-            "_cv8",
-            "c_kv + size_t(t) * kKvLoraRank + size_t(sub * 8u)",
-            kv_enc,
-            8,
+    if use_flash_mla {
+        // Zero-reload, register-resident FlashMLA using Apple GPU Matrix Units
+        // (simdgroup_half8x8 -> simdgroup_float8x8):
+        // - Br = 8 Q heads, Bc = 16 KV tokens, 4 warps (128 threads), 21.4 KB SMEM (< 32 KB).
+        // - Q_nope [8, 512], Q_pe [8, 64], and O [8, 512] stay resident in unrolled scalar
+        //   simdgroup matrix registers (zero spills; each warp owns 128 cols of R and 16 of PE).
+        // - c_kv [16, 512] is loaded ONCE per tile via coalesced uint4 loads into c_smem and
+        //   reused for both Q@K^T (2x mq reuse across Bc=16) and P@V with lazy O-rescaling.
+        let c_load_loop = match kv_enc {
+            QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => {
+                "for (uint i = tid; i < 512u; i += 128u) {\n\
+                     uint c = i >> 5;\n\
+                     uint d16 = (i & 31u) << 4;\n\
+                     if (c < tlen) {\n\
+                         uint4 raw = *((device const uint4*)(c_kv + size_t(t0 + c) * 512u + d16));\n\
+                         c_smem4[(i << 2) + 0u] = half4(decode_e4m3x4_f4(raw.x));\n\
+                         c_smem4[(i << 2) + 1u] = half4(decode_e4m3x4_f4(raw.y));\n\
+                         c_smem4[(i << 2) + 2u] = half4(decode_e4m3x4_f4(raw.z));\n\
+                         c_smem4[(i << 2) + 3u] = half4(decode_e4m3x4_f4(raw.w));\n\
+                     } else {\n\
+                         c_smem4[(i << 2) + 0u] = half4(0.0h);\n\
+                         c_smem4[(i << 2) + 1u] = half4(0.0h);\n\
+                         c_smem4[(i << 2) + 2u] = half4(0.0h);\n\
+                         c_smem4[(i << 2) + 3u] = half4(0.0h);\n\
+                     }\n\
+                 }"
+                    .to_owned()
+            }
+            QuantEncoding::Bf16 => {
+                "for (uint i = tid; i < 2048u; i += 128u) {\n\
+                     uint c = i >> 7;\n\
+                     uint d4 = (i & 127u) << 2;\n\
+                     c_smem4[i] = (c < tlen) ? half4(bf16x4_to_f4(*((device const uint2*)(c_kv + size_t(t0 + c) * 512u + d4)))) : half4(0.0h);\n\
+                 }"
+                    .to_owned()
+            }
+            QuantEncoding::F16 => {
+                "for (uint i = tid; i < 2048u; i += 128u) {\n\
+                     uint c = i >> 7;\n\
+                     uint d4 = (i & 127u) << 2;\n\
+                     c_smem4[i] = (c < tlen) ? *((device const half4*)(c_kv + size_t(t0 + c) * 512u + d4)) : half4(0.0h);\n\
+                 }"
+                    .to_owned()
+            }
+            _ => {
+                "for (uint i = tid; i < 2048u; i += 128u) {\n\
+                     uint c = i >> 7;\n\
+                     uint d4 = (i & 127u) << 2;\n\
+                     c_smem4[i] = (c < tlen) ? half4(*((device const float4*)(c_kv + size_t(t0 + c) * 512u + d4))) : half4(0.0h);\n\
+                 }"
+                    .to_owned()
+            }
+        };
+        let pe_load_expr = match kv_enc {
+            QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => {
+                "half4(decode_e4m3x4_f4(*((device const uint*)(k_pe + size_t(t0 + c) * 64u + d4))))"
+            }
+            QuantEncoding::Bf16 => {
+                "half4(bf16x4_to_f4(*((device const uint2*)(k_pe + size_t(t0 + c) * 64u + d4))))"
+            }
+            QuantEncoding::F16 => "*((device const half4*)(k_pe + size_t(t0 + c) * 64u + d4))",
+            _ => "half4(*((device const float4*)(k_pe + size_t(t0 + c) * 64u + d4)))",
+        };
+        let _ = writeln!(
+            out,
+            "    uint q_head_base = tgid.x * 8u;\n\
+             if (q_head_base >= kNumQHeads) return;\n\
+             threadgroup half c_smem[16u * 512u];\n\
+             threadgroup half pe_smem[16u * 64u];\n\
+             threadgroup float s_part[4u * 128u];\n\
+             threadgroup half p_smem[128u];\n\
+             threadgroup float o_scratch[4u * 64u];\n\
+             threadgroup float m_smem[8u];\n\
+             threadgroup float l_smem[8u];\n\
+             threadgroup float alpha_smem[8u];\n\
+             threadgroup float sc_smem[16u];\n\
+             threadgroup half4* c_smem4 = (threadgroup half4*)c_smem;\n\
+             threadgroup half4* pe_smem4 = (threadgroup half4*)pe_smem;\n\
+             // Stage Q_nope [8, 512] and Q_pe [8, 64] through c_smem/pe_smem into registers.\n\
+             for (uint i = tid; i < 1024u; i += 128u) {{\n\
+                 uint r = i >> 7;\n\
+                 uint d4 = (i & 127u) << 2;\n\
+                 uint2 raw = *((device const uint2*)(q_nope + size_t(q_head_base + r) * 512u + d4));\n\
+                 c_smem4[i] = half4(bf16x4_to_f4(raw));\n\
+             }}\n\
+             {{\n\
+                 uint r = tid >> 4;\n\
+                 uint d4 = (tid & 15u) << 2;\n\
+                 uint2 raw = *((device const uint2*)(q_pe + size_t(q_head_base + r) * 64u + d4));\n\
+                 pe_smem4[tid] = half4(bf16x4_to_f4(raw));\n\
+             }}\n\
+             if (tid < 8u) {{ m_smem[tid] = -1.0e30f; l_smem[tid] = 0.0f; alpha_smem[tid] = 1.0f; }}\n\
+             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             uint c_off = warp_id * 128u;\n\
+             uint pe_off = warp_id * 16u;"
         );
-        let c_decode8 = emit_msl_kv_vec_decode("_cv8", "_cf8", kv_enc, 8);
-        let qp_load = emit_msl_kv_vec_load(
+        // Declare scalar (non-array) simdgroup matrix registers so Apple AGX never spills them.
+        for k in 0..16usize {
+            let off = k * 8;
+            let _ = writeln!(
+                out,
+                "    simdgroup_half8x8 mq_{k};\n\
+                 simdgroup_load(mq_{k}, c_smem + c_off + {off}u, 512u);\n\
+                 simdgroup_float8x8 acc_{k} = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "    simdgroup_half8x8 mq_pe_0, mq_pe_1;\n\
+             simdgroup_load(mq_pe_0, pe_smem + pe_off, 64u);\n\
+             simdgroup_load(mq_pe_1, pe_smem + pe_off + 8u, 64u);\n\
+             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             uint tok_begin = (p.seq_len * split_id) / num_splits;\n\
+             uint tok_end = (p.seq_len * (split_id + 1u)) / num_splits;\n\
+             threadgroup float* w_scratch = o_scratch + warp_id * 64u;\n\
+             for (uint t0 = tok_begin; t0 < tok_end; t0 += 16u) {{\n\
+                 uint tlen = min(16u, tok_end - t0);\n\
+                 if (tid < 16u) sc_smem[tid] = (tid < tlen) ? kv_scales[t0 + tid] : 0.0f;\n\
+                 {c_load_loop}\n\
+                 for (uint i = tid; i < 256u; i += 128u) {{\n\
+                     uint c = i >> 4;\n\
+                     uint d4 = (i & 15u) << 2;\n\
+                     pe_smem4[i] = (c < tlen) ? ({pe_load_expr}) : half4(0.0h);\n\
+                 }}\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 // Phase 1: Partial S_w [8, 16] = Q_w @ C_w^T + Q_pe_w @ K_pe_w^T (2x mq reuse).\n\
+                 simdgroup_float8x8 s_acc_0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n\
+                 simdgroup_float8x8 s_acc_1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n\
+                 simdgroup_half8x8 mc_tmp;"
+        );
+        for k in 0..16usize {
+            let off = k * 8;
+            let _ = writeln!(
+                out,
+                "        simdgroup_load(mc_tmp, c_smem + c_off + {off}u, 512u, ulong2(0), true);\n\
+                 simdgroup_multiply_accumulate(s_acc_0, mq_{k}, mc_tmp, s_acc_0);\n\
+                 simdgroup_load(mc_tmp, c_smem + 8u * 512u + c_off + {off}u, 512u, ulong2(0), true);\n\
+                 simdgroup_multiply_accumulate(s_acc_1, mq_{k}, mc_tmp, s_acc_1);"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "        simdgroup_load(mc_tmp, pe_smem + pe_off, 64u, ulong2(0), true);\n\
+                 simdgroup_multiply_accumulate(s_acc_0, mq_pe_0, mc_tmp, s_acc_0);\n\
+                 simdgroup_load(mc_tmp, pe_smem + 8u * 64u + pe_off, 64u, ulong2(0), true);\n\
+                 simdgroup_multiply_accumulate(s_acc_1, mq_pe_0, mc_tmp, s_acc_1);\n\
+                 simdgroup_load(mc_tmp, pe_smem + pe_off + 8u, 64u, ulong2(0), true);\n\
+                 simdgroup_multiply_accumulate(s_acc_0, mq_pe_1, mc_tmp, s_acc_0);\n\
+                 simdgroup_load(mc_tmp, pe_smem + 8u * 64u + pe_off + 8u, 64u, ulong2(0), true);\n\
+                 simdgroup_multiply_accumulate(s_acc_1, mq_pe_1, mc_tmp, s_acc_1);\n\
+                 simdgroup_store(s_acc_0, s_part + warp_id * 128u, 16u);\n\
+                 simdgroup_store(s_acc_1, s_part + warp_id * 128u + 8u, 16u);\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 // Phase 2: Reduce 4 warps' S_part + online softmax over Bc=16 tokens.\n\
+                 for (uint r = warp_id; r < 8u; r += 4u) {{\n\
+                     bool valid = lane < tlen;\n\
+                     float sc_l = (lane < 16u) ? sc_smem[lane] : 0.0f;\n\
+                     float s_tot = valid ? (s_part[r * 16u + lane]\n\
+                                          + s_part[128u + r * 16u + lane]\n\
+                                          + s_part[256u + r * 16u + lane]\n\
+                                          + s_part[384u + r * 16u + lane]) : 0.0f;\n\
+                     float qk = valid ? (s_tot * sc_l * p.inv_sqrt_d) : -1.0e30f;\n\
+                     float m_tile = simd_max(qk);\n\
+                     float m_old = m_smem[r];\n\
+                     float l_old = l_smem[r];\n\
+                     float m_new = max(m_old, m_tile);\n\
+                     float alpha = (l_old > 0.0f) ? exp(m_old - m_new) : 0.0f;\n\
+                     float pv = valid ? exp(qk - m_new) : 0.0f;\n\
+                     float l_new = l_old * alpha + simd_sum(pv);\n\
+                     if (lane < 16u) {{\n\
+                         p_smem[r * 16u + lane] = half(pv * sc_l);\n\
+                     }}\n\
+                     if (lane == 0u) {{\n\
+                         m_smem[r] = m_new;\n\
+                         l_smem[r] = l_new;\n\
+                         alpha_smem[r] = alpha;\n\
+                     }}\n\
+                 }}\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 // Phase 3: Lazy O-rescale + O += P_scaled [8, 16] @ C_kv [16, 128].\n\
+                 bool need_rescale = (t0 > tok_begin) && (\n\
+                     alpha_smem[0] < 0.999999f || alpha_smem[1] < 0.999999f ||\n\
+                     alpha_smem[2] < 0.999999f || alpha_smem[3] < 0.999999f ||\n\
+                     alpha_smem[4] < 0.999999f || alpha_smem[5] < 0.999999f ||\n\
+                     alpha_smem[6] < 0.999999f || alpha_smem[7] < 0.999999f);\n\
+                 if (need_rescale) {{\n\
+                     uint r0 = lane >> 3;\n\
+                     uint c0 = lane & 7u;\n\
+                     float a0 = alpha_smem[r0];\n\
+                     float a1 = alpha_smem[r0 + 4u];"
+        );
+        for k in 0..16usize {
+            let _ = writeln!(
+                out,
+                "            simdgroup_store(acc_{k}, w_scratch, 8u);\n\
+                 simdgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 w_scratch[r0 * 8u + c0] *= a0;\n\
+                 w_scratch[(r0 + 4u) * 8u + c0] *= a1;\n\
+                 simdgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 simdgroup_load(acc_{k}, w_scratch, 8u);"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "        }}\n\
+                 simdgroup_half8x8 mp_0, mp_1;\n\
+                 simdgroup_load(mp_0, p_smem, 16u);\n\
+                 simdgroup_load(mp_1, p_smem + 8u, 16u);"
+        );
+        for k in 0..16usize {
+            let off = k * 8;
+            let _ = writeln!(
+                out,
+                "        simdgroup_load(mc_tmp, c_smem + c_off + {off}u, 512u);\n\
+                 simdgroup_multiply_accumulate(acc_{k}, mp_0, mc_tmp, acc_{k});\n\
+                 simdgroup_load(mc_tmp, c_smem + 8u * 512u + c_off + {off}u, 512u);\n\
+                 simdgroup_multiply_accumulate(acc_{k}, mp_1, mc_tmp, acc_{k});"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             }}"
+        );
+        // Final writeback from unrolled scalar acc_0..15 through warp-private o_scratch.
+        let epilogue_ctx = EpilogueContext {
+            acc: "val",
+            gate: "val",
+            outer_scale: "1.0f",
+            residual_expr: "0.0f",
+            bias_expr: "0.0f",
+            scatter_weight: "1.0f",
+            out_buf: "out_partial",
+            out_scale_buf: "nullptr",
+            out_idx: "out_idx",
+            default_out_enc: req.quantize_out.unwrap_or(QuantEncoding::F32),
+            indent: "            ",
+        };
+        let epilogue_src = emit_metal_epilogue(&program.epilogue, &epilogue_ctx);
+        for k in 0..16usize {
+            let off = k * 8;
+            let _ = writeln!(
+                out,
+                "    {{\n\
+                 simdgroup_store(acc_{k}, w_scratch, 8u);\n\
+                 simdgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 for (uint e = 0u; e < 2u; ++e) {{\n\
+                     uint idx = lane + e * 32u;\n\
+                     uint r = idx >> 3;\n\
+                     uint c = idx & 7u;\n\
+                     uint q_head = q_head_base + r;\n\
+                     uint d = c_off + {off}u + c;\n\
+                     float l_r = l_smem[r];\n\
+                     float val = (l_r > 0.0f) ? (w_scratch[idx] / l_r) : 0.0f;\n\
+                     uint out_idx = (split_id * kNumQHeads + q_head) * kKvLoraRank + d;"
+            );
+            out.push_str(&epilogue_src);
+            let _ = writeln!(
+                out,
+                "        }}\n\
+                 simdgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 }}"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "    if (tid < 8u) {{\n\
+                 uint q_head = q_head_base + tid;\n\
+                 lse_partial[split_id * kNumQHeads + q_head] = m_smem[tid] + log(max(l_smem[tid], 1.0e-30f));\n\
+             }}\n\
+             }}"
+        );
+        return [(num_q_heads / 8) as u32, 1, split_kv as u32];
+    }
+
+    if use_fast_grouped {
+        // Zero-spill, zero-SMEM, barrier-free, branchless-ALU MLA decode:
+        // - 1 Q head per simdgroup (kQPerWarp = 1), scalar half4 q_h0..3 & float4 o0..3 (NO indexable local arrays!).
+        // - Direct coalesced uint4 loads of c_kv + vectorized loads of k_pe shared in core L1 across warps.
+        let vec4_per_lane = elems_r / 4;
+        let c_load = emit_msl_kv_vec_load(
+            "_cv_raw",
+            &format!("c_kv + size_t(t) * kKvLoraRank + size_t(lane * {elems_r}u)"),
+            kv_enc,
+            elems_r,
+        );
+        let pe_load = emit_msl_kv_vec_load(
+            "_pe_raw",
+            &format!("k_pe + size_t(t) * kQkRopeDim + size_t(lane * {elems_pe}u)"),
+            kv_enc,
+            elems_pe,
+        );
+        let pe_decode = emit_msl_kv_vec_decode("_pe_raw", "_pef", kv_enc, elems_pe);
+        let rope_q_load = emit_msl_kv_vec_load(
             "_qp_raw",
-            &format!("q_pe + q_head * kQkRopeDim + lane * {elems_pe}u"),
+            &format!("q_pe + size_t(q_head) * kQkRopeDim + size_t(lane * {elems_pe}u)"),
             QuantEncoding::Bf16,
             elems_pe,
         );
-        let qp_decode =
-            emit_msl_kv_vec_decode("_qp_raw", "q_pe_reg[h]", QuantEncoding::Bf16, elems_pe);
+        let rope_q_decode =
+            emit_msl_kv_vec_decode("_qp_raw", "q_pe_reg", QuantEncoding::Bf16, elems_pe);
+        let latent_q_load = emit_msl_kv_vec_load(
+            "_qn_raw",
+            &format!("q_nope + size_t(q_head) * kKvLoraRank + size_t(lane * {elems_r}u)"),
+            QuantEncoding::Bf16,
+            elems_r,
+        );
+        let latent_q_decode =
+            emit_msl_kv_vec_decode("_qn_raw", "_qnf", QuantEncoding::Bf16, elems_r);
+
+        // Emit direct scalar float4 decode for c_kv (avoiding float _cf[16] stack array!).
+        let c_to_vec4 = match (kv_enc, vec4_per_lane) {
+            (QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8, 4) => {
+                "float4 cv_0 = decode_e4m3x4_f4(_cv_raw.x);\n\
+                 float4 cv_1 = decode_e4m3x4_f4(_cv_raw.y);\n\
+                 float4 cv_2 = decode_e4m3x4_f4(_cv_raw.z);\n\
+                 float4 cv_3 = decode_e4m3x4_f4(_cv_raw.w);"
+                    .to_owned()
+            }
+            (QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8, 2) => {
+                "float4 cv_0 = decode_e4m3x4_f4(_cv_raw.x);\n\
+                 float4 cv_1 = decode_e4m3x4_f4(_cv_raw.y);"
+                    .to_owned()
+            }
+            (QuantEncoding::Bf16, 4) => {
+                "float4 cv_0 = bf16x4_to_f4(uint2(_cv_raw_0.x, _cv_raw_0.y));\n\
+                 float4 cv_1 = bf16x4_to_f4(uint2(_cv_raw_0.z, _cv_raw_0.w));\n\
+                 float4 cv_2 = bf16x4_to_f4(uint2(_cv_raw_1.x, _cv_raw_1.y));\n\
+                 float4 cv_3 = bf16x4_to_f4(uint2(_cv_raw_1.z, _cv_raw_1.w));"
+                    .to_owned()
+            }
+            (QuantEncoding::Bf16, 2) => {
+                "float4 cv_0 = bf16x4_to_f4(uint2(_cv_raw.x, _cv_raw.y));\n\
+                 float4 cv_1 = bf16x4_to_f4(uint2(_cv_raw.z, _cv_raw.w));"
+                    .to_owned()
+            }
+            _ => {
+                let mut fb = String::new();
+                let c_dec = emit_msl_kv_vec_decode("_cv_raw", "_cf", kv_enc, elems_r);
+                let _ = writeln!(fb, "float _cf[{elems_r}];\n{c_dec}");
+                for v in 0..vec4_per_lane {
+                    let b = v * 4;
+                    let _ = writeln!(
+                        fb,
+                        "float4 cv_{v} = float4(_cf[{b}], _cf[{}], _cf[{}], _cf[{}]);",
+                        b + 1,
+                        b + 2,
+                        b + 3
+                    );
+                }
+                fb
+            }
+        };
 
         let _ = writeln!(
             out,
             "    constexpr uint kQGroup = {q_group}u;\n\
-             constexpr uint kNumWarps = {num_warps}u;\n\
-             constexpr uint kQPerWarp = {q_per_warp}u;\n\
-             constexpr uint kTileT = {tile_t}u;\n\
              constexpr uint kElemsR = {elems_r}u;\n\
              constexpr uint kElemsPe = {elems_pe}u;\n\
-             constexpr uint kChunksPerTok = {chunks_per_tok}u;\n\
-             constexpr uint kHalves = {halves}u;\n\
-             constexpr uint kVec4PerLane = {vec4_per_lane}u;\n\
-             uint q_head_base = tgid.x * kQGroup;\n\
-             if (q_head_base >= kNumQHeads) return;\n\
-             float q_nope_reg[kQPerWarp][kElemsR];\n\
-             float q_pe_reg[kQPerWarp][kElemsPe];\n\
-             float o_acc[kQPerWarp][kElemsR];\n\
-             float m_w[kQPerWarp];\n\
-             float l_w[kQPerWarp];\n\
-             for (uint h = 0u; h < kQPerWarp; ++h) {{\n\
-                 uint q_head = q_head_base + warp_id * kQPerWarp + h;\n\
-                 for (uint hf = 0u; hf < kHalves; ++hf) {{\n\
-                     uint4 _qv = *((device const uint4*)(q_nope + q_head * kKvLoraRank + hf * 256u + lane * 8u));\n\
-                     decode_bf16x4(uint2(_qv.x, _qv.y), q_nope_reg[h] + hf * 8u);\n\
-                     decode_bf16x4(uint2(_qv.z, _qv.w), q_nope_reg[h] + hf * 8u + 4u);\n\
-                 }}\n\
-                 {qp_load}\n\
-                 {qp_decode}\n\
-                 m_w[h] = -1.0e30f;\n\
-                 l_w[h] = 0.0f;\n\
-                 for (uint e = 0u; e < kElemsR; ++e) o_acc[h][e] = 0.0f;\n\
-             }}\n\
-             threadgroup float4 c_smem[kTileT][kVec4PerLane][32];\n\
-             threadgroup float pe_smem[kTileT][kQkRopeDim];\n\
-             threadgroup float sc_smem[kTileT];\n\
+             uint q_head = tgid.x * kQGroup + warp_id;\n\
+             if (q_head >= kNumQHeads) return;\n\
+             {latent_q_load}\n\
+             float _qnf[kElemsR];\n\
+             {latent_q_decode}\n\
+             {rope_q_load}\n\
+             float q_pe_reg[kElemsPe];\n\
+             {rope_q_decode}"
+        );
+        for v in 0..vec4_per_lane {
+            let b = v * 4;
+            let _ = writeln!(
+                out,
+                "    half4 qh_{v} = half4(_qnf[{b}], _qnf[{}], _qnf[{}], _qnf[{}]);\n\
+                 float4 o_{v} = float4(0.0f);",
+                b + 1,
+                b + 2,
+                b + 3
+            );
+        }
+        let _ = writeln!(
+            out,
+            "    float m_w = -1.0e30f;\n\
+             float l_w = 0.0f;\n\
              uint tok_begin = (p.seq_len * split_id) / num_splits;\n\
              uint tok_end = (p.seq_len * (split_id + 1u)) / num_splits;\n\
-             for (uint t_base = tok_begin; t_base < tok_end; t_base += kTileT) {{\n\
-                 uint tile_len = (t_base + kTileT <= tok_end) ? kTileT : (tok_end - t_base);\n\
-                 for (uint idx = tid; idx < tile_len * kChunksPerTok; idx += {threads}u) {{\n\
-                     uint k = idx / kChunksPerTok;\n\
-                     uint sub = idx - k * kChunksPerTok;\n\
-                     uint t = t_base + k;\n\
-                     uint hf = sub >> 5;\n\
-                     uint ldst = sub & 31u;\n\
-                     {c_load8}\n\
-                     float _cf8[8];\n\
-                     {c_decode8}\n\
-                     c_smem[k][hf * 2u][ldst] = float4(_cf8[0], _cf8[1], _cf8[2], _cf8[3]);\n\
-                     c_smem[k][hf * 2u + 1u][ldst] = float4(_cf8[4], _cf8[5], _cf8[6], _cf8[7]);\n\
-                 }}\n\
-                 for (uint idx = tid; idx < tile_len * kQkRopeDim; idx += {threads}u) {{\n\
-                     uint k = idx / kQkRopeDim;\n\
-                     uint d = idx - k * kQkRopeDim;\n\
-                     pe_smem[k][d] = {kv_load}(k_pe[size_t(t_base + k) * kQkRopeDim + size_t(d)]);\n\
-                 }}\n\
-                 if (tid < tile_len) sc_smem[tid] = kv_scales[t_base + tid];\n\
-                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
-                 for (uint k = 0u; k < kTileT; ++k) {{\n\
-                     if (k >= tile_len) break;\n\
-                     float sc = sc_smem[k];\n\
-                     float qk_scale = sc * p.inv_sqrt_d;\n\
-                     float4 cv[kVec4PerLane];\n\
-                     for (uint v = 0u; v < kVec4PerLane; ++v) cv[v] = c_smem[k][v][lane];\n\
-                     float pe_f[kElemsPe];\n\
-                     for (uint e = 0u; e < kElemsPe; ++e) pe_f[e] = pe_smem[k][lane * kElemsPe + e];\n\
-                     for (uint h = 0u; h < kQPerWarp; ++h) {{\n\
-                         float qk = 0.0f;\n\
-                         for (uint v = 0u; v < kVec4PerLane; ++v) {{\n\
-                             qk = fma(q_nope_reg[h][v * 4u + 0u], cv[v].x, qk);\n\
-                             qk = fma(q_nope_reg[h][v * 4u + 1u], cv[v].y, qk);\n\
-                             qk = fma(q_nope_reg[h][v * 4u + 2u], cv[v].z, qk);\n\
-                             qk = fma(q_nope_reg[h][v * 4u + 3u], cv[v].w, qk);\n\
-                         }}\n\
-                         for (uint e = 0u; e < kElemsPe; ++e) {{\n\
-                             qk = fma(q_pe_reg[h][e], pe_f[e], qk);\n\
-                         }}\n\
-                         qk = simd_sum(qk) * qk_scale;\n\
-                         float m_old = m_w[h];\n\
-                         float m_new = max(m_old, qk);\n\
-                         float alpha = exp(m_old - m_new);\n\
-                         float pv = exp(qk - m_new);\n\
-                         m_w[h] = m_new;\n\
-                         l_w[h] = l_w[h] * alpha + pv;\n\
-                         float pv_sc = pv * sc;\n\
-                         for (uint v = 0u; v < kVec4PerLane; ++v) {{\n\
-                             o_acc[h][v * 4u + 0u] = fma(pv_sc, cv[v].x, o_acc[h][v * 4u + 0u] * alpha);\n\
-                             o_acc[h][v * 4u + 1u] = fma(pv_sc, cv[v].y, o_acc[h][v * 4u + 1u] * alpha);\n\
-                             o_acc[h][v * 4u + 2u] = fma(pv_sc, cv[v].z, o_acc[h][v * 4u + 2u] * alpha);\n\
-                             o_acc[h][v * 4u + 3u] = fma(pv_sc, cv[v].w, o_acc[h][v * 4u + 3u] * alpha);\n\
-                         }}\n\
-                     }}\n\
-                 }}\n\
-                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
-             }}\n\
-             for (uint h = 0u; h < kQPerWarp; ++h) {{\n\
-                 uint q_head = q_head_base + warp_id * kQPerWarp + h;\n\
-                 float inv_l = (l_w[h] > 0.0f) ? (1.0f / l_w[h]) : 0.0f;\n\
-                 for (uint hf = 0u; hf < kHalves; ++hf) {{\n\
-                     for (uint e = 0u; e < 8u; ++e) {{\n\
-                         uint r = hf * 256u + lane * 8u + e;\n\
-                         uint out_idx = (split_id * kNumQHeads + q_head) * kKvLoraRank + r;\n\
-                         float val = o_acc[h][hf * 8u + e] * inv_l;"
+             for (uint t = tok_begin; t < tok_end; ++t) {{\n\
+                 float sc = kv_scales[t];\n\
+                 float qk_scale = sc * p.inv_sqrt_d;\n\
+                 {c_load}\n\
+                 {pe_load}\n\
+                 {c_to_vec4}\n\
+                 float _pef[kElemsPe];\n\
+                 {pe_decode}\n\
+                 float qk = 0.0f;"
+        );
+        for v in 0..vec4_per_lane {
+            let _ = writeln!(out, "        qk += dot(float4(qh_{v}), cv_{v});");
+        }
+        for e in 0..elems_pe {
+            let _ = writeln!(out, "        qk = fma(q_pe_reg[{e}], _pef[{e}], qk);");
+        }
+        let _ = writeln!(
+            out,
+            "        qk = simd_sum(qk) * qk_scale;\n\
+                 float m_old = m_w;\n\
+                 float m_new = max(m_old, qk);\n\
+                 float alpha = exp(m_old - m_new);\n\
+                 float pv = exp(qk - m_new);\n\
+                 m_w = m_new;\n\
+                 l_w = l_w * alpha + pv;\n\
+                 float4 pv_v = float4(pv * sc);\n\
+                 float4 al_v = float4(alpha);"
+        );
+        for v in 0..vec4_per_lane {
+            let _ = writeln!(out, "        o_{v} = fma(pv_v, cv_{v}, o_{v} * al_v);");
+        }
+        let _ = writeln!(
+            out,
+            "    }}\n\
+             float inv_l = (l_w > 0.0f) ? (1.0f / l_w) : 0.0f;"
         );
         let epilogue_ctx = EpilogueContext {
             acc: "val",
@@ -2136,16 +4040,28 @@ fn emit_mla_decode(
             out_scale_buf: "nullptr",
             out_idx: "out_idx",
             default_out_enc: req.quantize_out.unwrap_or(QuantEncoding::F32),
-            indent: "                ",
+            indent: "        ",
         };
-        out.push_str(&emit_metal_epilogue(&program.epilogue, &epilogue_ctx));
+        let epilogue_src = emit_metal_epilogue(&program.epilogue, &epilogue_ctx);
+        for v in 0..vec4_per_lane {
+            let b = v * 4;
+            let _ = writeln!(
+                out,
+                "    {{\n\
+                     float4 ov = o_{v} * inv_l;\n\
+                     float comps[4] = {{ ov.x, ov.y, ov.z, ov.w }};\n\
+                     for (uint e = 0u; e < 4u; ++e) {{\n\
+                         uint r = lane * kElemsR + {b}u + e;\n\
+                         uint out_idx = (split_id * kNumQHeads + q_head) * kKvLoraRank + r;\n\
+                         float val = comps[e];"
+            );
+            out.push_str(&epilogue_src);
+            let _ = writeln!(out, "        }}\n    }}");
+        }
         let _ = writeln!(
             out,
-            "            }}\n\
-             }}\n\
-             if (lane == 0u) {{\n\
-                 lse_partial[split_id * kNumQHeads + q_head] = m_w[h] + log(max(l_w[h], 1.0e-30f));\n\
-             }}\n\
+            "    if (lane == 0u) {{\n\
+                 lse_partial[split_id * kNumQHeads + q_head] = m_w + log(max(l_w, 1.0e-30f));\n\
              }}\n\
              }}"
         );
@@ -2262,16 +4178,22 @@ fn emit_recurrent_gdn(
         bufs.push("device const bfloat* norm_weight [[buffer(8)]]".to_owned());
     }
 
+    let use_vec_sg = head_dim.is_multiple_of(32) && threads >= 32;
+    let elems_per_lane = head_dim / 32;
+    let num_sgs = (threads / 32).max(1);
     let _ = writeln!(
         out,
         "kernel void {sym}(\n\
              {},\n\
              uint h [[threadgroup_position_in_grid]],\n\
-             uint tid [[thread_index_in_threadgroup]]\n\
+             uint tid [[thread_index_in_threadgroup]],\n\
+             uint sg [[simdgroup_index_in_threadgroup]],\n\
+             uint lane [[thread_index_in_simdgroup]]\n\
          ) {{\n\
              constexpr uint kHeadDim = {head_dim}u;\n\
              constexpr uint kNumHeads = {num_heads}u;\n\
              constexpr uint kHeadRatio = {head_ratio}u;\n\
+             (void)sg; (void)lane;\n\
              if (h >= kNumHeads) return;\n\
              uint k_head = h / kHeadRatio;\n\
              threadgroup float k_smem[kHeadDim];\n\
@@ -2304,6 +4226,114 @@ fn emit_recurrent_gdn(
              }}\n\
              threadgroup_barrier(mem_flags::mem_threadgroup);"
         );
+    }
+
+    if use_vec_sg && elems_per_lane == 4 {
+        // Coalesced 1-simdgroup-per-row vectorized GDN state update:
+        // Each lane owns 4 contiguous columns -> single coalesced load & single store per row!
+        let (state_load, state_store) = match state_enc {
+            QuantEncoding::F32 => (
+                "float4 sv = *((device const float4*)(state + s_base + col4));",
+                "*((device float4*)(state + s_base + col4)) = sv_new;",
+            ),
+            QuantEncoding::F16 => (
+                "float4 sv = float4(*((device const half4*)(state + s_base + col4)));",
+                "*((device half4*)(state + s_base + col4)) = half4(sv_new);",
+            ),
+            QuantEncoding::Bf16 => (
+                "float4 sv = bf16x4_to_f4(*((device const uint2*)(state + s_base + col4)));",
+                "state[s_base + col4 + 0u] = bfloat(sv_new.x);\n\
+                 state[s_base + col4 + 1u] = bfloat(sv_new.y);\n\
+                 state[s_base + col4 + 2u] = bfloat(sv_new.z);\n\
+                 state[s_base + col4 + 3u] = bfloat(sv_new.w);",
+            ),
+            QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => (
+                "float4 sv = decode_e4m3x4_f4(*((device const uint*)(state + s_base + col4)));",
+                "uint pk = uint(f32_to_fp8_e4m3_bits(sv_new.x))\n\
+                        | (uint(f32_to_fp8_e4m3_bits(sv_new.y)) << 8u)\n\
+                        | (uint(f32_to_fp8_e4m3_bits(sv_new.z)) << 16u)\n\
+                        | (uint(f32_to_fp8_e4m3_bits(sv_new.w)) << 24u);\n\
+                 *((device uint*)(state + s_base + col4)) = pk;",
+            ),
+            _ => (
+                "float4 sv = float4(float(state[s_base + col4 + 0u]), float(state[s_base + col4 + 1u]), float(state[s_base + col4 + 2u]), float(state[s_base + col4 + 3u]));",
+                "state[s_base + col4 + 0u] = sv_new.x;\n\
+                 state[s_base + col4 + 1u] = sv_new.y;\n\
+                 state[s_base + col4 + 2u] = sv_new.z;\n\
+                 state[s_base + col4 + 3u] = sv_new.w;",
+            ),
+        };
+        let _ = writeln!(
+            out,
+            "    float alpha = alpha_gate[h];\n\
+             float beta = beta_gate[h];\n\
+             uint col4 = lane << 2;\n\
+             float4 kv = *((threadgroup const float4*)(k_smem + col4));\n\
+             float4 qv = *((threadgroup const float4*)(q_smem + col4));\n\
+             for (uint row = sg; row < kHeadDim; row += {num_sgs}u) {{\n\
+                 size_t s_base = (size_t(h) * kHeadDim + size_t(row)) * kHeadDim;\n\
+                 {state_load}\n\
+                 float4 sa = sv * alpha;\n\
+                 float pred = simd_sum(dot(sa, kv));\n\
+                 float delta = beta * (float(v[h * kHeadDim + row]) - pred);\n\
+                 float4 sv_new = fma(float4(delta), kv, sa);\n\
+                 {state_store}\n\
+                 float val = simd_sum(dot(sv_new, qv));"
+        );
+        if gated_rmsnorm {
+            let _ = writeln!(
+                out,
+                "        if (lane == 0u) o_smem[row] = val;\n\
+                 }}\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 float o_sq = 0.0f;\n\
+                 for (uint d = tid; d < kHeadDim; d += {threads}u) {{\n\
+                     o_sq = fma(o_smem[d], o_smem[d], o_sq);\n\
+                 }}\n\
+                 float inv_rms = rsqrt(tg_reduce_sum(o_sq, tid, {threads}u, red_smem) / float(kHeadDim) + 1.0e-6f);\n\
+                 for (uint row = tid; row < kHeadDim; row += {threads}u) {{\n\
+                     float z_val = float(z_gate[h * kHeadDim + row]);\n\
+                     float val = o_smem[row] * inv_rms * float(norm_weight[row]) * silu_f32(z_val);\n\
+                     uint out_idx = h * kHeadDim + row;"
+            );
+            let epilogue_ctx = EpilogueContext {
+                acc: "val",
+                gate: "val",
+                outer_scale: "1.0f",
+                residual_expr: "0.0f",
+                bias_expr: "0.0f",
+                scatter_weight: "1.0f",
+                out_buf: "out",
+                out_scale_buf: "nullptr",
+                out_idx: "out_idx",
+                default_out_enc: req.quantize_out.unwrap_or(QuantEncoding::F32),
+                indent: "        ",
+            };
+            out.push_str(&emit_metal_epilogue(&program.epilogue, &epilogue_ctx));
+            let _ = writeln!(out, "    }}\n}}");
+        } else {
+            let _ = writeln!(
+                out,
+                "        if (lane == 0u) {{\n\
+                     uint out_idx = h * kHeadDim + row;"
+            );
+            let epilogue_ctx = EpilogueContext {
+                acc: "val",
+                gate: "val",
+                outer_scale: "1.0f",
+                residual_expr: "0.0f",
+                bias_expr: "0.0f",
+                scatter_weight: "1.0f",
+                out_buf: "out",
+                out_scale_buf: "nullptr",
+                out_idx: "out_idx",
+                default_out_enc: req.quantize_out.unwrap_or(QuantEncoding::F32),
+                indent: "            ",
+            };
+            out.push_str(&emit_metal_epilogue(&program.epilogue, &epilogue_ctx));
+            let _ = writeln!(out, "        }}\n    }}\n}}");
+        }
+        return [num_heads as u32, 1, 1];
     }
 
     let _ = writeln!(

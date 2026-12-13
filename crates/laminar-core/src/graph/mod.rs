@@ -13,6 +13,7 @@
 //! 4. **Execute** the planned graph on any [`GraphBackend`] (starting with
 //!    [`ReferenceCpuBackend`] for pure-Rust `f32` parity testing).
 
+pub mod compile;
 pub mod coopt;
 pub mod exec;
 pub mod ir;
@@ -22,9 +23,15 @@ pub mod planner;
 pub mod solver;
 pub mod stdlib;
 
+pub use compile::{
+    CompanionScaleLayout, CompileModelOptions, CompiledModelPlan, CompiledStep, TensorBinding,
+    WeightLayoutEntry, WeightLayoutPlan, WeightTransform, block_quant_for_target,
+    compile_model_config, compile_model_graph, compile_model_preset,
+};
 pub use coopt::{
-    CoOptKind, CoOptOpportunity, CoOptReport, ConcurrentGroup, DEFAULT_COOPT_CONTEXT_LEN,
-    WaveSplitRecommendation, build_graph_for_coopt, coopt_graph, coopt_model_config,
+    CoOptKind, CoOptOpportunity, CoOptReport, CoOptRewriteResult, CoOptRewriteSummary,
+    ConcurrentGroup, DEFAULT_COOPT_CONTEXT_LEN, ScheduledConcurrentGroup, WaveSplitRecommendation,
+    apply_coopt_rewrites, build_graph_for_coopt, coopt_graph, coopt_model_config,
     coopt_model_preset,
 };
 pub use exec::{GraphBackend, GraphInputs, GraphOutputs, ReferenceCpuBackend, TensorData};

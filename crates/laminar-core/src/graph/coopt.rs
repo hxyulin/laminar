@@ -30,7 +30,7 @@ use crate::{
 };
 
 use super::{
-    ir::{BufferKind, DType, Dim, ModelGraph, NodeId, OpKind, Shape, TensorId},
+    ir::{BufferKind, DType, Dim, ModelGraph, Node, NodeId, OpKind, Shape, StreamId, TensorId},
     models::{GraphBuildOptions, build_model_graph},
     solver::{MODEL_PRESET_NAMES, model_config_preset},
 };
@@ -327,6 +327,50 @@ pub fn build_graph_for_coopt(
     build_model_graph(cfg, &opts)
 }
 
+fn estimate_fp8_weight_gib(cfg: &ModelConfig) -> f64 {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let params: f64 = match cfg {
+        ModelConfig::Qwen4Moe(q) => {
+            let h = q.hidden_size as f64;
+            let l = q.num_hidden_layers as f64;
+            let v = q.vocab_size as f64;
+            let ffn = if q.num_experts > 0 {
+                (q.num_experts as f64) * 3.0 * h * (q.moe_intermediate_size as f64)
+                    + 3.0 * h * (q.shared_expert_intermediate_size as f64)
+            } else {
+                3.0 * h
+                    * (q.shared_expert_intermediate_size
+                        .max(q.moe_intermediate_size) as f64)
+            };
+            let attn = 4.0 * h * h;
+            l * (attn + ffn) + 2.0 * v * h
+        }
+        ModelConfig::Transformer(_, t) => {
+            let h = t.hidden_size as f64;
+            let l = t.num_hidden_layers as f64;
+            let v = t.vocab_size as f64;
+            let n_exp = t.num_experts.unwrap_or(0);
+            let ffn = if n_exp > 0 {
+                let moe_inter = t.moe_intermediate_size.or(t.intermediate_size).unwrap_or(0) as f64;
+                (n_exp as f64) * 3.0 * h * moe_inter
+            } else {
+                3.0 * h * (t.intermediate_size.unwrap_or(0) as f64)
+            };
+            let attn = 4.0 * h * h;
+            l * (attn + ffn) + 2.0 * v * h
+        }
+        ModelConfig::Inkling2(t) => {
+            let h = t.hidden_size as f64;
+            let l = t.num_hidden_layers as f64;
+            let v = t.vocab_size as f64;
+            l * (4.0 * h * h + 3.0 * h * (t.intermediate_size as f64)) + 2.0 * v * h
+        }
+        ModelConfig::Other(_) => 0.0,
+    };
+    // ~1.03 bytes/param in FP8 (1 byte weight + negligible norms/scales)
+    (params * 1.03) / GIB
+}
+
 fn default_coopt_build_options(cfg: &ModelConfig, target: &TargetSpec) -> GraphBuildOptions {
     let mut opts = GraphBuildOptions::for_model(cfg);
     match target.arch {
@@ -345,9 +389,17 @@ fn default_coopt_build_options(cfg: &ModelConfig, target: &TargetSpec) -> GraphB
             }
         }
         TargetArch::CudaSm89 | TargetArch::VulkanCoopMat => {
-            opts.weight_dtype = DType::Fp8E4m3;
+            // Drop from FP8 to 4-bit (Q4G64 on Vulkan, Q4G32 on sm_89) whenever FP8 weights
+            // exceed 85% of the device's usable VRAM/unified heap (e.g. Qwen 27B on 24 GiB targets).
+            let fits_fp8 = estimate_fp8_weight_gib(cfg) <= target.usable_vram_gib * 0.85;
+            let w_dt = if fits_fp8 {
+                DType::Fp8E4m3
+            } else {
+                DType::Int4
+            };
+            opts.weight_dtype = w_dt;
             opts.expert_dtype = DType::Int4;
-            opts.lm_head_dtype = DType::Fp8E4m3;
+            opts.lm_head_dtype = w_dt;
             opts.quantize_activations = false;
         }
         TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => {
@@ -411,7 +463,7 @@ fn build_hybrid_dense_qwen_graph(
             format!("layers.{layer}.input_layernorm.weight"),
             opts.act_dtype,
             Shape::vector(hidden),
-            None,
+            Some(format!("model.layers.{layer}.input_layernorm.weight")),
         );
         let norm1 = g.add_activation(
             format!("layers.{layer}.input_layernorm.out"),
@@ -440,7 +492,9 @@ fn build_hybrid_dense_qwen_graph(
                     format!("layers.{layer}.linear_attn.in_proj_qkvz.weight"),
                     opts.weight_dtype,
                     Shape::matrix(qkvz_dim, hidden),
-                    None,
+                    Some(format!(
+                        "model.layers.{layer}.linear_attn.in_proj_qkvz.weight"
+                    )),
                 );
                 let qkvz = g.add_activation(
                     format!("layers.{layer}.linear_attn.qkvz"),
@@ -464,7 +518,9 @@ fn build_hybrid_dense_qwen_graph(
                     format!("layers.{layer}.linear_attn.in_proj_ab.weight"),
                     opts.weight_dtype,
                     Shape::matrix(ab_dim, hidden),
-                    None,
+                    Some(format!(
+                        "model.layers.{layer}.linear_attn.in_proj_ab.weight"
+                    )),
                 );
                 let ab = g.add_activation(
                     format!("layers.{layer}.linear_attn.ab"),
@@ -488,7 +544,7 @@ fn build_hybrid_dense_qwen_graph(
                     format!("layers.{layer}.linear_attn.conv1d.weight"),
                     opts.act_dtype,
                     Shape::matrix(conv_dim, cfg.linear_conv_kernel_dim.max(1)),
-                    None,
+                    Some(format!("model.layers.{layer}.linear_attn.conv1d.weight")),
                 );
                 let conv_state = g.add_state(
                     format!("layers.{layer}.linear_attn.conv_state"),
@@ -548,7 +604,7 @@ fn build_hybrid_dense_qwen_graph(
                     format!("layers.{layer}.linear_attn.out_proj.weight"),
                     opts.weight_dtype,
                     Shape::matrix(hidden, val_dim),
-                    None,
+                    Some(format!("model.layers.{layer}.linear_attn.out_proj.weight")),
                 );
                 let out = g.add_activation(
                     format!("layers.{layer}.linear_attn.out"),
@@ -578,7 +634,7 @@ fn build_hybrid_dense_qwen_graph(
                     format!("layers.{layer}.self_attn.q_proj.weight"),
                     opts.weight_dtype,
                     Shape::matrix(q_dim * q_mult, hidden),
-                    None,
+                    Some(format!("model.layers.{layer}.self_attn.q_proj.weight")),
                 );
                 let q = g.add_activation(
                     format!("layers.{layer}.self_attn.q"),
@@ -602,7 +658,7 @@ fn build_hybrid_dense_qwen_graph(
                     format!("layers.{layer}.self_attn.k_proj.weight"),
                     opts.weight_dtype,
                     Shape::matrix(kv_dim, hidden),
-                    None,
+                    Some(format!("model.layers.{layer}.self_attn.k_proj.weight")),
                 );
                 let k = g.add_activation(
                     format!("layers.{layer}.self_attn.k"),
@@ -626,7 +682,7 @@ fn build_hybrid_dense_qwen_graph(
                     format!("layers.{layer}.self_attn.v_proj.weight"),
                     opts.weight_dtype,
                     Shape::matrix(kv_dim, hidden),
-                    None,
+                    Some(format!("model.layers.{layer}.self_attn.v_proj.weight")),
                 );
                 let v = g.add_activation(
                     format!("layers.{layer}.self_attn.v"),
@@ -704,7 +760,7 @@ fn build_hybrid_dense_qwen_graph(
                     format!("layers.{layer}.self_attn.o_proj.weight"),
                     opts.weight_dtype,
                     Shape::matrix(hidden, q_dim),
-                    None,
+                    Some(format!("model.layers.{layer}.self_attn.o_proj.weight")),
                 );
                 let out = g.add_activation(
                     format!("layers.{layer}.self_attn.o_out"),
@@ -745,7 +801,9 @@ fn build_hybrid_dense_qwen_graph(
             format!("layers.{layer}.post_attention_layernorm.weight"),
             opts.act_dtype,
             Shape::vector(hidden),
-            None,
+            Some(format!(
+                "model.layers.{layer}.post_attention_layernorm.weight"
+            )),
         );
         let norm2 = g.add_activation(
             format!("layers.{layer}.post_attention_layernorm.out"),
@@ -767,7 +825,7 @@ fn build_hybrid_dense_qwen_graph(
             format!("layers.{layer}.mlp.gate_proj.weight"),
             opts.weight_dtype,
             Shape::matrix(inter, hidden),
-            None,
+            Some(format!("model.layers.{layer}.mlp.gate_proj.weight")),
         );
         let gate = g.add_activation(
             format!("layers.{layer}.mlp.gate"),
@@ -791,7 +849,7 @@ fn build_hybrid_dense_qwen_graph(
             format!("layers.{layer}.mlp.up_proj.weight"),
             opts.weight_dtype,
             Shape::matrix(inter, hidden),
-            None,
+            Some(format!("model.layers.{layer}.mlp.up_proj.weight")),
         );
         let up = g.add_activation(
             format!("layers.{layer}.mlp.up"),
@@ -828,7 +886,7 @@ fn build_hybrid_dense_qwen_graph(
             format!("layers.{layer}.mlp.down_proj.weight"),
             opts.weight_dtype,
             Shape::matrix(hidden, inter),
-            None,
+            Some(format!("model.layers.{layer}.mlp.down_proj.weight")),
         );
         let ffn_out = g.add_activation(
             format!("layers.{layer}.mlp.down"),
@@ -863,7 +921,12 @@ fn build_hybrid_dense_qwen_graph(
         residual = post_ffn;
     }
 
-    let final_ln_w = g.add_weight("norm.weight", opts.act_dtype, Shape::vector(hidden), None);
+    let final_ln_w = g.add_weight(
+        "norm.weight",
+        opts.act_dtype,
+        Shape::vector(hidden),
+        Some("model.norm.weight".to_owned()),
+    );
     let final_norm = g.add_activation("final_norm.out", opts.act_dtype, Shape::tokens(hidden));
     g.add_node(
         OpKind::RmsNorm {
@@ -880,7 +943,7 @@ fn build_hybrid_dense_qwen_graph(
         "lm_head.weight",
         opts.lm_head_dtype,
         Shape::matrix(cfg.vocab_size, hidden),
-        None,
+        Some("lm_head.weight".to_owned()),
     );
     let logits = g.add_activation("logits", DType::F32, Shape::tokens(cfg.vocab_size));
     g.add_node(
@@ -1300,6 +1363,28 @@ fn estimate_node_cost(
                 load_policy = LoadPolicy::EvictFirstL2;
             }
         }
+        OpKind::FusedHorizontalLinear {
+            in_features,
+            out_splits,
+            weight_dtype,
+        } => {
+            let total_out: usize = out_splits.iter().sum();
+            weight_bytes = weight_dtype.bytes_for(in_features.saturating_mul(total_out)) as u64;
+            flops = 2u64
+                .saturating_mul(m_tok as u64)
+                .saturating_mul(*in_features as u64)
+                .saturating_mul(total_out as u64);
+            if is_prefill {
+                grid_ctas =
+                    u32::try_from(m_tok.div_ceil(64) * total_out.div_ceil(64)).unwrap_or(u32::MAX);
+                smem_bytes = 24 * 1024;
+                mma = default_mma_for(target);
+            } else {
+                grid_ctas =
+                    u32::try_from(total_out.div_ceil(16).saturating_mul(m_tok)).unwrap_or(u32::MAX);
+                load_policy = LoadPolicy::EvictFirstL2;
+            }
+        }
         OpKind::FusedGateUpSilu {
             in_features,
             intermediate_size,
@@ -1352,6 +1437,19 @@ fn estimate_node_cost(
             // Default 16 rows/TG -> 256/16 = 16 TGs!
             grid_ctas =
                 u32::try_from(num_experts.div_ceil(16).saturating_mul(m_tok)).unwrap_or(u32::MAX);
+        }
+        OpKind::FusedRouterTopK { num_experts, .. } => {
+            let hidden = node
+                .inputs
+                .first()
+                .map_or(2048, |&id| graph.tensor(id).shape.numel(1, 1));
+            weight_bytes = (num_experts.saturating_mul(hidden) * 2) as u64;
+            flops = 2u64
+                .saturating_mul(m_tok as u64)
+                .saturating_mul(*num_experts as u64)
+                .saturating_mul(hidden as u64);
+            grid_ctas =
+                u32::try_from(num_experts.div_ceil(4).saturating_mul(m_tok)).unwrap_or(u32::MAX);
         }
         OpKind::MoeExpertFfn {
             num_experts,
@@ -1423,6 +1521,12 @@ fn estimate_node_cost(
             est_regs = 56;
         }
         OpKind::GdnRecurrent {
+            num_value_heads,
+            head_dim,
+            state_dtype,
+            ..
+        }
+        | OpKind::FusedConv1dGdn {
             num_value_heads,
             head_dim,
             state_dtype,
@@ -2237,7 +2341,9 @@ fn classify_concurrent_pair(graph: &ModelGraph, a: &[usize], b: &[usize]) -> Str
         xs.iter().any(|&i| {
             matches!(
                 graph.nodes[i].op,
-                OpKind::MoeExpertFfn { .. } | OpKind::MoeRoute { .. }
+                OpKind::MoeExpertFfn { .. }
+                    | OpKind::MoeRoute { .. }
+                    | OpKind::FusedRouterTopK { .. }
             )
         })
     };
@@ -2568,6 +2674,842 @@ fn round3(v: f64) -> f64 {
 
 fn round4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0
+}
+
+// ============================================================================
+// Executable Graph Co-Optimization Rewrites
+// ============================================================================
+
+/// Concrete concurrent stream group scheduled onto the rewritten [`ModelGraph`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledConcurrentGroup {
+    /// Human-readable group name (e.g. `"routed_moe || shared_expert"`).
+    pub name: String,
+    /// Optional physical layer index containing this fork-join pair.
+    pub layer: Option<usize>,
+    /// Target hardware concurrency mechanism (`MTLDispatchTypeConcurrent`, `CUDA PDL + dual-stream`, etc.).
+    pub mechanism: String,
+    /// Stream executing branch A (typically [`StreamId::MAIN`]).
+    pub stream_a: StreamId,
+    /// Concurrent stream executing branch B (typically [`StreamId::CONCURRENT`]).
+    pub stream_b: StreamId,
+    /// Compacted [`NodeId`]s belonging to branch A.
+    pub branch_a_nodes: Vec<NodeId>,
+    /// Compacted [`NodeId`]s belonging to branch B.
+    pub branch_b_nodes: Vec<NodeId>,
+    /// Join node that synchronizes `stream_b` back into `stream_a`.
+    pub join_node: NodeId,
+}
+
+/// Summary of graph-level co-optimization rewrites actually applied to a [`ModelGraph`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoOptRewriteSummary {
+    /// Node count prior to rewriting.
+    pub original_nodes: usize,
+    /// Node count after applying vertical fusions, horizontal packing, and compaction.
+    pub rewritten_nodes: usize,
+    /// Total vertical operator fusions applied (`Gate+Up+SiLU`, `Add+RmsNorm`, `RmsNorm+Quant`,
+    /// `Conv1d+Gdn`, `Router+TopK`, `Linear+ResidualAdd`).
+    pub vertical_fusions: usize,
+    /// Total horizontal projection packings applied (`Q+K+V`, `in_proj_qkvz+in_proj_ab`, etc.).
+    pub horizontal_packings: usize,
+    /// Concrete concurrent fork-join groups assigned to [`StreamId::CONCURRENT`].
+    pub concurrent_groups: Vec<ScheduledConcurrentGroup>,
+    /// Human-readable audit log of applied rewrites.
+    pub rewrites: Vec<String>,
+}
+
+/// Output of [`apply_coopt_rewrites`]: a validated rewritten [`ModelGraph`] plus its audit summary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoOptRewriteResult {
+    /// Compacted, validated SSA graph with co-opt fusions and concurrent `StreamId`s applied.
+    pub graph: ModelGraph,
+    /// Summary of all applied rewrites and scheduled concurrent groups.
+    pub summary: CoOptRewriteSummary,
+}
+
+/// Applies executable graph co-optimization rewrites to `graph` for `target`:
+///
+/// 1. Vertical fusions: `Gate+Up+SiLU` -> `FusedGateUpSilu`, `Add+RmsNorm` -> single/dual-output
+///    `FusedAddRmsNorm`, `RmsNorm+CastQuant` -> `FusedRmsNormQuant` (on `sm_120a`),
+///    `Conv1d+GdnRecurrent` -> `FusedConv1dGdn`, `MoeRoute` -> `FusedRouterTopK`,
+///    `Linear+Add` -> `FusedLinearAdd`.
+/// 2. Horizontal projection packing: sibling `Linear` ops sharing an input activation ->
+///    `FusedHorizontalLinear` (`Q+K+V`, `in_proj_qkvz+in_proj_ab`, unpacked `gate+up`).
+/// 3. Concurrent stream scheduling: independent fork-join DAG branches (e.g.
+///    `routed_moe || shared_expert`) assigned to [`StreamId::CONCURRENT`].
+pub fn apply_coopt_rewrites(
+    graph: &ModelGraph,
+    target: &TargetSpec,
+) -> anyhow::Result<CoOptRewriteResult> {
+    graph.validate()?;
+    let original_nodes = graph.nodes.len();
+    let mut current = graph.clone();
+    let mut rewrites = Vec::new();
+    let mut vertical_fusions = 0usize;
+
+    // 1. Vertical Gate+Up+SiLU (3 -> 1) before horizontal packing so SwiGLU pairs fuse completely.
+    let (next, c_swiglu) = rewrite_gate_up_silu(&current, &mut rewrites);
+    current = next;
+    vertical_fusions += c_swiglu;
+
+    // 2. Horizontal projection packing (Q+K+V, in_proj_qkvz+in_proj_ab, unpacked gate+up).
+    let (next, horizontal_packings) = rewrite_horizontal_packings(&current, &mut rewrites);
+    current = next;
+
+    // 3. Vertical Add+RmsNorm (both single-use and safe dual-output residual-carrying).
+    let (next, c_add_rms) = rewrite_add_rmsnorm(&current, &mut rewrites);
+    current = next;
+    vertical_fusions += c_add_rms;
+
+    // 4. Vertical RmsNorm+CastQuant (Blackwell sm_120a native FP8/MXFP8 activation quantization).
+    if target.arch == TargetArch::CudaSm120a {
+        let (next, c_rms_q) = rewrite_rmsnorm_quant(&current, &mut rewrites);
+        current = next;
+        vertical_fusions += c_rms_q;
+    }
+
+    // 5. Vertical Conv1d+GdnRecurrent -> FusedConv1dGdn.
+    let (next, c_conv_gdn) = rewrite_conv1d_gdn(&current, &mut rewrites);
+    current = next;
+    vertical_fusions += c_conv_gdn;
+
+    // 6. Vertical MoeRoute -> FusedRouterTopK.
+    let c_router = rewrite_router_topk(&mut current, &mut rewrites);
+    vertical_fusions += c_router;
+
+    // 7. Vertical Linear+ResidualAdd -> FusedLinearAdd (for remaining unfused residual adds).
+    let (next, c_lin_add) = rewrite_linear_add(&current, &mut rewrites);
+    current = next;
+    vertical_fusions += c_lin_add;
+
+    // 8. Compact dead intermediate tensors and densely reindex NodeId/TensorId.
+    let mut compacted = compact_rewritten_graph(&current);
+
+    // 9. Assign concurrent StreamId::CONCURRENT to independent fork-join subgraphs.
+    let concurrent_groups = assign_concurrent_streams(&mut compacted, target, &mut rewrites);
+
+    compacted.validate()?;
+    let rewritten_nodes = compacted.nodes.len();
+
+    Ok(CoOptRewriteResult {
+        graph: compacted,
+        summary: CoOptRewriteSummary {
+            original_nodes,
+            rewritten_nodes,
+            vertical_fusions,
+            horizontal_packings,
+            concurrent_groups,
+            rewrites,
+        },
+    })
+}
+
+fn rewrite_gate_up_silu(graph: &ModelGraph, rewrites: &mut Vec<String>) -> (ModelGraph, usize) {
+    let (consumers, producers, outputs) = build_use_def(graph);
+    let mut deleted = vec![false; graph.nodes.len()];
+    let mut replacements: Vec<Option<Node>> = vec![None; graph.nodes.len()];
+    let mut count = 0usize;
+
+    let is_single_act = |tid: TensorId| {
+        graph.tensor(tid).kind == BufferKind::Activation
+            && consumers[tid.index()] == 1
+            && !outputs.contains(&tid)
+    };
+
+    for (idx, node) in graph.nodes.iter().enumerate() {
+        if node.op != OpKind::SiluMul || node.inputs.len() != 2 || node.outputs.len() != 1 {
+            continue;
+        }
+        let (gate_tid, up_tid) = (node.inputs[0], node.inputs[1]);
+        if gate_tid == up_tid || !is_single_act(gate_tid) || !is_single_act(up_tid) {
+            continue;
+        }
+        let (Some(g_idx), Some(u_idx)) = (producers[gate_tid.index()], producers[up_tid.index()])
+        else {
+            continue;
+        };
+        if g_idx == u_idx || deleted[g_idx] || deleted[u_idx] {
+            continue;
+        }
+        let g_node = &graph.nodes[g_idx];
+        let u_node = &graph.nodes[u_idx];
+        let (
+            OpKind::Linear {
+                in_features: g_in,
+                out_features: g_out,
+                weight_dtype: g_dt,
+                has_bias: false,
+            },
+            OpKind::Linear {
+                in_features: u_in,
+                out_features: u_out,
+                weight_dtype: u_dt,
+                has_bias: false,
+            },
+        ) = (&g_node.op, &u_node.op)
+        else {
+            continue;
+        };
+        if g_node.inputs.len() != 2
+            || u_node.inputs.len() != 2
+            || g_node.inputs[0] != u_node.inputs[0]
+            || g_in != u_in
+            || g_out != u_out
+            || g_dt != u_dt
+        {
+            continue;
+        }
+
+        deleted[g_idx] = true;
+        deleted[u_idx] = true;
+        let label = format!("fused_gate_up_silu({})", node.label);
+        replacements[idx] = Some(Node {
+            id: node.id,
+            op: OpKind::FusedGateUpSilu {
+                in_features: *g_in,
+                intermediate_size: *g_out,
+                weight_dtype: *g_dt,
+            },
+            inputs: vec![g_node.inputs[0], g_node.inputs[1], u_node.inputs[1]],
+            outputs: node.outputs.clone(),
+            layer: node.layer,
+            label: label.clone(),
+            stream: node.stream,
+        });
+        rewrites.push(format!("VerticalFusion(Gate+Up+SiLU): {label} (3 -> 1)"));
+        count += 1;
+    }
+
+    (rebuild_graph_nodes(graph, &deleted, replacements), count)
+}
+
+fn rewrite_horizontal_packings(
+    graph: &ModelGraph,
+    rewrites: &mut Vec<String>,
+) -> (ModelGraph, usize) {
+    let mut groups: BTreeMap<(TensorId, String, Option<usize>), Vec<usize>> = BTreeMap::new();
+    for (idx, node) in graph.nodes.iter().enumerate() {
+        if let OpKind::Linear {
+            weight_dtype,
+            has_bias: false,
+            ..
+        } = node.op
+            && node.inputs.len() == 2
+            && node.outputs.len() == 1
+        {
+            groups
+                .entry((node.inputs[0], weight_dtype.label().to_owned(), node.layer))
+                .or_default()
+                .push(idx);
+        }
+    }
+
+    let mut deleted = vec![false; graph.nodes.len()];
+    let mut replacements: Vec<Option<Node>> = vec![None; graph.nodes.len()];
+    let mut count = 0usize;
+
+    for ((in_tid, _, layer), indices) in groups {
+        if indices.len() < 2 {
+            continue;
+        }
+        let first_idx = indices[0];
+        let OpKind::Linear {
+            in_features,
+            weight_dtype,
+            ..
+        } = graph.nodes[first_idx].op
+        else {
+            continue;
+        };
+
+        // Ensure all siblings have identical in_features and weight_dtype.
+        if !indices.iter().all(|&i| {
+            matches!(
+                graph.nodes[i].op,
+                OpKind::Linear {
+                    in_features: inf,
+                    weight_dtype: dt,
+                    has_bias: false,
+                    ..
+                } if inf == in_features && dt == weight_dtype
+            )
+        }) {
+            continue;
+        }
+
+        let mut inputs = Vec::with_capacity(1 + indices.len());
+        inputs.push(in_tid);
+        let mut outputs = Vec::with_capacity(indices.len());
+        let mut out_splits = Vec::with_capacity(indices.len());
+        let mut short_names = Vec::with_capacity(indices.len());
+
+        for &i in &indices {
+            let n = &graph.nodes[i];
+            if let OpKind::Linear { out_features, .. } = n.op {
+                out_splits.push(out_features);
+            }
+            inputs.push(n.inputs[1]);
+            outputs.push(n.outputs[0]);
+            short_names.push(short_op_suffix(&n.label));
+            if i != first_idx {
+                deleted[i] = true;
+            }
+        }
+
+        let pattern = canonical_packing_pattern(&short_names);
+        let prefix = layer.map_or_else(String::new, |l| format!("layers.{l}."));
+        let label = format!("{prefix}packed_{pattern}");
+        let total_out: usize = out_splits.iter().sum();
+
+        replacements[first_idx] = Some(Node {
+            id: graph.nodes[first_idx].id,
+            op: OpKind::FusedHorizontalLinear {
+                in_features,
+                out_splits,
+                weight_dtype,
+            },
+            inputs,
+            outputs,
+            layer,
+            label: label.clone(),
+            stream: graph.nodes[first_idx].stream,
+        });
+        rewrites.push(format!(
+            "HorizontalPacking({pattern}): {label} ({} -> 1, N={total_out})",
+            indices.len()
+        ));
+        count += 1;
+    }
+
+    (rebuild_graph_nodes(graph, &deleted, replacements), count)
+}
+
+fn rewrite_add_rmsnorm(graph: &ModelGraph, rewrites: &mut Vec<String>) -> (ModelGraph, usize) {
+    let (consumers, producers, outputs) = build_use_def(graph);
+    // Record consumer node indices for each tensor so dual-output Add+RmsNorm only fuses when
+    // every other consumer of `sum` executes strictly after the RmsNorm node.
+    let mut consumer_indices: Vec<Vec<usize>> = vec![Vec::new(); graph.tensors.len()];
+    for (idx, node) in graph.nodes.iter().enumerate() {
+        for &inp in &node.inputs {
+            consumer_indices[inp.index()].push(idx);
+        }
+    }
+
+    let mut deleted = vec![false; graph.nodes.len()];
+    let mut replacements: Vec<Option<Node>> = vec![None; graph.nodes.len()];
+    let mut count = 0usize;
+
+    for (idx, node) in graph.nodes.iter().enumerate() {
+        let OpKind::RmsNorm {
+            eps,
+            one_plus_weight,
+        } = node.op
+        else {
+            continue;
+        };
+        if node.inputs.len() != 2 || node.outputs.len() != 1 {
+            continue;
+        }
+        let sum_t = node.inputs[0];
+        let norm_w = node.inputs[1];
+        if graph.tensor(sum_t).kind != BufferKind::Activation {
+            continue;
+        }
+        let Some(add_idx) = producers[sum_t.index()] else {
+            continue;
+        };
+        if deleted[add_idx] {
+            continue;
+        }
+        let add_node = &graph.nodes[add_idx];
+        if add_node.op != OpKind::Add || add_node.inputs.len() != 2 || add_node.outputs.len() != 1 {
+            continue;
+        }
+
+        let needs_residual_out = consumers[sum_t.index()] > 1 || outputs.contains(&sum_t);
+        if needs_residual_out {
+            // Safe iff no other consumer reads `sum_t` before `idx`.
+            let all_other_after = consumer_indices[sum_t.index()]
+                .iter()
+                .all(|&c_idx| c_idx >= idx);
+            if !all_other_after {
+                continue;
+            }
+        }
+
+        deleted[add_idx] = true;
+        let mut out_tids = node.outputs.clone();
+        if needs_residual_out {
+            out_tids.push(sum_t);
+        }
+        let label = format!("fused_add_rmsnorm({})", node.label);
+        replacements[idx] = Some(Node {
+            id: node.id,
+            op: OpKind::FusedAddRmsNorm {
+                eps,
+                one_plus_weight,
+            },
+            inputs: vec![add_node.inputs[0], add_node.inputs[1], norm_w],
+            outputs: out_tids,
+            layer: node.layer,
+            label: label.clone(),
+            stream: node.stream,
+        });
+        let mode = if needs_residual_out {
+            "dual-output"
+        } else {
+            "single-output"
+        };
+        rewrites.push(format!(
+            "VerticalFusion(Add+RmsNorm,{mode}): {label} (2 -> 1)"
+        ));
+        count += 1;
+    }
+
+    (rebuild_graph_nodes(graph, &deleted, replacements), count)
+}
+
+fn rewrite_rmsnorm_quant(graph: &ModelGraph, rewrites: &mut Vec<String>) -> (ModelGraph, usize) {
+    let (consumers, producers, outputs) = build_use_def(graph);
+    let mut deleted = vec![false; graph.nodes.len()];
+    let mut replacements: Vec<Option<Node>> = vec![None; graph.nodes.len()];
+    let mut count = 0usize;
+
+    for (idx, node) in graph.nodes.iter().enumerate() {
+        let OpKind::CastQuant { dst_dtype } = node.op else {
+            continue;
+        };
+        if node.inputs.len() != 1 || node.outputs.len() != 1 {
+            continue;
+        }
+        let norm_t = node.inputs[0];
+        if graph.tensor(norm_t).kind != BufferKind::Activation
+            || consumers[norm_t.index()] != 1
+            || outputs.contains(&norm_t)
+        {
+            continue;
+        }
+        let Some(norm_idx) = producers[norm_t.index()] else {
+            continue;
+        };
+        if deleted[norm_idx] {
+            continue;
+        }
+        let norm_node = &graph.nodes[norm_idx];
+        let OpKind::RmsNorm {
+            eps,
+            one_plus_weight,
+        } = norm_node.op
+        else {
+            continue;
+        };
+        if norm_node.inputs.len() != 2 || norm_node.outputs.len() != 1 {
+            continue;
+        }
+
+        deleted[norm_idx] = true;
+        let label = format!("fused_rmsnorm_quant({})", norm_node.label);
+        replacements[idx] = Some(Node {
+            id: node.id,
+            op: OpKind::FusedRmsNormQuant {
+                eps,
+                one_plus_weight,
+                dst_dtype,
+            },
+            inputs: norm_node.inputs.clone(),
+            outputs: node.outputs.clone(),
+            layer: norm_node.layer,
+            label: label.clone(),
+            stream: node.stream,
+        });
+        rewrites.push(format!(
+            "VerticalFusion(RmsNorm+Quant({dst_dtype})): {label} (2 -> 1)"
+        ));
+        count += 1;
+    }
+
+    (rebuild_graph_nodes(graph, &deleted, replacements), count)
+}
+
+fn rewrite_conv1d_gdn(graph: &ModelGraph, rewrites: &mut Vec<String>) -> (ModelGraph, usize) {
+    let (consumers, producers, outputs) = build_use_def(graph);
+    let mut deleted = vec![false; graph.nodes.len()];
+    let mut replacements: Vec<Option<Node>> = vec![None; graph.nodes.len()];
+    let mut count = 0usize;
+
+    for (idx, node) in graph.nodes.iter().enumerate() {
+        let OpKind::GdnRecurrent {
+            num_key_heads,
+            num_value_heads,
+            head_dim,
+            state_dtype,
+        } = node.op
+        else {
+            continue;
+        };
+        if node.inputs.len() < 2 || node.outputs.len() != 1 {
+            continue;
+        }
+        let conv_out_t = node.inputs[0];
+        if graph.tensor(conv_out_t).kind != BufferKind::Activation
+            || consumers[conv_out_t.index()] != 1
+            || outputs.contains(&conv_out_t)
+        {
+            continue;
+        }
+        let Some(conv_idx) = producers[conv_out_t.index()] else {
+            continue;
+        };
+        if deleted[conv_idx] {
+            continue;
+        }
+        let conv_node = &graph.nodes[conv_idx];
+        let OpKind::Conv1d {
+            channels,
+            kernel_size,
+            ..
+        } = conv_node.op
+        else {
+            continue;
+        };
+        if conv_node.inputs.len() != 3 {
+            continue;
+        }
+
+        deleted[conv_idx] = true;
+        let mut fused_inputs = Vec::with_capacity(3 + node.inputs.len() - 1);
+        fused_inputs.extend_from_slice(&conv_node.inputs); // [qkvz, conv_w, conv_state]
+        fused_inputs.extend_from_slice(&node.inputs[1..]); // [rec_state, (ab)]
+        let label = format!("fused_conv1d_gdn({})", node.label);
+        replacements[idx] = Some(Node {
+            id: node.id,
+            op: OpKind::FusedConv1dGdn {
+                channels,
+                kernel_size,
+                num_key_heads,
+                num_value_heads,
+                head_dim,
+                state_dtype,
+            },
+            inputs: fused_inputs,
+            outputs: node.outputs.clone(),
+            layer: node.layer,
+            label: label.clone(),
+            stream: node.stream,
+        });
+        rewrites.push(format!("VerticalFusion(Conv1d+Gdn): {label} (2 -> 1)"));
+        count += 1;
+    }
+
+    (rebuild_graph_nodes(graph, &deleted, replacements), count)
+}
+
+fn rewrite_router_topk(graph: &mut ModelGraph, rewrites: &mut Vec<String>) -> usize {
+    let mut count = 0usize;
+    for node in &mut graph.nodes {
+        if let OpKind::MoeRoute {
+            num_experts,
+            top_k,
+            norm_topk_prob,
+        } = node.op
+        {
+            node.op = OpKind::FusedRouterTopK {
+                num_experts,
+                top_k,
+                norm_topk_prob,
+            };
+            rewrites.push(format!(
+                "VerticalFusion(Router+TopK): {} ([{num_experts}] top-{top_k})",
+                node.label
+            ));
+            count += 1;
+        }
+    }
+    count
+}
+
+fn rewrite_linear_add(graph: &ModelGraph, rewrites: &mut Vec<String>) -> (ModelGraph, usize) {
+    let (consumers, producers, outputs) = build_use_def(graph);
+    let mut deleted = vec![false; graph.nodes.len()];
+    let mut replacements: Vec<Option<Node>> = vec![None; graph.nodes.len()];
+    let mut count = 0usize;
+
+    for (idx, node) in graph.nodes.iter().enumerate() {
+        if node.op != OpKind::Add || node.inputs.len() != 2 || node.outputs.len() != 1 {
+            continue;
+        }
+        let (lhs, rhs) = (node.inputs[0], node.inputs[1]);
+        let candidate = [(rhs, lhs), (lhs, rhs)]
+            .into_iter()
+            .find_map(|(proj, res)| {
+                if graph.tensor(proj).kind != BufferKind::Activation
+                    || consumers[proj.index()] != 1
+                    || outputs.contains(&proj)
+                {
+                    return None;
+                }
+                let lin_idx = producers[proj.index()]?;
+                if deleted[lin_idx] {
+                    return None;
+                }
+                let lin_node = &graph.nodes[lin_idx];
+                match lin_node.op {
+                    OpKind::Linear {
+                        in_features,
+                        out_features,
+                        weight_dtype,
+                        has_bias: false,
+                    } if lin_node.inputs.len() == 2 => {
+                        Some((lin_idx, res, in_features, out_features, weight_dtype))
+                    }
+                    _ => None,
+                }
+            });
+        let Some((lin_idx, residual, in_features, out_features, weight_dtype)) = candidate else {
+            continue;
+        };
+        let lin_node = &graph.nodes[lin_idx];
+        deleted[lin_idx] = true;
+        let label = format!("fused_linear_add({})", lin_node.label);
+        replacements[idx] = Some(Node {
+            id: node.id,
+            op: OpKind::FusedLinearAdd {
+                in_features,
+                out_features,
+                weight_dtype,
+            },
+            inputs: vec![lin_node.inputs[0], lin_node.inputs[1], residual],
+            outputs: node.outputs.clone(),
+            layer: node.layer.or(lin_node.layer),
+            label: label.clone(),
+            stream: node.stream,
+        });
+        rewrites.push(format!(
+            "VerticalFusion(Linear+ResidualAdd): {label} (2 -> 1)"
+        ));
+        count += 1;
+    }
+
+    (rebuild_graph_nodes(graph, &deleted, replacements), count)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Analyzes independent layer branches feeding a join node and assigns StreamId::CONCURRENT."
+)]
+fn assign_concurrent_streams(
+    graph: &mut ModelGraph,
+    target: &TargetSpec,
+    rewrites: &mut Vec<String>,
+) -> Vec<ScheduledConcurrentGroup> {
+    let (_, producers, _) = build_use_def(graph);
+    let mechanism = match target.arch {
+        TargetArch::Metal => "MTLDispatchTypeConcurrent",
+        TargetArch::CudaSm120a => "CUDA PDL + dual-stream",
+        TargetArch::CudaSm89 => "CUDA dual-stream",
+        TargetArch::VulkanCoopMat => "Vulkan async compute",
+        TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => "CPU parallel task",
+    };
+
+    let mut scheduled = Vec::new();
+    let mut assigned: HashSet<usize> = HashSet::new();
+
+    for join_idx in 0..graph.nodes.len() {
+        let candidate_pair = match &graph.nodes[join_idx].op {
+            OpKind::Add if graph.nodes[join_idx].inputs.len() == 2 => {
+                match (
+                    producers[graph.nodes[join_idx].inputs[0].index()],
+                    producers[graph.nodes[join_idx].inputs[1].index()],
+                ) {
+                    (Some(a), Some(b)) if a != b => Some((a, b)),
+                    _ => None,
+                }
+            }
+            OpKind::FusedLinearAdd { .. } if graph.nodes[join_idx].inputs.len() == 3 => {
+                // FusedLinearAdd(x, w, residual) can join two branches when `x` and `residual`
+                // come from distinct layer-local branches (e.g. shared_expert down_proj + routed_moe).
+                match (
+                    producers[graph.nodes[join_idx].inputs[0].index()],
+                    producers[graph.nodes[join_idx].inputs[2].index()],
+                ) {
+                    (Some(a), Some(b)) if a != b => Some((a, b)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let Some((end_a, end_b)) = candidate_pair else {
+            continue;
+        };
+
+        let layer = graph.nodes[join_idx].layer;
+        let anc_a = collect_layer_ancestors(graph, &producers, end_a, layer);
+        let anc_b = collect_layer_ancestors(graph, &producers, end_b, layer);
+        let mut only_a: Vec<usize> = anc_a
+            .iter()
+            .copied()
+            .filter(|n| !anc_b.contains(n) && !assigned.contains(n))
+            .collect();
+        let mut only_b: Vec<usize> = anc_b
+            .iter()
+            .copied()
+            .filter(|n| !anc_a.contains(n) && !assigned.contains(n))
+            .collect();
+        only_a.sort_unstable();
+        only_b.sort_unstable();
+
+        if only_a.is_empty() || only_b.is_empty() {
+            continue;
+        }
+        // Require at least one compute-heavy op on both branches (skip trivial residual skips).
+        let is_compute = |i: usize| {
+            matches!(
+                graph.nodes[i].op,
+                OpKind::Linear { .. }
+                    | OpKind::FusedHorizontalLinear { .. }
+                    | OpKind::FusedGateUpSilu { .. }
+                    | OpKind::FusedLinearAdd { .. }
+                    | OpKind::MoeRoute { .. }
+                    | OpKind::FusedRouterTopK { .. }
+                    | OpKind::MoeExpertFfn { .. }
+                    | OpKind::Sdpa { .. }
+                    | OpKind::Qsa { .. }
+                    | OpKind::GdnRecurrent { .. }
+                    | OpKind::FusedConv1dGdn { .. }
+                    | OpKind::Conv1d { .. }
+            )
+        };
+        if !only_a.iter().copied().any(is_compute) || !only_b.iter().copied().any(is_compute) {
+            continue;
+        }
+
+        // Put the smaller/secondary branch (or shared_expert) onto StreamId::CONCURRENT.
+        let b_is_shared = only_b
+            .iter()
+            .any(|&i| graph.nodes[i].label.contains("shared_expert"));
+        let a_is_shared = only_a
+            .iter()
+            .any(|&i| graph.nodes[i].label.contains("shared_expert"));
+        let (main_branch, conc_branch) = if a_is_shared && !b_is_shared {
+            (only_b, only_a)
+        } else {
+            (only_a, only_b)
+        };
+
+        let name = classify_concurrent_pair(graph, &main_branch, &conc_branch);
+        for &i in &main_branch {
+            assigned.insert(i);
+        }
+        for &i in &conc_branch {
+            assigned.insert(i);
+            if graph.nodes[i].stream == StreamId::MAIN {
+                graph.nodes[i].stream = StreamId::CONCURRENT;
+            }
+        }
+
+        let primary_nodes: Vec<NodeId> = main_branch.iter().map(|&i| graph.nodes[i].id).collect();
+        let side_nodes: Vec<NodeId> = conc_branch.iter().map(|&i| graph.nodes[i].id).collect();
+        let join_id = graph.nodes[join_idx].id;
+        rewrites.push(format!(
+            "ConcurrentStream({name}): {} nodes on {} || {} nodes on {} -> join {}",
+            primary_nodes.len(),
+            StreamId::MAIN,
+            side_nodes.len(),
+            StreamId::CONCURRENT,
+            join_id
+        ));
+        scheduled.push(ScheduledConcurrentGroup {
+            name,
+            layer,
+            mechanism: mechanism.to_owned(),
+            stream_a: StreamId::MAIN,
+            stream_b: StreamId::CONCURRENT,
+            branch_a_nodes: primary_nodes,
+            branch_b_nodes: side_nodes,
+            join_node: join_id,
+        });
+    }
+
+    scheduled
+}
+
+fn rebuild_graph_nodes(
+    graph: &ModelGraph,
+    deleted: &[bool],
+    mut replacements: Vec<Option<Node>>,
+) -> ModelGraph {
+    let mut next_nodes = Vec::with_capacity(graph.nodes.len());
+    for (idx, node) in graph.nodes.iter().enumerate() {
+        if deleted[idx] {
+            continue;
+        }
+        let mut kept = replacements[idx].take().unwrap_or_else(|| node.clone());
+        kept.id = NodeId(u32::try_from(next_nodes.len()).expect("node count fits u32"));
+        next_nodes.push(kept);
+    }
+    ModelGraph {
+        name: graph.name.clone(),
+        tensors: graph.tensors.clone(),
+        nodes: next_nodes,
+        inputs: graph.inputs.clone(),
+        outputs: graph.outputs.clone(),
+    }
+}
+
+fn compact_rewritten_graph(graph: &ModelGraph) -> ModelGraph {
+    let mut live = vec![false; graph.tensors.len()];
+    for &id in &graph.inputs {
+        live[id.index()] = true;
+    }
+    for &id in &graph.outputs {
+        live[id.index()] = true;
+    }
+    for node in &graph.nodes {
+        for &id in &node.inputs {
+            live[id.index()] = true;
+        }
+        for &id in &node.outputs {
+            live[id.index()] = true;
+        }
+    }
+
+    let mut remap: Vec<Option<TensorId>> = vec![None; graph.tensors.len()];
+    let mut new_tensors = Vec::with_capacity(graph.tensors.len());
+    for (old_idx, desc) in graph.tensors.iter().enumerate() {
+        if !live[old_idx] {
+            continue;
+        }
+        let new_id = TensorId(u32::try_from(new_tensors.len()).expect("tensor count fits u32"));
+        remap[old_idx] = Some(new_id);
+        let mut new_desc = desc.clone();
+        new_desc.id = new_id;
+        new_tensors.push(new_desc);
+    }
+
+    let map_id = |id: TensorId| remap[id.index()].expect("referenced tensor must be live");
+    let new_nodes = graph
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, node)| Node {
+            id: NodeId(u32::try_from(i).expect("node count fits u32")),
+            op: node.op.clone(),
+            inputs: node.inputs.iter().copied().map(map_id).collect(),
+            outputs: node.outputs.iter().copied().map(map_id).collect(),
+            layer: node.layer,
+            label: node.label.clone(),
+            stream: node.stream,
+        })
+        .collect();
+
+    ModelGraph {
+        name: graph.name.clone(),
+        tensors: new_tensors,
+        nodes: new_nodes,
+        inputs: graph.inputs.iter().copied().map(map_id).collect(),
+        outputs: graph.outputs.iter().copied().map(map_id).collect(),
+    }
 }
 
 #[cfg(test)]

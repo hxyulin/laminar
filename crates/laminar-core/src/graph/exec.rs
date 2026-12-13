@@ -296,6 +296,11 @@ impl GraphBackend for ReferenceCpuBackend {
                     num_experts,
                     top_k,
                     norm_topk_prob,
+                }
+                | OpKind::FusedRouterTopK {
+                    num_experts,
+                    top_k,
+                    norm_topk_prob,
                 } => {
                     let x = read_f32(graph, plan, inputs, &arena, node.inputs[0])?;
                     let w = read_f32(graph, plan, inputs, &arena, node.inputs[1])?;
@@ -369,6 +374,92 @@ impl GraphBackend for ReferenceCpuBackend {
                     ensure!(lhs.len() == rhs.len(), "FusedAddRmsNorm shape mismatch");
                     let sum: Vec<f32> = lhs.iter().zip(&rhs).map(|(&a, &b)| a + b).collect();
                     let out = rms_norm_rows(&sum, &w, rows, *eps, *one_plus_weight)?;
+                    write_f32(plan, &mut arena, node.outputs[0], &out)?;
+                    if let Some(&res_out) = node.outputs.get(1) {
+                        write_f32(plan, &mut arena, res_out, &sum)?;
+                    }
+                }
+
+                OpKind::FusedHorizontalLinear {
+                    in_features,
+                    out_splits,
+                    ..
+                } => {
+                    ensure!(
+                        node.inputs.len() == out_splits.len() + 1
+                            && node.outputs.len() == out_splits.len(),
+                        "FusedHorizontalLinear arity mismatch: {} weights / {} outputs for {} splits",
+                        node.inputs.len().saturating_sub(1),
+                        node.outputs.len(),
+                        out_splits.len()
+                    );
+                    let x = read_f32(graph, plan, inputs, &arena, node.inputs[0])?;
+                    for (i, &out_features) in out_splits.iter().enumerate() {
+                        let w = read_f32(graph, plan, inputs, &arena, node.inputs[i + 1])?;
+                        let out = linear_rows(&x, &w, None, rows, *in_features, out_features)?;
+                        write_f32(plan, &mut arena, node.outputs[i], &out)?;
+                    }
+                }
+
+                OpKind::Conv1d {
+                    channels,
+                    kernel_size,
+                    ..
+                } => {
+                    let x = read_f32(graph, plan, inputs, &arena, node.inputs[0])?;
+                    let w = read_f32(graph, plan, inputs, &arena, node.inputs[1])?;
+                    let out = causal_conv1d_rows(&x, &w, rows, *channels, *kernel_size)?;
+                    write_f32(plan, &mut arena, node.outputs[0], &out)?;
+                }
+
+                OpKind::GdnRecurrent {
+                    num_key_heads,
+                    num_value_heads,
+                    head_dim,
+                    ..
+                } => {
+                    let qkv = read_f32(graph, plan, inputs, &arena, node.inputs[0])?;
+                    let ab = node
+                        .inputs
+                        .get(2)
+                        .map(|&id| read_f32(graph, plan, inputs, &arena, id))
+                        .transpose()?;
+                    let out = gdn_recurrent_rows(
+                        &qkv,
+                        ab.as_deref(),
+                        rows,
+                        *num_key_heads,
+                        *num_value_heads,
+                        *head_dim,
+                    )?;
+                    write_f32(plan, &mut arena, node.outputs[0], &out)?;
+                }
+
+                OpKind::FusedConv1dGdn {
+                    channels,
+                    kernel_size,
+                    num_key_heads,
+                    num_value_heads,
+                    head_dim,
+                    ..
+                } => {
+                    let qkvz = read_f32(graph, plan, inputs, &arena, node.inputs[0])?;
+                    let conv_w = read_f32(graph, plan, inputs, &arena, node.inputs[1])?;
+                    let ab = node
+                        .inputs
+                        .get(4)
+                        .map(|&id| read_f32(graph, plan, inputs, &arena, id))
+                        .transpose()?;
+                    let conv_out =
+                        causal_conv1d_rows(&qkvz, &conv_w, rows, *channels, *kernel_size)?;
+                    let out = gdn_recurrent_rows(
+                        &conv_out,
+                        ab.as_deref(),
+                        rows,
+                        *num_key_heads,
+                        *num_value_heads,
+                        *head_dim,
+                    )?;
                     write_f32(plan, &mut arena, node.outputs[0], &out)?;
                 }
 
@@ -894,6 +985,114 @@ fn moe_expert_ffn_rows(
                     acc += act[i] * d_row[i];
                 }
                 out[r * hidden_size + o] += w_scale * acc;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn causal_conv1d_rows(
+    x: &[f32],
+    w: &[f32],
+    rows: usize,
+    channels: usize,
+    kernel_size: usize,
+) -> anyhow::Result<Vec<f32>> {
+    ensure!(
+        rows > 0 && x.len().is_multiple_of(rows),
+        "Conv1d input len {} not divisible by rows {rows}",
+        x.len()
+    );
+    let in_cols = x.len() / rows;
+    ensure!(
+        in_cols >= channels,
+        "Conv1d input cols {in_cols} < channels {channels}"
+    );
+    let k = kernel_size.max(1);
+    ensure!(
+        w.len() == channels * k,
+        "Conv1d weight len {} != {channels}*{k}",
+        w.len()
+    );
+    let mut out = vec![0.0_f32; rows * channels];
+    for r in 0..rows {
+        for c in 0..channels {
+            let mut acc = 0.0_f32;
+            for tap in 0..k {
+                let offset = k - 1 - tap;
+                if r >= offset {
+                    let src_r = r - offset;
+                    acc += x[src_r * in_cols + c] * w[c * k + tap];
+                }
+            }
+            out[r * channels + c] = silu(acc);
+        }
+    }
+    Ok(out)
+}
+
+fn gdn_recurrent_rows(
+    qkv: &[f32],
+    ab: Option<&[f32]>,
+    rows: usize,
+    num_key_heads: usize,
+    num_value_heads: usize,
+    head_dim: usize,
+) -> anyhow::Result<Vec<f32>> {
+    ensure!(
+        rows > 0 && qkv.len().is_multiple_of(rows),
+        "GdnRecurrent input len {} not divisible by rows {rows}",
+        qkv.len()
+    );
+    let cols = qkv.len() / rows;
+    let k_dim = num_key_heads * head_dim;
+    let v_dim = num_value_heads * head_dim;
+    ensure!(
+        cols >= 2 * k_dim + v_dim,
+        "GdnRecurrent cols {cols} < 2*{k_dim}+{v_dim}"
+    );
+    let group = (num_value_heads / num_key_heads.max(1)).max(1);
+    let mut state = vec![0.0_f32; num_value_heads * head_dim * head_dim];
+    let mut out = vec![0.0_f32; rows * v_dim];
+
+    for r in 0..rows {
+        let row = &qkv[r * cols..(r + 1) * cols];
+        let q_all = &row[0..k_dim];
+        let k_all = &row[k_dim..2 * k_dim];
+        let v_all = &row[2 * k_dim..2 * k_dim + v_dim];
+        for vh in 0..num_value_heads {
+            let kh = vh / group;
+            let q_vec = &q_all[kh * head_dim..(kh + 1) * head_dim];
+            let k_vec = &k_all[kh * head_dim..(kh + 1) * head_dim];
+            let v_vec = &v_all[vh * head_dim..(vh + 1) * head_dim];
+            let (decay, beta) = if let Some(ab_buf) = ab {
+                let ab_row = &ab_buf[r * 2 * num_value_heads..(r + 1) * 2 * num_value_heads];
+                let a_val = ab_row[vh];
+                let b_val = ab_row[num_value_heads + vh];
+                ((-a_val.abs().min(4.0)).exp(), 1.0 / (1.0 + (-b_val).exp()))
+            } else {
+                (0.95_f32, 0.5_f32)
+            };
+            let st = &mut state[vh * head_dim * head_dim..(vh + 1) * head_dim * head_dim];
+            // Delta rule: S = decay * S + beta * (v - decay * S^T k) k^T; o = S^T q
+            let mut pred = vec![0.0_f32; head_dim];
+            for d_i in 0..head_dim {
+                let mut s_k = 0.0_f32;
+                for d_j in 0..head_dim {
+                    st[d_i * head_dim + d_j] *= decay;
+                    s_k += st[d_i * head_dim + d_j] * k_vec[d_j];
+                }
+                pred[d_i] = s_k;
+            }
+            let out_slice = &mut out[r * v_dim + vh * head_dim..r * v_dim + (vh + 1) * head_dim];
+            for d_i in 0..head_dim {
+                let delta = beta * (v_vec[d_i] - pred[d_i]);
+                let mut acc = 0.0_f32;
+                for d_j in 0..head_dim {
+                    st[d_i * head_dim + d_j] += delta * k_vec[d_j];
+                    acc += st[d_i * head_dim + d_j] * q_vec[d_j];
+                }
+                out_slice[d_i] = acc;
             }
         }
     }

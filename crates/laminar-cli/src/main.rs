@@ -271,6 +271,7 @@ fn command() -> Command {
             manifest_command(),
             auto_schedule_command(),
             coopt_command(),
+            compile_model_command(),
         ])
 }
 
@@ -360,6 +361,84 @@ fn coopt_command() -> Command {
                 .long("json")
                 .action(ArgAction::SetTrue)
                 .help("Emit full CoOptReport as JSON"),
+        )
+}
+
+fn compile_model_command() -> Command {
+    Command::new("compile-model")
+        .about("Compile a model preset or config.json end-to-end into a co-optimized CompiledModelPlan, WeightLayoutPlan, LaminarManifest, and typed Rust dispatch module")
+        .arg(
+            Arg::new("model")
+                .value_name("MODEL_OR_CONFIG_JSON")
+                .help("Built-in model preset (qwen4-35b-a3b, qwen27b, qwen3-4b, llama3-8b, gemma3-27b, deepseek-v3) or config.json / checkpoint dir")
+                .required(true),
+        )
+        .arg(
+            Arg::new("target")
+                .long("target")
+                .value_name("PRESET")
+                .default_value("rtx5090")
+                .value_parser(value_parser!(TargetSpec))
+                .help("TargetSpec hardware preset (e.g. rtx5090, rtx4090, metal-m5-max, vulkan-radv, cpu-neon)"),
+        )
+        .arg(
+            Arg::new("batch")
+                .long("batch")
+                .value_name("N")
+                .default_value("1")
+                .value_parser(value_parser!(usize))
+                .help("Active batch size"),
+        )
+        .arg(
+            Arg::new("seq_len")
+                .long("seq-len")
+                .value_name("N")
+                .default_value("1")
+                .value_parser(value_parser!(usize))
+                .help("Sequence length per step (1 for decode, >1 for prefill/verify)"),
+        )
+        .arg(
+            Arg::new("context")
+                .long("context")
+                .value_name("N")
+                .default_value("4096")
+                .value_parser(value_parser!(usize))
+                .help("Active KV-cache context length in tokens"),
+        )
+        .arg(
+            Arg::new("out_dir")
+                .long("out-dir")
+                .value_name("DIR")
+                .value_hint(ValueHint::DirPath)
+                .value_parser(value_parser!(PathBuf))
+                .help("Write emitted kernels, manifest.json, model_plan.json, weight_layout.json, and optional model_dispatch.rs into DIR"),
+        )
+        .arg(
+            Arg::new("emit_rust")
+                .long("emit-rust")
+                .value_name("DISPATCH_RS")
+                .value_hint(ValueHint::FilePath)
+                .value_parser(value_parser!(PathBuf))
+                .help("Write typed Rust dispatch + execution-plan module to DISPATCH_RS"),
+        )
+        .arg(
+            Arg::new("struct_name")
+                .long("struct")
+                .value_name("IDENT")
+                .default_value("LaminarModel")
+                .help("Base struct identifier prefix for emitted Rust dispatch/plan types"),
+        )
+        .arg(
+            Arg::new("no_auto_tune")
+                .long("no-auto-tune")
+                .action(ArgAction::SetTrue)
+                .help("Disable per-kernel analytical auto_schedule tuning"),
+        )
+        .arg(
+            Arg::new("json")
+                .long("json")
+                .action(ArgAction::SetTrue)
+                .help("Emit full CompiledModelPlan as JSON to stdout"),
         )
 }
 
@@ -934,6 +1013,38 @@ fn main() -> ExitCode {
             let seq_len = sub_m.remove_one::<usize>("seq_len").unwrap_or(1);
             let json = sub_m.get_flag("json");
             run_coopt(&model, &target, batch, seq_len, context, json)
+        }
+        "compile-model" => {
+            let model = sub_m
+                .remove_one::<String>("model")
+                .expect("model preset or config.json path is required");
+            let target = sub_m
+                .remove_one::<TargetSpec>("target")
+                .unwrap_or_else(|| TargetSpec::from_preset("rtx5090").expect("rtx5090 preset"));
+            let opts = graph::CompileModelOptions {
+                batch: sub_m.remove_one::<usize>("batch").unwrap_or(1),
+                seq_len: sub_m.remove_one::<usize>("seq_len").unwrap_or(1),
+                context_len: sub_m
+                    .remove_one::<usize>("context")
+                    .unwrap_or(graph::DEFAULT_COOPT_CONTEXT_LEN),
+                arena_align: graph::DEFAULT_BUFFER_ALIGN,
+                auto_tune_schedules: !sub_m.get_flag("no_auto_tune"),
+            };
+            let out_dir = sub_m.remove_one::<PathBuf>("out_dir");
+            let emit_rust = sub_m.remove_one::<PathBuf>("emit_rust");
+            let struct_name = sub_m
+                .remove_one::<String>("struct_name")
+                .unwrap_or_else(|| "LaminarModel".to_owned());
+            let json = sub_m.get_flag("json");
+            run_compile_model(
+                &model,
+                &target,
+                opts,
+                out_dir.as_deref(),
+                emit_rust.as_deref(),
+                &struct_name,
+                json,
+            )
         }
         other => unreachable!("clap accepted unknown subcommand {other}"),
     };
@@ -1864,6 +1975,68 @@ fn run_coopt(
     Ok(())
 }
 
+fn run_compile_model(
+    model_spec: &str,
+    target: &TargetSpec,
+    opts: graph::CompileModelOptions,
+    out_dir: Option<&Path>,
+    emit_rust: Option<&Path>,
+    struct_name: &str,
+    json: bool,
+) -> anyhow::Result<()> {
+    let plan = if graph::model_config_preset(model_spec).is_some() {
+        graph::compile_model_preset(model_spec, target, opts)?
+    } else {
+        let path = Path::new(model_spec);
+        ensure!(
+            path.exists(),
+            "unknown model preset or missing config path {model_spec:?}; built-in presets: {}",
+            graph::MODEL_PRESET_NAMES.join(", ")
+        );
+        let cfg = ModelConfig::load(path)?;
+        graph::compile_model_config(&cfg, target, opts)?
+    };
+
+    if let Some(dir) = out_dir {
+        let bundle_struct = if emit_rust.is_none() {
+            Some(struct_name)
+        } else {
+            None
+        };
+        plan.write_bundle(dir, bundle_struct)?;
+        eprintln!(
+            "wrote compiled model bundle to {} ({} unique kernels, {} steps, {} weight rules)",
+            dir.display(),
+            plan.unique_kernels,
+            plan.steps.len(),
+            plan.weight_layout.entries.len(),
+        );
+    }
+
+    if let Some(rust_path) = emit_rust {
+        let rust_src = plan.emit_rust_module(struct_name);
+        if let Some(parent) = rust_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("creating parent directory {}", parent.display()))?;
+        }
+        fs::write(rust_path, rust_src)
+            .with_context(|| format!("writing Rust model dispatch to {}", rust_path.display()))?;
+        eprintln!(
+            "wrote Rust model dispatch module to {}",
+            rust_path.display()
+        );
+    }
+
+    if json {
+        println!("{}", plan.to_json_pretty()?);
+    } else {
+        print!("{}", plan.formatted_summary());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2295,5 +2468,50 @@ kernel demo_tunable {
         let rtx5090 = TargetSpec::from_preset("rtx5090").expect("rtx5090");
         run_auto_schedule(&stdlib, "qwen4_nvfp4_gemv_k2048", &rtx5090, None, 3, false)
             .expect("run_auto_schedule stdlib kernel");
+    }
+
+    #[test]
+    fn parses_and_runs_compile_model_subcommand() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_dir = dir.path().join("bundle");
+        let parsed = command()
+            .try_get_matches_from([
+                "laminar",
+                "compile-model",
+                "qwen3-4b",
+                "--target",
+                "metal-m5-max",
+                "--out-dir",
+                out_dir.to_str().expect("utf8 path"),
+                "--struct",
+                "Qwen3",
+            ])
+            .expect("compile-model should parse");
+        let (sub, args) = parsed.subcommand().expect("compile-model");
+        assert_eq!(sub, "compile-model");
+        assert_eq!(
+            args.get_one::<TargetSpec>("target").map(|t| t.id.as_str()),
+            Some("metal-m5-max")
+        );
+
+        let m5 = TargetSpec::from_preset("metal-m5-max").expect("metal-m5-max");
+        run_compile_model(
+            "qwen3-4b",
+            &m5,
+            graph::CompileModelOptions::default(),
+            Some(&out_dir),
+            None,
+            "Qwen3",
+            false,
+        )
+        .expect("run_compile_model qwen3-4b");
+
+        assert!(out_dir.join("manifest.json").is_file());
+        assert!(out_dir.join("model_plan.json").is_file());
+        assert!(out_dir.join("weight_layout.json").is_file());
+        assert!(out_dir.join("model_dispatch.rs").is_file());
+        let dispatch_rs = fs::read_to_string(out_dir.join("model_dispatch.rs")).expect("read rs");
+        assert!(dispatch_rs.contains("pub struct Qwen3Dispatch;"));
+        assert!(dispatch_rs.contains("pub struct Qwen3Plan;"));
     }
 }

@@ -238,6 +238,9 @@ impl StreamId {
     pub const DMA: Self = Self(1);
     /// Host CPU-SIMD overlap execution stream (`s2`).
     pub const CPU_OVERLAP: Self = Self(2);
+    /// Secondary concurrent device compute stream (`s3`) for independent DAG branches
+    /// (e.g. `shared_expert` overlapped with `routed_moe` via Metal concurrent encoder / CUDA dual-stream).
+    pub const CONCURRENT: Self = Self(3);
 }
 
 impl fmt::Display for StreamId {
@@ -602,7 +605,8 @@ pub enum OpKind {
     WarpReduce { op: ReduceOp },
 
     // -- Backend-Fused Operators --
-    /// Fused `Add -> RmsNorm`: `inputs = [lhs, rhs, norm_weight]`, `outputs = [normed]`.
+    /// Fused `Add -> RmsNorm`: `inputs = [lhs, rhs, norm_weight]`,
+    /// `outputs = [normed]` (single-use) or `[normed, sum]` (dual-output residual-carrying).
     FusedAddRmsNorm { eps: f32, one_plus_weight: bool },
     /// Fused `RmsNorm -> CastQuant`: `inputs = [x, norm_weight]`, `outputs = [quantized]`.
     FusedRmsNormQuant {
@@ -621,6 +625,31 @@ pub enum OpKind {
         in_features: usize,
         out_features: usize,
         weight_dtype: DType,
+    },
+    /// Horizontally packed sibling `Linear` projections sharing one input activation
+    /// (e.g. `Q+K+V`, `in_proj_qkvz+in_proj_ab`, unpacked `gate+up`):
+    /// `inputs = [x, w_0, w_1, ...]`, `outputs = [out_0, out_1, ...]`.
+    FusedHorizontalLinear {
+        in_features: usize,
+        out_splits: Vec<usize>,
+        weight_dtype: DType,
+    },
+    /// Fused causal depthwise `Conv1d(+SiLU) -> GdnRecurrent`:
+    /// `inputs = [qkvz, conv_weight, conv_state, rec_state, ab]`, `outputs = [gdn_out]`.
+    FusedConv1dGdn {
+        channels: usize,
+        kernel_size: usize,
+        num_key_heads: usize,
+        num_value_heads: usize,
+        head_dim: usize,
+        state_dtype: DType,
+    },
+    /// Fused MoE router projection + register/SMEM top-K softmax selection:
+    /// `inputs = [x, router_weight]`, `outputs = [indices, weights]`.
+    FusedRouterTopK {
+        num_experts: usize,
+        top_k: usize,
+        norm_topk_prob: bool,
     },
 }
 
@@ -660,6 +689,9 @@ impl OpKind {
             Self::FusedRmsNormQuant { .. } => "FusedRmsNormQuant",
             Self::FusedGateUpSilu { .. } => "FusedGateUpSilu",
             Self::FusedLinearAdd { .. } => "FusedLinearAdd",
+            Self::FusedHorizontalLinear { .. } => "FusedHorizontalLinear",
+            Self::FusedConv1dGdn { .. } => "FusedConv1dGdn",
+            Self::FusedRouterTopK { .. } => "FusedRouterTopK",
         }
     }
 
@@ -672,6 +704,9 @@ impl OpKind {
                 | Self::FusedRmsNormQuant { .. }
                 | Self::FusedGateUpSilu { .. }
                 | Self::FusedLinearAdd { .. }
+                | Self::FusedHorizontalLinear { .. }
+                | Self::FusedConv1dGdn { .. }
+                | Self::FusedRouterTopK { .. }
         )
     }
 

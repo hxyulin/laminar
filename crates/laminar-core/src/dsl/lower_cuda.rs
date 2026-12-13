@@ -836,6 +836,34 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
              return (a0 + a1) + (a2 + a3);\n\
          }}\n\
          \n\
+         __device__ __forceinline__ __half2 dot8_e2m1_h2(\n\
+             const uint32_t wd, const __half2 x0, const __half2 x1, const __half2 x2, const __half2 x3) {{\n\
+             __half2 acc = __hmul2(e2m1x2_to_half2(wd & 0xffu), x0);\n\
+             acc = __hfma2(e2m1x2_to_half2((wd >> 8) & 0xffu), x1, acc);\n\
+             acc = __hfma2(e2m1x2_to_half2((wd >> 16) & 0xffu), x2, acc);\n\
+             acc = __hfma2(e2m1x2_to_half2(wd >> 24), x3, acc);\n\
+             return acc;\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ float dot8_q4_f4(\n\
+             const uint32_t wd, const float4 x0, const float4 x1) {{\n\
+             float a = fmaf(static_cast<float>(wd & 0xfu), x0.x, 0.0f);\n\
+             float b = fmaf(static_cast<float>((wd >> 4) & 0xfu), x0.y, 0.0f);\n\
+             a = fmaf(static_cast<float>((wd >> 8) & 0xfu), x0.z, a);\n\
+             b = fmaf(static_cast<float>((wd >> 12) & 0xfu), x0.w, b);\n\
+             a = fmaf(static_cast<float>((wd >> 16) & 0xfu), x1.x, a);\n\
+             b = fmaf(static_cast<float>((wd >> 20) & 0xfu), x1.y, b);\n\
+             a = fmaf(static_cast<float>((wd >> 24) & 0xfu), x1.z, a);\n\
+             b = fmaf(static_cast<float>(wd >> 28), x1.w, b);\n\
+             return a + b;\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ float dot4_e4m3_f4(const uint32_t wd, const float4 xv) {{\n\
+             const float2 w0 = e4m3x2_to_float2(wd & 0xffffu);\n\
+             const float2 w1 = e4m3x2_to_float2(wd >> 16);\n\
+             return fmaf(w0.x, xv.x, fmaf(w0.y, xv.y, fmaf(w1.x, xv.z, w1.y * xv.w)));\n\
+         }}\n\
+         \n\
          __device__ __forceinline__ float e4m3_to_f32(uint8_t bits) {{\n\
              const __half_raw h = __nv_cvt_fp8_to_halfraw(bits, __NV_E4M3);\n\
              return __half2float(__half(h));\n\
@@ -1252,20 +1280,29 @@ fn emit_quant_gemv(
          }}\n\
          __syncthreads();\n\
          \n\
-         // Stage 3: Accumulate preloaded + streaming weight chunks.\n\
+         // Stage 3: Accumulate preloaded + streaming weight chunks, sharing x across kRowsPerWarp rows.\n\
+         bool row_live[kRowsPerWarp];\n\
+         const uint4* w_rows[kRowsPerWarp];\n\
+         float acc[kRowsPerWarp];\n\
          #pragma unroll\n\
          for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
              const int row = row_base + r;\n\
-             if (row >= M) continue;\n\
-             const uint8_t* w_row_bytes = reinterpret_cast<const uint8_t*>(w) + (expert_row_offset + static_cast<size_t>(row)) * row_bytes;\n\
-             const uint4* w_vec = reinterpret_cast<const uint4*>(w_row_bytes);\n\
-             float acc = 0.0f;"
+             row_live[r] = row < M;\n\
+             const size_t grow = expert_row_offset + static_cast<size_t>(row_live[r] ? row : 0);\n\
+             w_rows[r] = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(w) + grow * row_bytes);\n\
+             acc[r] = 0.0f;\n\
+         }}"
     );
 
-    // Inner dot product for preloaded chunks + remaining chunks
-    emit_cuda_gemv_chunk_body(out, weight_enc, load_call);
-
-    let _ = writeln!(out, "        float val = siphon_dsl::warp_reduce_sum(acc);");
+    // Inner dot product for preloaded chunks + remaining chunks (x loaded once per K-chunk, reused across rows).
+    let stream_load_call = match sched.load_policy {
+        LoadPolicy::EvictFirstL2 => "siphon_dsl::load_weight_evict(w_rows[r] + idx, l2_policy)",
+        LoadPolicy::StreamingCs => "siphon_dsl::load_weight_stream(w_rows[r] + idx)",
+        LoadPolicy::CachedCa | LoadPolicy::CpAsync | LoadPolicy::TmaBulk => {
+            "siphon_dsl::load_weight_ca(w_rows[r] + idx)"
+        }
+    };
+    emit_cuda_gemv_chunk_body(out, weight_enc, stream_load_call);
 
     let scatter_w = if req.weighted_scatter_add {
         "expert_weights[static_cast<int>(blockIdx.y)]"
@@ -1286,6 +1323,15 @@ fn emit_quant_gemv(
         indent: "            ",
     };
     let epilogue_code = emit_cuda_epilogue(&program.epilogue, &epilogue_ctx);
+
+    let _ = writeln!(
+        out,
+        "    #pragma unroll\n\
+         for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+             if (!row_live[r]) continue;\n\
+             const int row = row_base + r;\n\
+             float val = siphon_dsl::warp_reduce_sum(acc[r]);"
+    );
 
     if let Some(cguard) = cluster_guard {
         let _ = writeln!(
@@ -1370,142 +1416,230 @@ fn emit_quant_gemv(
 
 #[expect(
     clippy::too_many_lines,
-    reason = "Emits quantized dot-product CUDA templates for each QuantEncoding."
+    reason = "Emits vectorized multi-row quantized dot-product CUDA templates for each QuantEncoding."
 )]
 fn emit_cuda_gemv_chunk_body(out: &mut String, weight_enc: QuantEncoding, load_call: &str) {
-    let dot_lambda = match weight_enc {
+    match weight_enc {
         QuantEncoding::Nvfp4 => {
-            "        auto accumulate_chunk = [&](uint4 wv, int vec_idx) {\n\
-                 const int col0 = vec_idx * 32;\n\
-                 const uint32_t words[4] = {wv.x, wv.y, wv.z, wv.w};\n\
-                 const size_t sc_base = (expert_row_offset + static_cast<size_t>(row)) * static_cast<size_t>(K / 16) + static_cast<size_t>(vec_idx * 2);\n\
-                 const float sc0 = (w_scales != nullptr) ? siphon_dsl::e4m3_to_f32(w_scales[sc_base]) : 1.0f;\n\
-                 const float sc1 = (w_scales != nullptr) ? siphon_dsl::e4m3_to_f32(w_scales[sc_base + 1]) : 1.0f;\n\
-                 __half2 g0 = __float2half2_rn(0.0f);\n\
-                 __half2 g1 = __float2half2_rn(0.0f);\n\
+            let _ = writeln!(
+                out,
+                "    const uint8_t* sc_rows[kRowsPerWarp];\n\
+                 const size_t sc_stride = static_cast<size_t>(K >> 4);\n\
                  #pragma unroll\n\
-                 for (int wi = 0; wi < 4; ++wi) {\n\
-                     const uint32_t wd = words[wi];\n\
+                 for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                     const size_t grow = expert_row_offset + static_cast<size_t>(row_live[r] ? (row_base + r) : 0);\n\
+                     sc_rows[r] = (w_scales != nullptr) ? (w_scales + grow * sc_stride) : nullptr;\n\
+                 }}\n\
+                 auto accumulate_multi = [&](const uint4 (&wvs)[kRowsPerWarp], int vec_idx) {{\n\
+                     const float4* xf4 = reinterpret_cast<const float4*>(x_smem + vec_idx * 32);\n\
+                     const float4 x0 = xf4[0], x1 = xf4[1], x2 = xf4[2], x3 = xf4[3];\n\
+                     const __half2 h0 = __floats2half2_rn(x0.x, x0.y), h1 = __floats2half2_rn(x0.z, x0.w);\n\
+                     const __half2 h2 = __floats2half2_rn(x1.x, x1.y), h3 = __floats2half2_rn(x1.z, x1.w);\n\
+                     const __half2 h4 = __floats2half2_rn(x2.x, x2.y), h5 = __floats2half2_rn(x2.z, x2.w);\n\
+                     const __half2 h6 = __floats2half2_rn(x3.x, x3.y), h7 = __floats2half2_rn(x3.z, x3.w);\n\
                      #pragma unroll\n\
-                     for (int bi = 0; bi < 4; ++bi) {\n\
-                         const int c = col0 + wi * 8 + bi * 2;\n\
-                         const __half2 wh = siphon_dsl::e2m1x2_to_half2((wd >> (bi * 8)) & 0xffu);\n\
-                         const __half2 xh = __floats2half2_rn(x_smem[c], x_smem[c + 1]);\n\
-                         if (wi < 2) {\n\
-                             g0 = __hfma2(wh, xh, g0);\n\
-                         } else {\n\
-                             g1 = __hfma2(wh, xh, g1);\n\
-                         }\n\
-                     }\n\
-                 }\n\
-                 acc = fmaf(sc0, __low2float(g0) + __high2float(g0), acc);\n\
-                 acc = fmaf(sc1, __low2float(g1) + __high2float(g1), acc);\n\
-             };"
+                     for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                         const float sc0 = (sc_rows[r] != nullptr) ? siphon_dsl::e4m3_to_f32(sc_rows[r][vec_idx * 2]) : 1.0f;\n\
+                         const __half2 g0 = __hadd2(siphon_dsl::dot8_e2m1_h2(wvs[r].x, h0, h1, h2, h3),\n\
+                                                    siphon_dsl::dot8_e2m1_h2(wvs[r].y, h4, h5, h6, h7));\n\
+                         acc[r] = fmaf(sc0, __low2float(g0) + __high2float(g0), acc[r]);\n\
+                     }}\n\
+                     const float4 x4 = xf4[4], x5 = xf4[5], x6 = xf4[6], x7 = xf4[7];\n\
+                     const __half2 h8 = __floats2half2_rn(x4.x, x4.y), h9 = __floats2half2_rn(x4.z, x4.w);\n\
+                     const __half2 ha = __floats2half2_rn(x5.x, x5.y), hb = __floats2half2_rn(x5.z, x5.w);\n\
+                     const __half2 hc = __floats2half2_rn(x6.x, x6.y), hd = __floats2half2_rn(x6.z, x6.w);\n\
+                     const __half2 he = __floats2half2_rn(x7.x, x7.y), hf = __floats2half2_rn(x7.z, x7.w);\n\
+                     #pragma unroll\n\
+                     for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                         const float sc1 = (sc_rows[r] != nullptr) ? siphon_dsl::e4m3_to_f32(sc_rows[r][vec_idx * 2 + 1]) : 1.0f;\n\
+                         const __half2 g1 = __hadd2(siphon_dsl::dot8_e2m1_h2(wvs[r].z, h8, h9, ha, hb),\n\
+                                                    siphon_dsl::dot8_e2m1_h2(wvs[r].w, hc, hd, he, hf));\n\
+                         acc[r] = fmaf(sc1, __low2float(g1) + __high2float(g1), acc[r]);\n\
+                     }}\n\
+                 }};"
+            );
         }
-        QuantEncoding::Int4G32 | QuantEncoding::Int4G64 => {
-            "        auto accumulate_chunk = [&](uint4 wv, int vec_idx) {\n\
-                 const int col0 = vec_idx * 32;\n\
-                 const uint32_t words[4] = {wv.x, wv.y, wv.z, wv.w};\n\
-                 const size_t sc_idx = (expert_row_offset + static_cast<size_t>(row)) * static_cast<size_t>(K / 32) + static_cast<size_t>(vec_idx);\n\
-                 const float sc = (w_scales != nullptr) ? __half2float(reinterpret_cast<const __half*>(w_scales)[sc_idx]) : 1.0f;\n\
-                 float local_sum = 0.0f;\n\
+        QuantEncoding::Int4G64 => {
+            let _ = writeln!(
+                out,
+                "    // Vectorized affine Q4G64: half2 (scale, bias) per 64 weights; xsum shared across kRowsPerWarp rows.\n\
+                 const __half2* sb_rows[kRowsPerWarp];\n\
+                 const size_t sb_stride = static_cast<size_t>(K >> 6);\n\
                  #pragma unroll\n\
-                 for (int wi = 0; wi < 4; ++wi) {\n\
-                     const uint32_t wd = words[wi];\n\
+                 for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                     const size_t grow = expert_row_offset + static_cast<size_t>(row_live[r] ? (row_base + r) : 0);\n\
+                     sb_rows[r] = (w_scales != nullptr) ? (reinterpret_cast<const __half2*>(w_scales) + grow * sb_stride) : nullptr;\n\
+                 }}\n\
+                 auto accumulate_multi = [&](const uint4 (&wvs)[kRowsPerWarp], int vec_idx) {{\n\
+                     const float4* xf4 = reinterpret_cast<const float4*>(x_smem + vec_idx * 32);\n\
+                     const float4 x0 = xf4[0], x1 = xf4[1], x2 = xf4[2], x3 = xf4[3];\n\
+                     const float4 x4 = xf4[4], x5 = xf4[5], x6 = xf4[6], x7 = xf4[7];\n\
+                     const float xsum = (x0.x + x0.y + x0.z + x0.w) + (x1.x + x1.y + x1.z + x1.w) +\n\
+                                        (x2.x + x2.y + x2.z + x2.w) + (x3.x + x3.y + x3.z + x3.w) +\n\
+                                        (x4.x + x4.y + x4.z + x4.w) + (x5.x + x5.y + x5.z + x5.w) +\n\
+                                        (x6.x + x6.y + x6.z + x6.w) + (x7.x + x7.y + x7.z + x7.w);\n\
+                     const int g = vec_idx >> 1;\n\
                      #pragma unroll\n\
-                     for (int ni = 0; ni < 8; ++ni) {\n\
-                         const int q = static_cast<int>((wd >> (ni * 4)) & 0xfu) - 8;\n\
-                         local_sum = fmaf(static_cast<float>(q), x_smem[col0 + wi * 8 + ni], local_sum);\n\
-                     }\n\
-                 }\n\
-                 acc = fmaf(sc, local_sum, acc);\n\
-             };"
+                     for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                         const float2 sb = (sb_rows[r] != nullptr) ? __half22float2(sb_rows[r][g]) : make_float2(1.0f, -8.0f);\n\
+                         const float d = (siphon_dsl::dot8_q4_f4(wvs[r].x, x0, x1) + siphon_dsl::dot8_q4_f4(wvs[r].y, x2, x3)) +\n\
+                                         (siphon_dsl::dot8_q4_f4(wvs[r].z, x4, x5) + siphon_dsl::dot8_q4_f4(wvs[r].w, x6, x7));\n\
+                         acc[r] = fmaf(d, sb.x, fmaf(xsum, sb.y, acc[r]));\n\
+                     }}\n\
+                 }};"
+            );
+        }
+        QuantEncoding::Int4G32 => {
+            let _ = writeln!(
+                out,
+                "    // Vectorized symmetric Q4G32: half scale per 32 weights; -8 * xsum folded across kRowsPerWarp rows.\n\
+                 const __half* sc_rows[kRowsPerWarp];\n\
+                 const size_t sc_stride = static_cast<size_t>(K >> 5);\n\
+                 #pragma unroll\n\
+                 for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                     const size_t grow = expert_row_offset + static_cast<size_t>(row_live[r] ? (row_base + r) : 0);\n\
+                     sc_rows[r] = (w_scales != nullptr) ? (reinterpret_cast<const __half*>(w_scales) + grow * sc_stride) : nullptr;\n\
+                 }}\n\
+                 auto accumulate_multi = [&](const uint4 (&wvs)[kRowsPerWarp], int vec_idx) {{\n\
+                     const float4* xf4 = reinterpret_cast<const float4*>(x_smem + vec_idx * 32);\n\
+                     const float4 x0 = xf4[0], x1 = xf4[1], x2 = xf4[2], x3 = xf4[3];\n\
+                     const float4 x4 = xf4[4], x5 = xf4[5], x6 = xf4[6], x7 = xf4[7];\n\
+                     const float xsum = (x0.x + x0.y + x0.z + x0.w) + (x1.x + x1.y + x1.z + x1.w) +\n\
+                                        (x2.x + x2.y + x2.z + x2.w) + (x3.x + x3.y + x3.z + x3.w) +\n\
+                                        (x4.x + x4.y + x4.z + x4.w) + (x5.x + x5.y + x5.z + x5.w) +\n\
+                                        (x6.x + x6.y + x6.z + x6.w) + (x7.x + x7.y + x7.z + x7.w);\n\
+                     #pragma unroll\n\
+                     for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                         const float sc = (sc_rows[r] != nullptr) ? __half2float(sc_rows[r][vec_idx]) : 1.0f;\n\
+                         const float d = (siphon_dsl::dot8_q4_f4(wvs[r].x, x0, x1) + siphon_dsl::dot8_q4_f4(wvs[r].y, x2, x3)) +\n\
+                                         (siphon_dsl::dot8_q4_f4(wvs[r].z, x4, x5) + siphon_dsl::dot8_q4_f4(wvs[r].w, x6, x7));\n\
+                         acc[r] = fmaf(sc, fmaf(-8.0f, xsum, d), acc[r]);\n\
+                     }}\n\
+                 }};"
+            );
         }
         QuantEncoding::Mxfp8 | QuantEncoding::Fp8E4m3 => {
-            let scale_expr = if weight_enc == QuantEncoding::Mxfp8 {
-                "const size_t sc_idx = (expert_row_offset + static_cast<size_t>(row)) * static_cast<size_t>(K / 32) + static_cast<size_t>(vec_idx >> 1);\n\
-                 const float sc = (w_scales != nullptr) ? siphon_dsl::ue8m0_to_f32(w_scales[sc_idx]) : 1.0f;"
+            let is_mx = weight_enc == QuantEncoding::Mxfp8;
+            let sc_decl = if is_mx {
+                "const uint8_t* sc_rows[kRowsPerWarp];\n\
+                 const size_t sc_stride = static_cast<size_t>(K >> 5);\n\
+                 #pragma unroll\n\
+                 for (int r = 0; r < kRowsPerWarp; ++r) {\n\
+                     const size_t grow = expert_row_offset + static_cast<size_t>(row_live[r] ? (row_base + r) : 0);\n\
+                     sc_rows[r] = (w_scales != nullptr) ? (w_scales + grow * sc_stride) : nullptr;\n\
+                 }"
             } else {
-                "const float sc = 1.0f;"
+                ""
+            };
+            let sc_apply = if is_mx {
+                "const float sc = (sc_rows[r] != nullptr) ? siphon_dsl::ue8m0_to_f32(sc_rows[r][vec_idx >> 1]) : 1.0f;\n\
+                 acc[r] = fmaf(sc, d, acc[r]);"
+            } else {
+                "acc[r] += d;"
             };
             let _ = writeln!(
                 out,
-                "        auto accumulate_chunk = [&](uint4 wv, int vec_idx) {{\n\
-                     const int col0 = vec_idx * 16;\n\
-                     const uint32_t words[4] = {{wv.x, wv.y, wv.z, wv.w}};\n\
-                     {scale_expr}\n\
-                     float local_sum = 0.0f;\n\
+                "    // Vectorized FP8/MXFP8: 1 uint4 = 16 E4M3 weights decoded via hardware e4m3x2_to_float2.\n\
+                 {sc_decl}\n\
+                 auto accumulate_multi = [&](const uint4 (&wvs)[kRowsPerWarp], int vec_idx) {{\n\
+                     const float4* xf4 = reinterpret_cast<const float4*>(x_smem + vec_idx * 16);\n\
+                     const float4 x0 = xf4[0], x1 = xf4[1], x2 = xf4[2], x3 = xf4[3];\n\
                      #pragma unroll\n\
-                     for (int wi = 0; wi < 4; ++wi) {{\n\
-                         const uint32_t wd = words[wi];\n\
-                         #pragma unroll\n\
-                         for (int bi = 0; bi < 4; ++bi) {{\n\
-                             const float wf = siphon_dsl::e4m3_to_f32(static_cast<uint8_t>((wd >> (bi * 8)) & 0xffu));\n\
-                             local_sum = fmaf(wf, x_smem[col0 + wi * 4 + bi], local_sum);\n\
-                         }}\n\
+                     for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                         const float d = (siphon_dsl::dot4_e4m3_f4(wvs[r].x, x0) + siphon_dsl::dot4_e4m3_f4(wvs[r].y, x1)) +\n\
+                                         (siphon_dsl::dot4_e4m3_f4(wvs[r].z, x2) + siphon_dsl::dot4_e4m3_f4(wvs[r].w, x3));\n\
+                         {sc_apply}\n\
                      }}\n\
-                     acc = fmaf(sc, local_sum, acc);\n\
                  }};"
             );
-            ""
         }
         QuantEncoding::Bf16 | QuantEncoding::F16 => {
             let pair_conv = if weight_enc == QuantEncoding::Bf16 {
-                "const float2 wf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&words[wi]));"
+                "__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wd))"
             } else {
-                "const float2 wf = __half22float2(*reinterpret_cast<const __half2*>(&words[wi]));"
+                "__half22float2(*reinterpret_cast<const __half2*>(&wd))"
             };
             let _ = writeln!(
                 out,
-                "        auto accumulate_chunk = [&](uint4 wv, int vec_idx) {{\n\
-                     const int col0 = vec_idx * 8;\n\
-                     const uint32_t words[4] = {{wv.x, wv.y, wv.z, wv.w}};\n\
+                "    auto accumulate_multi = [&](const uint4 (&wvs)[kRowsPerWarp], int vec_idx) {{\n\
+                     const float4* xf4 = reinterpret_cast<const float4*>(x_smem + vec_idx * 8);\n\
+                     const float4 x0 = xf4[0], x1 = xf4[1];\n\
                      #pragma unroll\n\
-                     for (int wi = 0; wi < 4; ++wi) {{\n\
-                         {pair_conv}\n\
-                         acc = fmaf(wf.x, x_smem[col0 + wi * 2], acc);\n\
-                         acc = fmaf(wf.y, x_smem[col0 + wi * 2 + 1], acc);\n\
+                     for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                         uint32_t wd = wvs[r].x; float2 wf = {pair_conv}; acc[r] = fmaf(wf.x, x0.x, fmaf(wf.y, x0.y, acc[r]));\n\
+                         wd = wvs[r].y; wf = {pair_conv}; acc[r] = fmaf(wf.x, x0.z, fmaf(wf.y, x0.w, acc[r]));\n\
+                         wd = wvs[r].z; wf = {pair_conv}; acc[r] = fmaf(wf.x, x1.x, fmaf(wf.y, x1.y, acc[r]));\n\
+                         wd = wvs[r].w; wf = {pair_conv}; acc[r] = fmaf(wf.x, x1.z, fmaf(wf.y, x1.w, acc[r]));\n\
                      }}\n\
                  }};"
             );
-            ""
         }
         QuantEncoding::F32 | QuantEncoding::I32 | QuantEncoding::U32 | QuantEncoding::U64 => {
-            "        auto accumulate_chunk = [&](uint4 wv, int vec_idx) {\n\
-                 const int col0 = vec_idx * 4;\n\
-                 const float4 wf = *reinterpret_cast<const float4*>(&wv);\n\
-                 acc = fmaf(wf.x, x_smem[col0 + 0], acc);\n\
-                 acc = fmaf(wf.y, x_smem[col0 + 1], acc);\n\
-                 acc = fmaf(wf.z, x_smem[col0 + 2], acc);\n\
-                 acc = fmaf(wf.w, x_smem[col0 + 3], acc);\n\
-             };"
+            let _ = writeln!(
+                out,
+                "    auto accumulate_multi = [&](const uint4 (&wvs)[kRowsPerWarp], int vec_idx) {{\n\
+                     const float4 x0 = *reinterpret_cast<const float4*>(x_smem + vec_idx * 4);\n\
+                     #pragma unroll\n\
+                     for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                         const float4 wf = *reinterpret_cast<const float4*>(&wvs[r]);\n\
+                         acc[r] = fmaf(wf.x, x0.x, fmaf(wf.y, x0.y, fmaf(wf.z, x0.z, fmaf(wf.w, x0.w, acc[r]))));\n\
+                     }}\n\
+                 }};"
+            );
         }
-    };
-
-    if !dot_lambda.is_empty() {
-        let _ = writeln!(out, "{dot_lambda}");
     }
 
     let _ = writeln!(
         out,
-        "        #pragma unroll\n\
+        "    #pragma unroll\n\
          for (int s = 0; s < kPreloadStages; ++s) {{\n\
              const int idx = vec_begin + s * 32 + lane;\n\
              if (idx < vec_end) {{\n\
-                 accumulate_chunk(w_preload[r][s], idx);\n\
+                 uint4 wvs[kRowsPerWarp];\n\
+                 #pragma unroll\n\
+                 for (int r = 0; r < kRowsPerWarp; ++r) wvs[r] = w_preload[r][s];\n\
+                 accumulate_multi(wvs, idx);\n\
              }}\n\
          }}\n\
          for (int idx = vec_begin + kPreloadStages * 32 + lane; idx < vec_end; idx += 32) {{\n\
-             uint4 wv = {load_call};\n\
-             accumulate_chunk(wv, idx);\n\
+             uint4 wvs[kRowsPerWarp];\n\
+             #pragma unroll\n\
+             for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                 wvs[r] = row_live[r] ? {load_call} : make_uint4(0, 0, 0, 0);\n\
+             }}\n\
+             accumulate_multi(wvs, idx);\n\
          }}"
     );
+}
+
+fn pick_cuda_warp_grid(m_tiles: u32, n_tiles: u32, num_warps: u32) -> (u32, u32) {
+    let mut best = (1u32, 1u32);
+    let mut best_prod = 1u32;
+    for wm in 1..=m_tiles {
+        if !m_tiles.is_multiple_of(wm) {
+            continue;
+        }
+        for wn in 1..=n_tiles {
+            if !n_tiles.is_multiple_of(wn) {
+                continue;
+            }
+            let prod = wm * wn;
+            if prod <= num_warps
+                && (prod > best_prod
+                    || (prod == best_prod && wm.abs_diff(wn) < best.0.abs_diff(best.1)))
+            {
+                best = (wm, wn);
+                best_prod = prod;
+            }
+        }
+    }
+    best
 }
 
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "Passes unpacked KernelBody::TiledGemm fields directly for CUDA MMA codegen."
+    reason = "Passes unpacked KernelBody::TiledGemm fields directly for multi-fragment CUDA MMA codegen."
 )]
 fn emit_tiled_gemm(
     out: &mut String,
@@ -1538,10 +1672,17 @@ fn emit_tiled_gemm(
             req,
         );
     }
-    let tm = sched.tile_m.max(16);
-    let tn = sched.tile_n.max(16);
-    let tk = sched.tile_k.max(16);
-    let stages = sched.stages.max(1);
+    let tm = (sched.tile_m.clamp(16, 64) / 16) * 16;
+    let tn = (sched.tile_n.clamp(16, 64) / 8) * 8;
+    let tk = (sched.tile_k.clamp(16, 32) / 16) * 16;
+    let stages = sched.stages.clamp(1, 3);
+    let num_warps = (sched.block_threads / 32).max(1);
+    let (warp_rows, warp_cols) = pick_cuda_warp_grid(tm / 16, tn / 8, num_warps);
+    let sub_m = (tm / 16) / warp_rows;
+    let sub_n = (tn / 8) / warp_cols;
+    let active_warps = warp_rows * warp_cols;
+    let stride_k = tk + 8;
+
     let grid_x = (n as u32).div_ceil(tn);
     let grid_y = (m as u32).div_ceil(tm);
     let grid_z = sched.split_k;
@@ -1583,7 +1724,9 @@ fn emit_tiled_gemm(
     params.push("int K".to_owned());
     params.push("int pdl_active".to_owned());
 
-    let use_cp_async = sched.load_policy == LoadPolicy::CpAsync && stages >= 2;
+    let can_cp_async = matches!(act_enc, QuantEncoding::Bf16 | QuantEncoding::F16)
+        && matches!(weight_enc, QuantEncoding::Bf16 | QuantEncoding::F16);
+    let use_cp_async = sched.load_policy == LoadPolicy::CpAsync && stages >= 2 && can_cp_async;
     let mma_call = match sched.mma {
         MmaInst::CudaM16n8k16F16 => "siphon_dsl::mma_f16_m16n8k16",
         _ => "siphon_dsl::mma_bf16_m16n8k16",
@@ -1601,8 +1744,13 @@ fn emit_tiled_gemm(
         "    constexpr int kTileM = {tm};\n\
          constexpr int kTileN = {tn};\n\
          constexpr int kTileK = {tk};\n\
+         constexpr int kStrideK = {stride_k};\n\
          constexpr int kStages = {stages};\n\
          constexpr int kBlockThreads = {};\n\
+         constexpr int kSubM = {sub_m};\n\
+         constexpr int kSubN = {sub_n};\n\
+         constexpr int kWnGrid = {warp_cols};\n\
+         constexpr int kActiveWarps = {active_warps};\n\
          constexpr int kDefaultM = {m};\n\
          constexpr int kDefaultN = {n};\n\
          constexpr int kDefaultK = {k};\n\
@@ -1612,8 +1760,8 @@ fn emit_tiled_gemm(
          const int tid = static_cast<int>(threadIdx.x);\n\
          const int warp = tid >> 5;\n\
          const int lane = tid & 31;\n\
-         __shared__ alignas(16) uint16_t smem_a[kStages][kTileM * kTileK];\n\
-         __shared__ alignas(16) uint16_t smem_b[kStages][kTileN * kTileK];",
+         __shared__ alignas(16) uint16_t smem_a[kStages][kTileM * kStrideK];\n\
+         __shared__ alignas(16) uint16_t smem_b[kStages][kTileN * kStrideK];",
         sched.block_threads
     );
 
@@ -1626,15 +1774,17 @@ fn emit_tiled_gemm(
     if use_cp_async {
         let _ = writeln!(
             out,
-            "\n    // Multi-stage cp.async.cg.shared.global software pipeline ({stages} stages).\n\
+            "\n    // Multi-stage cp.async.cg.shared.global software pipeline ({stages} stages, bank-conflict-free kStrideK).\n\
              auto issue_stage = [&](int stage, int k0) {{\n\
                  const int total_a_vecs = (kTileM * kTileK) / 8;\n\
                  for (int v = tid; v < total_a_vecs; v += kBlockThreads) {{\n\
                      const int r = (v * 8) / kTileK;\n\
                      const int c = (v * 8) % kTileK;\n\
                      if (tile_m0 + r < M && k0 + c + 8 <= K) {{\n\
-                         const uint16_t* src = reinterpret_cast<const uint16_t*>(a) + (tile_m0 + r) * K + (k0 + c);\n\
-                         siphon_dsl::cp_async16_cg(&smem_a[stage][r * kTileK + c], src);\n\
+                         const uint16_t* src = reinterpret_cast<const uint16_t*>(a) + static_cast<size_t>(tile_m0 + r) * K + (k0 + c);\n\
+                         siphon_dsl::cp_async16_cg(&smem_a[stage][r * kStrideK + c], src);\n\
+                     }} else {{\n\
+                         *reinterpret_cast<uint4*>(&smem_a[stage][r * kStrideK + c]) = make_uint4(0, 0, 0, 0);\n\
                      }}\n\
                  }}\n\
                  const int total_b_vecs = (kTileN * kTileK) / 8;\n\
@@ -1642,8 +1792,10 @@ fn emit_tiled_gemm(
                      const int r = (v * 8) / kTileK;\n\
                      const int c = (v * 8) % kTileK;\n\
                      if (tile_n0 + r < N && k0 + c + 8 <= K) {{\n\
-                         const uint16_t* src = reinterpret_cast<const uint16_t*>(b) + (tile_n0 + r) * K + (k0 + c);\n\
-                         siphon_dsl::cp_async16_cg(&smem_b[stage][r * kTileK + c], src);\n\
+                         const uint16_t* src = reinterpret_cast<const uint16_t*>(b) + static_cast<size_t>(tile_n0 + r) * K + (k0 + c);\n\
+                         siphon_dsl::cp_async16_cg(&smem_b[stage][r * kStrideK + c], src);\n\
+                     }} else {{\n\
+                         *reinterpret_cast<uint4*>(&smem_b[stage][r * kStrideK + c]) = make_uint4(0, 0, 0, 0);\n\
                      }}\n\
                  }}\n\
                  siphon_dsl::cp_async_commit();\n\
@@ -1657,20 +1809,40 @@ fn emit_tiled_gemm(
              }}"
         );
     } else {
+        let a_to_u16 = match act_enc {
+            QuantEncoding::Bf16 | QuantEncoding::F16 => {
+                "reinterpret_cast<const uint16_t*>(a)[static_cast<size_t>(tile_m0 + r) * K + (k0 + c)]"
+            }
+            QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => {
+                "__bfloat16_as_ushort(__float2bfloat16_rn(siphon_dsl::e4m3_to_f32(reinterpret_cast<const uint8_t*>(a)[static_cast<size_t>(tile_m0 + r) * K + (k0 + c)])))"
+            }
+            _ => {
+                "__bfloat16_as_ushort(__float2bfloat16_rn(static_cast<float>(a[static_cast<size_t>(tile_m0 + r) * K + (k0 + c)])))"
+            }
+        };
+        let b_to_u16 = match weight_enc {
+            QuantEncoding::Bf16 | QuantEncoding::F16 => {
+                "reinterpret_cast<const uint16_t*>(b)[static_cast<size_t>(tile_n0 + r) * K + (k0 + c)]"
+            }
+            QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => {
+                "__bfloat16_as_ushort(__float2bfloat16_rn(siphon_dsl::e4m3_to_f32(reinterpret_cast<const uint8_t*>(b)[static_cast<size_t>(tile_n0 + r) * K + (k0 + c)])))"
+            }
+            _ => {
+                "__bfloat16_as_ushort(__float2bfloat16_rn(static_cast<float>(b[static_cast<size_t>(tile_n0 + r) * K + (k0 + c)])))"
+            }
+        };
         let _ = writeln!(
             out,
             "\n    auto load_stage_sync = [&](int stage, int k0) {{\n\
                  for (int idx = tid; idx < kTileM * kTileK; idx += kBlockThreads) {{\n\
                      const int r = idx / kTileK;\n\
                      const int c = idx % kTileK;\n\
-                     smem_a[stage][idx] = (tile_m0 + r < M && k0 + c < K)\n\
-                         ? reinterpret_cast<const uint16_t*>(a)[(tile_m0 + r) * K + (k0 + c)] : 0u;\n\
+                     smem_a[stage][r * kStrideK + c] = (tile_m0 + r < M && k0 + c < K) ? ({a_to_u16}) : 0u;\n\
                  }}\n\
                  for (int idx = tid; idx < kTileN * kTileK; idx += kBlockThreads) {{\n\
                      const int r = idx / kTileK;\n\
                      const int c = idx % kTileK;\n\
-                     smem_b[stage][idx] = (tile_n0 + r < N && k0 + c < K)\n\
-                         ? reinterpret_cast<const uint16_t*>(b)[(tile_n0 + r) * K + (k0 + c)] : 0u;\n\
+                     smem_b[stage][r * kStrideK + c] = (tile_n0 + r < N && k0 + c < K) ? ({b_to_u16}) : 0u;\n\
                  }}\n\
                  __syncthreads();\n\
              }};\n\
@@ -1680,9 +1852,16 @@ fn emit_tiled_gemm(
 
     let _ = writeln!(
         out,
-        "\n    float acc[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};\n\
-         const int warp_m = (warp / 2) * 16;\n\
-         const int warp_n = (warp % 2) * 8;\n\
+        "\n    float acc[kSubM][kSubN][4];\n\
+         #pragma unroll\n\
+         for (int mi = 0; mi < kSubM; ++mi) {{\n\
+             #pragma unroll\n\
+             for (int ni = 0; ni < kSubN; ++ni) {{\n\
+                 acc[mi][ni][0] = 0.0f; acc[mi][ni][1] = 0.0f; acc[mi][ni][2] = 0.0f; acc[mi][ni][3] = 0.0f;\n\
+             }}\n\
+         }}\n\
+         const int warp_m0 = (warp / kWnGrid) * (kSubM * 16);\n\
+         const int warp_n0 = (warp % kWnGrid) * (kSubN * 8);\n\
          for (int kt = 0; kt < num_k_tiles; ++kt) {{\n\
              const int stage = kt % kStages;"
     );
@@ -1711,31 +1890,56 @@ fn emit_tiled_gemm(
     ) {
         let _ = writeln!(
             out,
-            "        #pragma unroll\n\
-             for (int kk = 0; kk < kTileK; kk += 16) {{\n\
-                 const int a_row0 = (warp_m + (lane >> 2)) % kTileM;\n\
-                 const int a_row1 = (warp_m + (lane >> 2) + 8) % kTileM;\n\
-                 const int a_col0 = kk + (lane & 3) * 2;\n\
-                 const int a_col1 = a_col0 + 8;\n\
-                 const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&smem_a[stage][a_row0 * kTileK + a_col0]);\n\
-                 const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&smem_a[stage][a_row1 * kTileK + a_col0]);\n\
-                 const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&smem_a[stage][a_row0 * kTileK + a_col1]);\n\
-                 const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&smem_a[stage][a_row1 * kTileK + a_col1]);\n\
-                 const int b_row = (warp_n + (lane >> 2)) % kTileN;\n\
-                 const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&smem_b[stage][b_row * kTileK + a_col0]);\n\
-                 const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&smem_b[stage][b_row * kTileK + a_col1]);\n\
-                 {mma_call}(acc, a0, a1, a2, a3, b0, b1);\n\
+            "        if (warp < kActiveWarps) {{\n\
+                 #pragma unroll\n\
+                 for (int kk = 0; kk < kTileK; kk += 16) {{\n\
+                     const int a_col0 = kk + (lane & 3) * 2;\n\
+                     const int a_col1 = a_col0 + 8;\n\
+                     uint32_t fa0[kSubM], fa1[kSubM], fa2[kSubM], fa3[kSubM];\n\
+                     #pragma unroll\n\
+                     for (int mi = 0; mi < kSubM; ++mi) {{\n\
+                         const int r0 = warp_m0 + mi * 16 + (lane >> 2);\n\
+                         const int r1 = r0 + 8;\n\
+                         fa0[mi] = *reinterpret_cast<const uint32_t*>(&smem_a[stage][r0 * kStrideK + a_col0]);\n\
+                         fa1[mi] = *reinterpret_cast<const uint32_t*>(&smem_a[stage][r1 * kStrideK + a_col0]);\n\
+                         fa2[mi] = *reinterpret_cast<const uint32_t*>(&smem_a[stage][r0 * kStrideK + a_col1]);\n\
+                         fa3[mi] = *reinterpret_cast<const uint32_t*>(&smem_a[stage][r1 * kStrideK + a_col1]);\n\
+                     }}\n\
+                     #pragma unroll\n\
+                     for (int ni = 0; ni < kSubN; ++ni) {{\n\
+                         const int b_row = warp_n0 + ni * 8 + (lane >> 2);\n\
+                         const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&smem_b[stage][b_row * kStrideK + a_col0]);\n\
+                         const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&smem_b[stage][b_row * kStrideK + a_col1]);\n\
+                         #pragma unroll\n\
+                         for (int mi = 0; mi < kSubM; ++mi) {{\n\
+                             {mma_call}(acc[mi][ni], fa0[mi], fa1[mi], fa2[mi], fa3[mi], b0, b1);\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
              }}"
         );
     } else {
         let _ = writeln!(
             out,
-            "        for (int kk = 0; kk < kTileK; ++kk) {{\n\
-                 const int r0 = (warp_m + (lane >> 2)) % kTileM;\n\
-                 const int c0 = (warp_n + (lane & 3) * 2) % kTileN;\n\
-                 const float av = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&smem_a[stage][r0 * kTileK + kk]));\n\
-                 const float bv = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&smem_b[stage][c0 * kTileK + kk]));\n\
-                 acc[0] = fmaf(av, bv, acc[0]);\n\
+            "        if (warp < kActiveWarps) {{\n\
+                 #pragma unroll\n\
+                 for (int mi = 0; mi < kSubM; ++mi) {{\n\
+                     #pragma unroll\n\
+                     for (int ni = 0; ni < kSubN; ++ni) {{\n\
+                         const int out_rows[2] = {{warp_m0 + mi * 16 + (lane >> 2), warp_m0 + mi * 16 + (lane >> 2) + 8}};\n\
+                         const int out_cols[2] = {{warp_n0 + ni * 8 + (lane & 3) * 2, warp_n0 + ni * 8 + (lane & 3) * 2 + 1}};\n\
+                         for (int kk = 0; kk < kTileK; ++kk) {{\n\
+                             const float a0 = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&smem_a[stage][out_rows[0] * kStrideK + kk]));\n\
+                             const float a1 = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&smem_a[stage][out_rows[1] * kStrideK + kk]));\n\
+                             const float b0 = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&smem_b[stage][out_cols[0] * kStrideK + kk]));\n\
+                             const float b1 = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&smem_b[stage][out_cols[1] * kStrideK + kk]));\n\
+                             acc[mi][ni][0] = fmaf(a0, b0, acc[mi][ni][0]);\n\
+                             acc[mi][ni][1] = fmaf(a0, b1, acc[mi][ni][1]);\n\
+                             acc[mi][ni][2] = fmaf(a1, b0, acc[mi][ni][2]);\n\
+                             acc[mi][ni][3] = fmaf(a1, b1, acc[mi][ni][3]);\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
              }}"
         );
     }
@@ -1744,18 +1948,23 @@ fn emit_tiled_gemm(
 
     let _ = writeln!(
         out,
-        "\n    // Store 16x8 MMA fragment accumulators with fused epilogue.\n\
-         const int out_rows[2] = {{tile_m0 + warp_m + (lane >> 2), tile_m0 + warp_m + (lane >> 2) + 8}};\n\
-         const int out_cols[2] = {{tile_n0 + warp_n + (lane & 3) * 2, tile_n0 + warp_n + (lane & 3) * 2 + 1}};\n\
-         #pragma unroll\n\
-         for (int ri = 0; ri < 2; ++ri) {{\n\
+        "\n    // Store all kSubM x kSubN 16x8 MMA fragment accumulators with fused epilogue.\n\
+         if (warp < kActiveWarps) {{\n\
              #pragma unroll\n\
-             for (int ci = 0; ci < 2; ++ci) {{\n\
-                 const int r = out_rows[ri];\n\
-                 const int c = out_cols[ci];\n\
-                 if (r < M && c < N) {{\n\
-                     const int out_idx = r * N + c;\n\
-                     float val = acc[ri * 2 + ci];"
+             for (int mi = 0; mi < kSubM; ++mi) {{\n\
+                 const int out_rows[2] = {{tile_m0 + warp_m0 + mi * 16 + (lane >> 2), tile_m0 + warp_m0 + mi * 16 + (lane >> 2) + 8}};\n\
+                 #pragma unroll\n\
+                 for (int ni = 0; ni < kSubN; ++ni) {{\n\
+                     const int out_cols[2] = {{tile_n0 + warp_n0 + ni * 8 + (lane & 3) * 2, tile_n0 + warp_n0 + ni * 8 + (lane & 3) * 2 + 1}};\n\
+                     #pragma unroll\n\
+                     for (int ri = 0; ri < 2; ++ri) {{\n\
+                         #pragma unroll\n\
+                         for (int ci = 0; ci < 2; ++ci) {{\n\
+                             const int r = out_rows[ri];\n\
+                             const int c = out_cols[ci];\n\
+                             if (r < M && c < N) {{\n\
+                                 const int out_idx = r * N + c;\n\
+                                 float val = acc[mi][ni][ri * 2 + ci];"
     );
     let epilogue_ctx = EpilogueContext {
         acc: "val",
@@ -1768,10 +1977,13 @@ fn emit_tiled_gemm(
         out_scale_buf: "nullptr",
         out_idx: "out_idx",
         default_out_enc: effective_out_enc,
-        indent: "                    ",
+        indent: "                                ",
     };
     out.push_str(&emit_cuda_epilogue(&program.epilogue, &epilogue_ctx));
-    let _ = writeln!(out, "                }}\n            }}\n        }}\n}}");
+    let _ = writeln!(
+        out,
+        "                            }}\n                        }}\n                    }}\n                }}\n            }}\n        }}\n}}"
+    );
 
     [grid_x, grid_y, grid_z]
 }
@@ -2380,6 +2592,17 @@ fn emit_swiglu_fused(
         let _ = writeln!(out, "    (void)pdl_active;");
     }
 
+    let stream_load_gate = if sched.load_policy == LoadPolicy::EvictFirstL2 {
+        "siphon_dsl::load_weight_evict(wg_rows[r] + idx, l2_policy)"
+    } else {
+        "siphon_dsl::load_weight_stream(wg_rows[r] + idx)"
+    };
+    let stream_load_up = if sched.load_policy == LoadPolicy::EvictFirstL2 {
+        "siphon_dsl::load_weight_evict(wu_rows[r] + idx, l2_policy)"
+    } else {
+        "siphon_dsl::load_weight_stream(wu_rows[r] + idx)"
+    };
+
     let _ = writeln!(
         out,
         "    extern __shared__ float x_smem[];\n\
@@ -2387,49 +2610,33 @@ fn emit_swiglu_fused(
              x_smem[i] = siphon_dsl::load_act_f32(x, i);\n\
          }}\n\
          __syncthreads();\n\
+         bool row_live[kRowsPerWarp];\n\
+         const uint4* wg_rows[kRowsPerWarp];\n\
+         const uint4* wu_rows[kRowsPerWarp];\n\
+         float acc_g[kRowsPerWarp];\n\
+         float acc_u[kRowsPerWarp];\n\
          #pragma unroll\n\
          for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
              const int row = row_base + r;\n\
-             if (row >= intermediate) continue;\n\
-             const uint4* wg_vec = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(w_gate) + static_cast<size_t>(row) * row_bytes);\n\
-             const uint4* wu_vec = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(w_up) + static_cast<size_t>(row) * row_bytes);\n\
-             float acc_g = 0.0f;\n\
-             float acc_u = 0.0f;\n\
-             auto dot_nvfp4 = [&](uint4 wv, const uint8_t* scales, int vec_idx) -> float {{\n\
-                 const int col0 = vec_idx * 32;\n\
-                 const uint32_t words[4] = {{wv.x, wv.y, wv.z, wv.w}};\n\
-                 const size_t sb = static_cast<size_t>(row) * static_cast<size_t>(hidden / 16) + static_cast<size_t>(vec_idx * 2);\n\
-                 const float sc0 = scales ? siphon_dsl::e4m3_to_f32(scales[sb]) : 1.0f;\n\
-                 const float sc1 = scales ? siphon_dsl::e4m3_to_f32(scales[sb + 1]) : 1.0f;\n\
-                 __half2 g0 = __float2half2_rn(0.0f);\n\
-                 __half2 g1 = __float2half2_rn(0.0f);\n\
-                 #pragma unroll\n\
-                 for (int wi = 0; wi < 4; ++wi) {{\n\
-                     const uint32_t wd = words[wi];\n\
-                     #pragma unroll\n\
-                     for (int bi = 0; bi < 4; ++bi) {{\n\
-                         const int c = col0 + wi * 8 + bi * 2;\n\
-                         const __half2 wh = siphon_dsl::e2m1x2_to_half2((wd >> (bi * 8)) & 0xffu);\n\
-                         const __half2 xh = __floats2half2_rn(x_smem[c], x_smem[c + 1]);\n\
-                         if (wi < 2) g0 = __hfma2(wh, xh, g0); else g1 = __hfma2(wh, xh, g1);\n\
-                     }}\n\
-                 }}\n\
-                 return fmaf(sc1, __low2float(g1) + __high2float(g1), sc0 * (__low2float(g0) + __high2float(g0)));\n\
-             }};\n\
-             #pragma unroll\n\
-             for (int s = 0; s < kPreloadStages; ++s) {{\n\
-                 const int idx = s * 32 + lane;\n\
-                 if (idx < vecs_per_row) {{\n\
-                     acc_g += dot_nvfp4(wg_pre[r][s], gate_scales, idx);\n\
-                     acc_u += dot_nvfp4(wu_pre[r][s], up_scales, idx);\n\
-                 }}\n\
-             }}\n\
-             for (int idx = kPreloadStages * 32 + lane; idx < vecs_per_row; idx += 32) {{\n\
-                 acc_g += dot_nvfp4({load_gate}, gate_scales, idx);\n\
-                 acc_u += dot_nvfp4({load_up}, up_scales, idx);\n\
-             }}\n\
-             float gate_val = siphon_dsl::warp_reduce_sum(acc_g) * (gate_outer ? gate_outer[row] : 1.0f);\n\
-             float val = siphon_dsl::warp_reduce_sum(acc_u);\n\
+             row_live[r] = row < intermediate;\n\
+             const size_t rr = static_cast<size_t>(row_live[r] ? row : 0);\n\
+             wg_rows[r] = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(w_gate) + rr * row_bytes);\n\
+             wu_rows[r] = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(w_up) + rr * row_bytes);\n\
+             acc_g[r] = 0.0f;\n\
+             acc_u[r] = 0.0f;\n\
+         }}"
+    );
+
+    emit_cuda_swiglu_chunk_body(out, weight_enc, stream_load_gate, stream_load_up);
+
+    let _ = writeln!(
+        out,
+        "    #pragma unroll\n\
+         for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+             if (!row_live[r]) continue;\n\
+             const int row = row_base + r;\n\
+             float gate_val = siphon_dsl::warp_reduce_sum(acc_g[r]) * (gate_outer ? gate_outer[row] : 1.0f);\n\
+             float val = siphon_dsl::warp_reduce_sum(acc_u[r]);\n\
              const float outer_scale = up_outer ? up_outer[row] : 1.0f;"
     );
 
@@ -2454,6 +2661,247 @@ fn emit_swiglu_fused(
     out.push_str(&emit_cuda_epilogue(&program.epilogue, &epilogue_ctx));
     let _ = writeln!(out, "        }}\n    }}\n}}");
     [grid_x, 1, 1]
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Emits vectorized multi-row fused gate+up CUDA dot-product templates for each QuantEncoding."
+)]
+fn emit_cuda_swiglu_chunk_body(
+    out: &mut String,
+    weight_enc: QuantEncoding,
+    load_gate: &str,
+    load_up: &str,
+) {
+    match weight_enc {
+        QuantEncoding::Nvfp4 => {
+            let _ = writeln!(
+                out,
+                "    const uint8_t* sg_rows[kRowsPerWarp];\n\
+                 const uint8_t* su_rows[kRowsPerWarp];\n\
+                 const size_t sc_stride = static_cast<size_t>(hidden >> 4);\n\
+                 #pragma unroll\n\
+                 for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                     const size_t rr = static_cast<size_t>(row_live[r] ? (row_base + r) : 0);\n\
+                     sg_rows[r] = (gate_scales != nullptr) ? (gate_scales + rr * sc_stride) : nullptr;\n\
+                     su_rows[r] = (up_scales != nullptr) ? (up_scales + rr * sc_stride) : nullptr;\n\
+                 }}\n\
+                 auto accumulate_multi = [&](const uint4 (&wgs)[kRowsPerWarp], const uint4 (&wus)[kRowsPerWarp], int vec_idx) {{\n\
+                     const float4* xf4 = reinterpret_cast<const float4*>(x_smem + vec_idx * 32);\n\
+                     const float4 x0 = xf4[0], x1 = xf4[1], x2 = xf4[2], x3 = xf4[3];\n\
+                     const __half2 h0 = __floats2half2_rn(x0.x, x0.y), h1 = __floats2half2_rn(x0.z, x0.w);\n\
+                     const __half2 h2 = __floats2half2_rn(x1.x, x1.y), h3 = __floats2half2_rn(x1.z, x1.w);\n\
+                     const __half2 h4 = __floats2half2_rn(x2.x, x2.y), h5 = __floats2half2_rn(x2.z, x2.w);\n\
+                     const __half2 h6 = __floats2half2_rn(x3.x, x3.y), h7 = __floats2half2_rn(x3.z, x3.w);\n\
+                     #pragma unroll\n\
+                     for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                         const float sg0 = (sg_rows[r] != nullptr) ? siphon_dsl::e4m3_to_f32(sg_rows[r][vec_idx * 2]) : 1.0f;\n\
+                         const float su0 = (su_rows[r] != nullptr) ? siphon_dsl::e4m3_to_f32(su_rows[r][vec_idx * 2]) : 1.0f;\n\
+                         const __half2 g0 = __hadd2(siphon_dsl::dot8_e2m1_h2(wgs[r].x, h0, h1, h2, h3),\n\
+                                                    siphon_dsl::dot8_e2m1_h2(wgs[r].y, h4, h5, h6, h7));\n\
+                         const __half2 u0 = __hadd2(siphon_dsl::dot8_e2m1_h2(wus[r].x, h0, h1, h2, h3),\n\
+                                                    siphon_dsl::dot8_e2m1_h2(wus[r].y, h4, h5, h6, h7));\n\
+                         acc_g[r] = fmaf(sg0, __low2float(g0) + __high2float(g0), acc_g[r]);\n\
+                         acc_u[r] = fmaf(su0, __low2float(u0) + __high2float(u0), acc_u[r]);\n\
+                     }}\n\
+                     const float4 x4 = xf4[4], x5 = xf4[5], x6 = xf4[6], x7 = xf4[7];\n\
+                     const __half2 h8 = __floats2half2_rn(x4.x, x4.y), h9 = __floats2half2_rn(x4.z, x4.w);\n\
+                     const __half2 ha = __floats2half2_rn(x5.x, x5.y), hb = __floats2half2_rn(x5.z, x5.w);\n\
+                     const __half2 hc = __floats2half2_rn(x6.x, x6.y), hd = __floats2half2_rn(x6.z, x6.w);\n\
+                     const __half2 he = __floats2half2_rn(x7.x, x7.y), hf = __floats2half2_rn(x7.z, x7.w);\n\
+                     #pragma unroll\n\
+                     for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                         const float sg1 = (sg_rows[r] != nullptr) ? siphon_dsl::e4m3_to_f32(sg_rows[r][vec_idx * 2 + 1]) : 1.0f;\n\
+                         const float su1 = (su_rows[r] != nullptr) ? siphon_dsl::e4m3_to_f32(su_rows[r][vec_idx * 2 + 1]) : 1.0f;\n\
+                         const __half2 g1 = __hadd2(siphon_dsl::dot8_e2m1_h2(wgs[r].z, h8, h9, ha, hb),\n\
+                                                    siphon_dsl::dot8_e2m1_h2(wgs[r].w, hc, hd, he, hf));\n\
+                         const __half2 u1 = __hadd2(siphon_dsl::dot8_e2m1_h2(wus[r].z, h8, h9, ha, hb),\n\
+                                                    siphon_dsl::dot8_e2m1_h2(wus[r].w, hc, hd, he, hf));\n\
+                         acc_g[r] = fmaf(sg1, __low2float(g1) + __high2float(g1), acc_g[r]);\n\
+                         acc_u[r] = fmaf(su1, __low2float(u1) + __high2float(u1), acc_u[r]);\n\
+                     }}\n\
+                 }};"
+            );
+        }
+        QuantEncoding::Int4G64 => {
+            let _ = writeln!(
+                out,
+                "    const __half2* sg_rows[kRowsPerWarp];\n\
+                 const __half2* su_rows[kRowsPerWarp];\n\
+                 const size_t sb_stride = static_cast<size_t>(hidden >> 6);\n\
+                 #pragma unroll\n\
+                 for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                     const size_t rr = static_cast<size_t>(row_live[r] ? (row_base + r) : 0);\n\
+                     sg_rows[r] = (gate_scales != nullptr) ? (reinterpret_cast<const __half2*>(gate_scales) + rr * sb_stride) : nullptr;\n\
+                     su_rows[r] = (up_scales != nullptr) ? (reinterpret_cast<const __half2*>(up_scales) + rr * sb_stride) : nullptr;\n\
+                 }}\n\
+                 auto accumulate_multi = [&](const uint4 (&wgs)[kRowsPerWarp], const uint4 (&wus)[kRowsPerWarp], int vec_idx) {{\n\
+                     const float4* xf4 = reinterpret_cast<const float4*>(x_smem + vec_idx * 32);\n\
+                     const float4 x0 = xf4[0], x1 = xf4[1], x2 = xf4[2], x3 = xf4[3];\n\
+                     const float4 x4 = xf4[4], x5 = xf4[5], x6 = xf4[6], x7 = xf4[7];\n\
+                     const float xsum = (x0.x + x0.y + x0.z + x0.w) + (x1.x + x1.y + x1.z + x1.w) +\n\
+                                        (x2.x + x2.y + x2.z + x2.w) + (x3.x + x3.y + x3.z + x3.w) +\n\
+                                        (x4.x + x4.y + x4.z + x4.w) + (x5.x + x5.y + x5.z + x5.w) +\n\
+                                        (x6.x + x6.y + x6.z + x6.w) + (x7.x + x7.y + x7.z + x7.w);\n\
+                     const int g = vec_idx >> 1;\n\
+                     #pragma unroll\n\
+                     for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                         const float2 sbg = (sg_rows[r] != nullptr) ? __half22float2(sg_rows[r][g]) : make_float2(1.0f, -8.0f);\n\
+                         const float2 sbu = (su_rows[r] != nullptr) ? __half22float2(su_rows[r][g]) : make_float2(1.0f, -8.0f);\n\
+                         const float dg = (siphon_dsl::dot8_q4_f4(wgs[r].x, x0, x1) + siphon_dsl::dot8_q4_f4(wgs[r].y, x2, x3)) +\n\
+                                          (siphon_dsl::dot8_q4_f4(wgs[r].z, x4, x5) + siphon_dsl::dot8_q4_f4(wgs[r].w, x6, x7));\n\
+                         const float du = (siphon_dsl::dot8_q4_f4(wus[r].x, x0, x1) + siphon_dsl::dot8_q4_f4(wus[r].y, x2, x3)) +\n\
+                                          (siphon_dsl::dot8_q4_f4(wus[r].z, x4, x5) + siphon_dsl::dot8_q4_f4(wus[r].w, x6, x7));\n\
+                         acc_g[r] = fmaf(dg, sbg.x, fmaf(xsum, sbg.y, acc_g[r]));\n\
+                         acc_u[r] = fmaf(du, sbu.x, fmaf(xsum, sbu.y, acc_u[r]));\n\
+                     }}\n\
+                 }};"
+            );
+        }
+        QuantEncoding::Int4G32 => {
+            let _ = writeln!(
+                out,
+                "    const __half* sg_rows[kRowsPerWarp];\n\
+                 const __half* su_rows[kRowsPerWarp];\n\
+                 const size_t sc_stride = static_cast<size_t>(hidden >> 5);\n\
+                 #pragma unroll\n\
+                 for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                     const size_t rr = static_cast<size_t>(row_live[r] ? (row_base + r) : 0);\n\
+                     sg_rows[r] = (gate_scales != nullptr) ? (reinterpret_cast<const __half*>(gate_scales) + rr * sc_stride) : nullptr;\n\
+                     su_rows[r] = (up_scales != nullptr) ? (reinterpret_cast<const __half*>(up_scales) + rr * sc_stride) : nullptr;\n\
+                 }}\n\
+                 auto accumulate_multi = [&](const uint4 (&wgs)[kRowsPerWarp], const uint4 (&wus)[kRowsPerWarp], int vec_idx) {{\n\
+                     const float4* xf4 = reinterpret_cast<const float4*>(x_smem + vec_idx * 32);\n\
+                     const float4 x0 = xf4[0], x1 = xf4[1], x2 = xf4[2], x3 = xf4[3];\n\
+                     const float4 x4 = xf4[4], x5 = xf4[5], x6 = xf4[6], x7 = xf4[7];\n\
+                     const float xsum = (x0.x + x0.y + x0.z + x0.w) + (x1.x + x1.y + x1.z + x1.w) +\n\
+                                        (x2.x + x2.y + x2.z + x2.w) + (x3.x + x3.y + x3.z + x3.w) +\n\
+                                        (x4.x + x4.y + x4.z + x4.w) + (x5.x + x5.y + x5.z + x5.w) +\n\
+                                        (x6.x + x6.y + x6.z + x6.w) + (x7.x + x7.y + x7.z + x7.w);\n\
+                     #pragma unroll\n\
+                     for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                         const float sg = (sg_rows[r] != nullptr) ? __half2float(sg_rows[r][vec_idx]) : 1.0f;\n\
+                         const float su = (su_rows[r] != nullptr) ? __half2float(su_rows[r][vec_idx]) : 1.0f;\n\
+                         const float dg = (siphon_dsl::dot8_q4_f4(wgs[r].x, x0, x1) + siphon_dsl::dot8_q4_f4(wgs[r].y, x2, x3)) +\n\
+                                          (siphon_dsl::dot8_q4_f4(wgs[r].z, x4, x5) + siphon_dsl::dot8_q4_f4(wgs[r].w, x6, x7));\n\
+                         const float du = (siphon_dsl::dot8_q4_f4(wus[r].x, x0, x1) + siphon_dsl::dot8_q4_f4(wus[r].y, x2, x3)) +\n\
+                                          (siphon_dsl::dot8_q4_f4(wus[r].z, x4, x5) + siphon_dsl::dot8_q4_f4(wus[r].w, x6, x7));\n\
+                         acc_g[r] = fmaf(sg, fmaf(-8.0f, xsum, dg), acc_g[r]);\n\
+                         acc_u[r] = fmaf(su, fmaf(-8.0f, xsum, du), acc_u[r]);\n\
+                     }}\n\
+                 }};"
+            );
+        }
+        QuantEncoding::Mxfp8 | QuantEncoding::Fp8E4m3 => {
+            let is_mx = weight_enc == QuantEncoding::Mxfp8;
+            let sc_decl = if is_mx {
+                "const uint8_t* sg_rows[kRowsPerWarp];\n\
+                 const uint8_t* su_rows[kRowsPerWarp];\n\
+                 const size_t sc_stride = static_cast<size_t>(hidden >> 5);\n\
+                 #pragma unroll\n\
+                 for (int r = 0; r < kRowsPerWarp; ++r) {\n\
+                     const size_t rr = static_cast<size_t>(row_live[r] ? (row_base + r) : 0);\n\
+                     sg_rows[r] = (gate_scales != nullptr) ? (gate_scales + rr * sc_stride) : nullptr;\n\
+                     su_rows[r] = (up_scales != nullptr) ? (up_scales + rr * sc_stride) : nullptr;\n\
+                 }"
+            } else {
+                ""
+            };
+            let sc_apply = if is_mx {
+                "const float sg = (sg_rows[r] != nullptr) ? siphon_dsl::ue8m0_to_f32(sg_rows[r][vec_idx >> 1]) : 1.0f;\n\
+                 const float su = (su_rows[r] != nullptr) ? siphon_dsl::ue8m0_to_f32(su_rows[r][vec_idx >> 1]) : 1.0f;\n\
+                 acc_g[r] = fmaf(sg, dg, acc_g[r]);\n\
+                 acc_u[r] = fmaf(su, du, acc_u[r]);"
+            } else {
+                "acc_g[r] += dg;\n\
+                 acc_u[r] += du;"
+            };
+            let _ = writeln!(
+                out,
+                "    {sc_decl}\n\
+                 auto accumulate_multi = [&](const uint4 (&wgs)[kRowsPerWarp], const uint4 (&wus)[kRowsPerWarp], int vec_idx) {{\n\
+                     const float4* xf4 = reinterpret_cast<const float4*>(x_smem + vec_idx * 16);\n\
+                     const float4 x0 = xf4[0], x1 = xf4[1], x2 = xf4[2], x3 = xf4[3];\n\
+                     #pragma unroll\n\
+                     for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                         const float dg = (siphon_dsl::dot4_e4m3_f4(wgs[r].x, x0) + siphon_dsl::dot4_e4m3_f4(wgs[r].y, x1)) +\n\
+                                          (siphon_dsl::dot4_e4m3_f4(wgs[r].z, x2) + siphon_dsl::dot4_e4m3_f4(wgs[r].w, x3));\n\
+                         const float du = (siphon_dsl::dot4_e4m3_f4(wus[r].x, x0) + siphon_dsl::dot4_e4m3_f4(wus[r].y, x1)) +\n\
+                                          (siphon_dsl::dot4_e4m3_f4(wus[r].z, x2) + siphon_dsl::dot4_e4m3_f4(wus[r].w, x3));\n\
+                         {sc_apply}\n\
+                     }}\n\
+                 }};"
+            );
+        }
+        QuantEncoding::Bf16 | QuantEncoding::F16 => {
+            let pair_conv = if weight_enc == QuantEncoding::Bf16 {
+                "__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wd))"
+            } else {
+                "__half22float2(*reinterpret_cast<const __half2*>(&wd))"
+            };
+            let _ = writeln!(
+                out,
+                "    auto accumulate_multi = [&](const uint4 (&wgs)[kRowsPerWarp], const uint4 (&wus)[kRowsPerWarp], int vec_idx) {{\n\
+                     const float4* xf4 = reinterpret_cast<const float4*>(x_smem + vec_idx * 8);\n\
+                     const float4 x0 = xf4[0], x1 = xf4[1];\n\
+                     #pragma unroll\n\
+                     for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                         uint32_t wd = wgs[r].x; float2 wf = {pair_conv}; acc_g[r] = fmaf(wf.x, x0.x, fmaf(wf.y, x0.y, acc_g[r]));\n\
+                         wd = wgs[r].y; wf = {pair_conv}; acc_g[r] = fmaf(wf.x, x0.z, fmaf(wf.y, x0.w, acc_g[r]));\n\
+                         wd = wgs[r].z; wf = {pair_conv}; acc_g[r] = fmaf(wf.x, x1.x, fmaf(wf.y, x1.y, acc_g[r]));\n\
+                         wd = wgs[r].w; wf = {pair_conv}; acc_g[r] = fmaf(wf.x, x1.z, fmaf(wf.y, x1.w, acc_g[r]));\n\
+                         wd = wus[r].x; wf = {pair_conv}; acc_u[r] = fmaf(wf.x, x0.x, fmaf(wf.y, x0.y, acc_u[r]));\n\
+                         wd = wus[r].y; wf = {pair_conv}; acc_u[r] = fmaf(wf.x, x0.z, fmaf(wf.y, x0.w, acc_u[r]));\n\
+                         wd = wus[r].z; wf = {pair_conv}; acc_u[r] = fmaf(wf.x, x1.x, fmaf(wf.y, x1.y, acc_u[r]));\n\
+                         wd = wus[r].w; wf = {pair_conv}; acc_u[r] = fmaf(wf.x, x1.z, fmaf(wf.y, x1.w, acc_u[r]));\n\
+                     }}\n\
+                 }};"
+            );
+        }
+        QuantEncoding::F32 | QuantEncoding::I32 | QuantEncoding::U32 | QuantEncoding::U64 => {
+            let _ = writeln!(
+                out,
+                "    auto accumulate_multi = [&](const uint4 (&wgs)[kRowsPerWarp], const uint4 (&wus)[kRowsPerWarp], int vec_idx) {{\n\
+                     const float4 x0 = *reinterpret_cast<const float4*>(x_smem + vec_idx * 4);\n\
+                     #pragma unroll\n\
+                     for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                         const float4 gf = *reinterpret_cast<const float4*>(&wgs[r]);\n\
+                         const float4 uf = *reinterpret_cast<const float4*>(&wus[r]);\n\
+                         acc_g[r] = fmaf(gf.x, x0.x, fmaf(gf.y, x0.y, fmaf(gf.z, x0.z, fmaf(gf.w, x0.w, acc_g[r]))));\n\
+                         acc_u[r] = fmaf(uf.x, x0.x, fmaf(uf.y, x0.y, fmaf(uf.z, x0.z, fmaf(uf.w, x0.w, acc_u[r]))));\n\
+                     }}\n\
+                 }};"
+            );
+        }
+    }
+
+    let _ = writeln!(
+        out,
+        "    #pragma unroll\n\
+         for (int s = 0; s < kPreloadStages; ++s) {{\n\
+             const int idx = s * 32 + lane;\n\
+             if (idx < vecs_per_row) {{\n\
+                 uint4 wgs[kRowsPerWarp];\n\
+                 uint4 wus[kRowsPerWarp];\n\
+                 #pragma unroll\n\
+                 for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                     wgs[r] = wg_pre[r][s];\n\
+                     wus[r] = wu_pre[r][s];\n\
+                 }}\n\
+                 accumulate_multi(wgs, wus, idx);\n\
+             }}\n\
+         }}\n\
+         for (int idx = kPreloadStages * 32 + lane; idx < vecs_per_row; idx += 32) {{\n\
+             uint4 wgs[kRowsPerWarp];\n\
+             uint4 wus[kRowsPerWarp];\n\
+             #pragma unroll\n\
+             for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                 wgs[r] = row_live[r] ? {load_gate} : make_uint4(0, 0, 0, 0);\n\
+                 wus[r] = row_live[r] ? {load_up} : make_uint4(0, 0, 0, 0);\n\
+             }}\n\
+             accumulate_multi(wgs, wus, idx);\n\
+         }}"
+    );
 }
 
 /// Emits a 100% standalone, drop-in ABI-compatible Qwen 4 `B=1` routed expert NVFP4 gate+up+SwiGLU
@@ -3707,7 +4155,7 @@ fn emit_attention_split_reduce(
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "Passes unpacked KernelBody::AttentionPrefill fields directly for CUDA codegen."
+    reason = "Emits FlashAttention-2 Tensor Core m16n8k16 tiled prefill and fallback CUDA kernels."
 )]
 fn emit_attention_prefill(
     out: &mut String,
@@ -3724,6 +4172,13 @@ fn emit_attention_prefill(
     req: EpilogueRequirements,
 ) -> [u32; 3] {
     let sched = &program.schedule;
+    let threads = sched.block_threads as usize;
+    let num_warps = (threads / 32).max(1);
+    let use_flash = head_dim.is_multiple_of(16)
+        && head_dim <= 256
+        && threads >= 128
+        && threads.is_multiple_of(32);
+
     let params = [
         ptr_param(
             "__nv_bfloat16",
@@ -3760,6 +4215,221 @@ fn emit_attention_prefill(
         launch_bounds_attr(sched),
         params.join(",\n    ")
     );
+
+    let softcap_stmt = if let Some(cap) = logit_softcap {
+        format!("qk = {cap:?}f * tanhf(qk / {cap:?}f);")
+    } else {
+        String::new()
+    };
+
+    if use_flash {
+        let br: usize = 16;
+        let bc: usize = 32;
+        let pad_d = head_dim + 8;
+        let bc_tiles = bc / 8;
+        let d_tiles = head_dim / 8;
+        let kv_block_end_expr = if causal {
+            "((q_offset + ((q0 + kBr < seq_q) ? (q0 + kBr) : seq_q) < seq_kv) ? (q_offset + ((q0 + kBr < seq_q) ? (q0 + kBr) : seq_q)) : seq_kv)"
+        } else {
+            "seq_kv"
+        };
+        let kv_block_start_expr = if let Some(win) = sliding_window {
+            format!("(((q_offset + q0 + 1) > {win}) ? (q_offset + q0 + 1 - {win}) : 0)")
+        } else {
+            "0".to_owned()
+        };
+        let valid_cond = match (causal, sliding_window) {
+            (true, Some(win)) => format!(
+                "(q_pos < seq_q) && (kv_pos < seq_kv) && (kv_pos <= q_offset + q_pos) && (kv_pos + {win} > q_offset + q_pos)"
+            ),
+            (true, None) => {
+                "(q_pos < seq_q) && (kv_pos < seq_kv) && (kv_pos <= q_offset + q_pos)".to_owned()
+            }
+            (false, Some(win)) => {
+                format!("(q_pos < seq_q) && (kv_pos < seq_kv) && (kv_pos + {win} > seq_kv)")
+            }
+            (false, None) => "(q_pos < seq_q) && (kv_pos < seq_kv)".to_owned(),
+        };
+
+        let _ = writeln!(
+            out,
+            "    // FlashAttention-2 Tensor Core (m16n8k16 BF16->FP32) tiled prefill.\n\
+             // Dispatch grid: [kNumQHeads, ceil(seq_q / {br}), 1].\n\
+             constexpr int kHeadDim = {head_dim};\n\
+             constexpr int kPadD = {pad_d};\n\
+             constexpr int kNumQHeads = {num_q_heads};\n\
+             constexpr int kNumKvHeads = {num_kv_heads};\n\
+             constexpr int kGqaRatio = kNumQHeads / kNumKvHeads;\n\
+             constexpr int kBr = {br};\n\
+             constexpr int kBc = {bc};\n\
+             constexpr int kNumWarps = {num_warps};\n\
+             constexpr int kBcTiles = {bc_tiles};\n\
+             constexpr int kDTiles = {d_tiles};\n\
+             const int q_head = static_cast<int>(blockIdx.x);\n\
+             const int q0 = static_cast<int>(blockIdx.y) * kBr;\n\
+             if (q_head >= kNumQHeads || q0 >= seq_q) return;\n\
+             const int kv_head = q_head / kGqaRatio;\n\
+             const int tid = static_cast<int>(threadIdx.x);\n\
+             const int warp = tid >> 5;\n\
+             const int lane = tid & 31;"
+        );
+        if pdl_enabled {
+            let _ = writeln!(out, "    if (pdl_active) {{ siphon_dsl::pdl_wait(); }}");
+        } else {
+            let _ = writeln!(out, "    (void)pdl_active;");
+        }
+        let _ = writeln!(
+            out,
+            "    __shared__ alignas(16) uint16_t q_smem[kBr * kPadD];\n\
+             __shared__ alignas(16) uint16_t k_smem[kBc * kPadD];\n\
+             __shared__ alignas(16) uint16_t vt_smem[kHeadDim * (kBc + 8)];\n\
+             __shared__ float s_smem[kBr * kBc];\n\
+             __shared__ alignas(16) uint16_t p_smem[kBr * (kBc + 8)];\n\
+             __shared__ float o_smem[kBr * kHeadDim];\n\
+             __shared__ float m_smem[kBr];\n\
+             __shared__ float l_smem[kBr];\n\
+             __shared__ float alpha_smem[kBr];\n\
+             for (int idx = tid; idx < kBr * kHeadDim; idx += static_cast<int>(blockDim.x)) {{\n\
+                 const int r = idx / kHeadDim;\n\
+                 const int d = idx - r * kHeadDim;\n\
+                 const int qp = q0 + r;\n\
+                 q_smem[r * kPadD + d] = (qp < seq_q)\n\
+                     ? reinterpret_cast<const uint16_t*>(q)[(static_cast<size_t>(qp) * kNumQHeads + q_head) * kHeadDim + d] : 0u;\n\
+                 o_smem[idx] = 0.0f;\n\
+             }}\n\
+             if (tid < kBr) {{ m_smem[tid] = -1.0e30f; l_smem[tid] = 0.0f; alpha_smem[tid] = 1.0f; }}\n\
+             __syncthreads();\n\
+             const int kv_block_start = {kv_block_start_expr};\n\
+             const int kv_block_end = {kv_block_end_expr};\n\
+             for (int kv0 = kv_block_start; kv0 < kv_block_end; kv0 += kBc) {{\n\
+                 // Stage K [kBc, kHeadDim] and transposed V^T [kHeadDim, kBc].\n\
+                 for (int idx = tid; idx < kBc * kHeadDim; idx += static_cast<int>(blockDim.x)) {{\n\
+                     const int c = idx / kHeadDim;\n\
+                     const int d = idx - c * kHeadDim;\n\
+                     const int kp = kv0 + c;\n\
+                     const size_t kv_off = (static_cast<size_t>(kp) * kNumKvHeads + kv_head) * kHeadDim + d;\n\
+                     k_smem[c * kPadD + d] = (kp < kv_block_end) ? reinterpret_cast<const uint16_t*>(k)[kv_off] : 0u;\n\
+                     vt_smem[d * (kBc + 8) + c] = (kp < kv_block_end) ? reinterpret_cast<const uint16_t*>(v)[kv_off] : 0u;\n\
+                 }}\n\
+                 __syncthreads();\n\
+                 // S = Q @ K^T via mma.sync.aligned.m16n8k16 (4 warps cover 4x8=32 columns).\n\
+                 for (int nt = warp; nt < kBcTiles; nt += kNumWarps) {{\n\
+                     float acc[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};\n\
+                     const int r0 = lane >> 2;\n\
+                     const int r1 = r0 + 8;\n\
+                     const int n_row = nt * 8 + (lane >> 2);\n\
+                     #pragma unroll\n\
+                     for (int kk = 0; kk < kHeadDim; kk += 16) {{\n\
+                         const int c0 = kk + (lane & 3) * 2;\n\
+                         const int c1 = c0 + 8;\n\
+                         const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&q_smem[r0 * kPadD + c0]);\n\
+                         const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&q_smem[r1 * kPadD + c0]);\n\
+                         const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&q_smem[r0 * kPadD + c1]);\n\
+                         const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&q_smem[r1 * kPadD + c1]);\n\
+                         const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&k_smem[n_row * kPadD + c0]);\n\
+                         const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&k_smem[n_row * kPadD + c1]);\n\
+                         siphon_dsl::mma_bf16_m16n8k16(acc, a0, a1, a2, a3, b0, b1);\n\
+                     }}\n\
+                     const int c_base = nt * 8 + (lane & 3) * 2;\n\
+                     s_smem[r0 * kBc + c_base] = acc[0];\n\
+                     s_smem[r0 * kBc + c_base + 1] = acc[1];\n\
+                     s_smem[r1 * kBc + c_base] = acc[2];\n\
+                     s_smem[r1 * kBc + c_base + 1] = acc[3];\n\
+                 }}\n\
+                 __syncthreads();\n\
+                 // Online softmax over Bc=32 columns per Q row (1 warp per row).\n\
+                 for (int r = warp; r < kBr; r += kNumWarps) {{\n\
+                     const int q_pos = q0 + r;\n\
+                     const int kv_pos = kv0 + lane;\n\
+                     const bool valid = {valid_cond};\n\
+                     float qk = valid ? (s_smem[r * kBc + lane] * inv_sqrt_d) : -1.0e30f;\n\
+                     {softcap_stmt}\n\
+                     if (!valid) qk = -1.0e30f;\n\
+                     const float m_tile = siphon_dsl::warp_reduce_max(qk);\n\
+                     const float m_old = m_smem[r];\n\
+                     const float l_old = l_smem[r];\n\
+                     float alpha = 1.0f;\n\
+                     float pv = 0.0f;\n\
+                     float m_new = m_old;\n\
+                     float l_new = l_old;\n\
+                     if (m_tile > -1.0e29f) {{\n\
+                         m_new = fmaxf(m_old, m_tile);\n\
+                         alpha = (l_old > 0.0f) ? __expf(m_old - m_new) : 0.0f;\n\
+                         pv = valid ? __expf(qk - m_new) : 0.0f;\n\
+                         l_new = l_old * alpha + siphon_dsl::warp_reduce_sum(pv);\n\
+                     }}\n\
+                     p_smem[r * (kBc + 8) + lane] = __bfloat16_as_ushort(__float2bfloat16_rn(pv));\n\
+                     if (lane == 0) {{ m_smem[r] = m_new; l_smem[r] = l_new; alpha_smem[r] = alpha; }}\n\
+                 }}\n\
+                 __syncthreads();\n\
+                 // O = alpha * O + P @ V via mma.sync.aligned.m16n8k16.\n\
+                 for (int dt = warp; dt < kDTiles; dt += kNumWarps) {{\n\
+                     const int r0 = lane >> 2;\n\
+                     const int r1 = r0 + 8;\n\
+                     const int d_base = dt * 8 + (lane & 3) * 2;\n\
+                     const float al0 = alpha_smem[r0];\n\
+                     const float al1 = alpha_smem[r1];\n\
+                     float acc[4] = {{\n\
+                         o_smem[r0 * kHeadDim + d_base] * al0,\n\
+                         o_smem[r0 * kHeadDim + d_base + 1] * al0,\n\
+                         o_smem[r1 * kHeadDim + d_base] * al1,\n\
+                         o_smem[r1 * kHeadDim + d_base + 1] * al1\n\
+                     }};\n\
+                     const int d_row = dt * 8 + (lane >> 2);\n\
+                     #pragma unroll\n\
+                     for (int kk = 0; kk < kBc; kk += 16) {{\n\
+                         const int c0 = kk + (lane & 3) * 2;\n\
+                         const int c1 = c0 + 8;\n\
+                         const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&p_smem[r0 * (kBc + 8) + c0]);\n\
+                         const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&p_smem[r1 * (kBc + 8) + c0]);\n\
+                         const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&p_smem[r0 * (kBc + 8) + c1]);\n\
+                         const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&p_smem[r1 * (kBc + 8) + c1]);\n\
+                         const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&vt_smem[d_row * (kBc + 8) + c0]);\n\
+                         const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&vt_smem[d_row * (kBc + 8) + c1]);\n\
+                         siphon_dsl::mma_bf16_m16n8k16(acc, a0, a1, a2, a3, b0, b1);\n\
+                     }}\n\
+                     o_smem[r0 * kHeadDim + d_base] = acc[0];\n\
+                     o_smem[r0 * kHeadDim + d_base + 1] = acc[1];\n\
+                     o_smem[r1 * kHeadDim + d_base] = acc[2];\n\
+                     o_smem[r1 * kHeadDim + d_base + 1] = acc[3];\n\
+                 }}\n\
+                 __syncthreads();\n\
+             }}\n\
+             for (int idx = tid; idx < kBr * kHeadDim; idx += static_cast<int>(blockDim.x)) {{\n\
+                 const int r = idx / kHeadDim;\n\
+                 const int d = idx - r * kHeadDim;\n\
+                 const int qp = q0 + r;\n\
+                 if (qp >= seq_q) continue;\n\
+                 const float l_r = l_smem[r];\n\
+                 float val = (l_r > 0.0f) ? (o_smem[idx] / l_r) : 0.0f;\n\
+                 const size_t out_idx = (static_cast<size_t>(qp) * kNumQHeads + q_head) * kHeadDim + d;"
+        );
+        let epilogue_ctx = EpilogueContext {
+            acc: "val",
+            gate: "val",
+            outer_scale: "1.0f",
+            residual_expr: "0.0f",
+            bias_expr: "0.0f",
+            scatter_weight: "1.0f",
+            out_buf: "out",
+            out_scale_buf: "nullptr",
+            out_idx: "out_idx",
+            default_out_enc: req.quantize_out.unwrap_or(QuantEncoding::F32),
+            indent: "        ",
+        };
+        out.push_str(&emit_cuda_epilogue(&program.epilogue, &epilogue_ctx));
+        let _ = writeln!(out, "    }}");
+        if pdl_enabled && matches!(sched.pdl.trigger, PdlTrigger::AfterStore) {
+            let _ = writeln!(out, "    siphon_dsl::pdl_trigger();");
+        }
+        let _ = writeln!(out, "}}");
+        return [
+            num_q_heads as u32,
+            sched.tile_m.div_ceil(br as u32).max(1),
+            1,
+        ];
+    }
+
     let _ = writeln!(
         out,
         "    constexpr int kHeadDim = {head_dim};\n\
@@ -3788,11 +4458,6 @@ fn emit_attention_prefill(
         format!("((kv_max > {win}) ? (kv_max - {win}) : 0)")
     } else {
         "0".to_owned()
-    };
-    let softcap_stmt = if let Some(cap) = logit_softcap {
-        format!("qk = {cap:?}f * tanhf(qk / {cap:?}f);")
-    } else {
-        String::new()
     };
 
     let _ = writeln!(

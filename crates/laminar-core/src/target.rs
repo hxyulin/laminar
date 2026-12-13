@@ -161,6 +161,7 @@ impl TargetSpec {
         "metal-m5-max",
         "vulkan-radv",
         "vulkan-intel",
+        "intel-iris-xe",
         "cpu-avx512",
         "cpu-neon",
     ];
@@ -425,6 +426,30 @@ impl TargetSpec {
                 cpu_l3_bytes: 24 * MIB,
                 cpu_simd: CpuSimdKind::Avx2,
             }),
+            "intel-iris-xe" | "iris-xe" | "vulkan-iris-xe" | "rpl-p" => Some(Self {
+                id: "intel-iris-xe".to_owned(),
+                name: "Intel Iris Xe Graphics (RPL-P, Vulkan 1.4 ANV, 96 EU)".to_owned(),
+                arch: TargetArch::VulkanCoopMat,
+                sm_count: 12,
+                l2_bytes: 4 * MIB,
+                max_smem_per_block: 32 * KIB,
+                reg_file_per_sm: 32_768,
+                subgroup_size: 32,
+                pdl_overlap: false,
+                native_fp4_mma: false,
+                native_fp8_mma: false,
+                cp_async: false,
+                tma: false,
+                unified_memory: true,
+                vram_gib: 30.0,
+                usable_vram_gib: 24.0,
+                hbm_bw_gbs: 68.0,
+                pcie_bw_gbs: 68.0,
+                host_ram_gib: 30.0,
+                cpu_ddr_bw_gbs: 68.0,
+                cpu_l3_bytes: 18 * MIB,
+                cpu_simd: CpuSimdKind::Avx2,
+            }),
             "cpu-avx512" | "avx512" | "cpu" => Some(Self {
                 id: "cpu-avx512".to_owned(),
                 name: "Host x86-64 CPU (AVX-512 BF16)".to_owned(),
@@ -641,7 +666,7 @@ mod tests {
     fn all_presets_load_validate_and_roundtrip_json() {
         let presets = TargetSpec::presets();
         assert_eq!(presets.len(), TargetSpec::PRESET_IDS.len());
-        assert_eq!(presets.len(), 12);
+        assert_eq!(presets.len(), 13);
 
         for spec in &presets {
             spec.validate().expect("preset must validate");
