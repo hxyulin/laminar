@@ -4045,6 +4045,11 @@ fn emit_rms_norm(
         } else {
             ""
         };
+        let x_v_decl = if residual_add {
+            "uint4* x_v = reinterpret_cast<uint4*>(x) + base_v;"
+        } else {
+            "const uint4* x_v = reinterpret_cast<const uint4*>(x) + base_v;"
+        };
         let res_decl = if residual_add {
             "        const uint4* res_v = reinterpret_cast<const uint4*>(residual) + base_v;\n"
         } else {
@@ -4083,7 +4088,7 @@ fn emit_rms_norm(
                  }};\n\
                  const int vecs = hidden >> 3;\n\
                  const size_t base_v = (static_cast<size_t>(row) * static_cast<size_t>(hidden)) >> 3;\n\
-                 uint4* x_v = reinterpret_cast<uint4*>(x) + base_v;\n\
+                 {x_v_decl}\n\
                  const uint4* w_v = reinterpret_cast<const uint4*>(weight);\n\
                  uint4* out_v = reinterpret_cast<uint4*>(out) + base_v;\n\
 {res_decl}\
