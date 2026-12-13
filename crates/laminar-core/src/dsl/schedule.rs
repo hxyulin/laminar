@@ -589,19 +589,26 @@ impl TileSchedule {
                 }
                 s.mma = match s.mma {
                     MmaInst::None => {
-                        if matches!(
-                            body,
-                            KernelBody::TiledGemm {
-                                trans_a: false,
-                                trans_b: true,
-                                accumulate: false,
-                                ..
-                            }
-                        ) {
-                            if matches!(body.primary_encoding(), QuantEncoding::F16) {
-                                MmaInst::CudaM16n8k16F16
+                        if let KernelBody::TiledGemm {
+                            weight_enc,
+                            act_enc,
+                            ..
+                        } = body
+                        {
+                            if matches!(
+                                (act_enc, weight_enc),
+                                (
+                                    QuantEncoding::Bf16 | QuantEncoding::F16,
+                                    QuantEncoding::Bf16 | QuantEncoding::F16
+                                ) | (QuantEncoding::Fp8E4m3, QuantEncoding::Fp8E4m3)
+                            ) {
+                                if matches!(weight_enc, QuantEncoding::F16) {
+                                    MmaInst::CudaM16n8k16F16
+                                } else {
+                                    MmaInst::CudaM16n8k16Bf16
+                                }
                             } else {
-                                MmaInst::CudaM16n8k16Bf16
+                                MmaInst::None
                             }
                         } else {
                             MmaInst::None
@@ -643,17 +650,28 @@ impl TileSchedule {
                     && matches!(
                         body,
                         KernelBody::TiledGemm {
-                            trans_a: false,
-                            trans_b: true,
-                            accumulate: false,
+                            act_enc: QuantEncoding::Bf16
+                                | QuantEncoding::F16
+                                | QuantEncoding::Fp8E4m3
+                                | QuantEncoding::Nvfp4,
+                            weight_enc: QuantEncoding::Bf16
+                                | QuantEncoding::F16
+                                | QuantEncoding::Fp8E4m3
+                                | QuantEncoding::Nvfp4,
                             ..
                         }
                     ))
                 {
-                    s.mma = if matches!(body.primary_encoding(), QuantEncoding::F16) {
-                        MmaInst::CudaM16n8k16F16
-                    } else {
-                        MmaInst::CudaM16n8k16Bf16
+                    s.mma = match body {
+                        KernelBody::TiledGemm {
+                            weight_enc: QuantEncoding::Nvfp4,
+                            act_enc: QuantEncoding::Nvfp4,
+                            ..
+                        } => MmaInst::CudaMxf4Nvf4Sm120,
+                        _ if matches!(body.primary_encoding(), QuantEncoding::F16) => {
+                            MmaInst::CudaM16n8k16F16
+                        }
+                        _ => MmaInst::CudaM16n8k16Bf16,
                     };
                 }
                 s.vec_bytes = s.vec_bytes.clamp(4, 16).next_power_of_two().min(16);
