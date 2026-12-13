@@ -1,0 +1,82 @@
+# AGENTS.md — Laminar
+
+**Laminar** is the standalone Tile-Schedule Kernel DSL (`.lam`), Graph IR / co-optimizer / VRAM offload solver, AOT manifest & Rust host-binding generator, and autotuner used by Siphon across CUDA (`sm_120a`, `sm_89`), Apple Metal (MSL 3.1), Vulkan (GLSL 4.60 / SPIR-V 1.3), and CPU SIMD (`AVX-512` / `AVX2` / `NEON`).
+
+**Boundary vs Siphon (`/Users/hxyulin/dev/projects/siphon-engine`)**:
+- **Laminar owns**: `.lam` language/compiler, `TargetSpec`, `BlockQuant`/`TileLayout`, `TuneSpace`, `ModelGraph` + `MemoryPlan` + `solver` + `coopt`, `cost_model` (`auto-schedule`), multi-backend kernel lowering (`lower_{cuda,metal,vulkan,cpu}`), `LaminarManifest` + Rust host bindings (`bindgen`), and `laminar-opt` (`lam-sweep`, `surrogate`).
+- **Siphon owns**: safetensors weight loading, KV/GDN cache pools, continuous batching, speculative decoding (MTP/DFlash), and HTTP serving. Keep Laminar free of runtime serving/HTTP/safetensors I/O dependencies.
+
+---
+
+## Host & Locking Protocols
+
+### Local macOS (`Axiom`, Apple M5 Max — 128 GiB Unified, 40 GPU cores, 18 CPU cores)
+Axiom is shared with Flux and Keel via `~/.local/bin/keel-lock`:
+- **Heavy builds, tests, clippy**: wrap once at the outer command with shared lock:
+  ```sh
+  ~/.local/bin/keel-lock -s laminar-<label> -- cargo test --workspace
+  ```
+- **Timed macOS Metal/CPU benchmarks**: wrap with exclusive lock:
+  ```sh
+  ~/.local/bin/keel-lock -x laminar-<label> -- <bench-cmd>
+  ```
+- **Edits, formatting checks, and light file inspection**: run unlocked.
+- Metal shaders compile at runtime via `[MTLDevice newLibraryWithSource]` (`clang++ -framework Metal -framework Foundation -O3`, zero Xcode required).
+
+### Remote Linux GPU Host (`hxyulin_talos` — RTX 5090 `sm_120a`, 32 GB VRAM, 128 GiB RAM, Ryzen 9 9950X3D, Vulkan 1.4 NVIDIA + AMD RADV)
+- **Use `scripts/remote.sh`** (handles `rsync`, remote `fish` shells, `PATH`, optional `--lock`, and optional `--pixi` for CUDA tools):
+  ```sh
+  # Sync + run Rust / GLSL / CPU checks on Talos
+  scripts/remote.sh hxyulin_talos ~/dev/laminar cargo test --workspace
+
+  # Run CUDA nvcc / nsys / ncu via Siphon's pixi CUDA 13.5 environment
+  scripts/remote.sh --pixi hxyulin_talos ~/dev/laminar nvcc --cubin -arch=sm_120a -Xptxas=-v kernel.cu
+
+  # Serialize live RTX 5090 GPU execution/benchmarks with /tmp/gpu.lock
+  scripts/remote.sh --pixi --lock /tmp/gpu.lock hxyulin_talos ~/dev/laminar ./bench_bin
+  ```
+- **If running manual `ssh` commands**:
+  - Always pipe into **`ssh -o BatchMode=yes hxyulin_talos 'bash -s' <<'EOF'`** (remote login shell may be `fish`).
+  - Export `PATH="$HOME/.pixi/bin:$HOME/.cargo/bin:$PATH"`.
+  - CUDA tools (`nvcc`, `nsys`, `ncu`) live in Siphon's pixi env: `pixi run --manifest-path /home/hxyulin/dev/siphon-mirrors/bw-opt/pixi.toml <cmd>`.
+  - Vulkan tools on Talos: `/usr/bin/glslc` and `spirv-val`.
+  - Always serialize live GPU workloads with `flock /tmp/gpu.lock ...`.
+  - Siphon release binary & Qwen 4 checkpoint on Talos (for end-to-end `laminar-opt lam-sweep`):
+    - Mirror: `/home/hxyulin/dev/siphon-mirrors/bw-opt`
+    - Model: `/home/hxyulin/models/qwen4-35b-a3b-nvfp4`
+    - Runtime JIT override env var: `SIPHON_JIT_DIR=<bundle_dir>` (flagship flags: `--weights nvfp4 --lm-head nvfp4 --kv fp8 --gdn-state fp8 --indexer fp8`).
+- **Never copy or symlink `.pixi/` between directories.** Always exclude `/target`, `/.git`, `.venv`, and `__pycache__` when syncing.
+- **Do NOT touch `herkules_rtx4090`** unless explicitly asked by the user (it runs a persistent `siphon.service` holding the 4090).
+
+---
+
+## Mandatory Verification Gates
+
+Run all applicable gates before committing or reporting completion:
+
+1. **Formatting & Clippy (`-D warnings`, `clippy::pedantic`)**:
+   ```sh
+   cargo fmt --all -- --check
+   ~/.local/bin/keel-lock -s laminar-verify -- cargo clippy --workspace --all-targets -- -D warnings
+   ```
+   Prefer `#[expect(clippy::..., reason = "...")]` over `#[allow(...)]`.
+2. **Rust & Python Tests**:
+   ```sh
+   ~/.local/bin/keel-lock -s laminar-verify -- cargo test --workspace
+   PYTHONPATH=python python3 -m unittest python/laminar_opt/test_laminar_opt.py
+   ```
+3. **Stdlib `.lam` Check & Canonical Formatting**:
+   ```sh
+   ./target/release/laminar check stdlib/*.lam
+   ./target/release/laminar fmt --check stdlib/*.lam
+   ```
+4. **Multi-Backend Kernel Verification (when touching `dsl/lower_*.rs` or `stdlib/*.lam`)**:
+   - **CUDA (`sm_120a` & `sm_89`)**: `nvcc --cubin -O3 -Xptxas=-v` must report **0 errors, 0 stack frame bytes, 0 spill stores, 0 spill loads**.
+   - **PDL SASS audit** (for Blackwell PDL kernels): `/home/hxyulin/dev/siphon-mirrors/bw-opt/scripts/pdl_audit.py` must report **0 failures**.
+   - **Metal**: compile & verify numerically on Axiom M5 Max (`clang++ -framework Metal -framework Foundation -O3`).
+   - **Vulkan**: `/usr/bin/glslc -fshader-stage=comp --target-env=vulkan1.3 -O` + `spirv-val --target-env vulkan1.3` (0 errors) + live dispatch parity when modifying shaders.
+   - **CPU SIMD**: `clang++ -std=c++20 -O3` (NEON) / `g++ -std=c++20 -O3 -mavx512f` (AVX-512) + numerical parity vs independent `fp64` reference.
+5. **Commit Conventions & Hygiene**:
+   - Use Conventional Commits (`feat`, `fix`, `perf`, `chore`, `docs`, `refactor`, `test`).
+   - Keep temporary verification/benchmark harnesses under `/tmp/laminar_*`, never inside the repo tree.
+   - Never run blind `git checkout -- <file>`; check `git diff` first.
