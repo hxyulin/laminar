@@ -400,6 +400,9 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             act_enc,
             backward,
         } => emit_softmax(&mut src, &entry_symbol, *cols, *act_enc, *backward),
+        KernelBody::QuantizeMxfp8 { cols, act_enc } => {
+            emit_quantize_mxfp8(&mut src, &entry_symbol, *cols, *act_enc)
+        }
         KernelBody::Custom(custom) => {
             emit_custom_cpu(&mut src, &entry_symbol, custom, program, arch, req)?
         }
@@ -2743,6 +2746,7 @@ fn cpp_pointwise_expr(op: PointwiseOp, args: &[String]) -> String {
         PointwiseOp::Tanh => format!("std::tanh({})", args[0]),
         PointwiseOp::Sigmoid => format!("(1.0f / (1.0f + std::exp(-{})))", args[0]),
         PointwiseOp::Relu => format!("({a} > 0.0f ? {a} : 0.0f)", a = args[0]),
+        PointwiseOp::Relu2 => format!("({a} > 0.0f ? ({a} * {a}) : 0.0f)", a = args[0]),
         PointwiseOp::Silu => format!("({a} / (1.0f + std::exp(-{a})))", a = args[0]),
         PointwiseOp::Gelu => format!(
             "(0.5f * {a} * (1.0f + std::tanh(0.7978845608f * ({a} + 0.044715f * {a} * {a} * {a}))))",
@@ -2997,6 +3001,41 @@ fn emit_layer_norm_bwd(
                      float dx_v = inv * ({load}(rdy[d]) * {load}(weight[d]) - m1 - xh * m2);\n\
                      rdx[d] = {store};\n\
                  }}\n\
+             }}\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
+fn emit_quantize_mxfp8(
+    out: &mut String,
+    sym: &str,
+    cols: usize,
+    act_enc: QuantEncoding,
+) -> [u32; 3] {
+    let ty = act_enc.cpp_storage_type();
+    let load_fn = cpp_load_fn(act_enc);
+    let load = format!("{load_fn}(x[base + i])");
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" void {sym}(const {ty}* x, uint8_t* out_q, uint8_t* out_scales, int rows, int cols) {{\n\
+             (void)sizeof(int[{cols}]);\n\
+             const int total_blocks = (rows * cols) / 32;\n\
+             for (int blk = 0; blk < total_blocks; ++blk) {{\n\
+                 const size_t base = static_cast<size_t>(blk) * 32;\n\
+                 float amax = 0.0f;\n\
+                 for (int i = 0; i < 32; ++i) amax = std::fmax(amax, std::fabs({load}));\n\
+                 float scaled = std::fmax(amax / 448.0f, 1.17549435e-38f);\n\
+                 uint32_t bits = 0;\n\
+                 std::memcpy(&bits, &scaled, sizeof(bits));\n\
+                 uint32_t exp_u = (bits >> 23) & 0xffu;\n\
+                 if ((bits & 0x7fffffu) != 0u && exp_u < 254u) exp_u += 1u;\n\
+                 out_scales[blk] = static_cast<uint8_t>(exp_u);\n\
+                 uint32_t sc_bits = (exp_u == 0u) ? 0x00400000u : (exp_u << 23);\n\
+                 float sc = 1.0f;\n\
+                 std::memcpy(&sc, &sc_bits, sizeof(sc));\n\
+                 float inv_sc = 1.0f / sc;\n\
+                 for (int i = 0; i < 32; ++i) out_q[base + i] = f32_to_fp8_e4m3_bits(({load}) * inv_sc);\n\
              }}\n\
          }}"
     );

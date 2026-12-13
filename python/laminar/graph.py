@@ -591,6 +591,10 @@ class Tensor:
             op,
         )[0]
 
+    def relu2(self) -> "Tensor":
+        """Squared ReLU activation ``max(x, 0)^2``."""
+        return self.unary("relu2")
+
     def binary(self, rhs: "Tensor", op: str) -> "Tensor":
         return self._graph._emit_op(
             {"Binary": {"op": {"op": op}}},

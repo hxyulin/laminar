@@ -142,6 +142,12 @@ class CudaKernelRunner:
             ctypes.c_char_p,
         ]
         self._cu.cuModuleGetFunction.restype = ctypes.c_int
+        self._cu.cuFuncSetAttribute.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        self._cu.cuFuncSetAttribute.restype = ctypes.c_int
         self._cu.cuLaunchKernel.argtypes = [
             ctypes.c_void_p,
             ctypes.c_uint,
@@ -158,6 +164,7 @@ class CudaKernelRunner:
         self._cu.cuLaunchKernel.restype = ctypes.c_int
         self._modules: dict[str, ctypes.c_void_p] = {}
         self._funcs: dict[tuple[str, str], ctypes.c_void_p] = {}
+        self._max_smem: dict[int, int] = {}
 
     def load_cubin(self, cubin_path: str | Path, symbol: str) -> ctypes.c_void_p:
         key = (str(cubin_path), symbol)
@@ -179,6 +186,17 @@ class CudaKernelRunner:
         self._funcs[key] = fn
         return fn
 
+    def set_max_dynamic_smem(self, func: ctypes.c_void_p, smem_bytes: int) -> None:
+        """Raise ``CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES`` for kernels needing >48 KiB SMEM."""
+        key = int(func.value or 0)
+        if smem_bytes <= self._max_smem.get(key, 49_152):
+            return
+        # CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8
+        rc = self._cu.cuFuncSetAttribute(func, 8, int(smem_bytes))
+        if rc != 0:
+            raise RuntimeError(f"cuFuncSetAttribute(MAX_DYNAMIC_SMEM={smem_bytes}) failed: CUresult={rc}")
+        self._max_smem[key] = int(smem_bytes)
+
     def launch(
         self,
         func: ctypes.c_void_p,
@@ -189,6 +207,8 @@ class CudaKernelRunner:
         smem_bytes: int = 0,
         stream: int = 0,
     ) -> None:
+        if smem_bytes > 49_152:
+            self.set_max_dynamic_smem(func, smem_bytes)
         arr = (ctypes.c_void_p * len(args))(*[ctypes.addressof(a) for a in args])
         rc = self._cu.cuLaunchKernel(
             func,

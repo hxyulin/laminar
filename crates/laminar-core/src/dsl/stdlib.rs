@@ -327,7 +327,8 @@ fn classify_program(program: &KernelProgram) -> (String, Vec<String>) {
         KernelBody::FusedElementwise { .. }
         | KernelBody::EmbedLookup { .. }
         | KernelBody::LayerNorm { .. }
-        | KernelBody::Softmax { .. } => "elementwise",
+        | KernelBody::Softmax { .. }
+        | KernelBody::QuantizeMxfp8 { .. } => "elementwise",
         KernelBody::Custom(custom) => {
             tags.push("custom".to_owned());
             if custom.op_name.contains("gemv") {

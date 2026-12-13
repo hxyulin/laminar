@@ -483,6 +483,7 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             causal,
             save_lse,
             varlen,
+            out_enc,
         } => {
             out.push_str("    op attention_prefill(\n");
             let _ = writeln!(out, "        head_dim = {head_dim},");
@@ -500,6 +501,9 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             }
             if *varlen {
                 out.push_str("        varlen = true,\n");
+            }
+            if let Some(enc) = out_enc {
+                let _ = writeln!(out, "        out = {enc},");
             }
             out.push_str("    );\n");
         }
@@ -646,6 +650,7 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             act_enc,
             use_lse,
             varlen,
+            out_enc,
         } => {
             out.push_str("    op attention_bwd(\n");
             let _ = writeln!(out, "        head_dim = {head_dim},");
@@ -661,6 +666,9 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             }
             if *varlen {
                 out.push_str("        varlen = true,\n");
+            }
+            if let Some(enc) = out_enc {
+                let _ = writeln!(out, "        out = {enc},");
             }
             out.push_str("    );\n");
         }
@@ -770,6 +778,12 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             if *backward {
                 out.push_str("        backward = true,\n");
             }
+            out.push_str("    );\n");
+        }
+        KernelBody::QuantizeMxfp8 { cols, act_enc } => {
+            out.push_str("    op quantize_mxfp8(\n");
+            let _ = writeln!(out, "        cols = {cols},");
+            let _ = writeln!(out, "        act = {act_enc},");
             out.push_str("    );\n");
         }
         KernelBody::Custom(_) => unreachable!("Custom body handled separately"),

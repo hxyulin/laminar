@@ -315,6 +315,8 @@ pub enum PointwiseOp {
     Sigmoid,
     /// Rectified linear unit `max(0, x)`.
     Relu,
+    /// Squared ReLU `max(0, x)^2`.
+    Relu2,
     /// SiLU / Swish activation `x * sigmoid(x)`.
     Silu,
     /// Approximate GELU activation.
@@ -377,6 +379,7 @@ impl PointwiseOp {
             Self::Tanh => "tanh",
             Self::Sigmoid => "sigmoid",
             Self::Relu => "relu",
+            Self::Relu2 => "relu2",
             Self::Silu => "silu",
             Self::Gelu => "gelu",
             Self::Square => "square",

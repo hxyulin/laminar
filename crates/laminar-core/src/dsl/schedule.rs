@@ -375,7 +375,8 @@ impl TileSchedule {
             | KernelBody::AdamWStep { .. }
             | KernelBody::FusedElementwise { .. }
             | KernelBody::EmbedLookup { .. }
-            | KernelBody::EmbedBwd { .. } => 0,
+            | KernelBody::EmbedBwd { .. }
+            | KernelBody::QuantizeMxfp8 { .. } => 0,
             KernelBody::RecurrentSsmStep { d_state, .. } => (*d_state) * 4 * 2 + warps * 4,
             KernelBody::RopeQkNormKvWrite { head_dim, .. } => 2 * (*head_dim) * 4 + warps * 8 + 64,
             KernelBody::AttentionBwd { head_dim, .. } => 4 * (*head_dim) * 4 + warps * 8,
@@ -1081,6 +1082,12 @@ fn validate_body_structural(body: &KernelBody) -> anyhow::Result<()> {
         }
         KernelBody::Softmax { cols, .. } => {
             ensure!(*cols > 0, "Softmax cols ({cols}) must be > 0");
+        }
+        KernelBody::QuantizeMxfp8 { cols, .. } => {
+            ensure!(
+                *cols > 0 && cols.is_multiple_of(32),
+                "QuantizeMxfp8 cols ({cols}) must be a positive multiple of 32"
+            );
         }
         KernelBody::Custom(custom) => {
             custom.validate_structural()?;

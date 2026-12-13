@@ -202,6 +202,7 @@ pub fn emit_cuda(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Em
             causal,
             save_lse,
             varlen,
+            out_enc,
         } => {
             if *varlen {
                 emit_attention_prefill_varlen(
@@ -211,10 +212,14 @@ pub fn emit_cuda(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Em
                     *num_q_heads,
                     *num_kv_heads,
                     *sliding_window,
+                    *logit_softcap,
                     *causal,
                     *save_lse,
+                    *out_enc,
                     program,
+                    is_sm89,
                     pdl_enabled,
+                    req,
                 )
             } else {
                 emit_attention_prefill(
@@ -227,6 +232,7 @@ pub fn emit_cuda(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Em
                     *logit_softcap,
                     *causal,
                     *save_lse,
+                    *out_enc,
                     program,
                     is_sm89,
                     pdl_enabled,
@@ -399,6 +405,7 @@ pub fn emit_cuda(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Em
             act_enc,
             use_lse,
             varlen,
+            out_enc,
         } => {
             if *varlen {
                 emit_attention_bwd_varlen(
@@ -410,8 +417,11 @@ pub fn emit_cuda(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Em
                     *causal,
                     *sliding_window,
                     *act_enc,
+                    *use_lse,
+                    *out_enc,
                     program,
                     pdl_enabled,
+                    req,
                 )
             } else {
                 emit_attention_bwd(
@@ -424,8 +434,10 @@ pub fn emit_cuda(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Em
                     *sliding_window,
                     *act_enc,
                     *use_lse,
+                    *out_enc,
                     program,
                     pdl_enabled,
+                    req,
                 )
             }
         }
@@ -548,6 +560,14 @@ pub fn emit_cuda(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Em
             *cols,
             *act_enc,
             *backward,
+            program,
+            pdl_enabled,
+        ),
+        KernelBody::QuantizeMxfp8 { cols, act_enc } => emit_quantize_mxfp8(
+            &mut src,
+            &entry_symbol,
+            *cols,
+            *act_enc,
             program,
             pdl_enabled,
         ),
@@ -1244,7 +1264,37 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
                  : \"r\"(a0), \"r\"(a1), \"r\"(a2), \"r\"(a3), \"r\"(b0), \"r\"(b1));\n\
          }}\n\
          \n\
-         // Blackwell sm_120a block-scaled NVFP4 MMA (M=16, N=8, K=64, 4x UE4M3 scales) with Ada sm_89 fallback.\n\
+         // Blackwell sm_120a block-scaled MXFP8 MMA (M=16, N=8, K=32, 1x UE8M0 scales) with Ada sm_89 FP8 TC fallback.\n\
+        __device__ __forceinline__ void mma_mxf8_m16n8k32(\n\
+            float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1,\n\
+            uint32_t scale_a, uint32_t scale_b) {{\n\
+        #if !SIPHON_SM89\n\
+            asm volatile(\n\
+                \"mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.\"\n\
+                \"e4m3.f32.ue8m0 {{%0,%1,%2,%3}}, {{%4,%5,%6,%7}}, {{%8,%9}}, {{%0,%1,%2,%3}}, {{%10}}, {{%11,%12}}, \"\n\
+                \"{{%13}}, {{%14,%15}};\"\n\
+                : \"+f\"(c[0]), \"+f\"(c[1]), \"+f\"(c[2]), \"+f\"(c[3])\n\
+                : \"r\"(a[0]), \"r\"(a[1]), \"r\"(a[2]), \"r\"(a[3]), \"r\"(b0), \"r\"(b1),\n\
+                  \"r\"(scale_a), \"h\"(static_cast<uint16_t>(0)), \"h\"(static_cast<uint16_t>(0)),\n\
+                  \"r\"(scale_b), \"h\"(static_cast<uint16_t>(0)), \"h\"(static_cast<uint16_t>(0)));\n\
+        #else\n\
+            float tmp[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};\n\
+            mma_fp8_m16n8k32(tmp, a[0], a[1], a[2], a[3], b0, b1);\n\
+            const int lane = static_cast<int>(threadIdx.x) & 31;\n\
+            const int qbase = lane & ~3;\n\
+            const int c0 = (lane & 3) * 2;\n\
+            const float sa0 = ue8m0_to_f32(static_cast<uint8_t>(__shfl_sync(0xffffffffu, scale_a, qbase) & 0xffu));\n\
+            const float sa1 = ue8m0_to_f32(static_cast<uint8_t>(__shfl_sync(0xffffffffu, scale_a, qbase | 1) & 0xffu));\n\
+            const float sb0 = ue8m0_to_f32(static_cast<uint8_t>(__shfl_sync(0xffffffffu, scale_b, c0 * 4) & 0xffu));\n\
+            const float sb1 = ue8m0_to_f32(static_cast<uint8_t>(__shfl_sync(0xffffffffu, scale_b, (c0 + 1) * 4) & 0xffu));\n\
+            c[0] = fmaf(tmp[0], sa0 * sb0, c[0]);\n\
+            c[1] = fmaf(tmp[1], sa0 * sb1, c[1]);\n\
+            c[2] = fmaf(tmp[2], sa1 * sb0, c[2]);\n\
+            c[3] = fmaf(tmp[3], sa1 * sb1, c[3]);\n\
+        #endif\n\
+        }}\n\
+        \n\
+        // Blackwell sm_120a block-scaled NVFP4 MMA (M=16, N=8, K=64, 4x UE4M3 scales) with Ada sm_89 fallback.\n\
          __device__ __forceinline__ void mma_mxf4nvf4_m16n8k64(\n\
              float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1,\n\
              uint32_t scale_a, uint32_t scale_b) {{\n\
@@ -1464,8 +1514,13 @@ fn emit_quant_gemv(
     params.push("int K".to_owned());
     params.push("int pdl_active".to_owned());
 
+    let low_reg_mode = sched.occupancy.max_registers.is_some_and(|r| r <= 64);
     let preload = if pdl_enabled && sched.pdl.wait_after_preload {
-        sched.preload_stages.max(1)
+        if low_reg_mode {
+            1
+        } else {
+            sched.preload_stages.max(1)
+        }
     } else {
         0
     };
@@ -1615,8 +1670,39 @@ fn emit_quant_gemv(
             weight_enc,
             QuantEncoding::Bf16 | QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8
         );
+    let use_h2_x_smem = weight_enc == QuantEncoding::Nvfp4;
     // Stage activation x into shared memory AFTER pdl_wait() (vectorized uint4/float4 when aligned).
-    let x_smem_decl_and_load = if use_bf16_x_smem {
+    let x_smem_decl_and_load = if use_h2_x_smem {
+        match act_enc {
+            QuantEncoding::Bf16 => {
+                "extern __shared__ __align__(16) __half2 x_smem_h2[];\n\
+                 if ((K & 7) == 0) {\n\
+                     const int k_vecs = K >> 3;\n\
+                     const uint4* xv = reinterpret_cast<const uint4*>(x);\n\
+                     uint4* xs = reinterpret_cast<uint4*>(x_smem_h2);\n\
+                     for (int v = static_cast<int>(threadIdx.x); v < k_vecs; v += kBlockThreads) {\n\
+                         const uint4 raw = xv[v];\n\
+                         const __half2 h0 = __floats2half2_rn(siphon_dsl::bf16_lo(raw.x), siphon_dsl::bf16_hi(raw.x));\n\
+                         const __half2 h1 = __floats2half2_rn(siphon_dsl::bf16_lo(raw.y), siphon_dsl::bf16_hi(raw.y));\n\
+                         const __half2 h2 = __floats2half2_rn(siphon_dsl::bf16_lo(raw.z), siphon_dsl::bf16_hi(raw.z));\n\
+                         const __half2 h3 = __floats2half2_rn(siphon_dsl::bf16_lo(raw.w), siphon_dsl::bf16_hi(raw.w));\n\
+                         xs[v] = make_uint4(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),\n\
+                                            *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3));\n\
+                     }\n\
+                 } else {\n\
+                     for (int i = static_cast<int>(threadIdx.x); i < (K >> 1); i += kBlockThreads) {\n\
+                         x_smem_h2[i] = __floats2half2_rn(siphon_dsl::load_act_f32(x, i * 2), siphon_dsl::load_act_f32(x, i * 2 + 1));\n\
+                     }\n\
+                 }"
+            }
+            _ => {
+                "extern __shared__ __align__(16) __half2 x_smem_h2[];\n\
+                 for (int i = static_cast<int>(threadIdx.x); i < (K >> 1); i += kBlockThreads) {\n\
+                     x_smem_h2[i] = __floats2half2_rn(siphon_dsl::load_act_f32(x, i * 2), siphon_dsl::load_act_f32(x, i * 2 + 1));\n\
+                 }"
+            }
+        }
+    } else if use_bf16_x_smem {
         "extern __shared__ __align__(16) uint16_t x_smem_bf16[];\n\
          if ((K & 7) == 0) {\n\
              const int k_vecs = K >> 3;\n\
@@ -1693,7 +1779,6 @@ fn emit_quant_gemv(
          \n\
          // Stage 3: Accumulate preloaded + streaming weight chunks, sharing x across kRowsPerWarp rows.\n\
          bool row_live[kRowsPerWarp];\n\
-         const uint4* w_rows[kRowsPerWarp];\n\
          float acc[kRowsPerWarp];\n\
 {outer_init}\
          #pragma unroll\n\
@@ -1701,21 +1786,47 @@ fn emit_quant_gemv(
              const int row = row_base + r;\n\
              row_live[r] = row < M;\n\
              const size_t grow = expert_row_offset + static_cast<size_t>(row_live[r] ? row : 0);\n\
-             w_rows[r] = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(w) + grow * row_bytes);\n\
+             (void)grow;\n\
 {outer_load_stmt}\
              acc[r] = 0.0f;\n\
          }}"
     );
 
     // Inner dot product for preloaded chunks + remaining chunks (x loaded once per K-chunk, reused across rows).
-    let stream_load_call = match sched.load_policy {
-        LoadPolicy::EvictFirstL2 => "siphon_dsl::load_weight_evict(w_rows[r] + idx, l2_policy)",
-        LoadPolicy::StreamingCs => "siphon_dsl::load_weight_stream(w_rows[r] + idx)",
-        LoadPolicy::CachedCa | LoadPolicy::CpAsync | LoadPolicy::TmaBulk => {
-            "siphon_dsl::load_weight_ca(w_rows[r] + idx)"
+    let stream_load_call = if use_h2_x_smem {
+        match sched.load_policy {
+            LoadPolicy::EvictFirstL2 => "siphon_dsl::load_weight_evict(w_row_ptr + idx, l2_policy)",
+            LoadPolicy::StreamingCs => "siphon_dsl::load_weight_stream(w_row_ptr + idx)",
+            LoadPolicy::CachedCa | LoadPolicy::CpAsync | LoadPolicy::TmaBulk => {
+                "siphon_dsl::load_weight_ca(w_row_ptr + idx)"
+            }
+        }
+    } else {
+        let _ = writeln!(
+            out,
+            "    const uint4* w_rows[kRowsPerWarp];\n\
+             #pragma unroll\n\
+             for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                 const size_t grow = expert_row_offset + static_cast<size_t>(row_live[r] ? (row_base + r) : 0);\n\
+                 w_rows[r] = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(w) + grow * row_bytes);\n\
+             }}"
+        );
+        match sched.load_policy {
+            LoadPolicy::EvictFirstL2 => "siphon_dsl::load_weight_evict(w_rows[r] + idx, l2_policy)",
+            LoadPolicy::StreamingCs => "siphon_dsl::load_weight_stream(w_rows[r] + idx)",
+            LoadPolicy::CachedCa | LoadPolicy::CpAsync | LoadPolicy::TmaBulk => {
+                "siphon_dsl::load_weight_ca(w_rows[r] + idx)"
+            }
         }
     };
-    emit_cuda_gemv_chunk_body(out, weight_enc, stream_load_call, preload, use_bf16_x_smem);
+    emit_cuda_gemv_chunk_body(
+        out,
+        weight_enc,
+        stream_load_call,
+        preload,
+        use_bf16_x_smem,
+        low_reg_mode,
+    );
 
     let scatter_w = if req.weighted_scatter_add {
         "expert_weights[static_cast<int>(blockIdx.y)]"
@@ -1840,40 +1951,32 @@ fn emit_cuda_gemv_chunk_body(
     load_call: &str,
     preload: u32,
     use_bf16_x_smem: bool,
+    low_reg_mode: bool,
 ) {
     match weight_enc {
         QuantEncoding::Nvfp4 => {
             let _ = writeln!(
                 out,
-                "    const uint8_t* sc_rows[kRowsPerWarp];\n\
-                 const size_t sc_stride = static_cast<size_t>(K >> 4);\n\
-                 #pragma unroll\n\
-                 for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
-                     const size_t grow = expert_row_offset + static_cast<size_t>(row_live[r] ? (row_base + r) : 0);\n\
-                     sc_rows[r] = (w_scales != nullptr) ? (w_scales + grow * sc_stride) : nullptr;\n\
-                 }}\n\
+                "    const size_t sc_stride = static_cast<size_t>(K >> 4);\n\
+                 const uint8_t* w_base_u8 = reinterpret_cast<const uint8_t*>(w) + (expert_row_offset + static_cast<size_t>(row_base)) * row_bytes;\n\
+                 const uint8_t* sc_base_u8 = (w_scales != nullptr) ? (w_scales + (expert_row_offset + static_cast<size_t>(row_base)) * sc_stride) : nullptr;\n\
+                 (void)w_base_u8;\n\
                  auto accumulate_multi = [&](const uint4 (&wvs)[kRowsPerWarp], int vec_idx) {{\n\
-                     const float4* xf4 = reinterpret_cast<const float4*>(x_smem + vec_idx * 32);\n\
-                     const float4 x0 = xf4[0], x1 = xf4[1], x2 = xf4[2], x3 = xf4[3];\n\
-                     const __half2 h0 = __floats2half2_rn(x0.x, x0.y), h1 = __floats2half2_rn(x0.z, x0.w);\n\
-                     const __half2 h2 = __floats2half2_rn(x1.x, x1.y), h3 = __floats2half2_rn(x1.z, x1.w);\n\
-                     const __half2 h4 = __floats2half2_rn(x2.x, x2.y), h5 = __floats2half2_rn(x2.z, x2.w);\n\
-                     const __half2 h6 = __floats2half2_rn(x3.x, x3.y), h7 = __floats2half2_rn(x3.z, x3.w);\n\
+                     const __half2* xh = x_smem_h2 + vec_idx * 16;\n\
+                     const __half2 h0 = xh[0], h1 = xh[1], h2 = xh[2], h3 = xh[3];\n\
+                     const __half2 h4 = xh[4], h5 = xh[5], h6 = xh[6], h7 = xh[7];\n\
                      #pragma unroll\n\
                      for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
-                         const float sc0 = (sc_rows[r] != nullptr) ? siphon_dsl::e4m3_to_f32(sc_rows[r][vec_idx * 2]) : 1.0f;\n\
+                         const float sc0 = (sc_base_u8 != nullptr && row_live[r]) ? siphon_dsl::e4m3_to_f32(sc_base_u8[static_cast<size_t>(r) * sc_stride + vec_idx * 2]) : 1.0f;\n\
                          const __half2 g0 = __hadd2(siphon_dsl::dot8_e2m1_h2(wvs[r].x, h0, h1, h2, h3),\n\
                                                     siphon_dsl::dot8_e2m1_h2(wvs[r].y, h4, h5, h6, h7));\n\
                          acc[r] = fmaf(sc0, __low2float(g0) + __high2float(g0), acc[r]);\n\
                      }}\n\
-                     const float4 x4 = xf4[4], x5 = xf4[5], x6 = xf4[6], x7 = xf4[7];\n\
-                     const __half2 h8 = __floats2half2_rn(x4.x, x4.y), h9 = __floats2half2_rn(x4.z, x4.w);\n\
-                     const __half2 ha = __floats2half2_rn(x5.x, x5.y), hb = __floats2half2_rn(x5.z, x5.w);\n\
-                     const __half2 hc = __floats2half2_rn(x6.x, x6.y), hd = __floats2half2_rn(x6.z, x6.w);\n\
-                     const __half2 he = __floats2half2_rn(x7.x, x7.y), hf = __floats2half2_rn(x7.z, x7.w);\n\
+                     const __half2 h8 = xh[8], h9 = xh[9], ha = xh[10], hb = xh[11];\n\
+                     const __half2 hc = xh[12], hd = xh[13], he = xh[14], hf = xh[15];\n\
                      #pragma unroll\n\
                      for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
-                         const float sc1 = (sc_rows[r] != nullptr) ? siphon_dsl::e4m3_to_f32(sc_rows[r][vec_idx * 2 + 1]) : 1.0f;\n\
+                         const float sc1 = (sc_base_u8 != nullptr && row_live[r]) ? siphon_dsl::e4m3_to_f32(sc_base_u8[static_cast<size_t>(r) * sc_stride + vec_idx * 2 + 1]) : 1.0f;\n\
                          const __half2 g1 = __hadd2(siphon_dsl::dot8_e2m1_h2(wvs[r].z, h8, h9, ha, hb),\n\
                                                     siphon_dsl::dot8_e2m1_h2(wvs[r].w, hc, hd, he, hf));\n\
                          acc[r] = fmaf(sc1, __low2float(g1) + __high2float(g1), acc[r]);\n\
@@ -2064,18 +2167,35 @@ fn emit_cuda_gemv_chunk_body(
              }}"
         );
     }
-    let _ = writeln!(
-        out,
-        "    #pragma unroll 4\n\
-         for (int idx = vec_begin + kPreloadStages * 32 + lane; idx < vec_end; idx += 32) {{\n\
-             uint4 wvs[kRowsPerWarp];\n\
-             #pragma unroll\n\
-             for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
-                 wvs[r] = row_live[r] ? {load_call} : make_uint4(0, 0, 0, 0);\n\
-             }}\n\
-             accumulate_multi(wvs, idx);\n\
-         }}"
-    );
+    let unroll_hint = if low_reg_mode { 1 } else { 4 };
+    if weight_enc == QuantEncoding::Nvfp4 {
+        let _ = writeln!(
+            out,
+            "    #pragma unroll {unroll_hint}\n\
+             for (int idx = vec_begin + kPreloadStages * 32 + lane; idx < vec_end; idx += 32) {{\n\
+                 uint4 wvs[kRowsPerWarp];\n\
+                 #pragma unroll\n\
+                 for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                     const uint4* w_row_ptr = reinterpret_cast<const uint4*>(w_base_u8 + static_cast<size_t>(r) * row_bytes);\n\
+                     wvs[r] = row_live[r] ? {load_call} : make_uint4(0, 0, 0, 0);\n\
+                 }}\n\
+                 accumulate_multi(wvs, idx);\n\
+             }}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "    #pragma unroll {unroll_hint}\n\
+             for (int idx = vec_begin + kPreloadStages * 32 + lane; idx < vec_end; idx += 32) {{\n\
+                 uint4 wvs[kRowsPerWarp];\n\
+                 #pragma unroll\n\
+                 for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                     wvs[r] = row_live[r] ? {load_call} : make_uint4(0, 0, 0, 0);\n\
+                 }}\n\
+                 accumulate_multi(wvs, idx);\n\
+             }}"
+        );
+    }
 }
 
 fn pick_cuda_warp_grid(m_tiles: u32, n_tiles: u32, num_warps: u32) -> (u32, u32) {
@@ -2144,6 +2264,23 @@ fn emit_tiled_gemm(
             n,
             k,
             out_enc,
+            program,
+            is_sm89,
+            pdl_enabled,
+            req,
+        );
+    }
+    let use_mxf8 = sched.mma == MmaInst::CudaMxf8Sm120
+        || (weight_enc == QuantEncoding::Mxfp8 && act_enc == QuantEncoding::Mxfp8);
+    if use_mxf8 && !trans_a && trans_b {
+        return emit_tiled_gemm_mxf8(
+            out,
+            sym,
+            m,
+            n,
+            k,
+            out_enc,
+            accumulate,
             program,
             is_sm89,
             pdl_enabled,
@@ -3930,6 +4067,241 @@ fn emit_tiled_gemm_fp8_sm89(
     [grid_x, grid_y, grid_z]
 }
 
+/// Emits a 1x32 OCP MXFP8 block-scaled Tensor Core GEMM (`C (+)= A @ B^T`) using native
+/// Blackwell `sm_120a` `mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32`
+/// with exact Ada `sm_89` FP8 Tensor Core fallback.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Emits Blackwell mxf8f6f4 block-scaled m16n8k32 Tensor Core GEMM with Ada sm_89 fallback."
+)]
+fn emit_tiled_gemm_mxf8(
+    out: &mut String,
+    sym: &str,
+    m: usize,
+    n: usize,
+    k: usize,
+    out_enc: QuantEncoding,
+    accumulate: bool,
+    program: &KernelProgram,
+    is_sm89: bool,
+    pdl_enabled: bool,
+    req: EpilogueRequirements,
+) -> [u32; 3] {
+    let sched = &program.schedule;
+    let tm = (sched.tile_m.clamp(16, 128) / 16) * 16;
+    let tn = (sched.tile_n.clamp(16, 128) / 8) * 8;
+    let tk: u32 = if sched.tile_k >= 128 { 128 } else { 64 };
+    let num_warps = (sched.block_threads / 32).max(1);
+    let (warp_rows, warp_cols) = pick_cuda_warp_grid(tm / 16, tn / 8, num_warps);
+    let sub_m = (tm / 16) / warp_rows;
+    let sub_n = (tn / 8) / warp_cols;
+    let active_warps = warp_rows * warp_cols;
+    let k_scales_tile = tk / 32;
+    let chunks_k = tk / 16;
+    let swizzle_k = swizzle_expr_for_chunks(chunks_k);
+    let k_steps = tk / 32;
+    let effective_out_enc = req.quantize_out.unwrap_or(out_enc);
+    let out_ty = effective_out_enc.cuda_storage_type();
+    let grid_x = (n as u32).div_ceil(tn);
+    let grid_y = (m as u32).div_ceil(tm);
+    let accum_lit = if accumulate { "true" } else { "false" };
+
+    let params = vec![
+        ptr_param("uint8_t", "a", ArgRole::ActivationIn, true, pdl_enabled),
+        ptr_param(
+            "uint8_t",
+            "a_scales",
+            ArgRole::ActivationIn,
+            true,
+            pdl_enabled,
+        ),
+        ptr_param("uint8_t", "b", ArgRole::ReadOnlyWeight, true, pdl_enabled),
+        ptr_param(
+            "uint8_t",
+            "b_scales",
+            ArgRole::ReadOnlyWeight,
+            true,
+            pdl_enabled,
+        ),
+        ptr_param(out_ty, "c", ArgRole::Output, false, pdl_enabled),
+        "int M".to_owned(),
+        "int N".to_owned(),
+        "int K".to_owned(),
+        "int pdl_active".to_owned(),
+    ];
+
+    let c_load = cuda_to_f32(effective_out_enc, "c[out_idx]");
+    let c_store = cuda_from_f32(effective_out_enc, "val");
+
+    let _ = writeln!(
+        out,
+        "\n// 1x32 OCP MXFP8 Block-Scaled Tiled GEMM (C (+)= A @ B^T, Tm={tm}, Tn={tn}, Tk={tk}).\n\
+         // Native Blackwell sm_120a kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32 + exact sm_89 fallback.\n\
+         // Dispatch grid: [ceil(N / {tn}), ceil(M / {tm}), 1], block: [{}, 1, 1].\n\
+         extern \"C\" __global__ {}{}\n\
+         void {sym}(\n    {}\n) {{\n\
+             constexpr int kTileM = {tm};\n\
+             constexpr int kTileN = {tn};\n\
+             constexpr int kTileK = {tk};\n\
+             constexpr int kTileKScales = {k_scales_tile};\n\
+             constexpr int kChunksK = {chunks_k};\n\
+             constexpr int kKSteps = {k_steps};\n\
+             constexpr int kWmGrid = {warp_rows};\n\
+             constexpr int kWnGrid = {warp_cols};\n\
+             constexpr int kSubM = {sub_m};\n\
+             constexpr int kSubN = {sub_n};\n\
+             constexpr int kActiveWarps = {active_warps};\n\
+             constexpr bool kAccumulate = {accum_lit};\n\
+             (void)sizeof(int[{m}]); (void)sizeof(int[{n}]); (void)sizeof(int[{k}]); (void)kWmGrid;\n\
+             const int tile_n0 = static_cast<int>(blockIdx.x) * kTileN;\n\
+             const int tile_m0 = static_cast<int>(blockIdx.y) * kTileM;\n\
+             const int tid = static_cast<int>(threadIdx.x);\n\
+             const int warp = tid >> 5;\n\
+             const int lane = tid & 31;\n\
+             const int k_scales = K >> 5;\n\
+             auto swizzle_k = [](int r, int c8) -> int {{ return {swizzle_k}; }};\n\
+             __shared__ alignas(128) uint8_t smem_a[kTileM * kTileK];\n\
+             __shared__ alignas(128) uint8_t smem_b[kTileN * kTileK];\n\
+             __shared__ alignas(16) uint8_t smem_sa[kTileM * kTileKScales];\n\
+             __shared__ alignas(16) uint8_t smem_sb[kTileN * kTileKScales];",
+        sched.block_threads,
+        cluster_attr(sched, is_sm89),
+        launch_bounds_attr(sched),
+        params.join(",\n    ")
+    );
+    if pdl_enabled {
+        let _ = writeln!(out, "    if (pdl_active) {{ siphon_dsl::pdl_wait(); }}");
+    } else {
+        let _ = writeln!(out, "    (void)pdl_active;");
+    }
+    let _ = writeln!(
+        out,
+        "    const uint32_t smem_a_base = siphon_dsl::smem_addr(smem_a);\n\
+             const uint32_t smem_b_base = siphon_dsl::smem_addr(smem_b);\n\
+             float acc[kSubM][kSubN][4];\n\
+             #pragma unroll\n\
+             for (int mi = 0; mi < kSubM; ++mi) {{\n\
+                 #pragma unroll\n\
+                 for (int ni = 0; ni < kSubN; ++ni) {{\n\
+                     acc[mi][ni][0] = 0.0f; acc[mi][ni][1] = 0.0f; acc[mi][ni][2] = 0.0f; acc[mi][ni][3] = 0.0f;\n\
+                 }}\n\
+             }}\n\
+             const int warp_m0 = (warp / kWnGrid) * (kSubM * 16);\n\
+             const int warp_n0 = (warp % kWnGrid) * (kSubN * 8);\n\
+             const int a_lane_row = lane & 15;\n\
+             const int a_lane_c8 = lane >> 4;\n\
+             const int b_lane_row = lane & 7;\n\
+             const int b_lane_c8 = (lane >> 3) & 1;\n\
+             const int a_sc_lane_row = (lane >> 2) + ((lane & 1) * 8);\n\
+             const int b_sc_lane_row = lane >> 2;\n\
+             for (int k0 = 0; k0 < K; k0 += kTileK) {{\n\
+                 for (int v = tid; v < (kTileM * kTileK) / 16; v += static_cast<int>(blockDim.x)) {{\n\
+                     const int r = v / kChunksK;\n\
+                     const int c8 = v % kChunksK;\n\
+                     const int sc8 = swizzle_k(r, c8);\n\
+                     const int gm = tile_m0 + r;\n\
+                     const int gk = k0 + c8 * 16;\n\
+                     if (gm < M && gk + 16 <= K) {{\n\
+                         siphon_dsl::cp_async16_cg_smem(smem_a_base + static_cast<uint32_t>((r * kChunksK + sc8) * 16), a + static_cast<size_t>(gm) * K + gk);\n\
+                     }} else {{\n\
+                         *reinterpret_cast<uint4*>(&smem_a[(r * kChunksK + sc8) * 16]) = make_uint4(0, 0, 0, 0);\n\
+                     }}\n\
+                 }}\n\
+                 for (int v = tid; v < (kTileN * kTileK) / 16; v += static_cast<int>(blockDim.x)) {{\n\
+                     const int r = v / kChunksK;\n\
+                     const int c8 = v % kChunksK;\n\
+                     const int sc8 = swizzle_k(r, c8);\n\
+                     const int gn = tile_n0 + r;\n\
+                     const int gk = k0 + c8 * 16;\n\
+                     if (gn < N && gk + 16 <= K) {{\n\
+                         siphon_dsl::cp_async16_cg_smem(smem_b_base + static_cast<uint32_t>((r * kChunksK + sc8) * 16), b + static_cast<size_t>(gn) * K + gk);\n\
+                     }} else {{\n\
+                         *reinterpret_cast<uint4*>(&smem_b[(r * kChunksK + sc8) * 16]) = make_uint4(0, 0, 0, 0);\n\
+                     }}\n\
+                 }}\n\
+                 for (int idx = tid; idx < kTileM * kTileKScales; idx += static_cast<int>(blockDim.x)) {{\n\
+                     const int r = idx / kTileKScales;\n\
+                     const int ks = idx % kTileKScales;\n\
+                     const int gm = tile_m0 + r;\n\
+                     const int gs = (k0 >> 5) + ks;\n\
+                     smem_sa[idx] = (gm < M && gs < k_scales && a_scales != nullptr) ? a_scales[static_cast<size_t>(gm) * k_scales + gs] : 127u;\n\
+                 }}\n\
+                 for (int idx = tid; idx < kTileN * kTileKScales; idx += static_cast<int>(blockDim.x)) {{\n\
+                     const int r = idx / kTileKScales;\n\
+                     const int ks = idx % kTileKScales;\n\
+                     const int gn = tile_n0 + r;\n\
+                     const int gs = (k0 >> 5) + ks;\n\
+                     smem_sb[idx] = (gn < N && gs < k_scales && b_scales != nullptr) ? b_scales[static_cast<size_t>(gn) * k_scales + gs] : 127u;\n\
+                 }}\n\
+                 siphon_dsl::cp_async_commit();\n\
+                 siphon_dsl::cp_async_wait<0>();\n\
+                 __syncthreads();\n\
+                 if (warp < kActiveWarps) {{\n\
+                     #pragma unroll\n\
+                     for (int ks = 0; ks < kKSteps; ++ks) {{\n\
+                         uint32_t fa[kSubM][4];\n\
+                         uint32_t sa[kSubM];\n\
+                         #pragma unroll\n\
+                         for (int mi = 0; mi < kSubM; ++mi) {{\n\
+                             const int ar = warp_m0 + mi * 16 + a_lane_row;\n\
+                             const int ac8 = ks * 2 + a_lane_c8;\n\
+                             const int asc8 = swizzle_k(ar, ac8);\n\
+                             siphon_dsl::ldmatrix_x4_smem(fa[mi], smem_a_base + static_cast<uint32_t>((ar * kChunksK + asc8) * 16));\n\
+                             sa[mi] = static_cast<uint32_t>(smem_sa[(warp_m0 + mi * 16 + a_sc_lane_row) * kTileKScales + ks]);\n\
+                         }}\n\
+                         #pragma unroll\n\
+                         for (int ni = 0; ni < kSubN; ++ni) {{\n\
+                             const int br = warp_n0 + ni * 8 + b_lane_row;\n\
+                             const int bc8 = ks * 2 + b_lane_c8;\n\
+                             const int bsc8 = swizzle_k(br, bc8);\n\
+                             uint32_t fb[2];\n\
+                             siphon_dsl::ldmatrix_x2_smem(fb, smem_b_base + static_cast<uint32_t>((br * kChunksK + bsc8) * 16));\n\
+                             const uint32_t sb = static_cast<uint32_t>(smem_sb[(warp_n0 + ni * 8 + b_sc_lane_row) * kTileKScales + ks]);\n\
+                             #pragma unroll\n\
+                             for (int mi = 0; mi < kSubM; ++mi) {{\n\
+                                 siphon_dsl::mma_mxf8_m16n8k32(acc[mi][ni], fa[mi], fb[0], fb[1], sa[mi], sb);\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+                 __syncthreads();\n\
+             }}\n\
+             if (warp < kActiveWarps) {{\n\
+                 const int r0_off = lane >> 2;\n\
+                 const int c0_off = (lane & 3) * 2;\n\
+                 #pragma unroll\n\
+                 for (int mi = 0; mi < kSubM; ++mi) {{\n\
+                     #pragma unroll\n\
+                     for (int ni = 0; ni < kSubN; ++ni) {{\n\
+                         const int gm0 = tile_m0 + warp_m0 + mi * 16 + r0_off;\n\
+                         const int gm1 = gm0 + 8;\n\
+                         const int gn0 = tile_n0 + warp_n0 + ni * 8 + c0_off;\n\
+                         const int rows_c[2] = {{gm0, gm1}};\n\
+                         #pragma unroll\n\
+                         for (int ri = 0; ri < 2; ++ri) {{\n\
+                             const int gr = rows_c[ri];\n\
+                             if (gr < M) {{\n\
+                                 #pragma unroll\n\
+                                 for (int ci = 0; ci < 2; ++ci) {{\n\
+                                     const int gc = gn0 + ci;\n\
+                                     if (gc < N) {{\n\
+                                         const size_t out_idx = static_cast<size_t>(gr) * N + gc;\n\
+                                         float val = acc[mi][ni][ri * 2 + ci];\n\
+                                         if (kAccumulate) val += {c_load};\n\
+                                         c[out_idx] = {c_store};\n\
+                                     }}\n\
+                                 }}\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+         }}"
+    );
+    [grid_x, grid_y, 1]
+}
+
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -4914,8 +5286,13 @@ fn emit_swiglu_fused(
         "int pdl_active".to_owned(),
     ];
 
+    let low_reg_mode = sched.occupancy.max_registers.is_some_and(|r| r <= 64);
     let preload = if pdl_enabled && sched.pdl.wait_after_preload {
-        sched.preload_stages.max(1)
+        if low_reg_mode {
+            1
+        } else {
+            sched.preload_stages.max(1)
+        }
     } else {
         0
     };
@@ -4969,24 +5346,28 @@ fn emit_swiglu_fused(
         );
     }
 
-    let _ = writeln!(
-        out,
-        "    uint4 wg_pre[kRowsPerWarp][kPreloadStages];\n\
-         uint4 wu_pre[kRowsPerWarp][kPreloadStages];\n\
-         #pragma unroll\n\
-         for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
-             const int row = row_base + r;\n\
-             const bool live = row < intermediate;\n\
-             const uint4* wg_vec = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(w_gate) + static_cast<size_t>(live ? row : 0) * row_bytes);\n\
-             const uint4* wu_vec = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(w_up) + static_cast<size_t>(live ? row : 0) * row_bytes);\n\
+    if preload > 0 {
+        let _ = writeln!(
+            out,
+            "    uint4 wg_pre[kRowsPerWarp][kPreloadStages];\n\
+             uint4 wu_pre[kRowsPerWarp][kPreloadStages];\n\
              #pragma unroll\n\
-             for (int s = 0; s < kPreloadStages; ++s) {{\n\
-                 const int idx = s * 32 + lane;\n\
-                 wg_pre[r][s] = (live && idx < vecs_per_row) ? {load_gate} : make_uint4(0, 0, 0, 0);\n\
-                 wu_pre[r][s] = (live && idx < vecs_per_row) ? {load_up} : make_uint4(0, 0, 0, 0);\n\
-             }}\n\
-         }}"
-    );
+             for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                 const int row = row_base + r;\n\
+                 const bool live = row < intermediate;\n\
+                 const uint4* wg_vec = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(w_gate) + static_cast<size_t>(live ? row : 0) * row_bytes);\n\
+                 const uint4* wu_vec = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(w_up) + static_cast<size_t>(live ? row : 0) * row_bytes);\n\
+                 #pragma unroll\n\
+                 for (int s = 0; s < kPreloadStages; ++s) {{\n\
+                     const int idx = s * 32 + lane;\n\
+                     wg_pre[r][s] = (live && idx < vecs_per_row) ? {load_gate} : make_uint4(0, 0, 0, 0);\n\
+                     wu_pre[r][s] = (live && idx < vecs_per_row) ? {load_up} : make_uint4(0, 0, 0, 0);\n\
+                 }}\n\
+             }}"
+        );
+    } else {
+        let _ = writeln!(out, "    (void)kPreloadStages;");
+    }
 
     if pdl_enabled && sched.pdl.wait_after_preload {
         let _ = writeln!(
@@ -5010,31 +5391,71 @@ fn emit_swiglu_fused(
         "siphon_dsl::load_weight_stream(wu_rows[r] + idx)"
     };
 
-    let _ = writeln!(
-        out,
-        "    extern __shared__ float x_smem[];\n\
-         for (int i = static_cast<int>(threadIdx.x); i < hidden; i += kBlockThreads) {{\n\
-             x_smem[i] = siphon_dsl::load_act_f32(x, i);\n\
-         }}\n\
-         __syncthreads();\n\
-         bool row_live[kRowsPerWarp];\n\
-         const uint4* wg_rows[kRowsPerWarp];\n\
-         const uint4* wu_rows[kRowsPerWarp];\n\
-         float acc_g[kRowsPerWarp];\n\
-         float acc_u[kRowsPerWarp];\n\
-         #pragma unroll\n\
-         for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
-             const int row = row_base + r;\n\
-             row_live[r] = row < intermediate;\n\
-             const size_t rr = static_cast<size_t>(row_live[r] ? row : 0);\n\
-             wg_rows[r] = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(w_gate) + rr * row_bytes);\n\
-             wu_rows[r] = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(w_up) + rr * row_bytes);\n\
-             acc_g[r] = 0.0f;\n\
-             acc_u[r] = 0.0f;\n\
-         }}"
-    );
+    let use_h2_x_smem = weight_enc == QuantEncoding::Nvfp4;
+    if use_h2_x_smem {
+        let _ = writeln!(
+            out,
+            "    extern __shared__ __align__(16) __half2 x_smem_h2[];\n\
+             for (int i = static_cast<int>(threadIdx.x); i < (hidden >> 1); i += kBlockThreads) {{\n\
+                 x_smem_h2[i] = __floats2half2_rn(siphon_dsl::load_act_f32(x, i * 2), siphon_dsl::load_act_f32(x, i * 2 + 1));\n\
+             }}\n\
+             __syncthreads();\n\
+             bool row_live[kRowsPerWarp];\n\
+             float acc_g[kRowsPerWarp];\n\
+             float acc_u[kRowsPerWarp];\n\
+             #pragma unroll\n\
+             for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                 const int row = row_base + r;\n\
+                 row_live[r] = row < intermediate;\n\
+                 acc_g[r] = 0.0f;\n\
+                 acc_u[r] = 0.0f;\n\
+             }}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "    extern __shared__ float x_smem[];\n\
+             for (int i = static_cast<int>(threadIdx.x); i < hidden; i += kBlockThreads) {{\n\
+                 x_smem[i] = siphon_dsl::load_act_f32(x, i);\n\
+             }}\n\
+             __syncthreads();\n\
+             bool row_live[kRowsPerWarp];\n\
+             const uint4* wg_rows[kRowsPerWarp];\n\
+             const uint4* wu_rows[kRowsPerWarp];\n\
+             float acc_g[kRowsPerWarp];\n\
+             float acc_u[kRowsPerWarp];\n\
+             #pragma unroll\n\
+             for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                 const int row = row_base + r;\n\
+                 row_live[r] = row < intermediate;\n\
+                 const size_t rr = static_cast<size_t>(row_live[r] ? row : 0);\n\
+                 wg_rows[r] = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(w_gate) + rr * row_bytes);\n\
+                 wu_rows[r] = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(w_up) + rr * row_bytes);\n\
+                 acc_g[r] = 0.0f;\n\
+                 acc_u[r] = 0.0f;\n\
+             }}"
+        );
+    }
 
-    emit_cuda_swiglu_chunk_body(out, weight_enc, stream_load_gate, stream_load_up);
+    let swiglu_load_gate = if use_h2_x_smem {
+        if sched.load_policy == LoadPolicy::EvictFirstL2 {
+            "siphon_dsl::load_weight_evict(wg_row_ptr + idx, l2_policy)"
+        } else {
+            "siphon_dsl::load_weight_stream(wg_row_ptr + idx)"
+        }
+    } else {
+        stream_load_gate
+    };
+    let swiglu_load_up = if use_h2_x_smem {
+        if sched.load_policy == LoadPolicy::EvictFirstL2 {
+            "siphon_dsl::load_weight_evict(wu_row_ptr + idx, l2_policy)"
+        } else {
+            "siphon_dsl::load_weight_stream(wu_row_ptr + idx)"
+        }
+    } else {
+        stream_load_up
+    };
+    emit_cuda_swiglu_chunk_body(out, weight_enc, swiglu_load_gate, swiglu_load_up, preload);
 
     let _ = writeln!(
         out,
@@ -5079,31 +5500,26 @@ fn emit_cuda_swiglu_chunk_body(
     weight_enc: QuantEncoding,
     load_gate: &str,
     load_up: &str,
+    preload: u32,
 ) {
     match weight_enc {
         QuantEncoding::Nvfp4 => {
             let _ = writeln!(
                 out,
-                "    const uint8_t* sg_rows[kRowsPerWarp];\n\
-                 const uint8_t* su_rows[kRowsPerWarp];\n\
-                 const size_t sc_stride = static_cast<size_t>(hidden >> 4);\n\
-                 #pragma unroll\n\
-                 for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
-                     const size_t rr = static_cast<size_t>(row_live[r] ? (row_base + r) : 0);\n\
-                     sg_rows[r] = (gate_scales != nullptr) ? (gate_scales + rr * sc_stride) : nullptr;\n\
-                     su_rows[r] = (up_scales != nullptr) ? (up_scales + rr * sc_stride) : nullptr;\n\
-                 }}\n\
+                "    const size_t sc_stride = static_cast<size_t>(hidden >> 4);\n\
+                 const uint8_t* wg_base_u8 = reinterpret_cast<const uint8_t*>(w_gate) + static_cast<size_t>(row_base) * row_bytes;\n\
+                 const uint8_t* wu_base_u8 = reinterpret_cast<const uint8_t*>(w_up) + static_cast<size_t>(row_base) * row_bytes;\n\
+                 const uint8_t* sg_base_u8 = (gate_scales != nullptr) ? (gate_scales + static_cast<size_t>(row_base) * sc_stride) : nullptr;\n\
+                 const uint8_t* su_base_u8 = (up_scales != nullptr) ? (up_scales + static_cast<size_t>(row_base) * sc_stride) : nullptr;\n\
+                 (void)wg_base_u8; (void)wu_base_u8;\n\
                  auto accumulate_multi = [&](const uint4 (&wgs)[kRowsPerWarp], const uint4 (&wus)[kRowsPerWarp], int vec_idx) {{\n\
-                     const float4* xf4 = reinterpret_cast<const float4*>(x_smem + vec_idx * 32);\n\
-                     const float4 x0 = xf4[0], x1 = xf4[1], x2 = xf4[2], x3 = xf4[3];\n\
-                     const __half2 h0 = __floats2half2_rn(x0.x, x0.y), h1 = __floats2half2_rn(x0.z, x0.w);\n\
-                     const __half2 h2 = __floats2half2_rn(x1.x, x1.y), h3 = __floats2half2_rn(x1.z, x1.w);\n\
-                     const __half2 h4 = __floats2half2_rn(x2.x, x2.y), h5 = __floats2half2_rn(x2.z, x2.w);\n\
-                     const __half2 h6 = __floats2half2_rn(x3.x, x3.y), h7 = __floats2half2_rn(x3.z, x3.w);\n\
+                     const __half2* xh = x_smem_h2 + vec_idx * 16;\n\
+                     const __half2 h0 = xh[0], h1 = xh[1], h2 = xh[2], h3 = xh[3];\n\
+                     const __half2 h4 = xh[4], h5 = xh[5], h6 = xh[6], h7 = xh[7];\n\
                      #pragma unroll\n\
                      for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
-                         const float sg0 = (sg_rows[r] != nullptr) ? siphon_dsl::e4m3_to_f32(sg_rows[r][vec_idx * 2]) : 1.0f;\n\
-                         const float su0 = (su_rows[r] != nullptr) ? siphon_dsl::e4m3_to_f32(su_rows[r][vec_idx * 2]) : 1.0f;\n\
+                         const float sg0 = (sg_base_u8 != nullptr && row_live[r]) ? siphon_dsl::e4m3_to_f32(sg_base_u8[static_cast<size_t>(r) * sc_stride + vec_idx * 2]) : 1.0f;\n\
+                         const float su0 = (su_base_u8 != nullptr && row_live[r]) ? siphon_dsl::e4m3_to_f32(su_base_u8[static_cast<size_t>(r) * sc_stride + vec_idx * 2]) : 1.0f;\n\
                          const __half2 g0 = __hadd2(siphon_dsl::dot8_e2m1_h2(wgs[r].x, h0, h1, h2, h3),\n\
                                                     siphon_dsl::dot8_e2m1_h2(wgs[r].y, h4, h5, h6, h7));\n\
                          const __half2 u0 = __hadd2(siphon_dsl::dot8_e2m1_h2(wus[r].x, h0, h1, h2, h3),\n\
@@ -5111,15 +5527,12 @@ fn emit_cuda_swiglu_chunk_body(
                          acc_g[r] = fmaf(sg0, __low2float(g0) + __high2float(g0), acc_g[r]);\n\
                          acc_u[r] = fmaf(su0, __low2float(u0) + __high2float(u0), acc_u[r]);\n\
                      }}\n\
-                     const float4 x4 = xf4[4], x5 = xf4[5], x6 = xf4[6], x7 = xf4[7];\n\
-                     const __half2 h8 = __floats2half2_rn(x4.x, x4.y), h9 = __floats2half2_rn(x4.z, x4.w);\n\
-                     const __half2 ha = __floats2half2_rn(x5.x, x5.y), hb = __floats2half2_rn(x5.z, x5.w);\n\
-                     const __half2 hc = __floats2half2_rn(x6.x, x6.y), hd = __floats2half2_rn(x6.z, x6.w);\n\
-                     const __half2 he = __floats2half2_rn(x7.x, x7.y), hf = __floats2half2_rn(x7.z, x7.w);\n\
+                     const __half2 h8 = xh[8], h9 = xh[9], ha = xh[10], hb = xh[11];\n\
+                     const __half2 hc = xh[12], hd = xh[13], he = xh[14], hf = xh[15];\n\
                      #pragma unroll\n\
                      for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
-                         const float sg1 = (sg_rows[r] != nullptr) ? siphon_dsl::e4m3_to_f32(sg_rows[r][vec_idx * 2 + 1]) : 1.0f;\n\
-                         const float su1 = (su_rows[r] != nullptr) ? siphon_dsl::e4m3_to_f32(su_rows[r][vec_idx * 2 + 1]) : 1.0f;\n\
+                         const float sg1 = (sg_base_u8 != nullptr && row_live[r]) ? siphon_dsl::e4m3_to_f32(sg_base_u8[static_cast<size_t>(r) * sc_stride + vec_idx * 2 + 1]) : 1.0f;\n\
+                         const float su1 = (su_base_u8 != nullptr && row_live[r]) ? siphon_dsl::e4m3_to_f32(su_base_u8[static_cast<size_t>(r) * sc_stride + vec_idx * 2 + 1]) : 1.0f;\n\
                          const __half2 g1 = __hadd2(siphon_dsl::dot8_e2m1_h2(wgs[r].z, h8, h9, ha, hb),\n\
                                                     siphon_dsl::dot8_e2m1_h2(wgs[r].w, hc, hd, he, hf));\n\
                          const __half2 u1 = __hadd2(siphon_dsl::dot8_e2m1_h2(wus[r].z, h8, h9, ha, hb),\n\
@@ -5282,33 +5695,57 @@ fn emit_cuda_swiglu_chunk_body(
         }
     }
 
-    let _ = writeln!(
-        out,
-        "    #pragma unroll\n\
-         for (int s = 0; s < kPreloadStages; ++s) {{\n\
-             const int idx = s * 32 + lane;\n\
-             if (idx < vecs_per_row) {{\n\
+    if preload > 0 {
+        let _ = writeln!(
+            out,
+            "    #pragma unroll\n\
+             for (int s = 0; s < kPreloadStages; ++s) {{\n\
+                 const int idx = s * 32 + lane;\n\
+                 if (idx < vecs_per_row) {{\n\
+                     uint4 wgs[kRowsPerWarp];\n\
+                     uint4 wus[kRowsPerWarp];\n\
+                     #pragma unroll\n\
+                     for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                         wgs[r] = wg_pre[r][s];\n\
+                         wus[r] = wu_pre[r][s];\n\
+                     }}\n\
+                     accumulate_multi(wgs, wus, idx);\n\
+                 }}\n\
+             }}"
+        );
+    }
+    if weight_enc == QuantEncoding::Nvfp4 {
+        let _ = writeln!(
+            out,
+            "    #pragma unroll 1\n\
+             for (int idx = kPreloadStages * 32 + lane; idx < vecs_per_row; idx += 32) {{\n\
                  uint4 wgs[kRowsPerWarp];\n\
                  uint4 wus[kRowsPerWarp];\n\
                  #pragma unroll\n\
                  for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
-                     wgs[r] = wg_pre[r][s];\n\
-                     wus[r] = wu_pre[r][s];\n\
+                     const uint4* wg_row_ptr = reinterpret_cast<const uint4*>(wg_base_u8 + static_cast<size_t>(r) * row_bytes);\n\
+                     const uint4* wu_row_ptr = reinterpret_cast<const uint4*>(wu_base_u8 + static_cast<size_t>(r) * row_bytes);\n\
+                     wgs[r] = row_live[r] ? {load_gate} : make_uint4(0, 0, 0, 0);\n\
+                     wus[r] = row_live[r] ? {load_up} : make_uint4(0, 0, 0, 0);\n\
                  }}\n\
                  accumulate_multi(wgs, wus, idx);\n\
-             }}\n\
-         }}\n\
-         for (int idx = kPreloadStages * 32 + lane; idx < vecs_per_row; idx += 32) {{\n\
-             uint4 wgs[kRowsPerWarp];\n\
-             uint4 wus[kRowsPerWarp];\n\
-             #pragma unroll\n\
-             for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
-                 wgs[r] = row_live[r] ? {load_gate} : make_uint4(0, 0, 0, 0);\n\
-                 wus[r] = row_live[r] ? {load_up} : make_uint4(0, 0, 0, 0);\n\
-             }}\n\
-             accumulate_multi(wgs, wus, idx);\n\
-         }}"
-    );
+             }}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "    for (int idx = kPreloadStages * 32 + lane; idx < vecs_per_row; idx += 32) {{\n\
+                 uint4 wgs[kRowsPerWarp];\n\
+                 uint4 wus[kRowsPerWarp];\n\
+                 #pragma unroll\n\
+                 for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                     wgs[r] = row_live[r] ? {load_gate} : make_uint4(0, 0, 0, 0);\n\
+                     wus[r] = row_live[r] ? {load_up} : make_uint4(0, 0, 0, 0);\n\
+                 }}\n\
+                 accumulate_multi(wgs, wus, idx);\n\
+             }}"
+        );
+    }
 }
 
 /// Emits a 100% standalone, drop-in ABI-compatible Qwen 4 `B=1` routed expert NVFP4 gate+up+SwiGLU
@@ -5599,8 +6036,13 @@ fn emit_moe_combine(
         "int pdl_active".to_owned(),
     ];
 
+    let low_reg_mode = sched.occupancy.max_registers.is_some_and(|r| r <= 64);
     let preload = if pdl_enabled && sched.pdl.wait_after_preload {
-        sched.preload_stages.max(1)
+        if low_reg_mode {
+            1
+        } else {
+            sched.preload_stages.max(1)
+        }
     } else {
         0
     };
@@ -6074,6 +6516,7 @@ fn emit_attention_decode(
                      }}\n\
                  }}\n\
              }}\n\
+             #pragma unroll\n\
              for (int g = 0; g < kGqaRatio; ++g) {{\n\
                  if (lane == 0) {{\n\
                      m_smem[warp_id] = m_w[g];\n\
@@ -6579,6 +7022,7 @@ fn emit_attention_prefill(
     logit_softcap: Option<f32>,
     causal: bool,
     save_lse: bool,
+    out_enc: Option<QuantEncoding>,
     program: &KernelProgram,
     is_sm89: bool,
     pdl_enabled: bool,
@@ -6594,7 +7038,7 @@ fn emit_attention_prefill(
         && threads >= 128
         && threads.is_multiple_of(32);
 
-    let effective_out_enc = req.quantize_out.unwrap_or(QuantEncoding::F32);
+    let effective_out_enc = out_enc.or(req.quantize_out).unwrap_or(QuantEncoding::F32);
     let out_ty = effective_out_enc.cuda_storage_type();
     let mut params = vec![
         ptr_param(
@@ -7014,7 +7458,12 @@ fn emit_attention_prefill(
                      const float inv_l = (l_row[ri] > 0.0f) ? (1.0f / l_row[ri]) : 0.0f;\n\
                      const size_t row_off = q_batch_off + (static_cast<size_t>(qp) * kNumQHeads + q_head) * kHeadDim;"
         );
-        let fast_bf16_out = effective_out_enc == QuantEncoding::Bf16 && program.epilogue.len() == 1;
+        let fast_bf16_out = effective_out_enc == QuantEncoding::Bf16
+            && (program.epilogue.is_empty()
+                || (program.epilogue.len() == 1 && req.quantize_out == Some(QuantEncoding::Bf16)));
+        let fast_half_out = effective_out_enc == QuantEncoding::F16
+            && (program.epilogue.is_empty()
+                || (program.epilogue.len() == 1 && req.quantize_out == Some(QuantEncoding::F16)));
         let fast_f32_out = effective_out_enc == QuantEncoding::F32 && program.epilogue.is_empty();
         if fast_bf16_out {
             let _ = writeln!(
@@ -7023,6 +7472,16 @@ fn emit_attention_prefill(
                      for (int dt = 0; dt < kDTiles; ++dt) {{\n\
                          const int d0 = dt * 8 + col_in_tile0;\n\
                          *reinterpret_cast<__nv_bfloat162*>(&out[row_off + d0]) = __floats2bfloat162_rn(\n\
+                             o_acc[dt][ri * 2] * inv_l, o_acc[dt][ri * 2 + 1] * inv_l);\n\
+                     }}"
+            );
+        } else if fast_half_out {
+            let _ = writeln!(
+                out,
+                "                     #pragma unroll\n\
+                     for (int dt = 0; dt < kDTiles; ++dt) {{\n\
+                         const int d0 = dt * 8 + col_in_tile0;\n\
+                         *reinterpret_cast<__half2*>(&out[row_off + d0]) = __floats2half2_rn(\n\
                              o_acc[dt][ri * 2] * inv_l, o_acc[dt][ri * 2 + 1] * inv_l);\n\
                      }}"
             );
@@ -9368,8 +9827,10 @@ fn emit_attention_bwd(
     sliding_window: Option<usize>,
     act_enc: QuantEncoding,
     use_lse: bool,
+    out_enc: Option<QuantEncoding>,
     program: &KernelProgram,
     pdl_enabled: bool,
+    req: EpilogueRequirements,
 ) -> [u32; 3] {
     if use_lse && act_enc == QuantEncoding::Bf16 && (head_dim == 64 || head_dim == 128) {
         let br: usize = 64;
@@ -9382,6 +9843,8 @@ fn emit_attention_bwd(
         let use_dyn_smem = head_dim == 128;
         let causal_lit = if causal { "true" } else { "false" };
         let sw = sliding_window.unwrap_or(0);
+        let kv_out_enc = out_enc.or(req.quantize_out).unwrap_or(QuantEncoding::F32);
+        let kv_out_ty = kv_out_enc.cuda_storage_type();
         let do_p = ptr_param(
             "__nv_bfloat16",
             "d_out",
@@ -9413,8 +9876,42 @@ fn emit_attention_bwd(
         let lse_p = ptr_param("float", "lse", ArgRole::ActivationIn, true, pdl_enabled);
         let delta_p = ptr_param("float", "d_delta", ArgRole::ActivationIn, true, pdl_enabled);
         let dqa_p = ptr_param("float", "d_q_accum", ArgRole::Output, false, pdl_enabled);
-        let dk_p = ptr_param("float", "d_k", ArgRole::Output, false, pdl_enabled);
-        let dv_p = ptr_param("float", "d_v", ArgRole::Output, false, pdl_enabled);
+        let dk_p = ptr_param(kv_out_ty, "d_k", ArgRole::Output, false, pdl_enabled);
+        let dv_p = ptr_param(kv_out_ty, "d_v", ArgRole::Output, false, pdl_enabled);
+        let dk_store = match kv_out_enc {
+            QuantEncoding::Bf16 => {
+                "*reinterpret_cast<__nv_bfloat162*>(&d_k[kv_off + d0]) = __floats2bfloat162_rn(\n\
+                 (dk_acc[dt][ri * 2]     + red_buf[r * kHeadDim + d0])     * scale,\n\
+                 (dk_acc[dt][ri * 2 + 1] + red_buf[r * kHeadDim + d0 + 1]) * scale);"
+            }
+            QuantEncoding::F16 => {
+                "*reinterpret_cast<__half2*>(&d_k[kv_off + d0]) = __floats2half2_rn(\n\
+                 (dk_acc[dt][ri * 2]     + red_buf[r * kHeadDim + d0])     * scale,\n\
+                 (dk_acc[dt][ri * 2 + 1] + red_buf[r * kHeadDim + d0 + 1]) * scale);"
+            }
+            _ => {
+                "*reinterpret_cast<float2*>(&d_k[kv_off + d0]) = make_float2(\n\
+                 (dk_acc[dt][ri * 2]     + red_buf[r * kHeadDim + d0])     * scale,\n\
+                 (dk_acc[dt][ri * 2 + 1] + red_buf[r * kHeadDim + d0 + 1]) * scale);"
+            }
+        };
+        let dv_store = match kv_out_enc {
+            QuantEncoding::Bf16 => {
+                "*reinterpret_cast<__nv_bfloat162*>(&d_v[kv_off + d0]) = __floats2bfloat162_rn(\n\
+                 dv_acc[dt][ri * 2]     + red_buf[r * kHeadDim + d0],\n\
+                 dv_acc[dt][ri * 2 + 1] + red_buf[r * kHeadDim + d0 + 1]);"
+            }
+            QuantEncoding::F16 => {
+                "*reinterpret_cast<__half2*>(&d_v[kv_off + d0]) = __floats2half2_rn(\n\
+                 dv_acc[dt][ri * 2]     + red_buf[r * kHeadDim + d0],\n\
+                 dv_acc[dt][ri * 2 + 1] + red_buf[r * kHeadDim + d0 + 1]);"
+            }
+            _ => {
+                "*reinterpret_cast<float2*>(&d_v[kv_off + d0]) = make_float2(\n\
+                 dv_acc[dt][ri * 2]     + red_buf[r * kHeadDim + d0],\n\
+                 dv_acc[dt][ri * 2 + 1] + red_buf[r * kHeadDim + d0 + 1]);"
+            }
+        };
         let smem_decl = if use_dyn_smem {
             format!(
                 "extern __shared__ __align__(128) uint8_t dyn_smem[];\n\
@@ -9859,9 +10356,7 @@ fn emit_attention_bwd(
                              #pragma unroll\n\
                              for (int dt = 0; dt < kDTiles; ++dt) {{\n\
                                  const int d0 = dt * 8 + col_in_tile0;\n\
-                                 *reinterpret_cast<float2*>(&d_k[kv_off + d0]) = make_float2(\n\
-                                     (dk_acc[dt][ri * 2]     + red_buf[r * kHeadDim + d0])     * scale,\n\
-                                     (dk_acc[dt][ri * 2 + 1] + red_buf[r * kHeadDim + d0 + 1]) * scale);\n\
+                                 {dk_store}\n\
                              }}\n\
                          }}\n\
                      }}\n\
@@ -9890,9 +10385,7 @@ fn emit_attention_bwd(
                              #pragma unroll\n\
                              for (int dt = 0; dt < kDTiles; ++dt) {{\n\
                                  const int d0 = dt * 8 + col_in_tile0;\n\
-                                 *reinterpret_cast<float2*>(&d_v[kv_off + d0]) = make_float2(\n\
-                                     dv_acc[dt][ri * 2]     + red_buf[r * kHeadDim + d0],\n\
-                                     dv_acc[dt][ri * 2 + 1] + red_buf[r * kHeadDim + d0 + 1]);\n\
+                                 {dv_store}\n\
                              }}\n\
                          }}\n\
                      }}\n\
@@ -10664,6 +11157,7 @@ fn cuda_pointwise_expr(op: PointwiseOp, args: &[String]) -> String {
         PointwiseOp::Tanh => format!("tanhf({})", args[0]),
         PointwiseOp::Sigmoid => format!("(1.0f / (1.0f + expf(-{})))", args[0]),
         PointwiseOp::Relu => format!("fmaxf({}, 0.0f)", args[0]),
+        PointwiseOp::Relu2 => format!("(fmaxf({a}, 0.0f) * fmaxf({a}, 0.0f))", a = args[0]),
         PointwiseOp::Silu => format!("({a} / (1.0f + expf(-{a})))", a = args[0]),
         PointwiseOp::Gelu => format!(
             "(0.5f * {a} * (1.0f + tanhf(0.7978845608f * ({a} + 0.044715f * {a} * {a} * {a}))))",
@@ -11192,6 +11686,52 @@ fn emit_layer_norm_bwd(
     [1, 1, 1]
 }
 
+fn emit_quantize_mxfp8(
+    out: &mut String,
+    sym: &str,
+    cols: usize,
+    act_enc: QuantEncoding,
+    program: &KernelProgram,
+    pdl_enabled: bool,
+) -> [u32; 3] {
+    let threads = program.schedule.block_threads.clamp(32, 256);
+    let warps = (threads / 32).max(1);
+    let ty = act_enc.cuda_storage_type();
+    let x_p = ptr_param(ty, "x", ArgRole::ActivationIn, true, pdl_enabled);
+    let q_p = ptr_param("uint8_t", "out_q", ArgRole::Output, false, pdl_enabled);
+    let sc_p = ptr_param("uint8_t", "out_scales", ArgRole::Output, false, pdl_enabled);
+    let load_x = cuda_to_f32(act_enc, "x[idx]");
+    let _ = writeln!(
+        out,
+        "\n// 1x32 OCP MXFP8 Quantizer: 1 warp (32 lanes) per 32-element block, 0 SMEM, coalesced E4M3 + UE8M0 stores.\n\
+         // Dispatch grid: [ceil((rows * cols / 32) / {warps}), 1, 1], block: [{threads}, 1, 1].\n\
+         extern \"C\" __global__ __launch_bounds__({threads}, 2)\n\
+         void {sym}(\n\
+             {x_p}, {q_p}, {sc_p},\n\
+             int rows, int cols\n\
+         ) {{\n\
+             (void)sizeof(int[{cols}]);\n\
+             const int lane = static_cast<int>(threadIdx.x) & 31;\n\
+             const int warp = static_cast<int>(threadIdx.x) >> 5;\n\
+             const int blk = static_cast<int>(blockIdx.x) * {warps} + warp;\n\
+             const int total_blocks = (rows * cols) >> 5;\n\
+             if (blk >= total_blocks) return;\n\
+             const size_t idx = static_cast<size_t>(blk) * 32 + lane;\n\
+             const float v = {load_x};\n\
+             float amax = fabsf(v);\n\
+             #pragma unroll\n\
+             for (int off = 16; off > 0; off >>= 1) {{\n\
+                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));\n\
+             }}\n\
+             const uint8_t ue = siphon_dsl::amax_to_ue8m0(amax);\n\
+             const float inv_sc = 1.0f / siphon_dsl::ue8m0_to_f32(ue);\n\
+             out_q[idx] = siphon_dsl::f32_to_fp8_e4m3_bits(v * inv_sc);\n\
+             if (lane == 0) out_scales[blk] = ue;\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
 #[expect(
     clippy::similar_names,
     reason = "dy_p/dx_p follow standard gradient pointer naming"
@@ -11304,7 +11844,8 @@ fn emit_softmax(
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "Varlen packed FlashAttention-2 forward kernel emitter."
+    clippy::fn_params_excessive_bools,
+    reason = "Varlen packed FlashAttention-2 forward kernel emitter (Tensor Core m16n8k16 + scalar fallback)."
 )]
 fn emit_attention_prefill_varlen(
     out: &mut String,
@@ -11313,15 +11854,22 @@ fn emit_attention_prefill_varlen(
     num_q_heads: usize,
     num_kv_heads: usize,
     sliding_window: Option<usize>,
+    logit_softcap: Option<f32>,
     causal: bool,
     save_lse: bool,
+    out_enc: Option<QuantEncoding>,
     program: &KernelProgram,
+    is_sm89: bool,
     pdl_enabled: bool,
+    req: EpilogueRequirements,
 ) -> [u32; 3] {
-    let threads = program.schedule.block_threads.clamp(32, 256);
-    let warps = (threads / 32).max(1);
-    let group = (num_q_heads / num_kv_heads.max(1)).max(1);
-    let sw = sliding_window.unwrap_or(0);
+    let sched = &program.schedule;
+    let threads = sched.block_threads as usize;
+    let effective_out_enc = out_enc.or(req.quantize_out).unwrap_or(QuantEncoding::F32);
+    let out_ty = effective_out_enc.cuda_storage_type();
+    let use_fa2_reg =
+        (head_dim == 64 || head_dim == 128) && threads >= 128 && threads.is_multiple_of(32);
+
     let q_p = ptr_param(
         "__nv_bfloat16",
         "q",
@@ -11343,7 +11891,7 @@ fn emit_attention_prefill_varlen(
         true,
         pdl_enabled,
     );
-    let o_p = ptr_param("float", "out", ArgRole::Output, false, pdl_enabled);
+    let o_p = ptr_param(out_ty, "out", ArgRole::Output, false, pdl_enabled);
     let cu_p = ptr_param(
         "uint32_t",
         "cu_seqlens",
@@ -11359,6 +11907,418 @@ fn emit_attention_prefill_varlen(
     } else {
         String::new()
     };
+
+    if use_fa2_reg {
+        let active_warps: usize = if threads >= 256 { 8 } else { 4 };
+        let br: usize = active_warps * 16;
+        let bc: usize = 64;
+        let smem_bytes = (br + 2 * bc) * head_dim * 2;
+        let use_dyn_smem = smem_bytes > 49_152;
+        let chunks_d = head_dim / 8;
+        let d_tiles = head_dim / 8;
+        let causal_lit = if causal { "true" } else { "false" };
+        let kv_block_end_expr = if causal {
+            "((q0 + kBr < seq_len) ? (q0 + kBr) : seq_len)"
+        } else {
+            "seq_len"
+        };
+        let kv_block_start_expr = if let Some(win) = sliding_window {
+            format!("(((q0 + 1) > {win}) ? (q0 + 1 - {win}) : 0)")
+        } else {
+            "0".to_owned()
+        };
+        let valid_cond_expr = match (causal, sliding_window) {
+            (true, Some(win)) => format!(
+                "(qp < seq_len) && (kv_pos < seq_len) && (kv_pos <= qp) && (kv_pos + {win} > qp)"
+            ),
+            (true, None) => "(qp < seq_len) && (kv_pos < seq_len) && (kv_pos <= qp)".to_owned(),
+            (false, Some(win)) => {
+                format!("(qp < seq_len) && (kv_pos < seq_len) && (kv_pos + {win} > seq_len)")
+            }
+            (false, None) => "(qp < seq_len) && (kv_pos < seq_len)".to_owned(),
+        };
+        let mask_check_expr = match (causal, sliding_window) {
+            (true, Some(win)) => format!(
+                "(kv0 + kBc > kv_block_end) || (kv0 + kBc > q0 + warp_q0) || (kv0 < q0 + warp_q0 + 16 - {win})"
+            ),
+            (true, None) => "(kv0 + kBc > kv_block_end) || (kv0 + kBc > q0 + warp_q0)".to_owned(),
+            (false, Some(win)) => {
+                format!("(kv0 + kBc > kv_block_end) || (kv0 + {win} <= seq_len)")
+            }
+            (false, None) => "(kv0 + kBc > kv_block_end)".to_owned(),
+        };
+        let softmax_block = if let Some(cap) = logit_softcap {
+            format!(
+                "                     const bool need_mask = {mask_check_expr};\n\
+                     #pragma unroll\n\
+                     for (int ri = 0; ri < 2; ++ri) {{\n\
+                         const int qp = q0 + warp_q0 + row_in_warp0 + ri * 8;\n\
+                         float m_tile = -1.0e30f;\n\
+                         #pragma unroll\n\
+                         for (int ni = 0; ni < 8; ++ni) {{\n\
+                             #pragma unroll\n\
+                             for (int ci = 0; ci < 2; ++ci) {{\n\
+                                 float s = s_acc[ni][ri * 2 + ci];\n\
+                                 if (need_mask) {{\n\
+                                     const int kv_pos = kv0 + ni * 8 + col_in_tile0 + ci;\n\
+                                     const bool valid = {valid_cond_expr};\n\
+                                     s = valid ? (({cap:?}f * tanhf((s * inv_sqrt_d) / {cap:?}f)) * kLog2E) : -1.0e30f;\n\
+                                 }} else {{\n\
+                                     s = ({cap:?}f * tanhf((s * inv_sqrt_d) / {cap:?}f)) * kLog2E;\n\
+                                 }}\n\
+                                 s_acc[ni][ri * 2 + ci] = s;\n\
+                                 m_tile = fmaxf(m_tile, s);\n\
+                             }}\n\
+                         }}\n\
+                         m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, 1));\n\
+                         m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, 2));\n\
+                         const bool has_valid = (m_tile > -1.0e29f);\n\
+                         const float m_new = has_valid ? fmaxf(m_row[ri], m_tile) : m_row[ri];\n\
+                         const float alpha = (has_valid && l_row[ri] > 0.0f) ? siphon_dsl::ex2_approx_ftz(m_row[ri] - m_new) : 1.0f;\n\
+                         if (has_valid) {{\n\
+                             #pragma unroll\n\
+                             for (int dt = 0; dt < kDTiles; ++dt) {{\n\
+                                 o_acc[dt][ri * 2] *= alpha;\n\
+                                 o_acc[dt][ri * 2 + 1] *= alpha;\n\
+                             }}\n\
+                         }}\n\
+                         const float m_sub = has_valid ? m_new : 0.0f;\n\
+                         float l_tile = 0.0f;\n\
+                         #pragma unroll\n\
+                         for (int ni = 0; ni < 8; ++ni) {{\n\
+                             const float p0 = siphon_dsl::ex2_approx_ftz(s_acc[ni][ri * 2] - m_sub);\n\
+                             const float p1 = siphon_dsl::ex2_approx_ftz(s_acc[ni][ri * 2 + 1] - m_sub);\n\
+                             s_acc[ni][ri * 2] = p0;\n\
+                             s_acc[ni][ri * 2 + 1] = p1;\n\
+                             l_tile += p0 + p1;\n\
+                         }}\n\
+                         l_tile += __shfl_xor_sync(0xffffffffu, l_tile, 1);\n\
+                         l_tile += __shfl_xor_sync(0xffffffffu, l_tile, 2);\n\
+                         if (has_valid) {{\n\
+                             l_row[ri] = l_row[ri] * alpha + l_tile;\n\
+                             m_row[ri] = m_new;\n\
+                         }}\n\
+                     }}"
+            )
+        } else {
+            format!(
+                "                     const bool need_mask = {mask_check_expr};\n\
+                     #pragma unroll\n\
+                     for (int ri = 0; ri < 2; ++ri) {{\n\
+                         float m_tile = -1.0e30f;\n\
+                         if (need_mask) {{\n\
+                             const int qp = q0 + warp_q0 + row_in_warp0 + ri * 8;\n\
+                             #pragma unroll\n\
+                             for (int ni = 0; ni < 8; ++ni) {{\n\
+                                 #pragma unroll\n\
+                                 for (int ci = 0; ci < 2; ++ci) {{\n\
+                                     const int kv_pos = kv0 + ni * 8 + col_in_tile0 + ci;\n\
+                                     const bool valid = {valid_cond_expr};\n\
+                                     const float s = valid ? s_acc[ni][ri * 2 + ci] : -1.0e30f;\n\
+                                     s_acc[ni][ri * 2 + ci] = s;\n\
+                                     m_tile = fmaxf(m_tile, s);\n\
+                                 }}\n\
+                             }}\n\
+                         }} else {{\n\
+                             #pragma unroll\n\
+                             for (int ni = 0; ni < 8; ++ni) {{\n\
+                                 m_tile = fmaxf(m_tile, fmaxf(s_acc[ni][ri * 2], s_acc[ni][ri * 2 + 1]));\n\
+                             }}\n\
+                         }}\n\
+                         m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, 1));\n\
+                         m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, 2));\n\
+                         const bool has_valid = (m_tile > -1.0e29f);\n\
+                         const float m_new = has_valid ? fmaxf(m_row[ri], m_tile) : m_row[ri];\n\
+                         const float alpha = (has_valid && l_row[ri] > 0.0f) ? siphon_dsl::ex2_approx_ftz((m_row[ri] - m_new) * scale_log2) : 1.0f;\n\
+                         if (has_valid) {{\n\
+                             #pragma unroll\n\
+                             for (int dt = 0; dt < kDTiles; ++dt) {{\n\
+                                 o_acc[dt][ri * 2] *= alpha;\n\
+                                 o_acc[dt][ri * 2 + 1] *= alpha;\n\
+                             }}\n\
+                         }}\n\
+                         const float m_new_scaled = has_valid ? (-m_new * scale_log2) : 0.0f;\n\
+                         float l_tile = 0.0f;\n\
+                         #pragma unroll\n\
+                         for (int ni = 0; ni < 8; ++ni) {{\n\
+                             const float p0 = siphon_dsl::ex2_approx_ftz(fmaf(s_acc[ni][ri * 2],     scale_log2, m_new_scaled));\n\
+                             const float p1 = siphon_dsl::ex2_approx_ftz(fmaf(s_acc[ni][ri * 2 + 1], scale_log2, m_new_scaled));\n\
+                             s_acc[ni][ri * 2] = p0;\n\
+                             s_acc[ni][ri * 2 + 1] = p1;\n\
+                             l_tile += p0 + p1;\n\
+                         }}\n\
+                         l_tile += __shfl_xor_sync(0xffffffffu, l_tile, 1);\n\
+                         l_tile += __shfl_xor_sync(0xffffffffu, l_tile, 2);\n\
+                         if (has_valid) {{\n\
+                             l_row[ri] = l_row[ri] * alpha + l_tile;\n\
+                             m_row[ri] = m_new;\n\
+                         }}\n\
+                     }}"
+            )
+        };
+        let smem_decl = if use_dyn_smem {
+            "extern __shared__ __align__(128) uint16_t dyn_smem[];\n\
+             uint16_t* q_smem = dyn_smem;\n\
+             uint16_t* k_smem = q_smem + kBr * kHeadDim;\n\
+             uint16_t* v_smem = k_smem + kBc * kHeadDim;"
+        } else {
+            "__shared__ alignas(128) uint16_t q_smem[kBr * kHeadDim];\n\
+             __shared__ alignas(128) uint16_t k_smem[kBc * kHeadDim];\n\
+             __shared__ alignas(128) uint16_t v_smem[kBc * kHeadDim];"
+        };
+        let fa2_lb_attr =
+            if threads >= 256 && head_dim == 128 && sched.occupancy.min_blocks_per_sm >= 2 {
+                format!("__launch_bounds__({threads}, 1)")
+            } else {
+                launch_bounds_attr(sched)
+            };
+        let out_store = match effective_out_enc {
+            QuantEncoding::Bf16 => {
+                "                     #pragma unroll\n\
+                     for (int dt = 0; dt < kDTiles; ++dt) {\n\
+                         const int d0 = dt * 8 + col_in_tile0;\n\
+                         *reinterpret_cast<__nv_bfloat162*>(&out[row_off + d0]) = __floats2bfloat162_rn(\n\
+                             o_acc[dt][ri * 2] * inv_l, o_acc[dt][ri * 2 + 1] * inv_l);\n\
+                     }"
+            }
+            QuantEncoding::F16 => {
+                "                     #pragma unroll\n\
+                     for (int dt = 0; dt < kDTiles; ++dt) {\n\
+                         const int d0 = dt * 8 + col_in_tile0;\n\
+                         *reinterpret_cast<__half2*>(&out[row_off + d0]) = __floats2half2_rn(\n\
+                             o_acc[dt][ri * 2] * inv_l, o_acc[dt][ri * 2 + 1] * inv_l);\n\
+                     }"
+            }
+            _ => {
+                "                     #pragma unroll\n\
+                     for (int dt = 0; dt < kDTiles; ++dt) {\n\
+                         const int d0 = dt * 8 + col_in_tile0;\n\
+                         *reinterpret_cast<float2*>(&out[row_off + d0]) = make_float2(\n\
+                             o_acc[dt][ri * 2] * inv_l, o_acc[dt][ri * 2 + 1] * inv_l);\n\
+                     }"
+            }
+        };
+        let lse_store_fa2 = if save_lse {
+            if logit_softcap.is_some() {
+                "                     if (lse_out != nullptr && (lane & 3) == 0) {\n\
+                         const float lse_v = (l_row[ri] > 0.0f) ? ((m_row[ri] + log2f(l_row[ri])) * 0.6931471805599453f) : -1.0e30f;\n\
+                         lse_out[static_cast<size_t>(s0 + qp) * num_q_heads + q_head] = lse_v;\n\
+                     }\n"
+            } else {
+                "                     if (lse_out != nullptr && (lane & 3) == 0) {\n\
+                         const float lse_v = (l_row[ri] > 0.0f) ? (m_row[ri] * inv_sqrt_d + logf(l_row[ri])) : -1.0e30f;\n\
+                         lse_out[static_cast<size_t>(s0 + qp) * num_q_heads + q_head] = lse_v;\n\
+                     }\n"
+            }
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "\n// Varlen Packed Register-Resident FlashAttention-2 Tensor Core Forward (Br={br}, Bc={bc}, {active_warps} warps, smem={smem_bytes}B).\n\
+             // Dispatch grid: [num_q_heads, ceil(max_seqlen / {br}), batch], block: [{threads}, 1, 1].\n\
+             extern \"C\" __global__ {}{}\n\
+             void {sym}(\n\
+                 {q_p}, {k_p}, {v_p}, {o_p}, {cu_p}{lse_param},\n\
+                 int batch, int max_seqlen, int num_q_heads, int num_kv_heads, float scale\n\
+             ) {{\n\
+                 constexpr bool kCausal = {causal_lit};\n\
+                 constexpr int kHeadDim = {head_dim};\n\
+                 constexpr int kChunksD = {chunks_d};\n\
+                 constexpr int kDTiles = {d_tiles};\n\
+                 constexpr int kBr = {br};\n\
+                 constexpr int kBc = {bc};\n\
+                 constexpr int kActiveWarps = {active_warps};\n\
+                 constexpr int kBlockThreads = {threads};\n\
+                 constexpr float kLog2E = 1.4426950408889634f;\n\
+                 (void)sizeof(int[{num_q_heads}]); (void)sizeof(int[{num_kv_heads}]); (void)max_seqlen;\n\
+                 const int q_head = static_cast<int>(blockIdx.x);\n\
+                 const int batch_idx = static_cast<int>(blockIdx.z);\n\
+                 if (batch_idx >= batch || q_head >= num_q_heads) return;\n\
+                 const int s0 = static_cast<int>(cu_seqlens[batch_idx]);\n\
+                 const int s1 = static_cast<int>(cu_seqlens[batch_idx + 1]);\n\
+                 const int seq_len = s1 - s0;\n\
+                 if (seq_len <= 0) return;\n\
+                 const int num_q_blks = (seq_len + kBr - 1) / kBr;\n\
+                 const int raw_q_blk = static_cast<int>(blockIdx.y);\n\
+                 if (raw_q_blk >= num_q_blks) return;\n\
+                 const int q_blk = kCausal ? (num_q_blks - 1 - raw_q_blk) : raw_q_blk;\n\
+                 const int q0 = q_blk * kBr;\n\
+                 const int gqa_ratio = num_q_heads / num_kv_heads;\n\
+                 const int kv_head = q_head / gqa_ratio;\n\
+                 const int tid = static_cast<int>(threadIdx.x);\n\
+                 const int warp = tid >> 5;\n\
+                 const int lane = tid & 31;\n\
+                 const int warp_q0 = warp * 16;\n\
+                 const float inv_sqrt_d = scale;\n\
+                 const float scale_log2 = inv_sqrt_d * kLog2E;\n\
+                 (void)scale_log2;\n\
+                 {smem_decl}\n\
+                 const uint32_t q_base = siphon_dsl::smem_addr(q_smem);\n\
+                 const uint32_t k_base = siphon_dsl::smem_addr(k_smem);\n\
+                 const uint32_t v_base = siphon_dsl::smem_addr(v_smem);\n\
+                 auto pack_bf16x2 = [](float a, float b) -> uint32_t {{\n\
+                     const __nv_bfloat162 p = __floats2bfloat162_rn(a, b);\n\
+                     return *reinterpret_cast<const uint32_t*>(&p);\n\
+                 }};\n\
+                 auto load_q = [&]() {{\n\
+                     constexpr int kTotalVecs = (kBr * kHeadDim) / 8;\n\
+                     #pragma unroll\n\
+                     for (int v_i = tid; v_i < kTotalVecs; v_i += kBlockThreads) {{\n\
+                         const int r = v_i / kChunksD;\n\
+                         const int d8 = v_i % kChunksD;\n\
+                         const int sd8 = d8 ^ (r & 7);\n\
+                         const int qp = q0 + r;\n\
+                         uint16_t* dst = &q_smem[(r * kChunksD + sd8) * 8];\n\
+                         if (qp < seq_len) {{\n\
+                             const uint16_t* src = reinterpret_cast<const uint16_t*>(q) + (static_cast<size_t>(s0 + qp) * num_q_heads + q_head) * kHeadDim + d8 * 8;\n\
+                             siphon_dsl::cp_async16_cg_smem(q_base + static_cast<uint32_t>((r * kChunksD + sd8) * 16), src);\n\
+                         }} else {{\n\
+                             *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);\n\
+                         }}\n\
+                     }}\n\
+                     siphon_dsl::cp_async_commit();\n\
+                 }};\n\
+                 const int kv_block_start = {kv_block_start_expr};\n\
+                 const int kv_block_end = {kv_block_end_expr};\n\
+                 auto issue_kv = [&](uint16_t* smem_dst, uint32_t smem_base, const __nv_bfloat16* gmem_ptr, int kv0) {{\n\
+                     constexpr int kTotalVecs = (kBc * kHeadDim) / 8;\n\
+                     const bool full_kv = (kv0 + kBc <= kv_block_end);\n\
+                     if (full_kv) {{\n\
+                         #pragma unroll\n\
+                         for (int v_i = tid; v_i < kTotalVecs; v_i += kBlockThreads) {{\n\
+                             const int r = v_i / kChunksD;\n\
+                             const int d8 = v_i % kChunksD;\n\
+                             const int sd8 = d8 ^ (r & 7);\n\
+                             const uint16_t* src = reinterpret_cast<const uint16_t*>(gmem_ptr) + (static_cast<size_t>(s0 + kv0 + r) * num_kv_heads + kv_head) * kHeadDim + d8 * 8;\n\
+                             siphon_dsl::cp_async16_cg_smem(smem_base + static_cast<uint32_t>((r * kChunksD + sd8) * 16), src);\n\
+                         }}\n\
+                     }} else {{\n\
+                         #pragma unroll\n\
+                         for (int v_i = tid; v_i < kTotalVecs; v_i += kBlockThreads) {{\n\
+                             const int r = v_i / kChunksD;\n\
+                             const int d8 = v_i % kChunksD;\n\
+                             const int sd8 = d8 ^ (r & 7);\n\
+                             if (kv0 + r < kv_block_end) {{\n\
+                                 const uint16_t* src = reinterpret_cast<const uint16_t*>(gmem_ptr) + (static_cast<size_t>(s0 + kv0 + r) * num_kv_heads + kv_head) * kHeadDim + d8 * 8;\n\
+                                 siphon_dsl::cp_async16_cg_smem(smem_base + static_cast<uint32_t>((r * kChunksD + sd8) * 16), src);\n\
+                             }} else {{\n\
+                                 *reinterpret_cast<uint4*>(&smem_dst[(r * kChunksD + sd8) * 8]) = make_uint4(0, 0, 0, 0);\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                     siphon_dsl::cp_async_commit();\n\
+                 }};\n\
+                 load_q();\n\
+                 if (kv_block_start < kv_block_end) {{\n\
+                     issue_kv(k_smem, k_base, k, kv_block_start);\n\
+                 }}\n\
+                 float o_acc[kDTiles][4];\n\
+                 #pragma unroll\n\
+                 for (int dt = 0; dt < kDTiles; ++dt) {{\n\
+                     o_acc[dt][0] = 0.0f; o_acc[dt][1] = 0.0f; o_acc[dt][2] = 0.0f; o_acc[dt][3] = 0.0f;\n\
+                 }}\n\
+                 float m_row[2] = {{-1.0e30f, -1.0e30f}};\n\
+                 float l_row[2] = {{0.0f, 0.0f}};\n\
+                 const int qr_lane = warp_q0 + (lane & 15);\n\
+                 const int qd8_lane = lane >> 4;\n\
+                 const int kr_lane4 = ((lane >> 4) * 8) + (lane & 7);\n\
+                 const int kd8_lane = (lane >> 3) & 1;\n\
+                 const int vr_lane = lane & 15;\n\
+                 const int vd8_lane = lane >> 4;\n\
+                 const int row_in_warp0 = lane >> 2;\n\
+                 const int col_in_tile0 = (lane & 3) * 2;\n\
+                 const uint32_t q_ld_base = q_base + static_cast<uint32_t>((qr_lane * kChunksD + (qd8_lane ^ (qr_lane & 7))) * 16);\n\
+                 uint32_t k_ld_base[4];\n\
+                 #pragma unroll\n\
+                 for (int bi = 0; bi < 4; ++bi) {{\n\
+                     const int kr = bi * 16 + kr_lane4;\n\
+                     k_ld_base[bi] = k_base + static_cast<uint32_t>((kr * kChunksD + (kd8_lane ^ (kr & 7))) * 16);\n\
+                 }}\n\
+                 uint32_t v_ld_base[kDTiles / 2];\n\
+                 #pragma unroll\n\
+                 for (int dbi = 0; dbi < kDTiles / 2; ++dbi) {{\n\
+                     const int d8 = dbi * 2 + vd8_lane;\n\
+                     v_ld_base[dbi] = v_base + static_cast<uint32_t>((vr_lane * kChunksD + (d8 ^ (vr_lane & 7))) * 16);\n\
+                 }}\n\
+                 for (int kv0 = kv_block_start; kv0 < kv_block_end; kv0 += kBc) {{\n\
+                     siphon_dsl::cp_async_wait<0>();\n\
+                     __syncthreads();\n\
+                     issue_kv(v_smem, v_base, v, kv0);\n\
+                     uint32_t p_frag[4][4];\n\
+                     if (warp < kActiveWarps) {{\n\
+                         float s_acc[8][4];\n\
+                         #pragma unroll\n\
+                         for (int ni = 0; ni < 8; ++ni) {{\n\
+                             s_acc[ni][0] = 0.0f; s_acc[ni][1] = 0.0f; s_acc[ni][2] = 0.0f; s_acc[ni][3] = 0.0f;\n\
+                         }}\n\
+                         #pragma unroll\n\
+                         for (int ks = 0; ks < kHeadDim / 16; ++ks) {{\n\
+                             uint32_t qa[4];\n\
+                             siphon_dsl::ldmatrix_x4_smem(qa, (q_ld_base + static_cast<uint32_t>((ks >> 2) * 128)) ^ static_cast<uint32_t>((ks & 3) * 32));\n\
+                             #pragma unroll\n\
+                             for (int bi = 0; bi < 4; ++bi) {{\n\
+                                 uint32_t kb4[4];\n\
+                                 siphon_dsl::ldmatrix_x4_smem(kb4, (k_ld_base[bi] + static_cast<uint32_t>((ks >> 2) * 128)) ^ static_cast<uint32_t>((ks & 3) * 32));\n\
+                                 siphon_dsl::mma_bf16_m16n8k16(s_acc[bi * 2],     qa[0], qa[1], qa[2], qa[3], kb4[0], kb4[1]);\n\
+                                 siphon_dsl::mma_bf16_m16n8k16(s_acc[bi * 2 + 1], qa[0], qa[1], qa[2], qa[3], kb4[2], kb4[3]);\n\
+                             }}\n\
+                         }}\n\
+{softmax_block}\n\
+                         #pragma unroll\n\
+                         for (int kp = 0; kp < 4; ++kp) {{\n\
+                             p_frag[kp][0] = pack_bf16x2(s_acc[kp * 2][0], s_acc[kp * 2][1]);\n\
+                             p_frag[kp][1] = pack_bf16x2(s_acc[kp * 2][2], s_acc[kp * 2][3]);\n\
+                             p_frag[kp][2] = pack_bf16x2(s_acc[kp * 2 + 1][0], s_acc[kp * 2 + 1][1]);\n\
+                             p_frag[kp][3] = pack_bf16x2(s_acc[kp * 2 + 1][2], s_acc[kp * 2 + 1][3]);\n\
+                         }}\n\
+                     }}\n\
+                     siphon_dsl::cp_async_wait<0>();\n\
+                     __syncthreads();\n\
+                     if (kv0 + kBc < kv_block_end) {{\n\
+                         issue_kv(k_smem, k_base, k, kv0 + kBc);\n\
+                     }}\n\
+                     if (warp < kActiveWarps) {{\n\
+                         #pragma unroll\n\
+                         for (int kp = 0; kp < 4; ++kp) {{\n\
+                             const uint32_t v_row_off = static_cast<uint32_t>(kp * 16 * kHeadDim * 2);\n\
+                             #pragma unroll\n\
+                             for (int dbi = 0; dbi < kDTiles / 2; ++dbi) {{\n\
+                                 uint32_t vb4[4];\n\
+                                 siphon_dsl::ldmatrix_x4_trans_smem(vb4, v_ld_base[dbi] + v_row_off);\n\
+                                 siphon_dsl::mma_bf16_m16n8k16(o_acc[dbi * 2],     p_frag[kp][0], p_frag[kp][1], p_frag[kp][2], p_frag[kp][3], vb4[0], vb4[1]);\n\
+                                 siphon_dsl::mma_bf16_m16n8k16(o_acc[dbi * 2 + 1], p_frag[kp][0], p_frag[kp][1], p_frag[kp][2], p_frag[kp][3], vb4[2], vb4[3]);\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+                 if (warp < kActiveWarps) {{\n\
+                     #pragma unroll\n\
+                     for (int ri = 0; ri < 2; ++ri) {{\n\
+                         const int qp = q0 + warp_q0 + row_in_warp0 + ri * 8;\n\
+                         if (qp >= seq_len) continue;\n\
+                         const float inv_l = (l_row[ri] > 0.0f) ? (1.0f / l_row[ri]) : 0.0f;\n\
+                         const size_t row_off = (static_cast<size_t>(s0 + qp) * num_q_heads + q_head) * kHeadDim;\n\
+{out_store}\n\
+{lse_store_fa2}\
+                     }}\n\
+                 }}\n\
+             }}",
+            cluster_attr(sched, is_sm89),
+            fa2_lb_attr,
+        );
+        return [
+            num_q_heads as u32,
+            sched.tile_m.div_ceil(br as u32).max(1),
+            1,
+        ];
+    }
+
+    let threads_c = program.schedule.block_threads.clamp(32, 256);
+    let warps = (threads_c / 32).max(1);
+    let group = (num_q_heads / num_kv_heads.max(1)).max(1);
+    let sw = sliding_window.unwrap_or(0);
+    let out_store_scalar = cuda_from_f32(effective_out_enc, "acc[e] * inv_l");
     let lse_store = if save_lse {
         "if (lane == 0) lse_out[static_cast<size_t>(q_tok) * num_q_heads + qh] = m_i + logf(fmaxf(l_i, 1e-30f));"
     } else {
@@ -11367,7 +12327,7 @@ fn emit_attention_prefill_varlen(
     let causal_flag = i32::from(causal);
     let _ = writeln!(
         out,
-        "\nextern \"C\" __global__ __launch_bounds__({threads}, 2)\n\
+        "\nextern \"C\" __global__ __launch_bounds__({threads_c}, 2)\n\
          void {sym}(\n\
              {q_p}, {k_p}, {v_p}, {o_p}, {cu_p}{lse_param},\n\
              int batch, int max_seqlen, int num_q_heads, int num_kv_heads, float scale\n\
@@ -11385,7 +12345,7 @@ fn emit_attention_prefill_varlen(
              const int q_tok = s0 + q_local;\n\
              const int kvh = qh / {group};\n\
              const __nv_bfloat16* q_row = q + (static_cast<size_t>(q_tok) * num_q_heads + qh) * {head_dim};\n\
-             float* o_row = out + (static_cast<size_t>(q_tok) * num_q_heads + qh) * {head_dim};\n\
+             {out_ty}* o_row = out + (static_cast<size_t>(q_tok) * num_q_heads + qh) * {head_dim};\n\
              float q_reg[4] = {{0,0,0,0}}, acc[4] = {{0,0,0,0}};\n\
              const int elems_per_lane = ({head_dim} + 31) / 32;\n\
              for (int e = 0; e < elems_per_lane; ++e) {{\n\
@@ -11419,7 +12379,7 @@ fn emit_attention_prefill_varlen(
              const float inv_l = 1.0f / fmaxf(l_i, 1e-30f);\n\
              for (int e = 0; e < elems_per_lane; ++e) {{\n\
                  int d = e * 32 + lane;\n\
-                 if (d < {head_dim}) o_row[d] = acc[e] * inv_l;\n\
+                 if (d < {head_dim}) o_row[d] = {out_store_scalar};\n\
              }}\n\
              {lse_store}\n\
          }}"
@@ -11431,7 +12391,7 @@ fn emit_attention_prefill_varlen(
     clippy::too_many_arguments,
     clippy::too_many_lines,
     clippy::similar_names,
-    reason = "Varlen packed FlashAttention-2 backward kernel emitter with do/dq/dk/dv pointers."
+    reason = "Varlen packed FlashAttention-2 backward kernel emitter (Tensor Core KV-outer + scalar fallback)."
 )]
 fn emit_attention_bwd_varlen(
     out: &mut String,
@@ -11442,9 +12402,615 @@ fn emit_attention_bwd_varlen(
     causal: bool,
     sliding_window: Option<usize>,
     act_enc: QuantEncoding,
+    use_lse: bool,
+    out_enc: Option<QuantEncoding>,
     program: &KernelProgram,
     pdl_enabled: bool,
+    req: EpilogueRequirements,
 ) -> [u32; 3] {
+    if use_lse && act_enc == QuantEncoding::Bf16 && (head_dim == 64 || head_dim == 128) {
+        let br: usize = 64;
+        let bc: usize = 64;
+        let chunks_d = head_dim / 8;
+        let d_tiles = head_dim / 8;
+        let k_tile_bytes = bc * head_dim * 2;
+        let q_tile_bytes = br * head_dim * 2;
+        let ds_tile_bytes = bc * br * 2;
+        let use_dyn_smem = head_dim == 128;
+        let causal_lit = if causal { "true" } else { "false" };
+        let sw = sliding_window.unwrap_or(0);
+        let kv_out_enc = out_enc.or(req.quantize_out).unwrap_or(QuantEncoding::F32);
+        let kv_out_ty = kv_out_enc.cuda_storage_type();
+        let do_p = ptr_param(
+            "__nv_bfloat16",
+            "d_out",
+            ArgRole::ActivationIn,
+            true,
+            pdl_enabled,
+        );
+        let q_p = ptr_param(
+            "__nv_bfloat16",
+            "q",
+            ArgRole::ActivationIn,
+            true,
+            pdl_enabled,
+        );
+        let k_p = ptr_param(
+            "__nv_bfloat16",
+            "k",
+            ArgRole::ActivationIn,
+            true,
+            pdl_enabled,
+        );
+        let v_p = ptr_param(
+            "__nv_bfloat16",
+            "v",
+            ArgRole::ActivationIn,
+            true,
+            pdl_enabled,
+        );
+        let cu_p = ptr_param(
+            "uint32_t",
+            "cu_seqlens",
+            ArgRole::Metadata,
+            true,
+            pdl_enabled,
+        );
+        let lse_p = ptr_param("float", "lse", ArgRole::ActivationIn, true, pdl_enabled);
+        let delta_p = ptr_param("float", "d_delta", ArgRole::ActivationIn, true, pdl_enabled);
+        let dqa_p = ptr_param("float", "d_q_accum", ArgRole::Output, false, pdl_enabled);
+        let dk_p = ptr_param(kv_out_ty, "d_k", ArgRole::Output, false, pdl_enabled);
+        let dv_p = ptr_param(kv_out_ty, "d_v", ArgRole::Output, false, pdl_enabled);
+        let dk_store = match kv_out_enc {
+            QuantEncoding::Bf16 => {
+                "*reinterpret_cast<__nv_bfloat162*>(&d_k[kv_off + d0]) = __floats2bfloat162_rn(\n\
+                 (dk_acc[dt][ri * 2]     + red_buf[r * kHeadDim + d0])     * scale,\n\
+                 (dk_acc[dt][ri * 2 + 1] + red_buf[r * kHeadDim + d0 + 1]) * scale);"
+            }
+            QuantEncoding::F16 => {
+                "*reinterpret_cast<__half2*>(&d_k[kv_off + d0]) = __floats2half2_rn(\n\
+                 (dk_acc[dt][ri * 2]     + red_buf[r * kHeadDim + d0])     * scale,\n\
+                 (dk_acc[dt][ri * 2 + 1] + red_buf[r * kHeadDim + d0 + 1]) * scale);"
+            }
+            _ => {
+                "*reinterpret_cast<float2*>(&d_k[kv_off + d0]) = make_float2(\n\
+                 (dk_acc[dt][ri * 2]     + red_buf[r * kHeadDim + d0])     * scale,\n\
+                 (dk_acc[dt][ri * 2 + 1] + red_buf[r * kHeadDim + d0 + 1]) * scale);"
+            }
+        };
+        let dv_store = match kv_out_enc {
+            QuantEncoding::Bf16 => {
+                "*reinterpret_cast<__nv_bfloat162*>(&d_v[kv_off + d0]) = __floats2bfloat162_rn(\n\
+                 dv_acc[dt][ri * 2]     + red_buf[r * kHeadDim + d0],\n\
+                 dv_acc[dt][ri * 2 + 1] + red_buf[r * kHeadDim + d0 + 1]);"
+            }
+            QuantEncoding::F16 => {
+                "*reinterpret_cast<__half2*>(&d_v[kv_off + d0]) = __floats2half2_rn(\n\
+                 dv_acc[dt][ri * 2]     + red_buf[r * kHeadDim + d0],\n\
+                 dv_acc[dt][ri * 2 + 1] + red_buf[r * kHeadDim + d0 + 1]);"
+            }
+            _ => {
+                "*reinterpret_cast<float2*>(&d_v[kv_off + d0]) = make_float2(\n\
+                 dv_acc[dt][ri * 2]     + red_buf[r * kHeadDim + d0],\n\
+                 dv_acc[dt][ri * 2 + 1] + red_buf[r * kHeadDim + d0 + 1]);"
+            }
+        };
+        let smem_decl = if use_dyn_smem {
+            format!(
+                "extern __shared__ __align__(128) uint8_t dyn_smem[];\n\
+                 uint16_t* kv_smem  = reinterpret_cast<uint16_t*>(dyn_smem);\n\
+                 uint16_t* qdo_smem = reinterpret_cast<uint16_t*>(dyn_smem + {});\n\
+                 uint16_t* ds_smem  = reinterpret_cast<uint16_t*>(dyn_smem + {});",
+                2 * k_tile_bytes,
+                2 * k_tile_bytes + 2 * q_tile_bytes
+            )
+        } else {
+            "__shared__ alignas(128) uint16_t kv_smem[2 * kBc * kHeadDim];\n\
+             __shared__ alignas(128) uint16_t qdo_smem[2 * kBr * kHeadDim];\n\
+             __shared__ alignas(128) uint16_t ds_smem[kBc * kBr];"
+                .to_owned()
+        };
+        let dyn_note = if use_dyn_smem {
+            format!(
+                "dynamic smem = {} B",
+                2 * k_tile_bytes + 2 * q_tile_bytes + ds_tile_bytes
+            )
+        } else {
+            "static smem = 41472 B (dyn=0)".to_owned()
+        };
+
+        // 1. Companion varlen prep kernel: D_i = dot(dO_i, O_i) + zero [total_tokens, Hq, D] d_q_accum.
+        let _ = writeln!(
+            out,
+            "\n// Varlen FlashAttention-2 Backward Prep: computes d_delta[tok, qh] = dot(dO, O) and zeroes d_q_accum[tok, qh, :].\n\
+             // Dispatch grid: [ceil(max_seqlen / 8), num_q_heads, batch], block: [256, 1, 1].\n\
+             extern \"C\" __global__ __launch_bounds__(256, 2)\n\
+             void {sym}_prep(\n\
+                 const __nv_bfloat16* __restrict__ d_out,\n\
+                 const __nv_bfloat16* __restrict__ fwd_out,\n\
+                 const uint32_t* __restrict__ cu_seqlens,\n\
+                 float* __restrict__ d_delta,\n\
+                 float* __restrict__ d_q_accum,\n\
+                 int batch, int max_seqlen, int num_q_heads, int head_dim\n\
+             ) {{\n\
+                 constexpr int kHeadDim = {head_dim};\n\
+                 (void)head_dim;\n\
+                 const int tid = static_cast<int>(threadIdx.x);\n\
+                 const int warp = tid >> 5;\n\
+                 const int lane = tid & 31;\n\
+                 const int qp = static_cast<int>(blockIdx.x) * 8 + warp;\n\
+                 const int qh = static_cast<int>(blockIdx.y);\n\
+                 const int b = static_cast<int>(blockIdx.z);\n\
+                 if (b >= batch || qh >= num_q_heads || qp >= max_seqlen) return;\n\
+                 const int s0 = static_cast<int>(cu_seqlens[b]);\n\
+                 const int s1 = static_cast<int>(cu_seqlens[b + 1]);\n\
+                 const int slen = s1 - s0;\n\
+                 if (qp >= slen) return;\n\
+                 const size_t tok = static_cast<size_t>(s0 + qp);\n\
+                 const size_t row_off = (tok * num_q_heads + qh) * kHeadDim;\n\
+                 const __nv_bfloat162* do2 = reinterpret_cast<const __nv_bfloat162*>(d_out + row_off);\n\
+                 const __nv_bfloat162* o2  = reinterpret_cast<const __nv_bfloat162*>(fwd_out + row_off);\n\
+                 float2* dqa2 = reinterpret_cast<float2*>(d_q_accum + row_off);\n\
+                 float acc = 0.0f;\n\
+                 #pragma unroll\n\
+                 for (int i = lane; i < kHeadDim / 2; i += 32) {{\n\
+                     const float2 df = __bfloat1622float2(do2[i]);\n\
+                     const float2 of = __bfloat1622float2(o2[i]);\n\
+                     acc = fmaf(df.x, of.x, fmaf(df.y, of.y, acc));\n\
+                     dqa2[i] = make_float2(0.0f, 0.0f);\n\
+                 }}\n\
+                 #pragma unroll\n\
+                 for (int off = 16; off > 0; off >>= 1) {{\n\
+                     acc += __shfl_xor_sync(0xffffffffu, acc, off);\n\
+                 }}\n\
+                 if (lane == 0) {{\n\
+                     d_delta[tok * num_q_heads + qh] = acc;\n\
+                 }}\n\
+             }}"
+        );
+
+        // 2. Main Varlen KV-Outer 8-warp FlashAttention-2 Tensor Core Backward kernel.
+        let _ = writeln!(
+            out,
+            "\n// Varlen FlashAttention-2 KV-Outer Tensor Core Backward (Br={br}, Bc={bc}, 8 warps = 256 threads, {dyn_note}).\n\
+             // Zero Pass-1 recompute, zero dK/dV atomics, 8x-coalesced ds_smem RED.E.ADD, direct {kv_out_ty} dK/dV stores.\n\
+             // Dispatch grid: [num_kv_heads, ceil(max_seqlen / {bc}), batch], block: [256, 1, 1].\n\
+             extern \"C\" __global__ __launch_bounds__(256, 1)\n\
+             void {sym}(\n\
+                 {do_p}, {q_p}, {k_p}, {v_p}, {cu_p}, {lse_p}, {delta_p}, {dqa_p}, {dk_p}, {dv_p},\n\
+                 int batch, int max_seqlen, int num_q_heads, int num_kv_heads, int head_dim, int sliding_window\n\
+             ) {{\n\
+                 constexpr bool kCausal = {causal_lit};\n\
+                 constexpr int kHeadDim = {head_dim};\n\
+                 constexpr int kBr = {br};\n\
+                 constexpr int kBc = {bc};\n\
+                 constexpr int kChunksD = {chunks_d};\n\
+                 constexpr int kDTiles = {d_tiles};\n\
+                 constexpr uint32_t kKvTileBytes = {k_tile_bytes}u;\n\
+                 constexpr uint32_t kQTileBytes = {q_tile_bytes}u;\n\
+                 constexpr float kLog2E = 1.4426950408889634f;\n\
+                 (void)head_dim; (void){sw}; (void)sizeof(int[{num_q_heads}]); (void)sizeof(int[{num_kv_heads}]);\n\
+                 const bool l2_outer = (static_cast<size_t>(num_kv_heads) * static_cast<size_t>(max_seqlen) >= 32768u)\n\
+                     || (static_cast<size_t>(batch) * static_cast<size_t>(num_kv_heads) * static_cast<size_t>(max_seqlen) >= 65536u);\n\
+                 int kvh, kv_blk;\n\
+                 if (l2_outer) {{\n\
+                     const int linear_cta = static_cast<int>(blockIdx.y) * static_cast<int>(gridDim.x) + static_cast<int>(blockIdx.x);\n\
+                     kv_blk = linear_cta % static_cast<int>(gridDim.y);\n\
+                     kvh = linear_cta / static_cast<int>(gridDim.y);\n\
+                 }} else {{\n\
+                     kvh = static_cast<int>(blockIdx.x);\n\
+                     kv_blk = static_cast<int>(blockIdx.y);\n\
+                 }}\n\
+                 const int b = static_cast<int>(blockIdx.z);\n\
+                 if (b >= batch || kvh >= num_kv_heads) return;\n\
+                 const int s0 = static_cast<int>(cu_seqlens[b]);\n\
+                 const int s1 = static_cast<int>(cu_seqlens[b + 1]);\n\
+                 const int seq_len = s1 - s0;\n\
+                 const int kv0 = kv_blk * kBc;\n\
+                 if (seq_len <= 0 || kv0 >= seq_len) return;\n\
+                 const int gqa_ratio = num_q_heads / num_kv_heads;\n\
+                 const int tid = static_cast<int>(threadIdx.x);\n\
+                 const int warp = tid >> 5;\n\
+                 const int lane = tid & 31;\n\
+                 const int kv_warp = warp >> 1;\n\
+                 const int q_half = warp & 1;\n\
+                 const int kv_m0 = kv_warp * 16;\n\
+                 const int q_w0 = q_half * 32;\n\
+                 const int row_in_warp0 = lane >> 2;\n\
+                 const int col_in_tile0 = (lane & 3) * 2;\n\
+                 const float scale = rsqrtf(static_cast<float>(kHeadDim));\n\
+                 const float scale_log2 = scale * kLog2E;\n\
+                 {smem_decl}\n\
+                 __shared__ float lse_smem[kBr];\n\
+                 __shared__ float d_smem[kBr];\n\
+                 uint16_t* k_smem = kv_smem;\n\
+                 uint16_t* v_smem = kv_smem + kBc * kHeadDim;\n\
+                 uint16_t* q_smem = qdo_smem;\n\
+                 uint16_t* do_smem = qdo_smem + kBr * kHeadDim;\n\
+                 const uint32_t k_base = siphon_dsl::smem_addr(k_smem);\n\
+                 const uint32_t v_base = k_base + kKvTileBytes;\n\
+                 const uint32_t q_base = siphon_dsl::smem_addr(q_smem);\n\
+                 const uint32_t do_base = q_base + kQTileBytes;\n\
+                 const uint32_t ds_base = siphon_dsl::smem_addr(ds_smem);\n\
+                 auto pack_bf16x2 = [](float a, float b_) -> uint32_t {{\n\
+                     const __nv_bfloat162 p = __floats2bfloat162_rn(a, b_);\n\
+                     return *reinterpret_cast<const uint32_t*>(&p);\n\
+                 }};\n\
+                 {{\n\
+                     constexpr int kKvVecs = (kBc * kHeadDim) / 8;\n\
+                     #pragma unroll\n\
+                     for (int v_idx = tid; v_idx < kKvVecs; v_idx += 256) {{\n\
+                         const int r = v_idx / kChunksD;\n\
+                         const int d8 = v_idx % kChunksD;\n\
+                         const int sd8 = d8 ^ (r & 7);\n\
+                         const int kp = kv0 + r;\n\
+                         const uint32_t sm_off = static_cast<uint32_t>((r * kChunksD + sd8) * 16);\n\
+                         if (kp < seq_len) {{\n\
+                             const size_t off = (static_cast<size_t>(s0 + kp) * num_kv_heads + kvh) * kHeadDim + d8 * 8;\n\
+                             siphon_dsl::cp_async16_cg_smem(k_base + sm_off, reinterpret_cast<const uint16_t*>(k) + off);\n\
+                             siphon_dsl::cp_async16_cg_smem(v_base + sm_off, reinterpret_cast<const uint16_t*>(v) + off);\n\
+                         }} else {{\n\
+                             *reinterpret_cast<uint4*>(&k_smem[(r * kChunksD + sd8) * 8]) = make_uint4(0, 0, 0, 0);\n\
+                             *reinterpret_cast<uint4*>(&v_smem[(r * kChunksD + sd8) * 8]) = make_uint4(0, 0, 0, 0);\n\
+                         }}\n\
+                     }}\n\
+                     siphon_dsl::cp_async_commit();\n\
+                     siphon_dsl::cp_async_wait<0>();\n\
+                     __syncthreads();\n\
+                 }}\n\
+                 const int q_block_start = kCausal ? ((kv0 / kBr) * kBr) : 0;\n\
+                 const int q_block_end = (sliding_window > 0 && (kv0 + kBc + sliding_window - 1) < seq_len)\n\
+                     ? (kv0 + kBc + sliding_window - 1) : seq_len;\n\
+                 const int num_q_tiles = (q_block_end > q_block_start) ? ((q_block_end - q_block_start + kBr - 1) / kBr) : 0;\n\
+                 const int q_phase = (num_q_tiles > 4) ? (kv_blk & 3) : 0;\n\
+                 const int total_iters = gqa_ratio * num_q_tiles;\n\
+                 auto iter_coords = [&](int iter, int& qh_out, int& q0_out) {{\n\
+                     qh_out = kvh * gqa_ratio + (iter / num_q_tiles);\n\
+                     int qt = q_phase + (iter % num_q_tiles);\n\
+                     if (qt >= num_q_tiles) qt -= num_q_tiles;\n\
+                     q0_out = q_block_start + qt * kBr;\n\
+                 }};\n\
+                 auto issue_q_do = [&](int qh_cur, int q0_cur) {{\n\
+                     constexpr int kQVecs = (kBr * kHeadDim) / 8;\n\
+                     const bool full_q = (q0_cur + kBr <= seq_len);\n\
+                     if (full_q) {{\n\
+                         #pragma unroll\n\
+                         for (int v_idx = tid; v_idx < kQVecs; v_idx += 256) {{\n\
+                             const int r = v_idx / kChunksD;\n\
+                             const int d8 = v_idx % kChunksD;\n\
+                             const int sd8 = d8 ^ (r & 7);\n\
+                             const uint32_t sm_off = static_cast<uint32_t>((r * kChunksD + sd8) * 16);\n\
+                             const size_t off = (static_cast<size_t>(s0 + q0_cur + r) * num_q_heads + qh_cur) * kHeadDim + d8 * 8;\n\
+                             siphon_dsl::cp_async16_cg_smem(q_base + sm_off, reinterpret_cast<const uint16_t*>(q) + off);\n\
+                             siphon_dsl::cp_async16_cg_smem(do_base + sm_off, reinterpret_cast<const uint16_t*>(d_out) + off);\n\
+                         }}\n\
+                     }} else {{\n\
+                         #pragma unroll\n\
+                         for (int v_idx = tid; v_idx < kQVecs; v_idx += 256) {{\n\
+                             const int r = v_idx / kChunksD;\n\
+                             const int d8 = v_idx % kChunksD;\n\
+                             const int sd8 = d8 ^ (r & 7);\n\
+                             const int qp = q0_cur + r;\n\
+                             const uint32_t sm_off = static_cast<uint32_t>((r * kChunksD + sd8) * 16);\n\
+                             if (qp < seq_len) {{\n\
+                                 const size_t off = (static_cast<size_t>(s0 + qp) * num_q_heads + qh_cur) * kHeadDim + d8 * 8;\n\
+                                 siphon_dsl::cp_async16_cg_smem(q_base + sm_off, reinterpret_cast<const uint16_t*>(q) + off);\n\
+                                 siphon_dsl::cp_async16_cg_smem(do_base + sm_off, reinterpret_cast<const uint16_t*>(d_out) + off);\n\
+                             }} else {{\n\
+                                 *reinterpret_cast<uint4*>(&q_smem[(r * kChunksD + sd8) * 8]) = make_uint4(0, 0, 0, 0);\n\
+                                 *reinterpret_cast<uint4*>(&do_smem[(r * kChunksD + sd8) * 8]) = make_uint4(0, 0, 0, 0);\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                     siphon_dsl::cp_async_commit();\n\
+                 }};\n\
+                 const int kr_a = kv_m0 + (lane & 15);\n\
+                 const int kd8_a = lane >> 4;\n\
+                 const uint32_t k_a_ld_base = k_base + static_cast<uint32_t>((kr_a * kChunksD + (kd8_a ^ (kr_a & 7))) * 16);\n\
+                 const int qr_b_off = ((lane >> 4) * 8) + (lane & 7);\n\
+                 const int qd8_b = (lane >> 3) & 1;\n\
+                 uint32_t q_b_ld_base[2];\n\
+                 #pragma unroll\n\
+                 for (int bi = 0; bi < 2; ++bi) {{\n\
+                     const int qr = q_w0 + bi * 16 + qr_b_off;\n\
+                     q_b_ld_base[bi] = q_base + static_cast<uint32_t>((qr * kChunksD + (qd8_b ^ (qr & 7))) * 16);\n\
+                 }}\n\
+                 const int qt_row = q_w0 + (lane & 15);\n\
+                 const int qt_d8 = lane >> 4;\n\
+                 uint32_t q_t_ld_base[kDTiles / 2];\n\
+                 #pragma unroll\n\
+                 for (int dbi = 0; dbi < kDTiles / 2; ++dbi) {{\n\
+                     const int d8 = dbi * 2 + qt_d8;\n\
+                     q_t_ld_base[dbi] = q_base + static_cast<uint32_t>((qt_row * kChunksD + (d8 ^ (qt_row & 7))) * 16);\n\
+                 }}\n\
+                 const int dq_m0 = kv_warp * 16;\n\
+                 const int dq_d_half = q_half;\n\
+                 const int kt_row = lane & 15;\n\
+                 const int kt_d8 = lane >> 4;\n\
+                 uint32_t k_t_ld_base[kDTiles / 4];\n\
+                 #pragma unroll\n\
+                 for (int dbi = 0; dbi < kDTiles / 4; ++dbi) {{\n\
+                     const int d8 = dq_d_half * (kChunksD / 2) + dbi * 2 + kt_d8;\n\
+                     k_t_ld_base[dbi] = k_base + static_cast<uint32_t>((kt_row * kChunksD + (d8 ^ (kt_row & 7))) * 16);\n\
+                 }}\n\
+                 const int ds_rk0 = ((lane >> 4) * 8) + (lane & 7);\n\
+                 const int ds_cm8 = (dq_m0 >> 3) + ((lane >> 3) & 1);\n\
+                 const uint32_t ds_ld_base = ds_base + static_cast<uint32_t>((ds_rk0 * 8 + (ds_cm8 ^ (ds_rk0 & 7))) * 16);\n\
+                 float dk_acc[kDTiles][4];\n\
+                 float dv_acc[kDTiles][4];\n\
+                 #pragma unroll\n\
+                 for (int dt = 0; dt < kDTiles; ++dt) {{\n\
+                     dk_acc[dt][0] = 0.0f; dk_acc[dt][1] = 0.0f; dk_acc[dt][2] = 0.0f; dk_acc[dt][3] = 0.0f;\n\
+                     dv_acc[dt][0] = 0.0f; dv_acc[dt][1] = 0.0f; dv_acc[dt][2] = 0.0f; dv_acc[dt][3] = 0.0f;\n\
+                 }}\n\
+                 if (total_iters > 0) {{\n\
+                     int qh0, q0_init;\n\
+                     iter_coords(0, qh0, q0_init);\n\
+                     issue_q_do(qh0, q0_init);\n\
+                 }}\n\
+                 for (int iter = 0; iter < total_iters; ++iter) {{\n\
+                     int qh, q0;\n\
+                     iter_coords(iter, qh, q0);\n\
+                     if (tid < kBr) {{\n\
+                         const int qp = q0 + tid;\n\
+                         if (qp < seq_len) {{\n\
+                             const size_t lse_idx = static_cast<size_t>(s0 + qp) * num_q_heads + qh;\n\
+                             lse_smem[tid] = lse[lse_idx] * kLog2E;\n\
+                             d_smem[tid] = d_delta[lse_idx];\n\
+                         }} else {{\n\
+                             lse_smem[tid] = 0.0f;\n\
+                             d_smem[tid] = 0.0f;\n\
+                         }}\n\
+                     }}\n\
+                     siphon_dsl::cp_async_wait<0>();\n\
+                     __syncthreads();\n\
+                     float s_acc[4][4];\n\
+                     float dp_acc[4][4];\n\
+                     #pragma unroll\n\
+                     for (int ni = 0; ni < 4; ++ni) {{\n\
+                         s_acc[ni][0] = 0.0f; s_acc[ni][1] = 0.0f; s_acc[ni][2] = 0.0f; s_acc[ni][3] = 0.0f;\n\
+                         dp_acc[ni][0] = 0.0f; dp_acc[ni][1] = 0.0f; dp_acc[ni][2] = 0.0f; dp_acc[ni][3] = 0.0f;\n\
+                     }}\n\
+                     #pragma unroll\n\
+                     for (int ks = 0; ks < kHeadDim / 16; ++ks) {{\n\
+                         const uint32_t k_hi = static_cast<uint32_t>((ks >> 2) * 128);\n\
+                         const uint32_t k_lo = static_cast<uint32_t>((ks & 3) * 32);\n\
+                         uint32_t ka[4], va[4];\n\
+                         siphon_dsl::ldmatrix_x4_smem(ka, (k_a_ld_base + k_hi) ^ k_lo);\n\
+                         siphon_dsl::ldmatrix_x4_smem(va, ((k_a_ld_base + kKvTileBytes) + k_hi) ^ k_lo);\n\
+                         #pragma unroll\n\
+                         for (int bi = 0; bi < 2; ++bi) {{\n\
+                             uint32_t qb4[4], dob4[4];\n\
+                             siphon_dsl::ldmatrix_x4_smem(qb4,  (q_b_ld_base[bi] + k_hi) ^ k_lo);\n\
+                             siphon_dsl::ldmatrix_x4_smem(dob4, ((q_b_ld_base[bi] + kQTileBytes) + k_hi) ^ k_lo);\n\
+                             siphon_dsl::mma_bf16_m16n8k16(s_acc[bi * 2],      ka[0], ka[1], ka[2], ka[3], qb4[0],  qb4[1]);\n\
+                             siphon_dsl::mma_bf16_m16n8k16(s_acc[bi * 2 + 1],  ka[0], ka[1], ka[2], ka[3], qb4[2],  qb4[3]);\n\
+                             siphon_dsl::mma_bf16_m16n8k16(dp_acc[bi * 2],     va[0], va[1], va[2], va[3], dob4[0], dob4[1]);\n\
+                             siphon_dsl::mma_bf16_m16n8k16(dp_acc[bi * 2 + 1], va[0], va[1], va[2], va[3], dob4[2], dob4[3]);\n\
+                         }}\n\
+                     }}\n\
+                     const bool need_mask = (q0 + kBr > seq_len) || (kv0 + kBc > seq_len) || (sliding_window > 0)\n\
+                         || (kCausal && (q0 + q_w0 < kv0 + kv_m0 + 16));\n\
+                     if (need_mask) {{\n\
+                         #pragma unroll\n\
+                         for (int ni = 0; ni < 4; ++ni) {{\n\
+                             #pragma unroll\n\
+                             for (int ci = 0; ci < 2; ++ci) {{\n\
+                                 const int q_local = q_w0 + ni * 8 + col_in_tile0 + ci;\n\
+                                 const float lse_v = lse_smem[q_local];\n\
+                                 const float d_v = d_smem[q_local];\n\
+                                 const int qp = q0 + q_local;\n\
+                                 #pragma unroll\n\
+                                 for (int ri = 0; ri < 2; ++ri) {{\n\
+                                     const int kp = kv0 + kv_m0 + row_in_warp0 + ri * 8;\n\
+                                     const bool valid = (qp < seq_len) && (kp < seq_len) && (!kCausal || kp <= qp) && (sliding_window <= 0 || kp + sliding_window > qp);\n\
+                                     const float pv = valid ? siphon_dsl::ex2_approx_ftz(fmaf(s_acc[ni][ri * 2 + ci], scale_log2, -lse_v)) : 0.0f;\n\
+                                     s_acc[ni][ri * 2 + ci] = pv;\n\
+                                     dp_acc[ni][ri * 2 + ci] = pv * (dp_acc[ni][ri * 2 + ci] - d_v);\n\
+                                 }}\n\
+                             }}\n\
+                         }}\n\
+                     }} else {{\n\
+                         #pragma unroll\n\
+                         for (int ni = 0; ni < 4; ++ni) {{\n\
+                             #pragma unroll\n\
+                             for (int ci = 0; ci < 2; ++ci) {{\n\
+                                 const int q_local = q_w0 + ni * 8 + col_in_tile0 + ci;\n\
+                                 const float lse_v = lse_smem[q_local];\n\
+                                 const float d_v = d_smem[q_local];\n\
+                                 const float pv0 = siphon_dsl::ex2_approx_ftz(fmaf(s_acc[ni][ci],     scale_log2, -lse_v));\n\
+                                 const float pv1 = siphon_dsl::ex2_approx_ftz(fmaf(s_acc[ni][2 + ci], scale_log2, -lse_v));\n\
+                                 s_acc[ni][ci]      = pv0;\n\
+                                 s_acc[ni][2 + ci]  = pv1;\n\
+                                 dp_acc[ni][ci]     = pv0 * (dp_acc[ni][ci]     - d_v);\n\
+                                 dp_acc[ni][2 + ci] = pv1 * (dp_acc[ni][2 + ci] - d_v);\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                     {{\n\
+                         const int r0 = kv_m0 + row_in_warp0;\n\
+                         const int r1 = r0 + 8;\n\
+                         #pragma unroll\n\
+                         for (int kp_step = 0; kp_step < 2; ++kp_step) {{\n\
+                             uint32_t pa[4], dsa[4];\n\
+                             pa[0]  = pack_bf16x2(s_acc[kp_step * 2][0],      s_acc[kp_step * 2][1]);\n\
+                             pa[1]  = pack_bf16x2(s_acc[kp_step * 2][2],      s_acc[kp_step * 2][3]);\n\
+                             pa[2]  = pack_bf16x2(s_acc[kp_step * 2 + 1][0],  s_acc[kp_step * 2 + 1][1]);\n\
+                             pa[3]  = pack_bf16x2(s_acc[kp_step * 2 + 1][2],  s_acc[kp_step * 2 + 1][3]);\n\
+                             dsa[0] = pack_bf16x2(dp_acc[kp_step * 2][0],     dp_acc[kp_step * 2][1]);\n\
+                             dsa[1] = pack_bf16x2(dp_acc[kp_step * 2][2],     dp_acc[kp_step * 2][3]);\n\
+                             dsa[2] = pack_bf16x2(dp_acc[kp_step * 2 + 1][0], dp_acc[kp_step * 2 + 1][1]);\n\
+                             dsa[3] = pack_bf16x2(dp_acc[kp_step * 2 + 1][2], dp_acc[kp_step * 2 + 1][3]);\n\
+                             const int c8_0 = (q_w0 >> 3) + kp_step * 2;\n\
+                             const int c8_1 = c8_0 + 1;\n\
+                             *reinterpret_cast<uint32_t*>(&ds_smem[(r0 * 8 + (c8_0 ^ (r0 & 7))) * 8 + col_in_tile0]) = dsa[0];\n\
+                             *reinterpret_cast<uint32_t*>(&ds_smem[(r1 * 8 + (c8_0 ^ (r1 & 7))) * 8 + col_in_tile0]) = dsa[1];\n\
+                             *reinterpret_cast<uint32_t*>(&ds_smem[(r0 * 8 + (c8_1 ^ (r0 & 7))) * 8 + col_in_tile0]) = dsa[2];\n\
+                             *reinterpret_cast<uint32_t*>(&ds_smem[(r1 * 8 + (c8_1 ^ (r1 & 7))) * 8 + col_in_tile0]) = dsa[3];\n\
+                             const uint32_t q_row_off = static_cast<uint32_t>(kp_step * 16 * kHeadDim * 2);\n\
+                             #pragma unroll\n\
+                             for (int dbi = 0; dbi < kDTiles / 2; ++dbi) {{\n\
+                                 uint32_t dob4[4], qb4[4];\n\
+                                 siphon_dsl::ldmatrix_x4_trans_smem(dob4, (q_t_ld_base[dbi] + kQTileBytes) + q_row_off);\n\
+                                 siphon_dsl::mma_bf16_m16n8k16(dv_acc[dbi * 2],     pa[0],  pa[1],  pa[2],  pa[3],  dob4[0], dob4[1]);\n\
+                                 siphon_dsl::mma_bf16_m16n8k16(dv_acc[dbi * 2 + 1], pa[0],  pa[1],  pa[2],  pa[3],  dob4[2], dob4[3]);\n\
+                                 siphon_dsl::ldmatrix_x4_trans_smem(qb4,  q_t_ld_base[dbi] + q_row_off);\n\
+                                 siphon_dsl::mma_bf16_m16n8k16(dk_acc[dbi * 2],     dsa[0], dsa[1], dsa[2], dsa[3], qb4[0],  qb4[1]);\n\
+                                 siphon_dsl::mma_bf16_m16n8k16(dk_acc[dbi * 2 + 1], dsa[0], dsa[1], dsa[2], dsa[3], qb4[2],  qb4[3]);\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                     __syncthreads();\n\
+                     if (iter + 1 < total_iters) {{\n\
+                         int qh_next, q0_next;\n\
+                         iter_coords(iter + 1, qh_next, q0_next);\n\
+                         issue_q_do(qh_next, q0_next);\n\
+                     }}\n\
+                     float dq_acc[kDTiles / 2][4];\n\
+                     #pragma unroll\n\
+                     for (int dt = 0; dt < kDTiles / 2; ++dt) {{\n\
+                         dq_acc[dt][0] = 0.0f; dq_acc[dt][1] = 0.0f; dq_acc[dt][2] = 0.0f; dq_acc[dt][3] = 0.0f;\n\
+                     }}\n\
+                     #pragma unroll\n\
+                     for (int ks = 0; ks < 4; ++ks) {{\n\
+                         uint32_t dsa[4];\n\
+                         siphon_dsl::ldmatrix_x4_trans_smem(dsa, ds_ld_base + static_cast<uint32_t>(ks * 16 * kBr * 2));\n\
+                         const uint32_t k_row_off = static_cast<uint32_t>(ks * 16 * kHeadDim * 2);\n\
+                         #pragma unroll\n\
+                         for (int dbi = 0; dbi < kDTiles / 4; ++dbi) {{\n\
+                             uint32_t kb4[4];\n\
+                             siphon_dsl::ldmatrix_x4_trans_smem(kb4, k_t_ld_base[dbi] + k_row_off);\n\
+                             siphon_dsl::mma_bf16_m16n8k16(dq_acc[dbi * 2],     dsa[0], dsa[1], dsa[2], dsa[3], kb4[0], kb4[1]);\n\
+                             siphon_dsl::mma_bf16_m16n8k16(dq_acc[dbi * 2 + 1], dsa[0], dsa[1], dsa[2], dsa[3], kb4[2], kb4[3]);\n\
+                         }}\n\
+                     }}\n\
+                     __syncthreads();\n\
+                     float* warp_dq_smem = reinterpret_cast<float*>(ds_smem) + warp * 256;\n\
+                     #pragma unroll\n\
+                     for (int ri = 0; ri < 2; ++ri) {{\n\
+                         #pragma unroll\n\
+                         for (int chk = 0; chk < kDTiles / 8; ++chk) {{\n\
+                             #pragma unroll\n\
+                             for (int t = 0; t < 4; ++t) {{\n\
+                                 const int dt = chk * 4 + t;\n\
+                                 const int c = t * 8 + col_in_tile0;\n\
+                                 warp_dq_smem[row_in_warp0 * 32 + c]     = dq_acc[dt][ri * 2]     * scale;\n\
+                                 warp_dq_smem[row_in_warp0 * 32 + c + 1] = dq_acc[dt][ri * 2 + 1] * scale;\n\
+                             }}\n\
+                             __syncwarp();\n\
+                             const int d_col = dq_d_half * (kHeadDim / 2) + chk * 32 + lane;\n\
+                             #pragma unroll\n\
+                             for (int r = 0; r < 8; ++r) {{\n\
+                                 const int qp = q0 + dq_m0 + ri * 8 + r;\n\
+                                 if (qp < seq_len) {{\n\
+                                     const size_t q_off = (static_cast<size_t>(s0 + qp) * num_q_heads + qh) * kHeadDim + d_col;\n\
+                                     siphon_dsl::red_global_add_f32(&d_q_accum[q_off], warp_dq_smem[r * 32 + lane]);\n\
+                                 }}\n\
+                             }}\n\
+                             __syncwarp();\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+                 float* red_buf = reinterpret_cast<float*>(qdo_smem);\n\
+                 __syncthreads();\n\
+                 if (q_half == 1) {{\n\
+                     #pragma unroll\n\
+                     for (int ri = 0; ri < 2; ++ri) {{\n\
+                         const int r = kv_m0 + row_in_warp0 + ri * 8;\n\
+                         #pragma unroll\n\
+                         for (int dt = 0; dt < kDTiles; ++dt) {{\n\
+                             const int d0 = dt * 8 + col_in_tile0;\n\
+                             red_buf[r * kHeadDim + d0]     = dk_acc[dt][ri * 2];\n\
+                             red_buf[r * kHeadDim + d0 + 1] = dk_acc[dt][ri * 2 + 1];\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+                 __syncthreads();\n\
+                 if (q_half == 0) {{\n\
+                     #pragma unroll\n\
+                     for (int ri = 0; ri < 2; ++ri) {{\n\
+                         const int r = kv_m0 + row_in_warp0 + ri * 8;\n\
+                         const int kp = kv0 + r;\n\
+                         if (kp < seq_len) {{\n\
+                             const size_t kv_off = (static_cast<size_t>(s0 + kp) * num_kv_heads + kvh) * kHeadDim;\n\
+                             #pragma unroll\n\
+                             for (int dt = 0; dt < kDTiles; ++dt) {{\n\
+                                 const int d0 = dt * 8 + col_in_tile0;\n\
+                                 {dk_store}\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+                 __syncthreads();\n\
+                 if (q_half == 1) {{\n\
+                     #pragma unroll\n\
+                     for (int ri = 0; ri < 2; ++ri) {{\n\
+                         const int r = kv_m0 + row_in_warp0 + ri * 8;\n\
+                         #pragma unroll\n\
+                         for (int dt = 0; dt < kDTiles; ++dt) {{\n\
+                             const int d0 = dt * 8 + col_in_tile0;\n\
+                             red_buf[r * kHeadDim + d0]     = dv_acc[dt][ri * 2];\n\
+                             red_buf[r * kHeadDim + d0 + 1] = dv_acc[dt][ri * 2 + 1];\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+                 __syncthreads();\n\
+                 if (q_half == 0) {{\n\
+                     #pragma unroll\n\
+                     for (int ri = 0; ri < 2; ++ri) {{\n\
+                         const int r = kv_m0 + row_in_warp0 + ri * 8;\n\
+                         const int kp = kv0 + r;\n\
+                         if (kp < seq_len) {{\n\
+                             const size_t kv_off = (static_cast<size_t>(s0 + kp) * num_kv_heads + kvh) * kHeadDim;\n\
+                             #pragma unroll\n\
+                             for (int dt = 0; dt < kDTiles; ++dt) {{\n\
+                                 const int d0 = dt * 8 + col_in_tile0;\n\
+                                 {dv_store}\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+             }}"
+        );
+
+        // 3. Companion varlen dQ cast kernel: [total_tokens, Hq, D] FP32 -> BF16.
+        let _ = writeln!(
+            out,
+            "\n// Varlen FlashAttention-2 Backward dQ Cast: converts [total_tokens, Hq, D] FP32 d_q_accum to BF16 d_q.\n\
+             // Dispatch grid: [ceil(max_seqlen / 8), num_q_heads, batch], block: [256, 1, 1].\n\
+             extern \"C\" __global__ __launch_bounds__(256, 2)\n\
+             void {sym}_dq_cast(\n\
+                 const float* __restrict__ d_q_accum,\n\
+                 const uint32_t* __restrict__ cu_seqlens,\n\
+                 __nv_bfloat16* __restrict__ d_q,\n\
+                 int batch, int max_seqlen, int num_q_heads, int head_dim\n\
+             ) {{\n\
+                 constexpr int kHeadDim = {head_dim};\n\
+                 (void)head_dim;\n\
+                 const int tid = static_cast<int>(threadIdx.x);\n\
+                 const int warp = tid >> 5;\n\
+                 const int lane = tid & 31;\n\
+                 const int qp = static_cast<int>(blockIdx.x) * 8 + warp;\n\
+                 const int qh = static_cast<int>(blockIdx.y);\n\
+                 const int b = static_cast<int>(blockIdx.z);\n\
+                 if (b >= batch || qh >= num_q_heads || qp >= max_seqlen) return;\n\
+                 const int s0 = static_cast<int>(cu_seqlens[b]);\n\
+                 const int s1 = static_cast<int>(cu_seqlens[b + 1]);\n\
+                 const int slen = s1 - s0;\n\
+                 if (qp >= slen) return;\n\
+                 const size_t off = (static_cast<size_t>(s0 + qp) * num_q_heads + qh) * kHeadDim;\n\
+                 const float2* src2 = reinterpret_cast<const float2*>(d_q_accum + off);\n\
+                 __nv_bfloat162* dst2 = reinterpret_cast<__nv_bfloat162*>(d_q + off);\n\
+                 #pragma unroll\n\
+                 for (int i = lane; i < kHeadDim / 2; i += 32) {{\n\
+                     const float2 v = src2[i];\n\
+                     dst2[i] = __floats2bfloat162_rn(v.x, v.y);\n\
+                 }}\n\
+             }}"
+        );
+        return [num_kv_heads as u32, 1, 1];
+    }
+
     let threads = program.schedule.block_threads.clamp(32, 256);
     let warps = (threads / 32).max(1);
     let group = (num_q_heads / num_kv_heads.max(1)).max(1);

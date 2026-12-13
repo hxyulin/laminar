@@ -2368,6 +2368,33 @@ fn emit_unary_bwd(
                 format!("{lbl}_bwd"),
             );
         }
+        PointwiseOp::Relu2 => {
+            // d_x = 2 * relu(x) * d_y
+            g.add_node(
+                OpKind::FusedPointwise {
+                    num_inputs: 2,
+                    steps: vec![
+                        PointwiseStep {
+                            op: PointwiseOp::Relu,
+                            args: vec![1],
+                        },
+                        PointwiseStep {
+                            op: PointwiseOp::Scale(2.0),
+                            args: vec![2],
+                        },
+                        PointwiseStep {
+                            op: PointwiseOp::Mul,
+                            args: vec![0, 3],
+                        },
+                    ],
+                    output_steps: vec![2],
+                },
+                vec![d_y, x_ref],
+                vec![d_x],
+                layer,
+                format!("{lbl}_bwd"),
+            );
+        }
         PointwiseOp::Recip => {
             // d_x = -d_y * y^2
             g.add_node(

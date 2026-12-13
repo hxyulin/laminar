@@ -415,6 +415,10 @@ pub enum KernelBody {
         /// Packed variable-length sequences indexed by `cu_seqlens` (`u32 [batch + 1]`).
         #[serde(default)]
         varlen: bool,
+        /// Optional direct output storage encoding (`Bf16`, `F16`, `F32`).
+        /// When `None`, falls back to epilogue `QuantizeOut` or `F32`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        out_enc: Option<QuantEncoding>,
     },
     /// Absorbed Multi-Head Latent Attention (MLA) decode over compressed latent cache (DeepSeek-V2/V3/R1, Kimi K2).
     MlaDecode {
@@ -560,6 +564,11 @@ pub enum KernelBody {
         /// Packed variable-length sequences indexed by `cu_seqlens` (`u32 [batch + 1]`).
         #[serde(default)]
         varlen: bool,
+        /// Optional direct output storage encoding for `d_k` and `d_v` (`Bf16`, `F16`, `F32`).
+        /// Defaults to `F32` when `None`. When `Bf16`, KV-outer FA2 backward writes `d_k`/`d_v`
+        /// directly as vectorized `__nv_bfloat162` with zero atomics and zero extra FP32 buffers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        out_enc: Option<QuantEncoding>,
     },
     /// Single-pass fused decoupled AdamW parameter + moment update kernel.
     AdamWStep {
@@ -652,6 +661,13 @@ pub enum KernelBody {
         #[serde(default)]
         backward: bool,
     },
+    /// 1x32 OCP MXFP8 block quantizer (`BF16/F16/F32 -> E4M3 payload + UE8M0 scale per 32 elements`).
+    QuantizeMxfp8 {
+        /// Row width (`cols % 32 == 0`).
+        cols: usize,
+        /// Input activation/weight encoding (`Bf16`, `F16`, `F32`).
+        act_enc: QuantEncoding,
+    },
     /// Open extension operator carrying typed per-backend inline intrinsics while inheriting
     /// all DSL safety contracts (PDL `__restrict__` hygiene, `__launch_bounds__`, validation).
     Custom(CustomKernelOp),
@@ -688,6 +704,7 @@ impl KernelBody {
             Self::LayerNorm { .. } => "layer_norm",
             Self::LayerNormBwd { .. } => "layer_norm_bwd",
             Self::Softmax { .. } => "softmax",
+            Self::QuantizeMxfp8 { .. } => "quantize_mxfp8",
             Self::Custom(_) => "custom",
         }
     }
@@ -721,6 +738,7 @@ impl KernelBody {
             | Self::LayerNorm { act_enc, .. }
             | Self::LayerNormBwd { act_enc, .. }
             | Self::Softmax { act_enc, .. } => *act_enc,
+            Self::QuantizeMxfp8 { .. } => QuantEncoding::Mxfp8,
             Self::AdamWStep { param_enc, .. } => *param_enc,
             Self::Custom(custom) => custom.primary_encoding(),
         }

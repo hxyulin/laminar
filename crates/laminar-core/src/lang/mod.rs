@@ -355,6 +355,7 @@ mod tests {
                     causal: true,
                     save_lse: false,
                     varlen: false,
+                    out_enc: None,
                 },
                 schedule: sched(
                     LoadPolicy::CachedCa,

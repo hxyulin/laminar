@@ -1759,8 +1759,9 @@ fn lower_node_to_kernel(
                     sliding_window: *sliding_window,
                     logit_softcap: None,
                     causal: *causal,
-                    save_lse: has_bwd && !*varlen && target.arch.is_cuda(),
+                    save_lse: has_bwd && target.arch.is_cuda(),
                     varlen: *varlen,
+                    out_enc: Some(act_enc),
                 };
                 Some((
                     name.clone(),
@@ -2181,8 +2182,9 @@ fn lower_node_to_kernel(
                 causal: *causal,
                 sliding_window: *sliding_window,
                 act_enc,
-                use_lse: !*varlen && target.arch.is_cuda() && (*head_dim == 64 || *head_dim == 128),
+                use_lse: target.arch.is_cuda() && (*head_dim == 64 || *head_dim == 128),
                 varlen: *varlen,
+                out_enc: Some(act_enc),
             };
             Some((
                 name.clone(),

@@ -810,6 +810,7 @@ mod tests {
                     causal: true,
                     save_lse: false,
                     varlen: false,
+                    out_enc: None,
                 },
                 schedule: base_sched.clone(),
                 epilogue: Vec::new(),
@@ -1023,5 +1024,125 @@ kernel rms_fp8_out {
             .emit(TargetArch::CudaSm89)
             .expect("emit rms_fp8_out");
         assert!(rms_cu.source.contains("pack_e4m3x2_f32"));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "End-to-end emission regression test for varlen FA2, MXFP8, and sm_89 SwiGLU."
+    )]
+    fn varlen_fa2_bf16_out_mxfp8_and_sm89_swiglu_no_zero_array() {
+        // 1. Varlen Tensor Core FA2 Fwd + KV-Outer Bwd with direct BF16 out/d_k/d_v
+        let prefill_prog = KernelProgram::from_lam(
+            r"
+kernel fa2_varlen_fwd_bf16 {
+    op attention_prefill(head_dim = 64, q_heads = 12, kv_heads = 4, causal = true, save_lse = true, varlen = true, out = bf16);
+    schedule { threads: 128, tile: (64, 64, 64), rows_per_warp: 1, split_k: 1, vec_bytes: 16, unroll: 1, load: cp_async, stages: 1, preload: 0, reduce: warp, mma: cuda_m16n8k16_bf16, }
+}
+",
+        )
+        .expect("parse fa2_varlen_fwd_bf16");
+        assert_eq!(
+            KernelProgram::from_lam(&prefill_prog.to_lam()).expect("roundtrip varlen fwd"),
+            prefill_prog
+        );
+        let fwd_cu = prefill_prog
+            .emit(TargetArch::CudaSm120a)
+            .expect("emit varlen fwd");
+        assert!(fwd_cu.source.contains("mma_bf16_m16n8k16"));
+        assert!(fwd_cu.source.contains("__nv_bfloat16*"));
+        assert!(fwd_cu.source.contains("__floats2bfloat162_rn"));
+        assert!(fwd_cu.source.contains("cu_seqlens"));
+
+        let backward_prog = KernelProgram::from_lam(
+            r"
+kernel fa2_varlen_bwd_bf16 {
+    op attention_bwd(head_dim = 64, q_heads = 12, kv_heads = 4, causal = true, act = bf16, use_lse = true, varlen = true, out = bf16);
+    schedule { threads: 256, tile: (64, 64, 64), rows_per_warp: 1, split_k: 1, vec_bytes: 16, unroll: 1, load: cp_async, stages: 1, preload: 0, reduce: warp, mma: cuda_m16n8k16_bf16, }
+}
+",
+        )
+        .expect("parse fa2_varlen_bwd_bf16");
+        assert_eq!(
+            KernelProgram::from_lam(&backward_prog.to_lam()).expect("roundtrip varlen bwd"),
+            backward_prog
+        );
+        let bwd_cu = backward_prog
+            .emit(TargetArch::CudaSm120a)
+            .expect("emit varlen bwd");
+        assert!(bwd_cu.source.contains("void fa2_varlen_bwd_bf16_prep("));
+        assert!(bwd_cu.source.contains("void fa2_varlen_bwd_bf16("));
+        assert!(bwd_cu.source.contains("void fa2_varlen_bwd_bf16_dq_cast("));
+        assert!(bwd_cu.source.contains("__nv_bfloat16* __restrict__ d_k"));
+        assert!(bwd_cu.source.contains("__nv_bfloat16* __restrict__ d_v"));
+
+        // 2. 1x32 MXFP8 quantize + Blackwell mxf8f6f4 GEMM across backends
+        let q_mxfp8 = KernelProgram::from_lam(
+            r"
+kernel quant_mxfp8_768 {
+    op quantize_mxfp8(cols = 768, act = bf16);
+    schedule { threads: 256, tile: (1, 1, 768), rows_per_warp: 1, split_k: 1, vec_bytes: 16, unroll: 1, load: cached_ca, stages: 1, preload: 0, reduce: warp, mma: none, }
+}
+",
+        )
+        .expect("parse quant_mxfp8_768");
+        assert_eq!(
+            KernelProgram::from_lam(&q_mxfp8.to_lam()).expect("roundtrip quant_mxfp8"),
+            q_mxfp8
+        );
+        for arch in [
+            TargetArch::CudaSm120a,
+            TargetArch::CudaSm89,
+            TargetArch::Metal,
+            TargetArch::VulkanCoopMat,
+            TargetArch::CpuNeon,
+        ] {
+            let emitted = q_mxfp8
+                .adapted_for(arch)
+                .emit(arch)
+                .expect("emit quant_mxfp8");
+            assert_ne!(emitted.source, "");
+        }
+
+        let gemm_mxf8 = KernelProgram::from_lam(
+            r"
+kernel gemm_mxf8_bw {
+    op tiled_gemm(m = 1024, n = 1024, k = 1024, weight = mxfp8, act = mxfp8, out = bf16);
+    schedule { threads: 128, tile: (64, 64, 64), rows_per_warp: 1, split_k: 1, vec_bytes: 16, unroll: 1, load: cp_async, stages: 1, preload: 0, reduce: warp, mma: cuda_mxf8_sm120, }
+}
+",
+        )
+        .expect("parse gemm_mxf8_bw");
+        let gemm_cu = gemm_mxf8
+            .emit(TargetArch::CudaSm120a)
+            .expect("emit gemm_mxf8 sm120a");
+        assert!(
+            gemm_cu
+                .source
+                .contains("kind::mxf8f6f4.block_scale.scale_vec::1X")
+        );
+        assert!(gemm_cu.source.contains("mma_mxf8_m16n8k32"));
+        let gemm_sm89 = gemm_mxf8
+            .adapted_for(TargetArch::CudaSm89)
+            .emit(TargetArch::CudaSm89)
+            .expect("emit gemm_mxf8 sm89");
+        assert!(gemm_sm89.source.contains("mma_mxf8_m16n8k32"));
+
+        // 3. SwiGluFused on sm_89 must NOT emit zero-sized wg_pre/wu_pre arrays
+        let swiglu = KernelProgram::from_lam(
+            r"
+kernel swiglu_sm89_check {
+    op swiglu_fused(hidden = 2048, intermediate = 5120, weight = int4_g32, act = bf16, out = bf16);
+    schedule { threads: 128, tile: (1, 1, 2048), rows_per_warp: 2, split_k: 1, vec_bytes: 16, unroll: 1, load: streaming_cs, stages: 1, preload: 0, reduce: warp, mma: none, }
+    epilogue { silu_mul_gate(); }
+}
+",
+        )
+        .expect("parse swiglu_sm89_check");
+        let swiglu_cu = swiglu
+            .emit(TargetArch::CudaSm89)
+            .expect("emit swiglu_sm89_check");
+        assert!(!swiglu_cu.source.contains("wg_pre["));
+        assert!(!swiglu_cu.source.contains("wu_pre["));
     }
 }

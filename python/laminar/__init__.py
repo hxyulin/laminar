@@ -38,7 +38,21 @@ from .runtime import (
     get_runtime,
     list_custom_ops,
 )
-from .torch_backend import LaminarTorchCompiler, laminar_backend, register_torch_backend
+from .torch_backend import (
+    LaminarTorchCompiler,
+    laminar_attention,
+    laminar_backend,
+    laminar_cross_entropy,
+    laminar_inductor_backend,
+    laminar_mxfp8_gemm,
+    laminar_mxfp8_linear,
+    laminar_mxfp8_quantize,
+    laminar_rms_norm,
+    laminar_sdpa,
+    laminar_softmax,
+    laminar_varlen_attention,
+    register_torch_backend,
+)
 
 __all__ = [
     "CompiledPlan",
@@ -62,7 +76,17 @@ __all__ = [
     "find_runtime_lib",
     "get_custom_op",
     "get_runtime",
+    "laminar_attention",
     "laminar_backend",
+    "laminar_cross_entropy",
+    "laminar_inductor_backend",
+    "laminar_mxfp8_gemm",
+    "laminar_mxfp8_linear",
+    "laminar_mxfp8_quantize",
+    "laminar_rms_norm",
+    "laminar_sdpa",
+    "laminar_softmax",
+    "laminar_varlen_attention",
     "list_custom_ops",
     "load_safetensors",
     "nn",

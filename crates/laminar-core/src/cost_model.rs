@@ -1344,6 +1344,21 @@ fn workload_for_body(
                 extra_reduce_us: 0.0,
             }
         }
+        KernelBody::QuantizeMxfp8 { cols, act_enc } => {
+            let rows = ctx.batch.max(1).saturating_mul(ctx.prefill_seq_len.max(1));
+            let elems = rows.saturating_mul(*cols);
+            let blocks32 = elems.div_ceil(32);
+            let warps = (schedule.block_threads as usize / 32).max(1);
+            let grid_x = blocks32.div_ceil(warps).max(1);
+            BodyWorkload {
+                grid_dims: [u32::try_from(grid_x).unwrap_or(u32::MAX), 1, 1],
+                bytes_read: quant_encoding_bytes(*act_enc, elems),
+                bytes_written: (elems + blocks32) as u64,
+                flops: (elems as u64).saturating_mul(4),
+                est_regs: 20,
+                extra_reduce_us: 0.0,
+            }
+        }
         KernelBody::Custom(custom) => {
             let gx = custom.grid_expr[0].max(1);
             let gy = custom.grid_expr[1].max(1);

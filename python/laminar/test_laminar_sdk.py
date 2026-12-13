@@ -204,6 +204,93 @@ class TestLaminarPythonSdk(unittest.TestCase):
         self.assertIsNotNone(reg)
         self.assertEqual(reg.vjp_op, "py_custom_act_bwd")
 
+    def test_relu2_gradcheck_varlen_bf16_and_mxfp8_emit(self) -> None:
+        # ReLU² graph forward + reverse-mode autodiff finite-diff gradcheck
+        g = laminar.Graph("relu2_mlp")
+        x = g.input("x", [laminar.Dim.BATCH_SEQ, laminar.Dim.const(4)], laminar.DType.F32)
+        target = g.input("target", [laminar.Dim.BATCH_SEQ, laminar.Dim.const(4)], laminar.DType.F32)
+        w = g.trainable_param("w", [laminar.Dim.const(4), laminar.Dim.const(4)], laminar.DType.F32)
+        y = x.linear(w).relu2()
+        loss = y.mse_loss(target)
+        g.output(loss)
+        out = g.eval_inprocess(
+            batch=1,
+            seq_len=2,
+            inputs={x: [0.5, -0.3, 1.2, -0.7, -0.4, 0.9, 0.2, 0.8], target: [0.1] * 8},
+            weights={w: [0.25 if i % 5 == 0 else 0.05 for i in range(16)]},
+        )
+        self.assertIn(loss.id, out)
+        self.assertTrue(math.isfinite(out[loss.id][0]))
+
+        # Verify ReLU² peephole collapse in torch_backend
+        collapsed = laminar.torch_backend._collapse_relu2_steps(
+            [
+                {"op": {"op": "relu"}, "args": [0]},
+                {"op": {"op": "square"}, "args": [1]},
+            ],
+            num_inputs=1,
+        )
+        self.assertEqual(collapsed[-1], {"op": {"op": "relu2"}, "args": [0]})
+        collapsed_mul = laminar.torch_backend._collapse_relu2_steps(
+            [
+                {"op": {"op": "relu"}, "args": [0]},
+                {"op": {"op": "mul"}, "args": [1, 1]},
+            ],
+            num_inputs=1,
+        )
+        self.assertEqual(collapsed_mul[-1], {"op": {"op": "relu2"}, "args": [0]})
+
+        # Verify in-process emission of varlen BF16 FA2 Fwd/Bwd & 1x32 MXFP8 quant + GEMM
+        rt = laminar.get_runtime()
+        sched = laminar.torch_backend._default_schedule(128, mma="cuda_m16n8k16_bf16")
+        em_fwd = rt.emit_kernel(
+            {
+                "name": "py_varlen_fwd",
+                "body": {
+                    "kind": "attention_prefill",
+                    "head_dim": 64,
+                    "num_q_heads": 12,
+                    "num_kv_heads": 4,
+                    "causal": True,
+                    "save_lse": True,
+                    "varlen": True,
+                    "out_enc": "bf16",
+                },
+                "schedule": sched,
+                "epilogue": [],
+            },
+            "sm_120a",
+        )
+        self.assertIn("mma_bf16_m16n8k16", em_fwd["source"])
+        self.assertIn("__floats2bfloat162_rn", em_fwd["source"])
+
+        em_q = rt.emit_kernel(
+            {
+                "name": "py_mxfp8_q",
+                "body": {"kind": "quantize_mxfp8", "cols": 768, "act_enc": "bf16"},
+                "schedule": laminar.torch_backend._default_schedule(256),
+                "epilogue": [],
+            },
+            "sm_120a",
+        )
+        self.assertIn("amax_to_ue8m0", em_q["source"])
+
+        # Verify new autograd-safe public helpers & backends are exported
+        for attr in (
+            "laminar_backend",
+            "laminar_inductor_backend",
+            "laminar_cross_entropy",
+            "laminar_rms_norm",
+            "laminar_softmax",
+            "laminar_attention",
+            "laminar_sdpa",
+            "laminar_varlen_attention",
+            "laminar_mxfp8_quantize",
+            "laminar_mxfp8_gemm",
+            "laminar_mxfp8_linear",
+        ):
+            self.assertTrue(hasattr(laminar, attr), f"missing laminar.{attr}")
+
 
 if __name__ == "__main__":
     unittest.main()

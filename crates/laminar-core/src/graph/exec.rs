@@ -2705,6 +2705,10 @@ fn eval_pointwise(op: PointwiseOp, args: &[f32]) -> f32 {
         PointwiseOp::Tanh => args[0].tanh(),
         PointwiseOp::Sigmoid => 1.0 / (1.0 + (-args[0]).exp()),
         PointwiseOp::Relu => args[0].max(0.0),
+        PointwiseOp::Relu2 => {
+            let r = args[0].max(0.0);
+            r * r
+        }
         PointwiseOp::Silu => args[0] / (1.0 + (-args[0]).exp()),
         PointwiseOp::Gelu => {
             let x = args[0];

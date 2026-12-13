@@ -337,6 +337,7 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
         KernelBody::Softmax { cols, backward, .. } => {
             emit_softmax(&mut src, *cols, *backward, program)
         }
+        KernelBody::QuantizeMxfp8 { cols, .. } => emit_quantize_mxfp8(&mut src, *cols, program),
         KernelBody::Custom(custom) => emit_custom_vulkan(&mut src, custom, program, req)?,
     };
 
@@ -3901,6 +3902,7 @@ fn glsl_pointwise_expr(op: PointwiseOp, args: &[String]) -> String {
         PointwiseOp::Tanh => format!("tanh({})", args[0]),
         PointwiseOp::Sigmoid => format!("(1.0 / (1.0 + exp(-{})))", args[0]),
         PointwiseOp::Relu => format!("max({}, 0.0)", args[0]),
+        PointwiseOp::Relu2 => format!("(max({a}, 0.0) * max({a}, 0.0))", a = args[0]),
         PointwiseOp::Silu => format!("({a} / (1.0 + exp(-{a})))", a = args[0]),
         PointwiseOp::Gelu => format!(
             "(0.5 * {a} * (1.0 + tanh(0.7978845608 * ({a} + 0.044715 * {a} * {a} * {a}))))",
@@ -4175,6 +4177,34 @@ fn emit_layer_norm_bwd(
              }}\n\
          }}"
     );
+    [1, 1, 1]
+}
+
+fn emit_quantize_mxfp8(out: &mut String, cols: usize, program: &KernelProgram) -> [u32; 3] {
+    let threads = program.schedule.block_threads.max(32);
+    let _ = writeln!(
+        out,
+        "layout(local_size_x = {threads}, local_size_y = 1, local_size_z = 1) in;\n\
+         layout(std430, binding = 0) readonly buffer InX {{ float x[]; }};\n\
+         layout(std430, binding = 1) writeonly buffer OutQ {{ uint out_q[]; }};\n\
+         layout(std430, binding = 2) writeonly buffer OutS {{ uint out_scales[]; }};\n\
+         layout(push_constant) uniform PC {{ int rows; int cols; }};\n\
+         void main() {{\n\
+             uint blk = gl_GlobalInvocationID.x;\n\
+             uint total_blocks = uint(rows * cols) / 32u;\n\
+             if (blk >= total_blocks) return;\n\
+             float amax = 0.0;\n\
+             for (uint i = 0u; i < 32u; ++i) amax = max(amax, abs(x[blk * 32u + i]));\n\
+             float scaled = max(amax / 448.0, 1.17549435e-38);\n\
+             uint bits = floatBitsToUint(scaled);\n\
+             uint exp_u = (bits >> 23u) & 0xffu;\n\
+             if ((bits & 0x7fffffu) != 0u && exp_u < 254u) exp_u += 1u;\n\
+             out_scales[blk] = exp_u;\n\
+             float inv_sc = 1.0 / uintBitsToFloat(exp_u == 0u ? 0x00400000u : (exp_u << 23u));\n\
+             for (uint i = 0u; i < 32u; ++i) out_q[blk * 32u + i] = uint(clamp(round(x[blk * 32u + i] * inv_sc), -128.0, 127.0) + 128.0);\n\
+         }}"
+    );
+    let _ = cols;
     [1, 1, 1]
 }
 

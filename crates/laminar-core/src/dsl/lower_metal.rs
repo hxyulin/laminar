@@ -456,6 +456,9 @@ pub fn emit_metal(program: &KernelProgram) -> anyhow::Result<EmittedKernelSource
             act_enc,
             backward,
         } => emit_softmax(&mut src, &entry_symbol, *cols, *act_enc, *backward, program),
+        KernelBody::QuantizeMxfp8 { cols, act_enc } => {
+            emit_quantize_mxfp8(&mut src, &entry_symbol, *cols, *act_enc, program)
+        }
         KernelBody::Custom(custom) => {
             emit_custom_metal(&mut src, &entry_symbol, custom, program, req)?
         }
@@ -5704,6 +5707,7 @@ fn msl_pointwise_expr(op: PointwiseOp, args: &[String]) -> String {
         PointwiseOp::Tanh => format!("tanh({})", args[0]),
         PointwiseOp::Sigmoid => format!("(1.0f / (1.0f + exp(-{})))", args[0]),
         PointwiseOp::Relu => format!("max({}, 0.0f)", args[0]),
+        PointwiseOp::Relu2 => format!("(max({a}, 0.0f) * max({a}, 0.0f))", a = args[0]),
         PointwiseOp::Silu => format!("({a} / (1.0f + exp(-{a})))", a = args[0]),
         PointwiseOp::Gelu => format!(
             "(0.5f * {a} * (1.0f + tanh(0.7978845608f * ({a} + 0.044715f * {a} * {a} * {a}))))",
@@ -6061,6 +6065,44 @@ fn emit_layer_norm_bwd(
              }}\n\
          }}"
     );
+    [1, 1, 1]
+}
+
+fn emit_quantize_mxfp8(
+    out: &mut String,
+    sym: &str,
+    cols: usize,
+    act_enc: QuantEncoding,
+    program: &KernelProgram,
+) -> [u32; 3] {
+    let ty = act_enc.metal_storage_type();
+    let threads = program.schedule.block_threads.max(32);
+    let _ = writeln!(
+        out,
+        "\nkernel void {sym}(\n\
+             device const {ty}* x [[buffer(0)]],\n\
+             device uchar* out_q [[buffer(1)]],\n\
+             device uchar* out_scales [[buffer(2)]],\n\
+             constant int& rows [[buffer(3)]],\n\
+             constant int& cols [[buffer(4)]],\n\
+             uint gid [[thread_position_in_grid]]\n\
+         ) {{\n\
+             const int total_blocks = (rows * cols) / 32;\n\
+             const int blk = int(gid) / 32;\n\
+             const int lane = int(gid) & 31;\n\
+             if (blk >= total_blocks) return;\n\
+             float v = float(x[size_t(blk) * 32 + lane]);\n\
+             float amax = simd_max(fabs(v));\n\
+             float scaled = max(amax / 448.0f, 1.17549435e-38f);\n\
+             uint bits = as_type<uint>(scaled);\n\
+             uint exp_u = (bits >> 23) & 0xffu;\n\
+             if ((bits & 0x7fffffu) != 0u && exp_u < 254u) exp_u += 1u;\n\
+             float inv_sc = 1.0f / as_type<float>(exp_u == 0u ? 0x00400000u : (exp_u << 23));\n\
+             out_q[size_t(blk) * 32 + lane] = f32_to_fp8_e4m3_bits(v * inv_sc);\n\
+             if (lane == 0) out_scales[blk] = uchar(exp_u);\n\
+         }}"
+    );
+    let _ = (cols, threads);
     [1, 1, 1]
 }
 

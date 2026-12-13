@@ -1217,6 +1217,7 @@ impl Parser {
             "rope_bwd" => self.parse_op_rope_bwd(kind_span)?,
             "attention_bwd" => self.parse_op_attention_bwd(kind_span)?,
             "adamw_step" => self.parse_op_adamw_step(kind_span)?,
+            "quantize_mxfp8" => self.parse_op_quantize_mxfp8(kind_span)?,
             other => {
                 return Err(ParseError::new(
                     kind_span,
@@ -1689,6 +1690,8 @@ impl Parser {
         let mut seen_softcap = false;
         let mut causal = None;
         let mut save_lse = None;
+        let mut varlen = None;
+        let mut out_enc = None;
 
         while !self.at(&TokenKind::RParen) {
             let (field, fspan) = self.expect_ident("attention_prefill field")?;
@@ -1736,6 +1739,10 @@ impl Parser {
                     "save_lse",
                     fspan,
                 )?,
+                "varlen" => set_once(&mut varlen, self.expect_bool("varlen")?, "varlen", fspan)?,
+                "out" | "out_enc" => {
+                    set_once(&mut out_enc, self.expect_encoding()?, "out", fspan)?;
+                }
                 other => {
                     return Err(ParseError::new(
                         fspan,
@@ -1758,7 +1765,8 @@ impl Parser {
             logit_softcap,
             causal: causal.unwrap_or(true),
             save_lse: save_lse.unwrap_or(false),
-            varlen: false,
+            varlen: varlen.unwrap_or(false),
+            out_enc,
         })
     }
 
@@ -2254,6 +2262,8 @@ impl Parser {
         let mut sliding_window = None;
         let mut act = None;
         let mut use_lse = None;
+        let mut varlen = None;
+        let mut out_enc = None;
         while !self.at(&TokenKind::RParen) {
             let (field, fspan) = self.expect_ident("attention_bwd field")?;
             self.expect(&TokenKind::Eq)?;
@@ -2287,6 +2297,10 @@ impl Parser {
                 "use_lse" => {
                     set_once(&mut use_lse, self.expect_bool("use_lse")?, "use_lse", fspan)?;
                 }
+                "varlen" => set_once(&mut varlen, self.expect_bool("varlen")?, "varlen", fspan)?,
+                "out" | "out_enc" => {
+                    set_once(&mut out_enc, self.expect_encoding()?, "out", fspan)?;
+                }
                 other => {
                     return Err(ParseError::new(
                         fspan,
@@ -2308,7 +2322,8 @@ impl Parser {
             sliding_window,
             act_enc: act.unwrap_or(QuantEncoding::F32),
             use_lse: use_lse.unwrap_or(false),
-            varlen: false,
+            varlen: varlen.unwrap_or(false),
+            out_enc,
         })
     }
 
@@ -2365,6 +2380,34 @@ impl Parser {
             weight_decay: weight_decay.unwrap_or(0.01),
             param_enc: param.unwrap_or(QuantEncoding::F32),
             state_enc: state.unwrap_or(QuantEncoding::F32),
+        })
+    }
+
+    fn parse_op_quantize_mxfp8(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
+        let mut cols = None;
+        let mut act = None;
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("quantize_mxfp8 field")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "cols" => set_once(&mut cols, self.expect_usize("cols")?, "cols", fspan)?,
+                "act" => set_once(&mut act, self.expect_encoding()?, "act", fspan)?,
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `quantize_mxfp8` field `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        Ok(KernelBody::QuantizeMxfp8 {
+            cols: require_field(cols, "cols", "quantize_mxfp8", op_span)?,
+            act_enc: act.unwrap_or(QuantEncoding::Bf16),
         })
     }
 

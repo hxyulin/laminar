@@ -382,10 +382,23 @@ fn default_coopt_build_options(cfg: &ModelConfig, target: &TargetSpec) -> GraphB
             opts.quantize_activations = false;
         }
         TargetArch::CudaSm120a => {
-            if matches!(cfg, ModelConfig::Transformer(_, _)) {
-                opts.weight_dtype = DType::Fp8E4m3;
-                opts.lm_head_dtype = DType::Fp8E4m3;
-                opts.quantize_activations = true;
+            let is_dense = match cfg {
+                ModelConfig::Transformer(_, _) => true,
+                ModelConfig::Qwen4Moe(q) => q.num_experts == 0 || q.hc_count <= 1,
+                _ => false,
+            };
+            if is_dense {
+                // Leave >=25% VRAM headroom for KV cache & activations on 32 GiB Blackwell cards
+                // (e.g. Qwen 27B ~27 GiB FP8 and Gemma 3 27B ~25 GiB FP8 drop cleanly to NVFP4 ~14 GiB).
+                let fits_fp8 = estimate_fp8_weight_gib(cfg) <= target.usable_vram_gib * 0.75;
+                let w_dt = if fits_fp8 {
+                    DType::Fp8E4m3
+                } else {
+                    DType::Nvfp4
+                };
+                opts.weight_dtype = w_dt;
+                opts.lm_head_dtype = w_dt;
+                opts.quantize_activations = fits_fp8;
             }
         }
         TargetArch::CudaSm89 | TargetArch::VulkanCoopMat => {
@@ -3616,5 +3629,21 @@ mod tests {
             assert!(rep.cooptimized_tok_s >= rep.baseline_tok_s);
             assert!(rep.opportunities.len() >= 2);
         }
+
+        // Verify dense 27B models on 32 GiB RTX 5090 pick NVFP4 (fitting VRAM with KV headroom)
+        // instead of OOM BF16 or tight FP8.
+        let q27_cfg = model_config_preset("qwen27b").expect("qwen27b");
+        let q27_opts = default_coopt_build_options(&q27_cfg, &rtx5090);
+        assert_eq!(q27_opts.weight_dtype, DType::Nvfp4);
+        assert_eq!(q27_opts.lm_head_dtype, DType::Nvfp4);
+
+        let g27_cfg = model_config_preset("gemma3-27b").expect("gemma3-27b");
+        let g27_opts = default_coopt_build_options(&g27_cfg, &rtx5090);
+        assert_eq!(g27_opts.weight_dtype, DType::Nvfp4);
+        assert_eq!(g27_opts.lm_head_dtype, DType::Nvfp4);
+
+        let l8_cfg = model_config_preset("llama3-8b").expect("llama3-8b");
+        let l8_opts = default_coopt_build_options(&l8_cfg, &rtx5090);
+        assert_eq!(l8_opts.weight_dtype, DType::Fp8E4m3);
     }
 }
