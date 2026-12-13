@@ -590,7 +590,8 @@ def _ensure_torch_ops_registered() -> None:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return torch.empty_like(x), torch.empty_like(weight)
 
-    def _rms_norm_setup(ctx: Any, inputs: tuple[Any, ...], _output: Any) -> None:
+    def _rms_norm_setup(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
+        del output
         x, weight, eps, one_plus_weight = inputs
         ctx.save_for_backward(x, weight)
         ctx.eps = eps
