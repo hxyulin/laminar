@@ -1688,6 +1688,7 @@ impl Parser {
         let mut logit_softcap = None;
         let mut seen_softcap = false;
         let mut causal = None;
+        let mut save_lse = None;
 
         while !self.at(&TokenKind::RParen) {
             let (field, fspan) = self.expect_ident("attention_prefill field")?;
@@ -1729,6 +1730,12 @@ impl Parser {
                     logit_softcap = self.parse_optional_f32("logit_softcap")?;
                 }
                 "causal" => set_once(&mut causal, self.expect_bool("causal")?, "causal", fspan)?,
+                "save_lse" => set_once(
+                    &mut save_lse,
+                    self.expect_bool("save_lse")?,
+                    "save_lse",
+                    fspan,
+                )?,
                 other => {
                     return Err(ParseError::new(
                         fspan,
@@ -1750,6 +1757,7 @@ impl Parser {
             sliding_window,
             logit_softcap,
             causal: causal.unwrap_or(true),
+            save_lse: save_lse.unwrap_or(false),
         })
     }
 
@@ -2244,6 +2252,7 @@ impl Parser {
         let mut causal = None;
         let mut sliding_window = None;
         let mut act = None;
+        let mut use_lse = None;
         while !self.at(&TokenKind::RParen) {
             let (field, fspan) = self.expect_ident("attention_bwd field")?;
             self.expect(&TokenKind::Eq)?;
@@ -2274,6 +2283,9 @@ impl Parser {
                     fspan,
                 )?,
                 "act" => set_once(&mut act, self.expect_encoding()?, "act", fspan)?,
+                "use_lse" => {
+                    set_once(&mut use_lse, self.expect_bool("use_lse")?, "use_lse", fspan)?;
+                }
                 other => {
                     return Err(ParseError::new(
                         fspan,
@@ -2294,6 +2306,7 @@ impl Parser {
             causal: causal.unwrap_or(true),
             sliding_window,
             act_enc: act.unwrap_or(QuantEncoding::F32),
+            use_lse: use_lse.unwrap_or(false),
         })
     }
 

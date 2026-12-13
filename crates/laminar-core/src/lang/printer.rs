@@ -481,6 +481,7 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             sliding_window,
             logit_softcap,
             causal,
+            save_lse,
         } => {
             out.push_str("    op attention_prefill(\n");
             let _ = writeln!(out, "        head_dim = {head_dim},");
@@ -493,6 +494,9 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
                 let _ = writeln!(out, "        logit_softcap = {},", format_f32(*cap));
             }
             let _ = writeln!(out, "        causal = {causal},");
+            if *save_lse {
+                out.push_str("        save_lse = true,\n");
+            }
             out.push_str("    );\n");
         }
         KernelBody::MlaDecode {
@@ -636,6 +640,7 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             causal,
             sliding_window,
             act_enc,
+            use_lse,
         } => {
             out.push_str("    op attention_bwd(\n");
             let _ = writeln!(out, "        head_dim = {head_dim},");
@@ -646,6 +651,9 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
                 let _ = writeln!(out, "        sliding_window = {w},");
             }
             let _ = writeln!(out, "        act = {act_enc},");
+            if *use_lse {
+                out.push_str("        use_lse = true,\n");
+            }
             out.push_str("    );\n");
         }
         KernelBody::AdamWStep {

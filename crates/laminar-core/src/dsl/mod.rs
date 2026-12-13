@@ -808,6 +808,7 @@ mod tests {
                     sliding_window: Some(4096),
                     logit_softcap: Some(30.0),
                     causal: true,
+                    save_lse: false,
                 },
                 schedule: base_sched.clone(),
                 epilogue: Vec::new(),
@@ -917,5 +918,77 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fa2_lse_round_trip_and_cuda_emit() {
+        let fwd_lam = r"
+kernel fa2_fwd_lse {
+    op attention_prefill(
+        head_dim = 128,
+        q_heads = 32,
+        kv_heads = 8,
+        causal = true,
+        save_lse = true,
+    );
+    schedule {
+        threads: 128,
+        tile: (64, 64, 128),
+        rows_per_warp: 1,
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: cp_async,
+        stages: 2,
+        preload: 0,
+        reduce: warp,
+        mma: cuda_m16n8k16_bf16,
+    }
+}
+";
+        let bwd_lam = r"
+kernel fa2_bwd_kv_outer {
+    op attention_bwd(
+        head_dim = 128,
+        q_heads = 32,
+        kv_heads = 8,
+        causal = true,
+        act = bf16,
+        use_lse = true,
+    );
+    schedule {
+        threads: 256,
+        tile: (64, 64, 128),
+        rows_per_warp: 1,
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: cp_async,
+        stages: 2,
+        preload: 0,
+        reduce: warp,
+        mma: cuda_m16n8k16_bf16,
+    }
+}
+";
+        let fwd = KernelProgram::from_lam(fwd_lam).expect("parse fa2_fwd_lse");
+        assert_eq!(
+            KernelProgram::from_lam(&fwd.to_lam()).expect("round-trip fa2_fwd_lse"),
+            fwd
+        );
+        let fwd_cu = fwd.emit(TargetArch::CudaSm89).expect("emit fa2_fwd_lse");
+        assert!(fwd_cu.source.contains("float* __restrict__ lse"));
+
+        let bwd = KernelProgram::from_lam(bwd_lam).expect("parse fa2_bwd_kv_outer");
+        assert_eq!(
+            KernelProgram::from_lam(&bwd.to_lam()).expect("round-trip fa2_bwd_kv_outer"),
+            bwd
+        );
+        let bwd_cu = bwd
+            .emit(TargetArch::CudaSm89)
+            .expect("emit fa2_bwd_kv_outer");
+        assert!(bwd_cu.source.contains("void fa2_bwd_kv_outer_prep("));
+        assert!(bwd_cu.source.contains("void fa2_bwd_kv_outer("));
+        assert!(bwd_cu.source.contains("void fa2_bwd_kv_outer_dq_cast("));
     }
 }

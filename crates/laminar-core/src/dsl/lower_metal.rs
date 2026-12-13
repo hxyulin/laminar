@@ -176,6 +176,7 @@ pub fn emit_metal(program: &KernelProgram) -> anyhow::Result<EmittedKernelSource
             sliding_window,
             logit_softcap,
             causal,
+            ..
         } => emit_attention_prefill(
             &mut src,
             &entry_symbol,
@@ -333,6 +334,7 @@ pub fn emit_metal(program: &KernelProgram) -> anyhow::Result<EmittedKernelSource
             causal,
             sliding_window,
             act_enc,
+            ..
         } => emit_attention_bwd(
             &mut src,
             &entry_symbol,

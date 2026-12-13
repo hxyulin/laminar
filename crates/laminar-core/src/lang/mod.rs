@@ -353,6 +353,7 @@ mod tests {
                     sliding_window: Some(4096),
                     logit_softcap: Some(30.0),
                     causal: true,
+                    save_lse: false,
                 },
                 schedule: sched(
                     LoadPolicy::CachedCa,

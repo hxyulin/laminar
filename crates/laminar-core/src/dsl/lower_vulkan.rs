@@ -151,6 +151,7 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
             sliding_window,
             logit_softcap,
             causal,
+            ..
         } => emit_attention_prefill(
             &mut src,
             *head_dim,

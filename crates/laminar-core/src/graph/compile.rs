@@ -1754,6 +1754,7 @@ fn lower_node_to_kernel(
                     sliding_window: *sliding_window,
                     logit_softcap: None,
                     causal: *causal,
+                    save_lse: false,
                 };
                 Some((
                     name.clone(),
@@ -2173,6 +2174,7 @@ fn lower_node_to_kernel(
                 causal: *causal,
                 sliding_window: *sliding_window,
                 act_enc,
+                use_lse: false,
             };
             Some((
                 name.clone(),

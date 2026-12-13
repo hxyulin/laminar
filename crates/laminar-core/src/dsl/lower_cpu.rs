@@ -179,6 +179,7 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             sliding_window,
             logit_softcap,
             causal,
+            ..
         } => emit_attention_prefill(
             &mut src,
             &entry_symbol,

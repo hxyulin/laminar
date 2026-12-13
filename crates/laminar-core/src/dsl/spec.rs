@@ -408,6 +408,9 @@ pub enum KernelBody {
         /// Whether causal masking (`kv_pos <= q_pos`) is enforced.
         #[serde(default = "default_true")]
         causal: bool,
+        /// Whether to write per-row natural log-sum-exp (`[batch, num_q_heads, seq_q]`) for KV-outer FA2 backward.
+        #[serde(default)]
+        save_lse: bool,
     },
     /// Absorbed Multi-Head Latent Attention (MLA) decode over compressed latent cache (DeepSeek-V2/V3/R1, Kimi K2).
     MlaDecode {
@@ -546,6 +549,10 @@ pub enum KernelBody {
         sliding_window: Option<usize>,
         /// Activation / gradient encoding (`F32`, `Bf16`, `F16`).
         act_enc: QuantEncoding,
+        /// When `true`, emits the KV-outer FlashAttention-2 backward pipeline (`{sym}_prep`, `{sym}`, `{sym}_dq_cast`)
+        /// consuming saved `lse` from `AttentionPrefill(save_lse = true)` with zero Pass-1 recomputation and zero `dK`/`dV` atomics.
+        #[serde(default)]
+        use_lse: bool,
     },
     /// Single-pass fused decoupled AdamW parameter + moment update kernel.
     AdamWStep {
