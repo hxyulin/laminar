@@ -1292,8 +1292,13 @@ def laminar_cross_entropy(
     *,
     ignore_index: int = -100,
     reduction: str = "mean",
+    inplace: bool = False,
 ) -> Any:
-    """Autograd-safe 2-pass online Laminar cross-entropy (fused Fwd loss + ``d_logits`` Bwd)."""
+    """Autograd-safe 2-pass online Laminar cross-entropy (fused Fwd loss + ``d_logits`` Bwd).
+
+    Set ``inplace=True`` to overwrite ``logits`` in-place with ``d_logits`` (avoiding the
+    ``[N, V]`` gradient tensor allocation when ``logits`` is not reused after the loss).
+    """
     import torch
 
     _ensure_torch_ops_registered()
@@ -1301,6 +1306,86 @@ def laminar_cross_entropy(
         return torch.nn.functional.cross_entropy(
             logits, targets, ignore_index=ignore_index, reduction=reduction
         )
+    if inplace:
+        class _InplaceCeFn(torch.autograd.Function):
+            @staticmethod
+            def forward(
+                ctx: Any,
+                inp_logits: torch.Tensor,
+                inp_targets: torch.Tensor,
+            ) -> torch.Tensor:
+                lc = inp_logits.contiguous()
+                tc = inp_targets.to(dtype=torch.int32).contiguous()
+                flat_l = lc.reshape(-1, lc.shape[-1])
+                flat_t = tc.reshape(-1)
+                num_rows = int(flat_l.shape[0])
+                vocab_size = int(flat_l.shape[1])
+                loss_out = torch.empty((num_rows,), dtype=torch.float32, device=lc.device)
+                k_scale = (
+                    1.0 / float(num_rows)
+                    if (reduction == "mean" and num_rows > 0)
+                    else 1.0
+                )
+                if num_rows > 0 and vocab_size > 0:
+                    arch = _torch_arch_name(torch)
+                    enc = _torch_enc_name(lc.dtype, torch) or "bf16"
+                    fn = _HUB.get_func(
+                        f"lam_ce_bwd_{vocab_size}_{enc}",
+                        {
+                            "kind": "cross_entropy_loss",
+                            "vocab_size": vocab_size,
+                            "act_enc": enc,
+                            "backward": True,
+                        },
+                        arch,
+                    )
+                    stream = int(torch.cuda.current_stream(lc.device).cuda_stream)
+                    ptr = int(flat_l.data_ptr())
+                    _HUB.runner().launch(
+                        fn,
+                        (num_rows, 1, 1),
+                        (256, 1, 1),
+                        [
+                            ctypes.c_uint64(ptr),
+                            ctypes.c_uint64(int(flat_t.data_ptr())),
+                            ctypes.c_uint64(int(loss_out.data_ptr())),
+                            ctypes.c_uint64(ptr),
+                            ctypes.c_int32(num_rows),
+                            ctypes.c_int32(vocab_size),
+                            ctypes.c_uint32(ignore_index & 0xFFFFFFFF),
+                            ctypes.c_float(k_scale),
+                        ],
+                        stream=stream,
+                    )
+                if reduction == "none":
+                    ctx.save_for_backward(lc)
+                    return loss_out.reshape(inp_targets.shape)
+                if reduction == "sum":
+                    ctx.save_for_backward(lc)
+                    ctx.corr = None
+                    return loss_out.sum()
+                valid = (flat_t != ignore_index).to(dtype=torch.float32).sum().clamp_min(1.0)
+                ctx.save_for_backward(lc)
+                ctx.corr = float(num_rows) / valid
+                return loss_out.sum() / valid
+
+            @staticmethod
+            def backward(
+                ctx: Any,
+                grad_out: torch.Tensor,
+            ) -> tuple[torch.Tensor, None]:
+                (d_logits,) = ctx.saved_tensors
+                if reduction == "none":
+                    d_logits.mul_(grad_out.to(dtype=d_logits.dtype).unsqueeze(-1))
+                else:
+                    scale_t = grad_out.float() if ctx.corr is None else (grad_out.float() * ctx.corr)
+                    scale_val = float(scale_t.item())
+                    if scale_val != 1.0:
+                        d_logits.mul_(scale_val)
+                return d_logits, None
+
+        return _InplaceCeFn.apply(logits, targets)
+
     orig_shape = targets.shape
     flat_logits = logits.reshape(-1, logits.shape[-1])
     flat_targets = targets.reshape(-1)
@@ -1867,13 +1952,6 @@ class LaminarTorchCompiler:
             gm.recompile()
         self._sync_kernel_count()
 
-        if self.inductor_fallback:
-            try:
-                from torch._inductor.compile_fx import compile_fx_inner
-
-                return compile_fx_inner(gm, example_inputs)
-            except Exception:
-                pass
         try:
             from functorch.compile import make_boxed_func
 
@@ -1894,6 +1972,16 @@ class LaminarTorchCompiler:
 
         # Rewrite high-level training ops (CrossEntropy, RMSNorm, SDPA, Softmax) before AOT decomposition.
         self._rewrite_high_level_ops(gm, example_inputs)
+
+        # For `backend="laminar-inductor"`, hand off directly to `torch._inductor.compile_fx`
+        # after our custom-op rewrite so Inductor owns AOTAutograd decompositions without
+        # colliding with nested `aot_autograd` + `compile_fx_inner`.
+        if self.inductor_fallback:
+            from torch._inductor.compile_fx import compile_fx
+
+            compiled = compile_fx(gm, example_inputs)
+            self._sync_kernel_count()
+            return compiled
 
         # Wrap forward + backward graph compilers in PyTorch's AOTAutograd so loss.backward()
         # preserves full autograd gradients while fusing both forward and backward graphs.
