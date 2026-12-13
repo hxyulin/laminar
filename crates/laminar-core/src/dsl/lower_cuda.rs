@@ -892,6 +892,10 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
              asm volatile(\"st.global.cs.v4.u32 [%0], {{%1, %2, %3, %4}};\" : : \"l\"(p), \"r\"(v.x), \"r\"(v.y), \"r\"(v.z), \"r\"(v.w) : \"memory\");\n\
          }}\n\
          \n\
+         __device__ __forceinline__ void red_global_add_f32(float* p, float v) {{\n\
+             asm volatile(\"red.global.add.f32 [%0], %1;\" : : \"l\"(p), \"f\"(v) : \"memory\");\n\
+         }}\n\
+         \n\
          __device__ __forceinline__ float2 e4m3x2_to_float2(uint32_t pair) {{\n\
              const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(\n\
                  static_cast<__nv_fp8x2_storage_t>(pair), __NV_E4M3);\n\
@@ -6452,6 +6456,8 @@ fn emit_attention_prefill(
         && threads >= 128
         && threads.is_multiple_of(32);
 
+    let effective_out_enc = req.quantize_out.unwrap_or(QuantEncoding::F32);
+    let out_ty = effective_out_enc.cuda_storage_type();
     let mut params = vec![
         ptr_param(
             "__nv_bfloat16",
@@ -6474,7 +6480,7 @@ fn emit_attention_prefill(
             true,
             pdl_enabled,
         ),
-        ptr_param("float", "out", ArgRole::Output, false, pdl_enabled),
+        ptr_param(out_ty, "out", ArgRole::Output, false, pdl_enabled),
     ];
     if save_lse {
         params.push(ptr_param(
@@ -6490,11 +6496,20 @@ fn emit_attention_prefill(
     params.push("int q_offset".to_owned());
     params.push("float inv_sqrt_d".to_owned());
     params.push("int pdl_active".to_owned());
+    let fa2_lb_attr = if use_fa2_reg
+        && threads >= 256
+        && head_dim == 128
+        && sched.occupancy.min_blocks_per_sm >= 2
+    {
+        format!("__launch_bounds__({threads}, 1)")
+    } else {
+        launch_bounds_attr(sched)
+    };
     let _ = writeln!(
         out,
         "\nextern \"C\" __global__ {}{}\nvoid {sym}(\n    {}\n) {{",
         cluster_attr(sched, is_sm89),
-        launch_bounds_attr(sched),
+        fa2_lb_attr,
         params.join(",\n    ")
     );
 
@@ -6505,10 +6520,14 @@ fn emit_attention_prefill(
     };
 
     if use_fa2_reg {
-        let br: usize = 64;
+        let active_warps: usize = if threads >= 256 { 8 } else { 4 };
+        let br: usize = active_warps * 16;
         let bc: usize = 64;
+        let smem_bytes = (br + 2 * bc) * head_dim * 2;
+        let use_dyn_smem = smem_bytes > 49_152;
         let chunks_d = head_dim / 8;
         let d_tiles = head_dim / 8;
+        let causal_lit = if causal { "true" } else { "false" };
         let kv_block_end_expr = if causal {
             "((q_offset + ((q0 + kBr < seq_q) ? (q0 + kBr) : seq_q) < seq_kv) ? (q_offset + ((q0 + kBr < seq_q) ? (q0 + kBr) : seq_q)) : seq_kv)"
         } else {
@@ -6658,10 +6677,21 @@ fn emit_attention_prefill(
             )
         };
         let _ = softcap_log2_stmt;
+        let smem_decl = if use_dyn_smem {
+            "extern __shared__ __align__(128) uint16_t dyn_smem[];\n\
+             uint16_t* q_smem = dyn_smem;\n\
+             uint16_t* k_smem = q_smem + kBr * kHeadDim;\n\
+             uint16_t* v_smem = k_smem + kBc * kHeadDim;"
+        } else {
+            "__shared__ alignas(128) uint16_t q_smem[kBr * kHeadDim];\n\
+             __shared__ alignas(128) uint16_t k_smem[kBc * kHeadDim];\n\
+             __shared__ alignas(128) uint16_t v_smem[kBc * kHeadDim];"
+        };
         let _ = writeln!(
             out,
-            "    // Register-resident FlashAttention-2 Tensor Core (Br=64, Bc=64, 4 warps, ldmatrix.x4/.trans, overlapped cp.async16).\n\
-             // Zero s_smem / p_smem / o_smem / V^T transpose; dispatch grid: [kNumQHeads, ceil(seq_q / {br}), 1].\n\
+            "    // Register-resident FlashAttention-2 Tensor Core (Br={br}, Bc={bc}, {active_warps} warps, ldmatrix.x4/.trans, overlapped cp.async16, smem={smem_bytes}B).\n\
+             // Zero s_smem / p_smem / o_smem / V^T transpose; LPT causal wave order; dispatch grid: [kNumQHeads, ceil(seq_q / {br}), batch].\n\
+             constexpr bool kCausal = {causal_lit};\n\
              constexpr int kHeadDim = {head_dim};\n\
              constexpr int kChunksD = {chunks_d};\n\
              constexpr int kDTiles = {d_tiles};\n\
@@ -6670,10 +6700,12 @@ fn emit_attention_prefill(
              constexpr int kGqaRatio = kNumQHeads / kNumKvHeads;\n\
              constexpr int kBr = {br};\n\
              constexpr int kBc = {bc};\n\
+             constexpr int kActiveWarps = {active_warps};\n\
              constexpr int kBlockThreads = {threads};\n\
              constexpr float kLog2E = 1.4426950408889634f;\n\
              const int q_head = static_cast<int>(blockIdx.x);\n\
-             const int q0 = static_cast<int>(blockIdx.y) * kBr;\n\
+             const int q_blk = kCausal ? (static_cast<int>(gridDim.y) - 1 - static_cast<int>(blockIdx.y)) : static_cast<int>(blockIdx.y);\n\
+             const int q0 = q_blk * kBr;\n\
              const int batch_idx = static_cast<int>(blockIdx.z);\n\
              if (q_head >= kNumQHeads || q0 >= seq_q) return;\n\
              const size_t q_batch_off = static_cast<size_t>(batch_idx) * static_cast<size_t>(seq_q) * kNumQHeads * kHeadDim;\n\
@@ -6693,9 +6725,7 @@ fn emit_attention_prefill(
         }
         let _ = writeln!(
             out,
-            "    __shared__ alignas(128) uint16_t q_smem[kBr * kHeadDim];\n\
-             __shared__ alignas(128) uint16_t k_smem[kBc * kHeadDim];\n\
-             __shared__ alignas(128) uint16_t v_smem[kBc * kHeadDim];\n\
+            "    {smem_decl}\n\
              const uint32_t q_base = siphon_dsl::smem_addr(q_smem);\n\
              const uint32_t k_base = siphon_dsl::smem_addr(k_smem);\n\
              const uint32_t v_base = siphon_dsl::smem_addr(v_smem);\n\
@@ -6789,7 +6819,7 @@ fn emit_attention_prefill(
                  // Overlap V[kv0] cp.async load with S = Q @ K[kv0]^T + register softmax.\n\
                  issue_kv(v_smem, v_base, v, kv0);\n\
                  uint32_t p_frag[4][4];\n\
-                 if (warp < 4) {{\n\
+                 if (warp < kActiveWarps) {{\n\
                      float s_acc[8][4];\n\
                      #pragma unroll\n\
                      for (int ni = 0; ni < 8; ++ni) {{\n\
@@ -6824,7 +6854,7 @@ fn emit_attention_prefill(
                  if (kv0 + kBc < kv_block_end) {{\n\
                      issue_kv(k_smem, k_base, k, kv0 + kBc);\n\
                  }}\n\
-                 if (warp < 4) {{\n\
+                 if (warp < kActiveWarps) {{\n\
                      #pragma unroll\n\
                      for (int kp = 0; kp < 4; ++kp) {{\n\
                          const uint32_t v_row_off = static_cast<uint32_t>(kp * 16 * kHeadDim * 2);\n\
@@ -6838,35 +6868,63 @@ fn emit_attention_prefill(
                      }}\n\
                  }}\n\
              }}\n\
-             if (warp < 4) {{\n\
+             if (warp < kActiveWarps) {{\n\
                  #pragma unroll\n\
                  for (int ri = 0; ri < 2; ++ri) {{\n\
                      const int qp = q0 + warp_q0 + row_in_warp0 + ri * 8;\n\
                      if (qp >= seq_q) continue;\n\
                      const float inv_l = (l_row[ri] > 0.0f) ? (1.0f / l_row[ri]) : 0.0f;\n\
-                     const size_t row_off = q_batch_off + (static_cast<size_t>(qp) * kNumQHeads + q_head) * kHeadDim;\n\
-                     #pragma unroll\n\
+                     const size_t row_off = q_batch_off + (static_cast<size_t>(qp) * kNumQHeads + q_head) * kHeadDim;"
+        );
+        let fast_bf16_out = effective_out_enc == QuantEncoding::Bf16 && program.epilogue.len() == 1;
+        let fast_f32_out = effective_out_enc == QuantEncoding::F32 && program.epilogue.is_empty();
+        if fast_bf16_out {
+            let _ = writeln!(
+                out,
+                "                     #pragma unroll\n\
+                     for (int dt = 0; dt < kDTiles; ++dt) {{\n\
+                         const int d0 = dt * 8 + col_in_tile0;\n\
+                         *reinterpret_cast<__nv_bfloat162*>(&out[row_off + d0]) = __floats2bfloat162_rn(\n\
+                             o_acc[dt][ri * 2] * inv_l, o_acc[dt][ri * 2 + 1] * inv_l);\n\
+                     }}"
+            );
+        } else if fast_f32_out {
+            let _ = writeln!(
+                out,
+                "                     #pragma unroll\n\
+                     for (int dt = 0; dt < kDTiles; ++dt) {{\n\
+                         const int d0 = dt * 8 + col_in_tile0;\n\
+                         *reinterpret_cast<float2*>(&out[row_off + d0]) = make_float2(\n\
+                             o_acc[dt][ri * 2] * inv_l, o_acc[dt][ri * 2 + 1] * inv_l);\n\
+                     }}"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "                     #pragma unroll\n\
                      for (int dt = 0; dt < kDTiles; ++dt) {{\n\
                          const int d0 = dt * 8 + col_in_tile0;\n\
                          #pragma unroll\n\
                          for (int ci = 0; ci < 2; ++ci) {{\n\
                              float val = o_acc[dt][ri * 2 + ci] * inv_l;\n\
                              const size_t out_idx = row_off + d0 + ci;"
-        );
-        let epilogue_ctx = EpilogueContext {
-            acc: "val",
-            gate: "val",
-            outer_scale: "1.0f",
-            residual_expr: "0.0f",
-            bias_expr: "0.0f",
-            scatter_weight: "1.0f",
-            out_buf: "out",
-            out_scale_buf: "nullptr",
-            out_idx: "out_idx",
-            default_out_enc: req.quantize_out.unwrap_or(QuantEncoding::F32),
-            indent: "                            ",
-        };
-        out.push_str(&emit_cuda_epilogue(&program.epilogue, &epilogue_ctx));
+            );
+            let epilogue_ctx = EpilogueContext {
+                acc: "val",
+                gate: "val",
+                outer_scale: "1.0f",
+                residual_expr: "0.0f",
+                bias_expr: "0.0f",
+                scatter_weight: "1.0f",
+                out_buf: "out",
+                out_scale_buf: "nullptr",
+                out_idx: "out_idx",
+                default_out_enc: effective_out_enc,
+                indent: "                            ",
+            };
+            out.push_str(&emit_cuda_epilogue(&program.epilogue, &epilogue_ctx));
+            let _ = writeln!(out, "                        }}\n                    }}");
+        }
         let lse_store_fa2 = if save_lse {
             if logit_softcap.is_some() {
                 "                     if (lse != nullptr && (lane & 3) == 0) {\n\
@@ -6882,10 +6940,7 @@ fn emit_attention_prefill(
         } else {
             ""
         };
-        let _ = writeln!(
-            out,
-            "                        }}\n                    }}\n{lse_store_fa2}                }}\n            }}"
-        );
+        let _ = writeln!(out, "{lse_store_fa2}                }}\n            }}");
         if pdl_enabled && matches!(sched.pdl.trigger, PdlTrigger::AfterStore) {
             let _ = writeln!(out, "    siphon_dsl::pdl_trigger();");
         }
@@ -9312,8 +9367,19 @@ fn emit_attention_bwd(
                  constexpr uint32_t kQTileBytes = {q_tile_bytes}u;\n\
                  constexpr float kLog2E = 1.4426950408889634f;\n\
                  (void)head_dim; (void){sw};\n\
-                 const int kvh = static_cast<int>(blockIdx.x);\n\
-                 const int kv_blk = static_cast<int>(blockIdx.y);\n\
+                 // Hybrid L2/LPT CTA schedule: use L2-resident kvh-outer when Q+dO exceeds L2 sweet spot (>=32K kv*S),
+                 // and LPT kv_blk-outer when Q+dO fits in L2 so longest causal tiles launch first across all heads.
+                 const bool l2_outer = (static_cast<size_t>(num_kv_heads) * static_cast<size_t>(seq_len) >= 32768u)
+                     || (static_cast<size_t>(batch) * static_cast<size_t>(num_kv_heads) * static_cast<size_t>(seq_len) >= 65536u);
+                 int kvh, kv_blk;
+                 if (l2_outer) {{\n\
+                     const int linear_cta = static_cast<int>(blockIdx.y) * static_cast<int>(gridDim.x) + static_cast<int>(blockIdx.x);\n\
+                     kv_blk = linear_cta % static_cast<int>(gridDim.y);\n\
+                     kvh = linear_cta / static_cast<int>(gridDim.y);\n\
+                 }} else {{\n\
+                     kvh = static_cast<int>(blockIdx.x);\n\
+                     kv_blk = static_cast<int>(blockIdx.y);\n\
+                 }}\n\
                  const int kv0 = kv_blk * kBc;\n\
                  const int b = static_cast<int>(blockIdx.z);\n\
                  if (b >= batch || kv0 >= seq_len || kvh >= num_kv_heads) return;\n\
@@ -9601,17 +9667,31 @@ fn emit_attention_bwd(
                              siphon_dsl::mma_bf16_m16n8k16(dq_acc[dbi * 2 + 1], dsa[0], dsa[1], dsa[2], dsa[3], kb4[2], kb4[3]);\n\
                          }}\n\
                      }}\n\
+                     // 8x-coalesced dQ accumulation: transpose 8x32 float tiles per warp in dead ds_smem (1 KB/warp) and fire-and-forget RED.E.ADD.F32.\n\
+                     __syncthreads();\n\
+                     float* warp_dq_smem = reinterpret_cast<float*>(ds_smem) + warp * 256;\n\
                      #pragma unroll\n\
                      for (int ri = 0; ri < 2; ++ri) {{\n\
-                         const int qp = q0 + dq_m0 + row_in_warp0 + ri * 8;\n\
-                         if (qp < seq_len) {{\n\
-                             const size_t q_off = ((static_cast<size_t>(b) * num_q_heads + qh) * seq_len + qp) * kHeadDim + dq_d_half * (kHeadDim / 2);\n\
+                         #pragma unroll\n\
+                         for (int chk = 0; chk < kDTiles / 8; ++chk) {{\n\
                              #pragma unroll\n\
-                             for (int dt = 0; dt < kDTiles / 2; ++dt) {{\n\
-                                 const int d0 = dt * 8 + col_in_tile0;\n\
-                                 atomicAdd(&d_q_accum[q_off + d0],     dq_acc[dt][ri * 2] * scale);\n\
-                                 atomicAdd(&d_q_accum[q_off + d0 + 1], dq_acc[dt][ri * 2 + 1] * scale);\n\
+                             for (int t = 0; t < 4; ++t) {{\n\
+                                 const int dt = chk * 4 + t;\n\
+                                 const int c = t * 8 + col_in_tile0;\n\
+                                 warp_dq_smem[row_in_warp0 * 32 + c]     = dq_acc[dt][ri * 2]     * scale;\n\
+                                 warp_dq_smem[row_in_warp0 * 32 + c + 1] = dq_acc[dt][ri * 2 + 1] * scale;\n\
                              }}\n\
+                             __syncwarp();\n\
+                             const int d_col = dq_d_half * (kHeadDim / 2) + chk * 32 + lane;\n\
+                             #pragma unroll\n\
+                             for (int r = 0; r < 8; ++r) {{\n\
+                                 const int qp = q0 + dq_m0 + ri * 8 + r;\n\
+                                 if (qp < seq_len) {{\n\
+                                     const size_t q_off = ((static_cast<size_t>(b) * num_q_heads + qh) * seq_len + qp) * kHeadDim + d_col;\n\
+                                     siphon_dsl::red_global_add_f32(&d_q_accum[q_off], warp_dq_smem[r * 32 + lane]);\n\
+                                 }}\n\
+                             }}\n\
+                             __syncwarp();\n\
                          }}\n\
                      }}\n\
                  }}\n\
@@ -9672,8 +9752,9 @@ fn emit_attention_bwd(
                              #pragma unroll\n\
                              for (int dt = 0; dt < kDTiles; ++dt) {{\n\
                                  const int d0 = dt * 8 + col_in_tile0;\n\
-                                 d_v[kv_off + d0]     = dv_acc[dt][ri * 2]     + red_buf[r * kHeadDim + d0];\n\
-                                 d_v[kv_off + d0 + 1] = dv_acc[dt][ri * 2 + 1] + red_buf[r * kHeadDim + d0 + 1];\n\
+                                 *reinterpret_cast<float2*>(&d_v[kv_off + d0]) = make_float2(\n\
+                                     dv_acc[dt][ri * 2]     + red_buf[r * kHeadDim + d0],\n\
+                                     dv_acc[dt][ri * 2 + 1] + red_buf[r * kHeadDim + d0 + 1]);\n\
                              }}\n\
                          }}\n\
                      }}\n\
