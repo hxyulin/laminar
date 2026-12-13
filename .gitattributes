@@ -1,0 +1,2 @@
+# Highlight `.lam` Tile-Schedule DSL files cleanly on GitHub (supports #[attr], r#"..."# raw strings, types & comments)
+*.lam linguist-language=Rust
