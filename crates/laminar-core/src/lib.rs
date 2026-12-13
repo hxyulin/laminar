@@ -11,9 +11,11 @@ pub mod config;
 pub mod dsl;
 pub mod graph;
 pub mod lang;
+pub mod target;
 
 pub use config::{
     GenericConfig, KvFormat, LmHeadFormat, LoopConfig, ModelArch, ModelConfig, Qwen4Config,
     Qwen4LayerType, Qwen4RopeParameters, TextConfig, TokenIdOrList, TransformerConfig,
     WeightFormat, detect_model_arch, detect_model_arch_str,
 };
+pub use target::{CpuSimdKind, TargetSpec};

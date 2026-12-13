@@ -14,7 +14,7 @@ use std::{
 use anyhow::{bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use super::ir::{BufferKind, DEFAULT_BUFFER_ALIGN, ExecTarget, ModelGraph, TensorId};
+use super::ir::{BufferKind, DEFAULT_BUFFER_ALIGN, MemoryTier, ModelGraph, TensorId};
 
 /// Static byte placement of one activation tensor inside an [`ActivationArena`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,12 +154,24 @@ pub struct MemoryPlan {
     pub weight_bytes: usize,
     /// Parameter weights resident on the primary accelerator.
     pub device_weight_bytes: usize,
-    /// Parameter weights offloaded to host RAM for [`ExecTarget::CpuSimd`] execution.
+    /// Parameter weights offloaded to host RAM for offloaded execution (`CpuSimd` / `GpuUva` / `HybridDualBus`).
     pub cpu_offload_weight_bytes: usize,
-    /// Persistent recurrent / causal-convolution state bytes across `batch` streams.
+    /// Persistent recurrent / causal-convolution state bytes resident on device across `batch` streams.
     pub state_bytes: usize,
-    /// Persistent KV-cache bytes across `batch` streams.
+    /// Persistent KV-cache bytes resident on device across `batch` streams.
     pub kv_cache_bytes: usize,
+    /// Total bytes placed in [`MemoryTier::HostPinned`] (offloaded weights + host KV caches).
+    #[serde(default)]
+    pub host_pinned_bytes: usize,
+    /// Total bytes placed in [`MemoryTier::HostMmap`] (memory-mapped weights/tables, non-pinned).
+    #[serde(default)]
+    pub host_mmap_bytes: usize,
+    /// Total bytes placed in [`MemoryTier::Nvme`] (storage-tiered weights).
+    #[serde(default)]
+    pub nvme_bytes: usize,
+    /// Total bytes placed in [`MemoryTier::Unified`] (coherent CPU/GPU unified memory).
+    #[serde(default)]
+    pub unified_bytes: usize,
 }
 
 impl MemoryPlan {
@@ -232,6 +244,15 @@ impl MemoryPlan {
             "  total device     : {:>8.2} GiB",
             self.total_device_bytes() as f64 / GIB
         );
+        if self.host_pinned_bytes > 0 || self.host_mmap_bytes > 0 || self.nvme_bytes > 0 {
+            let _ = writeln!(
+                out,
+                "  host/storage     : {:>8.2} GiB pinned | {:>6.2} GiB mmap | {:>6.2} GiB nvme",
+                self.host_pinned_bytes as f64 / GIB,
+                self.host_mmap_bytes as f64 / GIB,
+                self.nvme_bytes as f64 / GIB
+            );
+        }
         let tier_str = [32.0_f64, 24.0, 16.0]
             .into_iter()
             .map(|gib| {
@@ -386,15 +407,16 @@ pub fn plan_memory(
     };
     arena.verify_no_overlap()?;
 
-    // 3. Classify parameter weights into device vs. CPU-SIMD offloaded pools.
+    // 3. Classify tensors across device VRAM and host/storage MemoryTiers.
     let mut used_on_device = vec![false; graph.tensors.len()];
-    let mut used_on_cpu = vec![false; graph.tensors.len()];
+    let mut used_on_host_offload = vec![false; graph.tensors.len()];
     for node in &graph.nodes {
-        let is_cpu = node.op.exec_target() == ExecTarget::CpuSimd;
+        let target = node.op.exec_target();
+        let is_offload = target.is_host_offload();
         for &in_id in &node.inputs {
             if graph.tensor(in_id).kind == BufferKind::Weight {
-                if is_cpu {
-                    used_on_cpu[in_id.index()] = true;
+                if is_offload {
+                    used_on_host_offload[in_id.index()] = true;
                 } else {
                     used_on_device[in_id.index()] = true;
                 }
@@ -406,24 +428,72 @@ pub fn plan_memory(
     let mut cpu_offload_weight_bytes = 0usize;
     let mut state_bytes = 0usize;
     let mut kv_cache_bytes = 0usize;
+    let mut host_pinned_bytes = 0usize;
+    let mut host_mmap_bytes = 0usize;
+    let mut nvme_bytes = 0usize;
+    let mut unified_bytes = 0usize;
 
     for desc in &graph.tensors {
         match desc.kind {
             BufferKind::Weight => {
                 let sz = desc.shape.byte_size(desc.dtype, 1, 1);
-                if used_on_cpu[desc.id.index()] && !used_on_device[desc.id.index()] {
-                    cpu_offload_weight_bytes = cpu_offload_weight_bytes.saturating_add(sz);
-                } else {
-                    device_weight_bytes = device_weight_bytes.saturating_add(sz);
+                match desc.placement {
+                    MemoryTier::HostPinned => {
+                        cpu_offload_weight_bytes = cpu_offload_weight_bytes.saturating_add(sz);
+                        host_pinned_bytes = host_pinned_bytes.saturating_add(sz);
+                    }
+                    MemoryTier::HostMmap => {
+                        cpu_offload_weight_bytes = cpu_offload_weight_bytes.saturating_add(sz);
+                        host_mmap_bytes = host_mmap_bytes.saturating_add(sz);
+                    }
+                    MemoryTier::Nvme => {
+                        cpu_offload_weight_bytes = cpu_offload_weight_bytes.saturating_add(sz);
+                        nvme_bytes = nvme_bytes.saturating_add(sz);
+                    }
+                    MemoryTier::Unified => {
+                        device_weight_bytes = device_weight_bytes.saturating_add(sz);
+                        unified_bytes = unified_bytes.saturating_add(sz);
+                    }
+                    MemoryTier::Vram => {
+                        if used_on_host_offload[desc.id.index()] && !used_on_device[desc.id.index()]
+                        {
+                            cpu_offload_weight_bytes = cpu_offload_weight_bytes.saturating_add(sz);
+                            host_pinned_bytes = host_pinned_bytes.saturating_add(sz);
+                        } else {
+                            device_weight_bytes = device_weight_bytes.saturating_add(sz);
+                        }
+                    }
                 }
             }
             BufferKind::RecurrentState => {
-                state_bytes =
-                    state_bytes.saturating_add(desc.shape.byte_size(desc.dtype, batch, seq_len));
+                let sz = desc.shape.byte_size(desc.dtype, batch, seq_len);
+                match desc.placement {
+                    MemoryTier::Vram => state_bytes = state_bytes.saturating_add(sz),
+                    MemoryTier::Unified => {
+                        state_bytes = state_bytes.saturating_add(sz);
+                        unified_bytes = unified_bytes.saturating_add(sz);
+                    }
+                    MemoryTier::HostPinned => {
+                        host_pinned_bytes = host_pinned_bytes.saturating_add(sz);
+                    }
+                    MemoryTier::HostMmap => host_mmap_bytes = host_mmap_bytes.saturating_add(sz),
+                    MemoryTier::Nvme => nvme_bytes = nvme_bytes.saturating_add(sz),
+                }
             }
             BufferKind::KvCache => {
-                kv_cache_bytes =
-                    kv_cache_bytes.saturating_add(desc.shape.byte_size(desc.dtype, batch, seq_len));
+                let sz = desc.shape.byte_size(desc.dtype, batch, seq_len);
+                match desc.placement {
+                    MemoryTier::Vram => kv_cache_bytes = kv_cache_bytes.saturating_add(sz),
+                    MemoryTier::Unified => {
+                        kv_cache_bytes = kv_cache_bytes.saturating_add(sz);
+                        unified_bytes = unified_bytes.saturating_add(sz);
+                    }
+                    MemoryTier::HostPinned => {
+                        host_pinned_bytes = host_pinned_bytes.saturating_add(sz);
+                    }
+                    MemoryTier::HostMmap => host_mmap_bytes = host_mmap_bytes.saturating_add(sz),
+                    MemoryTier::Nvme => nvme_bytes = nvme_bytes.saturating_add(sz),
+                }
             }
             BufferKind::Activation | BufferKind::Input | BufferKind::Output => {}
         }
@@ -443,6 +513,10 @@ pub fn plan_memory(
         cpu_offload_weight_bytes,
         state_bytes,
         kv_cache_bytes,
+        host_pinned_bytes,
+        host_mmap_bytes,
+        nvme_bytes,
+        unified_bytes,
     })
 }
 

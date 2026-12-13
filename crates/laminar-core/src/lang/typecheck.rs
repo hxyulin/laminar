@@ -66,6 +66,10 @@ pub fn typecheck_module(module: &LamModule) -> anyhow::Result<Vec<CheckedGraph>>
     reason = "Validates symbolic dims, parameter uniqueness, tensor shapes, quantization divisibility, and grid expressions together."
 )]
 pub fn typecheck_kernel(program: &KernelProgram) -> anyhow::Result<()> {
+    if let Some(tune) = &program.tune_space {
+        tune.validate_definitions(&program.name)?;
+    }
+
     let KernelBody::Custom(custom) = &program.body else {
         return Ok(());
     };

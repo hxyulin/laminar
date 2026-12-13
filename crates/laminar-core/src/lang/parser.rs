@@ -3,12 +3,13 @@
 //! Parses one or more `kernel` items into [`KernelProgram`] values with precise
 //! `line:col` [`ParseError`] diagnostics.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, str::FromStr as _};
 
 use crate::dsl::{
-    ArgRole, CustomKernelOp, EpilogueOp, InlineTarget, KernelArgSpec, KernelBody, KernelProgram,
-    LoadPolicy, MemLayout, MmaInst, OccupancyContract, PdlPolicy, PdlTrigger, QuantEncoding,
-    ReduceScope, TileSchedule,
+    ArgRole, BlockQuantSpec, CustomKernelOp, EpilogueOp, InlineTarget, KernelArgSpec, KernelBody,
+    KernelProgram, LoadPolicy, MemLayout, MmaInst, OccupancyContract, PdlPolicy, PdlTrigger,
+    QuantEncoding, QuantFormat, ReduceScope, TileSchedule, TuneBinOp, TuneConstraint, TuneExpr,
+    TuneParam, TuneSpace, TuneUnaryOp, TuneValue,
 };
 
 use super::{
@@ -233,7 +234,30 @@ impl Parser {
 
     fn expect_encoding(&mut self) -> Result<QuantEncoding, ParseError> {
         let (ident, span) = self.expect_ident("quantization encoding")?;
+        if ident == "BlockQuant" && self.at(&TokenKind::Lt) {
+            return self.parse_block_quant_encoding(span);
+        }
         parse_encoding(&ident, span)
+    }
+
+    fn parse_block_quant_encoding(&mut self, span: Span) -> Result<QuantEncoding, ParseError> {
+        self.expect(&TokenKind::Lt)?;
+        let (fmt_ident, fmt_span) = self.expect_ident("BlockQuant format")?;
+        let format = QuantFormat::from_str(&fmt_ident)
+            .map_err(|err| ParseError::new(fmt_span, err.to_string()))?;
+        let spec = if self.at(&TokenKind::Comma) {
+            self.bump();
+            let group_size = self.expect_u32("BlockQuant group_size")?;
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            }
+            BlockQuantSpec::from_format_and_group(format, group_size)
+                .map_err(|err| ParseError::new(span, err.to_string()))?
+        } else {
+            format.default_spec()
+        };
+        self.expect(&TokenKind::Gt)?;
+        Ok(spec.to_quant_encoding())
     }
 
     fn parse_string_list(&mut self, what: &str) -> Result<Vec<String>, ParseError> {
@@ -289,11 +313,12 @@ impl Parser {
         let mut smem: Option<usize> = None;
         let mut schedule: Option<TileSchedule> = None;
         let mut epilogue: Option<Vec<EpilogueOp>> = None;
+        let mut tune_space: Option<TuneSpace> = None;
         let mut targets: BTreeMap<String, InlineTarget> = BTreeMap::new();
 
         while !self.at(&TokenKind::RBrace) {
             let (kw, kw_span) = self.expect_ident(
-                "kernel member (`op`, `grid`, `smem`, `schedule`, `epilogue`, or `intrinsic`)",
+                "kernel member (`op`, `grid`, `smem`, `schedule`, `epilogue`, `tune`, or `intrinsic`)",
             )?;
             match kw.as_str() {
                 "op" => {
@@ -357,6 +382,15 @@ impl Parser {
                     }
                     epilogue = Some(self.parse_epilogue_block()?);
                 }
+                "tune" => {
+                    if tune_space.is_some() {
+                        return Err(ParseError::new(
+                            kw_span,
+                            format!("duplicate `tune` block in kernel `{name}`"),
+                        ));
+                    }
+                    tune_space = Some(self.parse_tune_block()?);
+                }
                 "intrinsic" => {
                     let (key, target, key_span) = self.parse_intrinsic_block()?;
                     if targets.insert(key.clone(), target).is_some() {
@@ -370,7 +404,7 @@ impl Parser {
                     return Err(ParseError::new(
                         kw_span,
                         format!(
-                            "unexpected kernel member `{other}`; expected `op`, `grid`, `smem`, `schedule`, `epilogue`, or `intrinsic`"
+                            "unexpected kernel member `{other}`; expected `op`, `grid`, `smem`, `schedule`, `epilogue`, `tune`, or `intrinsic`"
                         ),
                     ));
                 }
@@ -461,6 +495,7 @@ impl Parser {
             body,
             schedule,
             epilogue: epilogue.unwrap_or_default(),
+            tune_space,
             description: attrs.doc.unwrap_or_default(),
         })
     }
@@ -1140,6 +1175,13 @@ impl Parser {
                 self.bump();
                 Ok(GraphAttrValue::Bool(b))
             }
+            TokenKind::Ident(ref s)
+                if s == "BlockQuant" && self.peek_next().kind == TokenKind::Lt =>
+            {
+                self.bump();
+                let enc = self.parse_block_quant_encoding(tok.span)?;
+                Ok(GraphAttrValue::Encoding(enc))
+            }
             TokenKind::Ident(ref s) if parse_encoding(s, tok.span).is_ok() => {
                 let enc = parse_encoding(s, tok.span)?;
                 self.bump();
@@ -1548,16 +1590,33 @@ impl Parser {
                     fspan,
                 )?,
                 "tile" => {
-                    self.expect(&TokenKind::LParen)?;
-                    let tm = self.expect_u32("tile_m")?;
-                    self.expect(&TokenKind::Comma)?;
-                    let tn = self.expect_u32("tile_n")?;
-                    self.expect(&TokenKind::Comma)?;
-                    let tk = self.expect_u32("tile_k")?;
-                    if self.at(&TokenKind::Comma) {
+                    let (tm, tn, tk) = if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "Tile")
+                    {
                         self.bump();
-                    }
-                    self.expect(&TokenKind::RParen)?;
+                        self.expect(&TokenKind::Lt)?;
+                        let tm = self.expect_u32("tile_m")?;
+                        self.expect(&TokenKind::Comma)?;
+                        let tn = self.expect_u32("tile_n")?;
+                        self.expect(&TokenKind::Comma)?;
+                        let tk = self.expect_u32("tile_k")?;
+                        if self.at(&TokenKind::Comma) {
+                            self.bump();
+                        }
+                        self.expect(&TokenKind::Gt)?;
+                        (tm, tn, tk)
+                    } else {
+                        self.expect(&TokenKind::LParen)?;
+                        let tm = self.expect_u32("tile_m")?;
+                        self.expect(&TokenKind::Comma)?;
+                        let tn = self.expect_u32("tile_n")?;
+                        self.expect(&TokenKind::Comma)?;
+                        let tk = self.expect_u32("tile_k")?;
+                        if self.at(&TokenKind::Comma) {
+                            self.bump();
+                        }
+                        self.expect(&TokenKind::RParen)?;
+                        (tm, tn, tk)
+                    };
                     set_once(&mut tile, (tm, tn, tk), "tile", fspan)?;
                 }
                 "split_k" => set_once(&mut split_k, self.expect_u32("split_k")?, "split_k", fspan)?,
@@ -1722,6 +1781,231 @@ impl Parser {
         }
         self.expect(&TokenKind::RBrace)?;
         Ok(ops)
+    }
+
+    fn parse_tune_block(&mut self) -> Result<TuneSpace, ParseError> {
+        self.expect(&TokenKind::LBrace)?;
+        let mut params = Vec::new();
+        let mut constraints = Vec::new();
+
+        while !self.at(&TokenKind::RBrace) {
+            let (ident, _span) = self.expect_ident("tune parameter name or `where`")?;
+            if ident == "where" {
+                let expr = self.parse_tune_expr()?;
+                self.expect(&TokenKind::Semi)?;
+                constraints.push(TuneConstraint::new(expr));
+            } else {
+                self.expect_keyword("in")?;
+                self.expect(&TokenKind::LBracket)?;
+                let mut values = Vec::new();
+                while !self.at(&TokenKind::RBracket) {
+                    values.push(self.parse_tune_value()?);
+                    if self.at(&TokenKind::Comma) {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RBracket)?;
+                let default = if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "default")
+                {
+                    self.bump();
+                    Some(self.parse_tune_value()?)
+                } else {
+                    None
+                };
+                self.expect(&TokenKind::Semi)?;
+                params.push(TuneParam {
+                    name: ident,
+                    values,
+                    default,
+                });
+            }
+        }
+        self.expect(&TokenKind::RBrace)?;
+        Ok(TuneSpace {
+            params,
+            constraints,
+        })
+    }
+
+    fn parse_tune_value(&mut self) -> Result<TuneValue, ParseError> {
+        if self.at(&TokenKind::Minus) {
+            let minus_span = self.bump().span;
+            let (n, span) = self.expect_u64("negative integer tune value")?;
+            let signed = i64::try_from(n).map_err(|_| {
+                ParseError::new(span, format!("tune integer literal `-{n}` overflows i64"))
+            })?;
+            let _ = minus_span;
+            return Ok(TuneValue::Int(-signed));
+        }
+        let tok = self.peek().clone();
+        match tok.kind {
+            TokenKind::Int(n) => {
+                self.bump();
+                let signed = i64::try_from(n).map_err(|_| {
+                    ParseError::new(
+                        tok.span,
+                        format!("tune integer literal `{n}` overflows i64"),
+                    )
+                })?;
+                Ok(TuneValue::Int(signed))
+            }
+            TokenKind::Ident(s) => {
+                self.bump();
+                match s.as_str() {
+                    "true" => Ok(TuneValue::Bool(true)),
+                    "false" => Ok(TuneValue::Bool(false)),
+                    _ => Ok(TuneValue::Ident(s)),
+                }
+            }
+            _ => Err(ParseError::new(
+                tok.span,
+                format!(
+                    "expected tune value (integer, bool, or identifier), found {}",
+                    tok.kind.describe()
+                ),
+            )),
+        }
+    }
+
+    fn parse_tune_expr(&mut self) -> Result<TuneExpr, ParseError> {
+        self.parse_tune_or()
+    }
+
+    fn parse_tune_or(&mut self) -> Result<TuneExpr, ParseError> {
+        let mut lhs = self.parse_tune_and()?;
+        while self.at(&TokenKind::OrOr) {
+            self.bump();
+            let rhs = self.parse_tune_and()?;
+            lhs = TuneExpr::binary(TuneBinOp::Or, lhs, rhs);
+        }
+        Ok(lhs)
+    }
+
+    fn parse_tune_and(&mut self) -> Result<TuneExpr, ParseError> {
+        let mut lhs = self.parse_tune_cmp()?;
+        while self.at(&TokenKind::AndAnd) {
+            self.bump();
+            let rhs = self.parse_tune_cmp()?;
+            lhs = TuneExpr::binary(TuneBinOp::And, lhs, rhs);
+        }
+        Ok(lhs)
+    }
+
+    fn parse_tune_cmp(&mut self) -> Result<TuneExpr, ParseError> {
+        let lhs = self.parse_tune_add()?;
+        let op = match self.peek().kind {
+            TokenKind::EqEq => Some(TuneBinOp::Eq),
+            TokenKind::BangEq => Some(TuneBinOp::Ne),
+            TokenKind::Lt => Some(TuneBinOp::Lt),
+            TokenKind::Le => Some(TuneBinOp::Le),
+            TokenKind::Gt => Some(TuneBinOp::Gt),
+            TokenKind::Ge => Some(TuneBinOp::Ge),
+            _ => None,
+        };
+        if let Some(op) = op {
+            self.bump();
+            let rhs = self.parse_tune_add()?;
+            Ok(TuneExpr::binary(op, lhs, rhs))
+        } else {
+            Ok(lhs)
+        }
+    }
+
+    fn parse_tune_add(&mut self) -> Result<TuneExpr, ParseError> {
+        let mut lhs = self.parse_tune_mul()?;
+        loop {
+            let op = match self.peek().kind {
+                TokenKind::Plus => Some(TuneBinOp::Add),
+                TokenKind::Minus => Some(TuneBinOp::Sub),
+                _ => None,
+            };
+            if let Some(op) = op {
+                self.bump();
+                let rhs = self.parse_tune_mul()?;
+                lhs = TuneExpr::binary(op, lhs, rhs);
+            } else {
+                break;
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_tune_mul(&mut self) -> Result<TuneExpr, ParseError> {
+        let mut lhs = self.parse_tune_unary()?;
+        loop {
+            let op = match self.peek().kind {
+                TokenKind::Star => Some(TuneBinOp::Mul),
+                TokenKind::Slash => Some(TuneBinOp::Div),
+                TokenKind::Percent => Some(TuneBinOp::Mod),
+                _ => None,
+            };
+            if let Some(op) = op {
+                self.bump();
+                let rhs = self.parse_tune_unary()?;
+                lhs = TuneExpr::binary(op, lhs, rhs);
+            } else {
+                break;
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_tune_unary(&mut self) -> Result<TuneExpr, ParseError> {
+        if self.at(&TokenKind::Bang) {
+            self.bump();
+            let inner = self.parse_tune_unary()?;
+            return Ok(TuneExpr::unary(TuneUnaryOp::Not, inner));
+        }
+        if self.at(&TokenKind::Minus) {
+            self.bump();
+            let inner = self.parse_tune_unary()?;
+            return Ok(TuneExpr::unary(TuneUnaryOp::Neg, inner));
+        }
+        self.parse_tune_primary()
+    }
+
+    fn parse_tune_primary(&mut self) -> Result<TuneExpr, ParseError> {
+        let tok = self.peek().clone();
+        match tok.kind {
+            TokenKind::LParen => {
+                self.bump();
+                let inner = self.parse_tune_expr()?;
+                self.expect(&TokenKind::RParen)?;
+                Ok(inner)
+            }
+            TokenKind::Int(n) => {
+                self.bump();
+                let signed = i64::try_from(n).map_err(|_| {
+                    ParseError::new(
+                        tok.span,
+                        format!("tune integer literal `{n}` overflows i64"),
+                    )
+                })?;
+                Ok(TuneExpr::lit(TuneValue::Int(signed)))
+            }
+            TokenKind::Ident(s) => {
+                self.bump();
+                match s.as_str() {
+                    "true" => Ok(TuneExpr::lit(TuneValue::Bool(true))),
+                    "false" => Ok(TuneExpr::lit(TuneValue::Bool(false))),
+                    "target" if self.at(&TokenKind::Dot) => {
+                        self.bump();
+                        let (prop, _) = self.expect_ident("target hardware property")?;
+                        Ok(TuneExpr::target_prop(prop))
+                    }
+                    _ => Ok(TuneExpr::param(s)),
+                }
+            }
+            _ => Err(ParseError::new(
+                tok.span,
+                format!(
+                    "expected tune constraint expression, found {}",
+                    tok.kind.describe()
+                ),
+            )),
+        }
     }
 
     fn parse_intrinsic_block(&mut self) -> Result<(String, InlineTarget, Span), ParseError> {

@@ -9,7 +9,13 @@ use std::{collections::BTreeMap, fmt};
 use anyhow::{bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::dsl::QuantEncoding;
+use crate::dsl::{BlockQuantSpec, QuantEncoding, TileLayout};
+
+/// Re-exported first-class `BlockQuant<format, group>` descriptor for `.lam` type annotations.
+pub type BlockQuantType = BlockQuantSpec;
+
+/// Re-exported first-class `Tile<M, N, K>` layout descriptor for `.lam` schedule annotations.
+pub type TileType = TileLayout;
 
 /// Symbolic integer dimension expression used in tensor shapes and launch grids.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

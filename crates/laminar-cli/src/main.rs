@@ -12,9 +12,11 @@ use std::{
 use anyhow::{Context as _, bail, ensure};
 use clap::{Arg, ArgAction, Command, ValueHint, value_parser};
 use laminar_core::{
-    ModelConfig,
+    ModelConfig, TargetSpec,
     codegen_rust::{HostCodegenTarget, emit_rust_bindings},
-    dsl::{KernelBody, KernelProgram, KernelStdlib, TargetArch},
+    dsl::{
+        KernelBody, KernelProgram, KernelStdlib, LaminarManifest, TargetArch, schedule_context_for,
+    },
     graph,
     lang::{
         LamModule, format_lam_module, lower_checked_graph_to_ir, parse_lam, parse_lam_module,
@@ -262,7 +264,243 @@ fn command() -> Command {
                         .help("Exclude specific kernel name(s) from bundle emission"),
                 ),
             graph_command(),
+            targets_command(),
+            solve_command(),
+            inspect_command(),
+            manifest_command(),
         ])
+}
+
+fn inspect_command() -> Command {
+    Command::new("inspect")
+        .about("Inspect kernel schedules, declared tune { ... } spaces, and hardware-pruned legal points")
+        .arg(
+            Arg::new("spec")
+                .value_name("FILE_OR_NAME")
+                .help("Path to a .lam file or a KernelStdlib program name")
+                .required(true),
+        )
+        .arg(
+            Arg::new("kernel")
+                .long("kernel")
+                .value_name("NAME")
+                .help("Filter inspection to a specific kernel name or #[entry] symbol"),
+        )
+        .arg(
+            Arg::new("target")
+                .long("target")
+                .value_name("PRESET")
+                .value_parser(value_parser!(TargetSpec))
+                .help("TargetSpec hardware preset for pruning where constraints (e.g. rtx5090, rtx4090, metal-m5-max)"),
+        )
+        .arg(
+            Arg::new("tune_json")
+                .long("tune-json")
+                .action(ArgAction::SetTrue)
+                .help("Emit structured tune-space and pruned valid schedule points as JSON"),
+        )
+        .arg(
+            Arg::new("max_points")
+                .long("max-points")
+                .value_name("N")
+                .default_value("4096")
+                .value_parser(value_parser!(usize))
+                .help("Maximum number of valid schedule points to enumerate per kernel"),
+        )
+        .arg(stdlib_arg())
+}
+
+fn manifest_command() -> Command {
+    Command::new("manifest")
+        .about(
+            "Build a multi-target AOT LaminarManifest JSON and optional typed Rust dispatch table",
+        )
+        .arg(
+            Arg::new("files")
+                .value_name("FILE")
+                .value_hint(ValueHint::FilePath)
+                .value_parser(value_parser!(PathBuf))
+                .help("One or more .lam source files")
+                .num_args(1..)
+                .required(true),
+        )
+        .arg(
+            Arg::new("targets")
+                .long("targets")
+                .value_name("T1,T2,...")
+                .value_delimiter(',')
+                .num_args(1..)
+                .action(ArgAction::Append)
+                .required(true)
+                .help("Comma-separated TargetSpec presets (e.g. rtx5090,rtx4090,metal-m5-max)"),
+        )
+        .arg(
+            Arg::new("vram_tier")
+                .long("vram-tier")
+                .value_name("TIER")
+                .help(
+                    "Explicit VRAM tier label (e.g. any, 32gb, 24gb, 16gb); defaults to auto/any",
+                ),
+        )
+        .arg(
+            Arg::new("out")
+                .long("out")
+                .value_name("MANIFEST_JSON")
+                .value_hint(ValueHint::FilePath)
+                .value_parser(value_parser!(PathBuf))
+                .required(true)
+                .help("Destination path for the generated LaminarManifest JSON"),
+        )
+        .arg(
+            Arg::new("emit_rust")
+                .long("emit-rust")
+                .value_name("DISPATCH_RS")
+                .value_hint(ValueHint::FilePath)
+                .value_parser(value_parser!(PathBuf))
+                .help(
+                    "Optional destination path for the generated typed Rust dispatch table module",
+                ),
+        )
+        .arg(
+            Arg::new("struct_name")
+                .long("struct")
+                .value_name("IDENT")
+                .default_value("Laminar")
+                .help("Base struct identifier prefix for --emit-rust (emits <IDENT>Dispatch)"),
+        )
+        .arg(
+            Arg::new("only_entry")
+                .long("only")
+                .value_name("NAME")
+                .action(ArgAction::Append)
+                .help("Restrict manifest generation to specific kernel name(s)"),
+        )
+        .arg(
+            Arg::new("exclude_entry")
+                .long("exclude")
+                .value_name("NAME")
+                .action(ArgAction::Append)
+                .help("Exclude specific kernel name(s) from manifest generation"),
+        )
+}
+
+fn targets_command() -> Command {
+    Command::new("targets")
+        .about("List built-in TargetSpec hardware presets and compute/memory/bandwidth parameters")
+        .arg(
+            Arg::new("json")
+                .long("json")
+                .action(ArgAction::SetTrue)
+                .help("Emit all built-in TargetSpec presets as JSON"),
+        )
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Declarative clap CLI options for laminar solve."
+)]
+fn solve_command() -> Command {
+    Command::new("solve")
+        .about("Solve VRAM-budget, quantization, and hybrid CPU-SIMD/PCIe-UVA offload plans for any model & hardware target")
+        .arg(
+            Arg::new("model")
+                .value_name("CONFIG_JSON_OR_PRESET")
+                .help("Path to config.json / model directory, or built-in preset (qwen4-35b-a3b, llama3-8b, qwen3-30b-a3b, qwen3-4b, inkling2-mini)")
+                .required(true),
+        )
+        .arg(
+            Arg::new("target")
+                .long("target")
+                .value_name("PRESET")
+                .default_value("rtx5090")
+                .value_parser(value_parser!(TargetSpec))
+                .help("Target hardware preset (run `laminar targets` to list all presets)"),
+        )
+        .arg(
+            Arg::new("vram_gib")
+                .long("vram-gib")
+                .value_name("F64")
+                .value_parser(value_parser!(f64))
+                .help("Override total device VRAM capacity in GiB (e.g. 16, 24, 12, 8)"),
+        )
+        .arg(
+            Arg::new("host_ram_gib")
+                .long("host-ram-gib")
+                .value_name("F64")
+                .value_parser(value_parser!(f64))
+                .help("Override host system RAM capacity in GiB"),
+        )
+        .arg(
+            Arg::new("pcie_bw")
+                .long("pcie-bw")
+                .value_name("F64")
+                .value_parser(value_parser!(f64))
+                .help("Override effective PCIe / UVA bandwidth in GB/s"),
+        )
+        .arg(
+            Arg::new("cpu_bw")
+                .long("cpu-bw")
+                .value_name("F64")
+                .value_parser(value_parser!(f64))
+                .help("Override effective host CPU DDR bandwidth in GB/s"),
+        )
+        .arg(
+            Arg::new("hbm_bw")
+                .long("hbm-bw")
+                .value_name("F64")
+                .value_parser(value_parser!(f64))
+                .help("Override effective device HBM/GDDR bandwidth in GB/s"),
+        )
+        .arg(
+            Arg::new("batch")
+                .long("batch")
+                .value_name("N")
+                .default_value("1")
+                .value_parser(value_parser!(usize))
+                .help("Concurrent decode batch / stream count"),
+        )
+        .arg(
+            Arg::new("context")
+                .long("context")
+                .value_name("N")
+                .default_value("4096")
+                .value_parser(value_parser!(usize))
+                .help("Target KV-cache context length in tokens"),
+        )
+        .arg(
+            Arg::new("top")
+                .long("top")
+                .value_name("N")
+                .default_value("8")
+                .value_parser(value_parser!(usize))
+                .help("Number of top ranked plans to display in table output"),
+        )
+        .arg(
+            Arg::new("dual_bus")
+                .long("dual-bus")
+                .action(ArgAction::SetTrue)
+                .help("Enable simultaneous CPU-SIMD (DDR) + GPU-UVA (PCIe) hybrid dual-bus offload splits"),
+        )
+        .arg(
+            Arg::new("mtp")
+                .long("mtp")
+                .action(ArgAction::SetTrue)
+                .help("Include Multi-Token Prediction (MTP) speculative head candidates when supported"),
+        )
+        .arg(
+            Arg::new("safety_margin")
+                .long("safety-margin")
+                .value_name("F64")
+                .default_value("0.75")
+                .value_parser(value_parser!(f64))
+                .help("VRAM safety margin reserved below usable VRAM in GiB"),
+        )
+        .arg(
+            Arg::new("json")
+                .long("json")
+                .action(ArgAction::SetTrue)
+                .help("Emit full SolveResult (candidates + Pareto frontier) as JSON"),
+        )
 }
 
 fn graph_command() -> Command {
@@ -480,6 +718,100 @@ fn main() -> ExitCode {
                 json: sub_m.get_flag("json"),
             };
             run_graph(&model, opts)
+        }
+        "targets" => {
+            let json = sub_m.get_flag("json");
+            run_targets(json)
+        }
+        "solve" => {
+            let model = sub_m
+                .remove_one::<String>("model")
+                .expect("model preset or config path is required");
+            let mut target = sub_m
+                .remove_one::<TargetSpec>("target")
+                .unwrap_or_else(|| TargetSpec::from_preset("rtx5090").expect("rtx5090 preset"));
+            if let Some(host_ram) = sub_m.remove_one::<f64>("host_ram_gib") {
+                target = target.with_host_ram_gib(host_ram);
+            }
+            if let Some(pcie_bw) = sub_m.remove_one::<f64>("pcie_bw") {
+                target = target.with_pcie_bw_gbs(pcie_bw);
+            }
+            if let Some(cpu_bw) = sub_m.remove_one::<f64>("cpu_bw") {
+                target = target.with_cpu_ddr_bw_gbs(cpu_bw);
+            }
+            if let Some(hbm_bw) = sub_m.remove_one::<f64>("hbm_bw") {
+                target = target.with_hbm_bw_gbs(hbm_bw);
+            }
+            let opts = SolveCliOptions {
+                target,
+                vram_budget_gib: sub_m.remove_one::<f64>("vram_gib"),
+                batch: sub_m.remove_one::<usize>("batch").unwrap_or(1),
+                context_len: sub_m.remove_one::<usize>("context").unwrap_or(4096),
+                top: sub_m.remove_one::<usize>("top").unwrap_or(8),
+                allow_dual_bus: sub_m.get_flag("dual_bus"),
+                allow_mtp: sub_m.get_flag("mtp"),
+                safety_margin_gib: sub_m
+                    .remove_one::<f64>("safety_margin")
+                    .unwrap_or(graph::DEFAULT_SAFETY_MARGIN_GIB),
+                json: sub_m.get_flag("json"),
+            };
+            run_solve(&model, opts)
+        }
+        "inspect" => {
+            let stdlib_dir = sub_m.remove_one::<PathBuf>("stdlib");
+            let spec = sub_m
+                .remove_one::<String>("spec")
+                .expect("spec argument is required");
+            let kernel = sub_m.remove_one::<String>("kernel");
+            let target = sub_m.remove_one::<TargetSpec>("target");
+            let tune_json = sub_m.get_flag("tune_json");
+            let max_points = sub_m.remove_one::<usize>("max_points").unwrap_or(4096);
+            load_stdlib(stdlib_dir.as_deref()).and_then(|stdlib| {
+                run_inspect(
+                    &stdlib,
+                    &spec,
+                    kernel.as_deref(),
+                    target.as_ref(),
+                    tune_json,
+                    max_points,
+                )
+            })
+        }
+        "manifest" => {
+            let files: Vec<PathBuf> = sub_m
+                .remove_many::<PathBuf>("files")
+                .expect("at least one file argument is required")
+                .collect();
+            let target_strs: Vec<String> = sub_m
+                .remove_many::<String>("targets")
+                .expect("--targets is required")
+                .collect();
+            let vram_tier = sub_m.remove_one::<String>("vram_tier");
+            let out_path = sub_m
+                .remove_one::<PathBuf>("out")
+                .expect("--out is required");
+            let emit_rust = sub_m.remove_one::<PathBuf>("emit_rust");
+            let struct_name = sub_m
+                .remove_one::<String>("struct_name")
+                .unwrap_or_else(|| "Laminar".to_owned());
+            let only: Vec<String> = sub_m
+                .remove_many::<String>("only_entry")
+                .map(Iterator::collect)
+                .unwrap_or_default();
+            let exclude: Vec<String> = sub_m
+                .remove_many::<String>("exclude_entry")
+                .map(Iterator::collect)
+                .unwrap_or_default();
+            run_manifest(
+                &files,
+                &target_strs,
+                vram_tier.as_deref(),
+                &out_path,
+                emit_rust.as_deref(),
+                &struct_name,
+                &only,
+                &exclude,
+            )
         }
         other => unreachable!("clap accepted unknown subcommand {other}"),
     };
@@ -981,6 +1313,358 @@ fn run_graph(path: &Path, opts: GraphPlanOptions) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn run_targets(json: bool) -> anyhow::Result<()> {
+    let presets = TargetSpec::presets();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&presets)?);
+        return Ok(());
+    }
+    println!("Laminar Built-in TargetSpec Presets ({}):", presets.len());
+    println!(
+        "  {:<13} {:<11} {:>4} {:>5} {:>6} {:>7} {:>8} {:>6} {:>6} {:>6} {:<10} features",
+        "id",
+        "arch",
+        "SMs",
+        "L2MB",
+        "vramG",
+        "usable",
+        "hbmGB/s",
+        "pcie",
+        "ramG",
+        "ddr",
+        "cpu_simd",
+    );
+    println!("  {}", "-".repeat(108));
+    for t in &presets {
+        println!(
+            "  {:<13} {:<11} {:>4} {:>5} {:>6.1} {:>7.1} {:>8.1} {:>6.1} {:>6.1} {:>6.1} {:<10} {}",
+            t.id,
+            t.arch.as_str(),
+            t.sm_count,
+            t.l2_bytes / (1024 * 1024),
+            t.vram_gib,
+            t.usable_vram_gib,
+            t.hbm_bw_gbs,
+            t.pcie_bw_gbs,
+            t.host_ram_gib,
+            t.cpu_ddr_bw_gbs,
+            t.cpu_simd.label(),
+            t.feature_summary(),
+        );
+    }
+    Ok(())
+}
+
+struct SolveCliOptions {
+    target: TargetSpec,
+    vram_budget_gib: Option<f64>,
+    batch: usize,
+    context_len: usize,
+    top: usize,
+    allow_dual_bus: bool,
+    allow_mtp: bool,
+    safety_margin_gib: f64,
+    json: bool,
+}
+
+fn resolve_model_profile(spec: &str) -> anyhow::Result<graph::ModelMemoryProfile> {
+    if let Some(cfg) = graph::model_config_preset(spec) {
+        return Ok(graph::ModelMemoryProfile::from_config(&cfg));
+    }
+    let path = Path::new(spec);
+    if path.exists() {
+        let cfg = ModelConfig::load(path)?;
+        return Ok(graph::ModelMemoryProfile::from_config(&cfg));
+    }
+    bail!(
+        "unknown model preset or missing config path {spec:?}; built-in presets: {}",
+        graph::MODEL_PRESET_NAMES.join(", ")
+    )
+}
+
+fn run_solve(model_spec: &str, opts: SolveCliOptions) -> anyhow::Result<()> {
+    let model_stats = resolve_model_profile(model_spec)?;
+    let req = graph::SolveRequest {
+        target: opts.target,
+        vram_budget_gib: opts.vram_budget_gib,
+        model_stats,
+        batch: opts.batch,
+        context_len: opts.context_len,
+        allow_mtp: opts.allow_mtp,
+        allow_dual_bus: opts.allow_dual_bus,
+        safety_margin_gib: opts.safety_margin_gib,
+    };
+    let mut result = graph::solve_offload(&req)?;
+    if opts.json {
+        if opts.top > 0 && result.candidates.len() > opts.top {
+            result.candidates.truncate(opts.top);
+        }
+        println!("{}", serde_json::to_string_pretty(&result)?);
+        return Ok(());
+    }
+    print!("{}", graph::format_solve_table(&result, opts.top));
+    Ok(())
+}
+
+fn kernel_entry_symbol(program: &KernelProgram) -> &str {
+    match &program.body {
+        KernelBody::Custom(custom) => custom.op_name.as_str(),
+        _ => program.name.as_str(),
+    }
+}
+
+fn load_programs_for_inspect(
+    stdlib: &KernelStdlib,
+    spec: &str,
+    kernel_filter: Option<&str>,
+) -> anyhow::Result<Vec<KernelProgram>> {
+    let mut programs = if Path::new(spec).is_file() {
+        let module = parse_lam_module_file(Path::new(spec))?;
+        typecheck_module(&module)?;
+        module.kernels
+    } else if let Some(prog) = stdlib.get(spec) {
+        vec![prog.clone()]
+    } else {
+        bail!(
+            "unknown stdlib kernel or missing .lam file {spec:?}; run `laminar list` to see available programs"
+        );
+    };
+
+    if let Some(wanted) = kernel_filter {
+        programs.retain(|p| p.name == wanted || kernel_entry_symbol(p) == wanted);
+        ensure!(!programs.is_empty(), "{spec}: kernel `{wanted}` not found");
+    }
+
+    ensure!(
+        !programs.is_empty(),
+        "{spec}: no `kernel` definitions found to inspect"
+    );
+    Ok(programs)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Formats human-readable inspection summaries or structured --tune-json output."
+)]
+fn run_inspect(
+    stdlib: &KernelStdlib,
+    spec: &str,
+    kernel_filter: Option<&str>,
+    target: Option<&TargetSpec>,
+    tune_json: bool,
+    max_points: usize,
+) -> anyhow::Result<()> {
+    let programs = load_programs_for_inspect(stdlib, spec, kernel_filter)?;
+
+    if tune_json {
+        let target_json = target.map(|t| {
+            serde_json::json!({
+                "id": t.id,
+                "name": t.name,
+                "arch": t.arch.as_str(),
+                "max_smem_per_block": t.max_smem_per_block,
+                "sm_count": t.sm_count,
+                "subgroup_size": t.subgroup_size,
+                "l2_bytes": t.l2_bytes,
+                "pdl_overlap": t.pdl_overlap,
+                "native_fp4_mma": t.native_fp4_mma,
+                "native_fp8_mma": t.native_fp8_mma,
+                "tma": t.tma,
+                "unified_memory": t.unified_memory,
+            })
+        });
+
+        let mut kernels_json = Vec::with_capacity(programs.len());
+        for prog in &programs {
+            let entry_sym = kernel_entry_symbol(prog);
+            let ctx = schedule_context_for(&prog.schedule, &prog.body);
+            if let Some(tune) = &prog.tune_space {
+                let cartesian = tune.total_cartesian_size();
+                let probe_limit = max_points.saturating_add(1);
+                let mut valid = tune.enumerate_valid_with_context(Some(&ctx), target, probe_limit);
+                let truncated = valid.len() > max_points;
+                if truncated {
+                    valid.truncate(max_points);
+                }
+                let constraints: Vec<String> =
+                    tune.constraints.iter().map(ToString::to_string).collect();
+                kernels_json.push(serde_json::json!({
+                    "kernel_name": prog.name,
+                    "entry_symbol": entry_sym,
+                    "op": prog.body.kind_name(),
+                    "has_tune_space": true,
+                    "params": tune.params,
+                    "constraints": constraints,
+                    "cartesian_size": cartesian,
+                    "valid_count": valid.len(),
+                    "truncated": truncated,
+                    "valid_points": valid,
+                }));
+            } else {
+                kernels_json.push(serde_json::json!({
+                    "kernel_name": prog.name,
+                    "entry_symbol": entry_sym,
+                    "op": prog.body.kind_name(),
+                    "has_tune_space": false,
+                    "params": [],
+                    "constraints": [],
+                    "cartesian_size": 0,
+                    "valid_count": 0,
+                    "truncated": false,
+                    "valid_points": [],
+                }));
+            }
+        }
+
+        let payload = serde_json::json!({
+            "source": spec,
+            "target": target_json,
+            "kernels": kernels_json,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+
+    if let Some(t) = target {
+        println!(
+            "Target: {} ({}, smem={} KiB, SMs={}, subgroup={}, features={})",
+            t.id,
+            t.arch.as_str(),
+            t.max_smem_per_block / 1024,
+            t.sm_count,
+            t.subgroup_size,
+            t.feature_summary(),
+        );
+    } else {
+        println!(
+            "Target: <none> (pass --target <preset> to evaluate target.* hardware constraints)"
+        );
+    }
+
+    for prog in &programs {
+        let smem = prog.schedule.estimate_smem_bytes(&prog.body);
+        println!(
+            "\nkernel {} (op={}, entry={}, threads={}, tile=({}, {}, {}), min_blocks={}, pdl={}, est_smem={}B)",
+            prog.name,
+            prog.body.kind_name(),
+            kernel_entry_symbol(prog),
+            prog.schedule.block_threads,
+            prog.schedule.tile_m,
+            prog.schedule.tile_n,
+            prog.schedule.tile_k,
+            prog.schedule.occupancy.min_blocks_per_sm,
+            prog.schedule.pdl.enabled,
+            smem,
+        );
+        let Some(tune) = &prog.tune_space else {
+            println!("  tune space: <none>");
+            continue;
+        };
+        println!("  tune parameters ({}):", tune.params.len());
+        for p in &tune.params {
+            let vals: Vec<String> = p.values.iter().map(ToString::to_string).collect();
+            if let Some(def) = &p.default {
+                println!("    {} in [{}] (default {})", p.name, vals.join(", "), def);
+            } else {
+                println!("    {} in [{}]", p.name, vals.join(", "));
+            }
+        }
+        if !tune.constraints.is_empty() {
+            println!("  where constraints ({}):", tune.constraints.len());
+            for c in &tune.constraints {
+                println!("    where {c};");
+            }
+        }
+        let ctx = schedule_context_for(&prog.schedule, &prog.body);
+        let cartesian = tune.total_cartesian_size();
+        let probe_limit = max_points.saturating_add(1);
+        let valid = tune.enumerate_valid_with_context(Some(&ctx), target, probe_limit);
+        let truncated = valid.len() > max_points;
+        let shown = valid.len().min(max_points);
+        let target_label = target.map_or("unconstrained", |t| t.id.as_str());
+        println!(
+            "  schedule space: cartesian={cartesian}, valid({target_label})={shown}{}",
+            if truncated { "+" } else { "" }
+        );
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI manifest entrypoint forwards parsed file, target, tier, and output options."
+)]
+fn run_manifest(
+    files: &[PathBuf],
+    target_strs: &[String],
+    vram_tier: Option<&str>,
+    out_path: &Path,
+    emit_rust_path: Option<&Path>,
+    struct_name: &str,
+    only: &[String],
+    exclude: &[String],
+) -> anyhow::Result<()> {
+    let module = parse_lam_modules(files, only, exclude)?;
+    typecheck_module(&module)?;
+    ensure!(
+        !module.kernels.is_empty(),
+        "no `kernel` definitions matched for manifest generation"
+    );
+
+    let mut targets = Vec::with_capacity(target_strs.len());
+    for raw in target_strs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let spec: TargetSpec = trimmed.parse()?;
+        targets.push(spec);
+    }
+    ensure!(
+        !targets.is_empty(),
+        "--targets must specify at least one valid preset"
+    );
+
+    let manifest = LaminarManifest::from_programs(&module.kernels, &targets, vram_tier)?;
+    let json = manifest.to_json_pretty()?;
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("creating parent directory {}", parent.display()))?;
+    }
+    fs::write(out_path, &json)
+        .with_context(|| format!("writing manifest JSON to {}", out_path.display()))?;
+
+    if let Some(rust_path) = emit_rust_path {
+        let rust_src = manifest.emit_rust_dispatch_table(struct_name);
+        if let Some(parent) = rust_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("creating parent directory {}", parent.display()))?;
+        }
+        fs::write(rust_path, &rust_src)
+            .with_context(|| format!("writing Rust dispatch table to {}", rust_path.display()))?;
+        eprintln!(
+            "wrote manifest {} ({} entries across {} targets) and Rust dispatch table {}",
+            out_path.display(),
+            manifest.entries.len(),
+            manifest.targets.len(),
+            rust_path.display(),
+        );
+    } else {
+        eprintln!(
+            "wrote manifest {} ({} entries across {} targets)",
+            out_path.display(),
+            manifest.entries.len(),
+            manifest.targets.len(),
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1062,6 +1746,73 @@ mod tests {
         assert_eq!(gsub_m.get_one::<usize>("seq_len"), Some(&2));
         assert_eq!(gsub_m.get_one::<usize>("kv_len"), Some(&8192));
         assert_eq!(gsub_m.get_one::<usize>("offload_experts"), Some(&8));
+    }
+
+    #[test]
+    fn parses_and_runs_targets_and_solve_subcommands() {
+        let tm = command()
+            .try_get_matches_from(["laminar", "targets", "--json"])
+            .expect("targets should parse");
+        let (target_cmd, target_args) = tm.subcommand().expect("targets");
+        assert_eq!(target_cmd, "targets");
+        assert!(target_args.get_flag("json"));
+
+        let sm = command()
+            .try_get_matches_from([
+                "laminar",
+                "solve",
+                "qwen4-35b-a3b",
+                "--target",
+                "rtx4090",
+                "--vram-gib",
+                "16",
+                "--host-ram-gib",
+                "31",
+                "--batch",
+                "2",
+                "--context",
+                "8192",
+                "--top",
+                "5",
+                "--dual-bus",
+                "--json",
+            ])
+            .expect("solve should parse");
+        let (solve_cmd, solve_args) = sm.subcommand().expect("solve");
+        assert_eq!(solve_cmd, "solve");
+        assert_eq!(
+            solve_args.get_one::<String>("model").map(String::as_str),
+            Some("qwen4-35b-a3b")
+        );
+        assert_eq!(
+            solve_args
+                .get_one::<TargetSpec>("target")
+                .map(|t| t.id.as_str()),
+            Some("rtx4090")
+        );
+        assert_eq!(solve_args.get_one::<f64>("vram_gib"), Some(&16.0));
+        assert_eq!(solve_args.get_one::<usize>("batch"), Some(&2));
+        assert_eq!(solve_args.get_one::<usize>("context"), Some(&8192));
+        assert_eq!(solve_args.get_one::<usize>("top"), Some(&5));
+        assert!(solve_args.get_flag("dual_bus"));
+        assert!(solve_args.get_flag("json"));
+
+        run_targets(false).expect("run_targets table");
+        run_solve(
+            "qwen4-35b-a3b",
+            SolveCliOptions {
+                target: TargetSpec::from_preset("rtx5090").expect("rtx5090"),
+                vram_budget_gib: Some(16.0),
+                batch: 1,
+                context_len: 4096,
+                top: 4,
+                allow_dual_bus: true,
+                allow_mtp: false,
+                safety_margin_gib: graph::DEFAULT_SAFETY_MARGIN_GIB,
+                json: false,
+            },
+        )
+        .expect("run_solve succeeds");
     }
 
     #[test]
@@ -1152,5 +1903,135 @@ mod tests {
             },
         )
         .expect("run_graph succeeds on config.json");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "End-to-end CLI parse and on-disk execution test for inspect and manifest subcommands."
+    )]
+    fn parses_and_runs_inspect_and_manifest_subcommands() {
+        let im = command()
+            .try_get_matches_from([
+                "laminar",
+                "inspect",
+                "stdlib/tunable_demo.lam",
+                "--kernel",
+                "demo_k",
+                "--target",
+                "rtx4090",
+                "--tune-json",
+            ])
+            .expect("inspect should parse");
+        let (isub, im_args) = im.subcommand().expect("inspect");
+        assert_eq!(isub, "inspect");
+        assert!(im_args.get_flag("tune_json"));
+        assert_eq!(
+            im_args
+                .get_one::<TargetSpec>("target")
+                .map(|t| t.id.as_str()),
+            Some("rtx4090")
+        );
+
+        let mm = command()
+            .try_get_matches_from([
+                "laminar",
+                "manifest",
+                "stdlib/qwen4_decode.lam",
+                "--targets",
+                "rtx5090,rtx4090,metal-m5-max",
+                "--vram-tier",
+                "32gb",
+                "--out",
+                "/tmp/m.json",
+                "--emit-rust",
+                "/tmp/dispatch.rs",
+                "--struct",
+                "Siphon",
+            ])
+            .expect("manifest should parse");
+        let (msub, mm_args) = mm.subcommand().expect("manifest");
+        assert_eq!(msub, "manifest");
+        let targets: Vec<&String> = mm_args
+            .get_many::<String>("targets")
+            .expect("targets")
+            .collect();
+        assert_eq!(targets, vec!["rtx5090", "rtx4090", "metal-m5-max"]);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lam_path = dir.path().join("tunable.lam");
+        fs::write(
+            &lam_path,
+            r"
+kernel demo_tunable {
+    op quant_gemv(
+        m = 2048,
+        k = 2048,
+        weight = nvfp4,
+        act = bf16,
+        out = bf16,
+    );
+    schedule {
+        threads: 128,
+        rows_per_warp: 4,
+        tile: (16, 1, 256),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 2,
+        preload: 2,
+        reduce: warp,
+        mma: none,
+    }
+    tune {
+        min_blocks in [2, 4, 6];
+        split_k in [1, 2, 4];
+        use_pdl in [false, true];
+        where (!use_pdl || target.pdl_overlap) && split_k * 16384 <= target.max_smem;
+    }
+}
+",
+        )
+        .expect("write tunable.lam");
+
+        let stdlib = KernelStdlib::with_builtins();
+        let t5090 = TargetSpec::from_preset("rtx5090").expect("rtx5090");
+        run_inspect(
+            &stdlib,
+            lam_path.to_str().expect("utf8"),
+            None,
+            Some(&t5090),
+            true,
+            100,
+        )
+        .expect("run_inspect succeeds");
+
+        let manifest_path = dir.path().join("manifest.json");
+        let rust_path = dir.path().join("dispatch.rs");
+        run_manifest(
+            std::slice::from_ref(&lam_path),
+            &[
+                "rtx5090".to_owned(),
+                "rtx4090".to_owned(),
+                "metal-m5-max".to_owned(),
+            ],
+            None,
+            &manifest_path,
+            Some(&rust_path),
+            "Demo",
+            &[],
+            &[],
+        )
+        .expect("run_manifest succeeds");
+
+        let parsed_manifest = LaminarManifest::from_json_str(
+            &fs::read_to_string(&manifest_path).expect("read manifest"),
+        )
+        .expect("parse manifest");
+        assert_eq!(parsed_manifest.entries.len(), 3);
+        let emitted_rs = fs::read_to_string(&rust_path).expect("read dispatch.rs");
+        assert!(emitted_rs.contains("pub struct DemoDispatch;"));
+        assert!(emitted_rs.contains("pub fn resolve_artifact("));
     }
 }

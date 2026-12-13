@@ -48,10 +48,28 @@ pub enum TokenKind {
     Star,
     /// `/`
     Slash,
+    /// `%`
+    Percent,
+    /// `.`
+    Dot,
+    /// `!`
+    Bang,
+    /// `==`
+    EqEq,
+    /// `!=`
+    BangEq,
     /// `<`
     Lt,
+    /// `<=`
+    Le,
     /// `>`
     Gt,
+    /// `>=`
+    Ge,
+    /// `&&`
+    AndAnd,
+    /// `||`
+    OrOr,
     /// `->`
     Arrow,
     /// End of input.
@@ -82,8 +100,17 @@ impl TokenKind {
             Self::Minus => "`-`".to_owned(),
             Self::Star => "`*`".to_owned(),
             Self::Slash => "`/`".to_owned(),
+            Self::Percent => "`%`".to_owned(),
+            Self::Dot => "`.`".to_owned(),
+            Self::Bang => "`!`".to_owned(),
+            Self::EqEq => "`==`".to_owned(),
+            Self::BangEq => "`!=`".to_owned(),
             Self::Lt => "`<`".to_owned(),
+            Self::Le => "`<=`".to_owned(),
             Self::Gt => "`>`".to_owned(),
+            Self::Ge => "`>=`".to_owned(),
+            Self::AndAnd => "`&&`".to_owned(),
+            Self::OrOr => "`||`".to_owned(),
             Self::Arrow => "`->`".to_owned(),
             Self::Eof => "end of file".to_owned(),
         }
@@ -209,6 +236,10 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Single-pass token dispatch covering all .lam punctuation, comparison, and boolean operators."
+    )]
     fn next_token(&mut self) -> Result<Token, ParseError> {
         self.skip_ws_and_comments()?;
         let span = self.span();
@@ -262,7 +293,21 @@ impl<'a> Lexer<'a> {
             }
             '=' => {
                 self.bump();
-                TokenKind::Eq
+                if self.peek() == Some('=') {
+                    self.bump();
+                    TokenKind::EqEq
+                } else {
+                    TokenKind::Eq
+                }
+            }
+            '!' => {
+                self.bump();
+                if self.peek() == Some('=') {
+                    self.bump();
+                    TokenKind::BangEq
+                } else {
+                    TokenKind::Bang
+                }
             }
             '+' => {
                 self.bump();
@@ -285,13 +330,55 @@ impl<'a> Lexer<'a> {
                 self.bump();
                 TokenKind::Slash
             }
+            '%' => {
+                self.bump();
+                TokenKind::Percent
+            }
+            '.' => {
+                self.bump();
+                TokenKind::Dot
+            }
             '<' => {
                 self.bump();
-                TokenKind::Lt
+                if self.peek() == Some('=') {
+                    self.bump();
+                    TokenKind::Le
+                } else {
+                    TokenKind::Lt
+                }
             }
             '>' => {
                 self.bump();
-                TokenKind::Gt
+                if self.peek() == Some('=') {
+                    self.bump();
+                    TokenKind::Ge
+                } else {
+                    TokenKind::Gt
+                }
+            }
+            '&' => {
+                self.bump();
+                if self.peek() == Some('&') {
+                    self.bump();
+                    TokenKind::AndAnd
+                } else {
+                    return Err(ParseError::new(
+                        span,
+                        "expected `&&` logical AND operator, found single `&`",
+                    ));
+                }
+            }
+            '|' => {
+                self.bump();
+                if self.peek() == Some('|') {
+                    self.bump();
+                    TokenKind::OrOr
+                } else {
+                    return Err(ParseError::new(
+                        span,
+                        "expected `||` logical OR operator, found single `|`",
+                    ));
+                }
             }
             '"' => self.lex_quoted_string(span)?,
             'r' if matches!(self.peek_second(), Some('"' | '#')) => self.lex_raw_string(span)?,

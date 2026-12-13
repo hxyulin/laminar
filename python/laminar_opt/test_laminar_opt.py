@@ -31,12 +31,14 @@ from laminar_opt.tuner import (
     ProfileCandidate,
     append_result,
     cache_path,
+    candidates_from_solve_result,
     estimate_vram_and_ctx,
     generate_tier_candidates,
     list_cached_profiles,
     load_profile,
     pareto_frontier,
     save_profile,
+    solve_with_laminar,
     tune_profile,
 )
 
@@ -261,6 +263,77 @@ class TestTunerAndCache(unittest.TestCase):
         self.assertEqual(res["tier"], "16gb")
         self.assertGreater(len(res["trials"]), 0)
         self.assertIn("--offload-experts", res["trials"][0]["serve_cmd"])
+
+    def test_laminar_solve_hook_and_python_fallback(self) -> None:
+        hw = _rtx5090()
+        tier16 = resolve_tier(hw, "16gb")
+
+        fake_solve = {
+            "candidates": [
+                {
+                    "weights_format": "nvfp4-all",
+                    "lm_head_format": "nvfp4",
+                    "kv_mode": "nvfp4-host",
+                    "gdn_state": "fp8",
+                    "indexer": "fp8",
+                    "ple_mode": "mmap",
+                    "mtp": False,
+                    "offload_layers": 14,
+                    "cpu_simd_layers": 9,
+                    "gpu_uva_layers": 5,
+                    "hot_expert_vram_fraction": 0.0,
+                },
+                {
+                    "weights_format": "nvfp4-all",
+                    "lm_head_format": "nvfp4",
+                    "kv_mode": "nvfp4-host",
+                    "gdn_state": "fp8",
+                    "indexer": "fp8",
+                    "ple_mode": "mmap",
+                    "mtp": False,
+                    "offload_layers": 14,
+                    "cpu_simd_layers": 14,
+                    "gpu_uva_layers": 0,
+                    "hot_expert_vram_fraction": 0.0,
+                },
+                {
+                    "weights_format": "nvfp4",
+                    "lm_head_format": "nvfp4",
+                    "kv_mode": "nvfp4-host",
+                    "gdn_state": "fp8",
+                    "indexer": "fp8",
+                    "ple_mode": "mmap",
+                    "mtp": False,
+                    "offload_layers": 14,
+                    "cpu_simd_layers": 0,
+                    "gpu_uva_layers": 14,
+                    "hot_expert_vram_fraction": 0.0,
+                },
+            ]
+        }
+        mapped = candidates_from_solve_result(fake_solve, batch=1, capacity=4096)
+        self.assertEqual(len(mapped), 3)
+        self.assertEqual(mapped[0].offload_experts_mode, "dual-bus")
+        self.assertEqual(mapped[1].offload_experts_mode, "cpu-simd")
+        self.assertEqual(mapped[2].offload_experts_mode, "gpu-uva")
+
+        fake_cp = mock.Mock(returncode=0, stdout=json.dumps(fake_solve), stderr="")
+        with (
+            mock.patch("laminar_opt.tuner._resolve_existing_laminar_bin", return_value="/fake/laminar"),
+            mock.patch("laminar_opt.tuner.subprocess.run", return_value=fake_cp) as m_run,
+        ):
+            solved = solve_with_laminar(tier=tier16, hw=hw, allow_dual_bus=True)
+            self.assertIsNotNone(solved)
+            cands = generate_tier_candidates(tier16, hw, allow_dual_bus=True)
+            self.assertEqual(cands[0].offload_experts_mode, "dual-bus")
+            self.assertGreaterEqual(m_run.call_count, 2)
+
+        # Missing binary falls back cleanly to pure-Python heuristic.
+        with mock.patch("laminar_opt.tuner._resolve_existing_laminar_bin", return_value=None):
+            self.assertIsNone(solve_with_laminar(tier=tier16, hw=hw))
+            fb = generate_tier_candidates(tier16, hw)
+            self.assertGreaterEqual(len(fb), 3)
+            self.assertTrue(any(c.offload_experts_mode == "cpu-simd" for c in fb))
 
 
 class TestJitOverrides(unittest.TestCase):
@@ -595,6 +668,118 @@ class LamSweepTests(unittest.TestCase):
             "760,1156,682",
         )
         self.assertIsNone(extract_generated_ids("no ids here"))
+
+    def test_load_native_tune_space_mocked_and_to_mutations(self) -> None:
+        from laminar_opt.lam_sweep import (
+            apply_lam_mutations,
+            load_native_tune_space,
+            tune_point_to_mutation,
+        )
+
+        fake_stdout = json.dumps(
+            {
+                "source": "stdlib/tunable_demo.lam",
+                "target": {"id": "rtx4090", "arch": "cuda-sm89", "pdl_overlap": False},
+                "kernels": [
+                    {
+                        "kernel_name": "tunable_nvfp4_gemv_k2048",
+                        "entry_symbol": "tunable_nvfp4_gemv_k2048",
+                        "op": "quant_gemv",
+                        "has_tune_space": True,
+                        "params": [
+                            {"name": "min_blocks", "values": [2, 4], "default": 4},
+                            {"name": "split_k", "values": [1, 2], "default": 1},
+                            {"name": "use_pdl", "values": [False, True]},
+                        ],
+                        "constraints": ["(!use_pdl || target.pdl_overlap) && split_k * 16384 <= target.max_smem"],
+                        "cartesian_size": 8,
+                        "valid_count": 4,
+                        "truncated": False,
+                        "valid_points": [
+                            {"min_blocks": 2, "split_k": 1, "use_pdl": False},
+                            {"min_blocks": 2, "split_k": 2, "use_pdl": False},
+                            {"min_blocks": 4, "split_k": 1, "use_pdl": False},
+                            {"min_blocks": 4, "split_k": 2, "use_pdl": False},
+                        ],
+                    }
+                ],
+            }
+        )
+        fake_proc = mock.Mock(stdout=fake_stdout, stderr="", returncode=0)
+        with mock.patch("laminar_opt.lam_sweep.subprocess.run", return_value=fake_proc) as m_run:
+            space = load_native_tune_space(
+                "stdlib/tunable_demo.lam",
+                kernel="tunable_nvfp4_gemv_k2048",
+                target="rtx4090",
+                laminar_bin="/usr/bin/laminar",
+            )
+        m_run.assert_called_once()
+        cmd = m_run.call_args.args[0]
+        self.assertIn("inspect", cmd)
+        self.assertIn("--tune-json", cmd)
+        self.assertIn("rtx4090", cmd)
+        self.assertEqual(space.target, "rtx4090")
+        self.assertEqual(space.cartesian_size, 8)
+        self.assertEqual(space.valid_count, 4)
+
+        muts = space.to_mutations()
+        self.assertEqual(len(muts), 4)
+        self.assertEqual(muts[0].min_blocks, 2)
+        self.assertIs(muts[0].pdl_enabled, False)
+        self.assertEqual(muts[0].schedule_overrides, {"split_k": "1"})
+        self.assertIn("pdl=0", muts[0].label())
+
+        demo_src = (
+            "#[pdl(wait_after_preload = true, trigger = early_stage(1))]\n"
+            "#[occupancy(min_blocks = 4, max_spills = 0)]\n"
+            "kernel tunable_nvfp4_gemv_k2048 {\n"
+            "    schedule {\n"
+            "        split_k: 1,\n"
+            "    }\n"
+            "}\n"
+        )
+        mut = tune_point_to_mutation(
+            "tunable_nvfp4_gemv_k2048",
+            {"min_blocks": 6, "split_k": 2, "use_pdl": False},
+        )
+        patched = apply_lam_mutations(demo_src, [mut])
+        self.assertIn("#[occupancy(min_blocks = 6, max_spills = 0)]", patched)
+        self.assertIn("enabled = false", patched)
+        self.assertIn("split_k: 2,", patched)
+
+    def test_load_native_tune_space_real_cli_if_built(self) -> None:
+        from laminar_opt.lam_sweep import load_native_tune_space
+
+        repo_root = Path(__file__).resolve().parents[2]
+        lam_file = repo_root / "stdlib" / "tunable_demo.lam"
+        candidates = [
+            p
+            for p in (
+                repo_root / "target" / "release" / "laminar",
+                repo_root / "target" / "debug" / "laminar",
+            )
+            if p.is_file()
+        ]
+        candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        exe = candidates[0] if candidates else None
+        if exe is None or not lam_file.is_file():
+            self.skipTest("laminar binary or stdlib/tunable_demo.lam not built yet")
+
+        s5090 = load_native_tune_space(
+            lam_file, kernel="tunable_nvfp4_gemv_k2048", target="rtx5090", laminar_bin=exe
+        )
+        s4090 = load_native_tune_space(
+            lam_file, kernel="tunable_nvfp4_gemv_k2048", target="rtx4090", laminar_bin=exe
+        )
+        smetal = load_native_tune_space(
+            lam_file, kernel="tunable_nvfp4_gemv_k2048", target="metal-m5-max", laminar_bin=exe
+        )
+        self.assertEqual(s5090.cartesian_size, 30)
+        self.assertEqual(s5090.valid_count, 30)
+        self.assertEqual(s4090.valid_count, 15)
+        self.assertEqual(smetal.valid_count, 10)
+        self.assertTrue(all(pt["use_pdl"] is False for pt in s4090.valid_points))
+        self.assertTrue(all(pt["split_k"] <= 2 for pt in smetal.valid_points))
 
 
 if __name__ == "__main__":

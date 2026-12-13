@@ -13,16 +13,21 @@ pub mod lower_cpu;
 pub mod lower_cuda;
 pub mod lower_metal;
 pub mod lower_vulkan;
+pub mod manifest;
 pub mod presets;
+pub mod quant;
 pub mod schedule;
 pub mod spec;
 pub mod stdlib;
+pub mod tune;
 
 use serde::{Deserialize, Serialize};
 
 pub use epilogue::{EpilogueContext, EpilogueOp, EpilogueRequirements};
 pub use ext::{CustomKernelOp, InlineTarget};
+pub use manifest::{DispatchKey, LaminarManifest, ManifestEntry, sha256_hex};
 pub use presets::{PRESET_NAMES, all_presets, preset_by_name};
+pub use quant::{BlockQuantSpec, QuantFormat, ScaleDType, TileLayout};
 pub use schedule::{
     CUDA_MAX_SMEM_BYTES, LoadPolicy, METAL_MAX_SMEM_BYTES, MmaInst, OccupancyContract, PdlPolicy,
     PdlTrigger, ReduceScope, TargetArch, TileSchedule, VULKAN_MAX_SMEM_BYTES,
@@ -32,6 +37,10 @@ pub use stdlib::{
     KernelStdlib, STDLIB_CUSTOM_NAMES, STDLIB_EMBEDDED_SOURCES, STDLIB_PATH_ENV, StdlibEntry,
     StdlibOrigin, all_stdlib_custom_kernels, builtin_program, stdlib_flash_decode_splitkv,
     stdlib_q4_g64_affine_gemv, stdlib_qwen4_experts_down_combine_nvfp4_decode,
+};
+pub use tune::{
+    KNOWN_SCHEDULE_FIELDS, KNOWN_TARGET_PROPS, TuneBinOp, TuneConstraint, TuneExpr, TuneParam,
+    TuneSpace, TuneUnaryOp, TuneValue, lookup_target_prop, schedule_context_for,
 };
 
 /// Emitted backend source artifact and launch metadata returned by all DSL lowerers.
@@ -369,6 +378,7 @@ mod tests {
                 min: -32.0,
                 max: 32.0,
             }],
+            tune_space: None,
             description: "Gated DeltaNet recurrent state update".to_owned(),
         };
 
@@ -652,6 +662,7 @@ mod tests {
                 occupancy: OccupancyContract::default(),
             },
             epilogue: Vec::new(),
+            tune_space: None,
             description: "Blackwell-only min_sm=120 test".to_owned(),
         };
         let err = custom_sm120

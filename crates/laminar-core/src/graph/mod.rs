@@ -18,12 +18,13 @@ pub mod ir;
 pub mod lowering;
 pub mod models;
 pub mod planner;
+pub mod solver;
 pub mod stdlib;
 
 pub use exec::{GraphBackend, GraphInputs, GraphOutputs, ReferenceCpuBackend, TensorData};
 pub use ir::{
-    BufferKind, DEFAULT_BUFFER_ALIGN, DType, Dim, ExecTarget, KvTransferDirection, ModelGraph,
-    Node, NodeId, OpKind, Shape, TensorDesc, TensorId,
+    BufferKind, DEFAULT_BUFFER_ALIGN, DType, Dim, ExecTarget, KvTransferDirection, MemoryTier,
+    ModelGraph, Node, NodeId, OpKind, ReduceOp, Shape, StreamId, TensorDesc, TensorId,
 };
 pub use lowering::{BackendCaps, BackendProfile, OptimizationReport, optimize_graph};
 pub use models::{
@@ -31,6 +32,11 @@ pub use models::{
     build_transformer_graph,
 };
 pub use planner::{ActivationArena, BufferAllocation, MemoryPlan, align_up, plan_memory};
+pub use solver::{
+    BottleneckKind, CandidateConfig, DEFAULT_SAFETY_MARGIN_GIB, MODEL_PRESET_NAMES,
+    ModelMemoryProfile, SolveRequest, SolveResult, SolvedOffloadPlan, evaluate_candidate,
+    format_solve_table, model_config_preset, solve_offload, zipf_hot_hit_rate,
+};
 pub use stdlib::{
     BlockConfig, GdnBlockSpec, GqaBlockSpec, GraphBlock, GraphStdlib, LayerAttention,
     LayerBlockSpec, LayerFfn, MlpBlockSpec, MoeBlockSpec, QsaBlockSpec, build_hybrid_decoder_stack,
@@ -939,5 +945,108 @@ mod tests {
         assert!(plan.state_bytes > 0);
         assert!(plan.kv_cache_bytes > 0);
         assert!(plan.reuse_ratio > 1.5);
+    }
+
+    #[test]
+    fn placement_tiers_streams_and_irregular_ops_plan_and_execute() {
+        let mut g = ModelGraph::new("placement_async_irregular");
+        let x = g.add_input("x", DType::F32, Shape::tokens(4));
+        let w_pinned = g.add_weight_in_tier(
+            "experts.pinned",
+            DType::Nvfp4,
+            Shape::matrix(64, 64),
+            None,
+            MemoryTier::HostPinned,
+        );
+        let w_mmap = g.add_weight_in_tier(
+            "ple.mmap",
+            DType::Bf16,
+            Shape::matrix(128, 32),
+            None,
+            MemoryTier::HostMmap,
+        );
+        let kv_host = g.add_kv_cache(
+            "kv.host",
+            DType::Fp8E4m3,
+            Shape::new(vec![Dim::Batch, Dim::Const(128), Dim::Const(16)]),
+        );
+        g.set_tensor_placement(kv_host, MemoryTier::HostPinned);
+
+        // Prefetch hint on DMA stream (0 outputs) + AsyncCopy on DMA stream + WarpReduce on main stream.
+        g.add_node_on_stream(
+            OpKind::Prefetch {
+                target_tier: MemoryTier::Vram,
+            },
+            vec![w_pinned],
+            vec![],
+            Some(0),
+            StreamId::DMA,
+            "prefetch_experts",
+        );
+        let staged = g.add_activation("staged", DType::F32, Shape::tokens(4));
+        g.add_node_on_stream(
+            OpKind::AsyncCopy {
+                src_tier: MemoryTier::HostPinned,
+                dst_tier: MemoryTier::Vram,
+            },
+            vec![x],
+            vec![staged],
+            Some(0),
+            StreamId::DMA,
+            "stage_input",
+        );
+        let sum_out = g.add_activation("sum_out", DType::F32, Shape::new(vec![Dim::BatchSeq]));
+        g.add_node_on_stream(
+            OpKind::WarpReduce { op: ReduceOp::Sum },
+            vec![staged],
+            vec![sum_out],
+            Some(0),
+            StreamId::MAIN,
+            "warp_sum",
+        );
+        let argmax_out =
+            g.add_activation("argmax_out", DType::U32, Shape::new(vec![Dim::BatchSeq]));
+        g.add_node(
+            OpKind::WarpReduce {
+                op: ReduceOp::ArgMax,
+            },
+            vec![staged],
+            vec![argmax_out],
+            Some(0),
+            "warp_argmax",
+        );
+        g.mark_output(sum_out);
+        g.mark_output(argmax_out);
+
+        g.validate().expect("graph with new ops must validate");
+        assert_eq!(g.nodes[0].stream, StreamId::DMA);
+        assert_eq!(g.nodes[0].op.exec_target(), ExecTarget::DmaEngine);
+        assert_eq!(g.tensor(w_mmap).placement, MemoryTier::HostMmap);
+
+        let plan = plan_memory(&g, 1, 2, DEFAULT_BUFFER_ALIGN).expect("plan memory");
+        assert!(plan.host_pinned_bytes > 0);
+        assert!(plan.host_mmap_bytes > 0);
+        assert_eq!(plan.device_weight_bytes, 0);
+        assert_eq!(plan.kv_cache_bytes, 0); // kv_host is HostPinned, not Vram
+
+        let mut inputs = GraphInputs {
+            batch: 1,
+            seq_len: 2,
+            tensors: HashMap::new(),
+            weights: HashMap::new(),
+        };
+        inputs.tensors.insert(
+            x,
+            TensorData::F32(vec![1.0, 5.0, 2.0, 3.0, -1.0, -4.0, 9.0, 0.5]),
+        );
+        let mut backend = ReferenceCpuBackend::new();
+        let outs = backend.execute(&g, &plan, &inputs).expect("execute");
+        assert_eq!(outs.tensors[&sum_out].as_f32().unwrap(), &[11.0, 4.5]);
+        assert_eq!(outs.tensors[&argmax_out].as_u32().unwrap(), &[1, 2]);
+
+        // Verify JSON round-trip preserves new ops, streams, and memory tiers.
+        let json = g.to_json_pretty().expect("serialize");
+        let parsed: ModelGraph = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed, g);
     }
 }

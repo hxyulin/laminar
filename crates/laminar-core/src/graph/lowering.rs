@@ -378,6 +378,7 @@ fn fuse_gate_up_silu(graph: &ModelGraph, rewrites: &mut Vec<String>) -> (ModelGr
             outputs: node.outputs.clone(),
             layer: node.layer,
             label: label.clone(),
+            stream: node.stream,
         });
         rewrites.push(format!("FusedGateUpSilu: {label} (3 -> 1 nodes)"));
         count += 1;
@@ -431,6 +432,7 @@ fn fuse_add_rmsnorm(graph: &ModelGraph, rewrites: &mut Vec<String>) -> (ModelGra
             outputs: node.outputs.clone(),
             layer: node.layer,
             label: label.clone(),
+            stream: node.stream,
         });
         rewrites.push(format!("FusedAddRmsNorm: {label} (2 -> 1 nodes)"));
         count += 1;
@@ -487,6 +489,7 @@ fn fuse_rmsnorm_quant(graph: &ModelGraph, rewrites: &mut Vec<String>) -> (ModelG
             outputs: node.outputs.clone(),
             layer: norm_node.layer,
             label: label.clone(),
+            stream: node.stream,
         });
         rewrites.push(format!(
             "FusedRmsNormQuant({dst_dtype}): {label} (2 -> 1 nodes)"
@@ -554,6 +557,7 @@ fn fuse_linear_add(graph: &ModelGraph, rewrites: &mut Vec<String>) -> (ModelGrap
             outputs: node.outputs.clone(),
             layer: node.layer.or(lin_node.layer),
             label: label.clone(),
+            stream: node.stream,
         });
         rewrites.push(format!("FusedLinearAdd: {label} (2 -> 1 nodes)"));
         count += 1;
@@ -691,6 +695,7 @@ fn compact_graph(graph: &ModelGraph) -> ModelGraph {
             outputs: node.outputs.iter().copied().map(map_id).collect(),
             layer: node.layer,
             label: node.label.clone(),
+            stream: node.stream,
         })
         .collect();
 

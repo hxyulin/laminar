@@ -20,7 +20,7 @@ pub use graph_ast::{GraphAttrValue, GraphDef, GraphParam, GraphStmt, LamModule};
 pub use typecheck::{
     CheckedGraph, lower_checked_graph_to_ir, typecheck_graph, typecheck_kernel, typecheck_module,
 };
-pub use types::{DimExpr, DimParam, TensorType};
+pub use types::{BlockQuantType, DimExpr, DimParam, TensorType, TileType};
 
 /// 1-based source location used in `.lam` lexer and parser diagnostics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -213,6 +213,7 @@ mod tests {
                     },
                 ],
                 description: "QuantGemv test".to_owned(),
+                tune_space: None,
             },
             KernelProgram {
                 name: "op_tiled_gemm".to_owned(),
@@ -232,6 +233,7 @@ mod tests {
                 ),
                 epilogue: vec![EpilogueOp::SplitKAtomicAdd],
                 description: "TiledGemm test".to_owned(),
+                tune_space: None,
             },
             KernelProgram {
                 name: "op_rms_norm".to_owned(),
@@ -253,6 +255,7 @@ mod tests {
                 ),
                 epilogue: vec![EpilogueOp::QuantizeOut(QuantEncoding::Mxfp8)],
                 description: "RMSNorm test".to_owned(),
+                tune_space: None,
             },
             KernelProgram {
                 name: "op_swiglu".to_owned(),
@@ -276,6 +279,7 @@ mod tests {
                 ),
                 epilogue: vec![EpilogueOp::SiluMulGate],
                 description: "SwiGLU test".to_owned(),
+                tune_space: None,
             },
             KernelProgram {
                 name: "op_moe_combine".to_owned(),
@@ -292,6 +296,7 @@ mod tests {
                 ),
                 epilogue: vec![EpilogueOp::WeightedScatterAdd],
                 description: "MoE combine test".to_owned(),
+                tune_space: None,
             },
             KernelProgram {
                 name: "op_attention_decode".to_owned(),
@@ -310,6 +315,7 @@ mod tests {
                 ),
                 epilogue: Vec::new(),
                 description: "Attention decode test".to_owned(),
+                tune_space: None,
             },
             KernelProgram {
                 name: "op_recurrent_gdn".to_owned(),
@@ -329,6 +335,7 @@ mod tests {
                     max: 32.0,
                 }],
                 description: "GDN test".to_owned(),
+                tune_space: None,
             },
         ];
 
@@ -429,6 +436,7 @@ mod tests {
             },
             epilogue: Vec::new(),
             description: "Tests raw string delimiter auto-depth and custom modifiers".to_owned(),
+            tune_space: None,
         };
 
         let formatted = format_lam(&prog);
@@ -627,5 +635,117 @@ kernel bad_align<N: dim = 10>(
         let m3 = parse_lam_module(bad_nvfp4_kernel).expect("parse bad_nvfp4_kernel");
         let err3 = typecheck_module(&m3).expect_err("must reject non-16-aligned nvfp4 dim");
         assert!(err3.to_string().contains("not divisible by 16"), "{err3}");
+    }
+
+    #[test]
+    fn round_trips_tune_blocks_block_quant_and_tile_annotations() {
+        use crate::TargetSpec;
+
+        let src = r#"
+#[doc("Tunable NVFP4 GEMV using BlockQuant and Tile syntax")]
+#[pdl(wait_after_preload = true, trigger = early_stage(1))]
+#[occupancy(min_blocks = 4, max_spills = 0)]
+kernel tunable_nvfp4_gemv {
+    op quant_gemv(
+        m = 2048,
+        k = 2048,
+        weight = BlockQuant<nvfp4, 16>,
+        act = bf16,
+        out = bf16,
+    );
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 4,
+        tile: Tile<64, 64, 32>,
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 2,
+        preload: 2,
+        reduce: warp,
+        mma: none,
+    }
+
+    epilogue {
+        scale_outer();
+        add_residual();
+    }
+
+    tune {
+        min_blocks in [0, 2, 4, 6, 8] default 4;
+        split_k in [1, 2, 4];
+        use_pdl in [false, true];
+        where (!use_pdl || target.pdl_overlap) && (split_k * 16384 <= target.max_smem);
+    }
+}
+"#;
+        let prog = parse_lam_single(src).expect("parse tunable kernel");
+        typecheck_kernel(&prog).expect("typecheck tunable kernel");
+        assert_eq!(prog.schedule.tile_m, 64);
+        assert_eq!(prog.schedule.tile_n, 64);
+        assert_eq!(prog.schedule.tile_k, 32);
+
+        let tune = prog.tune_space.as_ref().expect("tune_space present");
+        assert_eq!(tune.total_cartesian_size(), 30);
+        let rtx5090 = TargetSpec::from_preset("rtx5090").expect("rtx5090");
+        let rtx4090 = TargetSpec::from_preset("rtx4090").expect("rtx4090");
+        let metal = TargetSpec::from_preset("metal-m5-max").expect("metal-m5-max");
+        assert_eq!(tune.enumerate_valid(Some(&rtx5090), 100).len(), 30);
+        assert_eq!(tune.enumerate_valid(Some(&rtx4090), 100).len(), 15);
+        assert_eq!(tune.enumerate_valid(Some(&metal), 100).len(), 10);
+
+        // Canonical format round-trip & idempotency
+        let formatted = format_lam(&prog);
+        let reparsed = parse_lam_single(&formatted).expect("reparse formatted tunable kernel");
+        assert_eq!(prog, reparsed);
+        assert_eq!(format_lam(&reparsed), formatted);
+
+        // Verify BlockQuant<...> also works inside Tensor<[...], BlockQuant<...>> on custom kernels
+        let custom_src = r##"
+kernel custom_bq<N: dim = 2048, K: dim = 2048>(
+    weight w: Tensor<[N, K], BlockQuant<nvfp4, 16>>,
+    act x: Tensor<[1, K], bf16>,
+    out y: Tensor<[1, N], bf16>,
+) {
+    grid (128, 1, 1);
+    smem 0;
+    schedule {
+        threads: 128,
+        tile: Tile<16, 1, 64>,
+    }
+    tune {
+        min_blocks in [2, 4, 6];
+        where threads % target.subgroup_size == 0;
+    }
+    intrinsic cuda(min_sm = 89) {
+        body r#"return;"#;
+    }
+}
+"##;
+        let custom_prog = parse_lam_single(custom_src).expect("parse custom BlockQuant kernel");
+        typecheck_kernel(&custom_prog).expect("typecheck custom BlockQuant kernel");
+        let custom_fmt = format_lam(&custom_prog);
+        assert_eq!(parse_lam_single(&custom_fmt).expect("reparse"), custom_prog);
+
+        // Reject invalid BlockQuant group_size
+        let bad_bq = "kernel bad { op quant_gemv(m = 64, k = 64, weight = BlockQuant<nvfp4, 32>, act = bf16, out = bf16); schedule { threads: 128, tile: (16, 1, 64) } }";
+        assert!(parse_lam_single(bad_bq).is_err());
+
+        // Reject unknown identifier in tune where clause during typecheck
+        let bad_tune = r"
+kernel bad_tune {
+    op quant_gemv(m = 64, k = 64, weight = nvfp4, act = bf16, out = bf16);
+    schedule { threads: 128, tile: (16, 1, 64) }
+    tune {
+        split_k in [1, 2];
+        where typo_param <= target.max_smem;
+    }
+}
+";
+        let bad_prog = parse_lam_single(bad_tune).expect("parses syntactically");
+        let err = typecheck_kernel(&bad_prog).expect_err("typecheck must reject typo_param");
+        assert!(err.to_string().contains("typo_param"), "{err}");
     }
 }

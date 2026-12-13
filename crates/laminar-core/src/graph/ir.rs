@@ -174,16 +174,124 @@ pub enum BufferKind {
     Output,
 }
 
-/// Execution device target for an operator, supporting hybrid GPU + CPU-SIMD offload.
+/// Physical memory tier where a tensor buffer resides.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum MemoryTier {
+    /// Dedicated accelerator VRAM / HBM / GDDR (default).
+    #[default]
+    Vram,
+    /// Page-locked (pinned) host RAM accessible via PCIe DMA / UVA and host CPU.
+    HostPinned,
+    /// Memory-mapped host RAM / file-backed pages (e.g. `--ple mmap` without mlock).
+    HostMmap,
+    /// NVMe / block-storage tier requiring asynchronous staging to host or VRAM.
+    Nvme,
+    /// Coherent unified memory shared by CPU and GPU (e.g. Apple Silicon).
+    Unified,
+}
+
+impl MemoryTier {
+    /// Short lowercase identifier for display and JSON diagnostics.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Vram => "vram",
+            Self::HostPinned => "host-pinned",
+            Self::HostMmap => "host-mmap",
+            Self::Nvme => "nvme",
+            Self::Unified => "unified",
+        }
+    }
+
+    /// Returns `true` if this tier occupies device-visible VRAM / unified working set.
+    #[must_use]
+    pub const fn is_device_resident(self) -> bool {
+        matches!(self, Self::Vram | Self::Unified)
+    }
+
+    /// Returns `true` if this tier consumes pinned host RAM.
+    #[must_use]
+    pub const fn is_host_pinned(self) -> bool {
+        matches!(self, Self::HostPinned)
+    }
+}
+
+impl fmt::Display for MemoryTier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Logical execution or DMA stream identifier for asynchronous overlap scheduling.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub struct StreamId(pub u8);
+
+impl StreamId {
+    /// Default primary compute stream (`s0`).
+    pub const MAIN: Self = Self(0);
+    /// Asynchronous DMA / prefetch stream (`s1`).
+    pub const DMA: Self = Self(1);
+    /// Host CPU-SIMD overlap execution stream (`s2`).
+    pub const CPU_OVERLAP: Self = Self(2);
+}
+
+impl fmt::Display for StreamId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "s{}", self.0)
+    }
+}
+
+/// Reduction operator for [`OpKind::WarpReduce`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReduceOp {
+    /// Sum across lanes/elements.
+    Sum,
+    /// Maximum value across lanes/elements.
+    Max,
+    /// Index of the maximum value across lanes/elements.
+    ArgMax,
+}
+
+impl ReduceOp {
+    /// Short lowercase identifier.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Sum => "sum",
+            Self::Max => "max",
+            Self::ArgMax => "argmax",
+        }
+    }
+}
+
+impl fmt::Display for ReduceOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Execution device target for an operator, supporting hybrid GPU + CPU-SIMD + PCIe UVA offload.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ExecTarget {
     /// Let the lowering pass assign placement based on backend capabilities.
     #[default]
     Auto,
-    /// Execute on the primary accelerator (CUDA / Metal / Vulkan).
+    /// Execute on the primary accelerator (CUDA / Metal / Vulkan) with device-resident weights.
     Device,
     /// Execute on host CPU using SIMD (e.g. AVX-512 BF16 / AVX2+FMA offloaded MoE experts).
     CpuSimd,
+    /// Execute on GPU reading host-pinned tensors over PCIe Unified Virtual Addressing (UVA).
+    GpuUva,
+    /// Split execution simultaneously across CPU-SIMD (DDR) and GPU-UVA (PCIe) buses.
+    HybridDualBus,
+    /// Execute on an asynchronous copy / prefetch DMA engine.
+    DmaEngine,
 }
 
 impl ExecTarget {
@@ -194,7 +302,16 @@ impl ExecTarget {
             Self::Auto => "auto",
             Self::Device => "device",
             Self::CpuSimd => "cpu-simd",
+            Self::GpuUva => "gpu-uva",
+            Self::HybridDualBus => "dual-bus",
+            Self::DmaEngine => "dma",
         }
+    }
+
+    /// Returns `true` if this target executes with host-offloaded parameter weights.
+    #[must_use]
+    pub const fn is_host_offload(self) -> bool {
+        matches!(self, Self::CpuSimd | Self::GpuUva | Self::HybridDualBus)
     }
 }
 
@@ -344,6 +461,9 @@ pub struct TensorDesc {
     pub weight_key: Option<String>,
     /// Required byte alignment (power of two, typically [`DEFAULT_BUFFER_ALIGN`]).
     pub align: usize,
+    /// Physical memory tier placement for VRAM vs. host/NVMe planning.
+    #[serde(default)]
+    pub placement: MemoryTier,
 }
 
 /// Direction of a distributed KV-cache transfer for disaggregated prefill/decode.
@@ -458,6 +578,29 @@ pub enum OpKind {
     /// Disaggregated KV-cache RDMA transfer hook (Phase 4 `siphon-comm`): `inputs = [kv_cache]`, `outputs = [out]`.
     KvTransfer { direction: KvTransferDirection },
 
+    // -- Placement, Async DMA & Irregular-Op Primitives --
+    /// Asynchronous memory tier copy (e.g. `HostPinned -> Vram` or `Vram -> HostPinned`):
+    /// `inputs = [src]`, `outputs = [dst]`.
+    AsyncCopy {
+        src_tier: MemoryTier,
+        dst_tier: MemoryTier,
+    },
+    /// Non-blocking prefetch hint moving a tensor toward `target_tier`:
+    /// `inputs = [src]`, `outputs = []` (or `[hint_out]`).
+    Prefetch { target_tier: MemoryTier },
+    /// Irregular grouped GEMM over `num_groups` expert/batch tiles with `top_k` active selections:
+    /// `inputs = [x, indices, weights]`, `outputs = [out]`.
+    GroupedGemm { num_groups: usize, top_k: usize },
+    /// Quantized or indexed scatter/gather lookup (e.g. LUT / sparse KV / PLE n-gram gather):
+    /// `inputs = [table, indices]`, `outputs = [out]`.
+    IndexedGather { index_bits: u8 },
+    /// Generic linear/recurrent state step (GDN / Mamba / RWKV / state-space update):
+    /// `inputs = [qkv, state]`, `outputs = [out]`.
+    RecurrentStateStep { head_dim: usize, num_heads: usize },
+    /// Subgroup / warp-level reduction along the inner dimension:
+    /// `inputs = [x]`, `outputs = [reduced]`.
+    WarpReduce { op: ReduceOp },
+
     // -- Backend-Fused Operators --
     /// Fused `Add -> RmsNorm`: `inputs = [lhs, rhs, norm_weight]`, `outputs = [normed]`.
     FusedAddRmsNorm { eps: f32, one_plus_weight: bool },
@@ -507,6 +650,12 @@ impl OpKind {
             Self::Sample => "Sample",
             Self::AllReduce { .. } => "AllReduce",
             Self::KvTransfer { .. } => "KvTransfer",
+            Self::AsyncCopy { .. } => "AsyncCopy",
+            Self::Prefetch { .. } => "Prefetch",
+            Self::GroupedGemm { .. } => "GroupedGemm",
+            Self::IndexedGather { .. } => "IndexedGather",
+            Self::RecurrentStateStep { .. } => "RecurrentStateStep",
+            Self::WarpReduce { .. } => "WarpReduce",
             Self::FusedAddRmsNorm { .. } => "FusedAddRmsNorm",
             Self::FusedRmsNormQuant { .. } => "FusedRmsNormQuant",
             Self::FusedGateUpSilu { .. } => "FusedGateUpSilu",
@@ -526,11 +675,13 @@ impl OpKind {
         )
     }
 
-    /// Execution target of this operator (`CpuSimd` for offloaded MoE experts, otherwise `Device`).
+    /// Execution target of this operator (`CpuSimd`/`GpuUva`/`HybridDualBus` for offloaded MoE,
+    /// `DmaEngine` for async transfers/prefetches, otherwise `Device`).
     #[must_use]
     pub const fn exec_target(&self) -> ExecTarget {
         match self {
             Self::MoeExpertFfn { target, .. } => *target,
+            Self::AsyncCopy { .. } | Self::Prefetch { .. } => ExecTarget::DmaEngine,
             _ => ExecTarget::Device,
         }
     }
@@ -551,6 +702,9 @@ pub struct Node {
     pub layer: Option<usize>,
     /// Human-readable label for diagnostics and profiling.
     pub label: String,
+    /// Logical execution / DMA stream for asynchronous overlap scheduling.
+    #[serde(default)]
+    pub stream: StreamId,
 }
 
 /// Declarative, topologically ordered SSA computation graph for an inference model.
@@ -602,7 +756,27 @@ impl ModelGraph {
             kind,
             weight_key,
             align: align.max(1),
+            placement: MemoryTier::Vram,
         });
+        id
+    }
+
+    /// Updates the [`MemoryTier`] placement of an existing tensor.
+    pub fn set_tensor_placement(&mut self, id: TensorId, placement: MemoryTier) {
+        self.tensors[id.index()].placement = placement;
+    }
+
+    /// Declares an immutable weight tensor placed in a specific [`MemoryTier`].
+    pub fn add_weight_in_tier(
+        &mut self,
+        name: impl Into<String>,
+        dtype: DType,
+        shape: Shape,
+        weight_key: Option<String>,
+        placement: MemoryTier,
+    ) -> TensorId {
+        let id = self.add_weight(name, dtype, shape, weight_key);
+        self.set_tensor_placement(id, placement);
         id
     }
 
@@ -684,13 +858,26 @@ impl ModelGraph {
         )
     }
 
-    /// Appends a computation node in topological order.
+    /// Appends a computation node in topological order on [`StreamId::MAIN`].
     pub fn add_node(
         &mut self,
         op: OpKind,
         inputs: Vec<TensorId>,
         outputs: Vec<TensorId>,
         layer: Option<usize>,
+        label: impl Into<String>,
+    ) -> NodeId {
+        self.add_node_on_stream(op, inputs, outputs, layer, StreamId::MAIN, label)
+    }
+
+    /// Appends a computation node in topological order on an explicit [`StreamId`].
+    pub fn add_node_on_stream(
+        &mut self,
+        op: OpKind,
+        inputs: Vec<TensorId>,
+        outputs: Vec<TensorId>,
+        layer: Option<usize>,
+        stream: StreamId,
         label: impl Into<String>,
     ) -> NodeId {
         let id =
@@ -702,6 +889,7 @@ impl ModelGraph {
             outputs,
             layer,
             label: label.into(),
+            stream,
         });
         id
     }

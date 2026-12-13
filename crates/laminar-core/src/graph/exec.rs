@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use anyhow::{Context as _, bail, ensure};
 
 use super::{
-    ir::{BufferKind, ModelGraph, OpKind, TensorId},
+    ir::{BufferKind, ModelGraph, OpKind, ReduceOp, TensorId},
     lowering::BackendCaps,
     planner::MemoryPlan,
 };
@@ -287,7 +287,7 @@ impl GraphBackend for ReferenceCpuBackend {
                     write_f32(plan, &mut arena, node.outputs[0], &out)?;
                 }
 
-                OpKind::CastQuant { .. } => {
+                OpKind::CastQuant { .. } | OpKind::AsyncCopy { .. } => {
                     let x = read_f32(graph, plan, inputs, &arena, node.inputs[0])?;
                     write_f32(plan, &mut arena, node.outputs[0], &x)?;
                 }
@@ -401,6 +401,58 @@ impl GraphBackend for ReferenceCpuBackend {
                         *o += r;
                     }
                     write_f32(plan, &mut arena, node.outputs[0], &out)?;
+                }
+
+                OpKind::Prefetch { .. } => {
+                    if let (Some(&in_id), Some(&out_id)) =
+                        (node.inputs.first(), node.outputs.first())
+                    {
+                        let x = read_f32(graph, plan, inputs, &arena, in_id)?;
+                        write_f32(plan, &mut arena, out_id, &x)?;
+                    }
+                }
+
+                OpKind::WarpReduce { op } => {
+                    let x = read_f32(graph, plan, inputs, &arena, node.inputs[0])?;
+                    ensure!(
+                        rows > 0 && x.len().is_multiple_of(rows),
+                        "WarpReduce input length {} not divisible by rows {rows}",
+                        x.len()
+                    );
+                    let cols = x.len() / rows;
+                    ensure!(cols > 0, "WarpReduce requires non-empty inner dimension");
+                    match op {
+                        ReduceOp::Sum => {
+                            let out: Vec<f32> = (0..rows)
+                                .map(|r| x[r * cols..(r + 1) * cols].iter().sum())
+                                .collect();
+                            write_f32(plan, &mut arena, node.outputs[0], &out)?;
+                        }
+                        ReduceOp::Max => {
+                            let out: Vec<f32> = (0..rows)
+                                .map(|r| {
+                                    x[r * cols..(r + 1) * cols]
+                                        .iter()
+                                        .copied()
+                                        .fold(f32::NEG_INFINITY, f32::max)
+                                })
+                                .collect();
+                            write_f32(plan, &mut arena, node.outputs[0], &out)?;
+                        }
+                        ReduceOp::ArgMax => {
+                            let out: Vec<u32> = (0..rows)
+                                .map(|r| {
+                                    let best = x[r * cols..(r + 1) * cols]
+                                        .iter()
+                                        .enumerate()
+                                        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                                        .map_or(0, |(idx, _)| idx);
+                                    u32::try_from(best).expect("reduce index fits u32")
+                                })
+                                .collect();
+                            write_u32(plan, &mut arena, node.outputs[0], &out)?;
+                        }
+                    }
                 }
 
                 other => {

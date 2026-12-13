@@ -8,13 +8,15 @@ import os
 import random
 import re
 import shlex
+import shutil
+import subprocess
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 from .codegen import KERNEL_SPECS, emit_kernel
-from .jit import deploy_override
+from .jit import deploy_override, find_laminar_bin
 from .oracle import evaluate_all, gate_bench, gate_compile_ptxas
 from .probe import HardwareProfile, TIERS, TierBudget, resolve_tier, run_shell
 
@@ -105,14 +107,165 @@ def active_weight_gb_for(cand: ProfileCandidate) -> float:
     return base - (0.15 if cand.lm_head == "nvfp4" else 0.0)
 
 
-def generate_tier_candidates(
+def _infer_target_preset(hw: HardwareProfile) -> str:
+    name = (hw.gpu_name or "").lower()
+    if "5090" in name:
+        return "rtx5090"
+    if "pro 6000" in name or "6000" in name:
+        return "rtxpro6000"
+    if "5080" in name:
+        return "rtx5080"
+    if "5070" in name:
+        return "rtx5070ti"
+    if "4090" in name:
+        return "rtx4090"
+    if "4080" in name:
+        return "rtx4080"
+    if "4070" in name:
+        return "rtx4070"
+    if hw.backend == "metal":
+        return "metal-m5-max"
+    if hw.backend == "vulkan":
+        return "vulkan-intel" if "intel" in name else "vulkan-radv"
+    if hw.backend == "cpu":
+        return "cpu-neon" if hw.arch in ("arm64", "aarch64") else "cpu-avx512"
+    return "rtx5090" if "120" in (hw.compute_cap or "") else "rtx4090"
+
+
+def _infer_model_spec(model_path: str | None) -> str:
+    if model_path:
+        p = Path(model_path)
+        if p.is_file() or (p.is_dir() and (p / "config.json").is_file()):
+            return str(p)
+        low = model_path.lower()
+        for preset in ("qwen4-35b-a3b", "llama3-8b", "qwen3-30b-a3b", "qwen3-4b", "inkling2-mini"):
+            if preset in low:
+                return preset
+    return "qwen4-35b-a3b"
+
+
+def _resolve_existing_laminar_bin(explicit: str | None = None) -> str | None:
+    cand = find_laminar_bin(explicit)
+    if Path(cand).is_file():
+        return cand
+    return shutil.which(cand)
+
+
+def solve_with_laminar(
+    *,
+    tier: TierBudget,
+    hw: HardwareProfile,
+    model_path: str | None = None,
+    capacity: int = 4096,
+    batch: int = 1,
+    top: int = 24,
+    allow_dual_bus: bool = False,
+    allow_mtp: bool = False,
+    laminar_bin: str | None = None,
+    timeout: int = 15,
+) -> dict[str, Any] | None:
+    """Query the Rust `laminar solve --json` VRAM/offload solver when the binary is available."""
+    bin_path = _resolve_existing_laminar_bin(laminar_bin)
+    if not bin_path:
+        return None
+
+    model_spec = _infer_model_spec(model_path)
+    target_preset = _infer_target_preset(hw)
+    tier_vram_gib = {"32gb": 32.0, "24gb": 24.0, "16gb": 16.0}.get(tier.name, tier.nominal_vram_gib)
+    cmd = [
+        bin_path,
+        "solve",
+        model_spec,
+        "--target",
+        target_preset,
+        "--vram-gib",
+        f"{tier_vram_gib:.2f}",
+        "--batch",
+        str(max(1, batch)),
+        "--context",
+        str(max(1, capacity)),
+        "--top",
+        str(max(1, top)),
+        "--json",
+    ]
+    if hw.ram_total_gib > 0:
+        cmd += ["--host-ram-gib", f"{hw.ram_total_gib:.2f}"]
+    if hw.peak_bw_gbs > 0:
+        cmd += ["--hbm-bw", f"{hw.peak_bw_gbs:.1f}"]
+    if allow_dual_bus:
+        cmd.append("--dual-bus")
+    if allow_mtp:
+        cmd.append("--mtp")
+
+    try:
+        cp = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if cp.returncode != 0 or not cp.stdout.strip():
+        return None
+    try:
+        data = json.loads(cp.stdout)
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) and isinstance(data.get("candidates"), list) else None
+
+
+def candidates_from_solve_result(
+    solve_result: dict[str, Any],
+    *,
+    batch: int = 1,
+    capacity: int = 4096,
+    prefer_standard_offload: bool = True,
+) -> list[ProfileCandidate]:
+    """Map `laminar solve --json` candidates into deduplicated `ProfileCandidate` instances."""
+    plans = solve_result.get("candidates") or []
+    ordered = list(plans)
+    if prefer_standard_offload:
+        std = [p for p in ordered if float(p.get("hot_expert_vram_fraction", 0.0)) == 0.0]
+        hot = [p for p in ordered if float(p.get("hot_expert_vram_fraction", 0.0)) > 0.0]
+        ordered = std + hot
+
+    seen: set[ProfileCandidate] = set()
+    out: list[ProfileCandidate] = []
+    for p in ordered:
+        off = int(p.get("offload_layers", 0))
+        cpu_l = int(p.get("cpu_simd_layers", 0))
+        uva_l = int(p.get("gpu_uva_layers", 0))
+        if off == 0:
+            mode = "gpu-uva"
+        elif cpu_l > 0 and uva_l > 0:
+            mode = "dual-bus"
+        elif cpu_l > 0:
+            mode = "cpu-simd"
+        else:
+            mode = "gpu-uva"
+        cand = ProfileCandidate(
+            weights=str(p.get("weights_format", "nvfp4")),
+            lm_head=str(p.get("lm_head_format", "nvfp4")),
+            kv=str(p.get("kv_mode", "fp8")),
+            gdn_state=str(p.get("gdn_state", "fp16")),
+            indexer=str(p.get("indexer", "bf16")),
+            offload_experts=off,
+            offload_experts_mode=mode,
+            ple=str(p.get("ple_mode", "auto")),
+            mtp=bool(p.get("mtp", False)),
+            batch=batch,
+            capacity=capacity,
+        )
+        if cand not in seen:
+            seen.add(cand)
+            out.append(cand)
+    return out
+
+
+def _generate_tier_candidates_python(
     tier: TierBudget,
     hw: HardwareProfile,
     *,
     capacity: int = 4096,
     batch: int = 1,
 ) -> list[ProfileCandidate]:
-    """Generate pruned, hardware-aware candidate configurations for a VRAM tier."""
+    """Pure-Python heuristic fallback when the Rust `laminar` binary is unavailable."""
     has_cpu_simd = hw.cpu_simd in ("avx512bf16", "avx512", "avx2")
     raw: list[ProfileCandidate] = []
     if tier.name == "32gb":
@@ -146,6 +299,43 @@ def generate_tier_candidates(
         if est_vram <= tier.usable_vram_gib:
             feasible.append(c)
     return feasible
+
+
+def generate_tier_candidates(
+    tier: TierBudget,
+    hw: HardwareProfile,
+    *,
+    capacity: int = 4096,
+    batch: int = 1,
+    model_path: str | None = None,
+    use_rust_solver: bool = True,
+    laminar_bin: str | None = None,
+    allow_dual_bus: bool = False,
+) -> list[ProfileCandidate]:
+    """Generate pruned, hardware-aware candidate configurations for a VRAM tier.
+
+    Uses the Rust `laminar solve --json` VRAM/offload solver when available, falling back
+    transparently to the pure-Python heuristic if the binary is not built yet.
+    """
+    if use_rust_solver:
+        solved = solve_with_laminar(
+            tier=tier,
+            hw=hw,
+            model_path=model_path,
+            capacity=capacity,
+            batch=batch,
+            allow_dual_bus=allow_dual_bus,
+            laminar_bin=laminar_bin,
+        )
+        if solved is not None:
+            mapped = candidates_from_solve_result(solved, batch=batch, capacity=capacity)
+            feasible = [
+                c for c in mapped
+                if estimate_vram_and_ctx(c, tier)[0] <= tier.usable_vram_gib
+            ]
+            if len(feasible) >= 3:
+                return feasible
+    return _generate_tier_candidates_python(tier, hw, capacity=capacity, batch=batch)
 
 
 def pareto_frontier(
@@ -241,7 +431,9 @@ def tune_profile(
     """Tier-1 autotuner: prune by VRAM tier, benchmark feasible configs, compute Pareto & cache winner."""
     tier = resolve_tier(hw, tier_name)
     hw_key = hw.fingerprint(tier.name)
-    candidates = generate_tier_candidates(tier, hw, capacity=capacity, batch=batch)[:max_candidates]
+    candidates = generate_tier_candidates(
+        tier, hw, capacity=capacity, batch=batch, model_path=model_path
+    )[:max_candidates]
     trials: list[dict[str, Any]] = []
 
     for cand in candidates:

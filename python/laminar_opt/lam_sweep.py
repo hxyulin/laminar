@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import shutil
+import subprocess
 import sys
 import time
 from dataclasses import asdict, dataclass, field
@@ -47,6 +49,7 @@ class LamMutation:
     min_blocks: int | None = None
     max_regs: int | None = None
     clear_max_regs: bool = False
+    pdl_enabled: bool | None = None
     pdl_wait_after_preload: bool | None = None
     pdl_trigger: str | None = None
     schedule_overrides: dict[str, str] = field(default_factory=dict)
@@ -59,6 +62,8 @@ class LamMutation:
             parts.append(f"mr={self.max_regs}")
         elif self.clear_max_regs:
             parts.append("mr=auto")
+        if self.pdl_enabled is not None:
+            parts.append(f"pdl={int(self.pdl_enabled)}")
         if self.pdl_wait_after_preload is not None:
             parts.append(f"wap={int(self.pdl_wait_after_preload)}")
         if self.pdl_trigger is not None:
@@ -213,8 +218,14 @@ def apply_lam_mutations(source: str, mutations: list[LamMutation]) -> str:
                 span = spans[mut.target]
 
         # 2. Mutate #[pdl(...)]
-        if mut.pdl_wait_after_preload is not None or mut.pdl_trigger is not None:
+        if (
+            mut.pdl_enabled is not None
+            or mut.pdl_wait_after_preload is not None
+            or mut.pdl_trigger is not None
+        ):
             pdl_updates: dict[str, str | None] = {}
+            if mut.pdl_enabled is not None:
+                pdl_updates["enabled"] = "true" if mut.pdl_enabled else "false"
             if mut.pdl_wait_after_preload is not None:
                 pdl_updates["wait_after_preload"] = (
                     "true" if mut.pdl_wait_after_preload else "false"
@@ -259,6 +270,154 @@ def extract_generated_ids(output: str) -> str | None:
     if m := _RE_GENERATED_IDS.search(output):
         return m.group(1)
     return None
+
+
+@dataclass(frozen=True)
+class NativeTuneSpace:
+    """Native `.lam` `tune { ... }` search space loaded via `laminar inspect --tune-json`."""
+
+    kernel_name: str
+    entry_symbol: str
+    target: str | None
+    params: list[dict[str, Any]]
+    constraints: list[str]
+    cartesian_size: int
+    valid_count: int
+    truncated: bool
+    valid_points: list[dict[str, Any]]
+
+    def to_mutations(self, *, use_entry_symbol: bool = False) -> list[LamMutation]:
+        """Convert every hardware-pruned legal tune point into a `LamMutation`."""
+        target_name = self.entry_symbol if use_entry_symbol else self.kernel_name
+        return [tune_point_to_mutation(target_name, pt) for pt in self.valid_points]
+
+
+def tune_point_to_mutation(target_kernel: str, point: dict[str, Any]) -> LamMutation:
+    """Map one native `tune { ... }` point dictionary onto a `LamMutation`."""
+    min_blocks: int | None = None
+    max_regs: int | None = None
+    clear_max_regs = False
+    pdl_enabled: bool | None = None
+    pdl_wait_after_preload: bool | None = None
+    pdl_trigger: str | None = None
+    schedule_overrides: dict[str, str] = {}
+
+    for key, val in point.items():
+        if key == "min_blocks" and isinstance(val, int) and not isinstance(val, bool):
+            min_blocks = val
+        elif key == "max_regs":
+            if val in (None, "none", 0):
+                clear_max_regs = True
+            elif isinstance(val, int) and not isinstance(val, bool):
+                max_regs = val
+        elif key in ("use_pdl", "pdl", "pdl_enabled") and isinstance(val, bool):
+            pdl_enabled = val
+        elif key in ("wait_after_preload", "pdl_wait_after_preload") and isinstance(val, bool):
+            pdl_wait_after_preload = val
+        elif key in ("pdl_trigger", "trigger") and isinstance(val, str):
+            pdl_trigger = val
+        else:
+            if isinstance(val, bool):
+                schedule_overrides[key] = "true" if val else "false"
+            else:
+                schedule_overrides[key] = str(val)
+
+    return LamMutation(
+        target=target_kernel,
+        min_blocks=min_blocks,
+        max_regs=max_regs,
+        clear_max_regs=clear_max_regs,
+        pdl_enabled=pdl_enabled,
+        pdl_wait_after_preload=pdl_wait_after_preload,
+        pdl_trigger=pdl_trigger,
+        schedule_overrides=schedule_overrides,
+    )
+
+
+def _resolve_laminar_bin(laminar_bin: str | Path | None = None) -> str:
+    """Locate the `laminar` CLI binary from explicit path, local Cargo target dirs, or PATH."""
+    if laminar_bin is not None:
+        return str(laminar_bin)
+    repo_root = Path(__file__).resolve().parents[2]
+    candidates = [
+        p
+        for p in (
+            repo_root / "target" / "release" / "laminar",
+            repo_root / "target" / "debug" / "laminar",
+        )
+        if p.is_file()
+    ]
+    if candidates:
+        candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        return str(candidates[0])
+    found = shutil.which("laminar")
+    if found:
+        return found
+    return "laminar"
+
+
+def load_native_tune_space(
+    lam_path: Path | str,
+    kernel: str | None = None,
+    *,
+    target: str | None = None,
+    laminar_bin: str | Path | None = None,
+    max_points: int = 4096,
+) -> NativeTuneSpace:
+    """Load a `.lam` kernel's native `tune { ... }` space via `laminar inspect --tune-json`.
+
+    Prunes illegal schedules against `target` (e.g. `"rtx5090"`, `"rtx4090"`, `"metal-m5-max"`)
+    using Laminar's authoritative Rust evaluator rather than regex parsing.
+    """
+    exe = _resolve_laminar_bin(laminar_bin)
+    cmd = [
+        exe,
+        "inspect",
+        str(lam_path),
+        "--tune-json",
+        "--max-points",
+        str(max_points),
+    ]
+    if kernel is not None:
+        cmd.extend(["--kernel", kernel])
+    if target is not None:
+        cmd.extend(["--target", target])
+
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    payload = json.loads(proc.stdout)
+    kernels = payload.get("kernels", [])
+    if not kernels:
+        raise ValueError(f"laminar inspect returned no kernels for {lam_path}")
+
+    selected: dict[str, Any] | None = None
+    if kernel is not None:
+        for item in kernels:
+            if item.get("kernel_name") == kernel or item.get("entry_symbol") == kernel:
+                selected = item
+                break
+        if selected is None:
+            raise KeyError(f"kernel {kernel!r} not found in {lam_path}")
+    else:
+        for item in kernels:
+            if item.get("has_tune_space"):
+                selected = item
+                break
+        if selected is None:
+            selected = kernels[0]
+
+    target_obj = payload.get("target")
+    resolved_target = target_obj.get("id") if isinstance(target_obj, dict) else target
+    return NativeTuneSpace(
+        kernel_name=str(selected["kernel_name"]),
+        entry_symbol=str(selected.get("entry_symbol", selected["kernel_name"])),
+        target=resolved_target,
+        params=list(selected.get("params", [])),
+        constraints=list(selected.get("constraints", [])),
+        cartesian_size=int(selected.get("cartesian_size", 0)),
+        valid_count=int(selected.get("valid_count", 0)),
+        truncated=bool(selected.get("truncated", False)),
+        valid_points=list(selected.get("valid_points", [])),
+    )
 
 
 def eval_lam_candidate_remote(

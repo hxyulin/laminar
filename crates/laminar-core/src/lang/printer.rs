@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use crate::dsl::{
     ArgRole, CustomKernelOp, EpilogueOp, InlineTarget, KernelArgSpec, KernelBody, KernelProgram,
     LoadPolicy, MemLayout, MmaInst, OccupancyContract, PdlPolicy, PdlTrigger, ReduceScope,
-    TileSchedule,
+    TileSchedule, TuneSpace,
 };
 
 use super::{
@@ -106,6 +106,12 @@ fn write_program(out: &mut String, program: &KernelProgram) {
                 out.push('\n');
                 write_epilogue(out, &program.epilogue);
             }
+            if let Some(tune) = &program.tune_space
+                && !tune.is_empty()
+            {
+                out.push('\n');
+                write_tune_space(out, tune);
+            }
             write_intrinsics(out, custom);
         }
         body => {
@@ -116,6 +122,12 @@ fn write_program(out: &mut String, program: &KernelProgram) {
             if !program.epilogue.is_empty() {
                 out.push('\n');
                 write_epilogue(out, &program.epilogue);
+            }
+            if let Some(tune) = &program.tune_space
+                && !tune.is_empty()
+            {
+                out.push('\n');
+                write_tune_space(out, tune);
             }
         }
     }
@@ -480,6 +492,28 @@ fn write_epilogue(out: &mut String, ops: &[EpilogueOp]) {
                 );
             }
         }
+    }
+    out.push_str("    }\n");
+}
+
+fn write_tune_space(out: &mut String, tune: &TuneSpace) {
+    out.push_str("    tune {\n");
+    for param in &tune.params {
+        let vals: Vec<String> = param.values.iter().map(ToString::to_string).collect();
+        if let Some(default_val) = &param.default {
+            let _ = writeln!(
+                out,
+                "        {} in [{}] default {};",
+                param.name,
+                vals.join(", "),
+                default_val,
+            );
+        } else {
+            let _ = writeln!(out, "        {} in [{}];", param.name, vals.join(", "));
+        }
+    }
+    for constraint in &tune.constraints {
+        let _ = writeln!(out, "        where {};", constraint.expr);
     }
     out.push_str("    }\n");
 }

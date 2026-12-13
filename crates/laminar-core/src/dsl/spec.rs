@@ -17,6 +17,7 @@ use crate::{
         ext::CustomKernelOp,
         lower_cpu, lower_cuda, lower_metal, lower_vulkan,
         schedule::{TargetArch, TileSchedule},
+        tune::TuneSpace,
     },
     lang::types::DimExpr,
 };
@@ -413,6 +414,9 @@ pub struct KernelProgram {
     /// Ordered post-accumulation epilogue transformations and store policy.
     #[serde(default)]
     pub epilogue: Vec<EpilogueOp>,
+    /// Optional declarative autotuning search space (`tune { ... }` block in `.lam`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tune_space: Option<TuneSpace>,
     /// Human-readable description of the kernel's purpose and model provenance.
     #[serde(default)]
     pub description: String,
