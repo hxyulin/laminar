@@ -16,7 +16,17 @@ from .graph import (
     doctor,
     find_laminar_bin,
 )
-from . import checkpoint, nn, runtime, torch_backend
+from . import checkpoint, fused_decode, nn, runtime, torch_backend
+from .fused_decode import (
+    FusedDecodeConfig,
+    FusedDecodeLayer,
+    FusedDecodePlan,
+    FusedLayerWeights,
+    QuantLinear,
+    quantize_mxfp8,
+    quantize_nvfp4,
+    render_fused_decode_cuda,
+)
 from .checkpoint import load_safetensors, save_safetensors
 from .nn import (
     GqaAttention,
@@ -94,6 +104,15 @@ __all__ = [
     "runtime",
     "save_safetensors",
     "torch_backend",
+    "FusedDecodeConfig",
+    "FusedDecodeLayer",
+    "FusedDecodePlan",
+    "FusedLayerWeights",
+    "QuantLinear",
+    "fused_decode",
+    "quantize_mxfp8",
+    "quantize_nvfp4",
+    "render_fused_decode_cuda",
     "GqaAttention",
     "Linear",
     "LoRALinear",

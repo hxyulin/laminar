@@ -123,6 +123,33 @@ def capabilities() -> dict[str, Any]:
     return get_runtime().capabilities()
 
 
+class _CUlaunchAttribute(ctypes.Structure):
+    _fields_ = [
+        ("id", ctypes.c_uint32),
+        ("pad", ctypes.c_uint32),
+        ("value", ctypes.c_uint8 * 64),
+    ]
+
+
+class _CUlaunchConfig(ctypes.Structure):
+    _fields_ = [
+        ("gridDimX", ctypes.c_uint32),
+        ("gridDimY", ctypes.c_uint32),
+        ("gridDimZ", ctypes.c_uint32),
+        ("blockDimX", ctypes.c_uint32),
+        ("blockDimY", ctypes.c_uint32),
+        ("blockDimZ", ctypes.c_uint32),
+        ("sharedMemBytes", ctypes.c_uint32),
+        ("hStream", ctypes.c_void_p),
+        ("attrs", ctypes.POINTER(_CUlaunchAttribute)),
+        ("numAttrs", ctypes.c_uint32),
+    ]
+
+
+_CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION = 4
+_CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION = 6
+
+
 class CudaKernelRunner:
     """Zero-copy CUDA Driver API launcher for cached Laminar ``.cubin`` kernels.
 
@@ -162,6 +189,15 @@ class CudaKernelRunner:
             ctypes.c_void_p,
         ]
         self._cu.cuLaunchKernel.restype = ctypes.c_int
+        self._has_launch_ex = hasattr(self._cu, "cuLaunchKernelEx")
+        if self._has_launch_ex:
+            self._cu.cuLaunchKernelEx.argtypes = [
+                ctypes.POINTER(_CUlaunchConfig),
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.c_void_p,
+            ]
+            self._cu.cuLaunchKernelEx.restype = ctypes.c_int
         self._modules: dict[str, ctypes.c_void_p] = {}
         self._funcs: dict[tuple[str, str], ctypes.c_void_p] = {}
         self._max_smem: dict[int, int] = {}
@@ -206,10 +242,47 @@ class CudaKernelRunner:
         *,
         smem_bytes: int = 0,
         stream: int = 0,
+        pdl: bool = False,
+        cluster_dim: tuple[int, int, int] | None = None,
     ) -> None:
         if smem_bytes > 49_152:
             self.set_max_dynamic_smem(func, smem_bytes)
         arr = (ctypes.c_void_p * len(args))(*[ctypes.addressof(a) for a in args])
+        if (pdl or cluster_dim is not None) and self._has_launch_ex:
+            cfg = _CUlaunchConfig()
+            cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = (
+                int(grid[0]),
+                int(grid[1]),
+                int(grid[2]),
+            )
+            cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = (
+                int(block[0]),
+                int(block[1]),
+                int(block[2]),
+            )
+            cfg.sharedMemBytes = int(smem_bytes)
+            cfg.hStream = ctypes.c_void_p(int(stream))
+            attrs: list[_CUlaunchAttribute] = []
+            if pdl:
+                attr = _CUlaunchAttribute()
+                attr.id = _CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
+                attr.value[0] = 1
+                attrs.append(attr)
+            if cluster_dim is not None:
+                attr = _CUlaunchAttribute()
+                attr.id = _CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION
+                c_dims = (ctypes.c_uint32 * 3)(
+                    int(cluster_dim[0]), int(cluster_dim[1]), int(cluster_dim[2])
+                )
+                ctypes.memmove(attr.value, c_dims, 12)
+                attrs.append(attr)
+            attr_arr = (_CUlaunchAttribute * len(attrs))(*attrs)
+            cfg.attrs = attr_arr
+            cfg.numAttrs = len(attrs)
+            rc = self._cu.cuLaunchKernelEx(ctypes.byref(cfg), func, arr, None)
+            if rc != 0:
+                raise RuntimeError(f"cuLaunchKernelEx failed: CUresult={rc}")
+            return
         rc = self._cu.cuLaunchKernel(
             func,
             int(grid[0]),

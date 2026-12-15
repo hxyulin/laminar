@@ -2587,6 +2587,7 @@ impl Parser {
                 "silu" => EpilogueOp::Silu,
                 "silu_mul_gate" => EpilogueOp::SiluMulGate,
                 "gelu" => EpilogueOp::Gelu,
+                "relu2" => EpilogueOp::Relu2,
                 "weighted_scatter_add" => EpilogueOp::WeightedScatterAdd,
                 "split_k_atomic_add" => EpilogueOp::SplitKAtomicAdd,
                 "quantize_out" => EpilogueOp::QuantizeOut(self.expect_encoding()?),

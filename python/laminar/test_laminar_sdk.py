@@ -288,8 +288,69 @@ class TestLaminarPythonSdk(unittest.TestCase):
             "laminar_mxfp8_quantize",
             "laminar_mxfp8_gemm",
             "laminar_mxfp8_linear",
+            "FusedDecodeConfig",
+            "FusedDecodePlan",
+            "FusedLayerWeights",
+            "QuantLinear",
+            "quantize_mxfp8",
+            "quantize_nvfp4",
+            "render_fused_decode_cuda",
         ):
             self.assertTrue(hasattr(laminar, attr), f"missing laminar.{attr}")
+
+    def test_fused_decode_generic_configs(self) -> None:
+        configs = [
+            laminar.FusedDecodeConfig(
+                n_layer=24,
+                n_embd=1280,
+                n_head=20,
+                n_kv_head=4,
+                head_dim=64,
+                mlp_hidden=5120,
+                vocab_size=32768,
+                seq_len=2048,
+                mlp_act="relu2",
+                has_attn_gate=True,
+                has_qk_norm=True,
+                has_value_residual=True,
+            ),
+            laminar.FusedDecodeConfig(
+                n_layer=16,
+                n_embd=2048,
+                n_head=16,
+                n_kv_head=4,
+                head_dim=128,
+                mlp_hidden=8192,
+                vocab_size=65536,
+                seq_len=4096,
+                mlp_act="silu",
+                has_attn_gate=False,
+                has_qk_norm=True,
+                has_value_residual=False,
+            ),
+            laminar.FusedDecodeConfig(
+                n_layer=32,
+                n_embd=4096,
+                n_head=32,
+                n_kv_head=8,
+                head_dim=128,
+                mlp_hidden=11264,
+                vocab_size=128256,
+                seq_len=8192,
+                mlp_act="gelu",
+                has_attn_gate=False,
+                has_qk_norm=False,
+                has_value_residual=False,
+            ),
+        ]
+        for cfg in configs:
+            src = laminar.render_fused_decode_cuda(cfg)
+            self.assertIn(f"kNEmbd = {cfg.n_embd};", src)
+            self.assertIn(f"kHeadDim = {cfg.head_dim};", src)
+            self.assertIn(f"kQkvGateDim = {cfg.qkv_gate_dim};", src)
+            self.assertIn("lam_decode_embed_rms", src)
+            self.assertIn("lam_gqa_s1_w32_bf16", src)
+            self.assertIn("lam_tc32_nvfp4_b32_sk8", src)
 
 
 if __name__ == "__main__":

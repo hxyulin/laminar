@@ -1,0 +1,264 @@
+#[doc("Generic BF16 decode QKV projection GEMV with L2 evict-first streaming and Blackwell PDL weight preload.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 4, max_regs = 64, max_spills = 0, max_smem = 4096)]
+kernel fused_bf16_qkv_gemv_pdl {
+    op quant_gemv(
+        m = 1812,
+        k = 1280,
+        weight = bf16,
+        act = bf16,
+        out = bf16,
+    );
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 1,
+        tile: (4, 1, 1280),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 2,
+        preload: 2,
+        reduce: warp,
+        mma: none,
+    }
+}
+
+#[doc("Generic BF16 decode projection GEMV with fused residual add, L2 evict-first streaming, and Blackwell PDL.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 4, max_regs = 64, max_spills = 0, max_smem = 4096)]
+kernel fused_bf16_proj_res_gemv_pdl {
+    op quant_gemv(
+        m = 1280,
+        k = 1280,
+        weight = bf16,
+        act = bf16,
+        out = bf16,
+    );
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 1,
+        tile: (4, 1, 1280),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 2,
+        preload: 2,
+        reduce: warp,
+        mma: none,
+    }
+
+    epilogue {
+        add_residual();
+    }
+}
+
+#[doc("Generic BF16 decode MLP up-projection GEMV with inline ReLU^2 activation and Blackwell PDL.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 4, max_regs = 64, max_spills = 0, max_smem = 4096)]
+kernel fused_bf16_mlp_fc_relu2_gemv_pdl {
+    op quant_gemv(
+        m = 5120,
+        k = 1280,
+        weight = bf16,
+        act = bf16,
+        out = bf16,
+    );
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 1,
+        tile: (4, 1, 1280),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 2,
+        preload: 2,
+        reduce: warp,
+        mma: none,
+    }
+
+    epilogue {
+        relu2();
+    }
+}
+
+#[doc("Generic BF16 decode MLP down-projection GEMV with fused residual add and Blackwell PDL.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 4, max_regs = 64, max_spills = 0, max_smem = 12288)]
+kernel fused_bf16_mlp_down_res_gemv_pdl {
+    op quant_gemv(
+        m = 1280,
+        k = 5120,
+        weight = bf16,
+        act = bf16,
+        out = bf16,
+    );
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 1,
+        tile: (4, 1, 5120),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 2,
+        preload: 2,
+        reduce: warp,
+        mma: none,
+    }
+
+    epilogue {
+        add_residual();
+    }
+}
+
+#[doc("Generic BF16 LM-head decode GEMV with L2 evict-first weight streaming and Blackwell PDL.")]
+#[pdl(wait_after_preload = true, trigger = before_epilogue)]
+#[occupancy(min_blocks = 4, max_regs = 64, max_spills = 0, max_smem = 4096)]
+kernel fused_bf16_lm_head_gemv_pdl {
+    op quant_gemv(
+        m = 32768,
+        k = 1280,
+        weight = bf16,
+        act = bf16,
+        out = bf16,
+    );
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 1,
+        tile: (4, 1, 1280),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 2,
+        preload: 2,
+        reduce: warp,
+        mma: none,
+    }
+}
+
+#[doc("Generic MXFP8 1x32 weight-only decode GEMV with inline ReLU^2 activation and Blackwell PDL.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 4, max_regs = 64, max_spills = 0, max_smem = 4096)]
+kernel fused_mxfp8_mlp_fc_relu2_gemv_pdl {
+    op quant_gemv(
+        m = 5120,
+        k = 1280,
+        weight = mxfp8,
+        act = bf16,
+        out = bf16,
+    );
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 1,
+        tile: (4, 1, 1280),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 2,
+        preload: 2,
+        reduce: warp,
+        mma: none,
+    }
+
+    epilogue {
+        relu2();
+    }
+}
+
+#[doc("Generic NVFP4 1x16 weight-only decode GEMV with outer scale, inline ReLU^2 activation, and Blackwell PDL.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 4, max_regs = 64, max_spills = 0, max_smem = 4096)]
+kernel fused_nvfp4_mlp_fc_relu2_gemv_pdl {
+    op quant_gemv(
+        m = 5120,
+        k = 1280,
+        weight = nvfp4,
+        act = bf16,
+        out = bf16,
+    );
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 1,
+        tile: (4, 1, 1280),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 2,
+        preload: 2,
+        reduce: warp,
+        mma: none,
+    }
+
+    epilogue {
+        scale_outer();
+        relu2();
+    }
+}
+
+#[doc("Generic split-KV GQA Flash-Decode stage 1 with group-shared KV loads and optional output gate.")]
+#[pdl(wait_after_preload = false, trigger = before_epilogue)]
+#[occupancy(min_blocks = 4, max_regs = 64, max_spills = 0, max_smem = 8192)]
+kernel fused_gqa_flash_decode_s16 {
+    op attention_decode(
+        head_dim = 64,
+        q_heads = 20,
+        kv_heads = 4,
+        kv = bf16,
+        split_kv = 16,
+        gqa_group_shared = true,
+        output_gate = true,
+    );
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 1,
+        tile: (1, 1, 64),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 2,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+}
+
+#[doc("Generic split-KV Flash-Decode stage 2 log-sum-exp reduction to BF16.")]
+#[pdl(wait_after_preload = false, trigger = before_epilogue)]
+#[occupancy(min_blocks = 4, max_regs = 48, max_spills = 0, max_smem = 2048)]
+kernel fused_gqa_flash_decode_reduce_s16 {
+    op attention_split_reduce(
+        head_dim = 64,
+        q_heads = 20,
+        split_kv = 16,
+        out = bf16,
+    );
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 1,
+        tile: (1, 1, 64),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 2,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+}

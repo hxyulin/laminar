@@ -828,6 +828,7 @@ fn write_epilogue(out: &mut String, ops: &[EpilogueOp]) {
             EpilogueOp::Silu => out.push_str("        silu();\n"),
             EpilogueOp::SiluMulGate => out.push_str("        silu_mul_gate();\n"),
             EpilogueOp::Gelu => out.push_str("        gelu();\n"),
+            EpilogueOp::Relu2 => out.push_str("        relu2();\n"),
             EpilogueOp::QuantizeOut(enc) => {
                 let _ = writeln!(out, "        quantize_out({enc});");
             }

@@ -27,6 +27,8 @@ pub enum EpilogueOp {
     SiluMulGate,
     /// Apply approximate tanh GELU activation.
     Gelu,
+    /// Apply squared ReLU activation (`max(val, 0)^2`).
+    Relu2,
     /// Quantize output value/block to the target [`QuantEncoding`] before storing.
     QuantizeOut(QuantEncoding),
     /// Multiply by routing weight and scatter-add into destination hidden tensor.
@@ -79,7 +81,10 @@ impl EpilogueRequirements {
                 EpilogueOp::WeightedScatterAdd => req.weighted_scatter_add = true,
                 EpilogueOp::SplitKAtomicAdd => req.split_k_atomic_add = true,
                 EpilogueOp::QuantizeOut(enc) => req.quantize_out = Some(enc),
-                EpilogueOp::Silu | EpilogueOp::Gelu | EpilogueOp::Clamp { .. } => {}
+                EpilogueOp::Silu
+                | EpilogueOp::Gelu
+                | EpilogueOp::Relu2
+                | EpilogueOp::Clamp { .. } => {}
             }
         }
         req
@@ -145,6 +150,10 @@ pub fn emit_cuda_epilogue(ops: &[EpilogueOp], ctx: &EpilogueContext<'_>) -> Stri
                     out,
                     "{ind}{acc} = 0.5f * {acc} * (1.0f + tanhf(0.7978845608f * ({acc} + 0.044715f * {acc} * {acc} * {acc})));"
                 );
+            }
+            EpilogueOp::Relu2 => {
+                let _ = writeln!(out, "{ind}{acc} = fmaxf({acc}, 0.0f);");
+                let _ = writeln!(out, "{ind}{acc} = {acc} * {acc};");
             }
             EpilogueOp::Clamp { min, max } => {
                 let _ = writeln!(
@@ -293,6 +302,10 @@ pub fn emit_metal_epilogue(ops: &[EpilogueOp], ctx: &EpilogueContext<'_>) -> Str
                     "{ind}{acc} = 0.5f * {acc} * (1.0f + tanh(0.7978845608f * ({acc} + 0.044715f * {acc} * {acc} * {acc})));"
                 );
             }
+            EpilogueOp::Relu2 => {
+                let _ = writeln!(out, "{ind}{acc} = max({acc}, 0.0f);");
+                let _ = writeln!(out, "{ind}{acc} = {acc} * {acc};");
+            }
             EpilogueOp::Clamp { min, max } => {
                 let _ = writeln!(out, "{ind}{acc} = clamp({acc}, {min:.8}f, {max:.8}f);");
             }
@@ -416,6 +429,10 @@ pub fn emit_vulkan_epilogue(ops: &[EpilogueOp], ctx: &EpilogueContext<'_>) -> St
                     "{ind}{acc} = 0.5 * {acc} * (1.0 + tanh(0.7978845608 * ({acc} + 0.044715 * {acc} * {acc} * {acc})));"
                 );
             }
+            EpilogueOp::Relu2 => {
+                let _ = writeln!(out, "{ind}{acc} = max({acc}, 0.0);");
+                let _ = writeln!(out, "{ind}{acc} = {acc} * {acc};");
+            }
             EpilogueOp::Clamp { min, max } => {
                 let _ = writeln!(out, "{ind}{acc} = clamp({acc}, {min:.8}, {max:.8});");
             }
@@ -533,6 +550,10 @@ pub fn emit_cpu_epilogue(ops: &[EpilogueOp], ctx: &EpilogueContext<'_>) -> Strin
                     out,
                     "{ind}{acc} = 0.5f * {acc} * (1.0f + std::tanh(0.7978845608f * ({acc} + 0.044715f * {acc} * {acc} * {acc})));"
                 );
+            }
+            EpilogueOp::Relu2 => {
+                let _ = writeln!(out, "{ind}{acc} = std::max({acc}, 0.0f);");
+                let _ = writeln!(out, "{ind}{acc} = {acc} * {acc};");
             }
             EpilogueOp::Clamp { min, max } => {
                 let _ = writeln!(
