@@ -872,6 +872,59 @@ impl CudaRuntime {
         }
     }
 
+    /// Benchmarks `func` across multiple independent rounds and returns the **median** per-launch
+    /// latency in microseconds (robust against OS/driver spikes). When `l2_flush_ptr` and
+    /// `l2_flush_bytes > 0` are provided, flushes L2 before each timed round (and before each
+    /// launch when `per_iter_flush` is true) so memory-bound kernels measure HBM/GDDR bandwidth.
+    ///
+    /// # Safety
+    /// `func`, `kernel_params`, and `l2_flush_ptr` (if non-zero) must be valid live GPU handles.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Mirrors time_kernel_us with explicit multi-round median and optional L2 flush buffer."
+    )]
+    pub unsafe fn time_kernel_median_us(
+        &self,
+        func: CuFunction,
+        grid: [u32; 3],
+        block: [u32; 3],
+        smem_bytes: u32,
+        kernel_params: &mut [*mut c_void],
+        warmup: usize,
+        iters: usize,
+        rounds: usize,
+        l2_flush_ptr: CuDevicePtr,
+        l2_flush_bytes: usize,
+    ) -> anyhow::Result<f64> {
+        let rounds = rounds.clamp(1, 9);
+        let per_round = (iters / rounds).max(1);
+        // SAFETY: Caller guarantees `func` is valid.
+        unsafe {
+            self.set_max_dynamic_smem(func, smem_bytes)?;
+        }
+        for _ in 0..warmup {
+            // SAFETY: Forwarded from caller's ABI guarantee.
+            unsafe {
+                self.launch_raw(func, grid, block, smem_bytes, self.stream, kernel_params)?;
+            }
+        }
+        self.sync()?;
+
+        let mut samples = Vec::with_capacity(rounds);
+        for _ in 0..rounds {
+            if l2_flush_ptr != 0 && l2_flush_bytes > 0 {
+                self.memset_zero(l2_flush_ptr, l2_flush_bytes)?;
+            }
+            // SAFETY: Forwarded from caller's ABI guarantee.
+            let sample = unsafe {
+                self.time_kernel_us(func, grid, block, smem_bytes, kernel_params, 0, per_round)?
+            };
+            samples.push(sample);
+        }
+        samples.sort_by(f64::total_cmp);
+        Ok(samples[samples.len() / 2])
+    }
+
     /// Synchronizes the runtime's CUDA stream.
     pub fn sync(&self) -> anyhow::Result<()> {
         // SAFETY: `self.stream` is a live CUDA stream.

@@ -79,9 +79,6 @@ pub const STDLIB_SUITE_SOURCES: &[(&str, &str)] = &[
 /// [`KernelProgram`] definitions loaded by [`KernelStdlib::with_env_defaults`].
 pub const STDLIB_PATH_ENV: &str = "LAMINAR_STDLIB_PATH";
 
-/// Legacy environment variable alias also honored by [`KernelStdlib::with_env_defaults`].
-pub const LEGACY_STDLIB_PATH_ENV: &str = "SIPHON_DSL_STDLIB_PATH";
-
 /// Canonical names of the 3 self-hosted [`crate::dsl::CustomKernelOp`] stdlib kernels.
 pub const STDLIB_CUSTOM_NAMES: &[&str] = &[
     "stdlib_q4_g64_affine_gemv",
@@ -213,15 +210,13 @@ impl KernelStdlib {
     }
 
     /// Creates [`Self::with_builtins`] and additionally loads any directories listed in
-    /// `LAMINAR_STDLIB_PATH` (and legacy `SIPHON_DSL_STDLIB_PATH` fallback, if set).
+    /// `LAMINAR_STDLIB_PATH` (if set).
     pub fn with_env_defaults() -> anyhow::Result<Self> {
         let mut stdlib = Self::with_builtins();
-        for env_key in [LEGACY_STDLIB_PATH_ENV, STDLIB_PATH_ENV] {
-            if let Some(raw) = env::var_os(env_key) {
-                for dir in env::split_paths(&raw) {
-                    if !dir.as_os_str().is_empty() && dir.is_dir() {
-                        stdlib.load_dir(&dir)?;
-                    }
+        if let Some(raw) = env::var_os(STDLIB_PATH_ENV) {
+            for dir in env::split_paths(&raw) {
+                if !dir.as_os_str().is_empty() && dir.is_dir() {
+                    stdlib.load_dir(&dir)?;
                 }
             }
         }

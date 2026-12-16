@@ -32,8 +32,8 @@ use crate::{
         compile_cubin_with_stats, compile_cuda_jit_pipeline,
     },
     parity::{
-        NumberFormat, ParityReport, ParityTolerance, TestInputSuite, compare_buffers,
-        synthesize_buffer,
+        NumberFormat, ParityReport, ParityTolerance, QuantRole, ScaleTransform, TensorFormat,
+        TestInputSuite, compare_buffers, synthesize_buffer_for_role,
     },
 };
 
@@ -44,12 +44,23 @@ pub struct AutotuneConfig {
     pub top_k: usize,
     /// Unmeasured warmup kernel launches per candidate.
     pub warmup: usize,
-    /// Timed kernel launches averaged per candidate.
+    /// Total timed kernel launches split across `timing_rounds` median samples.
     pub iters: usize,
+    /// Independent timing rounds combined via median (default `5`) for jitter rejection.
+    #[serde(default = "default_timing_rounds")]
+    pub timing_rounds: usize,
+    /// Dedicated VRAM scratch size in bytes memset between timing rounds to flush L2 cache
+    /// (default `96 MiB` > RTX 4090/5090 L2; set `0` to disable).
+    #[serde(default = "default_l2_flush_bytes")]
+    pub l2_flush_bytes: usize,
+    /// Relative latency deadband (`%`) within which close candidates tie-break deterministically
+    /// by `(lowest registers, smallest smem, canonical params)` instead of random clock noise.
+    #[serde(default = "default_deadband_pct")]
+    pub tie_break_deadband_pct: f64,
     /// Reject any candidate whose `ptxas` report shows stack frame or spill bytes > 0.
     pub reject_spills: bool,
     /// Automatically verify every competing candidate's GPU outputs against the baseline oracle
-    /// across both `NormalRandom` and dtype-aware `EdgeCases` suites before timing.
+    /// across `NormalRandom`, coupled `EdgeCases`, and `ScaleRescaleStress` suites before timing.
     #[serde(default = "default_true")]
     pub verify_parity: bool,
     /// Also run the explicit `NonFinite` (`±Inf` / `qNaN`) propagation parity suite.
@@ -69,12 +80,27 @@ const fn default_true() -> bool {
     true
 }
 
+const fn default_timing_rounds() -> usize {
+    5
+}
+
+const fn default_l2_flush_bytes() -> usize {
+    96 * 1024 * 1024
+}
+
+const fn default_deadband_pct() -> f64 {
+    1.5
+}
+
 impl Default for AutotuneConfig {
     fn default() -> Self {
         Self {
             top_k: 8,
             warmup: 10,
             iters: 50,
+            timing_rounds: default_timing_rounds(),
+            l2_flush_bytes: default_l2_flush_bytes(),
+            tie_break_deadband_pct: default_deadband_pct(),
             reject_spills: true,
             verify_parity: true,
             verify_non_finite: false,
@@ -264,6 +290,43 @@ fn format_params(params: &BTreeMap<String, TuneValue>) -> String {
         .join(", ")
 }
 
+/// Deterministically re-sorts consecutive measured-latency clusters that fall within
+/// `deadband_pct` of each cluster's fastest latency using a strict tie-break key
+/// (`(registers, smem_bytes, canonical_label)`). Preserves transitivity and eliminates
+/// run-to-run rank flips caused by sub-noise GPU clock wobble.
+fn apply_deadband_tiebreak<T, K: Ord>(
+    items: &mut [T],
+    deadband_pct: f64,
+    get_us: impl Fn(&T) -> Option<f64>,
+    tie_key: impl Fn(&T) -> K,
+) {
+    if deadband_pct <= 0.0 || items.len() < 2 {
+        return;
+    }
+    let scale = 1.0 + (deadband_pct / 100.0);
+    let mut i = 0usize;
+    while i < items.len() {
+        let Some(base_us) = get_us(&items[i]) else {
+            break;
+        };
+        let threshold = base_us * scale;
+        let mut j = i + 1;
+        while j < items.len() {
+            if let Some(u) = get_us(&items[j])
+                && u <= threshold
+            {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        if j - i > 1 {
+            items[i..j].sort_by_key(&tie_key);
+        }
+        i = j;
+    }
+}
+
 /// Converts a tuned [`KernelProgram`] back into a [`ScheduleOverride`] for recipe export.
 #[must_use]
 pub fn schedule_override_from_program(prog: &KernelProgram) -> ScheduleOverride {
@@ -367,8 +430,16 @@ struct GpuParityOracle {
 }
 
 impl GpuParityOracle {
-    fn new(verify_non_finite: bool, per_buf_bytes: usize, est_written_bytes: u64) -> Self {
+    fn new(
+        verify_non_finite: bool,
+        has_block_scales: bool,
+        per_buf_bytes: usize,
+        est_written_bytes: u64,
+    ) -> Self {
         let mut suites = vec![TestInputSuite::NormalRandom, TestInputSuite::EdgeCases];
+        if has_block_scales {
+            suites.push(TestInputSuite::ScaleRescaleStress);
+        }
         if verify_non_finite {
             suites.push(TestInputSuite::NonFinite);
         }
@@ -383,24 +454,13 @@ impl GpuParityOracle {
         }
     }
 
-    fn is_index_param(name: &str) -> bool {
-        let l = name.to_ascii_lowercase();
-        l.contains("idx")
-            || l.contains("ids")
-            || l.contains("perm")
-            || l.contains("slot")
-            || l.contains("pos")
-            || l.contains("offset")
-            || l.contains("count")
-            || l.contains("row_start")
-    }
-
     fn infer_ptr_specs(
         parsed: &[ParsedKernelParam],
         prog: &KernelProgram,
         cfg: &AutotuneConfig,
-    ) -> Vec<(String, NumberFormat, bool, Option<u64>)> {
+    ) -> (TensorFormat, Vec<(String, NumberFormat, bool, QuantRole)>) {
         let primary_enc = prog.body.primary_encoding();
+        let primary_tf = TensorFormat::from_quant_encoding(primary_enc);
         let ptr_params: Vec<&ParsedKernelParam> = parsed
             .iter()
             .filter(|p| p.kind == ParsedParamKind::Pointer)
@@ -424,10 +484,10 @@ impl GpuParityOracle {
             KernelBody::MoeCombine { top_k, .. } => (*top_k).max(1) as u64,
             _ => 8u64,
         };
-        ptr_params
+        let specs = ptr_params
             .into_iter()
             .map(|p| {
-                let fmt = cfg.param_formats.get(&p.name).copied().unwrap_or_else(|| {
+                let fmt = cfg.param_formats.get(&p.name).cloned().unwrap_or_else(|| {
                     NumberFormat::from_cuda_type_and_name(&p.raw_decl, &p.name, primary_enc)
                 });
                 let is_output = if any_named_out {
@@ -439,15 +499,17 @@ impl GpuParityOracle {
                 } else {
                     !p.is_const
                 };
-                let bound = (!is_output && Self::is_index_param(&p.name)).then_some(index_bound);
-                (p.name.clone(), fmt, is_output, bound)
+                let role = QuantRole::infer(&p.name, is_output, &primary_tf, index_bound);
+                (p.name.clone(), fmt, is_output, role)
             })
-            .collect()
+            .collect();
+        (primary_tf, specs)
     }
 
-    /// Runs every configured test suite (`NormalRandom`, `EdgeCases`, optional `NonFinite`) on
-    /// `func`, captures the baseline oracle on the first call, and verifies all subsequent
-    /// candidates against it. Restores clean `NormalRandom` inputs afterward for benchmarking.
+    /// Runs every configured test suite (`NormalRandom`, coupled `EdgeCases`, optional
+    /// `ScaleRescaleStress` & `NonFinite`) on `func`, captures the baseline oracle on the first
+    /// call, and verifies all subsequent candidates against it. Restores clean `NormalRandom`
+    /// inputs afterward for benchmarking.
     ///
     /// # Safety
     /// `func` and `kernel_params` must match the exact CUDA ABI of `prog`.
@@ -469,21 +531,25 @@ impl GpuParityOracle {
         prog: &KernelProgram,
         cfg: &AutotuneConfig,
     ) -> anyhow::Result<ParityReport> {
-        let ptr_specs = Self::infer_ptr_specs(parsed, prog, cfg);
+        let (primary_tf, ptr_specs) = Self::infer_ptr_specs(parsed, prog, cfg);
+        let custom_bq = match &primary_tf.scaling {
+            ScaleTransform::Custom(c) => Some(c.as_ref()),
+            _ => None,
+        };
         let init_bytes = self.check_bytes;
 
-        // Synthesize deterministic host input buffers once per suite.
+        // Synthesize deterministic role-coupled host input buffers once per suite.
         if self.input_buffers.is_empty() {
             for (s_idx, &suite) in self.suites.iter().enumerate() {
                 let mut per_ptr = Vec::with_capacity(ptr_specs.len());
-                for (p_idx, (_, fmt, is_output, bound)) in ptr_specs.iter().enumerate() {
+                for (p_idx, (_, fmt, is_output, role)) in ptr_specs.iter().enumerate() {
                     if *is_output {
                         per_ptr.push(None);
                     } else {
                         let seed =
                             0x51F0_0000_u64 ^ ((s_idx as u64) << 16) ^ ((p_idx as u64) * 0x9E37);
-                        per_ptr.push(Some(synthesize_buffer(
-                            *fmt, init_bytes, suite, seed, *bound,
+                        per_ptr.push(Some(synthesize_buffer_for_role(
+                            fmt, *role, custom_bq, init_bytes, suite, seed,
                         )));
                     }
                 }
@@ -560,11 +626,11 @@ impl GpuParityOracle {
                     ) {
                         let tol = cfg
                             .parity_tolerance
-                            .unwrap_or_else(|| ParityTolerance::for_format(*fmt));
+                            .unwrap_or_else(|| ParityTolerance::for_format(fmt));
                         checks.push(compare_buffers(
                             name.clone(),
                             suite,
-                            *fmt,
+                            fmt,
                             ref_b,
                             cand_b,
                             tol,
@@ -586,15 +652,8 @@ impl GpuParityOracle {
                     {
                         let tol = cfg
                             .parity_tolerance
-                            .unwrap_or_else(|| ParityTolerance::for_format(*fmt));
-                        checks.push(compare_buffers(
-                            name.clone(),
-                            suite,
-                            *fmt,
-                            ref_b,
-                            ref_b,
-                            tol,
-                        ));
+                            .unwrap_or_else(|| ParityTolerance::for_format(fmt));
+                        checks.push(compare_buffers(name.clone(), suite, fmt, ref_b, ref_b, tol));
                     }
                 }
             }
@@ -941,8 +1000,18 @@ pub fn autotune_cuda_kernel(
         .clamp(4 * 1024 * 1024, 600 * 1024 * 1024);
 
     let mut allocs: Vec<CuDevicePtr> = Vec::new();
+    let l2_flush_ptr = if cfg.l2_flush_bytes > 0 {
+        rt.alloc(cfg.l2_flush_bytes).unwrap_or(0)
+    } else {
+        0
+    };
     let mut parity_oracle = cfg.verify_parity.then(|| {
-        GpuParityOracle::new(cfg.verify_non_finite, per_buf_bytes, base_est.bytes_written)
+        GpuParityOracle::new(
+            cfg.verify_non_finite,
+            program.body.primary_encoding().has_block_scales(),
+            per_buf_bytes,
+            base_est.bytes_written,
+        )
     });
     let ensure_bufs =
         |rt: &CudaRuntime, allocs: &mut Vec<CuDevicePtr>, count: usize| -> anyhow::Result<()> {
@@ -1214,7 +1283,7 @@ pub fn autotune_cuda_kernel(
 
         // SAFETY: `kernel_params` matches the exact parsed CUDA signature and all pointers are live.
         let timed = unsafe {
-            rt.time_kernel_us(
+            rt.time_kernel_median_us(
                 func,
                 emitted.launch_grid,
                 emitted.launch_block,
@@ -1222,6 +1291,9 @@ pub fn autotune_cuda_kernel(
                 &mut kernel_params,
                 cfg.warmup,
                 cfg.iters,
+                cfg.timing_rounds,
+                l2_flush_ptr,
+                cfg.l2_flush_bytes,
             )
         };
 
@@ -1291,6 +1363,12 @@ pub fn autotune_cuda_kernel(
 
     // Free reusable device buffers after syncing the stream.
     let _ = rt.sync();
+    if l2_flush_ptr != 0 {
+        // SAFETY: All launches have synchronized.
+        unsafe {
+            let _ = rt.free(l2_flush_ptr);
+        }
+    }
     for ptr in allocs {
         // SAFETY: All launches have synchronized.
         unsafe {
@@ -1298,13 +1376,25 @@ pub fn autotune_cuda_kernel(
         }
     }
 
-    // Sort valid measured candidates by ascending empirical latency, rejected last.
+    // Sort valid measured candidates by ascending empirical median latency, rejected last.
     entries.sort_by(|(a, _), (b, _)| match (a.measured_us, b.measured_us) {
         (Some(au), Some(bu)) => au.total_cmp(&bu),
         (Some(_), None) => std::cmp::Ordering::Less,
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (None, None) => a.predicted_us.total_cmp(&b.predicted_us),
     });
+    apply_deadband_tiebreak(
+        &mut entries,
+        cfg.tie_break_deadband_pct,
+        |(r, _)| r.measured_us,
+        |(r, _)| {
+            (
+                r.ptxas.registers,
+                r.ptxas.smem_bytes,
+                format_params(&r.params),
+            )
+        },
+    );
 
     let default_us = entries
         .iter()
@@ -1527,6 +1617,13 @@ pub fn autotune_contract(
 
     // Prepare reusable VRAM scratch buffers when timing live on GPU.
     let mut allocs: Vec<CuDevicePtr> = Vec::new();
+    let l2_flush_ptr = if let Some(cuda_rt) = rt.as_deref()
+        && cfg.l2_flush_bytes > 0
+    {
+        cuda_rt.alloc(cfg.l2_flush_bytes).unwrap_or(0)
+    } else {
+        0
+    };
     let per_buf_bytes: usize = 64 * 1024 * 1024;
     let empirical = rt.is_some();
     let base_est = estimate_kernel_cost_with_context(
@@ -1535,7 +1632,12 @@ pub fn autotune_contract(
         cfg.cost_context,
     );
     let mut parity_oracle = (empirical && cfg.verify_parity).then(|| {
-        GpuParityOracle::new(cfg.verify_non_finite, per_buf_bytes, base_est.bytes_written)
+        GpuParityOracle::new(
+            cfg.verify_non_finite,
+            contract.baseline.body.primary_encoding().has_block_scales(),
+            per_buf_bytes,
+            base_est.bytes_written,
+        )
     });
 
     let mut entries: Vec<(TacticCandidateResult, KernelProgram)> =
@@ -1799,7 +1901,7 @@ pub fn autotune_contract(
 
             // SAFETY: `kernel_params` matches the parsed CUDA signature and all pointers are live.
             let timed = unsafe {
-                cuda_rt.time_kernel_us(
+                cuda_rt.time_kernel_median_us(
                     func,
                     emitted.launch_grid,
                     emitted.launch_block,
@@ -1807,6 +1909,9 @@ pub fn autotune_contract(
                     &mut kernel_params,
                     cfg.warmup,
                     cfg.iters,
+                    cfg.timing_rounds,
+                    l2_flush_ptr,
+                    cfg.l2_flush_bytes,
                 )
             };
             match timed {
@@ -1889,6 +1994,12 @@ pub fn autotune_contract(
 
     if let Some(cuda_rt) = rt {
         let _ = cuda_rt.sync();
+        if l2_flush_ptr != 0 {
+            // SAFETY: All launches have synchronized.
+            unsafe {
+                let _ = cuda_rt.free(l2_flush_ptr);
+            }
+        }
         for ptr in allocs {
             // SAFETY: All launches have synchronized.
             unsafe {
@@ -1909,6 +2020,18 @@ pub fn autotune_contract(
             },
         }
     });
+    apply_deadband_tiebreak(
+        &mut entries,
+        cfg.tie_break_deadband_pct,
+        |(r, _)| r.measured_us,
+        |(r, _)| {
+            (
+                r.ptxas.registers,
+                r.ptxas.smem_bytes,
+                format!("{}:{}", r.tactic_id, format_params(&r.tune_params)),
+            )
+        },
+    );
 
     let mut best_tactic_id = None;
     let mut best_override = None;

@@ -10,7 +10,7 @@ use std::{collections::BTreeMap, fmt, fmt::Write as _};
 use anyhow::{bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::{KvFormat, LmHeadFormat, WeightFormat};
+use crate::format::{NumberFormat, TensorFormat};
 
 /// Default byte alignment for device activation buffers (256 B for CUDA/Metal/Vulkan coalescing).
 pub const DEFAULT_BUFFER_ALIGN: usize = 256;
@@ -105,37 +105,16 @@ impl DType {
         )
     }
 
-    /// Converts a runtime [`WeightFormat`] into the corresponding graph [`DType`].
+    /// Converts this graph [`DType`] into its canonical unified [`TensorFormat`].
     #[must_use]
-    pub const fn from_weight_format(fmt: WeightFormat) -> Self {
-        match fmt {
-            WeightFormat::Bf16 => Self::Bf16,
-            WeightFormat::Fp8 => Self::Fp8E4m3,
-        }
+    pub const fn to_tensor_format(self) -> TensorFormat {
+        TensorFormat::from_dtype(self)
     }
 
-    /// Converts a runtime [`KvFormat`] into the corresponding graph [`DType`].
+    /// Converts this graph [`DType`] into its scalar payload [`NumberFormat`].
     #[must_use]
-    pub const fn from_kv_format(fmt: KvFormat) -> Self {
-        match fmt {
-            KvFormat::Bf16 => Self::Bf16,
-            KvFormat::Fp8 => Self::Fp8E4m3,
-            KvFormat::Nvfp4
-            | KvFormat::Nvfp4All
-            | KvFormat::Nvfp4G32
-            | KvFormat::Nvfp4G32All
-            | KvFormat::Mixed => Self::Nvfp4,
-        }
-    }
-
-    /// Converts a runtime [`LmHeadFormat`] into the corresponding graph [`DType`].
-    #[must_use]
-    pub const fn from_lm_head_format(fmt: LmHeadFormat) -> Self {
-        match fmt {
-            LmHeadFormat::Bf16 => Self::Bf16,
-            LmHeadFormat::Fp8 => Self::Fp8E4m3,
-            LmHeadFormat::Nvfp4 => Self::Nvfp4,
-        }
+    pub const fn to_number_format(self) -> NumberFormat {
+        NumberFormat::from_dtype(self)
     }
 
     /// Short lowercase identifier for display and reporting.

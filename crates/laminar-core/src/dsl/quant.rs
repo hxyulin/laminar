@@ -285,6 +285,12 @@ impl BlockQuantSpec {
         }
     }
 
+    /// Converts this [`BlockQuantSpec`] into its unified [`crate::format::TensorFormat`].
+    #[must_use]
+    pub const fn to_tensor_format(self) -> crate::format::TensorFormat {
+        crate::format::TensorFormat::from_block_quant_spec(self)
+    }
+
     /// Constructs a validated [`BlockQuantSpec`] from a `.lam` `BlockQuant<format, group_size>`
     /// annotation.
     pub fn from_format_and_group(format: QuantFormat, group_size: u32) -> anyhow::Result<Self> {

@@ -3,7 +3,7 @@
 **Laminar** is the standalone Tile-Schedule Kernel DSL (`.lam`), Graph IR / co-optimizer / VRAM offload solver, AOT manifest & Rust host-binding generator, and autotuner used by Siphon across CUDA (`sm_120a`, `sm_89`), Apple Metal (MSL 3.1), Vulkan (GLSL 4.60 / SPIR-V 1.3), and CPU SIMD (`AVX-512` / `AVX2` / `NEON`).
 
 **Boundary vs Siphon (`/Users/hxyulin/dev/projects/siphon-engine`)**:
-- **Laminar owns**: `.lam` language/compiler, `TargetSpec`, `BlockQuant`/`TileLayout`, `TuneSpace`, `ModelGraph` + `MemoryPlan` + `solver` + `coopt`, `cost_model` (`auto-schedule`), multi-backend kernel lowering (`lower_{cuda,metal,vulkan,cpu}`), `LaminarManifest` + Rust host bindings (`bindgen`), and `laminar-opt` (`lam-sweep`, `surrogate`).
+- **Laminar owns**: `.lam` language/compiler, unified `NumberFormat`/`TensorFormat`/`CustomBlockQuant`, `TargetSpec`, `BlockQuant`/`TileLayout`, `TuneSpace`, `KernelContract`/`KernelTactic`, `ModelGraph` + `MemoryPlan` + `solver` + `coopt`, `cost_model` (`auto-schedule`), multi-backend kernel lowering (`lower_{cuda,metal,vulkan,cpu}`), `LaminarManifest` + Rust host bindings (`bindgen`), and Rust `laminar-runtime` (`laminar audit`, `laminar autotune`, NVRTC PTX JIT, parity oracle).
 - **Siphon owns**: safetensors weight loading, KV/GDN cache pools, continuous batching, speculative decoding (MTP/DFlash), and HTTP serving. Keep Laminar free of runtime serving/HTTP/safetensors I/O dependencies.
 
 ---
@@ -41,7 +41,7 @@ Axiom is shared with Flux and Keel via `~/.local/bin/keel-lock`:
   - CUDA tools (`nvcc`, `nsys`, `ncu`) live in Siphon's pixi env: `pixi run --manifest-path /home/hxyulin/dev/siphon-mirrors/bw-opt/pixi.toml <cmd>`.
   - Vulkan tools on Talos: `/usr/bin/glslc` and `spirv-val`.
   - Always serialize live GPU workloads with `flock /tmp/gpu.lock ...`.
-  - Siphon release binary & Qwen 4 checkpoint on Talos (for end-to-end `laminar-opt lam-sweep`):
+  - Siphon release binary & Qwen 4 checkpoint on Talos:
     - Mirror: `/home/hxyulin/dev/siphon-mirrors/bw-opt`
     - Model: `/home/hxyulin/models/qwen4-35b-a3b-nvfp4`
     - Runtime JIT override env var: `SIPHON_JIT_DIR=<bundle_dir>` (flagship flags: `--weights nvfp4 --lm-head nvfp4 --kv fp8 --gdn-state fp8 --indexer fp8`).
@@ -63,7 +63,7 @@ Run all applicable gates before committing or reporting completion:
 2. **Rust & Python Tests**:
    ```sh
    ~/.local/bin/keel-lock -s laminar-verify -- cargo test --workspace
-   PYTHONPATH=python python3 -m unittest python/laminar_opt/test_laminar_opt.py
+   PYTHONPATH=python python3 -m unittest python/laminar/test_laminar_sdk.py
    ```
 3. **Stdlib `.lam` Check & Canonical Formatting**:
    ```sh
@@ -72,7 +72,7 @@ Run all applicable gates before committing or reporting completion:
    ```
 4. **Multi-Backend Kernel Verification (when touching `dsl/lower_*.rs` or `stdlib/*.lam`)**:
    - **CUDA (`sm_120a` & `sm_89`)**: `nvcc --cubin -O3 -Xptxas=-v` must report **0 errors, 0 stack frame bytes, 0 spill stores, 0 spill loads**.
-   - **PDL SASS audit** (for Blackwell PDL kernels): `/home/hxyulin/dev/siphon-mirrors/bw-opt/scripts/pdl_audit.py` must report **0 failures**.
+   - **PTX + SASS Spill & PDL Audit**: `laminar audit <file.lam|file.cu|file.cubin> --target rtx5090` must report **0 violations** (0B stack frame, 0B spills, 0 `LDL`/`STL`, 0 pre-`ACQBULK` / `.CONSTANT` mutable reads).
    - **Metal**: compile & verify numerically on Axiom M5 Max (`clang++ -framework Metal -framework Foundation -O3`).
    - **Vulkan**: `/usr/bin/glslc -fshader-stage=comp --target-env=vulkan1.3 -O` + `spirv-val --target-env vulkan1.3` (0 errors) + live dispatch parity when modifying shaders.
    - **CPU SIMD**: `clang++ -std=c++20 -O3` (NEON) / `g++ -std=c++20 -O3 -mavx512f` (AVX-512) + numerical parity vs independent `fp64` reference.

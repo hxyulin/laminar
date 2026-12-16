@@ -11,6 +11,7 @@ pub mod codegen_rust;
 pub mod config;
 pub mod cost_model;
 pub mod dsl;
+pub mod format;
 pub mod graph;
 pub mod lang;
 pub mod nn;
@@ -19,14 +20,18 @@ pub mod target;
 pub mod tensor;
 
 pub use config::{
-    GenericConfig, KvFormat, LmHeadFormat, LoopConfig, ModelArch, ModelConfig, Qwen4Config,
-    Qwen4LayerType, Qwen4RopeParameters, TextConfig, TokenIdOrList, TransformerConfig,
-    WeightFormat, detect_model_arch, detect_model_arch_str,
+    GenericConfig, LoopConfig, ModelArch, ModelConfig, Qwen4Config, Qwen4LayerType,
+    Qwen4RopeParameters, TextConfig, TokenIdOrList, TransformerConfig, detect_model_arch,
+    detect_model_arch_str,
 };
 pub use cost_model::{
     AutoScheduleReport, CostContext, CostEstimate, KernelBottleneck, RankedSchedule, WaveMetrics,
     auto_schedule, auto_schedule_with_context, estimate_kernel_cost,
     estimate_kernel_cost_with_context,
+};
+pub use format::{
+    BlockSample, CustomBlockQuant, CustomNumberFormat, Hint4XlBlockQuant, NumberFormat,
+    ScaleTransform, TensorFormat,
 };
 pub use recipes::{
     RecipeEntry, RecipeMatch, RecipeOpKind, RecipeSet, ScheduleOverride, ShapeBucket,

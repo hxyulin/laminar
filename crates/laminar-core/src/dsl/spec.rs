@@ -171,6 +171,18 @@ impl QuantEncoding {
         }
     }
 
+    /// Converts this encoding into its unified [`crate::format::TensorFormat`].
+    #[must_use]
+    pub const fn to_tensor_format(self) -> crate::format::TensorFormat {
+        crate::format::TensorFormat::from_quant_encoding(self)
+    }
+
+    /// Converts this encoding into its scalar payload [`crate::format::NumberFormat`].
+    #[must_use]
+    pub const fn to_number_format(self) -> crate::format::NumberFormat {
+        crate::format::NumberFormat::from_quant_encoding(self)
+    }
+
     /// Short lowercase identifier for tables and diagnostics.
     #[must_use]
     pub const fn short_name(self) -> &'static str {

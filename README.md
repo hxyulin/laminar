@@ -166,9 +166,8 @@ Benchmarked live against **`cuBLASLt`** (CUDA) and **Apple `MPSMatrixMultiplicat
 | Path | Description |
 | :--- | :--- |
 | [`crates/laminar-core`](crates/laminar-core) | `.lam` compiler, 4-backend kernel lowerers, Graph IR, autodiff, fusion, SPMD passes, arena planner, cost model, `.safetensors` I/O |
-| [`crates/laminar-runtime`](crates/laminar-runtime) | In-process `rlib`/`cdylib` runtime: CUDA Driver + CUDA Graphs, Metal shim, CPU SIMD `dlopen`, disk cache, DLPack, Ring/NCCL comms |
-| [`crates/laminar-cli`](crates/laminar-cli) | `laminar` CLI (`check`, `fmt`, `emit`, `build`, `recipes`, `targets`, `list`, `graph`, `compile-model`, `auto-schedule`, `coopt`, `solve`) |
+| [`crates/laminar-runtime`](crates/laminar-runtime) | In-process `rlib`/`cdylib` runtime: CUDA Driver + NVRTC PTX JIT, PTX+SASS spill/PDL auditor, parity oracle, autotuner, Metal/CPU shims, DLPack |
+| [`crates/laminar-cli`](crates/laminar-cli) | `laminar` CLI (`check`, `fmt`, `emit`, `build`, `audit`, `autotune`, `recipes`, `targets`, `list`, `graph`, `compile-model`, `auto-schedule`, `co-opt`, `solve`) |
 | [`docs/`](docs) | Cross-architecture benchmark reports ([`multi-arch-gemm-gemv.md`](docs/benchmarks/multi-arch-gemm-gemv.md)) and machine-specific recipe guide ([`recipes.md`](docs/recipes.md)) |
 | [`python/laminar`](python/laminar) | Tier-1 Python SDK (`Graph`, `Tensor`, `nn`, in-process `runtime`, `@custom_op`, `.safetensors`, `torch.compile` backend) |
-| [`python/laminar_opt`](python/laminar_opt) | Autotuner, hardware probe, 4-gate compiler/PDL/parity oracle, and `siphon` JIT deployer (`SIPHON_JIT_DIR`) |
 | [`stdlib/`](stdlib) | Self-hosted `.lam` kernel standard library embedded directly into `laminar-core` |

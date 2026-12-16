@@ -1,6 +1,0 @@
-"""Laminar kernel optimizer, parametric generator, DSL evaluator, and VRAM-tier tuner."""
-
-from __future__ import annotations
-
-__all__ = ["probe", "oracle", "codegen", "tuner", "jit", "dsl_bench", "cli"]
-__version__ = "0.1.0"

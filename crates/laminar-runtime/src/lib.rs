@@ -43,6 +43,7 @@ pub use dlpack::{
 };
 pub use metal::{MetalPipeline, MetalRuntime};
 pub use parity::{
-    BufferParityMetrics, NumberFormat, ParityReport, ParityTolerance, TestInputSuite,
-    compare_buffers, synthesize_buffer,
+    BlockSample, BufferParityMetrics, CustomBlockQuant, CustomNumberFormat, Hint4XlBlockQuant,
+    NumberFormat, ParityReport, ParityTolerance, QuantRole, ScaleTransform, TensorFormat,
+    TestInputSuite, compare_buffers, synthesize_buffer, synthesize_buffer_for_role,
 };
