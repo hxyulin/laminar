@@ -819,7 +819,12 @@ impl KernelProgram {
     pub fn emit(&self, arch: TargetArch) -> anyhow::Result<EmittedKernelSource> {
         self.validate(arch)?;
         match arch {
-            TargetArch::CudaSm89 | TargetArch::CudaSm120a => lower_cuda::emit_cuda(self, arch),
+            TargetArch::CudaSm75
+            | TargetArch::CudaSm80
+            | TargetArch::CudaSm86
+            | TargetArch::CudaSm89
+            | TargetArch::CudaSm90a
+            | TargetArch::CudaSm120a => lower_cuda::emit_cuda(self, arch),
             TargetArch::Metal => lower_metal::emit_metal(self),
             TargetArch::VulkanCoopMat => lower_vulkan::emit_vulkan(self),
             TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => {

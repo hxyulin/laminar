@@ -83,6 +83,11 @@ void* laminar_metal_compile_msl(void* raw, const char* source, const char* entry
         NSError* err = nil;
         NSString* src = [NSString stringWithUTF8String:source];
         MTLCompileOptions* opts = [MTLCompileOptions new];
+#ifdef MTLLanguageVersion4_0
+        if (@available(macOS 26.0, *)) {
+            opts.languageVersion = MTLLanguageVersion4_0;
+        }
+#endif
         id<MTLLibrary> lib = [ctx->device newLibraryWithSource:src options:opts error:&err];
         if (lib == nil) {
             ctx->last_error = err ? [[err localizedDescription] UTF8String] : "newLibraryWithSource failed";

@@ -149,10 +149,8 @@ pub fn compile_cubin_cached(
     source: &str,
     arch: TargetArch,
 ) -> anyhow::Result<PathBuf> {
-    let arch_flag = match arch {
-        TargetArch::CudaSm89 => "sm_89",
-        TargetArch::CudaSm120a => "sm_120a",
-        other => bail!("compile_cubin_cached requires a CUDA arch, got {other:?}"),
+    let Some(arch_flag) = arch.cuda_arch_flag() else {
+        bail!("compile_cubin_cached requires a CUDA arch, got {arch:?}");
     };
     let cubin_path = cache.artifact_path(arch_flag, source, "cubin");
     if cubin_path.is_file() {

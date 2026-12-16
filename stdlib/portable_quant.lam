@@ -27,7 +27,7 @@ kernel stdlib_q4_g64_affine_gemv(
         mma: none,
     }
 
-    intrinsic cuda(min_sm = 89, pdl = false) {
+    intrinsic cuda(min_sm = 75, pdl = false) {
         helper r#"// Unpack 2 unsigned 4-bit nibbles from packed_byte into __half2 using PTX prmt.b32 + FP16 1024.0h bias.
 __device__ __forceinline__ __half2 q4_u2_to_half2_ptx(uint32_t packed_byte) {
     const uint32_t lo = 0x6400u | (packed_byte & 0x0fu);
@@ -290,7 +290,7 @@ kernel stdlib_flash_decode_splitkv(
         mma: none,
     }
 
-    intrinsic cuda(min_sm = 89, pdl = false) {
+    intrinsic cuda(min_sm = 75, pdl = false) {
         helper r#"// Stage 2 FlashDecoding split-KV log-sum-exp combine kernel.
 extern "C" __global__ __launch_bounds__(128, 2)
 void stdlib_flash_decode_splitkv_reduce(

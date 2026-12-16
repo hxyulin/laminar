@@ -14,6 +14,7 @@ pub mod dsl;
 pub mod graph;
 pub mod lang;
 pub mod nn;
+pub mod recipes;
 pub mod target;
 pub mod tensor;
 
@@ -26,6 +27,9 @@ pub use cost_model::{
     AutoScheduleReport, CostContext, CostEstimate, KernelBottleneck, RankedSchedule, WaveMetrics,
     auto_schedule, auto_schedule_with_context, estimate_kernel_cost,
     estimate_kernel_cost_with_context,
+};
+pub use recipes::{
+    RecipeEntry, RecipeMatch, RecipeOpKind, RecipeSet, ScheduleOverride, ShapeBucket,
 };
 pub use target::{CpuSimdKind, DetectedHostReport, TargetSpec};
 pub use tensor::{CompiledTrainingPlan, CpuInputsBuilder, GradCheckReport, Graph, Tensor};

@@ -11,8 +11,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::dsl::spec::{KernelBody, QuantEncoding};
 
-/// Maximum dynamic shared memory per CTA on NVIDIA Ada (`sm_89`) and Blackwell (`sm_120a`) consumer/workstation SKUs (99 KiB).
+/// Maximum dynamic shared memory per CTA on NVIDIA Turing (`sm_75`, 64 KiB).
+pub const CUDA_SM75_MAX_SMEM_BYTES: usize = 64 * 1024;
+
+/// Maximum dynamic shared memory per CTA on NVIDIA Ampere Datacenter (`sm_80`, A100, 163 KiB).
+pub const CUDA_SM80_MAX_SMEM_BYTES: usize = 163 * 1024;
+
+/// Maximum dynamic shared memory per CTA on NVIDIA Ampere/Ada/Blackwell consumer SKUs (`sm_86`/`sm_89`/`sm_120a`, 99 KiB).
 pub const CUDA_MAX_SMEM_BYTES: usize = 99 * 1024;
+
+/// Maximum dynamic shared memory per CTA on NVIDIA Hopper (`sm_90a`, H100/H200, 227 KiB).
+pub const CUDA_SM90_MAX_SMEM_BYTES: usize = 227 * 1024;
 
 /// Maximum threadgroup memory on Apple Silicon Metal GPUs (32 KiB).
 pub const METAL_MAX_SMEM_BYTES: usize = 32 * 1024;
@@ -24,8 +33,16 @@ pub const VULKAN_MAX_SMEM_BYTES: usize = 48 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TargetArch {
-    /// NVIDIA Ada Lovelace (`sm_89`, RTX 40-series): no PDL, no TMA, no clusters, no FP4 MMA.
+    /// NVIDIA Turing (`sm_75`, RTX 2080 Ti / Titan RTX / T4): F16 `m16n8k8` & INT8 `m8n8k16` TC, no BF16, no `cp.async`.
+    CudaSm75,
+    /// NVIDIA Ampere Datacenter (`sm_80`, A100 / A30): BF16/F16 `m16n8k16`, INT8 `m16n8k32`, `cp.async`, 163 KiB SMEM, no FP8 TC.
+    CudaSm80,
+    /// NVIDIA Ampere Consumer/Workstation (`sm_86`, RTX 3090 / 3080 / A6000): BF16/F16 `m16n8k16`, INT8 `m16n8k32`, `cp.async`, 99 KiB SMEM.
+    CudaSm86,
+    /// NVIDIA Ada Lovelace (`sm_89`, RTX 40-series): FP8 TC, no PDL, no TMA, no clusters, no FP4 MMA.
     CudaSm89,
+    /// NVIDIA Hopper (`sm_90a`, H100 / H200): WGMMA, TMA, clusters, PDL, FP8 TC, 227 KiB SMEM, no FP4 MMA.
+    CudaSm90a,
     /// NVIDIA Blackwell (`sm_120a`, RTX 50-series / RTX PRO Blackwell): PDL, TMA, clusters, FP4/FP8 MMA.
     CudaSm120a,
     /// Apple Silicon Metal 3.x (`simdgroup_matrix` + `simd_sum`).
@@ -42,8 +59,12 @@ pub enum TargetArch {
 
 impl TargetArch {
     /// All supported target architectures in canonical order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 11] = [
+        Self::CudaSm75,
+        Self::CudaSm80,
+        Self::CudaSm86,
         Self::CudaSm89,
+        Self::CudaSm90a,
         Self::CudaSm120a,
         Self::Metal,
         Self::VulkanCoopMat,
@@ -56,7 +77,11 @@ impl TargetArch {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::CudaSm75 => "cuda-sm75",
+            Self::CudaSm80 => "cuda-sm80",
+            Self::CudaSm86 => "cuda-sm86",
             Self::CudaSm89 => "cuda-sm89",
+            Self::CudaSm90a => "cuda-sm90a",
             Self::CudaSm120a => "cuda-sm120a",
             Self::Metal => "metal",
             Self::VulkanCoopMat => "vulkan",
@@ -69,7 +94,76 @@ impl TargetArch {
     /// Returns `true` if this target lowers to CUDA C++.
     #[must_use]
     pub const fn is_cuda(self) -> bool {
-        matches!(self, Self::CudaSm89 | Self::CudaSm120a)
+        matches!(
+            self,
+            Self::CudaSm75
+                | Self::CudaSm80
+                | Self::CudaSm86
+                | Self::CudaSm89
+                | Self::CudaSm90a
+                | Self::CudaSm120a
+        )
+    }
+
+    /// Numeric CUDA compute capability (`75`, `80`, `86`, `89`, `90`, `120`), if CUDA.
+    #[must_use]
+    pub const fn cuda_sm_num(self) -> Option<u32> {
+        match self {
+            Self::CudaSm75 => Some(75),
+            Self::CudaSm80 => Some(80),
+            Self::CudaSm86 => Some(86),
+            Self::CudaSm89 => Some(89),
+            Self::CudaSm90a => Some(90),
+            Self::CudaSm120a => Some(120),
+            _ => None,
+        }
+    }
+
+    /// `nvcc -arch=<flag>` target string for CUDA architectures.
+    #[must_use]
+    pub const fn cuda_arch_flag(self) -> Option<&'static str> {
+        match self {
+            Self::CudaSm75 => Some("sm_75"),
+            Self::CudaSm80 => Some("sm_80"),
+            Self::CudaSm86 => Some("sm_86"),
+            Self::CudaSm89 => Some("sm_89"),
+            Self::CudaSm90a => Some("sm_90a"),
+            Self::CudaSm120a => Some("sm_120a"),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if this CUDA architecture supports `cp.async`, BF16 MMA, `m16n8k16`, and L2 eviction policy (`sm_80+`).
+    #[must_use]
+    pub const fn has_ampere_isa(self) -> bool {
+        matches!(
+            self,
+            Self::CudaSm80 | Self::CudaSm86 | Self::CudaSm89 | Self::CudaSm90a | Self::CudaSm120a
+        )
+    }
+
+    /// Returns `true` if this CUDA architecture supports native FP8 Tensor Cores (`sm_89+`).
+    #[must_use]
+    pub const fn has_fp8_mma(self) -> bool {
+        matches!(self, Self::CudaSm89 | Self::CudaSm90a | Self::CudaSm120a)
+    }
+
+    /// Returns `true` if this CUDA architecture supports PDL, TMA, and thread-block clusters (`sm_90a+`).
+    #[must_use]
+    pub const fn has_hopper_isa(self) -> bool {
+        matches!(self, Self::CudaSm90a | Self::CudaSm120a)
+    }
+
+    /// Returns `true` if this CUDA architecture supports Hopper WGMMA (`sm_90a`).
+    #[must_use]
+    pub const fn has_wgmma(self) -> bool {
+        matches!(self, Self::CudaSm90a)
+    }
+
+    /// Returns `true` if this CUDA architecture supports Blackwell block-scaled FP4/MXFP8 MMA (`sm_120a`).
+    #[must_use]
+    pub const fn has_blackwell_fp4(self) -> bool {
+        matches!(self, Self::CudaSm120a)
     }
 
     /// Returns `true` if this target lowers to host CPU C++20 SIMD.
@@ -82,7 +176,10 @@ impl TargetArch {
     #[must_use]
     pub const fn max_smem_bytes(self) -> Option<usize> {
         match self {
-            Self::CudaSm89 | Self::CudaSm120a => Some(CUDA_MAX_SMEM_BYTES),
+            Self::CudaSm75 => Some(CUDA_SM75_MAX_SMEM_BYTES),
+            Self::CudaSm80 => Some(CUDA_SM80_MAX_SMEM_BYTES),
+            Self::CudaSm86 | Self::CudaSm89 | Self::CudaSm120a => Some(CUDA_MAX_SMEM_BYTES),
+            Self::CudaSm90a => Some(CUDA_SM90_MAX_SMEM_BYTES),
             Self::Metal => Some(METAL_MAX_SMEM_BYTES),
             Self::VulkanCoopMat => Some(VULKAN_MAX_SMEM_BYTES),
             Self::CpuAvx512 | Self::CpuAvx2 | Self::CpuNeon => None,
@@ -92,11 +189,15 @@ impl TargetArch {
     /// Default source file extension for emitted kernels.
     #[must_use]
     pub const fn file_ext(self) -> &'static str {
-        match self {
-            Self::CudaSm89 | Self::CudaSm120a => "cu",
-            Self::Metal => "metal",
-            Self::VulkanCoopMat => "comp",
-            Self::CpuAvx512 | Self::CpuAvx2 | Self::CpuNeon => "cpp",
+        if self.is_cuda() {
+            "cu"
+        } else {
+            match self {
+                Self::Metal => "metal",
+                Self::VulkanCoopMat => "comp",
+                Self::CpuAvx512 | Self::CpuAvx2 | Self::CpuNeon => "cpp",
+                _ => "cu",
+            }
         }
     }
 }
@@ -112,7 +213,13 @@ impl FromStr for TargetArch {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "cuda-sm75" | "sm_75" | "sm75" | "turing" => Ok(Self::CudaSm75),
+            "cuda-sm80" | "sm_80" | "sm80" | "ampere" | "a100" => Ok(Self::CudaSm80),
+            "cuda-sm86" | "sm_86" | "sm86" | "ampere-geforce" | "3090" => Ok(Self::CudaSm86),
             "cuda-sm89" | "sm_89" | "sm89" | "ada" => Ok(Self::CudaSm89),
+            "cuda-sm90a" | "cuda-sm90" | "sm_90a" | "sm_90" | "sm90a" | "sm90" | "hopper" => {
+                Ok(Self::CudaSm90a)
+            }
             "cuda-sm120a" | "cuda-sm120" | "sm_120a" | "sm120a" | "blackwell" => {
                 Ok(Self::CudaSm120a)
             }
@@ -122,7 +229,7 @@ impl FromStr for TargetArch {
             "cpu-avx2" | "avx2" => Ok(Self::CpuAvx2),
             "cpu-neon" | "neon" => Ok(Self::CpuNeon),
             other => bail!(
-                "unknown target arch {other:?}; expected one of: cuda-sm89, cuda-sm120a, metal, vulkan, cpu-avx512, cpu-avx2, cpu-neon"
+                "unknown target arch {other:?}; expected one of: cuda-sm75, cuda-sm80, cuda-sm86, cuda-sm89, cuda-sm90a, cuda-sm120a, metal, vulkan, cpu-avx512, cpu-avx2, cpu-neon"
             ),
         }
     }
@@ -205,12 +312,24 @@ pub enum MmaInst {
     /// Scalar / vector FMA (no matrix core instruction).
     #[default]
     None,
-    /// CUDA `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` (Ada + Blackwell).
+    /// CUDA Turing `mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32` (`sm_75+`).
+    CudaM16n8k8F16,
+    /// CUDA Turing `mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16` (`sm_75+`, 2x GeForce F16 peak).
+    CudaM16n8k8F16Accum,
+    /// CUDA Turing `mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32` (`sm_75+`, full-rate Turing INT8 TC).
+    CudaM8n8k16Int8,
+    /// CUDA `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` (`sm_80+`).
     CudaM16n8k16Bf16,
-    /// CUDA `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` (Ada + Blackwell).
+    /// CUDA `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` (`sm_80+`).
     CudaM16n8k16F16,
-    /// CUDA `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` (Ampere/Ada/Blackwell full-rate INT8 TC).
+    /// CUDA `mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16` (`sm_80+`, 2x GeForce F16 peak).
+    CudaM16n8k16F16Accum,
+    /// CUDA `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` (`sm_80+`, full-rate INT8 TC).
     CudaM16n8k32Int8,
+    /// CUDA `mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16` (`sm_89+`, 2x GeForce FP8 peak).
+    CudaM16n8k32Fp8F16Accum,
+    /// Hopper `sm_90a` warpgroup asynchronous MMA (`wgmma.mma_async.sync.aligned.m64nNk{16,32}`).
+    CudaWgmmaSm90,
     /// Blackwell block-scaled NVFP4/MXFP4 MMA (`sm_120a` only).
     CudaMxf4Nvf4Sm120,
     /// Blackwell block-scaled MXFP8 MMA (`sm_120a` only).
@@ -456,6 +575,61 @@ impl TileSchedule {
         }
 
         match arch {
+            TargetArch::CudaSm75 => {
+                ensure!(
+                    !matches!(self.load_policy, LoadPolicy::TmaBulk | LoadPolicy::CpAsync),
+                    "LoadPolicy::{:?} is unsupported on Turing (cuda-sm75); use CachedCa/StreamingCs or adapt_for_arch()",
+                    self.load_policy
+                );
+                ensure!(
+                    matches!(
+                        self.mma,
+                        MmaInst::None
+                            | MmaInst::CudaM16n8k8F16
+                            | MmaInst::CudaM16n8k8F16Accum
+                            | MmaInst::CudaM8n8k16Int8
+                    ),
+                    "MmaInst::{:?} is unsupported on Turing (cuda-sm75); use CudaM16n8k8F16/F16Accum, CudaM8n8k16Int8, or None",
+                    self.mma
+                );
+                ensure!(
+                    !self.pdl.enabled,
+                    "PDL is unsupported on Turing (cuda-sm75); disable pdl or call adapt_for_arch()"
+                );
+                ensure!(
+                    !matches!(self.reduce_scope, ReduceScope::Cluster { .. }),
+                    "thread-block clusters ({:?}) are unsupported on Turing (cuda-sm75)",
+                    self.reduce_scope
+                );
+            }
+            TargetArch::CudaSm80 | TargetArch::CudaSm86 => {
+                ensure!(
+                    self.load_policy != LoadPolicy::TmaBulk,
+                    "LoadPolicy::TmaBulk is unsupported on Ampere ({arch}); use CpAsync or adapt_for_arch()"
+                );
+                ensure!(
+                    !matches!(
+                        self.mma,
+                        MmaInst::CudaM16n8k32Fp8F16Accum
+                            | MmaInst::CudaWgmmaSm90
+                            | MmaInst::CudaMxf4Nvf4Sm120
+                            | MmaInst::CudaMxf8Sm120
+                            | MmaInst::MetalSimdgroup8x8
+                            | MmaInst::VulkanCoopMat16x16
+                    ),
+                    "MmaInst::{:?} is unsupported on Ampere ({arch}); use CudaM16n8k16Bf16/F16/F16Accum, CudaM16n8k32Int8, or None",
+                    self.mma
+                );
+                ensure!(
+                    !self.pdl.enabled,
+                    "PDL is unsupported on Ampere ({arch}); disable pdl or call adapt_for_arch()"
+                );
+                ensure!(
+                    !matches!(self.reduce_scope, ReduceScope::Cluster { .. }),
+                    "thread-block clusters ({:?}) are unsupported on Ampere ({arch})",
+                    self.reduce_scope
+                );
+            }
             TargetArch::CudaSm89 => {
                 ensure!(
                     self.load_policy != LoadPolicy::TmaBulk,
@@ -464,12 +638,13 @@ impl TileSchedule {
                 ensure!(
                     !matches!(
                         self.mma,
-                        MmaInst::CudaMxf4Nvf4Sm120
+                        MmaInst::CudaWgmmaSm90
+                            | MmaInst::CudaMxf4Nvf4Sm120
                             | MmaInst::CudaMxf8Sm120
                             | MmaInst::MetalSimdgroup8x8
                             | MmaInst::VulkanCoopMat16x16
                     ),
-                    "MmaInst::{:?} is unsupported on Ada (cuda-sm89); use CudaM16n8k16Bf16/F16 or None",
+                    "MmaInst::{:?} is unsupported on Ada (cuda-sm89); use CudaM16n8k16Bf16/F16/F16Accum, CudaM16n8k32Int8/Fp8F16Accum, or None",
                     self.mma
                 );
                 ensure!(
@@ -482,11 +657,32 @@ impl TileSchedule {
                     self.reduce_scope
                 );
             }
+            TargetArch::CudaSm90a => {
+                ensure!(
+                    !matches!(
+                        self.mma,
+                        MmaInst::CudaMxf4Nvf4Sm120
+                            | MmaInst::CudaMxf8Sm120
+                            | MmaInst::MetalSimdgroup8x8
+                            | MmaInst::VulkanCoopMat16x16
+                    ),
+                    "MmaInst::{:?} is unsupported on Hopper (cuda-sm90a)",
+                    self.mma
+                );
+                if let ReduceScope::Cluster { size } = self.reduce_scope {
+                    ensure!(
+                        (2..=16).contains(&size) && size.is_power_of_two(),
+                        "cluster size ({size}) on cuda-sm90a must be a power of two in 2..=16"
+                    );
+                }
+            }
             TargetArch::CudaSm120a => {
                 ensure!(
                     !matches!(
                         self.mma,
-                        MmaInst::MetalSimdgroup8x8 | MmaInst::VulkanCoopMat16x16
+                        MmaInst::CudaWgmmaSm90
+                            | MmaInst::MetalSimdgroup8x8
+                            | MmaInst::VulkanCoopMat16x16
                     ),
                     "MmaInst::{:?} is not a CUDA MMA instruction for cuda-sm120a",
                     self.mma
@@ -589,6 +785,109 @@ impl TileSchedule {
         s.occupancy.max_spills = 0;
 
         match arch {
+            TargetArch::CudaSm75 => {
+                s.pdl = PdlPolicy::disabled();
+                if matches!(
+                    s.load_policy,
+                    LoadPolicy::TmaBulk | LoadPolicy::CpAsync | LoadPolicy::EvictFirstL2
+                ) {
+                    s.load_policy = LoadPolicy::StreamingCs;
+                }
+                if matches!(s.reduce_scope, ReduceScope::Cluster { .. }) {
+                    s.reduce_scope = ReduceScope::Block;
+                }
+                s.mma = match s.mma {
+                    MmaInst::None => match body {
+                        KernelBody::TiledGemm {
+                            weight_enc: QuantEncoding::Int8,
+                            act_enc: QuantEncoding::Int8,
+                            ..
+                        } => MmaInst::CudaM8n8k16Int8,
+                        KernelBody::TiledGemm {
+                            weight_enc: QuantEncoding::F16,
+                            act_enc: QuantEncoding::F16,
+                            ..
+                        } => MmaInst::CudaM16n8k8F16,
+                        _ => MmaInst::None,
+                    },
+                    MmaInst::CudaM16n8k8F16
+                    | MmaInst::CudaM16n8k8F16Accum
+                    | MmaInst::CudaM8n8k16Int8 => s.mma,
+                    MmaInst::CudaM16n8k32Int8 => MmaInst::CudaM8n8k16Int8,
+                    MmaInst::CudaM16n8k16F16Accum => MmaInst::CudaM16n8k8F16Accum,
+                    _ => MmaInst::CudaM16n8k8F16,
+                };
+                s.vec_bytes = s.vec_bytes.clamp(4, 16).next_power_of_two().min(16);
+                s.clamp_smem_for_limit(body, CUDA_SM75_MAX_SMEM_BYTES);
+            }
+            TargetArch::CudaSm80 | TargetArch::CudaSm86 => {
+                s.pdl = PdlPolicy::disabled();
+                if s.load_policy == LoadPolicy::TmaBulk {
+                    s.load_policy = LoadPolicy::CpAsync;
+                }
+                if matches!(s.reduce_scope, ReduceScope::Cluster { .. }) {
+                    s.reduce_scope = ReduceScope::Block;
+                }
+                s.mma = match s.mma {
+                    MmaInst::None => {
+                        if let KernelBody::TiledGemm {
+                            weight_enc,
+                            act_enc,
+                            ..
+                        } = body
+                        {
+                            if matches!(
+                                (act_enc, weight_enc),
+                                (QuantEncoding::Int8, QuantEncoding::Int8)
+                            ) {
+                                MmaInst::CudaM16n8k32Int8
+                            } else if matches!(
+                                (act_enc, weight_enc),
+                                (
+                                    QuantEncoding::Bf16 | QuantEncoding::F16,
+                                    QuantEncoding::Bf16 | QuantEncoding::F16
+                                )
+                            ) {
+                                if matches!(weight_enc, QuantEncoding::F16) {
+                                    MmaInst::CudaM16n8k16F16
+                                } else {
+                                    MmaInst::CudaM16n8k16Bf16
+                                }
+                            } else {
+                                MmaInst::None
+                            }
+                        } else {
+                            MmaInst::None
+                        }
+                    }
+                    MmaInst::CudaM16n8k16Bf16
+                    | MmaInst::CudaM16n8k16F16
+                    | MmaInst::CudaM16n8k16F16Accum
+                    | MmaInst::CudaM16n8k32Int8
+                    | MmaInst::CudaM16n8k8F16
+                    | MmaInst::CudaM16n8k8F16Accum
+                    | MmaInst::CudaM8n8k16Int8 => s.mma,
+                    MmaInst::CudaM16n8k32Fp8F16Accum
+                    | MmaInst::CudaWgmmaSm90
+                    | MmaInst::CudaMxf4Nvf4Sm120
+                    | MmaInst::CudaMxf8Sm120
+                    | MmaInst::MetalSimdgroup8x8
+                    | MmaInst::VulkanCoopMat16x16 => {
+                        if matches!(body.primary_encoding(), QuantEncoding::F16) {
+                            MmaInst::CudaM16n8k16F16
+                        } else {
+                            MmaInst::CudaM16n8k16Bf16
+                        }
+                    }
+                };
+                s.vec_bytes = s.vec_bytes.clamp(4, 16).next_power_of_two().min(16);
+                let smem_limit = if arch == TargetArch::CudaSm80 {
+                    CUDA_SM80_MAX_SMEM_BYTES
+                } else {
+                    CUDA_MAX_SMEM_BYTES
+                };
+                s.clamp_smem_for_limit(body, smem_limit);
+            }
             TargetArch::CudaSm89 => {
                 s.pdl = PdlPolicy::disabled();
                 if s.load_policy == LoadPolicy::TmaBulk {
@@ -631,8 +930,14 @@ impl TileSchedule {
                     }
                     MmaInst::CudaM16n8k16Bf16
                     | MmaInst::CudaM16n8k16F16
-                    | MmaInst::CudaM16n8k32Int8 => s.mma,
-                    MmaInst::CudaMxf4Nvf4Sm120
+                    | MmaInst::CudaM16n8k16F16Accum
+                    | MmaInst::CudaM16n8k32Int8
+                    | MmaInst::CudaM16n8k32Fp8F16Accum
+                    | MmaInst::CudaM16n8k8F16
+                    | MmaInst::CudaM16n8k8F16Accum
+                    | MmaInst::CudaM8n8k16Int8 => s.mma,
+                    MmaInst::CudaWgmmaSm90
+                    | MmaInst::CudaMxf4Nvf4Sm120
                     | MmaInst::CudaMxf8Sm120
                     | MmaInst::MetalSimdgroup8x8
                     | MmaInst::VulkanCoopMat16x16 => {
@@ -655,6 +960,37 @@ impl TileSchedule {
                 }
                 s.clamp_smem_for_limit(body, CUDA_MAX_SMEM_BYTES);
             }
+            TargetArch::CudaSm90a => {
+                if let ReduceScope::Cluster { size } = s.reduce_scope {
+                    let clamped = size.clamp(2, 16).next_power_of_two().min(16);
+                    s.reduce_scope = ReduceScope::Cluster { size: clamped };
+                }
+                s.mma = match s.mma {
+                    MmaInst::None => match body {
+                        KernelBody::TiledGemm {
+                            act_enc:
+                                QuantEncoding::Bf16
+                                | QuantEncoding::F16
+                                | QuantEncoding::Fp8E4m3
+                                | QuantEncoding::Int8,
+                            weight_enc:
+                                QuantEncoding::Bf16
+                                | QuantEncoding::F16
+                                | QuantEncoding::Fp8E4m3
+                                | QuantEncoding::Int8,
+                            ..
+                        } => MmaInst::CudaWgmmaSm90,
+                        _ => MmaInst::None,
+                    },
+                    MmaInst::CudaMxf4Nvf4Sm120
+                    | MmaInst::CudaMxf8Sm120
+                    | MmaInst::MetalSimdgroup8x8
+                    | MmaInst::VulkanCoopMat16x16 => MmaInst::CudaWgmmaSm90,
+                    other => other,
+                };
+                s.vec_bytes = s.vec_bytes.clamp(4, 16).next_power_of_two().min(16);
+                s.clamp_smem_for_limit(body, CUDA_SM90_MAX_SMEM_BYTES);
+            }
             TargetArch::CudaSm120a => {
                 if let ReduceScope::Cluster { size } = s.reduce_scope {
                     let clamped = size.clamp(2, 16).next_power_of_two().min(16);
@@ -662,7 +998,9 @@ impl TileSchedule {
                 }
                 if matches!(
                     s.mma,
-                    MmaInst::MetalSimdgroup8x8 | MmaInst::VulkanCoopMat16x16
+                    MmaInst::CudaWgmmaSm90
+                        | MmaInst::MetalSimdgroup8x8
+                        | MmaInst::VulkanCoopMat16x16
                 ) || (s.mma == MmaInst::None
                     && matches!(
                         body,

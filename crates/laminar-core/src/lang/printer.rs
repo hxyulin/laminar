@@ -1001,9 +1001,15 @@ fn format_reduce_scope(scope: ReduceScope) -> String {
 const fn format_mma_inst(mma: MmaInst) -> &'static str {
     match mma {
         MmaInst::None => "none",
+        MmaInst::CudaM16n8k8F16 => "cuda_m16n8k8_f16",
+        MmaInst::CudaM16n8k8F16Accum => "cuda_m16n8k8_f16_accum",
+        MmaInst::CudaM8n8k16Int8 => "cuda_m8n8k16_int8",
         MmaInst::CudaM16n8k16Bf16 => "cuda_m16n8k16_bf16",
         MmaInst::CudaM16n8k16F16 => "cuda_m16n8k16_f16",
+        MmaInst::CudaM16n8k16F16Accum => "cuda_m16n8k16_f16_accum",
         MmaInst::CudaM16n8k32Int8 => "cuda_m16n8k32_int8",
+        MmaInst::CudaM16n8k32Fp8F16Accum => "cuda_m16n8k32_fp8_f16_accum",
+        MmaInst::CudaWgmmaSm90 => "cuda_wgmma_sm90",
         MmaInst::CudaMxf4Nvf4Sm120 => "cuda_mxf4nvf4_sm120",
         MmaInst::CudaMxf8Sm120 => "cuda_mxf8_sm120",
         MmaInst::MetalSimdgroup8x8 => "metal_simdgroup_8x8",

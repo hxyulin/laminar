@@ -29,8 +29,14 @@ use super::ir::{
 pub enum BackendProfile {
     /// NVIDIA Blackwell (`sm_120a`: RTX 5090 / RTX PRO 6000) with PDL and native MXFP8/NVFP4.
     CudaSm120,
+    /// NVIDIA Hopper (`sm_90a`: H100 / H200) with WGMMA, TMA, PDL, and FP8 TC.
+    CudaSm90,
     /// NVIDIA Ada Lovelace (`sm_89`: RTX 4090).
     CudaSm89,
+    /// NVIDIA Ampere (`sm_80` A100 / `sm_86` RTX 3090).
+    CudaSm80,
+    /// NVIDIA Turing (`sm_75`: RTX 2080 Ti / Titan RTX).
+    CudaSm75,
     /// Apple Silicon Metal (`siphon-metal`).
     Metal,
     /// Host CPU SIMD (`siphon-cpu`: AVX-512 BF16 / AVX2+FMA / NEON).
@@ -45,7 +51,10 @@ impl BackendProfile {
     pub const fn label(self) -> &'static str {
         match self {
             Self::CudaSm120 => "cuda-sm120",
+            Self::CudaSm90 => "cuda-sm90",
             Self::CudaSm89 => "cuda-sm89",
+            Self::CudaSm80 => "cuda-sm80",
+            Self::CudaSm75 => "cuda-sm75",
             Self::Metal => "metal",
             Self::CpuSimd => "cpu",
             Self::Vulkan => "vulkan",
@@ -57,7 +66,10 @@ impl BackendProfile {
     pub const fn caps(self) -> BackendCaps {
         match self {
             Self::CudaSm120 => BackendCaps::cuda_sm120(),
+            Self::CudaSm90 => BackendCaps::cuda_sm90(),
             Self::CudaSm89 => BackendCaps::cuda_sm89(),
+            Self::CudaSm80 => BackendCaps::cuda_sm80(),
+            Self::CudaSm75 => BackendCaps::cuda_sm75(),
             Self::Metal => BackendCaps::metal(),
             Self::CpuSimd => BackendCaps::cpu_simd(),
             Self::Vulkan => BackendCaps::vulkan(),
@@ -71,12 +83,15 @@ impl FromStr for BackendProfile {
     fn from_str(s: &str) -> anyhow::Result<Self> {
         match s {
             "cuda-sm120" | "sm120" | "sm_120a" | "cuda" => Ok(Self::CudaSm120),
+            "cuda-sm90" | "cuda-sm90a" | "sm90" | "sm90a" | "sm_90a" => Ok(Self::CudaSm90),
             "cuda-sm89" | "sm89" | "sm_89" => Ok(Self::CudaSm89),
+            "cuda-sm80" | "cuda-sm86" | "sm80" | "sm86" | "sm_80" | "sm_86" => Ok(Self::CudaSm80),
+            "cuda-sm75" | "sm75" | "sm_75" => Ok(Self::CudaSm75),
             "metal" => Ok(Self::Metal),
             "cpu" | "cpu-simd" => Ok(Self::CpuSimd),
             "vulkan" => Ok(Self::Vulkan),
             _ => bail!(
-                "unknown backend profile {s:?}; expected cuda-sm120, cuda-sm89, metal, cpu, or vulkan"
+                "unknown backend profile {s:?}; expected cuda-sm120, cuda-sm90, cuda-sm89, cuda-sm80, cuda-sm75, metal, cpu, or vulkan"
             ),
         }
     }
@@ -133,6 +148,22 @@ impl BackendCaps {
         }
     }
 
+    /// Capabilities for NVIDIA Hopper (`sm_90a`).
+    #[must_use]
+    pub const fn cuda_sm90() -> Self {
+        Self {
+            profile: BackendProfile::CudaSm90,
+            fused_add_rmsnorm: true,
+            fused_rmsnorm_quant: true,
+            fused_gate_up_silu: true,
+            fused_linear_add: true,
+            fused_pointwise: true,
+            cpu_offload_moe: false,
+            pdl_overlap: true,
+            offload_experts: 0,
+        }
+    }
+
     /// Capabilities for NVIDIA Ada Lovelace (`sm_89`).
     #[must_use]
     pub const fn cuda_sm89() -> Self {
@@ -140,6 +171,38 @@ impl BackendCaps {
             profile: BackendProfile::CudaSm89,
             fused_add_rmsnorm: true,
             fused_rmsnorm_quant: true,
+            fused_gate_up_silu: true,
+            fused_linear_add: true,
+            fused_pointwise: true,
+            cpu_offload_moe: false,
+            pdl_overlap: false,
+            offload_experts: 0,
+        }
+    }
+
+    /// Capabilities for NVIDIA Ampere (`sm_80` / `sm_86`).
+    #[must_use]
+    pub const fn cuda_sm80() -> Self {
+        Self {
+            profile: BackendProfile::CudaSm80,
+            fused_add_rmsnorm: true,
+            fused_rmsnorm_quant: true,
+            fused_gate_up_silu: true,
+            fused_linear_add: true,
+            fused_pointwise: true,
+            cpu_offload_moe: false,
+            pdl_overlap: false,
+            offload_experts: 0,
+        }
+    }
+
+    /// Capabilities for NVIDIA Turing (`sm_75`).
+    #[must_use]
+    pub const fn cuda_sm75() -> Self {
+        Self {
+            profile: BackendProfile::CudaSm75,
+            fused_add_rmsnorm: true,
+            fused_rmsnorm_quant: false,
             fused_gate_up_silu: true,
             fused_linear_add: true,
             fused_pointwise: true,

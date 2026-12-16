@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Context as _, bail, ensure};
 use clap::{Arg, ArgAction, Command, ValueHint, value_parser};
 use laminar_core::{
-    ModelConfig, TargetSpec,
+    ModelConfig, RecipeSet, TargetSpec,
     codegen_rust::{HostCodegenTarget, emit_rust_bindings},
     cost_model,
     dsl::{
@@ -62,8 +62,23 @@ fn command() -> Command {
                         .long("arch")
                         .value_name("ARCH")
                         .value_parser(value_parser!(TargetArch))
-                        .help("Target architecture (cuda-sm89, cuda-sm120a, metal, vulkan, cpu-avx512, cpu-avx2, cpu-neon)")
+                        .help("Target architecture (cuda-sm75, cuda-sm80, cuda-sm86, cuda-sm89, cuda-sm90a, cuda-sm120a, metal, vulkan, cpu-avx512, cpu-avx2, cpu-neon)")
                         .required(true),
+                )
+                .arg(
+                    Arg::new("target")
+                        .long("target")
+                        .value_name("PRESET")
+                        .help("Optional hardware target preset (e.g. rtx3090, titan-rtx, h100-sxm, metal-m5-max) to resolve built-in/custom machine recipes"),
+                )
+                .arg(
+                    Arg::new("recipe")
+                        .long("recipe")
+                        .value_name("FILE")
+                        .value_hint(ValueHint::FilePath)
+                        .value_parser(value_parser!(PathBuf))
+                        .action(ArgAction::Append)
+                        .help("Layer machine-specific JSON schedule override recipe file(s) on top of built-in recipes"),
                 )
                 .arg(
                     Arg::new("kernel")
@@ -219,8 +234,23 @@ fn command() -> Command {
                         .long("arch")
                         .value_name("ARCH")
                         .value_parser(value_parser!(TargetArch))
-                        .help("Target architecture (cuda-sm89, cuda-sm120a, metal, vulkan, cpu-avx512, cpu-avx2, cpu-neon)")
+                        .help("Target architecture (cuda-sm75, cuda-sm80, cuda-sm86, cuda-sm89, cuda-sm90a, cuda-sm120a, metal, vulkan, cpu-avx512, cpu-avx2, cpu-neon)")
                         .required(true),
+                )
+                .arg(
+                    Arg::new("target")
+                        .long("target")
+                        .value_name("PRESET")
+                        .help("Optional hardware target preset (e.g. rtx3090, titan-rtx, h100-sxm, metal-m5-max) to resolve built-in/custom machine recipes"),
+                )
+                .arg(
+                    Arg::new("recipe")
+                        .long("recipe")
+                        .value_name("FILE")
+                        .value_hint(ValueHint::FilePath)
+                        .value_parser(value_parser!(PathBuf))
+                        .action(ArgAction::Append)
+                        .help("Layer machine-specific JSON schedule override recipe file(s) on top of built-in recipes"),
                 )
                 .arg(
                     Arg::new("out_dir")
@@ -266,6 +296,7 @@ fn command() -> Command {
                 ),
             graph_command(),
             targets_command(),
+            recipes_command(),
             solve_command(),
             inspect_command(),
             manifest_command(),
@@ -919,6 +950,11 @@ fn main() -> ExitCode {
             let arch = sub_m
                 .remove_one::<TargetArch>("arch")
                 .expect("--arch is required");
+            let target_preset = sub_m.remove_one::<String>("target");
+            let recipe_files: Vec<PathBuf> = sub_m
+                .remove_many::<PathBuf>("recipe")
+                .map(Iterator::collect)
+                .unwrap_or_default();
             let kernel_name = sub_m.remove_one::<String>("kernel");
             let out_path = sub_m.remove_one::<PathBuf>("out");
             let adapt = sub_m.get_flag("adapt");
@@ -928,6 +964,8 @@ fn main() -> ExitCode {
                     &stdlib,
                     &spec,
                     arch,
+                    target_preset.as_deref(),
+                    &recipe_files,
                     kernel_name.as_deref(),
                     out_path.as_deref(),
                     adapt,
@@ -1004,6 +1042,11 @@ fn main() -> ExitCode {
             let arch = sub_m
                 .remove_one::<TargetArch>("arch")
                 .expect("--arch is required");
+            let target_preset = sub_m.remove_one::<String>("target");
+            let recipe_files: Vec<PathBuf> = sub_m
+                .remove_many::<PathBuf>("recipe")
+                .map(Iterator::collect)
+                .unwrap_or_default();
             let out_dir = sub_m
                 .remove_one::<PathBuf>("out_dir")
                 .expect("--out-dir is required");
@@ -1027,6 +1070,8 @@ fn main() -> ExitCode {
                 run_build(
                     &files,
                     arch,
+                    target_preset.as_deref(),
+                    &recipe_files,
                     &out_dir,
                     host,
                     &struct_name,
@@ -1055,6 +1100,15 @@ fn main() -> ExitCode {
         "targets" => {
             let json = sub_m.get_flag("json");
             run_targets(json)
+        }
+        "recipes" => {
+            let target_preset = sub_m.remove_one::<String>("target");
+            let recipe_files: Vec<PathBuf> = sub_m
+                .remove_many::<PathBuf>("recipe")
+                .map(Iterator::collect)
+                .unwrap_or_default();
+            let json = sub_m.get_flag("json");
+            run_recipes(target_preset.as_deref(), &recipe_files, json)
         }
         "solve" => {
             let model = sub_m
@@ -1374,17 +1428,115 @@ fn load_program(
     );
 }
 
+fn load_recipe_context(
+    arch: TargetArch,
+    target_preset: Option<&str>,
+    recipe_files: &[PathBuf],
+) -> anyhow::Result<Option<(TargetSpec, RecipeSet)>> {
+    if target_preset.is_none() && recipe_files.is_empty() {
+        return Ok(None);
+    }
+    let target = match target_preset {
+        Some(preset) => TargetSpec::from_preset(preset)
+            .ok_or_else(|| anyhow::anyhow!("unknown target preset `{preset}`"))?,
+        None => TargetSpec::for_arch(arch),
+    };
+    let mut recipes = RecipeSet::builtin();
+    for path in recipe_files {
+        let user = RecipeSet::from_file(path)?;
+        recipes = recipes.with_overrides(user);
+    }
+    Ok(Some((target, recipes)))
+}
+
+fn recipes_command() -> Command {
+    Command::new("recipes")
+        .about("Inspect built-in machine-specific schedule recipes and layered user overrides")
+        .arg(Arg::new("target").long("target").value_name("PRESET").help(
+            "Filter recipes to those matching a specific target preset (e.g. rtx3090, h100-sxm)",
+        ))
+        .arg(
+            Arg::new("recipe")
+                .long("recipe")
+                .value_name("FILE")
+                .value_hint(ValueHint::FilePath)
+                .value_parser(value_parser!(PathBuf))
+                .action(ArgAction::Append)
+                .help("Layer custom JSON override recipe file(s)"),
+        )
+        .arg(
+            Arg::new("json")
+                .long("json")
+                .action(ArgAction::SetTrue)
+                .help("Emit full RecipeSet JSON (suitable as a starter override template)"),
+        )
+}
+
+fn run_recipes(
+    target_preset: Option<&str>,
+    recipe_files: &[PathBuf],
+    json: bool,
+) -> anyhow::Result<()> {
+    let mut recipes = RecipeSet::builtin();
+    for path in recipe_files {
+        recipes = recipes.with_overrides(RecipeSet::from_file(path)?);
+    }
+    if let Some(preset) = target_preset {
+        let target = TargetSpec::from_preset(preset)
+            .ok_or_else(|| anyhow::anyhow!("unknown target preset `{preset}`"))?;
+        recipes.recipes.retain(|e| {
+            let tid_ok = e
+                .match_rule
+                .target_id
+                .as_deref()
+                .is_none_or(|t| t.eq_ignore_ascii_case(&target.id));
+            let arch_ok = e.match_rule.arch.is_none_or(|a| a == target.arch);
+            tid_ok && arch_ok
+        });
+    }
+    if json {
+        println!("{}", recipes.to_json_pretty()?);
+    } else {
+        println!(
+            "{:<28} {:<12} {:<10} {:<24} NOTES",
+            "RECIPE ID", "ARCH", "PRIORITY", "TARGET"
+        );
+        for r in &recipes.recipes {
+            let arch = r
+                .match_rule
+                .arch
+                .map_or_else(|| "*".to_owned(), |a| a.to_string());
+            let target = r.match_rule.target_id.as_deref().unwrap_or("*");
+            println!(
+                "{:<28} {:<12} {:<10} {:<24} {}",
+                r.id, arch, r.priority, target, r.notes
+            );
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI emit handler accepts target/recipe override parameters alongside output flags."
+)]
 fn run_emit(
     stdlib: &KernelStdlib,
     spec: &str,
     arch: TargetArch,
+    target_preset: Option<&str>,
+    recipe_files: &[PathBuf],
     kernel_name: Option<&str>,
     out_path: Option<&Path>,
     adapt: bool,
     json: bool,
 ) -> anyhow::Result<()> {
     let mut program = load_program(stdlib, spec, kernel_name)?;
-    if adapt {
+    if let Some((target, recipes)) = load_recipe_context(arch, target_preset, recipe_files)?
+        && let Some(applied_id) = recipes.apply_to_program(&target, &mut program)
+    {
+        eprintln!("applied recipe `{applied_id}` for target `{}`", target.id);
+    } else if adapt {
         program = program.adapted_for(arch);
     }
     let emitted = program.emit(arch)?;
@@ -1487,7 +1639,10 @@ fn run_check(
         }
 
         let profile = match arch {
+            Some(TargetArch::CudaSm75) => graph::BackendProfile::CudaSm75,
+            Some(TargetArch::CudaSm80 | TargetArch::CudaSm86) => graph::BackendProfile::CudaSm80,
             Some(TargetArch::CudaSm89) => graph::BackendProfile::CudaSm89,
+            Some(TargetArch::CudaSm90a) => graph::BackendProfile::CudaSm90,
             Some(TargetArch::Metal) => graph::BackendProfile::Metal,
             Some(TargetArch::VulkanCoopMat) => graph::BackendProfile::Vulkan,
             Some(TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon) => {
@@ -1626,6 +1781,8 @@ fn run_bindgen(
 fn run_build(
     files: &[PathBuf],
     arch: TargetArch,
+    target_preset: Option<&str>,
+    recipe_files: &[PathBuf],
     out_dir: &Path,
     host: Option<HostCodegenTarget>,
     struct_name: &str,
@@ -1637,15 +1794,20 @@ fn run_build(
     typecheck_module(&module)?;
     fs::create_dir_all(out_dir)
         .with_context(|| format!("creating bundle directory {}", out_dir.display()))?;
+    let recipe_ctx = load_recipe_context(arch, target_preset, recipe_files)?;
 
     let ext = arch.file_ext();
     let mut functions = BTreeMap::new();
     for k in &module.kernels {
-        let prog = if adapt {
-            k.adapted_for(arch)
+        let mut prog = k.clone();
+        let applied_recipe = if let Some((ref target, ref recipes)) = recipe_ctx {
+            recipes.apply_to_program(target, &mut prog)
         } else {
-            k.clone()
+            None
         };
+        if applied_recipe.is_none() && adapt {
+            prog = prog.adapted_for(arch);
+        }
         let emitted = prog.emit(arch)?;
         let artifact_stem = if emitted.entry_symbol == "main" {
             prog.name.as_str()
@@ -1674,11 +1836,7 @@ fn run_build(
         functions.insert(artifact_stem.to_owned(), entry);
     }
 
-    let manifest_arch = match arch {
-        TargetArch::CudaSm120a => "sm_120a",
-        TargetArch::CudaSm89 => "sm_89",
-        _ => arch.as_str(),
-    };
+    let manifest_arch = arch.cuda_arch_flag().unwrap_or_else(|| arch.as_str());
     let manifest = serde_json::json!({
         "schema_version": 1,
         "arch": manifest_arch,
@@ -2797,6 +2955,8 @@ mod tests {
             &reloaded,
             dc_lam.to_str().expect("utf8 path"),
             TargetArch::CudaSm89,
+            None,
+            &[],
             None,
             Some(&out_path),
             true,

@@ -2561,9 +2561,15 @@ impl Parser {
         let (ident, span) = self.expect_ident("mma instruction")?;
         match ident.as_str() {
             "none" => Ok(MmaInst::None),
+            "cuda_m16n8k8_f16" => Ok(MmaInst::CudaM16n8k8F16),
+            "cuda_m16n8k8_f16_accum" => Ok(MmaInst::CudaM16n8k8F16Accum),
+            "cuda_m8n8k16_int8" => Ok(MmaInst::CudaM8n8k16Int8),
             "cuda_m16n8k16_bf16" => Ok(MmaInst::CudaM16n8k16Bf16),
             "cuda_m16n8k16_f16" => Ok(MmaInst::CudaM16n8k16F16),
+            "cuda_m16n8k16_f16_accum" => Ok(MmaInst::CudaM16n8k16F16Accum),
             "cuda_m16n8k32_int8" => Ok(MmaInst::CudaM16n8k32Int8),
+            "cuda_m16n8k32_fp8_f16_accum" => Ok(MmaInst::CudaM16n8k32Fp8F16Accum),
+            "cuda_wgmma_sm90" => Ok(MmaInst::CudaWgmmaSm90),
             "cuda_mxf4nvf4_sm120" => Ok(MmaInst::CudaMxf4Nvf4Sm120),
             "cuda_mxf8_sm120" => Ok(MmaInst::CudaMxf8Sm120),
             "metal_simdgroup_8x8" => Ok(MmaInst::MetalSimdgroup8x8),

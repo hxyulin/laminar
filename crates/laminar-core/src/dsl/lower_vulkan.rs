@@ -803,7 +803,9 @@ fn emit_tiled_gemm(
     let use_bf16 = weight_enc == QuantEncoding::Bf16;
 
     if use_coopmat {
-        // Multi-subgroup cooperative matrix tiling: each subgroup owns a 16x16 coopmat tile.
+        // LDS-staged multi-subgroup cooperative matrix tiling (`C = A @ B^T`) for RDNA3/4 & Vulkan GPUs.
+        // Each subgroup computes a `sub_m x sub_n` grid of 16x16 coopmat tiles from bank-padded LDS,
+        // cutting global memory bandwidth by 2-4x compared to unbuffered global coopMatLoad.
         let sg_count = (sched.block_threads / 32).max(1);
         let (sg_m, sg_n) = match sg_count {
             8.. => (4u32, 2u32),
@@ -811,9 +813,12 @@ fn emit_tiled_gemm(
             2..=3 => (2u32, 1u32),
             _ => (1u32, 1u32),
         };
-        let tm = sg_m * 16;
-        let tn = sg_n * 16;
-        let tk = 16u32;
+        let sub_m: u32 = if sched.tile_m >= sg_m * 32 { 2 } else { 1 };
+        let sub_n: u32 = if sched.tile_n >= sg_n * 32 { 2 } else { 1 };
+        let tm = sg_m * sub_m * 16;
+        let tn = sg_n * sub_n * 16;
+        let tk: u32 = if sched.tile_k >= 32 { 32 } else { 16 };
+        let lds_stride = tk + 8;
         let grid_x = (n as u32).div_ceil(tn);
         let grid_y = (m as u32).div_ceil(tm);
 
@@ -851,38 +856,109 @@ fn emit_tiled_gemm(
                  uint K;\n\
              }} pc;\n\
              \n\
+             shared {elem_ty} a_lds[{tm}u * {lds_stride}u];\n\
+             shared {elem_ty} b_lds[{tn}u * {lds_stride}u];\n\
+             \n\
              void main() {{\n\
                  const uint kDefaultM = {m}u;\n\
                  const uint kDefaultN = {n}u;\n\
                  const uint kDefaultK = {k}u;\n\
+                 const uint kTileM = {tm}u;\n\
+                 const uint kTileN = {tn}u;\n\
+                 const uint kTileK = {tk}u;\n\
+                 const uint kLdsStride = {lds_stride}u;\n\
                  const uint kSgM = {sg_m}u;\n\
                  const uint kSgN = {sg_n}u;\n\
-                 uint sg = gl_SubgroupID;\n\
-                 uint tile_m = gl_WorkGroupID.y * {tm}u + (sg / kSgN) * 16u;\n\
-                 uint tile_n = gl_WorkGroupID.x * {tn}u + (sg % kSgN) * 16u;\n\
-                 if (sg >= kSgM * kSgN || tile_m >= pc.M || tile_n >= pc.N) return;\n\
-                 coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =\n\
-                     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);\n\
-                 for (uint kk = 0u; kk < pc.K; kk += {tk}u) {{\n\
-                     coopmat<{elem_ty}, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;\n\
-                     coopmat<{elem_ty}, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;\n\
-                     coopMatLoad(matA, a, tile_m * pc.K + kk, pc.K, gl_CooperativeMatrixLayoutRowMajor);\n\
-                     coopMatLoad(matB, b, kk * pc.N + tile_n, pc.N, gl_CooperativeMatrixLayoutRowMajor);\n\
-                     acc = coopMatMulAdd(matA, matB, acc);\n\
-                 }}\n\
-                 coopMatStore(acc, out_c, tile_m * pc.N + tile_n, pc.N, gl_CooperativeMatrixLayoutRowMajor);"
+                 const uint tid = gl_LocalInvocationID.x;\n\
+                 const uint sg = gl_SubgroupID;\n\
+                 const uint wg_m = gl_WorkGroupID.y * kTileM;\n\
+                 const uint wg_n = gl_WorkGroupID.x * kTileN;\n\
+                 const uint sg_m0 = (sg / kSgN) * ({sub_m}u * 16u);\n\
+                 const uint sg_n0 = (sg % kSgN) * ({sub_n}u * 16u);"
         );
+        for mi in 0..sub_m {
+            for ni in 0..sub_n {
+                let _ = writeln!(
+                    out,
+                    "    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc_{mi}_{ni} =\n\
+                         coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);"
+                );
+            }
+        }
+        let _ = writeln!(
+            out,
+            "    for (uint k0 = 0u; k0 < pc.K; k0 += kTileK) {{\n\
+                 for (uint idx = tid; idx < kTileM * kTileK; idx += {}u) {{\n\
+                     uint r = idx / kTileK;\n\
+                     uint c = idx - r * kTileK;\n\
+                     uint gr = wg_m + r;\n\
+                     a_lds[r * kLdsStride + c] = (gr < pc.M && k0 + c < pc.K) ? a[gr * pc.K + k0 + c] : {elem_ty}(0.0);\n\
+                 }}\n\
+                 for (uint idx = tid; idx < kTileN * kTileK; idx += {}u) {{\n\
+                     uint r = idx / kTileK;\n\
+                     uint c = idx - r * kTileK;\n\
+                     uint gn = wg_n + r;\n\
+                     b_lds[r * kLdsStride + c] = (gn < pc.N && k0 + c < pc.K) ? b[gn * pc.K + k0 + c] : {elem_ty}(0.0);\n\
+                 }}\n\
+                 memoryBarrierShared();\n\
+                 barrier();\n\
+                 if (sg < kSgM * kSgN) {{\n\
+                     for (uint kk = 0u; kk < kTileK; kk += 16u) {{",
+            sched.block_threads, sched.block_threads
+        );
+        for mi in 0..sub_m {
+            let mo = mi * 16;
+            let _ = writeln!(
+                out,
+                "            coopmat<{elem_ty}, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA_{mi};\n\
+                     coopMatLoad(matA_{mi}, a_lds, (sg_m0 + {mo}u) * kLdsStride + kk, kLdsStride, gl_CooperativeMatrixLayoutRowMajor);"
+            );
+        }
+        for ni in 0..sub_n {
+            let no = ni * 16;
+            let _ = writeln!(
+                out,
+                "            coopmat<{elem_ty}, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB_{ni};\n\
+                     coopMatLoad(matB_{ni}, b_lds, (sg_n0 + {no}u) * kLdsStride + kk, kLdsStride, gl_CooperativeMatrixLayoutColumnMajor);"
+            );
+        }
+        for mi in 0..sub_m {
+            for ni in 0..sub_n {
+                let _ = writeln!(
+                    out,
+                    "            acc_{mi}_{ni} = coopMatMulAdd(matA_{mi}, matB_{ni}, acc_{mi}_{ni});"
+                );
+            }
+        }
+        let _ = writeln!(
+            out,
+            "        }}\n\
+                 }}\n\
+                 barrier();\n\
+             }}\n\
+             if (sg < kSgM * kSgN) {{"
+        );
+        for mi in 0..sub_m {
+            let mo = mi * 16;
+            for ni in 0..sub_n {
+                let no = ni * 16;
+                let _ = writeln!(
+                    out,
+                    "        if (wg_m + sg_m0 + {mo}u < pc.M && wg_n + sg_n0 + {no}u < pc.N) {{\n\
+                         coopMatStore(acc_{mi}_{ni}, out_c, (wg_m + sg_m0 + {mo}u) * pc.N + (wg_n + sg_n0 + {no}u), pc.N, gl_CooperativeMatrixLayoutRowMajor);\n\
+                     }}"
+                );
+            }
+        }
+        let _ = writeln!(out, "    }}");
         if req.needs_residual {
             let _ = writeln!(
                 out,
                 "    memoryBarrierBuffer();\n\
                  barrier();\n\
-                 uint tid = gl_LocalInvocationID.x;\n\
-                 uint wg_m = gl_WorkGroupID.y * {tm}u;\n\
-                 uint wg_n = gl_WorkGroupID.x * {tn}u;\n\
-                 for (uint i = tid; i < {tm}u * {tn}u; i += {}u) {{\n\
-                     uint r = wg_m + i / {tn}u;\n\
-                     uint c = wg_n + i % {tn}u;\n\
+                 for (uint i = tid; i < kTileM * kTileN; i += {}u) {{\n\
+                     uint r = wg_m + i / kTileN;\n\
+                     uint c = wg_n + i % kTileN;\n\
                      if (r < pc.M && c < pc.N) {{\n\
                          uint out_idx = r * pc.N + c;\n\
                          out_c[out_idx] = out_c[out_idx] + residual[out_idx];\n\

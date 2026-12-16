@@ -446,7 +446,12 @@ impl LaminarManifest {
 
 const fn backend_family(arch: TargetArch) -> &'static str {
     match arch {
-        TargetArch::CudaSm89 | TargetArch::CudaSm120a => "cuda",
+        TargetArch::CudaSm75
+        | TargetArch::CudaSm80
+        | TargetArch::CudaSm86
+        | TargetArch::CudaSm89
+        | TargetArch::CudaSm90a
+        | TargetArch::CudaSm120a => "cuda",
         TargetArch::Metal => "metal",
         TargetArch::VulkanCoopMat => "vulkan",
         TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => "cpu",

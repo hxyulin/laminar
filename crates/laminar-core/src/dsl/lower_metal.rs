@@ -510,15 +510,24 @@ fn emit_header(out: &mut String, program: &KernelProgram) {
          \n\
          #include <metal_stdlib>\n\
          #include <metal_simdgroup_matrix>\n\
+         #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)\n\
+         #include <metal_tensor>\n\
+         #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n\
+         #define SIPHON_HAS_METAL4_MPP 1\n\
+         #else\n\
+         #define SIPHON_HAS_METAL4_MPP 0\n\
+         #endif\n\
          using namespace metal;\n\
          \n\
-         // Branchless vector ALU E2M1 (NVFP4) 4-nibble decoder (zero constant-cache LUT serialization).\n\
+         constant half kE2m1Lut[16] = {{\n\
+             0.0h, 0.5h, 1.0h, 1.5h, 2.0h, 3.0h, 4.0h, 6.0h,\n\
+             -0.0h, -0.5h, -1.0h, -1.5h, -2.0h, -3.0h, -4.0h, -6.0h\n\
+         }};\n\
+         \n\
+         // Fast LUT E2M1 (NVFP4) 4-nibble decoder (16-entry constant table in uniform cache).\n\
          static inline float4 e2m1_nib4(uint4 nib) {{\n\
-             uint4 sign = (nib & 8u) << 28u;\n\
-             uint4 m = nib & 7u;\n\
-             uint4 norm = (m + 252u) << 22u;\n\
-             uint4 sub = m * 0x3f000000u;\n\
-             return as_type<float4>(sign | select(norm, sub, m < 2u));\n\
+             uint4 idx = nib & 0xfu;\n\
+             return float4(kE2m1Lut[idx.x], kE2m1Lut[idx.y], kE2m1Lut[idx.z], kE2m1Lut[idx.w]);\n\
          }}\n\
          \n\
          static inline float e2m1_decode(uchar nibble) {{\n\
@@ -557,25 +566,18 @@ fn emit_header(out: &mut String, program: &KernelProgram) {
          }}\n\
          \n\
          static inline float e2m1_u32_dot(uint w, float4 xa, float4 xb) {{\n\
-             float4 wa = e2m1_nib4(uint4(w, w >> 4u, w >> 8u, w >> 12u));\n\
-             float4 wb = e2m1_nib4(uint4(w >> 16u, w >> 20u, w >> 24u, w >> 28u));\n\
-             return dot(xa, wa) + dot(xb, wb);\n\
+             half4 wa = half4(kE2m1Lut[w & 0xfu], kE2m1Lut[(w >> 4u) & 0xfu], kE2m1Lut[(w >> 8u) & 0xfu], kE2m1Lut[(w >> 12u) & 0xfu]);\n\
+             half4 wb = half4(kE2m1Lut[(w >> 16u) & 0xfu], kE2m1Lut[(w >> 20u) & 0xfu], kE2m1Lut[(w >> 24u) & 0xfu], kE2m1Lut[w >> 28u]);\n\
+             return dot(xa, float4(wa)) + dot(xb, float4(wb));\n\
          }}\n\
          \n\
          static inline float q4_u32_dot(uint w, float4 xa, float4 xb) {{\n\
-             float4 qa = float4(\n\
-                 float(w & 0xfu),\n\
-                 float((w >> 4u) & 0xfu),\n\
-                 float((w >> 8u) & 0xfu),\n\
-                 float((w >> 12u) & 0xfu)\n\
-             );\n\
-             float4 qb = float4(\n\
-                 float((w >> 16u) & 0xfu),\n\
-                 float((w >> 20u) & 0xfu),\n\
-                 float((w >> 24u) & 0xfu),\n\
-                 float(w >> 28u)\n\
-             );\n\
-             return dot(xa, qa) + dot(xb, qb);\n\
+             // Magic-bias FP16 nibble unpack (0x6400 + n - 1024.0h) avoids integer-to-float conversions.\n\
+             ushort4 ua = ushort4((w & 0xfu) | 0x6400u, ((w >> 4u) & 0xfu) | 0x6400u, ((w >> 8u) & 0xfu) | 0x6400u, ((w >> 12u) & 0xfu) | 0x6400u);\n\
+             ushort4 ub = ushort4(((w >> 16u) & 0xfu) | 0x6400u, ((w >> 20u) & 0xfu) | 0x6400u, ((w >> 24u) & 0xfu) | 0x6400u, (w >> 28u) | 0x6400u);\n\
+             half4 qa = as_type<half4>(ua) - half4(1024.0h);\n\
+             half4 qb = as_type<half4>(ub) - half4(1024.0h);\n\
+             return dot(xa, float4(qa)) + dot(xb, float4(qb));\n\
          }}\n\
          \n\
          static inline float fp8_u32_dot(uint w, float4 xv) {{\n\
@@ -1332,6 +1334,25 @@ fn emit_tiled_gemm(
         ""
     };
 
+    let can_use_mpp = !is_quant_weight
+        && !req.needs_residual
+        && program.epilogue.is_empty()
+        && matches!(
+            (act_enc, weight_enc, effective_out),
+            (QuantEncoding::F16, QuantEncoding::F16, QuantEncoding::F16)
+                | (
+                    QuantEncoding::Bf16,
+                    QuantEncoding::Bf16,
+                    QuantEncoding::Bf16
+                )
+                | (QuantEncoding::F32, QuantEncoding::F32, QuantEncoding::F32)
+        );
+    let mpp_elem_ty = match act_enc {
+        QuantEncoding::Bf16 => "bfloat",
+        QuantEncoding::F32 => "float",
+        _ => "half",
+    };
+
     let _ = writeln!(
         out,
         "struct {sym}_params {{\n\
@@ -1360,11 +1381,36 @@ fn emit_tiled_gemm(
              constexpr uint kDefaultN = {n}u;\n\
              constexpr uint kDefaultK = {k}u;\n\
              (void)kDefaultM; (void)kDefaultN; (void)kDefaultK; (void)lane;\n\
-             threadgroup {ab_ty} a_tile[kTileM * kStrideA];\n\
-             threadgroup {ab_ty} b_tile[kTileN * kStrideB];\n\
              uint m0 = tgid.y * kTileM;\n\
              uint n0 = tgid.x * kTileN;"
     );
+    if can_use_mpp {
+        let _ = writeln!(
+            out,
+            "#if SIPHON_HAS_METAL4_MPP\n\
+                 (void)residual; (void)tid; (void)sg; (void)kTileK; (void)kStrideA; (void)kStrideB;\n\
+                 tensor<device {mpp_elem_ty}, dextents<int32_t, 2>, tensor_inline> tA(const_cast<device {mpp_elem_ty}*>((device const {mpp_elem_ty}*)a), dextents<int32_t, 2>(int32_t(p.K), int32_t(p.M)));\n\
+                 tensor<device {mpp_elem_ty}, dextents<int32_t, 2>, tensor_inline> tB(const_cast<device {mpp_elem_ty}*>((device const {mpp_elem_ty}*)b), dextents<int32_t, 2>(int32_t(p.K), int32_t(p.N)));\n\
+                 tensor<device {mpp_elem_ty}, dextents<int32_t, 2>, tensor_inline> tC((device {mpp_elem_ty}*)out, dextents<int32_t, 2>(int32_t(p.N), int32_t(p.M)));\n\
+                 constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(\n\
+                     int(kTileM), int(kTileN), static_cast<int>(metal::dynamic_extent),\n\
+                     false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply);\n\
+                 mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<{sg_count}>> mm_op;\n\
+                 auto mA = tA.slice(0, int32_t(m0));\n\
+                 auto mB = tB.slice(0, int32_t(n0));\n\
+                 auto mC = tC.slice(int32_t(n0), int32_t(m0));\n\
+                 mm_op.run(mA, mB, mC);\n\
+             #else\n\
+                 threadgroup {ab_ty} a_tile[kTileM * kStrideA];\n\
+                 threadgroup {ab_ty} b_tile[kTileN * kStrideB];"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "    threadgroup {ab_ty} a_tile[kTileM * kStrideA];\n\
+                 threadgroup {ab_ty} b_tile[kTileN * kStrideB];"
+        );
+    }
 
     if use_simdgroup {
         let a_vec4_load = match act_enc {
@@ -1675,7 +1721,11 @@ fn emit_tiled_gemm(
                 );
             }
         }
-        let _ = writeln!(out, "    }}\n}}");
+        if can_use_mpp {
+            let _ = writeln!(out, "    }}\n#endif\n}}");
+        } else {
+            let _ = writeln!(out, "    }}\n}}");
+        }
         return [grid_x, grid_y, 1];
     }
 
@@ -1716,7 +1766,11 @@ fn emit_tiled_gemm(
         indent: "            ",
     };
     out.push_str(&emit_metal_epilogue(&program.epilogue, &epilogue_ctx));
-    let _ = writeln!(out, "        }}\n    }}\n}}");
+    if can_use_mpp {
+        let _ = writeln!(out, "        }}\n    }}\n#endif\n}}");
+    } else {
+        let _ = writeln!(out, "        }}\n    }}\n}}");
+    }
     [grid_x, grid_y, 1]
 }
 

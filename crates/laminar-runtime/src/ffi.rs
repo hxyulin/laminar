@@ -89,7 +89,11 @@ pub unsafe extern "C" fn laminar_rt_emit_kernel_json(
         Err(e) => return err_json(&format!("invalid KernelProgram JSON: {e}")),
     };
     let arch = match a_str {
+        "cuda-sm75" | "sm_75" => TargetArch::CudaSm75,
+        "cuda-sm80" | "sm_80" => TargetArch::CudaSm80,
+        "cuda-sm86" | "sm_86" => TargetArch::CudaSm86,
         "cuda-sm89" | "sm_89" => TargetArch::CudaSm89,
+        "cuda-sm90" | "cuda-sm90a" | "sm_90" | "sm_90a" => TargetArch::CudaSm90a,
         "cuda-sm120" | "sm_120a" | "cuda" => TargetArch::CudaSm120a,
         "metal" => TargetArch::Metal,
         "vulkan" => TargetArch::VulkanCoopMat,
@@ -270,7 +274,11 @@ pub unsafe extern "C" fn laminar_rt_cuda_compile_cubin(
         return err_json("invalid utf-8");
     };
     let arch = match arch_s {
+        "sm_75" | "cuda-sm75" => TargetArch::CudaSm75,
+        "sm_80" | "cuda-sm80" => TargetArch::CudaSm80,
+        "sm_86" | "cuda-sm86" => TargetArch::CudaSm86,
         "sm_89" | "cuda-sm89" => TargetArch::CudaSm89,
+        "sm_90" | "sm_90a" | "cuda-sm90" | "cuda-sm90a" => TargetArch::CudaSm90a,
         "sm_120a" | "cuda-sm120" => TargetArch::CudaSm120a,
         other => return err_json(&format!("unsupported CUDA arch {other:?}")),
     };

@@ -279,8 +279,16 @@ mod tests {
                 assert_eq!(emitted.file_ext, arch.file_ext());
 
                 match arch {
-                    TargetArch::CudaSm89 => {
+                    TargetArch::CudaSm75
+                    | TargetArch::CudaSm80
+                    | TargetArch::CudaSm86
+                    | TargetArch::CudaSm89 => {
                         assert!(emitted.source.contains("e2m1x2_to_f16x2_sm89"));
+                        assert!(emitted.source.contains("__launch_bounds__"));
+                        assert!(emitted.source.contains("extern \"C\" __global__"));
+                    }
+                    TargetArch::CudaSm90a => {
+                        assert!(emitted.source.contains("make_wgmma_desc_sw128"));
                         assert!(emitted.source.contains("__launch_bounds__"));
                         assert!(emitted.source.contains("extern \"C\" __global__"));
                     }
@@ -416,7 +424,7 @@ mod tests {
                 .contains("siphon_dsl::mma_mxf4nvf4_m16n8k64")
         );
         assert!(tc_sm120.source.contains("cp.async.cg.shared.global"));
-        assert!(tc_sm120.source.contains("#if !SIPHON_SM89"));
+        assert!(tc_sm120.source.contains("#if SIPHON_HAS_BLACKWELL_FP4"));
 
         let tc_sm89 = tc
             .adapted_for(TargetArch::CudaSm89)
@@ -537,6 +545,13 @@ mod tests {
             assert_eq!(entry.origin, StdlibOrigin::StdlibCustom);
             for arch in TargetArch::ALL {
                 let adapted = entry.program.adapted_for(arch);
+                if let KernelBody::Custom(custom) = &adapted.body
+                    && let Some(InlineTarget::CudaPtx { min_sm, .. }) = custom.resolve_target(arch)
+                    && arch.cuda_sm_num().is_some_and(|sm| *min_sm > sm)
+                {
+                    assert!(adapted.emit(arch).is_err());
+                    continue;
+                }
                 let emitted = adapted.emit(arch).unwrap_or_else(|e| {
                     panic!("stdlib custom kernel {name} failed on {arch}: {e:#}")
                 });

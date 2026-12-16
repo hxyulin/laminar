@@ -563,7 +563,12 @@ pub const fn block_quant_for_target(dtype: DType, arch: TargetArch) -> BlockQuan
             | TargetArch::CpuNeon
             | TargetArch::CpuAvx2
             | TargetArch::CpuAvx512 => BlockQuantSpec::q4_g64(),
-            TargetArch::CudaSm89 | TargetArch::CudaSm120a => BlockQuantSpec::q4_g32(),
+            TargetArch::CudaSm75
+            | TargetArch::CudaSm80
+            | TargetArch::CudaSm86
+            | TargetArch::CudaSm89
+            | TargetArch::CudaSm90a
+            | TargetArch::CudaSm120a => BlockQuantSpec::q4_g32(),
         },
         DType::Fp8E4m3 => BlockQuantSpec::fp8(),
         DType::Int8 => BlockQuantSpec::int8(),
@@ -644,7 +649,12 @@ pub fn compile_model_graph(
     };
 
     let backend_family = match target.arch {
-        TargetArch::CudaSm89 | TargetArch::CudaSm120a => "cuda",
+        TargetArch::CudaSm75
+        | TargetArch::CudaSm80
+        | TargetArch::CudaSm86
+        | TargetArch::CudaSm89
+        | TargetArch::CudaSm90a
+        | TargetArch::CudaSm120a => "cuda",
         TargetArch::Metal => "metal",
         TargetArch::VulkanCoopMat => "vulkan",
         TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => "cpu",
@@ -860,7 +870,8 @@ fn build_weight_layout_plan(
             DType::Int4
         }
         TargetArch::CudaSm120a => DType::Nvfp4,
-        TargetArch::CudaSm89 | TargetArch::VulkanCoopMat => DType::Fp8E4m3,
+        TargetArch::CudaSm90a | TargetArch::CudaSm89 | TargetArch::VulkanCoopMat => DType::Fp8E4m3,
+        TargetArch::CudaSm86 | TargetArch::CudaSm80 | TargetArch::CudaSm75 => DType::Int8,
     };
     let default_dtype = graph
         .nodes
@@ -1081,8 +1092,13 @@ fn default_schedule_for_body(body: &KernelBody, target: &TargetSpec) -> TileSche
         KernelBody::QuantGemv { .. } | KernelBody::SwiGluFused { .. } => {
             let (threads, rows_per_warp, load_policy, stages, preload_stages) = match target.arch {
                 TargetArch::Metal => (256, 2, LoadPolicy::CachedCa, 2, 1),
-                TargetArch::CudaSm120a => (128, 2, LoadPolicy::EvictFirstL2, 2, 2),
-                TargetArch::CudaSm89 => (128, 2, LoadPolicy::EvictFirstL2, 1, 1),
+                TargetArch::CudaSm120a | TargetArch::CudaSm90a => {
+                    (128, 2, LoadPolicy::EvictFirstL2, 2, 2)
+                }
+                TargetArch::CudaSm89 | TargetArch::CudaSm86 | TargetArch::CudaSm80 => {
+                    (128, 2, LoadPolicy::EvictFirstL2, 1, 1)
+                }
+                TargetArch::CudaSm75 => (128, 2, LoadPolicy::StreamingCs, 1, 0),
                 TargetArch::VulkanCoopMat => (128, 2, LoadPolicy::CachedCa, 1, 0),
                 TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => {
                     (64, 4, LoadPolicy::CachedCa, 1, 0)
@@ -1121,13 +1137,34 @@ fn default_schedule_for_body(body: &KernelBody, target: &TargetSpec) -> TileSche
         }
         KernelBody::TiledGemm { .. } => {
             let (threads, tm, tn, tk, mma, load_policy, stages) = match target.arch {
-                TargetArch::CudaSm120a | TargetArch::CudaSm89 => (
+                TargetArch::CudaSm90a => (
+                    256,
+                    128,
+                    128,
+                    64,
+                    MmaInst::CudaWgmmaSm90,
+                    LoadPolicy::CpAsync,
+                    3,
+                ),
+                TargetArch::CudaSm120a
+                | TargetArch::CudaSm89
+                | TargetArch::CudaSm86
+                | TargetArch::CudaSm80 => (
                     128,
                     32,
                     32,
                     32,
                     MmaInst::CudaM16n8k16Bf16,
                     LoadPolicy::CpAsync,
+                    2,
+                ),
+                TargetArch::CudaSm75 => (
+                    128,
+                    64,
+                    64,
+                    32,
+                    MmaInst::CudaM16n8k8F16,
+                    LoadPolicy::CachedCa,
                     2,
                 ),
                 TargetArch::Metal => (

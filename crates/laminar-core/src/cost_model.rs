@@ -298,14 +298,15 @@ pub fn launch_overhead_us(
     metal_concurrent_encoder: bool,
 ) -> (f64, f64) {
     match target.arch {
-        TargetArch::CudaSm120a => {
+        TargetArch::CudaSm120a | TargetArch::CudaSm90a => {
             if pdl_enabled && target.pdl_overlap {
                 (0.25, 0.15)
             } else {
                 (1.10, 0.70)
             }
         }
-        TargetArch::CudaSm89 => (1.15, 0.65),
+        TargetArch::CudaSm89 | TargetArch::CudaSm86 | TargetArch::CudaSm80 => (1.15, 0.65),
+        TargetArch::CudaSm75 => (1.35, 0.80),
         TargetArch::Metal => {
             if metal_concurrent_encoder {
                 (0.35, 0.25)
@@ -326,14 +327,44 @@ pub fn peak_tflops_for(target: &TargetSpec, mma: MmaInst) -> f64 {
         TargetArch::CudaSm120a => match mma {
             MmaInst::CudaMxf4Nvf4Sm120 if target.native_fp4_mma => sm * 9.8,
             MmaInst::CudaMxf8Sm120 if target.native_fp8_mma => sm * 4.9,
-            MmaInst::CudaM16n8k32Int8 => sm * 4.93,
+            MmaInst::CudaM16n8k32Int8 | MmaInst::CudaM16n8k32Fp8F16Accum => sm * 4.93,
+            MmaInst::CudaM16n8k16F16Accum => sm * 4.90,
             MmaInst::CudaM16n8k16Bf16 | MmaInst::CudaM16n8k16F16 => sm * 2.45,
             _ => sm * 0.62,
         },
+        TargetArch::CudaSm90a => match mma {
+            MmaInst::CudaWgmmaSm90
+            | MmaInst::CudaM16n8k32Fp8F16Accum
+            | MmaInst::CudaM16n8k32Int8 => sm * 15.0,
+            MmaInst::CudaM16n8k16Bf16
+            | MmaInst::CudaM16n8k16F16
+            | MmaInst::CudaM16n8k16F16Accum => sm * 7.5,
+            _ => sm * 0.51,
+        },
         TargetArch::CudaSm89 => match mma {
-            MmaInst::CudaM16n8k32Int8 => sm * 5.16,
-            MmaInst::CudaM16n8k16Bf16 | MmaInst::CudaM16n8k16F16 => sm * 2.58,
+            MmaInst::CudaM16n8k32Int8 | MmaInst::CudaM16n8k32Fp8F16Accum => sm * 5.16,
+            MmaInst::CudaM16n8k16F16Accum => sm * 2.58,
+            MmaInst::CudaM16n8k16Bf16 | MmaInst::CudaM16n8k16F16 => sm * 1.29,
             _ => sm * 0.64,
+        },
+        TargetArch::CudaSm80 => match mma {
+            MmaInst::CudaM16n8k32Int8 => sm * 5.78,
+            MmaInst::CudaM16n8k16Bf16
+            | MmaInst::CudaM16n8k16F16
+            | MmaInst::CudaM16n8k16F16Accum => sm * 2.89,
+            _ => sm * 0.18,
+        },
+        TargetArch::CudaSm86 => match mma {
+            MmaInst::CudaM16n8k32Int8 => sm * 3.46,
+            MmaInst::CudaM16n8k16F16Accum => sm * 1.73,
+            MmaInst::CudaM16n8k16Bf16 | MmaInst::CudaM16n8k16F16 => sm * 0.87,
+            _ => sm * 0.43,
+        },
+        TargetArch::CudaSm75 => match mma {
+            MmaInst::CudaM8n8k16Int8 => sm * 3.16,
+            MmaInst::CudaM16n8k8F16Accum => sm * 1.58,
+            MmaInst::CudaM16n8k8F16 => sm * 0.79,
+            _ => sm * 0.20,
         },
         TargetArch::Metal => match mma {
             MmaInst::MetalSimdgroup8x8 => sm * 0.95,
@@ -411,13 +442,18 @@ pub fn estimate_blocks_per_sm(
     }
     let threads = block_threads.max(target.subgroup_size.max(1));
     let max_threads_per_sm: u32 = match target.arch {
-        TargetArch::CudaSm120a | TargetArch::CudaSm89 => 1536,
-        TargetArch::Metal | TargetArch::VulkanCoopMat => 1024,
+        TargetArch::CudaSm90a | TargetArch::CudaSm80 => 2048,
+        TargetArch::CudaSm120a | TargetArch::CudaSm89 | TargetArch::CudaSm86 => 1536,
+        TargetArch::CudaSm75 | TargetArch::Metal | TargetArch::VulkanCoopMat => 1024,
         TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => 1,
     };
     let max_hw_blocks_per_sm: u32 = match target.arch {
+        TargetArch::CudaSm90a | TargetArch::CudaSm80 => 32,
         TargetArch::CudaSm120a | TargetArch::CudaSm89 => 24,
-        TargetArch::Metal | TargetArch::VulkanCoopMat => 16,
+        TargetArch::CudaSm86
+        | TargetArch::CudaSm75
+        | TargetArch::Metal
+        | TargetArch::VulkanCoopMat => 16,
         TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => 1,
     };
 
@@ -429,8 +465,10 @@ pub fn estimate_blocks_per_sm(
     } else {
         // SM shared-memory pool is typically ~1x-1.28x max_smem_per_block on consumer GPUs.
         let pool = match target.arch {
-            TargetArch::CudaSm120a | TargetArch::CudaSm89 => 128 * 1024,
-            TargetArch::Metal => 64 * 1024,
+            TargetArch::CudaSm90a => 228 * 1024,
+            TargetArch::CudaSm80 => 164 * 1024,
+            TargetArch::CudaSm120a | TargetArch::CudaSm89 | TargetArch::CudaSm86 => 128 * 1024,
+            TargetArch::CudaSm75 | TargetArch::Metal => 64 * 1024,
             _ => target.max_smem_per_block,
         };
         u32::try_from(pool / smem_bytes).unwrap_or(max_hw_blocks_per_sm)
@@ -561,8 +599,12 @@ pub fn effective_bandwidth_gbs(
 
     // Realistic peak achievable HBM/unified bandwidth fraction (~93% on NVIDIA, ~90% on Metal/Vulkan).
     let arch_bw_ceiling = match target.arch {
-        TargetArch::CudaSm120a | TargetArch::CudaSm89 => 0.93,
-        TargetArch::Metal => 0.90,
+        TargetArch::CudaSm120a
+        | TargetArch::CudaSm90a
+        | TargetArch::CudaSm89
+        | TargetArch::CudaSm86
+        | TargetArch::CudaSm80 => 0.93,
+        TargetArch::CudaSm75 | TargetArch::Metal => 0.90,
         TargetArch::VulkanCoopMat => 0.86,
         TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => 0.88,
     };

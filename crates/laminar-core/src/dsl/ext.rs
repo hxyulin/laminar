@@ -96,18 +96,12 @@ impl InlineTarget {
     /// Returns `true` if this inline target is compatible with `arch`'s backend family.
     #[must_use]
     pub const fn matches_arch_family(&self, arch: TargetArch) -> bool {
-        matches!(
-            (self, arch),
-            (
-                Self::CudaPtx { .. },
-                TargetArch::CudaSm89 | TargetArch::CudaSm120a
-            ) | (Self::MetalMsl { .. }, TargetArch::Metal)
-                | (Self::VulkanGlsl { .. }, TargetArch::VulkanCoopMat)
-                | (
-                    Self::CpuSimd { .. },
-                    TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon,
-                )
-        )
+        match self {
+            Self::CudaPtx { .. } => arch.is_cuda(),
+            Self::MetalMsl { .. } => matches!(arch, TargetArch::Metal),
+            Self::VulkanGlsl { .. } => matches!(arch, TargetArch::VulkanCoopMat),
+            Self::CpuSimd { .. } => arch.is_cpu(),
+        }
     }
 }
 
@@ -150,7 +144,12 @@ impl CustomKernelOp {
     #[must_use]
     pub const fn family_key(arch: TargetArch) -> &'static str {
         match arch {
-            TargetArch::CudaSm89 | TargetArch::CudaSm120a => "cuda",
+            TargetArch::CudaSm75
+            | TargetArch::CudaSm80
+            | TargetArch::CudaSm86
+            | TargetArch::CudaSm89
+            | TargetArch::CudaSm90a
+            | TargetArch::CudaSm120a => "cuda",
             TargetArch::Metal => "metal",
             TargetArch::VulkanCoopMat => "vulkan",
             TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => "cpu",
@@ -229,11 +228,9 @@ impl CustomKernelOp {
             target.family_name()
         );
         if let InlineTarget::CudaPtx { min_sm, .. } = target {
-            let arch_sm = match arch {
-                TargetArch::CudaSm89 => 89,
-                TargetArch::CudaSm120a => 120,
-                _ => unreachable!("matches_arch_family already checked CUDA"),
-            };
+            let arch_sm = arch
+                .cuda_sm_num()
+                .expect("matches_arch_family already checked CUDA");
             ensure!(
                 *min_sm <= arch_sm,
                 "CustomKernelOp {} requires CUDA SM >= {min_sm}, which exceeds target {arch} (sm_{arch_sm})",

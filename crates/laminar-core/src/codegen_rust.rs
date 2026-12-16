@@ -75,7 +75,10 @@ pub fn emit_rust_bindings(
 
     let profile = match arch {
         TargetArch::CudaSm120a => BackendProfile::CudaSm120,
+        TargetArch::CudaSm90a => BackendProfile::CudaSm90,
         TargetArch::CudaSm89 => BackendProfile::CudaSm89,
+        TargetArch::CudaSm80 | TargetArch::CudaSm86 => BackendProfile::CudaSm80,
+        TargetArch::CudaSm75 => BackendProfile::CudaSm75,
         TargetArch::Metal => BackendProfile::Metal,
         TargetArch::VulkanCoopMat => BackendProfile::Vulkan,
         TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => {
