@@ -17,15 +17,15 @@ pub mod parity;
 
 pub use allocator::{BufferHandle, DeviceAllocator, HostBufferAllocator};
 pub use audit::{
-    AuditPolicy, AuditViolation, CombinedAuditReport, InstructionMix, LocalMemSite, PtxAuditReport,
-    PtxKernelAudit, SassAuditReport, SassKernelAudit, SassLoadTrace, StructFieldLayout,
-    ViolationKind, audit_compiled_kernel, audit_cubin_file, audit_ptx_source, audit_sass_text,
-    parse_cuda_kernel_signatures,
+    AuditConfig, AuditPolicy, AuditStructFieldConfig, AuditViolation, CombinedAuditReport,
+    InstructionMix, LocalMemSite, PtxAuditReport, PtxKernelAudit, SassAuditReport, SassKernelAudit,
+    SassLoadTrace, StructFieldLayout, ViolationKind, audit_compiled_kernel, audit_cubin_file,
+    audit_ptx_source, audit_sass_text, discover_cuda_sources, parse_cuda_kernel_signatures,
 };
 pub use autotune::{
     AutotuneCandidateResult, AutotuneConfig, AutotuneReport, TacticCandidateResult,
     TacticTuneReport, audit_cuda_candidates, autotune_contract, autotune_cuda_kernel,
-    schedule_override_from_program,
+    contract_from_program, schedule_override_from_program,
 };
 pub use cache::KernelCache;
 pub use comm::{CommBackend, CommOp, InProcessRingComm, NcclLoader};

@@ -27,7 +27,8 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::Write as _,
-    path::Path,
+    fs,
+    path::{Path, PathBuf},
     process::Command,
 };
 
@@ -113,6 +114,253 @@ pub struct StructFieldLayout {
     pub array_bytes: u32,
     /// Byte offset (modulo `stride`) -> logical field name (e.g. `0 => "seg.w"`).
     pub fields: BTreeMap<u32, String>,
+}
+
+/// JSON-serializable struct pointer-field entry for [`AuditConfig`], optionally scoped to a
+/// specific `.cu` file name, stem, or relative path (mirroring `pdl_audit.py`'s `STRUCT_FIELDS`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditStructFieldConfig {
+    /// Optional `.cu` file filter (e.g. `"linear.cu"`, `"linear"`, or `"qwen4/linear.cu"`).
+    /// When omitted / `None`, applies to every audited file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// Struct type identifier matched inside the parameter C++ type string.
+    pub type_name: String,
+    /// Stride in bytes of one array element inside the struct.
+    pub stride: u32,
+    /// Total byte span of the repeated segment array inside the struct.
+    pub array_bytes: u32,
+    /// Byte offset (modulo `stride`) -> logical field name (e.g. `0 => "seg.w"`).
+    pub fields: BTreeMap<u32, String>,
+}
+
+impl AuditStructFieldConfig {
+    /// Converts this config entry into a runtime [`StructFieldLayout`].
+    #[must_use]
+    pub fn to_layout(&self) -> StructFieldLayout {
+        StructFieldLayout {
+            type_name: self.type_name.clone(),
+            stride: self.stride,
+            array_bytes: self.array_bytes,
+            fields: self.fields.clone(),
+        }
+    }
+}
+
+/// Optional JSON configuration file for `laminar audit --config <json>`, providing drop-in
+/// compatibility with Siphon's `pdl_audit.py` (`READ_ONLY`, `READ_ONLY_PER_KERNEL`,
+/// `ADDRESS_TABLES`, per-file overrides, and per-file `STRUCT_FIELDS`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditConfig {
+    /// When `true`, replace [`DEFAULT_READ_ONLY_PARAMS`] instead of extending them.
+    #[serde(default)]
+    pub replace_default_read_only: bool,
+    /// Global read-only parameter names added across all audited files.
+    #[serde(default)]
+    pub read_only_params: BTreeSet<String>,
+    /// Per-kernel additional read-only parameter names.
+    #[serde(default, alias = "read_only_per_kernel")]
+    pub per_kernel_read_only: BTreeMap<String, BTreeSet<String>>,
+    /// Per-file additional read-only parameter names (keyed by filename, stem, or relative path).
+    #[serde(default, alias = "file_read_only_params")]
+    pub per_file_read_only: BTreeMap<String, BTreeSet<String>>,
+    /// Per-kernel host-written pointer-table parameter names (indirect pre-wait loads allowed).
+    #[serde(default, alias = "per_kernel_address_tables")]
+    pub address_tables: BTreeMap<String, BTreeSet<String>>,
+    /// By-value struct pointer-field layouts (optionally scoped to a specific `.cu` file).
+    #[serde(default)]
+    pub struct_fields: Vec<AuditStructFieldConfig>,
+    /// Additional CUDA include search directories applied when compiling `.cu` files.
+    #[serde(default)]
+    pub include_dirs: Vec<PathBuf>,
+    /// `.cu` filenames, stems, or relative paths skipped during recursive directory scans.
+    #[serde(default)]
+    pub exclude_files: Vec<String>,
+    /// Optional default spill-byte cap (CLI `--max-spills` overrides when passed explicitly).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_spill_bytes: Option<u32>,
+    /// Optional default stack-frame byte cap (CLI `--max-stack` overrides when passed explicitly).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_stack_frame_bytes: Option<u32>,
+    /// Optional default per-thread register cap (CLI `--max-regs` overrides when passed explicitly).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_registers: Option<u32>,
+    /// Optional default static SMEM cap in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_smem_bytes: Option<usize>,
+    /// Optional default toggle for forbidding SASS `LDL`/`STL` and PTX `.local` ops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forbid_local_mem_ops: Option<bool>,
+    /// Optional default toggle for PDL pre-wait / `.CONSTANT` checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_pdl: Option<bool>,
+    /// Optional default toggle requiring every kernel to contain an `ACQBULK` / `griddepcontrol.wait`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_pdl_wait: Option<bool>,
+}
+
+impl AuditConfig {
+    /// Parses an [`AuditConfig`] from a JSON string.
+    pub fn from_json_str(raw: &str) -> anyhow::Result<Self> {
+        serde_json::from_str(raw).context("failed to parse laminar audit JSON config")
+    }
+
+    /// Loads an [`AuditConfig`] from a JSON file path.
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("failed to read audit config {}", path.display()))?;
+        Self::from_json_str(&raw)
+            .with_context(|| format!("invalid audit config JSON in {}", path.display()))
+    }
+
+    /// Returns `true` if `file_path` matches a file key/pattern by filename, stem, or normalized
+    /// path suffix (e.g. `"linear.cu"`, `"linear"`, or `"qwen4/linear.cu"`).
+    #[must_use]
+    pub fn matches_file(file_path: &Path, pattern: &str) -> bool {
+        let norm_pat = pattern.trim().replace('\\', "/");
+        let norm_pat = norm_pat.trim_start_matches("./");
+        if norm_pat.is_empty() {
+            return false;
+        }
+        let norm_path = file_path.to_string_lossy().replace('\\', "/");
+        if norm_path == norm_pat || norm_path.ends_with(&format!("/{norm_pat}")) {
+            return true;
+        }
+        if let Some(fname) = file_path.file_name().and_then(|s| s.to_str())
+            && fname == norm_pat
+        {
+            return true;
+        }
+        if let Some(stem) = file_path.file_stem().and_then(|s| s.to_str())
+            && stem == norm_pat
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Returns `true` if `file_path` matches any entry in `self.exclude_files`.
+    #[must_use]
+    pub fn is_file_excluded(&self, file_path: &Path) -> bool {
+        self.exclude_files
+            .iter()
+            .any(|pat| Self::matches_file(file_path, pat))
+    }
+
+    /// Applies scalar policy defaults (`max_spill_bytes`, `max_registers`, `check_pdl`, etc.) and
+    /// `replace_default_read_only` onto a freshly constructed [`AuditPolicy`] prior to CLI overrides.
+    pub fn apply_defaults_to_policy(&self, policy: &mut AuditPolicy) {
+        if self.replace_default_read_only {
+            policy.read_only_params.clear();
+        }
+        if let Some(v) = self.max_spill_bytes {
+            policy.max_spill_bytes = v;
+        }
+        if let Some(v) = self.max_stack_frame_bytes {
+            policy.max_stack_frame_bytes = v;
+        }
+        if let Some(v) = self.max_registers {
+            policy.max_registers = Some(v);
+        }
+        if let Some(v) = self.max_smem_bytes {
+            policy.max_smem_bytes = Some(v);
+        }
+        if let Some(v) = self.forbid_local_mem_ops {
+            policy.forbid_local_mem_ops = v;
+        }
+        if let Some(v) = self.check_pdl {
+            policy.check_pdl = v;
+        }
+        if let Some(v) = self.require_pdl_wait {
+            policy.require_pdl_wait = v;
+        }
+    }
+
+    /// Produces a resolved [`AuditPolicy`] for `file_path` by layering global `read_only_params`,
+    /// `per_kernel_read_only`, `address_tables`, matching `per_file_read_only`, and matching
+    /// `struct_fields` on top of `base`.
+    #[must_use]
+    pub fn policy_for_file(&self, base: &AuditPolicy, file_path: Option<&Path>) -> AuditPolicy {
+        let mut policy = base.clone();
+        policy
+            .read_only_params
+            .extend(self.read_only_params.iter().cloned());
+        for (kernel, params) in &self.per_kernel_read_only {
+            policy
+                .per_kernel_read_only
+                .entry(kernel.clone())
+                .or_default()
+                .extend(params.iter().cloned());
+        }
+        for (kernel, tables) in &self.address_tables {
+            policy
+                .per_kernel_address_tables
+                .entry(kernel.clone())
+                .or_default()
+                .extend(tables.iter().cloned());
+        }
+        if let Some(fp) = file_path {
+            for (file_pat, params) in &self.per_file_read_only {
+                if Self::matches_file(fp, file_pat) {
+                    policy.read_only_params.extend(params.iter().cloned());
+                }
+            }
+        }
+        for sf in &self.struct_fields {
+            let applies = sf
+                .file
+                .as_deref()
+                .is_none_or(|pat| file_path.is_some_and(|fp| Self::matches_file(fp, pat)));
+            if applies {
+                policy.struct_fields.push(sf.to_layout());
+            }
+        }
+        policy
+    }
+}
+
+/// Recursively discovers all `.cu` source files under `dir` in deterministic sorted order,
+/// skipping build/VCS directories (`.git`, `target`, `.pixi`) and any files matched by
+/// `config.exclude_files`.
+pub fn discover_cuda_sources(
+    dir: &Path,
+    config: Option<&AuditConfig>,
+) -> anyhow::Result<Vec<PathBuf>> {
+    if !dir.is_dir() {
+        bail!("audit directory does not exist: {}", dir.display());
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let entries = fs::read_dir(&cur)
+            .with_context(|| format!("failed to read directory {}", cur.display()))?;
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(name) = path.file_name().and_then(|s| s.to_str())
+                    && matches!(
+                        name,
+                        ".git" | "target" | ".pixi" | "node_modules" | "__pycache__"
+                    )
+                {
+                    continue;
+                }
+                stack.push(path);
+            } else if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("cu"))
+            {
+                if config.is_some_and(|cfg| cfg.is_file_excluded(&path)) {
+                    continue;
+                }
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
 }
 
 /// Configurable enforcement policy for PTX and SASS kernel auditing.
@@ -375,6 +623,54 @@ pub struct CombinedAuditReport {
 }
 
 impl CombinedAuditReport {
+    /// Total unique kernel entries present across SASS and PTX audit stages.
+    #[must_use]
+    pub fn kernel_count(&self) -> usize {
+        let sass_n = self.sass.as_ref().map_or(0, |s| s.kernels.len());
+        let ptx_n = self.ptx.as_ref().map_or(0, |p| p.kernels.len());
+        sass_n.max(ptx_n)
+    }
+
+    /// Returns a copy of this report filtered to a single kernel function name.
+    #[must_use]
+    pub fn filter_kernel(&self, kernel_name: &str) -> Self {
+        let mut violations = Vec::new();
+        let ptx = self.ptx.as_ref().map(|p| {
+            let kernels: Vec<PtxKernelAudit> = p
+                .kernels
+                .iter()
+                .filter(|k| k.name == kernel_name)
+                .cloned()
+                .collect();
+            for k in &kernels {
+                violations.extend(k.violations.iter().cloned());
+            }
+            let passed = kernels.iter().all(|k| k.violations.is_empty());
+            PtxAuditReport { kernels, passed }
+        });
+        let sass = self.sass.as_ref().map(|s| {
+            let kernels: Vec<SassKernelAudit> = s
+                .kernels
+                .iter()
+                .filter(|k| k.name == kernel_name)
+                .cloned()
+                .collect();
+            for k in &kernels {
+                violations.extend(k.violations.iter().cloned());
+            }
+            let passed = kernels.iter().all(|k| k.violations.is_empty());
+            SassAuditReport { kernels, passed }
+        });
+        let passed = violations.is_empty();
+        Self {
+            ptx,
+            sass,
+            violations,
+            notes: self.notes.clone(),
+            passed,
+        }
+    }
+
     /// Returns a compact single-line rejection reason suitable for autotuner tables, or `None` if passed.
     #[must_use]
     pub fn rejection_summary(&self) -> Option<String> {
@@ -2359,5 +2655,138 @@ Function : demo_pdl_gemv
         assert!(kinds.contains(&ViolationKind::LocalMemoryOp));
         assert!(kinds.contains(&ViolationKind::PdlPreWaitLoad));
         assert!(kinds.contains(&ViolationKind::PdlNonCoherentLoad));
+    }
+
+    #[test]
+    fn audit_config_parses_json_applies_per_file_overrides_and_discovers_cu_recursively() {
+        let cfg_json = r#"{
+            "read_only_params": ["batch.seg.w", "batch.seg.scale"],
+            "per_kernel_read_only": {
+                "demo_pdl_gemv": ["extra_k_ro"]
+            },
+            "per_file_read_only": {
+                "linear_fp8.cu": ["scale_lut"],
+                "qwen4/experts.cu": ["expert_scales"]
+            },
+            "address_tables": {
+                "attention_batch_fp8": ["states"]
+            },
+            "struct_fields": [
+                {
+                    "file": "linear.cu",
+                    "type_name": "Batch",
+                    "stride": 32,
+                    "array_bytes": 256,
+                    "fields": { "0": "seg.w", "8": "seg.x", "16": "seg.out" }
+                },
+                {
+                    "file": "linear_fp8.cu",
+                    "type_name": "Batch",
+                    "stride": 40,
+                    "array_bytes": 320,
+                    "fields": { "0": "seg.w", "8": "seg.scale", "16": "seg.x", "24": "seg.out" }
+                }
+            ],
+            "exclude_files": ["scratch_test.cu"],
+            "max_registers": 96
+        }"#;
+
+        let cfg = AuditConfig::from_json_str(cfg_json).expect("parse audit config");
+        let mut base = AuditPolicy::default();
+        cfg.apply_defaults_to_policy(&mut base);
+        assert_eq!(base.max_registers, Some(96));
+
+        // Scoped struct_fields & per_file_read_only resolve cleanly per file without colliding.
+        let p_linear = cfg.policy_for_file(&base, Some(Path::new("/repo/kernels/linear.cu")));
+        assert!(p_linear.read_only_params.contains("batch.seg.w"));
+        assert!(!p_linear.read_only_params.contains("scale_lut"));
+        assert_eq!(p_linear.struct_fields.len(), 1);
+        assert_eq!(p_linear.struct_fields[0].stride, 32);
+        assert_eq!(
+            p_linear.per_kernel_address_tables["attention_batch_fp8"],
+            BTreeSet::from(["states".to_owned()])
+        );
+        assert!(
+            p_linear
+                .read_only_for("demo_pdl_gemv")
+                .contains("extra_k_ro")
+        );
+
+        let p_fp8 = cfg.policy_for_file(&base, Some(Path::new("/repo/kernels/linear_fp8.cu")));
+        assert!(p_fp8.read_only_params.contains("scale_lut"));
+        assert_eq!(p_fp8.struct_fields.len(), 1);
+        assert_eq!(p_fp8.struct_fields[0].stride, 40);
+        assert_eq!(
+            p_fp8.struct_fields[0].fields.get(&8).map(String::as_str),
+            Some("seg.scale")
+        );
+
+        let p_exp = cfg.policy_for_file(&base, Some(Path::new("/repo/kernels/qwen4/experts.cu")));
+        assert!(p_exp.read_only_params.contains("expert_scales"));
+        assert_eq!(p_exp.struct_fields.len(), 0);
+
+        // End-to-end SASS check using config-supplied `struct_fields` (pre-wait load from `batch.seg.w`).
+        let struct_cu = r#"
+struct Batch { uint64_t data[32]; };
+extern "C" __global__ void batched_linear(Batch batch) {}
+"#;
+        let struct_elf = r"
+.nv.info.batched_linear
+    Attribute:  EIATTR_PARAM_CBANK
+    Format:     EIFMT_SVAL
+    Value:      0x0 0x00200380
+    Attribute:  EIATTR_KPARAM_INFO
+    Format:     EIFMT_SVAL
+    Value:      Index : 0x0  Ordinal : 0x0  Offset  : 0x0  Size    : 0x100
+    Attribute:  EIATTR_REGCOUNT
+    Format:     EIFMT_SVAL
+    Value:      0x0 0x20
+";
+        let struct_sass = r"
+Function : batched_linear
+        /*0000*/ MOV R2, c[0x0][0x380] ; /* 0x0 */
+        /*0010*/ MOV R3, c[0x0][0x384] ; /* 0x0 */
+        /*0020*/ LDG.E R4, [R2.64] ; /* 0x0 */
+        /*0030*/ ACQBULK ; /* 0x0 */
+        /*0040*/ EXIT ; /* 0x0 */
+";
+        let sass_rep = audit_sass_text(struct_sass, struct_elf, Some(struct_cu), None, &p_linear);
+        assert!(
+            sass_rep.passed,
+            "expected config struct_fields batch.seg.w pre-wait load to pass: {:?}",
+            sass_rep.kernels[0].violations
+        );
+        assert_eq!(
+            sass_rep.kernels[0].pre_wait_loads[0].params,
+            vec!["batch.seg.w"]
+        );
+    }
+
+    #[test]
+    fn discover_cuda_sources_recursively_scans_and_honors_exclusions() {
+        let cfg = AuditConfig::from_json_str(r#"{"exclude_files": ["scratch_test.cu"]}"#)
+            .expect("parse exclude config");
+        let tmp = std::env::temp_dir().join(format!("laminar_audit_scan_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("qwen4")).expect("mkdir qwen4");
+        fs::create_dir_all(tmp.join("target")).expect("mkdir target");
+        fs::write(tmp.join("linear.cu"), "").expect("write linear.cu");
+        fs::write(tmp.join("qwen4/experts.cu"), "").expect("write experts.cu");
+        fs::write(tmp.join("scratch_test.cu"), "").expect("write excluded");
+        fs::write(tmp.join("target/ignored.cu"), "").expect("write target");
+        fs::write(tmp.join("helper.cuh"), "").expect("write header");
+
+        let found = discover_cuda_sources(&tmp, Some(&cfg)).expect("discover cu files");
+        let names: Vec<String> = found
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&tmp)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(names, vec!["linear.cu", "qwen4/experts.cu"]);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

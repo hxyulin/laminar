@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context as _, bail, ensure};
-use clap::{Arg, ArgAction, Command, ValueHint, value_parser};
+use clap::{Arg, ArgAction, Command, ValueHint, parser::ValueSource, value_parser};
 use laminar_core::{
     ModelConfig, RecipeSet, TargetSpec,
     codegen_rust::{HostCodegenTarget, emit_rust_bindings},
@@ -606,14 +606,26 @@ fn autotune_command() -> Command {
         .arg(stdlib_arg())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Declarative clap CLI specification for `laminar audit` flags and config overrides."
+)]
 fn audit_command() -> Command {
     Command::new("audit")
         .about("Static PTX + SASS/ELF auditor for register spills, local-memory LDL/STL ops, register caps, and PDL dataflow safety (replaces pdl_audit.py)")
         .arg(
             Arg::new("spec")
-                .value_name("FILE_OR_NAME")
-                .help("Path to a .lam, .cu, .ptx, or .cubin file, or a KernelStdlib program name")
+                .value_name("PATH_OR_NAME")
+                .help("Path to a .lam, .cu, .ptx, .cubin file, a directory of .cu files (scanned recursively), or a KernelStdlib program name")
                 .required(true),
+        )
+        .arg(
+            Arg::new("config")
+                .long("config")
+                .value_name("JSON")
+                .value_hint(ValueHint::FilePath)
+                .value_parser(value_parser!(PathBuf))
+                .help("Optional JSON audit config specifying struct_fields, address_tables, and global/per-kernel/per-file read_only_params overrides"),
         )
         .arg(
             Arg::new("target")
@@ -627,7 +639,7 @@ fn audit_command() -> Command {
             Arg::new("kernel")
                 .long("kernel")
                 .value_name("NAME")
-                .help("Filter to a specific kernel name when auditing a multi-kernel .lam file"),
+                .help("Filter to a specific kernel name or .cu file stem when auditing a multi-kernel .lam, .cu file, or directory"),
         )
         .arg(
             Arg::new("include")
@@ -1478,34 +1490,73 @@ fn main() -> ExitCode {
             let spec = sub_m
                 .remove_one::<String>("spec")
                 .expect("spec argument is required");
+            let config_path = sub_m.remove_one::<PathBuf>("config");
             let target = sub_m
                 .remove_one::<TargetSpec>("target")
                 .unwrap_or_else(|| TargetSpec::from_preset("rtx5090").expect("rtx5090 preset"));
             let kernel = sub_m.remove_one::<String>("kernel");
-            let includes: Vec<PathBuf> = sub_m
+            let mut includes: Vec<PathBuf> = sub_m
                 .remove_many::<PathBuf>("include")
                 .map_or_else(Vec::new, Iterator::collect);
             let extra_ro: Vec<String> = sub_m
                 .remove_many::<String>("read_only")
                 .map_or_else(Vec::new, Iterator::collect);
+            let cli_max_spills = sub_m.value_source("max_spills") == Some(ValueSource::CommandLine);
+            let cli_max_stack = sub_m.value_source("max_stack") == Some(ValueSource::CommandLine);
+            let cli_max_regs = sub_m.value_source("max_regs") == Some(ValueSource::CommandLine);
             let max_spills = sub_m.remove_one::<u32>("max_spills").unwrap_or(0);
             let max_stack = sub_m.remove_one::<u32>("max_stack").unwrap_or(0);
             let max_regs = sub_m.remove_one::<u32>("max_regs");
             let allow_local_ops = sub_m.get_flag("allow_local_ops");
-            let check_pdl = !sub_m.get_flag("no_pdl");
+            let no_pdl = sub_m.get_flag("no_pdl");
             let require_pdl_wait = sub_m.get_flag("require_pdl_wait");
             let verbose = sub_m.get_flag("verbose");
             let json = sub_m.get_flag("json");
 
-            let mut policy = laminar_runtime::AuditPolicy {
-                max_spill_bytes: max_spills,
-                max_stack_frame_bytes: max_stack,
-                forbid_local_mem_ops: !allow_local_ops,
-                max_registers: max_regs,
-                check_pdl,
-                require_pdl_wait,
-                ..laminar_runtime::AuditPolicy::default()
+            let audit_config = match config_path.as_deref() {
+                Some(p) => match laminar_runtime::AuditConfig::load(p) {
+                    Ok(cfg) => {
+                        for dir in &cfg.include_dirs {
+                            if dir.is_absolute() || dir.is_dir() {
+                                includes.push(dir.clone());
+                            } else if let Some(parent) = p.parent() {
+                                includes.push(parent.join(dir));
+                            } else {
+                                includes.push(dir.clone());
+                            }
+                        }
+                        Some(cfg)
+                    }
+                    Err(err) => {
+                        eprintln!("error: {err:#}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
             };
+
+            let mut policy = laminar_runtime::AuditPolicy::default();
+            if let Some(ref cfg) = audit_config {
+                cfg.apply_defaults_to_policy(&mut policy);
+            }
+            if cli_max_spills {
+                policy.max_spill_bytes = max_spills;
+            }
+            if cli_max_stack {
+                policy.max_stack_frame_bytes = max_stack;
+            }
+            if cli_max_regs {
+                policy.max_registers = max_regs;
+            }
+            if allow_local_ops {
+                policy.forbid_local_mem_ops = false;
+            }
+            if no_pdl {
+                policy.check_pdl = false;
+            }
+            if require_pdl_wait {
+                policy.require_pdl_wait = true;
+            }
             policy.read_only_params.extend(extra_ro);
 
             load_stdlib(stdlib_dir.as_deref()).and_then(|stdlib| {
@@ -1516,6 +1567,7 @@ fn main() -> ExitCode {
                     kernel.as_deref(),
                     &includes,
                     &policy,
+                    audit_config.as_ref(),
                     verbose,
                     json,
                 )
@@ -2665,9 +2717,44 @@ fn run_autotune(
     Ok(())
 }
 
+fn audit_single_cu_file(
+    cache: &laminar_runtime::KernelCache,
+    cu_path: &Path,
+    target: &TargetSpec,
+    base_includes: &[PathBuf],
+    file_policy: &laminar_runtime::AuditPolicy,
+) -> anyhow::Result<laminar_runtime::CombinedAuditReport> {
+    let cu_src = fs::read_to_string(cu_path)
+        .with_context(|| format!("failed to read CUDA file {}", cu_path.display()))?;
+    let mut inc_dirs = base_includes.to_vec();
+    if let Some(parent) = cu_path.parent() {
+        inc_dirs.push(parent.to_path_buf());
+        let sibling_inc = parent.join("include");
+        if sibling_inc.is_dir() {
+            inc_dirs.push(sibling_inc);
+        }
+    }
+    let artifacts = laminar_runtime::compile_cuda_jit_pipeline(
+        cache,
+        &cu_src,
+        target.arch,
+        file_policy.max_registers,
+        &inc_dirs,
+    )
+    .with_context(|| format!("failed to compile {}", cu_path.display()))?;
+    Ok(laminar_runtime::audit_compiled_kernel(
+        Some(&artifacts.ptx_source),
+        Some(&artifacts.cubin_path),
+        Some(&cu_src),
+        Some(artifacts.ptxas),
+        file_policy,
+    ))
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "Direct CLI handler mapping `laminar audit` options onto PTX/SASS/ELF auditing."
+    clippy::too_many_lines,
+    reason = "Direct CLI handler mapping `laminar audit` options onto single-file, directory-scan, and .lam PTX/SASS/ELF auditing."
 )]
 fn run_audit(
     stdlib: &KernelStdlib,
@@ -2676,6 +2763,7 @@ fn run_audit(
     kernel_filter: Option<&str>,
     includes: &[PathBuf],
     base_policy: &laminar_runtime::AuditPolicy,
+    audit_config: Option<&laminar_runtime::AuditConfig>,
     verbose: bool,
     json: bool,
 ) -> anyhow::Result<()> {
@@ -2686,80 +2774,149 @@ fn run_audit(
         .map(str::to_ascii_lowercase);
 
     let mut reports: Vec<(String, laminar_runtime::CombinedAuditReport)> = Vec::new();
+    let policy_for = |fp: Option<&Path>| {
+        audit_config.map_or_else(
+            || base_policy.clone(),
+            |cfg| cfg.policy_for_file(base_policy, fp),
+        )
+    };
 
-    match ext.as_deref() {
-        Some("ptx") if path.is_file() => {
-            let ptx_src = fs::read_to_string(path)
-                .with_context(|| format!("failed to read PTX file {}", path.display()))?;
-            let rep = laminar_runtime::audit_compiled_kernel(
-                Some(&ptx_src),
-                None,
-                None,
-                None,
-                base_policy,
-            );
-            reports.push((spec.to_owned(), rep));
+    if path.is_dir() {
+        let mut cu_files = laminar_runtime::discover_cuda_sources(path, audit_config)?;
+        ensure!(
+            !cu_files.is_empty(),
+            "no .cu files found under directory {}",
+            path.display()
+        );
+        // If `--kernel` matches one or more `.cu` filenames/stems, compile only those files;
+        // otherwise compile all discovered `.cu` files and filter kernels by exact function name.
+        let mut filter_by_kernel_name = kernel_filter;
+        if let Some(kf) = kernel_filter {
+            let file_matches: Vec<PathBuf> = cu_files
+                .iter()
+                .filter(|p| laminar_runtime::AuditConfig::matches_file(p, kf))
+                .cloned()
+                .collect();
+            if !file_matches.is_empty() {
+                cu_files = file_matches;
+                filter_by_kernel_name = None;
+            }
         }
-        Some("cubin") if path.is_file() => {
-            let rep =
-                laminar_runtime::audit_compiled_kernel(None, Some(path), None, None, base_policy);
-            reports.push((spec.to_owned(), rep));
+        let cache = laminar_runtime::KernelCache::default_dir()?;
+        let mut dir_includes = includes.to_vec();
+        dir_includes.push(path.to_path_buf());
+        let root_inc = path.join("include");
+        if root_inc.is_dir() {
+            dir_includes.push(root_inc);
         }
-        Some("cu") if path.is_file() => {
-            let cu_src = fs::read_to_string(path)
-                .with_context(|| format!("failed to read CUDA file {}", path.display()))?;
-            let cache = laminar_runtime::KernelCache::default_dir()?;
-            let mut inc_dirs = includes.to_vec();
-            if let Some(parent) = path.parent() {
-                inc_dirs.push(parent.to_path_buf());
-                let sibling_inc = parent.join("include");
-                if sibling_inc.is_dir() {
-                    inc_dirs.push(sibling_inc);
+        for cu_path in &cu_files {
+            let file_policy = policy_for(Some(cu_path));
+            let mut rep =
+                audit_single_cu_file(&cache, cu_path, target, &dir_includes, &file_policy)?;
+            if let Some(kf) = filter_by_kernel_name {
+                rep = rep.filter_kernel(kf);
+                if rep.kernel_count() == 0 {
+                    continue;
                 }
             }
-            let artifacts = laminar_runtime::compile_cuda_jit_pipeline(
-                &cache,
-                &cu_src,
-                target.arch,
-                base_policy.max_registers,
-                &inc_dirs,
-            )?;
-            let rep = laminar_runtime::audit_compiled_kernel(
-                Some(&artifacts.ptx_source),
-                Some(&artifacts.cubin_path),
-                Some(&cu_src),
-                Some(artifacts.ptxas),
-                base_policy,
-            );
-            reports.push((spec.to_owned(), rep));
+            let label = cu_path
+                .strip_prefix(path)
+                .unwrap_or(cu_path)
+                .to_string_lossy()
+                .into_owned();
+            reports.push((label, rep));
         }
-        _ => {
-            let programs = load_programs_for_inspect(stdlib, spec, kernel_filter)?;
-            let cache = laminar_runtime::KernelCache::default_dir()?;
-            for prog in &programs {
-                let adapted = prog.adapted_for(target.arch);
-                let emitted = adapted.emit(target.arch)?;
-                let mut policy = base_policy.clone();
-                policy
-                    .read_only_params
-                    .extend(adapted.read_only_param_names());
-                let artifacts = laminar_runtime::compile_cuda_jit_pipeline(
-                    &cache,
-                    &emitted.source,
-                    target.arch,
-                    policy
-                        .max_registers
-                        .or(adapted.schedule.occupancy.max_registers),
-                    includes,
-                )?;
-                let rep = laminar_runtime::audit_compiled_kernel(
-                    Some(&artifacts.ptx_source),
-                    Some(&artifacts.cubin_path),
-                    Some(&emitted.source),
-                    Some(artifacts.ptxas),
-                    &policy,
+        if let Some(kf) = filter_by_kernel_name {
+            ensure!(
+                !reports.is_empty(),
+                "no audited kernel matched `--kernel {kf}` in {}",
+                path.display()
+            );
+        }
+    } else {
+        match ext.as_deref() {
+            Some("ptx") if path.is_file() => {
+                let ptx_src = fs::read_to_string(path)
+                    .with_context(|| format!("failed to read PTX file {}", path.display()))?;
+                let file_policy = policy_for(Some(path));
+                let mut rep = laminar_runtime::audit_compiled_kernel(
+                    Some(&ptx_src),
+                    None,
+                    None,
+                    None,
+                    &file_policy,
                 );
-                reports.push((adapted.name, rep));
+                if let Some(kf) = kernel_filter {
+                    rep = rep.filter_kernel(kf);
+                    ensure!(
+                        rep.kernel_count() > 0,
+                        "no kernel named `{kf}` found in {}",
+                        path.display()
+                    );
+                }
+                reports.push((spec.to_owned(), rep));
+            }
+            Some("cubin") if path.is_file() => {
+                let file_policy = policy_for(Some(path));
+                let mut rep = laminar_runtime::audit_compiled_kernel(
+                    None,
+                    Some(path),
+                    None,
+                    None,
+                    &file_policy,
+                );
+                if let Some(kf) = kernel_filter {
+                    rep = rep.filter_kernel(kf);
+                    ensure!(
+                        rep.kernel_count() > 0,
+                        "no kernel named `{kf}` found in {}",
+                        path.display()
+                    );
+                }
+                reports.push((spec.to_owned(), rep));
+            }
+            Some("cu") if path.is_file() => {
+                let cache = laminar_runtime::KernelCache::default_dir()?;
+                let file_policy = policy_for(Some(path));
+                let mut rep = audit_single_cu_file(&cache, path, target, includes, &file_policy)?;
+                if let Some(kf) = kernel_filter {
+                    rep = rep.filter_kernel(kf);
+                    ensure!(
+                        rep.kernel_count() > 0,
+                        "no kernel named `{kf}` found in {}",
+                        path.display()
+                    );
+                }
+                reports.push((spec.to_owned(), rep));
+            }
+            _ => {
+                let programs = load_programs_for_inspect(stdlib, spec, kernel_filter)?;
+                let cache = laminar_runtime::KernelCache::default_dir()?;
+                for prog in &programs {
+                    let adapted = prog.adapted_for(target.arch);
+                    let emitted = adapted.emit(target.arch)?;
+                    let mut policy = policy_for(path.is_file().then_some(path));
+                    policy
+                        .read_only_params
+                        .extend(adapted.read_only_param_names());
+                    let artifacts = laminar_runtime::compile_cuda_jit_pipeline(
+                        &cache,
+                        &emitted.source,
+                        target.arch,
+                        policy
+                            .max_registers
+                            .or(adapted.schedule.occupancy.max_registers),
+                        includes,
+                    )?;
+                    let rep = laminar_runtime::audit_compiled_kernel(
+                        Some(&artifacts.ptx_source),
+                        Some(&artifacts.cubin_path),
+                        Some(&emitted.source),
+                        Some(artifacts.ptxas),
+                        &policy,
+                    );
+                    reports.push((adapted.name, rep));
+                }
             }
         }
     }
@@ -3741,5 +3898,105 @@ kernel demo_tunable {
         let dispatch_rs = fs::read_to_string(out_dir.join("model_dispatch.rs")).expect("read rs");
         assert!(dispatch_rs.contains("pub struct Qwen3Dispatch;"));
         assert!(dispatch_rs.contains("pub struct Qwen3Plan;"));
+    }
+
+    #[test]
+    fn parses_autotune_and_runs_audit_with_json_config() {
+        let m = command()
+            .try_get_matches_from([
+                "laminar",
+                "autotune",
+                "qwen4_nvfp4_gemv_k2048",
+                "--target",
+                "rtx4090",
+                "--top-k",
+                "4",
+                "--no-verify-parity",
+                "--verify-non-finite",
+                "--compile-only",
+            ])
+            .expect("autotune should parse");
+        let (sub, args) = m.subcommand().expect("autotune");
+        assert_eq!(sub, "autotune");
+        assert_eq!(args.get_one::<usize>("top_k"), Some(&4));
+        assert!(args.get_flag("no_verify_parity"));
+        assert!(args.get_flag("verify_non_finite"));
+        assert!(args.get_flag("compile_only"));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ptx_path = dir.path().join("custom_ro.ptx");
+        let cfg_path = dir.path().join("audit.json");
+        let ptx_src = r"
+.visible .entry my_pdl_kernel(
+    .param .u64 custom_weights,
+    .param .u64 x
+)
+{
+    ld.param.u64 %rd1, [custom_weights];
+    ld.global.u32 %r1, [%rd1];
+    griddepcontrol.wait;
+    ld.param.u64 %rd2, [x];
+    ld.global.u32 %r2, [%rd2];
+    ret;
+}
+";
+        let cfg_json = r#"{
+            "per_file_read_only": {
+                "custom_ro.ptx": ["custom_weights"]
+            }
+        }"#;
+        fs::write(&ptx_path, ptx_src).expect("write ptx");
+        fs::write(&cfg_path, cfg_json).expect("write config");
+
+        let am = command()
+            .try_get_matches_from([
+                "laminar",
+                "audit",
+                ptx_path.to_str().expect("utf8 ptx"),
+                "--config",
+                cfg_path.to_str().expect("utf8 cfg"),
+                "--kernel",
+                "my_pdl_kernel",
+                "--json",
+            ])
+            .expect("audit --config should parse");
+        let (asub, aargs) = am.subcommand().expect("audit");
+        assert_eq!(asub, "audit");
+        assert_eq!(aargs.get_one::<PathBuf>("config"), Some(&cfg_path));
+
+        let stdlib = KernelStdlib::with_builtins();
+        let target = TargetSpec::from_preset("rtx5090").expect("rtx5090");
+        let base_policy = laminar_runtime::AuditPolicy::default();
+        let cfg = laminar_runtime::AuditConfig::load(&cfg_path).expect("load config");
+
+        // Without config, `custom_weights` is not recognized as read-only -> pre-wait load fails.
+        assert!(
+            run_audit(
+                &stdlib,
+                ptx_path.to_str().expect("utf8"),
+                &target,
+                Some("my_pdl_kernel"),
+                &[],
+                &base_policy,
+                None,
+                false,
+                true,
+            )
+            .is_err()
+        );
+
+        // With config supplying per-file `custom_weights`, audit passes cleanly.
+        run_audit(
+            &stdlib,
+            ptx_path.to_str().expect("utf8"),
+            &target,
+            Some("my_pdl_kernel"),
+            &[],
+            &base_policy,
+            Some(&cfg),
+            false,
+            true,
+        )
+        .expect("audit with --config must pass");
     }
 }
