@@ -815,6 +815,106 @@ impl KernelProgram {
         copy
     }
 
+    /// Returns all pointer parameter names guaranteed read-only (`ArgRole::ReadOnlyWeight`)
+    /// for PDL pre-`ACQBULK` and `.CONSTANT` safety auditing.
+    #[must_use]
+    pub fn read_only_param_names(&self) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        match &self.body {
+            KernelBody::Custom(custom) => {
+                for arg in &custom.args {
+                    if arg.role.safe_before_pdl_wait() {
+                        out.insert(arg.name.clone());
+                    }
+                }
+            }
+            KernelBody::QuantGemv { .. } => {
+                for name in [
+                    "w", "w_scales", "w_outer", "scales", "s2", "weight", "w0", "s0", "s2_0", "w1",
+                    "s1", "s2_1", "w2", "s2_2", "w3", "s3", "s2_3", "bias",
+                ] {
+                    out.insert(name.to_owned());
+                }
+            }
+            KernelBody::TiledGemm { .. } => {
+                for name in [
+                    "b",
+                    "b_scales",
+                    "b_s2",
+                    "scale_b",
+                    "global_scale",
+                    "scales",
+                    "s2",
+                    "bias",
+                ] {
+                    out.insert(name.to_owned());
+                }
+            }
+            KernelBody::SwiGluFused { .. } => {
+                for name in [
+                    "w_gate",
+                    "gate_scales",
+                    "gate_outer",
+                    "s_gate",
+                    "s2_gate",
+                    "w_up",
+                    "up_scales",
+                    "up_outer",
+                    "s_up",
+                    "s2_up",
+                    "gate_w",
+                    "gate_s",
+                    "gate_s2",
+                    "up_w",
+                    "up_s",
+                    "up_s2",
+                ] {
+                    out.insert(name.to_owned());
+                }
+            }
+            KernelBody::MoeCombine { .. } => {
+                for name in [
+                    "w_down", "w_scales", "w_outer", "s_down", "s2_down", "down_w", "down_s",
+                    "down_s2",
+                ] {
+                    out.insert(name.to_owned());
+                }
+            }
+            KernelBody::RmsNorm { .. }
+            | KernelBody::LayerNorm { .. }
+            | KernelBody::CausalConv1dStep { .. }
+            | KernelBody::RecurrentGdnStep { .. }
+            | KernelBody::RecurrentSsmStep { .. }
+            | KernelBody::RopeQkNormKvWrite { .. }
+            | KernelBody::FusedElementwise { .. }
+            | KernelBody::EmbedLookup { .. } => {
+                for name in [
+                    "weight",
+                    "norm_weight",
+                    "bias",
+                    "norm_w",
+                    "conv_w",
+                    "a_log",
+                    "a_param",
+                    "d_skip",
+                    "dt_bias",
+                    "q_norm_w",
+                    "k_norm_w",
+                    "embed",
+                    "table",
+                ] {
+                    out.insert(name.to_owned());
+                }
+            }
+            _ => {
+                for name in ["weight", "scales", "bias"] {
+                    out.insert(name.to_owned());
+                }
+            }
+        }
+        out
+    }
+
     /// Validates and lowers this kernel program into target backend source code.
     pub fn emit(&self, arch: TargetArch) -> anyhow::Result<EmittedKernelSource> {
         self.validate(arch)?;

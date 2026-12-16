@@ -11,7 +11,7 @@
 //!    achieved `GB/s`, achieved `TFLOP/s`, and analytical prediction error.
 //! 4. Exports the winning schedule directly as a [`RecipeEntry`] / [`RecipeSet`] JSON override.
 
-use std::{collections::BTreeMap, ffi::c_void, fmt::Write as _};
+use std::{collections::BTreeMap, ffi::c_void, fmt::Write as _, fs};
 
 use anyhow::{Context as _, bail, ensure};
 use laminar_core::{
@@ -20,13 +20,17 @@ use laminar_core::{
         CostContext, apply_tune_point, auto_schedule_with_context,
         estimate_kernel_cost_with_context,
     },
-    dsl::{KernelBody, KernelProgram, MmaInst, TuneValue},
+    dsl::{KernelBody, KernelContract, KernelProgram, MmaInst, TuneValue},
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    audit::{AuditPolicy, CombinedAuditReport, audit_compiled_kernel},
     cache::KernelCache,
-    cuda::{CuDevicePtr, CudaRuntime, PtxasStats, compile_cubin_with_stats},
+    cuda::{
+        CuDevicePtr, CudaRuntime, PtxCompilerKind, PtxasStats, compile_cubin_with_stats,
+        compile_cuda_jit_pipeline,
+    },
 };
 
 /// Configuration for [`autotune_cuda_kernel`] and [`audit_cuda_candidates`].
@@ -963,6 +967,520 @@ pub fn autotune_cuda_kernel(
         candidates,
         best_override,
     })
+}
+
+/// Measured & PTX/SASS-audited result for one tactic candidate inside [`TacticTuneReport`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TacticCandidateResult {
+    /// 1-based rank (`0` if rejected by PTX/SASS audit, compilation, or runtime error).
+    pub rank: usize,
+    /// Originating [`laminar_core::dsl::KernelTactic::id`].
+    pub tactic_id: String,
+    /// Originating optimization rationale.
+    pub rationale: String,
+    /// Emitted CUDA entry symbol.
+    pub entry_symbol: String,
+    /// Concrete tune parameter assignment.
+    pub tune_params: BTreeMap<String, TuneValue>,
+    /// Compiler backend that produced the PTX (`nvrtc`, `nvcc`, or `cache_hit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ptx_compiler: Option<PtxCompilerKind>,
+    /// Exact `ptxas` register / SMEM / spill metrics.
+    pub ptxas: PtxasStats,
+    /// Full PTX + SASS static audit verdict (`None` if compilation failed before PTX/CUBIN).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit: Option<CombinedAuditReport>,
+    /// Analytical latency prediction in microseconds.
+    pub predicted_us: f64,
+    /// Empirical GPU latency in microseconds (`None` in compile-only mode or if rejected).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_us: Option<f64>,
+    /// Achieved effective memory bandwidth in GB/s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub achieved_bw_gbs: Option<f64>,
+    /// Achieved effective compute throughput in TFLOP/s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub achieved_tflops: Option<f64>,
+    /// Rejection reason when compilation, PTX/SASS audit, or GPU launch failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected_reason: Option<String>,
+}
+
+/// Full TensorRT-style multi-tactic selection report produced by [`autotune_contract`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TacticTuneReport {
+    /// Logical [`KernelContract::name`].
+    pub contract_name: String,
+    /// Stable contract SHA-256 fingerprint used for timing-cache keying.
+    pub contract_fingerprint: String,
+    /// Target preset ID (e.g. `"rtx4090"`, `"rtx5090"`).
+    pub target_id: String,
+    /// Target architecture string (e.g. `"cuda-sm89"`).
+    pub target_arch: String,
+    /// `true` if loaded directly from the persistent tactic timing cache without re-running GPU timing.
+    pub cache_hit: bool,
+    /// `true` if latencies were empirically timed on a live CUDA GPU.
+    pub empirical: bool,
+    /// All evaluated tactic candidates sorted best-first (rejected candidates last).
+    pub candidates: Vec<TacticCandidateResult>,
+    /// Winning tactic identifier (`None` if every candidate failed audit/compilation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_tactic_id: Option<String>,
+    /// Winning [`ScheduleOverride`] ready for recipe export.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_override: Option<ScheduleOverride>,
+}
+
+impl TacticTuneReport {
+    /// Formats a concise CLI summary comparing competing tactics, PTX/SASS audit status, and speed.
+    #[must_use]
+    pub fn format_summary(&self) -> String {
+        let mut out = String::new();
+        let mode = if self.cache_hit {
+            "tactic cache hit"
+        } else if self.empirical {
+            "empirical JIT+audit"
+        } else {
+            "compile+audit"
+        };
+        let _ = writeln!(
+            out,
+            "Tactic Autotune ({mode}): {} @ {} [{}] (fp={})",
+            self.contract_name,
+            self.target_id,
+            self.target_arch,
+            &self.contract_fingerprint[..12.min(self.contract_fingerprint.len())]
+        );
+        let _ = writeln!(
+            out,
+            "  {:>4}  {:<22}  {:>9}  {:>9}  {:>8}  {:>4}  {:>6}  {:>5}  audit/params",
+            "rank", "tactic", "meas_us", "pred_us", "bw_GB/s", "regs", "smemB", "audit"
+        );
+        let _ = writeln!(out, "  {}", "-".repeat(108));
+        for c in &self.candidates {
+            let rank_s = if c.rank > 0 {
+                format!("{:>4}", c.rank)
+            } else {
+                " REJ".to_owned()
+            };
+            let meas_s = c
+                .measured_us
+                .map_or_else(|| "      -  ".to_owned(), |v| format!("{v:>9.2}"));
+            let bw_s = c
+                .achieved_bw_gbs
+                .map_or_else(|| "      - ".to_owned(), |v| format!("{v:>8.1}"));
+            let audit_s = match &c.audit {
+                Some(a) if a.passed => " PASS",
+                Some(_) => " FAIL",
+                None => "  ERR",
+            };
+            let mut note = format_params(&c.tune_params);
+            if let Some(reason) = &c.rejected_reason {
+                let _ = write!(note, " | {reason}");
+            }
+            let _ = writeln!(
+                out,
+                "  {rank_s}  {:<22}  {meas_s}  {:>9.2}  {bw_s}  {:>4}  {:>6}  {audit_s}  {note}",
+                c.tactic_id, c.predicted_us, c.ptxas.registers, c.ptxas.smem_bytes
+            );
+        }
+        out
+    }
+}
+
+/// Races all applicable optimization tactics in `contract` through:
+/// 1. Persistent tactic timing cache lookup (`<cache>/tactics/<target>_<fp>.json`).
+/// 2. Target constraint pruning & `TuneSpace` expansion.
+/// 3. Two-stage JIT PTX (`libnvrtc.so` -> `nvcc --ptx`) + CUBIN (`ptxas`) compilation.
+/// 4. Hard **PTX + SASS static audit gate** (zero spills, `LDL`/`STL`, register/SMEM caps, PDL safety).
+/// 5. Live GPU CUDA-event benchmarking (when `rt` is `Some`) & timing-cache persistence.
+#[expect(
+    clippy::too_many_lines,
+    reason = "End-to-end tactic expansion, JIT PTX/CUBIN build, PTX+SASS audit gate, GPU timing, and cache persistence."
+)]
+pub fn autotune_contract(
+    mut rt: Option<&mut CudaRuntime>,
+    cache: &KernelCache,
+    contract: &KernelContract,
+    target: &TargetSpec,
+    cfg: &AutotuneConfig,
+) -> anyhow::Result<TacticTuneReport> {
+    ensure!(
+        target.arch.is_cuda(),
+        "autotune_contract currently requires a CUDA target, got {}",
+        target.arch
+    );
+
+    let fp = contract.fingerprint();
+    let cache_dir = cache.root().join("tactics");
+    let cache_key = format!(
+        "{}_{}_b{}_kv{}_p{}_{}",
+        target.id,
+        target.arch.as_str(),
+        cfg.cost_context.batch,
+        cfg.cost_context.kv_len,
+        cfg.cost_context.prefill_seq_len,
+        &fp[..24.min(fp.len())]
+    );
+    let cache_path = cache_dir.join(format!("{cache_key}.json"));
+
+    if rt.is_some()
+        && cache_path.is_file()
+        && let Ok(raw) = fs::read_to_string(&cache_path)
+        && let Ok(mut cached) = serde_json::from_str::<TacticTuneReport>(&raw)
+        && cached.empirical
+    {
+        cached.cache_hit = true;
+        return Ok(cached);
+    }
+
+    let mut expanded = contract.expand_for_target(target, cfg.cost_context, 64)?;
+    if cfg.top_k > 0 && expanded.len() > cfg.top_k {
+        expanded.truncate(cfg.top_k);
+    }
+    ensure!(
+        !expanded.is_empty(),
+        "contract `{}` produced zero applicable tactics for target `{}`",
+        contract.name,
+        target.id
+    );
+
+    // Prepare reusable VRAM scratch buffers when timing live on GPU.
+    let mut allocs: Vec<CuDevicePtr> = Vec::new();
+    let per_buf_bytes: usize = 64 * 1024 * 1024;
+    let empirical = rt.is_some();
+
+    let mut entries: Vec<(TacticCandidateResult, KernelProgram)> =
+        Vec::with_capacity(expanded.len());
+
+    for cand in expanded {
+        let est = estimate_kernel_cost_with_context(&cand.program, target, cfg.cost_context);
+        let emitted = match cand.program.emit(target.arch) {
+            Ok(e) => e,
+            Err(err) => {
+                entries.push((
+                    TacticCandidateResult {
+                        rank: 0,
+                        tactic_id: cand.tactic_id,
+                        rationale: cand.rationale,
+                        entry_symbol: cand.program.name.clone(),
+                        tune_params: cand.tune_params,
+                        ptx_compiler: None,
+                        ptxas: PtxasStats::default(),
+                        audit: None,
+                        predicted_us: cand.predicted_us,
+                        measured_us: None,
+                        achieved_bw_gbs: None,
+                        achieved_tflops: None,
+                        rejected_reason: Some(format!("emit failed: {err}")),
+                    },
+                    cand.program,
+                ));
+                continue;
+            }
+        };
+
+        let artifacts = match compile_cuda_jit_pipeline(
+            cache,
+            &emitted.source,
+            target.arch,
+            cand.program.schedule.occupancy.max_registers,
+            &[],
+        ) {
+            Ok(a) => a,
+            Err(err) => {
+                entries.push((
+                    TacticCandidateResult {
+                        rank: 0,
+                        tactic_id: cand.tactic_id,
+                        rationale: cand.rationale,
+                        entry_symbol: emitted.entry_symbol,
+                        tune_params: cand.tune_params,
+                        ptx_compiler: None,
+                        ptxas: PtxasStats::default(),
+                        audit: None,
+                        predicted_us: cand.predicted_us,
+                        measured_us: None,
+                        achieved_bw_gbs: None,
+                        achieved_tflops: None,
+                        rejected_reason: Some(format!("JIT compile failed: {err}")),
+                    },
+                    cand.program,
+                ));
+                continue;
+            }
+        };
+
+        // Run full PTX + SASS static auditor against contract requirements.
+        let policy = AuditPolicy::from_requirements(&contract.requirements, cand.read_only_params);
+        let audit_rep = audit_compiled_kernel(
+            Some(&artifacts.ptx_source),
+            Some(&artifacts.cubin_path),
+            Some(&emitted.source),
+            Some(artifacts.ptxas),
+            &policy,
+        );
+        if !audit_rep.passed {
+            let reason = audit_rep
+                .rejection_summary()
+                .unwrap_or_else(|| "audit failed".to_owned());
+            entries.push((
+                TacticCandidateResult {
+                    rank: 0,
+                    tactic_id: cand.tactic_id,
+                    rationale: cand.rationale,
+                    entry_symbol: emitted.entry_symbol,
+                    tune_params: cand.tune_params,
+                    ptx_compiler: Some(artifacts.ptx_compiler),
+                    ptxas: artifacts.ptxas,
+                    audit: Some(audit_rep),
+                    predicted_us: cand.predicted_us,
+                    measured_us: None,
+                    achieved_bw_gbs: None,
+                    achieved_tflops: None,
+                    rejected_reason: Some(reason),
+                },
+                cand.program,
+            ));
+            continue;
+        }
+
+        // If a live CUDA runtime is attached, time the verified cubin on GPU.
+        if let Some(cuda_rt) = rt.as_deref_mut() {
+            let parsed_params = parse_cuda_kernel_params(&emitted.source, &emitted.entry_symbol)?;
+            let ptr_count = parsed_params
+                .iter()
+                .filter(|p| p.kind == ParsedParamKind::Pointer)
+                .count();
+            while allocs.len() < ptr_count {
+                let ptr = cuda_rt.alloc(per_buf_bytes)?;
+                cuda_rt.memset_zero(ptr, per_buf_bytes)?;
+                allocs.push(ptr);
+            }
+            let func = match cuda_rt.load_cubin_symbol(&artifacts.cubin_path, &emitted.entry_symbol)
+            {
+                Ok(f) => f,
+                Err(err) => {
+                    entries.push((
+                        TacticCandidateResult {
+                            rank: 0,
+                            tactic_id: cand.tactic_id,
+                            rationale: cand.rationale,
+                            entry_symbol: emitted.entry_symbol,
+                            tune_params: cand.tune_params,
+                            ptx_compiler: Some(artifacts.ptx_compiler),
+                            ptxas: artifacts.ptxas,
+                            audit: Some(audit_rep),
+                            predicted_us: cand.predicted_us,
+                            measured_us: None,
+                            achieved_bw_gbs: None,
+                            achieved_tflops: None,
+                            rejected_reason: Some(format!("cubin load failed: {err}")),
+                        },
+                        cand.program,
+                    ));
+                    continue;
+                }
+            };
+
+            let mut ptr_vals: Vec<CuDevicePtr> = Vec::with_capacity(ptr_count);
+            let mut i32_vals: Vec<i32> = Vec::new();
+            let mut u32_vals: Vec<u32> = Vec::new();
+            let mut i64_vals: Vec<i64> = Vec::new();
+            let mut f32_vals: Vec<f32> = Vec::new();
+            let mut arg_kinds: Vec<(ParsedParamKind, usize)> =
+                Vec::with_capacity(parsed_params.len());
+            let mut next_ptr = 0usize;
+            for p in &parsed_params {
+                match p.kind {
+                    ParsedParamKind::Pointer => {
+                        let idx = ptr_vals.len();
+                        ptr_vals.push(allocs[next_ptr]);
+                        next_ptr += 1;
+                        arg_kinds.push((ParsedParamKind::Pointer, idx));
+                    }
+                    ParsedParamKind::Int32 => {
+                        let idx = i32_vals.len();
+                        let v = resolve_scalar_usize(&cand.program, cfg.cost_context, &p.name);
+                        i32_vals.push(i32::try_from(v).unwrap_or(i32::MAX));
+                        arg_kinds.push((ParsedParamKind::Int32, idx));
+                    }
+                    ParsedParamKind::Uint32 => {
+                        let idx = u32_vals.len();
+                        let v = resolve_scalar_usize(&cand.program, cfg.cost_context, &p.name);
+                        u32_vals.push(u32::try_from(v).unwrap_or(u32::MAX));
+                        arg_kinds.push((ParsedParamKind::Uint32, idx));
+                    }
+                    ParsedParamKind::Int64 => {
+                        let idx = i64_vals.len();
+                        let v = resolve_scalar_usize(&cand.program, cfg.cost_context, &p.name);
+                        i64_vals.push(i64::try_from(v).unwrap_or(i64::MAX));
+                        arg_kinds.push((ParsedParamKind::Int64, idx));
+                    }
+                    ParsedParamKind::Float32 => {
+                        let idx = f32_vals.len();
+                        f32_vals.push(resolve_scalar_f32(&cand.program, &p.name));
+                        arg_kinds.push((ParsedParamKind::Float32, idx));
+                    }
+                }
+            }
+            let mut kernel_params: Vec<*mut c_void> = arg_kinds
+                .iter()
+                .map(|&(ref kind, idx)| match kind {
+                    ParsedParamKind::Pointer => (&raw mut ptr_vals[idx]).cast::<c_void>(),
+                    ParsedParamKind::Int32 => (&raw mut i32_vals[idx]).cast::<c_void>(),
+                    ParsedParamKind::Uint32 => (&raw mut u32_vals[idx]).cast::<c_void>(),
+                    ParsedParamKind::Int64 => (&raw mut i64_vals[idx]).cast::<c_void>(),
+                    ParsedParamKind::Float32 => (&raw mut f32_vals[idx]).cast::<c_void>(),
+                })
+                .collect();
+
+            // SAFETY: `kernel_params` matches the parsed CUDA signature and all pointers are live.
+            let timed = unsafe {
+                cuda_rt.time_kernel_us(
+                    func,
+                    emitted.launch_grid,
+                    emitted.launch_block,
+                    emitted.dynamic_smem_bytes as u32,
+                    &mut kernel_params,
+                    cfg.warmup,
+                    cfg.iters,
+                )
+            };
+            match timed {
+                Ok(meas_us) => {
+                    let bytes = (est.bytes_read.saturating_add(est.bytes_written)) as f64;
+                    let bw_gbs = if meas_us > 0.0 {
+                        bytes / (meas_us * 1e3)
+                    } else {
+                        0.0
+                    };
+                    let tflops = if meas_us > 0.0 {
+                        (est.flops as f64) / (meas_us * 1e6)
+                    } else {
+                        0.0
+                    };
+                    entries.push((
+                        TacticCandidateResult {
+                            rank: 0,
+                            tactic_id: cand.tactic_id,
+                            rationale: cand.rationale,
+                            entry_symbol: emitted.entry_symbol,
+                            tune_params: cand.tune_params,
+                            ptx_compiler: Some(artifacts.ptx_compiler),
+                            ptxas: artifacts.ptxas,
+                            audit: Some(audit_rep),
+                            predicted_us: cand.predicted_us,
+                            measured_us: Some(meas_us),
+                            achieved_bw_gbs: Some(bw_gbs),
+                            achieved_tflops: Some(tflops),
+                            rejected_reason: None,
+                        },
+                        cand.program,
+                    ));
+                }
+                Err(err) => {
+                    entries.push((
+                        TacticCandidateResult {
+                            rank: 0,
+                            tactic_id: cand.tactic_id,
+                            rationale: cand.rationale,
+                            entry_symbol: emitted.entry_symbol,
+                            tune_params: cand.tune_params,
+                            ptx_compiler: Some(artifacts.ptx_compiler),
+                            ptxas: artifacts.ptxas,
+                            audit: Some(audit_rep),
+                            predicted_us: cand.predicted_us,
+                            measured_us: None,
+                            achieved_bw_gbs: None,
+                            achieved_tflops: None,
+                            rejected_reason: Some(format!("GPU launch failed: {err}")),
+                        },
+                        cand.program,
+                    ));
+                }
+            }
+        } else {
+            entries.push((
+                TacticCandidateResult {
+                    rank: 0,
+                    tactic_id: cand.tactic_id,
+                    rationale: cand.rationale,
+                    entry_symbol: emitted.entry_symbol,
+                    tune_params: cand.tune_params,
+                    ptx_compiler: Some(artifacts.ptx_compiler),
+                    ptxas: artifacts.ptxas,
+                    audit: Some(audit_rep),
+                    predicted_us: cand.predicted_us,
+                    measured_us: None,
+                    achieved_bw_gbs: None,
+                    achieved_tflops: None,
+                    rejected_reason: None,
+                },
+                cand.program,
+            ));
+        }
+    }
+
+    if let Some(cuda_rt) = rt {
+        let _ = cuda_rt.sync();
+        for ptr in allocs {
+            // SAFETY: All launches have synchronized.
+            unsafe {
+                let _ = cuda_rt.free(ptr);
+            }
+        }
+    }
+
+    entries.sort_by(|(a, _), (b, _)| {
+        match (a.rejected_reason.is_some(), b.rejected_reason.is_some()) {
+            (false, true) => std::cmp::Ordering::Less,
+            (true, false) => std::cmp::Ordering::Greater,
+            _ => match (a.measured_us, b.measured_us) {
+                (Some(au), Some(bu)) => au.total_cmp(&bu),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a.predicted_us.total_cmp(&b.predicted_us),
+            },
+        }
+    });
+
+    let mut best_tactic_id = None;
+    let mut best_override = None;
+    let mut rank = 1usize;
+    let mut candidates = Vec::with_capacity(entries.len());
+    for (mut res, prog) in entries {
+        if res.rejected_reason.is_none() {
+            res.rank = rank;
+            if rank == 1 {
+                best_tactic_id = Some(res.tactic_id.clone());
+                best_override = Some(schedule_override_from_program(&prog));
+            }
+            rank += 1;
+        }
+        candidates.push(res);
+    }
+
+    let report = TacticTuneReport {
+        contract_name: contract.name.clone(),
+        contract_fingerprint: fp,
+        target_id: target.id.clone(),
+        target_arch: target.arch.as_str().to_owned(),
+        cache_hit: false,
+        empirical,
+        candidates,
+        best_tactic_id,
+        best_override,
+    };
+
+    if empirical
+        && report.best_tactic_id.is_some()
+        && let Ok(json) = serde_json::to_string_pretty(&report)
+    {
+        let _ = cache.put_bytes(&cache_path, json.as_bytes());
+    }
+
+    Ok(report)
 }
 
 #[cfg(test)]

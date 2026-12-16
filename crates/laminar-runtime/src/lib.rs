@@ -3,6 +3,7 @@
 //! Metal execution, and distributed collective backends (`InProcessRingComm` + `NcclLoader`).
 
 pub mod allocator;
+pub mod audit;
 pub mod autotune;
 pub mod cache;
 pub mod comm;
@@ -14,17 +15,26 @@ pub mod ffi;
 pub mod metal;
 
 pub use allocator::{BufferHandle, DeviceAllocator, HostBufferAllocator};
+pub use audit::{
+    AuditPolicy, AuditViolation, CombinedAuditReport, InstructionMix, LocalMemSite, PtxAuditReport,
+    PtxKernelAudit, SassAuditReport, SassKernelAudit, SassLoadTrace, StructFieldLayout,
+    ViolationKind, audit_compiled_kernel, audit_cubin_file, audit_ptx_source, audit_sass_text,
+    parse_cuda_kernel_signatures,
+};
 pub use autotune::{
-    AutotuneCandidateResult, AutotuneConfig, AutotuneReport, audit_cuda_candidates,
-    autotune_cuda_kernel, schedule_override_from_program,
+    AutotuneCandidateResult, AutotuneConfig, AutotuneReport, TacticCandidateResult,
+    TacticTuneReport, audit_cuda_candidates, autotune_contract, autotune_cuda_kernel,
+    schedule_override_from_program,
 };
 pub use cache::KernelCache;
 pub use comm::{CommBackend, CommOp, InProcessRingComm, NcclLoader};
 pub use cpu::{CompiledCpuKernel, CpuSimdRuntime};
 pub use cuda::{
-    CapturedCudaGraph, CuDevicePtr, CuEvent, CuFunction, CuGraph, CuGraphExec, CuModule, CuStream,
-    CudaRuntime, PtxasStats, compile_cubin_cached, compile_cubin_with_stats, find_nvcc,
-    parse_ptxas_stats,
+    CapturedCudaGraph, CompiledCudaArtifacts, CuDevicePtr, CuEvent, CuFunction, CuGraph,
+    CuGraphExec, CuModule, CuStream, CudaRuntime, PtxCompilerKind, PtxasStats,
+    compile_cubin_cached, compile_cubin_with_stats, compile_cuda_jit_pipeline, compile_ptx_cached,
+    compile_ptx_nvrtc, compile_ptx_to_cubin_with_stats, find_cuda_include_dirs, find_cuobjdump,
+    find_nvcc, find_ptxas, parse_ptxas_stats,
 };
 pub use dlpack::{
     DLDataType, DLDevice, DLDeviceType, DLManagedTensor, DLTensor, consume_dlpack_cpu,

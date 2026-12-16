@@ -302,6 +302,7 @@ fn command() -> Command {
             manifest_command(),
             auto_schedule_command(),
             autotune_command(),
+            audit_command(),
             coopt_command(),
             compile_model_command(),
             doctor_command(),
@@ -589,6 +590,103 @@ fn autotune_command() -> Command {
                 .long("json")
                 .action(ArgAction::SetTrue)
                 .help("Emit structured AutotuneReport(s) as JSON"),
+        )
+        .arg(stdlib_arg())
+}
+
+fn audit_command() -> Command {
+    Command::new("audit")
+        .about("Static PTX + SASS/ELF auditor for register spills, local-memory LDL/STL ops, register caps, and PDL dataflow safety (replaces pdl_audit.py)")
+        .arg(
+            Arg::new("spec")
+                .value_name("FILE_OR_NAME")
+                .help("Path to a .lam, .cu, .ptx, or .cubin file, or a KernelStdlib program name")
+                .required(true),
+        )
+        .arg(
+            Arg::new("target")
+                .long("target")
+                .value_name("PRESET")
+                .default_value("rtx5090")
+                .value_parser(value_parser!(TargetSpec))
+                .help("CUDA TargetSpec preset for compiling .lam / .cu sources (e.g. rtx5090, rtx4090, rtx3090)"),
+        )
+        .arg(
+            Arg::new("kernel")
+                .long("kernel")
+                .value_name("NAME")
+                .help("Filter to a specific kernel name when auditing a multi-kernel .lam file"),
+        )
+        .arg(
+            Arg::new("include")
+                .short('I')
+                .long("include")
+                .value_name("DIR")
+                .value_hint(ValueHint::DirPath)
+                .value_parser(value_parser!(PathBuf))
+                .action(ArgAction::Append)
+                .help("Additional CUDA include search directory for .cu compilation"),
+        )
+        .arg(
+            Arg::new("read_only")
+                .long("read-only")
+                .value_name("PARAM")
+                .action(ArgAction::Append)
+                .help("Additional parameter name(s) guaranteed read-only for PDL pre-wait and .CONSTANT checks"),
+        )
+        .arg(
+            Arg::new("max_spills")
+                .long("max-spills")
+                .value_name("BYTES")
+                .default_value("0")
+                .value_parser(value_parser!(u32))
+                .help("Maximum allowed ptxas spill bytes (spill_stores + spill_loads)"),
+        )
+        .arg(
+            Arg::new("max_stack")
+                .long("max-stack")
+                .value_name("BYTES")
+                .default_value("0")
+                .value_parser(value_parser!(u32))
+                .help("Maximum allowed local stack frame bytes"),
+        )
+        .arg(
+            Arg::new("max_regs")
+                .long("max-regs")
+                .value_name("N")
+                .value_parser(value_parser!(u32))
+                .help("Optional upper bound on allocated 32-bit registers per thread"),
+        )
+        .arg(
+            Arg::new("allow_local_ops")
+                .long("allow-local-ops")
+                .action(ArgAction::SetTrue)
+                .help("Do not reject SASS LDL/STL or PTX .local ops when spill/stack budgets are > 0"),
+        )
+        .arg(
+            Arg::new("no_pdl")
+                .long("no-pdl")
+                .action(ArgAction::SetTrue)
+                .help("Skip PDL pre-ACQBULK and non-coherent .CONSTANT dataflow checks"),
+        )
+        .arg(
+            Arg::new("require_pdl_wait")
+                .long("require-pdl-wait")
+                .action(ArgAction::SetTrue)
+                .help("Fail if any audited kernel lacks a griddepcontrol.wait / ACQBULK barrier"),
+        )
+        .arg(
+            Arg::new("verbose")
+                .short('v')
+                .long("verbose")
+                .action(ArgAction::SetTrue)
+                .help("Print every pre-wait load and every LDL/STL spill PC address"),
+        )
+        .arg(
+            Arg::new("json")
+                .long("json")
+                .action(ArgAction::SetTrue)
+                .help("Emit structured CombinedAuditReport(s) as JSON"),
         )
         .arg(stdlib_arg())
 }
@@ -1355,6 +1453,54 @@ fn main() -> ExitCode {
                     compile_only,
                     &cfg,
                     emit_recipe.as_deref(),
+                    json,
+                )
+            })
+        }
+        "audit" => {
+            let stdlib_dir = sub_m.remove_one::<PathBuf>("stdlib");
+            let spec = sub_m
+                .remove_one::<String>("spec")
+                .expect("spec argument is required");
+            let target = sub_m
+                .remove_one::<TargetSpec>("target")
+                .unwrap_or_else(|| TargetSpec::from_preset("rtx5090").expect("rtx5090 preset"));
+            let kernel = sub_m.remove_one::<String>("kernel");
+            let includes: Vec<PathBuf> = sub_m
+                .remove_many::<PathBuf>("include")
+                .map_or_else(Vec::new, Iterator::collect);
+            let extra_ro: Vec<String> = sub_m
+                .remove_many::<String>("read_only")
+                .map_or_else(Vec::new, Iterator::collect);
+            let max_spills = sub_m.remove_one::<u32>("max_spills").unwrap_or(0);
+            let max_stack = sub_m.remove_one::<u32>("max_stack").unwrap_or(0);
+            let max_regs = sub_m.remove_one::<u32>("max_regs");
+            let allow_local_ops = sub_m.get_flag("allow_local_ops");
+            let check_pdl = !sub_m.get_flag("no_pdl");
+            let require_pdl_wait = sub_m.get_flag("require_pdl_wait");
+            let verbose = sub_m.get_flag("verbose");
+            let json = sub_m.get_flag("json");
+
+            let mut policy = laminar_runtime::AuditPolicy {
+                max_spill_bytes: max_spills,
+                max_stack_frame_bytes: max_stack,
+                forbid_local_mem_ops: !allow_local_ops,
+                max_registers: max_regs,
+                check_pdl,
+                require_pdl_wait,
+                ..laminar_runtime::AuditPolicy::default()
+            };
+            policy.read_only_params.extend(extra_ro);
+
+            load_stdlib(stdlib_dir.as_deref()).and_then(|stdlib| {
+                run_audit(
+                    &stdlib,
+                    &spec,
+                    &target,
+                    kernel.as_deref(),
+                    &includes,
+                    &policy,
+                    verbose,
                     json,
                 )
             })
@@ -2499,6 +2645,126 @@ fn run_autotune(
             println!();
         }
         print!("{}", rep.format_summary());
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Direct CLI handler mapping `laminar audit` options onto PTX/SASS/ELF auditing."
+)]
+fn run_audit(
+    stdlib: &KernelStdlib,
+    spec: &str,
+    target: &TargetSpec,
+    kernel_filter: Option<&str>,
+    includes: &[PathBuf],
+    base_policy: &laminar_runtime::AuditPolicy,
+    verbose: bool,
+    json: bool,
+) -> anyhow::Result<()> {
+    let path = Path::new(spec);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+
+    let mut reports: Vec<(String, laminar_runtime::CombinedAuditReport)> = Vec::new();
+
+    match ext.as_deref() {
+        Some("ptx") if path.is_file() => {
+            let ptx_src = fs::read_to_string(path)
+                .with_context(|| format!("failed to read PTX file {}", path.display()))?;
+            let rep = laminar_runtime::audit_compiled_kernel(
+                Some(&ptx_src),
+                None,
+                None,
+                None,
+                base_policy,
+            );
+            reports.push((spec.to_owned(), rep));
+        }
+        Some("cubin") if path.is_file() => {
+            let rep =
+                laminar_runtime::audit_compiled_kernel(None, Some(path), None, None, base_policy);
+            reports.push((spec.to_owned(), rep));
+        }
+        Some("cu") if path.is_file() => {
+            let cu_src = fs::read_to_string(path)
+                .with_context(|| format!("failed to read CUDA file {}", path.display()))?;
+            let cache = laminar_runtime::KernelCache::default_dir()?;
+            let mut inc_dirs = includes.to_vec();
+            if let Some(parent) = path.parent() {
+                inc_dirs.push(parent.to_path_buf());
+                let sibling_inc = parent.join("include");
+                if sibling_inc.is_dir() {
+                    inc_dirs.push(sibling_inc);
+                }
+            }
+            let artifacts = laminar_runtime::compile_cuda_jit_pipeline(
+                &cache,
+                &cu_src,
+                target.arch,
+                base_policy.max_registers,
+                &inc_dirs,
+            )?;
+            let rep = laminar_runtime::audit_compiled_kernel(
+                Some(&artifacts.ptx_source),
+                Some(&artifacts.cubin_path),
+                Some(&cu_src),
+                Some(artifacts.ptxas),
+                base_policy,
+            );
+            reports.push((spec.to_owned(), rep));
+        }
+        _ => {
+            let programs = load_programs_for_inspect(stdlib, spec, kernel_filter)?;
+            let cache = laminar_runtime::KernelCache::default_dir()?;
+            for prog in &programs {
+                let adapted = prog.adapted_for(target.arch);
+                let emitted = adapted.emit(target.arch)?;
+                let mut policy = base_policy.clone();
+                policy
+                    .read_only_params
+                    .extend(adapted.read_only_param_names());
+                let artifacts = laminar_runtime::compile_cuda_jit_pipeline(
+                    &cache,
+                    &emitted.source,
+                    target.arch,
+                    policy
+                        .max_registers
+                        .or(adapted.schedule.occupancy.max_registers),
+                    includes,
+                )?;
+                let rep = laminar_runtime::audit_compiled_kernel(
+                    Some(&artifacts.ptx_source),
+                    Some(&artifacts.cubin_path),
+                    Some(&emitted.source),
+                    Some(artifacts.ptxas),
+                    &policy,
+                );
+                reports.push((adapted.name, rep));
+            }
+        }
+    }
+
+    let any_failed = reports.iter().any(|(_, r)| !r.passed);
+    if json {
+        let json_list: Vec<&laminar_runtime::CombinedAuditReport> =
+            reports.iter().map(|(_, r)| r).collect();
+        println!("{}", serde_json::to_string_pretty(&json_list)?);
+    } else {
+        for (idx, (label, rep)) in reports.iter().enumerate() {
+            if idx > 0 {
+                println!();
+            }
+            println!("Target: {label} ({})", target.arch);
+            print!("{}", rep.format_report(verbose));
+        }
+    }
+
+    if any_failed {
+        bail!("audit failed: one or more kernels violated spill, register, or PDL safety policy");
     }
     Ok(())
 }

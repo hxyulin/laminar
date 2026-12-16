@@ -94,6 +94,13 @@ struct CudaDriverApi {
     cu_memcpy_htod: unsafe extern "C" fn(CuDevicePtr, *const c_void, usize) -> c_int,
     cu_memcpy_dtoh: unsafe extern "C" fn(*mut c_void, CuDevicePtr, usize) -> c_int,
     cu_module_load_data: unsafe extern "C" fn(*mut CuModule, *const c_void) -> c_int,
+    cu_module_load_data_ex: unsafe extern "C" fn(
+        *mut CuModule,
+        *const c_void,
+        c_uint,
+        *mut c_int,
+        *mut *mut c_void,
+    ) -> c_int,
     cu_module_unload: unsafe extern "C" fn(CuModule) -> c_int,
     cu_module_get_function: unsafe extern "C" fn(*mut CuFunction, CuModule, *const c_char) -> c_int,
     cu_func_set_attribute: unsafe extern "C" fn(CuFunction, c_int, c_int) -> c_int,
@@ -157,6 +164,7 @@ impl CudaDriverApi {
             cu_memcpy_htod: load_sym!(lib, "cuMemcpyHtoD_v2"),
             cu_memcpy_dtoh: load_sym!(lib, "cuMemcpyDtoH_v2"),
             cu_module_load_data: load_sym!(lib, "cuModuleLoadData"),
+            cu_module_load_data_ex: load_sym!(lib, "cuModuleLoadDataEx"),
             cu_module_unload: load_sym!(lib, "cuModuleUnload"),
             cu_module_get_function: load_sym!(lib, "cuModuleGetFunction"),
             cu_func_set_attribute: load_sym!(lib, "cuFuncSetAttribute"),
@@ -185,10 +193,114 @@ fn check_cu(rc: c_int, op: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Compiler backend that produced a cached PTX artifact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PtxCompilerKind {
+    /// In-process NVIDIA Runtime Compilation (`libnvrtc.so`).
+    Nvrtc,
+    /// Out-of-process `nvcc --ptx` fallback.
+    Nvcc,
+    /// Loaded directly from the persistent content-addressed disk cache.
+    CacheHit,
+}
+
+/// Complete JIT compilation outputs for one CUDA kernel candidate (PTX + CUBIN + PTXAS stats).
+#[derive(Clone, Debug)]
+pub struct CompiledCudaArtifacts {
+    /// Path to cached `.ptx` text artifact.
+    pub ptx_path: PathBuf,
+    /// Compiled PTX assembly text.
+    pub ptx_source: String,
+    /// Compiler backend that produced `ptx_source`.
+    pub ptx_compiler: PtxCompilerKind,
+    /// Path to cached `.cubin` ELF binary.
+    pub cubin_path: PathBuf,
+    /// Exact `ptxas` register / shared-memory / stack / spill stats.
+    pub ptxas: PtxasStats,
+}
+
+struct NvrtcApi {
+    _lib: DynLib,
+    create_program: unsafe extern "C" fn(
+        *mut *mut c_void,
+        *const c_char,
+        *const c_char,
+        c_int,
+        *const *const c_char,
+        *const *const c_char,
+    ) -> c_int,
+    destroy_program: unsafe extern "C" fn(*mut *mut c_void) -> c_int,
+    compile_program: unsafe extern "C" fn(*mut c_void, c_int, *const *const c_char) -> c_int,
+    get_ptx_size: unsafe extern "C" fn(*mut c_void, *mut usize) -> c_int,
+    get_ptx: unsafe extern "C" fn(*mut c_void, *mut c_char) -> c_int,
+    get_log_size: unsafe extern "C" fn(*mut c_void, *mut usize) -> c_int,
+    get_log: unsafe extern "C" fn(*mut c_void, *mut c_char) -> c_int,
+}
+
+impl NvrtcApi {
+    fn load() -> anyhow::Result<Self> {
+        let mut candidates: Vec<String> = Vec::new();
+        if let Ok(explicit) = std::env::var("LAMINAR_NVRTC") {
+            candidates.push(explicit);
+        }
+        if let Some(nvcc) = find_nvcc()
+            && let Some(root) = nvcc.parent().and_then(Path::parent)
+        {
+            for libdir in ["lib64", "lib"] {
+                for soname in ["libnvrtc.so", "libnvrtc.so.13", "libnvrtc.so.12"] {
+                    let p = root.join(libdir).join(soname);
+                    if p.is_file() {
+                        candidates.push(p.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+        for soname in ["libnvrtc.so", "libnvrtc.so.13", "libnvrtc.so.12"] {
+            candidates.push(soname.to_owned());
+        }
+        let mut last_err = None;
+        for cand in candidates {
+            match DynLib::open(&cand) {
+                Ok(lib) => {
+                    return Ok(Self {
+                        create_program: load_sym!(lib, "nvrtcCreateProgram"),
+                        destroy_program: load_sym!(lib, "nvrtcDestroyProgram"),
+                        compile_program: load_sym!(lib, "nvrtcCompileProgram"),
+                        get_ptx_size: load_sym!(lib, "nvrtcGetPTXSize"),
+                        get_ptx: load_sym!(lib, "nvrtcGetPTX"),
+                        get_log_size: load_sym!(lib, "nvrtcGetProgramLogSize"),
+                        get_log: load_sym!(lib, "nvrtcGetProgramLog"),
+                        _lib: lib,
+                    });
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("libnvrtc.so not available")))
+    }
+}
+
 /// Locates `nvcc` (`$LAMINAR_NVCC`, `PATH`, `/usr/local/cuda/bin/nvcc`, or cached toolkits).
 #[must_use]
 pub fn find_nvcc() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("LAMINAR_NVCC") {
+    find_cuda_tool("LAMINAR_NVCC", "nvcc")
+}
+
+/// Locates `ptxas` (`$LAMINAR_PTXAS`, sibling of `nvcc`, `PATH`, or `/usr/local/cuda/bin/ptxas`).
+#[must_use]
+pub fn find_ptxas() -> Option<PathBuf> {
+    find_cuda_tool("LAMINAR_PTXAS", "ptxas")
+}
+
+/// Locates `cuobjdump` (`$LAMINAR_CUOBJDUMP`, sibling of `nvcc`, `PATH`, or `/usr/local/cuda/bin/cuobjdump`).
+#[must_use]
+pub fn find_cuobjdump() -> Option<PathBuf> {
+    find_cuda_tool("LAMINAR_CUOBJDUMP", "cuobjdump")
+}
+
+fn find_cuda_tool(env_key: &str, tool_name: &str) -> Option<PathBuf> {
+    if let Ok(p) = std::env::var(env_key) {
         let pb = PathBuf::from(p);
         if pb.is_file() {
             return Some(pb);
@@ -196,19 +308,267 @@ pub fn find_nvcc() -> Option<PathBuf> {
     }
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
-            let cand = dir.join("nvcc");
+            let cand = dir.join(tool_name);
             if cand.is_file() {
                 return Some(cand);
             }
         }
     }
-    for fixed in ["/usr/local/cuda/bin/nvcc", "/usr/bin/nvcc"] {
-        let pb = PathBuf::from(fixed);
+    if tool_name != "nvcc"
+        && let Some(nvcc) = find_nvcc()
+        && let Some(bin_dir) = nvcc.parent()
+    {
+        let sibling = bin_dir.join(tool_name);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    for fixed_dir in ["/usr/local/cuda/bin", "/usr/bin"] {
+        let pb = Path::new(fixed_dir).join(tool_name);
         if pb.is_file() {
             return Some(pb);
         }
     }
     None
+}
+
+/// Discovers CUDA header include directories for NVRTC / `nvcc` compilation.
+#[must_use]
+pub fn find_cuda_include_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_if_dir = |p: PathBuf| {
+        if p.is_dir() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+    if let Some(nvcc) = find_nvcc()
+        && let Some(root) = nvcc.parent().and_then(Path::parent)
+    {
+        push_if_dir(root.join("include"));
+        push_if_dir(root.join("targets/x86_64-linux/include"));
+        push_if_dir(root.join("targets/sbsa-linux/include"));
+    }
+    for env_key in ["CUDA_HOME", "CUDA_PATH", "CONDA_PREFIX"] {
+        if let Ok(root) = std::env::var(env_key) {
+            let r = PathBuf::from(root);
+            push_if_dir(r.join("include"));
+            push_if_dir(r.join("targets/x86_64-linux/include"));
+        }
+    }
+    push_if_dir(PathBuf::from("/usr/local/cuda/include"));
+    dirs
+}
+
+/// Maps a `sm_XX[a]` arch flag to NVRTC's virtual `compute_XX[a]` flag.
+fn nvrtc_compute_arch(arch: TargetArch) -> Option<String> {
+    let sm = arch.cuda_arch_flag()?;
+    Some(sm.replacen("sm_", "compute_", 1))
+}
+
+/// Compiles CUDA C++ `source` directly to PTX in-process via `libnvrtc.so`.
+pub fn compile_ptx_nvrtc(
+    source: &str,
+    arch: TargetArch,
+    extra_includes: &[PathBuf],
+) -> anyhow::Result<String> {
+    let Some(compute_arch) = nvrtc_compute_arch(arch) else {
+        bail!("compile_ptx_nvrtc requires a CUDA arch, got {arch:?}");
+    };
+    let api = NvrtcApi::load()?;
+    let c_src = CString::new(source).context("CUDA source contains interior NUL byte")?;
+    let c_name = CString::new("laminar_kernel.cu").expect("static string");
+
+    let mut opts = vec![
+        format!("--gpu-architecture={compute_arch}"),
+        "--std=c++17".to_owned(),
+    ];
+    for inc in find_cuda_include_dirs() {
+        opts.push(format!("-I{}", inc.display()));
+    }
+    for inc in extra_includes {
+        opts.push(format!("-I{}", inc.display()));
+    }
+    let c_opts: Vec<CString> = opts
+        .iter()
+        .map(|s| CString::new(s.as_str()).context("NVRTC option contains interior NUL"))
+        .collect::<anyhow::Result<_>>()?;
+    let opt_ptrs: Vec<*const c_char> = c_opts.iter().map(|s| s.as_ptr()).collect();
+
+    let mut prog: *mut c_void = std::ptr::null_mut();
+    // SAFETY: All pointers are NUL-terminated and live for the duration of the NVRTC calls.
+    unsafe {
+        let rc = (api.create_program)(
+            &raw mut prog,
+            c_src.as_ptr(),
+            c_name.as_ptr(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+        );
+        ensure!(rc == 0, "nvrtcCreateProgram failed with status {rc}");
+        let num_opts = c_int::try_from(opt_ptrs.len()).unwrap_or(c_int::MAX);
+        let compile_rc = (api.compile_program)(prog, num_opts, opt_ptrs.as_ptr());
+        if compile_rc != 0 {
+            let mut log_len: usize = 0;
+            let _ = (api.get_log_size)(prog, &raw mut log_len);
+            let mut log_buf = vec![0u8; log_len.max(1)];
+            if log_len > 0 {
+                let _ = (api.get_log)(prog, log_buf.as_mut_ptr().cast::<c_char>());
+            }
+            let _ = (api.destroy_program)(&raw mut prog);
+            let log_str = String::from_utf8_lossy(&log_buf)
+                .trim_end_matches('\0')
+                .to_owned();
+            bail!("NVRTC compilation failed (code {compile_rc}): {log_str}");
+        }
+        let mut ptx_len: usize = 0;
+        let sz_rc = (api.get_ptx_size)(prog, &raw mut ptx_len);
+        if sz_rc != 0 {
+            let _ = (api.destroy_program)(&raw mut prog);
+            bail!("nvrtcGetPTXSize failed with status {sz_rc}");
+        }
+        let mut ptx_buf = vec![0u8; ptx_len.max(1)];
+        let get_rc = (api.get_ptx)(prog, ptx_buf.as_mut_ptr().cast::<c_char>());
+        let _ = (api.destroy_program)(&raw mut prog);
+        ensure!(get_rc == 0, "nvrtcGetPTX failed with status {get_rc}");
+        let ptx = String::from_utf8_lossy(&ptx_buf)
+            .trim_end_matches('\0')
+            .to_owned();
+        Ok(ptx)
+    }
+}
+
+/// Compiles CUDA C++ `source` into cached PTX, preferring in-process NVRTC with automatic
+/// fallback to `nvcc --ptx -O3`.
+pub fn compile_ptx_cached(
+    cache: &KernelCache,
+    source: &str,
+    arch: TargetArch,
+    extra_includes: &[PathBuf],
+) -> anyhow::Result<(PathBuf, String, PtxCompilerKind)> {
+    let Some(arch_flag) = arch.cuda_arch_flag() else {
+        bail!("compile_ptx_cached requires a CUDA arch, got {arch:?}");
+    };
+    let ptx_path = cache.artifact_path(&format!("{arch_flag}_ptx"), source, "ptx");
+    if ptx_path.is_file()
+        && let Ok(cached) = fs::read_to_string(&ptx_path)
+    {
+        return Ok((ptx_path, cached, PtxCompilerKind::CacheHit));
+    }
+
+    // 1. Try fast in-process NVRTC first.
+    if let Ok(ptx) = compile_ptx_nvrtc(source, arch, extra_includes) {
+        cache.put_bytes(&ptx_path, ptx.as_bytes())?;
+        return Ok((ptx_path, ptx, PtxCompilerKind::Nvrtc));
+    }
+
+    // 2. Fall back to `nvcc --ptx` (supports full C++20 / host headers / custom includes).
+    let nvcc = find_nvcc().context(
+        "neither libnvrtc.so nor nvcc found; set LAMINAR_NVCC or LAMINAR_NVRTC, or add nvcc to PATH",
+    )?;
+    let pid = std::process::id();
+    let cu_tmp = ptx_path.with_extension(format!("tmp.{pid}.cu"));
+    let out_tmp = ptx_path.with_extension(format!("tmp.{pid}.ptx"));
+    fs::write(&cu_tmp, source)?;
+    let mut cmd = Command::new(&nvcc);
+    cmd.args(["--ptx", "-O3", &format!("-arch={arch_flag}")]);
+    for inc in extra_includes {
+        cmd.arg("-I").arg(inc);
+    }
+    let output = cmd
+        .arg("-o")
+        .arg(&out_tmp)
+        .arg(&cu_tmp)
+        .output()
+        .with_context(|| format!("failed to invoke nvcc --ptx at {}", nvcc.display()))?;
+    let _ = fs::remove_file(&cu_tmp);
+    if !output.status.success() {
+        let _ = fs::remove_file(&out_tmp);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("nvcc --ptx failed ({}): {stderr}", output.status);
+    }
+    let ptx = fs::read_to_string(&out_tmp)?;
+    fs::rename(&out_tmp, &ptx_path)?;
+    Ok((ptx_path, ptx, PtxCompilerKind::Nvcc))
+}
+
+/// Assembles PTX text into a cached `.cubin` via `ptxas -v`, returning exact `PtxasStats`.
+pub fn compile_ptx_to_cubin_with_stats(
+    cache: &KernelCache,
+    ptx_source: &str,
+    arch: TargetArch,
+    max_registers: Option<u32>,
+) -> anyhow::Result<(PathBuf, PtxasStats)> {
+    let Some(arch_flag) = arch.cuda_arch_flag() else {
+        bail!("compile_ptx_to_cubin_with_stats requires a CUDA arch, got {arch:?}");
+    };
+    let key_tag = match max_registers {
+        Some(r) => format!("{arch_flag}_ptxas_r{r}"),
+        None => format!("{arch_flag}_ptxas"),
+    };
+    let cubin_path = cache.artifact_path(&key_tag, ptx_source, "cubin");
+    let stats_path = cubin_path.with_extension("ptxas.json");
+    if cubin_path.is_file()
+        && stats_path.is_file()
+        && let Ok(raw) = fs::read_to_string(&stats_path)
+        && let Ok(stats) = serde_json::from_str::<PtxasStats>(&raw)
+    {
+        return Ok((cubin_path, stats));
+    }
+    let ptxas =
+        find_ptxas().context("ptxas not found; set LAMINAR_PTXAS or add CUDA bin to PATH")?;
+    let pid = std::process::id();
+    let ptx_tmp = cubin_path.with_extension(format!("tmp.{pid}.ptx"));
+    let out_tmp = cubin_path.with_extension(format!("tmp.{pid}.cubin"));
+    fs::write(&ptx_tmp, ptx_source)?;
+    let mut cmd = Command::new(&ptxas);
+    cmd.args(["-v", "-O3", &format!("-arch={arch_flag}")]);
+    if let Some(r) = max_registers {
+        cmd.arg(format!("--maxrregcount={r}"));
+    }
+    let output = cmd
+        .arg("-o")
+        .arg(&out_tmp)
+        .arg(&ptx_tmp)
+        .output()
+        .with_context(|| format!("failed to invoke ptxas at {}", ptxas.display()))?;
+    let _ = fs::remove_file(&ptx_tmp);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        let _ = fs::remove_file(&out_tmp);
+        bail!("ptxas failed ({}): {stderr}", output.status);
+    }
+    let stats = parse_ptxas_stats(&stderr);
+    fs::rename(&out_tmp, &cubin_path)?;
+    if let Ok(json) = serde_json::to_string(&stats) {
+        let _ = fs::write(&stats_path, json);
+    }
+    Ok((cubin_path, stats))
+}
+
+/// Runs the full two-stage JIT pipeline (`CUDA C++ -> PTX -> CUBIN + PtxasStats`), using
+/// in-process NVRTC + `ptxas` whenever possible and falling back cleanly to `nvcc --cubin`.
+pub fn compile_cuda_jit_pipeline(
+    cache: &KernelCache,
+    source: &str,
+    arch: TargetArch,
+    max_registers: Option<u32>,
+    extra_includes: &[PathBuf],
+) -> anyhow::Result<CompiledCudaArtifacts> {
+    let (ptx_path, ptx_source, ptx_compiler) =
+        compile_ptx_cached(cache, source, arch, extra_includes)?;
+    let (cubin_path, ptxas) =
+        match compile_ptx_to_cubin_with_stats(cache, &ptx_source, arch, max_registers) {
+            Ok(pair) => pair,
+            Err(_) => compile_cubin_with_stats(cache, source, arch, max_registers)?,
+        };
+    Ok(CompiledCudaArtifacts {
+        ptx_path,
+        ptx_source,
+        ptx_compiler,
+        cubin_path,
+        ptxas,
+    })
 }
 
 /// Compiles CUDA C++ `source` into a `.cubin` for `arch`, returning both the `.cubin` path and
@@ -533,6 +893,87 @@ impl CudaRuntime {
         let cubin_path = compile_cubin_cached(&self.cache, &emitted.source, arch)?;
         let func = self.load_cubin_symbol(&cubin_path, &emitted.entry_symbol)?;
         Ok((emitted.entry_symbol, func))
+    }
+
+    /// JIT-loads PTX assembly directly via `cuModuleLoadDataEx` (driver PTX -> SASS JIT),
+    /// returning both the resolved `CUfunction` and parsed `PtxasStats` from the driver info log.
+    pub fn load_ptx_symbol(
+        &mut self,
+        cache_key: &str,
+        ptx_source: &str,
+        symbol: &str,
+        max_registers: Option<u32>,
+    ) -> anyhow::Result<(CuFunction, PtxasStats)> {
+        let key = format!("ptx:{cache_key}:{max_registers:?}");
+        let mut jit_stats = PtxasStats::default();
+        if !self.modules.contains_key(&key) {
+            let c_ptx = CString::new(ptx_source).context("PTX source contains interior NUL")?;
+            let mut info_buf = vec![0u8; 64 * 1024];
+            let mut err_buf = vec![0u8; 16 * 1024];
+            let mut info_size = info_buf.len();
+            let mut err_size = err_buf.len();
+
+            // CUDA driver CUjit_option enum constants:
+            // 0 = CU_JIT_MAX_REGISTERS
+            // 3 = CU_JIT_INFO_LOG_BUFFER
+            // 4 = CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES
+            // 5 = CU_JIT_ERROR_LOG_BUFFER
+            // 6 = CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES
+            // 12 = CU_JIT_LOG_VERBOSE
+            let mut opts: Vec<c_int> = vec![3, 4, 5, 6, 12];
+            let mut vals: Vec<*mut c_void> = vec![
+                info_buf.as_mut_ptr().cast::<c_void>(),
+                info_size as *mut c_void,
+                err_buf.as_mut_ptr().cast::<c_void>(),
+                err_size as *mut c_void,
+                std::ptr::without_provenance_mut(1),
+            ];
+            if let Some(r) = max_registers {
+                opts.push(0);
+                vals.push((r as usize) as *mut c_void);
+            }
+            let mut module: CuModule = std::ptr::null_mut();
+            // SAFETY: PTX buffer and JIT log buffers are valid for the duration of the driver call.
+            let rc = unsafe {
+                (self.api.cu_module_load_data_ex)(
+                    &raw mut module,
+                    c_ptx.as_ptr().cast::<c_void>(),
+                    opts.len() as c_uint,
+                    opts.as_mut_ptr(),
+                    vals.as_mut_ptr(),
+                )
+            };
+            info_size = (vals[1] as usize).min(info_buf.len());
+            err_size = (vals[3] as usize).min(err_buf.len());
+            if rc != 0 {
+                let err_str = String::from_utf8_lossy(&err_buf[..err_size]);
+                bail!("cuModuleLoadDataEx(PTX) failed (CUresult={rc}): {err_str}");
+            }
+            let info_str = String::from_utf8_lossy(&info_buf[..info_size]);
+            jit_stats = parse_ptxas_stats(&info_str);
+            self.modules.insert(
+                key.clone(),
+                LoadedCudaModule {
+                    module,
+                    functions: HashMap::new(),
+                },
+            );
+        }
+        let loaded = self.modules.get_mut(&key).expect("module just inserted");
+        if let Some(&func) = loaded.functions.get(symbol) {
+            return Ok((func, jit_stats));
+        }
+        let cname = CString::new(symbol)?;
+        let mut func: CuFunction = std::ptr::null_mut();
+        // SAFETY: `loaded.module` is a live `CUmodule` and `cname` is NUL-terminated.
+        unsafe {
+            check_cu(
+                (self.api.cu_module_get_function)(&raw mut func, loaded.module, cname.as_ptr()),
+                "cuModuleGetFunction",
+            )?;
+        }
+        loaded.functions.insert(symbol.to_owned(), func);
+        Ok((func, jit_stats))
     }
 
     /// Loads a `.cubin` file from disk (cached in-memory) and resolves `symbol`.
