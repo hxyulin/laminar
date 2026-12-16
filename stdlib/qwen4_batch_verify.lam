@@ -1,6 +1,6 @@
 #[doc("Exact-ABI Qwen 4 deduplicated multi-row (T=2..8 MTP verify) NVFP4 routed expert gate+up+SwiGLU (0-ULP bit-exact with B=1 decode, 2-token paired SMEM on sm_120a, PDL).")]
 #[pdl(wait_after_preload = false, trigger = early_stage(0))]
-#[occupancy(min_blocks = 2, max_spills = 0)]
+#[occupancy(min_blocks = 1, max_spills = 0)]
 kernel qwen4_experts_gate_up_nvfp4_dedup<U: dim = 64, I: dim = 512, H: dim = 2048>(
     act x: Tensor<[8, H], bf16>,
     meta dedup_meta: Tensor<[U, 12], u32>,
