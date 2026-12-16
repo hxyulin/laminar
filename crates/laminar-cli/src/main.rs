@@ -301,6 +301,7 @@ fn command() -> Command {
             inspect_command(),
             manifest_command(),
             auto_schedule_command(),
+            autotune_command(),
             coopt_command(),
             compile_model_command(),
             doctor_command(),
@@ -504,6 +505,90 @@ fn auto_schedule_command() -> Command {
                 .long("json")
                 .action(ArgAction::SetTrue)
                 .help("Emit structured AutoScheduleReport(s) as JSON"),
+        )
+        .arg(stdlib_arg())
+}
+
+fn autotune_command() -> Command {
+    Command::new("autotune")
+        .about("Empirically compile, PTXAS-audit, and GPU-benchmark top-K schedules for .lam kernel(s), optionally emitting a JSON RecipeSet")
+        .arg(
+            Arg::new("spec")
+                .value_name("FILE_OR_NAME")
+                .help("Path to a .lam file or a KernelStdlib program name")
+                .required(true),
+        )
+        .arg(
+            Arg::new("target")
+                .long("target")
+                .value_name("PRESET")
+                .default_value("rtx4090")
+                .value_parser(value_parser!(TargetSpec))
+                .help("TargetSpec hardware preset (e.g. rtx4090, rtx3090, rtx5090, h100-sxm)"),
+        )
+        .arg(
+            Arg::new("kernel")
+                .long("kernel")
+                .value_name("NAME")
+                .help("Filter to a specific kernel name or #[entry] symbol"),
+        )
+        .arg(
+            Arg::new("top_k")
+                .long("top-k")
+                .value_name("N")
+                .default_value("8")
+                .value_parser(value_parser!(usize))
+                .help("Number of analytically top-ranked candidates to compile and benchmark"),
+        )
+        .arg(
+            Arg::new("warmup")
+                .long("warmup")
+                .value_name("N")
+                .default_value("10")
+                .value_parser(value_parser!(usize))
+                .help("Warmup kernel launches before CUDA event timing"),
+        )
+        .arg(
+            Arg::new("iters")
+                .long("iters")
+                .value_name("N")
+                .default_value("50")
+                .value_parser(value_parser!(usize))
+                .help("Timed kernel launches averaged per candidate"),
+        )
+        .arg(
+            Arg::new("device")
+                .long("device")
+                .value_name("ORDINAL")
+                .default_value("0")
+                .value_parser(value_parser!(i32))
+                .help("CUDA GPU device ordinal"),
+        )
+        .arg(
+            Arg::new("compile_only")
+                .long("compile-only")
+                .action(ArgAction::SetTrue)
+                .help("Audit nvcc/PTXAS registers, SMEM, and spills without launching on a live GPU"),
+        )
+        .arg(
+            Arg::new("allow_spills")
+                .long("allow-spills")
+                .action(ArgAction::SetTrue)
+                .help("Keep candidates even if ptxas reports stack frame or spill bytes > 0"),
+        )
+        .arg(
+            Arg::new("emit_recipe")
+                .long("emit-recipe")
+                .value_name("FILE")
+                .value_hint(ValueHint::FilePath)
+                .value_parser(value_parser!(PathBuf))
+                .help("Write winning schedule(s) as a JSON RecipeSet file for `laminar emit --recipe`"),
+        )
+        .arg(
+            Arg::new("json")
+                .long("json")
+                .action(ArgAction::SetTrue)
+                .help("Emit structured AutotuneReport(s) as JSON"),
         )
         .arg(stdlib_arg())
 }
@@ -1213,6 +1298,44 @@ fn main() -> ExitCode {
             let json = sub_m.get_flag("json");
             load_stdlib(stdlib_dir.as_deref()).and_then(|stdlib| {
                 run_auto_schedule(&stdlib, &spec, &target, kernel.as_deref(), top, json)
+            })
+        }
+        "autotune" => {
+            let stdlib_dir = sub_m.remove_one::<PathBuf>("stdlib");
+            let spec = sub_m
+                .remove_one::<String>("spec")
+                .expect("spec argument is required");
+            let target = sub_m
+                .remove_one::<TargetSpec>("target")
+                .unwrap_or_else(|| TargetSpec::from_preset("rtx4090").expect("rtx4090 preset"));
+            let kernel = sub_m.remove_one::<String>("kernel");
+            let top_k = sub_m.remove_one::<usize>("top_k").unwrap_or(8);
+            let warmup = sub_m.remove_one::<usize>("warmup").unwrap_or(10);
+            let iters = sub_m.remove_one::<usize>("iters").unwrap_or(50);
+            let device = sub_m.remove_one::<i32>("device").unwrap_or(0);
+            let compile_only = sub_m.get_flag("compile_only");
+            let reject_spills = !sub_m.get_flag("allow_spills");
+            let emit_recipe = sub_m.remove_one::<PathBuf>("emit_recipe");
+            let json = sub_m.get_flag("json");
+            let cfg = laminar_runtime::AutotuneConfig {
+                top_k,
+                warmup,
+                iters,
+                reject_spills,
+                cost_context: cost_model::CostContext::default(),
+            };
+            load_stdlib(stdlib_dir.as_deref()).and_then(|stdlib| {
+                run_autotune(
+                    &stdlib,
+                    &spec,
+                    &target,
+                    kernel.as_deref(),
+                    device,
+                    compile_only,
+                    &cfg,
+                    emit_recipe.as_deref(),
+                    json,
+                )
             })
         }
         "co-opt" => {
@@ -2275,6 +2398,80 @@ fn run_manifest(
             manifest.entries.len(),
             manifest.targets.len(),
         );
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI handler forwarding explicit autotune flags without an intermediate config wrapper."
+)]
+fn run_autotune(
+    stdlib: &KernelStdlib,
+    spec: &str,
+    target: &TargetSpec,
+    kernel_filter: Option<&str>,
+    device: i32,
+    compile_only: bool,
+    cfg: &laminar_runtime::AutotuneConfig,
+    emit_recipe: Option<&Path>,
+    json: bool,
+) -> anyhow::Result<()> {
+    let programs = load_programs_for_inspect(stdlib, spec, kernel_filter)?;
+    let cache = laminar_runtime::KernelCache::default_dir()?;
+    let mut reports = Vec::with_capacity(programs.len());
+
+    if compile_only {
+        for prog in &programs {
+            reports.push(laminar_runtime::audit_cuda_candidates(
+                &cache, prog, target, cfg,
+            )?);
+        }
+    } else {
+        let mut rt = laminar_runtime::CudaRuntime::new(device, cache.clone())
+            .context("failed to initialize CUDA runtime for empirical autotuning (pass --compile-only for PTXAS-only audit)")?;
+        for prog in &programs {
+            reports.push(laminar_runtime::autotune_cuda_kernel(
+                &mut rt, &cache, prog, target, cfg,
+            )?);
+        }
+    }
+
+    if let Some(recipe_path) = emit_recipe {
+        let mut combined = RecipeSet {
+            schema_version: 1,
+            recipes: Vec::new(),
+        };
+        for rep in &reports {
+            if let Some(entry) = rep.to_recipe_entry(1000) {
+                combined.recipes.push(entry);
+            }
+        }
+        if let Some(parent) = recipe_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(recipe_path, serde_json::to_string_pretty(&combined)?)?;
+        if !json {
+            eprintln!(
+                "wrote {} autotuned recipe(s) to {}",
+                combined.recipes.len(),
+                recipe_path.display()
+            );
+        }
+    }
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&reports)?);
+        return Ok(());
+    }
+
+    for (idx, rep) in reports.iter().enumerate() {
+        if idx > 0 {
+            println!();
+        }
+        print!("{}", rep.format_summary());
     }
     Ok(())
 }

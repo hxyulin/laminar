@@ -7,6 +7,7 @@
 //! - Vulkan 1.3 GLSL 4.60 (`GL_KHR_shader_subgroup_arithmetic` + `GL_KHR_cooperative_matrix`)
 //! - C++20 host CPU SIMD (AVX-512, AVX2+FMA, ARM NEON)
 
+pub mod builder;
 pub mod epilogue;
 pub mod ext;
 pub mod lower_cpu;
@@ -23,6 +24,7 @@ pub mod tune;
 
 use serde::{Deserialize, Serialize};
 
+pub use builder::{KernelBuilder, LamModuleBuilder};
 pub use epilogue::{EpilogueContext, EpilogueOp, EpilogueRequirements};
 pub use ext::{CustomKernelOp, InlineTarget};
 pub use lower_cuda::emit_cuda_bundle;

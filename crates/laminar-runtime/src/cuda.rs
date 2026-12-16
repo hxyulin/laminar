@@ -26,6 +26,60 @@ pub type CuStream = *mut c_void;
 pub type CuGraph = *mut c_void;
 /// Opaque instantiated CUDA graph handle (`CUgraphExec`).
 pub type CuGraphExec = *mut c_void;
+/// Opaque CUDA event handle (`CUevent`).
+pub type CuEvent = *mut c_void;
+
+/// Resource usage reported by `nvcc -Xptxas=-v` when compiling a CUDA kernel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PtxasStats {
+    /// 32-bit registers allocated per thread (`Used N registers`).
+    pub registers: u32,
+    /// Static shared memory bytes per CTA (`N bytes smem`).
+    pub smem_bytes: usize,
+    /// Local stack frame bytes per thread (`N bytes stack frame`).
+    pub stack_frame_bytes: u32,
+    /// Local spill store bytes (`N bytes spill stores`).
+    pub spill_stores_bytes: u32,
+    /// Local spill load bytes (`N bytes spill loads`).
+    pub spill_loads_bytes: u32,
+}
+
+impl PtxasStats {
+    /// Returns `true` if `ptxas` reported any stack frame or register spill bytes.
+    #[must_use]
+    pub const fn has_spills(self) -> bool {
+        self.stack_frame_bytes > 0 || self.spill_stores_bytes > 0 || self.spill_loads_bytes > 0
+    }
+}
+
+/// Parses `ptxas info` register, shared-memory, stack-frame, and spill metrics from `nvcc` stderr.
+#[must_use]
+pub fn parse_ptxas_stats(stderr: &str) -> PtxasStats {
+    let mut stats = PtxasStats::default();
+    let parse_before = |line: &str, needle: &str| -> Option<u64> {
+        let idx = line.find(needle)?;
+        let prefix = line[..idx].trim_end();
+        prefix.split_whitespace().last()?.parse::<u64>().ok()
+    };
+    for line in stderr.lines() {
+        if let Some(v) = parse_before(line, "registers") {
+            stats.registers = stats.registers.max(v as u32);
+        }
+        if let Some(v) = parse_before(line, "bytes smem") {
+            stats.smem_bytes = stats.smem_bytes.max(v as usize);
+        }
+        if let Some(v) = parse_before(line, "bytes stack frame") {
+            stats.stack_frame_bytes = stats.stack_frame_bytes.max(v as u32);
+        }
+        if let Some(v) = parse_before(line, "bytes spill stores") {
+            stats.spill_stores_bytes = stats.spill_stores_bytes.max(v as u32);
+        }
+        if let Some(v) = parse_before(line, "bytes spill loads") {
+            stats.spill_loads_bytes = stats.spill_loads_bytes.max(v as u32);
+        }
+    }
+    stats
+}
 
 struct CudaDriverApi {
     _lib: DynLib,
@@ -36,11 +90,13 @@ struct CudaDriverApi {
     cu_ctx_set_current: unsafe extern "C" fn(*mut c_void) -> c_int,
     cu_mem_alloc: unsafe extern "C" fn(*mut CuDevicePtr, usize) -> c_int,
     cu_mem_free: unsafe extern "C" fn(CuDevicePtr) -> c_int,
+    cu_memset_d8: unsafe extern "C" fn(CuDevicePtr, u8, usize) -> c_int,
     cu_memcpy_htod: unsafe extern "C" fn(CuDevicePtr, *const c_void, usize) -> c_int,
     cu_memcpy_dtoh: unsafe extern "C" fn(*mut c_void, CuDevicePtr, usize) -> c_int,
     cu_module_load_data: unsafe extern "C" fn(*mut CuModule, *const c_void) -> c_int,
     cu_module_unload: unsafe extern "C" fn(CuModule) -> c_int,
     cu_module_get_function: unsafe extern "C" fn(*mut CuFunction, CuModule, *const c_char) -> c_int,
+    cu_func_set_attribute: unsafe extern "C" fn(CuFunction, c_int, c_int) -> c_int,
     cu_launch_kernel: unsafe extern "C" fn(
         CuFunction,
         c_uint,
@@ -57,6 +113,11 @@ struct CudaDriverApi {
     cu_stream_create: unsafe extern "C" fn(*mut CuStream, c_uint) -> c_int,
     cu_stream_destroy: unsafe extern "C" fn(CuStream) -> c_int,
     cu_stream_synchronize: unsafe extern "C" fn(CuStream) -> c_int,
+    cu_event_create: unsafe extern "C" fn(*mut CuEvent, c_uint) -> c_int,
+    cu_event_destroy: unsafe extern "C" fn(CuEvent) -> c_int,
+    cu_event_record: unsafe extern "C" fn(CuEvent, CuStream) -> c_int,
+    cu_event_synchronize: unsafe extern "C" fn(CuEvent) -> c_int,
+    cu_event_elapsed_time: unsafe extern "C" fn(*mut f32, CuEvent, CuEvent) -> c_int,
     cu_stream_begin_capture: unsafe extern "C" fn(CuStream, c_int) -> c_int,
     cu_stream_end_capture: unsafe extern "C" fn(CuStream, *mut CuGraph) -> c_int,
     cu_graph_instantiate: unsafe extern "C" fn(*mut CuGraphExec, CuGraph, u64) -> c_int,
@@ -92,15 +153,22 @@ impl CudaDriverApi {
             cu_ctx_set_current: load_sym!(lib, "cuCtxSetCurrent"),
             cu_mem_alloc: load_sym!(lib, "cuMemAlloc_v2"),
             cu_mem_free: load_sym!(lib, "cuMemFree_v2"),
+            cu_memset_d8: load_sym!(lib, "cuMemsetD8_v2"),
             cu_memcpy_htod: load_sym!(lib, "cuMemcpyHtoD_v2"),
             cu_memcpy_dtoh: load_sym!(lib, "cuMemcpyDtoH_v2"),
             cu_module_load_data: load_sym!(lib, "cuModuleLoadData"),
             cu_module_unload: load_sym!(lib, "cuModuleUnload"),
             cu_module_get_function: load_sym!(lib, "cuModuleGetFunction"),
+            cu_func_set_attribute: load_sym!(lib, "cuFuncSetAttribute"),
             cu_launch_kernel: load_sym!(lib, "cuLaunchKernel"),
             cu_stream_create: load_sym!(lib, "cuStreamCreate"),
             cu_stream_destroy: load_sym!(lib, "cuStreamDestroy_v2"),
             cu_stream_synchronize: load_sym!(lib, "cuStreamSynchronize"),
+            cu_event_create: load_sym!(lib, "cuEventCreate"),
+            cu_event_destroy: load_sym!(lib, "cuEventDestroy_v2"),
+            cu_event_record: load_sym!(lib, "cuEventRecord"),
+            cu_event_synchronize: load_sym!(lib, "cuEventSynchronize"),
+            cu_event_elapsed_time: load_sym!(lib, "cuEventElapsedTime"),
             cu_stream_begin_capture: load_sym!(lib, "cuStreamBeginCapture_v2"),
             cu_stream_end_capture: load_sym!(lib, "cuStreamEndCapture"),
             cu_graph_instantiate: load_sym!(lib, "cuGraphInstantiateWithFlags"),
@@ -143,41 +211,72 @@ pub fn find_nvcc() -> Option<PathBuf> {
     None
 }
 
-/// Compiles CUDA C++ `source` into a `.cubin` for `arch` (`sm_89` or `sm_120a`), using `cache`.
-pub fn compile_cubin_cached(
+/// Compiles CUDA C++ `source` into a `.cubin` for `arch`, returning both the `.cubin` path and
+/// parsed `ptxas` register / SMEM / spill statistics.
+pub fn compile_cubin_with_stats(
     cache: &KernelCache,
     source: &str,
     arch: TargetArch,
-) -> anyhow::Result<PathBuf> {
+    max_registers: Option<u32>,
+) -> anyhow::Result<(PathBuf, PtxasStats)> {
     let Some(arch_flag) = arch.cuda_arch_flag() else {
-        bail!("compile_cubin_cached requires a CUDA arch, got {arch:?}");
+        bail!("compile_cubin_with_stats requires a CUDA arch, got {arch:?}");
     };
-    let cubin_path = cache.artifact_path(arch_flag, source, "cubin");
-    if cubin_path.is_file() {
-        return Ok(cubin_path);
+    let key_tag = match max_registers {
+        Some(r) => format!("{arch_flag}_r{r}"),
+        None => arch_flag.to_owned(),
+    };
+    let cubin_path = cache.artifact_path(&key_tag, source, "cubin");
+    let stats_path = cubin_path.with_extension("ptxas.json");
+    if cubin_path.is_file()
+        && stats_path.is_file()
+        && let Ok(raw) = fs::read_to_string(&stats_path)
+        && let Ok(stats) = serde_json::from_str::<PtxasStats>(&raw)
+    {
+        return Ok((cubin_path, stats));
     }
     let nvcc = find_nvcc().context("nvcc not found; set LAMINAR_NVCC or add nvcc to PATH")?;
     let pid = std::process::id();
     let cu_tmp = cubin_path.with_extension(format!("tmp.{pid}.cu"));
     let out_tmp = cubin_path.with_extension(format!("tmp.{pid}.cubin"));
     fs::write(&cu_tmp, source)?;
-    let output = Command::new(&nvcc)
-        .args(["--cubin", "-O3", &format!("-arch={arch_flag}"), "-o"])
+    let mut cmd = Command::new(&nvcc);
+    cmd.args([
+        "--cubin",
+        "-O3",
+        &format!("-arch={arch_flag}"),
+        "-Xptxas=-v",
+    ]);
+    if let Some(r) = max_registers {
+        cmd.arg(format!("--maxrregcount={r}"));
+    }
+    let output = cmd
+        .arg("-o")
         .arg(&out_tmp)
         .arg(&cu_tmp)
         .output()
         .with_context(|| format!("failed to invoke nvcc at {}", nvcc.display()))?;
     let _ = fs::remove_file(&cu_tmp);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
         let _ = fs::remove_file(&out_tmp);
-        bail!(
-            "nvcc failed ({}): {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        );
+        bail!("nvcc failed ({}): {stderr}", output.status);
     }
+    let stats = parse_ptxas_stats(&stderr);
     fs::rename(&out_tmp, &cubin_path)?;
-    Ok(cubin_path)
+    if let Ok(json) = serde_json::to_string(&stats) {
+        let _ = fs::write(&stats_path, json);
+    }
+    Ok((cubin_path, stats))
+}
+
+/// Compiles CUDA C++ `source` into a `.cubin` for `arch` (`sm_89` or `sm_120a`), using `cache`.
+pub fn compile_cubin_cached(
+    cache: &KernelCache,
+    source: &str,
+    arch: TargetArch,
+) -> anyhow::Result<PathBuf> {
+    compile_cubin_with_stats(cache, source, arch, None).map(|(p, _)| p)
 }
 
 /// Loaded CUDA module with cached kernel function handles.
@@ -303,6 +402,113 @@ impl CudaRuntime {
                 (self.api.cu_memcpy_dtoh)(dst.as_mut_ptr().cast::<c_void>(), src, dst.len()),
                 "cuMemcpyDtoH",
             )
+        }
+    }
+
+    /// Zero-initializes `bytes` at device pointer `dst`.
+    pub fn memset_zero(&self, dst: CuDevicePtr, bytes: usize) -> anyhow::Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        // SAFETY: `dst` is a live allocation of at least `bytes` bytes.
+        unsafe { check_cu((self.api.cu_memset_d8)(dst, 0, bytes), "cuMemsetD8") }
+    }
+
+    /// Configures `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` when `smem_bytes > 48 KiB`.
+    ///
+    /// # Safety
+    /// `func` must be a valid live `CUfunction` belonging to the active CUDA context.
+    pub unsafe fn set_max_dynamic_smem(
+        &self,
+        func: CuFunction,
+        smem_bytes: u32,
+    ) -> anyhow::Result<()> {
+        if smem_bytes <= 49_152 {
+            return Ok(());
+        }
+        // CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8
+        // SAFETY: Caller guarantees `func` is a live `CUfunction`.
+        unsafe {
+            check_cu(
+                (self.api.cu_func_set_attribute)(func, 8, smem_bytes.cast_signed()),
+                "cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES)",
+            )
+        }
+    }
+
+    /// Benchmarks `func` with CUDA events (`warmup` unmeasured launches + `iters` timed launches)
+    /// and returns mean latency per launch in microseconds.
+    ///
+    /// # Safety
+    /// `kernel_params` must match the exact ABI expected by `func`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Mirrors cuLaunchKernel launch geometry plus explicit warmup and iteration counts."
+    )]
+    pub unsafe fn time_kernel_us(
+        &self,
+        func: CuFunction,
+        grid: [u32; 3],
+        block: [u32; 3],
+        smem_bytes: u32,
+        kernel_params: &mut [*mut c_void],
+        warmup: usize,
+        iters: usize,
+    ) -> anyhow::Result<f64> {
+        let iters = iters.max(1);
+        // SAFETY: Caller guarantees `func` is valid.
+        unsafe {
+            self.set_max_dynamic_smem(func, smem_bytes)?;
+        }
+        for _ in 0..warmup {
+            // SAFETY: Forwarded from caller's ABI guarantee.
+            unsafe {
+                self.launch_raw(func, grid, block, smem_bytes, self.stream, kernel_params)?;
+            }
+        }
+        self.sync()?;
+
+        let mut ev_start: CuEvent = std::ptr::null_mut();
+        let mut ev_end: CuEvent = std::ptr::null_mut();
+        // SAFETY: Creating and timing CUDA events on `self.stream`.
+        unsafe {
+            check_cu(
+                (self.api.cu_event_create)(&raw mut ev_start, 0),
+                "cuEventCreate(start)",
+            )?;
+            if let Err(e) = check_cu(
+                (self.api.cu_event_create)(&raw mut ev_end, 0),
+                "cuEventCreate(end)",
+            ) {
+                let _ = (self.api.cu_event_destroy)(ev_start);
+                return Err(e);
+            }
+            let run_res = (|| -> anyhow::Result<f64> {
+                check_cu(
+                    (self.api.cu_event_record)(ev_start, self.stream),
+                    "cuEventRecord(start)",
+                )?;
+                for _ in 0..iters {
+                    self.launch_raw(func, grid, block, smem_bytes, self.stream, kernel_params)?;
+                }
+                check_cu(
+                    (self.api.cu_event_record)(ev_end, self.stream),
+                    "cuEventRecord(end)",
+                )?;
+                check_cu(
+                    (self.api.cu_event_synchronize)(ev_end),
+                    "cuEventSynchronize(end)",
+                )?;
+                let mut elapsed_ms: f32 = 0.0;
+                check_cu(
+                    (self.api.cu_event_elapsed_time)(&raw mut elapsed_ms, ev_start, ev_end),
+                    "cuEventElapsedTime",
+                )?;
+                Ok((f64::from(elapsed_ms) * 1000.0) / (iters as f64))
+            })();
+            let _ = (self.api.cu_event_destroy)(ev_start);
+            let _ = (self.api.cu_event_destroy)(ev_end);
+            run_res
         }
     }
 

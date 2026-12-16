@@ -1,0 +1,574 @@
+#[doc("Inkling 2 Mini exact-ABI 2304-wide BF16 RMSNorm (576 threads x 4 elems, BF16 round before weight multiply matching Metal/MLX).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel inkling2_rms_norm_bf16_2304<R: dim = 1>(
+    act x: Tensor<[R, 2304], bf16>,
+    weight weight: Tensor<[2304], bf16>,
+    out out: Tensor<[R, 2304], bf16>,
+    param eps: f32,
+) {
+    grid (R, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 576,
+        rows_per_warp: 1,
+        tile: (1, 1, 2304),
+        split_k: 1,
+        vec_bytes: 8,
+        unroll: 4,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: block,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    constexpr int kHidden = 2304;
+    constexpr int kVec = 4;
+    constexpr int kWarps = 18;
+    __shared__ float warp_sums[kWarps];
+
+    const int t = static_cast<int>(threadIdx.x);
+    const int lane = t & 31;
+    const int warp = t >> 5;
+    const size_t offset = static_cast<size_t>(blockIdx.x) * kHidden + static_cast<size_t>(t) * kVec;
+
+    const uint2 xpack = *reinterpret_cast<const uint2*>(x + offset);
+    float v[kVec];
+    v[0] = siphon_dsl::bf16_lo(xpack.x);
+    v[1] = siphon_dsl::bf16_hi(xpack.x);
+    v[2] = siphon_dsl::bf16_lo(xpack.y);
+    v[3] = siphon_dsl::bf16_hi(xpack.y);
+
+    float ss = fmaf(v[0], v[0], fmaf(v[1], v[1], fmaf(v[2], v[2], v[3] * v[3])));
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        ss += __shfl_xor_sync(0xffffffffu, ss, off);
+    }
+    if (lane == 0) {
+        warp_sums[warp] = ss;
+    }
+    __syncthreads();
+    float total = (lane < kWarps) ? warp_sums[lane] : 0.0f;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        total += __shfl_xor_sync(0xffffffffu, total, off);
+    }
+    const float inv_rms = rsqrtf(total / static_cast<float>(kHidden) + eps);
+
+    const uint2 wpack = *reinterpret_cast<const uint2*>(weight + t * kVec);
+    float w[kVec];
+    w[0] = siphon_dsl::bf16_lo(wpack.x);
+    w[1] = siphon_dsl::bf16_hi(wpack.x);
+    w[2] = siphon_dsl::bf16_lo(wpack.y);
+    w[3] = siphon_dsl::bf16_hi(wpack.y);
+
+    __nv_bfloat16 o[kVec];
+#pragma unroll
+    for (int i = 0; i < kVec; ++i) {
+        const float normed_bf16 = __bfloat162float(__float2bfloat16(v[i] * inv_rms));
+        o[i] = __float2bfloat16(normed_bf16 * w[i]);
+    }
+    uint2 out_pack;
+    auto* dst = reinterpret_cast<__nv_bfloat16*>(&out_pack);
+#pragma unroll
+    for (int i = 0; i < kVec; ++i) {
+        dst[i] = o[i];
+    }
+    *reinterpret_cast<uint2*>(out + offset) = out_pack;"#;
+    }
+}
+
+#[doc("Inkling 2 Mini 128-expert top-8 router with 2-level warp bitonic sort (128 threads, 1 __syncthreads, route_scale=8.0 + gate bias).")]
+#[occupancy(min_blocks = 4, max_spills = 0)]
+kernel inkling2_moe_router_top8_e128_2304<R: dim = 1>(
+    act logits: Tensor<[R, 128], f32>,
+    weight bias: Tensor<[128], f32>,
+    out indices: Tensor<[R, 8], i32>,
+    out weights: Tensor<[R, 8], f32>,
+    param rows: i32,
+    param route_scale: f32,
+) {
+    grid (R, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 1,
+        tile: (1, 128, 1),
+        split_k: 1,
+        vec_bytes: 4,
+        unroll: 4,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: block,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        helper r#"__device__ __forceinline__ uint32_t ink2_float_to_ordered(float x) {
+    const uint32_t u = __float_as_uint(x);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+__device__ __forceinline__ void ink2_warp_bitonic_desc(uint64_t& key, float& val) {
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int size = 2; size <= 32; size <<= 1) {
+        const bool dir = (lane & size) == 0;
+#pragma unroll
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const uint32_t lo = static_cast<uint32_t>(key);
+            const uint32_t hi = static_cast<uint32_t>(key >> 32);
+            const uint32_t o_lo = __shfl_xor_sync(0xffffffffu, lo, stride);
+            const uint32_t o_hi = __shfl_xor_sync(0xffffffffu, hi, stride);
+            const uint64_t o_key = (static_cast<uint64_t>(o_hi) << 32) | o_lo;
+            const float o_val = __shfl_xor_sync(0xffffffffu, val, stride);
+            const bool swap = ((lane & stride) == 0) == dir ? (o_key > key) : (o_key < key);
+            if (swap) {
+                key = o_key;
+                val = o_val;
+            }
+        }
+    }
+}"#;
+        body r#"    constexpr int kExperts = 128;
+    constexpr int kTopK = 8;
+    __shared__ uint64_t top_key[32];
+    __shared__ float top_val[32];
+
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= rows) return;
+    const int e = static_cast<int>(threadIdx.x);
+    const int warp = e >> 5;
+    const int lane = e & 31;
+
+    const float b = __ldg(bias + e);
+    const float total = logits[static_cast<size_t>(row) * kExperts + e];
+    const float y = 1.0f / (1.0f + expf(fabsf(total)));
+    const float sc = (total < 0.0f) ? y : (1.0f - y);
+    uint64_t key = (static_cast<uint64_t>(ink2_float_to_ordered(sc + b)) << 32) | static_cast<uint32_t>(kExperts - 1 - e);
+    float val = sc;
+    ink2_warp_bitonic_desc(key, val);
+    if (lane < kTopK) {
+        top_key[warp * kTopK + lane] = key;
+        top_val[warp * kTopK + lane] = val;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        key = top_key[lane];
+        val = top_val[lane];
+        ink2_warp_bitonic_desc(key, val);
+        float sum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < kTopK; ++k) {
+            sum += __shfl_sync(0xffffffffu, val, k);
+        }
+        if (lane < kTopK) {
+            indices[static_cast<size_t>(row) * kTopK + lane] = (kExperts - 1) - static_cast<int>(key & 0xffffffffu);
+            weights[static_cast<size_t>(row) * kTopK + lane] = (sum > 0.0f) ? (val / sum) * route_scale : 0.0f;
+        }
+    }"#;
+    }
+}
+
+#[doc("Inkling 2 Mini sm_89 1-CTA 576-thread zero-mailbox single-row depth attention with fused output RMSNorm (2304 hidden, <=5 block states).")]
+#[occupancy(min_blocks = 1, max_spills = 0)]
+kernel inkling2_depth_attn_c1_pre_2304(
+    act blocks: Tensor<[5, 2304], f32>,
+    act partial_bf16: Tensor<[2304], bf16>,
+    weight queries: Tensor<[3, 2304], f32>,
+    weight weight0: Tensor<[2304], bf16>,
+    out dst0: Tensor<[2304], bf16>,
+    param nb: i32,
+    param eps: f32,
+    param scale: f32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 576,
+        rows_per_warp: 1,
+        tile: (1, 1, 2304),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: block,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    constexpr int kHidden = 2304;
+    constexpr int kVec = 4;
+    constexpr int kWarps = 18;
+    constexpr int kMaxBlocks = 5;
+    __shared__ float warp_red[kMaxBlocks + 2][kWarps];
+    __shared__ float probs[kMaxBlocks + 1];
+
+    const int t = static_cast<int>(threadIdx.x);
+    const int lane = t & 31;
+    const int warp = t >> 5;
+    const int ncand = (nb < kMaxBlocks ? nb : kMaxBlocks) + 1;
+
+    const uint2 ppack = *reinterpret_cast<const uint2*>(partial_bf16 + t * kVec);
+    float pv[kVec];
+    pv[0] = siphon_dsl::bf16_lo(ppack.x);
+    pv[1] = siphon_dsl::bf16_hi(ppack.x);
+    pv[2] = siphon_dsl::bf16_lo(ppack.y);
+    pv[3] = siphon_dsl::bf16_hi(ppack.y);
+
+    const float4 q4 = *reinterpret_cast<const float4*>(queries + t * kVec);
+    float qv[kVec] = {q4.x, q4.y, q4.z, q4.w};
+
+    // Pass 1: dot(candidate_i, query) and sum_sq(partial) in one reduction barrier.
+    float dots[kMaxBlocks + 1];
+    float p_ss = fmaf(pv[0], pv[0], fmaf(pv[1], pv[1], fmaf(pv[2], pv[2], pv[3] * pv[3])));
+#pragma unroll
+    for (int i = 0; i < kMaxBlocks; ++i) {
+        if (i < nb) {
+            const float4 b4 = *reinterpret_cast<const float4*>(blocks + static_cast<size_t>(i) * kHidden + t * kVec);
+            dots[i] = fmaf(b4.x, qv[0], fmaf(b4.y, qv[1], fmaf(b4.z, qv[2], b4.w * qv[3])));
+        } else {
+            dots[i] = 0.0f;
+        }
+    }
+    dots[kMaxBlocks] = fmaf(pv[0], qv[0], fmaf(pv[1], qv[1], fmaf(pv[2], qv[2], pv[3] * qv[3])));
+
+#pragma unroll
+    for (int i = 0; i <= kMaxBlocks; ++i) {
+        float d = dots[i];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            d += __shfl_xor_sync(0xffffffffu, d, off);
+        }
+        if (lane == 0) warp_red[i][warp] = d;
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        p_ss += __shfl_xor_sync(0xffffffffu, p_ss, off);
+    }
+    if (lane == 0) warp_red[kMaxBlocks + 1][warp] = p_ss;
+    __syncthreads();
+
+    if (warp == 0) {
+        float p_ss_tot = (lane < kWarps) ? warp_red[kMaxBlocks + 1][lane] : 0.0f;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            p_ss_tot += __shfl_xor_sync(0xffffffffu, p_ss_tot, off);
+        }
+        const float p_inv = rsqrtf(p_ss_tot / static_cast<float>(kHidden) + eps);
+        float logits_c[kMaxBlocks + 1];
+        float mx = -1e30f;
+#pragma unroll
+        for (int i = 0; i < kMaxBlocks; ++i) {
+            float d = (lane < kWarps) ? warp_red[i][lane] : 0.0f;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                d += __shfl_xor_sync(0xffffffffu, d, off);
+            }
+            logits_c[i] = d * scale;
+            if (i < nb && logits_c[i] > mx) mx = logits_c[i];
+        }
+        float dp = (lane < kWarps) ? warp_red[kMaxBlocks][lane] : 0.0f;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            dp += __shfl_xor_sync(0xffffffffu, dp, off);
+        }
+        logits_c[kMaxBlocks] = dp * p_inv * scale;
+        if (logits_c[kMaxBlocks] > mx) mx = logits_c[kMaxBlocks];
+        float ex_sum = 0.0f;
+        for (int i = 0; i < nb; ++i) {
+            logits_c[i] = expf(logits_c[i] - mx);
+            ex_sum += logits_c[i];
+        }
+        logits_c[kMaxBlocks] = expf(logits_c[kMaxBlocks] - mx);
+        ex_sum += logits_c[kMaxBlocks];
+        if (lane == 0) {
+            const float inv_sum = 1.0f / ex_sum;
+            for (int i = 0; i < nb; ++i) probs[i] = logits_c[i] * inv_sum;
+            probs[ncand - 1] = logits_c[kMaxBlocks] * inv_sum;
+        }
+    }
+    __syncthreads();
+
+    // Pass 2: weighted mix + fused output RMSNorm.
+    float mix[kVec] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int i = 0; i < nb; ++i) {
+        const float w_i = probs[i];
+        const float4 b4 = *reinterpret_cast<const float4*>(blocks + static_cast<size_t>(i) * kHidden + t * kVec);
+        mix[0] = fmaf(w_i, b4.x, mix[0]);
+        mix[1] = fmaf(w_i, b4.y, mix[1]);
+        mix[2] = fmaf(w_i, b4.z, mix[2]);
+        mix[3] = fmaf(w_i, b4.w, mix[3]);
+    }
+    const float wp = probs[ncand - 1];
+    mix[0] = fmaf(wp, pv[0], mix[0]);
+    mix[1] = fmaf(wp, pv[1], mix[1]);
+    mix[2] = fmaf(wp, pv[2], mix[2]);
+    mix[3] = fmaf(wp, pv[3], mix[3]);
+
+    float out_ss = fmaf(mix[0], mix[0], fmaf(mix[1], mix[1], fmaf(mix[2], mix[2], mix[3] * mix[3])));
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        out_ss += __shfl_xor_sync(0xffffffffu, out_ss, off);
+    }
+    if (lane == 0) warp_red[0][warp] = out_ss;
+    __syncthreads();
+    float tot_ss = (lane < kWarps) ? warp_red[0][lane] : 0.0f;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        tot_ss += __shfl_xor_sync(0xffffffffu, tot_ss, off);
+    }
+    const float inv_out = rsqrtf(tot_ss / static_cast<float>(kHidden) + eps);
+
+    const uint2 wpack = *reinterpret_cast<const uint2*>(weight0 + t * kVec);
+    float w0[kVec] = {
+        siphon_dsl::bf16_lo(wpack.x), siphon_dsl::bf16_hi(wpack.x),
+        siphon_dsl::bf16_lo(wpack.y), siphon_dsl::bf16_hi(wpack.y),
+    };
+    uint2 out_pack;
+    auto* dst = reinterpret_cast<__nv_bfloat16*>(&out_pack);
+#pragma unroll
+    for (int i = 0; i < kVec; ++i) {
+        const float y = __bfloat162float(__float2bfloat16(mix[i] * inv_out)) * w0[i];
+        dst[i] = __float2bfloat16(y);
+    }
+    *reinterpret_cast<uint2*>(dst0 + t * kVec) = out_pack;"#;
+    }
+}
+
+#[doc("Inkling 2 Mini NVFP4 grouped MoE gate+up decode with dual tanh softcap SwiGLU (hidden=2304, inter=1152, top_k=8, gate_cap=4.0, up_cap=25.0).")]
+#[occupancy(min_blocks = 2, max_regs = 64, max_spills = 0)]
+kernel inkling2_experts_w13_softcap_nvfp4_decode<E: dim = 8>(
+    act x: Tensor<[2304], bf16>,
+    meta topk_ids: Tensor<[E], i32>,
+    weight w13_w: Tensor<[128, 2304, 1152], nvfp4>,
+    weight w13_s: Tensor<[128, 2304, 144], fp8_e4m3>,
+    weight w13_s2: Tensor<[128, 2], f32>,
+    out mid: Tensor<[E, 1152], bf16>,
+    param top_k: i32,
+    param inter: i32,
+    param gate_cap: f32,
+    param up_cap: f32,
+) {
+    grid (288, E, 1);
+    smem 0;
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 1,
+        tile: (4, 1, 2304),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        helper r#"__device__ __forceinline__ float ink2_softcap(float v, float cap) {
+    return cap * tanhf(v / cap);
+}
+__device__ __forceinline__ float ink2_dot16_e2m1(const uint32_t* xw, uint32_t w0, uint32_t w1) {
+    float acc = 0.0f;
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const float2 p0 = siphon_dsl::e2m1x2_to_float2((w0 >> (8 * b)) & 0xffu);
+        acc = fmaf(siphon_dsl::bf16_lo(xw[b]), p0.x, acc);
+        acc = fmaf(siphon_dsl::bf16_hi(xw[b]), p0.y, acc);
+    }
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const float2 p1 = siphon_dsl::e2m1x2_to_float2((w1 >> (8 * b)) & 0xffu);
+        acc = fmaf(siphon_dsl::bf16_lo(xw[4 + b]), p1.x, acc);
+        acc = fmaf(siphon_dsl::bf16_hi(xw[4 + b]), p1.y, acc);
+    }
+    return acc;
+}"#;
+        body r#"    constexpr int kHidden = 2304;
+    constexpr int kRowBytes = kHidden / 2;
+    constexpr int kRowScales = kHidden / 16;
+    __shared__ uint32_t x_smem[kHidden / 2];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int slot = static_cast<int>(blockIdx.y);
+    if (slot >= top_k) return;
+    const int row = static_cast<int>(blockIdx.x) * 4 + warp;
+    if (row >= inter) return;
+
+    const uint32_t* x_u32 = reinterpret_cast<const uint32_t*>(x);
+    for (int i = tid; i < kHidden / 2; i += 128) {
+        x_smem[i] = x_u32[i];
+    }
+    __syncthreads();
+
+    const int eid = topk_ids[slot];
+    const size_t e_w_base = static_cast<size_t>(eid) * static_cast<size_t>(2 * inter) * kRowBytes;
+    const size_t e_s_base = static_cast<size_t>(eid) * static_cast<size_t>(2 * inter) * kRowScales;
+    const uint8_t* g_w = w13_w + e_w_base + static_cast<size_t>(row) * kRowBytes;
+    const uint8_t* u_w = w13_w + e_w_base + static_cast<size_t>(inter + row) * kRowBytes;
+    const uint8_t* g_s = w13_s + e_s_base + static_cast<size_t>(row) * kRowScales;
+    const uint8_t* u_s = w13_s + e_s_base + static_cast<size_t>(inter + row) * kRowScales;
+
+    float g_acc = 0.0f;
+    float u_acc = 0.0f;
+    // 144 blocks of 16 elems -> 32 lanes cover 4..5 blocks each.
+    for (int blk = lane; blk < kRowScales; blk += 32) {
+        const uint32_t* xw = x_smem + blk * 8;
+        const uint2 gw = *reinterpret_cast<const uint2*>(g_w + blk * 8);
+        const uint2 uw = *reinterpret_cast<const uint2*>(u_w + blk * 8);
+        const float gs = siphon_dsl::e4m3_to_f32(g_s[blk]);
+        const float us = siphon_dsl::e4m3_to_f32(u_s[blk]);
+        g_acc = fmaf(ink2_dot16_e2m1(xw, gw.x, gw.y), gs, g_acc);
+        u_acc = fmaf(ink2_dot16_e2m1(xw, uw.x, uw.y), us, u_acc);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        g_acc += __shfl_xor_sync(0xffffffffu, g_acc, off);
+        u_acc += __shfl_xor_sync(0xffffffffu, u_acc, off);
+    }
+    if (lane == 0) {
+        const float g_val = ink2_softcap(g_acc * w13_s2[eid * 2], gate_cap);
+        const float u_val = ink2_softcap(u_acc * w13_s2[eid * 2 + 1], up_cap);
+        const float silu_g = g_val / (1.0f + expf(-g_val));
+        mid[static_cast<size_t>(slot) * inter + row] = __float2bfloat16(silu_g * u_val);
+    }"#;
+    }
+}
+
+#[doc("Inkling 2 Mini autotunable FP8 dense projection GEMV (M=3072, K=2304, Q/O projection shape).")]
+#[occupancy(min_blocks = 4, max_regs = 64, max_spills = 0)]
+kernel inkling2_linear_fp8_k2304 {
+    op quant_gemv(
+        m = 3072,
+        k = 2304,
+        weight = fp8_e4m3,
+        act = bf16,
+        out = bf16,
+    );
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 4,
+        tile: (1, 1, 32),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 2,
+        preload: 1,
+        reduce: warp,
+        mma: none,
+    }
+
+    tune {
+        rows_per_warp in [2, 4, 8];
+        min_blocks in [2, 4, 6];
+    }
+}
+
+#[doc("Inkling 2 Mini autotunable NVFP4 LM-head projection GEMV (vocab=201024, hidden=2304).")]
+#[occupancy(min_blocks = 4, max_regs = 64, max_spills = 0)]
+kernel inkling2_lm_head_nvfp4_k2304 {
+    op quant_gemv(
+        m = 201024,
+        k = 2304,
+        weight = nvfp4,
+        act = bf16,
+        out = bf16,
+    );
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 4,
+        tile: (1, 1, 32),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 2,
+        preload: 1,
+        reduce: warp,
+        mma: none,
+    }
+
+    tune {
+        rows_per_warp in [2, 4, 8];
+        min_blocks in [2, 4, 6];
+    }
+}
+
+#[doc("Inkling 2 Mini autotunable NVFP4 grouped MoE down projection (M=2304, K=1152, top_k=8).")]
+#[occupancy(min_blocks = 4, max_regs = 64, max_spills = 0)]
+kernel inkling2_experts_down_nvfp4_k1152 {
+    op quant_gemv(
+        m = 2304,
+        k = 1152,
+        weight = nvfp4,
+        act = bf16,
+        out = bf16,
+        grouped_experts = 8,
+    );
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 4,
+        tile: (1, 1, 32),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 2,
+        preload: 1,
+        reduce: warp,
+        mma: none,
+    }
+
+    tune {
+        rows_per_warp in [2, 4, 8];
+        min_blocks in [2, 4, 6];
+    }
+}
+
+#[doc("Inkling 2 Mini autotunable sm_89 FP8 Tensor Core prefill GEMM (M=512, N=3072, K=2304).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel inkling2_prefill_fp8_gemm_2304 {
+    op tiled_gemm(
+        m = 512,
+        n = 3072,
+        k = 2304,
+        weight = fp8_e4m3,
+        act = fp8_e4m3,
+        out = bf16,
+    );
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (64, 128, 32),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: cp_async,
+        stages: 2,
+        preload: 1,
+        reduce: warp,
+        mma: cuda_m16n8k32_fp8_f16_accum,
+    }
+
+    tune {
+        tile_m in [64, 128];
+        tile_n in [64, 128];
+        stages in [2, 3];
+    }
+}

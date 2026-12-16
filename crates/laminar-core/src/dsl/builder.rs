@@ -1,0 +1,912 @@
+//! Ergonomic fluent Rust builder and declarative macro API for authoring and generating
+//! canonical `.lam` [`KernelProgram`] definitions programmatically.
+//!
+//! Bridges hand-authored `.lam` files and Rust tensor graphs by allowing engines and
+//! model compilers to build single kernels, parameterized kernel families (shape/dtype sweeps),
+//! and inline multi-backend custom kernels directly in strongly-typed Rust, then export them
+//! as canonically formatted `.lam` source that round-trips cleanly through `laminar check`,
+//! `laminar auto-schedule`, `laminar autotune`, and `laminar emit`.
+
+use std::{collections::BTreeMap, fs, path::Path};
+
+use anyhow::Context as _;
+
+use crate::{
+    dsl::{
+        ArgRole, CustomKernelOp, EpilogueOp, InlineTarget, KernelArgSpec, KernelBody,
+        KernelProgram, LoadPolicy, MemLayout, MmaInst, OccupancyContract, PdlPolicy, PdlTrigger,
+        QuantEncoding, ReduceScope, TargetArch, TileSchedule, TuneConstraint, TuneExpr, TuneParam,
+        TuneSpace, TuneValue,
+    },
+    lang::{format_lam, format_lam_file},
+};
+
+fn base_schedule(block_threads: u32) -> TileSchedule {
+    TileSchedule {
+        block_threads,
+        rows_per_warp: 1,
+        tile_m: 1,
+        tile_n: 1,
+        tile_k: 32,
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load_policy: LoadPolicy::CachedCa,
+        stages: 1,
+        preload_stages: 0,
+        pdl: PdlPolicy::disabled(),
+        reduce_scope: ReduceScope::Warp,
+        mma: MmaInst::None,
+        occupancy: OccupancyContract::default(),
+    }
+}
+
+/// Fluent Rust builder for a single [`KernelProgram`].
+#[derive(Clone, Debug)]
+pub struct KernelBuilder {
+    program: KernelProgram,
+}
+
+impl KernelBuilder {
+    /// Starts a builder from an existing [`KernelProgram`].
+    #[must_use]
+    pub const fn from_program(program: KernelProgram) -> Self {
+        Self { program }
+    }
+
+    /// Starts a quantized decode GEMV kernel (`y = W @ x`, `[m, k]`).
+    #[must_use]
+    pub fn quant_gemv(
+        name: impl Into<String>,
+        m: usize,
+        k: usize,
+        weight_enc: QuantEncoding,
+    ) -> Self {
+        let mut schedule = base_schedule(128);
+        schedule.rows_per_warp = 4;
+        schedule.stages = 2;
+        schedule.preload_stages = 1;
+        schedule.load_policy = LoadPolicy::EvictFirstL2;
+        Self {
+            program: KernelProgram {
+                name: name.into(),
+                description: String::new(),
+                body: KernelBody::QuantGemv {
+                    m,
+                    k,
+                    weight_enc,
+                    act_enc: QuantEncoding::Bf16,
+                    out_enc: QuantEncoding::Bf16,
+                    grouped_experts: None,
+                },
+                schedule,
+                epilogue: Vec::new(),
+                tune_space: None,
+            },
+        }
+    }
+
+    /// Starts a tiled prefill / verify / training GEMM kernel (`C = A @ B^T`, `[m, n, k]`).
+    #[must_use]
+    pub fn tiled_gemm(
+        name: impl Into<String>,
+        m: usize,
+        n: usize,
+        k: usize,
+        weight_enc: QuantEncoding,
+    ) -> Self {
+        let mut schedule = base_schedule(256);
+        schedule.tile_m = 64;
+        schedule.tile_n = 128;
+        schedule.tile_k = 32;
+        schedule.stages = 2;
+        schedule.preload_stages = 1;
+        schedule.load_policy = LoadPolicy::CpAsync;
+        schedule.mma = match weight_enc {
+            QuantEncoding::Int8 => MmaInst::CudaM16n8k32Int8,
+            QuantEncoding::Fp8E4m3 => MmaInst::CudaM16n8k32Fp8F16Accum,
+            QuantEncoding::F16 => MmaInst::CudaM16n8k16F16Accum,
+            _ => MmaInst::CudaM16n8k16Bf16,
+        };
+        Self {
+            program: KernelProgram {
+                name: name.into(),
+                description: String::new(),
+                body: KernelBody::TiledGemm {
+                    m,
+                    n,
+                    k,
+                    weight_enc,
+                    act_enc: match weight_enc {
+                        QuantEncoding::Int8 => QuantEncoding::Int8,
+                        QuantEncoding::Fp8E4m3 => QuantEncoding::Fp8E4m3,
+                        QuantEncoding::F16 => QuantEncoding::F16,
+                        _ => QuantEncoding::Bf16,
+                    },
+                    out_enc: QuantEncoding::Bf16,
+                    trans_a: false,
+                    trans_b: true,
+                    accumulate: false,
+                },
+                schedule,
+                epilogue: Vec::new(),
+                tune_space: None,
+            },
+        }
+    }
+
+    /// Starts a fused dual-projection SwiGLU decode kernel (`silu(x @ W_g^T) * (x @ W_u^T)`).
+    #[must_use]
+    pub fn swiglu_fused(
+        name: impl Into<String>,
+        hidden: usize,
+        intermediate: usize,
+        weight_enc: QuantEncoding,
+    ) -> Self {
+        let mut schedule = base_schedule(128);
+        schedule.rows_per_warp = 2;
+        schedule.stages = 2;
+        schedule.preload_stages = 1;
+        schedule.load_policy = LoadPolicy::EvictFirstL2;
+        Self {
+            program: KernelProgram {
+                name: name.into(),
+                description: String::new(),
+                body: KernelBody::SwiGluFused {
+                    hidden,
+                    intermediate,
+                    weight_enc,
+                    act_enc: QuantEncoding::Bf16,
+                    out_enc: QuantEncoding::Bf16,
+                    grouped_experts: None,
+                },
+                schedule,
+                epilogue: Vec::new(),
+                tune_space: None,
+            },
+        }
+    }
+
+    /// Starts an RMSNorm kernel (`hidden`, `eps`).
+    #[must_use]
+    pub fn rms_norm(name: impl Into<String>, hidden: usize, eps: f32) -> Self {
+        let mut schedule = base_schedule(256);
+        schedule.reduce_scope = ReduceScope::Block;
+        Self {
+            program: KernelProgram {
+                name: name.into(),
+                description: String::new(),
+                body: KernelBody::RmsNorm {
+                    hidden,
+                    eps,
+                    one_plus_weight: false,
+                    residual_add: false,
+                },
+                schedule,
+                epilogue: Vec::new(),
+                tune_space: None,
+            },
+        }
+    }
+
+    /// Starts a GQA/MQA split-KV decode attention kernel.
+    #[must_use]
+    pub fn attention_decode(
+        name: impl Into<String>,
+        head_dim: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        kv_enc: QuantEncoding,
+    ) -> Self {
+        let mut schedule = base_schedule(128);
+        schedule.reduce_scope = ReduceScope::Block;
+        Self {
+            program: KernelProgram {
+                name: name.into(),
+                description: String::new(),
+                body: KernelBody::AttentionDecode {
+                    head_dim,
+                    num_q_heads,
+                    num_kv_heads,
+                    kv_enc,
+                    split_kv: 16,
+                    sliding_window: None,
+                    sink_tokens: 0,
+                    gqa_group_shared: false,
+                    output_gate: false,
+                    logit_softcap: None,
+                    paged_block_size: None,
+                },
+                schedule,
+                epilogue: Vec::new(),
+                tune_space: None,
+            },
+        }
+    }
+
+    /// Starts a custom inline-intrinsic kernel (multi-backend CUDA / Metal / Vulkan / CPU).
+    #[must_use]
+    pub fn custom(name: impl Into<String>, entry_symbol: impl Into<String>) -> Self {
+        Self {
+            program: KernelProgram {
+                name: name.into(),
+                description: String::new(),
+                body: KernelBody::Custom(CustomKernelOp {
+                    op_name: entry_symbol.into(),
+                    dim_params: Vec::new(),
+                    args: Vec::new(),
+                    scalar_params: Vec::new(),
+                    param_order: Vec::new(),
+                    grid_expr: [1, 1, 1],
+                    grid_sym: None,
+                    smem_bytes: 0,
+                    targets: BTreeMap::new(),
+                    doc: String::new(),
+                }),
+                schedule: base_schedule(256),
+                epilogue: Vec::new(),
+                tune_space: None,
+            },
+        }
+    }
+
+    /// Attaches a human-readable `#[doc(...)]` description.
+    #[must_use]
+    pub fn doc(mut self, description: impl Into<String>) -> Self {
+        self.program.description = description.into();
+        self
+    }
+
+    /// Sets the input activation encoding (for `QuantGemv`, `TiledGemm`, `SwiGluFused`).
+    #[must_use]
+    pub fn act(mut self, enc: QuantEncoding) -> Self {
+        match &mut self.program.body {
+            KernelBody::QuantGemv { act_enc, .. }
+            | KernelBody::TiledGemm { act_enc, .. }
+            | KernelBody::SwiGluFused { act_enc, .. } => *act_enc = enc,
+            _ => {}
+        }
+        self
+    }
+
+    /// Sets the output tensor encoding (for `QuantGemv`, `TiledGemm`, `SwiGluFused`).
+    #[must_use]
+    pub fn out(mut self, enc: QuantEncoding) -> Self {
+        match &mut self.program.body {
+            KernelBody::QuantGemv { out_enc, .. }
+            | KernelBody::TiledGemm { out_enc, .. }
+            | KernelBody::SwiGluFused { out_enc, .. } => *out_enc = enc,
+            _ => {}
+        }
+        self
+    }
+
+    /// Enables grouped MoE top-k expert execution (for `QuantGemv` and `SwiGluFused`).
+    #[must_use]
+    pub fn grouped_experts(mut self, top_k: usize) -> Self {
+        match &mut self.program.body {
+            KernelBody::QuantGemv {
+                grouped_experts, ..
+            }
+            | KernelBody::SwiGluFused {
+                grouped_experts, ..
+            } => *grouped_experts = Some(top_k),
+            _ => {}
+        }
+        self
+    }
+
+    /// Sets `(1 + weight)` offset and fused residual add options on `RmsNorm`.
+    #[must_use]
+    pub fn rms_options(mut self, one_plus_weight: bool, residual_add: bool) -> Self {
+        if let KernelBody::RmsNorm {
+            one_plus_weight: opw,
+            residual_add: ra,
+            ..
+        } = &mut self.program.body
+        {
+            *opw = one_plus_weight;
+            *ra = residual_add;
+        }
+        self
+    }
+
+    /// Configures `AttentionDecode` split-KV, sliding window, GQA sharing, gate, and softcap.
+    #[must_use]
+    pub fn attention_options(
+        mut self,
+        split_kv: usize,
+        sliding_window: Option<usize>,
+        gqa_group_shared: bool,
+        output_gate: bool,
+        logit_softcap: Option<f32>,
+    ) -> Self {
+        if let KernelBody::AttentionDecode {
+            split_kv: sk,
+            sliding_window: sw,
+            gqa_group_shared: gqa,
+            output_gate: og,
+            logit_softcap: sc,
+            ..
+        } = &mut self.program.body
+        {
+            *sk = split_kv;
+            *sw = sliding_window;
+            *gqa = gqa_group_shared;
+            *og = output_gate;
+            *sc = logit_softcap;
+        }
+        self
+    }
+
+    /// Appends a typed pointer argument to a `Custom` kernel.
+    #[must_use]
+    pub fn arg(
+        mut self,
+        name: impl Into<String>,
+        role: ArgRole,
+        encoding: QuantEncoding,
+        read_only: bool,
+    ) -> Self {
+        if let KernelBody::Custom(custom) = &mut self.program.body {
+            custom.args.push(KernelArgSpec {
+                name: name.into(),
+                role,
+                encoding,
+                layout: MemLayout::RowMajor,
+                read_only,
+                shape: None,
+            });
+            custom.param_order.push(true);
+        }
+        self
+    }
+
+    /// Appends a scalar parameter `(type_name, param_name)` to a `Custom` kernel (e.g. `("int", "rows")`).
+    #[must_use]
+    pub fn scalar_param(mut self, ty: impl Into<String>, name: impl Into<String>) -> Self {
+        if let KernelBody::Custom(custom) = &mut self.program.body {
+            custom.scalar_params.push((ty.into(), name.into()));
+            custom.param_order.push(false);
+        }
+        self
+    }
+
+    /// Sets the static launch grid and shared memory bytes on a `Custom` kernel.
+    #[must_use]
+    pub fn custom_launch(mut self, grid: [u32; 3], smem_bytes: usize) -> Self {
+        if let KernelBody::Custom(custom) = &mut self.program.body {
+            custom.grid_expr = grid;
+            custom.smem_bytes = smem_bytes;
+        }
+        self
+    }
+
+    /// Attaches a CUDA PTX inline implementation to a `Custom` kernel.
+    #[must_use]
+    pub fn cuda_inline(
+        mut self,
+        min_sm: u32,
+        helper_code: impl Into<String>,
+        body_code: impl Into<String>,
+        uses_pdl: bool,
+    ) -> Self {
+        if let KernelBody::Custom(custom) = &mut self.program.body {
+            custom.targets.insert(
+                "cuda".to_owned(),
+                InlineTarget::CudaPtx {
+                    min_sm,
+                    includes: Vec::new(),
+                    helper_code: helper_code.into(),
+                    body_code: body_code.into(),
+                    uses_pdl,
+                },
+            );
+        }
+        self
+    }
+
+    /// Attaches an arbitrary [`InlineTarget`] keyed by backend family or exact arch name.
+    #[must_use]
+    pub fn inline_target(mut self, key: impl Into<String>, target: InlineTarget) -> Self {
+        if let KernelBody::Custom(custom) = &mut self.program.body {
+            custom.targets.insert(key.into(), target);
+        }
+        self
+    }
+
+    /// Sets threads per block / threadgroup.
+    #[must_use]
+    pub const fn threads(mut self, block_threads: u32) -> Self {
+        self.program.schedule.block_threads = block_threads;
+        self
+    }
+
+    /// Sets output rows processed per warp (for GEMV / SwiGLU).
+    #[must_use]
+    pub const fn rows_per_warp(mut self, rows: u32) -> Self {
+        self.program.schedule.rows_per_warp = rows;
+        self
+    }
+
+    /// Sets `(tile_m, tile_n, tile_k)` for tiled GEMM / attention schedules.
+    #[must_use]
+    pub const fn tiles(mut self, tile_m: u32, tile_n: u32, tile_k: u32) -> Self {
+        self.program.schedule.tile_m = tile_m;
+        self.program.schedule.tile_n = tile_n;
+        self.program.schedule.tile_k = tile_k;
+        self
+    }
+
+    /// Sets Split-K parallelism factor.
+    #[must_use]
+    pub const fn split_k(mut self, split_k: u32) -> Self {
+        self.program.schedule.split_k = split_k;
+        self
+    }
+
+    /// Sets vector load width in bytes (`4`, `8`, or `16`).
+    #[must_use]
+    pub const fn vec_bytes(mut self, vec_bytes: u32) -> Self {
+        self.program.schedule.vec_bytes = vec_bytes;
+        self
+    }
+
+    /// Sets inner loop unroll factor.
+    #[must_use]
+    pub const fn unroll(mut self, unroll: u32) -> Self {
+        self.program.schedule.unroll = unroll;
+        self
+    }
+
+    /// Sets software pipeline `stages` and `preload_stages`.
+    #[must_use]
+    pub const fn pipeline(mut self, stages: u32, preload_stages: u32) -> Self {
+        self.program.schedule.stages = stages;
+        self.program.schedule.preload_stages = preload_stages;
+        self
+    }
+
+    /// Sets global load cache / async copy policy.
+    #[must_use]
+    pub const fn load_policy(mut self, policy: LoadPolicy) -> Self {
+        self.program.schedule.load_policy = policy;
+        self
+    }
+
+    /// Sets Tensor Core / simdgroup MMA instruction.
+    #[must_use]
+    pub const fn mma(mut self, mma: MmaInst) -> Self {
+        self.program.schedule.mma = mma;
+        self
+    }
+
+    /// Enables Programmatic Dependent Launch (PDL) with the specified trigger placement.
+    #[must_use]
+    pub const fn pdl(mut self, trigger: PdlTrigger) -> Self {
+        self.program.schedule.pdl = PdlPolicy {
+            enabled: true,
+            wait_after_preload: true,
+            trigger,
+        };
+        self
+    }
+
+    /// Disables Programmatic Dependent Launch (PDL).
+    #[must_use]
+    pub const fn no_pdl(mut self) -> Self {
+        self.program.schedule.pdl = PdlPolicy::disabled();
+        self
+    }
+
+    /// Sets occupancy and spill-free compilation contract (`max_registers = 0` means unconstrained).
+    #[must_use]
+    pub const fn occupancy(
+        mut self,
+        min_blocks_per_sm: u32,
+        max_registers: u32,
+        max_spills: u32,
+    ) -> Self {
+        self.program.schedule.occupancy = OccupancyContract {
+            min_blocks_per_sm,
+            max_registers: if max_registers == 0 {
+                None
+            } else {
+                Some(max_registers)
+            },
+            max_spills,
+            max_dynamic_smem: self.program.schedule.occupancy.max_dynamic_smem,
+        };
+        self
+    }
+
+    /// Appends a composable [`EpilogueOp`] to the kernel epilogue chain.
+    #[must_use]
+    pub fn epilogue(mut self, op: EpilogueOp) -> Self {
+        self.program.epilogue.push(op);
+        self
+    }
+
+    /// Adds a discrete integer parameter to the kernel's `tune { ... }` space.
+    #[must_use]
+    pub fn tune_int(
+        mut self,
+        name: impl Into<String>,
+        values: impl IntoIterator<Item = i64>,
+    ) -> Self {
+        let space = self
+            .program
+            .tune_space
+            .get_or_insert_with(TuneSpace::default);
+        space.params.push(TuneParam {
+            name: name.into(),
+            values: values.into_iter().map(TuneValue::Int).collect(),
+            default: None,
+        });
+        self
+    }
+
+    /// Adds a discrete boolean parameter to the kernel's `tune { ... }` space.
+    #[must_use]
+    pub fn tune_bool(
+        mut self,
+        name: impl Into<String>,
+        values: impl IntoIterator<Item = bool>,
+    ) -> Self {
+        let space = self
+            .program
+            .tune_space
+            .get_or_insert_with(TuneSpace::default);
+        space.params.push(TuneParam {
+            name: name.into(),
+            values: values.into_iter().map(TuneValue::Bool).collect(),
+            default: None,
+        });
+        self
+    }
+
+    /// Adds a discrete symbolic identifier parameter (e.g. `load_policy`) to `tune { ... }`.
+    #[must_use]
+    pub fn tune_ident<S: Into<String>>(
+        mut self,
+        name: impl Into<String>,
+        values: impl IntoIterator<Item = S>,
+    ) -> Self {
+        let space = self
+            .program
+            .tune_space
+            .get_or_insert_with(TuneSpace::default);
+        space.params.push(TuneParam {
+            name: name.into(),
+            values: values
+                .into_iter()
+                .map(|s| TuneValue::Ident(s.into()))
+                .collect(),
+            default: None,
+        });
+        self
+    }
+
+    /// Appends a typed [`TuneExpr`] constraint (`where <expr>;`) to `tune { ... }`.
+    #[must_use]
+    pub fn tune_where_expr(mut self, expr: TuneExpr) -> Self {
+        let space = self
+            .program
+            .tune_space
+            .get_or_insert_with(TuneSpace::default);
+        space.constraints.push(TuneConstraint { expr });
+        self
+    }
+
+    /// Adapts the built schedule for `arch` (clamping SMEM, PDL, TMA, and MMA automatically).
+    #[must_use]
+    pub fn adapt_for(mut self, arch: TargetArch) -> Self {
+        self.program = self.program.adapted_for(arch);
+        self
+    }
+
+    /// Consumes the builder and returns the constructed [`KernelProgram`].
+    #[must_use]
+    pub fn build(self) -> KernelProgram {
+        self.program
+    }
+
+    /// Consumes the builder and formats the kernel as canonical `.lam` source.
+    #[must_use]
+    pub fn to_lam(self) -> String {
+        format_lam(&self.program)
+    }
+}
+
+/// Programmatic multi-kernel `.lam` module generator supporting parameterized kernel families.
+#[derive(Clone, Debug, Default)]
+pub struct LamModuleBuilder {
+    programs: Vec<KernelProgram>,
+}
+
+impl LamModuleBuilder {
+    /// Creates an empty `.lam` module builder.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            programs: Vec::new(),
+        }
+    }
+
+    /// Adds a [`KernelProgram`] to this module.
+    #[must_use]
+    pub fn kernel(mut self, program: KernelProgram) -> Self {
+        self.programs.push(program);
+        self
+    }
+
+    /// Adds a [`KernelBuilder`] to this module.
+    #[must_use]
+    pub fn with(mut self, builder: KernelBuilder) -> Self {
+        self.programs.push(builder.build());
+        self
+    }
+
+    /// Generates a parameterized family of kernels from any iterator of shapes, dtypes, or configs.
+    #[must_use]
+    pub fn family<T, I, F>(mut self, items: I, mut make: F) -> Self
+    where
+        I: IntoIterator<Item = T>,
+        F: FnMut(T) -> KernelBuilder,
+    {
+        for item in items {
+            self.programs.push(make(item).build());
+        }
+        self
+    }
+
+    /// Returns all accumulated [`KernelProgram`]s.
+    #[must_use]
+    pub fn build_programs(self) -> Vec<KernelProgram> {
+        self.programs
+    }
+
+    /// Renders all kernels in this module as canonically formatted `.lam` source.
+    #[must_use]
+    pub fn to_lam(&self) -> String {
+        format_lam_file(&self.programs)
+    }
+
+    /// Writes the canonically formatted `.lam` module to `path`.
+    pub fn write_to(&self, path: impl AsRef<Path>) -> anyhow::Result<()> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("creating parent directory for {}", path.display()))?;
+        }
+        fs::write(path, self.to_lam())
+            .with_context(|| format!("writing generated .lam module to {}", path.display()))
+    }
+}
+
+/// Declarative macro for constructing a [`KernelProgram`] in Rust with parameterized expressions.
+///
+/// # Examples
+/// ```
+/// use laminar_core::{dsl::QuantEncoding, lam_kernel};
+///
+/// let k = lam_kernel!(
+///     quant_gemv "qwen4_o_proj", (m = 2048, k = 4096, weight = QuantEncoding::Nvfp4),
+///     threads = 128,
+///     rows_per_warp = 4,
+///     tune {
+///         rows_per_warp in [2, 4, 8],
+///         min_blocks in [2, 4, 6],
+///     }
+/// );
+/// assert_eq!(k.name, "qwen4_o_proj");
+/// ```
+#[macro_export]
+macro_rules! lam_kernel {
+    (
+        quant_gemv $name:expr, (m = $m:expr, k = $k:expr, weight = $w:expr $(, grouped = $ge:expr)?)
+        $(, $( $rest:tt )* )?
+    ) => {{
+        let mut _b = $crate::dsl::KernelBuilder::quant_gemv($name, $m, $k, $w);
+        $( _b = _b.grouped_experts($ge); )?
+        $crate::__lam_kernel_apply!(_b; $( $( $rest )* )?);
+        _b.build()
+    }};
+    (
+        tiled_gemm $name:expr, (m = $m:expr, n = $n:expr, k = $k:expr, weight = $w:expr)
+        $(, $( $rest:tt )* )?
+    ) => {{
+        let mut _b = $crate::dsl::KernelBuilder::tiled_gemm($name, $m, $n, $k, $w);
+        $crate::__lam_kernel_apply!(_b; $( $( $rest )* )?);
+        _b.build()
+    }};
+    (
+        swiglu $name:expr, (hidden = $h:expr, intermediate = $i:expr, weight = $w:expr $(, grouped = $ge:expr)?)
+        $(, $( $rest:tt )* )?
+    ) => {{
+        let mut _b = $crate::dsl::KernelBuilder::swiglu_fused($name, $h, $i, $w);
+        $( _b = _b.grouped_experts($ge); )?
+        $crate::__lam_kernel_apply!(_b; $( $( $rest )* )?);
+        _b.build()
+    }};
+    (
+        rms_norm $name:expr, (hidden = $h:expr, eps = $eps:expr)
+        $(, $( $rest:tt )* )?
+    ) => {{
+        let mut _b = $crate::dsl::KernelBuilder::rms_norm($name, $h, $eps);
+        $crate::__lam_kernel_apply!(_b; $( $( $rest )* )?);
+        _b.build()
+    }};
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __lam_kernel_apply {
+    ($b:ident;) => {};
+    ($b:ident; doc = $doc:expr $(, $( $rest:tt )*)?) => {
+        $b = $b.doc($doc);
+        $crate::__lam_kernel_apply!($b; $( $( $rest )* )?);
+    };
+    ($b:ident; act = $enc:expr $(, $( $rest:tt )*)?) => {
+        $b = $b.act($enc);
+        $crate::__lam_kernel_apply!($b; $( $( $rest )* )?);
+    };
+    ($b:ident; out = $enc:expr $(, $( $rest:tt )*)?) => {
+        $b = $b.out($enc);
+        $crate::__lam_kernel_apply!($b; $( $( $rest )* )?);
+    };
+    ($b:ident; threads = $t:expr $(, $( $rest:tt )*)?) => {
+        $b = $b.threads($t);
+        $crate::__lam_kernel_apply!($b; $( $( $rest )* )?);
+    };
+    ($b:ident; rows_per_warp = $r:expr $(, $( $rest:tt )*)?) => {
+        $b = $b.rows_per_warp($r);
+        $crate::__lam_kernel_apply!($b; $( $( $rest )* )?);
+    };
+    ($b:ident; tiles = ($tm:expr, $tn:expr, $tk:expr) $(, $( $rest:tt )*)?) => {
+        $b = $b.tiles($tm, $tn, $tk);
+        $crate::__lam_kernel_apply!($b; $( $( $rest )* )?);
+    };
+    ($b:ident; split_k = $sk:expr $(, $( $rest:tt )*)?) => {
+        $b = $b.split_k($sk);
+        $crate::__lam_kernel_apply!($b; $( $( $rest )* )?);
+    };
+    ($b:ident; vec_bytes = $vb:expr $(, $( $rest:tt )*)?) => {
+        $b = $b.vec_bytes($vb);
+        $crate::__lam_kernel_apply!($b; $( $( $rest )* )?);
+    };
+    ($b:ident; unroll = $u:expr $(, $( $rest:tt )*)?) => {
+        $b = $b.unroll($u);
+        $crate::__lam_kernel_apply!($b; $( $( $rest )* )?);
+    };
+    ($b:ident; pipeline = ($st:expr, $pre:expr) $(, $( $rest:tt )*)?) => {
+        $b = $b.pipeline($st, $pre);
+        $crate::__lam_kernel_apply!($b; $( $( $rest )* )?);
+    };
+    ($b:ident; load_policy = $lp:expr $(, $( $rest:tt )*)?) => {
+        $b = $b.load_policy($lp);
+        $crate::__lam_kernel_apply!($b; $( $( $rest )* )?);
+    };
+    ($b:ident; mma = $mma:expr $(, $( $rest:tt )*)?) => {
+        $b = $b.mma($mma);
+        $crate::__lam_kernel_apply!($b; $( $( $rest )* )?);
+    };
+    ($b:ident; pdl = $trig:expr $(, $( $rest:tt )*)?) => {
+        $b = $b.pdl($trig);
+        $crate::__lam_kernel_apply!($b; $( $( $rest )* )?);
+    };
+    ($b:ident; no_pdl $(, $( $rest:tt )*)?) => {
+        $b = $b.no_pdl();
+        $crate::__lam_kernel_apply!($b; $( $( $rest )* )?);
+    };
+    ($b:ident; occupancy = ($mb:expr, $mr:expr, $ms:expr) $(, $( $rest:tt )*)?) => {
+        $b = $b.occupancy($mb, $mr, $ms);
+        $crate::__lam_kernel_apply!($b; $( $( $rest )* )?);
+    };
+    ($b:ident; epilogue = $ep:expr $(, $( $rest:tt )*)?) => {
+        $b = $b.epilogue($ep);
+        $crate::__lam_kernel_apply!($b; $( $( $rest )* )?);
+    };
+    ($b:ident; tune { $( $p:ident in [ $( $v:expr ),+ $(,)? ] ),* $(,)? } $(, $( $rest:tt )*)?) => {
+        $(
+            $b = $b.tune_int(stringify!($p), [ $( $v ),+ ]);
+        )*
+        $crate::__lam_kernel_apply!($b; $( $( $rest )* )?);
+    };
+}
+
+/// Declarative macro building a canonical `.lam` [`LamModuleBuilder`] from one or more
+/// [`KernelProgram`] expressions.
+#[macro_export]
+macro_rules! lam_module {
+    ( $( $prog:expr ),+ $(,)? ) => {{
+        let mut _m = $crate::dsl::LamModuleBuilder::new();
+        $( _m = _m.kernel($prog); )+
+        _m
+    }};
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{TargetSpec, lang::parse_lam};
+
+    #[test]
+    fn builder_and_macros_round_trip_through_canonical_lam() {
+        let gemv = lam_kernel!(
+            quant_gemv "bench_q4_gemv", (m = 4096, k = 2048, weight = QuantEncoding::Nvfp4),
+            doc = "Programmatic NVFP4 decode GEMV",
+            threads = 128,
+            rows_per_warp = 4,
+            no_pdl,
+            occupancy = (2, 64, 0),
+            tune {
+                rows_per_warp in [2, 4, 8],
+                min_blocks in [2, 4, 6],
+            }
+        );
+
+        let prefill_gemm = lam_kernel!(
+            tiled_gemm "bench_int8_gemm", (m = 512, n = 4096, k = 2048, weight = QuantEncoding::Int8),
+            tiles = (64, 128, 32),
+            pipeline = (2, 1),
+            no_pdl,
+            occupancy = (2, 96, 0),
+            tune {
+                tile_m in [64, 128],
+                tile_n in [64, 128],
+                stages in [2, 3],
+            }
+        );
+
+        let module =
+            lam_module![gemv, prefill_gemm].family([(2048, 512), (2304, 1152)], |(h, i)| {
+                KernelBuilder::swiglu_fused(
+                    format!("moe_swiglu_h{h}_i{i}"),
+                    h,
+                    i,
+                    QuantEncoding::Nvfp4,
+                )
+                .grouped_experts(8)
+                .no_pdl()
+                .occupancy(2, 64, 0)
+            });
+
+        let lam_src = module.to_lam();
+        let parsed = parse_lam(&lam_src).expect("generated .lam must parse cleanly");
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed[0].name, "bench_q4_gemv");
+        assert_eq!(parsed[1].name, "bench_int8_gemm");
+        assert_eq!(parsed[2].name, "moe_swiglu_h2048_i512");
+        assert_eq!(parsed[3].name, "moe_swiglu_h2304_i1152");
+
+        // Every generated kernel must emit valid sm_89 CUDA source cleanly.
+        for prog in &parsed {
+            let adapted = prog.adapted_for(TargetArch::CudaSm89);
+            let emitted = adapted.emit(TargetArch::CudaSm89).expect("emit sm_89 CUDA");
+            assert!(emitted.source.contains(&emitted.entry_symbol));
+        }
+
+        // Verify Tensor Graph -> canonical `.lam` export works end to end.
+        let g = crate::tensor::Graph::new("tiny_decoder");
+        let x = g.input(
+            "x",
+            [crate::graph::Dim::BatchSeq, crate::graph::Dim::Const(512)],
+            crate::graph::DType::Bf16,
+        );
+        let norm = crate::nn::RmsNorm::new(&g, "norm", 512, 1e-6, true, crate::graph::DType::Bf16);
+        let mlp = crate::nn::SwiGluMlp::new(&g, "mlp", 512, 1024, crate::graph::DType::Nvfp4);
+        let y = x.clone() + mlp.forward(&norm.forward(&x));
+        g.output("out", &y);
+
+        let rtx4090 = TargetSpec::from_preset("rtx4090").expect("rtx4090");
+        let graph_lam = g.to_lam(&rtx4090).expect("export Graph to canonical .lam");
+        let graph_progs = parse_lam(&graph_lam).expect("parse Graph-generated .lam");
+        assert!(
+            !graph_progs.is_empty(),
+            "Graph::to_lam must emit at least one canonical kernel"
+        );
+    }
+}

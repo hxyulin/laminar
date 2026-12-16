@@ -169,6 +169,7 @@ dependencies = [
  "anyhow",
  "clap",
  "laminar-core",
+ "laminar-runtime",
  "serde",
  "serde_json",
  "tempfile",

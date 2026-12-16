@@ -867,6 +867,9 @@ pub struct SolvedOffloadPlan {
     pub est_pinned_ram_gib: f64,
     /// Estimated steady-state decode throughput in tokens/sec.
     pub est_tok_s: f64,
+    /// Estimated 4K-prompt prefill throughput in tokens/sec.
+    #[serde(default)]
+    pub est_prefill_tok_s: f64,
     /// Estimated utilization of the dominant memory/interconnect bandwidth (`%`).
     pub est_bw_util_pct: f64,
     /// Maximum KV-cache context length (rounded down to 1024-token blocks) that fits within budget.
@@ -979,6 +982,12 @@ fn weight_bytes_per_param(weights_format: &str) -> (f64, f64, f64) {
     match weights_format {
         "bf16" => (2.0, 2.0, 2.0),
         "fp8" => (1.03125, 1.03125, 1.03125),
+        // Hybrid 4-bit NVFP4 routed experts with full FP8 dense trunk (standard Siphon 24 GB config).
+        "nvfp4-fp8" => (0.5625, 1.03125, 1.03125),
+        // HINT4XL: 4.625-bpw LUT4 routed experts (0.578125 B/param) + FP8 dense trunk.
+        "hint4xl" => (0.578_125, 1.03125, 1.03125),
+        // HINT4XL routed experts + NVFP4-all dense trunk (fastest RTX 3090 MTP & 4.26 GiB free VRAM).
+        "hint4xl-nvfp4" => (0.578_125, 0.5625, 0.5625),
         "nvfp4-all" | "q4-g64" => (0.5625, 0.5625, 0.5625),
         // Standard "nvfp4" quantizes routed experts and main dense matmuls to 4.5-bit NVFP4
         // while retaining embeddings and sensitive norms/routers in higher precision.
@@ -989,7 +998,7 @@ fn weight_bytes_per_param(weights_format: &str) -> (f64, f64, f64) {
 fn lm_head_bytes_per_param(lm_head_format: &str) -> f64 {
     match lm_head_format {
         "bf16" => 2.0,
-        "fp8" => 1.03125,
+        "fp8" | "int8" => 1.03125,
         _ => 0.5625,
     }
 }
@@ -997,31 +1006,170 @@ fn lm_head_bytes_per_param(lm_head_format: &str) -> f64 {
 fn gpu_bw_efficiency(target: &TargetSpec, weights_format: &str) -> f64 {
     if target.arch == TargetArch::Metal {
         return match weights_format {
-            "q4-g64" | "nvfp4" | "nvfp4-all" => 0.72,
-            "fp8" => 0.74,
+            "q4-g64" | "nvfp4" | "nvfp4-all" | "hint4xl-nvfp4" => 0.72,
+            "fp8" | "nvfp4-fp8" | "hint4xl" => 0.74,
             _ => 0.78,
         };
     }
     if target.arch.is_cpu() {
         return target.cpu_simd.gemv_bw_efficiency();
     }
-    match weights_format {
-        "nvfp4" | "nvfp4-all" => {
-            if target.native_fp4_mma {
-                0.78
+    // Calibrated against live Siphon CUDA measurements on RTX 5090 (sm_120a), RTX 4090 (sm_89),
+    // and RTX 3090 (sm_86). Note that `rtx5090` (1697.5 GB/s) and `rtx4090` (953.8 GB/s) store
+    // empirical sustained STREAM bandwidth in `TargetSpec`, whereas `rtx3090` (936.2 GB/s) stores
+    // datasheet peak (~93.5% sustained GDDR6X), accounted for via the arch factor below.
+    let arch_sustained = match target.arch {
+        TargetArch::CudaSm120a | TargetArch::CudaSm90a => 0.94,
+        TargetArch::CudaSm89 | TargetArch::CudaSm80 => 0.92,
+        TargetArch::CudaSm86 => 0.88,
+        TargetArch::CudaSm75 => 0.84,
+        _ => 0.85,
+    };
+    let fmt_factor = match weights_format {
+        // On 1.79 TB/s Blackwell GDDR7, HINT4XL dp4a+WHT ALU trims ~9% off peak DRAM efficiency;
+        // on Ada/Ampere GDDR6X it is fully DRAM-bound.
+        "hint4xl" if target.arch == TargetArch::CudaSm120a => 0.90,
+        "nvfp4" | "nvfp4-all" | "hint4xl-nvfp4" if target.arch == TargetArch::CudaSm120a => 0.94,
+        "nvfp4" | "nvfp4-all" | "hint4xl-nvfp4" => 0.97,
+        _ => 1.00,
+    };
+    arch_sustained * fmt_factor
+}
+
+/// Estimates 4K-prompt prefill throughput in tokens/sec from active matmul + causal attention
+/// FLOPs and target Tensor Core peak throughput (accounting for Ampere/Ada/Blackwell MMA rates
+/// and any PCIe/DDR offload penalty).
+#[expect(
+    clippy::too_many_lines,
+    reason = "Models per-architecture prefill Tensor Core MFU and offload streaming latency in one function."
+)]
+fn estimate_prefill_tok_s(
+    target: &TargetSpec,
+    model: &ModelMemoryProfile,
+    weights_format: &str,
+    offload_layers: usize,
+    is_dense_offload: bool,
+) -> f64 {
+    use crate::{cost_model::peak_tflops_for, dsl::MmaInst};
+
+    let visit_ratio = (model.layer_visits as f64) / (model.num_layers.max(1) as f64);
+    let active_routed_per_tok = if model.num_experts > 0 && model.num_moe_layers > 0 {
+        let frac =
+            (model.num_experts_per_tok.min(model.num_experts) as f64) / (model.num_experts as f64);
+        (model.routed_expert_params_per_layer as f64)
+            * frac
+            * (model.num_moe_layers as f64)
+            * visit_ratio
+    } else {
+        0.0
+    };
+    let matmul_flops_per_tok =
+        2.0 * (active_routed_per_tok + model.active_dense_params_per_tok as f64);
+    let prefill_seq = 4096.0_f64;
+    let attn_window = model
+        .effective_attn_window
+        .map_or(prefill_seq, |w| prefill_seq.min(w as f64));
+    let attn_flops_per_tok = 2.0
+        * (model.num_full_attn_layers as f64)
+        * (model.kv_heads.max(1) as f64)
+        * 4.0
+        * (model.head_dim as f64)
+        * (attn_window * 0.5);
+    let total_flops_per_tok = (matmul_flops_per_tok + attn_flops_per_tok).max(1e6);
+
+    let is_hint4 = matches!(weights_format, "hint4xl" | "hint4xl-nvfp4");
+    let is_nvfp4 = matches!(weights_format, "nvfp4" | "nvfp4-all" | "nvfp4-fp8");
+
+    let (peak_tflops, mfu) = match target.arch {
+        TargetArch::CudaSm120a => {
+            if is_nvfp4 && target.native_fp4_mma {
+                (peak_tflops_for(target, MmaInst::CudaMxf4Nvf4Sm120), 0.155)
+            } else if is_hint4 {
+                (peak_tflops_for(target, MmaInst::CudaM16n8k32Int8), 0.258)
+            } else if weights_format == "fp8" {
+                (
+                    peak_tflops_for(target, MmaInst::CudaM16n8k32Fp8F16Accum),
+                    0.295,
+                )
             } else {
-                0.68
+                (peak_tflops_for(target, MmaInst::CudaM16n8k16Bf16), 0.36)
             }
         }
-        "fp8" => {
-            if target.native_fp8_mma {
-                0.77
+        TargetArch::CudaSm90a => {
+            if is_hint4 {
+                (peak_tflops_for(target, MmaInst::CudaM16n8k32Int8), 0.24)
             } else {
-                0.70
+                (peak_tflops_for(target, MmaInst::CudaWgmmaSm90), 0.26)
             }
         }
-        _ => 0.80,
-    }
+        TargetArch::CudaSm89 => {
+            if is_hint4 {
+                (peak_tflops_for(target, MmaInst::CudaM16n8k32Int8), 0.186)
+            } else if is_nvfp4 || weights_format == "fp8" {
+                (
+                    peak_tflops_for(target, MmaInst::CudaM16n8k32Fp8F16Accum),
+                    0.185,
+                )
+            } else {
+                (peak_tflops_for(target, MmaInst::CudaM16n8k16Bf16), 0.34)
+            }
+        }
+        TargetArch::CudaSm86 => {
+            // Ampere GA102: INT8 TC is 284 TOP/s (2x FP16-F16, 4x BF16-F32).
+            // `hint4xl-nvfp4` keeps routed MoE on INT8 TC but runs NVFP4 dense trunk via FP16/BF16 MMA.
+            if weights_format == "hint4xl" {
+                (peak_tflops_for(target, MmaInst::CudaM16n8k32Int8), 0.175)
+            } else if weights_format == "hint4xl-nvfp4" {
+                (peak_tflops_for(target, MmaInst::CudaM16n8k32Int8), 0.142)
+            } else if is_nvfp4 || weights_format == "fp8" {
+                (
+                    peak_tflops_for(target, MmaInst::CudaM16n8k16F16Accum),
+                    0.265,
+                )
+            } else {
+                (peak_tflops_for(target, MmaInst::CudaM16n8k16Bf16), 0.35)
+            }
+        }
+        TargetArch::CudaSm80 => {
+            if is_hint4 {
+                (peak_tflops_for(target, MmaInst::CudaM16n8k32Int8), 0.20)
+            } else {
+                (peak_tflops_for(target, MmaInst::CudaM16n8k16F16Accum), 0.28)
+            }
+        }
+        TargetArch::CudaSm75 => {
+            if is_hint4 {
+                (peak_tflops_for(target, MmaInst::CudaM8n8k16Int8), 0.18)
+            } else {
+                (peak_tflops_for(target, MmaInst::CudaM16n8k8F16Accum), 0.24)
+            }
+        }
+        TargetArch::Metal => (peak_tflops_for(target, MmaInst::MetalSimdgroup8x8), 0.28),
+        TargetArch::VulkanCoopMat => (peak_tflops_for(target, MmaInst::VulkanCoopMat16x16), 0.22),
+        TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => {
+            (peak_tflops_for(target, MmaInst::None), 0.30)
+        }
+    };
+
+    let eff_flops_per_sec = (peak_tflops * 1e12 * mfu).max(1e9);
+    let compute_time_s = (prefill_seq * total_flops_per_tok) / eff_flops_per_sec;
+
+    // Account for PCIe/DDR weight streaming overhead during prefill when layers are offloaded.
+    let offload_time_s = if offload_layers > 0 && !target.unified_memory {
+        let (routed_bpp, dense_bpp, _) = weight_bytes_per_param(weights_format);
+        let bytes_per_layer = if is_dense_offload {
+            (model.dense_params as f64 / model.num_layers.max(1) as f64) * dense_bpp
+        } else {
+            (model.routed_expert_params_per_layer as f64) * routed_bpp
+        };
+        let offloaded_gb = (offload_layers as f64 * visit_ratio * bytes_per_layer) / DECIMAL_GB;
+        let stream_bw = (target.pcie_bw_gbs * 0.80).max(1.0);
+        offloaded_gb / stream_bw
+    } else {
+        0.0
+    };
+
+    prefill_seq / (compute_time_s + offload_time_s).max(1e-6)
 }
 
 /// Evaluates one concrete offload & quantization configuration analytically.
@@ -1238,17 +1386,34 @@ pub fn evaluate_candidate(
     let eff_gpu_bw = (target.hbm_bw_gbs * gpu_bw_efficiency(target, cfg.weights_format)).max(1.0);
     let t_gpu_bw_ms = (gpu_active_gb / eff_gpu_bw) * 1000.0;
 
-    // Per-layer kernel launch / sync / attention overhead (PDL hides launch latency on sm_120a).
+    // Per-layer kernel launch / sync / attention overhead (calibrated against RTX 5090 sm_120a
+    // with PDL, RTX 4090 sm_89, and RTX 3090 sm_86 without PDL).
     let per_layer_fixed_ms = if target.pdl_overlap {
-        0.011
-    } else if target.arch.is_cuda() {
-        0.018
-    } else if target.arch == TargetArch::Metal {
-        0.016
-    } else if target.arch == TargetArch::VulkanCoopMat {
-        0.022
+        0.0155
     } else {
-        0.028
+        match target.arch {
+            TargetArch::CudaSm89 | TargetArch::CudaSm80 => 0.0235,
+            TargetArch::CudaSm86 => 0.0410,
+            TargetArch::CudaSm75 => 0.0480,
+            TargetArch::Metal => 0.0160,
+            TargetArch::VulkanCoopMat => 0.0240,
+            _ => 0.0280,
+        }
+    };
+    // L2 cache thrash penalty when resident recurrent state + per-step scratch exceeds half of L2
+    // (e.g. 33 MB GDN FP16 state on RTX 3090's 6 MB L2 vs fitting inside 72 MB on 4090 / 96 MB on 5090).
+    let l2_spill_ms = if target.l2_bytes > 0 && !target.arch.is_cpu() {
+        let resident_state_bytes =
+            (batch as f64) * (model.recurrent_state_elems_per_stream as f64) * gdn_bpe;
+        let l2_budget = 0.5 * (target.l2_bytes as f64);
+        if resident_state_bytes > l2_budget && resident_state_bytes > 0.0 {
+            let spill_frac = (resident_state_bytes - l2_budget) / resident_state_bytes;
+            spill_frac * 0.45
+        } else {
+            0.0
+        }
+    } else {
+        0.0
     };
     let ple_overhead_ms = if model.has_ple {
         if cfg.ple_mode == "mmap" { 0.09 } else { 0.05 }
@@ -1263,6 +1428,7 @@ pub fn evaluate_candidate(
     };
     let t_gpu_ms = t_gpu_bw_ms
         + (model.layer_visits as f64) * per_layer_fixed_ms
+        + l2_spill_ms
         + ple_overhead_ms
         + host_kv_overhead_ms;
 
@@ -1402,9 +1568,14 @@ pub fn evaluate_candidate(
         "gpu-uva"
     };
 
+    let cli_weights = match cfg.weights_format {
+        "nvfp4-fp8" | "hint4xl" => "fp8",
+        "hint4xl-nvfp4" => "nvfp4-all",
+        other => other,
+    };
     let mut bench_flags = vec![
         "--weights".to_owned(),
-        cfg.weights_format.to_owned(),
+        cli_weights.to_owned(),
         "--lm-head".to_owned(),
         cfg.lm_head_format.to_owned(),
         "--kv".to_owned(),
@@ -1461,7 +1632,7 @@ pub fn evaluate_candidate(
     let serve_ctx = max_context_at_budget.max(context_len);
     let mut serve_flags = vec![
         "--weights".to_owned(),
-        cfg.weights_format.to_owned(),
+        cli_weights.to_owned(),
         "--lm-head".to_owned(),
         cfg.lm_head_format.to_owned(),
         "--kv".to_owned(),
@@ -1508,6 +1679,14 @@ pub fn evaluate_candidate(
         }
     }
 
+    let est_prefill_tok_s = estimate_prefill_tok_s(
+        target,
+        model,
+        cfg.weights_format,
+        offload_layers,
+        is_dense_offload,
+    );
+
     let plan = SolvedOffloadPlan {
         weights_format: cfg.weights_format.to_owned(),
         lm_head_format: cfg.lm_head_format.to_owned(),
@@ -1524,6 +1703,7 @@ pub fn evaluate_candidate(
         est_vram_gib: round2(est_vram_gib),
         est_pinned_ram_gib: round2(est_pinned_ram_gib),
         est_tok_s: round1(est_tok_s),
+        est_prefill_tok_s: round1(est_prefill_tok_s),
         est_bw_util_pct: round1(est_bw_util_pct),
         max_context_at_budget,
         bottleneck,
@@ -1575,6 +1755,16 @@ pub fn solve_offload(req: &SolveRequest) -> anyhow::Result<SolveResult> {
 
     let weights_formats: &[&str] = if target.arch == TargetArch::Metal {
         &["q4-g64", "nvfp4", "fp8", "bf16"]
+    } else if model.num_moe_layers > 0 && target.arch.is_cuda() {
+        &[
+            "nvfp4",
+            "nvfp4-all",
+            "nvfp4-fp8",
+            "hint4xl",
+            "hint4xl-nvfp4",
+            "fp8",
+            "bf16",
+        ]
     } else {
         &["nvfp4", "nvfp4-all", "fp8", "bf16"]
     };
@@ -2076,35 +2266,35 @@ pub fn model_config_preset(name: &str) -> Option<ModelConfig> {
             }),
         )),
         "inkling2-mini" | "inkling2" => Some(ModelConfig::Inkling2(Box::new(TextConfig {
-            hidden_size: 2048,
+            hidden_size: 2304,
             num_hidden_layers: 24,
-            vocab_size: 131_072,
-            unpadded_vocab_size: 131_072,
-            num_attention_heads: 16,
-            num_key_value_heads: 4,
+            vocab_size: 201_024,
+            unpadded_vocab_size: 200_058,
+            num_attention_heads: 24,
+            num_key_value_heads: 8,
             head_dim: 128,
-            d_rel: 64,
-            rel_extent: 256,
-            log_scaling_n_floor: 256,
+            d_rel: 16,
+            rel_extent: 1024,
+            log_scaling_n_floor: 8192,
             log_scaling_alpha: 0.1,
-            qk_l2_clip_threshold: 22.627,
-            rel_l2_clip_threshold: 16.0,
+            qk_l2_clip_threshold: 22.627_417,
+            rel_l2_clip_threshold: 8.0,
             sconv_kernel_size: 4,
-            n_layers_per_attn_res_block: 4,
-            mlp_gate_softcap: 30.0,
-            mlp_up_softcap: 30.0,
-            route_scale: 1.0,
+            n_layers_per_attn_res_block: 6,
+            mlp_gate_softcap: 4.0,
+            mlp_up_softcap: 25.0,
+            route_scale: 8.0,
             rms_norm_eps: 1e-6,
             n_routed_experts: 128,
             num_experts_per_tok: 8,
-            intermediate_size: 512,
-            sliding_window_size: 2048,
-            local_layer_ids: (0..24).filter(|l| l % 4 != 3).collect(),
+            intermediate_size: 1152,
+            sliding_window_size: 1024,
+            local_layer_ids: (0..24).filter(|l| l % 6 != 5).collect(),
             final_logit_softcapping: 30.0,
             loop_config: crate::LoopConfig {
-                core_start: 4,
-                core_end: 20,
-                num_passes: 2,
+                core_start: 6,
+                core_end: 18,
+                num_passes: 3,
                 gate_rank: 64,
             },
             model_max_length: 1_048_576,
@@ -2173,7 +2363,7 @@ pub fn format_solve_table(res: &SolveResult, top_n: usize) -> String {
     let _ = writeln!(out);
     let _ = writeln!(
         out,
-        "{:>3} {:<9} {:<6} {:<10} {:<6} {:<14} {:>5} {:>7} {:>7} {:>7} {:>5} {:>8} {:<17} P",
+        "{:>3} {:<13} {:<6} {:<10} {:<6} {:<14} {:>5} {:>7} {:>7} {:>7} {:>8} {:>5} {:>8} {:<17} P",
         "#",
         "weights",
         "lm_hd",
@@ -2184,11 +2374,12 @@ pub fn format_solve_table(res: &SolveResult, top_n: usize) -> String {
         "vramG",
         "pinG",
         "tok/s",
+        "pref4k",
         "bw%",
         "max_ctx",
         "bottleneck",
     );
-    let _ = writeln!(out, "{}", "-".repeat(120));
+    let _ = writeln!(out, "{}", "-".repeat(133));
 
     let shown = res.candidates.iter().take(top_n.max(1));
     for (i, p) in shown.enumerate() {
@@ -2209,9 +2400,14 @@ pub fn format_solve_table(res: &SolveResult, top_n: usize) -> String {
         } else {
             p.max_context_at_budget.to_string()
         };
+        let pref_str = if p.est_prefill_tok_s >= 1000.0 {
+            format!("{:.1}k", p.est_prefill_tok_s / 1000.0)
+        } else {
+            format!("{:.0}", p.est_prefill_tok_s)
+        };
         let _ = writeln!(
             out,
-            "{:>3} {:<9} {:<6} {:<10} {:<6} {:<14} {:>4.0}% {:>7.2} {:>7.2} {:>7.1} {:>4.0}% {:>8} {:<17} {}",
+            "{:>3} {:<13} {:<6} {:<10} {:<6} {:<14} {:>4.0}% {:>7.2} {:>7.2} {:>7.1} {:>8} {:>4.0}% {:>8} {:<17} {}",
             i + 1,
             p.weights_format,
             p.lm_head_format,
@@ -2222,6 +2418,7 @@ pub fn format_solve_table(res: &SolveResult, top_n: usize) -> String {
             p.est_vram_gib,
             p.est_pinned_ram_gib,
             p.est_tok_s,
+            pref_str,
             p.est_bw_util_pct,
             ctx_k,
             p.bottleneck.label(),
@@ -2626,6 +2823,186 @@ mod tests {
                 res.feasible_count > 0,
                 "expected feasible gemma3-27b plan on {target_name}"
             );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Table-driven empirical calibration test covering 11 measured anchors across 5090, 4090, and 3090."
+    )]
+    fn empirical_calibration_across_5090_4090_3090_qwen4_and_inkling2() {
+        struct Anchor<'a> {
+            label: &'a str,
+            target: &'a str,
+            model: &'a ModelMemoryProfile,
+            wf: &'a str,
+            lm: &'a str,
+            actual_dec: f64,
+            actual_pref: Option<f64>,
+        }
+
+        let q4 = ModelMemoryProfile::from_config(&model_config_preset("qwen4-35b-a3b").unwrap());
+        let ink = ModelMemoryProfile::from_config(&model_config_preset("inkling2-mini").unwrap());
+        assert_eq!(ink.hidden_size, 2304);
+        assert_eq!(ink.layer_visits, 48);
+        assert_eq!(ink.expert_intermediate_size, 1152);
+        let ink_b = ink.total_params() as f64 / 1e9;
+        assert!(
+            (25.0..=27.0).contains(&ink_b),
+            "real Inkling 2 Mini checkpoint is ~25.9B params, got {ink_b:.2}B"
+        );
+
+        let anchors: &[Anchor<'_>] = &[
+            Anchor {
+                label: "5090 Q4 nvfp4",
+                target: "rtx5090",
+                model: &q4,
+                wf: "nvfp4",
+                lm: "nvfp4",
+                actual_dec: 505.4,
+                actual_pref: Some(46_335.0),
+            },
+            Anchor {
+                label: "5090 Q4 nvfp4-fp8",
+                target: "rtx5090",
+                model: &q4,
+                wf: "nvfp4-fp8",
+                lm: "fp8",
+                actual_dec: 428.1,
+                actual_pref: Some(44_832.0),
+            },
+            Anchor {
+                label: "5090 Q4 hint4xl",
+                target: "rtx5090",
+                model: &q4,
+                wf: "hint4xl",
+                lm: "fp8",
+                actual_dec: 395.9,
+                actual_pref: Some(39_583.0),
+            },
+            Anchor {
+                label: "4090 Q4 nvfp4-fp8",
+                target: "rtx4090",
+                model: &q4,
+                wf: "nvfp4-fp8",
+                lm: "fp8",
+                actual_dec: 227.6,
+                actual_pref: Some(22_297.0),
+            },
+            Anchor {
+                label: "4090 Q4 hint4xl",
+                target: "rtx4090",
+                model: &q4,
+                wf: "hint4xl",
+                lm: "fp8",
+                actual_dec: 228.7,
+                actual_pref: Some(22_373.0),
+            },
+            Anchor {
+                label: "3090 Q4 nvfp4-all",
+                target: "rtx3090",
+                model: &q4,
+                wf: "nvfp4-all",
+                lm: "nvfp4",
+                actual_dec: 223.6,
+                actual_pref: Some(6_857.0),
+            },
+            Anchor {
+                label: "3090 Q4 hint4xl-nv4",
+                target: "rtx3090",
+                model: &q4,
+                wf: "hint4xl-nvfp4",
+                lm: "nvfp4",
+                actual_dec: 220.7,
+                actual_pref: Some(7_632.0),
+            },
+            Anchor {
+                label: "3090 Q4 hint4xl",
+                target: "rtx3090",
+                model: &q4,
+                wf: "hint4xl",
+                lm: "fp8",
+                actual_dec: 182.9,
+                actual_pref: Some(9_370.0),
+            },
+            Anchor {
+                label: "3090 Q4 nvfp4-fp8",
+                target: "rtx3090",
+                model: &q4,
+                wf: "nvfp4-fp8",
+                lm: "fp8",
+                actual_dec: 179.9,
+                actual_pref: None,
+            },
+            Anchor {
+                label: "5090 Ink2 nvfp4-fp8",
+                target: "rtx5090",
+                model: &ink,
+                wf: "nvfp4-fp8",
+                lm: "nvfp4",
+                actual_dec: 384.0,
+                actual_pref: Some(34_316.0),
+            },
+            Anchor {
+                label: "4090 Ink2 nvfp4-fp8",
+                target: "rtx4090",
+                model: &ink,
+                wf: "nvfp4-fp8",
+                lm: "nvfp4",
+                actual_dec: 231.0,
+                actual_pref: Some(15_608.0),
+            },
+        ];
+
+        for a in anchors {
+            let target = TargetSpec::from_preset(a.target).unwrap();
+            let (plan, v_ok, r_ok) = evaluate_candidate(
+                &target,
+                a.model,
+                1,
+                4096,
+                target.usable_vram_gib - DEFAULT_SAFETY_MARGIN_GIB,
+                0.70 * target.host_ram_gib,
+                CandidateConfig {
+                    weights_format: a.wf,
+                    lm_head_format: a.lm,
+                    kv_mode: "fp8",
+                    gdn_state: "fp16",
+                    indexer: "bf16",
+                    ple_mode: "mmap",
+                    mtp: false,
+                    cpu_simd_layers: 0,
+                    gpu_uva_layers: 0,
+                    hot_expert_vram_fraction: 0.0,
+                },
+            );
+            assert!(
+                v_ok && r_ok,
+                "{} should fit resident (vram={} GiB)",
+                a.label,
+                plan.est_vram_gib
+            );
+            let dec_err = ((plan.est_tok_s - a.actual_dec) / a.actual_dec).abs();
+            assert!(
+                dec_err <= 0.08,
+                "{} decode error {:.1}% (pred={}, actual={})",
+                a.label,
+                dec_err * 100.0,
+                plan.est_tok_s,
+                a.actual_dec
+            );
+            if let Some(act_p) = a.actual_pref {
+                let pref_err = ((plan.est_prefill_tok_s - act_p) / act_p).abs();
+                assert!(
+                    pref_err <= 0.16,
+                    "{} 4K prefill error {:.1}% (pred={}, actual={})",
+                    a.label,
+                    pref_err * 100.0,
+                    plan.est_prefill_tok_s,
+                    act_p
+                );
+            }
         }
     }
 }

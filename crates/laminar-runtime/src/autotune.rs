@@ -1,0 +1,1064 @@
+//! Live empirical CUDA kernel autotuner and PTXAS resource auditor.
+//!
+//! Bridges Laminar's analytical [`laminar_core::cost_model::auto_schedule_with_context`] search
+//! with real GPU hardware timing via [`CudaRuntime`] (`nvcc --cubin -Xptxas=-v` + CUDA events):
+//! 1. Analytically enumerates & ranks candidate schedules from a `.lam` `tune { ... }` space
+//!    (or auto-generated schedule variations) and selects the top-K candidates + default baseline.
+//! 2. Compiles each candidate with `nvcc -Xptxas=-v`, parsing exact register, SMEM, stack-frame,
+//!    and spill counts and pruning any spilling candidates when `reject_spills` is enabled.
+//! 3. Allocates zero-initialized VRAM buffers matching the kernel's emitted `__global__` ABI and
+//!    times each candidate with CUDA events (`warmup` + `iters`), computing empirical `us`,
+//!    achieved `GB/s`, achieved `TFLOP/s`, and analytical prediction error.
+//! 4. Exports the winning schedule directly as a [`RecipeEntry`] / [`RecipeSet`] JSON override.
+
+use std::{collections::BTreeMap, ffi::c_void, fmt::Write as _};
+
+use anyhow::{Context as _, bail, ensure};
+use laminar_core::{
+    RecipeEntry, RecipeMatch, RecipeOpKind, RecipeSet, ScheduleOverride, TargetSpec,
+    cost_model::{
+        CostContext, apply_tune_point, auto_schedule_with_context,
+        estimate_kernel_cost_with_context,
+    },
+    dsl::{KernelBody, KernelProgram, MmaInst, TuneValue},
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    cache::KernelCache,
+    cuda::{CuDevicePtr, CudaRuntime, PtxasStats, compile_cubin_with_stats},
+};
+
+/// Configuration for [`autotune_cuda_kernel`] and [`audit_cuda_candidates`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AutotuneConfig {
+    /// Maximum number of top analytically ranked candidates to compile and benchmark.
+    pub top_k: usize,
+    /// Unmeasured warmup kernel launches per candidate.
+    pub warmup: usize,
+    /// Timed kernel launches averaged per candidate.
+    pub iters: usize,
+    /// Reject any candidate whose `ptxas` report shows stack frame or spill bytes > 0.
+    pub reject_spills: bool,
+    /// Runtime shape context (`batch`, `kv_len`, `prefill_seq_len`).
+    pub cost_context: CostContext,
+}
+
+impl Default for AutotuneConfig {
+    fn default() -> Self {
+        Self {
+            top_k: 8,
+            warmup: 10,
+            iters: 50,
+            reject_spills: true,
+            cost_context: CostContext::default(),
+        }
+    }
+}
+
+/// Measured (or compile-audited) result for a single candidate schedule.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AutotuneCandidateResult {
+    /// 1-based empirical rank (`0` if rejected / compile-failed).
+    pub rank: usize,
+    /// Whether this candidate is the kernel's adapted default schedule.
+    pub is_default: bool,
+    /// Schedule override parameter assignments applied to the base kernel.
+    pub params: BTreeMap<String, TuneValue>,
+    /// Launch grid `[x, y, z]`.
+    pub launch_grid: [u32; 3],
+    /// Launch block `[x, y, z]`.
+    pub launch_block: [u32; 3],
+    /// Dynamic shared memory bytes requested at launch.
+    pub dynamic_smem_bytes: usize,
+    /// Exact `ptxas` resource statistics from `nvcc -Xptxas=-v`.
+    pub ptxas: PtxasStats,
+    /// Analytical cost model prediction in microseconds.
+    pub predicted_us: f64,
+    /// Empirical GPU latency in microseconds (`None` in compile-only mode or if rejected).
+    pub measured_us: Option<f64>,
+    /// Signed analytical prediction error `(predicted - measured) / measured * 100`.
+    pub prediction_error_pct: Option<f64>,
+    /// Achieved effective memory bandwidth `(bytes_read + bytes_written) / (measured_us * 1e3)`.
+    pub achieved_bw_gbs: Option<f64>,
+    /// Achieved effective compute throughput `flops / (measured_us * 1e6)`.
+    pub achieved_tflops: Option<f64>,
+    /// Empirical speedup vs the adapted default schedule (`default_us / measured_us`).
+    pub speedup_vs_default: Option<f64>,
+    /// Non-empty if compilation failed, spills were rejected, or runtime launch errored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected_reason: Option<String>,
+}
+
+/// Complete report returned by [`autotune_cuda_kernel`] or [`audit_cuda_candidates`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AutotuneReport {
+    /// Logical kernel name.
+    pub kernel_name: String,
+    /// Emitted CUDA entry symbol.
+    pub entry_symbol: String,
+    /// Target preset ID (e.g. `"rtx4090"`).
+    pub target_id: String,
+    /// Target architecture string (e.g. `"cuda-sm89"`).
+    pub target_arch: String,
+    /// Operation category (`RecipeOpKind`).
+    pub op_kind: RecipeOpKind,
+    /// Primary weight encoding string.
+    pub weight_enc: String,
+    /// `true` when executed live on GPU; `false` for compile-only PTXAS audit.
+    pub empirical: bool,
+    /// Evaluated candidates sorted by ascending empirical `measured_us` (valid first).
+    pub candidates: Vec<AutotuneCandidateResult>,
+    /// Winning [`ScheduleOverride`] derived from the #1 valid candidate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_override: Option<ScheduleOverride>,
+}
+
+impl AutotuneReport {
+    /// Converts the winning candidate into a [`RecipeEntry`] suitable for `--recipe` overrides.
+    #[must_use]
+    pub fn to_recipe_entry(&self, priority: i32) -> Option<RecipeEntry> {
+        let best = self
+            .candidates
+            .iter()
+            .find(|c| c.rejected_reason.is_none())?;
+        let sched = self.best_override.clone()?;
+        let notes = match (best.measured_us, best.achieved_bw_gbs, best.achieved_tflops) {
+            (Some(us), Some(bw), Some(tf)) => format!(
+                "laminar autotune on {}: {:.2} us ({:.1} GB/s, {:.2} TF/s, {} regs, {}B smem, 0 spills, pred {:.2} us)",
+                self.target_id,
+                us,
+                bw,
+                tf,
+                best.ptxas.registers,
+                best.ptxas.smem_bytes,
+                best.predicted_us
+            ),
+            _ => format!(
+                "laminar compile-audit on {}: {} regs, {}B smem, 0 spills, pred {:.2} us",
+                self.target_id, best.ptxas.registers, best.ptxas.smem_bytes, best.predicted_us
+            ),
+        };
+        Some(RecipeEntry {
+            id: format!("autotune-{}-{}", self.target_id, self.kernel_name),
+            priority,
+            match_rule: RecipeMatch {
+                target_id: Some(self.target_id.clone()),
+                arch: None,
+                kernel_name: Some(self.kernel_name.clone()),
+                op: Some(self.op_kind),
+                weight_enc: None,
+                shape: None,
+            },
+            schedule: sched,
+            notes,
+        })
+    }
+
+    /// Wraps [`Self::to_recipe_entry`] inside a ready-to-serialize [`RecipeSet`].
+    #[must_use]
+    pub fn to_recipe_set(&self, priority: i32) -> RecipeSet {
+        RecipeSet {
+            schema_version: 1,
+            recipes: self.to_recipe_entry(priority).into_iter().collect(),
+        }
+    }
+
+    /// Formats a concise CLI table summarizing measured latencies, PTXAS resources, and model error.
+    #[must_use]
+    pub fn format_summary(&self) -> String {
+        let mut out = String::new();
+        let mode = if self.empirical {
+            "empirical GPU"
+        } else {
+            "compile-only PTXAS audit"
+        };
+        let _ = writeln!(
+            out,
+            "Autotune ({mode}): {} (entry={}) @ {} [{}]",
+            self.kernel_name, self.entry_symbol, self.target_id, self.target_arch
+        );
+        let _ = writeln!(
+            out,
+            "  {:>4}  {:>9}  {:>9}  {:>7}  {:>8}  {:>7}  {:>4}  {:>6}  {:>6}  params",
+            "rank", "meas_us", "pred_us", "err%", "bw_GB/s", "TFLOP/s", "regs", "smemB", "spillB"
+        );
+        let _ = writeln!(out, "  {}", "-".repeat(104));
+        for c in &self.candidates {
+            let rank_s = if c.rank > 0 {
+                format!("{:>4}", c.rank)
+            } else {
+                " REJ".to_owned()
+            };
+            let meas_s = c
+                .measured_us
+                .map_or_else(|| "      -  ".to_owned(), |v| format!("{v:>9.2}"));
+            let err_s = c
+                .prediction_error_pct
+                .map_or_else(|| "     - ".to_owned(), |v| format!("{v:>+6.1}%"));
+            let bw_s = c
+                .achieved_bw_gbs
+                .map_or_else(|| "      - ".to_owned(), |v| format!("{v:>8.1}"));
+            let tf_s = c
+                .achieved_tflops
+                .map_or_else(|| "     - ".to_owned(), |v| format!("{v:>7.2}"));
+            let spill_b =
+                c.ptxas.stack_frame_bytes + c.ptxas.spill_stores_bytes + c.ptxas.spill_loads_bytes;
+            let mut desc = format_params(&c.params);
+            if c.is_default {
+                desc.push_str(" [default]");
+            }
+            if let Some(reason) = &c.rejected_reason {
+                let _ = write!(desc, "  REJECTED: {reason}");
+            }
+            let _ = writeln!(
+                out,
+                "  {rank_s}  {meas_s}  {:>9.2}  {err_s}  {bw_s}  {tf_s}  {:>4}  {:>6}  {:>6}  {desc}",
+                c.predicted_us, c.ptxas.registers, c.ptxas.smem_bytes, spill_b
+            );
+        }
+        out
+    }
+}
+
+fn format_params(params: &BTreeMap<String, TuneValue>) -> String {
+    if params.is_empty() {
+        return "(default)".to_owned();
+    }
+    params
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Converts a tuned [`KernelProgram`] back into a [`ScheduleOverride`] for recipe export.
+#[must_use]
+pub fn schedule_override_from_program(prog: &KernelProgram) -> ScheduleOverride {
+    let s = &prog.schedule;
+    ScheduleOverride {
+        block_threads: Some(s.block_threads),
+        rows_per_warp: Some(s.rows_per_warp),
+        tile_m: Some(s.tile_m),
+        tile_n: Some(s.tile_n),
+        tile_k: Some(s.tile_k),
+        split_k: Some(s.split_k),
+        vec_bytes: Some(s.vec_bytes),
+        unroll: Some(s.unroll),
+        load_policy: Some(s.load_policy),
+        stages: Some(s.stages),
+        preload: Some(s.preload_stages),
+        mma: (s.mma != MmaInst::None).then_some(s.mma),
+        pdl_enabled: Some(s.pdl.enabled),
+        min_blocks_per_sm: Some(s.occupancy.min_blocks_per_sm),
+        max_registers: s.occupancy.max_registers,
+        max_spills: Some(s.occupancy.max_spills),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ParsedParamKind {
+    Pointer,
+    Int32,
+    Uint32,
+    Int64,
+    Float32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedKernelParam {
+    name: String,
+    kind: ParsedParamKind,
+}
+
+/// Parses the parameter list of `void <entry_symbol>(...)` from emitted CUDA C++ source.
+fn parse_cuda_kernel_params(
+    source: &str,
+    entry_symbol: &str,
+) -> anyhow::Result<Vec<ParsedKernelParam>> {
+    let needle = format!("void {entry_symbol}(");
+    let start = source.find(&needle).ok_or_else(|| {
+        anyhow::anyhow!("could not locate `void {entry_symbol}(` in emitted CUDA source")
+    })?;
+    let after = &source[start + needle.len()..];
+    let end = after
+        .find(')')
+        .ok_or_else(|| anyhow::anyhow!("unterminated parameter list for `{entry_symbol}`"))?;
+    let body = &after[..end];
+    let mut params = Vec::new();
+    for raw in body.split(',') {
+        let item = raw.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let name = item
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .rfind(|tok| !tok.is_empty())
+            .unwrap_or("arg")
+            .to_owned();
+        let kind = if item.contains('*') {
+            ParsedParamKind::Pointer
+        } else if item.contains("float") {
+            ParsedParamKind::Float32
+        } else if item.contains("uint64_t") || item.contains("int64_t") || item.contains("size_t") {
+            ParsedParamKind::Int64
+        } else if item.contains("uint32_t") || item.contains("unsigned") {
+            ParsedParamKind::Uint32
+        } else {
+            ParsedParamKind::Int32
+        };
+        params.push(ParsedKernelParam { name, kind });
+    }
+    Ok(params)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Resolves scalar ABI arguments across all structured KernelBody and Custom dim_params variants."
+)]
+fn resolve_scalar_usize(program: &KernelProgram, ctx: CostContext, param_name: &str) -> usize {
+    let lower = param_name.to_ascii_lowercase();
+    if lower == "pdl_active" {
+        return 0;
+    }
+    if lower == "batch" || lower == "b" {
+        return ctx.batch.max(1);
+    }
+    if lower == "kv_len" || lower == "seq_kv" || lower == "kv_seq_len" {
+        return ctx.kv_len.max(1);
+    }
+    if lower == "seq_len" || lower == "seq_q" || lower == "rows" || lower == "num_rows" {
+        return match &program.body {
+            KernelBody::TiledGemm { m, .. } => (*m).max(1),
+            KernelBody::AttentionPrefill { .. } => ctx.prefill_seq_len.max(1),
+            KernelBody::Custom(custom) => custom
+                .dim_params
+                .iter()
+                .find_map(|d| {
+                    ["R", "M", "B"]
+                        .iter()
+                        .any(|k| d.name.eq_ignore_ascii_case(k))
+                        .then_some(d.default)
+                        .flatten()
+                        .map(|v| v as usize)
+                })
+                .unwrap_or_else(|| ctx.batch.max(1)),
+            _ => ctx.batch.max(1),
+        };
+    }
+    match &program.body {
+        KernelBody::QuantGemv {
+            m,
+            k,
+            grouped_experts,
+            ..
+        } => match lower.as_str() {
+            "m" | "out_features" | "n" | "vocab" => *m,
+            "k" | "in_features" | "hidden" => *k,
+            "top_k" | "experts" | "num_experts" => grouped_experts.unwrap_or(1),
+            "split_k" => program.schedule.split_k.max(1) as usize,
+            _ => 1,
+        },
+        KernelBody::TiledGemm { m, n, k, .. } => match lower.as_str() {
+            "m" => *m,
+            "n" => *n,
+            "k" => *k,
+            "split_k" => program.schedule.split_k.max(1) as usize,
+            _ => 1,
+        },
+        KernelBody::SwiGluFused {
+            hidden,
+            intermediate,
+            grouped_experts,
+            ..
+        } => match lower.as_str() {
+            "hidden" | "k" => *hidden,
+            "inter" | "intermediate" | "n" | "m" => *intermediate,
+            "top_k" | "experts" => grouped_experts.unwrap_or(1),
+            _ => 1,
+        },
+        KernelBody::RmsNorm { hidden, .. } => match lower.as_str() {
+            "hidden" | "k" | "cols" => *hidden,
+            _ => ctx.batch.max(1),
+        },
+        KernelBody::AttentionDecode {
+            head_dim,
+            num_q_heads,
+            num_kv_heads,
+            split_kv,
+            ..
+        } => match lower.as_str() {
+            "head_dim" | "d" => *head_dim,
+            "num_q_heads" | "q_heads" | "heads" => *num_q_heads,
+            "num_kv_heads" | "kv_heads" => *num_kv_heads,
+            "split_kv" | "splits" => *split_kv,
+            _ => ctx.kv_len.max(1),
+        },
+        KernelBody::MoeCombine { hidden, top_k, .. } => match lower.as_str() {
+            "hidden" | "m" => *hidden,
+            "top_k" => *top_k,
+            "inter" | "k" => (program.schedule.tile_k as usize * 8).max(512),
+            _ => 1,
+        },
+        KernelBody::Custom(custom) => {
+            let find_dim = |keys: &[&str]| -> Option<usize> {
+                custom.dim_params.iter().find_map(|d| {
+                    keys.iter()
+                        .any(|k| d.name.eq_ignore_ascii_case(k))
+                        .then_some(d.default)
+                        .flatten()
+                        .map(|v| v as usize)
+                })
+            };
+            match lower.as_str() {
+                "m" => find_dim(&["M", "R", "B"]).unwrap_or(512),
+                "n" => find_dim(&["N"]).unwrap_or(2048),
+                "k" | "hidden" => find_dim(&["K", "H"]).unwrap_or(2048),
+                "vocab" => find_dim(&["V"]).unwrap_or(248_320),
+                "inter" | "intermediate" => find_dim(&["I"]).unwrap_or(1152),
+                "top_k" => find_dim(&["E", "K"]).unwrap_or(8),
+                "nb" => 4,
+                _ => 1,
+            }
+        }
+        _ => match lower.as_str() {
+            "k" | "hidden" | "m" | "n" => 2048,
+            "top_k" => 8,
+            _ => 1,
+        },
+    }
+}
+
+fn resolve_scalar_f32(program: &KernelProgram, param_name: &str) -> f32 {
+    let lower = param_name.to_ascii_lowercase();
+    if lower.contains("eps") {
+        if let KernelBody::RmsNorm { eps, .. } = program.body {
+            return eps;
+        }
+        return 1e-6;
+    }
+    if lower.contains("scale") {
+        return 0.088_388_35;
+    }
+    if lower.contains("cap") {
+        return 30.0;
+    }
+    1.0
+}
+
+fn candidate_list(
+    program: &KernelProgram,
+    target: &TargetSpec,
+    cfg: &AutotuneConfig,
+) -> Vec<(bool, BTreeMap<String, TuneValue>, KernelProgram)> {
+    let adapted_default = program.adapted_for(target.arch);
+    // Custom inline kernels without an explicit `tune { ... }` block often hardcode `blockDim.x`
+    // in their inline body; never synthesize arbitrary thread-count mutations for them.
+    if matches!(program.body, KernelBody::Custom(_)) && program.tune_space.is_none() {
+        return vec![(true, BTreeMap::new(), adapted_default)];
+    }
+    let report = auto_schedule_with_context(program, target, cfg.top_k.max(1), cfg.cost_context);
+    let mut out: Vec<(bool, BTreeMap<String, TuneValue>, KernelProgram)> = Vec::new();
+
+    for cand in &report.candidates {
+        let p = apply_tune_point(&adapted_default, &cand.params, target).adapted_for(target.arch);
+        let is_def = cand.params.is_empty() || p.schedule == adapted_default.schedule;
+        out.push((is_def, cand.params.clone(), p));
+    }
+
+    if !out.iter().any(|(is_def, _, _)| *is_def) {
+        out.push((true, BTreeMap::new(), adapted_default));
+    }
+    out
+}
+
+/// Compile-only PTXAS audit across top-K analytically ranked candidates (no live GPU required).
+#[expect(
+    clippy::too_many_lines,
+    reason = "Audits candidate emission, nvcc PTXAS stats, and spill rejection in one loop."
+)]
+pub fn audit_cuda_candidates(
+    cache: &KernelCache,
+    program: &KernelProgram,
+    target: &TargetSpec,
+    cfg: &AutotuneConfig,
+) -> anyhow::Result<AutotuneReport> {
+    ensure!(
+        target.arch.is_cuda(),
+        "audit_cuda_candidates requires a CUDA target, got {}",
+        target.arch
+    );
+    let cands = candidate_list(program, target, cfg);
+    let mut results = Vec::with_capacity(cands.len());
+    let mut best_prog: Option<KernelProgram> = None;
+    let mut entry_symbol = program.name.clone();
+
+    for (is_default, params, prog) in cands {
+        let est = estimate_kernel_cost_with_context(&prog, target, cfg.cost_context);
+        let emitted = match prog.emit(target.arch) {
+            Ok(e) => e,
+            Err(err) => {
+                results.push(AutotuneCandidateResult {
+                    rank: 0,
+                    is_default,
+                    params,
+                    launch_grid: est.grid_dims,
+                    launch_block: [prog.schedule.block_threads, 1, 1],
+                    dynamic_smem_bytes: est.smem_bytes,
+                    ptxas: PtxasStats::default(),
+                    predicted_us: est.predicted_us,
+                    measured_us: None,
+                    prediction_error_pct: None,
+                    achieved_bw_gbs: None,
+                    achieved_tflops: None,
+                    speedup_vs_default: None,
+                    rejected_reason: Some(format!("emit failed: {err}")),
+                });
+                continue;
+            }
+        };
+        entry_symbol.clone_from(&emitted.entry_symbol);
+        match compile_cubin_with_stats(
+            cache,
+            &emitted.source,
+            target.arch,
+            prog.schedule.occupancy.max_registers,
+        ) {
+            Ok((_, ptxas)) => {
+                let rejected = if cfg.reject_spills && ptxas.has_spills() {
+                    Some(format!(
+                        "spills detected (stack={}B, st={}B, ld={}B)",
+                        ptxas.stack_frame_bytes, ptxas.spill_stores_bytes, ptxas.spill_loads_bytes
+                    ))
+                } else {
+                    None
+                };
+                if rejected.is_none() && best_prog.is_none() {
+                    best_prog = Some(prog.clone());
+                }
+                results.push(AutotuneCandidateResult {
+                    rank: 0,
+                    is_default,
+                    params,
+                    launch_grid: emitted.launch_grid,
+                    launch_block: emitted.launch_block,
+                    dynamic_smem_bytes: emitted.dynamic_smem_bytes,
+                    ptxas,
+                    predicted_us: est.predicted_us,
+                    measured_us: None,
+                    prediction_error_pct: None,
+                    achieved_bw_gbs: None,
+                    achieved_tflops: None,
+                    speedup_vs_default: None,
+                    rejected_reason: rejected,
+                });
+            }
+            Err(err) => {
+                results.push(AutotuneCandidateResult {
+                    rank: 0,
+                    is_default,
+                    params,
+                    launch_grid: emitted.launch_grid,
+                    launch_block: emitted.launch_block,
+                    dynamic_smem_bytes: emitted.dynamic_smem_bytes,
+                    ptxas: PtxasStats::default(),
+                    predicted_us: est.predicted_us,
+                    measured_us: None,
+                    prediction_error_pct: None,
+                    achieved_bw_gbs: None,
+                    achieved_tflops: None,
+                    speedup_vs_default: None,
+                    rejected_reason: Some(format!("nvcc failed: {err}")),
+                });
+            }
+        }
+    }
+
+    let mut rank = 1usize;
+    for r in &mut results {
+        if r.rejected_reason.is_none() {
+            r.rank = rank;
+            rank += 1;
+        }
+    }
+
+    Ok(AutotuneReport {
+        kernel_name: program.name.clone(),
+        entry_symbol,
+        target_id: target.id.clone(),
+        target_arch: target.arch.as_str().to_owned(),
+        op_kind: RecipeOpKind::from_body(&program.body),
+        weight_enc: program.body.primary_encoding().short_name().to_owned(),
+        empirical: false,
+        candidates: results,
+        best_override: best_prog.as_ref().map(schedule_override_from_program),
+    })
+}
+
+/// Empirically compiles, audits, and benchmarks top-K candidates on a live CUDA GPU.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Orchestrates candidate compilation, device buffer allocation, CUDA event timing, and re-ranking."
+)]
+pub fn autotune_cuda_kernel(
+    rt: &mut CudaRuntime,
+    cache: &KernelCache,
+    program: &KernelProgram,
+    target: &TargetSpec,
+    cfg: &AutotuneConfig,
+) -> anyhow::Result<AutotuneReport> {
+    ensure!(
+        target.arch.is_cuda(),
+        "autotune_cuda_kernel requires a CUDA target, got {}",
+        target.arch
+    );
+    let cands = candidate_list(program, target, cfg);
+    let mut entries: Vec<(AutotuneCandidateResult, KernelProgram)> =
+        Vec::with_capacity(cands.len());
+    let mut entry_symbol = program.name.clone();
+
+    // Allocate reusable zeroed scratch buffers sized generously for every pointer argument
+    // (including full 248K x 2048 LM-head weight tables up to ~600 MiB).
+    let base_est = estimate_kernel_cost_with_context(
+        &program.adapted_for(target.arch),
+        target,
+        cfg.cost_context,
+    );
+    let total_bytes = base_est.bytes_read.saturating_add(base_est.bytes_written);
+    let custom_min_bytes = match &program.body {
+        KernelBody::Custom(c)
+            if c.dim_params
+                .iter()
+                .any(|d| d.name.eq_ignore_ascii_case("V") && d.default >= Some(100_000)) =>
+        {
+            560 * 1024 * 1024
+        }
+        KernelBody::Custom(_) => 64 * 1024 * 1024,
+        _ => 4 * 1024 * 1024,
+    };
+    let per_buf_bytes = (total_bytes as usize)
+        .max(custom_min_bytes)
+        .clamp(4 * 1024 * 1024, 600 * 1024 * 1024);
+
+    let mut allocs: Vec<CuDevicePtr> = Vec::new();
+    let ensure_bufs =
+        |rt: &CudaRuntime, allocs: &mut Vec<CuDevicePtr>, count: usize| -> anyhow::Result<()> {
+            while allocs.len() < count {
+                let ptr = rt.alloc(per_buf_bytes)?;
+                rt.memset_zero(ptr, per_buf_bytes)?;
+                allocs.push(ptr);
+            }
+            Ok(())
+        };
+
+    for (is_default, params, prog) in cands {
+        let est = estimate_kernel_cost_with_context(&prog, target, cfg.cost_context);
+        let emitted = match prog.emit(target.arch) {
+            Ok(e) => e,
+            Err(err) => {
+                entries.push((
+                    AutotuneCandidateResult {
+                        rank: 0,
+                        is_default,
+                        params,
+                        launch_grid: est.grid_dims,
+                        launch_block: [prog.schedule.block_threads, 1, 1],
+                        dynamic_smem_bytes: est.smem_bytes,
+                        ptxas: PtxasStats::default(),
+                        predicted_us: est.predicted_us,
+                        measured_us: None,
+                        prediction_error_pct: None,
+                        achieved_bw_gbs: None,
+                        achieved_tflops: None,
+                        speedup_vs_default: None,
+                        rejected_reason: Some(format!("emit failed: {err}")),
+                    },
+                    prog,
+                ));
+                continue;
+            }
+        };
+        entry_symbol.clone_from(&emitted.entry_symbol);
+
+        let (cubin_path, ptxas) = match compile_cubin_with_stats(
+            cache,
+            &emitted.source,
+            target.arch,
+            prog.schedule.occupancy.max_registers,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                entries.push((
+                    AutotuneCandidateResult {
+                        rank: 0,
+                        is_default,
+                        params,
+                        launch_grid: emitted.launch_grid,
+                        launch_block: emitted.launch_block,
+                        dynamic_smem_bytes: emitted.dynamic_smem_bytes,
+                        ptxas: PtxasStats::default(),
+                        predicted_us: est.predicted_us,
+                        measured_us: None,
+                        prediction_error_pct: None,
+                        achieved_bw_gbs: None,
+                        achieved_tflops: None,
+                        speedup_vs_default: None,
+                        rejected_reason: Some(format!("nvcc failed: {err}")),
+                    },
+                    prog,
+                ));
+                continue;
+            }
+        };
+
+        if cfg.reject_spills && ptxas.has_spills() {
+            entries.push((
+                AutotuneCandidateResult {
+                    rank: 0,
+                    is_default,
+                    params,
+                    launch_grid: emitted.launch_grid,
+                    launch_block: emitted.launch_block,
+                    dynamic_smem_bytes: emitted.dynamic_smem_bytes,
+                    ptxas,
+                    predicted_us: est.predicted_us,
+                    measured_us: None,
+                    prediction_error_pct: None,
+                    achieved_bw_gbs: None,
+                    achieved_tflops: None,
+                    speedup_vs_default: None,
+                    rejected_reason: Some(format!(
+                        "spills detected (stack={}B, st={}B, ld={}B)",
+                        ptxas.stack_frame_bytes, ptxas.spill_stores_bytes, ptxas.spill_loads_bytes
+                    )),
+                },
+                prog,
+            ));
+            continue;
+        }
+
+        let parsed_params = parse_cuda_kernel_params(&emitted.source, &emitted.entry_symbol)
+            .with_context(|| format!("parsing CUDA ABI for `{}`", emitted.entry_symbol))?;
+        let ptr_count = parsed_params
+            .iter()
+            .filter(|p| p.kind == ParsedParamKind::Pointer)
+            .count();
+        if let Err(err) = ensure_bufs(rt, &mut allocs, ptr_count) {
+            for ptr in allocs {
+                // SAFETY: Freeing device buffers after allocation error.
+                unsafe {
+                    let _ = rt.free(ptr);
+                }
+            }
+            return Err(err);
+        }
+
+        let func = match rt.load_cubin_symbol(&cubin_path, &emitted.entry_symbol) {
+            Ok(f) => f,
+            Err(err) => {
+                entries.push((
+                    AutotuneCandidateResult {
+                        rank: 0,
+                        is_default,
+                        params,
+                        launch_grid: emitted.launch_grid,
+                        launch_block: emitted.launch_block,
+                        dynamic_smem_bytes: emitted.dynamic_smem_bytes,
+                        ptxas,
+                        predicted_us: est.predicted_us,
+                        measured_us: None,
+                        prediction_error_pct: None,
+                        achieved_bw_gbs: None,
+                        achieved_tflops: None,
+                        speedup_vs_default: None,
+                        rejected_reason: Some(format!("module load failed: {err}")),
+                    },
+                    prog,
+                ));
+                continue;
+            }
+        };
+
+        // Marshal typed argument storage with stable addresses for `cuLaunchKernel`.
+        let mut ptr_vals: Vec<CuDevicePtr> = Vec::with_capacity(ptr_count);
+        let mut i32_vals: Vec<i32> = Vec::new();
+        let mut u32_vals: Vec<u32> = Vec::new();
+        let mut i64_vals: Vec<i64> = Vec::new();
+        let mut f32_vals: Vec<f32> = Vec::new();
+        let mut arg_kinds: Vec<(ParsedParamKind, usize)> = Vec::with_capacity(parsed_params.len());
+
+        let mut next_ptr = 0usize;
+        for p in &parsed_params {
+            match p.kind {
+                ParsedParamKind::Pointer => {
+                    let idx = ptr_vals.len();
+                    ptr_vals.push(allocs[next_ptr]);
+                    next_ptr += 1;
+                    arg_kinds.push((ParsedParamKind::Pointer, idx));
+                }
+                ParsedParamKind::Int32 => {
+                    let idx = i32_vals.len();
+                    let v = resolve_scalar_usize(&prog, cfg.cost_context, &p.name);
+                    i32_vals.push(i32::try_from(v).unwrap_or(i32::MAX));
+                    arg_kinds.push((ParsedParamKind::Int32, idx));
+                }
+                ParsedParamKind::Uint32 => {
+                    let idx = u32_vals.len();
+                    let v = resolve_scalar_usize(&prog, cfg.cost_context, &p.name);
+                    u32_vals.push(u32::try_from(v).unwrap_or(u32::MAX));
+                    arg_kinds.push((ParsedParamKind::Uint32, idx));
+                }
+                ParsedParamKind::Int64 => {
+                    let idx = i64_vals.len();
+                    let v = resolve_scalar_usize(&prog, cfg.cost_context, &p.name);
+                    i64_vals.push(i64::try_from(v).unwrap_or(i64::MAX));
+                    arg_kinds.push((ParsedParamKind::Int64, idx));
+                }
+                ParsedParamKind::Float32 => {
+                    let idx = f32_vals.len();
+                    f32_vals.push(resolve_scalar_f32(&prog, &p.name));
+                    arg_kinds.push((ParsedParamKind::Float32, idx));
+                }
+            }
+        }
+
+        let mut kernel_params: Vec<*mut c_void> = arg_kinds
+            .iter()
+            .map(|&(ref kind, idx)| match kind {
+                ParsedParamKind::Pointer => (&raw mut ptr_vals[idx]).cast::<c_void>(),
+                ParsedParamKind::Int32 => (&raw mut i32_vals[idx]).cast::<c_void>(),
+                ParsedParamKind::Uint32 => (&raw mut u32_vals[idx]).cast::<c_void>(),
+                ParsedParamKind::Int64 => (&raw mut i64_vals[idx]).cast::<c_void>(),
+                ParsedParamKind::Float32 => (&raw mut f32_vals[idx]).cast::<c_void>(),
+            })
+            .collect();
+
+        // SAFETY: `kernel_params` matches the exact parsed CUDA signature and all pointers are live.
+        let timed = unsafe {
+            rt.time_kernel_us(
+                func,
+                emitted.launch_grid,
+                emitted.launch_block,
+                emitted.dynamic_smem_bytes as u32,
+                &mut kernel_params,
+                cfg.warmup,
+                cfg.iters,
+            )
+        };
+
+        match timed {
+            Ok(meas_us) => {
+                let bytes = (est.bytes_read.saturating_add(est.bytes_written)) as f64;
+                let bw_gbs = if meas_us > 0.0 {
+                    bytes / (meas_us * 1e3)
+                } else {
+                    0.0
+                };
+                let tflops = if meas_us > 0.0 {
+                    (est.flops as f64) / (meas_us * 1e6)
+                } else {
+                    0.0
+                };
+                let err_pct = if meas_us > 0.0 {
+                    ((est.predicted_us - meas_us) / meas_us) * 100.0
+                } else {
+                    0.0
+                };
+                entries.push((
+                    AutotuneCandidateResult {
+                        rank: 0,
+                        is_default,
+                        params,
+                        launch_grid: emitted.launch_grid,
+                        launch_block: emitted.launch_block,
+                        dynamic_smem_bytes: emitted.dynamic_smem_bytes,
+                        ptxas,
+                        predicted_us: est.predicted_us,
+                        measured_us: Some(meas_us),
+                        prediction_error_pct: Some(err_pct),
+                        achieved_bw_gbs: Some(bw_gbs),
+                        achieved_tflops: Some(tflops),
+                        speedup_vs_default: None,
+                        rejected_reason: None,
+                    },
+                    prog,
+                ));
+            }
+            Err(err) => {
+                entries.push((
+                    AutotuneCandidateResult {
+                        rank: 0,
+                        is_default,
+                        params,
+                        launch_grid: emitted.launch_grid,
+                        launch_block: emitted.launch_block,
+                        dynamic_smem_bytes: emitted.dynamic_smem_bytes,
+                        ptxas,
+                        predicted_us: est.predicted_us,
+                        measured_us: None,
+                        prediction_error_pct: None,
+                        achieved_bw_gbs: None,
+                        achieved_tflops: None,
+                        speedup_vs_default: None,
+                        rejected_reason: Some(format!("GPU launch failed: {err}")),
+                    },
+                    prog,
+                ));
+            }
+        }
+    }
+
+    // Free reusable device buffers after syncing the stream.
+    let _ = rt.sync();
+    for ptr in allocs {
+        // SAFETY: All launches have synchronized.
+        unsafe {
+            let _ = rt.free(ptr);
+        }
+    }
+
+    // Sort valid measured candidates by ascending empirical latency, rejected last.
+    entries.sort_by(|(a, _), (b, _)| match (a.measured_us, b.measured_us) {
+        (Some(au), Some(bu)) => au.total_cmp(&bu),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.predicted_us.total_cmp(&b.predicted_us),
+    });
+
+    let default_us = entries
+        .iter()
+        .find_map(|(r, _)| r.is_default.then_some(r.measured_us).flatten());
+
+    let mut best_override = None;
+    let mut rank = 1usize;
+    let mut candidates = Vec::with_capacity(entries.len());
+    for (mut res, prog) in entries {
+        if let Some(us) = res.measured_us {
+            res.rank = rank;
+            if rank == 1 {
+                best_override = Some(schedule_override_from_program(&prog));
+            }
+            if let Some(def_us) = default_us
+                && us > 0.0
+            {
+                res.speedup_vs_default = Some(def_us / us);
+            }
+            rank += 1;
+        }
+        candidates.push(res);
+    }
+
+    if candidates.is_empty() {
+        bail!("autotuner generated zero candidates for `{}`", program.name);
+    }
+
+    Ok(AutotuneReport {
+        kernel_name: program.name.clone(),
+        entry_symbol,
+        target_id: target.id.clone(),
+        target_arch: target.arch.as_str().to_owned(),
+        op_kind: RecipeOpKind::from_body(&program.body),
+        weight_enc: program.body.primary_encoding().short_name().to_owned(),
+        empirical: true,
+        candidates,
+        best_override,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use laminar_core::dsl::{KernelBuilder, QuantEncoding, TargetArch};
+
+    #[test]
+    fn parse_ptxas_stats_extracts_registers_smem_and_spills() {
+        let clean = r"
+ptxas info    : 0 bytes gmem
+ptxas info    : Compiling entry function 'qwen4_gemm_int8' for 'sm_89'
+ptxas info    : Function properties for qwen4_gemm_int8
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 62 registers, 18432 bytes smem, 392 bytes cmem[0]
+";
+        let st = crate::cuda::parse_ptxas_stats(clean);
+        assert_eq!(st.registers, 62);
+        assert_eq!(st.smem_bytes, 18_432);
+        assert_eq!(st.stack_frame_bytes, 0);
+        assert!(!st.has_spills());
+
+        let spilled = "    112 bytes stack frame, 96 bytes spill stores, 104 bytes spill loads\nptxas info : Used 128 registers, 2048 bytes smem";
+        let st2 = crate::cuda::parse_ptxas_stats(spilled);
+        assert_eq!(st2.registers, 128);
+        assert_eq!(st2.stack_frame_bytes, 112);
+        assert_eq!(st2.spill_stores_bytes, 96);
+        assert_eq!(st2.spill_loads_bytes, 104);
+        assert!(st2.has_spills());
+    }
+
+    #[test]
+    fn parse_cuda_kernel_params_handles_emitted_gemv_and_gemm_signatures() {
+        let gemv = KernelBuilder::quant_gemv("test_gemv", 2048, 2048, QuantEncoding::Nvfp4)
+            .no_pdl()
+            .build()
+            .adapted_for(TargetArch::CudaSm89);
+        let emitted = gemv.emit(TargetArch::CudaSm89).expect("emit gemv");
+        let params = parse_cuda_kernel_params(&emitted.source, &emitted.entry_symbol)
+            .expect("parse gemv params");
+        assert!(params.iter().any(|p| p.kind == ParsedParamKind::Pointer));
+        assert!(
+            params
+                .iter()
+                .any(|p| p.name == "M" && p.kind == ParsedParamKind::Int32)
+        );
+        assert!(
+            params
+                .iter()
+                .any(|p| p.name == "K" && p.kind == ParsedParamKind::Int32)
+        );
+    }
+
+    #[test]
+    fn autotune_report_exports_valid_recipe_set_json() {
+        let prog = KernelBuilder::quant_gemv("q4_nvfp4", 4096, 2048, QuantEncoding::Nvfp4)
+            .rows_per_warp(4)
+            .occupancy(4, 64, 0)
+            .no_pdl()
+            .build();
+        let report = AutotuneReport {
+            kernel_name: prog.name.clone(),
+            entry_symbol: prog.name.clone(),
+            target_id: "rtx4090".to_owned(),
+            target_arch: "cuda-sm89".to_owned(),
+            op_kind: RecipeOpKind::QuantGemv,
+            weight_enc: "nvfp4".to_owned(),
+            empirical: true,
+            candidates: vec![AutotuneCandidateResult {
+                rank: 1,
+                is_default: false,
+                params: BTreeMap::from([("min_blocks".to_owned(), TuneValue::Int(4))]),
+                launch_grid: [256, 1, 1],
+                launch_block: [128, 1, 1],
+                dynamic_smem_bytes: 4096,
+                ptxas: PtxasStats {
+                    registers: 58,
+                    smem_bytes: 4096,
+                    ..PtxasStats::default()
+                },
+                predicted_us: 6.2,
+                measured_us: Some(6.05),
+                prediction_error_pct: Some(2.5),
+                achieved_bw_gbs: Some(782.0),
+                achieved_tflops: Some(2.77),
+                speedup_vs_default: Some(1.14),
+                rejected_reason: None,
+            }],
+            best_override: Some(schedule_override_from_program(&prog)),
+        };
+        let recipe_set = report.to_recipe_set(1000);
+        assert_eq!(recipe_set.recipes.len(), 1);
+        let json = serde_json::to_string_pretty(&recipe_set).expect("serialize RecipeSet");
+        let parsed: RecipeSet = serde_json::from_str(&json).expect("deserialize RecipeSet");
+        assert_eq!(parsed.recipes[0].id, "autotune-rtx4090-q4_nvfp4");
+        assert_eq!(parsed.recipes[0].schedule.min_blocks_per_sm, Some(4));
+        assert!(report.format_summary().contains("782.0"));
+    }
+}

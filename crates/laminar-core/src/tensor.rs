@@ -424,6 +424,22 @@ impl Graph {
         compile_model_graph(&model_graph, target, opts)
     }
 
+    /// Compiles this forward graph for `target` and exports all deduplicated, fused,
+    /// target-tuned kernels as canonically formatted `.lam` source.
+    pub fn to_lam(&self, target: &TargetSpec) -> anyhow::Result<String> {
+        Ok(self.compile(target)?.to_lam())
+    }
+
+    /// Compiles this forward graph with explicit [`CompileModelOptions`] and exports all
+    /// deduplicated, target-tuned kernels as canonically formatted `.lam` source.
+    pub fn to_lam_with(
+        &self,
+        target: &TargetSpec,
+        opts: CompileModelOptions,
+    ) -> anyhow::Result<String> {
+        Ok(self.compile_with(target, opts)?.to_lam())
+    }
+
     /// Lowers this forward graph + `loss` into a complete training graph (autodiff + checkpointing
     /// + optimizer) and returns the [`TrainingGraphResult`].
     pub fn build_training(

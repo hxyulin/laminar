@@ -259,11 +259,20 @@ pub struct CompiledModelPlan {
     /// In-memory map of `artifact_path -> emitted source` written by [`Self::write_bundle`].
     #[serde(skip)]
     pub emitted_sources: BTreeMap<String, String>,
+    /// Deduplicated, target-tuned [`KernelProgram`] definitions generated for this plan.
+    #[serde(skip)]
+    pub kernel_programs: Vec<KernelProgram>,
 }
 
 impl CompiledModelPlan {
     /// Canonical schema version for serialized `CompiledModelPlan` JSON.
     pub const SCHEMA_VERSION: u32 = 1;
+
+    /// Renders all deduplicated, target-tuned kernels in this plan as canonical `.lam` source.
+    #[must_use]
+    pub fn to_lam(&self) -> String {
+        crate::lang::format_lam_file(&self.kernel_programs)
+    }
 
     /// Formats a concise human-readable summary suitable for `laminar compile-model` stdout.
     #[must_use]
@@ -662,6 +671,7 @@ pub fn compile_model_graph(
 
     let mut manifest = LaminarManifest::new(vec![target.id.clone()]);
     let mut emitted_sources: BTreeMap<String, String> = BTreeMap::new();
+    let mut kernel_programs: Vec<KernelProgram> = Vec::new();
 
     // Deduplicate lowered kernels by canonical signature key so multi-layer models compile once per unique op shape.
     #[expect(
@@ -735,6 +745,7 @@ pub fn compile_model_graph(
                     min_blocks: tuned.schedule.occupancy.min_blocks_per_sm,
                 });
                 emitted_sources.insert(artifact_path, emitted.source);
+                kernel_programs.push(tuned.clone());
 
                 // Emit any companion kernels (e.g. stage-2 AttentionSplitReduce or MoE gate_up).
                 for comp in companions {
@@ -767,6 +778,7 @@ pub fn compile_model_graph(
                             min_blocks: comp_tuned.schedule.occupancy.min_blocks_per_sm,
                         });
                         emitted_sources.insert(comp_path, comp_emitted.source);
+                        kernel_programs.push(comp_tuned);
                     }
                 }
 
@@ -854,6 +866,7 @@ pub fn compile_model_graph(
         unique_kernels,
         steps,
         emitted_sources,
+        kernel_programs,
     })
 }
 
