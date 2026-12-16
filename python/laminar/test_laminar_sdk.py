@@ -493,6 +493,105 @@ class TestLaminarPythonSdk(unittest.TestCase):
         y_u_ref = unstable_model(TraceTensor(ref_u, "x", seq[:4])).value
         self.assertLess(max(abs(a - b) for a, b in zip(y_r[-1], y_u_ref[-1])), 1e-10)
 
+    def test_zero_arch_name_family_sweep_parity_and_state_contracts(self) -> None:
+        """InferGen §8.1-style zero-architecture-name regression sweep across 8 distinct model
+        families: verifies < 1e-10 step-by-step parity, derived state contracts, looped shared-
+        weight distinct-producer separation, and Rust `laminar compile-graph` agreement."""
+        from laminar.incremental import _ForwardTracer, TraceTensor
+
+        d = 16
+        wq = [[((i * 11 + j * 5) % 13 - 6) * 0.04 for j in range(d)] for i in range(d)]
+        wk = [[((i * 7 + j * 3) % 11 - 5) * 0.04 for j in range(d)] for i in range(d)]
+        wv = [[((i * 5 + j * 9) % 17 - 8) * 0.04 for j in range(d)] for i in range(d)]
+        wo = [[((i * 3 + j * 7) % 13 - 6) * 0.04 for j in range(d)] for i in range(d)]
+        rn_w = [1.0 + 0.01 * i for i in range(d)]
+        conv_w = [[0.15, -0.25, 0.4, 0.2] for _ in range(d)]
+        seq = [[math.sin(0.27 * t + 0.19 * c) * 0.6 for c in range(d)] for t in range(8)]
+
+        def dense_gqa(x: TraceTensor) -> TraceTensor:
+            h = x.rms_norm(rn_w, name="norm")
+            a = laminar.causal_sdpa(h.linear(wq, name="q"), h.linear(wk, name="k"), h.linear(wv, name="v"), num_heads=2)
+            return x + a.linear(wo, name="o")
+
+        def sliding_plus_full(x: TraceTensor) -> TraceTensor:
+            h1 = x + laminar.causal_sdpa(x.linear(wq, name="q0"), x.linear(wk, name="k0"), x.linear(wv, name="v0"), window=3, num_heads=2)
+            return h1 + laminar.causal_sdpa(h1.linear(wq, name="q1"), h1.linear(wk, name="k1"), h1.linear(wv, name="v1"), num_heads=2)
+
+        def cross_layer_kv_sharing(x: TraceTensor) -> TraceTensor:
+            # Gemma3n-style: layer 1 reuses layer 0's K/V producer tensors!
+            k0 = x.linear(wk, name="shared_k")
+            v0 = x.linear(wv, name="shared_v")
+            h1 = x + laminar.causal_sdpa(x.linear(wq, name="q0"), k0, v0, num_heads=2)
+            return h1 + laminar.causal_sdpa(h1.linear(wq, name="q1"), k0, v0, num_heads=2)
+
+        def looped_transformer(x: TraceTensor) -> TraceTensor:
+            # Ouro/Inkling-style: 2 unrolled loops sharing the SAME weights on DIFFERENT inputs ->
+            # producer-keying MUST allocate 2 distinct KV banks (never conflate weight sharing!).
+            h = x
+            for _loop in range(2):
+                h = h + laminar.causal_sdpa(
+                    h.linear(wq, name="loop_q"),
+                    h.linear(wk, name="loop_k"),
+                    h.linear(wv, name="loop_v"),
+                    num_heads=2,
+                )
+            return h
+
+        def lfm2_short_conv_attn(x: TraceTensor) -> TraceTensor:
+            h = x + x.causal_conv1d(conv_w, name="short_conv")
+            return h + laminar.causal_sdpa(h.linear(wq, name="q"), h.linear(wk, name="k"), h.linear(wv, name="v"), num_heads=2)
+
+        def qwen4_linear_plus_full_hybrid(x: TraceTensor) -> TraceTensor:
+            h = x + laminar.linear_attention(x.linear(wq, name="lq"), x.linear(wk, name="lk"), x.linear(wv, name="lv"), plus_one=True)
+            return h + laminar.causal_sdpa(h.linear(wq, name="fq"), h.linear(wk, name="fk"), h.linear(wv, name="fv"), num_heads=2)
+
+        def multi_branch_carry(x: TraceTensor) -> TraceTensor:
+            q, k, v = x.linear(wq, name="q"), x.linear(wk, name="k"), x.linear(wv, name="v")
+            return (laminar.causal_sdpa(q, k, v, window=3, num_heads=2) + laminar.causal_sdpa(q, k, v, num_heads=2)) + v.cumsum()
+
+        def non_causal_encoder(x: TraceTensor) -> TraceTensor:
+            return laminar.causal_sdpa(x.linear(wq, name="q"), x.linear(wk, name="k"), x.linear(wv, name="v"), causal=False, num_heads=2)
+
+        cases = [
+            # (family_id, fn, expect_replay, expect_slots, expect_shared, expect_rec)
+            ("dense_gqa", dense_gqa, False, 1, 0, laminar.StateRecoverability.TRUNCATABLE),
+            ("sliding_plus_full", sliding_plus_full, False, 2, 0, laminar.StateRecoverability.SNAPSHOT_ONLY),
+            ("cross_layer_kv_sharing", cross_layer_kv_sharing, False, 1, 1, laminar.StateRecoverability.TRUNCATABLE),
+            ("looped_transformer", looped_transformer, False, 2, 0, laminar.StateRecoverability.TRUNCATABLE),
+            ("lfm2_short_conv_attn", lfm2_short_conv_attn, False, 2, 0, laminar.StateRecoverability.SNAPSHOT_ONLY),
+            ("qwen4_linear_plus_full", qwen4_linear_plus_full_hybrid, False, 2, 0, laminar.StateRecoverability.SNAPSHOT_ONLY),
+            ("multi_branch_carry", multi_branch_carry, False, 2, 1, laminar.StateRecoverability.SNAPSHOT_ONLY),
+            ("non_causal_encoder", non_causal_encoder, True, 0, 0, laminar.StateRecoverability.SNAPSHOT_ONLY),
+        ]
+
+        for fam, fn, exp_replay, exp_slots, exp_shared, exp_rec in cases:
+            with self.subTest(family=fam):
+                prog = laminar.synthesize_forward(fn, seq[:2], name=f"sweep_{fam}", page_size=4)
+                self.assertEqual(prog.contract.replay_fallback, exp_replay)
+                self.assertEqual(len(prog.contract.slots), exp_slots)
+                self.assertEqual(prog.contract.shared_producer_groups, exp_shared)
+                self.assertEqual(prog.contract.joint_recoverability, exp_rec)
+
+                # Step-by-step parity vs full-sequence reference forward (< 1e-10).
+                ref_t = _ForwardTracer(f"ref_{fam}", seq)
+                y_ref = fn(TraceTensor(ref_t, "x", seq)).value
+                y_inc = prog.append(seq[:3]) + [prog.append([seq[t]])[0] for t in range(3, len(seq))]
+                if exp_replay:
+                    # Replay returns exact final-position output on full sequence.
+                    max_err = max(abs(a - b) for a, b in zip(y_ref[-1], y_inc[-1]))
+                else:
+                    max_err = max(abs(a - b) for ra, rb in zip(y_ref, y_inc) for a, b in zip(ra, rb))
+                self.assertLess(max_err, 1e-10)
+
+                # For every incrementalized family, verify end-to-end Rust compiler state agreement!
+                if not exp_replay:
+                    plan = prog.to_laminar_graph(name=f"sweep_{fam}").compile(
+                        target="rtx5090", batch=1, seq_len=1
+                    )
+                    sc = plan.state_contract
+                    self.assertEqual(sc["shared_producer_groups"], exp_shared)
+                    self.assertEqual(sc["joint_recoverability"]["kind"], exp_rec.value)
+
 
 if __name__ == "__main__":
     unittest.main()

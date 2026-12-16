@@ -20,7 +20,8 @@ use anyhow::bail;
 use serde::{Deserialize, Serialize};
 
 use super::ir::{
-    BufferKind, ExecTarget, ModelGraph, Node, NodeId, OpKind, PointwiseOp, PointwiseStep, TensorId,
+    BufferKind, Dim, ExecTarget, ModelGraph, Node, NodeId, OpKind, PointwiseOp, PointwiseStep,
+    TensorId,
 };
 
 /// Named hardware backend profile used to derive default [`BackendCaps`].
@@ -971,5 +972,291 @@ fn compact_graph(graph: &ModelGraph) -> ModelGraph {
         nodes: new_nodes,
         inputs: graph.inputs.iter().copied().map(map_id).collect(),
         outputs: graph.outputs.iter().copied().map(map_id).collect(),
+    }
+}
+
+/// Summary returned by [`hoist_tail_demand_slice`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SliceHoistReport {
+    /// Trailing output rows demanded per batch sequence (e.g. `1` for prefill last-token logits).
+    pub demanded_rows: usize,
+    /// Token-local suffix nodes narrowed from `BatchSeq` to `Batch * demanded_rows`.
+    pub narrowed_nodes: Vec<NodeId>,
+    /// Activation/output tensors narrowed from `BatchSeq` to `Batch * demanded_rows`.
+    pub narrowed_tensors: Vec<TensorId>,
+    /// Whether the slice hoisted above at least one `LmHead` vocabulary projection.
+    pub hoisted_above_lm_head: bool,
+    /// Cross-token or multi-consumer boundary nodes where backward demand propagation stopped.
+    pub boundary_nodes: Vec<NodeId>,
+}
+
+const fn is_token_local_for_slice_hoist(op: &OpKind) -> bool {
+    matches!(
+        op,
+        OpKind::Sample
+            | OpKind::LmHead { .. }
+            | OpKind::RmsNorm { .. }
+            | OpKind::Linear { .. }
+            | OpKind::Add
+            | OpKind::Mul
+            | OpKind::SiluMul
+            | OpKind::Gelu
+            | OpKind::CastQuant { .. }
+            | OpKind::Scale { .. }
+            | OpKind::LayerNorm { .. }
+            | OpKind::Softmax { .. }
+            | OpKind::FusedAddRmsNorm { .. }
+            | OpKind::FusedRmsNormQuant { .. }
+            | OpKind::FusedGateUpSilu { .. }
+            | OpKind::FusedLinearAdd { .. }
+            | OpKind::FusedHorizontalLinear { .. }
+            | OpKind::FusedPointwise { .. }
+    )
+}
+
+fn narrow_batch_seq_dim(dim: &mut Dim, demanded_rows: usize) -> bool {
+    match dim {
+        Dim::BatchSeq => {
+            *dim = if demanded_rows == 1 {
+                Dim::Batch
+            } else {
+                Dim::Mul(Box::new(Dim::Batch), demanded_rows)
+            };
+            true
+        }
+        Dim::Mul(inner, _) | Dim::DivCeil(inner, _) => narrow_batch_seq_dim(inner, demanded_rows),
+        Dim::Const(_) | Dim::Batch | Dim::SeqLen => false,
+    }
+}
+
+/// Backward demand slice-hoisting pass (InferGen §5.1 / §7.1): when only the trailing
+/// `demanded_rows` per sequence are needed at graph output (e.g. `1` token for prefill next-token
+/// logits), propagates that row demand backward through strictly token-local suffix operators
+/// (`Sample`, `LmHead`, final `RmsNorm`, trailing linear/pointwise ops), stopping at the first
+/// cross-token operator or any live multi-consumer boundary read at full `BatchSeq`.
+///
+/// Narrowing `Dim::BatchSeq` above `LmHead` eliminates `S`-fold wasted prefill logits memory and
+/// compute without per-architecture special-casing.
+///
+/// # Errors
+///
+/// Returns an error if `demanded_rows == 0` or if `graph` fails SSA validation.
+pub fn hoist_tail_demand_slice(
+    graph: &ModelGraph,
+    demanded_rows: usize,
+) -> anyhow::Result<(ModelGraph, SliceHoistReport)> {
+    anyhow::ensure!(demanded_rows >= 1, "demanded_rows must be >= 1");
+    graph.validate()?;
+
+    // Build consumer map: tensor -> consuming nodes.
+    let mut consumers: Vec<Vec<NodeId>> = vec![Vec::new(); graph.tensors.len()];
+    for node in &graph.nodes {
+        for &inp in &node.inputs {
+            consumers[inp.index()].push(node.id);
+        }
+    }
+    let graph_outputs: HashSet<TensorId> = graph.outputs.iter().copied().collect();
+
+    // Walk backward in reverse topological order marking nodes whose EVERY output is consumed
+    // exclusively by graph outputs or already-narrowed token-local nodes.
+    let mut narrowed_node_flags = vec![false; graph.nodes.len()];
+    let mut boundary_set: BTreeSet<NodeId> = BTreeSet::new();
+
+    for idx in (0..graph.nodes.len()).rev() {
+        let node = &graph.nodes[idx];
+        let reaches_output = node.outputs.iter().any(|o| {
+            graph_outputs.contains(o)
+                || consumers[o.index()]
+                    .iter()
+                    .any(|c| narrowed_node_flags[c.index()])
+        });
+        if !reaches_output {
+            continue;
+        }
+        let all_consumers_narrowed = node.outputs.iter().all(|o| {
+            consumers[o.index()]
+                .iter()
+                .all(|c| narrowed_node_flags[c.index()])
+        });
+        if is_token_local_for_slice_hoist(&node.op) && all_consumers_narrowed {
+            narrowed_node_flags[idx] = true;
+        } else {
+            boundary_set.insert(node.id);
+        }
+    }
+
+    let mut out = graph.clone();
+    let mut narrowed_nodes = Vec::new();
+    let mut narrowed_tensors = Vec::new();
+    let mut hoisted_above_lm_head = false;
+    let mut narrowed_tensor_set: HashSet<TensorId> = HashSet::new();
+
+    for (idx, &is_narrowed) in narrowed_node_flags.iter().enumerate() {
+        if !is_narrowed {
+            continue;
+        }
+        let node = &out.nodes[idx];
+        narrowed_nodes.push(node.id);
+        if matches!(node.op, OpKind::LmHead { .. }) {
+            hoisted_above_lm_head = true;
+        }
+        for &oid in &node.outputs {
+            if narrowed_tensor_set.insert(oid) {
+                let desc = &mut out.tensors[oid.index()];
+                if matches!(desc.kind, BufferKind::Activation | BufferKind::Output) {
+                    let mut changed = false;
+                    for d in &mut desc.shape.0 {
+                        changed |= narrow_batch_seq_dim(d, demanded_rows);
+                    }
+                    if changed {
+                        narrowed_tensors.push(oid);
+                    }
+                }
+            }
+        }
+    }
+
+    out.validate()?;
+    Ok((
+        out,
+        SliceHoistReport {
+            demanded_rows,
+            narrowed_nodes,
+            narrowed_tensors,
+            hoisted_above_lm_head,
+            boundary_nodes: boundary_set.into_iter().collect(),
+        },
+    ))
+}
+
+#[cfg(test)]
+mod slice_hoist_tests {
+    use super::*;
+    use crate::graph::{
+        DType, Shape,
+        models::{GraphBuildOptions, build_transformer_graph},
+        planner::plan_memory,
+        solver::model_config_preset,
+    };
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Tests both Llama3-8B prefill arena shrinkage and multi-consumer boundary guard."
+    )]
+    fn hoist_tail_demand_slice_shrinks_prefill_logits_arena_and_preserves_multi_use_boundaries() {
+        let crate::ModelConfig::Transformer(_, llama_cfg) =
+            model_config_preset("llama3-8b").expect("llama3-8b preset")
+        else {
+            panic!("expected transformer");
+        };
+        let graph =
+            build_transformer_graph(&llama_cfg, &GraphBuildOptions::default()).expect("llama");
+
+        let before_plan = plan_memory(&graph, 1, 2048, 256).expect("plan before");
+        let (hoisted, report) = hoist_tail_demand_slice(&graph, 1).expect("hoist slice");
+        let after_plan = plan_memory(&hoisted, 1, 2048, 256).expect("plan after");
+
+        assert!(report.hoisted_above_lm_head);
+        assert!(report.narrowed_nodes.len() >= 2);
+        assert!(
+            !report.boundary_nodes.is_empty(),
+            "must stop cleanly at cross-token attention boundary"
+        );
+        // Narrowing logits from [2048, 128256] -> [1, 128256] cuts prefill activation memory massively!
+        assert!(
+            after_plan.arena_bytes < before_plan.arena_bytes,
+            "expected arena_bytes to shrink: before={} after={}",
+            before_plan.arena_bytes,
+            after_plan.arena_bytes
+        );
+
+        // Multi-consumer live boundary test: adding an external full-seq output on a shared
+        // pre-lm_head hidden tensor must block narrowing of that producer.
+        let mut g2 = ModelGraph::new("live_boundary_guard");
+        let x = g2.add_input(
+            "x",
+            DType::Bf16,
+            Shape::new([Dim::BatchSeq, Dim::Const(64)]),
+        );
+        let w_norm = g2.add_weight("wn", DType::Bf16, Shape::new([Dim::Const(64)]), None);
+        let w_lm = g2.add_weight(
+            "wlm",
+            DType::Bf16,
+            Shape::new([Dim::Const(1024), Dim::Const(64)]),
+            None,
+        );
+        let h_shared = g2.add_activation(
+            "h_shared",
+            DType::Bf16,
+            Shape::new([Dim::BatchSeq, Dim::Const(64)]),
+        );
+        let side_out = g2.add_activation(
+            "side_full_seq",
+            DType::Bf16,
+            Shape::new([Dim::BatchSeq, Dim::Const(64)]),
+        );
+        let logits = g2.add_activation(
+            "logits",
+            DType::Bf16,
+            Shape::new([Dim::BatchSeq, Dim::Const(1024)]),
+        );
+        let kv = g2.add_kv_cache(
+            "kv",
+            DType::Bf16,
+            Shape::new([
+                Dim::Batch,
+                Dim::Const(2),
+                Dim::Const(1),
+                Dim::SeqLen,
+                Dim::Const(64),
+            ]),
+        );
+        let n_norm = g2.add_node(
+            OpKind::RmsNorm {
+                eps: 1e-6,
+                one_plus_weight: false,
+            },
+            vec![x, w_norm],
+            vec![h_shared],
+            Some(0),
+            "final_norm",
+        );
+        // External cross-token consumer keeps `h_shared` demanded at full BatchSeq!
+        g2.add_node(
+            OpKind::Sdpa {
+                num_q_heads: 1,
+                num_kv_heads: 1,
+                head_dim: 64,
+                causal: true,
+                sliding_window: None,
+                kv_dtype: DType::Bf16,
+                varlen: false,
+            },
+            vec![h_shared, h_shared, h_shared, kv],
+            vec![side_out],
+            Some(0),
+            "side_attn",
+        );
+        let n_lm = g2.add_node(
+            OpKind::LmHead {
+                vocab_size: 1024,
+                hidden_size: 64,
+                weight_dtype: DType::Bf16,
+            },
+            vec![h_shared, w_lm],
+            vec![logits],
+            None,
+            "lm_head",
+        );
+        g2.outputs.push(logits);
+        g2.outputs.push(side_out);
+
+        let (_, rep2) = hoist_tail_demand_slice(&g2, 1).expect("hoist guard");
+        assert!(rep2.narrowed_nodes.contains(&n_lm));
+        assert!(
+            !rep2.narrowed_nodes.contains(&n_norm),
+            "final_norm must NOT be narrowed while side_attn reads h_shared at full BatchSeq"
+        );
     }
 }

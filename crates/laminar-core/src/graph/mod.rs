@@ -42,7 +42,8 @@ pub use coopt::{
     coopt_model_preset,
 };
 pub use distributed::{
-    DistributedConfig, DistributedGraphReport, ShardingStrategy, apply_distributed_pass,
+    DistributedConfig, DistributedGraphReport, LiveCutTensor, ShardingStrategy, StageCutTransport,
+    WeightShardKind, WeightShardSpec, apply_distributed_pass,
 };
 pub use exec::{
     CustomCpuFn, GraphBackend, GraphInputs, GraphOutputs, ReferenceCpuBackend, TensorData,
@@ -53,7 +54,8 @@ pub use ir::{
     StreamId, TensorDesc, TensorId,
 };
 pub use lowering::{
-    BackendCaps, BackendProfile, OptimizationReport, fuse_pointwise_chains, optimize_graph,
+    BackendCaps, BackendProfile, OptimizationReport, SliceHoistReport, fuse_pointwise_chains,
+    hoist_tail_demand_slice, optimize_graph,
 };
 pub use models::{
     GraphBuildOptions, build_inkling2_graph, build_model_graph, build_qwen4_graph,

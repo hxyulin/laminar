@@ -27,6 +27,12 @@ pub enum ShardingStrategy {
     TensorParallel,
     /// 2D Hybrid Data Parallel × Tensor Parallel (`dp * tp == world_size`).
     HybridDpTp { dp: usize, tp: usize },
+    /// Pipeline Parallelism across `stages` sequential layer partitions with automatic multi-stream
+    /// live-cut transport derivation (captures every live residual stream across each cut).
+    PipelineParallel { stages: usize },
+    /// Expert Parallelism partitioning routed MoE experts across `ep` ranks with unified loader
+    /// shard maps and `StreamId::COMM` combine collectives.
+    ExpertParallel { ep: usize },
 }
 
 /// Configuration for [`apply_distributed_pass`].
@@ -91,6 +97,88 @@ impl DistributedConfig {
             bucket_bytes: default_bucket_bytes(),
         }
     }
+
+    /// Creates a Pipeline Parallel configuration across `stages` stages (`world_size == stages`).
+    #[must_use]
+    pub const fn pipeline_parallel(stages: usize, rank: usize) -> Self {
+        Self {
+            world_size: stages,
+            rank,
+            strategy: ShardingStrategy::PipelineParallel { stages },
+            bucket_bytes: default_bucket_bytes(),
+        }
+    }
+
+    /// Creates an Expert Parallel configuration partitioning MoE experts across `ep` ranks.
+    #[must_use]
+    pub const fn expert_parallel(ep: usize, rank: usize) -> Self {
+        Self {
+            world_size: ep,
+            rank,
+            strategy: ShardingStrategy::ExpertParallel { ep },
+            bucket_bytes: default_bucket_bytes(),
+        }
+    }
+}
+
+/// One live tensor crossing a Pipeline Parallel stage boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveCutTensor {
+    /// Tensor identifier live across the stage cut.
+    pub tensor_id: TensorId,
+    /// Human-readable tensor name.
+    pub name: String,
+    /// Element dtype.
+    pub dtype: super::ir::DType,
+    /// Symbolic tensor shape.
+    pub shape: Shape,
+}
+
+/// Transport descriptor for one Pipeline Parallel stage cut (`from_stage -> to_stage`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageCutTransport {
+    /// Upstream pipeline stage index.
+    pub from_stage: usize,
+    /// Downstream pipeline stage index.
+    pub to_stage: usize,
+    /// Last node index belonging to `from_stage` (or upstream).
+    pub cut_after_node: NodeId,
+    /// All activation/input tensors live across this stage cut (including multi-stream residuals).
+    pub live_tensors: Vec<LiveCutTensor>,
+}
+
+/// Weight sharding axis/slice rule shared between execution kernels and safetensors weight loaders.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WeightShardKind {
+    /// Full parameter replicated on every rank.
+    Replicated,
+    /// Output-dimension (row-major axis 0) shard for column-parallel linear projections.
+    ColumnParallel,
+    /// Input-dimension (row-major axis 1) shard for row-parallel linear projections.
+    RowParallel,
+    /// Contiguous routed-expert slice `[start_expert..end_expert)` for Expert Parallelism.
+    ExpertRange {
+        start_expert: usize,
+        end_expert: usize,
+        total_experts: usize,
+    },
+}
+
+/// Loader-reusable per-parameter sharding descriptor emitted alongside distributed graph passes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeightShardSpec {
+    /// Safetensors checkpoint key or tensor name.
+    pub weight_key: String,
+    /// Sharding rule.
+    pub kind: WeightShardKind,
+    /// Sharded tensor axis (`Some(0)` for column/expert, `Some(1)` for row, `None` for replicated).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard_axis: Option<usize>,
+    /// Total shard count across the parallel group.
+    pub num_shards: usize,
+    /// Rank's shard index (`0 .. num_shards`).
+    pub rank_shard: usize,
 }
 
 /// Summary report returned by [`apply_distributed_pass`].
@@ -110,6 +198,12 @@ pub struct DistributedGraphReport {
     pub reduce_scatter_count: usize,
     /// Parameter tensors sharded (mapping weight name -> sharded dim0 factor).
     pub sharded_params: BTreeMap<String, usize>,
+    /// Pipeline Parallel stage-cut live-tensor transport descriptors (non-empty for PP).
+    #[serde(default)]
+    pub stage_cuts: Vec<StageCutTransport>,
+    /// Unified weight-loader shard map (non-empty for TP and EP).
+    #[serde(default)]
+    pub weight_shards: Vec<WeightShardSpec>,
 }
 
 /// Applies the requested SPMD sharding pass (`DDP`, `ZeRO-2`, `FSDP`, `TP`, or `HybridDpTp`)
@@ -135,6 +229,8 @@ pub fn apply_distributed_pass(
             all_gather_count: 0,
             reduce_scatter_count: 0,
             sharded_params: BTreeMap::new(),
+            stage_cuts: Vec::new(),
+            weight_shards: Vec::new(),
         });
     }
 
@@ -142,7 +238,23 @@ pub fn apply_distributed_pass(
         ShardingStrategy::DataParallel => apply_ddp(graph, cfg.world_size),
         ShardingStrategy::Zero2 => apply_zero_or_fsdp(graph, cfg.world_size, false),
         ShardingStrategy::Fsdp => apply_zero_or_fsdp(graph, cfg.world_size, true),
-        ShardingStrategy::TensorParallel => apply_tp(graph, cfg.world_size),
+        ShardingStrategy::TensorParallel => apply_tp(graph, cfg.world_size, cfg.rank),
+        ShardingStrategy::PipelineParallel { stages } => {
+            ensure!(
+                stages >= 1 && stages == cfg.world_size,
+                "PipelineParallel requires stages ({stages}) == world_size ({})",
+                cfg.world_size
+            );
+            apply_pp(graph, stages)
+        }
+        ShardingStrategy::ExpertParallel { ep } => {
+            ensure!(
+                ep >= 1 && ep == cfg.world_size,
+                "ExpertParallel requires ep ({ep}) == world_size ({})",
+                cfg.world_size
+            );
+            apply_ep(graph, ep, cfg.rank)
+        }
         ShardingStrategy::HybridDpTp { dp, tp } => {
             ensure!(
                 dp >= 1 && tp >= 1 && dp * tp == cfg.world_size,
@@ -150,7 +262,7 @@ pub fn apply_distributed_pass(
                 cfg.world_size
             );
             let tp_rep = if tp > 1 {
-                apply_tp(graph, tp)?
+                apply_tp(graph, tp, cfg.rank % tp)?
             } else {
                 DistributedGraphReport {
                     graph: graph.clone(),
@@ -160,6 +272,8 @@ pub fn apply_distributed_pass(
                     all_gather_count: 0,
                     reduce_scatter_count: 0,
                     sharded_params: BTreeMap::new(),
+                    stage_cuts: Vec::new(),
+                    weight_shards: Vec::new(),
                 }
             };
             let mut dp_rep = if dp > 1 {
@@ -171,6 +285,7 @@ pub fn apply_distributed_pass(
             dp_rep.world_size = cfg.world_size;
             dp_rep.all_reduce_count += tp_rep.all_reduce_count;
             dp_rep.sharded_params.extend(tp_rep.sharded_params);
+            dp_rep.weight_shards = tp_rep.weight_shards;
             Ok(dp_rep)
         }
     }
@@ -266,6 +381,8 @@ fn apply_ddp(graph: &ModelGraph, world_size: usize) -> anyhow::Result<Distribute
         all_gather_count: 0,
         reduce_scatter_count: 0,
         sharded_params: BTreeMap::new(),
+        stage_cuts: Vec::new(),
+        weight_shards: Vec::new(),
     })
 }
 
@@ -411,6 +528,8 @@ fn apply_zero_or_fsdp(
         all_gather_count,
         reduce_scatter_count,
         sharded_params,
+        stage_cuts: Vec::new(),
+        weight_shards: Vec::new(),
     })
 }
 
@@ -433,7 +552,11 @@ fn is_row_parallel_label(label: &str) -> bool {
     clippy::too_many_lines,
     reason = "Megatron-style Tensor Parallel pass handles column/row linear sharding, attention head partitioning, and AllReduce insertion"
 )]
-fn apply_tp(graph: &ModelGraph, world_size: usize) -> anyhow::Result<DistributedGraphReport> {
+fn apply_tp(
+    graph: &ModelGraph,
+    world_size: usize,
+    rank: usize,
+) -> anyhow::Result<DistributedGraphReport> {
     let mut out = ModelGraph {
         name: format!("{}_tp{world_size}", graph.name),
         tensors: graph.tensors.clone(),
@@ -444,6 +567,7 @@ fn apply_tp(graph: &ModelGraph, world_size: usize) -> anyhow::Result<Distributed
 
     let mut all_reduce_count = 0usize;
     let mut sharded_params: BTreeMap<String, usize> = BTreeMap::new();
+    let mut weight_shards: Vec<WeightShardSpec> = Vec::new();
     let mut tensor_remap: HashMap<TensorId, TensorId> = HashMap::new();
 
     for node in &graph.nodes {
@@ -479,13 +603,18 @@ fn apply_tp(graph: &ModelGraph, world_size: usize) -> anyhow::Result<Distributed
                     if let Some(&w_id) = new_node.inputs.get(1) {
                         let wdesc = &mut out.tensors[w_id.index()];
                         wdesc.shape = shard_leading_dim(&wdesc.shape, world_size);
-                        sharded_params.insert(
-                            wdesc
-                                .weight_key
-                                .clone()
-                                .unwrap_or_else(|| wdesc.name.clone()),
-                            world_size,
-                        );
+                        let key = wdesc
+                            .weight_key
+                            .clone()
+                            .unwrap_or_else(|| wdesc.name.clone());
+                        sharded_params.insert(key.clone(), world_size);
+                        weight_shards.push(WeightShardSpec {
+                            weight_key: key,
+                            kind: WeightShardKind::ColumnParallel,
+                            shard_axis: Some(0),
+                            num_shards: world_size,
+                            rank_shard: rank,
+                        });
                     }
                     if let Some(&o_id) = new_node.outputs.first() {
                         let odesc = &mut out.tensors[o_id.index()];
@@ -500,13 +629,18 @@ fn apply_tp(graph: &ModelGraph, world_size: usize) -> anyhow::Result<Distributed
                         if let Some(Dim::Const(last)) = wdesc.shape.0.last_mut() {
                             *last /= world_size;
                         }
-                        sharded_params.insert(
-                            wdesc
-                                .weight_key
-                                .clone()
-                                .unwrap_or_else(|| wdesc.name.clone()),
-                            world_size,
-                        );
+                        let key = wdesc
+                            .weight_key
+                            .clone()
+                            .unwrap_or_else(|| wdesc.name.clone());
+                        sharded_params.insert(key.clone(), world_size);
+                        weight_shards.push(WeightShardSpec {
+                            weight_key: key,
+                            kind: WeightShardKind::RowParallel,
+                            shard_axis: Some(1),
+                            num_shards: world_size,
+                            rank_shard: rank,
+                        });
                     }
                     needs_post_allreduce = true;
                 }
@@ -572,5 +706,358 @@ fn apply_tp(graph: &ModelGraph, world_size: usize) -> anyhow::Result<Distributed
         all_gather_count: 0,
         reduce_scatter_count: 0,
         sharded_params,
+        stage_cuts: Vec::new(),
+        weight_shards,
     })
+}
+
+/// Derives balanced Pipeline Parallel stage cuts and collects **every** activation/input tensor
+/// live across each cut (including multi-stream residuals such as Hyper-Connections or MUDD).
+fn apply_pp(graph: &ModelGraph, stages: usize) -> anyhow::Result<DistributedGraphReport> {
+    graph.validate()?;
+    let mut out = graph.clone();
+    out.name = format!("{}_pp{stages}", graph.name);
+
+    let mut distinct_layers: Vec<usize> = graph.nodes.iter().filter_map(|n| n.layer).collect();
+    distinct_layers.sort_unstable();
+    distinct_layers.dedup();
+
+    // Assign each node to a pipeline stage in `0..stages`.
+    let mut node_stage: Vec<usize> = Vec::with_capacity(graph.nodes.len());
+    if distinct_layers.len() >= stages {
+        let mut layer_to_stage: HashMap<usize, usize> = HashMap::new();
+        for (idx, &layer) in distinct_layers.iter().enumerate() {
+            let st = (idx * stages) / distinct_layers.len();
+            layer_to_stage.insert(layer, st.min(stages - 1));
+        }
+        let mut seen_any_layer = false;
+        for node in &graph.nodes {
+            if let Some(layer) = node.layer {
+                seen_any_layer = true;
+                node_stage.push(layer_to_stage[&layer]);
+            } else {
+                node_stage.push(if seen_any_layer { stages - 1 } else { 0 });
+            }
+        }
+    } else {
+        let total = graph.nodes.len().max(1);
+        for idx in 0..graph.nodes.len() {
+            node_stage.push(((idx * stages) / total).min(stages - 1));
+        }
+    }
+
+    // Track defining stage for every activation/input tensor.
+    let mut def_stage: HashMap<TensorId, usize> = HashMap::new();
+    for &inp in &graph.inputs {
+        def_stage.insert(inp, 0);
+    }
+    for (idx, node) in graph.nodes.iter().enumerate() {
+        let st = node_stage[idx];
+        for &oid in &node.outputs {
+            def_stage.insert(oid, st);
+        }
+    }
+
+    let mut stage_cuts = Vec::with_capacity(stages.saturating_sub(1));
+    for cut in 0..(stages.saturating_sub(1)) {
+        let last_upstream = node_stage
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|&(_, &st)| st <= cut)
+            .map_or(NodeId(0), |(i, _)| {
+                NodeId(u32::try_from(i).expect("node index fits u32"))
+            });
+
+        let mut live_ids: Vec<TensorId> = Vec::new();
+        let mut seen: HashSet<TensorId> = HashSet::new();
+        for (idx, node) in graph.nodes.iter().enumerate() {
+            if node_stage[idx] <= cut {
+                continue;
+            }
+            for &tid in &node.inputs {
+                let desc = graph.tensor(tid);
+                if !matches!(desc.kind, BufferKind::Activation | BufferKind::Input) {
+                    continue;
+                }
+                if def_stage.get(&tid).copied().unwrap_or(0) <= cut && seen.insert(tid) {
+                    live_ids.push(tid);
+                }
+            }
+        }
+        live_ids.sort_by_key(|t| t.0);
+        let live_tensors = live_ids
+            .into_iter()
+            .map(|tid| {
+                let desc = graph.tensor(tid);
+                LiveCutTensor {
+                    tensor_id: tid,
+                    name: desc.name.clone(),
+                    dtype: desc.dtype,
+                    shape: desc.shape.clone(),
+                }
+            })
+            .collect();
+        stage_cuts.push(StageCutTransport {
+            from_stage: cut,
+            to_stage: cut + 1,
+            cut_after_node: last_upstream,
+            live_tensors,
+        });
+    }
+
+    Ok(DistributedGraphReport {
+        graph: out,
+        strategy: ShardingStrategy::PipelineParallel { stages },
+        world_size: stages,
+        all_reduce_count: 0,
+        all_gather_count: 0,
+        reduce_scatter_count: 0,
+        sharded_params: BTreeMap::new(),
+        stage_cuts,
+        weight_shards: Vec::new(),
+    })
+}
+
+/// Applies Expert Parallelism across `ep` ranks: shards each routed `MoeExpertFfn` layer's expert
+/// dimension `num_experts -> num_experts / ep`, records reusable [`WeightShardSpec::ExpertRange`]
+/// slices, and inserts `AllReduce` combine collectives on [`StreamId::COMM`].
+fn apply_ep(graph: &ModelGraph, ep: usize, rank: usize) -> anyhow::Result<DistributedGraphReport> {
+    let mut out = ModelGraph {
+        name: format!("{}_ep{ep}", graph.name),
+        tensors: graph.tensors.clone(),
+        nodes: Vec::with_capacity(graph.nodes.len() + 32),
+        inputs: graph.inputs.clone(),
+        outputs: graph.outputs.clone(),
+    };
+
+    let mut all_reduce_count = 0usize;
+    let mut sharded_params: BTreeMap<String, usize> = BTreeMap::new();
+    let mut weight_shards: Vec<WeightShardSpec> = Vec::new();
+
+    for node in &graph.nodes {
+        let mut new_node = node.clone();
+        let mut needs_combine_allreduce = false;
+
+        if let OpKind::MoeExpertFfn { num_experts, .. } = &mut new_node.op
+            && *num_experts >= ep
+            && (*num_experts).is_multiple_of(ep)
+        {
+            let total_experts = *num_experts;
+            let local_experts = total_experts / ep;
+            let start_expert = rank * local_experts;
+            let end_expert = start_expert + local_experts;
+            *num_experts = local_experts;
+
+            // inputs = [x, indices, weights, experts_weight]
+            if let Some(&w_id) = new_node.inputs.get(3) {
+                let wdesc = &mut out.tensors[w_id.index()];
+                wdesc.shape = shard_leading_dim(&wdesc.shape, ep);
+                let key = wdesc
+                    .weight_key
+                    .clone()
+                    .unwrap_or_else(|| wdesc.name.clone());
+                sharded_params.insert(key.clone(), ep);
+                weight_shards.push(WeightShardSpec {
+                    weight_key: key,
+                    kind: WeightShardKind::ExpertRange {
+                        start_expert,
+                        end_expert,
+                        total_experts,
+                    },
+                    shard_axis: Some(0),
+                    num_shards: ep,
+                    rank_shard: rank,
+                });
+            }
+            needs_combine_allreduce = true;
+        }
+
+        if needs_combine_allreduce && let Some(&orig_out) = new_node.outputs.first() {
+            let odesc = out.tensor(orig_out).clone();
+            let partial = out.add_activation(
+                format!("{}.ep_partial", odesc.name),
+                odesc.dtype,
+                odesc.shape,
+            );
+            new_node.outputs[0] = partial;
+            new_node.id = NodeId(u32::try_from(out.nodes.len()).expect("node count fits u32"));
+            out.nodes.push(new_node);
+
+            out.add_node_on_stream(
+                OpKind::AllReduce { world_size: ep },
+                vec![partial],
+                vec![orig_out],
+                node.layer,
+                StreamId::COMM,
+                format!("{}_ep_combine_allreduce", node.label),
+            );
+            all_reduce_count += 1;
+            continue;
+        }
+
+        new_node.id = NodeId(u32::try_from(out.nodes.len()).expect("node count fits u32"));
+        out.nodes.push(new_node);
+    }
+
+    out.validate()?;
+    Ok(DistributedGraphReport {
+        graph: out,
+        strategy: ShardingStrategy::ExpertParallel { ep },
+        world_size: ep,
+        all_reduce_count,
+        all_gather_count: 0,
+        reduce_scatter_count: 0,
+        sharded_params,
+        stage_cuts: Vec::new(),
+        weight_shards,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::{
+        DType,
+        models::{GraphBuildOptions, build_qwen4_graph},
+        solver::model_config_preset,
+    };
+
+    #[test]
+    fn pipeline_parallel_captures_multi_stream_live_cuts_on_qwen4_and_synthetic() {
+        // Synthetic 2-stream Hyper-Connection graph across 2 layers: BOTH residual streams must
+        // appear in the stage 0 -> 1 cut transport descriptor.
+        let mut graph = ModelGraph::new("two_stream_hc");
+        let stream_a = graph.add_input(
+            "stream_a",
+            DType::Bf16,
+            Shape::new([Dim::BatchSeq, Dim::Const(32)]),
+        );
+        let stream_b = graph.add_input(
+            "stream_b",
+            DType::Bf16,
+            Shape::new([Dim::BatchSeq, Dim::Const(32)]),
+        );
+        let w0 = graph.add_weight(
+            "w0",
+            DType::Bf16,
+            Shape::new([Dim::Const(32), Dim::Const(32)]),
+            None,
+        );
+        let w1 = graph.add_weight(
+            "w1",
+            DType::Bf16,
+            Shape::new([Dim::Const(32), Dim::Const(32)]),
+            None,
+        );
+        let a1 = graph.add_activation(
+            "a1",
+            DType::Bf16,
+            Shape::new([Dim::BatchSeq, Dim::Const(32)]),
+        );
+        let b1 = graph.add_activation(
+            "b1",
+            DType::Bf16,
+            Shape::new([Dim::BatchSeq, Dim::Const(32)]),
+        );
+        let out_act = graph.add_activation(
+            "out",
+            DType::Bf16,
+            Shape::new([Dim::BatchSeq, Dim::Const(32)]),
+        );
+
+        graph.add_node(
+            OpKind::Linear {
+                in_features: 32,
+                out_features: 32,
+                weight_dtype: DType::Bf16,
+                has_bias: false,
+            },
+            vec![stream_a, w0],
+            vec![a1],
+            Some(0),
+            "l0_a",
+        );
+        graph.add_node(
+            OpKind::Linear {
+                in_features: 32,
+                out_features: 32,
+                weight_dtype: DType::Bf16,
+                has_bias: false,
+            },
+            vec![stream_b, w1],
+            vec![b1],
+            Some(0),
+            "l0_b",
+        );
+        graph.add_node(
+            OpKind::Add,
+            vec![a1, b1],
+            vec![out_act],
+            Some(1),
+            "l1_merge",
+        );
+        graph.outputs.push(out_act);
+
+        let pp = apply_distributed_pass(&graph, &DistributedConfig::pipeline_parallel(2, 0))
+            .expect("pp2");
+        assert_eq!(pp.stage_cuts.len(), 1);
+        assert_eq!(pp.stage_cuts[0].from_stage, 0);
+        assert_eq!(pp.stage_cuts[0].to_stage, 1);
+        let live_names: Vec<&str> = pp.stage_cuts[0]
+            .live_tensors
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(live_names, vec!["a1", "b1"]);
+
+        // Real Qwen4-35B-A3B across 4 pipeline stages: 3 stage cuts, each with live boundary tensors.
+        let crate::ModelConfig::Qwen4Moe(qwen4_cfg) =
+            model_config_preset("qwen4-35b-a3b").expect("qwen4 preset")
+        else {
+            panic!("expected qwen4");
+        };
+        let qwen4_graph =
+            build_qwen4_graph(&qwen4_cfg, &GraphBuildOptions::default()).expect("qwen4");
+        let q4_pp =
+            apply_distributed_pass(&qwen4_graph, &DistributedConfig::pipeline_parallel(4, 0))
+                .expect("qwen4 pp4");
+        assert_eq!(q4_pp.stage_cuts.len(), 3);
+        for cut in &q4_pp.stage_cuts {
+            assert!(
+                !cut.live_tensors.is_empty(),
+                "PP cut {}->{} must carry live activations",
+                cut.from_stage,
+                cut.to_stage
+            );
+        }
+    }
+
+    #[test]
+    fn expert_parallel_shards_qwen4_experts_and_emits_loader_shard_map() {
+        let crate::ModelConfig::Qwen4Moe(qwen4_cfg) =
+            model_config_preset("qwen4-35b-a3b").expect("qwen4 preset")
+        else {
+            panic!("expected qwen4");
+        };
+        let qwen4_graph =
+            build_qwen4_graph(&qwen4_cfg, &GraphBuildOptions::default()).expect("qwen4");
+        let ep4 = apply_distributed_pass(&qwen4_graph, &DistributedConfig::expert_parallel(4, 2))
+            .expect("qwen4 ep4 rank 2");
+        assert_eq!(ep4.all_reduce_count, qwen4_cfg.num_hidden_layers);
+        assert_eq!(ep4.weight_shards.len(), qwen4_cfg.num_hidden_layers);
+        for shard in &ep4.weight_shards {
+            assert_eq!(shard.shard_axis, Some(0));
+            assert_eq!(shard.num_shards, 4);
+            assert_eq!(shard.rank_shard, 2);
+            assert_eq!(
+                shard.kind,
+                WeightShardKind::ExpertRange {
+                    start_expert: 128,
+                    end_expert: 192,
+                    total_experts: 256,
+                }
+            );
+        }
+    }
 }
