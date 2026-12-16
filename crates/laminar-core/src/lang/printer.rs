@@ -1003,6 +1003,7 @@ const fn format_mma_inst(mma: MmaInst) -> &'static str {
         MmaInst::None => "none",
         MmaInst::CudaM16n8k16Bf16 => "cuda_m16n8k16_bf16",
         MmaInst::CudaM16n8k16F16 => "cuda_m16n8k16_f16",
+        MmaInst::CudaM16n8k32Int8 => "cuda_m16n8k32_int8",
         MmaInst::CudaMxf4Nvf4Sm120 => "cuda_mxf4nvf4_sm120",
         MmaInst::CudaMxf8Sm120 => "cuda_mxf8_sm120",
         MmaInst::MetalSimdgroup8x8 => "metal_simdgroup_8x8",

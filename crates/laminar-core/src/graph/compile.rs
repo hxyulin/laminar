@@ -562,6 +562,7 @@ pub const fn block_quant_for_target(dtype: DType, arch: TargetArch) -> BlockQuan
             TargetArch::CudaSm89 | TargetArch::CudaSm120a => BlockQuantSpec::q4_g32(),
         },
         DType::Fp8E4m3 => BlockQuantSpec::fp8(),
+        DType::Int8 => BlockQuantSpec::int8(),
         DType::Bf16 => BlockQuantSpec::bf16(),
         DType::F16 => BlockQuantSpec::f16(),
         DType::F32 | DType::I32 | DType::U32 | DType::U64 => BlockQuantSpec::f32(),

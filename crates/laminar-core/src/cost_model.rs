@@ -326,10 +326,12 @@ pub fn peak_tflops_for(target: &TargetSpec, mma: MmaInst) -> f64 {
         TargetArch::CudaSm120a => match mma {
             MmaInst::CudaMxf4Nvf4Sm120 if target.native_fp4_mma => sm * 9.8,
             MmaInst::CudaMxf8Sm120 if target.native_fp8_mma => sm * 4.9,
+            MmaInst::CudaM16n8k32Int8 => sm * 4.93,
             MmaInst::CudaM16n8k16Bf16 | MmaInst::CudaM16n8k16F16 => sm * 2.45,
             _ => sm * 0.62,
         },
         TargetArch::CudaSm89 => match mma {
+            MmaInst::CudaM16n8k32Int8 => sm * 5.16,
             MmaInst::CudaM16n8k16Bf16 | MmaInst::CudaM16n8k16F16 => sm * 2.58,
             _ => sm * 0.64,
         },
@@ -588,6 +590,7 @@ pub fn quant_encoding_bytes(enc: QuantEncoding, elems: usize) -> u64 {
         | QuantEncoding::Bf16
         | QuantEncoding::F16
         | QuantEncoding::Fp8E4m3
+        | QuantEncoding::Int8
         | QuantEncoding::I32
         | QuantEncoding::U32
         | QuantEncoding::U64 => 0,

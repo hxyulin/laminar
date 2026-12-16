@@ -609,6 +609,7 @@ const fn cuda_rust_elem_type(enc: QuantEncoding) -> &'static str {
         | QuantEncoding::Mxfp8
         | QuantEncoding::Nvfp4
         | QuantEncoding::Int4G32 => "u8",
+        QuantEncoding::Int8 => "i8",
         QuantEncoding::Int4G64 | QuantEncoding::U32 => "u32",
         QuantEncoding::U64 => "u64",
         QuantEncoding::I32 => "i32",

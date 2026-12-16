@@ -28,6 +28,8 @@ pub enum QuantFormat {
     Q4G32,
     /// OCP FP8 E4M3 without block scales.
     Fp8E4m3,
+    /// Signed 8-bit integer (`int8_t`) for full-rate INT8 Tensor Core (`m16n8k32`) and `dp4a` execution.
+    Int8,
     /// Brain floating point 16-bit (`bfloat16`).
     Bf16,
     /// IEEE-754 16-bit floating point (`half`).
@@ -43,7 +45,7 @@ impl QuantFormat {
         match self {
             Self::F32 => 32,
             Self::Bf16 | Self::F16 => 16,
-            Self::Fp8E4m3 | Self::Mxfp8 => 8,
+            Self::Fp8E4m3 | Self::Mxfp8 | Self::Int8 => 8,
             Self::Nvfp4 | Self::Q4G64 | Self::Q4G32 => 4,
         }
     }
@@ -57,6 +59,7 @@ impl QuantFormat {
             Self::Q4G64 => "q4_g64",
             Self::Q4G32 => "q4_g32",
             Self::Fp8E4m3 => "fp8_e4m3",
+            Self::Int8 => "int8",
             Self::Bf16 => "bf16",
             Self::F16 => "f16",
             Self::F32 => "f32",
@@ -72,6 +75,7 @@ impl QuantFormat {
             Self::Q4G64 => BlockQuantSpec::q4_g64(),
             Self::Q4G32 => BlockQuantSpec::q4_g32(),
             Self::Fp8E4m3 => BlockQuantSpec::fp8(),
+            Self::Int8 => BlockQuantSpec::int8(),
             Self::Bf16 => BlockQuantSpec::bf16(),
             Self::F16 => BlockQuantSpec::f16(),
             Self::F32 => BlockQuantSpec::f32(),
@@ -95,11 +99,12 @@ impl FromStr for QuantFormat {
             "q4_g64" | "int4_g64" => Ok(Self::Q4G64),
             "q4_g32" | "int4_g32" => Ok(Self::Q4G32),
             "fp8_e4m3" | "fp8" => Ok(Self::Fp8E4m3),
+            "int8" | "i8" => Ok(Self::Int8),
             "bf16" => Ok(Self::Bf16),
             "f16" | "fp16" => Ok(Self::F16),
             "f32" | "fp32" => Ok(Self::F32),
             other => bail!(
-                "unknown quant format {other:?}; expected nvfp4, mxfp8, q4_g64, q4_g32, fp8_e4m3, bf16, f16, or f32"
+                "unknown quant format {other:?}; expected nvfp4, mxfp8, q4_g64, q4_g32, fp8_e4m3, int8, bf16, f16, or f32"
             ),
         }
     }
@@ -232,6 +237,18 @@ impl BlockQuantSpec {
         }
     }
 
+    /// Ungrouped signed 8-bit integer (`int8_t`).
+    #[must_use]
+    pub const fn int8() -> Self {
+        Self {
+            format: QuantFormat::Int8,
+            group_size: 1,
+            scale_dtype: ScaleDType::None,
+            has_global_scale: false,
+            soa_scales: false,
+        }
+    }
+
     /// Dense BF16 (`bfloat16`).
     #[must_use]
     pub const fn bf16() -> Self {
@@ -293,7 +310,11 @@ impl BlockQuantSpec {
                 group_size == 32,
                 "BlockQuant<q4_g32, {group_size}>: Q4G32 requires group_size = 32"
             ),
-            QuantFormat::Fp8E4m3 | QuantFormat::Bf16 | QuantFormat::F16 | QuantFormat::F32 => {
+            QuantFormat::Fp8E4m3
+            | QuantFormat::Int8
+            | QuantFormat::Bf16
+            | QuantFormat::F16
+            | QuantFormat::F32 => {
                 ensure!(
                     group_size == 1,
                     "BlockQuant<{format}, {group_size}>: ungrouped format `{format}` requires group_size = 1"
@@ -358,6 +379,7 @@ impl BlockQuantSpec {
             QuantFormat::Q4G64 => QuantEncoding::Int4G64,
             QuantFormat::Q4G32 => QuantEncoding::Int4G32,
             QuantFormat::Fp8E4m3 => QuantEncoding::Fp8E4m3,
+            QuantFormat::Int8 => QuantEncoding::Int8,
             QuantFormat::Bf16 => QuantEncoding::Bf16,
             QuantFormat::F16 => QuantEncoding::F16,
             QuantFormat::F32 => QuantEncoding::F32,
@@ -374,6 +396,7 @@ impl BlockQuantSpec {
             QuantEncoding::Int4G64 => Some(Self::q4_g64()),
             QuantEncoding::Int4G32 => Some(Self::q4_g32()),
             QuantEncoding::Fp8E4m3 => Some(Self::fp8()),
+            QuantEncoding::Int8 => Some(Self::int8()),
             QuantEncoding::Bf16 => Some(Self::bf16()),
             QuantEncoding::F16 => Some(Self::f16()),
             QuantEncoding::F32 => Some(Self::f32()),
@@ -389,6 +412,7 @@ impl BlockQuantSpec {
             QuantFormat::Mxfp8 => DType::Mxfp8,
             QuantFormat::Q4G64 | QuantFormat::Q4G32 => DType::Int4,
             QuantFormat::Fp8E4m3 => DType::Fp8E4m3,
+            QuantFormat::Int8 => DType::Int8,
             QuantFormat::Bf16 => DType::Bf16,
             QuantFormat::F16 => DType::F16,
             QuantFormat::F32 => DType::F32,
@@ -404,6 +428,7 @@ impl BlockQuantSpec {
             DType::Mxfp8 => Some(Self::mxfp8()),
             DType::Int4 => Some(Self::q4_g32()),
             DType::Fp8E4m3 => Some(Self::fp8()),
+            DType::Int8 => Some(Self::int8()),
             DType::Bf16 => Some(Self::bf16()),
             DType::F16 => Some(Self::f16()),
             DType::F32 => Some(Self::f32()),

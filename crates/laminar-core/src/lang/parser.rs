@@ -2563,6 +2563,7 @@ impl Parser {
             "none" => Ok(MmaInst::None),
             "cuda_m16n8k16_bf16" => Ok(MmaInst::CudaM16n8k16Bf16),
             "cuda_m16n8k16_f16" => Ok(MmaInst::CudaM16n8k16F16),
+            "cuda_m16n8k32_int8" => Ok(MmaInst::CudaM16n8k32Int8),
             "cuda_mxf4nvf4_sm120" => Ok(MmaInst::CudaMxf4Nvf4Sm120),
             "cuda_mxf8_sm120" => Ok(MmaInst::CudaMxf8Sm120),
             "metal_simdgroup_8x8" => Ok(MmaInst::MetalSimdgroup8x8),
@@ -3156,6 +3157,7 @@ fn parse_encoding(ident: &str, span: Span) -> Result<QuantEncoding, ParseError> 
         "bf16" => Ok(QuantEncoding::Bf16),
         "f16" => Ok(QuantEncoding::F16),
         "fp8_e4m3" => Ok(QuantEncoding::Fp8E4m3),
+        "int8" | "i8" => Ok(QuantEncoding::Int8),
         "mxfp8" => Ok(QuantEncoding::Mxfp8),
         "nvfp4" => Ok(QuantEncoding::Nvfp4),
         "int4_g32" => Ok(QuantEncoding::Int4G32),
@@ -3166,7 +3168,7 @@ fn parse_encoding(ident: &str, span: Span) -> Result<QuantEncoding, ParseError> 
         other => Err(ParseError::new(
             span,
             format!(
-                "unknown encoding `{other}`; expected `f32`, `bf16`, `f16`, `fp8_e4m3`, `mxfp8`, `nvfp4`, `int4_g32`, `int4_g64`, `i32`, `u32`, or `u64`"
+                "unknown encoding `{other}`; expected `f32`, `bf16`, `f16`, `fp8_e4m3`, `int8`, `mxfp8`, `nvfp4`, `int4_g32`, `int4_g64`, `i32`, `u32`, or `u64`"
             ),
         )),
     }

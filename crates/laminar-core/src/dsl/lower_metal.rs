@@ -582,6 +582,14 @@ fn emit_header(out: &mut String, program: &KernelProgram) {
              return dot(xv, decode_e4m3x4_f4(w));\n\
          }}\n\
          \n\
+         static inline float4 decode_i8x4_f4(uint w) {{\n\
+             return float4(as_type<char4>(w));\n\
+         }}\n\
+         \n\
+         static inline float i8_u32_dot(uint w, float4 xv) {{\n\
+             return dot(xv, decode_i8x4_f4(w));\n\
+         }}\n\
+         \n\
          static inline void decode_e4m3x4(uint w, thread float* dst) {{\n\
              float4 v = decode_e4m3x4_f4(w);\n\
              dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;\n\
@@ -733,6 +741,15 @@ fn emit_msl_load_x_f4(
                 );
             }
         }
+        QuantEncoding::Int8 => {
+            for i in 0..count_f4 {
+                let _ = writeln!(
+                    s,
+                    "{indent}uint _{var_prefix}_p{i} = x_u1[({idx_expr}) * {count_f4}u + {i}u];\n\
+                     {indent}float4 {var_prefix}{i} = decode_i8x4_f4(_{var_prefix}_p{i});"
+                );
+            }
+        }
         _ => {
             for i in 0..count_f4 {
                 let _ = writeln!(
@@ -753,7 +770,7 @@ fn emit_msl_x_ptrs(act_enc: QuantEncoding) -> &'static str {
                  (void)x_u4; (void)x_u2;"
         }
         QuantEncoding::F16 => "    device const half4* x_h4 = (device const half4*)x;",
-        QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => {
+        QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 | QuantEncoding::Int8 => {
             "    device const uint* x_u1 = (device const uint*)x;"
         }
         _ => "    device const float4* x_f4 = (device const float4*)x;",
@@ -1030,14 +1047,19 @@ fn emit_quant_gemv(
             }
             let _ = writeln!(out, "    }}");
         }
-        QuantEncoding::Mxfp8 | QuantEncoding::Fp8E4m3 => {
+        QuantEncoding::Mxfp8 | QuantEncoding::Fp8E4m3 | QuantEncoding::Int8 => {
             let load_xa = emit_msl_load_x_f4("xa", "v", 4, act_enc, "        ");
             let load_xb = emit_msl_load_x_f4("xb", "vb", 4, act_enc, "        ");
             let load_xt = emit_msl_load_x_f4("xt", "v", 4, act_enc, "        ");
             let is_mx = weight_enc == QuantEncoding::Mxfp8;
+            let dot_fn = if weight_enc == QuantEncoding::Int8 {
+                "i8_u32_dot"
+            } else {
+                "fp8_u32_dot"
+            };
             let _ = writeln!(
                 out,
-                "    // Zero-spill FP8/MXFP8: 1 uint4 = 16 E4M3 weights, branchless vector ALU decode, scalar row pointers.\n\
+                "    // Zero-spill 8-bit (FP8/MXFP8/INT8): 1 uint4 = 16 weights, branchless vector ALU decode, scalar row pointers.\n\
                  uint u4_per_row = p.K >> 4;\n\
                  uint v_begin = (u4_per_row * k_split_id) / k_splits;\n\
                  uint v_end = (u4_per_row * (k_split_id + 1u)) / k_splits;\n\
@@ -1068,10 +1090,10 @@ fn emit_quant_gemv(
                     out,
                     "        uint4 wa_{r} = wr_{r}[v];\n\
                      uint4 wb_{r} = wr_{r}[vb];\n\
-                     float da_{r} = (fp8_u32_dot(wa_{r}.x, xa0) + fp8_u32_dot(wa_{r}.y, xa1)) +\n\
-                                    (fp8_u32_dot(wa_{r}.z, xa2) + fp8_u32_dot(wa_{r}.w, xa3));\n\
-                     float db_{r} = (fp8_u32_dot(wb_{r}.x, xb0) + fp8_u32_dot(wb_{r}.y, xb1)) +\n\
-                                    (fp8_u32_dot(wb_{r}.z, xb2) + fp8_u32_dot(wb_{r}.w, xb3));"
+                     float da_{r} = ({dot_fn}(wa_{r}.x, xa0) + {dot_fn}(wa_{r}.y, xa1)) +\n\
+                                    ({dot_fn}(wa_{r}.z, xa2) + {dot_fn}(wa_{r}.w, xa3));\n\
+                     float db_{r} = ({dot_fn}(wb_{r}.x, xb0) + {dot_fn}(wb_{r}.y, xb1)) +\n\
+                                    ({dot_fn}(wb_{r}.z, xb2) + {dot_fn}(wb_{r}.w, xb3));"
                 );
                 if is_mx {
                     let _ = writeln!(
@@ -1093,8 +1115,8 @@ fn emit_quant_gemv(
                 let _ = writeln!(
                     out,
                     "        uint4 wt_{r} = wr_{r}[v];\n\
-                     float dt_{r} = (fp8_u32_dot(wt_{r}.x, xt0) + fp8_u32_dot(wt_{r}.y, xt1)) +\n\
-                                    (fp8_u32_dot(wt_{r}.z, xt2) + fp8_u32_dot(wt_{r}.w, xt3));"
+                     float dt_{r} = ({dot_fn}(wt_{r}.x, xt0) + {dot_fn}(wt_{r}.y, xt1)) +\n\
+                                    ({dot_fn}(wt_{r}.z, xt2) + {dot_fn}(wt_{r}.w, xt3));"
                 );
                 if is_mx {
                     let _ = writeln!(
@@ -2078,12 +2100,17 @@ fn emit_swiglu_fused(
             }
             let _ = writeln!(out, "    }}");
         }
-        QuantEncoding::Mxfp8 | QuantEncoding::Fp8E4m3 => {
+        QuantEncoding::Mxfp8 | QuantEncoding::Fp8E4m3 | QuantEncoding::Int8 => {
             let load_xt = emit_msl_load_x_f4("xt", "v", 4, act_enc, "        ");
             let is_mx = weight_enc == QuantEncoding::Mxfp8;
+            let dot_fn = if weight_enc == QuantEncoding::Int8 {
+                "i8_u32_dot"
+            } else {
+                "fp8_u32_dot"
+            };
             let _ = writeln!(
                 out,
-                "    // Zero-spill fused gate+up FP8/MXFP8: 1 uint4 = 16 E4M3 weights, branchless ALU decode, scalar row pointers.\n\
+                "    // Zero-spill fused gate+up 8-bit (FP8/MXFP8/INT8): 1 uint4 = 16 weights, branchless ALU decode, scalar row pointers.\n\
                  uint u4_per_row = p.hidden >> 4;\n\
                  device const uint4* wg_u4 = (device const uint4*)w_gate;\n\
                  device const uint4* wu_u4 = (device const uint4*)w_up;"
@@ -2111,10 +2138,10 @@ fn emit_swiglu_fused(
                 let _ = writeln!(
                     out,
                     "        uint4 wgt_{r} = wgr_{r}[v], wut_{r} = wur_{r}[v];\n\
-                     float dgt_{r} = (fp8_u32_dot(wgt_{r}.x, xt0) + fp8_u32_dot(wgt_{r}.y, xt1)) +\n\
-                                     (fp8_u32_dot(wgt_{r}.z, xt2) + fp8_u32_dot(wgt_{r}.w, xt3));\n\
-                     float dut_{r} = (fp8_u32_dot(wut_{r}.x, xt0) + fp8_u32_dot(wut_{r}.y, xt1)) +\n\
-                                     (fp8_u32_dot(wut_{r}.z, xt2) + fp8_u32_dot(wut_{r}.w, xt3));"
+                     float dgt_{r} = ({dot_fn}(wgt_{r}.x, xt0) + {dot_fn}(wgt_{r}.y, xt1)) +\n\
+                                     ({dot_fn}(wgt_{r}.z, xt2) + {dot_fn}(wgt_{r}.w, xt3));\n\
+                     float dut_{r} = ({dot_fn}(wut_{r}.x, xt0) + {dot_fn}(wut_{r}.y, xt1)) +\n\
+                                     ({dot_fn}(wut_{r}.z, xt2) + {dot_fn}(wut_{r}.w, xt3));"
                 );
                 if is_mx {
                     let _ = writeln!(

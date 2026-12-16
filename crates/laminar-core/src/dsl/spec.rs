@@ -35,6 +35,8 @@ pub enum QuantEncoding {
     F16,
     /// OCP FP8 E4M3 without block scales.
     Fp8E4m3,
+    /// Signed 8-bit integer (`int8_t`) for native INT8 Tensor Core (`m16n8k32`) and `dp4a` kernels.
+    Int8,
     /// OCP MXFP8: FP8 E4M3 elements with one UE8M0 power-of-two scale per 32 elements.
     Mxfp8,
     /// NVIDIA NVFP4: E2M1 nibbles with one FP8 E4M3 scale per 16 elements and an F32 outer scale.
@@ -59,7 +61,7 @@ impl QuantEncoding {
             Self::U64 => 64,
             Self::F32 | Self::I32 | Self::U32 => 32,
             Self::Bf16 | Self::F16 => 16,
-            Self::Fp8E4m3 | Self::Mxfp8 => 8,
+            Self::Fp8E4m3 | Self::Mxfp8 | Self::Int8 => 8,
             Self::Nvfp4 | Self::Int4G32 | Self::Int4G64 => 4,
         }
     }
@@ -75,6 +77,7 @@ impl QuantEncoding {
             | Self::Bf16
             | Self::F16
             | Self::Fp8E4m3
+            | Self::Int8
             | Self::I32
             | Self::U32
             | Self::U64 => None,
@@ -113,6 +116,7 @@ impl QuantEncoding {
             Self::Bf16 => "__nv_bfloat16",
             Self::F16 => "__half",
             Self::Fp8E4m3 | Self::Mxfp8 | Self::Nvfp4 | Self::Int4G32 => "uint8_t",
+            Self::Int8 => "int8_t",
             Self::Int4G64 | Self::U32 => "uint32_t",
             Self::U64 => "uint64_t",
             Self::I32 => "int32_t",
@@ -127,6 +131,7 @@ impl QuantEncoding {
             Self::Bf16 => "bfloat",
             Self::F16 => "half",
             Self::Fp8E4m3 | Self::Mxfp8 | Self::Nvfp4 | Self::Int4G32 => "uchar",
+            Self::Int8 => "char",
             Self::Int4G64 | Self::U32 => "uint",
             Self::U64 => "ulong",
             Self::I32 => "int",
@@ -142,6 +147,7 @@ impl QuantEncoding {
             Self::I32 => "int",
             Self::Bf16
             | Self::Fp8E4m3
+            | Self::Int8
             | Self::Mxfp8
             | Self::Nvfp4
             | Self::Int4G32
@@ -158,6 +164,7 @@ impl QuantEncoding {
             Self::F32 => "float",
             Self::Bf16 | Self::F16 => "uint16_t",
             Self::Fp8E4m3 | Self::Mxfp8 | Self::Nvfp4 | Self::Int4G32 => "uint8_t",
+            Self::Int8 => "int8_t",
             Self::Int4G64 | Self::U32 => "uint32_t",
             Self::U64 => "uint64_t",
             Self::I32 => "int32_t",
@@ -172,6 +179,7 @@ impl QuantEncoding {
             Self::Bf16 => "bf16",
             Self::F16 => "f16",
             Self::Fp8E4m3 => "fp8_e4m3",
+            Self::Int8 => "int8",
             Self::Mxfp8 => "mxfp8",
             Self::Nvfp4 => "nvfp4",
             Self::Int4G32 => "int4_g32",

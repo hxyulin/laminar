@@ -62,6 +62,8 @@ pub enum DType {
     F16,
     /// FP8 E4M3 without block scales (1 B/elem).
     Fp8E4m3,
+    /// Signed 8-bit integer (1 B/elem, native INT8 Tensor Core `m16n8k32` and `dp4a`).
+    Int8,
     /// Microscaling FP8: E4M3 payload + 1 byte UE8M0 scale per 32 elements (1.03125 B/elem).
     Mxfp8,
     /// NVIDIA FP4: packed 4-bit E2M1 payload + 1 byte E4M3 scale per 16 elements (4.5 bits/elem).
@@ -85,7 +87,7 @@ impl DType {
             Self::U64 => elems.saturating_mul(8),
             Self::F32 | Self::U32 | Self::I32 => elems.saturating_mul(4),
             Self::Bf16 | Self::F16 => elems.saturating_mul(2),
-            Self::Fp8E4m3 => elems,
+            Self::Fp8E4m3 | Self::Int8 => elems,
             Self::Mxfp8 => elems.saturating_add(elems.div_ceil(32)),
             Self::Nvfp4 => elems.div_ceil(2).saturating_add(elems.div_ceil(16)),
             Self::Int4 => elems
@@ -97,7 +99,10 @@ impl DType {
     /// Whether this dtype is a quantized low-precision format (`<= 8` bits/element).
     #[must_use]
     pub const fn is_quantized(self) -> bool {
-        matches!(self, Self::Fp8E4m3 | Self::Mxfp8 | Self::Nvfp4 | Self::Int4)
+        matches!(
+            self,
+            Self::Fp8E4m3 | Self::Int8 | Self::Mxfp8 | Self::Nvfp4 | Self::Int4
+        )
     }
 
     /// Converts a runtime [`WeightFormat`] into the corresponding graph [`DType`].
@@ -141,6 +146,7 @@ impl DType {
             Self::Bf16 => "bf16",
             Self::F16 => "f16",
             Self::Fp8E4m3 => "fp8_e4m3",
+            Self::Int8 => "int8",
             Self::Mxfp8 => "mxfp8",
             Self::Nvfp4 => "nvfp4",
             Self::Int4 => "int4",

@@ -85,6 +85,11 @@ impl DLDataType {
                 bits: 8,
                 lanes: 1,
             }),
+            DType::Int8 => Ok(Self {
+                code: 0,
+                bits: 8,
+                lanes: 1,
+            }),
             other => bail!("DType {other} has no standard DLPack element code"),
         }
     }
@@ -99,6 +104,7 @@ impl DLDataType {
             (1, 32, 1) => Ok(DType::U32),
             (1, 64, 1) => Ok(DType::U64),
             (1, 8, 1) => Ok(DType::Fp8E4m3),
+            (0, 8, 1) => Ok(DType::Int8),
             other => bail!("unsupported DLDataType {other:?}"),
         }
     }

@@ -488,6 +488,16 @@ fn emit_quant_helpers(out: &mut String) {
              return dot(decode_e4m3x4(wd), xv);\n\
          }}\n\
          \n\
+         vec4 decode_i8x4(uint wd) {{\n\
+             int s = int(wd);\n\
+             return vec4(float(bitfieldExtract(s, 0, 8)), float(bitfieldExtract(s, 8, 8)),\n\
+                         float(bitfieldExtract(s, 16, 8)), float(bitfieldExtract(s, 24, 8)));\n\
+         }}\n\
+         \n\
+         float i8_u32_dot(uint wd, vec4 xv) {{\n\
+             return dot(decode_i8x4(wd), xv);\n\
+         }}\n\
+         \n\
          vec2 decode_bf16x2(uint w) {{\n\
              return vec2(uintBitsToFloat((w & 0xffffu) << 16u), uintBitsToFloat(w & 0xffff0000u));\n\
          }}\n"
@@ -526,6 +536,7 @@ fn emit_quant_gemv(
     let out_elem = if matches!(
         effective_out,
         QuantEncoding::Fp8E4m3
+            | QuantEncoding::Int8
             | QuantEncoding::Mxfp8
             | QuantEncoding::Nvfp4
             | QuantEncoding::Int4G32
@@ -656,7 +667,12 @@ fn emit_quant_gemv(
                  }}"
             );
         }
-        QuantEncoding::Mxfp8 | QuantEncoding::Fp8E4m3 => {
+        QuantEncoding::Mxfp8 | QuantEncoding::Fp8E4m3 | QuantEncoding::Int8 => {
+            let dot_fn = if weight_enc == QuantEncoding::Int8 {
+                "i8_u32_dot"
+            } else {
+                "fp8_u32_dot"
+            };
             let sc_apply = if weight_enc == QuantEncoding::Mxfp8 {
                 "uint sb = row * (pc.K >> 5u) + (v >> 1u);\n\
                  float sc = ue8m0_to_f32((w_scales[sb >> 2u] >> ((sb & 3u) * 8u)) & 255u);\n\
@@ -666,7 +682,7 @@ fn emit_quant_gemv(
             };
             let _ = writeln!(
                 out,
-                "    // Vectorized FP8/MXFP8: 1 uvec4 = 16 E4M3 weights, shared x across kRowsPerSg rows.\n\
+                "    // Vectorized 8-bit (FP8/MXFP8/INT8): 1 uvec4 = 16 weights, shared x across kRowsPerSg rows.\n\
                  uint u4_per_row = pc.K >> 4u;\n\
                  uint v_begin = (u4_per_row * k_split_id) / k_splits;\n\
                  uint v_end = (u4_per_row * (k_split_id + 1u)) / k_splits;\n\
@@ -676,8 +692,8 @@ fn emit_quant_gemv(
                      for (uint r = 0u; r < kRowsPerSg; ++r) {{\n\
                          uint row = live[r] ? (row0 + r) : row0;\n\
                          uvec4 wv = w_packed[row * u4_per_row + v];\n\
-                         float d = (fp8_u32_dot(wv.x, x0) + fp8_u32_dot(wv.y, x1)) +\n\
-                                   (fp8_u32_dot(wv.z, x2) + fp8_u32_dot(wv.w, x3));\n\
+                         float d = ({dot_fn}(wv.x, x0) + {dot_fn}(wv.y, x1)) +\n\
+                                   ({dot_fn}(wv.z, x2) + {dot_fn}(wv.w, x3));\n\
                          {sc_apply}\n\
                      }}\n\
                  }}"
@@ -1177,7 +1193,12 @@ fn emit_swiglu_fused(
                  }}"
             );
         }
-        QuantEncoding::Mxfp8 | QuantEncoding::Fp8E4m3 => {
+        QuantEncoding::Mxfp8 | QuantEncoding::Fp8E4m3 | QuantEncoding::Int8 => {
+            let dot_fn = if weight_enc == QuantEncoding::Int8 {
+                "i8_u32_dot"
+            } else {
+                "fp8_u32_dot"
+            };
             let sc_apply = if weight_enc == QuantEncoding::Mxfp8 {
                 "uint sb = row * (pc.hidden >> 5u) + (v >> 1u);\n\
                  float sg = ue8m0_to_f32((gate_scales[sb >> 2u] >> ((sb & 3u) * 8u)) & 255u);\n\
@@ -1198,10 +1219,10 @@ fn emit_swiglu_fused(
                          uint row = live[r] ? (row0 + r) : row0;\n\
                          uvec4 wg = w_gate[row * u4_per_row + v];\n\
                          uvec4 wu = w_up[row * u4_per_row + v];\n\
-                         float dg = (fp8_u32_dot(wg.x, x0) + fp8_u32_dot(wg.y, x1)) +\n\
-                                    (fp8_u32_dot(wg.z, x2) + fp8_u32_dot(wg.w, x3));\n\
-                         float du = (fp8_u32_dot(wu.x, x0) + fp8_u32_dot(wu.y, x1)) +\n\
-                                    (fp8_u32_dot(wu.z, x2) + fp8_u32_dot(wu.w, x3));\n\
+                         float dg = ({dot_fn}(wg.x, x0) + {dot_fn}(wg.y, x1)) +\n\
+                                    ({dot_fn}(wg.z, x2) + {dot_fn}(wg.w, x3));\n\
+                         float du = ({dot_fn}(wu.x, x0) + {dot_fn}(wu.y, x1)) +\n\
+                                    ({dot_fn}(wu.z, x2) + {dot_fn}(wu.w, x3));\n\
                          {sc_apply}\n\
                      }}\n\
                  }}"
@@ -1366,6 +1387,7 @@ fn glsl_out_elem(enc: QuantEncoding) -> &'static str {
     if matches!(
         enc,
         QuantEncoding::Fp8E4m3
+            | QuantEncoding::Int8
             | QuantEncoding::Mxfp8
             | QuantEncoding::Nvfp4
             | QuantEncoding::Int4G32

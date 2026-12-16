@@ -209,6 +209,8 @@ pub enum MmaInst {
     CudaM16n8k16Bf16,
     /// CUDA `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` (Ada + Blackwell).
     CudaM16n8k16F16,
+    /// CUDA `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` (Ampere/Ada/Blackwell full-rate INT8 TC).
+    CudaM16n8k32Int8,
     /// Blackwell block-scaled NVFP4/MXFP4 MMA (`sm_120a` only).
     CudaMxf4Nvf4Sm120,
     /// Blackwell block-scaled MXFP8 MMA (`sm_120a` only).
@@ -605,6 +607,11 @@ impl TileSchedule {
                         {
                             if matches!(
                                 (act_enc, weight_enc),
+                                (QuantEncoding::Int8, QuantEncoding::Int8)
+                            ) {
+                                MmaInst::CudaM16n8k32Int8
+                            } else if matches!(
+                                (act_enc, weight_enc),
                                 (
                                     QuantEncoding::Bf16 | QuantEncoding::F16,
                                     QuantEncoding::Bf16 | QuantEncoding::F16
@@ -622,7 +629,9 @@ impl TileSchedule {
                             MmaInst::None
                         }
                     }
-                    MmaInst::CudaM16n8k16Bf16 | MmaInst::CudaM16n8k16F16 => s.mma,
+                    MmaInst::CudaM16n8k16Bf16
+                    | MmaInst::CudaM16n8k16F16
+                    | MmaInst::CudaM16n8k32Int8 => s.mma,
                     MmaInst::CudaMxf4Nvf4Sm120
                     | MmaInst::CudaMxf8Sm120
                     | MmaInst::MetalSimdgroup8x8
@@ -661,10 +670,12 @@ impl TileSchedule {
                             act_enc: QuantEncoding::Bf16
                                 | QuantEncoding::F16
                                 | QuantEncoding::Fp8E4m3
+                                | QuantEncoding::Int8
                                 | QuantEncoding::Nvfp4,
                             weight_enc: QuantEncoding::Bf16
                                 | QuantEncoding::F16
                                 | QuantEncoding::Fp8E4m3
+                                | QuantEncoding::Int8
                                 | QuantEncoding::Nvfp4,
                             ..
                         }
@@ -676,6 +687,11 @@ impl TileSchedule {
                             act_enc: QuantEncoding::Nvfp4,
                             ..
                         } => MmaInst::CudaMxf4Nvf4Sm120,
+                        KernelBody::TiledGemm {
+                            weight_enc: QuantEncoding::Int8,
+                            act_enc: QuantEncoding::Int8,
+                            ..
+                        } => MmaInst::CudaM16n8k32Int8,
                         _ if matches!(body.primary_encoding(), QuantEncoding::F16) => {
                             MmaInst::CudaM16n8k16F16
                         }

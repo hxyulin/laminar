@@ -1145,4 +1145,82 @@ kernel swiglu_sm89_check {
         assert!(!swiglu_cu.source.contains("wg_pre["));
         assert!(!swiglu_cu.source.contains("wu_pre["));
     }
+
+    #[test]
+    fn int8_tc_dp4a_and_hint4xl_kernels_emit_across_backends() {
+        let src = include_str!("../../../../stdlib/int8_kernels.lam");
+        let programs = crate::lang::parse_lam(src).expect("parse stdlib/int8_kernels.lam");
+        assert_eq!(programs.len(), 7);
+
+        for prog in &programs {
+            // Every kernel must emit cleanly on both Ada sm_89 and Blackwell sm_120a.
+            let cu_sm89 = prog
+                .adapted_for(TargetArch::CudaSm89)
+                .emit(TargetArch::CudaSm89)
+                .expect("emit CUDA sm_89");
+            let cu_sm120 = prog
+                .adapted_for(TargetArch::CudaSm120a)
+                .emit(TargetArch::CudaSm120a)
+                .expect("emit CUDA sm_120a");
+            assert_ne!(cu_sm89.source, "");
+            assert_ne!(cu_sm120.source, "");
+
+            match prog.name.as_str() {
+                "int8_gemm_tc_128x128" | "int8_gemm_tc_128x128_i32" => {
+                    assert!(
+                        cu_sm89
+                            .source
+                            .contains("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32")
+                    );
+                    assert!(cu_sm89.source.contains("siphon_dsl::mma_int8_m16n8k32"));
+                    assert!(cu_sm89.source.contains("int32_t acc[kSubM][kSubN][4]"));
+                }
+                "int8_gemv_dp4a_k4096" | "int8_swiglu_dp4a_k2048" => {
+                    assert!(cu_sm89.source.contains("siphon_dsl::dot16_i8_dp4a"));
+                    assert!(cu_sm89.source.contains("int8_t x_smem_i8[]"));
+                    assert!(cu_sm120.source.contains("pdl_wait()"));
+                }
+                "int8_moe_combine_k512" => {
+                    assert!(cu_sm89.source.contains("siphon_dsl::dot4_i8_f4"));
+                }
+                "stdlib_hint4xl_gate_up_dp4a" => {
+                    assert!(cu_sm89.source.contains("kLaminarH256SignMask"));
+                    assert!(cu_sm89.source.contains("laminar_decode_lut16_8w"));
+                    assert!(cu_sm89.source.contains("__dp4a"));
+                }
+                "stdlib_hint4xl_down_combine_dp4a" => {
+                    assert!(cu_sm89.source.contains("kLaminarDnH256SignMask"));
+                    assert!(cu_sm89.source.contains("laminar_dn_decode_lut16_8w"));
+                    assert!(cu_sm89.source.contains("__dp4a"));
+                }
+                other => panic!("unexpected kernel {other}"),
+            }
+
+            // All 5 declarative INT8 kernels must also lower cleanly to Metal, Vulkan, and CPU SIMD.
+            if !matches!(prog.body, KernelBody::Custom(_)) {
+                for arch in [
+                    TargetArch::Metal,
+                    TargetArch::VulkanCoopMat,
+                    TargetArch::CpuAvx512,
+                    TargetArch::CpuNeon,
+                ] {
+                    let emitted = prog
+                        .adapted_for(arch)
+                        .emit(arch)
+                        .unwrap_or_else(|e| panic!("emit {} on {arch}: {e}", prog.name));
+                    assert_ne!(emitted.source, "");
+                }
+            }
+        }
+
+        // Verify consumer GeForce 2x INT8 vs BF16/FP8-F32 roofline in cost_model.
+        let rtx4090 = crate::target::TargetSpec::from_preset("rtx4090").expect("rtx4090");
+        let rtx5090 = crate::target::TargetSpec::from_preset("rtx5090").expect("rtx5090");
+        let i8_4090 = crate::cost_model::peak_tflops_for(&rtx4090, MmaInst::CudaM16n8k32Int8);
+        let bf_4090 = crate::cost_model::peak_tflops_for(&rtx4090, MmaInst::CudaM16n8k16Bf16);
+        assert!(i8_4090 >= bf_4090 * 1.95 && i8_4090 > 650.0);
+        let i8_5090 = crate::cost_model::peak_tflops_for(&rtx5090, MmaInst::CudaM16n8k32Int8);
+        let bf_5090 = crate::cost_model::peak_tflops_for(&rtx5090, MmaInst::CudaM16n8k16Bf16);
+        assert!(i8_5090 >= bf_5090 * 1.95 && i8_5090 > 830.0);
+    }
 }

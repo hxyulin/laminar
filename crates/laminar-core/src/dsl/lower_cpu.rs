@@ -730,6 +730,18 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch) {
              return acc;\n\
          }}\n\
          \n\
+         static inline float dot_i8_row(const int8_t* wr, const float* xf, int K) {{\n\
+             float acc = 0.0f;\n\
+             alignas(64) float tmp[32];\n\
+             int c = 0;\n\
+             for (; c + 32 <= K; c += 32) {{\n\
+                 for (int i = 0; i < 32; ++i) tmp[i] = static_cast<float>(wr[c + i]);\n\
+                 acc += simd_dot_f32(tmp, xf + c, 32);\n\
+             }}\n\
+             for (; c < K; ++c) acc = std::fma(static_cast<float>(wr[c]), xf[c], acc);\n\
+             return acc;\n\
+         }}\n\
+         \n\
          static inline float dot_bf16_row(const uint16_t* wr, const float* xf, int K) {{\n\
              float acc = 0.0f;\n\
              alignas(64) float tmp[32];\n\
@@ -855,6 +867,11 @@ fn emit_quant_gemv(
             "dot_fp8_row(\n\
                  reinterpret_cast<const uint8_t*>(w) + static_cast<size_t>(row) * static_cast<size_t>(K),\n\
                  nullptr, x_f32.data(), K, false)"
+        }
+        QuantEncoding::Int8 => {
+            "dot_i8_row(\n\
+                 reinterpret_cast<const int8_t*>(w) + static_cast<size_t>(row) * static_cast<size_t>(K),\n\
+                 x_f32.data(), K)"
         }
         QuantEncoding::Bf16 => {
             "dot_bf16_row(\n\
@@ -1151,6 +1168,10 @@ fn emit_swiglu_fused(
         QuantEncoding::Fp8E4m3 => (
             "dot_fp8_row(reinterpret_cast<const uint8_t*>(w_gate) + static_cast<size_t>(row) * static_cast<size_t>(hidden), nullptr, xf.data(), hidden, false)",
             "dot_fp8_row(reinterpret_cast<const uint8_t*>(w_up) + static_cast<size_t>(row) * static_cast<size_t>(hidden), nullptr, xf.data(), hidden, false)",
+        ),
+        QuantEncoding::Int8 => (
+            "dot_i8_row(reinterpret_cast<const int8_t*>(w_gate) + static_cast<size_t>(row) * static_cast<size_t>(hidden), xf.data(), hidden)",
+            "dot_i8_row(reinterpret_cast<const int8_t*>(w_up) + static_cast<size_t>(row) * static_cast<size_t>(hidden), xf.data(), hidden)",
         ),
         QuantEncoding::Bf16 => (
             "dot_bf16_row(reinterpret_cast<const uint16_t*>(w_gate) + static_cast<size_t>(row) * static_cast<size_t>(hidden), xf.data(), hidden)",
