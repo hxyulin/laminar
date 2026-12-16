@@ -578,6 +578,18 @@ fn autotune_command() -> Command {
                 .help("Keep candidates even if ptxas reports stack frame or spill bytes > 0"),
         )
         .arg(
+            Arg::new("no_verify_parity")
+                .long("no-verify-parity")
+                .action(ArgAction::SetTrue)
+                .help("Skip automatic GPU numerical parity & dtype edge-case verification against the baseline tactic"),
+        )
+        .arg(
+            Arg::new("verify_non_finite")
+                .long("verify-non-finite")
+                .action(ArgAction::SetTrue)
+                .help("Also run explicit ±Inf / qNaN propagation parity suite against the baseline tactic"),
+        )
+        .arg(
             Arg::new("emit_recipe")
                 .long("emit-recipe")
                 .value_name("FILE")
@@ -1434,6 +1446,8 @@ fn main() -> ExitCode {
             let device = sub_m.remove_one::<i32>("device").unwrap_or(0);
             let compile_only = sub_m.get_flag("compile_only");
             let reject_spills = !sub_m.get_flag("allow_spills");
+            let verify_parity = !sub_m.get_flag("no_verify_parity");
+            let verify_non_finite = sub_m.get_flag("verify_non_finite");
             let emit_recipe = sub_m.remove_one::<PathBuf>("emit_recipe");
             let json = sub_m.get_flag("json");
             let cfg = laminar_runtime::AutotuneConfig {
@@ -1441,7 +1455,9 @@ fn main() -> ExitCode {
                 warmup,
                 iters,
                 reject_spills,
-                cost_context: cost_model::CostContext::default(),
+                verify_parity,
+                verify_non_finite,
+                ..laminar_runtime::AutotuneConfig::default()
             };
             load_stdlib(stdlib_dir.as_deref()).and_then(|stdlib| {
                 run_autotune(

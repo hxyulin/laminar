@@ -13,6 +13,7 @@ pub mod dlpack;
 pub mod dynlib;
 pub mod ffi;
 pub mod metal;
+pub mod parity;
 
 pub use allocator::{BufferHandle, DeviceAllocator, HostBufferAllocator};
 pub use audit::{
@@ -41,3 +42,7 @@ pub use dlpack::{
     into_dlpack_cpu,
 };
 pub use metal::{MetalPipeline, MetalRuntime};
+pub use parity::{
+    BufferParityMetrics, NumberFormat, ParityReport, ParityTolerance, TestInputSuite,
+    compare_buffers, synthesize_buffer,
+};

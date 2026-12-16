@@ -28,12 +28,16 @@ use crate::{
     audit::{AuditPolicy, CombinedAuditReport, audit_compiled_kernel},
     cache::KernelCache,
     cuda::{
-        CuDevicePtr, CudaRuntime, PtxCompilerKind, PtxasStats, compile_cubin_with_stats,
-        compile_cuda_jit_pipeline,
+        CuDevicePtr, CuFunction, CudaRuntime, PtxCompilerKind, PtxasStats,
+        compile_cubin_with_stats, compile_cuda_jit_pipeline,
+    },
+    parity::{
+        NumberFormat, ParityReport, ParityTolerance, TestInputSuite, compare_buffers,
+        synthesize_buffer,
     },
 };
 
-/// Configuration for [`autotune_cuda_kernel`] and [`audit_cuda_candidates`].
+/// Configuration for [`autotune_cuda_kernel`], [`audit_cuda_candidates`], and [`autotune_contract`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AutotuneConfig {
     /// Maximum number of top analytically ranked candidates to compile and benchmark.
@@ -44,8 +48,25 @@ pub struct AutotuneConfig {
     pub iters: usize,
     /// Reject any candidate whose `ptxas` report shows stack frame or spill bytes > 0.
     pub reject_spills: bool,
+    /// Automatically verify every competing candidate's GPU outputs against the baseline oracle
+    /// across both `NormalRandom` and dtype-aware `EdgeCases` suites before timing.
+    #[serde(default = "default_true")]
+    pub verify_parity: bool,
+    /// Also run the explicit `NonFinite` (`±Inf` / `qNaN`) propagation parity suite.
+    #[serde(default)]
+    pub verify_non_finite: bool,
+    /// Optional explicit tolerance override (`None` auto-selects per output [`NumberFormat`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parity_tolerance: Option<ParityTolerance>,
+    /// Optional explicit per-parameter [`NumberFormat`] overrides (for custom/arbitrary bitwidths).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub param_formats: BTreeMap<String, NumberFormat>,
     /// Runtime shape context (`batch`, `kv_len`, `prefill_seq_len`).
     pub cost_context: CostContext,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 impl Default for AutotuneConfig {
@@ -55,6 +76,10 @@ impl Default for AutotuneConfig {
             warmup: 10,
             iters: 50,
             reject_spills: true,
+            verify_parity: true,
+            verify_non_finite: false,
+            parity_tolerance: None,
+            param_formats: BTreeMap::new(),
             cost_context: CostContext::default(),
         }
     }
@@ -89,7 +114,10 @@ pub struct AutotuneCandidateResult {
     pub achieved_tflops: Option<f64>,
     /// Empirical speedup vs the adapted default schedule (`default_us / measured_us`).
     pub speedup_vs_default: Option<f64>,
-    /// Non-empty if compilation failed, spills were rejected, or runtime launch errored.
+    /// Automatic numerical parity + edge-case verification report against the baseline oracle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parity: Option<ParityReport>,
+    /// Non-empty if compilation failed, spills were rejected, parity failed, or runtime launch errored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rejected_reason: Option<String>,
 }
@@ -273,6 +301,8 @@ enum ParsedParamKind {
 struct ParsedKernelParam {
     name: String,
     kind: ParsedParamKind,
+    raw_decl: String,
+    is_const: bool,
 }
 
 /// Parses the parameter list of `void <entry_symbol>(...)` from emitted CUDA C++ source.
@@ -311,9 +341,272 @@ fn parse_cuda_kernel_params(
         } else {
             ParsedParamKind::Int32
         };
-        params.push(ParsedKernelParam { name, kind });
+        let is_const = item.starts_with("const ") || item.contains(" const ");
+        params.push(ParsedKernelParam {
+            name,
+            kind,
+            raw_decl: item.to_owned(),
+            is_const,
+        });
     }
     Ok(params)
+}
+
+/// Baseline-as-oracle GPU parity & edge-case verifier shared by [`autotune_cuda_kernel`] and
+/// [`autotune_contract`].
+struct GpuParityOracle {
+    suites: Vec<TestInputSuite>,
+    /// Cached deterministic host input buffers per `(suite_idx, ptr_idx)`.
+    input_buffers: Vec<Vec<Option<Vec<u8>>>>,
+    /// Captured baseline oracle outputs per `(suite_idx, ptr_idx)`.
+    oracle_outputs: Option<Vec<Vec<Option<Vec<u8>>>>>,
+    /// Logical byte span checked per output buffer (capped to keep DtoH fast).
+    check_bytes: usize,
+    /// Host poison buffer (`0xA5`) uploaded to output buffers before each launch.
+    poison_buf: Vec<u8>,
+}
+
+impl GpuParityOracle {
+    fn new(verify_non_finite: bool, per_buf_bytes: usize, est_written_bytes: u64) -> Self {
+        let mut suites = vec![TestInputSuite::NormalRandom, TestInputSuite::EdgeCases];
+        if verify_non_finite {
+            suites.push(TestInputSuite::NonFinite);
+        }
+        let logical_out = usize::try_from(est_written_bytes).unwrap_or(65_536);
+        let check_bytes = logical_out.clamp(4096, 4 * 1024 * 1024).min(per_buf_bytes);
+        Self {
+            suites,
+            input_buffers: Vec::new(),
+            oracle_outputs: None,
+            check_bytes,
+            poison_buf: vec![0xA5u8; check_bytes],
+        }
+    }
+
+    fn is_index_param(name: &str) -> bool {
+        let l = name.to_ascii_lowercase();
+        l.contains("idx")
+            || l.contains("ids")
+            || l.contains("perm")
+            || l.contains("slot")
+            || l.contains("pos")
+            || l.contains("offset")
+            || l.contains("count")
+            || l.contains("row_start")
+    }
+
+    fn infer_ptr_specs(
+        parsed: &[ParsedKernelParam],
+        prog: &KernelProgram,
+        cfg: &AutotuneConfig,
+    ) -> Vec<(String, NumberFormat, bool, Option<u64>)> {
+        let primary_enc = prog.body.primary_encoding();
+        let ptr_params: Vec<&ParsedKernelParam> = parsed
+            .iter()
+            .filter(|p| p.kind == ParsedParamKind::Pointer)
+            .collect();
+        let any_named_out = ptr_params.iter().any(|p| {
+            !p.is_const
+                && matches!(
+                    p.name.to_ascii_lowercase().as_str(),
+                    "out" | "y" | "c" | "dst" | "logits" | "result" | "output"
+                )
+        });
+        let index_bound = match &prog.body {
+            KernelBody::QuantGemv {
+                grouped_experts: Some(e),
+                ..
+            }
+            | KernelBody::SwiGluFused {
+                grouped_experts: Some(e),
+                ..
+            } => (*e).max(1) as u64,
+            KernelBody::MoeCombine { top_k, .. } => (*top_k).max(1) as u64,
+            _ => 8u64,
+        };
+        ptr_params
+            .into_iter()
+            .map(|p| {
+                let fmt = cfg.param_formats.get(&p.name).copied().unwrap_or_else(|| {
+                    NumberFormat::from_cuda_type_and_name(&p.raw_decl, &p.name, primary_enc)
+                });
+                let is_output = if any_named_out {
+                    !p.is_const
+                        && matches!(
+                            p.name.to_ascii_lowercase().as_str(),
+                            "out" | "y" | "c" | "dst" | "logits" | "result" | "output"
+                        )
+                } else {
+                    !p.is_const
+                };
+                let bound = (!is_output && Self::is_index_param(&p.name)).then_some(index_bound);
+                (p.name.clone(), fmt, is_output, bound)
+            })
+            .collect()
+    }
+
+    /// Runs every configured test suite (`NormalRandom`, `EdgeCases`, optional `NonFinite`) on
+    /// `func`, captures the baseline oracle on the first call, and verifies all subsequent
+    /// candidates against it. Restores clean `NormalRandom` inputs afterward for benchmarking.
+    ///
+    /// # Safety
+    /// `func` and `kernel_params` must match the exact CUDA ABI of `prog`.
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "Coordinates GPU launch geometry, device allocations, kernel ABI params, and multi-suite parity checks."
+    )]
+    unsafe fn verify_candidate(
+        &mut self,
+        rt: &CudaRuntime,
+        func: CuFunction,
+        grid: [u32; 3],
+        block: [u32; 3],
+        smem_bytes: u32,
+        parsed: &[ParsedKernelParam],
+        allocs: &[CuDevicePtr],
+        kernel_params: &mut [*mut c_void],
+        prog: &KernelProgram,
+        cfg: &AutotuneConfig,
+    ) -> anyhow::Result<ParityReport> {
+        let ptr_specs = Self::infer_ptr_specs(parsed, prog, cfg);
+        let init_bytes = self.check_bytes;
+
+        // Synthesize deterministic host input buffers once per suite.
+        if self.input_buffers.is_empty() {
+            for (s_idx, &suite) in self.suites.iter().enumerate() {
+                let mut per_ptr = Vec::with_capacity(ptr_specs.len());
+                for (p_idx, (_, fmt, is_output, bound)) in ptr_specs.iter().enumerate() {
+                    if *is_output {
+                        per_ptr.push(None);
+                    } else {
+                        let seed =
+                            0x51F0_0000_u64 ^ ((s_idx as u64) << 16) ^ ((p_idx as u64) * 0x9E37);
+                        per_ptr.push(Some(synthesize_buffer(
+                            *fmt, init_bytes, suite, seed, *bound,
+                        )));
+                    }
+                }
+                self.input_buffers.push(per_ptr);
+            }
+        }
+
+        // SAFETY: Configure max dynamic shared memory if needed.
+        unsafe {
+            rt.set_max_dynamic_smem(func, smem_bytes)?;
+        }
+
+        let mut cand_outputs: Vec<Vec<Option<Vec<u8>>>> = Vec::with_capacity(self.suites.len());
+        for (s_idx, _) in self.suites.iter().enumerate() {
+            // Upload suite inputs and poison output buffers.
+            for (p_idx, (_, _, is_output, _)) in ptr_specs.iter().enumerate() {
+                if *is_output {
+                    rt.copy_htod(allocs[p_idx], &self.poison_buf)?;
+                } else if let Some(host_in) = self
+                    .input_buffers
+                    .get(s_idx)
+                    .and_then(|v| v.get(p_idx))
+                    .and_then(Option::as_ref)
+                {
+                    rt.copy_htod(allocs[p_idx], host_in)?;
+                }
+            }
+            // Launch once and synchronize.
+            // SAFETY: Caller guarantees `kernel_params` matches `func`.
+            unsafe {
+                rt.launch_raw(func, grid, block, smem_bytes, rt.stream(), kernel_params)?;
+            }
+            rt.sync()?;
+
+            // Download output buffers.
+            let mut per_ptr_out = Vec::with_capacity(ptr_specs.len());
+            for (p_idx, (_, _, is_output, _)) in ptr_specs.iter().enumerate() {
+                if *is_output {
+                    let mut host_out = vec![0u8; self.check_bytes];
+                    rt.copy_dtoh(&mut host_out, allocs[p_idx])?;
+                    per_ptr_out.push(Some(host_out));
+                } else {
+                    per_ptr_out.push(None);
+                }
+            }
+            cand_outputs.push(per_ptr_out);
+        }
+
+        // Restore clean `NormalRandom` inputs before GPU timing so subnormals don't skew latency.
+        if let Some(normal_ins) = self.input_buffers.first() {
+            for (p_idx, host_opt) in normal_ins.iter().enumerate() {
+                if let Some(host_in) = host_opt {
+                    let _ = rt.copy_htod(allocs[p_idx], host_in);
+                }
+            }
+        }
+
+        let mut checks = Vec::new();
+        if let Some(ref oracle) = self.oracle_outputs {
+            for (s_idx, &suite) in self.suites.iter().enumerate() {
+                for (p_idx, (name, fmt, is_output, _)) in ptr_specs.iter().enumerate() {
+                    if !*is_output {
+                        continue;
+                    }
+                    if let (Some(ref_b), Some(cand_b)) = (
+                        oracle
+                            .get(s_idx)
+                            .and_then(|v| v.get(p_idx))
+                            .and_then(Option::as_ref),
+                        cand_outputs
+                            .get(s_idx)
+                            .and_then(|v| v.get(p_idx))
+                            .and_then(Option::as_ref),
+                    ) {
+                        let tol = cfg
+                            .parity_tolerance
+                            .unwrap_or_else(|| ParityTolerance::for_format(*fmt));
+                        checks.push(compare_buffers(
+                            name.clone(),
+                            suite,
+                            *fmt,
+                            ref_b,
+                            cand_b,
+                            tol,
+                        ));
+                    }
+                }
+            }
+        } else {
+            // Baseline candidate establishes the reference oracle (self-check verifies non-empty finite metrics).
+            for (s_idx, &suite) in self.suites.iter().enumerate() {
+                for (p_idx, (name, fmt, is_output, _)) in ptr_specs.iter().enumerate() {
+                    if !*is_output {
+                        continue;
+                    }
+                    if let Some(ref_b) = cand_outputs
+                        .get(s_idx)
+                        .and_then(|v| v.get(p_idx))
+                        .and_then(Option::as_ref)
+                    {
+                        let tol = cfg
+                            .parity_tolerance
+                            .unwrap_or_else(|| ParityTolerance::for_format(*fmt));
+                        checks.push(compare_buffers(
+                            name.clone(),
+                            suite,
+                            *fmt,
+                            ref_b,
+                            ref_b,
+                            tol,
+                        ));
+                    }
+                }
+            }
+            self.oracle_outputs = Some(cand_outputs);
+        }
+
+        let all_ok = checks.iter().all(|c| c.passed);
+        Ok(ParityReport {
+            checks,
+            passed: all_ok,
+        })
+    }
 }
 
 #[expect(
@@ -516,6 +809,7 @@ pub fn audit_cuda_candidates(
                     achieved_bw_gbs: None,
                     achieved_tflops: None,
                     speedup_vs_default: None,
+                    parity: None,
                     rejected_reason: Some(format!("emit failed: {err}")),
                 });
                 continue;
@@ -554,6 +848,7 @@ pub fn audit_cuda_candidates(
                     achieved_bw_gbs: None,
                     achieved_tflops: None,
                     speedup_vs_default: None,
+                    parity: None,
                     rejected_reason: rejected,
                 });
             }
@@ -572,6 +867,7 @@ pub fn audit_cuda_candidates(
                     achieved_bw_gbs: None,
                     achieved_tflops: None,
                     speedup_vs_default: None,
+                    parity: None,
                     rejected_reason: Some(format!("nvcc failed: {err}")),
                 });
             }
@@ -645,6 +941,9 @@ pub fn autotune_cuda_kernel(
         .clamp(4 * 1024 * 1024, 600 * 1024 * 1024);
 
     let mut allocs: Vec<CuDevicePtr> = Vec::new();
+    let mut parity_oracle = cfg.verify_parity.then(|| {
+        GpuParityOracle::new(cfg.verify_non_finite, per_buf_bytes, base_est.bytes_written)
+    });
     let ensure_bufs =
         |rt: &CudaRuntime, allocs: &mut Vec<CuDevicePtr>, count: usize| -> anyhow::Result<()> {
             while allocs.len() < count {
@@ -675,6 +974,7 @@ pub fn autotune_cuda_kernel(
                         achieved_bw_gbs: None,
                         achieved_tflops: None,
                         speedup_vs_default: None,
+                        parity: None,
                         rejected_reason: Some(format!("emit failed: {err}")),
                     },
                     prog,
@@ -707,6 +1007,7 @@ pub fn autotune_cuda_kernel(
                         achieved_bw_gbs: None,
                         achieved_tflops: None,
                         speedup_vs_default: None,
+                        parity: None,
                         rejected_reason: Some(format!("nvcc failed: {err}")),
                     },
                     prog,
@@ -731,6 +1032,7 @@ pub fn autotune_cuda_kernel(
                     achieved_bw_gbs: None,
                     achieved_tflops: None,
                     speedup_vs_default: None,
+                    parity: None,
                     rejected_reason: Some(format!(
                         "spills detected (stack={}B, st={}B, ld={}B)",
                         ptxas.stack_frame_bytes, ptxas.spill_stores_bytes, ptxas.spill_loads_bytes
@@ -775,6 +1077,7 @@ pub fn autotune_cuda_kernel(
                         achieved_bw_gbs: None,
                         achieved_tflops: None,
                         speedup_vs_default: None,
+                        parity: None,
                         rejected_reason: Some(format!("module load failed: {err}")),
                     },
                     prog,
@@ -837,6 +1140,78 @@ pub fn autotune_cuda_kernel(
             })
             .collect();
 
+        // Optional automatic numerical parity + edge-case verification against the baseline oracle.
+        let parity_res = if let Some(oracle) = parity_oracle.as_mut() {
+            // SAFETY: `kernel_params` matches the exact parsed CUDA signature and all pointers are live.
+            match unsafe {
+                oracle.verify_candidate(
+                    rt,
+                    func,
+                    emitted.launch_grid,
+                    emitted.launch_block,
+                    emitted.dynamic_smem_bytes as u32,
+                    &parsed_params,
+                    &allocs,
+                    &mut kernel_params,
+                    &prog,
+                    cfg,
+                )
+            } {
+                Ok(rep) if rep.passed => Some(rep),
+                Ok(rep) => {
+                    let reason = rep
+                        .failure_summary()
+                        .unwrap_or_else(|| "numerical parity failed".to_owned());
+                    entries.push((
+                        AutotuneCandidateResult {
+                            rank: 0,
+                            is_default,
+                            params,
+                            launch_grid: emitted.launch_grid,
+                            launch_block: emitted.launch_block,
+                            dynamic_smem_bytes: emitted.dynamic_smem_bytes,
+                            ptxas,
+                            predicted_us: est.predicted_us,
+                            measured_us: None,
+                            prediction_error_pct: None,
+                            achieved_bw_gbs: None,
+                            achieved_tflops: None,
+                            speedup_vs_default: None,
+                            parity: Some(rep),
+                            rejected_reason: Some(reason),
+                        },
+                        prog,
+                    ));
+                    continue;
+                }
+                Err(err) => {
+                    entries.push((
+                        AutotuneCandidateResult {
+                            rank: 0,
+                            is_default,
+                            params,
+                            launch_grid: emitted.launch_grid,
+                            launch_block: emitted.launch_block,
+                            dynamic_smem_bytes: emitted.dynamic_smem_bytes,
+                            ptxas,
+                            predicted_us: est.predicted_us,
+                            measured_us: None,
+                            prediction_error_pct: None,
+                            achieved_bw_gbs: None,
+                            achieved_tflops: None,
+                            speedup_vs_default: None,
+                            parity: None,
+                            rejected_reason: Some(format!("parity run failed: {err}")),
+                        },
+                        prog,
+                    ));
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+
         // SAFETY: `kernel_params` matches the exact parsed CUDA signature and all pointers are live.
         let timed = unsafe {
             rt.time_kernel_us(
@@ -883,6 +1258,7 @@ pub fn autotune_cuda_kernel(
                         achieved_bw_gbs: Some(bw_gbs),
                         achieved_tflops: Some(tflops),
                         speedup_vs_default: None,
+                        parity: parity_res,
                         rejected_reason: None,
                     },
                     prog,
@@ -904,6 +1280,7 @@ pub fn autotune_cuda_kernel(
                         achieved_bw_gbs: None,
                         achieved_tflops: None,
                         speedup_vs_default: None,
+                        parity: parity_res,
                         rejected_reason: Some(format!("GPU launch failed: {err}")),
                     },
                     prog,
@@ -1001,7 +1378,10 @@ pub struct TacticCandidateResult {
     /// Achieved effective compute throughput in TFLOP/s.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub achieved_tflops: Option<f64>,
-    /// Rejection reason when compilation, PTX/SASS audit, or GPU launch failed.
+    /// Automatic numerical parity + edge-case verification report against the baseline oracle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parity: Option<ParityReport>,
+    /// Rejection reason when compilation, PTX/SASS audit, parity, or GPU launch failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rejected_reason: Option<String>,
 }
@@ -1149,6 +1529,14 @@ pub fn autotune_contract(
     let mut allocs: Vec<CuDevicePtr> = Vec::new();
     let per_buf_bytes: usize = 64 * 1024 * 1024;
     let empirical = rt.is_some();
+    let base_est = estimate_kernel_cost_with_context(
+        &contract.baseline.adapted_for(target.arch),
+        target,
+        cfg.cost_context,
+    );
+    let mut parity_oracle = (empirical && cfg.verify_parity).then(|| {
+        GpuParityOracle::new(cfg.verify_non_finite, per_buf_bytes, base_est.bytes_written)
+    });
 
     let mut entries: Vec<(TacticCandidateResult, KernelProgram)> =
         Vec::with_capacity(expanded.len());
@@ -1172,6 +1560,7 @@ pub fn autotune_contract(
                         measured_us: None,
                         achieved_bw_gbs: None,
                         achieved_tflops: None,
+                        parity: None,
                         rejected_reason: Some(format!("emit failed: {err}")),
                     },
                     cand.program,
@@ -1203,6 +1592,7 @@ pub fn autotune_contract(
                         measured_us: None,
                         achieved_bw_gbs: None,
                         achieved_tflops: None,
+                        parity: None,
                         rejected_reason: Some(format!("JIT compile failed: {err}")),
                     },
                     cand.program,
@@ -1238,6 +1628,7 @@ pub fn autotune_contract(
                     measured_us: None,
                     achieved_bw_gbs: None,
                     achieved_tflops: None,
+                    parity: None,
                     rejected_reason: Some(reason),
                 },
                 cand.program,
@@ -1275,6 +1666,7 @@ pub fn autotune_contract(
                             measured_us: None,
                             achieved_bw_gbs: None,
                             achieved_tflops: None,
+                            parity: None,
                             rejected_reason: Some(format!("cubin load failed: {err}")),
                         },
                         cand.program,
@@ -1335,6 +1727,76 @@ pub fn autotune_contract(
                 })
                 .collect();
 
+            // Automatic numerical parity + edge-case verification against the baseline tactic oracle.
+            let parity_res = if let Some(oracle) = parity_oracle.as_mut() {
+                // SAFETY: `kernel_params` matches the parsed CUDA signature and all pointers are live.
+                match unsafe {
+                    oracle.verify_candidate(
+                        cuda_rt,
+                        func,
+                        emitted.launch_grid,
+                        emitted.launch_block,
+                        emitted.dynamic_smem_bytes as u32,
+                        &parsed_params,
+                        &allocs,
+                        &mut kernel_params,
+                        &cand.program,
+                        cfg,
+                    )
+                } {
+                    Ok(rep) if rep.passed => Some(rep),
+                    Ok(rep) => {
+                        let reason = rep
+                            .failure_summary()
+                            .unwrap_or_else(|| "numerical parity failed".to_owned());
+                        entries.push((
+                            TacticCandidateResult {
+                                rank: 0,
+                                tactic_id: cand.tactic_id,
+                                rationale: cand.rationale,
+                                entry_symbol: emitted.entry_symbol,
+                                tune_params: cand.tune_params,
+                                ptx_compiler: Some(artifacts.ptx_compiler),
+                                ptxas: artifacts.ptxas,
+                                audit: Some(audit_rep),
+                                predicted_us: cand.predicted_us,
+                                measured_us: None,
+                                achieved_bw_gbs: None,
+                                achieved_tflops: None,
+                                parity: Some(rep),
+                                rejected_reason: Some(reason),
+                            },
+                            cand.program,
+                        ));
+                        continue;
+                    }
+                    Err(err) => {
+                        entries.push((
+                            TacticCandidateResult {
+                                rank: 0,
+                                tactic_id: cand.tactic_id,
+                                rationale: cand.rationale,
+                                entry_symbol: emitted.entry_symbol,
+                                tune_params: cand.tune_params,
+                                ptx_compiler: Some(artifacts.ptx_compiler),
+                                ptxas: artifacts.ptxas,
+                                audit: Some(audit_rep),
+                                predicted_us: cand.predicted_us,
+                                measured_us: None,
+                                achieved_bw_gbs: None,
+                                achieved_tflops: None,
+                                parity: None,
+                                rejected_reason: Some(format!("parity run failed: {err}")),
+                            },
+                            cand.program,
+                        ));
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+
             // SAFETY: `kernel_params` matches the parsed CUDA signature and all pointers are live.
             let timed = unsafe {
                 cuda_rt.time_kernel_us(
@@ -1374,6 +1836,7 @@ pub fn autotune_contract(
                             measured_us: Some(meas_us),
                             achieved_bw_gbs: Some(bw_gbs),
                             achieved_tflops: Some(tflops),
+                            parity: parity_res,
                             rejected_reason: None,
                         },
                         cand.program,
@@ -1394,6 +1857,7 @@ pub fn autotune_contract(
                             measured_us: None,
                             achieved_bw_gbs: None,
                             achieved_tflops: None,
+                            parity: parity_res,
                             rejected_reason: Some(format!("GPU launch failed: {err}")),
                         },
                         cand.program,
@@ -1415,6 +1879,7 @@ pub fn autotune_contract(
                     measured_us: None,
                     achieved_bw_gbs: None,
                     achieved_tflops: None,
+                    parity: None,
                     rejected_reason: None,
                 },
                 cand.program,
@@ -1567,6 +2032,7 @@ ptxas info    : Used 62 registers, 18432 bytes smem, 392 bytes cmem[0]
                 achieved_bw_gbs: Some(782.0),
                 achieved_tflops: Some(2.77),
                 speedup_vs_default: Some(1.14),
+                parity: None,
                 rejected_reason: None,
             }],
             best_override: Some(schedule_override_from_program(&prog)),
