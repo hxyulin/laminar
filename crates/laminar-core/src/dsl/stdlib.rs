@@ -46,6 +46,10 @@ pub const STDLIB_SUITE_SOURCES: &[(&str, &str)] = &[
         include_str!("../../../../stdlib/int8_kernels.lam"),
     ),
     (
+        "hint4_kernels.lam",
+        include_str!("../../../../stdlib/hint4_kernels.lam"),
+    ),
+    (
         "qwen4_hot_decode.lam",
         include_str!("../../../../stdlib/qwen4_hot_decode.lam"),
     ),

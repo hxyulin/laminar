@@ -862,7 +862,6 @@ kernel qwen4_linear_nvfp4_k512_rows<B: dim = 1, N0: dim = 2048>(
     uint8_t s[8][16];
 };"#;
         body r#"    constexpr int K = 512;
-    constexpr int Warps = 2;
     const int g_row0 = static_cast<int>(blockIdx.x) * 8;
     const int row_base = static_cast<int>(blockIdx.y) * 8;
     const int tid = static_cast<int>(threadIdx.x);

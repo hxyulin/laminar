@@ -22,6 +22,24 @@ use crate::{
     graph::{PointwiseOp, PointwiseStep},
 };
 
+/// Canonical HINT4L / HINT4XL LUT tables and templated CUDA device helpers, lazily emitted
+/// once per translation unit when any kernel references `siphon_hint4::`.
+const HINT4_CUDA_PRELUDE: &str = include_str!("hint4_cuda_prelude.cuh");
+
+fn program_uses_hint4_prelude(program: &KernelProgram) -> bool {
+    let KernelBody::Custom(custom) = &program.body else {
+        return false;
+    };
+    custom.targets.values().any(|t| match t {
+        InlineTarget::CudaPtx {
+            helper_code,
+            body_code,
+            ..
+        } => helper_code.contains("siphon_hint4::") || body_code.contains("siphon_hint4::"),
+        _ => false,
+    })
+}
+
 /// Lowers `program` into CUDA C++ for `arch` (`CudaSm89` or `CudaSm120a`).
 pub fn emit_cuda(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<EmittedKernelSource> {
     let sched = &program.schedule;
@@ -32,6 +50,10 @@ pub fn emit_cuda(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Em
 
     let mut src = String::with_capacity(8192);
     emit_header(&mut src, program, arch, pdl_enabled);
+    if program_uses_hint4_prelude(program) {
+        src.push('\n');
+        src.push_str(HINT4_CUDA_PRELUDE);
+    }
     let launch_grid = emit_cuda_body(&mut src, program, &entry_symbol, arch, is_sm89, pdl_enabled)?;
     emit_standalone_harness(&mut src, &entry_symbol);
 
@@ -93,6 +115,10 @@ pub fn emit_cuda_bundle(programs: &[KernelProgram], arch: TargetArch) -> anyhow:
     let any_pdl = !is_sm89 && adapted.iter().any(|p| p.schedule.pdl.enabled);
     let mut out = String::with_capacity(programs.len() * 8192);
     emit_header(&mut out, &adapted[0], arch, any_pdl);
+    if adapted.iter().any(program_uses_hint4_prelude) {
+        out.push('\n');
+        out.push_str(HINT4_CUDA_PRELUDE);
+    }
 
     for (idx, prog) in adapted.iter().enumerate() {
         let pdl_enabled = prog.schedule.pdl.enabled && !is_sm89;

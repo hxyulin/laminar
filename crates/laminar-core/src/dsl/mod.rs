@@ -1286,5 +1286,55 @@ kernel swiglu_sm89_check {
         assert!(bundled.contains("namespace laminar_k_4"));
         assert!(bundled.contains("void stdlib_hint4xl_gate_up_dp4a("));
         assert!(bundled.contains("void qwen4_experts_down_combine_nvfp4_decode("));
+        assert!(
+            !bundled.contains("namespace siphon_hint4"),
+            "non-HINT4-prelude bundles must not emit siphon_hint4 tables"
+        );
+
+        // Verify all 24 HINT4L/HINT4XL kernels resolve and emit a single siphon_hint4 prelude.
+        let hint4_names = [
+            "hint4_h256_quant_b256f",
+            "hint4_h256_quant_b256f_rm",
+            "hint4_h256_rot_bf16_to_f16",
+            "hint4_repack_codes_paired",
+            "hint4l_gemm_b256f_128x64",
+            "hint4l_gemm_b256f_64x128",
+            "hint4xl_gemm_b256f_128x64",
+            "hint4xl_gemm_b256f_64x128",
+            "hint4l_moe_gate_up_swiglu_prefill_128x64",
+            "hint4l_moe_gate_up_swiglu_prefill_64x128",
+            "hint4xl_moe_gate_up_swiglu_prefill_128x64",
+            "hint4xl_moe_gate_up_swiglu_prefill_64x128",
+            "hint4l_moe_gate_up_swiglu_decode_dp4a",
+            "stdlib_hint4xl_gate_up_dp4a",
+            "hint4l_moe_gate_up_swiglu_decode_w4a16",
+            "hint4xl_moe_gate_up_swiglu_decode_w4a16",
+            "hint4l_moe_down_combine_decode_dp4a",
+            "stdlib_hint4xl_down_combine_dp4a",
+            "hint4l_moe_down_combine_decode_w4a16",
+            "hint4xl_moe_down_combine_decode_w4a16",
+            "hint4l_moe_gate_up_swiglu_grouped",
+            "hint4xl_moe_gate_up_swiglu_grouped",
+            "hint4l_moe_down_grouped",
+            "hint4xl_moe_down_grouped",
+        ];
+        let hint4_progs: Vec<KernelProgram> = hint4_names
+            .iter()
+            .map(|name| embedded_program(name).unwrap_or_else(|| panic!("missing hint4 {name}")))
+            .collect();
+        for arch in [TargetArch::CudaSm89, TargetArch::CudaSm120a] {
+            let cu = emit_cuda_bundle(&hint4_progs, arch).expect("emit_cuda_bundle hint4");
+            assert_eq!(
+                cu.matches("namespace siphon_hint4 {").count(),
+                1,
+                "siphon_hint4 prelude must be emitted exactly once on {arch}"
+            );
+            for name in hint4_names {
+                assert!(
+                    cu.contains(&format!("void {name}(")),
+                    "missing entry {name} in HINT4 bundle on {arch}"
+                );
+            }
+        }
     }
 }
