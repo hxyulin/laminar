@@ -38,6 +38,31 @@ pub const STDLIB_EMBEDDED_SOURCES: &[(&str, &str)] = &[
     ),
 ];
 
+/// Extended self-hosted kernel suites embedded from `stdlib/*.lam` (INT8/HINT4XL,
+/// Qwen4 hot decode, batch verify, MTP batch, and GDN batch/MTP).
+pub const STDLIB_SUITE_SOURCES: &[(&str, &str)] = &[
+    (
+        "int8_kernels.lam",
+        include_str!("../../../../stdlib/int8_kernels.lam"),
+    ),
+    (
+        "qwen4_hot_decode.lam",
+        include_str!("../../../../stdlib/qwen4_hot_decode.lam"),
+    ),
+    (
+        "qwen4_batch_verify.lam",
+        include_str!("../../../../stdlib/qwen4_batch_verify.lam"),
+    ),
+    (
+        "qwen4_mtp_batch.lam",
+        include_str!("../../../../stdlib/qwen4_mtp_batch.lam"),
+    ),
+    (
+        "qwen4_gdn_batch_mtp.lam",
+        include_str!("../../../../stdlib/qwen4_gdn_batch_mtp.lam"),
+    ),
+];
+
 /// Environment variable specifying colon/semicolon-separated directories of external `*.lam`
 /// [`KernelProgram`] definitions loaded by [`KernelStdlib::with_env_defaults`].
 pub const STDLIB_PATH_ENV: &str = "LAMINAR_STDLIB_PATH";
@@ -65,12 +90,43 @@ fn parsed_embedded_programs() -> &'static [KernelProgram] {
     })
 }
 
+fn parsed_suite_programs() -> &'static [KernelProgram] {
+    static CACHE: OnceLock<Vec<KernelProgram>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut out = Vec::new();
+        for &(file, src) in STDLIB_SUITE_SOURCES {
+            let parsed = parse_lam(src)
+                .unwrap_or_else(|err| panic!("embedded stdlib/{file} failed to parse: {err}"));
+            out.extend(parsed);
+        }
+        out
+    })
+}
+
 /// Looks up one of the 12 built-in kernels parsed from `stdlib/*.lam`.
 #[must_use]
 pub fn builtin_program(name: &str) -> Option<KernelProgram> {
     parsed_embedded_programs()
         .iter()
         .find(|p| p.name == name)
+        .cloned()
+}
+
+/// Looks up any embedded kernel program by name (or custom entry symbol) across both
+/// [`STDLIB_EMBEDDED_SOURCES`] and [`STDLIB_SUITE_SOURCES`].
+#[must_use]
+pub fn embedded_program(name: &str) -> Option<KernelProgram> {
+    let matches = |p: &&KernelProgram| {
+        p.name == name
+            || matches!(
+                &p.body,
+                KernelBody::Custom(custom) if custom.op_name == name
+            )
+    };
+    parsed_embedded_programs()
+        .iter()
+        .find(matches)
+        .or_else(|| parsed_suite_programs().iter().find(matches))
         .cloned()
 }
 

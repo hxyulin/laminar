@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 pub use epilogue::{EpilogueContext, EpilogueOp, EpilogueRequirements};
 pub use ext::{CustomKernelOp, InlineTarget};
+pub use lower_cuda::emit_cuda_bundle;
 pub use manifest::{DispatchKey, LaminarManifest, ManifestEntry, sha256_hex};
 pub use presets::{PRESET_NAMES, all_presets, preset_by_name};
 pub use quant::{BlockQuantSpec, QuantFormat, ScaleDType, TileLayout};
@@ -34,9 +35,10 @@ pub use schedule::{
 };
 pub use spec::{ArgRole, KernelArgSpec, KernelBody, KernelProgram, MemLayout, QuantEncoding};
 pub use stdlib::{
-    KernelStdlib, STDLIB_CUSTOM_NAMES, STDLIB_EMBEDDED_SOURCES, STDLIB_PATH_ENV, StdlibEntry,
-    StdlibOrigin, all_stdlib_custom_kernels, builtin_program, stdlib_flash_decode_splitkv,
-    stdlib_q4_g64_affine_gemv, stdlib_qwen4_experts_down_combine_nvfp4_decode,
+    KernelStdlib, STDLIB_CUSTOM_NAMES, STDLIB_EMBEDDED_SOURCES, STDLIB_PATH_ENV,
+    STDLIB_SUITE_SOURCES, StdlibEntry, StdlibOrigin, all_stdlib_custom_kernels, builtin_program,
+    embedded_program, stdlib_flash_decode_splitkv, stdlib_q4_g64_affine_gemv,
+    stdlib_qwen4_experts_down_combine_nvfp4_decode,
 };
 pub use tune::{
     KNOWN_SCHEDULE_FIELDS, KNOWN_TARGET_PROPS, TuneBinOp, TuneConstraint, TuneExpr, TuneParam,
@@ -1266,5 +1268,23 @@ kernel swiglu_sm89_check {
         let i8_5090 = crate::cost_model::peak_tflops_for(&rtx5090, MmaInst::CudaM16n8k32Int8);
         let bf_5090 = crate::cost_model::peak_tflops_for(&rtx5090, MmaInst::CudaM16n8k16Bf16);
         assert!(i8_5090 >= bf_5090 * 1.95 && i8_5090 > 830.0);
+
+        // Verify embedded_program lookup and multi-kernel emit_cuda_bundle isolation.
+        let bundle_progs: Vec<KernelProgram> = [
+            "stdlib_hint4xl_gate_up_dp4a",
+            "stdlib_hint4xl_down_combine_dp4a",
+            "qwen4_rms_norm_1p",
+            "qwen4_experts_gate_up_nvfp4_decode",
+            "qwen4_experts_down_combine_nvfp4_decode",
+        ]
+        .into_iter()
+        .map(|name| embedded_program(name).unwrap_or_else(|| panic!("missing embedded {name}")))
+        .collect();
+        let bundled =
+            emit_cuda_bundle(&bundle_progs, TargetArch::CudaSm89).expect("emit_cuda_bundle sm_89");
+        assert!(bundled.contains("namespace laminar_k_0"));
+        assert!(bundled.contains("namespace laminar_k_4"));
+        assert!(bundled.contains("void stdlib_hint4xl_gate_up_dp4a("));
+        assert!(bundled.contains("void qwen4_experts_down_combine_nvfp4_decode("));
     }
 }

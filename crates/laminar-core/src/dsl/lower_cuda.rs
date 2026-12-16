@@ -23,566 +23,16 @@ use crate::{
 };
 
 /// Lowers `program` into CUDA C++ for `arch` (`CudaSm89` or `CudaSm120a`).
-#[expect(
-    clippy::too_many_lines,
-    reason = "Dispatches all 7 KernelBody variants into CUDA codegen."
-)]
 pub fn emit_cuda(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<EmittedKernelSource> {
     let sched = &program.schedule;
     let is_sm89 = arch == TargetArch::CudaSm89;
     let pdl_enabled = sched.pdl.enabled && !is_sm89;
-    let req = EpilogueRequirements::analyze(&program.epilogue);
     let smem_bytes = sched.estimate_smem_bytes(&program.body);
-    let entry_symbol = match &program.body {
-        KernelBody::Custom(custom) if !custom.op_name.trim().is_empty() => {
-            sanitize_ident(&custom.op_name)
-        }
-        _ => sanitize_ident(&program.name),
-    };
+    let entry_symbol = cuda_entry_symbol(program);
 
     let mut src = String::with_capacity(8192);
     emit_header(&mut src, program, arch, pdl_enabled);
-
-    let launch_grid = match &program.body {
-        KernelBody::QuantGemv {
-            m,
-            k,
-            weight_enc,
-            act_enc,
-            out_enc,
-            grouped_experts,
-        } => emit_quant_gemv(
-            &mut src,
-            &entry_symbol,
-            *m,
-            *k,
-            *weight_enc,
-            *act_enc,
-            *out_enc,
-            *grouped_experts,
-            program,
-            is_sm89,
-            pdl_enabled,
-            req,
-        ),
-        KernelBody::TiledGemm {
-            m,
-            n,
-            k,
-            weight_enc,
-            act_enc,
-            out_enc,
-            trans_a,
-            trans_b,
-            accumulate,
-        } => emit_tiled_gemm(
-            &mut src,
-            &entry_symbol,
-            *m,
-            *n,
-            *k,
-            *weight_enc,
-            *act_enc,
-            *out_enc,
-            *trans_a,
-            *trans_b,
-            *accumulate,
-            program,
-            is_sm89,
-            pdl_enabled,
-            req,
-        ),
-        KernelBody::RmsNorm {
-            hidden,
-            eps,
-            one_plus_weight,
-            residual_add,
-        } => emit_rms_norm(
-            &mut src,
-            &entry_symbol,
-            *hidden,
-            *eps,
-            *one_plus_weight,
-            *residual_add,
-            program,
-            arch,
-            pdl_enabled,
-            req,
-        ),
-        KernelBody::SwiGluFused {
-            hidden,
-            intermediate,
-            weight_enc,
-            act_enc,
-            out_enc,
-            grouped_experts,
-        } => emit_swiglu_fused(
-            &mut src,
-            &entry_symbol,
-            *hidden,
-            *intermediate,
-            *weight_enc,
-            *act_enc,
-            *out_enc,
-            *grouped_experts,
-            program,
-            is_sm89,
-            pdl_enabled,
-            req,
-        ),
-        KernelBody::MoeCombine {
-            hidden,
-            top_k,
-            weight_enc,
-        } => emit_moe_combine(
-            &mut src,
-            &entry_symbol,
-            *hidden,
-            *top_k,
-            *weight_enc,
-            program,
-            is_sm89,
-            pdl_enabled,
-            req,
-        ),
-        KernelBody::AttentionDecode {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            kv_enc,
-            split_kv,
-            sliding_window,
-            sink_tokens,
-            logit_softcap,
-            gqa_group_shared,
-            output_gate,
-            paged_block_size,
-        } => emit_attention_decode(
-            &mut src,
-            &entry_symbol,
-            *head_dim,
-            *num_q_heads,
-            *num_kv_heads,
-            *kv_enc,
-            *split_kv,
-            *sliding_window,
-            *sink_tokens,
-            *logit_softcap,
-            *gqa_group_shared,
-            *output_gate,
-            *paged_block_size,
-            program,
-            is_sm89,
-            pdl_enabled,
-            req,
-        ),
-        KernelBody::AttentionSplitReduce {
-            head_dim,
-            num_q_heads,
-            split_kv,
-            out_enc,
-        } => emit_attention_split_reduce(
-            &mut src,
-            &entry_symbol,
-            *head_dim,
-            *num_q_heads,
-            *split_kv,
-            *out_enc,
-            program,
-            is_sm89,
-            pdl_enabled,
-            req,
-        ),
-        KernelBody::AttentionPrefill {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            sliding_window,
-            logit_softcap,
-            causal,
-            save_lse,
-            varlen,
-            out_enc,
-        } => {
-            if *varlen {
-                emit_attention_prefill_varlen(
-                    &mut src,
-                    &entry_symbol,
-                    *head_dim,
-                    *num_q_heads,
-                    *num_kv_heads,
-                    *sliding_window,
-                    *logit_softcap,
-                    *causal,
-                    *save_lse,
-                    *out_enc,
-                    program,
-                    is_sm89,
-                    pdl_enabled,
-                    req,
-                )
-            } else {
-                emit_attention_prefill(
-                    &mut src,
-                    &entry_symbol,
-                    *head_dim,
-                    *num_q_heads,
-                    *num_kv_heads,
-                    *sliding_window,
-                    *logit_softcap,
-                    *causal,
-                    *save_lse,
-                    *out_enc,
-                    program,
-                    is_sm89,
-                    pdl_enabled,
-                    req,
-                )
-            }
-        }
-        KernelBody::MlaDecode {
-            kv_lora_rank,
-            qk_rope_head_dim,
-            v_head_dim,
-            num_q_heads,
-            kv_enc,
-            split_kv,
-        } => emit_mla_decode(
-            &mut src,
-            &entry_symbol,
-            *kv_lora_rank,
-            *qk_rope_head_dim,
-            *v_head_dim,
-            *num_q_heads,
-            *kv_enc,
-            *split_kv,
-            program,
-            is_sm89,
-            pdl_enabled,
-            req,
-        ),
-        KernelBody::RecurrentGdnStep {
-            head_dim,
-            num_heads,
-            state_enc,
-            num_k_heads,
-            l2_norm_qk,
-            gated_rmsnorm,
-        } => emit_recurrent_gdn(
-            &mut src,
-            &entry_symbol,
-            *head_dim,
-            *num_heads,
-            *state_enc,
-            *num_k_heads,
-            *l2_norm_qk,
-            *gated_rmsnorm,
-            program,
-            is_sm89,
-            pdl_enabled,
-            req,
-        ),
-        KernelBody::CausalConv1dStep {
-            channels,
-            kernel_size,
-            silu,
-            act_enc,
-        } => emit_causal_conv1d(
-            &mut src,
-            &entry_symbol,
-            *channels,
-            *kernel_size,
-            *silu,
-            *act_enc,
-            program,
-            is_sm89,
-            pdl_enabled,
-            req,
-        ),
-        KernelBody::RecurrentSsmStep {
-            num_heads,
-            head_dim,
-            d_state,
-            state_enc,
-        } => emit_recurrent_ssm(
-            &mut src,
-            &entry_symbol,
-            *num_heads,
-            *head_dim,
-            *d_state,
-            *state_enc,
-            program,
-            is_sm89,
-            pdl_enabled,
-            req,
-        ),
-        KernelBody::RopeQkNormKvWrite {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            rot_dim,
-            rope_theta,
-            one_plus_weight,
-            qk_norm,
-            kv_enc,
-        } => emit_rope_qknorm_kv_write(
-            &mut src,
-            &entry_symbol,
-            *head_dim,
-            *num_q_heads,
-            *num_kv_heads,
-            *rot_dim,
-            *rope_theta,
-            *one_plus_weight,
-            *qk_norm,
-            *kv_enc,
-            program,
-            is_sm89,
-            pdl_enabled,
-            req,
-        ),
-        KernelBody::CrossEntropyLoss {
-            vocab_size,
-            act_enc,
-            backward,
-        } => emit_cross_entropy_loss(
-            &mut src,
-            &entry_symbol,
-            *vocab_size,
-            *act_enc,
-            *backward,
-            program,
-            pdl_enabled,
-        ),
-        KernelBody::RmsNormBwd {
-            hidden,
-            eps,
-            one_plus_weight,
-            act_enc,
-        } => emit_rms_norm_bwd(
-            &mut src,
-            &entry_symbol,
-            *hidden,
-            *eps,
-            *one_plus_weight,
-            *act_enc,
-            program,
-            pdl_enabled,
-        ),
-        KernelBody::SiluMulBwd { hidden, act_enc } => emit_silu_mul_bwd(
-            &mut src,
-            &entry_symbol,
-            *hidden,
-            *act_enc,
-            program,
-            pdl_enabled,
-        ),
-        KernelBody::RopeBwd {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            rot_dim,
-            rope_theta,
-            act_enc,
-        } => emit_rope_bwd(
-            &mut src,
-            &entry_symbol,
-            *head_dim,
-            *num_q_heads,
-            *num_kv_heads,
-            *rot_dim,
-            *rope_theta,
-            *act_enc,
-            program,
-            pdl_enabled,
-        ),
-        KernelBody::AttentionBwd {
-            head_dim,
-            num_q_heads,
-            num_kv_heads,
-            causal,
-            sliding_window,
-            act_enc,
-            use_lse,
-            varlen,
-            out_enc,
-        } => {
-            if *varlen {
-                emit_attention_bwd_varlen(
-                    &mut src,
-                    &entry_symbol,
-                    *head_dim,
-                    *num_q_heads,
-                    *num_kv_heads,
-                    *causal,
-                    *sliding_window,
-                    *act_enc,
-                    *use_lse,
-                    *out_enc,
-                    program,
-                    pdl_enabled,
-                    req,
-                )
-            } else {
-                emit_attention_bwd(
-                    &mut src,
-                    &entry_symbol,
-                    *head_dim,
-                    *num_q_heads,
-                    *num_kv_heads,
-                    *causal,
-                    *sliding_window,
-                    *act_enc,
-                    *use_lse,
-                    *out_enc,
-                    program,
-                    pdl_enabled,
-                    req,
-                )
-            }
-        }
-        KernelBody::AdamWStep {
-            num_elems,
-            lr,
-            beta1,
-            beta2,
-            eps,
-            weight_decay,
-            param_enc,
-            state_enc,
-        } => emit_adamw_step(
-            &mut src,
-            &entry_symbol,
-            *num_elems,
-            *lr,
-            *beta1,
-            *beta2,
-            *eps,
-            *weight_decay,
-            *param_enc,
-            *state_enc,
-            program,
-            pdl_enabled,
-        ),
-        KernelBody::FusedElementwise {
-            num_inputs,
-            steps,
-            output_steps,
-            act_enc,
-        } => emit_fused_elementwise(
-            &mut src,
-            &entry_symbol,
-            *num_inputs,
-            steps,
-            output_steps,
-            *act_enc,
-            program,
-            pdl_enabled,
-        ),
-        KernelBody::EmbedLookup {
-            vocab_size,
-            hidden,
-            weight_enc,
-            out_enc,
-        } => emit_embed_lookup(
-            &mut src,
-            &entry_symbol,
-            *vocab_size,
-            *hidden,
-            *weight_enc,
-            *out_enc,
-            program,
-            pdl_enabled,
-        ),
-        KernelBody::EmbedBwd {
-            vocab_size,
-            hidden,
-            act_enc,
-        } => emit_embed_bwd(
-            &mut src,
-            &entry_symbol,
-            *vocab_size,
-            *hidden,
-            *act_enc,
-            program,
-            pdl_enabled,
-        ),
-        KernelBody::GradClipNorm {
-            num_elems,
-            max_norm,
-            act_enc,
-        } => emit_grad_clip_norm(
-            &mut src,
-            &entry_symbol,
-            *num_elems,
-            *max_norm,
-            *act_enc,
-            program,
-            pdl_enabled,
-        ),
-        KernelBody::LayerNorm {
-            hidden,
-            eps,
-            has_bias,
-            act_enc,
-        } => emit_layer_norm(
-            &mut src,
-            &entry_symbol,
-            *hidden,
-            *eps,
-            *has_bias,
-            *act_enc,
-            program,
-            pdl_enabled,
-        ),
-        KernelBody::LayerNormBwd {
-            hidden,
-            eps,
-            has_bias,
-            act_enc,
-        } => emit_layer_norm_bwd(
-            &mut src,
-            &entry_symbol,
-            *hidden,
-            *eps,
-            *has_bias,
-            *act_enc,
-            program,
-            pdl_enabled,
-        ),
-        KernelBody::Softmax {
-            cols,
-            act_enc,
-            backward,
-        } => emit_softmax(
-            &mut src,
-            &entry_symbol,
-            *cols,
-            *act_enc,
-            *backward,
-            program,
-            pdl_enabled,
-        ),
-        KernelBody::QuantizeMxfp8 { cols, act_enc } => emit_quantize_mxfp8(
-            &mut src,
-            &entry_symbol,
-            *cols,
-            *act_enc,
-            program,
-            pdl_enabled,
-        ),
-        KernelBody::Custom(custom) => emit_custom_cuda(
-            &mut src,
-            &entry_symbol,
-            custom,
-            program,
-            arch,
-            is_sm89,
-            pdl_enabled,
-            req,
-        )?,
-    };
-
+    let launch_grid = emit_cuda_body(&mut src, program, &entry_symbol, arch, is_sm89, pdl_enabled)?;
     emit_standalone_harness(&mut src, &entry_symbol);
 
     let mut compile_flags = vec![
@@ -610,6 +60,611 @@ pub fn emit_cuda(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Em
         dynamic_smem_bytes: smem_bytes,
         pdl_safe: true,
     })
+}
+
+/// Emits multiple CUDA kernels into a single self-contained `.cu` translation unit with one
+/// shared `siphon_dsl::` PTX prelude and per-kernel namespace isolation for helper symbols.
+///
+/// Each kernel is automatically adapted and validated for `arch` (`CudaSm89` or `CudaSm120a`).
+/// All `extern "C" __global__` entry points keep their exact unmangled C symbol names.
+///
+/// # Errors
+///
+/// Returns an error if `programs` is empty, `arch` is not a CUDA target, or any program fails
+/// validation or CUDA lowering.
+pub fn emit_cuda_bundle(programs: &[KernelProgram], arch: TargetArch) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        !programs.is_empty(),
+        "emit_cuda_bundle requires at least one program"
+    );
+    anyhow::ensure!(
+        arch.is_cuda(),
+        "emit_cuda_bundle requires a CUDA target arch, got {arch}"
+    );
+    let is_sm89 = arch == TargetArch::CudaSm89;
+
+    let mut adapted = Vec::with_capacity(programs.len());
+    for raw in programs {
+        let p = raw.adapted_for(arch);
+        p.validate(arch)?;
+        adapted.push(p);
+    }
+
+    let any_pdl = !is_sm89 && adapted.iter().any(|p| p.schedule.pdl.enabled);
+    let mut out = String::with_capacity(programs.len() * 8192);
+    emit_header(&mut out, &adapted[0], arch, any_pdl);
+
+    for (idx, prog) in adapted.iter().enumerate() {
+        let pdl_enabled = prog.schedule.pdl.enabled && !is_sm89;
+        let entry_symbol = cuda_entry_symbol(prog);
+        let mut body = String::with_capacity(8192);
+        emit_cuda_body(&mut body, prog, &entry_symbol, arch, is_sm89, pdl_enabled)?;
+        let _ = writeln!(out, "\nnamespace laminar_k_{idx} {{");
+        for line in body.lines() {
+            if line.trim_start().starts_with("#include") {
+                continue;
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        let _ = writeln!(out, "}} // namespace laminar_k_{idx}");
+    }
+    Ok(out)
+}
+
+fn cuda_entry_symbol(program: &KernelProgram) -> String {
+    match &program.body {
+        KernelBody::Custom(custom) if !custom.op_name.trim().is_empty() => {
+            sanitize_ident(&custom.op_name)
+        }
+        _ => sanitize_ident(&program.name),
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Dispatches all KernelBody variants into CUDA codegen."
+)]
+fn emit_cuda_body(
+    src: &mut String,
+    program: &KernelProgram,
+    entry_symbol: &str,
+    arch: TargetArch,
+    is_sm89: bool,
+    pdl_enabled: bool,
+) -> anyhow::Result<[u32; 3]> {
+    let req = EpilogueRequirements::analyze(&program.epilogue);
+    let launch_grid = match &program.body {
+        KernelBody::QuantGemv {
+            m,
+            k,
+            weight_enc,
+            act_enc,
+            out_enc,
+            grouped_experts,
+        } => emit_quant_gemv(
+            src,
+            entry_symbol,
+            *m,
+            *k,
+            *weight_enc,
+            *act_enc,
+            *out_enc,
+            *grouped_experts,
+            program,
+            is_sm89,
+            pdl_enabled,
+            req,
+        ),
+        KernelBody::TiledGemm {
+            m,
+            n,
+            k,
+            weight_enc,
+            act_enc,
+            out_enc,
+            trans_a,
+            trans_b,
+            accumulate,
+        } => emit_tiled_gemm(
+            src,
+            entry_symbol,
+            *m,
+            *n,
+            *k,
+            *weight_enc,
+            *act_enc,
+            *out_enc,
+            *trans_a,
+            *trans_b,
+            *accumulate,
+            program,
+            is_sm89,
+            pdl_enabled,
+            req,
+        ),
+        KernelBody::RmsNorm {
+            hidden,
+            eps,
+            one_plus_weight,
+            residual_add,
+        } => emit_rms_norm(
+            src,
+            entry_symbol,
+            *hidden,
+            *eps,
+            *one_plus_weight,
+            *residual_add,
+            program,
+            arch,
+            pdl_enabled,
+            req,
+        ),
+        KernelBody::SwiGluFused {
+            hidden,
+            intermediate,
+            weight_enc,
+            act_enc,
+            out_enc,
+            grouped_experts,
+        } => emit_swiglu_fused(
+            src,
+            entry_symbol,
+            *hidden,
+            *intermediate,
+            *weight_enc,
+            *act_enc,
+            *out_enc,
+            *grouped_experts,
+            program,
+            is_sm89,
+            pdl_enabled,
+            req,
+        ),
+        KernelBody::MoeCombine {
+            hidden,
+            top_k,
+            weight_enc,
+        } => emit_moe_combine(
+            src,
+            entry_symbol,
+            *hidden,
+            *top_k,
+            *weight_enc,
+            program,
+            is_sm89,
+            pdl_enabled,
+            req,
+        ),
+        KernelBody::AttentionDecode {
+            head_dim,
+            num_q_heads,
+            num_kv_heads,
+            kv_enc,
+            split_kv,
+            sliding_window,
+            sink_tokens,
+            logit_softcap,
+            gqa_group_shared,
+            output_gate,
+            paged_block_size,
+        } => emit_attention_decode(
+            src,
+            entry_symbol,
+            *head_dim,
+            *num_q_heads,
+            *num_kv_heads,
+            *kv_enc,
+            *split_kv,
+            *sliding_window,
+            *sink_tokens,
+            *logit_softcap,
+            *gqa_group_shared,
+            *output_gate,
+            *paged_block_size,
+            program,
+            is_sm89,
+            pdl_enabled,
+            req,
+        ),
+        KernelBody::AttentionSplitReduce {
+            head_dim,
+            num_q_heads,
+            split_kv,
+            out_enc,
+        } => emit_attention_split_reduce(
+            src,
+            entry_symbol,
+            *head_dim,
+            *num_q_heads,
+            *split_kv,
+            *out_enc,
+            program,
+            is_sm89,
+            pdl_enabled,
+            req,
+        ),
+        KernelBody::AttentionPrefill {
+            head_dim,
+            num_q_heads,
+            num_kv_heads,
+            sliding_window,
+            logit_softcap,
+            causal,
+            save_lse,
+            varlen,
+            out_enc,
+        } => {
+            if *varlen {
+                emit_attention_prefill_varlen(
+                    src,
+                    entry_symbol,
+                    *head_dim,
+                    *num_q_heads,
+                    *num_kv_heads,
+                    *sliding_window,
+                    *logit_softcap,
+                    *causal,
+                    *save_lse,
+                    *out_enc,
+                    program,
+                    is_sm89,
+                    pdl_enabled,
+                    req,
+                )
+            } else {
+                emit_attention_prefill(
+                    src,
+                    entry_symbol,
+                    *head_dim,
+                    *num_q_heads,
+                    *num_kv_heads,
+                    *sliding_window,
+                    *logit_softcap,
+                    *causal,
+                    *save_lse,
+                    *out_enc,
+                    program,
+                    is_sm89,
+                    pdl_enabled,
+                    req,
+                )
+            }
+        }
+        KernelBody::MlaDecode {
+            kv_lora_rank,
+            qk_rope_head_dim,
+            v_head_dim,
+            num_q_heads,
+            kv_enc,
+            split_kv,
+        } => emit_mla_decode(
+            src,
+            entry_symbol,
+            *kv_lora_rank,
+            *qk_rope_head_dim,
+            *v_head_dim,
+            *num_q_heads,
+            *kv_enc,
+            *split_kv,
+            program,
+            is_sm89,
+            pdl_enabled,
+            req,
+        ),
+        KernelBody::RecurrentGdnStep {
+            head_dim,
+            num_heads,
+            state_enc,
+            num_k_heads,
+            l2_norm_qk,
+            gated_rmsnorm,
+        } => emit_recurrent_gdn(
+            src,
+            entry_symbol,
+            *head_dim,
+            *num_heads,
+            *state_enc,
+            *num_k_heads,
+            *l2_norm_qk,
+            *gated_rmsnorm,
+            program,
+            is_sm89,
+            pdl_enabled,
+            req,
+        ),
+        KernelBody::CausalConv1dStep {
+            channels,
+            kernel_size,
+            silu,
+            act_enc,
+        } => emit_causal_conv1d(
+            src,
+            entry_symbol,
+            *channels,
+            *kernel_size,
+            *silu,
+            *act_enc,
+            program,
+            is_sm89,
+            pdl_enabled,
+            req,
+        ),
+        KernelBody::RecurrentSsmStep {
+            num_heads,
+            head_dim,
+            d_state,
+            state_enc,
+        } => emit_recurrent_ssm(
+            src,
+            entry_symbol,
+            *num_heads,
+            *head_dim,
+            *d_state,
+            *state_enc,
+            program,
+            is_sm89,
+            pdl_enabled,
+            req,
+        ),
+        KernelBody::RopeQkNormKvWrite {
+            head_dim,
+            num_q_heads,
+            num_kv_heads,
+            rot_dim,
+            rope_theta,
+            one_plus_weight,
+            qk_norm,
+            kv_enc,
+        } => emit_rope_qknorm_kv_write(
+            src,
+            entry_symbol,
+            *head_dim,
+            *num_q_heads,
+            *num_kv_heads,
+            *rot_dim,
+            *rope_theta,
+            *one_plus_weight,
+            *qk_norm,
+            *kv_enc,
+            program,
+            is_sm89,
+            pdl_enabled,
+            req,
+        ),
+        KernelBody::CrossEntropyLoss {
+            vocab_size,
+            act_enc,
+            backward,
+        } => emit_cross_entropy_loss(
+            src,
+            entry_symbol,
+            *vocab_size,
+            *act_enc,
+            *backward,
+            program,
+            pdl_enabled,
+        ),
+        KernelBody::RmsNormBwd {
+            hidden,
+            eps,
+            one_plus_weight,
+            act_enc,
+        } => emit_rms_norm_bwd(
+            src,
+            entry_symbol,
+            *hidden,
+            *eps,
+            *one_plus_weight,
+            *act_enc,
+            program,
+            pdl_enabled,
+        ),
+        KernelBody::SiluMulBwd { hidden, act_enc } => {
+            emit_silu_mul_bwd(src, entry_symbol, *hidden, *act_enc, program, pdl_enabled)
+        }
+        KernelBody::RopeBwd {
+            head_dim,
+            num_q_heads,
+            num_kv_heads,
+            rot_dim,
+            rope_theta,
+            act_enc,
+        } => emit_rope_bwd(
+            src,
+            entry_symbol,
+            *head_dim,
+            *num_q_heads,
+            *num_kv_heads,
+            *rot_dim,
+            *rope_theta,
+            *act_enc,
+            program,
+            pdl_enabled,
+        ),
+        KernelBody::AttentionBwd {
+            head_dim,
+            num_q_heads,
+            num_kv_heads,
+            causal,
+            sliding_window,
+            act_enc,
+            use_lse,
+            varlen,
+            out_enc,
+        } => {
+            if *varlen {
+                emit_attention_bwd_varlen(
+                    src,
+                    entry_symbol,
+                    *head_dim,
+                    *num_q_heads,
+                    *num_kv_heads,
+                    *causal,
+                    *sliding_window,
+                    *act_enc,
+                    *use_lse,
+                    *out_enc,
+                    program,
+                    pdl_enabled,
+                    req,
+                )
+            } else {
+                emit_attention_bwd(
+                    src,
+                    entry_symbol,
+                    *head_dim,
+                    *num_q_heads,
+                    *num_kv_heads,
+                    *causal,
+                    *sliding_window,
+                    *act_enc,
+                    *use_lse,
+                    *out_enc,
+                    program,
+                    pdl_enabled,
+                    req,
+                )
+            }
+        }
+        KernelBody::AdamWStep {
+            num_elems,
+            lr,
+            beta1,
+            beta2,
+            eps,
+            weight_decay,
+            param_enc,
+            state_enc,
+        } => emit_adamw_step(
+            src,
+            entry_symbol,
+            *num_elems,
+            *lr,
+            *beta1,
+            *beta2,
+            *eps,
+            *weight_decay,
+            *param_enc,
+            *state_enc,
+            program,
+            pdl_enabled,
+        ),
+        KernelBody::FusedElementwise {
+            num_inputs,
+            steps,
+            output_steps,
+            act_enc,
+        } => emit_fused_elementwise(
+            src,
+            entry_symbol,
+            *num_inputs,
+            steps,
+            output_steps,
+            *act_enc,
+            program,
+            pdl_enabled,
+        ),
+        KernelBody::EmbedLookup {
+            vocab_size,
+            hidden,
+            weight_enc,
+            out_enc,
+        } => emit_embed_lookup(
+            src,
+            entry_symbol,
+            *vocab_size,
+            *hidden,
+            *weight_enc,
+            *out_enc,
+            program,
+            pdl_enabled,
+        ),
+        KernelBody::EmbedBwd {
+            vocab_size,
+            hidden,
+            act_enc,
+        } => emit_embed_bwd(
+            src,
+            entry_symbol,
+            *vocab_size,
+            *hidden,
+            *act_enc,
+            program,
+            pdl_enabled,
+        ),
+        KernelBody::GradClipNorm {
+            num_elems,
+            max_norm,
+            act_enc,
+        } => emit_grad_clip_norm(
+            src,
+            entry_symbol,
+            *num_elems,
+            *max_norm,
+            *act_enc,
+            program,
+            pdl_enabled,
+        ),
+        KernelBody::LayerNorm {
+            hidden,
+            eps,
+            has_bias,
+            act_enc,
+        } => emit_layer_norm(
+            src,
+            entry_symbol,
+            *hidden,
+            *eps,
+            *has_bias,
+            *act_enc,
+            program,
+            pdl_enabled,
+        ),
+        KernelBody::LayerNormBwd {
+            hidden,
+            eps,
+            has_bias,
+            act_enc,
+        } => emit_layer_norm_bwd(
+            src,
+            entry_symbol,
+            *hidden,
+            *eps,
+            *has_bias,
+            *act_enc,
+            program,
+            pdl_enabled,
+        ),
+        KernelBody::Softmax {
+            cols,
+            act_enc,
+            backward,
+        } => emit_softmax(
+            src,
+            entry_symbol,
+            *cols,
+            *act_enc,
+            *backward,
+            program,
+            pdl_enabled,
+        ),
+        KernelBody::QuantizeMxfp8 { cols, act_enc } => {
+            emit_quantize_mxfp8(src, entry_symbol, *cols, *act_enc, program, pdl_enabled)
+        }
+        KernelBody::Custom(custom) => emit_custom_cuda(
+            src,
+            entry_symbol,
+            custom,
+            program,
+            arch,
+            is_sm89,
+            pdl_enabled,
+            req,
+        )?,
+    };
+
+    Ok(launch_grid)
 }
 
 fn sanitize_ident(name: &str) -> String {
