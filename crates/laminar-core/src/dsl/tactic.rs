@@ -82,6 +82,9 @@ pub struct KernelTactic {
     /// Tactic-specific applicability guards (e.g., `target.pdl_overlap == true` or `target.native_fp4_mma == true`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub constraints: Vec<TuneConstraint>,
+    /// Optional fixed tune-parameter assignment metadata (populated for pre-expanded tactics).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub default_params: BTreeMap<String, TuneValue>,
 }
 
 /// A single concrete, target-adapted candidate produced by expanding a [`KernelContract`]
@@ -234,6 +237,7 @@ impl KernelContract {
             rationale: rationale.into(),
             program: prog,
             constraints: Vec::new(),
+            default_params: BTreeMap::new(),
         });
         self
     }
@@ -260,6 +264,7 @@ impl KernelContract {
             rationale: rationale.into(),
             program: prog,
             constraints: vec![TuneConstraint::new(guard)],
+            default_params: BTreeMap::new(),
         });
         self
     }
@@ -278,6 +283,26 @@ impl KernelContract {
             rationale: rationale.into(),
             program: builder.build(),
             constraints,
+            default_params: BTreeMap::new(),
+        });
+        self
+    }
+
+    /// Adds a concrete pre-configured [`KernelProgram`] tactic with optional tune-parameter metadata.
+    #[must_use]
+    pub fn program_tactic(
+        mut self,
+        id: impl Into<String>,
+        rationale: impl Into<String>,
+        program: KernelProgram,
+        default_params: BTreeMap<String, TuneValue>,
+    ) -> Self {
+        self.tactics.push(KernelTactic {
+            id: id.into(),
+            rationale: rationale.into(),
+            program,
+            constraints: Vec::new(),
+            default_params,
         });
         self
     }
@@ -340,6 +365,7 @@ impl KernelContract {
                 rationale: "baseline kernel schedule".to_owned(),
                 program: self.baseline.clone(),
                 constraints: Vec::new(),
+                default_params: BTreeMap::new(),
             }]
         } else {
             self.tactics.clone()
@@ -375,8 +401,8 @@ impl KernelContract {
                 resolved.push(ResolvedTacticCandidate {
                     tactic_id: tactic.id.clone(),
                     rationale: tactic.rationale.clone(),
-                    is_tactic_default: true,
-                    tune_params: BTreeMap::new(),
+                    is_tactic_default: tactic.default_params.is_empty(),
+                    tune_params: tactic.default_params.clone(),
                     read_only_params: self.read_only_params_for(&base_prog),
                     program: base_prog.clone(),
                     predicted_us: base_est.predicted_us,

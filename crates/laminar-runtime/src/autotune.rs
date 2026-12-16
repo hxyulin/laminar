@@ -1,26 +1,32 @@
-//! Live empirical CUDA kernel autotuner and PTXAS resource auditor.
+//! Live empirical CUDA kernel autotuner, PTX+SASS auditor, and persistent tactic cache.
 //!
-//! Bridges Laminar's analytical [`laminar_core::cost_model::auto_schedule_with_context`] search
-//! with real GPU hardware timing via [`CudaRuntime`] (`nvcc --cubin -Xptxas=-v` + CUDA events):
-//! 1. Analytically enumerates & ranks candidate schedules from a `.lam` `tune { ... }` space
-//!    (or auto-generated schedule variations) and selects the top-K candidates + default baseline.
-//! 2. Compiles each candidate with `nvcc -Xptxas=-v`, parsing exact register, SMEM, stack-frame,
-//!    and spill counts and pruning any spilling candidates when `reject_spills` is enabled.
-//! 3. Allocates zero-initialized VRAM buffers matching the kernel's emitted `__global__` ABI and
-//!    times each candidate with CUDA events (`warmup` + `iters`), computing empirical `us`,
-//!    achieved `GB/s`, achieved `TFLOP/s`, and analytical prediction error.
-//! 4. Exports the winning schedule directly as a [`RecipeEntry`] / [`RecipeSet`] JSON override.
+//! Unifies `.lam` autotuning ([`autotune_cuda_kernel`], [`audit_cuda_candidates`]) and
+//! declarative multi-tactic contracts ([`autotune_contract`]) onto one single pipeline:
+//! 1. Analytically expands & ranks candidate schedules/tactics (always preserving the
+//!    baseline default schedule first to seed the numerical parity oracle).
+//! 2. Two-stage JIT compilation: NVRTC PTX (`libnvrtc.so`, falling back to `nvcc --ptx`)
+//!    followed by `ptxas` CUBIN assembly with exact register, SMEM, stack, and spill stats.
+//! 3. Hard **PTX + SASS static audit gate** (zero spills, `LDL`/`STL`, register/SMEM caps,
+//!    and PDL dataflow safety).
+//! 4. Automatic GPU numerical parity verification across `NormalRandom`, coupled `EdgeCases`,
+//!    `ScaleRescaleStress`, and optional `NonFinite` suites against the baseline oracle.
+//! 5. Deterministic 5-round L2-flushed median GPU timing with a 1.5% deadband tie-break
+//!    and persistent tactic timing cache (`<cache>/tactics/*.json`).
+//! 6. Direct export of the winning schedule as a [`RecipeEntry`] / [`RecipeSet`] JSON override.
 
 use std::{collections::BTreeMap, ffi::c_void, fmt::Write as _, fs};
 
-use anyhow::{Context as _, bail, ensure};
+use anyhow::{Context as _, ensure};
 use laminar_core::{
     RecipeEntry, RecipeMatch, RecipeOpKind, RecipeSet, ScheduleOverride, TargetSpec,
     cost_model::{
         CostContext, apply_tune_point, auto_schedule_with_context,
         estimate_kernel_cost_with_context,
     },
-    dsl::{KernelBody, KernelContract, KernelProgram, MmaInst, TuneValue},
+    dsl::{
+        EpilogueRequirements, KernelBody, KernelContract, KernelProgram, MmaInst,
+        ResolvedTacticCandidate, TuneValue,
+    },
 };
 use serde::{Deserialize, Serialize};
 
@@ -29,7 +35,7 @@ use crate::{
     cache::KernelCache,
     cuda::{
         CuDevicePtr, CuFunction, CudaRuntime, PtxCompilerKind, PtxasStats,
-        compile_cubin_with_stats, compile_cuda_jit_pipeline,
+        compile_cuda_jit_pipeline,
     },
     parity::{
         NumberFormat, ParityReport, ParityTolerance, QuantRole, ScaleTransform, TensorFormat,
@@ -126,8 +132,14 @@ pub struct AutotuneCandidateResult {
     pub launch_block: [u32; 3],
     /// Dynamic shared memory bytes requested at launch.
     pub dynamic_smem_bytes: usize,
-    /// Exact `ptxas` resource statistics from `nvcc -Xptxas=-v`.
+    /// Compiler backend that produced the PTX (`nvrtc`, `nvcc`, or `cache_hit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ptx_compiler: Option<PtxCompilerKind>,
+    /// Exact `ptxas` resource statistics from JIT PTX -> CUBIN compilation.
     pub ptxas: PtxasStats,
+    /// Full PTX + SASS static audit verdict (`None` if compilation failed before PTX/CUBIN).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit: Option<CombinedAuditReport>,
     /// Analytical cost model prediction in microseconds.
     pub predicted_us: f64,
     /// Empirical GPU latency in microseconds (`None` in compile-only mode or if rejected).
@@ -163,7 +175,10 @@ pub struct AutotuneReport {
     pub op_kind: RecipeOpKind,
     /// Primary weight encoding string.
     pub weight_enc: String,
-    /// `true` when executed live on GPU; `false` for compile-only PTXAS audit.
+    /// `true` if loaded directly from the persistent tactic timing cache without re-running GPU timing.
+    #[serde(default)]
+    pub cache_hit: bool,
+    /// `true` when executed live on GPU; `false` for compile-only PTX+SASS audit.
     pub empirical: bool,
     /// Evaluated candidates sorted by ascending empirical `measured_us` (valid first).
     pub candidates: Vec<AutotuneCandidateResult>,
@@ -226,10 +241,12 @@ impl AutotuneReport {
     #[must_use]
     pub fn format_summary(&self) -> String {
         let mut out = String::new();
-        let mode = if self.empirical {
-            "empirical GPU"
+        let mode = if self.cache_hit {
+            "tactic cache hit"
+        } else if self.empirical {
+            "empirical JIT+audit"
         } else {
-            "compile-only PTXAS audit"
+            "compile+audit"
         };
         let _ = writeln!(
             out,
@@ -415,8 +432,25 @@ fn parse_cuda_kernel_params(
     Ok(params)
 }
 
-/// Baseline-as-oracle GPU parity & edge-case verifier shared by [`autotune_cuda_kernel`] and
-/// [`autotune_contract`].
+/// Returns `true` when `prog`'s mathematical ABI accumulates into pre-existing `out` values
+/// (`out += f(inputs)`), so parity verification must zero-initialize `out` rather than poisoning
+/// it with `0xA5`. Standard overwrite kernels (including `QuantGemv` with `split_k > 1`) return
+/// `false` and are strictly verified on `0xA5`-poisoned output buffers.
+fn program_accumulates_into_output(prog: &KernelProgram) -> bool {
+    let req = EpilogueRequirements::analyze(&prog.epilogue);
+    if req.split_k_atomic_add || req.weighted_scatter_add {
+        return true;
+    }
+    matches!(
+        prog.body,
+        KernelBody::TiledGemm {
+            accumulate: true,
+            ..
+        }
+    )
+}
+
+/// Baseline-as-oracle GPU parity & edge-case verifier used by [`autotune_contract`].
 struct GpuParityOracle {
     suites: Vec<TestInputSuite>,
     /// Cached deterministic host input buffers per `(suite_idx, ptr_idx)`.
@@ -562,12 +596,17 @@ impl GpuParityOracle {
             rt.set_max_dynamic_smem(func, smem_bytes)?;
         }
 
+        let accumulates_out = program_accumulates_into_output(prog);
         let mut cand_outputs: Vec<Vec<Option<Vec<u8>>>> = Vec::with_capacity(self.suites.len());
         for (s_idx, _) in self.suites.iter().enumerate() {
-            // Upload suite inputs and poison output buffers.
+            // Upload suite inputs and poison (or zero for accumulating ABIs) output buffers.
             for (p_idx, (_, _, is_output, _)) in ptr_specs.iter().enumerate() {
                 if *is_output {
-                    rt.copy_htod(allocs[p_idx], &self.poison_buf)?;
+                    if accumulates_out {
+                        rt.memset_zero(allocs[p_idx], self.check_bytes)?;
+                    } else {
+                        rt.copy_htod(allocs[p_idx], &self.poison_buf)?;
+                    }
                 } else if let Some(host_in) = self
                     .input_buffers
                     .get(s_idx)
@@ -828,11 +867,97 @@ fn candidate_list(
     out
 }
 
-/// Compile-only PTXAS audit across top-K analytically ranked candidates (no live GPU required).
-#[expect(
-    clippy::too_many_lines,
-    reason = "Audits candidate emission, nvcc PTXAS stats, and spill rejection in one loop."
-)]
+/// Converts a single [`KernelProgram`] into a [`KernelContract`] backed by
+/// [`auto_schedule_with_context`] candidates + the adapted default baseline so both
+/// [`autotune_cuda_kernel`] and [`audit_cuda_candidates`] execute through the unified
+/// [`autotune_contract`] JIT + PTX/SASS audit + parity + L2-flushed timing + cache pipeline.
+#[must_use]
+pub fn contract_from_program(
+    program: &KernelProgram,
+    target: &TargetSpec,
+    cfg: &AutotuneConfig,
+) -> KernelContract {
+    let mut contract = KernelContract::from_program(&program.name, program.clone())
+        .require_min_blocks_per_sm(0)
+        .require_pdl_safe(true);
+    contract = if cfg.reject_spills {
+        contract.require_zero_spills()
+    } else {
+        contract.require_max_spills(u32::MAX, u32::MAX)
+    };
+
+    let cands = candidate_list(program, target, cfg);
+    let mut non_default_idx = 0usize;
+    for (is_default, params, mut prog) in cands {
+        // Candidates are already expanded to concrete schedule points by `candidate_list`.
+        prog.tune_space = None;
+        let (tactic_id, rationale) = if is_default {
+            (
+                "default".to_owned(),
+                "adapted default schedule baseline".to_owned(),
+            )
+        } else {
+            non_default_idx += 1;
+            (
+                format!("cand_{non_default_idx}"),
+                format!("auto-scheduled variant ({})", format_params(&params)),
+            )
+        };
+        contract = contract.program_tactic(tactic_id, rationale, prog, params);
+    }
+    contract
+}
+
+/// Projects a unified [`TacticTuneReport`] back into an [`AutotuneReport`] for single-kernel
+/// CLI reporting and [`RecipeSet`] export.
+fn autotune_report_from_tactic(
+    program: &KernelProgram,
+    report: TacticTuneReport,
+) -> AutotuneReport {
+    let entry_symbol = report
+        .candidates
+        .first()
+        .map_or_else(|| program.name.clone(), |c| c.entry_symbol.clone());
+    let candidates = report
+        .candidates
+        .into_iter()
+        .map(|c| AutotuneCandidateResult {
+            rank: c.rank,
+            is_default: c.is_default,
+            params: c.tune_params,
+            launch_grid: c.launch_grid,
+            launch_block: c.launch_block,
+            dynamic_smem_bytes: c.dynamic_smem_bytes,
+            ptx_compiler: c.ptx_compiler,
+            ptxas: c.ptxas,
+            audit: c.audit,
+            predicted_us: c.predicted_us,
+            measured_us: c.measured_us,
+            prediction_error_pct: c.prediction_error_pct,
+            achieved_bw_gbs: c.achieved_bw_gbs,
+            achieved_tflops: c.achieved_tflops,
+            speedup_vs_default: c.speedup_vs_default,
+            parity: c.parity,
+            rejected_reason: c.rejected_reason,
+        })
+        .collect();
+
+    AutotuneReport {
+        kernel_name: program.name.clone(),
+        entry_symbol,
+        target_id: report.target_id,
+        target_arch: report.target_arch,
+        op_kind: RecipeOpKind::from_body(&program.body),
+        weight_enc: program.body.primary_encoding().short_name().to_owned(),
+        cache_hit: report.cache_hit,
+        empirical: report.empirical,
+        candidates,
+        best_override: report.best_override,
+    }
+}
+
+/// Compile-only JIT PTX -> CUBIN + PTX/SASS static audit across top-K analytically ranked
+/// candidates (no live GPU required), unified onto [`autotune_contract`].
 pub fn audit_cuda_candidates(
     cache: &KernelCache,
     program: &KernelProgram,
@@ -844,121 +969,14 @@ pub fn audit_cuda_candidates(
         "audit_cuda_candidates requires a CUDA target, got {}",
         target.arch
     );
-    let cands = candidate_list(program, target, cfg);
-    let mut results = Vec::with_capacity(cands.len());
-    let mut best_prog: Option<KernelProgram> = None;
-    let mut entry_symbol = program.name.clone();
-
-    for (is_default, params, prog) in cands {
-        let est = estimate_kernel_cost_with_context(&prog, target, cfg.cost_context);
-        let emitted = match prog.emit(target.arch) {
-            Ok(e) => e,
-            Err(err) => {
-                results.push(AutotuneCandidateResult {
-                    rank: 0,
-                    is_default,
-                    params,
-                    launch_grid: est.grid_dims,
-                    launch_block: [prog.schedule.block_threads, 1, 1],
-                    dynamic_smem_bytes: est.smem_bytes,
-                    ptxas: PtxasStats::default(),
-                    predicted_us: est.predicted_us,
-                    measured_us: None,
-                    prediction_error_pct: None,
-                    achieved_bw_gbs: None,
-                    achieved_tflops: None,
-                    speedup_vs_default: None,
-                    parity: None,
-                    rejected_reason: Some(format!("emit failed: {err}")),
-                });
-                continue;
-            }
-        };
-        entry_symbol.clone_from(&emitted.entry_symbol);
-        match compile_cubin_with_stats(
-            cache,
-            &emitted.source,
-            target.arch,
-            prog.schedule.occupancy.max_registers,
-        ) {
-            Ok((_, ptxas)) => {
-                let rejected = if cfg.reject_spills && ptxas.has_spills() {
-                    Some(format!(
-                        "spills detected (stack={}B, st={}B, ld={}B)",
-                        ptxas.stack_frame_bytes, ptxas.spill_stores_bytes, ptxas.spill_loads_bytes
-                    ))
-                } else {
-                    None
-                };
-                if rejected.is_none() && best_prog.is_none() {
-                    best_prog = Some(prog.clone());
-                }
-                results.push(AutotuneCandidateResult {
-                    rank: 0,
-                    is_default,
-                    params,
-                    launch_grid: emitted.launch_grid,
-                    launch_block: emitted.launch_block,
-                    dynamic_smem_bytes: emitted.dynamic_smem_bytes,
-                    ptxas,
-                    predicted_us: est.predicted_us,
-                    measured_us: None,
-                    prediction_error_pct: None,
-                    achieved_bw_gbs: None,
-                    achieved_tflops: None,
-                    speedup_vs_default: None,
-                    parity: None,
-                    rejected_reason: rejected,
-                });
-            }
-            Err(err) => {
-                results.push(AutotuneCandidateResult {
-                    rank: 0,
-                    is_default,
-                    params,
-                    launch_grid: emitted.launch_grid,
-                    launch_block: emitted.launch_block,
-                    dynamic_smem_bytes: emitted.dynamic_smem_bytes,
-                    ptxas: PtxasStats::default(),
-                    predicted_us: est.predicted_us,
-                    measured_us: None,
-                    prediction_error_pct: None,
-                    achieved_bw_gbs: None,
-                    achieved_tflops: None,
-                    speedup_vs_default: None,
-                    parity: None,
-                    rejected_reason: Some(format!("nvcc failed: {err}")),
-                });
-            }
-        }
-    }
-
-    let mut rank = 1usize;
-    for r in &mut results {
-        if r.rejected_reason.is_none() {
-            r.rank = rank;
-            rank += 1;
-        }
-    }
-
-    Ok(AutotuneReport {
-        kernel_name: program.name.clone(),
-        entry_symbol,
-        target_id: target.id.clone(),
-        target_arch: target.arch.as_str().to_owned(),
-        op_kind: RecipeOpKind::from_body(&program.body),
-        weight_enc: program.body.primary_encoding().short_name().to_owned(),
-        empirical: false,
-        candidates: results,
-        best_override: best_prog.as_ref().map(schedule_override_from_program),
-    })
+    let contract = contract_from_program(program, target, cfg);
+    let report = autotune_contract(None, cache, &contract, target, cfg)?;
+    Ok(autotune_report_from_tactic(program, report))
 }
 
-/// Empirically compiles, audits, and benchmarks top-K candidates on a live CUDA GPU.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Orchestrates candidate compilation, device buffer allocation, CUDA event timing, and re-ranking."
-)]
+/// Empirically compiles (NVRTC PTX JIT -> `ptxas` CUBIN), audits (PTX+SASS spills & PDL),
+/// verifies GPU parity, and benchmarks top-K candidates on a live CUDA GPU via the unified
+/// [`autotune_contract`] pipeline with persistent tactic timing cache support.
 pub fn autotune_cuda_kernel(
     rt: &mut CudaRuntime,
     cache: &KernelCache,
@@ -971,469 +989,9 @@ pub fn autotune_cuda_kernel(
         "autotune_cuda_kernel requires a CUDA target, got {}",
         target.arch
     );
-    let cands = candidate_list(program, target, cfg);
-    let mut entries: Vec<(AutotuneCandidateResult, KernelProgram)> =
-        Vec::with_capacity(cands.len());
-    let mut entry_symbol = program.name.clone();
-
-    // Allocate reusable zeroed scratch buffers sized generously for every pointer argument
-    // (including full 248K x 2048 LM-head weight tables up to ~600 MiB).
-    let base_est = estimate_kernel_cost_with_context(
-        &program.adapted_for(target.arch),
-        target,
-        cfg.cost_context,
-    );
-    let total_bytes = base_est.bytes_read.saturating_add(base_est.bytes_written);
-    let custom_min_bytes = match &program.body {
-        KernelBody::Custom(c)
-            if c.dim_params
-                .iter()
-                .any(|d| d.name.eq_ignore_ascii_case("V") && d.default >= Some(100_000)) =>
-        {
-            560 * 1024 * 1024
-        }
-        KernelBody::Custom(_) => 64 * 1024 * 1024,
-        _ => 4 * 1024 * 1024,
-    };
-    let per_buf_bytes = (total_bytes as usize)
-        .max(custom_min_bytes)
-        .clamp(4 * 1024 * 1024, 600 * 1024 * 1024);
-
-    let mut allocs: Vec<CuDevicePtr> = Vec::new();
-    let l2_flush_ptr = if cfg.l2_flush_bytes > 0 {
-        rt.alloc(cfg.l2_flush_bytes).unwrap_or(0)
-    } else {
-        0
-    };
-    let mut parity_oracle = cfg.verify_parity.then(|| {
-        GpuParityOracle::new(
-            cfg.verify_non_finite,
-            program.body.primary_encoding().has_block_scales(),
-            per_buf_bytes,
-            base_est.bytes_written,
-        )
-    });
-    let ensure_bufs =
-        |rt: &CudaRuntime, allocs: &mut Vec<CuDevicePtr>, count: usize| -> anyhow::Result<()> {
-            while allocs.len() < count {
-                let ptr = rt.alloc(per_buf_bytes)?;
-                rt.memset_zero(ptr, per_buf_bytes)?;
-                allocs.push(ptr);
-            }
-            Ok(())
-        };
-
-    for (is_default, params, prog) in cands {
-        let est = estimate_kernel_cost_with_context(&prog, target, cfg.cost_context);
-        let emitted = match prog.emit(target.arch) {
-            Ok(e) => e,
-            Err(err) => {
-                entries.push((
-                    AutotuneCandidateResult {
-                        rank: 0,
-                        is_default,
-                        params,
-                        launch_grid: est.grid_dims,
-                        launch_block: [prog.schedule.block_threads, 1, 1],
-                        dynamic_smem_bytes: est.smem_bytes,
-                        ptxas: PtxasStats::default(),
-                        predicted_us: est.predicted_us,
-                        measured_us: None,
-                        prediction_error_pct: None,
-                        achieved_bw_gbs: None,
-                        achieved_tflops: None,
-                        speedup_vs_default: None,
-                        parity: None,
-                        rejected_reason: Some(format!("emit failed: {err}")),
-                    },
-                    prog,
-                ));
-                continue;
-            }
-        };
-        entry_symbol.clone_from(&emitted.entry_symbol);
-
-        let (cubin_path, ptxas) = match compile_cubin_with_stats(
-            cache,
-            &emitted.source,
-            target.arch,
-            prog.schedule.occupancy.max_registers,
-        ) {
-            Ok(v) => v,
-            Err(err) => {
-                entries.push((
-                    AutotuneCandidateResult {
-                        rank: 0,
-                        is_default,
-                        params,
-                        launch_grid: emitted.launch_grid,
-                        launch_block: emitted.launch_block,
-                        dynamic_smem_bytes: emitted.dynamic_smem_bytes,
-                        ptxas: PtxasStats::default(),
-                        predicted_us: est.predicted_us,
-                        measured_us: None,
-                        prediction_error_pct: None,
-                        achieved_bw_gbs: None,
-                        achieved_tflops: None,
-                        speedup_vs_default: None,
-                        parity: None,
-                        rejected_reason: Some(format!("nvcc failed: {err}")),
-                    },
-                    prog,
-                ));
-                continue;
-            }
-        };
-
-        if cfg.reject_spills && ptxas.has_spills() {
-            entries.push((
-                AutotuneCandidateResult {
-                    rank: 0,
-                    is_default,
-                    params,
-                    launch_grid: emitted.launch_grid,
-                    launch_block: emitted.launch_block,
-                    dynamic_smem_bytes: emitted.dynamic_smem_bytes,
-                    ptxas,
-                    predicted_us: est.predicted_us,
-                    measured_us: None,
-                    prediction_error_pct: None,
-                    achieved_bw_gbs: None,
-                    achieved_tflops: None,
-                    speedup_vs_default: None,
-                    parity: None,
-                    rejected_reason: Some(format!(
-                        "spills detected (stack={}B, st={}B, ld={}B)",
-                        ptxas.stack_frame_bytes, ptxas.spill_stores_bytes, ptxas.spill_loads_bytes
-                    )),
-                },
-                prog,
-            ));
-            continue;
-        }
-
-        let parsed_params = parse_cuda_kernel_params(&emitted.source, &emitted.entry_symbol)
-            .with_context(|| format!("parsing CUDA ABI for `{}`", emitted.entry_symbol))?;
-        let ptr_count = parsed_params
-            .iter()
-            .filter(|p| p.kind == ParsedParamKind::Pointer)
-            .count();
-        if let Err(err) = ensure_bufs(rt, &mut allocs, ptr_count) {
-            for ptr in allocs {
-                // SAFETY: Freeing device buffers after allocation error.
-                unsafe {
-                    let _ = rt.free(ptr);
-                }
-            }
-            return Err(err);
-        }
-
-        let func = match rt.load_cubin_symbol(&cubin_path, &emitted.entry_symbol) {
-            Ok(f) => f,
-            Err(err) => {
-                entries.push((
-                    AutotuneCandidateResult {
-                        rank: 0,
-                        is_default,
-                        params,
-                        launch_grid: emitted.launch_grid,
-                        launch_block: emitted.launch_block,
-                        dynamic_smem_bytes: emitted.dynamic_smem_bytes,
-                        ptxas,
-                        predicted_us: est.predicted_us,
-                        measured_us: None,
-                        prediction_error_pct: None,
-                        achieved_bw_gbs: None,
-                        achieved_tflops: None,
-                        speedup_vs_default: None,
-                        parity: None,
-                        rejected_reason: Some(format!("module load failed: {err}")),
-                    },
-                    prog,
-                ));
-                continue;
-            }
-        };
-
-        // Marshal typed argument storage with stable addresses for `cuLaunchKernel`.
-        let mut ptr_vals: Vec<CuDevicePtr> = Vec::with_capacity(ptr_count);
-        let mut i32_vals: Vec<i32> = Vec::new();
-        let mut u32_vals: Vec<u32> = Vec::new();
-        let mut i64_vals: Vec<i64> = Vec::new();
-        let mut f32_vals: Vec<f32> = Vec::new();
-        let mut arg_kinds: Vec<(ParsedParamKind, usize)> = Vec::with_capacity(parsed_params.len());
-
-        let mut next_ptr = 0usize;
-        for p in &parsed_params {
-            match p.kind {
-                ParsedParamKind::Pointer => {
-                    let idx = ptr_vals.len();
-                    ptr_vals.push(allocs[next_ptr]);
-                    next_ptr += 1;
-                    arg_kinds.push((ParsedParamKind::Pointer, idx));
-                }
-                ParsedParamKind::Int32 => {
-                    let idx = i32_vals.len();
-                    let v = resolve_scalar_usize(&prog, cfg.cost_context, &p.name);
-                    i32_vals.push(i32::try_from(v).unwrap_or(i32::MAX));
-                    arg_kinds.push((ParsedParamKind::Int32, idx));
-                }
-                ParsedParamKind::Uint32 => {
-                    let idx = u32_vals.len();
-                    let v = resolve_scalar_usize(&prog, cfg.cost_context, &p.name);
-                    u32_vals.push(u32::try_from(v).unwrap_or(u32::MAX));
-                    arg_kinds.push((ParsedParamKind::Uint32, idx));
-                }
-                ParsedParamKind::Int64 => {
-                    let idx = i64_vals.len();
-                    let v = resolve_scalar_usize(&prog, cfg.cost_context, &p.name);
-                    i64_vals.push(i64::try_from(v).unwrap_or(i64::MAX));
-                    arg_kinds.push((ParsedParamKind::Int64, idx));
-                }
-                ParsedParamKind::Float32 => {
-                    let idx = f32_vals.len();
-                    f32_vals.push(resolve_scalar_f32(&prog, &p.name));
-                    arg_kinds.push((ParsedParamKind::Float32, idx));
-                }
-            }
-        }
-
-        let mut kernel_params: Vec<*mut c_void> = arg_kinds
-            .iter()
-            .map(|&(ref kind, idx)| match kind {
-                ParsedParamKind::Pointer => (&raw mut ptr_vals[idx]).cast::<c_void>(),
-                ParsedParamKind::Int32 => (&raw mut i32_vals[idx]).cast::<c_void>(),
-                ParsedParamKind::Uint32 => (&raw mut u32_vals[idx]).cast::<c_void>(),
-                ParsedParamKind::Int64 => (&raw mut i64_vals[idx]).cast::<c_void>(),
-                ParsedParamKind::Float32 => (&raw mut f32_vals[idx]).cast::<c_void>(),
-            })
-            .collect();
-
-        // Optional automatic numerical parity + edge-case verification against the baseline oracle.
-        let parity_res = if let Some(oracle) = parity_oracle.as_mut() {
-            // SAFETY: `kernel_params` matches the exact parsed CUDA signature and all pointers are live.
-            match unsafe {
-                oracle.verify_candidate(
-                    rt,
-                    func,
-                    emitted.launch_grid,
-                    emitted.launch_block,
-                    emitted.dynamic_smem_bytes as u32,
-                    &parsed_params,
-                    &allocs,
-                    &mut kernel_params,
-                    &prog,
-                    cfg,
-                )
-            } {
-                Ok(rep) if rep.passed => Some(rep),
-                Ok(rep) => {
-                    let reason = rep
-                        .failure_summary()
-                        .unwrap_or_else(|| "numerical parity failed".to_owned());
-                    entries.push((
-                        AutotuneCandidateResult {
-                            rank: 0,
-                            is_default,
-                            params,
-                            launch_grid: emitted.launch_grid,
-                            launch_block: emitted.launch_block,
-                            dynamic_smem_bytes: emitted.dynamic_smem_bytes,
-                            ptxas,
-                            predicted_us: est.predicted_us,
-                            measured_us: None,
-                            prediction_error_pct: None,
-                            achieved_bw_gbs: None,
-                            achieved_tflops: None,
-                            speedup_vs_default: None,
-                            parity: Some(rep),
-                            rejected_reason: Some(reason),
-                        },
-                        prog,
-                    ));
-                    continue;
-                }
-                Err(err) => {
-                    entries.push((
-                        AutotuneCandidateResult {
-                            rank: 0,
-                            is_default,
-                            params,
-                            launch_grid: emitted.launch_grid,
-                            launch_block: emitted.launch_block,
-                            dynamic_smem_bytes: emitted.dynamic_smem_bytes,
-                            ptxas,
-                            predicted_us: est.predicted_us,
-                            measured_us: None,
-                            prediction_error_pct: None,
-                            achieved_bw_gbs: None,
-                            achieved_tflops: None,
-                            speedup_vs_default: None,
-                            parity: None,
-                            rejected_reason: Some(format!("parity run failed: {err}")),
-                        },
-                        prog,
-                    ));
-                    continue;
-                }
-            }
-        } else {
-            None
-        };
-
-        // SAFETY: `kernel_params` matches the exact parsed CUDA signature and all pointers are live.
-        let timed = unsafe {
-            rt.time_kernel_median_us(
-                func,
-                emitted.launch_grid,
-                emitted.launch_block,
-                emitted.dynamic_smem_bytes as u32,
-                &mut kernel_params,
-                cfg.warmup,
-                cfg.iters,
-                cfg.timing_rounds,
-                l2_flush_ptr,
-                cfg.l2_flush_bytes,
-            )
-        };
-
-        match timed {
-            Ok(meas_us) => {
-                let bytes = (est.bytes_read.saturating_add(est.bytes_written)) as f64;
-                let bw_gbs = if meas_us > 0.0 {
-                    bytes / (meas_us * 1e3)
-                } else {
-                    0.0
-                };
-                let tflops = if meas_us > 0.0 {
-                    (est.flops as f64) / (meas_us * 1e6)
-                } else {
-                    0.0
-                };
-                let err_pct = if meas_us > 0.0 {
-                    ((est.predicted_us - meas_us) / meas_us) * 100.0
-                } else {
-                    0.0
-                };
-                entries.push((
-                    AutotuneCandidateResult {
-                        rank: 0,
-                        is_default,
-                        params,
-                        launch_grid: emitted.launch_grid,
-                        launch_block: emitted.launch_block,
-                        dynamic_smem_bytes: emitted.dynamic_smem_bytes,
-                        ptxas,
-                        predicted_us: est.predicted_us,
-                        measured_us: Some(meas_us),
-                        prediction_error_pct: Some(err_pct),
-                        achieved_bw_gbs: Some(bw_gbs),
-                        achieved_tflops: Some(tflops),
-                        speedup_vs_default: None,
-                        parity: parity_res,
-                        rejected_reason: None,
-                    },
-                    prog,
-                ));
-            }
-            Err(err) => {
-                entries.push((
-                    AutotuneCandidateResult {
-                        rank: 0,
-                        is_default,
-                        params,
-                        launch_grid: emitted.launch_grid,
-                        launch_block: emitted.launch_block,
-                        dynamic_smem_bytes: emitted.dynamic_smem_bytes,
-                        ptxas,
-                        predicted_us: est.predicted_us,
-                        measured_us: None,
-                        prediction_error_pct: None,
-                        achieved_bw_gbs: None,
-                        achieved_tflops: None,
-                        speedup_vs_default: None,
-                        parity: parity_res,
-                        rejected_reason: Some(format!("GPU launch failed: {err}")),
-                    },
-                    prog,
-                ));
-            }
-        }
-    }
-
-    // Free reusable device buffers after syncing the stream.
-    let _ = rt.sync();
-    if l2_flush_ptr != 0 {
-        // SAFETY: All launches have synchronized.
-        unsafe {
-            let _ = rt.free(l2_flush_ptr);
-        }
-    }
-    for ptr in allocs {
-        // SAFETY: All launches have synchronized.
-        unsafe {
-            let _ = rt.free(ptr);
-        }
-    }
-
-    // Sort valid measured candidates by ascending empirical median latency, rejected last.
-    entries.sort_by(|(a, _), (b, _)| match (a.measured_us, b.measured_us) {
-        (Some(au), Some(bu)) => au.total_cmp(&bu),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => a.predicted_us.total_cmp(&b.predicted_us),
-    });
-    apply_deadband_tiebreak(
-        &mut entries,
-        cfg.tie_break_deadband_pct,
-        |(r, _)| r.measured_us,
-        |(r, _)| {
-            (
-                r.ptxas.registers,
-                r.ptxas.smem_bytes,
-                format_params(&r.params),
-            )
-        },
-    );
-
-    let default_us = entries
-        .iter()
-        .find_map(|(r, _)| r.is_default.then_some(r.measured_us).flatten());
-
-    let mut best_override = None;
-    let mut rank = 1usize;
-    let mut candidates = Vec::with_capacity(entries.len());
-    for (mut res, prog) in entries {
-        if let Some(us) = res.measured_us {
-            res.rank = rank;
-            if rank == 1 {
-                best_override = Some(schedule_override_from_program(&prog));
-            }
-            if let Some(def_us) = default_us
-                && us > 0.0
-            {
-                res.speedup_vs_default = Some(def_us / us);
-            }
-            rank += 1;
-        }
-        candidates.push(res);
-    }
-
-    if candidates.is_empty() {
-        bail!("autotuner generated zero candidates for `{}`", program.name);
-    }
-
-    Ok(AutotuneReport {
-        kernel_name: program.name.clone(),
-        entry_symbol,
-        target_id: target.id.clone(),
-        target_arch: target.arch.as_str().to_owned(),
-        op_kind: RecipeOpKind::from_body(&program.body),
-        weight_enc: program.body.primary_encoding().short_name().to_owned(),
-        empirical: true,
-        candidates,
-        best_override,
-    })
+    let contract = contract_from_program(program, target, cfg);
+    let report = autotune_contract(Some(rt), cache, &contract, target, cfg)?;
+    Ok(autotune_report_from_tactic(program, report))
 }
 
 /// Measured & PTX/SASS-audited result for one tactic candidate inside [`TacticTuneReport`].
@@ -1441,6 +999,9 @@ pub fn autotune_cuda_kernel(
 pub struct TacticCandidateResult {
     /// 1-based rank (`0` if rejected by PTX/SASS audit, compilation, or runtime error).
     pub rank: usize,
+    /// Whether this candidate is the baseline / default schedule.
+    #[serde(default)]
+    pub is_default: bool,
     /// Originating [`laminar_core::dsl::KernelTactic::id`].
     pub tactic_id: String,
     /// Originating optimization rationale.
@@ -1449,6 +1010,15 @@ pub struct TacticCandidateResult {
     pub entry_symbol: String,
     /// Concrete tune parameter assignment.
     pub tune_params: BTreeMap<String, TuneValue>,
+    /// Launch grid `[x, y, z]`.
+    #[serde(default)]
+    pub launch_grid: [u32; 3],
+    /// Launch block `[x, y, z]`.
+    #[serde(default)]
+    pub launch_block: [u32; 3],
+    /// Dynamic shared memory bytes requested at launch.
+    #[serde(default)]
+    pub dynamic_smem_bytes: usize,
     /// Compiler backend that produced the PTX (`nvrtc`, `nvcc`, or `cache_hit`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ptx_compiler: Option<PtxCompilerKind>,
@@ -1462,12 +1032,18 @@ pub struct TacticCandidateResult {
     /// Empirical GPU latency in microseconds (`None` in compile-only mode or if rejected).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measured_us: Option<f64>,
+    /// Signed analytical prediction error `(predicted - measured) / measured * 100`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prediction_error_pct: Option<f64>,
     /// Achieved effective memory bandwidth in GB/s.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub achieved_bw_gbs: Option<f64>,
     /// Achieved effective compute throughput in TFLOP/s.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub achieved_tflops: Option<f64>,
+    /// Empirical speedup vs the baseline/default schedule (`default_us / measured_us`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speedup_vs_default: Option<f64>,
     /// Automatic numerical parity + edge-case verification report against the baseline oracle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parity: Option<ParityReport>,
@@ -1558,15 +1134,52 @@ impl TacticTuneReport {
     }
 }
 
+fn select_and_order_candidates(expanded: &mut Vec<ResolvedTacticCandidate>, top_k: usize) {
+    // Always preserve the baseline/default candidate across top-K truncation and place it at
+    // index 0 so `GpuParityOracle` captures the baseline schedule as reference oracle.
+    let default_idx = expanded
+        .iter()
+        .position(|c| c.tactic_id == "default" || c.tactic_id == "baseline")
+        .or_else(|| expanded.iter().position(|c| c.is_tactic_default));
+    if let Some(idx) = default_idx {
+        let baseline = expanded.remove(idx);
+        expanded.insert(0, baseline);
+    }
+    if top_k > 0 && expanded.len() > top_k {
+        expanded.truncate(top_k);
+    }
+}
+
+fn estimate_scratch_buf_bytes(
+    baseline: &KernelProgram,
+    base_est: &laminar_core::cost_model::CostEstimate,
+) -> usize {
+    let total_bytes = base_est.bytes_read.saturating_add(base_est.bytes_written);
+    let custom_min_bytes = match &baseline.body {
+        KernelBody::Custom(c)
+            if c.dim_params
+                .iter()
+                .any(|d| d.name.eq_ignore_ascii_case("V") && d.default >= Some(100_000)) =>
+        {
+            560 * 1024 * 1024
+        }
+        KernelBody::Custom(_) => 64 * 1024 * 1024,
+        _ => 4 * 1024 * 1024,
+    };
+    (total_bytes as usize)
+        .max(custom_min_bytes)
+        .clamp(4 * 1024 * 1024, 600 * 1024 * 1024)
+}
+
 /// Races all applicable optimization tactics in `contract` through:
-/// 1. Persistent tactic timing cache lookup (`<cache>/tactics/<target>_<fp>.json`).
-/// 2. Target constraint pruning & `TuneSpace` expansion.
+/// 1. Persistent tactic timing cache lookup (`<cache>/tactics/<key>.json`).
+/// 2. Target constraint pruning & `TuneSpace` expansion (baseline-first for parity oracle).
 /// 3. Two-stage JIT PTX (`libnvrtc.so` -> `nvcc --ptx`) + CUBIN (`ptxas`) compilation.
 /// 4. Hard **PTX + SASS static audit gate** (zero spills, `LDL`/`STL`, register/SMEM caps, PDL safety).
-/// 5. Live GPU CUDA-event benchmarking (when `rt` is `Some`) & timing-cache persistence.
+/// 5. GPU parity verification + 5-round L2-flushed median timing + 1.5% deadband tie-break + cache persistence.
 #[expect(
     clippy::too_many_lines,
-    reason = "End-to-end tactic expansion, JIT PTX/CUBIN build, PTX+SASS audit gate, GPU timing, and cache persistence."
+    reason = "End-to-end tactic expansion, JIT PTX/CUBIN build, PTX+SASS audit gate, parity verification, GPU timing, and cache persistence."
 )]
 pub fn autotune_contract(
     mut rt: Option<&mut CudaRuntime>,
@@ -1584,12 +1197,16 @@ pub fn autotune_contract(
     let fp = contract.fingerprint();
     let cache_dir = cache.root().join("tactics");
     let cache_key = format!(
-        "{}_{}_b{}_kv{}_p{}_{}",
+        "{}_{}_b{}_kv{}_p{}_k{}_sp{}_par{}_nf{}_{}",
         target.id,
         target.arch.as_str(),
         cfg.cost_context.batch,
         cfg.cost_context.kv_len,
         cfg.cost_context.prefill_seq_len,
+        cfg.top_k,
+        u8::from(cfg.reject_spills),
+        u8::from(cfg.verify_parity),
+        u8::from(cfg.verify_non_finite),
         &fp[..24.min(fp.len())]
     );
     let cache_path = cache_dir.join(format!("{cache_key}.json"));
@@ -1605,9 +1222,7 @@ pub fn autotune_contract(
     }
 
     let mut expanded = contract.expand_for_target(target, cfg.cost_context, 64)?;
-    if cfg.top_k > 0 && expanded.len() > cfg.top_k {
-        expanded.truncate(cfg.top_k);
-    }
+    select_and_order_candidates(&mut expanded, cfg.top_k);
     ensure!(
         !expanded.is_empty(),
         "contract `{}` produced zero applicable tactics for target `{}`",
@@ -1615,7 +1230,7 @@ pub fn autotune_contract(
         target.id
     );
 
-    // Prepare reusable VRAM scratch buffers when timing live on GPU.
+    // Prepare reusable VRAM scratch buffers when timing live on GPU (sized for up to 248K LM heads).
     let mut allocs: Vec<CuDevicePtr> = Vec::new();
     let l2_flush_ptr = if let Some(cuda_rt) = rt.as_deref()
         && cfg.l2_flush_bytes > 0
@@ -1624,13 +1239,13 @@ pub fn autotune_contract(
     } else {
         0
     };
-    let per_buf_bytes: usize = 64 * 1024 * 1024;
     let empirical = rt.is_some();
     let base_est = estimate_kernel_cost_with_context(
         &contract.baseline.adapted_for(target.arch),
         target,
         cfg.cost_context,
     );
+    let per_buf_bytes = estimate_scratch_buf_bytes(&contract.baseline, &base_est);
     let mut parity_oracle = (empirical && cfg.verify_parity).then(|| {
         GpuParityOracle::new(
             cfg.verify_non_finite,
@@ -1640,10 +1255,18 @@ pub fn autotune_contract(
         )
     });
 
+    let has_named_default = expanded
+        .iter()
+        .any(|c| c.tactic_id == "default" || c.tactic_id == "baseline");
     let mut entries: Vec<(TacticCandidateResult, KernelProgram)> =
         Vec::with_capacity(expanded.len());
 
     for cand in expanded {
+        let is_default = if has_named_default {
+            cand.tactic_id == "default" || cand.tactic_id == "baseline"
+        } else {
+            cand.is_tactic_default
+        };
         let est = estimate_kernel_cost_with_context(&cand.program, target, cfg.cost_context);
         let emitted = match cand.program.emit(target.arch) {
             Ok(e) => e,
@@ -1651,17 +1274,23 @@ pub fn autotune_contract(
                 entries.push((
                     TacticCandidateResult {
                         rank: 0,
+                        is_default,
                         tactic_id: cand.tactic_id,
                         rationale: cand.rationale,
                         entry_symbol: cand.program.name.clone(),
                         tune_params: cand.tune_params,
+                        launch_grid: est.grid_dims,
+                        launch_block: [cand.program.schedule.block_threads, 1, 1],
+                        dynamic_smem_bytes: est.smem_bytes,
                         ptx_compiler: None,
                         ptxas: PtxasStats::default(),
                         audit: None,
                         predicted_us: cand.predicted_us,
                         measured_us: None,
+                        prediction_error_pct: None,
                         achieved_bw_gbs: None,
                         achieved_tflops: None,
+                        speedup_vs_default: None,
                         parity: None,
                         rejected_reason: Some(format!("emit failed: {err}")),
                     },
@@ -1683,17 +1312,23 @@ pub fn autotune_contract(
                 entries.push((
                     TacticCandidateResult {
                         rank: 0,
+                        is_default,
                         tactic_id: cand.tactic_id,
                         rationale: cand.rationale,
                         entry_symbol: emitted.entry_symbol,
                         tune_params: cand.tune_params,
+                        launch_grid: emitted.launch_grid,
+                        launch_block: emitted.launch_block,
+                        dynamic_smem_bytes: emitted.dynamic_smem_bytes,
                         ptx_compiler: None,
                         ptxas: PtxasStats::default(),
                         audit: None,
                         predicted_us: cand.predicted_us,
                         measured_us: None,
+                        prediction_error_pct: None,
                         achieved_bw_gbs: None,
                         achieved_tflops: None,
+                        speedup_vs_default: None,
                         parity: None,
                         rejected_reason: Some(format!("JIT compile failed: {err}")),
                     },
@@ -1704,7 +1339,13 @@ pub fn autotune_contract(
         };
 
         // Run full PTX + SASS static auditor against contract requirements.
-        let policy = AuditPolicy::from_requirements(&contract.requirements, cand.read_only_params);
+        let mut policy =
+            AuditPolicy::from_requirements(&contract.requirements, cand.read_only_params);
+        if !cfg.reject_spills {
+            policy.max_spill_bytes = u32::MAX;
+            policy.max_stack_frame_bytes = u32::MAX;
+            policy.forbid_local_mem_ops = false;
+        }
         let audit_rep = audit_compiled_kernel(
             Some(&artifacts.ptx_source),
             Some(&artifacts.cubin_path),
@@ -1719,17 +1360,23 @@ pub fn autotune_contract(
             entries.push((
                 TacticCandidateResult {
                     rank: 0,
+                    is_default,
                     tactic_id: cand.tactic_id,
                     rationale: cand.rationale,
                     entry_symbol: emitted.entry_symbol,
                     tune_params: cand.tune_params,
+                    launch_grid: emitted.launch_grid,
+                    launch_block: emitted.launch_block,
+                    dynamic_smem_bytes: emitted.dynamic_smem_bytes,
                     ptx_compiler: Some(artifacts.ptx_compiler),
                     ptxas: artifacts.ptxas,
                     audit: Some(audit_rep),
                     predicted_us: cand.predicted_us,
                     measured_us: None,
+                    prediction_error_pct: None,
                     achieved_bw_gbs: None,
                     achieved_tflops: None,
+                    speedup_vs_default: None,
                     parity: None,
                     rejected_reason: Some(reason),
                 },
@@ -1738,17 +1385,36 @@ pub fn autotune_contract(
             continue;
         }
 
-        // If a live CUDA runtime is attached, time the verified cubin on GPU.
+        // If a live CUDA runtime is attached, verify parity and time the audited cubin on GPU.
         if let Some(cuda_rt) = rt.as_deref_mut() {
-            let parsed_params = parse_cuda_kernel_params(&emitted.source, &emitted.entry_symbol)?;
+            let parsed_params = parse_cuda_kernel_params(&emitted.source, &emitted.entry_symbol)
+                .with_context(|| format!("parsing CUDA ABI for `{}`", emitted.entry_symbol))?;
             let ptr_count = parsed_params
                 .iter()
                 .filter(|p| p.kind == ParsedParamKind::Pointer)
                 .count();
             while allocs.len() < ptr_count {
-                let ptr = cuda_rt.alloc(per_buf_bytes)?;
-                cuda_rt.memset_zero(ptr, per_buf_bytes)?;
-                allocs.push(ptr);
+                match cuda_rt.alloc(per_buf_bytes) {
+                    Ok(ptr) => {
+                        cuda_rt.memset_zero(ptr, per_buf_bytes)?;
+                        allocs.push(ptr);
+                    }
+                    Err(err) => {
+                        if l2_flush_ptr != 0 {
+                            // SAFETY: Freeing device buffers after allocation error.
+                            unsafe {
+                                let _ = cuda_rt.free(l2_flush_ptr);
+                            }
+                        }
+                        for p in allocs {
+                            // SAFETY: Freeing device buffers after allocation error.
+                            unsafe {
+                                let _ = cuda_rt.free(p);
+                            }
+                        }
+                        return Err(err);
+                    }
+                }
             }
             let func = match cuda_rt.load_cubin_symbol(&artifacts.cubin_path, &emitted.entry_symbol)
             {
@@ -1757,17 +1423,23 @@ pub fn autotune_contract(
                     entries.push((
                         TacticCandidateResult {
                             rank: 0,
+                            is_default,
                             tactic_id: cand.tactic_id,
                             rationale: cand.rationale,
                             entry_symbol: emitted.entry_symbol,
                             tune_params: cand.tune_params,
+                            launch_grid: emitted.launch_grid,
+                            launch_block: emitted.launch_block,
+                            dynamic_smem_bytes: emitted.dynamic_smem_bytes,
                             ptx_compiler: Some(artifacts.ptx_compiler),
                             ptxas: artifacts.ptxas,
                             audit: Some(audit_rep),
                             predicted_us: cand.predicted_us,
                             measured_us: None,
+                            prediction_error_pct: None,
                             achieved_bw_gbs: None,
                             achieved_tflops: None,
+                            speedup_vs_default: None,
                             parity: None,
                             rejected_reason: Some(format!("cubin load failed: {err}")),
                         },
@@ -1854,17 +1526,23 @@ pub fn autotune_contract(
                         entries.push((
                             TacticCandidateResult {
                                 rank: 0,
+                                is_default,
                                 tactic_id: cand.tactic_id,
                                 rationale: cand.rationale,
                                 entry_symbol: emitted.entry_symbol,
                                 tune_params: cand.tune_params,
+                                launch_grid: emitted.launch_grid,
+                                launch_block: emitted.launch_block,
+                                dynamic_smem_bytes: emitted.dynamic_smem_bytes,
                                 ptx_compiler: Some(artifacts.ptx_compiler),
                                 ptxas: artifacts.ptxas,
                                 audit: Some(audit_rep),
                                 predicted_us: cand.predicted_us,
                                 measured_us: None,
+                                prediction_error_pct: None,
                                 achieved_bw_gbs: None,
                                 achieved_tflops: None,
+                                speedup_vs_default: None,
                                 parity: Some(rep),
                                 rejected_reason: Some(reason),
                             },
@@ -1876,17 +1554,23 @@ pub fn autotune_contract(
                         entries.push((
                             TacticCandidateResult {
                                 rank: 0,
+                                is_default,
                                 tactic_id: cand.tactic_id,
                                 rationale: cand.rationale,
                                 entry_symbol: emitted.entry_symbol,
                                 tune_params: cand.tune_params,
+                                launch_grid: emitted.launch_grid,
+                                launch_block: emitted.launch_block,
+                                dynamic_smem_bytes: emitted.dynamic_smem_bytes,
                                 ptx_compiler: Some(artifacts.ptx_compiler),
                                 ptxas: artifacts.ptxas,
                                 audit: Some(audit_rep),
                                 predicted_us: cand.predicted_us,
                                 measured_us: None,
+                                prediction_error_pct: None,
                                 achieved_bw_gbs: None,
                                 achieved_tflops: None,
+                                speedup_vs_default: None,
                                 parity: None,
                                 rejected_reason: Some(format!("parity run failed: {err}")),
                             },
@@ -1927,20 +1611,31 @@ pub fn autotune_contract(
                     } else {
                         0.0
                     };
+                    let err_pct = if meas_us > 0.0 {
+                        ((cand.predicted_us - meas_us) / meas_us) * 100.0
+                    } else {
+                        0.0
+                    };
                     entries.push((
                         TacticCandidateResult {
                             rank: 0,
+                            is_default,
                             tactic_id: cand.tactic_id,
                             rationale: cand.rationale,
                             entry_symbol: emitted.entry_symbol,
                             tune_params: cand.tune_params,
+                            launch_grid: emitted.launch_grid,
+                            launch_block: emitted.launch_block,
+                            dynamic_smem_bytes: emitted.dynamic_smem_bytes,
                             ptx_compiler: Some(artifacts.ptx_compiler),
                             ptxas: artifacts.ptxas,
                             audit: Some(audit_rep),
                             predicted_us: cand.predicted_us,
                             measured_us: Some(meas_us),
+                            prediction_error_pct: Some(err_pct),
                             achieved_bw_gbs: Some(bw_gbs),
                             achieved_tflops: Some(tflops),
+                            speedup_vs_default: None,
                             parity: parity_res,
                             rejected_reason: None,
                         },
@@ -1951,17 +1646,23 @@ pub fn autotune_contract(
                     entries.push((
                         TacticCandidateResult {
                             rank: 0,
+                            is_default,
                             tactic_id: cand.tactic_id,
                             rationale: cand.rationale,
                             entry_symbol: emitted.entry_symbol,
                             tune_params: cand.tune_params,
+                            launch_grid: emitted.launch_grid,
+                            launch_block: emitted.launch_block,
+                            dynamic_smem_bytes: emitted.dynamic_smem_bytes,
                             ptx_compiler: Some(artifacts.ptx_compiler),
                             ptxas: artifacts.ptxas,
                             audit: Some(audit_rep),
                             predicted_us: cand.predicted_us,
                             measured_us: None,
+                            prediction_error_pct: None,
                             achieved_bw_gbs: None,
                             achieved_tflops: None,
+                            speedup_vs_default: None,
                             parity: parity_res,
                             rejected_reason: Some(format!("GPU launch failed: {err}")),
                         },
@@ -1973,17 +1674,23 @@ pub fn autotune_contract(
             entries.push((
                 TacticCandidateResult {
                     rank: 0,
+                    is_default,
                     tactic_id: cand.tactic_id,
                     rationale: cand.rationale,
                     entry_symbol: emitted.entry_symbol,
                     tune_params: cand.tune_params,
+                    launch_grid: emitted.launch_grid,
+                    launch_block: emitted.launch_block,
+                    dynamic_smem_bytes: emitted.dynamic_smem_bytes,
                     ptx_compiler: Some(artifacts.ptx_compiler),
                     ptxas: artifacts.ptxas,
                     audit: Some(audit_rep),
                     predicted_us: cand.predicted_us,
                     measured_us: None,
+                    prediction_error_pct: None,
                     achieved_bw_gbs: None,
                     achieved_tflops: None,
+                    speedup_vs_default: None,
                     parity: None,
                     rejected_reason: None,
                 },
@@ -2033,6 +1740,10 @@ pub fn autotune_contract(
         },
     );
 
+    let default_us = entries
+        .iter()
+        .find_map(|(r, _)| r.is_default.then_some(r.measured_us).flatten());
+
     let mut best_tactic_id = None;
     let mut best_override = None;
     let mut rank = 1usize;
@@ -2043,6 +1754,11 @@ pub fn autotune_contract(
             if rank == 1 {
                 best_tactic_id = Some(res.tactic_id.clone());
                 best_override = Some(schedule_override_from_program(&prog));
+            }
+            if let (Some(def_us), Some(us)) = (default_us, res.measured_us)
+                && us > 0.0
+            {
+                res.speedup_vs_default = Some(def_us / us);
             }
             rank += 1;
         }
@@ -2136,6 +1852,7 @@ ptxas info    : Used 62 registers, 18432 bytes smem, 392 bytes cmem[0]
             target_arch: "cuda-sm89".to_owned(),
             op_kind: RecipeOpKind::QuantGemv,
             weight_enc: "nvfp4".to_owned(),
+            cache_hit: false,
             empirical: true,
             candidates: vec![AutotuneCandidateResult {
                 rank: 1,
@@ -2144,11 +1861,13 @@ ptxas info    : Used 62 registers, 18432 bytes smem, 392 bytes cmem[0]
                 launch_grid: [256, 1, 1],
                 launch_block: [128, 1, 1],
                 dynamic_smem_bytes: 4096,
+                ptx_compiler: Some(PtxCompilerKind::Nvrtc),
                 ptxas: PtxasStats {
                     registers: 58,
                     smem_bytes: 4096,
                     ..PtxasStats::default()
                 },
+                audit: None,
                 predicted_us: 6.2,
                 measured_us: Some(6.05),
                 prediction_error_pct: Some(2.5),
@@ -2167,5 +1886,99 @@ ptxas info    : Used 62 registers, 18432 bytes smem, 392 bytes cmem[0]
         assert_eq!(parsed.recipes[0].id, "autotune-rtx4090-q4_nvfp4");
         assert_eq!(parsed.recipes[0].schedule.min_blocks_per_sm, Some(4));
         assert!(report.format_summary().contains("782.0"));
+    }
+
+    #[test]
+    fn contract_from_program_preserves_default_baseline_first_and_projects_report() {
+        let target = TargetSpec::from_preset("rtx4090").expect("rtx4090");
+        let prog = KernelBuilder::quant_gemv("q4_down_nvfp4", 512, 2048, QuantEncoding::Nvfp4)
+            .threads(128)
+            .rows_per_warp(4)
+            .split_k(1)
+            .no_pdl()
+            .build();
+        let cfg = AutotuneConfig {
+            top_k: 4,
+            reject_spills: true,
+            ..AutotuneConfig::default()
+        };
+        let contract = contract_from_program(&prog, &target, &cfg);
+        assert!(
+            contract.tactics.iter().any(|t| t.id == "default"),
+            "contract must include adapted default baseline tactic"
+        );
+        assert_eq!(contract.requirements.max_spill_bytes, 0);
+        assert!(contract.requirements.forbid_local_mem_ops);
+
+        let mut expanded = contract
+            .expand_for_target(&target, cfg.cost_context, 64)
+            .expect("expand contract");
+        select_and_order_candidates(&mut expanded, cfg.top_k);
+        assert!(expanded.len() <= cfg.top_k);
+        assert_eq!(
+            expanded[0].tactic_id, "default",
+            "baseline tactic must always be placed at index 0 to seed GpuParityOracle"
+        );
+
+        // Verify split_k > 1 QuantGemv without SplitKAtomicAdd is treated as overwrite (poisoned),
+        // whereas explicit SplitKAtomicAdd / WeightedScatterAdd are recognized as accumulating.
+        let sk2_overwrite = KernelBuilder::quant_gemv("sk2_ow", 512, 2048, QuantEncoding::Nvfp4)
+            .split_k(2)
+            .build();
+        assert!(!program_accumulates_into_output(&sk2_overwrite));
+
+        let sk2_atomic = KernelBuilder::quant_gemv("sk2_at", 512, 2048, QuantEncoding::Nvfp4)
+            .split_k(2)
+            .epilogue(laminar_core::dsl::EpilogueOp::SplitKAtomicAdd)
+            .build();
+        assert!(program_accumulates_into_output(&sk2_atomic));
+
+        // Verify TacticTuneReport -> AutotuneReport projection preserves cache_hit, audit, speedup.
+        let tactic_rep = TacticTuneReport {
+            contract_name: prog.name.clone(),
+            contract_fingerprint: contract.fingerprint(),
+            target_id: target.id.clone(),
+            target_arch: target.arch.as_str().to_owned(),
+            cache_hit: true,
+            empirical: true,
+            candidates: vec![TacticCandidateResult {
+                rank: 1,
+                is_default: true,
+                tactic_id: "default".to_owned(),
+                rationale: "baseline".to_owned(),
+                entry_symbol: prog.name.clone(),
+                tune_params: BTreeMap::new(),
+                launch_grid: [32, 1, 1],
+                launch_block: [128, 1, 1],
+                dynamic_smem_bytes: 4096,
+                ptx_compiler: Some(PtxCompilerKind::Nvrtc),
+                ptxas: PtxasStats {
+                    registers: 48,
+                    smem_bytes: 4096,
+                    ..PtxasStats::default()
+                },
+                audit: None,
+                predicted_us: 4.5,
+                measured_us: Some(4.4),
+                prediction_error_pct: Some(2.27),
+                achieved_bw_gbs: Some(710.0),
+                achieved_tflops: Some(1.9),
+                speedup_vs_default: Some(1.0),
+                parity: None,
+                rejected_reason: None,
+            }],
+            best_tactic_id: Some("default".to_owned()),
+            best_override: Some(schedule_override_from_program(&prog)),
+        };
+        let projected = autotune_report_from_tactic(&prog, tactic_rep);
+        assert!(projected.cache_hit);
+        assert!(projected.empirical);
+        assert_eq!(projected.candidates.len(), 1);
+        assert_eq!(
+            projected.candidates[0].ptx_compiler,
+            Some(PtxCompilerKind::Nvrtc)
+        );
+        assert_eq!(projected.candidates[0].speedup_vs_default, Some(1.0));
+        assert!(projected.format_summary().contains("tactic cache hit"));
     }
 }
