@@ -5557,7 +5557,10 @@ fn emit_swiglu_fused(
     pdl_enabled: bool,
     req: EpilogueRequirements,
 ) -> [u32; 3] {
-    if let Some(top_k) = grouped_experts {
+    if let Some(top_k) = grouped_experts
+        && weight_enc == QuantEncoding::Nvfp4
+        && act_enc == QuantEncoding::Bf16
+    {
         return emit_qwen4_experts_gate_up_nvfp4_decode(
             out,
             sym,
@@ -5573,13 +5576,14 @@ fn emit_swiglu_fused(
     let warps = sched.block_threads / 32;
     let rows_per_block = warps * sched.rows_per_warp;
     let grid_x = (intermediate as u32).div_ceil(rows_per_block);
+    let grid_y = grouped_experts.unwrap_or(1) as u32;
 
     let w_ty = weight_enc.cuda_storage_type();
     let act_ty = act_enc.cuda_storage_type();
     let effective_out_enc = req.quantize_out.unwrap_or(out_enc);
     let out_ty = effective_out_enc.cuda_storage_type();
 
-    let params = [
+    let mut params = vec![
         ptr_param(w_ty, "w_gate", ArgRole::ReadOnlyWeight, true, pdl_enabled),
         ptr_param(
             "uint8_t",
@@ -5612,10 +5616,19 @@ fn emit_swiglu_fused(
         ),
         ptr_param(act_ty, "x", ArgRole::ActivationIn, true, pdl_enabled),
         ptr_param(out_ty, "out", ArgRole::Output, false, pdl_enabled),
-        "int intermediate".to_owned(),
-        "int hidden".to_owned(),
-        "int pdl_active".to_owned(),
     ];
+    if grouped_experts.is_some() {
+        params.push(ptr_param(
+            "int32_t",
+            "expert_ids",
+            ArgRole::Metadata,
+            true,
+            pdl_enabled,
+        ));
+    }
+    params.push("int intermediate".to_owned());
+    params.push("int hidden".to_owned());
+    params.push("int pdl_active".to_owned());
 
     let low_reg_mode = sched.occupancy.max_registers.is_some_and(|r| r <= 64);
     let preload = if pdl_enabled && sched.pdl.wait_after_preload {
@@ -5672,6 +5685,21 @@ fn emit_swiglu_fused(
          const int vecs_per_row = static_cast<int>(row_bytes / 16);",
         sched.block_threads, sched.rows_per_warp
     );
+    if grouped_experts.is_some() {
+        let _ = writeln!(
+            out,
+            "    const int expert_slot = static_cast<int>(blockIdx.y);\n\
+             const int expert_id = expert_ids ? expert_ids[expert_slot] : expert_slot;\n\
+             const size_t expert_row_offset = static_cast<size_t>(expert_id) * static_cast<size_t>(intermediate);\n\
+             const size_t out_slot_offset = static_cast<size_t>(expert_slot) * static_cast<size_t>(intermediate);"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "    const size_t expert_row_offset = 0;\n\
+             const size_t out_slot_offset = 0;"
+        );
+    }
     if sched.load_policy == LoadPolicy::EvictFirstL2 {
         let _ = writeln!(
             out,
@@ -5688,8 +5716,9 @@ fn emit_swiglu_fused(
              for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
                  const int row = row_base + r;\n\
                  const bool live = row < intermediate;\n\
-                 const uint4* wg_vec = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(w_gate) + static_cast<size_t>(live ? row : 0) * row_bytes);\n\
-                 const uint4* wu_vec = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(w_up) + static_cast<size_t>(live ? row : 0) * row_bytes);\n\
+                 const size_t rr = expert_row_offset + static_cast<size_t>(live ? row : 0);\n\
+                 const uint4* wg_vec = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(w_gate) + rr * row_bytes);\n\
+                 const uint4* wu_vec = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(w_up) + rr * row_bytes);\n\
                  #pragma unroll\n\
                  for (int s = 0; s < kPreloadStages; ++s) {{\n\
                      const int idx = s * 32 + lane;\n\
@@ -5752,7 +5781,7 @@ fn emit_swiglu_fused(
              for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
                  const int row = row_base + r;\n\
                  row_live[r] = row < intermediate;\n\
-                 const size_t rr = static_cast<size_t>(row_live[r] ? row : 0);\n\
+                 const size_t rr = expert_row_offset + static_cast<size_t>(row_live[r] ? row : 0);\n\
                  wg_rows[r] = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(w_gate) + rr * row_bytes);\n\
                  wu_rows[r] = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(w_up) + rr * row_bytes);\n\
                  acc_g[r] = 0.0f;\n\
@@ -5795,7 +5824,7 @@ fn emit_swiglu_fused(
              for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
                  const int row = row_base + r;\n\
                  row_live[r] = row < intermediate;\n\
-                 const size_t rr = static_cast<size_t>(row_live[r] ? row : 0);\n\
+                 const size_t rr = expert_row_offset + static_cast<size_t>(row_live[r] ? row : 0);\n\
                  wg_rows[r] = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(w_gate) + rr * row_bytes);\n\
                  wu_rows[r] = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(w_up) + rr * row_bytes);\n\
                  acc_g[r] = 0.0f;\n\
@@ -5837,9 +5866,11 @@ fn emit_swiglu_fused(
          for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
              if (!row_live[r]) continue;\n\
              const int row = row_base + r;\n\
-             float gate_val = siphon_dsl::warp_reduce_sum(acc_g[r]) * (gate_outer ? gate_outer[row] : 1.0f);\n\
+             const size_t g_row = expert_row_offset + static_cast<size_t>(row);\n\
+             const size_t out_row = out_slot_offset + static_cast<size_t>(row);\n\
+             float gate_val = siphon_dsl::warp_reduce_sum(acc_g[r]) * (gate_outer ? gate_outer[g_row] : 1.0f);\n\
              float val = siphon_dsl::warp_reduce_sum(acc_u[r]);\n\
-             const float outer_scale = up_outer ? up_outer[row] : 1.0f;"
+             const float outer_scale = up_outer ? up_outer[g_row] : 1.0f;"
     );
 
     if pdl_enabled && matches!(sched.pdl.trigger, PdlTrigger::BeforeEpilogue) {
@@ -5856,13 +5887,13 @@ fn emit_swiglu_fused(
         scatter_weight: "1.0f",
         out_buf: "out",
         out_scale_buf: "nullptr",
-        out_idx: "row",
+        out_idx: "out_row",
         default_out_enc: effective_out_enc,
         indent: "            ",
     };
     out.push_str(&emit_cuda_epilogue(&program.epilogue, &epilogue_ctx));
     let _ = writeln!(out, "        }}\n    }}\n}}");
-    [grid_x, 1, 1]
+    [grid_x, grid_y, 1]
 }
 
 #[expect(
@@ -5882,10 +5913,10 @@ fn emit_cuda_swiglu_chunk_body(
             let _ = writeln!(
                 out,
                 "    const size_t sc_stride = static_cast<size_t>(hidden >> 4);\n\
-                 const uint8_t* wg_base_u8 = reinterpret_cast<const uint8_t*>(w_gate) + static_cast<size_t>(row_base) * row_bytes;\n\
-                 const uint8_t* wu_base_u8 = reinterpret_cast<const uint8_t*>(w_up) + static_cast<size_t>(row_base) * row_bytes;\n\
-                 const uint8_t* sg_base_u8 = (gate_scales != nullptr) ? (gate_scales + static_cast<size_t>(row_base) * sc_stride) : nullptr;\n\
-                 const uint8_t* su_base_u8 = (up_scales != nullptr) ? (up_scales + static_cast<size_t>(row_base) * sc_stride) : nullptr;\n\
+                 const uint8_t* wg_base_u8 = reinterpret_cast<const uint8_t*>(w_gate) + (expert_row_offset + static_cast<size_t>(row_base)) * row_bytes;\n\
+                 const uint8_t* wu_base_u8 = reinterpret_cast<const uint8_t*>(w_up) + (expert_row_offset + static_cast<size_t>(row_base)) * row_bytes;\n\
+                 const uint8_t* sg_base_u8 = (gate_scales != nullptr) ? (gate_scales + (expert_row_offset + static_cast<size_t>(row_base)) * sc_stride) : nullptr;\n\
+                 const uint8_t* su_base_u8 = (up_scales != nullptr) ? (up_scales + (expert_row_offset + static_cast<size_t>(row_base)) * sc_stride) : nullptr;\n\
                  (void)wg_base_u8; (void)wu_base_u8;\n\
                  auto accumulate_multi = [&](const uint4 (&wgs)[kRowsPerWarp], const uint4 (&wus)[kRowsPerWarp], int vec_idx) {{\n\
                      const __half2* xh = x_smem_h2 + vec_idx * 16;\n\
@@ -5926,7 +5957,7 @@ fn emit_cuda_swiglu_chunk_body(
                  const size_t sb_stride = static_cast<size_t>(hidden >> 6);\n\
                  #pragma unroll\n\
                  for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
-                     const size_t rr = static_cast<size_t>(row_live[r] ? (row_base + r) : 0);\n\
+                     const size_t rr = expert_row_offset + static_cast<size_t>(row_live[r] ? (row_base + r) : 0);\n\
                      sg_rows[r] = (gate_scales != nullptr) ? (reinterpret_cast<const __half2*>(gate_scales) + rr * sb_stride) : nullptr;\n\
                      su_rows[r] = (up_scales != nullptr) ? (reinterpret_cast<const __half2*>(up_scales) + rr * sb_stride) : nullptr;\n\
                  }}\n\
@@ -5961,7 +5992,7 @@ fn emit_cuda_swiglu_chunk_body(
                  const size_t sc_stride = static_cast<size_t>(hidden >> 5);\n\
                  #pragma unroll\n\
                  for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
-                     const size_t rr = static_cast<size_t>(row_live[r] ? (row_base + r) : 0);\n\
+                     const size_t rr = expert_row_offset + static_cast<size_t>(row_live[r] ? (row_base + r) : 0);\n\
                      sg_rows[r] = (gate_scales != nullptr) ? (reinterpret_cast<const __half*>(gate_scales) + rr * sc_stride) : nullptr;\n\
                      su_rows[r] = (up_scales != nullptr) ? (reinterpret_cast<const __half*>(up_scales) + rr * sc_stride) : nullptr;\n\
                  }}\n\
@@ -5995,7 +6026,7 @@ fn emit_cuda_swiglu_chunk_body(
                  const size_t sc_stride = static_cast<size_t>(hidden >> 5);\n\
                  #pragma unroll\n\
                  for (int r = 0; r < kRowsPerWarp; ++r) {\n\
-                     const size_t rr = static_cast<size_t>(row_live[r] ? (row_base + r) : 0);\n\
+                     const size_t rr = expert_row_offset + static_cast<size_t>(row_live[r] ? (row_base + r) : 0);\n\
                      sg_rows[r] = (gate_scales != nullptr) ? (gate_scales + rr * sc_stride) : nullptr;\n\
                      su_rows[r] = (up_scales != nullptr) ? (up_scales + rr * sc_stride) : nullptr;\n\
                  }"
