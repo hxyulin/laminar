@@ -38,6 +38,17 @@ __device__ __forceinline__ void cp_async8_ca_zfill(void* dst, const void* src, i
                  "r"(src_bytes));
 }
 
+__device__ __forceinline__ void prefetch_l2_bulk(const void* src, uint32_t bytes) {
+#if SIPHON_SM89
+    const auto* p = static_cast<const char*>(src);
+    for (uint32_t line = 0; line < bytes; line += 128) {
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(p + line) : "memory");
+    }
+#else
+    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"(bytes) : "memory");
+#endif
+}
+
 __device__ __constant__ alignas(16) int8_t kHint4LutG16[256] = {
      -36,  -27,  -21,  -16,  -12,   -9,   -5,   -2,    2,    5,    9,   12,   16,   21,   27,   36,
      -42,  -32,  -25,  -19,  -14,  -10,   -6,   -2,    2,    6,   10,   14,   19,   25,   32,   42,
@@ -464,6 +475,15 @@ __device__ __forceinline__ void mma_s8_s8_s32(int32_t (&c)[4], const uint32_t (&
         "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void mma_s8_s8_s32_zero(int32_t (&d)[4], const uint32_t (&a)[4],
+                                                   uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {0,0,0,0};"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
@@ -1059,12 +1079,12 @@ __device__ void hint4_moe_gate_up_swiglu_prefill_impl(
 
 template <bool kIsXL, bool kW4A16>
 __device__ void hint4_moe_gate_up_swiglu_decode_impl(
-    const __nv_bfloat16* __restrict__ X_bf16, // [2048] unrotated BF16 activation
-    const int32_t* __restrict__ topk_ids,     // [top_k]
+    const __nv_bfloat16* X_bf16,              // [2048] unrotated BF16 activation
+    const int32_t* topk_ids,                  // [top_k]
     const uint8_t* __restrict__ W_gu,         // [E, 2*inter, 1024] paired layout
     const uint8_t* __restrict__ Sel_gu,       // HINT4L: [E, 2*inter, 64], HINT4XL: [E, 2*inter, 128]
     const float* __restrict__ Sc_gu,          // [E, 2*inter, 8]
-    __nv_bfloat16* __restrict__ Mid,          // [top_k, inter]
+    __nv_bfloat16* Mid,                       // [top_k, inter]
     int inter) {
     constexpr int K = 2048;
     constexpr int kWarpsPerCta = 8;
@@ -1082,12 +1102,19 @@ __device__ void hint4_moe_gate_up_swiglu_decode_impl(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int slot = blockIdx.y;
-    const int e = topk_ids[slot];
     const size_t expert_rows = size_t(2) * inter;
     const int blk0 = lane >> 3;
     const int blk1 = blk0 + 4;
     const int chunk = lane & 7;
     const uint64_t policy = evict_first_policy();
+
+    const uint4* const src_lut =
+        reinterpret_cast<const uint4*>(kIsXL ? kHint4LutG16M8 : kHint4LutG16);
+    if (tid < kLutRows) lut_smem[tid] = src_lut[tid];
+    siphon_dsl::pdl_wait();
+    siphon_dsl::pdl_trigger();
+
+    const int e = topk_ids[slot];
 
     auto load_row_dp4a = [&](int row, uint4& wg0, uint4& wg1, uint4& wu0, uint4& wu1,
                              uint32_t& sg0_a, uint32_t& sg0_b, uint32_t& sg1_a, uint32_t& sg1_b,
@@ -1192,9 +1219,6 @@ __device__ void hint4_moe_gate_up_swiglu_decode_impl(
         }
     }
 
-    const uint4* const src_lut =
-        reinterpret_cast<const uint4*>(kIsXL ? kHint4LutG16M8 : kHint4LutG16);
-    if (tid < kLutRows) lut_smem[tid] = src_lut[tid];
     __syncthreads();
 
     auto eval_half = [&](uint4 w16, uint32_t s0, uint32_t s1, int k_off, float sc) -> float {
@@ -1337,17 +1361,21 @@ __device__ void hint4_moe_gate_up_swiglu_decode_impl(
 
 template <bool kIsXL, bool kW4A16>
 __device__ void hint4_moe_down_combine_decode_impl(
-    const __nv_bfloat16* __restrict__ Mid_bf16,    // [top_k, 512] unrotated BF16 intermediate
-    const int32_t* __restrict__ topk_ids,          // [top_k]
-    const float* __restrict__ topk_weights,        // [top_k]
+    const __nv_bfloat16* Mid_bf16,                 // [top_k, 512] unrotated BF16 intermediate
+    const int32_t* topk_ids,                       // [top_k]
+    const float* topk_weights,                     // [top_k]
     const uint8_t* __restrict__ W_dn,              // [E, H, 256] paired layout
     const uint8_t* __restrict__ Sel_dn,            // HINT4L: [E, H, 16], HINT4XL: [E, H, 32]
     const float* __restrict__ Sc_dn,               // [E, H, 2]
-    const __nv_bfloat16* __restrict__ shared_out,  // optional [H] shared expert output
-    const __nv_bfloat16* __restrict__ shared_gate, // optional [1] shared expert scalar gate
-    __nv_bfloat16* __restrict__ Out,               // [H]
+    const __nv_bfloat16* shared_out,               // optional [H] shared expert output
+    const __nv_bfloat16* shared_gate,              // optional [1] shared expert scalar gate
+    __nv_bfloat16* Out,                            // [H]
     int H, int top_k) {
-    if (top_k <= 0 || top_k > 8) return;
+    if (top_k <= 0 || top_k > 8) {
+        siphon_dsl::pdl_wait();
+        siphon_dsl::pdl_trigger();
+        return;
+    }
     constexpr int K = 512;
     constexpr int kRowsPerCta = 16;
     constexpr int kThreads = kRowsPerCta * 16;  // 256 (8 warps)
@@ -1388,6 +1416,10 @@ __device__ void hint4_moe_down_combine_decode_impl(
         ws = (chunk == 0) ? (__ldg(Sc_dn + ridx * 2 + blk) * topk_weights[slot]) : 0.0f;
     };
 
+    const uint4* const src_lut =
+        reinterpret_cast<const uint4*>(kIsXL ? kHint4LutG16M8 : kHint4LutG16);
+    if (tid < kLutRows) lut_smem[tid] = src_lut[tid];
+
     // Fast path (`dp4a`, `top_k == 8`): 4x+4x double-buffered MLP saturates GDDR6X latency
     // while keeping 0 register spills (`128 CTAs = 1 CTA/SM` on RTX 4090 -> single H256 prologue!).
     uint4 dw0[4] = {};
@@ -1421,6 +1453,14 @@ __device__ void hint4_moe_down_combine_decode_impl(
     } else if (row_ok) {
         load_exp(0, w_cur, s0_cur, s1_cur, ws_cur);
     }
+#if !SIPHON_SM89
+    asm volatile(""
+                 :
+                 : "r"(dw0[0].x), "r"(w_cur.x), "r"(static_cast<uint32_t>(ds0[0])), "f"(ws0[0]),
+                   "f"(ws_cur));
+#endif
+    siphon_dsl::pdl_wait();
+    siphon_dsl::pdl_trigger();
 
     // Fused H256 rotation on Mid_bf16[top_k, 512] (<= 16 blocks = <= 2 passes across 8 warps).
     const int total_blks = top_k * 2;
@@ -1468,9 +1508,6 @@ __device__ void hint4_moe_down_combine_decode_impl(
         }
     }
 
-    const uint4* const src_lut =
-        reinterpret_cast<const uint4*>(kIsXL ? kHint4LutG16M8 : kHint4LutG16);
-    if (tid < kLutRows) lut_smem[tid] = src_lut[tid];
     __syncthreads();
 
     if (!row_ok) return;
@@ -1603,19 +1640,23 @@ __device__ void hint4_moe_down_combine_decode_impl(
 
 template <bool kIsXL>
 __device__ void hint4_moe_gate_up_swiglu_grouped_impl(
-    const int8_t* __restrict__ X_i8,      // [rows, K]
-    const float* __restrict__ Xs_rm,      // [rows, K/256] row-major
+    const int8_t* X_i8,                   // [rows, K]
+    const float* Xs_rm,                   // [rows, K/256] row-major
     const uint8_t* __restrict__ W_gu,     // [E, 2*inter, K/2] paired layout
     const uint8_t* __restrict__ Sel_gu,   // [E, 2*inter, K/32 or K/16]
     const float* __restrict__ Sc_gu,      // [E, 2*inter, K/256] row-major
-    __nv_bfloat16* __restrict__ Mid,      // [pairs, inter]
-    const int32_t* __restrict__ perm,     // [pairs]
-    const int32_t* __restrict__ tiles,    // [max_tiles * 4]
-    const int32_t* __restrict__ group_counts,
+    __nv_bfloat16* Mid,                   // [pairs, inter]
+    const int32_t* perm,                  // [pairs]
+    const int32_t* tiles,                 // [max_tiles * 4]
+    const int32_t* group_counts,
     int inter, int K, int top_k) {
     const int tile_idx = blockIdx.y;
     const int tile_count = group_counts[0];
-    if (tile_idx >= tile_count) return;
+    if (tile_idx >= tile_count) {
+        siphon_dsl::pdl_wait();
+        siphon_dsl::pdl_trigger();
+        return;
+    }
     const int e = tiles[tile_idx * 4 + 0];
     const int start = tiles[tile_idx * 4 + 1];
     const int count = tiles[tile_idx * 4 + 2];
@@ -1636,7 +1677,11 @@ __device__ void hint4_moe_gate_up_swiglu_grouped_impl(
     constexpr int kLutRows = kIsXL ? 256 : 16;
 
     const int n0 = blockIdx.x * kHalfN;
-    if (n0 >= inter || count <= 0) return;
+    if (n0 >= inter || count <= 0) {
+        siphon_dsl::pdl_wait();
+        siphon_dsl::pdl_trigger();
+        return;
+    }
 
     extern __shared__ __align__(16) uint4 smem_u4[];
     uint8_t* const smem = reinterpret_cast<uint8_t*>(smem_u4);
@@ -1704,7 +1749,7 @@ __device__ void hint4_moe_gate_up_swiglu_grouped_impl(
     const bool first_tile = (tile_idx == 0) || (tiles[(tile_idx - 1) * 4] != e);
     const bool last_tile = (tile_idx + 1 >= tile_count) || (tiles[(tile_idx + 1) * 4] != e);
     const bool single_tile = first_tile && last_tile;
-    const bool promote_l2 = (first_tile || count < kTileT) && (cp_wu == 0) && cp_w_ok;
+    const bool promote_l2 = (single_tile || count < kTileT) && (cp_wu == 0) && cp_w_ok;
     const uint64_t policy = evict_first_policy();
 
     const uint8_t* const w_src_base = W_e + size_t(cp_w_gl) * k_half + cp_wu * 16;
@@ -1712,7 +1757,14 @@ __device__ void hint4_moe_gate_up_swiglu_grouped_impl(
     const uint32_t w_dst_off = woff(cp_wr, cp_wu);
     const uint32_t x_dst_off = xoff(cp_xr, cp_xu);
 
-    auto load_stage = [&](int idx, int st) {
+    if (first_tile && !last_tile && (n0 + local_n < inter) && lane == 0) {
+        const int w_r0 = is_up * inter + n0 + local_n;
+        const uint32_t rows_w = static_cast<uint32_t>(min(16, inter - (n0 + local_n)));
+        prefetch_l2_bulk(W_e + size_t(w_r0) * k_half, rows_w * static_cast<uint32_t>(k_half));
+        prefetch_l2_bulk(Wsel_e + size_t(w_r0) * k_sel, rows_w * static_cast<uint32_t>(k_sel));
+    }
+
+    auto load_weight_stage = [&](int idx, int st) {
         const uint32_t base = smem0 + st * kStageBytes;
         if (promote_l2 && (idx & 3) == 0) {
             asm volatile("prefetch.global.L2 [%0];" ::"l"(w_src_base + idx * kWR) : "memory");
@@ -1723,38 +1775,57 @@ __device__ void hint4_moe_gate_up_swiglu_grouped_impl(
         } else {
             cp_async16_cg_zfill(base + w_dst_off, w_src_base + idx * kWR, cp_w_ok ? 16 : 0);
         }
-        if (in_load) {
-            cp_async16_cg_zfill(base + x_dst_off, x_src_base + idx * kXR,
-                                (cp_x_row >= 0) ? 16 : 0);
-        }
-        if ((idx & 3) == 0) {
+        if ((idx & 3) == 0 && tid < kTileN) {
             const int sc_slot = (idx >> 2) & 1;
-            if (tid < kTileN) {
-                if constexpr (kIsXL) {
-                    cp_async16_ca_zfill(sel_slots + sc_slot * kSelSlotBytes + tid * 16,
-                                        Wsel_e + size_t(cp_sel_gl) * k_sel + idx * 4,
-                                        cp_sel_ok ? 16 : 0);
-                } else {
-                    cp_async8_ca_zfill(sel_slots + sc_slot * kSelSlotBytes + tid * 8,
-                                       Wsel_e + size_t(cp_sel_gl) * k_sel + idx * 2,
-                                       cp_sel_ok ? 8 : 0);
-                }
-            }
-            if (tid < active_pairs) {
-                xs_slots[sc_slot * kTileT + tid] =
-                    (tid_row >= 0) ? __ldg(Xs_rm + size_t(tid_row) * blocks_k + (idx >> 2)) : 0.0f;
+            if constexpr (kIsXL) {
+                cp_async16_ca_zfill(sel_slots + sc_slot * kSelSlotBytes + tid * 16,
+                                    Wsel_e + size_t(cp_sel_gl) * k_sel + idx * 4,
+                                    cp_sel_ok ? 16 : 0);
+            } else {
+                cp_async8_ca_zfill(sel_slots + sc_slot * kSelSlotBytes + tid * 8,
+                                   Wsel_e + size_t(cp_sel_gl) * k_sel + idx * 2,
+                                   cp_sel_ok ? 8 : 0);
             }
         }
     };
 
+    auto load_input_stage = [&](int idx, int st) {
+        const uint32_t base = smem0 + st * kStageBytes;
+        if (in_load) {
+            cp_async16_cg_zfill(base + x_dst_off, x_src_base + idx * kXR,
+                                (cp_x_row >= 0) ? 16 : 0);
+        }
+        if ((idx & 3) == 0 && tid < active_pairs) {
+            const int sc_slot = (idx >> 2) & 1;
+            xs_slots[sc_slot * kTileT + tid] =
+                (tid_row >= 0) ? Xs_rm[size_t(tid_row) * blocks_k + (idx >> 2)] : 0.0f;
+        }
+    };
+
+    auto load_stage = [&](int idx, int st) {
+        load_weight_stage(idx, st);
+        load_input_stage(idx, st);
+    };
+
+    // Pre-pdl_wait(): stream stage 0 + stage 1 weights & selectors into SMEM while
+    // `hint4_h256_quant_b256f_rm` is still quantizing activations!
 #pragma unroll
     for (int s = 0; s < kStages - 1; ++s) {
-        if (s < stages) load_stage(s, s);
-        cp_async_commit();
+        if (s < stages) load_weight_stage(s, s);
     }
+    cp_async_commit();
 
     int32_t iacc[8][4] = {};
     float facc[8][4] = {};
+
+    siphon_dsl::pdl_wait();
+    siphon_dsl::pdl_trigger();
+
+#pragma unroll
+    for (int s = 0; s < kStages - 1; ++s) {
+        if (s < stages) load_input_stage(s, s);
+        cp_async_commit();
+    }
     const int a_row = col0 + (lane & 15);
     const int b_pair = (lane & 7) + ((lane >> 4) << 3);
     const int b_u_half = (lane >> 3) & 1;
@@ -1916,19 +1987,23 @@ __device__ void hint4_moe_gate_up_swiglu_grouped_impl(
 
 template <bool kIsXL>
 __device__ void hint4_moe_down_grouped_impl(
-    const int8_t* __restrict__ Mid_i8,    // [pairs, K]
-    const float* __restrict__ Mid_s_rm,   // [pairs, K/256] row-major
+    const int8_t* Mid_i8,                 // [pairs, K]
+    const float* Mid_s_rm,                // [pairs, K/256] row-major
     const uint8_t* __restrict__ W_dn,     // [E, H, K/2] paired layout
     const uint8_t* __restrict__ Sel_dn,   // [E, H, K/32 or K/16]
     const float* __restrict__ Sc_dn,      // [E, H, K/256] row-major
-    __nv_bfloat16* __restrict__ DownPair, // [pairs, H]
-    const int32_t* __restrict__ perm,     // [pairs]
-    const int32_t* __restrict__ tiles,    // [max_tiles * 4]
-    const int32_t* __restrict__ group_counts,
+    __nv_bfloat16* DownPair,              // [pairs, H]
+    const int32_t* perm,                  // [pairs]
+    const int32_t* tiles,                 // [max_tiles * 4]
+    const int32_t* group_counts,
     int H, int K) {
     const int tile_idx = blockIdx.y;
     const int tile_count = group_counts[0];
-    if (tile_idx >= tile_count) return;
+    if (tile_idx >= tile_count) {
+        siphon_dsl::pdl_wait();
+        siphon_dsl::pdl_trigger();
+        return;
+    }
     const int e = tiles[tile_idx * 4 + 0];
     const int start = tiles[tile_idx * 4 + 1];
     const int count = tiles[tile_idx * 4 + 2];
@@ -1948,7 +2023,11 @@ __device__ void hint4_moe_down_grouped_impl(
     constexpr int kLutRows = kIsXL ? 256 : 16;
 
     const int n0 = blockIdx.x * kTileN;
-    if (n0 >= H || count <= 0) return;
+    if (n0 >= H || count <= 0) {
+        siphon_dsl::pdl_wait();
+        siphon_dsl::pdl_trigger();
+        return;
+    }
 
     extern __shared__ __align__(16) uint4 smem_u4[];
     uint8_t* const smem = reinterpret_cast<uint8_t*>(smem_u4);
@@ -2003,7 +2082,7 @@ __device__ void hint4_moe_down_grouped_impl(
     const bool first_tile = (tile_idx == 0) || (tiles[(tile_idx - 1) * 4] != e);
     const bool last_tile = (tile_idx + 1 >= tile_count) || (tiles[(tile_idx + 1) * 4] != e);
     const bool single_tile = first_tile && last_tile;
-    const bool promote_l2 = (first_tile || count < kTileT) && (cp_wu == 0) && cp_w_ok;
+    const bool promote_l2 = (single_tile || count < kTileT) && (cp_wu == 0) && cp_w_ok;
     const uint64_t policy = evict_first_policy();
 
     const uint8_t* const w_src_base = W_e + size_t(n0 + cp_wr) * k_half + cp_wu * 16;
@@ -2012,7 +2091,14 @@ __device__ void hint4_moe_down_grouped_impl(
     const uint32_t w_dst_off = woff(cp_wr, cp_wu);
     const uint32_t x_dst_off = xoff(cp_xr, cp_xu);
 
-    auto load_stage = [&](int idx, int st) {
+    if (first_tile && !last_tile && (n0 + col0 < H) && lane == 0) {
+        const int w_r0 = n0 + col0;
+        const uint32_t rows_w = static_cast<uint32_t>(min(16, H - w_r0));
+        prefetch_l2_bulk(W_e + size_t(w_r0) * k_half, rows_w * static_cast<uint32_t>(k_half));
+        prefetch_l2_bulk(Wsel_e + size_t(w_r0) * k_sel, rows_w * static_cast<uint32_t>(k_sel));
+    }
+
+    auto load_weight_stage = [&](int idx, int st) {
         const uint32_t base = smem0 + st * kStageBytes;
         if (promote_l2 && (idx & 3) == 0) {
             asm volatile("prefetch.global.L2 [%0];" ::"l"(w_src_base + idx * kWR) : "memory");
@@ -2023,40 +2109,57 @@ __device__ void hint4_moe_down_grouped_impl(
         } else {
             cp_async16_cg_zfill(base + w_dst_off, w_src_base + idx * kWR, cp_w_ok ? 16 : 0);
         }
-        if (in_load) {
-            cp_async16_cg_zfill(base + x_dst_off, x_src_base + idx * kXR,
-                                (cp_x_pair >= 0) ? 16 : 0);
-        }
-        if ((idx & 3) == 0) {
+        if ((idx & 3) == 0 && tid < kTileN) {
             const int sc_slot = (idx >> 2) & 1;
-            if (tid < kTileN) {
-                if constexpr (kIsXL) {
-                    cp_async16_ca_zfill(sel_slots + sc_slot * kSelSlotBytes + tid * 16,
-                                        Wsel_e + size_t(n0 + tid) * k_sel + idx * 4,
-                                        (n0 + tid < H) ? 16 : 0);
-                } else {
-                    cp_async8_ca_zfill(sel_slots + sc_slot * kSelSlotBytes + tid * 8,
-                                       Wsel_e + size_t(n0 + tid) * k_sel + idx * 2,
-                                       (n0 + tid < H) ? 8 : 0);
-                }
-            }
-            if (tid < active_pairs) {
-                xs_slots[sc_slot * kTileT + tid] =
-                    (tid_pair >= 0)
-                        ? __ldg(Mid_s_rm + size_t(tid_pair) * blocks_k + (idx >> 2))
-                        : 0.0f;
+            if constexpr (kIsXL) {
+                cp_async16_ca_zfill(sel_slots + sc_slot * kSelSlotBytes + tid * 16,
+                                    Wsel_e + size_t(n0 + tid) * k_sel + idx * 4,
+                                    (n0 + tid < H) ? 16 : 0);
+            } else {
+                cp_async8_ca_zfill(sel_slots + sc_slot * kSelSlotBytes + tid * 8,
+                                   Wsel_e + size_t(n0 + tid) * k_sel + idx * 2,
+                                   (n0 + tid < H) ? 8 : 0);
             }
         }
     };
 
+    auto load_input_stage = [&](int idx, int st) {
+        const uint32_t base = smem0 + st * kStageBytes;
+        if (in_load) {
+            cp_async16_cg_zfill(base + x_dst_off, x_src_base + idx * kXR,
+                                (cp_x_pair >= 0) ? 16 : 0);
+        }
+        if ((idx & 3) == 0 && tid < active_pairs) {
+            const int sc_slot = (idx >> 2) & 1;
+            xs_slots[sc_slot * kTileT + tid] =
+                (tid_pair >= 0) ? Mid_s_rm[size_t(tid_pair) * blocks_k + (idx >> 2)] : 0.0f;
+        }
+    };
+
+    auto load_stage = [&](int idx, int st) {
+        load_weight_stage(idx, st);
+        load_input_stage(idx, st);
+    };
+
+    // Pre-pdl_wait(): stream stage 0 + stage 1 weights & selectors into SMEM while
+    // `hint4_h256_quant_b256f_rm` finishes quantizing `Mid`!
 #pragma unroll
     for (int s = 0; s < kStages - 1; ++s) {
-        if (s < stages) load_stage(s, s);
-        cp_async_commit();
+        if (s < stages) load_weight_stage(s, s);
     }
+    cp_async_commit();
 
     int32_t iacc[8][4] = {};
     float facc[8][4] = {};
+
+    siphon_dsl::pdl_wait();
+    siphon_dsl::pdl_trigger();
+
+#pragma unroll
+    for (int s = 0; s < kStages - 1; ++s) {
+        if (s < stages) load_input_stage(s, s);
+        cp_async_commit();
+    }
     const int a_row = col0 + (lane & 15);
     const int b_pair = (lane & 7) + ((lane >> 4) << 3);
     const int b_u_half = (lane >> 3) & 1;
@@ -2203,6 +2306,650 @@ __device__ void hint4_moe_down_grouped_impl(
             const int pid = smem_pair[lp];
             *reinterpret_cast<uint4*>(DownPair + size_t(pid) * H + n0 + lc) =
                 *reinterpret_cast<const uint4*>(st_out + lp * kPadStride + lc);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4b. Wide-K (kTileK = 128, 2-Stage) Variable-Length Grouped MoE Prefill
+// ---------------------------------------------------------------------------
+// Optimized for large prefill batches (`max_tiles >= 384`, 2 CTAs/SM = 16 warps/SM):
+// - Halves `__syncthreads()` barriers (`32 -> 16` gate_up, `8 -> 4` down)
+// - Full 64 B coalesced W loads, 128 B full-cache-line X loads, 32 B coalesced Sel loads (0% waste)
+// - 4-way software-pipelined LUT decode (`s=0->s=1` + `kh=0->kh=1`, `ldmatrix(r, b[0])` hidden
+//   behind `cp.async` issue) on `sm_120a` (with zero-spill fallback path on `sm_89`)
+// - XOR-swizzled SMEM buf-0 epilogue (eliminates trailing barrier; coalesced `STG.128` on `down`)
+// - Blackwell PDL: preloads LUT + tile metadata + `W0 + Sel0` (`+ W1` on `down`) before `pdl_wait()`
+
+template <int kVal>
+struct Hint4IntTag {
+    static constexpr int value = kVal;
+};
+
+template <int kF, bool kStart, typename LoadNextFn>
+__device__ __forceinline__ void hint4xl_compute_k128_stage(
+    uint32_t base,
+    const uint8_t* sel_slot,
+    const uint4* smem_lut,
+    int col0, int g, int a_row, int b_pair, int b_u_half, int lane,
+    int sel_sub_idx,
+    int32_t (&iacc)[8][4],
+    LoadNextFn&& load_next) {
+    constexpr int kQ = kF / 2;
+    auto woff = [](int r, int u) { return r * 64 + ((u ^ ((r >> 1) & 3)) << 4); };
+    auto xoff = [](int p, int u) { return 128 * 64 + p * 128 + ((u ^ (p & 7)) << 4); };
+    const int kh_u0 = sel_sub_idx * 2;
+    const int w_lane_u = lane >> 4;
+
+    uint32_t r[4];
+    uint32_t b[2][4];
+    ldmatrix_x4(r, base + woff(a_row, w_lane_u));
+    ldmatrix_x4(b[0], base + xoff(b_pair, b_u_half));
+    const uint32_t s0_k0 = *reinterpret_cast<const uint32_t*>(sel_slot + (col0 + g) * 32 + kh_u0 * 4);
+    const uint32_t s1_k0 = *reinterpret_cast<const uint32_t*>(sel_slot + (col0 + g + 8) * 32 + kh_u0 * 4);
+
+    load_next();
+
+    uint32_t a0[4];
+    decode_lut16_8w(r[0], smem_lut[s0_k0 & 0xFFu], smem_lut[(s0_k0 >> 8) & 0xFFu], a0[0], a0[2]);
+    decode_lut16_8w(r[1], smem_lut[s1_k0 & 0xFFu], smem_lut[(s1_k0 >> 8) & 0xFFu], a0[1], a0[3]);
+
+    uint32_t a1[4];
+    constexpr int kNextSlot = ((kQ - 1) & 1) ^ 1;
+#pragma unroll
+    for (int q = 0; q < kQ; ++q) {
+        const int cur = q & 1;
+        if (q + 1 < kQ) {
+            ldmatrix_x4(b[cur ^ 1], base + xoff(b_pair + 16 * (q + 1), b_u_half));
+        } else {
+            ldmatrix_x4(b[cur ^ 1], base + xoff(b_pair, 2 + b_u_half));
+        }
+        if constexpr (kStart) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                mma_s8_s8_s32_zero(iacc[2 * q + h], a0, b[cur][2 * h], b[cur][2 * h + 1]);
+            }
+        } else {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                mma_s8_s8_s32(iacc[2 * q + h], a0, b[cur][2 * h], b[cur][2 * h + 1]);
+            }
+        }
+        if (q == 0) {
+            decode_lut16_8w(r[2], smem_lut[(s0_k0 >> 16) & 0xFFu], smem_lut[s0_k0 >> 24], a1[0], a1[2]);
+            decode_lut16_8w(r[3], smem_lut[(s1_k0 >> 16) & 0xFFu], smem_lut[s1_k0 >> 24], a1[1], a1[3]);
+            ldmatrix_x4(r, base + woff(a_row, 2 + w_lane_u));
+        }
+    }
+
+    const uint32_t s0_k1 = *reinterpret_cast<const uint32_t*>(sel_slot + (col0 + g) * 32 + (kh_u0 + 1) * 4);
+    const uint32_t s1_k1 = *reinterpret_cast<const uint32_t*>(sel_slot + (col0 + g + 8) * 32 + (kh_u0 + 1) * 4);
+
+#pragma unroll
+    for (int q = 0; q < kQ; ++q) {
+        const int cur = (kNextSlot + q) & 1;
+        if (q + 1 < kQ) {
+            ldmatrix_x4(b[cur ^ 1], base + xoff(b_pair + 16 * (q + 1), 2 + b_u_half));
+        } else {
+            ldmatrix_x4(b[cur ^ 1], base + xoff(b_pair, 4 + b_u_half));
+        }
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            mma_s8_s8_s32(iacc[2 * q + h], a1, b[cur][2 * h], b[cur][2 * h + 1]);
+        }
+        if (q == 0) {
+            decode_lut16_8w(r[0], smem_lut[s0_k1 & 0xFFu], smem_lut[(s0_k1 >> 8) & 0xFFu], a0[0], a0[2]);
+            decode_lut16_8w(r[1], smem_lut[s1_k1 & 0xFFu], smem_lut[(s1_k1 >> 8) & 0xFFu], a0[1], a0[3]);
+        }
+    }
+
+    constexpr int kSlot2 = (kNextSlot + kQ) & 1;
+#pragma unroll
+    for (int q = 0; q < kQ; ++q) {
+        const int cur = (kSlot2 + q) & 1;
+        if (q + 1 < kQ) {
+            ldmatrix_x4(b[cur ^ 1], base + xoff(b_pair + 16 * (q + 1), 4 + b_u_half));
+        } else {
+            ldmatrix_x4(b[cur ^ 1], base + xoff(b_pair, 6 + b_u_half));
+        }
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            mma_s8_s8_s32(iacc[2 * q + h], a0, b[cur][2 * h], b[cur][2 * h + 1]);
+        }
+        if (q == 0) {
+            decode_lut16_8w(r[2], smem_lut[(s0_k1 >> 16) & 0xFFu], smem_lut[s0_k1 >> 24], a1[0], a1[2]);
+            decode_lut16_8w(r[3], smem_lut[(s1_k1 >> 16) & 0xFFu], smem_lut[s1_k1 >> 24], a1[1], a1[3]);
+        }
+    }
+
+    constexpr int kSlot3 = (kSlot2 + kQ) & 1;
+#pragma unroll
+    for (int q = 0; q < kQ; ++q) {
+        const int cur = (kSlot3 + q) & 1;
+        if (q + 1 < kQ) {
+            ldmatrix_x4(b[cur ^ 1], base + xoff(b_pair + 16 * (q + 1), 6 + b_u_half));
+        }
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            mma_s8_s8_s32(iacc[2 * q + h], a1, b[cur][2 * h], b[cur][2 * h + 1]);
+        }
+    }
+}
+
+__device__ void hint4xl_moe_gate_up_swiglu_grouped_k128_impl(
+    const int8_t* X_i8,                   // [rows, K]
+    const float* Xs_rm,                   // [rows, K/256] row-major
+    const uint8_t* __restrict__ W_gu,     // [E, 2*inter, K/2] paired layout
+    const uint8_t* __restrict__ Sel_gu,   // [E, 2*inter, K/16]
+    const float* __restrict__ Sc_gu,      // [E, 2*inter, K/256] row-major
+    __nv_bfloat16* Mid,                   // [pairs, inter]
+    const int32_t* perm,                  // [pairs]
+    const int32_t* tiles,                 // [max_tiles * 4]
+    const int32_t* group_counts,
+    int inter, int K, int top_k) {
+    const int tile_idx = blockIdx.y;
+    const int tile_count = group_counts[0];
+    if (tile_idx >= tile_count) {
+        siphon_dsl::pdl_wait();
+        siphon_dsl::pdl_trigger();
+        return;
+    }
+    const int e = tiles[tile_idx * 4 + 0];
+    const int start = tiles[tile_idx * 4 + 1];
+    const int count = tiles[tile_idx * 4 + 2];
+
+    constexpr int kHalfN = 64;
+    constexpr int kTileN = 128;
+    constexpr int kTileT = 64;
+    constexpr int kStages = 2;
+    constexpr int kWR = 64;
+    constexpr int kXR = 128;
+    constexpr int kStageW = kTileN * kWR;
+    constexpr int kStageX = kTileT * kXR;
+    constexpr int kStageBytes = kStageW + kStageX;  // 16,384 B
+    constexpr int kSelSlotBytes = kTileN * 32;      // 4,096 B (32 B/row covers 512 K)
+
+    const int n0 = blockIdx.x * kHalfN;
+    if (n0 >= inter || count <= 0) {
+        siphon_dsl::pdl_wait();
+        siphon_dsl::pdl_trigger();
+        return;
+    }
+
+    // Total SMEM: 32,768 + 8,192 + 4,096 + 256 + 256 + 512 = 46,080 B (2 CTAs/SM on 100 KiB SMEM).
+    extern __shared__ __align__(16) uint4 smem_u4[];
+    uint8_t* const smem = reinterpret_cast<uint8_t*>(smem_u4);
+    const uint32_t smem0 = smem_addr(smem);
+    uint8_t* const sel_slots = smem + kStages * kStageBytes;
+    uint4* const smem_lut = reinterpret_cast<uint4*>(sel_slots + 2 * kSelSlotBytes);
+    int32_t* const smem_pair = reinterpret_cast<int32_t*>(smem_lut + 256);
+    int32_t* const smem_row = smem_pair + kTileT;
+    float* const xs_slots = reinterpret_cast<float*>(smem_row + kTileT);
+
+    const int tid = threadIdx.x;
+    smem_lut[tid] = reinterpret_cast<const uint4*>(kHint4LutG16M8)[tid];
+    const int my_pid = (tid < count) ? perm[start + tid] : -1;
+    const int my_row = (my_pid >= 0) ? (my_pid / top_k) : -1;
+    if (tid < kTileT) {
+        smem_pair[tid] = my_pid;
+        smem_row[tid] = my_row;
+    }
+    __syncthreads();
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int is_up = warp >> 2;
+    const int local_n = (warp & 3) * 16;
+    const int col0 = warp * 16;
+
+    const int blocks_k = K >> 8;
+    const int total_n = 2 * inter;
+    const size_t k_half = size_t(K >> 1);
+    const size_t k_sel = size_t(K >> 4);
+    const uint8_t* const W_e = W_gu + size_t(e) * size_t(total_n) * k_half;
+    const uint8_t* const Wsel_e = Sel_gu + size_t(e) * size_t(total_n) * k_sel;
+    const int w_row_gl0 = is_up * inter + n0 + local_n + g;
+    const float* ws0_ptr = Sc_gu + (size_t(e) * total_n + w_row_gl0) * blocks_k;
+    const size_t ws_stride8 = size_t(8) * blocks_k;
+
+    auto woff = [](int r, int u) { return r * kWR + ((u ^ ((r >> 1) & 3)) << 4); };
+    auto xoff = [](int p, int u) { return kStageW + p * kXR + ((u ^ (p & 7)) << 4); };
+
+    const int cp_wr0 = tid >> 2;
+    const int cp_wu = tid & 3;
+    const bool cp_w_ok = (n0 + cp_wr0) < inter;
+    const uint8_t* const wg_src = W_e + size_t(cp_w_ok ? (n0 + cp_wr0) : 0) * k_half + cp_wu * 16;
+    const uint8_t* const wu_src = W_e + size_t(cp_w_ok ? (inter + n0 + cp_wr0) : 0) * k_half + cp_wu * 16;
+    const uint32_t wg_dst = woff(cp_wr0, cp_wu);
+
+    const int cp_sr = tid >> 1;
+    const int cp_su = tid & 1;
+    const int cp_sr_local = (cp_sr < kHalfN) ? cp_sr : (cp_sr - kHalfN);
+    const int cp_sr_gl = (cp_sr < kHalfN) ? (n0 + cp_sr_local) : (inter + n0 + cp_sr_local);
+    const bool cp_sel_ok = (n0 + cp_sr_local) < inter;
+    const uint8_t* const sel_src = Wsel_e + size_t(cp_sel_ok ? cp_sr_gl : 0) * k_sel + cp_su * 16;
+
+    const int fragments = (count + 7) >> 3;
+    const int disp_frags = (fragments <= 2) ? 2 : ((fragments <= 4) ? 4 : ((fragments <= 6) ? 6 : 8));
+    const int active_pairs = disp_frags * 8;
+
+    const int cp_xr0 = tid >> 3;
+    const int cp_xu = tid & 7;
+    const int cp_x_r0 = smem_row[cp_xr0];
+    const int cp_x_r1 = smem_row[32 + cp_xr0];
+    const int8_t* const x0_src = X_i8 + size_t(cp_x_r0 >= 0 ? cp_x_r0 : 0) * K + cp_xu * 16;
+    const int8_t* const x1_src = X_i8 + size_t(cp_x_r1 >= 0 ? cp_x_r1 : 0) * K + cp_xu * 16;
+    const uint32_t x0_dst = xoff(cp_xr0, cp_xu);
+
+    auto load_w = [&](int idx, int st) {
+        const uint32_t base = smem0 + st * kStageBytes;
+        const size_t off = size_t(idx) * kWR;
+        cp_async16_cg_zfill(base + wg_dst, wg_src + off, cp_w_ok ? 16 : 0);
+        cp_async16_cg_zfill(base + wg_dst + 64 * kWR, wu_src + off, cp_w_ok ? 16 : 0);
+        if ((idx & 3) == 0) {
+            const int sl = (idx >> 2) & 1;
+            const int bytes = (cp_sel_ok && ((idx * 8 + cp_su * 16) < int(k_sel))) ? 16 : 0;
+            cp_async16_ca_zfill(sel_slots + sl * kSelSlotBytes + cp_sr * 32 + cp_su * 16,
+                                sel_src + idx * 8, bytes);
+        }
+    };
+    auto load_x = [&](int idx, int st) {
+        const uint32_t base = smem0 + st * kStageBytes;
+        const size_t off = size_t(idx) * kXR;
+        cp_async16_cg_zfill(base + x0_dst, x0_src + off, (cp_x_r0 >= 0) ? 16 : 0);
+        if (active_pairs > 32) {
+            cp_async16_cg_zfill(base + x0_dst + 32 * kXR, x1_src + off, (cp_x_r1 >= 0) ? 16 : 0);
+        }
+        if ((idx & 1) == 0 && tid < active_pairs) {
+            const int sc_slot = (idx >> 1) & 1;
+            xs_slots[sc_slot * kTileT + tid] =
+                (my_row >= 0) ? Xs_rm[size_t(my_row) * blocks_k + (idx >> 1)] : 0.0f;
+        }
+    };
+
+    // Preload W0 + Sel0 before `pdl_wait()` while `h256_quant_b256f_rm` finishes writing `X_i8`.
+    load_w(0, 0);
+    cp_async_commit();
+
+    siphon_dsl::pdl_wait();
+    siphon_dsl::pdl_trigger();
+
+    load_x(0, 0);
+    cp_async_commit();
+
+    int32_t iacc[8][4];
+    float facc[8][4];
+    const int a_row = col0 + (lane & 15);
+    const int b_pair = (lane & 7) + ((lane >> 4) << 3);
+    const int b_u_half = (lane >> 3) & 1;
+    const bool r0_ok = (n0 + local_n + g) < inter;
+    const bool r1_ok = (n0 + local_n + g + 8) < inter;
+
+    auto run_loop = [&](auto frag_tag) {
+        constexpr int kF = decltype(frag_tag)::value;
+        for (int blk = 0; blk < blocks_k; ++blk) {
+            const int sl = (blk >> 1) & 1;
+            const uint8_t* const sel_slot = sel_slots + sl * kSelSlotBytes;
+            const int sel_sub0 = (blk & 1) * 2;
+            {
+                const int idx = blk * 2;
+                cp_async_wait<0>();
+                __syncthreads();
+                hint4xl_compute_k128_stage<kF, true>(
+                    smem0, sel_slot, smem_lut, col0, g, a_row, b_pair, b_u_half, lane, sel_sub0,
+                    iacc, [&]() {
+                        load_w(idx + 1, 1);
+                        load_x(idx + 1, 1);
+                        cp_async_commit();
+                    });
+            }
+            {
+                const int idx = blk * 2 + 1;
+                cp_async_wait<0>();
+                __syncthreads();
+                const float ws0_pf = r0_ok ? __ldg(ws0_ptr + blk) : 0.0f;
+                const float ws1_pf = r1_ok ? __ldg(ws0_ptr + ws_stride8 + blk) : 0.0f;
+                hint4xl_compute_k128_stage<kF, false>(
+                    smem0 + kStageBytes, sel_slot, smem_lut, col0, g, a_row, b_pair, b_u_half, lane,
+                    sel_sub0 + 1, iacc, [&]() {
+                        if (blk + 1 < blocks_k) {
+                            load_w(idx + 1, 0);
+                            load_x(idx + 1, 0);
+                        }
+                        cp_async_commit();
+                    });
+                const float* const xs_cur = xs_slots + (blk & 1) * kTileT;
+#pragma unroll
+                for (int j = 0; j < kF; ++j) {
+                    const int lp0 = j * 8 + 2 * t;
+                    const float2 xs01 = *reinterpret_cast<const float2*>(xs_cur + lp0);
+                    if (blk == 0) {
+                        facc[j][0] = float(iacc[j][0]) * (ws0_pf * xs01.x);
+                        facc[j][1] = float(iacc[j][1]) * (ws0_pf * xs01.y);
+                        facc[j][2] = float(iacc[j][2]) * (ws1_pf * xs01.x);
+                        facc[j][3] = float(iacc[j][3]) * (ws1_pf * xs01.y);
+                    } else {
+                        facc[j][0] = __fmaf_rn(float(iacc[j][0]), ws0_pf * xs01.x, facc[j][0]);
+                        facc[j][1] = __fmaf_rn(float(iacc[j][1]), ws0_pf * xs01.y, facc[j][1]);
+                        facc[j][2] = __fmaf_rn(float(iacc[j][2]), ws1_pf * xs01.x, facc[j][2]);
+                        facc[j][3] = __fmaf_rn(float(iacc[j][3]), ws1_pf * xs01.y, facc[j][3]);
+                    }
+                }
+            }
+        }
+    };
+
+    if (disp_frags == 2) {
+        run_loop(Hint4IntTag<2>{});
+    } else if (disp_frags == 4) {
+        run_loop(Hint4IntTag<4>{});
+    } else if (disp_frags == 6) {
+        run_loop(Hint4IntTag<6>{});
+    } else {
+        run_loop(Hint4IntTag<8>{});
+    }
+
+    // XOR-swizzled SwiGLU epilogue in SMEM buf 0 (16,384 B == kStageBytes); buf 0 is already idle
+    // because the final stage executed from buf 1 -> zero trailing barrier required!
+    __nv_bfloat16* const st_gate = reinterpret_cast<__nv_bfloat16*>(smem);
+    __nv_bfloat16* const st_up = st_gate + kTileT * kHalfN;
+    __nv_bfloat16* const my_st = is_up ? st_up : st_gate;
+    const int lr0 = local_n + g;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        if (j < fragments) {
+            const int lp0 = j * 8 + 2 * t;
+            const int lp1 = lp0 + 1;
+            const int c0_0 = lr0 ^ ((lp0 & 7) << 3);
+            const int c1_0 = (lr0 + 8) ^ ((lp0 & 7) << 3);
+            const int c0_1 = lr0 ^ ((lp1 & 7) << 3);
+            const int c1_1 = (lr0 + 8) ^ ((lp1 & 7) << 3);
+            my_st[lp0 * kHalfN + c0_0] = __float2bfloat16_rn(facc[j][0]);
+            my_st[lp1 * kHalfN + c0_1] = __float2bfloat16_rn(facc[j][1]);
+            my_st[lp0 * kHalfN + c1_0] = __float2bfloat16_rn(facc[j][2]);
+            my_st[lp1 * kHalfN + c1_1] = __float2bfloat16_rn(facc[j][3]);
+        }
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int idx = p * 256 + tid;
+        const int lp = idx >> 3;
+        const int blk8 = idx & 7;
+        const int lc = blk8 << 3;
+        if (lp < count && n0 + lc < inter) {
+            const int pid = smem_pair[lp];
+            if (pid >= 0) {
+                const int sc = (blk8 ^ (lp & 7)) << 3;
+                const uint4 gv = *reinterpret_cast<const uint4*>(st_gate + lp * kHalfN + sc);
+                const uint4 uv = *reinterpret_cast<const uint4*>(st_up + lp * kHalfN + sc);
+                const __nv_bfloat162* const gp = reinterpret_cast<const __nv_bfloat162*>(&gv);
+                const __nv_bfloat162* const up = reinterpret_cast<const __nv_bfloat162*>(&uv);
+                __nv_bfloat162 ov[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float g0 = __bfloat162float(gp[i].x);
+                    const float g1 = __bfloat162float(gp[i].y);
+                    const float u0 = __bfloat162float(up[i].x);
+                    const float u1 = __bfloat162float(up[i].y);
+                    ov[i] = __floats2bfloat162_rn((g0 / (1.0f + expf(-g0))) * u0,
+                                                  (g1 / (1.0f + expf(-g1))) * u1);
+                }
+                *reinterpret_cast<uint4*>(Mid + size_t(pid) * inter + n0 + lc) =
+                    *reinterpret_cast<const uint4*>(ov);
+            }
+        }
+    }
+}
+
+__device__ void hint4xl_moe_down_grouped_k128_impl(
+    const int8_t* Mid_i8,                 // [pairs, K]
+    const float* Mid_s_rm,                // [pairs, K/256] row-major
+    const uint8_t* __restrict__ W_dn,     // [E, H, K/2] paired layout
+    const uint8_t* __restrict__ Sel_dn,   // [E, H, K/16]
+    const float* __restrict__ Sc_dn,      // [E, H, K/256] row-major
+    __nv_bfloat16* DownPair,              // [pairs, H]
+    const int32_t* perm,                  // [pairs]
+    const int32_t* tiles,                 // [max_tiles * 4]
+    const int32_t* group_counts,
+    int H, int K) {
+    const int tile_idx = blockIdx.y;
+    const int tile_count = group_counts[0];
+    if (tile_idx >= tile_count) {
+        siphon_dsl::pdl_wait();
+        siphon_dsl::pdl_trigger();
+        return;
+    }
+    const int e = tiles[tile_idx * 4 + 0];
+    const int start = tiles[tile_idx * 4 + 1];
+    const int count = tiles[tile_idx * 4 + 2];
+
+    constexpr int kTileN = 128;
+    constexpr int kTileT = 64;
+    constexpr int kStages = 2;
+    constexpr int kWR = 64;
+    constexpr int kXR = 128;
+    constexpr int kStageW = kTileN * kWR;
+    constexpr int kStageX = kTileT * kXR;
+    constexpr int kStageBytes = kStageW + kStageX;  // 16,384 B
+    constexpr int kSelSlotBytes = kTileN * 32;      // 4,096 B (100% of K=512 selectors in 1 slot!)
+
+    const int n0 = blockIdx.x * kTileN;
+    if (n0 >= H || count <= 0) {
+        siphon_dsl::pdl_wait();
+        siphon_dsl::pdl_trigger();
+        return;
+    }
+
+    // Total SMEM: 32,768 + 8,192 + 4,096 + 256 + 512 = 45,824 B (2 CTAs/SM on 100 KiB SMEM).
+    extern __shared__ __align__(16) uint4 smem_u4[];
+    uint8_t* const smem = reinterpret_cast<uint8_t*>(smem_u4);
+    const uint32_t smem0 = smem_addr(smem);
+    uint8_t* const sel_slots = smem + kStages * kStageBytes;
+    uint4* const smem_lut = reinterpret_cast<uint4*>(sel_slots + 2 * kSelSlotBytes);
+    int32_t* const smem_pair = reinterpret_cast<int32_t*>(smem_lut + 256);
+    float* const xs_slots = reinterpret_cast<float*>(smem_pair + kTileT);
+
+    const int tid = threadIdx.x;
+    smem_lut[tid] = reinterpret_cast<const uint4*>(kHint4LutG16M8)[tid];
+    const int my_pid = (tid < count) ? perm[start + tid] : -1;
+    if (tid < kTileT) smem_pair[tid] = my_pid;
+    __syncthreads();
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int col0 = warp * 16;
+
+    const int blocks_k = K >> 8;
+    const size_t k_half = size_t(K >> 1);
+    const size_t k_sel = size_t(K >> 4);
+    const uint8_t* const W_e = W_dn + size_t(e) * size_t(H) * k_half;
+    const uint8_t* const Wsel_e = Sel_dn + size_t(e) * size_t(H) * k_sel;
+    const float* ws0_ptr = Sc_dn + (size_t(e) * H + n0 + col0 + g) * blocks_k;
+    const size_t ws_stride8 = size_t(8) * blocks_k;
+
+    auto woff = [](int r, int u) { return r * kWR + ((u ^ ((r >> 1) & 3)) << 4); };
+    auto xoff = [](int p, int u) { return kStageW + p * kXR + ((u ^ (p & 7)) << 4); };
+
+    const int cp_wr0 = tid >> 2;
+    const int cp_wu = tid & 3;
+    const bool cp_w_ok0 = (n0 + cp_wr0) < H;
+    const bool cp_w_ok1 = (n0 + 64 + cp_wr0) < H;
+    const uint8_t* const w0_src = W_e + size_t(cp_w_ok0 ? (n0 + cp_wr0) : 0) * k_half + cp_wu * 16;
+    const uint8_t* const w1_src = W_e + size_t(cp_w_ok1 ? (n0 + 64 + cp_wr0) : 0) * k_half + cp_wu * 16;
+    const uint32_t w0_dst = woff(cp_wr0, cp_wu);
+
+    const int cp_sr = tid >> 1;
+    const int cp_su = tid & 1;
+    const bool cp_sel_ok = (n0 + cp_sr) < H;
+    const uint8_t* const sel_src = Wsel_e + size_t(cp_sel_ok ? (n0 + cp_sr) : 0) * k_sel + cp_su * 16;
+
+    const int fragments = (count + 7) >> 3;
+    const int disp_frags = (fragments <= 2) ? 2 : ((fragments <= 4) ? 4 : ((fragments <= 6) ? 6 : 8));
+    const int active_pairs = disp_frags * 8;
+
+    const int cp_xr0 = tid >> 3;
+    const int cp_xu = tid & 7;
+    const int cp_x_p0 = smem_pair[cp_xr0];
+    const int cp_x_p1 = smem_pair[32 + cp_xr0];
+    const int8_t* const x0_src = Mid_i8 + size_t(cp_x_p0 >= 0 ? cp_x_p0 : 0) * K + cp_xu * 16;
+    const int8_t* const x1_src = Mid_i8 + size_t(cp_x_p1 >= 0 ? cp_x_p1 : 0) * K + cp_xu * 16;
+    const uint32_t x0_dst = xoff(cp_xr0, cp_xu);
+
+    auto load_w = [&](int idx, int st) {
+        const uint32_t base = smem0 + st * kStageBytes;
+        const size_t off = size_t(idx) * kWR;
+        cp_async16_cg_zfill(base + w0_dst, w0_src + off, cp_w_ok0 ? 16 : 0);
+        cp_async16_cg_zfill(base + w0_dst + 64 * kWR, w1_src + off, cp_w_ok1 ? 16 : 0);
+        if ((idx & 3) == 0) {
+            const int sl = (idx >> 2) & 1;
+            const int bytes = (cp_sel_ok && ((idx * 8 + cp_su * 16) < int(k_sel))) ? 16 : 0;
+            cp_async16_ca_zfill(sel_slots + sl * kSelSlotBytes + cp_sr * 32 + cp_su * 16,
+                                sel_src + idx * 8, bytes);
+        }
+    };
+    auto load_x = [&](int idx, int st) {
+        const uint32_t base = smem0 + st * kStageBytes;
+        const size_t off = size_t(idx) * kXR;
+        cp_async16_cg_zfill(base + x0_dst, x0_src + off, (cp_x_p0 >= 0) ? 16 : 0);
+        if (active_pairs > 32) {
+            cp_async16_cg_zfill(base + x0_dst + 32 * kXR, x1_src + off, (cp_x_p1 >= 0) ? 16 : 0);
+        }
+        if ((idx & 1) == 0 && tid < active_pairs) {
+            const int sc_slot = (idx >> 1) & 1;
+            xs_slots[sc_slot * kTileT + tid] =
+                (my_pid >= 0) ? Mid_s_rm[size_t(my_pid) * blocks_k + (idx >> 1)] : 0.0f;
+        }
+    };
+
+    // Preload W0 + Sel0 (+ W1 on sm_120a PDL) before `pdl_wait()`!
+    load_w(0, 0);
+#if !SIPHON_SM89
+    load_w(1, 1);
+#endif
+    cp_async_commit();
+
+    siphon_dsl::pdl_wait();
+    siphon_dsl::pdl_trigger();
+
+    load_x(0, 0);
+    cp_async_commit();
+
+    int32_t iacc[8][4];
+    float facc[8][4];
+    const int a_row = col0 + (lane & 15);
+    const int b_pair = (lane & 7) + ((lane >> 4) << 3);
+    const int b_u_half = (lane >> 3) & 1;
+    const bool r0_ok = (n0 + col0 + g) < H;
+    const bool r1_ok = (n0 + col0 + g + 8) < H;
+
+    auto run_loop = [&](auto frag_tag) {
+        constexpr int kF = decltype(frag_tag)::value;
+        for (int blk = 0; blk < blocks_k; ++blk) {
+            const int sl = (blk >> 1) & 1;
+            const uint8_t* const sel_slot = sel_slots + sl * kSelSlotBytes;
+            const int sel_sub0 = (blk & 1) * 2;
+            {
+                const int idx = blk * 2;
+                cp_async_wait<0>();
+                __syncthreads();
+                hint4xl_compute_k128_stage<kF, true>(
+                    smem0, sel_slot, smem_lut, col0, g, a_row, b_pair, b_u_half, lane, sel_sub0,
+                    iacc, [&]() {
+#if !SIPHON_SM89
+                        if (blk > 0) load_w(idx + 1, 1);
+#else
+                        load_w(idx + 1, 1);
+#endif
+                        load_x(idx + 1, 1);
+                        cp_async_commit();
+                    });
+            }
+            {
+                const int idx = blk * 2 + 1;
+                cp_async_wait<0>();
+                __syncthreads();
+                const float ws0_pf = r0_ok ? __ldg(ws0_ptr + blk) : 0.0f;
+                const float ws1_pf = r1_ok ? __ldg(ws0_ptr + ws_stride8 + blk) : 0.0f;
+                hint4xl_compute_k128_stage<kF, false>(
+                    smem0 + kStageBytes, sel_slot, smem_lut, col0, g, a_row, b_pair, b_u_half, lane,
+                    sel_sub0 + 1, iacc, [&]() {
+                        if (blk + 1 < blocks_k) {
+                            load_w(idx + 1, 0);
+                            load_x(idx + 1, 0);
+                        }
+                        cp_async_commit();
+                    });
+                const float* const xs_cur = xs_slots + (blk & 1) * kTileT;
+#pragma unroll
+                for (int j = 0; j < kF; ++j) {
+                    const int lp0 = j * 8 + 2 * t;
+                    const float2 xs01 = *reinterpret_cast<const float2*>(xs_cur + lp0);
+                    if (blk == 0) {
+                        facc[j][0] = float(iacc[j][0]) * (ws0_pf * xs01.x);
+                        facc[j][1] = float(iacc[j][1]) * (ws0_pf * xs01.y);
+                        facc[j][2] = float(iacc[j][2]) * (ws1_pf * xs01.x);
+                        facc[j][3] = float(iacc[j][3]) * (ws1_pf * xs01.y);
+                    } else {
+                        facc[j][0] = __fmaf_rn(float(iacc[j][0]), ws0_pf * xs01.x, facc[j][0]);
+                        facc[j][1] = __fmaf_rn(float(iacc[j][1]), ws0_pf * xs01.y, facc[j][1]);
+                        facc[j][2] = __fmaf_rn(float(iacc[j][2]), ws1_pf * xs01.x, facc[j][2]);
+                        facc[j][3] = __fmaf_rn(float(iacc[j][3]), ws1_pf * xs01.y, facc[j][3]);
+                    }
+                }
+            }
+        }
+    };
+
+    if (disp_frags == 2) {
+        run_loop(Hint4IntTag<2>{});
+    } else if (disp_frags == 4) {
+        run_loop(Hint4IntTag<4>{});
+    } else if (disp_frags == 6) {
+        run_loop(Hint4IntTag<6>{});
+    } else {
+        run_loop(Hint4IntTag<8>{});
+    }
+
+    // Coalesced STG.128 epilogue via XOR-swizzled SMEM buf 0 (16,384 B == kStageBytes); buf 0 is
+    // already idle after final stage in buf 1 -> zero trailing barrier and full 128 B line writes!
+    __nv_bfloat16* const st_out = reinterpret_cast<__nv_bfloat16*>(smem);
+    const int lr0 = col0 + g;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        if (j < fragments) {
+            const int lp0 = j * 8 + 2 * t;
+            const int lp1 = lp0 + 1;
+            const int c0_0 = lr0 ^ ((lp0 & 7) << 3);
+            const int c1_0 = (lr0 + 8) ^ ((lp0 & 7) << 3);
+            const int c0_1 = lr0 ^ ((lp1 & 7) << 3);
+            const int c1_1 = (lr0 + 8) ^ ((lp1 & 7) << 3);
+            st_out[lp0 * kTileN + c0_0] = __float2bfloat16_rn(facc[j][0]);
+            st_out[lp1 * kTileN + c0_1] = __float2bfloat16_rn(facc[j][1]);
+            st_out[lp0 * kTileN + c1_0] = __float2bfloat16_rn(facc[j][2]);
+            st_out[lp1 * kTileN + c1_1] = __float2bfloat16_rn(facc[j][3]);
+        }
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const int idx = p * 256 + tid;
+        const int lp = idx >> 4;
+        const int blk8 = idx & 15;
+        const int lc = blk8 << 3;
+        if (lp < count && n0 + lc < H) {
+            const int pid = smem_pair[lp];
+            if (pid >= 0) {
+                const int sc = (blk8 ^ (lp & 7)) << 3;
+                *reinterpret_cast<uint4*>(DownPair + size_t(pid) * H + n0 + lc) =
+                    *reinterpret_cast<const uint4*>(st_out + lp * kTileN + sc);
+            }
         }
     }
 }

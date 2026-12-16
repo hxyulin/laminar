@@ -10816,7 +10816,9 @@ fn emit_custom_cuda(
         params.join(",\n    ")
     );
 
-    let has_manual_pdl_wait = body_code.contains("pdl_wait");
+    let hint4_manual_pdl = body_code.contains("siphon_hint4::") && sched.pdl.wait_after_preload;
+    let has_manual_pdl_wait =
+        body_code.contains("pdl_wait") || helper_code.contains("pdl_wait") || hint4_manual_pdl;
     let has_pdl_active_param = custom.scalar_params.iter().any(|(_, n)| n == "pdl_active");
     if effective_pdl && !has_manual_pdl_wait {
         if has_pdl_active_param {
@@ -10863,7 +10865,9 @@ fn emit_custom_cuda(
         let _ = writeln!(out, "{body_code}");
     }
 
-    let has_manual_pdl_trigger = body_code.contains("pdl_trigger");
+    let has_manual_pdl_trigger = body_code.contains("pdl_trigger")
+        || helper_code.contains("pdl_trigger")
+        || hint4_manual_pdl;
     if effective_pdl && !has_manual_pdl_trigger && !matches!(sched.pdl.trigger, PdlTrigger::None) {
         if has_pdl_active_param {
             let _ = writeln!(out, "    if (pdl_active) {{ siphon_dsl::pdl_trigger(); }}");

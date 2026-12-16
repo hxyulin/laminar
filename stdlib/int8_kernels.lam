@@ -871,6 +871,7 @@ static inline float laminar_cpu_hint4xl_row_dot(
 
 #[doc("Generic cross-platform HINT4XL (L4G16M8-H256-B256F) B=1 MoE gate+up+SwiGLU decode kernel for ANY K multiple of 256, ANY inter, and ANY top_k: retains zero-overhead K=2048 pipelined fast path (885 GB/s / 92.7% empirical GDDR6X ceiling on RTX 4090) and lowers cleanly to CUDA sm_80+, Metal, Vulkan/RDNA, and CPU.")]
 #[op_doc("Generic HINT4XL B=1 MoE fused-H256 + 256-row LUT + hardware __dp4a gate+up+SwiGLU decode (any K%256==0, any inter, any top_k).")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
 #[occupancy(min_blocks = 2, max_spills = 0, max_smem = 6208)]
 kernel stdlib_hint4xl_gate_up_dp4a(
     act x_bf16: bf16,
@@ -900,7 +901,7 @@ kernel stdlib_hint4xl_gate_up_dp4a(
         mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = true) {
         helper r#"__device__ __constant__ uint8_t kLaminarH256SignMask[512] = {
     0x8b, 0xb8, 0x23, 0x02, 0x3d, 0xd6, 0x45, 0xb3, 0xe7, 0xa6, 0x4b, 0x71, 0x2f, 0xc2, 0xd4, 0x58,
     0x16, 0xdb, 0x96, 0x94, 0xe4, 0x43, 0xeb, 0xe8, 0xba, 0x91, 0xdc, 0x6e, 0x67, 0xd7, 0xb4, 0x68,
@@ -1009,7 +1010,11 @@ __device__ __forceinline__ void laminar_decode_lut16_8w(
     out0 = laminar_decode_lut16_4w(w, m0, row0);
     out1 = laminar_decode_lut16_4w(w >> 16, m1, row1);
 }"#;
-        body r#"    if (K <= 0 || (K & 255) != 0) return;
+        body r#"    if (K <= 0 || (K & 255) != 0) {
+        siphon_dsl::pdl_wait();
+        siphon_dsl::pdl_trigger();
+        return;
+    }
     constexpr int kWarpsPerCta = 8;
     constexpr int kRowsPerWarp = 2;
     constexpr int kLutRows = 256;
@@ -1026,12 +1031,25 @@ __device__ __forceinline__ void laminar_decode_lut16_8w(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int slot = static_cast<int>(blockIdx.y);
-    const int e = topk_ids[slot];
     const size_t expert_rows = size_t(2) * static_cast<size_t>(inter);
     const int blk0 = lane >> 3;
     const int chunk = lane & 7;
     const uint64_t policy = siphon_dsl::evict_first_policy();
     const int row0 = (static_cast<int>(blockIdx.x) * kWarpsPerCta + warp) * kRowsPerWarp;
+
+    // Preload read-only 4 KiB LUT into SMEM BEFORE pdl_wait() while moe_router finishes.
+    const uint4* const src_lut = reinterpret_cast<const uint4*>(lut_table);
+    uint4 lv = {0, 0, 0, 0};
+    if (tid < kLutRows) {
+        lv = src_lut[tid];
+        lut_smem[tid] = lv;
+    }
+#if !SIPHON_SM89
+    asm volatile("" : : "r"(lv.x));
+#endif
+    siphon_dsl::pdl_wait();
+
+    const int e = topk_ids[slot];
 
     if (K == 2048) {
         constexpr int kSelRow = 128;
@@ -1104,9 +1122,10 @@ __device__ __forceinline__ void laminar_decode_lut16_8w(
             if (lane == 0) xs_smem[warp] = sc;
         }
 
-        const uint4* const src_lut = reinterpret_cast<const uint4*>(lut_table);
-        if (tid < kLutRows) lut_smem[tid] = src_lut[tid];
         __syncthreads();
+        // Trigger dependent down_combine after H256 FWHT + row-0 issue so all 256 gate_up CTAs
+        // are resident without SM-slot starvation while still hiding down_combine's weight preload.
+        siphon_dsl::pdl_trigger();
 
         auto eval_half = [&](uint4 w16, uint32_t s0, uint32_t s1, int k_off, float sc) -> float {
             const uint4 r0 = lut_smem[s0];
@@ -1194,9 +1213,8 @@ __device__ __forceinline__ void laminar_decode_lut16_8w(
         *reinterpret_cast<uint2*>(x_smem + k_base) = pk;
         if (lane == 0) xs_smem[blk] = sc;
     }
-    const uint4* const src_lut = reinterpret_cast<const uint4*>(lut_table);
-    if (tid < kLutRows) lut_smem[tid] = src_lut[tid];
     __syncthreads();
+    siphon_dsl::pdl_trigger();
 
     const size_t w_row_bytes = static_cast<size_t>(K >> 1);
     const size_t sel_row_bytes = static_cast<size_t>(K >> 4);
@@ -1505,6 +1523,7 @@ static inline float laminar_gu_cpu_row_dot(
 
 #[doc("Generic cross-platform HINT4XL (L4G16M8-H256-B256F) B=1 MoE down-projection + top-K weighted combine kernel for ANY K multiple of 256, ANY hidden h, and ANY top_k: retains zero-overhead K=512,top_k<=8 4x+4x double-buffered MLP fast path (722 GB/s / 6.72 us on RTX 4090) and lowers cleanly to CUDA sm_80+, Metal, Vulkan/RDNA, and CPU.")]
 #[op_doc("Generic HINT4XL B=1 MoE fused-H256 + hardware __dp4a down+combine (any K%256==0, any h, any top_k).")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
 #[occupancy(min_blocks = 2, max_spills = 0, max_smem = 8256)]
 kernel stdlib_hint4xl_down_combine_dp4a(
     act mid_bf16: bf16,
@@ -1538,7 +1557,7 @@ kernel stdlib_hint4xl_down_combine_dp4a(
         mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = true) {
         helper r#"__device__ __constant__ uint8_t kLaminarDnH256SignMask[512] = {
     0x8b, 0xb8, 0x23, 0x02, 0x3d, 0xd6, 0x45, 0xb3, 0xe7, 0xa6, 0x4b, 0x71, 0x2f, 0xc2, 0xd4, 0x58,
     0x16, 0xdb, 0x96, 0x94, 0xe4, 0x43, 0xeb, 0xe8, 0xba, 0x91, 0xdc, 0x6e, 0x67, 0xd7, 0xb4, 0x68,
@@ -1646,7 +1665,11 @@ __device__ __forceinline__ void laminar_dn_decode_lut16_8w(
     out0 = (hi0 & m0) | (lo0 & ~m0);
     out1 = (hi1 & m1) | (lo1 & ~m1);
 }"#;
-        body r#"    if (top_k <= 0 || K <= 0 || (K & 255) != 0) return;
+        body r#"    if (top_k <= 0 || K <= 0 || (K & 255) != 0) {
+        siphon_dsl::pdl_wait();
+        siphon_dsl::pdl_trigger();
+        return;
+    }
     constexpr int kRowsPerCta = 16;
     constexpr int kWarps = 8;
     constexpr int kLutRows = 256;
@@ -1670,7 +1693,12 @@ __device__ __forceinline__ void laminar_dn_decode_lut16_8w(
         const int chunk = lane16 & 7;
         const bool row_ok = (row < h);
 
-        // 4x+4x double-buffered MLP: issue slots 0..3 BEFORE H256 prologue!
+        // Preload read-only LUT + expert weights/selectors/scales BEFORE pdl_wait()!
+        // `topk_ids`/`topk_weights` are written by `moe_router`, which completes strictly before
+        // `stdlib_hint4xl_gate_up_dp4a`'s `pdl_wait() -> pdl_trigger()` launches this kernel.
+        const uint4* const src_lut = reinterpret_cast<const uint4*>(lut_table);
+        if (tid < kLutRows) lut_smem[tid] = src_lut[tid];
+
         uint4 dw0[4] = {};
         uint16_t ds0[4] = {};
         float ws0[4] = {};
@@ -1688,6 +1716,13 @@ __device__ __forceinline__ void laminar_dn_decode_lut16_8w(
                 }
             }
         }
+#if !SIPHON_SM89
+        asm volatile(""
+                     :
+                     : "r"(dw0[0].x), "r"(dw0[3].x), "r"(static_cast<uint32_t>(ds0[0])), "f"(ws0[0]));
+#endif
+        siphon_dsl::pdl_wait();
+        siphon_dsl::pdl_trigger();
 
         // Fused H256 FWHT + dynamic int8 quantization on mid_bf16[top_k, 512].
         const int total_blks = top_k * 2;
@@ -1722,8 +1757,6 @@ __device__ __forceinline__ void laminar_dn_decode_lut16_8w(
             if (lane == 0) ms_smem[wb] = sc;
         }
 
-        const uint4* const src_lut = reinterpret_cast<const uint4*>(lut_table);
-        if (tid < kLutRows) lut_smem[tid] = src_lut[tid];
         __syncthreads();
         if (!row_ok) return;
 
@@ -1815,7 +1848,16 @@ __device__ __forceinline__ void laminar_dn_decode_lut16_8w(
     uint4* const lut_smem = reinterpret_cast<uint4*>(m_smem + x_pad + xs_pad);
 
     const uint4* const src_lut = reinterpret_cast<const uint4*>(lut_table);
-    if (tid < kLutRows) lut_smem[tid] = src_lut[tid];
+    uint4 lv = {0, 0, 0, 0};
+    if (tid < kLutRows) {
+        lv = src_lut[tid];
+        lut_smem[tid] = lv;
+    }
+#if !SIPHON_SM89
+    asm volatile("" : : "r"(lv.x));
+#endif
+    siphon_dsl::pdl_wait();
+    siphon_dsl::pdl_trigger();
 
     const int row0 = (static_cast<int>(blockIdx.x) * kWarps + warp) * 2;
     const int blk_in_warp = lane >> 3;
