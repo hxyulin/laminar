@@ -1150,7 +1150,7 @@ kernel swiglu_sm89_check {
     fn int8_tc_dp4a_and_hint4xl_kernels_emit_across_backends() {
         let src = include_str!("../../../../stdlib/int8_kernels.lam");
         let programs = crate::lang::parse_lam(src).expect("parse stdlib/int8_kernels.lam");
-        assert_eq!(programs.len(), 7);
+        assert_eq!(programs.len(), 12);
 
         for prog in &programs {
             // Every kernel must emit cleanly on both Ada sm_89 and Blackwell sm_120a.
@@ -1174,6 +1174,26 @@ kernel swiglu_sm89_check {
                     );
                     assert!(cu_sm89.source.contains("siphon_dsl::mma_int8_m16n8k32"));
                     assert!(cu_sm89.source.contains("int32_t acc[kSubM][kSubN][4]"));
+                    assert!(cu_sm89.source.contains("cp_async16_cg_smem"));
+                }
+                "int8_gemm_scaled_tc_128x128" | "int8_gemm_scaled_tc_64x128" => {
+                    assert!(cu_sm89.source.contains("siphon_dsl::mma_int8_m16n8k32"));
+                    assert!(cu_sm89.source.contains("scale_a"));
+                    assert!(cu_sm89.source.contains("scale_b"));
+                    assert!(cu_sm89.source.contains("cp_async16_cg_smem"));
+                }
+                "rmsnorm_res_quant_int8_k4096" => {
+                    assert!(cu_sm89.source.contains("pack_i8x4_f32"));
+                    assert!(cu_sm89.source.contains("out_scales[row] = row_scale"));
+                    assert!(cu_sm120.source.contains("pdl_wait()"));
+                }
+                "rope_qknorm_kv_write_int8_d128" => {
+                    assert!(cu_sm89.source.contains("amax / 127.0f"));
+                    assert!(cu_sm89.source.contains("int8_t* k_cache"));
+                }
+                "attention_decode_int8_kv_d128" => {
+                    assert!(cu_sm89.source.contains("siphon_dsl::decode_i8x4"));
+                    assert!(cu_sm89.source.contains("const int8_t* k_cache"));
                 }
                 "int8_gemv_dp4a_k4096" | "int8_swiglu_dp4a_k2048" => {
                     assert!(cu_sm89.source.contains("siphon_dsl::dot16_i8_dp4a"));
@@ -1196,7 +1216,7 @@ kernel swiglu_sm89_check {
                 other => panic!("unexpected kernel {other}"),
             }
 
-            // All 5 declarative INT8 kernels must also lower cleanly to Metal, Vulkan, and CPU SIMD.
+            // All 10 declarative INT8 kernels must also lower cleanly to Metal, Vulkan, and CPU SIMD.
             if !matches!(prog.body, KernelBody::Custom(_)) {
                 for arch in [
                     TargetArch::Metal,

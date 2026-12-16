@@ -590,6 +590,11 @@ fn emit_header(out: &mut String, program: &KernelProgram) {
              return dot(xv, decode_i8x4_f4(w));\n\
          }}\n\
          \n\
+         static inline void decode_i8x4(uint w, thread float* dst) {{\n\
+             float4 v = decode_i8x4_f4(w);\n\
+             dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;\n\
+         }}\n\
+         \n\
          static inline void decode_e4m3x4(uint w, thread float* dst) {{\n\
              float4 v = decode_e4m3x4_f4(w);\n\
              dst[0] = v.x; dst[1] = v.y; dst[2] = v.z; dst[3] = v.w;\n\
@@ -2373,6 +2378,7 @@ fn msl_store_fn(enc: QuantEncoding) -> &'static str {
 fn msl_store_expr(enc: QuantEncoding, val: &str) -> String {
     match enc {
         QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => format!("f32_to_fp8_e4m3_bits({val})"),
+        QuantEncoding::Int8 => format!("char(clamp(rint({val}), -127.0f, 127.0f))"),
         QuantEncoding::Bf16 => format!("bfloat({val})"),
         QuantEncoding::F16 => format!("half({val})"),
         _ => val.to_owned(),
@@ -2381,7 +2387,7 @@ fn msl_store_expr(enc: QuantEncoding, val: &str) -> String {
 
 fn emit_msl_kv_vec_load(var: &str, ptr_expr: &str, kv_enc: QuantEncoding, elems: usize) -> String {
     let elem_bytes = match kv_enc {
-        QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => 1usize,
+        QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 | QuantEncoding::Int8 => 1usize,
         QuantEncoding::Bf16 | QuantEncoding::F16 => 2usize,
         QuantEncoding::F32 => 4usize,
         _ => 0usize,
@@ -2421,6 +2427,22 @@ fn emit_msl_kv_vec_decode(var: &str, dst: &str, kv_enc: QuantEncoding, elems: us
              decode_e4m3x4({var}.y, {dst} + 4);\n\
              decode_e4m3x4({var}.z, {dst} + 8);\n\
              decode_e4m3x4({var}.w, {dst} + 12);"
+        ),
+        (QuantEncoding::Int8, 2) => {
+            format!("{dst}[0] = float(char({var} & 0xffu)); {dst}[1] = float(char({var} >> 8));")
+        }
+        (QuantEncoding::Int8, 4) => {
+            format!("decode_i8x4({var}, {dst});")
+        }
+        (QuantEncoding::Int8, 8) => format!(
+            "decode_i8x4({var}.x, {dst});\n\
+             decode_i8x4({var}.y, {dst} + 4);"
+        ),
+        (QuantEncoding::Int8, 16) => format!(
+            "decode_i8x4({var}.x, {dst});\n\
+             decode_i8x4({var}.y, {dst} + 4);\n\
+             decode_i8x4({var}.z, {dst} + 8);\n\
+             decode_i8x4({var}.w, {dst} + 12);"
         ),
         (QuantEncoding::Bf16, 2) => {
             format!("{dst}[0] = bf16_lo({var}); {dst}[1] = bf16_hi({var});")
@@ -2510,6 +2532,7 @@ fn emit_attention_decode(
         kv_enc,
         QuantEncoding::Fp8E4m3
             | QuantEncoding::Mxfp8
+            | QuantEncoding::Int8
             | QuantEncoding::Bf16
             | QuantEncoding::F16
             | QuantEncoding::F32
@@ -4796,7 +4819,15 @@ fn emit_rope_qknorm_kv_write(
     _req: EpilogueRequirements,
 ) -> [u32; 3] {
     let kv_ty = kv_enc.metal_storage_type();
-    let is_fp8 = matches!(kv_enc, QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8);
+    let is_8bit_kv = matches!(
+        kv_enc,
+        QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 | QuantEncoding::Int8
+    );
+    let kv_quant_max = if kv_enc == QuantEncoding::Int8 {
+        "127.0f"
+    } else {
+        "448.0f"
+    };
     let threads = program.schedule.block_threads;
 
     let mut bufs = vec![
@@ -4908,7 +4939,7 @@ fn emit_rope_qknorm_kv_write(
              threadgroup_barrier(mem_flags::mem_threadgroup);"
     );
 
-    if is_fp8 {
+    if is_8bit_kv {
         let k_st = msl_store_expr(kv_enc, "vec_smem[d] * inv_sc");
         let v_st = msl_store_expr(kv_enc, "v_smem[d] * inv_sc");
         let _ = writeln!(
@@ -4918,7 +4949,7 @@ fn emit_rope_qknorm_kv_write(
                  local_max = max(local_max, max(abs(vec_smem[d]), abs(v_smem[d])));\n\
              }}\n\
              float amax = tg_reduce_max(local_max, tid, {threads}u, red_smem);\n\
-             float sc = max(amax / 448.0f, 1.0e-6f);\n\
+             float sc = max(amax / {kv_quant_max}, 1.0e-6f);\n\
              float inv_sc = 1.0f / sc;\n\
              if (tid == 0u) {{\n\
                  kv_scales[size_t(p.pos) * kNumKvHeads + size_t(local_h)] = sc;\n\

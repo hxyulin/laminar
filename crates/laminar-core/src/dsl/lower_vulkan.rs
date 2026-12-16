@@ -498,6 +498,10 @@ fn emit_quant_helpers(out: &mut String) {
              return dot(decode_i8x4(wd), xv);\n\
          }}\n\
          \n\
+         uint f32_to_i8_bits(float v) {{\n\
+             return uint(int(clamp(round(v), -127.0, 127.0)) & 0xff);\n\
+         }}\n\
+         \n\
          vec2 decode_bf16x2(uint w) {{\n\
              return vec2(uintBitsToFloat((w & 0xffffu) << 16u), uintBitsToFloat(w & 0xffff0000u));\n\
          }}\n"
@@ -1424,7 +1428,14 @@ fn emit_attention_decode(
 ) -> [u32; 3] {
     emit_common_preamble(out, program, &[]);
     let is_fp8 = matches!(kv_enc, QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8);
-    let kv_ty = if is_fp8 { "uint" } else { "float" };
+    let is_int8 = kv_enc == QuantEncoding::Int8;
+    let is_byte_kv = is_fp8 || is_int8;
+    let kv_decode_fn = if is_int8 {
+        "decode_i8x4"
+    } else {
+        "decode_e4m3x4"
+    };
+    let kv_ty = if is_byte_kv { "uint" } else { "float" };
     let threads = program.schedule.block_threads;
     let threads_usize = threads as usize;
     let max_warps = (threads_usize / 32).max(1);
@@ -1498,11 +1509,15 @@ fn emit_attention_decode(
 
     let k_read = if is_fp8 {
         "e4m3_to_f32((k_cache[(kv_base + d) >> 2u] >> (((kv_base + d) & 3u) * 8u)) & 255u)"
+    } else if is_int8 {
+        "float(bitfieldExtract(int(k_cache[(kv_base + d) >> 2u]), int(((kv_base + d) & 3u) * 8u), 8))"
     } else {
         "k_cache[kv_base + d]"
     };
     let v_read = if is_fp8 {
         "e4m3_to_f32((v_cache[(kv_base + d) >> 2u] >> (((kv_base + d) & 3u) * 8u)) & 255u)"
+    } else if is_int8 {
+        "float(bitfieldExtract(int(v_cache[(kv_base + d) >> 2u]), int(((kv_base + d) & 3u) * 8u), 8))"
     } else {
         "v_cache[kv_base + d]"
     };
@@ -1562,7 +1577,7 @@ fn emit_attention_decode(
     };
 
     if fast_vec && gqa_group_shared {
-        let kv_load_k = if is_fp8 {
+        let kv_load_k = if is_byte_kv {
             let mut s = String::new();
             let _ = writeln!(
                 s,
@@ -1571,7 +1586,7 @@ fn emit_attention_decode(
             for v in 0..vec4_per_lane {
                 let _ = writeln!(
                     s,
-                    "vec4 kv_v{v} = (lane < 32u) ? decode_e4m3x4(k_cache[k_word_base + {v}u]) : vec4(0.0);"
+                    "vec4 kv_v{v} = (lane < 32u) ? {kv_decode_fn}(k_cache[k_word_base + {v}u]) : vec4(0.0);"
                 );
             }
             s
@@ -1590,7 +1605,7 @@ fn emit_attention_decode(
             }
             s
         };
-        let kv_load_v = if is_fp8 {
+        let kv_load_v = if is_byte_kv {
             let mut s = String::new();
             let _ = writeln!(
                 s,
@@ -1599,7 +1614,7 @@ fn emit_attention_decode(
             for v in 0..vec4_per_lane {
                 let _ = writeln!(
                     s,
-                    "kv_v{v} = (lane < 32u) ? decode_e4m3x4(v_cache[v_word_base + {v}u]) : vec4(0.0);"
+                    "kv_v{v} = (lane < 32u) ? {kv_decode_fn}(v_cache[v_word_base + {v}u]) : vec4(0.0);"
                 );
             }
             s
@@ -1823,7 +1838,7 @@ fn emit_attention_decode(
                 o + 3
             );
         }
-        let kv_load_k = if is_fp8 {
+        let kv_load_k = if is_byte_kv {
             let mut s = String::new();
             let _ = writeln!(
                 s,
@@ -1832,7 +1847,7 @@ fn emit_attention_decode(
             for v in 0..vec4_per_lane {
                 let _ = writeln!(
                     s,
-                    "vec4 kv_v{v} = (lane < 32u) ? decode_e4m3x4(k_cache[k_word_base + {v}u]) : vec4(0.0);"
+                    "vec4 kv_v{v} = (lane < 32u) ? {kv_decode_fn}(k_cache[k_word_base + {v}u]) : vec4(0.0);"
                 );
             }
             s
@@ -1851,7 +1866,7 @@ fn emit_attention_decode(
             }
             s
         };
-        let kv_load_v = if is_fp8 {
+        let kv_load_v = if is_byte_kv {
             let mut s = String::new();
             let _ = writeln!(
                 s,
@@ -1860,7 +1875,7 @@ fn emit_attention_decode(
             for v in 0..vec4_per_lane {
                 let _ = writeln!(
                     s,
-                    "kv_v{v} = (lane < 32u) ? decode_e4m3x4(v_cache[v_word_base + {v}u]) : vec4(0.0);"
+                    "kv_v{v} = (lane < 32u) ? {kv_decode_fn}(v_cache[v_word_base + {v}u]) : vec4(0.0);"
                 );
             }
             s
@@ -3125,8 +3140,21 @@ fn emit_rope_qknorm_kv_write(
     _req: EpilogueRequirements,
 ) -> [u32; 3] {
     emit_common_preamble(out, program, &[]);
-    let is_fp8 = matches!(kv_enc, QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8);
-    let kv_ty = if is_fp8 { "uint" } else { "float" };
+    let is_8bit_kv = matches!(
+        kv_enc,
+        QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 | QuantEncoding::Int8
+    );
+    let kv_ty = if is_8bit_kv { "uint" } else { "float" };
+    let kv_quant_max = if kv_enc == QuantEncoding::Int8 {
+        "127.0"
+    } else {
+        "448.0"
+    };
+    let kv_quant_fn = if kv_enc == QuantEncoding::Int8 {
+        "f32_to_i8_bits"
+    } else {
+        "f32_to_fp8_e4m3_bits"
+    };
     let threads = program.schedule.block_threads;
 
     let _ = writeln!(
@@ -3275,7 +3303,7 @@ fn emit_rope_qknorm_kv_write(
              barrier();"
     );
 
-    if is_fp8 {
+    if is_8bit_kv {
         let _ = writeln!(
             out,
             "        float local_max = 0.0;\n\
@@ -3283,20 +3311,20 @@ fn emit_rope_qknorm_kv_write(
                  local_max = max(local_max, max(abs(vec_smem[d]), abs(v_smem[d])));\n\
              }}\n\
              float amax = wg_reduce_max(local_max);\n\
-             float sc = max(amax / 448.0, 1.0e-6);\n\
+             float sc = max(amax / {kv_quant_max}, 1.0e-6);\n\
              float inv_sc = 1.0 / sc;\n\
              if (tid == 0u) {{\n\
                  kv_scales[pc.pos * kNumKvHeads + local_h] = sc;\n\
              }}\n\
              for (uint d4 = tid * 4u; d4 + 3u < kHeadDim; d4 += {threads}u * 4u) {{\n\
-                 uint pk = f32_to_fp8_e4m3_bits(vec_smem[d4] * inv_sc)\n\
-                         | (f32_to_fp8_e4m3_bits(vec_smem[d4 + 1u] * inv_sc) << 8u)\n\
-                         | (f32_to_fp8_e4m3_bits(vec_smem[d4 + 2u] * inv_sc) << 16u)\n\
-                         | (f32_to_fp8_e4m3_bits(vec_smem[d4 + 3u] * inv_sc) << 24u);\n\
-                 uint pv = f32_to_fp8_e4m3_bits(v_smem[d4] * inv_sc)\n\
-                         | (f32_to_fp8_e4m3_bits(v_smem[d4 + 1u] * inv_sc) << 8u)\n\
-                         | (f32_to_fp8_e4m3_bits(v_smem[d4 + 2u] * inv_sc) << 16u)\n\
-                         | (f32_to_fp8_e4m3_bits(v_smem[d4 + 3u] * inv_sc) << 24u);\n\
+                 uint pk = {kv_quant_fn}(vec_smem[d4] * inv_sc)\n\
+                         | ({kv_quant_fn}(vec_smem[d4 + 1u] * inv_sc) << 8u)\n\
+                         | ({kv_quant_fn}(vec_smem[d4 + 2u] * inv_sc) << 16u)\n\
+                         | ({kv_quant_fn}(vec_smem[d4 + 3u] * inv_sc) << 24u);\n\
+                 uint pv = {kv_quant_fn}(v_smem[d4] * inv_sc)\n\
+                         | ({kv_quant_fn}(v_smem[d4 + 1u] * inv_sc) << 8u)\n\
+                         | ({kv_quant_fn}(v_smem[d4 + 2u] * inv_sc) << 16u)\n\
+                         | ({kv_quant_fn}(v_smem[d4 + 3u] * inv_sc) << 24u);\n\
                  k_cache[(kv_base + d4) >> 2u] = pk;\n\
                  v_cache[(kv_base + d4) >> 2u] = pv;\n\
              }}"

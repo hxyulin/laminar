@@ -1319,6 +1319,11 @@ fn cpp_load_fn(enc: QuantEncoding) -> &'static str {
 fn cpp_store_expr(enc: QuantEncoding, val: &str) -> String {
     match enc {
         QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => format!("f32_to_fp8_e4m3_bits({val})"),
+        QuantEncoding::Int8 => {
+            format!(
+                "static_cast<int8_t>(std::lrintf(std::fmin(std::fmax({val}, -127.0f), 127.0f)))"
+            )
+        }
         QuantEncoding::Bf16 => format!("f32_to_bf16_bits({val})"),
         QuantEncoding::F16 => format!("f32_to_f16_bits({val})"),
         _ => format!("static_cast<{}>({val})", enc.cpp_storage_type()),
@@ -2160,7 +2165,15 @@ fn emit_rope_qknorm_kv_write(
     _req: EpilogueRequirements,
 ) -> [u32; 3] {
     let kv_ty = kv_enc.cpp_storage_type();
-    let is_fp8 = matches!(kv_enc, QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8);
+    let is_8bit_kv = matches!(
+        kv_enc,
+        QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 | QuantEncoding::Int8
+    );
+    let kv_quant_max = if kv_enc == QuantEncoding::Int8 {
+        "127.0f"
+    } else {
+        "448.0f"
+    };
     let mut params = vec![
         "uint16_t* q".to_owned(),
         "const uint16_t* k".to_owned(),
@@ -2248,14 +2261,14 @@ fn emit_rope_qknorm_kv_write(
              const size_t kv_base = (static_cast<size_t>(pos) * kNumKvHeads + kvh) * kHeadDim;"
     );
 
-    if is_fp8 {
+    if is_8bit_kv {
         let k_st = cpp_store_expr(kv_enc, "buf[d] * inv_sc");
         let v_st = cpp_store_expr(kv_enc, "vbuf[d] * inv_sc");
         let _ = writeln!(
             out,
             "        float amax = 0.0f;\n\
              for (int d = 0; d < kHeadDim; ++d) amax = std::max(amax, std::max(std::fabs(buf[d]), std::fabs(vbuf[d])));\n\
-             const float sc = std::max(amax / 448.0f, 1.0e-6f);\n\
+             const float sc = std::max(amax / {kv_quant_max}, 1.0e-6f);\n\
              const float inv_sc = 1.0f / sc;\n\
              if (kv_scales) kv_scales[static_cast<size_t>(pos) * kNumKvHeads + kvh] = sc;\n\
              for (int d = 0; d < kHeadDim; ++d) {{\n\

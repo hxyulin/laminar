@@ -52,6 +52,156 @@ kernel int8_gemm_tc_128x128_i32 {
     }
 }
 
+#[doc("Scaled W8A8 SmoothQuant INT8 Tensor Core GEMM (128x128x64, 3-stage cp.async) with fused per-row scale_a[M] * per-channel scale_b[N] vectorized BF16 epilogue.")]
+#[occupancy(min_blocks = 1, max_spills = 0, max_smem = 49152)]
+kernel int8_gemm_scaled_tc_128x128 {
+    op tiled_gemm(
+        m = 4096,
+        n = 4096,
+        k = 4096,
+        weight = int8,
+        act = int8,
+        out = bf16,
+    );
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (128, 128, 64),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: cp_async,
+        stages: 3,
+        preload: 0,
+        reduce: warp,
+        mma: cuda_m16n8k32_int8,
+    }
+
+    epilogue {
+        scale_outer();
+    }
+}
+
+#[doc("Small-M / batched-verify scaled W8A8 INT8 Tensor Core GEMM (64x128x64, 128 threads, 2 CTAs/SM) with fused scale_a[M] * scale_b[N] BF16 epilogue.")]
+#[occupancy(min_blocks = 2, max_spills = 0, max_smem = 36864)]
+kernel int8_gemm_scaled_tc_64x128 {
+    op tiled_gemm(
+        m = 128,
+        n = 4096,
+        k = 4096,
+        weight = int8,
+        act = int8,
+        out = bf16,
+    );
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 1,
+        tile: (64, 128, 64),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: cp_async,
+        stages: 3,
+        preload: 0,
+        reduce: warp,
+        mma: cuda_m16n8k32_int8,
+    }
+
+    epilogue {
+        scale_outer();
+    }
+}
+
+#[doc("Single-pass fused Residual-Add + RMSNorm + Dynamic Per-Row INT8 Quantize (outputs packed int8 activations + per-row f32 scales with zero extra global read).")]
+#[pdl(wait_after_preload = false, trigger = after_store)]
+#[occupancy(min_blocks = 4, max_spills = 0)]
+kernel rmsnorm_res_quant_int8_k4096 {
+    op rms_norm(
+        hidden = 4096,
+        eps = 1e-6,
+        one_plus_weight = false,
+        residual_add = true,
+    );
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 4096),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: block,
+        mma: none,
+    }
+
+    epilogue {
+        quantize_out(int8);
+    }
+}
+
+#[doc("Fused QK-Norm + RoPE + Dynamic Per-Head INT8 KV Cache Write (amax/127.0f, 7-bit mantissa across Ampere/Ada/Blackwell/Metal/Vulkan/CPU).")]
+#[pdl(wait_after_preload = false, trigger = after_store)]
+#[occupancy(min_blocks = 4, max_spills = 0)]
+kernel rope_qknorm_kv_write_int8_d128 {
+    op rope_qknorm_kv_write(
+        head_dim = 128,
+        q_heads = 32,
+        kv_heads = 4,
+        rot_dim = 128,
+        rope_theta = 1000000.0,
+        one_plus_weight = false,
+        qk_norm = true,
+        kv = int8,
+    );
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 1,
+        tile: (1, 1, 128),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: block,
+        mma: none,
+    }
+}
+
+#[doc("GQA-8 Split-KV Decode Attention with vectorized INT8 KV cache + per-head f32 scales (7-bit mantissa, half the VRAM of BF16 KV).")]
+#[pdl(wait_after_preload = false, trigger = after_store)]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel attention_decode_int8_kv_d128 {
+    op attention_decode(
+        head_dim = 128,
+        q_heads = 32,
+        kv_heads = 4,
+        kv = int8,
+        split_kv = 16,
+        gqa_group_shared = true,
+    );
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 1,
+        tile: (1, 1, 128),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+}
+
 #[doc("W8A8 hardware __dp4a decode GEMV (K=4096) with compact int8 SMEM staging, L2 evict-first streaming, Blackwell PDL weight preload, and fused outer scale + residual add.")]
 #[pdl(wait_after_preload = true, trigger = early_stage(1))]
 #[occupancy(min_blocks = 4, max_regs = 64, max_spills = 0, max_smem = 4096)]

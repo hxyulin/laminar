@@ -1066,6 +1066,22 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
              dst[0] = a.x; dst[1] = a.y; dst[2] = b.x; dst[3] = b.y;\n\
          }}\n\
          \n\
+         __device__ __forceinline__ void decode_i8x4(uint32_t w, float* dst) {{\n\
+             const int32_t s = static_cast<int32_t>(w);\n\
+             dst[0] = static_cast<float>(static_cast<int8_t>(s & 0xff));\n\
+             dst[1] = static_cast<float>(static_cast<int8_t>((s >> 8) & 0xff));\n\
+             dst[2] = static_cast<float>(static_cast<int8_t>((s >> 16) & 0xff));\n\
+             dst[3] = static_cast<float>(static_cast<int8_t>(s >> 24));\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ uint32_t pack_i8x4_f32(float a, float b, float c, float d) {{\n\
+             const uint32_t b0 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(fminf(fmaxf(a, -127.0f), 127.0f)))));\n\
+             const uint32_t b1 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(fminf(fmaxf(b, -127.0f), 127.0f)))));\n\
+             const uint32_t b2 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(fminf(fmaxf(c, -127.0f), 127.0f)))));\n\
+             const uint32_t b3 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(fminf(fmaxf(d, -127.0f), 127.0f)))));\n\
+             return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);\n\
+         }}\n\
+         \n\
          __device__ __forceinline__ void decode_bf16x4(uint2 w, float* dst) {{\n\
              dst[0] = bf16_lo(w.x); dst[1] = bf16_hi(w.x);\n\
              dst[2] = bf16_lo(w.y); dst[3] = bf16_hi(w.y);\n\
@@ -1384,6 +1400,7 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
          __device__ __forceinline__ void store_elem(__half* p, size_t i, float v) {{ p[i] = __float2half_rn(v); }}\n\
          __device__ __forceinline__ void store_elem(float* p, size_t i, float v) {{ p[i] = v; }}\n\
          __device__ __forceinline__ void store_elem(uint8_t* p, size_t i, float v) {{ p[i] = f32_to_fp8_e4m3_bits(v); }}\n\
+         __device__ __forceinline__ void store_elem(int8_t* p, size_t i, float v) {{ p[i] = static_cast<int8_t>(__float2int_rn(fminf(fmaxf(v, -127.0f), 127.0f))); }}\n\
          \n\
          __device__ __forceinline__ float block_reduce_sum(float v, float* red_smem) {{\n\
              const int tid = static_cast<int>(threadIdx.x);\n\
@@ -3390,6 +3407,7 @@ fn emit_cuda_gemm_epilogue_store(
         accumulate,
         false,
         false,
+        false,
         true,
         program,
         req,
@@ -3400,7 +3418,7 @@ fn emit_cuda_gemm_epilogue_store(
     clippy::too_many_arguments,
     clippy::too_many_lines,
     clippy::fn_params_excessive_bools,
-    reason = "Supports normal and interleaved M/N MMA output layouts across vectorized bf162/half2 and general epilogues."
+    reason = "Supports normal and interleaved M/N MMA output layouts across vectorized bf162/half2, scaled W8A8 INT8, and general epilogues."
 )]
 fn emit_cuda_gemm_epilogue_store_layout(
     out: &mut String,
@@ -3408,12 +3426,16 @@ fn emit_cuda_gemm_epilogue_store_layout(
     accumulate: bool,
     interleave_m: bool,
     interleave_n: bool,
+    scaled_ab: bool,
     close_fn: bool,
     program: &KernelProgram,
     req: EpilogueRequirements,
 ) {
     let close_brace = if close_fn { "\n}" } else { "" };
-    let fast_vec2_store = program.epilogue.is_empty()
+    let only_scale_outer = scaled_ab
+        && program.epilogue.len() == 1
+        && matches!(program.epilogue[0], crate::dsl::EpilogueOp::ScaleOuter);
+    let fast_vec2_store = (program.epilogue.is_empty() || only_scale_outer)
         && !req.split_k_atomic_add
         && matches!(effective_out_enc, QuantEncoding::Bf16 | QuantEncoding::F16);
     let out_rows_expr = if interleave_m {
@@ -3477,9 +3499,18 @@ fn emit_cuda_gemm_epilogue_store_layout(
             } else {
                 String::new()
             };
+            let scale_ab_4 = if only_scale_outer {
+                "const float sa = (scale_a != nullptr) ? scale_a[r] : 1.0f;\n\
+                 v0 *= sa * ((scale_b != nullptr && c0 < N) ? __ldg(&scale_b[c0]) : 1.0f);\n\
+                 v1 *= sa * ((scale_b != nullptr && c0 + 1 < N) ? __ldg(&scale_b[c0 + 1]) : 1.0f);\n\
+                 v2 *= sa * ((scale_b != nullptr && c0 + 2 < N) ? __ldg(&scale_b[c0 + 2]) : 1.0f);\n\
+                 v3 *= sa * ((scale_b != nullptr && c0 + 3 < N) ? __ldg(&scale_b[c0 + 3]) : 1.0f);"
+            } else {
+                ""
+            };
             let _ = writeln!(
                 out,
-                "\n    // Vectorized 64-bit (2x bf162/half2) de-interleaving epilogue stores for transposed-B FP8 MMA fragments.\n\
+                "\n    // Vectorized 64-bit (2x bf162/half2) de-interleaving epilogue stores for transposed-B FP8/INT8 MMA fragments.\n\
                  if (warp < kActiveWarps) {{\n\
                      #pragma unroll\n\
                      for (int mi = 0; mi < kSubM; ++mi) {{\n\
@@ -3495,6 +3526,7 @@ fn emit_cuda_gemm_epilogue_store_layout(
                                      float v1 = static_cast<float>(acc[mi][bi * 2 + 1][ri * 2]);\n\
                                      float v2 = static_cast<float>(acc[mi][bi * 2][ri * 2 + 1]);\n\
                                      float v3 = static_cast<float>(acc[mi][bi * 2 + 1][ri * 2 + 1]);\n\
+                                     {scale_ab_4}\n\
                                      if (c0 + 3 < N && ((N & 3) == 0)) {{\n\
                                          {vec_acc_stmt}\n\
                                          {vec_acc_hi}\n\
@@ -3515,6 +3547,13 @@ fn emit_cuda_gemm_epilogue_store_layout(
                  }}{close_brace}"
             );
         } else {
+            let scale_ab_2 = if only_scale_outer {
+                "const float sa = (scale_a != nullptr) ? scale_a[r] : 1.0f;\n\
+                 v0 *= sa * ((scale_b != nullptr && c0 < N) ? __ldg(&scale_b[c0]) : 1.0f);\n\
+                 v1 *= sa * ((scale_b != nullptr && c0 + 1 < N) ? __ldg(&scale_b[c0 + 1]) : 1.0f);"
+            } else {
+                ""
+            };
             let _ = writeln!(
                 out,
                 "\n    // Vectorized 32-bit bf162/half2 epilogue stores for all kSubM x kSubN 16x8 MMA fragments.\n\
@@ -3531,6 +3570,7 @@ fn emit_cuda_gemm_epilogue_store_layout(
                                  if (r < M) {{\n\
                                      float v0 = static_cast<float>(acc[mi][ni][ri * 2]);\n\
                                      float v1 = static_cast<float>(acc[mi][ni][ri * 2 + 1]);\n\
+                                     {scale_ab_2}\n\
                                      if (c0 + 1 < N && ((N & 1) == 0)) {{\n\
                                          {vec_acc_stmt}\n\
                                          *reinterpret_cast<{vec_ty}*>(&out[static_cast<size_t>(r) * N + c0]) = {pack_fn}(v0, v1);\n\
@@ -3617,10 +3657,15 @@ fn emit_cuda_gemm_epilogue_store_layout(
                                      float val = static_cast<float>(acc[mi][ni][ri * 2 + ci]);\n\
                                      {acc_add}"
         );
+        let outer_scale_expr = if scaled_ab {
+            "((scale_a != nullptr ? scale_a[r] : 1.0f) * (scale_b != nullptr ? __ldg(&scale_b[c]) : 1.0f))"
+        } else {
+            "1.0f"
+        };
         let epilogue_ctx = EpilogueContext {
             acc: "val",
             gate: "val",
-            outer_scale: "1.0f",
+            outer_scale: outer_scale_expr,
             residual_expr: "siphon_dsl::load_act_f32(residual, out_idx)",
             bias_expr: "bias[c]",
             scatter_weight: "1.0f",
@@ -3696,12 +3741,29 @@ fn emit_tiled_gemm_fp8_sm89(
         effective_out_enc.cuda_storage_type()
     };
 
+    let scaled_ab = is_int8 && req.needs_outer_scale;
     let in_ty = if is_int8 { "int8_t" } else { "uint8_t" };
     let mut params = vec![
         ptr_param(in_ty, "a", ArgRole::ActivationIn, true, pdl_enabled),
         ptr_param(in_ty, "b", ArgRole::ReadOnlyWeight, true, pdl_enabled),
         ptr_param(out_ty, "out", ArgRole::Output, false, pdl_enabled),
     ];
+    if scaled_ab {
+        params.push(ptr_param(
+            "float",
+            "scale_a",
+            ArgRole::ActivationIn,
+            true,
+            pdl_enabled,
+        ));
+        params.push(ptr_param(
+            "float",
+            "scale_b",
+            ArgRole::ReadOnlyWeight,
+            true,
+            pdl_enabled,
+        ));
+    }
     if req.needs_residual {
         params.push(ptr_param(
             "__nv_bfloat16",
@@ -4159,6 +4221,7 @@ fn emit_tiled_gemm_fp8_sm89(
                 accumulate,
                 trans_a,
                 !trans_b,
+                scaled_ab,
                 false,
                 program,
                 req,
@@ -4234,7 +4297,17 @@ fn emit_tiled_gemm_fp8_sm89(
         let _ = writeln!(out, "    }}");
     }
 
-    emit_cuda_gemm_epilogue_store(out, effective_out_enc, accumulate, program, req);
+    emit_cuda_gemm_epilogue_store_layout(
+        out,
+        effective_out_enc,
+        accumulate,
+        false,
+        false,
+        scaled_ab,
+        true,
+        program,
+        req,
+    );
     [grid_x, grid_y, grid_z]
 }
 
@@ -5155,6 +5228,14 @@ fn emit_rms_norm(
             false,
             pdl_enabled,
         ));
+    } else if req.quantize_out == Some(QuantEncoding::Int8) {
+        params.push(ptr_param(
+            "float",
+            "out_scales",
+            ArgRole::Output,
+            false,
+            pdl_enabled,
+        ));
     }
     params.push("int rows".to_owned());
     params.push("int hidden".to_owned());
@@ -5198,7 +5279,9 @@ fn emit_rms_norm(
     let rms_fast_bf16 = program.epilogue.is_empty() && effective_out_enc == QuantEncoding::Bf16;
     let rms_fast_fp8 =
         program.epilogue.len() == 1 && req.quantize_out == Some(QuantEncoding::Fp8E4m3);
-    if rms_fast_bf16 || rms_fast_fp8 {
+    let rms_fast_int8 =
+        program.epilogue.len() == 1 && req.quantize_out == Some(QuantEncoding::Int8);
+    if rms_fast_bf16 || rms_fast_fp8 || rms_fast_int8 {
         let w_bias = if one_plus_weight { "1.0f + " } else { "" };
         let pdl_before_epi =
             if pdl_enabled && matches!(sched.pdl.trigger, PdlTrigger::BeforeEpilogue) {
@@ -5217,19 +5300,10 @@ fn emit_rms_norm(
         } else {
             "const uint4* x_v = reinterpret_cast<const uint4*>(x) + base_v;"
         };
-        let out_v_decl = if rms_fast_fp8 {
+        let out_v_decl = if rms_fast_fp8 || rms_fast_int8 {
             "uint2* out_v = reinterpret_cast<uint2*>(out) + base_v;"
         } else {
             "uint4* out_v = reinterpret_cast<uint4*>(out) + base_v;"
-        };
-        let out_store_stmt = if rms_fast_fp8 {
-            "const uint32_t p0 = siphon_dsl::pack_e4m3x2_f32(o0, o1);\n\
-             const uint32_t p1 = siphon_dsl::pack_e4m3x2_f32(o2, o3);\n\
-             const uint32_t p2 = siphon_dsl::pack_e4m3x2_f32(o4, o5);\n\
-             const uint32_t p3 = siphon_dsl::pack_e4m3x2_f32(o6, o7);\n\
-             out_v[v] = make_uint2(p0 | (p1 << 16), p2 | (p3 << 16));"
-        } else {
-            "out_v[v] = make_uint4(pack_bf16x2(o0, o1), pack_bf16x2(o2, o3), pack_bf16x2(o4, o5), pack_bf16x2(o6, o7));"
         };
         let res_decl = if residual_add {
             "        const uint4* res_v = reinterpret_cast<const uint4*>(residual) + base_v;\n"
@@ -5258,7 +5332,7 @@ fn emit_rms_norm(
                              sum_sq = fmaf(f0, f0, fmaf(f1, f1, fmaf(f2, f2, fmaf(f3, f3, sum_sq))));\n\
                              sum_sq = fmaf(f4, f4, fmaf(f5, f5, fmaf(f6, f6, fmaf(f7, f7, sum_sq))));"
         };
-        let pack_bf16_decl = if !rms_fast_fp8 || residual_add {
+        let pack_bf16_decl = if (!rms_fast_fp8 && !rms_fast_int8) || residual_add {
             "                 auto pack_bf16x2 = [](float a, float b) -> uint32_t {\n\
                      const __nv_bfloat162 p = __floats2bfloat162_rn(a, b);\n\
                      return *reinterpret_cast<const uint32_t*>(&p);\n\
@@ -5266,9 +5340,86 @@ fn emit_rms_norm(
         } else {
             ""
         };
+        let pass2_and_store = if rms_fast_int8 {
+            format!(
+                "                 float norm_vals[kMaxRegVecs][8];\n\
+                 float local_amax = 0.0f;\n\
+                 #pragma unroll\n\
+                 for (int it = 0; it < kMaxRegVecs; ++it) {{\n\
+                     const int v = tid + it * kBlockThreads;\n\
+                     if (v < vecs) {{\n\
+                         const uint4 xv = cached[it];\n\
+                         const uint4 wv = __ldg(w_v + v);\n\
+                         const float o0 = siphon_dsl::bf16_lo(xv.x) * inv_rms * ({w_bias}siphon_dsl::bf16_lo(wv.x));\n\
+                         const float o1 = siphon_dsl::bf16_hi(xv.x) * inv_rms * ({w_bias}siphon_dsl::bf16_hi(wv.x));\n\
+                         const float o2 = siphon_dsl::bf16_lo(xv.y) * inv_rms * ({w_bias}siphon_dsl::bf16_lo(wv.y));\n\
+                         const float o3 = siphon_dsl::bf16_hi(xv.y) * inv_rms * ({w_bias}siphon_dsl::bf16_hi(wv.y));\n\
+                         const float o4 = siphon_dsl::bf16_lo(xv.z) * inv_rms * ({w_bias}siphon_dsl::bf16_lo(wv.z));\n\
+                         const float o5 = siphon_dsl::bf16_hi(xv.z) * inv_rms * ({w_bias}siphon_dsl::bf16_hi(wv.z));\n\
+                         const float o6 = siphon_dsl::bf16_lo(xv.w) * inv_rms * ({w_bias}siphon_dsl::bf16_lo(wv.w));\n\
+                         const float o7 = siphon_dsl::bf16_hi(xv.w) * inv_rms * ({w_bias}siphon_dsl::bf16_hi(wv.w));\n\
+                         norm_vals[it][0] = o0; norm_vals[it][1] = o1; norm_vals[it][2] = o2; norm_vals[it][3] = o3;\n\
+                         norm_vals[it][4] = o4; norm_vals[it][5] = o5; norm_vals[it][6] = o6; norm_vals[it][7] = o7;\n\
+                         local_amax = fmaxf(local_amax, fmaxf(fmaxf(fabsf(o0), fabsf(o1)), fmaxf(fabsf(o2), fabsf(o3))));\n\
+                         local_amax = fmaxf(local_amax, fmaxf(fmaxf(fabsf(o4), fabsf(o5)), fmaxf(fabsf(o6), fabsf(o7))));\n\
+                     }}\n\
+                 }}\n\
+                 float wmax = siphon_dsl::warp_reduce_max(local_amax);\n\
+                 __syncthreads();\n\
+                 if (lane == 0) warp_sum[warp] = wmax;\n\
+                 __syncthreads();\n\
+                 float row_amax = (lane < kWarps) ? warp_sum[lane] : 0.0f;\n\
+                 row_amax = siphon_dsl::warp_reduce_max(row_amax);\n\
+                 const float row_scale = fmaxf(row_amax / 127.0f, 1.0e-20f);\n\
+                 const float inv_scale = 1.0f / row_scale;\n\
+                 if (tid == 0 && out_scales != nullptr) out_scales[row] = row_scale;\n\
+                 #pragma unroll\n\
+                 for (int it = 0; it < kMaxRegVecs; ++it) {{\n\
+                     const int v = tid + it * kBlockThreads;\n\
+                     if (v < vecs) {{\n\
+                         const uint32_t lo = siphon_dsl::pack_i8x4_f32(\n\
+                             norm_vals[it][0] * inv_scale, norm_vals[it][1] * inv_scale,\n\
+                             norm_vals[it][2] * inv_scale, norm_vals[it][3] * inv_scale);\n\
+                         const uint32_t hi = siphon_dsl::pack_i8x4_f32(\n\
+                             norm_vals[it][4] * inv_scale, norm_vals[it][5] * inv_scale,\n\
+                             norm_vals[it][6] * inv_scale, norm_vals[it][7] * inv_scale);\n\
+                         out_v[v] = make_uint2(lo, hi);\n\
+                     }}\n\
+                 }}"
+            )
+        } else {
+            let out_store_stmt = if rms_fast_fp8 {
+                "const uint32_t p0 = siphon_dsl::pack_e4m3x2_f32(o0, o1);\n\
+                 const uint32_t p1 = siphon_dsl::pack_e4m3x2_f32(o2, o3);\n\
+                 const uint32_t p2 = siphon_dsl::pack_e4m3x2_f32(o4, o5);\n\
+                 const uint32_t p3 = siphon_dsl::pack_e4m3x2_f32(o6, o7);\n\
+                 out_v[v] = make_uint2(p0 | (p1 << 16), p2 | (p3 << 16));"
+            } else {
+                "out_v[v] = make_uint4(pack_bf16x2(o0, o1), pack_bf16x2(o2, o3), pack_bf16x2(o4, o5), pack_bf16x2(o6, o7));"
+            };
+            format!(
+                "                 #pragma unroll\n\
+                 for (int it = 0; it < kMaxRegVecs; ++it) {{\n\
+                     const int v = tid + it * kBlockThreads;\n\
+                     if (v < vecs) {{\n\
+                         const uint4 xv = cached[it];\n\
+                         const uint4 wv = __ldg(w_v + v);\n\
+                         const float o0 = siphon_dsl::bf16_lo(xv.x) * inv_rms * ({w_bias}siphon_dsl::bf16_lo(wv.x));\n\
+                         const float o1 = siphon_dsl::bf16_hi(xv.x) * inv_rms * ({w_bias}siphon_dsl::bf16_hi(wv.x));\n\
+                         const float o2 = siphon_dsl::bf16_lo(xv.y) * inv_rms * ({w_bias}siphon_dsl::bf16_lo(wv.y));\n\
+                         const float o3 = siphon_dsl::bf16_hi(xv.y) * inv_rms * ({w_bias}siphon_dsl::bf16_hi(wv.y));\n\
+                         const float o4 = siphon_dsl::bf16_lo(xv.z) * inv_rms * ({w_bias}siphon_dsl::bf16_lo(wv.z));\n\
+                         const float o5 = siphon_dsl::bf16_hi(xv.z) * inv_rms * ({w_bias}siphon_dsl::bf16_hi(wv.z));\n\
+                         const float o6 = siphon_dsl::bf16_lo(xv.w) * inv_rms * ({w_bias}siphon_dsl::bf16_lo(wv.w));\n\
+                         const float o7 = siphon_dsl::bf16_hi(xv.w) * inv_rms * ({w_bias}siphon_dsl::bf16_hi(wv.w));\n\
+                         {out_store_stmt}\n\
+                     }}\n\
+                 }}"
+            )
+        };
         let _ = writeln!(
             out,
-            "    // Vectorized uint4 (8x BF16) register-cached fast path (0 second pass over x; supports BF16 & fused FP8 E4M3 out).\n\
+            "    // Vectorized uint4 (8x BF16) register-cached fast path (0 second pass over x; supports BF16, FP8 E4M3, and dynamic per-row INT8 out).\n\
              constexpr int kMaxRegVecs = 4;\n\
              if ((hidden & 7) == 0 && (hidden >> 3) <= kBlockThreads * kMaxRegVecs) {{\n\
 {pack_bf16_decl}\
@@ -5296,23 +5447,7 @@ fn emit_rms_norm(
                  total_sq = siphon_dsl::warp_reduce_sum(total_sq);\n\
                  const float inv_rms = rsqrtf(total_sq / static_cast<float>(hidden) + kEps);\n\
 {pdl_before_epi}\
-                 #pragma unroll\n\
-                 for (int it = 0; it < kMaxRegVecs; ++it) {{\n\
-                     const int v = tid + it * kBlockThreads;\n\
-                     if (v < vecs) {{\n\
-                         const uint4 xv = cached[it];\n\
-                         const uint4 wv = __ldg(w_v + v);\n\
-                         const float o0 = siphon_dsl::bf16_lo(xv.x) * inv_rms * ({w_bias}siphon_dsl::bf16_lo(wv.x));\n\
-                         const float o1 = siphon_dsl::bf16_hi(xv.x) * inv_rms * ({w_bias}siphon_dsl::bf16_hi(wv.x));\n\
-                         const float o2 = siphon_dsl::bf16_lo(xv.y) * inv_rms * ({w_bias}siphon_dsl::bf16_lo(wv.y));\n\
-                         const float o3 = siphon_dsl::bf16_hi(xv.y) * inv_rms * ({w_bias}siphon_dsl::bf16_hi(wv.y));\n\
-                         const float o4 = siphon_dsl::bf16_lo(xv.z) * inv_rms * ({w_bias}siphon_dsl::bf16_lo(wv.z));\n\
-                         const float o5 = siphon_dsl::bf16_hi(xv.z) * inv_rms * ({w_bias}siphon_dsl::bf16_hi(wv.z));\n\
-                         const float o6 = siphon_dsl::bf16_lo(xv.w) * inv_rms * ({w_bias}siphon_dsl::bf16_lo(wv.w));\n\
-                         const float o7 = siphon_dsl::bf16_hi(xv.w) * inv_rms * ({w_bias}siphon_dsl::bf16_hi(wv.w));\n\
-                         {out_store_stmt}\n\
-                     }}\n\
-                 }}\n\
+{pass2_and_store}\n\
 {pdl_after_store}\
                  return;\n\
              }}"
@@ -5349,27 +5484,52 @@ fn emit_rms_norm(
         let _ = writeln!(out, "    siphon_dsl::pdl_trigger();");
     }
 
-    let _ = writeln!(
-        out,
-        "    for (int c = tid; c < hidden; c += kBlockThreads) {{\n\
-             const int out_idx = base + c;\n\
-             float val = __bfloat162float(x[out_idx]) * inv_rms * ({weight_expr});"
-    );
-    let epilogue_ctx = EpilogueContext {
-        acc: "val",
-        gate: "val",
-        outer_scale: "1.0f",
-        residual_expr: "0.0f",
-        bias_expr: "0.0f",
-        scatter_weight: "1.0f",
-        out_buf: "out",
-        out_scale_buf: "out_scales",
-        out_idx: "out_idx",
-        default_out_enc: effective_out_enc,
-        indent: "        ",
-    };
-    out.push_str(&emit_cuda_epilogue(&program.epilogue, &epilogue_ctx));
-    let _ = writeln!(out, "    }}");
+    if req.quantize_out == Some(QuantEncoding::Int8) {
+        let _ = writeln!(
+            out,
+            "    float local_amax = 0.0f;\n\
+             for (int c = tid; c < hidden; c += kBlockThreads) {{\n\
+                 const float val = __bfloat162float(x[base + c]) * inv_rms * ({weight_expr});\n\
+                 local_amax = fmaxf(local_amax, fabsf(val));\n\
+             }}\n\
+             float wmax = siphon_dsl::warp_reduce_max(local_amax);\n\
+             __syncthreads();\n\
+             if (lane == 0) warp_sum[warp] = wmax;\n\
+             __syncthreads();\n\
+             float row_amax = (lane < kWarps) ? warp_sum[lane] : 0.0f;\n\
+             row_amax = siphon_dsl::warp_reduce_max(row_amax);\n\
+             const float row_scale = fmaxf(row_amax / 127.0f, 1.0e-20f);\n\
+             const float inv_scale = 1.0f / row_scale;\n\
+             if (tid == 0 && out_scales != nullptr) out_scales[row] = row_scale;\n\
+             for (int c = tid; c < hidden; c += kBlockThreads) {{\n\
+                 const int out_idx = base + c;\n\
+                 const float val = __bfloat162float(x[out_idx]) * inv_rms * ({weight_expr}) * inv_scale;\n\
+                 siphon_dsl::store_elem(out, static_cast<size_t>(out_idx), val);\n\
+             }}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "    for (int c = tid; c < hidden; c += kBlockThreads) {{\n\
+                 const int out_idx = base + c;\n\
+                 float val = __bfloat162float(x[out_idx]) * inv_rms * ({weight_expr});"
+        );
+        let epilogue_ctx = EpilogueContext {
+            acc: "val",
+            gate: "val",
+            outer_scale: "1.0f",
+            residual_expr: "0.0f",
+            bias_expr: "0.0f",
+            scatter_weight: "1.0f",
+            out_buf: "out",
+            out_scale_buf: "out_scales",
+            out_idx: "out_idx",
+            default_out_enc: effective_out_enc,
+            indent: "        ",
+        };
+        out.push_str(&emit_cuda_epilogue(&program.epilogue, &epilogue_ctx));
+        let _ = writeln!(out, "    }}");
+    }
 
     if pdl_enabled && matches!(sched.pdl.trigger, PdlTrigger::AfterStore) {
         let _ = writeln!(out, "    siphon_dsl::pdl_trigger();");
@@ -6439,7 +6599,7 @@ fn emit_moe_combine(
 
 fn cuda_kv_vec_type(kv_enc: QuantEncoding, elems: usize) -> Option<&'static str> {
     let elem_bytes = match kv_enc {
-        QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => 1usize,
+        QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 | QuantEncoding::Int8 => 1usize,
         QuantEncoding::Bf16 | QuantEncoding::F16 => 2usize,
         QuantEncoding::F32 => 4usize,
         _ => return None,
@@ -6455,7 +6615,7 @@ fn cuda_kv_vec_type(kv_enc: QuantEncoding, elems: usize) -> Option<&'static str>
 
 fn emit_cuda_kv_vec_load(var: &str, ptr_expr: &str, kv_enc: QuantEncoding, elems: usize) -> String {
     let elem_bytes = match kv_enc {
-        QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => 1usize,
+        QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 | QuantEncoding::Int8 => 1usize,
         QuantEncoding::Bf16 | QuantEncoding::F16 => 2usize,
         QuantEncoding::F32 => 4usize,
         _ => 0usize,
@@ -6498,6 +6658,22 @@ fn emit_cuda_kv_vec_decode(var: &str, dst: &str, kv_enc: QuantEncoding, elems: u
              siphon_dsl::decode_e4m3x4({var}.y, {dst} + 4);\n\
              siphon_dsl::decode_e4m3x4({var}.z, {dst} + 8);\n\
              siphon_dsl::decode_e4m3x4({var}.w, {dst} + 12);"
+        ),
+        (QuantEncoding::Int8, 2) => format!(
+            "{{ const int32_t _s = static_cast<int32_t>({var}); {dst}[0] = static_cast<float>(static_cast<int8_t>(_s & 0xff)); {dst}[1] = static_cast<float>(static_cast<int8_t>((_s >> 8) & 0xff)); }}"
+        ),
+        (QuantEncoding::Int8, 4) => {
+            format!("siphon_dsl::decode_i8x4({var}, {dst});")
+        }
+        (QuantEncoding::Int8, 8) => format!(
+            "siphon_dsl::decode_i8x4({var}.x, {dst});\n\
+             siphon_dsl::decode_i8x4({var}.y, {dst} + 4);"
+        ),
+        (QuantEncoding::Int8, 16) => format!(
+            "siphon_dsl::decode_i8x4({var}.x, {dst});\n\
+             siphon_dsl::decode_i8x4({var}.y, {dst} + 4);\n\
+             siphon_dsl::decode_i8x4({var}.z, {dst} + 8);\n\
+             siphon_dsl::decode_i8x4({var}.w, {dst} + 12);"
         ),
         (QuantEncoding::Bf16, 2) => {
             format!("{dst}[0] = siphon_dsl::bf16_lo({var}); {dst}[1] = siphon_dsl::bf16_hi({var});")
@@ -6590,6 +6766,7 @@ fn emit_attention_decode(
         kv_enc,
         QuantEncoding::Fp8E4m3
             | QuantEncoding::Mxfp8
+            | QuantEncoding::Int8
             | QuantEncoding::Bf16
             | QuantEncoding::F16
             | QuantEncoding::F32
@@ -9001,7 +9178,15 @@ fn emit_rope_qknorm_kv_write(
 ) -> [u32; 3] {
     let sched = &program.schedule;
     let kv_ty = kv_enc.cuda_storage_type();
-    let is_fp8 = matches!(kv_enc, QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8);
+    let is_8bit_kv = matches!(
+        kv_enc,
+        QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 | QuantEncoding::Int8
+    );
+    let kv_quant_max = if kv_enc == QuantEncoding::Int8 {
+        "127.0f"
+    } else {
+        "448.0f"
+    };
     let mut params = vec![
         ptr_param("__nv_bfloat16", "q", ArgRole::Output, false, pdl_enabled),
         ptr_param(
@@ -9154,7 +9339,7 @@ fn emit_rope_qknorm_kv_write(
              __syncthreads();"
     );
 
-    if is_fp8 {
+    if is_8bit_kv {
         let _ = writeln!(
             out,
             "        float local_max = 0.0f;\n\
@@ -9162,7 +9347,7 @@ fn emit_rope_qknorm_kv_write(
                  local_max = fmaxf(local_max, fmaxf(fabsf(vec_smem[d]), fabsf(v_smem[d])));\n\
              }}\n\
              const float amax = siphon_dsl::block_reduce_max(local_max, red_smem);\n\
-             const float sc = fmaxf(amax / 448.0f, 1.0e-6f);\n\
+             const float sc = fmaxf(amax / {kv_quant_max}, 1.0e-6f);\n\
              const float inv_sc = 1.0f / sc;\n\
              if (tid == 0 && kv_scales) {{\n\
                  kv_scales[static_cast<size_t>(pos) * kNumKvHeads + static_cast<size_t>(local_h)] = sc;\n\
