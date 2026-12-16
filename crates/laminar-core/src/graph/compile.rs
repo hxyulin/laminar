@@ -47,6 +47,7 @@ use super::{
     },
     planner::{MemoryPlan, plan_memory},
     solver::{MODEL_PRESET_NAMES, model_config_preset},
+    state::{ModelStateContract, analyze_state_contract, verify_state_agreement},
 };
 
 /// Repack / concatenation rule telling Siphon's generic safetensors loader how to construct
@@ -244,6 +245,9 @@ pub struct CompiledModelPlan {
     pub rewrite_summary: CoOptRewriteSummary,
     /// Static activation arena & weight/KV/state memory plan for the rewritten graph.
     pub memory_plan: MemoryPlan,
+    /// Whole-model derived state contract (producer-keyed sharing, union retention, joint `R(S)`).
+    #[serde(default)]
+    pub state_contract: ModelStateContract,
     /// Declarative HF safetensors -> runtime weight concatenation & quantization layout plan.
     pub weight_layout: WeightLayoutPlan,
     /// Multi-kernel AOT manifest of all deduplicated, `auto_schedule`-tuned kernels.
@@ -613,9 +617,12 @@ pub fn compile_model_graph(
     ensure!(opts.context_len > 0, "context_len must be >= 1");
     target.validate()?;
 
+    let pre_state_contract = analyze_state_contract(graph);
     let coopt_report = coopt_graph(graph, target, opts.batch, opts.seq_len, opts.context_len)?;
     let rewrite = apply_coopt_rewrites(graph, target)?;
     let opt_graph = &rewrite.graph;
+    let state_contract = analyze_state_contract(opt_graph);
+    verify_state_agreement(&pre_state_contract, &state_contract)?;
 
     let memory_plan = plan_memory(opt_graph, opts.batch, opts.seq_len, opts.arena_align)?;
     let (weight_layout, weight_lookup) = build_weight_layout_plan(opt_graph, target);
@@ -831,6 +838,7 @@ pub fn compile_model_graph(
         coopt_report,
         rewrite_summary: rewrite.summary,
         memory_plan,
+        state_contract,
         weight_layout,
         manifest,
         unique_kernels,

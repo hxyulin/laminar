@@ -352,6 +352,147 @@ class TestLaminarPythonSdk(unittest.TestCase):
             self.assertIn("lam_gqa_s1_w32_bf16", src)
             self.assertIn("lam_tc32_nvfp4_b32_sk8", src)
 
+    def test_synthesize_forward_infergen_running_example_and_laminar_compile(self) -> None:
+        # InferGen Figure 2 running example: shared QKV -> sliding-window attn + full attn + cumsum.
+        d = 64
+        wq = [[((i * 13 + j * 7) % 17 - 8) * 0.02 for j in range(d)] for i in range(d)]
+        wk = [[((i * 11 + j * 5) % 19 - 9) * 0.02 for j in range(d)] for i in range(d)]
+        wv = [[((i * 7 + j * 3) % 13 - 6) * 0.02 for j in range(d)] for i in range(d)]
+        seq = [[math.sin(0.3 * t + 0.1 * c) * 0.5 for c in range(d)] for t in range(8)]
+
+        def running_example(x: laminar.TraceTensor) -> laminar.TraceTensor:
+            q = x.linear(wq, name="wq")
+            k = x.linear(wk, name="wk")
+            v = x.linear(wv, name="wv")
+            a = laminar.causal_sdpa(q, k, v, window=3, num_heads=4)
+            b = laminar.causal_sdpa(q, k, v, window=None, num_heads=4)
+            c = v.cumsum()
+            return (a + b) + c
+
+        # Full-sequence ground truth via direct tracer execution.
+        from laminar.incremental import _ForwardTracer, TraceTensor
+
+        ref_tracer = _ForwardTracer("ref", seq)
+        y_ref = running_example(TraceTensor(ref_tracer, "x", seq)).value
+
+        prog = laminar.synthesize_forward(running_example, seq[:2], name="infergen_demo", page_size=4)
+        self.assertFalse(prog.contract.replay_fallback)
+        # Shared QKV merges window + full attention into ONE producer-keyed KV bank!
+        self.assertEqual(prog.contract.shared_producer_groups, 1)
+        self.assertEqual(len(prog.contract.slots), 2)
+        kv_slot = prog.contract.slots[0]
+        self.assertEqual(kv_slot.shared_consumers, 2)
+        self.assertEqual(kv_slot.retention.kind, "full_prefix")
+        # Joint recoverability is SnapshotOnly because of cumsum + window branch.
+        self.assertEqual(prog.contract.joint_recoverability, laminar.StateRecoverability.SNAPSHOT_ONLY)
+
+        # Prefill 4 tokens, snapshot, decode remaining 4 tokens one-by-one: exact parity!
+        out_prefill = prog.append(seq[:4])
+        snap4 = prog.snapshot()
+        out_decode = [prog.append([seq[t]])[0] for t in range(4, 8)]
+        y_inc = out_prefill + out_decode
+        max_err = max(abs(a - b) for ra, rb in zip(y_ref, y_inc) for a, b in zip(ra, rb))
+        self.assertLess(max_err, 1e-10)
+
+        # Illegal backward truncation must be rejected on hybrid state!
+        snap8 = prog.snapshot()
+        with self.assertRaises(ValueError):
+            prog.restore(snap8, truncate_to=6)
+
+        # Legal restore to snapshot @ 4 + replay steps 4..8 reproduces exact outputs.
+        prog.restore(snap4)
+        replayed = prog.append(seq[4:])
+        replay_err = max(abs(a - b) for ra, rb in zip(y_ref[4:], replayed) for a, b in zip(ra, rb))
+        self.assertLess(replay_err, 1e-10)
+
+        # Removing full_attn shrinks the KV bank retention automatically to Window(3).
+        def window_only(x: laminar.TraceTensor) -> laminar.TraceTensor:
+            q = x.linear(wq, name="wq")
+            k = x.linear(wk, name="wk")
+            v = x.linear(wv, name="wv")
+            return laminar.causal_sdpa(q, k, v, window=3, num_heads=4)
+
+        w_prog = laminar.synthesize_forward(window_only, seq[:2], name="window_only")
+        self.assertEqual(len(w_prog.contract.slots), 1)
+        self.assertEqual(w_prog.contract.slots[0].retention, laminar.RetentionBound.window(3))
+
+        # Lower synthesized graph directly into Laminar's Rust compiler and verify StateContract!
+        lam_graph = prog.to_laminar_graph(name="infergen_demo_lowered")
+        plan = lam_graph.compile(target="rtx5090", batch=1, seq_len=1)
+        sc = plan.state_contract
+        self.assertEqual(sc["shared_producer_groups"], 1)
+        self.assertEqual(sc["joint_recoverability"]["kind"], "snapshot_only")
+        self.assertEqual(sc["recurrent_carry_count"], 1)
+        self.assertEqual(sc["full_kv_count"], 1)
+
+    def test_synthesize_forward_truncatable_cow_linear_attn_conv_and_replay(self) -> None:
+        d = 16
+        wq = [[((i * 5 + j * 3) % 11 - 5) * 0.05 for j in range(d)] for i in range(d)]
+        wk = [[((i * 7 + j * 2) % 13 - 6) * 0.05 for j in range(d)] for i in range(d)]
+        wv = [[((i * 3 + j * 11) % 9 - 4) * 0.05 for j in range(d)] for i in range(d)]
+        conv_w = [[0.2, -0.3, 0.5] for _ in range(d)]
+        seq = [[math.cos(0.2 * t + 0.15 * c) for c in range(d)] for t in range(10)]
+
+        # 1. Pure causal KV attention -> TRUNCATABLE, supports COW backward truncation!
+        def pure_attn(x: laminar.TraceTensor) -> laminar.TraceTensor:
+            q = x.linear(wq, name="wq")
+            k = x.linear(wk, name="wk")
+            v = x.linear(wv, name="wv")
+            return laminar.causal_sdpa(q, k, v, num_heads=2)
+
+        p_attn = laminar.synthesize_forward(pure_attn, seq[:2], name="pure_attn", page_size=4)
+        self.assertEqual(p_attn.contract.joint_recoverability, laminar.StateRecoverability.TRUNCATABLE)
+        p_attn.append(seq[:8])
+        snap8 = p_attn.snapshot()
+
+        # Branch at token 5 with new tokens 5..8 via backward truncation of snap8.
+        branch_tail = [[math.sin(0.9 * t - 0.2 * c) for c in range(d)] for t in range(3)]
+        branch_full = seq[:5] + branch_tail
+        p_attn.restore(snap8, truncate_to=5)
+        y_trunc = p_attn.append(branch_tail)
+
+        # Compare against fresh execution on branch_full.
+        p_fresh = laminar.synthesize_forward(pure_attn, seq[:2], name="pure_attn_fresh", page_size=4)
+        y_fresh = p_fresh.append(branch_full)[5:]
+        self.assertLess(
+            max(abs(a - b) for ra, rb in zip(y_trunc, y_fresh) for a, b in zip(ra, rb)),
+            1e-10,
+        )
+
+        # 2. Algebraically factored linear attention + causal Conv1d: O(1) state, exact parity!
+        def hybrid_linear_conv(x: laminar.TraceTensor) -> laminar.TraceTensor:
+            h = x.causal_conv1d(conv_w, name="short_conv")
+            q = h.linear(wq, name="wq")
+            k = h.linear(wk, name="wk")
+            v = h.linear(wv, name="wv")
+            return laminar.linear_attention(q, k, v, plus_one=True)
+
+        from laminar.incremental import _ForwardTracer, TraceTensor
+
+        ref_t = _ForwardTracer("ref_lin", seq)
+        y_lin_ref = hybrid_linear_conv(TraceTensor(ref_t, "x", seq)).value
+
+        p_lin = laminar.synthesize_forward(hybrid_linear_conv, seq[:3], name="hybrid_lin_conv")
+        self.assertFalse(p_lin.contract.replay_fallback)
+        kinds = {s.kind for s in p_lin.contract.slots}
+        self.assertEqual(kinds, {"conv_ring", "linear_attn_summary"})
+        y_lin_inc = [p_lin.append([seq[t]])[0] for t in range(len(seq))]
+        self.assertLess(
+            max(abs(a - b) for ra, rb in zip(y_lin_ref, y_lin_inc) for a, b in zip(ra, rb)),
+            1e-10,
+        )
+
+        # 3. Non-prefix-stable global sequence mean triggers safe ReplayFallback.
+        def unstable_model(x: laminar.TraceTensor) -> laminar.TraceTensor:
+            return x.global_mean_norm().linear(wq, name="wq")
+
+        p_replay = laminar.synthesize_forward(unstable_model, seq[:2], name="unstable")
+        self.assertTrue(p_replay.contract.replay_fallback)
+        y_r = p_replay.append(seq[:4])
+        ref_u = _ForwardTracer("ref_u", seq[:4])
+        y_u_ref = unstable_model(TraceTensor(ref_u, "x", seq[:4])).value
+        self.assertLess(max(abs(a - b) for a, b in zip(y_r[-1], y_u_ref[-1])), 1e-10)
+
 
 if __name__ == "__main__":
     unittest.main()

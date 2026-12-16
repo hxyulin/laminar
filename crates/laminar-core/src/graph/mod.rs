@@ -23,6 +23,7 @@ pub mod lowering;
 pub mod models;
 pub mod planner;
 pub mod solver;
+pub mod state;
 pub mod stdlib;
 
 pub use autodiff::{
@@ -63,6 +64,10 @@ pub use solver::{
     BottleneckKind, CandidateConfig, DEFAULT_SAFETY_MARGIN_GIB, MODEL_PRESET_NAMES,
     ModelMemoryProfile, SolveRequest, SolveResult, SolvedOffloadPlan, evaluate_candidate,
     format_solve_table, model_config_preset, solve_offload, zipf_hot_hit_rate,
+};
+pub use state::{
+    ModelStateContract, StateKind, StateRecoverability, StateRetention, StateSlotContract,
+    analyze_state_contract, verify_state_agreement,
 };
 pub use stdlib::{
     BlockConfig, GdnBlockSpec, GqaBlockSpec, GraphBlock, GraphStdlib, LayerAttention,

@@ -215,6 +215,10 @@ class CompiledPlan:
         return dict(self.raw.get("memory_plan", {}))
 
     @property
+    def state_contract(self) -> dict[str, Any]:
+        return dict(self.raw.get("state_contract", {}))
+
+    @property
     def weight_layout(self) -> dict[str, Any]:
         return dict(self.raw.get("weight_layout", {}))
 
