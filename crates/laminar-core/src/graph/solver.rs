@@ -22,6 +22,7 @@ use crate::{
     ModelArch, ModelConfig, Qwen4Config, Qwen4LayerType, Qwen4RopeParameters, TextConfig,
     TokenIdOrList, TransformerConfig,
     dsl::TargetArch,
+    format::{Hint4XlBlockQuant, NumberFormat, ScaleTransform, TensorFormat},
     target::{CpuSimdKind, TargetSpec},
 };
 
@@ -998,69 +999,202 @@ fn expected_unique_experts(num_experts: usize, top_k: usize, batch: usize) -> f6
     (e * (1.0 - p_miss_all)).clamp(k, e)
 }
 
-/// Bytes per parameter `(dense_bpp, embed_bpp)` for a single dense-trunk quantization format.
-fn dense_weight_bpp(dense_format: &str) -> (f64, f64) {
-    match dense_format {
-        "bf16" => (2.0, 2.0),
-        "fp8" | "int8" => (1.03125, 1.03125),
-        "hint4xl" => (0.578_125, 1.03125),
-        "nvfp4-all" | "q4-g64" => (0.5625, 0.5625),
-        // Standard "nvfp4" quantizes main dense matmuls to 4.5-bit NVFP4 while retaining
-        // embeddings and sensitive norms/routers in higher precision.
-        _ => (0.62, 1.65),
+/// Resolved precision descriptor bridging solver format labels (`"nvfp4"`, `"hint4xl"`,
+/// `"fp8"`, `"int8"`, `"bf16"`, `"q4-g64"`, `"nvfp4-all"`) onto Laminar's unified
+/// [`TensorFormat`] / [`crate::format::CustomBlockQuant`] algebra.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SolverFormatDescriptor {
+    /// Canonical CLI / recipe identifier.
+    pub id: &'static str,
+    /// Underlying dynamic tensor storage & block-quantization descriptor.
+    pub tensor_format: TensorFormat,
+    /// Companion embedding tensor format when embeddings are held at a different precision.
+    pub embed_format: TensorFormat,
+    /// Optional effective dense-trunk BPP override for mixed-precision presets that keep
+    /// sensitive norms/routers/projections unquantized (e.g. `"nvfp4"`).
+    pub dense_bpp_override: Option<f64>,
+    /// Optional effective embedding BPP override for partial mixed-precision presets.
+    pub embed_bpp_override: Option<f64>,
+    /// Relative single-component quantization fidelity in `(0.0, 1.0]` (`1.0` = BF16).
+    pub quality_factor: f64,
+}
+
+impl SolverFormatDescriptor {
+    /// Resolves a CLI/solver format label onto its [`TensorFormat`]-backed descriptor.
+    #[must_use]
+    pub fn resolve(name: &str) -> Option<Self> {
+        let int8_block = TensorFormat::block_scaled(NumberFormat::I8, 64, NumberFormat::F16, true);
+        match name {
+            "bf16" => Some(Self {
+                id: "bf16",
+                tensor_format: TensorFormat::bf16(),
+                embed_format: TensorFormat::bf16(),
+                dense_bpp_override: None,
+                embed_bpp_override: None,
+                quality_factor: 1.000,
+            }),
+            "f16" | "fp16" => Some(Self {
+                id: "fp16",
+                tensor_format: TensorFormat::f16(),
+                embed_format: TensorFormat::f16(),
+                dense_bpp_override: None,
+                embed_bpp_override: None,
+                quality_factor: 1.000,
+            }),
+            "fp8" | "mxfp8" => Some(Self {
+                id: "fp8",
+                tensor_format: TensorFormat::mxfp8(),
+                embed_format: TensorFormat::mxfp8(),
+                dense_bpp_override: None,
+                embed_bpp_override: None,
+                quality_factor: 0.992,
+            }),
+            "int8" => Some(Self {
+                id: "int8",
+                tensor_format: int8_block.clone(),
+                embed_format: int8_block,
+                dense_bpp_override: None,
+                embed_bpp_override: None,
+                quality_factor: 0.990,
+            }),
+            "hint4xl" => Some(Self {
+                id: "hint4xl",
+                tensor_format: TensorFormat::custom_block(Hint4XlBlockQuant),
+                embed_format: TensorFormat::mxfp8(),
+                dense_bpp_override: None,
+                embed_bpp_override: None,
+                quality_factor: 0.962,
+            }),
+            "nvfp4-all" => Some(Self {
+                id: "nvfp4-all",
+                tensor_format: TensorFormat::nvfp4(),
+                embed_format: TensorFormat::nvfp4(),
+                dense_bpp_override: None,
+                embed_bpp_override: None,
+                quality_factor: 0.935,
+            }),
+            "q4-g64" => Some(Self {
+                id: "q4-g64",
+                tensor_format: TensorFormat::q4_g64(),
+                embed_format: TensorFormat::q4_g64(),
+                dense_bpp_override: None,
+                embed_bpp_override: None,
+                quality_factor: 0.945,
+            }),
+            // Standard "nvfp4" quantizes main dense matmuls to 4.5-bit NVFP4 while retaining
+            // embeddings and sensitive norms/routers in higher precision.
+            "nvfp4" => Some(Self {
+                id: "nvfp4",
+                tensor_format: TensorFormat::nvfp4(),
+                embed_format: TensorFormat::bf16(),
+                dense_bpp_override: Some(0.62),
+                embed_bpp_override: Some(1.65),
+                quality_factor: 0.945,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Resolves `name`, defaulting to `"nvfp4"` for unknown legacy labels.
+    #[must_use]
+    pub fn resolve_or_default(name: &str) -> Self {
+        Self::resolve(name).unwrap_or_else(|| Self::resolve("nvfp4").expect("nvfp4 descriptor"))
+    }
+
+    /// Effective bytes per parameter derived directly from [`TensorFormat::effective_bytes_per_elem`].
+    #[must_use]
+    pub fn effective_bpp(&self) -> f64 {
+        self.tensor_format.effective_bytes_per_elem()
+    }
+
+    /// Effective `(dense_bpp, embed_bpp)` pair for the dense trunk and token embeddings.
+    #[must_use]
+    pub fn dense_and_embed_bpp(&self) -> (f64, f64) {
+        let dense = self
+            .dense_bpp_override
+            .unwrap_or_else(|| self.effective_bpp());
+        let embed = self
+            .embed_bpp_override
+            .unwrap_or_else(|| self.embed_format.effective_bytes_per_elem());
+        (dense, embed)
+    }
+
+    /// Returns `true` if backed by a [`ScaleTransform::Custom`] block quantizer with `id`.
+    #[must_use]
+    pub fn is_custom_quant(&self, id: &str) -> bool {
+        matches!(&self.tensor_format.scaling, ScaleTransform::Custom(c) if c.id() == id)
+    }
+
+    /// Returns `true` if the payload scalar element is sub-byte (`< 8` bits).
+    #[must_use]
+    pub fn is_sub_byte(&self) -> bool {
+        self.tensor_format.element.total_bits() < 8
+    }
+
+    /// Returns `true` if the payload scalar element is `FP4 E2M1` (NVFP4).
+    #[must_use]
+    pub fn is_fp4(&self) -> bool {
+        self.tensor_format.element == NumberFormat::FP4_E2M1
+    }
+
+    /// Returns `true` if the payload scalar element is `FP8 E4M3`.
+    #[must_use]
+    pub fn is_fp8(&self) -> bool {
+        self.tensor_format.element == NumberFormat::FP8_E4M3
+    }
+
+    /// Returns `true` if the payload scalar element is an 8-bit integer (`I8`/`U8`).
+    #[must_use]
+    pub const fn is_int8(&self) -> bool {
+        matches!(
+            self.tensor_format.element,
+            NumberFormat::Int { bits: 8, .. }
+        )
     }
 }
 
-/// Bytes per parameter for routed MoE expert weights in a single quantization format.
-fn routed_expert_bpp(experts_format: &str) -> f64 {
-    match experts_format {
-        "bf16" => 2.0,
-        "fp8" | "int8" => 1.03125,
-        "hint4xl" => 0.578_125,
-        _ => 0.5625,
+/// Resolves KV-cache mode onto `(device_format_opt, host_format_opt, quality_factor)`.
+fn resolve_kv_mode_formats(kv_mode: &str) -> (Option<TensorFormat>, Option<TensorFormat>, f64) {
+    let fp8_kv = TensorFormat::block_scaled(NumberFormat::FP8_E4M3, 32, NumberFormat::F16, true);
+    match kv_mode {
+        "fp8-host" => (None, Some(fp8_kv), 0.992),
+        "nvfp4-host" => (None, Some(TensorFormat::nvfp4()), 0.960),
+        "fp8" => (Some(fp8_kv), None, 0.992),
+        "bf16" => (Some(TensorFormat::bf16()), None, 1.000),
+        _ => (Some(TensorFormat::bf16()), None, 0.985),
     }
 }
 
-fn lm_head_bytes_per_param(lm_head_format: &str) -> f64 {
-    match lm_head_format {
-        "bf16" => 2.0,
-        "fp8" | "int8" => 1.03125,
-        _ => 0.5625,
+/// Resolves GDN recurrent state format onto its [`TensorFormat`].
+fn resolve_gdn_state_format(gdn_state: &str) -> TensorFormat {
+    if gdn_state == "fp8" {
+        TensorFormat::block_scaled(NumberFormat::FP8_E4M3, 32, NumberFormat::F16, true)
+    } else {
+        TensorFormat::f16()
     }
 }
 
-/// Relative single-component quantization fidelity in `(0.0, 1.0]`, ordered by empirical
-/// teacher-forced KLD vs BF16 (`bf16 > fp8 >= int8 > hint4xl > nvfp4/q4-g64 > nvfp4-all`).
-fn format_quality_factor(fmt: &str) -> f64 {
-    match fmt {
-        "bf16" => 1.000,
-        "fp8" => 0.992,
-        "int8" => 0.990,
-        "hint4xl" => 0.962,
-        "nvfp4-all" => 0.935,
-        // "nvfp4", "q4-g64", and other 4-bit block-scaled formats
-        _ => 0.945,
+/// Resolves sparse-attention indexer format onto its [`TensorFormat`].
+fn resolve_indexer_format(indexer: &str) -> TensorFormat {
+    if indexer == "fp8" {
+        TensorFormat::mxfp8()
+    } else {
+        TensorFormat::bf16()
     }
 }
 
 /// Component-weighted quantization fidelity score (`0.0..=100.0`, `100.0` = all BF16).
 fn estimate_quality_score(
     model: &ModelMemoryProfile,
-    dense_format: &str,
-    experts_format: &str,
-    lm_head_format: &str,
-    kv_mode: &str,
+    dense_desc: &SolverFormatDescriptor,
+    experts_desc: &SolverFormatDescriptor,
+    lm_head_desc: &SolverFormatDescriptor,
+    kv_q: f64,
 ) -> f64 {
-    let kv_q = match kv_mode {
-        "bf16" => 1.000,
-        "fp8" | "fp8-host" => 0.992,
-        "nvfp4-host" => 0.960,
-        _ => 0.985,
-    };
-    let dense_q = format_quality_factor(dense_format);
-    let lm_q = format_quality_factor(lm_head_format);
+    let dense_q = dense_desc.quality_factor;
+    let lm_q = lm_head_desc.quality_factor;
     let score = if model.num_moe_layers > 0 {
-        let exp_q = format_quality_factor(experts_format);
+        let exp_q = experts_desc.quality_factor;
         0.40 * exp_q + 0.40 * dense_q + 0.15 * lm_q + 0.05 * kv_q
     } else {
         0.80 * dense_q + 0.15 * lm_q + 0.05 * kv_q
@@ -1068,37 +1202,42 @@ fn estimate_quality_score(
     (score * 100.0).clamp(0.0, 100.0)
 }
 
-/// Relative decode memory-bandwidth realization factor for a single weight precision on `target`.
-fn format_decode_bw_factor(target: &TargetSpec, fmt: &str) -> f64 {
+/// Relative decode memory-bandwidth realization factor for a [`SolverFormatDescriptor`] on `target`.
+fn format_decode_bw_factor(target: &TargetSpec, desc: &SolverFormatDescriptor) -> f64 {
     if target.arch == TargetArch::Metal {
-        return match fmt {
-            "q4-g64" | "nvfp4" | "nvfp4-all" | "hint4xl" => 0.72,
-            "fp8" | "int8" => 0.74,
-            _ => 0.78,
+        return if desc.is_sub_byte() {
+            0.72
+        } else if desc.tensor_format.element.total_bits() <= 8 {
+            0.74
+        } else {
+            0.78
         };
     }
-    match fmt {
-        // On 1.79 TB/s Blackwell GDDR7, HINT4XL dp4a+WHT ALU trims ~16% off expert DRAM efficiency;
-        // on Ada/Ampere GDDR6X it is fully DRAM-bound.
-        "hint4xl" if target.arch == TargetArch::CudaSm120a => 0.84,
-        "nvfp4" | "nvfp4-all" if target.arch == TargetArch::CudaSm120a => 0.94,
-        "nvfp4" | "nvfp4-all" => 0.97,
-        _ => 1.00,
+    // On 1.79 TB/s Blackwell GDDR7, HINT4XL dp4a+WHT ALU trims ~16% off expert DRAM efficiency;
+    // on Ada/Ampere GDDR6X it is fully DRAM-bound.
+    if desc.is_custom_quant("hint4xl") && target.arch == TargetArch::CudaSm120a {
+        0.84
+    } else if desc.is_fp4() && target.arch == TargetArch::CudaSm120a {
+        0.94
+    } else if desc.is_fp4() {
+        0.97
+    } else {
+        1.00
     }
 }
 
 fn gpu_bw_efficiency(
     target: &TargetSpec,
-    dense_format: &str,
-    experts_format: &str,
+    dense_desc: &SolverFormatDescriptor,
+    experts_desc: &SolverFormatDescriptor,
     routed_share: f64,
 ) -> f64 {
     if target.arch.is_cpu() {
         return target.cpu_simd.gemv_bw_efficiency();
     }
     let routed_w = routed_share.clamp(0.0, 1.0);
-    let dense_f = format_decode_bw_factor(target, dense_format);
-    let routed_f = format_decode_bw_factor(target, experts_format);
+    let dense_f = format_decode_bw_factor(target, dense_desc);
+    let routed_f = format_decode_bw_factor(target, experts_desc);
     let blended_fmt = dense_f * (1.0 - routed_w) + routed_f * routed_w;
     if target.arch == TargetArch::Metal {
         return blended_fmt;
@@ -1117,58 +1256,92 @@ fn gpu_bw_efficiency(
     arch_sustained * blended_fmt
 }
 
-/// Effective sustained prefill TFLOP/s for a single weight quantization format on `target`.
-fn format_prefill_eff_tflops(target: &TargetSpec, fmt: &str, is_routed: bool) -> f64 {
+/// Effective sustained prefill TFLOP/s for a [`SolverFormatDescriptor`] on `target`.
+fn format_prefill_eff_tflops(
+    target: &TargetSpec,
+    desc: &SolverFormatDescriptor,
+    is_routed: bool,
+) -> f64 {
     use crate::{cost_model::peak_tflops_for, dsl::MmaInst};
 
+    let is_hint4xl = desc.is_custom_quant("hint4xl");
+    let is_fp4 = desc.is_fp4();
+    let is_int8 = desc.is_int8();
+    let is_fp8 = desc.is_fp8();
+
     let (peak, mfu) = match target.arch {
-        TargetArch::CudaSm120a => match fmt {
-            "nvfp4" | "nvfp4-all" if target.native_fp4_mma => (
-                peak_tflops_for(target, MmaInst::CudaMxf4Nvf4Sm120),
-                if is_routed { 0.155 } else { 0.165 },
-            ),
-            "hint4xl" => (peak_tflops_for(target, MmaInst::CudaM16n8k32Int8), 0.255),
-            "int8" => (peak_tflops_for(target, MmaInst::CudaM16n8k32Int8), 0.275),
-            "fp8" => (
-                peak_tflops_for(target, MmaInst::CudaM16n8k32Fp8F16Accum),
-                0.295,
-            ),
-            _ => (peak_tflops_for(target, MmaInst::CudaM16n8k16Bf16), 0.36),
-        },
-        TargetArch::CudaSm90a => match fmt {
-            "hint4xl" | "int8" => (peak_tflops_for(target, MmaInst::CudaM16n8k32Int8), 0.24),
-            _ => (peak_tflops_for(target, MmaInst::CudaWgmmaSm90), 0.26),
-        },
-        TargetArch::CudaSm89 => match fmt {
-            "hint4xl" | "int8" => (peak_tflops_for(target, MmaInst::CudaM16n8k32Int8), 0.186),
-            "nvfp4" | "nvfp4-all" | "fp8" => (
-                peak_tflops_for(target, MmaInst::CudaM16n8k32Fp8F16Accum),
-                0.185,
-            ),
-            _ => (peak_tflops_for(target, MmaInst::CudaM16n8k16Bf16), 0.34),
-        },
-        TargetArch::CudaSm86 => match fmt {
+        TargetArch::CudaSm120a => {
+            if is_fp4 && target.native_fp4_mma {
+                (
+                    peak_tflops_for(target, MmaInst::CudaMxf4Nvf4Sm120),
+                    if is_routed { 0.155 } else { 0.165 },
+                )
+            } else if is_hint4xl {
+                (peak_tflops_for(target, MmaInst::CudaM16n8k32Int8), 0.255)
+            } else if is_int8 {
+                (peak_tflops_for(target, MmaInst::CudaM16n8k32Int8), 0.275)
+            } else if is_fp8 {
+                (
+                    peak_tflops_for(target, MmaInst::CudaM16n8k32Fp8F16Accum),
+                    0.295,
+                )
+            } else {
+                (peak_tflops_for(target, MmaInst::CudaM16n8k16Bf16), 0.36)
+            }
+        }
+        TargetArch::CudaSm90a => {
+            if is_hint4xl || is_int8 {
+                (peak_tflops_for(target, MmaInst::CudaM16n8k32Int8), 0.24)
+            } else {
+                (peak_tflops_for(target, MmaInst::CudaWgmmaSm90), 0.26)
+            }
+        }
+        TargetArch::CudaSm89 => {
+            if is_hint4xl || is_int8 {
+                (peak_tflops_for(target, MmaInst::CudaM16n8k32Int8), 0.186)
+            } else if is_fp4 || is_fp8 {
+                (
+                    peak_tflops_for(target, MmaInst::CudaM16n8k32Fp8F16Accum),
+                    0.185,
+                )
+            } else {
+                (peak_tflops_for(target, MmaInst::CudaM16n8k16Bf16), 0.34)
+            }
+        }
+        TargetArch::CudaSm86 => {
             // Ampere GA102: INT8 TC is 284 TOP/s (2x FP16-F16, 4x BF16-F32).
-            "hint4xl" => (peak_tflops_for(target, MmaInst::CudaM16n8k32Int8), 0.250),
-            "int8" => (peak_tflops_for(target, MmaInst::CudaM16n8k32Int8), 0.220),
-            "fp8" => (
-                peak_tflops_for(target, MmaInst::CudaM16n8k16F16Accum),
-                0.300,
-            ),
-            "nvfp4" | "nvfp4-all" => (
-                peak_tflops_for(target, MmaInst::CudaM16n8k16F16Accum),
-                0.250,
-            ),
-            _ => (peak_tflops_for(target, MmaInst::CudaM16n8k16Bf16), 0.35),
-        },
-        TargetArch::CudaSm80 => match fmt {
-            "hint4xl" | "int8" => (peak_tflops_for(target, MmaInst::CudaM16n8k32Int8), 0.22),
-            _ => (peak_tflops_for(target, MmaInst::CudaM16n8k16F16Accum), 0.28),
-        },
-        TargetArch::CudaSm75 => match fmt {
-            "hint4xl" | "int8" => (peak_tflops_for(target, MmaInst::CudaM8n8k16Int8), 0.18),
-            _ => (peak_tflops_for(target, MmaInst::CudaM16n8k8F16Accum), 0.24),
-        },
+            if is_hint4xl {
+                (peak_tflops_for(target, MmaInst::CudaM16n8k32Int8), 0.250)
+            } else if is_int8 {
+                (peak_tflops_for(target, MmaInst::CudaM16n8k32Int8), 0.220)
+            } else if is_fp8 {
+                (
+                    peak_tflops_for(target, MmaInst::CudaM16n8k16F16Accum),
+                    0.300,
+                )
+            } else if is_fp4 {
+                (
+                    peak_tflops_for(target, MmaInst::CudaM16n8k16F16Accum),
+                    0.250,
+                )
+            } else {
+                (peak_tflops_for(target, MmaInst::CudaM16n8k16Bf16), 0.35)
+            }
+        }
+        TargetArch::CudaSm80 => {
+            if is_hint4xl || is_int8 {
+                (peak_tflops_for(target, MmaInst::CudaM16n8k32Int8), 0.22)
+            } else {
+                (peak_tflops_for(target, MmaInst::CudaM16n8k16F16Accum), 0.28)
+            }
+        }
+        TargetArch::CudaSm75 => {
+            if is_hint4xl || is_int8 {
+                (peak_tflops_for(target, MmaInst::CudaM8n8k16Int8), 0.18)
+            } else {
+                (peak_tflops_for(target, MmaInst::CudaM16n8k8F16Accum), 0.24)
+            }
+        }
         TargetArch::Metal => (peak_tflops_for(target, MmaInst::MetalSimdgroup8x8), 0.28),
         TargetArch::VulkanCoopMat => (peak_tflops_for(target, MmaInst::VulkanCoopMat16x16), 0.22),
         TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => {
@@ -1179,12 +1352,12 @@ fn format_prefill_eff_tflops(target: &TargetSpec, fmt: &str, is_routed: bool) ->
 }
 
 /// Estimates 4K-prompt prefill throughput in tokens/sec by summing independent component compute
-/// times for routed MoE experts (`experts_format`), dense trunk (`dense_format`), and attention.
+/// times for routed MoE experts (`experts_desc`), dense trunk (`dense_desc`), and attention.
 fn estimate_prefill_tok_s(
     target: &TargetSpec,
     model: &ModelMemoryProfile,
-    dense_format: &str,
-    experts_format: &str,
+    dense_desc: &SolverFormatDescriptor,
+    experts_desc: &SolverFormatDescriptor,
     offload_layers: usize,
     is_dense_offload: bool,
 ) -> f64 {
@@ -1212,9 +1385,10 @@ fn estimate_prefill_tok_s(
         * (model.head_dim as f64)
         * (attn_window * 0.5);
 
-    let routed_rate = format_prefill_eff_tflops(target, experts_format, true) * 1e12;
-    let dense_rate = format_prefill_eff_tflops(target, dense_format, false) * 1e12;
-    let attn_rate = format_prefill_eff_tflops(target, "fp8", false) * 1e12;
+    let attn_desc = SolverFormatDescriptor::resolve("fp8").expect("fp8 descriptor");
+    let routed_rate = format_prefill_eff_tflops(target, experts_desc, true) * 1e12;
+    let dense_rate = format_prefill_eff_tflops(target, dense_desc, false) * 1e12;
+    let attn_rate = format_prefill_eff_tflops(target, &attn_desc, false) * 1e12;
     let compute_time_s = prefill_seq
         * (routed_flops_per_tok / routed_rate
             + dense_flops_per_tok / dense_rate
@@ -1222,8 +1396,8 @@ fn estimate_prefill_tok_s(
 
     // Account for PCIe/DDR weight streaming overhead during prefill when layers are offloaded.
     let offload_time_s = if offload_layers > 0 && !target.unified_memory {
-        let (dense_bpp, _) = dense_weight_bpp(dense_format);
-        let routed_bpp = routed_expert_bpp(experts_format);
+        let (dense_bpp, _) = dense_desc.dense_and_embed_bpp();
+        let routed_bpp = experts_desc.effective_bpp();
         let bytes_per_layer = if is_dense_offload {
             (model.dense_params as f64 / model.num_layers.max(1) as f64) * dense_bpp
         } else {
@@ -1295,9 +1469,12 @@ pub fn evaluate_candidate(
     let cold_miss_frac = 1.0 - zipf_hit;
 
     let eff_experts_format = cfg.experts_format.unwrap_or(cfg.weights_format);
-    let (dense_bpp, embed_bpp) = dense_weight_bpp(cfg.weights_format);
-    let routed_bpp = routed_expert_bpp(eff_experts_format);
-    let lm_bpp = lm_head_bytes_per_param(cfg.lm_head_format);
+    let dense_desc = SolverFormatDescriptor::resolve_or_default(cfg.weights_format);
+    let experts_desc = SolverFormatDescriptor::resolve_or_default(eff_experts_format);
+    let lm_head_desc = SolverFormatDescriptor::resolve_or_default(cfg.lm_head_format);
+    let (dense_bpp, embed_bpp) = dense_desc.dense_and_embed_bpp();
+    let routed_bpp = experts_desc.effective_bpp();
+    let lm_bpp = lm_head_desc.effective_bpp();
 
     // 1. Device VRAM breakdown (GiB)
     let routed_layer_gib = (model.routed_expert_params_per_layer as f64 * routed_bpp) / GIB;
@@ -1326,22 +1503,21 @@ pub fn evaluate_candidate(
             .max(0.0);
     let lm_vram_gib = (model.lm_head_params as f64 * lm_bpp) / GIB;
 
-    let gdn_bpe = if cfg.gdn_state == "fp8" { 1.05 } else { 2.0 };
+    let gdn_bpe = resolve_gdn_state_format(cfg.gdn_state).effective_bytes_per_elem();
     let state_vram_gib =
         (batch as f64 * model.recurrent_state_elems_per_stream as f64 * gdn_bpe) / GIB;
 
     // Per-position KV + sparse indexer bytes across all full-attention layers.
     let kv_elems_per_pos =
         (model.num_full_attn_layers * 2 * model.kv_heads * model.head_dim) as f64;
-    let idx_bpe = if cfg.indexer == "fp8" { 1.03125 } else { 2.0 };
+    let idx_bpe = resolve_indexer_format(cfg.indexer).effective_bytes_per_elem();
     let idx_bytes_per_pos = (model.indexer_elems_per_pos as f64) * idx_bpe;
 
-    let (kv_device_bytes_per_pos, kv_host_bytes_per_pos) = match cfg.kv_mode {
-        "fp8-host" => (idx_bytes_per_pos, kv_elems_per_pos * 1.06),
-        "nvfp4-host" => (idx_bytes_per_pos, kv_elems_per_pos * 0.5625),
-        "fp8" => (kv_elems_per_pos * 1.06 + idx_bytes_per_pos, 0.0),
-        _ => (kv_elems_per_pos * 2.0 + idx_bytes_per_pos, 0.0),
-    };
+    let (kv_dev_fmt, kv_host_fmt, kv_q) = resolve_kv_mode_formats(cfg.kv_mode);
+    let kv_device_bytes_per_pos = idx_bytes_per_pos
+        + kv_dev_fmt.map_or(0.0, |f| kv_elems_per_pos * f.effective_bytes_per_elem());
+    let kv_host_bytes_per_pos =
+        kv_host_fmt.map_or(0.0, |f| kv_elems_per_pos * f.effective_bytes_per_elem());
 
     let kv_vram_gib = (batch as f64 * context_len as f64 * kv_device_bytes_per_pos) / GIB;
     let kv_host_pinned_gib = (batch as f64 * context_len as f64 * kv_host_bytes_per_pos) / GIB;
@@ -1461,7 +1637,7 @@ pub fn evaluate_candidate(
         0.0
     };
     let eff_gpu_bw = (target.hbm_bw_gbs
-        * gpu_bw_efficiency(target, cfg.weights_format, eff_experts_format, routed_share))
+        * gpu_bw_efficiency(target, &dense_desc, &experts_desc, routed_share))
     .max(1.0);
     let t_gpu_bw_ms = (gpu_active_gb / eff_gpu_bw) * 1000.0;
 
@@ -1756,18 +1932,13 @@ pub fn evaluate_candidate(
     let est_prefill_tok_s = estimate_prefill_tok_s(
         target,
         model,
-        cfg.weights_format,
-        eff_experts_format,
+        &dense_desc,
+        &experts_desc,
         offload_layers,
         is_dense_offload,
     );
-    let est_quality_score = estimate_quality_score(
-        model,
-        cfg.weights_format,
-        eff_experts_format,
-        cfg.lm_head_format,
-        cfg.kv_mode,
-    );
+    let est_quality_score =
+        estimate_quality_score(model, &dense_desc, &experts_desc, &lm_head_desc, kv_q);
 
     let plan = SolvedOffloadPlan {
         weights_format: cfg.weights_format.to_owned(),
@@ -1940,14 +2111,14 @@ pub fn solve_offload(req: &SolveRequest) -> anyhow::Result<SolveResult> {
     let mut feasible: Vec<SolvedOffloadPlan> = Vec::new();
 
     for &wf in &weights_formats {
-        let (dense_bpp, _) = dense_weight_bpp(wf);
+        let (dense_bpp, _) = SolverFormatDescriptor::resolve_or_default(wf).dense_and_embed_bpp();
         let dense_layer_gib =
             ((model.dense_params as f64 / model.num_layers.max(1) as f64) * dense_bpp) / GIB;
         let is_dense_model = model.num_moe_layers == 0;
 
         for &ef in &expert_formats {
             let eff_ef = ef.unwrap_or(wf);
-            let routed_bpp = routed_expert_bpp(eff_ef);
+            let routed_bpp = SolverFormatDescriptor::resolve_or_default(eff_ef).effective_bpp();
             // Skip inverted mixed-precision pairs where routed experts are higher precision than dense trunk,
             // unless the user explicitly pinned both axes.
             let both_pinned = req.weights_format.is_some() && req.experts_format.is_some();
@@ -3234,5 +3405,47 @@ mod tests {
                 .iter()
                 .all(|p| p.experts_format.is_none())
         );
+    }
+
+    #[test]
+    fn solver_format_descriptors_back_bpp_with_tensor_format_and_custom_block_quant() {
+        let bf16 = SolverFormatDescriptor::resolve("bf16").expect("bf16");
+        assert_eq!(bf16.tensor_format, TensorFormat::bf16());
+        assert!((bf16.effective_bpp() - 2.0).abs() < 1e-12);
+        assert_eq!(bf16.dense_and_embed_bpp(), (2.0, 2.0));
+
+        let fp8 = SolverFormatDescriptor::resolve("fp8").expect("fp8");
+        assert_eq!(fp8.tensor_format, TensorFormat::mxfp8());
+        assert!(fp8.is_fp8());
+        assert!((fp8.effective_bpp() - 1.03125).abs() < 1e-12);
+
+        let int8 = SolverFormatDescriptor::resolve("int8").expect("int8");
+        assert!(int8.is_int8());
+        assert!(!int8.is_sub_byte());
+        assert!((int8.effective_bpp() - 1.03125).abs() < 1e-12);
+
+        let nvfp4 = SolverFormatDescriptor::resolve("nvfp4").expect("nvfp4");
+        assert_eq!(nvfp4.tensor_format, TensorFormat::nvfp4());
+        assert!(nvfp4.is_fp4());
+        assert!(nvfp4.is_sub_byte());
+        assert!((nvfp4.effective_bpp() - 0.5625).abs() < 1e-12);
+        assert_eq!(nvfp4.dense_and_embed_bpp(), (0.62, 1.65));
+
+        let nvfp4_all = SolverFormatDescriptor::resolve("nvfp4-all").expect("nvfp4-all");
+        assert_eq!(nvfp4_all.dense_and_embed_bpp(), (0.5625, 0.5625));
+
+        let q4_g64 = SolverFormatDescriptor::resolve("q4-g64").expect("q4-g64");
+        assert_eq!(q4_g64.tensor_format, TensorFormat::q4_g64());
+        assert!(q4_g64.is_sub_byte());
+        assert!(!q4_g64.is_fp4());
+        assert!(!q4_g64.is_int8());
+        assert!((q4_g64.effective_bpp() - 0.5625).abs() < 1e-12);
+
+        let hint4xl = SolverFormatDescriptor::resolve("hint4xl").expect("hint4xl");
+        assert!(hint4xl.is_custom_quant("hint4xl"));
+        assert!(hint4xl.is_sub_byte());
+        assert!((hint4xl.effective_bpp() - 0.578_125).abs() < 1e-12);
+        assert_eq!(hint4xl.dense_and_embed_bpp(), (0.578_125, 1.03125));
+        assert!(SolverFormatDescriptor::resolve("unknown-fmt").is_none());
     }
 }
