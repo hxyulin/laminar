@@ -1086,10 +1086,24 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
          #endif\n\
          }}\n\
          \n\
-         __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t bits) {{\n\
+         __device__ __forceinline__ uint32_t e4m3x2_to_f16x2(uint32_t bits) {{\n\
+         #if SIPHON_HAS_FP8_MMA\n\
              const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(\n\
                  static_cast<__nv_fp8x2_storage_t>(bits), __NV_E4M3);\n\
-             const uint32_t u = static_cast<uint32_t>(h.x) | (static_cast<uint32_t>(h.y) << 16);\n\
+             return static_cast<uint32_t>(h.x) | (static_cast<uint32_t>(h.y) << 16);\n\
+         #else\n\
+             uint32_t p;\n\
+             asm(\"prmt.b32 %0, %1, 0, 0x1404;\" : \"=r\"(p) : \"r\"(bits));\n\
+             const uint32_t raw = (p & 0x80008000u) | ((p & 0x7f007f00u) >> 1);\n\
+             const uint32_t scale256 = 0x5c005c00u;\n\
+             const __half2 r = __hmul2(*reinterpret_cast<const __half2*>(&raw),\n\
+                                       *reinterpret_cast<const __half2*>(&scale256));\n\
+             return *reinterpret_cast<const uint32_t*>(&r);\n\
+         #endif\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t bits) {{\n\
+             const uint32_t u = e4m3x2_to_f16x2(bits);\n\
              const uint32_t scaled = ((u & 0x7fff7fffu) >> 3) | (u & 0x80008000u);\n\
              return bf16x2_mul(scaled, 0x77807780u);\n\
          }}\n\
@@ -1228,9 +1242,8 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
          }}\n\
          \n\
          __device__ __forceinline__ float2 e4m3x2_to_float2(uint32_t pair) {{\n\
-             const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(\n\
-                 static_cast<__nv_fp8x2_storage_t>(pair), __NV_E4M3);\n\
-             return __half22float2(__half2(h));\n\
+             const uint32_t u = e4m3x2_to_f16x2(pair);\n\
+             return __half22float2(*reinterpret_cast<const __half2*>(&u));\n\
          }}\n\
          \n\
          __device__ __forceinline__ void decode_e4m3x4(uint32_t w, float* dst) {{\n\
@@ -1270,9 +1283,7 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
          }}\n\
          \n\
          __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2_scaled(uint32_t pair, uint32_t scale_pair) {{\n\
-             const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(\n\
-                 static_cast<__nv_fp8x2_storage_t>(pair), __NV_E4M3);\n\
-             const uint32_t u = static_cast<uint32_t>(h.x) | (static_cast<uint32_t>(h.y) << 16);\n\
+             const uint32_t u = e4m3x2_to_f16x2(pair);\n\
              const uint32_t scaled = ((u & 0x7fff7fffu) >> 3) | (u & 0x80008000u);\n\
              return bf16x2_mul(scaled, scale_pair);\n\
          }}\n\
@@ -1426,8 +1437,14 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
          }}\n\
          \n\
          __device__ __forceinline__ float e4m3_to_f32(uint8_t bits) {{\n\
+         #if SIPHON_HAS_FP8_MMA\n\
              const __half_raw h = __nv_cvt_fp8_to_halfraw(bits, __NV_E4M3);\n\
              return __half2float(__half(h));\n\
+         #else\n\
+             const uint16_t raw = static_cast<uint16_t>((static_cast<uint32_t>(bits & 0x80u) << 8) |\n\
+                                                        (static_cast<uint32_t>(bits & 0x7fu) << 7));\n\
+             return __half2float(__ushort_as_half(raw)) * 256.0f;\n\
+         #endif\n\
          }}\n\
          \n\
          __device__ __forceinline__ float ue8m0_to_f32(uint8_t bits) {{\n\
