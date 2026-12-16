@@ -937,6 +937,24 @@ fn solve_command() -> Command {
                 .help("Include Multi-Token Prediction (MTP) speculative head candidates when supported"),
         )
         .arg(
+            Arg::new("weights")
+                .long("weights")
+                .value_name("FMT")
+                .help("Pin dense trunk weight precision (nvfp4, nvfp4-all, int8, fp8, bf16, q4-g64)"),
+        )
+        .arg(
+            Arg::new("experts")
+                .long("experts")
+                .value_name("FMT")
+                .help("Pin routed MoE expert precision (nvfp4, hint4xl, int8, fp8, bf16, q4-g64)"),
+        )
+        .arg(
+            Arg::new("lm_head")
+                .long("lm-head")
+                .value_name("FMT")
+                .help("Pin output LM-head precision (nvfp4, int8, fp8, bf16)"),
+        )
+        .arg(
             Arg::new("safety_margin")
                 .long("safety-margin")
                 .value_name("F64")
@@ -1225,6 +1243,9 @@ fn main() -> ExitCode {
                 safety_margin_gib: sub_m
                     .remove_one::<f64>("safety_margin")
                     .unwrap_or(graph::DEFAULT_SAFETY_MARGIN_GIB),
+                weights_format: sub_m.remove_one::<String>("weights"),
+                experts_format: sub_m.remove_one::<String>("experts"),
+                lm_head_format: sub_m.remove_one::<String>("lm_head"),
                 json: sub_m.get_flag("json"),
             };
             run_solve(&model, opts)
@@ -2101,6 +2122,9 @@ struct SolveCliOptions {
     allow_dual_bus: bool,
     allow_mtp: bool,
     safety_margin_gib: f64,
+    weights_format: Option<String>,
+    experts_format: Option<String>,
+    lm_head_format: Option<String>,
     json: bool,
 }
 
@@ -2130,6 +2154,9 @@ fn run_solve(model_spec: &str, opts: SolveCliOptions) -> anyhow::Result<()> {
         allow_mtp: opts.allow_mtp,
         allow_dual_bus: opts.allow_dual_bus,
         safety_margin_gib: opts.safety_margin_gib,
+        weights_format: opts.weights_format,
+        experts_format: opts.experts_format,
+        lm_head_format: opts.lm_head_format,
     };
     let mut result = graph::solve_offload(&req)?;
     if opts.json {
@@ -3095,6 +3122,9 @@ mod tests {
                 allow_dual_bus: true,
                 allow_mtp: false,
                 safety_margin_gib: graph::DEFAULT_SAFETY_MARGIN_GIB,
+                weights_format: None,
+                experts_format: None,
+                lm_head_format: None,
                 json: false,
             },
         )
