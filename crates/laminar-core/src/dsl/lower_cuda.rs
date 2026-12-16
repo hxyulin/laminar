@@ -999,6 +999,16 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
              return v;\n\
          }}\n\
          \n\
+         __device__ __forceinline__ float load_global_cg_f32(const float* p) {{\n\
+             float v;\n\
+             asm volatile(\"ld.global.cg.f32 %0, [%1];\" : \"=f\"(v) : \"l\"(p) : \"memory\");\n\
+             return v;\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ void store_global_cg_f32(float* p, float v) {{\n\
+             asm volatile(\"st.global.cg.f32 [%0], %1;\" :: \"l\"(p), \"f\"(v) : \"memory\");\n\
+         }}\n\
+         \n\
          __device__ __forceinline__ void cp_async16_cg(void* dst, const void* src) {{\n\
          #if SIPHON_HAS_AMPERE\n\
              asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16;\" ::\"r\"(smem_addr(dst)), \"l\"(src)\n\
@@ -1784,7 +1794,20 @@ fn emit_quant_gemv(
     };
     let grid_x = (m as u32).div_ceil(rows_per_block) * u32::from(cluster_size.unwrap_or(1));
     let grid_y = grouped_experts.unwrap_or(1) as u32;
-    let grid_z = sched.split_k;
+    let grid_z = if cluster_size.is_some() {
+        1
+    } else {
+        sched.split_k.max(1)
+    };
+    let use_global_split_k = cluster_size.is_none() && grid_z > 1;
+    let splitk_max_m = m.max(1);
+    let splitk_max_y = (grid_y as usize).max(1);
+    let splitk_total_rows = splitk_max_m.saturating_mul(splitk_max_y);
+    let splitk_partials_len = splitk_total_rows.saturating_mul(grid_z as usize);
+    let splitk_barriers_len = (grid_x as usize)
+        .max(1)
+        .saturating_mul(splitk_max_y)
+        .saturating_mul((warps as usize).max(1));
 
     let w_ty = weight_enc.cuda_storage_type();
     let act_ty = act_enc.cuda_storage_type();
@@ -1880,6 +1903,16 @@ fn emit_quant_gemv(
             "siphon_dsl::load_weight_ca(w_vec + idx)"
         }
     };
+
+    if use_global_split_k {
+        let _ = writeln!(
+            out,
+            "\n// Self-contained single-pass global split-K reduction workspace (zero-init .bss,\n\
+             // deterministic summation across k_split_id=0..split_k, barrier reset by final CTA).\n\
+             static __device__ float {sym}_splitk_partials[{splitk_partials_len}];\n\
+             static __device__ uint32_t {sym}_splitk_barriers[{splitk_barriers_len}];"
+        );
+    }
 
     let _ = writeln!(
         out,
@@ -2233,16 +2266,15 @@ fn emit_quant_gemv(
     };
     let epilogue_code = emit_cuda_epilogue(&program.epilogue, &epilogue_ctx);
 
-    let _ = writeln!(
-        out,
-        "    #pragma unroll\n\
-         for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
-             if (!row_live[r]) continue;\n\
-             const int row = row_base + r;\n\
-             float val = siphon_dsl::warp_reduce_sum(acc[r]);"
-    );
-
     if let Some(cguard) = cluster_guard {
+        let _ = writeln!(
+            out,
+            "    #pragma unroll\n\
+             for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                 if (!row_live[r]) continue;\n\
+                 const int row = row_base + r;\n\
+                 float val = siphon_dsl::warp_reduce_sum(acc[r]);"
+        );
         let _ = writeln!(
             out,
             "#if {cguard}\n\
@@ -2300,10 +2332,93 @@ fn emit_quant_gemv(
              siphon_dsl::cluster_barrier_wait();\n\
              #endif"
         );
+    } else if use_global_split_k {
+        let _ = writeln!(
+            out,
+            "    // Stage 4: Self-contained single-pass global split-K reduction.\n\
+             float partial_vals[kRowsPerWarp];\n\
+             #pragma unroll\n\
+             for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                 partial_vals[r] = row_live[r] ? siphon_dsl::warp_reduce_sum(acc[r]) : 0.0f;\n\
+             }}\n\
+             if (k_splits <= 1) {{\n\
+                 #pragma unroll\n\
+                 for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                     if (!row_live[r]) continue;\n\
+                     const int row = row_base + r;\n\
+                     float val = partial_vals[r];\n\
+                     const float outer_scale = outer_preload[r];\n\
+                     (void)outer_scale;\n\
+                     if (lane == 0) {{\n\
+                         const int out_idx = static_cast<int>(expert_row_offset) + row;"
+        );
+        out.push_str(&epilogue_code);
+        let _ = writeln!(
+            out,
+            "                    }}\n\
+                 }}\n\
+             }} else if (row_live[0]) {{\n\
+                 if (lane == 0) {{\n\
+                     constexpr size_t kSplitKMaxSplits = {grid_z};\n\
+                     constexpr size_t kSplitKMaxM = {splitk_max_m};\n\
+                     constexpr size_t kSplitKTotalRows = {splitk_total_rows};\n\
+                     constexpr size_t kSplitKMaxWarps = {splitk_barriers_len};\n\
+                     const size_t splitk_slot_y = static_cast<size_t>(blockIdx.y);\n\
+                     const size_t slot_base = splitk_slot_y * kSplitKMaxM;\n\
+                     const size_t warp_slot = (splitk_slot_y * static_cast<size_t>(gridDim.x) + static_cast<size_t>(blockIdx.x)) * static_cast<size_t>(kWarps) + static_cast<size_t>(warp);\n\
+                     if (warp_slot < kSplitKMaxWarps && static_cast<size_t>(k_split_id) < kSplitKMaxSplits) {{\n\
+                         #pragma unroll\n\
+                         for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                             if (!row_live[r]) continue;\n\
+                             const size_t row_slot = slot_base + static_cast<size_t>(row_base + r);\n\
+                             if (row_slot < kSplitKTotalRows) {{\n\
+                                 const size_t idx = static_cast<size_t>(k_split_id) * kSplitKTotalRows + row_slot;\n\
+                                 siphon_dsl::store_global_cg_f32(&{sym}_splitk_partials[idx], partial_vals[r]);\n\
+                             }}\n\
+                         }}\n\
+                         __threadfence();\n\
+                         const uint32_t arrived = atomicAdd(&{sym}_splitk_barriers[warp_slot], 1u) + 1u;\n\
+                         if (arrived == static_cast<uint32_t>(k_splits)) {{\n\
+                             #pragma unroll\n\
+                             for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                                 if (!row_live[r]) continue;\n\
+                                 const int row = row_base + r;\n\
+                                 const size_t row_slot = slot_base + static_cast<size_t>(row);\n\
+                                 float val = 0.0f;\n\
+                                 if (row_slot < kSplitKTotalRows) {{\n\
+                                     const int eff_splits = (k_splits <= static_cast<int>(kSplitKMaxSplits)) ? k_splits : static_cast<int>(kSplitKMaxSplits);\n\
+                                     for (int s = 0; s < eff_splits; ++s) {{\n\
+                                         const size_t idx = static_cast<size_t>(s) * kSplitKTotalRows + row_slot;\n\
+                                         val += siphon_dsl::load_global_cg_f32(&{sym}_splitk_partials[idx]);\n\
+                                     }}\n\
+                                 }}\n\
+                                 const float outer_scale = outer_preload[r];\n\
+                                 (void)outer_scale;\n\
+                                 const int out_idx = static_cast<int>(expert_row_offset) + row;"
+        );
+        out.push_str(&epilogue_code);
+        let _ = writeln!(
+            out,
+            "                            }}\n\
+                             atomicExch(&{sym}_splitk_barriers[warp_slot], 0u);\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+             }}"
+        );
+        if pdl_enabled && matches!(sched.pdl.trigger, PdlTrigger::BeforeEpilogue) {
+            let _ = writeln!(out, "    __syncthreads();\n    siphon_dsl::pdl_trigger();");
+        }
     } else {
         let _ = writeln!(
             out,
-            "        const float outer_scale = outer_preload[r];\n        (void)outer_scale;"
+            "    #pragma unroll\n\
+             for (int r = 0; r < kRowsPerWarp; ++r) {{\n\
+                 if (!row_live[r]) continue;\n\
+                 const int row = row_base + r;\n\
+                 float val = siphon_dsl::warp_reduce_sum(acc[r]);\n\
+                 const float outer_scale = outer_preload[r];\n\
+                 (void)outer_scale;"
         );
         if pdl_enabled && matches!(sched.pdl.trigger, PdlTrigger::BeforeEpilogue) {
             let _ = writeln!(out, "        siphon_dsl::pdl_trigger();");
@@ -14829,4 +14944,109 @@ fn emit_standalone_harness(out: &mut String, sym: &str) {
          }}\n\
          #endif"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsl::{EpilogueOp, KernelBuilder};
+
+    #[test]
+    fn quant_gemv_split_k_emits_self_contained_deterministic_reduction() {
+        // Baseline split_k=1 must emit zero workspace overhead.
+        let base = KernelBuilder::quant_gemv("gemv_sk1", 512, 2048, QuantEncoding::Nvfp4)
+            .threads(128)
+            .rows_per_warp(4)
+            .split_k(1)
+            .no_pdl()
+            .build()
+            .adapted_for(TargetArch::CudaSm89);
+        let emitted_sk1 = emit_cuda(&base, TargetArch::CudaSm89).expect("emit split_k=1");
+        assert_eq!(emitted_sk1.launch_grid[2], 1);
+        assert!(
+            !emitted_sk1.source.contains("_splitk_partials"),
+            "split_k=1 must not emit split-K workspace"
+        );
+        assert!(
+            !emitted_sk1.source.contains("atomicAdd"),
+            "split_k=1 without atomic epilogue must overwrite output directly"
+        );
+
+        // split_k=2 must emit single-pass global partial reduction + barrier reset and overwrite `out`
+        // (no atomicAdd into `out`), so uninitialized/poisoned `out` buffers match split_k=1.
+        let sk2 = KernelBuilder::quant_gemv("gemv_sk2", 512, 2048, QuantEncoding::Nvfp4)
+            .threads(128)
+            .rows_per_warp(4)
+            .split_k(2)
+            .epilogue(EpilogueOp::ScaleOuter)
+            .no_pdl()
+            .build()
+            .adapted_for(TargetArch::CudaSm89);
+        let emitted_sk2 = emit_cuda(&sk2, TargetArch::CudaSm89).expect("emit split_k=2");
+        assert_eq!(emitted_sk2.launch_grid[2], 2);
+        assert!(
+            emitted_sk2
+                .source
+                .contains("static __device__ float gemv_sk2_splitk_partials[1024];"),
+            "expected 512 * 2 split-K partial slots"
+        );
+        assert!(
+            emitted_sk2
+                .source
+                .contains("static __device__ uint32_t gemv_sk2_splitk_barriers[128];"),
+            "expected grid_x(32) * warps(4) = 128 warp barrier slots"
+        );
+        assert!(
+            emitted_sk2
+                .source
+                .contains("siphon_dsl::store_global_cg_f32")
+        );
+        assert!(
+            emitted_sk2
+                .source
+                .contains("siphon_dsl::load_global_cg_f32")
+        );
+        assert!(emitted_sk2.source.contains("__threadfence();"));
+        assert!(
+            emitted_sk2
+                .source
+                .contains("atomicExch(&gemv_sk2_splitk_barriers[warp_slot], 0u);")
+        );
+        assert!(
+            !emitted_sk2.source.contains("atomicAdd(&out["),
+            "non-accumulating split_k=2 must overwrite out directly rather than atomicAdd into out"
+        );
+
+        // Grouped experts + split_k=4 scales partials & barriers by grid_y (experts).
+        let grouped_sk4 =
+            KernelBuilder::quant_gemv("gemv_moe_sk4", 256, 2048, QuantEncoding::Fp8E4m3)
+                .grouped_experts(8)
+                .threads(128)
+                .rows_per_warp(2)
+                .split_k(4)
+                .no_pdl()
+                .build()
+                .adapted_for(TargetArch::CudaSm89);
+        let emitted_moe =
+            emit_cuda(&grouped_sk4, TargetArch::CudaSm89).expect("emit moe split_k=4");
+        assert_eq!(emitted_moe.launch_grid, [32, 8, 4]);
+        assert!(
+            emitted_moe
+                .source
+                .contains("static __device__ float gemv_moe_sk4_splitk_partials[8192];"),
+            "expected 256 * 8 * 4 = 8192 split-K partial slots"
+        );
+        assert!(
+            emitted_moe
+                .source
+                .contains("static __device__ uint32_t gemv_moe_sk4_splitk_barriers[1024];"),
+            "expected 32 * 8 * 4 = 1024 warp barrier slots"
+        );
+
+        // Bundle containing multiple split_k kernels isolates static __device__ workspaces cleanly.
+        let bundle = emit_cuda_bundle(&[sk2, grouped_sk4], TargetArch::CudaSm89)
+            .expect("emit split-K bundle");
+        assert!(bundle.contains("gemv_sk2_splitk_partials"));
+        assert!(bundle.contains("gemv_moe_sk4_splitk_partials"));
+    }
 }
