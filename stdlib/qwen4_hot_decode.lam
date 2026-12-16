@@ -27,7 +27,7 @@ kernel qwen4_rms_norm_1p<G: dim = 4, H: dim = 2048>(
         mma: none,
     }
 
-    intrinsic cuda(min_sm = 89, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = false) {
         body r#"    const int g = static_cast<int>(blockIdx.x);
     if (g >= total_groups) return;
     siphon_dsl::pdl_trigger();
@@ -146,7 +146,7 @@ kernel qwen4_hc_inject<B: dim = 1, HC: dim = 4, H: dim = 2048>(
         mma: none,
     }
 
-    intrinsic cuda(min_sm = 89, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = false) {
         body r#"    const int r = static_cast<int>(blockIdx.x);
     const int idx = static_cast<int>(blockIdx.y) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
     const int hc_hidden = hc_count * hidden;
@@ -193,7 +193,7 @@ kernel qwen4_hc_inject_rms_norm_1p<B: dim = 1, HC: dim = 4, H: dim = 2048>(
         mma: none,
     }
 
-    intrinsic cuda(min_sm = 89, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = true) {
         body r#"    const int r = static_cast<int>(blockIdx.x);
     const int s = static_cast<int>(blockIdx.y);
     if (r >= rows || s >= hc_count) return;
@@ -360,7 +360,7 @@ kernel qwen4_hc_down_splitk_fp8_rows_t8<B: dim = 1>(
         mma: cuda_m16n8k16_bf16,
     }
 
-    intrinsic cuda(min_sm = 89, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = true) {
         body r#"    const int tile = static_cast<int>(blockIdx.x);
     const int sp = static_cast<int>(blockIdx.y);
     const int row_base = static_cast<int>(blockIdx.z) * 8;
@@ -516,7 +516,7 @@ kernel qwen4_hc_up_mix_fp8_rows<B: dim = 1>(
         mma: cuda_m16n8k16_bf16,
     }
 
-    intrinsic cuda(min_sm = 89, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = true) {
         body r#"    const int d0 = static_cast<int>(blockIdx.x) * 16;
     const int tid = static_cast<int>(threadIdx.x);
     const int s = tid >> 5;
@@ -686,7 +686,7 @@ kernel qwen4_moe_router_gemv_top8_bf16_1row<E: dim = 256, H: dim = 2048, K: dim 
         mma: none,
     }
 
-    intrinsic cuda(min_sm = 89, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = true) {
         body r#"    const int row = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -856,7 +856,7 @@ kernel qwen4_linear_nvfp4_k512_rows<B: dim = 1, N0: dim = 2048>(
         mma: cuda_m16n8k16_bf16,
     }
 
-    intrinsic cuda(min_sm = 89, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = true) {
         helper r#"struct __align__(16) Nvfp4StageBuf8 {
     uint2 w[8][16];
     uint8_t s[8][16];
@@ -1031,7 +1031,7 @@ kernel qwen4_linear_nvfp4_k2048_rows<B: dim = 1, N0: dim = 4096>(
         mma: cuda_m16n8k16_bf16,
     }
 
-    intrinsic cuda(min_sm = 89, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = true) {
         helper r#"struct __align__(16) Nvfp4StageBuf16 {
     uint2 w[16][16];
     uint8_t s[16][16];
@@ -1252,7 +1252,7 @@ kernel qwen4_linear_nvfp4_k4096_rows<B: dim = 1, N0: dim = 2048>(
         mma: cuda_m16n8k16_bf16,
     }
 
-    intrinsic cuda(min_sm = 89, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = true) {
         helper r#"struct __align__(16) Nvfp4StageBuf8 {
     uint2 w[8][16];
     uint8_t s[8][16];
@@ -1438,7 +1438,7 @@ kernel qwen4_shared_gate_up_swiglu_nvfp4_rows<B: dim = 1, I: dim = 512>(
         mma: cuda_m16n8k16_bf16,
     }
 
-    intrinsic cuda(min_sm = 89, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = true) {
         helper r#"struct __align__(16) Nvfp4StageBuf8 {
     uint2 w[8][16];
     uint8_t s[8][16];
@@ -1593,7 +1593,7 @@ kernel qwen4_lm_head_nvfp4_argmax_1row<V: dim = 248320>(
         mma: none,
     }
 
-    intrinsic cuda(min_sm = 89, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = true) {
         body r#"    const int tile = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -1751,7 +1751,7 @@ kernel qwen4_gdn_fused_step_fp8<KH: dim = 16, VH: dim = 32, H: dim = 2048>(
         mma: none,
     }
 
-    intrinsic cuda(min_sm = 89, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = true) {
         body r#"    constexpr int kHeadDim = 128;
     constexpr uint64_t kGdnFp8HeadBytes = 128ull * 128ull + 128ull * sizeof(float);
     const int h = static_cast<int>(blockIdx.x) >> 2;
@@ -2105,7 +2105,7 @@ kernel qwen4_linear_fp8_k2048_warp_rows<B: dim = 1, N0: dim = 2048>(
         mma: cuda_m16n8k16_bf16,
     }
 
-    intrinsic cuda(min_sm = 89, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = true) {
         body r#"    constexpr int K = 2048;
     constexpr int Warps = 2;
     const int g_row0 = static_cast<int>(blockIdx.x) * 16;
@@ -2294,7 +2294,7 @@ kernel qwen4_qsa_attention_fp8_split_gqa8<B: dim = 1, KVH: dim = 2, QH: dim = 16
         mma: cuda_m16n8k16_bf16,
     }
 
-    intrinsic cuda(min_sm = 89, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = true) {
         body r#"    siphon_dsl::pdl_wait();
     siphon_dsl::pdl_trigger();
     const int r = static_cast<int>(blockIdx.x);
@@ -2651,7 +2651,7 @@ kernel qwen4_qsa_attention_fp8_split_reduce<B: dim = 1, QH: dim = 16>(
         mma: none,
     }
 
-    intrinsic cuda(min_sm = 89, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = true) {
         body r#"    siphon_dsl::pdl_wait();
     siphon_dsl::pdl_trigger();
     const int r = static_cast<int>(blockIdx.x);
@@ -2785,7 +2785,7 @@ kernel qwen4_qsa_prep_kv_fp8<B: dim = 1, QH: dim = 16, KVH: dim = 2>(
         mma: none,
     }
 
-    intrinsic cuda(min_sm = 89, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = true) {
         body r#"    const int r = static_cast<int>(blockIdx.x);
     const int bh = static_cast<int>(blockIdx.y);
     const int d = static_cast<int>(threadIdx.x);
@@ -2908,7 +2908,7 @@ kernel qwen4_qsa_indexer_update_k<B: dim = 1>(
         mma: none,
     }
 
-    intrinsic cuda(min_sm = 89, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = true) {
         body r#"    const int d = static_cast<int>(threadIdx.x);
     if (d >= 128) return;
     const float k_ln = 1.0f + siphon_dsl::bf16_to_f32(k_ln_w[d]);
@@ -2993,7 +2993,7 @@ kernel qwen4_argmax_partials<B: dim = 1>(
         mma: none,
     }
 
-    intrinsic cuda(min_sm = 89, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = true) {
         body r#"    const int r = static_cast<int>(blockIdx.x);
     if (r >= rows) return;
     __shared__ float s_val[8];

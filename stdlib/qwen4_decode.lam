@@ -131,7 +131,7 @@ kernel stdlib_qwen4_experts_down_combine_nvfp4_decode(
         mma: none,
     }
 
-    intrinsic cuda(min_sm = 89, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = true) {
         body r#"    const int d = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const uint32_t* mid_u32 = reinterpret_cast<const uint32_t*>(mid);

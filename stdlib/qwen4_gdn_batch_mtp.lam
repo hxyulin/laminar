@@ -31,7 +31,7 @@ kernel qwen4_gdn_recurrence_batch_fp8<B: dim = 32, KH: dim = 16, VH: dim = 32>(
         mma: none,
     }
 
-    intrinsic cuda(min_sm = 89, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = true) {
         helper r#"__device__ __forceinline__ uint32_t lam_ld_global_cs_u32_gdn(const void* p) {
     uint32_t v;
     asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
@@ -275,7 +275,7 @@ kernel qwen4_gdn_recurrence_verify_record_fp8<R: dim = 8, KH: dim = 16, VH: dim 
         mma: none,
     }
 
-    intrinsic cuda(min_sm = 89, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = true) {
         body r#"    constexpr int kHeadDim = 128;
     constexpr uint64_t kGdnFp8HeadBytes = 128ull * 128ull + 128ull * sizeof(float);
     const int h = static_cast<int>(blockIdx.x) >> 2;
