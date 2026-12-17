@@ -399,7 +399,6 @@ kernel qwen4_experts_combine_shared<N: dim = 1>(
     param rows: i32,
     param top_k: i32,
     param hidden: i32,
-    param width: i32,
 ) {
     grid (1, 1, 1);
     smem 0;
@@ -426,7 +425,7 @@ kernel qwen4_experts_combine_shared<N: dim = 1>(
     if (r >= rows) return;
 
     const float sg = sigmoidf_fast(bf16_to_f32(shared_gate[r]));
-    const int vec8 = width >> 3;
+    const int vec8 = hidden >> 3;
     const uint4* sh_v4 =
         reinterpret_cast<const uint4*>(shared_out + static_cast<size_t>(r) * hidden);
     uint4* out_v4 = reinterpret_cast<uint4*>(out + static_cast<size_t>(r) * hidden);
@@ -438,7 +437,7 @@ kernel qwen4_experts_combine_shared<N: dim = 1>(
         for (int slot = 0; slot < top_k; ++slot) {
             const float w = topk_weights[row_pair_base + slot];
             const uint4 dp = reinterpret_cast<const uint4*>(
-                down_pair + (row_pair_base + slot) * width)[i];
+                down_pair + (row_pair_base + slot) * hidden)[i];
             a0 = fmaf(bf16_lo(dp.x), w, a0);
             a1 = fmaf(bf16_hi(dp.x), w, a1);
             a2 = fmaf(bf16_lo(dp.y), w, a2);
