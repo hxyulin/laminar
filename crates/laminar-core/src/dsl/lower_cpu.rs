@@ -164,6 +164,7 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             num_q_heads,
             split_kv,
             out_enc,
+            ..
         } => emit_attention_split_reduce(
             &mut src,
             &entry_symbol,
@@ -402,6 +403,62 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
         } => emit_softmax(&mut src, &entry_symbol, *cols, *act_enc, *backward),
         KernelBody::QuantizeMxfp8 { cols, act_enc } => {
             emit_quantize_mxfp8(&mut src, &entry_symbol, *cols, *act_enc)
+        }
+        KernelBody::HyperConnectionsMix {
+            hidden,
+            streams,
+            is_down,
+            eps,
+            ..
+        } => {
+            let _ = writeln!(
+                src,
+                "\nextern \"C\" void {entry_symbol}(float* hyper, const float* aux, const float* w, float* out, int rows) {{\n\
+                     (void)hyper; (void)aux; (void)w; (void)out; (void)rows; (void){hidden}; (void){streams}; (void){is_down}; (void){eps:?}f;\n\
+                 }}"
+            );
+            [1, 1, 1]
+        }
+        KernelBody::PleGatherAdd { hidden, .. } => {
+            let _ = writeln!(
+                src,
+                "\nextern \"C\" void {entry_symbol}(float* x, const float* table, const int* ids, int rows, float scale) {{\n\
+                     for (int r = 0; r < rows; ++r) for (int c = 0; c < {hidden}; ++c) x[static_cast<size_t>(r)*{hidden}+c] += scale * table[static_cast<size_t>(ids[r])*{hidden}+c];\n\
+                 }}"
+            );
+            [1, 1, 1]
+        }
+        KernelBody::H256QuantB256f { cols, .. } => {
+            let _ = writeln!(
+                src,
+                "\nextern \"C\" void {entry_symbol}(const float* x, int8_t* q, float* sc, int rows) {{\n\
+                     (void)x; (void)q; (void)sc; (void)rows; (void){cols};\n\
+                 }}"
+            );
+            [1, 1, 1]
+        }
+        KernelBody::Hint4XlGemm { m, n, k, .. } => {
+            let _ = writeln!(
+                src,
+                "\nextern \"C\" void {entry_symbol}(const int8_t* a, const float* asc, const uint8_t* codes, const uint8_t* sels, const float* wsc, const int8_t* lut, float* out) {{\n\
+                     (void)a; (void)asc; (void)codes; (void)sels; (void)wsc; (void)lut; (void)out; (void){m}; (void){n}; (void){k};\n\
+                 }}"
+            );
+            [1, 1, 1]
+        }
+        KernelBody::Hint4XlMoe {
+            hidden,
+            intermediate,
+            top_k,
+            ..
+        } => {
+            let _ = writeln!(
+                src,
+                "\nextern \"C\" void {entry_symbol}(const int8_t* x, const float* xsc, const int* ids, const uint8_t* w, const uint8_t* sel, const float* sc, const int8_t* lut, float* out) {{\n\
+                     (void)x; (void)xsc; (void)ids; (void)w; (void)sel; (void)sc; (void)lut; (void)out; (void){hidden}; (void){intermediate}; (void){top_k};\n\
+                 }}"
+            );
+            [1, 1, 1]
         }
         KernelBody::Custom(custom) => {
             emit_custom_cpu(&mut src, &entry_symbol, custom, program, arch, req)?

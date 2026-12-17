@@ -442,6 +442,9 @@ pub enum KernelBody {
         split_kv: usize,
         /// Final reduced output encoding (`Bf16`, `F16`, `F32`).
         out_enc: QuantEncoding,
+        /// Optional sigmoid output gate applied to the final reduced attention output (`out *= sigmoid(gate)`).
+        #[serde(default)]
+        output_gate: bool,
     },
     /// Tiled causal FlashAttention-style prefill kernel with optional sliding window and softcap.
     AttentionPrefill {
@@ -719,6 +722,62 @@ pub enum KernelBody {
         /// Input activation/weight encoding (`Bf16`, `F16`, `F32`).
         act_enc: QuantEncoding,
     },
+    /// Multi-stream Hyper-Connections up-mix (`H_pre` + fused `(1+w)` RMSNorm) or down-mix (`H_res`/`H_post`).
+    HyperConnectionsMix {
+        /// Hidden dimension (`hidden % 4 == 0`).
+        hidden: usize,
+        /// Number of hyper-connection residual streams (e.g. `4` for Qwen 4).
+        streams: usize,
+        /// `false` = up-mix + fused `(1+w)` RMSNorm; `true` = in-place residual down-mix.
+        #[serde(default)]
+        is_down: bool,
+        /// RMSNorm epsilon (used for up-mix).
+        eps: f32,
+        /// Activation encoding (`Bf16`, `F16`, `F32`).
+        act_enc: QuantEncoding,
+    },
+    /// Per-Layer Embedding (PLE) table gather + scale + in-place residual add.
+    PleGatherAdd {
+        /// Hidden dimension.
+        hidden: usize,
+        /// Activation / table encoding (`Bf16`, `F16`, `F32`).
+        act_enc: QuantEncoding,
+    },
+    /// Randomized 256-point Walsh-Hadamard transform + B256F INT8 block quantizer.
+    H256QuantB256f {
+        /// Row width (`cols % 256 == 0`).
+        cols: usize,
+        /// Input activation encoding (`Bf16`, `F16`, `F32`).
+        act_enc: QuantEncoding,
+    },
+    /// HINT4XL (`L4G16M8-H256-B256F`) 4-bit LUT-quantized INT8 prefill GEMM.
+    Hint4XlGemm {
+        /// Nominal M rows.
+        m: usize,
+        /// Nominal N output columns.
+        n: usize,
+        /// Nominal K reduction dimension (`k % 256 == 0`).
+        k: usize,
+        /// `false` = exact per-256-K B256F scaling; `true` = per-row scaling (single int32 accumulator).
+        #[serde(default)]
+        per_row: bool,
+        /// Output encoding (`Bf16`, `F16`, `F32`).
+        out_enc: QuantEncoding,
+    },
+    /// HINT4XL (`L4G16M8-H256-B256F`) top-k MoE decode (`gate_up` SwiGLU or `down_combine`).
+    Hint4XlMoe {
+        /// Model hidden dimension (`hidden % 256 == 0`).
+        hidden: usize,
+        /// Per-expert intermediate dimension (`intermediate % 256 == 0`).
+        intermediate: usize,
+        /// Active experts per token (`top_k`).
+        top_k: usize,
+        /// `false` = fused Gate+Up+SwiGLU; `true` = Down + weighted combine across `top_k` slots.
+        #[serde(default)]
+        is_down: bool,
+        /// Output encoding (`Bf16`, `F16`, `F32`).
+        out_enc: QuantEncoding,
+    },
     /// Open extension operator carrying typed per-backend inline intrinsics while inheriting
     /// all DSL safety contracts (PDL `__restrict__` hygiene, `__launch_bounds__`, validation).
     Custom(CustomKernelOp),
@@ -756,6 +815,11 @@ impl KernelBody {
             Self::LayerNormBwd { .. } => "layer_norm_bwd",
             Self::Softmax { .. } => "softmax",
             Self::QuantizeMxfp8 { .. } => "quantize_mxfp8",
+            Self::HyperConnectionsMix { .. } => "hyper_connections",
+            Self::PleGatherAdd { .. } => "ple_gather_add",
+            Self::H256QuantB256f { .. } => "h256_quant_b256f",
+            Self::Hint4XlGemm { .. } => "hint4xl_gemm",
+            Self::Hint4XlMoe { .. } => "hint4xl_moe",
             Self::Custom(_) => "custom",
         }
     }
@@ -788,8 +852,12 @@ impl KernelBody {
             | Self::GradClipNorm { act_enc, .. }
             | Self::LayerNorm { act_enc, .. }
             | Self::LayerNormBwd { act_enc, .. }
-            | Self::Softmax { act_enc, .. } => *act_enc,
+            | Self::Softmax { act_enc, .. }
+            | Self::HyperConnectionsMix { act_enc, .. }
+            | Self::PleGatherAdd { act_enc, .. }
+            | Self::H256QuantB256f { act_enc, .. } => *act_enc,
             Self::QuantizeMxfp8 { .. } => QuantEncoding::Mxfp8,
+            Self::Hint4XlGemm { .. } | Self::Hint4XlMoe { .. } => QuantEncoding::Int8,
             Self::AdamWStep { param_enc, .. } => *param_enc,
             Self::Custom(custom) => custom.primary_encoding(),
         }

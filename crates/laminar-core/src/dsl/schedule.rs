@@ -584,7 +584,18 @@ impl TileSchedule {
             | KernelBody::FusedElementwise { .. }
             | KernelBody::EmbedLookup { .. }
             | KernelBody::EmbedBwd { .. }
-            | KernelBody::QuantizeMxfp8 { .. } => 0,
+            | KernelBody::QuantizeMxfp8 { .. }
+            | KernelBody::HyperConnectionsMix { .. }
+            | KernelBody::PleGatherAdd { .. }
+            | KernelBody::H256QuantB256f { .. } => 0,
+            KernelBody::Hint4XlGemm { .. } => 8192 + 512,
+            KernelBody::Hint4XlMoe { is_down, .. } => {
+                if *is_down {
+                    0
+                } else {
+                    4096
+                }
+            }
             KernelBody::RecurrentSsmStep { d_state, .. } => (*d_state) * 4 * 2 + warps * 4,
             KernelBody::RopeQkNormKvWrite { head_dim, .. } => 2 * (*head_dim) * 4 + warps * 8 + 64,
             KernelBody::AttentionBwd { head_dim, .. } => 4 * (*head_dim) * 4 + warps * 8,
@@ -1601,6 +1612,47 @@ fn validate_body_structural(body: &KernelBody) -> anyhow::Result<()> {
             ensure!(
                 *cols > 0 && cols.is_multiple_of(32),
                 "QuantizeMxfp8 cols ({cols}) must be a positive multiple of 32"
+            );
+        }
+        KernelBody::HyperConnectionsMix {
+            hidden,
+            streams,
+            eps,
+            ..
+        } => {
+            ensure!(
+                *hidden > 0 && hidden.is_multiple_of(4) && *streams > 0 && *eps > 0.0,
+                "HyperConnectionsMix requires hidden % 4 == 0 ({hidden}), streams > 0 ({streams}), eps > 0 ({eps})"
+            );
+        }
+        KernelBody::PleGatherAdd { hidden, .. } => {
+            ensure!(*hidden > 0, "PleGatherAdd hidden ({hidden}) must be > 0");
+        }
+        KernelBody::H256QuantB256f { cols, .. } => {
+            ensure!(
+                *cols > 0 && cols.is_multiple_of(256),
+                "H256QuantB256f cols ({cols}) must be a positive multiple of 256"
+            );
+        }
+        KernelBody::Hint4XlGemm { m, n, k, .. } => {
+            ensure!(
+                *m > 0 && *n > 0 && *k > 0 && k.is_multiple_of(256),
+                "Hint4XlGemm requires m>0 ({m}), n>0 ({n}), k % 256 == 0 ({k})"
+            );
+        }
+        KernelBody::Hint4XlMoe {
+            hidden,
+            intermediate,
+            top_k,
+            ..
+        } => {
+            ensure!(
+                *hidden > 0
+                    && hidden.is_multiple_of(256)
+                    && *intermediate > 0
+                    && intermediate.is_multiple_of(256)
+                    && *top_k > 0,
+                "Hint4XlMoe requires hidden ({hidden}) and intermediate ({intermediate}) multiples of 256, top_k > 0 ({top_k})"
             );
         }
         KernelBody::Custom(custom) => {

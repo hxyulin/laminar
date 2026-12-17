@@ -490,12 +490,16 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             num_q_heads,
             split_kv,
             out_enc,
+            output_gate,
         } => {
             out.push_str("    op attention_split_reduce(\n");
             let _ = writeln!(out, "        head_dim = {head_dim},");
             let _ = writeln!(out, "        q_heads = {num_q_heads},");
             let _ = writeln!(out, "        split_kv = {split_kv},");
             let _ = writeln!(out, "        out = {out_enc},");
+            if *output_gate {
+                out.push_str("        output_gate = true,\n");
+            }
             out.push_str("    );\n");
         }
         KernelBody::AttentionPrefill {
@@ -810,6 +814,73 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             let _ = writeln!(out, "        act = {act_enc},");
             out.push_str("    );\n");
         }
+        KernelBody::HyperConnectionsMix {
+            hidden,
+            streams,
+            is_down,
+            eps,
+            act_enc,
+        } => {
+            out.push_str("    op hyper_connections(\n");
+            let _ = writeln!(out, "        hidden = {hidden},");
+            let _ = writeln!(out, "        streams = {streams},");
+            let _ = writeln!(
+                out,
+                "        direction = {},",
+                if *is_down { "down" } else { "up" }
+            );
+            if !*is_down {
+                let _ = writeln!(out, "        eps = {eps:?},");
+            }
+            let _ = writeln!(out, "        act = {act_enc},");
+            out.push_str("    );\n");
+        }
+        KernelBody::PleGatherAdd { hidden, act_enc } => {
+            out.push_str("    op ple_gather_add(\n");
+            let _ = writeln!(out, "        hidden = {hidden},");
+            let _ = writeln!(out, "        act = {act_enc},");
+            out.push_str("    );\n");
+        }
+        KernelBody::H256QuantB256f { cols, act_enc } => {
+            out.push_str("    op h256_quant_b256f(\n");
+            let _ = writeln!(out, "        cols = {cols},");
+            let _ = writeln!(out, "        act = {act_enc},");
+            out.push_str("    );\n");
+        }
+        KernelBody::Hint4XlGemm {
+            m,
+            n,
+            k,
+            per_row,
+            out_enc,
+        } => {
+            out.push_str("    op hint4xl_gemm(\n");
+            let _ = writeln!(out, "        m = {m},");
+            let _ = writeln!(out, "        n = {n},");
+            let _ = writeln!(out, "        k = {k},");
+            let _ = writeln!(out, "        per_row = {per_row},");
+            let _ = writeln!(out, "        out = {out_enc},");
+            out.push_str("    );\n");
+        }
+        KernelBody::Hint4XlMoe {
+            hidden,
+            intermediate,
+            top_k,
+            is_down,
+            out_enc,
+        } => {
+            out.push_str("    op hint4xl_moe(\n");
+            let _ = writeln!(out, "        hidden = {hidden},");
+            let _ = writeln!(out, "        intermediate = {intermediate},");
+            let _ = writeln!(out, "        top_k = {top_k},");
+            let _ = writeln!(
+                out,
+                "        stage = {},",
+                if *is_down { "down_combine" } else { "gate_up" }
+            );
+            let _ = writeln!(out, "        out = {out_enc},");
+            out.push_str("    );\n");
+        }
         KernelBody::Custom(_) => unreachable!("Custom body handled separately"),
     }
 }
@@ -994,6 +1065,7 @@ fn write_intrinsics(out: &mut String, custom: &CustomKernelOp) {
             InlineTarget::MetalMsl {
                 helper_code,
                 body_code,
+                source_loc: _,
             } => {
                 if key == "metal" {
                     out.push_str("    intrinsic metal {\n");

@@ -349,6 +349,7 @@ mod tests {
                     num_q_heads: 24,
                     split_kv: 4,
                     out_enc: QuantEncoding::Bf16,
+                    output_gate: true,
                 },
                 schedule: sched(
                     LoadPolicy::CachedCa,
@@ -358,6 +359,95 @@ mod tests {
                 ),
                 epilogue: Vec::new(),
                 description: "Attention split reduce test".to_owned(),
+                tune_space: None,
+            },
+            KernelProgram {
+                name: "op_hyper_connections_up".to_owned(),
+                body: KernelBody::HyperConnectionsMix {
+                    hidden: 2048,
+                    streams: 4,
+                    is_down: false,
+                    eps: 1e-6,
+                    act_enc: QuantEncoding::Bf16,
+                },
+                schedule: sched(
+                    LoadPolicy::CachedCa,
+                    ReduceScope::Block,
+                    MmaInst::None,
+                    PdlPolicy::disabled(),
+                ),
+                epilogue: Vec::new(),
+                description: "Hyper-Connections up-mix test".to_owned(),
+                tune_space: None,
+            },
+            KernelProgram {
+                name: "op_ple_gather_add".to_owned(),
+                body: KernelBody::PleGatherAdd {
+                    hidden: 2048,
+                    act_enc: QuantEncoding::Bf16,
+                },
+                schedule: sched(
+                    LoadPolicy::CachedCa,
+                    ReduceScope::Warp,
+                    MmaInst::None,
+                    PdlPolicy::disabled(),
+                ),
+                epilogue: Vec::new(),
+                description: "PLE gather-add test".to_owned(),
+                tune_space: None,
+            },
+            KernelProgram {
+                name: "op_h256_quant_b256f".to_owned(),
+                body: KernelBody::H256QuantB256f {
+                    cols: 2048,
+                    act_enc: QuantEncoding::Bf16,
+                },
+                schedule: sched(
+                    LoadPolicy::CachedCa,
+                    ReduceScope::Warp,
+                    MmaInst::None,
+                    PdlPolicy::disabled(),
+                ),
+                epilogue: Vec::new(),
+                description: "H256 FWHT quantizer test".to_owned(),
+                tune_space: None,
+            },
+            KernelProgram {
+                name: "op_hint4xl_gemm".to_owned(),
+                body: KernelBody::Hint4XlGemm {
+                    m: 4096,
+                    n: 4096,
+                    k: 2048,
+                    per_row: true,
+                    out_enc: QuantEncoding::Bf16,
+                },
+                schedule: sched(
+                    LoadPolicy::CachedCa,
+                    ReduceScope::Warp,
+                    MmaInst::None,
+                    PdlPolicy::disabled(),
+                ),
+                epilogue: Vec::new(),
+                description: "HINT4XL GEMM test".to_owned(),
+                tune_space: None,
+            },
+            KernelProgram {
+                name: "op_hint4xl_moe".to_owned(),
+                body: KernelBody::Hint4XlMoe {
+                    hidden: 2048,
+                    intermediate: 512,
+                    top_k: 8,
+                    is_down: true,
+                    out_enc: QuantEncoding::Bf16,
+                },
+                schedule: sched(
+                    LoadPolicy::CachedCa,
+                    ReduceScope::Warp,
+                    MmaInst::None,
+                    PdlPolicy::disabled(),
+                ),
+                epilogue: Vec::new(),
+                description: "HINT4XL MoE down+combine test".to_owned(),
                 tune_space: None,
             },
             KernelProgram {
@@ -1032,6 +1122,92 @@ kernel missing_prelude_test(act x: f32, out y: f32) {
         assert!(
             err.message.contains("unknown prelude `nonexistent`"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn metal_bundle_preludes_line_directives_and_helper_isolation() {
+        let src = r##"
+prelude cuda shared_math {
+    r#"
+namespace shared_math {
+__device__ __forceinline__ float sq(float v) { return v * v; }
+}
+"#;
+}
+
+prelude metal shared_math {
+    r#"
+namespace shared_math {
+static inline float sq(float v) { return v * v; }
+}
+"#;
+}
+
+kernel mtl_k1(
+    act x: f32,
+    out y: f32,
+    param n: u32,
+) {
+    uses shared_math;
+    schedule { threads: 64 }
+    intrinsic metal {
+        helper r#"
+static inline float scale_it(float v) { return v * 2.0f; }
+"#;
+        body r#"
+    if (tid < p.n) {
+        y[tid] = shared_math::sq(scale_it(x[tid]));
+    }
+"#;
+    }
+}
+
+kernel mtl_k2(
+    act x: f32,
+    out y: f32,
+    param n: u32,
+) {
+    uses shared_math;
+    schedule { threads: 64 }
+    intrinsic metal {
+        helper r#"
+static inline float scale_it(float v) { return v + 3.0f; }
+"#;
+        body r#"
+    if (tid < p.n) {
+        y[tid] = shared_math::sq(scale_it(x[tid]));
+    }
+"#;
+    }
+}
+"##;
+        let module =
+            parse_lam_module_with_file(src, "tests/metal_demo.lam").expect("parse metal module");
+        assert_eq!(module.preludes.len(), 2);
+        assert_eq!(module.kernels.len(), 2);
+
+        let bundle = crate::dsl::emit_metal_bundle(&module.kernels).expect("emit metal bundle");
+        assert_eq!(
+            bundle.matches("namespace shared_math").count(),
+            1,
+            "metal prelude must be emitted once and cuda prelude must be skipped:\n{bundle}"
+        );
+        assert!(
+            !bundle.contains("__device__"),
+            "cuda prelude must never leak into metal bundle:\n{bundle}"
+        );
+        assert!(
+            bundle.contains("namespace laminar_k_0") && bundle.contains("namespace laminar_k_1"),
+            "per-kernel helper functions must be isolated into distinct namespaces:\n{bundle}"
+        );
+        assert!(
+            bundle.contains("kernel void mtl_k1(") && bundle.contains("kernel void mtl_k2("),
+            "entry points must remain unmangled at global scope:\n{bundle}"
+        );
+        assert!(
+            bundle.contains("#line ") && bundle.contains("\"tests/metal_demo.lam\""),
+            "metal #line directives must point to tests/metal_demo.lam:\n{bundle}"
         );
     }
 }

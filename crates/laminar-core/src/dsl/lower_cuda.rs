@@ -136,15 +136,27 @@ fn emit_needed_preludes(out: &mut String, programs: &[KernelProgram]) {
     for prog in programs {
         if let KernelBody::Custom(custom) = &prog.body {
             for name in &custom.uses_preludes {
-                if emitted_custom.insert(name.clone())
-                    && let Some(code) = custom.preludes.get(name)
+                let qualified = format!("cuda::{name}");
+                let resolved = custom
+                    .preludes
+                    .get(&qualified)
+                    .or_else(|| custom.preludes.get(name));
+                if let Some(code) = resolved
+                    && emitted_custom.insert(name.clone())
                 {
                     let _ = writeln!(out, "\n// --- Laminar prelude: {name} ---\n{code}");
                 }
             }
-            for (name, code) in &custom.preludes {
-                if emitted_custom.insert(name.clone()) {
-                    let _ = writeln!(out, "\n// --- Laminar prelude: {name} ---\n{code}");
+            for (key, code) in &custom.preludes {
+                let bare = if let Some(rest) = key.strip_prefix("cuda::") {
+                    rest
+                } else if key.contains("::") {
+                    continue;
+                } else {
+                    key.as_str()
+                };
+                if emitted_custom.insert(bare.to_owned()) {
+                    let _ = writeln!(out, "\n// --- Laminar prelude: {bare} ---\n{code}");
                 }
             }
         }
@@ -404,6 +416,7 @@ fn emit_cuda_body(
             num_q_heads,
             split_kv,
             out_enc,
+            ..
         } => emit_attention_split_reduce(
             src,
             entry_symbol,
@@ -784,6 +797,51 @@ fn emit_cuda_body(
         KernelBody::QuantizeMxfp8 { cols, act_enc } => {
             emit_quantize_mxfp8(src, entry_symbol, *cols, *act_enc, program, pdl_enabled)
         }
+        KernelBody::HyperConnectionsMix {
+            hidden,
+            streams,
+            is_down,
+            eps,
+            act_enc,
+        } => emit_hyper_connections_mix_cuda(
+            src,
+            entry_symbol,
+            *hidden,
+            *streams,
+            *is_down,
+            *eps,
+            *act_enc,
+            program,
+        ),
+        KernelBody::PleGatherAdd { hidden, act_enc } => {
+            emit_ple_gather_add_cuda(src, entry_symbol, *hidden, *act_enc, program)
+        }
+        KernelBody::H256QuantB256f { cols, act_enc } => {
+            emit_h256_quant_b256f_cuda(src, entry_symbol, *cols, *act_enc, program)
+        }
+        KernelBody::Hint4XlGemm {
+            m,
+            n,
+            k,
+            per_row,
+            out_enc,
+        } => emit_hint4xl_gemm_cuda(src, entry_symbol, *m, *n, *k, *per_row, *out_enc),
+        KernelBody::Hint4XlMoe {
+            hidden,
+            intermediate,
+            top_k,
+            is_down,
+            out_enc,
+        } => emit_hint4xl_moe_cuda(
+            src,
+            entry_symbol,
+            *hidden,
+            *intermediate,
+            *top_k,
+            *is_down,
+            *out_enc,
+            program,
+        ),
         KernelBody::Custom(custom) => emit_custom_cuda(
             src,
             entry_symbol,
@@ -15508,6 +15566,319 @@ fn emit_standalone_harness(out: &mut String, sym: &str) {
          }}\n\
          #endif"
     );
+}
+
+fn cuda_load_fn(enc: QuantEncoding) -> &'static str {
+    match enc {
+        QuantEncoding::Bf16 => "__bfloat162float",
+        QuantEncoding::F16 => "__half2float",
+        _ => "static_cast<float>",
+    }
+}
+
+fn cuda_store_fn(enc: QuantEncoding) -> &'static str {
+    match enc {
+        QuantEncoding::Bf16 => "__float2bfloat16_rn",
+        QuantEncoding::F16 => "__float2half_rn",
+        _ => "static_cast<float>",
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::if_not_else,
+    reason = "Direct CUDA codegen for declarative HyperConnectionsMix (up-mix first, then down-mix)."
+)]
+fn emit_hyper_connections_mix_cuda(
+    out: &mut String,
+    sym: &str,
+    hidden: usize,
+    streams: usize,
+    is_down: bool,
+    eps: f32,
+    act_enc: QuantEncoding,
+    program: &KernelProgram,
+) -> [u32; 3] {
+    let threads = program.schedule.block_threads.max(32);
+    let ty = act_enc.cuda_storage_type();
+    let load = cuda_load_fn(act_enc);
+    let store = cuda_store_fn(act_enc);
+    if !is_down {
+        let _ = writeln!(
+            out,
+            "\nextern \"C\" __global__ void {sym}(\n\
+                 const {ty}* __restrict__ hyper, const float* __restrict__ h_pre,\n\
+                 const {ty}* __restrict__ norm_w, {ty}* __restrict__ out_norm,\n\
+                 int rows, int hidden, float eps\n\
+             ) {{\n\
+                 (void){hidden}; (void){eps:?}f;\n\
+                 int row = blockIdx.x; if (row >= rows) return;\n\
+                 constexpr int kStreams = {streams};\n\
+                 const {ty}* hb = hyper + static_cast<size_t>(row) * kStreams * hidden;\n\
+                 __shared__ float s_sum[32];\n\
+                 float sq = 0.0f;\n\
+                 for (int c = threadIdx.x; c < hidden; c += blockDim.x) {{\n\
+                     float m = 0.0f;\n\
+                     for (int s = 0; s < kStreams; ++s) m += {load}(hb[static_cast<size_t>(s) * hidden + c]) * h_pre[row * kStreams + s];\n\
+                     sq += m * m;\n\
+                 }}\n\
+                 for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off);\n\
+                 if ((threadIdx.x & 31) == 0) s_sum[threadIdx.x >> 5] = sq;\n\
+                 __syncthreads();\n\
+                 if (threadIdx.x == 0) {{\n\
+                     float tot = 0.0f; for (int w = 0; w < (int)((blockDim.x + 31) >> 5); ++w) tot += s_sum[w];\n\
+                     s_sum[0] = rsqrtf(tot / float(hidden) + eps);\n\
+                 }}\n\
+                 __syncthreads();\n\
+                 float inv = s_sum[0];\n\
+                 {ty}* dst = out_norm + static_cast<size_t>(row) * hidden;\n\
+                 for (int c = threadIdx.x; c < hidden; c += blockDim.x) {{\n\
+                     float m = 0.0f;\n\
+                     for (int s = 0; s < kStreams; ++s) m += {load}(hb[static_cast<size_t>(s) * hidden + c]) * h_pre[row * kStreams + s];\n\
+                     dst[c] = {store}(m * inv * (1.0f + {load}(norm_w[c])));\n\
+                 }}\n\
+             }}"
+        );
+        [1, 1, 1]
+    } else {
+        let grid_x = (hidden as u32).div_ceil(threads).max(1);
+        let _ = writeln!(
+            out,
+            "\nextern \"C\" __global__ void {sym}(\n\
+                 {ty}* __restrict__ hyper, const {ty}* __restrict__ branch_out,\n\
+                 const float* __restrict__ h_res, const float* __restrict__ h_post,\n\
+                 int rows, int hidden\n\
+             ) {{\n\
+                 constexpr int kStreams = {streams};\n\
+                 int row = blockIdx.y; int c = blockIdx.x * blockDim.x + threadIdx.x;\n\
+                 if (row >= rows || c >= hidden) return;\n\
+                 {ty}* hb = hyper + static_cast<size_t>(row) * kStreams * hidden;\n\
+                 float s_in[kStreams];\n\
+                 for (int s = 0; s < kStreams; ++s) s_in[s] = {load}(hb[static_cast<size_t>(s) * hidden + c]);\n\
+                 float b = {load}(branch_out[static_cast<size_t>(row) * hidden + c]);\n\
+                 const float* hr = h_res + static_cast<size_t>(row) * kStreams * kStreams;\n\
+                 const float* hp = h_post + static_cast<size_t>(row) * kStreams;\n\
+                 for (int s = 0; s < kStreams; ++s) {{\n\
+                     float acc = hp[s] * b;\n\
+                     for (int k = 0; k < kStreams; ++k) acc += hr[s * kStreams + k] * s_in[k];\n\
+                     hb[static_cast<size_t>(s) * hidden + c] = {store}(acc);\n\
+                 }}\n\
+             }}"
+        );
+        [grid_x, 1, 1]
+    }
+}
+
+fn emit_ple_gather_add_cuda(
+    out: &mut String,
+    sym: &str,
+    hidden: usize,
+    act_enc: QuantEncoding,
+    program: &KernelProgram,
+) -> [u32; 3] {
+    let threads = program.schedule.block_threads.max(32);
+    let ty = act_enc.cuda_storage_type();
+    let load = cuda_load_fn(act_enc);
+    let store = cuda_store_fn(act_enc);
+    let grid_x = (hidden as u32).div_ceil(threads).max(1);
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" __global__ void {sym}(\n\
+             {ty}* __restrict__ x, const {ty}* __restrict__ ple_table, const int* __restrict__ ple_ids,\n\
+             int rows, int hidden, float scale\n\
+         ) {{\n\
+             int row = blockIdx.y; int c = blockIdx.x * blockDim.x + threadIdx.x;\n\
+             if (row >= rows || c >= hidden) return;\n\
+             int pid = ple_ids[row];\n\
+             size_t idx = static_cast<size_t>(row) * hidden + c;\n\
+             x[idx] = {store}(fmaf({load}(ple_table[static_cast<size_t>(pid) * hidden + c]), scale, {load}(x[idx])));\n\
+         }}"
+    );
+    [grid_x, 1, 1]
+}
+
+fn emit_h256_quant_b256f_cuda(
+    out: &mut String,
+    sym: &str,
+    cols: usize,
+    act_enc: QuantEncoding,
+    program: &KernelProgram,
+) -> [u32; 3] {
+    let threads = program.schedule.block_threads.max(32);
+    let warps = (threads / 32).max(1);
+    let ty = act_enc.cuda_storage_type();
+    let load = cuda_load_fn(act_enc);
+    let grid_x = ((cols / 256) as u32).div_ceil(warps).max(1);
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" __global__ void {sym}(\n\
+             const {ty}* __restrict__ x_in, int8_t* __restrict__ x_i8, float* __restrict__ x_scales,\n\
+             int rows, int K\n\
+         ) {{\n\
+             int num_hblks = K >> 8; int total = rows * num_hblks;\n\
+             int gb = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);\n\
+             if (gb >= total) return;\n\
+             int lane = threadIdx.x & 31; int row = gb / num_hblks; int hb = gb - row * num_hblks;\n\
+             int k_base = (hb << 8) + (lane << 3);\n\
+             float v[8];\n\
+             for (int i = 0; i < 8; ++i) {{\n\
+                 unsigned long long z = static_cast<unsigned long long>(k_base + i) + 0x9e3779b97f4a7c15ULL;\n\
+                 z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL; z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL; z ^= z >> 31;\n\
+                 v[i] = {load}(x_in[static_cast<size_t>(row) * K + k_base + i]) * ((z & 1ULL) ? -1.0f : 1.0f);\n\
+             }}\n\
+             for (int i = 0; i < 8; i += 2) {{ float a = v[i], b = v[i+1]; v[i] = a+b; v[i+1] = a-b; }}\n\
+             for (int i = 0; i < 8; i += 4) {{ float a0=v[i], b0=v[i+2], a1=v[i+1], b1=v[i+3]; v[i]=a0+b0; v[i+2]=a0-b0; v[i+1]=a1+b1; v[i+3]=a1-b1; }}\n\
+             for (int i = 0; i < 4; ++i) {{ float a = v[i], b = v[i+4]; v[i] = a+b; v[i+4] = a-b; }}\n\
+             for (int m = 1; m < 32; m <<= 1) {{\n\
+                 bool up = (lane & m) != 0;\n\
+                 for (int i = 0; i < 8; ++i) {{ float p = __shfl_xor_sync(0xffffffffu, v[i], m); v[i] = up ? (p - v[i]) : (v[i] + p); }}\n\
+             }}\n\
+             float amax = 0.0f;\n\
+             for (int i = 0; i < 8; ++i) {{ v[i] *= 0.0625f; amax = fmaxf(amax, fabsf(v[i])); }}\n\
+             for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));\n\
+             float inv = (amax > 1e-8f) ? (127.0f / amax) : 0.0f;\n\
+             if (lane == 0) x_scales[gb] = amax / 127.0f;\n\
+             for (int i = 0; i < 8; ++i) x_i8[static_cast<size_t>(row) * K + k_base + i] = static_cast<int8_t>(rintf(v[i] * inv));\n\
+         }}"
+    );
+    [grid_x, 1, 1]
+}
+
+fn emit_hint4xl_gemm_cuda(
+    out: &mut String,
+    sym: &str,
+    m: usize,
+    n: usize,
+    k: usize,
+    per_row: bool,
+    out_enc: QuantEncoding,
+) -> [u32; 3] {
+    let out_ty = out_enc.cuda_storage_type();
+    let store = cuda_store_fn(out_enc);
+    let grid_x = (n as u32).div_ceil(16).max(1);
+    let grid_y = (m as u32).div_ceil(16).max(1);
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" __global__ void {sym}(\n\
+             const int8_t* __restrict__ a_i8, const float* __restrict__ a_scales,\n\
+             const uint8_t* __restrict__ codes, const uint8_t* __restrict__ sels,\n\
+             const float* __restrict__ w_scales, const int8_t* __restrict__ lut_table,\n\
+             {out_ty}* __restrict__ c_out, int M, int N, int K\n\
+         ) {{\n\
+             (void){k}; int c = blockIdx.x * 16 + (threadIdx.x & 15); int r = blockIdx.y * 16 + (threadIdx.x >> 4);\n\
+             if (r >= M || c >= N) return;\n\
+             int num_hblks = K >> 8;\n\
+             float acc = 0.0f;\n\
+             for (int hb = 0; hb < num_hblks; ++hb) {{\n\
+                 int d = 0;\n\
+                 for (int sub = 0; sub < 16; ++sub) {{\n\
+                     int blk = hb * 16 + sub;\n\
+                     int sel = int(sels[static_cast<size_t>(c) * (K >> 4) + blk]) << 4;\n\
+                     for (int j = 0; j < 8; ++j) {{\n\
+                         uint8_t b = codes[static_cast<size_t>(c) * (K >> 1) + blk * 8 + j];\n\
+                         d += int(a_i8[static_cast<size_t>(r) * K + blk * 16 + j * 2]) * int(lut_table[sel | (b & 15)]);\n\
+                         d += int(a_i8[static_cast<size_t>(r) * K + blk * 16 + j * 2 + 1]) * int(lut_table[sel | (b >> 4)]);\n\
+                     }}\n\
+                 }}\n\
+                 acc += float(d) * {};\n\
+             }}\n\
+             c_out[static_cast<size_t>(r) * N + c] = {store}(acc * w_scales[c]);\n\
+         }}",
+        if per_row {
+            "a_scales[r]"
+        } else {
+            "a_scales[static_cast<size_t>(r) * num_hblks + hb]"
+        }
+    );
+    [grid_x, grid_y, 1]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::if_not_else,
+    reason = "Direct CUDA codegen for declarative Hint4XlMoe (gate_up first, then down_combine)."
+)]
+fn emit_hint4xl_moe_cuda(
+    out: &mut String,
+    sym: &str,
+    hidden: usize,
+    intermediate: usize,
+    top_k: usize,
+    is_down: bool,
+    out_enc: QuantEncoding,
+    program: &KernelProgram,
+) -> [u32; 3] {
+    let threads = program.schedule.block_threads.max(32);
+    let warps = (threads / 32).max(1);
+    let out_ty = out_enc.cuda_storage_type();
+    let store = cuda_store_fn(out_enc);
+    if !is_down {
+        let grid_x = (intermediate as u32).div_ceil(warps).max(1);
+        let _ = writeln!(
+            out,
+            "\nextern \"C\" __global__ void {sym}(\n\
+                 const int8_t* __restrict__ x_i8, const float* __restrict__ x_scales,\n\
+                 const int* __restrict__ topk_ids, const uint8_t* __restrict__ w_gu,\n\
+                 const uint8_t* __restrict__ sel_gu, const float* __restrict__ sc_gu,\n\
+                 const int8_t* __restrict__ lut_table, {out_ty}* __restrict__ mid_out,\n\
+                 int hidden, int inter\n\
+             ) {{\n\
+                 (void){hidden}; int slot = blockIdx.y; int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);\n\
+                 if (row >= inter) return; int lane = threadIdx.x & 31; int eid = topk_ids[slot];\n\
+                 size_t g_row = static_cast<size_t>(eid) * 2 * inter + row; size_t u_row = g_row + inter;\n\
+                 float ag = 0.0f, au = 0.0f;\n\
+                 for (int blk = lane; blk < (hidden >> 4); blk += 32) {{\n\
+                     int og = int(sel_gu[g_row * (hidden >> 4) + blk]) << 4;\n\
+                     int ou = int(sel_gu[u_row * (hidden >> 4) + blk]) << 4;\n\
+                     int dg = 0, du = 0;\n\
+                     for (int j = 0; j < 8; ++j) {{\n\
+                         uint8_t bg = w_gu[g_row * (hidden >> 1) + blk * 8 + j];\n\
+                         uint8_t bu = w_gu[u_row * (hidden >> 1) + blk * 8 + j];\n\
+                         int x0 = int(x_i8[blk * 16 + j * 2]), x1 = int(x_i8[blk * 16 + j * 2 + 1]);\n\
+                         dg += x0 * int(lut_table[og | (bg & 15)]) + x1 * int(lut_table[og | (bg >> 4)]);\n\
+                         du += x0 * int(lut_table[ou | (bu & 15)]) + x1 * int(lut_table[ou | (bu >> 4)]);\n\
+                     }}\n\
+                     float xs = x_scales[blk >> 4]; ag += float(dg) * xs; au += float(du) * xs;\n\
+                 }}\n\
+                 for (int off = 16; off > 0; off >>= 1) {{ ag += __shfl_xor_sync(0xffffffffu, ag, off); au += __shfl_xor_sync(0xffffffffu, au, off); }}\n\
+                 if (lane == 0) {{ float g = ag * sc_gu[g_row]; mid_out[static_cast<size_t>(slot) * inter + row] = {store}((g / (1.0f + expf(-g))) * (au * sc_gu[u_row])); }}\n\
+             }}"
+        );
+        [grid_x, top_k as u32, 1]
+    } else {
+        let grid_x = (hidden as u32).div_ceil(warps).max(1);
+        let _ = writeln!(
+            out,
+            "\nextern \"C\" __global__ void {sym}(\n\
+                 const int8_t* __restrict__ mid_i8, const float* __restrict__ mid_scales,\n\
+                 const int* __restrict__ topk_ids, const float* __restrict__ topk_weights,\n\
+                 const uint8_t* __restrict__ w_down, const uint8_t* __restrict__ sel_down,\n\
+                 const float* __restrict__ sc_down, const int8_t* __restrict__ lut_table,\n\
+                 {out_ty}* __restrict__ out_buf, int hidden, int inter, int top_k\n\
+             ) {{\n\
+                 (void){intermediate}; (void){top_k}; int col = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);\n\
+                 if (col >= hidden) return; int lane = threadIdx.x & 31; float total = 0.0f;\n\
+                 int num_hblks = inter >> 8;\n\
+                 for (int slot = 0; slot < top_k; ++slot) {{\n\
+                     int eid = topk_ids[slot]; size_t wr = static_cast<size_t>(eid) * hidden + col;\n\
+                     float acc = 0.0f;\n\
+                     for (int blk = lane; blk < (inter >> 4); blk += 32) {{\n\
+                         int o = int(sel_down[wr * (inter >> 4) + blk]) << 4; int d = 0;\n\
+                         for (int j = 0; j < 8; ++j) {{\n\
+                             uint8_t b = w_down[wr * (inter >> 1) + blk * 8 + j];\n\
+                             d += int(mid_i8[static_cast<size_t>(slot) * inter + blk * 16 + j * 2]) * int(lut_table[o | (b & 15)]);\n\
+                             d += int(mid_i8[static_cast<size_t>(slot) * inter + blk * 16 + j * 2 + 1]) * int(lut_table[o | (b >> 4)]);\n\
+                         }}\n\
+                         acc += float(d) * mid_scales[slot * num_hblks + (blk >> 4)];\n\
+                     }}\n\
+                     total += acc * topk_weights[slot] * sc_down[wr];\n\
+                 }}\n\
+                 for (int off = 16; off > 0; off >>= 1) total += __shfl_xor_sync(0xffffffffu, total, off);\n\
+                 if (lane == 0) out_buf[col] = {store}(total);\n\
+             }}"
+        );
+        [grid_x, 1, 1]
+    }
 }
 
 #[cfg(test)]

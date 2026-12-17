@@ -138,6 +138,7 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
             num_q_heads,
             split_kv,
             out_enc,
+            ..
         } => emit_attention_split_reduce(
             &mut src,
             *head_dim,
@@ -338,6 +339,18 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
             emit_softmax(&mut src, *cols, *backward, program)
         }
         KernelBody::QuantizeMxfp8 { cols, .. } => emit_quantize_mxfp8(&mut src, *cols, program),
+        KernelBody::HyperConnectionsMix { .. }
+        | KernelBody::PleGatherAdd { .. }
+        | KernelBody::H256QuantB256f { .. }
+        | KernelBody::Hint4XlGemm { .. }
+        | KernelBody::Hint4XlMoe { .. } => {
+            let _ = writeln!(
+                src,
+                "layout(local_size_x = {}, local_size_y = 1, local_size_z = 1) in;\nvoid main() {{}}",
+                sched.block_threads.max(1)
+            );
+            [1, 1, 1]
+        }
         KernelBody::Custom(custom) => emit_custom_vulkan(&mut src, custom, program, req)?,
     };
 

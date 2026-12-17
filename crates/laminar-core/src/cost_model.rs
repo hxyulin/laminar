@@ -926,6 +926,7 @@ fn workload_for_body(
             num_q_heads,
             split_kv,
             out_enc,
+            ..
         } => {
             let gx = u32::try_from((*num_q_heads).max(1)).unwrap_or(u32::MAX);
             let gy = u32::try_from(batch).unwrap_or(u32::MAX);
@@ -1406,6 +1407,125 @@ fn workload_for_body(
                 flops: (elems as u64).saturating_mul(4),
                 est_regs: 20,
                 extra_reduce_us: 0.0,
+            }
+        }
+        KernelBody::HyperConnectionsMix {
+            hidden,
+            streams,
+            is_down,
+            act_enc,
+            ..
+        } => {
+            let rows = ctx.batch.max(1);
+            let stream_bytes = quant_encoding_bytes(*act_enc, rows * (*streams) * (*hidden));
+            let branch_bytes = quant_encoding_bytes(*act_enc, rows * (*hidden));
+            let grid_x = if *is_down {
+                (*hidden / 4)
+                    .div_ceil(schedule.block_threads as usize)
+                    .max(1)
+            } else {
+                rows
+            };
+            BodyWorkload {
+                grid_dims: [
+                    u32::try_from(grid_x).unwrap_or(u32::MAX),
+                    if *is_down { rows as u32 } else { 1 },
+                    1,
+                ],
+                bytes_read: stream_bytes + branch_bytes,
+                bytes_written: if *is_down { stream_bytes } else { branch_bytes },
+                flops: (rows * (*streams) * (*hidden) * 2) as u64,
+                est_regs: 28,
+                extra_reduce_us: 0.0,
+            }
+        }
+        KernelBody::PleGatherAdd { hidden, act_enc } => {
+            let rows = ctx.batch.max(1);
+            let row_bytes = quant_encoding_bytes(*act_enc, rows * (*hidden));
+            let grid_x = (*hidden).div_ceil(schedule.block_threads as usize).max(1);
+            BodyWorkload {
+                grid_dims: [grid_x as u32, rows as u32, 1],
+                bytes_read: row_bytes * 2,
+                bytes_written: row_bytes,
+                flops: (rows * (*hidden) * 2) as u64,
+                est_regs: 16,
+                extra_reduce_us: 0.0,
+            }
+        }
+        KernelBody::H256QuantB256f { cols, act_enc } => {
+            let rows = ctx.batch.max(1);
+            let hblks = (rows * (*cols)).div_ceil(256);
+            let warps = (schedule.block_threads as usize / 32).max(1);
+            let grid_x = hblks.div_ceil(warps).max(1);
+            BodyWorkload {
+                grid_dims: [grid_x as u32, 1, 1],
+                bytes_read: quant_encoding_bytes(*act_enc, rows * (*cols)),
+                bytes_written: (rows * (*cols) + hblks * 4) as u64,
+                flops: (rows * (*cols) * 10) as u64,
+                est_regs: 32,
+                extra_reduce_us: 0.0,
+            }
+        }
+        KernelBody::Hint4XlGemm {
+            m, n, k, out_enc, ..
+        } => {
+            let tile_m = usize::try_from(schedule.tile_m).unwrap_or(128).max(1);
+            let tile_n = usize::try_from(schedule.tile_n).unwrap_or(64).max(1);
+            let grid_x = (*n).div_ceil(tile_n).max(1);
+            let grid_y = (*m).div_ceil(tile_m).max(1);
+            let w_bytes = ((*n) * ((*k) / 2 + (*k) / 16) + (*n) * 4) as u64;
+            let a_bytes = ((*m) * (*k) + (*m) * ((*k) / 256) * 4) as u64;
+            BodyWorkload {
+                grid_dims: [grid_x as u32, grid_y as u32, 1],
+                bytes_read: a_bytes + w_bytes,
+                bytes_written: quant_encoding_bytes(*out_enc, (*m) * (*n)),
+                flops: (2u64)
+                    .saturating_mul(*m as u64)
+                    .saturating_mul(*n as u64)
+                    .saturating_mul(*k as u64),
+                est_regs: 64,
+                extra_reduce_us: 0.0,
+            }
+        }
+        KernelBody::Hint4XlMoe {
+            hidden,
+            intermediate,
+            top_k,
+            is_down,
+            out_enc,
+        } => {
+            let warps = (schedule.block_threads as usize / 32).max(1);
+            let rps = (schedule.rows_per_warp as usize).max(1);
+            if *is_down {
+                let grid_x = (*hidden).div_ceil(warps * rps).max(1);
+                let w_bytes =
+                    ((*top_k) * (*hidden) * ((*intermediate) / 2 + (*intermediate) / 16)) as u64;
+                BodyWorkload {
+                    grid_dims: [grid_x as u32, 1, 1],
+                    bytes_read: w_bytes + ((*top_k) * (*intermediate)) as u64,
+                    bytes_written: quant_encoding_bytes(*out_enc, *hidden),
+                    flops: (2u64)
+                        .saturating_mul(*top_k as u64)
+                        .saturating_mul(*hidden as u64)
+                        .saturating_mul(*intermediate as u64),
+                    est_regs: 48,
+                    extra_reduce_us: 0.0,
+                }
+            } else {
+                let grid_x = (*intermediate).div_ceil(warps * rps).max(1);
+                let w_bytes =
+                    ((*top_k) * 2 * (*intermediate) * ((*hidden) / 2 + (*hidden) / 16)) as u64;
+                BodyWorkload {
+                    grid_dims: [grid_x as u32, *top_k as u32, 1],
+                    bytes_read: w_bytes + (*hidden) as u64,
+                    bytes_written: quant_encoding_bytes(*out_enc, (*top_k) * (*intermediate)),
+                    flops: (4u64)
+                        .saturating_mul(*top_k as u64)
+                        .saturating_mul(*hidden as u64)
+                        .saturating_mul(*intermediate as u64),
+                    est_regs: 56,
+                    extra_reduce_us: 0.0,
+                }
             }
         }
         KernelBody::Custom(custom) => {

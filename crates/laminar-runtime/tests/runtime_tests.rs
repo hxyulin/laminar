@@ -445,3 +445,546 @@ fn test_live_metal_fused_elementwise_and_softmax() {
         );
     }
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Live M5 Max Metal bundle, persistent buffer timing, and Metal 4 MPP TiledGemm parity test"
+)]
+fn test_live_metal_bundle_device_buffers_and_metal4_mpp_gemm() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = KernelCache::new(dir.path()).unwrap();
+    if !MetalRuntime::is_available(&cache) {
+        return;
+    }
+    let mtl = MetalRuntime::new(&cache).unwrap();
+    let has_mpp = mtl.supports_metal4_mpp();
+    eprintln!("Metal device: {} (metal4_mpp={has_mpp})", mtl.device_name());
+
+    // 1. Multi-kernel Metal bundle with shared `prelude metal`, colliding `helper` names,
+    //    `#line` directives, persistent unified-memory MetalBuffers, and GPU event timing.
+    let src = r##"
+prelude metal shared_ops {
+    r#"
+namespace shared_ops {
+static inline float sq(float v) { return v * v; }
+}
+"#;
+}
+
+kernel mtl_bundle_a(
+    act x: f32,
+    out y: f32,
+    param n: u32,
+) {
+    uses shared_ops;
+    schedule { threads: 64 }
+    intrinsic metal {
+        helper r#"
+static inline float tweak(float v) { return v * 2.0f; }
+"#;
+        body r#"
+    if (tid < p.n) {
+        y[tid] = shared_ops::sq(tweak(x[tid]));
+    }
+"#;
+    }
+}
+
+kernel mtl_bundle_b(
+    act x: f32,
+    out y: f32,
+    param n: u32,
+) {
+    uses shared_ops;
+    schedule { threads: 64 }
+    intrinsic metal {
+        helper r#"
+static inline float tweak(float v) { return v + 3.0f; }
+"#;
+        body r#"
+    if (tid < p.n) {
+        y[tid] = shared_ops::sq(tweak(x[tid]));
+    }
+"#;
+    }
+}
+"##;
+    let module = laminar_core::lang::parse_lam_module_with_file(src, "tests/live_bundle.lam")
+        .expect("parse bundle");
+    let lib = mtl.compile_bundle(&module.kernels).expect("compile bundle");
+    let pipe_a = mtl.library_pipeline(&lib, "mtl_bundle_a").unwrap();
+    let pipe_b = mtl.library_pipeline(&lib, "mtl_bundle_b").unwrap();
+    assert!(pipe_a.stats().max_total_threads_per_threadgroup >= 64);
+    assert_eq!(pipe_a.stats().thread_execution_width, 32);
+
+    let n = 64usize;
+    let mut buf_x = mtl.alloc_buffer(n * 4).unwrap();
+    let out_first = mtl.alloc_buffer(n * 4).unwrap();
+    let out_second = mtl.alloc_buffer(n * 4).unwrap();
+    let x_vals: Vec<f32> = (0..n).map(|i| (i as f32) * 0.25 - 4.0).collect();
+    for (i, &v) in x_vals.iter().enumerate() {
+        buf_x.as_bytes_mut()[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let params = (n as u32).to_le_bytes();
+    let secs_a = mtl
+        .dispatch_device_buffers(
+            &pipe_a,
+            &[&buf_x, &out_first],
+            &params,
+            [1, 1, 1],
+            [64, 1, 1],
+            4,
+        )
+        .unwrap();
+    let secs_b = mtl
+        .dispatch_device_buffers(
+            &pipe_b,
+            &[&buf_x, &out_second],
+            &params,
+            [1, 1, 1],
+            [64, 1, 1],
+            4,
+        )
+        .unwrap();
+    assert!(secs_a >= 0.0 && secs_b >= 0.0);
+
+    for (i, &x) in x_vals.iter().enumerate() {
+        let ya = f32::from_le_bytes(out_first.as_bytes()[i * 4..(i + 1) * 4].try_into().unwrap());
+        let yb = f32::from_le_bytes(
+            out_second.as_bytes()[i * 4..(i + 1) * 4]
+                .try_into()
+                .unwrap(),
+        );
+        let exp_a = (x * 2.0) * (x * 2.0);
+        let exp_b = (x + 3.0) * (x + 3.0);
+        assert!(
+            (ya - exp_a).abs() < 1e-4,
+            "bundle_a[{i}]: got {ya}, exp {exp_a}"
+        );
+        assert!(
+            (yb - exp_b).abs() < 1e-4,
+            "bundle_b[{i}]: got {yb}, exp {exp_b}"
+        );
+    }
+
+    // 2. Live Metal 4 MPP (`mpp::tensor_ops::matmul2d`) or simdgroup_matrix FP16 TiledGemm
+    //    numerical parity + GPU hardware timing on Apple Silicon.
+    let f32_to_f16_bits = |v: f32| -> u16 {
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xff).cast_signed() - 127 + 15;
+        let mant = bits & 0x007f_ffff;
+        if exp <= 0 {
+            sign
+        } else if exp >= 31 {
+            sign | 0x7c00
+        } else {
+            let exp_u16 = u16::try_from(exp).unwrap_or(0);
+            sign | (exp_u16 << 10) | ((mant >> 13) as u16)
+        }
+    };
+    let f16_bits_to_f32 = |h: u16| -> f32 {
+        let sign = u32::from(h & 0x8000) << 16;
+        let exp = u32::from((h >> 10) & 0x1f);
+        let mant = u32::from(h & 0x03ff);
+        if exp == 0 {
+            if mant == 0 {
+                f32::from_bits(sign)
+            } else {
+                let mut m = mant;
+                let mut e = 127 - 14;
+                while (m & 0x0400) == 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                f32::from_bits(sign | (e << 23) | ((m & 0x03ff) << 13))
+            }
+        } else if exp == 31 {
+            f32::from_bits(sign | 0x7f80_0000 | (mant << 13))
+        } else {
+            f32::from_bits(sign | ((exp + 127 - 15) << 23) | (mant << 13))
+        }
+    };
+    let (m, n_dim, k_dim) = (128usize, 128usize, 128usize);
+    let mut gemm_sched = test_schedule();
+    gemm_sched.block_threads = 128;
+    gemm_sched.tile_m = 64;
+    gemm_sched.tile_n = 64;
+    gemm_sched.tile_k = 32;
+    let gemm_prog = KernelProgram {
+        name: "metal_mpp_gemm_f16".to_owned(),
+        body: KernelBody::TiledGemm {
+            m,
+            n: n_dim,
+            k: k_dim,
+            weight_enc: QuantEncoding::F16,
+            act_enc: QuantEncoding::F16,
+            out_enc: QuantEncoding::F16,
+            trans_a: false,
+            trans_b: true,
+            accumulate: false,
+        },
+        schedule: gemm_sched,
+        epilogue: Vec::new(),
+        tune_space: None,
+        description: "Metal 4 MPP / simdgroup FP16 GEMM".to_owned(),
+    };
+    let gemm_pipe = mtl.compile_program(&gemm_prog).unwrap();
+    let mut mat_a = mtl.alloc_buffer(m * k_dim * 2).unwrap();
+    let mut mat_b = mtl.alloc_buffer(n_dim * k_dim * 2).unwrap();
+    let mat_c = mtl.alloc_buffer(m * n_dim * 2).unwrap();
+    let mat_res = mtl.alloc_buffer(m * n_dim * 2).unwrap();
+    let mut a_f32 = vec![0.0_f32; m * k_dim];
+    let mut b_f32 = vec![0.0_f32; n_dim * k_dim];
+    for (idx, slot) in a_f32.iter_mut().enumerate() {
+        let v = (((idx * 37) % 29) as f32 - 14.0) * 0.03125;
+        let h = f32_to_f16_bits(v);
+        *slot = f16_bits_to_f32(h);
+        mat_a.as_bytes_mut()[idx * 2..(idx + 1) * 2].copy_from_slice(&h.to_le_bytes());
+    }
+    for (idx, slot) in b_f32.iter_mut().enumerate() {
+        let v = (((idx * 53) % 31) as f32 - 15.0) * 0.03125;
+        let h = f32_to_f16_bits(v);
+        *slot = f16_bits_to_f32(h);
+        mat_b.as_bytes_mut()[idx * 2..(idx + 1) * 2].copy_from_slice(&h.to_le_bytes());
+    }
+    let gemm_params: Vec<u8> = [m as u32, n_dim as u32, k_dim as u32]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let gemm_secs = mtl
+        .dispatch_device_buffers(
+            &gemm_pipe,
+            &[&mat_a, &mat_b, &mat_c, &mat_res],
+            &gemm_params,
+            [(n_dim / 64) as u32, (m / 64) as u32, 1],
+            [128, 1, 1],
+            5,
+        )
+        .unwrap();
+    eprintln!(
+        "Metal TiledGemm 128x128x128 F16 (metal4_mpp={has_mpp}): {:.3} us/iter, stats={:?}",
+        (gemm_secs / 5.0) * 1e6,
+        gemm_pipe.stats()
+    );
+    let mut max_err = 0.0_f32;
+    for row in 0..m {
+        for col in 0..n_dim {
+            let mut acc = 0.0_f32;
+            for kk in 0..k_dim {
+                acc += a_f32[row * k_dim + kk] * b_f32[col * k_dim + kk];
+            }
+            let idx = row * n_dim + col;
+            let got = f16_bits_to_f32(u16::from_le_bytes(
+                mat_c.as_bytes()[idx * 2..(idx + 1) * 2].try_into().unwrap(),
+            ));
+            max_err = max_err.max((got - acc).abs());
+        }
+    }
+    assert!(
+        max_err < 1e-2,
+        "Metal TiledGemm FP16 parity error too high: max_err={max_err}"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Live M5 Max Metal 4 MPP quantized NVFP4 + FP8 + BF16 non-aligned parity test"
+)]
+fn test_live_metal4_mpp_quantized_nvfp4_and_fp8_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = KernelCache::new(dir.path()).unwrap();
+    if !MetalRuntime::is_available(&cache) {
+        return;
+    }
+    let mtl = MetalRuntime::new(&cache).unwrap();
+
+    let e2m1_lut: [f32; 16] = [
+        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+    ];
+    let e4m3_to_f32 = |bits: u8| -> f32 {
+        let sign = u32::from(bits & 0x80) << 24;
+        let em = u32::from(bits & 0x7f);
+        if em == 127 {
+            0.0
+        } else if em < 8 {
+            f32::from_bits(sign | (em as f32 * 0.001_953_125_f32).to_bits())
+        } else {
+            f32::from_bits(sign | ((em + 960) << 20))
+        }
+    };
+    let f32_to_bf16 = |v: f32| -> u16 { (v.to_bits() >> 16) as u16 };
+    let bf16_to_f32 = |b: u16| -> f32 { f32::from_bits(u32::from(b) << 16) };
+
+    // Non-multiple-of-tile dimensions (M=77, N=99, K=128) test edge masking + ScaleOuter epilogue.
+    let (m, n_dim, k_dim) = (77usize, 99usize, 128usize);
+    let mut sched = test_schedule();
+    sched.block_threads = 128;
+    sched.tile_m = 64;
+    sched.tile_n = 64;
+    sched.tile_k = 32;
+    sched.mma = MmaInst::MetalSimdgroup8x8;
+
+    // 1. BF16 x NVFP4 + ScaleOuter -> BF16
+    let nvfp4_prog = KernelProgram {
+        name: "metal4_mpp_bf16_nvfp4".to_owned(),
+        body: KernelBody::TiledGemm {
+            m,
+            n: n_dim,
+            k: k_dim,
+            weight_enc: QuantEncoding::Nvfp4,
+            act_enc: QuantEncoding::Bf16,
+            out_enc: QuantEncoding::Bf16,
+            trans_a: false,
+            trans_b: true,
+            accumulate: false,
+        },
+        schedule: sched.clone(),
+        epilogue: vec![laminar_core::dsl::EpilogueOp::ScaleOuter],
+        tune_space: None,
+        description: "Metal 4 MPP BF16 x NVFP4 parity".to_owned(),
+    };
+    let nvfp4_pipe = mtl.compile_program(&nvfp4_prog).unwrap();
+    let mut act_buf = mtl.alloc_buffer(m * k_dim * 2).unwrap();
+    let mut w_buf = mtl.alloc_buffer(n_dim * (k_dim / 2)).unwrap();
+    let out_buf = mtl.alloc_buffer(m * n_dim * 2).unwrap();
+    let res_buf = mtl.alloc_buffer(16).unwrap();
+    let mut param_buf = mtl.alloc_buffer(12).unwrap();
+    let mut scales_buf = mtl.alloc_buffer(n_dim * (k_dim / 16)).unwrap();
+    let mut outer_buf = mtl.alloc_buffer(n_dim * 4).unwrap();
+
+    let params_bytes: Vec<u8> = [m as u32, n_dim as u32, k_dim as u32]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    param_buf.as_bytes_mut().copy_from_slice(&params_bytes);
+
+    let mut a_ref = vec![0.0_f32; m * k_dim];
+    for (idx, slot) in a_ref.iter_mut().enumerate() {
+        let v = (((idx * 29) % 23) as f32 - 11.0) * 0.0625;
+        let b = f32_to_bf16(v);
+        *slot = bf16_to_f32(b);
+        act_buf.as_bytes_mut()[idx * 2..(idx + 1) * 2].copy_from_slice(&b.to_le_bytes());
+    }
+    let mut w_ref = vec![0.0_f32; n_dim * k_dim];
+    let mut outer_ref = vec![0.0_f32; n_dim];
+    for row in 0..n_dim {
+        let s2 = 0.25 + ((row % 7) as f32) * 0.05;
+        outer_ref[row] = s2;
+        outer_buf.as_bytes_mut()[row * 4..(row + 1) * 4].copy_from_slice(&s2.to_le_bytes());
+        for blk in 0..(k_dim / 16) {
+            let sc_bits: u8 = 0x38 + ((row + blk * 3) % 8) as u8;
+            scales_buf.as_bytes_mut()[row * (k_dim / 16) + blk] = sc_bits;
+            let sc = e4m3_to_f32(sc_bits);
+            for j in 0..8 {
+                let lo = ((row * 5 + blk * 7 + j * 3) % 16) as u8;
+                let hi = ((row * 3 + blk * 11 + j * 5 + 1) % 16) as u8;
+                w_buf.as_bytes_mut()[row * (k_dim / 2) + blk * 8 + j] = lo | (hi << 4);
+                w_ref[row * k_dim + blk * 16 + j * 2] = e2m1_lut[usize::from(lo)] * sc;
+                w_ref[row * k_dim + blk * 16 + j * 2 + 1] = e2m1_lut[usize::from(hi)] * sc;
+            }
+        }
+    }
+
+    mtl.dispatch_device_buffers(
+        &nvfp4_pipe,
+        &[
+            &act_buf,
+            &w_buf,
+            &out_buf,
+            &res_buf,
+            &param_buf,
+            &scales_buf,
+            &outer_buf,
+        ],
+        &[],
+        [n_dim.div_ceil(64) as u32, m.div_ceil(64) as u32, 1],
+        [128, 1, 1],
+        1,
+    )
+    .unwrap();
+
+    let mut max_err = 0.0_f32;
+    for r in 0..m {
+        for c in 0..n_dim {
+            let mut acc = 0.0_f32;
+            for kk in 0..k_dim {
+                acc += a_ref[r * k_dim + kk] * w_ref[c * k_dim + kk];
+            }
+            let expected = acc * outer_ref[c];
+            let idx = r * n_dim + c;
+            let got = bf16_to_f32(u16::from_le_bytes(
+                out_buf.as_bytes()[idx * 2..(idx + 1) * 2]
+                    .try_into()
+                    .unwrap(),
+            ));
+            max_err = max_err.max((got - expected).abs());
+        }
+    }
+    eprintln!("Metal 4 MPP BF16 x NVFP4 (77x99x128) max_err={max_err:.5}");
+    assert!(
+        max_err < 0.25,
+        "Metal 4 MPP BF16 x NVFP4 parity failed: max_err={max_err}"
+    );
+
+    // 2. BF16 x FP8_E4M3 + ScaleOuter -> F32
+    let fp8_prog = KernelProgram {
+        name: "metal4_mpp_bf16_fp8".to_owned(),
+        body: KernelBody::TiledGemm {
+            m,
+            n: n_dim,
+            k: k_dim,
+            weight_enc: QuantEncoding::Fp8E4m3,
+            act_enc: QuantEncoding::Bf16,
+            out_enc: QuantEncoding::F32,
+            trans_a: false,
+            trans_b: true,
+            accumulate: false,
+        },
+        schedule: sched,
+        epilogue: vec![laminar_core::dsl::EpilogueOp::ScaleOuter],
+        tune_space: None,
+        description: "Metal 4 MPP BF16 x FP8 parity".to_owned(),
+    };
+    let fp8_pipe = mtl.compile_program(&fp8_prog).unwrap();
+    let mut fp8_w = mtl.alloc_buffer(n_dim * k_dim).unwrap();
+    let fp8_out = mtl.alloc_buffer(m * n_dim * 4).unwrap();
+    let mut fp8_ref = vec![0.0_f32; n_dim * k_dim];
+    for r in 0..n_dim {
+        for kk in 0..k_dim {
+            let sign = if (r + kk) % 2 == 0 { 0x00u8 } else { 0x80u8 };
+            let bits = sign | (0x28 + ((r * 7 + kk * 3) % 24) as u8);
+            fp8_w.as_bytes_mut()[r * k_dim + kk] = bits;
+            fp8_ref[r * k_dim + kk] = e4m3_to_f32(bits);
+        }
+    }
+    mtl.dispatch_device_buffers(
+        &fp8_pipe,
+        &[
+            &act_buf,
+            &fp8_w,
+            &fp8_out,
+            &res_buf,
+            &param_buf,
+            &scales_buf,
+            &outer_buf,
+        ],
+        &[],
+        [n_dim.div_ceil(64) as u32, m.div_ceil(64) as u32, 1],
+        [128, 1, 1],
+        1,
+    )
+    .unwrap();
+    let mut max_fp8_err = 0.0_f32;
+    for r in 0..m {
+        for c in 0..n_dim {
+            let mut acc = 0.0_f32;
+            for kk in 0..k_dim {
+                acc += a_ref[r * k_dim + kk] * fp8_ref[c * k_dim + kk];
+            }
+            let expected = acc * outer_ref[c];
+            let idx = r * n_dim + c;
+            let got = f32::from_le_bytes(
+                fp8_out.as_bytes()[idx * 4..(idx + 1) * 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            max_fp8_err = max_fp8_err.max((got - expected).abs());
+        }
+    }
+    eprintln!("Metal 4 MPP BF16 x FP8 (77x99x128) max_err={max_fp8_err:.5}");
+    assert!(
+        max_fp8_err < 0.05,
+        "Metal 4 MPP BF16 x FP8 parity failed: max_err={max_fp8_err}"
+    );
+}
+
+#[test]
+fn test_live_metal_audit_and_autotune_declarative_qwen4() {
+    let dir = std::env::temp_dir().join("laminar_test_metal_audit_autotune");
+    let _ = std::fs::remove_dir_all(&dir);
+    let cache = KernelCache::new(&dir).unwrap();
+    if !MetalRuntime::is_available(&cache) {
+        eprintln!("Skipping Metal audit/autotune test (no Metal device)");
+        return;
+    }
+    let mtl = MetalRuntime::new(&cache).unwrap();
+    let target = laminar_core::TargetSpec::from_preset("metal-m5-max").unwrap();
+
+    // 1. Live Metal pipeline audit on pure declarative Qwen 4 kernels
+    let qsa = laminar_core::dsl::embedded_program("qwen4_metal_qsa_gqa8_decode_splitkv").unwrap();
+    let qsa_rep = laminar_runtime::audit_metal_program(&qsa, Some(&mtl)).unwrap();
+    assert!(qsa_rep.passed, "QSA audit failed: {:?}", qsa_rep.violations);
+    assert!(qsa_rep.live_compiled);
+    assert_eq!(
+        qsa_rep.threadgroup_barriers, 0,
+        "GQA-8 1-SG-per-Q path must be zero-barrier"
+    );
+    assert_eq!(
+        qsa_rep
+            .pipeline_stats
+            .as_ref()
+            .unwrap()
+            .static_threadgroup_memory_length,
+        0,
+        "GQA-8 L1-broadcast path must allocate 0 B static threadgroup memory"
+    );
+
+    let gdn = laminar_core::dsl::embedded_program("qwen4_metal_gdn_recurrent_step_f16").unwrap();
+    let gdn_rep = laminar_runtime::audit_metal_program(&gdn, Some(&mtl)).unwrap();
+    assert!(gdn_rep.passed, "GDN audit failed: {:?}", gdn_rep.violations);
+    assert!(gdn_rep.uses_vec128_loads);
+
+    let gemm = laminar_core::dsl::embedded_program("qwen4_metal_gemm_nvfp4_mpp").unwrap();
+    let gemm_rep = laminar_runtime::audit_metal_program(&gemm, Some(&mtl)).unwrap();
+    assert!(
+        gemm_rep.passed,
+        "GEMM MPP audit failed: {:?}",
+        gemm_rep.violations
+    );
+    assert!(gemm_rep.uses_metal4_mpp);
+
+    // 2. Live empirical Metal autotune + baseline-as-oracle parity across even & odd rows_per_warp
+    let moe =
+        laminar_core::dsl::embedded_program("qwen4_metal_moe_down_combine_nvfp4_decode").unwrap();
+    let cfg = laminar_runtime::AutotuneConfig {
+        top_k: 4,
+        warmup: 2,
+        iters: 10,
+        timing_rounds: 2,
+        verify_parity: true,
+        ..laminar_runtime::AutotuneConfig::default()
+    };
+    let moe_tune = laminar_runtime::autotune_metal_kernel(&mtl, &moe, &target, &cfg).unwrap();
+    assert!(moe_tune.empirical);
+    assert!(moe_tune.best_override.is_some());
+    assert!(
+        moe_tune
+            .candidates
+            .iter()
+            .all(|c| c.rejected_reason.is_none() && c.measured_us.is_some()),
+        "all declarative MoE combine candidates should pass parity: {:?}",
+        moe_tune.candidates
+    );
+
+    // 3. Verify `stdlib/qwen4_metal.lam` is 100% pure declarative (zero `Custom` / `intrinsic metal` kernels)
+    let qwen4_src = include_str!("../../../stdlib/qwen4_metal.lam");
+    let qwen4_progs = laminar_core::lang::parse_lam(qwen4_src).unwrap();
+    assert_eq!(qwen4_progs.len(), 19);
+    for prog in &qwen4_progs {
+        assert!(
+            !matches!(prog.body, laminar_core::dsl::KernelBody::Custom(_)),
+            "stdlib/qwen4_metal.lam kernel `{}` must be pure declarative, not Custom/intrinsic",
+            prog.name
+        );
+        let rep = laminar_runtime::audit_metal_program(prog, Some(&mtl)).unwrap();
+        assert!(
+            rep.passed && rep.live_compiled,
+            "declarative kernel {} failed live Metal audit: {:?}",
+            prog.name,
+            rep.violations
+        );
+    }
+}

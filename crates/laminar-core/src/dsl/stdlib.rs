@@ -105,6 +105,14 @@ pub const STDLIB_SUITE_SOURCES: &[(&str, &str)] = &[
         "qwen4_qsa.lam",
         include_str!("../../../../stdlib/qwen4_qsa.lam"),
     ),
+    (
+        "metal_decode.lam",
+        include_str!("../../../../stdlib/metal_decode.lam"),
+    ),
+    (
+        "qwen4_metal.lam",
+        include_str!("../../../../stdlib/qwen4_metal.lam"),
+    ),
 ];
 
 /// Environment variable specifying colon/semicolon-separated directories of external `*.lam`
@@ -438,10 +446,10 @@ fn classify_program(program: &KernelProgram) -> (String, Vec<String>) {
     let mut tags = Vec::new();
     let category = match &program.body {
         KernelBody::QuantGemv { .. } => "gemv",
-        KernelBody::TiledGemm { .. } => "gemm",
+        KernelBody::TiledGemm { .. } | KernelBody::Hint4XlGemm { .. } => "gemm",
         KernelBody::RmsNorm { .. } => "norm",
         KernelBody::SwiGluFused { .. } => "swiglu",
-        KernelBody::MoeCombine { .. } => "moe",
+        KernelBody::MoeCombine { .. } | KernelBody::Hint4XlMoe { .. } => "moe",
         KernelBody::AttentionDecode { .. }
         | KernelBody::AttentionSplitReduce { .. }
         | KernelBody::AttentionPrefill { .. }
@@ -463,7 +471,10 @@ fn classify_program(program: &KernelProgram) -> (String, Vec<String>) {
         | KernelBody::EmbedLookup { .. }
         | KernelBody::LayerNorm { .. }
         | KernelBody::Softmax { .. }
-        | KernelBody::QuantizeMxfp8 { .. } => "elementwise",
+        | KernelBody::QuantizeMxfp8 { .. }
+        | KernelBody::HyperConnectionsMix { .. }
+        | KernelBody::PleGatherAdd { .. }
+        | KernelBody::H256QuantB256f { .. } => "elementwise",
         KernelBody::Custom(custom) => {
             tags.push("custom".to_owned());
             if custom.op_name.contains("gemv") {

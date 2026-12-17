@@ -52,10 +52,14 @@ pub fn parse_module_with_file(
                     ));
                 }
                 let def = parser.parse_prelude()?;
-                if prelude_spans.insert(def.name.clone(), tok.span).is_some() {
+                let pkey = format!("{}::{}", def.backend, def.name);
+                if prelude_spans.insert(pkey, tok.span).is_some() {
                     return Err(ParseError::new(
                         tok.span,
-                        format!("duplicate `prelude` definition `{}`", def.name),
+                        format!(
+                            "duplicate `prelude {}` definition `{}`",
+                            def.backend, def.name
+                        ),
                     ));
                 }
                 module.preludes.push(def);
@@ -80,22 +84,30 @@ pub fn parse_module_with_file(
         }
     }
     // Resolve `uses <name>;` references on custom kernels against top-level `prelude` blocks.
-    let prelude_map: BTreeMap<&str, &str> = module
-        .preludes
-        .iter()
-        .map(|p| (p.name.as_str(), p.code.as_str()))
-        .collect();
+    // Supports coexisting per-backend preludes with the same name (e.g. `prelude cuda foo` +
+    // `prelude metal foo`) by keying resolved entries as `<backend>::<name>`.
+    let mut prelude_by_name: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
+    for p in &module.preludes {
+        prelude_by_name
+            .entry(p.name.as_str())
+            .or_default()
+            .push((p.backend.as_str(), p.code.as_str()));
+    }
     for (idx, kspan) in kernel_use_spans {
         let kname = module.kernels[idx].name.clone();
         if let KernelBody::Custom(custom) = &mut module.kernels[idx].body {
             for pname in &custom.uses_preludes {
-                let Some(&code) = prelude_map.get(pname.as_str()) else {
+                let Some(entries) = prelude_by_name.get(pname.as_str()) else {
                     return Err(ParseError::new(
                         kspan,
                         format!("kernel `{kname}` references unknown prelude `{pname}`"),
                     ));
                 };
-                custom.preludes.insert(pname.clone(), code.to_owned());
+                for &(backend, code) in entries {
+                    custom
+                        .preludes
+                        .insert(format!("{backend}::{pname}"), code.to_owned());
+                }
             }
         }
     }
@@ -1345,11 +1357,16 @@ impl Parser {
             "attention_bwd" => self.parse_op_attention_bwd(kind_span)?,
             "adamw_step" => self.parse_op_adamw_step(kind_span)?,
             "quantize_mxfp8" => self.parse_op_quantize_mxfp8(kind_span)?,
+            "hyper_connections" => self.parse_op_hyper_connections(kind_span)?,
+            "ple_gather_add" => self.parse_op_ple_gather_add(kind_span)?,
+            "h256_quant_b256f" => self.parse_op_h256_quant_b256f(kind_span)?,
+            "hint4xl_gemm" => self.parse_op_hint4xl_gemm(kind_span)?,
+            "hint4xl_moe" => self.parse_op_hint4xl_moe(kind_span)?,
             other => {
                 return Err(ParseError::new(
                     kind_span,
                     format!(
-                        "unknown op kind `{other}`; expected `quant_gemv`, `tiled_gemm`, `rms_norm`, `swiglu_fused`, `moe_combine`, `attention_decode`, `attention_split_reduce`, `attention_prefill`, `mla_decode`, `recurrent_gdn_step`, `causal_conv1d_step`, `recurrent_ssm_step`, or `rope_qknorm_kv_write`"
+                        "unknown op kind `{other}`; expected `quant_gemv`, `tiled_gemm`, `rms_norm`, `swiglu_fused`, `moe_combine`, `attention_decode`, `attention_split_reduce`, `attention_prefill`, `mla_decode`, `recurrent_gdn_step`, `causal_conv1d_step`, `recurrent_ssm_step`, `rope_qknorm_kv_write`, `hyper_connections`, `ple_gather_add`, `h256_quant_b256f`, `hint4xl_gemm`, or `hint4xl_moe`"
                     ),
                 ));
             }
@@ -1761,6 +1778,7 @@ impl Parser {
         let mut q_heads = None;
         let mut split_kv = None;
         let mut out = None;
+        let mut output_gate = None;
 
         while !self.at(&TokenKind::RParen) {
             let (field, fspan) = self.expect_ident("attention_split_reduce field")?;
@@ -1785,6 +1803,12 @@ impl Parser {
                     fspan,
                 )?,
                 "out" => set_once(&mut out, self.expect_encoding()?, "out", fspan)?,
+                "output_gate" => set_once(
+                    &mut output_gate,
+                    self.expect_bool("output_gate")?,
+                    "output_gate",
+                    fspan,
+                )?,
                 other => {
                     return Err(ParseError::new(
                         fspan,
@@ -1804,6 +1828,7 @@ impl Parser {
             num_q_heads: require_field(q_heads, "q_heads", "attention_split_reduce", op_span)?,
             split_kv: require_field(split_kv, "split_kv", "attention_split_reduce", op_span)?,
             out_enc: require_field(out, "out", "attention_split_reduce", op_span)?,
+            output_gate: output_gate.unwrap_or(false),
         })
     }
 
@@ -2535,6 +2560,221 @@ impl Parser {
         Ok(KernelBody::QuantizeMxfp8 {
             cols: require_field(cols, "cols", "quantize_mxfp8", op_span)?,
             act_enc: act.unwrap_or(QuantEncoding::Bf16),
+        })
+    }
+
+    fn parse_op_hyper_connections(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
+        let mut hidden = None;
+        let mut streams = None;
+        let mut is_down = None;
+        let mut eps = None;
+        let mut act = None;
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("hyper_connections field")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "hidden" => set_once(&mut hidden, self.expect_usize("hidden")?, "hidden", fspan)?,
+                "streams" => {
+                    set_once(
+                        &mut streams,
+                        self.expect_usize("streams")?,
+                        "streams",
+                        fspan,
+                    )?;
+                }
+                "is_down" => {
+                    set_once(&mut is_down, self.expect_bool("is_down")?, "is_down", fspan)?;
+                }
+                "direction" => {
+                    let (dir, dspan) = self.expect_ident("direction (`up` or `down`)")?;
+                    let down = match dir.as_str() {
+                        "up" => false,
+                        "down" => true,
+                        other => {
+                            return Err(ParseError::new(
+                                dspan,
+                                format!("unknown `direction` `{other}`; expected `up` or `down`"),
+                            ));
+                        }
+                    };
+                    set_once(&mut is_down, down, "direction", fspan)?;
+                }
+                "eps" => set_once(&mut eps, self.expect_f32("eps")?, "eps", fspan)?,
+                "act" => set_once(&mut act, self.expect_encoding()?, "act", fspan)?,
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `hyper_connections` field `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        Ok(KernelBody::HyperConnectionsMix {
+            hidden: require_field(hidden, "hidden", "hyper_connections", op_span)?,
+            streams: streams.unwrap_or(4),
+            is_down: is_down.unwrap_or(false),
+            eps: eps.unwrap_or(1e-6),
+            act_enc: act.unwrap_or(QuantEncoding::Bf16),
+        })
+    }
+
+    fn parse_op_ple_gather_add(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
+        let mut hidden = None;
+        let mut act = None;
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("ple_gather_add field")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "hidden" => set_once(&mut hidden, self.expect_usize("hidden")?, "hidden", fspan)?,
+                "act" => set_once(&mut act, self.expect_encoding()?, "act", fspan)?,
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `ple_gather_add` field `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        Ok(KernelBody::PleGatherAdd {
+            hidden: require_field(hidden, "hidden", "ple_gather_add", op_span)?,
+            act_enc: act.unwrap_or(QuantEncoding::Bf16),
+        })
+    }
+
+    fn parse_op_h256_quant_b256f(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
+        let mut cols = None;
+        let mut act = None;
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("h256_quant_b256f field")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "cols" => set_once(&mut cols, self.expect_usize("cols")?, "cols", fspan)?,
+                "act" => set_once(&mut act, self.expect_encoding()?, "act", fspan)?,
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `h256_quant_b256f` field `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        Ok(KernelBody::H256QuantB256f {
+            cols: require_field(cols, "cols", "h256_quant_b256f", op_span)?,
+            act_enc: act.unwrap_or(QuantEncoding::Bf16),
+        })
+    }
+
+    fn parse_op_hint4xl_gemm(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
+        let mut m = None;
+        let mut n = None;
+        let mut k = None;
+        let mut per_row = None;
+        let mut out = None;
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("hint4xl_gemm field")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "m" => set_once(&mut m, self.expect_usize("m")?, "m", fspan)?,
+                "n" => set_once(&mut n, self.expect_usize("n")?, "n", fspan)?,
+                "k" => set_once(&mut k, self.expect_usize("k")?, "k", fspan)?,
+                "per_row" => {
+                    set_once(&mut per_row, self.expect_bool("per_row")?, "per_row", fspan)?;
+                }
+                "out" => set_once(&mut out, self.expect_encoding()?, "out", fspan)?,
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `hint4xl_gemm` field `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        Ok(KernelBody::Hint4XlGemm {
+            m: require_field(m, "m", "hint4xl_gemm", op_span)?,
+            n: require_field(n, "n", "hint4xl_gemm", op_span)?,
+            k: require_field(k, "k", "hint4xl_gemm", op_span)?,
+            per_row: per_row.unwrap_or(false),
+            out_enc: out.unwrap_or(QuantEncoding::Bf16),
+        })
+    }
+
+    fn parse_op_hint4xl_moe(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
+        let mut hidden = None;
+        let mut intermediate = None;
+        let mut top_k = None;
+        let mut is_down = None;
+        let mut out = None;
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("hint4xl_moe field")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "hidden" => set_once(&mut hidden, self.expect_usize("hidden")?, "hidden", fspan)?,
+                "intermediate" => set_once(
+                    &mut intermediate,
+                    self.expect_usize("intermediate")?,
+                    "intermediate",
+                    fspan,
+                )?,
+                "top_k" => set_once(&mut top_k, self.expect_usize("top_k")?, "top_k", fspan)?,
+                "is_down" => {
+                    set_once(&mut is_down, self.expect_bool("is_down")?, "is_down", fspan)?;
+                }
+                "stage" => {
+                    let (st, sspan) = self.expect_ident("stage (`gate_up` or `down_combine`)")?;
+                    let down = match st.as_str() {
+                        "gate_up" => false,
+                        "down_combine" => true,
+                        other => {
+                            return Err(ParseError::new(
+                                sspan,
+                                format!(
+                                    "unknown `stage` `{other}`; expected `gate_up` or `down_combine`"
+                                ),
+                            ));
+                        }
+                    };
+                    set_once(&mut is_down, down, "stage", fspan)?;
+                }
+                "out" => set_once(&mut out, self.expect_encoding()?, "out", fspan)?,
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `hint4xl_moe` field `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        Ok(KernelBody::Hint4XlMoe {
+            hidden: require_field(hidden, "hidden", "hint4xl_moe", op_span)?,
+            intermediate: require_field(intermediate, "intermediate", "hint4xl_moe", op_span)?,
+            top_k: top_k.unwrap_or(8),
+            is_down: is_down.unwrap_or(false),
+            out_enc: out.unwrap_or(QuantEncoding::Bf16),
         })
     }
 
@@ -3281,13 +3521,19 @@ impl Parser {
             self.expect(&TokenKind::RParen)?;
         }
 
-        let (helper_code, _, body_code, _) = self.parse_intrinsic_body_members(span)?;
+        let (helper_code, helper_line, body_code, body_line) =
+            self.parse_intrinsic_body_members(span)?;
         let key = arch_key.unwrap_or_else(|| "metal".to_owned());
         Ok((
             key,
             InlineTarget::MetalMsl {
                 helper_code,
                 body_code,
+                source_loc: SourceLoc {
+                    file: self.source_file.clone(),
+                    helper_line,
+                    body_line,
+                },
             },
             span,
         ))

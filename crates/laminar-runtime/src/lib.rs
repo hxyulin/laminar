@@ -13,6 +13,7 @@ pub mod dlpack;
 pub mod dynlib;
 pub mod ffi;
 pub mod metal;
+pub mod metal_tools;
 pub mod parity;
 
 pub use allocator::{BufferHandle, DeviceAllocator, HostBufferAllocator};
@@ -44,7 +45,11 @@ pub use dlpack::{
     DLDataType, DLDevice, DLDeviceType, DLManagedTensor, DLTensor, consume_dlpack_cpu,
     into_dlpack_cpu,
 };
-pub use metal::{MetalPipeline, MetalRuntime};
+pub use metal::{MetalBuffer, MetalLibrary, MetalPipeline, MetalPipelineStats, MetalRuntime};
+pub use metal_tools::{
+    APPLE_GPU_MAX_TG_MEM_BYTES, MetalAuditReport, audit_metal_candidates, audit_metal_program,
+    autotune_metal_kernel,
+};
 pub use parity::{
     BlockSample, BufferParityMetrics, CustomBlockQuant, CustomNumberFormat, Hint4XlBlockQuant,
     NumberFormat, ParityReport, ParityTolerance, QuantRole, ScaleTransform, TensorFormat,

@@ -736,7 +736,7 @@ fn audit_command() -> Command {
 )]
 fn jit_command() -> Command {
     Command::new("jit")
-        .about("Lower and compile a single .lam or stdlib kernel to .cubin (backed by KernelCache) and drop it into --out-dir for SIPHON_JIT_DIR hot-swapping")
+        .about("Lower and compile a single .lam or stdlib kernel to .cubin (CUDA) or .metal (Apple Silicon Metal) and drop it into --out-dir for SIPHON_JIT_DIR / SIPHON_METAL_JIT_DIR hot-swapping")
         .arg(
             Arg::new("spec")
                 .value_name("KERNEL_OR_LAM")
@@ -749,7 +749,7 @@ fn jit_command() -> Command {
                 .value_name("ARCH")
                 .default_value("cuda-sm120a")
                 .value_parser(value_parser!(TargetArch))
-                .help("Target CUDA architecture (cuda-sm75, cuda-sm80, cuda-sm86, cuda-sm89, cuda-sm90a, cuda-sm120a)"),
+                .help("Target architecture (cuda-sm75, cuda-sm80, cuda-sm86, cuda-sm89, cuda-sm90a, cuda-sm120a, metal)"),
         )
         .arg(
             Arg::new("out_dir")
@@ -758,7 +758,7 @@ fn jit_command() -> Command {
                 .value_hint(ValueHint::DirPath)
                 .value_parser(value_parser!(PathBuf))
                 .required(true)
-                .help("Destination directory (e.g. $SIPHON_JIT_DIR) where <entry_symbol>.cubin is written"),
+                .help("Destination directory (e.g. $SIPHON_JIT_DIR or $SIPHON_METAL_JIT_DIR) where <entry_symbol>.cubin or <entry_symbol>.metal is written"),
         )
         .arg(
             Arg::new("kernel")
@@ -2901,7 +2901,23 @@ fn run_autotune(
     let cache = laminar_runtime::KernelCache::default_dir()?;
     let mut reports = Vec::with_capacity(programs.len());
 
-    if compile_only {
+    if target.arch == TargetArch::Metal {
+        if compile_only {
+            for prog in &programs {
+                reports.push(laminar_runtime::audit_metal_candidates(
+                    &cache, prog, target, cfg,
+                )?);
+            }
+        } else {
+            let rt = laminar_runtime::MetalRuntime::new(&cache)
+                .context("failed to initialize Metal runtime for empirical autotuning (pass --compile-only for static/pipeline audit)")?;
+            for prog in &programs {
+                reports.push(laminar_runtime::autotune_metal_kernel(
+                    &rt, prog, target, cfg,
+                )?);
+            }
+        }
+    } else if compile_only {
         for prog in &programs {
             reports.push(laminar_runtime::audit_cuda_candidates(
                 &cache, prog, target, cfg,
@@ -3039,8 +3055,8 @@ fn run_jit(
     json: bool,
 ) -> anyhow::Result<()> {
     ensure!(
-        arch.is_cuda(),
-        "`laminar jit` requires a CUDA target architecture, got `{arch}`"
+        arch.is_cuda() || arch == TargetArch::Metal,
+        "`laminar jit` requires a CUDA or Metal target architecture, got `{arch}`"
     );
     let started = std::time::Instant::now();
     let mut program = load_program(stdlib, spec, kernel_name)?;
@@ -3050,7 +3066,7 @@ fn run_jit(
         if !json {
             eprintln!("applied recipe `{applied_id}` for target `{}`", target.id);
         }
-    } else if adapt || !arch.has_hopper_isa() {
+    } else if adapt || (arch.is_cuda() && !arch.has_hopper_isa()) || arch == TargetArch::Metal {
         program = program.adapted_for(arch);
     }
     program.validate(arch)?;
@@ -3060,6 +3076,114 @@ fn run_jit(
         Some(dir) => laminar_runtime::KernelCache::new(dir)?,
         None => laminar_runtime::KernelCache::default_dir()?,
     };
+
+    if arch == TargetArch::Metal {
+        let mut live_device: Option<String> = None;
+        let mut live_stats: Option<laminar_runtime::MetalPipelineStats> = None;
+        let mut metal4_mpp = false;
+        let mut metal_audit: Option<laminar_runtime::MetalAuditReport> = None;
+        let rt_opt = if laminar_runtime::MetalRuntime::is_available(&cache) {
+            Some(laminar_runtime::MetalRuntime::new(&cache)?)
+        } else {
+            None
+        };
+        if let Some(ref rt) = rt_opt {
+            live_device = Some(rt.device_name());
+            metal4_mpp = rt.supports_metal4_mpp();
+        }
+        if do_audit {
+            let rep = laminar_runtime::audit_metal_program(&program, rt_opt.as_ref())?;
+            live_stats.clone_from(&rep.pipeline_stats);
+            if !rep.passed {
+                if json {
+                    let payload = serde_json::json!({
+                        "entry_symbol": emitted.entry_symbol,
+                        "program_name": emitted.program_name,
+                        "arch": arch.as_str(),
+                        "audit": rep,
+                        "written": false,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                } else {
+                    eprintln!(
+                        "Metal JIT audit FAILED for `{}`; refusing to write to {}:",
+                        emitted.entry_symbol,
+                        out_dir.display()
+                    );
+                    eprint!("{}", rep.format_report(verbose));
+                }
+                bail!(
+                    "laminar jit Metal audit failed for `{}` ({} violation(s))",
+                    emitted.entry_symbol,
+                    rep.violations.len()
+                );
+            }
+            metal_audit = Some(rep);
+        } else if let Some(ref rt) = rt_opt {
+            let pipe = rt
+                .compile_msl(&emitted.source, &emitted.entry_symbol)
+                .with_context(|| {
+                    format!(
+                        "failed to JIT-compile `{}` on Apple Silicon Metal",
+                        emitted.entry_symbol
+                    )
+                })?;
+            live_stats = Some(pipe.stats());
+        }
+        fs::create_dir_all(out_dir)
+            .with_context(|| format!("creating JIT output directory {}", out_dir.display()))?;
+        let dst_metal = out_dir.join(format!("{}.metal", emitted.entry_symbol));
+        let pid = std::process::id();
+        let tmp_metal = out_dir.join(format!(".{}.metal.tmp.{pid}", emitted.entry_symbol));
+        fs::write(&tmp_metal, &emitted.source)
+            .with_context(|| format!("writing temporary MSL {}", tmp_metal.display()))?;
+        fs::rename(&tmp_metal, &dst_metal)
+            .with_context(|| format!("installing MSL at {}", dst_metal.display()))?;
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        if json {
+            let payload = serde_json::json!({
+                "entry_symbol": emitted.entry_symbol,
+                "program_name": emitted.program_name,
+                "arch": arch.as_str(),
+                "metal_path": dst_metal,
+                "device": live_device,
+                "metal4_mpp": metal4_mpp,
+                "pipeline_stats": live_stats,
+                "audit": metal_audit,
+                "dynamic_smem_bytes": emitted.dynamic_smem_bytes,
+                "launch_block": emitted.launch_block,
+                "elapsed_ms": elapsed_ms,
+                "written": true,
+            });
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        } else if let Some(stats) = live_stats {
+            println!(
+                "jit ok: {} (metal on {}, metal4_mpp={metal4_mpp}) -> {} [{} bytes, max_tg={}, simd={}, static_tg={}B, {:.1} ms]",
+                emitted.entry_symbol,
+                live_device.as_deref().unwrap_or("Metal"),
+                dst_metal.display(),
+                emitted.source.len(),
+                stats.max_total_threads_per_threadgroup,
+                stats.thread_execution_width,
+                stats.static_threadgroup_memory_length,
+                elapsed_ms,
+            );
+            if let Some(rep) = metal_audit
+                && verbose
+            {
+                print!("{}", rep.format_report(true));
+            }
+        } else {
+            println!(
+                "jit ok: {} (metal emit-only, no local Metal GPU) -> {} [{} bytes, {:.1} ms]",
+                emitted.entry_symbol,
+                dst_metal.display(),
+                emitted.source.len(),
+                elapsed_ms,
+            );
+        }
+        return Ok(());
+    }
     let effective_max_regs = max_regs.or(program.schedule.occupancy.max_registers);
     let mut extra_flags = audit_config
         .map(|cfg| cfg.extra_nvcc_flags.clone())
@@ -3224,6 +3348,37 @@ fn run_audit(
     verbose: bool,
     json: bool,
 ) -> anyhow::Result<()> {
+    if target.arch == TargetArch::Metal {
+        let programs = load_programs_for_inspect(stdlib, spec, kernel_filter)?;
+        let cache = laminar_runtime::KernelCache::default_dir()?;
+        let rt = if laminar_runtime::MetalRuntime::is_available(&cache) {
+            Some(laminar_runtime::MetalRuntime::new(&cache)?)
+        } else {
+            None
+        };
+        let mut metal_reports = Vec::with_capacity(programs.len());
+        for prog in &programs {
+            metal_reports.push(laminar_runtime::audit_metal_program(prog, rt.as_ref())?);
+        }
+        let any_failed = metal_reports.iter().any(|r| !r.passed);
+        if json {
+            println!("{}", serde_json::to_string_pretty(&metal_reports)?);
+        } else {
+            for (idx, rep) in metal_reports.iter().enumerate() {
+                if idx > 0 {
+                    println!();
+                }
+                print!("{}", rep.format_report(verbose));
+            }
+        }
+        if any_failed {
+            bail!(
+                "Metal audit failed: one or more kernels violated compile, launch, or 32 KiB threadgroup memory policy"
+            );
+        }
+        return Ok(());
+    }
+
     let path = Path::new(spec);
     let ext = path
         .extension()
@@ -4519,10 +4674,33 @@ kernel demo_tunable {
             .expect("embedded qwen4 suite kernel must resolve without --stdlib");
         assert_eq!(prog.name, "qwen4_hc_down_splitk_fp8_rows");
 
-        // Non-CUDA arch must be rejected cleanly before invoking nvcc.
+        // Unsupported arch (e.g. CPU) must be rejected cleanly before compilation.
         let err = run_jit(
             &stdlib,
             "qwen4_hc_down_splitk_fp8_rows",
+            TargetArch::CpuNeon,
+            dir.path(),
+            None,
+            None,
+            &[],
+            false,
+            false,
+            None,
+            None,
+            &[],
+            None,
+            false,
+            false,
+            false,
+            false,
+        )
+        .expect_err("non-CUDA/non-Metal arch must fail in laminar jit");
+        assert!(err.to_string().contains("requires a CUDA or Metal target"));
+
+        // Metal arch must emit (and live-compile on macOS) a drop-in `.metal` override.
+        run_jit(
+            &stdlib,
+            "siphon_rmsnorm_f32",
             TargetArch::Metal,
             dir.path(),
             None,
@@ -4539,7 +4717,7 @@ kernel demo_tunable {
             false,
             false,
         )
-        .expect_err("non-CUDA arch must fail in laminar jit");
-        assert!(err.to_string().contains("requires a CUDA target"));
+        .expect("Metal jit should succeed for metal_decode stdlib kernel");
+        assert!(dir.path().join("siphon_rmsnorm_f32.metal").is_file());
     }
 }

@@ -12,12 +12,13 @@ use std::{fs, process::Command};
 #[cfg(target_os = "macos")]
 use anyhow::Context as _;
 use anyhow::{bail, ensure};
-use laminar_core::dsl::{KernelProgram, TargetArch};
+use laminar_core::dsl::{KernelProgram, TargetArch, emit_metal_bundle};
+use serde::{Deserialize, Serialize};
 
 use crate::{cache::KernelCache, dynlib::DynLib};
 
 #[cfg(target_os = "macos")]
-const METAL_SHIM_SOURCE: &str = r#"
+const METAL_SHIM_SOURCE: &str = r##"
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
 #include <cstdint>
@@ -30,8 +31,17 @@ struct LaminarMetalCtx {
     std::string last_error;
 };
 
+struct LaminarMetalLibrary {
+    id<MTLLibrary> lib;
+};
+
 struct LaminarMetalPipeline {
     id<MTLComputePipelineState> pso;
+};
+
+struct LaminarMetalBuffer {
+    id<MTLBuffer> buf;
+    uint64_t len;
 };
 
 extern "C" {
@@ -76,13 +86,18 @@ const char* laminar_metal_last_error(void* raw) {
     return ctx ? ctx->last_error.c_str() : "null metal ctx";
 }
 
-void* laminar_metal_compile_msl(void* raw, const char* source, const char* entry_name) {
+void* laminar_metal_compile_library(void* raw, const char* source) {
     @autoreleasepool {
         auto* ctx = reinterpret_cast<LaminarMetalCtx*>(raw);
         if (!ctx) return nullptr;
         NSError* err = nil;
         NSString* src = [NSString stringWithUTF8String:source];
         MTLCompileOptions* opts = [MTLCompileOptions new];
+#ifdef MTLLanguageVersion4_1
+        if (@available(macOS 27.0, *)) {
+            opts.languageVersion = MTLLanguageVersion4_1;
+        } else
+#endif
 #ifdef MTLLanguageVersion4_0
         if (@available(macOS 26.0, *)) {
             opts.languageVersion = MTLLanguageVersion4_0;
@@ -93,8 +108,24 @@ void* laminar_metal_compile_msl(void* raw, const char* source, const char* entry
             ctx->last_error = err ? [[err localizedDescription] UTF8String] : "newLibraryWithSource failed";
             return nullptr;
         }
+        auto* out = new LaminarMetalLibrary();
+        out->lib = lib;
+        return out;
+    }
+}
+
+void laminar_metal_destroy_library(void* raw) {
+    delete reinterpret_cast<LaminarMetalLibrary*>(raw);
+}
+
+void* laminar_metal_library_pipeline(void* raw_ctx, void* raw_lib, const char* entry_name) {
+    @autoreleasepool {
+        auto* ctx = reinterpret_cast<LaminarMetalCtx*>(raw_ctx);
+        auto* lib = reinterpret_cast<LaminarMetalLibrary*>(raw_lib);
+        if (!ctx || !lib) return nullptr;
+        NSError* err = nil;
         NSString* fn_name = [NSString stringWithUTF8String:entry_name];
-        id<MTLFunction> fn = [lib newFunctionWithName:fn_name];
+        id<MTLFunction> fn = [lib->lib newFunctionWithName:fn_name];
         if (fn == nil) {
             ctx->last_error = std::string("MTLFunction not found: ") + entry_name;
             return nullptr;
@@ -110,8 +141,151 @@ void* laminar_metal_compile_msl(void* raw, const char* source, const char* entry
     }
 }
 
+void* laminar_metal_compile_msl(void* raw, const char* source, const char* entry_name) {
+    void* lib = laminar_metal_compile_library(raw, source);
+    if (!lib) return nullptr;
+    void* pipe = laminar_metal_library_pipeline(raw, lib, entry_name);
+    laminar_metal_destroy_library(lib);
+    return pipe;
+}
+
 void laminar_metal_destroy_pipeline(void* raw) {
     delete reinterpret_cast<LaminarMetalPipeline*>(raw);
+}
+
+void laminar_metal_pipeline_stats(
+    void* raw_pipe,
+    uint32_t* out_max_tg_threads,
+    uint32_t* out_simd_width,
+    uint64_t* out_static_tg_mem
+) {
+    auto* pipe = reinterpret_cast<LaminarMetalPipeline*>(raw_pipe);
+    if (!pipe) return;
+    if (out_max_tg_threads) {
+        *out_max_tg_threads = static_cast<uint32_t>([pipe->pso maxTotalThreadsPerThreadgroup]);
+    }
+    if (out_simd_width) {
+        *out_simd_width = static_cast<uint32_t>([pipe->pso threadExecutionWidth]);
+    }
+    if (out_static_tg_mem) {
+        *out_static_tg_mem = static_cast<uint64_t>([pipe->pso staticThreadgroupMemoryLength]);
+    }
+}
+
+int laminar_metal_supports_metal4_mpp(void* raw_ctx) {
+    @autoreleasepool {
+        auto* ctx = reinterpret_cast<LaminarMetalCtx*>(raw_ctx);
+        if (!ctx) return 0;
+        const char* probe =
+            "#include <metal_stdlib>\n"
+            "#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)\n"
+            "#include <metal_tensor>\n"
+            "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+            "kernel void _laminar_mpp_probe(device uint* out [[buffer(0)]]) { out[0] = 1u; }\n"
+            "#else\n"
+            "#error no_metal4_mpp\n"
+            "#endif\n";
+        MTLCompileOptions* opts = [MTLCompileOptions new];
+#ifdef MTLLanguageVersion4_1
+        if (@available(macOS 27.0, *)) {
+            opts.languageVersion = MTLLanguageVersion4_1;
+        } else
+#endif
+#ifdef MTLLanguageVersion4_0
+        if (@available(macOS 26.0, *)) {
+            opts.languageVersion = MTLLanguageVersion4_0;
+        }
+#endif
+        NSError* err = nil;
+        id<MTLLibrary> lib = [ctx->device newLibraryWithSource:[NSString stringWithUTF8String:probe]
+                                                      options:opts
+                                                        error:&err];
+        return lib != nil ? 1 : 0;
+    }
+}
+
+void* laminar_metal_alloc_buffer(void* raw_ctx, uint64_t byte_len) {
+    @autoreleasepool {
+        auto* ctx = reinterpret_cast<LaminarMetalCtx*>(raw_ctx);
+        if (!ctx) return nullptr;
+        size_t alloc_len = byte_len > 0 ? static_cast<size_t>(byte_len) : 4;
+        id<MTLBuffer> buf = [ctx->device newBufferWithLength:alloc_len
+                                                     options:MTLResourceStorageModeShared];
+        if (buf == nil) {
+            ctx->last_error = "newBufferWithLength returned nil";
+            return nullptr;
+        }
+        auto* out = new LaminarMetalBuffer();
+        out->buf = buf;
+        out->len = byte_len;
+        return out;
+    }
+}
+
+void* laminar_metal_buffer_contents(void* raw_buf) {
+    auto* buf = reinterpret_cast<LaminarMetalBuffer*>(raw_buf);
+    return buf ? [buf->buf contents] : nullptr;
+}
+
+void laminar_metal_destroy_buffer(void* raw_buf) {
+    delete reinterpret_cast<LaminarMetalBuffer*>(raw_buf);
+}
+
+int laminar_metal_dispatch_device_buffers(
+    void* raw_ctx,
+    void* raw_pipe,
+    uint32_t num_buffers,
+    void* const* raw_bufs,
+    const void* params_ptr,
+    uint64_t params_bytes,
+    uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
+    uint32_t tg_x, uint32_t tg_y, uint32_t tg_z,
+    uint32_t iters,
+    double* out_gpu_secs
+) {
+    @autoreleasepool {
+        auto* ctx = reinterpret_cast<LaminarMetalCtx*>(raw_ctx);
+        auto* pipe = reinterpret_cast<LaminarMetalPipeline*>(raw_pipe);
+        if (!ctx || !pipe) return -1;
+        if (num_buffers > 32) {
+            ctx->last_error = "num_buffers > 32";
+            return -2;
+        }
+        uint32_t n_iters = iters > 0 ? iters : 1;
+        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pipe->pso];
+        for (uint32_t i = 0; i < num_buffers; ++i) {
+            auto* b = reinterpret_cast<LaminarMetalBuffer*>(raw_bufs[i]);
+            if (!b) {
+                ctx->last_error = "null Metal buffer handle";
+                return -4;
+            }
+            [enc setBuffer:b->buf offset:0 atIndex:i];
+        }
+        if (params_ptr != nullptr && params_bytes > 0) {
+            [enc setBytes:params_ptr length:static_cast<size_t>(params_bytes) atIndex:num_buffers];
+        }
+        MTLSize grid = MTLSizeMake(grid_x, grid_y, grid_z);
+        MTLSize tg = MTLSizeMake(tg_x, tg_y, tg_z);
+        for (uint32_t it = 0; it < n_iters; ++it) {
+            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        }
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if ([cb status] == MTLCommandBufferStatusError) {
+            NSError* err = [cb error];
+            ctx->last_error = err ? [[err localizedDescription] UTF8String] : "MTLCommandBuffer failed";
+            return -3;
+        }
+        if (out_gpu_secs) {
+            double start = [cb GPUStartTime];
+            double end = [cb GPUEndTime];
+            *out_gpu_secs = (end > start) ? (end - start) : 0.0;
+        }
+        return 0;
+    }
 }
 
 int laminar_metal_dispatch_buffers(
@@ -171,7 +345,18 @@ int laminar_metal_dispatch_buffers(
 }
 
 } // extern "C"
-"#;
+"##;
+
+/// Hardware pipeline properties queried from `MTLComputePipelineState`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetalPipelineStats {
+    /// Maximum threads allowed per threadgroup for this compiled pipeline.
+    pub max_total_threads_per_threadgroup: u32,
+    /// SIMD-group execution width (32 on Apple Silicon).
+    pub thread_execution_width: u32,
+    /// Static `threadgroup` memory footprint in bytes.
+    pub static_threadgroup_memory_length: u64,
+}
 
 /// Live Apple Silicon Metal execution runtime.
 pub struct MetalRuntime {
@@ -180,8 +365,33 @@ pub struct MetalRuntime {
     destroy_ctx: unsafe extern "C" fn(*mut c_void),
     device_name_fn: unsafe extern "C" fn(*mut c_void) -> *const c_char,
     last_error_fn: unsafe extern "C" fn(*mut c_void) -> *const c_char,
+    compile_library_fn: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
+    destroy_library_fn: unsafe extern "C" fn(*mut c_void),
+    library_pipeline_fn:
+        unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void,
     compile_msl_fn: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> *mut c_void,
     destroy_pipe_fn: unsafe extern "C" fn(*mut c_void),
+    pipeline_stats_fn: unsafe extern "C" fn(*mut c_void, *mut u32, *mut u32, *mut u64),
+    supports_metal4_mpp_fn: unsafe extern "C" fn(*mut c_void) -> c_int,
+    alloc_buffer_fn: unsafe extern "C" fn(*mut c_void, u64) -> *mut c_void,
+    buffer_contents_fn: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    destroy_buffer_fn: unsafe extern "C" fn(*mut c_void),
+    dispatch_device_fn: unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        u32,
+        *const *mut c_void,
+        *const c_void,
+        u64,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        *mut f64,
+    ) -> c_int,
     dispatch_fn: unsafe extern "C" fn(
         *mut c_void,
         *mut c_void,
@@ -203,10 +413,88 @@ pub struct MetalRuntime {
 // SAFETY: Metal device and command queue handles are thread-safe when synchronized through `&self`.
 unsafe impl Send for MetalRuntime {}
 
+/// Compiled multi-kernel Metal shader library (`id<MTLLibrary>`).
+pub struct MetalLibrary {
+    raw: *mut c_void,
+    destroy_fn: unsafe extern "C" fn(*mut c_void),
+}
+
+impl Drop for MetalLibrary {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: Library was created by `laminar_metal_compile_library`.
+            unsafe { (self.destroy_fn)(self.raw) };
+        }
+    }
+}
+
+/// Persistent unified-memory Metal GPU buffer (`MTLResourceStorageModeShared`).
+pub struct MetalBuffer {
+    raw: *mut c_void,
+    contents: *mut u8,
+    len: usize,
+    destroy_fn: unsafe extern "C" fn(*mut c_void),
+}
+
+impl MetalBuffer {
+    /// Byte length requested at allocation time.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` if the buffer was allocated with zero byte length.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Zero-copy read slice over unified memory.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        if self.len == 0 {
+            &[]
+        } else {
+            // SAFETY: `contents` is a live `MTLResourceStorageModeShared` allocation of `len` bytes.
+            unsafe { std::slice::from_raw_parts(self.contents, self.len) }
+        }
+    }
+
+    /// Zero-copy mutable slice over unified memory.
+    #[must_use]
+    pub fn as_bytes_mut(&mut self) -> &mut [u8] {
+        if self.len == 0 {
+            &mut []
+        } else {
+            // SAFETY: `contents` is a live `MTLResourceStorageModeShared` allocation of `len` bytes,
+            // exclusively borrowed through `&mut self`.
+            unsafe { std::slice::from_raw_parts_mut(self.contents, self.len) }
+        }
+    }
+}
+
+impl Drop for MetalBuffer {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: Buffer was created by `laminar_metal_alloc_buffer`.
+            unsafe { (self.destroy_fn)(self.raw) };
+        }
+    }
+}
+
 /// Compiled Metal compute pipeline owned by a [`MetalRuntime`].
 pub struct MetalPipeline {
     raw: *mut c_void,
+    stats: MetalPipelineStats,
     destroy_fn: unsafe extern "C" fn(*mut c_void),
+}
+
+impl MetalPipeline {
+    /// Hardware occupancy/threadgroup stats queried from `MTLComputePipelineState`.
+    #[must_use]
+    pub const fn stats(&self) -> MetalPipelineStats {
+        self.stats
+    }
 }
 
 impl Drop for MetalPipeline {
@@ -299,6 +587,10 @@ impl MetalRuntime {
     }
 
     /// Creates a live Metal runtime on the system default Apple Silicon GPU.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Loads all FFI function pointers from the cached Metal Objective-C++ shim."
+    )]
     pub fn new(cache: &KernelCache) -> anyhow::Result<Self> {
         let dylib = ensure_metal_shim(cache)?;
         let lib = DynLib::open_path(&dylib)?;
@@ -322,6 +614,21 @@ impl MetalRuntime {
             "laminar_metal_last_error",
             unsafe extern "C" fn(*mut c_void) -> *const c_char
         );
+        let compile_library_fn = load_metal_sym!(
+            lib,
+            "laminar_metal_compile_library",
+            unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void
+        );
+        let destroy_library_fn = load_metal_sym!(
+            lib,
+            "laminar_metal_destroy_library",
+            unsafe extern "C" fn(*mut c_void)
+        );
+        let library_pipeline_fn = load_metal_sym!(
+            lib,
+            "laminar_metal_library_pipeline",
+            unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void
+        );
         let compile_msl_fn = load_metal_sym!(
             lib,
             "laminar_metal_compile_msl",
@@ -331,6 +638,51 @@ impl MetalRuntime {
             lib,
             "laminar_metal_destroy_pipeline",
             unsafe extern "C" fn(*mut c_void)
+        );
+        let pipeline_stats_fn = load_metal_sym!(
+            lib,
+            "laminar_metal_pipeline_stats",
+            unsafe extern "C" fn(*mut c_void, *mut u32, *mut u32, *mut u64)
+        );
+        let supports_metal4_mpp_fn = load_metal_sym!(
+            lib,
+            "laminar_metal_supports_metal4_mpp",
+            unsafe extern "C" fn(*mut c_void) -> c_int
+        );
+        let alloc_buffer_fn = load_metal_sym!(
+            lib,
+            "laminar_metal_alloc_buffer",
+            unsafe extern "C" fn(*mut c_void, u64) -> *mut c_void
+        );
+        let buffer_contents_fn = load_metal_sym!(
+            lib,
+            "laminar_metal_buffer_contents",
+            unsafe extern "C" fn(*mut c_void) -> *mut c_void
+        );
+        let destroy_buffer_fn = load_metal_sym!(
+            lib,
+            "laminar_metal_destroy_buffer",
+            unsafe extern "C" fn(*mut c_void)
+        );
+        let dispatch_device_fn = load_metal_sym!(
+            lib,
+            "laminar_metal_dispatch_device_buffers",
+            unsafe extern "C" fn(
+                *mut c_void,
+                *mut c_void,
+                u32,
+                *const *mut c_void,
+                *const c_void,
+                u64,
+                u32,
+                u32,
+                u32,
+                u32,
+                u32,
+                u32,
+                u32,
+                *mut f64,
+            ) -> c_int
         );
         let dispatch_fn = load_metal_sym!(
             lib,
@@ -361,8 +713,17 @@ impl MetalRuntime {
             destroy_ctx,
             device_name_fn,
             last_error_fn,
+            compile_library_fn,
+            destroy_library_fn,
+            library_pipeline_fn,
             compile_msl_fn,
             destroy_pipe_fn,
+            pipeline_stats_fn,
+            supports_metal4_mpp_fn,
+            alloc_buffer_fn,
+            buffer_contents_fn,
+            destroy_buffer_fn,
+            dispatch_device_fn,
             dispatch_fn,
         })
     }
@@ -385,6 +746,77 @@ impl MetalRuntime {
         }
     }
 
+    /// Returns `true` if this Apple Silicon GPU + macOS runtime supports Metal 4 `mpp::tensor_ops`
+    /// (`__METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)`).
+    #[must_use]
+    pub fn supports_metal4_mpp(&self) -> bool {
+        // SAFETY: `self.ctx` is live and probes a self-contained static MSL snippet.
+        unsafe { (self.supports_metal4_mpp_fn)(self.ctx) != 0 }
+    }
+
+    fn query_pipeline_stats(&self, raw_pipe: *mut c_void) -> MetalPipelineStats {
+        let mut max_tg = 0u32;
+        let mut simd_w = 0u32;
+        let mut static_tg = 0u64;
+        // SAFETY: `raw_pipe` is a valid `LaminarMetalPipeline*` and out-pointers are valid.
+        unsafe {
+            (self.pipeline_stats_fn)(
+                raw_pipe,
+                &raw mut max_tg,
+                &raw mut simd_w,
+                &raw mut static_tg,
+            );
+        }
+        MetalPipelineStats {
+            max_total_threads_per_threadgroup: max_tg,
+            thread_execution_width: simd_w,
+            static_threadgroup_memory_length: static_tg,
+        }
+    }
+
+    /// Compiles a multi-kernel MSL source string into a reusable [`MetalLibrary`].
+    pub fn compile_library(&self, source: &str) -> anyhow::Result<MetalLibrary> {
+        let c_src = CString::new(source)?;
+        // SAFETY: Valid C string and live Metal context.
+        let raw = unsafe { (self.compile_library_fn)(self.ctx, c_src.as_ptr()) };
+        if raw.is_null() {
+            bail!("Metal MSL library compile failed: {}", self.last_error());
+        }
+        Ok(MetalLibrary {
+            raw,
+            destroy_fn: self.destroy_library_fn,
+        })
+    }
+
+    /// Emits and compiles a bundle of [`KernelProgram`]s into one shared [`MetalLibrary`].
+    pub fn compile_bundle(&self, programs: &[KernelProgram]) -> anyhow::Result<MetalLibrary> {
+        let msl = emit_metal_bundle(programs)?;
+        self.compile_library(&msl)
+    }
+
+    /// Resolves a compute pipeline `entry_name` from an already-compiled [`MetalLibrary`].
+    pub fn library_pipeline(
+        &self,
+        library: &MetalLibrary,
+        entry_name: &str,
+    ) -> anyhow::Result<MetalPipeline> {
+        let c_entry = CString::new(entry_name)?;
+        // SAFETY: Valid C string, live Metal context, and live `MetalLibrary`.
+        let raw = unsafe { (self.library_pipeline_fn)(self.ctx, library.raw, c_entry.as_ptr()) };
+        if raw.is_null() {
+            bail!(
+                "Metal pipeline resolution failed for {entry_name:?}: {}",
+                self.last_error()
+            );
+        }
+        let stats = self.query_pipeline_stats(raw);
+        Ok(MetalPipeline {
+            raw,
+            stats,
+            destroy_fn: self.destroy_pipe_fn,
+        })
+    }
+
     /// Emits and compiles a [`KernelProgram`] into a live Metal compute pipeline.
     pub fn compile_program(&self, program: &KernelProgram) -> anyhow::Result<MetalPipeline> {
         let emitted = program.emit(TargetArch::Metal)?;
@@ -403,10 +835,79 @@ impl MetalRuntime {
                 self.last_error()
             );
         }
+        let stats = self.query_pipeline_stats(raw);
         Ok(MetalPipeline {
             raw,
+            stats,
             destroy_fn: self.destroy_pipe_fn,
         })
+    }
+
+    /// Allocates a persistent unified-memory `MTLResourceStorageModeShared` buffer.
+    pub fn alloc_buffer(&self, byte_len: usize) -> anyhow::Result<MetalBuffer> {
+        // SAFETY: Live Metal context.
+        let raw = unsafe { (self.alloc_buffer_fn)(self.ctx, byte_len as u64) };
+        if raw.is_null() {
+            bail!(
+                "Metal buffer allocation ({byte_len} bytes) failed: {}",
+                self.last_error()
+            );
+        }
+        // SAFETY: `raw` is a live `LaminarMetalBuffer*`.
+        let contents = unsafe { (self.buffer_contents_fn)(raw).cast::<u8>() };
+        Ok(MetalBuffer {
+            raw,
+            contents,
+            len: byte_len,
+            destroy_fn: self.destroy_buffer_fn,
+        })
+    }
+
+    /// Dispatches `pipeline` over persistent unified-memory [`MetalBuffer`]s for `iters`
+    /// back-to-back iterations inside one `MTLCommandBuffer`, returning hardware GPU elapsed time
+    /// in seconds (`GPUEndTime - GPUStartTime`).
+    pub fn dispatch_device_buffers(
+        &self,
+        pipeline: &MetalPipeline,
+        buffers: &[&MetalBuffer],
+        params_bytes: &[u8],
+        grid: [u32; 3],
+        threadgroup: [u32; 3],
+        iters: u32,
+    ) -> anyhow::Result<f64> {
+        let raw_bufs: Vec<*mut c_void> = buffers.iter().map(|b| b.raw).collect();
+        let params_ptr = if params_bytes.is_empty() {
+            std::ptr::null()
+        } else {
+            params_bytes.as_ptr().cast::<c_void>()
+        };
+        let mut gpu_secs = 0.0f64;
+        // SAFETY: All `MetalBuffer` handles and `pipeline` are live for the duration of the call.
+        let rc = unsafe {
+            (self.dispatch_device_fn)(
+                self.ctx,
+                pipeline.raw,
+                u32::try_from(raw_bufs.len())?,
+                raw_bufs.as_ptr(),
+                params_ptr,
+                params_bytes.len() as u64,
+                grid[0],
+                grid[1],
+                grid[2],
+                threadgroup[0],
+                threadgroup[1],
+                threadgroup[2],
+                iters.max(1),
+                &raw mut gpu_secs,
+            )
+        };
+        if rc != 0 {
+            bail!(
+                "Metal device-buffer dispatch failed (rc={rc}): {}",
+                self.last_error()
+            );
+        }
+        Ok(gpu_secs)
     }
 
     /// Dispatches `pipeline` with host buffers mapped into `MTLResourceStorageModeShared` and

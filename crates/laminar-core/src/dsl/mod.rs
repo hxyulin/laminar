@@ -30,6 +30,7 @@ pub use builder::{KernelBuilder, LamModuleBuilder};
 pub use epilogue::{EpilogueContext, EpilogueOp, EpilogueRequirements};
 pub use ext::{CustomKernelOp, InlineTarget, PdlMode, SourceLoc};
 pub use lower_cuda::emit_cuda_bundle;
+pub use lower_metal::emit_metal_bundle;
 pub use manifest::{DispatchKey, LaminarManifest, ManifestEntry, sha256_hex};
 pub use memory_model::{
     AccessKind, AccessScope, CtaMemoryModel, HazardKind, MemoryRace, SharedAccess, SharedRegion,
@@ -836,6 +837,7 @@ mod tests {
                     num_q_heads: 24,
                     split_kv: 4,
                     out_enc: QuantEncoding::Bf16,
+                    output_gate: false,
                 },
                 schedule: base_sched.clone(),
                 epilogue: Vec::new(),

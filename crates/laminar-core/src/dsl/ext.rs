@@ -101,13 +101,16 @@ pub enum InlineTarget {
         #[serde(default, skip_serializing_if = "SourceLoc::is_empty")]
         source_loc: SourceLoc,
     },
-    /// Apple Silicon Metal Shading Language (MSL 3.x) inline implementation.
+    /// Apple Silicon Metal Shading Language (MSL 3.x / Metal 4) inline implementation.
     MetalMsl {
         /// Optional helper functions / auxiliary kernels emitted ahead of the entry kernel.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         helper_code: String,
         /// Body statements placed inside the auto-generated `kernel void` function.
         body_code: String,
+        /// Optional `.lam` source file & line numbers for emitted `#line` directives.
+        #[serde(default, skip_serializing_if = "SourceLoc::is_empty")]
+        source_loc: SourceLoc,
     },
     /// Vulkan 1.3 GLSL 4.60 compute shader inline implementation.
     VulkanGlsl {

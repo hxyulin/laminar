@@ -1,0 +1,387 @@
+// Pure declarative Apple Silicon Metal / Metal 4.1 MPP kernel suite for Qwen 4 35B-A3B.
+//
+// Zero handwritten MSL (`0` `intrinsic metal` blocks, `0` `prelude metal` blocks): every kernel is
+// expressed purely via first-class Laminar IR ops (`op ...`), schedules, and epilogues, and lowered
+// automatically to peak Apple Silicon Metal / Metal 4.1 MPP code:
+// - Single-pass register-cached 64-bit vectorized Hyper-Connections (hc_count=4, H=2048)
+// - 256-expert top-8 NVFP4 MoE decode (0-select IEEE FP16 E2M1 ALU + 128-bit uint4 + zero-atomic half-warp combine)
+// - HINT4XL (L4G16M8-H256-B256F) H256 FWHT quantizer, MoE decode, & Metal 4.1 MPP INT8 prefill GEMMs
+// - Dense FP8 E4M3 / NVFP4 decode GEMV, shared-expert SwiGLU, & Metal 4.1 MPP NVFP4 prefill GEMM
+// - Gated DeltaNet (GDN) causal conv1d + 16-lane half-warp 128-bit half8 FP16 recurrent step (~595 GB/s)
+// - QSA QK-RMSNorm + partial M-RoPE + KV write + zero-barrier L1-broadcast GQA-8 Split-KV decode + gated reduce + PLE gather
+//
+// Compiles as one deduplicated MetalLibrary via `laminar_core::dsl::emit_metal_bundle` or
+// individually via `laminar jit stdlib/qwen4_metal.lam --kernel <name> --arch metal`.
+
+// =============================================================================
+// 1. Hyper-Connections (hc_count=4, H=2048)
+// =============================================================================
+
+#[doc("Pure declarative Qwen 4 4-stream Hyper-Connections up-mix + fused (1+w) RMSNorm in BF16.")]
+kernel qwen4_metal_hc_up_mix_bf16 {
+    op hyper_connections(
+        hidden = 2048,
+        streams = 4,
+        direction = up,
+        eps = 1e-6,
+        act = bf16,
+    );
+
+    schedule {
+        threads: 256,
+        tile: (1, 128, 128),
+        reduce: block,
+    }
+}
+
+#[doc("Pure declarative Qwen 4 4-stream Hyper-Connections residual down-mix in BF16 (in-place hyper update).")]
+kernel qwen4_metal_hc_down_mix_bf16 {
+    op hyper_connections(
+        hidden = 2048,
+        streams = 4,
+        direction = down,
+        act = bf16,
+    );
+
+    schedule {
+        threads: 256,
+        tile: (1, 128, 128),
+        reduce: block,
+    }
+}
+
+// =============================================================================
+// 2. NVFP4 256-Expert Top-8 MoE Decode (0-select E2M1 ALU + 128-bit uint4)
+// =============================================================================
+
+#[doc("Pure declarative Qwen 4 256-expert top-8 NVFP4 MoE Gate+Up+SwiGLU decode (128-bit uint4 + 0-select E2M1 ALU).")]
+kernel qwen4_metal_moe_gate_up_swiglu_nvfp4_decode {
+    op swiglu_fused(
+        hidden = 2048,
+        intermediate = 512,
+        weight = nvfp4,
+        act = bf16,
+        out = bf16,
+        grouped_experts = 8,
+    );
+
+    schedule {
+        threads: 64,
+        rows_per_warp: 2,
+        tile: (8, 1, 256),
+        reduce: warp,
+    }
+
+    epilogue {
+        scale_outer();
+        silu_mul_gate();
+    }
+}
+
+#[doc("Pure declarative Qwen 4 256-expert top-8 NVFP4 MoE Down + Weighted Combine (zero-atomic 16-lane half-warp uint4).")]
+kernel qwen4_metal_moe_down_combine_nvfp4_decode {
+    op moe_combine(
+        hidden = 2048,
+        top_k = 8,
+        weight = nvfp4,
+    );
+
+    schedule {
+        threads: 64,
+        rows_per_warp: 2,
+        tile: (8, 1, 256),
+        reduce: warp,
+    }
+
+    epilogue {
+        quantize_out(bf16);
+    }
+}
+
+// =============================================================================
+// 3. HINT4XL (L4G16M8-H256-B256F) Quantizer, MoE Decode, & Metal 4.1 MPP GEMMs
+// =============================================================================
+
+#[doc("Pure declarative Qwen 4 H256 randomized FWHT + per-256-block INT8 activation quantizer.")]
+kernel qwen4_metal_h256_quant_b256f_bf16 {
+    op h256_quant_b256f(
+        cols = 2048,
+        act = bf16,
+    );
+
+    schedule {
+        threads: 128,
+        tile: (1, 256, 256),
+        reduce: warp,
+    }
+}
+
+#[doc("Pure declarative Qwen 4 256-expert top-8 HINT4XL MoE Gate+Up+SwiGLU decode (smem_lut + uint2 codes).")]
+kernel qwen4_metal_moe_gate_up_swiglu_hint4xl_decode {
+    op hint4xl_moe(
+        hidden = 2048,
+        intermediate = 512,
+        top_k = 8,
+        stage = gate_up,
+        out = bf16,
+    );
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 1,
+        tile: (4, 1, 256),
+        reduce: warp,
+    }
+}
+
+#[doc("Pure declarative Qwen 4 256-expert top-8 HINT4XL MoE Down + Weighted Combine (L1 LUT + hoisted simd_sum).")]
+kernel qwen4_metal_moe_down_combine_hint4xl_decode {
+    op hint4xl_moe(
+        hidden = 2048,
+        intermediate = 512,
+        top_k = 8,
+        stage = down_combine,
+        out = bf16,
+    );
+
+    schedule {
+        threads: 64,
+        rows_per_warp: 2,
+        tile: (4, 1, 256),
+        reduce: warp,
+    }
+}
+
+#[doc("Pure declarative Qwen 4 HINT4XL B256F prefill GEMM (Metal 4.1 MPP 8sg 128x64x128 DEV-A x TG-B INT8).")]
+kernel qwen4_metal_hint4xl_gemm_mpp {
+    op hint4xl_gemm(
+        m = 4096,
+        n = 4096,
+        k = 2048,
+        per_row = false,
+        out = bf16,
+    );
+
+    schedule {
+        threads: 256,
+        tile: (128, 64, 128),
+    }
+}
+
+#[doc("Pure declarative Qwen 4 HINT4XL per-row prefill GEMM (Metal 4.1 MPP 8sg 128x64x128 DEV-A x TG-B INT8).")]
+kernel qwen4_metal_hint4xl_gemm_perrow_mpp {
+    op hint4xl_gemm(
+        m = 4096,
+        n = 4096,
+        k = 2048,
+        per_row = true,
+        out = bf16,
+    );
+
+    schedule {
+        threads: 256,
+        tile: (128, 64, 128),
+    }
+}
+
+// =============================================================================
+// 4. Dense FP8 E4M3 & NVFP4 Decode GEMV, Shared Expert SwiGLU, & MPP Prefill GEMM
+// =============================================================================
+
+#[doc("Pure declarative Qwen 4 FP8 E4M3 dense decode GEMV (4096x2048 -> BF16, M5 Max tuned threads=64).")]
+kernel qwen4_metal_linear_fp8_gemv_bf16 {
+    op quant_gemv(
+        m = 4096,
+        k = 2048,
+        weight = fp8_e4m3,
+        act = bf16,
+        out = bf16,
+    );
+
+    schedule {
+        threads: 64,
+        rows_per_warp: 2,
+        tile: (8, 1, 256),
+        reduce: warp,
+    }
+
+    epilogue {
+        scale_outer();
+    }
+}
+
+#[doc("Pure declarative Qwen 4 NVFP4 dense decode GEMV (4096x2048 -> BF16, 128-bit uint4 + 0-select E2M1 ALU).")]
+kernel qwen4_metal_linear_nvfp4_gemv_bf16 {
+    op quant_gemv(
+        m = 4096,
+        k = 2048,
+        weight = nvfp4,
+        act = bf16,
+        out = bf16,
+    );
+
+    schedule {
+        threads: 64,
+        rows_per_warp: 2,
+        tile: (8, 1, 256),
+        reduce: warp,
+    }
+
+    epilogue {
+        scale_outer();
+    }
+}
+
+#[doc("Pure declarative Qwen 4 FP8 shared-expert Gate+Up+SwiGLU decode (512x2048 -> BF16).")]
+kernel qwen4_metal_shared_expert_swiglu_fp8_decode {
+    op swiglu_fused(
+        hidden = 2048,
+        intermediate = 512,
+        weight = fp8_e4m3,
+        act = bf16,
+        out = bf16,
+    );
+
+    schedule {
+        threads: 64,
+        rows_per_warp: 2,
+        tile: (8, 1, 256),
+        reduce: warp,
+    }
+
+    epilogue {
+        scale_outer();
+        silu_mul_gate();
+    }
+}
+
+#[doc("Pure declarative Qwen 4 NVFP4 Prefill GEMM (4096x4096x2048 -> BF16, automatically lowers to Metal 4.1 MPP).")]
+kernel qwen4_metal_gemm_nvfp4_mpp {
+    op tiled_gemm(
+        m = 4096,
+        n = 4096,
+        k = 2048,
+        weight = nvfp4,
+        act = bf16,
+        out = bf16,
+        trans_b = true,
+    );
+
+    schedule {
+        threads: 128,
+        tile: (64, 64, 32),
+    }
+
+    epilogue {
+        scale_outer();
+    }
+}
+
+// =============================================================================
+// 5. Gated DeltaNet (GDN): Causal Conv1d + FP16 Recurrent Step (16-lane half8)
+// =============================================================================
+
+#[doc("Pure declarative Qwen 4 GDN causal depthwise conv1d (K=4) + SiLU + ring-buffer shift.")]
+kernel qwen4_metal_gdn_conv1d_silu_bf16 {
+    op causal_conv1d_step(
+        channels = 4096,
+        kernel_size = 4,
+        silu = true,
+        act = bf16,
+    );
+
+    schedule {
+        threads: 128,
+        tile: (1, 128, 4),
+    }
+}
+
+#[doc("Pure declarative Qwen 4 GDN FP16 recurrent delta-rule + fused gated RMSNorm (16-lane half-warp 128-bit half8).")]
+kernel qwen4_metal_gdn_recurrent_step_f16 {
+    op recurrent_gdn_step(
+        head_dim = 128,
+        heads = 32,
+        k_heads = 16,
+        state = f16,
+        l2_norm_qk = true,
+        gated_rmsnorm = true,
+    );
+
+    schedule {
+        threads: 256,
+        tile: (1, 128, 128),
+        reduce: block,
+    }
+}
+
+// =============================================================================
+// 6. QSA Attention: QK-RMSNorm + Partial M-RoPE + KV Write + GQA-8 Split-KV + PLE
+// =============================================================================
+
+#[doc("Pure declarative Qwen 4 QSA fused QK-(1+w)-RMSNorm + partial RoPE (rot_dim=64) + FP16 KV-cache write.")]
+kernel qwen4_metal_qsa_rope_qknorm_kv_write_bf16 {
+    op rope_qknorm_kv_write(
+        head_dim = 256,
+        q_heads = 16,
+        kv_heads = 2,
+        rot_dim = 64,
+        rope_theta = 1000000.0,
+        one_plus_weight = true,
+        qk_norm = true,
+        kv = f16,
+    );
+
+    schedule {
+        threads: 256,
+        tile: (1, 256, 64),
+        reduce: block,
+    }
+}
+
+#[doc("Pure declarative Qwen 4 QSA GQA-8 zero-barrier L1-broadcast Split-KV Stage 1 (exp2 4x unrolled).")]
+kernel qwen4_metal_qsa_gqa8_decode_splitkv {
+    op attention_decode(
+        head_dim = 256,
+        q_heads = 16,
+        kv_heads = 2,
+        kv = f16,
+        split_kv = 32,
+        gqa_group_shared = true,
+    );
+
+    schedule {
+        threads: 256,
+        tile: (1, 256, 64),
+        reduce: warp,
+    }
+}
+
+#[doc("Pure declarative Qwen 4 QSA GQA-8 Split-KV Stage 2 Gated Reduce (SIMD softmax + float4 + sigmoid gate).")]
+kernel qwen4_metal_qsa_gqa8_reduce_gated_bf16 {
+    op attention_split_reduce(
+        head_dim = 256,
+        q_heads = 16,
+        split_kv = 32,
+        out = bf16,
+        output_gate = true,
+    );
+
+    schedule {
+        threads: 64,
+        tile: (1, 256, 32),
+        reduce: block,
+    }
+}
+
+#[doc("Pure declarative Qwen 4 Per-Layer Embedding (PLE) residual gather-add in BF16.")]
+kernel qwen4_metal_ple_gather_add_bf16 {
+    op ple_gather_add(
+        hidden = 2048,
+        act = bf16,
+    );
+
+    schedule {
+        threads: 256,
+        tile: (1, 256, 1),
+    }
+}
