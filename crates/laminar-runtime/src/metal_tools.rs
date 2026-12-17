@@ -445,6 +445,7 @@ fn build_synthetic_metal_launch(
             hidden,
             top_k,
             weight_enc,
+            ..
         } => {
             let inter = 512usize;
             let experts = (*top_k).max(8);
@@ -689,6 +690,7 @@ fn build_synthetic_metal_launch(
             is_down,
             eps,
             act_enc,
+            ..
         } => {
             let rows = 1usize;
             let elem_bytes = act_enc.payload_bits().div_ceil(8).max(2);

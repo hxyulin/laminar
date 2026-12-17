@@ -1,17 +1,14 @@
 #[doc("Exact-ABI Qwen 4 Gemma-style 1-centered RMSNorm (`x * rsqrt(ms + eps) * (1 + w)`) with 2048-elem single-pass register path and PDL trigger.")]
 #[pdl(enabled = false, wait_after_preload = false, trigger = early_stage(0))]
 #[occupancy(min_blocks = 4, max_spills = 0)]
-kernel qwen4_rms_norm_1p<G: dim = 4, H: dim = 2048>(
-    act x: Tensor<[G, H], bf16>,
-    weight w: Tensor<[H], bf16>,
-    out out: Tensor<[G, H], bf16>,
-    param total_groups: i32,
-    param group_size: i32,
-    param weight_len: i32,
-    param eps: f32,
-) {
-    grid (G, 1, 1);
-    smem 0;
+kernel qwen4_rms_norm_1p {
+    op rms_norm(
+        hidden = 2048,
+        eps = 1e-6,
+        one_plus_weight = true,
+        residual_add = false,
+        grouped = true,
+    );
 
     schedule {
         threads: 256,
@@ -26,111 +23,18 @@ kernel qwen4_rms_norm_1p<G: dim = 4, H: dim = 2048>(
         reduce: block,
         mma: none,
     }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    const int g = static_cast<int>(blockIdx.x);
-    if (g >= total_groups) return;
-    siphon_dsl::pdl_trigger();
-    __shared__ float smem[8];
-    const uint64_t base = static_cast<uint64_t>(g) * group_size;
-    const int w_base = static_cast<int>((static_cast<uint64_t>(g) * group_size) % weight_len);
-
-    float sum_sq = 0.0f;
-    if ((group_size & 7) == 0 && (w_base & 7) == 0) {
-        const int vec8 = group_size >> 3;
-        const uint4* xv = reinterpret_cast<const uint4*>(x + base);
-        const uint4* wv = reinterpret_cast<const uint4*>(w + w_base);
-        uint4* ov = reinterpret_cast<uint4*>(out + base);
-        auto pack_pair = [](uint32_t xp, uint32_t wp, float inv_rms) -> uint32_t {
-            const __nv_bfloat16 lo =
-                siphon_dsl::f32_to_bf16(siphon_dsl::bf16_lo(xp) * inv_rms * (1.0f + siphon_dsl::bf16_lo(wp)));
-            const __nv_bfloat16 hi =
-                siphon_dsl::f32_to_bf16(siphon_dsl::bf16_hi(xp) * inv_rms * (1.0f + siphon_dsl::bf16_hi(wp)));
-            const uint16_t lo_u = *reinterpret_cast<const uint16_t*>(&lo);
-            const uint16_t hi_u = *reinterpret_cast<const uint16_t*>(&hi);
-            return static_cast<uint32_t>(lo_u) | (static_cast<uint32_t>(hi_u) << 16);
-        };
-        if (vec8 == 256) {
-            const uint4 q = xv[threadIdx.x];
-            const uint4 ww = wv[threadIdx.x];
-            const float a0 = siphon_dsl::bf16_lo(q.x), a1 = siphon_dsl::bf16_hi(q.x);
-            const float a2 = siphon_dsl::bf16_lo(q.y), a3 = siphon_dsl::bf16_hi(q.y);
-            const float a4 = siphon_dsl::bf16_lo(q.z), a5 = siphon_dsl::bf16_hi(q.z);
-            const float a6 = siphon_dsl::bf16_lo(q.w), a7 = siphon_dsl::bf16_hi(q.w);
-            sum_sq = fmaf(a0, a0, sum_sq);
-            sum_sq = fmaf(a1, a1, sum_sq);
-            sum_sq = fmaf(a2, a2, sum_sq);
-            sum_sq = fmaf(a3, a3, sum_sq);
-            sum_sq = fmaf(a4, a4, sum_sq);
-            sum_sq = fmaf(a5, a5, sum_sq);
-            sum_sq = fmaf(a6, a6, sum_sq);
-            sum_sq = fmaf(a7, a7, sum_sq);
-            const float inv_rms =
-                rsqrtf(siphon_dsl::block_sum_256(sum_sq, smem) / static_cast<float>(group_size) + eps);
-            uint4 res;
-            res.x = pack_pair(q.x, ww.x, inv_rms);
-            res.y = pack_pair(q.y, ww.y, inv_rms);
-            res.z = pack_pair(q.z, ww.z, inv_rms);
-            res.w = pack_pair(q.w, ww.w, inv_rms);
-            ov[threadIdx.x] = res;
-            return;
-        }
-        for (int i = static_cast<int>(threadIdx.x); i < vec8; i += static_cast<int>(blockDim.x)) {
-            const uint4 q = xv[i];
-            const float a0 = siphon_dsl::bf16_lo(q.x), a1 = siphon_dsl::bf16_hi(q.x);
-            const float a2 = siphon_dsl::bf16_lo(q.y), a3 = siphon_dsl::bf16_hi(q.y);
-            const float a4 = siphon_dsl::bf16_lo(q.z), a5 = siphon_dsl::bf16_hi(q.z);
-            const float a6 = siphon_dsl::bf16_lo(q.w), a7 = siphon_dsl::bf16_hi(q.w);
-            sum_sq = fmaf(a0, a0, sum_sq);
-            sum_sq = fmaf(a1, a1, sum_sq);
-            sum_sq = fmaf(a2, a2, sum_sq);
-            sum_sq = fmaf(a3, a3, sum_sq);
-            sum_sq = fmaf(a4, a4, sum_sq);
-            sum_sq = fmaf(a5, a5, sum_sq);
-            sum_sq = fmaf(a6, a6, sum_sq);
-            sum_sq = fmaf(a7, a7, sum_sq);
-        }
-        const float inv_rms =
-            rsqrtf(siphon_dsl::block_sum_256(sum_sq, smem) / static_cast<float>(group_size) + eps);
-        for (int i = static_cast<int>(threadIdx.x); i < vec8; i += static_cast<int>(blockDim.x)) {
-            const uint4 q = xv[i];
-            const uint4 ww = wv[i];
-            uint4 res;
-            res.x = pack_pair(q.x, ww.x, inv_rms);
-            res.y = pack_pair(q.y, ww.y, inv_rms);
-            res.z = pack_pair(q.z, ww.z, inv_rms);
-            res.w = pack_pair(q.w, ww.w, inv_rms);
-            ov[i] = res;
-        }
-        return;
-    }
-
-    for (int d = static_cast<int>(threadIdx.x); d < group_size; d += static_cast<int>(blockDim.x)) {
-        const float v = siphon_dsl::bf16_to_f32(x[base + d]);
-        sum_sq = fmaf(v, v, sum_sq);
-    }
-    const float inv_rms =
-        rsqrtf(siphon_dsl::block_sum_256(sum_sq, smem) / static_cast<float>(group_size) + eps);
-    for (int d = static_cast<int>(threadIdx.x); d < group_size; d += static_cast<int>(blockDim.x)) {
-        const float v = siphon_dsl::bf16_to_f32(x[base + d]);
-        const float scale = 1.0f + siphon_dsl::bf16_to_f32(w[w_base + d]);
-        out[base + d] = siphon_dsl::f32_to_bf16(v * inv_rms * scale);
-    }"#;
-    }
 }
 
 #[doc("Exact-ABI Qwen 4 Hyper-Connections residual broadcast-inject (`hyper[r,s,d] += block_out[r,d] * inj_w[r,s]`).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = early_stage(0))]
 #[occupancy(min_blocks = 4, max_spills = 0)]
-kernel qwen4_hc_inject<B: dim = 1, HC: dim = 4, H: dim = 2048>(
-    out hyper: Tensor<[B, HC, H], bf16>,
-    act block_out: Tensor<[B, H], bf16>,
-    act inj_w: Tensor<[B, HC], f32>,
-    param rows: i32,
-    param hidden: i32,
-    param hc_count: i32,
-) {
-    grid (B, ceil_div(HC * H, 256), 1);
-    smem 0;
+kernel qwen4_hc_inject {
+    op hyper_connections(
+        hidden = 2048,
+        streams = 4,
+        mode = inject,
+        act = bf16,
+    );
 
     schedule {
         threads: 256,
@@ -145,39 +49,19 @@ kernel qwen4_hc_inject<B: dim = 1, HC: dim = 4, H: dim = 2048>(
         reduce: warp,
         mma: none,
     }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    const int r = static_cast<int>(blockIdx.x);
-    const int idx = static_cast<int>(blockIdx.y) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
-    const int hc_hidden = hc_count * hidden;
-    if (r >= rows || idx >= hc_hidden) return;
-    const int s = idx / hidden;
-    const int d = idx - s * hidden;
-    const uint64_t h_off = static_cast<uint64_t>(r) * hc_hidden + idx;
-    const float h = siphon_dsl::bf16_to_f32(hyper[h_off]);
-    const float b = siphon_dsl::bf16_to_f32(block_out[static_cast<uint64_t>(r) * hidden + d]);
-    const float w = inj_w[r * hc_count + s];
-    hyper[h_off] = siphon_dsl::f32_to_bf16(fmaf(b, w, h));"#;
-    }
 }
 
 #[doc("Exact-ABI Qwen 4 fused Hyper-Connections residual inject + 1-centered RMSNorm with PDL preload of norm_w/hyper/inj_w.")]
 #[pdl(wait_after_preload = true, trigger = early_stage(0))]
 #[occupancy(min_blocks = 1, max_spills = 0)]
-kernel qwen4_hc_inject_rms_norm_1p<B: dim = 1, HC: dim = 4, H: dim = 2048>(
-    state hyper: Tensor<[B, HC, H], bf16>,
-    act block_out: Tensor<[B, H], bf16>,
-    act inj_w: Tensor<[B, HC], f32>,
-    weight norm_w: Tensor<[HC, H], bf16>,
-    out hyper_normed: Tensor<[B, HC, H], bf16>,
-    param rows: i32,
-    param hidden: i32,
-    param hc_count: i32,
-    param weight_len: i32,
-    param eps: f32,
-) {
-    grid (B, HC, 1);
-    smem 0;
+kernel qwen4_hc_inject_rms_norm_1p {
+    op hyper_connections(
+        hidden = 2048,
+        streams = 4,
+        mode = inject_rms_norm,
+        eps = 1e-6,
+        act = bf16,
+    );
 
     schedule {
         threads: 256,
@@ -191,144 +75,6 @@ kernel qwen4_hc_inject_rms_norm_1p<B: dim = 1, HC: dim = 4, H: dim = 2048>(
         preload: 1,
         reduce: block,
         mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = true) {
-        body r#"    const int r = static_cast<int>(blockIdx.x);
-    const int s = static_cast<int>(blockIdx.y);
-    if (r >= rows || s >= hc_count) return;
-    __shared__ float smem[8];
-
-    const uint64_t h_base = (static_cast<uint64_t>(r) * hc_count + s) * hidden;
-    const uint64_t b_base = static_cast<uint64_t>(r) * hidden;
-    const int w_base = static_cast<int>((static_cast<uint64_t>(s) * hidden) % weight_len);
-
-    if ((hidden & 7) == 0 && (w_base & 7) == 0) {
-        const int vec8 = hidden >> 3;
-        uint4* hv = reinterpret_cast<uint4*>(hyper + h_base);
-        const uint4* bv = reinterpret_cast<const uint4*>(block_out + b_base);
-        const uint4* wv = reinterpret_cast<const uint4*>(norm_w + w_base);
-        uint4* ov = reinterpret_cast<uint4*>(hyper_normed + h_base);
-
-        auto pack_bf16x2 = [](float lo, float hi) -> uint32_t {
-            const __nv_bfloat16 a = siphon_dsl::f32_to_bf16(lo);
-            const __nv_bfloat16 b = siphon_dsl::f32_to_bf16(hi);
-            const uint16_t au = *reinterpret_cast<const uint16_t*>(&a);
-            const uint16_t bu = *reinterpret_cast<const uint16_t*>(&b);
-            return static_cast<uint32_t>(au) | (static_cast<uint32_t>(bu) << 16);
-        };
-        auto pack_norm = [&](uint32_t xp, uint32_t wp, float inv_rms) -> uint32_t {
-            return pack_bf16x2(
-                siphon_dsl::bf16_lo(xp) * inv_rms * (1.0f + siphon_dsl::bf16_lo(wp)),
-                siphon_dsl::bf16_hi(xp) * inv_rms * (1.0f + siphon_dsl::bf16_hi(wp)));
-        };
-
-        if (vec8 == 256) {
-            const uint4 ww = wv[threadIdx.x];
-            const float iw = inj_w[r * hc_count + s];
-            const uint4 hq = hv[threadIdx.x];
-            asm volatile("" : : "r"(hq.x), "f"(iw));
-            siphon_dsl::pdl_wait();
-            siphon_dsl::pdl_trigger();
-            const uint4 bq = bv[threadIdx.x];
-            uint4 nh;
-            nh.x = pack_bf16x2(fmaf(siphon_dsl::bf16_lo(bq.x), iw, siphon_dsl::bf16_lo(hq.x)),
-                               fmaf(siphon_dsl::bf16_hi(bq.x), iw, siphon_dsl::bf16_hi(hq.x)));
-            nh.y = pack_bf16x2(fmaf(siphon_dsl::bf16_lo(bq.y), iw, siphon_dsl::bf16_lo(hq.y)),
-                               fmaf(siphon_dsl::bf16_hi(bq.y), iw, siphon_dsl::bf16_hi(hq.y)));
-            nh.z = pack_bf16x2(fmaf(siphon_dsl::bf16_lo(bq.z), iw, siphon_dsl::bf16_lo(hq.z)),
-                               fmaf(siphon_dsl::bf16_hi(bq.z), iw, siphon_dsl::bf16_hi(hq.z)));
-            nh.w = pack_bf16x2(fmaf(siphon_dsl::bf16_lo(bq.w), iw, siphon_dsl::bf16_lo(hq.w)),
-                               fmaf(siphon_dsl::bf16_hi(bq.w), iw, siphon_dsl::bf16_hi(hq.w)));
-            hv[threadIdx.x] = nh;
-
-            float sum_sq = 0.0f;
-            const float a0 = siphon_dsl::bf16_lo(nh.x), a1 = siphon_dsl::bf16_hi(nh.x);
-            const float a2 = siphon_dsl::bf16_lo(nh.y), a3 = siphon_dsl::bf16_hi(nh.y);
-            const float a4 = siphon_dsl::bf16_lo(nh.z), a5 = siphon_dsl::bf16_hi(nh.z);
-            const float a6 = siphon_dsl::bf16_lo(nh.w), a7 = siphon_dsl::bf16_hi(nh.w);
-            sum_sq = fmaf(a0, a0, sum_sq);
-            sum_sq = fmaf(a1, a1, sum_sq);
-            sum_sq = fmaf(a2, a2, sum_sq);
-            sum_sq = fmaf(a3, a3, sum_sq);
-            sum_sq = fmaf(a4, a4, sum_sq);
-            sum_sq = fmaf(a5, a5, sum_sq);
-            sum_sq = fmaf(a6, a6, sum_sq);
-            sum_sq = fmaf(a7, a7, sum_sq);
-            const float inv_rms =
-                rsqrtf(siphon_dsl::block_sum_256(sum_sq, smem) / static_cast<float>(hidden) + eps);
-            uint4 res;
-            res.x = pack_norm(nh.x, ww.x, inv_rms);
-            res.y = pack_norm(nh.y, ww.y, inv_rms);
-            res.z = pack_norm(nh.z, ww.z, inv_rms);
-            res.w = pack_norm(nh.w, ww.w, inv_rms);
-            ov[threadIdx.x] = res;
-            return;
-        }
-
-        siphon_dsl::pdl_wait();
-        siphon_dsl::pdl_trigger();
-        const float iw = inj_w[r * hc_count + s];
-        float sum_sq = 0.0f;
-        for (int i = static_cast<int>(threadIdx.x); i < vec8; i += static_cast<int>(blockDim.x)) {
-            const uint4 hq = hv[i];
-            const uint4 bq = bv[i];
-            uint4 nh;
-            nh.x = pack_bf16x2(fmaf(siphon_dsl::bf16_lo(bq.x), iw, siphon_dsl::bf16_lo(hq.x)),
-                               fmaf(siphon_dsl::bf16_hi(bq.x), iw, siphon_dsl::bf16_hi(hq.x)));
-            nh.y = pack_bf16x2(fmaf(siphon_dsl::bf16_lo(bq.y), iw, siphon_dsl::bf16_lo(hq.y)),
-                               fmaf(siphon_dsl::bf16_hi(bq.y), iw, siphon_dsl::bf16_hi(hq.y)));
-            nh.z = pack_bf16x2(fmaf(siphon_dsl::bf16_lo(bq.z), iw, siphon_dsl::bf16_lo(hq.z)),
-                               fmaf(siphon_dsl::bf16_hi(bq.z), iw, siphon_dsl::bf16_hi(hq.z)));
-            nh.w = pack_bf16x2(fmaf(siphon_dsl::bf16_lo(bq.w), iw, siphon_dsl::bf16_lo(hq.w)),
-                               fmaf(siphon_dsl::bf16_hi(bq.w), iw, siphon_dsl::bf16_hi(hq.w)));
-            hv[i] = nh;
-            const float a0 = siphon_dsl::bf16_lo(nh.x), a1 = siphon_dsl::bf16_hi(nh.x);
-            const float a2 = siphon_dsl::bf16_lo(nh.y), a3 = siphon_dsl::bf16_hi(nh.y);
-            const float a4 = siphon_dsl::bf16_lo(nh.z), a5 = siphon_dsl::bf16_hi(nh.z);
-            const float a6 = siphon_dsl::bf16_lo(nh.w), a7 = siphon_dsl::bf16_hi(nh.w);
-            sum_sq = fmaf(a0, a0, sum_sq);
-            sum_sq = fmaf(a1, a1, sum_sq);
-            sum_sq = fmaf(a2, a2, sum_sq);
-            sum_sq = fmaf(a3, a3, sum_sq);
-            sum_sq = fmaf(a4, a4, sum_sq);
-            sum_sq = fmaf(a5, a5, sum_sq);
-            sum_sq = fmaf(a6, a6, sum_sq);
-            sum_sq = fmaf(a7, a7, sum_sq);
-        }
-        const float inv_rms =
-            rsqrtf(siphon_dsl::block_sum_256(sum_sq, smem) / static_cast<float>(hidden) + eps);
-        for (int i = static_cast<int>(threadIdx.x); i < vec8; i += static_cast<int>(blockDim.x)) {
-            const uint4 nh = hv[i];
-            const uint4 ww = wv[i];
-            uint4 res;
-            res.x = pack_norm(nh.x, ww.x, inv_rms);
-            res.y = pack_norm(nh.y, ww.y, inv_rms);
-            res.z = pack_norm(nh.z, ww.z, inv_rms);
-            res.w = pack_norm(nh.w, ww.w, inv_rms);
-            ov[i] = res;
-        }
-        return;
-    }
-
-    siphon_dsl::pdl_wait();
-    siphon_dsl::pdl_trigger();
-    const float iw = inj_w[r * hc_count + s];
-    float sum_sq = 0.0f;
-    for (int d = static_cast<int>(threadIdx.x); d < hidden; d += static_cast<int>(blockDim.x)) {
-        const __nv_bfloat16 nh = siphon_dsl::f32_to_bf16(
-            fmaf(siphon_dsl::bf16_to_f32(block_out[b_base + d]), iw, siphon_dsl::bf16_to_f32(hyper[h_base + d])));
-        hyper[h_base + d] = nh;
-        const float v = siphon_dsl::bf16_to_f32(nh);
-        sum_sq = fmaf(v, v, sum_sq);
-    }
-    const float inv_rms =
-        rsqrtf(siphon_dsl::block_sum_256(sum_sq, smem) / static_cast<float>(hidden) + eps);
-    for (int d = static_cast<int>(threadIdx.x); d < hidden; d += static_cast<int>(blockDim.x)) {
-        const float v = siphon_dsl::bf16_to_f32(hyper[h_base + d]);
-        hyper_normed[h_base + d] =
-            siphon_dsl::f32_to_bf16(v * inv_rms * (1.0f + siphon_dsl::bf16_to_f32(norm_w[w_base + d])));
-    }"#;
     }
 }
 

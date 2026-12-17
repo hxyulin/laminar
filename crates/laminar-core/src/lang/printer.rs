@@ -94,6 +94,10 @@ fn write_program(out: &mut String, program: &KernelProgram) {
         if !custom.doc.is_empty() {
             let _ = writeln!(out, "#[op_doc({})]", format_quoted_string(&custom.doc));
         }
+    } else if let Some(entry) = &program.entry_symbol
+        && entry != &program.name
+    {
+        let _ = writeln!(out, "#[entry({})]", format_quoted_string(entry));
     }
 
     write_pdl_attr(out, program.schedule.pdl);
@@ -409,6 +413,7 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             one_plus_weight,
             residual_add,
             act_enc,
+            grouped,
         } => {
             out.push_str("    op rms_norm(\n");
             let _ = writeln!(out, "        hidden = {hidden},");
@@ -417,6 +422,9 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             let _ = writeln!(out, "        residual_add = {residual_add},");
             if let Some(act) = act_enc {
                 let _ = writeln!(out, "        act = {act},");
+            }
+            if *grouped {
+                out.push_str("        grouped = true,\n");
             }
             out.push_str("    );\n");
         }
@@ -443,11 +451,15 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             hidden,
             top_k,
             weight_enc,
+            shared_gate,
         } => {
             out.push_str("    op moe_combine(\n");
             let _ = writeln!(out, "        hidden = {hidden},");
             let _ = writeln!(out, "        top_k = {top_k},");
             let _ = writeln!(out, "        weight = {weight_enc},");
+            if *shared_gate {
+                out.push_str("        shared_gate = true,\n");
+            }
             out.push_str("    );\n");
         }
         KernelBody::AttentionDecode {
@@ -824,17 +836,29 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             is_down,
             eps,
             act_enc,
+            inject_mode,
         } => {
             out.push_str("    op hyper_connections(\n");
             let _ = writeln!(out, "        hidden = {hidden},");
             let _ = writeln!(out, "        streams = {streams},");
-            let _ = writeln!(
-                out,
-                "        direction = {},",
-                if *is_down { "down" } else { "up" }
-            );
-            if !*is_down {
-                let _ = writeln!(out, "        eps = {eps:?},");
+            match inject_mode {
+                crate::dsl::HcInjectMode::None => {
+                    let _ = writeln!(
+                        out,
+                        "        direction = {},",
+                        if *is_down { "down" } else { "up" }
+                    );
+                    if !*is_down {
+                        let _ = writeln!(out, "        eps = {eps:?},");
+                    }
+                }
+                crate::dsl::HcInjectMode::Inject => {
+                    out.push_str("        mode = inject,\n");
+                }
+                crate::dsl::HcInjectMode::InjectRmsNorm1p => {
+                    out.push_str("        mode = inject_rms_norm,\n");
+                    let _ = writeln!(out, "        eps = {eps:?},");
+                }
             }
             let _ = writeln!(out, "        act = {act_enc},");
             out.push_str("    );\n");

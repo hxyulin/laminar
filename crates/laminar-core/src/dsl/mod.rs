@@ -43,7 +43,9 @@ pub use schedule::{
     OccupancyContract, PdlPolicy, PdlTrigger, ReduceScope, StagingMode, TargetArch, TileSchedule,
     VULKAN_MAX_SMEM_BYTES, WarpSpecialize,
 };
-pub use spec::{ArgRole, KernelArgSpec, KernelBody, KernelProgram, MemLayout, QuantEncoding};
+pub use spec::{
+    ArgRole, HcInjectMode, KernelArgSpec, KernelBody, KernelProgram, MemLayout, QuantEncoding,
+};
 pub use stdlib::{
     KernelStdlib, STDLIB_CUSTOM_NAMES, STDLIB_EMBEDDED_SOURCES, STDLIB_PATH_ENV,
     STDLIB_SUITE_SOURCES, StdlibEntry, StdlibOrigin, all_stdlib_custom_kernels, builtin_program,
@@ -373,6 +375,7 @@ mod tests {
     fn recurrent_gdn_step_emits_cleanly_across_all_backends() {
         let gdn = KernelProgram {
             name: "qwen4_gdn_recurrent_step".to_owned(),
+            entry_symbol: None,
             body: KernelBody::RecurrentGdnStep {
                 head_dim: 128,
                 num_heads: 16,
@@ -645,6 +648,7 @@ mod tests {
         );
         let custom_sm120 = KernelProgram {
             name: "custom_tcgen05_probe".to_owned(),
+            entry_symbol: None,
             body: KernelBody::Custom(CustomKernelOp {
                 op_name: "custom_tcgen05_probe".to_owned(),
                 dim_params: Vec::new(),
@@ -798,6 +802,7 @@ mod tests {
         let programs = vec![
             KernelProgram {
                 name: "test_gqa_shared_gated".to_owned(),
+                entry_symbol: None,
                 body: KernelBody::AttentionDecode {
                     head_dim: 256,
                     num_q_heads: 24,
@@ -818,6 +823,7 @@ mod tests {
             },
             KernelProgram {
                 name: "test_gqa_swa_sink_softcap_paged".to_owned(),
+                entry_symbol: None,
                 body: KernelBody::AttentionDecode {
                     head_dim: 128,
                     num_q_heads: 32,
@@ -838,6 +844,7 @@ mod tests {
             },
             KernelProgram {
                 name: "test_split_reduce".to_owned(),
+                entry_symbol: None,
                 body: KernelBody::AttentionSplitReduce {
                     head_dim: 256,
                     num_q_heads: 24,
@@ -852,6 +859,7 @@ mod tests {
             },
             KernelProgram {
                 name: "test_prefill_gqa".to_owned(),
+                entry_symbol: None,
                 body: KernelBody::AttentionPrefill {
                     head_dim: 128,
                     num_q_heads: 24,
@@ -870,6 +878,7 @@ mod tests {
             },
             KernelProgram {
                 name: "test_mla_deepseek".to_owned(),
+                entry_symbol: None,
                 body: KernelBody::MlaDecode {
                     kv_lora_rank: 512,
                     qk_rope_head_dim: 64,
@@ -885,6 +894,7 @@ mod tests {
             },
             KernelProgram {
                 name: "test_gdn_qwen27b".to_owned(),
+                entry_symbol: None,
                 body: KernelBody::RecurrentGdnStep {
                     head_dim: 128,
                     num_heads: 48,
@@ -900,6 +910,7 @@ mod tests {
             },
             KernelProgram {
                 name: "test_causal_conv1d".to_owned(),
+                entry_symbol: None,
                 body: KernelBody::CausalConv1dStep {
                     channels: 10240,
                     kernel_size: 4,
@@ -913,6 +924,7 @@ mod tests {
             },
             KernelProgram {
                 name: "test_mamba2_ssm".to_owned(),
+                entry_symbol: None,
                 body: KernelBody::RecurrentSsmStep {
                     num_heads: 64,
                     head_dim: 64,
@@ -926,6 +938,7 @@ mod tests {
             },
             KernelProgram {
                 name: "test_rope_qknorm_kv_write".to_owned(),
+                entry_symbol: None,
                 body: KernelBody::RopeQkNormKvWrite {
                     head_dim: 256,
                     num_q_heads: 24,

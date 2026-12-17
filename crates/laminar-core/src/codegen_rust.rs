@@ -110,20 +110,19 @@ fn emit_cuda_host_module(
     struct_name: &str,
 ) -> anyhow::Result<()> {
     let needs_bfloat16 = module.kernels.iter().any(|k| {
-        matches!(&k.body, KernelBody::Custom(c) if c.args.iter().any(|a| a.encoding == QuantEncoding::Bf16))
+        kernel_cuda_abi(k)
+            .is_some_and(|(args, _, _)| args.iter().any(|a| a.encoding == QuantEncoding::Bf16))
     });
     let needs_half16 = module.kernels.iter().any(|k| {
-        matches!(&k.body, KernelBody::Custom(c) if c.args.iter().any(|a| a.encoding == QuantEncoding::F16))
+        kernel_cuda_abi(k)
+            .is_some_and(|(args, _, _)| args.iter().any(|a| a.encoding == QuantEncoding::F16))
     });
-    let has_custom = module
-        .kernels
-        .iter()
-        .any(|k| matches!(k.body, KernelBody::Custom(_)));
+    let has_launchers = module.kernels.iter().any(|k| kernel_cuda_abi(k).is_some());
 
     if !module.kernels.is_empty() {
         out.push_str("use std::sync::Arc;\n\n");
         out.push_str("use anyhow::Context as _;\n");
-        if has_custom {
+        if has_launchers {
             out.push_str(
                 "use cudarc::driver::{CudaContext, CudaFunction, CudaModule, CudaStream, LaunchConfig};\n",
             );
@@ -138,7 +137,7 @@ fn emit_cuda_host_module(
             (false, true) => out.push_str("use half::f16;\n"),
             (false, false) => {}
         }
-        if has_custom {
+        if has_launchers {
             out.push_str(
                 "\nuse crate::{\n    DeviceIn, DeviceOut,\n    gpu::{Cubins, KernelArgs},\n};\n\n",
             );
@@ -223,23 +222,23 @@ fn emit_cuda_host_module(
         let block_z = emitted.launch_block[2];
         let smem = u32::try_from(emitted.dynamic_smem_bytes).unwrap_or(0);
 
-        if let KernelBody::Custom(custom) = &k.body {
+        if let Some((abi_args, abi_scalars, param_order)) = kernel_cuda_abi(k) {
+            let entry_sym = kernel_entry_symbol(k);
             let _ = writeln!(
                 out,
-                "\n    /// Typed launcher for `{}` (`{}`).\n\
+                "\n    /// Typed launcher for `{}` (`{entry_sym}`).\n\
                  ///\n\
                  /// # Errors\n\
                  ///\n\
                  /// Returns an error if the CUDA driver launch fails.",
-                k.name, custom.op_name
+                k.name
             );
-            let param_names: Vec<String> = custom
-                .args
+            let param_names: Vec<String> = abi_args
                 .iter()
                 .map(|a| rust_ident(&a.name))
-                .chain(custom.scalar_params.iter().map(|(_, s)| rust_ident(s)))
+                .chain(abi_scalars.iter().map(|(_, s)| rust_ident(s)))
                 .collect();
-            let total_fn_args = 3 + custom.args.len() + custom.scalar_params.len();
+            let total_fn_args = 3 + abi_args.len() + abi_scalars.len();
             if total_fn_args > 7 {
                 let _ = writeln!(
                     out,
@@ -256,15 +255,14 @@ fn emit_cuda_host_module(
             let _ = writeln!(out, "        &self,");
             let _ = writeln!(out, "        stream: &Arc<CudaStream>,");
             let _ = writeln!(out, "        grid_dim: (u32, u32, u32),");
-            let interleaved = custom.param_order.len()
-                == custom.args.len() + custom.scalar_params.len()
-                && !custom.param_order.is_empty();
+            let interleaved =
+                param_order.len() == abi_args.len() + abi_scalars.len() && !param_order.is_empty();
             if interleaved {
                 let mut ai = 0usize;
                 let mut si = 0usize;
-                for &is_arg in &custom.param_order {
+                for &is_arg in &param_order {
                     if is_arg {
-                        let arg = &custom.args[ai];
+                        let arg = &abi_args[ai];
                         let rty = cuda_rust_elem_type(arg.encoding);
                         let pname = rust_ident(&arg.name);
                         if arg.read_only {
@@ -274,7 +272,7 @@ fn emit_cuda_host_module(
                         }
                         ai += 1;
                     } else {
-                        let (cty, sname) = &custom.scalar_params[si];
+                        let (cty, sname) = &abi_scalars[si];
                         let rty = c_scalar_to_rust(cty);
                         let pname = rust_ident(sname);
                         let _ = writeln!(out, "        {pname}: {rty},");
@@ -282,7 +280,7 @@ fn emit_cuda_host_module(
                     }
                 }
             } else {
-                for arg in &custom.args {
+                for arg in &abi_args {
                     let rty = cuda_rust_elem_type(arg.encoding);
                     let pname = rust_ident(&arg.name);
                     if arg.read_only {
@@ -291,7 +289,7 @@ fn emit_cuda_host_module(
                         let _ = writeln!(out, "        {pname}: &mut impl DeviceOut<{rty}>,");
                     }
                 }
-                for (cty, sname) in &custom.scalar_params {
+                for (cty, sname) in &abi_scalars {
                     let rty = c_scalar_to_rust(cty);
                     let pname = rust_ident(sname);
                     let _ = writeln!(out, "        {pname}: {rty},");
@@ -310,9 +308,9 @@ fn emit_cuda_host_module(
             if interleaved {
                 let mut ai = 0usize;
                 let mut si = 0usize;
-                for &is_arg in &custom.param_order {
+                for &is_arg in &param_order {
                     if is_arg {
-                        let arg = &custom.args[ai];
+                        let arg = &abi_args[ai];
                         let pname = rust_ident(&arg.name);
                         if arg.read_only {
                             let _ = writeln!(out, "        args.ptr(&{pname}.view(), stream);");
@@ -324,7 +322,7 @@ fn emit_cuda_host_module(
                         }
                         ai += 1;
                     } else {
-                        let (cty, sname) = &custom.scalar_params[si];
+                        let (cty, sname) = &abi_scalars[si];
                         let pname = rust_ident(sname);
                         let push = c_scalar_to_kernel_args_method(cty);
                         let _ = writeln!(out, "        args.{push}({pname});");
@@ -332,7 +330,7 @@ fn emit_cuda_host_module(
                     }
                 }
             } else {
-                for arg in &custom.args {
+                for arg in &abi_args {
                     let pname = rust_ident(&arg.name);
                     if arg.read_only {
                         let _ = writeln!(out, "        args.ptr(&{pname}.view(), stream);");
@@ -343,7 +341,7 @@ fn emit_cuda_host_module(
                         );
                     }
                 }
-                for (cty, sname) in &custom.scalar_params {
+                for (cty, sname) in &abi_scalars {
                     let pname = rust_ident(sname);
                     let push = c_scalar_to_kernel_args_method(cty);
                     let _ = writeln!(out, "        args.{push}({pname});");
@@ -366,10 +364,15 @@ fn emit_cuda_host_module(
                 out,
                 "    pub const fn {field}_default_grid() -> (u32, u32, u32) {{"
             );
+            let default_grid = if let KernelBody::Custom(c) = &k.body {
+                c.grid_expr
+            } else {
+                emitted.launch_grid
+            };
             let _ = writeln!(
                 out,
                 "        ({}, {}, {})",
-                custom.grid_expr[0], custom.grid_expr[1], custom.grid_expr[2]
+                default_grid[0], default_grid[1], default_grid[2]
             );
             let _ = writeln!(out, "    }}");
         } else {
@@ -603,9 +606,174 @@ fn emit_graph_arena_plan(
 }
 
 fn kernel_entry_symbol(k: &KernelProgram) -> &str {
+    if let Some(entry) = &k.entry_symbol
+        && !entry.trim().is_empty()
+    {
+        return entry;
+    }
     match &k.body {
         KernelBody::Custom(c) => &c.op_name,
         _ => &k.name,
+    }
+}
+
+fn mk_arg(
+    name: &str,
+    role: crate::dsl::ArgRole,
+    encoding: QuantEncoding,
+    read_only: bool,
+) -> crate::dsl::KernelArgSpec {
+    crate::dsl::KernelArgSpec {
+        name: name.to_owned(),
+        role,
+        encoding,
+        layout: crate::dsl::MemLayout::RowMajor,
+        read_only,
+        shape: None,
+    }
+}
+
+#[expect(
+    clippy::type_complexity,
+    clippy::too_many_lines,
+    reason = "Returns typed pointer args, scalar params, and optional interleaving order for Rust CUDA launcher codegen."
+)]
+fn kernel_cuda_abi(
+    k: &KernelProgram,
+) -> Option<(
+    Vec<crate::dsl::KernelArgSpec>,
+    Vec<(String, String)>,
+    Vec<bool>,
+)> {
+    use crate::dsl::{ArgRole, HcInjectMode};
+    match &k.body {
+        KernelBody::Custom(c) => Some((
+            c.args.clone(),
+            c.scalar_params.clone(),
+            c.param_order.clone(),
+        )),
+        KernelBody::MoeCombine {
+            shared_gate: true,
+            weight_enc: QuantEncoding::Nvfp4,
+            ..
+        } => Some((
+            vec![
+                mk_arg("mid", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                mk_arg("topk_ids", ArgRole::Metadata, QuantEncoding::I32, true),
+                mk_arg("topk_weights", ArgRole::Metadata, QuantEncoding::F32, true),
+                mk_arg(
+                    "down_w",
+                    ArgRole::ReadOnlyWeight,
+                    QuantEncoding::Nvfp4,
+                    true,
+                ),
+                mk_arg(
+                    "down_s",
+                    ArgRole::ReadOnlyWeight,
+                    QuantEncoding::Fp8E4m3,
+                    true,
+                ),
+                mk_arg("down_s2", ArgRole::ReadOnlyWeight, QuantEncoding::F32, true),
+                mk_arg(
+                    "shared_out",
+                    ArgRole::ActivationIn,
+                    QuantEncoding::Bf16,
+                    true,
+                ),
+                mk_arg(
+                    "shared_gate",
+                    ArgRole::ActivationIn,
+                    QuantEncoding::Bf16,
+                    true,
+                ),
+                mk_arg("out", ArgRole::Output, QuantEncoding::Bf16, false),
+            ],
+            vec![
+                ("int".to_owned(), "top_k".to_owned()),
+                ("int".to_owned(), "inter".to_owned()),
+                ("int".to_owned(), "hidden".to_owned()),
+            ],
+            Vec::new(),
+        )),
+        KernelBody::RmsNorm { grouped: true, .. } => Some((
+            vec![
+                mk_arg("x", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                mk_arg("w", ArgRole::ReadOnlyWeight, QuantEncoding::Bf16, true),
+                mk_arg("out", ArgRole::Output, QuantEncoding::Bf16, false),
+            ],
+            vec![
+                ("int".to_owned(), "total_groups".to_owned()),
+                ("int".to_owned(), "group_size".to_owned()),
+                ("int".to_owned(), "weight_len".to_owned()),
+                ("float".to_owned(), "eps".to_owned()),
+            ],
+            Vec::new(),
+        )),
+        KernelBody::HyperConnectionsMix {
+            inject_mode: HcInjectMode::Inject,
+            ..
+        } => Some((
+            vec![
+                mk_arg("hyper", ArgRole::Output, QuantEncoding::Bf16, false),
+                mk_arg(
+                    "block_out",
+                    ArgRole::ActivationIn,
+                    QuantEncoding::Bf16,
+                    true,
+                ),
+                mk_arg("inj_w", ArgRole::ActivationIn, QuantEncoding::F32, true),
+            ],
+            vec![
+                ("int".to_owned(), "rows".to_owned()),
+                ("int".to_owned(), "hidden".to_owned()),
+                ("int".to_owned(), "hc_count".to_owned()),
+            ],
+            Vec::new(),
+        )),
+        KernelBody::HyperConnectionsMix {
+            inject_mode: HcInjectMode::InjectRmsNorm1p,
+            ..
+        } => Some((
+            vec![
+                mk_arg("hyper", ArgRole::State, QuantEncoding::Bf16, false),
+                mk_arg(
+                    "block_out",
+                    ArgRole::ActivationIn,
+                    QuantEncoding::Bf16,
+                    true,
+                ),
+                mk_arg("inj_w", ArgRole::ActivationIn, QuantEncoding::F32, true),
+                mk_arg("norm_w", ArgRole::ReadOnlyWeight, QuantEncoding::Bf16, true),
+                mk_arg("hyper_normed", ArgRole::Output, QuantEncoding::Bf16, false),
+            ],
+            vec![
+                ("int".to_owned(), "rows".to_owned()),
+                ("int".to_owned(), "hidden".to_owned()),
+                ("int".to_owned(), "hc_count".to_owned()),
+                ("int".to_owned(), "weight_len".to_owned()),
+                ("float".to_owned(), "eps".to_owned()),
+            ],
+            Vec::new(),
+        )),
+        KernelBody::AttentionSplitReduce {
+            output_gate: true,
+            out_enc,
+            ..
+        } => Some((
+            vec![
+                mk_arg("part_m", ArgRole::ActivationIn, QuantEncoding::F32, true),
+                mk_arg("part_l", ArgRole::ActivationIn, QuantEncoding::F32, true),
+                mk_arg("part_o", ArgRole::ActivationIn, QuantEncoding::F32, true),
+                mk_arg("gate", ArgRole::ActivationIn, *out_enc, true),
+                mk_arg("attn_out", ArgRole::Output, *out_enc, false),
+            ],
+            vec![
+                ("int".to_owned(), "rows".to_owned()),
+                ("int".to_owned(), "num_q_heads".to_owned()),
+            ],
+            Vec::new(),
+        )),
+        _ => None,
     }
 }
 

@@ -553,7 +553,6 @@ impl Parser {
             || smem.is_some()
             || !uses_preludes.is_empty()
             || !targets.is_empty()
-            || attrs.entry.is_some()
             || attrs.op_doc.is_some();
 
         if !has_custom && !has_tile {
@@ -563,6 +562,7 @@ impl Parser {
             ));
         }
 
+        let mut entry_override = attrs.entry;
         let body = match (op_body, has_custom) {
             (Some(body), false) => body,
             (Some(_), true) => {
@@ -612,7 +612,7 @@ impl Parser {
                     ([1, 1, 1], None)
                 };
                 KernelBody::Custom(CustomKernelOp {
-                    op_name: attrs.entry.unwrap_or_else(|| name.clone()),
+                    op_name: entry_override.take().unwrap_or_else(|| name.clone()),
                     dim_params,
                     args,
                     scalar_params,
@@ -631,6 +631,7 @@ impl Parser {
 
         Ok(KernelProgram {
             name,
+            entry_symbol: entry_override,
             body,
             schedule,
             epilogue: epilogue.unwrap_or_default(),
@@ -1530,6 +1531,7 @@ impl Parser {
         let mut one_plus_weight = None;
         let mut residual_add = None;
         let mut act = None;
+        let mut grouped = None;
 
         while !self.at(&TokenKind::RParen) {
             let (field, fspan) = self.expect_ident("rms_norm field")?;
@@ -1550,6 +1552,9 @@ impl Parser {
                     fspan,
                 )?,
                 "act" => set_once(&mut act, self.expect_encoding()?, "act", fspan)?,
+                "grouped" => {
+                    set_once(&mut grouped, self.expect_bool("grouped")?, "grouped", fspan)?;
+                }
                 other => {
                     return Err(ParseError::new(
                         fspan,
@@ -1570,6 +1575,7 @@ impl Parser {
             one_plus_weight: one_plus_weight.unwrap_or(false),
             residual_add: residual_add.unwrap_or(false),
             act_enc: act,
+            grouped: grouped.unwrap_or(false),
         })
     }
 
@@ -1631,6 +1637,7 @@ impl Parser {
         let mut hidden = None;
         let mut top_k = None;
         let mut weight = None;
+        let mut shared_gate = None;
 
         while !self.at(&TokenKind::RParen) {
             let (field, fspan) = self.expect_ident("moe_combine field")?;
@@ -1639,6 +1646,12 @@ impl Parser {
                 "hidden" => set_once(&mut hidden, self.expect_usize("hidden")?, "hidden", fspan)?,
                 "top_k" => set_once(&mut top_k, self.expect_usize("top_k")?, "top_k", fspan)?,
                 "weight" => set_once(&mut weight, self.expect_encoding()?, "weight", fspan)?,
+                "shared_gate" => set_once(
+                    &mut shared_gate,
+                    self.expect_bool("shared_gate")?,
+                    "shared_gate",
+                    fspan,
+                )?,
                 other => {
                     return Err(ParseError::new(
                         fspan,
@@ -1657,6 +1670,7 @@ impl Parser {
             hidden: require_field(hidden, "hidden", "moe_combine", op_span)?,
             top_k: require_field(top_k, "top_k", "moe_combine", op_span)?,
             weight_enc: require_field(weight, "weight", "moe_combine", op_span)?,
+            shared_gate: shared_gate.unwrap_or(false),
         })
     }
 
@@ -2590,6 +2604,7 @@ impl Parser {
         let mut is_down = None;
         let mut eps = None;
         let mut act = None;
+        let mut inject_mode = None;
         while !self.at(&TokenKind::RParen) {
             let (field, fspan) = self.expect_ident("hyper_connections field")?;
             self.expect(&TokenKind::Eq)?;
@@ -2622,6 +2637,26 @@ impl Parser {
                 }
                 "eps" => set_once(&mut eps, self.expect_f32("eps")?, "eps", fspan)?,
                 "act" => set_once(&mut act, self.expect_encoding()?, "act", fspan)?,
+                "mode" => {
+                    let (m, mspan) =
+                        self.expect_ident("mode (`mix`, `inject`, or `inject_rms_norm`)")?;
+                    let mode = match m.as_str() {
+                        "mix" | "none" => crate::dsl::HcInjectMode::None,
+                        "inject" => crate::dsl::HcInjectMode::Inject,
+                        "inject_rms_norm" | "inject_rms_norm_1p" => {
+                            crate::dsl::HcInjectMode::InjectRmsNorm1p
+                        }
+                        other => {
+                            return Err(ParseError::new(
+                                mspan,
+                                format!(
+                                    "unknown `mode` `{other}`; expected `mix`, `inject`, or `inject_rms_norm`"
+                                ),
+                            ));
+                        }
+                    };
+                    set_once(&mut inject_mode, mode, "mode", fspan)?;
+                }
                 other => {
                     return Err(ParseError::new(
                         fspan,
@@ -2641,6 +2676,7 @@ impl Parser {
             is_down: is_down.unwrap_or(false),
             eps: eps.unwrap_or(1e-6),
             act_enc: act.unwrap_or(QuantEncoding::Bf16),
+            inject_mode: inject_mode.unwrap_or_default(),
         })
     }
 

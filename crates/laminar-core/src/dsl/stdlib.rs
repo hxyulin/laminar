@@ -203,6 +203,7 @@ pub fn builtin_program(name: &str) -> Option<KernelProgram> {
 pub fn embedded_program(name: &str) -> Option<KernelProgram> {
     let matches = |p: &&KernelProgram| {
         p.name == name
+            || p.entry_symbol.as_deref() == Some(name)
             || matches!(
                 &p.body,
                 KernelBody::Custom(custom) if custom.op_name == name

@@ -75,6 +75,7 @@ impl KernelBuilder {
             program: KernelProgram {
                 name: name.into(),
                 description: String::new(),
+                entry_symbol: None,
                 body: KernelBody::QuantGemv {
                     m,
                     k,
@@ -116,6 +117,7 @@ impl KernelBuilder {
             program: KernelProgram {
                 name: name.into(),
                 description: String::new(),
+                entry_symbol: None,
                 body: KernelBody::TiledGemm {
                     m,
                     n,
@@ -156,6 +158,7 @@ impl KernelBuilder {
             program: KernelProgram {
                 name: name.into(),
                 description: String::new(),
+                entry_symbol: None,
                 body: KernelBody::SwiGluFused {
                     hidden,
                     intermediate,
@@ -180,12 +183,14 @@ impl KernelBuilder {
             program: KernelProgram {
                 name: name.into(),
                 description: String::new(),
+                entry_symbol: None,
                 body: KernelBody::RmsNorm {
                     hidden,
                     eps,
                     one_plus_weight: false,
                     residual_add: false,
                     act_enc: None,
+                    grouped: false,
                 },
                 schedule,
                 epilogue: Vec::new(),
@@ -209,6 +214,7 @@ impl KernelBuilder {
             program: KernelProgram {
                 name: name.into(),
                 description: String::new(),
+                entry_symbol: None,
                 body: KernelBody::AttentionDecode {
                     head_dim,
                     num_q_heads,
@@ -236,6 +242,7 @@ impl KernelBuilder {
             program: KernelProgram {
                 name: name.into(),
                 description: String::new(),
+                entry_symbol: None,
                 body: KernelBody::Custom(CustomKernelOp {
                     op_name: entry_symbol.into(),
                     dim_params: Vec::new(),

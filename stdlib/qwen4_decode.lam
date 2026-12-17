@@ -97,228 +97,28 @@ kernel qwen4_experts_gate_up_nvfp4_decode {
 
 #[doc("Self-hosted exact-ABI Qwen 4 down_combine NVFP4 decode kernel with 40-load pre-pdl_wait() preload and Blackwell cvt.rn / Ada prmt.b32 E2M1 decoding.")]
 #[entry("qwen4_experts_down_combine_nvfp4_decode")]
-#[op_doc("Exact-ABI Qwen 4 35B-A3B decode NVFP4 routed expert down_combine + shared expert sigmoid combine with 40-load pre-pdl_wait() preload.")]
 #[pdl(wait_after_preload = true, trigger = early_stage(0))]
 #[occupancy(min_blocks = 4, max_spills = 0)]
-kernel stdlib_qwen4_experts_down_combine_nvfp4_decode(
-    act mid: bf16,
-    meta topk_ids: i32,
-    meta topk_weights: f32,
-    weight down_w: nvfp4,
-    weight down_s: fp8_e4m3,
-    weight down_s2: f32,
-    act shared_out: bf16,
-    act shared_gate: bf16,
-    out out: bf16,
-    param top_k: i32,
-    param inter: i32,
-    param hidden: i32,
-) {
-    grid (512, 1, 1);
+kernel stdlib_qwen4_experts_down_combine_nvfp4_decode {
+    op moe_combine(
+        hidden = 2048,
+        top_k = 8,
+        weight = nvfp4,
+        shared_gate = true,
+    );
 
     schedule {
         threads: 128,
+        rows_per_warp: 1,
         tile: (4, 1, 512),
+        split_k: 1,
+        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
         stages: 2,
         preload: 2,
-    }
-
-    fallback op moe_combine(
-        hidden = 2048,
-        top_k = 8,
-        weight = nvfp4,
-    );
-
-    intrinsic cuda(min_sm = 80, pdl = auto) {
-        body r#"    const int d = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    const uint32_t* mid_u32 = reinterpret_cast<const uint32_t*>(mid);
-
-    if (top_k == 8 && inter == 512) {
-        const uint64_t pol = siphon_dsl::evict_first_policy();
-#if !SIPHON_SM89
-        const int dc = min(d, hidden - 1);
-        float tw_r[8];
-        uint2 dw_r[8];
-        uint8_t ds_r[8];
-        float s2_r[8];
-
-        // Pre-wait 40-load preload: topk_ids (8) + topk_weights (8) + down_w (8) + down_s (8) + down_s2 (8).
-#pragma unroll
-        for (int slot = 0; slot < 8; ++slot) {
-            const int e = topk_ids[slot];
-            tw_r[slot] = topk_weights[slot];
-            const uint64_t row_idx = static_cast<uint64_t>(e) * static_cast<uint64_t>(hidden) + static_cast<uint64_t>(dc);
-            dw_r[slot] = siphon_dsl::load_weight_u2_evict(
-                reinterpret_cast<const uint2*>(down_w + row_idx * 256ull) + lane, pol);
-            ds_r[slot] = down_s[row_idx * 32ull + static_cast<uint64_t>(lane)];
-            s2_r[slot] = down_s2[e];
-        }
-        asm volatile(""
-                     :
-                     : "r"(dw_r[0].x), "r"(dw_r[7].x), "r"(static_cast<uint32_t>(ds_r[0])),
-                       "f"(s2_r[0]), "f"(tw_r[0]));
-
-        siphon_dsl::pdl_wait();
-        siphon_dsl::pdl_trigger();
-        if (d >= hidden) return;
-
-        float total = 0.0f;
-#pragma unroll
-        for (int slot = 0; slot < 8; ++slot) {
-            const uint32_t* mp = mid_u32 + slot * 256 + lane * 8;
-            const float dot = siphon_dsl::dot16_e2m1_bf16(mp, dw_r[slot].x, dw_r[slot].y);
-            const float acc = siphon_dsl::warp_reduce_sum(dot * siphon_dsl::e4m3_to_f32(ds_r[slot])) * s2_r[slot];
-            const float exp_bf = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(acc));
-            total = fmaf(exp_bf, tw_r[slot], total);
-        }
-        if (lane == 0) {
-            const float sg = siphon_dsl::sigmoidf_fast(siphon_dsl::bf16_to_f32(shared_gate[0]));
-            const float sh = siphon_dsl::bf16_to_f32(shared_out[d]);
-            out[d] = siphon_dsl::f32_to_bf16(fmaf(sg, sh, total));
-        }
-        return;
-#else
-        // Ada (sm_89) has no PDL: avoid holding all 8 experts' weights simultaneously (which blows
-        // to 208 regs / 2 CTAs/SM); instead software-pipeline 2 experts at a time (~64 regs, 8 CTAs/SM).
-        if (d >= hidden) return;
-        float total = 0.0f;
-        int e_cur = topk_ids[0];
-        float tw_cur = topk_weights[0];
-        uint64_t row_cur = static_cast<uint64_t>(e_cur) * static_cast<uint64_t>(hidden) + static_cast<uint64_t>(d);
-        uint2 dw_cur = siphon_dsl::load_weight_u2_evict(
-            reinterpret_cast<const uint2*>(down_w + row_cur * 256ull) + lane, pol);
-        uint8_t ds_cur = down_s[row_cur * 32ull + static_cast<uint64_t>(lane)];
-        float s2_cur = down_s2[e_cur];
-#pragma unroll 1
-        for (int slot = 0; slot < 8; ++slot) {
-            uint2 dw_nxt = dw_cur;
-            uint8_t ds_nxt = ds_cur;
-            float s2_nxt = s2_cur;
-            float tw_nxt = tw_cur;
-            if (slot + 1 < 8) {
-                const int e_n = topk_ids[slot + 1];
-                tw_nxt = topk_weights[slot + 1];
-                const uint64_t row_n = static_cast<uint64_t>(e_n) * static_cast<uint64_t>(hidden) + static_cast<uint64_t>(d);
-                dw_nxt = siphon_dsl::load_weight_u2_evict(
-                    reinterpret_cast<const uint2*>(down_w + row_n * 256ull) + lane, pol);
-                ds_nxt = down_s[row_n * 32ull + static_cast<uint64_t>(lane)];
-                s2_nxt = down_s2[e_n];
-            }
-            const uint32_t* mp = mid_u32 + slot * 256 + lane * 8;
-            const float dot = siphon_dsl::dot16_e2m1_bf16(mp, dw_cur.x, dw_cur.y);
-            const float acc = siphon_dsl::warp_reduce_sum(dot * siphon_dsl::e4m3_to_f32(ds_cur)) * s2_cur;
-            const float exp_bf = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(acc));
-            total = fmaf(exp_bf, tw_cur, total);
-            dw_cur = dw_nxt;
-            ds_cur = ds_nxt;
-            s2_cur = s2_nxt;
-            tw_cur = tw_nxt;
-        }
-        if (lane == 0) {
-            const float sg = siphon_dsl::sigmoidf_fast(siphon_dsl::bf16_to_f32(shared_gate[0]));
-            const float sh = siphon_dsl::bf16_to_f32(shared_out[d]);
-            out[d] = siphon_dsl::f32_to_bf16(fmaf(sg, sh, total));
-        }
-        return;
-#endif
-    }
-
-    siphon_dsl::pdl_wait();
-    siphon_dsl::pdl_trigger();
-    if (d >= hidden) return;
-    const uint64_t w_row_bytes = static_cast<uint64_t>(inter >> 1);
-    const uint64_t s_row_bytes = static_cast<uint64_t>(inter >> 4);
-    const int groups = inter >> 4;
-    float total = 0.0f;
-    for (int slot = 0; slot < top_k; ++slot) {
-        const int e = topk_ids[slot];
-        const uint64_t row_idx = static_cast<uint64_t>(e) * static_cast<uint64_t>(hidden) + static_cast<uint64_t>(d);
-        const uint2* dw = reinterpret_cast<const uint2*>(down_w + row_idx * w_row_bytes);
-        const uint8_t* ds = down_s + row_idx * s_row_bytes;
-        const uint32_t* mp = mid_u32 + static_cast<size_t>(slot) * static_cast<size_t>(inter >> 1);
-        float acc = 0.0f;
-        for (int grp = lane; grp < groups; grp += 32) {
-            const uint2 dv = siphon_dsl::load_weight_u2(dw + grp);
-            acc = fmaf(siphon_dsl::dot16_e2m1_bf16(&mp[grp * 8], dv.x, dv.y),
-                       siphon_dsl::e4m3_to_f32(ds[grp]), acc);
-        }
-        acc = siphon_dsl::warp_reduce_sum(acc) * down_s2[e];
-        const float exp_bf = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(acc));
-        total = fmaf(exp_bf, topk_weights[slot], total);
-    }
-    if (lane == 0) {
-        const float sg = siphon_dsl::sigmoidf_fast(siphon_dsl::bf16_to_f32(shared_gate[0]));
-        const float sh = siphon_dsl::bf16_to_f32(shared_out[d]);
-        out[d] = siphon_dsl::f32_to_bf16(fmaf(sg, sh, total));
-    }"#;
-    }
-
-    intrinsic vulkan {
-        body r#"    uint d = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
-    if (int(d) >= pc.hidden) return;
-    uint lane = gl_SubgroupInvocationID;
-    uint sg_size = gl_SubgroupSize;
-    uint words_per_row = uint(pc.inter) >> 3u;
-    uint groups = uint(pc.inter) >> 4u;
-    float total = 0.0;
-    for (int slot = 0; slot < pc.top_k; ++slot) {
-        uint e = uint(topk_ids[slot]);
-        uint grow = e * uint(pc.hidden) + d;
-        float acc = 0.0;
-        for (uint wi = lane; wi < words_per_row; wi += sg_size) {
-            uint wd = down_w[grow * words_per_row + wi];
-            uint g = (wi * 8u) >> 4u;
-            uint sb = grow * groups + g;
-            float sc = e4m3_to_f32((down_s[sb >> 2u] >> ((sb & 3u) * 8u)) & 255u);
-            float ls = 0.0;
-            for (uint ni = 0u; ni < 8u; ++ni) {
-                uint m_idx = uint(slot * pc.inter) + wi * 8u + ni;
-                ls = fma(e2m1_decode((wd >> (ni * 4u)) & 15u), uintBitsToFloat(mid[m_idx]), ls);
-            }
-            acc = fma(sc, ls, acc);
-        }
-        total = fma(subgroupAdd(acc) * down_s2[e], topk_weights[slot], total);
-    }
-    if (subgroupElect()) {
-        float sg_v = 1.0 / (1.0 + exp(-uintBitsToFloat(shared_gate[0])));
-        out[d] = floatBitsToUint(fma(sg_v, uintBitsToFloat(shared_out[d]), total));
-    }"#;
-    }
-
-    intrinsic cpu {
-        body r#"    const int groups = inter / 16;
-    const size_t w_row_bytes = static_cast<size_t>(inter / 2);
-    const size_t s_row_bytes = static_cast<size_t>(groups);
-    std::vector<float> xf(static_cast<size_t>(inter));
-    std::vector<float> wf(static_cast<size_t>(inter));
-    const float sg = 1.0f / (1.0f + std::exp(-bf16_to_f32(shared_gate[0])));
-    for (int d = 0; d < hidden; ++d) {
-        float total = 0.0f;
-        for (int slot = 0; slot < top_k; ++slot) {
-            const int e = topk_ids[slot];
-            const size_t row_idx = static_cast<size_t>(e) * static_cast<size_t>(hidden) + static_cast<size_t>(d);
-            const uint8_t* wr = down_w + row_idx * w_row_bytes;
-            const uint8_t* sr = down_s + row_idx * s_row_bytes;
-            for (int c = 0; c < inter; ++c) {
-                xf[c] = bf16_to_f32(mid[static_cast<size_t>(slot) * inter + c]);
-            }
-            for (int g = 0; g < groups; ++g) {
-                const float sc = e4m3_to_f32(sr[g]);
-                for (int bi = 0; bi < 8; ++bi) {
-                    const uint8_t pk = wr[g * 8 + bi];
-                    wf[g * 16 + bi * 2] = kE2m1Lut[pk & 0xfu] * sc;
-                    wf[g * 16 + bi * 2 + 1] = kE2m1Lut[pk >> 4] * sc;
-                }
-            }
-            const float acc = simd_dot_f32(wf.data(), xf.data(), inter) * down_s2[e];
-            const float exp_bf = bf16_to_f32(f32_to_bf16_bits(acc));
-            total += exp_bf * topk_weights[slot];
-        }
-        out[d] = f32_to_bf16_bits(total + sg * bf16_to_f32(shared_out[d]));
-    }"#;
+        reduce: warp,
+        mma: none,
     }
 }
 

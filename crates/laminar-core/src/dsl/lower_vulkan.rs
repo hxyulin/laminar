@@ -105,7 +105,16 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
             hidden,
             top_k,
             weight_enc,
-        } => emit_moe_combine(&mut src, *hidden, *top_k, *weight_enc, program, req),
+            shared_gate,
+        } => emit_moe_combine(
+            &mut src,
+            *hidden,
+            *top_k,
+            *weight_enc,
+            *shared_gate,
+            program,
+            req,
+        ),
         KernelBody::AttentionDecode {
             head_dim,
             num_q_heads,
@@ -1410,11 +1419,16 @@ fn emit_swiglu_fused(
     [grid_x, 1, 1]
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Direct Vulkan GLSL codegen for standard and shared-gate MoeCombine."
+)]
 fn emit_moe_combine(
     out: &mut String,
     hidden: usize,
     top_k: usize,
     _weight_enc: QuantEncoding,
+    shared_gate: bool,
     program: &KernelProgram,
     req: EpilogueRequirements,
 ) -> [u32; 3] {
@@ -1424,6 +1438,57 @@ fn emit_moe_combine(
     let grid_x = (hidden as u32).div_ceil(sg_per_wg * rps);
 
     emit_common_preamble(out, program, &[]);
+    if shared_gate {
+        let _ = writeln!(
+            out,
+            "layout(std430, binding = 0) readonly buffer Mid {{ uint mid[]; }};\n\
+             layout(std430, binding = 1) readonly buffer TopkIds {{ int topk_ids[]; }};\n\
+             layout(std430, binding = 2) readonly buffer TopkWeights {{ float topk_weights[]; }};\n\
+             layout(std430, binding = 3) readonly buffer DownW {{ uint down_w[]; }};\n\
+             layout(std430, binding = 4) readonly buffer DownS {{ uint down_s[]; }};\n\
+             layout(std430, binding = 5) readonly buffer DownS2 {{ float down_s2[]; }};\n\
+             layout(std430, binding = 6) readonly buffer SharedOut {{ uint shared_out[]; }};\n\
+             layout(std430, binding = 7) readonly buffer SharedGate {{ uint shared_gate[]; }};\n\
+             layout(std430, binding = 8) writeonly buffer OutHidden {{ uint out_buf[]; }};\n\
+             layout(push_constant) uniform Params {{ int top_k; int inter; int hidden; }} pc;\n"
+        );
+        emit_quant_helpers(out);
+        let _ = writeln!(
+            out,
+            "void main() {{\n\
+                 uint d = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;\n\
+                 if (int(d) >= pc.hidden) return;\n\
+                 uint lane = gl_SubgroupInvocationID;\n\
+                 uint sg_size = gl_SubgroupSize;\n\
+                 uint words_per_row = uint(pc.inter) >> 3u;\n\
+                 uint groups = uint(pc.inter) >> 4u;\n\
+                 float total = 0.0;\n\
+                 for (int slot = 0; slot < pc.top_k; ++slot) {{\n\
+                     uint e = uint(topk_ids[slot]);\n\
+                     uint grow = e * uint(pc.hidden) + d;\n\
+                     float acc = 0.0;\n\
+                     for (uint wi = lane; wi < words_per_row; wi += sg_size) {{\n\
+                         uint wd = down_w[grow * words_per_row + wi];\n\
+                         uint g = (wi * 8u) >> 4u;\n\
+                         uint sb = grow * groups + g;\n\
+                         float sc = e4m3_to_f32((down_s[sb >> 2u] >> ((sb & 3u) * 8u)) & 255u);\n\
+                         float ls = 0.0;\n\
+                         for (uint ni = 0u; ni < 8u; ++ni) {{\n\
+                             uint m_idx = uint(slot * pc.inter) + wi * 8u + ni;\n\
+                             ls = fma(e2m1_decode((wd >> (ni * 4u)) & 15u), uintBitsToFloat(mid[m_idx]), ls);\n\
+                         }}\n\
+                         acc = fma(sc, ls, acc);\n\
+                     }}\n\
+                     total = fma(subgroupAdd(acc) * down_s2[e], topk_weights[slot], total);\n\
+                 }}\n\
+                 if (subgroupElect()) {{\n\
+                     float sg_v = 1.0 / (1.0 + exp(-uintBitsToFloat(shared_gate[0])));\n\
+                     out_buf[d] = floatBitsToUint(fma(sg_v, uintBitsToFloat(shared_out[d]), total));\n\
+                 }}\n\
+             }}"
+        );
+        return [grid_x, 1, 1];
+    }
     // Note: OutHidden is read-modify-write (WeightedScatterAdd) -> NEVER `writeonly`!
     let _ = writeln!(
         out,

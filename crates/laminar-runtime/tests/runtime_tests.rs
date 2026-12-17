@@ -276,6 +276,7 @@ fn test_live_cpu_simd_fused_elementwise_and_layernorm() {
 
     let prog = KernelProgram {
         name: "test_fused_silu_scale".to_owned(),
+        entry_symbol: None,
         body: KernelBody::FusedElementwise {
             num_inputs: 2,
             steps: vec![
@@ -339,6 +340,7 @@ fn test_live_metal_fused_elementwise_and_softmax() {
 
     let prog = KernelProgram {
         name: "metal_fused_add_silu".to_owned(),
+        entry_symbol: None,
         body: KernelBody::FusedElementwise {
             num_inputs: 2,
             steps: vec![
@@ -405,6 +407,7 @@ fn test_live_metal_fused_elementwise_and_softmax() {
     // Also test live Metal Softmax!
     let sm_prog = KernelProgram {
         name: "metal_softmax_f32".to_owned(),
+        entry_symbol: None,
         body: KernelBody::Softmax {
             cols: 32,
             act_enc: QuantEncoding::F32,
@@ -614,6 +617,7 @@ static inline float tweak(float v) { return v + 3.0f; }
     gemm_sched.tile_k = 32;
     let gemm_prog = KernelProgram {
         name: "metal_mpp_gemm_f16".to_owned(),
+        entry_symbol: None,
         body: KernelBody::TiledGemm {
             m,
             n: n_dim,
@@ -730,6 +734,7 @@ fn test_live_metal4_mpp_quantized_nvfp4_and_fp8_parity() {
     // 1. BF16 x NVFP4 + ScaleOuter -> BF16
     let nvfp4_prog = KernelProgram {
         name: "metal4_mpp_bf16_nvfp4".to_owned(),
+        entry_symbol: None,
         body: KernelBody::TiledGemm {
             m,
             n: n_dim,
@@ -832,6 +837,7 @@ fn test_live_metal4_mpp_quantized_nvfp4_and_fp8_parity() {
     // 2. BF16 x FP8_E4M3 + ScaleOuter -> F32
     let fp8_prog = KernelProgram {
         name: "metal4_mpp_bf16_fp8".to_owned(),
+        entry_symbol: None,
         body: KernelBody::TiledGemm {
             m,
             n: n_dim,
@@ -1152,10 +1158,12 @@ fn metal_generic_safetensors_moe_gemv_fa2_d256_and_qwen4_compile_parity() {
         ] {
             let prog = KernelProgram {
                 name: name.to_owned(),
+                entry_symbol: None,
                 body: KernelBody::MoeCombine {
                     hidden,
                     top_k,
                     weight_enc: QuantEncoding::Bf16,
+                    shared_gate: false,
                 },
                 schedule: TileSchedule {
                     block_threads: 64,
@@ -1250,10 +1258,12 @@ fn metal_generic_safetensors_moe_gemv_fa2_d256_and_qwen4_compile_parity() {
         }
         let prog = KernelProgram {
             name: "test_moe_combine_q4g64_det".to_owned(),
+            entry_symbol: None,
             body: KernelBody::MoeCombine {
                 hidden,
                 top_k,
                 weight_enc: QuantEncoding::Int4G64,
+                shared_gate: false,
             },
             schedule: TileSchedule {
                 block_threads: 64,
@@ -1328,6 +1338,7 @@ fn metal_generic_safetensors_moe_gemv_fa2_d256_and_qwen4_compile_parity() {
         }
         let prog = KernelProgram {
             name: "test_bf16_gemv_unroll2".to_owned(),
+            entry_symbol: None,
             body: KernelBody::QuantGemv {
                 m,
                 k,
@@ -1448,6 +1459,7 @@ fn metal_generic_safetensors_moe_gemv_fa2_d256_and_qwen4_compile_parity() {
             let name = format!("test_fa2_d256_t{threads}");
             let prog = KernelProgram {
                 name: name.clone(),
+                entry_symbol: None,
                 body: KernelBody::AttentionPrefill {
                     head_dim: d,
                     num_q_heads: num_q,

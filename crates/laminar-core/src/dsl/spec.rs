@@ -378,6 +378,9 @@ pub enum KernelBody {
         /// Optional input/weight activation encoding (`None` defaults to `Bf16`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         act_enc: Option<QuantEncoding>,
+        /// Grouped-modulo weight layout (`w_base = (g * group_size) % weight_len`) with Qwen 4 exact 7-arg ABI.
+        #[serde(default)]
+        grouped: bool,
     },
     /// Fused dual-projection SwiGLU (`silu(x @ W_gate^T) * (x @ W_up^T)`).
     SwiGluFused {
@@ -403,6 +406,9 @@ pub enum KernelBody {
         top_k: usize,
         /// Expert down-projection weight encoding.
         weight_enc: QuantEncoding,
+        /// Fuses single-CTA zero-atomic top-K combine with `+ sigmoid(shared_gate[0]) * shared_out[d]`.
+        #[serde(default)]
+        shared_gate: bool,
     },
     /// Split-KV grouped-query attention (GQA) decode kernel with online softmax.
     AttentionDecode {
@@ -725,7 +731,8 @@ pub enum KernelBody {
         /// Input activation/weight encoding (`Bf16`, `F16`, `F32`).
         act_enc: QuantEncoding,
     },
-    /// Multi-stream Hyper-Connections up-mix (`H_pre` + fused `(1+w)` RMSNorm) or down-mix (`H_res`/`H_post`).
+    /// Multi-stream Hyper-Connections up-mix (`H_pre` + fused `(1+w)` RMSNorm), down-mix (`H_res`/`H_post`),
+    /// or residual broadcast-inject (`inject` / `inject_rms_norm`).
     HyperConnectionsMix {
         /// Hidden dimension (`hidden % 4 == 0`).
         hidden: usize,
@@ -734,10 +741,13 @@ pub enum KernelBody {
         /// `false` = up-mix + fused `(1+w)` RMSNorm; `true` = in-place residual down-mix.
         #[serde(default)]
         is_down: bool,
-        /// RMSNorm epsilon (used for up-mix).
+        /// RMSNorm epsilon (used for up-mix and fused inject+RMSNorm).
         eps: f32,
         /// Activation encoding (`Bf16`, `F16`, `F32`).
         act_enc: QuantEncoding,
+        /// Optional residual broadcast-inject mode (`None` = standard up/down mix).
+        #[serde(default)]
+        inject_mode: HcInjectMode,
     },
     /// Per-Layer Embedding (PLE) table gather + scale + in-place residual add.
     PleGatherAdd {
@@ -868,6 +878,19 @@ impl KernelBody {
     }
 }
 
+/// Hyper-Connections residual broadcast-inject mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HcInjectMode {
+    /// Standard Hyper-Connections up-mix or down-mix (selected by `is_down`).
+    #[default]
+    None,
+    /// In-place residual broadcast-inject (`hyper[r,s,d] += block_out[r,d] * inj_w[r,s]`).
+    Inject,
+    /// Fused in-place residual broadcast-inject + 1-centered RMSNorm with PDL preload.
+    InjectRmsNorm1p,
+}
+
 const fn default_true() -> bool {
     true
 }
@@ -877,6 +900,9 @@ const fn default_true() -> bool {
 pub struct KernelProgram {
     /// Unique kernel identifier / default emitted entry symbol.
     pub name: String,
+    /// Optional explicit emitted C/Metal entry symbol override (`#[entry("...")]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_symbol: Option<String>,
     /// Core operator algorithm and tensor shapes/encodings.
     pub body: KernelBody,
     /// Hardware tiling, pipelining, MMA, occupancy, and PDL schedule.
@@ -946,6 +972,10 @@ impl KernelProgram {
     /// Returns all pointer parameter names guaranteed read-only (`ArgRole::ReadOnlyWeight`)
     /// for PDL pre-`ACQBULK` and `.CONSTANT` safety auditing.
     #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Dispatches read-only PDL parameter roles across every KernelBody variant."
+    )]
     pub fn read_only_param_names(&self) -> std::collections::BTreeSet<String> {
         let mut out = std::collections::BTreeSet::new();
         match &self.body {
@@ -1001,12 +1031,23 @@ impl KernelProgram {
                     out.insert(name.to_owned());
                 }
             }
-            KernelBody::MoeCombine { .. } => {
+            KernelBody::MoeCombine { shared_gate, .. } => {
                 for name in [
                     "w_down", "w_scales", "w_outer", "s_down", "s2_down", "down_w", "down_s",
                     "down_s2",
                 ] {
                     out.insert(name.to_owned());
+                }
+                if *shared_gate {
+                    out.insert("topk_ids".to_owned());
+                    out.insert("topk_weights".to_owned());
+                }
+            }
+            KernelBody::HyperConnectionsMix { inject_mode, .. } => {
+                out.insert("norm_w".to_owned());
+                if *inject_mode == HcInjectMode::InjectRmsNorm1p {
+                    out.insert("hyper".to_owned());
+                    out.insert("inj_w".to_owned());
                 }
             }
             KernelBody::RmsNorm { .. }
@@ -1019,6 +1060,7 @@ impl KernelProgram {
             | KernelBody::EmbedLookup { .. } => {
                 for name in [
                     "weight",
+                    "w",
                     "norm_weight",
                     "bias",
                     "norm_w",

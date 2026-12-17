@@ -329,6 +329,7 @@ kernel void k(device const int8_t* a [[buffer(0)]], device const int8_t* b [[buf
     };
     let fp8_old = KernelProgram {
         name: "old_sg_fp8".to_owned(),
+        entry_symbol: None,
         body: KernelBody::TiledGemm {
             m: m as usize,
             n: n as usize,
@@ -371,6 +372,7 @@ kernel void k(device const int8_t* a [[buffer(0)]], device const int8_t* b [[buf
 
     let nvfp4_old = KernelProgram {
         name: "old_sg_nvfp4".to_owned(),
+        entry_symbol: None,
         body: KernelBody::TiledGemm {
             m: m as usize,
             n: n as usize,

@@ -1356,6 +1356,7 @@ fn lower_node_to_kernel(
         let schedule = default_schedule_for_body(&body, target);
         KernelProgram {
             name,
+            entry_symbol: None,
             body,
             schedule,
             epilogue,
@@ -1618,6 +1619,7 @@ fn lower_node_to_kernel(
                 one_plus_weight: *one_plus_weight,
                 residual_add: false,
                 act_enc: None,
+                grouped: false,
             };
             Some((
                 name.clone(),
@@ -1644,6 +1646,7 @@ fn lower_node_to_kernel(
                 one_plus_weight: *one_plus_weight,
                 residual_add: true,
                 act_enc: None,
+                grouped: false,
             };
             Some((
                 name.clone(),
@@ -1678,6 +1681,7 @@ fn lower_node_to_kernel(
                 one_plus_weight: *one_plus_weight,
                 residual_add: false,
                 act_enc: None,
+                grouped: false,
             };
             Some((
                 name.clone(),
@@ -2008,6 +2012,7 @@ fn lower_node_to_kernel(
                 hidden: *hidden_size,
                 top_k: *top_k,
                 weight_enc: w_enc,
+                shared_gate: false,
             };
             let gate_up_comp = make_prog(
                 format!(
@@ -2663,6 +2668,7 @@ fn lower_node_to_kernel(
                 is_down,
                 eps: 1e-6,
                 act_enc,
+                inject_mode: crate::dsl::HcInjectMode::None,
             };
             Some((
                 name.clone(),

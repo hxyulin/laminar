@@ -19,6 +19,11 @@ use crate::{
 };
 
 fn metal_entry_symbol(program: &KernelProgram) -> String {
+    if let Some(entry) = &program.entry_symbol
+        && !entry.trim().is_empty()
+    {
+        return sanitize_ident(entry);
+    }
     match &program.body {
         KernelBody::Custom(custom) if !custom.op_name.trim().is_empty() => {
             sanitize_ident(&custom.op_name)
@@ -194,6 +199,7 @@ fn emit_metal_body(
             one_plus_weight,
             residual_add,
             act_enc,
+            ..
         } => emit_rms_norm(
             src,
             entry_symbol,
@@ -228,6 +234,7 @@ fn emit_metal_body(
             hidden,
             top_k,
             weight_enc,
+            ..
         } => emit_moe_combine(
             src,
             entry_symbol,
@@ -555,6 +562,7 @@ fn emit_metal_body(
             is_down,
             eps,
             act_enc,
+            ..
         } => emit_hyper_connections_mix(
             src,
             entry_symbol,

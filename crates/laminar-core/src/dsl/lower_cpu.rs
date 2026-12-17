@@ -23,11 +23,17 @@ use crate::{
 )]
 pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<EmittedKernelSource> {
     let req = EpilogueRequirements::analyze(&program.epilogue);
-    let entry_symbol = match &program.body {
-        KernelBody::Custom(custom) if !custom.op_name.trim().is_empty() => {
-            sanitize_ident(&custom.op_name)
+    let entry_symbol = if let Some(entry) = &program.entry_symbol
+        && !entry.trim().is_empty()
+    {
+        sanitize_ident(entry)
+    } else {
+        match &program.body {
+            KernelBody::Custom(custom) if !custom.op_name.trim().is_empty() => {
+                sanitize_ident(&custom.op_name)
+            }
+            _ => sanitize_ident(&program.name),
         }
-        _ => sanitize_ident(&program.name),
     };
 
     let mut src = String::with_capacity(6144);
@@ -120,12 +126,14 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             hidden,
             top_k,
             weight_enc,
+            shared_gate,
         } => emit_moe_combine(
             &mut src,
             &entry_symbol,
             *hidden,
             *top_k,
             *weight_enc,
+            *shared_gate,
             program,
             arch,
             req,
@@ -1309,6 +1317,7 @@ fn emit_swiglu_fused(
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "Passes unpacked KernelBody::MoeCombine fields directly for C++ SIMD codegen."
 )]
 fn emit_moe_combine(
@@ -1317,10 +1326,62 @@ fn emit_moe_combine(
     hidden: usize,
     top_k: usize,
     weight_enc: QuantEncoding,
+    shared_gate: bool,
     program: &KernelProgram,
     arch: TargetArch,
     req: EpilogueRequirements,
 ) -> [u32; 3] {
+    if shared_gate {
+        let _ = writeln!(
+            out,
+            "extern \"C\" {}void {sym}(\n\
+                 const uint16_t* mid,\n\
+                 const int32_t* topk_ids,\n\
+                 const float* topk_weights,\n\
+                 const uint8_t* down_w,\n\
+                 const uint8_t* down_s,\n\
+                 const float* down_s2,\n\
+                 const uint16_t* shared_out,\n\
+                 const uint16_t* shared_gate,\n\
+                 uint16_t* out,\n\
+                 int top_k,\n\
+                 int inter,\n\
+                 int hidden\n\
+             ) {{\n\
+                 (void){hidden}; (void){top_k};\n\
+                 const int groups = inter / 16;\n\
+                 const size_t w_row_bytes = static_cast<size_t>(inter / 2);\n\
+                 const size_t s_row_bytes = static_cast<size_t>(groups);\n\
+                 std::vector<float> xf(static_cast<size_t>(inter));\n\
+                 std::vector<float> wf(static_cast<size_t>(inter));\n\
+                 const float sg = 1.0f / (1.0f + std::exp(-bf16_to_f32(shared_gate[0])));\n\
+                 for (int d = 0; d < hidden; ++d) {{\n\
+                     float total = 0.0f;\n\
+                     for (int slot = 0; slot < top_k; ++slot) {{\n\
+                         const int e = topk_ids[slot];\n\
+                         const size_t row_idx = static_cast<size_t>(e) * static_cast<size_t>(hidden) + static_cast<size_t>(d);\n\
+                         const uint8_t* wr = down_w + row_idx * w_row_bytes;\n\
+                         const uint8_t* sr = down_s + row_idx * s_row_bytes;\n\
+                         for (int c = 0; c < inter; ++c) xf[c] = bf16_to_f32(mid[static_cast<size_t>(slot) * inter + c]);\n\
+                         for (int g = 0; g < groups; ++g) {{\n\
+                             const float sc = e4m3_to_f32(sr[g]);\n\
+                             for (int bi = 0; bi < 8; ++bi) {{\n\
+                                 const uint8_t pk = wr[g * 8 + bi];\n\
+                                 wf[g * 16 + bi * 2] = kE2m1Lut[pk & 0xfu] * sc;\n\
+                                 wf[g * 16 + bi * 2 + 1] = kE2m1Lut[pk >> 4] * sc;\n\
+                             }}\n\
+                         }}\n\
+                         const float acc = simd_dot_f32(wf.data(), xf.data(), inter) * down_s2[e];\n\
+                         const float exp_bf = bf16_to_f32(f32_to_bf16_bits(acc));\n\
+                         total += exp_bf * topk_weights[slot];\n\
+                     }}\n\
+                     out[d] = f32_to_bf16_bits(total + sg * bf16_to_f32(shared_out[d]));\n\
+                 }}\n\
+             }}",
+            target_attr(arch)
+        );
+        return [1, 1, 1];
+    }
     let w_ty = weight_enc.cpp_storage_type();
     let _ = writeln!(
         out,

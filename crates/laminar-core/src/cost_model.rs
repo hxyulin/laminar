@@ -819,6 +819,7 @@ fn workload_for_body(
             hidden,
             top_k,
             weight_enc,
+            ..
         } => {
             let inter = (schedule.tile_k as usize * 8).max(512);
             let gx = u32::try_from(hidden.div_ceil(rows_per_cta).max(1)).unwrap_or(u32::MAX);
@@ -2376,6 +2377,7 @@ mod tests {
     fn auto_schedule_without_tune_space_fixes_attention_wave_starvation() {
         let prog = KernelProgram {
             name: "unscheduled_gqa_decode".to_owned(),
+            entry_symbol: None,
             body: KernelBody::AttentionDecode {
                 head_dim: 256,
                 num_q_heads: 24,

@@ -199,6 +199,7 @@ mod tests {
         let programs = vec![
             KernelProgram {
                 name: "op_quant_gemv".to_owned(),
+                entry_symbol: None,
                 body: KernelBody::QuantGemv {
                     m: 1024,
                     k: 2048,
@@ -233,6 +234,7 @@ mod tests {
             },
             KernelProgram {
                 name: "op_tiled_gemm".to_owned(),
+                entry_symbol: None,
                 body: KernelBody::TiledGemm {
                     m: 64,
                     n: 2048,
@@ -256,12 +258,14 @@ mod tests {
             },
             KernelProgram {
                 name: "op_rms_norm".to_owned(),
+                entry_symbol: None,
                 body: KernelBody::RmsNorm {
                     hidden: 2048,
                     eps: 1e-6,
                     one_plus_weight: true,
                     residual_add: true,
                     act_enc: None,
+                    grouped: false,
                 },
                 schedule: sched(
                     LoadPolicy::CachedCa,
@@ -279,6 +283,7 @@ mod tests {
             },
             KernelProgram {
                 name: "op_swiglu".to_owned(),
+                entry_symbol: None,
                 body: KernelBody::SwiGluFused {
                     hidden: 2048,
                     intermediate: 512,
@@ -303,10 +308,12 @@ mod tests {
             },
             KernelProgram {
                 name: "op_moe_combine".to_owned(),
+                entry_symbol: None,
                 body: KernelBody::MoeCombine {
                     hidden: 2048,
                     top_k: 8,
                     weight_enc: QuantEncoding::Nvfp4,
+                    shared_gate: false,
                 },
                 schedule: sched(
                     LoadPolicy::CpAsync,
@@ -320,6 +327,7 @@ mod tests {
             },
             KernelProgram {
                 name: "op_attention_decode".to_owned(),
+                entry_symbol: None,
                 body: KernelBody::AttentionDecode {
                     head_dim: 128,
                     num_q_heads: 16,
@@ -345,6 +353,7 @@ mod tests {
             },
             KernelProgram {
                 name: "op_attention_split_reduce".to_owned(),
+                entry_symbol: None,
                 body: KernelBody::AttentionSplitReduce {
                     head_dim: 256,
                     num_q_heads: 24,
@@ -364,12 +373,14 @@ mod tests {
             },
             KernelProgram {
                 name: "op_hyper_connections_up".to_owned(),
+                entry_symbol: None,
                 body: KernelBody::HyperConnectionsMix {
                     hidden: 2048,
                     streams: 4,
                     is_down: false,
                     eps: 1e-6,
                     act_enc: QuantEncoding::Bf16,
+                    inject_mode: crate::dsl::HcInjectMode::None,
                 },
                 schedule: sched(
                     LoadPolicy::CachedCa,
@@ -383,6 +394,7 @@ mod tests {
             },
             KernelProgram {
                 name: "op_ple_gather_add".to_owned(),
+                entry_symbol: None,
                 body: KernelBody::PleGatherAdd {
                     hidden: 2048,
                     act_enc: QuantEncoding::Bf16,
@@ -399,6 +411,7 @@ mod tests {
             },
             KernelProgram {
                 name: "op_h256_quant_b256f".to_owned(),
+                entry_symbol: None,
                 body: KernelBody::H256QuantB256f {
                     cols: 2048,
                     act_enc: QuantEncoding::Bf16,
@@ -415,6 +428,7 @@ mod tests {
             },
             KernelProgram {
                 name: "op_hint4xl_gemm".to_owned(),
+                entry_symbol: None,
                 body: KernelBody::Hint4XlGemm {
                     m: 4096,
                     n: 4096,
@@ -434,6 +448,7 @@ mod tests {
             },
             KernelProgram {
                 name: "op_hint4xl_moe".to_owned(),
+                entry_symbol: None,
                 body: KernelBody::Hint4XlMoe {
                     hidden: 2048,
                     intermediate: 512,
@@ -453,6 +468,7 @@ mod tests {
             },
             KernelProgram {
                 name: "op_attention_prefill".to_owned(),
+                entry_symbol: None,
                 body: KernelBody::AttentionPrefill {
                     head_dim: 128,
                     num_q_heads: 24,
@@ -476,6 +492,7 @@ mod tests {
             },
             KernelProgram {
                 name: "op_mla_decode".to_owned(),
+                entry_symbol: None,
                 body: KernelBody::MlaDecode {
                     kv_lora_rank: 512,
                     qk_rope_head_dim: 64,
@@ -496,6 +513,7 @@ mod tests {
             },
             KernelProgram {
                 name: "op_recurrent_gdn".to_owned(),
+                entry_symbol: None,
                 body: KernelBody::RecurrentGdnStep {
                     head_dim: 128,
                     num_heads: 48,
@@ -519,6 +537,7 @@ mod tests {
             },
             KernelProgram {
                 name: "op_causal_conv1d".to_owned(),
+                entry_symbol: None,
                 body: KernelBody::CausalConv1dStep {
                     channels: 10240,
                     kernel_size: 4,
@@ -537,6 +556,7 @@ mod tests {
             },
             KernelProgram {
                 name: "op_recurrent_ssm".to_owned(),
+                entry_symbol: None,
                 body: KernelBody::RecurrentSsmStep {
                     num_heads: 64,
                     head_dim: 64,
@@ -555,6 +575,7 @@ mod tests {
             },
             KernelProgram {
                 name: "op_rope_qknorm_kv_write".to_owned(),
+                entry_symbol: None,
                 body: KernelBody::RopeQkNormKvWrite {
                     head_dim: 256,
                     num_q_heads: 24,
@@ -613,6 +634,7 @@ mod tests {
 
         let prog = KernelProgram {
             name: "custom_tricky_raw".to_owned(),
+            entry_symbol: None,
             body: KernelBody::Custom(CustomKernelOp {
                 op_name: "tricky_entry_sym".to_owned(),
                 dim_params: Vec::new(),
