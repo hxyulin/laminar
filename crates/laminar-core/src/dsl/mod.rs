@@ -15,6 +15,7 @@ pub mod lower_cuda;
 pub mod lower_metal;
 pub mod lower_vulkan;
 pub mod manifest;
+pub mod memory_model;
 pub mod presets;
 pub mod quant;
 pub mod schedule;
@@ -30,6 +31,10 @@ pub use epilogue::{EpilogueContext, EpilogueOp, EpilogueRequirements};
 pub use ext::{CustomKernelOp, InlineTarget};
 pub use lower_cuda::emit_cuda_bundle;
 pub use manifest::{DispatchKey, LaminarManifest, ManifestEntry, sha256_hex};
+pub use memory_model::{
+    AccessKind, AccessScope, CtaMemoryModel, HazardKind, MemoryRace, SharedAccess, SharedRegion,
+    SyncOp,
+};
 pub use presets::{PRESET_NAMES, all_presets, preset_by_name};
 pub use quant::{BlockQuantSpec, QuantFormat, ScaleDType, TileLayout};
 pub use schedule::{

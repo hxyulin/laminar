@@ -200,6 +200,9 @@ pub struct AuditConfig {
     /// Optional default toggle requiring every kernel to contain an `ACQBULK` / `griddepcontrol.wait`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_pdl_wait: Option<bool>,
+    /// Optional default toggle enabling static SASS shared-memory barrier-epoch race checking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_shared_races: Option<bool>,
 }
 
 impl AuditConfig {
@@ -276,6 +279,9 @@ impl AuditConfig {
         }
         if let Some(v) = self.require_pdl_wait {
             policy.require_pdl_wait = v;
+        }
+        if let Some(v) = self.check_shared_races {
+            policy.check_shared_races = v;
         }
     }
 
@@ -368,6 +374,10 @@ pub fn discover_cuda_sources(
 
 /// Configurable enforcement policy for PTX and SASS kernel auditing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent PTX/SASS audit rule toggles"
+)]
 pub struct AuditPolicy {
     /// Maximum allowed `ptxas` spill bytes (`spill_stores + spill_loads`). Default: `0`.
     pub max_spill_bytes: u32,
@@ -385,6 +395,10 @@ pub struct AuditPolicy {
     pub check_pdl: bool,
     /// When `true`, fail if the audited kernel contains no `ACQBULK` / `griddepcontrol.wait`.
     pub require_pdl_wait: bool,
+    /// Enable static CTA shared-memory barrier-epoch race detection (`LDS`/`STS` on constant
+    /// shared scalar offsets across `BAR.SYNC`-free CFG paths and loop back-edges).
+    #[serde(default = "default_true")]
+    pub check_shared_races: bool,
     /// Global read-only parameter names safe for pre-`ACQBULK` and `.CONSTANT` loads.
     pub read_only_params: BTreeSet<String>,
     /// Per-kernel additional read-only parameter names.
@@ -408,6 +422,7 @@ impl Default for AuditPolicy {
             max_smem_bytes: None,
             check_pdl: true,
             require_pdl_wait: false,
+            check_shared_races: true,
             read_only_params: DEFAULT_READ_ONLY_PARAMS
                 .iter()
                 .map(|s| (*s).to_owned())
@@ -432,6 +447,7 @@ impl AuditPolicy {
             max_smem_bytes: req.max_smem_bytes,
             check_pdl: req.require_pdl_safe,
             require_pdl_wait: false,
+            check_shared_races: true,
             read_only_params,
             per_kernel_read_only: BTreeMap::new(),
             per_kernel_address_tables: BTreeMap::new(),
@@ -468,6 +484,12 @@ pub enum ViolationKind {
     PdlNonCoherentLoad,
     /// Required `ACQBULK` / `griddepcontrol.wait` barrier is absent.
     MissingPdlWait,
+    /// Constant-offset CTA shared-memory `LDS`/`STS` WAR or RAW hazard within a `BAR.SYNC`-free epoch.
+    SharedMemoryRace,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 /// One concrete violation detected during PTX or SASS auditing.
@@ -1593,6 +1615,140 @@ fn is_sass_wait(ins: &SassInstr) -> bool {
     ins.base == SASS_WAIT_OP
 }
 
+fn is_sass_cta_barrier(ins: &SassInstr) -> bool {
+    ins.base == "BAR"
+        || ins.op.starts_with("SYNCS.PHASECHK")
+        || ins.op.starts_with("SYNCS.EXCH")
+        || ins.op.starts_with("MBARRIER")
+}
+
+/// Parses a CTA-wide constant shared-memory offset from SASS `LDS*` / `STS*` operands
+/// (e.g. `[RZ+0x804]`, `[RZ]`, `[0x400]`, `[URZ+0x804]`). Returns `Some((offset, width_bytes))`
+/// only when the base address is thread-invariant zero (`RZ`/`URZ` or omitted), avoiding false
+/// positives on disjoint per-thread array indexing (`[R12+0x4]`).
+fn parse_const_smem_access(ins: &SassInstr) -> Option<(bool, u32, u32)> {
+    let is_store = match ins.base.as_str() {
+        "LDS" => false,
+        "STS" => true,
+        _ => return None,
+    };
+    let addr = address_operand(ins);
+    let inner = addr.trim().strip_prefix('[')?.strip_suffix(']')?.trim();
+    let offset = if inner == "RZ" || inner == "URZ" {
+        0u32
+    } else if let Some(rest) = inner
+        .strip_prefix("RZ+")
+        .or_else(|| inner.strip_prefix("URZ+"))
+    {
+        let r = rest.trim();
+        if let Some(hex) = r.strip_prefix("0x") {
+            u32::from_str_radix(hex, 16).ok()?
+        } else {
+            r.parse::<u32>().ok()?
+        }
+    } else if let Some(hex) = inner.strip_prefix("0x") {
+        u32::from_str_radix(hex, 16).ok()?
+    } else if inner.chars().all(|c| c.is_ascii_digit()) && !inner.is_empty() {
+        inner.parse::<u32>().ok()?
+    } else {
+        return None;
+    };
+    let width = if ins.op.contains(".128") || ins.op.contains(".U128") {
+        16
+    } else if ins.op.contains(".64") || ins.op.contains(".U64") {
+        8
+    } else if ins.op.contains(".16") || ins.op.contains(".U16") || ins.op.contains(".S16") {
+        2
+    } else if ins.op.contains(".8") || ins.op.contains(".U8") || ins.op.contains(".S8") {
+        1
+    } else {
+        4
+    };
+    Some((is_store, offset, width))
+}
+
+fn normalized_guard_pred(ins: &SassInstr) -> Option<&str> {
+    ins.pred.as_deref().filter(|&p| p != "@PT")
+}
+
+/// Static CTA shared-memory barrier-epoch race check over the SASS CFG.
+///
+/// Flags any constant-offset `LDS` and `STS` whose byte intervals overlap and are mutually
+/// reachable along a `BAR.SYNC`-free CFG path (including loop back-edges), whenever they do
+/// not share the exact same non-trivial guard predicate (which protects single-thread read-modify-write
+/// blocks like `if (tid == 0) { s_rem = s_rem - 1; }`).
+fn audit_sass_shared_races(
+    instrs: &[SassInstr],
+    addr_to_idx: &HashMap<u32, usize>,
+    kernel_name: &str,
+) -> Vec<AuditViolation> {
+    let mut accesses: Vec<(usize, bool, u32, u32)> = Vec::new();
+    for (idx, ins) in instrs.iter().enumerate() {
+        if let Some((is_store, off, width)) = parse_const_smem_access(ins) {
+            accesses.push((idx, is_store, off, width));
+        }
+    }
+    if accesses.len() < 2 {
+        return Vec::new();
+    }
+    let access_by_idx: HashMap<usize, (bool, u32, u32)> = accesses
+        .iter()
+        .map(|&(idx, is_store, off, width)| (idx, (is_store, off, width)))
+        .collect();
+
+    let mut violations = Vec::new();
+    let mut reported: HashSet<(usize, usize)> = HashSet::new();
+
+    for &(src_idx, src_store, src_off, src_w) in &accesses {
+        let src_end = src_off.saturating_add(src_w);
+        let src_pred = normalized_guard_pred(&instrs[src_idx]);
+        let mut seen = HashSet::new();
+        let mut stack = sass_successors(instrs, src_idx, addr_to_idx, false);
+        while let Some(cur) = stack.pop() {
+            if cur >= instrs.len() || !seen.insert(cur) {
+                continue;
+            }
+            if is_sass_cta_barrier(&instrs[cur]) {
+                continue;
+            }
+            if cur != src_idx
+                && let Some(&(dst_store, dst_off, dst_w)) = access_by_idx.get(&cur)
+            {
+                let dst_end = dst_off.saturating_add(dst_w);
+                let overlaps = src_off < dst_end && dst_off < src_end;
+                let conflicting_kind = src_store != dst_store;
+                let dst_pred = normalized_guard_pred(&instrs[cur]);
+                // Same non-trivial predicate guard (e.g. both `@P0` in `if (tid == 0)`) is a
+                // single-lane read-modify-write, not a cross-warp race.
+                let same_guard = src_pred.is_some() && src_pred == dst_pred;
+                if overlaps && conflicting_kind && !same_guard && reported.insert((src_idx, cur)) {
+                    let hazard = if src_store { "RAW" } else { "WAR" };
+                    let backedge = if cur <= src_idx {
+                        " across loop back-edge (missing trailing BAR.SYNC)"
+                    } else {
+                        " within same BAR.SYNC-free epoch"
+                    };
+                    violations.push(AuditViolation {
+                        kind: ViolationKind::SharedMemoryRace,
+                        stage: "sass".to_owned(),
+                        kernel: kernel_name.to_owned(),
+                        location: Some(format!("{:#06x}", instrs[src_idx].addr)),
+                        message: format!(
+                            "potential {hazard} shared-memory race at __shared__+{src_off:#x}: `{}` ({:#06x}) -> `{}` ({:#06x}){backedge}",
+                            instrs[src_idx].text,
+                            instrs[src_idx].addr,
+                            instrs[cur].text,
+                            instrs[cur].addr,
+                        ),
+                    });
+                }
+            }
+            stack.extend(sass_successors(instrs, cur, addr_to_idx, false));
+        }
+    }
+    violations
+}
+
 fn is_pred_operand(o: &str) -> bool {
     let s = o.trim().trim_start_matches('!');
     let s = s.strip_prefix('U').unwrap_or(s);
@@ -2327,6 +2483,10 @@ pub fn audit_sass_text(
             });
         }
 
+        if policy.check_shared_races {
+            violations.extend(audit_sass_shared_races(&instrs, &addr_to_idx, &name));
+        }
+
         kernels.push(SassKernelAudit {
             name,
             registers,
@@ -2628,6 +2788,92 @@ Function : demo_pdl_gemv
             "missing LDL/STL spill violation: {kinds:?}"
         );
         assert_eq!(bad_rep.kernels[0].local_mem_sites.len(), 2);
+    }
+
+    #[test]
+    fn sass_auditor_catches_shared_memory_war_and_backedge_races() {
+        let policy = AuditPolicy {
+            check_pdl: false,
+            ..AuditPolicy::default()
+        };
+
+        // 1. Bug #1 (`qwen4_qsa_indexer_topk`): unpredicated `LDS [RZ+0x804]` (`s_remaining`)
+        //    followed in the same BAR.SYNC epoch by predicated `@P0 STS [RZ+0x804]`.
+        let topk_buggy = r"
+Function : demo_qsa_topk_buggy
+        /*0000*/ BAR.SYNC 0x0 ; /* 0x0 */
+        /*0010*/ LDS R4, [RZ+0x804] ; /* 0x0 */
+        /*0020*/ @P0 STS [RZ+0x804], R5 ; /* 0x0 */
+        /*0030*/ BAR.SYNC 0x0 ; /* 0x0 */
+        /*0040*/ EXIT ; /* 0x0 */
+";
+        let rep1 = audit_sass_text(topk_buggy, "", None, None, &policy);
+        assert!(!rep1.passed, "expected WAR race on [RZ+0x804] to fail");
+        assert!(
+            rep1.kernels[0]
+                .violations
+                .iter()
+                .any(|v| v.kind == ViolationKind::SharedMemoryRace && v.message.contains("WAR")),
+            "expected SharedMemoryRace WAR, got {:?}",
+            rep1.kernels[0].violations
+        );
+
+        // Fixed Bug #1: `LDS [RZ+0x804]` hoisted before `BAR.SYNC`.
+        let topk_fixed = r"
+Function : demo_qsa_topk_fixed
+        /*0000*/ LDS R4, [RZ+0x804] ; /* 0x0 */
+        /*0010*/ BAR.SYNC 0x0 ; /* 0x0 */
+        /*0020*/ @P0 STS [RZ+0x804], R5 ; /* 0x0 */
+        /*0030*/ BAR.SYNC 0x0 ; /* 0x0 */
+        /*0040*/ EXIT ; /* 0x0 */
+";
+        let rep1_ok = audit_sass_text(topk_fixed, "", None, None, &policy);
+        assert!(
+            rep1_ok.passed,
+            "expected hoisted topk to pass, got {:?}",
+            rep1_ok.kernels[0].violations
+        );
+
+        // 2. Bug #2 (`block_sum_256` in a loop without trailing `BAR.SYNC`):
+        //    `LDS R6, [RZ+0x400]` branches back to `@P1 STS [RZ+0x400], R7` with no barrier.
+        let block_sum_buggy = r"
+Function : demo_block_sum_buggy
+        /*0000*/ @P1 STS [RZ+0x400], R7 ; /* 0x0 */
+        /*0010*/ BAR.SYNC 0x0 ; /* 0x0 */
+        /*0020*/ @P0 STS [RZ+0x400], R8 ; /* 0x0 */
+        /*0030*/ BAR.SYNC 0x0 ; /* 0x0 */
+        /*0040*/ LDS R6, [RZ+0x400] ; /* 0x0 */
+        /*0050*/ @P2 BRA 0x0000 ; /* 0x0 */
+        /*0060*/ EXIT ; /* 0x0 */
+";
+        let rep2 = audit_sass_text(block_sum_buggy, "", None, None, &policy);
+        assert!(!rep2.passed, "expected loop back-edge WAR on [RZ+0x400]");
+        assert!(
+            rep2.kernels[0].violations.iter().any(|v| {
+                v.kind == ViolationKind::SharedMemoryRace && v.message.contains("loop back-edge")
+            }),
+            "expected loop back-edge SharedMemoryRace, got {:?}",
+            rep2.kernels[0].violations
+        );
+
+        // Fixed Bug #2: trailing `BAR.SYNC` before the loop back-edge.
+        let block_sum_fixed = r"
+Function : demo_block_sum_fixed
+        /*0000*/ @P1 STS [RZ+0x400], R7 ; /* 0x0 */
+        /*0010*/ BAR.SYNC 0x0 ; /* 0x0 */
+        /*0020*/ @P0 STS [RZ+0x400], R8 ; /* 0x0 */
+        /*0030*/ BAR.SYNC 0x0 ; /* 0x0 */
+        /*0040*/ LDS R6, [RZ+0x400] ; /* 0x0 */
+        /*0050*/ BAR.SYNC 0x0 ; /* 0x0 */
+        /*0060*/ @P2 BRA 0x0000 ; /* 0x0 */
+        /*0070*/ EXIT ; /* 0x0 */
+";
+        let rep2_ok = audit_sass_text(block_sum_fixed, "", None, None, &policy);
+        assert!(
+            rep2_ok.passed,
+            "expected trailing-barrier block_sum to pass, got {:?}",
+            rep2_ok.kernels[0].violations
+        );
     }
 
     #[test]
