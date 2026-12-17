@@ -15,8 +15,8 @@ use crate::{
     dsl::{
         ArgRole, CustomKernelOp, EpilogueOp, InlineTarget, KernelArgSpec, KernelBody,
         KernelProgram, LoadPolicy, MemLayout, MmaInst, OccupancyContract, PdlPolicy, PdlTrigger,
-        QuantEncoding, ReduceScope, TargetArch, TileSchedule, TuneConstraint, TuneExpr, TuneParam,
-        TuneSpace, TuneValue,
+        QuantEncoding, ReduceScope, TargetArch, TileProgramSpec, TileSchedule, TuneConstraint,
+        TuneExpr, TuneParam, TuneSpace, TuneValue,
     },
     lang::{format_lam, format_lam_file},
 };
@@ -56,6 +56,23 @@ impl KernelBuilder {
     #[must_use]
     pub const fn from_program(program: KernelProgram) -> Self {
         Self { program }
+    }
+
+    /// Starts a composable [`TileProgramSpec`] kernel with a smart default schedule.
+    #[must_use]
+    pub fn tile_program(name: impl Into<String>, spec: TileProgramSpec) -> Self {
+        let schedule = spec.default_schedule(PdlPolicy::disabled(), OccupancyContract::default());
+        Self {
+            program: KernelProgram {
+                name: name.into(),
+                description: String::new(),
+                entry_symbol: None,
+                body: KernelBody::TileProgram(spec),
+                schedule,
+                epilogue: Vec::new(),
+                tune_space: None,
+            },
+        }
     }
 
     /// Starts a quantized decode GEMV kernel (`y = W @ x`, `[m, k]`).

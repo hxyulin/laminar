@@ -489,6 +489,7 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             );
             [1, 1, 1]
         }
+        KernelBody::TileProgram(tp) => emit_tile_program_cpu(&mut src, &entry_symbol, tp, program),
         KernelBody::Custom(custom) => {
             if custom.resolve_target(arch).is_none()
                 && let Some(fallback) = &custom.fallback_op
@@ -3280,4 +3281,453 @@ fn emit_softmax(
         );
     }
     [1, 1, 1]
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "C++20 CPU lowering for composable TileProgramSpec supporting all domains, reductions, and unrolled loops."
+)]
+fn emit_tile_program_cpu(
+    out: &mut String,
+    sym: &str,
+    spec: &crate::dsl::tile_ir::TileProgramSpec,
+    program: &KernelProgram,
+) -> [u32; 3] {
+    use crate::dsl::tile_ir::{
+        IndexExpr, TileBinaryOp, TileDomain, TileExpr, TileParam, TileReduceKind, TileStmt,
+        TileStoreOp, TileUnaryOp, ValueKind,
+    };
+
+    fn cpu_c_ty(enc: QuantEncoding) -> &'static str {
+        match enc {
+            QuantEncoding::Bf16 | QuantEncoding::F16 | QuantEncoding::U16 => "uint16_t",
+            QuantEncoding::F32 => "float",
+            QuantEncoding::F64 => "double",
+            QuantEncoding::I32 => "int",
+            QuantEncoding::U32 => "uint32_t",
+            QuantEncoding::I64 => "int64_t",
+            QuantEncoding::U64 => "uint64_t",
+            QuantEncoding::Int8 => "int8_t",
+            _ => "uint8_t",
+        }
+    }
+
+    fn cpu_load(buf: &str, enc: QuantEncoding, idx: &str) -> String {
+        match enc {
+            QuantEncoding::Bf16 => format!("bf16_to_f32({buf}[static_cast<size_t>({idx})])"),
+            QuantEncoding::F16 => format!("f16_to_f32({buf}[static_cast<size_t>({idx})])"),
+            QuantEncoding::F32 => format!("{buf}[static_cast<size_t>({idx})]"),
+            _ => format!("static_cast<float>({buf}[static_cast<size_t>({idx})])"),
+        }
+    }
+
+    fn cpu_store(val: &str, enc: QuantEncoding) -> String {
+        match enc {
+            QuantEncoding::Bf16 => format!("f32_to_bf16_bits({val})"),
+            QuantEncoding::F16 => format!("f32_to_f16_bits({val})"),
+            QuantEncoding::F32 => val.to_owned(),
+            other => format!("static_cast<{}>({val})", cpu_c_ty(other)),
+        }
+    }
+
+    fn cpu_idx(expr: &IndexExpr, elem_name: &str) -> String {
+        match expr {
+            IndexExpr::Const(v) => format!("{v}LL"),
+            IndexExpr::Param(n) | IndexExpr::LoopVar(n) => format!("static_cast<int64_t>({n})"),
+            IndexExpr::GridRows => "1LL".to_owned(),
+            IndexExpr::Row => "static_cast<int64_t>(row)".to_owned(),
+            IndexExpr::Group => "static_cast<int64_t>(group)".to_owned(),
+            IndexExpr::Elem => format!("static_cast<int64_t>({elem_name})"),
+            IndexExpr::Add(a, b) => {
+                format!("({} + {})", cpu_idx(a, elem_name), cpu_idx(b, elem_name))
+            }
+            IndexExpr::Sub(a, b) => {
+                format!("({} - {})", cpu_idx(a, elem_name), cpu_idx(b, elem_name))
+            }
+            IndexExpr::Mul(a, b) => {
+                format!("({} * {})", cpu_idx(a, elem_name), cpu_idx(b, elem_name))
+            }
+            IndexExpr::Div(a, b) => {
+                format!("({} / {})", cpu_idx(a, elem_name), cpu_idx(b, elem_name))
+            }
+            IndexExpr::Mod(a, b) => {
+                format!("({} % {})", cpu_idx(a, elem_name), cpu_idx(b, elem_name))
+            }
+        }
+    }
+
+    fn cpu_unary(op: TileUnaryOp, x: &str) -> String {
+        match op {
+            TileUnaryOp::Neg => format!("(-({x}))"),
+            TileUnaryOp::Abs => format!("std::fabs({x})"),
+            TileUnaryOp::Sqrt => format!("std::sqrt({x})"),
+            TileUnaryOp::Rsqrt => format!("(1.0f / std::sqrt({x}))"),
+            TileUnaryOp::Exp => format!("std::exp({x})"),
+            TileUnaryOp::Sigmoid => format!("(1.0f / (1.0f + std::exp(-({x}))))"),
+            TileUnaryOp::Silu => format!("(({x}) / (1.0f + std::exp(-({x}))))"),
+            TileUnaryOp::Tanh => format!("std::tanh({x})"),
+            TileUnaryOp::RoundTo(QuantEncoding::Bf16) => {
+                format!("bf16_to_f32(f32_to_bf16_bits({x}))")
+            }
+            TileUnaryOp::RoundTo(QuantEncoding::F16) => {
+                format!("f16_to_f32(f32_to_f16_bits({x}))")
+            }
+            TileUnaryOp::RoundTo(_) => x.to_owned(),
+        }
+    }
+
+    fn cpu_binary(op: TileBinaryOp, a: &str, b: &str) -> String {
+        match op {
+            TileBinaryOp::Add => format!("({a} + {b})"),
+            TileBinaryOp::Sub => format!("({a} - {b})"),
+            TileBinaryOp::Mul => format!("({a} * {b})"),
+            TileBinaryOp::Div => format!("({a} / {b})"),
+            TileBinaryOp::Max => format!("std::fmax({a}, {b})"),
+            TileBinaryOp::Min => format!("std::fmin({a}, {b})"),
+        }
+    }
+
+    fn cpu_expr(
+        expr: &TileExpr,
+        spec: &crate::dsl::tile_ir::TileProgramSpec,
+        kinds: &std::collections::BTreeMap<String, ValueKind>,
+        elem_var: &str,
+        red_map: &std::collections::BTreeMap<usize, String>,
+    ) -> String {
+        let _ = red_map;
+        match expr {
+            TileExpr::LoadTile { buf, base } => {
+                let enc = spec
+                    .buffer_param(buf)
+                    .map_or(QuantEncoding::F32, |(_, e, _, _)| e);
+                let idx = format!("({}) + ({elem_var})", cpu_idx(base, elem_var));
+                cpu_load(buf, enc, &idx)
+            }
+            TileExpr::LoadScalar { buf, index } => {
+                let enc = spec
+                    .buffer_param(buf)
+                    .map_or(QuantEncoding::F32, |(_, e, _, _)| e);
+                let idx = cpu_idx(index, elem_var);
+                cpu_load(buf, enc, &idx)
+            }
+            TileExpr::Param(n) => format!("static_cast<float>({n})"),
+            TileExpr::Var(n) => {
+                if kinds.get(n).copied() == Some(ValueKind::Tile) {
+                    format!("{n}[static_cast<size_t>({elem_var})]")
+                } else {
+                    n.clone()
+                }
+            }
+            TileExpr::ConstF32(v) => format!("{v:.8e}f"),
+            TileExpr::ConstI32(v) => format!("{v}.0f"),
+            TileExpr::Unary { op, operand } => {
+                cpu_unary(*op, &cpu_expr(operand, spec, kinds, elem_var, red_map))
+            }
+            TileExpr::Binary { op, lhs, rhs } => cpu_binary(
+                *op,
+                &cpu_expr(lhs, spec, kinds, elem_var, red_map),
+                &cpu_expr(rhs, spec, kinds, elem_var, red_map),
+            ),
+            TileExpr::Fma { a, b, c } => format!(
+                "std::fma({}, {}, {})",
+                cpu_expr(a, spec, kinds, elem_var, red_map),
+                cpu_expr(b, spec, kinds, elem_var, red_map),
+                cpu_expr(c, spec, kinds, elem_var, red_map)
+            ),
+            TileExpr::Reduce { .. } | TileExpr::Mean(_) => "0.0f".to_owned(),
+        }
+    }
+
+    fn extract_cpu_reds(
+        expr: &TileExpr,
+        out_reds: &mut Vec<(usize, TileReduceKind, bool, TileExpr)>,
+        next_id: &mut usize,
+    ) -> TileExpr {
+        match expr {
+            TileExpr::Reduce { kind, expr: inner } => {
+                let id = *next_id;
+                *next_id += 1;
+                out_reds.push((id, *kind, false, (**inner).clone()));
+                TileExpr::Var(format!("_red_{id}"))
+            }
+            TileExpr::Mean(inner) => {
+                let id = *next_id;
+                *next_id += 1;
+                out_reds.push((id, TileReduceKind::Sum, true, (**inner).clone()));
+                TileExpr::Var(format!("_red_{id}"))
+            }
+            TileExpr::Unary { op, operand } => TileExpr::Unary {
+                op: *op,
+                operand: Box::new(extract_cpu_reds(operand, out_reds, next_id)),
+            },
+            TileExpr::Binary { op, lhs, rhs } => TileExpr::Binary {
+                op: *op,
+                lhs: Box::new(extract_cpu_reds(lhs, out_reds, next_id)),
+                rhs: Box::new(extract_cpu_reds(rhs, out_reds, next_id)),
+            },
+            TileExpr::Fma { a, b, c } => TileExpr::Fma {
+                a: Box::new(extract_cpu_reds(a, out_reds, next_id)),
+                b: Box::new(extract_cpu_reds(b, out_reds, next_id)),
+                c: Box::new(extract_cpu_reds(c, out_reds, next_id)),
+            },
+            other => other.clone(),
+        }
+    }
+
+    fn emit_cpu_stmts(
+        out: &mut String,
+        indent: &str,
+        stmts: &[TileStmt],
+        spec: &crate::dsl::tile_ir::TileProgramSpec,
+        kinds: &std::collections::BTreeMap<String, ValueKind>,
+        extent_var: &str,
+        red_id: &mut usize,
+    ) {
+        let empty = std::collections::BTreeMap::new();
+        for stmt in stmts {
+            match stmt {
+                TileStmt::Let {
+                    name,
+                    mutable,
+                    expr,
+                } => {
+                    let mut reds = Vec::new();
+                    let rew = extract_cpu_reds(expr, &mut reds, red_id);
+                    for (id, kind, is_mean, inner) in reds {
+                        let init = match kind {
+                            TileReduceKind::Sum => "0.0",
+                            TileReduceKind::Max => "-3.402823466e+38",
+                            TileReduceKind::Min => "3.402823466e+38",
+                        };
+                        let _ = writeln!(out, "{indent}double _acc_{id} = {init};");
+                        let _ = writeln!(
+                            out,
+                            "{indent}for (int64_t _e = 0; _e < {extent_var}; ++_e) {{"
+                        );
+                        let val_c = cpu_expr(&inner, spec, kinds, "_e", &empty);
+                        match kind {
+                            TileReduceKind::Sum => {
+                                let _ = writeln!(
+                                    out,
+                                    "{indent}    _acc_{id} += static_cast<double>({val_c});"
+                                );
+                            }
+                            TileReduceKind::Max => {
+                                let _ = writeln!(
+                                    out,
+                                    "{indent}    double _v = static_cast<double>({val_c}); if (_v > _acc_{id}) _acc_{id} = _v;"
+                                );
+                            }
+                            TileReduceKind::Min => {
+                                let _ = writeln!(
+                                    out,
+                                    "{indent}    double _v = static_cast<double>({val_c}); if (_v < _acc_{id}) _acc_{id} = _v;"
+                                );
+                            }
+                        }
+                        let _ = writeln!(out, "{indent}}}");
+                        if is_mean {
+                            let _ = writeln!(
+                                out,
+                                "{indent}const float _red_{id} = static_cast<float>(_acc_{id} / static_cast<double>({extent_var}));"
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "{indent}const float _red_{id} = static_cast<float>(_acc_{id});"
+                            );
+                        }
+                    }
+
+                    if kinds.get(name).copied() == Some(ValueKind::Tile) {
+                        let _ = writeln!(
+                            out,
+                            "{indent}std::vector<float> {name}(static_cast<size_t>({extent_var}));"
+                        );
+                        let _ = writeln!(
+                            out,
+                            "{indent}for (int64_t _e = 0; _e < {extent_var}; ++_e) {{"
+                        );
+                        let rhs_c = cpu_expr(&rew, spec, kinds, "_e", &empty);
+                        let _ = writeln!(
+                            out,
+                            "{indent}    {name}[static_cast<size_t>(_e)] = {rhs_c};"
+                        );
+                        let _ = writeln!(out, "{indent}}}");
+                    } else {
+                        let const_q = if *mutable { "" } else { "const " };
+                        let rhs_c = cpu_expr(&rew, spec, kinds, "0", &empty);
+                        let _ = writeln!(out, "{indent}{const_q}float {name} = {rhs_c};");
+                    }
+                }
+                TileStmt::Assign { name, expr, op } => {
+                    if kinds.get(name).copied() == Some(ValueKind::Tile) {
+                        let _ = writeln!(
+                            out,
+                            "{indent}for (int64_t _e = 0; _e < {extent_var}; ++_e) {{"
+                        );
+                        let rhs_c = cpu_expr(expr, spec, kinds, "_e", &empty);
+                        match op {
+                            TileStoreOp::Assign => {
+                                let _ = writeln!(
+                                    out,
+                                    "{indent}    {name}[static_cast<size_t>(_e)] = {rhs_c};"
+                                );
+                            }
+                            TileStoreOp::AddAssign => {
+                                let _ = writeln!(
+                                    out,
+                                    "{indent}    {name}[static_cast<size_t>(_e)] += {rhs_c};"
+                                );
+                            }
+                        }
+                        let _ = writeln!(out, "{indent}}}");
+                    } else {
+                        let rhs_c = cpu_expr(expr, spec, kinds, "0", &empty);
+                        match op {
+                            TileStoreOp::Assign => {
+                                let _ = writeln!(out, "{indent}{name} = {rhs_c};");
+                            }
+                            TileStoreOp::AddAssign => {
+                                let _ = writeln!(out, "{indent}{name} += {rhs_c};");
+                            }
+                        }
+                    }
+                }
+                TileStmt::Store {
+                    buf,
+                    base,
+                    value,
+                    op,
+                } => {
+                    let Some((_, enc, _, _)) = spec.buffer_param(buf) else {
+                        continue;
+                    };
+                    let _ = writeln!(
+                        out,
+                        "{indent}for (int64_t _e = 0; _e < {extent_var}; ++_e) {{"
+                    );
+                    let idx_c = format!("({}) + _e", cpu_idx(base, "_e"));
+                    let rhs_c = cpu_expr(value, spec, kinds, "_e", &empty);
+                    let final_val = match op {
+                        TileStoreOp::Assign => rhs_c,
+                        TileStoreOp::AddAssign => {
+                            format!("({} + {rhs_c})", cpu_load(buf, enc, &idx_c))
+                        }
+                    };
+                    let stored = cpu_store(&final_val, enc);
+                    let _ = writeln!(
+                        out,
+                        "{indent}    {buf}[static_cast<size_t>({idx_c})] = {stored};"
+                    );
+                    let _ = writeln!(out, "{indent}}}");
+                }
+                TileStmt::ForUnroll { var, bound, body } => {
+                    let b_c = cpu_idx(bound, "0");
+                    let _ = writeln!(
+                        out,
+                        "{indent}for (int64_t {var} = 0; {var} < {b_c}; ++{var}) {{"
+                    );
+                    emit_cpu_stmts(
+                        out,
+                        &format!("{indent}    "),
+                        body,
+                        spec,
+                        kinds,
+                        extent_var,
+                        red_id,
+                    );
+                    let _ = writeln!(out, "{indent}}}");
+                }
+            }
+        }
+    }
+
+    let kinds = spec.infer_value_kinds();
+    let mut sig_params = Vec::with_capacity(spec.params.len());
+    for p in &spec.params {
+        match p {
+            TileParam::Buffer {
+                name,
+                encoding,
+                read_only,
+                ..
+            } => {
+                let c_ty = cpu_c_ty(*encoding);
+                let const_q = if *read_only { "const " } else { "" };
+                sig_params.push(format!("{const_q}{c_ty}* {name}"));
+            }
+            TileParam::Scalar { name, encoding } => {
+                sig_params.push(format!("{} {name}", cpu_c_ty(*encoding)));
+            }
+        }
+    }
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" void {sym}(\n    {}\n) {{",
+        sig_params.join(",\n    ")
+    );
+    let mut red_id = 0usize;
+    match &spec.domain {
+        TileDomain::RowParallel { rows, width } => {
+            let rows_c = cpu_idx(rows, "0");
+            let width_c = cpu_idx(width, "0");
+            let _ = writeln!(out, "    const int64_t _rows = {rows_c};");
+            let _ = writeln!(out, "    const int64_t _width = {width_c};");
+            let _ = writeln!(out, "    for (int64_t row = 0; row < _rows; ++row) {{");
+            emit_cpu_stmts(
+                out,
+                "        ",
+                &spec.stmts,
+                spec,
+                &kinds,
+                "_width",
+                &mut red_id,
+            );
+            let _ = writeln!(out, "    }}");
+        }
+        TileDomain::GroupRowParallel {
+            rows,
+            groups,
+            group_width,
+        } => {
+            let rows_c = cpu_idx(rows, "0");
+            let groups_c = cpu_idx(groups, "0");
+            let width_c = cpu_idx(group_width, "0");
+            let _ = writeln!(out, "    const int64_t _rows = {rows_c};");
+            let _ = writeln!(out, "    const int64_t _groups = {groups_c};");
+            let _ = writeln!(out, "    const int64_t _width = {width_c};");
+            let _ = writeln!(out, "    for (int64_t row = 0; row < _rows; ++row) {{");
+            let _ = writeln!(
+                out,
+                "        for (int64_t group = 0; group < _groups; ++group) {{"
+            );
+            emit_cpu_stmts(
+                out,
+                "            ",
+                &spec.stmts,
+                spec,
+                &kinds,
+                "_width",
+                &mut red_id,
+            );
+            let _ = writeln!(out, "        }}");
+            let _ = writeln!(out, "    }}");
+        }
+        TileDomain::ElementParallel { count } => {
+            let count_c = cpu_idx(count, "0");
+            let _ = writeln!(out, "    const int64_t _count = {count_c};");
+            emit_cpu_stmts(
+                out,
+                "    ",
+                &spec.stmts,
+                spec,
+                &kinds,
+                "_count",
+                &mut red_id,
+            );
+        }
+    }
+    let _ = writeln!(out, "}}");
+    spec.default_grid(program.schedule.block_threads.max(32))
 }

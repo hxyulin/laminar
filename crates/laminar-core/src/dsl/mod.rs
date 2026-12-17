@@ -14,6 +14,8 @@ pub mod ext;
 pub mod lower_cpu;
 pub mod lower_cuda;
 pub mod lower_metal;
+pub mod lower_tile_cuda;
+pub mod lower_tile_metal;
 pub mod lower_vulkan;
 pub mod manifest;
 pub mod memory_model;
@@ -23,6 +25,7 @@ pub mod schedule;
 pub mod spec;
 pub mod stdlib;
 pub mod tactic;
+pub mod tile_ir;
 pub mod tune;
 
 use serde::{Deserialize, Serialize};
@@ -55,6 +58,10 @@ pub use stdlib::{
     stdlib_qwen4_experts_down_combine_nvfp4_decode,
 };
 pub use tactic::{KernelContract, KernelRequirements, KernelTactic, ResolvedTacticCandidate};
+pub use tile_ir::{
+    IndexExpr, TileBinaryOp, TileDomain, TileExpr, TileParam, TileProgramSpec, TileReduceKind,
+    TileStmt, TileStoreOp, TileUnaryOp, ValueKind,
+};
 pub use tune::{
     KNOWN_SCHEDULE_FIELDS, KNOWN_TARGET_PROPS, TuneBinOp, TuneConstraint, TuneExpr, TuneParam,
     TuneSpace, TuneUnaryOp, TuneValue, lookup_target_prop, schedule_context_for,

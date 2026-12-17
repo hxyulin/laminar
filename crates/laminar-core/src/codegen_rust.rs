@@ -213,7 +213,7 @@ fn emit_cuda_host_module(
     out.push_str("        })\n    }\n");
 
     for k in &module.kernels {
-        let emitted = k.emit(arch)?;
+        let emitted = k.adapted_for(arch).emit(arch)?;
         let field = rust_ident(&k.name);
         let fn_name = format!("launch_{field}");
         let pdl = k.schedule.pdl.enabled && arch == TargetArch::CudaSm120a;
@@ -466,21 +466,26 @@ fn emit_metal_host_module(
 
     for k in &module.kernels {
         let field = rust_ident(&k.name);
-        let emitted = k.emit(TargetArch::Metal)?;
-        if let KernelBody::Custom(custom) = &k.body {
+        let emitted = k.adapted_for(TargetArch::Metal).emit(TargetArch::Metal)?;
+        let metal_buf_args: Option<Vec<crate::dsl::KernelArgSpec>> = match &k.body {
+            KernelBody::Custom(custom) => Some(custom.args.clone()),
+            KernelBody::TileProgram(tp) => Some(tp.to_cuda_abi().0),
+            _ => None,
+        };
+        if let Some(args) = metal_buf_args {
             let _ = writeln!(
                 out,
                 "\n    /// Typed Metal buffer bindings for `{}`.",
                 k.name
             );
             let _ = writeln!(out, "    #[must_use]");
-            if custom.args.len() > 7 {
+            if args.len() > 7 {
                 let _ = writeln!(
                     out,
                     "    #[expect(clippy::too_many_arguments, reason = \"Generated typed Metal kernel ABI.\")]"
                 );
             }
-            let arg_names: Vec<String> = custom.args.iter().map(|a| rust_ident(&a.name)).collect();
+            let arg_names: Vec<String> = args.iter().map(|a| rust_ident(&a.name)).collect();
             if has_similar_param_names(&arg_names) {
                 let _ = writeln!(
                     out,
@@ -488,11 +493,11 @@ fn emit_metal_host_module(
                 );
             }
             let _ = writeln!(out, "    pub fn {field}_buffers<'a>(");
-            for arg in &custom.args {
+            for arg in &args {
                 let pname = rust_ident(&arg.name);
                 let _ = writeln!(out, "        {pname}: &'a MetalBuffer,");
             }
-            let _ = writeln!(out, "    ) -> [&'a MetalBuffer; {}] {{", custom.args.len());
+            let _ = writeln!(out, "    ) -> [&'a MetalBuffer; {}] {{", args.len());
             let _ = writeln!(out, "        [{}]", arg_names.join(", "));
             let _ = writeln!(out, "    }}");
             let _ = writeln!(
@@ -647,6 +652,7 @@ fn kernel_cuda_abi(
 )> {
     use crate::dsl::{ArgRole, HcInjectMode};
     match &k.body {
+        KernelBody::TileProgram(tp) => Some(tp.to_cuda_abi()),
         KernelBody::Custom(c) => Some((
             c.args.clone(),
             c.scalar_params.clone(),

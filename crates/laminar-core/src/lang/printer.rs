@@ -6,9 +6,11 @@
 use std::fmt::Write as _;
 
 use crate::dsl::{
-    ArgRole, CustomKernelOp, EpilogueOp, InlineTarget, KReductionOrder, KernelArgSpec, KernelBody,
-    KernelProgram, L2Swizzle, LoadPolicy, MemLayout, MmaInst, OccupancyContract, PdlPolicy,
-    PdlTrigger, ReduceScope, StagingMode, TileSchedule, TuneSpace, WarpSpecialize,
+    ArgRole, CustomKernelOp, EpilogueOp, IndexExpr, InlineTarget, KReductionOrder, KernelArgSpec,
+    KernelBody, KernelProgram, L2Swizzle, LoadPolicy, MemLayout, MmaInst, OccupancyContract,
+    PdlPolicy, PdlTrigger, QuantEncoding, ReduceScope, StagingMode, TileBinaryOp, TileDomain,
+    TileExpr, TileParam, TileProgramSpec, TileReduceKind, TileSchedule, TileStmt, TileStoreOp,
+    TileUnaryOp, TuneSpace, WarpSpecialize,
 };
 
 use super::{
@@ -104,6 +106,26 @@ fn write_program(out: &mut String, program: &KernelProgram) {
     write_occupancy_attr(out, program.schedule.occupancy);
 
     match &program.body {
+        KernelBody::TileProgram(tp) => {
+            write_tile_program_header(out, &program.name, tp);
+            write_tile_program_body(out, tp);
+            let default_sched =
+                tp.default_schedule(program.schedule.pdl, program.schedule.occupancy);
+            if program.schedule != default_sched {
+                out.push('\n');
+                write_schedule(out, &program.schedule, true);
+            }
+            if !program.epilogue.is_empty() {
+                out.push('\n');
+                write_epilogue(out, &program.epilogue);
+            }
+            if let Some(tune) = &program.tune_space
+                && !tune.is_empty()
+            {
+                out.push('\n');
+                write_tune_space(out, tune);
+            }
+        }
         KernelBody::Custom(custom) => {
             write_custom_header(out, &program.name, custom);
             let mut wrote_header_meta = false;
@@ -931,6 +953,7 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             let _ = writeln!(out, "        out = {out_enc},");
             out.push_str("    );\n");
         }
+        KernelBody::TileProgram(_) => unreachable!("TileProgram body handled separately"),
         KernelBody::Custom(_) => unreachable!("Custom body handled separately"),
     }
 }
@@ -1318,5 +1341,331 @@ pub fn format_raw_string(s: &str) -> String {
             return out;
         }
         hashes += 1;
+    }
+}
+
+fn write_tile_program_header(out: &mut String, name: &str, tp: &TileProgramSpec) {
+    if tp.params.is_empty() {
+        let _ = writeln!(out, "kernel {name}() {{");
+        return;
+    }
+    let _ = writeln!(out, "kernel {name}(");
+    for p in &tp.params {
+        match p {
+            TileParam::Buffer {
+                name,
+                role,
+                encoding,
+                read_only,
+                layout,
+                shape,
+            } => {
+                let spec = KernelArgSpec {
+                    name: name.clone(),
+                    role: *role,
+                    encoding: *encoding,
+                    layout: *layout,
+                    read_only: *read_only,
+                    shape: shape.clone(),
+                };
+                write_arg_spec(out, &spec);
+            }
+            TileParam::Scalar { name, encoding } => {
+                let _ = writeln!(
+                    out,
+                    "    param {name}: {},",
+                    format_tile_scalar_enc(*encoding)
+                );
+            }
+        }
+    }
+    out.push_str(") {\n");
+}
+
+const fn format_tile_scalar_enc(enc: QuantEncoding) -> &'static str {
+    match enc {
+        QuantEncoding::U32 => "u32",
+        QuantEncoding::I64 => "i64",
+        QuantEncoding::U64 => "u64",
+        QuantEncoding::F32 => "f32",
+        QuantEncoding::F64 => "f64",
+        QuantEncoding::U8 => "u8",
+        QuantEncoding::Int8 => "int8",
+        QuantEncoding::U16 => "u16",
+        _ => "i32",
+    }
+}
+
+fn write_tile_program_body(out: &mut String, tp: &TileProgramSpec) {
+    match &tp.domain {
+        TileDomain::RowParallel { rows, width } => {
+            let _ = writeln!(
+                out,
+                "    tile_program rows(rows = {}, width = {}) {{",
+                format_tile_index(rows, 0),
+                format_tile_index(width, 0)
+            );
+        }
+        TileDomain::GroupRowParallel {
+            rows,
+            groups,
+            group_width,
+        } => {
+            let _ = writeln!(
+                out,
+                "    tile_program group_rows(rows = {}, groups = {}, width = {}) {{",
+                format_tile_index(rows, 0),
+                format_tile_index(groups, 0),
+                format_tile_index(group_width, 0)
+            );
+        }
+        TileDomain::ElementParallel { count } => {
+            let _ = writeln!(
+                out,
+                "    tile_program elements(count = {}) {{",
+                format_tile_index(count, 0)
+            );
+        }
+    }
+    write_tile_stmts(out, &tp.stmts, "        ");
+    out.push_str("    }\n");
+}
+
+fn write_tile_stmts(out: &mut String, stmts: &[TileStmt], indent: &str) {
+    for stmt in stmts {
+        match stmt {
+            TileStmt::Let {
+                name,
+                mutable,
+                expr,
+            } => {
+                let mut_kw = if *mutable { "mut " } else { "" };
+                let _ = writeln!(
+                    out,
+                    "{indent}let {mut_kw}{name} = {};",
+                    format_tile_expr(expr, 0)
+                );
+            }
+            TileStmt::Assign { name, expr, op } => {
+                let op_str = match op {
+                    TileStoreOp::Assign => "=",
+                    TileStoreOp::AddAssign => "+=",
+                };
+                let _ = writeln!(
+                    out,
+                    "{indent}{name} {op_str} {};",
+                    format_tile_expr(expr, 0)
+                );
+            }
+            TileStmt::Store {
+                buf,
+                base,
+                value,
+                op,
+            } => {
+                let base_s = format_tile_index(base, 0);
+                let val_s = format_tile_expr(value, 0);
+                match op {
+                    TileStoreOp::Assign => {
+                        let _ = writeln!(out, "{indent}store_tile({buf}, {base_s}, {val_s});");
+                    }
+                    TileStoreOp::AddAssign => {
+                        let _ = writeln!(out, "{indent}store_tile({buf}, {base_s}, {val_s}, +=);");
+                    }
+                }
+            }
+            TileStmt::ForUnroll { var, bound, body } => {
+                let _ = writeln!(
+                    out,
+                    "{indent}for {var} in 0..{} {{",
+                    format_tile_index(bound, 0)
+                );
+                write_tile_stmts(out, body, &format!("{indent}    "));
+                let _ = writeln!(out, "{indent}}}");
+            }
+        }
+    }
+}
+
+fn format_tile_index(expr: &IndexExpr, parent_prec: u8) -> String {
+    let (prec, s) = match expr {
+        IndexExpr::Const(v) => (3, v.to_string()),
+        IndexExpr::Param(n) | IndexExpr::LoopVar(n) => (3, n.clone()),
+        IndexExpr::GridRows => (3, "grid_rows".to_owned()),
+        IndexExpr::Row => (3, "row".to_owned()),
+        IndexExpr::Group => (3, "group".to_owned()),
+        IndexExpr::Elem => (3, "elem".to_owned()),
+        IndexExpr::Add(a, b) => (
+            1,
+            format!("{} + {}", format_tile_index(a, 1), format_tile_index(b, 1)),
+        ),
+        IndexExpr::Sub(a, b) => (
+            1,
+            format!("{} - {}", format_tile_index(a, 1), format_tile_index(b, 2)),
+        ),
+        IndexExpr::Mul(a, b) => (
+            2,
+            format!("{} * {}", format_tile_index(a, 2), format_tile_index(b, 2)),
+        ),
+        IndexExpr::Div(a, b) => (
+            2,
+            format!("{} / {}", format_tile_index(a, 2), format_tile_index(b, 3)),
+        ),
+        IndexExpr::Mod(a, b) => (
+            2,
+            format!("{} % {}", format_tile_index(a, 2), format_tile_index(b, 3)),
+        ),
+    };
+    if prec < parent_prec {
+        format!("({s})")
+    } else {
+        s
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Formats all TileExpr variants with minimal parenthesization for lossless round-trip."
+)]
+fn format_tile_expr(expr: &TileExpr, parent_prec: u8) -> String {
+    let (prec, s) = match expr {
+        TileExpr::LoadTile { buf, base } => (
+            4,
+            format!("load_tile({buf}, {})", format_tile_index(base, 0)),
+        ),
+        TileExpr::LoadScalar { buf, index } => (
+            4,
+            format!("load_scalar({buf}, {})", format_tile_index(index, 0)),
+        ),
+        TileExpr::Param(n) | TileExpr::Var(n) => (4, n.clone()),
+        TileExpr::ConstF32(v) => {
+            let raw = format!("{v}");
+            let lit = if raw.contains('.') || raw.contains('e') || raw.contains('E') {
+                raw
+            } else {
+                format!("{raw}.0")
+            };
+            (4, lit)
+        }
+        TileExpr::ConstI32(v) => (4, v.to_string()),
+        TileExpr::Unary {
+            op: TileUnaryOp::Neg,
+            operand,
+        } => (3, format!("-{}", format_tile_expr(operand, 3))),
+        TileExpr::Unary {
+            op: TileUnaryOp::RoundTo(enc),
+            operand,
+        } => (
+            4,
+            format!("round_to({enc}, {})", format_tile_expr(operand, 0)),
+        ),
+        TileExpr::Unary { op, operand } => {
+            let fname = match op {
+                TileUnaryOp::Abs => "abs",
+                TileUnaryOp::Sqrt => "sqrt",
+                TileUnaryOp::Rsqrt => "rsqrt",
+                TileUnaryOp::Exp => "exp",
+                TileUnaryOp::Sigmoid => "sigmoid",
+                TileUnaryOp::Silu => "silu",
+                TileUnaryOp::Tanh => "tanh",
+                TileUnaryOp::Neg | TileUnaryOp::RoundTo(_) => unreachable!(),
+            };
+            (4, format!("{fname}({})", format_tile_expr(operand, 0)))
+        }
+        TileExpr::Binary {
+            op: TileBinaryOp::Add,
+            lhs,
+            rhs,
+        } => (
+            1,
+            format!(
+                "{} + {}",
+                format_tile_expr(lhs, 1),
+                format_tile_expr(rhs, 1)
+            ),
+        ),
+        TileExpr::Binary {
+            op: TileBinaryOp::Sub,
+            lhs,
+            rhs,
+        } => (
+            1,
+            format!(
+                "{} - {}",
+                format_tile_expr(lhs, 1),
+                format_tile_expr(rhs, 2)
+            ),
+        ),
+        TileExpr::Binary {
+            op: TileBinaryOp::Mul,
+            lhs,
+            rhs,
+        } => (
+            2,
+            format!(
+                "{} * {}",
+                format_tile_expr(lhs, 2),
+                format_tile_expr(rhs, 2)
+            ),
+        ),
+        TileExpr::Binary {
+            op: TileBinaryOp::Div,
+            lhs,
+            rhs,
+        } => (
+            2,
+            format!(
+                "{} / {}",
+                format_tile_expr(lhs, 2),
+                format_tile_expr(rhs, 3)
+            ),
+        ),
+        TileExpr::Binary {
+            op: TileBinaryOp::Max,
+            lhs,
+            rhs,
+        } => (
+            4,
+            format!(
+                "max({}, {})",
+                format_tile_expr(lhs, 0),
+                format_tile_expr(rhs, 0)
+            ),
+        ),
+        TileExpr::Binary {
+            op: TileBinaryOp::Min,
+            lhs,
+            rhs,
+        } => (
+            4,
+            format!(
+                "min({}, {})",
+                format_tile_expr(lhs, 0),
+                format_tile_expr(rhs, 0)
+            ),
+        ),
+        TileExpr::Fma { a, b, c } => (
+            4,
+            format!(
+                "fma({}, {}, {})",
+                format_tile_expr(a, 0),
+                format_tile_expr(b, 0),
+                format_tile_expr(c, 0)
+            ),
+        ),
+        TileExpr::Reduce { kind, expr: inner } => {
+            let fname = match kind {
+                TileReduceKind::Sum => "reduce_sum",
+                TileReduceKind::Max => "reduce_max",
+                TileReduceKind::Min => "reduce_min",
+            };
+            (4, format!("{fname}({})", format_tile_expr(inner, 0)))
+        }
+        TileExpr::Mean(inner) => (4, format!("mean({})", format_tile_expr(inner, 0))),
+    };
+    if prec < parent_prec {
+        format!("({s})")
+    } else {
+        s
     }
 }

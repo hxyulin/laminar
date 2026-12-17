@@ -363,6 +363,7 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
             );
             [1, 1, 1]
         }
+        KernelBody::TileProgram(tp) => emit_tile_program_vulkan(&mut src, tp, program),
         KernelBody::Custom(custom) => {
             if custom.resolve_target(TargetArch::VulkanCoopMat).is_none()
                 && let Some(fallback) = &custom.fallback_op
@@ -4509,4 +4510,487 @@ fn sanitize_glsl_ident(name: &str) -> String {
         "sample" => "sample_buf".to_owned(),
         other => other.to_owned(),
     }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    clippy::items_after_statements,
+    clippy::if_not_else,
+    reason = "Vulkan GLSL 4.60 compute shader lowering for composable TileProgramSpec."
+)]
+fn emit_tile_program_vulkan(
+    out: &mut String,
+    spec: &crate::dsl::tile_ir::TileProgramSpec,
+    program: &KernelProgram,
+) -> [u32; 3] {
+    use std::collections::BTreeSet;
+
+    use crate::dsl::tile_ir::{
+        IndexExpr, TileBinaryOp, TileDomain, TileExpr, TileParam, TileReduceKind, TileStmt,
+        TileStoreOp, TileUnaryOp,
+    };
+
+    emit_common_preamble(out, program, &[]);
+    let threads = program.schedule.block_threads.max(32);
+
+    let mut binding = 0usize;
+    let mut scalar_fields = Vec::new();
+    let mut scalar_names = BTreeSet::new();
+    for p in &spec.params {
+        match p {
+            TileParam::Buffer {
+                name, read_only, ..
+            } => {
+                let qual = if *read_only {
+                    "readonly buffer"
+                } else {
+                    "buffer"
+                };
+                let sname = sanitize_glsl_ident(name);
+                let _ = writeln!(
+                    out,
+                    "layout(std430, binding = {binding}) {qual} Buf_{binding} {{ float {sname}[]; }};"
+                );
+                binding += 1;
+            }
+            TileParam::Scalar { name, encoding } => {
+                let gty = match encoding {
+                    QuantEncoding::F32 | QuantEncoding::F64 => "float",
+                    QuantEncoding::U32 | QuantEncoding::U64 => "uint",
+                    _ => "int",
+                };
+                let sname = sanitize_glsl_ident(name);
+                scalar_fields.push(format!("{gty} {sname};"));
+                scalar_names.insert(name.clone());
+            }
+        }
+    }
+    if !scalar_fields.is_empty() {
+        let _ = writeln!(
+            out,
+            "layout(push_constant) uniform Params {{ {} }} pc;",
+            scalar_fields.join(" ")
+        );
+    }
+    if spec.has_reduction() {
+        let _ = writeln!(out, "shared float tile_sg[32];");
+    }
+
+    fn glsl_idx(expr: &IndexExpr, scalars: &BTreeSet<String>, elem_name: &str) -> String {
+        match expr {
+            IndexExpr::Const(v) => format!("{v}"),
+            IndexExpr::Param(n) => {
+                let s = sanitize_glsl_ident(n);
+                if scalars.contains(n) {
+                    format!("int(pc.{s})")
+                } else {
+                    format!("int({s})")
+                }
+            }
+            IndexExpr::GridRows => "int(gl_NumWorkGroups.x)".to_owned(),
+            IndexExpr::Row => "row".to_owned(),
+            IndexExpr::Group => "grp".to_owned(),
+            IndexExpr::Elem => elem_name.to_owned(),
+            IndexExpr::LoopVar(n) => sanitize_glsl_ident(n),
+            IndexExpr::Add(a, b) => format!(
+                "({} + {})",
+                glsl_idx(a, scalars, elem_name),
+                glsl_idx(b, scalars, elem_name)
+            ),
+            IndexExpr::Sub(a, b) => format!(
+                "({} - {})",
+                glsl_idx(a, scalars, elem_name),
+                glsl_idx(b, scalars, elem_name)
+            ),
+            IndexExpr::Mul(a, b) => format!(
+                "({} * {})",
+                glsl_idx(a, scalars, elem_name),
+                glsl_idx(b, scalars, elem_name)
+            ),
+            IndexExpr::Div(a, b) => format!(
+                "({} / {})",
+                glsl_idx(a, scalars, elem_name),
+                glsl_idx(b, scalars, elem_name)
+            ),
+            IndexExpr::Mod(a, b) => format!(
+                "({} % {})",
+                glsl_idx(a, scalars, elem_name),
+                glsl_idx(b, scalars, elem_name)
+            ),
+        }
+    }
+
+    fn glsl_expr(expr: &TileExpr, scalars: &BTreeSet<String>, elem_name: &str) -> String {
+        match expr {
+            TileExpr::LoadTile { buf, base } => {
+                let sb = sanitize_glsl_ident(buf);
+                format!(
+                    "{sb}[({}) + ({elem_name})]",
+                    glsl_idx(base, scalars, elem_name)
+                )
+            }
+            TileExpr::LoadScalar { buf, index } => {
+                let sb = sanitize_glsl_ident(buf);
+                format!("{sb}[{}]", glsl_idx(index, scalars, elem_name))
+            }
+            TileExpr::Param(n) => {
+                let s = sanitize_glsl_ident(n);
+                if scalars.contains(n) {
+                    format!("float(pc.{s})")
+                } else {
+                    format!("float({s})")
+                }
+            }
+            TileExpr::Var(n) => sanitize_glsl_ident(n),
+            TileExpr::ConstF32(v) => {
+                if v.fract() == 0.0 && v.abs() < 1e7 {
+                    format!("{v:.1}")
+                } else {
+                    format!("{v:.8e}")
+                }
+            }
+            TileExpr::ConstI32(v) => format!("{v}.0"),
+            TileExpr::Unary { op, operand } => {
+                let x = glsl_expr(operand, scalars, elem_name);
+                match op {
+                    TileUnaryOp::Neg => format!("(-({x}))"),
+                    TileUnaryOp::Abs => format!("abs({x})"),
+                    TileUnaryOp::Sqrt => format!("sqrt({x})"),
+                    TileUnaryOp::Rsqrt => format!("inversesqrt({x})"),
+                    TileUnaryOp::Exp => format!("exp({x})"),
+                    TileUnaryOp::Sigmoid => format!("(1.0 / (1.0 + exp(-({x}))))"),
+                    TileUnaryOp::Silu => format!("(({x}) / (1.0 + exp(-({x}))))"),
+                    TileUnaryOp::Tanh => format!("tanh({x})"),
+                    TileUnaryOp::RoundTo(_) => x,
+                }
+            }
+            TileExpr::Binary { op, lhs, rhs } => {
+                let a = glsl_expr(lhs, scalars, elem_name);
+                let b = glsl_expr(rhs, scalars, elem_name);
+                match op {
+                    TileBinaryOp::Add => format!("({a} + {b})"),
+                    TileBinaryOp::Sub => format!("({a} - {b})"),
+                    TileBinaryOp::Mul => format!("({a} * {b})"),
+                    TileBinaryOp::Div => format!("({a} / {b})"),
+                    TileBinaryOp::Max => format!("max({a}, {b})"),
+                    TileBinaryOp::Min => format!("min({a}, {b})"),
+                }
+            }
+            TileExpr::Fma { a, b, c } => format!(
+                "fma({}, {}, {})",
+                glsl_expr(a, scalars, elem_name),
+                glsl_expr(b, scalars, elem_name),
+                glsl_expr(c, scalars, elem_name)
+            ),
+            TileExpr::Reduce { .. } | TileExpr::Mean(_) => "0.0".to_owned(),
+        }
+    }
+
+    fn extract_vk_reds(
+        expr: &TileExpr,
+        out_reds: &mut Vec<(usize, TileReduceKind, bool, TileExpr)>,
+        next_id: &mut usize,
+    ) -> TileExpr {
+        match expr {
+            TileExpr::Reduce { kind, expr: inner } => {
+                let id = *next_id;
+                *next_id += 1;
+                out_reds.push((id, *kind, false, (**inner).clone()));
+                TileExpr::Var(format!("_red_{id}"))
+            }
+            TileExpr::Mean(inner) => {
+                let id = *next_id;
+                *next_id += 1;
+                out_reds.push((id, TileReduceKind::Sum, true, (**inner).clone()));
+                TileExpr::Var(format!("_red_{id}"))
+            }
+            TileExpr::Unary { op, operand } => TileExpr::Unary {
+                op: *op,
+                operand: Box::new(extract_vk_reds(operand, out_reds, next_id)),
+            },
+            TileExpr::Binary { op, lhs, rhs } => TileExpr::Binary {
+                op: *op,
+                lhs: Box::new(extract_vk_reds(lhs, out_reds, next_id)),
+                rhs: Box::new(extract_vk_reds(rhs, out_reds, next_id)),
+            },
+            TileExpr::Fma { a, b, c } => TileExpr::Fma {
+                a: Box::new(extract_vk_reds(a, out_reds, next_id)),
+                b: Box::new(extract_vk_reds(b, out_reds, next_id)),
+                c: Box::new(extract_vk_reds(c, out_reds, next_id)),
+            },
+            other => other.clone(),
+        }
+    }
+
+    let _ = writeln!(out, "\nvoid main() {{");
+    let _ = writeln!(out, "    int tid = int(gl_LocalInvocationID.x);");
+    let has_red = spec.has_reduction();
+
+    let (extent_expr, stride_expr) = match &spec.domain {
+        TileDomain::RowParallel { rows, width } => {
+            let _ = writeln!(out, "    int row = int(gl_WorkGroupID.x);");
+            if !matches!(rows, IndexExpr::GridRows) {
+                let _ = writeln!(
+                    out,
+                    "    if (row >= {}) return;",
+                    glsl_idx(rows, &scalar_names, "0")
+                );
+            }
+            let _ = writeln!(
+                out,
+                "    int width_val = {};",
+                glsl_idx(width, &scalar_names, "0")
+            );
+            ("width_val".to_owned(), format!("{threads}"))
+        }
+        TileDomain::GroupRowParallel {
+            rows,
+            groups,
+            group_width,
+        } => {
+            let _ = writeln!(out, "    int row = int(gl_WorkGroupID.x);");
+            let _ = writeln!(out, "    int grp = int(gl_WorkGroupID.y);");
+            let g_c = glsl_idx(groups, &scalar_names, "0");
+            if matches!(rows, IndexExpr::GridRows) {
+                let _ = writeln!(out, "    if (grp >= {g_c}) return;");
+            } else {
+                let r_c = glsl_idx(rows, &scalar_names, "0");
+                let _ = writeln!(out, "    if (row >= {r_c} || grp >= {g_c}) return;");
+            }
+            let _ = writeln!(
+                out,
+                "    int width_val = {};",
+                glsl_idx(group_width, &scalar_names, "0")
+            );
+            ("width_val".to_owned(), format!("{threads}"))
+        }
+        TileDomain::ElementParallel { count } => {
+            let _ = writeln!(
+                out,
+                "    int width_val = {};",
+                glsl_idx(count, &scalar_names, "0")
+            );
+            (
+                "width_val".to_owned(),
+                format!("(int(gl_NumWorkGroups.x) * {threads})"),
+            )
+        }
+    };
+
+    let init_e = if matches!(spec.domain, TileDomain::ElementParallel { .. }) {
+        format!("(int(gl_WorkGroupID.x) * {threads} + tid)")
+    } else {
+        "tid".to_owned()
+    };
+
+    fn emit_vk_body(
+        out: &mut String,
+        indent: &str,
+        stmts: &[TileStmt],
+        scalars: &BTreeSet<String>,
+        elem_var: &str,
+    ) {
+        for stmt in stmts {
+            match stmt {
+                TileStmt::Let { name, expr, .. } => {
+                    let sname = sanitize_glsl_ident(name);
+                    let rhs = glsl_expr(expr, scalars, elem_var);
+                    let _ = writeln!(out, "{indent}float {sname} = {rhs};");
+                }
+                TileStmt::Assign { name, expr, op } => {
+                    let sname = sanitize_glsl_ident(name);
+                    let rhs = glsl_expr(expr, scalars, elem_var);
+                    match op {
+                        TileStoreOp::Assign => {
+                            let _ = writeln!(out, "{indent}{sname} = {rhs};");
+                        }
+                        TileStoreOp::AddAssign => {
+                            let _ = writeln!(out, "{indent}{sname} += {rhs};");
+                        }
+                    }
+                }
+                TileStmt::Store {
+                    buf,
+                    base,
+                    value,
+                    op,
+                } => {
+                    let sb = sanitize_glsl_ident(buf);
+                    let idx = format!("({}) + ({elem_var})", glsl_idx(base, scalars, elem_var));
+                    let rhs = glsl_expr(value, scalars, elem_var);
+                    match op {
+                        TileStoreOp::Assign => {
+                            let _ = writeln!(out, "{indent}{sb}[{idx}] = {rhs};");
+                        }
+                        TileStoreOp::AddAssign => {
+                            let _ = writeln!(out, "{indent}{sb}[{idx}] += {rhs};");
+                        }
+                    }
+                }
+                TileStmt::ForUnroll { var, bound, body } => {
+                    let sv = sanitize_glsl_ident(var);
+                    let b = glsl_idx(bound, scalars, elem_var);
+                    let _ = writeln!(out, "{indent}for (int {sv} = 0; {sv} < {b}; ++{sv}) {{");
+                    emit_vk_body(out, &format!("{indent}    "), body, scalars, elem_var);
+                    let _ = writeln!(out, "{indent}}}");
+                }
+            }
+        }
+    }
+
+    if !has_red {
+        let _ = writeln!(
+            out,
+            "    for (int _e = {init_e}; _e < {extent_expr}; _e += {stride_expr}) {{"
+        );
+        emit_vk_body(out, "        ", &spec.stmts, &scalar_names, "_e");
+        let _ = writeln!(out, "    }}");
+    } else {
+        // Two-pass GLSL reduction layout mirroring emit_rms_norm.
+        let mut red_id = 0usize;
+        let mut stored_var: std::collections::BTreeMap<String, (String, IndexExpr)> =
+            std::collections::BTreeMap::new();
+        let mut prior: Vec<&TileStmt> = Vec::new();
+        let mut scalar_defs: BTreeSet<String> = BTreeSet::new();
+        let mut seg_start = 0usize;
+        for (idx, stmt) in spec.stmts.iter().enumerate() {
+            let has_r = match stmt {
+                TileStmt::Let { expr, .. } | TileStmt::Assign { expr, .. } => {
+                    expr.contains_reduction()
+                }
+                TileStmt::Store { value, .. } => value.contains_reduction(),
+                TileStmt::ForUnroll { .. } => false,
+            };
+            if has_r {
+                let mut reds = Vec::new();
+                let rew = match stmt {
+                    TileStmt::Let { expr, .. } | TileStmt::Assign { expr, .. } => {
+                        extract_vk_reds(expr, &mut reds, &mut red_id)
+                    }
+                    TileStmt::Store { value, .. } => extract_vk_reds(value, &mut reds, &mut red_id),
+                    TileStmt::ForUnroll { .. } => TileExpr::ConstF32(0.0),
+                };
+                for (id, kind, _, _) in &reds {
+                    let init = match kind {
+                        TileReduceKind::Sum => "0.0",
+                        TileReduceKind::Max => "-3.402823466e+38",
+                        TileReduceKind::Min => "3.402823466e+38",
+                    };
+                    let _ = writeln!(out, "    float _acc_{id} = {init};");
+                }
+                let _ = writeln!(
+                    out,
+                    "    for (int _e = {init_e}; _e < {extent_expr}; _e += {stride_expr}) {{"
+                );
+                emit_vk_body(
+                    out,
+                    "        ",
+                    &spec.stmts[seg_start..idx],
+                    &scalar_names,
+                    "_e",
+                );
+                for (id, kind, _, inner) in &reds {
+                    let v = glsl_expr(inner, &scalar_names, "_e");
+                    match kind {
+                        TileReduceKind::Sum => {
+                            let _ = writeln!(out, "        _acc_{id} += {v};");
+                        }
+                        TileReduceKind::Max => {
+                            let _ = writeln!(out, "        _acc_{id} = max(_acc_{id}, {v});");
+                        }
+                        TileReduceKind::Min => {
+                            let _ = writeln!(out, "        _acc_{id} = min(_acc_{id}, {v});");
+                        }
+                    }
+                }
+                let _ = writeln!(out, "    }}");
+                for st in &spec.stmts[seg_start..idx] {
+                    if let TileStmt::Store {
+                        buf,
+                        base,
+                        value: TileExpr::Var(v),
+                        op: TileStoreOp::Assign,
+                    } = st
+                    {
+                        stored_var.insert(v.clone(), (buf.clone(), base.clone()));
+                    }
+                    prior.push(st);
+                }
+                for (id, kind, is_mean, _) in &reds {
+                    let (sg_fn, ident) = match kind {
+                        TileReduceKind::Sum => ("subgroupAdd", "0.0"),
+                        TileReduceKind::Max => ("subgroupMax", "-3.402823466e+38"),
+                        TileReduceKind::Min => ("subgroupMin", "3.402823466e+38"),
+                    };
+                    let _ = writeln!(out, "    float _sg_{id} = {sg_fn}(_acc_{id});");
+                    let _ = writeln!(
+                        out,
+                        "    if (subgroupElect()) tile_sg[gl_SubgroupID] = _sg_{id};"
+                    );
+                    let _ = writeln!(out, "    barrier();");
+                    let _ = writeln!(
+                        out,
+                        "    float _tot_{id} = (gl_SubgroupInvocationID < gl_NumSubgroups) ? tile_sg[gl_SubgroupInvocationID] : {ident};"
+                    );
+                    let _ = writeln!(out, "    _tot_{id} = {sg_fn}(_tot_{id});");
+                    let _ = writeln!(out, "    barrier();");
+                    if *is_mean {
+                        let _ = writeln!(
+                            out,
+                            "    float _red_{id} = _tot_{id} / float({extent_expr});"
+                        );
+                    } else {
+                        let _ = writeln!(out, "    float _red_{id} = _tot_{id};");
+                    }
+                }
+                if let TileStmt::Let { name, .. } = stmt {
+                    let sname = sanitize_glsl_ident(name);
+                    let rhs = glsl_expr(&rew, &scalar_names, "0");
+                    let _ = writeln!(out, "    float {sname} = {rhs};");
+                    scalar_defs.insert(name.clone());
+                }
+                seg_start = idx + 1;
+            }
+        }
+        if seg_start < spec.stmts.len() {
+            let _ = writeln!(
+                out,
+                "    for (int _e = {init_e}; _e < {extent_expr}; _e += {stride_expr}) {{"
+            );
+            // Reload stored vars or recompute prior non-store defs.
+            for (v, (buf, base)) in &stored_var {
+                let sv = sanitize_glsl_ident(v);
+                let sb = sanitize_glsl_ident(buf);
+                let _ = writeln!(
+                    out,
+                    "        float {sv} = {sb}[({}) + _e];",
+                    glsl_idx(base, &scalar_names, "_e")
+                );
+            }
+            for st in &prior {
+                match st {
+                    TileStmt::Store { .. } => {}
+                    TileStmt::Let { name, .. }
+                        if stored_var.contains_key(name) || scalar_defs.contains(name) => {}
+                    _ => emit_vk_body(
+                        out,
+                        "        ",
+                        std::slice::from_ref(st),
+                        &scalar_names,
+                        "_e",
+                    ),
+                }
+            }
+            emit_vk_body(
+                out,
+                "        ",
+                &spec.stmts[seg_start..],
+                &scalar_names,
+                "_e",
+            );
+            let _ = writeln!(out, "    }}");
+        }
+    }
+    let _ = writeln!(out, "}}");
+    spec.default_grid(threads)
 }

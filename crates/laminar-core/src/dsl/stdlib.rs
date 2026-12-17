@@ -113,6 +113,10 @@ pub const STDLIB_SUITE_SOURCES: &[(&str, &str)] = &[
         "qwen4_metal.lam",
         include_str!("../../../../stdlib/qwen4_metal.lam"),
     ),
+    (
+        "tile_descriptors.lam",
+        include_str!("../../../../stdlib/tile_descriptors.lam"),
+    ),
 ];
 
 /// Environment variable specifying colon/semicolon-separated directories of external `*.lam`
@@ -479,6 +483,14 @@ fn classify_program(program: &KernelProgram) -> (String, Vec<String>) {
         | KernelBody::PleGatherAdd { .. }
         | KernelBody::H256QuantB256f { .. }
         | KernelBody::ArgmaxPartials { .. } => "elementwise",
+        KernelBody::TileProgram(_) => {
+            tags.push("tile_program".to_owned());
+            if program.name.contains("norm") {
+                "norm"
+            } else {
+                "elementwise"
+            }
+        }
         KernelBody::Custom(custom) => {
             tags.push("custom".to_owned());
             if custom.op_name.contains("gemv") {

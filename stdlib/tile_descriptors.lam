@@ -1,0 +1,112 @@
+#[doc("Composable TileProgram Qwen 4 Gemma-style 1-centered grouped RMSNorm (exact 7-arg ABI).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = early_stage(0))]
+#[occupancy(min_blocks = 4, max_spills = 0)]
+kernel tile_qwen4_rms_norm_1p(
+    act x: bf16,
+    weight w: bf16,
+    out out: bf16,
+    param total_groups: i32,
+    param group_size: i32,
+    param weight_len: i32,
+    param eps: f32,
+) {
+    tile_program rows(rows = total_groups, width = group_size) {
+        let wt = load_tile(w, row * group_size % weight_len);
+        let xv = load_tile(x, row * group_size);
+        let inv_rms = rsqrt(mean(xv * xv) + eps);
+        store_tile(out, row * group_size, xv * inv_rms * (1.0 + wt));
+    }
+}
+
+#[doc("Composable TileProgram Qwen 4 4-stream Hyper-Connections residual broadcast-inject (exact 6-arg ABI).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = early_stage(0))]
+#[occupancy(min_blocks = 4, max_spills = 0)]
+kernel tile_qwen4_hc_inject(
+    state hyper: bf16,
+    act block_out: bf16,
+    act inj_w: f32,
+    param rows: i32,
+    param hidden: i32,
+    param hc_count: i32,
+) {
+    tile_program group_rows(rows = rows, groups = hc_count, width = hidden) {
+        let iw = load_scalar(inj_w, row * hc_count + group);
+        let b = load_tile(block_out, row * hidden);
+        store_tile(hyper, (row * hc_count + group) * hidden, b * iw, +=);
+    }
+}
+
+#[doc("Composable TileProgram Qwen 4 fused HC residual inject + 1-centered RMSNorm with automatic PDL weight preload (exact 10-arg ABI).")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 1, max_spills = 0)]
+kernel tile_qwen4_hc_inject_rms_norm_1p(
+    state hyper: bf16,
+    act block_out: bf16,
+    act inj_w: f32,
+    weight norm_w: bf16,
+    out hyper_normed: bf16,
+    param rows: i32,
+    param hidden: i32,
+    param hc_count: i32,
+    param weight_len: i32,
+    param eps: f32,
+) {
+    tile_program group_rows(rows = rows, groups = hc_count, width = hidden) {
+        let w = load_tile(norm_w, group * hidden % weight_len);
+        let iw = load_scalar(inj_w, row * hc_count + group);
+        let h = load_tile(hyper, (row * hc_count + group) * hidden);
+        let b = load_tile(block_out, row * hidden);
+        let nh = round_to(bf16, fma(b, iw, h));
+        store_tile(hyper, (row * hc_count + group) * hidden, nh);
+        let inv_rms = rsqrt(mean(nh * nh) + eps);
+        store_tile(hyper_normed, (row * hc_count + group) * hidden, nh * inv_rms * (1.0 + w));
+    }
+}
+
+#[doc("Composable TileProgram Inkling 2 Mini 2304-wide BF16 RMSNorm (576 threads x 4 elems, BF16 round before weight multiply, exact 4-arg ABI).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel tile_inkling2_rms_norm_bf16_2304(
+    act x: bf16,
+    weight weight: bf16,
+    out out: bf16,
+    param eps: f32,
+) {
+    tile_program rows(rows = grid_rows, width = 2304) {
+        let xv = load_tile(x, row * 2304);
+        let inv_rms = rsqrt(mean(xv * xv) + eps);
+        let w = load_tile(weight, 0);
+        store_tile(out, row * 2304, round_to(bf16, xv * inv_rms) * w);
+    }
+
+    schedule {
+        threads: 576,
+        tile: (1, 1, 2304),
+        vec_bytes: 8,
+        unroll: 4,
+        reduce: block,
+    }
+}
+
+#[doc("Composable TileProgram Qwen 4 4-stream Hyper-Connections up-mix + fused (1+w) RMSNorm in BF16 (portable CUDA + Metal).")]
+#[occupancy(min_blocks = 4, max_spills = 0)]
+kernel tile_qwen4_hc_up_mix_bf16(
+    act hyper: bf16,
+    act h_pre: f32,
+    weight norm_w: bf16,
+    out out_norm: bf16,
+    param rows: i32,
+    param hidden: i32,
+    param eps: f32,
+) {
+    tile_program rows(rows = rows, width = hidden) {
+        let w = load_tile(norm_w, 0);
+        let mut m = 0.0;
+        for s in 0..4 {
+            let hs = load_tile(hyper, (row * 4 + s) * hidden);
+            let hp = load_scalar(h_pre, row * 4 + s);
+            m = fma(hs, hp, m);
+        }
+        let inv_rms = rsqrt(mean(m * m) + eps);
+        store_tile(out_norm, row * hidden, m * inv_rms * (1.0 + w));
+    }
+}

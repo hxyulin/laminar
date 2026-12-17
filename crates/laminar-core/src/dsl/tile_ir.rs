@@ -1,0 +1,1677 @@
+//! Structured Row/Tile Descriptor IR (`TileProgram`) for composable zero-overhead GPU kernels.
+//!
+//! [`TileProgramSpec`] captures arbitrary fused row-parallel, group-row-parallel, and
+//! element-parallel kernels (e.g. grouped `(1+w)` RMSNorm, 4-stream Hyper-Connections inject,
+//! fused HC inject + RMSNorm with PDL preload, BF16-rounded RMSNorm, and 4-stream HC up-mix)
+//! in a compact SSA-like descriptor that lowers to zero-spill, PDL-safe, race-free CUDA,
+//! Apple Silicon Metal, Vulkan GLSL, and C++20 CPU code while preserving exact C ABI parameter
+//! ordering.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{bail, ensure};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    dsl::{
+        schedule::{
+            KReductionOrder, L2Swizzle, LoadPolicy, MmaInst, OccupancyContract, PdlPolicy,
+            ReduceScope, StagingMode, TileSchedule, WarpSpecialize,
+        },
+        spec::{ArgRole, KernelArgSpec, MemLayout, QuantEncoding},
+    },
+    lang::types::DimExpr,
+};
+
+/// Unified ordered kernel parameter preserving exact C/CUDA/Metal ABI ordering.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TileParam {
+    /// Device/host pointer argument with semantic [`ArgRole`] metadata driving PDL `__restrict__` hygiene.
+    Buffer {
+        /// Parameter identifier in emitted code.
+        name: String,
+        /// Semantic role (`ReadOnlyWeight`, `ActivationIn`, `Output`, `State`, `Scratch`, `Metadata`).
+        role: ArgRole,
+        /// Storage element encoding.
+        encoding: QuantEncoding,
+        /// Whether the pointer is `const` in C++/CUDA/MSL.
+        read_only: bool,
+        /// Memory layout descriptor.
+        #[serde(default = "default_mem_layout")]
+        layout: MemLayout,
+        /// Optional symbolic tensor shape (`Tensor<[B, H], bf16>`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shape: Option<Vec<DimExpr>>,
+    },
+    /// By-value scalar kernel argument (`i32`, `u32`, `f32`, `i64`, `u64`, etc.).
+    Scalar {
+        /// Parameter identifier in emitted code.
+        name: String,
+        /// Scalar numeric encoding.
+        encoding: QuantEncoding,
+    },
+}
+
+const fn default_mem_layout() -> MemLayout {
+    MemLayout::RowMajor
+}
+
+impl TileParam {
+    /// Parameter name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Buffer { name, .. } | Self::Scalar { name, .. } => name,
+        }
+    }
+
+    /// Storage/value encoding.
+    #[must_use]
+    pub const fn encoding(&self) -> QuantEncoding {
+        match self {
+            Self::Buffer { encoding, .. } | Self::Scalar { encoding, .. } => *encoding,
+        }
+    }
+
+    /// Returns `true` if this parameter is a [`Self::Buffer`].
+    #[must_use]
+    pub const fn is_buffer(&self) -> bool {
+        matches!(self, Self::Buffer { .. })
+    }
+
+    /// Returns `true` if this parameter is a [`Self::Scalar`].
+    #[must_use]
+    pub const fn is_scalar(&self) -> bool {
+        matches!(self, Self::Scalar { .. })
+    }
+}
+
+/// Parallel CTA/thread execution domain for a [`TileProgramSpec`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TileDomain {
+    /// One CTA/threadgroup per row (`blockIdx.x = row`), covering `width` elements per row.
+    RowParallel {
+        /// Number of rows (`gridDim.x`), or [`IndexExpr::GridRows`] when unbounded by a param.
+        rows: IndexExpr,
+        /// Logical width of each row in elements.
+        width: IndexExpr,
+    },
+    /// One CTA/threadgroup per `(row, group)` pair (`blockIdx.x = row`, `blockIdx.y = group`),
+    /// covering `group_width` elements per group (matching Qwen 4 `(rows, hc_count, 1)` ABI).
+    GroupRowParallel {
+        /// Number of rows (`blockIdx.x`).
+        rows: IndexExpr,
+        /// Number of groups per row (`blockIdx.y`).
+        groups: IndexExpr,
+        /// Logical width of each `(row, group)` slice in elements.
+        group_width: IndexExpr,
+    },
+    /// Flat vectorized grid-stride element-parallel domain covering `count` elements.
+    ElementParallel {
+        /// Total logical element count.
+        count: IndexExpr,
+    },
+}
+
+impl TileDomain {
+    /// Logical width expression for row/group-parallel domains, or `count` for element-parallel.
+    #[must_use]
+    pub const fn extent(&self) -> &IndexExpr {
+        match self {
+            Self::RowParallel { width, .. } => width,
+            Self::GroupRowParallel { group_width, .. } => group_width,
+            Self::ElementParallel { count } => count,
+        }
+    }
+}
+
+/// Pure integer index expression for tile base offsets, scalar indices, and loop bounds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexExpr {
+    /// Compile-time integer constant.
+    Const(i64),
+    /// Reference to a declared scalar parameter.
+    Param(String),
+    /// Implicit row count equal to launch `gridDim.x` (for kernels without a `rows` scalar arg).
+    GridRows,
+    /// Current CTA row index (`blockIdx.x` in `RowParallel` / `GroupRowParallel`).
+    Row,
+    /// Current CTA group index (`blockIdx.y` in `GroupRowParallel`).
+    Group,
+    /// Current logical element index within the lane's slice (`0..width` or `0..count`).
+    Elem,
+    /// Enclosing [`TileStmt::ForUnroll`] induction variable.
+    LoopVar(String),
+    /// Integer addition (`a + b`).
+    Add(Box<IndexExpr>, Box<IndexExpr>),
+    /// Integer subtraction (`a - b`).
+    Sub(Box<IndexExpr>, Box<IndexExpr>),
+    /// Integer multiplication (`a * b`).
+    Mul(Box<IndexExpr>, Box<IndexExpr>),
+    /// Integer division (`a / b`).
+    Div(Box<IndexExpr>, Box<IndexExpr>),
+    /// Integer remainder (`a % b`).
+    Mod(Box<IndexExpr>, Box<IndexExpr>),
+}
+
+impl IndexExpr {
+    /// Shorthand for `Add`.
+    #[must_use]
+    pub fn add_expr(lhs: Self, rhs: Self) -> Self {
+        Self::Add(Box::new(lhs), Box::new(rhs))
+    }
+
+    /// Shorthand for `Sub`.
+    #[must_use]
+    pub fn sub_expr(lhs: Self, rhs: Self) -> Self {
+        Self::Sub(Box::new(lhs), Box::new(rhs))
+    }
+
+    /// Shorthand for `Mul`.
+    #[must_use]
+    pub fn mul_expr(lhs: Self, rhs: Self) -> Self {
+        Self::Mul(Box::new(lhs), Box::new(rhs))
+    }
+
+    /// Shorthand for `Div`.
+    #[must_use]
+    pub fn div_expr(lhs: Self, rhs: Self) -> Self {
+        Self::Div(Box::new(lhs), Box::new(rhs))
+    }
+
+    /// Shorthand for `Mod`.
+    #[must_use]
+    pub fn modulo(lhs: Self, rhs: Self) -> Self {
+        Self::Mod(Box::new(lhs), Box::new(rhs))
+    }
+
+    /// Evaluates this expression if it is purely compile-time constant.
+    #[must_use]
+    pub fn eval_const(&self) -> Option<i64> {
+        match self {
+            Self::Const(v) => Some(*v),
+            Self::Add(a, b) => a.eval_const()?.checked_add(b.eval_const()?),
+            Self::Sub(a, b) => a.eval_const()?.checked_sub(b.eval_const()?),
+            Self::Mul(a, b) => a.eval_const()?.checked_mul(b.eval_const()?),
+            Self::Div(a, b) => {
+                let r = b.eval_const()?;
+                if r == 0 {
+                    None
+                } else {
+                    a.eval_const()?.checked_div(r)
+                }
+            }
+            Self::Mod(a, b) => {
+                let r = b.eval_const()?;
+                if r == 0 {
+                    None
+                } else {
+                    a.eval_const()?.checked_rem(r)
+                }
+            }
+            Self::Param(_)
+            | Self::GridRows
+            | Self::Row
+            | Self::Group
+            | Self::Elem
+            | Self::LoopVar(_) => None,
+        }
+    }
+
+    /// Returns `true` if this expression mentions [`Self::Elem`].
+    #[must_use]
+    pub fn uses_elem(&self) -> bool {
+        match self {
+            Self::Elem => true,
+            Self::Add(a, b)
+            | Self::Sub(a, b)
+            | Self::Mul(a, b)
+            | Self::Div(a, b)
+            | Self::Mod(a, b) => a.uses_elem() || b.uses_elem(),
+            Self::Const(_)
+            | Self::Param(_)
+            | Self::GridRows
+            | Self::Row
+            | Self::Group
+            | Self::LoopVar(_) => false,
+        }
+    }
+
+    /// Returns `true` if this expression mentions any [`Self::LoopVar`].
+    #[must_use]
+    pub fn uses_loop_var(&self) -> bool {
+        match self {
+            Self::LoopVar(_) => true,
+            Self::Add(a, b)
+            | Self::Sub(a, b)
+            | Self::Mul(a, b)
+            | Self::Div(a, b)
+            | Self::Mod(a, b) => a.uses_loop_var() || b.uses_loop_var(),
+            Self::Const(_)
+            | Self::Param(_)
+            | Self::GridRows
+            | Self::Row
+            | Self::Group
+            | Self::Elem => false,
+        }
+    }
+
+    /// Returns `true` if this expression is provably a multiple of `align` (power of 2) for all
+    /// inputs (e.g. `Const(0)` or `Mul(..., Const(k))` where `k % align == 0`).
+    #[must_use]
+    pub fn is_statically_aligned(&self, align: i64) -> bool {
+        if align <= 1 {
+            return true;
+        }
+        match self {
+            Self::Const(v) => v % align == 0,
+            Self::Add(a, b) | Self::Sub(a, b) => {
+                a.is_statically_aligned(align) && b.is_statically_aligned(align)
+            }
+            Self::Mul(a, b) => a.is_statically_aligned(align) || b.is_statically_aligned(align),
+            Self::Mod(a, b) => a.is_statically_aligned(align) && b.is_statically_aligned(align),
+            _ => false,
+        }
+    }
+}
+
+/// Store / local-variable mutation operator.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TileStoreOp {
+    /// Overwrite destination (`dst = value`).
+    #[default]
+    Assign,
+    /// Accumulate into destination (`dst += value`).
+    AddAssign,
+}
+
+/// Unary `f32` tile/scalar operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TileUnaryOp {
+    /// Arithmetic negation (`-x`).
+    Neg,
+    /// Absolute value (`|x|`).
+    Abs,
+    /// Square root (`sqrt(x)`).
+    Sqrt,
+    /// Reciprocal square root (`rsqrt(x)`).
+    Rsqrt,
+    /// Natural exponential (`exp(x)`).
+    Exp,
+    /// Logistic sigmoid (`1 / (1 + exp(-x))`).
+    Sigmoid,
+    /// SiLU / Swish (`x * sigmoid(x)`).
+    Silu,
+    /// Hyperbolic tangent (`tanh(x)`).
+    Tanh,
+    /// Round `f32` value through `encoding` and widen back to `f32` (for exact BF16/FP16 parity).
+    RoundTo(QuantEncoding),
+}
+
+/// Binary `f32` tile/scalar operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TileBinaryOp {
+    /// Addition (`a + b`).
+    Add,
+    /// Subtraction (`a - b`).
+    Sub,
+    /// Multiplication (`a * b`).
+    Mul,
+    /// Division (`a / b`).
+    Div,
+    /// Element-wise maximum (`max(a, b)`).
+    Max,
+    /// Element-wise minimum (`min(a, b)`).
+    Min,
+}
+
+/// CTA-wide reduction operator across a row or group slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TileReduceKind {
+    /// Arithmetic sum (`+`).
+    Sum,
+    /// Maximum (`max`).
+    Max,
+    /// Minimum (`min`).
+    Min,
+}
+
+/// Structured SSA expression evaluated in `f32` registers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TileExpr {
+    /// Load the current lane's tile elements at `buf[base + elem_idx]` into `f32` registers.
+    LoadTile {
+        /// Source buffer parameter name.
+        buf: String,
+        /// Base offset in elements (added to `elem_idx`).
+        base: IndexExpr,
+    },
+    /// Load scalar element `buf[index]` as `f32` (broadcast across lane elements unless `index` uses `Elem`).
+    LoadScalar {
+        /// Source buffer parameter name.
+        buf: String,
+        /// Element index expression.
+        index: IndexExpr,
+    },
+    /// Reference to a scalar kernel parameter (converted to `f32`).
+    Param(String),
+    /// Reference to a local variable bound by [`TileStmt::Let`].
+    Var(String),
+    /// Floating-point constant.
+    ConstF32(f32),
+    /// Integer constant (evaluated as `f32`).
+    ConstI32(i32),
+    /// Unary operation.
+    Unary {
+        /// Operator kind.
+        op: TileUnaryOp,
+        /// Input expression.
+        operand: Box<TileExpr>,
+    },
+    /// Binary operation.
+    Binary {
+        /// Operator kind.
+        op: TileBinaryOp,
+        /// Left operand.
+        lhs: Box<TileExpr>,
+        /// Right operand.
+        rhs: Box<TileExpr>,
+    },
+    /// Fused multiply-add (`fma(a, b, c) = a * b + c`).
+    Fma {
+        /// First multiplicand.
+        a: Box<TileExpr>,
+        /// Second multiplicand.
+        b: Box<TileExpr>,
+        /// Addend.
+        c: Box<TileExpr>,
+    },
+    /// CTA-wide reduction across the row/group width in `f32`.
+    Reduce {
+        /// Reduction kind (`Sum`, `Max`, `Min`).
+        kind: TileReduceKind,
+        /// Per-element expression being reduced.
+        expr: Box<TileExpr>,
+    },
+    /// CTA-wide arithmetic mean across the row/group width in `f32` (`reduce_sum(expr) / width`).
+    Mean(Box<TileExpr>),
+}
+
+impl TileExpr {
+    /// Helper for `LoadTile`.
+    #[must_use]
+    pub fn load_tile(buf: impl Into<String>, base: IndexExpr) -> Self {
+        Self::LoadTile {
+            buf: buf.into(),
+            base,
+        }
+    }
+
+    /// Helper for `LoadScalar`.
+    #[must_use]
+    pub fn load_scalar(buf: impl Into<String>, index: IndexExpr) -> Self {
+        Self::LoadScalar {
+            buf: buf.into(),
+            index,
+        }
+    }
+
+    /// Helper for `Unary`.
+    #[must_use]
+    pub fn unary(op: TileUnaryOp, operand: Self) -> Self {
+        Self::Unary {
+            op,
+            operand: Box::new(operand),
+        }
+    }
+
+    /// Helper for `Binary`.
+    #[must_use]
+    pub fn binary(op: TileBinaryOp, lhs: Self, rhs: Self) -> Self {
+        Self::Binary {
+            op,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        }
+    }
+
+    /// Helper for `Fma`.
+    #[must_use]
+    pub fn fma(a: Self, b: Self, c: Self) -> Self {
+        Self::Fma {
+            a: Box::new(a),
+            b: Box::new(b),
+            c: Box::new(c),
+        }
+    }
+
+    /// Helper for `Reduce`.
+    #[must_use]
+    pub fn reduce(kind: TileReduceKind, expr: Self) -> Self {
+        Self::Reduce {
+            kind,
+            expr: Box::new(expr),
+        }
+    }
+
+    /// Helper for `Mean`.
+    #[must_use]
+    pub fn mean(expr: Self) -> Self {
+        Self::Mean(Box::new(expr))
+    }
+
+    /// Returns `true` if this expression contains a `Reduce` or `Mean` collective.
+    #[must_use]
+    pub fn contains_reduction(&self) -> bool {
+        match self {
+            Self::Reduce { .. } | Self::Mean(_) => true,
+            Self::Unary { operand, .. } => operand.contains_reduction(),
+            Self::Binary { lhs, rhs, .. } => lhs.contains_reduction() || rhs.contains_reduction(),
+            Self::Fma { a, b, c } => {
+                a.contains_reduction() || b.contains_reduction() || c.contains_reduction()
+            }
+            Self::LoadTile { .. }
+            | Self::LoadScalar { .. }
+            | Self::Param(_)
+            | Self::Var(_)
+            | Self::ConstF32(_)
+            | Self::ConstI32(_) => false,
+        }
+    }
+
+    /// Collects all buffer parameter names read by this expression.
+    pub fn collect_read_buffers(&self, out: &mut BTreeSet<String>) {
+        match self {
+            Self::LoadTile { buf, .. } | Self::LoadScalar { buf, .. } => {
+                out.insert(buf.clone());
+            }
+            Self::Unary { operand, .. }
+            | Self::Mean(operand)
+            | Self::Reduce { expr: operand, .. } => {
+                operand.collect_read_buffers(out);
+            }
+            Self::Binary { lhs, rhs, .. } => {
+                lhs.collect_read_buffers(out);
+                rhs.collect_read_buffers(out);
+            }
+            Self::Fma { a, b, c } => {
+                a.collect_read_buffers(out);
+                b.collect_read_buffers(out);
+                c.collect_read_buffers(out);
+            }
+            Self::Param(_) | Self::Var(_) | Self::ConstF32(_) | Self::ConstI32(_) => {}
+        }
+    }
+
+    /// Collects all local variable names referenced by this expression.
+    pub fn collect_vars(&self, out: &mut BTreeSet<String>) {
+        match self {
+            Self::Var(name) => {
+                out.insert(name.clone());
+            }
+            Self::Unary { operand, .. }
+            | Self::Mean(operand)
+            | Self::Reduce { expr: operand, .. } => {
+                operand.collect_vars(out);
+            }
+            Self::Binary { lhs, rhs, .. } => {
+                lhs.collect_vars(out);
+                rhs.collect_vars(out);
+            }
+            Self::Fma { a, b, c } => {
+                a.collect_vars(out);
+                b.collect_vars(out);
+                c.collect_vars(out);
+            }
+            Self::LoadTile { .. }
+            | Self::LoadScalar { .. }
+            | Self::Param(_)
+            | Self::ConstF32(_)
+            | Self::ConstI32(_) => {}
+        }
+    }
+
+    /// Collects all `LoadTile` base expressions appearing in this expression.
+    pub fn collect_tile_bases<'a>(&'a self, out: &mut Vec<(&'a str, &'a IndexExpr)>) {
+        match self {
+            Self::LoadTile { buf, base } => out.push((buf.as_str(), base)),
+            Self::Unary { operand, .. }
+            | Self::Mean(operand)
+            | Self::Reduce { expr: operand, .. } => {
+                operand.collect_tile_bases(out);
+            }
+            Self::Binary { lhs, rhs, .. } => {
+                lhs.collect_tile_bases(out);
+                rhs.collect_tile_bases(out);
+            }
+            Self::Fma { a, b, c } => {
+                a.collect_tile_bases(out);
+                b.collect_tile_bases(out);
+                c.collect_tile_bases(out);
+            }
+            Self::LoadScalar { .. }
+            | Self::Param(_)
+            | Self::Var(_)
+            | Self::ConstF32(_)
+            | Self::ConstI32(_) => {}
+        }
+    }
+}
+
+/// Structured statement inside a [`TileProgramSpec`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "stmt", rename_all = "snake_case")]
+pub enum TileStmt {
+    /// Bind a new lane-local scalar or tile variable (`let x = ...;` or `let mut x = ...;`).
+    Let {
+        /// Local variable name.
+        name: String,
+        /// Whether subsequent [`Self::Assign`] statements may update this binding.
+        #[serde(default)]
+        mutable: bool,
+        /// Initializer expression.
+        expr: TileExpr,
+    },
+    /// Update an existing `mutable` local binding (`x = expr;` or `x += expr;`).
+    Assign {
+        /// Existing local variable name.
+        name: String,
+        /// Value expression.
+        expr: TileExpr,
+        /// `Assign` (`=`) or `AddAssign` (`+=`).
+        #[serde(default)]
+        op: TileStoreOp,
+    },
+    /// Store a tile expression to a mutable buffer at `buf[base + elem_idx]`.
+    Store {
+        /// Destination buffer parameter name (must be mutable and not `ReadOnlyWeight`).
+        buf: String,
+        /// Base offset in elements.
+        base: IndexExpr,
+        /// Value expression to convert and store.
+        value: TileExpr,
+        /// `Assign` (`=`) or `AddAssign` (`+=`).
+        #[serde(default)]
+        op: TileStoreOp,
+    },
+    /// Compile-time unrolled loop (`for var in 0..bound { ... }`).
+    ForUnroll {
+        /// Induction variable name (available via [`IndexExpr::LoopVar`]).
+        var: String,
+        /// Exclusive upper bound (`0..bound`).
+        bound: IndexExpr,
+        /// Loop body statements.
+        body: Vec<TileStmt>,
+    },
+}
+
+/// Inferred lane shape of a [`TileExpr`] or local variable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ValueKind {
+    /// Uniform scalar `f32` per thread (same value across all `VEC` lane elements).
+    Scalar,
+    /// Per-element `f32[VEC]` tile value varying across the lane's vector elements.
+    Tile,
+}
+
+/// Composable Row/Tile Descriptor IR program.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TileProgramSpec {
+    /// Ordered kernel parameter signature (preserving exact C/CUDA/Metal ABI order).
+    pub params: Vec<TileParam>,
+    /// Parallel execution domain (row, group-row, or flat element-parallel).
+    pub domain: TileDomain,
+    /// Ordered structured statements forming the kernel body.
+    pub stmts: Vec<TileStmt>,
+}
+
+impl TileProgramSpec {
+    /// Looks up a buffer parameter by name, returning `(role, encoding, read_only, layout)`.
+    #[must_use]
+    pub fn buffer_param(&self, name: &str) -> Option<(ArgRole, QuantEncoding, bool, MemLayout)> {
+        self.params.iter().find_map(|p| match p {
+            TileParam::Buffer {
+                name: n,
+                role,
+                encoding,
+                read_only,
+                layout,
+                ..
+            } if n == name => Some((*role, *encoding, *read_only, *layout)),
+            _ => None,
+        })
+    }
+
+    /// Looks up a scalar parameter by name, returning its encoding.
+    #[must_use]
+    pub fn scalar_param(&self, name: &str) -> Option<QuantEncoding> {
+        self.params.iter().find_map(|p| match p {
+            TileParam::Scalar { name: n, encoding } if n == name => Some(*encoding),
+            _ => None,
+        })
+    }
+
+    /// Primary encoding inferred from the first `ReadOnlyWeight` buffer (or first buffer overall).
+    #[must_use]
+    pub fn primary_encoding(&self) -> QuantEncoding {
+        self.params
+            .iter()
+            .find_map(|p| match p {
+                TileParam::Buffer {
+                    role: ArgRole::ReadOnlyWeight,
+                    encoding,
+                    ..
+                } => Some(*encoding),
+                _ => None,
+            })
+            .or_else(|| {
+                self.params.iter().find_map(|p| match p {
+                    TileParam::Buffer { encoding, .. } => Some(*encoding),
+                    TileParam::Scalar { .. } => None,
+                })
+            })
+            .unwrap_or(QuantEncoding::F32)
+    }
+
+    /// Returns the statically known row/group width if the domain extent is a positive constant.
+    #[must_use]
+    pub fn static_width(&self) -> Option<usize> {
+        match &self.domain {
+            TileDomain::RowParallel { width, .. }
+            | TileDomain::GroupRowParallel {
+                group_width: width, ..
+            } => width
+                .eval_const()
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&w| w > 0),
+            TileDomain::ElementParallel { .. } => None,
+        }
+    }
+
+    /// Returns `true` if any statement contains a `Reduce` or `Mean` collective.
+    #[must_use]
+    pub fn has_reduction(&self) -> bool {
+        self.count_reductions() > 0
+    }
+
+    /// Counts the total number of `Reduce` / `Mean` collective nodes in `stmts`.
+    #[must_use]
+    pub fn count_reductions(&self) -> usize {
+        count_stmt_reductions(&self.stmts)
+    }
+
+    /// Returns `true` if any `Reduce` / `Mean` appears inside a [`TileStmt::ForUnroll`] loop.
+    #[must_use]
+    pub fn has_reduction_in_loop(&self) -> bool {
+        stmts_have_reduction_in_loop(&self.stmts, false)
+    }
+
+    /// Returns all buffer parameter names guaranteed read-only (`ArgRole::ReadOnlyWeight`)
+    /// for PDL pre-`ACQBULK` and `.CONSTANT` safety auditing.
+    #[must_use]
+    pub fn read_only_param_names(&self) -> BTreeSet<String> {
+        self.params
+            .iter()
+            .filter_map(|p| match p {
+                TileParam::Buffer { name, role, .. } if role.safe_before_pdl_wait() => {
+                    Some(name.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Collects all `(buffer_name, base_expr)` pairs accessed via `LoadTile` or `Store`.
+    #[must_use]
+    pub fn all_tile_accesses(&self) -> Vec<(&str, &IndexExpr)> {
+        let mut out = Vec::new();
+        collect_stmt_tile_bases(&self.stmts, &mut out);
+        out
+    }
+
+    /// Collects all buffer encodings accessed via `LoadTile` or `Store`.
+    #[must_use]
+    pub fn tile_buffer_encodings(&self) -> Vec<QuantEncoding> {
+        let mut seen = BTreeSet::new();
+        let mut encs = Vec::new();
+        for (buf, _) in self.all_tile_accesses() {
+            if seen.insert(buf)
+                && let Some((_, enc, _, _)) = self.buffer_param(buf)
+            {
+                encs.push(enc);
+            }
+        }
+        encs
+    }
+
+    /// Synthesizes a smart default [`TileSchedule`] when a `.lam` `tile_program` omits `schedule { ... }`.
+    #[must_use]
+    pub fn default_schedule(&self, pdl: PdlPolicy, occupancy: OccupancyContract) -> TileSchedule {
+        let tile_encs = self.tile_buffer_encodings();
+        let all_16bit = !tile_encs.is_empty()
+            && tile_encs
+                .iter()
+                .all(|e| matches!(e, QuantEncoding::Bf16 | QuantEncoding::F16));
+        let default_vec_elems: usize = if all_16bit { 8 } else { 4 };
+
+        let (threads, tile_k, vec_bytes) = if let Some(w) = self.static_width() {
+            // Choose a clean thread count dividing `w` with 4 or 8 elements per thread (multiple of 32).
+            let candidate_8 = w / 8;
+            let candidate_4 = w / 4;
+            if all_16bit
+                && w.is_multiple_of(8)
+                && (32..=1024).contains(&candidate_8)
+                && candidate_8.is_multiple_of(32)
+            {
+                (candidate_8 as u32, w as u32, 16u32)
+            } else if w.is_multiple_of(4)
+                && (32..=1024).contains(&candidate_4)
+                && candidate_4.is_multiple_of(32)
+            {
+                let vb = if all_16bit { 8u32 } else { 16u32 };
+                (candidate_4 as u32, w as u32, vb)
+            } else {
+                (256u32, w as u32, 16u32)
+            }
+        } else {
+            match &self.domain {
+                TileDomain::RowParallel { .. } | TileDomain::GroupRowParallel { .. } => {
+                    (256u32, (256 * default_vec_elems) as u32, 16u32)
+                }
+                TileDomain::ElementParallel { .. } => (256u32, 256u32, 16u32),
+            }
+        };
+
+        let reduce_scope = if self.has_reduction() {
+            if threads <= 32 {
+                ReduceScope::Warp
+            } else {
+                ReduceScope::Block
+            }
+        } else {
+            ReduceScope::Warp
+        };
+
+        TileSchedule {
+            block_threads: threads,
+            rows_per_warp: 1,
+            tile_m: 1,
+            tile_n: 1,
+            tile_k,
+            split_k: 1,
+            vec_bytes,
+            unroll: 4,
+            load_policy: LoadPolicy::CachedCa,
+            stages: 1,
+            preload_stages: u32::from(pdl.enabled && pdl.wait_after_preload),
+            pdl,
+            reduce_scope,
+            mma: MmaInst::None,
+            staging: StagingMode::Smem,
+            k_reduce: KReductionOrder::Default,
+            l2_swizzle: L2Swizzle::None,
+            warp_spec: WarpSpecialize::None,
+            occupancy,
+        }
+    }
+
+    /// Computes a concrete default launch grid `[gx, gy, gz]` for host bindings and manifests.
+    #[must_use]
+    pub fn default_grid(&self, threads: u32) -> [u32; 3] {
+        match &self.domain {
+            TileDomain::RowParallel { rows, .. } => {
+                let gx = rows
+                    .eval_const()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| v > 0)
+                    .unwrap_or(1);
+                [gx, 1, 1]
+            }
+            TileDomain::GroupRowParallel { rows, groups, .. } => {
+                let gx = rows
+                    .eval_const()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| v > 0)
+                    .unwrap_or(1);
+                let gy = groups
+                    .eval_const()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| v > 0)
+                    .unwrap_or(4);
+                [gx, gy, 1]
+            }
+            TileDomain::ElementParallel { count } => {
+                let gx = count
+                    .eval_const()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| v > 0)
+                    .map_or(1, |c| c.div_ceil(threads.max(1) * 8).max(1));
+                [gx, 1, 1]
+            }
+        }
+    }
+
+    /// Converts ordered [`TileParam`] entries into `(args, scalar_params, param_order)` for
+    /// Rust CUDA/Metal host binding generation.
+    #[must_use]
+    pub fn to_cuda_abi(&self) -> (Vec<KernelArgSpec>, Vec<(String, String)>, Vec<bool>) {
+        let mut args = Vec::new();
+        let mut scalars = Vec::new();
+        let mut raw_order = Vec::with_capacity(self.params.len());
+        for p in &self.params {
+            match p {
+                TileParam::Buffer {
+                    name,
+                    role,
+                    encoding,
+                    read_only,
+                    layout,
+                    shape,
+                } => {
+                    args.push(KernelArgSpec {
+                        name: name.clone(),
+                        role: *role,
+                        encoding: *encoding,
+                        layout: *layout,
+                        read_only: *read_only,
+                        shape: shape.clone(),
+                    });
+                    raw_order.push(true);
+                }
+                TileParam::Scalar { name, encoding } => {
+                    let c_ty = match encoding {
+                        QuantEncoding::I32 => "int",
+                        other => other.cuda_storage_type(),
+                    };
+                    scalars.push((c_ty.to_owned(), name.clone()));
+                    raw_order.push(false);
+                }
+            }
+        }
+        let saw_scalar_before_ptr = raw_order.windows(2).any(|w| !w[0] && w[1]);
+        let param_order = if saw_scalar_before_ptr {
+            raw_order
+        } else {
+            Vec::new()
+        };
+        (args, scalars, param_order)
+    }
+
+    /// Infers [`ValueKind`] (`Scalar` vs `Tile`) for every local `Let` variable using a
+    /// fixed-point pass (promoting mutable accumulators assigned tile values inside loops).
+    #[must_use]
+    pub fn infer_value_kinds(&self) -> BTreeMap<String, ValueKind> {
+        let mut kinds: BTreeMap<String, ValueKind> = BTreeMap::new();
+        for _ in 0..8 {
+            let mut changed = false;
+            infer_stmts_kinds(&self.stmts, &mut kinds, &mut changed);
+            if !changed {
+                break;
+            }
+        }
+        kinds
+    }
+
+    /// Infers the [`ValueKind`] of an expression given already-inferred variable kinds.
+    #[must_use]
+    pub fn expr_value_kind(expr: &TileExpr, vars: &BTreeMap<String, ValueKind>) -> ValueKind {
+        match expr {
+            TileExpr::LoadTile { .. } => ValueKind::Tile,
+            TileExpr::LoadScalar { index, .. } => {
+                if index.uses_elem() {
+                    ValueKind::Tile
+                } else {
+                    ValueKind::Scalar
+                }
+            }
+            TileExpr::Param(_)
+            | TileExpr::ConstF32(_)
+            | TileExpr::ConstI32(_)
+            | TileExpr::Reduce { .. }
+            | TileExpr::Mean(_) => ValueKind::Scalar,
+            TileExpr::Var(name) => vars.get(name).copied().unwrap_or(ValueKind::Scalar),
+            TileExpr::Unary { operand, .. } => Self::expr_value_kind(operand, vars),
+            TileExpr::Binary { lhs, rhs, .. } => {
+                if Self::expr_value_kind(lhs, vars) == ValueKind::Tile
+                    || Self::expr_value_kind(rhs, vars) == ValueKind::Tile
+                {
+                    ValueKind::Tile
+                } else {
+                    ValueKind::Scalar
+                }
+            }
+            TileExpr::Fma { a, b, c } => {
+                if Self::expr_value_kind(a, vars) == ValueKind::Tile
+                    || Self::expr_value_kind(b, vars) == ValueKind::Tile
+                    || Self::expr_value_kind(c, vars) == ValueKind::Tile
+                {
+                    ValueKind::Tile
+                } else {
+                    ValueKind::Scalar
+                }
+            }
+        }
+    }
+
+    /// Validates parameter uniqueness, role/mutability soundness, scope resolution, and domain rules.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Validates parameters, domain extents, mutability roles, and statement scopes together."
+    )]
+    pub fn validate(&self) -> anyhow::Result<()> {
+        ensure!(
+            !self.params.is_empty(),
+            "TileProgram must declare at least one parameter"
+        );
+        ensure!(
+            !self.stmts.is_empty(),
+            "TileProgram body must contain at least one statement"
+        );
+
+        let mut buffers: BTreeMap<&str, (ArgRole, QuantEncoding, bool)> = BTreeMap::new();
+        let mut scalars: BTreeMap<&str, QuantEncoding> = BTreeMap::new();
+        let mut seen_names: BTreeSet<&str> = BTreeSet::new();
+
+        for param in &self.params {
+            let name = param.name();
+            ensure!(
+                !name.trim().is_empty(),
+                "TileProgram parameter name cannot be empty"
+            );
+            ensure!(
+                seen_names.insert(name),
+                "duplicate TileProgram parameter `{name}`"
+            );
+            match param {
+                TileParam::Buffer {
+                    name,
+                    role,
+                    encoding,
+                    read_only,
+                    ..
+                } => {
+                    if *role == ArgRole::ReadOnlyWeight && !*read_only {
+                        bail!(
+                            "TileProgram buffer `{name}` has role `weight` (`ReadOnlyWeight`) and must be read-only"
+                        );
+                    }
+                    buffers.insert(name.as_str(), (*role, *encoding, *read_only));
+                }
+                TileParam::Scalar { name, encoding } => {
+                    ensure!(
+                        matches!(
+                            encoding,
+                            QuantEncoding::I32
+                                | QuantEncoding::U32
+                                | QuantEncoding::I64
+                                | QuantEncoding::U64
+                                | QuantEncoding::F32
+                                | QuantEncoding::F64
+                                | QuantEncoding::U8
+                                | QuantEncoding::Int8
+                                | QuantEncoding::U16
+                        ),
+                        "TileProgram scalar parameter `{name}` has unsupported scalar encoding `{encoding:?}`"
+                    );
+                    scalars.insert(name.as_str(), *encoding);
+                }
+            }
+        }
+
+        let empty_loops = BTreeSet::new();
+        match &self.domain {
+            TileDomain::RowParallel { rows, width } => {
+                validate_index_expr(rows, &scalars, &empty_loops, &self.domain, false, true)?;
+                validate_index_expr(width, &scalars, &empty_loops, &self.domain, false, false)?;
+                if let Some(w) = width.eval_const() {
+                    ensure!(w > 0, "RowParallel width must be > 0, got {w}");
+                }
+            }
+            TileDomain::GroupRowParallel {
+                rows,
+                groups,
+                group_width,
+            } => {
+                validate_index_expr(rows, &scalars, &empty_loops, &self.domain, false, true)?;
+                validate_index_expr(groups, &scalars, &empty_loops, &self.domain, false, false)?;
+                validate_index_expr(
+                    group_width,
+                    &scalars,
+                    &empty_loops,
+                    &self.domain,
+                    false,
+                    false,
+                )?;
+                if let Some(w) = group_width.eval_const() {
+                    ensure!(w > 0, "GroupRowParallel group_width must be > 0, got {w}");
+                }
+            }
+            TileDomain::ElementParallel { count } => {
+                validate_index_expr(count, &scalars, &empty_loops, &self.domain, false, false)?;
+                if let Some(c) = count.eval_const() {
+                    ensure!(c > 0, "ElementParallel count must be > 0, got {c}");
+                }
+            }
+        }
+
+        let mut env: BTreeMap<String, bool> = BTreeMap::new(); // var_name -> mutable
+        let mut loop_vars: BTreeSet<String> = BTreeSet::new();
+        let mut has_store = false;
+        validate_stmts(
+            &self.stmts,
+            &buffers,
+            &scalars,
+            &self.domain,
+            &mut env,
+            &mut loop_vars,
+            &mut has_store,
+        )?;
+        ensure!(
+            has_store,
+            "TileProgram must contain at least one `store_tile` statement"
+        );
+        Ok(())
+    }
+}
+
+fn validate_index_expr(
+    expr: &IndexExpr,
+    scalars: &BTreeMap<&str, QuantEncoding>,
+    loop_vars: &BTreeSet<String>,
+    domain: &TileDomain,
+    in_body: bool,
+    allow_grid_rows: bool,
+) -> anyhow::Result<()> {
+    match expr {
+        IndexExpr::Const(_) => Ok(()),
+        IndexExpr::Param(name) => {
+            ensure!(
+                scalars.contains_key(name.as_str()),
+                "index expression references unknown scalar parameter `{name}`"
+            );
+            Ok(())
+        }
+        IndexExpr::GridRows => {
+            ensure!(
+                allow_grid_rows,
+                "`grid_rows` is only valid as the `rows` extent of `RowParallel` or `GroupRowParallel`"
+            );
+            Ok(())
+        }
+        IndexExpr::Row => {
+            ensure!(
+                in_body
+                    && matches!(
+                        domain,
+                        TileDomain::RowParallel { .. } | TileDomain::GroupRowParallel { .. }
+                    ),
+                "`row` index is only valid inside `RowParallel` or `GroupRowParallel` statements"
+            );
+            Ok(())
+        }
+        IndexExpr::Group => {
+            ensure!(
+                in_body && matches!(domain, TileDomain::GroupRowParallel { .. }),
+                "`group` index is only valid inside `GroupRowParallel` statements"
+            );
+            Ok(())
+        }
+        IndexExpr::Elem => {
+            ensure!(in_body, "`elem` index is only valid inside statements");
+            Ok(())
+        }
+        IndexExpr::LoopVar(name) => {
+            ensure!(
+                loop_vars.contains(name),
+                "index expression references undeclared loop variable `{name}`"
+            );
+            Ok(())
+        }
+        IndexExpr::Add(a, b)
+        | IndexExpr::Sub(a, b)
+        | IndexExpr::Mul(a, b)
+        | IndexExpr::Div(a, b)
+        | IndexExpr::Mod(a, b) => {
+            validate_index_expr(a, scalars, loop_vars, domain, in_body, false)?;
+            validate_index_expr(b, scalars, loop_vars, domain, in_body, false)?;
+            Ok(())
+        }
+    }
+}
+
+fn validate_expr(
+    expr: &TileExpr,
+    buffers: &BTreeMap<&str, (ArgRole, QuantEncoding, bool)>,
+    scalars: &BTreeMap<&str, QuantEncoding>,
+    domain: &TileDomain,
+    env: &BTreeMap<String, bool>,
+    loop_vars: &BTreeSet<String>,
+    inside_reduction: bool,
+) -> anyhow::Result<()> {
+    match expr {
+        TileExpr::LoadTile { buf, base } => {
+            ensure!(
+                buffers.contains_key(buf.as_str()),
+                "`load_tile` references unknown buffer parameter `{buf}`"
+            );
+            validate_index_expr(base, scalars, loop_vars, domain, true, false)
+        }
+        TileExpr::LoadScalar { buf, index } => {
+            ensure!(
+                buffers.contains_key(buf.as_str()),
+                "`load_scalar` references unknown buffer parameter `{buf}`"
+            );
+            validate_index_expr(index, scalars, loop_vars, domain, true, false)
+        }
+        TileExpr::Param(name) => {
+            ensure!(
+                scalars.contains_key(name.as_str()),
+                "expression references unknown scalar parameter `{name}`"
+            );
+            Ok(())
+        }
+        TileExpr::Var(name) => {
+            ensure!(
+                env.contains_key(name),
+                "expression references undeclared local variable `{name}`"
+            );
+            Ok(())
+        }
+        TileExpr::ConstF32(_) | TileExpr::ConstI32(_) => Ok(()),
+        TileExpr::Unary { operand, .. } => validate_expr(
+            operand,
+            buffers,
+            scalars,
+            domain,
+            env,
+            loop_vars,
+            inside_reduction,
+        ),
+        TileExpr::Binary { lhs, rhs, .. } => {
+            validate_expr(
+                lhs,
+                buffers,
+                scalars,
+                domain,
+                env,
+                loop_vars,
+                inside_reduction,
+            )?;
+            validate_expr(
+                rhs,
+                buffers,
+                scalars,
+                domain,
+                env,
+                loop_vars,
+                inside_reduction,
+            )
+        }
+        TileExpr::Fma { a, b, c } => {
+            validate_expr(
+                a,
+                buffers,
+                scalars,
+                domain,
+                env,
+                loop_vars,
+                inside_reduction,
+            )?;
+            validate_expr(
+                b,
+                buffers,
+                scalars,
+                domain,
+                env,
+                loop_vars,
+                inside_reduction,
+            )?;
+            validate_expr(
+                c,
+                buffers,
+                scalars,
+                domain,
+                env,
+                loop_vars,
+                inside_reduction,
+            )
+        }
+        TileExpr::Reduce { expr: inner, .. } | TileExpr::Mean(inner) => {
+            ensure!(
+                !inside_reduction,
+                "nested `reduce_*` / `mean` collectives are not permitted"
+            );
+            ensure!(
+                !matches!(domain, TileDomain::ElementParallel { .. }),
+                "`reduce_*` / `mean` collectives require a `RowParallel` or `GroupRowParallel` domain"
+            );
+            validate_expr(inner, buffers, scalars, domain, env, loop_vars, true)
+        }
+    }
+}
+
+fn validate_stmts(
+    stmts: &[TileStmt],
+    buffers: &BTreeMap<&str, (ArgRole, QuantEncoding, bool)>,
+    scalars: &BTreeMap<&str, QuantEncoding>,
+    domain: &TileDomain,
+    env: &mut BTreeMap<String, bool>,
+    loop_vars: &mut BTreeSet<String>,
+    has_store: &mut bool,
+) -> anyhow::Result<()> {
+    for stmt in stmts {
+        match stmt {
+            TileStmt::Let {
+                name,
+                mutable,
+                expr,
+            } => {
+                ensure!(
+                    !name.trim().is_empty(),
+                    "`let` binding name cannot be empty"
+                );
+                ensure!(
+                    !buffers.contains_key(name.as_str()) && !scalars.contains_key(name.as_str()),
+                    "`let` binding `{name}` cannot shadow kernel parameter `{name}`"
+                );
+                ensure!(
+                    !env.contains_key(name),
+                    "duplicate `let` binding `{name}` in TileProgram scope"
+                );
+                validate_expr(expr, buffers, scalars, domain, env, loop_vars, false)?;
+                env.insert(name.clone(), *mutable);
+            }
+            TileStmt::Assign { name, expr, .. } => {
+                let Some(&is_mut) = env.get(name) else {
+                    bail!("assignment targets undeclared local variable `{name}`");
+                };
+                ensure!(
+                    is_mut,
+                    "cannot assign to immutable local variable `{name}`; declare with `let mut {name} = ...`"
+                );
+                validate_expr(expr, buffers, scalars, domain, env, loop_vars, false)?;
+            }
+            TileStmt::Store {
+                buf, base, value, ..
+            } => {
+                let Some(&(role, _, read_only)) = buffers.get(buf.as_str()) else {
+                    bail!("`store_tile` references unknown buffer parameter `{buf}`");
+                };
+                ensure!(
+                    role != ArgRole::ReadOnlyWeight,
+                    "cannot store into read-only weight buffer `{buf}`"
+                );
+                ensure!(
+                    !read_only,
+                    "cannot store into read-only (`const`) buffer `{buf}`; declare as `out` or `state` (or `(mut)`)"
+                );
+                validate_index_expr(base, scalars, loop_vars, domain, true, false)?;
+                validate_expr(value, buffers, scalars, domain, env, loop_vars, false)?;
+                *has_store = true;
+            }
+            TileStmt::ForUnroll { var, bound, body } => {
+                ensure!(
+                    !var.trim().is_empty(),
+                    "`for` loop variable cannot be empty"
+                );
+                ensure!(
+                    !loop_vars.contains(var)
+                        && !buffers.contains_key(var.as_str())
+                        && !scalars.contains_key(var.as_str()),
+                    "`for` loop variable `{var}` shadows an existing binding or parameter"
+                );
+                validate_index_expr(bound, scalars, loop_vars, domain, true, false)?;
+                if let Some(n) = bound.eval_const() {
+                    ensure!(n > 0, "`for {var} in 0..{n}` bound must be > 0");
+                }
+                ensure!(
+                    !body.is_empty(),
+                    "`for {var}` loop body must contain at least one statement"
+                );
+                loop_vars.insert(var.clone());
+                let mut inner_env = env.clone();
+                validate_stmts(
+                    body,
+                    buffers,
+                    scalars,
+                    domain,
+                    &mut inner_env,
+                    loop_vars,
+                    has_store,
+                )?;
+                loop_vars.remove(var);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn infer_stmts_kinds(
+    stmts: &[TileStmt],
+    kinds: &mut BTreeMap<String, ValueKind>,
+    changed: &mut bool,
+) {
+    for stmt in stmts {
+        match stmt {
+            TileStmt::Let { name, expr, .. } => {
+                let k = TileProgramSpec::expr_value_kind(expr, kinds);
+                let prev = kinds.get(name).copied();
+                let next = match (prev, k) {
+                    (Some(ValueKind::Tile), _) | (_, ValueKind::Tile) => ValueKind::Tile,
+                    _ => ValueKind::Scalar,
+                };
+                if prev != Some(next) {
+                    kinds.insert(name.clone(), next);
+                    *changed = true;
+                }
+            }
+            TileStmt::Assign { name, expr, .. } => {
+                let k = TileProgramSpec::expr_value_kind(expr, kinds);
+                if k == ValueKind::Tile && kinds.get(name).copied() != Some(ValueKind::Tile) {
+                    kinds.insert(name.clone(), ValueKind::Tile);
+                    *changed = true;
+                }
+            }
+            TileStmt::Store { .. } => {}
+            TileStmt::ForUnroll { body, .. } => {
+                infer_stmts_kinds(body, kinds, changed);
+            }
+        }
+    }
+}
+
+fn count_expr_reductions(expr: &TileExpr) -> usize {
+    match expr {
+        TileExpr::Reduce { expr: inner, .. } | TileExpr::Mean(inner) => {
+            1 + count_expr_reductions(inner)
+        }
+        TileExpr::Unary { operand, .. } => count_expr_reductions(operand),
+        TileExpr::Binary { lhs, rhs, .. } => {
+            count_expr_reductions(lhs) + count_expr_reductions(rhs)
+        }
+        TileExpr::Fma { a, b, c } => {
+            count_expr_reductions(a) + count_expr_reductions(b) + count_expr_reductions(c)
+        }
+        TileExpr::LoadTile { .. }
+        | TileExpr::LoadScalar { .. }
+        | TileExpr::Param(_)
+        | TileExpr::Var(_)
+        | TileExpr::ConstF32(_)
+        | TileExpr::ConstI32(_) => 0,
+    }
+}
+
+fn count_stmt_reductions(stmts: &[TileStmt]) -> usize {
+    stmts
+        .iter()
+        .map(|s| match s {
+            TileStmt::Let { expr, .. } | TileStmt::Assign { expr, .. } => {
+                count_expr_reductions(expr)
+            }
+            TileStmt::Store { value, .. } => count_expr_reductions(value),
+            TileStmt::ForUnroll { body, .. } => count_stmt_reductions(body),
+        })
+        .sum()
+}
+
+fn stmts_have_reduction_in_loop(stmts: &[TileStmt], in_loop: bool) -> bool {
+    for stmt in stmts {
+        match stmt {
+            TileStmt::Let { expr, .. } | TileStmt::Assign { expr, .. } => {
+                if in_loop && expr.contains_reduction() {
+                    return true;
+                }
+            }
+            TileStmt::Store { value, .. } => {
+                if in_loop && value.contains_reduction() {
+                    return true;
+                }
+            }
+            TileStmt::ForUnroll { body, .. } => {
+                if stmts_have_reduction_in_loop(body, true) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn collect_stmt_tile_bases<'a>(stmts: &'a [TileStmt], out: &mut Vec<(&'a str, &'a IndexExpr)>) {
+    for stmt in stmts {
+        match stmt {
+            TileStmt::Let { expr, .. } | TileStmt::Assign { expr, .. } => {
+                expr.collect_tile_bases(out);
+            }
+            TileStmt::Store {
+                buf, base, value, ..
+            } => {
+                out.push((buf.as_str(), base));
+                value.collect_tile_bases(out);
+            }
+            TileStmt::ForUnroll { body, .. } => {
+                collect_stmt_tile_bases(body, out);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        codegen_rust::{HostCodegenTarget, emit_rust_bindings},
+        dsl::{
+            KernelBody, TargetArch,
+            memory_model::{synthesize_tile_program_memory_model, verify_program_memory_model},
+        },
+        lang::{format_lam, parse_lam, parse_lam_module, parse_lam_single},
+    };
+
+    #[test]
+    fn tile_descriptors_stdlib_parse_roundtrip_and_emit_all_backends() {
+        let src = include_str!("../../../../stdlib/tile_descriptors.lam");
+        let programs = parse_lam(src).expect("parse stdlib/tile_descriptors.lam");
+        assert_eq!(programs.len(), 5);
+
+        for prog in &programs {
+            assert_eq!(prog.body.kind_name(), "tile_program");
+            let formatted = format_lam(prog);
+            let reparsed = parse_lam_single(&formatted).unwrap_or_else(|e| {
+                panic!(
+                    "round-trip parse failed for {}: {e}\n{formatted}",
+                    prog.name
+                )
+            });
+            assert_eq!(
+                prog, &reparsed,
+                "round-trip mismatch for {}:\n{formatted}",
+                prog.name
+            );
+
+            // Static CTA shared-memory race verification must pass with 0 races.
+            verify_program_memory_model(prog)
+                .unwrap_or_else(|r| panic!("memory model race in {}: {r:?}", prog.name));
+
+            for arch in [
+                TargetArch::CudaSm120a,
+                TargetArch::CudaSm89,
+                TargetArch::Metal,
+                TargetArch::VulkanCoopMat,
+                TargetArch::CpuNeon,
+            ] {
+                let adapted = prog.adapted_for(arch);
+                let emitted = adapted
+                    .emit(arch)
+                    .unwrap_or_else(|e| panic!("emit {} for {arch} failed: {e}", prog.name));
+                assert!(emitted.pdl_safe);
+                assert_ne!(emitted.source, "");
+            }
+        }
+
+        // Verify Rust CUDA & Metal typed bindings generate cleanly for all 5 kernels.
+        let module = parse_lam_module(src).expect("parse module");
+        let rust_cuda = emit_rust_bindings(
+            &module,
+            HostCodegenTarget::CudaRust,
+            TargetArch::CudaSm120a,
+            "TileCuda",
+        )
+        .expect("rust cuda");
+        assert!(rust_cuda.contains("pub fn launch_tile_qwen4_hc_inject_rms_norm_1p"));
+        assert!(rust_cuda.contains("pub fn launch_tile_qwen4_rms_norm_1p"));
+        assert!(rust_cuda.contains("pub fn launch_tile_qwen4_hc_inject"));
+        assert!(rust_cuda.contains("pub fn launch_tile_inkling2_rms_norm_bf16_2304"));
+        assert!(rust_cuda.contains("pub fn launch_tile_qwen4_hc_up_mix_bf16"));
+
+        let rust_metal = emit_rust_bindings(
+            &module,
+            HostCodegenTarget::MetalRust,
+            TargetArch::Metal,
+            "TileMetal",
+        )
+        .expect("rust metal");
+        assert!(rust_metal.contains("pub fn tile_qwen4_hc_up_mix_bf16_buffers"));
+    }
+
+    #[test]
+    fn tile_program_pdl_hygiene_and_preload_hoisting() {
+        let src = include_str!("../../../../stdlib/tile_descriptors.lam");
+        let programs = parse_lam(src).expect("parse");
+        let hc_norm = programs
+            .iter()
+            .find(|p| p.name == "tile_qwen4_hc_inject_rms_norm_1p")
+            .expect("find hc_inject_rms_norm_1p");
+
+        // Only `norm_w` (`weight`) is read-only safe before pdl_wait().
+        let ro = hc_norm.read_only_param_names();
+        assert_eq!(ro.len(), 1);
+        assert!(ro.contains("norm_w"));
+
+        let emitted = hc_norm.emit(TargetArch::CudaSm120a).expect("emit sm_120a");
+        // Strictly only `norm_w` gets `__restrict__` when PDL is enabled.
+        assert!(
+            emitted
+                .source
+                .contains("const __nv_bfloat16* __restrict__ norm_w")
+        );
+        assert!(emitted.source.contains("__nv_bfloat16* hyper,"));
+        assert!(emitted.source.contains("const __nv_bfloat16* block_out,"));
+        assert!(emitted.source.contains("const float* inj_w,"));
+        assert!(emitted.source.contains("__nv_bfloat16* hyper_normed,"));
+        // Verify norm_w preload is hoisted ahead of pdl_wait().
+        let preload_pos = emitted
+            .source
+            .find("const uint4 w_raw = reinterpret_cast<const uint4*>(norm_w")
+            .expect("hoisted norm_w preload");
+        let wait_pos = emitted
+            .source
+            .find("siphon_dsl::pdl_wait();")
+            .expect("pdl_wait");
+        assert!(
+            preload_pos < wait_pos,
+            "norm_w preload must be hoisted before pdl_wait()"
+        );
+    }
+
+    #[test]
+    fn tile_program_validation_catches_errors() {
+        // 1. Storing into read-only weight buffer must fail.
+        let bad_weight_store = r"
+kernel bad_store(weight w: bf16, param n: i32) {
+    tile_program elements(count = n) {
+        let x = load_tile(w, 0);
+        store_tile(w, 0, x);
+    }
+}
+";
+        let p = parse_lam_single(bad_weight_store).expect("parse");
+        let err = p.validate_structural().unwrap_err().to_string();
+        assert!(err.contains("read-only weight"), "unexpected error: {err}");
+
+        // 2. Reduction inside ElementParallel must fail.
+        let bad_elem_reduce = r"
+kernel bad_red(act x: bf16, out y: bf16, param n: i32) {
+    tile_program elements(count = n) {
+        let xv = load_tile(x, 0);
+        let m = mean(xv);
+        store_tile(y, 0, xv - m);
+    }
+}
+";
+        let p2 = parse_lam_single(bad_elem_reduce).expect("parse");
+        let err2 = p2.validate_structural().unwrap_err().to_string();
+        assert!(
+            err2.contains("RowParallel") || err2.contains("GroupRowParallel"),
+            "unexpected error: {err2}"
+        );
+
+        // 3. Mutating immutable let binding must fail.
+        let bad_mut = r"
+kernel bad_mut(act x: bf16, out y: bf16, param n: i32) {
+    tile_program elements(count = n) {
+        let v = load_tile(x, 0);
+        v += 1.0;
+        store_tile(y, 0, v);
+    }
+}
+";
+        let p3 = parse_lam_single(bad_mut).expect("parse");
+        let err3 = p3.validate_structural().unwrap_err().to_string();
+        assert!(err3.contains("immutable"), "unexpected error: {err3}");
+    }
+
+    #[test]
+    fn tile_program_element_parallel_and_loop_reduction_memory_model() {
+        let elem_src = r"
+#[occupancy(min_blocks = 4, max_spills = 0)]
+kernel vec_silu_scale(
+    act x: bf16,
+    out y: bf16,
+    param count: i32,
+    param alpha: f32,
+) {
+    tile_program elements(count = count) {
+        let xv = load_tile(x, 0);
+        store_tile(y, 0, silu(xv) * alpha);
+    }
+}
+";
+        let p = parse_lam_single(elem_src).expect("parse elem");
+        assert_eq!(p, parse_lam_single(&format_lam(&p)).expect("reparse"));
+        let cu = p.emit(TargetArch::CudaSm120a).expect("cuda");
+        assert!(cu.source.contains("siphon_dsl::siluf"));
+        let msl = p.emit(TargetArch::Metal).expect("metal");
+        assert!(msl.source.contains("kernel void vec_silu_scale"));
+
+        // Verify loop-carried reduction emits trailing barrier and passes CtaMemoryModel with 0 races.
+        let loop_red_src = r"
+kernel loop_red(act x: f32, out y: f32, param rows: i32, param width: i32) {
+    tile_program rows(rows = rows, width = width) {
+        let mut acc = load_tile(x, row * width);
+        for k in 0..2 {
+            let m = mean(acc);
+            acc = acc - m;
+        }
+        store_tile(y, row * width, acc);
+    }
+}
+";
+        let p_lr = parse_lam_single(loop_red_src).expect("parse loop_red");
+        let KernelBody::TileProgram(tp) = &p_lr.body else {
+            panic!("expected TileProgram");
+        };
+        let (model, ops) = synthesize_tile_program_memory_model(tp, p_lr.schedule.block_threads);
+        assert_eq!(model.regions.len(), 1);
+        model
+            .verify(&ops)
+            .expect("loop-carried reduction must have 0 SMEM races");
+    }
+}

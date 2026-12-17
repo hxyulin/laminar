@@ -622,6 +622,9 @@ fn emit_metal_body(
             *out_enc,
             program,
         ),
+        KernelBody::TileProgram(tp) => {
+            super::lower_tile_metal::emit_tile_program_metal(src, entry_symbol, tp, program)
+        }
         KernelBody::Custom(custom) => {
             if custom.resolve_target(TargetArch::Metal).is_none()
                 && let Some(fallback) = &custom.fallback_op

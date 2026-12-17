@@ -17,6 +17,7 @@ use crate::{
         ext::CustomKernelOp,
         lower_cpu, lower_cuda, lower_metal, lower_vulkan,
         schedule::{TargetArch, TileSchedule},
+        tile_ir::TileProgramSpec,
         tune::TuneSpace,
     },
     graph::PointwiseStep,
@@ -320,10 +321,6 @@ pub struct KernelArgSpec {
 /// Declarative algorithmic kernel body lowered across CUDA, Metal, Vulkan, and CPU SIMD.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "CustomKernelOp is the primary self-hosted stdlib variant and keeping it inline preserves public match ergonomics."
-)]
 pub enum KernelBody {
     /// Decode / single-token quantized matrix-vector product `y = W @ x` (with optional grouped MoE).
     QuantGemv {
@@ -809,6 +806,8 @@ pub enum KernelBody {
         /// Reduction block size (e.g. `256`).
         block_threads: usize,
     },
+    /// Composable Row/Tile Descriptor IR lowering to zero-overhead CUDA, Metal, Vulkan, and CPU code.
+    TileProgram(TileProgramSpec),
     /// Open extension operator carrying typed per-backend inline intrinsics while inheriting
     /// all DSL safety contracts (PDL `__restrict__` hygiene, `__launch_bounds__`, validation).
     Custom(CustomKernelOp),
@@ -853,6 +852,7 @@ impl KernelBody {
             Self::Hint4XlMoe { .. } => "hint4xl_moe",
             Self::MoeRouter { .. } => "moe_router",
             Self::ArgmaxPartials { .. } => "argmax_partials",
+            Self::TileProgram(_) => "tile_program",
             Self::Custom(_) => "custom",
         }
     }
@@ -894,6 +894,7 @@ impl KernelBody {
             Self::Hint4XlGemm { .. } | Self::Hint4XlMoe { .. } => QuantEncoding::Int8,
             Self::MoeRouter { .. } | Self::ArgmaxPartials { .. } => QuantEncoding::F32,
             Self::AdamWStep { param_enc, .. } => *param_enc,
+            Self::TileProgram(tp) => tp.primary_encoding(),
             Self::Custom(custom) => custom.primary_encoding(),
         }
     }
@@ -1000,6 +1001,9 @@ impl KernelProgram {
     pub fn read_only_param_names(&self) -> std::collections::BTreeSet<String> {
         let mut out = std::collections::BTreeSet::new();
         match &self.body {
+            KernelBody::TileProgram(tp) => {
+                out.extend(tp.read_only_param_names());
+            }
             KernelBody::Custom(custom) => {
                 for arg in &custom.args {
                     if arg.role.safe_before_pdl_wait() {

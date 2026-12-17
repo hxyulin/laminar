@@ -513,44 +513,43 @@ fn infer_stmt_types(
             Ok(vec![TensorType::new(batch_dims, QuantEncoding::U32)])
         }
         other => {
-            // Look up a custom kernel in the same module so graphs can invoke `.lam` kernels directly!
-            if let Some(kernel) = kernels.iter().find(|k| k.name == other)
-                && let KernelBody::Custom(custom) = &kernel.body
-            {
-                let in_args: Vec<_> = custom
-                    .args
-                    .iter()
-                    .filter(|a| a.role != ArgRole::Output)
-                    .collect();
-                let out_args: Vec<_> = custom
-                    .args
-                    .iter()
-                    .filter(|a| a.role == ArgRole::Output)
-                    .collect();
-                ensure!(
-                    args.len() == in_args.len(),
-                    "{ctx}: kernel `{other}` expects {} non-output tensor arg(s), found {}",
-                    in_args.len(),
-                    args.len()
-                );
-                for (actual, spec) in args.iter().zip(&in_args) {
+            // Look up a custom or tile_program kernel in the same module so graphs can invoke `.lam` kernels directly!
+            if let Some(kernel) = kernels.iter().find(|k| k.name == other) {
+                let kernel_args: Option<Vec<crate::dsl::KernelArgSpec>> = match &kernel.body {
+                    KernelBody::Custom(custom) => Some(custom.args.clone()),
+                    KernelBody::TileProgram(tp) => Some(tp.to_cuda_abi().0),
+                    _ => None,
+                };
+                if let Some(kargs) = kernel_args {
+                    let in_args: Vec<_> =
+                        kargs.iter().filter(|a| a.role != ArgRole::Output).collect();
+                    let out_args: Vec<_> =
+                        kargs.iter().filter(|a| a.role == ArgRole::Output).collect();
                     ensure!(
-                        actual.dtype == spec.encoding,
-                        "{ctx}: kernel `{other}` arg `{}` dtype mismatch: expected `{}`, found `{}`",
-                        spec.name,
-                        spec.encoding,
-                        actual.dtype
+                        args.len() == in_args.len(),
+                        "{ctx}: kernel `{other}` expects {} non-output tensor arg(s), found {}",
+                        in_args.len(),
+                        args.len()
                     );
+                    for (actual, spec) in args.iter().zip(&in_args) {
+                        ensure!(
+                            actual.dtype == spec.encoding,
+                            "{ctx}: kernel `{other}` arg `{}` dtype mismatch: expected `{}`, found `{}`",
+                            spec.name,
+                            spec.encoding,
+                            actual.dtype
+                        );
+                    }
+                    let mut outs = Vec::with_capacity(out_args.len());
+                    for o in out_args {
+                        let shape = o.shape.clone().unwrap_or_else(|| {
+                            args.first()
+                                .map_or_else(|| vec![DimExpr::Const(1)], |a| a.shape.clone())
+                        });
+                        outs.push(TensorType::new(shape, o.encoding));
+                    }
+                    return Ok(outs);
                 }
-                let mut outs = Vec::with_capacity(out_args.len());
-                for o in out_args {
-                    let shape = o.shape.clone().unwrap_or_else(|| {
-                        args.first()
-                            .map_or_else(|| vec![DimExpr::Const(1)], |a| a.shape.clone())
-                    });
-                    outs.push(TensorType::new(shape, o.encoding));
-                }
-                return Ok(outs);
             }
             bail!("{ctx}: unknown graph operator or kernel `{other}`");
         }

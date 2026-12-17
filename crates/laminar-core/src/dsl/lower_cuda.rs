@@ -880,6 +880,15 @@ fn emit_cuda_body(
             *out_enc,
             program,
         ),
+        KernelBody::TileProgram(tp) => super::lower_tile_cuda::emit_tile_program_cuda(
+            src,
+            entry_symbol,
+            tp,
+            program,
+            arch,
+            is_sm89,
+            pdl_enabled,
+        ),
         KernelBody::Custom(custom) => {
             if custom.resolve_target(arch).is_none()
                 && let Some(fallback) = &custom.fallback_op

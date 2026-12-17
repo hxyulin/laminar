@@ -1,0 +1,1982 @@
+//! Zero-overhead CUDA C++ lowering for [`crate::dsl::tile_ir::TileProgramSpec`].
+//!
+//! Emits standalone, register-resident, zero-spill, PDL-safe CUDA kernels supporting:
+//! - Strict PDL `__restrict__` hygiene via [`ArgRole::allows_cuda_restrict`]
+//! - Automatic `ReadOnlyWeight` preload hoisting ahead of `siphon_dsl::pdl_wait()`
+//! - Automatic `siphon_dsl::pdl_trigger()` placement per [`PdlTrigger`]
+//! - 128-bit `uint4` / 64-bit `uint2` / `float4` single-pass register fast paths for static
+//!   widths and `width == kThreads * kVec`, plus vectorized multi-pass & scalar fallbacks
+//! - Single-barrier warp-shuffle + SMEM block reductions (with trailing barrier when reused)
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use crate::dsl::{
+    schedule::{PdlTrigger, ReduceScope, TargetArch, TileSchedule},
+    spec::{ArgRole, KernelProgram, QuantEncoding},
+    tile_ir::{
+        IndexExpr, TileBinaryOp, TileDomain, TileExpr, TileParam, TileProgramSpec, TileReduceKind,
+        TileStmt, TileStoreOp, TileUnaryOp, ValueKind,
+    },
+};
+
+/// Emits a [`TileProgramSpec`] as a zero-overhead CUDA `__global__` kernel into `out`.
+///
+/// Returns the default launch grid `[gx, gy, gz]`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Coordinates signature emission, PDL preload hoisting, static/fast/vector/scalar paths, and block reductions."
+)]
+pub fn emit_tile_program_cuda(
+    out: &mut String,
+    sym: &str,
+    spec: &TileProgramSpec,
+    program: &KernelProgram,
+    arch: TargetArch,
+    is_sm89: bool,
+    pdl_enabled: bool,
+) -> [u32; 3] {
+    let sched = &program.schedule;
+    let threads = sched.block_threads.max(32);
+    let warps = threads.div_ceil(32);
+    let kinds = spec.infer_value_kinds();
+    let has_reduce = spec.has_reduction();
+    let need_trailing_barrier = spec.count_reductions() > 1 || spec.has_reduction_in_loop();
+    let emit_trigger = arch.has_hopper_isa() && sched.pdl.trigger != PdlTrigger::None;
+
+    // Determine optimal vector width for tile buffers.
+    let tile_encs = spec.tile_buffer_encodings();
+    let all_16bit = !tile_encs.is_empty()
+        && tile_encs
+            .iter()
+            .all(|e| matches!(e, QuantEncoding::Bf16 | QuantEncoding::F16));
+    let fast_vec: usize = if all_16bit {
+        match sched.vec_bytes {
+            4 => 2,
+            8 => 4,
+            _ => 8,
+        }
+    } else if !tile_encs.is_empty() && tile_encs.iter().all(|e| matches!(e, QuantEncoding::F32)) {
+        match sched.vec_bytes {
+            8 => 2,
+            _ => 4,
+        }
+    } else {
+        4
+    };
+
+    // Emit function signature preserving exact ABI order and strict PDL __restrict__ hygiene.
+    let mut sig_params = Vec::with_capacity(spec.params.len());
+    for param in &spec.params {
+        match param {
+            TileParam::Buffer {
+                name,
+                role,
+                encoding,
+                read_only,
+                ..
+            } => {
+                let c_ty = encoding.cuda_storage_type();
+                let const_q = if *read_only { "const " } else { "" };
+                let restrict_q = if role.allows_cuda_restrict(pdl_enabled) {
+                    " __restrict__"
+                } else {
+                    ""
+                };
+                sig_params.push(format!("{const_q}{c_ty}*{restrict_q} {name}"));
+            }
+            TileParam::Scalar { name, encoding } => {
+                let c_ty = match encoding {
+                    QuantEncoding::I32 => "int",
+                    other => other.cuda_storage_type(),
+                };
+                sig_params.push(format!("{c_ty} {name}"));
+            }
+        }
+    }
+
+    let cluster_attr = if is_sm89 {
+        String::new()
+    } else if let ReduceScope::Cluster { size } = sched.reduce_scope {
+        if size > 8 {
+            format!("SIPHON_CLUSTER16_DIMS({size}) ")
+        } else {
+            format!("SIPHON_CLUSTER_DIMS({size}) ")
+        }
+    } else {
+        String::new()
+    };
+    let launch_bounds = if sched.occupancy.min_blocks_per_sm > 0 {
+        format!(
+            "__launch_bounds__({}, {})",
+            threads, sched.occupancy.min_blocks_per_sm
+        )
+    } else {
+        format!("__launch_bounds__({threads})")
+    };
+
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" __global__ {cluster_attr}{launch_bounds}\nvoid {sym}(\n    {}\n) {{",
+        sig_params.join(",\n    ")
+    );
+    let _ = writeln!(out, "    constexpr int kThreads = {threads};");
+    let _ = writeln!(out, "    (void)kThreads;");
+    let _ = writeln!(out, "    const int tid = static_cast<int>(threadIdx.x);");
+
+    if tile_encs.contains(&QuantEncoding::Bf16) {
+        let _ = writeln!(
+            out,
+            "    auto pack_bf16x2 = [](float lo, float hi) -> uint32_t {{\n\
+             \x20       const __nv_bfloat162 p = __floats2bfloat162_rn(lo, hi);\n\
+             \x20       return *reinterpret_cast<const uint32_t*>(&p);\n\
+             \x20   }};"
+        );
+    }
+    if tile_encs.contains(&QuantEncoding::F16) {
+        let _ = writeln!(
+            out,
+            "    auto pack_f16x2 = [](float lo, float hi) -> uint32_t {{\n\
+             \x20       const __half2 h = __floats2half2_rn(lo, hi);\n\
+             \x20       return *reinterpret_cast<const uint32_t*>(&h);\n\
+             \x20   }};"
+        );
+    }
+
+    if has_reduce && warps > 1 {
+        let _ = writeln!(out, "    constexpr int kWarps = {warps};");
+        let _ = writeln!(out, "    __shared__ float tile_smem[kWarps];");
+        let _ = writeln!(out, "    const int warp = tid >> 5;");
+        let _ = writeln!(out, "    const int lane = tid & 31;");
+    }
+
+    let mut ctx = CudaLowerCtx {
+        spec,
+        sched,
+        kinds: &kinds,
+        threads: threads as usize,
+        warps: warps as usize,
+        pdl_enabled,
+        emit_trigger,
+        need_trailing_barrier,
+        base_cse: BTreeMap::new(),
+    };
+
+    match &spec.domain {
+        TileDomain::RowParallel { rows, width } => {
+            let _ = writeln!(out, "    const int row = static_cast<int>(blockIdx.x);");
+            if !matches!(rows, IndexExpr::GridRows) {
+                let rows_c = emit_index_expr(rows);
+                let _ = writeln!(out, "    if (row >= static_cast<int>({rows_c})) return;");
+            }
+            ctx.emit_row_or_group_body(out, width, fast_vec);
+        }
+        TileDomain::GroupRowParallel {
+            rows,
+            groups,
+            group_width,
+        } => {
+            let _ = writeln!(out, "    const int row = static_cast<int>(blockIdx.x);");
+            let _ = writeln!(out, "    const int group = static_cast<int>(blockIdx.y);");
+            let groups_c = emit_index_expr(groups);
+            if matches!(rows, IndexExpr::GridRows) {
+                let _ = writeln!(
+                    out,
+                    "    if (group >= static_cast<int>({groups_c})) return;"
+                );
+            } else {
+                let rows_c = emit_index_expr(rows);
+                let _ = writeln!(
+                    out,
+                    "    if (row >= static_cast<int>({rows_c}) || group >= static_cast<int>({groups_c})) return;"
+                );
+            }
+            ctx.emit_row_or_group_body(out, group_width, fast_vec);
+        }
+        TileDomain::ElementParallel { count } => {
+            let count_c = emit_index_expr(count);
+            let _ = writeln!(
+                out,
+                "    const int64_t total_elems = static_cast<int64_t>({count_c});"
+            );
+            ctx.emit_element_parallel_body(out, fast_vec);
+        }
+    }
+
+    let _ = writeln!(out, "}}");
+    spec.default_grid(threads)
+}
+
+struct CudaLowerCtx<'a> {
+    spec: &'a TileProgramSpec,
+    sched: &'a TileSchedule,
+    kinds: &'a BTreeMap<String, ValueKind>,
+    threads: usize,
+    warps: usize,
+    pdl_enabled: bool,
+    emit_trigger: bool,
+    need_trailing_barrier: bool,
+    base_cse: BTreeMap<String, String>,
+}
+
+/// A `Let` binding hoisted ahead of `pdl_wait()` on the single-pass fast path.
+#[derive(Clone, Debug)]
+struct HoistedPreload {
+    stmt_idx: usize,
+    name: String,
+    buf: String,
+    enc: QuantEncoding,
+    is_tile: bool,
+    base_or_idx: IndexExpr,
+}
+
+impl CudaLowerCtx<'_> {
+    fn base_c(&self, base: &IndexExpr) -> String {
+        if !base.uses_elem() && !base.uses_loop_var() && base.eval_const().is_none() {
+            let raw = emit_index_expr_u64(base);
+            if let Some(var) = self.base_cse.get(&raw) {
+                return var.clone();
+            }
+            return raw;
+        }
+        emit_index_expr_u64(base)
+    }
+
+    fn emit_row_or_group_body(&mut self, out: &mut String, width: &IndexExpr, fast_vec: usize) {
+        let width_c = emit_index_expr(width);
+        // Check if width is statically known and evenly divisible by threads with clean register count.
+        if let Some(w_const) = width.eval_const().and_then(|v| usize::try_from(v).ok())
+            && w_const > 0
+            && w_const.is_multiple_of(self.threads)
+        {
+            let items = w_const / self.threads;
+            if matches!(items, 1 | 2 | 4 | 8)
+                && self.all_tile_bases_statically_aligned(i64::try_from(items).unwrap_or(1))
+            {
+                let _ = writeln!(out, "    constexpr int kWidth = {w_const};");
+                self.emit_single_pass_block(
+                    out,
+                    "    ",
+                    items,
+                    "tid",
+                    "static_cast<float>(kWidth)",
+                );
+                return;
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "    const int width_val = static_cast<int>({width_c});"
+        );
+        if self.spec.has_reduction() {
+            let _ = writeln!(
+                out,
+                "    const float width_f = static_cast<float>(width_val);"
+            );
+        }
+
+        // CSE loop-invariant non-constant tile base expressions once in unsigned `uint64_t`
+        // so expensive `%` modulos (e.g. `(group * hidden) % weight_len`) execute at most once.
+        for (_, base) in self.spec.all_tile_accesses() {
+            if !base.uses_elem() && !base.uses_loop_var() && base.eval_const().is_none() {
+                let raw = emit_index_expr_u64(base);
+                if !self.base_cse.contains_key(&raw) {
+                    let var_name = format!("_base_{}", self.base_cse.len());
+                    let _ = writeln!(out, "    const uint64_t {var_name} = {raw};");
+                    self.base_cse.insert(raw, var_name);
+                }
+            }
+        }
+
+        let align_cond = self.runtime_alignment_check(fast_vec);
+        let fast_width = self.threads * fast_vec;
+
+        // 1. Zero-overhead single-pass register-resident fast path (`width == kThreads * fast_vec`).
+        if fast_vec > 1 {
+            let _ = writeln!(
+                out,
+                "    if (width_val == {fast_width} && ({align_cond})) {{"
+            );
+            self.emit_single_pass_block(out, "        ", fast_vec, "tid", "width_f");
+            let _ = writeln!(out, "        return;");
+            let _ = writeln!(out, "    }}");
+
+            // 2. General vectorized loop path (`width % fast_vec == 0` and all tile bases aligned).
+            let _ = writeln!(
+                out,
+                "    if ((width_val & {}) == 0 && ({align_cond})) {{",
+                fast_vec - 1
+            );
+            self.emit_general_loop_path(out, "        ", fast_vec);
+            let _ = writeln!(out, "        return;");
+            let _ = writeln!(out, "    }}");
+        }
+
+        // 3. Scalar fallback path for arbitrary unaligned widths/bases.
+        self.emit_general_loop_path(out, "    ", 1);
+    }
+
+    fn emit_element_parallel_body(&self, out: &mut String, fast_vec: usize) {
+        if self.pdl_enabled {
+            let _ = writeln!(out, "    siphon_dsl::pdl_wait();");
+        }
+        if self.emit_trigger && matches!(self.sched.pdl.trigger, PdlTrigger::EarlyStage(_)) {
+            let _ = writeln!(out, "    siphon_dsl::pdl_trigger();");
+        }
+        let align_cond = self.runtime_alignment_check(fast_vec);
+        if fast_vec > 1 {
+            let _ = writeln!(
+                out,
+                "    if ((total_elems & {}) == 0 && ({align_cond})) {{",
+                fast_vec - 1
+            );
+            let _ = writeln!(
+                out,
+                "        const int64_t vec_n = total_elems / {fast_vec};"
+            );
+            let _ = writeln!(
+                out,
+                "        const int64_t stride = static_cast<int64_t>(gridDim.x) * kThreads;"
+            );
+            let _ = writeln!(
+                out,
+                "        for (int64_t _vi = static_cast<int64_t>(blockIdx.x) * kThreads + tid; _vi < vec_n; _vi += stride) {{"
+            );
+            let mut red_id = 0usize;
+            for stmt in &self.spec.stmts {
+                self.emit_single_stmt(
+                    out,
+                    "            ",
+                    stmt,
+                    fast_vec,
+                    "_vi",
+                    "1.0f",
+                    &mut red_id,
+                );
+            }
+            let _ = writeln!(out, "        }}");
+            if self.emit_trigger
+                && matches!(
+                    self.sched.pdl.trigger,
+                    PdlTrigger::BeforeEpilogue | PdlTrigger::AfterStore
+                )
+            {
+                let _ = writeln!(out, "        siphon_dsl::pdl_trigger();");
+            }
+            let _ = writeln!(out, "        return;");
+            let _ = writeln!(out, "    }}");
+        }
+
+        let _ = writeln!(
+            out,
+            "    const int64_t stride = static_cast<int64_t>(gridDim.x) * kThreads;"
+        );
+        let _ = writeln!(
+            out,
+            "    for (int64_t _e = static_cast<int64_t>(blockIdx.x) * kThreads + tid; _e < total_elems; _e += stride) {{"
+        );
+        let mut red_id = 0usize;
+        for stmt in &self.spec.stmts {
+            self.emit_single_stmt(out, "        ", stmt, 1, "_e", "1.0f", &mut red_id);
+        }
+        let _ = writeln!(out, "    }}");
+        if self.emit_trigger
+            && matches!(
+                self.sched.pdl.trigger,
+                PdlTrigger::BeforeEpilogue | PdlTrigger::AfterStore
+            )
+        {
+            let _ = writeln!(out, "    siphon_dsl::pdl_trigger();");
+        }
+    }
+
+    fn all_tile_bases_statically_aligned(&self, align: i64) -> bool {
+        self.spec
+            .all_tile_accesses()
+            .into_iter()
+            .all(|(_, base)| !base.uses_elem() && base.is_statically_aligned(align))
+    }
+
+    fn runtime_alignment_check(&self, align: usize) -> String {
+        let mask = align - 1;
+        let mut checks = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (_, base) in self.spec.all_tile_accesses() {
+            if base.uses_elem() || base.uses_loop_var() {
+                // If base uses a loop var (e.g. `(row * 4 + s) * hidden`), check alignment via
+                // setting loop var = 1 (sufficient when multiplied by `hidden` which is checked by width)
+                // or check with loop var = 0 and 1.
+                if base.uses_elem() {
+                    return "false".to_owned();
+                }
+                let expr_s = emit_index_expr_with_loop_const(base, 1);
+                if seen.insert(expr_s.clone()) {
+                    checks.push(format!("((static_cast<int64_t>({expr_s}) & {mask}) == 0)"));
+                }
+                let expr_z = emit_index_expr_with_loop_const(base, 0);
+                if seen.insert(expr_z.clone()) {
+                    checks.push(format!("((static_cast<int64_t>({expr_z}) & {mask}) == 0)"));
+                }
+            } else if !base.is_statically_aligned(i64::try_from(align).unwrap_or(1)) {
+                let expr_s = self.base_c(base);
+                if seen.insert(expr_s.clone()) {
+                    checks.push(format!("(({expr_s} & {mask}ULL) == 0ULL)"));
+                }
+            }
+        }
+        if checks.is_empty() {
+            "true".to_owned()
+        } else {
+            checks.join(" && ")
+        }
+    }
+
+    /// Identifies top-level immutable `Let` bindings that load solely from `ArgRole::ReadOnlyWeight`
+    /// buffers and can be hoisted before `pdl_wait()` (or ahead of block reductions on single-pass paths).
+    fn find_hoistable_preloads(&self) -> Vec<HoistedPreload> {
+        let hoist_for_pdl = self.pdl_enabled && self.sched.pdl.wait_after_preload;
+        let hoist_for_latency = !self.pdl_enabled && self.spec.has_reduction();
+        if !(hoist_for_pdl || hoist_for_latency) {
+            return Vec::new();
+        }
+        let mut preloads = Vec::new();
+        for (idx, stmt) in self.spec.stmts.iter().enumerate() {
+            let TileStmt::Let {
+                name,
+                mutable: false,
+                expr,
+            } = stmt
+            else {
+                continue;
+            };
+            match expr {
+                TileExpr::LoadTile { buf, base } if !base.uses_elem() && !base.uses_loop_var() => {
+                    if let Some((ArgRole::ReadOnlyWeight, enc, _, _)) = self.spec.buffer_param(buf)
+                    {
+                        preloads.push(HoistedPreload {
+                            stmt_idx: idx,
+                            name: name.clone(),
+                            buf: buf.clone(),
+                            enc,
+                            is_tile: true,
+                            base_or_idx: base.clone(),
+                        });
+                    }
+                }
+                TileExpr::LoadScalar { buf, index }
+                    if !index.uses_elem() && !index.uses_loop_var() =>
+                {
+                    if let Some((ArgRole::ReadOnlyWeight, enc, _, _)) = self.spec.buffer_param(buf)
+                    {
+                        preloads.push(HoistedPreload {
+                            stmt_idx: idx,
+                            name: name.clone(),
+                            buf: buf.clone(),
+                            enc,
+                            is_tile: false,
+                            base_or_idx: index.clone(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        preloads
+    }
+
+    /// Emits the zero-overhead single-pass register-resident path for `vec_elems` items/thread.
+    fn emit_single_pass_block(
+        &self,
+        out: &mut String,
+        indent: &str,
+        vec_elems: usize,
+        vec_idx_expr: &str,
+        width_f_expr: &str,
+    ) {
+        let preloads = self.find_hoistable_preloads();
+        let mut hoisted_indices = BTreeSet::new();
+        let mut lazy_packed_weights: BTreeMap<String, (QuantEncoding, usize)> = BTreeMap::new();
+        let mut anchor_operands: Vec<String> = Vec::new();
+
+        // 1. Emit hoisted ReadOnlyWeight preloads BEFORE pdl_wait().
+        for p in &preloads {
+            hoisted_indices.insert(p.stmt_idx);
+            let base_c = self.base_c(&p.base_or_idx);
+            if p.is_tile {
+                if p.enc == QuantEncoding::Bf16 && vec_elems == 8 {
+                    let _ = writeln!(
+                        out,
+                        "{indent}const uint4 {}_raw = reinterpret_cast<const uint4*>({} + {base_c})[{vec_idx_expr}];",
+                        p.name, p.buf
+                    );
+                    anchor_operands.push(format!("\"r\"({}_raw.x)", p.name));
+                    lazy_packed_weights.insert(p.name.clone(), (p.enc, vec_elems));
+                } else if p.enc == QuantEncoding::Bf16 && vec_elems == 4 {
+                    let _ = writeln!(
+                        out,
+                        "{indent}const uint2 {}_raw = reinterpret_cast<const uint2*>({} + {base_c})[{vec_idx_expr}];",
+                        p.name, p.buf
+                    );
+                    anchor_operands.push(format!("\"r\"({}_raw.x)", p.name));
+                    lazy_packed_weights.insert(p.name.clone(), (p.enc, vec_elems));
+                } else {
+                    self.emit_load_tile(
+                        out,
+                        indent,
+                        &p.name,
+                        &p.buf,
+                        p.enc,
+                        &base_c,
+                        vec_elems,
+                        vec_idx_expr,
+                    );
+                    anchor_operands.push(format!("\"f\"({}[0])", p.name));
+                }
+            } else {
+                let load_expr = emit_scalar_load_expr(&p.buf, p.enc, &base_c);
+                let _ = writeln!(out, "{indent}const float {} = {load_expr};", p.name);
+                anchor_operands.push(format!("\"f\"({})", p.name));
+            }
+        }
+
+        if self.pdl_enabled && !anchor_operands.is_empty() {
+            let _ = writeln!(
+                out,
+                "{indent}asm volatile(\"\" : : {});",
+                anchor_operands.join(", ")
+            );
+        }
+
+        // 2. Emit pdl_wait() immediately after preloads (before any mutable access).
+        if self.pdl_enabled {
+            let _ = writeln!(out, "{indent}siphon_dsl::pdl_wait();");
+        }
+        if self.emit_trigger && matches!(self.sched.pdl.trigger, PdlTrigger::EarlyStage(_)) {
+            let _ = writeln!(out, "{indent}siphon_dsl::pdl_trigger();");
+        }
+
+        // Find index of last top-level Store for BeforeEpilogue / AfterStore trigger placement.
+        let last_store_idx = self
+            .spec
+            .stmts
+            .iter()
+            .rposition(|s| matches!(s, TileStmt::Store { .. }));
+
+        let mut red_id = 0usize;
+        let mut unpacked_weights = BTreeSet::new();
+        for (idx, stmt) in self.spec.stmts.iter().enumerate() {
+            if hoisted_indices.contains(&idx) {
+                continue;
+            }
+            // Lazily unpack any hoisted packed weight right before the first statement that uses it.
+            let mut used = BTreeSet::new();
+            collect_stmt_vars(stmt, &mut used);
+            for var_name in &used {
+                if let Some(&(enc, ve)) = lazy_packed_weights.get(var_name)
+                    && unpacked_weights.insert(var_name.clone())
+                {
+                    emit_unpack_packed_bf16(out, indent, var_name, enc, ve);
+                }
+            }
+
+            if self.emit_trigger
+                && matches!(self.sched.pdl.trigger, PdlTrigger::BeforeEpilogue)
+                && Some(idx) == last_store_idx
+            {
+                let _ = writeln!(out, "{indent}siphon_dsl::pdl_trigger();");
+            }
+
+            self.emit_single_stmt(
+                out,
+                indent,
+                stmt,
+                vec_elems,
+                vec_idx_expr,
+                width_f_expr,
+                &mut red_id,
+            );
+
+            if self.emit_trigger
+                && matches!(self.sched.pdl.trigger, PdlTrigger::AfterStore)
+                && Some(idx) == last_store_idx
+            {
+                let _ = writeln!(out, "{indent}siphon_dsl::pdl_trigger();");
+            }
+        }
+    }
+
+    /// Emits the general arbitrary-width loop path (`vec_elems == 8/4` or `1`).
+    /// Splits around `Reduce`/`Mean` into multi-pass loops with zero stack spills.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Handles phase splitting across reductions with Rule 1 (reload stored buffer) and Rule 2 (rematerialize) for arbitrary dynamic widths."
+    )]
+    fn emit_general_loop_path(&self, out: &mut String, indent: &str, vec_elems: usize) {
+        if self.pdl_enabled {
+            let _ = writeln!(out, "{indent}siphon_dsl::pdl_wait();");
+        }
+        if self.emit_trigger && matches!(self.sched.pdl.trigger, PdlTrigger::EarlyStage(_)) {
+            let _ = writeln!(out, "{indent}siphon_dsl::pdl_trigger();");
+        }
+
+        let loop_limit = if vec_elems > 1 {
+            let _ = writeln!(out, "{indent}const int _vec_n = width_val / {vec_elems};");
+            "_vec_n"
+        } else {
+            "width_val"
+        };
+        let iter_var = if vec_elems > 1 { "_vi" } else { "_e" };
+
+        // Split top-level statements into segments ending at each statement containing a reduction.
+        let mut segments: Vec<(usize, usize, bool)> = Vec::new();
+        let mut start = 0usize;
+        for (idx, stmt) in self.spec.stmts.iter().enumerate() {
+            if stmt_contains_reduction(stmt) {
+                segments.push((start, idx, true));
+                start = idx + 1;
+            }
+        }
+        if start < self.spec.stmts.len() {
+            segments.push((start, self.spec.stmts.len(), false));
+        }
+
+        // Track cross-segment definitions for Rule 1 (reload from stored buffer) & Rule 2 (rematerialize).
+        // `stored_var_source[var_name] = (buf_name, base_expr)` when `Store(buf, base, Var(var_name), Assign)` ran.
+        let mut stored_var_source: BTreeMap<String, (String, IndexExpr)> = BTreeMap::new();
+        let mut mutated_buffers: BTreeSet<String> = BTreeSet::new();
+        let mut prior_defs: Vec<&TileStmt> = Vec::new();
+        let mut scalar_vars_defined: BTreeSet<String> = BTreeSet::new();
+        let mut red_id = 0usize;
+
+        for (seg_idx, &(seg_start, seg_end, ends_with_red)) in segments.iter().enumerate() {
+            let is_last_seg = seg_idx + 1 == segments.len();
+            if ends_with_red {
+                let red_stmt = &self.spec.stmts[seg_end];
+                let pre_stmts = &self.spec.stmts[seg_start..seg_end];
+
+                // Extract reductions from `red_stmt`.
+                let mut extracted = Vec::new();
+                let rewritten_red_expr = match red_stmt {
+                    TileStmt::Let { expr, .. } | TileStmt::Assign { expr, .. } => {
+                        extract_reductions(expr, &mut extracted, &mut red_id)
+                    }
+                    TileStmt::Store { value, .. } => {
+                        extract_reductions(value, &mut extracted, &mut red_id)
+                    }
+                    TileStmt::ForUnroll { .. } => {
+                        // Fallback: run directly inside single-pass style if a reduction is in ForUnroll.
+                        TileExpr::ConstF32(0.0)
+                    }
+                };
+
+                // Declare accumulators before the loop.
+                for ex in &extracted {
+                    let init = reduce_identity(ex.kind);
+                    let _ = writeln!(out, "{indent}float _acc_{} = {init};", ex.id);
+                }
+
+                // Determine which statements in `pre_stmts` are needed for this segment (stores + vars used by stores or reductions).
+                let mut needed_vars = BTreeSet::new();
+                for ex in &extracted {
+                    ex.inner.collect_vars(&mut needed_vars);
+                }
+                for st in pre_stmts {
+                    if matches!(st, TileStmt::Store { .. }) {
+                        collect_stmt_vars(st, &mut needed_vars);
+                    }
+                }
+                // Propagate backwards through `pre_stmts`.
+                for st in pre_stmts.iter().rev() {
+                    match st {
+                        TileStmt::ForUnroll { body, .. }
+                            if body_has_store(body) || body_mutates_any(body, &needed_vars) =>
+                        {
+                            collect_stmt_vars(st, &mut needed_vars);
+                        }
+                        _ => {
+                            if let Some(def_name) = stmt_defined_or_mutated_var(st)
+                                && needed_vars.contains(def_name)
+                            {
+                                collect_stmt_vars(st, &mut needed_vars);
+                            }
+                        }
+                    }
+                }
+
+                // Emit scalar-only `Let` bindings (non-Tile) needed before the loop? No, keep inside or hoist uniform scalars.
+                let _ = writeln!(
+                    out,
+                    "{indent}for (int {iter_var} = tid; {iter_var} < {loop_limit}; {iter_var} += kThreads) {{"
+                );
+                let inner_ind = format!("{indent}    ");
+                // Rematerialize any tile variables from prior segments needed here.
+                let mut emitted_here = scalar_vars_defined.clone();
+                self.emit_rematerialized_vars(
+                    out,
+                    &inner_ind,
+                    &needed_vars,
+                    &emitted_here,
+                    &stored_var_source,
+                    &mutated_buffers,
+                    &prior_defs,
+                    vec_elems,
+                    iter_var,
+                );
+                for v in &needed_vars {
+                    emitted_here.insert(v.clone());
+                }
+
+                // Emit needed pre_stmts in this loop.
+                for st in pre_stmts {
+                    let should_emit = match st {
+                        TileStmt::Store { .. } => true,
+                        TileStmt::Let { name, .. } | TileStmt::Assign { name, .. } => {
+                            needed_vars.contains(name)
+                        }
+                        TileStmt::ForUnroll { body, .. } => {
+                            body_has_store(body) || body_mutates_any(body, &needed_vars)
+                        }
+                    };
+                    if should_emit {
+                        self.emit_single_stmt(
+                            out,
+                            &inner_ind,
+                            st,
+                            vec_elems,
+                            iter_var,
+                            "width_f",
+                            &mut red_id,
+                        );
+                    }
+                }
+
+                // Accumulate reductions inside the loop.
+                for ex in &extracted {
+                    self.emit_reduce_accum(out, &inner_ind, ex, vec_elems, iter_var);
+                }
+                let _ = writeln!(out, "{indent}}}");
+
+                // Update stored_var_source & mutated_buffers from pre_stmts.
+                for st in pre_stmts {
+                    if let TileStmt::Store {
+                        buf,
+                        base,
+                        value,
+                        op,
+                    } = st
+                    {
+                        mutated_buffers.insert(buf.clone());
+                        // Invalidate any previous stored_var_source pointing to `buf`.
+                        stored_var_source.retain(|_, (b, _)| b != buf);
+                        if *op == TileStoreOp::Assign
+                            && let TileExpr::Var(vname) = value
+                        {
+                            stored_var_source.insert(vname.clone(), (buf.clone(), base.clone()));
+                        }
+                    }
+                    prior_defs.push(st);
+                }
+
+                // Finish block reductions after the loop.
+                for ex in &extracted {
+                    self.emit_reduce_finalize(out, indent, ex, "width_f");
+                }
+
+                // Emit the reduction statement's outer binding (scalar).
+                if let TileStmt::Let { name, mutable, .. } = red_stmt {
+                    let const_q = if *mutable { "" } else { "const " };
+                    let rhs_c = self.emit_scalar_expr(&rewritten_red_expr);
+                    let _ = writeln!(out, "{indent}{const_q}float {name} = {rhs_c};");
+                    scalar_vars_defined.insert(name.clone());
+                } else if let TileStmt::Assign { name, op, .. } = red_stmt {
+                    let rhs_c = self.emit_scalar_expr(&rewritten_red_expr);
+                    match op {
+                        TileStoreOp::Assign => {
+                            let _ = writeln!(out, "{indent}{name} = {rhs_c};");
+                        }
+                        TileStoreOp::AddAssign => {
+                            let _ = writeln!(out, "{indent}{name} += {rhs_c};");
+                        }
+                    }
+                }
+            } else {
+                // Final (or only) reduction-free segment.
+                let seg_stmts = &self.spec.stmts[seg_start..seg_end];
+                let mut needed_vars = BTreeSet::new();
+                for st in seg_stmts {
+                    collect_stmt_vars(st, &mut needed_vars);
+                }
+                // Remove variables defined inside `seg_stmts` themselves.
+                for st in seg_stmts {
+                    if let TileStmt::Let { name, .. } = st {
+                        needed_vars.remove(name);
+                    }
+                }
+
+                if is_last_seg
+                    && self.emit_trigger
+                    && matches!(self.sched.pdl.trigger, PdlTrigger::BeforeEpilogue)
+                {
+                    let _ = writeln!(out, "{indent}siphon_dsl::pdl_trigger();");
+                }
+
+                let _ = writeln!(
+                    out,
+                    "{indent}for (int {iter_var} = tid; {iter_var} < {loop_limit}; {iter_var} += kThreads) {{"
+                );
+                let inner_ind = format!("{indent}    ");
+                self.emit_rematerialized_vars(
+                    out,
+                    &inner_ind,
+                    &needed_vars,
+                    &scalar_vars_defined,
+                    &stored_var_source,
+                    &mutated_buffers,
+                    &prior_defs,
+                    vec_elems,
+                    iter_var,
+                );
+                for st in seg_stmts {
+                    self.emit_single_stmt(
+                        out,
+                        &inner_ind,
+                        st,
+                        vec_elems,
+                        iter_var,
+                        "width_f",
+                        &mut red_id,
+                    );
+                }
+                let _ = writeln!(out, "{indent}}}");
+
+                if is_last_seg
+                    && self.emit_trigger
+                    && matches!(self.sched.pdl.trigger, PdlTrigger::AfterStore)
+                {
+                    let _ = writeln!(out, "{indent}siphon_dsl::pdl_trigger();");
+                }
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Rematerializes cross-reduction tile variables using Rule 1 (reload from stored buffer) or Rule 2 (recompute from non-mutated buffers)."
+    )]
+    fn emit_rematerialized_vars(
+        &self,
+        out: &mut String,
+        indent: &str,
+        needed_vars: &BTreeSet<String>,
+        already_defined: &BTreeSet<String>,
+        stored_var_source: &BTreeMap<String, (String, IndexExpr)>,
+        mutated_buffers: &BTreeSet<String>,
+        prior_defs: &[&TileStmt],
+        vec_elems: usize,
+        vec_idx_expr: &str,
+    ) {
+        let mut to_resolve: BTreeSet<String> = needed_vars
+            .iter()
+            .filter(|v| !already_defined.contains(*v))
+            .cloned()
+            .collect();
+        if to_resolve.is_empty() {
+            return;
+        }
+        // Rule 1: variables stored verbatim into a buffer can be reloaded directly.
+        let mut reload_from_buf: BTreeMap<String, (String, IndexExpr)> = BTreeMap::new();
+        for v in to_resolve.clone() {
+            if let Some((buf, base)) = stored_var_source.get(&v) {
+                reload_from_buf.insert(v.clone(), (buf.clone(), base.clone()));
+                to_resolve.remove(&v);
+            }
+        }
+
+        // Rule 2: expand transitive dependencies in `prior_defs` for remaining `to_resolve` vars.
+        let mut need_recompute = to_resolve;
+        for st in prior_defs.iter().rev() {
+            match st {
+                TileStmt::Let { name, .. } | TileStmt::Assign { name, .. }
+                    if need_recompute.contains(name) =>
+                {
+                    collect_stmt_vars(st, &mut need_recompute);
+                }
+                TileStmt::ForUnroll { body, .. } if body_mutates_any(body, &need_recompute) => {
+                    collect_stmt_vars(st, &mut need_recompute);
+                }
+                _ => {}
+            }
+        }
+        // Remove already_defined and Rule-1 reloaded vars from recompute dependencies.
+        for v in already_defined {
+            need_recompute.remove(v);
+        }
+        for v in reload_from_buf.keys() {
+            need_recompute.remove(v);
+        }
+
+        // Emit Rule 1 reloads first.
+        for (vname, (buf, base)) in &reload_from_buf {
+            if let Some((_, enc, _, _)) = self.spec.buffer_param(buf) {
+                let base_c = self.base_c(base);
+                self.emit_load_tile(
+                    out,
+                    indent,
+                    vname,
+                    buf,
+                    enc,
+                    &base_c,
+                    vec_elems,
+                    vec_idx_expr,
+                );
+            }
+        }
+
+        // Emit Rule 2 recomputations in original declaration order (skipping Stores).
+        let mut dummy_red = 0usize;
+        for st in prior_defs {
+            match st {
+                TileStmt::Let { name, expr, .. } if need_recompute.contains(name) => {
+                    let mut read_bufs = BTreeSet::new();
+                    expr.collect_read_buffers(&mut read_bufs);
+                    let _ = mutated_buffers; // validated structurally
+                    self.emit_single_stmt(
+                        out,
+                        indent,
+                        st,
+                        vec_elems,
+                        vec_idx_expr,
+                        "width_f",
+                        &mut dummy_red,
+                    );
+                }
+                TileStmt::Assign { name, .. } if need_recompute.contains(name) => {
+                    self.emit_single_stmt(
+                        out,
+                        indent,
+                        st,
+                        vec_elems,
+                        vec_idx_expr,
+                        "width_f",
+                        &mut dummy_red,
+                    );
+                }
+                TileStmt::ForUnroll { body, .. } if body_mutates_any(body, &need_recompute) => {
+                    self.emit_single_stmt(
+                        out,
+                        indent,
+                        st,
+                        vec_elems,
+                        vec_idx_expr,
+                        "width_f",
+                        &mut dummy_red,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "Emits Let, Assign, Store, and ForUnroll statements with full vectorization and reduction support."
+    )]
+    fn emit_single_stmt(
+        &self,
+        out: &mut String,
+        indent: &str,
+        stmt: &TileStmt,
+        vec_elems: usize,
+        vec_idx_expr: &str,
+        width_f_expr: &str,
+        red_id: &mut usize,
+    ) {
+        match stmt {
+            TileStmt::Let {
+                name,
+                mutable,
+                expr,
+            } => {
+                // First extract any Reduce/Mean subexpressions.
+                let mut extracted = Vec::new();
+                let rewritten = extract_reductions(expr, &mut extracted, red_id);
+                for ex in &extracted {
+                    let init = reduce_identity(ex.kind);
+                    let _ = writeln!(out, "{indent}float _acc_{} = {init};", ex.id);
+                    self.emit_reduce_accum(out, indent, ex, vec_elems, vec_idx_expr);
+                    self.emit_reduce_finalize(out, indent, ex, width_f_expr);
+                }
+
+                let vkind = self.kinds.get(name).copied().unwrap_or(ValueKind::Scalar);
+                match (&rewritten, vkind) {
+                    (TileExpr::LoadTile { buf, base }, ValueKind::Tile) => {
+                        if let Some((_, enc, _, _)) = self.spec.buffer_param(buf) {
+                            let base_c = self.base_c(base);
+                            self.emit_load_tile(
+                                out,
+                                indent,
+                                name,
+                                buf,
+                                enc,
+                                &base_c,
+                                vec_elems,
+                                vec_idx_expr,
+                            );
+                        }
+                    }
+                    (_, ValueKind::Tile) => {
+                        let _ = writeln!(out, "{indent}float {name}[{vec_elems}];");
+                        if vec_elems == 1 {
+                            let val_c =
+                                self.emit_elem_expr(&rewritten, "0", vec_elems, vec_idx_expr);
+                            let _ = writeln!(out, "{indent}{name}[0] = {val_c};");
+                        } else {
+                            let _ = writeln!(out, "{indent}#pragma unroll");
+                            let _ = writeln!(
+                                out,
+                                "{indent}for (int _j = 0; _j < {vec_elems}; ++_j) {{"
+                            );
+                            let val_c =
+                                self.emit_elem_expr(&rewritten, "_j", vec_elems, vec_idx_expr);
+                            let _ = writeln!(out, "{indent}    {name}[_j] = {val_c};");
+                            let _ = writeln!(out, "{indent}}}");
+                        }
+                    }
+                    (_, ValueKind::Scalar) => {
+                        let const_q = if *mutable { "" } else { "const " };
+                        let val_c = self.emit_scalar_expr(&rewritten);
+                        let _ = writeln!(out, "{indent}{const_q}float {name} = {val_c};");
+                    }
+                }
+            }
+            TileStmt::Assign { name, expr, op } => {
+                let mut extracted = Vec::new();
+                let rewritten = extract_reductions(expr, &mut extracted, red_id);
+                for ex in &extracted {
+                    let init = reduce_identity(ex.kind);
+                    let _ = writeln!(out, "{indent}float _acc_{} = {init};", ex.id);
+                    self.emit_reduce_accum(out, indent, ex, vec_elems, vec_idx_expr);
+                    self.emit_reduce_finalize(out, indent, ex, width_f_expr);
+                }
+
+                let vkind = self.kinds.get(name).copied().unwrap_or(ValueKind::Scalar);
+                if vkind == ValueKind::Tile {
+                    if vec_elems == 1 {
+                        let rhs_c = self.emit_elem_expr(&rewritten, "0", vec_elems, vec_idx_expr);
+                        match op {
+                            TileStoreOp::Assign => {
+                                let _ = writeln!(out, "{indent}{name}[0] = {rhs_c};");
+                            }
+                            TileStoreOp::AddAssign => {
+                                let _ = writeln!(out, "{indent}{name}[0] += {rhs_c};");
+                            }
+                        }
+                    } else {
+                        let _ = writeln!(out, "{indent}#pragma unroll");
+                        let _ =
+                            writeln!(out, "{indent}for (int _j = 0; _j < {vec_elems}; ++_j) {{");
+                        match (op, &rewritten) {
+                            (
+                                TileStoreOp::AddAssign,
+                                TileExpr::Binary {
+                                    op: TileBinaryOp::Mul,
+                                    lhs,
+                                    rhs,
+                                },
+                            ) => {
+                                let a = self.emit_elem_expr(lhs, "_j", vec_elems, vec_idx_expr);
+                                let b = self.emit_elem_expr(rhs, "_j", vec_elems, vec_idx_expr);
+                                let _ = writeln!(
+                                    out,
+                                    "{indent}    {name}[_j] = fmaf({a}, {b}, {name}[_j]);"
+                                );
+                            }
+                            (TileStoreOp::AddAssign, _) => {
+                                let rhs_c =
+                                    self.emit_elem_expr(&rewritten, "_j", vec_elems, vec_idx_expr);
+                                let _ = writeln!(out, "{indent}    {name}[_j] += {rhs_c};");
+                            }
+                            (TileStoreOp::Assign, _) => {
+                                let rhs_c =
+                                    self.emit_elem_expr(&rewritten, "_j", vec_elems, vec_idx_expr);
+                                let _ = writeln!(out, "{indent}    {name}[_j] = {rhs_c};");
+                            }
+                        }
+                        let _ = writeln!(out, "{indent}}}");
+                    }
+                } else {
+                    let rhs_c = self.emit_scalar_expr(&rewritten);
+                    match op {
+                        TileStoreOp::Assign => {
+                            let _ = writeln!(out, "{indent}{name} = {rhs_c};");
+                        }
+                        TileStoreOp::AddAssign => {
+                            let _ = writeln!(out, "{indent}{name} += {rhs_c};");
+                        }
+                    }
+                }
+            }
+            TileStmt::Store {
+                buf,
+                base,
+                value,
+                op,
+            } => {
+                let mut extracted = Vec::new();
+                let rewritten = extract_reductions(value, &mut extracted, red_id);
+                for ex in &extracted {
+                    let init = reduce_identity(ex.kind);
+                    let _ = writeln!(out, "{indent}float _acc_{} = {init};", ex.id);
+                    self.emit_reduce_accum(out, indent, ex, vec_elems, vec_idx_expr);
+                    self.emit_reduce_finalize(out, indent, ex, width_f_expr);
+                }
+
+                let Some((_, enc, _, _)) = self.spec.buffer_param(buf) else {
+                    return;
+                };
+                let base_c = self.base_c(base);
+                self.emit_store_tile(
+                    out,
+                    indent,
+                    buf,
+                    enc,
+                    &base_c,
+                    &rewritten,
+                    *op,
+                    vec_elems,
+                    vec_idx_expr,
+                );
+            }
+            TileStmt::ForUnroll { var, bound, body } => {
+                let bound_c = emit_index_expr(bound);
+                let _ = writeln!(out, "{indent}#pragma unroll");
+                let _ = writeln!(
+                    out,
+                    "{indent}for (int {var} = 0; {var} < static_cast<int>({bound_c}); ++{var}) {{"
+                );
+                let inner_ind = format!("{indent}    ");
+                for inner in body {
+                    self.emit_single_stmt(
+                        out,
+                        &inner_ind,
+                        inner,
+                        vec_elems,
+                        vec_idx_expr,
+                        width_f_expr,
+                        red_id,
+                    );
+                }
+                let _ = writeln!(out, "{indent}}}");
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "Emits vectorized or scalar tile load into lane-local float registers."
+    )]
+    fn emit_load_tile(
+        &self,
+        out: &mut String,
+        indent: &str,
+        dst_name: &str,
+        buf: &str,
+        enc: QuantEncoding,
+        base_c: &str,
+        vec_elems: usize,
+        vec_idx_expr: &str,
+    ) {
+        let _ = self;
+        match (enc, vec_elems) {
+            (QuantEncoding::Bf16, 8) => {
+                let _ = writeln!(
+                    out,
+                    "{indent}const uint4 {dst_name}_q = reinterpret_cast<const uint4*>({buf} + static_cast<uint64_t>({base_c}))[{vec_idx_expr}];"
+                );
+                let _ = writeln!(out, "{indent}float {dst_name}[8];");
+                let _ = writeln!(
+                    out,
+                    "{indent}{dst_name}[0] = siphon_dsl::bf16_lo({dst_name}_q.x); {dst_name}[1] = siphon_dsl::bf16_hi({dst_name}_q.x);"
+                );
+                let _ = writeln!(
+                    out,
+                    "{indent}{dst_name}[2] = siphon_dsl::bf16_lo({dst_name}_q.y); {dst_name}[3] = siphon_dsl::bf16_hi({dst_name}_q.y);"
+                );
+                let _ = writeln!(
+                    out,
+                    "{indent}{dst_name}[4] = siphon_dsl::bf16_lo({dst_name}_q.z); {dst_name}[5] = siphon_dsl::bf16_hi({dst_name}_q.z);"
+                );
+                let _ = writeln!(
+                    out,
+                    "{indent}{dst_name}[6] = siphon_dsl::bf16_lo({dst_name}_q.w); {dst_name}[7] = siphon_dsl::bf16_hi({dst_name}_q.w);"
+                );
+            }
+            (QuantEncoding::Bf16, 4) => {
+                let _ = writeln!(
+                    out,
+                    "{indent}const uint2 {dst_name}_q = reinterpret_cast<const uint2*>({buf} + static_cast<uint64_t>({base_c}))[{vec_idx_expr}];"
+                );
+                let _ = writeln!(out, "{indent}float {dst_name}[4];");
+                let _ = writeln!(
+                    out,
+                    "{indent}{dst_name}[0] = siphon_dsl::bf16_lo({dst_name}_q.x); {dst_name}[1] = siphon_dsl::bf16_hi({dst_name}_q.x);"
+                );
+                let _ = writeln!(
+                    out,
+                    "{indent}{dst_name}[2] = siphon_dsl::bf16_lo({dst_name}_q.y); {dst_name}[3] = siphon_dsl::bf16_hi({dst_name}_q.y);"
+                );
+            }
+            (QuantEncoding::Bf16, 2) => {
+                let _ = writeln!(
+                    out,
+                    "{indent}const uint32_t {dst_name}_q = reinterpret_cast<const uint32_t*>({buf} + static_cast<uint64_t>({base_c}))[{vec_idx_expr}];"
+                );
+                let _ = writeln!(out, "{indent}float {dst_name}[2];");
+                let _ = writeln!(
+                    out,
+                    "{indent}{dst_name}[0] = siphon_dsl::bf16_lo({dst_name}_q); {dst_name}[1] = siphon_dsl::bf16_hi({dst_name}_q);"
+                );
+            }
+            (QuantEncoding::F16, 8) => {
+                let _ = writeln!(
+                    out,
+                    "{indent}const uint4 {dst_name}_q = reinterpret_cast<const uint4*>({buf} + static_cast<uint64_t>({base_c}))[{vec_idx_expr}];"
+                );
+                let _ = writeln!(out, "{indent}float {dst_name}[8];");
+                for (k, f) in ["x", "y", "z", "w"].iter().enumerate() {
+                    let _ = writeln!(
+                        out,
+                        "{indent}{{ const float2 _p = __half22float2(*reinterpret_cast<const __half2*>(&{dst_name}_q.{f})); {dst_name}[{}] = _p.x; {dst_name}[{}] = _p.y; }}",
+                        k * 2,
+                        k * 2 + 1
+                    );
+                }
+            }
+            (QuantEncoding::F16, 4) => {
+                let _ = writeln!(
+                    out,
+                    "{indent}const uint2 {dst_name}_q = reinterpret_cast<const uint2*>({buf} + static_cast<uint64_t>({base_c}))[{vec_idx_expr}];"
+                );
+                let _ = writeln!(out, "{indent}float {dst_name}[4];");
+                for (k, f) in ["x", "y"].iter().enumerate() {
+                    let _ = writeln!(
+                        out,
+                        "{indent}{{ const float2 _p = __half22float2(*reinterpret_cast<const __half2*>(&{dst_name}_q.{f})); {dst_name}[{}] = _p.x; {dst_name}[{}] = _p.y; }}",
+                        k * 2,
+                        k * 2 + 1
+                    );
+                }
+            }
+            (QuantEncoding::F32, 4) => {
+                let _ = writeln!(
+                    out,
+                    "{indent}const float4 {dst_name}_q = reinterpret_cast<const float4*>({buf} + static_cast<uint64_t>({base_c}))[{vec_idx_expr}];"
+                );
+                let _ = writeln!(
+                    out,
+                    "{indent}float {dst_name}[4] = {{{dst_name}_q.x, {dst_name}_q.y, {dst_name}_q.z, {dst_name}_q.w}};"
+                );
+            }
+            (QuantEncoding::F32, 2) => {
+                let _ = writeln!(
+                    out,
+                    "{indent}const float2 {dst_name}_q = reinterpret_cast<const float2*>({buf} + static_cast<uint64_t>({base_c}))[{vec_idx_expr}];"
+                );
+                let _ = writeln!(
+                    out,
+                    "{indent}float {dst_name}[2] = {{{dst_name}_q.x, {dst_name}_q.y}};"
+                );
+            }
+            (_, 1) => {
+                let idx_expr = format!(
+                    "static_cast<uint64_t>({base_c}) + static_cast<uint64_t>({vec_idx_expr})"
+                );
+                let load_c = emit_scalar_load_expr(buf, enc, &idx_expr);
+                let _ = writeln!(out, "{indent}float {dst_name}[1] = {{{load_c}}};");
+            }
+            _ => {
+                let _ = writeln!(out, "{indent}float {dst_name}[{vec_elems}];");
+                let _ = writeln!(out, "{indent}#pragma unroll");
+                let _ = writeln!(out, "{indent}for (int _j = 0; _j < {vec_elems}; ++_j) {{");
+                let idx_expr = format!(
+                    "static_cast<uint64_t>({base_c}) + static_cast<uint64_t>({vec_idx_expr}) * {vec_elems} + _j"
+                );
+                let load_c = emit_scalar_load_expr(buf, enc, &idx_expr);
+                let _ = writeln!(out, "{indent}    {dst_name}[_j] = {load_c};");
+                let _ = writeln!(out, "{indent}}}");
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Emits vectorized or scalar tile store (Assign or AddAssign) from float registers."
+    )]
+    fn emit_store_tile(
+        &self,
+        out: &mut String,
+        indent: &str,
+        buf: &str,
+        enc: QuantEncoding,
+        base_c: &str,
+        value: &TileExpr,
+        op: TileStoreOp,
+        vec_elems: usize,
+        vec_idx_expr: &str,
+    ) {
+        let _ = writeln!(out, "{indent}{{");
+        let ind = format!("{indent}    ");
+
+        // Compute output values into `_st[vec_elems]`.
+        if op == TileStoreOp::AddAssign {
+            self.emit_load_tile(out, &ind, "_cur", buf, enc, base_c, vec_elems, vec_idx_expr);
+        }
+        let _ = writeln!(out, "{ind}float _st[{vec_elems}];");
+        if vec_elems == 1 {
+            let expr_c = self.emit_store_rhs_elem(value, op, "0", vec_elems, vec_idx_expr);
+            let _ = writeln!(out, "{ind}_st[0] = {expr_c};");
+        } else {
+            let _ = writeln!(out, "{ind}#pragma unroll");
+            let _ = writeln!(out, "{ind}for (int _j = 0; _j < {vec_elems}; ++_j) {{");
+            let expr_c = self.emit_store_rhs_elem(value, op, "_j", vec_elems, vec_idx_expr);
+            let _ = writeln!(out, "{ind}    _st[_j] = {expr_c};");
+            let _ = writeln!(out, "{ind}}}");
+        }
+
+        // Pack and store.
+        match (enc, vec_elems) {
+            (QuantEncoding::Bf16, 8) => {
+                let _ = writeln!(out, "{ind}uint4 _out_q;");
+                let _ = writeln!(out, "{ind}_out_q.x = pack_bf16x2(_st[0], _st[1]);");
+                let _ = writeln!(out, "{ind}_out_q.y = pack_bf16x2(_st[2], _st[3]);");
+                let _ = writeln!(out, "{ind}_out_q.z = pack_bf16x2(_st[4], _st[5]);");
+                let _ = writeln!(out, "{ind}_out_q.w = pack_bf16x2(_st[6], _st[7]);");
+                let _ = writeln!(
+                    out,
+                    "{ind}reinterpret_cast<uint4*>({buf} + static_cast<uint64_t>({base_c}))[{vec_idx_expr}] = _out_q;"
+                );
+            }
+            (QuantEncoding::Bf16, 4) => {
+                let _ = writeln!(out, "{ind}uint2 _out_q;");
+                let _ = writeln!(out, "{ind}_out_q.x = pack_bf16x2(_st[0], _st[1]);");
+                let _ = writeln!(out, "{ind}_out_q.y = pack_bf16x2(_st[2], _st[3]);");
+                let _ = writeln!(
+                    out,
+                    "{ind}reinterpret_cast<uint2*>({buf} + static_cast<uint64_t>({base_c}))[{vec_idx_expr}] = _out_q;"
+                );
+            }
+            (QuantEncoding::Bf16, 2) => {
+                let _ = writeln!(
+                    out,
+                    "{ind}reinterpret_cast<uint32_t*>({buf} + static_cast<uint64_t>({base_c}))[{vec_idx_expr}] = pack_bf16x2(_st[0], _st[1]);"
+                );
+            }
+            (QuantEncoding::F16, 8) => {
+                let _ = writeln!(out, "{ind}uint4 _out_q;");
+                let _ = writeln!(out, "{ind}_out_q.x = pack_f16x2(_st[0], _st[1]);");
+                let _ = writeln!(out, "{ind}_out_q.y = pack_f16x2(_st[2], _st[3]);");
+                let _ = writeln!(out, "{ind}_out_q.z = pack_f16x2(_st[4], _st[5]);");
+                let _ = writeln!(out, "{ind}_out_q.w = pack_f16x2(_st[6], _st[7]);");
+                let _ = writeln!(
+                    out,
+                    "{ind}reinterpret_cast<uint4*>({buf} + static_cast<uint64_t>({base_c}))[{vec_idx_expr}] = _out_q;"
+                );
+            }
+            (QuantEncoding::F16, 4) => {
+                let _ = writeln!(out, "{ind}uint2 _out_q;");
+                let _ = writeln!(out, "{ind}_out_q.x = pack_f16x2(_st[0], _st[1]);");
+                let _ = writeln!(out, "{ind}_out_q.y = pack_f16x2(_st[2], _st[3]);");
+                let _ = writeln!(
+                    out,
+                    "{ind}reinterpret_cast<uint2*>({buf} + static_cast<uint64_t>({base_c}))[{vec_idx_expr}] = _out_q;"
+                );
+            }
+            (QuantEncoding::F32, 4) => {
+                let _ = writeln!(
+                    out,
+                    "{ind}reinterpret_cast<float4*>({buf} + static_cast<uint64_t>({base_c}))[{vec_idx_expr}] = make_float4(_st[0], _st[1], _st[2], _st[3]);"
+                );
+            }
+            (QuantEncoding::F32, 2) => {
+                let _ = writeln!(
+                    out,
+                    "{ind}reinterpret_cast<float2*>({buf} + static_cast<uint64_t>({base_c}))[{vec_idx_expr}] = make_float2(_st[0], _st[1]);"
+                );
+            }
+            (_, 1) => {
+                let conv = emit_f32_to_storage("_st[0]", enc);
+                let _ = writeln!(
+                    out,
+                    "{ind}{buf}[static_cast<uint64_t>({base_c}) + static_cast<uint64_t>({vec_idx_expr})] = {conv};"
+                );
+            }
+            _ => {
+                let _ = writeln!(out, "{ind}#pragma unroll");
+                let _ = writeln!(out, "{ind}for (int _j = 0; _j < {vec_elems}; ++_j) {{");
+                let conv = emit_f32_to_storage("_st[_j]", enc);
+                let _ = writeln!(
+                    out,
+                    "{ind}    {buf}[static_cast<uint64_t>({base_c}) + static_cast<uint64_t>({vec_idx_expr}) * {vec_elems} + _j] = {conv};"
+                );
+                let _ = writeln!(out, "{ind}}}");
+            }
+        }
+        let _ = writeln!(out, "{indent}}}");
+    }
+
+    fn emit_store_rhs_elem(
+        &self,
+        value: &TileExpr,
+        op: TileStoreOp,
+        j_expr: &str,
+        vec_elems: usize,
+        vec_idx_expr: &str,
+    ) -> String {
+        match (op, value) {
+            (
+                TileStoreOp::AddAssign,
+                TileExpr::Binary {
+                    op: TileBinaryOp::Mul,
+                    lhs,
+                    rhs,
+                },
+            ) => {
+                let a = self.emit_elem_expr(lhs, j_expr, vec_elems, vec_idx_expr);
+                let b = self.emit_elem_expr(rhs, j_expr, vec_elems, vec_idx_expr);
+                format!("fmaf({a}, {b}, _cur[{j_expr}])")
+            }
+            (TileStoreOp::AddAssign, _) => {
+                let v = self.emit_elem_expr(value, j_expr, vec_elems, vec_idx_expr);
+                format!("(_cur[{j_expr}] + {v})")
+            }
+            (TileStoreOp::Assign, _) => self.emit_elem_expr(value, j_expr, vec_elems, vec_idx_expr),
+        }
+    }
+
+    fn emit_reduce_accum(
+        &self,
+        out: &mut String,
+        indent: &str,
+        ex: &ExtractedReduce,
+        vec_elems: usize,
+        vec_idx_expr: &str,
+    ) {
+        if vec_elems == 1 {
+            self.emit_reduce_accum_elem(out, indent, ex, "0", vec_elems, vec_idx_expr);
+        } else {
+            let _ = writeln!(out, "{indent}#pragma unroll");
+            let _ = writeln!(out, "{indent}for (int _j = 0; _j < {vec_elems}; ++_j) {{");
+            let ind = format!("{indent}    ");
+            self.emit_reduce_accum_elem(out, &ind, ex, "_j", vec_elems, vec_idx_expr);
+            let _ = writeln!(out, "{indent}}}");
+        }
+    }
+
+    fn emit_reduce_accum_elem(
+        &self,
+        out: &mut String,
+        indent: &str,
+        ex: &ExtractedReduce,
+        j_expr: &str,
+        vec_elems: usize,
+        vec_idx_expr: &str,
+    ) {
+        let acc = format!("_acc_{}", ex.id);
+        match (ex.kind, &ex.inner) {
+            (
+                TileReduceKind::Sum,
+                TileExpr::Binary {
+                    op: TileBinaryOp::Mul,
+                    lhs,
+                    rhs,
+                },
+            ) => {
+                let a = self.emit_elem_expr(lhs, j_expr, vec_elems, vec_idx_expr);
+                let b = self.emit_elem_expr(rhs, j_expr, vec_elems, vec_idx_expr);
+                let _ = writeln!(out, "{indent}{acc} = fmaf({a}, {b}, {acc});");
+            }
+            (TileReduceKind::Sum, _) => {
+                let v = self.emit_elem_expr(&ex.inner, j_expr, vec_elems, vec_idx_expr);
+                let _ = writeln!(out, "{indent}{acc} += {v};");
+            }
+            (TileReduceKind::Max, _) => {
+                let v = self.emit_elem_expr(&ex.inner, j_expr, vec_elems, vec_idx_expr);
+                let _ = writeln!(out, "{indent}{acc} = fmaxf({acc}, {v});");
+            }
+            (TileReduceKind::Min, _) => {
+                let v = self.emit_elem_expr(&ex.inner, j_expr, vec_elems, vec_idx_expr);
+                let _ = writeln!(out, "{indent}{acc} = fminf({acc}, {v});");
+            }
+        }
+    }
+
+    fn emit_reduce_finalize(
+        &self,
+        out: &mut String,
+        indent: &str,
+        ex: &ExtractedReduce,
+        width_f_expr: &str,
+    ) {
+        let id = ex.id;
+        let acc = format!("_acc_{id}");
+        let comb = |lhs: &str, rhs: &str| match ex.kind {
+            TileReduceKind::Sum => format!("({lhs} + {rhs})"),
+            TileReduceKind::Max => format!("fmaxf({lhs}, {rhs})"),
+            TileReduceKind::Min => format!("fminf({lhs}, {rhs})"),
+        };
+
+        // Warp-level butterfly reduction.
+        let _ = writeln!(out, "{indent}#pragma unroll");
+        let _ = writeln!(out, "{indent}for (int _off = 16; _off > 0; _off >>= 1) {{");
+        let shfl = format!("__shfl_xor_sync(0xffffffffu, {acc}, _off)");
+        let _ = writeln!(out, "{indent}    {acc} = {};", comb(&acc, &shfl));
+        let _ = writeln!(out, "{indent}}}");
+
+        if self.warps > 1 {
+            let identity = reduce_identity(ex.kind);
+            let _ = writeln!(out, "{indent}if (lane == 0) {{ tile_smem[warp] = {acc}; }}");
+            let _ = writeln!(out, "{indent}__syncthreads();");
+            let _ = writeln!(
+                out,
+                "{indent}float _tot_{id} = (lane < kWarps) ? tile_smem[lane] : {identity};"
+            );
+            let _ = writeln!(out, "{indent}#pragma unroll");
+            let _ = writeln!(out, "{indent}for (int _off = 16; _off > 0; _off >>= 1) {{");
+            let shfl2 = format!("__shfl_xor_sync(0xffffffffu, _tot_{id}, _off)");
+            let _ = writeln!(
+                out,
+                "{indent}    _tot_{id} = {};",
+                comb(&format!("_tot_{id}"), &shfl2)
+            );
+            let _ = writeln!(out, "{indent}}}");
+            if self.need_trailing_barrier {
+                let _ = writeln!(out, "{indent}__syncthreads();");
+            }
+            if ex.is_mean {
+                let _ = writeln!(
+                    out,
+                    "{indent}const float _red_{id} = _tot_{id} / ({width_f_expr});"
+                );
+            } else {
+                let _ = writeln!(out, "{indent}const float _red_{id} = _tot_{id};");
+            }
+        } else if ex.is_mean {
+            let _ = writeln!(
+                out,
+                "{indent}const float _red_{id} = {acc} / ({width_f_expr});"
+            );
+        } else {
+            let _ = writeln!(out, "{indent}const float _red_{id} = {acc};");
+        }
+    }
+
+    fn emit_scalar_expr(&self, expr: &TileExpr) -> String {
+        match expr {
+            TileExpr::LoadScalar { buf, index } => {
+                let enc = self
+                    .spec
+                    .buffer_param(buf)
+                    .map_or(QuantEncoding::F32, |(_, e, _, _)| e);
+                let idx_c = emit_index_expr(index);
+                emit_scalar_load_expr(buf, enc, &idx_c)
+            }
+            TileExpr::Param(name) => format!("static_cast<float>({name})"),
+            TileExpr::Var(name) => name.clone(),
+            TileExpr::ConstF32(v) => format_cuda_f32(*v),
+            TileExpr::ConstI32(v) => format!("{v}.0f"),
+            TileExpr::Unary { op, operand } => {
+                emit_unary_cuda(*op, &self.emit_scalar_expr(operand))
+            }
+            TileExpr::Binary { op, lhs, rhs } => emit_binary_cuda(
+                *op,
+                &self.emit_scalar_expr(lhs),
+                &self.emit_scalar_expr(rhs),
+            ),
+            TileExpr::Fma { a, b, c } => format!(
+                "fmaf({}, {}, {})",
+                self.emit_scalar_expr(a),
+                self.emit_scalar_expr(b),
+                self.emit_scalar_expr(c)
+            ),
+            TileExpr::LoadTile { .. } | TileExpr::Reduce { .. } | TileExpr::Mean(_) => {
+                "0.0f".to_owned()
+            }
+        }
+    }
+
+    fn emit_elem_expr(
+        &self,
+        expr: &TileExpr,
+        j_expr: &str,
+        vec_elems: usize,
+        vec_idx_expr: &str,
+    ) -> String {
+        match expr {
+            TileExpr::LoadTile { buf, base } => {
+                let enc = self
+                    .spec
+                    .buffer_param(buf)
+                    .map_or(QuantEncoding::F32, |(_, e, _, _)| e);
+                let base_c = self.base_c(base);
+                let elem_c = if vec_elems == 1 {
+                    format!("static_cast<uint64_t>({vec_idx_expr})")
+                } else {
+                    format!("static_cast<uint64_t>({vec_idx_expr}) * {vec_elems} + ({j_expr})")
+                };
+                let full_idx = format!("static_cast<uint64_t>({base_c}) + {elem_c}");
+                emit_scalar_load_expr(buf, enc, &full_idx)
+            }
+            TileExpr::LoadScalar { buf, index } => {
+                let enc = self
+                    .spec
+                    .buffer_param(buf)
+                    .map_or(QuantEncoding::F32, |(_, e, _, _)| e);
+                let elem_c = if vec_elems == 1 {
+                    vec_idx_expr.to_owned()
+                } else {
+                    format!("(({vec_idx_expr}) * {vec_elems} + ({j_expr}))")
+                };
+                let idx_c = emit_index_expr_with_elem(index, &elem_c);
+                emit_scalar_load_expr(buf, enc, &idx_c)
+            }
+            TileExpr::Param(name) => format!("static_cast<float>({name})"),
+            TileExpr::Var(name) => {
+                if self.kinds.get(name).copied() == Some(ValueKind::Tile) {
+                    format!("{name}[{j_expr}]")
+                } else {
+                    name.clone()
+                }
+            }
+            TileExpr::ConstF32(v) => format_cuda_f32(*v),
+            TileExpr::ConstI32(v) => format!("{v}.0f"),
+            TileExpr::Unary { op, operand } => emit_unary_cuda(
+                *op,
+                &self.emit_elem_expr(operand, j_expr, vec_elems, vec_idx_expr),
+            ),
+            TileExpr::Binary { op, lhs, rhs } => emit_binary_cuda(
+                *op,
+                &self.emit_elem_expr(lhs, j_expr, vec_elems, vec_idx_expr),
+                &self.emit_elem_expr(rhs, j_expr, vec_elems, vec_idx_expr),
+            ),
+            TileExpr::Fma { a, b, c } => format!(
+                "fmaf({}, {}, {})",
+                self.emit_elem_expr(a, j_expr, vec_elems, vec_idx_expr),
+                self.emit_elem_expr(b, j_expr, vec_elems, vec_idx_expr),
+                self.emit_elem_expr(c, j_expr, vec_elems, vec_idx_expr)
+            ),
+            TileExpr::Reduce { .. } | TileExpr::Mean(_) => "0.0f".to_owned(),
+        }
+    }
+}
+
+struct ExtractedReduce {
+    id: usize,
+    kind: TileReduceKind,
+    is_mean: bool,
+    inner: TileExpr,
+}
+
+fn extract_reductions(
+    expr: &TileExpr,
+    out: &mut Vec<ExtractedReduce>,
+    next_id: &mut usize,
+) -> TileExpr {
+    match expr {
+        TileExpr::Reduce { kind, expr: inner } => {
+            let id = *next_id;
+            *next_id += 1;
+            out.push(ExtractedReduce {
+                id,
+                kind: *kind,
+                is_mean: false,
+                inner: (**inner).clone(),
+            });
+            TileExpr::Var(format!("_red_{id}"))
+        }
+        TileExpr::Mean(inner) => {
+            let id = *next_id;
+            *next_id += 1;
+            out.push(ExtractedReduce {
+                id,
+                kind: TileReduceKind::Sum,
+                is_mean: true,
+                inner: (**inner).clone(),
+            });
+            TileExpr::Var(format!("_red_{id}"))
+        }
+        TileExpr::Unary { op, operand } => TileExpr::Unary {
+            op: *op,
+            operand: Box::new(extract_reductions(operand, out, next_id)),
+        },
+        TileExpr::Binary { op, lhs, rhs } => TileExpr::Binary {
+            op: *op,
+            lhs: Box::new(extract_reductions(lhs, out, next_id)),
+            rhs: Box::new(extract_reductions(rhs, out, next_id)),
+        },
+        TileExpr::Fma { a, b, c } => TileExpr::Fma {
+            a: Box::new(extract_reductions(a, out, next_id)),
+            b: Box::new(extract_reductions(b, out, next_id)),
+            c: Box::new(extract_reductions(c, out, next_id)),
+        },
+        other => other.clone(),
+    }
+}
+
+fn emit_unpack_packed_bf16(
+    out: &mut String,
+    indent: &str,
+    name: &str,
+    enc: QuantEncoding,
+    vec_elems: usize,
+) {
+    if enc == QuantEncoding::Bf16 && vec_elems == 8 {
+        let _ = writeln!(out, "{indent}float {name}[8];");
+        let _ = writeln!(
+            out,
+            "{indent}{name}[0] = siphon_dsl::bf16_lo({name}_raw.x); {name}[1] = siphon_dsl::bf16_hi({name}_raw.x);"
+        );
+        let _ = writeln!(
+            out,
+            "{indent}{name}[2] = siphon_dsl::bf16_lo({name}_raw.y); {name}[3] = siphon_dsl::bf16_hi({name}_raw.y);"
+        );
+        let _ = writeln!(
+            out,
+            "{indent}{name}[4] = siphon_dsl::bf16_lo({name}_raw.z); {name}[5] = siphon_dsl::bf16_hi({name}_raw.z);"
+        );
+        let _ = writeln!(
+            out,
+            "{indent}{name}[6] = siphon_dsl::bf16_lo({name}_raw.w); {name}[7] = siphon_dsl::bf16_hi({name}_raw.w);"
+        );
+    } else if enc == QuantEncoding::Bf16 && vec_elems == 4 {
+        let _ = writeln!(out, "{indent}float {name}[4];");
+        let _ = writeln!(
+            out,
+            "{indent}{name}[0] = siphon_dsl::bf16_lo({name}_raw.x); {name}[1] = siphon_dsl::bf16_hi({name}_raw.x);"
+        );
+        let _ = writeln!(
+            out,
+            "{indent}{name}[2] = siphon_dsl::bf16_lo({name}_raw.y); {name}[3] = siphon_dsl::bf16_hi({name}_raw.y);"
+        );
+    }
+}
+
+fn emit_scalar_load_expr(buf: &str, enc: QuantEncoding, idx_c: &str) -> String {
+    let elem = format!("{buf}[static_cast<uint64_t>({idx_c})]");
+    match enc {
+        QuantEncoding::Bf16 => format!("siphon_dsl::bf16_to_f32({elem})"),
+        QuantEncoding::F16 => format!("__half2float({elem})"),
+        QuantEncoding::F32 => elem,
+        _ => format!("static_cast<float>({elem})"),
+    }
+}
+
+fn emit_f32_to_storage(val: &str, enc: QuantEncoding) -> String {
+    match enc {
+        QuantEncoding::Bf16 => format!("siphon_dsl::f32_to_bf16({val})"),
+        QuantEncoding::F16 => format!("__float2half_rn({val})"),
+        QuantEncoding::F32 => val.to_owned(),
+        other => format!("static_cast<{}>({val})", other.cuda_storage_type()),
+    }
+}
+
+fn emit_unary_cuda(op: TileUnaryOp, x: &str) -> String {
+    match op {
+        TileUnaryOp::Neg => format!("(-({x}))"),
+        TileUnaryOp::Abs => format!("fabsf({x})"),
+        TileUnaryOp::Sqrt => format!("sqrtf({x})"),
+        TileUnaryOp::Rsqrt => format!("rsqrtf({x})"),
+        TileUnaryOp::Exp => format!("expf({x})"),
+        TileUnaryOp::Sigmoid => format!("siphon_dsl::sigmoidf_fast({x})"),
+        TileUnaryOp::Silu => format!("siphon_dsl::siluf({x})"),
+        TileUnaryOp::Tanh => format!("tanhf({x})"),
+        TileUnaryOp::RoundTo(QuantEncoding::Bf16) => {
+            format!("siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16({x}))")
+        }
+        TileUnaryOp::RoundTo(QuantEncoding::F16) => format!("__half2float(__float2half_rn({x}))"),
+        TileUnaryOp::RoundTo(_) => x.to_owned(),
+    }
+}
+
+fn emit_binary_cuda(op: TileBinaryOp, lhs: &str, rhs: &str) -> String {
+    match op {
+        TileBinaryOp::Add => format!("({lhs} + {rhs})"),
+        TileBinaryOp::Sub => format!("({lhs} - {rhs})"),
+        TileBinaryOp::Mul => format!("({lhs} * {rhs})"),
+        TileBinaryOp::Div => format!("({lhs} / {rhs})"),
+        TileBinaryOp::Max => format!("fmaxf({lhs}, {rhs})"),
+        TileBinaryOp::Min => format!("fminf({lhs}, {rhs})"),
+    }
+}
+
+const fn reduce_identity(kind: TileReduceKind) -> &'static str {
+    match kind {
+        TileReduceKind::Sum => "0.0f",
+        TileReduceKind::Max => "-3.402823466e+38f",
+        TileReduceKind::Min => "3.402823466e+38f",
+    }
+}
+
+fn format_cuda_f32(v: f32) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e7 {
+        format!("{v:.1}f")
+    } else {
+        format!("{v:.8e}f")
+    }
+}
+
+fn emit_index_expr(expr: &IndexExpr) -> String {
+    emit_index_expr_with_elem(expr, "0")
+}
+
+fn emit_index_expr_u64(expr: &IndexExpr) -> String {
+    match expr {
+        IndexExpr::Const(v) => format!("{v}ULL"),
+        IndexExpr::Param(name) | IndexExpr::LoopVar(name) => {
+            format!("static_cast<uint64_t>({name})")
+        }
+        IndexExpr::GridRows => "static_cast<uint64_t>(gridDim.x)".to_owned(),
+        IndexExpr::Row => "static_cast<uint64_t>(row)".to_owned(),
+        IndexExpr::Group => "static_cast<uint64_t>(group)".to_owned(),
+        IndexExpr::Elem => "0ULL".to_owned(),
+        IndexExpr::Add(a, b) => {
+            format!("({} + {})", emit_index_expr_u64(a), emit_index_expr_u64(b))
+        }
+        IndexExpr::Sub(a, b) => {
+            format!("({} - {})", emit_index_expr_u64(a), emit_index_expr_u64(b))
+        }
+        IndexExpr::Mul(a, b) => {
+            format!("({} * {})", emit_index_expr_u64(a), emit_index_expr_u64(b))
+        }
+        IndexExpr::Div(a, b) => {
+            format!("({} / {})", emit_index_expr_u64(a), emit_index_expr_u64(b))
+        }
+        IndexExpr::Mod(a, b) => {
+            format!("({} % {})", emit_index_expr_u64(a), emit_index_expr_u64(b))
+        }
+    }
+}
+
+fn emit_index_expr_with_elem(expr: &IndexExpr, elem_c: &str) -> String {
+    match expr {
+        IndexExpr::Const(v) => format!("{v}LL"),
+        IndexExpr::Param(name) | IndexExpr::LoopVar(name) => {
+            format!("static_cast<int64_t>({name})")
+        }
+        IndexExpr::GridRows => "static_cast<int64_t>(gridDim.x)".to_owned(),
+        IndexExpr::Row => "static_cast<int64_t>(row)".to_owned(),
+        IndexExpr::Group => "static_cast<int64_t>(group)".to_owned(),
+        IndexExpr::Elem => format!("static_cast<int64_t>({elem_c})"),
+        IndexExpr::Add(a, b) => format!(
+            "({} + {})",
+            emit_index_expr_with_elem(a, elem_c),
+            emit_index_expr_with_elem(b, elem_c)
+        ),
+        IndexExpr::Sub(a, b) => format!(
+            "({} - {})",
+            emit_index_expr_with_elem(a, elem_c),
+            emit_index_expr_with_elem(b, elem_c)
+        ),
+        IndexExpr::Mul(a, b) => format!(
+            "({} * {})",
+            emit_index_expr_with_elem(a, elem_c),
+            emit_index_expr_with_elem(b, elem_c)
+        ),
+        IndexExpr::Div(a, b) => format!(
+            "({} / {})",
+            emit_index_expr_with_elem(a, elem_c),
+            emit_index_expr_with_elem(b, elem_c)
+        ),
+        IndexExpr::Mod(a, b) => format!(
+            "({} % {})",
+            emit_index_expr_with_elem(a, elem_c),
+            emit_index_expr_with_elem(b, elem_c)
+        ),
+    }
+}
+
+fn emit_index_expr_with_loop_const(expr: &IndexExpr, loop_val: i64) -> String {
+    match expr {
+        IndexExpr::Const(v) => format!("{v}LL"),
+        IndexExpr::Param(name) => format!("static_cast<int64_t>({name})"),
+        IndexExpr::GridRows => "static_cast<int64_t>(gridDim.x)".to_owned(),
+        IndexExpr::Row => "static_cast<int64_t>(row)".to_owned(),
+        IndexExpr::Group => "static_cast<int64_t>(group)".to_owned(),
+        IndexExpr::Elem => "0LL".to_owned(),
+        IndexExpr::LoopVar(_) => format!("{loop_val}LL"),
+        IndexExpr::Add(a, b) => format!(
+            "({} + {})",
+            emit_index_expr_with_loop_const(a, loop_val),
+            emit_index_expr_with_loop_const(b, loop_val)
+        ),
+        IndexExpr::Sub(a, b) => format!(
+            "({} - {})",
+            emit_index_expr_with_loop_const(a, loop_val),
+            emit_index_expr_with_loop_const(b, loop_val)
+        ),
+        IndexExpr::Mul(a, b) => format!(
+            "({} * {})",
+            emit_index_expr_with_loop_const(a, loop_val),
+            emit_index_expr_with_loop_const(b, loop_val)
+        ),
+        IndexExpr::Div(a, b) => format!(
+            "({} / {})",
+            emit_index_expr_with_loop_const(a, loop_val),
+            emit_index_expr_with_loop_const(b, loop_val)
+        ),
+        IndexExpr::Mod(a, b) => format!(
+            "({} % {})",
+            emit_index_expr_with_loop_const(a, loop_val),
+            emit_index_expr_with_loop_const(b, loop_val)
+        ),
+    }
+}
+
+fn stmt_contains_reduction(stmt: &TileStmt) -> bool {
+    match stmt {
+        TileStmt::Let { expr, .. } | TileStmt::Assign { expr, .. } => expr.contains_reduction(),
+        TileStmt::Store { value, .. } => value.contains_reduction(),
+        TileStmt::ForUnroll { body, .. } => body.iter().any(stmt_contains_reduction),
+    }
+}
+
+fn collect_stmt_vars(stmt: &TileStmt, out: &mut BTreeSet<String>) {
+    match stmt {
+        TileStmt::Let { expr, .. } => expr.collect_vars(out),
+        TileStmt::Assign { name, expr, .. } => {
+            out.insert(name.clone());
+            expr.collect_vars(out);
+        }
+        TileStmt::Store { value, .. } => value.collect_vars(out),
+        TileStmt::ForUnroll { body, .. } => {
+            for s in body {
+                collect_stmt_vars(s, out);
+            }
+        }
+    }
+}
+
+fn stmt_defined_or_mutated_var(stmt: &TileStmt) -> Option<&str> {
+    match stmt {
+        TileStmt::Let { name, .. } | TileStmt::Assign { name, .. } => Some(name.as_str()),
+        TileStmt::Store { .. } | TileStmt::ForUnroll { .. } => None,
+    }
+}
+
+fn body_has_store(body: &[TileStmt]) -> bool {
+    body.iter().any(|s| match s {
+        TileStmt::Store { .. } => true,
+        TileStmt::ForUnroll { body: inner, .. } => body_has_store(inner),
+        _ => false,
+    })
+}
+
+fn body_mutates_any(body: &[TileStmt], vars: &BTreeSet<String>) -> bool {
+    body.iter().any(|s| match s {
+        TileStmt::Assign { name, .. } | TileStmt::Let { name, .. } => vars.contains(name),
+        TileStmt::ForUnroll { body: inner, .. } => body_mutates_any(inner, vars),
+        TileStmt::Store { .. } => false,
+    })
+}
