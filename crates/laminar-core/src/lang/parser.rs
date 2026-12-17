@@ -4402,7 +4402,8 @@ impl Parser {
                                 self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
                             TileExpr::unary(TileUnaryOp::RoundTo(enc), inner)
                         }
-                        "abs" | "sqrt" | "rsqrt" | "exp" | "sigmoid" | "silu" | "tanh" => {
+                        "abs" | "sqrt" | "rsqrt" | "exp" | "sigmoid" | "silu" | "tanh"
+                        | "gelu_tanh" | "relu2" | "sign" => {
                             let op = match name.as_str() {
                                 "abs" => TileUnaryOp::Abs,
                                 "sqrt" => TileUnaryOp::Sqrt,
@@ -4411,11 +4412,54 @@ impl Parser {
                                 "sigmoid" => TileUnaryOp::Sigmoid,
                                 "silu" => TileUnaryOp::Silu,
                                 "tanh" => TileUnaryOp::Tanh,
+                                "gelu_tanh" => TileUnaryOp::GeluTanh,
+                                "relu2" => TileUnaryOp::Relu2,
+                                "sign" => TileUnaryOp::Sign,
                                 _ => unreachable!(),
                             };
                             let inner =
                                 self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
                             TileExpr::unary(op, inner)
+                        }
+                        "rms_norm" | "rms_norm_1p" => {
+                            let x = self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                            self.expect(&TokenKind::Comma)?;
+                            let w = self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                            self.expect(&TokenKind::Comma)?;
+                            let eps = self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                            if name == "rms_norm" {
+                                TileExpr::rms_norm(x, w, eps)
+                            } else {
+                                TileExpr::rms_norm_1p(x, w, eps)
+                            }
+                        }
+                        "silu_mul" => {
+                            let gate =
+                                self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                            self.expect(&TokenKind::Comma)?;
+                            let up = self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                            TileExpr::silu_mul(gate, up)
+                        }
+                        "gated_add" => {
+                            let gate =
+                                self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                            self.expect(&TokenKind::Comma)?;
+                            let val = self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                            self.expect(&TokenKind::Comma)?;
+                            let acc = self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                            TileExpr::gated_add(gate, val, acc)
+                        }
+                        "unit_norm" => {
+                            let x = self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                            self.expect(&TokenKind::Comma)?;
+                            let eps = self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                            TileExpr::unit_norm(x, eps)
+                        }
+                        "softcap" => {
+                            let x = self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                            self.expect(&TokenKind::Comma)?;
+                            let cap = self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                            TileExpr::softcap(x, cap)
                         }
                         "max" | "min" => {
                             let op = if name == "max" {

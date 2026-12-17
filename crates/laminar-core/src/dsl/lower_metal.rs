@@ -820,6 +820,9 @@ fn emit_header(out: &mut String, program: &KernelProgram) {
          \n\
          static inline float sigmoid_f32(float x) {{ return 1.0f / (1.0f + exp(-x)); }}\n\
          static inline float silu_f32(float x) {{ return x * sigmoid_f32(x); }}\n\
+         static inline float gelu_tanh_f32(float x) {{ return 0.5f * x * (1.0f + tanh(0.7978845608028654f * (x + 0.044715f * x * x * x))); }}\n\
+         static inline float relu2_f32(float x) {{ const float r = max(x, 0.0f); return r * r; }}\n\
+         static inline float sign_f32(float x) {{ return (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f); }}\n\
          static inline float softplus_f32(float x) {{ return (x > 20.0f) ? x : log(1.0f + exp(x)); }}\n\
          \n\
          static inline float tg_reduce_sum(float v, uint tid, uint threads, threadgroup float* red_smem) {{\n\

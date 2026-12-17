@@ -65,8 +65,8 @@ pub use stdlib::{
 };
 pub use tactic::{KernelContract, KernelRequirements, KernelTactic, ResolvedTacticCandidate};
 pub use tile_ir::{
-    IndexExpr, TileBinaryOp, TileDomain, TileExpr, TileParam, TileProgramSpec, TileReduceKind,
-    TileStmt, TileStoreOp, TileUnaryOp, ValueKind,
+    IndexExpr, TileBinaryOp, TileDomain, TileExpr, TileMacroOp, TileParam, TileProgramSpec,
+    TileReduceKind, TileStmt, TileStoreOp, TileUnaryOp, ValueKind,
 };
 pub use tune::{
     KNOWN_SCHEDULE_FIELDS, KNOWN_TARGET_PROPS, TuneBinOp, TuneConstraint, TuneExpr, TuneParam,

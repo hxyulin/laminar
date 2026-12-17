@@ -387,73 +387,28 @@ kernel qwen4_experts_down_nvfp4_tc<N: dim = 1>(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_experts_combine_shared` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable TileProgram Qwen 4 routed+shared expert combine using `gated_add` alias (exact 8-arg ABI, PDL).")]
 #[pdl(wait_after_preload = false, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_experts_combine_shared<N: dim = 1>(
-    act down_pair: Tensor<[N], bf16>,
-    act topk_weights: Tensor<[N], f32>,
-    act shared_out: Tensor<[N], bf16>,
-    act shared_gate: Tensor<[N], bf16>,
-    out out: Tensor<[N], bf16>,
+kernel qwen4_experts_combine_shared(
+    act down_pair: bf16,
+    act topk_weights: f32,
+    act shared_out: bf16,
+    act shared_gate: bf16,
+    out out: bf16,
     param rows: i32,
     param top_k: i32,
     param hidden: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = true) {
-        body r#"    using namespace siphon_qwen4_experts;
-    pdl_wait();
-    pdl_trigger();
-    const int r = blockIdx.x;
-    if (r >= rows) return;
-
-    const float sg = sigmoidf_fast(bf16_to_f32(shared_gate[r]));
-    const int vec8 = hidden >> 3;
-    const uint4* sh_v4 =
-        reinterpret_cast<const uint4*>(shared_out + static_cast<size_t>(r) * hidden);
-    uint4* out_v4 = reinterpret_cast<uint4*>(out + static_cast<size_t>(r) * hidden);
-    const size_t row_pair_base = static_cast<size_t>(r) * top_k;
-
-    for (int i = threadIdx.x; i < vec8; i += blockDim.x) {
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-        for (int slot = 0; slot < top_k; ++slot) {
-            const float w = topk_weights[row_pair_base + slot];
-            const uint4 dp = reinterpret_cast<const uint4*>(
-                down_pair + (row_pair_base + slot) * hidden)[i];
-            a0 = fmaf(bf16_lo(dp.x), w, a0);
-            a1 = fmaf(bf16_hi(dp.x), w, a1);
-            a2 = fmaf(bf16_lo(dp.y), w, a2);
-            a3 = fmaf(bf16_hi(dp.y), w, a3);
-            a4 = fmaf(bf16_lo(dp.z), w, a4);
-            a5 = fmaf(bf16_hi(dp.z), w, a5);
-            a6 = fmaf(bf16_lo(dp.w), w, a6);
-            a7 = fmaf(bf16_hi(dp.w), w, a7);
+    tile_program rows(rows = rows, width = hidden) {
+        let sg = load_scalar(shared_gate, row);
+        let mut acc = 0.0;
+        for slot in 0..top_k {
+            let w = load_scalar(topk_weights, row * top_k + slot);
+            let dp = load_tile(down_pair, (row * top_k + slot) * hidden);
+            acc = fma(dp, w, acc);
         }
-        const uint4 sh = sh_v4[i];
-        uint4 res;
-        res.x = pack_bf16x2_f32(fmaf(sg, bf16_lo(sh.x), a0), fmaf(sg, bf16_hi(sh.x), a1));
-        res.y = pack_bf16x2_f32(fmaf(sg, bf16_lo(sh.y), a2), fmaf(sg, bf16_hi(sh.y), a3));
-        res.z = pack_bf16x2_f32(fmaf(sg, bf16_lo(sh.z), a4), fmaf(sg, bf16_hi(sh.z), a5));
-        res.w = pack_bf16x2_f32(fmaf(sg, bf16_lo(sh.w), a6), fmaf(sg, bf16_hi(sh.w), a7));
-        out_v4[i] = res;
-    }"#;
+        let sh = load_tile(shared_out, row * hidden);
+        store_tile(out, row * hidden, gated_add(sg, sh, acc));
     }
 }

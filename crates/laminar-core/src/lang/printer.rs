@@ -1651,6 +1651,9 @@ fn format_tile_expr(expr: &TileExpr, parent_prec: u8) -> String {
                 TileUnaryOp::Sigmoid => "sigmoid",
                 TileUnaryOp::Silu => "silu",
                 TileUnaryOp::Tanh => "tanh",
+                TileUnaryOp::GeluTanh => "gelu_tanh",
+                TileUnaryOp::Relu2 => "relu2",
+                TileUnaryOp::Sign => "sign",
                 TileUnaryOp::Neg | TileUnaryOp::RoundTo(_) => unreachable!(),
             };
             (4, format!("{fname}({})", format_tile_expr(operand, 0)))
@@ -1745,6 +1748,10 @@ fn format_tile_expr(expr: &TileExpr, parent_prec: u8) -> String {
             (4, format!("{fname}({})", format_tile_expr(inner, 0)))
         }
         TileExpr::Mean(inner) => (4, format!("mean({})", format_tile_expr(inner, 0))),
+        TileExpr::Macro { op, args } => {
+            let formatted_args: Vec<String> = args.iter().map(|a| format_tile_expr(a, 0)).collect();
+            (4, format!("{}({})", op.name(), formatted_args.join(", ")))
+        }
     };
     if prec < parent_prec {
         format!("({s})")

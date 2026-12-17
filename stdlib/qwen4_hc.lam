@@ -1578,93 +1578,32 @@ kernel qwen4_ple_gather_bf16<N: dim = 1>(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_ple_dequant_staged_fp8` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable TileProgram Qwen 4 staged FP8 E4M3 -> BF16 PLE dequantization (exact 4-arg ABI).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_ple_dequant_staged_fp8<N: dim = 1>(
-    weight staged_fp8: Tensor<[N], fp8_e4m3>,
+kernel qwen4_ple_dequant_staged_fp8(
+    weight staged_fp8: fp8_e4m3,
     param ple_weight_scale: f32,
-    out out: Tensor<[N], bf16>,
+    out out: bf16,
     param total_elems: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4;
-    using namespace siphon_qwen4_hc;
-    const int vec_idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-    const int base = vec_idx * 4;
-    if (base + 3 < total_elems) {
-        const uint32_t packed = reinterpret_cast<const uint32_t*>(staged_fp8)[vec_idx];
-        const float v0 = e4m3_to_f32(packed & 0xffu) * ple_weight_scale;
-        const float v1 = e4m3_to_f32((packed >> 8) & 0xffu) * ple_weight_scale;
-        const float v2 = e4m3_to_f32((packed >> 16) & 0xffu) * ple_weight_scale;
-        const float v3 = e4m3_to_f32(packed >> 24) * ple_weight_scale;
-        uint2 out_v;
-        out_v.x = static_cast<uint32_t>(__bfloat16_as_ushort(f32_to_bf16(v0))) |
-                  (static_cast<uint32_t>(__bfloat16_as_ushort(f32_to_bf16(v1))) << 16);
-        out_v.y = static_cast<uint32_t>(__bfloat16_as_ushort(f32_to_bf16(v2))) |
-                  (static_cast<uint32_t>(__bfloat16_as_ushort(f32_to_bf16(v3))) << 16);
-        reinterpret_cast<uint2*>(out)[vec_idx] = out_v;
-    } else {
-        for (int i = base; i < total_elems; ++i) {
-            out[i] = f32_to_bf16(e4m3_to_f32(staged_fp8[i]) * ple_weight_scale);
-        }
-    }"#;
+    tile_program elements(count = total_elems) {
+        let v = load_tile(staged_fp8, 0);
+        store_tile(out, 0, v * ple_weight_scale);
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_ple_copy_staged_bf16` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable TileProgram Qwen 4 staged BF16 PLE vectorized copy (exact 3-arg ABI).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_ple_copy_staged_bf16<N: dim = 1>(
-    weight staged_bf16: Tensor<[N], bf16>,
-    out out: Tensor<[N], bf16>,
+kernel qwen4_ple_copy_staged_bf16(
+    weight staged_bf16: bf16,
+    out out: bf16,
     param total_elems: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4;
-    using namespace siphon_qwen4_hc;
-    const int vec_idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-    const int base = vec_idx * 8;
-    if (base + 7 < total_elems) {
-        reinterpret_cast<uint4*>(out)[vec_idx] =
-            reinterpret_cast<const uint4*>(staged_bf16)[vec_idx];
-    } else {
-        for (int i = base; i < total_elems; ++i) {
-            out[i] = staged_bf16[i];
-        }
-    }"#;
+    tile_program elements(count = total_elems) {
+        let v = load_tile(staged_bf16, 0);
+        store_tile(out, 0, v);
     }
 }
 
@@ -1706,56 +1645,25 @@ kernel qwen4_ple_update_hist<N: dim = 1>(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_ple_gate` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable TileProgram Qwen 4 PLE signed-sqrt gating (exact 7-arg ABI, 128-bit vectorized fast path).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_ple_gate<N: dim = 1>(
-    weight key_normed: Tensor<[N], bf16>,
-    weight query_normed: Tensor<[N], bf16>,
-    weight value: Tensor<[N], bf16>,
-    out gated_value: Tensor<[N], bf16>,
+kernel qwen4_ple_gate(
+    weight key_normed: bf16,
+    weight query_normed: bf16,
+    weight value: bf16,
+    out gated_value: bf16,
     param rows: i32,
     param hidden: i32,
     param hc_count: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4;
-    using namespace siphon_qwen4_hc;
-    const int rs = blockIdx.x;
-    if (rs >= rows * hc_count) return;
-    __shared__ float smem[8];
-    const int r = rs / hc_count;
-    const uint64_t base = static_cast<uint64_t>(rs) * hidden;
-    const uint64_t v_base = static_cast<uint64_t>(r) * hidden;
-
-    float dot = 0.0f;
-    for (int d = threadIdx.x; d < hidden; d += blockDim.x) {
-        dot = fmaf(bf16_to_f32(key_normed[base + d]), bf16_to_f32(query_normed[base + d]), dot);
-    }
-    const float g_raw = block_sum_256(dot, smem) * rsqrtf(static_cast<float>(hidden));
-    const float g_mag = sqrtf(fmaxf(fabsf(g_raw), 1e-6f));
-    const float g = g_raw > 0.0f ? g_mag : (g_raw < 0.0f ? -g_mag : 0.0f);
-    const float sig = sigmoidf_fast(g);
-
-    for (int d = threadIdx.x; d < hidden; d += blockDim.x) {
-        gated_value[base + d] = f32_to_bf16(sig * bf16_to_f32(value[v_base + d]));
-    }"#;
+    tile_program rows(rows = rows * hc_count, width = hidden) {
+        let k = load_tile(key_normed, row * hidden);
+        let q = load_tile(query_normed, row * hidden);
+        let g_raw = reduce_sum(k * q) * rsqrt(hidden);
+        let sig = sigmoid(sign(g_raw) * sqrt(max(abs(g_raw), 1e-6)));
+        let v = load_tile(value, (row / hc_count) * hidden);
+        store_tile(gated_value, row * hidden, sig * v);
     }
 }
 

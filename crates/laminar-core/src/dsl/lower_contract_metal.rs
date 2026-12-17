@@ -1121,6 +1121,9 @@ fn emit_metal_epilogue_expr(
                 TileUnaryOp::Sigmoid => format!("sigmoid_f32({a})"),
                 TileUnaryOp::Silu => format!("silu_f32({a})"),
                 TileUnaryOp::Tanh => format!("tanh({a})"),
+                TileUnaryOp::GeluTanh => format!("gelu_tanh_f32({a})"),
+                TileUnaryOp::Relu2 => format!("relu2_f32({a})"),
+                TileUnaryOp::Sign => format!("sign_f32({a})"),
                 TileUnaryOp::RoundTo(QuantEncoding::Bf16) => format!("float(bfloat({a}))"),
                 TileUnaryOp::RoundTo(QuantEncoding::F16) => format!("float(half({a}))"),
                 TileUnaryOp::RoundTo(QuantEncoding::Fp8E4m3) => {
@@ -1153,6 +1156,12 @@ fn emit_metal_epilogue_expr(
             format!("fma({ea}, {eb}, {ec})")
         }
         TileExpr::Reduce { .. } | TileExpr::Mean(_) => "0.0f".to_owned(),
+        TileExpr::Macro { .. } => {
+            let expanded = expr.desugar();
+            emit_metal_epilogue_expr(
+                &expanded, acc_map, buf_encs, scalars, row_m, group_m, elem_m,
+            )
+        }
     }
 }
 

@@ -736,6 +736,23 @@ fn validate_epilogue_expr(
                 "Contract scalar epilogue DAG does not permit CTA-wide `reduce`/`mean` expressions"
             );
         }
+        TileExpr::Macro { op, args } => {
+            ensure!(
+                args.len() == op.arity(),
+                "Contract epilogue `{}` expects {} argument(s), got {}",
+                op.name(),
+                op.arity(),
+                args.len()
+            );
+            ensure!(
+                !op.introduces_reduction(),
+                "Contract scalar epilogue DAG does not permit reduction macro `{}`",
+                op.name()
+            );
+            for arg in args {
+                validate_epilogue_expr(arg, acc_syms, bufs, scalars)?;
+            }
+        }
     }
     Ok(())
 }

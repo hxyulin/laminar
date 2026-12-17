@@ -3367,6 +3367,15 @@ fn emit_tile_program_cpu(
             TileUnaryOp::Sigmoid => format!("(1.0f / (1.0f + std::exp(-({x}))))"),
             TileUnaryOp::Silu => format!("(({x}) / (1.0f + std::exp(-({x}))))"),
             TileUnaryOp::Tanh => format!("std::tanh({x})"),
+            TileUnaryOp::GeluTanh => format!(
+                "([](float _g) {{ return 0.5f * _g * (1.0f + std::tanh(0.7978845608028654f * (_g + 0.044715f * _g * _g * _g))); }}({x}))"
+            ),
+            TileUnaryOp::Relu2 => {
+                format!("([](float _r) {{ float _p = std::fmax(_r, 0.0f); return _p * _p; }}({x}))")
+            }
+            TileUnaryOp::Sign => format!(
+                "([](float _s) {{ return (_s > 0.0f) ? 1.0f : ((_s < 0.0f) ? -1.0f : 0.0f); }}({x}))"
+            ),
             TileUnaryOp::RoundTo(QuantEncoding::Bf16) => {
                 format!("bf16_to_f32(f32_to_bf16_bits({x}))")
             }
@@ -3435,7 +3444,9 @@ fn emit_tile_program_cpu(
                 cpu_expr(b, spec, kinds, elem_var, red_map),
                 cpu_expr(c, spec, kinds, elem_var, red_map)
             ),
-            TileExpr::Reduce { .. } | TileExpr::Mean(_) => "0.0f".to_owned(),
+            TileExpr::Reduce { .. } | TileExpr::Mean(_) | TileExpr::Macro { .. } => {
+                "0.0f".to_owned()
+            }
         }
     }
 
@@ -3644,6 +3655,8 @@ fn emit_tile_program_cpu(
         }
     }
 
+    let lowered = spec.lowered_form();
+    let spec = &lowered;
     let kinds = spec.infer_value_kinds();
     let mut sig_params = Vec::with_capacity(spec.params.len());
     for p in &spec.params {
@@ -4074,6 +4087,15 @@ fn emit_cpu_contract_expr(
                 TileUnaryOp::Sigmoid => format!("(1.0f / (1.0f + std::exp(-({a}))))"),
                 TileUnaryOp::Silu => format!("siphon_cpu::silu({a})"),
                 TileUnaryOp::Tanh => format!("std::tanh({a})"),
+                TileUnaryOp::GeluTanh => format!(
+                    "([](float _g) {{ return 0.5f * _g * (1.0f + std::tanh(0.7978845608028654f * (_g + 0.044715f * _g * _g * _g))); }}({a}))"
+                ),
+                TileUnaryOp::Relu2 => format!(
+                    "([](float _r) {{ float _p = std::fmax(_r, 0.0f); return _p * _p; }}({a}))"
+                ),
+                TileUnaryOp::Sign => format!(
+                    "([](float _s) {{ return (_s > 0.0f) ? 1.0f : ((_s < 0.0f) ? -1.0f : 0.0f); }}({a}))"
+                ),
                 TileUnaryOp::RoundTo(QuantEncoding::Bf16) => {
                     format!("siphon_cpu::bf16_to_f32(siphon_cpu::f32_to_bf16({a}))")
                 }
@@ -4102,6 +4124,10 @@ fn emit_cpu_contract_expr(
             format!("std::fma({ea}, {eb}, {ec})")
         }
         TileExpr::Reduce { .. } | TileExpr::Mean(_) => "0.0f".to_owned(),
+        TileExpr::Macro { .. } => {
+            let expanded = expr.desugar();
+            emit_cpu_contract_expr(&expanded, acc_map, buf_encs, row_c, group_c, elem_c)
+        }
     }
 }
 

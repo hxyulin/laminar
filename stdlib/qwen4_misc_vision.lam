@@ -1,44 +1,19 @@
-#[doc("Qwen 4 kernel `qwen4_scatter_hyper` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable TileProgram Qwen 4 visual embedding broadcast-scatter into Hyper-Connections streams (exact 6-arg ABI).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_scatter_hyper<N: dim = 1>(
-    weight src: Tensor<[N], bf16>,
-    out dst: Tensor<[N], bf16>,
+kernel qwen4_scatter_hyper(
+    weight src: bf16,
+    out dst: bf16,
     param dst_row: i32,
     param count: i32,
     param hidden: i32,
     param hc_count: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4;
-    const int r = static_cast<int>(blockIdx.x);
-    if (r >= count) return;
-    const int vec8 = hidden >> 3;
-    const uint4* s_row = reinterpret_cast<const uint4*>(src + static_cast<uint64_t>(r) * hidden);
-    for (int i = static_cast<int>(threadIdx.x); i < vec8; i += static_cast<int>(blockDim.x)) {
-        const uint4 v = s_row[i];
-        for (int s = 0; s < hc_count; ++s) {
-            const uint64_t out_off =
-                (static_cast<uint64_t>(dst_row + r) * hc_count + s) * hidden;
-            reinterpret_cast<uint4*>(dst + out_off)[i] = v;
+    tile_program rows(rows = count, width = hidden) {
+        let v = load_tile(src, row * hidden);
+        for s in 0..hc_count {
+            store_tile(dst, ((dst_row + row) * hc_count + s) * hidden, v);
         }
-    }"#;
     }
 }
 
@@ -760,78 +735,36 @@ kernel qwen4_project_out_basis<N: dim = 1>(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_scale_f32_to_bf16` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable TileProgram Qwen 4 outer-scaled F32 -> BF16 cast (exact 6-arg ABI, vectorized).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_scale_f32_to_bf16<N: dim = 1>(
-    weight raw: Tensor<[N], f32>,
-    weight x_scale: Tensor<[N], f32>,
-    weight w_scale: Tensor<[N], f32>,
-    out out: Tensor<[N], bf16>,
+kernel qwen4_scale_f32_to_bf16(
+    weight raw: f32,
+    weight x_scale: f32,
+    weight w_scale: f32,
+    out out: bf16,
     param m: i32,
     param n: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4;
-    const uint64_t idx =
-        static_cast<uint64_t>(blockIdx.x) * blockDim.x + static_cast<uint64_t>(threadIdx.x);
-    const uint64_t total = static_cast<uint64_t>(m) * static_cast<uint64_t>(n);
-    if (idx >= total) return;
-    const int r = static_cast<int>(idx / static_cast<uint64_t>(n));
-    const int c = static_cast<int>(idx - static_cast<uint64_t>(r) * static_cast<uint64_t>(n));
-    out[idx] = f32_to_bf16(raw[idx] * (x_scale[r] * w_scale[c]));"#;
+    tile_program elements(count = m * n) {
+        let v = load_tile(raw, 0);
+        let xs = load_scalar(x_scale, elem / n);
+        let ws = load_scalar(w_scale, elem % n);
+        store_tile(out, 0, v * (xs * ws));
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_vision_f32_to_bf16` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable TileProgram Qwen 4 vision F32 -> BF16 vectorized conversion (exact 3-arg ABI).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_vision_f32_to_bf16<N: dim = 1>(
-    weight in: Tensor<[N], f32>,
-    out out: Tensor<[N], bf16>,
+kernel qwen4_vision_f32_to_bf16(
+    weight in: f32,
+    out out: bf16,
     param n: i64,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4_vision;
-    const long long stride = (long long)gridDim.x * blockDim.x * 4;
-    for (long long i = ((long long)blockIdx.x * blockDim.x + threadIdx.x) * 4; i < n;
-         i += stride) {
-        const float4 v = *reinterpret_cast<const float4*>(in + i);
-        const float a[4] = {v.x, v.y, v.z, v.w};
-        store4(out + i, a);
-    }"#;
+    tile_program elements(count = n) {
+        let v = load_tile(in, 0);
+        store_tile(out, 0, v);
     }
 }
 
@@ -1169,43 +1102,18 @@ kernel qwen4_vision_gelu_erf<N: dim = 1>(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_vision_add_bias` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable TileProgram Qwen 4 vision in-place bias add (exact 4-arg ABI, vectorized).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_vision_add_bias<N: dim = 1>(
-    out h: Tensor<[N], bf16>,
-    weight bias: Tensor<[N], bf16>,
+kernel qwen4_vision_add_bias(
+    out h: bf16,
+    weight bias: bf16,
     param cols: i32,
     param n: i64,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4_vision;
-    const long long stride = (long long)gridDim.x * blockDim.x * 4;
-    for (long long i = ((long long)blockIdx.x * blockDim.x + threadIdx.x) * 4; i < n;
-         i += stride) {
-        float v[4], b[4];
-        load4(h + i, v);
-        load4(bias + i % cols, b);
-#pragma unroll
-        for (int c = 0; c < 4; ++c) v[c] += b[c];
-        store4(h + i, v);
-    }"#;
+    tile_program elements(count = n) {
+        let b = load_scalar(bias, elem % cols);
+        store_tile(h, 0, b, +=);
     }
 }
 

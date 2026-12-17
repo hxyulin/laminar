@@ -1,4 +1,4 @@
-#[doc("Composable TileProgram Qwen 4 Gemma-style 1-centered grouped RMSNorm (exact 7-arg ABI).")]
+#[doc("Composable TileProgram Qwen 4 Gemma-style 1-centered grouped RMSNorm using high-level `rms_norm_1p` alias (exact 7-arg ABI). Supported aliases: rms_norm, rms_norm_1p, silu_mul, gated_add, unit_norm, gelu_tanh, relu2, softcap.")]
 #[pdl(enabled = false, wait_after_preload = false, trigger = early_stage(0))]
 #[occupancy(min_blocks = 4, max_spills = 0)]
 kernel tile_qwen4_rms_norm_1p(
@@ -13,8 +13,7 @@ kernel tile_qwen4_rms_norm_1p(
     tile_program rows(rows = total_groups, width = group_size) {
         let wt = load_tile(w, row * group_size % weight_len);
         let xv = load_tile(x, row * group_size);
-        let inv_rms = rsqrt(mean(xv * xv) + eps);
-        store_tile(out, row * group_size, xv * inv_rms * (1.0 + wt));
+        store_tile(out, row * group_size, rms_norm_1p(xv, wt, eps));
     }
 }
 
@@ -58,8 +57,7 @@ kernel tile_qwen4_hc_inject_rms_norm_1p(
         let b = load_tile(block_out, row * hidden);
         let nh = round_to(bf16, fma(b, iw, h));
         store_tile(hyper, (row * hc_count + group) * hidden, nh);
-        let inv_rms = rsqrt(mean(nh * nh) + eps);
-        store_tile(hyper_normed, (row * hc_count + group) * hidden, nh * inv_rms * (1.0 + w));
+        store_tile(hyper_normed, (row * hc_count + group) * hidden, rms_norm_1p(nh, w, eps));
     }
 }
 
@@ -106,7 +104,6 @@ kernel tile_qwen4_hc_up_mix_bf16(
             let hp = load_scalar(h_pre, row * 4 + s);
             m = fma(hs, hp, m);
         }
-        let inv_rms = rsqrt(mean(m * m) + eps);
-        store_tile(out_norm, row * hidden, m * inv_rms * (1.0 + w));
+        store_tile(out_norm, row * hidden, rms_norm_1p(m, w, eps));
     }
 }

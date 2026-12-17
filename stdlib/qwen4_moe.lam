@@ -663,59 +663,19 @@ kernel qwen4_linear_fp8_k4096_warp_rows16<N: dim = 1>(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_swiglu` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable TileProgram Qwen 4 BF16 SwiGLU elementwise activation using `silu_mul` alias (exact 4-arg ABI, PDL).")]
 #[pdl(wait_after_preload = false, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_swiglu<N: dim = 1>(
-    act gate: Tensor<[N], bf16>,
-    act up: Tensor<[N], bf16>,
-    out out: Tensor<[N], bf16>,
+kernel qwen4_swiglu(
+    act gate: bf16,
+    act up: bf16,
+    out out: bf16,
     param total: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = true) {
-        body r#"    using namespace siphon_qwen4_moe;
-    pdl_wait();
-    pdl_trigger();
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if ((total & 7) == 0) {
-        const int vec8 = total >> 3;
-        if (idx >= vec8) return;
-        const uint4 g = reinterpret_cast<const uint4*>(gate)[idx];
-        const uint4 u = reinterpret_cast<const uint4*>(up)[idx];
-        auto pack = [](uint32_t gp, uint32_t up_p) -> uint32_t {
-            const __nv_bfloat16 a = f32_to_bf16(siluf(bf16_lo(gp)) * bf16_lo(up_p));
-            const __nv_bfloat16 b = f32_to_bf16(siluf(bf16_hi(gp)) * bf16_hi(up_p));
-            const uint16_t au = *reinterpret_cast<const uint16_t*>(&a);
-            const uint16_t bu = *reinterpret_cast<const uint16_t*>(&b);
-            return static_cast<uint32_t>(au) | (static_cast<uint32_t>(bu) << 16);
-        };
-        uint4 res;
-        res.x = pack(g.x, u.x);
-        res.y = pack(g.y, u.y);
-        res.z = pack(g.z, u.z);
-        res.w = pack(g.w, u.w);
-        reinterpret_cast<uint4*>(out)[idx] = res;
-        return;
-    }
-    if (idx >= total) return;
-    out[idx] = f32_to_bf16(siluf(bf16_to_f32(gate[idx])) * bf16_to_f32(up[idx]));"#;
+    tile_program elements(count = total) {
+        let g = load_tile(gate, 0);
+        let u = load_tile(up, 0);
+        store_tile(out, 0, silu_mul(g, u));
     }
 }
 

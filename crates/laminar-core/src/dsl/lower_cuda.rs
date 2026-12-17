@@ -1497,6 +1497,9 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
              return r;\n\
          }}\n\
          __device__ __forceinline__ float siluf(float x) {{ return x * sigmoidf_fast(x); }}\n\
+         __device__ __forceinline__ float gelu_tanh_f32(float x) {{ return 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x))); }}\n\
+         __device__ __forceinline__ float relu2_f32(float x) {{ const float r = fmaxf(x, 0.0f); return r * r; }}\n\
+         __device__ __forceinline__ float sign_f32(float x) {{ return (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f); }}\n\
          __device__ __forceinline__ float softplusf(float x) {{ return (x > 20.0f) ? x : log1pf(expf(x)); }}\n\
          \n\
          __device__ __forceinline__ uint16_t ld_global_cs_u16(const void* p) {{\n\

@@ -17,7 +17,7 @@ kernel contract_qwen4_nvfp4_gemv_k2048(
     }
 }
 
-#[doc("Composable Contract Qwen 4 35B-A3B top-8 NVFP4 routed expert gate+up+SwiGLU decode (exact 12-arg drop-in ABI for qwen4_experts_gate_up_nvfp4_decode, zero SMEM, 0-ULP bit-exact).")]
+#[doc("Composable Contract Qwen 4 35B-A3B top-8 NVFP4 routed expert gate+up+SwiGLU decode using `silu_mul` alias (exact 12-arg drop-in ABI for qwen4_experts_gate_up_nvfp4_decode, zero SMEM, 0-ULP bit-exact). Supported epilogue aliases: silu_mul, gated_add, gelu_tanh, relu2, softcap.")]
 #[entry("qwen4_experts_gate_up_nvfp4_decode")]
 #[pdl(wait_after_preload = false, trigger = early_stage(0))]
 #[occupancy(min_blocks = 6, max_spills = 0)]
@@ -31,12 +31,12 @@ kernel contract_qwen4_experts_gate_up_nvfp4_decode {
         out = bf16,
     ) {
         epilogue {
-            silu(round_to(bf16, gate)) * round_to(bf16, up)
+            silu_mul(round_to(bf16, gate), round_to(bf16, up))
         }
     }
 }
 
-#[doc("Composable Contract Qwen 4 35B-A3B top-8 NVFP4 routed expert down+combine + shared expert gate (exact 12-arg drop-in ABI for qwen4_experts_down_combine_nvfp4_decode, 40-load pre-pdl_wait preload).")]
+#[doc("Composable Contract Qwen 4 35B-A3B top-8 NVFP4 routed expert down+combine + shared expert gate using `gated_add` alias (exact 12-arg drop-in ABI for qwen4_experts_down_combine_nvfp4_decode, 40-load pre-pdl_wait preload).")]
 #[entry("qwen4_experts_down_combine_nvfp4_decode")]
 #[pdl(wait_after_preload = true, trigger = early_stage(0))]
 #[occupancy(min_blocks = 4, max_spills = 0)]
@@ -54,7 +54,7 @@ kernel contract_qwen4_experts_down_combine_nvfp4_decode(
         round_expert = bf16,
     ) {
         epilogue {
-            fma(sigmoid(load_scalar(shared_gate, 0)), load_scalar(shared_out, row), routed)
+            gated_add(load_scalar(shared_gate, 0), load_scalar(shared_out, row), routed)
         }
     }
 }
@@ -84,6 +84,5 @@ kernel contract_qwen4_linear_fp8_gemv_bf16(
         load: evict_first_l2,
         stages: 2,
         preload: 1,
-        reduce: warp,
     }
 }

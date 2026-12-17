@@ -36,6 +36,8 @@ pub fn emit_tile_program_cuda(
     is_sm89: bool,
     pdl_enabled: bool,
 ) -> [u32; 3] {
+    let lowered = spec.lowered_form();
+    let spec = &lowered;
     let sched = &program.schedule;
     let threads = sched.block_threads.max(32);
     let warps = threads.div_ceil(32);
@@ -197,7 +199,7 @@ pub fn emit_tile_program_cuda(
             let count_c = emit_index_expr(count);
             let _ = writeln!(
                 out,
-                "    const int64_t total_elems = static_cast<int64_t>({count_c});"
+                "    const int64_t _tile_total_elems = static_cast<int64_t>({count_c});"
             );
             ctx.emit_element_parallel_body(out, fast_vec);
         }
@@ -328,20 +330,20 @@ impl CudaLowerCtx<'_> {
         if fast_vec > 1 {
             let _ = writeln!(
                 out,
-                "    if ((total_elems & {}) == 0 && ({align_cond})) {{",
+                "    if ((_tile_total_elems & {}) == 0 && ({align_cond})) {{",
                 fast_vec - 1
             );
             let _ = writeln!(
                 out,
-                "        const int64_t vec_n = total_elems / {fast_vec};"
+                "        const int64_t _tile_vec_n = _tile_total_elems / {fast_vec};"
             );
             let _ = writeln!(
                 out,
-                "        const int64_t stride = static_cast<int64_t>(gridDim.x) * kThreads;"
+                "        const int64_t _tile_stride = static_cast<int64_t>(gridDim.x) * kThreads;"
             );
             let _ = writeln!(
                 out,
-                "        for (int64_t _vi = static_cast<int64_t>(blockIdx.x) * kThreads + tid; _vi < vec_n; _vi += stride) {{"
+                "        for (int64_t _vi = static_cast<int64_t>(blockIdx.x) * kThreads + tid; _vi < _tile_vec_n; _vi += _tile_stride) {{"
             );
             let mut red_id = 0usize;
             for stmt in &self.spec.stmts {
@@ -370,11 +372,11 @@ impl CudaLowerCtx<'_> {
 
         let _ = writeln!(
             out,
-            "    const int64_t stride = static_cast<int64_t>(gridDim.x) * kThreads;"
+            "    const int64_t _tile_stride = static_cast<int64_t>(gridDim.x) * kThreads;"
         );
         let _ = writeln!(
             out,
-            "    for (int64_t _e = static_cast<int64_t>(blockIdx.x) * kThreads + tid; _e < total_elems; _e += stride) {{"
+            "    for (int64_t _e = static_cast<int64_t>(blockIdx.x) * kThreads + tid; _e < _tile_total_elems; _e += _tile_stride) {{"
         );
         let mut red_id = 0usize;
         for stmt in &self.spec.stmts {
@@ -1033,6 +1035,109 @@ impl CudaLowerCtx<'_> {
                             );
                         }
                     }
+                    (
+                        TileExpr::LoadScalar {
+                            buf,
+                            index: IndexExpr::Mod(a, b),
+                        },
+                        ValueKind::Tile,
+                    ) if vec_elems > 1
+                        && matches!(a.as_ref(), IndexExpr::Elem)
+                        && !b.uses_elem() =>
+                    {
+                        if let Some((_, enc, _, _)) = self.spec.buffer_param(buf) {
+                            let div_c = emit_index_expr_u64(b);
+                            let inner_ind = format!("{indent}    ");
+                            let tmp = format!("_{name}_v");
+                            let _ = writeln!(out, "{indent}float {name}[{vec_elems}];");
+                            let _ = writeln!(out, "{indent}{{");
+                            let _ = writeln!(out, "{inner_ind}const uint64_t _div = {div_c};");
+                            let _ = writeln!(
+                                out,
+                                "{inner_ind}if ((_div & {}ull) == 0ull) {{",
+                                vec_elems - 1
+                            );
+                            let _ = writeln!(
+                                out,
+                                "{inner_ind}    const uint64_t _mod_base = (static_cast<uint64_t>({vec_idx_expr}) * {vec_elems}ull) % _div;"
+                            );
+                            self.emit_load_tile(
+                                out,
+                                &format!("{inner_ind}    "),
+                                &tmp,
+                                buf,
+                                enc,
+                                "_mod_base",
+                                vec_elems,
+                                "0",
+                            );
+                            let _ = writeln!(out, "{inner_ind}    #pragma unroll");
+                            let _ = writeln!(
+                                out,
+                                "{inner_ind}    for (int _j = 0; _j < {vec_elems}; ++_j) {name}[_j] = {tmp}[_j];"
+                            );
+                            let _ = writeln!(out, "{inner_ind}}} else {{");
+                            let _ = writeln!(out, "{inner_ind}    #pragma unroll");
+                            let _ = writeln!(
+                                out,
+                                "{inner_ind}    for (int _j = 0; _j < {vec_elems}; ++_j) {{"
+                            );
+                            let val_c =
+                                self.emit_elem_expr(&rewritten, "_j", vec_elems, vec_idx_expr);
+                            let _ = writeln!(out, "{inner_ind}        {name}[_j] = {val_c};");
+                            let _ = writeln!(out, "{inner_ind}    }}");
+                            let _ = writeln!(out, "{inner_ind}}}");
+                            let _ = writeln!(out, "{indent}}}");
+                        }
+                    }
+                    (
+                        TileExpr::LoadScalar {
+                            buf,
+                            index: IndexExpr::Div(a, b),
+                        },
+                        ValueKind::Tile,
+                    ) if vec_elems > 1
+                        && matches!(a.as_ref(), IndexExpr::Elem)
+                        && !b.uses_elem() =>
+                    {
+                        if let Some((_, enc, _, _)) = self.spec.buffer_param(buf) {
+                            let div_c = emit_index_expr_u64(b);
+                            let inner_ind = format!("{indent}    ");
+                            let load_one = emit_scalar_load_expr(
+                                buf,
+                                enc,
+                                &format!(
+                                    "(static_cast<uint64_t>({vec_idx_expr}) * {vec_elems}ull) / _div"
+                                ),
+                            );
+                            let _ = writeln!(out, "{indent}float {name}[{vec_elems}];");
+                            let _ = writeln!(out, "{indent}{{");
+                            let _ = writeln!(out, "{inner_ind}const uint64_t _div = {div_c};");
+                            let _ = writeln!(
+                                out,
+                                "{inner_ind}if ((_div & {}ull) == 0ull) {{",
+                                vec_elems - 1
+                            );
+                            let _ = writeln!(out, "{inner_ind}    const float _v = {load_one};");
+                            let _ = writeln!(out, "{inner_ind}    #pragma unroll");
+                            let _ = writeln!(
+                                out,
+                                "{inner_ind}    for (int _j = 0; _j < {vec_elems}; ++_j) {name}[_j] = _v;"
+                            );
+                            let _ = writeln!(out, "{inner_ind}}} else {{");
+                            let _ = writeln!(out, "{inner_ind}    #pragma unroll");
+                            let _ = writeln!(
+                                out,
+                                "{inner_ind}    for (int _j = 0; _j < {vec_elems}; ++_j) {{"
+                            );
+                            let val_c =
+                                self.emit_elem_expr(&rewritten, "_j", vec_elems, vec_idx_expr);
+                            let _ = writeln!(out, "{inner_ind}        {name}[_j] = {val_c};");
+                            let _ = writeln!(out, "{inner_ind}    }}");
+                            let _ = writeln!(out, "{inner_ind}}}");
+                            let _ = writeln!(out, "{indent}}}");
+                        }
+                    }
                     (_, ValueKind::Tile) => {
                         let _ = writeln!(out, "{indent}float {name}[{vec_elems}];");
                         if vec_elems == 1 {
@@ -1070,7 +1175,76 @@ impl CudaLowerCtx<'_> {
 
                 let vkind = self.kinds.get(name).copied().unwrap_or(ValueKind::Scalar);
                 if vkind == ValueKind::Tile {
-                    if vec_elems == 1 {
+                    if *op == TileStoreOp::AddAssign
+                        && vec_elems > 1
+                        && let TileExpr::LoadTile { buf, base } = &rewritten
+                        && let Some((_, enc, _, _)) = self.spec.buffer_param(buf)
+                        && matches!(enc, QuantEncoding::Bf16 | QuantEncoding::F32)
+                    {
+                        let base_c = self.base_c(base);
+                        let _ = writeln!(out, "{indent}{{");
+                        let ind = format!("{indent}    ");
+                        match (enc, vec_elems) {
+                            (QuantEncoding::Bf16, 8) => {
+                                let _ = writeln!(
+                                    out,
+                                    "{ind}const uint4 _q = reinterpret_cast<const uint4*>({buf} + static_cast<uint64_t>({base_c}))[{vec_idx_expr}];"
+                                );
+                                let _ = writeln!(
+                                    out,
+                                    "{ind}{name}[0] += siphon_dsl::bf16_lo(_q.x); {name}[1] += siphon_dsl::bf16_hi(_q.x);"
+                                );
+                                let _ = writeln!(
+                                    out,
+                                    "{ind}{name}[2] += siphon_dsl::bf16_lo(_q.y); {name}[3] += siphon_dsl::bf16_hi(_q.y);"
+                                );
+                                let _ = writeln!(
+                                    out,
+                                    "{ind}{name}[4] += siphon_dsl::bf16_lo(_q.z); {name}[5] += siphon_dsl::bf16_hi(_q.z);"
+                                );
+                                let _ = writeln!(
+                                    out,
+                                    "{ind}{name}[6] += siphon_dsl::bf16_lo(_q.w); {name}[7] += siphon_dsl::bf16_hi(_q.w);"
+                                );
+                            }
+                            (QuantEncoding::Bf16, 4) => {
+                                let _ = writeln!(
+                                    out,
+                                    "{ind}const uint2 _q = reinterpret_cast<const uint2*>({buf} + static_cast<uint64_t>({base_c}))[{vec_idx_expr}];"
+                                );
+                                let _ = writeln!(
+                                    out,
+                                    "{ind}{name}[0] += siphon_dsl::bf16_lo(_q.x); {name}[1] += siphon_dsl::bf16_hi(_q.x);"
+                                );
+                                let _ = writeln!(
+                                    out,
+                                    "{ind}{name}[2] += siphon_dsl::bf16_lo(_q.y); {name}[3] += siphon_dsl::bf16_hi(_q.y);"
+                                );
+                            }
+                            (QuantEncoding::F32, 4) => {
+                                let _ = writeln!(
+                                    out,
+                                    "{ind}const float4 _q = reinterpret_cast<const float4*>({buf} + static_cast<uint64_t>({base_c}))[{vec_idx_expr}];"
+                                );
+                                let _ = writeln!(
+                                    out,
+                                    "{ind}{name}[0] += _q.x; {name}[1] += _q.y; {name}[2] += _q.z; {name}[3] += _q.w;"
+                                );
+                            }
+                            _ => {
+                                let _ = writeln!(out, "{ind}#pragma unroll");
+                                let _ = writeln!(
+                                    out,
+                                    "{ind}for (int _j = 0; _j < {vec_elems}; ++_j) {{"
+                                );
+                                let rhs_c =
+                                    self.emit_elem_expr(&rewritten, "_j", vec_elems, vec_idx_expr);
+                                let _ = writeln!(out, "{ind}    {name}[_j] += {rhs_c};");
+                                let _ = writeln!(out, "{ind}}}");
+                            }
+                        }
+                        let _ = writeln!(out, "{indent}}}");
+                    } else if vec_elems == 1 {
                         let rhs_c = self.emit_elem_expr(&rewritten, "0", vec_elems, vec_idx_expr);
                         match op {
                             TileStoreOp::Assign => {
@@ -1295,6 +1469,29 @@ impl CudaLowerCtx<'_> {
                 let _ = writeln!(
                     out,
                     "{indent}float {dst_name}[2] = {{{dst_name}_q.x, {dst_name}_q.y}};"
+                );
+            }
+            (QuantEncoding::Fp8E4m3, 4) => {
+                let _ = writeln!(
+                    out,
+                    "{indent}const uint32_t {dst_name}_q = reinterpret_cast<const uint32_t*>({buf} + static_cast<uint64_t>({base_c}))[{vec_idx_expr}];"
+                );
+                let _ = writeln!(out, "{indent}float {dst_name}[4];");
+                let _ = writeln!(
+                    out,
+                    "{indent}{dst_name}[0] = siphon_dsl::e4m3_to_f32(static_cast<uint8_t>({dst_name}_q & 0xffu));"
+                );
+                let _ = writeln!(
+                    out,
+                    "{indent}{dst_name}[1] = siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(({dst_name}_q >> 8) & 0xffu));"
+                );
+                let _ = writeln!(
+                    out,
+                    "{indent}{dst_name}[2] = siphon_dsl::e4m3_to_f32(static_cast<uint8_t>(({dst_name}_q >> 16) & 0xffu));"
+                );
+                let _ = writeln!(
+                    out,
+                    "{indent}{dst_name}[3] = siphon_dsl::e4m3_to_f32(static_cast<uint8_t>({dst_name}_q >> 24));"
                 );
             }
             (_, 1) => {
@@ -1608,9 +1805,10 @@ impl CudaLowerCtx<'_> {
                 self.emit_scalar_expr(b),
                 self.emit_scalar_expr(c)
             ),
-            TileExpr::LoadTile { .. } | TileExpr::Reduce { .. } | TileExpr::Mean(_) => {
-                "0.0f".to_owned()
-            }
+            TileExpr::LoadTile { .. }
+            | TileExpr::Reduce { .. }
+            | TileExpr::Mean(_)
+            | TileExpr::Macro { .. } => "0.0f".to_owned(),
         }
     }
 
@@ -1674,7 +1872,9 @@ impl CudaLowerCtx<'_> {
                 self.emit_elem_expr(b, j_expr, vec_elems, vec_idx_expr),
                 self.emit_elem_expr(c, j_expr, vec_elems, vec_idx_expr)
             ),
-            TileExpr::Reduce { .. } | TileExpr::Mean(_) => "0.0f".to_owned(),
+            TileExpr::Reduce { .. } | TileExpr::Mean(_) | TileExpr::Macro { .. } => {
+                "0.0f".to_owned()
+            }
         }
     }
 }
@@ -1775,6 +1975,7 @@ fn emit_scalar_load_expr(buf: &str, enc: QuantEncoding, idx_c: &str) -> String {
     match enc {
         QuantEncoding::Bf16 => format!("siphon_dsl::bf16_to_f32({elem})"),
         QuantEncoding::F16 => format!("__half2float({elem})"),
+        QuantEncoding::Fp8E4m3 => format!("siphon_dsl::e4m3_to_f32({elem})"),
         QuantEncoding::F32 => elem,
         _ => format!("static_cast<float>({elem})"),
     }
@@ -1784,6 +1985,7 @@ fn emit_f32_to_storage(val: &str, enc: QuantEncoding) -> String {
     match enc {
         QuantEncoding::Bf16 => format!("siphon_dsl::f32_to_bf16({val})"),
         QuantEncoding::F16 => format!("__float2half_rn({val})"),
+        QuantEncoding::Fp8E4m3 => format!("siphon_dsl::f32_to_fp8_e4m3_bits({val})"),
         QuantEncoding::F32 => val.to_owned(),
         other => format!("static_cast<{}>({val})", other.cuda_storage_type()),
     }
@@ -1799,10 +2001,16 @@ fn emit_unary_cuda(op: TileUnaryOp, x: &str) -> String {
         TileUnaryOp::Sigmoid => format!("siphon_dsl::sigmoidf_fast({x})"),
         TileUnaryOp::Silu => format!("siphon_dsl::siluf({x})"),
         TileUnaryOp::Tanh => format!("tanhf({x})"),
+        TileUnaryOp::GeluTanh => format!("siphon_dsl::gelu_tanh_f32({x})"),
+        TileUnaryOp::Relu2 => format!("siphon_dsl::relu2_f32({x})"),
+        TileUnaryOp::Sign => format!("siphon_dsl::sign_f32({x})"),
         TileUnaryOp::RoundTo(QuantEncoding::Bf16) => {
             format!("siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16({x}))")
         }
         TileUnaryOp::RoundTo(QuantEncoding::F16) => format!("__half2float(__float2half_rn({x}))"),
+        TileUnaryOp::RoundTo(QuantEncoding::Fp8E4m3) => {
+            format!("siphon_dsl::e4m3_to_f32(siphon_dsl::f32_to_fp8_e4m3_bits({x}))")
+        }
         TileUnaryOp::RoundTo(_) => x.to_owned(),
     }
 }

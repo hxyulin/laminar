@@ -1123,6 +1123,9 @@ pub(crate) fn emit_cuda_epilogue_expr(
                 TileUnaryOp::Sigmoid => format!("siphon_dsl::sigmoidf_fast({a})"),
                 TileUnaryOp::Silu => format!("siphon_dsl::siluf({a})"),
                 TileUnaryOp::Tanh => format!("tanhf({a})"),
+                TileUnaryOp::GeluTanh => format!("siphon_dsl::gelu_tanh_f32({a})"),
+                TileUnaryOp::Relu2 => format!("siphon_dsl::relu2_f32({a})"),
+                TileUnaryOp::Sign => format!("siphon_dsl::sign_f32({a})"),
                 TileUnaryOp::RoundTo(QuantEncoding::Bf16) => {
                     format!("siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16({a}))")
                 }
@@ -1154,6 +1157,10 @@ pub(crate) fn emit_cuda_epilogue_expr(
             format!("fmaf({ea}, {eb}, {ec})")
         }
         TileExpr::Reduce { .. } | TileExpr::Mean(_) => "0.0f".to_owned(),
+        TileExpr::Macro { .. } => {
+            let expanded = expr.desugar();
+            emit_cuda_epilogue_expr(&expanded, acc_map, buf_encs, row_c, group_c, elem_c)
+        }
     }
 }
 

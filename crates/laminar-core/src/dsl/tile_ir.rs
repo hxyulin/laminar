@@ -309,8 +309,63 @@ pub enum TileUnaryOp {
     Silu,
     /// Hyperbolic tangent (`tanh(x)`).
     Tanh,
+    /// Tanh-approximate GELU (`0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`).
+    GeluTanh,
+    /// Squared ReLU (`max(x, 0)^2`).
+    Relu2,
+    /// Signum (`+1` if `x > 0`, `-1` if `x < 0`, `0` otherwise).
+    Sign,
     /// Round `f32` value through `encoding` and widen back to `f32` (for exact BF16/FP16 parity).
     RoundTo(QuantEncoding),
+}
+
+/// High-level expression macro alias preserved for lossless `.lam` round-trip formatting and
+/// expanded via [`TileExpr::desugar`] / [`TileProgramSpec::lowered_form`] prior to backend lowering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TileMacroOp {
+    /// `rms_norm(x, w, eps)` -> `x * rsqrt(mean(x * x) + eps) * w`.
+    RmsNorm,
+    /// `rms_norm_1p(x, w, eps)` -> `x * rsqrt(mean(x * x) + eps) * (1.0 + w)`.
+    RmsNorm1p,
+    /// `silu_mul(gate, up)` -> `silu(gate) * up`.
+    SiluMul,
+    /// `gated_add(gate, val, acc)` -> `fma(sigmoid(gate), val, acc)`.
+    GatedAdd,
+    /// `unit_norm(x, eps)` -> `x * rsqrt(reduce_sum(x * x) + eps)`.
+    UnitNorm,
+    /// `softcap(x, cap)` -> `cap * tanh(x / cap)`.
+    Softcap,
+}
+
+impl TileMacroOp {
+    /// Canonical `.lam` syntax identifier.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::RmsNorm => "rms_norm",
+            Self::RmsNorm1p => "rms_norm_1p",
+            Self::SiluMul => "silu_mul",
+            Self::GatedAdd => "gated_add",
+            Self::UnitNorm => "unit_norm",
+            Self::Softcap => "softcap",
+        }
+    }
+
+    /// Required argument count.
+    #[must_use]
+    pub const fn arity(self) -> usize {
+        match self {
+            Self::RmsNorm | Self::RmsNorm1p | Self::GatedAdd => 3,
+            Self::SiluMul | Self::UnitNorm | Self::Softcap => 2,
+        }
+    }
+
+    /// Returns `true` if expanding this macro introduces a CTA-wide reduction collective.
+    #[must_use]
+    pub const fn introduces_reduction(self) -> bool {
+        matches!(self, Self::RmsNorm | Self::RmsNorm1p | Self::UnitNorm)
+    }
 }
 
 /// Binary `f32` tile/scalar operations.
@@ -403,6 +458,14 @@ pub enum TileExpr {
     },
     /// CTA-wide arithmetic mean across the row/group width in `f32` (`reduce_sum(expr) / width`).
     Mean(Box<TileExpr>),
+    /// High-level expression macro alias (e.g. `rms_norm`, `rms_norm_1p`, `silu_mul`, `gated_add`,
+    /// `unit_norm`, `softcap`), preserved for canonical `.lam` formatting and desugared before lowering.
+    Macro {
+        /// Macro operator kind.
+        op: TileMacroOp,
+        /// Positional argument expressions.
+        args: Vec<TileExpr>,
+    },
 }
 
 impl TileExpr {
@@ -468,11 +531,154 @@ impl TileExpr {
         Self::Mean(Box::new(expr))
     }
 
-    /// Returns `true` if this expression contains a `Reduce` or `Mean` collective.
+    /// Helper for `rms_norm(x, w, eps)`.
+    #[must_use]
+    pub fn rms_norm(x: Self, w: Self, eps: Self) -> Self {
+        Self::Macro {
+            op: TileMacroOp::RmsNorm,
+            args: vec![x, w, eps],
+        }
+    }
+
+    /// Helper for `rms_norm_1p(x, w, eps)`.
+    #[must_use]
+    pub fn rms_norm_1p(x: Self, w: Self, eps: Self) -> Self {
+        Self::Macro {
+            op: TileMacroOp::RmsNorm1p,
+            args: vec![x, w, eps],
+        }
+    }
+
+    /// Helper for `silu_mul(gate, up)`.
+    #[must_use]
+    pub fn silu_mul(gate: Self, up: Self) -> Self {
+        Self::Macro {
+            op: TileMacroOp::SiluMul,
+            args: vec![gate, up],
+        }
+    }
+
+    /// Helper for `gated_add(gate, val, acc)`.
+    #[must_use]
+    pub fn gated_add(gate: Self, val: Self, acc: Self) -> Self {
+        Self::Macro {
+            op: TileMacroOp::GatedAdd,
+            args: vec![gate, val, acc],
+        }
+    }
+
+    /// Helper for `unit_norm(x, eps)`.
+    #[must_use]
+    pub fn unit_norm(x: Self, eps: Self) -> Self {
+        Self::Macro {
+            op: TileMacroOp::UnitNorm,
+            args: vec![x, eps],
+        }
+    }
+
+    /// Helper for `softcap(x, cap)`.
+    #[must_use]
+    pub fn softcap(x: Self, cap: Self) -> Self {
+        Self::Macro {
+            op: TileMacroOp::Softcap,
+            args: vec![x, cap],
+        }
+    }
+
+    /// Recursively desugars all [`Self::Macro`] nodes into primitive [`TileExpr`] operations.
+    #[must_use]
+    pub fn desugar(&self) -> Self {
+        match self {
+            Self::LoadTile { .. }
+            | Self::LoadScalar { .. }
+            | Self::Param(_)
+            | Self::Var(_)
+            | Self::ConstF32(_)
+            | Self::ConstI32(_) => self.clone(),
+            Self::Unary { op, operand } => Self::unary(*op, operand.desugar()),
+            Self::Binary { op, lhs, rhs } => Self::binary(*op, lhs.desugar(), rhs.desugar()),
+            Self::Fma { a, b, c } => Self::fma(a.desugar(), b.desugar(), c.desugar()),
+            Self::Reduce { kind, expr } => Self::reduce(*kind, expr.desugar()),
+            Self::Mean(expr) => Self::mean(expr.desugar()),
+            Self::Macro { op, args } => {
+                let d: Vec<Self> = args.iter().map(Self::desugar).collect();
+                match (*op, d.as_slice()) {
+                    (TileMacroOp::RmsNorm, [x, w, eps]) => {
+                        let inv_rms = Self::unary(
+                            TileUnaryOp::Rsqrt,
+                            Self::binary(
+                                TileBinaryOp::Add,
+                                Self::mean(Self::binary(TileBinaryOp::Mul, x.clone(), x.clone())),
+                                eps.clone(),
+                            ),
+                        );
+                        Self::binary(
+                            TileBinaryOp::Mul,
+                            Self::binary(TileBinaryOp::Mul, x.clone(), inv_rms),
+                            w.clone(),
+                        )
+                    }
+                    (TileMacroOp::RmsNorm1p, [x, w, eps]) => {
+                        let inv_rms = Self::unary(
+                            TileUnaryOp::Rsqrt,
+                            Self::binary(
+                                TileBinaryOp::Add,
+                                Self::mean(Self::binary(TileBinaryOp::Mul, x.clone(), x.clone())),
+                                eps.clone(),
+                            ),
+                        );
+                        Self::binary(
+                            TileBinaryOp::Mul,
+                            Self::binary(TileBinaryOp::Mul, x.clone(), inv_rms),
+                            Self::binary(TileBinaryOp::Add, Self::ConstF32(1.0), w.clone()),
+                        )
+                    }
+                    (TileMacroOp::SiluMul, [gate, up]) => Self::binary(
+                        TileBinaryOp::Mul,
+                        Self::unary(TileUnaryOp::Silu, gate.clone()),
+                        up.clone(),
+                    ),
+                    (TileMacroOp::GatedAdd, [gate, val, acc]) => Self::fma(
+                        Self::unary(TileUnaryOp::Sigmoid, gate.clone()),
+                        val.clone(),
+                        acc.clone(),
+                    ),
+                    (TileMacroOp::UnitNorm, [x, eps]) => {
+                        let inv_norm = Self::unary(
+                            TileUnaryOp::Rsqrt,
+                            Self::binary(
+                                TileBinaryOp::Add,
+                                Self::reduce(
+                                    TileReduceKind::Sum,
+                                    Self::binary(TileBinaryOp::Mul, x.clone(), x.clone()),
+                                ),
+                                eps.clone(),
+                            ),
+                        );
+                        Self::binary(TileBinaryOp::Mul, x.clone(), inv_norm)
+                    }
+                    (TileMacroOp::Softcap, [x, cap]) => Self::binary(
+                        TileBinaryOp::Mul,
+                        cap.clone(),
+                        Self::unary(
+                            TileUnaryOp::Tanh,
+                            Self::binary(TileBinaryOp::Div, x.clone(), cap.clone()),
+                        ),
+                    ),
+                    _ => Self::ConstF32(0.0),
+                }
+            }
+        }
+    }
+
+    /// Returns `true` if this expression contains a `Reduce` or `Mean` collective (directly or via macro).
     #[must_use]
     pub fn contains_reduction(&self) -> bool {
         match self {
             Self::Reduce { .. } | Self::Mean(_) => true,
+            Self::Macro { op, args } => {
+                op.introduces_reduction() || args.iter().any(Self::contains_reduction)
+            }
             Self::Unary { operand, .. } => operand.contains_reduction(),
             Self::Binary { lhs, rhs, .. } => lhs.contains_reduction() || rhs.contains_reduction(),
             Self::Fma { a, b, c } => {
@@ -507,6 +713,11 @@ impl TileExpr {
                 b.collect_read_buffers(out);
                 c.collect_read_buffers(out);
             }
+            Self::Macro { args, .. } => {
+                for a in args {
+                    a.collect_read_buffers(out);
+                }
+            }
             Self::Param(_) | Self::Var(_) | Self::ConstF32(_) | Self::ConstI32(_) => {}
         }
     }
@@ -530,6 +741,11 @@ impl TileExpr {
                 a.collect_vars(out);
                 b.collect_vars(out);
                 c.collect_vars(out);
+            }
+            Self::Macro { args, .. } => {
+                for a in args {
+                    a.collect_vars(out);
+                }
             }
             Self::LoadTile { .. }
             | Self::LoadScalar { .. }
@@ -556,6 +772,11 @@ impl TileExpr {
                 a.collect_tile_bases(out);
                 b.collect_tile_bases(out);
                 c.collect_tile_bases(out);
+            }
+            Self::Macro { args, .. } => {
+                for a in args {
+                    a.collect_tile_bases(out);
+                }
             }
             Self::LoadScalar { .. }
             | Self::Param(_)
@@ -1545,6 +1766,36 @@ impl TileProgramSpec {
                     ValueKind::Scalar
                 }
             }
+            TileExpr::Macro { args, .. } => {
+                if args
+                    .iter()
+                    .any(|a| Self::expr_value_kind(a, vars) == ValueKind::Tile)
+                {
+                    ValueKind::Tile
+                } else {
+                    ValueKind::Scalar
+                }
+            }
+        }
+    }
+
+    /// Returns a macro-expanded, reduction-hoisted canonical form ready for backend lowering.
+    ///
+    /// 1. Expands every [`TileExpr::Macro`] (`rms_norm`, `rms_norm_1p`, `unit_norm`, `silu_mul`,
+    ///    `gated_add`, `softcap`) without duplicating non-trivial arguments.
+    /// 2. Hoists any CTA-wide reduction embedded inside a tile-valued `Store`, `Let`, or `Assign`
+    ///    into a preceding scalar `let __tile_red_N = ...;` binding so both single-pass and
+    ///    multi-pass lowerers across CUDA, Metal, Vulkan, and CPU emit optimal single-evaluation
+    ///    reduction code.
+    #[must_use]
+    pub fn lowered_form(&self) -> Self {
+        let mut next_tmp = 0usize;
+        let mut stmts = Vec::with_capacity(self.stmts.len());
+        lower_stmts_list(&self.stmts, &mut stmts, &mut next_tmp);
+        Self {
+            params: self.params.clone(),
+            domain: self.domain.clone(),
+            stmts,
         }
     }
 
@@ -1734,6 +1985,10 @@ fn validate_index_expr(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Validates all TileExpr variants including reductions and high-level macro arities."
+)]
 fn validate_expr(
     expr: &TileExpr,
     buffers: &BTreeMap<&str, (ArgRole, QuantEncoding, bool)>,
@@ -1842,6 +2097,332 @@ fn validate_expr(
             );
             validate_expr(inner, buffers, scalars, domain, env, loop_vars, true)
         }
+        TileExpr::Macro { op, args } => {
+            ensure!(
+                args.len() == op.arity(),
+                "`{}` expects {} argument(s), got {}",
+                op.name(),
+                op.arity(),
+                args.len()
+            );
+            if op.introduces_reduction() {
+                ensure!(
+                    !inside_reduction,
+                    "nested `{}` inside a reduction collective is not permitted",
+                    op.name()
+                );
+                ensure!(
+                    !matches!(domain, TileDomain::ElementParallel { .. }),
+                    "`{}` requires a `RowParallel` or `GroupRowParallel` domain",
+                    op.name()
+                );
+            }
+            for arg in args {
+                validate_expr(
+                    arg,
+                    buffers,
+                    scalars,
+                    domain,
+                    env,
+                    loop_vars,
+                    inside_reduction,
+                )?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn is_trivial_tile_expr(expr: &TileExpr) -> bool {
+    matches!(
+        expr,
+        TileExpr::Var(_) | TileExpr::Param(_) | TileExpr::ConstF32(_) | TileExpr::ConstI32(_)
+    )
+}
+
+fn lower_stmts_list(stmts: &[TileStmt], out: &mut Vec<TileStmt>, next_tmp: &mut usize) {
+    for stmt in stmts {
+        match stmt {
+            TileStmt::Let {
+                name,
+                mutable,
+                expr,
+            } => {
+                let expanded = expand_macros_in_expr(expr, out, next_tmp);
+                let final_expr = if expanded.contains_reduction() && expr_uses_tile_value(&expanded)
+                {
+                    hoist_embedded_reductions(&expanded, out, next_tmp)
+                } else {
+                    expanded
+                };
+                out.push(TileStmt::Let {
+                    name: name.clone(),
+                    mutable: *mutable,
+                    expr: final_expr,
+                });
+            }
+            TileStmt::Assign { name, expr, op } => {
+                let expanded = expand_macros_in_expr(expr, out, next_tmp);
+                let final_expr = if expanded.contains_reduction() && expr_uses_tile_value(&expanded)
+                {
+                    hoist_embedded_reductions(&expanded, out, next_tmp)
+                } else {
+                    expanded
+                };
+                out.push(TileStmt::Assign {
+                    name: name.clone(),
+                    expr: final_expr,
+                    op: *op,
+                });
+            }
+            TileStmt::Store {
+                buf,
+                base,
+                value,
+                op,
+            } => {
+                let expanded = expand_macros_in_expr(value, out, next_tmp);
+                let final_val = if expanded.contains_reduction() {
+                    hoist_embedded_reductions(&expanded, out, next_tmp)
+                } else {
+                    expanded
+                };
+                out.push(TileStmt::Store {
+                    buf: buf.clone(),
+                    base: base.clone(),
+                    value: final_val,
+                    op: *op,
+                });
+            }
+            TileStmt::ForUnroll { var, bound, body } => {
+                let mut inner_out = Vec::with_capacity(body.len());
+                lower_stmts_list(body, &mut inner_out, next_tmp);
+                out.push(TileStmt::ForUnroll {
+                    var: var.clone(),
+                    bound: bound.clone(),
+                    body: inner_out,
+                });
+            }
+        }
+    }
+}
+
+fn expr_uses_tile_value(expr: &TileExpr) -> bool {
+    match expr {
+        TileExpr::LoadTile { .. } | TileExpr::Var(_) => true,
+        TileExpr::LoadScalar { index, .. } => index.uses_elem(),
+        TileExpr::Param(_)
+        | TileExpr::ConstF32(_)
+        | TileExpr::ConstI32(_)
+        | TileExpr::Reduce { .. }
+        | TileExpr::Mean(_) => false,
+        TileExpr::Unary { operand, .. } => expr_uses_tile_value(operand),
+        TileExpr::Binary { lhs, rhs, .. } => expr_uses_tile_value(lhs) || expr_uses_tile_value(rhs),
+        TileExpr::Fma { a, b, c } => {
+            expr_uses_tile_value(a) || expr_uses_tile_value(b) || expr_uses_tile_value(c)
+        }
+        TileExpr::Macro { args, .. } => args.iter().any(expr_uses_tile_value),
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Expands all TileMacroOp variants into primitive SSA expressions with temp hoisting."
+)]
+fn expand_macros_in_expr(
+    expr: &TileExpr,
+    hoisted: &mut Vec<TileStmt>,
+    next_tmp: &mut usize,
+) -> TileExpr {
+    match expr {
+        TileExpr::LoadTile { .. }
+        | TileExpr::LoadScalar { .. }
+        | TileExpr::Param(_)
+        | TileExpr::Var(_)
+        | TileExpr::ConstF32(_)
+        | TileExpr::ConstI32(_) => expr.clone(),
+        TileExpr::Unary { op, operand } => {
+            TileExpr::unary(*op, expand_macros_in_expr(operand, hoisted, next_tmp))
+        }
+        TileExpr::Binary { op, lhs, rhs } => TileExpr::binary(
+            *op,
+            expand_macros_in_expr(lhs, hoisted, next_tmp),
+            expand_macros_in_expr(rhs, hoisted, next_tmp),
+        ),
+        TileExpr::Fma { a, b, c } => TileExpr::fma(
+            expand_macros_in_expr(a, hoisted, next_tmp),
+            expand_macros_in_expr(b, hoisted, next_tmp),
+            expand_macros_in_expr(c, hoisted, next_tmp),
+        ),
+        TileExpr::Reduce { kind, expr: inner } => {
+            TileExpr::reduce(*kind, expand_macros_in_expr(inner, hoisted, next_tmp))
+        }
+        TileExpr::Mean(inner) => TileExpr::mean(expand_macros_in_expr(inner, hoisted, next_tmp)),
+        TileExpr::Macro { op, args } => {
+            let d: Vec<TileExpr> = args
+                .iter()
+                .map(|a| expand_macros_in_expr(a, hoisted, next_tmp))
+                .collect();
+            match (*op, d.as_slice()) {
+                (TileMacroOp::RmsNorm | TileMacroOp::RmsNorm1p, [x, w, eps]) => {
+                    let x_ref = if is_trivial_tile_expr(x) {
+                        x.clone()
+                    } else {
+                        let tmp = format!("__tile_arg_{}", *next_tmp);
+                        *next_tmp += 1;
+                        hoisted.push(TileStmt::Let {
+                            name: tmp.clone(),
+                            mutable: false,
+                            expr: x.clone(),
+                        });
+                        TileExpr::Var(tmp)
+                    };
+                    let inv_name = format!("__tile_inv_rms_{}", *next_tmp);
+                    *next_tmp += 1;
+                    hoisted.push(TileStmt::Let {
+                        name: inv_name.clone(),
+                        mutable: false,
+                        expr: TileExpr::unary(
+                            TileUnaryOp::Rsqrt,
+                            TileExpr::binary(
+                                TileBinaryOp::Add,
+                                TileExpr::mean(TileExpr::binary(
+                                    TileBinaryOp::Mul,
+                                    x_ref.clone(),
+                                    x_ref.clone(),
+                                )),
+                                eps.clone(),
+                            ),
+                        ),
+                    });
+                    let scale = if *op == TileMacroOp::RmsNorm1p {
+                        TileExpr::binary(TileBinaryOp::Add, TileExpr::ConstF32(1.0), w.clone())
+                    } else {
+                        w.clone()
+                    };
+                    TileExpr::binary(
+                        TileBinaryOp::Mul,
+                        TileExpr::binary(TileBinaryOp::Mul, x_ref, TileExpr::Var(inv_name)),
+                        scale,
+                    )
+                }
+                (TileMacroOp::UnitNorm, [x, eps]) => {
+                    let x_ref = if is_trivial_tile_expr(x) {
+                        x.clone()
+                    } else {
+                        let tmp = format!("__tile_arg_{}", *next_tmp);
+                        *next_tmp += 1;
+                        hoisted.push(TileStmt::Let {
+                            name: tmp.clone(),
+                            mutable: false,
+                            expr: x.clone(),
+                        });
+                        TileExpr::Var(tmp)
+                    };
+                    let inv_name = format!("__tile_inv_norm_{}", *next_tmp);
+                    *next_tmp += 1;
+                    hoisted.push(TileStmt::Let {
+                        name: inv_name.clone(),
+                        mutable: false,
+                        expr: TileExpr::unary(
+                            TileUnaryOp::Rsqrt,
+                            TileExpr::binary(
+                                TileBinaryOp::Add,
+                                TileExpr::reduce(
+                                    TileReduceKind::Sum,
+                                    TileExpr::binary(
+                                        TileBinaryOp::Mul,
+                                        x_ref.clone(),
+                                        x_ref.clone(),
+                                    ),
+                                ),
+                                eps.clone(),
+                            ),
+                        ),
+                    });
+                    TileExpr::binary(TileBinaryOp::Mul, x_ref, TileExpr::Var(inv_name))
+                }
+                (TileMacroOp::SiluMul, [gate, up]) => TileExpr::binary(
+                    TileBinaryOp::Mul,
+                    TileExpr::unary(TileUnaryOp::Silu, gate.clone()),
+                    up.clone(),
+                ),
+                (TileMacroOp::GatedAdd, [gate, val, acc]) => TileExpr::fma(
+                    TileExpr::unary(TileUnaryOp::Sigmoid, gate.clone()),
+                    val.clone(),
+                    acc.clone(),
+                ),
+                (TileMacroOp::Softcap, [x, cap]) => {
+                    let cap_ref = if is_trivial_tile_expr(cap) {
+                        cap.clone()
+                    } else {
+                        let tmp = format!("__tile_cap_{}", *next_tmp);
+                        *next_tmp += 1;
+                        hoisted.push(TileStmt::Let {
+                            name: tmp.clone(),
+                            mutable: false,
+                            expr: cap.clone(),
+                        });
+                        TileExpr::Var(tmp)
+                    };
+                    TileExpr::binary(
+                        TileBinaryOp::Mul,
+                        cap_ref.clone(),
+                        TileExpr::unary(
+                            TileUnaryOp::Tanh,
+                            TileExpr::binary(TileBinaryOp::Div, x.clone(), cap_ref),
+                        ),
+                    )
+                }
+                _ => TileExpr::ConstF32(0.0),
+            }
+        }
+    }
+}
+
+fn hoist_embedded_reductions(
+    expr: &TileExpr,
+    hoisted: &mut Vec<TileStmt>,
+    next_tmp: &mut usize,
+) -> TileExpr {
+    if !expr.contains_reduction() {
+        return expr.clone();
+    }
+    if !expr_uses_tile_value(expr) {
+        let tmp = format!("__tile_red_{}", *next_tmp);
+        *next_tmp += 1;
+        hoisted.push(TileStmt::Let {
+            name: tmp.clone(),
+            mutable: false,
+            expr: expr.clone(),
+        });
+        return TileExpr::Var(tmp);
+    }
+    match expr {
+        TileExpr::Reduce { .. } | TileExpr::Mean(_) => {
+            let tmp = format!("__tile_red_{}", *next_tmp);
+            *next_tmp += 1;
+            hoisted.push(TileStmt::Let {
+                name: tmp.clone(),
+                mutable: false,
+                expr: expr.clone(),
+            });
+            TileExpr::Var(tmp)
+        }
+        TileExpr::Unary { op, operand } => {
+            TileExpr::unary(*op, hoist_embedded_reductions(operand, hoisted, next_tmp))
+        }
+        TileExpr::Binary { op, lhs, rhs } => TileExpr::binary(
+            *op,
+            hoist_embedded_reductions(lhs, hoisted, next_tmp),
+            hoist_embedded_reductions(rhs, hoisted, next_tmp),
+        ),
+        TileExpr::Fma { a, b, c } => TileExpr::fma(
+            hoist_embedded_reductions(a, hoisted, next_tmp),
+            hoist_embedded_reductions(b, hoisted, next_tmp),
+            hoist_embedded_reductions(c, hoisted, next_tmp),
+        ),
+        _ => expr.clone(),
     }
 }
 
@@ -1986,6 +2567,10 @@ fn count_expr_reductions(expr: &TileExpr) -> usize {
         }
         TileExpr::Fma { a, b, c } => {
             count_expr_reductions(a) + count_expr_reductions(b) + count_expr_reductions(c)
+        }
+        TileExpr::Macro { op, args } => {
+            usize::from(op.introduces_reduction())
+                + args.iter().map(count_expr_reductions).sum::<usize>()
         }
         TileExpr::LoadTile { .. }
         | TileExpr::LoadScalar { .. }
@@ -2264,5 +2849,66 @@ kernel loop_red(act x: f32, out y: f32, param rows: i32, param width: i32) {
         model
             .verify(&ops)
             .expect("loop-carried reduction must have 0 SMEM races");
+    }
+
+    #[test]
+    fn tile_program_high_level_aliases_roundtrip_desugar_and_emit() {
+        let src = r"
+kernel alias_showcase(
+    act x: bf16,
+    act gate: bf16,
+    weight w: bf16,
+    out out: bf16,
+    param rows: i32,
+    param width: i32,
+    param eps: f32,
+    param cap: f32,
+) {
+    tile_program rows(rows = rows, width = width) {
+        let xv = load_tile(x, row * width);
+        let gv = load_tile(gate, row * width);
+        let wt = load_tile(w, 0);
+        let a = rms_norm(xv, wt, eps);
+        let b = rms_norm_1p(a, wt, eps);
+        let c = unit_norm(b, eps);
+        let d = silu_mul(gv, c);
+        let e = gated_add(gv, gelu_tanh(d) + relu2(d), softcap(xv, cap));
+        store_tile(out, row * width, sign(e) * abs(e));
+    }
+}
+";
+        let p = parse_lam_single(src).expect("parse alias_showcase");
+        let printed = format_lam(&p);
+        for alias in [
+            "rms_norm(",
+            "rms_norm_1p(",
+            "unit_norm(",
+            "silu_mul(",
+            "gated_add(",
+            "gelu_tanh(",
+            "relu2(",
+            "softcap(",
+            "sign(",
+        ] {
+            assert!(
+                printed.contains(alias),
+                "formatted .lam must preserve alias `{alias}`:\n{printed}"
+            );
+        }
+        assert_eq!(
+            p,
+            parse_lam_single(&printed).expect("reparse printed"),
+            "alias roundtrip must be lossless"
+        );
+        for arch in [
+            TargetArch::CudaSm120a,
+            TargetArch::CudaSm89,
+            TargetArch::Metal,
+            TargetArch::VulkanCoopMat,
+            TargetArch::CpuNeon,
+        ] {
+            let emitted = p.emit(arch).expect("emit alias_showcase");
+            assert_ne!(emitted.source, "");
+        }
     }
 }

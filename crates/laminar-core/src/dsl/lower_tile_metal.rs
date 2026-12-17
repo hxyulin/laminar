@@ -29,6 +29,8 @@ pub fn emit_tile_program_metal(
     spec: &TileProgramSpec,
     program: &KernelProgram,
 ) -> [u32; 3] {
+    let lowered = spec.lowered_form();
+    let spec = &lowered;
     let sched = &program.schedule;
     let threads = sched.block_threads.max(32);
     let sgs = threads.div_ceil(32);
@@ -147,7 +149,7 @@ pub fn emit_tile_program_metal(
         }
         TileDomain::ElementParallel { count } => {
             let count_m = ctx.emit_index(count);
-            let _ = writeln!(out, "    const long total_elems = long({count_m});");
+            let _ = writeln!(out, "    const long _tile_total_elems = long({count_m});");
             ctx.emit_element_parallel_body(out, fast_vec);
         }
     }
@@ -236,17 +238,20 @@ impl MetalLowerCtx<'_> {
         if fast_vec > 1 {
             let _ = writeln!(
                 out,
-                "    if ((total_elems & {}) == 0 && ({align_cond})) {{",
+                "    if ((_tile_total_elems & {}) == 0 && ({align_cond})) {{",
                 fast_vec - 1
             );
-            let _ = writeln!(out, "        const long vec_n = total_elems / {fast_vec};");
             let _ = writeln!(
                 out,
-                "        const long stride = long(grid_size.x) * long(kThreads);"
+                "        const long _tile_vec_n = _tile_total_elems / {fast_vec};"
             );
             let _ = writeln!(
                 out,
-                "        for (long _vi = long(tgid.x) * long(kThreads) + long(tid_i); _vi < vec_n; _vi += stride) {{"
+                "        const long _tile_stride = long(grid_size.x) * long(kThreads);"
+            );
+            let _ = writeln!(
+                out,
+                "        for (long _vi = long(tgid.x) * long(kThreads) + long(tid_i); _vi < _tile_vec_n; _vi += _tile_stride) {{"
             );
             let mut red_id = 0usize;
             for stmt in &self.spec.stmts {
@@ -266,11 +271,11 @@ impl MetalLowerCtx<'_> {
         }
         let _ = writeln!(
             out,
-            "    const long stride = long(grid_size.x) * long(kThreads);"
+            "    const long _tile_stride = long(grid_size.x) * long(kThreads);"
         );
         let _ = writeln!(
             out,
-            "    for (long _e = long(tgid.x) * long(kThreads) + long(tid_i); _e < total_elems; _e += stride) {{"
+            "    for (long _e = long(tgid.x) * long(kThreads) + long(tid_i); _e < _tile_total_elems; _e += _tile_stride) {{"
         );
         let mut red_id = 0usize;
         for stmt in &self.spec.stmts {
@@ -1132,9 +1137,10 @@ impl MetalLowerCtx<'_> {
                 self.emit_scalar_expr(b),
                 self.emit_scalar_expr(c)
             ),
-            TileExpr::LoadTile { .. } | TileExpr::Reduce { .. } | TileExpr::Mean(_) => {
-                "0.0f".to_owned()
-            }
+            TileExpr::LoadTile { .. }
+            | TileExpr::Reduce { .. }
+            | TileExpr::Mean(_)
+            | TileExpr::Macro { .. } => "0.0f".to_owned(),
         }
     }
 
@@ -1195,7 +1201,9 @@ impl MetalLowerCtx<'_> {
                 self.emit_elem_expr(b, j_expr, vec_elems, vec_idx_expr),
                 self.emit_elem_expr(c, j_expr, vec_elems, vec_idx_expr)
             ),
-            TileExpr::Reduce { .. } | TileExpr::Mean(_) => "0.0f".to_owned(),
+            TileExpr::Reduce { .. } | TileExpr::Mean(_) | TileExpr::Macro { .. } => {
+                "0.0f".to_owned()
+            }
         }
     }
 
@@ -1366,8 +1374,14 @@ fn emit_unary_msl(op: TileUnaryOp, x: &str) -> String {
         TileUnaryOp::Sigmoid => format!("(1.0f / (1.0f + exp(-({x}))))"),
         TileUnaryOp::Silu => format!("(({x}) / (1.0f + exp(-({x}))))"),
         TileUnaryOp::Tanh => format!("tanh({x})"),
+        TileUnaryOp::GeluTanh => format!("gelu_tanh_f32({x})"),
+        TileUnaryOp::Relu2 => format!("relu2_f32({x})"),
+        TileUnaryOp::Sign => format!("sign_f32({x})"),
         TileUnaryOp::RoundTo(QuantEncoding::Bf16) => format!("float(bfloat({x}))"),
         TileUnaryOp::RoundTo(QuantEncoding::F16) => format!("float(half({x}))"),
+        TileUnaryOp::RoundTo(QuantEncoding::Fp8E4m3) => {
+            format!("e4m3_to_f32(f32_to_fp8_e4m3_bits({x}))")
+        }
         TileUnaryOp::RoundTo(_) => x.to_owned(),
     }
 }

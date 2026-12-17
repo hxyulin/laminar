@@ -1283,70 +1283,17 @@ kernel qwen4_dequant_nvfp4_unit_rows<N: dim = 1>(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_unit_norm_bf16_rows` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable TileProgram Qwen 4 FlashHead unit-norm BF16 rows using `unit_norm` alias (exact 3-arg ABI, 2048-wide single-pass fast path).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_unit_norm_bf16_rows<N: dim = 1>(
-    weight src: Tensor<[N], bf16>,
-    out out_unit: Tensor<[N], bf16>,
+kernel qwen4_unit_norm_bf16_rows(
+    weight src: bf16,
+    out out_unit: bf16,
     param rows: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4_mtp;
-    const int row = static_cast<int>(blockIdx.x);
-    if (row >= rows) return;
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const uint64_t r64 = static_cast<uint64_t>(row);
-
-    const uint4 raw = reinterpret_cast<const uint4*>(src + r64 * 2048)[tid];
-    const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
-    float vals[8];
-    float sq = 0.0f;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        vals[j * 2] = bf16_lo(words[j]);
-        vals[j * 2 + 1] = bf16_hi(words[j]);
-        sq = fmaf(vals[j * 2], vals[j * 2], sq);
-        sq = fmaf(vals[j * 2 + 1], vals[j * 2 + 1], sq);
-    }
-    __shared__ float s_sq[8];
-    sq = warp_sum(sq);
-    if (lane == 0) s_sq[warp] = sq;
-    __syncthreads();
-    if (warp == 0) {
-        float tot = (lane < 8) ? s_sq[lane] : 0.0f;
-#pragma unroll
-        for (int off = 4; off > 0; off >>= 1) {
-            tot += __shfl_xor_sync(0xffu, tot, off);
-        }
-        if (lane == 0) s_sq[0] = rsqrtf(fmaxf(tot, 1e-12f));
-    }
-    __syncthreads();
-    const float inv_norm = s_sq[0];
-    uint4 out_v;
-    out_v.x = pack_bf16x2_f32(vals[0] * inv_norm, vals[1] * inv_norm);
-    out_v.y = pack_bf16x2_f32(vals[2] * inv_norm, vals[3] * inv_norm);
-    out_v.z = pack_bf16x2_f32(vals[4] * inv_norm, vals[5] * inv_norm);
-    out_v.w = pack_bf16x2_f32(vals[6] * inv_norm, vals[7] * inv_norm);
-    reinterpret_cast<uint4*>(out_unit + r64 * 2048)[tid] = out_v;"#;
+    tile_program rows(rows = rows, width = 2048) {
+        let x = load_tile(src, row * 2048);
+        store_tile(out_unit, row * 2048, unit_norm(x, 1e-12));
     }
 }
 
@@ -2655,195 +2602,60 @@ kernel qwen4_argmax_bf16_rows_small<N: dim = 1>(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_copy_tap` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable TileProgram Qwen 4 DFlash tap copy (exact 6-arg ABI, 128-bit vectorized).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_copy_tap<N: dim = 1>(
-    weight src: Tensor<[N], bf16>,
-    out taps: Tensor<[N], bf16>,
+kernel qwen4_copy_tap(
+    weight src: bf16,
+    out taps: bf16,
     param rows: i32,
     param hidden: i32,
     param num_taps: i32,
     param tap_idx: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4_mtp;
-    const int r = blockIdx.x;
-    if (r >= rows) return;
-    const uint64_t src_base = static_cast<uint64_t>(r) * hidden;
-    const uint64_t dst_base = (static_cast<uint64_t>(r) * num_taps + tap_idx) * hidden;
-    if ((hidden & 7) == 0) {
-        const int vec8 = hidden >> 3;
-        const uint4* sv = reinterpret_cast<const uint4*>(src + src_base);
-        uint4* dv = reinterpret_cast<uint4*>(taps + dst_base);
-        for (int i = threadIdx.x; i < vec8; i += blockDim.x) {
-            dv[i] = sv[i];
-        }
-        return;
-    }
-    for (int d = threadIdx.x; d < hidden; d += blockDim.x) {
-        taps[dst_base + d] = src[src_base + d];
-    }"#;
+    tile_program rows(rows = rows, width = hidden) {
+        let v = load_tile(src, row * hidden);
+        store_tile(taps, (row * num_taps + tap_idx) * hidden, v);
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_hc_mean_tap` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable TileProgram Qwen 4 HC stream mean tap writer (exact 7-arg ABI, 128-bit vectorized).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_hc_mean_tap<N: dim = 1>(
-    weight hyper: Tensor<[N], bf16>,
-    out taps: Tensor<[N], bf16>,
+kernel qwen4_hc_mean_tap(
+    weight hyper: bf16,
+    out taps: bf16,
     param rows: i32,
     param hidden: i32,
     param hc_count: i32,
     param num_taps: i32,
     param tap_idx: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4_mtp;
-    const int r = blockIdx.x;
-    if (r >= rows) return;
-    const float inv_hc = 1.0f / static_cast<float>(hc_count);
-    const uint64_t src_row = static_cast<uint64_t>(r) * hc_count * hidden;
-    const uint64_t dst_base = (static_cast<uint64_t>(r) * num_taps + tap_idx) * hidden;
-
-    if ((hidden & 7) == 0) {
-        const int vec8 = hidden >> 3;
-        uint4* dst = reinterpret_cast<uint4*>(taps + dst_base);
-        for (int i = threadIdx.x; i < vec8; i += blockDim.x) {
-            float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-            for (int s = 0; s < hc_count; ++s) {
-                const uint4 q =
-                    reinterpret_cast<const uint4*>(hyper + src_row + static_cast<uint64_t>(s) * hidden)[i];
-                acc[0] += bf16_lo(q.x);
-                acc[1] += bf16_hi(q.x);
-                acc[2] += bf16_lo(q.y);
-                acc[3] += bf16_hi(q.y);
-                acc[4] += bf16_lo(q.z);
-                acc[5] += bf16_hi(q.z);
-                acc[6] += bf16_lo(q.w);
-                acc[7] += bf16_hi(q.w);
-            }
-#pragma unroll
-            for (int j = 0; j < 8; ++j) acc[j] *= inv_hc;
-            dst[i] = pack_bf16x8_f32(acc);
+    tile_program rows(rows = rows, width = hidden) {
+        let inv_hc = 1.0 / hc_count;
+        let mut acc = 0.0;
+        for s in 0..hc_count {
+            acc += load_tile(hyper, (row * hc_count + s) * hidden);
         }
-        return;
-    }
-
-    for (int d = threadIdx.x; d < hidden; d += blockDim.x) {
-        float acc = 0.0f;
-        for (int s = 0; s < hc_count; ++s) {
-            acc += bf16_to_f32(hyper[src_row + static_cast<uint64_t>(s) * hidden + d]);
-        }
-        taps[dst_base + d] = f32_to_bf16(acc * inv_hc);
-    }"#;
+        store_tile(taps, (row * num_taps + tap_idx) * hidden, acc * inv_hc);
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_dflash2_rms_norm` migrated from Siphon CUDA into Laminar stdlib.")]
-#[pdl(wait_after_preload = false, trigger = early_stage(0))]
+#[doc("Composable TileProgram Qwen 4 DFlash 2 RMSNorm using `rms_norm` alias with automatic PDL weight preload (exact 6-arg ABI).")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_dflash2_rms_norm<N: dim = 1>(
-    act x: Tensor<[N], bf16>,
-    weight w: Tensor<[N], bf16>,
-    out out: Tensor<[N], bf16>,
+kernel qwen4_dflash2_rms_norm(
+    act x: bf16,
+    weight w: bf16,
+    out out: bf16,
     param rows: i32,
     param hidden: i32,
     param eps: f32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = true) {
-        body r#"    using namespace siphon_qwen4_mtp;
-    const int r = blockIdx.x;
-    if (r >= rows) return;
-    pdl_wait();
-    pdl_trigger();
-    __shared__ float smem[8];
-    const uint64_t base = static_cast<uint64_t>(r) * hidden;
-
-    float sum_sq = 0.0f;
-    if ((hidden & 7) == 0) {
-        const int vec8 = hidden >> 3;
-        const uint4* xv = reinterpret_cast<const uint4*>(x + base);
-        for (int i = threadIdx.x; i < vec8; i += blockDim.x) {
-            float v[8];
-            unpack_bf16x8_f32(xv[i], v);
-#pragma unroll
-            for (int j = 0; j < 8; ++j) sum_sq = fmaf(v[j], v[j], sum_sq);
-        }
-        const float inv =
-            1.0f / sqrtf(block_sum_256(sum_sq, smem) / static_cast<float>(hidden) + eps);
-        const uint4* wv = reinterpret_cast<const uint4*>(w);
-        uint4* ov = reinterpret_cast<uint4*>(out + base);
-        for (int i = threadIdx.x; i < vec8; i += blockDim.x) {
-            float v[8], wf[8];
-            unpack_bf16x8_f32(xv[i], v);
-            unpack_bf16x8_f32(wv[i], wf);
-#pragma unroll
-            for (int j = 0; j < 8; ++j) v[j] = __fmul_rn(__fmul_rn(v[j], inv), wf[j]);
-            ov[i] = pack_bf16x8_f32(v);
-        }
-        return;
-    }
-
-    for (int d = threadIdx.x; d < hidden; d += blockDim.x) {
-        const float v = bf16_to_f32(x[base + d]);
-        sum_sq = fmaf(v, v, sum_sq);
-    }
-    const float inv = 1.0f / sqrtf(block_sum_256(sum_sq, smem) / static_cast<float>(hidden) + eps);
-    for (int d = threadIdx.x; d < hidden; d += blockDim.x) {
-        const float v = bf16_to_f32(x[base + d]);
-        out[base + d] = f32_to_bf16(__fmul_rn(__fmul_rn(v, inv), bf16_to_f32(w[d])));
-    }"#;
+    tile_program rows(rows = rows, width = hidden) {
+        let wt = load_tile(w, 0);
+        let xv = load_tile(x, row * hidden);
+        store_tile(out, row * hidden, rms_norm(xv, wt, eps));
     }
 }
 

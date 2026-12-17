@@ -4531,6 +4531,9 @@ fn emit_tile_program_vulkan(
         TileStoreOp, TileUnaryOp,
     };
 
+    let lowered = spec.lowered_form();
+    let spec = &lowered;
+
     emit_common_preamble(out, program, &[]);
     let threads = program.schedule.block_threads.max(32);
 
@@ -4662,6 +4665,13 @@ fn emit_tile_program_vulkan(
                     TileUnaryOp::Sigmoid => format!("(1.0 / (1.0 + exp(-({x}))))"),
                     TileUnaryOp::Silu => format!("(({x}) / (1.0 + exp(-({x}))))"),
                     TileUnaryOp::Tanh => format!("tanh({x})"),
+                    TileUnaryOp::GeluTanh => {
+                        format!(
+                            "(0.5 * ({x}) * (1.0 + tanh(0.79788456 * (({x}) + 0.044715 * ({x}) * ({x}) * ({x})))))"
+                        )
+                    }
+                    TileUnaryOp::Relu2 => format!("(max(({x}), 0.0) * max(({x}), 0.0))"),
+                    TileUnaryOp::Sign => format!("sign({x})"),
                     TileUnaryOp::RoundTo(_) => x,
                 }
             }
@@ -4683,7 +4693,9 @@ fn emit_tile_program_vulkan(
                 glsl_expr(b, scalars, elem_name),
                 glsl_expr(c, scalars, elem_name)
             ),
-            TileExpr::Reduce { .. } | TileExpr::Mean(_) => "0.0".to_owned(),
+            TileExpr::Reduce { .. } | TileExpr::Mean(_) | TileExpr::Macro { .. } => {
+                "0.0".to_owned()
+            }
         }
     }
 
