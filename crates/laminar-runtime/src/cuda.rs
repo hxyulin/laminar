@@ -371,6 +371,17 @@ pub fn compile_ptx_nvrtc(
     arch: TargetArch,
     extra_includes: &[PathBuf],
 ) -> anyhow::Result<String> {
+    compile_ptx_nvrtc_with_flags(source, arch, extra_includes, &[])
+}
+
+/// Compiles CUDA C++ `source` directly to PTX in-process via `libnvrtc.so`, forwarding
+/// additional compiler flags (such as `-D...` macro definitions).
+pub fn compile_ptx_nvrtc_with_flags(
+    source: &str,
+    arch: TargetArch,
+    extra_includes: &[PathBuf],
+    extra_flags: &[String],
+) -> anyhow::Result<String> {
     let Some(compute_arch) = nvrtc_compute_arch(arch) else {
         bail!("compile_ptx_nvrtc requires a CUDA arch, got {arch:?}");
     };
@@ -378,15 +389,21 @@ pub fn compile_ptx_nvrtc(
     let c_src = CString::new(source).context("CUDA source contains interior NUL byte")?;
     let c_name = CString::new("laminar_kernel.cu").expect("static string");
 
-    let mut opts = vec![
-        format!("--gpu-architecture={compute_arch}"),
-        "--std=c++17".to_owned(),
-    ];
+    let has_std = extra_flags
+        .iter()
+        .any(|f| f.starts_with("--std=") || f.starts_with("-std="));
+    let mut opts = vec![format!("--gpu-architecture={compute_arch}")];
+    if !has_std {
+        opts.push("--std=c++20".to_owned());
+    }
     for inc in find_cuda_include_dirs() {
         opts.push(format!("-I{}", inc.display()));
     }
     for inc in extra_includes {
         opts.push(format!("-I{}", inc.display()));
+    }
+    for flag in extra_flags {
+        opts.push(flag.clone());
     }
     let c_opts: Vec<CString> = opts
         .iter()
@@ -446,10 +463,37 @@ pub fn compile_ptx_cached(
     arch: TargetArch,
     extra_includes: &[PathBuf],
 ) -> anyhow::Result<(PathBuf, String, PtxCompilerKind)> {
+    compile_ptx_cached_with_flags(cache, source, arch, extra_includes, &[])
+}
+
+fn cache_key_with_flags(source: &str, extra_flags: &[String]) -> String {
+    if extra_flags.is_empty() {
+        return source.to_owned();
+    }
+    let mut key = String::with_capacity(source.len() + 64);
+    for flag in extra_flags {
+        key.push_str(flag);
+        key.push('\0');
+    }
+    key.push('\n');
+    key.push_str(source);
+    key
+}
+
+/// Compiles CUDA C++ `source` into cached PTX with optional extra compiler flags (`-D...`),
+/// preferring in-process NVRTC with automatic fallback to `nvcc --ptx -O3 -std=c++20`.
+pub fn compile_ptx_cached_with_flags(
+    cache: &KernelCache,
+    source: &str,
+    arch: TargetArch,
+    extra_includes: &[PathBuf],
+    extra_flags: &[String],
+) -> anyhow::Result<(PathBuf, String, PtxCompilerKind)> {
     let Some(arch_flag) = arch.cuda_arch_flag() else {
         bail!("compile_ptx_cached requires a CUDA arch, got {arch:?}");
     };
-    let ptx_path = cache.artifact_path(&format!("{arch_flag}_ptx"), source, "ptx");
+    let key_material = cache_key_with_flags(source, extra_flags);
+    let ptx_path = cache.artifact_path(&format!("{arch_flag}_ptx"), &key_material, "ptx");
     if ptx_path.is_file()
         && let Ok(cached) = fs::read_to_string(&ptx_path)
     {
@@ -457,7 +501,7 @@ pub fn compile_ptx_cached(
     }
 
     // 1. Try fast in-process NVRTC first.
-    if let Ok(ptx) = compile_ptx_nvrtc(source, arch, extra_includes) {
+    if let Ok(ptx) = compile_ptx_nvrtc_with_flags(source, arch, extra_includes, extra_flags) {
         cache.put_bytes(&ptx_path, ptx.as_bytes())?;
         return Ok((ptx_path, ptx, PtxCompilerKind::Nvrtc));
     }
@@ -471,9 +515,18 @@ pub fn compile_ptx_cached(
     let out_tmp = ptx_path.with_extension(format!("tmp.{pid}.ptx"));
     fs::write(&cu_tmp, source)?;
     let mut cmd = Command::new(&nvcc);
+    let has_std = extra_flags
+        .iter()
+        .any(|f| f.starts_with("--std=") || f.starts_with("-std="));
     cmd.args(["--ptx", "-O3", &format!("-arch={arch_flag}")]);
+    if !has_std {
+        cmd.arg("-std=c++20");
+    }
     for inc in extra_includes {
         cmd.arg("-I").arg(inc);
+    }
+    for flag in extra_flags {
+        cmd.arg(flag);
     }
     let output = cmd
         .arg("-o")
@@ -490,6 +543,47 @@ pub fn compile_ptx_cached(
     let ptx = fs::read_to_string(&out_tmp)?;
     fs::rename(&out_tmp, &ptx_path)?;
     Ok((ptx_path, ptx, PtxCompilerKind::Nvcc))
+}
+
+/// Runs `nvcc -E` on `source_path` to expand `#include`s and preprocessor macros for accurate
+/// signature extraction and header-aware audit caching.
+pub fn preprocess_cuda_source(
+    source_path: &Path,
+    arch: TargetArch,
+    extra_includes: &[PathBuf],
+    extra_flags: &[String],
+) -> anyhow::Result<String> {
+    let Some(arch_flag) = arch.cuda_arch_flag() else {
+        bail!("preprocess_cuda_source requires a CUDA arch, got {arch:?}");
+    };
+    let nvcc = find_nvcc().context("nvcc not found; set LAMINAR_NVCC or add nvcc to PATH")?;
+    let mut cmd = Command::new(&nvcc);
+    let has_std = extra_flags
+        .iter()
+        .any(|f| f.starts_with("--std=") || f.starts_with("-std="));
+    cmd.args(["-E", &format!("-arch={arch_flag}")]);
+    if !has_std {
+        cmd.arg("-std=c++20");
+    }
+    for inc in extra_includes {
+        cmd.arg("-I").arg(inc);
+    }
+    for flag in extra_flags {
+        cmd.arg(flag);
+    }
+    let output = cmd
+        .arg(source_path)
+        .output()
+        .with_context(|| format!("failed to invoke nvcc -E at {}", nvcc.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "nvcc -E failed on {} ({}): {stderr}",
+            source_path.display(),
+            output.status
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Assembles PTX text into a cached `.cubin` via `ptxas -v`, returning exact `PtxasStats`.
@@ -555,12 +649,33 @@ pub fn compile_cuda_jit_pipeline(
     max_registers: Option<u32>,
     extra_includes: &[PathBuf],
 ) -> anyhow::Result<CompiledCudaArtifacts> {
+    compile_cuda_jit_pipeline_with_flags(cache, source, arch, max_registers, extra_includes, &[])
+}
+
+/// Runs the full two-stage JIT pipeline (`CUDA C++ -> PTX -> CUBIN + PtxasStats`) with optional
+/// extra compiler flags (e.g. `-DSIPHON_CLUSTER16=1`), using in-process NVRTC + `ptxas` whenever
+/// possible and falling back cleanly to `nvcc --cubin -std=c++20`.
+pub fn compile_cuda_jit_pipeline_with_flags(
+    cache: &KernelCache,
+    source: &str,
+    arch: TargetArch,
+    max_registers: Option<u32>,
+    extra_includes: &[PathBuf],
+    extra_flags: &[String],
+) -> anyhow::Result<CompiledCudaArtifacts> {
     let (ptx_path, ptx_source, ptx_compiler) =
-        compile_ptx_cached(cache, source, arch, extra_includes)?;
+        compile_ptx_cached_with_flags(cache, source, arch, extra_includes, extra_flags)?;
     let (cubin_path, ptxas) =
         match compile_ptx_to_cubin_with_stats(cache, &ptx_source, arch, max_registers) {
             Ok(pair) => pair,
-            Err(_) => compile_cubin_with_stats(cache, source, arch, max_registers)?,
+            Err(_) => compile_cubin_with_stats_and_flags(
+                cache,
+                source,
+                arch,
+                max_registers,
+                extra_includes,
+                extra_flags,
+            )?,
         };
     Ok(CompiledCudaArtifacts {
         ptx_path,
@@ -579,6 +694,19 @@ pub fn compile_cubin_with_stats(
     arch: TargetArch,
     max_registers: Option<u32>,
 ) -> anyhow::Result<(PathBuf, PtxasStats)> {
+    compile_cubin_with_stats_and_flags(cache, source, arch, max_registers, &[], &[])
+}
+
+/// Compiles CUDA C++ `source` into a `.cubin` for `arch` with extra include paths and flags,
+/// returning both the `.cubin` path and parsed `ptxas` register / SMEM / spill statistics.
+pub fn compile_cubin_with_stats_and_flags(
+    cache: &KernelCache,
+    source: &str,
+    arch: TargetArch,
+    max_registers: Option<u32>,
+    extra_includes: &[PathBuf],
+    extra_flags: &[String],
+) -> anyhow::Result<(PathBuf, PtxasStats)> {
     let Some(arch_flag) = arch.cuda_arch_flag() else {
         bail!("compile_cubin_with_stats requires a CUDA arch, got {arch:?}");
     };
@@ -586,7 +714,8 @@ pub fn compile_cubin_with_stats(
         Some(r) => format!("{arch_flag}_r{r}"),
         None => arch_flag.to_owned(),
     };
-    let cubin_path = cache.artifact_path(&key_tag, source, "cubin");
+    let key_material = cache_key_with_flags(source, extra_flags);
+    let cubin_path = cache.artifact_path(&key_tag, &key_material, "cubin");
     let stats_path = cubin_path.with_extension("ptxas.json");
     if cubin_path.is_file()
         && stats_path.is_file()
@@ -601,12 +730,24 @@ pub fn compile_cubin_with_stats(
     let out_tmp = cubin_path.with_extension(format!("tmp.{pid}.cubin"));
     fs::write(&cu_tmp, source)?;
     let mut cmd = Command::new(&nvcc);
+    let has_std = extra_flags
+        .iter()
+        .any(|f| f.starts_with("--std=") || f.starts_with("-std="));
     cmd.args([
         "--cubin",
         "-O3",
         &format!("-arch={arch_flag}"),
         "-Xptxas=-v",
     ]);
+    if !has_std {
+        cmd.arg("-std=c++20");
+    }
+    for inc in extra_includes {
+        cmd.arg("-I").arg(inc);
+    }
+    for flag in extra_flags {
+        cmd.arg(flag);
+    }
     if let Some(r) = max_registers {
         cmd.arg(format!("--maxrregcount={r}"));
     }

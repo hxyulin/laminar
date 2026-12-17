@@ -66,6 +66,10 @@ pub const STDLIB_SUITE_SOURCES: &[(&str, &str)] = &[
         include_str!("../../../../stdlib/qwen4_gdn_batch_mtp.lam"),
     ),
     (
+        "qwen4_wave3a.lam",
+        include_str!("../../../../stdlib/qwen4_wave3a.lam"),
+    ),
+    (
         "qwen4_sm89_dense.lam",
         include_str!("../../../../stdlib/qwen4_sm89_dense.lam"),
     ),

@@ -37,6 +37,10 @@ fn base_schedule(block_threads: u32) -> TileSchedule {
         pdl: PdlPolicy::disabled(),
         reduce_scope: ReduceScope::Warp,
         mma: MmaInst::None,
+        staging: crate::dsl::StagingMode::Smem,
+        k_reduce: crate::dsl::KReductionOrder::Default,
+        l2_swizzle: crate::dsl::L2Swizzle::None,
+        warp_spec: crate::dsl::WarpSpecialize::None,
         occupancy: OccupancyContract::default(),
     }
 }
@@ -516,7 +520,43 @@ impl KernelBuilder {
             },
             max_spills,
             max_dynamic_smem: self.program.schedule.occupancy.max_dynamic_smem,
+            smem_carveout: self.program.schedule.occupancy.smem_carveout,
         };
+        self
+    }
+
+    /// Sets the preferred CUDA shared-memory carveout (`0..=100`, e.g. `100` for 100 KiB SMEM).
+    #[must_use]
+    pub const fn smem_carveout(mut self, pct: u32) -> Self {
+        self.program.schedule.occupancy.smem_carveout = Some(pct);
+        self
+    }
+
+    /// Sets weight staging mode (`Smem` vs zero-SMEM `RegisterDirect`).
+    #[must_use]
+    pub const fn staging(mut self, mode: crate::dsl::StagingMode) -> Self {
+        self.program.schedule.staging = mode;
+        self
+    }
+
+    /// Sets the cross-warp K-reduction tree order (`Default` vs 0-ULP `RowInvariantTree`).
+    #[must_use]
+    pub const fn k_reduce(mut self, order: crate::dsl::KReductionOrder) -> Self {
+        self.program.schedule.k_reduce = order;
+        self
+    }
+
+    /// Sets the 2D L2-cache CTA rasterization swizzle (`RowGroup` / `ColGroup`).
+    #[must_use]
+    pub const fn l2_swizzle(mut self, swizzle: crate::dsl::L2Swizzle) -> Self {
+        self.program.schedule.l2_swizzle = swizzle;
+        self
+    }
+
+    /// Sets producer/consumer warp specialization for TMA / async TC GEMMs.
+    #[must_use]
+    pub const fn warp_spec(mut self, spec: crate::dsl::WarpSpecialize) -> Self {
+        self.program.schedule.warp_spec = spec;
         self
     }
 

@@ -1,0 +1,1766 @@
+#[doc("Wave 3A zero-SMEM register-direct Tensor Core (`mma_bf16_m16n8k16`) split-K PDL HC down projection (`[256, 8192]` FP8 + optional `[4, 8192]` BF16 `block_inject`, `kNT=1`, `rows=1..=8`) with 0-ULP row-invariant K-reduction tree.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 4, max_spills = 0)]
+kernel qwen4_hc_down_splitk_fp8_mma_reg<B: dim = 1>(
+    weight weight0: Tensor<[256, 8192], fp8_e4m3>,
+    weight weight1: Tensor<[4, 8192], bf16>,
+    act hn: Tensor<[B, 8192], bf16>,
+    out partials: Tensor<[B, 260, 8], f32>,
+    param rows: i32,
+    param stride: i32,
+) {
+    grid (17, 8, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (16, 8, 1024),
+        split_k: 8,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 1,
+        preload: 1,
+        reduce: block,
+        mma: cuda_m16n8k16_bf16,
+        staging: register_direct,
+        k_reduce: row_invariant_tree,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        helper r#"template <int kNT>
+__device__ __forceinline__ void hc_down_splitk_fp8_mma_reg_impl(
+    const uint8_t* __restrict__ weight0, const __nv_bfloat16* __restrict__ weight1,
+    const __nv_bfloat16* hn, float* __restrict__ partials, int rows, int stride) {
+    const int tile = static_cast<int>(blockIdx.x);
+    const int sp = static_cast<int>(blockIdx.y);
+    const int row_base = static_cast<int>(blockIdx.z) * (kNT * 8);
+    const bool is_inj = (tile >= 16);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const uint64_t pol = siphon_dsl::evict_first_policy();
+    const int k_warp_base = sp * 1024 + warp * 128;
+
+    uint4 w0a, w0b, w1a, w1b;
+    if (!is_inj) {
+        const int m0 = tile * 16;
+        const int k_byte = k_warp_base + t * 16;
+        const uint8_t* ra = weight0 + static_cast<uint64_t>(m0 + g) * 8192 + k_byte;
+        const uint8_t* rb = weight0 + static_cast<uint64_t>(m0 + g + 8) * 8192 + k_byte;
+        w0a = siphon_dsl::load_weight_u4_evict(ra, pol);
+        w0b = siphon_dsl::load_weight_u4(ra + 64);
+        w1a = siphon_dsl::load_weight_u4_evict(rb, pol);
+        w1b = siphon_dsl::load_weight_u4(rb + 64);
+    } else {
+        const int k_u4 = (k_warp_base >> 3) + t * 2;
+        if (g < 4) {
+            const uint4* wv =
+                reinterpret_cast<const uint4*>(weight1 + static_cast<uint64_t>(g) * 8192) + k_u4;
+            w0a = siphon_dsl::load_weight_u4_evict(wv + 0, pol);
+            w0b = siphon_dsl::load_weight_u4_evict(wv + 1, pol);
+            w1a = siphon_dsl::load_weight_u4_evict(wv + 8, pol);
+            w1b = siphon_dsl::load_weight_u4_evict(wv + 9, pol);
+        } else {
+            w0a = make_uint4(0u, 0u, 0u, 0u);
+            w0b = make_uint4(0u, 0u, 0u, 0u);
+            w1a = make_uint4(0u, 0u, 0u, 0u);
+            w1b = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+
+    if (rows > 0) {
+        siphon_dsl::pdl_wait();
+    }
+    siphon_dsl::pdl_trigger();
+
+    const uint4* xv4[kNT];
+    bool live[kNT];
+#pragma unroll
+    for (int nt = 0; nt < kNT; ++nt) {
+        const int r_idx = row_base + nt * 8 + g;
+        live[nt] = r_idx < rows;
+        xv4[nt] = live[nt] ? reinterpret_cast<const uint4*>(hn + static_cast<uint64_t>(r_idx) * 8192)
+                           : nullptr;
+    }
+
+    float acc[kNT][4];
+#pragma unroll
+    for (int nt = 0; nt < kNT; ++nt) {
+        acc[nt][0] = 0.0f;
+        acc[nt][1] = 0.0f;
+        acc[nt][2] = 0.0f;
+        acc[nt][3] = 0.0f;
+    }
+
+    const int x_u4_base = (k_warp_base >> 3) + t * 2;
+    if (!is_inj) {
+        const uint4 wa_arr[2] = {w0a, w0b};
+        const uint4 wb_arr[2] = {w1a, w1b};
+        uint4 xa[2][kNT], xb[2][kNT];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int x_off = x_u4_base + j * 8;
+#pragma unroll
+            for (int nt = 0; nt < kNT; ++nt) {
+                xa[j][nt] = live[nt] ? xv4[nt][x_off] : make_uint4(0u, 0u, 0u, 0u);
+                xb[j][nt] = live[nt] ? xv4[nt][x_off + 1] : make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const uint32_t aw[4] = {wa_arr[j].x, wa_arr[j].y, wa_arr[j].z, wa_arr[j].w};
+            const uint32_t bw[4] = {wb_arr[j].x, wb_arr[j].y, wb_arr[j].z, wb_arr[j].w};
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const uint32_t a0 = siphon_dsl::e4m3x2_to_bf16x2(aw[q] & 0xffffu);
+                const uint32_t a1 = siphon_dsl::e4m3x2_to_bf16x2(bw[q] & 0xffffu);
+                const uint32_t a2 = siphon_dsl::e4m3x2_to_bf16x2(aw[q] >> 16);
+                const uint32_t a3 = siphon_dsl::e4m3x2_to_bf16x2(bw[q] >> 16);
+#pragma unroll
+                for (int nt = 0; nt < kNT; ++nt) {
+                    const uint32_t x0 = (q == 0) ? xa[j][nt].x
+                                        : (q == 1) ? xa[j][nt].z
+                                        : (q == 2) ? xb[j][nt].x
+                                                   : xb[j][nt].z;
+                    const uint32_t x1 = (q == 0) ? xa[j][nt].y
+                                        : (q == 1) ? xa[j][nt].w
+                                        : (q == 2) ? xb[j][nt].y
+                                                   : xb[j][nt].w;
+                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, x0, x1);
+                }
+            }
+        }
+    } else {
+        const uint4 wi_a[2] = {w0a, w1a};
+        const uint4 wi_b[2] = {w0b, w1b};
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int x_off = x_u4_base + j * 8;
+#pragma unroll
+            for (int nt = 0; nt < kNT; ++nt) {
+                const uint4 xa = live[nt] ? xv4[nt][x_off] : make_uint4(0u, 0u, 0u, 0u);
+                const uint4 xb = live[nt] ? xv4[nt][x_off + 1] : make_uint4(0u, 0u, 0u, 0u);
+                siphon_dsl::mma_bf16_m16n8k16(acc[nt], wi_a[j].x, 0u, wi_a[j].y, 0u, xa.x, xa.y);
+                siphon_dsl::mma_bf16_m16n8k16(acc[nt], wi_a[j].z, 0u, wi_a[j].w, 0u, xa.z, xa.w);
+                siphon_dsl::mma_bf16_m16n8k16(acc[nt], wi_b[j].x, 0u, wi_b[j].y, 0u, xb.x, xb.y);
+                siphon_dsl::mma_bf16_m16n8k16(acc[nt], wi_b[j].z, 0u, wi_b[j].w, 0u, xb.z, xb.w);
+            }
+        }
+    }
+
+    __shared__ float s_red[8][kNT * 4][32];
+#pragma unroll
+    for (int nt = 0; nt < kNT; ++nt) {
+        const int tok0 = row_base + nt * 8 + 2 * t;
+        const int tok1 = tok0 + 1;
+        if (tok0 < rows) {
+            s_red[warp][nt * 4 + 0][lane] = acc[nt][0];
+            if (!is_inj) s_red[warp][nt * 4 + 2][lane] = acc[nt][2];
+        }
+        if (tok1 < rows) {
+            s_red[warp][nt * 4 + 1][lane] = acc[nt][1];
+            if (!is_inj) s_red[warp][nt * 4 + 3][lane] = acc[nt][3];
+        }
+    }
+    __syncthreads();
+
+    if (warp < kNT) {
+        const int nt = warp;
+        const int tok0 = row_base + nt * 8 + 2 * t;
+        const int tok1 = tok0 + 1;
+        auto sum8 = [&](int reg) -> float {
+            return ((s_red[0][reg][lane] + s_red[1][reg][lane]) +
+                    (s_red[2][reg][lane] + s_red[3][reg][lane])) +
+                   ((s_red[4][reg][lane] + s_red[5][reg][lane]) +
+                    (s_red[6][reg][lane] + s_red[7][reg][lane]));
+        };
+        if (!is_inj) {
+            const int m0 = tile * 16;
+            if (tok0 < rows) {
+                partials[(static_cast<uint64_t>(tok0) * stride + m0 + g) * 8 + sp] =
+                    sum8(nt * 4 + 0);
+                partials[(static_cast<uint64_t>(tok0) * stride + m0 + g + 8) * 8 + sp] =
+                    sum8(nt * 4 + 2);
+            }
+            if (tok1 < rows) {
+                partials[(static_cast<uint64_t>(tok1) * stride + m0 + g) * 8 + sp] =
+                    sum8(nt * 4 + 1);
+                partials[(static_cast<uint64_t>(tok1) * stride + m0 + g + 8) * 8 + sp] =
+                    sum8(nt * 4 + 3);
+            }
+        } else if (g < 4) {
+            if (tok0 < rows) {
+                partials[(static_cast<uint64_t>(tok0) * stride + 256 + g) * 8 + sp] =
+                    sum8(nt * 4 + 0);
+            }
+            if (tok1 < rows) {
+                partials[(static_cast<uint64_t>(tok1) * stride + 256 + g) * 8 + sp] =
+                    sum8(nt * 4 + 1);
+            }
+        }
+    }
+}"#;
+        body r#"    hc_down_splitk_fp8_mma_reg_impl<1>(weight0, weight1, hn, partials, rows, stride);"#;
+    }
+}
+
+#[doc("Wave 3A zero-SMEM register-direct Tensor Core (`mma_bf16_m16n8k16`) split-K PDL HC down projection (`kNT=2`, `rows=9..=64`) with 0-ULP row-invariant K-reduction tree.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 3, max_spills = 0)]
+kernel qwen4_hc_down_splitk_fp8_mma_reg16<B: dim = 16>(
+    weight weight0: Tensor<[256, 8192], fp8_e4m3>,
+    weight weight1: Tensor<[4, 8192], bf16>,
+    act hn: Tensor<[B, 8192], bf16>,
+    out partials: Tensor<[B, 260, 8], f32>,
+    param rows: i32,
+    param stride: i32,
+) {
+    grid (17, 8, ceil_div(B, 16));
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (16, 16, 1024),
+        split_k: 8,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 1,
+        preload: 1,
+        reduce: block,
+        mma: cuda_m16n8k16_bf16,
+        staging: register_direct,
+        k_reduce: row_invariant_tree,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        helper r#"template <int kNT>
+__device__ __forceinline__ void hc_down_splitk_fp8_mma_reg_impl(
+    const uint8_t* __restrict__ weight0, const __nv_bfloat16* __restrict__ weight1,
+    const __nv_bfloat16* hn, float* __restrict__ partials, int rows, int stride) {
+    const int tile = static_cast<int>(blockIdx.x);
+    const int sp = static_cast<int>(blockIdx.y);
+    const int row_base = static_cast<int>(blockIdx.z) * (kNT * 8);
+    const bool is_inj = (tile >= 16);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const uint64_t pol = siphon_dsl::evict_first_policy();
+    const int k_warp_base = sp * 1024 + warp * 128;
+
+    uint4 w0a, w0b, w1a, w1b;
+    if (!is_inj) {
+        const int m0 = tile * 16;
+        const int k_byte = k_warp_base + t * 16;
+        const uint8_t* ra = weight0 + static_cast<uint64_t>(m0 + g) * 8192 + k_byte;
+        const uint8_t* rb = weight0 + static_cast<uint64_t>(m0 + g + 8) * 8192 + k_byte;
+        w0a = siphon_dsl::load_weight_u4_evict(ra, pol);
+        w0b = siphon_dsl::load_weight_u4(ra + 64);
+        w1a = siphon_dsl::load_weight_u4_evict(rb, pol);
+        w1b = siphon_dsl::load_weight_u4(rb + 64);
+    } else {
+        const int k_u4 = (k_warp_base >> 3) + t * 2;
+        if (g < 4) {
+            const uint4* wv =
+                reinterpret_cast<const uint4*>(weight1 + static_cast<uint64_t>(g) * 8192) + k_u4;
+            w0a = siphon_dsl::load_weight_u4_evict(wv + 0, pol);
+            w0b = siphon_dsl::load_weight_u4_evict(wv + 1, pol);
+            w1a = siphon_dsl::load_weight_u4_evict(wv + 8, pol);
+            w1b = siphon_dsl::load_weight_u4_evict(wv + 9, pol);
+        } else {
+            w0a = make_uint4(0u, 0u, 0u, 0u);
+            w0b = make_uint4(0u, 0u, 0u, 0u);
+            w1a = make_uint4(0u, 0u, 0u, 0u);
+            w1b = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+
+    if (rows > 0) {
+        siphon_dsl::pdl_wait();
+    }
+    siphon_dsl::pdl_trigger();
+
+    const uint4* xv4[kNT];
+    bool live[kNT];
+#pragma unroll
+    for (int nt = 0; nt < kNT; ++nt) {
+        const int r_idx = row_base + nt * 8 + g;
+        live[nt] = r_idx < rows;
+        xv4[nt] = live[nt] ? reinterpret_cast<const uint4*>(hn + static_cast<uint64_t>(r_idx) * 8192)
+                           : nullptr;
+    }
+
+    float acc[kNT][4];
+#pragma unroll
+    for (int nt = 0; nt < kNT; ++nt) {
+        acc[nt][0] = 0.0f;
+        acc[nt][1] = 0.0f;
+        acc[nt][2] = 0.0f;
+        acc[nt][3] = 0.0f;
+    }
+
+    const int x_u4_base = (k_warp_base >> 3) + t * 2;
+    if (!is_inj) {
+        const uint4 wa_arr[2] = {w0a, w0b};
+        const uint4 wb_arr[2] = {w1a, w1b};
+        uint4 xa[2][kNT], xb[2][kNT];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int x_off = x_u4_base + j * 8;
+#pragma unroll
+            for (int nt = 0; nt < kNT; ++nt) {
+                xa[j][nt] = live[nt] ? xv4[nt][x_off] : make_uint4(0u, 0u, 0u, 0u);
+                xb[j][nt] = live[nt] ? xv4[nt][x_off + 1] : make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const uint32_t aw[4] = {wa_arr[j].x, wa_arr[j].y, wa_arr[j].z, wa_arr[j].w};
+            const uint32_t bw[4] = {wb_arr[j].x, wb_arr[j].y, wb_arr[j].z, wb_arr[j].w};
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const uint32_t a0 = siphon_dsl::e4m3x2_to_bf16x2(aw[q] & 0xffffu);
+                const uint32_t a1 = siphon_dsl::e4m3x2_to_bf16x2(bw[q] & 0xffffu);
+                const uint32_t a2 = siphon_dsl::e4m3x2_to_bf16x2(aw[q] >> 16);
+                const uint32_t a3 = siphon_dsl::e4m3x2_to_bf16x2(bw[q] >> 16);
+#pragma unroll
+                for (int nt = 0; nt < kNT; ++nt) {
+                    const uint32_t x0 = (q == 0) ? xa[j][nt].x
+                                        : (q == 1) ? xa[j][nt].z
+                                        : (q == 2) ? xb[j][nt].x
+                                                   : xb[j][nt].z;
+                    const uint32_t x1 = (q == 0) ? xa[j][nt].y
+                                        : (q == 1) ? xa[j][nt].w
+                                        : (q == 2) ? xb[j][nt].y
+                                                   : xb[j][nt].w;
+                    siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, x0, x1);
+                }
+            }
+        }
+    } else {
+        const uint4 wi_a[2] = {w0a, w1a};
+        const uint4 wi_b[2] = {w0b, w1b};
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int x_off = x_u4_base + j * 8;
+#pragma unroll
+            for (int nt = 0; nt < kNT; ++nt) {
+                const uint4 xa = live[nt] ? xv4[nt][x_off] : make_uint4(0u, 0u, 0u, 0u);
+                const uint4 xb = live[nt] ? xv4[nt][x_off + 1] : make_uint4(0u, 0u, 0u, 0u);
+                siphon_dsl::mma_bf16_m16n8k16(acc[nt], wi_a[j].x, 0u, wi_a[j].y, 0u, xa.x, xa.y);
+                siphon_dsl::mma_bf16_m16n8k16(acc[nt], wi_a[j].z, 0u, wi_a[j].w, 0u, xa.z, xa.w);
+                siphon_dsl::mma_bf16_m16n8k16(acc[nt], wi_b[j].x, 0u, wi_b[j].y, 0u, xb.x, xb.y);
+                siphon_dsl::mma_bf16_m16n8k16(acc[nt], wi_b[j].z, 0u, wi_b[j].w, 0u, xb.z, xb.w);
+            }
+        }
+    }
+
+    __shared__ float s_red[8][kNT * 4][32];
+#pragma unroll
+    for (int nt = 0; nt < kNT; ++nt) {
+        const int tok0 = row_base + nt * 8 + 2 * t;
+        const int tok1 = tok0 + 1;
+        if (tok0 < rows) {
+            s_red[warp][nt * 4 + 0][lane] = acc[nt][0];
+            if (!is_inj) s_red[warp][nt * 4 + 2][lane] = acc[nt][2];
+        }
+        if (tok1 < rows) {
+            s_red[warp][nt * 4 + 1][lane] = acc[nt][1];
+            if (!is_inj) s_red[warp][nt * 4 + 3][lane] = acc[nt][3];
+        }
+    }
+    __syncthreads();
+
+    if (warp < kNT) {
+        const int nt = warp;
+        const int tok0 = row_base + nt * 8 + 2 * t;
+        const int tok1 = tok0 + 1;
+        auto sum8 = [&](int reg) -> float {
+            return ((s_red[0][reg][lane] + s_red[1][reg][lane]) +
+                    (s_red[2][reg][lane] + s_red[3][reg][lane])) +
+                   ((s_red[4][reg][lane] + s_red[5][reg][lane]) +
+                    (s_red[6][reg][lane] + s_red[7][reg][lane]));
+        };
+        if (!is_inj) {
+            const int m0 = tile * 16;
+            if (tok0 < rows) {
+                partials[(static_cast<uint64_t>(tok0) * stride + m0 + g) * 8 + sp] =
+                    sum8(nt * 4 + 0);
+                partials[(static_cast<uint64_t>(tok0) * stride + m0 + g + 8) * 8 + sp] =
+                    sum8(nt * 4 + 2);
+            }
+            if (tok1 < rows) {
+                partials[(static_cast<uint64_t>(tok1) * stride + m0 + g) * 8 + sp] =
+                    sum8(nt * 4 + 1);
+                partials[(static_cast<uint64_t>(tok1) * stride + m0 + g + 8) * 8 + sp] =
+                    sum8(nt * 4 + 3);
+            }
+        } else if (g < 4) {
+            if (tok0 < rows) {
+                partials[(static_cast<uint64_t>(tok0) * stride + 256 + g) * 8 + sp] =
+                    sum8(nt * 4 + 0);
+            }
+            if (tok1 < rows) {
+                partials[(static_cast<uint64_t>(tok1) * stride + 256 + g) * 8 + sp] =
+                    sum8(nt * 4 + 1);
+            }
+        }
+    }
+}"#;
+        body r#"    hc_down_splitk_fp8_mma_reg_impl<2>(weight0, weight1, hn, partials, rows, stride);"#;
+    }
+}
+
+#[doc("Wave 3A zero-SMEM register-direct Tensor Core (`mma_bf16_m16n8k16`) PDL HC input_mix_up + inline split-K silu_div + hc_mix (`kNT=1`, `rows=1..=8`).")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 6, max_spills = 0)]
+kernel qwen4_hc_up_mix_fp8_mma_reg<B: dim = 1>(
+    weight weight0: Tensor<[4, 2048, 256], fp8_e4m3>,
+    weight down_scale0: Tensor<[4, 2048], f32>,
+    weight down_scale1: Tensor<[256], f32>,
+    act down_partials: Tensor<[B, 260, 8], f32>,
+    act pre_down: Tensor<[B, 256], bf16>,
+    act hyper_normed: Tensor<[B, 4, 2048], bf16>,
+    out mixed: Tensor<[B, 2048], bf16>,
+    out inj_w_out: Tensor<[B, 4], f32>,
+    param rows: i32,
+    param stride: i32,
+) {
+    grid (128, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 1,
+        tile: (16, 8, 256),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 1,
+        preload: 1,
+        reduce: block,
+        mma: cuda_m16n8k16_bf16,
+        staging: register_direct,
+        k_reduce: row_invariant_tree,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        helper r#"template <int kNT>
+__device__ __forceinline__ void hc_up_mix_fp8_mma_reg_impl(
+    const uint8_t* __restrict__ weight0, const float* __restrict__ down_scale0,
+    const float* __restrict__ down_scale1, const float* down_partials,
+    const __nv_bfloat16* pre_down, const __nv_bfloat16* hyper_normed,
+    __nv_bfloat16* __restrict__ mixed, float* __restrict__ inj_w_out, int rows, int stride) {
+    constexpr int kMaxRows = kNT * 8;
+    const int d0 = static_cast<int>(blockIdx.x) * 16;
+    const int row_base = static_cast<int>(blockIdx.y) * kMaxRows;
+    const int tile_rows = min(kMaxRows, max(0, rows - row_base));
+    const int tid = static_cast<int>(threadIdx.x);
+    const int s = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const uint64_t pol = siphon_dsl::evict_first_policy();
+
+    const uint8_t* ra = weight0 + (static_cast<uint64_t>(s) * 2048 + d0 + g) * 256 + t * 16;
+    const uint8_t* rb = weight0 + (static_cast<uint64_t>(s) * 2048 + d0 + g + 8) * 256 + t * 16;
+    uint4 wa[4], wb[4];
+    wa[0] = siphon_dsl::load_weight_u4_evict(ra + 0, pol);
+    wa[1] = siphon_dsl::load_weight_u4(ra + 64);
+    wa[2] = siphon_dsl::load_weight_u4(ra + 128);
+    wa[3] = siphon_dsl::load_weight_u4(ra + 192);
+    wb[0] = siphon_dsl::load_weight_u4_evict(rb + 0, pol);
+    wb[1] = siphon_dsl::load_weight_u4(rb + 64);
+    wb[2] = siphon_dsl::load_weight_u4(rb + 128);
+    wb[3] = siphon_dsl::load_weight_u4(rb + 192);
+
+    const float sc_a = down_scale0[s * 2048 + d0 + g];
+    const float sc_b = down_scale0[s * 2048 + d0 + g + 8];
+    const float ds0 = (kNT == 1 && pre_down == nullptr) ? down_scale1[tid] : 0.0f;
+    const float ds1 = (kNT == 1 && pre_down == nullptr) ? down_scale1[tid + 128] : 0.0f;
+
+    if (rows > 0) {
+        siphon_dsl::pdl_wait();
+    }
+    siphon_dsl::pdl_trigger();
+
+    __shared__ __align__(16) __nv_bfloat16 s_down[kNT == 1 ? 8 : 1][256];
+    __shared__ __align__(16) __nv_bfloat16 s_hn[4][kMaxRows][16];
+    __shared__ float s_mix[4][kMaxRows][17];
+
+    if (lane < tile_rows * 2) {
+        const int hr = lane >> 1;
+        const int half = lane & 1;
+        siphon_dsl::cp_async16_cg(
+            &s_hn[s][hr][half * 8],
+            hyper_normed + (static_cast<uint64_t>(row_base + hr) * 4 + s) * 2048 + d0 + half * 8);
+    }
+    siphon_dsl::cp_async_commit();
+
+    if constexpr (kNT == 1) {
+        if (pre_down == nullptr) {
+            const float4* dp4 = reinterpret_cast<const float4*>(down_partials);
+            if (rows == 1) {
+                const float4 a0 = dp4[tid * 2];
+                const float4 b0 = dp4[tid * 2 + 1];
+                const float sum0 = (a0.x + a0.y) + (a0.z + a0.w) + (b0.x + b0.y) + (b0.z + b0.w);
+                const float v0 = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(sum0 * ds0));
+                s_down[0][tid] = siphon_dsl::f32_to_bf16(siphon_dsl::siluf(v0 * 0.25f));
+
+                const float4 a1 = dp4[(tid + 128) * 2];
+                const float4 b1 = dp4[(tid + 128) * 2 + 1];
+                const float sum1 = (a1.x + a1.y) + (a1.z + a1.w) + (b1.x + b1.y) + (b1.z + b1.w);
+                const float v1 = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(sum1 * ds1));
+                s_down[0][tid + 128] = siphon_dsl::f32_to_bf16(siphon_dsl::siluf(v1 * 0.25f));
+
+                if (blockIdx.x == 0 && inj_w_out != nullptr && tid < 4) {
+                    const uint64_t off = (256ULL + tid) * 2;
+                    const float4 ia = dp4[off];
+                    const float4 ib = dp4[off + 1];
+                    const float isum =
+                        (ia.x + ia.y) + (ia.z + ia.w) + (ib.x + ib.y) + (ib.z + ib.w);
+                    const float iv = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(isum));
+                    inj_w_out[tid] = 2.0f * siphon_dsl::sigmoidf_fast(iv * 0.25f);
+                }
+            } else {
+                for (int r = 0; r < rows; ++r) {
+                    const uint64_t row_base_p = static_cast<uint64_t>(r) * stride * 2;
+                    const float4 a0 = dp4[row_base_p + tid * 2];
+                    const float4 b0 = dp4[row_base_p + tid * 2 + 1];
+                    const float sum0 =
+                        (a0.x + a0.y) + (a0.z + a0.w) + (b0.x + b0.y) + (b0.z + b0.w);
+                    const float v0 = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(sum0 * ds0));
+                    s_down[r][tid] = siphon_dsl::f32_to_bf16(siphon_dsl::siluf(v0 * 0.25f));
+
+                    const float4 a1 = dp4[row_base_p + (tid + 128) * 2];
+                    const float4 b1 = dp4[row_base_p + (tid + 128) * 2 + 1];
+                    const float sum1 =
+                        (a1.x + a1.y) + (a1.z + a1.w) + (b1.x + b1.y) + (b1.z + b1.w);
+                    const float v1 = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(sum1 * ds1));
+                    s_down[r][tid + 128] = siphon_dsl::f32_to_bf16(siphon_dsl::siluf(v1 * 0.25f));
+                }
+                if (blockIdx.x == 0 && inj_w_out != nullptr && tid < rows * 4) {
+                    const int r = tid >> 2;
+                    const int st = tid & 3;
+                    const uint64_t off = (static_cast<uint64_t>(r) * stride + 256 + st) * 2;
+                    const float4 a = dp4[off];
+                    const float4 b = dp4[off + 1];
+                    const float sum = (a.x + a.y) + (a.z + a.w) + (b.x + b.y) + (b.z + b.w);
+                    const float v = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(sum));
+                    inj_w_out[r * 4 + st] = 2.0f * siphon_dsl::sigmoidf_fast(v * 0.25f);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    const uint4* xv4[kNT];
+    bool live[kNT];
+#pragma unroll
+    for (int nt = 0; nt < kNT; ++nt) {
+        const int r_idx = row_base + nt * 8 + g;
+        live[nt] = r_idx < rows;
+        xv4[nt] = (live[nt] && pre_down != nullptr)
+                      ? reinterpret_cast<const uint4*>(pre_down + static_cast<uint64_t>(r_idx) * 256)
+                      : nullptr;
+    }
+
+    float acc[kNT][4];
+#pragma unroll
+    for (int nt = 0; nt < kNT; ++nt) {
+        acc[nt][0] = 0.0f;
+        acc[nt][1] = 0.0f;
+        acc[nt][2] = 0.0f;
+        acc[nt][3] = 0.0f;
+    }
+
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int x_off = j * 8 + t * 2;
+        uint4 xa[kNT], xb[kNT];
+        if constexpr (kNT == 1) {
+            if (pre_down == nullptr) {
+                xa[0] = live[0] ? reinterpret_cast<const uint4*>(&s_down[g][0])[x_off]
+                                : make_uint4(0u, 0u, 0u, 0u);
+                xb[0] = live[0] ? reinterpret_cast<const uint4*>(&s_down[g][0])[x_off + 1]
+                                : make_uint4(0u, 0u, 0u, 0u);
+            } else {
+                xa[0] = live[0] ? xv4[0][x_off] : make_uint4(0u, 0u, 0u, 0u);
+                xb[0] = live[0] ? xv4[0][x_off + 1] : make_uint4(0u, 0u, 0u, 0u);
+            }
+        } else {
+#pragma unroll
+            for (int nt = 0; nt < kNT; ++nt) {
+                xa[nt] = live[nt] ? xv4[nt][x_off] : make_uint4(0u, 0u, 0u, 0u);
+                xb[nt] = live[nt] ? xv4[nt][x_off + 1] : make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        const uint32_t aw[4] = {wa[j].x, wa[j].y, wa[j].z, wa[j].w};
+        const uint32_t bw[4] = {wb[j].x, wb[j].y, wb[j].z, wb[j].w};
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const uint32_t a0 = siphon_dsl::e4m3x2_to_bf16x2(aw[q] & 0xffffu);
+            const uint32_t a1 = siphon_dsl::e4m3x2_to_bf16x2(bw[q] & 0xffffu);
+            const uint32_t a2 = siphon_dsl::e4m3x2_to_bf16x2(aw[q] >> 16);
+            const uint32_t a3 = siphon_dsl::e4m3x2_to_bf16x2(bw[q] >> 16);
+#pragma unroll
+            for (int nt = 0; nt < kNT; ++nt) {
+                const uint32_t x0 =
+                    (q == 0) ? xa[nt].x : (q == 1) ? xa[nt].z : (q == 2) ? xb[nt].x : xb[nt].z;
+                const uint32_t x1 =
+                    (q == 0) ? xa[nt].y : (q == 1) ? xa[nt].w : (q == 2) ? xb[nt].y : xb[nt].w;
+                siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, x0, x1);
+            }
+        }
+    }
+
+    siphon_dsl::cp_async_wait<0>();
+    __syncwarp();
+
+#pragma unroll
+    for (int nt = 0; nt < kNT; ++nt) {
+        const int lr0 = nt * 8 + 2 * t;
+        const int lr1 = lr0 + 1;
+        if (lr0 < tile_rows) {
+            const float u0a = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(acc[nt][0] * sc_a));
+            const float u0b = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(acc[nt][2] * sc_b));
+            s_mix[s][lr0][g] = siphon_dsl::sigmoidf_fast(u0a) * siphon_dsl::bf16_to_f32(s_hn[s][lr0][g]);
+            s_mix[s][lr0][g + 8] =
+                siphon_dsl::sigmoidf_fast(u0b) * siphon_dsl::bf16_to_f32(s_hn[s][lr0][g + 8]);
+        }
+        if (lr1 < tile_rows) {
+            const float u1a = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(acc[nt][1] * sc_a));
+            const float u1b = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(acc[nt][3] * sc_b));
+            s_mix[s][lr1][g] = siphon_dsl::sigmoidf_fast(u1a) * siphon_dsl::bf16_to_f32(s_hn[s][lr1][g]);
+            s_mix[s][lr1][g + 8] =
+                siphon_dsl::sigmoidf_fast(u1b) * siphon_dsl::bf16_to_f32(s_hn[s][lr1][g + 8]);
+        }
+    }
+    __syncthreads();
+
+    const int ld = tid & 15;
+    if constexpr (kNT == 1) {
+        const int lr = tid >> 4;
+        if (lr < tile_rows) {
+            const float avg = (s_mix[0][lr][ld] + s_mix[1][lr][ld] + s_mix[2][lr][ld] +
+                               s_mix[3][lr][ld]) *
+                              0.25f;
+            mixed[static_cast<uint64_t>(row_base + lr) * 2048 + d0 + ld] =
+                siphon_dsl::f32_to_bf16(avg);
+        }
+    } else {
+#pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const int lr = (tid >> 4) + it * 8;
+            if (lr < tile_rows) {
+                const float avg = (s_mix[0][lr][ld] + s_mix[1][lr][ld] + s_mix[2][lr][ld] +
+                                   s_mix[3][lr][ld]) *
+                                  0.25f;
+                mixed[static_cast<uint64_t>(row_base + lr) * 2048 + d0 + ld] =
+                    siphon_dsl::f32_to_bf16(avg);
+            }
+        }
+    }
+}"#;
+        body r#"    hc_up_mix_fp8_mma_reg_impl<1>(
+        weight0, down_scale0, down_scale1, down_partials, pre_down, hyper_normed, mixed, inj_w_out,
+        rows, stride);"#;
+    }
+}
+
+#[doc("Wave 3A zero-SMEM register-direct Tensor Core (`mma_bf16_m16n8k16`) PDL HC input_mix_up + hc_mix (`kNT=2`, `rows=9..=64`).")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 4, max_spills = 0)]
+kernel qwen4_hc_up_mix_fp8_mma_reg16<B: dim = 16>(
+    weight weight0: Tensor<[4, 2048, 256], fp8_e4m3>,
+    weight down_scale0: Tensor<[4, 2048], f32>,
+    weight down_scale1: Tensor<[256], f32>,
+    act down_partials: Tensor<[B, 260, 8], f32>,
+    act pre_down: Tensor<[B, 256], bf16>,
+    act hyper_normed: Tensor<[B, 4, 2048], bf16>,
+    out mixed: Tensor<[B, 2048], bf16>,
+    out inj_w_out: Tensor<[B, 4], f32>,
+    param rows: i32,
+    param stride: i32,
+) {
+    grid (128, ceil_div(B, 16), 1);
+    smem 0;
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 1,
+        tile: (16, 16, 256),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 1,
+        preload: 1,
+        reduce: block,
+        mma: cuda_m16n8k16_bf16,
+        staging: register_direct,
+        k_reduce: row_invariant_tree,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        helper r#"template <int kNT>
+__device__ __forceinline__ void hc_up_mix_fp8_mma_reg_impl(
+    const uint8_t* __restrict__ weight0, const float* __restrict__ down_scale0,
+    const float* __restrict__ down_scale1, const float* down_partials,
+    const __nv_bfloat16* pre_down, const __nv_bfloat16* hyper_normed,
+    __nv_bfloat16* __restrict__ mixed, float* __restrict__ inj_w_out, int rows, int stride) {
+    constexpr int kMaxRows = kNT * 8;
+    const int d0 = static_cast<int>(blockIdx.x) * 16;
+    const int row_base = static_cast<int>(blockIdx.y) * kMaxRows;
+    const int tile_rows = min(kMaxRows, max(0, rows - row_base));
+    const int tid = static_cast<int>(threadIdx.x);
+    const int s = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const uint64_t pol = siphon_dsl::evict_first_policy();
+
+    const uint8_t* ra = weight0 + (static_cast<uint64_t>(s) * 2048 + d0 + g) * 256 + t * 16;
+    const uint8_t* rb = weight0 + (static_cast<uint64_t>(s) * 2048 + d0 + g + 8) * 256 + t * 16;
+    uint4 wa[4], wb[4];
+    wa[0] = siphon_dsl::load_weight_u4_evict(ra + 0, pol);
+    wa[1] = siphon_dsl::load_weight_u4(ra + 64);
+    wa[2] = siphon_dsl::load_weight_u4(ra + 128);
+    wa[3] = siphon_dsl::load_weight_u4(ra + 192);
+    wb[0] = siphon_dsl::load_weight_u4_evict(rb + 0, pol);
+    wb[1] = siphon_dsl::load_weight_u4(rb + 64);
+    wb[2] = siphon_dsl::load_weight_u4(rb + 128);
+    wb[3] = siphon_dsl::load_weight_u4(rb + 192);
+
+    const float sc_a = down_scale0[s * 2048 + d0 + g];
+    const float sc_b = down_scale0[s * 2048 + d0 + g + 8];
+    (void)down_scale1;
+    (void)down_partials;
+    (void)inj_w_out;
+    (void)stride;
+
+    if (rows > 0) {
+        siphon_dsl::pdl_wait();
+    }
+    siphon_dsl::pdl_trigger();
+
+    __shared__ __align__(16) __nv_bfloat16 s_hn[4][kMaxRows][16];
+    __shared__ float s_mix[4][kMaxRows][17];
+
+    if (lane < tile_rows * 2) {
+        const int hr = lane >> 1;
+        const int half = lane & 1;
+        siphon_dsl::cp_async16_cg(
+            &s_hn[s][hr][half * 8],
+            hyper_normed + (static_cast<uint64_t>(row_base + hr) * 4 + s) * 2048 + d0 + half * 8);
+    }
+    siphon_dsl::cp_async_commit();
+
+    const uint4* xv4[kNT];
+    bool live[kNT];
+#pragma unroll
+    for (int nt = 0; nt < kNT; ++nt) {
+        const int r_idx = row_base + nt * 8 + g;
+        live[nt] = r_idx < rows;
+        xv4[nt] = (live[nt] && pre_down != nullptr)
+                      ? reinterpret_cast<const uint4*>(pre_down + static_cast<uint64_t>(r_idx) * 256)
+                      : nullptr;
+    }
+
+    float acc[kNT][4];
+#pragma unroll
+    for (int nt = 0; nt < kNT; ++nt) {
+        acc[nt][0] = 0.0f;
+        acc[nt][1] = 0.0f;
+        acc[nt][2] = 0.0f;
+        acc[nt][3] = 0.0f;
+    }
+
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int x_off = j * 8 + t * 2;
+        uint4 xa[kNT], xb[kNT];
+#pragma unroll
+        for (int nt = 0; nt < kNT; ++nt) {
+            xa[nt] = live[nt] ? xv4[nt][x_off] : make_uint4(0u, 0u, 0u, 0u);
+            xb[nt] = live[nt] ? xv4[nt][x_off + 1] : make_uint4(0u, 0u, 0u, 0u);
+        }
+        const uint32_t aw[4] = {wa[j].x, wa[j].y, wa[j].z, wa[j].w};
+        const uint32_t bw[4] = {wb[j].x, wb[j].y, wb[j].z, wb[j].w};
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const uint32_t a0 = siphon_dsl::e4m3x2_to_bf16x2(aw[q] & 0xffffu);
+            const uint32_t a1 = siphon_dsl::e4m3x2_to_bf16x2(bw[q] & 0xffffu);
+            const uint32_t a2 = siphon_dsl::e4m3x2_to_bf16x2(aw[q] >> 16);
+            const uint32_t a3 = siphon_dsl::e4m3x2_to_bf16x2(bw[q] >> 16);
+#pragma unroll
+            for (int nt = 0; nt < kNT; ++nt) {
+                const uint32_t x0 =
+                    (q == 0) ? xa[nt].x : (q == 1) ? xa[nt].z : (q == 2) ? xb[nt].x : xb[nt].z;
+                const uint32_t x1 =
+                    (q == 0) ? xa[nt].y : (q == 1) ? xa[nt].w : (q == 2) ? xb[nt].y : xb[nt].w;
+                siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, x0, x1);
+            }
+        }
+    }
+
+    siphon_dsl::cp_async_wait<0>();
+    __syncwarp();
+
+#pragma unroll
+    for (int nt = 0; nt < kNT; ++nt) {
+        const int lr0 = nt * 8 + 2 * t;
+        const int lr1 = lr0 + 1;
+        if (lr0 < tile_rows) {
+            const float u0a = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(acc[nt][0] * sc_a));
+            const float u0b = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(acc[nt][2] * sc_b));
+            s_mix[s][lr0][g] = siphon_dsl::sigmoidf_fast(u0a) * siphon_dsl::bf16_to_f32(s_hn[s][lr0][g]);
+            s_mix[s][lr0][g + 8] =
+                siphon_dsl::sigmoidf_fast(u0b) * siphon_dsl::bf16_to_f32(s_hn[s][lr0][g + 8]);
+        }
+        if (lr1 < tile_rows) {
+            const float u1a = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(acc[nt][1] * sc_a));
+            const float u1b = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(acc[nt][3] * sc_b));
+            s_mix[s][lr1][g] = siphon_dsl::sigmoidf_fast(u1a) * siphon_dsl::bf16_to_f32(s_hn[s][lr1][g]);
+            s_mix[s][lr1][g + 8] =
+                siphon_dsl::sigmoidf_fast(u1b) * siphon_dsl::bf16_to_f32(s_hn[s][lr1][g + 8]);
+        }
+    }
+    __syncthreads();
+
+    const int ld = tid & 15;
+#pragma unroll
+    for (int it = 0; it < 2; ++it) {
+        const int lr = (tid >> 4) + it * 8;
+        if (lr < tile_rows) {
+            const float avg = (s_mix[0][lr][ld] + s_mix[1][lr][ld] + s_mix[2][lr][ld] +
+                               s_mix[3][lr][ld]) *
+                              0.25f;
+            mixed[static_cast<uint64_t>(row_base + lr) * 2048 + d0 + ld] =
+                siphon_dsl::f32_to_bf16(avg);
+        }
+    }
+}"#;
+        body r#"    hc_up_mix_fp8_mma_reg_impl<2>(
+        weight0, down_scale0, down_scale1, down_partials, pre_down, hyper_normed, mixed, inj_w_out,
+        rows, stride);"#;
+    }
+}
+
+#[doc("Wave 3A zero-SMEM register-direct Tensor Core (`mma_bf16_m16n8k16`) PDL fused shared-expert gate+up+SwiGLU FP8 (`kNT=1`, `rows=1..=8`) with 0-ULP row-invariant K-reduction tree.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 4, max_spills = 0)]
+kernel qwen4_shared_gate_up_swiglu_fp8_rows<B: dim = 1, I: dim = 512>(
+    weight gate_q: Tensor<[I, 2048], fp8_e4m3>,
+    weight gate_s: Tensor<[I], f32>,
+    weight up_q: Tensor<[I, 2048], fp8_e4m3>,
+    weight up_s: Tensor<[I], f32>,
+    act x: Tensor<[B, 2048], bf16>,
+    out act_out: Tensor<[B, I], bf16>,
+    param rows: i32,
+    param inter: i32,
+) {
+    grid (ceil_div(I, 4), 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (4, 8, 2048),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 1,
+        preload: 1,
+        reduce: block,
+        mma: cuda_m16n8k16_bf16,
+        staging: register_direct,
+        k_reduce: row_invariant_tree,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        helper r#"template <int kNT>
+__device__ __forceinline__ void shared_gate_up_swiglu_fp8_rows_impl(
+    const uint8_t* __restrict__ gate_q, const float* __restrict__ gate_s,
+    const uint8_t* __restrict__ up_q, const float* __restrict__ up_s, const __nv_bfloat16* x,
+    __nv_bfloat16* __restrict__ act_out, int rows, int inter) {
+    const int g_row0 = static_cast<int>(blockIdx.x) * 4;
+    const int row_base = static_cast<int>(blockIdx.y) * (kNT * 8);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int is_up = g >> 2;
+    const int m_local = g & 3;
+    const int out_r = g_row0 + m_local;
+    const int clamped_r = min(out_r, inter - 1);
+
+    const uint64_t pol = siphon_dsl::evict_first_policy();
+    const uint8_t* w_base = is_up ? up_q : gate_q;
+    const uint4* wv =
+        reinterpret_cast<const uint4*>(w_base + static_cast<uint64_t>(clamped_r) * 2048) +
+        warp * 16 + t;
+    const uint4 w0 = siphon_dsl::load_weight_u4_evict(wv + 0, pol);
+    const uint4 w1 = siphon_dsl::load_weight_u4(wv + 4);
+    const uint4 w2 = siphon_dsl::load_weight_u4(wv + 8);
+    const uint4 w3 = siphon_dsl::load_weight_u4(wv + 12);
+    const float gs = (warp < kNT && !is_up) ? gate_s[clamped_r] : 0.0f;
+    const float us = (warp < kNT && !is_up) ? up_s[clamped_r] : 0.0f;
+
+    if (rows > 0) {
+        siphon_dsl::pdl_wait();
+    }
+    siphon_dsl::pdl_trigger();
+
+    const uint4* xv4[kNT];
+    bool live[kNT];
+#pragma unroll
+    for (int nt = 0; nt < kNT; ++nt) {
+        const int r_idx = row_base + nt * 8 + g;
+        live[nt] = r_idx < rows;
+        xv4[nt] = live[nt] ? reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(r_idx) * 2048)
+                           : nullptr;
+    }
+    float acc[kNT][4];
+#pragma unroll
+    for (int nt = 0; nt < kNT; ++nt) {
+        acc[nt][0] = 0.0f;
+        acc[nt][1] = 0.0f;
+        acc[nt][2] = 0.0f;
+        acc[nt][3] = 0.0f;
+    }
+
+    const uint4 w_arr[4] = {w0, w1, w2, w3};
+    const int x_u4_base = warp * 32 + t * 2;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int x_off = x_u4_base + j * 8;
+        uint4 xa[kNT], xb[kNT];
+#pragma unroll
+        for (int nt = 0; nt < kNT; ++nt) {
+            xa[nt] = live[nt] ? xv4[nt][x_off] : make_uint4(0u, 0u, 0u, 0u);
+            xb[nt] = live[nt] ? xv4[nt][x_off + 1] : make_uint4(0u, 0u, 0u, 0u);
+        }
+        const uint32_t aw[4] = {w_arr[j].x, w_arr[j].y, w_arr[j].z, w_arr[j].w};
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const uint32_t a0 = siphon_dsl::e4m3x2_to_bf16x2(aw[q] & 0xffffu);
+            const uint32_t a2 = siphon_dsl::e4m3x2_to_bf16x2(aw[q] >> 16);
+#pragma unroll
+            for (int nt = 0; nt < kNT; ++nt) {
+                const uint32_t x0 =
+                    (q == 0) ? xa[nt].x : (q == 1) ? xa[nt].z : (q == 2) ? xb[nt].x : xb[nt].z;
+                const uint32_t x1 =
+                    (q == 0) ? xa[nt].y : (q == 1) ? xa[nt].w : (q == 2) ? xb[nt].y : xb[nt].w;
+                siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, 0u, a2, 0u, x0, x1);
+            }
+        }
+    }
+
+    __shared__ float s_red[8][kNT * 2][32];
+#pragma unroll
+    for (int nt = 0; nt < kNT; ++nt) {
+        const int tok0 = row_base + nt * 8 + 2 * t;
+        const int tok1 = tok0 + 1;
+        if (tok0 < rows) s_red[warp][nt * 2 + 0][lane] = acc[nt][0];
+        if (tok1 < rows) s_red[warp][nt * 2 + 1][lane] = acc[nt][1];
+    }
+    __syncthreads();
+
+    if (warp < kNT) {
+        const int nt = warp;
+        const int tok0 = row_base + nt * 8 + 2 * t;
+        const int tok1 = tok0 + 1;
+        auto sum8 = [&](int reg) -> float {
+            return ((s_red[0][reg][lane] + s_red[1][reg][lane]) +
+                    (s_red[2][reg][lane] + s_red[3][reg][lane])) +
+                   ((s_red[4][reg][lane] + s_red[5][reg][lane]) +
+                    (s_red[6][reg][lane] + s_red[7][reg][lane]));
+        };
+        const float v0 = (tok0 < rows) ? sum8(nt * 2 + 0) : 0.0f;
+        const float v1 = (tok1 < rows) ? sum8(nt * 2 + 1) : 0.0f;
+        const float u0 = __shfl_xor_sync(0xffffffffu, v0, 16);
+        const float u1 = __shfl_xor_sync(0xffffffffu, v1, 16);
+        if (!is_up && out_r < inter) {
+            if (tok0 < rows) {
+                const float g0_bf = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(v0 * gs));
+                const float u0_bf = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(u0 * us));
+                act_out[static_cast<uint64_t>(tok0) * inter + out_r] =
+                    siphon_dsl::f32_to_bf16(siphon_dsl::siluf(g0_bf) * u0_bf);
+            }
+            if (tok1 < rows) {
+                const float g1_bf = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(v1 * gs));
+                const float u1_bf = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(u1 * us));
+                act_out[static_cast<uint64_t>(tok1) * inter + out_r] =
+                    siphon_dsl::f32_to_bf16(siphon_dsl::siluf(g1_bf) * u1_bf);
+            }
+        }
+    }
+}"#;
+        body r#"    shared_gate_up_swiglu_fp8_rows_impl<1>(gate_q, gate_s, up_q, up_s, x, act_out, rows, inter);"#;
+    }
+}
+
+#[doc("Wave 3A zero-SMEM register-direct Tensor Core (`mma_bf16_m16n8k16`) PDL fused shared-expert gate+up+SwiGLU FP8 (`kNT=2`, `rows=9..=128`) with 0-ULP row-invariant K-reduction tree.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 3, max_spills = 0)]
+kernel qwen4_shared_gate_up_swiglu_fp8_rows16<B: dim = 16, I: dim = 512>(
+    weight gate_q: Tensor<[I, 2048], fp8_e4m3>,
+    weight gate_s: Tensor<[I], f32>,
+    weight up_q: Tensor<[I, 2048], fp8_e4m3>,
+    weight up_s: Tensor<[I], f32>,
+    act x: Tensor<[B, 2048], bf16>,
+    out act_out: Tensor<[B, I], bf16>,
+    param rows: i32,
+    param inter: i32,
+) {
+    grid (ceil_div(I, 4), ceil_div(B, 16), 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (4, 16, 2048),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 1,
+        preload: 1,
+        reduce: block,
+        mma: cuda_m16n8k16_bf16,
+        staging: register_direct,
+        k_reduce: row_invariant_tree,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        helper r#"template <int kNT>
+__device__ __forceinline__ void shared_gate_up_swiglu_fp8_rows_impl(
+    const uint8_t* __restrict__ gate_q, const float* __restrict__ gate_s,
+    const uint8_t* __restrict__ up_q, const float* __restrict__ up_s, const __nv_bfloat16* x,
+    __nv_bfloat16* __restrict__ act_out, int rows, int inter) {
+    const int g_row0 = static_cast<int>(blockIdx.x) * 4;
+    const int row_base = static_cast<int>(blockIdx.y) * (kNT * 8);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int is_up = g >> 2;
+    const int m_local = g & 3;
+    const int out_r = g_row0 + m_local;
+    const int clamped_r = min(out_r, inter - 1);
+
+    const uint64_t pol = siphon_dsl::evict_first_policy();
+    const uint8_t* w_base = is_up ? up_q : gate_q;
+    const uint4* wv =
+        reinterpret_cast<const uint4*>(w_base + static_cast<uint64_t>(clamped_r) * 2048) +
+        warp * 16 + t;
+    const uint4 w0 = siphon_dsl::load_weight_u4_evict(wv + 0, pol);
+    const uint4 w1 = siphon_dsl::load_weight_u4(wv + 4);
+    const uint4 w2 = siphon_dsl::load_weight_u4(wv + 8);
+    const uint4 w3 = siphon_dsl::load_weight_u4(wv + 12);
+    const float gs = (warp < kNT && !is_up) ? gate_s[clamped_r] : 0.0f;
+    const float us = (warp < kNT && !is_up) ? up_s[clamped_r] : 0.0f;
+
+    if (rows > 0) {
+        siphon_dsl::pdl_wait();
+    }
+    siphon_dsl::pdl_trigger();
+
+    const uint4* xv4[kNT];
+    bool live[kNT];
+#pragma unroll
+    for (int nt = 0; nt < kNT; ++nt) {
+        const int r_idx = row_base + nt * 8 + g;
+        live[nt] = r_idx < rows;
+        xv4[nt] = live[nt] ? reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(r_idx) * 2048)
+                           : nullptr;
+    }
+    float acc[kNT][4];
+#pragma unroll
+    for (int nt = 0; nt < kNT; ++nt) {
+        acc[nt][0] = 0.0f;
+        acc[nt][1] = 0.0f;
+        acc[nt][2] = 0.0f;
+        acc[nt][3] = 0.0f;
+    }
+
+    const uint4 w_arr[4] = {w0, w1, w2, w3};
+    const int x_u4_base = warp * 32 + t * 2;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int x_off = x_u4_base + j * 8;
+        uint4 xa[kNT], xb[kNT];
+#pragma unroll
+        for (int nt = 0; nt < kNT; ++nt) {
+            xa[nt] = live[nt] ? xv4[nt][x_off] : make_uint4(0u, 0u, 0u, 0u);
+            xb[nt] = live[nt] ? xv4[nt][x_off + 1] : make_uint4(0u, 0u, 0u, 0u);
+        }
+        const uint32_t aw[4] = {w_arr[j].x, w_arr[j].y, w_arr[j].z, w_arr[j].w};
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const uint32_t a0 = siphon_dsl::e4m3x2_to_bf16x2(aw[q] & 0xffffu);
+            const uint32_t a2 = siphon_dsl::e4m3x2_to_bf16x2(aw[q] >> 16);
+#pragma unroll
+            for (int nt = 0; nt < kNT; ++nt) {
+                const uint32_t x0 =
+                    (q == 0) ? xa[nt].x : (q == 1) ? xa[nt].z : (q == 2) ? xb[nt].x : xb[nt].z;
+                const uint32_t x1 =
+                    (q == 0) ? xa[nt].y : (q == 1) ? xa[nt].w : (q == 2) ? xb[nt].y : xb[nt].w;
+                siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, 0u, a2, 0u, x0, x1);
+            }
+        }
+    }
+
+    __shared__ float s_red[8][kNT * 2][32];
+#pragma unroll
+    for (int nt = 0; nt < kNT; ++nt) {
+        const int tok0 = row_base + nt * 8 + 2 * t;
+        const int tok1 = tok0 + 1;
+        if (tok0 < rows) s_red[warp][nt * 2 + 0][lane] = acc[nt][0];
+        if (tok1 < rows) s_red[warp][nt * 2 + 1][lane] = acc[nt][1];
+    }
+    __syncthreads();
+
+    if (warp < kNT) {
+        const int nt = warp;
+        const int tok0 = row_base + nt * 8 + 2 * t;
+        const int tok1 = tok0 + 1;
+        auto sum8 = [&](int reg) -> float {
+            return ((s_red[0][reg][lane] + s_red[1][reg][lane]) +
+                    (s_red[2][reg][lane] + s_red[3][reg][lane])) +
+                   ((s_red[4][reg][lane] + s_red[5][reg][lane]) +
+                    (s_red[6][reg][lane] + s_red[7][reg][lane]));
+        };
+        const float v0 = (tok0 < rows) ? sum8(nt * 2 + 0) : 0.0f;
+        const float v1 = (tok1 < rows) ? sum8(nt * 2 + 1) : 0.0f;
+        const float u0 = __shfl_xor_sync(0xffffffffu, v0, 16);
+        const float u1 = __shfl_xor_sync(0xffffffffu, v1, 16);
+        if (!is_up && out_r < inter) {
+            if (tok0 < rows) {
+                const float g0_bf = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(v0 * gs));
+                const float u0_bf = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(u0 * us));
+                act_out[static_cast<uint64_t>(tok0) * inter + out_r] =
+                    siphon_dsl::f32_to_bf16(siphon_dsl::siluf(g0_bf) * u0_bf);
+            }
+            if (tok1 < rows) {
+                const float g1_bf = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(v1 * gs));
+                const float u1_bf = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(u1 * us));
+                act_out[static_cast<uint64_t>(tok1) * inter + out_r] =
+                    siphon_dsl::f32_to_bf16(siphon_dsl::siluf(g1_bf) * u1_bf);
+            }
+        }
+    }
+}"#;
+        body r#"    shared_gate_up_swiglu_fp8_rows_impl<2>(gate_q, gate_s, up_q, up_s, x, act_out, rows, inter);"#;
+    }
+}
+
+#[doc("Wave 3A zero-SMEM register-direct Tensor Core (`mma_bf16_m16n8k16`) PDL FP8 K=512 projection (`kNT=1`, `rows=1..=8`, shared-expert `down_proj` + up to 4 segments) with 0-ULP row-invariant K-reduction tree.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 6, max_spills = 0)]
+kernel qwen4_linear_fp8_k512_warp_rows<B: dim = 1, N0: dim = 2048>(
+    weight w0: Tensor<[N0, 512], fp8_e4m3>,
+    weight s0: Tensor<[N0], f32>,
+    out o0: Tensor<[B, N0], bf16>,
+    param n0: i32,
+    weight w1: Tensor<[N0, 512], fp8_e4m3>,
+    weight s1: Tensor<[N0], f32>,
+    out o1: Tensor<[B, N0], bf16>,
+    param n1: i32,
+    weight w2: Tensor<[N0, 512], fp8_e4m3>,
+    weight s2: Tensor<[N0], f32>,
+    out o2: Tensor<[B, N0], bf16>,
+    param n2: i32,
+    weight w3: Tensor<[N0, 512], fp8_e4m3>,
+    weight s3: Tensor<[N0], f32>,
+    out o3: Tensor<[B, N0], bf16>,
+    param n3: i32,
+    act x: Tensor<[B, 512], bf16>,
+    param rows: i32,
+) {
+    grid (ceil_div(N0, 16), 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (16, 8, 512),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 1,
+        preload: 1,
+        reduce: block,
+        mma: cuda_m16n8k16_bf16,
+        staging: register_direct,
+        k_reduce: row_invariant_tree,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        helper r#"template <int kNT>
+__device__ __forceinline__ void linear_fp8_k512_mma_reg_impl(
+    const uint8_t* __restrict__ w0, const float* __restrict__ s0, __nv_bfloat16* __restrict__ o0, int n0,
+    const uint8_t* __restrict__ w1, const float* __restrict__ s1, __nv_bfloat16* __restrict__ o1, int n1,
+    const uint8_t* __restrict__ w2, const float* __restrict__ s2, __nv_bfloat16* __restrict__ o2, int n2,
+    const uint8_t* __restrict__ w3, const float* __restrict__ s3, __nv_bfloat16* __restrict__ o3, int n3,
+    const __nv_bfloat16* x, int rows) {
+    const int g_row0 = static_cast<int>(blockIdx.x) * 16;
+    const int row_base = static_cast<int>(blockIdx.y) * (kNT * 8);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int total_n = n0 + n1 + n2 + n3;
+    const uint64_t pol = siphon_dsl::evict_first_policy();
+
+    auto select_w_row = [&](int r) -> const uint8_t* {
+        const int clamped = min(r, total_n - 1);
+        const uint8_t* wb = w0;
+        int lr = clamped;
+        if (clamped >= n0) {
+            wb = w1;
+            lr = clamped - n0;
+        }
+        if (clamped >= n0 + n1) {
+            wb = w2;
+            lr = clamped - (n0 + n1);
+        }
+        if (clamped >= n0 + n1 + n2) {
+            wb = w3;
+            lr = clamped - (n0 + n1 + n2);
+        }
+        return wb + static_cast<uint64_t>(lr) * 512;
+    };
+
+    auto load_scale = [&](int r) -> float {
+        const int cr = min(r, total_n - 1);
+        const float* sb = s0;
+        int lr = cr;
+        if (cr >= n0) {
+            sb = s1;
+            lr = cr - n0;
+        }
+        if (cr >= n0 + n1) {
+            sb = s2;
+            lr = cr - (n0 + n1);
+        }
+        if (cr >= n0 + n1 + n2) {
+            sb = s3;
+            lr = cr - (n0 + n1 + n2);
+        }
+        return sb[lr];
+    };
+
+    const int out_ra = g_row0 + g;
+    const int out_rb = g_row0 + g + 8;
+    const int k_byte = warp * 64 + t * 16;
+    const uint4 wa = siphon_dsl::load_weight_u4_evict(select_w_row(out_ra) + k_byte, pol);
+    const uint4 wb = siphon_dsl::load_weight_u4_evict(select_w_row(out_rb) + k_byte, pol);
+    const float sc_a = (warp < kNT) ? load_scale(out_ra) : 0.0f;
+    const float sc_b = (warp < kNT) ? load_scale(out_rb) : 0.0f;
+
+    if (rows > 0) {
+        siphon_dsl::pdl_wait();
+    }
+    siphon_dsl::pdl_trigger();
+
+    const int x_off = warp * 8 + t * 2;
+    uint4 xa[kNT], xb[kNT];
+#pragma unroll
+    for (int nt = 0; nt < kNT; ++nt) {
+        const int r_idx = row_base + nt * 8 + g;
+        if (r_idx < rows) {
+            const uint4* xv =
+                reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(r_idx) * 512);
+            xa[nt] = xv[x_off];
+            xb[nt] = xv[x_off + 1];
+        } else {
+            xa[nt] = make_uint4(0u, 0u, 0u, 0u);
+            xb[nt] = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+
+    float acc[kNT][4];
+#pragma unroll
+    for (int nt = 0; nt < kNT; ++nt) {
+        acc[nt][0] = 0.0f;
+        acc[nt][1] = 0.0f;
+        acc[nt][2] = 0.0f;
+        acc[nt][3] = 0.0f;
+    }
+
+    const uint32_t aw[4] = {wa.x, wa.y, wa.z, wa.w};
+    const uint32_t bw[4] = {wb.x, wb.y, wb.z, wb.w};
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const uint32_t a0 = siphon_dsl::e4m3x2_to_bf16x2(aw[q] & 0xffffu);
+        const uint32_t a1 = siphon_dsl::e4m3x2_to_bf16x2(bw[q] & 0xffffu);
+        const uint32_t a2 = siphon_dsl::e4m3x2_to_bf16x2(aw[q] >> 16);
+        const uint32_t a3 = siphon_dsl::e4m3x2_to_bf16x2(bw[q] >> 16);
+#pragma unroll
+        for (int nt = 0; nt < kNT; ++nt) {
+            const uint32_t x0 =
+                (q == 0) ? xa[nt].x : (q == 1) ? xa[nt].z : (q == 2) ? xb[nt].x : xb[nt].z;
+            const uint32_t x1 =
+                (q == 0) ? xa[nt].y : (q == 1) ? xa[nt].w : (q == 2) ? xb[nt].y : xb[nt].w;
+            siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, x0, x1);
+        }
+    }
+
+    __shared__ float s_red[8][kNT * 4][32];
+#pragma unroll
+    for (int nt = 0; nt < kNT; ++nt) {
+        const int tok0 = row_base + nt * 8 + 2 * t;
+        const int tok1 = tok0 + 1;
+        if (tok0 < rows) {
+            s_red[warp][nt * 4 + 0][lane] = acc[nt][0];
+            s_red[warp][nt * 4 + 2][lane] = acc[nt][2];
+        }
+        if (tok1 < rows) {
+            s_red[warp][nt * 4 + 1][lane] = acc[nt][1];
+            s_red[warp][nt * 4 + 3][lane] = acc[nt][3];
+        }
+    }
+    __syncthreads();
+
+    if (warp < kNT) {
+        const int nt = warp;
+        const int tok0 = row_base + nt * 8 + 2 * t;
+        const int tok1 = tok0 + 1;
+        auto sum8 = [&](int reg) -> float {
+            return ((s_red[0][reg][lane] + s_red[1][reg][lane]) +
+                    (s_red[2][reg][lane] + s_red[3][reg][lane])) +
+                   ((s_red[4][reg][lane] + s_red[5][reg][lane]) +
+                    (s_red[6][reg][lane] + s_red[7][reg][lane]));
+        };
+        auto store_out = [&](int tok, int r, float val) {
+            const __nv_bfloat16 bv = siphon_dsl::f32_to_bf16(val);
+            if (r < n0) {
+                o0[static_cast<uint64_t>(tok) * n0 + r] = bv;
+            } else if (r < n0 + n1) {
+                o1[static_cast<uint64_t>(tok) * n1 + (r - n0)] = bv;
+            } else if (r < n0 + n1 + n2) {
+                o2[static_cast<uint64_t>(tok) * n2 + (r - n0 - n1)] = bv;
+            } else if (r < n0 + n1 + n2 + n3) {
+                o3[static_cast<uint64_t>(tok) * n3 + (r - n0 - n1 - n2)] = bv;
+            }
+        };
+        if (tok0 < rows) {
+            store_out(tok0, out_ra, sum8(nt * 4 + 0) * sc_a);
+            store_out(tok0, out_rb, sum8(nt * 4 + 2) * sc_b);
+        }
+        if (tok1 < rows) {
+            store_out(tok1, out_ra, sum8(nt * 4 + 1) * sc_a);
+            store_out(tok1, out_rb, sum8(nt * 4 + 3) * sc_b);
+        }
+    }
+}"#;
+        body r#"    linear_fp8_k512_mma_reg_impl<1>(
+        w0, s0, o0, n0, w1, s1, o1, n1, w2, s2, o2, n2, w3, s3, o3, n3, x, rows);"#;
+    }
+}
+
+#[doc("Wave 3A zero-SMEM register-direct Tensor Core (`mma_bf16_m16n8k16`) PDL FP8 K=512 projection (`kNT=2`, `rows=9..=128`) with 0-ULP row-invariant K-reduction tree.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 4, max_spills = 0)]
+kernel qwen4_linear_fp8_k512_warp_rows16<B: dim = 16, N0: dim = 2048>(
+    weight w0: Tensor<[N0, 512], fp8_e4m3>,
+    weight s0: Tensor<[N0], f32>,
+    out o0: Tensor<[B, N0], bf16>,
+    param n0: i32,
+    weight w1: Tensor<[N0, 512], fp8_e4m3>,
+    weight s1: Tensor<[N0], f32>,
+    out o1: Tensor<[B, N0], bf16>,
+    param n1: i32,
+    weight w2: Tensor<[N0, 512], fp8_e4m3>,
+    weight s2: Tensor<[N0], f32>,
+    out o2: Tensor<[B, N0], bf16>,
+    param n2: i32,
+    weight w3: Tensor<[N0, 512], fp8_e4m3>,
+    weight s3: Tensor<[N0], f32>,
+    out o3: Tensor<[B, N0], bf16>,
+    param n3: i32,
+    act x: Tensor<[B, 512], bf16>,
+    param rows: i32,
+) {
+    grid (ceil_div(N0, 16), ceil_div(B, 16), 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (16, 16, 512),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 1,
+        preload: 1,
+        reduce: block,
+        mma: cuda_m16n8k16_bf16,
+        staging: register_direct,
+        k_reduce: row_invariant_tree,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        helper r#"template <int kNT>
+__device__ __forceinline__ void linear_fp8_k512_mma_reg_impl(
+    const uint8_t* __restrict__ w0, const float* __restrict__ s0, __nv_bfloat16* __restrict__ o0, int n0,
+    const uint8_t* __restrict__ w1, const float* __restrict__ s1, __nv_bfloat16* __restrict__ o1, int n1,
+    const uint8_t* __restrict__ w2, const float* __restrict__ s2, __nv_bfloat16* __restrict__ o2, int n2,
+    const uint8_t* __restrict__ w3, const float* __restrict__ s3, __nv_bfloat16* __restrict__ o3, int n3,
+    const __nv_bfloat16* x, int rows) {
+    const int g_row0 = static_cast<int>(blockIdx.x) * 16;
+    const int row_base = static_cast<int>(blockIdx.y) * (kNT * 8);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int total_n = n0 + n1 + n2 + n3;
+    const uint64_t pol = siphon_dsl::evict_first_policy();
+
+    auto select_w_row = [&](int r) -> const uint8_t* {
+        const int clamped = min(r, total_n - 1);
+        const uint8_t* wb = w0;
+        int lr = clamped;
+        if (clamped >= n0) {
+            wb = w1;
+            lr = clamped - n0;
+        }
+        if (clamped >= n0 + n1) {
+            wb = w2;
+            lr = clamped - (n0 + n1);
+        }
+        if (clamped >= n0 + n1 + n2) {
+            wb = w3;
+            lr = clamped - (n0 + n1 + n2);
+        }
+        return wb + static_cast<uint64_t>(lr) * 512;
+    };
+
+    auto load_scale = [&](int r) -> float {
+        const int cr = min(r, total_n - 1);
+        const float* sb = s0;
+        int lr = cr;
+        if (cr >= n0) {
+            sb = s1;
+            lr = cr - n0;
+        }
+        if (cr >= n0 + n1) {
+            sb = s2;
+            lr = cr - (n0 + n1);
+        }
+        if (cr >= n0 + n1 + n2) {
+            sb = s3;
+            lr = cr - (n0 + n1 + n2);
+        }
+        return sb[lr];
+    };
+
+    const int out_ra = g_row0 + g;
+    const int out_rb = g_row0 + g + 8;
+    const int k_byte = warp * 64 + t * 16;
+    const uint4 wa = siphon_dsl::load_weight_u4_evict(select_w_row(out_ra) + k_byte, pol);
+    const uint4 wb = siphon_dsl::load_weight_u4_evict(select_w_row(out_rb) + k_byte, pol);
+    const float sc_a = (warp < kNT) ? load_scale(out_ra) : 0.0f;
+    const float sc_b = (warp < kNT) ? load_scale(out_rb) : 0.0f;
+
+    if (rows > 0) {
+        siphon_dsl::pdl_wait();
+    }
+    siphon_dsl::pdl_trigger();
+
+    const int x_off = warp * 8 + t * 2;
+    uint4 xa[kNT], xb[kNT];
+#pragma unroll
+    for (int nt = 0; nt < kNT; ++nt) {
+        const int r_idx = row_base + nt * 8 + g;
+        if (r_idx < rows) {
+            const uint4* xv =
+                reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(r_idx) * 512);
+            xa[nt] = xv[x_off];
+            xb[nt] = xv[x_off + 1];
+        } else {
+            xa[nt] = make_uint4(0u, 0u, 0u, 0u);
+            xb[nt] = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+
+    float acc[kNT][4];
+#pragma unroll
+    for (int nt = 0; nt < kNT; ++nt) {
+        acc[nt][0] = 0.0f;
+        acc[nt][1] = 0.0f;
+        acc[nt][2] = 0.0f;
+        acc[nt][3] = 0.0f;
+    }
+
+    const uint32_t aw[4] = {wa.x, wa.y, wa.z, wa.w};
+    const uint32_t bw[4] = {wb.x, wb.y, wb.z, wb.w};
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const uint32_t a0 = siphon_dsl::e4m3x2_to_bf16x2(aw[q] & 0xffffu);
+        const uint32_t a1 = siphon_dsl::e4m3x2_to_bf16x2(bw[q] & 0xffffu);
+        const uint32_t a2 = siphon_dsl::e4m3x2_to_bf16x2(aw[q] >> 16);
+        const uint32_t a3 = siphon_dsl::e4m3x2_to_bf16x2(bw[q] >> 16);
+#pragma unroll
+        for (int nt = 0; nt < kNT; ++nt) {
+            const uint32_t x0 =
+                (q == 0) ? xa[nt].x : (q == 1) ? xa[nt].z : (q == 2) ? xb[nt].x : xb[nt].z;
+            const uint32_t x1 =
+                (q == 0) ? xa[nt].y : (q == 1) ? xa[nt].w : (q == 2) ? xb[nt].y : xb[nt].w;
+            siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, x0, x1);
+        }
+    }
+
+    __shared__ float s_red[8][kNT * 4][32];
+#pragma unroll
+    for (int nt = 0; nt < kNT; ++nt) {
+        const int tok0 = row_base + nt * 8 + 2 * t;
+        const int tok1 = tok0 + 1;
+        if (tok0 < rows) {
+            s_red[warp][nt * 4 + 0][lane] = acc[nt][0];
+            s_red[warp][nt * 4 + 2][lane] = acc[nt][2];
+        }
+        if (tok1 < rows) {
+            s_red[warp][nt * 4 + 1][lane] = acc[nt][1];
+            s_red[warp][nt * 4 + 3][lane] = acc[nt][3];
+        }
+    }
+    __syncthreads();
+
+    if (warp < kNT) {
+        const int nt = warp;
+        const int tok0 = row_base + nt * 8 + 2 * t;
+        const int tok1 = tok0 + 1;
+        auto sum8 = [&](int reg) -> float {
+            return ((s_red[0][reg][lane] + s_red[1][reg][lane]) +
+                    (s_red[2][reg][lane] + s_red[3][reg][lane])) +
+                   ((s_red[4][reg][lane] + s_red[5][reg][lane]) +
+                    (s_red[6][reg][lane] + s_red[7][reg][lane]));
+        };
+        auto store_out = [&](int tok, int r, float val) {
+            const __nv_bfloat16 bv = siphon_dsl::f32_to_bf16(val);
+            if (r < n0) {
+                o0[static_cast<uint64_t>(tok) * n0 + r] = bv;
+            } else if (r < n0 + n1) {
+                o1[static_cast<uint64_t>(tok) * n1 + (r - n0)] = bv;
+            } else if (r < n0 + n1 + n2) {
+                o2[static_cast<uint64_t>(tok) * n2 + (r - n0 - n1)] = bv;
+            } else if (r < n0 + n1 + n2 + n3) {
+                o3[static_cast<uint64_t>(tok) * n3 + (r - n0 - n1 - n2)] = bv;
+            }
+        };
+        if (tok0 < rows) {
+            store_out(tok0, out_ra, sum8(nt * 4 + 0) * sc_a);
+            store_out(tok0, out_rb, sum8(nt * 4 + 2) * sc_b);
+        }
+        if (tok1 < rows) {
+            store_out(tok1, out_ra, sum8(nt * 4 + 1) * sc_a);
+            store_out(tok1, out_rb, sum8(nt * 4 + 3) * sc_b);
+        }
+    }
+}"#;
+        body r#"    linear_fp8_k512_mma_reg_impl<2>(
+        w0, s0, o0, n0, w1, s1, o1, n1, w2, s2, o2, n2, w3, s3, o3, n3, x, rows);"#;
+    }
+}
+
+#[doc("Wave 3A single-wave 33-CTA zero-SMEM register-direct Tensor Core (`mma_bf16_m16n8k16`) B=1 fused BF16 MoE router + top-8 softmax with 0-ULP row-invariant K-reduction tree.")]
+#[pdl(wait_after_preload = true, trigger = before_epilogue)]
+#[occupancy(min_blocks = 4, max_spills = 0)]
+kernel qwen4_moe_router_gemv_top8_bf16_1row_fast<E: dim = 256, H: dim = 2048, K: dim = 8>(
+    weight weight0: Tensor<[E, H], bf16>,
+    weight weight1: Tensor<[1, H], bf16>,
+    act x: Tensor<[1, H], bf16>,
+    state router_logits: Tensor<[E], bf16>,
+    out shared_gate: Tensor<[1], bf16>,
+    out topk_ids: Tensor<[K], i32>,
+    out topk_weights: Tensor<[K], f32>,
+    state done_counter: Tensor<[1], u32>,
+    param top_k: i32,
+    param norm_topk: i32,
+) {
+    grid (33, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (8, 1, 2048),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 1,
+        preload: 1,
+        reduce: block,
+        mma: cuda_m16n8k16_bf16,
+        staging: register_direct,
+        k_reduce: row_invariant_tree,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        body r#"    const int cta = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const bool is_shared = (cta == 32);
+    const bool active_w = !is_shared || (g == 0);
+
+    const uint64_t pol = siphon_dsl::evict_first_policy();
+    const uint4* wv = active_w
+                          ? reinterpret_cast<const uint4*>(
+                                is_shared ? weight1
+                                          : (weight0 + static_cast<uint64_t>(cta * 8 + g) * 2048))
+                          : nullptr;
+    uint4 w[2][4];
+#pragma unroll
+    for (int si = 0; si < 2; ++si) {
+        const int stage = warp + si * 8;
+        const uint4* ws = wv + stage * 16 + t;
+        w[si][0] = active_w ? siphon_dsl::load_weight_u4_evict(ws + 0, pol) : make_uint4(0u, 0u, 0u, 0u);
+        w[si][1] = active_w ? siphon_dsl::load_weight_u4(ws + 4) : make_uint4(0u, 0u, 0u, 0u);
+        w[si][2] = active_w ? siphon_dsl::load_weight_u4(ws + 8) : make_uint4(0u, 0u, 0u, 0u);
+        w[si][3] = active_w ? siphon_dsl::load_weight_u4(ws + 12) : make_uint4(0u, 0u, 0u, 0u);
+    }
+
+    if (top_k > 0) {
+        siphon_dsl::pdl_wait();
+    }
+
+    const uint4* xv4 = (g == 0) ? reinterpret_cast<const uint4*>(x) : nullptr;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int si = 0; si < 2; ++si) {
+        const int stage = warp + si * 8;
+        uint4 xv[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int c = 4 * j + t;
+            xv[j] = (g == 0) ? xv4[stage * 16 + c] : make_uint4(0u, 0u, 0u, 0u);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            siphon_dsl::mma_bf16_m16n8k16(acc, w[si][j].x, 0u, w[si][j].y, 0u, xv[j].x, xv[j].y);
+            siphon_dsl::mma_bf16_m16n8k16(acc, w[si][j].z, 0u, w[si][j].w, 0u, xv[j].z, xv[j].w);
+        }
+    }
+
+    __shared__ float s_red[8][8];
+    __shared__ int s_is_last;
+    if (t == 0 && active_w) {
+        s_red[warp][g] = acc[0];
+    }
+    __syncthreads();
+    if (tid == 0) {
+        auto sum8 = [&](int m) -> float {
+            return ((s_red[0][m] + s_red[1][m]) + (s_red[2][m] + s_red[3][m])) +
+                   ((s_red[4][m] + s_red[5][m]) + (s_red[6][m] + s_red[7][m]));
+        };
+        if (!is_shared) {
+            uint4 packed;
+            packed.x = siphon_dsl::pack_bf16x2_f32(sum8(0), sum8(1));
+            packed.y = siphon_dsl::pack_bf16x2_f32(sum8(2), sum8(3));
+            packed.z = siphon_dsl::pack_bf16x2_f32(sum8(4), sum8(5));
+            packed.w = siphon_dsl::pack_bf16x2_f32(sum8(6), sum8(7));
+            *reinterpret_cast<uint4*>(router_logits + cta * 8) = packed;
+        } else {
+            shared_gate[0] = siphon_dsl::f32_to_bf16(sum8(0));
+        }
+        __threadfence();
+        const uint32_t done = atomicAdd(done_counter, 1u) + 1u;
+        if (done == 33u) {
+            atomicExch(done_counter, 0u);
+            s_is_last = 1;
+        } else {
+            s_is_last = 0;
+        }
+    }
+    __syncthreads();
+    if (!s_is_last || warp != 0) return;
+
+    siphon_dsl::pdl_trigger();
+    const uint4* lg4 = reinterpret_cast<const uint4*>(router_logits) + lane;
+    uint4 q;
+    asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(q.x), "=r"(q.y), "=r"(q.z), "=r"(q.w)
+                 : "l"(lg4));
+    float v[8] = {
+        siphon_dsl::bf16_lo(q.x), siphon_dsl::bf16_hi(q.x), siphon_dsl::bf16_lo(q.y), siphon_dsl::bf16_hi(q.y),
+        siphon_dsl::bf16_lo(q.z), siphon_dsl::bf16_hi(q.z), siphon_dsl::bf16_lo(q.w), siphon_dsl::bf16_hi(q.w),
+    };
+    float lm = v[0];
+#pragma unroll
+    for (int j = 1; j < 8; ++j) lm = fmaxf(lm, v[j]);
+    const float gmax = siphon_dsl::warp_reduce_max(lm);
+
+    float lsum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        v[j] = expf(v[j] - gmax);
+        lsum += v[j];
+    }
+    const float inv_total = 1.0f / siphon_dsl::warp_reduce_sum(lsum);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) v[j] *= inv_total;
+
+    const int base_id = lane * 8;
+    int32_t my_id = 0;
+    float my_w = 0.0f;
+    float w_sum = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        float bv = v[0];
+        int32_t bi = base_id;
+#pragma unroll
+        for (int j = 1; j < 8; ++j) {
+            if (v[j] > bv) {
+                bv = v[j];
+                bi = base_id + j;
+            }
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, offset);
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, offset);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == k) {
+            my_id = bi;
+            my_w = bv;
+        }
+        w_sum += bv;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (base_id + j == bi) {
+                v[j] = -2.0f;
+            }
+        }
+    }
+    if (lane < top_k) {
+        const float inv = (norm_topk && w_sum > 0.0f) ? (1.0f / w_sum) : 1.0f;
+        topk_ids[lane] = my_id;
+        topk_weights[lane] = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(my_w * inv));
+    }"#;
+    }
+}

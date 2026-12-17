@@ -6,10 +6,11 @@
 use std::{collections::BTreeMap, str::FromStr as _};
 
 use crate::dsl::{
-    ArgRole, BlockQuantSpec, CustomKernelOp, EpilogueOp, InlineTarget, KernelArgSpec, KernelBody,
-    KernelProgram, LoadPolicy, MemLayout, MmaInst, OccupancyContract, PdlPolicy, PdlTrigger,
-    QuantEncoding, QuantFormat, ReduceScope, TileSchedule, TuneBinOp, TuneConstraint, TuneExpr,
-    TuneParam, TuneSpace, TuneUnaryOp, TuneValue,
+    ArgRole, BlockQuantSpec, CustomKernelOp, EpilogueOp, InlineTarget, KReductionOrder,
+    KernelArgSpec, KernelBody, KernelProgram, L2Swizzle, LoadPolicy, MemLayout, MmaInst,
+    OccupancyContract, PdlPolicy, PdlTrigger, QuantEncoding, QuantFormat, ReduceScope, StagingMode,
+    TileSchedule, TuneBinOp, TuneConstraint, TuneExpr, TuneParam, TuneSpace, TuneUnaryOp,
+    TuneValue, WarpSpecialize,
 };
 
 use super::{
@@ -663,6 +664,7 @@ impl Parser {
         let mut seen_regs = false;
         let mut seen_spills = false;
         let mut seen_smem = false;
+        let mut seen_carveout = false;
         while !self.at(&TokenKind::RParen) {
             let (key, key_span) = self.expect_ident("occupancy field")?;
             self.expect(&TokenKind::Eq)?;
@@ -714,11 +716,28 @@ impl Parser {
                     seen_smem = true;
                     contract.max_dynamic_smem = self.expect_usize("max_smem")?;
                 }
+                "smem_carveout" => {
+                    if seen_carveout {
+                        return Err(ParseError::new(
+                            key_span,
+                            "duplicate `smem_carveout` in `#[occupancy]`",
+                        ));
+                    }
+                    seen_carveout = true;
+                    if let TokenKind::Ident(ref s) = self.peek().kind
+                        && s == "none"
+                    {
+                        self.bump();
+                        contract.smem_carveout = None;
+                    } else {
+                        contract.smem_carveout = Some(self.expect_u32("smem_carveout")?);
+                    }
+                }
                 other => {
                     return Err(ParseError::new(
                         key_span,
                         format!(
-                            "unknown `#[occupancy]` field `{other}`; expected `min_blocks`, `max_regs`, `max_spills`, or `max_smem`"
+                            "unknown `#[occupancy]` field `{other}`; expected `min_blocks`, `max_regs`, `max_spills`, `max_smem`, or `smem_carveout`"
                         ),
                     ));
                 }
@@ -2411,6 +2430,10 @@ impl Parser {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Declarative field-by-field parser for schedule { ... } blocks."
+    )]
     fn parse_schedule_block(
         &mut self,
         pdl: PdlPolicy,
@@ -2428,6 +2451,10 @@ impl Parser {
         let mut preload = None;
         let mut reduce = None;
         let mut mma = None;
+        let mut staging = None;
+        let mut k_reduce = None;
+        let mut l2_swizzle = None;
+        let mut warp_spec = None;
 
         while !self.at(&TokenKind::RBrace) {
             let (field, fspan) = self.expect_ident("schedule field")?;
@@ -2485,6 +2512,25 @@ impl Parser {
                 "preload" => set_once(&mut preload, self.expect_u32("preload")?, "preload", fspan)?,
                 "reduce" => set_once(&mut reduce, self.parse_reduce_scope()?, "reduce", fspan)?,
                 "mma" => set_once(&mut mma, self.parse_mma_inst()?, "mma", fspan)?,
+                "staging" => set_once(&mut staging, self.parse_staging_mode()?, "staging", fspan)?,
+                "k_reduce" => set_once(
+                    &mut k_reduce,
+                    self.parse_k_reduction_order()?,
+                    "k_reduce",
+                    fspan,
+                )?,
+                "l2_swizzle" => set_once(
+                    &mut l2_swizzle,
+                    self.parse_l2_swizzle()?,
+                    "l2_swizzle",
+                    fspan,
+                )?,
+                "warp_spec" => set_once(
+                    &mut warp_spec,
+                    self.parse_warp_specialize()?,
+                    "warp_spec",
+                    fspan,
+                )?,
                 other => {
                     return Err(ParseError::new(
                         fspan,
@@ -2516,8 +2562,87 @@ impl Parser {
             pdl,
             reduce_scope: reduce.unwrap_or(ReduceScope::Warp),
             mma: mma.unwrap_or(MmaInst::None),
+            staging: staging.unwrap_or(StagingMode::Smem),
+            k_reduce: k_reduce.unwrap_or(KReductionOrder::Default),
+            l2_swizzle: l2_swizzle.unwrap_or(L2Swizzle::None),
+            warp_spec: warp_spec.unwrap_or(WarpSpecialize::None),
             occupancy,
         })
+    }
+
+    fn parse_staging_mode(&mut self) -> Result<StagingMode, ParseError> {
+        let (ident, span) = self.expect_ident("staging mode")?;
+        match ident.as_str() {
+            "smem" => Ok(StagingMode::Smem),
+            "register_direct" => Ok(StagingMode::RegisterDirect),
+            other => Err(ParseError::new(
+                span,
+                format!("unknown staging mode `{other}`; expected `smem` or `register_direct`"),
+            )),
+        }
+    }
+
+    fn parse_k_reduction_order(&mut self) -> Result<KReductionOrder, ParseError> {
+        let (ident, span) = self.expect_ident("k_reduce mode")?;
+        match ident.as_str() {
+            "default" => Ok(KReductionOrder::Default),
+            "row_invariant_tree" => Ok(KReductionOrder::RowInvariantTree),
+            other => Err(ParseError::new(
+                span,
+                format!(
+                    "unknown k_reduce mode `{other}`; expected `default` or `row_invariant_tree`"
+                ),
+            )),
+        }
+    }
+
+    fn parse_l2_swizzle(&mut self) -> Result<L2Swizzle, ParseError> {
+        let (ident, span) = self.expect_ident("l2_swizzle")?;
+        match ident.as_str() {
+            "none" => Ok(L2Swizzle::None),
+            "row_group" => {
+                self.expect(&TokenKind::LParen)?;
+                let group_m = self.expect_u32("group_m")?;
+                self.expect(&TokenKind::RParen)?;
+                Ok(L2Swizzle::RowGroup { group_m })
+            }
+            "col_group" => {
+                self.expect(&TokenKind::LParen)?;
+                let group_n = self.expect_u32("group_n")?;
+                self.expect(&TokenKind::RParen)?;
+                Ok(L2Swizzle::ColGroup { group_n })
+            }
+            other => Err(ParseError::new(
+                span,
+                format!(
+                    "unknown l2_swizzle `{other}`; expected `none`, `row_group(N)`, or `col_group(N)`"
+                ),
+            )),
+        }
+    }
+
+    fn parse_warp_specialize(&mut self) -> Result<WarpSpecialize, ParseError> {
+        let (ident, span) = self.expect_ident("warp_spec")?;
+        match ident.as_str() {
+            "none" => Ok(WarpSpecialize::None),
+            "producer_consumer" => {
+                self.expect(&TokenKind::LParen)?;
+                let producer_warps = self.expect_u32("producer_warps")?;
+                self.expect(&TokenKind::Comma)?;
+                let consumer_warps = self.expect_u32("consumer_warps")?;
+                self.expect(&TokenKind::RParen)?;
+                Ok(WarpSpecialize::ProducerConsumer {
+                    producer_warps,
+                    consumer_warps,
+                })
+            }
+            other => Err(ParseError::new(
+                span,
+                format!(
+                    "unknown warp_spec `{other}`; expected `none` or `producer_consumer(P, C)`"
+                ),
+            )),
+        }
     }
 
     fn parse_load_policy(&mut self) -> Result<LoadPolicy, ParseError> {

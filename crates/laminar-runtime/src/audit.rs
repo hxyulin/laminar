@@ -173,6 +173,9 @@ pub struct AuditConfig {
     /// Additional CUDA include search directories applied when compiling `.cu` files.
     #[serde(default)]
     pub include_dirs: Vec<PathBuf>,
+    /// Additional NVCC/NVRTC compiler flags (e.g. `["-DSIPHON_CLUSTER16=1"]`) applied when compiling `.cu` files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_nvcc_flags: Vec<String>,
     /// `.cu` filenames, stems, or relative paths skipped during recursive directory scans.
     #[serde(default)]
     pub exclude_files: Vec<String>,

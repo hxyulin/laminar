@@ -16,7 +16,10 @@ use crate::{
         EmittedKernelSource,
         epilogue::{EpilogueContext, EpilogueRequirements, emit_cuda_epilogue},
         ext::{CustomKernelOp, InlineTarget},
-        schedule::{LoadPolicy, MmaInst, PdlTrigger, ReduceScope, TargetArch, TileSchedule},
+        schedule::{
+            KReductionOrder, L2Swizzle, LoadPolicy, MmaInst, PdlTrigger, ReduceScope, StagingMode,
+            TargetArch, TileSchedule, WarpSpecialize,
+        },
         spec::{ArgRole, KernelBody, KernelProgram, QuantEncoding},
     },
     graph::{PointwiseOp, PointwiseStep},
@@ -979,6 +982,42 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
              return v;\n\
          }}\n\
          \n\
+         __device__ __forceinline__ uint4 load_weight_u4(const void* p) {{\n\
+             uint4 v;\n\
+         #if SIPHON_HAS_AMPERE\n\
+             asm volatile(\"ld.global.L1::no_allocate.v4.u32 {{%0, %1, %2, %3}}, [%4];\"\n\
+                          : \"=r\"(v.x), \"=r\"(v.y), \"=r\"(v.z), \"=r\"(v.w)\n\
+                          : \"l\"(p));\n\
+         #else\n\
+             asm volatile(\"ld.global.cs.v4.u32 {{%0, %1, %2, %3}}, [%4];\"\n\
+                          : \"=r\"(v.x), \"=r\"(v.y), \"=r\"(v.z), \"=r\"(v.w)\n\
+                          : \"l\"(p));\n\
+         #endif\n\
+             return v;\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ uint4 load_weight_u4_evict(const void* p, uint64_t pol) {{\n\
+             uint4 v;\n\
+         #if SIPHON_HAS_AMPERE\n\
+             asm volatile(\n\
+                 \"ld.global.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {{%0, %1, %2, %3}}, [%4], %5;\"\n\
+                 : \"=r\"(v.x), \"=r\"(v.y), \"=r\"(v.z), \"=r\"(v.w)\n\
+                 : \"l\"(p), \"l\"(pol));\n\
+         #else\n\
+             (void)pol;\n\
+             asm volatile(\"ld.global.cs.v4.u32 {{%0, %1, %2, %3}}, [%4];\"\n\
+                          : \"=r\"(v.x), \"=r\"(v.y), \"=r\"(v.z), \"=r\"(v.w)\n\
+                          : \"l\"(p));\n\
+         #endif\n\
+             return v;\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ uint32_t pack_bf16x2_f32(float lo, float hi) {{\n\
+             const uint16_t a = __bfloat16_as_ushort(__float2bfloat16_rn(lo));\n\
+             const uint16_t b = __bfloat16_as_ushort(__float2bfloat16_rn(hi));\n\
+             return static_cast<uint32_t>(a) | (static_cast<uint32_t>(b) << 16);\n\
+         }}\n\
+         \n\
          __device__ __forceinline__ uint2 load_global_ca_u2(const void* p) {{\n\
              uint2 v;\n\
              asm volatile(\"ld.global.ca.v2.u32 {{%0, %1}}, [%2];\"\n\
@@ -1766,6 +1805,308 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
     );
 }
 
+/// Emits a zero-weight-SMEM register-direct Tensor Core (`mma_bf16_m16n8k16`) small-M GEMV
+/// kernel for FP8 E4M3 or BF16 weights with BF16 activations.
+///
+/// Preloads weight `uint4` chunks directly into warp registers ahead of `pdl_wait()`, feeds
+/// `mma.sync.aligned.m16n8k16` directly from registers without weight SMEM or `LDS.128`, and
+/// reduces across K-warps with an explicit balanced binary pairwise tree (`RowInvariantTree`)
+/// so `B=1` and `B=4`/`W=2..8` stay 0-ULP bit-exact.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "First-class register-direct zero-SMEM MMA GEMV emitter with row-invariant reduction tree."
+)]
+fn emit_quant_gemv_mma_reg_direct(
+    out: &mut String,
+    sym: &str,
+    m: usize,
+    k: usize,
+    weight_enc: QuantEncoding,
+    out_enc: QuantEncoding,
+    program: &KernelProgram,
+    is_sm89: bool,
+    pdl_enabled: bool,
+    req: EpilogueRequirements,
+) -> [u32; 3] {
+    let sched = &program.schedule;
+    let warps = (sched.block_threads / 32).max(1);
+    let k_nt = (sched.tile_n / 8).clamp(1, 2);
+    let split_k = sched.split_k.max(1);
+    let k_per_split = (k as u32).div_ceil(split_k);
+    let k_per_warp = k_per_split.div_ceil(warps);
+    let is_fp8 = weight_enc == QuantEncoding::Fp8E4m3;
+    let row_invariant = sched.k_reduce == KReductionOrder::RowInvariantTree;
+
+    let grid_x = (m as u32).div_ceil(16);
+    let grid_y = 1u32;
+    let grid_z = split_k;
+
+    let w_ty = weight_enc.cuda_storage_type();
+    let effective_out_enc = req.quantize_out.unwrap_or(out_enc);
+    let out_ty = if req.split_k_atomic_add {
+        "float"
+    } else {
+        effective_out_enc.cuda_storage_type()
+    };
+
+    let mut params = vec![
+        ptr_param(w_ty, "w", ArgRole::ReadOnlyWeight, true, pdl_enabled),
+        ptr_param(
+            "float",
+            "w_scales",
+            ArgRole::ReadOnlyWeight,
+            true,
+            pdl_enabled,
+        ),
+        ptr_param(
+            "__nv_bfloat16",
+            "x",
+            ArgRole::ActivationIn,
+            true,
+            pdl_enabled,
+        ),
+        ptr_param(out_ty, "out", ArgRole::Output, false, pdl_enabled),
+    ];
+    if req.needs_bias {
+        params.push(ptr_param(
+            "float",
+            "bias",
+            ArgRole::ReadOnlyWeight,
+            true,
+            pdl_enabled,
+        ));
+    }
+    params.push("int M".to_owned());
+    params.push("int K".to_owned());
+    params.push("int rows".to_owned());
+    params.push("int pdl_active".to_owned());
+
+    let reduce_fn_body = if row_invariant && warps == 8 {
+        "return ((s_red[0][reg][lane] + s_red[1][reg][lane]) +\n\
+                 (s_red[2][reg][lane] + s_red[3][reg][lane])) +\n\
+                ((s_red[4][reg][lane] + s_red[5][reg][lane]) +\n\
+                 (s_red[6][reg][lane] + s_red[7][reg][lane]));"
+            .to_owned()
+    } else if row_invariant && warps == 4 {
+        "return (s_red[0][reg][lane] + s_red[1][reg][lane]) +\n\
+                (s_red[2][reg][lane] + s_red[3][reg][lane]);"
+            .to_owned()
+    } else {
+        format!(
+            "float acc_sum = s_red[0][reg][lane];\n\
+             #pragma unroll\n\
+             for (int rw = 1; rw < {warps}; ++rw) {{ acc_sum += s_red[rw][reg][lane]; }}\n\
+             return acc_sum;"
+        )
+    };
+
+    let pdl_wait_stmt = if pdl_enabled {
+        "if (pdl_active) { siphon_dsl::pdl_wait(); }\n    siphon_dsl::pdl_trigger();"
+    } else {
+        "(void)pdl_active;"
+    };
+
+    // Number of 64-element FP8 chunks (or 32-element BF16 chunks) processed per warp.
+    let fp8_chunks = (k_per_warp / 64).max(1);
+    let bf16_chunks = (k_per_warp / 32).max(1);
+
+    let _ = writeln!(
+        out,
+        "\n// Zero-SMEM register-direct mma_bf16_m16n8k16 small-M GEMV (row_invariant_tree={row_invariant}, kNT={k_nt}, warps={warps})\n\
+         extern \"C\" __global__ {}{}\n\
+         void {sym}(\n    {}\n) {{\n\
+             constexpr int kWarps = {warps};\n\
+             constexpr int kNT = {k_nt};\n\
+             constexpr int kSplitK = {split_k};\n\
+             constexpr int kDefaultM = {m};\n\
+             constexpr int kDefaultK = {k};\n\
+             (void)kDefaultM; (void)kDefaultK;\n\
+             const int m0 = static_cast<int>(blockIdx.x) * 16;\n\
+             const int row_base = static_cast<int>(blockIdx.y) * (kNT * 8);\n\
+             const int sp = static_cast<int>(blockIdx.z);\n\
+             const int tid = static_cast<int>(threadIdx.x);\n\
+             const int warp = tid >> 5;\n\
+             const int lane = tid & 31;\n\
+             const int g = lane >> 2;\n\
+             const int t = lane & 3;\n\
+             const int out_ra = m0 + g;\n\
+             const int out_rb = m0 + g + 8;\n\
+             const int clamped_ra = (out_ra < M) ? out_ra : (M - 1);\n\
+             const int clamped_rb = (out_rb < M) ? out_rb : (M - 1);\n\
+             const uint64_t pol = siphon_dsl::evict_first_policy();\n\
+             const int k_split_len = K / kSplitK;\n\
+             const int k_warp_len = k_split_len / kWarps;\n\
+             const int k_warp_base = sp * k_split_len + warp * k_warp_len;",
+        cluster_attr(sched, is_sm89),
+        launch_bounds_attr(sched),
+        params.join(",\n    "),
+    );
+
+    if is_fp8 {
+        let _ = writeln!(
+            out,
+            "    constexpr int kChunks = {fp8_chunks};\n\
+             const uint8_t* ra_ptr = w + static_cast<uint64_t>(clamped_ra) * K + k_warp_base + t * 16;\n\
+             const uint8_t* rb_ptr = w + static_cast<uint64_t>(clamped_rb) * K + k_warp_base + t * 16;\n\
+             uint4 wa[kChunks], wb[kChunks];\n\
+             #pragma unroll\n\
+             for (int j = 0; j < kChunks; ++j) {{\n\
+                 wa[j] = (j == 0) ? siphon_dsl::load_weight_u4_evict(ra_ptr + j * 64, pol)\n\
+                                  : siphon_dsl::load_weight_u4(ra_ptr + j * 64);\n\
+                 wb[j] = (j == 0) ? siphon_dsl::load_weight_u4_evict(rb_ptr + j * 64, pol)\n\
+                                  : siphon_dsl::load_weight_u4(rb_ptr + j * 64);\n\
+             }}\n\
+             const float sc_a = (w_scales != nullptr && warp < kNT) ? __ldg(w_scales + clamped_ra) : 1.0f;\n\
+             const float sc_b = (w_scales != nullptr && warp < kNT) ? __ldg(w_scales + clamped_rb) : 1.0f;\n\
+             {pdl_wait_stmt}\n\
+             const uint4* xv4[kNT];\n\
+             bool live[kNT];\n\
+             #pragma unroll\n\
+             for (int nt = 0; nt < kNT; ++nt) {{\n\
+                 const int r_idx = row_base + nt * 8 + g;\n\
+                 live[nt] = r_idx < rows;\n\
+                 xv4[nt] = live[nt] ? reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(r_idx) * K) : nullptr;\n\
+             }}\n\
+             float acc[kNT][4];\n\
+             #pragma unroll\n\
+             for (int nt = 0; nt < kNT; ++nt) {{\n\
+                 acc[nt][0] = 0.0f; acc[nt][1] = 0.0f; acc[nt][2] = 0.0f; acc[nt][3] = 0.0f;\n\
+             }}\n\
+             const int x_u4_base = (k_warp_base >> 3) + t * 2;\n\
+             #pragma unroll\n\
+             for (int j = 0; j < kChunks; ++j) {{\n\
+                 const int x_off = x_u4_base + j * 8;\n\
+                 uint4 xa[kNT], xb[kNT];\n\
+                 #pragma unroll\n\
+                 for (int nt = 0; nt < kNT; ++nt) {{\n\
+                     xa[nt] = live[nt] ? xv4[nt][x_off] : make_uint4(0u, 0u, 0u, 0u);\n\
+                     xb[nt] = live[nt] ? xv4[nt][x_off + 1] : make_uint4(0u, 0u, 0u, 0u);\n\
+                 }}\n\
+                 const uint32_t aw[4] = {{wa[j].x, wa[j].y, wa[j].z, wa[j].w}};\n\
+                 const uint32_t bw[4] = {{wb[j].x, wb[j].y, wb[j].z, wb[j].w}};\n\
+                 #pragma unroll\n\
+                 for (int q = 0; q < 4; ++q) {{\n\
+                     const uint32_t a0 = siphon_dsl::e4m3x2_to_bf16x2(aw[q] & 0xffffu);\n\
+                     const uint32_t a1 = siphon_dsl::e4m3x2_to_bf16x2(bw[q] & 0xffffu);\n\
+                     const uint32_t a2 = siphon_dsl::e4m3x2_to_bf16x2(aw[q] >> 16);\n\
+                     const uint32_t a3 = siphon_dsl::e4m3x2_to_bf16x2(bw[q] >> 16);\n\
+                     #pragma unroll\n\
+                     for (int nt = 0; nt < kNT; ++nt) {{\n\
+                         const uint32_t x0 = (q == 0) ? xa[nt].x : (q == 1) ? xa[nt].z : (q == 2) ? xb[nt].x : xb[nt].z;\n\
+                         const uint32_t x1 = (q == 0) ? xa[nt].y : (q == 1) ? xa[nt].w : (q == 2) ? xb[nt].y : xb[nt].w;\n\
+                         siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, x0, x1);\n\
+                     }}\n\
+                 }}\n\
+             }}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "    constexpr int kChunks = {bf16_chunks};\n\
+             const uint4* ra_ptr = reinterpret_cast<const uint4*>(w + static_cast<uint64_t>(clamped_ra) * K) + (k_warp_base >> 3) + t;\n\
+             const uint4* rb_ptr = reinterpret_cast<const uint4*>(w + static_cast<uint64_t>(clamped_rb) * K) + (k_warp_base >> 3) + t;\n\
+             uint4 wa[kChunks], wb[kChunks];\n\
+             #pragma unroll\n\
+             for (int j = 0; j < kChunks; ++j) {{\n\
+                 wa[j] = (j == 0) ? siphon_dsl::load_weight_u4_evict(ra_ptr + j * 4, pol)\n\
+                                  : siphon_dsl::load_weight_u4(ra_ptr + j * 4);\n\
+                 wb[j] = (j == 0) ? siphon_dsl::load_weight_u4_evict(rb_ptr + j * 4, pol)\n\
+                                  : siphon_dsl::load_weight_u4(rb_ptr + j * 4);\n\
+             }}\n\
+             const float sc_a = (w_scales != nullptr && warp < kNT) ? __ldg(w_scales + clamped_ra) : 1.0f;\n\
+             const float sc_b = (w_scales != nullptr && warp < kNT) ? __ldg(w_scales + clamped_rb) : 1.0f;\n\
+             {pdl_wait_stmt}\n\
+             const uint4* xv4[kNT];\n\
+             bool live[kNT];\n\
+             #pragma unroll\n\
+             for (int nt = 0; nt < kNT; ++nt) {{\n\
+                 const int r_idx = row_base + nt * 8 + g;\n\
+                 live[nt] = r_idx < rows;\n\
+                 xv4[nt] = live[nt] ? reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(r_idx) * K) : nullptr;\n\
+             }}\n\
+             float acc[kNT][4];\n\
+             #pragma unroll\n\
+             for (int nt = 0; nt < kNT; ++nt) {{\n\
+                 acc[nt][0] = 0.0f; acc[nt][1] = 0.0f; acc[nt][2] = 0.0f; acc[nt][3] = 0.0f;\n\
+             }}\n\
+             const int x_u4_base = (k_warp_base >> 3) + t;\n\
+             #pragma unroll\n\
+             for (int j = 0; j < kChunks; ++j) {{\n\
+                 const int x_off = x_u4_base + j * 4;\n\
+                 #pragma unroll\n\
+                 for (int nt = 0; nt < kNT; ++nt) {{\n\
+                     const uint4 xv = live[nt] ? xv4[nt][x_off] : make_uint4(0u, 0u, 0u, 0u);\n\
+                     siphon_dsl::mma_bf16_m16n8k16(acc[nt], wa[j].x, wb[j].x, wa[j].y, wb[j].y, xv.x, xv.y);\n\
+                     siphon_dsl::mma_bf16_m16n8k16(acc[nt], wa[j].z, wb[j].z, wa[j].w, wb[j].w, xv.z, xv.w);\n\
+                 }}\n\
+             }}"
+        );
+    }
+
+    let store_stmt = |row_expr: &str, col_expr: &str, val_expr: &str| -> String {
+        if req.split_k_atomic_add {
+            format!(
+                "atomicAdd(&out[static_cast<uint64_t>({row_expr}) * M + ({col_expr})], {val_expr});"
+            )
+        } else {
+            match effective_out_enc {
+                QuantEncoding::Bf16 => format!(
+                    "out[static_cast<uint64_t>({row_expr}) * M + ({col_expr})] = siphon_dsl::f32_to_bf16({val_expr});"
+                ),
+                QuantEncoding::F16 => format!(
+                    "out[static_cast<uint64_t>({row_expr}) * M + ({col_expr})] = __float2half_rn({val_expr});"
+                ),
+                _ => format!(
+                    "out[static_cast<uint64_t>({row_expr}) * M + ({col_expr})] = {val_expr};"
+                ),
+            }
+        }
+    };
+    let s0a = store_stmt("tok0", "out_ra", "sum_k(nt * 4 + 0) * sc_a");
+    let s0b = store_stmt("tok0", "out_rb", "sum_k(nt * 4 + 2) * sc_b");
+    let s1a = store_stmt("tok1", "out_ra", "sum_k(nt * 4 + 1) * sc_a");
+    let s1b = store_stmt("tok1", "out_rb", "sum_k(nt * 4 + 3) * sc_b");
+
+    let _ = writeln!(
+        out,
+        "    __shared__ float s_red[kWarps][kNT * 4][32];\n\
+         #pragma unroll\n\
+         for (int nt = 0; nt < kNT; ++nt) {{\n\
+             const int tok0 = row_base + nt * 8 + 2 * t;\n\
+             const int tok1 = tok0 + 1;\n\
+             if (tok0 < rows) {{\n\
+                 s_red[warp][nt * 4 + 0][lane] = acc[nt][0];\n\
+                 s_red[warp][nt * 4 + 2][lane] = acc[nt][2];\n\
+             }}\n\
+             if (tok1 < rows) {{\n\
+                 s_red[warp][nt * 4 + 1][lane] = acc[nt][1];\n\
+                 s_red[warp][nt * 4 + 3][lane] = acc[nt][3];\n\
+             }}\n\
+         }}\n\
+         __syncthreads();\n\
+         if (warp < kNT) {{\n\
+             const int nt = warp;\n\
+             const int tok0 = row_base + nt * 8 + 2 * t;\n\
+             const int tok1 = tok0 + 1;\n\
+             auto sum_k = [&](int reg) -> float {{\n\
+                 {reduce_fn_body}\n\
+             }};\n\
+             if (tok0 < rows) {{\n\
+                 if (out_ra < M) {{ {s0a} }}\n\
+                 if (out_rb < M) {{ {s0b} }}\n\
+             }}\n\
+             if (tok1 < rows) {{\n\
+                 if (out_ra < M) {{ {s1a} }}\n\
+                 if (out_rb < M) {{ {s1b} }}\n\
+             }}\n\
+         }}\n\
+         }}"
+    );
+
+    [grid_x, grid_y, grid_z]
+}
+
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -1786,6 +2127,25 @@ fn emit_quant_gemv(
     req: EpilogueRequirements,
 ) -> [u32; 3] {
     let sched = &program.schedule;
+    if sched.staging == StagingMode::RegisterDirect
+        && sched.mma == MmaInst::CudaM16n8k16Bf16
+        && matches!(weight_enc, QuantEncoding::Fp8E4m3 | QuantEncoding::Bf16)
+        && act_enc == QuantEncoding::Bf16
+        && grouped_experts.is_none()
+    {
+        return emit_quant_gemv_mma_reg_direct(
+            out,
+            sym,
+            m,
+            k,
+            weight_enc,
+            out_enc,
+            program,
+            is_sm89,
+            pdl_enabled,
+            req,
+        );
+    }
     let warps = sched.block_threads / 32;
     let rows_per_block = warps * sched.rows_per_warp;
     let cluster_size = match sched.reduce_scope {
@@ -4356,9 +4716,63 @@ fn emit_tiled_gemm_fp8_sm89(
          __shared__ alignas(128) uint8_t smem_b[kStages][kTileN * kTileK];"
     };
 
+    let smem_carveout_note = sched
+        .preferred_smem_carveout(
+            &program.body,
+            if is_sm89 {
+                TargetArch::CudaSm89
+            } else {
+                TargetArch::CudaSm120a
+            },
+        )
+        .map_or_else(String::new, |pct| {
+            format!("// PREFERRED_SHARED_MEMORY_CARVEOUT = {pct}\n")
+        });
+    let (warp_spec_producer_warps, warp_spec_consumer_warps) = match sched.warp_spec {
+        WarpSpecialize::ProducerConsumer {
+            producer_warps,
+            consumer_warps,
+        } => (producer_warps, consumer_warps),
+        WarpSpecialize::None => (0, active_warps),
+    };
+    let use_tma_hint = sched.load_policy == LoadPolicy::TmaBulk && !is_sm89;
+    let swizzle_cta_code = match sched.l2_swizzle {
+        L2Swizzle::ColGroup { group_n } => format!(
+            "         const int linear_cta = static_cast<int>(blockIdx.x) * static_cast<int>(gridDim.y) + static_cast<int>(blockIdx.y);\n\
+         constexpr int kGroupN = {group_n};\n\
+         const int group_ctas = kGroupN * static_cast<int>(gridDim.y);\n\
+         const int group_id = linear_cta / group_ctas;\n\
+         const int first_n = group_id * kGroupN;\n\
+         const int rem_n = static_cast<int>(gridDim.x) - first_n;\n\
+         const int group_n = (rem_n < kGroupN) ? rem_n : kGroupN;\n\
+         const int tile_n0 = (first_n + (linear_cta % group_n)) * kTileN;\n\
+         const int tile_m0 = ((linear_cta % group_ctas) / group_n) * kTileM;"
+        ),
+        L2Swizzle::RowGroup { group_m } => format!(
+            "         const int linear_cta = static_cast<int>(blockIdx.y) * static_cast<int>(gridDim.x) + static_cast<int>(blockIdx.x);\n\
+         constexpr int kGroupM = {group_m};\n\
+         const int group_ctas = kGroupM * static_cast<int>(gridDim.x);\n\
+         const int group_id = linear_cta / group_ctas;\n\
+         const int first_m = group_id * kGroupM;\n\
+         const int rem_m = static_cast<int>(gridDim.y) - first_m;\n\
+         const int group_m = (rem_m < kGroupM) ? rem_m : kGroupM;\n\
+         const int tile_m0 = (first_m + (linear_cta % group_m)) * kTileM;\n\
+         const int tile_n0 = ((linear_cta % group_ctas) / group_m) * kTileN;"
+        ),
+        L2Swizzle::None => "         const int linear_cta = static_cast<int>(blockIdx.y) * static_cast<int>(gridDim.x) + static_cast<int>(blockIdx.x);\n\
+         constexpr int kGroupM = 8;\n\
+         const int group_ctas = kGroupM * static_cast<int>(gridDim.x);\n\
+         const int group_id = linear_cta / group_ctas;\n\
+         const int first_m = group_id * kGroupM;\n\
+         const int rem_m = static_cast<int>(gridDim.y) - first_m;\n\
+         const int group_m = (rem_m < kGroupM) ? rem_m : kGroupM;\n\
+         const int tile_m0 = (first_m + (linear_cta % group_m)) * kTileM;\n\
+         const int tile_n0 = ((linear_cta % group_ctas) / group_m) * kTileN;"
+            .to_owned(),
+    };
     let _ = writeln!(
         out,
-        "\nextern \"C\" __global__ {}{}\nvoid {sym}(\n    {}\n) {{",
+        "\n{smem_carveout_note}extern \"C\" __global__ {}{}\nvoid {sym}(\n    {}\n) {{",
         cluster_attr(sched, is_sm89),
         launch_bounds_attr(sched),
         params.join(",\n    ")
@@ -4389,19 +4803,15 @@ fn emit_tiled_gemm_fp8_sm89(
          constexpr int kSubN = {sub_n};\n\
          constexpr int kWnGrid = {warp_cols};\n\
          constexpr int kActiveWarps = {active_warps};\n\
+         constexpr int kProducerWarps = {warp_spec_producer_warps};\n\
+         constexpr int kConsumerWarps = {warp_spec_consumer_warps};\n\
+         constexpr bool kUseTmaBulk = {use_tma_hint};\n\
          constexpr int kDefaultM = {m};\n\
          constexpr int kDefaultN = {n};\n\
          constexpr int kDefaultK = {k};\n\
          (void)kDefaultM; (void)kDefaultN; (void)kDefaultK;\n\
-         const int linear_cta = static_cast<int>(blockIdx.y) * static_cast<int>(gridDim.x) + static_cast<int>(blockIdx.x);\n\
-         constexpr int kGroupM = 8;\n\
-         const int group_ctas = kGroupM * static_cast<int>(gridDim.x);\n\
-         const int group_id = linear_cta / group_ctas;\n\
-         const int first_m = group_id * kGroupM;\n\
-         const int rem_m = static_cast<int>(gridDim.y) - first_m;\n\
-         const int group_m = (rem_m < kGroupM) ? rem_m : kGroupM;\n\
-         const int tile_m0 = (first_m + (linear_cta % group_m)) * kTileM;\n\
-         const int tile_n0 = ((linear_cta % group_ctas) / group_m) * kTileN;\n\
+         (void)kProducerWarps; (void)kConsumerWarps; (void)kUseTmaBulk;\n\
+{swizzle_cta_code}\n\
          const int tid = static_cast<int>(threadIdx.x);\n\
          const int warp = tid >> 5;\n\
          const int lane = tid & 31;\n\

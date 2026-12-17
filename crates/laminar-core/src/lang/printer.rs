@@ -6,9 +6,9 @@
 use std::fmt::Write as _;
 
 use crate::dsl::{
-    ArgRole, CustomKernelOp, EpilogueOp, InlineTarget, KernelArgSpec, KernelBody, KernelProgram,
-    LoadPolicy, MemLayout, MmaInst, OccupancyContract, PdlPolicy, PdlTrigger, ReduceScope,
-    TileSchedule, TuneSpace,
+    ArgRole, CustomKernelOp, EpilogueOp, InlineTarget, KReductionOrder, KernelArgSpec, KernelBody,
+    KernelProgram, L2Swizzle, LoadPolicy, MemLayout, MmaInst, OccupancyContract, PdlPolicy,
+    PdlTrigger, ReduceScope, StagingMode, TileSchedule, TuneSpace, WarpSpecialize,
 };
 
 use super::{
@@ -164,6 +164,9 @@ fn write_occupancy_attr(out: &mut String, occ: OccupancyContract) {
     parts.push(format!("max_spills = {}", occ.max_spills));
     if occ.max_dynamic_smem > 0 {
         parts.push(format!("max_smem = {}", occ.max_dynamic_smem));
+    }
+    if let Some(pct) = occ.smem_carveout {
+        parts.push(format!("smem_carveout = {pct}"));
     }
     let _ = writeln!(out, "#[occupancy({})]", parts.join(", "));
 }
@@ -815,6 +818,45 @@ fn write_schedule(out: &mut String, sched: &TileSchedule) {
         format_reduce_scope(sched.reduce_scope)
     );
     let _ = writeln!(out, "        mma: {},", format_mma_inst(sched.mma));
+    if sched.staging != StagingMode::Smem {
+        let _ = writeln!(
+            out,
+            "        staging: {},",
+            match sched.staging {
+                StagingMode::Smem => "smem",
+                StagingMode::RegisterDirect => "register_direct",
+            }
+        );
+    }
+    if sched.k_reduce != KReductionOrder::Default {
+        let _ = writeln!(
+            out,
+            "        k_reduce: {},",
+            match sched.k_reduce {
+                KReductionOrder::Default => "default",
+                KReductionOrder::RowInvariantTree => "row_invariant_tree",
+            }
+        );
+    }
+    match sched.l2_swizzle {
+        L2Swizzle::None => {}
+        L2Swizzle::RowGroup { group_m } => {
+            let _ = writeln!(out, "        l2_swizzle: row_group({group_m}),");
+        }
+        L2Swizzle::ColGroup { group_n } => {
+            let _ = writeln!(out, "        l2_swizzle: col_group({group_n}),");
+        }
+    }
+    if let WarpSpecialize::ProducerConsumer {
+        producer_warps,
+        consumer_warps,
+    } = sched.warp_spec
+    {
+        let _ = writeln!(
+            out,
+            "        warp_spec: producer_consumer({producer_warps}, {consumer_warps}),"
+        );
+    }
     out.push_str("    }\n");
 }
 

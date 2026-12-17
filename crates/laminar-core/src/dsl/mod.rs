@@ -33,8 +33,9 @@ pub use manifest::{DispatchKey, LaminarManifest, ManifestEntry, sha256_hex};
 pub use presets::{PRESET_NAMES, all_presets, preset_by_name};
 pub use quant::{BlockQuantSpec, QuantFormat, ScaleDType, TileLayout};
 pub use schedule::{
-    CUDA_MAX_SMEM_BYTES, LoadPolicy, METAL_MAX_SMEM_BYTES, MmaInst, OccupancyContract, PdlPolicy,
-    PdlTrigger, ReduceScope, TargetArch, TileSchedule, VULKAN_MAX_SMEM_BYTES,
+    CUDA_MAX_SMEM_BYTES, KReductionOrder, L2Swizzle, LoadPolicy, METAL_MAX_SMEM_BYTES, MmaInst,
+    OccupancyContract, PdlPolicy, PdlTrigger, ReduceScope, StagingMode, TargetArch, TileSchedule,
+    VULKAN_MAX_SMEM_BYTES, WarpSpecialize,
 };
 pub use spec::{ArgRole, KernelArgSpec, KernelBody, KernelProgram, MemLayout, QuantEncoding};
 pub use stdlib::{
@@ -389,6 +390,10 @@ mod tests {
                 pdl: PdlPolicy::disabled(),
                 reduce_scope: ReduceScope::Warp,
                 mma: MmaInst::None,
+                staging: StagingMode::Smem,
+                k_reduce: KReductionOrder::Default,
+                l2_swizzle: L2Swizzle::None,
+                warp_spec: WarpSpecialize::None,
                 occupancy: OccupancyContract::default(),
             },
             epilogue: vec![EpilogueOp::Clamp {
@@ -683,6 +688,10 @@ mod tests {
                 },
                 reduce_scope: ReduceScope::Warp,
                 mma: MmaInst::None,
+                staging: StagingMode::Smem,
+                k_reduce: KReductionOrder::Default,
+                l2_swizzle: L2Swizzle::None,
+                warp_spec: WarpSpecialize::None,
                 occupancy: OccupancyContract::default(),
             },
             epilogue: Vec::new(),
@@ -763,6 +772,10 @@ mod tests {
             },
             reduce_scope: ReduceScope::Warp,
             mma: MmaInst::None,
+            staging: StagingMode::Smem,
+            k_reduce: KReductionOrder::Default,
+            l2_swizzle: L2Swizzle::None,
+            warp_spec: WarpSpecialize::None,
             occupancy: OccupancyContract::default(),
         };
 
@@ -1355,5 +1368,151 @@ kernel swiglu_sm89_check {
                 );
             }
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "End-to-end test covering both register-direct MMA GEMV and L2-swizzled TMA GEMM roundtrip + codegen."
+    )]
+    fn first_class_register_direct_mma_gemv_and_l2_swizzled_tma_gemm_roundtrip_and_codegen() {
+        use crate::{
+            codegen_rust::{HostCodegenTarget, emit_rust_bindings},
+            lang::{format_lam, parse_lam_module, parse_lam_single},
+        };
+
+        // 1. Register-direct zero-SMEM mma_bf16_m16n8k16 small-M FP8 GEMV with row-invariant tree.
+        let reg_fp8_lam = r#"
+#[doc("Zero-SMEM register-direct mma_bf16_m16n8k16 FP8 small-M GEMV with 0-ULP row-invariant K-tree.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 6, max_spills = 0)]
+kernel test_fp8_mma_reg_direct {
+    op quant_gemv(
+        m = 2048,
+        k = 512,
+        weight = fp8_e4m3,
+        act = bf16,
+        out = bf16,
+    );
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (16, 8, 512),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 1,
+        preload: 1,
+        reduce: block,
+        mma: cuda_m16n8k16_bf16,
+        staging: register_direct,
+        k_reduce: row_invariant_tree,
+    }
+}
+"#;
+        let prog = parse_lam_single(reg_fp8_lam).expect("parse register_direct FP8 GEMV");
+        assert_eq!(prog.schedule.staging, StagingMode::RegisterDirect);
+        assert_eq!(prog.schedule.k_reduce, KReductionOrder::RowInvariantTree);
+        let formatted = format_lam(&prog);
+        assert!(formatted.contains("staging: register_direct,"));
+        assert!(formatted.contains("k_reduce: row_invariant_tree,"));
+        assert_eq!(
+            parse_lam_single(&formatted).expect("reparse register_direct"),
+            prog
+        );
+
+        let emitted = prog
+            .emit(TargetArch::CudaSm120a)
+            .expect("emit register_direct CUDA");
+        assert!(emitted.source.contains("row_invariant_tree=true"));
+        assert!(emitted.source.contains("siphon_dsl::load_weight_u4_evict"));
+        assert!(emitted.source.contains("siphon_dsl::e4m3x2_to_bf16x2"));
+        assert!(emitted.source.contains("siphon_dsl::mma_bf16_m16n8k16"));
+        assert!(
+            emitted
+                .source
+                .contains("s_red[6][reg][lane] + s_red[7][reg][lane]")
+        );
+        assert!(
+            prog.schedule.estimate_smem_bytes(&prog.body) <= 8192,
+            "register-direct GEMV must have zero weight SMEM"
+        );
+
+        // 2. 2D L2-swizzled TMA / warp-specialized FP8 & INT8 TC GEMM with automatic carveout = 100.
+        let tma_gemm_lam = r#"
+#[doc("2D L2-swizzled TMA warp-specialized FP8 TC GEMM with automatic SMEM carveout.")]
+#[occupancy(min_blocks = 2, max_spills = 0, smem_carveout = 100)]
+kernel test_fp8_tma_swizzled_gemm {
+    op tiled_gemm(
+        m = 2048,
+        n = 2048,
+        k = 2048,
+        weight = fp8_e4m3,
+        act = fp8_e4m3,
+        out = bf16,
+    );
+    schedule {
+        threads: 288,
+        rows_per_warp: 1,
+        tile: (128, 128, 64),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 2,
+        load: tma_bulk,
+        stages: 3,
+        preload: 1,
+        reduce: block,
+        mma: cuda_m16n8k32_fp8_f16_accum,
+        l2_swizzle: col_group(4),
+        warp_spec: producer_consumer(1, 8),
+    }
+}
+"#;
+        let module = parse_lam_module(tma_gemm_lam).expect("parse TMA swizzled GEMM");
+        let gemm = &module.kernels[0];
+        assert_eq!(gemm.schedule.l2_swizzle, L2Swizzle::ColGroup { group_n: 4 });
+        assert_eq!(
+            gemm.schedule.warp_spec,
+            WarpSpecialize::ProducerConsumer {
+                producer_warps: 1,
+                consumer_warps: 8,
+            }
+        );
+        assert_eq!(gemm.schedule.occupancy.smem_carveout, Some(100));
+        let gfmt = format_lam(gemm);
+        assert!(gfmt.contains("smem_carveout = 100"));
+        assert!(gfmt.contains("l2_swizzle: col_group(4),"));
+        assert!(gfmt.contains("warp_spec: producer_consumer(1, 8),"));
+        assert_eq!(parse_lam_single(&gfmt).expect("reparse TMA gemm"), *gemm);
+
+        let gemm_cu = gemm
+            .emit(TargetArch::CudaSm120a)
+            .expect("emit TMA swizzled GEMM");
+        assert!(
+            gemm_cu
+                .source
+                .contains("PREFERRED_SHARED_MEMORY_CARVEOUT = 100")
+        );
+        assert!(gemm_cu.source.contains("constexpr int kGroupN = 4;"));
+        assert!(gemm_cu.source.contains("constexpr int kProducerWarps = 1;"));
+        assert!(gemm_cu.source.contains("constexpr int kConsumerWarps = 8;"));
+        assert!(
+            gemm_cu
+                .source
+                .contains("constexpr bool kUseTmaBulk = true;")
+        );
+
+        let rust_bindings = emit_rust_bindings(
+            &module,
+            HostCodegenTarget::CudaRust,
+            TargetArch::CudaSm120a,
+            "SwizzledTestKernels",
+        )
+        .expect("emit Rust bindings with carveout");
+        assert!(
+            rust_bindings.contains("CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT"),
+            "generated Rust bindings must configure PREFERRED_SHARED_MEMORY_CARVEOUT"
+        );
     }
 }

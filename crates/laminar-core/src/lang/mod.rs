@@ -172,11 +172,16 @@ mod tests {
             pdl,
             reduce_scope: reduce,
             mma,
+            staging: crate::dsl::StagingMode::Smem,
+            k_reduce: crate::dsl::KReductionOrder::Default,
+            l2_swizzle: crate::dsl::L2Swizzle::None,
+            warp_spec: crate::dsl::WarpSpecialize::None,
             occupancy: OccupancyContract {
                 min_blocks_per_sm: 4,
                 max_registers: Some(64),
                 max_spills: 0,
                 max_dynamic_smem: 4096,
+                smem_carveout: None,
             },
         };
 
@@ -476,6 +481,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Constructs custom kernel fixture with raw string hash escaping and arch overrides."
+    )]
     fn custom_kernel_raw_strings_with_embedded_hashes_and_arch_keys_round_trip() {
         let mut targets = BTreeMap::new();
         targets.insert(
@@ -563,6 +572,10 @@ mod tests {
                 pdl: PdlPolicy::disabled(),
                 reduce_scope: ReduceScope::Warp,
                 mma: MmaInst::None,
+                staging: crate::dsl::StagingMode::Smem,
+                k_reduce: crate::dsl::KReductionOrder::Default,
+                l2_swizzle: crate::dsl::L2Swizzle::None,
+                warp_spec: crate::dsl::WarpSpecialize::None,
                 occupancy: OccupancyContract::default(),
             },
             epilogue: Vec::new(),

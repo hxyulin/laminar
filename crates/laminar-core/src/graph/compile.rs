@@ -1131,6 +1131,10 @@ fn default_schedule_for_body(body: &KernelBody, target: &TargetSpec) -> TileSche
                 preload_stages,
                 reduce_scope: ReduceScope::Warp,
                 mma: MmaInst::None,
+                staging: crate::dsl::StagingMode::Smem,
+                k_reduce: crate::dsl::KReductionOrder::Default,
+                l2_swizzle: crate::dsl::L2Swizzle::None,
+                warp_spec: crate::dsl::WarpSpecialize::None,
                 pdl: if target.pdl_overlap {
                     PdlPolicy {
                         enabled: true,
@@ -1145,6 +1149,7 @@ fn default_schedule_for_body(body: &KernelBody, target: &TargetSpec) -> TileSche
                     max_registers: None,
                     max_spills: 0,
                     max_dynamic_smem: 0,
+                    smem_carveout: None,
                 },
             }
         }
@@ -1216,12 +1221,17 @@ fn default_schedule_for_body(body: &KernelBody, target: &TargetSpec) -> TileSche
                 preload_stages: 0,
                 reduce_scope: ReduceScope::Block,
                 mma,
+                staging: crate::dsl::StagingMode::Smem,
+                k_reduce: crate::dsl::KReductionOrder::Default,
+                l2_swizzle: crate::dsl::L2Swizzle::None,
+                warp_spec: crate::dsl::WarpSpecialize::None,
                 pdl: PdlPolicy::disabled(),
                 occupancy: OccupancyContract {
                     min_blocks_per_sm: 2,
                     max_registers: None,
                     max_spills: 0,
                     max_dynamic_smem: 0,
+                    smem_carveout: None,
                 },
             }
         }
@@ -1239,6 +1249,10 @@ fn default_schedule_for_body(body: &KernelBody, target: &TargetSpec) -> TileSche
             preload_stages: 0,
             reduce_scope: ReduceScope::Block,
             mma: MmaInst::None,
+            staging: crate::dsl::StagingMode::Smem,
+            k_reduce: crate::dsl::KReductionOrder::Default,
+            l2_swizzle: crate::dsl::L2Swizzle::None,
+            warp_spec: crate::dsl::WarpSpecialize::None,
             pdl: if target.pdl_overlap {
                 PdlPolicy {
                     enabled: true,
@@ -1253,6 +1267,7 @@ fn default_schedule_for_body(body: &KernelBody, target: &TargetSpec) -> TileSche
                 max_registers: None,
                 max_spills: 0,
                 max_dynamic_smem: 0,
+                smem_carveout: None,
             },
         },
         _ => TileSchedule {
@@ -1269,6 +1284,10 @@ fn default_schedule_for_body(body: &KernelBody, target: &TargetSpec) -> TileSche
             preload_stages: 0,
             reduce_scope: ReduceScope::Warp,
             mma: MmaInst::None,
+            staging: crate::dsl::StagingMode::Smem,
+            k_reduce: crate::dsl::KReductionOrder::Default,
+            l2_swizzle: crate::dsl::L2Swizzle::None,
+            warp_spec: crate::dsl::WarpSpecialize::None,
             pdl: if target.pdl_overlap {
                 PdlPolicy {
                     enabled: true,
@@ -1283,6 +1302,7 @@ fn default_schedule_for_body(body: &KernelBody, target: &TargetSpec) -> TileSche
                 max_registers: None,
                 max_spills: 0,
                 max_dynamic_smem: 0,
+                smem_carveout: None,
             },
         },
     };

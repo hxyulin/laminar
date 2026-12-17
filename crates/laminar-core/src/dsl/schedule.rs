@@ -340,6 +340,66 @@ pub enum MmaInst {
     VulkanCoopMat16x16,
 }
 
+/// Register/SMEM weight staging strategy for GEMV/GEMM kernels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StagingMode {
+    /// Classic shared-memory staging (`cp.async` / TMA -> SMEM -> `ldmatrix`/`LDS`).
+    #[default]
+    Smem,
+    /// Zero-weight-SMEM register-direct preload (`uint4` global loads into registers before
+    /// `pdl_wait()`, feeding `mma.sync.aligned.m16n8k16` directly from registers).
+    RegisterDirect,
+}
+
+/// Cross-warp K-reduction ordering guarantee.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KReductionOrder {
+    /// Default target reduction order.
+    #[default]
+    Default,
+    /// Explicit fixed balanced binary pairwise reduction tree across K-warps so every row `r`
+    /// accumulates in identical floating-point order regardless of batch size (`B=1` vs `B=4`/
+    /// `W=2..8`), guaranteeing 0-ULP bit-exact row invariance.
+    RowInvariantTree,
+}
+
+/// 2D CTA rasterization swizzle for L2 cache locality on tiled GEMMs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum L2Swizzle {
+    /// No explicit 2D CTA swizzle (or backend default).
+    #[default]
+    None,
+    /// Group `group_m` consecutive M-tiles together while sweeping N (improves B/weight L2 reuse).
+    RowGroup {
+        /// Number of M-tiles per swizzle group (`>= 1`, typically `4` or `8`).
+        group_m: u32,
+    },
+    /// Group `group_n` consecutive N-tiles together while sweeping M (improves A/activation L2 reuse).
+    ColGroup {
+        /// Number of N-tiles per swizzle group (`>= 1`, typically `4` or `8`).
+        group_n: u32,
+    },
+}
+
+/// Warp specialization split between async memory producers (TMA / `cp.async`) and MMA consumers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WarpSpecialize {
+    /// Homogeneous warps (every warp participates in both loads and MMA).
+    #[default]
+    None,
+    /// Dedicated producer warps issuing bulk/async stage loads and consumer warps issuing MMA.
+    ProducerConsumer {
+        /// Number of warps dedicated to TMA / async tile loads (`>= 1`).
+        producer_warps: u32,
+        /// Number of warps dedicated to Tensor Core MMA consumption (`>= 1`).
+        consumer_warps: u32,
+    },
+}
+
 /// Register, spill, and SMEM occupancy contract verified at validation and emit time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct OccupancyContract {
@@ -351,6 +411,10 @@ pub struct OccupancyContract {
     pub max_spills: u32,
     /// Declared dynamic shared memory budget in bytes.
     pub max_dynamic_smem: usize,
+    /// Optional preferred shared-memory carveout percentage (`0..=100`, emitted as
+    /// `CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT` in generated Rust bindings).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smem_carveout: Option<u32>,
 }
 
 impl Default for OccupancyContract {
@@ -360,6 +424,7 @@ impl Default for OccupancyContract {
             max_registers: None,
             max_spills: 0,
             max_dynamic_smem: 0,
+            smem_carveout: None,
         }
     }
 }
@@ -395,28 +460,50 @@ pub struct TileSchedule {
     pub reduce_scope: ReduceScope,
     /// Tensor core / cooperative matrix instruction selection.
     pub mma: MmaInst,
+    /// Weight staging mode (`Smem` vs zero-weight-SMEM `RegisterDirect`).
+    #[serde(default)]
+    pub staging: StagingMode,
+    /// Cross-warp K-reduction tree ordering (`Default` vs 0-ULP `RowInvariantTree`).
+    #[serde(default)]
+    pub k_reduce: KReductionOrder,
+    /// 2D L2-cache CTA rasterization swizzle for tiled GEMMs.
+    #[serde(default)]
+    pub l2_swizzle: L2Swizzle,
+    /// Producer/consumer warp specialization policy for TMA / async TC GEMMs.
+    #[serde(default)]
+    pub warp_spec: WarpSpecialize,
     /// Occupancy, register, spill, and SMEM budget contract.
     pub occupancy: OccupancyContract,
 }
 
 impl TileSchedule {
     /// Estimates the shared/threadgroup memory footprint in bytes required by `body` under this schedule.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Exhaustive per-KernelBody shared-memory footprint estimator."
+    )]
     #[must_use]
     pub fn estimate_smem_bytes(&self, body: &KernelBody) -> usize {
         let warps = (self.block_threads as usize).div_ceil(32);
         let estimated = match body {
             KernelBody::QuantGemv { k, act_enc, .. } => {
-                let chunk_k = (*k).div_ceil((self.split_k as usize).max(1));
-                let x_bytes = act_enc.payload_row_bytes(chunk_k);
-                let reduce_bytes = if matches!(
-                    self.reduce_scope,
-                    ReduceScope::Block | ReduceScope::Cluster { .. }
-                ) {
-                    warps * (self.rows_per_warp as usize) * 4
+                if self.staging == StagingMode::RegisterDirect {
+                    // Zero weight SMEM; only tiny cross-warp MMA reduction scratch (`warps * kNT * 4 * 32 * 4`).
+                    let k_nt = (self.tile_n as usize).div_ceil(8).max(1);
+                    warps * k_nt * 4 * 32 * 4
                 } else {
-                    0
-                };
-                x_bytes + reduce_bytes
+                    let chunk_k = (*k).div_ceil((self.split_k as usize).max(1));
+                    let x_bytes = act_enc.payload_row_bytes(chunk_k);
+                    let reduce_bytes = if matches!(
+                        self.reduce_scope,
+                        ReduceScope::Block | ReduceScope::Cluster { .. }
+                    ) {
+                        warps * (self.rows_per_warp as usize) * 4
+                    } else {
+                        0
+                    };
+                    x_bytes + reduce_bytes
+                }
             }
             KernelBody::TiledGemm {
                 act_enc,
@@ -552,7 +639,61 @@ impl TileSchedule {
             "occupancy.max_spills ({}) must be 0 (register spills are forbidden on Siphon hot kernels)",
             self.occupancy.max_spills
         );
+        if let Some(pct) = self.occupancy.smem_carveout {
+            ensure!(
+                pct <= 100,
+                "occupancy.smem_carveout ({pct}) must be in 0..=100"
+            );
+        }
+        match self.l2_swizzle {
+            L2Swizzle::None => {}
+            L2Swizzle::RowGroup { group_m } => {
+                ensure!(group_m >= 1, "l2_swizzle row_group({group_m}) must be >= 1");
+            }
+            L2Swizzle::ColGroup { group_n } => {
+                ensure!(group_n >= 1, "l2_swizzle col_group({group_n}) must be >= 1");
+            }
+        }
+        if let WarpSpecialize::ProducerConsumer {
+            producer_warps,
+            consumer_warps,
+        } = self.warp_spec
+        {
+            ensure!(
+                producer_warps >= 1 && consumer_warps >= 1,
+                "warp_spec producer_consumer({producer_warps}, {consumer_warps}) requires >= 1 producer and >= 1 consumer warp"
+            );
+            let total_warps = self.block_threads / 32;
+            ensure!(
+                producer_warps + consumer_warps <= total_warps,
+                "warp_spec producer_consumer({producer_warps}, {consumer_warps}) exceeds block warps ({total_warps})"
+            );
+        }
         Ok(())
+    }
+
+    /// Returns the preferred CUDA shared-memory carveout (`0..=100`) to configure via
+    /// `CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT` in generated Rust bindings.
+    ///
+    /// Returns an explicit `occupancy.smem_carveout` when set, or automatically returns
+    /// `Some(100)` for 2D L2-swizzled TMA / warp-specialized TC GEMMs whose SMEM exceeds 32 KiB.
+    #[must_use]
+    pub fn preferred_smem_carveout(&self, body: &KernelBody, arch: TargetArch) -> Option<u32> {
+        if !arch.is_cuda() {
+            return None;
+        }
+        if let Some(pct) = self.occupancy.smem_carveout {
+            return Some(pct);
+        }
+        if matches!(body, KernelBody::TiledGemm { .. })
+            && (self.load_policy == LoadPolicy::TmaBulk
+                || self.warp_spec != WarpSpecialize::None
+                || self.l2_swizzle != L2Swizzle::None)
+            && self.estimate_smem_bytes(body) > 32 * 1024
+        {
+            return Some(100);
+        }
+        None
     }
 
     /// Validates all schedule and kernel invariants against real hardware laws for `arch`.
@@ -787,6 +928,10 @@ impl TileSchedule {
         match arch {
             TargetArch::CudaSm75 => {
                 s.pdl = PdlPolicy::disabled();
+                s.warp_spec = WarpSpecialize::None;
+                if s.staging == StagingMode::RegisterDirect {
+                    s.staging = StagingMode::Smem;
+                }
                 if matches!(
                     s.load_policy,
                     LoadPolicy::TmaBulk | LoadPolicy::CpAsync | LoadPolicy::EvictFirstL2
@@ -1041,6 +1186,11 @@ impl TileSchedule {
             }
             TargetArch::Metal => {
                 s.pdl = PdlPolicy::disabled();
+                s.warp_spec = WarpSpecialize::None;
+                s.l2_swizzle = L2Swizzle::None;
+                if s.staging == StagingMode::RegisterDirect {
+                    s.staging = StagingMode::Smem;
+                }
                 if matches!(s.load_policy, LoadPolicy::TmaBulk | LoadPolicy::CpAsync) {
                     s.load_policy = LoadPolicy::CachedCa;
                 }
@@ -1057,6 +1207,11 @@ impl TileSchedule {
             }
             TargetArch::VulkanCoopMat => {
                 s.pdl = PdlPolicy::disabled();
+                s.warp_spec = WarpSpecialize::None;
+                s.l2_swizzle = L2Swizzle::None;
+                if s.staging == StagingMode::RegisterDirect {
+                    s.staging = StagingMode::Smem;
+                }
                 if matches!(s.load_policy, LoadPolicy::TmaBulk | LoadPolicy::CpAsync) {
                     s.load_policy = LoadPolicy::CachedCa;
                 }
@@ -1073,6 +1228,11 @@ impl TileSchedule {
             }
             TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => {
                 s.pdl = PdlPolicy::disabled();
+                s.warp_spec = WarpSpecialize::None;
+                s.l2_swizzle = L2Swizzle::None;
+                if s.staging == StagingMode::RegisterDirect {
+                    s.staging = StagingMode::Smem;
+                }
                 s.load_policy = LoadPolicy::CachedCa;
                 if matches!(s.reduce_scope, ReduceScope::Cluster { .. }) {
                     s.reduce_scope = ReduceScope::Block;

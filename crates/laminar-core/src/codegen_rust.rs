@@ -199,6 +199,12 @@ fn emit_cuda_host_module(
                 c.smem_bytes
             );
         }
+        if let Some(carveout) = k.schedule.preferred_smem_carveout(&k.body, arch) {
+            let _ = writeln!(
+                out,
+                "        {field}.set_attribute(\n            cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,\n            {carveout},\n        )?;"
+            );
+        }
     }
     out.push_str("        Ok(Self {\n");
     for k in &module.kernels {

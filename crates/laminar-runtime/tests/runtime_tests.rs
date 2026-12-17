@@ -37,6 +37,10 @@ fn test_schedule() -> TileSchedule {
         preload_stages: 0,
         reduce_scope: ReduceScope::Warp,
         mma: MmaInst::None,
+        staging: laminar_core::dsl::StagingMode::Smem,
+        k_reduce: laminar_core::dsl::KReductionOrder::Default,
+        l2_swizzle: laminar_core::dsl::L2Swizzle::None,
+        warp_spec: laminar_core::dsl::WarpSpecialize::None,
         pdl: PdlPolicy::disabled(),
         occupancy: OccupancyContract::default(),
     }
