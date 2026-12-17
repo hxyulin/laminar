@@ -1374,6 +1374,213 @@ __device__ __forceinline__ void linear_fp8_k512_mma_reg_impl(
     }
 }
 
+#[doc("Wave 3A zero-SMEM register-direct Tensor Core (`mma_bf16_m16n8k16`) PDL FP8 K=512 batch-8 projection (`kNT=1`, `rows=1..=8`) with 0-ULP row-invariant K-reduction tree.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 6, max_spills = 0)]
+kernel qwen4_linear_fp8_k512_warp_rows_b8<B: dim = 8, N0: dim = 2048>(
+    weight w0: Tensor<[N0, 512], fp8_e4m3>,
+    weight s0: Tensor<[N0], f32>,
+    out o0: Tensor<[B, N0], bf16>,
+    param n0: i32,
+    weight w1: Tensor<[N0, 512], fp8_e4m3>,
+    weight s1: Tensor<[N0], f32>,
+    out o1: Tensor<[B, N0], bf16>,
+    param n1: i32,
+    weight w2: Tensor<[N0, 512], fp8_e4m3>,
+    weight s2: Tensor<[N0], f32>,
+    out o2: Tensor<[B, N0], bf16>,
+    param n2: i32,
+    weight w3: Tensor<[N0, 512], fp8_e4m3>,
+    weight s3: Tensor<[N0], f32>,
+    out o3: Tensor<[B, N0], bf16>,
+    param n3: i32,
+    act x: Tensor<[B, 512], bf16>,
+    param rows: i32,
+) {
+    grid (ceil_div(N0, 16), 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (16, 8, 512),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: evict_first_l2,
+        stages: 1,
+        preload: 1,
+        reduce: block,
+        mma: cuda_m16n8k16_bf16,
+        staging: register_direct,
+        k_reduce: row_invariant_tree,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        helper r#"template <int kNT>
+__device__ __forceinline__ void linear_fp8_k512_mma_reg_impl(
+    const uint8_t* __restrict__ w0, const float* __restrict__ s0, __nv_bfloat16* __restrict__ o0, int n0,
+    const uint8_t* __restrict__ w1, const float* __restrict__ s1, __nv_bfloat16* __restrict__ o1, int n1,
+    const uint8_t* __restrict__ w2, const float* __restrict__ s2, __nv_bfloat16* __restrict__ o2, int n2,
+    const uint8_t* __restrict__ w3, const float* __restrict__ s3, __nv_bfloat16* __restrict__ o3, int n3,
+    const __nv_bfloat16* x, int rows) {
+    const int g_row0 = static_cast<int>(blockIdx.x) * 16;
+    const int row_base = static_cast<int>(blockIdx.y) * (kNT * 8);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int total_n = n0 + n1 + n2 + n3;
+    const uint64_t pol = siphon_dsl::evict_first_policy();
+
+    auto select_w_row = [&](int r) -> const uint8_t* {
+        const int clamped = min(r, total_n - 1);
+        const uint8_t* wb = w0;
+        int lr = clamped;
+        if (clamped >= n0) {
+            wb = w1;
+            lr = clamped - n0;
+        }
+        if (clamped >= n0 + n1) {
+            wb = w2;
+            lr = clamped - (n0 + n1);
+        }
+        if (clamped >= n0 + n1 + n2) {
+            wb = w3;
+            lr = clamped - (n0 + n1 + n2);
+        }
+        return wb + static_cast<uint64_t>(lr) * 512;
+    };
+
+    auto load_scale = [&](int r) -> float {
+        const int cr = min(r, total_n - 1);
+        const float* sb = s0;
+        int lr = cr;
+        if (cr >= n0) {
+            sb = s1;
+            lr = cr - n0;
+        }
+        if (cr >= n0 + n1) {
+            sb = s2;
+            lr = cr - (n0 + n1);
+        }
+        if (cr >= n0 + n1 + n2) {
+            sb = s3;
+            lr = cr - (n0 + n1 + n2);
+        }
+        return sb[lr];
+    };
+
+    const int out_ra = g_row0 + g;
+    const int out_rb = g_row0 + g + 8;
+    const int k_byte = warp * 64 + t * 16;
+    const uint4 wa = siphon_dsl::load_weight_u4_evict(select_w_row(out_ra) + k_byte, pol);
+    const uint4 wb = siphon_dsl::load_weight_u4_evict(select_w_row(out_rb) + k_byte, pol);
+    const float sc_a = (warp < kNT) ? load_scale(out_ra) : 0.0f;
+    const float sc_b = (warp < kNT) ? load_scale(out_rb) : 0.0f;
+
+    if (rows > 0) {
+        siphon_dsl::pdl_wait();
+    }
+    siphon_dsl::pdl_trigger();
+
+    const int x_off = warp * 8 + t * 2;
+    uint4 xa[kNT], xb[kNT];
+#pragma unroll
+    for (int nt = 0; nt < kNT; ++nt) {
+        const int r_idx = row_base + nt * 8 + g;
+        if (r_idx < rows) {
+            const uint4* xv =
+                reinterpret_cast<const uint4*>(x + static_cast<uint64_t>(r_idx) * 512);
+            xa[nt] = xv[x_off];
+            xb[nt] = xv[x_off + 1];
+        } else {
+            xa[nt] = make_uint4(0u, 0u, 0u, 0u);
+            xb[nt] = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+
+    float acc[kNT][4];
+#pragma unroll
+    for (int nt = 0; nt < kNT; ++nt) {
+        acc[nt][0] = 0.0f;
+        acc[nt][1] = 0.0f;
+        acc[nt][2] = 0.0f;
+        acc[nt][3] = 0.0f;
+    }
+
+    const uint32_t aw[4] = {wa.x, wa.y, wa.z, wa.w};
+    const uint32_t bw[4] = {wb.x, wb.y, wb.z, wb.w};
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const uint32_t a0 = siphon_dsl::e4m3x2_to_bf16x2(aw[q] & 0xffffu);
+        const uint32_t a1 = siphon_dsl::e4m3x2_to_bf16x2(bw[q] & 0xffffu);
+        const uint32_t a2 = siphon_dsl::e4m3x2_to_bf16x2(aw[q] >> 16);
+        const uint32_t a3 = siphon_dsl::e4m3x2_to_bf16x2(bw[q] >> 16);
+#pragma unroll
+        for (int nt = 0; nt < kNT; ++nt) {
+            const uint32_t x0 =
+                (q == 0) ? xa[nt].x : (q == 1) ? xa[nt].z : (q == 2) ? xb[nt].x : xb[nt].z;
+            const uint32_t x1 =
+                (q == 0) ? xa[nt].y : (q == 1) ? xa[nt].w : (q == 2) ? xb[nt].y : xb[nt].w;
+            siphon_dsl::mma_bf16_m16n8k16(acc[nt], a0, a1, a2, a3, x0, x1);
+        }
+    }
+
+    __shared__ float s_red[8][kNT * 4][32];
+#pragma unroll
+    for (int nt = 0; nt < kNT; ++nt) {
+        const int tok0 = row_base + nt * 8 + 2 * t;
+        const int tok1 = tok0 + 1;
+        if (tok0 < rows) {
+            s_red[warp][nt * 4 + 0][lane] = acc[nt][0];
+            s_red[warp][nt * 4 + 2][lane] = acc[nt][2];
+        }
+        if (tok1 < rows) {
+            s_red[warp][nt * 4 + 1][lane] = acc[nt][1];
+            s_red[warp][nt * 4 + 3][lane] = acc[nt][3];
+        }
+    }
+    __syncthreads();
+
+    if (warp < kNT) {
+        const int nt = warp;
+        const int tok0 = row_base + nt * 8 + 2 * t;
+        const int tok1 = tok0 + 1;
+        auto sum8 = [&](int reg) -> float {
+            return ((s_red[0][reg][lane] + s_red[1][reg][lane]) +
+                    (s_red[2][reg][lane] + s_red[3][reg][lane])) +
+                   ((s_red[4][reg][lane] + s_red[5][reg][lane]) +
+                    (s_red[6][reg][lane] + s_red[7][reg][lane]));
+        };
+        auto store_out = [&](int tok, int r, float val) {
+            const __nv_bfloat16 bv = siphon_dsl::f32_to_bf16(val);
+            if (r < n0) {
+                o0[static_cast<uint64_t>(tok) * n0 + r] = bv;
+            } else if (r < n0 + n1) {
+                o1[static_cast<uint64_t>(tok) * n1 + (r - n0)] = bv;
+            } else if (r < n0 + n1 + n2) {
+                o2[static_cast<uint64_t>(tok) * n2 + (r - n0 - n1)] = bv;
+            } else if (r < n0 + n1 + n2 + n3) {
+                o3[static_cast<uint64_t>(tok) * n3 + (r - n0 - n1 - n2)] = bv;
+            }
+        };
+        if (tok0 < rows) {
+            store_out(tok0, out_ra, sum8(nt * 4 + 0) * sc_a);
+            store_out(tok0, out_rb, sum8(nt * 4 + 2) * sc_b);
+        }
+        if (tok1 < rows) {
+            store_out(tok1, out_ra, sum8(nt * 4 + 1) * sc_a);
+            store_out(tok1, out_rb, sum8(nt * 4 + 3) * sc_b);
+        }
+    }
+}"#;
+        body r#"    linear_fp8_k512_mma_reg_impl<1>(
+        w0, s0, o0, n0, w1, s1, o1, n1, w2, s2, o2, n2, w3, s3, o3, n3, x, rows);"#;
+    }
+}
+
 #[doc("Wave 3A zero-SMEM register-direct Tensor Core (`mma_bf16_m16n8k16`) PDL FP8 K=512 projection (`kNT=2`, `rows=9..=128`) with 0-ULP row-invariant K-reduction tree.")]
 #[pdl(wait_after_preload = true, trigger = early_stage(0))]
 #[occupancy(min_blocks = 4, max_spills = 0)]
