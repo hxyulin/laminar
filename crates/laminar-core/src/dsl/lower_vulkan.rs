@@ -353,7 +353,9 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
         | KernelBody::PleGatherAdd { .. }
         | KernelBody::H256QuantB256f { .. }
         | KernelBody::Hint4XlGemm { .. }
-        | KernelBody::Hint4XlMoe { .. } => {
+        | KernelBody::Hint4XlMoe { .. }
+        | KernelBody::MoeRouter { .. }
+        | KernelBody::ArgmaxPartials { .. } => {
             let _ = writeln!(
                 src,
                 "layout(local_size_x = {}, local_size_y = 1, local_size_z = 1) in;\nvoid main() {{}}",

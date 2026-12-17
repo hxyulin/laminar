@@ -381,6 +381,9 @@ pub enum KernelBody {
         /// Grouped-modulo weight layout (`w_base = (g * group_size) % weight_len`) with Qwen 4 exact 7-arg ABI.
         #[serde(default)]
         grouped: bool,
+        /// Round normalized `x * inv_rms` to BF16 before multiplying by weight (Inkling 2 exact 4-arg ABI).
+        #[serde(default)]
+        round_normed_bf16: bool,
     },
     /// Fused dual-projection SwiGLU (`silu(x @ W_gate^T) * (x @ W_up^T)`).
     SwiGluFused {
@@ -791,6 +794,21 @@ pub enum KernelBody {
         /// Output encoding (`Bf16`, `F16`, `F32`).
         out_enc: QuantEncoding,
     },
+    /// Top-K MoE router with warp bitonic sort and optional sigmoid + gate bias normalization.
+    MoeRouter {
+        /// Number of routed experts (e.g. `128`).
+        num_experts: usize,
+        /// Number of active experts selected per token (`top_k`).
+        top_k: usize,
+        /// Uses sigmoid scoring + gate bias + route scaling (DeepSeek / Inkling 2 style) when `true`.
+        #[serde(default)]
+        sigmoid_bias: bool,
+    },
+    /// Deterministic NaN-aware partial argmax final reduction (`(vals, idxs) -> out_ids`).
+    ArgmaxPartials {
+        /// Reduction block size (e.g. `256`).
+        block_threads: usize,
+    },
     /// Open extension operator carrying typed per-backend inline intrinsics while inheriting
     /// all DSL safety contracts (PDL `__restrict__` hygiene, `__launch_bounds__`, validation).
     Custom(CustomKernelOp),
@@ -833,6 +851,8 @@ impl KernelBody {
             Self::H256QuantB256f { .. } => "h256_quant_b256f",
             Self::Hint4XlGemm { .. } => "hint4xl_gemm",
             Self::Hint4XlMoe { .. } => "hint4xl_moe",
+            Self::MoeRouter { .. } => "moe_router",
+            Self::ArgmaxPartials { .. } => "argmax_partials",
             Self::Custom(_) => "custom",
         }
     }
@@ -872,6 +892,7 @@ impl KernelBody {
             | Self::H256QuantB256f { act_enc, .. } => *act_enc,
             Self::QuantizeMxfp8 { .. } => QuantEncoding::Mxfp8,
             Self::Hint4XlGemm { .. } | Self::Hint4XlMoe { .. } => QuantEncoding::Int8,
+            Self::MoeRouter { .. } | Self::ArgmaxPartials { .. } => QuantEncoding::F32,
             Self::AdamWStep { param_enc, .. } => *param_enc,
             Self::Custom(custom) => custom.primary_encoding(),
         }

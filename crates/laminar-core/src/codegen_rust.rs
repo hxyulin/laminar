@@ -755,6 +755,44 @@ fn kernel_cuda_abi(
             ],
             Vec::new(),
         )),
+        KernelBody::RmsNorm {
+            round_normed_bf16: true,
+            ..
+        } => Some((
+            vec![
+                mk_arg("x", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                mk_arg("weight", ArgRole::ReadOnlyWeight, QuantEncoding::Bf16, true),
+                mk_arg("out", ArgRole::Output, QuantEncoding::Bf16, false),
+            ],
+            vec![("float".to_owned(), "eps".to_owned())],
+            Vec::new(),
+        )),
+        KernelBody::MoeRouter { .. } => Some((
+            vec![
+                mk_arg("logits", ArgRole::ActivationIn, QuantEncoding::F32, true),
+                mk_arg("bias", ArgRole::ReadOnlyWeight, QuantEncoding::F32, true),
+                mk_arg("indices", ArgRole::Output, QuantEncoding::I32, false),
+                mk_arg("weights", ArgRole::Output, QuantEncoding::F32, false),
+            ],
+            vec![
+                ("int".to_owned(), "rows".to_owned()),
+                ("float".to_owned(), "route_scale".to_owned()),
+            ],
+            Vec::new(),
+        )),
+        KernelBody::ArgmaxPartials { .. } => Some((
+            vec![
+                mk_arg("vals", ArgRole::ActivationIn, QuantEncoding::F32, true),
+                mk_arg("idxs", ArgRole::ActivationIn, QuantEncoding::I32, true),
+                mk_arg("out_ids", ArgRole::Output, QuantEncoding::U32, false),
+            ],
+            vec![
+                ("int".to_owned(), "rows".to_owned()),
+                ("int".to_owned(), "count".to_owned()),
+                ("int".to_owned(), "stride".to_owned()),
+            ],
+            Vec::new(),
+        )),
         KernelBody::AttentionSplitReduce {
             output_gate: true,
             out_enc,

@@ -8,6 +8,7 @@
 //! - C++20 host CPU SIMD (AVX-512, AVX2+FMA, ARM NEON)
 
 pub mod builder;
+pub mod cuda_modules;
 pub mod epilogue;
 pub mod ext;
 pub mod lower_cpu;
@@ -27,6 +28,7 @@ pub mod tune;
 use serde::{Deserialize, Serialize};
 
 pub use builder::{KernelBuilder, LamModuleBuilder};
+pub use cuda_modules::{STDLIB_CUDA_MODULES, emit_cuda_stdlib_module};
 pub use epilogue::{EpilogueContext, EpilogueOp, EpilogueRequirements};
 pub use ext::{CustomKernelOp, InlineTarget, PdlMode, SourceLoc};
 pub use lower_cuda::emit_cuda_bundle;

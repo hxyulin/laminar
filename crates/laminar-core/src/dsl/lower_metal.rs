@@ -576,6 +576,26 @@ fn emit_metal_body(
         KernelBody::PleGatherAdd { hidden, act_enc } => {
             emit_ple_gather_add(src, entry_symbol, *hidden, *act_enc, program)
         }
+        KernelBody::MoeRouter {
+            num_experts, top_k, ..
+        } => {
+            let _ = writeln!(
+                src,
+                "\nkernel void {entry_symbol}(device const float* logits [[buffer(0)]], device const float* bias [[buffer(1)]], device int* indices [[buffer(2)]], device float* weights [[buffer(3)]], constant int& rows [[buffer(4)]], constant float& route_scale [[buffer(5)]], uint row [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]]) {{\n\
+                     (void)logits; (void)bias; (void)indices; (void)weights; (void)rows; (void)route_scale; (void)row; (void)tid; (void){num_experts}; (void){top_k};\n\
+                 }}"
+            );
+            [1, 1, 1]
+        }
+        KernelBody::ArgmaxPartials { block_threads } => {
+            let _ = writeln!(
+                src,
+                "\nkernel void {entry_symbol}(device const float* vals [[buffer(0)]], device const int* idxs [[buffer(1)]], device uint* out_ids [[buffer(2)]], constant int& rows [[buffer(3)]], constant int& count [[buffer(4)]], constant int& stride [[buffer(5)]], uint row [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]]) {{\n\
+                     (void)vals; (void)idxs; (void)out_ids; (void)rows; (void)count; (void)stride; (void)row; (void)tid; (void){block_threads};\n\
+                 }}"
+            );
+            [1, 1, 1]
+        }
         KernelBody::H256QuantB256f { cols, act_enc } => {
             emit_h256_quant_b256f(src, entry_symbol, *cols, *act_enc, program)
         }

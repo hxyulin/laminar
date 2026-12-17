@@ -1381,6 +1381,8 @@ impl Parser {
             "h256_quant_b256f" => self.parse_op_h256_quant_b256f(kind_span)?,
             "hint4xl_gemm" => self.parse_op_hint4xl_gemm(kind_span)?,
             "hint4xl_moe" => self.parse_op_hint4xl_moe(kind_span)?,
+            "moe_router" => self.parse_op_moe_router(kind_span)?,
+            "argmax_partials" => self.parse_op_argmax_partials(kind_span)?,
             other => {
                 return Err(ParseError::new(
                     kind_span,
@@ -1532,6 +1534,7 @@ impl Parser {
         let mut residual_add = None;
         let mut act = None;
         let mut grouped = None;
+        let mut round_normed_bf16 = None;
 
         while !self.at(&TokenKind::RParen) {
             let (field, fspan) = self.expect_ident("rms_norm field")?;
@@ -1555,6 +1558,14 @@ impl Parser {
                 "grouped" => {
                     set_once(&mut grouped, self.expect_bool("grouped")?, "grouped", fspan)?;
                 }
+                "round_normed_bf16" => {
+                    set_once(
+                        &mut round_normed_bf16,
+                        self.expect_bool("round_normed_bf16")?,
+                        "round_normed_bf16",
+                        fspan,
+                    )?;
+                }
                 other => {
                     return Err(ParseError::new(
                         fspan,
@@ -1576,6 +1587,7 @@ impl Parser {
             residual_add: residual_add.unwrap_or(false),
             act_enc: act,
             grouped: grouped.unwrap_or(false),
+            round_normed_bf16: round_normed_bf16.unwrap_or(false),
         })
     }
 
@@ -2705,6 +2717,77 @@ impl Parser {
         Ok(KernelBody::PleGatherAdd {
             hidden: require_field(hidden, "hidden", "ple_gather_add", op_span)?,
             act_enc: act.unwrap_or(QuantEncoding::Bf16),
+        })
+    }
+
+    fn parse_op_moe_router(&mut self, op_span: Span) -> Result<KernelBody, ParseError> {
+        let mut num_experts = None;
+        let mut top_k = None;
+        let mut sigmoid_bias = None;
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("moe_router field")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "num_experts" => set_once(
+                    &mut num_experts,
+                    self.expect_usize("num_experts")?,
+                    "num_experts",
+                    fspan,
+                )?,
+                "top_k" => set_once(&mut top_k, self.expect_usize("top_k")?, "top_k", fspan)?,
+                "sigmoid_bias" => set_once(
+                    &mut sigmoid_bias,
+                    self.expect_bool("sigmoid_bias")?,
+                    "sigmoid_bias",
+                    fspan,
+                )?,
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `moe_router` field `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        Ok(KernelBody::MoeRouter {
+            num_experts: require_field(num_experts, "num_experts", "moe_router", op_span)?,
+            top_k: require_field(top_k, "top_k", "moe_router", op_span)?,
+            sigmoid_bias: sigmoid_bias.unwrap_or(false),
+        })
+    }
+
+    fn parse_op_argmax_partials(&mut self, _op_span: Span) -> Result<KernelBody, ParseError> {
+        let mut block_threads = None;
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("argmax_partials field")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "block_threads" | "threads" => set_once(
+                    &mut block_threads,
+                    self.expect_usize("block_threads")?,
+                    "block_threads",
+                    fspan,
+                )?,
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `argmax_partials` field `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        Ok(KernelBody::ArgmaxPartials {
+            block_threads: block_threads.unwrap_or(256),
         })
     }
 

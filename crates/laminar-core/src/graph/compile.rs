@@ -1620,6 +1620,7 @@ fn lower_node_to_kernel(
                 residual_add: false,
                 act_enc: None,
                 grouped: false,
+                round_normed_bf16: false,
             };
             Some((
                 name.clone(),
@@ -1647,6 +1648,7 @@ fn lower_node_to_kernel(
                 residual_add: true,
                 act_enc: None,
                 grouped: false,
+                round_normed_bf16: false,
             };
             Some((
                 name.clone(),
@@ -1682,6 +1684,7 @@ fn lower_node_to_kernel(
                 residual_add: false,
                 act_enc: None,
                 grouped: false,
+                round_normed_bf16: false,
             };
             Some((
                 name.clone(),

@@ -1,13 +1,14 @@
 #[doc("Inkling 2 Mini exact-ABI 2304-wide BF16 RMSNorm (576 threads x 4 elems, BF16 round before weight multiply matching Metal/MLX).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = early_stage(0))]
 #[occupancy(min_blocks = 2, max_spills = 0)]
-kernel inkling2_rms_norm_bf16_2304<R: dim = 1>(
-    act x: Tensor<[R, 2304], bf16>,
-    weight weight: Tensor<[2304], bf16>,
-    out out: Tensor<[R, 2304], bf16>,
-    param eps: f32,
-) {
-    grid (R, 1, 1);
-    smem 0;
+kernel inkling2_rms_norm_bf16_2304 {
+    op rms_norm(
+        hidden = 2304,
+        eps = 1e-6,
+        one_plus_weight = false,
+        residual_add = false,
+        round_normed_bf16 = true,
+    );
 
     schedule {
         threads: 576,
@@ -22,76 +23,17 @@ kernel inkling2_rms_norm_bf16_2304<R: dim = 1>(
         reduce: block,
         mma: none,
     }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    constexpr int kHidden = 2304;
-    constexpr int kVec = 4;
-    constexpr int kWarps = 18;
-    __shared__ float warp_sums[kWarps];
-
-    const int t = static_cast<int>(threadIdx.x);
-    const int lane = t & 31;
-    const int warp = t >> 5;
-    const size_t offset = static_cast<size_t>(blockIdx.x) * kHidden + static_cast<size_t>(t) * kVec;
-
-    const uint2 xpack = *reinterpret_cast<const uint2*>(x + offset);
-    float v[kVec];
-    v[0] = siphon_dsl::bf16_lo(xpack.x);
-    v[1] = siphon_dsl::bf16_hi(xpack.x);
-    v[2] = siphon_dsl::bf16_lo(xpack.y);
-    v[3] = siphon_dsl::bf16_hi(xpack.y);
-
-    float ss = fmaf(v[0], v[0], fmaf(v[1], v[1], fmaf(v[2], v[2], v[3] * v[3])));
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        ss += __shfl_xor_sync(0xffffffffu, ss, off);
-    }
-    if (lane == 0) {
-        warp_sums[warp] = ss;
-    }
-    __syncthreads();
-    float total = (lane < kWarps) ? warp_sums[lane] : 0.0f;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        total += __shfl_xor_sync(0xffffffffu, total, off);
-    }
-    const float inv_rms = rsqrtf(total / static_cast<float>(kHidden) + eps);
-
-    const uint2 wpack = *reinterpret_cast<const uint2*>(weight + t * kVec);
-    float w[kVec];
-    w[0] = siphon_dsl::bf16_lo(wpack.x);
-    w[1] = siphon_dsl::bf16_hi(wpack.x);
-    w[2] = siphon_dsl::bf16_lo(wpack.y);
-    w[3] = siphon_dsl::bf16_hi(wpack.y);
-
-    __nv_bfloat16 o[kVec];
-#pragma unroll
-    for (int i = 0; i < kVec; ++i) {
-        const float normed_bf16 = __bfloat162float(__float2bfloat16(v[i] * inv_rms));
-        o[i] = __float2bfloat16(normed_bf16 * w[i]);
-    }
-    uint2 out_pack;
-    auto* dst = reinterpret_cast<__nv_bfloat16*>(&out_pack);
-#pragma unroll
-    for (int i = 0; i < kVec; ++i) {
-        dst[i] = o[i];
-    }
-    *reinterpret_cast<uint2*>(out + offset) = out_pack;"#;
-    }
 }
 
 #[doc("Inkling 2 Mini 128-expert top-8 router with 2-level warp bitonic sort (128 threads, 1 __syncthreads, route_scale=8.0 + gate bias).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = early_stage(0))]
 #[occupancy(min_blocks = 4, max_spills = 0)]
-kernel inkling2_moe_router_top8_e128_2304<R: dim = 1>(
-    act logits: Tensor<[R, 128], f32>,
-    weight bias: Tensor<[128], f32>,
-    out indices: Tensor<[R, 8], i32>,
-    out weights: Tensor<[R, 8], f32>,
-    param rows: i32,
-    param route_scale: f32,
-) {
-    grid (R, 1, 1);
-    smem 0;
+kernel inkling2_moe_router_top8_e128_2304 {
+    op moe_router(
+        num_experts = 128,
+        top_k = 8,
+        sigmoid_bias = true,
+    );
 
     schedule {
         threads: 128,
@@ -105,71 +47,6 @@ kernel inkling2_moe_router_top8_e128_2304<R: dim = 1>(
         preload: 0,
         reduce: block,
         mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        helper r#"__device__ __forceinline__ uint32_t ink2_float_to_ordered(float x) {
-    const uint32_t u = __float_as_uint(x);
-    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
-}
-__device__ __forceinline__ void ink2_warp_bitonic_desc(uint64_t& key, float& val) {
-    const int lane = threadIdx.x & 31;
-#pragma unroll
-    for (int size = 2; size <= 32; size <<= 1) {
-        const bool dir = (lane & size) == 0;
-#pragma unroll
-        for (int stride = size >> 1; stride > 0; stride >>= 1) {
-            const uint32_t lo = static_cast<uint32_t>(key);
-            const uint32_t hi = static_cast<uint32_t>(key >> 32);
-            const uint32_t o_lo = __shfl_xor_sync(0xffffffffu, lo, stride);
-            const uint32_t o_hi = __shfl_xor_sync(0xffffffffu, hi, stride);
-            const uint64_t o_key = (static_cast<uint64_t>(o_hi) << 32) | o_lo;
-            const float o_val = __shfl_xor_sync(0xffffffffu, val, stride);
-            const bool swap = ((lane & stride) == 0) == dir ? (o_key > key) : (o_key < key);
-            if (swap) {
-                key = o_key;
-                val = o_val;
-            }
-        }
-    }
-}"#;
-        body r#"    constexpr int kExperts = 128;
-    constexpr int kTopK = 8;
-    __shared__ uint64_t top_key[32];
-    __shared__ float top_val[32];
-
-    const int row = static_cast<int>(blockIdx.x);
-    if (row >= rows) return;
-    const int e = static_cast<int>(threadIdx.x);
-    const int warp = e >> 5;
-    const int lane = e & 31;
-
-    const float b = __ldg(bias + e);
-    const float total = logits[static_cast<size_t>(row) * kExperts + e];
-    const float y = 1.0f / (1.0f + expf(fabsf(total)));
-    const float sc = (total < 0.0f) ? y : (1.0f - y);
-    uint64_t key = (static_cast<uint64_t>(ink2_float_to_ordered(sc + b)) << 32) | static_cast<uint32_t>(kExperts - 1 - e);
-    float val = sc;
-    ink2_warp_bitonic_desc(key, val);
-    if (lane < kTopK) {
-        top_key[warp * kTopK + lane] = key;
-        top_val[warp * kTopK + lane] = val;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        key = top_key[lane];
-        val = top_val[lane];
-        ink2_warp_bitonic_desc(key, val);
-        float sum = 0.0f;
-#pragma unroll
-        for (int k = 0; k < kTopK; ++k) {
-            sum += __shfl_sync(0xffffffffu, val, k);
-        }
-        if (lane < kTopK) {
-            indices[static_cast<size_t>(row) * kTopK + lane] = (kExperts - 1) - static_cast<int>(key & 0xffffffffu);
-            weights[static_cast<size_t>(row) * kTopK + lane] = (sum > 0.0f) ? (val / sum) * route_scale : 0.0f;
-        }
-    }"#;
     }
 }
 

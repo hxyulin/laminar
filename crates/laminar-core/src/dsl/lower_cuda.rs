@@ -338,6 +338,7 @@ fn emit_cuda_body(
             one_plus_weight,
             residual_add,
             grouped,
+            round_normed_bf16,
             ..
         } => emit_rms_norm(
             src,
@@ -347,6 +348,7 @@ fn emit_cuda_body(
             *one_plus_weight,
             *residual_add,
             *grouped,
+            *round_normed_bf16,
             program,
             arch,
             pdl_enabled,
@@ -831,6 +833,27 @@ fn emit_cuda_body(
         KernelBody::PleGatherAdd { hidden, act_enc } => {
             emit_ple_gather_add_cuda(src, entry_symbol, *hidden, *act_enc, program)
         }
+        KernelBody::MoeRouter {
+            num_experts,
+            top_k,
+            sigmoid_bias,
+        } => emit_moe_router_cuda(
+            src,
+            entry_symbol,
+            *num_experts,
+            *top_k,
+            *sigmoid_bias,
+            program,
+            is_sm89,
+        ),
+        KernelBody::ArgmaxPartials { block_threads } => emit_argmax_partials_cuda(
+            src,
+            entry_symbol,
+            *block_threads,
+            program,
+            is_sm89,
+            pdl_enabled,
+        ),
         KernelBody::H256QuantB256f { cols, act_enc } => {
             emit_h256_quant_b256f_cuda(src, entry_symbol, *cols, *act_enc, program)
         }
@@ -7098,6 +7121,7 @@ fn emit_rms_norm(
     one_plus_weight: bool,
     residual_add: bool,
     grouped: bool,
+    round_normed_bf16: bool,
     program: &KernelProgram,
     arch: TargetArch,
     pdl_enabled: bool,
@@ -7105,6 +7129,65 @@ fn emit_rms_norm(
 ) -> [u32; 3] {
     let sched = &program.schedule;
     let is_sm89 = arch == TargetArch::CudaSm89;
+    if round_normed_bf16 {
+        let threads = sched.block_threads.max(32) as usize;
+        let vec = (hidden / threads).max(1);
+        let warps = threads.div_ceil(32);
+        let _ = writeln!(
+            out,
+            "\nextern \"C\" __global__ {}{}\nvoid {sym}(\n\
+                 const __nv_bfloat16* x,\n\
+                 const __nv_bfloat16* __restrict__ weight,\n\
+                 __nv_bfloat16* out,\n\
+                 float eps\n\
+             ) {{\n\
+                 (void){eps:.8e}f;\n\
+                 constexpr int kHidden = {hidden};\n\
+                 constexpr int kVec = {vec};\n\
+                 constexpr int kWarps = {warps};\n\
+                 __shared__ float warp_sums[kWarps];\n\
+                 const int t = static_cast<int>(threadIdx.x);\n\
+                 const int lane = t & 31;\n\
+                 const int warp = t >> 5;\n\
+                 const size_t offset = static_cast<size_t>(blockIdx.x) * kHidden + static_cast<size_t>(t) * kVec;\n\
+                 const uint2 xpack = *reinterpret_cast<const uint2*>(x + offset);\n\
+                 float v[kVec];\n\
+                 v[0] = siphon_dsl::bf16_lo(xpack.x);\n\
+                 v[1] = siphon_dsl::bf16_hi(xpack.x);\n\
+                 v[2] = siphon_dsl::bf16_lo(xpack.y);\n\
+                 v[3] = siphon_dsl::bf16_hi(xpack.y);\n\
+                 float ss = fmaf(v[0], v[0], fmaf(v[1], v[1], fmaf(v[2], v[2], v[3] * v[3])));\n\
+             #pragma unroll\n\
+                 for (int off = 16; off > 0; off >>= 1) {{ ss += __shfl_xor_sync(0xffffffffu, ss, off); }}\n\
+                 if (lane == 0) {{ warp_sums[warp] = ss; }}\n\
+                 __syncthreads();\n\
+                 float total = (lane < kWarps) ? warp_sums[lane] : 0.0f;\n\
+             #pragma unroll\n\
+                 for (int off = 16; off > 0; off >>= 1) {{ total += __shfl_xor_sync(0xffffffffu, total, off); }}\n\
+                 const float inv_rms = rsqrtf(total / static_cast<float>(kHidden) + eps);\n\
+                 const uint2 wpack = *reinterpret_cast<const uint2*>(weight + t * kVec);\n\
+                 float w[kVec];\n\
+                 w[0] = siphon_dsl::bf16_lo(wpack.x);\n\
+                 w[1] = siphon_dsl::bf16_hi(wpack.x);\n\
+                 w[2] = siphon_dsl::bf16_lo(wpack.y);\n\
+                 w[3] = siphon_dsl::bf16_hi(wpack.y);\n\
+                 __nv_bfloat16 o[kVec];\n\
+             #pragma unroll\n\
+                 for (int i = 0; i < kVec; ++i) {{\n\
+                     const float normed_bf16 = __bfloat162float(__float2bfloat16(v[i] * inv_rms));\n\
+                     o[i] = __float2bfloat16(normed_bf16 * w[i]);\n\
+                 }}\n\
+                 uint2 out_pack;\n\
+                 auto* dst = reinterpret_cast<__nv_bfloat16*>(&out_pack);\n\
+             #pragma unroll\n\
+                 for (int i = 0; i < kVec; ++i) {{ dst[i] = o[i]; }}\n\
+                 *reinterpret_cast<uint2*>(out + offset) = out_pack;\n\
+             }}",
+            cluster_attr(sched, is_sm89),
+            launch_bounds_attr(sched),
+        );
+        return [1, 1, 1];
+    }
     if grouped {
         let w_bias = if one_plus_weight { "1.0f + " } else { "" };
         let _ = writeln!(
@@ -16452,6 +16535,180 @@ fn emit_ple_gather_add_cuda(
          }}"
     );
     [grid_x, 1, 1]
+}
+
+fn emit_moe_router_cuda(
+    out: &mut String,
+    sym: &str,
+    num_experts: usize,
+    top_k: usize,
+    sigmoid_bias: bool,
+    program: &KernelProgram,
+    is_sm89: bool,
+) -> [u32; 3] {
+    let sched = &program.schedule;
+    let _ = writeln!(
+        out,
+        "\nstatic __device__ __forceinline__ uint32_t {sym}_f2ord(float x) {{\n\
+             const uint32_t u = __float_as_uint(x);\n\
+             return (u & 0x80000000u) ? ~u : (u | 0x80000000u);\n\
+         }}\n\
+         static __device__ __forceinline__ void {sym}_bitonic_desc(uint64_t& key, float& val) {{\n\
+             const int lane = threadIdx.x & 31;\n\
+         #pragma unroll\n\
+             for (int size = 2; size <= 32; size <<= 1) {{\n\
+                 const bool dir = (lane & size) == 0;\n\
+         #pragma unroll\n\
+                 for (int stride = size >> 1; stride > 0; stride >>= 1) {{\n\
+                     const uint32_t lo = static_cast<uint32_t>(key);\n\
+                     const uint32_t hi = static_cast<uint32_t>(key >> 32);\n\
+                     const uint32_t o_lo = __shfl_xor_sync(0xffffffffu, lo, stride);\n\
+                     const uint32_t o_hi = __shfl_xor_sync(0xffffffffu, hi, stride);\n\
+                     const uint64_t o_key = (static_cast<uint64_t>(o_hi) << 32) | o_lo;\n\
+                     const float o_val = __shfl_xor_sync(0xffffffffu, val, stride);\n\
+                     const bool swap = ((lane & stride) == 0) == dir ? (o_key > key) : (o_key < key);\n\
+                     if (swap) {{ key = o_key; val = o_val; }}\n\
+                 }}\n\
+             }}\n\
+         }}\n\
+         extern \"C\" __global__ {}{}\nvoid {sym}(\n\
+             const float* logits,\n\
+             const float* __restrict__ bias,\n\
+             int32_t* indices,\n\
+             float* weights,\n\
+             int rows,\n\
+             float route_scale\n\
+         ) {{\n\
+             constexpr int kExperts = {num_experts};\n\
+             constexpr int kTopK = {top_k};\n\
+             (void){sigmoid_bias};\n\
+             __shared__ uint64_t top_key[32];\n\
+             __shared__ float top_val[32];\n\
+             const int row = static_cast<int>(blockIdx.x);\n\
+             if (row >= rows) return;\n\
+             const int e = static_cast<int>(threadIdx.x);\n\
+             const int warp = e >> 5;\n\
+             const int lane = e & 31;\n\
+             const float b = __ldg(bias + e);\n\
+             const float total = logits[static_cast<size_t>(row) * kExperts + e];\n\
+             const float y = 1.0f / (1.0f + expf(fabsf(total)));\n\
+             const float sc = (total < 0.0f) ? y : (1.0f - y);\n\
+             uint64_t key = (static_cast<uint64_t>({sym}_f2ord(sc + b)) << 32) | static_cast<uint32_t>(kExperts - 1 - e);\n\
+             float val = sc;\n\
+             {sym}_bitonic_desc(key, val);\n\
+             if (lane < kTopK) {{\n\
+                 top_key[warp * kTopK + lane] = key;\n\
+                 top_val[warp * kTopK + lane] = val;\n\
+             }}\n\
+             __syncthreads();\n\
+             if (warp == 0) {{\n\
+                 key = top_key[lane];\n\
+                 val = top_val[lane];\n\
+                 {sym}_bitonic_desc(key, val);\n\
+                 float sum = 0.0f;\n\
+         #pragma unroll\n\
+                 for (int k = 0; k < kTopK; ++k) {{ sum += __shfl_sync(0xffffffffu, val, k); }}\n\
+                 if (lane < kTopK) {{\n\
+                     indices[static_cast<size_t>(row) * kTopK + lane] = (kExperts - 1) - static_cast<int>(key & 0xffffffffu);\n\
+                     weights[static_cast<size_t>(row) * kTopK + lane] = (sum > 0.0f) ? (val / sum) * route_scale : 0.0f;\n\
+                 }}\n\
+             }}\n\
+         }}",
+        cluster_attr(sched, is_sm89),
+        launch_bounds_attr(sched),
+    );
+    [1, 1, 1]
+}
+
+fn emit_argmax_partials_cuda(
+    out: &mut String,
+    sym: &str,
+    block_threads: usize,
+    program: &KernelProgram,
+    is_sm89: bool,
+    pdl_enabled: bool,
+) -> [u32; 3] {
+    let sched = &program.schedule;
+    let threads = block_threads.max(32);
+    let warps = threads / 32;
+    let pdl_w = if pdl_enabled {
+        "siphon_dsl::pdl_wait();"
+    } else {
+        ""
+    };
+    let pdl_t = if pdl_enabled {
+        "siphon_dsl::pdl_trigger();"
+    } else {
+        ""
+    };
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" __global__ {}{}\nvoid {sym}(\n\
+             const float* vals,\n\
+             const int32_t* idxs,\n\
+             uint32_t* out_ids,\n\
+             int rows,\n\
+             int count,\n\
+             int stride\n\
+         ) {{\n\
+             const int r = static_cast<int>(blockIdx.x);\n\
+             if (r >= rows) return;\n\
+             __shared__ float s_val[{warps}];\n\
+             __shared__ int s_idx[{warps}];\n\
+             const int tid = static_cast<int>(threadIdx.x);\n\
+             const int warp = tid >> 5;\n\
+             const int lane = tid & 31;\n\
+             {pdl_w}\n\
+             {pdl_t}\n\
+             const float* vrow = vals + static_cast<uint64_t>(r) * stride;\n\
+             const int* irow = idxs + static_cast<uint64_t>(r) * stride;\n\
+             const float neg_inf = -__int_as_float(0x7f800000);\n\
+             const int int_max = 0x7fffffff;\n\
+             float best_v = neg_inf;\n\
+             int best_i = int_max;\n\
+             auto consider = [&](float v, int idx) {{\n\
+                 if (siphon_dsl::argmax_better(v, idx, best_v, best_i)) {{ best_v = v; best_i = idx; }}\n\
+             }};\n\
+             if (((reinterpret_cast<uint64_t>(vrow) & 15ull) == 0ull) &&\n\
+                 ((reinterpret_cast<uint64_t>(irow) & 15ull) == 0ull)) {{\n\
+                 const int nvecs = count >> 2;\n\
+                 const float4* vf4 = reinterpret_cast<const float4*>(vrow);\n\
+                 const int4* vi4 = reinterpret_cast<const int4*>(irow);\n\
+                 for (int v = tid; v < nvecs; v += {threads}) {{\n\
+                     const float4 fv = vf4[v];\n\
+                     const int4 iv = vi4[v];\n\
+                     consider(fv.x, iv.x); consider(fv.y, iv.y); consider(fv.z, iv.z); consider(fv.w, iv.w);\n\
+                 }}\n\
+                 const int tail = (nvecs << 2) + tid;\n\
+                 if (tail < count) {{ consider(vrow[tail], irow[tail]); }}\n\
+             }} else {{\n\
+                 for (int i = tid; i < count; i += {threads}) {{ consider(vrow[i], irow[i]); }}\n\
+             }}\n\
+         #pragma unroll\n\
+             for (int offset = 16; offset > 0; offset >>= 1) {{\n\
+                 const float ov = __shfl_xor_sync(0xffffffffu, best_v, offset);\n\
+                 const int oi = __shfl_xor_sync(0xffffffffu, best_i, offset);\n\
+                 consider(ov, oi);\n\
+             }}\n\
+             if (lane == 0) {{ s_val[warp] = best_v; s_idx[warp] = best_i; }}\n\
+             __syncthreads();\n\
+             if (warp == 0) {{\n\
+                 float bv = (lane < {warps}) ? s_val[lane] : neg_inf;\n\
+                 int bi = (lane < {warps}) ? s_idx[lane] : int_max;\n\
+         #pragma unroll\n\
+                 for (int offset = {half_w}; offset > 0; offset >>= 1) {{\n\
+                     const float ov = __shfl_xor_sync(0xffffffffu, bv, offset);\n\
+                     const int oi = __shfl_xor_sync(0xffffffffu, bi, offset);\n\
+                     if (siphon_dsl::argmax_better(ov, oi, bv, bi)) {{ bv = ov; bi = oi; }}\n\
+                 }}\n\
+                 if (lane == 0) {{ out_ids[r] = static_cast<uint32_t>(bi); }}\n\
+             }}\n\
+         }}",
+        cluster_attr(sched, is_sm89),
+        launch_bounds_attr(sched),
+        half_w = (warps / 2).max(1),
+    );
+    [1, 1, 1]
 }
 
 fn emit_h256_quant_b256f_cuda(

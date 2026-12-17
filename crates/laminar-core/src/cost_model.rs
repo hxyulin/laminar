@@ -1453,6 +1453,30 @@ fn workload_for_body(
                 extra_reduce_us: 0.0,
             }
         }
+        KernelBody::MoeRouter {
+            num_experts, top_k, ..
+        } => {
+            let rows = ctx.batch.max(1);
+            BodyWorkload {
+                grid_dims: [rows as u32, 1, 1],
+                bytes_read: ((rows * (*num_experts) + (*num_experts)) * 4) as u64,
+                bytes_written: (rows * (*top_k) * 8) as u64,
+                flops: (rows * (*num_experts) * 8) as u64,
+                est_regs: 32,
+                extra_reduce_us: 0.0,
+            }
+        }
+        KernelBody::ArgmaxPartials { .. } => {
+            let rows = ctx.batch.max(1);
+            BodyWorkload {
+                grid_dims: [rows as u32, 1, 1],
+                bytes_read: (rows * 256 * 8) as u64,
+                bytes_written: (rows * 4) as u64,
+                flops: (rows * 256) as u64,
+                est_regs: 24,
+                extra_reduce_us: 0.0,
+            }
+        }
         KernelBody::H256QuantB256f { cols, act_enc } => {
             let rows = ctx.batch.max(1);
             let hblks = (rows * (*cols)).div_ceil(256);

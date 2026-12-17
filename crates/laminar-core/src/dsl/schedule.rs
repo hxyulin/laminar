@@ -587,7 +587,9 @@ impl TileSchedule {
             | KernelBody::QuantizeMxfp8 { .. }
             | KernelBody::HyperConnectionsMix { .. }
             | KernelBody::PleGatherAdd { .. }
-            | KernelBody::H256QuantB256f { .. } => 0,
+            | KernelBody::H256QuantB256f { .. }
+            | KernelBody::MoeRouter { .. }
+            | KernelBody::ArgmaxPartials { .. } => 0,
             KernelBody::Hint4XlGemm { .. } => 8192 + 512,
             KernelBody::Hint4XlMoe { is_down, .. } => {
                 if *is_down {
@@ -1627,6 +1629,20 @@ fn validate_body_structural(body: &KernelBody) -> anyhow::Result<()> {
         }
         KernelBody::PleGatherAdd { hidden, .. } => {
             ensure!(*hidden > 0, "PleGatherAdd hidden ({hidden}) must be > 0");
+        }
+        KernelBody::MoeRouter {
+            num_experts, top_k, ..
+        } => {
+            ensure!(
+                *num_experts > 0 && *top_k > 0 && *top_k <= *num_experts,
+                "MoeRouter requires 0 < top_k ({top_k}) <= num_experts ({num_experts})"
+            );
+        }
+        KernelBody::ArgmaxPartials { block_threads } => {
+            ensure!(
+                *block_threads >= 32 && block_threads.is_multiple_of(32),
+                "ArgmaxPartials block_threads ({block_threads}) must be a positive multiple of 32"
+            );
         }
         KernelBody::H256QuantB256f { cols, .. } => {
             ensure!(

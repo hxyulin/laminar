@@ -450,7 +450,9 @@ fn classify_program(program: &KernelProgram) -> (String, Vec<String>) {
         KernelBody::TiledGemm { .. } | KernelBody::Hint4XlGemm { .. } => "gemm",
         KernelBody::RmsNorm { .. } => "norm",
         KernelBody::SwiGluFused { .. } => "swiglu",
-        KernelBody::MoeCombine { .. } | KernelBody::Hint4XlMoe { .. } => "moe",
+        KernelBody::MoeCombine { .. }
+        | KernelBody::Hint4XlMoe { .. }
+        | KernelBody::MoeRouter { .. } => "moe",
         KernelBody::AttentionDecode { .. }
         | KernelBody::AttentionSplitReduce { .. }
         | KernelBody::AttentionPrefill { .. }
@@ -475,7 +477,8 @@ fn classify_program(program: &KernelProgram) -> (String, Vec<String>) {
         | KernelBody::QuantizeMxfp8 { .. }
         | KernelBody::HyperConnectionsMix { .. }
         | KernelBody::PleGatherAdd { .. }
-        | KernelBody::H256QuantB256f { .. } => "elementwise",
+        | KernelBody::H256QuantB256f { .. }
+        | KernelBody::ArgmaxPartials { .. } => "elementwise",
         KernelBody::Custom(custom) => {
             tags.push("custom".to_owned());
             if custom.op_name.contains("gemv") {

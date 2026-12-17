@@ -266,6 +266,7 @@ mod tests {
                     residual_add: true,
                     act_enc: None,
                     grouped: false,
+                    round_normed_bf16: false,
                 },
                 schedule: sched(
                     LoadPolicy::CachedCa,

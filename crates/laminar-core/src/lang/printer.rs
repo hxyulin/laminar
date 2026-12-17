@@ -414,6 +414,7 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             residual_add,
             act_enc,
             grouped,
+            round_normed_bf16,
         } => {
             out.push_str("    op rms_norm(\n");
             let _ = writeln!(out, "        hidden = {hidden},");
@@ -425,6 +426,9 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             }
             if *grouped {
                 out.push_str("        grouped = true,\n");
+            }
+            if *round_normed_bf16 {
+                out.push_str("        round_normed_bf16 = true,\n");
             }
             out.push_str("    );\n");
         }
@@ -867,6 +871,24 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             out.push_str("    op ple_gather_add(\n");
             let _ = writeln!(out, "        hidden = {hidden},");
             let _ = writeln!(out, "        act = {act_enc},");
+            out.push_str("    );\n");
+        }
+        KernelBody::MoeRouter {
+            num_experts,
+            top_k,
+            sigmoid_bias,
+        } => {
+            out.push_str("    op moe_router(\n");
+            let _ = writeln!(out, "        num_experts = {num_experts},");
+            let _ = writeln!(out, "        top_k = {top_k},");
+            if *sigmoid_bias {
+                out.push_str("        sigmoid_bias = true,\n");
+            }
+            out.push_str("    );\n");
+        }
+        KernelBody::ArgmaxPartials { block_threads } => {
+            out.push_str("    op argmax_partials(\n");
+            let _ = writeln!(out, "        block_threads = {block_threads},");
             out.push_str("    );\n");
         }
         KernelBody::H256QuantB256f { cols, act_enc } => {

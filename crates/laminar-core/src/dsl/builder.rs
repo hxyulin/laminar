@@ -191,6 +191,7 @@ impl KernelBuilder {
                     residual_add: false,
                     act_enc: None,
                     grouped: false,
+                    round_normed_bf16: false,
                 },
                 schedule,
                 epilogue: Vec::new(),

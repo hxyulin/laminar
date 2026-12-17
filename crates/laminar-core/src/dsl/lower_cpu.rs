@@ -437,6 +437,26 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             );
             [1, 1, 1]
         }
+        KernelBody::MoeRouter {
+            num_experts, top_k, ..
+        } => {
+            let _ = writeln!(
+                src,
+                "\nextern \"C\" void {entry_symbol}(const float* logits, const float* bias, int32_t* indices, float* weights, int rows, float route_scale) {{\n\
+                     (void)logits; (void)bias; (void)indices; (void)weights; (void)rows; (void)route_scale; (void){num_experts}; (void){top_k};\n\
+                 }}"
+            );
+            [1, 1, 1]
+        }
+        KernelBody::ArgmaxPartials { block_threads } => {
+            let _ = writeln!(
+                src,
+                "\nextern \"C\" void {entry_symbol}(const float* vals, const int32_t* idxs, uint32_t* out_ids, int rows, int count, int stride) {{\n\
+                     (void)vals; (void)idxs; (void)out_ids; (void)rows; (void)count; (void)stride; (void){block_threads};\n\
+                 }}"
+            );
+            [1, 1, 1]
+        }
         KernelBody::H256QuantB256f { cols, .. } => {
             let _ = writeln!(
                 src,
