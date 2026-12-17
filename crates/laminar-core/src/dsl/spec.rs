@@ -958,8 +958,9 @@ impl KernelProgram {
             }
             KernelBody::QuantGemv { .. } => {
                 for name in [
-                    "w", "w_scales", "w_outer", "scales", "s2", "weight", "w0", "s0", "s2_0", "w1",
-                    "s1", "s2_1", "w2", "s2_2", "w3", "s3", "s2_3", "bias",
+                    "param_0", "param_1", "param_2", "w", "w_scales", "w_outer", "scales", "s2",
+                    "weight", "w0", "s0", "s2_0", "w1", "s1", "s2_1", "w2", "s2_2", "w3", "s3",
+                    "s2_3", "bias",
                 ] {
                     out.insert(name.to_owned());
                 }
