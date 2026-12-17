@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     dsl::{
         schedule::TargetArch,
-        spec::{ArgRole, KernelArgSpec, QuantEncoding},
+        spec::{ArgRole, KernelArgSpec, KernelBody, QuantEncoding},
     },
     lang::types::{DimExpr, DimParam},
 };
@@ -164,7 +164,7 @@ impl InlineTarget {
 }
 
 /// Open extension operator embedding typed per-backend inline intrinsics inside a [`crate::dsl::KernelProgram`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CustomKernelOp {
     /// Emitted entry-point symbol / operator name (e.g., `"qwen4_experts_down_combine_nvfp4_decode"`).
     pub op_name: String,
@@ -199,6 +199,10 @@ pub struct CustomKernelOp {
     /// standalone `emit()` and `emit_cuda_bundle()` emit each prelude once per translation unit.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub preludes: BTreeMap<String, String>,
+    /// Optional declarative [`KernelBody`] fallback used for targets without an explicit
+    /// `intrinsic <target>` block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_op: Option<Box<KernelBody>>,
     /// Human-readable operator documentation and ABI contract notes.
     #[serde(default)]
     pub doc: String,
@@ -275,10 +279,13 @@ impl CustomKernelOp {
     }
 
     /// Validates that this custom operator has a legal inline implementation for `arch`
-    /// (including CUDA `min_sm` checks).
+    /// (including CUDA `min_sm` checks), or a declarative `fallback_op`.
     pub fn validate_for_arch(&self, arch: TargetArch) -> anyhow::Result<()> {
         self.validate_structural()?;
         let Some(target) = self.resolve_target(arch) else {
+            if self.fallback_op.is_some() {
+                return Ok(());
+            }
             let available: Vec<&str> = self.targets.keys().map(String::as_str).collect();
             bail!(
                 "CustomKernelOp {} has no InlineTarget for {arch} (available keys: {:?})",

@@ -76,6 +76,7 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
             eps,
             one_plus_weight,
             residual_add,
+            ..
         } => emit_rms_norm(
             &mut src,
             *hidden,
@@ -351,7 +352,17 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
             );
             [1, 1, 1]
         }
-        KernelBody::Custom(custom) => emit_custom_vulkan(&mut src, custom, program, req)?,
+        KernelBody::Custom(custom) => {
+            if custom.resolve_target(TargetArch::VulkanCoopMat).is_none()
+                && let Some(fallback) = &custom.fallback_op
+            {
+                let mut fb_prog = program.clone();
+                fb_prog.name = entry_symbol;
+                fb_prog.body = (**fallback).clone();
+                return emit_vulkan(&fb_prog);
+            }
+            emit_custom_vulkan(&mut src, custom, program, req)?
+        }
     };
 
     Ok(EmittedKernelSource {

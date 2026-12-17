@@ -408,12 +408,16 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             eps,
             one_plus_weight,
             residual_add,
+            act_enc,
         } => {
             out.push_str("    op rms_norm(\n");
             let _ = writeln!(out, "        hidden = {hidden},");
             let _ = writeln!(out, "        eps = {},", format_f32(*eps));
             let _ = writeln!(out, "        one_plus_weight = {one_plus_weight},");
             let _ = writeln!(out, "        residual_add = {residual_add},");
+            if let Some(act) = act_enc {
+                let _ = writeln!(out, "        act = {act},");
+            }
             out.push_str("    );\n");
         }
         KernelBody::SwiGluFused {
@@ -1023,7 +1027,20 @@ fn write_tune_space(out: &mut String, tune: &TuneSpace) {
     out.push_str("    }\n");
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Formats fallback op and all four backend InlineTarget variants in canonical .lam syntax."
+)]
 fn write_intrinsics(out: &mut String, custom: &CustomKernelOp) {
+    if let Some(fallback) = &custom.fallback_op {
+        let mut fb = String::new();
+        write_op_decl(&mut fb, fallback);
+        if let Some(rest) = fb.strip_prefix("    op ") {
+            out.push('\n');
+            out.push_str("    fallback op ");
+            out.push_str(rest);
+        }
+    }
     let mut ordered: Vec<(&str, &InlineTarget)> = custom
         .targets
         .iter()

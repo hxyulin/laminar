@@ -663,79 +663,13 @@ __device__ __forceinline__ void laminar_gemv_decode_lut16_8w(
     }"#;
     }
 
-    intrinsic metal {
-        helper r#"static inline float laminar_msl_h256_sign(ulong k) {
-    ulong z = k + 0x9e3779b97f4a7c15UL;
-    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9UL;
-    z = (z ^ (z >> 27)) * 0x94d049bb133111ebUL;
-    z = z ^ (z >> 31);
-    return (z & 1UL) ? -1.0f : 1.0f;
-}
-
-static inline void laminar_msl_h256_fwht(thread float v[8], uint k_base, uint lane) {
-    for (uint i = 0u; i < 8u; ++i) v[i] *= laminar_msl_h256_sign(ulong(k_base + i));
-    for (uint i = 0u; i < 8u; i += 2u) { float a = v[i], b = v[i + 1u]; v[i] = a + b; v[i + 1u] = a - b; }
-    for (uint i = 0u; i < 8u; i += 4u) {
-        float a0 = v[i], b0 = v[i + 2u], a1 = v[i + 1u], b1 = v[i + 3u];
-        v[i] = a0 + b0; v[i + 2u] = a0 - b0; v[i + 1u] = a1 + b1; v[i + 3u] = a1 - b1;
-    }
-    for (uint i = 0u; i < 4u; ++i) { float a = v[i], b = v[i + 4u]; v[i] = a + b; v[i + 4u] = a - b; }
-    for (ushort m = 1u; m < 32u; m <<= 1u) {
-        bool upper = (lane & uint(m)) != 0u;
-        for (uint i = 0u; i < 8u; ++i) {
-            float peer = simd_shuffle_xor(v[i], m);
-            v[i] = upper ? (peer - v[i]) : (v[i] + peer);
-        }
-    }
-    for (uint i = 0u; i < 8u; ++i) v[i] *= 0.0625f;
-}"#;
-        body r#"    if (p.K <= 0 || (p.K & 255) != 0) return;
-    constexpr uint kSgsPerTg = 8u;
-    constexpr uint kRowsPerSg = 2u;
-    uint num_blks = uint(p.K) >> 8u;
-    threadgroup char lut_smem[4096];
-    for (uint idx = tid; idx < 4096u; idx += 256u) lut_smem[idx] = lut_table[idx];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint row0 = (tgid.x * kSgsPerTg + sg) * kRowsPerSg;
-    size_t w_row_bytes = size_t(p.K >> 1);
-    size_t sel_row_bytes = size_t(p.K >> 4);
-    for (uint ri = 0u; ri < kRowsPerSg; ++ri) {
-        uint row = row0 + ri;
-        if (row >= uint(p.M)) break;
-        float sum = 0.0f;
-        for (uint blk = 0u; blk < num_blks; ++blk) {
-            uint k_base = (blk << 8u) + (lane << 3u);
-            float v[8];
-            for (uint i = 0u; i < 8u; ++i) v[i] = float(x_bf16[k_base + i]);
-            laminar_msl_h256_fwht(v, k_base, lane);
-            float amax = 0.0f;
-            for (uint i = 0u; i < 8u; ++i) amax = max(amax, abs(v[i]));
-            amax = simd_max(amax);
-            float xs = max(amax / 127.0f, 1.0e-20f);
-            float inv = 1.0f / xs;
-            int qx[8];
-            for (uint i = 0u; i < 8u; ++i) qx[i] = clamp(int(rint(v[i] * inv)), -127, 127);
-            uint sel = uint(sel_q4[size_t(row) * sel_row_bytes + size_t(blk) * 16u + (lane >> 1u)]);
-            size_t wb = size_t(row) * w_row_bytes + size_t(blk) * 128u + size_t(lane) * 4u;
-            int iacc = 0;
-            for (uint bi = 0u; bi < 4u; ++bi) {
-                uchar pb = w_q4[wb + bi];
-                int w0 = int(lut_smem[(sel << 4u) | uint(pb & 0x0Fu)]);
-                int w1 = int(lut_smem[(sel << 4u) | uint(pb >> 4u)]);
-                iacc += w0 * qx[bi * 2u] + w1 * qx[bi * 2u + 1u];
-            }
-            int blk_dot = simd_sum(iacc);
-            if (lane == 0u) {
-                sum = fma(float(blk_dot), sc_q4[size_t(row) * size_t(num_blks) + size_t(blk)] * xs, sum);
-            }
-        }
-        if (lane == 0u) {
-            sum += float(residual[row]);
-            out[row] = bfloat(sum);
-        }
-    }"#;
-    }
+    fallback op hint4xl_gemm(
+        m = 1,
+        n = 4096,
+        k = 2048,
+        per_row = false,
+        out = bf16,
+    );
 
     intrinsic vulkan {
         helper r#"float laminar_vk_h256_sign(uint k) {
@@ -1291,92 +1225,13 @@ __device__ __forceinline__ void laminar_decode_lut16_8w(
     }"#;
     }
 
-    intrinsic metal {
-        helper r#"static inline float laminar_gu_msl_h256_sign(ulong k) {
-    ulong z = k + 0x9e3779b97f4a7c15UL;
-    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9UL;
-    z = (z ^ (z >> 27)) * 0x94d049bb133111ebUL;
-    z = z ^ (z >> 31);
-    return (z & 1UL) ? -1.0f : 1.0f;
-}
-
-static inline void laminar_gu_msl_h256_fwht(thread float v[8], uint k_base, uint lane) {
-    for (uint i = 0u; i < 8u; ++i) v[i] *= laminar_gu_msl_h256_sign(ulong(k_base + i));
-    for (uint i = 0u; i < 8u; i += 2u) { float a = v[i], b = v[i + 1u]; v[i] = a + b; v[i + 1u] = a - b; }
-    for (uint i = 0u; i < 8u; i += 4u) {
-        float a0 = v[i], b0 = v[i + 2u], a1 = v[i + 1u], b1 = v[i + 3u];
-        v[i] = a0 + b0; v[i + 2u] = a0 - b0; v[i + 1u] = a1 + b1; v[i + 3u] = a1 - b1;
-    }
-    for (uint i = 0u; i < 4u; ++i) { float a = v[i], b = v[i + 4u]; v[i] = a + b; v[i + 4u] = a - b; }
-    for (ushort m = 1u; m < 32u; m <<= 1u) {
-        bool upper = (lane & uint(m)) != 0u;
-        for (uint i = 0u; i < 8u; ++i) {
-            float peer = simd_shuffle_xor(v[i], m);
-            v[i] = upper ? (peer - v[i]) : (v[i] + peer);
-        }
-    }
-    for (uint i = 0u; i < 8u; ++i) v[i] *= 0.0625f;
-}"#;
-        body r#"    if (p.K <= 0 || (p.K & 255) != 0) return;
-    constexpr uint kSgsPerTg = 8u;
-    constexpr uint kRowsPerSg = 2u;
-    uint num_blks = uint(p.K) >> 8u;
-    threadgroup char lut_smem[4096];
-    for (uint idx = tid; idx < 4096u; idx += 256u) lut_smem[idx] = lut_table[idx];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint slot = tgid.y;
-    int e = topk_ids[slot];
-    size_t expert_rows = size_t(2) * size_t(p.inter);
-    size_t w_row_bytes = size_t(p.K >> 1);
-    size_t sel_row_bytes = size_t(p.K >> 4);
-    uint row0 = (tgid.x * kSgsPerTg + sg) * kRowsPerSg;
-
-    for (uint ri = 0u; ri < kRowsPerSg; ++ri) {
-        uint row = row0 + ri;
-        if (row >= uint(p.inter)) break;
-        size_t g_idx = size_t(e) * expert_rows + size_t(row);
-        size_t u_idx = g_idx + size_t(p.inter);
-        float g_val = 0.0f;
-        float u_val = 0.0f;
-        for (uint blk = 0u; blk < num_blks; ++blk) {
-            uint k_base = (blk << 8u) + (lane << 3u);
-            float v[8];
-            for (uint i = 0u; i < 8u; ++i) v[i] = float(x_bf16[k_base + i]);
-            laminar_gu_msl_h256_fwht(v, k_base, lane);
-            float amax = 0.0f;
-            for (uint i = 0u; i < 8u; ++i) amax = max(amax, abs(v[i]));
-            amax = simd_max(amax);
-            float xs = max(amax / 127.0f, 1.0e-20f);
-            float inv = 1.0f / xs;
-            int qx[8];
-            for (uint i = 0u; i < 8u; ++i) qx[i] = clamp(int(rint(v[i] * inv)), -127, 127);
-            uint sg_sel = uint(sel_gu[g_idx * sel_row_bytes + size_t(blk) * 16u + (lane >> 1u)]);
-            uint su_sel = uint(sel_gu[u_idx * sel_row_bytes + size_t(blk) * 16u + (lane >> 1u)]);
-            size_t gb = g_idx * w_row_bytes + size_t(blk) * 128u + size_t(lane) * 4u;
-            size_t ub = u_idx * w_row_bytes + size_t(blk) * 128u + size_t(lane) * 4u;
-            int ig = 0, iu = 0;
-            for (uint bi = 0u; bi < 4u; ++bi) {
-                uchar pbg = w_gu[gb + bi];
-                uchar pbu = w_gu[ub + bi];
-                ig += int(lut_smem[(sg_sel << 4u) | uint(pbg & 0x0Fu)]) * qx[bi * 2u]
-                    + int(lut_smem[(sg_sel << 4u) | uint(pbg >> 4u)]) * qx[bi * 2u + 1u];
-                iu += int(lut_smem[(su_sel << 4u) | uint(pbu & 0x0Fu)]) * qx[bi * 2u]
-                    + int(lut_smem[(su_sel << 4u) | uint(pbu >> 4u)]) * qx[bi * 2u + 1u];
-            }
-            int bg = simd_sum(ig);
-            int bu = simd_sum(iu);
-            if (lane == 0u) {
-                g_val = fma(float(bg), sc_gu[g_idx * size_t(num_blks) + size_t(blk)] * xs, g_val);
-                u_val = fma(float(bu), sc_gu[u_idx * size_t(num_blks) + size_t(blk)] * xs, u_val);
-            }
-        }
-        if (lane == 0u) {
-            float silu = g_val / (1.0f + exp(-g_val));
-            mid[size_t(slot) * size_t(p.inter) + size_t(row)] = bfloat(silu * u_val);
-        }
-    }"#;
-    }
+    fallback op hint4xl_moe(
+        hidden = 2048,
+        intermediate = 512,
+        top_k = 8,
+        stage = gate_up,
+        out = bf16,
+    );
 
     intrinsic vulkan {
         helper r#"float laminar_gu_vk_load_bf16(uint word, uint half_idx) {
@@ -1962,84 +1817,13 @@ __device__ __forceinline__ void laminar_dn_decode_lut16_8w(
     }"#;
     }
 
-    intrinsic metal {
-        helper r#"static inline float laminar_dn_msl_h256_sign(ulong k) {
-    ulong z = k + 0x9e3779b97f4a7c15UL;
-    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9UL;
-    z = (z ^ (z >> 27)) * 0x94d049bb133111ebUL;
-    z = z ^ (z >> 31);
-    return (z & 1UL) ? -1.0f : 1.0f;
-}
-
-static inline void laminar_dn_msl_h256_fwht(thread float v[8], uint k_base, uint lane) {
-    for (uint i = 0u; i < 8u; ++i) v[i] *= laminar_dn_msl_h256_sign(ulong(k_base + i));
-    for (uint i = 0u; i < 8u; i += 2u) { float a = v[i], b = v[i + 1u]; v[i] = a + b; v[i + 1u] = a - b; }
-    for (uint i = 0u; i < 8u; i += 4u) {
-        float a0 = v[i], b0 = v[i + 2u], a1 = v[i + 1u], b1 = v[i + 3u];
-        v[i] = a0 + b0; v[i + 2u] = a0 - b0; v[i + 1u] = a1 + b1; v[i + 3u] = a1 - b1;
-    }
-    for (uint i = 0u; i < 4u; ++i) { float a = v[i], b = v[i + 4u]; v[i] = a + b; v[i + 4u] = a - b; }
-    for (ushort m = 1u; m < 32u; m <<= 1u) {
-        bool upper = (lane & uint(m)) != 0u;
-        for (uint i = 0u; i < 8u; ++i) {
-            float peer = simd_shuffle_xor(v[i], m);
-            v[i] = upper ? (peer - v[i]) : (v[i] + peer);
-        }
-    }
-    for (uint i = 0u; i < 8u; ++i) v[i] *= 0.0625f;
-}"#;
-        body r#"    if (p.top_k <= 0 || p.K <= 0 || (p.K & 255) != 0) return;
-    constexpr uint kSgsPerTg = 8u;
-    constexpr uint kRowsPerSg = 2u;
-    uint num_blks = uint(p.K) >> 8u;
-    threadgroup char lut_smem[4096];
-    for (uint idx = tid; idx < 4096u; idx += 256u) lut_smem[idx] = lut_table[idx];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint row0 = (tgid.x * kSgsPerTg + sg) * kRowsPerSg;
-    size_t w_row_bytes = size_t(p.K >> 1);
-    size_t sel_row_bytes = size_t(p.K >> 4);
-    for (uint ri = 0u; ri < kRowsPerSg; ++ri) {
-        uint row = row0 + ri;
-        if (row >= uint(p.h)) break;
-        float total = 0.0f;
-        for (int slot = 0; slot < p.top_k; ++slot) {
-            int e = topk_ids[slot];
-            float wt = topk_weights[slot];
-            size_t ridx = size_t(e) * size_t(p.h) + size_t(row);
-            for (uint blk = 0u; blk < num_blks; ++blk) {
-                uint k_base = (blk << 8u) + (lane << 3u);
-                float v[8];
-                for (uint i = 0u; i < 8u; ++i) v[i] = float(mid_bf16[size_t(slot) * size_t(p.K) + k_base + i]);
-                laminar_dn_msl_h256_fwht(v, k_base, lane);
-                float amax = 0.0f;
-                for (uint i = 0u; i < 8u; ++i) amax = max(amax, abs(v[i]));
-                amax = simd_max(amax);
-                float xs = max(amax / 127.0f, 1.0e-20f);
-                float inv = 1.0f / xs;
-                int qx[8];
-                for (uint i = 0u; i < 8u; ++i) qx[i] = clamp(int(rint(v[i] * inv)), -127, 127);
-                uint sel = uint(sel_dn[ridx * sel_row_bytes + size_t(blk) * 16u + (lane >> 1u)]);
-                size_t wb = ridx * w_row_bytes + size_t(blk) * 128u + size_t(lane) * 4u;
-                int iacc = 0;
-                for (uint bi = 0u; bi < 4u; ++bi) {
-                    uchar pb = w_dn[wb + bi];
-                    iacc += int(lut_smem[(sel << 4u) | uint(pb & 0x0Fu)]) * qx[bi * 2u]
-                          + int(lut_smem[(sel << 4u) | uint(pb >> 4u)]) * qx[bi * 2u + 1u];
-                }
-                int bdot = simd_sum(iacc);
-                if (lane == 0u) {
-                    total = fma(float(bdot), sc_dn[ridx * size_t(num_blks) + size_t(blk)] * xs * wt, total);
-                }
-            }
-        }
-        if (lane == 0u) {
-            float sg_w = 1.0f / (1.0f + exp(-float(shared_gate[0])));
-            total = fma(sg_w, float(shared_out[row]), total);
-            out[row] = bfloat(total);
-        }
-    }"#;
-    }
+    fallback op hint4xl_moe(
+        hidden = 2048,
+        intermediate = 512,
+        top_k = 8,
+        stage = down_combine,
+        out = bf16,
+    );
 
     intrinsic vulkan {
         helper r#"float laminar_dn_vk_load_bf16(uint word, uint half_idx) {

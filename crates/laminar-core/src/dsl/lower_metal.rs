@@ -183,6 +183,7 @@ fn emit_metal_body(
             eps,
             one_plus_weight,
             residual_add,
+            act_enc,
         } => emit_rms_norm(
             src,
             entry_symbol,
@@ -190,6 +191,7 @@ fn emit_metal_body(
             *eps,
             *one_plus_weight,
             *residual_add,
+            act_enc.unwrap_or(QuantEncoding::Bf16),
             program,
             req,
         ),
@@ -583,7 +585,15 @@ fn emit_metal_body(
             program,
         ),
         KernelBody::Custom(custom) => {
-            emit_custom_metal(src, entry_symbol, custom, program, req, bundle_idx)?
+            if custom.resolve_target(TargetArch::Metal).is_none()
+                && let Some(fallback) = &custom.fallback_op
+            {
+                let mut fb_prog = program.clone();
+                fb_prog.body = (**fallback).clone();
+                emit_metal_body(src, &fb_prog, entry_symbol, bundle_idx)?
+            } else {
+                emit_custom_metal(src, entry_symbol, custom, program, req, bundle_idx)?
+            }
         }
     };
     Ok(launch_grid)
@@ -1781,7 +1791,7 @@ fn emit_tiled_gemm(
         "simdgroup_float8x8"
     };
 
-    let quant_extra_args = if is_quant_weight {
+    let quant_extra_args = if is_quant_weight || req.needs_outer_scale {
         ",\n    device const uchar* w_scales [[buffer(5)]],\n    device const float* w_outer [[buffer(6)]]"
     } else {
         ""
@@ -1804,7 +1814,10 @@ fn emit_tiled_gemm(
                 | (
                     QuantEncoding::Int8,
                     QuantEncoding::Int8,
-                    QuantEncoding::F32 | QuantEncoding::F16 | QuantEncoding::Bf16
+                    QuantEncoding::F32
+                        | QuantEncoding::F16
+                        | QuantEncoding::Bf16
+                        | QuantEncoding::I32
                 )
         );
     let can_use_mpp_quant = is_quant_weight
@@ -1858,6 +1871,21 @@ fn emit_tiled_gemm(
              uint n0 = tgid.x * kTileN;"
     );
     if can_use_mpp_dense {
+        let int8_float_out = act_enc == QuantEncoding::Int8
+            && weight_enc == QuantEncoding::Int8
+            && effective_out != QuantEncoding::I32;
+        let run_stmt = if int8_float_out {
+            format!(
+                "auto cInt = mm_op.get_destination_cooperative_tensor<decltype(mA), decltype(mB), int32_t>();\n\
+                 mm_op.run(mA, mB, cInt);\n\
+                 auto cOut = mm_op.get_destination_cooperative_tensor<decltype(mA), decltype(mB), {out_ty}>();\n\
+                 #pragma clang loop unroll(full)\n\
+                 for (uint16_t i = 0; i < cInt.get_capacity(); ++i) {{ if (cInt.is_valid_element(i)) cOut[i] = {out_ty}(float(cInt[i])); }}\n\
+                 cOut.store(mC);"
+            )
+        } else {
+            "mm_op.run(mA, mB, mC);".to_owned()
+        };
         let _ = writeln!(
             out,
             "#if SIPHON_HAS_METAL4_MPP\n\
@@ -1872,7 +1900,7 @@ fn emit_tiled_gemm(
                  auto mA = tA.slice(0, int32_t(m0));\n\
                  auto mB = tB.slice(0, int32_t(n0));\n\
                  auto mC = tC.slice(int32_t(n0), int32_t(m0));\n\
-                 mm_op.run(mA, mB, mC);\n\
+                 {run_stmt}\n\
              #else\n\
                  threadgroup {ab_ty} a_tile[kTileM * kStrideA];\n\
                  threadgroup {ab_ty} b_tile[kTileN * kStrideB];"
@@ -2279,23 +2307,56 @@ fn emit_rms_norm(
     eps: f32,
     one_plus_weight: bool,
     residual_add: bool,
+    act_enc: QuantEncoding,
     program: &KernelProgram,
     req: EpilogueRequirements,
 ) -> [u32; 3] {
     let sched = &program.schedule;
-    let effective_out = req.quantize_out.unwrap_or(QuantEncoding::Bf16);
+    let act_ty = act_enc.metal_storage_type();
+    let effective_out = req.quantize_out.unwrap_or(act_enc);
     let out_ty = effective_out.metal_storage_type();
+    let x_vec4 = match act_enc {
+        QuantEncoding::Bf16 => "bf16x4_to_f4(*((device const uint2*)(x + base + c)))",
+        QuantEncoding::F16 => "float4(*((device const half4*)(x + base + c)))",
+        _ => "*((device const float4*)(x + base + c))",
+    };
+    let res_vec4 = match act_enc {
+        QuantEncoding::Bf16 => "bf16x4_to_f4(*((device const uint2*)(residual + base + c)))",
+        QuantEncoding::F16 => "float4(*((device const half4*)(residual + base + c)))",
+        _ => "*((device const float4*)(residual + base + c))",
+    };
+    let wt_vec4 = match act_enc {
+        QuantEncoding::Bf16 => "bf16x4_to_f4(*((device const uint2*)(weight + c)))",
+        QuantEncoding::F16 => "float4(*((device const half4*)(weight + c)))",
+        _ => "*((device const float4*)(weight + c))",
+    };
     let weight_expr = if one_plus_weight {
         "1.0f + float(weight[c])"
     } else {
         "float(weight[c])"
     };
     let weight_vec_expr = if one_plus_weight {
-        "1.0f + bf16x4_to_f4(*((device const uint2*)(weight + c)))"
+        format!("1.0f + {wt_vec4}")
     } else {
-        "bf16x4_to_f4(*((device const uint2*)(weight + c)))"
+        wt_vec4.to_owned()
     };
-    let fast_bf16_out = program.epilogue.is_empty() && effective_out == QuantEncoding::Bf16;
+    let fast_vec_out = (program.epilogue.is_empty()
+        || (program.epilogue.len() == 1
+            && matches!(program.epilogue[0], crate::dsl::EpilogueOp::QuantizeOut(_))))
+        && matches!(
+            effective_out,
+            QuantEncoding::Bf16 | QuantEncoding::F16 | QuantEncoding::F32
+        );
+    let store_x4 = match act_enc {
+        QuantEncoding::F32 => "*((device float4*)(x + base + c)) = xv;",
+        QuantEncoding::F16 => "*((device half4*)(x + base + c)) = half4(xv);",
+        _ => "*((device bfloat4*)(x + base + c)) = bfloat4(xv);",
+    };
+    let store_out4 = match effective_out {
+        QuantEncoding::F32 => "*((device float4*)(out + base + c)) = yv;",
+        QuantEncoding::F16 => "*((device half4*)(out + base + c)) = half4(yv);",
+        _ => "*((device bfloat4*)(out + base + c)) = bfloat4(yv);",
+    };
 
     let _ = writeln!(
         out,
@@ -2305,10 +2366,10 @@ fn emit_rms_norm(
          }};\n\
          \n\
          kernel void {sym}(\n\
-             device bfloat* x [[buffer(0)]],\n\
-             device const bfloat* weight [[buffer(1)]],\n\
+             device {act_ty}* x [[buffer(0)]],\n\
+             device const {act_ty}* weight [[buffer(1)]],\n\
              device {out_ty}* out [[buffer(2)]],\n\
-             device const bfloat* residual [[buffer(3)]],\n\
+             device const {act_ty}* residual [[buffer(3)]],\n\
              device uchar* out_scales [[buffer(4)]],\n\
              constant {sym}_params& p [[buffer(5)]],\n\
              uint row [[threadgroup_position_in_grid]],\n\
@@ -2327,17 +2388,14 @@ fn emit_rms_norm(
              float sum_sq = 0.0f;\n\
              if ((p.hidden & 3u) == 0u) {{\n\
                  for (uint c = tid << 2; c < p.hidden; c += kBlockThreads << 2) {{\n\
-                     float4 xv = bf16x4_to_f4(*((device const uint2*)(x + base + c)));",
+                     float4 xv = {x_vec4};",
         sched.block_threads
     );
     if residual_add {
         let _ = writeln!(
             out,
-            "            xv += bf16x4_to_f4(*((device const uint2*)(residual + base + c)));\n\
-             x[base + c + 0u] = bfloat(xv.x);\n\
-             x[base + c + 1u] = bfloat(xv.y);\n\
-             x[base + c + 2u] = bfloat(xv.z);\n\
-             x[base + c + 3u] = bfloat(xv.w);"
+            "            xv += {res_vec4};\n\
+             {store_x4}"
         );
     }
     let _ = writeln!(
@@ -2352,7 +2410,7 @@ fn emit_rms_norm(
         let _ = writeln!(
             out,
             "            xv += float(residual[base + c]);\n\
-             x[base + c] = bfloat(xv);"
+             x[base + c] = {act_ty}(xv);"
         );
     }
     let _ = writeln!(
@@ -2367,18 +2425,15 @@ fn emit_rms_norm(
          total_sq = simd_sum(total_sq);\n\
          float inv_rms = rsqrt(total_sq / float(p.hidden) + kEps);"
     );
-    if fast_bf16_out {
+    if fast_vec_out {
         let _ = writeln!(
             out,
             "    if ((p.hidden & 3u) == 0u) {{\n\
                  for (uint c = tid << 2; c < p.hidden; c += kBlockThreads << 2) {{\n\
-                     float4 xv = bf16x4_to_f4(*((device const uint2*)(x + base + c)));\n\
+                     float4 xv = {x_vec4};\n\
                      float4 wv = {weight_vec_expr};\n\
                      float4 yv = xv * inv_rms * wv;\n\
-                     out[base + c + 0u] = bfloat(yv.x);\n\
-                     out[base + c + 1u] = bfloat(yv.y);\n\
-                     out[base + c + 2u] = bfloat(yv.z);\n\
-                     out[base + c + 3u] = bfloat(yv.w);\n\
+                     {store_out4}\n\
                  }}\n\
                  return;\n\
              }}"

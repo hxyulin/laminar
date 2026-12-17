@@ -85,6 +85,7 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             eps,
             one_plus_weight,
             residual_add,
+            ..
         } => emit_rms_norm(
             &mut src,
             &entry_symbol,
@@ -461,6 +462,14 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             [1, 1, 1]
         }
         KernelBody::Custom(custom) => {
+            if custom.resolve_target(arch).is_none()
+                && let Some(fallback) = &custom.fallback_op
+            {
+                let mut fb_prog = program.clone();
+                fb_prog.name = entry_symbol;
+                fb_prog.body = (**fallback).clone();
+                return emit_cpu(&fb_prog, arch);
+            }
             emit_custom_cpu(&mut src, &entry_symbol, custom, program, arch, req)?
         }
     };

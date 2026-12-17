@@ -125,6 +125,12 @@ kernel stdlib_qwen4_experts_down_combine_nvfp4_decode(
         preload: 2,
     }
 
+    fallback op moe_combine(
+        hidden = 2048,
+        top_k = 8,
+        weight = nvfp4,
+    );
+
     intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    const int d = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -247,39 +253,6 @@ kernel stdlib_qwen4_experts_down_combine_nvfp4_decode(
         const float sg = siphon_dsl::sigmoidf_fast(siphon_dsl::bf16_to_f32(shared_gate[0]));
         const float sh = siphon_dsl::bf16_to_f32(shared_out[d]);
         out[d] = siphon_dsl::f32_to_bf16(fmaf(sg, sh, total));
-    }"#;
-    }
-
-    intrinsic metal {
-        body r#"    int d = int(tgid.x) * 4 + int(sg);
-    if (d >= p.hidden) return;
-    int groups = p.inter >> 4;
-    size_t w_row_bytes = size_t(p.inter >> 1);
-    size_t s_row_bytes = size_t(groups);
-    float total = 0.0f;
-    for (int slot = 0; slot < p.top_k; ++slot) {
-        int e = topk_ids[slot];
-        size_t row_idx = size_t(e) * size_t(p.hidden) + size_t(d);
-        device const uchar* w_row = down_w + row_idx * w_row_bytes;
-        device const uchar* s_row = down_s + row_idx * s_row_bytes;
-        device const bfloat* mp = mid + size_t(slot) * size_t(p.inter);
-        float acc = 0.0f;
-        for (int g = int(lane); g < groups; g += 32) {
-            float sc = e4m3_to_f32(s_row[g]);
-            float gsum = 0.0f;
-            for (int bi = 0; bi < 8; ++bi) {
-                uchar pk = w_row[g * 8 + bi];
-                gsum = fma(e2m1_decode(pk & 0xfu), float(mp[g * 16 + bi * 2]), gsum);
-                gsum = fma(e2m1_decode(pk >> 4), float(mp[g * 16 + bi * 2 + 1]), gsum);
-            }
-            acc = fma(sc, gsum, acc);
-        }
-        float exp_val = float(bfloat(simd_sum(acc) * down_s2[e]));
-        total = fma(exp_val, topk_weights[slot], total);
-    }
-    if (lane == 0u) {
-        float sg_val = 1.0f / (1.0f + exp(-float(shared_gate[0])));
-        out[d] = bfloat(fma(sg_val, float(shared_out[d]), total));
     }"#;
     }
 

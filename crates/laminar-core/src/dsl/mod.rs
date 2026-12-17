@@ -556,8 +556,13 @@ mod tests {
         let stdlib = KernelStdlib::with_builtins();
         assert_eq!(stdlib.len(), 12);
         for name in STDLIB_CUSTOM_NAMES {
-            let entry = stdlib.entry(name).expect("stdlib custom kernel exists");
-            assert_eq!(entry.origin, StdlibOrigin::StdlibCustom);
+            let entry = stdlib.entry(name).expect("stdlib kernel exists");
+            let expected_origin = if matches!(entry.program.body, KernelBody::Custom(_)) {
+                StdlibOrigin::StdlibCustom
+            } else {
+                StdlibOrigin::Builtin
+            };
+            assert_eq!(entry.origin, expected_origin);
             for arch in TargetArch::ALL {
                 let adapted = entry.program.adapted_for(arch);
                 if let KernelBody::Custom(custom) = &adapted.body
@@ -677,6 +682,7 @@ mod tests {
                 targets: sm120_only_targets,
                 uses_preludes: Vec::new(),
                 preludes: BTreeMap::new(),
+                fallback_op: None,
                 doc: "Blackwell-only custom PTX probe".to_owned(),
             }),
             schedule: TileSchedule {

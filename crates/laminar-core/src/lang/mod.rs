@@ -261,6 +261,7 @@ mod tests {
                     eps: 1e-6,
                     one_plus_weight: true,
                     residual_add: true,
+                    act_enc: None,
                 },
                 schedule: sched(
                     LoadPolicy::CachedCa,
@@ -660,6 +661,7 @@ mod tests {
                 targets,
                 uses_preludes: Vec::new(),
                 preludes: BTreeMap::new(),
+                fallback_op: None,
                 doc: "ABI contract doc".to_owned(),
             }),
             schedule: TileSchedule {

@@ -902,6 +902,10 @@ fn test_live_metal4_mpp_quantized_nvfp4_and_fp8_parity() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "End-to-end live M5 Max audit, autotune parity, and repo-wide zero-intrinsic-metal verification."
+)]
 fn test_live_metal_audit_and_autotune_declarative_qwen4() {
     let dir = std::env::temp_dir().join("laminar_test_metal_audit_autotune");
     let _ = std::fs::remove_dir_all(&dir);
@@ -986,5 +990,32 @@ fn test_live_metal_audit_and_autotune_declarative_qwen4() {
             prog.name,
             rep.violations
         );
+    }
+
+    // 4. Verify ZERO `intrinsic metal` blocks remain across the entire stdlib, and live-audit all migrated suites!
+    for file_src in [
+        include_str!("../../../stdlib/metal_decode.lam"),
+        include_str!("../../../stdlib/portable_quant.lam"),
+        include_str!("../../../stdlib/qwen4_decode.lam"),
+        include_str!("../../../stdlib/int8_kernels.lam"),
+    ] {
+        for prog in laminar_core::lang::parse_lam(file_src).unwrap() {
+            if let laminar_core::dsl::KernelBody::Custom(ref custom) = prog.body {
+                assert!(
+                    custom
+                        .resolve_target(laminar_core::dsl::TargetArch::Metal)
+                        .is_none(),
+                    "legacy stdlib kernel `{}` still uses handwritten `intrinsic metal`",
+                    prog.name
+                );
+            }
+            let rep = laminar_runtime::audit_metal_program(&prog, Some(&mtl)).unwrap();
+            assert!(
+                rep.passed && rep.live_compiled,
+                "migrated stdlib kernel `{}` failed live Metal audit: {:?}",
+                prog.name,
+                rep.violations
+            );
+        }
     }
 }

@@ -332,6 +332,7 @@ fn emit_cuda_body(
             eps,
             one_plus_weight,
             residual_add,
+            ..
         } => emit_rms_norm(
             src,
             entry_symbol,
@@ -842,16 +843,26 @@ fn emit_cuda_body(
             *out_enc,
             program,
         ),
-        KernelBody::Custom(custom) => emit_custom_cuda(
-            src,
-            entry_symbol,
-            custom,
-            program,
-            arch,
-            is_sm89,
-            pdl_enabled,
-            req,
-        )?,
+        KernelBody::Custom(custom) => {
+            if custom.resolve_target(arch).is_none()
+                && let Some(fallback) = &custom.fallback_op
+            {
+                let mut fb_prog = program.clone();
+                fb_prog.body = (**fallback).clone();
+                emit_cuda_body(src, &fb_prog, entry_symbol, arch, is_sm89, pdl_enabled)?
+            } else {
+                emit_custom_cuda(
+                    src,
+                    entry_symbol,
+                    custom,
+                    program,
+                    arch,
+                    is_sm89,
+                    pdl_enabled,
+                    req,
+                )?
+            }
+        }
     };
 
     Ok(launch_grid)

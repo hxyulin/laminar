@@ -1,16 +1,18 @@
-#[doc("Exact-ABI Apple Silicon Metal RMSNorm with optional 1+w scaling and float4 vectorization (drop-in for SIPHON_METAL_JIT_DIR).")]
+// Pure declarative F32 / Q4G64 decode kernels (previously Metal-only intrinsics).
+//
+// Zero handwritten MSL: lowers automatically to vectorized Apple Silicon Metal (`float4` / `uint4`),
+// CUDA, Vulkan, and CPU SIMD via Laminar's first-class declarative IR.
+
+#[doc("Pure declarative F32 RMSNorm (128-bit float4 vectorized on Metal, CUDA, Vulkan, and CPU SIMD).")]
 #[occupancy(min_blocks = 4, max_spills = 0)]
-kernel siphon_rmsnorm_f32<B: dim = 1, H: dim = 2048>(
-    act x: Tensor<[B, H], f32>,
-    weight weight: Tensor<[H], f32>,
-    out out: Tensor<[B, H], f32>,
-    param rows: u32,
-    param cols: u32,
-    param eps: f32,
-    param one_plus_weight: u32,
-) {
-    grid (B, 1, 1);
-    smem 0;
+kernel siphon_rmsnorm_f32 {
+    op rms_norm(
+        hidden = 2048,
+        eps = 1e-6,
+        one_plus_weight = false,
+        residual_add = false,
+        act = f32,
+    );
 
     schedule {
         threads: 256,
@@ -25,81 +27,18 @@ kernel siphon_rmsnorm_f32<B: dim = 1, H: dim = 2048>(
         reduce: block,
         mma: none,
     }
-
-    intrinsic metal {
-        body r#"    uint row = tgid.x;
-    if (row >= p.rows) {
-        return;
-    }
-    device const float *x_row = x + ulong(row) * ulong(p.cols);
-    device float *o_row = out + ulong(row) * ulong(p.cols);
-
-    float sum_sq = 0.0f;
-    if ((p.cols & 3u) == 0u) {
-        uint vec_n = p.cols >> 2;
-        device const float4 *x4 = (device const float4 *)x_row;
-        float4 acc = float4(0.0f);
-        for (uint i = tid; i < vec_n; i += 256u) {
-            float4 v = x4[i];
-            acc += v * v;
-        }
-        sum_sq = (acc.x + acc.y) + (acc.z + acc.w);
-    } else {
-        for (uint c = tid; c < p.cols; c += 256u) {
-            float v = x_row[c];
-            sum_sq += v * v;
-        }
-    }
-
-    sum_sq = simd_sum(sum_sq);
-    threadgroup float sg_sums[8];
-    if (lane == 0u) {
-        sg_sums[sg] = sum_sq;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (sg == 0u) {
-        float total_sq = (lane < 8u) ? sg_sums[lane] : 0.0f;
-        total_sq = simd_sum(total_sq);
-        if (lane == 0u) {
-            sg_sums[0] = rsqrt(total_sq / float(p.cols) + p.eps);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float inv_rms = sg_sums[0];
-
-    if ((p.cols & 3u) == 0u) {
-        uint vec_n = p.cols >> 2;
-        device const float4 *x4 = (device const float4 *)x_row;
-        device const float4 *w4 = (device const float4 *)weight;
-        device float4 *o4 = (device float4 *)o_row;
-        float4 bias = (p.one_plus_weight != 0u) ? float4(1.0f) : float4(0.0f);
-        for (uint i = tid; i < vec_n; i += 256u) {
-            o4[i] = x4[i] * inv_rms * (bias + w4[i]);
-        }
-    } else {
-        float bias = (p.one_plus_weight != 0u) ? 1.0f : 0.0f;
-        for (uint c = tid; c < p.cols; c += 256u) {
-            o_row[c] = x_row[c] * inv_rms * (bias + weight[c]);
-        }
-    }"#;
-    }
 }
 
-#[doc("Exact-ABI Apple Silicon Metal fused residual add + RMSNorm (drop-in for SIPHON_METAL_JIT_DIR).")]
+#[doc("Pure declarative F32 fused residual add + RMSNorm (128-bit float4 vectorized across backends).")]
 #[occupancy(min_blocks = 4, max_spills = 0)]
-kernel siphon_fused_add_rmsnorm_f32<B: dim = 1, H: dim = 2048>(
-    act lhs: Tensor<[B, H], f32>,
-    act rhs: Tensor<[B, H], f32>,
-    weight weight: Tensor<[H], f32>,
-    out out: Tensor<[B, H], f32>,
-    param rows: u32,
-    param cols: u32,
-    param eps: f32,
-    param one_plus_weight: u32,
-) {
-    grid (B, 1, 1);
-    smem 0;
+kernel siphon_fused_add_rmsnorm_f32 {
+    op rms_norm(
+        hidden = 2048,
+        eps = 1e-6,
+        one_plus_weight = false,
+        residual_add = true,
+        act = f32,
+    );
 
     schedule {
         threads: 256,
@@ -114,369 +53,65 @@ kernel siphon_fused_add_rmsnorm_f32<B: dim = 1, H: dim = 2048>(
         reduce: block,
         mma: none,
     }
-
-    intrinsic metal {
-        body r#"    uint row = tgid.x;
-    if (row >= p.rows) {
-        return;
-    }
-    device const float *a_row = lhs + ulong(row) * ulong(p.cols);
-    device const float *b_row = rhs + ulong(row) * ulong(p.cols);
-    device float *o_row = out + ulong(row) * ulong(p.cols);
-
-    float sum_sq = 0.0f;
-    if ((p.cols & 3u) == 0u) {
-        uint vec_n = p.cols >> 2;
-        device const float4 *a4 = (device const float4 *)a_row;
-        device const float4 *b4 = (device const float4 *)b_row;
-        float4 acc = float4(0.0f);
-        for (uint i = tid; i < vec_n; i += 256u) {
-            float4 s = a4[i] + b4[i];
-            acc += s * s;
-        }
-        sum_sq = (acc.x + acc.y) + (acc.z + acc.w);
-    } else {
-        for (uint c = tid; c < p.cols; c += 256u) {
-            float s = a_row[c] + b_row[c];
-            sum_sq += s * s;
-        }
-    }
-
-    sum_sq = simd_sum(sum_sq);
-    threadgroup float sg_sums[8];
-    if (lane == 0u) {
-        sg_sums[sg] = sum_sq;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (sg == 0u) {
-        float total_sq = (lane < 8u) ? sg_sums[lane] : 0.0f;
-        total_sq = simd_sum(total_sq);
-        if (lane == 0u) {
-            sg_sums[0] = rsqrt(total_sq / float(p.cols) + p.eps);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float inv_rms = sg_sums[0];
-
-    if ((p.cols & 3u) == 0u) {
-        uint vec_n = p.cols >> 2;
-        device const float4 *a4 = (device const float4 *)a_row;
-        device const float4 *b4 = (device const float4 *)b_row;
-        device const float4 *w4 = (device const float4 *)weight;
-        device float4 *o4 = (device float4 *)o_row;
-        float4 bias = (p.one_plus_weight != 0u) ? float4(1.0f) : float4(0.0f);
-        for (uint i = tid; i < vec_n; i += 256u) {
-            o4[i] = (a4[i] + b4[i]) * inv_rms * (bias + w4[i]);
-        }
-    } else {
-        float bias = (p.one_plus_weight != 0u) ? 1.0f : 0.0f;
-        for (uint c = tid; c < p.cols; c += 256u) {
-            o_row[c] = (a_row[c] + b_row[c]) * inv_rms * (bias + weight[c]);
-        }
-    }"#;
-    }
 }
 
-#[doc("Exact-ABI Apple Silicon Metal 2-row/simdgroup software-pipelined Q4G64 affine GEMV with fused bias/residual (drop-in for SIPHON_METAL_JIT_DIR).")]
+#[doc("Pure declarative Group-64 affine 4-bit GEMV with fused bias + residual (F32 activations/output).")]
 #[occupancy(min_blocks = 4, max_spills = 0)]
-kernel siphon_linear_q4_g64_ext_f32<B: dim = 1, M: dim = 2048, K: dim = 2048>(
-    act x: Tensor<[B, K], f32>,
-    weight w_qs: Tensor<[M, K], int4_g64>,
-    weight w_sb: Tensor<[M, 64], f16>,
-    weight bias: Tensor<[M], f32>,
-    act residual: Tensor<[B, M], f32>,
-    out out: Tensor<[B, M], f32>,
-    param rows: u32,
-    param in_features: u32,
-    param out_features: u32,
-    param groups_per_row: u32,
-    param flags: u32,
-    param _p0: u32,
-    param _p1: u32,
-    param _p2: u32,
-) {
-    grid (ceil_div(M, 16), B, 1);
-    smem 0;
+kernel siphon_linear_q4_g64_ext_f32 {
+    op quant_gemv(
+        m = 2048,
+        k = 2048,
+        weight = int4_g64,
+        act = f32,
+        out = f32,
+    );
 
     schedule {
-        threads: 256,
+        threads: 128,
         rows_per_warp: 2,
-        tile: (16, 1, 64),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 2,
-        load: cached_ca,
-        stages: 2,
-        preload: 1,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic metal {
-        helper r#"static inline float lam_q4_u32_dot(uint w, float4 xa, float4 xb) {
-    float4 qa = float4(
-        float(w & 0x0Fu),
-        float((w >> 4u) & 0x0Fu),
-        float((w >> 8u) & 0x0Fu),
-        float((w >> 12u) & 0x0Fu)
-    );
-    float4 qb = float4(
-        float((w >> 16u) & 0x0Fu),
-        float((w >> 20u) & 0x0Fu),
-        float((w >> 24u) & 0x0Fu),
-        float(w >> 28u)
-    );
-    return dot(xa, qa) + dot(xb, qb);
-}"#;
-        body r#"    uint r = tgid.y;
-    if (r >= p.rows) {
-        return;
-    }
-    uint o0 = (tgid.x * 8u + sg) * 2u;
-    if (o0 >= p.out_features) {
-        return;
-    }
-    uint o1 = o0 + 1u;
-    bool has1 = (o1 < p.out_features);
-
-    uint u2_per_row = p.groups_per_row << 2;
-    device const float4 *x4 = (device const float4 *)(x + ulong(r) * ulong(p.in_features));
-    device const uint2 *qs_all = (device const uint2 *)w_qs;
-    device const uint2 *qs0 = qs_all + ulong(o0) * ulong(u2_per_row);
-    device const uint2 *qs1 = has1 ? (qs_all + ulong(o1) * ulong(u2_per_row)) : qs0;
-
-    device const half2 *sb_all = (device const half2 *)w_sb;
-    device const half2 *sb0 = sb_all + ulong(o0) * ulong(p.groups_per_row);
-    device const half2 *sb1 = has1 ? (sb_all + ulong(o1) * ulong(p.groups_per_row)) : sb0;
-
-    float sum0 = 0.0f;
-    float sum1 = 0.0f;
-
-    uint v = lane;
-    for (; v + 32u < u2_per_row; v += 64u) {
-        uint v_b = v + 32u;
-        uint xb_a = v << 2;
-        uint xb_b = v_b << 2;
-
-        float4 x0_a = x4[xb_a + 0u];
-        float4 x1_a = x4[xb_a + 1u];
-        float4 x2_a = x4[xb_a + 2u];
-        float4 x3_a = x4[xb_a + 3u];
-        float4 x0_b = x4[xb_b + 0u];
-        float4 x1_b = x4[xb_b + 1u];
-        float4 x2_b = x4[xb_b + 2u];
-        float4 x3_b = x4[xb_b + 3u];
-
-        uint g_a = v >> 2;
-        uint g_b = v_b >> 2;
-
-        uint2 qw0_a = qs0[v];
-        uint2 qw0_b = qs0[v_b];
-        half2 sb0_a = sb0[g_a];
-        half2 sb0_b = sb0[g_b];
-        uint2 qw1_a = has1 ? qs1[v] : uint2(0u);
-        uint2 qw1_b = has1 ? qs1[v_b] : uint2(0u);
-        half2 sb1_a = has1 ? sb1[g_a] : half2(0.0h);
-        half2 sb1_b = has1 ? sb1[g_b] : half2(0.0h);
-
-        float4 xs_a = (x0_a + x1_a) + (x2_a + x3_a);
-        float xsum_a = (xs_a.x + xs_a.y) + (xs_a.z + xs_a.w);
-        float4 xs_b = (x0_b + x1_b) + (x2_b + x3_b);
-        float xsum_b = (xs_b.x + xs_b.y) + (xs_b.z + xs_b.w);
-
-        float d0_a = lam_q4_u32_dot(qw0_a.x, x0_a, x1_a) + lam_q4_u32_dot(qw0_a.y, x2_a, x3_a);
-        float d0_b = lam_q4_u32_dot(qw0_b.x, x0_b, x1_b) + lam_q4_u32_dot(qw0_b.y, x2_b, x3_b);
-        sum0 = fma(d0_a, float(sb0_a.x), fma(xsum_a, float(sb0_a.y), sum0));
-        sum0 = fma(d0_b, float(sb0_b.x), fma(xsum_b, float(sb0_b.y), sum0));
-
-        if (has1) {
-            float d1_a = lam_q4_u32_dot(qw1_a.x, x0_a, x1_a) + lam_q4_u32_dot(qw1_a.y, x2_a, x3_a);
-            float d1_b = lam_q4_u32_dot(qw1_b.x, x0_b, x1_b) + lam_q4_u32_dot(qw1_b.y, x2_b, x3_b);
-            sum1 = fma(d1_a, float(sb1_a.x), fma(xsum_a, float(sb1_a.y), sum1));
-            sum1 = fma(d1_b, float(sb1_b.x), fma(xsum_b, float(sb1_b.y), sum1));
-        }
-    }
-    for (; v < u2_per_row; v += 32u) {
-        uint xbase = v << 2;
-        float4 x0 = x4[xbase + 0u];
-        float4 x1 = x4[xbase + 1u];
-        float4 x2 = x4[xbase + 2u];
-        float4 x3 = x4[xbase + 3u];
-        uint g = v >> 2;
-
-        uint2 qw0 = qs0[v];
-        half2 sbi0 = sb0[g];
-        uint2 qw1 = has1 ? qs1[v] : uint2(0u);
-        half2 sbi1 = has1 ? sb1[g] : half2(0.0h);
-
-        float4 xs = (x0 + x1) + (x2 + x3);
-        float x_sum = (xs.x + xs.y) + (xs.z + xs.w);
-
-        float d0 = lam_q4_u32_dot(qw0.x, x0, x1) + lam_q4_u32_dot(qw0.y, x2, x3);
-        sum0 = fma(d0, float(sbi0.x), fma(x_sum, float(sbi0.y), sum0));
-
-        if (has1) {
-            float d1 = lam_q4_u32_dot(qw1.x, x0, x1) + lam_q4_u32_dot(qw1.y, x2, x3);
-            sum1 = fma(d1, float(sbi1.x), fma(x_sum, float(sbi1.y), sum1));
-        }
-    }
-
-    sum0 = simd_sum(sum0);
-    sum1 = simd_sum(sum1);
-
-    if (lane == 0u) {
-        ulong out_base = ulong(r) * ulong(p.out_features);
-        bool has_bias = (p.flags & 1u) != 0u;
-        bool has_res = (p.flags & 2u) != 0u;
-        out[out_base + ulong(o0)] =
-            sum0 + (has_bias ? bias[o0] : 0.0f) + (has_res ? residual[out_base + ulong(o0)] : 0.0f);
-        if (has1) {
-            out[out_base + ulong(o1)] =
-                sum1 + (has_bias ? bias[o1] : 0.0f) + (has_res ? residual[out_base + ulong(o1)] : 0.0f);
-        }
-    }"#;
-    }
-}
-
-#[doc("Exact-ABI Apple Silicon Metal fused Gate+Up+SiLU Q4G64 GEMV (drop-in for SIPHON_METAL_JIT_DIR).")]
-#[occupancy(min_blocks = 4, max_spills = 0)]
-kernel siphon_fused_gate_up_silu_q4_g64<B: dim = 1, I: dim = 4096, K: dim = 2048>(
-    act x: Tensor<[B, K], f32>,
-    weight gate_qs: Tensor<[I, K], int4_g64>,
-    weight gate_sb: Tensor<[I, 64], f16>,
-    weight up_qs: Tensor<[I, K], int4_g64>,
-    weight up_sb: Tensor<[I, 64], f16>,
-    out out: Tensor<[B, I], f32>,
-    param rows: u32,
-    param in_features: u32,
-    param intermediate_size: u32,
-    param groups_per_row: u32,
-) {
-    grid (ceil_div(I, 8), B, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
         tile: (8, 1, 64),
         split_k: 1,
         vec_bytes: 16,
         unroll: 2,
         load: cached_ca,
-        stages: 2,
-        preload: 1,
+        stages: 1,
+        preload: 0,
         reduce: warp,
         mma: none,
     }
 
-    intrinsic metal {
-        helper r#"static inline float lam_silu_f32(float x) {
-    return x / (1.0f + exp(-x));
+    epilogue {
+        bias_add();
+        add_residual();
+    }
 }
 
-static inline float lam_q4_u32_dot(uint w, float4 xa, float4 xb) {
-    float4 qa = float4(
-        float(w & 0x0Fu),
-        float((w >> 4u) & 0x0Fu),
-        float((w >> 8u) & 0x0Fu),
-        float((w >> 12u) & 0x0Fu)
+#[doc("Pure declarative fused Gate+Up+SiLU Group-64 affine 4-bit GEMV (F32 activations/output).")]
+#[occupancy(min_blocks = 4, max_spills = 0)]
+kernel siphon_fused_gate_up_silu_q4_g64 {
+    op swiglu_fused(
+        hidden = 2048,
+        intermediate = 4096,
+        weight = int4_g64,
+        act = f32,
+        out = f32,
     );
-    float4 qb = float4(
-        float((w >> 16u) & 0x0Fu),
-        float((w >> 20u) & 0x0Fu),
-        float((w >> 24u) & 0x0Fu),
-        float(w >> 28u)
-    );
-    return dot(xa, qa) + dot(xb, qb);
-}"#;
-        body r#"    uint r = tgid.y;
-    if (r >= p.rows) {
-        return;
-    }
-    uint o = tgid.x * 8u + sg;
-    if (o >= p.intermediate_size) {
-        return;
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 2,
+        tile: (8, 1, 64),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 2,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
     }
 
-    uint u2_per_row = p.groups_per_row << 2;
-    device const float4 *x4 = (device const float4 *)(x + ulong(r) * ulong(p.in_features));
-    device const uint2 *gqs = ((device const uint2 *)gate_qs) + ulong(o) * ulong(u2_per_row);
-    device const uint2 *uqs = ((device const uint2 *)up_qs) + ulong(o) * ulong(u2_per_row);
-    device const half2 *gsb = ((device const half2 *)gate_sb) + ulong(o) * ulong(p.groups_per_row);
-    device const half2 *usb = ((device const half2 *)up_sb) + ulong(o) * ulong(p.groups_per_row);
-
-    float g_sum = 0.0f;
-    float u_sum = 0.0f;
-
-    uint v = lane;
-    for (; v + 32u < u2_per_row; v += 64u) {
-        uint v_b = v + 32u;
-        uint xb_a = v << 2;
-        uint xb_b = v_b << 2;
-        float4 x0_a = x4[xb_a + 0u];
-        float4 x1_a = x4[xb_a + 1u];
-        float4 x2_a = x4[xb_a + 2u];
-        float4 x3_a = x4[xb_a + 3u];
-        float4 x0_b = x4[xb_b + 0u];
-        float4 x1_b = x4[xb_b + 1u];
-        float4 x2_b = x4[xb_b + 2u];
-        float4 x3_b = x4[xb_b + 3u];
-
-        uint g_a = v >> 2;
-        uint g_b = v_b >> 2;
-        uint2 gqw_a = gqs[v];
-        uint2 gqw_b = gqs[v_b];
-        uint2 uqw_a = uqs[v];
-        uint2 uqw_b = uqs[v_b];
-        half2 gsb_a = gsb[g_a];
-        half2 gsb_b = gsb[g_b];
-        half2 usb_a = usb[g_a];
-        half2 usb_b = usb[g_b];
-
-        float4 xs_a = (x0_a + x1_a) + (x2_a + x3_a);
-        float xsum_a = (xs_a.x + xs_a.y) + (xs_a.z + xs_a.w);
-        float4 xs_b = (x0_b + x1_b) + (x2_b + x3_b);
-        float xsum_b = (xs_b.x + xs_b.y) + (xs_b.z + xs_b.w);
-
-        float gd_a = lam_q4_u32_dot(gqw_a.x, x0_a, x1_a) + lam_q4_u32_dot(gqw_a.y, x2_a, x3_a);
-        float gd_b = lam_q4_u32_dot(gqw_b.x, x0_b, x1_b) + lam_q4_u32_dot(gqw_b.y, x2_b, x3_b);
-        g_sum = fma(gd_a, float(gsb_a.x), fma(xsum_a, float(gsb_a.y), g_sum));
-        g_sum = fma(gd_b, float(gsb_b.x), fma(xsum_b, float(gsb_b.y), g_sum));
-
-        float ud_a = lam_q4_u32_dot(uqw_a.x, x0_a, x1_a) + lam_q4_u32_dot(uqw_a.y, x2_a, x3_a);
-        float ud_b = lam_q4_u32_dot(uqw_b.x, x0_b, x1_b) + lam_q4_u32_dot(uqw_b.y, x2_b, x3_b);
-        u_sum = fma(ud_a, float(usb_a.x), fma(xsum_a, float(usb_a.y), u_sum));
-        u_sum = fma(ud_b, float(usb_b.x), fma(xsum_b, float(usb_b.y), u_sum));
-    }
-    for (; v < u2_per_row; v += 32u) {
-        uint xbase = v << 2;
-        float4 x0 = x4[xbase + 0u];
-        float4 x1 = x4[xbase + 1u];
-        float4 x2 = x4[xbase + 2u];
-        float4 x3 = x4[xbase + 3u];
-        uint g = v >> 2;
-
-        uint2 gqw = gqs[v];
-        uint2 uqw = uqs[v];
-        half2 gsbi = gsb[g];
-        half2 usbi = usb[g];
-
-        float4 xs = (x0 + x1) + (x2 + x3);
-        float x_sum = (xs.x + xs.y) + (xs.z + xs.w);
-
-        float gd = lam_q4_u32_dot(gqw.x, x0, x1) + lam_q4_u32_dot(gqw.y, x2, x3);
-        g_sum = fma(gd, float(gsbi.x), fma(x_sum, float(gsbi.y), g_sum));
-
-        float ud = lam_q4_u32_dot(uqw.x, x0, x1) + lam_q4_u32_dot(uqw.y, x2, x3);
-        u_sum = fma(ud, float(usbi.x), fma(x_sum, float(usbi.y), u_sum));
-    }
-
-    g_sum = simd_sum(g_sum);
-    u_sum = simd_sum(u_sum);
-
-    if (lane == 0u) {
-        out[ulong(r) * ulong(p.intermediate_size) + ulong(o)] = lam_silu_f32(g_sum) * u_sum;
-    }"#;
+    epilogue {
+        silu_mul_gate();
     }
 }

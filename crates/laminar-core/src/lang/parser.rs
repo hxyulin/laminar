@@ -404,6 +404,7 @@ impl Parser {
         self.expect(&TokenKind::LBrace)?;
 
         let mut op_body: Option<KernelBody> = None;
+        let mut fallback_op: Option<Box<KernelBody>> = None;
         let mut grid_exprs: Option<[DimExpr; 3]> = None;
         let mut smem: Option<usize> = None;
         let mut uses_preludes: Vec<String> = Vec::new();
@@ -425,6 +426,22 @@ impl Parser {
                         ));
                     }
                     op_body = Some(self.parse_op_decl()?);
+                }
+                "fallback" => {
+                    let (next_kw, next_span) = self.expect_ident("`op` after `fallback`")?;
+                    if next_kw != "op" {
+                        return Err(ParseError::new(
+                            next_span,
+                            format!("expected `op` after `fallback`, found `{next_kw}`"),
+                        ));
+                    }
+                    if fallback_op.is_some() {
+                        return Err(ParseError::new(
+                            kw_span,
+                            format!("duplicate `fallback op` declaration in kernel `{name}`"),
+                        ));
+                    }
+                    fallback_op = Some(Box::new(self.parse_op_decl()?));
                 }
                 "uses" => {
                     loop {
@@ -606,6 +623,7 @@ impl Parser {
                     targets,
                     uses_preludes,
                     preludes: BTreeMap::new(),
+                    fallback_op,
                     doc: attrs.op_doc.unwrap_or_default(),
                 })
             }
@@ -1511,6 +1529,7 @@ impl Parser {
         let mut eps = None;
         let mut one_plus_weight = None;
         let mut residual_add = None;
+        let mut act = None;
 
         while !self.at(&TokenKind::RParen) {
             let (field, fspan) = self.expect_ident("rms_norm field")?;
@@ -1530,6 +1549,7 @@ impl Parser {
                     "residual_add",
                     fspan,
                 )?,
+                "act" => set_once(&mut act, self.expect_encoding()?, "act", fspan)?,
                 other => {
                     return Err(ParseError::new(
                         fspan,
@@ -1549,6 +1569,7 @@ impl Parser {
             eps: eps.unwrap_or(1e-6),
             one_plus_weight: one_plus_weight.unwrap_or(false),
             residual_add: residual_add.unwrap_or(false),
+            act_enc: act,
         })
     }
 

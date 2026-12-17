@@ -375,6 +375,9 @@ pub enum KernelBody {
         one_plus_weight: bool,
         /// Fuses `x[i] += residual[i]` prior to normalization.
         residual_add: bool,
+        /// Optional input/weight activation encoding (`None` defaults to `Bf16`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        act_enc: Option<QuantEncoding>,
     },
     /// Fused dual-projection SwiGLU (`silu(x @ W_gate^T) * (x @ W_up^T)`).
     SwiGluFused {
@@ -833,7 +836,8 @@ impl KernelBody {
             | Self::SwiGluFused { weight_enc, .. }
             | Self::MoeCombine { weight_enc, .. }
             | Self::EmbedLookup { weight_enc, .. } => *weight_enc,
-            Self::RmsNorm { .. } | Self::AttentionPrefill { .. } => QuantEncoding::Bf16,
+            Self::RmsNorm { act_enc, .. } => act_enc.unwrap_or(QuantEncoding::Bf16),
+            Self::AttentionPrefill { .. } => QuantEncoding::Bf16,
             Self::AttentionDecode { kv_enc, .. }
             | Self::MlaDecode { kv_enc, .. }
             | Self::RopeQkNormKvWrite { kv_enc, .. } => *kv_enc,

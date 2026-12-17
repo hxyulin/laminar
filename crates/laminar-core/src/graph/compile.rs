@@ -1617,6 +1617,7 @@ fn lower_node_to_kernel(
                 eps: *eps,
                 one_plus_weight: *one_plus_weight,
                 residual_add: false,
+                act_enc: None,
             };
             Some((
                 name.clone(),
@@ -1642,6 +1643,7 @@ fn lower_node_to_kernel(
                 eps: *eps,
                 one_plus_weight: *one_plus_weight,
                 residual_add: true,
+                act_enc: None,
             };
             Some((
                 name.clone(),
@@ -1675,6 +1677,7 @@ fn lower_node_to_kernel(
                 eps: *eps,
                 one_plus_weight: *one_plus_weight,
                 residual_add: false,
+                act_enc: None,
             };
             Some((
                 name.clone(),
