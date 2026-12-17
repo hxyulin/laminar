@@ -6,11 +6,11 @@
 use std::fmt::Write as _;
 
 use crate::dsl::{
-    ArgRole, CustomKernelOp, EpilogueOp, IndexExpr, InlineTarget, KReductionOrder, KernelArgSpec,
-    KernelBody, KernelProgram, L2Swizzle, LoadPolicy, MemLayout, MmaInst, OccupancyContract,
-    PdlPolicy, PdlTrigger, QuantEncoding, ReduceScope, StagingMode, TileBinaryOp, TileDomain,
-    TileExpr, TileParam, TileProgramSpec, TileReduceKind, TileSchedule, TileStmt, TileStoreOp,
-    TileUnaryOp, TuneSpace, WarpSpecialize,
+    ArgRole, ContractGeometry, ContractSpec, CustomKernelOp, EpilogueOp, IndexExpr, InlineTarget,
+    KReductionOrder, KernelArgSpec, KernelBody, KernelProgram, L2Swizzle, LoadPolicy, MemLayout,
+    MmaInst, OccupancyContract, PdlPolicy, PdlTrigger, QuantEncoding, ReduceScope, StagingMode,
+    TileBinaryOp, TileDomain, TileExpr, TileParam, TileProgramSpec, TileReduceKind, TileSchedule,
+    TileStmt, TileStoreOp, TileUnaryOp, TuneSpace, WarpSpecialize,
 };
 
 use super::{
@@ -80,6 +80,10 @@ pub fn format_programs(programs: &[KernelProgram]) -> String {
     out
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Formats kernel attributes and dispatches TileProgram, Contract, Custom, and standard op bodies."
+)]
 fn write_program(out: &mut String, program: &KernelProgram) {
     if !program.description.is_empty() {
         let _ = writeln!(
@@ -111,6 +115,26 @@ fn write_program(out: &mut String, program: &KernelProgram) {
             write_tile_program_body(out, tp);
             let default_sched =
                 tp.default_schedule(program.schedule.pdl, program.schedule.occupancy);
+            if program.schedule != default_sched {
+                out.push('\n');
+                write_schedule(out, &program.schedule, true);
+            }
+            if !program.epilogue.is_empty() {
+                out.push('\n');
+                write_epilogue(out, &program.epilogue);
+            }
+            if let Some(tune) = &program.tune_space
+                && !tune.is_empty()
+            {
+                out.push('\n');
+                write_tune_space(out, tune);
+            }
+        }
+        KernelBody::Contract(contract) => {
+            write_contract_header(out, &program.name, contract);
+            write_contract_body(out, contract);
+            let default_sched =
+                contract.default_schedule(program.schedule.pdl, program.schedule.occupancy);
             if program.schedule != default_sched {
                 out.push('\n');
                 write_schedule(out, &program.schedule, true);
@@ -954,6 +978,7 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             out.push_str("    );\n");
         }
         KernelBody::TileProgram(_) => unreachable!("TileProgram body handled separately"),
+        KernelBody::Contract(_) => unreachable!("Contract body handled separately"),
         KernelBody::Custom(_) => unreachable!("Custom body handled separately"),
     }
 }
@@ -1350,7 +1375,22 @@ fn write_tile_program_header(out: &mut String, name: &str, tp: &TileProgramSpec)
         return;
     }
     let _ = writeln!(out, "kernel {name}(");
-    for p in &tp.params {
+    write_tile_params(out, &tp.params);
+    out.push_str(") {\n");
+}
+
+fn write_contract_header(out: &mut String, name: &str, contract: &ContractSpec) {
+    if contract.extra_params.is_empty() {
+        let _ = writeln!(out, "kernel {name} {{");
+        return;
+    }
+    let _ = writeln!(out, "kernel {name}(");
+    write_tile_params(out, &contract.extra_params);
+    out.push_str(") {\n");
+}
+
+fn write_tile_params(out: &mut String, params: &[TileParam]) {
+    for p in params {
         match p {
             TileParam::Buffer {
                 name,
@@ -1379,7 +1419,50 @@ fn write_tile_program_header(out: &mut String, name: &str, tp: &TileProgramSpec)
             }
         }
     }
-    out.push_str(") {\n");
+}
+
+fn write_contract_body(out: &mut String, contract: &ContractSpec) {
+    let _ = writeln!(out, "    contract {}(", contract.geometry.keyword());
+    match contract.geometry {
+        ContractGeometry::DenseGemv { m, k } => {
+            let _ = writeln!(out, "        m = {m},");
+            let _ = writeln!(out, "        k = {k},");
+        }
+        ContractGeometry::GroupedMoeGateUp {
+            hidden,
+            intermediate,
+            top_k,
+        }
+        | ContractGeometry::GroupedMoeDownCombine {
+            hidden,
+            intermediate,
+            top_k,
+        } => {
+            let _ = writeln!(out, "        hidden = {hidden},");
+            let _ = writeln!(out, "        intermediate = {intermediate},");
+            let _ = writeln!(out, "        top_k = {top_k},");
+        }
+        ContractGeometry::TiledGemm { m, n, k } => {
+            let _ = writeln!(out, "        m = {m},");
+            let _ = writeln!(out, "        n = {n},");
+            let _ = writeln!(out, "        k = {k},");
+        }
+    }
+    let _ = writeln!(out, "        weight = {},", contract.weight_enc);
+    let _ = writeln!(out, "        act = {},", contract.act_enc);
+    let _ = writeln!(out, "        out = {},", contract.out_enc);
+    if let Some(re) = contract.round_expert {
+        let _ = writeln!(out, "        round_expert = {re},");
+    }
+    if let Some(epi) = &contract.epilogue {
+        out.push_str("    ) {\n");
+        out.push_str("        epilogue {\n");
+        let _ = writeln!(out, "            {}", format_tile_expr(epi, 0));
+        out.push_str("        }\n");
+        out.push_str("    }\n");
+    } else {
+        out.push_str("    );\n");
+    }
 }
 
 const fn format_tile_scalar_enc(enc: QuantEncoding) -> &'static str {

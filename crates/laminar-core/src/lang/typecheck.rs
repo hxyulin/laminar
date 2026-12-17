@@ -518,6 +518,7 @@ fn infer_stmt_types(
                 let kernel_args: Option<Vec<crate::dsl::KernelArgSpec>> = match &kernel.body {
                     KernelBody::Custom(custom) => Some(custom.args.clone()),
                     KernelBody::TileProgram(tp) => Some(tp.to_cuda_abi().0),
+                    KernelBody::Contract(c) => Some(c.to_cuda_abi().0),
                     _ => None,
                 };
                 if let Some(kargs) = kernel_args {

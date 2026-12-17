@@ -1592,6 +1592,27 @@ fn workload_for_body(
                 extra_reduce_us: if tp.has_reduction() { 0.4 } else { 0.0 },
             }
         }
+        KernelBody::Contract(c) => {
+            #[expect(
+                clippy::cast_sign_loss,
+                reason = "estimate_bytes() and estimate_flops() are clamped to >= 64.0."
+            )]
+            let total_bytes = c.estimate_bytes().max(64.0) as u64;
+            #[expect(
+                clippy::cast_sign_loss,
+                reason = "estimate_flops() is clamped to >= 64.0."
+            )]
+            let flops = c.estimate_flops().max(64.0) as u64;
+            let grid = c.default_grid(schedule);
+            BodyWorkload {
+                grid_dims: grid,
+                bytes_read: total_bytes,
+                bytes_written: (total_bytes / 16).max(64),
+                flops,
+                est_regs: schedule.occupancy.max_registers.unwrap_or(48),
+                extra_reduce_us: 0.2,
+            }
+        }
         KernelBody::Custom(custom) => {
             let gx = custom.grid_expr[0].max(1);
             let gy = custom.grid_expr[1].max(1);

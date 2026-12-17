@@ -625,6 +625,9 @@ fn emit_metal_body(
         KernelBody::TileProgram(tp) => {
             super::lower_tile_metal::emit_tile_program_metal(src, entry_symbol, tp, program)
         }
+        KernelBody::Contract(c) => {
+            super::lower_contract_metal::emit_contract_metal(src, entry_symbol, c, program)
+        }
         KernelBody::Custom(custom) => {
             if custom.resolve_target(TargetArch::Metal).is_none()
                 && let Some(fallback) = &custom.fallback_op

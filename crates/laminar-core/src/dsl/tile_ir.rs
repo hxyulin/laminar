@@ -752,6 +752,593 @@ impl TileProgramSpec {
         encs
     }
 
+    /// Constructs the exact 4-arg Inkling 2 `round_normed_bf16` RMSNorm [`TileProgramSpec`].
+    #[must_use]
+    pub fn rms_norm_round_bf16(hidden: usize, one_plus_weight: bool) -> Self {
+        let hidden_i64 = i64::try_from(hidden).unwrap_or(i64::MAX);
+        let scale = if one_plus_weight {
+            TileExpr::binary(
+                TileBinaryOp::Add,
+                TileExpr::ConstF32(1.0),
+                TileExpr::Var("w".to_owned()),
+            )
+        } else {
+            TileExpr::Var("w".to_owned())
+        };
+        let normed_bf16 = TileExpr::unary(
+            TileUnaryOp::RoundTo(QuantEncoding::Bf16),
+            TileExpr::binary(
+                TileBinaryOp::Mul,
+                TileExpr::Var("xv".to_owned()),
+                TileExpr::Var("inv_rms".to_owned()),
+            ),
+        );
+        Self {
+            params: vec![
+                TileParam::Buffer {
+                    name: "x".to_owned(),
+                    role: ArgRole::ActivationIn,
+                    encoding: QuantEncoding::Bf16,
+                    read_only: true,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                },
+                TileParam::Buffer {
+                    name: "weight".to_owned(),
+                    role: ArgRole::ReadOnlyWeight,
+                    encoding: QuantEncoding::Bf16,
+                    read_only: true,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                },
+                TileParam::Buffer {
+                    name: "out".to_owned(),
+                    role: ArgRole::Output,
+                    encoding: QuantEncoding::Bf16,
+                    read_only: false,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                },
+                TileParam::Scalar {
+                    name: "eps".to_owned(),
+                    encoding: QuantEncoding::F32,
+                },
+            ],
+            domain: TileDomain::RowParallel {
+                rows: IndexExpr::GridRows,
+                width: IndexExpr::Const(hidden_i64),
+            },
+            stmts: vec![
+                TileStmt::Let {
+                    name: "xv".to_owned(),
+                    mutable: false,
+                    expr: TileExpr::load_tile(
+                        "x",
+                        IndexExpr::mul_expr(IndexExpr::Row, IndexExpr::Const(hidden_i64)),
+                    ),
+                },
+                TileStmt::Let {
+                    name: "inv_rms".to_owned(),
+                    mutable: false,
+                    expr: TileExpr::unary(
+                        TileUnaryOp::Rsqrt,
+                        TileExpr::binary(
+                            TileBinaryOp::Add,
+                            TileExpr::mean(TileExpr::binary(
+                                TileBinaryOp::Mul,
+                                TileExpr::Var("xv".to_owned()),
+                                TileExpr::Var("xv".to_owned()),
+                            )),
+                            TileExpr::Param("eps".to_owned()),
+                        ),
+                    ),
+                },
+                TileStmt::Let {
+                    name: "w".to_owned(),
+                    mutable: false,
+                    expr: TileExpr::load_tile("weight", IndexExpr::Const(0)),
+                },
+                TileStmt::Store {
+                    buf: "out".to_owned(),
+                    base: IndexExpr::mul_expr(IndexExpr::Row, IndexExpr::Const(hidden_i64)),
+                    value: TileExpr::binary(TileBinaryOp::Mul, normed_bf16, scale),
+                    op: TileStoreOp::Assign,
+                },
+            ],
+        }
+    }
+
+    /// Constructs the exact 7-arg Qwen 4 grouped RMSNorm [`TileProgramSpec`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Constructs exact 7-arg Qwen 4 grouped RMSNorm TileProgramSpec."
+    )]
+    #[must_use]
+    pub fn rms_norm_grouped(one_plus_weight: bool) -> Self {
+        let scale = if one_plus_weight {
+            TileExpr::binary(
+                TileBinaryOp::Add,
+                TileExpr::ConstF32(1.0),
+                TileExpr::Var("wt".to_owned()),
+            )
+        } else {
+            TileExpr::Var("wt".to_owned())
+        };
+        let row_base =
+            IndexExpr::mul_expr(IndexExpr::Row, IndexExpr::Param("group_size".to_owned()));
+        let w_base = IndexExpr::modulo(row_base.clone(), IndexExpr::Param("weight_len".to_owned()));
+        Self {
+            params: vec![
+                TileParam::Buffer {
+                    name: "x".to_owned(),
+                    role: ArgRole::ActivationIn,
+                    encoding: QuantEncoding::Bf16,
+                    read_only: true,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                },
+                TileParam::Buffer {
+                    name: "w".to_owned(),
+                    role: ArgRole::ReadOnlyWeight,
+                    encoding: QuantEncoding::Bf16,
+                    read_only: true,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                },
+                TileParam::Buffer {
+                    name: "out".to_owned(),
+                    role: ArgRole::Output,
+                    encoding: QuantEncoding::Bf16,
+                    read_only: false,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                },
+                TileParam::Scalar {
+                    name: "total_groups".to_owned(),
+                    encoding: QuantEncoding::I32,
+                },
+                TileParam::Scalar {
+                    name: "group_size".to_owned(),
+                    encoding: QuantEncoding::I32,
+                },
+                TileParam::Scalar {
+                    name: "weight_len".to_owned(),
+                    encoding: QuantEncoding::I32,
+                },
+                TileParam::Scalar {
+                    name: "eps".to_owned(),
+                    encoding: QuantEncoding::F32,
+                },
+            ],
+            domain: TileDomain::RowParallel {
+                rows: IndexExpr::Param("total_groups".to_owned()),
+                width: IndexExpr::Param("group_size".to_owned()),
+            },
+            stmts: vec![
+                TileStmt::Let {
+                    name: "wt".to_owned(),
+                    mutable: false,
+                    expr: TileExpr::load_tile("w", w_base),
+                },
+                TileStmt::Let {
+                    name: "xv".to_owned(),
+                    mutable: false,
+                    expr: TileExpr::load_tile("x", row_base.clone()),
+                },
+                TileStmt::Let {
+                    name: "inv_rms".to_owned(),
+                    mutable: false,
+                    expr: TileExpr::unary(
+                        TileUnaryOp::Rsqrt,
+                        TileExpr::binary(
+                            TileBinaryOp::Add,
+                            TileExpr::mean(TileExpr::binary(
+                                TileBinaryOp::Mul,
+                                TileExpr::Var("xv".to_owned()),
+                                TileExpr::Var("xv".to_owned()),
+                            )),
+                            TileExpr::Param("eps".to_owned()),
+                        ),
+                    ),
+                },
+                TileStmt::Store {
+                    buf: "out".to_owned(),
+                    base: row_base,
+                    value: TileExpr::binary(
+                        TileBinaryOp::Mul,
+                        TileExpr::binary(
+                            TileBinaryOp::Mul,
+                            TileExpr::Var("xv".to_owned()),
+                            TileExpr::Var("inv_rms".to_owned()),
+                        ),
+                        scale,
+                    ),
+                    op: TileStoreOp::Assign,
+                },
+            ],
+        }
+    }
+
+    /// Constructs the exact 6-arg Qwen 4 Hyper-Connections broadcast-inject [`TileProgramSpec`].
+    #[must_use]
+    pub fn hc_inject(act_enc: QuantEncoding) -> Self {
+        let pair_idx = IndexExpr::add_expr(
+            IndexExpr::mul_expr(IndexExpr::Row, IndexExpr::Param("hc_count".to_owned())),
+            IndexExpr::Group,
+        );
+        let h_base = IndexExpr::mul_expr(pair_idx.clone(), IndexExpr::Param("hidden".to_owned()));
+        let b_base = IndexExpr::mul_expr(IndexExpr::Row, IndexExpr::Param("hidden".to_owned()));
+        Self {
+            params: vec![
+                TileParam::Buffer {
+                    name: "hyper".to_owned(),
+                    role: ArgRole::State,
+                    encoding: act_enc,
+                    read_only: false,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                },
+                TileParam::Buffer {
+                    name: "block_out".to_owned(),
+                    role: ArgRole::ActivationIn,
+                    encoding: act_enc,
+                    read_only: true,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                },
+                TileParam::Buffer {
+                    name: "inj_w".to_owned(),
+                    role: ArgRole::ActivationIn,
+                    encoding: QuantEncoding::F32,
+                    read_only: true,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                },
+                TileParam::Scalar {
+                    name: "rows".to_owned(),
+                    encoding: QuantEncoding::I32,
+                },
+                TileParam::Scalar {
+                    name: "hidden".to_owned(),
+                    encoding: QuantEncoding::I32,
+                },
+                TileParam::Scalar {
+                    name: "hc_count".to_owned(),
+                    encoding: QuantEncoding::I32,
+                },
+            ],
+            domain: TileDomain::GroupRowParallel {
+                rows: IndexExpr::Param("rows".to_owned()),
+                groups: IndexExpr::Param("hc_count".to_owned()),
+                group_width: IndexExpr::Param("hidden".to_owned()),
+            },
+            stmts: vec![
+                TileStmt::Let {
+                    name: "iw".to_owned(),
+                    mutable: false,
+                    expr: TileExpr::load_scalar("inj_w", pair_idx),
+                },
+                TileStmt::Let {
+                    name: "b".to_owned(),
+                    mutable: false,
+                    expr: TileExpr::load_tile("block_out", b_base),
+                },
+                TileStmt::Store {
+                    buf: "hyper".to_owned(),
+                    base: h_base,
+                    value: TileExpr::binary(
+                        TileBinaryOp::Mul,
+                        TileExpr::Var("b".to_owned()),
+                        TileExpr::Var("iw".to_owned()),
+                    ),
+                    op: TileStoreOp::AddAssign,
+                },
+            ],
+        }
+    }
+
+    /// Constructs the exact 10-arg Qwen 4 fused HC inject + `(1+w)` RMSNorm [`TileProgramSpec`]
+    /// with automatic `norm_w` preload ahead of `pdl_wait()`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Constructs exact 10-arg Qwen 4 fused HC inject + RMSNorm TileProgramSpec."
+    )]
+    #[must_use]
+    pub fn hc_inject_rms_norm_1p(act_enc: QuantEncoding) -> Self {
+        let pair_idx = IndexExpr::add_expr(
+            IndexExpr::mul_expr(IndexExpr::Row, IndexExpr::Param("hc_count".to_owned())),
+            IndexExpr::Group,
+        );
+        let h_base = IndexExpr::mul_expr(pair_idx.clone(), IndexExpr::Param("hidden".to_owned()));
+        let b_base = IndexExpr::mul_expr(IndexExpr::Row, IndexExpr::Param("hidden".to_owned()));
+        let w_base = IndexExpr::modulo(
+            IndexExpr::mul_expr(IndexExpr::Group, IndexExpr::Param("hidden".to_owned())),
+            IndexExpr::Param("weight_len".to_owned()),
+        );
+        Self {
+            params: vec![
+                TileParam::Buffer {
+                    name: "hyper".to_owned(),
+                    role: ArgRole::State,
+                    encoding: act_enc,
+                    read_only: false,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                },
+                TileParam::Buffer {
+                    name: "block_out".to_owned(),
+                    role: ArgRole::ActivationIn,
+                    encoding: act_enc,
+                    read_only: true,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                },
+                TileParam::Buffer {
+                    name: "inj_w".to_owned(),
+                    role: ArgRole::ActivationIn,
+                    encoding: QuantEncoding::F32,
+                    read_only: true,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                },
+                TileParam::Buffer {
+                    name: "norm_w".to_owned(),
+                    role: ArgRole::ReadOnlyWeight,
+                    encoding: act_enc,
+                    read_only: true,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                },
+                TileParam::Buffer {
+                    name: "hyper_normed".to_owned(),
+                    role: ArgRole::Output,
+                    encoding: act_enc,
+                    read_only: false,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                },
+                TileParam::Scalar {
+                    name: "rows".to_owned(),
+                    encoding: QuantEncoding::I32,
+                },
+                TileParam::Scalar {
+                    name: "hidden".to_owned(),
+                    encoding: QuantEncoding::I32,
+                },
+                TileParam::Scalar {
+                    name: "hc_count".to_owned(),
+                    encoding: QuantEncoding::I32,
+                },
+                TileParam::Scalar {
+                    name: "weight_len".to_owned(),
+                    encoding: QuantEncoding::I32,
+                },
+                TileParam::Scalar {
+                    name: "eps".to_owned(),
+                    encoding: QuantEncoding::F32,
+                },
+            ],
+            domain: TileDomain::GroupRowParallel {
+                rows: IndexExpr::Param("rows".to_owned()),
+                groups: IndexExpr::Param("hc_count".to_owned()),
+                group_width: IndexExpr::Param("hidden".to_owned()),
+            },
+            stmts: vec![
+                TileStmt::Let {
+                    name: "w".to_owned(),
+                    mutable: false,
+                    expr: TileExpr::load_tile("norm_w", w_base),
+                },
+                TileStmt::Let {
+                    name: "iw".to_owned(),
+                    mutable: false,
+                    expr: TileExpr::load_scalar("inj_w", pair_idx),
+                },
+                TileStmt::Let {
+                    name: "h".to_owned(),
+                    mutable: false,
+                    expr: TileExpr::load_tile("hyper", h_base.clone()),
+                },
+                TileStmt::Let {
+                    name: "b".to_owned(),
+                    mutable: false,
+                    expr: TileExpr::load_tile("block_out", b_base),
+                },
+                TileStmt::Let {
+                    name: "nh".to_owned(),
+                    mutable: false,
+                    expr: TileExpr::unary(
+                        TileUnaryOp::RoundTo(act_enc),
+                        TileExpr::fma(
+                            TileExpr::Var("b".to_owned()),
+                            TileExpr::Var("iw".to_owned()),
+                            TileExpr::Var("h".to_owned()),
+                        ),
+                    ),
+                },
+                TileStmt::Store {
+                    buf: "hyper".to_owned(),
+                    base: h_base.clone(),
+                    value: TileExpr::Var("nh".to_owned()),
+                    op: TileStoreOp::Assign,
+                },
+                TileStmt::Let {
+                    name: "inv_rms".to_owned(),
+                    mutable: false,
+                    expr: TileExpr::unary(
+                        TileUnaryOp::Rsqrt,
+                        TileExpr::binary(
+                            TileBinaryOp::Add,
+                            TileExpr::mean(TileExpr::binary(
+                                TileBinaryOp::Mul,
+                                TileExpr::Var("nh".to_owned()),
+                                TileExpr::Var("nh".to_owned()),
+                            )),
+                            TileExpr::Param("eps".to_owned()),
+                        ),
+                    ),
+                },
+                TileStmt::Store {
+                    buf: "hyper_normed".to_owned(),
+                    base: h_base,
+                    value: TileExpr::binary(
+                        TileBinaryOp::Mul,
+                        TileExpr::binary(
+                            TileBinaryOp::Mul,
+                            TileExpr::Var("nh".to_owned()),
+                            TileExpr::Var("inv_rms".to_owned()),
+                        ),
+                        TileExpr::binary(
+                            TileBinaryOp::Add,
+                            TileExpr::ConstF32(1.0),
+                            TileExpr::Var("w".to_owned()),
+                        ),
+                    ),
+                    op: TileStoreOp::Assign,
+                },
+            ],
+        }
+    }
+
+    /// Constructs the exact 7-arg Hyper-Connections up-mix + fused `(1+w)` RMSNorm [`TileProgramSpec`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Constructs exact 7-arg Hyper-Connections up-mix + RMSNorm TileProgramSpec."
+    )]
+    #[must_use]
+    pub fn hc_up_mix(streams: usize, act_enc: QuantEncoding) -> Self {
+        let streams_i64 = i64::try_from(streams).unwrap_or(i64::MAX);
+        let pair_idx = IndexExpr::add_expr(
+            IndexExpr::mul_expr(IndexExpr::Row, IndexExpr::Const(streams_i64)),
+            IndexExpr::LoopVar("s".to_owned()),
+        );
+        let h_base = IndexExpr::mul_expr(pair_idx.clone(), IndexExpr::Param("hidden".to_owned()));
+        let out_base = IndexExpr::mul_expr(IndexExpr::Row, IndexExpr::Param("hidden".to_owned()));
+        Self {
+            params: vec![
+                TileParam::Buffer {
+                    name: "hyper".to_owned(),
+                    role: ArgRole::ActivationIn,
+                    encoding: act_enc,
+                    read_only: true,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                },
+                TileParam::Buffer {
+                    name: "h_pre".to_owned(),
+                    role: ArgRole::ActivationIn,
+                    encoding: QuantEncoding::F32,
+                    read_only: true,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                },
+                TileParam::Buffer {
+                    name: "norm_w".to_owned(),
+                    role: ArgRole::ReadOnlyWeight,
+                    encoding: act_enc,
+                    read_only: true,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                },
+                TileParam::Buffer {
+                    name: "out_norm".to_owned(),
+                    role: ArgRole::Output,
+                    encoding: act_enc,
+                    read_only: false,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                },
+                TileParam::Scalar {
+                    name: "rows".to_owned(),
+                    encoding: QuantEncoding::I32,
+                },
+                TileParam::Scalar {
+                    name: "hidden".to_owned(),
+                    encoding: QuantEncoding::I32,
+                },
+                TileParam::Scalar {
+                    name: "eps".to_owned(),
+                    encoding: QuantEncoding::F32,
+                },
+            ],
+            domain: TileDomain::RowParallel {
+                rows: IndexExpr::Param("rows".to_owned()),
+                width: IndexExpr::Param("hidden".to_owned()),
+            },
+            stmts: vec![
+                TileStmt::Let {
+                    name: "w".to_owned(),
+                    mutable: false,
+                    expr: TileExpr::load_tile("norm_w", IndexExpr::Const(0)),
+                },
+                TileStmt::Let {
+                    name: "m".to_owned(),
+                    mutable: true,
+                    expr: TileExpr::ConstF32(0.0),
+                },
+                TileStmt::ForUnroll {
+                    var: "s".to_owned(),
+                    bound: IndexExpr::Const(streams_i64),
+                    body: vec![
+                        TileStmt::Let {
+                            name: "hs".to_owned(),
+                            mutable: false,
+                            expr: TileExpr::load_tile("hyper", h_base),
+                        },
+                        TileStmt::Let {
+                            name: "hp".to_owned(),
+                            mutable: false,
+                            expr: TileExpr::load_scalar("h_pre", pair_idx),
+                        },
+                        TileStmt::Assign {
+                            name: "m".to_owned(),
+                            expr: TileExpr::fma(
+                                TileExpr::Var("hs".to_owned()),
+                                TileExpr::Var("hp".to_owned()),
+                                TileExpr::Var("m".to_owned()),
+                            ),
+                            op: TileStoreOp::Assign,
+                        },
+                    ],
+                },
+                TileStmt::Let {
+                    name: "inv_rms".to_owned(),
+                    mutable: false,
+                    expr: TileExpr::unary(
+                        TileUnaryOp::Rsqrt,
+                        TileExpr::binary(
+                            TileBinaryOp::Add,
+                            TileExpr::mean(TileExpr::binary(
+                                TileBinaryOp::Mul,
+                                TileExpr::Var("m".to_owned()),
+                                TileExpr::Var("m".to_owned()),
+                            )),
+                            TileExpr::Param("eps".to_owned()),
+                        ),
+                    ),
+                },
+                TileStmt::Store {
+                    buf: "out_norm".to_owned(),
+                    base: out_base,
+                    value: TileExpr::binary(
+                        TileBinaryOp::Mul,
+                        TileExpr::binary(
+                            TileBinaryOp::Mul,
+                            TileExpr::Var("m".to_owned()),
+                            TileExpr::Var("inv_rms".to_owned()),
+                        ),
+                        TileExpr::binary(
+                            TileBinaryOp::Add,
+                            TileExpr::ConstF32(1.0),
+                            TileExpr::Var("w".to_owned()),
+                        ),
+                    ),
+                    op: TileStoreOp::Assign,
+                },
+            ],
+        }
+    }
+
     /// Synthesizes a smart default [`TileSchedule`] when a `.lam` `tile_program` omits `schedule { ... }`.
     #[must_use]
     pub fn default_schedule(&self, pdl: PdlPolicy, occupancy: OccupancyContract) -> TileSchedule {
@@ -1566,18 +2153,22 @@ mod tests {
         assert!(emitted.source.contains("const __nv_bfloat16* block_out,"));
         assert!(emitted.source.contains("const float* inj_w,"));
         assert!(emitted.source.contains("__nv_bfloat16* hyper_normed,"));
-        // Verify norm_w preload is hoisted ahead of pdl_wait().
+        // Verify norm_w preload is hoisted ahead of pdl_wait() and anchored with read-write "+r".
         let preload_pos = emitted
             .source
-            .find("const uint4 w_raw = reinterpret_cast<const uint4*>(norm_w")
+            .find("uint4 w_raw = siphon_dsl::load_weight_ca(reinterpret_cast<const uint4*>(norm_w")
             .expect("hoisted norm_w preload");
+        let anchor_pos = emitted
+            .source
+            .find("\"+r\"(w_raw.x)")
+            .expect("read-write +r register-tie anchor");
         let wait_pos = emitted
             .source
             .find("siphon_dsl::pdl_wait();")
             .expect("pdl_wait");
         assert!(
-            preload_pos < wait_pos,
-            "norm_w preload must be hoisted before pdl_wait()"
+            preload_pos < anchor_pos && anchor_pos < wait_pos,
+            "norm_w preload and +r anchor must be hoisted before pdl_wait()"
         );
     }
 

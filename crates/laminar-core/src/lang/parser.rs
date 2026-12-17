@@ -6,12 +6,13 @@
 use std::{collections::BTreeMap, str::FromStr as _};
 
 use crate::dsl::{
-    ArgRole, BlockQuantSpec, CustomKernelOp, EpilogueOp, IndexExpr, InlineTarget, KReductionOrder,
-    KernelArgSpec, KernelBody, KernelProgram, L2Swizzle, LoadPolicy, MemLayout, MmaInst,
-    OccupancyContract, PdlMode, PdlPolicy, PdlTrigger, QuantEncoding, QuantFormat, ReduceScope,
-    SourceLoc, StagingMode, TileBinaryOp, TileDomain, TileExpr, TileParam, TileProgramSpec,
-    TileReduceKind, TileSchedule, TileStmt, TileStoreOp, TileUnaryOp, TuneBinOp, TuneConstraint,
-    TuneExpr, TuneParam, TuneSpace, TuneUnaryOp, TuneValue, WarpSpecialize,
+    ArgRole, BlockQuantSpec, ContractGeometry, ContractSpec, CustomKernelOp, EpilogueOp, IndexExpr,
+    InlineTarget, KReductionOrder, KernelArgSpec, KernelBody, KernelProgram, L2Swizzle, LoadPolicy,
+    MemLayout, MmaInst, OccupancyContract, PdlMode, PdlPolicy, PdlTrigger, QuantEncoding,
+    QuantFormat, ReduceScope, SourceLoc, StagingMode, TileBinaryOp, TileDomain, TileExpr,
+    TileParam, TileProgramSpec, TileReduceKind, TileSchedule, TileStmt, TileStoreOp, TileUnaryOp,
+    TuneBinOp, TuneConstraint, TuneExpr, TuneParam, TuneSpace, TuneUnaryOp, TuneValue,
+    WarpSpecialize,
 };
 
 use super::{
@@ -409,6 +410,7 @@ impl Parser {
 
         let mut op_body: Option<KernelBody> = None;
         let mut tile_program_body: Option<(TileDomain, Vec<TileStmt>)> = None;
+        let mut contract_body: Option<ContractSpec> = None;
         let mut fallback_op: Option<Box<KernelBody>> = None;
         let mut grid_exprs: Option<[DimExpr; 3]> = None;
         let mut smem: Option<usize> = None;
@@ -443,6 +445,15 @@ impl Parser {
                         ));
                     }
                     tile_program_body = Some(self.parse_tile_program_block(&scalar_name_set)?);
+                }
+                "contract" => {
+                    if contract_body.is_some() {
+                        return Err(ParseError::new(
+                            kw_span,
+                            format!("duplicate `contract` block in kernel `{name}`"),
+                        ));
+                    }
+                    contract_body = Some(self.parse_contract_block(&scalar_name_set)?);
                 }
                 "fallback" => {
                     let (next_kw, next_span) = self.expect_ident("`op` after `fallback`")?;
@@ -549,13 +560,71 @@ impl Parser {
                     return Err(ParseError::new(
                         kw_span,
                         format!(
-                            "unexpected kernel member `{other}`; expected `op`, `tile_program`, `grid`, `smem`, `uses`, `schedule`, `epilogue`, `tune`, or `intrinsic`"
+                            "unexpected kernel member `{other}`; expected `op`, `tile_program`, `contract`, `grid`, `smem`, `uses`, `schedule`, `epilogue`, `tune`, or `intrinsic`"
                         ),
                     ));
                 }
             }
         }
         self.expect(&TokenKind::RBrace)?;
+
+        if let Some(mut spec) = contract_body {
+            if op_body.is_some()
+                || tile_program_body.is_some()
+                || !targets.is_empty()
+                || !uses_preludes.is_empty()
+            {
+                return Err(ParseError::new(
+                    kernel_span,
+                    format!(
+                        "kernel `{name}` cannot combine `contract` with `op`, `tile_program`, `uses`, or `intrinsic` blocks"
+                    ),
+                ));
+            }
+            let mut extra_params = Vec::with_capacity(raw_order.len());
+            let mut ai = 0usize;
+            let mut si = 0usize;
+            for &is_arg in &raw_order {
+                if is_arg {
+                    let a = &args[ai];
+                    extra_params.push(TileParam::Buffer {
+                        name: a.name.clone(),
+                        role: a.role,
+                        encoding: a.encoding,
+                        read_only: a.read_only,
+                        layout: a.layout,
+                        shape: a.shape.clone(),
+                    });
+                    ai += 1;
+                } else {
+                    let (ty, pname) = &scalar_params[si];
+                    let enc = c_scalar_to_quant_encoding(ty, kernel_span)?;
+                    extra_params.push(TileParam::Scalar {
+                        name: pname.clone(),
+                        encoding: enc,
+                    });
+                    si += 1;
+                }
+            }
+            spec.extra_params = extra_params;
+            let schedule = if let Some((sched, _, _)) = schedule_parsed {
+                sched
+            } else {
+                spec.default_schedule(
+                    attrs.pdl.unwrap_or_else(PdlPolicy::disabled),
+                    attrs.occupancy.unwrap_or_default(),
+                )
+            };
+            return Ok(KernelProgram {
+                name,
+                entry_symbol: attrs.entry,
+                body: KernelBody::Contract(spec),
+                schedule,
+                epilogue: epilogue.unwrap_or_default(),
+                tune_space,
+                description: attrs.doc.unwrap_or_default(),
+            });
+        }
 
         if let Some((domain, stmts)) = tile_program_body {
             if op_body.is_some() || !targets.is_empty() || !uses_preludes.is_empty() {
@@ -4405,6 +4474,171 @@ impl Parser {
                 format!("expected tile expression, found {}", tok.kind.describe()),
             )),
         }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Parses composable `contract <geometry>(...) { epilogue { <TileExpr> } }` blocks."
+    )]
+    fn parse_contract_block(
+        &mut self,
+        scalar_params: &std::collections::BTreeSet<String>,
+    ) -> Result<ContractSpec, ParseError> {
+        let (geom_kw, geom_span) = self.expect_ident(
+            "contract geometry (`dense_gemv`, `grouped_moe_gate_up`, `grouped_moe_down_combine`, or `tiled_gemm`)",
+        )?;
+        self.expect(&TokenKind::LParen)?;
+
+        let mut m: Option<usize> = None;
+        let mut n: Option<usize> = None;
+        let mut k: Option<usize> = None;
+        let mut hidden: Option<usize> = None;
+        let mut intermediate: Option<usize> = None;
+        let mut top_k: Option<usize> = None;
+        let mut weight_enc: Option<QuantEncoding> = None;
+        let mut act_enc: Option<QuantEncoding> = None;
+        let mut out_enc: Option<QuantEncoding> = None;
+        let mut round_expert: Option<QuantEncoding> = None;
+
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("contract parameter name")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "m" => set_once(&mut m, self.expect_usize("m")?, "m", fspan)?,
+                "n" => set_once(&mut n, self.expect_usize("n")?, "n", fspan)?,
+                "k" => set_once(&mut k, self.expect_usize("k")?, "k", fspan)?,
+                "hidden" => set_once(&mut hidden, self.expect_usize("hidden")?, "hidden", fspan)?,
+                "intermediate" => set_once(
+                    &mut intermediate,
+                    self.expect_usize("intermediate")?,
+                    "intermediate",
+                    fspan,
+                )?,
+                "top_k" => set_once(&mut top_k, self.expect_usize("top_k")?, "top_k", fspan)?,
+                "weight" => set_once(&mut weight_enc, self.expect_encoding()?, "weight", fspan)?,
+                "act" => set_once(&mut act_enc, self.expect_encoding()?, "act", fspan)?,
+                "out" => set_once(&mut out_enc, self.expect_encoding()?, "out", fspan)?,
+                "round_expert" => set_once(
+                    &mut round_expert,
+                    self.expect_encoding()?,
+                    "round_expert",
+                    fspan,
+                )?,
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `contract {geom_kw}` parameter `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+
+        let geometry = match geom_kw.as_str() {
+            "dense_gemv" => ContractGeometry::DenseGemv {
+                m: require_field(m, "m", "contract dense_gemv", geom_span)?,
+                k: require_field(k, "k", "contract dense_gemv", geom_span)?,
+            },
+            "grouped_moe_gate_up" => ContractGeometry::GroupedMoeGateUp {
+                hidden: require_field(hidden, "hidden", "contract grouped_moe_gate_up", geom_span)?,
+                intermediate: require_field(
+                    intermediate,
+                    "intermediate",
+                    "contract grouped_moe_gate_up",
+                    geom_span,
+                )?,
+                top_k: require_field(top_k, "top_k", "contract grouped_moe_gate_up", geom_span)?,
+            },
+            "grouped_moe_down_combine" => ContractGeometry::GroupedMoeDownCombine {
+                hidden: require_field(
+                    hidden,
+                    "hidden",
+                    "contract grouped_moe_down_combine",
+                    geom_span,
+                )?,
+                intermediate: require_field(
+                    intermediate,
+                    "intermediate",
+                    "contract grouped_moe_down_combine",
+                    geom_span,
+                )?,
+                top_k: require_field(
+                    top_k,
+                    "top_k",
+                    "contract grouped_moe_down_combine",
+                    geom_span,
+                )?,
+            },
+            "tiled_gemm" => ContractGeometry::TiledGemm {
+                m: require_field(m, "m", "contract tiled_gemm", geom_span)?,
+                n: require_field(n, "n", "contract tiled_gemm", geom_span)?,
+                k: require_field(k, "k", "contract tiled_gemm", geom_span)?,
+            },
+            other => {
+                return Err(ParseError::new(
+                    geom_span,
+                    format!(
+                        "unknown contract geometry `{other}`; expected `dense_gemv`, `grouped_moe_gate_up`, `grouped_moe_down_combine`, or `tiled_gemm`"
+                    ),
+                ));
+            }
+        };
+
+        let weight_enc = require_field(weight_enc, "weight", "contract", geom_span)?;
+        let act_enc = act_enc.unwrap_or(QuantEncoding::Bf16);
+        let out_enc = out_enc.unwrap_or(QuantEncoding::Bf16);
+
+        let mut epilogue_expr: Option<TileExpr> = None;
+        if self.at(&TokenKind::LBrace) {
+            self.bump();
+            while !self.at(&TokenKind::RBrace) {
+                let (kw, kw_span) = self.expect_ident("`epilogue` inside `contract { ... }`")?;
+                if kw != "epilogue" {
+                    return Err(ParseError::new(
+                        kw_span,
+                        format!(
+                            "unexpected member `{kw}` in `contract` block; expected `epilogue`"
+                        ),
+                    ));
+                }
+                if epilogue_expr.is_some() {
+                    return Err(ParseError::new(
+                        kw_span,
+                        "duplicate `epilogue` block inside `contract`",
+                    ));
+                }
+                self.expect(&TokenKind::LBrace)?;
+                let mut local_vars = std::collections::BTreeSet::new();
+                for sym in ["acc", "outer_scale", "gate", "up", "routed"] {
+                    local_vars.insert(sym.to_owned());
+                }
+                let empty_loops = std::collections::BTreeSet::new();
+                let expr = self.parse_tile_expr(scalar_params, &local_vars, &empty_loops)?;
+                if self.at(&TokenKind::Semi) {
+                    self.bump();
+                }
+                self.expect(&TokenKind::RBrace)?;
+                epilogue_expr = Some(expr);
+            }
+            self.expect(&TokenKind::RBrace)?;
+        } else {
+            self.expect(&TokenKind::Semi)?;
+        }
+
+        Ok(ContractSpec {
+            geometry,
+            weight_enc,
+            act_enc,
+            out_enc,
+            round_expert,
+            extra_params: Vec::new(),
+            epilogue: epilogue_expr,
+        })
     }
 }
 

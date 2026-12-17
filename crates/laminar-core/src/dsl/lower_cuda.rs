@@ -827,6 +827,7 @@ fn emit_cuda_body(
             *act_enc,
             *inject_mode,
             program,
+            arch,
             is_sm89,
             pdl_enabled,
         ),
@@ -884,6 +885,15 @@ fn emit_cuda_body(
             src,
             entry_symbol,
             tp,
+            program,
+            arch,
+            is_sm89,
+            pdl_enabled,
+        ),
+        KernelBody::Contract(c) => super::lower_contract_cuda::emit_contract_cuda(
+            src,
+            entry_symbol,
+            c,
             program,
             arch,
             is_sm89,
@@ -7139,156 +7149,28 @@ fn emit_rms_norm(
     let sched = &program.schedule;
     let is_sm89 = arch == TargetArch::CudaSm89;
     if round_normed_bf16 {
-        let threads = sched.block_threads.max(32) as usize;
-        let vec = (hidden / threads).max(1);
-        let warps = threads.div_ceil(32);
-        let _ = writeln!(
+        let tp = super::tile_ir::TileProgramSpec::rms_norm_round_bf16(hidden, one_plus_weight);
+        let _ = super::lower_tile_cuda::emit_tile_program_cuda(
             out,
-            "\nextern \"C\" __global__ {}{}\nvoid {sym}(\n\
-                 const __nv_bfloat16* x,\n\
-                 const __nv_bfloat16* __restrict__ weight,\n\
-                 __nv_bfloat16* out,\n\
-                 float eps\n\
-             ) {{\n\
-                 (void){eps:.8e}f;\n\
-                 constexpr int kHidden = {hidden};\n\
-                 constexpr int kVec = {vec};\n\
-                 constexpr int kWarps = {warps};\n\
-                 __shared__ float warp_sums[kWarps];\n\
-                 const int t = static_cast<int>(threadIdx.x);\n\
-                 const int lane = t & 31;\n\
-                 const int warp = t >> 5;\n\
-                 const size_t offset = static_cast<size_t>(blockIdx.x) * kHidden + static_cast<size_t>(t) * kVec;\n\
-                 const uint2 xpack = *reinterpret_cast<const uint2*>(x + offset);\n\
-                 float v[kVec];\n\
-                 v[0] = siphon_dsl::bf16_lo(xpack.x);\n\
-                 v[1] = siphon_dsl::bf16_hi(xpack.x);\n\
-                 v[2] = siphon_dsl::bf16_lo(xpack.y);\n\
-                 v[3] = siphon_dsl::bf16_hi(xpack.y);\n\
-                 float ss = fmaf(v[0], v[0], fmaf(v[1], v[1], fmaf(v[2], v[2], v[3] * v[3])));\n\
-             #pragma unroll\n\
-                 for (int off = 16; off > 0; off >>= 1) {{ ss += __shfl_xor_sync(0xffffffffu, ss, off); }}\n\
-                 if (lane == 0) {{ warp_sums[warp] = ss; }}\n\
-                 __syncthreads();\n\
-                 float total = (lane < kWarps) ? warp_sums[lane] : 0.0f;\n\
-             #pragma unroll\n\
-                 for (int off = 16; off > 0; off >>= 1) {{ total += __shfl_xor_sync(0xffffffffu, total, off); }}\n\
-                 const float inv_rms = rsqrtf(total / static_cast<float>(kHidden) + eps);\n\
-                 const uint2 wpack = *reinterpret_cast<const uint2*>(weight + t * kVec);\n\
-                 float w[kVec];\n\
-                 w[0] = siphon_dsl::bf16_lo(wpack.x);\n\
-                 w[1] = siphon_dsl::bf16_hi(wpack.x);\n\
-                 w[2] = siphon_dsl::bf16_lo(wpack.y);\n\
-                 w[3] = siphon_dsl::bf16_hi(wpack.y);\n\
-                 __nv_bfloat16 o[kVec];\n\
-             #pragma unroll\n\
-                 for (int i = 0; i < kVec; ++i) {{\n\
-                     const float normed_bf16 = __bfloat162float(__float2bfloat16(v[i] * inv_rms));\n\
-                     o[i] = __float2bfloat16(normed_bf16 * w[i]);\n\
-                 }}\n\
-                 uint2 out_pack;\n\
-                 auto* dst = reinterpret_cast<__nv_bfloat16*>(&out_pack);\n\
-             #pragma unroll\n\
-                 for (int i = 0; i < kVec; ++i) {{ dst[i] = o[i]; }}\n\
-                 *reinterpret_cast<uint2*>(out + offset) = out_pack;\n\
-             }}",
-            cluster_attr(sched, is_sm89),
-            launch_bounds_attr(sched),
+            sym,
+            &tp,
+            program,
+            arch,
+            is_sm89,
+            pdl_enabled,
         );
         return [1, 1, 1];
     }
     if grouped {
-        let w_bias = if one_plus_weight { "1.0f + " } else { "" };
-        let _ = writeln!(
+        let tp = super::tile_ir::TileProgramSpec::rms_norm_grouped(one_plus_weight);
+        let _ = super::lower_tile_cuda::emit_tile_program_cuda(
             out,
-            "\nextern \"C\" __global__ {}{}\nvoid {sym}(\n\
-                 const __nv_bfloat16* x,\n\
-                 const __nv_bfloat16* __restrict__ w,\n\
-                 __nv_bfloat16* out,\n\
-                 int total_groups,\n\
-                 int group_size,\n\
-                 int weight_len,\n\
-                 float eps\n\
-             ) {{\n\
-                 (void){hidden}; (void){eps:.8e}f;\n\
-                 const int g = static_cast<int>(blockIdx.x);\n\
-                 if (g >= total_groups) return;\n\
-                 siphon_dsl::pdl_trigger();\n\
-                 __shared__ float smem[8];\n\
-                 const uint64_t base = static_cast<uint64_t>(g) * group_size;\n\
-                 const int w_base = static_cast<int>((static_cast<uint64_t>(g) * group_size) % weight_len);\n\
-                 float sum_sq = 0.0f;\n\
-                 if ((group_size & 7) == 0 && (w_base & 7) == 0) {{\n\
-                     const int vec8 = group_size >> 3;\n\
-                     const uint4* xv = reinterpret_cast<const uint4*>(x + base);\n\
-                     const uint4* wv = reinterpret_cast<const uint4*>(w + w_base);\n\
-                     uint4* ov = reinterpret_cast<uint4*>(out + base);\n\
-                     auto pack_pair = [](uint32_t xp, uint32_t wp, float inv_rms) -> uint32_t {{\n\
-                         const __nv_bfloat16 lo =\n\
-                             siphon_dsl::f32_to_bf16(siphon_dsl::bf16_lo(xp) * inv_rms * ({w_bias}siphon_dsl::bf16_lo(wp)));\n\
-                         const __nv_bfloat16 hi =\n\
-                             siphon_dsl::f32_to_bf16(siphon_dsl::bf16_hi(xp) * inv_rms * ({w_bias}siphon_dsl::bf16_hi(wp)));\n\
-                         const uint16_t lo_u = *reinterpret_cast<const uint16_t*>(&lo);\n\
-                         const uint16_t hi_u = *reinterpret_cast<const uint16_t*>(&hi);\n\
-                         return static_cast<uint32_t>(lo_u) | (static_cast<uint32_t>(hi_u) << 16);\n\
-                     }};\n\
-                     if (vec8 == 256) {{\n\
-                         const uint4 q = xv[threadIdx.x];\n\
-                         const uint4 ww = wv[threadIdx.x];\n\
-                         const float a0 = siphon_dsl::bf16_lo(q.x), a1 = siphon_dsl::bf16_hi(q.x);\n\
-                         const float a2 = siphon_dsl::bf16_lo(q.y), a3 = siphon_dsl::bf16_hi(q.y);\n\
-                         const float a4 = siphon_dsl::bf16_lo(q.z), a5 = siphon_dsl::bf16_hi(q.z);\n\
-                         const float a6 = siphon_dsl::bf16_lo(q.w), a7 = siphon_dsl::bf16_hi(q.w);\n\
-                         sum_sq = fmaf(a0, a0, sum_sq); sum_sq = fmaf(a1, a1, sum_sq);\n\
-                         sum_sq = fmaf(a2, a2, sum_sq); sum_sq = fmaf(a3, a3, sum_sq);\n\
-                         sum_sq = fmaf(a4, a4, sum_sq); sum_sq = fmaf(a5, a5, sum_sq);\n\
-                         sum_sq = fmaf(a6, a6, sum_sq); sum_sq = fmaf(a7, a7, sum_sq);\n\
-                         const float inv_rms = rsqrtf(siphon_dsl::block_sum_256(sum_sq, smem) / static_cast<float>(group_size) + eps);\n\
-                         uint4 res;\n\
-                         res.x = pack_pair(q.x, ww.x, inv_rms);\n\
-                         res.y = pack_pair(q.y, ww.y, inv_rms);\n\
-                         res.z = pack_pair(q.z, ww.z, inv_rms);\n\
-                         res.w = pack_pair(q.w, ww.w, inv_rms);\n\
-                         ov[threadIdx.x] = res;\n\
-                         return;\n\
-                     }}\n\
-                     for (int i = static_cast<int>(threadIdx.x); i < vec8; i += static_cast<int>(blockDim.x)) {{\n\
-                         const uint4 q = xv[i];\n\
-                         const float a0 = siphon_dsl::bf16_lo(q.x), a1 = siphon_dsl::bf16_hi(q.x);\n\
-                         const float a2 = siphon_dsl::bf16_lo(q.y), a3 = siphon_dsl::bf16_hi(q.y);\n\
-                         const float a4 = siphon_dsl::bf16_lo(q.z), a5 = siphon_dsl::bf16_hi(q.z);\n\
-                         const float a6 = siphon_dsl::bf16_lo(q.w), a7 = siphon_dsl::bf16_hi(q.w);\n\
-                         sum_sq = fmaf(a0, a0, sum_sq); sum_sq = fmaf(a1, a1, sum_sq);\n\
-                         sum_sq = fmaf(a2, a2, sum_sq); sum_sq = fmaf(a3, a3, sum_sq);\n\
-                         sum_sq = fmaf(a4, a4, sum_sq); sum_sq = fmaf(a5, a5, sum_sq);\n\
-                         sum_sq = fmaf(a6, a6, sum_sq); sum_sq = fmaf(a7, a7, sum_sq);\n\
-                     }}\n\
-                     const float inv_rms = rsqrtf(siphon_dsl::block_sum_256(sum_sq, smem) / static_cast<float>(group_size) + eps);\n\
-                     for (int i = static_cast<int>(threadIdx.x); i < vec8; i += static_cast<int>(blockDim.x)) {{\n\
-                         const uint4 q = xv[i];\n\
-                         const uint4 ww = wv[i];\n\
-                         uint4 res;\n\
-                         res.x = pack_pair(q.x, ww.x, inv_rms);\n\
-                         res.y = pack_pair(q.y, ww.y, inv_rms);\n\
-                         res.z = pack_pair(q.z, ww.z, inv_rms);\n\
-                         res.w = pack_pair(q.w, ww.w, inv_rms);\n\
-                         ov[i] = res;\n\
-                     }}\n\
-                     return;\n\
-                 }}\n\
-                 for (int d = static_cast<int>(threadIdx.x); d < group_size; d += static_cast<int>(blockDim.x)) {{\n\
-                     const float v = siphon_dsl::bf16_to_f32(x[base + d]);\n\
-                     sum_sq = fmaf(v, v, sum_sq);\n\
-                 }}\n\
-                 const float inv_rms = rsqrtf(siphon_dsl::block_sum_256(sum_sq, smem) / static_cast<float>(group_size) + eps);\n\
-                 for (int d = static_cast<int>(threadIdx.x); d < group_size; d += static_cast<int>(blockDim.x)) {{\n\
-                     const float v = siphon_dsl::bf16_to_f32(x[base + d]);\n\
-                     const float scale = {w_bias}siphon_dsl::bf16_to_f32(w[w_base + d]);\n\
-                     out[base + d] = siphon_dsl::f32_to_bf16(v * inv_rms * scale);\n\
-                 }}\n\
-             }}",
-            cluster_attr(sched, is_sm89),
-            launch_bounds_attr(sched),
+            sym,
+            &tp,
+            program,
+            arch,
+            is_sm89,
+            pdl_enabled,
         );
         return [4, 1, 1];
     }
@@ -16252,9 +16134,7 @@ fn cuda_store_fn(enc: QuantEncoding) -> &'static str {
 
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
-    clippy::if_not_else,
-    reason = "Direct CUDA codegen for declarative HyperConnectionsMix (inject, inject_rms_norm, up-mix, down-mix)."
+    reason = "Passes unpacked HyperConnectionsMix fields to TileProgram delegation and down-mix codegen."
 )]
 fn emit_hyper_connections_mix_cuda(
     out: &mut String,
@@ -16262,260 +16142,83 @@ fn emit_hyper_connections_mix_cuda(
     hidden: usize,
     streams: usize,
     is_down: bool,
-    eps: f32,
+    _eps: f32,
     act_enc: QuantEncoding,
     inject_mode: HcInjectMode,
     program: &KernelProgram,
+    arch: TargetArch,
     is_sm89: bool,
     pdl_enabled: bool,
 ) -> [u32; 3] {
     let sched = &program.schedule;
     let threads = sched.block_threads.max(32);
     if inject_mode == HcInjectMode::Inject {
-        let _ = writeln!(
+        let tp = super::tile_ir::TileProgramSpec::hc_inject(act_enc);
+        let _ = super::lower_tile_cuda::emit_tile_program_cuda(
             out,
-            "\nextern \"C\" __global__ {}{}\nvoid {sym}(\n\
-                 __nv_bfloat16* hyper,\n\
-                 const __nv_bfloat16* block_out,\n\
-                 const float* inj_w,\n\
-                 int rows,\n\
-                 int hidden,\n\
-                 int hc_count\n\
-             ) {{\n\
-                 (void){hidden}; (void){streams};\n\
-                 const int r = static_cast<int>(blockIdx.x);\n\
-                 const int idx = static_cast<int>(blockIdx.y) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);\n\
-                 const int hc_hidden = hc_count * hidden;\n\
-                 if (r >= rows || idx >= hc_hidden) return;\n\
-                 const int s = idx / hidden;\n\
-                 const int d = idx - s * hidden;\n\
-                 const uint64_t h_off = static_cast<uint64_t>(r) * hc_hidden + idx;\n\
-                 const float h = siphon_dsl::bf16_to_f32(hyper[h_off]);\n\
-                 const float b = siphon_dsl::bf16_to_f32(block_out[static_cast<uint64_t>(r) * hidden + d]);\n\
-                 const float w = inj_w[r * hc_count + s];\n\
-                 hyper[h_off] = siphon_dsl::f32_to_bf16(fmaf(b, w, h));\n\
-             }}",
-            cluster_attr(sched, is_sm89),
-            launch_bounds_attr(sched),
-        );
-        return [1, ((streams * hidden) as u32).div_ceil(threads).max(1), 1];
-    }
-    if inject_mode == HcInjectMode::InjectRmsNorm1p {
-        let pdl_w = if pdl_enabled {
-            "siphon_dsl::pdl_wait();"
-        } else {
-            ""
-        };
-        let pdl_t = if pdl_enabled {
-            "siphon_dsl::pdl_trigger();"
-        } else {
-            ""
-        };
-        let _ = writeln!(
-            out,
-            "\nextern \"C\" __global__ {}{}\nvoid {sym}(\n\
-                 __nv_bfloat16* hyper,\n\
-                 const __nv_bfloat16* block_out,\n\
-                 const float* inj_w,\n\
-                 const __nv_bfloat16* __restrict__ norm_w,\n\
-                 __nv_bfloat16* hyper_normed,\n\
-                 int rows,\n\
-                 int hidden,\n\
-                 int hc_count,\n\
-                 int weight_len,\n\
-                 float eps\n\
-             ) {{\n\
-                 (void){hidden}; (void){streams}; (void){eps:.8e}f;\n\
-                 const int r = static_cast<int>(blockIdx.x);\n\
-                 const int s = static_cast<int>(blockIdx.y);\n\
-                 if (r >= rows || s >= hc_count) return;\n\
-                 __shared__ float smem[8];\n\
-                 const uint64_t h_base = (static_cast<uint64_t>(r) * hc_count + s) * hidden;\n\
-                 const uint64_t b_base = static_cast<uint64_t>(r) * hidden;\n\
-                 const int w_base = static_cast<int>((static_cast<uint64_t>(s) * hidden) % weight_len);\n\
-                 if ((hidden & 7) == 0 && (w_base & 7) == 0) {{\n\
-                     const int vec8 = hidden >> 3;\n\
-                     uint4* hv = reinterpret_cast<uint4*>(hyper + h_base);\n\
-                     const uint4* bv = reinterpret_cast<const uint4*>(block_out + b_base);\n\
-                     const uint4* wv = reinterpret_cast<const uint4*>(norm_w + w_base);\n\
-                     uint4* ov = reinterpret_cast<uint4*>(hyper_normed + h_base);\n\
-                     auto pack_bf16x2 = [](float lo, float hi) -> uint32_t {{\n\
-                         const __nv_bfloat16 a = siphon_dsl::f32_to_bf16(lo);\n\
-                         const __nv_bfloat16 b = siphon_dsl::f32_to_bf16(hi);\n\
-                         const uint16_t au = *reinterpret_cast<const uint16_t*>(&a);\n\
-                         const uint16_t bu = *reinterpret_cast<const uint16_t*>(&b);\n\
-                         return static_cast<uint32_t>(au) | (static_cast<uint32_t>(bu) << 16);\n\
-                     }};\n\
-                     auto pack_norm = [&](uint32_t xp, uint32_t wp, float inv_rms) -> uint32_t {{\n\
-                         return pack_bf16x2(\n\
-                             siphon_dsl::bf16_lo(xp) * inv_rms * (1.0f + siphon_dsl::bf16_lo(wp)),\n\
-                             siphon_dsl::bf16_hi(xp) * inv_rms * (1.0f + siphon_dsl::bf16_hi(wp)));\n\
-                     }};\n\
-                     if (vec8 == 256) {{\n\
-                         const uint4 ww = wv[threadIdx.x];\n\
-                         const float iw = inj_w[r * hc_count + s];\n\
-                         const uint4 hq = hv[threadIdx.x];\n\
-                         asm volatile(\"\" : : \"r\"(hq.x), \"f\"(iw));\n\
-                         {pdl_w}\n\
-                         {pdl_t}\n\
-                         const uint4 bq = bv[threadIdx.x];\n\
-                         uint4 nh;\n\
-                         nh.x = pack_bf16x2(fmaf(siphon_dsl::bf16_lo(bq.x), iw, siphon_dsl::bf16_lo(hq.x)),\n\
-                                            fmaf(siphon_dsl::bf16_hi(bq.x), iw, siphon_dsl::bf16_hi(hq.x)));\n\
-                         nh.y = pack_bf16x2(fmaf(siphon_dsl::bf16_lo(bq.y), iw, siphon_dsl::bf16_lo(hq.y)),\n\
-                                            fmaf(siphon_dsl::bf16_hi(bq.y), iw, siphon_dsl::bf16_hi(hq.y)));\n\
-                         nh.z = pack_bf16x2(fmaf(siphon_dsl::bf16_lo(bq.z), iw, siphon_dsl::bf16_lo(hq.z)),\n\
-                                            fmaf(siphon_dsl::bf16_hi(bq.z), iw, siphon_dsl::bf16_hi(hq.z)));\n\
-                         nh.w = pack_bf16x2(fmaf(siphon_dsl::bf16_lo(bq.w), iw, siphon_dsl::bf16_lo(hq.w)),\n\
-                                            fmaf(siphon_dsl::bf16_hi(bq.w), iw, siphon_dsl::bf16_hi(hq.w)));\n\
-                         hv[threadIdx.x] = nh;\n\
-                         float sum_sq = 0.0f;\n\
-                         const float a0 = siphon_dsl::bf16_lo(nh.x), a1 = siphon_dsl::bf16_hi(nh.x);\n\
-                         const float a2 = siphon_dsl::bf16_lo(nh.y), a3 = siphon_dsl::bf16_hi(nh.y);\n\
-                         const float a4 = siphon_dsl::bf16_lo(nh.z), a5 = siphon_dsl::bf16_hi(nh.z);\n\
-                         const float a6 = siphon_dsl::bf16_lo(nh.w), a7 = siphon_dsl::bf16_hi(nh.w);\n\
-                         sum_sq = fmaf(a0, a0, sum_sq); sum_sq = fmaf(a1, a1, sum_sq);\n\
-                         sum_sq = fmaf(a2, a2, sum_sq); sum_sq = fmaf(a3, a3, sum_sq);\n\
-                         sum_sq = fmaf(a4, a4, sum_sq); sum_sq = fmaf(a5, a5, sum_sq);\n\
-                         sum_sq = fmaf(a6, a6, sum_sq); sum_sq = fmaf(a7, a7, sum_sq);\n\
-                         const float inv_rms = rsqrtf(siphon_dsl::block_sum_256(sum_sq, smem) / static_cast<float>(hidden) + eps);\n\
-                         uint4 res;\n\
-                         res.x = pack_norm(nh.x, ww.x, inv_rms);\n\
-                         res.y = pack_norm(nh.y, ww.y, inv_rms);\n\
-                         res.z = pack_norm(nh.z, ww.z, inv_rms);\n\
-                         res.w = pack_norm(nh.w, ww.w, inv_rms);\n\
-                         ov[threadIdx.x] = res;\n\
-                         return;\n\
-                     }}\n\
-                     {pdl_w}\n\
-                     {pdl_t}\n\
-                     const float iw = inj_w[r * hc_count + s];\n\
-                     float sum_sq = 0.0f;\n\
-                     for (int i = static_cast<int>(threadIdx.x); i < vec8; i += static_cast<int>(blockDim.x)) {{\n\
-                         const uint4 hq = hv[i];\n\
-                         const uint4 bq = bv[i];\n\
-                         uint4 nh;\n\
-                         nh.x = pack_bf16x2(fmaf(siphon_dsl::bf16_lo(bq.x), iw, siphon_dsl::bf16_lo(hq.x)),\n\
-                                            fmaf(siphon_dsl::bf16_hi(bq.x), iw, siphon_dsl::bf16_hi(hq.x)));\n\
-                         nh.y = pack_bf16x2(fmaf(siphon_dsl::bf16_lo(bq.y), iw, siphon_dsl::bf16_lo(hq.y)),\n\
-                                            fmaf(siphon_dsl::bf16_hi(bq.y), iw, siphon_dsl::bf16_hi(hq.y)));\n\
-                         nh.z = pack_bf16x2(fmaf(siphon_dsl::bf16_lo(bq.z), iw, siphon_dsl::bf16_lo(hq.z)),\n\
-                                            fmaf(siphon_dsl::bf16_hi(bq.z), iw, siphon_dsl::bf16_hi(hq.z)));\n\
-                         nh.w = pack_bf16x2(fmaf(siphon_dsl::bf16_lo(bq.w), iw, siphon_dsl::bf16_lo(hq.w)),\n\
-                                            fmaf(siphon_dsl::bf16_hi(bq.w), iw, siphon_dsl::bf16_hi(hq.w)));\n\
-                         hv[i] = nh;\n\
-                         const float a0 = siphon_dsl::bf16_lo(nh.x), a1 = siphon_dsl::bf16_hi(nh.x);\n\
-                         const float a2 = siphon_dsl::bf16_lo(nh.y), a3 = siphon_dsl::bf16_hi(nh.y);\n\
-                         const float a4 = siphon_dsl::bf16_lo(nh.z), a5 = siphon_dsl::bf16_hi(nh.z);\n\
-                         const float a6 = siphon_dsl::bf16_lo(nh.w), a7 = siphon_dsl::bf16_hi(nh.w);\n\
-                         sum_sq = fmaf(a0, a0, sum_sq); sum_sq = fmaf(a1, a1, sum_sq);\n\
-                         sum_sq = fmaf(a2, a2, sum_sq); sum_sq = fmaf(a3, a3, sum_sq);\n\
-                         sum_sq = fmaf(a4, a4, sum_sq); sum_sq = fmaf(a5, a5, sum_sq);\n\
-                         sum_sq = fmaf(a6, a6, sum_sq); sum_sq = fmaf(a7, a7, sum_sq);\n\
-                     }}\n\
-                     const float inv_rms = rsqrtf(siphon_dsl::block_sum_256(sum_sq, smem) / static_cast<float>(hidden) + eps);\n\
-                     for (int i = static_cast<int>(threadIdx.x); i < vec8; i += static_cast<int>(blockDim.x)) {{\n\
-                         const uint4 nh = hv[i];\n\
-                         const uint4 ww = wv[i];\n\
-                         uint4 res;\n\
-                         res.x = pack_norm(nh.x, ww.x, inv_rms);\n\
-                         res.y = pack_norm(nh.y, ww.y, inv_rms);\n\
-                         res.z = pack_norm(nh.z, ww.z, inv_rms);\n\
-                         res.w = pack_norm(nh.w, ww.w, inv_rms);\n\
-                         ov[i] = res;\n\
-                     }}\n\
-                     return;\n\
-                 }}\n\
-                 {pdl_w}\n\
-                 {pdl_t}\n\
-                 const float iw = inj_w[r * hc_count + s];\n\
-                 float sum_sq = 0.0f;\n\
-                 for (int d = static_cast<int>(threadIdx.x); d < hidden; d += static_cast<int>(blockDim.x)) {{\n\
-                     const __nv_bfloat16 nh = siphon_dsl::f32_to_bf16(\n\
-                         fmaf(siphon_dsl::bf16_to_f32(block_out[b_base + d]), iw, siphon_dsl::bf16_to_f32(hyper[h_base + d])));\n\
-                     hyper[h_base + d] = nh;\n\
-                     const float v = siphon_dsl::bf16_to_f32(nh);\n\
-                     sum_sq = fmaf(v, v, sum_sq);\n\
-                 }}\n\
-                 const float inv_rms = rsqrtf(siphon_dsl::block_sum_256(sum_sq, smem) / static_cast<float>(hidden) + eps);\n\
-                 for (int d = static_cast<int>(threadIdx.x); d < hidden; d += static_cast<int>(blockDim.x)) {{\n\
-                     const float v = siphon_dsl::bf16_to_f32(hyper[h_base + d]);\n\
-                     hyper_normed[h_base + d] =\n\
-                         siphon_dsl::f32_to_bf16(v * inv_rms * (1.0f + siphon_dsl::bf16_to_f32(norm_w[w_base + d])));\n\
-                 }}\n\
-             }}",
-            cluster_attr(sched, is_sm89),
-            launch_bounds_attr(sched),
+            sym,
+            &tp,
+            program,
+            arch,
+            is_sm89,
+            pdl_enabled,
         );
         return [1, streams as u32, 1];
+    }
+    if inject_mode == HcInjectMode::InjectRmsNorm1p {
+        let tp = super::tile_ir::TileProgramSpec::hc_inject_rms_norm_1p(act_enc);
+        let _ = super::lower_tile_cuda::emit_tile_program_cuda(
+            out,
+            sym,
+            &tp,
+            program,
+            arch,
+            is_sm89,
+            pdl_enabled,
+        );
+        return [1, streams as u32, 1];
+    }
+    if !is_down {
+        let tp = super::tile_ir::TileProgramSpec::hc_up_mix(streams, act_enc);
+        let _ = super::lower_tile_cuda::emit_tile_program_cuda(
+            out,
+            sym,
+            &tp,
+            program,
+            arch,
+            is_sm89,
+            pdl_enabled,
+        );
+        return [1, 1, 1];
     }
     let ty = act_enc.cuda_storage_type();
     let load = cuda_load_fn(act_enc);
     let store = cuda_store_fn(act_enc);
-    if !is_down {
-        let _ = writeln!(
-            out,
-            "\nextern \"C\" __global__ void {sym}(\n\
-                 const {ty}* __restrict__ hyper, const float* __restrict__ h_pre,\n\
-                 const {ty}* __restrict__ norm_w, {ty}* __restrict__ out_norm,\n\
-                 int rows, int hidden, float eps\n\
-             ) {{\n\
-                 (void){hidden}; (void){eps:?}f;\n\
-                 int row = blockIdx.x; if (row >= rows) return;\n\
-                 constexpr int kStreams = {streams};\n\
-                 const {ty}* hb = hyper + static_cast<size_t>(row) * kStreams * hidden;\n\
-                 __shared__ float s_sum[32];\n\
-                 float sq = 0.0f;\n\
-                 for (int c = threadIdx.x; c < hidden; c += blockDim.x) {{\n\
-                     float m = 0.0f;\n\
-                     for (int s = 0; s < kStreams; ++s) m += {load}(hb[static_cast<size_t>(s) * hidden + c]) * h_pre[row * kStreams + s];\n\
-                     sq += m * m;\n\
-                 }}\n\
-                 for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off);\n\
-                 if ((threadIdx.x & 31) == 0) s_sum[threadIdx.x >> 5] = sq;\n\
-                 __syncthreads();\n\
-                 if (threadIdx.x == 0) {{\n\
-                     float tot = 0.0f; for (int w = 0; w < (int)((blockDim.x + 31) >> 5); ++w) tot += s_sum[w];\n\
-                     s_sum[0] = rsqrtf(tot / float(hidden) + eps);\n\
-                 }}\n\
-                 __syncthreads();\n\
-                 float inv = s_sum[0];\n\
-                 {ty}* dst = out_norm + static_cast<size_t>(row) * hidden;\n\
-                 for (int c = threadIdx.x; c < hidden; c += blockDim.x) {{\n\
-                     float m = 0.0f;\n\
-                     for (int s = 0; s < kStreams; ++s) m += {load}(hb[static_cast<size_t>(s) * hidden + c]) * h_pre[row * kStreams + s];\n\
-                     dst[c] = {store}(m * inv * (1.0f + {load}(norm_w[c])));\n\
-                 }}\n\
-             }}"
-        );
-        [1, 1, 1]
-    } else {
-        let grid_x = (hidden as u32).div_ceil(threads).max(1);
-        let _ = writeln!(
-            out,
-            "\nextern \"C\" __global__ void {sym}(\n\
-                 {ty}* __restrict__ hyper, const {ty}* __restrict__ branch_out,\n\
-                 const float* __restrict__ h_res, const float* __restrict__ h_post,\n\
-                 int rows, int hidden\n\
-             ) {{\n\
-                 constexpr int kStreams = {streams};\n\
-                 int row = blockIdx.y; int c = blockIdx.x * blockDim.x + threadIdx.x;\n\
-                 if (row >= rows || c >= hidden) return;\n\
-                 {ty}* hb = hyper + static_cast<size_t>(row) * kStreams * hidden;\n\
-                 float s_in[kStreams];\n\
-                 for (int s = 0; s < kStreams; ++s) s_in[s] = {load}(hb[static_cast<size_t>(s) * hidden + c]);\n\
-                 float b = {load}(branch_out[static_cast<size_t>(row) * hidden + c]);\n\
-                 const float* hr = h_res + static_cast<size_t>(row) * kStreams * kStreams;\n\
-                 const float* hp = h_post + static_cast<size_t>(row) * kStreams;\n\
-                 for (int s = 0; s < kStreams; ++s) {{\n\
-                     float acc = hp[s] * b;\n\
-                     for (int k = 0; k < kStreams; ++k) acc += hr[s * kStreams + k] * s_in[k];\n\
-                     hb[static_cast<size_t>(s) * hidden + c] = {store}(acc);\n\
-                 }}\n\
-             }}"
-        );
-        [grid_x, 1, 1]
-    }
+    let grid_x = (hidden as u32).div_ceil(threads).max(1);
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" __global__ void {sym}(\n\
+             {ty}* __restrict__ hyper, const {ty}* __restrict__ branch_out,\n\
+             const float* __restrict__ h_res, const float* __restrict__ h_post,\n\
+             int rows, int hidden\n\
+         ) {{\n\
+             constexpr int kStreams = {streams};\n\
+             int row = blockIdx.y; int c = blockIdx.x * blockDim.x + threadIdx.x;\n\
+             if (row >= rows || c >= hidden) return;\n\
+             {ty}* hb = hyper + static_cast<size_t>(row) * kStreams * hidden;\n\
+             float s_in[kStreams];\n\
+             for (int s = 0; s < kStreams; ++s) s_in[s] = {load}(hb[static_cast<size_t>(s) * hidden + c]);\n\
+             float b = {load}(branch_out[static_cast<size_t>(row) * hidden + c]);\n\
+             const float* hr = h_res + static_cast<size_t>(row) * kStreams * kStreams;\n\
+             const float* hp = h_post + static_cast<size_t>(row) * kStreams;\n\
+             for (int s = 0; s < kStreams; ++s) {{\n\
+                 float acc = hp[s] * b;\n\
+                 for (int k = 0; k < kStreams; ++k) acc += hr[s * kStreams + k] * s_in[k];\n\
+                 hb[static_cast<size_t>(s) * hidden + c] = {store}(acc);\n\
+             }}\n\
+         }}"
+    );
+    [grid_x, 1, 1]
 }
 
 fn emit_ple_gather_add_cuda(

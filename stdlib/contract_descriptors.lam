@@ -1,0 +1,89 @@
+#[doc("Composable Contract Qwen 4 NVFP4 dense decode GEMV (K=2048) with L2 evict-first streaming, pre-pdl_wait weight preload, and fused outer_scale + residual TileExpr epilogue (exact 9-arg ABI).")]
+#[pdl(wait_after_preload = true, trigger = early_stage(1))]
+#[occupancy(min_blocks = 4, max_regs = 64, max_spills = 0)]
+kernel contract_qwen4_nvfp4_gemv_k2048(
+    act residual: bf16,
+) {
+    contract dense_gemv(
+        m = 2048,
+        k = 2048,
+        weight = nvfp4,
+        act = bf16,
+        out = bf16,
+    ) {
+        epilogue {
+            fma(acc, outer_scale, load_scalar(residual, row))
+        }
+    }
+}
+
+#[doc("Composable Contract Qwen 4 35B-A3B top-8 NVFP4 routed expert gate+up+SwiGLU decode (exact 12-arg drop-in ABI for qwen4_experts_gate_up_nvfp4_decode, zero SMEM, 0-ULP bit-exact).")]
+#[entry("qwen4_experts_gate_up_nvfp4_decode")]
+#[pdl(wait_after_preload = false, trigger = early_stage(0))]
+#[occupancy(min_blocks = 6, max_spills = 0)]
+kernel contract_qwen4_experts_gate_up_nvfp4_decode {
+    contract grouped_moe_gate_up(
+        hidden = 2048,
+        intermediate = 512,
+        top_k = 8,
+        weight = nvfp4,
+        act = bf16,
+        out = bf16,
+    ) {
+        epilogue {
+            silu(round_to(bf16, gate)) * round_to(bf16, up)
+        }
+    }
+}
+
+#[doc("Composable Contract Qwen 4 35B-A3B top-8 NVFP4 routed expert down+combine + shared expert gate (exact 12-arg drop-in ABI for qwen4_experts_down_combine_nvfp4_decode, 40-load pre-pdl_wait preload).")]
+#[entry("qwen4_experts_down_combine_nvfp4_decode")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 4, max_spills = 0)]
+kernel contract_qwen4_experts_down_combine_nvfp4_decode(
+    act shared_out: bf16,
+    act shared_gate: bf16,
+) {
+    contract grouped_moe_down_combine(
+        hidden = 2048,
+        intermediate = 512,
+        top_k = 8,
+        weight = nvfp4,
+        act = bf16,
+        out = bf16,
+        round_expert = bf16,
+    ) {
+        epilogue {
+            fma(sigmoid(load_scalar(shared_gate, 0)), load_scalar(shared_out, row), routed)
+        }
+    }
+}
+
+#[doc("Composable Contract Qwen 4 FP8 E4M3 dense decode GEMV (4096x2048 -> BF16) with per-row outer scale TileExpr epilogue (portable RTX 5090 CUDA + Apple M5 Max Metal).")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 4, max_regs = 64, max_spills = 0)]
+kernel contract_qwen4_linear_fp8_gemv_bf16(
+    weight outer_scale: f32,
+) {
+    contract dense_gemv(
+        m = 4096,
+        k = 2048,
+        weight = fp8_e4m3,
+        act = bf16,
+        out = bf16,
+    ) {
+        epilogue {
+            acc * load_scalar(outer_scale, row)
+        }
+    }
+
+    schedule {
+        threads: 64,
+        rows_per_warp: 2,
+        tile: (8, 1, 256),
+        load: evict_first_l2,
+        stages: 2,
+        preload: 1,
+        reduce: warp,
+    }
+}

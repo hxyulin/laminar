@@ -490,6 +490,7 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             [1, 1, 1]
         }
         KernelBody::TileProgram(tp) => emit_tile_program_cpu(&mut src, &entry_symbol, tp, program),
+        KernelBody::Contract(c) => emit_contract_cpu(&mut src, &entry_symbol, c, program),
         KernelBody::Custom(custom) => {
             if custom.resolve_target(arch).is_none()
                 && let Some(fallback) = &custom.fallback_op
@@ -3730,4 +3731,418 @@ fn emit_tile_program_cpu(
     }
     let _ = writeln!(out, "}}");
     spec.default_grid(program.schedule.block_threads.max(32))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "C++20 CPU reference lowering for composable ContractSpec across all geometries and formats."
+)]
+fn emit_contract_cpu(
+    out: &mut String,
+    sym: &str,
+    spec: &crate::dsl::contract_ir::ContractSpec,
+    program: &KernelProgram,
+) -> [u32; 3] {
+    use crate::dsl::{contract_ir::ContractGeometry, tile_ir::TileParam};
+    use std::collections::BTreeMap;
+
+    let full = spec.full_cuda_params();
+    let mut sig = Vec::with_capacity(full.len());
+    let mut buf_encs: BTreeMap<&str, QuantEncoding> = BTreeMap::new();
+    for p in &full {
+        match p {
+            TileParam::Buffer {
+                name,
+                encoding,
+                read_only,
+                ..
+            } => {
+                buf_encs.insert(name.as_str(), *encoding);
+                let cq = if *read_only { "const " } else { "" };
+                sig.push(format!("{cq}{}* {name}", encoding.cpp_storage_type()));
+            }
+            TileParam::Scalar { name, encoding } => {
+                let ty = match encoding {
+                    QuantEncoding::I32 => "int",
+                    other => other.cpp_storage_type(),
+                };
+                sig.push(format!("{ty} {name}"));
+            }
+        }
+    }
+
+    let _ = writeln!(
+        out,
+        "\n// Composable Contract IR CPU reference ({})\nextern \"C\" void {sym}(\n    {}\n) {{",
+        spec.geometry.keyword(),
+        sig.join(",\n    ")
+    );
+    let cpu_load_w = |w_buf: &str,
+                      s_buf: Option<&str>,
+                      row_expr: &str,
+                      k_expr: &str,
+                      k_len: &str|
+     -> String {
+        match spec.weight_enc {
+            QuantEncoding::Nvfp4 => {
+                let sb = s_buf.unwrap_or("nullptr");
+                format!(
+                    "(siphon_cpu::e2m1_decode(({w_buf}[({row_expr}) * (static_cast<size_t>({k_len}) >> 1) + (({k_expr}) >> 1)] >> ((({k_expr}) & 1) * 4)) & 0xfu) * siphon_cpu::e4m3_to_f32({sb}[({row_expr}) * (static_cast<size_t>({k_len}) >> 4) + (({k_expr}) >> 4)]))"
+                )
+            }
+            QuantEncoding::Fp8E4m3 => {
+                format!(
+                    "siphon_cpu::e4m3_to_f32({w_buf}[({row_expr}) * static_cast<size_t>({k_len}) + ({k_expr})])"
+                )
+            }
+            QuantEncoding::Mxfp8 => {
+                let sb = s_buf.unwrap_or("nullptr");
+                format!(
+                    "(siphon_cpu::e4m3_to_f32({w_buf}[({row_expr}) * static_cast<size_t>({k_len}) + ({k_expr})]) * siphon_cpu::ue8m0_to_f32({sb}[({row_expr}) * (static_cast<size_t>({k_len}) >> 5) + (({k_expr}) >> 5)]))"
+                )
+            }
+            QuantEncoding::Bf16 => {
+                format!(
+                    "siphon_cpu::bf16_to_f32({w_buf}[({row_expr}) * static_cast<size_t>({k_len}) + ({k_expr})])"
+                )
+            }
+            QuantEncoding::F16 => {
+                format!(
+                    "siphon_cpu::f16_to_f32({w_buf}[({row_expr}) * static_cast<size_t>({k_len}) + ({k_expr})])"
+                )
+            }
+            _ => {
+                format!(
+                    "static_cast<float>({w_buf}[({row_expr}) * static_cast<size_t>({k_len}) + ({k_expr})])"
+                )
+            }
+        }
+    };
+    let cpu_load_act = |buf: &str, idx: &str| -> String {
+        match spec.act_enc {
+            QuantEncoding::Bf16 => format!("siphon_cpu::bf16_to_f32({buf}[{idx}])"),
+            QuantEncoding::F16 => format!("siphon_cpu::f16_to_f32({buf}[{idx}])"),
+            QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => {
+                format!("siphon_cpu::e4m3_to_f32({buf}[{idx}])")
+            }
+            _ => format!("static_cast<float>({buf}[{idx}])"),
+        }
+    };
+    let cpu_store_out = |val: &str| -> String {
+        match spec.out_enc {
+            QuantEncoding::Bf16 => format!("siphon_cpu::f32_to_bf16({val})"),
+            QuantEncoding::F16 => format!("siphon_cpu::f32_to_f16({val})"),
+            QuantEncoding::F32 => val.to_owned(),
+            other => format!("static_cast<{}>({val})", other.cpp_storage_type()),
+        }
+    };
+
+    let has_outer = spec
+        .weight_codec()
+        .is_some_and(crate::dsl::codec::FormatCodec::has_outer_scale);
+    let has_scales = spec
+        .weight_codec()
+        .is_some_and(crate::dsl::codec::FormatCodec::has_block_scales);
+
+    match spec.geometry {
+        ContractGeometry::DenseGemv { .. } => {
+            let wv = cpu_load_w(
+                "w",
+                has_scales.then_some("w_scales"),
+                "static_cast<size_t>(row)",
+                "static_cast<size_t>(k)",
+                "K",
+            );
+            let xv = cpu_load_act("x", "static_cast<size_t>(k)");
+            let mut acc_map = BTreeMap::new();
+            acc_map.insert("acc", "acc");
+            if has_outer {
+                acc_map.insert("outer_scale", "outer_val");
+            }
+            let epi = spec.epilogue.as_ref().map_or_else(
+                || {
+                    if has_outer {
+                        "(acc * outer_val)".to_owned()
+                    } else {
+                        "acc".to_owned()
+                    }
+                },
+                |e| emit_cpu_contract_expr(e, &acc_map, &buf_encs, "row", "0", "0"),
+            );
+            let st = cpu_store_out(&epi);
+            let _ = writeln!(
+                out,
+                "    (void)pdl_active;\n\
+                     for (int row = 0; row < M; ++row) {{\n\
+                         float acc = 0.0f;\n\
+                         for (int k = 0; k < K; ++k) {{ acc += {wv} * {xv}; }}"
+            );
+            if has_outer {
+                let _ = writeln!(
+                    out,
+                    "        const float outer_val = w_outer ? w_outer[row] : 1.0f;"
+                );
+            }
+            let _ = writeln!(out, "        out[row] = {st};\n    }}");
+        }
+        ContractGeometry::GroupedMoeGateUp { .. } => {
+            let gw = cpu_load_w(
+                "gate_w",
+                has_scales.then_some("gate_s"),
+                "row_idx",
+                "static_cast<size_t>(k)",
+                "hidden",
+            );
+            let uw = cpu_load_w(
+                "up_w",
+                has_scales.then_some("up_s"),
+                "row_idx",
+                "static_cast<size_t>(k)",
+                "hidden",
+            );
+            let xv = cpu_load_act("x", "static_cast<size_t>(k)");
+            let mut acc_map = BTreeMap::new();
+            acc_map.insert("gate", "g_acc");
+            acc_map.insert("up", "u_acc");
+            let epi = spec.epilogue.as_ref().map_or_else(
+                || "(siphon_cpu::silu(g_acc) * u_acc)".to_owned(),
+                |e| emit_cpu_contract_expr(e, &acc_map, &buf_encs, "n", "slot", "0"),
+            );
+            let st = cpu_store_out(&epi);
+            let _ = writeln!(
+                out,
+                "    for (int slot = 0; slot < top_k; ++slot) {{\n\
+                         const int e = topk_ids[slot];\n\
+                         for (int n = 0; n < inter; ++n) {{\n\
+                             const size_t row_idx = static_cast<size_t>(e) * static_cast<size_t>(inter) + static_cast<size_t>(n);\n\
+                             float g_acc = 0.0f, u_acc = 0.0f;\n\
+                             for (int k = 0; k < hidden; ++k) {{\n\
+                                 const float xv = {xv};\n\
+                                 g_acc += {gw} * xv;\n\
+                                 u_acc += {uw} * xv;\n\
+                             }}"
+            );
+            if has_outer {
+                let _ = writeln!(out, "            g_acc *= gate_s2[e]; u_acc *= up_s2[e];");
+            }
+            let _ = writeln!(
+                out,
+                "            mid[static_cast<size_t>(slot) * static_cast<size_t>(inter) + static_cast<size_t>(n)] = {st};\n\
+                         }}\n\
+                     }}"
+            );
+        }
+        ContractGeometry::GroupedMoeDownCombine { .. } => {
+            let dw = cpu_load_w(
+                "down_w",
+                has_scales.then_some("down_s"),
+                "row_idx",
+                "static_cast<size_t>(k)",
+                "inter",
+            );
+            let mv = cpu_load_act(
+                "mid",
+                "static_cast<size_t>(slot) * static_cast<size_t>(inter) + static_cast<size_t>(k)",
+            );
+            let mut acc_map = BTreeMap::new();
+            acc_map.insert("routed", "routed");
+            let epi = spec.epilogue.as_ref().map_or_else(
+                || "routed".to_owned(),
+                |e| emit_cpu_contract_expr(e, &acc_map, &buf_encs, "d", "0", "0"),
+            );
+            let st = cpu_store_out(&epi);
+            let round_exp = match spec.round_expert {
+                Some(QuantEncoding::Bf16) => {
+                    "siphon_cpu::bf16_to_f32(siphon_cpu::f32_to_bf16(acc))"
+                }
+                Some(QuantEncoding::F16) => "siphon_cpu::f16_to_f32(siphon_cpu::f32_to_f16(acc))",
+                _ => "acc",
+            };
+            let _ = writeln!(
+                out,
+                "    for (int d = 0; d < hidden; ++d) {{\n\
+                         float routed = 0.0f;\n\
+                         for (int slot = 0; slot < top_k; ++slot) {{\n\
+                             const int e = topk_ids[slot];\n\
+                             const size_t row_idx = static_cast<size_t>(e) * static_cast<size_t>(hidden) + static_cast<size_t>(d);\n\
+                             float acc = 0.0f;\n\
+                             for (int k = 0; k < inter; ++k) {{ acc += {dw} * {mv}; }}"
+            );
+            if has_outer {
+                let _ = writeln!(out, "            acc *= down_s2[e];");
+            }
+            let _ = writeln!(
+                out,
+                "            routed += ({round_exp}) * topk_weights[slot];\n\
+                         }}\n\
+                         out[d] = {st};\n\
+                     }}"
+            );
+        }
+        ContractGeometry::TiledGemm { .. } => {
+            let bv = cpu_load_w(
+                "b",
+                has_scales.then_some("b_scales"),
+                "static_cast<size_t>(col)",
+                "static_cast<size_t>(k)",
+                "K",
+            );
+            let av = cpu_load_act(
+                "a",
+                "static_cast<size_t>(row) * static_cast<size_t>(K) + static_cast<size_t>(k)",
+            );
+            let mut acc_map = BTreeMap::new();
+            acc_map.insert("acc", "acc");
+            if has_outer {
+                acc_map.insert("outer_scale", "outer_val");
+            }
+            let epi = spec.epilogue.as_ref().map_or_else(
+                || {
+                    if has_outer {
+                        "(acc * outer_val)".to_owned()
+                    } else {
+                        "acc".to_owned()
+                    }
+                },
+                |e| emit_cpu_contract_expr(e, &acc_map, &buf_encs, "row", "0", "col"),
+            );
+            let st = cpu_store_out(&epi);
+            let _ = writeln!(
+                out,
+                "    (void)pdl_active;\n\
+                     for (int row = 0; row < M; ++row) {{\n\
+                         for (int col = 0; col < N; ++col) {{\n\
+                             float acc = 0.0f;\n\
+                             for (int k = 0; k < K; ++k) {{ acc += {av} * {bv}; }}"
+            );
+            if has_outer {
+                let _ = writeln!(
+                    out,
+                    "            const float outer_val = b_outer ? b_outer[col] : 1.0f;"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "            c[static_cast<size_t>(row) * static_cast<size_t>(N) + static_cast<size_t>(col)] = {st};\n\
+                         }}\n\
+                     }}"
+            );
+        }
+    }
+    let _ = writeln!(out, "}}");
+    spec.default_grid(&program.schedule)
+}
+
+fn emit_cpu_contract_expr(
+    expr: &crate::dsl::tile_ir::TileExpr,
+    acc_map: &std::collections::BTreeMap<&str, &str>,
+    buf_encs: &std::collections::BTreeMap<&str, QuantEncoding>,
+    row_c: &str,
+    group_c: &str,
+    elem_c: &str,
+) -> String {
+    use crate::dsl::tile_ir::{TileBinaryOp, TileExpr, TileUnaryOp};
+    match expr {
+        TileExpr::Var(n) | TileExpr::Param(n) => acc_map
+            .get(n.as_str())
+            .map_or_else(|| format!("static_cast<float>({n})"), |&v| v.to_owned()),
+        TileExpr::LoadScalar { buf, index } | TileExpr::LoadTile { buf, base: index } => {
+            let idx = emit_cpu_contract_idx(index, row_c, group_c, elem_c);
+            let enc = buf_encs
+                .get(buf.as_str())
+                .copied()
+                .unwrap_or(QuantEncoding::F32);
+            match enc {
+                QuantEncoding::Bf16 => format!("siphon_cpu::bf16_to_f32({buf}[{idx}])"),
+                QuantEncoding::F16 => format!("siphon_cpu::f16_to_f32({buf}[{idx}])"),
+                QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 => {
+                    format!("siphon_cpu::e4m3_to_f32({buf}[{idx}])")
+                }
+                _ => format!("static_cast<float>({buf}[{idx}])"),
+            }
+        }
+        TileExpr::ConstF32(v) => format!("{v:.8e}f"),
+        TileExpr::ConstI32(v) => format!("{v}.0f"),
+        TileExpr::Unary { op, operand } => {
+            let a = emit_cpu_contract_expr(operand, acc_map, buf_encs, row_c, group_c, elem_c);
+            match op {
+                TileUnaryOp::Neg => format!("(-({a}))"),
+                TileUnaryOp::Abs => format!("std::fabs({a})"),
+                TileUnaryOp::Sqrt => format!("std::sqrt({a})"),
+                TileUnaryOp::Rsqrt => format!("(1.0f / std::sqrt({a}))"),
+                TileUnaryOp::Exp => format!("std::exp({a})"),
+                TileUnaryOp::Sigmoid => format!("(1.0f / (1.0f + std::exp(-({a}))))"),
+                TileUnaryOp::Silu => format!("siphon_cpu::silu({a})"),
+                TileUnaryOp::Tanh => format!("std::tanh({a})"),
+                TileUnaryOp::RoundTo(QuantEncoding::Bf16) => {
+                    format!("siphon_cpu::bf16_to_f32(siphon_cpu::f32_to_bf16({a}))")
+                }
+                TileUnaryOp::RoundTo(QuantEncoding::F16) => {
+                    format!("siphon_cpu::f16_to_f32(siphon_cpu::f32_to_f16({a}))")
+                }
+                TileUnaryOp::RoundTo(_) => a,
+            }
+        }
+        TileExpr::Binary { op, lhs, rhs } => {
+            let l = emit_cpu_contract_expr(lhs, acc_map, buf_encs, row_c, group_c, elem_c);
+            let r = emit_cpu_contract_expr(rhs, acc_map, buf_encs, row_c, group_c, elem_c);
+            match op {
+                TileBinaryOp::Add => format!("({l} + {r})"),
+                TileBinaryOp::Sub => format!("({l} - {r})"),
+                TileBinaryOp::Mul => format!("({l} * {r})"),
+                TileBinaryOp::Div => format!("({l} / {r})"),
+                TileBinaryOp::Max => format!("std::fmax({l}, {r})"),
+                TileBinaryOp::Min => format!("std::fmin({l}, {r})"),
+            }
+        }
+        TileExpr::Fma { a, b, c } => {
+            let ea = emit_cpu_contract_expr(a, acc_map, buf_encs, row_c, group_c, elem_c);
+            let eb = emit_cpu_contract_expr(b, acc_map, buf_encs, row_c, group_c, elem_c);
+            let ec = emit_cpu_contract_expr(c, acc_map, buf_encs, row_c, group_c, elem_c);
+            format!("std::fma({ea}, {eb}, {ec})")
+        }
+        TileExpr::Reduce { .. } | TileExpr::Mean(_) => "0.0f".to_owned(),
+    }
+}
+
+fn emit_cpu_contract_idx(
+    idx: &crate::dsl::tile_ir::IndexExpr,
+    row_c: &str,
+    group_c: &str,
+    elem_c: &str,
+) -> String {
+    use crate::dsl::tile_ir::IndexExpr;
+    match idx {
+        IndexExpr::Const(v) => format!("{v}ll"),
+        IndexExpr::Param(n) | IndexExpr::LoopVar(n) => format!("static_cast<int64_t>({n})"),
+        IndexExpr::GridRows => "1ll".to_owned(),
+        IndexExpr::Row => format!("static_cast<int64_t>({row_c})"),
+        IndexExpr::Group => format!("static_cast<int64_t>({group_c})"),
+        IndexExpr::Elem => format!("static_cast<int64_t>({elem_c})"),
+        IndexExpr::Add(a, b) => format!(
+            "({} + {})",
+            emit_cpu_contract_idx(a, row_c, group_c, elem_c),
+            emit_cpu_contract_idx(b, row_c, group_c, elem_c)
+        ),
+        IndexExpr::Sub(a, b) => format!(
+            "({} - {})",
+            emit_cpu_contract_idx(a, row_c, group_c, elem_c),
+            emit_cpu_contract_idx(b, row_c, group_c, elem_c)
+        ),
+        IndexExpr::Mul(a, b) => format!(
+            "({} * {})",
+            emit_cpu_contract_idx(a, row_c, group_c, elem_c),
+            emit_cpu_contract_idx(b, row_c, group_c, elem_c)
+        ),
+        IndexExpr::Div(a, b) => format!(
+            "({} / {})",
+            emit_cpu_contract_idx(a, row_c, group_c, elem_c),
+            emit_cpu_contract_idx(b, row_c, group_c, elem_c)
+        ),
+        IndexExpr::Mod(a, b) => format!(
+            "({} % {})",
+            emit_cpu_contract_idx(a, row_c, group_c, elem_c),
+            emit_cpu_contract_idx(b, row_c, group_c, elem_c)
+        ),
+    }
 }

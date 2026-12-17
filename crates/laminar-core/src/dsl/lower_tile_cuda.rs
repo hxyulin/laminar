@@ -486,6 +486,10 @@ impl CudaLowerCtx<'_> {
     }
 
     /// Emits the zero-overhead single-pass register-resident path for `vec_elems` items/thread.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Coordinates hoisted ReadOnlyWeight preloads, +r PDL anchors, lazy unpack, and statement emission."
+    )]
     fn emit_single_pass_block(
         &self,
         out: &mut String,
@@ -507,18 +511,21 @@ impl CudaLowerCtx<'_> {
                 if p.enc == QuantEncoding::Bf16 && vec_elems == 8 {
                     let _ = writeln!(
                         out,
-                        "{indent}const uint4 {}_raw = reinterpret_cast<const uint4*>({} + {base_c})[{vec_idx_expr}];",
+                        "{indent}uint4 {}_raw = siphon_dsl::load_weight_ca(reinterpret_cast<const uint4*>({} + {base_c}) + {vec_idx_expr});",
                         p.name, p.buf
                     );
-                    anchor_operands.push(format!("\"r\"({}_raw.x)", p.name));
+                    anchor_operands.push(format!(
+                        "\"+r\"({0}_raw.x), \"+r\"({0}_raw.y), \"+r\"({0}_raw.z), \"+r\"({0}_raw.w)",
+                        p.name
+                    ));
                     lazy_packed_weights.insert(p.name.clone(), (p.enc, vec_elems));
                 } else if p.enc == QuantEncoding::Bf16 && vec_elems == 4 {
                     let _ = writeln!(
                         out,
-                        "{indent}const uint2 {}_raw = reinterpret_cast<const uint2*>({} + {base_c})[{vec_idx_expr}];",
+                        "{indent}uint2 {}_raw = siphon_dsl::load_global_ca_u2(reinterpret_cast<const uint2*>({} + {base_c}) + {vec_idx_expr});",
                         p.name, p.buf
                     );
-                    anchor_operands.push(format!("\"r\"({}_raw.x)", p.name));
+                    anchor_operands.push(format!("\"+r\"({0}_raw.x), \"+r\"({0}_raw.y)", p.name));
                     lazy_packed_weights.insert(p.name.clone(), (p.enc, vec_elems));
                 } else {
                     self.emit_load_tile(
@@ -531,19 +538,19 @@ impl CudaLowerCtx<'_> {
                         vec_elems,
                         vec_idx_expr,
                     );
-                    anchor_operands.push(format!("\"f\"({}[0])", p.name));
+                    anchor_operands.push(format!("\"+f\"({}[0])", p.name));
                 }
             } else {
                 let load_expr = emit_scalar_load_expr(&p.buf, p.enc, &base_c);
-                let _ = writeln!(out, "{indent}const float {} = {load_expr};", p.name);
-                anchor_operands.push(format!("\"f\"({})", p.name));
+                let _ = writeln!(out, "{indent}float {} = {load_expr};", p.name);
+                anchor_operands.push(format!("\"+f\"({})", p.name));
             }
         }
 
         if self.pdl_enabled && !anchor_operands.is_empty() {
             let _ = writeln!(
                 out,
-                "{indent}asm volatile(\"\" : : {});",
+                "{indent}asm volatile(\"\" : {} : : \"memory\");",
                 anchor_operands.join(", ")
             );
         }

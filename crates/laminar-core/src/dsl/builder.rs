@@ -13,7 +13,7 @@ use anyhow::Context as _;
 
 use crate::{
     dsl::{
-        ArgRole, CustomKernelOp, EpilogueOp, InlineTarget, KernelArgSpec, KernelBody,
+        ArgRole, ContractSpec, CustomKernelOp, EpilogueOp, InlineTarget, KernelArgSpec, KernelBody,
         KernelProgram, LoadPolicy, MemLayout, MmaInst, OccupancyContract, PdlPolicy, PdlTrigger,
         QuantEncoding, ReduceScope, TargetArch, TileProgramSpec, TileSchedule, TuneConstraint,
         TuneExpr, TuneParam, TuneSpace, TuneValue,
@@ -68,6 +68,23 @@ impl KernelBuilder {
                 description: String::new(),
                 entry_symbol: None,
                 body: KernelBody::TileProgram(spec),
+                schedule,
+                epilogue: Vec::new(),
+                tune_space: None,
+            },
+        }
+    }
+
+    /// Starts a composable [`ContractSpec`] contraction kernel with a smart default schedule.
+    #[must_use]
+    pub fn contract(name: impl Into<String>, spec: ContractSpec) -> Self {
+        let schedule = spec.default_schedule(PdlPolicy::disabled(), OccupancyContract::default());
+        Self {
+            program: KernelProgram {
+                name: name.into(),
+                description: String::new(),
+                entry_symbol: None,
+                body: KernelBody::Contract(spec),
                 schedule,
                 epilogue: Vec::new(),
                 tune_space: None,

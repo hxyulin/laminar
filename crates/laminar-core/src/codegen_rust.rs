@@ -470,6 +470,7 @@ fn emit_metal_host_module(
         let metal_buf_args: Option<Vec<crate::dsl::KernelArgSpec>> = match &k.body {
             KernelBody::Custom(custom) => Some(custom.args.clone()),
             KernelBody::TileProgram(tp) => Some(tp.to_cuda_abi().0),
+            KernelBody::Contract(c) => Some(c.to_cuda_abi().0),
             _ => None,
         };
         if let Some(args) = metal_buf_args {
@@ -653,6 +654,7 @@ fn kernel_cuda_abi(
     use crate::dsl::{ArgRole, HcInjectMode};
     match &k.body {
         KernelBody::TileProgram(tp) => Some(tp.to_cuda_abi()),
+        KernelBody::Contract(c) => Some(c.to_cuda_abi()),
         KernelBody::Custom(c) => Some((
             c.args.clone(),
             c.scalar_params.clone(),

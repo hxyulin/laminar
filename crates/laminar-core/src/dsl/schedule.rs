@@ -589,7 +589,8 @@ impl TileSchedule {
             | KernelBody::PleGatherAdd { .. }
             | KernelBody::H256QuantB256f { .. }
             | KernelBody::MoeRouter { .. }
-            | KernelBody::ArgmaxPartials { .. } => 0,
+            | KernelBody::ArgmaxPartials { .. }
+            | KernelBody::Contract(_) => 0,
             KernelBody::Hint4XlGemm { .. } => 8192 + 512,
             KernelBody::Hint4XlMoe { is_down, .. } => {
                 if *is_down {
@@ -1222,6 +1223,16 @@ impl TileSchedule {
                 } else {
                     MmaInst::None
                 };
+                if matches!(
+                    body,
+                    KernelBody::Contract(c)
+                        if !matches!(c.geometry, crate::dsl::ContractGeometry::TiledGemm { .. })
+                ) {
+                    // Apple Silicon AGX peak-BW sweet spot: 2 simdgroups/TG, 2 rows/simdgroup
+                    // (zero stack spills + 16-lane half-warp combine enabled).
+                    s.block_threads = 64;
+                    s.rows_per_warp = 2;
+                }
                 s.vec_bytes = s.vec_bytes.clamp(4, 16).next_power_of_two().min(16);
                 s.clamp_smem_for_limit(body, METAL_MAX_SMEM_BYTES);
             }
@@ -1680,6 +1691,9 @@ fn validate_body_structural(body: &KernelBody) -> anyhow::Result<()> {
         }
         KernelBody::TileProgram(tp) => {
             tp.validate()?;
+        }
+        KernelBody::Contract(contract) => {
+            contract.validate()?;
         }
         KernelBody::Custom(custom) => {
             custom.validate_structural()?;

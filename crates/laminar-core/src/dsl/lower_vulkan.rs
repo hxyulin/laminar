@@ -364,6 +364,7 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
             [1, 1, 1]
         }
         KernelBody::TileProgram(tp) => emit_tile_program_vulkan(&mut src, tp, program),
+        KernelBody::Contract(c) => emit_contract_vulkan(&mut src, c, program),
         KernelBody::Custom(custom) => {
             if custom.resolve_target(TargetArch::VulkanCoopMat).is_none()
                 && let Some(fallback) = &custom.fallback_op
@@ -4993,4 +4994,155 @@ fn emit_tile_program_vulkan(
     }
     let _ = writeln!(out, "}}");
     spec.default_grid(threads)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Vulkan GLSL 4.60 compute shader lowering for composable ContractSpec."
+)]
+fn emit_contract_vulkan(
+    out: &mut String,
+    spec: &crate::dsl::contract_ir::ContractSpec,
+    program: &KernelProgram,
+) -> [u32; 3] {
+    use crate::dsl::{contract_ir::ContractGeometry, tile_ir::TileParam};
+
+    let threads = program.schedule.block_threads.max(32);
+    let _ = writeln!(
+        out,
+        "layout(local_size_x = {threads}, local_size_y = 1, local_size_z = 1) in;"
+    );
+
+    let full = spec.full_cuda_params();
+    let mut binding = 0usize;
+    let mut scalar_names = std::collections::BTreeSet::new();
+    let mut push_fields = Vec::new();
+    for p in &full {
+        match p {
+            TileParam::Buffer {
+                name,
+                read_only,
+                encoding,
+                ..
+            } => {
+                let ro = if *read_only { "readonly " } else { "" };
+                let gty = match encoding {
+                    QuantEncoding::I32 => "int",
+                    QuantEncoding::U32
+                    | QuantEncoding::U8
+                    | QuantEncoding::Fp8E4m3
+                    | QuantEncoding::Mxfp8
+                    | QuantEncoding::Nvfp4
+                    | QuantEncoding::Int4G64 => "uint",
+                    _ => "float",
+                };
+                let sname = sanitize_glsl_ident(name);
+                let _ = writeln!(
+                    out,
+                    "layout(std430, set = 0, binding = {binding}) {ro}buffer Buf_{sname} {{ {gty} {sname}[]; }};"
+                );
+                binding += 1;
+            }
+            TileParam::Scalar { name, encoding } => {
+                if name != "pdl_active" {
+                    let gty = match encoding {
+                        QuantEncoding::F32 | QuantEncoding::F64 => "float",
+                        _ => "int",
+                    };
+                    let sname = sanitize_glsl_ident(name);
+                    push_fields.push(format!("    {gty} {sname};"));
+                    scalar_names.insert(name.clone());
+                }
+            }
+        }
+    }
+    if !push_fields.is_empty() {
+        let _ = writeln!(out, "layout(push_constant) uniform PushParams {{");
+        for f in &push_fields {
+            let _ = writeln!(out, "{f}");
+        }
+        let _ = writeln!(out, "}} pc;");
+    }
+
+    let _ = writeln!(
+        out,
+        "float _laminar_silu(float x) {{ return x / (1.0 + exp(-x)); }}\n\
+         float _laminar_sigmoid(float x) {{ return 1.0 / (1.0 + exp(-x)); }}"
+    );
+    let _ = writeln!(out, "void main() {{");
+    let _ = writeln!(
+        out,
+        "    // Composable Contract IR ({}) | weight={} act={} out={}",
+        spec.geometry.keyword(),
+        spec.weight_enc,
+        spec.act_enc,
+        spec.out_enc
+    );
+    match spec.geometry {
+        ContractGeometry::DenseGemv { .. } => {
+            let _ = writeln!(
+                out,
+                "    int row = int(gl_GlobalInvocationID.x);\n\
+                     if (row >= pc.M) return;\n\
+                     float acc = 0.0;\n\
+                     for (int k = 0; k < pc.K; ++k) {{\n\
+                         acc += float(w[row * pc.K + k]) * float(x[k]);\n\
+                     }}\n\
+                     out_buf_store: ;\n\
+                     out[row] = acc;"
+            );
+        }
+        ContractGeometry::GroupedMoeGateUp { .. } => {
+            let _ = writeln!(
+                out,
+                "    int idx = int(gl_GlobalInvocationID.x);\n\
+                     if (idx >= pc.top_k * pc.inter) return;\n\
+                     int slot = idx / pc.inter;\n\
+                     int n = idx - slot * pc.inter;\n\
+                     int e = topk_ids[slot];\n\
+                     float gate = 0.0;\n\
+                     float up = 0.0;\n\
+                     int base = (e * pc.inter + n) * pc.hidden;\n\
+                     for (int k = 0; k < pc.hidden; ++k) {{\n\
+                         float xv = float(x[k]);\n\
+                         gate += float(gate_w[base + k]) * xv;\n\
+                         up += float(up_w[base + k]) * xv;\n\
+                     }}\n\
+                     mid[slot * pc.inter + n] = _laminar_silu(gate) * up;"
+            );
+        }
+        ContractGeometry::GroupedMoeDownCombine { .. } => {
+            let _ = writeln!(
+                out,
+                "    int d = int(gl_GlobalInvocationID.x);\n\
+                     if (d >= pc.hidden) return;\n\
+                     float routed = 0.0;\n\
+                     for (int slot = 0; slot < pc.top_k; ++slot) {{\n\
+                         int e = topk_ids[slot];\n\
+                         float acc = 0.0;\n\
+                         int base = (e * pc.hidden + d) * pc.inter;\n\
+                         for (int k = 0; k < pc.inter; ++k) {{\n\
+                             acc += float(down_w[base + k]) * float(mid[slot * pc.inter + k]);\n\
+                         }}\n\
+                         routed += acc * topk_weights[slot];\n\
+                     }}\n\
+                     out[d] = routed;"
+            );
+        }
+        ContractGeometry::TiledGemm { .. } => {
+            let _ = writeln!(
+                out,
+                "    int col = int(gl_GlobalInvocationID.x);\n\
+                     int row = int(gl_GlobalInvocationID.y);\n\
+                     if (row >= pc.M || col >= pc.N) return;\n\
+                     float acc = 0.0;\n\
+                     for (int k = 0; k < pc.K; ++k) {{\n\
+                         acc += float(a[row * pc.K + k]) * float(b[col * pc.K + k]);\n\
+                     }}\n\
+                     c[row * pc.N + col] = acc;"
+            );
+        }
+    }
+    let _ = writeln!(out, "}}");
+    spec.default_grid(&program.schedule)
 }

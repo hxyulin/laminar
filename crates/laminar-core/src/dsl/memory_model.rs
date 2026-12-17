@@ -485,6 +485,10 @@ pub fn verify_program_memory_model(
             let (model, ops) = synthesize_tile_program_memory_model(tp, sched.block_threads);
             model.verify(&ops)
         }
+        KernelBody::Contract(_) => {
+            // Zero-SMEM register-resident contractions have no shared-memory hazards.
+            Ok(())
+        }
         KernelBody::Custom(custom) => {
             let sym = custom.op_name.as_str();
             if sym.contains("hc_up_mix") && sym.contains("prefill") {

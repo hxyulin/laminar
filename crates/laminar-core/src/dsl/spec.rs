@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     dsl::{
         EmittedKernelSource,
+        contract_ir::ContractSpec,
         epilogue::EpilogueOp,
         ext::CustomKernelOp,
         lower_cpu, lower_cuda, lower_metal, lower_vulkan,
@@ -808,6 +809,9 @@ pub enum KernelBody {
     },
     /// Composable Row/Tile Descriptor IR lowering to zero-overhead CUDA, Metal, Vulkan, and CPU code.
     TileProgram(TileProgramSpec),
+    /// Composable Contraction IR (`DenseGemv`, `GroupedMoeGateUp`, `GroupedMoeDownCombine`, `TiledGemm`)
+    /// with pluggable [`crate::dsl::codec::FormatCodec`] and shared [`crate::dsl::tile_ir::TileExpr`] epilogue DAG.
+    Contract(ContractSpec),
     /// Open extension operator carrying typed per-backend inline intrinsics while inheriting
     /// all DSL safety contracts (PDL `__restrict__` hygiene, `__launch_bounds__`, validation).
     Custom(CustomKernelOp),
@@ -853,6 +857,7 @@ impl KernelBody {
             Self::MoeRouter { .. } => "moe_router",
             Self::ArgmaxPartials { .. } => "argmax_partials",
             Self::TileProgram(_) => "tile_program",
+            Self::Contract(_) => "contract",
             Self::Custom(_) => "custom",
         }
     }
@@ -895,6 +900,7 @@ impl KernelBody {
             Self::MoeRouter { .. } | Self::ArgmaxPartials { .. } => QuantEncoding::F32,
             Self::AdamWStep { param_enc, .. } => *param_enc,
             Self::TileProgram(tp) => tp.primary_encoding(),
+            Self::Contract(c) => c.weight_enc,
             Self::Custom(custom) => custom.primary_encoding(),
         }
     }
@@ -1003,6 +1009,9 @@ impl KernelProgram {
         match &self.body {
             KernelBody::TileProgram(tp) => {
                 out.extend(tp.read_only_param_names());
+            }
+            KernelBody::Contract(c) => {
+                out.extend(c.read_only_param_names());
             }
             KernelBody::Custom(custom) => {
                 for arg in &custom.args {

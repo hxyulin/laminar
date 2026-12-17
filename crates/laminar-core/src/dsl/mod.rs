@@ -8,9 +8,13 @@
 //! - C++20 host CPU SIMD (AVX-512, AVX2+FMA, ARM NEON)
 
 pub mod builder;
+pub mod codec;
+pub mod contract_ir;
 pub mod cuda_modules;
 pub mod epilogue;
 pub mod ext;
+pub mod lower_contract_cuda;
+pub mod lower_contract_metal;
 pub mod lower_cpu;
 pub mod lower_cuda;
 pub mod lower_metal;
@@ -31,6 +35,8 @@ pub mod tune;
 use serde::{Deserialize, Serialize};
 
 pub use builder::{KernelBuilder, LamModuleBuilder};
+pub use codec::{CompanionNaming, CudaCodecTier, FormatCodec};
+pub use contract_ir::{ContractGeometry, ContractSpec};
 pub use cuda_modules::{STDLIB_CUDA_MODULES, emit_cuda_stdlib_module};
 pub use epilogue::{EpilogueContext, EpilogueOp, EpilogueRequirements};
 pub use ext::{CustomKernelOp, InlineTarget, PdlMode, SourceLoc};

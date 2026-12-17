@@ -117,6 +117,10 @@ pub const STDLIB_SUITE_SOURCES: &[(&str, &str)] = &[
         "tile_descriptors.lam",
         include_str!("../../../../stdlib/tile_descriptors.lam"),
     ),
+    (
+        "contract_descriptors.lam",
+        include_str!("../../../../stdlib/contract_descriptors.lam"),
+    ),
 ];
 
 /// Environment variable specifying colon/semicolon-separated directories of external `*.lam`
@@ -489,6 +493,15 @@ fn classify_program(program: &KernelProgram) -> (String, Vec<String>) {
                 "norm"
             } else {
                 "elementwise"
+            }
+        }
+        KernelBody::Contract(c) => {
+            tags.push("contract".to_owned());
+            match c.geometry {
+                crate::dsl::ContractGeometry::DenseGemv { .. } => "gemv",
+                crate::dsl::ContractGeometry::GroupedMoeGateUp { .. }
+                | crate::dsl::ContractGeometry::GroupedMoeDownCombine { .. } => "moe",
+                crate::dsl::ContractGeometry::TiledGemm { .. } => "gemm",
             }
         }
         KernelBody::Custom(custom) => {
