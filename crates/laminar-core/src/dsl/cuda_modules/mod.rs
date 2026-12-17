@@ -14,6 +14,10 @@ use crate::dsl::schedule::TargetArch;
 /// Embedded shared CUDA headers resolved when emitting [`STDLIB_CUDA_MODULES`].
 const HEADERS: &[(&str, &str)] = &[
     ("arch.cuh", include_str!("include/arch.cuh")),
+    (
+        "attention_common.cuh",
+        include_str!("include/attention_common.cuh"),
+    ),
     ("cluster_sm89.cuh", include_str!("include/cluster_sm89.cuh")),
     ("conv_step.cuh", include_str!("include/conv_step.cuh")),
     ("linear_int8.cuh", include_str!("include/linear_int8.cuh")),
@@ -32,20 +36,52 @@ const HEADERS: &[(&str, &str)] = &[
 
 /// Embedded CUDA stdlib translation units `(stem, source)`.
 const MODULES: &[(&str, &str)] = &[
+    ("attention_decode", include_str!("attention_decode.cu")),
+    ("attention_prefill", include_str!("attention_prefill.cu")),
+    ("attention_rows", include_str!("attention_rows.cu")),
+    ("conv", include_str!("conv.cu")),
+    ("draft", include_str!("draft.cu")),
+    ("elementwise", include_str!("elementwise.cu")),
+    ("expert_matmul", include_str!("expert_matmul.cu")),
+    ("experts", include_str!("experts.cu")),
+    ("experts_rows", include_str!("experts_rows.cu")),
     ("linear", include_str!("linear.cu")),
     ("linear_fp8", include_str!("linear_fp8.cu")),
     ("linear_nvfp4", include_str!("linear_nvfp4.cu")),
-    ("linear_rows", include_str!("linear_rows.cu")),
     ("linear_nvfp4_rows", include_str!("linear_nvfp4_rows.cu")),
+    ("linear_rows", include_str!("linear_rows.cu")),
+    ("megakernel", include_str!("megakernel.cu")),
+    ("misc", include_str!("misc.cu")),
+    ("norm", include_str!("norm.cu")),
+    ("routing", include_str!("routing.cu")),
+    ("sample", include_str!("sample.cu")),
+    ("spec", include_str!("spec.cu")),
+    ("vision", include_str!("vision.cu")),
 ];
 
 /// Canonical list of all registered CUDA stdlib module stems.
 pub const STDLIB_CUDA_MODULES: &[&str] = &[
+    "attention_decode",
+    "attention_prefill",
+    "attention_rows",
+    "conv",
+    "draft",
+    "elementwise",
+    "expert_matmul",
+    "experts",
+    "experts_rows",
     "linear",
     "linear_fp8",
     "linear_nvfp4",
-    "linear_rows",
     "linear_nvfp4_rows",
+    "linear_rows",
+    "megakernel",
+    "misc",
+    "norm",
+    "routing",
+    "sample",
+    "spec",
+    "vision",
 ];
 
 fn lookup_header(name: &str) -> Option<&'static str> {
