@@ -1,17 +1,14 @@
-#[doc("Qwen 4 2-stage cp.async pipelined 128x128x32 native INT8 Tensor Core GEMM (mma.m16n8k32.s32.s8.s8.s32, zero bank conflicts, 0 spills).")]
+#[doc("Pure declarative Qwen 4 2-stage cp.async pipelined 128x128x32 native INT8 Tensor Core GEMM (mma.m16n8k32.s32.s8.s8.s32, 0 spills).")]
 #[occupancy(min_blocks = 1, max_regs = 128, max_spills = 0)]
-kernel qwen4_gemm_int8_tc_128x128_cpasync<M: dim = 512, N: dim = 8192, K: dim = 2048>(
-    act a_q: Tensor<[M, K], int8>,
-    act a_s: Tensor<[M], f32>,
-    weight b_q: Tensor<[N, K], int8>,
-    weight b_s: Tensor<[N], f32>,
-    out out: Tensor<[M, N], bf16>,
-    param m: i32,
-    param n: i32,
-    param k: i32,
-) {
-    grid (64, 4, 1);
-    smem 0;
+kernel qwen4_gemm_int8_tc_128x128_cpasync {
+    op tiled_gemm(
+        m = 512,
+        n = 8192,
+        k = 2048,
+        weight = int8,
+        act = int8,
+        out = bf16,
+    );
 
     schedule {
         threads: 256,
@@ -27,128 +24,8 @@ kernel qwen4_gemm_int8_tc_128x128_cpasync<M: dim = 512, N: dim = 8192, K: dim = 
         mma: cuda_m16n8k32_int8,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    constexpr int kBm = 128;
-    constexpr int kBn = 128;
-    constexpr int kBk = 32;
-    constexpr int kStride = 48;  // 32 + 16 pad eliminates SMEM bank conflicts.
-    __shared__ __align__(16) int8_t smem_a[2][kBm * kStride];
-    __shared__ __align__(16) int8_t smem_b[2][kBn * kStride];
-
-    const int tile_n = static_cast<int>(blockIdx.x) * kBn;
-    const int tile_m = static_cast<int>(blockIdx.y) * kBm;
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int wm = warp >> 2;  // 0..1 (2x64 = 128 M rows)
-    const int wn = warp & 3;   // 0..3 (4x32 = 128 N cols)
-    const int g = lane >> 2;
-    const int t = lane & 3;
-
-    // Each warp computes 64x32 = 4x4 MMA tiles (m16n8k32).
-    int32_t acc[4][4][4];
-#pragma unroll
-    for (int mi = 0; mi < 4; ++mi)
-#pragma unroll
-        for (int ni = 0; ni < 4; ++ni)
-            acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0;
-
-    // 256 threads x 16B = 4096B = 128 rows x 32B per stage (1 cp.async per thread for A, 1 for B!).
-    const int ld_row = tid >> 1;      // 0..127
-    const int ld_col = (tid & 1) * 16; // 0 or 16
-    const int gr_a = tile_m + ld_row;
-    const int gr_b = tile_n + ld_row;
-    const bool valid_a = (gr_a < m);
-    const bool valid_b = (gr_b < n);
-
-    auto issue_stage = [&](int s, int kk) {
-        int8_t* dst_a = &smem_a[s][ld_row * kStride + ld_col];
-        int8_t* dst_b = &smem_b[s][ld_row * kStride + ld_col];
-        if (valid_a) {
-            siphon_dsl::cp_async16_cg(dst_a, a_q + static_cast<uint64_t>(gr_a) * k + kk + ld_col);
-        } else {
-            *reinterpret_cast<uint4*>(dst_a) = make_uint4(0u, 0u, 0u, 0u);
-        }
-        if (valid_b) {
-            siphon_dsl::cp_async16_cg(dst_b, b_q + static_cast<uint64_t>(gr_b) * k + kk + ld_col);
-        } else {
-            *reinterpret_cast<uint4*>(dst_b) = make_uint4(0u, 0u, 0u, 0u);
-        }
-    };
-
-    const int n_stages = k / kBk;
-    if (n_stages <= 0) return;
-    issue_stage(0, 0);
-    siphon_dsl::cp_async_commit();
-
-    for (int st = 0; st < n_stages; ++st) {
-        const int cur = st & 1;
-        const int nxt = cur ^ 1;
-        if (st + 1 < n_stages) {
-            issue_stage(nxt, (st + 1) * kBk);
-            siphon_dsl::cp_async_commit();
-            siphon_dsl::cp_async_wait<1>();
-        } else {
-            siphon_dsl::cp_async_wait<0>();
-        }
-        __syncthreads();
-
-        uint32_t af[4][4];
-#pragma unroll
-        for (int mi = 0; mi < 4; ++mi) {
-            const int r0 = wm * 64 + mi * 16 + g;
-            const int r1 = r0 + 8;
-            af[mi][0] = *reinterpret_cast<const uint32_t*>(&smem_a[cur][r0 * kStride + t * 4]);
-            af[mi][1] = *reinterpret_cast<const uint32_t*>(&smem_a[cur][r1 * kStride + t * 4]);
-            af[mi][2] = *reinterpret_cast<const uint32_t*>(&smem_a[cur][r0 * kStride + 16 + t * 4]);
-            af[mi][3] = *reinterpret_cast<const uint32_t*>(&smem_a[cur][r1 * kStride + 16 + t * 4]);
-        }
-#pragma unroll
-        for (int ni = 0; ni < 4; ++ni) {
-            const int nr = wn * 32 + ni * 8 + g;
-            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&smem_b[cur][nr * kStride + t * 4]);
-            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&smem_b[cur][nr * kStride + 16 + t * 4]);
-#pragma unroll
-            for (int mi = 0; mi < 4; ++mi) {
-                asm volatile(
-                    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                    : "+r"(acc[mi][ni][0]), "+r"(acc[mi][ni][1]),
-                      "+r"(acc[mi][ni][2]), "+r"(acc[mi][ni][3])
-                    : "r"(af[mi][0]), "r"(af[mi][1]), "r"(af[mi][2]), "r"(af[mi][3]),
-                      "r"(b0), "r"(b1));
-            }
-        }
-        __syncthreads();
-    }
-
-#pragma unroll
-    for (int mi = 0; mi < 4; ++mi) {
-        const int r0 = tile_m + wm * 64 + mi * 16 + g;
-        const int r1 = r0 + 8;
-        const float sa0 = (r0 < m) ? a_s[r0] : 0.0f;
-        const float sa1 = (r1 < m) ? a_s[r1] : 0.0f;
-#pragma unroll
-        for (int ni = 0; ni < 4; ++ni) {
-            const int c0 = tile_n + wn * 32 + ni * 8 + 2 * t;
-            if (c0 + 1 < n) {
-                const float sb0 = __ldg(b_s + c0);
-                const float sb1 = __ldg(b_s + c0 + 1);
-                if (r0 < m) {
-                    out[static_cast<uint64_t>(r0) * n + c0] =
-                        __float2bfloat16(static_cast<float>(acc[mi][ni][0]) * sa0 * sb0);
-                    out[static_cast<uint64_t>(r0) * n + c0 + 1] =
-                        __float2bfloat16(static_cast<float>(acc[mi][ni][1]) * sa0 * sb1);
-                }
-                if (r1 < m) {
-                    out[static_cast<uint64_t>(r1) * n + c0] =
-                        __float2bfloat16(static_cast<float>(acc[mi][ni][2]) * sa1 * sb0);
-                    out[static_cast<uint64_t>(r1) * n + c0 + 1] =
-                        __float2bfloat16(static_cast<float>(acc[mi][ni][3]) * sa1 * sb1);
-                }
-            }
-        }
-    }"#;
+    epilogue {
+        scale_outer();
     }
 }
 

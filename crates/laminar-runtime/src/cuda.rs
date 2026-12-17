@@ -915,7 +915,8 @@ impl CudaRuntime {
         unsafe { check_cu((self.api.cu_memset_d8)(dst, 0, bytes), "cuMemsetD8") }
     }
 
-    /// Configures `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` when `smem_bytes > 48 KiB`.
+    /// Configures `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` whenever dynamic shared memory
+    /// may push total (static + dynamic) shared memory past the 48 KiB default opt-in threshold.
     ///
     /// # Safety
     /// `func` must be a valid live `CUfunction` belonging to the active CUDA context.
@@ -924,7 +925,7 @@ impl CudaRuntime {
         func: CuFunction,
         smem_bytes: u32,
     ) -> anyhow::Result<()> {
-        if smem_bytes <= 49_152 {
+        if smem_bytes == 0 {
             return Ok(());
         }
         // CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8
@@ -933,6 +934,21 @@ impl CudaRuntime {
             check_cu(
                 (self.api.cu_func_set_attribute)(func, 8, smem_bytes.cast_signed()),
                 "cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES)",
+            )
+        }
+    }
+
+    /// Enables non-portable CTA cluster sizes (`> 8`, e.g. Blackwell `cluster16`) on `func`.
+    ///
+    /// # Safety
+    /// `func` must be a valid live `CUfunction` belonging to the active CUDA context.
+    pub unsafe fn set_non_portable_cluster_allowed(&self, func: CuFunction) -> anyhow::Result<()> {
+        // CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED = 14
+        // SAFETY: Caller guarantees `func` is a live `CUfunction`.
+        unsafe {
+            check_cu(
+                (self.api.cu_func_set_attribute)(func, 14, 1),
+                "cuFuncSetAttribute(NON_PORTABLE_CLUSTER_SIZE_ALLOWED)",
             )
         }
     }

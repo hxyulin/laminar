@@ -417,7 +417,7 @@ fn emit_cuda_body(
             num_q_heads,
             split_kv,
             out_enc,
-            ..
+            output_gate,
         } => emit_attention_split_reduce(
             src,
             entry_symbol,
@@ -425,6 +425,7 @@ fn emit_cuda_body(
             *num_q_heads,
             *split_kv,
             *out_enc,
+            *output_gate,
             program,
             is_sm89,
             pdl_enabled,
@@ -9304,7 +9305,8 @@ fn emit_attention_decode(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Passes unpacked KernelBody::AttentionSplitReduce fields directly for CUDA codegen."
+    clippy::too_many_lines,
+    reason = "Passes unpacked KernelBody::AttentionSplitReduce fields and emits both Qwen 4 64-split gated and generic split-KV reducers."
 )]
 fn emit_attention_split_reduce(
     out: &mut String,
@@ -9313,6 +9315,7 @@ fn emit_attention_split_reduce(
     num_q_heads: usize,
     split_kv: usize,
     out_enc: QuantEncoding,
+    output_gate: bool,
     program: &KernelProgram,
     is_sm89: bool,
     pdl_enabled: bool,
@@ -9320,6 +9323,136 @@ fn emit_attention_split_reduce(
 ) -> [u32; 3] {
     let sched = &program.schedule;
     let out_ty = out_enc.cuda_storage_type();
+    if output_gate && split_kv == 64 && head_dim == 256 && out_enc == QuantEncoding::Bf16 {
+        // Exact-ABI Qwen 4 64-split QSA deterministic ascending-split warp-shuffle reduction +
+        // sigmoid output gate (`(part_m, part_l, part_o, gate, attn_out, rows, num_q_heads)`).
+        let params = [
+            ptr_param("float", "part_m", ArgRole::ActivationIn, true, pdl_enabled),
+            ptr_param("float", "part_l", ArgRole::ActivationIn, true, pdl_enabled),
+            ptr_param("float", "part_o", ArgRole::ActivationIn, true, pdl_enabled),
+            ptr_param(
+                "__nv_bfloat16",
+                "gate",
+                ArgRole::ActivationIn,
+                true,
+                pdl_enabled,
+            ),
+            ptr_param(
+                "__nv_bfloat16",
+                "attn_out",
+                ArgRole::Output,
+                false,
+                pdl_enabled,
+            ),
+            "int rows".to_owned(),
+            "int num_q_heads".to_owned(),
+        ];
+        let _ = writeln!(
+            out,
+            "\nextern \"C\" __global__ {}{}\nvoid {sym}(\n    {}\n) {{",
+            cluster_attr(sched, is_sm89),
+            launch_bounds_attr(sched),
+            params.join(",\n    ")
+        );
+        if pdl_enabled {
+            let _ = writeln!(
+                out,
+                "    siphon_dsl::pdl_wait();\n    siphon_dsl::pdl_trigger();"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "    const int r = static_cast<int>(blockIdx.x);\n\
+             const int qh = static_cast<int>(blockIdx.y);\n\
+             const int dtile = static_cast<int>(blockIdx.z);\n\
+             const int tid = static_cast<int>(threadIdx.x);\n\
+             if (r >= rows || qh >= num_q_heads || dtile >= 8 || tid >= 32) return;\n\
+             \n\
+             const float flt_max = __int_as_float(0x7f7fffff);\n\
+             const uint64_t head_idx = static_cast<uint64_t>(r) * num_q_heads + qh;\n\
+             const uint64_t ml_base = head_idx * 64;\n\
+             const float m0 = part_m[ml_base + tid];\n\
+             const float l0 = part_l[ml_base + tid];\n\
+             const float m1 = part_m[ml_base + 32 + tid];\n\
+             const float l1 = part_l[ml_base + 32 + tid];\n\
+             const bool a0 = l0 > 0.0f;\n\
+             const bool a1 = l1 > 0.0f;\n\
+             const uint32_t mask0 = __ballot_sync(0xffffffffu, a0);\n\
+             const uint32_t mask1 = __ballot_sync(0xffffffffu, a1);\n\
+             \n\
+             const float m_all = fmaxf(siphon_dsl::warp_reduce_max(a0 ? m0 : -flt_max),\n\
+                                       siphon_dsl::warp_reduce_max(a1 ? m1 : -flt_max));\n\
+             const float w0 = a0 ? exp2f(m0 - m_all) : 0.0f;\n\
+             const float w1 = a1 ? exp2f(m1 - m_all) : 0.0f;\n\
+             const float l_all = siphon_dsl::warp_reduce_sum(l0 * w0) + siphon_dsl::warp_reduce_sum(l1 * w1);\n\
+             const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;\n\
+             \n\
+             const int d = dtile * 32 + tid;\n\
+             const float* po = part_o + ml_base * 256 + d;\n\
+             float o_all = 0.0f;\n\
+             if (mask0 == 0xffffffffu && mask1 == 0xffffffffu) {{\n\
+             #pragma unroll\n\
+                 for (int s = 0; s < 32; s += 8) {{\n\
+                     const float v0 = po[(s + 0) * 256];\n\
+                     const float v1 = po[(s + 1) * 256];\n\
+                     const float v2 = po[(s + 2) * 256];\n\
+                     const float v3 = po[(s + 3) * 256];\n\
+                     const float v4 = po[(s + 4) * 256];\n\
+                     const float v5 = po[(s + 5) * 256];\n\
+                     const float v6 = po[(s + 6) * 256];\n\
+                     const float v7 = po[(s + 7) * 256];\n\
+                     o_all = fmaf(__shfl_sync(0xffffffffu, w0, s + 0), v0, o_all);\n\
+                     o_all = fmaf(__shfl_sync(0xffffffffu, w0, s + 1), v1, o_all);\n\
+                     o_all = fmaf(__shfl_sync(0xffffffffu, w0, s + 2), v2, o_all);\n\
+                     o_all = fmaf(__shfl_sync(0xffffffffu, w0, s + 3), v3, o_all);\n\
+                     o_all = fmaf(__shfl_sync(0xffffffffu, w0, s + 4), v4, o_all);\n\
+                     o_all = fmaf(__shfl_sync(0xffffffffu, w0, s + 5), v5, o_all);\n\
+                     o_all = fmaf(__shfl_sync(0xffffffffu, w0, s + 6), v6, o_all);\n\
+                     o_all = fmaf(__shfl_sync(0xffffffffu, w0, s + 7), v7, o_all);\n\
+                 }}\n\
+             #pragma unroll\n\
+                 for (int s = 0; s < 32; s += 8) {{\n\
+                     const float v0 = po[(32 + s + 0) * 256];\n\
+                     const float v1 = po[(32 + s + 1) * 256];\n\
+                     const float v2 = po[(32 + s + 2) * 256];\n\
+                     const float v3 = po[(32 + s + 3) * 256];\n\
+                     const float v4 = po[(32 + s + 4) * 256];\n\
+                     const float v5 = po[(32 + s + 5) * 256];\n\
+                     const float v6 = po[(32 + s + 6) * 256];\n\
+                     const float v7 = po[(32 + s + 7) * 256];\n\
+                     o_all = fmaf(__shfl_sync(0xffffffffu, w1, s + 0), v0, o_all);\n\
+                     o_all = fmaf(__shfl_sync(0xffffffffu, w1, s + 1), v1, o_all);\n\
+                     o_all = fmaf(__shfl_sync(0xffffffffu, w1, s + 2), v2, o_all);\n\
+                     o_all = fmaf(__shfl_sync(0xffffffffu, w1, s + 3), v3, o_all);\n\
+                     o_all = fmaf(__shfl_sync(0xffffffffu, w1, s + 4), v4, o_all);\n\
+                     o_all = fmaf(__shfl_sync(0xffffffffu, w1, s + 5), v5, o_all);\n\
+                     o_all = fmaf(__shfl_sync(0xffffffffu, w1, s + 6), v6, o_all);\n\
+                     o_all = fmaf(__shfl_sync(0xffffffffu, w1, s + 7), v7, o_all);\n\
+                 }}\n\
+             }} else if (mask1 == 0u && mask0 == 1u) {{\n\
+                 o_all = fmaf(__shfl_sync(0xffffffffu, w0, 0), po[0], 0.0f);\n\
+             }} else {{\n\
+                 uint32_t m_lo = mask0;\n\
+                 while (m_lo != 0u) {{\n\
+                     const int s = __ffs(static_cast<int>(m_lo)) - 1;\n\
+                     m_lo &= m_lo - 1u;\n\
+                     o_all = fmaf(__shfl_sync(0xffffffffu, w0, s), po[s * 256], o_all);\n\
+                 }}\n\
+                 uint32_t m_hi = mask1;\n\
+                 while (m_hi != 0u) {{\n\
+                     const int s = __ffs(static_cast<int>(m_hi)) - 1;\n\
+                     m_hi &= m_hi - 1u;\n\
+                     o_all = fmaf(__shfl_sync(0xffffffffu, w1, s), po[(32 + s) * 256], o_all);\n\
+                 }}\n\
+             }}\n\
+             \n\
+             const uint64_t q_off = head_idx * 256 + d;\n\
+             attn_out[q_off] =\n\
+                 siphon_dsl::f32_to_bf16((o_all * inv_l) * siphon_dsl::sigmoidf_fast(siphon_dsl::bf16_to_f32(gate[q_off])));\n\
+             }}"
+        );
+        return [1, num_q_heads as u32, 8];
+    }
     let params = [
         ptr_param("float", "out_partial", ArgRole::Scratch, true, pdl_enabled),
         ptr_param("float", "lse_partial", ArgRole::Scratch, true, pdl_enabled),

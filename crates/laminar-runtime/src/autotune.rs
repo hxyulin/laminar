@@ -1501,6 +1501,19 @@ pub fn autotune_contract(
                 })
                 .collect();
 
+            let launch_smem = if emitted.source.contains("extern __shared__") {
+                emitted.dynamic_smem_bytes as u32
+            } else {
+                0
+            };
+            if matches!(
+                cand.program.schedule.reduce_scope,
+                laminar_core::dsl::ReduceScope::Cluster { size } if size > 8
+            ) {
+                // SAFETY: `func` is a live `CUfunction` loaded for this candidate.
+                let _ = unsafe { cuda_rt.set_non_portable_cluster_allowed(func) };
+            }
+
             // Automatic numerical parity + edge-case verification against the baseline tactic oracle.
             let parity_res = if let Some(oracle) = parity_oracle.as_mut() {
                 // SAFETY: `kernel_params` matches the parsed CUDA signature and all pointers are live.
@@ -1510,7 +1523,7 @@ pub fn autotune_contract(
                         func,
                         emitted.launch_grid,
                         emitted.launch_block,
-                        emitted.dynamic_smem_bytes as u32,
+                        launch_smem,
                         &parsed_params,
                         &allocs,
                         &mut kernel_params,
@@ -1589,7 +1602,7 @@ pub fn autotune_contract(
                     func,
                     emitted.launch_grid,
                     emitted.launch_block,
-                    emitted.dynamic_smem_bytes as u32,
+                    launch_smem,
                     &mut kernel_params,
                     cfg.warmup,
                     cfg.iters,
