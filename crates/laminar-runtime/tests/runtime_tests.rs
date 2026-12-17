@@ -1545,3 +1545,259 @@ fn metal_generic_safetensors_moe_gemv_fa2_d256_and_qwen4_compile_parity() {
         assert!(pipe.stats().max_total_threads_per_threadgroup >= 64);
     }
 }
+
+#[test]
+#[cfg(target_os = "macos")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "End-to-end live Metal tactic racing, cache hit, parity, and RecipeSet persistence test for TileProgram and Contract."
+)]
+fn test_live_metal_contract_tactic_racing_tile_and_contract() {
+    use laminar_core::{
+        RecipeOpKind, RecipeSet, TargetSpec,
+        dsl::{KernelContract, TargetArch},
+        lang::parse_lam,
+    };
+    use laminar_runtime::{AutotuneConfig, KernelCache, MetalRuntime, autotune_metal_contract};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "laminar_stage3_metal_tactics_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let cache = KernelCache::new(&tmp_dir).unwrap();
+    if !MetalRuntime::is_available(&cache) {
+        return;
+    }
+    let mtl = MetalRuntime::new(&cache).unwrap();
+    let target = TargetSpec::from_preset("metal-m5-max").unwrap();
+
+    let tile_src = include_str!("../../../stdlib/tile_descriptors.lam");
+    let tile_rms = parse_lam(tile_src)
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == "tile_qwen4_rms_norm_1p")
+        .unwrap();
+
+    let contract_src = include_str!("../../../stdlib/contract_descriptors.lam");
+    let nvfp4_gemv = parse_lam(contract_src)
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == "contract_qwen4_nvfp4_gemv_k2048")
+        .unwrap();
+
+    let cfg = AutotuneConfig {
+        top_k: 6,
+        warmup: 20,
+        iters: 60,
+        timing_rounds: 3,
+        l2_flush_bytes: 0,
+        verify_parity: true,
+        ..AutotuneConfig::default()
+    };
+
+    // 1. Race TileProgram (`tile_qwen4_rms_norm_1p`) through KernelContract + Metal tactic racing.
+    let tile_kc = KernelContract::from_program(&tile_rms.name, tile_rms.clone())
+        .require_zero_spills()
+        .require_pdl_safe(true)
+        .with_auto_tactics(&target);
+    let tile_rep = autotune_metal_contract(Some(&mtl), &cache, &tile_kc, &target, &cfg).unwrap();
+    assert!(!tile_rep.cache_hit);
+    assert!(tile_rep.empirical);
+    assert!(tile_rep.best_tactic_id.is_some());
+    assert!(
+        tile_rep
+            .candidates
+            .iter()
+            .filter(|c| c.rejected_reason.is_none() && c.measured_us.is_some())
+            .count()
+            >= 4,
+        "expected >=4 empirically timed TileProgram tactics, got:\n{}",
+        tile_rep.format_summary()
+    );
+
+    // Second invocation must hit the persistent tactic timing cache.
+    let tile_cached = autotune_metal_contract(Some(&mtl), &cache, &tile_kc, &target, &cfg).unwrap();
+    assert!(tile_cached.cache_hit);
+    assert_eq!(tile_cached.best_tactic_id, tile_rep.best_tactic_id);
+
+    // 2. Race Contract (`contract_qwen4_nvfp4_gemv_k2048`) through KernelContract + Metal tactic racing.
+    let gemv_kc = KernelContract::from_program(&nvfp4_gemv.name, nvfp4_gemv.clone())
+        .require_zero_spills()
+        .require_pdl_safe(true)
+        .with_auto_tactics(&target);
+    let gemv_rep = autotune_metal_contract(Some(&mtl), &cache, &gemv_kc, &target, &cfg).unwrap();
+    assert!(!gemv_rep.cache_hit);
+    assert!(gemv_rep.empirical);
+    assert!(gemv_rep.best_tactic_id.is_some());
+    assert!(
+        gemv_rep
+            .candidates
+            .iter()
+            .filter(|c| c.rejected_reason.is_none() && c.measured_us.is_some())
+            .count()
+            >= 4,
+        "expected >=4 empirically timed Contract tactics, got:\n{}",
+        gemv_rep.format_summary()
+    );
+
+    // 3. Persist both winning schedules into a RecipeSet JSON file and verify round-trip application.
+    let mut recipes = RecipeSet::default();
+    recipes.upsert_entry(
+        tile_rep
+            .to_recipe_entry(RecipeOpKind::TileProgram, 1000)
+            .unwrap(),
+    );
+    recipes.upsert_entry(
+        gemv_rep
+            .to_recipe_entry(RecipeOpKind::Contract, 1000)
+            .unwrap(),
+    );
+    let recipe_path = tmp_dir.join("stage3_recipes.json");
+    recipes.save_to_file(&recipe_path).unwrap();
+    let reloaded = RecipeSet::from_file(&recipe_path).unwrap();
+    assert_eq!(reloaded.recipes.len(), 2);
+
+    let mut applied_gemv = nvfp4_gemv.adapted_for(TargetArch::Metal);
+    let best_match = reloaded
+        .recipes
+        .iter()
+        .filter_map(|r| r.match_score(&target, &applied_gemv).map(|s| (s, r)))
+        .max_by_key(|(s, _)| *s)
+        .map(|(_, r)| r)
+        .expect("recipe must match Contract kernel");
+    best_match.schedule.apply(&mut applied_gemv);
+    assert_eq!(
+        Some(applied_gemv.schedule.block_threads),
+        gemv_rep
+            .best_override
+            .as_ref()
+            .and_then(|o| o.block_threads)
+    );
+
+    eprintln!("\n{}", tile_rep.format_summary());
+    eprintln!("{}", gemv_rep.format_summary());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "End-to-end live CUDA tactic racing, PTX+SASS audit, cache hit, parity, and RecipeSet persistence test for TileProgram and Contract."
+)]
+fn test_live_cuda_contract_tactic_racing_tile_and_contract() {
+    use laminar_core::{RecipeOpKind, RecipeSet, TargetSpec, dsl::KernelContract, lang::parse_lam};
+    use laminar_runtime::{AutotuneConfig, CudaRuntime, KernelCache, autotune_contract};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "laminar_stage3_cuda_tactics_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let cache = KernelCache::new(&tmp_dir).unwrap();
+    let Ok(mut rt) = CudaRuntime::new(0, cache.clone()) else {
+        return;
+    };
+    let target = TargetSpec::detect_local();
+    if !target.arch.is_cuda() {
+        return;
+    }
+
+    let tile_src = include_str!("../../../stdlib/tile_descriptors.lam");
+    let tile_rms = parse_lam(tile_src)
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == "tile_qwen4_rms_norm_1p")
+        .unwrap();
+
+    let contract_src = include_str!("../../../stdlib/contract_descriptors.lam");
+    let nvfp4_gemv = parse_lam(contract_src)
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == "contract_qwen4_nvfp4_gemv_k2048")
+        .unwrap();
+
+    let cfg = AutotuneConfig {
+        top_k: 8,
+        warmup: 10,
+        iters: 50,
+        timing_rounds: 5,
+        verify_parity: true,
+        reject_spills: true,
+        ..AutotuneConfig::default()
+    };
+
+    // 1. Race TileProgram (`tile_qwen4_rms_norm_1p`) through KernelContract + CUDA JIT + PTX/SASS audit.
+    let tile_kc = KernelContract::from_program(&tile_rms.name, tile_rms.clone())
+        .require_zero_spills()
+        .require_pdl_safe(true)
+        .with_auto_tactics(&target);
+    let tile_rep = autotune_contract(Some(&mut rt), &cache, &tile_kc, &target, &cfg).unwrap();
+    assert!(!tile_rep.cache_hit);
+    assert!(tile_rep.empirical);
+    assert!(tile_rep.best_tactic_id.is_some());
+    for c in tile_rep
+        .candidates
+        .iter()
+        .filter(|c| c.rejected_reason.is_none())
+    {
+        assert_eq!(c.ptxas.stack_frame_bytes, 0);
+        assert_eq!(c.ptxas.spill_stores_bytes, 0);
+        assert_eq!(c.ptxas.spill_loads_bytes, 0);
+        assert!(c.audit.as_ref().is_some_and(|a| a.passed));
+    }
+
+    // 2. Race Contract (`contract_qwen4_nvfp4_gemv_k2048`) through KernelContract + CUDA JIT + PTX/SASS audit.
+    let gemv_kc = KernelContract::from_program(&nvfp4_gemv.name, nvfp4_gemv.clone())
+        .require_zero_spills()
+        .require_pdl_safe(true)
+        .with_auto_tactics(&target);
+    let gemv_rep = autotune_contract(Some(&mut rt), &cache, &gemv_kc, &target, &cfg).unwrap();
+    assert!(!gemv_rep.cache_hit);
+    assert!(gemv_rep.empirical);
+    assert!(gemv_rep.best_tactic_id.is_some());
+    for c in gemv_rep
+        .candidates
+        .iter()
+        .filter(|c| c.rejected_reason.is_none())
+    {
+        assert_eq!(c.ptxas.stack_frame_bytes, 0);
+        assert_eq!(c.ptxas.spill_stores_bytes, 0);
+        assert_eq!(c.ptxas.spill_loads_bytes, 0);
+        assert!(c.audit.as_ref().is_some_and(|a| a.passed));
+    }
+
+    // Cache hit verification + RecipeSet round-trip.
+    let gemv_cached = autotune_contract(Some(&mut rt), &cache, &gemv_kc, &target, &cfg).unwrap();
+    assert!(gemv_cached.cache_hit);
+    let mut recipes = RecipeSet::default();
+    recipes.upsert_entry(
+        tile_rep
+            .to_recipe_entry(RecipeOpKind::TileProgram, 1000)
+            .unwrap(),
+    );
+    recipes.upsert_entry(
+        gemv_rep
+            .to_recipe_entry(RecipeOpKind::Contract, 1000)
+            .unwrap(),
+    );
+    let recipe_path = tmp_dir.join("stage3_cuda_recipes.json");
+    recipes.save_to_file(&recipe_path).unwrap();
+    let reloaded = RecipeSet::from_file(&recipe_path).unwrap();
+    assert_eq!(reloaded.recipes.len(), 2);
+
+    let mut applied_gemv = nvfp4_gemv.adapted_for(target.arch);
+    reloaded.recipes[1].schedule.apply(&mut applied_gemv);
+    assert_eq!(
+        Some(applied_gemv.schedule.block_threads),
+        gemv_rep
+            .best_override
+            .as_ref()
+            .and_then(|o| o.block_threads)
+    );
+
+    eprintln!("\n{}", tile_rep.format_summary());
+    eprintln!("{}", gemv_rep.format_summary());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

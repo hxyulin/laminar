@@ -17,7 +17,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     cost_model::{CostContext, apply_tune_point, estimate_kernel_cost_with_context},
-    dsl::{KernelBuilder, KernelProgram, TuneConstraint, TuneExpr, TuneValue, sha256_hex},
+    dsl::{
+        ContractGeometry, KernelBody, KernelBuilder, KernelProgram, LoadPolicy, PdlTrigger,
+        TargetArch, TuneConstraint, TuneExpr, TuneValue, sha256_hex,
+    },
     lang::format_lam_file,
     target::TargetSpec,
 };
@@ -338,8 +341,229 @@ impl KernelContract {
         format_lam_file(&progs)
     }
 
+    /// Populates rich hardware-aware optimization tactics for [`KernelBody::TileProgram`] and
+    /// [`KernelBody::Contract`] (as well as structured decode/GEMM kernels) tailored to `target`.
+    ///
+    /// Preserves any already-registered tactics and appends the auto-generated tactics so
+    /// callers can either rely purely on automatic hardware tactic discovery or mix hand-crafted
+    /// tactics with auto-generated sweeps.
+    #[must_use]
+    pub fn with_auto_tactics(mut self, target: &TargetSpec) -> Self {
+        let generated = Self::auto_tactics_for(&self.baseline, target);
+        let existing: BTreeSet<String> = self.tactics.iter().map(|t| t.id.clone()).collect();
+        for t in generated {
+            if !existing.contains(&t.id) {
+                self.tactics.push(t);
+            }
+        }
+        self
+    }
+
+    /// Synthesizes hardware-aware competing [`KernelTactic`]s for `baseline` on `target`.
+    #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Builds rich hardware-aware TileProgram and Contract tactic families for CUDA and Metal."
+    )]
+    pub fn auto_tactics_for(baseline: &KernelProgram, target: &TargetSpec) -> Vec<KernelTactic> {
+        let mut clean = baseline.adapted_for(target.arch);
+        clean.tune_space = None;
+        let mut out = vec![KernelTactic {
+            id: "baseline".to_owned(),
+            rationale: "adapted baseline schedule".to_owned(),
+            program: clean.clone(),
+            constraints: Vec::new(),
+            default_params: BTreeMap::new(),
+        }];
+
+        match &baseline.body {
+            KernelBody::TileProgram(_) => {
+                if target.arch == TargetArch::Metal {
+                    let vec16 = KernelBuilder::from_program(clean.clone())
+                        .vec_bytes(16)
+                        .tune_int("threads", [64, 128, 256])
+                        .build();
+                    out.push(KernelTactic {
+                        id: "tile_metal_vec16".to_owned(),
+                        rationale: "Metal 128-bit vectorized tile sweep (64/128/256 threads)"
+                            .to_owned(),
+                        program: vec16,
+                        constraints: Vec::new(),
+                        default_params: BTreeMap::new(),
+                    });
+                    let vec8 = KernelBuilder::from_program(clean.clone())
+                        .vec_bytes(8)
+                        .tune_int("threads", [64, 128, 256])
+                        .build();
+                    out.push(KernelTactic {
+                        id: "tile_metal_vec8".to_owned(),
+                        rationale: "Metal 64-bit low-register tile sweep (64/128/256 threads)"
+                            .to_owned(),
+                        program: vec8,
+                        constraints: Vec::new(),
+                        default_params: BTreeMap::new(),
+                    });
+                } else {
+                    let vec16 = KernelBuilder::from_program(clean.clone())
+                        .vec_bytes(16)
+                        .tune_int("threads", [128, 256, 512])
+                        .tune_int("min_blocks", [1, 2, 4])
+                        .build();
+                    out.push(KernelTactic {
+                        id: "tile_vec16_sweep".to_owned(),
+                        rationale: "CUDA 16-byte vectorized tile sweep (128/256/512 threads, min_blocks 1/2/4)".to_owned(),
+                        program: vec16,
+                        constraints: Vec::new(),
+                        default_params: BTreeMap::new(),
+                    });
+                    let vec8 = KernelBuilder::from_program(clean.clone())
+                        .vec_bytes(8)
+                        .tune_int("threads", [128, 256])
+                        .tune_int("min_blocks", [2, 4])
+                        .build();
+                    out.push(KernelTactic {
+                        id: "tile_vec8_low_reg".to_owned(),
+                        rationale: "CUDA 8-byte low-register tile sweep for higher SM occupancy"
+                            .to_owned(),
+                        program: vec8,
+                        constraints: Vec::new(),
+                        default_params: BTreeMap::new(),
+                    });
+                    if target.pdl_overlap {
+                        let mut pdl_prog = KernelBuilder::from_program(clean.clone())
+                            .vec_bytes(16)
+                            .pdl(PdlTrigger::BeforeEpilogue)
+                            .tune_int("threads", [128, 256])
+                            .tune_int("min_blocks", [2, 4])
+                            .tune_ident(
+                                "pdl_trigger",
+                                ["before_epilogue", "after_store", "early_stage_0"],
+                            )
+                            .build();
+                        pdl_prog.schedule.pdl.wait_after_preload = false;
+                        out.push(KernelTactic {
+                            id: "tile_pdl_overlap".to_owned(),
+                            rationale: "Hopper/Blackwell PDL overlap sweep (entry pdl_wait + trigger placement + launch_bounds)".to_owned(),
+                            program: pdl_prog,
+                            constraints: Vec::new(),
+                            default_params: BTreeMap::new(),
+                        });
+                    }
+                }
+            }
+            KernelBody::Contract(spec) => {
+                let sweep_rpw = matches!(
+                    spec.geometry,
+                    ContractGeometry::DenseGemv { .. }
+                        | ContractGeometry::GroupedMoeDownCombine { .. }
+                );
+                if target.arch == TargetArch::Metal {
+                    let mut b = KernelBuilder::from_program(clean.clone())
+                        .tune_int("threads", [64, 128, 256]);
+                    if sweep_rpw {
+                        b = b.tune_int("rows_per_warp", [1, 2, 4]);
+                    }
+                    out.push(KernelTactic {
+                        id: "contract_metal_simd".to_owned(),
+                        rationale:
+                            "Apple Silicon simdgroup Contract sweep (threads x rows_per_warp)"
+                                .to_owned(),
+                        program: b.build(),
+                        constraints: Vec::new(),
+                        default_params: BTreeMap::new(),
+                    });
+                } else {
+                    let mut evict = KernelBuilder::from_program(clean.clone())
+                        .load_policy(LoadPolicy::EvictFirstL2)
+                        .pipeline(2, 1)
+                        .tune_int("threads", [64, 128, 256])
+                        .tune_int("min_blocks", [2, 4, 6])
+                        .tune_int("preload", [0, 1, 2]);
+                    if sweep_rpw {
+                        evict = evict.tune_int("rows_per_warp", [1, 2, 4]);
+                    }
+                    out.push(KernelTactic {
+                        id: "contract_evict_l2".to_owned(),
+                        rationale: "CUDA L2 evict-first streaming weight sweep (threads x rpw x preload x min_blocks)".to_owned(),
+                        program: evict.build(),
+                        constraints: Vec::new(),
+                        default_params: BTreeMap::new(),
+                    });
+
+                    let mut cs = KernelBuilder::from_program(clean.clone())
+                        .load_policy(LoadPolicy::StreamingCs)
+                        .pipeline(2, 1)
+                        .tune_int("threads", [128, 256])
+                        .tune_int("min_blocks", [2, 4])
+                        .tune_int("preload", [0, 1]);
+                    if sweep_rpw {
+                        cs = cs.tune_int("rows_per_warp", [1, 2, 4]);
+                    }
+                    out.push(KernelTactic {
+                        id: "contract_streaming_cs".to_owned(),
+                        rationale: "CUDA ld.global.cs streaming sweep for L1-bypassed weights"
+                            .to_owned(),
+                        program: cs.build(),
+                        constraints: Vec::new(),
+                        default_params: BTreeMap::new(),
+                    });
+
+                    let mut ca = KernelBuilder::from_program(clean.clone())
+                        .load_policy(LoadPolicy::CachedCa)
+                        .pipeline(2, 1)
+                        .tune_int("threads", [128, 256])
+                        .tune_int("min_blocks", [2, 4])
+                        .tune_int("preload", [0, 1]);
+                    if sweep_rpw {
+                        ca = ca.tune_int("rows_per_warp", [1, 2]);
+                    }
+                    out.push(KernelTactic {
+                        id: "contract_cached_ca".to_owned(),
+                        rationale: "CUDA L1+L2 cached weight sweep for L2-resident small matrices"
+                            .to_owned(),
+                        program: ca.build(),
+                        constraints: Vec::new(),
+                        default_params: BTreeMap::new(),
+                    });
+
+                    if target.pdl_overlap {
+                        let mut pdl = KernelBuilder::from_program(clean.clone())
+                            .load_policy(LoadPolicy::EvictFirstL2)
+                            .pipeline(2, 1)
+                            .pdl(PdlTrigger::EarlyStage(0))
+                            .tune_int("threads", [128, 256])
+                            .tune_int("min_blocks", [2, 4, 6])
+                            .tune_int("preload", [1, 2])
+                            .tune_ident(
+                                "pdl_trigger",
+                                ["early_stage_0", "before_epilogue", "after_store"],
+                            );
+                        if sweep_rpw {
+                            pdl = pdl.tune_int("rows_per_warp", [1, 2, 4]);
+                        }
+                        out.push(KernelTactic {
+                            id: "contract_pdl_preload".to_owned(),
+                            rationale:
+                                "Hopper/Blackwell PDL preload-before-wait + trigger placement sweep"
+                                    .to_owned(),
+                            program: pdl.build(),
+                            constraints: Vec::new(),
+                            default_params: BTreeMap::new(),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
     /// Expands all applicable tactics (or the baseline if no tactics were explicitly added)
     /// for `target`, pruning illegal schedules and sorting by ascending analytical latency.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Validates constraints, expands auto/manual tactics and TuneSpaces, deduplicates schedules, and ranks candidates."
+    )]
     pub fn expand_for_target(
         &self,
         target: &TargetSpec,
@@ -360,18 +584,38 @@ impl KernelContract {
         }
 
         let effective_tactics: Vec<KernelTactic> = if self.tactics.is_empty() {
-            vec![KernelTactic {
-                id: "baseline".to_owned(),
-                rationale: "baseline kernel schedule".to_owned(),
-                program: self.baseline.clone(),
-                constraints: Vec::new(),
-                default_params: BTreeMap::new(),
-            }]
+            if matches!(
+                self.baseline.body,
+                KernelBody::TileProgram(_) | KernelBody::Contract(_)
+            ) {
+                let mut auto = Self::auto_tactics_for(&self.baseline, target);
+                if self.baseline.tune_space.is_some() {
+                    auto.insert(
+                        1,
+                        KernelTactic {
+                            id: "declared_tune".to_owned(),
+                            rationale: "user-declared tune space from .lam".to_owned(),
+                            program: self.baseline.clone(),
+                            constraints: Vec::new(),
+                            default_params: BTreeMap::new(),
+                        },
+                    );
+                }
+                auto
+            } else {
+                vec![KernelTactic {
+                    id: "baseline".to_owned(),
+                    rationale: "baseline kernel schedule".to_owned(),
+                    program: self.baseline.clone(),
+                    constraints: Vec::new(),
+                    default_params: BTreeMap::new(),
+                }]
+            }
         } else {
             self.tactics.clone()
         };
 
-        let mut resolved = Vec::new();
+        let mut resolved: Vec<ResolvedTacticCandidate> = Vec::new();
         for tactic in &effective_tactics {
             // Skip tactics whose hardware guard doesn't hold on this target.
             let mut applicable = true;
@@ -392,12 +636,17 @@ impl KernelContract {
 
             // Always include the tactic's adapted default point if valid.
             let base_est = estimate_kernel_cost_with_context(&base_prog, target, ctx);
-            if validate_against_requirements(
-                &base_prog,
-                &self.requirements,
-                target,
-                base_est.smem_bytes,
-            ) {
+            let is_dup_base = resolved.iter().any(|r| {
+                r.program.schedule == base_prog.schedule && r.program.body == base_prog.body
+            });
+            if !is_dup_base
+                && validate_against_requirements(
+                    &base_prog,
+                    &self.requirements,
+                    target,
+                    base_est.smem_bytes,
+                )
+            {
                 resolved.push(ResolvedTacticCandidate {
                     tactic_id: tactic.id.clone(),
                     rationale: tactic.rationale.clone(),
@@ -415,7 +664,6 @@ impl KernelContract {
                 for pt in points {
                     let mut cand = apply_tune_point(&base_prog, &pt, target);
                     apply_requirements_to_program(&mut cand, &self.requirements, target);
-                    cand = cand.adapted_for(target.arch);
                     let est = estimate_kernel_cost_with_context(&cand, target, ctx);
                     if !validate_against_requirements(
                         &cand,
@@ -425,8 +673,11 @@ impl KernelContract {
                     ) {
                         continue;
                     }
-                    // Deduplicate against the tactic's default schedule.
-                    if cand.schedule == base_prog.schedule {
+                    // Deduplicate identical schedule+body pairs across tactics.
+                    if resolved
+                        .iter()
+                        .any(|r| r.program.schedule == cand.schedule && r.program.body == cand.body)
+                    {
                         continue;
                     }
                     resolved.push(ResolvedTacticCandidate {
@@ -555,5 +806,81 @@ mod tests {
         let lam = contract.to_lam();
         let parsed = crate::lang::parse_lam(&lam).expect("contract .lam parses cleanly");
         assert_eq!(parsed.len(), 2);
+    }
+
+    #[test]
+    fn auto_tactics_expand_and_prune_tile_program_and_contract_across_cuda_and_metal() {
+        let tile_src = include_str!("../../../../stdlib/tile_descriptors.lam");
+        let tile_progs = crate::lang::parse_lam(tile_src).expect("parse tile_descriptors.lam");
+        let tile_rms = tile_progs
+            .into_iter()
+            .find(|p| p.name == "tile_qwen4_rms_norm_1p")
+            .expect("tile_qwen4_rms_norm_1p");
+
+        let contract_src = include_str!("../../../../stdlib/contract_descriptors.lam");
+        let contract_progs =
+            crate::lang::parse_lam(contract_src).expect("parse contract_descriptors.lam");
+        let nvfp4_gemv = contract_progs
+            .into_iter()
+            .find(|p| p.name == "contract_qwen4_nvfp4_gemv_k2048")
+            .expect("contract_qwen4_nvfp4_gemv_k2048");
+
+        let rtx5090 = TargetSpec::from_preset("rtx5090").expect("rtx5090");
+        let rtx4090 = TargetSpec::from_preset("rtx4090").expect("rtx4090");
+        let m5_max = TargetSpec::from_preset("metal-m5-max").expect("metal-m5-max");
+
+        let tile_contract = KernelContract::from_program(tile_rms.name.clone(), tile_rms)
+            .require_zero_spills()
+            .require_pdl_safe(true);
+        let tile_5090 = tile_contract
+            .expand_for_target(&rtx5090, CostContext::default(), 32)
+            .expect("expand tile on 5090");
+        let tile_4090 = tile_contract
+            .expand_for_target(&rtx4090, CostContext::default(), 32)
+            .expect("expand tile on 4090");
+        let tile_m5 = tile_contract
+            .expand_for_target(&m5_max, CostContext::default(), 32)
+            .expect("expand tile on m5");
+
+        assert!(
+            tile_5090.len() >= 8,
+            "expected rich tile candidates on 5090, got {}",
+            tile_5090.len()
+        );
+        assert!(tile_5090.iter().any(|c| c.tactic_id == "tile_pdl_overlap"));
+        assert!(tile_4090.iter().all(|c| !c.program.schedule.pdl.enabled));
+        assert!(tile_m5.len() >= 4);
+        assert!(tile_m5.iter().any(|c| c.tactic_id == "tile_metal_vec16"));
+
+        let gemv_contract = KernelContract::from_program(nvfp4_gemv.name.clone(), nvfp4_gemv)
+            .require_zero_spills()
+            .require_pdl_safe(true);
+        let gemv_5090 = gemv_contract
+            .expand_for_target(&rtx5090, CostContext::default(), 32)
+            .expect("expand contract on 5090");
+        let gemv_4090 = gemv_contract
+            .expand_for_target(&rtx4090, CostContext::default(), 32)
+            .expect("expand contract on 4090");
+        let gemv_m5 = gemv_contract
+            .expand_for_target(&m5_max, CostContext::default(), 32)
+            .expect("expand contract on m5");
+
+        assert!(
+            gemv_5090.len() >= 10,
+            "expected rich contract candidates on 5090, got {}",
+            gemv_5090.len()
+        );
+        assert!(
+            gemv_5090
+                .iter()
+                .any(|c| c.tactic_id == "contract_pdl_preload")
+        );
+        assert!(
+            gemv_4090
+                .iter()
+                .all(|c| c.tactic_id != "contract_pdl_preload" && !c.program.schedule.pdl.enabled)
+        );
+        assert!(gemv_m5.len() >= 4);
+        assert!(gemv_m5.iter().any(|c| c.tactic_id == "contract_metal_simd"));
     }
 }

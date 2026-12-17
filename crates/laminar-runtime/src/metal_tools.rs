@@ -13,7 +13,7 @@
 //!      across declarative ABIs, times median hardware `GPUEndTime - GPUStartTime` latency, and
 //!      returns a standard [`AutotuneReport`] compatible with `--emit-recipe` JSON export.
 
-use std::{collections::BTreeMap, fmt::Write as _};
+use std::{collections::BTreeMap, fmt::Write as _, fs};
 
 use anyhow::{Context as _, ensure};
 use laminar_core::{
@@ -22,13 +22,18 @@ use laminar_core::{
         CostContext, apply_tune_point, auto_schedule_with_context,
         estimate_kernel_cost_with_context,
     },
-    dsl::{KernelBody, KernelProgram, TargetArch, TuneValue},
+    dsl::{
+        ContractGeometry, KernelBody, KernelContract, KernelProgram, QuantEncoding, TargetArch,
+        TileDomain, TileParam, TuneValue,
+    },
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
     autotune::{
-        AutotuneCandidateResult, AutotuneConfig, AutotuneReport, schedule_override_from_program,
+        AutotuneCandidateResult, AutotuneConfig, AutotuneReport, TacticCandidateResult,
+        TacticTuneReport, format_params, schedule_override_from_program,
+        select_and_order_candidates,
     },
     cache::KernelCache,
     cuda::PtxasStats,
@@ -817,11 +822,308 @@ fn build_synthetic_metal_launch(
                 }))
             }
         }
+        KernelBody::TileProgram(tp) => {
+            let width = tp.static_width().unwrap_or(2048);
+            let rows = ctx.batch.max(4);
+            let groups = 4usize;
+            let total_elems = (rows * width).max(4096);
+            let mut buffers = Vec::new();
+            let mut out_buf_idx = 0usize;
+            let mut out_bytes = 64usize;
+            let mut params = Vec::new();
+            let mut seed_idx = 0u32;
+
+            let push_aligned = |dst: &mut Vec<u8>, align: usize, bytes: &[u8]| {
+                while !dst.len().is_multiple_of(align) {
+                    dst.push(0);
+                }
+                dst.extend_from_slice(bytes);
+            };
+
+            for p in &tp.params {
+                match p {
+                    TileParam::Buffer {
+                        name,
+                        encoding,
+                        read_only,
+                        ..
+                    } => {
+                        let elem_bytes = encoding.payload_bits().div_ceil(8).max(1);
+                        let n_elems = match &tp.domain {
+                            TileDomain::ElementParallel { .. } => total_elems,
+                            TileDomain::GroupRowParallel { .. }
+                            | TileDomain::RowParallel { .. } => rows * groups * width,
+                        };
+                        let buf_bytes = (n_elems * elem_bytes).max(256);
+                        let mut buf = rt.alloc_buffer(buf_bytes)?;
+                        let lower = name.to_ascii_lowercase();
+                        if !*read_only {
+                            out_buf_idx = buffers.len();
+                            out_bytes = buf_bytes;
+                        }
+                        if lower.contains("id")
+                            || matches!(encoding, QuantEncoding::I32 | QuantEncoding::U32)
+                        {
+                            fill_u32_buf(buf.as_bytes_mut(), |i| (i % groups.max(1)) as u32);
+                        } else if matches!(encoding, QuantEncoding::F32) {
+                            fill_f32_buf(buf.as_bytes_mut(), |i| {
+                                (((i + seed_idx as usize * 7) % 19) as f32 - 9.0) * 0.05
+                            });
+                        } else if matches!(encoding, QuantEncoding::F16) {
+                            fill_f16_buf(buf.as_bytes_mut(), |i| {
+                                (((i + seed_idx as usize * 5) % 17) as f32 - 8.0) * 0.05
+                            });
+                        } else if matches!(encoding, QuantEncoding::Bf16) {
+                            fill_bf16_buf(buf.as_bytes_mut(), |i| {
+                                (((i + seed_idx as usize * 11) % 23) as f32 - 11.0) * 0.04
+                            });
+                        } else {
+                            fill_deterministic_bytes(
+                                buf.as_bytes_mut(),
+                                0x600 + u64::from(seed_idx),
+                                0,
+                            );
+                        }
+                        seed_idx += 1;
+                        buffers.push(buf);
+                    }
+                    TileParam::Scalar { name, encoding } => {
+                        let lower = name.to_ascii_lowercase();
+                        let val_usize = match lower.as_str() {
+                            "hidden" | "k" | "cols" | "width" | "dim" | "d" | "n" => width,
+                            "rows" | "m" | "num_rows" | "num_tokens" => rows,
+                            "streams" | "groups" | "num_groups" | "heads" | "num_heads" => groups,
+                            "num_elems" | "count" | "total" | "total_elems" => total_elems,
+                            "pdl_active" => 0,
+                            _ => 4,
+                        };
+                        match encoding {
+                            QuantEncoding::F32 | QuantEncoding::F64 => {
+                                let fv: f32 = if lower.contains("eps") {
+                                    1e-6
+                                } else if lower.contains("scale") {
+                                    0.125
+                                } else {
+                                    1.0
+                                };
+                                push_aligned(&mut params, 4, &fv.to_le_bytes());
+                            }
+                            QuantEncoding::I64 => {
+                                let v = i64::try_from(val_usize).unwrap_or(i64::MAX);
+                                push_aligned(&mut params, 8, &v.to_le_bytes());
+                            }
+                            QuantEncoding::U64 => {
+                                push_aligned(&mut params, 8, &(val_usize as u64).to_le_bytes());
+                            }
+                            QuantEncoding::U32 => {
+                                push_aligned(&mut params, 4, &(val_usize as u32).to_le_bytes());
+                            }
+                            QuantEncoding::U16 => {
+                                push_aligned(&mut params, 2, &(val_usize as u16).to_le_bytes());
+                            }
+                            QuantEncoding::U8 | QuantEncoding::Int8 => {
+                                push_aligned(&mut params, 1, &[val_usize as u8]);
+                            }
+                            _ => {
+                                let v = i32::try_from(val_usize).unwrap_or(i32::MAX);
+                                push_aligned(&mut params, 4, &v.to_le_bytes());
+                            }
+                        }
+                    }
+                }
+            }
+            let dyn_grid = match &tp.domain {
+                TileDomain::RowParallel { .. } => [rows as u32, 1, 1],
+                TileDomain::GroupRowParallel { .. } => [rows as u32, groups as u32, 1],
+                TileDomain::ElementParallel { .. } => [
+                    (total_elems as u32).div_ceil(block[0].max(32) * 4).max(1),
+                    1,
+                    1,
+                ],
+            };
+            Ok(Some(MetalSyntheticLaunch {
+                buffers,
+                params,
+                grid: dyn_grid,
+                block,
+                out_buf_idx,
+                check_bytes: out_bytes.min(64 * 1024),
+            }))
+        }
+        KernelBody::Contract(spec) => {
+            let full_params = spec.full_cuda_params();
+            let (m_dim, n_dim, k_dim, top_k_dim) = match spec.geometry {
+                ContractGeometry::DenseGemv { m, k } => (m, m, k, 1usize),
+                ContractGeometry::GroupedMoeGateUp {
+                    hidden,
+                    intermediate,
+                    top_k,
+                } => (intermediate, intermediate, hidden, top_k),
+                ContractGeometry::GroupedMoeDownCombine {
+                    hidden,
+                    intermediate,
+                    top_k,
+                } => (hidden, hidden, intermediate, top_k),
+                ContractGeometry::TiledGemm { m, n, k } => (m.min(64), n, k, 1usize),
+            };
+            let experts = top_k_dim.max(8);
+            let mut buffers = Vec::new();
+            let mut out_buf_idx = 0usize;
+            let mut out_bytes = 64usize;
+            let mut params = Vec::new();
+            let mut seed_idx = 0u32;
+
+            for p in &full_params {
+                match p {
+                    TileParam::Buffer {
+                        name,
+                        encoding,
+                        read_only,
+                        ..
+                    } => {
+                        let lower = name.to_ascii_lowercase();
+                        let eb = encoding.payload_bits().div_ceil(8).max(1);
+                        let buf_bytes = if lower.contains("topk_ids")
+                            || lower.contains("expert_ids")
+                            || lower.contains("topk_w")
+                            || lower.contains("expert_w")
+                        {
+                            (top_k_dim * 4).max(64)
+                        } else if !*read_only {
+                            let elems = match spec.geometry {
+                                ContractGeometry::GroupedMoeGateUp {
+                                    intermediate,
+                                    top_k,
+                                    ..
+                                } => top_k * intermediate,
+                                ContractGeometry::TiledGemm { .. } => m_dim * n_dim,
+                                _ => m_dim,
+                            };
+                            (elems * eb).max(256)
+                        } else if lower == "x" || lower == "mid" || lower == "a" {
+                            let elems = match spec.geometry {
+                                ContractGeometry::GroupedMoeDownCombine {
+                                    intermediate,
+                                    top_k,
+                                    ..
+                                } => top_k * intermediate,
+                                ContractGeometry::TiledGemm { .. } => m_dim * k_dim,
+                                _ => k_dim,
+                            };
+                            (elems * eb).max(256)
+                        } else if lower.contains("s2")
+                            || lower.contains("outer")
+                            || lower.contains("shared_gate")
+                        {
+                            let rows = match spec.geometry {
+                                ContractGeometry::GroupedMoeGateUp { .. }
+                                | ContractGeometry::GroupedMoeDownCombine { .. } => experts * m_dim,
+                                _ => m_dim,
+                            };
+                            (rows * 4).max(256)
+                        } else if lower.ends_with("_s") || lower.contains("scale") {
+                            let rows = match spec.geometry {
+                                ContractGeometry::GroupedMoeGateUp { .. }
+                                | ContractGeometry::GroupedMoeDownCombine { .. } => experts * m_dim,
+                                _ => m_dim,
+                            };
+                            (rows * k_dim.div_ceil(16) * eb.max(2)).max(256)
+                        } else if lower == "residual" || lower == "bias" || lower == "shared_out" {
+                            (m_dim * eb).max(256)
+                        } else {
+                            // Weight matrix buffer
+                            let rows = match spec.geometry {
+                                ContractGeometry::GroupedMoeGateUp { .. }
+                                | ContractGeometry::GroupedMoeDownCombine { .. } => experts * m_dim,
+                                ContractGeometry::TiledGemm { .. } => n_dim,
+                                ContractGeometry::DenseGemv { .. } => m_dim,
+                            };
+                            (rows * k_dim * encoding.payload_bits())
+                                .div_ceil(8)
+                                .max(256)
+                        };
+
+                        let mut buf = rt.alloc_buffer(buf_bytes)?;
+                        if !*read_only {
+                            out_buf_idx = buffers.len();
+                            out_bytes = buf_bytes;
+                        }
+                        if lower.contains("topk_ids") || lower.contains("expert_ids") {
+                            fill_u32_buf(buf.as_bytes_mut(), |i| (i % experts) as u32);
+                        } else if lower.contains("s2")
+                            || lower.contains("outer")
+                            || lower.contains("topk_w")
+                            || lower.contains("shared_gate")
+                        {
+                            fill_f32_buf(buf.as_bytes_mut(), |i| 0.05 + (i % 7) as f32 * 0.01);
+                        } else if matches!(encoding, QuantEncoding::Bf16) {
+                            fill_bf16_buf(buf.as_bytes_mut(), |i| {
+                                (((i + seed_idx as usize * 13) % 23) as f32 - 11.0) * 0.04
+                            });
+                        } else if matches!(encoding, QuantEncoding::F16) {
+                            fill_f16_buf(buf.as_bytes_mut(), |i| {
+                                (((i + seed_idx as usize * 9) % 19) as f32 - 9.0) * 0.04
+                            });
+                        } else if matches!(encoding, QuantEncoding::F32) {
+                            fill_f32_buf(buf.as_bytes_mut(), |i| {
+                                (((i + seed_idx as usize * 7) % 19) as f32 - 9.0) * 0.04
+                            });
+                        } else {
+                            fill_deterministic_bytes(
+                                buf.as_bytes_mut(),
+                                0x700 + u64::from(seed_idx),
+                                u8::from(lower.ends_with("_s") || lower.contains("scale")),
+                            );
+                        }
+                        seed_idx += 1;
+                        buffers.push(buf);
+                    }
+                    TileParam::Scalar { name, encoding } => {
+                        if name == "pdl_active" {
+                            continue;
+                        }
+                        let lower = name.to_ascii_lowercase();
+                        if matches!(encoding, QuantEncoding::F32) {
+                            params.extend_from_slice(&1.0f32.to_le_bytes());
+                        } else {
+                            let val = match lower.as_str() {
+                                "m" => m_dim,
+                                "n" => n_dim,
+                                "k" | "hidden" => k_dim,
+                                "inter" | "intermediate" => match spec.geometry {
+                                    ContractGeometry::GroupedMoeGateUp { intermediate, .. }
+                                    | ContractGeometry::GroupedMoeDownCombine {
+                                        intermediate,
+                                        ..
+                                    } => intermediate,
+                                    _ => m_dim,
+                                },
+                                "top_k" => top_k_dim,
+                                _ => 1,
+                            };
+                            params.extend_from_slice(&(val as u32).to_le_bytes());
+                        }
+                    }
+                }
+            }
+            Ok(Some(MetalSyntheticLaunch {
+                buffers,
+                params,
+                grid,
+                block,
+                out_buf_idx,
+                check_bytes: out_bytes.min(64 * 1024),
+            }))
+        }
         _ => Ok(None),
     }
 }
 
 /// Generates candidate `(program, params, is_default)` schedules for Metal autotuning.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Generates Apple Silicon schedule sweeps across all structured, TileProgram, and Contract bodies."
+)]
 fn metal_autotune_candidates(
     program: &KernelProgram,
     target: &TargetSpec,
@@ -838,9 +1140,9 @@ fn metal_autotune_candidates(
             .into_iter()
             .take(cfg.top_k.saturating_sub(1))
         {
-            let p = apply_tune_point(program, &cand.params, target);
-            let adapted = p.adapted_for(TargetArch::Metal);
-            if adapted.schedule != baseline.schedule {
+            let adapted = apply_tune_point(program, &cand.params, target);
+            if adapted.schedule != baseline.schedule && adapted.validate(TargetArch::Metal).is_ok()
+            {
                 out.push((adapted, cand.params, false));
             }
         }
@@ -905,6 +1207,49 @@ fn metal_autotune_candidates(
                     let mut kv = BTreeMap::new();
                     kv.insert("threads".to_owned(), TuneValue::Int(i64::from(threads)));
                     out.push((p, kv, false));
+                }
+            }
+        }
+        KernelBody::TileProgram(_) => {
+            for &threads in &[64u32, 128, 256] {
+                for &vb in &[8u32, 16] {
+                    if out.len() >= cfg.top_k {
+                        break;
+                    }
+                    let mut p = baseline.clone();
+                    p.schedule.block_threads = threads;
+                    p.schedule.vec_bytes = vb;
+                    if p.schedule != baseline.schedule && p.validate(TargetArch::Metal).is_ok() {
+                        let mut kv = BTreeMap::new();
+                        kv.insert("threads".to_owned(), TuneValue::Int(i64::from(threads)));
+                        kv.insert("vec_bytes".to_owned(), TuneValue::Int(i64::from(vb)));
+                        out.push((p, kv, false));
+                    }
+                }
+            }
+        }
+        KernelBody::Contract(spec) => {
+            let rps_opts: &[u32] = match spec.geometry {
+                ContractGeometry::DenseGemv { .. }
+                | ContractGeometry::GroupedMoeDownCombine { .. } => &[1, 2, 4],
+                ContractGeometry::GroupedMoeGateUp { .. } | ContractGeometry::TiledGemm { .. } => {
+                    &[1]
+                }
+            };
+            for &threads in &[64u32, 128, 256] {
+                for &rps in rps_opts {
+                    if out.len() >= cfg.top_k {
+                        break;
+                    }
+                    let mut p = baseline.clone();
+                    p.schedule.block_threads = threads;
+                    p.schedule.rows_per_warp = rps;
+                    if p.schedule != baseline.schedule && p.validate(TargetArch::Metal).is_ok() {
+                        let mut kv = BTreeMap::new();
+                        kv.insert("threads".to_owned(), TuneValue::Int(i64::from(threads)));
+                        kv.insert("rows_per_warp".to_owned(), TuneValue::Int(i64::from(rps)));
+                        out.push((p, kv, false));
+                    }
                 }
             }
         }
@@ -1053,20 +1398,7 @@ fn autotune_metal_inner(
                     if let Some(ref expected) = oracle_bytes {
                         // Compare float/bf16 outputs with generous FP-reassociation tolerance.
                         let mut max_diff = 0.0f32;
-                        let is_f32_out =
-                            matches!(
-                                cand_prog.body,
-                                KernelBody::AttentionDecode { .. }
-                                    | KernelBody::RecurrentGdnStep { .. }
-                            ) || (matches!(cand_prog.body, KernelBody::MoeCombine { .. })
-                                && !cand_prog.epilogue.iter().any(|e| {
-                                    matches!(
-                                        e,
-                                        laminar_core::dsl::EpilogueOp::QuantizeOut(
-                                            laminar_core::dsl::QuantEncoding::Bf16
-                                        )
-                                    )
-                                }));
+                        let is_f32_out = metal_output_is_f32(&cand_prog);
                         if is_f32_out && got.len() == expected.len() {
                             for (a, b) in got
                                 .as_chunks::<4>()
@@ -1230,4 +1562,371 @@ fn autotune_metal_inner(
         candidates: results,
         best_override,
     })
+}
+
+fn metal_output_is_f32(prog: &KernelProgram) -> bool {
+    match &prog.body {
+        KernelBody::AttentionDecode { .. } | KernelBody::RecurrentGdnStep { .. } => true,
+        KernelBody::MoeCombine { .. } => !prog.epilogue.iter().any(|e| {
+            matches!(
+                e,
+                laminar_core::dsl::EpilogueOp::QuantizeOut(QuantEncoding::Bf16)
+            )
+        }),
+        KernelBody::Contract(c) => c.out_enc == QuantEncoding::F32,
+        KernelBody::TileProgram(tp) => tp
+            .params
+            .iter()
+            .rev()
+            .find_map(|p| match p {
+                TileParam::Buffer {
+                    encoding,
+                    read_only,
+                    ..
+                } if !*read_only => Some(*encoding == QuantEncoding::F32),
+                _ => None,
+            })
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+fn metal_compare_outputs(got: &[u8], expected: &[u8], is_f32_out: bool) -> f32 {
+    if got.len() != expected.len() {
+        return f32::INFINITY;
+    }
+    let mut max_diff = 0.0f32;
+    if is_f32_out {
+        for (a, b) in got
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(expected.as_chunks::<4>().0.iter())
+        {
+            let fa = f32::from_le_bytes(*a);
+            let fb = f32::from_le_bytes(*b);
+            if fa.is_nan() != fb.is_nan() {
+                return f32::INFINITY;
+            }
+            max_diff = max_diff.max((fa - fb).abs());
+        }
+    } else {
+        for (a, b) in got
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(expected.as_chunks::<2>().0.iter())
+        {
+            let fa = f32::from_bits(u32::from(u16::from_le_bytes(*a)) << 16);
+            let fb = f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16);
+            if fa.is_nan() != fb.is_nan() {
+                return f32::INFINITY;
+            }
+            max_diff = max_diff.max((fa - fb).abs());
+        }
+    }
+    max_diff
+}
+
+/// Races all applicable optimization tactics in `contract` natively on Apple Silicon Metal:
+/// 1. Persistent tactic timing cache lookup (`<cache>/tactics/<key>.json`).
+/// 2. Hardware-aware tactic expansion & analytical cost-model pruning (baseline-first).
+/// 3. Live `MTLComputePipelineState` compilation & [`audit_metal_program`] gating (32 KiB TGEM
+///    ceiling, occupancy, zero spills).
+/// 4. Baseline-as-oracle GPU numerical parity verification + multi-round hardware
+///    `GPUEndTime - GPUStartTime` median timing + persistent cache & [`laminar_core::RecipeSet`] export.
+///
+/// # Errors
+///
+/// Returns an error if `target.arch != TargetArch::Metal`, contract expansion fails, or
+/// Metal device execution fails.
+#[expect(
+    clippy::too_many_lines,
+    reason = "End-to-end Apple Silicon Metal contract tactic racing, auditing, parity verification, timing, and cache persistence."
+)]
+pub fn autotune_metal_contract(
+    rt: Option<&MetalRuntime>,
+    cache: &KernelCache,
+    contract: &KernelContract,
+    target: &TargetSpec,
+    cfg: &AutotuneConfig,
+) -> anyhow::Result<TacticTuneReport> {
+    ensure!(
+        target.arch == TargetArch::Metal,
+        "autotune_metal_contract requires TargetArch::Metal, got {}",
+        target.arch
+    );
+
+    let fp = contract.fingerprint();
+    let cache_dir = cache.root().join("tactics");
+    let cache_key = format!(
+        "{}_{}_b{}_kv{}_p{}_k{}_par{}_{}",
+        target.id,
+        target.arch.as_str(),
+        cfg.cost_context.batch,
+        cfg.cost_context.kv_len,
+        cfg.cost_context.prefill_seq_len,
+        cfg.top_k,
+        u8::from(cfg.verify_parity),
+        &fp[..24.min(fp.len())]
+    );
+    let cache_path = cache_dir.join(format!("{cache_key}.json"));
+
+    if rt.is_some()
+        && cache_path.is_file()
+        && let Ok(raw) = fs::read_to_string(&cache_path)
+        && let Ok(mut cached) = serde_json::from_str::<TacticTuneReport>(&raw)
+        && cached.empirical
+    {
+        cached.cache_hit = true;
+        return Ok(cached);
+    }
+
+    let mut expanded = contract.expand_for_target(target, cfg.cost_context, 64)?;
+    select_and_order_candidates(&mut expanded, cfg.top_k);
+    ensure!(
+        !expanded.is_empty(),
+        "contract `{}` produced zero applicable tactics for target `{}`",
+        contract.name,
+        target.id
+    );
+
+    let empirical = rt.is_some();
+    let mut oracle_bytes: Option<Vec<u8>> = None;
+    let has_named_default = expanded
+        .iter()
+        .any(|c| c.tactic_id == "default" || c.tactic_id == "baseline");
+    let mut entries: Vec<(TacticCandidateResult, KernelProgram)> =
+        Vec::with_capacity(expanded.len());
+
+    for cand in expanded {
+        let is_default = if has_named_default {
+            cand.tactic_id == "default" || cand.tactic_id == "baseline"
+        } else {
+            cand.is_tactic_default
+        };
+        let cost = estimate_kernel_cost_with_context(&cand.program, target, cfg.cost_context);
+        let audit = audit_metal_program(&cand.program, rt)?;
+        let smem_bytes = audit
+            .pipeline_stats
+            .as_ref()
+            .map_or(audit.estimated_smem_bytes, |s| {
+                usize::try_from(s.static_threadgroup_memory_length).unwrap_or(0)
+            });
+        let ptxas = PtxasStats {
+            registers: audit
+                .pipeline_stats
+                .as_ref()
+                .map_or(0, |s| s.max_total_threads_per_threadgroup),
+            smem_bytes,
+            stack_frame_bytes: 0,
+            spill_stores_bytes: 0,
+            spill_loads_bytes: 0,
+        };
+
+        if !audit.passed {
+            entries.push((
+                TacticCandidateResult {
+                    rank: 0,
+                    is_default,
+                    tactic_id: cand.tactic_id,
+                    rationale: cand.rationale,
+                    entry_symbol: audit.entry_symbol,
+                    tune_params: cand.tune_params,
+                    launch_grid: audit.launch_grid,
+                    launch_block: audit.launch_block,
+                    dynamic_smem_bytes: smem_bytes,
+                    ptx_compiler: None,
+                    ptxas,
+                    audit: None,
+                    predicted_us: cand.predicted_us,
+                    measured_us: None,
+                    prediction_error_pct: None,
+                    achieved_bw_gbs: None,
+                    achieved_tflops: None,
+                    speedup_vs_default: None,
+                    parity: None,
+                    rejected_reason: Some(audit.violations.join("; ")),
+                },
+                cand.program,
+            ));
+            continue;
+        }
+
+        let mut measured_us = None;
+        let mut pred_err = None;
+        let mut bw_gbs = None;
+        let mut tflops = None;
+        let mut rejected_reason = None;
+
+        if let Some(metal_rt) = rt {
+            let emitted = cand.program.emit(TargetArch::Metal)?;
+            if let Some(launch) = build_synthetic_metal_launch(
+                metal_rt,
+                &cand.program,
+                emitted.launch_grid,
+                emitted.launch_block,
+                &cfg.cost_context,
+            )? {
+                let lib = metal_rt
+                    .compile_library(&emitted.source)
+                    .context("Metal library compile failed during tactic racing")?;
+                let pipe = metal_rt.library_pipeline(&lib, &emitted.entry_symbol)?;
+                let buf_refs: Vec<&MetalBuffer> = launch.buffers.iter().collect();
+
+                if cfg.verify_parity {
+                    metal_rt.dispatch_device_buffers(
+                        &pipe,
+                        &buf_refs,
+                        &launch.params,
+                        launch.grid,
+                        launch.block,
+                        1,
+                    )?;
+                    let got = launch.buffers[launch.out_buf_idx].as_bytes()[..launch.check_bytes]
+                        .to_vec();
+                    if let Some(ref expected) = oracle_bytes {
+                        let max_diff = metal_compare_outputs(
+                            &got,
+                            expected,
+                            metal_output_is_f32(&cand.program),
+                        );
+                        if max_diff > 0.1 || max_diff.is_nan() {
+                            rejected_reason = Some(format!(
+                                "parity mismatch vs baseline oracle (max_diff={max_diff:.4})"
+                            ));
+                        }
+                    } else {
+                        oracle_bytes = Some(got);
+                    }
+                }
+
+                if rejected_reason.is_none() {
+                    let warmup_iters = u32::try_from(cfg.warmup.max(40)).unwrap_or(40);
+                    let mut warm_secs = 0.0f64;
+                    for _ in 0..8 {
+                        warm_secs += metal_rt.dispatch_device_buffers(
+                            &pipe,
+                            &buf_refs,
+                            &launch.params,
+                            launch.grid,
+                            launch.block,
+                            warmup_iters,
+                        )?;
+                        if warm_secs >= 0.020 {
+                            break;
+                        }
+                    }
+                    let rounds = cfg.timing_rounds.max(1);
+                    let iters_per_round = u32::try_from((cfg.iters / rounds).max(20)).unwrap_or(20);
+                    let mut samples_us = Vec::with_capacity(rounds);
+                    for _ in 0..rounds {
+                        let secs = metal_rt.dispatch_device_buffers(
+                            &pipe,
+                            &buf_refs,
+                            &launch.params,
+                            launch.grid,
+                            launch.block,
+                            iters_per_round,
+                        )?;
+                        samples_us.push((secs / f64::from(iters_per_round)) * 1e6);
+                    }
+                    samples_us.sort_by(f64::total_cmp);
+                    let med_us = samples_us[samples_us.len() / 2];
+                    measured_us = Some(med_us);
+                    if cost.predicted_us > 0.0 {
+                        pred_err = Some((cost.predicted_us - med_us) / med_us.max(1e-6) * 100.0);
+                    }
+                    if med_us > 0.0 {
+                        let secs = med_us * 1e-6;
+                        bw_gbs = Some((cost.bytes_read + cost.bytes_written) as f64 / secs / 1e9);
+                        tflops = Some(cost.flops as f64 / secs / 1e12);
+                    }
+                }
+            }
+        }
+
+        let _ = format_params(&cand.tune_params);
+        entries.push((
+            TacticCandidateResult {
+                rank: 0,
+                is_default,
+                tactic_id: cand.tactic_id,
+                rationale: cand.rationale,
+                entry_symbol: audit.entry_symbol,
+                tune_params: cand.tune_params,
+                launch_grid: audit.launch_grid,
+                launch_block: audit.launch_block,
+                dynamic_smem_bytes: smem_bytes,
+                ptx_compiler: None,
+                ptxas,
+                audit: None,
+                predicted_us: cand.predicted_us,
+                measured_us,
+                prediction_error_pct: pred_err,
+                achieved_bw_gbs: bw_gbs,
+                achieved_tflops: tflops,
+                speedup_vs_default: None,
+                parity: None,
+                rejected_reason,
+            },
+            cand.program,
+        ));
+    }
+
+    entries.sort_by(|(a, _), (b, _)| {
+        let a_ok = a.rejected_reason.is_none();
+        let b_ok = b.rejected_reason.is_none();
+        b_ok.cmp(&a_ok).then_with(|| {
+            let ka = a.measured_us.unwrap_or(a.predicted_us);
+            let kb = b.measured_us.unwrap_or(b.predicted_us);
+            ka.total_cmp(&kb)
+        })
+    });
+
+    let default_us = entries
+        .iter()
+        .find_map(|(r, _)| r.is_default.then_some(r.measured_us).flatten());
+
+    let mut best_tactic_id = None;
+    let mut best_override = None;
+    let mut rank = 1usize;
+    let mut candidates = Vec::with_capacity(entries.len());
+    for (mut res, prog) in entries {
+        if res.rejected_reason.is_none() {
+            res.rank = rank;
+            if rank == 1 {
+                best_tactic_id = Some(res.tactic_id.clone());
+                best_override = Some(schedule_override_from_program(&prog));
+            }
+            if let (Some(def_us), Some(us)) = (default_us, res.measured_us)
+                && us > 0.0
+            {
+                res.speedup_vs_default = Some(def_us / us);
+            }
+            rank += 1;
+        }
+        candidates.push(res);
+    }
+
+    let report = TacticTuneReport {
+        contract_name: contract.name.clone(),
+        contract_fingerprint: fp,
+        target_id: target.id.clone(),
+        target_arch: target.arch.as_str().to_owned(),
+        cache_hit: false,
+        empirical,
+        candidates,
+        best_tactic_id,
+        best_override,
+    };
+
+    if empirical
+        && report.best_tactic_id.is_some()
+        && let Ok(json) = serde_json::to_string_pretty(&report)
+    {
+        let _ = cache.put_bytes(&cache_path, json.as_bytes());
+    }
+
+    Ok(report)
 }

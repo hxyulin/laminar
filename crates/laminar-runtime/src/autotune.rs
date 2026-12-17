@@ -296,7 +296,7 @@ impl AutotuneReport {
     }
 }
 
-fn format_params(params: &BTreeMap<String, TuneValue>) -> String {
+pub(crate) fn format_params(params: &BTreeMap<String, TuneValue>) -> String {
     if params.is_empty() {
         return "(default)".to_owned();
     }
@@ -362,6 +362,8 @@ pub fn schedule_override_from_program(prog: &KernelProgram) -> ScheduleOverride 
         preload: Some(s.preload_stages),
         mma: (s.mma != MmaInst::None).then_some(s.mma),
         pdl_enabled: Some(s.pdl.enabled),
+        pdl_wait_after_preload: Some(s.pdl.wait_after_preload),
+        pdl_trigger: Some(s.pdl.trigger),
         min_blocks_per_sm: Some(s.occupancy.min_blocks_per_sm),
         max_registers: s.occupancy.max_registers,
         max_spills: Some(s.occupancy.max_spills),
@@ -516,7 +518,37 @@ impl GpuParityOracle {
                 ..
             } => (*e).max(1) as u64,
             KernelBody::MoeCombine { top_k, .. } => (*top_k).max(1) as u64,
+            KernelBody::Contract(c) => match c.geometry {
+                laminar_core::dsl::ContractGeometry::GroupedMoeGateUp { top_k, .. }
+                | laminar_core::dsl::ContractGeometry::GroupedMoeDownCombine { top_k, .. } => {
+                    top_k.max(1) as u64
+                }
+                _ => 8u64,
+            },
             _ => 8u64,
+        };
+        let declared_outputs: std::collections::BTreeSet<String> = match &prog.body {
+            KernelBody::TileProgram(tp) => tp
+                .params
+                .iter()
+                .filter_map(|p| match p {
+                    laminar_core::dsl::TileParam::Buffer {
+                        name, read_only, ..
+                    } if !*read_only => Some(name.clone()),
+                    _ => None,
+                })
+                .collect(),
+            KernelBody::Contract(c) => c
+                .full_cuda_params()
+                .into_iter()
+                .filter_map(|p| match p {
+                    laminar_core::dsl::TileParam::Buffer {
+                        name, read_only, ..
+                    } if !read_only => Some(name),
+                    _ => None,
+                })
+                .collect(),
+            _ => std::collections::BTreeSet::new(),
         };
         let specs = ptr_params
             .into_iter()
@@ -524,11 +556,13 @@ impl GpuParityOracle {
                 let fmt = cfg.param_formats.get(&p.name).cloned().unwrap_or_else(|| {
                     NumberFormat::from_cuda_type_and_name(&p.raw_decl, &p.name, primary_enc)
                 });
-                let is_output = if any_named_out {
+                let is_output = if !declared_outputs.is_empty() {
+                    declared_outputs.contains(&p.name)
+                } else if any_named_out {
                     !p.is_const
                         && matches!(
                             p.name.to_ascii_lowercase().as_str(),
-                            "out" | "y" | "c" | "dst" | "logits" | "result" | "output"
+                            "out" | "y" | "c" | "dst" | "logits" | "result" | "output" | "mid"
                         )
                 } else {
                     !p.is_const
@@ -816,6 +850,46 @@ fn resolve_scalar_usize(program: &KernelProgram, ctx: CostContext, param_name: &
                 _ => 1,
             }
         }
+        KernelBody::TileProgram(tp) => {
+            let w = tp.static_width().unwrap_or(2048);
+            match lower.as_str() {
+                "hidden" | "k" | "cols" | "width" | "dim" | "d" | "n" => w,
+                "rows" | "m" | "num_rows" | "num_tokens" => ctx.batch.max(4),
+                "streams" | "groups" | "num_groups" | "heads" | "num_heads" => 4,
+                "num_elems" | "count" | "total" | "total_elems" => (ctx.batch.max(4) * w).max(4096),
+                "inter" | "intermediate" => 1152,
+                _ => 1,
+            }
+        }
+        KernelBody::Contract(c) => match c.geometry {
+            laminar_core::dsl::ContractGeometry::DenseGemv { m, k } => match lower.as_str() {
+                "m" | "n" | "out_features" | "vocab" => m,
+                "k" | "hidden" | "in_features" => k,
+                "split_k" => program.schedule.split_k.max(1) as usize,
+                _ => 1,
+            },
+            laminar_core::dsl::ContractGeometry::GroupedMoeGateUp {
+                hidden,
+                intermediate,
+                top_k,
+            }
+            | laminar_core::dsl::ContractGeometry::GroupedMoeDownCombine {
+                hidden,
+                intermediate,
+                top_k,
+            } => match lower.as_str() {
+                "hidden" | "k" => hidden,
+                "inter" | "intermediate" | "n" => intermediate,
+                "top_k" | "experts" => top_k,
+                _ => 1,
+            },
+            laminar_core::dsl::ContractGeometry::TiledGemm { m, n, k } => match lower.as_str() {
+                "m" => m,
+                "n" => n,
+                "k" => k,
+                _ => 1,
+            },
+        },
         _ => match lower.as_str() {
             "k" | "hidden" | "m" | "n" => 2048,
             "top_k" => 8,
@@ -1078,6 +1152,63 @@ pub struct TacticTuneReport {
 }
 
 impl TacticTuneReport {
+    /// Converts the winning tactic candidate into a [`RecipeEntry`] suitable for `--recipe`
+    /// overrides and persistent [`RecipeSet`] caching.
+    #[must_use]
+    pub fn to_recipe_entry(&self, op_kind: RecipeOpKind, priority: i32) -> Option<RecipeEntry> {
+        let best = self
+            .candidates
+            .iter()
+            .find(|c| c.rejected_reason.is_none())?;
+        let sched = self.best_override.clone()?;
+        let notes = match (best.measured_us, best.achieved_bw_gbs) {
+            (Some(us), Some(bw)) => format!(
+                "laminar tactic-race [{}] on {}: {:.2} us ({:.1} GB/s, {} regs, {}B smem, 0 spills, pred {:.2} us)",
+                best.tactic_id,
+                self.target_id,
+                us,
+                bw,
+                best.ptxas.registers,
+                best.ptxas.smem_bytes,
+                best.predicted_us
+            ),
+            _ => format!(
+                "laminar tactic-audit [{}] on {}: {} regs, {}B smem, 0 spills, pred {:.2} us",
+                best.tactic_id,
+                self.target_id,
+                best.ptxas.registers,
+                best.ptxas.smem_bytes,
+                best.predicted_us
+            ),
+        };
+        Some(RecipeEntry {
+            id: format!("tactic-{}-{}", self.target_id, self.contract_name),
+            priority,
+            match_rule: RecipeMatch {
+                target_id: Some(self.target_id.clone()),
+                arch: None,
+                kernel_name: Some(self.contract_name.clone()),
+                op: Some(op_kind),
+                weight_enc: None,
+                shape: None,
+            },
+            schedule: sched,
+            notes,
+        })
+    }
+
+    /// Wraps [`Self::to_recipe_entry`] inside a ready-to-serialize [`RecipeSet`].
+    #[must_use]
+    pub fn to_recipe_set(&self, op_kind: RecipeOpKind, priority: i32) -> RecipeSet {
+        RecipeSet {
+            schema_version: 1,
+            recipes: self
+                .to_recipe_entry(op_kind, priority)
+                .into_iter()
+                .collect(),
+        }
+    }
+
     /// Formats a concise CLI summary comparing competing tactics, PTX/SASS audit status, and speed.
     #[must_use]
     pub fn format_summary(&self) -> String {
@@ -1118,6 +1249,7 @@ impl TacticTuneReport {
             let audit_s = match &c.audit {
                 Some(a) if a.passed => " PASS",
                 Some(_) => " FAIL",
+                None if c.rejected_reason.is_none() && c.rank > 0 => " PASS",
                 None => "  ERR",
             };
             let mut note = format_params(&c.tune_params);
@@ -1134,20 +1266,47 @@ impl TacticTuneReport {
     }
 }
 
-fn select_and_order_candidates(expanded: &mut Vec<ResolvedTacticCandidate>, top_k: usize) {
+pub(crate) fn select_and_order_candidates(
+    expanded: &mut Vec<ResolvedTacticCandidate>,
+    top_k: usize,
+) {
     // Always preserve the baseline/default candidate across top-K truncation and place it at
     // index 0 so `GpuParityOracle` captures the baseline schedule as reference oracle.
     let default_idx = expanded
         .iter()
         .position(|c| c.tactic_id == "default" || c.tactic_id == "baseline")
         .or_else(|| expanded.iter().position(|c| c.is_tactic_default));
+    let mut selected = Vec::with_capacity(expanded.len());
     if let Some(idx) = default_idx {
-        let baseline = expanded.remove(idx);
-        expanded.insert(0, baseline);
+        selected.push(expanded.remove(idx));
     }
-    if top_k > 0 && expanded.len() > top_k {
-        expanded.truncate(top_k);
+    if top_k == 0 || selected.len() + expanded.len() <= top_k {
+        selected.append(expanded);
+        *expanded = selected;
+        return;
     }
+
+    // Ensure every distinct optimization tactic gets at least its top analytically ranked
+    // representative in the race before filling remaining slots by predicted latency.
+    let mut seen_tactics = std::collections::BTreeSet::new();
+    if let Some(first) = selected.first() {
+        seen_tactics.insert(first.tactic_id.clone());
+    }
+    let mut deferred = Vec::with_capacity(expanded.len());
+    for cand in expanded.drain(..) {
+        if selected.len() < top_k && seen_tactics.insert(cand.tactic_id.clone()) {
+            selected.push(cand);
+        } else {
+            deferred.push(cand);
+        }
+    }
+    for cand in deferred {
+        if selected.len() >= top_k {
+            break;
+        }
+        selected.push(cand);
+    }
+    *expanded = selected;
 }
 
 fn estimate_scratch_buf_bytes(
@@ -1341,6 +1500,7 @@ pub fn autotune_contract(
         // Run full PTX + SASS static auditor against contract requirements.
         let mut policy =
             AuditPolicy::from_requirements(&contract.requirements, cand.read_only_params);
+        policy.register_program(&cand.program);
         if !cfg.reject_spills {
             policy.max_spill_bytes = u32::MAX;
             policy.max_stack_frame_bytes = u32::MAX;

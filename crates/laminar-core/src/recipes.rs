@@ -12,7 +12,10 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::dsl::{KernelBody, KernelProgram, LoadPolicy, MmaInst, QuantEncoding, TargetArch};
+use crate::dsl::{
+    ContractGeometry, KernelBody, KernelProgram, LoadPolicy, MmaInst, PdlTrigger, QuantEncoding,
+    TargetArch,
+};
 use crate::target::TargetSpec;
 
 /// High-level operation category matched by a [`RecipeMatch`].
@@ -26,6 +29,8 @@ pub enum RecipeOpKind {
     AttentionPrefill,
     RmsNorm,
     MoeCombine,
+    TileProgram,
+    Contract,
     Other,
 }
 
@@ -40,6 +45,8 @@ impl RecipeOpKind {
             KernelBody::AttentionPrefill { .. } => Self::AttentionPrefill,
             KernelBody::RmsNorm { .. } => Self::RmsNorm,
             KernelBody::MoeCombine { .. } => Self::MoeCombine,
+            KernelBody::TileProgram(_) => Self::TileProgram,
+            KernelBody::Contract(_) => Self::Contract,
             _ => Self::Other,
         }
     }
@@ -164,6 +171,10 @@ pub struct ScheduleOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pdl_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdl_wait_after_preload: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdl_trigger: Option<PdlTrigger>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_blocks_per_sm: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_registers: Option<u32>,
@@ -222,6 +233,24 @@ fn program_dims(body: &KernelBody) -> (usize, usize, usize) {
             head_dim,
             ..
         } => (128, num_q_heads, head_dim),
+        KernelBody::TileProgram(ref tp) => {
+            let w = tp.static_width().unwrap_or(0);
+            (1, w, w)
+        }
+        KernelBody::Contract(ref c) => match c.geometry {
+            ContractGeometry::DenseGemv { m, k } => (1, m, k),
+            ContractGeometry::GroupedMoeGateUp {
+                hidden,
+                intermediate,
+                ..
+            } => (1, intermediate, hidden),
+            ContractGeometry::GroupedMoeDownCombine {
+                hidden,
+                intermediate,
+                ..
+            } => (1, hidden, intermediate),
+            ContractGeometry::TiledGemm { m, n, k } => (m, n, k),
+        },
         _ => (0, 0, 0),
     }
 }
@@ -327,6 +356,12 @@ impl ScheduleOverride {
         if let Some(v) = self.pdl_enabled {
             s.pdl.enabled = v;
         }
+        if let Some(v) = self.pdl_wait_after_preload {
+            s.pdl.wait_after_preload = v;
+        }
+        if let Some(v) = self.pdl_trigger {
+            s.pdl.trigger = v;
+        }
         if let Some(v) = self.min_blocks_per_sm {
             s.occupancy.min_blocks_per_sm = v;
         }
@@ -357,6 +392,32 @@ impl RecipeSet {
     /// Returns an error if the JSON payload is invalid.
     pub fn from_json_str(json: &str) -> Result<Self> {
         serde_json::from_str(json).context("invalid Laminar recipe JSON")
+    }
+
+    /// Inserts or replaces an entry with the same `id` (preserving deterministic order).
+    pub fn upsert_entry(&mut self, entry: RecipeEntry) {
+        if let Some(slot) = self.recipes.iter_mut().find(|r| r.id == entry.id) {
+            *slot = entry;
+        } else {
+            self.recipes.push(entry);
+        }
+    }
+
+    /// Saves this recipe set as pretty-printed JSON, creating parent directories as needed.
+    ///
+    /// # Errors
+    /// Returns an error if serialization or file writing fails.
+    pub fn save_to_file(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create recipe directory `{}`", parent.display())
+            })?;
+        }
+        let json = serde_json::to_string_pretty(self).context("failed to serialize recipe JSON")?;
+        fs::write(path, json)
+            .with_context(|| format!("failed to write recipe file `{}`", path.display()))
     }
 
     /// Serialize this recipe set as pretty JSON.

@@ -2020,6 +2020,43 @@ pub fn apply_tune_point(
                     }
                 }
             }
+            "pdl_wait_after_preload" | "wait_after_preload" => {
+                if let Some(wait_after) = val.as_bool() {
+                    cand.schedule.pdl.wait_after_preload = wait_after;
+                    if wait_after {
+                        cand.schedule.pdl.enabled = true;
+                        if cand.schedule.pdl.trigger == PdlTrigger::None {
+                            cand.schedule.pdl.trigger = PdlTrigger::BeforeEpilogue;
+                        }
+                    }
+                }
+            }
+            "pdl_trigger" => {
+                if let Some(ident) = val.as_ident() {
+                    match ident {
+                        "none" => {
+                            cand.schedule.pdl.trigger = PdlTrigger::None;
+                        }
+                        "early_stage_0" | "early0" => {
+                            cand.schedule.pdl.enabled = true;
+                            cand.schedule.pdl.trigger = PdlTrigger::EarlyStage(0);
+                        }
+                        "early_stage_1" | "early1" => {
+                            cand.schedule.pdl.enabled = true;
+                            cand.schedule.pdl.trigger = PdlTrigger::EarlyStage(1);
+                        }
+                        "before_epilogue" => {
+                            cand.schedule.pdl.enabled = true;
+                            cand.schedule.pdl.trigger = PdlTrigger::BeforeEpilogue;
+                        }
+                        "after_store" => {
+                            cand.schedule.pdl.enabled = true;
+                            cand.schedule.pdl.trigger = PdlTrigger::AfterStore;
+                        }
+                        _ => {}
+                    }
+                }
+            }
             "load" | "load_policy" => {
                 if let Some(ident) = val.as_ident() {
                     cand.schedule.load_policy = match ident {
@@ -2147,6 +2184,121 @@ fn generate_default_points(
                             pt.insert("min_blocks".to_owned(), TuneValue::Int(mb));
                             pt.insert("use_pdl".to_owned(), TuneValue::Bool(pdl));
                             points.push(pt);
+                        }
+                    }
+                }
+            }
+        }
+        KernelBody::TileProgram(_) => {
+            let tile_threads: Vec<i64> = if target.arch == TargetArch::Metal {
+                vec![64, 128, 256]
+            } else {
+                vec![128, 256, 512]
+            };
+            let tile_mb: &[i64] = if target.arch.is_cuda() {
+                &[1, 2, 4]
+            } else {
+                &[1]
+            };
+            let tile_triggers: &[&str] = if target.pdl_overlap {
+                &["before_epilogue", "after_store", "early_stage_0", "none"]
+            } else {
+                &["none"]
+            };
+            for &threads in &tile_threads {
+                if threads < sub || threads % sub != 0 {
+                    continue;
+                }
+                for &mb in tile_mb {
+                    for &vb in &[8_i64, 16] {
+                        for &trig in tile_triggers {
+                            let use_pdl = trig != "none";
+                            let mut pt = BTreeMap::new();
+                            pt.insert("threads".to_owned(), TuneValue::Int(threads));
+                            pt.insert("min_blocks".to_owned(), TuneValue::Int(mb));
+                            pt.insert("vec_bytes".to_owned(), TuneValue::Int(vb));
+                            pt.insert("use_pdl".to_owned(), TuneValue::Bool(use_pdl));
+                            if use_pdl {
+                                pt.insert(
+                                    "pdl_trigger".to_owned(),
+                                    TuneValue::Ident(trig.to_owned()),
+                                );
+                                pt.insert(
+                                    "pdl_wait_after_preload".to_owned(),
+                                    TuneValue::Bool(true),
+                                );
+                            }
+                            points.push(pt);
+                        }
+                    }
+                }
+            }
+        }
+        KernelBody::Contract(spec) => {
+            let rpw_opts: &[i64] = match spec.geometry {
+                crate::dsl::ContractGeometry::DenseGemv { .. }
+                | crate::dsl::ContractGeometry::GroupedMoeDownCombine { .. } => &[1, 2, 4],
+                crate::dsl::ContractGeometry::GroupedMoeGateUp { .. }
+                | crate::dsl::ContractGeometry::TiledGemm { .. } => &[1],
+            };
+            if target.arch == TargetArch::Metal {
+                for &threads in &[64_i64, 128, 256] {
+                    for &rpw in rpw_opts {
+                        let mut pt = BTreeMap::new();
+                        pt.insert("threads".to_owned(), TuneValue::Int(threads));
+                        pt.insert("rows_per_warp".to_owned(), TuneValue::Int(rpw));
+                        points.push(pt);
+                    }
+                }
+            } else {
+                let loads: &[&str] = if target.arch.is_cuda() {
+                    &["evict_first_l2", "streaming_cs", "cached_ca"]
+                } else {
+                    &["cached_ca"]
+                };
+                let preloads: &[i64] = &[0, 1, 2];
+                let mb_opts: &[i64] = &[2, 4, 6];
+                let pdl_modes: &[(&str, bool)] = if target.pdl_overlap {
+                    &[
+                        ("none", false),
+                        ("early_stage_0", true),
+                        ("before_epilogue", true),
+                        ("after_store", true),
+                    ]
+                } else {
+                    &[("none", false)]
+                };
+                for &threads in &thread_opts {
+                    for &rpw in rpw_opts {
+                        for &mb in mb_opts {
+                            for &preload in preloads {
+                                for &load in loads {
+                                    for &(trig, wait_after) in pdl_modes {
+                                        let use_pdl = trig != "none";
+                                        let mut pt = BTreeMap::new();
+                                        pt.insert("threads".to_owned(), TuneValue::Int(threads));
+                                        pt.insert("rows_per_warp".to_owned(), TuneValue::Int(rpw));
+                                        pt.insert("min_blocks".to_owned(), TuneValue::Int(mb));
+                                        pt.insert("preload".to_owned(), TuneValue::Int(preload));
+                                        pt.insert(
+                                            "load".to_owned(),
+                                            TuneValue::Ident(load.to_owned()),
+                                        );
+                                        pt.insert("use_pdl".to_owned(), TuneValue::Bool(use_pdl));
+                                        if use_pdl {
+                                            pt.insert(
+                                                "pdl_trigger".to_owned(),
+                                                TuneValue::Ident(trig.to_owned()),
+                                            );
+                                            pt.insert(
+                                                "pdl_wait_after_preload".to_owned(),
+                                                TuneValue::Bool(wait_after && preload > 0),
+                                            );
+                                        }
+                                        points.push(pt);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
