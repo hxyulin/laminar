@@ -105,11 +105,13 @@ struct StTensorHeader {
 
 fn dtype_to_st(dt: DType) -> anyhow::Result<&'static str> {
     match dt {
+        DType::F64 => Ok("F64"),
         DType::F32 => Ok("F32"),
         DType::Bf16 => Ok("BF16"),
         DType::F16 => Ok("F16"),
         DType::Fp8E4m3 => Ok("F8_E4M3"),
         DType::Int8 => Ok("I8"),
+        DType::U8 => Ok("U8"),
         DType::U16 => Ok("U16"),
         DType::U32 => Ok("U32"),
         DType::I64 => Ok("I64"),
@@ -121,6 +123,7 @@ fn dtype_to_st(dt: DType) -> anyhow::Result<&'static str> {
 
 fn st_to_dtype(s: &str) -> anyhow::Result<DType> {
     match s {
+        "F64" => Ok(DType::F64),
         "F32" => Ok(DType::F32),
         "BF16" => Ok(DType::Bf16),
         "F16" => Ok(DType::F16),

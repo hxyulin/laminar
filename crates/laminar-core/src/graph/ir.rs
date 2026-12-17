@@ -54,6 +54,8 @@ impl fmt::Display for NodeId {
 /// Element / block-quantized storage format for tensors in a [`ModelGraph`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DType {
+    /// IEEE 754 64-bit float (8 B/elem).
+    F64,
     /// IEEE 754 32-bit float (4 B/elem).
     F32,
     /// Brain float 16 (2 B/elem).
@@ -70,6 +72,8 @@ pub enum DType {
     Nvfp4,
     /// Block-quantized 4-bit integer: packed 4-bit payload + FP16 scale per 32 elements (4.5 bits/elem).
     Int4,
+    /// Unsigned 8-bit integer / raw byte (1 B/elem).
+    U8,
     /// Unsigned 16-bit integer (2 B/elem).
     U16,
     /// Unsigned 32-bit integer (4 B/elem).
@@ -88,10 +92,10 @@ impl DType {
     #[must_use]
     pub const fn bytes_for(self, elems: usize) -> usize {
         match self {
-            Self::I64 | Self::U64 => elems.saturating_mul(8),
+            Self::F64 | Self::I64 | Self::U64 => elems.saturating_mul(8),
             Self::F32 | Self::U32 | Self::I32 => elems.saturating_mul(4),
             Self::Bf16 | Self::F16 | Self::U16 => elems.saturating_mul(2),
-            Self::Fp8E4m3 | Self::Int8 => elems,
+            Self::Fp8E4m3 | Self::Int8 | Self::U8 => elems,
             Self::Mxfp8 => elems.saturating_add(elems.div_ceil(32)),
             Self::Nvfp4 => elems.div_ceil(2).saturating_add(elems.div_ceil(16)),
             Self::Int4 => elems
@@ -125,6 +129,7 @@ impl DType {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::F64 => "f64",
             Self::F32 => "f32",
             Self::Bf16 => "bf16",
             Self::F16 => "f16",
@@ -133,6 +138,7 @@ impl DType {
             Self::Mxfp8 => "mxfp8",
             Self::Nvfp4 => "nvfp4",
             Self::Int4 => "int4",
+            Self::U8 => "u8",
             Self::U16 => "u16",
             Self::U32 => "u32",
             Self::I64 => "i64",

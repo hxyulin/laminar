@@ -1173,7 +1173,9 @@ fn emit_quant_gemv(
             }
             let _ = writeln!(out, "    }}");
         }
-        QuantEncoding::F32
+        QuantEncoding::F64
+        | QuantEncoding::F32
+        | QuantEncoding::U8
         | QuantEncoding::U16
         | QuantEncoding::I32
         | QuantEncoding::U32
@@ -2262,7 +2264,9 @@ fn emit_swiglu_fused(
             }
             let _ = writeln!(out, "    }}");
         }
-        QuantEncoding::F32
+        QuantEncoding::F64
+        | QuantEncoding::F32
+        | QuantEncoding::U8
         | QuantEncoding::U16
         | QuantEncoding::I32
         | QuantEncoding::U32

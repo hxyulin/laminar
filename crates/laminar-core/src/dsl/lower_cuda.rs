@@ -130,6 +130,25 @@ fn emit_needed_preludes(out: &mut String, programs: &[KernelProgram]) {
         out.push('\n');
         out.push_str(QWEN4_QSA_PRELUDE);
     }
+
+    // Emit any `.lam`-defined `prelude cuda <name>` blocks referenced via `uses <name>;` once per TU.
+    let mut emitted_custom = std::collections::BTreeSet::new();
+    for prog in programs {
+        if let KernelBody::Custom(custom) = &prog.body {
+            for name in &custom.uses_preludes {
+                if emitted_custom.insert(name.clone())
+                    && let Some(code) = custom.preludes.get(name)
+                {
+                    let _ = writeln!(out, "\n// --- Laminar prelude: {name} ---\n{code}");
+                }
+            }
+            for (name, code) in &custom.preludes {
+                if emitted_custom.insert(name.clone()) {
+                    let _ = writeln!(out, "\n// --- Laminar prelude: {name} ---\n{code}");
+                }
+            }
+        }
+    }
 }
 
 /// Lowers `program` into CUDA C++ for any CUDA `TargetArch` (`sm_75` through `sm_120a`).
@@ -2436,11 +2455,12 @@ fn emit_quant_gemv(
         QuantEncoding::Nvfp4 | QuantEncoding::Int4G32 | QuantEncoding::Int4G64 => {
             "static_cast<size_t>(K) / 2"
         }
-        QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 | QuantEncoding::Int8 => {
+        QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 | QuantEncoding::Int8 | QuantEncoding::U8 => {
             "static_cast<size_t>(K)"
         }
         QuantEncoding::Bf16 | QuantEncoding::F16 => "static_cast<size_t>(K) * 2",
-        QuantEncoding::F32
+        QuantEncoding::F64
+        | QuantEncoding::F32
         | QuantEncoding::U16
         | QuantEncoding::I32
         | QuantEncoding::U32
@@ -3129,7 +3149,9 @@ fn emit_cuda_gemv_chunk_body(
                  }};"
             );
         }
-        QuantEncoding::F32
+        QuantEncoding::F64
+        | QuantEncoding::F32
+        | QuantEncoding::U8
         | QuantEncoding::U16
         | QuantEncoding::I32
         | QuantEncoding::U32
@@ -7459,11 +7481,12 @@ fn emit_swiglu_fused(
         QuantEncoding::Nvfp4 | QuantEncoding::Int4G32 | QuantEncoding::Int4G64 => {
             "static_cast<size_t>(hidden) / 2"
         }
-        QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 | QuantEncoding::Int8 => {
+        QuantEncoding::Fp8E4m3 | QuantEncoding::Mxfp8 | QuantEncoding::Int8 | QuantEncoding::U8 => {
             "static_cast<size_t>(hidden)"
         }
         QuantEncoding::Bf16 | QuantEncoding::F16 => "static_cast<size_t>(hidden) * 2",
-        QuantEncoding::F32
+        QuantEncoding::F64
+        | QuantEncoding::F32
         | QuantEncoding::U16
         | QuantEncoding::I32
         | QuantEncoding::U32
@@ -7930,7 +7953,9 @@ fn emit_cuda_swiglu_chunk_body(
                  }};"
             );
         }
-        QuantEncoding::F32
+        QuantEncoding::F64
+        | QuantEncoding::F32
+        | QuantEncoding::U8
         | QuantEncoding::U16
         | QuantEncoding::I32
         | QuantEncoding::U32
@@ -11243,6 +11268,8 @@ fn emit_custom_cuda(
         helper_code,
         body_code,
         uses_pdl,
+        pdl_mode,
+        source_loc,
     }) = custom.resolve_target(arch)
     else {
         anyhow::bail!(
@@ -11252,7 +11279,17 @@ fn emit_custom_cuda(
     };
 
     let sched = &program.schedule;
-    let effective_pdl = !is_sm89 && (pdl_enabled || *uses_pdl);
+    let effective_pdl_mode = pdl_mode.unwrap_or(if *uses_pdl {
+        super::PdlMode::Auto
+    } else {
+        super::PdlMode::Off
+    });
+    let effective_pdl = !is_sm89 && (pdl_enabled || effective_pdl_mode != super::PdlMode::Off);
+    let explicit_manual_pdl = effective_pdl_mode == super::PdlMode::Manual;
+    let line_file = source_loc
+        .file
+        .as_deref()
+        .map(|f| f.replace('\\', "/").replace('"', "\\\""));
 
     for inc in includes {
         let trimmed = inc.trim();
@@ -11275,7 +11312,12 @@ fn emit_custom_cuda(
     }
 
     if !helper_code.trim().is_empty() {
-        let _ = writeln!(out, "\n{helper_code}");
+        out.push('\n');
+        if let Some(line) = source_loc.helper_line {
+            let fname = line_file.as_deref().unwrap_or("<laminar>.lam");
+            let _ = writeln!(out, "#line {line} \"{fname}\"");
+        }
+        let _ = writeln!(out, "{helper_code}");
     }
 
     let mut params: Vec<String> =
@@ -11328,8 +11370,10 @@ fn emit_custom_cuda(
     let prelude_manual_pdl = (body_code.contains("siphon_hint4::")
         || body_code.contains("siphon_qwen4_"))
         && sched.pdl.wait_after_preload;
-    let has_manual_pdl_wait =
-        body_code.contains("pdl_wait") || helper_code.contains("pdl_wait") || prelude_manual_pdl;
+    let has_manual_pdl_wait = explicit_manual_pdl
+        || body_code.contains("pdl_wait")
+        || helper_code.contains("pdl_wait")
+        || prelude_manual_pdl;
     let has_pdl_active_param = custom.scalar_params.iter().any(|(_, n)| n == "pdl_active");
     if effective_pdl && !has_manual_pdl_wait {
         if has_pdl_active_param {
@@ -11355,6 +11399,10 @@ fn emit_custom_cuda(
         .find(|a| a.role == ArgRole::Output)
         .map_or("out", |a| a.name.as_str());
 
+    if let Some(line) = source_loc.body_line {
+        let fname = line_file.as_deref().unwrap_or("<laminar>.lam");
+        let _ = writeln!(out, "#line {line} \"{fname}\"");
+    }
     if body_code.contains("// @EPILOGUE") && !program.epilogue.is_empty() {
         let epilogue_ctx = EpilogueContext {
             acc: "val",
@@ -11376,7 +11424,8 @@ fn emit_custom_cuda(
         let _ = writeln!(out, "{body_code}");
     }
 
-    let has_manual_pdl_trigger = body_code.contains("pdl_trigger")
+    let has_manual_pdl_trigger = explicit_manual_pdl
+        || body_code.contains("pdl_trigger")
         || helper_code.contains("pdl_trigger")
         || prelude_manual_pdl;
     if effective_pdl && !has_manual_pdl_trigger && !matches!(sched.pdl.trigger, PdlTrigger::None) {

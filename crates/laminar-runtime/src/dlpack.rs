@@ -75,6 +75,11 @@ impl DLDataType {
                 bits: 32,
                 lanes: 1,
             }),
+            DType::F64 => Ok(Self {
+                code: 2,
+                bits: 64,
+                lanes: 1,
+            }),
             DType::U16 => Ok(Self {
                 code: 1,
                 bits: 16,
@@ -90,7 +95,7 @@ impl DLDataType {
                 bits: 64,
                 lanes: 1,
             }),
-            DType::Fp8E4m3 => Ok(Self {
+            DType::U8 | DType::Fp8E4m3 => Ok(Self {
                 code: 1,
                 bits: 8,
                 lanes: 1,
@@ -107,6 +112,7 @@ impl DLDataType {
     /// Converts a [`DLDataType`] back into a Laminar [`DType`].
     pub fn to_laminar(self) -> anyhow::Result<DType> {
         match (self.code, self.bits, self.lanes) {
+            (2, 64, 1) => Ok(DType::F64),
             (2, 32, 1) => Ok(DType::F32),
             (2, 16, 1) => Ok(DType::F16),
             (4, 16, 1) => Ok(DType::Bf16),

@@ -628,11 +628,13 @@ pub fn quant_encoding_bytes(enc: QuantEncoding, elems: usize) -> u64 {
         QuantEncoding::Mxfp8 => (elems.div_ceil(32)) as u64,
         QuantEncoding::Int4G32 => (elems.div_ceil(32) * 2) as u64,
         QuantEncoding::Int4G64 => (elems.div_ceil(64) * 4) as u64, // scale + bias FP16
-        QuantEncoding::F32
+        QuantEncoding::F64
+        | QuantEncoding::F32
         | QuantEncoding::Bf16
         | QuantEncoding::F16
         | QuantEncoding::Fp8E4m3
         | QuantEncoding::Int8
+        | QuantEncoding::U8
         | QuantEncoding::U16
         | QuantEncoding::I32
         | QuantEncoding::U32

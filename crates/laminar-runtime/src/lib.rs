@@ -18,9 +18,10 @@ pub mod parity;
 pub use allocator::{BufferHandle, DeviceAllocator, HostBufferAllocator};
 pub use audit::{
     AuditConfig, AuditPolicy, AuditStructFieldConfig, AuditViolation, CombinedAuditReport,
-    InstructionMix, LocalMemSite, PtxAuditReport, PtxKernelAudit, SassAuditReport, SassKernelAudit,
-    SassLoadTrace, StructFieldLayout, ViolationKind, audit_compiled_kernel, audit_cubin_file,
-    audit_ptx_source, audit_sass_text, discover_cuda_sources, parse_cuda_kernel_signatures,
+    InstructionMix, KernelAuditContract, LocalMemSite, PtxAuditReport, PtxKernelAudit,
+    SassAuditReport, SassKernelAudit, SassLoadTrace, StructFieldLayout, ViolationKind,
+    audit_compiled_kernel, audit_cubin_file, audit_ptx_source, audit_sass_text,
+    audit_sass_text_with_resources, discover_cuda_sources, parse_cuda_kernel_signatures,
 };
 pub use autotune::{
     AutotuneCandidateResult, AutotuneConfig, AutotuneReport, TacticCandidateResult,

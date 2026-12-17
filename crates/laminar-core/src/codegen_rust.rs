@@ -611,13 +611,15 @@ fn kernel_entry_symbol(k: &KernelProgram) -> &str {
 
 const fn cuda_rust_elem_type(enc: QuantEncoding) -> &'static str {
     match enc {
+        QuantEncoding::F64 => "f64",
         QuantEncoding::F32 => "f32",
         QuantEncoding::Bf16 => "bf16",
         QuantEncoding::F16 => "f16",
         QuantEncoding::Fp8E4m3
         | QuantEncoding::Mxfp8
         | QuantEncoding::Nvfp4
-        | QuantEncoding::Int4G32 => "u8",
+        | QuantEncoding::Int4G32
+        | QuantEncoding::U8 => "u8",
         QuantEncoding::Int8 => "i8",
         QuantEncoding::U16 => "u16",
         QuantEncoding::Int4G64 | QuantEncoding::U32 => "u32",

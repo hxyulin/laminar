@@ -11,23 +11,16 @@ kernel stdlib_q4_g64_affine_gemv(
     param K: i32,
 ) {
     grid (256, 1, 1);
-    smem 0;
 
     schedule {
         threads: 128,
         rows_per_warp: 2,
         tile: (8, 1, 64),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 75, pdl = false) {
+    intrinsic cuda(min_sm = 75, pdl = off) {
         helper r#"// Unpack 2 unsigned 4-bit nibbles from packed_byte into __half2 using PTX prmt.b32 + FP16 1024.0h bias.
 __device__ __forceinline__ __half2 q4_u2_to_half2_ptx(uint32_t packed_byte) {
     const uint32_t lo = 0x6400u | (packed_byte & 0x0fu);
@@ -274,23 +267,16 @@ kernel stdlib_flash_decode_splitkv(
     param scale: f32,
 ) {
     grid (16, 4, 1);
-    smem 0;
 
     schedule {
         threads: 128,
-        rows_per_warp: 1,
         tile: (1, 128, 64),
         split_k: 4,
-        vec_bytes: 16,
         unroll: 2,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
         reduce: block,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 75, pdl = false) {
+    intrinsic cuda(min_sm = 75, pdl = off) {
         helper r#"// Stage 2 FlashDecoding split-KV log-sum-exp combine kernel.
 extern "C" __global__ __launch_bounds__(128, 2)
 void stdlib_flash_decode_splitkv_reduce(

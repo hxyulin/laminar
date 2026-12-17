@@ -16,7 +16,7 @@ pub mod types;
 use std::fmt;
 
 use crate::dsl::KernelProgram;
-pub use graph_ast::{GraphAttrValue, GraphDef, GraphParam, GraphStmt, LamModule};
+pub use graph_ast::{GraphAttrValue, GraphDef, GraphParam, GraphStmt, LamModule, PreludeDef};
 pub use typecheck::{
     CheckedGraph, lower_checked_graph_to_ir, typecheck_graph, typecheck_kernel, typecheck_module,
 };
@@ -68,6 +68,17 @@ impl std::error::Error for ParseError {}
 /// Parses a `.lam` source file containing zero or more `kernel` and `graph` definitions.
 pub fn parse_lam_module(src: &str) -> Result<LamModule, ParseError> {
     parser::parse_module(src)
+}
+
+/// Parses a `.lam` source file, recording `file` in inline target [`crate::dsl::SourceLoc`]
+/// metadata for `#line` directives.
+pub fn parse_lam_module_with_file(src: &str, file: &str) -> Result<LamModule, ParseError> {
+    parser::parse_module_with_file(src, Some(file))
+}
+
+/// Parses a `.lam` source file into `KernelProgram`s, recording `file` for `#line` directives.
+pub fn parse_lam_with_file(src: &str, file: &str) -> Result<Vec<KernelProgram>, ParseError> {
+    Ok(parser::parse_module_with_file(src, Some(file))?.kernels)
 }
 
 /// Parses a `.lam` source file containing zero or more `kernel` definitions.
@@ -495,6 +506,8 @@ mod tests {
                 helper_code: "const char* tricky = \"# and \"## inside\";".to_owned(),
                 body_code: "    out[0] = x[0]; // \"#\"##".to_owned(),
                 uses_pdl: true,
+                pdl_mode: None,
+                source_loc: crate::dsl::SourceLoc::default(),
             },
         );
         targets.insert(
@@ -555,6 +568,8 @@ mod tests {
                 grid_sym: None,
                 smem_bytes: 2048,
                 targets,
+                uses_preludes: Vec::new(),
+                preludes: BTreeMap::new(),
                 doc: "ABI contract doc".to_owned(),
             }),
             schedule: TileSchedule {
@@ -891,5 +906,132 @@ kernel bad_tune {
         let bad_prog = parse_lam_single(bad_tune).expect("parses syntactically");
         let err = typecheck_kernel(&bad_prog).expect_err("typecheck must reject typo_param");
         assert!(err.to_string().contains("typo_param"), "{err}");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "End-to-end test covering preludes, concise schedules, u8/f64, pdl=manual, and #line directives."
+    )]
+    fn preludes_concise_schedules_u8_f64_pdl_manual_and_line_directives() {
+        let src = r##"prelude cuda demo_helpers {
+    r#"
+namespace demo_helpers {
+__device__ __forceinline__ double sq(double v) { return v * v; }
+}
+"#;
+}
+
+kernel demo_k1(
+    weight lut: u8,
+    act x: f64,
+    out y: f64,
+) {
+    uses demo_helpers;
+
+    schedule {
+        threads: 128,
+    }
+
+    intrinsic cuda(min_sm = 120, pdl = manual) {
+        helper r#"
+__device__ __forceinline__ double add_one(double v) { return v + 1.0; }
+"#;
+        body r#"
+    uint8_t b = lut[threadIdx.x];
+    siphon_dsl::pdl_wait();
+    y[threadIdx.x] = demo_helpers::sq(add_one(x[threadIdx.x])) + double(b);
+    siphon_dsl::pdl_trigger();
+"#;
+    }
+}
+
+kernel demo_k2(
+    act x: f64,
+    out y: f64,
+) {
+    uses demo_helpers;
+
+    schedule {
+        threads: 128,
+    }
+
+    intrinsic cuda(min_sm = 89, pdl = off) {
+        body r#"
+    y[threadIdx.x] = demo_helpers::sq(x[threadIdx.x]);
+"#;
+    }
+}
+"##;
+        let module = parse_lam_module_with_file(src, "tests/demo.lam").expect("parse module");
+        assert_eq!(module.preludes.len(), 1);
+        assert_eq!(module.kernels.len(), 2);
+
+        // Lossless module format <-> parse round-trip with concise schedules & preludes.
+        let formatted = format_lam_module(&module);
+        assert!(
+            !formatted.contains("grid (1, 1, 1);"),
+            "concise custom kernel should omit default grid:\n{formatted}"
+        );
+        assert!(
+            !formatted.contains("smem 0;"),
+            "concise custom kernel should omit default smem:\n{formatted}"
+        );
+        assert!(
+            !formatted.contains("rows_per_warp: 1"),
+            "concise custom kernel should omit default rows_per_warp:\n{formatted}"
+        );
+        assert!(
+            formatted.contains("pdl = manual"),
+            "manual PDL mode should print canonically:\n{formatted}"
+        );
+        let reparsed = parse_lam_module(&formatted).expect("reparse formatted module");
+        assert_eq!(module, reparsed);
+
+        // Emit CUDA bundle: prelude emitted ONCE, #line directives point to tests/demo.lam,
+        // u8 -> uint8_t, f64 -> double, and pdl = manual avoids duplicate auto pdl_wait().
+        let bundle =
+            crate::dsl::emit_cuda_bundle(&module.kernels, crate::dsl::TargetArch::CudaSm120a)
+                .expect("emit cuda bundle");
+        assert_eq!(
+            bundle.matches("namespace demo_helpers").count(),
+            1,
+            "prelude must be deduplicated once per TU"
+        );
+        assert!(
+            bundle.contains("const uint8_t* __restrict__ lut"),
+            "u8 weight must lower to const uint8_t* __restrict__"
+        );
+        assert!(
+            bundle.contains("const double* x"),
+            "f64 activation under pdl=manual must lower to const double* without __restrict__"
+        );
+        assert!(
+            bundle.contains("#line 21 \"tests/demo.lam\""),
+            "helper #line directive missing:\n{bundle}"
+        );
+        assert!(
+            bundle.contains("#line 24 \"tests/demo.lam\""),
+            "body #line directive missing:\n{bundle}"
+        );
+        assert_eq!(
+            bundle.matches("siphon_dsl::pdl_wait()").count(),
+            1,
+            "pdl = manual must not auto-insert a second pdl_wait()"
+        );
+
+        // Unknown prelude must produce a clear parse error.
+        let bad = r##"
+kernel missing_prelude_test(act x: f32, out y: f32) {
+    uses nonexistent;
+    schedule { threads: 64 }
+    intrinsic cuda(min_sm = 89) { body r#"return;"#; }
+}
+"##;
+        let err = parse_lam_module(bad).expect_err("unknown prelude must fail");
+        assert!(
+            err.message.contains("unknown prelude `nonexistent`"),
+            "{err}"
+        );
     }
 }

@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     dsl::spec::{KernelBody, KernelProgram},
-    lang::{format_lam, parse_lam},
+    lang::{format_lam, parse_lam_with_file},
 };
 
 /// Embedded self-hosted `.lam` standard library source files `(filename, source)`.
@@ -123,24 +123,59 @@ fn parsed_embedded_programs() -> &'static [KernelProgram] {
     CACHE.get_or_init(|| {
         let mut out = Vec::new();
         for &(file, src) in STDLIB_EMBEDDED_SOURCES {
-            let parsed = parse_lam(src)
-                .unwrap_or_else(|err| panic!("embedded stdlib/{file} failed to parse: {err}"));
+            let vpath = format!("stdlib/{file}");
+            let parsed = parse_lam_with_file(src, &vpath)
+                .unwrap_or_else(|err| panic!("embedded {vpath} failed to parse: {err}"));
             out.extend(parsed);
         }
         out
     })
 }
 
-fn parsed_suite_programs() -> &'static [KernelProgram] {
-    static CACHE: OnceLock<Vec<KernelProgram>> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        let mut out = Vec::new();
-        for &(file, src) in STDLIB_SUITE_SOURCES {
-            let parsed = parse_lam(src)
-                .unwrap_or_else(|err| panic!("embedded stdlib/{file} failed to parse: {err}"));
-            out.extend(parsed);
+/// Fast zero-parse scan indexing every `kernel <name>` and `#[entry("<sym>")]` in
+/// [`STDLIB_SUITE_SOURCES`] to its file index so [`embedded_program`] only parses the single
+/// `.lam` file needed for a lookup instead of eagerly parsing all 300+ suite kernels.
+fn suite_name_index() -> &'static BTreeMap<String, usize> {
+    static INDEX: OnceLock<BTreeMap<String, usize>> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut map = BTreeMap::new();
+        for (idx, &(_file, src)) in STDLIB_SUITE_SOURCES.iter().enumerate() {
+            for line in src.lines() {
+                let trimmed = line.trim_start();
+                if let Some(rest) = trimmed.strip_prefix("kernel ") {
+                    let ident: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    if !ident.is_empty() {
+                        map.entry(ident).or_insert(idx);
+                    }
+                } else if let Some(rest) = trimmed.strip_prefix("#[entry(\"")
+                    && let Some(end) = rest.find('"')
+                {
+                    let sym = &rest[..end];
+                    if !sym.is_empty() {
+                        map.entry(sym.to_owned()).or_insert(idx);
+                    }
+                }
+            }
         }
-        out
+        map
+    })
+}
+
+fn parsed_suite_file(file_idx: usize) -> &'static [KernelProgram] {
+    static FILE_CACHES: OnceLock<Vec<OnceLock<Vec<KernelProgram>>>> = OnceLock::new();
+    let caches = FILE_CACHES.get_or_init(|| {
+        (0..STDLIB_SUITE_SOURCES.len())
+            .map(|_| OnceLock::new())
+            .collect()
+    });
+    caches[file_idx].get_or_init(|| {
+        let (file, src) = STDLIB_SUITE_SOURCES[file_idx];
+        let vpath = format!("stdlib/{file}");
+        parse_lam_with_file(src, &vpath)
+            .unwrap_or_else(|err| panic!("embedded {vpath} failed to parse: {err}"))
     })
 }
 
@@ -154,7 +189,8 @@ pub fn builtin_program(name: &str) -> Option<KernelProgram> {
 }
 
 /// Looks up any embedded kernel program by name (or custom entry symbol) across both
-/// [`STDLIB_EMBEDDED_SOURCES`] and [`STDLIB_SUITE_SOURCES`].
+/// [`STDLIB_EMBEDDED_SOURCES`] and [`STDLIB_SUITE_SOURCES`], lazily parsing only the
+/// containing `.lam` file on first access.
 #[must_use]
 pub fn embedded_program(name: &str) -> Option<KernelProgram> {
     let matches = |p: &&KernelProgram| {
@@ -164,11 +200,15 @@ pub fn embedded_program(name: &str) -> Option<KernelProgram> {
                 KernelBody::Custom(custom) if custom.op_name == name
             )
     };
-    parsed_embedded_programs()
-        .iter()
-        .find(matches)
-        .or_else(|| parsed_suite_programs().iter().find(matches))
-        .cloned()
+    if let Some(prog) = parsed_embedded_programs().iter().find(matches) {
+        return Some(prog.clone());
+    }
+    if let Some(&file_idx) = suite_name_index().get(name)
+        && let Some(prog) = parsed_suite_file(file_idx).iter().find(matches)
+    {
+        return Some(prog.clone());
+    }
+    None
 }
 
 /// Provenance of a [`KernelProgram`] registered in [`KernelStdlib`].
@@ -365,8 +405,8 @@ impl KernelStdlib {
         for path in lam_paths {
             let text = fs::read_to_string(&path)
                 .with_context(|| format!("reading .lam source from {}", path.display()))?;
-            let programs =
-                parse_lam(&text).map_err(|err| anyhow::anyhow!("{}:{err}", path.display()))?;
+            let programs = parse_lam_with_file(&text, &path.display().to_string())
+                .map_err(|err| anyhow::anyhow!("{}:{err}", path.display()))?;
             for program in programs {
                 self.register(program);
                 loaded += 1;
@@ -490,7 +530,7 @@ mod tests {
             .iter()
             .chain(STDLIB_SUITE_SOURCES.iter())
         {
-            let progs = parse_lam(src)
+            let progs = parse_lam_with_file(src, file)
                 .unwrap_or_else(|err| panic!("embedded stdlib/{file} failed to parse: {err}"));
             for prog in progs {
                 if let Some(prev) = seen.insert(prog.name.clone(), file) {

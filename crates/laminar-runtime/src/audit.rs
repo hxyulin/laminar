@@ -33,7 +33,7 @@ use std::{
 };
 
 use anyhow::{Context as _, bail};
-use laminar_core::dsl::KernelRequirements;
+use laminar_core::dsl::{KernelBody, KernelProgram, KernelRequirements};
 use serde::{Deserialize, Serialize};
 
 use crate::cuda::{PtxasStats, find_cuobjdump, find_nvcc};
@@ -203,6 +203,9 @@ pub struct AuditConfig {
     /// Optional default toggle enabling static SASS shared-memory barrier-epoch race checking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_shared_races: Option<bool>,
+    /// Optional default toggle allowing `CALL`-guarded zero-spill (`LOCAL:0`) libdevice ABI stack frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_abi_frame: Option<bool>,
 }
 
 impl AuditConfig {
@@ -282,6 +285,9 @@ impl AuditConfig {
         }
         if let Some(v) = self.check_shared_races {
             policy.check_shared_races = v;
+        }
+        if let Some(v) = self.allow_abi_frame {
+            policy.allow_abi_frame = v;
         }
     }
 
@@ -372,6 +378,54 @@ pub fn discover_cuda_sources(
     Ok(out)
 }
 
+/// Lightweight kernel parameter and read-only metadata extracted from a Laminar
+/// [`KernelProgram`] for zero-config `.cubin` / `.ptx` auditing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KernelAuditContract {
+    /// Ordered ABI parameter signatures `(name, is_pointer, cpp_type)`.
+    pub params: Vec<(String, bool, String)>,
+    /// Parameter names declared read-only (`ArgRole::ReadOnlyWeight`).
+    pub read_only_params: BTreeSet<String>,
+}
+
+impl KernelAuditContract {
+    /// Builds a [`KernelAuditContract`] directly from a [`KernelProgram`].
+    #[must_use]
+    pub fn from_program(prog: &KernelProgram) -> Self {
+        let mut params = Vec::new();
+        if let KernelBody::Custom(custom) = &prog.body {
+            if custom.param_order.is_empty() {
+                for arg in &custom.args {
+                    params.push((arg.name.clone(), true, String::new()));
+                }
+                for (ty, name) in &custom.scalar_params {
+                    params.push((name.clone(), false, ty.clone()));
+                }
+            } else {
+                let mut ptr_i = 0usize;
+                let mut sca_i = 0usize;
+                for &is_ptr in &custom.param_order {
+                    if is_ptr {
+                        if let Some(arg) = custom.args.get(ptr_i) {
+                            params.push((arg.name.clone(), true, String::new()));
+                        }
+                        ptr_i += 1;
+                    } else {
+                        if let Some((ty, name)) = custom.scalar_params.get(sca_i) {
+                            params.push((name.clone(), false, ty.clone()));
+                        }
+                        sca_i += 1;
+                    }
+                }
+            }
+        }
+        Self {
+            params,
+            read_only_params: prog.read_only_param_names(),
+        }
+    }
+}
+
 /// Configurable enforcement policy for PTX and SASS kernel auditing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[expect(
@@ -385,6 +439,9 @@ pub struct AuditPolicy {
     pub max_stack_frame_bytes: u32,
     /// Reject any kernel containing SASS `LDL`/`STL` or PTX `.local` / `ld.local` / `st.local`.
     pub forbid_local_mem_ops: bool,
+    /// Allow `CALL`-guarded ABI call frames when `LOCAL:0` and `spills == 0` (e.g. libdevice `sinf`/`cosf`).
+    #[serde(default = "default_true")]
+    pub allow_abi_frame: bool,
     /// Optional per-thread 32-bit register ceiling (`None` = unconstrained).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_registers: Option<u32>,
@@ -410,6 +467,10 @@ pub struct AuditPolicy {
     /// Optional by-value struct layouts for decoding indexed constant-bank parameter offsets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub struct_fields: Vec<StructFieldLayout>,
+    /// Optional explicit Laminar kernel contracts (from `--lam` files) used to resolve
+    /// ELF parameter names and `ArgRole::ReadOnlyWeight` when auditing raw `.cubin` / `.ptx`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub kernel_contracts: BTreeMap<String, KernelAuditContract>,
 }
 
 impl Default for AuditPolicy {
@@ -418,6 +479,7 @@ impl Default for AuditPolicy {
             max_spill_bytes: 0,
             max_stack_frame_bytes: 0,
             forbid_local_mem_ops: true,
+            allow_abi_frame: true,
             max_registers: None,
             max_smem_bytes: None,
             check_pdl: true,
@@ -430,6 +492,7 @@ impl Default for AuditPolicy {
             per_kernel_read_only: BTreeMap::new(),
             per_kernel_address_tables: BTreeMap::new(),
             struct_fields: Vec::new(),
+            kernel_contracts: BTreeMap::new(),
         }
     }
 }
@@ -443,6 +506,7 @@ impl AuditPolicy {
             max_spill_bytes: req.max_spill_bytes,
             max_stack_frame_bytes: req.max_stack_frame_bytes,
             forbid_local_mem_ops: req.forbid_local_mem_ops,
+            allow_abi_frame: true,
             max_registers: req.max_registers,
             max_smem_bytes: req.max_smem_bytes,
             check_pdl: req.require_pdl_safe,
@@ -452,7 +516,32 @@ impl AuditPolicy {
             per_kernel_read_only: BTreeMap::new(),
             per_kernel_address_tables: BTreeMap::new(),
             struct_fields: Vec::new(),
+            kernel_contracts: BTreeMap::new(),
         }
+    }
+
+    /// Registers a Laminar [`KernelProgram`]'s parameter and `ArgRole::ReadOnlyWeight` metadata
+    /// for auditing raw `.cubin` / `.ptx` artifacts.
+    pub fn register_program(&mut self, prog: &KernelProgram) {
+        let contract = KernelAuditContract::from_program(prog);
+        if let KernelBody::Custom(custom) = &prog.body
+            && custom.op_name != prog.name
+        {
+            self.kernel_contracts
+                .insert(custom.op_name.clone(), contract.clone());
+        }
+        self.kernel_contracts.insert(prog.name.clone(), contract);
+    }
+
+    /// Resolves kernel parameter & read-only metadata from explicitly registered contracts
+    /// or Laminar's embedded stdlib registry (`laminar_core::dsl::embedded_program`).
+    #[must_use]
+    pub fn resolve_contract(&self, kernel_name: &str) -> Option<KernelAuditContract> {
+        if let Some(c) = self.kernel_contracts.get(kernel_name) {
+            return Some(c.clone());
+        }
+        laminar_core::dsl::embedded_program(kernel_name)
+            .map(|p| KernelAuditContract::from_program(&p))
     }
 
     /// Returns the effective read-only parameter name set for `kernel_name`.
@@ -596,8 +685,14 @@ pub struct SassKernelAudit {
     pub name: String,
     /// Hardware register count (from ELF `EIATTR_REGCOUNT`, falling back to `ptxas`).
     pub registers: u32,
-    /// Local stack frame bytes (from ELF `EIATTR_FRAME_SIZE` / `EIATTR_MIN_STACK_SIZE` / `ptxas`).
+    /// Local stack frame bytes (from ELF `EIATTR_FRAME_SIZE` / `EIATTR_MIN_STACK_SIZE` / `cuobjdump` / `ptxas`).
     pub frame_size_bytes: u32,
+    /// Local memory bytes reported by `cuobjdump --dump-resource-usage` (`LOCAL:<N>`).
+    #[serde(default)]
+    pub local_bytes: u32,
+    /// `true` if `frame_size_bytes > 0` was classified as a zero-spill (`LOCAL:0`) `CALL` ABI frame.
+    #[serde(default)]
+    pub has_abi_call_frame: bool,
     /// Spill store bytes reported by `ptxas`.
     pub spill_stores_bytes: u32,
     /// Spill load bytes reported by `ptxas`.
@@ -745,13 +840,18 @@ impl CombinedAuditReport {
                 } else {
                     "no_pdl_wait".to_owned()
                 };
+                let frame_label = if k.has_abi_call_frame && k.frame_size_bytes > 0 {
+                    format!("abi_frame={}B", k.frame_size_bytes)
+                } else {
+                    format!("frame={}B", k.frame_size_bytes)
+                };
                 let _ = writeln!(
                     out,
-                    "  {status:4} {} | regs={} smem={}B frame={}B spills={}B (LDL={} STL={}) | MMA={} DP4A={} LDG={} ({pdl_tag})",
+                    "  {status:4} {} | regs={} smem={}B {frame_label} local={}B spills={}B (LDL={} STL={}) | MMA={} DP4A={} LDG={} ({pdl_tag})",
                     k.name,
                     k.registers,
                     k.smem_bytes,
-                    k.frame_size_bytes,
+                    k.local_bytes,
                     k.spill_stores_bytes + k.spill_loads_bytes,
                     k.mix.local_loads,
                     k.mix.local_stores,
@@ -857,8 +957,17 @@ pub fn audit_ptx_source(
     while i < lines.len() {
         let trimmed = lines[i].trim();
         if let Some(name) = parse_ptx_entry_name(trimmed) {
-            let ro_set = policy.read_only_for(&name);
-            let sig_params = sigs.get(&name);
+            let contract = policy.resolve_contract(&name);
+            let mut ro_set = policy.read_only_for(&name);
+            if let Some(ref c) = contract {
+                ro_set.extend(c.read_only_params.iter().cloned());
+            }
+            let sig_params = sigs.get(&name).or_else(|| {
+                contract
+                    .as_ref()
+                    .filter(|c| !c.params.is_empty())
+                    .map(|c| &c.params)
+            });
             let mut params: Vec<String> = Vec::new();
             let mut param_canonical: HashMap<String, (String, bool)> = HashMap::new();
             let mut body_start = i;
@@ -2237,13 +2346,67 @@ fn resolve_pointer_names(
     names.into_iter().collect()
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ResourceUsage {
+    registers: Option<u32>,
+    stack_bytes: u32,
+    shared_bytes: usize,
+    local_bytes: u32,
+}
+
+/// Parses `cuobjdump --dump-resource-usage <cubin>` output into per-function resource stats
+/// (`REG`, `STACK`, `SHARED`, `LOCAL`), which are accurate across Hopper and Blackwell cubins
+/// where ELF `.nv.info` may omit `EIATTR_REGCOUNT` or static shared-memory sizes.
+fn parse_resource_usage(text: &str) -> HashMap<String, ResourceUsage> {
+    let mut out: HashMap<String, ResourceUsage> = HashMap::new();
+    let mut cur: Option<String> = None;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Function ") {
+            let fname = rest
+                .trim_end_matches(':')
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_end_matches(':')
+                .to_owned();
+            if !fname.is_empty() {
+                out.entry(fname.clone()).or_default();
+                cur = Some(fname);
+            }
+            continue;
+        }
+        let Some(ref fname) = cur else {
+            continue;
+        };
+        let entry = out.entry(fname.clone()).or_default();
+        for tok in trimmed.split_whitespace() {
+            if let Some(val) = tok.strip_prefix("REG:")
+                && let Ok(n) = val.parse::<u32>()
+            {
+                entry.registers = Some(n);
+            } else if let Some(val) = tok.strip_prefix("STACK:")
+                && let Ok(n) = val.parse::<u32>()
+            {
+                entry.stack_bytes = entry.stack_bytes.max(n);
+            } else if let Some(val) = tok.strip_prefix("SHARED:")
+                && let Ok(n) = val.parse::<usize>()
+            {
+                entry.shared_bytes = entry.shared_bytes.max(n);
+            } else if let Some(val) = tok.strip_prefix("LOCAL:")
+                && let Ok(n) = val.parse::<u32>()
+            {
+                entry.local_bytes = entry.local_bytes.max(n);
+            }
+        }
+    }
+    out
+}
+
 /// Audits disassembled SASS (`cuobjdump -sass`) + ELF metadata (`cuobjdump -elf`) directly
 /// from strings (usable in unit tests without needing `cuobjdump` on PATH).
 #[must_use]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Audits spills, registers, SMEM, instruction mix, pre-ACQBULK loads, and .CONSTANT loads per kernel."
-)]
 pub fn audit_sass_text(
     sass_text: &str,
     elf_text: &str,
@@ -2251,8 +2414,29 @@ pub fn audit_sass_text(
     ptxas_stats: Option<PtxasStats>,
     policy: &AuditPolicy,
 ) -> SassAuditReport {
+    audit_sass_text_with_resources(sass_text, elf_text, None, cuda_source, ptxas_stats, policy)
+}
+
+/// Audits disassembled SASS (`cuobjdump -sass`), ELF metadata (`cuobjdump -elf`), and optional
+/// resource usage (`cuobjdump --dump-resource-usage`) directly from strings.
+#[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Audits spills, ABI call frames, registers, SMEM, instruction mix, pre-ACQBULK loads, .CONSTANT loads, and shared-memory races per kernel."
+)]
+pub fn audit_sass_text_with_resources(
+    sass_text: &str,
+    elf_text: &str,
+    resource_usage_text: Option<&str>,
+    cuda_source: Option<&str>,
+    ptxas_stats: Option<PtxasStats>,
+    policy: &AuditPolicy,
+) -> SassAuditReport {
     let funcs = parse_sass_disassembly(sass_text);
     let mut elf_meta = parse_elf_metadata(elf_text);
+    let res_usage = resource_usage_text
+        .map(parse_resource_usage)
+        .unwrap_or_default();
     let sigs = cuda_source
         .map(parse_cuda_kernel_signatures)
         .unwrap_or_default();
@@ -2263,7 +2447,14 @@ pub fn audit_sass_text(
             param_base: DEFAULT_PARAM_BASE,
             ..ElfKernelMeta::default()
         });
-        if let Some(sig_params) = sigs.get(&name)
+        let contract = policy.resolve_contract(&name);
+        let resolved_sig = sigs.get(&name).or_else(|| {
+            contract
+                .as_ref()
+                .filter(|c| !c.params.is_empty())
+                .map(|c| &c.params)
+        });
+        if let Some(sig_params) = resolved_sig
             && sig_params.len() == meta.params.len()
         {
             for (ep, (pname, is_ptr, cpp_ty)) in meta.params.iter_mut().zip(sig_params) {
@@ -2283,9 +2474,13 @@ pub fn audit_sass_text(
             ..InstructionMix::default()
         };
         let mut local_mem_sites = Vec::new();
+        let mut has_call_instr = false;
 
         for ins in &instrs {
             match ins.base.as_str() {
+                "CALL" => {
+                    has_call_instr = true;
+                }
                 "LDL" => {
                     mix.local_loads += 1;
                     local_mem_sites.push(LocalMemSite {
@@ -2320,19 +2515,35 @@ pub fn audit_sass_text(
             }
         }
 
+        let res = res_usage.get(&name).copied();
         let stats = ptxas_stats.unwrap_or_default();
-        let registers = meta.regcount.unwrap_or(stats.registers);
+        let registers = res
+            .and_then(|r| r.registers)
+            .or(meta.regcount)
+            .unwrap_or(stats.registers);
         let frame_size_bytes = meta
             .frame_size
             .max(meta.min_stack_size)
-            .max(stats.stack_frame_bytes);
+            .max(stats.stack_frame_bytes)
+            .max(res.map_or(0, |r| r.stack_bytes));
         let spill_stores_bytes = stats.spill_stores_bytes;
         let spill_loads_bytes = stats.spill_loads_bytes;
-        let smem_bytes = stats.smem_bytes;
+        let smem_bytes = stats.smem_bytes.max(res.map_or(0, |r| r.shared_bytes));
+        let local_bytes_opt = res.map(|r| r.local_bytes);
+        let local_bytes = local_bytes_opt.unwrap_or(0);
         let has_pdl_wait = mix.pdl_wait_ops > 0;
 
         let mut violations = Vec::new();
         let total_spill_bytes = spill_stores_bytes.saturating_add(spill_loads_bytes);
+        let confirmed_zero_local = local_bytes_opt == Some(0)
+            || (local_bytes_opt.is_none()
+                && ptxas_stats
+                    .is_some_and(|s| s.spill_stores_bytes == 0 && s.spill_loads_bytes == 0));
+        let has_abi_call_frame = policy.allow_abi_frame
+            && has_call_instr
+            && total_spill_bytes == 0
+            && confirmed_zero_local;
+
         if total_spill_bytes > policy.max_spill_bytes {
             violations.push(AuditViolation {
                 kind: ViolationKind::RegisterSpill,
@@ -2345,7 +2556,19 @@ pub fn audit_sass_text(
                 ),
             });
         }
-        if frame_size_bytes > policy.max_stack_frame_bytes {
+        if local_bytes > policy.max_spill_bytes {
+            violations.push(AuditViolation {
+                kind: ViolationKind::RegisterSpill,
+                stage: "sass".to_owned(),
+                kernel: name.clone(),
+                location: None,
+                message: format!(
+                    "cuobjdump reported {local_bytes}B local memory > spill limit {}B",
+                    policy.max_spill_bytes
+                ),
+            });
+        }
+        if frame_size_bytes > policy.max_stack_frame_bytes && !has_abi_call_frame {
             violations.push(AuditViolation {
                 kind: ViolationKind::RegisterSpill,
                 stage: "sass".to_owned(),
@@ -2357,7 +2580,7 @@ pub fn audit_sass_text(
                 ),
             });
         }
-        if policy.forbid_local_mem_ops && !local_mem_sites.is_empty() {
+        if policy.forbid_local_mem_ops && !local_mem_sites.is_empty() && !has_abi_call_frame {
             for site in &local_mem_sites {
                 violations.push(AuditViolation {
                     kind: ViolationKind::LocalMemoryOp,
@@ -2395,7 +2618,10 @@ pub fn audit_sass_text(
         let mut pre_wait_loads = Vec::new();
         let mut bad_nc_loads = Vec::new();
         if policy.check_pdl && has_pdl_wait {
-            let ro_set = policy.read_only_for(&name);
+            let mut ro_set = policy.read_only_for(&name);
+            if let Some(ref c) = contract {
+                ro_set.extend(c.read_only_params.iter().cloned());
+            }
             let tables = policy
                 .per_kernel_address_tables
                 .get(&name)
@@ -2491,6 +2717,8 @@ pub fn audit_sass_text(
             name,
             registers,
             frame_size_bytes,
+            local_bytes,
+            has_abi_call_frame,
             spill_stores_bytes,
             spill_loads_bytes,
             smem_bytes,
@@ -2558,7 +2786,8 @@ fn detect_cuda_major_minor() -> Option<String> {
     if ver.is_empty() { None } else { Some(ver) }
 }
 
-/// Disassembles `cubin_path` via `cuobjdump` (`-sass` + `-elf`) and runs the full SASS/ELF audit.
+/// Disassembles `cubin_path` via `cuobjdump` (`-sass`, `-elf`, and `--dump-resource-usage`)
+/// and runs the full SASS/ELF audit.
 pub fn audit_cubin_file(
     cubin_path: &Path,
     cuda_source: Option<&str>,
@@ -2567,9 +2796,11 @@ pub fn audit_cubin_file(
 ) -> anyhow::Result<SassAuditReport> {
     let sass_text = invoke_cuobjdump("-sass", cubin_path)?;
     let elf_text = invoke_cuobjdump("-elf", cubin_path)?;
-    Ok(audit_sass_text(
+    let res_text = invoke_cuobjdump("--dump-resource-usage", cubin_path).ok();
+    Ok(audit_sass_text_with_resources(
         &sass_text,
         &elf_text,
+        res_text.as_deref(),
         cuda_source,
         ptxas_stats,
         policy,
@@ -3037,5 +3268,126 @@ Function : batched_linear
             .collect();
         assert_eq!(names, vec!["linear.cu", "qwen4/experts.cu"]);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resource_usage_parsing_and_abi_call_frame_distinction() {
+        let res_text = r"
+Resource usage:
+ Common:
+  GLOBAL:0 CONSTANT[3]:16
+ Function libdevice_rope:
+  REG:45 STACK:32 SHARED:1312 LOCAL:0 CONSTANT[0]:948 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function spilling_kernel:
+  REG:128 STACK:64 SHARED:2048 LOCAL:32 CONSTANT[0]:948 TEXTURE:0 SURFACE:0 SAMPLER:0
+";
+        let sass_abi = r"
+Function : libdevice_rope
+        /*0000*/ CALL.REL.NOINC 0x0100 ; /* 0x0 */
+        /*0010*/ STL.64 [R1], R2 ; /* 0x0 */
+        /*0020*/ LDL.64 R2, [R1] ; /* 0x0 */
+        /*0030*/ EXIT ; /* 0x0 */
+";
+        // Default policy allows CALL-guarded LOCAL:0 ABI stack frame.
+        let policy = AuditPolicy::default();
+        let rep = audit_sass_text_with_resources(sass_abi, "", Some(res_text), None, None, &policy);
+        assert!(
+            rep.passed,
+            "expected CALL-guarded LOCAL:0 ABI frame to pass: {:?}",
+            rep.kernels[0].violations
+        );
+        assert_eq!(rep.kernels[0].registers, 45);
+        assert_eq!(rep.kernels[0].smem_bytes, 1312);
+        assert_eq!(rep.kernels[0].frame_size_bytes, 32);
+        assert_eq!(rep.kernels[0].local_bytes, 0);
+        assert!(rep.kernels[0].has_abi_call_frame);
+
+        // Strict policy rejects even CALL-guarded ABI frames.
+        let strict = AuditPolicy {
+            allow_abi_frame: false,
+            ..AuditPolicy::default()
+        };
+        let rep_strict =
+            audit_sass_text_with_resources(sass_abi, "", Some(res_text), None, None, &strict);
+        assert!(!rep_strict.passed, "expected --strict-abi-frame to reject");
+
+        // Real spills (LOCAL:32 even with CALL) must ALWAYS fail.
+        let sass_spill = r"
+Function : spilling_kernel
+        /*0000*/ CALL.REL.NOINC 0x0100 ; /* 0x0 */
+        /*0010*/ STL.64 [R1], R2 ; /* 0x0 */
+        /*0020*/ EXIT ; /* 0x0 */
+";
+        let rep_spill =
+            audit_sass_text_with_resources(sass_spill, "", Some(res_text), None, None, &policy);
+        assert!(
+            !rep_spill.passed,
+            "expected LOCAL:32 spilling kernel to fail"
+        );
+        assert_eq!(rep_spill.kernels[0].local_bytes, 32);
+        assert!(!rep_spill.kernels[0].has_abi_call_frame);
+    }
+
+    #[test]
+    fn raw_cubin_audit_resolves_laminar_contract_params_and_read_only_roles() {
+        let lam = r##"
+kernel custom_pdl_contract_test(
+    weight my_ro_lut: u16,
+    act act_in: bf16,
+    out out_buf: bf16,
+    param n: int,
+) {
+    grid (1, 1, 1);
+    smem 0;
+    intrinsic cuda(min_sm = 120, pdl = true) {
+        body r#"
+            pdl_wait();
+        "#;
+    }
+    schedule {
+        threads: 128,
+        tile: (1, 1, 1),
+    }
+}
+"##;
+        let progs = laminar_core::lang::parse_lam(lam).expect("parse lam");
+        let mut policy = AuditPolicy::default();
+        policy.register_program(&progs[0]);
+
+        let elf = r"
+.nv.info.custom_pdl_contract_test
+    Attribute:  EIATTR_PARAM_CBANK
+    Format:     EIFMT_SVAL
+    Value:      0x0 0x00200380
+    Attribute:  EIATTR_KPARAM_INFO
+    Format:     EIFMT_SVAL
+    Value:      Index : 0x0  Ordinal : 0x0  Offset  : 0x0  Size    : 0x8
+    Attribute:  EIATTR_KPARAM_INFO
+    Format:     EIFMT_SVAL
+    Value:      Index : 0x0  Ordinal : 0x1  Offset  : 0x8  Size    : 0x8
+    Attribute:  EIATTR_KPARAM_INFO
+    Format:     EIFMT_SVAL
+    Value:      Index : 0x0  Ordinal : 0x2  Offset  : 0x10 Size    : 0x8
+    Attribute:  EIATTR_KPARAM_INFO
+    Format:     EIFMT_SVAL
+    Value:      Index : 0x0  Ordinal : 0x3  Offset  : 0x18 Size    : 0x4
+";
+        // Pre-wait load reads ordinal 0 (`my_ro_lut`, NOT in DEFAULT_READ_ONLY_PARAMS,
+        // resolved solely via `ArgRole::ReadOnlyWeight` from the .lam contract!).
+        let sass_ok = r"
+Function : custom_pdl_contract_test
+        /*0000*/ MOV R2, c[0x0][0x380] ; /* 0x0 */
+        /*0010*/ MOV R3, c[0x0][0x384] ; /* 0x0 */
+        /*0020*/ LDG.E.CONSTANT R4, [R2.64] ; /* 0x0 */
+        /*0030*/ ACQBULK ; /* 0x0 */
+        /*0040*/ EXIT ; /* 0x0 */
+";
+        let rep = audit_sass_text(sass_ok, elf, None, None, &policy);
+        assert!(
+            rep.passed,
+            "expected contract-resolved my_ro_lut to pass without .cu source: {:?}",
+            rep.kernels[0].violations
+        );
+        assert_eq!(rep.kernels[0].pre_wait_loads[0].params, vec!["my_ro_lut"]);
     }
 }

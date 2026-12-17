@@ -245,6 +245,8 @@ impl KernelBuilder {
                     grid_sym: None,
                     smem_bytes: 0,
                     targets: BTreeMap::new(),
+                    uses_preludes: Vec::new(),
+                    preludes: BTreeMap::new(),
                     doc: String::new(),
                 }),
                 schedule: base_schedule(256),
@@ -404,6 +406,8 @@ impl KernelBuilder {
                     helper_code: helper_code.into(),
                     body_code: body_code.into(),
                     uses_pdl,
+                    pdl_mode: None,
+                    source_loc: super::SourceLoc::default(),
                 },
             );
         }

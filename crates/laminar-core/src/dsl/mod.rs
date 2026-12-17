@@ -28,12 +28,12 @@ use serde::{Deserialize, Serialize};
 
 pub use builder::{KernelBuilder, LamModuleBuilder};
 pub use epilogue::{EpilogueContext, EpilogueOp, EpilogueRequirements};
-pub use ext::{CustomKernelOp, InlineTarget};
+pub use ext::{CustomKernelOp, InlineTarget, PdlMode, SourceLoc};
 pub use lower_cuda::emit_cuda_bundle;
 pub use manifest::{DispatchKey, LaminarManifest, ManifestEntry, sha256_hex};
 pub use memory_model::{
     AccessKind, AccessScope, CtaMemoryModel, HazardKind, MemoryRace, SharedAccess, SharedRegion,
-    SyncOp,
+    SyncOp, verify_program_memory_model,
 };
 pub use presets::{PRESET_NAMES, all_presets, preset_by_name};
 pub use quant::{BlockQuantSpec, QuantFormat, ScaleDType, TileLayout};
@@ -633,6 +633,8 @@ mod tests {
                 body_code: "    out[threadIdx.x] = act_in[threadIdx.x] * weight[threadIdx.x];"
                     .to_owned(),
                 uses_pdl: true,
+                pdl_mode: None,
+                source_loc: SourceLoc::default(),
             },
         );
         let custom_sm120 = KernelProgram {
@@ -672,6 +674,8 @@ mod tests {
                 grid_sym: None,
                 smem_bytes: 0,
                 targets: sm120_only_targets,
+                uses_preludes: Vec::new(),
+                preludes: BTreeMap::new(),
                 doc: "Blackwell-only custom PTX probe".to_owned(),
             }),
             schedule: TileSchedule {

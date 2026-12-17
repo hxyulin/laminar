@@ -590,6 +590,7 @@ fn attr_bool(stmt: &GraphStmt, key: &str, default: bool) -> bool {
 #[must_use]
 pub const fn encoding_to_dtype(enc: QuantEncoding) -> DType {
     match enc {
+        QuantEncoding::F64 => DType::F64,
         QuantEncoding::F32 => DType::F32,
         QuantEncoding::Bf16 => DType::Bf16,
         QuantEncoding::F16 => DType::F16,
@@ -598,6 +599,7 @@ pub const fn encoding_to_dtype(enc: QuantEncoding) -> DType {
         QuantEncoding::Mxfp8 => DType::Mxfp8,
         QuantEncoding::Nvfp4 => DType::Nvfp4,
         QuantEncoding::Int4G32 | QuantEncoding::Int4G64 => DType::Int4,
+        QuantEncoding::U8 => DType::U8,
         QuantEncoding::U16 => DType::U16,
         QuantEncoding::I32 => DType::I32,
         QuantEncoding::U32 => DType::U32,

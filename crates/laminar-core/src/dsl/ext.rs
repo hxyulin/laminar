@@ -25,6 +25,54 @@ use crate::{
     lang::types::{DimExpr, DimParam},
 };
 
+/// Explicit PDL (Programmatic Dependent Launch) barrier emission mode for CUDA inline intrinsics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PdlMode {
+    /// Do not participate in PDL (`pdl = off` / legacy `pdl = false`).
+    #[default]
+    Off,
+    /// Enable PDL and automatically insert `siphon_dsl::pdl_wait()` / `pdl_trigger()` at entry/exit
+    /// unless the body/helper explicitly invokes them (`pdl = auto` / legacy `pdl = true`).
+    Auto,
+    /// Enable PDL (`__restrict__` hygiene + `effective_pdl = true`) while delegating exact
+    /// `pdl_wait()` / `pdl_trigger()` placement to the kernel body or prelude (`pdl = manual`).
+    Manual,
+}
+
+/// Non-semantic `.lam` source location metadata used to emit `#line` directives in generated CUDA.
+///
+/// Equality ignores source location so `parse_lam` <-> `format_lam` round-trips compare purely
+/// on kernel semantics.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SourceLoc {
+    /// Logical `.lam` filename (e.g. `"stdlib/qwen4_hc.lam"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// 1-based line number of the `helper` raw string in `file`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_line: Option<u32>,
+    /// 1-based line number of the `body` raw string in `file`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_line: Option<u32>,
+}
+
+impl SourceLoc {
+    /// Returns `true` when no source location metadata is populated.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.file.is_none() && self.helper_line.is_none() && self.body_line.is_none()
+    }
+}
+
+impl PartialEq for SourceLoc {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for SourceLoc {}
+
 /// Backend-specific inline kernel implementation / hardware intrinsic payload.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "backend", rename_all = "snake_case")]
@@ -45,6 +93,13 @@ pub enum InlineTarget {
         /// Whether this CUDA implementation participates in Programmatic Dependent Launch (PDL).
         #[serde(default)]
         uses_pdl: bool,
+        /// Optional explicit PDL emission mode (`Some(PdlMode::Manual)` skips auto `pdl_wait`/`pdl_trigger`
+        /// insertion; `None` infers `Auto` when `uses_pdl` is `true` and `Off` otherwise).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pdl_mode: Option<PdlMode>,
+        /// Optional `.lam` source file & line numbers for emitted `#line` directives.
+        #[serde(default, skip_serializing_if = "SourceLoc::is_empty")]
+        source_loc: SourceLoc,
     },
     /// Apple Silicon Metal Shading Language (MSL 3.x) inline implementation.
     MetalMsl {
@@ -134,6 +189,13 @@ pub struct CustomKernelOp {
     /// Per-target (`"cuda-sm120a"`, `"cpu-avx512"`, ...) or per-family (`"cuda"`, `"metal"`,
     /// `"vulkan"`, `"cpu"`) inline target implementations.
     pub targets: BTreeMap<String, InlineTarget>,
+    /// Ordered names of `.lam` `prelude` blocks referenced via `uses <name>;`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uses_preludes: Vec<String>,
+    /// Resolved `.lam` prelude definitions `(name -> raw code)` attached at parse time so
+    /// standalone `emit()` and `emit_cuda_bundle()` emit each prelude once per translation unit.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub preludes: BTreeMap<String, String>,
     /// Human-readable operator documentation and ABI contract notes.
     #[serde(default)]
     pub doc: String,

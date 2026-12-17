@@ -115,23 +115,17 @@ kernel stdlib_qwen4_experts_down_combine_nvfp4_decode(
     param hidden: i32,
 ) {
     grid (512, 1, 1);
-    smem 0;
 
     schedule {
         threads: 128,
-        rows_per_warp: 1,
         tile: (4, 1, 512),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
         stages: 2,
         preload: 2,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    const int d = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const uint32_t* mid_u32 = reinterpret_cast<const uint32_t*>(mid);

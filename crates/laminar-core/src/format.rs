@@ -319,6 +319,15 @@ impl<'de> Deserialize<'de> for NumberFormat {
 }
 
 impl NumberFormat {
+    /// Standard IEEE-754 binary64 (`double`).
+    pub const F64: Self = Self::Float {
+        exp_bits: 11,
+        mant_bits: 52,
+        has_inf: true,
+        has_nan: true,
+        bias: None,
+    };
+
     /// Standard IEEE-754 binary32 (`float`).
     pub const F32: Self = Self::Float {
         exp_bits: 8,
@@ -469,6 +478,7 @@ impl NumberFormat {
     #[must_use]
     pub const fn from_quant_encoding(enc: QuantEncoding) -> Self {
         match enc {
+            QuantEncoding::F64 => Self::F64,
             QuantEncoding::F32 => Self::F32,
             QuantEncoding::Bf16 => Self::BF16,
             QuantEncoding::F16 => Self::F16,
@@ -477,6 +487,7 @@ impl NumberFormat {
             QuantEncoding::Nvfp4 => Self::FP4_E2M1,
             QuantEncoding::Int4G32 => Self::I4,
             QuantEncoding::Int4G64 => Self::U4,
+            QuantEncoding::U8 => Self::U8,
             QuantEncoding::U16 => Self::U16,
             QuantEncoding::I32 => Self::I32,
             QuantEncoding::U32 => Self::U32,
@@ -489,6 +500,7 @@ impl NumberFormat {
     #[must_use]
     pub const fn from_dtype(dtype: DType) -> Self {
         match dtype {
+            DType::F64 => Self::F64,
             DType::F32 => Self::F32,
             DType::Bf16 => Self::BF16,
             DType::F16 => Self::F16,
@@ -496,6 +508,7 @@ impl NumberFormat {
             DType::Int8 => Self::I8,
             DType::Nvfp4 => Self::FP4_E2M1,
             DType::Int4 => Self::I4,
+            DType::U8 => Self::U8,
             DType::U16 => Self::U16,
             DType::U32 => Self::U32,
             DType::I64 => Self::I64,
@@ -1475,6 +1488,7 @@ impl TensorFormat {
     #[must_use]
     pub const fn from_quant_encoding(enc: QuantEncoding) -> Self {
         match enc {
+            QuantEncoding::F64 => Self::dense(NumberFormat::F64),
             QuantEncoding::F32 => Self::f32(),
             QuantEncoding::Bf16 => Self::bf16(),
             QuantEncoding::F16 => Self::f16(),
@@ -1484,6 +1498,7 @@ impl TensorFormat {
             QuantEncoding::Nvfp4 => Self::nvfp4(),
             QuantEncoding::Int4G32 => Self::q4_g32(),
             QuantEncoding::Int4G64 => Self::q4_g64(),
+            QuantEncoding::U8 => Self::dense(NumberFormat::U8),
             QuantEncoding::U16 => Self::dense(NumberFormat::U16),
             QuantEncoding::I32 => Self::dense(NumberFormat::I32),
             QuantEncoding::U32 => Self::dense(NumberFormat::U32),
@@ -1496,6 +1511,7 @@ impl TensorFormat {
     #[must_use]
     pub const fn from_dtype(dtype: DType) -> Self {
         match dtype {
+            DType::F64 => Self::dense(NumberFormat::F64),
             DType::F32 => Self::f32(),
             DType::Bf16 => Self::bf16(),
             DType::F16 => Self::f16(),
@@ -1504,6 +1520,7 @@ impl TensorFormat {
             DType::Mxfp8 => Self::mxfp8(),
             DType::Nvfp4 => Self::nvfp4(),
             DType::Int4 => Self::q4_g32(),
+            DType::U8 => Self::dense(NumberFormat::U8),
             DType::U16 => Self::dense(NumberFormat::U16),
             DType::U32 => Self::dense(NumberFormat::U32),
             DType::I64 => Self::dense(NumberFormat::I64),

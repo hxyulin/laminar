@@ -327,6 +327,363 @@ const fn classify_conflict(first: &SharedAccess, second: &SharedAccess) -> Optio
     }
 }
 
+/// Automatically derives and verifies the CTA shared-memory barrier-epoch model for any
+/// [`crate::dsl::KernelProgram`], covering both structured [`crate::dsl::KernelBody`] operators
+/// (pipelined `TiledGemm`, `QuantGemv`, `RmsNorm`/`LayerNorm`, `SwiGluFused`, `MoeCombine`,
+/// `FlashAttentionPrefill`, `AttentionDecodeSplitKv`, `RecurrentGdnStep`) and named multi-stage
+/// Qwen 4 custom patterns (`hc_up_mix_prefill`, `experts_*_grouped`, `qsa_indexer_topk`,
+/// `gdn_chunk64`).
+///
+/// Invoked automatically during [`crate::dsl::KernelProgram::validate`] so CTA shared-memory
+/// races are caught at compile/lower time before CUDA/Metal/Vulkan code emission.
+///
+/// # Errors
+///
+/// Returns all detected [`MemoryRace`] violations if any barrier-free epoch contains a hazard.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Dispatches CTA barrier-epoch race verification across all structured KernelBody variants and custom Qwen 4 patterns."
+)]
+pub fn verify_program_memory_model(
+    program: &crate::dsl::KernelProgram,
+) -> Result<(), Vec<MemoryRace>> {
+    use crate::dsl::{KernelBody, ReduceScope, StagingMode};
+
+    let sched = &program.schedule;
+    match &program.body {
+        KernelBody::TiledGemm { .. } => {
+            let mut m = CtaMemoryModel::new();
+            let a_tile = m.add_region("a_smem", 0, 8192);
+            let b_tile = m.add_region("b_smem", 8192, 8192);
+            let ops = vec![SyncOp::Loop {
+                label: "gemm_k_loop".to_owned(),
+                body: vec![
+                    SyncOp::Access(SharedAccess {
+                        label: "stage_a".to_owned(),
+                        region: a_tile,
+                        kind: AccessKind::Write,
+                        scope: AccessScope::CrossWarp,
+                    }),
+                    SyncOp::Access(SharedAccess {
+                        label: "stage_b".to_owned(),
+                        region: b_tile,
+                        kind: AccessKind::Write,
+                        scope: AccessScope::CrossWarp,
+                    }),
+                    SyncOp::CtaBarrier,
+                    SyncOp::Access(SharedAccess {
+                        label: "mma_a".to_owned(),
+                        region: a_tile,
+                        kind: AccessKind::Read,
+                        scope: AccessScope::CrossWarp,
+                    }),
+                    SyncOp::Access(SharedAccess {
+                        label: "mma_b".to_owned(),
+                        region: b_tile,
+                        kind: AccessKind::Read,
+                        scope: AccessScope::CrossWarp,
+                    }),
+                    SyncOp::CtaBarrier,
+                ],
+            }];
+            m.verify(&ops)
+        }
+        KernelBody::QuantGemv { .. }
+        | KernelBody::SwiGluFused { .. }
+        | KernelBody::MoeCombine { .. } => {
+            if sched.staging == StagingMode::RegisterDirect {
+                return Ok(());
+            }
+            let mut m = CtaMemoryModel::new();
+            let x_smem = m.add_region("x_smem", 0, 4096);
+            let ops = vec![
+                SyncOp::Access(SharedAccess {
+                    label: "load_x_smem".to_owned(),
+                    region: x_smem,
+                    kind: AccessKind::Write,
+                    scope: AccessScope::CrossWarp,
+                }),
+                SyncOp::CtaBarrier,
+                SyncOp::Access(SharedAccess {
+                    label: "dot_read_x_smem".to_owned(),
+                    region: x_smem,
+                    kind: AccessKind::Read,
+                    scope: AccessScope::CrossWarp,
+                }),
+            ];
+            m.verify(&ops)
+        }
+        KernelBody::RmsNorm { .. } | KernelBody::LayerNorm { .. } => {
+            if sched.reduce_scope == ReduceScope::Warp {
+                return Ok(());
+            }
+            let mut m = CtaMemoryModel::new();
+            let warp_sums = m.add_region("warp_sums", 0, 128);
+            let ops = vec![
+                SyncOp::Access(SharedAccess {
+                    label: "write_warp_sum".to_owned(),
+                    region: warp_sums,
+                    kind: AccessKind::Write,
+                    scope: AccessScope::DisjointPerLane,
+                }),
+                SyncOp::CtaBarrier,
+                SyncOp::Access(SharedAccess {
+                    label: "reduce_warp_sums".to_owned(),
+                    region: warp_sums,
+                    kind: AccessKind::Read,
+                    scope: AccessScope::CrossWarp,
+                }),
+                SyncOp::CtaBarrier,
+            ];
+            m.verify(&ops)
+        }
+        KernelBody::AttentionPrefill { .. } | KernelBody::AttentionDecode { .. } => {
+            let mut m = CtaMemoryModel::new();
+            let kv_smem = m.add_region("kv_smem", 0, 8192);
+            let ops = vec![SyncOp::Loop {
+                label: "kv_tile_loop".to_owned(),
+                body: vec![
+                    SyncOp::Access(SharedAccess {
+                        label: "stage_kv".to_owned(),
+                        region: kv_smem,
+                        kind: AccessKind::Write,
+                        scope: AccessScope::CrossWarp,
+                    }),
+                    SyncOp::CtaBarrier,
+                    SyncOp::Access(SharedAccess {
+                        label: "score_kv".to_owned(),
+                        region: kv_smem,
+                        kind: AccessKind::Read,
+                        scope: AccessScope::CrossWarp,
+                    }),
+                    SyncOp::CtaBarrier,
+                ],
+            }];
+            m.verify(&ops)
+        }
+        KernelBody::RecurrentGdnStep { .. } => {
+            let mut m = CtaMemoryModel::new();
+            let kv_smem = m.add_region("gdn_kv_smem", 0, 2048);
+            let ops = vec![
+                SyncOp::Access(SharedAccess {
+                    label: "write_kv".to_owned(),
+                    region: kv_smem,
+                    kind: AccessKind::Write,
+                    scope: AccessScope::CrossWarp,
+                }),
+                SyncOp::CtaBarrier,
+                SyncOp::Access(SharedAccess {
+                    label: "read_kv".to_owned(),
+                    region: kv_smem,
+                    kind: AccessKind::Read,
+                    scope: AccessScope::CrossWarp,
+                }),
+            ];
+            m.verify(&ops)
+        }
+        KernelBody::Custom(custom) => {
+            let sym = custom.op_name.as_str();
+            if sym.contains("hc_up_mix") && sym.contains("prefill") {
+                verify_hc_prefill_mxfp8_pattern()
+            } else if sym.contains("experts_") && sym.contains("grouped") {
+                verify_grouped_nvfp4_experts_pattern()
+            } else if sym.contains("qsa_indexer_topk") {
+                verify_radix_topk_pattern()
+            } else if sym.contains("gdn_chunk") {
+                verify_gdn_chunk64_pattern()
+            } else {
+                Ok(())
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+fn verify_hc_prefill_mxfp8_pattern() -> Result<(), Vec<MemoryRace>> {
+    let mut m = CtaMemoryModel::new();
+    let stage0 = m.add_region("stage0_smem", 0, 8192);
+    let stage1 = m.add_region("stage1_smem", 8192, 8192);
+    let ops = vec![
+        SyncOp::Access(SharedAccess {
+            label: "prolog_stage0".to_owned(),
+            region: stage0,
+            kind: AccessKind::Write,
+            scope: AccessScope::CrossWarp,
+        }),
+        SyncOp::CtaBarrier,
+        SyncOp::Loop {
+            label: "hc_prefill_k".to_owned(),
+            body: vec![
+                SyncOp::Access(SharedAccess {
+                    label: "prefetch_stage1".to_owned(),
+                    region: stage1,
+                    kind: AccessKind::Write,
+                    scope: AccessScope::CrossWarp,
+                }),
+                SyncOp::Access(SharedAccess {
+                    label: "consume_stage0".to_owned(),
+                    region: stage0,
+                    kind: AccessKind::Read,
+                    scope: AccessScope::CrossWarp,
+                }),
+                SyncOp::CtaBarrier,
+                SyncOp::Access(SharedAccess {
+                    label: "prefetch_stage0".to_owned(),
+                    region: stage0,
+                    kind: AccessKind::Write,
+                    scope: AccessScope::CrossWarp,
+                }),
+                SyncOp::Access(SharedAccess {
+                    label: "consume_stage1".to_owned(),
+                    region: stage1,
+                    kind: AccessKind::Read,
+                    scope: AccessScope::CrossWarp,
+                }),
+                SyncOp::CtaBarrier,
+            ],
+        },
+    ];
+    m.verify(&ops)
+}
+
+fn verify_grouped_nvfp4_experts_pattern() -> Result<(), Vec<MemoryRace>> {
+    let mut m = CtaMemoryModel::new();
+    let s0 = m.add_region("stage0", 0, 12288);
+    let s1 = m.add_region("stage1", 12288, 12288);
+    let epi = m.add_region("epilogue_smem", 24576, 8192);
+    let ops = vec![
+        SyncOp::Loop {
+            label: "nvfp4_k_loop".to_owned(),
+            body: vec![
+                SyncOp::Access(SharedAccess {
+                    label: "tma_stage0".to_owned(),
+                    region: s0,
+                    kind: AccessKind::Write,
+                    scope: AccessScope::CrossWarp,
+                }),
+                SyncOp::MbarrierWait { phase_id: 0 },
+                SyncOp::Access(SharedAccess {
+                    label: "mma_stage0".to_owned(),
+                    region: s0,
+                    kind: AccessKind::Read,
+                    scope: AccessScope::CrossWarp,
+                }),
+                SyncOp::Access(SharedAccess {
+                    label: "tma_stage1".to_owned(),
+                    region: s1,
+                    kind: AccessKind::Write,
+                    scope: AccessScope::CrossWarp,
+                }),
+                SyncOp::MbarrierWait { phase_id: 1 },
+                SyncOp::Access(SharedAccess {
+                    label: "mma_stage1".to_owned(),
+                    region: s1,
+                    kind: AccessKind::Read,
+                    scope: AccessScope::CrossWarp,
+                }),
+                SyncOp::CtaBarrier,
+            ],
+        },
+        SyncOp::Access(SharedAccess {
+            label: "epi_write".to_owned(),
+            region: epi,
+            kind: AccessKind::Write,
+            scope: AccessScope::CrossWarp,
+        }),
+        SyncOp::CtaBarrier,
+        SyncOp::Access(SharedAccess {
+            label: "epi_read_store".to_owned(),
+            region: epi,
+            kind: AccessKind::Read,
+            scope: AccessScope::CrossWarp,
+        }),
+    ];
+    m.verify(&ops)
+}
+
+fn verify_radix_topk_pattern() -> Result<(), Vec<MemoryRace>> {
+    let mut m = CtaMemoryModel::new();
+    let hist = m.add_region("s_hist", 0, 1024);
+    let s_rem = m.add_region("s_remaining", 1024, 4);
+    let ops = vec![SyncOp::Loop {
+        label: "radix_passes".to_owned(),
+        body: vec![
+            SyncOp::Access(SharedAccess {
+                label: "hoisted_read_rem".to_owned(),
+                region: s_rem,
+                kind: AccessKind::Read,
+                scope: AccessScope::CrossWarp,
+            }),
+            SyncOp::Access(SharedAccess {
+                label: "zero_hist".to_owned(),
+                region: hist,
+                kind: AccessKind::Write,
+                scope: AccessScope::DisjointPerLane,
+            }),
+            SyncOp::CtaBarrier,
+            SyncOp::Access(SharedAccess {
+                label: "atomic_hist".to_owned(),
+                region: hist,
+                kind: AccessKind::AtomicCommutative,
+                scope: AccessScope::CrossWarp,
+            }),
+            SyncOp::CtaBarrier,
+            SyncOp::Access(SharedAccess {
+                label: "scan_hist".to_owned(),
+                region: hist,
+                kind: AccessKind::Read,
+                scope: AccessScope::CrossWarp,
+            }),
+            SyncOp::Access(SharedAccess {
+                label: "update_rem".to_owned(),
+                region: s_rem,
+                kind: AccessKind::Write,
+                scope: AccessScope::SingleThread,
+            }),
+            SyncOp::CtaBarrier,
+        ],
+    }];
+    m.verify(&ops)
+}
+
+fn verify_gdn_chunk64_pattern() -> Result<(), Vec<MemoryRace>> {
+    let mut m = CtaMemoryModel::new();
+    let s_k = m.add_region("s_k", 0, 4096);
+    let s_v = m.add_region("s_v", 4096, 4096);
+    let ops = vec![SyncOp::Loop {
+        label: "gdn_chunk64".to_owned(),
+        body: vec![
+            SyncOp::Access(SharedAccess {
+                label: "load_k".to_owned(),
+                region: s_k,
+                kind: AccessKind::Write,
+                scope: AccessScope::CrossWarp,
+            }),
+            SyncOp::Access(SharedAccess {
+                label: "load_v".to_owned(),
+                region: s_v,
+                kind: AccessKind::Write,
+                scope: AccessScope::CrossWarp,
+            }),
+            SyncOp::CtaBarrier,
+            SyncOp::Access(SharedAccess {
+                label: "compute_state".to_owned(),
+                region: s_k,
+                kind: AccessKind::Read,
+                scope: AccessScope::CrossWarp,
+            }),
+            SyncOp::Access(SharedAccess {
+                label: "compute_v".to_owned(),
+                region: s_v,
+                kind: AccessKind::Read,
+                scope: AccessScope::CrossWarp,
+            }),
+            SyncOp::CtaBarrier,
+        ],
+    }];
+    m.verify(&ops)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

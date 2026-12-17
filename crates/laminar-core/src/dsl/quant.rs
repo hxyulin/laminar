@@ -406,7 +406,9 @@ impl BlockQuantSpec {
             QuantEncoding::Bf16 => Some(Self::bf16()),
             QuantEncoding::F16 => Some(Self::f16()),
             QuantEncoding::F32 => Some(Self::f32()),
-            QuantEncoding::U16
+            QuantEncoding::F64
+            | QuantEncoding::U8
+            | QuantEncoding::U16
             | QuantEncoding::I32
             | QuantEncoding::U32
             | QuantEncoding::I64
@@ -442,7 +444,13 @@ impl BlockQuantSpec {
             DType::Bf16 => Some(Self::bf16()),
             DType::F16 => Some(Self::f16()),
             DType::F32 => Some(Self::f32()),
-            DType::U16 | DType::I32 | DType::U32 | DType::I64 | DType::U64 => None,
+            DType::F64
+            | DType::U8
+            | DType::U16
+            | DType::I32
+            | DType::U32
+            | DType::I64
+            | DType::U64 => None,
         }
     }
 }

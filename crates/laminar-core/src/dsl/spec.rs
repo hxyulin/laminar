@@ -27,6 +27,8 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QuantEncoding {
+    /// IEEE-754 64-bit floating point (`double`).
+    F64,
     /// IEEE-754 32-bit floating point.
     F32,
     /// Brain floating point 16-bit (`bfloat16`).
@@ -45,6 +47,8 @@ pub enum QuantEncoding {
     Int4G32,
     /// 4-bit affine integer quantization (`w = q * scale + bias`) with one FP16 scale/bias per 64 elements.
     Int4G64,
+    /// Unsigned 8-bit integer / raw byte (`uint8_t`).
+    U8,
     /// Unsigned 16-bit integer (`uint16_t`).
     U16,
     /// Signed 32-bit integer metadata/index element (`int32_t`).
@@ -62,10 +66,10 @@ impl QuantEncoding {
     #[must_use]
     pub const fn payload_bits(self) -> usize {
         match self {
-            Self::I64 | Self::U64 => 64,
+            Self::F64 | Self::I64 | Self::U64 => 64,
             Self::F32 | Self::I32 | Self::U32 => 32,
             Self::Bf16 | Self::F16 | Self::U16 => 16,
-            Self::Fp8E4m3 | Self::Mxfp8 | Self::Int8 => 8,
+            Self::Fp8E4m3 | Self::Mxfp8 | Self::Int8 | Self::U8 => 8,
             Self::Nvfp4 | Self::Int4G32 | Self::Int4G64 => 4,
         }
     }
@@ -77,11 +81,13 @@ impl QuantEncoding {
             Self::Int4G64 => Some(64),
             Self::Mxfp8 | Self::Int4G32 => Some(32),
             Self::Nvfp4 => Some(16),
-            Self::F32
+            Self::F64
+            | Self::F32
             | Self::Bf16
             | Self::F16
             | Self::Fp8E4m3
             | Self::Int8
+            | Self::U8
             | Self::U16
             | Self::I32
             | Self::U32
@@ -118,10 +124,11 @@ impl QuantEncoding {
     #[must_use]
     pub const fn cuda_storage_type(self) -> &'static str {
         match self {
+            Self::F64 => "double",
             Self::F32 => "float",
             Self::Bf16 => "__nv_bfloat16",
             Self::F16 => "__half",
-            Self::Fp8E4m3 | Self::Mxfp8 | Self::Nvfp4 | Self::Int4G32 => "uint8_t",
+            Self::Fp8E4m3 | Self::Mxfp8 | Self::Nvfp4 | Self::Int4G32 | Self::U8 => "uint8_t",
             Self::Int8 => "int8_t",
             Self::U16 => "uint16_t",
             Self::Int4G64 | Self::U32 => "uint32_t",
@@ -135,10 +142,10 @@ impl QuantEncoding {
     #[must_use]
     pub const fn metal_storage_type(self) -> &'static str {
         match self {
-            Self::F32 => "float",
+            Self::F64 | Self::F32 => "float",
             Self::Bf16 => "bfloat",
             Self::F16 => "half",
-            Self::Fp8E4m3 | Self::Mxfp8 | Self::Nvfp4 | Self::Int4G32 => "uchar",
+            Self::Fp8E4m3 | Self::Mxfp8 | Self::Nvfp4 | Self::Int4G32 | Self::U8 => "uchar",
             Self::Int8 => "char",
             Self::U16 => "ushort",
             Self::Int4G64 | Self::U32 => "uint",
@@ -152,12 +159,14 @@ impl QuantEncoding {
     #[must_use]
     pub const fn glsl_storage_type(self) -> &'static str {
         match self {
+            Self::F64 => "double",
             Self::F32 => "float",
             Self::F16 => "float16_t",
             Self::I32 => "int",
             Self::Bf16
             | Self::Fp8E4m3
             | Self::Int8
+            | Self::U8
             | Self::Mxfp8
             | Self::Nvfp4
             | Self::Int4G32
@@ -173,9 +182,10 @@ impl QuantEncoding {
     #[must_use]
     pub const fn cpp_storage_type(self) -> &'static str {
         match self {
+            Self::F64 => "double",
             Self::F32 => "float",
             Self::Bf16 | Self::F16 | Self::U16 => "uint16_t",
-            Self::Fp8E4m3 | Self::Mxfp8 | Self::Nvfp4 | Self::Int4G32 => "uint8_t",
+            Self::Fp8E4m3 | Self::Mxfp8 | Self::Nvfp4 | Self::Int4G32 | Self::U8 => "uint8_t",
             Self::Int8 => "int8_t",
             Self::Int4G64 | Self::U32 => "uint32_t",
             Self::I64 => "int64_t",
@@ -200,6 +210,7 @@ impl QuantEncoding {
     #[must_use]
     pub const fn short_name(self) -> &'static str {
         match self {
+            Self::F64 => "f64",
             Self::F32 => "f32",
             Self::Bf16 => "bf16",
             Self::F16 => "f16",
@@ -209,6 +220,7 @@ impl QuantEncoding {
             Self::Nvfp4 => "nvfp4",
             Self::Int4G32 => "int4_g32",
             Self::Int4G64 => "int4_g64",
+            Self::U8 => "u8",
             Self::U16 => "u16",
             Self::I32 => "i32",
             Self::U32 => "u32",
@@ -308,6 +320,10 @@ pub struct KernelArgSpec {
 /// Declarative algorithmic kernel body lowered across CUDA, Metal, Vulkan, and CPU SIMD.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "CustomKernelOp is the primary self-hosted stdlib variant and keeping it inline preserves public match ergonomics."
+)]
 pub enum KernelBody {
     /// Decode / single-token quantized matrix-vector product `y = W @ x` (with optional grouped MoE).
     QuantGemv {
@@ -825,13 +841,26 @@ impl KernelProgram {
         self.schedule.validate_structural(&self.body)
     }
 
-    /// Validates that this program's schedule and body obey all hardware laws for `arch`.
+    /// Validates that this program's schedule, body, and CTA shared-memory barrier-epoch model
+    /// obey all hardware and race-freedom laws for `arch`.
     pub fn validate(&self, arch: TargetArch) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.name.trim().is_empty(),
             "kernel program name must not be empty"
         );
-        self.schedule.validate(&self.body, arch)
+        self.schedule.validate(&self.body, arch)?;
+        if let Err(races) = super::memory_model::verify_program_memory_model(self) {
+            let summary = races
+                .iter()
+                .map(|r| r.message.as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
+            anyhow::bail!(
+                "CTA shared-memory race(s) detected in `{}`: {summary}",
+                self.name
+            );
+        }
+        Ok(())
     }
 
     /// Returns a copy of this program with its [`TileSchedule`] cleanly adapted for `arch`.

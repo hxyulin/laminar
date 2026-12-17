@@ -8,29 +8,62 @@ use std::{collections::BTreeMap, str::FromStr as _};
 use crate::dsl::{
     ArgRole, BlockQuantSpec, CustomKernelOp, EpilogueOp, InlineTarget, KReductionOrder,
     KernelArgSpec, KernelBody, KernelProgram, L2Swizzle, LoadPolicy, MemLayout, MmaInst,
-    OccupancyContract, PdlPolicy, PdlTrigger, QuantEncoding, QuantFormat, ReduceScope, StagingMode,
-    TileSchedule, TuneBinOp, TuneConstraint, TuneExpr, TuneParam, TuneSpace, TuneUnaryOp,
-    TuneValue, WarpSpecialize,
+    OccupancyContract, PdlMode, PdlPolicy, PdlTrigger, QuantEncoding, QuantFormat, ReduceScope,
+    SourceLoc, StagingMode, TileSchedule, TuneBinOp, TuneConstraint, TuneExpr, TuneParam,
+    TuneSpace, TuneUnaryOp, TuneValue, WarpSpecialize,
 };
 
 use super::{
     ParseError, Span,
-    graph_ast::{GraphAttrValue, GraphDef, GraphParam, GraphStmt, LamModule},
+    graph_ast::{GraphAttrValue, GraphDef, GraphParam, GraphStmt, LamModule, PreludeDef},
     lexer::{Token, TokenKind, tokenize},
     types::{DimExpr, DimParam, TensorType},
 };
 
 /// Parses a `.lam` source file containing zero or more `kernel` and `graph` definitions.
 pub fn parse_module(src: &str) -> Result<LamModule, ParseError> {
+    parse_module_with_file(src, None)
+}
+
+/// Parses a `.lam` source file, recording optional `source_file` in [`SourceLoc`] for `#line` directives.
+pub fn parse_module_with_file(
+    src: &str,
+    source_file: Option<&str>,
+) -> Result<LamModule, ParseError> {
     let tokens = tokenize(src)?;
-    let mut parser = Parser::new(tokens);
+    let mut parser = Parser::new(tokens, source_file.map(ToOwned::to_owned));
     let mut module = LamModule::default();
+    let mut prelude_spans: BTreeMap<String, Span> = BTreeMap::new();
+    let mut kernel_use_spans: Vec<(usize, Span)> = Vec::new();
     while !parser.at_eof() {
         let attrs = parser.parse_attrs()?;
         let tok = parser.peek().clone();
         match &tok.kind {
+            TokenKind::Ident(kw) if kw == "prelude" => {
+                if attrs.doc.is_some()
+                    || attrs.entry.is_some()
+                    || attrs.op_doc.is_some()
+                    || attrs.pdl.is_some()
+                    || attrs.occupancy.is_some()
+                {
+                    return Err(ParseError::new(
+                        tok.span,
+                        "attributes are not supported on `prelude` definitions",
+                    ));
+                }
+                let def = parser.parse_prelude()?;
+                if prelude_spans.insert(def.name.clone(), tok.span).is_some() {
+                    return Err(ParseError::new(
+                        tok.span,
+                        format!("duplicate `prelude` definition `{}`", def.name),
+                    ));
+                }
+                module.preludes.push(def);
+            }
             TokenKind::Ident(kw) if kw == "kernel" => {
+                let idx = module.kernels.len();
                 module.kernels.push(parser.parse_kernel_with_attrs(attrs)?);
+                kernel_use_spans.push((idx, tok.span));
             }
             TokenKind::Ident(kw) if kw == "graph" => {
                 module.graphs.push(parser.parse_graph_with_attrs(attrs)?);
@@ -39,10 +72,30 @@ pub fn parse_module(src: &str) -> Result<LamModule, ParseError> {
                 return Err(ParseError::new(
                     tok.span,
                     format!(
-                        "expected `kernel` or `graph`, found {}",
+                        "expected `prelude`, `kernel`, or `graph`, found {}",
                         tok.kind.describe()
                     ),
                 ));
+            }
+        }
+    }
+    // Resolve `uses <name>;` references on custom kernels against top-level `prelude` blocks.
+    let prelude_map: BTreeMap<&str, &str> = module
+        .preludes
+        .iter()
+        .map(|p| (p.name.as_str(), p.code.as_str()))
+        .collect();
+    for (idx, kspan) in kernel_use_spans {
+        let kname = module.kernels[idx].name.clone();
+        if let KernelBody::Custom(custom) = &mut module.kernels[idx].body {
+            for pname in &custom.uses_preludes {
+                let Some(&code) = prelude_map.get(pname.as_str()) else {
+                    return Err(ParseError::new(
+                        kspan,
+                        format!("kernel `{kname}` references unknown prelude `{pname}`"),
+                    ));
+                };
+                custom.preludes.insert(pname.clone(), code.to_owned());
             }
         }
     }
@@ -58,6 +111,7 @@ pub fn parse_programs(src: &str) -> Result<Vec<KernelProgram>, ParseError> {
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    source_file: Option<String>,
 }
 
 #[derive(Default)]
@@ -76,8 +130,12 @@ struct ParsedParams {
 }
 
 impl Parser {
-    const fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, pos: 0 }
+    const fn new(tokens: Vec<Token>, source_file: Option<String>) -> Self {
+        Self {
+            tokens,
+            pos: 0,
+            source_file,
+        }
     }
 
     fn peek(&self) -> &Token {
@@ -277,6 +335,30 @@ impl Parser {
         Ok(items)
     }
 
+    fn parse_prelude(&mut self) -> Result<PreludeDef, ParseError> {
+        let _kw = self.expect_keyword("prelude")?;
+        let (backend, bspan) =
+            self.expect_ident("prelude backend (`cuda`, `metal`, `vulkan`, or `cpu`)")?;
+        if !matches!(backend.as_str(), "cuda" | "metal" | "vulkan" | "cpu") {
+            return Err(ParseError::new(
+                bspan,
+                format!(
+                    "unknown prelude backend `{backend}`; expected `cuda`, `metal`, `vulkan`, or `cpu`"
+                ),
+            ));
+        }
+        let (name, _) = self.expect_ident("prelude name")?;
+        self.expect(&TokenKind::LBrace)?;
+        let (code, _) = self.expect_string("prelude code string")?;
+        self.expect(&TokenKind::Semi)?;
+        self.expect(&TokenKind::RBrace)?;
+        Ok(PreludeDef {
+            backend,
+            name,
+            code,
+        })
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "Top-level kernel parser dispatches all member forms and validates structured vs custom assembly."
@@ -312,14 +394,15 @@ impl Parser {
         let mut op_body: Option<KernelBody> = None;
         let mut grid_exprs: Option<[DimExpr; 3]> = None;
         let mut smem: Option<usize> = None;
-        let mut schedule: Option<TileSchedule> = None;
+        let mut uses_preludes: Vec<String> = Vec::new();
+        let mut schedule_parsed: Option<(TileSchedule, bool, Span)> = None;
         let mut epilogue: Option<Vec<EpilogueOp>> = None;
         let mut tune_space: Option<TuneSpace> = None;
         let mut targets: BTreeMap<String, InlineTarget> = BTreeMap::new();
 
         while !self.at(&TokenKind::RBrace) {
             let (kw, kw_span) = self.expect_ident(
-                "kernel member (`op`, `grid`, `smem`, `schedule`, `epilogue`, `tune`, or `intrinsic`)",
+                "kernel member (`op`, `grid`, `smem`, `uses`, `schedule`, `epilogue`, `tune`, or `intrinsic`)",
             )?;
             match kw.as_str() {
                 "op" => {
@@ -330,6 +413,20 @@ impl Parser {
                         ));
                     }
                     op_body = Some(self.parse_op_decl()?);
+                }
+                "uses" => {
+                    loop {
+                        let (pname, _) = self.expect_ident("prelude name")?;
+                        if !uses_preludes.contains(&pname) {
+                            uses_preludes.push(pname);
+                        }
+                        if self.at(&TokenKind::Comma) {
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(&TokenKind::Semi)?;
                 }
                 "grid" => {
                     if grid_exprs.is_some() {
@@ -363,16 +460,17 @@ impl Parser {
                     smem = Some(bytes);
                 }
                 "schedule" => {
-                    if schedule.is_some() {
+                    if schedule_parsed.is_some() {
                         return Err(ParseError::new(
                             kw_span,
                             format!("duplicate `schedule` block in kernel `{name}`"),
                         ));
                     }
-                    schedule = Some(self.parse_schedule_block(
+                    let (sched, has_tile, sched_span) = self.parse_schedule_block(
                         attrs.pdl.unwrap_or_else(PdlPolicy::disabled),
                         attrs.occupancy.unwrap_or_default(),
-                    )?);
+                    )?;
+                    schedule_parsed = Some((sched, has_tile, sched_span));
                 }
                 "epilogue" => {
                     if epilogue.is_some() {
@@ -405,7 +503,7 @@ impl Parser {
                     return Err(ParseError::new(
                         kw_span,
                         format!(
-                            "unexpected kernel member `{other}`; expected `op`, `grid`, `smem`, `schedule`, `epilogue`, `tune`, or `intrinsic`"
+                            "unexpected kernel member `{other}`; expected `op`, `grid`, `smem`, `uses`, `schedule`, `epilogue`, `tune`, or `intrinsic`"
                         ),
                     ));
                 }
@@ -413,7 +511,7 @@ impl Parser {
         }
         self.expect(&TokenKind::RBrace)?;
 
-        let Some(schedule) = schedule else {
+        let Some((schedule, has_tile, sched_span)) = schedule_parsed else {
             return Err(ParseError::new(
                 kernel_span,
                 format!("kernel `{name}` is missing a `schedule {{ ... }}` block"),
@@ -424,9 +522,17 @@ impl Parser {
             || !dim_params.is_empty()
             || grid_exprs.is_some()
             || smem.is_some()
+            || !uses_preludes.is_empty()
             || !targets.is_empty()
             || attrs.entry.is_some()
             || attrs.op_doc.is_some();
+
+        if !has_custom && !has_tile {
+            return Err(ParseError::new(
+                sched_span,
+                "missing required field `tile` in `schedule`",
+            ));
+        }
 
         let body = match (op_body, has_custom) {
             (Some(body), false) => body,
@@ -486,6 +592,8 @@ impl Parser {
                     grid_sym,
                     smem_bytes: smem.unwrap_or(0),
                     targets,
+                    uses_preludes,
+                    preludes: BTreeMap::new(),
                     doc: attrs.op_doc.unwrap_or_default(),
                 })
             }
@@ -2438,7 +2546,7 @@ impl Parser {
         &mut self,
         pdl: PdlPolicy,
         occupancy: OccupancyContract,
-    ) -> Result<TileSchedule, ParseError> {
+    ) -> Result<(TileSchedule, bool, Span), ParseError> {
         let block_span = self.expect(&TokenKind::LBrace)?;
         let mut threads = None;
         let mut rows_per_warp = None;
@@ -2546,28 +2654,33 @@ impl Parser {
         }
         self.expect(&TokenKind::RBrace)?;
 
-        let (tile_m, tile_n, tile_k) = require_field(tile, "tile", "schedule", block_span)?;
-        Ok(TileSchedule {
-            block_threads: require_field(threads, "threads", "schedule", block_span)?,
-            rows_per_warp: rows_per_warp.unwrap_or(1),
-            tile_m,
-            tile_n,
-            tile_k,
-            split_k: split_k.unwrap_or(1),
-            vec_bytes: vec_bytes.unwrap_or(16),
-            unroll: unroll.unwrap_or(1),
-            load_policy: load.unwrap_or(LoadPolicy::CachedCa),
-            stages: stages.unwrap_or(1),
-            preload_stages: preload.unwrap_or(0),
-            pdl,
-            reduce_scope: reduce.unwrap_or(ReduceScope::Warp),
-            mma: mma.unwrap_or(MmaInst::None),
-            staging: staging.unwrap_or(StagingMode::Smem),
-            k_reduce: k_reduce.unwrap_or(KReductionOrder::Default),
-            l2_swizzle: l2_swizzle.unwrap_or(L2Swizzle::None),
-            warp_spec: warp_spec.unwrap_or(WarpSpecialize::None),
-            occupancy,
-        })
+        let has_tile = tile.is_some();
+        let (tile_m, tile_n, tile_k) = tile.unwrap_or((1, 1, 1));
+        Ok((
+            TileSchedule {
+                block_threads: require_field(threads, "threads", "schedule", block_span)?,
+                rows_per_warp: rows_per_warp.unwrap_or(1),
+                tile_m,
+                tile_n,
+                tile_k,
+                split_k: split_k.unwrap_or(1),
+                vec_bytes: vec_bytes.unwrap_or(16),
+                unroll: unroll.unwrap_or(1),
+                load_policy: load.unwrap_or(LoadPolicy::CachedCa),
+                stages: stages.unwrap_or(1),
+                preload_stages: preload.unwrap_or(0),
+                pdl,
+                reduce_scope: reduce.unwrap_or(ReduceScope::Warp),
+                mma: mma.unwrap_or(MmaInst::None),
+                staging: staging.unwrap_or(StagingMode::Smem),
+                k_reduce: k_reduce.unwrap_or(KReductionOrder::Default),
+                l2_swizzle: l2_swizzle.unwrap_or(L2Swizzle::None),
+                warp_spec: warp_spec.unwrap_or(WarpSpecialize::None),
+                occupancy,
+            },
+            has_tile,
+            block_span,
+        ))
     }
 
     fn parse_staging_mode(&mut self) -> Result<StagingMode, ParseError> {
@@ -3012,22 +3125,24 @@ impl Parser {
     fn parse_intrinsic_body_members(
         &mut self,
         block_span: Span,
-    ) -> Result<(String, String), ParseError> {
+    ) -> Result<(String, Option<u32>, String, Option<u32>), ParseError> {
         self.expect(&TokenKind::LBrace)?;
-        let mut helper: Option<String> = None;
-        let mut body: Option<String> = None;
+        let mut helper: Option<(String, u32)> = None;
+        let mut body: Option<(String, u32)> = None;
         while !self.at(&TokenKind::RBrace) {
             let (member, mspan) = self.expect_ident("intrinsic member (`helper` or `body`)")?;
             match member.as_str() {
                 "helper" => {
-                    let (s, _) = self.expect_string("helper code string")?;
+                    let (s, sspan) = self.expect_string("helper code string")?;
                     self.expect(&TokenKind::Semi)?;
-                    set_once(&mut helper, s, "helper", mspan)?;
+                    let line = u32::try_from(sspan.line).unwrap_or(u32::MAX);
+                    set_once(&mut helper, (s, line), "helper", mspan)?;
                 }
                 "body" => {
-                    let (s, _) = self.expect_string("body code string")?;
+                    let (s, sspan) = self.expect_string("body code string")?;
                     self.expect(&TokenKind::Semi)?;
-                    set_once(&mut body, s, "body", mspan)?;
+                    let line = u32::try_from(sspan.line).unwrap_or(u32::MAX);
+                    set_once(&mut body, (s, line), "body", mspan)?;
                 }
                 other => {
                     return Err(ParseError::new(
@@ -3038,8 +3153,28 @@ impl Parser {
             }
         }
         self.expect(&TokenKind::RBrace)?;
-        let body = require_field(body, "body", "intrinsic", block_span)?;
-        Ok((helper.unwrap_or_default(), body))
+        let (body_code, body_line) = require_field(body, "body", "intrinsic", block_span)?;
+        let (helper_code, helper_line) = match helper {
+            Some((code, line)) => (code, Some(line)),
+            None => (String::new(), None),
+        };
+        Ok((helper_code, helper_line, body_code, Some(body_line)))
+    }
+
+    fn expect_pdl_mode(&mut self) -> Result<PdlMode, ParseError> {
+        let (ident, span) =
+            self.expect_ident("pdl mode (`manual`, `auto`, `off`, `true`, `false`)")?;
+        match ident.as_str() {
+            "manual" => Ok(PdlMode::Manual),
+            "auto" | "true" => Ok(PdlMode::Auto),
+            "off" | "false" => Ok(PdlMode::Off),
+            other => Err(ParseError::new(
+                span,
+                format!(
+                    "invalid `pdl` mode `{other}`; expected `manual`, `auto`, `off`, `true`, or `false`"
+                ),
+            )),
+        }
     }
 
     fn parse_intrinsic_cuda(
@@ -3048,7 +3183,7 @@ impl Parser {
     ) -> Result<(String, InlineTarget, Span), ParseError> {
         let mut arch_key: Option<String> = None;
         let mut min_sm: Option<u32> = None;
-        let mut uses_pdl: Option<bool> = None;
+        let mut pdl_mode: Option<PdlMode> = None;
         let mut includes: Option<Vec<String>> = None;
 
         if self.at(&TokenKind::LParen) {
@@ -3062,7 +3197,7 @@ impl Parser {
                         set_once(&mut arch_key, s, "arch", kspan)?;
                     }
                     "min_sm" => set_once(&mut min_sm, self.expect_u32("min_sm")?, "min_sm", kspan)?,
-                    "pdl" => set_once(&mut uses_pdl, self.expect_bool("pdl")?, "pdl", kspan)?,
+                    "pdl" => set_once(&mut pdl_mode, self.expect_pdl_mode()?, "pdl", kspan)?,
                     "includes" => set_once(
                         &mut includes,
                         self.parse_string_list("include header")?,
@@ -3087,8 +3222,15 @@ impl Parser {
             self.expect(&TokenKind::RParen)?;
         }
 
-        let (helper_code, body_code) = self.parse_intrinsic_body_members(span)?;
+        let (helper_code, helper_line, body_code, body_line) =
+            self.parse_intrinsic_body_members(span)?;
         let key = arch_key.unwrap_or_else(|| "cuda".to_owned());
+        let resolved_mode = pdl_mode.unwrap_or(PdlMode::Off);
+        let (uses_pdl, canonical_mode) = match resolved_mode {
+            PdlMode::Off => (false, None),
+            PdlMode::Auto => (true, None),
+            PdlMode::Manual => (true, Some(PdlMode::Manual)),
+        };
         Ok((
             key,
             InlineTarget::CudaPtx {
@@ -3096,7 +3238,13 @@ impl Parser {
                 includes: includes.unwrap_or_default(),
                 helper_code,
                 body_code,
-                uses_pdl: uses_pdl.unwrap_or(false),
+                uses_pdl,
+                pdl_mode: canonical_mode,
+                source_loc: SourceLoc {
+                    file: self.source_file.clone(),
+                    helper_line,
+                    body_line,
+                },
             },
             span,
         ))
@@ -3133,7 +3281,7 @@ impl Parser {
             self.expect(&TokenKind::RParen)?;
         }
 
-        let (helper_code, body_code) = self.parse_intrinsic_body_members(span)?;
+        let (helper_code, _, body_code, _) = self.parse_intrinsic_body_members(span)?;
         let key = arch_key.unwrap_or_else(|| "metal".to_owned());
         Ok((
             key,
@@ -3186,7 +3334,7 @@ impl Parser {
             self.expect(&TokenKind::RParen)?;
         }
 
-        let (helper_code, body_code) = self.parse_intrinsic_body_members(span)?;
+        let (helper_code, _, body_code, _) = self.parse_intrinsic_body_members(span)?;
         let key = arch_key.unwrap_or_else(|| "vulkan".to_owned());
         Ok((
             key,
@@ -3245,7 +3393,7 @@ impl Parser {
             self.expect(&TokenKind::RParen)?;
         }
 
-        let (helper_code, body_code) = self.parse_intrinsic_body_members(span)?;
+        let (helper_code, _, body_code, _) = self.parse_intrinsic_body_members(span)?;
         let key = arch_key.unwrap_or_else(|| "cpu".to_owned());
         Ok((
             key,
@@ -3284,6 +3432,7 @@ fn require_field<T>(
 
 fn parse_encoding(ident: &str, span: Span) -> Result<QuantEncoding, ParseError> {
     match ident {
+        "f64" => Ok(QuantEncoding::F64),
         "f32" => Ok(QuantEncoding::F32),
         "bf16" => Ok(QuantEncoding::Bf16),
         "f16" => Ok(QuantEncoding::F16),
@@ -3293,6 +3442,7 @@ fn parse_encoding(ident: &str, span: Span) -> Result<QuantEncoding, ParseError> 
         "nvfp4" => Ok(QuantEncoding::Nvfp4),
         "int4_g32" => Ok(QuantEncoding::Int4G32),
         "int4_g64" => Ok(QuantEncoding::Int4G64),
+        "u8" => Ok(QuantEncoding::U8),
         "u16" => Ok(QuantEncoding::U16),
         "i32" => Ok(QuantEncoding::I32),
         "u32" => Ok(QuantEncoding::U32),
@@ -3301,7 +3451,7 @@ fn parse_encoding(ident: &str, span: Span) -> Result<QuantEncoding, ParseError> 
         other => Err(ParseError::new(
             span,
             format!(
-                "unknown encoding `{other}`; expected `f32`, `bf16`, `f16`, `fp8_e4m3`, `int8`, `mxfp8`, `nvfp4`, `int4_g32`, `int4_g64`, `u16`, `i32`, `u32`, `i64`, or `u64`"
+                "unknown encoding `{other}`; expected `f64`, `f32`, `bf16`, `f16`, `fp8_e4m3`, `int8`, `mxfp8`, `nvfp4`, `int4_g32`, `int4_g64`, `u8`, `u16`, `i32`, `u32`, `i64`, or `u64`"
             ),
         )),
     }

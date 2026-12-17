@@ -11,9 +11,31 @@ use crate::dsl::{ArgRole, KernelProgram, QuantEncoding};
 
 use super::types::{DimExpr, DimParam, TensorType};
 
-/// A parsed `.lam` module containing zero or more `kernel` and `graph` definitions.
+/// A top-level reusable backend prelude block in a `.lam` file:
+///
+/// ```text
+/// prelude cuda my_helpers {
+///     r#"
+///     namespace my_helpers { ... }
+///     "#;
+/// }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreludeDef {
+    /// Target backend family (`"cuda"`, `"metal"`, `"vulkan"`, `"cpu"`).
+    pub backend: String,
+    /// Unique prelude identifier referenced by `uses <name>;` inside custom kernels.
+    pub name: String,
+    /// Raw prelude source code emitted once per translation unit.
+    pub code: String,
+}
+
+/// A parsed `.lam` module containing zero or more `prelude`, `kernel`, and `graph` definitions.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LamModule {
+    /// Named backend prelude blocks in source order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preludes: Vec<PreludeDef>,
     /// Kernel definitions in source order.
     pub kernels: Vec<KernelProgram>,
     /// High-level typed SSA dataflow graphs in source order.

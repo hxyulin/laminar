@@ -20,8 +20,8 @@ use laminar_core::{
     },
     graph,
     lang::{
-        LamModule, format_lam_module, lower_checked_graph_to_ir, parse_lam, parse_lam_module,
-        typecheck_module,
+        LamModule, format_lam_module, lower_checked_graph_to_ir, parse_lam_module,
+        parse_lam_module_with_file, parse_lam_with_file, typecheck_module,
     },
 };
 
@@ -687,6 +687,20 @@ fn audit_command() -> Command {
                 .long("allow-local-ops")
                 .action(ArgAction::SetTrue)
                 .help("Do not reject SASS LDL/STL or PTX .local ops when spill/stack budgets are > 0"),
+        )
+        .arg(
+            Arg::new("strict_abi_frame")
+                .long("strict-abi-frame")
+                .action(ArgAction::SetTrue)
+                .help("Reject even zero-spill (LOCAL:0) CALL-guarded libdevice ABI stack frames"),
+        )
+        .arg(
+            Arg::new("lam_files")
+                .long("lam")
+                .value_name("LAM_FILE")
+                .value_parser(value_parser!(PathBuf))
+                .action(ArgAction::Append)
+                .help("Optional .lam file(s) providing parameter names and ArgRole::ReadOnlyWeight metadata when auditing raw .cubin/.ptx"),
         )
         .arg(
             Arg::new("no_pdl")
@@ -1633,6 +1647,10 @@ fn main() -> ExitCode {
             let max_stack = sub_m.remove_one::<u32>("max_stack").unwrap_or(0);
             let max_regs = sub_m.remove_one::<u32>("max_regs");
             let allow_local_ops = sub_m.get_flag("allow_local_ops");
+            let strict_abi_frame = sub_m.get_flag("strict_abi_frame");
+            let lam_files: Vec<PathBuf> = sub_m
+                .remove_many::<PathBuf>("lam_files")
+                .map_or_else(Vec::new, Iterator::collect);
             let no_pdl = sub_m.get_flag("no_pdl");
             let require_pdl_wait = sub_m.get_flag("require_pdl_wait");
             let verbose = sub_m.get_flag("verbose");
@@ -1675,6 +1693,31 @@ fn main() -> ExitCode {
             }
             if allow_local_ops {
                 policy.forbid_local_mem_ops = false;
+            }
+            if strict_abi_frame {
+                policy.allow_abi_frame = false;
+            }
+            for lam_path in &lam_files {
+                let raw = match fs::read_to_string(lam_path) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        eprintln!("error: failed to read --lam {}: {err}", lam_path.display());
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let progs = match laminar_core::lang::parse_lam(&raw) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        eprintln!(
+                            "error: failed to parse --lam {}: {err:#}",
+                            lam_path.display()
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                };
+                for p in &progs {
+                    policy.register_program(p);
+                }
             }
             if no_pdl {
                 policy.check_pdl = false;
@@ -1926,7 +1969,8 @@ fn run_list(stdlib: &KernelStdlib) {
 fn parse_lam_file(path: &Path) -> anyhow::Result<Vec<KernelProgram>> {
     let text = fs::read_to_string(path)
         .with_context(|| format!("reading .lam source from {}", path.display()))?;
-    parse_lam(&text).map_err(|err| anyhow::anyhow!("{}:{err}", path.display()))
+    parse_lam_with_file(&text, &path.display().to_string())
+        .map_err(|err| anyhow::anyhow!("{}:{err}", path.display()))
 }
 
 fn load_program(
@@ -2124,7 +2168,8 @@ fn run_emit(
 fn parse_lam_module_file(path: &Path) -> anyhow::Result<LamModule> {
     let text = fs::read_to_string(path)
         .with_context(|| format!("reading .lam source from {}", path.display()))?;
-    parse_lam_module(&text).map_err(|err| anyhow::anyhow!("{}:{err}", path.display()))
+    parse_lam_module_with_file(&text, &path.display().to_string())
+        .map_err(|err| anyhow::anyhow!("{}:{err}", path.display()))
 }
 
 fn run_check(
@@ -2144,6 +2189,7 @@ fn run_check(
             parsed
         } else if let Some(prog) = stdlib.get(spec) {
             LamModule {
+                preludes: Vec::new(),
                 kernels: vec![prog.clone()],
                 graphs: Vec::new(),
             }
@@ -2257,11 +2303,13 @@ fn parse_lam_modules(
     exclude: &[String],
 ) -> anyhow::Result<LamModule> {
     let mut merged = LamModule {
+        preludes: Vec::new(),
         kernels: Vec::new(),
         graphs: Vec::new(),
     };
     for path in files {
         let mut parsed = parse_lam_module_file(path)?;
+        merged.preludes.append(&mut parsed.preludes);
         merged.kernels.append(&mut parsed.kernels);
         merged.graphs.append(&mut parsed.graphs);
     }
@@ -3724,7 +3772,8 @@ fn run_eval_graph(
         for desc in &mut train_res.graph.tensors {
             if !matches!(
                 desc.dtype,
-                graph::DType::U16
+                graph::DType::U8
+                    | graph::DType::U16
                     | graph::DType::U32
                     | graph::DType::I32
                     | graph::DType::I64
@@ -3743,7 +3792,8 @@ fn run_eval_graph(
         for desc in &mut fwd_eval.tensors {
             if !matches!(
                 desc.dtype,
-                graph::DType::U16
+                graph::DType::U8
+                    | graph::DType::U16
                     | graph::DType::U32
                     | graph::DType::I32
                     | graph::DType::I64

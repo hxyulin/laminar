@@ -17,14 +17,23 @@ use super::{
     types::TensorType,
 };
 
-/// Formats a complete [`LamModule`] (`kernel` + `graph` items) as canonical `.lam` source.
+/// Formats a complete [`LamModule`] (`prelude` + `kernel` + `graph` items) as canonical `.lam` source.
 #[must_use]
 pub fn format_module(module: &LamModule) -> String {
-    if module.kernels.is_empty() && module.graphs.is_empty() {
+    if module.preludes.is_empty() && module.kernels.is_empty() && module.graphs.is_empty() {
         return String::new();
     }
     let mut out = String::new();
     let mut first = true;
+    for prelude in &module.preludes {
+        if !first {
+            out.push_str("\n\n");
+        }
+        first = false;
+        let _ = writeln!(out, "prelude {} {} {{", prelude.backend, prelude.name);
+        let _ = writeln!(out, "    {};", format_raw_string(&prelude.code));
+        out.push('}');
+    }
     for program in &module.kernels {
         if !first {
             out.push_str("\n\n");
@@ -93,15 +102,27 @@ fn write_program(out: &mut String, program: &KernelProgram) {
     match &program.body {
         KernelBody::Custom(custom) => {
             write_custom_header(out, &program.name, custom);
+            let mut wrote_header_meta = false;
+            if !custom.uses_preludes.is_empty() {
+                let _ = writeln!(out, "    uses {};", custom.uses_preludes.join(", "));
+                wrote_header_meta = true;
+            }
             if let Some([gx, gy, gz]) = &custom.grid_sym {
                 let _ = writeln!(out, "    grid ({gx}, {gy}, {gz});");
-            } else {
+                wrote_header_meta = true;
+            } else if custom.grid_expr != [1, 1, 1] {
                 let [gx, gy, gz] = custom.grid_expr;
                 let _ = writeln!(out, "    grid ({gx}, {gy}, {gz});");
+                wrote_header_meta = true;
             }
-            let _ = writeln!(out, "    smem {};", custom.smem_bytes);
-            out.push('\n');
-            write_schedule(out, &program.schedule);
+            if custom.smem_bytes > 0 {
+                let _ = writeln!(out, "    smem {};", custom.smem_bytes);
+                wrote_header_meta = true;
+            }
+            if wrote_header_meta {
+                out.push('\n');
+            }
+            write_schedule(out, &program.schedule, true);
             if !program.epilogue.is_empty() {
                 out.push('\n');
                 write_epilogue(out, &program.epilogue);
@@ -118,7 +139,7 @@ fn write_program(out: &mut String, program: &KernelProgram) {
             let _ = writeln!(out, "kernel {} {{", program.name);
             write_op_decl(out, body);
             out.push('\n');
-            write_schedule(out, &program.schedule);
+            write_schedule(out, &program.schedule, false);
             if !program.epilogue.is_empty() {
                 out.push('\n');
                 write_epilogue(out, &program.epilogue);
@@ -793,31 +814,51 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
     }
 }
 
-fn write_schedule(out: &mut String, sched: &TileSchedule) {
+fn write_schedule(out: &mut String, sched: &TileSchedule, concise_custom: bool) {
     out.push_str("    schedule {\n");
     let _ = writeln!(out, "        threads: {},", sched.block_threads);
-    let _ = writeln!(out, "        rows_per_warp: {},", sched.rows_per_warp);
-    let _ = writeln!(
-        out,
-        "        tile: ({}, {}, {}),",
-        sched.tile_m, sched.tile_n, sched.tile_k
-    );
-    let _ = writeln!(out, "        split_k: {},", sched.split_k);
-    let _ = writeln!(out, "        vec_bytes: {},", sched.vec_bytes);
-    let _ = writeln!(out, "        unroll: {},", sched.unroll);
-    let _ = writeln!(
-        out,
-        "        load: {},",
-        format_load_policy(sched.load_policy)
-    );
-    let _ = writeln!(out, "        stages: {},", sched.stages);
-    let _ = writeln!(out, "        preload: {},", sched.preload_stages);
-    let _ = writeln!(
-        out,
-        "        reduce: {},",
-        format_reduce_scope(sched.reduce_scope)
-    );
-    let _ = writeln!(out, "        mma: {},", format_mma_inst(sched.mma));
+    if !concise_custom || sched.rows_per_warp != 1 {
+        let _ = writeln!(out, "        rows_per_warp: {},", sched.rows_per_warp);
+    }
+    if !concise_custom || (sched.tile_m, sched.tile_n, sched.tile_k) != (1, 1, 1) {
+        let _ = writeln!(
+            out,
+            "        tile: ({}, {}, {}),",
+            sched.tile_m, sched.tile_n, sched.tile_k
+        );
+    }
+    if !concise_custom || sched.split_k != 1 {
+        let _ = writeln!(out, "        split_k: {},", sched.split_k);
+    }
+    if !concise_custom || sched.vec_bytes != 16 {
+        let _ = writeln!(out, "        vec_bytes: {},", sched.vec_bytes);
+    }
+    if !concise_custom || sched.unroll != 1 {
+        let _ = writeln!(out, "        unroll: {},", sched.unroll);
+    }
+    if !concise_custom || sched.load_policy != LoadPolicy::CachedCa {
+        let _ = writeln!(
+            out,
+            "        load: {},",
+            format_load_policy(sched.load_policy)
+        );
+    }
+    if !concise_custom || sched.stages != 1 {
+        let _ = writeln!(out, "        stages: {},", sched.stages);
+    }
+    if !concise_custom || sched.preload_stages != 0 {
+        let _ = writeln!(out, "        preload: {},", sched.preload_stages);
+    }
+    if !concise_custom || sched.reduce_scope != ReduceScope::Warp {
+        let _ = writeln!(
+            out,
+            "        reduce: {},",
+            format_reduce_scope(sched.reduce_scope)
+        );
+    }
+    if !concise_custom || sched.mma != MmaInst::None {
+        let _ = writeln!(out, "        mma: {},", format_mma_inst(sched.mma));
+    }
     if sched.staging != StagingMode::Smem {
         let _ = writeln!(
             out,
@@ -928,13 +969,21 @@ fn write_intrinsics(out: &mut String, custom: &CustomKernelOp) {
                 helper_code,
                 body_code,
                 uses_pdl,
+                pdl_mode,
+                source_loc: _,
             } => {
                 let mut opts = Vec::new();
                 if key != "cuda" {
                     opts.push(format!("arch = {}", format_quoted_string(key)));
                 }
                 opts.push(format!("min_sm = {min_sm}"));
-                opts.push(format!("pdl = {uses_pdl}"));
+                let pdl_str = match pdl_mode {
+                    Some(crate::dsl::PdlMode::Manual) => "manual",
+                    Some(crate::dsl::PdlMode::Auto) => "auto",
+                    None if *uses_pdl => "auto",
+                    Some(crate::dsl::PdlMode::Off) | None => "off",
+                };
+                opts.push(format!("pdl = {pdl_str}"));
                 if !includes.is_empty() {
                     opts.push(format!("includes = {}", format_string_list(includes)));
                 }
