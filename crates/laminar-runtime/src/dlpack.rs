@@ -75,6 +75,16 @@ impl DLDataType {
                 bits: 32,
                 lanes: 1,
             }),
+            DType::U16 => Ok(Self {
+                code: 1,
+                bits: 16,
+                lanes: 1,
+            }),
+            DType::I64 => Ok(Self {
+                code: 0,
+                bits: 64,
+                lanes: 1,
+            }),
             DType::U64 => Ok(Self {
                 code: 1,
                 bits: 64,
@@ -100,8 +110,10 @@ impl DLDataType {
             (2, 32, 1) => Ok(DType::F32),
             (2, 16, 1) => Ok(DType::F16),
             (4, 16, 1) => Ok(DType::Bf16),
+            (1, 16, 1) => Ok(DType::U16),
             (0, 32, 1) => Ok(DType::I32),
             (1, 32, 1) => Ok(DType::U32),
+            (0, 64, 1) => Ok(DType::I64),
             (1, 64, 1) => Ok(DType::U64),
             (1, 8, 1) => Ok(DType::Fp8E4m3),
             (0, 8, 1) => Ok(DType::Int8),

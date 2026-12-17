@@ -227,8 +227,14 @@ fn emit_cuda_plain_store(out: &mut String, enc: QuantEncoding, ctx: &EpilogueCon
         QuantEncoding::I32 => {
             let _ = writeln!(out, "{ind}{buf}[{idx}] = static_cast<int32_t>({acc});");
         }
+        QuantEncoding::U16 => {
+            let _ = writeln!(out, "{ind}{buf}[{idx}] = static_cast<uint16_t>({acc});");
+        }
         QuantEncoding::U32 => {
             let _ = writeln!(out, "{ind}{buf}[{idx}] = static_cast<uint32_t>({acc});");
+        }
+        QuantEncoding::I64 => {
+            let _ = writeln!(out, "{ind}{buf}[{idx}] = static_cast<int64_t>({acc});");
         }
         QuantEncoding::U64 => {
             let _ = writeln!(out, "{ind}{buf}[{idx}] = static_cast<uint64_t>({acc});");
@@ -371,8 +377,14 @@ fn emit_metal_plain_store(out: &mut String, enc: QuantEncoding, ctx: &EpilogueCo
         QuantEncoding::I32 => {
             let _ = writeln!(out, "{ind}{buf}[{idx}] = int({acc});");
         }
+        QuantEncoding::U16 => {
+            let _ = writeln!(out, "{ind}{buf}[{idx}] = ushort({acc});");
+        }
         QuantEncoding::U32 => {
             let _ = writeln!(out, "{ind}{buf}[{idx}] = uint({acc});");
+        }
+        QuantEncoding::I64 => {
+            let _ = writeln!(out, "{ind}{buf}[{idx}] = long({acc});");
         }
         QuantEncoding::U64 => {
             let _ = writeln!(out, "{ind}{buf}[{idx}] = ulong({acc});");
@@ -502,8 +514,11 @@ fn emit_vulkan_plain_store(out: &mut String, enc: QuantEncoding, ctx: &EpilogueC
         QuantEncoding::I32 => {
             let _ = writeln!(out, "{ind}{buf}[{idx}] = int({acc});");
         }
-        QuantEncoding::U32 => {
+        QuantEncoding::U16 | QuantEncoding::U32 => {
             let _ = writeln!(out, "{ind}{buf}[{idx}] = uint({acc});");
+        }
+        QuantEncoding::I64 => {
+            let _ = writeln!(out, "{ind}{buf}[{idx}] = int64_t({acc});");
         }
         QuantEncoding::U64 => {
             let _ = writeln!(out, "{ind}{buf}[{idx}] = uint64_t({acc});");
@@ -635,8 +650,14 @@ fn emit_cpu_plain_store(out: &mut String, enc: QuantEncoding, ctx: &EpilogueCont
         QuantEncoding::I32 => {
             let _ = writeln!(out, "{ind}{buf}[{idx}] = static_cast<int32_t>({acc});");
         }
+        QuantEncoding::U16 => {
+            let _ = writeln!(out, "{ind}{buf}[{idx}] = static_cast<uint16_t>({acc});");
+        }
         QuantEncoding::U32 => {
             let _ = writeln!(out, "{ind}{buf}[{idx}] = static_cast<uint32_t>({acc});");
+        }
+        QuantEncoding::I64 => {
+            let _ = writeln!(out, "{ind}{buf}[{idx}] = static_cast<int64_t>({acc});");
         }
         QuantEncoding::U64 => {
             let _ = writeln!(out, "{ind}{buf}[{idx}] = static_cast<uint64_t>({acc});");

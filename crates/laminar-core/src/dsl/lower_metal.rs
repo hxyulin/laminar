@@ -1173,7 +1173,12 @@ fn emit_quant_gemv(
             }
             let _ = writeln!(out, "    }}");
         }
-        QuantEncoding::F32 | QuantEncoding::I32 | QuantEncoding::U32 | QuantEncoding::U64 => {
+        QuantEncoding::F32
+        | QuantEncoding::U16
+        | QuantEncoding::I32
+        | QuantEncoding::U32
+        | QuantEncoding::I64
+        | QuantEncoding::U64 => {
             let load_xt = emit_msl_load_x_f4("xt", "v", 1, act_enc, "        ");
             let _ = writeln!(
                 out,
@@ -2257,7 +2262,12 @@ fn emit_swiglu_fused(
             }
             let _ = writeln!(out, "    }}");
         }
-        QuantEncoding::F32 | QuantEncoding::I32 | QuantEncoding::U32 | QuantEncoding::U64 => {
+        QuantEncoding::F32
+        | QuantEncoding::U16
+        | QuantEncoding::I32
+        | QuantEncoding::U32
+        | QuantEncoding::I64
+        | QuantEncoding::U64 => {
             let load_xt = emit_msl_load_x_f4("xt", "v", 1, act_enc, "        ");
             let _ = writeln!(
                 out,

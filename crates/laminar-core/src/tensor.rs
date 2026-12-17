@@ -623,7 +623,10 @@ impl Graph {
 /// Promotes all non-integer dtypes to `DType::F32` for exact CPU reference evaluation.
 pub(crate) fn promote_floats_to_f32(graph: &mut ModelGraph) {
     for desc in &mut graph.tensors {
-        if !matches!(desc.dtype, DType::U32 | DType::I32 | DType::U64) {
+        if !matches!(
+            desc.dtype,
+            DType::U16 | DType::U32 | DType::I32 | DType::I64 | DType::U64
+        ) {
             desc.dtype = DType::F32;
         }
     }

@@ -28,8 +28,17 @@ use crate::{
 /// Canonical HINT4L / HINT4XL LUT tables and templated CUDA device helpers, lazily emitted
 /// once per translation unit when any kernel references `siphon_hint4::`.
 const HINT4_CUDA_PRELUDE: &str = include_str!("hint4_cuda_prelude.cuh");
+/// Canonical Qwen 4 common math/PTX/quant helpers, lazily emitted once per translation unit
+/// when any kernel references `siphon_qwen4`.
+const QWEN4_COMMON_PRELUDE: &str = include_str!("qwen4_common_prelude.cuh");
+/// Canonical Qwen 4 vision helpers, lazily emitted when any kernel references `siphon_qwen4_vision`.
+const QWEN4_VISION_PRELUDE: &str = include_str!("qwen4_vision_prelude.cuh");
+/// Canonical Qwen 4 grouped MoE templates, lazily emitted when any kernel references `siphon_qwen4_experts`.
+const QWEN4_EXPERTS_PRELUDE: &str = include_str!("qwen4_experts_prelude.cuh");
+/// Canonical Qwen 4 Hyper-Connection/PLE helpers, lazily emitted when any kernel references `siphon_qwen4_hc`.
+const QWEN4_HC_PRELUDE: &str = include_str!("qwen4_hc_prelude.cuh");
 
-fn program_uses_hint4_prelude(program: &KernelProgram) -> bool {
+fn program_uses_marker(program: &KernelProgram, marker: &str) -> bool {
     let KernelBody::Custom(custom) = &program.body else {
         return false;
     };
@@ -38,9 +47,49 @@ fn program_uses_hint4_prelude(program: &KernelProgram) -> bool {
             helper_code,
             body_code,
             ..
-        } => helper_code.contains("siphon_hint4::") || body_code.contains("siphon_hint4::"),
+        } => helper_code.contains(marker) || body_code.contains(marker),
         _ => false,
     })
+}
+
+fn emit_needed_preludes(out: &mut String, programs: &[KernelProgram]) {
+    if programs
+        .iter()
+        .any(|p| program_uses_marker(p, "siphon_hint4::"))
+    {
+        out.push('\n');
+        out.push_str(HINT4_CUDA_PRELUDE);
+    }
+    let uses_experts = programs
+        .iter()
+        .any(|p| program_uses_marker(p, "siphon_qwen4_experts"));
+    let uses_hc = programs
+        .iter()
+        .any(|p| program_uses_marker(p, "siphon_qwen4_hc"));
+    let uses_common = uses_experts
+        || uses_hc
+        || programs.iter().any(|p| {
+            program_uses_marker(p, "siphon_qwen4::") || program_uses_marker(p, "siphon_qwen4;")
+        });
+    if uses_common {
+        out.push('\n');
+        out.push_str(QWEN4_COMMON_PRELUDE);
+    }
+    if programs
+        .iter()
+        .any(|p| program_uses_marker(p, "siphon_qwen4_vision"))
+    {
+        out.push('\n');
+        out.push_str(QWEN4_VISION_PRELUDE);
+    }
+    if uses_experts {
+        out.push('\n');
+        out.push_str(QWEN4_EXPERTS_PRELUDE);
+    }
+    if uses_hc {
+        out.push('\n');
+        out.push_str(QWEN4_HC_PRELUDE);
+    }
 }
 
 /// Lowers `program` into CUDA C++ for any CUDA `TargetArch` (`sm_75` through `sm_120a`).
@@ -55,10 +104,7 @@ pub fn emit_cuda(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Em
 
     let mut src = String::with_capacity(8192);
     emit_header(&mut src, program, arch, pdl_enabled);
-    if program_uses_hint4_prelude(program) {
-        src.push('\n');
-        src.push_str(HINT4_CUDA_PRELUDE);
-    }
+    emit_needed_preludes(&mut src, std::slice::from_ref(program));
     let launch_grid = emit_cuda_body(&mut src, program, &entry_symbol, arch, is_sm89, pdl_enabled)?;
     emit_standalone_harness(&mut src, &entry_symbol);
 
@@ -118,10 +164,7 @@ pub fn emit_cuda_bundle(programs: &[KernelProgram], arch: TargetArch) -> anyhow:
     let any_pdl = arch.has_hopper_isa() && adapted.iter().any(|p| p.schedule.pdl.enabled);
     let mut out = String::with_capacity(programs.len() * 8192);
     emit_header(&mut out, &adapted[0], arch, any_pdl);
-    if adapted.iter().any(program_uses_hint4_prelude) {
-        out.push('\n');
-        out.push_str(HINT4_CUDA_PRELUDE);
-    }
+    emit_needed_preludes(&mut out, &adapted);
 
     for (idx, prog) in adapted.iter().enumerate() {
         let pdl_enabled = prog.schedule.pdl.enabled && arch.has_hopper_isa();
@@ -2357,9 +2400,12 @@ fn emit_quant_gemv(
             "static_cast<size_t>(K)"
         }
         QuantEncoding::Bf16 | QuantEncoding::F16 => "static_cast<size_t>(K) * 2",
-        QuantEncoding::F32 | QuantEncoding::I32 | QuantEncoding::U32 | QuantEncoding::U64 => {
-            "static_cast<size_t>(K) * 4"
-        }
+        QuantEncoding::F32
+        | QuantEncoding::U16
+        | QuantEncoding::I32
+        | QuantEncoding::U32
+        | QuantEncoding::I64
+        | QuantEncoding::U64 => "static_cast<size_t>(K) * 4",
     };
 
     let _ = writeln!(
@@ -3043,7 +3089,12 @@ fn emit_cuda_gemv_chunk_body(
                  }};"
             );
         }
-        QuantEncoding::F32 | QuantEncoding::I32 | QuantEncoding::U32 | QuantEncoding::U64 => {
+        QuantEncoding::F32
+        | QuantEncoding::U16
+        | QuantEncoding::I32
+        | QuantEncoding::U32
+        | QuantEncoding::I64
+        | QuantEncoding::U64 => {
             let _ = writeln!(
                 out,
                 "    auto accumulate_multi = [&](const uint4 (&wvs)[kRowsPerWarp], int vec_idx) {{\n\
@@ -7372,9 +7423,12 @@ fn emit_swiglu_fused(
             "static_cast<size_t>(hidden)"
         }
         QuantEncoding::Bf16 | QuantEncoding::F16 => "static_cast<size_t>(hidden) * 2",
-        QuantEncoding::F32 | QuantEncoding::I32 | QuantEncoding::U32 | QuantEncoding::U64 => {
-            "static_cast<size_t>(hidden) * 4"
-        }
+        QuantEncoding::F32
+        | QuantEncoding::U16
+        | QuantEncoding::I32
+        | QuantEncoding::U32
+        | QuantEncoding::I64
+        | QuantEncoding::U64 => "static_cast<size_t>(hidden) * 4",
     };
 
     let _ = writeln!(
@@ -7836,7 +7890,12 @@ fn emit_cuda_swiglu_chunk_body(
                  }};"
             );
         }
-        QuantEncoding::F32 | QuantEncoding::I32 | QuantEncoding::U32 | QuantEncoding::U64 => {
+        QuantEncoding::F32
+        | QuantEncoding::U16
+        | QuantEncoding::I32
+        | QuantEncoding::U32
+        | QuantEncoding::I64
+        | QuantEncoding::U64 => {
             let _ = writeln!(
                 out,
                 "    auto accumulate_multi = [&](const uint4 (&wgs)[kRowsPerWarp], const uint4 (&wus)[kRowsPerWarp], int vec_idx) {{\n\
@@ -11226,9 +11285,11 @@ fn emit_custom_cuda(
         params.join(",\n    ")
     );
 
-    let hint4_manual_pdl = body_code.contains("siphon_hint4::") && sched.pdl.wait_after_preload;
+    let prelude_manual_pdl = (body_code.contains("siphon_hint4::")
+        || body_code.contains("siphon_qwen4_"))
+        && sched.pdl.wait_after_preload;
     let has_manual_pdl_wait =
-        body_code.contains("pdl_wait") || helper_code.contains("pdl_wait") || hint4_manual_pdl;
+        body_code.contains("pdl_wait") || helper_code.contains("pdl_wait") || prelude_manual_pdl;
     let has_pdl_active_param = custom.scalar_params.iter().any(|(_, n)| n == "pdl_active");
     if effective_pdl && !has_manual_pdl_wait {
         if has_pdl_active_param {
@@ -11277,7 +11338,7 @@ fn emit_custom_cuda(
 
     let has_manual_pdl_trigger = body_code.contains("pdl_trigger")
         || helper_code.contains("pdl_trigger")
-        || hint4_manual_pdl;
+        || prelude_manual_pdl;
     if effective_pdl && !has_manual_pdl_trigger && !matches!(sched.pdl.trigger, PdlTrigger::None) {
         if has_pdl_active_param {
             let _ = writeln!(out, "    if (pdl_active) {{ siphon_dsl::pdl_trigger(); }}");

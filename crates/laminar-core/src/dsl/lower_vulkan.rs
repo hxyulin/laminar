@@ -545,7 +545,9 @@ fn emit_quant_gemv(
             | QuantEncoding::Nvfp4
             | QuantEncoding::Int4G32
             | QuantEncoding::Int4G64
+            | QuantEncoding::U16
             | QuantEncoding::U32
+            | QuantEncoding::I64
             | QuantEncoding::U64
     ) {
         "uint"
@@ -1472,7 +1474,9 @@ fn glsl_out_elem(enc: QuantEncoding) -> &'static str {
             | QuantEncoding::Nvfp4
             | QuantEncoding::Int4G32
             | QuantEncoding::Int4G64
+            | QuantEncoding::U16
             | QuantEncoding::U32
+            | QuantEncoding::I64
             | QuantEncoding::U64
     ) {
         "uint"

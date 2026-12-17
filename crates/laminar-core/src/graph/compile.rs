@@ -583,7 +583,9 @@ pub const fn block_quant_for_target(dtype: DType, arch: TargetArch) -> BlockQuan
         DType::Int8 => BlockQuantSpec::int8(),
         DType::Bf16 => BlockQuantSpec::bf16(),
         DType::F16 => BlockQuantSpec::f16(),
-        DType::F32 | DType::I32 | DType::U32 | DType::U64 => BlockQuantSpec::f32(),
+        DType::F32 | DType::U16 | DType::I32 | DType::U32 | DType::I64 | DType::U64 => {
+            BlockQuantSpec::f32()
+        }
     }
 }
 

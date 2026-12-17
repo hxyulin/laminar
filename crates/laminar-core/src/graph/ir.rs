@@ -70,8 +70,12 @@ pub enum DType {
     Nvfp4,
     /// Block-quantized 4-bit integer: packed 4-bit payload + FP16 scale per 32 elements (4.5 bits/elem).
     Int4,
+    /// Unsigned 16-bit integer (2 B/elem).
+    U16,
     /// Unsigned 32-bit integer (4 B/elem).
     U32,
+    /// Signed 64-bit integer (8 B/elem).
+    I64,
     /// Unsigned 64-bit integer / device pointer table entry (8 B/elem).
     U64,
     /// Signed 32-bit integer (4 B/elem).
@@ -84,9 +88,9 @@ impl DType {
     #[must_use]
     pub const fn bytes_for(self, elems: usize) -> usize {
         match self {
-            Self::U64 => elems.saturating_mul(8),
+            Self::I64 | Self::U64 => elems.saturating_mul(8),
             Self::F32 | Self::U32 | Self::I32 => elems.saturating_mul(4),
-            Self::Bf16 | Self::F16 => elems.saturating_mul(2),
+            Self::Bf16 | Self::F16 | Self::U16 => elems.saturating_mul(2),
             Self::Fp8E4m3 | Self::Int8 => elems,
             Self::Mxfp8 => elems.saturating_add(elems.div_ceil(32)),
             Self::Nvfp4 => elems.div_ceil(2).saturating_add(elems.div_ceil(16)),
@@ -129,7 +133,9 @@ impl DType {
             Self::Mxfp8 => "mxfp8",
             Self::Nvfp4 => "nvfp4",
             Self::Int4 => "int4",
+            Self::U16 => "u16",
             Self::U32 => "u32",
+            Self::I64 => "i64",
             Self::U64 => "u64",
             Self::I32 => "i32",
         }

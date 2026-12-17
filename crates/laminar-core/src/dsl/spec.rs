@@ -45,10 +45,14 @@ pub enum QuantEncoding {
     Int4G32,
     /// 4-bit affine integer quantization (`w = q * scale + bias`) with one FP16 scale/bias per 64 elements.
     Int4G64,
+    /// Unsigned 16-bit integer (`uint16_t`).
+    U16,
     /// Signed 32-bit integer metadata/index element (`int32_t`).
     I32,
     /// Unsigned 32-bit integer metadata/packed-word element (`uint32_t`).
     U32,
+    /// Signed 64-bit integer metadata/history element (`int64_t`).
+    I64,
     /// Unsigned 64-bit integer pointer-table / device-address element (`uint64_t`).
     U64,
 }
@@ -58,9 +62,9 @@ impl QuantEncoding {
     #[must_use]
     pub const fn payload_bits(self) -> usize {
         match self {
-            Self::U64 => 64,
+            Self::I64 | Self::U64 => 64,
             Self::F32 | Self::I32 | Self::U32 => 32,
-            Self::Bf16 | Self::F16 => 16,
+            Self::Bf16 | Self::F16 | Self::U16 => 16,
             Self::Fp8E4m3 | Self::Mxfp8 | Self::Int8 => 8,
             Self::Nvfp4 | Self::Int4G32 | Self::Int4G64 => 4,
         }
@@ -78,8 +82,10 @@ impl QuantEncoding {
             | Self::F16
             | Self::Fp8E4m3
             | Self::Int8
+            | Self::U16
             | Self::I32
             | Self::U32
+            | Self::I64
             | Self::U64 => None,
         }
     }
@@ -117,7 +123,9 @@ impl QuantEncoding {
             Self::F16 => "__half",
             Self::Fp8E4m3 | Self::Mxfp8 | Self::Nvfp4 | Self::Int4G32 => "uint8_t",
             Self::Int8 => "int8_t",
+            Self::U16 => "uint16_t",
             Self::Int4G64 | Self::U32 => "uint32_t",
+            Self::I64 => "int64_t",
             Self::U64 => "uint64_t",
             Self::I32 => "int32_t",
         }
@@ -132,7 +140,9 @@ impl QuantEncoding {
             Self::F16 => "half",
             Self::Fp8E4m3 | Self::Mxfp8 | Self::Nvfp4 | Self::Int4G32 => "uchar",
             Self::Int8 => "char",
+            Self::U16 => "ushort",
             Self::Int4G64 | Self::U32 => "uint",
+            Self::I64 => "long",
             Self::U64 => "ulong",
             Self::I32 => "int",
         }
@@ -152,7 +162,9 @@ impl QuantEncoding {
             | Self::Nvfp4
             | Self::Int4G32
             | Self::Int4G64
+            | Self::U16
             | Self::U32 => "uint",
+            Self::I64 => "int64_t",
             Self::U64 => "uint64_t",
         }
     }
@@ -162,10 +174,11 @@ impl QuantEncoding {
     pub const fn cpp_storage_type(self) -> &'static str {
         match self {
             Self::F32 => "float",
-            Self::Bf16 | Self::F16 => "uint16_t",
+            Self::Bf16 | Self::F16 | Self::U16 => "uint16_t",
             Self::Fp8E4m3 | Self::Mxfp8 | Self::Nvfp4 | Self::Int4G32 => "uint8_t",
             Self::Int8 => "int8_t",
             Self::Int4G64 | Self::U32 => "uint32_t",
+            Self::I64 => "int64_t",
             Self::U64 => "uint64_t",
             Self::I32 => "int32_t",
         }
@@ -196,8 +209,10 @@ impl QuantEncoding {
             Self::Nvfp4 => "nvfp4",
             Self::Int4G32 => "int4_g32",
             Self::Int4G64 => "int4_g64",
+            Self::U16 => "u16",
             Self::I32 => "i32",
             Self::U32 => "u32",
+            Self::I64 => "i64",
             Self::U64 => "u64",
         }
     }

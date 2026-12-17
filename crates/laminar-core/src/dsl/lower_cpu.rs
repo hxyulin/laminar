@@ -883,7 +883,12 @@ fn emit_quant_gemv(
                  reinterpret_cast<const uint16_t*>(w) + static_cast<size_t>(row) * static_cast<size_t>(K),\n\
                  x_f32.data(), K)"
         }
-        QuantEncoding::F32 | QuantEncoding::I32 | QuantEncoding::U32 | QuantEncoding::U64 => {
+        QuantEncoding::F32
+        | QuantEncoding::U16
+        | QuantEncoding::I32
+        | QuantEncoding::U32
+        | QuantEncoding::I64
+        | QuantEncoding::U64 => {
             "simd_dot_f32(\n\
                  reinterpret_cast<const float*>(w) + static_cast<size_t>(row) * static_cast<size_t>(K),\n\
                  x_f32.data(), K)"

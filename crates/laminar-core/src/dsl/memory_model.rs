@@ -507,4 +507,173 @@ mod tests {
             .verify(&ops)
             .expect("disjoint zero -> barrier -> atomicAdd -> barrier -> read is race-free");
     }
+
+    #[test]
+    fn verifies_hc_prefill_mxfp8_double_buffered_pipeline() {
+        // Models `qwen4_hc_up_mix_from_hyper_prefill_mxfp8`:
+        // - `smem_a[0..2]` & `smem_sa` are pinned once before the 4-stream loop
+        // - `smem_b[0]` / `smem_b[1]` double-buffer weight tiles across streams
+        // - `smem_u` stages per-stream BF16 outputs before coalesced warp epilogue reads
+        let mut model = CtaMemoryModel::new();
+        let smem_a = model.add_region("smem_a", 0x0, 16_384);
+        let smem_b0 = model.add_region("smem_b0", 0x4000, 8_192);
+        let smem_b1 = model.add_region("smem_b1", 0x6000, 8_192);
+        let smem_u = model.add_region("smem_u", 0x8000, 9_216);
+
+        let ops = vec![
+            SyncOp::Access(SharedAccess {
+                label: "cp_async_a_pin".to_owned(),
+                region: smem_a,
+                kind: AccessKind::Write,
+                scope: AccessScope::DisjointPerLane,
+            }),
+            SyncOp::Access(SharedAccess {
+                label: "cp_async_b0_prefetch".to_owned(),
+                region: smem_b0,
+                kind: AccessKind::Write,
+                scope: AccessScope::DisjointPerLane,
+            }),
+            SyncOp::CtaBarrier,
+            SyncOp::Loop {
+                label: "hc_4stream_loop".to_owned(),
+                body: vec![
+                    SyncOp::Access(SharedAccess {
+                        label: "cp_async_b1_k1".to_owned(),
+                        region: smem_b1,
+                        kind: AccessKind::Write,
+                        scope: AccessScope::DisjointPerLane,
+                    }),
+                    SyncOp::Access(SharedAccess {
+                        label: "mma_read_a".to_owned(),
+                        region: smem_a,
+                        kind: AccessKind::Read,
+                        scope: AccessScope::CrossWarp,
+                    }),
+                    SyncOp::Access(SharedAccess {
+                        label: "mma_read_b0".to_owned(),
+                        region: smem_b0,
+                        kind: AccessKind::Read,
+                        scope: AccessScope::CrossWarp,
+                    }),
+                    SyncOp::CtaBarrier,
+                    SyncOp::Access(SharedAccess {
+                        label: "cp_async_b0_next".to_owned(),
+                        region: smem_b0,
+                        kind: AccessKind::Write,
+                        scope: AccessScope::DisjointPerLane,
+                    }),
+                    SyncOp::Access(SharedAccess {
+                        label: "mma_read_b1".to_owned(),
+                        region: smem_b1,
+                        kind: AccessKind::Read,
+                        scope: AccessScope::CrossWarp,
+                    }),
+                    SyncOp::Access(SharedAccess {
+                        label: "stage_smem_u".to_owned(),
+                        region: smem_u,
+                        kind: AccessKind::Write,
+                        scope: AccessScope::DisjointPerLane,
+                    }),
+                    SyncOp::CtaBarrier,
+                    SyncOp::Access(SharedAccess {
+                        label: "epilogue_read_u".to_owned(),
+                        region: smem_u,
+                        kind: AccessKind::Read,
+                        scope: AccessScope::CrossWarp,
+                    }),
+                    SyncOp::CtaBarrier,
+                ],
+            },
+        ];
+        model
+            .verify(&ops)
+            .expect("HC prefill MXFP8 double-buffered pipeline must verify race-free");
+    }
+
+    #[test]
+    fn verifies_grouped_nvfp4_experts_3stage_pipeline_and_epilogue() {
+        // Models `experts_nvfp4_tc_impl` / `experts_fp8_b128_grouped_impl`:
+        // 3-stage ring (`stage_cur`, `stage_next`, `stage_load`) + barrier before staging epilogue.
+        let mut model = CtaMemoryModel::new();
+        let stage0 = model.add_region("stage0", 0x0, 12_288);
+        let stage1 = model.add_region("stage1", 0x3000, 12_288);
+        let stage2 = model.add_region("stage2", 0x6000, 12_288);
+        let epilogue = model.add_region("staged_out", 0x0, 16_384);
+
+        let ops = vec![
+            SyncOp::Access(SharedAccess {
+                label: "prime_stage0".to_owned(),
+                region: stage0,
+                kind: AccessKind::Write,
+                scope: AccessScope::DisjointPerLane,
+            }),
+            SyncOp::Access(SharedAccess {
+                label: "prime_stage1".to_owned(),
+                region: stage1,
+                kind: AccessKind::Write,
+                scope: AccessScope::DisjointPerLane,
+            }),
+            SyncOp::Loop {
+                label: "k_chunks_ring".to_owned(),
+                body: vec![
+                    SyncOp::CtaBarrier,
+                    SyncOp::Access(SharedAccess {
+                        label: "load_stage2".to_owned(),
+                        region: stage2,
+                        kind: AccessKind::Write,
+                        scope: AccessScope::DisjointPerLane,
+                    }),
+                    SyncOp::Access(SharedAccess {
+                        label: "mma_read_stage0".to_owned(),
+                        region: stage0,
+                        kind: AccessKind::Read,
+                        scope: AccessScope::CrossWarp,
+                    }),
+                    SyncOp::CtaBarrier,
+                    SyncOp::Access(SharedAccess {
+                        label: "load_stage0".to_owned(),
+                        region: stage0,
+                        kind: AccessKind::Write,
+                        scope: AccessScope::DisjointPerLane,
+                    }),
+                    SyncOp::Access(SharedAccess {
+                        label: "mma_read_stage1".to_owned(),
+                        region: stage1,
+                        kind: AccessKind::Read,
+                        scope: AccessScope::CrossWarp,
+                    }),
+                    SyncOp::CtaBarrier,
+                    SyncOp::Access(SharedAccess {
+                        label: "load_stage1".to_owned(),
+                        region: stage1,
+                        kind: AccessKind::Write,
+                        scope: AccessScope::DisjointPerLane,
+                    }),
+                    SyncOp::Access(SharedAccess {
+                        label: "mma_read_stage2".to_owned(),
+                        region: stage2,
+                        kind: AccessKind::Read,
+                        scope: AccessScope::CrossWarp,
+                    }),
+                ],
+            },
+            SyncOp::CtaBarrier,
+            SyncOp::Access(SharedAccess {
+                label: "write_epilogue_smem".to_owned(),
+                region: epilogue,
+                kind: AccessKind::Write,
+                scope: AccessScope::DisjointPerLane,
+            }),
+            SyncOp::CtaBarrier,
+            SyncOp::Access(SharedAccess {
+                label: "coalesced_store_read".to_owned(),
+                region: epilogue,
+                kind: AccessKind::Read,
+                scope: AccessScope::CrossWarp,
+            }),
+        ];
+        model
+            .verify(&ops)
+            .expect("Grouped NVFP4/FP8 3-stage pipeline + SMEM epilogue must verify race-free");
+    }
 }

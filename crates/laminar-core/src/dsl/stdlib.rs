@@ -77,6 +77,18 @@ pub const STDLIB_SUITE_SOURCES: &[(&str, &str)] = &[
         "inkling2_decode.lam",
         include_str!("../../../../stdlib/inkling2_decode.lam"),
     ),
+    (
+        "qwen4_misc_vision.lam",
+        include_str!("../../../../stdlib/qwen4_misc_vision.lam"),
+    ),
+    (
+        "qwen4_experts.lam",
+        include_str!("../../../../stdlib/qwen4_experts.lam"),
+    ),
+    (
+        "qwen4_hc.lam",
+        include_str!("../../../../stdlib/qwen4_hc.lam"),
+    ),
 ];
 
 /// Environment variable specifying colon/semicolon-separated directories of external `*.lam`

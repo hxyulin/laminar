@@ -598,8 +598,10 @@ pub const fn encoding_to_dtype(enc: QuantEncoding) -> DType {
         QuantEncoding::Mxfp8 => DType::Mxfp8,
         QuantEncoding::Nvfp4 => DType::Nvfp4,
         QuantEncoding::Int4G32 | QuantEncoding::Int4G64 => DType::Int4,
+        QuantEncoding::U16 => DType::U16,
         QuantEncoding::I32 => DType::I32,
         QuantEncoding::U32 => DType::U32,
+        QuantEncoding::I64 => DType::I64,
         QuantEncoding::U64 => DType::U64,
     }
 }

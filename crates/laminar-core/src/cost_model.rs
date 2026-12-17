@@ -633,8 +633,10 @@ pub fn quant_encoding_bytes(enc: QuantEncoding, elems: usize) -> u64 {
         | QuantEncoding::F16
         | QuantEncoding::Fp8E4m3
         | QuantEncoding::Int8
+        | QuantEncoding::U16
         | QuantEncoding::I32
         | QuantEncoding::U32
+        | QuantEncoding::I64
         | QuantEncoding::U64 => 0,
     };
     payload.saturating_add(scales)

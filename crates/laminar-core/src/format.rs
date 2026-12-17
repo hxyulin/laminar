@@ -396,6 +396,11 @@ impl NumberFormat {
         bits: 4,
         signed: false,
     };
+    /// Unsigned 16-bit integer (`uint16_t`).
+    pub const U16: Self = Self::Int {
+        bits: 16,
+        signed: false,
+    };
     /// Signed 32-bit integer (`int32_t`).
     pub const I32: Self = Self::Int {
         bits: 32,
@@ -405,6 +410,11 @@ impl NumberFormat {
     pub const U32: Self = Self::Int {
         bits: 32,
         signed: false,
+    };
+    /// Signed 64-bit integer (`int64_t`).
+    pub const I64: Self = Self::Int {
+        bits: 64,
+        signed: true,
     };
     /// Unsigned 64-bit integer (`uint64_t`).
     pub const U64: Self = Self::Int {
@@ -467,8 +477,10 @@ impl NumberFormat {
             QuantEncoding::Nvfp4 => Self::FP4_E2M1,
             QuantEncoding::Int4G32 => Self::I4,
             QuantEncoding::Int4G64 => Self::U4,
+            QuantEncoding::U16 => Self::U16,
             QuantEncoding::I32 => Self::I32,
             QuantEncoding::U32 => Self::U32,
+            QuantEncoding::I64 => Self::I64,
             QuantEncoding::U64 => Self::U64,
         }
     }
@@ -484,7 +496,9 @@ impl NumberFormat {
             DType::Int8 => Self::I8,
             DType::Nvfp4 => Self::FP4_E2M1,
             DType::Int4 => Self::I4,
+            DType::U16 => Self::U16,
             DType::U32 => Self::U32,
+            DType::I64 => Self::I64,
             DType::U64 => Self::U64,
             DType::I32 => Self::I32,
         }
@@ -1470,8 +1484,10 @@ impl TensorFormat {
             QuantEncoding::Nvfp4 => Self::nvfp4(),
             QuantEncoding::Int4G32 => Self::q4_g32(),
             QuantEncoding::Int4G64 => Self::q4_g64(),
+            QuantEncoding::U16 => Self::dense(NumberFormat::U16),
             QuantEncoding::I32 => Self::dense(NumberFormat::I32),
             QuantEncoding::U32 => Self::dense(NumberFormat::U32),
+            QuantEncoding::I64 => Self::dense(NumberFormat::I64),
             QuantEncoding::U64 => Self::dense(NumberFormat::U64),
         }
     }
@@ -1488,7 +1504,9 @@ impl TensorFormat {
             DType::Mxfp8 => Self::mxfp8(),
             DType::Nvfp4 => Self::nvfp4(),
             DType::Int4 => Self::q4_g32(),
+            DType::U16 => Self::dense(NumberFormat::U16),
             DType::U32 => Self::dense(NumberFormat::U32),
+            DType::I64 => Self::dense(NumberFormat::I64),
             DType::U64 => Self::dense(NumberFormat::U64),
             DType::I32 => Self::dense(NumberFormat::I32),
         }

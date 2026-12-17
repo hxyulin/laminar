@@ -3724,7 +3724,11 @@ fn run_eval_graph(
         for desc in &mut train_res.graph.tensors {
             if !matches!(
                 desc.dtype,
-                graph::DType::U32 | graph::DType::I32 | graph::DType::U64
+                graph::DType::U16
+                    | graph::DType::U32
+                    | graph::DType::I32
+                    | graph::DType::I64
+                    | graph::DType::U64
             ) {
                 desc.dtype = graph::DType::F32;
             }
@@ -3739,7 +3743,11 @@ fn run_eval_graph(
         for desc in &mut fwd_eval.tensors {
             if !matches!(
                 desc.dtype,
-                graph::DType::U32 | graph::DType::I32 | graph::DType::U64
+                graph::DType::U16
+                    | graph::DType::U32
+                    | graph::DType::I32
+                    | graph::DType::I64
+                    | graph::DType::U64
             ) {
                 desc.dtype = graph::DType::F32;
             }

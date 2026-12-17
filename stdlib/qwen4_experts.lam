@@ -1,0 +1,460 @@
+#[doc("Qwen 4 kernel `qwen4_expert_group` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 1, max_spills = 0)]
+kernel qwen4_expert_group<N: dim = 1>(
+    weight topk_ids: Tensor<[N], i32>,
+    out perm: Tensor<[N], i32>,
+    out tiles: Tensor<[N], i32>,
+    out group_counts: Tensor<[N], i32>,
+    param pairs: i32,
+    param num_experts: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 1024,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_experts;
+    int4* tiles4 = reinterpret_cast<int4*>(tiles);
+    __shared__ int counts[kMaxExperts];
+    __shared__ int write_off[kMaxExperts];
+    __shared__ int warp_sums[32];
+
+    const int tid = threadIdx.x;
+    counts[tid] = 0;
+    __syncthreads();
+
+    for (int p = tid; p < pairs; p += kGroupThreads) {
+        const int e = topk_ids[p];
+        if (e >= 0 && e < num_experts) {
+            atomicAdd(&counts[e], 1);
+        }
+    }
+    __syncthreads();
+
+    const int cnt = tid < num_experts ? counts[tid] : 0;
+    const int tile_cnt = (cnt + kTileT - 1) / kTileT;
+    const int end_pos = block_scan_1024(cnt, warp_sums);
+    const int start_pos = end_pos - cnt;
+    if (tid < num_experts) {
+        write_off[tid] = start_pos;
+    }
+    const int end_tile = block_scan_1024(tile_cnt, warp_sums);
+    const int start_tile = end_tile - tile_cnt;
+
+    if (tid == num_experts - 1) {
+        group_counts[0] = end_tile;
+        group_counts[1] = end_pos;
+    }
+    if (tid < num_experts) {
+        for (int ti = 0; ti < tile_cnt; ++ti) {
+            tiles4[start_tile + ti] =
+                make_int4(tid, start_pos + ti * kTileT, min(kTileT, cnt - ti * kTileT), 0);
+        }
+    }
+    __syncthreads();
+
+    for (int p = tid; p < pairs; p += kGroupThreads) {
+        const int e = topk_ids[p];
+        if (e >= 0 && e < num_experts) {
+            const int dst = atomicAdd(&write_off[e], 1);
+            perm[dst] = p;
+        }
+    }"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_experts_gate_up_fp8_b128_grouped` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel qwen4_experts_gate_up_fp8_b128_grouped<N: dim = 1>(
+    weight x: Tensor<[N], bf16>,
+    weight gate_w: Tensor<[N], fp8_e4m3>,
+    weight gate_s: Tensor<[N], f32>,
+    weight up_w: Tensor<[N], fp8_e4m3>,
+    weight up_s: Tensor<[N], f32>,
+    out mid: Tensor<[N], bf16>,
+    weight perm: Tensor<[N], i32>,
+    weight tiles: Tensor<[N], i32>,
+    weight group_counts: Tensor<[N], i32>,
+    param inter: i32,
+    param hidden: i32,
+    param top_k: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_experts;
+    const int4* tiles4 = reinterpret_cast<const int4*>(tiles);
+    experts_fp8_b128_grouped_impl<true>(x, gate_w, gate_s, up_w, up_s, mid, perm, tiles4,
+                                        group_counts, inter, hidden, top_k);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_experts_down_fp8_b128_grouped` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel qwen4_experts_down_fp8_b128_grouped<N: dim = 1>(
+    weight mid: Tensor<[N], bf16>,
+    weight down_w: Tensor<[N], fp8_e4m3>,
+    weight down_s: Tensor<[N], f32>,
+    out down_pair: Tensor<[N], bf16>,
+    weight perm: Tensor<[N], i32>,
+    weight tiles: Tensor<[N], i32>,
+    weight group_counts: Tensor<[N], i32>,
+    param hidden: i32,
+    param inter: i32,
+    param top_k: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_experts;
+    const int4* tiles4 = reinterpret_cast<const int4*>(tiles);
+    experts_fp8_b128_grouped_impl<false>(mid, down_w, down_s, nullptr, nullptr, down_pair, perm,
+                                         tiles4, group_counts, hidden, inter, top_k);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_experts_gate_up_nvfp4_grouped` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel qwen4_experts_gate_up_nvfp4_grouped<N: dim = 1>(
+    weight x: Tensor<[N], bf16>,
+    weight gate_w: Tensor<[N], fp8_e4m3>,
+    weight gate_s: Tensor<[N], fp8_e4m3>,
+    weight gate_s2: Tensor<[N], f32>,
+    weight up_w: Tensor<[N], fp8_e4m3>,
+    weight up_s: Tensor<[N], fp8_e4m3>,
+    weight up_s2: Tensor<[N], f32>,
+    out mid: Tensor<[N], bf16>,
+    weight perm: Tensor<[N], i32>,
+    weight tiles: Tensor<[N], i32>,
+    weight group_counts: Tensor<[N], i32>,
+    param inter: i32,
+    param hidden: i32,
+    param top_k: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_experts;
+    const int4* tiles4 = reinterpret_cast<const int4*>(tiles);
+    experts_nvfp4_grouped_impl<true>(x, gate_w, gate_s, gate_s2, up_w, up_s, up_s2, mid, perm,
+                                     tiles4, group_counts, inter, hidden, top_k);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_experts_down_nvfp4_grouped` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel qwen4_experts_down_nvfp4_grouped<N: dim = 1>(
+    weight mid: Tensor<[N], bf16>,
+    weight down_w: Tensor<[N], fp8_e4m3>,
+    weight down_s: Tensor<[N], fp8_e4m3>,
+    weight down_s2: Tensor<[N], f32>,
+    out down_pair: Tensor<[N], bf16>,
+    weight perm: Tensor<[N], i32>,
+    weight tiles: Tensor<[N], i32>,
+    weight group_counts: Tensor<[N], i32>,
+    param hidden: i32,
+    param inter: i32,
+    param top_k: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_experts;
+    const int4* tiles4 = reinterpret_cast<const int4*>(tiles);
+    experts_nvfp4_grouped_impl<false>(mid, down_w, down_s, down_s2, nullptr, nullptr, nullptr,
+                                      down_pair, perm, tiles4, group_counts, hidden, inter, top_k);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_quantize_rows_nvfp4` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 1, max_spills = 0)]
+kernel qwen4_quantize_rows_nvfp4<N: dim = 1>(
+    weight x: Tensor<[N], bf16>,
+    param rows: i32,
+    param k: i32,
+    out values: Tensor<[N], fp8_e4m3>,
+    out scales: Tensor<[N], fp8_e4m3>,
+    out outer: Tensor<[N], f32>,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_experts;
+    pdl_trigger();
+    const int row = static_cast<int>(blockIdx.x) * 8 + (threadIdx.x >> 5);
+    if (row < rows) {
+#if SIPHON_SM89
+        (void)scales;
+        quantize_row_fp8_paired_sm89(x + static_cast<size_t>(row) * k, k,
+                                     values + static_cast<size_t>(row) * k, outer + row);
+#else
+        quantize_row_nvfp4<false>(x + static_cast<size_t>(row) * k, k,
+                                  values + static_cast<size_t>(row) * (k >> 1),
+                                  scales + static_cast<size_t>(row) * (k >> 4), outer + row);
+#endif
+    }"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_experts_gate_up_nvfp4_tc` migrated from Siphon CUDA into Laminar stdlib.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel qwen4_experts_gate_up_nvfp4_tc<N: dim = 1>(
+    act xq: Tensor<[N], fp8_e4m3>,
+    act xq_s: Tensor<[N], fp8_e4m3>,
+    act xq_outer: Tensor<[N], f32>,
+    weight gate_w: Tensor<[N], fp8_e4m3>,
+    weight gate_s: Tensor<[N], fp8_e4m3>,
+    weight gate_s2: Tensor<[N], f32>,
+    weight up_w: Tensor<[N], fp8_e4m3>,
+    weight up_s: Tensor<[N], fp8_e4m3>,
+    weight up_s2: Tensor<[N], f32>,
+    out mid: Tensor<[N], bf16>,
+    weight perm: Tensor<[N], i32>,
+    weight tiles: Tensor<[N], i32>,
+    weight group_counts: Tensor<[N], i32>,
+    param inter: i32,
+    param hidden: i32,
+    param top_k: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        body r#"    using namespace siphon_qwen4_experts;
+    const int4* tiles4 = reinterpret_cast<const int4*>(tiles);
+#if !SIPHON_SM89
+    experts_nvfp4_tc_impl<true>(xq, xq_s, xq_outer, gate_w, gate_s, gate_s2, up_w, up_s, up_s2, mid,
+                                perm, tiles4, group_counts, inter, hidden, top_k);
+#else
+    (void)xq_s;
+    experts_nvfp4_sm89_tc_impl<true>(xq, xq_outer, gate_w, gate_s, gate_s2, up_w, up_s, up_s2, mid,
+                                     perm, tiles4, group_counts, inter, hidden, top_k);
+#endif"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_experts_down_nvfp4_tc` migrated from Siphon CUDA into Laminar stdlib.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel qwen4_experts_down_nvfp4_tc<N: dim = 1>(
+    act mid_q: Tensor<[N], fp8_e4m3>,
+    act mid_s: Tensor<[N], fp8_e4m3>,
+    act mid_outer: Tensor<[N], f32>,
+    weight down_w: Tensor<[N], fp8_e4m3>,
+    weight down_s: Tensor<[N], fp8_e4m3>,
+    weight down_s2: Tensor<[N], f32>,
+    out down_pair: Tensor<[N], bf16>,
+    weight perm: Tensor<[N], i32>,
+    weight tiles: Tensor<[N], i32>,
+    weight group_counts: Tensor<[N], i32>,
+    param hidden: i32,
+    param inter: i32,
+    param top_k: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        body r#"    using namespace siphon_qwen4_experts;
+    const int4* tiles4 = reinterpret_cast<const int4*>(tiles);
+#if !SIPHON_SM89
+    experts_nvfp4_tc_impl<false>(mid_q, mid_s, mid_outer, down_w, down_s, down_s2, nullptr, nullptr,
+                                 nullptr, down_pair, perm, tiles4, group_counts, hidden, inter,
+                                 top_k);
+#else
+    (void)mid_s;
+    experts_nvfp4_sm89_tc_impl<false>(mid_q, mid_outer, down_w, down_s, down_s2, nullptr, nullptr,
+                                      nullptr, down_pair, perm, tiles4, group_counts, hidden, inter,
+                                      top_k);
+#endif"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_experts_combine_shared` migrated from Siphon CUDA into Laminar stdlib.")]
+#[pdl(wait_after_preload = false, trigger = early_stage(0))]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_experts_combine_shared<N: dim = 1>(
+    act down_pair: Tensor<[N], bf16>,
+    act topk_weights: Tensor<[N], f32>,
+    act shared_out: Tensor<[N], bf16>,
+    act shared_gate: Tensor<[N], bf16>,
+    out out: Tensor<[N], bf16>,
+    param rows: i32,
+    param top_k: i32,
+    param hidden: i32,
+    param width: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        body r#"    using namespace siphon_qwen4_experts;
+    pdl_wait();
+    pdl_trigger();
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+
+    const float sg = sigmoidf_fast(bf16_to_f32(shared_gate[r]));
+    const int vec8 = width >> 3;
+    const uint4* sh_v4 =
+        reinterpret_cast<const uint4*>(shared_out + static_cast<size_t>(r) * hidden);
+    uint4* out_v4 = reinterpret_cast<uint4*>(out + static_cast<size_t>(r) * hidden);
+    const size_t row_pair_base = static_cast<size_t>(r) * top_k;
+
+    for (int i = threadIdx.x; i < vec8; i += blockDim.x) {
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+        for (int slot = 0; slot < top_k; ++slot) {
+            const float w = topk_weights[row_pair_base + slot];
+            const uint4 dp = reinterpret_cast<const uint4*>(
+                down_pair + (row_pair_base + slot) * width)[i];
+            a0 = fmaf(bf16_lo(dp.x), w, a0);
+            a1 = fmaf(bf16_hi(dp.x), w, a1);
+            a2 = fmaf(bf16_lo(dp.y), w, a2);
+            a3 = fmaf(bf16_hi(dp.y), w, a3);
+            a4 = fmaf(bf16_lo(dp.z), w, a4);
+            a5 = fmaf(bf16_hi(dp.z), w, a5);
+            a6 = fmaf(bf16_lo(dp.w), w, a6);
+            a7 = fmaf(bf16_hi(dp.w), w, a7);
+        }
+        const uint4 sh = sh_v4[i];
+        uint4 res;
+        res.x = pack_bf16x2_f32(fmaf(sg, bf16_lo(sh.x), a0), fmaf(sg, bf16_hi(sh.x), a1));
+        res.y = pack_bf16x2_f32(fmaf(sg, bf16_lo(sh.y), a2), fmaf(sg, bf16_hi(sh.y), a3));
+        res.z = pack_bf16x2_f32(fmaf(sg, bf16_lo(sh.z), a4), fmaf(sg, bf16_hi(sh.z), a5));
+        res.w = pack_bf16x2_f32(fmaf(sg, bf16_lo(sh.w), a6), fmaf(sg, bf16_hi(sh.w), a7));
+        out_v4[i] = res;
+    }"#;
+    }
+}
