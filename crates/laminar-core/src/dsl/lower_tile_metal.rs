@@ -93,6 +93,7 @@ pub fn emit_tile_program_metal(
     sig_params.push("uint3 tgid [[threadgroup_position_in_grid]]".to_owned());
     sig_params.push("uint3 grid_size [[threadgroups_per_grid]]".to_owned());
     sig_params.push("uint tid [[thread_index_in_threadgroup]]".to_owned());
+    sig_params.push("uint3 tpg_v [[threads_per_threadgroup]]".to_owned());
     if has_reduce && sgs > 1 {
         sig_params.push("uint sg [[simdgroup_index_in_threadgroup]]".to_owned());
         sig_params.push("uint lane [[thread_index_in_simdgroup]]".to_owned());
@@ -105,8 +106,15 @@ pub fn emit_tile_program_metal(
     );
     let _ = writeln!(out, "    constexpr int kThreads = {threads};");
     let _ = writeln!(out, "    const int tid_i = int(tid);");
+    let _ = writeln!(out, "    const uint tpg = tpg_v.x;");
+    let _ = writeln!(out, "    const int _tpg = int(tpg);");
+    let _ = writeln!(out, "    (void)kThreads; (void)_tpg;");
     if has_reduce && sgs > 1 {
         let _ = writeln!(out, "    constexpr uint kSgs = {sgs}u;");
+        let _ = writeln!(
+            out,
+            "    const uint _active_sgs = min(kSgs, (tpg + 31u) >> 5);"
+        );
         let _ = writeln!(out, "    threadgroup float tile_tg[kSgs];");
     }
 
@@ -203,7 +211,7 @@ impl MetalLowerCtx<'_> {
         if fast_vec > 1 {
             let _ = writeln!(
                 out,
-                "    if (width_val == {fast_width} && ({align_cond})) {{"
+                "    if (width_val == {fast_width} && _tpg == kThreads && ({align_cond})) {{"
             );
             let mut red_id = 0usize;
             for stmt in &self.spec.stmts {
@@ -247,11 +255,11 @@ impl MetalLowerCtx<'_> {
             );
             let _ = writeln!(
                 out,
-                "        const long _tile_stride = long(grid_size.x) * long(kThreads);"
+                "        const long _tile_stride = long(grid_size.x) * long(_tpg);"
             );
             let _ = writeln!(
                 out,
-                "        for (long _vi = long(tgid.x) * long(kThreads) + long(tid_i); _vi < _tile_vec_n; _vi += _tile_stride) {{"
+                "        for (long _vi = long(tgid.x) * long(_tpg) + long(tid_i); _vi < _tile_vec_n; _vi += _tile_stride) {{"
             );
             let mut red_id = 0usize;
             for stmt in &self.spec.stmts {
@@ -271,11 +279,11 @@ impl MetalLowerCtx<'_> {
         }
         let _ = writeln!(
             out,
-            "    const long _tile_stride = long(grid_size.x) * long(kThreads);"
+            "    const long _tile_stride = long(grid_size.x) * long(_tpg);"
         );
         let _ = writeln!(
             out,
-            "    for (long _e = long(tgid.x) * long(kThreads) + long(tid_i); _e < _tile_total_elems; _e += _tile_stride) {{"
+            "    for (long _e = long(tgid.x) * long(_tpg) + long(tid_i); _e < _tile_total_elems; _e += _tile_stride) {{"
         );
         let mut red_id = 0usize;
         for stmt in &self.spec.stmts {
@@ -405,7 +413,7 @@ impl MetalLowerCtx<'_> {
 
                 let _ = writeln!(
                     out,
-                    "{indent}for (int {iter_var} = tid_i; {iter_var} < {loop_limit}; {iter_var} += kThreads) {{"
+                    "{indent}for (int {iter_var} = tid_i; {iter_var} < {loop_limit}; {iter_var} += _tpg) {{"
                 );
                 let inner_ind = format!("{indent}    ");
                 self.emit_rematerialized_vars(
@@ -496,7 +504,7 @@ impl MetalLowerCtx<'_> {
                 }
                 let _ = writeln!(
                     out,
-                    "{indent}for (int {iter_var} = tid_i; {iter_var} < {loop_limit}; {iter_var} += kThreads) {{"
+                    "{indent}for (int {iter_var} = tid_i; {iter_var} < {loop_limit}; {iter_var} += _tpg) {{"
                 );
                 let inner_ind = format!("{indent}    ");
                 self.emit_rematerialized_vars(
@@ -1083,7 +1091,7 @@ impl MetalLowerCtx<'_> {
             );
             let _ = writeln!(
                 out,
-                "{indent}float _tot_{id} = {simd_fn}((lane < kSgs) ? tile_tg[lane] : {identity});"
+                "{indent}float _tot_{id} = {simd_fn}((lane < _active_sgs) ? tile_tg[lane] : {identity});"
             );
             if self.need_trailing_barrier {
                 let _ = writeln!(

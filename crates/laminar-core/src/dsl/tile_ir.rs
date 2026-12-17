@@ -1560,6 +1560,446 @@ impl TileProgramSpec {
         }
     }
 
+    /// Constructs the exact-ABI LayerNorm [`TileProgramSpec`] (`x, weight, [bias], out, num_rows, hidden, eps`).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Constructs exact-ABI LayerNorm TileProgramSpec with optional bias."
+    )]
+    #[must_use]
+    pub fn layer_norm(has_bias: bool, act_enc: QuantEncoding) -> Self {
+        let mut params = vec![
+            TileParam::Buffer {
+                name: "x".to_owned(),
+                role: ArgRole::ActivationIn,
+                encoding: act_enc,
+                read_only: true,
+                layout: MemLayout::RowMajor,
+                shape: None,
+            },
+            TileParam::Buffer {
+                name: "weight".to_owned(),
+                role: ArgRole::ReadOnlyWeight,
+                encoding: act_enc,
+                read_only: true,
+                layout: MemLayout::RowMajor,
+                shape: None,
+            },
+        ];
+        if has_bias {
+            params.push(TileParam::Buffer {
+                name: "bias".to_owned(),
+                role: ArgRole::ReadOnlyWeight,
+                encoding: act_enc,
+                read_only: true,
+                layout: MemLayout::RowMajor,
+                shape: None,
+            });
+        }
+        params.extend([
+            TileParam::Buffer {
+                name: "out".to_owned(),
+                role: ArgRole::Output,
+                encoding: act_enc,
+                read_only: false,
+                layout: MemLayout::RowMajor,
+                shape: None,
+            },
+            TileParam::Scalar {
+                name: "num_rows".to_owned(),
+                encoding: QuantEncoding::I32,
+            },
+            TileParam::Scalar {
+                name: "hidden".to_owned(),
+                encoding: QuantEncoding::I32,
+            },
+            TileParam::Scalar {
+                name: "eps".to_owned(),
+                encoding: QuantEncoding::F32,
+            },
+        ]);
+        let row_base = IndexExpr::mul_expr(IndexExpr::Row, IndexExpr::Param("hidden".to_owned()));
+        let normed = TileExpr::binary(
+            TileBinaryOp::Mul,
+            TileExpr::binary(
+                TileBinaryOp::Mul,
+                TileExpr::binary(
+                    TileBinaryOp::Sub,
+                    TileExpr::Var("xv".to_owned()),
+                    TileExpr::Var("mu".to_owned()),
+                ),
+                TileExpr::Var("inv".to_owned()),
+            ),
+            TileExpr::Var("wt".to_owned()),
+        );
+        let out_expr = if has_bias {
+            TileExpr::binary(TileBinaryOp::Add, normed, TileExpr::Var("bv".to_owned()))
+        } else {
+            normed
+        };
+        let mut stmts = vec![
+            TileStmt::Let {
+                name: "wt".to_owned(),
+                mutable: false,
+                expr: TileExpr::load_tile("weight", IndexExpr::Const(0)),
+            },
+            TileStmt::Let {
+                name: "xv".to_owned(),
+                mutable: false,
+                expr: TileExpr::load_tile("x", row_base.clone()),
+            },
+            TileStmt::Let {
+                name: "mu".to_owned(),
+                mutable: false,
+                expr: TileExpr::mean(TileExpr::Var("xv".to_owned())),
+            },
+            TileStmt::Let {
+                name: "m2".to_owned(),
+                mutable: false,
+                expr: TileExpr::mean(TileExpr::binary(
+                    TileBinaryOp::Mul,
+                    TileExpr::Var("xv".to_owned()),
+                    TileExpr::Var("xv".to_owned()),
+                )),
+            },
+            TileStmt::Let {
+                name: "inv".to_owned(),
+                mutable: false,
+                expr: TileExpr::unary(
+                    TileUnaryOp::Rsqrt,
+                    TileExpr::binary(
+                        TileBinaryOp::Add,
+                        TileExpr::binary(
+                            TileBinaryOp::Max,
+                            TileExpr::binary(
+                                TileBinaryOp::Sub,
+                                TileExpr::Var("m2".to_owned()),
+                                TileExpr::binary(
+                                    TileBinaryOp::Mul,
+                                    TileExpr::Var("mu".to_owned()),
+                                    TileExpr::Var("mu".to_owned()),
+                                ),
+                            ),
+                            TileExpr::ConstF32(0.0),
+                        ),
+                        TileExpr::Param("eps".to_owned()),
+                    ),
+                ),
+            },
+        ];
+        if has_bias {
+            stmts.push(TileStmt::Let {
+                name: "bv".to_owned(),
+                mutable: false,
+                expr: TileExpr::load_tile("bias", IndexExpr::Const(0)),
+            });
+        }
+        stmts.push(TileStmt::Store {
+            buf: "out".to_owned(),
+            base: row_base,
+            value: out_expr,
+            op: TileStoreOp::Assign,
+        });
+        Self {
+            params,
+            domain: TileDomain::RowParallel {
+                rows: IndexExpr::Param("num_rows".to_owned()),
+                width: IndexExpr::Param("hidden".to_owned()),
+            },
+            stmts,
+        }
+    }
+
+    /// Constructs the exact-ABI Softmax forward (`x, out, num_rows, cols`) or backward
+    /// (`d_y, y, d_x, num_rows, cols`) [`TileProgramSpec`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Constructs exact-ABI Softmax forward and backward TileProgramSpec descriptors."
+    )]
+    #[must_use]
+    pub fn softmax(backward: bool, act_enc: QuantEncoding) -> Self {
+        let row_base = IndexExpr::mul_expr(IndexExpr::Row, IndexExpr::Param("cols".to_owned()));
+        if backward {
+            Self {
+                params: vec![
+                    TileParam::Buffer {
+                        name: "d_y".to_owned(),
+                        role: ArgRole::ActivationIn,
+                        encoding: act_enc,
+                        read_only: true,
+                        layout: MemLayout::RowMajor,
+                        shape: None,
+                    },
+                    TileParam::Buffer {
+                        name: "y".to_owned(),
+                        role: ArgRole::ActivationIn,
+                        encoding: act_enc,
+                        read_only: true,
+                        layout: MemLayout::RowMajor,
+                        shape: None,
+                    },
+                    TileParam::Buffer {
+                        name: "d_x".to_owned(),
+                        role: ArgRole::Output,
+                        encoding: act_enc,
+                        read_only: false,
+                        layout: MemLayout::RowMajor,
+                        shape: None,
+                    },
+                    TileParam::Scalar {
+                        name: "num_rows".to_owned(),
+                        encoding: QuantEncoding::I32,
+                    },
+                    TileParam::Scalar {
+                        name: "cols".to_owned(),
+                        encoding: QuantEncoding::I32,
+                    },
+                ],
+                domain: TileDomain::RowParallel {
+                    rows: IndexExpr::Param("num_rows".to_owned()),
+                    width: IndexExpr::Param("cols".to_owned()),
+                },
+                stmts: vec![
+                    TileStmt::Let {
+                        name: "dy".to_owned(),
+                        mutable: false,
+                        expr: TileExpr::load_tile("d_y", row_base.clone()),
+                    },
+                    TileStmt::Let {
+                        name: "yv".to_owned(),
+                        mutable: false,
+                        expr: TileExpr::load_tile("y", row_base.clone()),
+                    },
+                    TileStmt::Let {
+                        name: "row_dot".to_owned(),
+                        mutable: false,
+                        expr: TileExpr::reduce(
+                            TileReduceKind::Sum,
+                            TileExpr::binary(
+                                TileBinaryOp::Mul,
+                                TileExpr::Var("dy".to_owned()),
+                                TileExpr::Var("yv".to_owned()),
+                            ),
+                        ),
+                    },
+                    TileStmt::Store {
+                        buf: "d_x".to_owned(),
+                        base: row_base,
+                        value: TileExpr::binary(
+                            TileBinaryOp::Mul,
+                            TileExpr::Var("yv".to_owned()),
+                            TileExpr::binary(
+                                TileBinaryOp::Sub,
+                                TileExpr::Var("dy".to_owned()),
+                                TileExpr::Var("row_dot".to_owned()),
+                            ),
+                        ),
+                        op: TileStoreOp::Assign,
+                    },
+                ],
+            }
+        } else {
+            Self {
+                params: vec![
+                    TileParam::Buffer {
+                        name: "x".to_owned(),
+                        role: ArgRole::ActivationIn,
+                        encoding: act_enc,
+                        read_only: true,
+                        layout: MemLayout::RowMajor,
+                        shape: None,
+                    },
+                    TileParam::Buffer {
+                        name: "out".to_owned(),
+                        role: ArgRole::Output,
+                        encoding: act_enc,
+                        read_only: false,
+                        layout: MemLayout::RowMajor,
+                        shape: None,
+                    },
+                    TileParam::Scalar {
+                        name: "num_rows".to_owned(),
+                        encoding: QuantEncoding::I32,
+                    },
+                    TileParam::Scalar {
+                        name: "cols".to_owned(),
+                        encoding: QuantEncoding::I32,
+                    },
+                ],
+                domain: TileDomain::RowParallel {
+                    rows: IndexExpr::Param("num_rows".to_owned()),
+                    width: IndexExpr::Param("cols".to_owned()),
+                },
+                stmts: vec![
+                    TileStmt::Let {
+                        name: "xv".to_owned(),
+                        mutable: false,
+                        expr: TileExpr::load_tile("x", row_base.clone()),
+                    },
+                    TileStmt::Let {
+                        name: "row_max".to_owned(),
+                        mutable: false,
+                        expr: TileExpr::reduce(TileReduceKind::Max, TileExpr::Var("xv".to_owned())),
+                    },
+                    TileStmt::Let {
+                        name: "ex".to_owned(),
+                        mutable: false,
+                        expr: TileExpr::unary(
+                            TileUnaryOp::Exp,
+                            TileExpr::binary(
+                                TileBinaryOp::Sub,
+                                TileExpr::Var("xv".to_owned()),
+                                TileExpr::Var("row_max".to_owned()),
+                            ),
+                        ),
+                    },
+                    TileStmt::Let {
+                        name: "inv".to_owned(),
+                        mutable: false,
+                        expr: TileExpr::binary(
+                            TileBinaryOp::Div,
+                            TileExpr::ConstF32(1.0),
+                            TileExpr::binary(
+                                TileBinaryOp::Max,
+                                TileExpr::reduce(
+                                    TileReduceKind::Sum,
+                                    TileExpr::Var("ex".to_owned()),
+                                ),
+                                TileExpr::ConstF32(1e-30),
+                            ),
+                        ),
+                    },
+                    TileStmt::Store {
+                        buf: "out".to_owned(),
+                        base: row_base,
+                        value: TileExpr::binary(
+                            TileBinaryOp::Mul,
+                            TileExpr::Var("ex".to_owned()),
+                            TileExpr::Var("inv".to_owned()),
+                        ),
+                        op: TileStoreOp::Assign,
+                    },
+                ],
+            }
+        }
+    }
+
+    /// Converts a [`crate::dsl::spec::PointwiseStep`] DAG into an exact-ABI `ElementParallel`
+    /// [`TileProgramSpec`] (`in_0..in_{N-1}, out_0..out_{M-1}, num_elems`) whenever all micro-ops
+    /// map cleanly onto [`TileExpr`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Maps all TileExpr-expressible PointwiseOp micro-ops to an ElementParallel TileProgramSpec."
+    )]
+    #[must_use]
+    pub fn try_from_pointwise(
+        num_inputs: usize,
+        steps: &[crate::graph::PointwiseStep],
+        output_steps: &[usize],
+        act_enc: QuantEncoding,
+    ) -> Option<Self> {
+        use crate::graph::PointwiseOp;
+        let mut params = Vec::with_capacity(num_inputs + output_steps.len() + 1);
+        let mut stmts = Vec::with_capacity(num_inputs + steps.len() + output_steps.len());
+        for i in 0..num_inputs {
+            let name = format!("in_{i}");
+            params.push(TileParam::Buffer {
+                name: name.clone(),
+                role: ArgRole::ActivationIn,
+                encoding: act_enc,
+                read_only: true,
+                layout: MemLayout::RowMajor,
+                shape: None,
+            });
+            stmts.push(TileStmt::Let {
+                name: format!("v{i}"),
+                mutable: false,
+                expr: TileExpr::load_tile(name, IndexExpr::Const(0)),
+            });
+        }
+        for o in 0..output_steps.len() {
+            params.push(TileParam::Buffer {
+                name: format!("out_{o}"),
+                role: ArgRole::Output,
+                encoding: act_enc,
+                read_only: false,
+                layout: MemLayout::RowMajor,
+                shape: None,
+            });
+        }
+        params.push(TileParam::Scalar {
+            name: "num_elems".to_owned(),
+            encoding: QuantEncoding::I32,
+        });
+        for (si, step) in steps.iter().enumerate() {
+            let vid = num_inputs + si;
+            let arg = |idx: usize| TileExpr::Var(format!("v{}", step.args[idx]));
+            let expr = match step.op {
+                PointwiseOp::Neg => TileExpr::unary(TileUnaryOp::Neg, arg(0)),
+                PointwiseOp::Abs => TileExpr::unary(TileUnaryOp::Abs, arg(0)),
+                PointwiseOp::Exp => TileExpr::unary(TileUnaryOp::Exp, arg(0)),
+                PointwiseOp::Sqrt => TileExpr::unary(TileUnaryOp::Sqrt, arg(0)),
+                PointwiseOp::Rsqrt => TileExpr::unary(TileUnaryOp::Rsqrt, arg(0)),
+                PointwiseOp::Tanh => TileExpr::unary(TileUnaryOp::Tanh, arg(0)),
+                PointwiseOp::Sigmoid => TileExpr::unary(TileUnaryOp::Sigmoid, arg(0)),
+                PointwiseOp::Relu => {
+                    TileExpr::binary(TileBinaryOp::Max, arg(0), TileExpr::ConstF32(0.0))
+                }
+                PointwiseOp::Relu2 => TileExpr::unary(TileUnaryOp::Relu2, arg(0)),
+                PointwiseOp::Silu => TileExpr::unary(TileUnaryOp::Silu, arg(0)),
+                PointwiseOp::Gelu => TileExpr::unary(TileUnaryOp::GeluTanh, arg(0)),
+                PointwiseOp::Square => TileExpr::binary(TileBinaryOp::Mul, arg(0), arg(0)),
+                PointwiseOp::Recip => {
+                    TileExpr::binary(TileBinaryOp::Div, TileExpr::ConstF32(1.0), arg(0))
+                }
+                PointwiseOp::Scale(c) => {
+                    TileExpr::binary(TileBinaryOp::Mul, arg(0), TileExpr::ConstF32(c))
+                }
+                PointwiseOp::AddScalar(c) => {
+                    TileExpr::binary(TileBinaryOp::Add, arg(0), TileExpr::ConstF32(c))
+                }
+                PointwiseOp::Clamp { min, max } => TileExpr::binary(
+                    TileBinaryOp::Min,
+                    TileExpr::binary(TileBinaryOp::Max, arg(0), TileExpr::ConstF32(min)),
+                    TileExpr::ConstF32(max),
+                ),
+                PointwiseOp::Cast(_) => arg(0),
+                PointwiseOp::Add => TileExpr::binary(TileBinaryOp::Add, arg(0), arg(1)),
+                PointwiseOp::Sub => TileExpr::binary(TileBinaryOp::Sub, arg(0), arg(1)),
+                PointwiseOp::Mul => TileExpr::binary(TileBinaryOp::Mul, arg(0), arg(1)),
+                PointwiseOp::Div => TileExpr::binary(TileBinaryOp::Div, arg(0), arg(1)),
+                PointwiseOp::Max => TileExpr::binary(TileBinaryOp::Max, arg(0), arg(1)),
+                PointwiseOp::Min => TileExpr::binary(TileBinaryOp::Min, arg(0), arg(1)),
+                PointwiseOp::Log
+                | PointwiseOp::Sin
+                | PointwiseOp::Cos
+                | PointwiseOp::LeakyRelu(_)
+                | PointwiseOp::Pow
+                | PointwiseOp::Where => return None,
+            };
+            stmts.push(TileStmt::Let {
+                name: format!("v{vid}"),
+                mutable: false,
+                expr,
+            });
+        }
+        for (oi, &ostep) in output_steps.iter().enumerate() {
+            let vid = num_inputs + ostep;
+            stmts.push(TileStmt::Store {
+                buf: format!("out_{oi}"),
+                base: IndexExpr::Const(0),
+                value: TileExpr::Var(format!("v{vid}")),
+                op: TileStoreOp::Assign,
+            });
+        }
+        Some(Self {
+            params,
+            domain: TileDomain::ElementParallel {
+                count: IndexExpr::Param("num_elems".to_owned()),
+            },
+            stmts,
+        })
+    }
+
     /// Synthesizes a smart default [`TileSchedule`] when a `.lam` `tile_program` omits `schedule { ... }`.
     #[must_use]
     pub fn default_schedule(&self, pdl: PdlPolicy, occupancy: OccupancyContract) -> TileSchedule {

@@ -1,0 +1,445 @@
+//! Kernel listing, lowering (`emit`), validation (`check`), formatting (`fmt`),
+//! Rust binding generation (`bindgen`), bundle builds (`build`), recipes, and stdlib export.
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context as _, bail, ensure};
+use clap::{Arg, ArgAction, Command, ValueHint, value_parser};
+use laminar_core::{
+    RecipeSet, TargetSpec,
+    codegen_rust::{HostCodegenTarget, emit_rust_bindings},
+    dsl::{KernelStdlib, TargetArch},
+    graph,
+    lang::{
+        LamModule, format_lam_module, lower_checked_graph_to_ir, parse_lam_module, typecheck_module,
+    },
+};
+
+use super::{load_program, load_recipe_context, parse_lam_module_file, parse_lam_modules};
+
+pub(crate) fn recipes_command() -> Command {
+    Command::new("recipes")
+        .about("Inspect built-in machine-specific schedule recipes and layered user overrides")
+        .arg(Arg::new("target").long("target").value_name("PRESET").help(
+            "Filter recipes to those matching a specific target preset (e.g. rtx3090, h100-sxm)",
+        ))
+        .arg(
+            Arg::new("recipe")
+                .long("recipe")
+                .value_name("FILE")
+                .value_hint(ValueHint::FilePath)
+                .value_parser(value_parser!(PathBuf))
+                .action(ArgAction::Append)
+                .help("Layer custom JSON override recipe file(s)"),
+        )
+        .arg(
+            Arg::new("json")
+                .long("json")
+                .action(ArgAction::SetTrue)
+                .help("Emit full RecipeSet JSON (suitable as a starter override template)"),
+        )
+}
+
+pub(crate) fn run_list(stdlib: &KernelStdlib) {
+    println!(
+        "Laminar Tile-Schedule DSL KernelStdlib ({} programs):",
+        stdlib.len()
+    );
+    println!(
+        "  {:<46} {:<18} {:<10} {:<5} {:<8}  description",
+        "name", "op", "encoding", "pdl", "origin"
+    );
+    for entry in stdlib.entries() {
+        let p = &entry.program;
+        println!(
+            "  {:<46} {:<18} {:<10} {:<5} {:<8}  {}",
+            p.name,
+            p.body.kind_name(),
+            p.body.primary_encoding().short_name(),
+            if p.schedule.pdl.enabled { "yes" } else { "no" },
+            entry.origin.as_str(),
+            p.description,
+        );
+    }
+    println!();
+    println!("Supported target architectures (--arch):");
+    for arch in TargetArch::ALL {
+        let smem = arch
+            .max_smem_bytes()
+            .map_or_else(|| "host".to_owned(), |b| format!("{} KiB", b / 1024));
+        println!(
+            "  {:<14} ext=.{:<5} smem={}",
+            arch.as_str(),
+            arch.file_ext(),
+            smem
+        );
+    }
+}
+
+pub(crate) fn run_recipes(
+    target_preset: Option<&str>,
+    recipe_files: &[PathBuf],
+    json: bool,
+) -> anyhow::Result<()> {
+    let mut recipes = RecipeSet::builtin();
+    for path in recipe_files {
+        recipes = recipes.with_overrides(RecipeSet::from_file(path)?);
+    }
+    if let Some(preset) = target_preset {
+        let target = TargetSpec::from_preset(preset)
+            .ok_or_else(|| anyhow::anyhow!("unknown target preset `{preset}`"))?;
+        recipes.recipes.retain(|e| {
+            let tid_ok = e
+                .match_rule
+                .target_id
+                .as_deref()
+                .is_none_or(|t| t.eq_ignore_ascii_case(&target.id));
+            let arch_ok = e.match_rule.arch.is_none_or(|a| a == target.arch);
+            tid_ok && arch_ok
+        });
+    }
+    if json {
+        println!("{}", recipes.to_json_pretty()?);
+    } else {
+        println!(
+            "{:<28} {:<12} {:<10} {:<24} NOTES",
+            "RECIPE ID", "ARCH", "PRIORITY", "TARGET"
+        );
+        for r in &recipes.recipes {
+            let arch = r
+                .match_rule
+                .arch
+                .map_or_else(|| "*".to_owned(), |a| a.to_string());
+            let target = r.match_rule.target_id.as_deref().unwrap_or("*");
+            println!(
+                "{:<28} {:<12} {:<10} {:<24} {}",
+                r.id, arch, r.priority, target, r.notes
+            );
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI emit handler accepts target/recipe override parameters alongside output flags."
+)]
+pub(crate) fn run_emit(
+    stdlib: &KernelStdlib,
+    spec: &str,
+    arch: TargetArch,
+    target_preset: Option<&str>,
+    recipe_files: &[PathBuf],
+    kernel_name: Option<&str>,
+    out_path: Option<&Path>,
+    adapt: bool,
+    json: bool,
+) -> anyhow::Result<()> {
+    let mut program = load_program(stdlib, spec, kernel_name)?;
+    if let Some((target, recipes)) = load_recipe_context(arch, target_preset, recipe_files)?
+        && let Some(applied_id) = recipes.apply_to_program(&target, &mut program)
+    {
+        eprintln!("applied recipe `{applied_id}` for target `{}`", target.id);
+    } else if adapt {
+        program = program.adapted_for(arch);
+    }
+    let emitted = program.emit(arch)?;
+    let payload = if json {
+        serde_json::to_string_pretty(&emitted).context("serializing EmittedKernelSource to JSON")?
+    } else {
+        emitted.source.clone()
+    };
+
+    if let Some(path) = out_path {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("creating parent directory {}", parent.display()))?;
+        }
+        fs::write(path, &payload)
+            .with_context(|| format!("writing emitted kernel to {}", path.display()))?;
+        eprintln!(
+            "wrote {} ({}, entry={}, grid={:?}, block={:?}, smem={}B, pdl_safe={})",
+            path.display(),
+            emitted.arch,
+            emitted.entry_symbol,
+            emitted.launch_grid,
+            emitted.launch_block,
+            emitted.dynamic_smem_bytes,
+            emitted.pdl_safe,
+        );
+    } else {
+        print!("{payload}");
+        if !payload.ends_with('\n') {
+            println!();
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn run_check(
+    stdlib: &KernelStdlib,
+    specs: &[String],
+    arch: Option<TargetArch>,
+) -> anyhow::Result<()> {
+    for spec in specs {
+        let path = Path::new(spec);
+        let module = if path.is_file() {
+            let parsed = parse_lam_module_file(path)?;
+            ensure!(
+                !parsed.kernels.is_empty() || !parsed.graphs.is_empty(),
+                "{}: file contains no `kernel` or `graph` definitions",
+                path.display()
+            );
+            parsed
+        } else if let Some(prog) = stdlib.get(spec) {
+            LamModule {
+                preludes: Vec::new(),
+                kernels: vec![prog.clone()],
+                graphs: Vec::new(),
+            }
+        } else {
+            bail!(
+                "unknown stdlib kernel or missing .lam file {spec:?}; run `laminar list` to see available programs"
+            );
+        };
+
+        let checked_graphs = typecheck_module(&module)?;
+
+        for program in &module.kernels {
+            if let Some(target_arch) = arch {
+                program.validate(target_arch)?;
+                let smem = program.schedule.estimate_smem_bytes(&program.body);
+                println!(
+                    "ok: kernel {} ({}) valid & typechecked for {target_arch} (block={}, stages={}, preload={}, pdl={}, est_smem={}B)",
+                    program.name,
+                    program.body.kind_name(),
+                    program.schedule.block_threads,
+                    program.schedule.stages,
+                    program.schedule.preload_stages,
+                    program.schedule.pdl.enabled,
+                    smem,
+                );
+            } else {
+                program.validate_structural()?;
+                let smem = program.schedule.estimate_smem_bytes(&program.body);
+                println!(
+                    "ok: kernel {} ({}) syntax, types & schedule valid (block={}, stages={}, preload={}, pdl={}, est_smem={}B)",
+                    program.name,
+                    program.body.kind_name(),
+                    program.schedule.block_threads,
+                    program.schedule.stages,
+                    program.schedule.preload_stages,
+                    program.schedule.pdl.enabled,
+                    smem,
+                );
+            }
+        }
+
+        let profile = match arch {
+            Some(TargetArch::CudaSm75) => graph::BackendProfile::CudaSm75,
+            Some(TargetArch::CudaSm80 | TargetArch::CudaSm86) => graph::BackendProfile::CudaSm80,
+            Some(TargetArch::CudaSm89) => graph::BackendProfile::CudaSm89,
+            Some(TargetArch::CudaSm90a) => graph::BackendProfile::CudaSm90,
+            Some(TargetArch::Metal) => graph::BackendProfile::Metal,
+            Some(TargetArch::VulkanCoopMat) => graph::BackendProfile::Vulkan,
+            Some(TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon) => {
+                graph::BackendProfile::CpuSimd
+            }
+            Some(TargetArch::CudaSm120a) | None => graph::BackendProfile::CudaSm120,
+        };
+        for cg in &checked_graphs {
+            let ir = lower_checked_graph_to_ir(cg)?;
+            let report = graph::optimize_graph(&ir, &profile.caps());
+            let batch = cg.defaults.get("B").copied().unwrap_or(1) as usize;
+            let seq = cg.defaults.get("S").copied().unwrap_or(1) as usize;
+            let plan = graph::plan_memory(&report.graph, batch, seq, graph::DEFAULT_BUFFER_ALIGN)?;
+            println!(
+                "ok: graph {} typechecked & planned ({} -> {} nodes after {} fusion(s), arena={} B, naive={} B, reuse={:.2}x)",
+                cg.def.name,
+                report.original_nodes,
+                report.optimized_nodes,
+                report.fused_count,
+                plan.arena_bytes,
+                plan.naive_bytes,
+                plan.reuse_ratio,
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn run_fmt(files: &[PathBuf], write: bool, check: bool) -> anyhow::Result<()> {
+    let mut unformatted = Vec::new();
+    for path in files {
+        let original = fs::read_to_string(path)
+            .with_context(|| format!("reading .lam source from {}", path.display()))?;
+        let module = parse_lam_module(&original)
+            .map_err(|err| anyhow::anyhow!("{}:{err}", path.display()))?;
+        let formatted = format_lam_module(&module);
+        if check {
+            if original != formatted {
+                eprintln!("{}: needs formatting", path.display());
+                unformatted.push(path.display().to_string());
+            }
+        } else if write {
+            if original != formatted {
+                fs::write(path, &formatted)
+                    .with_context(|| format!("writing formatted .lam to {}", path.display()))?;
+                eprintln!("formatted {}", path.display());
+            }
+        } else {
+            print!("{formatted}");
+        }
+    }
+    if check && !unformatted.is_empty() {
+        bail!(
+            "{} file(s) need formatting ({}); run `laminar fmt --write`",
+            unformatted.len(),
+            unformatted.join(", ")
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn run_bindgen(
+    files: &[PathBuf],
+    host: HostCodegenTarget,
+    arch: TargetArch,
+    struct_name: &str,
+    only: &[String],
+    exclude: &[String],
+    out_path: Option<&Path>,
+) -> anyhow::Result<()> {
+    let module = parse_lam_modules(files, only, exclude)?;
+    let rust_src = emit_rust_bindings(&module, host, arch, struct_name)?;
+    if let Some(path) = out_path {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("creating parent directory {}", parent.display()))?;
+        }
+        fs::write(path, &rust_src)
+            .with_context(|| format!("writing Rust bindings to {}", path.display()))?;
+        eprintln!(
+            "wrote {} ({} kernels, {} graphs, host={host:?}, arch={arch})",
+            path.display(),
+            module.kernels.len(),
+            module.graphs.len()
+        );
+    } else {
+        print!("{rust_src}");
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI build entrypoint forwards parsed bundle options."
+)]
+pub(crate) fn run_build(
+    files: &[PathBuf],
+    arch: TargetArch,
+    target_preset: Option<&str>,
+    recipe_files: &[PathBuf],
+    out_dir: &Path,
+    host: Option<HostCodegenTarget>,
+    struct_name: &str,
+    adapt: bool,
+    only: &[String],
+    exclude: &[String],
+) -> anyhow::Result<()> {
+    let module = parse_lam_modules(files, only, exclude)?;
+    typecheck_module(&module)?;
+    fs::create_dir_all(out_dir)
+        .with_context(|| format!("creating bundle directory {}", out_dir.display()))?;
+    let recipe_ctx = load_recipe_context(arch, target_preset, recipe_files)?;
+
+    let ext = arch.file_ext();
+    let mut functions = BTreeMap::new();
+    for k in &module.kernels {
+        let mut prog = k.clone();
+        let applied_recipe = if let Some((ref target, ref recipes)) = recipe_ctx {
+            recipes.apply_to_program(target, &mut prog)
+        } else {
+            None
+        };
+        if applied_recipe.is_none() && adapt {
+            prog = prog.adapted_for(arch);
+        }
+        let emitted = prog.emit(arch)?;
+        let artifact_stem = if emitted.entry_symbol == "main" {
+            prog.name.as_str()
+        } else {
+            emitted.entry_symbol.as_str()
+        };
+        let fname = format!("{artifact_stem}.{ext}");
+        let dst = out_dir.join(&fname);
+        fs::write(&dst, &emitted.source)
+            .with_context(|| format!("writing emitted kernel to {}", dst.display()))?;
+        let mut entry = if arch == TargetArch::Metal {
+            serde_json::json!({
+                "artifact": fname,
+                "source": fname,
+                "format": ext,
+            })
+        } else {
+            serde_json::json!({
+                "artifact": fname,
+                "format": ext,
+            })
+        };
+        if emitted.dynamic_smem_bytes > 0 {
+            entry["max_dynamic_smem"] = serde_json::json!(emitted.dynamic_smem_bytes);
+        }
+        functions.insert(artifact_stem.to_owned(), entry);
+    }
+
+    let manifest_arch = arch.cuda_arch_flag().unwrap_or_else(|| arch.as_str());
+    let manifest = serde_json::json!({
+        "schema_version": 1,
+        "arch": manifest_arch,
+        "functions": functions,
+    });
+    let manifest_path = out_dir.join("manifest.json");
+    fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).context("serializing manifest.json")?,
+    )
+    .with_context(|| format!("writing {}", manifest_path.display()))?;
+
+    if let Some(host_target) = host {
+        let rust_src = emit_rust_bindings(&module, host_target, arch, struct_name)?;
+        let bindings_path = out_dir.join("bindings.rs");
+        fs::write(&bindings_path, rust_src)
+            .with_context(|| format!("writing {}", bindings_path.display()))?;
+    }
+
+    eprintln!(
+        "built bundle in {} ({} kernels, {} graphs, arch={arch}, manifest=manifest.json{})",
+        out_dir.display(),
+        module.kernels.len(),
+        module.graphs.len(),
+        if host.is_some() {
+            ", host=bindings.rs"
+        } else {
+            ""
+        }
+    );
+    Ok(())
+}
+
+pub(crate) fn run_export_stdlib(stdlib: &KernelStdlib, out_dir: &Path) -> anyhow::Result<()> {
+    let count = stdlib.export_lam_dir(out_dir)?;
+    println!(
+        "exported {count} KernelStdlib .lam files to {}",
+        out_dir.display()
+    );
+    Ok(())
+}

@@ -135,7 +135,9 @@ fn format_cuda_signature(params: &[TileParam], pdl_enabled: bool) -> String {
             } => {
                 let c_ty = encoding.cuda_storage_type();
                 let const_q = if *read_only { "const " } else { "" };
-                let restrict_q = if role.allows_cuda_restrict(pdl_enabled) {
+                let restrict_q = if role.allows_cuda_restrict(pdl_enabled)
+                    || (*role == crate::dsl::ArgRole::Output && !*read_only)
+                {
                     " __restrict__"
                 } else {
                     ""

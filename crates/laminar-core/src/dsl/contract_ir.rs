@@ -135,6 +135,80 @@ impl ContractSpec {
         FormatCodec::for_encoding(self.out_enc)
     }
 
+    /// Constructs the exact 12-arg drop-in Qwen 4 NVFP4 grouped expert gate+up+SwiGLU decode [`ContractSpec`].
+    #[must_use]
+    pub fn qwen4_experts_gate_up_nvfp4_decode(
+        hidden: usize,
+        intermediate: usize,
+        top_k: usize,
+    ) -> Self {
+        Self {
+            geometry: ContractGeometry::GroupedMoeGateUp {
+                hidden,
+                intermediate,
+                top_k,
+            },
+            weight_enc: QuantEncoding::Nvfp4,
+            act_enc: QuantEncoding::Bf16,
+            out_enc: QuantEncoding::Bf16,
+            round_expert: None,
+            extra_params: Vec::new(),
+            epilogue: Some(TileExpr::silu_mul(
+                TileExpr::unary(
+                    crate::dsl::tile_ir::TileUnaryOp::RoundTo(QuantEncoding::Bf16),
+                    TileExpr::Var("gate".to_owned()),
+                ),
+                TileExpr::unary(
+                    crate::dsl::tile_ir::TileUnaryOp::RoundTo(QuantEncoding::Bf16),
+                    TileExpr::Var("up".to_owned()),
+                ),
+            )),
+        }
+    }
+
+    /// Constructs the exact 12-arg drop-in Qwen 4 NVFP4 grouped expert down+combine + shared gate [`ContractSpec`].
+    #[must_use]
+    pub fn qwen4_experts_down_combine_nvfp4_decode(
+        hidden: usize,
+        intermediate: usize,
+        top_k: usize,
+    ) -> Self {
+        Self {
+            geometry: ContractGeometry::GroupedMoeDownCombine {
+                hidden,
+                intermediate,
+                top_k,
+            },
+            weight_enc: QuantEncoding::Nvfp4,
+            act_enc: QuantEncoding::Bf16,
+            out_enc: QuantEncoding::Bf16,
+            round_expert: Some(QuantEncoding::Bf16),
+            extra_params: vec![
+                TileParam::Buffer {
+                    name: "shared_out".to_owned(),
+                    role: ArgRole::ActivationIn,
+                    encoding: QuantEncoding::Bf16,
+                    read_only: true,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                },
+                TileParam::Buffer {
+                    name: "shared_gate".to_owned(),
+                    role: ArgRole::ActivationIn,
+                    encoding: QuantEncoding::Bf16,
+                    read_only: true,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                },
+            ],
+            epilogue: Some(TileExpr::gated_add(
+                TileExpr::load_scalar("shared_gate", IndexExpr::Const(0)),
+                TileExpr::load_scalar("shared_out", IndexExpr::Row),
+                TileExpr::Var("routed".to_owned()),
+            )),
+        }
+    }
+
     /// Returns the complete ordered CUDA C ABI parameter list (core contraction params +
     /// codec companion scale params + `extra_params` + trailing dimension scalars).
     #[expect(
