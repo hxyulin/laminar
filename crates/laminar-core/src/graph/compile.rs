@@ -2638,6 +2638,58 @@ fn lower_node_to_kernel(
                 Vec::new(),
             ))
         }
+        OpKind::ResidualMix { width } => {
+            let streams = (*width).max(1);
+            let in_dim = node
+                .inputs
+                .first()
+                .map_or(2048 * streams, |&id| graph.tensor(id).shape.numel(1, 1));
+            let out_dim = node
+                .outputs
+                .first()
+                .map_or(2048, |&id| graph.tensor(id).shape.numel(1, 1));
+            let (is_down, hidden, dir_label) = if out_dim * streams == in_dim {
+                (false, out_dim, "up")
+            } else {
+                (true, (out_dim / streams).max(1), "down")
+            };
+            let name = format!(
+                "hc_{dir_label}_s{streams}_h{hidden}_{}",
+                act_enc.short_name()
+            );
+            let body = KernelBody::HyperConnectionsMix {
+                hidden,
+                streams,
+                is_down,
+                eps: 1e-6,
+                act_enc,
+            };
+            Some((
+                name.clone(),
+                make_prog(
+                    name,
+                    body,
+                    Vec::new(),
+                    format!("Hyper-Connections {dir_label}-mix (streams={streams}, H={hidden})"),
+                ),
+                Vec::new(),
+            ))
+        }
+        OpKind::PleGate { ple_dim } => {
+            let hidden = (*ple_dim).max(1);
+            let name = format!("ple_gather_add_h{hidden}_{}", act_enc.short_name());
+            let body = KernelBody::PleGatherAdd { hidden, act_enc };
+            Some((
+                name.clone(),
+                make_prog(
+                    name,
+                    body,
+                    Vec::new(),
+                    format!("PLE gather + gated residual add (H={hidden})"),
+                ),
+                Vec::new(),
+            ))
+        }
         // Lightweight host-control / collective / shape-view primitives stay builtin.
         _ => None,
     }

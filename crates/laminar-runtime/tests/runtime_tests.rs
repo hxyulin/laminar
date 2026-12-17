@@ -1019,3 +1019,517 @@ fn test_live_metal_audit_and_autotune_declarative_qwen4() {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Live Metal parity test verifies generic BF16/Q4G64 MoE combine, 2x-unrolled BF16 GEMV, D=256 FA2 prefill, and compiled Qwen 4 plan."
+)]
+#[test]
+fn metal_generic_safetensors_moe_gemv_fa2_d256_and_qwen4_compile_parity() {
+    use laminar_core::{
+        TargetSpec,
+        checkpoint::{bf16_to_f32, f32_to_bf16},
+        dsl::{EpilogueOp, KernelBody, KernelProgram, QuantEncoding, TargetArch, TileSchedule},
+        graph::{CompileModelOptions, compile_model_preset},
+    };
+
+    fn upload_bytes(
+        mtl: &laminar_runtime::MetalRuntime,
+        bytes: &[u8],
+    ) -> laminar_runtime::MetalBuffer {
+        let mut buf = mtl.alloc_buffer(bytes.len().max(16)).unwrap();
+        buf.as_bytes_mut()[..bytes.len()].copy_from_slice(bytes);
+        buf
+    }
+    fn upload_u16s(
+        mtl: &laminar_runtime::MetalRuntime,
+        vals: &[u16],
+    ) -> laminar_runtime::MetalBuffer {
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        upload_bytes(mtl, &bytes)
+    }
+    fn upload_u32s(
+        mtl: &laminar_runtime::MetalRuntime,
+        vals: &[u32],
+    ) -> laminar_runtime::MetalBuffer {
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        upload_bytes(mtl, &bytes)
+    }
+    fn upload_f32s(
+        mtl: &laminar_runtime::MetalRuntime,
+        vals: &[f32],
+    ) -> laminar_runtime::MetalBuffer {
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        upload_bytes(mtl, &bytes)
+    }
+    fn read_f32s(buf: &laminar_runtime::MetalBuffer, n: usize) -> Vec<f32> {
+        buf.as_bytes()[..n * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect()
+    }
+    fn f32_to_f16_simple(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xff).cast_signed() - 127 + 15;
+        let mant = (bits >> 13) & 0x03ff;
+        if exp <= 0 {
+            sign
+        } else {
+            sign | ((exp.cast_unsigned() as u16) << 10) | (mant as u16)
+        }
+    }
+    fn f16_to_f32_simple(h: u16) -> f32 {
+        let sign = u32::from(h & 0x8000) << 16;
+        let exp = u32::from((h >> 10) & 0x1f);
+        let mant = u32::from(h & 0x03ff);
+        if exp == 0 {
+            f32::from_bits(sign)
+        } else {
+            f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+        }
+    }
+
+    let dir = std::env::temp_dir().join("laminar_test_generic_metal_parity");
+    let _ = std::fs::remove_dir_all(&dir);
+    let cache = KernelCache::new(&dir).unwrap();
+    if !MetalRuntime::is_available(&cache) {
+        return;
+    }
+    let mtl = MetalRuntime::new(&cache).unwrap();
+
+    // 1. Live GPU parity for generic BF16 MoE Down+Combine (zero-atomic + atomic scatter-add)
+    {
+        let hidden = 128usize;
+        let inter = 128usize;
+        let num_experts = 4usize;
+        let top_k = 2usize;
+
+        let mut w_bf16 = vec![0u16; num_experts * hidden * inter];
+        let mut w_f32 = vec![0.0f32; w_bf16.len()];
+        for (i, slot) in w_bf16.iter_mut().enumerate() {
+            let v = (((i * 37 + 11) % 29) as f32 - 14.0) * 0.03;
+            *slot = f32_to_bf16(v);
+            w_f32[i] = bf16_to_f32(*slot);
+        }
+        let mut x_bf16 = vec![0u16; top_k * inter];
+        let mut x_f32 = vec![0.0f32; x_bf16.len()];
+        for (i, slot) in x_bf16.iter_mut().enumerate() {
+            let v = (((i * 19 + 5) % 23) as f32 - 11.0) * 0.05;
+            *slot = f32_to_bf16(v);
+            x_f32[i] = bf16_to_f32(*slot);
+        }
+        let expert_ids = [3u32, 1u32];
+        let expert_weights = [0.65f32, 0.35f32];
+        let mut ref_out = vec![0.0f32; hidden];
+        for (s, (&eid, &rw)) in expert_ids.iter().zip(expert_weights.iter()).enumerate() {
+            for r in 0..hidden {
+                let mut acc = 0.0f32;
+                for c in 0..inter {
+                    acc += w_f32[(eid as usize * hidden + r) * inter + c] * x_f32[s * inter + c];
+                }
+                ref_out[r] += acc * rw;
+            }
+        }
+
+        let w_buf = upload_u16s(&mtl, &w_bf16);
+        let dummy_sc = mtl.alloc_buffer(16).unwrap();
+        let dummy_outer = mtl.alloc_buffer(16).unwrap();
+        let x_buf = upload_u16s(&mtl, &x_bf16);
+        let ids_buf = upload_u32s(&mtl, &expert_ids);
+        let rw_buf = upload_f32s(&mtl, &expert_weights);
+        let params: Vec<u8> = [hidden as u32, inter as u32]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+
+        for (scatter, name) in [
+            (false, "test_moe_combine_bf16_det"),
+            (true, "test_moe_combine_bf16_atomic"),
+        ] {
+            let prog = KernelProgram {
+                name: name.to_owned(),
+                body: KernelBody::MoeCombine {
+                    hidden,
+                    top_k,
+                    weight_enc: QuantEncoding::Bf16,
+                },
+                schedule: TileSchedule {
+                    block_threads: 64,
+                    rows_per_warp: 2,
+                    ..test_schedule()
+                },
+                epilogue: if scatter {
+                    vec![EpilogueOp::WeightedScatterAdd]
+                } else {
+                    vec![EpilogueOp::QuantizeOut(QuantEncoding::F32)]
+                },
+                tune_space: None,
+                description: "Generic BF16 MoE combine parity".to_owned(),
+            };
+            let emitted = prog.emit(TargetArch::Metal).unwrap();
+            let pipe = mtl.compile_msl(&emitted.source, name).unwrap();
+            let out_buf = mtl.alloc_buffer(hidden * 4).unwrap();
+            let grid_y = if scatter { top_k as u32 } else { 1 };
+            mtl.dispatch_device_buffers(
+                &pipe,
+                &[
+                    &w_buf,
+                    &dummy_sc,
+                    &dummy_outer,
+                    &x_buf,
+                    &ids_buf,
+                    &rw_buf,
+                    &out_buf,
+                ],
+                &params,
+                [emitted.launch_grid[0], grid_y, 1],
+                [64, 1, 1],
+                1,
+            )
+            .unwrap();
+            let got = read_f32s(&out_buf, hidden);
+            let max_err = got
+                .iter()
+                .zip(ref_out.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err < 1e-4,
+                "{name} parity failed: max_err={max_err} got[0]={} ref[0]={}",
+                got[0],
+                ref_out[0]
+            );
+        }
+    }
+
+    // 2. Live GPU parity for generic Q4G64 MoE Down+Combine (zero-atomic)
+    {
+        let hidden = 64usize;
+        let inter = 128usize;
+        let num_experts = 2usize;
+        let top_k = 2usize;
+        let u32_per_row = inter / 8;
+        let grp_per_row = inter / 64;
+        let mut w_u32 = vec![0u32; num_experts * hidden * u32_per_row];
+        let mut sb_u16 = vec![0u16; num_experts * hidden * grp_per_row * 2];
+        for (i, w) in w_u32.iter_mut().enumerate() {
+            *w = 0x1234_5678u32.wrapping_add((i as u32).wrapping_mul(0x0101_0101));
+        }
+        for (g, pair) in sb_u16.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            pair[0] = f32_to_f16_simple(0.05 + (g % 5) as f32 * 0.01);
+            pair[1] = f32_to_f16_simple(-0.35 + (g % 3) as f32 * 0.05);
+        }
+        let mut x_bf16 = vec![0u16; top_k * inter];
+        let mut x_f32 = vec![0.0f32; top_k * inter];
+        for (i, slot) in x_bf16.iter_mut().enumerate() {
+            let v = (((i * 13 + 7) % 19) as f32 - 9.0) * 0.07;
+            *slot = f32_to_bf16(v);
+            x_f32[i] = bf16_to_f32(*slot);
+        }
+        let expert_ids = [1u32, 0u32];
+        let expert_weights = [0.7f32, 0.3f32];
+        let mut ref_out = vec![0.0f32; hidden];
+        for (s, (&eid, &rw)) in expert_ids.iter().zip(expert_weights.iter()).enumerate() {
+            for (r, out_slot) in ref_out.iter_mut().enumerate().take(hidden) {
+                let grow = eid as usize * hidden + r;
+                let mut acc = 0.0f32;
+                for c in 0..inter {
+                    let word = w_u32[grow * u32_per_row + (c / 8)];
+                    let nib = ((word >> ((c % 8) * 4)) & 0xF) as f32;
+                    let grp = grow * grp_per_row + (c / 64);
+                    let scale = f16_to_f32_simple(sb_u16[grp * 2]);
+                    let bias = f16_to_f32_simple(sb_u16[grp * 2 + 1]);
+                    acc += (nib * scale + bias) * x_f32[s * inter + c];
+                }
+                *out_slot += acc * rw;
+            }
+        }
+        let prog = KernelProgram {
+            name: "test_moe_combine_q4g64_det".to_owned(),
+            body: KernelBody::MoeCombine {
+                hidden,
+                top_k,
+                weight_enc: QuantEncoding::Int4G64,
+            },
+            schedule: TileSchedule {
+                block_threads: 64,
+                rows_per_warp: 2,
+                ..test_schedule()
+            },
+            epilogue: vec![EpilogueOp::QuantizeOut(QuantEncoding::F32)],
+            tune_space: None,
+            description: "Generic Q4G64 MoE combine parity".to_owned(),
+        };
+        let emitted = prog.emit(TargetArch::Metal).unwrap();
+        let pipe = mtl.compile_msl(&emitted.source, &prog.name).unwrap();
+        let w_buf = upload_u32s(&mtl, &w_u32);
+        let sc_buf = upload_u16s(&mtl, &sb_u16);
+        let dummy_outer = mtl.alloc_buffer(16).unwrap();
+        let x_buf = upload_u16s(&mtl, &x_bf16);
+        let ids_buf = upload_u32s(&mtl, &expert_ids);
+        let rw_buf = upload_f32s(&mtl, &expert_weights);
+        let out_buf = mtl.alloc_buffer(hidden * 4).unwrap();
+        let params: Vec<u8> = [hidden as u32, inter as u32]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        mtl.dispatch_device_buffers(
+            &pipe,
+            &[
+                &w_buf,
+                &sc_buf,
+                &dummy_outer,
+                &x_buf,
+                &ids_buf,
+                &rw_buf,
+                &out_buf,
+            ],
+            &params,
+            emitted.launch_grid,
+            [64, 1, 1],
+            1,
+        )
+        .unwrap();
+        let got = read_f32s(&out_buf, hidden);
+        let max_err = got
+            .iter()
+            .zip(ref_out.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 1e-3,
+            "Q4G64 MoE combine parity failed: max_err={max_err}"
+        );
+    }
+
+    // 3. Live GPU parity for 2x-unrolled BF16 QuantGemv (K=1024 exercises 64-vec loop + tail)
+    {
+        let m = 64usize;
+        let k = 1024usize;
+        let mut w_bf16 = vec![0u16; m * k];
+        let mut x_bf16 = vec![0u16; k];
+        for (i, w) in w_bf16.iter_mut().enumerate() {
+            *w = f32_to_bf16((((i * 29 + 3) % 31) as f32 - 15.0) * 0.02);
+        }
+        for (i, x) in x_bf16.iter_mut().enumerate() {
+            *x = f32_to_bf16((((i * 17 + 1) % 23) as f32 - 11.0) * 0.03);
+        }
+        let mut ref_out = vec![0.0f32; m];
+        for r in 0..m {
+            let mut acc = 0.0f32;
+            for c in 0..k {
+                acc += bf16_to_f32(w_bf16[r * k + c]) * bf16_to_f32(x_bf16[c]);
+            }
+            ref_out[r] = acc;
+        }
+        let prog = KernelProgram {
+            name: "test_bf16_gemv_unroll2".to_owned(),
+            body: KernelBody::QuantGemv {
+                m,
+                k,
+                weight_enc: QuantEncoding::Bf16,
+                act_enc: QuantEncoding::Bf16,
+                out_enc: QuantEncoding::F32,
+                grouped_experts: None,
+            },
+            schedule: TileSchedule {
+                block_threads: 64,
+                rows_per_warp: 2,
+                ..test_schedule()
+            },
+            epilogue: Vec::new(),
+            tune_space: None,
+            description: "2x-unrolled BF16 GEMV parity".to_owned(),
+        };
+        let emitted = prog.emit(TargetArch::Metal).unwrap();
+        let pipe = mtl.compile_msl(&emitted.source, &prog.name).unwrap();
+        let w_buf = upload_u16s(&mtl, &w_bf16);
+        let sc_buf = mtl.alloc_buffer(16).unwrap();
+        let outer_buf = mtl.alloc_buffer(16).unwrap();
+        let x_buf = upload_u16s(&mtl, &x_bf16);
+        let out_buf = mtl.alloc_buffer(m * 4).unwrap();
+        let res_buf = mtl.alloc_buffer(16).unwrap();
+        let bias_buf = mtl.alloc_buffer(16).unwrap();
+        let params: Vec<u8> = [m as u32, k as u32]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        mtl.dispatch_device_buffers(
+            &pipe,
+            &[
+                &w_buf, &sc_buf, &outer_buf, &x_buf, &out_buf, &res_buf, &bias_buf,
+            ],
+            &params,
+            emitted.launch_grid,
+            [64, 1, 1],
+            1,
+        )
+        .unwrap();
+        let got = read_f32s(&out_buf, m);
+        let max_err = got
+            .iter()
+            .zip(ref_out.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 1e-3,
+            "BF16 2x-unrolled GEMV parity failed: max_err={max_err}"
+        );
+    }
+
+    // 4. Live GPU parity for register-resident head_dim=256 FlashAttention-2 prefill (128t & 256t)
+    {
+        let seq_q = 48usize;
+        let seq_kv = 48usize;
+        let num_q = 4usize;
+        let num_kv = 2usize;
+        let d = 256usize;
+        let inv_sqrt_d = (d as f32).sqrt().recip();
+
+        let mut q_bf16 = vec![0u16; seq_q * num_q * d];
+        let mut k_bf16 = vec![0u16; seq_kv * num_kv * d];
+        let mut v_bf16 = vec![0u16; seq_kv * num_kv * d];
+        for (i, q) in q_bf16.iter_mut().enumerate() {
+            *q = f32_to_bf16((((i * 23 + 7) % 29) as f32 - 14.0) * 0.04);
+        }
+        for (i, k) in k_bf16.iter_mut().enumerate() {
+            *k = f32_to_bf16((((i * 19 + 5) % 23) as f32 - 11.0) * 0.04);
+        }
+        for (i, v) in v_bf16.iter_mut().enumerate() {
+            *v = f32_to_bf16((((i * 31 + 3) % 19) as f32 - 9.0) * 0.05);
+        }
+
+        let mut ref_out = vec![0.0f32; seq_q * num_q * d];
+        for qh in 0..num_q {
+            let kvh = qh / (num_q / num_kv);
+            for qp in 0..seq_q {
+                let mut scores = vec![f32::NEG_INFINITY; seq_kv];
+                let mut max_s = f32::NEG_INFINITY;
+                for kp in 0..=qp {
+                    let mut dot = 0.0f32;
+                    for j in 0..d {
+                        dot += bf16_to_f32(q_bf16[(qp * num_q + qh) * d + j])
+                            * bf16_to_f32(k_bf16[(kp * num_kv + kvh) * d + j]);
+                    }
+                    let s = dot * inv_sqrt_d;
+                    scores[kp] = s;
+                    max_s = max_s.max(s);
+                }
+                let mut denom = 0.0f32;
+                for score in scores.iter_mut().take(qp + 1) {
+                    *score = (*score - max_s).exp();
+                    denom += *score;
+                }
+                for j in 0..d {
+                    let mut acc = 0.0f32;
+                    for kp in 0..=qp {
+                        acc +=
+                            (scores[kp] / denom) * bf16_to_f32(v_bf16[(kp * num_kv + kvh) * d + j]);
+                    }
+                    ref_out[(qp * num_q + qh) * d + j] = acc;
+                }
+            }
+        }
+
+        let q_buf = upload_u16s(&mtl, &q_bf16);
+        let k_buf = upload_u16s(&mtl, &k_bf16);
+        let v_buf = upload_u16s(&mtl, &v_bf16);
+        let mut p_bytes = Vec::with_capacity(16);
+        p_bytes.extend_from_slice(&(seq_q as u32).to_le_bytes());
+        p_bytes.extend_from_slice(&(seq_kv as u32).to_le_bytes());
+        p_bytes.extend_from_slice(&0u32.to_le_bytes());
+        p_bytes.extend_from_slice(&inv_sqrt_d.to_le_bytes());
+
+        for (threads, br) in [(128u32, 8u32), (256u32, 16u32)] {
+            let name = format!("test_fa2_d256_t{threads}");
+            let prog = KernelProgram {
+                name: name.clone(),
+                body: KernelBody::AttentionPrefill {
+                    head_dim: d,
+                    num_q_heads: num_q,
+                    num_kv_heads: num_kv,
+                    sliding_window: None,
+                    logit_softcap: None,
+                    causal: true,
+                    save_lse: false,
+                    varlen: false,
+                    out_enc: Some(QuantEncoding::F32),
+                },
+                schedule: TileSchedule {
+                    block_threads: threads,
+                    ..test_schedule()
+                },
+                epilogue: Vec::new(),
+                tune_space: None,
+                description: "Register-resident D=256 FA2 prefill parity".to_owned(),
+            };
+            let emitted = prog.emit(TargetArch::Metal).unwrap();
+            assert!(
+                emitted
+                    .source
+                    .contains("Register-resident FlashAttention-2"),
+                "{name} did not take register-resident D=256 path"
+            );
+            let pipe = mtl.compile_msl(&emitted.source, &name).unwrap();
+            let out_buf = mtl.alloc_buffer(ref_out.len() * 4).unwrap();
+            mtl.dispatch_device_buffers(
+                &pipe,
+                &[&q_buf, &k_buf, &v_buf, &out_buf],
+                &p_bytes,
+                [num_q as u32, (seq_q as u32).div_ceil(br), 1],
+                [threads, 1, 1],
+                1,
+            )
+            .unwrap();
+            let got = read_f32s(&out_buf, ref_out.len());
+            let max_err = got
+                .iter()
+                .zip(ref_out.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err < 2e-3,
+                "{name} D=256 causal FA2 parity failed: max_err={max_err}"
+            );
+        }
+    }
+
+    // 5. Compiled Qwen 4 35B-A3B model plan covers 537/538 steps (HC + PLE wired) and EVERY emitted kernel compiles live on Metal!
+    let target = TargetSpec::from_preset("metal-m5-max").unwrap();
+    let plan = compile_model_preset(
+        "qwen4-35b-a3b",
+        &target,
+        CompileModelOptions {
+            batch: 1,
+            seq_len: 1,
+            context_len: 8192,
+            ..CompileModelOptions::default()
+        },
+    )
+    .unwrap();
+    let uncovered: Vec<&str> = plan
+        .steps
+        .iter()
+        .filter(|s| !s.is_compiled_kernel)
+        .map(|s| s.op_kind.as_str())
+        .collect();
+    assert_eq!(
+        uncovered,
+        vec!["Sample"],
+        "expected only Sample to remain host-side in compiled Qwen 4 plan, got uncovered={uncovered:?}"
+    );
+    for (rel_path, src) in &plan.emitted_sources {
+        let entry = std::path::Path::new(rel_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap();
+        let pipe = mtl.compile_msl(src, entry).unwrap_or_else(|e| {
+            panic!("compiled Qwen 4 Metal kernel `{entry}` ({rel_path}) failed to compile: {e}")
+        });
+        assert!(pipe.stats().max_total_threads_per_threadgroup >= 64);
+    }
+}

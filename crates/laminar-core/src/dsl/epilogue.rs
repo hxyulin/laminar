@@ -335,13 +335,17 @@ pub fn emit_metal_epilogue(ops: &[EpilogueOp], ctx: &EpilogueContext<'_>) -> Str
             EpilogueOp::WeightedScatterAdd => {
                 let _ = writeln!(
                     out,
-                    "{ind}{}[{}] += {acc} * {};",
+                    "{ind}atomic_add_f32((device atomic_uint*)(&{}[{}]), {acc} * {});",
                     ctx.out_buf, ctx.out_idx, ctx.scatter_weight
                 );
                 stored = true;
             }
             EpilogueOp::SplitKAtomicAdd => {
-                let _ = writeln!(out, "{ind}{}[{}] += {acc};", ctx.out_buf, ctx.out_idx);
+                let _ = writeln!(
+                    out,
+                    "{ind}atomic_add_f32((device atomic_uint*)(&{}[{}]), {acc});",
+                    ctx.out_buf, ctx.out_idx
+                );
                 stored = true;
             }
         }
