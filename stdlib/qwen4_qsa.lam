@@ -1,0 +1,5019 @@
+#[doc("Qwen 4 kernel `qwen4_qsa_prep_kv` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_prep_kv<N: dim = 1>(
+    weight q_proj_out: Tensor<[N], bf16>,
+    weight k_proj_out: Tensor<[N], bf16>,
+    weight v_proj_out: Tensor<[N], bf16>,
+    weight q_norm_w: Tensor<[N], bf16>,
+    weight k_norm_w: Tensor<[N], bf16>,
+    out q_out: Tensor<[N], bf16>,
+    out gate_out: Tensor<[N], bf16>,
+    out k_cache: Tensor<[N], bf16>,
+    out v_cache: Tensor<[N], bf16>,
+    weight start_pos_ptr: Tensor<[N], i32>,
+    act branch_parent_ptr: Tensor<[N], i32>,
+    act rope_delta_ptr: Tensor<[N], i32>,
+    act mrope_t: Tensor<[N], i32>,
+    act mrope_h: Tensor<[N], i32>,
+    act mrope_w: Tensor<[N], i32>,
+    param rows: i32,
+    param num_q_heads: i32,
+    param num_kv_heads: i32,
+    param eps: f32,
+    param rope_theta: f32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    constexpr int kHeadDim = 256;
+    const int r = blockIdx.x;
+    const int bh = blockIdx.y;
+    const int d = threadIdx.x;
+    if (r >= rows || d >= kHeadDim) return;
+
+    __shared__ float smem[8];
+    __shared__ float rot_buf[64];
+    const int start_pos = start_pos_ptr[0];
+    const int rope_delta = (rope_delta_ptr != nullptr) ? rope_delta_ptr[0] : 0;
+    const int pos = start_pos + r;
+    const int rope_pos =
+        ((branch_parent_ptr != nullptr && r == rows - 1) ? (start_pos + branch_parent_ptr[0] + 1)
+                                                        : pos) +
+        rope_delta;
+    const bool use_mrope = (mrope_t != nullptr);
+    const int pt = use_mrope ? mrope_t[r] : rope_pos;
+    const int ph = use_mrope ? mrope_h[r] : rope_pos;
+    const int pw = use_mrope ? mrope_w[r] : rope_pos;
+
+    if (bh < num_q_heads) {
+        const uint64_t in_base =
+            (static_cast<uint64_t>(r) * num_q_heads + bh) * (2 * kHeadDim);
+        const uint64_t out_base = (static_cast<uint64_t>(r) * num_q_heads + bh) * kHeadDim;
+        const float qv = bf16_to_f32(q_proj_out[in_base + d]);
+        gate_out[out_base + d] = q_proj_out[in_base + kHeadDim + d];
+
+        const float inv_rms =
+            rsqrtf(block_sum_256(qv * qv, smem) / static_cast<float>(kHeadDim) + eps);
+        const float qn = bf16_to_f32(f32_to_bf16(qv * inv_rms * (1.0f + bf16_to_f32(q_norm_w[d]))));
+        if (d < 64) rot_buf[d] = qn;
+        __syncthreads();
+        apply_partial_mrope_64(rot_buf, pt, ph, pw, rope_theta);
+        __syncthreads();
+        q_out[out_base + d] = f32_to_bf16(d < 64 ? rot_buf[d] : qn);
+    } else {
+        const int kh = bh - num_q_heads;
+        if (kh >= num_kv_heads) return;
+        const uint64_t in_base = (static_cast<uint64_t>(r) * num_kv_heads + kh) * kHeadDim;
+        const uint64_t cache_base =
+            (static_cast<uint64_t>(pos) * num_kv_heads + kh) * kHeadDim;
+        v_cache[cache_base + d] = v_proj_out[in_base + d];
+
+        const float kv = bf16_to_f32(k_proj_out[in_base + d]);
+        const float inv_rms =
+            rsqrtf(block_sum_256(kv * kv, smem) / static_cast<float>(kHeadDim) + eps);
+        const float kn = bf16_to_f32(f32_to_bf16(kv * inv_rms * (1.0f + bf16_to_f32(k_norm_w[d]))));
+        if (d < 64) rot_buf[d] = kn;
+        __syncthreads();
+        apply_partial_mrope_64(rot_buf, pt, ph, pw, rope_theta);
+        __syncthreads();
+        k_cache[cache_base + d] = f32_to_bf16(d < 64 ? rot_buf[d] : kn);
+    }"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_prep_kv_nvfp4` migrated from Siphon CUDA into Laminar stdlib.")]
+#[pdl(wait_after_preload = false, trigger = early_stage(0))]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_prep_kv_nvfp4<N: dim = 1>(
+    act q_proj_out: Tensor<[N], bf16>,
+    act k_proj_out: Tensor<[N], bf16>,
+    act v_proj_out: Tensor<[N], bf16>,
+    weight q_norm_w: Tensor<[N], bf16>,
+    weight k_norm_w: Tensor<[N], bf16>,
+    out q_out: Tensor<[N], bf16>,
+    out gate_out: Tensor<[N], bf16>,
+    out k_q_cache: Tensor<[N], fp8_e4m3>,
+    out k_s_cache: Tensor<[N], bf16>,
+    out v_q_cache: Tensor<[N], fp8_e4m3>,
+    out v_s_cache: Tensor<[N], bf16>,
+    act start_pos_ptr: Tensor<[N], i32>,
+    act branch_parent_ptr: Tensor<[N], i32>,
+    act rope_delta_ptr: Tensor<[N], i32>,
+    param rows: i32,
+    param num_q_heads: i32,
+    param num_kv_heads: i32,
+    param eps: f32,
+    param rope_theta: f32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    constexpr int kHeadDim = 256;
+    constexpr int kPackedDim = kHeadDim / 2;
+    const int r = blockIdx.x;
+    const int bh = blockIdx.y;
+    const int d = threadIdx.x;
+    if (r >= rows || d >= kHeadDim) return;
+
+    const float qnw = (bh < num_q_heads) ? (1.0f + bf16_to_f32(q_norm_w[d])) : 0.0f;
+    const float knw =
+        (bh >= num_q_heads && bh < num_q_heads + num_kv_heads) ? (1.0f + bf16_to_f32(k_norm_w[d]))
+                                                               : 0.0f;
+    const double inv_freq =
+        (d < 32) ? pow(static_cast<double>(rope_theta), -static_cast<double>(2 * d) / 64.0) : 0.0;
+    pdl_wait();
+    pdl_trigger();
+    __shared__ float smem[8];
+    __shared__ float rot_buf[64];
+    const int start_pos = start_pos_ptr[0];
+    const int rope_delta = (rope_delta_ptr != nullptr) ? rope_delta_ptr[0] : 0;
+    const int pos = start_pos + r;
+    const int rope_pos =
+        ((branch_parent_ptr != nullptr && r == rows - 1) ? (start_pos + branch_parent_ptr[0] + 1)
+                                                        : pos) +
+        rope_delta;
+    float rope_s = 0.0f;
+    float rope_c = 1.0f;
+    if (d < 32) {
+        double sd, cd;
+        sincos(static_cast<double>(rope_pos) * inv_freq, &sd, &cd);
+        rope_s = static_cast<float>(sd);
+        rope_c = static_cast<float>(cd);
+    }
+
+    if (bh < num_q_heads) {
+        const uint64_t in_base =
+            (static_cast<uint64_t>(r) * num_q_heads + bh) * (2 * kHeadDim);
+        const uint64_t out_base = (static_cast<uint64_t>(r) * num_q_heads + bh) * kHeadDim;
+        const float qv = bf16_to_f32(q_proj_out[in_base + d]);
+        gate_out[out_base + d] = q_proj_out[in_base + kHeadDim + d];
+
+        const float inv_rms =
+            rsqrtf(block_sum_256(qv * qv, smem) / static_cast<float>(kHeadDim) + eps);
+        const float qn = bf16_to_f32(f32_to_bf16(qv * inv_rms * qnw));
+        if (d < 64) rot_buf[d] = qn;
+        __syncthreads();
+        if (d < 32) {
+            const float x0 = rot_buf[d];
+            const float x1 = rot_buf[d + 32];
+            rot_buf[d] = fmaf(x0, rope_c, -x1 * rope_s);
+            rot_buf[d + 32] = fmaf(x1, rope_c, x0 * rope_s);
+        }
+        __syncthreads();
+        q_out[out_base + d] = f32_to_bf16(d < 64 ? rot_buf[d] : qn);
+    } else {
+        const int kh = bh - num_q_heads;
+        if (kh >= num_kv_heads) return;
+        const int warp = d >> 5;
+        const int lane = d & 31;
+        const uint64_t in_base = (static_cast<uint64_t>(r) * num_kv_heads + kh) * kHeadDim;
+        const uint64_t cache_base =
+            (static_cast<uint64_t>(pos) * num_kv_heads + kh) * kPackedDim;
+        const uint64_t scale_base = (static_cast<uint64_t>(pos) * num_kv_heads + kh) * 8;
+
+        const float vv = bf16_to_f32(v_proj_out[in_base + d]);
+        const float v_amax = warp_max(fabsf(vv));
+        const __nv_bfloat16 v_s_bf16 = f32_to_bf16(fmaxf(v_amax / 6.0f, 1e-12f));
+        const float v_inv = 1.0f / fmaxf(bf16_to_f32(v_s_bf16), 1e-12f);
+        const float vv_hi = __shfl_xor_sync(0xffffffffu, vv, 1);
+        if ((lane & 1) == 0) {
+            v_q_cache[cache_base + (d >> 1)] = pack_e2m1x2_f32(vv * v_inv, vv_hi * v_inv);
+        }
+        if (lane == 0) v_s_cache[scale_base + warp] = v_s_bf16;
+
+        const float kv = bf16_to_f32(k_proj_out[in_base + d]);
+        const float inv_rms =
+            rsqrtf(block_sum_256(kv * kv, smem) / static_cast<float>(kHeadDim) + eps);
+        const float kn = bf16_to_f32(f32_to_bf16(kv * inv_rms * knw));
+        if (d < 64) rot_buf[d] = kn;
+        __syncthreads();
+        if (d < 32) {
+            const float x0 = rot_buf[d];
+            const float x1 = rot_buf[d + 32];
+            rot_buf[d] = fmaf(x0, rope_c, -x1 * rope_s);
+            rot_buf[d + 32] = fmaf(x1, rope_c, x0 * rope_s);
+        }
+        __syncthreads();
+        const float kf = d < 64 ? rot_buf[d] : kn;
+        const float k_amax = warp_max(fabsf(kf));
+        const __nv_bfloat16 k_s_bf16 = f32_to_bf16(fmaxf(k_amax / 6.0f, 1e-12f));
+        const float k_inv = 1.0f / fmaxf(bf16_to_f32(k_s_bf16), 1e-12f);
+        const float kf_hi = __shfl_xor_sync(0xffffffffu, kf, 1);
+        if ((lane & 1) == 0) {
+            k_q_cache[cache_base + (d >> 1)] = pack_e2m1x2_f32(kf * k_inv, kf_hi * k_inv);
+        }
+        if (lane == 0) k_s_cache[scale_base + warp] = k_s_bf16;
+    }"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_indexer_write_leaf_fp8` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_indexer_write_leaf_fp8<N: dim = 1>(
+    weight leaf_k_comp: Tensor<[N], bf16>,
+    out k_comp_fp8: Tensor<[N], fp8_e4m3>,
+    param g: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    const int d = static_cast<int>(threadIdx.x);
+    if (d >= 128) return;
+    __shared__ float smem[4];
+    store_k_comp_group<true>(k_comp_fp8, g, d, bf16_to_f32(leaf_k_comp[d]), smem);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_prep_kv_idx_k_fp8` migrated from Siphon CUDA into Laminar stdlib.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_prep_kv_idx_k_fp8<N: dim = 1>(
+    act q_proj_out: Tensor<[N], bf16>,
+    act k_proj_out: Tensor<[N], bf16>,
+    act v_proj_out: Tensor<[N], bf16>,
+    act idx_qk: Tensor<[N], bf16>,
+    weight q_norm_w: Tensor<[N], bf16>,
+    weight k_norm_w: Tensor<[N], bf16>,
+    weight idx_k_ln_w: Tensor<[N], bf16>,
+    out q_out: Tensor<[N], bf16>,
+    out gate_out: Tensor<[N], bf16>,
+    out k_q_cache: Tensor<[N], fp8_e4m3>,
+    out k_s_cache: Tensor<[N], bf16>,
+    out v_q_cache: Tensor<[N], fp8_e4m3>,
+    out v_s_cache: Tensor<[N], bf16>,
+    state idx_tail: Tensor<[N], bf16>,
+    out k_comp_cache: Tensor<[N], bf16>,
+    act start_pos_ptr: Tensor<[N], i32>,
+    act rope_delta_ptr: Tensor<[N], i32>,
+    param rows: i32,
+    param num_q_heads: i32,
+    param num_kv_heads: i32,
+    param eps: f32,
+    param rope_theta: f32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    qsa_prep_kv_idx_k_fp8_body<false>(
+        q_proj_out, k_proj_out, v_proj_out, idx_qk, q_norm_w, k_norm_w, idx_k_ln_w, q_out,
+        gate_out, k_q_cache, k_s_cache, v_q_cache, v_s_cache, idx_tail, k_comp_cache,
+        start_pos_ptr, rope_delta_ptr, rows, num_q_heads, num_kv_heads, eps, rope_theta);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_prep_kv_idx_k_fp8_idxfp8` migrated from Siphon CUDA into Laminar stdlib.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_prep_kv_idx_k_fp8_idxfp8<N: dim = 1>(
+    act q_proj_out: Tensor<[N], bf16>,
+    act k_proj_out: Tensor<[N], bf16>,
+    act v_proj_out: Tensor<[N], bf16>,
+    act idx_qk: Tensor<[N], bf16>,
+    weight q_norm_w: Tensor<[N], bf16>,
+    weight k_norm_w: Tensor<[N], bf16>,
+    weight idx_k_ln_w: Tensor<[N], bf16>,
+    out q_out: Tensor<[N], bf16>,
+    out gate_out: Tensor<[N], bf16>,
+    out k_q_cache: Tensor<[N], fp8_e4m3>,
+    out k_s_cache: Tensor<[N], bf16>,
+    out v_q_cache: Tensor<[N], fp8_e4m3>,
+    out v_s_cache: Tensor<[N], bf16>,
+    state idx_tail: Tensor<[N], bf16>,
+    out k_comp_cache: Tensor<[N], fp8_e4m3>,
+    act start_pos_ptr: Tensor<[N], i32>,
+    act rope_delta_ptr: Tensor<[N], i32>,
+    param rows: i32,
+    param num_q_heads: i32,
+    param num_kv_heads: i32,
+    param eps: f32,
+    param rope_theta: f32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    qsa_prep_kv_idx_k_fp8_body<true>(
+        q_proj_out, k_proj_out, v_proj_out, idx_qk, q_norm_w, k_norm_w, idx_k_ln_w, q_out,
+        gate_out, k_q_cache, k_s_cache, v_q_cache, v_s_cache, idx_tail, k_comp_cache,
+        start_pos_ptr, rope_delta_ptr, rows, num_q_heads, num_kv_heads, eps, rope_theta);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_indexer_prep_q_update_k` migrated from Siphon CUDA into Laminar stdlib.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_indexer_prep_q_update_k<N: dim = 1>(
+    act idx_qk: Tensor<[N], bf16>,
+    weight q_ln_w: Tensor<[N], bf16>,
+    weight k_ln_w: Tensor<[N], bf16>,
+    out q_idx_out: Tensor<[N], bf16>,
+    state idx_tail: Tensor<[N], bf16>,
+    out k_comp_cache: Tensor<[N], bf16>,
+    act start_pos_ptr: Tensor<[N], i32>,
+    act rope_delta_ptr: Tensor<[N], i32>,
+    param rows: i32,
+    param eps: f32,
+    param rope_theta: f32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    qsa_indexer_prep_q_update_k_body<false>(
+        idx_qk, q_ln_w, k_ln_w, q_idx_out, idx_tail, k_comp_cache, start_pos_ptr, rope_delta_ptr,
+        rows, eps, rope_theta);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_indexer_prep_q_update_k_fp8` migrated from Siphon CUDA into Laminar stdlib.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_indexer_prep_q_update_k_fp8<N: dim = 1>(
+    act idx_qk: Tensor<[N], bf16>,
+    weight q_ln_w: Tensor<[N], bf16>,
+    weight k_ln_w: Tensor<[N], bf16>,
+    out q_idx_out: Tensor<[N], bf16>,
+    state idx_tail: Tensor<[N], bf16>,
+    out k_comp_cache: Tensor<[N], fp8_e4m3>,
+    act start_pos_ptr: Tensor<[N], i32>,
+    act rope_delta_ptr: Tensor<[N], i32>,
+    param rows: i32,
+    param eps: f32,
+    param rope_theta: f32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    qsa_indexer_prep_q_update_k_body<true>(
+        idx_qk, q_ln_w, k_ln_w, q_idx_out, idx_tail, k_comp_cache, start_pos_ptr, rope_delta_ptr,
+        rows, eps, rope_theta);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_prep_kv_fp8_prefill` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_prep_kv_fp8_prefill<N: dim = 1>(
+    weight q_proj_out: Tensor<[N], bf16>,
+    weight k_proj_out: Tensor<[N], bf16>,
+    weight v_proj_out: Tensor<[N], bf16>,
+    weight q_norm_w: Tensor<[N], bf16>,
+    weight k_norm_w: Tensor<[N], bf16>,
+    out q_out: Tensor<[N], bf16>,
+    out gate_out: Tensor<[N], bf16>,
+    out k_q_cache: Tensor<[N], fp8_e4m3>,
+    out k_s_cache: Tensor<[N], bf16>,
+    out v_q_cache: Tensor<[N], fp8_e4m3>,
+    out v_s_cache: Tensor<[N], bf16>,
+    weight start_pos_ptr: Tensor<[N], i32>,
+    act rope_delta_ptr: Tensor<[N], i32>,
+    act mrope_t: Tensor<[N], i32>,
+    act mrope_h: Tensor<[N], i32>,
+    act mrope_w: Tensor<[N], i32>,
+    param rows: i32,
+    param num_q_heads: i32,
+    param num_kv_heads: i32,
+    param eps: f32,
+    param rope_theta: f32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    constexpr int kHeadDim = 256;
+    const int r = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (r >= rows) return;
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int pos = start_pos_ptr[0] + r;
+    const int rope_delta = (rope_delta_ptr != nullptr) ? rope_delta_ptr[0] : 0;
+
+    __shared__ float s_sin[32];
+    __shared__ float s_cos[32];
+    __shared__ uint4 s_qw[32];
+    __shared__ uint4 s_kw[32];
+
+    if (warp == 0) {
+        s_qw[lane] = reinterpret_cast<const uint4*>(q_norm_w)[lane];
+    } else if (warp == 1) {
+        s_kw[lane] = reinterpret_cast<const uint4*>(k_norm_w)[lane];
+    } else if (warp == 2) {
+        const int rpos = (mrope_t != nullptr)
+                             ? mrope_pair_pos(lane, mrope_t[r], mrope_h[r], mrope_w[r])
+                             : (pos + rope_delta);
+        const double inv_freq =
+            pow(static_cast<double>(rope_theta), -static_cast<double>(2 * lane) / 64.0);
+        double sd, cd;
+        sincos(static_cast<double>(rpos) * inv_freq, &sd, &cd);
+        s_sin[lane] = static_cast<float>(sd);
+        s_cos[lane] = static_cast<float>(cd);
+    }
+    __syncthreads();
+
+    auto pack_bf16x2 = [](float lo, float hi) -> uint32_t {
+        const __nv_bfloat16 a = f32_to_bf16(lo);
+        const __nv_bfloat16 b = f32_to_bf16(hi);
+        const uint16_t au = *reinterpret_cast<const uint16_t*>(&a);
+        const uint16_t bu = *reinterpret_cast<const uint16_t*>(&b);
+        return static_cast<uint32_t>(au) | (static_cast<uint32_t>(bu) << 16);
+    };
+    auto pack_fp8x4 = [](float a, float b, float c, float d, float s) -> uint32_t {
+        const uint32_t b0 =
+            static_cast<uint32_t>(__nv_cvt_float_to_fp8(a / s, __NV_SATFINITE, __NV_E4M3));
+        const uint32_t b1 =
+            static_cast<uint32_t>(__nv_cvt_float_to_fp8(b / s, __NV_SATFINITE, __NV_E4M3));
+        const uint32_t b2 =
+            static_cast<uint32_t>(__nv_cvt_float_to_fp8(c / s, __NV_SATFINITE, __NV_E4M3));
+        const uint32_t b3 =
+            static_cast<uint32_t>(__nv_cvt_float_to_fp8(d / s, __NV_SATFINITE, __NV_E4M3));
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    };
+
+    const int total_heads = num_q_heads + num_kv_heads;
+    for (int bh = warp; bh < total_heads; bh += 8) {
+        if (bh < num_q_heads) {
+            const uint64_t in_base =
+                (static_cast<uint64_t>(r) * num_q_heads + bh) * (2 * kHeadDim);
+            const uint64_t out_base = (static_cast<uint64_t>(r) * num_q_heads + bh) * kHeadDim;
+            reinterpret_cast<uint4*>(gate_out + out_base)[lane] =
+                reinterpret_cast<const uint4*>(q_proj_out + in_base + kHeadDim)[lane];
+
+            const uint4 q4 = reinterpret_cast<const uint4*>(q_proj_out + in_base)[lane];
+            const uint4 w4 = s_qw[lane];
+            float qv[8] = {bf16_lo(q4.x), bf16_hi(q4.x), bf16_lo(q4.y), bf16_hi(q4.y),
+                           bf16_lo(q4.z), bf16_hi(q4.z), bf16_lo(q4.w), bf16_hi(q4.w)};
+            float wv[8] = {bf16_lo(w4.x), bf16_hi(w4.x), bf16_lo(w4.y), bf16_hi(w4.y),
+                           bf16_lo(w4.z), bf16_hi(w4.z), bf16_lo(w4.w), bf16_hi(w4.w)};
+            float sum_sq = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) sum_sq = fmaf(qv[k], qv[k], sum_sq);
+            const float inv_rms = rsqrtf(warp_sum(sum_sq) / static_cast<float>(kHeadDim) + eps);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                qv[k] = bf16_to_f32(f32_to_bf16(qv[k] * inv_rms * (1.0f + wv[k])));
+            }
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const float partner = __shfl_xor_sync(0xffffffffu, qv[k], 4);
+                if (lane < 8) {
+                    const int ri = (lane & 3) * 8 + k;
+                    const float s = s_sin[ri];
+                    const float c = s_cos[ri];
+                    qv[k] = (lane < 4) ? fmaf(qv[k], c, -partner * s) : fmaf(qv[k], c, partner * s);
+                }
+            }
+            uint4 res;
+            res.x = pack_bf16x2(qv[0], qv[1]);
+            res.y = pack_bf16x2(qv[2], qv[3]);
+            res.z = pack_bf16x2(qv[4], qv[5]);
+            res.w = pack_bf16x2(qv[6], qv[7]);
+            reinterpret_cast<uint4*>(q_out + out_base)[lane] = res;
+        } else {
+            const int kh = bh - num_q_heads;
+            const uint64_t in_base = (static_cast<uint64_t>(r) * num_kv_heads + kh) * kHeadDim;
+            const uint64_t cache_base =
+                (static_cast<uint64_t>(pos) * num_kv_heads + kh) * kHeadDim;
+            const uint64_t scale_base = (static_cast<uint64_t>(pos) * num_kv_heads + kh) * 8;
+
+            // Value FP8 quantization (group size 32 = 4 lanes x 8 elems).
+            const uint4 v4 = reinterpret_cast<const uint4*>(v_proj_out + in_base)[lane];
+            float vv[8] = {bf16_lo(v4.x), bf16_hi(v4.x), bf16_lo(v4.y), bf16_hi(v4.y),
+                           bf16_lo(v4.z), bf16_hi(v4.z), bf16_lo(v4.w), bf16_hi(v4.w)};
+            float v_amax = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) v_amax = fmaxf(v_amax, fabsf(vv[k]));
+            v_amax = fmaxf(v_amax, __shfl_xor_sync(0xffffffffu, v_amax, 1));
+            v_amax = fmaxf(v_amax, __shfl_xor_sync(0xffffffffu, v_amax, 2));
+            const __nv_bfloat16 v_s_bf16 = f32_to_bf16(fmaxf(v_amax / 448.0f, 1e-12f));
+            const float v_s = fmaxf(bf16_to_f32(v_s_bf16), 1e-12f);
+            uint2 v_packed;
+            v_packed.x = pack_fp8x4(vv[0], vv[1], vv[2], vv[3], v_s);
+            v_packed.y = pack_fp8x4(vv[4], vv[5], vv[6], vv[7], v_s);
+            reinterpret_cast<uint2*>(v_q_cache + cache_base)[lane] = v_packed;
+            if ((lane & 3) == 0) v_s_cache[scale_base + (lane >> 2)] = v_s_bf16;
+
+            // Key RMSNorm + partial RoPE + FP8 quantization.
+            const uint4 k4 = reinterpret_cast<const uint4*>(k_proj_out + in_base)[lane];
+            const uint4 kw4 = s_kw[lane];
+            float kv[8] = {bf16_lo(k4.x), bf16_hi(k4.x), bf16_lo(k4.y), bf16_hi(k4.y),
+                           bf16_lo(k4.z), bf16_hi(k4.z), bf16_lo(k4.w), bf16_hi(k4.w)};
+            float kw[8] = {bf16_lo(kw4.x), bf16_hi(kw4.x), bf16_lo(kw4.y), bf16_hi(kw4.y),
+                           bf16_lo(kw4.z), bf16_hi(kw4.z), bf16_lo(kw4.w), bf16_hi(kw4.w)};
+            float sum_sq = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) sum_sq = fmaf(kv[k], kv[k], sum_sq);
+            const float inv_rms = rsqrtf(warp_sum(sum_sq) / static_cast<float>(kHeadDim) + eps);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                kv[k] = bf16_to_f32(f32_to_bf16(kv[k] * inv_rms * (1.0f + kw[k])));
+            }
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const float partner = __shfl_xor_sync(0xffffffffu, kv[k], 4);
+                if (lane < 8) {
+                    const int ri = (lane & 3) * 8 + k;
+                    const float s = s_sin[ri];
+                    const float c = s_cos[ri];
+                    kv[k] = (lane < 4) ? fmaf(kv[k], c, -partner * s) : fmaf(kv[k], c, partner * s);
+                }
+            }
+            float k_amax = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) k_amax = fmaxf(k_amax, fabsf(kv[k]));
+            k_amax = fmaxf(k_amax, __shfl_xor_sync(0xffffffffu, k_amax, 1));
+            k_amax = fmaxf(k_amax, __shfl_xor_sync(0xffffffffu, k_amax, 2));
+            const __nv_bfloat16 k_s_bf16 = f32_to_bf16(fmaxf(k_amax / 448.0f, 1e-12f));
+            const float k_s = fmaxf(bf16_to_f32(k_s_bf16), 1e-12f);
+            uint2 k_packed;
+            k_packed.x = pack_fp8x4(kv[0], kv[1], kv[2], kv[3], k_s);
+            k_packed.y = pack_fp8x4(kv[4], kv[5], kv[6], kv[7], k_s);
+            reinterpret_cast<uint2*>(k_q_cache + cache_base)[lane] = k_packed;
+            if ((lane & 3) == 0) k_s_cache[scale_base + (lane >> 2)] = k_s_bf16;
+        }
+    }"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_prep_kv_nvfp4_prefill` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_prep_kv_nvfp4_prefill<N: dim = 1>(
+    weight q_proj_out: Tensor<[N], bf16>,
+    weight k_proj_out: Tensor<[N], bf16>,
+    weight v_proj_out: Tensor<[N], bf16>,
+    weight q_norm_w: Tensor<[N], bf16>,
+    weight k_norm_w: Tensor<[N], bf16>,
+    out q_out: Tensor<[N], bf16>,
+    out gate_out: Tensor<[N], bf16>,
+    out k_q_cache: Tensor<[N], fp8_e4m3>,
+    out k_s_cache: Tensor<[N], bf16>,
+    out v_q_cache: Tensor<[N], fp8_e4m3>,
+    out v_s_cache: Tensor<[N], bf16>,
+    weight start_pos_ptr: Tensor<[N], i32>,
+    act rope_delta_ptr: Tensor<[N], i32>,
+    act mrope_t: Tensor<[N], i32>,
+    act mrope_h: Tensor<[N], i32>,
+    act mrope_w: Tensor<[N], i32>,
+    param rows: i32,
+    param num_q_heads: i32,
+    param num_kv_heads: i32,
+    param eps: f32,
+    param rope_theta: f32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    constexpr int kHeadDim = 256;
+    constexpr int kPackedDim = kHeadDim / 2;
+    const int r = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (r >= rows) return;
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int pos = start_pos_ptr[0] + r;
+    const int rope_delta = (rope_delta_ptr != nullptr) ? rope_delta_ptr[0] : 0;
+
+    __shared__ float s_sin[32];
+    __shared__ float s_cos[32];
+    __shared__ uint4 s_qw[32];
+    __shared__ uint4 s_kw[32];
+
+    if (warp == 0) {
+        s_qw[lane] = reinterpret_cast<const uint4*>(q_norm_w)[lane];
+    } else if (warp == 1) {
+        s_kw[lane] = reinterpret_cast<const uint4*>(k_norm_w)[lane];
+    } else if (warp == 2) {
+        const int rpos = (mrope_t != nullptr)
+                             ? mrope_pair_pos(lane, mrope_t[r], mrope_h[r], mrope_w[r])
+                             : (pos + rope_delta);
+        const double inv_freq =
+            pow(static_cast<double>(rope_theta), -static_cast<double>(2 * lane) / 64.0);
+        double sd, cd;
+        sincos(static_cast<double>(rpos) * inv_freq, &sd, &cd);
+        s_sin[lane] = static_cast<float>(sd);
+        s_cos[lane] = static_cast<float>(cd);
+    }
+    __syncthreads();
+
+    auto pack_bf16x2 = [](float lo, float hi) -> uint32_t {
+        const __nv_bfloat16 a = f32_to_bf16(lo);
+        const __nv_bfloat16 b = f32_to_bf16(hi);
+        const uint16_t au = *reinterpret_cast<const uint16_t*>(&a);
+        const uint16_t bu = *reinterpret_cast<const uint16_t*>(&b);
+        return static_cast<uint32_t>(au) | (static_cast<uint32_t>(bu) << 16);
+    };
+    auto pack_e2m1x8 = [](const float (&v)[8], float inv) -> uint32_t {
+        const uint32_t b0 = pack_e2m1x2_f32(v[0] * inv, v[1] * inv);
+        const uint32_t b1 = pack_e2m1x2_f32(v[2] * inv, v[3] * inv);
+        const uint32_t b2 = pack_e2m1x2_f32(v[4] * inv, v[5] * inv);
+        const uint32_t b3 = pack_e2m1x2_f32(v[6] * inv, v[7] * inv);
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    };
+
+    const int total_heads = num_q_heads + num_kv_heads;
+    for (int bh = warp; bh < total_heads; bh += 8) {
+        if (bh < num_q_heads) {
+            const uint64_t in_base = (static_cast<uint64_t>(r) * num_q_heads + bh) * (2 * kHeadDim);
+            const uint64_t out_base = (static_cast<uint64_t>(r) * num_q_heads + bh) * kHeadDim;
+            const uint4 q4 = reinterpret_cast<const uint4*>(q_proj_out + in_base)[lane];
+            const uint4 g4 = reinterpret_cast<const uint4*>(q_proj_out + in_base + kHeadDim)[lane];
+            reinterpret_cast<uint4*>(gate_out + out_base)[lane] = g4;
+
+            const uint4 qw4 = s_qw[lane];
+            float qv[8] = {bf16_lo(q4.x), bf16_hi(q4.x), bf16_lo(q4.y), bf16_hi(q4.y),
+                           bf16_lo(q4.z), bf16_hi(q4.z), bf16_lo(q4.w), bf16_hi(q4.w)};
+            float qw[8] = {bf16_lo(qw4.x), bf16_hi(qw4.x), bf16_lo(qw4.y), bf16_hi(qw4.y),
+                           bf16_lo(qw4.z), bf16_hi(qw4.z), bf16_lo(qw4.w), bf16_hi(qw4.w)};
+            float sum_sq = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) sum_sq = fmaf(qv[k], qv[k], sum_sq);
+            const float inv_rms = rsqrtf(warp_sum(sum_sq) / static_cast<float>(kHeadDim) + eps);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                qv[k] = bf16_to_f32(f32_to_bf16(qv[k] * inv_rms * (1.0f + qw[k])));
+            }
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const float partner = __shfl_xor_sync(0xffffffffu, qv[k], 4);
+                if (lane < 8) {
+                    const int ri = (lane & 3) * 8 + k;
+                    const float s = s_sin[ri];
+                    const float c = s_cos[ri];
+                    qv[k] = (lane < 4) ? fmaf(qv[k], c, -partner * s) : fmaf(qv[k], c, partner * s);
+                }
+            }
+            uint4 res;
+            res.x = pack_bf16x2(qv[0], qv[1]);
+            res.y = pack_bf16x2(qv[2], qv[3]);
+            res.z = pack_bf16x2(qv[4], qv[5]);
+            res.w = pack_bf16x2(qv[6], qv[7]);
+            reinterpret_cast<uint4*>(q_out + out_base)[lane] = res;
+        } else {
+            const int kh = bh - num_q_heads;
+            const uint64_t in_base = (static_cast<uint64_t>(r) * num_kv_heads + kh) * kHeadDim;
+            const uint64_t cache_base =
+                (static_cast<uint64_t>(pos) * num_kv_heads + kh) * kPackedDim;
+            const uint64_t scale_base = (static_cast<uint64_t>(pos) * num_kv_heads + kh) * 8;
+
+            const uint4 v4 = reinterpret_cast<const uint4*>(v_proj_out + in_base)[lane];
+            float vv[8] = {bf16_lo(v4.x), bf16_hi(v4.x), bf16_lo(v4.y), bf16_hi(v4.y),
+                           bf16_lo(v4.z), bf16_hi(v4.z), bf16_lo(v4.w), bf16_hi(v4.w)};
+            float v_amax = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) v_amax = fmaxf(v_amax, fabsf(vv[k]));
+            v_amax = fmaxf(v_amax, __shfl_xor_sync(0xffffffffu, v_amax, 1));
+            v_amax = fmaxf(v_amax, __shfl_xor_sync(0xffffffffu, v_amax, 2));
+            const __nv_bfloat16 v_s_bf16 = f32_to_bf16(fmaxf(v_amax / 6.0f, 1e-12f));
+            const float v_inv = 1.0f / fmaxf(bf16_to_f32(v_s_bf16), 1e-12f);
+            reinterpret_cast<uint32_t*>(v_q_cache + cache_base)[lane] = pack_e2m1x8(vv, v_inv);
+            if ((lane & 3) == 0) v_s_cache[scale_base + (lane >> 2)] = v_s_bf16;
+
+            const uint4 k4 = reinterpret_cast<const uint4*>(k_proj_out + in_base)[lane];
+            const uint4 kw4 = s_kw[lane];
+            float kv[8] = {bf16_lo(k4.x), bf16_hi(k4.x), bf16_lo(k4.y), bf16_hi(k4.y),
+                           bf16_lo(k4.z), bf16_hi(k4.z), bf16_lo(k4.w), bf16_hi(k4.w)};
+            float kw[8] = {bf16_lo(kw4.x), bf16_hi(kw4.x), bf16_lo(kw4.y), bf16_hi(kw4.y),
+                           bf16_lo(kw4.z), bf16_hi(kw4.z), bf16_lo(kw4.w), bf16_hi(kw4.w)};
+            float sum_sq = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) sum_sq = fmaf(kv[k], kv[k], sum_sq);
+            const float inv_rms = rsqrtf(warp_sum(sum_sq) / static_cast<float>(kHeadDim) + eps);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                kv[k] = bf16_to_f32(f32_to_bf16(kv[k] * inv_rms * (1.0f + kw[k])));
+            }
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const float partner = __shfl_xor_sync(0xffffffffu, kv[k], 4);
+                if (lane < 8) {
+                    const int ri = (lane & 3) * 8 + k;
+                    const float s = s_sin[ri];
+                    const float c = s_cos[ri];
+                    kv[k] = (lane < 4) ? fmaf(kv[k], c, -partner * s) : fmaf(kv[k], c, partner * s);
+                }
+            }
+            float k_amax = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) k_amax = fmaxf(k_amax, fabsf(kv[k]));
+            k_amax = fmaxf(k_amax, __shfl_xor_sync(0xffffffffu, k_amax, 1));
+            k_amax = fmaxf(k_amax, __shfl_xor_sync(0xffffffffu, k_amax, 2));
+            const __nv_bfloat16 k_s_bf16 = f32_to_bf16(fmaxf(k_amax / 6.0f, 1e-12f));
+            const float k_inv = 1.0f / fmaxf(bf16_to_f32(k_s_bf16), 1e-12f);
+            reinterpret_cast<uint32_t*>(k_q_cache + cache_base)[lane] = pack_e2m1x8(kv, k_inv);
+            if ((lane & 3) == 0) k_s_cache[scale_base + (lane >> 2)] = k_s_bf16;
+        }
+    }"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_indexer_prep_q` migrated from Siphon CUDA into Laminar stdlib.")]
+#[pdl(wait_after_preload = false, trigger = early_stage(0))]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_indexer_prep_q<N: dim = 1>(
+    act idx_qk: Tensor<[N], bf16>,
+    weight q_ln_w: Tensor<[N], bf16>,
+    out q_idx_out: Tensor<[N], bf16>,
+    act start_pos_ptr: Tensor<[N], i32>,
+    act rope_delta_ptr: Tensor<[N], i32>,
+    param rows: i32,
+    param eps: f32,
+    param rope_theta: f32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    constexpr int kDim = 128;
+    const int rh = blockIdx.x;
+    const int d = threadIdx.x;
+    if (rh >= rows * 4 || d >= kDim) return;
+    pdl_wait();
+    pdl_trigger();
+    const int r = rh >> 2;
+    const int h = rh & 3;
+    const int rope_delta = (rope_delta_ptr != nullptr) ? rope_delta_ptr[0] : 0;
+    const int pos = start_pos_ptr[0] + r + rope_delta;
+
+    __shared__ float smem[4];
+    __shared__ float rot_buf[64];
+    const float qv = bf16_to_f32(idx_qk[static_cast<uint64_t>(r) * (5 * kDim) + h * kDim + d]);
+    const int warp = d >> 5;
+    const int lane = d & 31;
+    const float wsum = warp_sum(qv * qv);
+    if (lane == 0) smem[warp] = wsum;
+    __syncthreads();
+    const float inv_rms = rsqrtf((smem[0] + smem[1] + smem[2] + smem[3]) / 128.0f + eps);
+    const float qn = bf16_to_f32(f32_to_bf16(qv * inv_rms * (1.0f + bf16_to_f32(q_ln_w[d]))));
+    if (d < 64) rot_buf[d] = qn;
+    __syncthreads();
+    apply_partial_rope_64(rot_buf, pos, rope_theta);
+    __syncthreads();
+    q_idx_out[static_cast<uint64_t>(rh) * kDim + d] = f32_to_bf16(d < 64 ? rot_buf[d] : qn);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_indexer_prep_q_prefill` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_indexer_prep_q_prefill<N: dim = 1>(
+    weight idx_qk: Tensor<[N], bf16>,
+    weight q_ln_w: Tensor<[N], bf16>,
+    out q_idx_out: Tensor<[N], bf16>,
+    weight start_pos_ptr: Tensor<[N], i32>,
+    act rope_delta_ptr: Tensor<[N], i32>,
+    act mrope_t: Tensor<[N], i32>,
+    act mrope_h: Tensor<[N], i32>,
+    act mrope_w: Tensor<[N], i32>,
+    param rows: i32,
+    param eps: f32,
+    param rope_theta: f32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    constexpr int kDim = 128;
+    const int r = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (r >= rows) return;
+    const int warp = tid >> 5;  // 0..3 = indexer head h
+    const int lane = tid & 31;  // 0..31 -> 4 dims/lane = 128 dims
+    const int pos = start_pos_ptr[0] + r;
+    const int rope_delta = (rope_delta_ptr != nullptr) ? rope_delta_ptr[0] : 0;
+
+    __shared__ float s_sin[32];
+    __shared__ float s_cos[32];
+    __shared__ uint2 s_w[32];
+    if (warp == 0) {
+        s_w[lane] = reinterpret_cast<const uint2*>(q_ln_w)[lane];
+    } else if (warp == 1) {
+        const int rpos = (mrope_t != nullptr)
+                             ? mrope_pair_pos(lane, mrope_t[r], mrope_h[r], mrope_w[r])
+                             : (pos + rope_delta);
+        const double inv_freq =
+            pow(static_cast<double>(rope_theta), -static_cast<double>(2 * lane) / 64.0);
+        double sd, cd;
+        sincos(static_cast<double>(rpos) * inv_freq, &sd, &cd);
+        s_sin[lane] = static_cast<float>(sd);
+        s_cos[lane] = static_cast<float>(cd);
+    }
+    __syncthreads();
+
+    const uint2 q2 =
+        reinterpret_cast<const uint2*>(idx_qk + static_cast<uint64_t>(r) * (5 * kDim) +
+                                       warp * kDim)[lane];
+    const uint2 w2 = s_w[lane];
+    float qv[4] = {bf16_lo(q2.x), bf16_hi(q2.x), bf16_lo(q2.y), bf16_hi(q2.y)};
+    float wv[4] = {bf16_lo(w2.x), bf16_hi(w2.x), bf16_lo(w2.y), bf16_hi(w2.y)};
+    float sum_sq = fmaf(qv[0], qv[0], fmaf(qv[1], qv[1], fmaf(qv[2], qv[2], qv[3] * qv[3])));
+    const float inv_rms = rsqrtf(warp_sum(sum_sq) / 128.0f + eps);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        qv[k] = bf16_to_f32(f32_to_bf16(qv[k] * inv_rms * (1.0f + wv[k])));
+    }
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float partner = __shfl_xor_sync(0xffffffffu, qv[k], 8);
+        if (lane < 16) {
+            const int ri = (lane & 7) * 4 + k;
+            const float s = s_sin[ri];
+            const float c = s_cos[ri];
+            qv[k] = (lane < 8) ? fmaf(qv[k], c, -partner * s) : fmaf(qv[k], c, partner * s);
+        }
+    }
+    auto pack_bf16x2 = [](float lo, float hi) -> uint32_t {
+        const __nv_bfloat16 a = f32_to_bf16(lo);
+        const __nv_bfloat16 b = f32_to_bf16(hi);
+        const uint16_t au = *reinterpret_cast<const uint16_t*>(&a);
+        const uint16_t bu = *reinterpret_cast<const uint16_t*>(&b);
+        return static_cast<uint32_t>(au) | (static_cast<uint32_t>(bu) << 16);
+    };
+    uint2 res;
+    res.x = pack_bf16x2(qv[0], qv[1]);
+    res.y = pack_bf16x2(qv[2], qv[3]);
+    reinterpret_cast<uint2*>(q_idx_out + static_cast<uint64_t>(r * 4 + warp) * kDim)[lane] = res;"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_indexer_update_k_groups` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_indexer_update_k_groups<N: dim = 1>(
+    weight idx_qk: Tensor<[N], bf16>,
+    weight k_ln_w: Tensor<[N], bf16>,
+    weight idx_tail: Tensor<[N], bf16>,
+    out k_comp_cache: Tensor<[N], bf16>,
+    weight start_pos_ptr: Tensor<[N], i32>,
+    act rope_delta_ptr: Tensor<[N], i32>,
+    act mrope_t: Tensor<[N], i32>,
+    act mrope_h: Tensor<[N], i32>,
+    act mrope_w: Tensor<[N], i32>,
+    param mrope_base: i32,
+    param rows: i32,
+    param eps: f32,
+    param rope_theta: f32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    qsa_indexer_update_k_groups_body<false>(
+        idx_qk, k_ln_w, idx_tail, k_comp_cache, start_pos_ptr, rope_delta_ptr, mrope_t, mrope_h,
+        mrope_w, mrope_base, rows, eps, rope_theta);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_indexer_update_k_groups_fp8` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_indexer_update_k_groups_fp8<N: dim = 1>(
+    weight idx_qk: Tensor<[N], bf16>,
+    weight k_ln_w: Tensor<[N], bf16>,
+    weight idx_tail: Tensor<[N], bf16>,
+    out k_comp_cache: Tensor<[N], fp8_e4m3>,
+    weight start_pos_ptr: Tensor<[N], i32>,
+    act rope_delta_ptr: Tensor<[N], i32>,
+    act mrope_t: Tensor<[N], i32>,
+    act mrope_h: Tensor<[N], i32>,
+    act mrope_w: Tensor<[N], i32>,
+    param mrope_base: i32,
+    param rows: i32,
+    param eps: f32,
+    param rope_theta: f32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    qsa_indexer_update_k_groups_body<true>(
+        idx_qk, k_ln_w, idx_tail, k_comp_cache, start_pos_ptr, rope_delta_ptr, mrope_t, mrope_h,
+        mrope_w, mrope_base, rows, eps, rope_theta);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_indexer_update_tail` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_indexer_update_tail<N: dim = 1>(
+    weight idx_qk: Tensor<[N], bf16>,
+    out idx_tail: Tensor<[N], bf16>,
+    weight start_pos_ptr: Tensor<[N], i32>,
+    param rows: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    constexpr int kDim = 128;
+    const int d = threadIdx.x;
+    if (d >= kDim || rows <= 0) return;
+
+    const int start_pos = start_pos_ptr[0];
+    const int first = rows > 4 ? (rows - 4) : 0;
+    for (int r = first; r < rows; ++r) {
+        const int slot = (start_pos + r) & 3;
+        idx_tail[slot * kDim + d] =
+            idx_qk[static_cast<uint64_t>(r) * (5 * kDim) + 4 * kDim + d];
+    }"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_indexer_select` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_indexer_select<N: dim = 1>(
+    weight q_idx: Tensor<[N], bf16>,
+    weight k_comp_cache: Tensor<[N], bf16>,
+    out selected_groups: Tensor<[N], i32>,
+    out score_scratch: Tensor<[N], f32>,
+    weight start_pos_ptr: Tensor<[N], i32>,
+    param rows: i32,
+    param group_budget: i32,
+    param max_groups: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (r >= rows) return;
+
+    const int pos = start_pos_ptr[0] + r;
+    const int num_complete = (pos + 1) >> 2;
+    if (num_complete <= group_budget) return;
+
+    __shared__ float smem_q[4][128];
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t s_prefix;
+    __shared__ int32_t s_remaining;
+    __shared__ int32_t s_write_gt;
+    __shared__ int32_t s_write_eq;
+
+    // Load the 4 indexer query heads (512 floats) into SMEM.
+    for (int i = tid; i < 512; i += 256) {
+        smem_q[i >> 7][i & 127] = bf16_to_f32(q_idx[static_cast<uint64_t>(r) * 512 + i]);
+    }
+    __syncthreads();
+
+    float* scores = score_scratch + static_cast<uint64_t>(r) * max_groups;
+    constexpr float kScale = 0.08838834764831845f;  // 1 / sqrt(128)
+
+    // Score every complete group: 1 thread per group.
+    for (int g = tid; g < num_complete; g += 256) {
+        const __nv_bfloat16* kg = k_comp_cache + static_cast<uint64_t>(g) * 128;
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        for (int i = 0; i < 128; ++i) {
+            const float kv = bf16_to_f32(kg[i]);
+            d0 = fmaf(smem_q[0][i], kv, d0);
+            d1 = fmaf(smem_q[1][i], kv, d1);
+            d2 = fmaf(smem_q[2][i], kv, d2);
+            d3 = fmaf(smem_q[3][i], kv, d3);
+        }
+        const float sc =
+            (fmaxf(0.0f, d0) + fmaxf(0.0f, d1) + fmaxf(0.0f, d2) + fmaxf(0.0f, d3)) * kScale;
+        scores[g] = sc;
+    }
+    __syncthreads();
+
+    // 4-pass 8-bit MSB-first radix select to find exact `group_budget`-th largest key.
+    if (tid == 0) {
+        s_prefix = 0u;
+        s_remaining = group_budget;
+    }
+    __syncthreads();
+
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - pass * 8;
+        const uint32_t mask = pass == 0 ? 0u : (~0u << (32 - pass * 8));
+        hist[tid] = 0u;
+        __syncthreads();
+
+        const uint32_t pref = s_prefix;
+        for (int g = tid; g < num_complete; g += 256) {
+            const uint32_t key = __float_as_uint(scores[g]);
+            if ((key & mask) == pref) {
+                const uint32_t bucket = (key >> shift) & 0xffu;
+                atomicAdd(&hist[bucket], 1u);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            int rem = s_remaining;
+            for (int b = 255; b >= 0; --b) {
+                const int cnt = static_cast<int>(hist[b]);
+                if (cnt >= rem) {
+                    s_prefix = pref | (static_cast<uint32_t>(b) << shift);
+                    s_remaining = rem;
+                    break;
+                }
+                rem -= cnt;
+            }
+        }
+        __syncthreads();
+    }
+
+    const uint32_t thresh = s_prefix;
+    if (tid == 0) {
+        s_write_gt = 0;
+        s_write_eq = 0;
+    }
+    __syncthreads();
+
+    int32_t* out_g = selected_groups + static_cast<uint64_t>(r) * group_budget;
+    // Pass 1: count strictly greater to know how many equal-threshold items we need.
+    for (int g = tid; g < num_complete; g += 256) {
+        const uint32_t key = __float_as_uint(scores[g]);
+        if (key > thresh) {
+            const int dst = atomicAdd(&s_write_gt, 1);
+            if (dst < group_budget) out_g[dst] = g;
+        }
+    }
+    __syncthreads();
+
+    const int gt_cnt = s_write_gt;
+    const int need_eq = group_budget - gt_cnt;
+    if (need_eq > 0) {
+        for (int g = tid; g < num_complete; g += 256) {
+            const uint32_t key = __float_as_uint(scores[g]);
+            if (key == thresh) {
+                const int idx = atomicAdd(&s_write_eq, 1);
+                if (idx < need_eq) out_g[gt_cnt + idx] = g;
+            }
+        }
+    }"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_indexer_score` migrated from Siphon CUDA into Laminar stdlib.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_indexer_score<N: dim = 1>(
+    act q_idx: Tensor<[N], bf16>,
+    act k_comp_cache: Tensor<[N], bf16>,
+    out score_scratch: Tensor<[N], f32>,
+    act start_pos_ptr: Tensor<[N], i32>,
+    param row_offset: i32,
+    param rows: i32,
+    param group_budget: i32,
+    param max_groups: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    qsa_indexer_score_body<false>(
+        q_idx, k_comp_cache, score_scratch, start_pos_ptr, row_offset, rows, group_budget,
+        max_groups);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_indexer_score_fp8` migrated from Siphon CUDA into Laminar stdlib.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_indexer_score_fp8<N: dim = 1>(
+    act q_idx: Tensor<[N], bf16>,
+    act k_comp_cache: Tensor<[N], fp8_e4m3>,
+    out score_scratch: Tensor<[N], f32>,
+    act start_pos_ptr: Tensor<[N], i32>,
+    param row_offset: i32,
+    param rows: i32,
+    param group_budget: i32,
+    param max_groups: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    qsa_indexer_score_body<true>(
+        q_idx, k_comp_cache, score_scratch, start_pos_ptr, row_offset, rows, group_budget,
+        max_groups);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_indexer_score_tc` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 4, max_spills = 0)]
+kernel qwen4_qsa_indexer_score_tc<N: dim = 1>(
+    weight q_idx: Tensor<[N], bf16>,
+    weight k_comp_cache: Tensor<[N], bf16>,
+    out score_scratch: Tensor<[N], f32>,
+    weight start_pos_ptr: Tensor<[N], i32>,
+    param row_offset: i32,
+    param rows: i32,
+    param group_budget: i32,
+    param max_groups: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    qsa_indexer_score_tc_body<false>(
+        q_idx, k_comp_cache, score_scratch, start_pos_ptr, row_offset, rows, group_budget,
+        max_groups);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_indexer_score_tc_fp8` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 4, max_spills = 0)]
+kernel qwen4_qsa_indexer_score_tc_fp8<N: dim = 1>(
+    weight q_idx: Tensor<[N], bf16>,
+    weight k_comp_cache: Tensor<[N], fp8_e4m3>,
+    out score_scratch: Tensor<[N], f32>,
+    weight start_pos_ptr: Tensor<[N], i32>,
+    param row_offset: i32,
+    param rows: i32,
+    param group_budget: i32,
+    param max_groups: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    qsa_indexer_score_tc_body<true>(
+        q_idx, k_comp_cache, score_scratch, start_pos_ptr, row_offset, rows, group_budget,
+        max_groups);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_indexer_topk` migrated from Siphon CUDA into Laminar stdlib.")]
+#[pdl(wait_after_preload = false, trigger = early_stage(0))]
+#[occupancy(min_blocks = 1, max_spills = 0)]
+kernel qwen4_qsa_indexer_topk<N: dim = 1>(
+    act score_scratch: Tensor<[N], f32>,
+    out selected_groups: Tensor<[N], i32>,
+    act start_pos_ptr: Tensor<[N], i32>,
+    param row_offset: i32,
+    param rows: i32,
+    param group_budget: i32,
+    param max_groups: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 1024,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    pdl_wait();
+    pdl_trigger();
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (r >= rows) return;
+
+    const int pos = start_pos_ptr[0] + row_offset + r;
+    const int num_complete = (pos + 1) >> 2;
+    if (num_complete <= group_budget) return;
+
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t s_prefix;
+    __shared__ int32_t s_remaining;
+    __shared__ int32_t s_warp_cnt[32];
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float* scores = score_scratch + static_cast<uint64_t>(r) * max_groups;
+    if (tid == 0) {
+        s_prefix = 0u;
+        s_remaining = group_budget;
+    }
+    __syncthreads();
+
+    // Cache up to `kCacheWaves * 1024` keys per thread in registers (64K context)
+    // to eliminate 5 redundant global memory passes over `score_scratch`.
+    // Must use static loop bounds + `#pragma unroll` so `k_cache` stays in registers (0 spills).
+    constexpr int kCacheWaves = 16;
+    const int num_waves = (num_complete + 1023) >> 10;
+    const bool compact_prefill = rows >= 16 && num_waves <= 8;
+    const bool cached = num_waves <= kCacheWaves;
+    uint32_t k_cache[kCacheWaves];
+    if (cached) {
+#pragma unroll
+        for (int c = 0; c < kCacheWaves; ++c) {
+            if (c < num_waves) {
+                const int g = c * 1024 + tid;
+                k_cache[c] = (g < num_complete) ? __float_as_uint(scores[g]) : 0u;
+            }
+        }
+    }
+
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - pass * 8;
+        const uint32_t mask = pass == 0 ? 0u : (~0u << (32 - pass * 8));
+        if (tid < 256) hist[tid] = 0u;
+        __syncthreads();
+
+        const uint32_t pref = s_prefix;
+        const int32_t rem = s_remaining;
+        auto hist_add_warp = [&](bool valid, uint32_t key) {
+            const bool active_b = valid && ((key & mask) == pref);
+            if (compact_prefill) {
+                if (active_b) atomicAdd(&hist[(key >> shift) & 0xffu], 1u);
+                return;
+            }
+            const uint32_t act_mask = __ballot_sync(0xffffffffu, active_b);
+            if (active_b) {
+                const uint32_t bucket = (key >> shift) & 0xffu;
+                const uint32_t peers = __match_any_sync(act_mask, bucket);
+                if (__ffs(peers) - 1 == lane) {
+                    atomicAdd(&hist[bucket], __popc(peers));
+                }
+            }
+        };
+        if (cached) {
+#pragma unroll
+            for (int c = 0; c < kCacheWaves; ++c) {
+                if (c < num_waves) {
+                    const int g = c * 1024 + tid;
+                    hist_add_warp(g < num_complete, k_cache[c]);
+                }
+            }
+        } else {
+            for (int g_base = 0; g_base < num_complete; g_base += 1024) {
+                const int g = g_base + tid;
+                const uint32_t key = (g < num_complete) ? __float_as_uint(scores[g]) : 0u;
+                hist_add_warp(g < num_complete, key);
+            }
+        }
+        __syncthreads();
+
+        // Parallel 8-warp reverse prefix sum over `hist[255..0]`.
+        uint32_t val = 0u;
+        uint32_t scan = 0u;
+        if (tid < 256) {
+            val = hist[255 - tid];
+            scan = val;
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const uint32_t o = __shfl_up_sync(0xffffffffu, scan, off);
+                if (lane >= off) scan += o;
+            }
+            if (lane == 31) s_warp_cnt[warp] = static_cast<int32_t>(scan);
+        }
+        __syncthreads();
+        if (warp == 0) {
+            int32_t wv = (lane < 8) ? s_warp_cnt[lane] : 0;
+#pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                const int32_t o = __shfl_up_sync(0xffffffffu, wv, off);
+                if (lane >= off) wv += o;
+            }
+            if (lane < 8) s_warp_cnt[lane] = wv;
+        }
+        __syncthreads();
+        if (tid < 256) {
+            const int32_t w_base = (warp > 0) ? s_warp_cnt[warp - 1] : 0;
+            const int32_t incl = w_base + static_cast<int32_t>(scan);
+            const int32_t excl = incl - static_cast<int32_t>(val);
+            if (excl < rem && incl >= rem) {
+                const uint32_t b = 255u - static_cast<uint32_t>(tid);
+                s_prefix = pref | (b << shift);
+                s_remaining = rem - excl;
+            }
+        }
+        __syncthreads();
+    }
+
+    const uint32_t thresh = s_prefix;
+    int32_t* out_g = selected_groups + static_cast<uint64_t>(r) * group_budget;
+
+    // Reuse the histogram for up to 8 waves x 32 warp counts. Pack the counts
+    // above and equal to the threshold into the low and high 16 bits. Neither
+    // can exceed 8192, so a single prefix scan gives both ranks without carry.
+    if (compact_prefill) {
+        const int ties = s_remaining;
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            if (c < num_waves) {
+                const int g = c * 1024 + tid;
+                const uint32_t gt =
+                    __ballot_sync(0xffffffffu, g < num_complete && k_cache[c] > thresh);
+                const uint32_t eq =
+                    __ballot_sync(0xffffffffu, g < num_complete && k_cache[c] == thresh);
+                if (lane == 0) hist[c * 32 + warp] = __popc(gt) | (__popc(eq) << 16);
+            }
+        }
+        __syncthreads();
+        if (warp < num_waves) {
+            uint32_t sum = hist[tid];
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const uint32_t other = __shfl_up_sync(0xffffffffu, sum, off);
+                if (lane >= off) sum += other;
+            }
+            hist[tid] = sum;
+        }
+        __syncthreads();
+        // Write strictly greater keys first, then the required ties. Both
+        // partitions retain ascending group order, including partial waves.
+        const uint32_t mask = (1u << lane) - 1;
+        uint32_t prefix = 0;
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            if (c < num_waves) {
+                const int g = c * 1024 + tid;
+                const uint32_t gt =
+                    __ballot_sync(0xffffffffu, g < num_complete && k_cache[c] > thresh);
+                const uint32_t eq =
+                    __ballot_sync(0xffffffffu, g < num_complete && k_cache[c] == thresh);
+                const uint32_t base = prefix + (warp > 0 ? hist[c * 32 + warp - 1] : 0);
+                const int rank_gt = (base & 0xffffu) + __popc(gt & mask);
+                const int rank_eq = (base >> 16) + __popc(eq & mask);
+                if (g < num_complete && k_cache[c] > thresh) out_g[rank_gt] = g;
+                if (g < num_complete && k_cache[c] == thresh && rank_eq < ties) {
+                    out_g[group_budget - ties + rank_eq] = g;
+                }
+                prefix += hist[c * 32 + 31];
+            }
+        }
+        return;
+    }
+
+    // Deterministic coalesced wave compaction in ascending group-index order (zero atomics).
+    auto compact_wave = [&](int g, bool is_match, int& total, int dst_base, int limit) {
+        if (!__syncthreads_or(is_match)) return;
+        const uint32_t w_mask = __ballot_sync(0xffffffffu, is_match);
+        if (lane == 0) s_warp_cnt[warp] = __popc(w_mask);
+        __syncthreads();
+        if (warp == 0) {
+            int v = s_warp_cnt[lane];
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const int other = __shfl_up_sync(0xffffffffu, v, off);
+                if (lane >= off) v += other;
+            }
+            s_warp_cnt[lane] = v;
+        }
+        __syncthreads();
+        if (is_match) {
+            const int w_off = (warp > 0) ? s_warp_cnt[warp - 1] : 0;
+            const int l_off = __popc(w_mask & ((1u << lane) - 1u));
+            const int idx = total + w_off + l_off;
+            if (idx < limit) out_g[dst_base + idx] = g;
+        }
+        total += s_warp_cnt[31];
+        __syncthreads();
+    };
+
+    int gt_total = 0;
+    if (cached) {
+#pragma unroll
+        for (int c = 0; c < kCacheWaves; ++c) {
+            if (c < num_waves) {
+                const int g = c * 1024 + tid;
+                const bool is_gt = (g < num_complete) && (k_cache[c] > thresh);
+                compact_wave(g, is_gt, gt_total, 0, group_budget);
+            }
+        }
+    } else {
+        for (int g_base = 0; g_base < num_complete; g_base += 1024) {
+            const int g = g_base + tid;
+            const bool is_gt = (g < num_complete) && (__float_as_uint(scores[g]) > thresh);
+            compact_wave(g, is_gt, gt_total, 0, group_budget);
+        }
+    }
+
+    const int need_eq = group_budget - gt_total;
+    if (need_eq > 0) {
+        int eq_total = 0;
+        if (cached) {
+#pragma unroll
+            for (int c = 0; c < kCacheWaves; ++c) {
+                if (c < num_waves && eq_total < need_eq) {
+                    const int g = c * 1024 + tid;
+                    const bool is_eq = (g < num_complete) && (k_cache[c] == thresh);
+                    compact_wave(g, is_eq, eq_total, gt_total, need_eq);
+                }
+            }
+        } else {
+            for (int g_base = 0; g_base < num_complete && eq_total < need_eq; g_base += 1024) {
+                const int g = g_base + tid;
+                const bool is_eq = (g < num_complete) && (__float_as_uint(scores[g]) == thresh);
+                compact_wave(g, is_eq, eq_total, gt_total, need_eq);
+            }
+        }
+    }"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_attention` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_attention<N: dim = 1>(
+    weight q: Tensor<[N], bf16>,
+    weight gate: Tensor<[N], bf16>,
+    weight k_cache: Tensor<[N], bf16>,
+    weight v_cache: Tensor<[N], bf16>,
+    weight selected_groups: Tensor<[N], i32>,
+    out attn_out: Tensor<[N], bf16>,
+    weight start_pos_ptr: Tensor<[N], i32>,
+    param rows: i32,
+    param num_q_heads: i32,
+    param num_kv_heads: i32,
+    param group_budget: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    constexpr int kHeadDim = 256;
+    constexpr float kScale = 0.0625f;  // 1 / sqrt(256)
+    const int r = blockIdx.x;
+    const int qh = blockIdx.y;
+    const int tid = threadIdx.x;
+    if (r >= rows || qh >= num_q_heads || tid >= kHeadDim) return;
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int kh = qh / (num_q_heads / num_kv_heads);
+    const int pos = start_pos_ptr[0] + r;
+    const int num_complete = (pos + 1) >> 2;
+    const bool sparse = num_complete > group_budget;
+    const int total_keys = sparse ? (group_budget * 4 + ((pos + 1) & 3)) : (pos + 1);
+    const int32_t* sel = sparse ? (selected_groups + static_cast<uint64_t>(r) * group_budget)
+                                : nullptr;
+
+    const uint64_t q_row_base = (static_cast<uint64_t>(r) * num_q_heads + qh) * kHeadDim;
+    const uint4 q_vec = reinterpret_cast<const uint4*>(q + q_row_base)[lane];
+    const float q_r[8] = {
+        bf16_lo(q_vec.x) * kScale, bf16_hi(q_vec.x) * kScale,
+        bf16_lo(q_vec.y) * kScale, bf16_hi(q_vec.y) * kScale,
+        bf16_lo(q_vec.z) * kScale, bf16_hi(q_vec.z) * kScale,
+        bf16_lo(q_vec.w) * kScale, bf16_hi(q_vec.w) * kScale,
+    };
+
+    float m_i = -FLT_MAX;
+    float l_i = 0.0f;
+    float o_r[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    const int tail_start = num_complete * 4;
+    for (int idx = warp; idx < total_keys; idx += 8) {
+        int k_pos;
+        if (!sparse) {
+            k_pos = idx;
+        } else if (idx < group_budget * 4) {
+            k_pos = sel[idx >> 2] * 4 + (idx & 3);
+        } else {
+            k_pos = tail_start + (idx - group_budget * 4);
+        }
+        const uint64_t kv_base = (static_cast<uint64_t>(k_pos) * num_kv_heads + kh) * kHeadDim;
+        const uint4 k_vec = reinterpret_cast<const uint4*>(k_cache + kv_base)[lane];
+        float dot = q_r[0] * bf16_lo(k_vec.x);
+        dot = fmaf(q_r[1], bf16_hi(k_vec.x), dot);
+        dot = fmaf(q_r[2], bf16_lo(k_vec.y), dot);
+        dot = fmaf(q_r[3], bf16_hi(k_vec.y), dot);
+        dot = fmaf(q_r[4], bf16_lo(k_vec.z), dot);
+        dot = fmaf(q_r[5], bf16_hi(k_vec.z), dot);
+        dot = fmaf(q_r[6], bf16_lo(k_vec.w), dot);
+        dot = fmaf(q_r[7], bf16_hi(k_vec.w), dot);
+        dot = warp_sum(dot);
+
+        const uint4 v_vec = reinterpret_cast<const uint4*>(v_cache + kv_base)[lane];
+        const float m_new = fmaxf(m_i, dot);
+        const float alpha = expf(m_i - m_new);
+        const float p = expf(dot - m_new);
+        l_i = fmaf(l_i, alpha, p);
+        o_r[0] = fmaf(o_r[0], alpha, p * bf16_lo(v_vec.x));
+        o_r[1] = fmaf(o_r[1], alpha, p * bf16_hi(v_vec.x));
+        o_r[2] = fmaf(o_r[2], alpha, p * bf16_lo(v_vec.y));
+        o_r[3] = fmaf(o_r[3], alpha, p * bf16_hi(v_vec.y));
+        o_r[4] = fmaf(o_r[4], alpha, p * bf16_lo(v_vec.z));
+        o_r[5] = fmaf(o_r[5], alpha, p * bf16_hi(v_vec.z));
+        o_r[6] = fmaf(o_r[6], alpha, p * bf16_lo(v_vec.w));
+        o_r[7] = fmaf(o_r[7], alpha, p * bf16_hi(v_vec.w));
+        m_i = m_new;
+    }
+
+    __shared__ float s_m[8];
+    __shared__ float s_l[8];
+    __shared__ float s_o[8][kHeadDim];
+
+    if (lane == 0) {
+        s_m[warp] = m_i;
+        s_l[warp] = l_i;
+    }
+    const int d0 = lane * 8;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        s_o[warp][d0 + j] = o_r[j];
+    }
+    __syncthreads();
+
+    float m_all = -FLT_MAX;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (s_l[w] > 0.0f) m_all = fmaxf(m_all, s_m[w]);
+    }
+    float l_all = 0.0f;
+    float o_all = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (s_l[w] > 0.0f) {
+            const float scale = expf(s_m[w] - m_all);
+            l_all = fmaf(s_l[w], scale, l_all);
+            o_all = fmaf(s_o[w][tid], scale, o_all);
+        }
+    }
+
+    const uint64_t q_off = q_row_base + tid;
+    const float out_val =
+        (l_all > 0.0f ? (o_all / l_all) : 0.0f) * sigmoidf_fast(bf16_to_f32(gate[q_off]));
+    attn_out[q_off] = f32_to_bf16(out_val);
+    pdl_trigger();"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_attention_fp8` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_attention_fp8<N: dim = 1>(
+    weight q: Tensor<[N], bf16>,
+    weight gate: Tensor<[N], bf16>,
+    weight k_q_cache: Tensor<[N], fp8_e4m3>,
+    weight k_s_cache: Tensor<[N], bf16>,
+    weight v_q_cache: Tensor<[N], fp8_e4m3>,
+    weight v_s_cache: Tensor<[N], bf16>,
+    weight selected_groups: Tensor<[N], i32>,
+    out attn_out: Tensor<[N], bf16>,
+    weight start_pos_ptr: Tensor<[N], i32>,
+    param rows: i32,
+    param num_q_heads: i32,
+    param num_kv_heads: i32,
+    param group_budget: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    constexpr int kHeadDim = 256;
+    constexpr float kScale = 0.0625f;  // 1 / sqrt(256)
+    const int r = blockIdx.x;
+    const int qh = blockIdx.y;
+    const int tid = threadIdx.x;
+    if (r >= rows || qh >= num_q_heads || tid >= kHeadDim) return;
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int grp = lane >> 2;
+    const int kh = qh / (num_q_heads / num_kv_heads);
+    const int pos = start_pos_ptr[0] + r;
+    const int num_complete = (pos + 1) >> 2;
+    const bool sparse = num_complete > group_budget;
+    const int total_keys = sparse ? (group_budget * 4 + ((pos + 1) & 3)) : (pos + 1);
+    const int32_t* sel = sparse ? (selected_groups + static_cast<uint64_t>(r) * group_budget)
+                                : nullptr;
+
+    const uint64_t q_row_base = (static_cast<uint64_t>(r) * num_q_heads + qh) * kHeadDim;
+    const uint4 q_vec = reinterpret_cast<const uint4*>(q + q_row_base)[lane];
+    const float q_r[8] = {
+        bf16_lo(q_vec.x) * kScale, bf16_hi(q_vec.x) * kScale,
+        bf16_lo(q_vec.y) * kScale, bf16_hi(q_vec.y) * kScale,
+        bf16_lo(q_vec.z) * kScale, bf16_hi(q_vec.z) * kScale,
+        bf16_lo(q_vec.w) * kScale, bf16_hi(q_vec.w) * kScale,
+    };
+
+    float m_i = -FLT_MAX;
+    float l_i = 0.0f;
+    float o_r[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    const int tail_start = num_complete * 4;
+    for (int idx = warp; idx < total_keys; idx += 8) {
+        int k_pos;
+        if (!sparse) {
+            k_pos = idx;
+        } else if (idx < group_budget * 4) {
+            k_pos = sel[idx >> 2] * 4 + (idx & 3);
+        } else {
+            k_pos = tail_start + (idx - group_budget * 4);
+        }
+        const uint64_t head_idx = static_cast<uint64_t>(k_pos) * num_kv_heads + kh;
+        const uint64_t kv_base = head_idx * kHeadDim;
+        const uint64_t s_off = head_idx * 8 + grp;
+
+        const uint2 kq = reinterpret_cast<const uint2*>(k_q_cache + kv_base)[lane];
+        const float ks = bf16_to_f32(k_s_cache[s_off]);
+        const float2 k0 = e4m3x2_to_float2(kq.x & 0xffffu);
+        const float2 k1 = e4m3x2_to_float2(kq.x >> 16);
+        const float2 k2 = e4m3x2_to_float2(kq.y & 0xffffu);
+        const float2 k3 = e4m3x2_to_float2(kq.y >> 16);
+        float dot = q_r[0] * k0.x;
+        dot = fmaf(q_r[1], k0.y, dot);
+        dot = fmaf(q_r[2], k1.x, dot);
+        dot = fmaf(q_r[3], k1.y, dot);
+        dot = fmaf(q_r[4], k2.x, dot);
+        dot = fmaf(q_r[5], k2.y, dot);
+        dot = fmaf(q_r[6], k3.x, dot);
+        dot = fmaf(q_r[7], k3.y, dot);
+        dot = warp_sum(dot * ks);
+
+        const uint2 vq = reinterpret_cast<const uint2*>(v_q_cache + kv_base)[lane];
+        const float vs = bf16_to_f32(v_s_cache[s_off]);
+        const float m_new = fmaxf(m_i, dot);
+        const float alpha = expf(m_i - m_new);
+        const float p = expf(dot - m_new);
+        const float ps = p * vs;
+        const float2 v0 = e4m3x2_to_float2(vq.x & 0xffffu);
+        const float2 v1 = e4m3x2_to_float2(vq.x >> 16);
+        const float2 v2 = e4m3x2_to_float2(vq.y & 0xffffu);
+        const float2 v3 = e4m3x2_to_float2(vq.y >> 16);
+        l_i = fmaf(l_i, alpha, p);
+        o_r[0] = fmaf(o_r[0], alpha, ps * v0.x);
+        o_r[1] = fmaf(o_r[1], alpha, ps * v0.y);
+        o_r[2] = fmaf(o_r[2], alpha, ps * v1.x);
+        o_r[3] = fmaf(o_r[3], alpha, ps * v1.y);
+        o_r[4] = fmaf(o_r[4], alpha, ps * v2.x);
+        o_r[5] = fmaf(o_r[5], alpha, ps * v2.y);
+        o_r[6] = fmaf(o_r[6], alpha, ps * v3.x);
+        o_r[7] = fmaf(o_r[7], alpha, ps * v3.y);
+        m_i = m_new;
+    }
+
+    __shared__ float s_m[8];
+    __shared__ float s_l[8];
+    __shared__ float s_o[8][kHeadDim];
+
+    if (lane == 0) {
+        s_m[warp] = m_i;
+        s_l[warp] = l_i;
+    }
+    const int d0 = lane * 8;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        s_o[warp][d0 + j] = o_r[j];
+    }
+    __syncthreads();
+
+    float m_all = -FLT_MAX;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (s_l[w] > 0.0f) m_all = fmaxf(m_all, s_m[w]);
+    }
+    float l_all = 0.0f;
+    float o_all = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (s_l[w] > 0.0f) {
+            const float scale = expf(s_m[w] - m_all);
+            l_all = fmaf(s_l[w], scale, l_all);
+            o_all = fmaf(s_o[w][tid], scale, o_all);
+        }
+    }
+
+    const uint64_t q_off = q_row_base + tid;
+    const float out_val =
+        (l_all > 0.0f ? (o_all / l_all) : 0.0f) * sigmoidf_fast(bf16_to_f32(gate[q_off]));
+    attn_out[q_off] = f32_to_bf16(out_val);
+    pdl_trigger();"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_stage_dedup_groups` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_stage_dedup_groups<N: dim = 1>(
+    weight selected_groups: Tensor<[N], i32>,
+    out unique_groups: Tensor<[N], i32>,
+    out remapped_sel: Tensor<[N], i32>,
+    out num_unique_out: Tensor<[N], i32>,
+    weight start_pos_ptr: Tensor<[N], i32>,
+    param row_offset: i32,
+    param rows: i32,
+    param group_budget: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    constexpr int kTableSize = 6144;
+    const int tid = threadIdx.x;
+    const int start_pos = start_pos_ptr[0] + row_offset;
+    const int min_complete = (start_pos + 1) >> 2;
+    if (min_complete <= group_budget) {
+        if (tid == 0) num_unique_out[0] = 0;
+        return;
+    }
+
+    if (rows == 1) {
+        for (int i = tid; i < group_budget; i += 256) {
+            unique_groups[i] = selected_groups[i];
+            remapped_sel[i] = i;
+        }
+        if (tid == 0) num_unique_out[0] = group_budget;
+        return;
+    }
+
+    __shared__ int32_t ht_key[kTableSize];
+    __shared__ int16_t ht_val[kTableSize];
+    __shared__ int32_t s_count;
+
+    for (int i = tid; i < kTableSize; i += 256) {
+        ht_key[i] = -1;
+    }
+    if (tid == 0) s_count = 0;
+    __syncthreads();
+
+    const int total = rows * group_budget;
+    // Pass 1: insert unique group IDs and assign dense slot indices.
+    for (int idx = tid; idx < total; idx += 256) {
+        const int g = selected_groups[idx];
+        uint32_t h = (static_cast<uint32_t>(g) * 2654435761u) % static_cast<uint32_t>(kTableSize);
+        while (true) {
+            const int prev = atomicCAS(&ht_key[h], -1, g);
+            if (prev == -1) {
+                const int u = atomicAdd(&s_count, 1);
+                unique_groups[u] = g;
+                ht_val[h] = static_cast<int16_t>(u);
+                break;
+            }
+            if (prev == g) break;
+            h = (h + 1u == static_cast<uint32_t>(kTableSize)) ? 0u : (h + 1u);
+        }
+    }
+    __syncthreads();
+
+    // Pass 2: look up remapped slot index for every `(row, slot)` entry.
+    for (int idx = tid; idx < total; idx += 256) {
+        const int g = selected_groups[idx];
+        uint32_t h = (static_cast<uint32_t>(g) * 2654435761u) % static_cast<uint32_t>(kTableSize);
+        while (ht_key[h] != g) {
+            h = (h + 1u == static_cast<uint32_t>(kTableSize)) ? 0u : (h + 1u);
+        }
+        remapped_sel[idx] = static_cast<int32_t>(ht_val[h]);
+    }
+    if (tid == 0) num_unique_out[0] = s_count;"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_stage_dedup_groups_wide` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 1, max_spills = 0)]
+kernel qwen4_qsa_stage_dedup_groups_wide<N: dim = 1>(
+    weight selected_groups: Tensor<[N], i32>,
+    out unique_groups: Tensor<[N], i32>,
+    out remapped_sel: Tensor<[N], i32>,
+    out num_unique_out: Tensor<[N], i32>,
+    out epoch_stamp: Tensor<[N], u32>,
+    out group_to_slot: Tensor<[N], i32>,
+    weight start_pos_ptr: Tensor<[N], i32>,
+    param row_offset: i32,
+    param rows: i32,
+    param group_budget: i32,
+    param epoch: u32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 1024,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    const int tid = threadIdx.x;
+    const int start_pos = start_pos_ptr[0] + row_offset;
+    const int min_complete = (start_pos + 1) >> 2;
+    if (min_complete <= group_budget) {
+        if (tid == 0) num_unique_out[0] = 0;
+        return;
+    }
+
+    __shared__ int32_t s_count;
+    if (tid == 0) s_count = 0;
+    __syncthreads();
+
+    const int total = rows * group_budget;
+    for (int idx = tid; idx < total; idx += 1024) {
+        const int g = selected_groups[idx];
+        if (atomicExch(&epoch_stamp[g], epoch) != epoch) {
+            const int u = atomicAdd(&s_count, 1);
+            unique_groups[u] = g;
+            group_to_slot[g] = u;
+        }
+    }
+    __syncthreads();
+
+    for (int idx = tid; idx < total; idx += 1024) {
+        remapped_sel[idx] = group_to_slot[selected_groups[idx]];
+    }
+    if (tid == 0) num_unique_out[0] = s_count;"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_stage_kv_fp8` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_stage_kv_fp8<N: dim = 1>(
+    weight k_q_host: Tensor<[N], fp8_e4m3>,
+    weight k_s_host: Tensor<[N], bf16>,
+    weight v_q_host: Tensor<[N], fp8_e4m3>,
+    weight v_s_host: Tensor<[N], bf16>,
+    out k_q_stage: Tensor<[N], fp8_e4m3>,
+    out k_s_stage: Tensor<[N], bf16>,
+    out v_q_stage: Tensor<[N], fp8_e4m3>,
+    out v_s_stage: Tensor<[N], bf16>,
+    weight unique_groups: Tensor<[N], i32>,
+    weight num_unique_dev: Tensor<[N], i32>,
+    weight start_pos_ptr: Tensor<[N], i32>,
+    param row_offset: i32,
+    param rows: i32,
+    param group_budget: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    const int warp = (static_cast<int>(blockIdx.x) * 8) + (threadIdx.x >> 5);
+    const int total_warps = static_cast<int>(gridDim.x) * 8;
+    const int lane = threadIdx.x & 31;
+
+    const int start_pos = start_pos_ptr[0] + row_offset;
+    const int end_pos = start_pos + rows;
+    const int min_complete = (start_pos + 1) >> 2;
+
+    const uint4* kq_src = reinterpret_cast<const uint4*>(k_q_host);
+    const uint4* vq_src = reinterpret_cast<const uint4*>(v_q_host);
+    const uint4* ks_src = reinterpret_cast<const uint4*>(k_s_host);
+    const uint4* vs_src = reinterpret_cast<const uint4*>(v_s_host);
+    uint4* kq_dst = reinterpret_cast<uint4*>(k_q_stage);
+    uint4* vq_dst = reinterpret_cast<uint4*>(v_q_stage);
+    uint4* ks_dst = reinterpret_cast<uint4*>(k_s_stage);
+    uint4* vs_dst = reinterpret_cast<uint4*>(v_s_stage);
+
+    auto copy_tok = [&](uint64_t src_t, uint64_t dst_t) {
+        kq_dst[dst_t * 32 + lane] = kq_src[src_t * 32 + lane];
+        vq_dst[dst_t * 32 + lane] = vq_src[src_t * 32 + lane];
+        if (lane < 2) {
+            ks_dst[dst_t * 2 + lane] = ks_src[src_t * 2 + lane];
+            vs_dst[dst_t * 2 + lane] = vs_src[src_t * 2 + lane];
+        }
+    };
+
+    if (min_complete <= group_budget) {
+        for (int t = warp; t < end_pos; t += total_warps) {
+            copy_tok(static_cast<uint64_t>(t), static_cast<uint64_t>(t));
+        }
+        return;
+    }
+
+    const int num_u = num_unique_dev[0];
+    const int grp_toks = num_u * 4;
+    const int tail_base = min_complete * 4;
+    const int tail_toks = max(0, end_pos - tail_base);
+    const int total_toks = grp_toks + tail_toks;
+    for (int dst_t = warp; dst_t < total_toks; dst_t += total_warps) {
+        int src_t;
+        if (dst_t < grp_toks) {
+            src_t = unique_groups[dst_t >> 2] * 4 + (dst_t & 3);
+        } else {
+            src_t = tail_base + (dst_t - grp_toks);
+        }
+        copy_tok(static_cast<uint64_t>(src_t), static_cast<uint64_t>(dst_t));
+    }"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_stage_kv_nvfp4` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_stage_kv_nvfp4<N: dim = 1>(
+    weight k_q_host: Tensor<[N], fp8_e4m3>,
+    weight k_s_host: Tensor<[N], bf16>,
+    weight v_q_host: Tensor<[N], fp8_e4m3>,
+    weight v_s_host: Tensor<[N], bf16>,
+    out k_q_stage: Tensor<[N], fp8_e4m3>,
+    out k_s_stage: Tensor<[N], bf16>,
+    out v_q_stage: Tensor<[N], fp8_e4m3>,
+    out v_s_stage: Tensor<[N], bf16>,
+    weight unique_groups: Tensor<[N], i32>,
+    weight num_unique_dev: Tensor<[N], i32>,
+    weight start_pos_ptr: Tensor<[N], i32>,
+    param row_offset: i32,
+    param rows: i32,
+    param group_budget: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    const int warp = (static_cast<int>(blockIdx.x) * 8) + (threadIdx.x >> 5);
+    const int total_warps = static_cast<int>(gridDim.x) * 8;
+    const int lane = threadIdx.x & 31;
+
+    const int start_pos = start_pos_ptr[0] + row_offset;
+    const int end_pos = start_pos + rows;
+    const int min_complete = (start_pos + 1) >> 2;
+
+    const uint2* kq_src = reinterpret_cast<const uint2*>(k_q_host);
+    const uint2* vq_src = reinterpret_cast<const uint2*>(v_q_host);
+    const uint4* ks_src = reinterpret_cast<const uint4*>(k_s_host);
+    const uint4* vs_src = reinterpret_cast<const uint4*>(v_s_host);
+    uint4* kq_dst = reinterpret_cast<uint4*>(k_q_stage);
+    uint4* vq_dst = reinterpret_cast<uint4*>(v_q_stage);
+    uint4* ks_dst = reinterpret_cast<uint4*>(k_s_stage);
+    uint4* vs_dst = reinterpret_cast<uint4*>(v_s_stage);
+
+    auto copy_tok = [&](uint64_t src_t, uint64_t dst_t) {
+        kq_dst[dst_t * 32 + lane] = e2m1x16_to_e4m3x16(kq_src[src_t * 32 + lane]);
+        vq_dst[dst_t * 32 + lane] = e2m1x16_to_e4m3x16(vq_src[src_t * 32 + lane]);
+        if (lane < 2) {
+            ks_dst[dst_t * 2 + lane] = ks_src[src_t * 2 + lane];
+            vs_dst[dst_t * 2 + lane] = vs_src[src_t * 2 + lane];
+        }
+    };
+
+    if (min_complete <= group_budget) {
+        for (int t = warp; t < end_pos; t += total_warps) {
+            copy_tok(static_cast<uint64_t>(t), static_cast<uint64_t>(t));
+        }
+        return;
+    }
+
+    const int num_u = num_unique_dev[0];
+    const int grp_toks = num_u * 4;
+    const int tail_base = min_complete * 4;
+    const int tail_toks = max(0, end_pos - tail_base);
+    const int total_toks = grp_toks + tail_toks;
+    for (int dst_t = warp; dst_t < total_toks; dst_t += total_warps) {
+        int src_t;
+        if (dst_t < grp_toks) {
+            src_t = unique_groups[dst_t >> 2] * 4 + (dst_t & 3);
+        } else {
+            src_t = tail_base + (dst_t - grp_toks);
+        }
+        copy_tok(static_cast<uint64_t>(src_t), static_cast<uint64_t>(dst_t));
+    }"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_attention_fp8_staged` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_attention_fp8_staged<N: dim = 1>(
+    weight q: Tensor<[N], bf16>,
+    weight gate: Tensor<[N], bf16>,
+    weight k_q_stage: Tensor<[N], fp8_e4m3>,
+    weight k_s_stage: Tensor<[N], bf16>,
+    weight v_q_stage: Tensor<[N], fp8_e4m3>,
+    weight v_s_stage: Tensor<[N], bf16>,
+    weight selected_groups: Tensor<[N], i32>,
+    weight remapped_sel: Tensor<[N], i32>,
+    weight num_unique_dev: Tensor<[N], i32>,
+    out attn_out: Tensor<[N], bf16>,
+    weight start_pos_ptr: Tensor<[N], i32>,
+    param row_offset: i32,
+    param rows: i32,
+    param num_q_heads: i32,
+    param num_kv_heads: i32,
+    param group_budget: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    constexpr int kHeadDim = 256;
+    constexpr float kScale = 0.0625f;  // 1 / sqrt(256)
+    const int r = blockIdx.x;
+    const int qh = blockIdx.y;
+    const int tid = threadIdx.x;
+    if (r >= rows || qh >= num_q_heads || tid >= kHeadDim) return;
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int grp = lane >> 2;
+    const int kh = qh / (num_q_heads / num_kv_heads);
+    const int start_pos = start_pos_ptr[0] + row_offset;
+    const int min_complete = (start_pos + 1) >> 2;
+    const bool staged_sparse = min_complete > group_budget;
+    const int pos = start_pos + r;
+    const int num_complete = (pos + 1) >> 2;
+    const bool sparse = num_complete > group_budget;
+    const int total_keys = sparse ? (group_budget * 4 + ((pos + 1) & 3)) : (pos + 1);
+    const int32_t* sel =
+        sparse ? ((staged_sparse ? remapped_sel : selected_groups) +
+                  static_cast<uint64_t>(r) * group_budget)
+               : nullptr;
+    const int tail_stage_base =
+        staged_sparse ? (num_unique_dev[0] * 4 + (num_complete - min_complete) * 4)
+                      : (num_complete * 4);
+
+    const uint64_t q_row_base = (static_cast<uint64_t>(r) * num_q_heads + qh) * kHeadDim;
+    const uint4 q_vec = reinterpret_cast<const uint4*>(q + q_row_base)[lane];
+    const float q_r[8] = {
+        bf16_lo(q_vec.x) * kScale, bf16_hi(q_vec.x) * kScale,
+        bf16_lo(q_vec.y) * kScale, bf16_hi(q_vec.y) * kScale,
+        bf16_lo(q_vec.z) * kScale, bf16_hi(q_vec.z) * kScale,
+        bf16_lo(q_vec.w) * kScale, bf16_hi(q_vec.w) * kScale,
+    };
+
+    float m_i = -FLT_MAX;
+    float l_i = 0.0f;
+    float o_r[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int idx = warp; idx < total_keys; idx += 8) {
+        int k_pos;
+        if (!sparse) {
+            k_pos = idx;
+        } else if (idx < group_budget * 4) {
+            k_pos = sel[idx >> 2] * 4 + (idx & 3);
+        } else {
+            k_pos = tail_stage_base + (idx - group_budget * 4);
+        }
+        const uint64_t head_idx = static_cast<uint64_t>(k_pos) * num_kv_heads + kh;
+        const uint64_t kv_base = head_idx * kHeadDim;
+        const uint64_t s_off = head_idx * 8 + grp;
+
+        const uint2 kq = reinterpret_cast<const uint2*>(k_q_stage + kv_base)[lane];
+        const float ks = bf16_to_f32(k_s_stage[s_off]);
+        const float2 k0 = e4m3x2_to_float2(kq.x & 0xffffu);
+        const float2 k1 = e4m3x2_to_float2(kq.x >> 16);
+        const float2 k2 = e4m3x2_to_float2(kq.y & 0xffffu);
+        const float2 k3 = e4m3x2_to_float2(kq.y >> 16);
+        float dot = q_r[0] * k0.x;
+        dot = fmaf(q_r[1], k0.y, dot);
+        dot = fmaf(q_r[2], k1.x, dot);
+        dot = fmaf(q_r[3], k1.y, dot);
+        dot = fmaf(q_r[4], k2.x, dot);
+        dot = fmaf(q_r[5], k2.y, dot);
+        dot = fmaf(q_r[6], k3.x, dot);
+        dot = fmaf(q_r[7], k3.y, dot);
+        dot = warp_sum(dot * ks);
+
+        const uint2 vq = reinterpret_cast<const uint2*>(v_q_stage + kv_base)[lane];
+        const float vs = bf16_to_f32(v_s_stage[s_off]);
+        const float m_new = fmaxf(m_i, dot);
+        const float alpha = expf(m_i - m_new);
+        const float p = expf(dot - m_new);
+        const float ps = p * vs;
+        const float2 v0 = e4m3x2_to_float2(vq.x & 0xffffu);
+        const float2 v1 = e4m3x2_to_float2(vq.x >> 16);
+        const float2 v2 = e4m3x2_to_float2(vq.y & 0xffffu);
+        const float2 v3 = e4m3x2_to_float2(vq.y >> 16);
+        l_i = fmaf(l_i, alpha, p);
+        o_r[0] = fmaf(o_r[0], alpha, ps * v0.x);
+        o_r[1] = fmaf(o_r[1], alpha, ps * v0.y);
+        o_r[2] = fmaf(o_r[2], alpha, ps * v1.x);
+        o_r[3] = fmaf(o_r[3], alpha, ps * v1.y);
+        o_r[4] = fmaf(o_r[4], alpha, ps * v2.x);
+        o_r[5] = fmaf(o_r[5], alpha, ps * v2.y);
+        o_r[6] = fmaf(o_r[6], alpha, ps * v3.x);
+        o_r[7] = fmaf(o_r[7], alpha, ps * v3.y);
+        m_i = m_new;
+    }
+
+    __shared__ float s_m[8];
+    __shared__ float s_l[8];
+    __shared__ float s_o[8][kHeadDim];
+
+    if (lane == 0) {
+        s_m[warp] = m_i;
+        s_l[warp] = l_i;
+    }
+    const int d0 = lane * 8;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        s_o[warp][d0 + j] = o_r[j];
+    }
+    __syncthreads();
+
+    float m_all = -FLT_MAX;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (s_l[w] > 0.0f) m_all = fmaxf(m_all, s_m[w]);
+    }
+    float l_all = 0.0f;
+    float o_all = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (s_l[w] > 0.0f) {
+            const float scale = expf(s_m[w] - m_all);
+            l_all = fmaf(s_l[w], scale, l_all);
+            o_all = fmaf(s_o[w][tid], scale, o_all);
+        }
+    }
+
+    const uint64_t q_off = q_row_base + tid;
+    const float out_val =
+        (l_all > 0.0f ? (o_all / l_all) : 0.0f) * sigmoidf_fast(bf16_to_f32(gate[q_off]));
+    attn_out[q_off] = f32_to_bf16(out_val);
+    pdl_trigger();"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_attention_fp8_staged_gqa4` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 1, max_spills = 0)]
+kernel qwen4_qsa_attention_fp8_staged_gqa4<N: dim = 1>(
+    weight q: Tensor<[N], bf16>,
+    weight gate: Tensor<[N], bf16>,
+    weight k_q_buf: Tensor<[N], fp8_e4m3>,
+    weight k_s_buf: Tensor<[N], bf16>,
+    weight v_q_buf: Tensor<[N], fp8_e4m3>,
+    weight v_s_buf: Tensor<[N], bf16>,
+    weight selected_groups: Tensor<[N], i32>,
+    weight remapped_sel: Tensor<[N], i32>,
+    weight num_unique_dev: Tensor<[N], i32>,
+    out attn_out: Tensor<[N], bf16>,
+    weight start_pos_ptr: Tensor<[N], i32>,
+    param row_offset: i32,
+    param rows: i32,
+    param num_q_heads: i32,
+    param num_kv_heads: i32,
+    param group_budget: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    qsa_attention_fp8_gqa_impl<4>(q, gate, k_q_buf, k_s_buf, v_q_buf, v_s_buf, selected_groups,
+                                  remapped_sel, num_unique_dev, attn_out, start_pos_ptr, row_offset,
+                                  rows, num_q_heads, num_kv_heads, group_budget);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_attention_fp8_staged_gqa8` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 4, max_spills = 0)]
+kernel qwen4_qsa_attention_fp8_staged_gqa8<N: dim = 1>(
+    weight q: Tensor<[N], bf16>,
+    weight gate: Tensor<[N], bf16>,
+    weight k_q_buf: Tensor<[N], fp8_e4m3>,
+    weight k_s_buf: Tensor<[N], bf16>,
+    weight v_q_buf: Tensor<[N], fp8_e4m3>,
+    weight v_s_buf: Tensor<[N], bf16>,
+    weight selected_groups: Tensor<[N], i32>,
+    weight remapped_sel: Tensor<[N], i32>,
+    weight num_unique_dev: Tensor<[N], i32>,
+    out attn_out: Tensor<[N], bf16>,
+    weight start_pos_ptr: Tensor<[N], i32>,
+    param row_offset: i32,
+    param rows: i32,
+    param num_q_heads: i32,
+    param num_kv_heads: i32,
+    param group_budget: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    using siphon_ptx::ldmatrix_x4;
+    using siphon_ptx::ldmatrix_x4_trans;
+    using siphon_ptx::mma_bf16_m16n8k16;
+    using siphon_ptx::smem_addr;
+    using siphon_quant::bf16x2_mul;
+    using siphon_quant::e4m3x2_to_bf16x2_scaled;
+
+    constexpr int kHeadDim = 256;
+    constexpr float kLog2E = 1.4426950408889634f;
+    constexpr float kScaleLog2E = 0.0625f * kLog2E;  // (1 / sqrt(256)) * log2(e)
+    const int r = static_cast<int>(blockIdx.x);
+    const int kh = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (r >= rows || kh >= num_kv_heads) return;
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;  // 0..7
+    const int t = lane & 3;   // 0..3
+    const int q_head_base = kh * 8;
+
+    const int start_pos = start_pos_ptr[0] + row_offset;
+    const int min_complete = (start_pos + 1) >> 2;
+    const bool staged_sparse = (num_unique_dev != nullptr) && (min_complete > group_budget);
+    const int pos = start_pos + r;
+    const int num_complete = (pos + 1) >> 2;
+    const bool sparse = num_complete > group_budget;
+    const int total_keys = sparse ? (group_budget * 4 + ((pos + 1) & 3)) : (pos + 1);
+    const int32_t* sel =
+        sparse ? ((staged_sparse ? remapped_sel : selected_groups) +
+                  static_cast<uint64_t>(r) * group_budget)
+               : nullptr;
+    const int tail_stage_base =
+        staged_sparse ? (num_unique_dev[0] * 4 + (num_complete - min_complete) * 4)
+                      : (num_complete * 4);
+
+    // Compact bank-conflict-free SMEM (~21.4 KiB total, 4 CTAs/SM; exact BF16 Q so zero Q
+    // quantization error, and per-warp double-buffered BF16 K/V tiles with lifted single-HMUL2
+    // FP8->BF16 dequant):
+    __shared__ __align__(16) __nv_bfloat16 s_q_bf16[8][264];
+    __shared__ __nv_bfloat16 s_p[4][8][24];
+    __shared__ __align__(16) __nv_bfloat16 s_kv[4][2][16][40];
+    __shared__ __align__(16) __nv_bfloat16 s_ks[4][16][8];
+    __shared__ int32_t s_kpos[4][16];
+    __shared__ float s_merge_m[4];
+    __shared__ float s_merge_l[4];
+    __shared__ float s_merge_o[4][kHeadDim];
+
+    // 1. Cooperatively load BF16 Q[8, 256] into SMEM via coalesced uint4 (4 warps x 2 heads).
+    const uint64_t q_group_base = (static_cast<uint64_t>(r) * num_q_heads + q_head_base) * kHeadDim;
+#pragma unroll
+    for (int sub = 0; sub < 2; ++sub) {
+        const int h_loc = warp * 2 + sub;
+        reinterpret_cast<uint4*>(s_q_bf16[h_loc])[lane] =
+            reinterpret_cast<const uint4*>(q + q_group_base + h_loc * kHeadDim)[lane];
+    }
+    __syncthreads();
+
+    float m_h[2] = {-FLT_MAX, -FLT_MAX};
+    float l_h[2] = {0.0f, 0.0f};
+    float o_acc[16][4];
+#pragma unroll
+    for (int dk = 0; dk < 16; ++dk) {
+        o_acc[dk][0] = 0.0f;
+        o_acc[dk][1] = 0.0f;
+        o_acc[dk][2] = 0.0f;
+        o_acc[dk][3] = 0.0f;
+    }
+
+    const int kv_tok = lane >> 1;  // 0..15 (coalesced uint4 FP8 loads)
+    const int kv_half = lane & 1;  // 0 or 1 (16-dim half of 32-dim scale group)
+    const int ldm_k_row = lane & 15;
+    const int ldm_k_col = (lane >> 4) * 8;
+    const int ldm_v_tok = ((lane >> 4) * 8) + (lane & 7);
+    const int ldm_v_dim = ((lane >> 3) & 1) * 8;
+
+    for (int base = warp * 16; base < total_keys; base += 64) {
+        if (lane < 16) {
+            const int idx = base + lane;
+            int kp = -1;
+            if (idx < total_keys) {
+                if (!sparse) {
+                    kp = idx;
+                } else if (idx < group_budget * 4) {
+                    kp = sel[idx >> 2] * 4 + (idx & 3);
+                } else {
+                    kp = tail_stage_base + (idx - group_budget * 4);
+                }
+            }
+            s_kpos[warp][lane] = kp;
+            *reinterpret_cast<uint4*>(s_ks[warp][lane]) =
+                (kp >= 0) ? *reinterpret_cast<const uint4*>(
+                                k_s_buf + (static_cast<uint64_t>(kp) * num_kv_heads + kh) * 8)
+                          : make_uint4(0u, 0u, 0u, 0u);
+        }
+        __syncwarp();
+
+        const int tv = s_kpos[warp][kv_tok];
+        const uint64_t kv_head =
+            tv >= 0 ? (static_cast<uint64_t>(tv) * num_kv_heads + kh) : 0ull;
+        const uint8_t* kq_ptr = k_q_buf + kv_head * kHeadDim;
+        const uint8_t* vq_ptr = v_q_buf + kv_head * kHeadDim;
+
+        // 2. Exact BF16 Score GEMM: K_bf16[16, 256] x Q_bf16[8, 256]^T -> S^T[16, 8] with
+        //    double-buffered SMEM and lifted single-HMUL2 FP8->BF16 dequant.
+        uint4 cur_q = (tv >= 0) ? reinterpret_cast<const uint4*>(kq_ptr)[kv_half]
+                                : make_uint4(0u, 0u, 0u, 0u);
+        float s_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int grp = 0; grp < 8; ++grp) {
+            const int buf = grp & 1;
+            uint4 nxt_q = make_uint4(0u, 0u, 0u, 0u);
+            if (grp < 7 && tv >= 0) {
+                nxt_q = reinterpret_cast<const uint4*>(kq_ptr + (grp + 1) * 32)[kv_half];
+            }
+            uint4* dst_u4 = reinterpret_cast<uint4*>(&s_kv[warp][buf][kv_tok][kv_half * 16]);
+            if (tv >= 0) {
+                const uint32_t su = __bfloat16_as_ushort(s_ks[warp][kv_tok][grp]);
+                const uint32_t sp = bf16x2_mul(su | (su << 16), 0x77807780u);
+                uint4 d0, d1;
+                d0.x = e4m3x2_to_bf16x2_scaled(cur_q.x & 0xffffu, sp);
+                d0.y = e4m3x2_to_bf16x2_scaled(cur_q.x >> 16, sp);
+                d0.z = e4m3x2_to_bf16x2_scaled(cur_q.y & 0xffffu, sp);
+                d0.w = e4m3x2_to_bf16x2_scaled(cur_q.y >> 16, sp);
+                d1.x = e4m3x2_to_bf16x2_scaled(cur_q.z & 0xffffu, sp);
+                d1.y = e4m3x2_to_bf16x2_scaled(cur_q.z >> 16, sp);
+                d1.z = e4m3x2_to_bf16x2_scaled(cur_q.w & 0xffffu, sp);
+                d1.w = e4m3x2_to_bf16x2_scaled(cur_q.w >> 16, sp);
+                dst_u4[0] = d0;
+                dst_u4[1] = d1;
+            } else {
+                const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+                dst_u4[0] = z;
+                dst_u4[1] = z;
+            }
+            __syncwarp();
+#pragma unroll
+            for (int sub = 0; sub < 2; ++sub) {
+                const int k_off = grp * 32 + sub * 16;
+                uint32_t a[4];
+                ldmatrix_x4(a, smem_addr(&s_kv[warp][buf][ldm_k_row][sub * 16 + ldm_k_col]));
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_q_bf16[g][k_off + 2 * t]);
+                const uint32_t b1 =
+                    *reinterpret_cast<const uint32_t*>(&s_q_bf16[g][k_off + 8 + 2 * t]);
+                mma_bf16_m16n8k16(s_acc, a[0], a[1], a[2], a[3], b0, b1);
+            }
+            cur_q = nxt_q;
+        }
+
+        // 3. Online softmax across 16 tokens for heads (2*t, 2*t + 1).
+        const int tok0 = s_kpos[warp][g];
+        const int tok1 = s_kpos[warp][g + 8];
+        const float sc0 = tok0 >= 0 ? (s_acc[0] * kScaleLog2E) : -FLT_MAX;
+        const float sc1 = tok0 >= 0 ? (s_acc[1] * kScaleLog2E) : -FLT_MAX;
+        const float sc2 = tok1 >= 0 ? (s_acc[2] * kScaleLog2E) : -FLT_MAX;
+        const float sc3 = tok1 >= 0 ? (s_acc[3] * kScaleLog2E) : -FLT_MAX;
+
+        float m_tile0 = fmaxf(sc0, sc2);
+        float m_tile1 = fmaxf(sc1, sc3);
+        m_tile0 = fmaxf(m_tile0, __shfl_xor_sync(0xffffffffu, m_tile0, 16));
+        m_tile0 = fmaxf(m_tile0, __shfl_xor_sync(0xffffffffu, m_tile0, 8));
+        m_tile0 = fmaxf(m_tile0, __shfl_xor_sync(0xffffffffu, m_tile0, 4));
+        m_tile1 = fmaxf(m_tile1, __shfl_xor_sync(0xffffffffu, m_tile1, 16));
+        m_tile1 = fmaxf(m_tile1, __shfl_xor_sync(0xffffffffu, m_tile1, 8));
+        m_tile1 = fmaxf(m_tile1, __shfl_xor_sync(0xffffffffu, m_tile1, 4));
+
+        const float m_new0 = fmaxf(m_h[0], m_tile0);
+        const float m_new1 = fmaxf(m_h[1], m_tile1);
+        const bool need_rescale = (m_new0 > m_h[0]) || (m_new1 > m_h[1]);
+        float alpha0 = 1.0f;
+        float alpha1 = 1.0f;
+        if (__any_sync(0xffffffffu, need_rescale)) {
+            alpha0 = (m_h[0] == -FLT_MAX) ? 0.0f : exp2f(m_h[0] - m_new0);
+            alpha1 = (m_h[1] == -FLT_MAX) ? 0.0f : exp2f(m_h[1] - m_new1);
+#pragma unroll
+            for (int dk = 0; dk < 16; ++dk) {
+                o_acc[dk][0] *= alpha0;
+                o_acc[dk][2] *= alpha0;
+                o_acc[dk][1] *= alpha1;
+                o_acc[dk][3] *= alpha1;
+            }
+        }
+
+        const float p0 = tok0 >= 0 ? exp2f(sc0 - m_new0) : 0.0f;
+        const float p1 = tok0 >= 0 ? exp2f(sc1 - m_new1) : 0.0f;
+        const float p2 = tok1 >= 0 ? exp2f(sc2 - m_new0) : 0.0f;
+        const float p3 = tok1 >= 0 ? exp2f(sc3 - m_new1) : 0.0f;
+
+        float sum_p0 = p0 + p2;
+        float sum_p1 = p1 + p3;
+        sum_p0 += __shfl_xor_sync(0xffffffffu, sum_p0, 16);
+        sum_p0 += __shfl_xor_sync(0xffffffffu, sum_p0, 8);
+        sum_p0 += __shfl_xor_sync(0xffffffffu, sum_p0, 4);
+        sum_p1 += __shfl_xor_sync(0xffffffffu, sum_p1, 16);
+        sum_p1 += __shfl_xor_sync(0xffffffffu, sum_p1, 8);
+        sum_p1 += __shfl_xor_sync(0xffffffffu, sum_p1, 4);
+
+        l_h[0] = fmaf(l_h[0], alpha0, sum_p0);
+        l_h[1] = fmaf(l_h[1], alpha1, sum_p1);
+        m_h[0] = m_new0;
+        m_h[1] = m_new1;
+
+        s_p[warp][2 * t][g] = f32_to_bf16(p0);
+        s_p[warp][2 * t + 1][g] = f32_to_bf16(p1);
+        s_p[warp][2 * t][g + 8] = f32_to_bf16(p2);
+        s_p[warp][2 * t + 1][g + 8] = f32_to_bf16(p3);
+        if (lane < 16) {
+            const int kp = s_kpos[warp][lane];
+            *reinterpret_cast<uint4*>(s_ks[warp][lane]) =
+                (kp >= 0) ? *reinterpret_cast<const uint4*>(
+                                v_s_buf + (static_cast<uint64_t>(kp) * num_kv_heads + kh) * 8)
+                          : make_uint4(0u, 0u, 0u, 0u);
+        }
+        __syncwarp();
+        const uint32_t pb0 = *reinterpret_cast<const uint32_t*>(&s_p[warp][g][2 * t]);
+        const uint32_t pb1 = *reinterpret_cast<const uint32_t*>(&s_p[warp][g][2 * t + 8]);
+
+        // 4. Value GEMM: V^T[256, 16] x P^T[16, 8] -> O^T[256, 8] with double-buffered SMEM
+        //    and lifted single-HMUL2 FP8->BF16 dequant.
+        uint4 cur_q_v = (tv >= 0) ? reinterpret_cast<const uint4*>(vq_ptr)[kv_half]
+                                  : make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+        for (int grp = 0; grp < 8; ++grp) {
+            const int buf = grp & 1;
+            uint4 nxt_q = make_uint4(0u, 0u, 0u, 0u);
+            if (grp < 7 && tv >= 0) {
+                nxt_q = reinterpret_cast<const uint4*>(vq_ptr + (grp + 1) * 32)[kv_half];
+            }
+            uint4* dst_u4 = reinterpret_cast<uint4*>(&s_kv[warp][buf][kv_tok][kv_half * 16]);
+            if (tv >= 0) {
+                const uint32_t su = __bfloat16_as_ushort(s_ks[warp][kv_tok][grp]);
+                const uint32_t sp = bf16x2_mul(su | (su << 16), 0x77807780u);
+                uint4 d0, d1;
+                d0.x = e4m3x2_to_bf16x2_scaled(cur_q_v.x & 0xffffu, sp);
+                d0.y = e4m3x2_to_bf16x2_scaled(cur_q_v.x >> 16, sp);
+                d0.z = e4m3x2_to_bf16x2_scaled(cur_q_v.y & 0xffffu, sp);
+                d0.w = e4m3x2_to_bf16x2_scaled(cur_q_v.y >> 16, sp);
+                d1.x = e4m3x2_to_bf16x2_scaled(cur_q_v.z & 0xffffu, sp);
+                d1.y = e4m3x2_to_bf16x2_scaled(cur_q_v.z >> 16, sp);
+                d1.z = e4m3x2_to_bf16x2_scaled(cur_q_v.w & 0xffffu, sp);
+                d1.w = e4m3x2_to_bf16x2_scaled(cur_q_v.w >> 16, sp);
+                dst_u4[0] = d0;
+                dst_u4[1] = d1;
+            } else {
+                const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+                dst_u4[0] = z;
+                dst_u4[1] = z;
+            }
+            __syncwarp();
+#pragma unroll
+            for (int sub = 0; sub < 2; ++sub) {
+                const int dk = grp * 2 + sub;
+                uint32_t a[4];
+                ldmatrix_x4_trans(
+                    a, smem_addr(&s_kv[warp][buf][ldm_v_tok][sub * 16 + ldm_v_dim]));
+                mma_bf16_m16n8k16(o_acc[dk], a[0], a[1], a[2], a[3], pb0, pb1);
+            }
+            cur_q_v = nxt_q;
+        }
+    }
+
+    // 5. Final 4-warp online-softmax merge + fused `* sigmoid(gate)` store per Q head.
+    // Static indexing of `o_acc` via `sub_h ? ... : ...` keeps all 64 accumulators in registers
+    // (0 bytes stack frame / local memory).
+    for (int h = 0; h < 8; ++h) {
+        const int want_t = h >> 1;
+        const int sub_h = h & 1;
+        if (t == want_t) {
+            if (g == 0) {
+                s_merge_m[warp] = sub_h ? m_h[1] : m_h[0];
+                s_merge_l[warp] = sub_h ? l_h[1] : l_h[0];
+            }
+#pragma unroll
+            for (int dk = 0; dk < 16; ++dk) {
+                s_merge_o[warp][dk * 16 + g] = sub_h ? o_acc[dk][1] : o_acc[dk][0];
+                s_merge_o[warp][dk * 16 + g + 8] = sub_h ? o_acc[dk][3] : o_acc[dk][2];
+            }
+        }
+        __syncthreads();
+
+        float m_all = -FLT_MAX;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            if (s_merge_l[w] > 0.0f) m_all = fmaxf(m_all, s_merge_m[w]);
+        }
+        float l_all = 0.0f;
+        float w_sc[4];
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            w_sc[w] = (s_merge_l[w] > 0.0f) ? exp2f(s_merge_m[w] - m_all) : 0.0f;
+            l_all = fmaf(s_merge_l[w], w_sc[w], l_all);
+        }
+        const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+        const uint64_t q_row_base =
+            (static_cast<uint64_t>(r) * num_q_heads + (q_head_base + h)) * kHeadDim;
+#pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int d = tid + pass * 128;
+            float o_all = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                o_all = fmaf(s_merge_o[w][d], w_sc[w], o_all);
+            }
+            const float out_val = (o_all * inv_l) * sigmoidf_fast(bf16_to_f32(gate[q_row_base + d]));
+            attn_out[q_row_base + d] = f32_to_bf16(out_val);
+        }
+        __syncthreads();
+    }
+    pdl_trigger();"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_attention_fp8_sparse_q8_gqa8` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel qwen4_qsa_attention_fp8_sparse_q8_gqa8<N: dim = 1>(
+    weight q: Tensor<[N], bf16>,
+    weight gate: Tensor<[N], bf16>,
+    weight k_q_buf: Tensor<[N], fp8_e4m3>,
+    weight k_s_buf: Tensor<[N], bf16>,
+    weight v_q_buf: Tensor<[N], fp8_e4m3>,
+    weight v_s_buf: Tensor<[N], bf16>,
+    weight selected_groups: Tensor<[N], i32>,
+    weight remapped_sel: Tensor<[N], i32>,
+    weight num_unique_dev: Tensor<[N], i32>,
+    out attn_out: Tensor<[N], bf16>,
+    weight start_pos_ptr: Tensor<[N], i32>,
+    param row_offset: i32,
+    param rows: i32,
+    param num_q_heads: i32,
+    param num_kv_heads: i32,
+    param group_budget: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    qsa_attention_fp8_sparse_gqa8_impl<8, false>(q, gate, k_q_buf, k_s_buf, v_q_buf, v_s_buf,
+                                                 selected_groups, remapped_sel, num_unique_dev,
+                                                 attn_out, start_pos_ptr, row_offset, rows,
+                                                 num_q_heads, num_kv_heads, group_budget);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_attention_fp8_sparse_q4_gqa8` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 3, max_spills = 0)]
+kernel qwen4_qsa_attention_fp8_sparse_q4_gqa8<N: dim = 1>(
+    weight q: Tensor<[N], bf16>,
+    weight gate: Tensor<[N], bf16>,
+    weight k_q_buf: Tensor<[N], fp8_e4m3>,
+    weight k_s_buf: Tensor<[N], bf16>,
+    weight v_q_buf: Tensor<[N], fp8_e4m3>,
+    weight v_s_buf: Tensor<[N], bf16>,
+    weight selected_groups: Tensor<[N], i32>,
+    weight remapped_sel: Tensor<[N], i32>,
+    weight num_unique_dev: Tensor<[N], i32>,
+    out attn_out: Tensor<[N], bf16>,
+    weight start_pos_ptr: Tensor<[N], i32>,
+    param row_offset: i32,
+    param rows: i32,
+    param num_q_heads: i32,
+    param num_kv_heads: i32,
+    param group_budget: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 128,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_qsa;
+#if SIPHON_SM89
+    qsa_attention_fp8_sparse_gqa8_impl<4, false>(q, gate, k_q_buf, k_s_buf, v_q_buf, v_s_buf,
+#else
+    qsa_attention_fp8_sparse_gqa8_impl<4, true>(q, gate, k_q_buf, k_s_buf, v_q_buf, v_s_buf,
+#endif
+                                                selected_groups, remapped_sel, num_unique_dev,
+                                                attn_out, start_pos_ptr, row_offset, rows,
+                                                num_q_heads, num_kv_heads, group_budget);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_attention_fp8_dense_gqa8` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel qwen4_qsa_attention_fp8_dense_gqa8<N: dim = 1>(
+    weight q: Tensor<[N], bf16>,
+    weight gate: Tensor<[N], bf16>,
+    weight k_q_buf: Tensor<[N], fp8_e4m3>,
+    weight k_s_buf: Tensor<[N], bf16>,
+    weight v_q_buf: Tensor<[N], fp8_e4m3>,
+    weight v_s_buf: Tensor<[N], bf16>,
+    out attn_out: Tensor<[N], bf16>,
+    weight start_pos_ptr: Tensor<[N], i32>,
+    param rows: i32,
+    param num_q_heads: i32,
+    param num_kv_heads: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    using siphon_ptx::ldmatrix_x4;
+    using siphon_ptx::ldmatrix_x4_trans;
+    using siphon_ptx::mma_bf16_m16n8k16;
+    using siphon_ptx::smem_addr;
+    using siphon_quant::bf16x2_mul;
+    using siphon_quant::e4m3x2_to_bf16x2_scaled;
+
+    constexpr int kHeadDim = 256;
+    constexpr float kLog2E = 1.4426950408889634f;
+
+    const int r_block = (static_cast<int>(gridDim.x) - 1) - static_cast<int>(blockIdx.x);
+    const int kh = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;  // 0..7 -> query row `r = r_block * 8 + warp`
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int r_base = r_block * 8;
+    const int r = r_base + warp;
+    const int q_head_base = kh * 8;
+
+    const int start_pos = start_pos_ptr[0];
+    const int pos = start_pos + r;
+    const int cta_max_keys = min(start_pos + r_base + 8, start_pos + rows);
+
+    float m_h[2] = {-FLT_MAX, -FLT_MAX};
+    float l_h[2] = {0.0f, 0.0f};
+    float o_acc[16][4];
+#pragma unroll
+    for (int dk = 0; dk < 16; ++dk) {
+        o_acc[dk][0] = 0.0f;
+        o_acc[dk][1] = 0.0f;
+        o_acc[dk][2] = 0.0f;
+        o_acc[dk][3] = 0.0f;
+    }
+
+    // Fast F16-acc FP16-MMA path (both sm_89 and sm_120a): 48,640 B static SMEM (< 48 KiB ->
+    // 2 CTAs/SM), 2x peak MMA throughput (`m16n8k16.f16.f16.f16.f16`), native hardware
+    // `cvt.rn.f16x2.e4m3x2` dequant, and merged K/V scale loads (-2 `__syncthreads()`/tile).
+    __shared__ __align__(16) __half s_q_f16[8][8][264];
+    __shared__ __align__(16) __half s_kv_f16[32][136];
+    __shared__ __align__(16) __half s_ks[32][8];
+    __shared__ __align__(16) __half s_vs[32][8];
+    __shared__ __half s_p[8][8][40];
+
+    if (r < rows) {
+        const uint64_t q_group_base =
+            (static_cast<uint64_t>(r) * num_q_heads + q_head_base) * kHeadDim;
+#pragma unroll
+        for (int h_loc = 0; h_loc < 8; ++h_loc) {
+            const uint4 qv =
+                reinterpret_cast<const uint4*>(q + q_group_base + h_loc * kHeadDim)[lane];
+            reinterpret_cast<uint4*>(s_q_f16[warp][h_loc])[lane] = make_uint4(
+                bf16x2_to_f16x2_scaled_sm89(qv.x, 0.0625f),
+                bf16x2_to_f16x2_scaled_sm89(qv.y, 0.0625f),
+                bf16x2_to_f16x2_scaled_sm89(qv.z, 0.0625f),
+                bf16x2_to_f16x2_scaled_sm89(qv.w, 0.0625f));
+        }
+    }
+
+    const int v_tok = tid >> 3;
+    const int v_chunk = tid & 7;
+    const int v_grp_loc = v_chunk >> 1;
+    const int v_h16 = v_chunk & 1;
+
+    for (int base = 0; base < cta_max_keys; base += 32) {
+        // Load BOTH K scales (tid 0..31) and V scales (tid 32..63) in a single barrier.
+        if (tid < 32) {
+            const int kp = base + tid;
+            if (kp < cta_max_keys) {
+                const uint4 ks_bf = *reinterpret_cast<const uint4*>(
+                    k_s_buf + (static_cast<uint64_t>(kp) * num_kv_heads + kh) * 8);
+                *reinterpret_cast<uint4*>(s_ks[tid]) = make_uint4(
+                    bf16x2_to_f16x2_scaled_sm89(ks_bf.x, 1.0f),
+                    bf16x2_to_f16x2_scaled_sm89(ks_bf.y, 1.0f),
+                    bf16x2_to_f16x2_scaled_sm89(ks_bf.z, 1.0f),
+                    bf16x2_to_f16x2_scaled_sm89(ks_bf.w, 1.0f));
+            } else {
+                *reinterpret_cast<uint4*>(s_ks[tid]) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        } else if (tid < 64) {
+            const int kt = tid - 32;
+            const int kp = base + kt;
+            if (kp < cta_max_keys) {
+                const uint4 vs_bf = *reinterpret_cast<const uint4*>(
+                    v_s_buf + (static_cast<uint64_t>(kp) * num_kv_heads + kh) * 8);
+                *reinterpret_cast<uint4*>(s_vs[kt]) = make_uint4(
+                    bf16x2_to_f16x2_scaled_sm89(vs_bf.x, 1.0f),
+                    bf16x2_to_f16x2_scaled_sm89(vs_bf.y, 1.0f),
+                    bf16x2_to_f16x2_scaled_sm89(vs_bf.z, 1.0f),
+                    bf16x2_to_f16x2_scaled_sm89(vs_bf.w, 1.0f));
+            } else {
+                *reinterpret_cast<uint4*>(s_vs[kt]) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        const int kv_kp = base + v_tok;
+        const uint64_t kv_kh_idx =
+            (kv_kp < cta_max_keys) ? (static_cast<uint64_t>(kv_kp) * num_kv_heads + kh) : 0ull;
+
+        float s_acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float s_acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int half_d = 0; half_d < 2; ++half_d) {
+            const int grp = half_d * 4 + v_grp_loc;
+            uint4* dst_u4 = reinterpret_cast<uint4*>(&s_kv_f16[v_tok][v_chunk * 16]);
+            if (kv_kp < cta_max_keys) {
+                const uint4 qk = *reinterpret_cast<const uint4*>(k_q_buf + kv_kh_idx * kHeadDim +
+                                                                 grp * 32 + v_h16 * 16);
+                const __half2 sc = __half2half2(s_ks[v_tok][grp]);
+                dst_u4[0] = make_uint4(
+                    e4m3x2_to_f16x2_scaled_sm89(qk.x & 0xffffu, sc),
+                    e4m3x2_to_f16x2_scaled_sm89(qk.x >> 16, sc),
+                    e4m3x2_to_f16x2_scaled_sm89(qk.y & 0xffffu, sc),
+                    e4m3x2_to_f16x2_scaled_sm89(qk.y >> 16, sc));
+                dst_u4[1] = make_uint4(
+                    e4m3x2_to_f16x2_scaled_sm89(qk.z & 0xffffu, sc),
+                    e4m3x2_to_f16x2_scaled_sm89(qk.z >> 16, sc),
+                    e4m3x2_to_f16x2_scaled_sm89(qk.w & 0xffffu, sc),
+                    e4m3x2_to_f16x2_scaled_sm89(qk.w >> 16, sc));
+            } else {
+                const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+                dst_u4[0] = z;
+                dst_u4[1] = z;
+            }
+            __syncthreads();
+
+            if (r < rows && base <= pos) {
+                const int ldm_k_row = lane & 15;
+                const int ldm_k_col = (lane >> 4) * 8;
+                uint32_t sh0 = 0u, sh1 = 0u;
+#pragma unroll
+                for (int sub_k = 0; sub_k < 8; ++sub_k) {
+                    const int k_off = half_d * 128 + sub_k * 16;
+                    const uint32_t b0 =
+                        *reinterpret_cast<const uint32_t*>(&s_q_f16[warp][g][k_off + 2 * t]);
+                    const uint32_t b1 =
+                        *reinterpret_cast<const uint32_t*>(&s_q_f16[warp][g][k_off + 8 + 2 * t]);
+                    uint32_t a0[4];
+                    ldmatrix_x4(a0, smem_addr(&s_kv_f16[ldm_k_row][sub_k * 16 + ldm_k_col]));
+                    if (sub_k == 0) {
+                        mma_f16_m16n8k16_init_sm89(sh0, sh1, a0[0], a0[1], a0[2], a0[3], b0, b1);
+                    } else {
+                        mma_f16_m16n8k16_acc_sm89(sh0, sh1, a0[0], a0[1], a0[2], a0[3], b0, b1);
+                    }
+                }
+                {
+                    const float2 f00 = __half22float2(*reinterpret_cast<const __half2*>(&sh0));
+                    const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&sh1));
+                    s_acc0[0] += f00.x;
+                    s_acc0[1] += f00.y;
+                    s_acc0[2] += f01.x;
+                    s_acc0[3] += f01.y;
+                }
+#pragma unroll
+                for (int sub_k = 0; sub_k < 8; ++sub_k) {
+                    const int k_off = half_d * 128 + sub_k * 16;
+                    const uint32_t b0 =
+                        *reinterpret_cast<const uint32_t*>(&s_q_f16[warp][g][k_off + 2 * t]);
+                    const uint32_t b1 =
+                        *reinterpret_cast<const uint32_t*>(&s_q_f16[warp][g][k_off + 8 + 2 * t]);
+                    uint32_t a1[4];
+                    ldmatrix_x4(a1, smem_addr(&s_kv_f16[16 + ldm_k_row][sub_k * 16 + ldm_k_col]));
+                    if (sub_k == 0) {
+                        mma_f16_m16n8k16_init_sm89(sh0, sh1, a1[0], a1[1], a1[2], a1[3], b0, b1);
+                    } else {
+                        mma_f16_m16n8k16_acc_sm89(sh0, sh1, a1[0], a1[1], a1[2], a1[3], b0, b1);
+                    }
+                }
+                {
+                    const float2 f10 = __half22float2(*reinterpret_cast<const __half2*>(&sh0));
+                    const float2 f11 = __half22float2(*reinterpret_cast<const __half2*>(&sh1));
+                    s_acc1[0] += f10.x;
+                    s_acc1[1] += f10.y;
+                    s_acc1[2] += f11.x;
+                    s_acc1[3] += f11.y;
+                }
+            }
+            __syncthreads();
+        }
+
+        uint32_t pb0_0 = 0u, pb1_0 = 0u, pb0_1 = 0u, pb1_1 = 0u;
+        if (r < rows && base <= pos) {
+            const bool v00 = (base + g) <= pos;
+            const bool v01 = (base + g + 8) <= pos;
+            const bool v10 = (base + 16 + g) <= pos;
+            const bool v11 = (base + 24 + g) <= pos;
+            const float sc00 = v00 ? (s_acc0[0] * kLog2E) : -FLT_MAX;
+            const float sc01 = v00 ? (s_acc0[1] * kLog2E) : -FLT_MAX;
+            const float sc02 = v01 ? (s_acc0[2] * kLog2E) : -FLT_MAX;
+            const float sc03 = v01 ? (s_acc0[3] * kLog2E) : -FLT_MAX;
+            const float sc10 = v10 ? (s_acc1[0] * kLog2E) : -FLT_MAX;
+            const float sc11 = v10 ? (s_acc1[1] * kLog2E) : -FLT_MAX;
+            const float sc12 = v11 ? (s_acc1[2] * kLog2E) : -FLT_MAX;
+            const float sc13 = v11 ? (s_acc1[3] * kLog2E) : -FLT_MAX;
+
+            float m_tile0 = fmaxf(fmaxf(sc00, sc02), fmaxf(sc10, sc12));
+            float m_tile1 = fmaxf(fmaxf(sc01, sc03), fmaxf(sc11, sc13));
+            m_tile0 = fmaxf(m_tile0, __shfl_xor_sync(0xffffffffu, m_tile0, 16));
+            m_tile0 = fmaxf(m_tile0, __shfl_xor_sync(0xffffffffu, m_tile0, 8));
+            m_tile0 = fmaxf(m_tile0, __shfl_xor_sync(0xffffffffu, m_tile0, 4));
+            m_tile1 = fmaxf(m_tile1, __shfl_xor_sync(0xffffffffu, m_tile1, 16));
+            m_tile1 = fmaxf(m_tile1, __shfl_xor_sync(0xffffffffu, m_tile1, 8));
+            m_tile1 = fmaxf(m_tile1, __shfl_xor_sync(0xffffffffu, m_tile1, 4));
+
+            const float m_new0 = fmaxf(m_h[0], m_tile0);
+            const float m_new1 = fmaxf(m_h[1], m_tile1);
+            const bool need_rescale = (m_new0 > m_h[0]) || (m_new1 > m_h[1]);
+            float alpha0 = 1.0f;
+            float alpha1 = 1.0f;
+            if (__any_sync(0xffffffffu, need_rescale)) {
+                alpha0 = (m_h[0] == -FLT_MAX) ? 0.0f : exp2f(m_h[0] - m_new0);
+                alpha1 = (m_h[1] == -FLT_MAX) ? 0.0f : exp2f(m_h[1] - m_new1);
+#pragma unroll
+                for (int dk = 0; dk < 16; ++dk) {
+                    o_acc[dk][0] *= alpha0;
+                    o_acc[dk][2] *= alpha0;
+                    o_acc[dk][1] *= alpha1;
+                    o_acc[dk][3] *= alpha1;
+                }
+            }
+
+            const float p00 = v00 ? exp2f(sc00 - m_new0) : 0.0f;
+            const float p01 = v00 ? exp2f(sc01 - m_new1) : 0.0f;
+            const float p02 = v01 ? exp2f(sc02 - m_new0) : 0.0f;
+            const float p03 = v01 ? exp2f(sc03 - m_new1) : 0.0f;
+            const float p10 = v10 ? exp2f(sc10 - m_new0) : 0.0f;
+            const float p11 = v10 ? exp2f(sc11 - m_new1) : 0.0f;
+            const float p12 = v11 ? exp2f(sc12 - m_new0) : 0.0f;
+            const float p13 = v11 ? exp2f(sc13 - m_new1) : 0.0f;
+
+            float sum_p0 = (p00 + p02) + (p10 + p12);
+            float sum_p1 = (p01 + p03) + (p11 + p13);
+            sum_p0 += __shfl_xor_sync(0xffffffffu, sum_p0, 16);
+            sum_p0 += __shfl_xor_sync(0xffffffffu, sum_p0, 8);
+            sum_p0 += __shfl_xor_sync(0xffffffffu, sum_p0, 4);
+            sum_p1 += __shfl_xor_sync(0xffffffffu, sum_p1, 16);
+            sum_p1 += __shfl_xor_sync(0xffffffffu, sum_p1, 8);
+            sum_p1 += __shfl_xor_sync(0xffffffffu, sum_p1, 4);
+
+            l_h[0] = fmaf(l_h[0], alpha0, sum_p0);
+            l_h[1] = fmaf(l_h[1], alpha1, sum_p1);
+            m_h[0] = m_new0;
+            m_h[1] = m_new1;
+
+            s_p[warp][2 * t][g] = __float2half_rn(p00);
+            s_p[warp][2 * t + 1][g] = __float2half_rn(p01);
+            s_p[warp][2 * t][g + 8] = __float2half_rn(p02);
+            s_p[warp][2 * t + 1][g + 8] = __float2half_rn(p03);
+            s_p[warp][2 * t][16 + g] = __float2half_rn(p10);
+            s_p[warp][2 * t + 1][16 + g] = __float2half_rn(p11);
+            s_p[warp][2 * t][24 + g] = __float2half_rn(p12);
+            s_p[warp][2 * t + 1][24 + g] = __float2half_rn(p13);
+            __syncwarp();
+            pb0_0 = *reinterpret_cast<const uint32_t*>(&s_p[warp][g][2 * t]);
+            pb1_0 = *reinterpret_cast<const uint32_t*>(&s_p[warp][g][2 * t + 8]);
+            pb0_1 = *reinterpret_cast<const uint32_t*>(&s_p[warp][g][16 + 2 * t]);
+            pb1_1 = *reinterpret_cast<const uint32_t*>(&s_p[warp][g][16 + 2 * t + 8]);
+        }
+
+#pragma unroll
+        for (int half_d = 0; half_d < 2; ++half_d) {
+            const int grp = half_d * 4 + v_grp_loc;
+            uint4* dst_u4 = reinterpret_cast<uint4*>(&s_kv_f16[v_tok][v_chunk * 16]);
+            if (kv_kp < cta_max_keys) {
+                const uint4 qv = *reinterpret_cast<const uint4*>(v_q_buf + kv_kh_idx * kHeadDim +
+                                                                 grp * 32 + v_h16 * 16);
+                const __half2 sc = __half2half2(s_vs[v_tok][grp]);
+                dst_u4[0] = make_uint4(
+                    e4m3x2_to_f16x2_scaled_sm89(qv.x & 0xffffu, sc),
+                    e4m3x2_to_f16x2_scaled_sm89(qv.x >> 16, sc),
+                    e4m3x2_to_f16x2_scaled_sm89(qv.y & 0xffffu, sc),
+                    e4m3x2_to_f16x2_scaled_sm89(qv.y >> 16, sc));
+                dst_u4[1] = make_uint4(
+                    e4m3x2_to_f16x2_scaled_sm89(qv.z & 0xffffu, sc),
+                    e4m3x2_to_f16x2_scaled_sm89(qv.z >> 16, sc),
+                    e4m3x2_to_f16x2_scaled_sm89(qv.w & 0xffffu, sc),
+                    e4m3x2_to_f16x2_scaled_sm89(qv.w >> 16, sc));
+            } else {
+                const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+                dst_u4[0] = z;
+                dst_u4[1] = z;
+            }
+            __syncthreads();
+
+            if (r < rows && base <= pos) {
+                const int ldm_v_tok = ((lane >> 4) * 8) + (lane & 7);
+                const int ldm_v_dim = ((lane >> 3) & 1) * 8;
+#pragma unroll
+                for (int sub_d = 0; sub_d < 8; ++sub_d) {
+                    const int dk = half_d * 8 + sub_d;
+                    uint32_t a0[4];
+                    ldmatrix_x4_trans(a0,
+                                      smem_addr(&s_kv_f16[ldm_v_tok][sub_d * 16 + ldm_v_dim]));
+                    uint32_t oh0, oh1;
+                    mma_f16_m16n8k16_init_sm89(oh0, oh1, a0[0], a0[1], a0[2], a0[3], pb0_0, pb1_0);
+                    uint32_t a1[4];
+                    ldmatrix_x4_trans(
+                        a1, smem_addr(&s_kv_f16[16 + ldm_v_tok][sub_d * 16 + ldm_v_dim]));
+                    mma_f16_m16n8k16_acc_sm89(oh0, oh1, a1[0], a1[1], a1[2], a1[3], pb0_1, pb1_1);
+                    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&oh0));
+                    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&oh1));
+                    o_acc[dk][0] += f0.x;
+                    o_acc[dk][1] += f0.y;
+                    o_acc[dk][2] += f1.x;
+                    o_acc[dk][3] += f1.y;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // 5. Direct per-warp epilogue: normalize + `* sigmoid(gate)` + store (ZERO cross-warp merge!).
+    if (r < rows) {
+        const float inv_l0 = (l_h[0] > 0.0f) ? (1.0f / l_h[0]) : 0.0f;
+        const float inv_l1 = (l_h[1] > 0.0f) ? (1.0f / l_h[1]) : 0.0f;
+        const uint64_t row_base = static_cast<uint64_t>(r) * num_q_heads;
+        const uint64_t h0_base = (row_base + (q_head_base + 2 * t)) * kHeadDim;
+        const uint64_t h1_base = (row_base + (q_head_base + 2 * t + 1)) * kHeadDim;
+#pragma unroll
+        for (int dk = 0; dk < 16; ++dk) {
+            const int d0 = dk * 16 + g;
+            const int d1 = d0 + 8;
+            attn_out[h0_base + d0] = f32_to_bf16((o_acc[dk][0] * inv_l0) *
+                                                 sigmoidf_fast(bf16_to_f32(gate[h0_base + d0])));
+            attn_out[h0_base + d1] = f32_to_bf16((o_acc[dk][2] * inv_l0) *
+                                                 sigmoidf_fast(bf16_to_f32(gate[h0_base + d1])));
+            attn_out[h1_base + d0] = f32_to_bf16((o_acc[dk][1] * inv_l1) *
+                                                 sigmoidf_fast(bf16_to_f32(gate[h1_base + d0])));
+            attn_out[h1_base + d1] = f32_to_bf16((o_acc[dk][3] * inv_l1) *
+                                                 sigmoidf_fast(bf16_to_f32(gate[h1_base + d1])));
+        }
+    }
+    pdl_trigger();"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_attention_fp8_split_gqa8_batch` migrated from Siphon CUDA into Laminar stdlib.")]
+#[pdl(wait_after_preload = false, trigger = early_stage(0))]
+#[occupancy(min_blocks = 8, max_spills = 0)]
+kernel qwen4_qsa_attention_fp8_split_gqa8_batch<N: dim = 1>(
+    act q: Tensor<[N], bf16>,
+    act k_q_ptrs: Tensor<[N], u64>,
+    act k_s_ptrs: Tensor<[N], u64>,
+    act v_q_ptrs: Tensor<[N], u64>,
+    act v_s_ptrs: Tensor<[N], u64>,
+    act selected_groups: Tensor<[N], i32>,
+    out part_m: Tensor<[N], f32>,
+    out part_l: Tensor<[N], f32>,
+    out part_o: Tensor<[N], f32>,
+    act slot_ids: Tensor<[N], i32>,
+    act positions: Tensor<[N], i32>,
+    param batch: i32,
+    param num_q_heads: i32,
+    param num_kv_heads: i32,
+    param group_budget: i32,
+    param num_splits: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 64,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    pdl_wait();
+    const int r = static_cast<int>(blockIdx.x);
+    const int kh = static_cast<int>(blockIdx.y);
+    const int split = static_cast<int>(blockIdx.z);
+    if (r >= batch || kh >= num_kv_heads || split >= num_splits) {
+        pdl_trigger();
+        return;
+    }
+
+    const int slot = slot_ids[r];
+    const int pos = positions[r];
+    const int num_complete = (pos + 1) >> 2;
+    const bool sparse = num_complete > group_budget;
+    const int32_t* sel =
+        sparse ? (selected_groups + static_cast<uint64_t>(r) * group_budget) : nullptr;
+    const int tail_stage_base = num_complete * 4;
+
+    qsa_attention_fp8_split_gqa8_body<false, false>(
+        q, reinterpret_cast<const uint8_t*>(k_q_ptrs[slot]),
+        reinterpret_cast<const __nv_bfloat16*>(k_s_ptrs[slot]),
+        reinterpret_cast<const uint8_t*>(v_q_ptrs[slot]),
+        reinterpret_cast<const __nv_bfloat16*>(v_s_ptrs[slot]), sel, part_m, part_l, part_o,
+        nullptr, nullptr, r, kh, split, pos, sparse, tail_stage_base, num_q_heads, num_kv_heads,
+        group_budget, -1, -1, num_splits);
+    pdl_trigger();"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_attention_fp8_direct_gqa8_batch` migrated from Siphon CUDA into Laminar stdlib.")]
+#[pdl(wait_after_preload = false, trigger = early_stage(0))]
+#[occupancy(min_blocks = 8, max_spills = 0)]
+kernel qwen4_qsa_attention_fp8_direct_gqa8_batch<N: dim = 1>(
+    act q: Tensor<[N], bf16>,
+    act gate: Tensor<[N], bf16>,
+    act k_q_ptrs: Tensor<[N], u64>,
+    act k_s_ptrs: Tensor<[N], u64>,
+    act v_q_ptrs: Tensor<[N], u64>,
+    act v_s_ptrs: Tensor<[N], u64>,
+    act selected_groups: Tensor<[N], i32>,
+    out attn_out: Tensor<[N], bf16>,
+    act slot_ids: Tensor<[N], i32>,
+    act positions: Tensor<[N], i32>,
+    param batch: i32,
+    param num_q_heads: i32,
+    param num_kv_heads: i32,
+    param group_budget: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 64,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    pdl_wait();
+    const int r = static_cast<int>(blockIdx.x);
+    const int kh = static_cast<int>(blockIdx.y);
+    if (r >= batch || kh >= num_kv_heads) {
+        pdl_trigger();
+        return;
+    }
+
+    const int slot = slot_ids[r];
+    const int pos = positions[r];
+    const int num_complete = (pos + 1) >> 2;
+    const bool sparse = num_complete > group_budget;
+    const int32_t* sel =
+        sparse ? (selected_groups + static_cast<uint64_t>(r) * group_budget) : nullptr;
+    const int tail_stage_base = num_complete * 4;
+
+    qsa_attention_fp8_split_gqa8_body<false, true>(
+        q, reinterpret_cast<const uint8_t*>(k_q_ptrs[slot]),
+        reinterpret_cast<const __nv_bfloat16*>(k_s_ptrs[slot]),
+        reinterpret_cast<const uint8_t*>(v_q_ptrs[slot]),
+        reinterpret_cast<const __nv_bfloat16*>(v_s_ptrs[slot]), sel, nullptr, nullptr, nullptr,
+        gate, attn_out, r, kh, 0, pos, sparse, tail_stage_base, num_q_heads, num_kv_heads,
+        group_budget, -1, -1, 1);
+    pdl_trigger();"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_attention_fp8_host_split_gqa8_batch` migrated from Siphon CUDA into Laminar stdlib.")]
+#[pdl(wait_after_preload = false, trigger = early_stage(0))]
+#[occupancy(min_blocks = 6, max_spills = 0)]
+kernel qwen4_qsa_attention_fp8_host_split_gqa8_batch<N: dim = 1>(
+    act q: Tensor<[N], bf16>,
+    act k_q_ptrs: Tensor<[N], u64>,
+    act k_s_ptrs: Tensor<[N], u64>,
+    act v_q_ptrs: Tensor<[N], u64>,
+    act v_s_ptrs: Tensor<[N], u64>,
+    act selected_groups: Tensor<[N], i32>,
+    out part_m: Tensor<[N], f32>,
+    out part_l: Tensor<[N], f32>,
+    out part_o: Tensor<[N], f32>,
+    act slot_ids: Tensor<[N], i32>,
+    act positions: Tensor<[N], i32>,
+    param batch: i32,
+    param num_q_heads: i32,
+    param num_kv_heads: i32,
+    param group_budget: i32,
+    param num_splits: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 64,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    pdl_wait();
+    const int r = static_cast<int>(blockIdx.x);
+    const int kh = static_cast<int>(blockIdx.y);
+    const int split = static_cast<int>(blockIdx.z);
+    if (r >= batch || kh >= num_kv_heads || split >= num_splits) {
+        pdl_trigger();
+        return;
+    }
+
+    const int slot = slot_ids[r];
+    const int pos = positions[r];
+    const int num_complete = (pos + 1) >> 2;
+    const bool sparse = num_complete > group_budget;
+    const int32_t* sel =
+        sparse ? (selected_groups + static_cast<uint64_t>(r) * group_budget) : nullptr;
+    const int tail_stage_base = num_complete * 4;
+
+    qsa_attention_host_gqa8_body<false, false>(
+        q, reinterpret_cast<const uint8_t*>(k_q_ptrs[slot]),
+        reinterpret_cast<const __nv_bfloat16*>(k_s_ptrs[slot]),
+        reinterpret_cast<const uint8_t*>(v_q_ptrs[slot]),
+        reinterpret_cast<const __nv_bfloat16*>(v_s_ptrs[slot]), sel, part_m, part_l, part_o,
+        nullptr, nullptr, r, kh, split, pos, sparse, tail_stage_base, num_q_heads, num_kv_heads,
+        group_budget, num_splits);
+    pdl_trigger();"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_attention_fp8_host_direct_gqa8_batch` migrated from Siphon CUDA into Laminar stdlib.")]
+#[pdl(wait_after_preload = false, trigger = early_stage(0))]
+#[occupancy(min_blocks = 6, max_spills = 0)]
+kernel qwen4_qsa_attention_fp8_host_direct_gqa8_batch<N: dim = 1>(
+    act q: Tensor<[N], bf16>,
+    act gate: Tensor<[N], bf16>,
+    act k_q_ptrs: Tensor<[N], u64>,
+    act k_s_ptrs: Tensor<[N], u64>,
+    act v_q_ptrs: Tensor<[N], u64>,
+    act v_s_ptrs: Tensor<[N], u64>,
+    act selected_groups: Tensor<[N], i32>,
+    out attn_out: Tensor<[N], bf16>,
+    act slot_ids: Tensor<[N], i32>,
+    act positions: Tensor<[N], i32>,
+    param batch: i32,
+    param num_q_heads: i32,
+    param num_kv_heads: i32,
+    param group_budget: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 64,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    pdl_wait();
+    const int r = static_cast<int>(blockIdx.x);
+    const int kh = static_cast<int>(blockIdx.y);
+    if (r >= batch || kh >= num_kv_heads) {
+        pdl_trigger();
+        return;
+    }
+
+    const int slot = slot_ids[r];
+    const int pos = positions[r];
+    const int num_complete = (pos + 1) >> 2;
+    const bool sparse = num_complete > group_budget;
+    const int32_t* sel =
+        sparse ? (selected_groups + static_cast<uint64_t>(r) * group_budget) : nullptr;
+    const int tail_stage_base = num_complete * 4;
+
+    qsa_attention_host_gqa8_body<false, true>(
+        q, reinterpret_cast<const uint8_t*>(k_q_ptrs[slot]),
+        reinterpret_cast<const __nv_bfloat16*>(k_s_ptrs[slot]),
+        reinterpret_cast<const uint8_t*>(v_q_ptrs[slot]),
+        reinterpret_cast<const __nv_bfloat16*>(v_s_ptrs[slot]), sel, nullptr, nullptr, nullptr,
+        gate, attn_out, r, kh, 0, pos, sparse, tail_stage_base, num_q_heads, num_kv_heads,
+        group_budget, 1);
+    pdl_trigger();"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_attention_nvfp4_split_gqa8_batch` migrated from Siphon CUDA into Laminar stdlib.")]
+#[pdl(wait_after_preload = false, trigger = early_stage(0))]
+#[occupancy(min_blocks = 6, max_spills = 0)]
+kernel qwen4_qsa_attention_nvfp4_split_gqa8_batch<N: dim = 1>(
+    act q: Tensor<[N], bf16>,
+    act k_q_ptrs: Tensor<[N], u64>,
+    act k_s_ptrs: Tensor<[N], u64>,
+    act v_q_ptrs: Tensor<[N], u64>,
+    act v_s_ptrs: Tensor<[N], u64>,
+    act selected_groups: Tensor<[N], i32>,
+    out part_m: Tensor<[N], f32>,
+    out part_l: Tensor<[N], f32>,
+    out part_o: Tensor<[N], f32>,
+    act slot_ids: Tensor<[N], i32>,
+    act positions: Tensor<[N], i32>,
+    param batch: i32,
+    param num_q_heads: i32,
+    param num_kv_heads: i32,
+    param group_budget: i32,
+    param num_splits: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 64,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    pdl_wait();
+    const int r = static_cast<int>(blockIdx.x);
+    const int kh = static_cast<int>(blockIdx.y);
+    const int split = static_cast<int>(blockIdx.z);
+    if (r >= batch || kh >= num_kv_heads || split >= num_splits) {
+        pdl_trigger();
+        return;
+    }
+
+    const int slot = slot_ids[r];
+    const int pos = positions[r];
+    const int num_complete = (pos + 1) >> 2;
+    const bool sparse = num_complete > group_budget;
+    const int32_t* sel =
+        sparse ? (selected_groups + static_cast<uint64_t>(r) * group_budget) : nullptr;
+    const int tail_stage_base = num_complete * 4;
+
+    qsa_attention_host_gqa8_body<true, false>(
+        q, reinterpret_cast<const uint8_t*>(k_q_ptrs[slot]),
+        reinterpret_cast<const __nv_bfloat16*>(k_s_ptrs[slot]),
+        reinterpret_cast<const uint8_t*>(v_q_ptrs[slot]),
+        reinterpret_cast<const __nv_bfloat16*>(v_s_ptrs[slot]), sel, part_m, part_l, part_o,
+        nullptr, nullptr, r, kh, split, pos, sparse, tail_stage_base, num_q_heads, num_kv_heads,
+        group_budget, num_splits);
+    pdl_trigger();"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_attention_nvfp4_direct_gqa8_batch` migrated from Siphon CUDA into Laminar stdlib.")]
+#[pdl(wait_after_preload = false, trigger = early_stage(0))]
+#[occupancy(min_blocks = 6, max_spills = 0)]
+kernel qwen4_qsa_attention_nvfp4_direct_gqa8_batch<N: dim = 1>(
+    act q: Tensor<[N], bf16>,
+    act gate: Tensor<[N], bf16>,
+    act k_q_ptrs: Tensor<[N], u64>,
+    act k_s_ptrs: Tensor<[N], u64>,
+    act v_q_ptrs: Tensor<[N], u64>,
+    act v_s_ptrs: Tensor<[N], u64>,
+    act selected_groups: Tensor<[N], i32>,
+    out attn_out: Tensor<[N], bf16>,
+    act slot_ids: Tensor<[N], i32>,
+    act positions: Tensor<[N], i32>,
+    param batch: i32,
+    param num_q_heads: i32,
+    param num_kv_heads: i32,
+    param group_budget: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 64,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    pdl_wait();
+    const int r = static_cast<int>(blockIdx.x);
+    const int kh = static_cast<int>(blockIdx.y);
+    if (r >= batch || kh >= num_kv_heads) {
+        pdl_trigger();
+        return;
+    }
+
+    const int slot = slot_ids[r];
+    const int pos = positions[r];
+    const int num_complete = (pos + 1) >> 2;
+    const bool sparse = num_complete > group_budget;
+    const int32_t* sel =
+        sparse ? (selected_groups + static_cast<uint64_t>(r) * group_budget) : nullptr;
+    const int tail_stage_base = num_complete * 4;
+
+    qsa_attention_host_gqa8_body<true, true>(
+        q, reinterpret_cast<const uint8_t*>(k_q_ptrs[slot]),
+        reinterpret_cast<const __nv_bfloat16*>(k_s_ptrs[slot]),
+        reinterpret_cast<const uint8_t*>(v_q_ptrs[slot]),
+        reinterpret_cast<const __nv_bfloat16*>(v_s_ptrs[slot]), sel, nullptr, nullptr, nullptr,
+        gate, attn_out, r, kh, 0, pos, sparse, tail_stage_base, num_q_heads, num_kv_heads,
+        group_budget, 1);
+    pdl_trigger();"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_attention_fp8_split_reduce_n` migrated from Siphon CUDA into Laminar stdlib.")]
+#[pdl(wait_after_preload = false, trigger = early_stage(0))]
+#[occupancy(min_blocks = 16, max_spills = 0)]
+kernel qwen4_qsa_attention_fp8_split_reduce_n<N: dim = 1>(
+    act part_m: Tensor<[N], f32>,
+    act part_l: Tensor<[N], f32>,
+    act part_o: Tensor<[N], f32>,
+    act gate: Tensor<[N], bf16>,
+    out attn_out: Tensor<[N], bf16>,
+    param rows: i32,
+    param num_q_heads: i32,
+    param num_splits: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 32,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    pdl_wait();
+    pdl_trigger();
+    constexpr int kHeadDim = 256;
+    const int r = static_cast<int>(blockIdx.x);
+    const int qh = static_cast<int>(blockIdx.y);
+    const int dtile = static_cast<int>(blockIdx.z);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (r >= rows || qh >= num_q_heads || dtile >= 8 || tid >= 32) return;
+
+    const uint64_t head_idx = static_cast<uint64_t>(r) * num_q_heads + qh;
+    const uint64_t ml_base = head_idx * static_cast<uint64_t>(num_splits);
+
+    const bool in_range = tid < num_splits;
+    const float m0 = in_range ? part_m[ml_base + tid] : -FLT_MAX;
+    const float l0 = in_range ? part_l[ml_base + tid] : 0.0f;
+    const bool a0 = in_range && (l0 > 0.0f);
+    const uint32_t mask0 = __ballot_sync(0xffffffffu, a0);
+    const float m_all = warp_max(a0 ? m0 : -FLT_MAX);
+
+    const float w0 = a0 ? exp2f(m0 - m_all) : 0.0f;
+    const float l_all = warp_sum(l0 * w0);
+    const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+
+    const int d = dtile * 32 + tid;
+    const float* po = part_o + ml_base * kHeadDim + d;
+    float o_all = 0.0f;
+
+    if (mask0 == 1u) {
+        o_all = fmaf(__shfl_sync(0xffffffffu, w0, 0), po[0], 0.0f);
+    } else {
+        uint32_t m_lo = mask0;
+        while (m_lo != 0u) {
+            const int s = __ffs(m_lo) - 1;
+            m_lo &= m_lo - 1u;
+            o_all = fmaf(__shfl_sync(0xffffffffu, w0, s), po[s * kHeadDim], o_all);
+        }
+    }
+    const uint64_t q_off = head_idx * kHeadDim + d;
+    const float out_val = (o_all * inv_l) * sigmoidf_fast(bf16_to_f32(gate[q_off]));
+    attn_out[q_off] = f32_to_bf16(out_val);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_indexer_update_k_verify` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_indexer_update_k_verify<N: dim = 1>(
+    weight idx_qk: Tensor<[N], bf16>,
+    weight k_ln_w: Tensor<[N], bf16>,
+    weight idx_tail_in: Tensor<[N], bf16>,
+    out idx_tail_hist: Tensor<[N], bf16>,
+    out k_comp_cache: Tensor<[N], bf16>,
+    out leaf_k_comp_out: Tensor<[N], bf16>,
+    weight start_pos_ptr: Tensor<[N], i32>,
+    act branch_parent_ptr: Tensor<[N], i32>,
+    act rope_delta_ptr: Tensor<[N], i32>,
+    param rows: i32,
+    param eps: f32,
+    param rope_theta: f32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    qsa_indexer_update_k_verify_body<false>(
+        idx_qk, k_ln_w, idx_tail_in, idx_tail_hist, k_comp_cache, leaf_k_comp_out, start_pos_ptr,
+        branch_parent_ptr, rope_delta_ptr, rows, eps, rope_theta);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_indexer_update_k_verify_fp8` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_indexer_update_k_verify_fp8<N: dim = 1>(
+    weight idx_qk: Tensor<[N], bf16>,
+    weight k_ln_w: Tensor<[N], bf16>,
+    weight idx_tail_in: Tensor<[N], bf16>,
+    out idx_tail_hist: Tensor<[N], bf16>,
+    out k_comp_cache: Tensor<[N], fp8_e4m3>,
+    out leaf_k_comp_out: Tensor<[N], bf16>,
+    weight start_pos_ptr: Tensor<[N], i32>,
+    act branch_parent_ptr: Tensor<[N], i32>,
+    act rope_delta_ptr: Tensor<[N], i32>,
+    param rows: i32,
+    param eps: f32,
+    param rope_theta: f32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    qsa_indexer_update_k_verify_body<true>(
+        idx_qk, k_ln_w, idx_tail_in, idx_tail_hist, k_comp_cache, leaf_k_comp_out, start_pos_ptr,
+        branch_parent_ptr, rope_delta_ptr, rows, eps, rope_theta);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_prep_kv_batch` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_prep_kv_batch<N: dim = 1>(
+    act q_proj_out: Tensor<[N], bf16>,
+    act k_proj_out: Tensor<[N], bf16>,
+    act v_proj_out: Tensor<[N], bf16>,
+    act q_norm_w: Tensor<[N], bf16>,
+    act k_norm_w: Tensor<[N], bf16>,
+    out q_out: Tensor<[N], bf16>,
+    out gate_out: Tensor<[N], bf16>,
+    act k_ptrs: Tensor<[N], u64>,
+    act v_ptrs: Tensor<[N], u64>,
+    act slot_ids: Tensor<[N], i32>,
+    act positions: Tensor<[N], i32>,
+    act rope_deltas: Tensor<[N], i32>,
+    param batch: i32,
+    param num_q_heads: i32,
+    param num_kv_heads: i32,
+    param eps: f32,
+    param rope_theta: f32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    constexpr int kHeadDim = 256;
+    const int r = static_cast<int>(blockIdx.x);
+    const int bh = static_cast<int>(blockIdx.y);
+    const int d = static_cast<int>(threadIdx.x);
+    if (r >= batch || d >= kHeadDim) return;
+
+    __shared__ float smem[8];
+    __shared__ float rot_buf[64];
+    const int pos = positions[r];
+    const int rope_pos = pos + ((rope_deltas != nullptr) ? rope_deltas[r] : 0);
+
+    if (bh < num_q_heads) {
+        const uint64_t in_base = (static_cast<uint64_t>(r) * num_q_heads + bh) * (2 * kHeadDim);
+        const uint64_t out_base = (static_cast<uint64_t>(r) * num_q_heads + bh) * kHeadDim;
+        const float qv = bf16_to_f32(q_proj_out[in_base + d]);
+        gate_out[out_base + d] = q_proj_out[in_base + kHeadDim + d];
+
+        const float inv_rms =
+            rsqrtf(block_sum_256(qv * qv, smem) / static_cast<float>(kHeadDim) + eps);
+        const float qn = bf16_to_f32(f32_to_bf16(qv * inv_rms * (1.0f + bf16_to_f32(q_norm_w[d]))));
+        if (d < 64) rot_buf[d] = qn;
+        __syncthreads();
+        apply_partial_rope_64(rot_buf, rope_pos, rope_theta);
+        __syncthreads();
+        q_out[out_base + d] = f32_to_bf16(d < 64 ? rot_buf[d] : qn);
+    } else {
+        const int kh = bh - num_q_heads;
+        if (kh >= num_kv_heads) return;
+        const int slot = slot_ids[r];
+        __nv_bfloat16* k_cache = reinterpret_cast<__nv_bfloat16*>(k_ptrs[slot]);
+        __nv_bfloat16* v_cache = reinterpret_cast<__nv_bfloat16*>(v_ptrs[slot]);
+        const uint64_t in_base = (static_cast<uint64_t>(r) * num_kv_heads + kh) * kHeadDim;
+        const uint64_t cache_base = (static_cast<uint64_t>(pos) * num_kv_heads + kh) * kHeadDim;
+
+        v_cache[cache_base + d] = v_proj_out[in_base + d];
+        const float kv = bf16_to_f32(k_proj_out[in_base + d]);
+        const float inv_rms =
+            rsqrtf(block_sum_256(kv * kv, smem) / static_cast<float>(kHeadDim) + eps);
+        const float kn = bf16_to_f32(f32_to_bf16(kv * inv_rms * (1.0f + bf16_to_f32(k_norm_w[d]))));
+        if (d < 64) rot_buf[d] = kn;
+        __syncthreads();
+        apply_partial_rope_64(rot_buf, rope_pos, rope_theta);
+        __syncthreads();
+        k_cache[cache_base + d] = f32_to_bf16(d < 64 ? rot_buf[d] : kn);
+    }"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_prep_kv_fp8_batch` migrated from Siphon CUDA into Laminar stdlib.")]
+#[pdl(wait_after_preload = false, trigger = early_stage(0))]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_prep_kv_fp8_batch<N: dim = 1>(
+    act q_proj_out: Tensor<[N], bf16>,
+    act k_proj_out: Tensor<[N], bf16>,
+    act v_proj_out: Tensor<[N], bf16>,
+    act q_norm_w: Tensor<[N], bf16>,
+    act k_norm_w: Tensor<[N], bf16>,
+    out q_out: Tensor<[N], bf16>,
+    out gate_out: Tensor<[N], bf16>,
+    act k_q_ptrs: Tensor<[N], u64>,
+    act k_s_ptrs: Tensor<[N], u64>,
+    act v_q_ptrs: Tensor<[N], u64>,
+    act v_s_ptrs: Tensor<[N], u64>,
+    act slot_ids: Tensor<[N], i32>,
+    act positions: Tensor<[N], i32>,
+    act rope_deltas: Tensor<[N], i32>,
+    param batch: i32,
+    param num_q_heads: i32,
+    param num_kv_heads: i32,
+    param eps: f32,
+    param rope_theta: f32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    constexpr int kHeadDim = 256;
+    const int r = static_cast<int>(blockIdx.x);
+    const int bh = static_cast<int>(blockIdx.y);
+    const int d = static_cast<int>(threadIdx.x);
+    if (r >= batch || d >= kHeadDim) return;
+
+    pdl_wait();
+    pdl_trigger();
+    __shared__ float smem[8];
+    __shared__ float rot_buf[64];
+    const int pos = positions[r];
+    const int rope_pos = pos + ((rope_deltas != nullptr) ? rope_deltas[r] : 0);
+
+    if (bh < num_q_heads) {
+        const uint64_t in_base = (static_cast<uint64_t>(r) * num_q_heads + bh) * (2 * kHeadDim);
+        const uint64_t out_base = (static_cast<uint64_t>(r) * num_q_heads + bh) * kHeadDim;
+        const float qv = bf16_to_f32(q_proj_out[in_base + d]);
+        gate_out[out_base + d] = q_proj_out[in_base + kHeadDim + d];
+
+        const float inv_rms =
+            rsqrtf(block_sum_256(qv * qv, smem) / static_cast<float>(kHeadDim) + eps);
+        const float qn = bf16_to_f32(f32_to_bf16(qv * inv_rms * (1.0f + bf16_to_f32(q_norm_w[d]))));
+        if (d < 64) rot_buf[d] = qn;
+        __syncthreads();
+        apply_partial_rope_64(rot_buf, rope_pos, rope_theta);
+        __syncthreads();
+        q_out[out_base + d] = f32_to_bf16(d < 64 ? rot_buf[d] : qn);
+    } else {
+        const int kh = bh - num_q_heads;
+        if (kh >= num_kv_heads) return;
+        const int slot = slot_ids[r];
+        uint8_t* k_q_cache = reinterpret_cast<uint8_t*>(k_q_ptrs[slot]);
+        __nv_bfloat16* k_s_cache = reinterpret_cast<__nv_bfloat16*>(k_s_ptrs[slot]);
+        uint8_t* v_q_cache = reinterpret_cast<uint8_t*>(v_q_ptrs[slot]);
+        __nv_bfloat16* v_s_cache = reinterpret_cast<__nv_bfloat16*>(v_s_ptrs[slot]);
+        const int warp = d >> 5;
+        const int lane = d & 31;
+        const uint64_t in_base = (static_cast<uint64_t>(r) * num_kv_heads + kh) * kHeadDim;
+        const uint64_t cache_base = (static_cast<uint64_t>(pos) * num_kv_heads + kh) * kHeadDim;
+        const uint64_t scale_base = (static_cast<uint64_t>(pos) * num_kv_heads + kh) * 8;
+
+        const float vv = bf16_to_f32(v_proj_out[in_base + d]);
+        const float v_amax = warp_max(fabsf(vv));
+        const __nv_bfloat16 v_s_bf16 = f32_to_bf16(fmaxf(v_amax / 448.0f, 1e-12f));
+        const float v_s = fmaxf(bf16_to_f32(v_s_bf16), 1e-12f);
+        v_q_cache[cache_base + d] =
+            static_cast<uint8_t>(__nv_cvt_float_to_fp8(vv / v_s, __NV_SATFINITE, __NV_E4M3));
+        if (lane == 0) v_s_cache[scale_base + warp] = v_s_bf16;
+
+        const float kv = bf16_to_f32(k_proj_out[in_base + d]);
+        const float inv_rms =
+            rsqrtf(block_sum_256(kv * kv, smem) / static_cast<float>(kHeadDim) + eps);
+        const float kn = bf16_to_f32(f32_to_bf16(kv * inv_rms * (1.0f + bf16_to_f32(k_norm_w[d]))));
+        if (d < 64) rot_buf[d] = kn;
+        __syncthreads();
+        apply_partial_rope_64(rot_buf, rope_pos, rope_theta);
+        __syncthreads();
+        const float kf = d < 64 ? rot_buf[d] : kn;
+        const float k_amax = warp_max(fabsf(kf));
+        const __nv_bfloat16 k_s_bf16 = f32_to_bf16(fmaxf(k_amax / 448.0f, 1e-12f));
+        const float k_s = fmaxf(bf16_to_f32(k_s_bf16), 1e-12f);
+        k_q_cache[cache_base + d] =
+            static_cast<uint8_t>(__nv_cvt_float_to_fp8(kf / k_s, __NV_SATFINITE, __NV_E4M3));
+        if (lane == 0) k_s_cache[scale_base + warp] = k_s_bf16;
+    }"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_prep_kv_nvfp4_batch` migrated from Siphon CUDA into Laminar stdlib.")]
+#[pdl(wait_after_preload = false, trigger = early_stage(0))]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_prep_kv_nvfp4_batch<N: dim = 1>(
+    act q_proj_out: Tensor<[N], bf16>,
+    act k_proj_out: Tensor<[N], bf16>,
+    act v_proj_out: Tensor<[N], bf16>,
+    weight q_norm_w: Tensor<[N], bf16>,
+    weight k_norm_w: Tensor<[N], bf16>,
+    out q_out: Tensor<[N], bf16>,
+    out gate_out: Tensor<[N], bf16>,
+    act k_q_ptrs: Tensor<[N], u64>,
+    act k_s_ptrs: Tensor<[N], u64>,
+    act v_q_ptrs: Tensor<[N], u64>,
+    act v_s_ptrs: Tensor<[N], u64>,
+    act slot_ids: Tensor<[N], i32>,
+    act positions: Tensor<[N], i32>,
+    act rope_deltas: Tensor<[N], i32>,
+    param batch: i32,
+    param num_q_heads: i32,
+    param num_kv_heads: i32,
+    param eps: f32,
+    param rope_theta: f32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    constexpr int kHeadDim = 256;
+    constexpr int kPackedDim = kHeadDim / 2;
+    const int r = static_cast<int>(blockIdx.x);
+    const int bh = static_cast<int>(blockIdx.y);
+    const int d = static_cast<int>(threadIdx.x);
+    if (r >= batch || d >= kHeadDim) return;
+
+    const float qnw = (bh < num_q_heads) ? (1.0f + bf16_to_f32(q_norm_w[d])) : 0.0f;
+    const float knw =
+        (bh >= num_q_heads && bh < num_q_heads + num_kv_heads) ? (1.0f + bf16_to_f32(k_norm_w[d]))
+                                                               : 0.0f;
+    const double inv_freq =
+        (d < 32) ? pow(static_cast<double>(rope_theta), -static_cast<double>(2 * d) / 64.0) : 0.0;
+    pdl_wait();
+    pdl_trigger();
+    __shared__ float smem[8];
+    __shared__ float rot_buf[64];
+    const int pos = positions[r];
+    const int rope_pos = pos + ((rope_deltas != nullptr) ? rope_deltas[r] : 0);
+    float rope_s = 0.0f;
+    float rope_c = 1.0f;
+    if (d < 32) {
+        double sd, cd;
+        sincos(static_cast<double>(rope_pos) * inv_freq, &sd, &cd);
+        rope_s = static_cast<float>(sd);
+        rope_c = static_cast<float>(cd);
+    }
+
+    if (bh < num_q_heads) {
+        const uint64_t in_base = (static_cast<uint64_t>(r) * num_q_heads + bh) * (2 * kHeadDim);
+        const uint64_t out_base = (static_cast<uint64_t>(r) * num_q_heads + bh) * kHeadDim;
+        const float qv = bf16_to_f32(q_proj_out[in_base + d]);
+        gate_out[out_base + d] = q_proj_out[in_base + kHeadDim + d];
+
+        const float inv_rms =
+            rsqrtf(block_sum_256(qv * qv, smem) / static_cast<float>(kHeadDim) + eps);
+        const float qn = bf16_to_f32(f32_to_bf16(qv * inv_rms * qnw));
+        if (d < 64) rot_buf[d] = qn;
+        __syncthreads();
+        if (d < 32) {
+            const float x0 = rot_buf[d];
+            const float x1 = rot_buf[d + 32];
+            rot_buf[d] = fmaf(x0, rope_c, -x1 * rope_s);
+            rot_buf[d + 32] = fmaf(x1, rope_c, x0 * rope_s);
+        }
+        __syncthreads();
+        q_out[out_base + d] = f32_to_bf16(d < 64 ? rot_buf[d] : qn);
+    } else {
+        const int kh = bh - num_q_heads;
+        if (kh >= num_kv_heads) return;
+        const int slot = slot_ids[r];
+        uint8_t* k_q_cache = reinterpret_cast<uint8_t*>(k_q_ptrs[slot]);
+        __nv_bfloat16* k_s_cache = reinterpret_cast<__nv_bfloat16*>(k_s_ptrs[slot]);
+        uint8_t* v_q_cache = reinterpret_cast<uint8_t*>(v_q_ptrs[slot]);
+        __nv_bfloat16* v_s_cache = reinterpret_cast<__nv_bfloat16*>(v_s_ptrs[slot]);
+        const int warp = d >> 5;
+        const int lane = d & 31;
+        const uint64_t in_base = (static_cast<uint64_t>(r) * num_kv_heads + kh) * kHeadDim;
+        const uint64_t cache_base =
+            (static_cast<uint64_t>(pos) * num_kv_heads + kh) * kPackedDim;
+        const uint64_t scale_base = (static_cast<uint64_t>(pos) * num_kv_heads + kh) * 8;
+
+        const float vv = bf16_to_f32(v_proj_out[in_base + d]);
+        const float v_amax = warp_max(fabsf(vv));
+        const __nv_bfloat16 v_s_bf16 = f32_to_bf16(fmaxf(v_amax / 6.0f, 1e-12f));
+        const float v_inv = 1.0f / fmaxf(bf16_to_f32(v_s_bf16), 1e-12f);
+        const float vv_hi = __shfl_xor_sync(0xffffffffu, vv, 1);
+        if ((lane & 1) == 0) {
+            v_q_cache[cache_base + (d >> 1)] = pack_e2m1x2_f32(vv * v_inv, vv_hi * v_inv);
+        }
+        if (lane == 0) v_s_cache[scale_base + warp] = v_s_bf16;
+
+        const float kv = bf16_to_f32(k_proj_out[in_base + d]);
+        const float inv_rms =
+            rsqrtf(block_sum_256(kv * kv, smem) / static_cast<float>(kHeadDim) + eps);
+        const float kn = bf16_to_f32(f32_to_bf16(kv * inv_rms * knw));
+        if (d < 64) rot_buf[d] = kn;
+        __syncthreads();
+        if (d < 32) {
+            const float x0 = rot_buf[d];
+            const float x1 = rot_buf[d + 32];
+            rot_buf[d] = fmaf(x0, rope_c, -x1 * rope_s);
+            rot_buf[d + 32] = fmaf(x1, rope_c, x0 * rope_s);
+        }
+        __syncthreads();
+        const float kf = d < 64 ? rot_buf[d] : kn;
+        const float k_amax = warp_max(fabsf(kf));
+        const __nv_bfloat16 k_s_bf16 = f32_to_bf16(fmaxf(k_amax / 6.0f, 1e-12f));
+        const float k_inv = 1.0f / fmaxf(bf16_to_f32(k_s_bf16), 1e-12f);
+        const float kf_hi = __shfl_xor_sync(0xffffffffu, kf, 1);
+        if ((lane & 1) == 0) {
+            k_q_cache[cache_base + (d >> 1)] = pack_e2m1x2_f32(kf * k_inv, kf_hi * k_inv);
+        }
+        if (lane == 0) k_s_cache[scale_base + warp] = k_s_bf16;
+    }"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_indexer_prep_q_batch` migrated from Siphon CUDA into Laminar stdlib.")]
+#[pdl(wait_after_preload = false, trigger = early_stage(0))]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_indexer_prep_q_batch<N: dim = 1>(
+    act idx_qk: Tensor<[N], bf16>,
+    weight q_ln_w: Tensor<[N], bf16>,
+    out q_idx_out: Tensor<[N], bf16>,
+    weight positions: Tensor<[N], i32>,
+    act rope_deltas: Tensor<[N], i32>,
+    param batch: i32,
+    param eps: f32,
+    param rope_theta: f32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    constexpr int kDim = 128;
+    const int rh = static_cast<int>(blockIdx.x);
+    const int d = static_cast<int>(threadIdx.x);
+    if (rh >= batch * 4 || d >= kDim) return;
+    pdl_wait();
+    pdl_trigger();
+    const int r = rh >> 2;
+    const int h = rh & 3;
+    const int pos = positions[r] + ((rope_deltas != nullptr) ? rope_deltas[r] : 0);
+
+    __shared__ float smem[4];
+    __shared__ float rot_buf[64];
+    const float qv = bf16_to_f32(idx_qk[static_cast<uint64_t>(r) * (5 * kDim) + h * kDim + d]);
+    const int warp = d >> 5;
+    const int lane = d & 31;
+    const float wsum = warp_sum(qv * qv);
+    if (lane == 0) smem[warp] = wsum;
+    __syncthreads();
+    const float inv_rms = rsqrtf((smem[0] + smem[1] + smem[2] + smem[3]) / 128.0f + eps);
+    const float qn = bf16_to_f32(f32_to_bf16(qv * inv_rms * (1.0f + bf16_to_f32(q_ln_w[d]))));
+    if (d < 64) rot_buf[d] = qn;
+    __syncthreads();
+    apply_partial_rope_64(rot_buf, pos, rope_theta);
+    __syncthreads();
+    q_idx_out[static_cast<uint64_t>(rh) * kDim + d] = f32_to_bf16(d < 64 ? rot_buf[d] : qn);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_indexer_update_k_batch` migrated from Siphon CUDA into Laminar stdlib.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_indexer_update_k_batch<N: dim = 1>(
+    act idx_qk: Tensor<[N], bf16>,
+    weight k_ln_w: Tensor<[N], bf16>,
+    weight tail_ptrs: Tensor<[N], u64>,
+    weight k_comp_ptrs: Tensor<[N], u64>,
+    weight slot_ids: Tensor<[N], i32>,
+    weight positions: Tensor<[N], i32>,
+    act rope_deltas: Tensor<[N], i32>,
+    param batch: i32,
+    param eps: f32,
+    param rope_theta: f32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    qsa_indexer_update_k_batch_body<false>(
+        idx_qk, k_ln_w, tail_ptrs, k_comp_ptrs, slot_ids, positions, rope_deltas, batch, eps,
+        rope_theta);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_indexer_update_k_batch_fp8` migrated from Siphon CUDA into Laminar stdlib.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_indexer_update_k_batch_fp8<N: dim = 1>(
+    act idx_qk: Tensor<[N], bf16>,
+    weight k_ln_w: Tensor<[N], bf16>,
+    weight tail_ptrs: Tensor<[N], u64>,
+    weight k_comp_ptrs: Tensor<[N], u64>,
+    weight slot_ids: Tensor<[N], i32>,
+    weight positions: Tensor<[N], i32>,
+    act rope_deltas: Tensor<[N], i32>,
+    param batch: i32,
+    param eps: f32,
+    param rope_theta: f32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    qsa_indexer_update_k_batch_body<true>(
+        idx_qk, k_ln_w, tail_ptrs, k_comp_ptrs, slot_ids, positions, rope_deltas, batch, eps,
+        rope_theta);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_indexer_score_batch` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_indexer_score_batch<N: dim = 1>(
+    weight q_idx: Tensor<[N], bf16>,
+    weight k_comp_ptrs: Tensor<[N], u64>,
+    out score_scratch: Tensor<[N], f32>,
+    weight slot_ids: Tensor<[N], i32>,
+    weight positions: Tensor<[N], i32>,
+    param row_offset: i32,
+    param rows: i32,
+    param group_budget: i32,
+    param max_groups: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    qsa_indexer_score_batch_body<false>(
+        q_idx, k_comp_ptrs, score_scratch, slot_ids, positions, row_offset, rows, group_budget,
+        max_groups);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_indexer_score_batch_fp8` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_indexer_score_batch_fp8<N: dim = 1>(
+    weight q_idx: Tensor<[N], bf16>,
+    weight k_comp_ptrs: Tensor<[N], u64>,
+    out score_scratch: Tensor<[N], f32>,
+    weight slot_ids: Tensor<[N], i32>,
+    weight positions: Tensor<[N], i32>,
+    param row_offset: i32,
+    param rows: i32,
+    param group_budget: i32,
+    param max_groups: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    qsa_indexer_score_batch_body<true>(
+        q_idx, k_comp_ptrs, score_scratch, slot_ids, positions, row_offset, rows, group_budget,
+        max_groups);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_indexer_topk_batch` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 1, max_spills = 0)]
+kernel qwen4_qsa_indexer_topk_batch<N: dim = 1>(
+    weight score_scratch: Tensor<[N], f32>,
+    out selected_groups: Tensor<[N], i32>,
+    weight positions: Tensor<[N], i32>,
+    param row_offset: i32,
+    param rows: i32,
+    param group_budget: i32,
+    param max_groups: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 1024,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    pdl_trigger();
+    const int r = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (r >= rows) return;
+    const int row = row_offset + r;
+
+    const int pos = positions[row];
+    const int num_complete = (pos + 1) >> 2;
+    if (num_complete <= group_budget) return;
+
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t s_prefix;
+    __shared__ int32_t s_remaining;
+    __shared__ int32_t s_warp_cnt[32];
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float* scores = score_scratch + static_cast<uint64_t>(r) * max_groups;
+    if (tid == 0) {
+        s_prefix = 0u;
+        s_remaining = group_budget;
+    }
+    __syncthreads();
+
+    const bool cached = num_complete <= 4096;
+    uint32_t k_cache[4];
+    if (cached) {
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const int g = c * 1024 + tid;
+            k_cache[c] = (g < num_complete) ? __float_as_uint(scores[g]) : 0u;
+        }
+    }
+
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - pass * 8;
+        const uint32_t mask = pass == 0 ? 0u : (~0u << (32 - pass * 8));
+        if (tid < 256) hist[tid] = 0u;
+        __syncthreads();
+
+        const uint32_t pref = s_prefix;
+        const int32_t rem = s_remaining;
+        if (cached) {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const int g = c * 1024 + tid;
+                if (g < num_complete) {
+                    const uint32_t key = k_cache[c];
+                    if ((key & mask) == pref) {
+                        atomicAdd(&hist[(key >> shift) & 0xffu], 1u);
+                    }
+                }
+            }
+        } else {
+            for (int g = tid; g < num_complete; g += 1024) {
+                const uint32_t key = __float_as_uint(scores[g]);
+                if ((key & mask) == pref) {
+                    atomicAdd(&hist[(key >> shift) & 0xffu], 1u);
+                }
+            }
+        }
+        __syncthreads();
+
+        uint32_t val = 0u;
+        uint32_t scan = 0u;
+        if (tid < 256) {
+            val = hist[255 - tid];
+            scan = val;
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const uint32_t o = __shfl_up_sync(0xffffffffu, scan, off);
+                if (lane >= off) scan += o;
+            }
+            if (lane == 31) s_warp_cnt[warp] = static_cast<int32_t>(scan);
+        }
+        __syncthreads();
+        if (warp == 0) {
+            int32_t wv = (lane < 8) ? s_warp_cnt[lane] : 0;
+#pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                const int32_t o = __shfl_up_sync(0xffffffffu, wv, off);
+                if (lane >= off) wv += o;
+            }
+            if (lane < 8) s_warp_cnt[lane] = wv;
+        }
+        __syncthreads();
+        if (tid < 256) {
+            const int32_t w_base = (warp > 0) ? s_warp_cnt[warp - 1] : 0;
+            const int32_t incl = w_base + static_cast<int32_t>(scan);
+            const int32_t excl = incl - static_cast<int32_t>(val);
+            if (excl < rem && incl >= rem) {
+                const uint32_t b = 255u - static_cast<uint32_t>(tid);
+                s_prefix = pref | (b << shift);
+                s_remaining = rem - excl;
+            }
+        }
+        __syncthreads();
+    }
+
+    const uint32_t thresh = s_prefix;
+    int32_t* out_g = selected_groups + static_cast<uint64_t>(row) * group_budget;
+
+    int gt_total = 0;
+    for (int c = 0, g_base = 0; g_base < num_complete; ++c, g_base += 1024) {
+        const int g = g_base + tid;
+        const bool is_gt =
+            (g < num_complete) && ((cached ? k_cache[c] : __float_as_uint(scores[g])) > thresh);
+        if (!__syncthreads_or(is_gt)) continue;
+        const uint32_t w_mask = __ballot_sync(0xffffffffu, is_gt);
+        if (lane == 0) s_warp_cnt[warp] = __popc(w_mask);
+        __syncthreads();
+        if (warp == 0) {
+            int v = s_warp_cnt[lane];
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const int other = __shfl_up_sync(0xffffffffu, v, off);
+                if (lane >= off) v += other;
+            }
+            s_warp_cnt[lane] = v;
+        }
+        __syncthreads();
+        if (is_gt) {
+            const int w_off = (warp > 0) ? s_warp_cnt[warp - 1] : 0;
+            const int l_off = __popc(w_mask & ((1u << lane) - 1u));
+            const int dst = gt_total + w_off + l_off;
+            if (dst < group_budget) out_g[dst] = g;
+        }
+        gt_total += s_warp_cnt[31];
+        __syncthreads();
+    }
+
+    const int need_eq = group_budget - gt_total;
+    if (need_eq > 0) {
+        int eq_total = 0;
+        for (int c = 0, g_base = 0; g_base < num_complete && eq_total < need_eq;
+             ++c, g_base += 1024) {
+            const int g = g_base + tid;
+            const bool is_eq = (g < num_complete) &&
+                               ((cached ? k_cache[c] : __float_as_uint(scores[g])) == thresh);
+            if (!__syncthreads_or(is_eq)) continue;
+            const uint32_t w_mask = __ballot_sync(0xffffffffu, is_eq);
+            if (lane == 0) s_warp_cnt[warp] = __popc(w_mask);
+            __syncthreads();
+            if (warp == 0) {
+                int v = s_warp_cnt[lane];
+#pragma unroll
+                for (int off = 1; off < 32; off <<= 1) {
+                    const int other = __shfl_up_sync(0xffffffffu, v, off);
+                    if (lane >= off) v += other;
+                }
+                s_warp_cnt[lane] = v;
+            }
+            __syncthreads();
+            if (is_eq) {
+                const int w_off = (warp > 0) ? s_warp_cnt[warp - 1] : 0;
+                const int l_off = __popc(w_mask & ((1u << lane) - 1u));
+                const int dst = gt_total + eq_total + w_off + l_off;
+                if (dst < group_budget) out_g[dst] = g;
+            }
+            eq_total += s_warp_cnt[31];
+            __syncthreads();
+        }
+    }"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_attention_batch` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_attention_batch<N: dim = 1>(
+    weight q: Tensor<[N], bf16>,
+    weight gate: Tensor<[N], bf16>,
+    weight k_ptrs: Tensor<[N], u64>,
+    weight v_ptrs: Tensor<[N], u64>,
+    weight selected_groups: Tensor<[N], i32>,
+    out attn_out: Tensor<[N], bf16>,
+    weight slot_ids: Tensor<[N], i32>,
+    weight positions: Tensor<[N], i32>,
+    param batch: i32,
+    param num_q_heads: i32,
+    param num_kv_heads: i32,
+    param group_budget: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    constexpr int kHeadDim = 256;
+    constexpr float kScale = 0.0625f;
+    const int r = static_cast<int>(blockIdx.x);
+    const int qh = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (r >= batch || qh >= num_q_heads || tid >= kHeadDim) return;
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int kh = qh / (num_q_heads / num_kv_heads);
+    const int slot = slot_ids[r];
+    const int pos = positions[r];
+    const __nv_bfloat16* k_cache = reinterpret_cast<const __nv_bfloat16*>(k_ptrs[slot]);
+    const __nv_bfloat16* v_cache = reinterpret_cast<const __nv_bfloat16*>(v_ptrs[slot]);
+    const int num_complete = (pos + 1) >> 2;
+    const bool sparse = num_complete > group_budget;
+    const int total_keys = sparse ? (group_budget * 4 + ((pos + 1) & 3)) : (pos + 1);
+    const int32_t* sel =
+        sparse ? (selected_groups + static_cast<uint64_t>(r) * group_budget) : nullptr;
+
+    const uint64_t q_row_base = (static_cast<uint64_t>(r) * num_q_heads + qh) * kHeadDim;
+    const uint4 q_vec = reinterpret_cast<const uint4*>(q + q_row_base)[lane];
+    const float q_r[8] = {
+        bf16_lo(q_vec.x) * kScale, bf16_hi(q_vec.x) * kScale,
+        bf16_lo(q_vec.y) * kScale, bf16_hi(q_vec.y) * kScale,
+        bf16_lo(q_vec.z) * kScale, bf16_hi(q_vec.z) * kScale,
+        bf16_lo(q_vec.w) * kScale, bf16_hi(q_vec.w) * kScale,
+    };
+
+    float m_i = -FLT_MAX;
+    float l_i = 0.0f;
+    float o_r[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    const int tail_start = num_complete * 4;
+    for (int idx = warp; idx < total_keys; idx += 8) {
+        int k_pos;
+        if (!sparse) {
+            k_pos = idx;
+        } else if (idx < group_budget * 4) {
+            k_pos = sel[idx >> 2] * 4 + (idx & 3);
+        } else {
+            k_pos = tail_start + (idx - group_budget * 4);
+        }
+        const uint64_t kv_base = (static_cast<uint64_t>(k_pos) * num_kv_heads + kh) * kHeadDim;
+        const uint4 k_vec = reinterpret_cast<const uint4*>(k_cache + kv_base)[lane];
+        float dot = q_r[0] * bf16_lo(k_vec.x);
+        dot = fmaf(q_r[1], bf16_hi(k_vec.x), dot);
+        dot = fmaf(q_r[2], bf16_lo(k_vec.y), dot);
+        dot = fmaf(q_r[3], bf16_hi(k_vec.y), dot);
+        dot = fmaf(q_r[4], bf16_lo(k_vec.z), dot);
+        dot = fmaf(q_r[5], bf16_hi(k_vec.z), dot);
+        dot = fmaf(q_r[6], bf16_lo(k_vec.w), dot);
+        dot = fmaf(q_r[7], bf16_hi(k_vec.w), dot);
+        dot = warp_sum(dot);
+
+        const uint4 v_vec = reinterpret_cast<const uint4*>(v_cache + kv_base)[lane];
+        const float m_new = fmaxf(m_i, dot);
+        const float alpha = expf(m_i - m_new);
+        const float p = expf(dot - m_new);
+        l_i = fmaf(l_i, alpha, p);
+        o_r[0] = fmaf(o_r[0], alpha, p * bf16_lo(v_vec.x));
+        o_r[1] = fmaf(o_r[1], alpha, p * bf16_hi(v_vec.x));
+        o_r[2] = fmaf(o_r[2], alpha, p * bf16_lo(v_vec.y));
+        o_r[3] = fmaf(o_r[3], alpha, p * bf16_hi(v_vec.y));
+        o_r[4] = fmaf(o_r[4], alpha, p * bf16_lo(v_vec.z));
+        o_r[5] = fmaf(o_r[5], alpha, p * bf16_hi(v_vec.z));
+        o_r[6] = fmaf(o_r[6], alpha, p * bf16_lo(v_vec.w));
+        o_r[7] = fmaf(o_r[7], alpha, p * bf16_hi(v_vec.w));
+        m_i = m_new;
+    }
+
+    __shared__ float s_m[8];
+    __shared__ float s_l[8];
+    __shared__ float s_o[8][kHeadDim];
+    if (lane == 0) {
+        s_m[warp] = m_i;
+        s_l[warp] = l_i;
+    }
+    const int d0 = lane * 8;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) s_o[warp][d0 + j] = o_r[j];
+    __syncthreads();
+
+    float m_all = -FLT_MAX;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (s_l[w] > 0.0f) m_all = fmaxf(m_all, s_m[w]);
+    }
+    float l_all = 0.0f;
+    float o_all = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (s_l[w] > 0.0f) {
+            const float scale = expf(s_m[w] - m_all);
+            l_all += s_l[w] * scale;
+            o_all = fmaf(s_o[w][tid], scale, o_all);
+        }
+    }
+    const float out_val = (l_all > 0.0f) ? (o_all / l_all) : 0.0f;
+    const float g_val = sigmoidf_fast(bf16_to_f32(gate[q_row_base + tid]));
+    attn_out[q_row_base + tid] = f32_to_bf16(out_val * g_val);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_indexer_update_k_batch_verify` migrated from Siphon CUDA into Laminar stdlib.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_indexer_update_k_batch_verify<N: dim = 1>(
+    act idx_qk: Tensor<[N], bf16>,
+    weight k_ln_w: Tensor<[N], bf16>,
+    weight tail_ptrs: Tensor<[N], u64>,
+    weight k_comp_ptrs: Tensor<[N], u64>,
+    weight slot_ids: Tensor<[N], i32>,
+    weight base_positions: Tensor<[N], i32>,
+    act rope_deltas: Tensor<[N], i32>,
+    out idx_k_hist: Tensor<[N], bf16>,
+    param batch: i32,
+    param w: i32,
+    param eps: f32,
+    param rope_theta: f32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    qsa_indexer_update_k_batch_verify_body<false>(
+        idx_qk, k_ln_w, tail_ptrs, k_comp_ptrs, slot_ids, base_positions, rope_deltas, idx_k_hist,
+        batch, w, eps, rope_theta);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_indexer_update_k_batch_verify_fp8` migrated from Siphon CUDA into Laminar stdlib.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_indexer_update_k_batch_verify_fp8<N: dim = 1>(
+    act idx_qk: Tensor<[N], bf16>,
+    weight k_ln_w: Tensor<[N], bf16>,
+    weight tail_ptrs: Tensor<[N], u64>,
+    weight k_comp_ptrs: Tensor<[N], u64>,
+    weight slot_ids: Tensor<[N], i32>,
+    weight base_positions: Tensor<[N], i32>,
+    act rope_deltas: Tensor<[N], i32>,
+    out idx_k_hist: Tensor<[N], bf16>,
+    param batch: i32,
+    param w: i32,
+    param eps: f32,
+    param rope_theta: f32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    qsa_indexer_update_k_batch_verify_body<true>(
+        idx_qk, k_ln_w, tail_ptrs, k_comp_ptrs, slot_ids, base_positions, rope_deltas, idx_k_hist,
+        batch, w, eps, rope_theta);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_indexer_commit_batch` migrated from Siphon CUDA into Laminar stdlib.")]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_indexer_commit_batch<N: dim = 1>(
+    weight layer_ptrs: Tensor<[N], u64>,
+    weight slot_ids: Tensor<[N], i32>,
+    weight base_positions: Tensor<[N], i32>,
+    weight keep_per_stream: Tensor<[N], i32>,
+    param batch: i32,
+    param w: i32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = false) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    constexpr int kDim = 128;
+    const int b = static_cast<int>(blockIdx.x);
+    const int layer = static_cast<int>(blockIdx.y);
+    const int d = static_cast<int>(threadIdx.x);
+    if (b >= batch || d >= kDim) return;
+
+    const uint64_t* lp = layer_ptrs + static_cast<uint64_t>(layer) * 2;
+    const uint64_t* tail_ptrs = reinterpret_cast<const uint64_t*>(lp[0]);
+    const __nv_bfloat16* idx_k_hist = reinterpret_cast<const __nv_bfloat16*>(lp[1]);
+    __nv_bfloat16* idx_tail = reinterpret_cast<__nv_bfloat16*>(tail_ptrs[slot_ids[b]]);
+    const int base_pos = base_positions[b];
+    const int keep = keep_per_stream[b];
+    for (int j = 0; j < keep; ++j) {
+        const int tail_slot = (base_pos + j) & 3;
+        idx_tail[tail_slot * kDim + d] = idx_k_hist[static_cast<uint64_t>(b * w + j) * kDim + d];
+    }"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_indexer_update_k_ragged_batch` migrated from Siphon CUDA into Laminar stdlib.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_indexer_update_k_ragged_batch<N: dim = 1>(
+    act idx_qk: Tensor<[N], bf16>,
+    weight k_ln_w: Tensor<[N], bf16>,
+    weight tail_ptrs: Tensor<[N], u64>,
+    weight k_comp_ptrs: Tensor<[N], u64>,
+    weight slot_ids: Tensor<[N], i32>,
+    weight base_positions: Tensor<[N], i32>,
+    act rope_deltas: Tensor<[N], i32>,
+    weight row_starts: Tensor<[N], i32>,
+    weight row_counts: Tensor<[N], i32>,
+    param batch: i32,
+    param eps: f32,
+    param rope_theta: f32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    qsa_indexer_update_k_ragged_batch_body<false>(
+        idx_qk, k_ln_w, tail_ptrs, k_comp_ptrs, slot_ids, base_positions, rope_deltas, row_starts,
+        row_counts, batch, eps, rope_theta);"#;
+    }
+}
+
+#[doc("Qwen 4 kernel `qwen4_qsa_indexer_update_k_ragged_batch_fp8` migrated from Siphon CUDA into Laminar stdlib.")]
+#[pdl(wait_after_preload = true, trigger = early_stage(0))]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_qsa_indexer_update_k_ragged_batch_fp8<N: dim = 1>(
+    act idx_qk: Tensor<[N], bf16>,
+    weight k_ln_w: Tensor<[N], bf16>,
+    weight tail_ptrs: Tensor<[N], u64>,
+    weight k_comp_ptrs: Tensor<[N], u64>,
+    weight slot_ids: Tensor<[N], i32>,
+    weight base_positions: Tensor<[N], i32>,
+    act rope_deltas: Tensor<[N], i32>,
+    weight row_starts: Tensor<[N], i32>,
+    weight row_counts: Tensor<[N], i32>,
+    param batch: i32,
+    param eps: f32,
+    param rope_theta: f32,
+) {
+    grid (1, 1, 1);
+    smem 0;
+
+    schedule {
+        threads: 256,
+        rows_per_warp: 1,
+        tile: (1, 1, 1),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 1,
+        load: cached_ca,
+        stages: 1,
+        preload: 0,
+        reduce: warp,
+        mma: none,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = true) {
+        body r#"    using namespace siphon_qwen4_qsa;
+    qsa_indexer_update_k_ragged_batch_body<true>(
+        idx_qk, k_ln_w, tail_ptrs, k_comp_ptrs, slot_ids, base_positions, rope_deltas, row_starts,
+        row_counts, batch, eps, rope_theta);"#;
+    }
+}

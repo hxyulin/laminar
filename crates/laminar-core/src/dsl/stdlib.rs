@@ -89,6 +89,22 @@ pub const STDLIB_SUITE_SOURCES: &[(&str, &str)] = &[
         "qwen4_hc.lam",
         include_str!("../../../../stdlib/qwen4_hc.lam"),
     ),
+    (
+        "qwen4_moe.lam",
+        include_str!("../../../../stdlib/qwen4_moe.lam"),
+    ),
+    (
+        "qwen4_gdn.lam",
+        include_str!("../../../../stdlib/qwen4_gdn.lam"),
+    ),
+    (
+        "qwen4_mtp.lam",
+        include_str!("../../../../stdlib/qwen4_mtp.lam"),
+    ),
+    (
+        "qwen4_qsa.lam",
+        include_str!("../../../../stdlib/qwen4_qsa.lam"),
+    ),
 ];
 
 /// Environment variable specifying colon/semicolon-separated directories of external `*.lam`
@@ -461,4 +477,29 @@ pub fn stdlib_flash_decode_splitkv() -> KernelProgram {
 pub fn stdlib_qwen4_experts_down_combine_nvfp4_decode() -> KernelProgram {
     builtin_program("stdlib_qwen4_experts_down_combine_nvfp4_decode")
         .expect("embedded stdlib_qwen4_experts_down_combine_nvfp4_decode")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_duplicate_embedded_kernel_names() {
+        let mut seen: BTreeMap<String, &str> = BTreeMap::new();
+        for &(file, src) in STDLIB_EMBEDDED_SOURCES
+            .iter()
+            .chain(STDLIB_SUITE_SOURCES.iter())
+        {
+            let progs = parse_lam(src)
+                .unwrap_or_else(|err| panic!("embedded stdlib/{file} failed to parse: {err}"));
+            for prog in progs {
+                if let Some(prev) = seen.insert(prog.name.clone(), file) {
+                    panic!(
+                        "duplicate embedded kernel `{}` in stdlib/{file} (already defined in stdlib/{prev})",
+                        prog.name
+                    );
+                }
+            }
+        }
+    }
 }

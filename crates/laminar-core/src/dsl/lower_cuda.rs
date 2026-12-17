@@ -37,6 +37,14 @@ const QWEN4_VISION_PRELUDE: &str = include_str!("qwen4_vision_prelude.cuh");
 const QWEN4_EXPERTS_PRELUDE: &str = include_str!("qwen4_experts_prelude.cuh");
 /// Canonical Qwen 4 Hyper-Connection/PLE helpers, lazily emitted when any kernel references `siphon_qwen4_hc`.
 const QWEN4_HC_PRELUDE: &str = include_str!("qwen4_hc_prelude.cuh");
+/// Canonical Qwen 4 MoE/router/INT8 helpers, lazily emitted when any kernel references `siphon_qwen4_moe`.
+const QWEN4_MOE_PRELUDE: &str = include_str!("qwen4_moe_prelude.cuh");
+/// Canonical Qwen 4 Gated DeltaNet helpers, lazily emitted when any kernel references `siphon_qwen4_gdn`.
+const QWEN4_GDN_PRELUDE: &str = include_str!("qwen4_gdn_prelude.cuh");
+/// Canonical Qwen 4 MTP/DFlash/sampler helpers, lazily emitted when any kernel references `siphon_qwen4_mtp`.
+const QWEN4_MTP_PRELUDE: &str = include_str!("qwen4_mtp_prelude.cuh");
+/// Canonical Qwen 4 QSA attention/indexer helpers, lazily emitted when any kernel references `siphon_qwen4_qsa`.
+const QWEN4_QSA_PRELUDE: &str = include_str!("qwen4_qsa_prelude.cuh");
 
 fn program_uses_marker(program: &KernelProgram, marker: &str) -> bool {
     let KernelBody::Custom(custom) = &program.body else {
@@ -66,8 +74,24 @@ fn emit_needed_preludes(out: &mut String, programs: &[KernelProgram]) {
     let uses_hc = programs
         .iter()
         .any(|p| program_uses_marker(p, "siphon_qwen4_hc"));
+    let uses_moe = programs
+        .iter()
+        .any(|p| program_uses_marker(p, "siphon_qwen4_moe"));
+    let uses_gdn = programs
+        .iter()
+        .any(|p| program_uses_marker(p, "siphon_qwen4_gdn"));
+    let uses_mtp = programs
+        .iter()
+        .any(|p| program_uses_marker(p, "siphon_qwen4_mtp"));
+    let uses_qsa = programs
+        .iter()
+        .any(|p| program_uses_marker(p, "siphon_qwen4_qsa"));
     let uses_common = uses_experts
         || uses_hc
+        || uses_moe
+        || uses_gdn
+        || uses_mtp
+        || uses_qsa
         || programs.iter().any(|p| {
             program_uses_marker(p, "siphon_qwen4::") || program_uses_marker(p, "siphon_qwen4;")
         });
@@ -89,6 +113,22 @@ fn emit_needed_preludes(out: &mut String, programs: &[KernelProgram]) {
     if uses_hc {
         out.push('\n');
         out.push_str(QWEN4_HC_PRELUDE);
+    }
+    if uses_moe {
+        out.push('\n');
+        out.push_str(QWEN4_MOE_PRELUDE);
+    }
+    if uses_gdn {
+        out.push('\n');
+        out.push_str(QWEN4_GDN_PRELUDE);
+    }
+    if uses_mtp {
+        out.push('\n');
+        out.push_str(QWEN4_MTP_PRELUDE);
+    }
+    if uses_qsa {
+        out.push('\n');
+        out.push_str(QWEN4_QSA_PRELUDE);
     }
 }
 

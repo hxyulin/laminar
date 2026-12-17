@@ -676,4 +676,315 @@ mod tests {
             .verify(&ops)
             .expect("Grouped NVFP4/FP8 3-stage pipeline + SMEM epilogue must verify race-free");
     }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "models full 4-pass radix top-k + 16-bit packed compact_prefill barrier schedule"
+    )]
+    fn verifies_radix_topk_compact_prefill_pattern() {
+        // Models `qwen4_qsa_indexer_topk`:
+        // 4 radix passes (with `s_remaining` snapshotted BEFORE the winning warp updates it)
+        // followed by 16-bit packed `gt | (eq << 16)` single-scan `compact_prefill`.
+        let mut model = CtaMemoryModel::new();
+        let hist = model.add_region("hist", 0x0, 1024);
+        let s_prefix = model.add_region("s_prefix", 0x400, 4);
+        let s_remaining = model.add_region("s_remaining", 0x404, 4);
+        let s_warp_cnt = model.add_region("s_warp_cnt", 0x408, 128);
+
+        let ops = vec![
+            SyncOp::Access(SharedAccess {
+                label: "init_prefix".to_owned(),
+                region: s_prefix,
+                kind: AccessKind::Write,
+                scope: AccessScope::SingleThread,
+            }),
+            SyncOp::Access(SharedAccess {
+                label: "init_remaining".to_owned(),
+                region: s_remaining,
+                kind: AccessKind::Write,
+                scope: AccessScope::SingleThread,
+            }),
+            SyncOp::CtaBarrier,
+            SyncOp::Loop {
+                label: "radix_4_passes".to_owned(),
+                body: vec![
+                    SyncOp::Access(SharedAccess {
+                        label: "zero_hist".to_owned(),
+                        region: hist,
+                        kind: AccessKind::Write,
+                        scope: AccessScope::DisjointPerLane,
+                    }),
+                    SyncOp::CtaBarrier,
+                    SyncOp::Access(SharedAccess {
+                        label: "snapshot_prefix".to_owned(),
+                        region: s_prefix,
+                        kind: AccessKind::Read,
+                        scope: AccessScope::CrossWarp,
+                    }),
+                    SyncOp::Access(SharedAccess {
+                        label: "snapshot_remaining".to_owned(),
+                        region: s_remaining,
+                        kind: AccessKind::Read,
+                        scope: AccessScope::CrossWarp,
+                    }),
+                    SyncOp::Access(SharedAccess {
+                        label: "hist_atomic_add".to_owned(),
+                        region: hist,
+                        kind: AccessKind::AtomicCommutative,
+                        scope: AccessScope::CrossWarp,
+                    }),
+                    SyncOp::CtaBarrier,
+                    SyncOp::Access(SharedAccess {
+                        label: "read_hist_rev".to_owned(),
+                        region: hist,
+                        kind: AccessKind::Read,
+                        scope: AccessScope::DisjointPerLane,
+                    }),
+                    SyncOp::Access(SharedAccess {
+                        label: "write_warp_cnt".to_owned(),
+                        region: s_warp_cnt,
+                        kind: AccessKind::Write,
+                        scope: AccessScope::DisjointPerLane,
+                    }),
+                    SyncOp::CtaBarrier,
+                    SyncOp::Access(SharedAccess {
+                        label: "scan_warp_cnt_read".to_owned(),
+                        region: s_warp_cnt,
+                        kind: AccessKind::Read,
+                        scope: AccessScope::DisjointPerLane,
+                    }),
+                    SyncOp::Access(SharedAccess {
+                        label: "scan_warp_cnt_write".to_owned(),
+                        region: s_warp_cnt,
+                        kind: AccessKind::Write,
+                        scope: AccessScope::DisjointPerLane,
+                    }),
+                    SyncOp::CtaBarrier,
+                    SyncOp::Access(SharedAccess {
+                        label: "read_warp_base".to_owned(),
+                        region: s_warp_cnt,
+                        kind: AccessKind::Read,
+                        scope: AccessScope::CrossWarp,
+                    }),
+                    SyncOp::Access(SharedAccess {
+                        label: "update_prefix".to_owned(),
+                        region: s_prefix,
+                        kind: AccessKind::Write,
+                        scope: AccessScope::SingleThread,
+                    }),
+                    SyncOp::Access(SharedAccess {
+                        label: "update_remaining".to_owned(),
+                        region: s_remaining,
+                        kind: AccessKind::Write,
+                        scope: AccessScope::SingleThread,
+                    }),
+                    SyncOp::CtaBarrier,
+                ],
+            },
+            SyncOp::Access(SharedAccess {
+                label: "read_thresh".to_owned(),
+                region: s_prefix,
+                kind: AccessKind::Read,
+                scope: AccessScope::CrossWarp,
+            }),
+            SyncOp::Access(SharedAccess {
+                label: "read_ties".to_owned(),
+                region: s_remaining,
+                kind: AccessKind::Read,
+                scope: AccessScope::CrossWarp,
+            }),
+            SyncOp::Access(SharedAccess {
+                label: "compact_write_counts".to_owned(),
+                region: hist,
+                kind: AccessKind::Write,
+                scope: AccessScope::DisjointPerLane,
+            }),
+            SyncOp::CtaBarrier,
+            SyncOp::Access(SharedAccess {
+                label: "compact_warp_scan_read".to_owned(),
+                region: hist,
+                kind: AccessKind::Read,
+                scope: AccessScope::DisjointPerLane,
+            }),
+            SyncOp::Access(SharedAccess {
+                label: "compact_warp_scan_write".to_owned(),
+                region: hist,
+                kind: AccessKind::Write,
+                scope: AccessScope::DisjointPerLane,
+            }),
+            SyncOp::CtaBarrier,
+            SyncOp::Access(SharedAccess {
+                label: "compact_scatter_read".to_owned(),
+                region: hist,
+                kind: AccessKind::Read,
+                scope: AccessScope::CrossWarp,
+            }),
+        ];
+        model
+            .verify(&ops)
+            .expect("RadixTopK + compact_prefill must verify race-free");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "models full 2-buffer ping-pong chunk-64 GDN state pipeline"
+    )]
+    fn verifies_gdn_chunk64_state_double_buffer_pattern() {
+        // Models `gdn_chunk64_state_impl`:
+        // Double-buffered `s_a[0]` / `s_a[1]` holding W & Q simultaneously for shared BF16 state
+        // fragment `s_sbf` reuse, then overwritten by Khat & next-chunk W behind explicit barriers.
+        let mut model = CtaMemoryModel::new();
+        let sa0 = model.add_region("s_a_0", 0x0, 16_384);
+        let sa1 = model.add_region("s_a_1", 0x4000, 16_384);
+        let s_sbf = model.add_region("s_sbf", 0x8000, 10_240);
+        let s_u = model.add_region("s_u", 0xa800, 5_120);
+
+        let ops = vec![
+            SyncOp::Access(SharedAccess {
+                label: "prefetch_w0".to_owned(),
+                region: sa0,
+                kind: AccessKind::Write,
+                scope: AccessScope::DisjointPerLane,
+            }),
+            SyncOp::Loop {
+                label: "gdn_chunk64_2step".to_owned(),
+                body: vec![
+                    SyncOp::Access(SharedAccess {
+                        label: "cp_async_q_sa1".to_owned(),
+                        region: sa1,
+                        kind: AccessKind::Write,
+                        scope: AccessScope::DisjointPerLane,
+                    }),
+                    SyncOp::Access(SharedAccess {
+                        label: "stage_sbf".to_owned(),
+                        region: s_sbf,
+                        kind: AccessKind::Write,
+                        scope: AccessScope::DisjointPerLane,
+                    }),
+                    SyncOp::CtaBarrier,
+                    SyncOp::Access(SharedAccess {
+                        label: "mma_read_w_sa0".to_owned(),
+                        region: sa0,
+                        kind: AccessKind::Read,
+                        scope: AccessScope::CrossWarp,
+                    }),
+                    SyncOp::Access(SharedAccess {
+                        label: "mma_read_q_sa1".to_owned(),
+                        region: sa1,
+                        kind: AccessKind::Read,
+                        scope: AccessScope::CrossWarp,
+                    }),
+                    SyncOp::Access(SharedAccess {
+                        label: "mma_read_sbf".to_owned(),
+                        region: s_sbf,
+                        kind: AccessKind::Read,
+                        scope: AccessScope::CrossWarp,
+                    }),
+                    SyncOp::Access(SharedAccess {
+                        label: "write_u".to_owned(),
+                        region: s_u,
+                        kind: AccessKind::Write,
+                        scope: AccessScope::DisjointPerLane,
+                    }),
+                    SyncOp::CtaBarrier,
+                    SyncOp::Access(SharedAccess {
+                        label: "cp_async_next_w_sa1".to_owned(),
+                        region: sa1,
+                        kind: AccessKind::Write,
+                        scope: AccessScope::DisjointPerLane,
+                    }),
+                    SyncOp::Access(SharedAccess {
+                        label: "write_khat_sa0".to_owned(),
+                        region: sa0,
+                        kind: AccessKind::Write,
+                        scope: AccessScope::DisjointPerLane,
+                    }),
+                    SyncOp::CtaBarrier,
+                    SyncOp::Access(SharedAccess {
+                        label: "state_update_read_khat_sa0".to_owned(),
+                        region: sa0,
+                        kind: AccessKind::Read,
+                        scope: AccessScope::CrossWarp,
+                    }),
+                    SyncOp::Access(SharedAccess {
+                        label: "state_update_read_u".to_owned(),
+                        region: s_u,
+                        kind: AccessKind::Read,
+                        scope: AccessScope::CrossWarp,
+                    }),
+                    SyncOp::CtaBarrier,
+                    // Odd chunk flips buffer roles (sa1 = W, sa0 = Q -> next W)
+                    SyncOp::Access(SharedAccess {
+                        label: "cp_async_q_sa0".to_owned(),
+                        region: sa0,
+                        kind: AccessKind::Write,
+                        scope: AccessScope::DisjointPerLane,
+                    }),
+                    SyncOp::Access(SharedAccess {
+                        label: "stage_sbf_odd".to_owned(),
+                        region: s_sbf,
+                        kind: AccessKind::Write,
+                        scope: AccessScope::DisjointPerLane,
+                    }),
+                    SyncOp::CtaBarrier,
+                    SyncOp::Access(SharedAccess {
+                        label: "mma_read_w_sa1".to_owned(),
+                        region: sa1,
+                        kind: AccessKind::Read,
+                        scope: AccessScope::CrossWarp,
+                    }),
+                    SyncOp::Access(SharedAccess {
+                        label: "mma_read_q_sa0".to_owned(),
+                        region: sa0,
+                        kind: AccessKind::Read,
+                        scope: AccessScope::CrossWarp,
+                    }),
+                    SyncOp::Access(SharedAccess {
+                        label: "mma_read_sbf_odd".to_owned(),
+                        region: s_sbf,
+                        kind: AccessKind::Read,
+                        scope: AccessScope::CrossWarp,
+                    }),
+                    SyncOp::Access(SharedAccess {
+                        label: "write_u_odd".to_owned(),
+                        region: s_u,
+                        kind: AccessKind::Write,
+                        scope: AccessScope::DisjointPerLane,
+                    }),
+                    SyncOp::CtaBarrier,
+                    SyncOp::Access(SharedAccess {
+                        label: "cp_async_next_w_sa0".to_owned(),
+                        region: sa0,
+                        kind: AccessKind::Write,
+                        scope: AccessScope::DisjointPerLane,
+                    }),
+                    SyncOp::Access(SharedAccess {
+                        label: "write_khat_sa1".to_owned(),
+                        region: sa1,
+                        kind: AccessKind::Write,
+                        scope: AccessScope::DisjointPerLane,
+                    }),
+                    SyncOp::CtaBarrier,
+                    SyncOp::Access(SharedAccess {
+                        label: "state_update_read_khat_sa1".to_owned(),
+                        region: sa1,
+                        kind: AccessKind::Read,
+                        scope: AccessScope::CrossWarp,
+                    }),
+                    SyncOp::Access(SharedAccess {
+                        label: "state_update_read_u_odd".to_owned(),
+                        region: s_u,
+                        kind: AccessKind::Read,
+                        scope: AccessScope::CrossWarp,
+                    }),
+                    SyncOp::CtaBarrier,
+                ],
+            },
+        ];
+        model
+            .verify(&ops)
+            .expect("GdnChunk64 2-buffer ping-pong pipeline must verify race-free");
+    }
 }
