@@ -98,7 +98,11 @@ pub use vision_cpu::{
     CpuVisionOpKind, LaminarCpuOp, emit_cpu_vision_library, pack_weights_oihw_to_cpu_f32_oc8,
     pack_weights_oihw_to_cpu_vnni_oc16_ic4,
 };
-pub use vision_l0::{emit_level_zero_vision, level_zero_dispatch_dims};
+pub use vision_l0::{
+    emit_l0_bayer_rg8_to_nv12, emit_l0_warp_projective_crop_bayer_rg8, emit_level_zero_vision,
+    l0_bayer_rg8_to_nv12_dispatch_dims, l0_warp_projective_crop_bayer_rg8_dispatch_dims,
+    level_zero_dispatch_dims, reference_bayer_rg8_to_bgr,
+};
 pub use vision_l0_cnn::{
     L0Activation, L0ResidualMode, L0VisionSpec, emit_level_zero_cnn, level_zero_cnn_dispatch_dims,
     pack_nchw_i8_to_dp4a_isv64, pack_nchw_u8_to_dp4a_isv64, pack_weights_dw3x3_to_fsv16,

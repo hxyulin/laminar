@@ -232,6 +232,36 @@ pub enum L0VisionSpec {
         in_dp4a_u8: bool,
         in_dtype: VisionDType,
     },
+    /// Fused `u8` `BayerRG8` (`[src_h, src_w]`) inline `3×3` bilinear RGGB demosaic + bilinear
+    /// letterbox resize (`[dst_h, dst_w, 3]` RGB `/ 255.0` with constant border padding) +
+    /// stem convolution (`3×3 s=2` or `6×6 s=4`) writing directly to `fsv16` or `dp4a_isv64`.
+    BayerRg8LetterboxStem {
+        src_h: usize,
+        src_w: usize,
+        dst_h: usize,
+        dst_w: usize,
+        out_ch: usize,
+        kernel_size: usize,
+        stride: usize,
+        pad: usize,
+        pad_value: u8,
+        activation: L0Activation,
+        dtype: VisionDType,
+        out_dp4a_u8: bool,
+    },
+    /// Single-workgroup GPU `P3/P4` FPN peak extraction, optional `3×3` local-max check, tracked
+    /// prior merging, greedy NMS (`iou`), and `[K, 18]` inverse homography generation directly in
+    /// USM memory for zero-host-round-trip unified two-stage GPU graphs.
+    FpnPeakExtract {
+        p3_h: usize,
+        p3_w: usize,
+        p4_h: usize,
+        p4_w: usize,
+        max_k: usize,
+        patch_size: usize,
+        local_max_3x3: bool,
+        use_softplus: bool,
+    },
 }
 
 impl L0VisionSpec {
@@ -396,6 +426,44 @@ impl L0VisionSpec {
                 );
                 ensure!(*dst_h + 2 * *pad >= *kernel_size && *dst_w + 2 * *pad >= *kernel_size);
             }
+            Self::BayerRg8LetterboxStem {
+                src_h,
+                src_w,
+                dst_h,
+                dst_w,
+                out_ch,
+                kernel_size,
+                stride,
+                pad,
+                ..
+            } => {
+                ensure!(
+                    *src_h >= 4 && *src_w >= 4 && *dst_h > 0 && *dst_w > 0 && *out_ch > 0,
+                    "BayerRg8LetterboxStem requires src dims >= 4 and positive dst/out_ch"
+                );
+                ensure!(
+                    *kernel_size == 3 || *kernel_size == 6,
+                    "BayerRg8LetterboxStem kernel_size must be 3 or 6, got {kernel_size}"
+                );
+                ensure!(
+                    *stride == 1 || *stride == 2 || *stride == 4,
+                    "BayerRg8LetterboxStem stride must be 1, 2, or 4, got {stride}"
+                );
+                ensure!(*dst_h + 2 * *pad >= *kernel_size && *dst_w + 2 * *pad >= *kernel_size);
+            }
+            Self::FpnPeakExtract {
+                p3_h,
+                p3_w,
+                p4_h,
+                p4_w,
+                max_k,
+                patch_size,
+                ..
+            } => {
+                ensure!(*p3_h > 0 && *p3_w > 0 && *p4_h > 0 && *p4_w > 0);
+                ensure!(*max_k > 0 && *max_k <= 64, "max_k must be in 1..=64");
+                ensure!(*patch_size > 0, "patch_size must be non-zero");
+            }
             Self::Fsv16ToDp4aU8 {
                 channels,
                 height,
@@ -455,10 +523,19 @@ impl L0VisionSpec {
                 stride,
                 pad,
                 ..
+            }
+            | Self::BayerRg8LetterboxStem {
+                dst_h,
+                dst_w,
+                kernel_size,
+                stride,
+                pad,
+                ..
             } => (
                 (*dst_h + 2 * *pad - *kernel_size) / *stride + 1,
                 (*dst_w + 2 * *pad - *kernel_size) / *stride + 1,
             ),
+            Self::FpnPeakExtract { max_k, .. } => (1, *max_k),
             Self::DepthwiseConv3x3Fused { in_h, in_w, .. } => (*in_h, *in_w),
             Self::SppfMaxPool5x5Fused { height, width, .. }
             | Self::SpatialSelfAttentionPeFused { height, width, .. }
@@ -689,6 +766,52 @@ impl L0VisionSpec {
                     in_dtype.label()
                 }
             ),
+            Self::BayerRg8LetterboxStem {
+                src_h,
+                src_w,
+                dst_h,
+                dst_w,
+                out_ch,
+                kernel_size,
+                stride,
+                pad,
+                pad_value,
+                activation,
+                dtype,
+                out_dp4a_u8,
+            } => format!(
+                "l0_bayer_rg8_lb_stem{}x{}_s{}_p{}_pv{}_{}x{}to{}x{}_c{}_{}_{}",
+                kernel_size,
+                kernel_size,
+                stride,
+                pad,
+                pad_value,
+                src_h,
+                src_w,
+                dst_h,
+                dst_w,
+                out_ch,
+                activation.label(),
+                if *out_dp4a_u8 {
+                    "dp4au8"
+                } else {
+                    dtype.label()
+                }
+            ),
+            Self::FpnPeakExtract {
+                p3_h,
+                p3_w,
+                p4_h,
+                p4_w,
+                max_k,
+                patch_size,
+                local_max_3x3,
+                use_softplus,
+            } => format!(
+                "l0_fpn_peak_extract_{p3_h}x{p3_w}_{p4_h}x{p4_w}_k{max_k}_p{patch_size}_{}_{}",
+                if *local_max_3x3 { "lm3" } else { "all" },
+                if *use_softplus { "sp" } else { "relu" }
+            ),
         }
     }
 }
@@ -881,7 +1004,9 @@ pub fn level_zero_cnn_dispatch_dims(spec: &L0VisionSpec) -> ([u32; 3], [u32; 3])
             let total_anchors = (*h0 * *w0) + (*h0 / 2) * (*w0 / 2) + (*h0 / 4) * (*w0 / 4);
             ([(total_anchors as u32).div_ceil(64), 1, 1], [64, 1, 1])
         }
-        L0VisionSpec::Yolo26E2eTopK300Gather { .. } => ([1, 1, 1], [256, 1, 1]),
+        L0VisionSpec::Yolo26E2eTopK300Gather { .. } | L0VisionSpec::FpnPeakExtract { .. } => {
+            ([1, 1, 1], [256, 1, 1])
+        }
         L0VisionSpec::Conv2dDp4aInt8 {
             out_ch,
             kernel_size,
@@ -905,6 +1030,11 @@ pub fn level_zero_cnn_dispatch_dims(spec: &L0VisionSpec) -> ([u32; 3], [u32; 3])
             )
         }
         L0VisionSpec::BgrLetterboxStem {
+            out_ch,
+            kernel_size,
+            ..
+        }
+        | L0VisionSpec::BayerRg8LetterboxStem {
             out_ch,
             kernel_size,
             ..
@@ -1279,6 +1409,64 @@ pub fn emit_level_zero_cnn(
                 *width,
                 *in_dp4a_u8,
                 *in_dtype,
+            ),
+            false,
+        ),
+        L0VisionSpec::BayerRg8LetterboxStem {
+            src_h,
+            src_w,
+            dst_h,
+            dst_w,
+            out_ch,
+            kernel_size,
+            stride,
+            pad,
+            pad_value,
+            activation,
+            dtype,
+            out_dp4a_u8,
+        } => (
+            emit_bayer_rg8_letterbox_stem(
+                &mut src,
+                target,
+                &entry_symbol,
+                *src_h,
+                *src_w,
+                *dst_h,
+                *dst_w,
+                *out_ch,
+                *kernel_size,
+                *stride,
+                *pad,
+                *pad_value,
+                *activation,
+                *dtype,
+                *out_dp4a_u8,
+            ),
+            false,
+        ),
+        L0VisionSpec::FpnPeakExtract {
+            p3_h,
+            p3_w,
+            p4_h,
+            p4_w,
+            max_k,
+            patch_size,
+            local_max_3x3,
+            use_softplus,
+        } => (
+            emit_fpn_peak_extract(
+                &mut src,
+                target,
+                &entry_symbol,
+                *p3_h,
+                *p3_w,
+                *p4_h,
+                *p4_w,
+                *max_k,
+                *patch_size,
+                *local_max_3x3,
+                *use_softplus,
             ),
             false,
         ),
@@ -3362,6 +3550,561 @@ fn emit_bgr_letterbox_stem(
     clippy::too_many_arguments,
     clippy::too_many_lines,
     clippy::similar_names,
+    reason = "emits fused u8 BayerRG8 3x3 demosaic + bilinear letterbox resize + stem Conv3x3/Conv6x6 kernel"
+)]
+fn emit_bayer_rg8_letterbox_stem(
+    out: &mut String,
+    target: &TargetSpec,
+    entry: &str,
+    src_h: usize,
+    src_w: usize,
+    dst_h: usize,
+    dst_w: usize,
+    out_ch: usize,
+    kernel_size: usize,
+    stride: usize,
+    pad: usize,
+    pad_value: u8,
+    activation: L0Activation,
+    dtype: VisionDType,
+    out_dp4a_u8: bool,
+) -> usize {
+    let out_h = (dst_h + 2 * pad - kernel_size) / stride + 1;
+    let out_w = (dst_w + 2 * pad - kernel_size) / stride + 1;
+    let out_c16 = out_ch.div_ceil(16);
+    let sg_y = if out_h >= 4 { 4 } else { out_h as u32 };
+    let ow_blk = bgr_stem_ow_blk(out_w, kernel_size);
+    let oc_blk_c16 = if out_c16 >= 2 && out_c16.is_multiple_of(2) {
+        2usize
+    } else {
+        1usize
+    };
+    let rw = ow_blk as usize;
+    let patch_w = (rw - 1) * stride + kernel_size;
+    let scale = (dst_w as f64 / src_w as f64).min(dst_h as f64 / src_h as f64);
+    #[expect(
+        clippy::cast_sign_loss,
+        reason = "src_w/src_h/scale are strictly positive"
+    )]
+    let lb_w = ((src_w as f64 * scale).round() as usize).clamp(1, dst_w);
+    #[expect(
+        clippy::cast_sign_loss,
+        reason = "src_w/src_h/scale are strictly positive"
+    )]
+    let lb_h = ((src_h as f64 * scale).round() as usize).clamp(1, dst_h);
+    let inv_sx = (src_w as f64 / lb_w as f64) as f32;
+    let inv_sy = (src_h as f64 / lb_h as f64) as f32;
+    let pad_f = f32::from(pad_value) / 255.0_f32;
+
+    let need_f16 = !out_dp4a_u8 && dtype == VisionDType::F16;
+    let w_ty = if need_f16 { "half" } else { "float" };
+    emit_preamble(out, target, entry, need_f16);
+
+    let out_args = if out_dp4a_u8 {
+        "    global const float* restrict inv_scale_out,\n    global uint* restrict out_u8x4\n"
+    } else if need_f16 {
+        "    global ushort* restrict out_blk\n"
+    } else {
+        "    global uint* restrict out_blk\n"
+    };
+
+    let _ = writeln!(
+        out,
+        "static inline float3 demosaic_bayer_rg8_u8(\n\
+             global const uchar* bayer,\n\
+             uint x,\n\
+             uint y,\n\
+             uint w,\n\
+             uint h\n\
+         ) {{\n\
+             uint cx = clamp(x, 1u, w - 2u);\n\
+             uint cy = clamp(y, 1u, h - 2u);\n\
+             uint row_m = (cy - 1u) * w;\n\
+             uint row_0 = cy * w;\n\
+             uint row_p = (cy + 1u) * w;\n\
+             uint xm = cx - 1u;\n\
+             uint xp = cx + 1u;\n\
+             uint c = (uint)bayer[row_0 + cx];\n\
+             uint py = cy & 1u;\n\
+             uint px = cx & 1u;\n\
+             uint r, g, b;\n\
+             if (py == 0u) {{\n\
+                 if (px == 0u) {{\n\
+                     r = c;\n\
+                     g = ((uint)bayer[row_m + cx] + (uint)bayer[row_p + cx] + (uint)bayer[row_0 + xm] + (uint)bayer[row_0 + xp] + 2u) >> 2u;\n\
+                     b = ((uint)bayer[row_m + xm] + (uint)bayer[row_m + xp] + (uint)bayer[row_p + xm] + (uint)bayer[row_p + xp] + 2u) >> 2u;\n\
+                 }} else {{\n\
+                     r = ((uint)bayer[row_0 + xm] + (uint)bayer[row_0 + xp] + 1u) >> 1u;\n\
+                     g = c;\n\
+                     b = ((uint)bayer[row_m + cx] + (uint)bayer[row_p + cx] + 1u) >> 1u;\n\
+                 }}\n\
+             }} else {{\n\
+                 if (px == 0u) {{\n\
+                     r = ((uint)bayer[row_m + cx] + (uint)bayer[row_p + cx] + 1u) >> 1u;\n\
+                     g = c;\n\
+                     b = ((uint)bayer[row_0 + xm] + (uint)bayer[row_0 + xp] + 1u) >> 1u;\n\
+                 }} else {{\n\
+                     r = ((uint)bayer[row_m + xm] + (uint)bayer[row_m + xp] + (uint)bayer[row_p + xm] + (uint)bayer[row_p + xp] + 2u) >> 2u;\n\
+                     g = ((uint)bayer[row_m + cx] + (uint)bayer[row_p + cx] + (uint)bayer[row_0 + xm] + (uint)bayer[row_0 + xp] + 2u) >> 2u;\n\
+                     b = c;\n\
+                 }}\n\
+             }}\n\
+             return (float3)((float)r, (float)g, (float)b);\n\
+         }}\n\
+         \n\
+         __attribute__((intel_reqd_sub_group_size(16)))\n\
+         __attribute__((reqd_work_group_size(16, {sg_y}, 1)))\n\
+         kernel void {entry}(\n\
+             global const uchar* restrict src_bayer,\n\
+             global const {w_ty}* restrict w_blk,\n\
+             global const {w_ty}* restrict b_data,\n\
+         {out_args}\
+         ) {{\n\
+             const uint SRC_H = {src_h}u;\n\
+             const uint SRC_W = {src_w}u;\n\
+             const uint DST_H = {dst_h}u;\n\
+             const uint DST_W = {dst_w}u;\n\
+             const uint LB_H = {lb_h}u;\n\
+             const uint LB_W = {lb_w}u;\n\
+             const uint OUT_CH = {out_ch}u;\n\
+             const uint OUT_H = {out_h}u;\n\
+             const uint OUT_W = {out_w}u;\n\
+             const uint OUT_ROW = {}u;\n\
+             const uint OUT_PLANE = {}u;\n\
+             const float INV_SX = {inv_sx:.9e}f;\n\
+             const float INV_SY = {inv_sy:.9e}f;\n\
+             const float PAD_F = {pad_f:.9e}f;\n\
+             const float INV255 = 3.921568627e-3f;\n\
+             uint lane = get_local_id(0);\n\
+             uint ox0 = get_group_id(0) * {ow_blk}u;\n\
+             uint oy = get_group_id(1) * {sg_y}u + get_local_id(1);\n\
+             uint oc16 = get_group_id(2) * {oc_blk_c16}u;\n\
+             if (oy >= OUT_H || ox0 >= OUT_W) return;",
+        out_w * 16,
+        out_h * out_w * 16,
+    );
+    for ob in 0..oc_blk_c16 {
+        let _ = writeln!(
+            out,
+            "    float bv_{ob} = (float)b_data[(oc16 + {ob}u) * 16u + lane];"
+        );
+        for p in 0..rw {
+            let _ = writeln!(out, "    float a_{ob}_{p} = bv_{ob};");
+        }
+    }
+    let kk = kernel_size * kernel_size;
+    let _ = writeln!(out, "    int ix0 = (int)(ox0 * {stride}u) - {pad};");
+    for ob in 0..oc_blk_c16 {
+        let _ = writeln!(
+            out,
+            "    uint w_base_{ob} = (oc16 + {ob}u) * ({kk}u * 256u) + lane;"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "    for (uint ky = 0u; ky < {kernel_size}u; ++ky) {{\n\
+             int iy = (int)(oy * {stride}u + ky) - {pad};\n\
+             if (iy < 0 || iy >= (int)DST_H) continue;\n\
+             bool y_in_lb = ((uint)iy < LB_H);\n\
+             float fy = clamp(((float)iy + 0.5f) * INV_SY - 0.5f, 0.0f, (float)(SRC_H - 1u));\n\
+             uint y0 = (uint)fy;\n\
+             uint y1 = min(y0 + 1u, SRC_H - 1u);\n\
+             float wy = fy - (float)y0;\n\
+             float iwy = 1.0f - wy;\n\
+             float r_my = 0.0f, g_my = 0.0f, b_my = 0.0f;\n\
+             if (lane < {patch_w}u) {{\n\
+                 int ix = ix0 + (int)lane;\n\
+                 if (ix >= 0 && ix < (int)DST_W) {{\n\
+                     if (y_in_lb && (uint)ix < LB_W) {{\n\
+                         float fx = clamp(((float)ix + 0.5f) * INV_SX - 0.5f, 0.0f, (float)(SRC_W - 1u));\n\
+                         uint x0 = (uint)fx;\n\
+                         uint x1 = min(x0 + 1u, SRC_W - 1u);\n\
+                         float wx = fx - (float)x0;\n\
+                         float iwx = 1.0f - wx;\n\
+                         float3 c00, c01, c10, c11;\n\
+                         if (x0 >= 1u && (x0 + 2u) < SRC_W && y0 >= 1u && (y0 + 2u) < SRC_H) {{\n\
+                             uint rm = (y0 - 1u) * SRC_W + (x0 - 1u);\n\
+                             uint r0 = y0 * SRC_W + (x0 - 1u);\n\
+                             uint r1 = (y0 + 1u) * SRC_W + (x0 - 1u);\n\
+                             uint rp = (y0 + 2u) * SRC_W + (x0 - 1u);\n\
+                             uint a0 = src_bayer[rm], a1 = src_bayer[rm + 1u], a2 = src_bayer[rm + 2u], a3 = src_bayer[rm + 3u];\n\
+                             uint b0 = src_bayer[r0], b1 = src_bayer[r0 + 1u], b2 = src_bayer[r0 + 2u], b3 = src_bayer[r0 + 3u];\n\
+                             uint c0 = src_bayer[r1], c1 = src_bayer[r1 + 1u], c2 = src_bayer[r1 + 2u], c3 = src_bayer[r1 + 3u];\n\
+                             uint d0 = src_bayer[rp], d1 = src_bayer[rp + 1u], d2 = src_bayer[rp + 2u], d3 = src_bayer[rp + 3u];\n\
+                             uint par = ((y0 & 1u) << 1u) | (x0 & 1u);\n\
+                             if (par == 0u) {{\n\
+                                 c00 = (float3)((float)b1, (float)((a1 + c1 + b0 + b2 + 2u) >> 2u), (float)((a0 + a2 + c0 + c2 + 2u) >> 2u));\n\
+                                 c01 = (float3)((float)((b1 + b3 + 1u) >> 1u), (float)b2, (float)((a2 + c2 + 1u) >> 1u));\n\
+                                 c10 = (float3)((float)((b1 + d1 + 1u) >> 1u), (float)c1, (float)((c0 + c2 + 1u) >> 1u));\n\
+                                 c11 = (float3)((float)((b1 + b3 + d1 + d3 + 2u) >> 2u), (float)((b2 + d2 + c1 + c3 + 2u) >> 2u), (float)c2);\n\
+                             }} else if (par == 1u) {{\n\
+                                 c00 = (float3)((float)((b0 + b2 + 1u) >> 1u), (float)b1, (float)((a1 + c1 + 1u) >> 1u));\n\
+                                 c01 = (float3)((float)b2, (float)((a2 + c2 + b1 + b3 + 2u) >> 2u), (float)((a1 + a3 + c1 + c3 + 2u) >> 2u));\n\
+                                 c10 = (float3)((float)((b0 + b2 + d0 + d2 + 2u) >> 2u), (float)((b1 + d1 + c0 + c2 + 2u) >> 2u), (float)c1);\n\
+                                 c11 = (float3)((float)((b2 + d2 + 1u) >> 1u), (float)c2, (float)((c1 + c3 + 1u) >> 1u));\n\
+                             }} else if (par == 2u) {{\n\
+                                 c00 = (float3)((float)((a1 + c1 + 1u) >> 1u), (float)b1, (float)((b0 + b2 + 1u) >> 1u));\n\
+                                 c01 = (float3)((float)((a1 + a3 + c1 + c3 + 2u) >> 2u), (float)((a2 + c2 + b1 + b3 + 2u) >> 2u), (float)b2);\n\
+                                 c10 = (float3)((float)c1, (float)((b1 + d1 + c0 + c2 + 2u) >> 2u), (float)((b0 + b2 + d0 + d2 + 2u) >> 2u));\n\
+                                 c11 = (float3)((float)((c1 + c3 + 1u) >> 1u), (float)c2, (float)((b2 + d2 + 1u) >> 1u));\n\
+                             }} else {{\n\
+                                 c00 = (float3)((float)((a0 + a2 + c0 + c2 + 2u) >> 2u), (float)((a1 + c1 + b0 + b2 + 2u) >> 2u), (float)b1);\n\
+                                 c01 = (float3)((float)((a2 + c2 + 1u) >> 1u), (float)b2, (float)((b1 + b3 + 1u) >> 1u));\n\
+                                 c10 = (float3)((float)((c0 + c2 + 1u) >> 1u), (float)c1, (float)((b1 + d1 + 1u) >> 1u));\n\
+                                 c11 = (float3)((float)c2, (float)((b2 + d2 + c1 + c3 + 2u) >> 2u), (float)((b1 + b3 + d1 + d3 + 2u) >> 2u));\n\
+                             }}\n\
+                         }} else {{\n\
+                             c00 = demosaic_bayer_rg8_u8(src_bayer, x0, y0, SRC_W, SRC_H);\n\
+                             c01 = demosaic_bayer_rg8_u8(src_bayer, x1, y0, SRC_W, SRC_H);\n\
+                             c10 = demosaic_bayer_rg8_u8(src_bayer, x0, y1, SRC_W, SRC_H);\n\
+                             c11 = demosaic_bayer_rg8_u8(src_bayer, x1, y1, SRC_W, SRC_H);\n\
+                         }}\n\
+                         float3 rgb = (iwy * (iwx * c00 + wx * c01) + wy * (iwx * c10 + wx * c11)) * INV255;\n\
+                         r_my = rgb.x; g_my = rgb.y; b_my = rgb.z;\n\
+                     }} else {{\n\
+                         r_my = PAD_F; g_my = PAD_F; b_my = PAD_F;\n\
+                     }}\n\
+                 }}\n\
+             }}"
+    );
+
+    for ob in 0..oc_blk_c16 {
+        let _ = writeln!(
+            out,
+            "        uint wk_row_{ob} = w_base_{ob} + ky * ({kernel_size}u * 256u);"
+        );
+    }
+    for kx in 0..kernel_size {
+        let kx_off = kx * 256;
+        for ob in 0..oc_blk_c16 {
+            let _ = writeln!(
+                out,
+                "        {{ float wr = (float)w_blk[wk_row_{ob} + {kx_off}u + 0u];\n\
+                   float wg = (float)w_blk[wk_row_{ob} + {kx_off}u + 16u];\n\
+                   float wb = (float)w_blk[wk_row_{ob} + {kx_off}u + 32u];"
+            );
+            for p in 0..rw {
+                let px = p * stride + kx;
+                let _ = writeln!(
+                    out,
+                    "            a_{ob}_{p} = fma(sub_group_broadcast(r_my, {px}u), wr, fma(sub_group_broadcast(g_my, {px}u), wg, fma(sub_group_broadcast(b_my, {px}u), wb, a_{ob}_{p})));"
+                );
+            }
+            let _ = writeln!(out, "        }}");
+        }
+    }
+    let _ = writeln!(out, "    }}");
+
+    for ob in 0..oc_blk_c16 {
+        for p in 0..rw {
+            let act_s = emit_act_expr(&format!("a_{ob}_{p}"), activation);
+            let _ = writeln!(out, "    a_{ob}_{p} = {act_s};");
+        }
+    }
+
+    if out_dp4a_u8 {
+        let _ = writeln!(
+            out,
+            "    float inv_sc = inv_scale_out[0];\n\
+             uint g = lane & 3u;\n\
+             uint out_xy = oy * OUT_ROW + ox0 * 16u;"
+        );
+        for ob in 0..oc_blk_c16 {
+            let _ = writeln!(
+                out,
+                "    {{ uint oc_b = oc16 + {ob}u;\n\
+                   bool ch_valid = (oc_b * 16u + lane) < OUT_CH;\n\
+                   uint dst_c_base = (oc_b >> 2u) * OUT_PLANE + out_xy + (oc_b & 3u) * 4u;"
+            );
+            for p in 0..rw {
+                let p_off = p * 16;
+                let _ = writeln!(
+                    out,
+                    "        {{ uint q = ch_valid ? (uint)clamp(rint(a_{ob}_{p} * inv_sc), 0.0f, 255.0f) : 0u;\n\
+                       uint b0 = sub_group_shuffle(q, g * 4u + 0u);\n\
+                       uint b1 = sub_group_shuffle(q, g * 4u + 1u);\n\
+                       uint b2 = sub_group_shuffle(q, g * 4u + 2u);\n\
+                       uint b3 = sub_group_shuffle(q, g * 4u + 3u);\n\
+                       if (lane < 4u) {{\n\
+                           out_u8x4[dst_c_base + {p_off}u + lane] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);\n\
+                       }}\n\
+                     }}"
+                );
+            }
+            let _ = writeln!(out, "    }}");
+        }
+    } else {
+        let _ = writeln!(out, "    uint out_xy = oy * OUT_ROW + ox0 * 16u;");
+        for ob in 0..oc_blk_c16 {
+            let _ = writeln!(
+                out,
+                "    {{ uint oc_b = oc16 + {ob}u;\n\
+                   bool ch_valid = (oc_b * 16u + lane) < OUT_CH;\n\
+                   uint o_off = oc_b * OUT_PLANE + out_xy;"
+            );
+            for p in 0..rw {
+                let _ = writeln!(out, "        a_{ob}_{p} = ch_valid ? a_{ob}_{p} : 0.0f;");
+            }
+            if need_f16 {
+                if rw == 4 || rw == 2 {
+                    let comps: Vec<String> = (0..rw).map(|p| format!("(half)a_{ob}_{p}")).collect();
+                    let _ = writeln!(
+                        out,
+                        "        intel_sub_group_block_write_us{rw}(out_blk + o_off, as_ushort{rw}((half{rw})({})));",
+                        comps.join(", ")
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "        intel_sub_group_block_write_us(out_blk + o_off, as_ushort((half)a_{ob}_0));"
+                    );
+                }
+            } else if rw == 4 || rw == 2 {
+                let comps: Vec<String> = (0..rw).map(|p| format!("a_{ob}_{p}")).collect();
+                let _ = writeln!(
+                    out,
+                    "        intel_sub_group_block_write{rw}(out_blk + o_off, as_uint{rw}((float{rw})({})));",
+                    comps.join(", ")
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "        intel_sub_group_block_write(out_blk + o_off, as_uint(a_{ob}_0));"
+                );
+            }
+            let _ = writeln!(out, "    }}");
+        }
+    }
+    let _ = writeln!(out, "}}");
+    0
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "emits single-workgroup GPU FpnPeakExtract with 3x3 local-max, prior merge, greedy NMS, and H_inv generation"
+)]
+fn emit_fpn_peak_extract(
+    out: &mut String,
+    target: &TargetSpec,
+    entry: &str,
+    p3_h: usize,
+    p3_w: usize,
+    p4_h: usize,
+    p4_w: usize,
+    max_k: usize,
+    patch_size: usize,
+    local_max_3x3: bool,
+    use_softplus: bool,
+) -> usize {
+    const MAX_CANDS: usize = 512;
+    let p3_plane = p3_h * p3_w;
+    let p4_plane = p4_h * p4_w;
+    let total_cells = p3_plane + p4_plane;
+    let lm_flag = u32::from(local_max_3x3);
+    let sp_flag = u32::from(use_softplus);
+
+    emit_preamble(out, target, entry, false);
+    let _ = writeln!(
+        out,
+        "static inline float decode_dist(float v) {{\n\
+             if ({sp_flag}u != 0u) {{\n\
+                 return (v > 20.0f) ? v : log(1.0f + exp(v));\n\
+             }}\n\
+             return fmax(v, 0.0f);\n\
+         }}\n\
+         static inline float box_iou_4(float ax1, float ay1, float ax2, float ay2, float bx1, float by1, float bx2, float by2) {{\n\
+             float iw = fmax(fmin(ax2, bx2) - fmax(ax1, bx1), 0.0f);\n\
+             float ih = fmax(fmin(ay2, by2) - fmax(ay1, by1), 0.0f);\n\
+             float inter = iw * ih;\n\
+             float aa = fmax(ax2 - ax1, 0.0f) * fmax(ay2 - ay1, 0.0f);\n\
+             float ab = fmax(bx2 - bx1, 0.0f) * fmax(by2 - by1, 0.0f);\n\
+             return inter / (aa + ab - inter + 1e-6f);\n\
+         }}\n\
+         \n\
+         __attribute__((reqd_work_group_size(256, 1, 1)))\n\
+         kernel void {entry}(\n\
+             global const float* restrict p3_data,\n\
+             global const float* restrict p4_data,\n\
+             global const float* restrict priors_xyxy,\n\
+             global const float* restrict params,\n\
+             global float* restrict proposals_out,\n\
+             global float* restrict h_inv_out,\n\
+             global uint* restrict active_count\n\
+         ) {{\n\
+             const uint P3_H = {p3_h}u;\n\
+             const uint P3_W = {p3_w}u;\n\
+             const uint P3_PLANE = {p3_plane}u;\n\
+             const uint P4_H = {p4_h}u;\n\
+             const uint P4_W = {p4_w}u;\n\
+             const uint P4_PLANE = {p4_plane}u;\n\
+             const uint TOTAL_CELLS = {total_cells}u;\n\
+             const uint MAX_K = {max_k}u;\n\
+             const uint MAX_CANDS = {MAX_CANDS}u;\n\
+             const float PATCH_F = {patch_size}.0f;\n\
+             \n\
+             local float s_x1[{MAX_CANDS}];\n\
+             local float s_y1[{MAX_CANDS}];\n\
+             local float s_x2[{MAX_CANDS}];\n\
+             local float s_y2[{MAX_CANDS}];\n\
+             local float s_score[{MAX_CANDS}];\n\
+             local uchar s_used[{MAX_CANDS}];\n\
+             local uint s_count;\n\
+             \n\
+             uint tid = get_local_id(0);\n\
+             uint num_priors = min((uint)params[0], MAX_K);\n\
+             float logit_thr = params[1];\n\
+             float nms_iou = params[2];\n\
+             float prior_prio = params[3];\n\
+             float inv_scale = params[4];\n\
+             float src_w = params[5];\n\
+             float src_h = params[6];\n\
+             float crop_scale = params[7];\n\
+             float min_side = params[8];\n\
+             float max_side = params[9];\n\
+             \n\
+             if (tid == 0u) {{\n\
+                 s_count = num_priors;\n\
+             }}\n\
+             if (tid < num_priors) {{\n\
+                 s_x1[tid] = priors_xyxy[tid * 4u + 0u];\n\
+                 s_y1[tid] = priors_xyxy[tid * 4u + 1u];\n\
+                 s_x2[tid] = priors_xyxy[tid * 4u + 2u];\n\
+                 s_y2[tid] = priors_xyxy[tid * 4u + 3u];\n\
+                 s_score[tid] = prior_prio;\n\
+             }}\n\
+             barrier(CLK_LOCAL_MEM_FENCE);\n\
+             \n\
+             for (uint idx = tid; idx < TOTAL_CELLS; idx += 256u) {{\n\
+                 bool is_p3 = (idx < P3_PLANE);\n\
+                 global const float* data = is_p3 ? p3_data : p4_data;\n\
+                 uint plane = is_p3 ? P3_PLANE : P4_PLANE;\n\
+                 uint gh = is_p3 ? P3_H : P4_H;\n\
+                 uint gw = is_p3 ? P3_W : P4_W;\n\
+                 float stride = is_p3 ? 8.0f : 16.0f;\n\
+                 uint local_idx = is_p3 ? idx : (idx - P3_PLANE);\n\
+                 float logit = data[local_idx];\n\
+                 if (!isfinite(logit) || logit < logit_thr) continue;\n\
+                 uint gy = local_idx / gw;\n\
+                 uint gx = local_idx - gy * gw;\n\
+                 if ({lm_flag}u != 0u) {{\n\
+                     bool is_peak = true;\n\
+                     for (int dy = -1; dy <= 1 && is_peak; ++dy) {{\n\
+                         int ny = (int)gy + dy;\n\
+                         if (ny < 0 || ny >= (int)gh) continue;\n\
+                         for (int dx = -1; dx <= 1; ++dx) {{\n\
+                             if (dy == 0 && dx == 0) continue;\n\
+                             int nx = (int)gx + dx;\n\
+                             if (nx < 0 || nx >= (int)gw) continue;\n\
+                             uint n_idx = (uint)ny * gw + (uint)nx;\n\
+                             float nv = data[n_idx];\n\
+                             if (nv > logit || (nv == logit && n_idx < local_idx)) {{\n\
+                                 is_peak = false;\n\
+                                 break;\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                     if (!is_peak) continue;\n\
+                 }}\n\
+                 float score = 1.0f / (1.0f + exp(-logit));\n\
+                 float l = decode_dist(data[plane + local_idx]);\n\
+                 float t = decode_dist(data[2u * plane + local_idx]);\n\
+                 float r = decode_dist(data[3u * plane + local_idx]);\n\
+                 float b = decode_dist(data[4u * plane + local_idx]);\n\
+                 float cx_g = (float)gx + 0.5f;\n\
+                 float cy_g = (float)gy + 0.5f;\n\
+                 float x1 = clamp((cx_g - l) * stride * inv_scale, 0.0f, src_w);\n\
+                 float y1 = clamp((cy_g - t) * stride * inv_scale, 0.0f, src_h);\n\
+                 float x2 = clamp((cx_g + r) * stride * inv_scale, 0.0f, src_w);\n\
+                 float y2 = clamp((cy_g + b) * stride * inv_scale, 0.0f, src_h);\n\
+                 if ((x2 - x1) >= 3.0f && (y2 - y1) >= 3.0f) {{\n\
+                     uint slot = atomic_inc((volatile local uint*)&s_count);\n\
+                     if (slot < MAX_CANDS) {{\n\
+                         s_x1[slot] = x1;\n\
+                         s_y1[slot] = y1;\n\
+                         s_x2[slot] = x2;\n\
+                         s_y2[slot] = y2;\n\
+                         s_score[slot] = score;\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+             barrier(CLK_LOCAL_MEM_FENCE);\n\
+             \n\
+             if (tid == 0u) {{\n\
+                 uint n = min(s_count, MAX_CANDS);\n\
+                 for (uint i = 0u; i < n; ++i) s_used[i] = 0;\n\
+                 uint kept = 0u;\n\
+                 for (uint step = 0u; step < MAX_K; ++step) {{\n\
+                     int best = -1;\n\
+                     float best_sc = -1.0f;\n\
+                     for (uint i = 0u; i < n; ++i) {{\n\
+                         if (s_used[i] == 0 && s_score[i] > best_sc) {{\n\
+                             best_sc = s_score[i];\n\
+                             best = (int)i;\n\
+                         }}\n\
+                     }}\n\
+                     if (best < 0) break;\n\
+                     uint bi = (uint)best;\n\
+                     s_used[bi] = 1;\n\
+                     float bx1 = s_x1[bi];\n\
+                     float by1 = s_y1[bi];\n\
+                     float bx2 = s_x2[bi];\n\
+                     float by2 = s_y2[bi];\n\
+                     for (uint i = 0u; i < n; ++i) {{\n\
+                         if (s_used[i] == 0) {{\n\
+                             if (box_iou_4(bx1, by1, bx2, by2, s_x1[i], s_y1[i], s_x2[i], s_y2[i]) > nms_iou) {{\n\
+                                 s_used[i] = 1;\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                     uint po = kept * 5u;\n\
+                     proposals_out[po + 0u] = bx1;\n\
+                     proposals_out[po + 1u] = by1;\n\
+                     proposals_out[po + 2u] = bx2;\n\
+                     proposals_out[po + 3u] = by2;\n\
+                     proposals_out[po + 4u] = best_sc;\n\
+                     \n\
+                     float cx = 0.5f * (bx1 + bx2);\n\
+                     float cy = 0.5f * (by1 + by2);\n\
+                     float side = clamp(fmax(bx2 - bx1, by2 - by1) * crop_scale, min_side, max_side);\n\
+                     float inv_s = side / PATCH_F;\n\
+                     float inv_tx = cx - 0.5f * side;\n\
+                     float inv_ty = cy - 0.5f * side;\n\
+                     uint ho = kept * 18u;\n\
+                     h_inv_out[ho + 0u] = inv_s;  h_inv_out[ho + 1u] = 0.0f;   h_inv_out[ho + 2u] = inv_tx;\n\
+                     h_inv_out[ho + 3u] = 0.0f;   h_inv_out[ho + 4u] = inv_s;  h_inv_out[ho + 5u] = inv_ty;\n\
+                     h_inv_out[ho + 6u] = 0.0f;   h_inv_out[ho + 7u] = 0.0f;   h_inv_out[ho + 8u] = 1.0f;\n\
+                     h_inv_out[ho + 9u] = inv_s;  h_inv_out[ho + 10u] = 0.0f;  h_inv_out[ho + 11u] = inv_tx;\n\
+                     h_inv_out[ho + 12u] = 0.0f;  h_inv_out[ho + 13u] = inv_s; h_inv_out[ho + 14u] = inv_ty;\n\
+                     h_inv_out[ho + 15u] = 0.0f;  h_inv_out[ho + 16u] = 0.0f;  h_inv_out[ho + 17u] = 1.0f;\n\
+                     kept += 1u;\n\
+                 }}\n\
+                 for (uint k = kept; k < MAX_K; ++k) {{\n\
+                     uint po = k * 5u;\n\
+                     proposals_out[po + 0u] = 0.0f;\n\
+                     proposals_out[po + 1u] = 0.0f;\n\
+                     proposals_out[po + 2u] = 0.0f;\n\
+                     proposals_out[po + 3u] = 0.0f;\n\
+                     proposals_out[po + 4u] = 0.0f;\n\
+                     uint ho = k * 18u;\n\
+                     h_inv_out[ho + 0u] = 1.0f; h_inv_out[ho + 1u] = 0.0f; h_inv_out[ho + 2u] = 0.0f;\n\
+                     h_inv_out[ho + 3u] = 0.0f; h_inv_out[ho + 4u] = 1.0f; h_inv_out[ho + 5u] = 0.0f;\n\
+                     h_inv_out[ho + 6u] = 0.0f; h_inv_out[ho + 7u] = 0.0f; h_inv_out[ho + 8u] = 1.0f;\n\
+                     h_inv_out[ho + 9u] = 1.0f; h_inv_out[ho + 10u] = 0.0f; h_inv_out[ho + 11u] = 0.0f;\n\
+                     h_inv_out[ho + 12u] = 0.0f; h_inv_out[ho + 13u] = 1.0f; h_inv_out[ho + 14u] = 0.0f;\n\
+                     h_inv_out[ho + 15u] = 0.0f; h_inv_out[ho + 16u] = 0.0f; h_inv_out[ho + 17u] = 1.0f;\n\
+                 }}\n\
+                 active_count[0] = kept;\n\
+             }}\n\
+         }}"
+    );
+    MAX_CANDS * 5 * 4 + MAX_CANDS + 4
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::similar_names,
     reason = "emits Gen12.2 hardware dp4a u8*i8 Conv2D kernel with optional PreAct residual and inline u8x4 requantization"
 )]
 fn emit_conv2d_dp4a_u8(
@@ -4664,6 +5407,44 @@ mod tests {
                 width: 120,
                 in_dp4a_u8: true,
                 in_dtype: VisionDType::F16,
+            },
+            L0VisionSpec::BayerRg8LetterboxStem {
+                src_h: 1080,
+                src_w: 1440,
+                dst_h: 704,
+                dst_w: 960,
+                out_ch: 16,
+                kernel_size: 3,
+                stride: 2,
+                pad: 1,
+                pad_value: 114,
+                activation: L0Activation::ReLU,
+                dtype: VisionDType::F16,
+                out_dp4a_u8: false,
+            },
+            L0VisionSpec::BayerRg8LetterboxStem {
+                src_h: 1080,
+                src_w: 1440,
+                dst_h: 960,
+                dst_w: 1280,
+                out_ch: 32,
+                kernel_size: 6,
+                stride: 4,
+                pad: 1,
+                pad_value: 114,
+                activation: L0Activation::ReLU,
+                dtype: VisionDType::F32,
+                out_dp4a_u8: true,
+            },
+            L0VisionSpec::FpnPeakExtract {
+                p3_h: 88,
+                p3_w: 120,
+                p4_h: 44,
+                p4_w: 60,
+                max_k: 4,
+                patch_size: 64,
+                local_max_3x3: true,
+                use_softplus: false,
             },
         ];
 

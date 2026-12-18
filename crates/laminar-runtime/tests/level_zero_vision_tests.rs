@@ -5,15 +5,17 @@
 use laminar_core::{
     dsl::{
         L0Activation, L0ResidualMode, L0VisionSpec, VisionDType, VisionKernelSpec,
-        emit_level_zero_cnn, emit_level_zero_vision, f16_bits_to_f32, f32_to_f16_bits,
-        fsv16_to_nchw, level_zero_cnn_dispatch_dims, level_zero_dispatch_dims, nchw_to_fsv16,
-        pack_nchw_i8_to_dp4a_isv64, pack_weights_dw3x3_to_fsv16,
-        pack_weights_oihw_to_dp4a_osv16_isv64, pack_weights_oihw_to_fsv16,
-        pack_weights_oihw_to_osv16_isv16, reference_bgr_to_nv12_f64,
-        reference_bilinear_upsample_add_f64, reference_c2psa_attn_pe_f64,
-        reference_conv2d_dp4a_i8_f64, reference_conv2d_fused_f64, reference_conv2d_l0_f64,
-        reference_dsnt2d_soft_argmax_f64, reference_dwconv3x3_f64, reference_gap_gmp_mlp_f64,
-        reference_sppf_maxpool5x5_f64, reference_warp_projective_crop_f64,
+        emit_l0_warp_projective_crop_bayer_rg8, emit_level_zero_cnn, emit_level_zero_vision,
+        f16_bits_to_f32, f32_to_f16_bits, fsv16_to_nchw,
+        l0_warp_projective_crop_bayer_rg8_dispatch_dims, level_zero_cnn_dispatch_dims,
+        level_zero_dispatch_dims, nchw_to_fsv16, pack_nchw_i8_to_dp4a_isv64,
+        pack_weights_dw3x3_to_fsv16, pack_weights_oihw_to_dp4a_osv16_isv64,
+        pack_weights_oihw_to_fsv16, pack_weights_oihw_to_osv16_isv16, reference_bayer_rg8_to_bgr,
+        reference_bgr_to_nv12_f64, reference_bilinear_upsample_add_f64,
+        reference_c2psa_attn_pe_f64, reference_conv2d_dp4a_i8_f64, reference_conv2d_fused_f64,
+        reference_conv2d_l0_f64, reference_dsnt2d_soft_argmax_f64, reference_dwconv3x3_f64,
+        reference_gap_gmp_mlp_f64, reference_sppf_maxpool5x5_f64,
+        reference_warp_projective_crop_f64,
     },
     target::TargetSpec,
 };
@@ -1144,5 +1146,309 @@ fn vision_level_zero_sessions_real_onnx_live_when_available() {
         );
         assert!(max_c < 2e-2, "F16 vs F32 corner error too large: {max_c}");
         assert!(max_s < 0.25, "F16 vs F32 sem error too large: {max_s}");
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    reason = "end-to-end live Level Zero parity test for Bayer warp, Bayer stem, FpnPeakExtract, and DMA-BUF"
+)]
+fn vision_level_zero_bayer_peak_extract_and_dmabuf_live_when_available() {
+    if !LevelZeroRuntime::is_available() || find_opencl_spirv_compiler().is_none() {
+        return;
+    }
+    let rt = LevelZeroRuntime::new().expect("LevelZeroRuntime::new");
+    let mut imm = rt.create_immediate_list().expect("immediate list");
+    let nuc = TargetSpec::from_preset("nuc-iris-xe").expect("nuc-iris-xe");
+
+    // 1. WarpProjectiveCropBayerRg8 vs WarpProjectiveCrop(reference_bayer_rg8_to_bgr)
+    {
+        let (src_w, src_h, out_p, batch) = (160usize, 120usize, 64usize, 4usize);
+        let bayer_t: Vec<u8> = (0..src_w * src_h)
+            .map(|i| ((i.wrapping_mul(37) ^ (i >> 3)) & 0xff) as u8)
+            .collect();
+        let bayer_p: Vec<u8> = (0..src_w * src_h)
+            .map(|i| ((i.wrapping_mul(53) ^ (i >> 2)) & 0xff) as u8)
+            .collect();
+        let bgr_t = reference_bayer_rg8_to_bgr(&bayer_t, src_w, src_h);
+        let bgr_p = reference_bayer_rg8_to_bgr(&bayer_p, src_w, src_h);
+        let h_invs: Vec<f32> = (0..batch)
+            .flat_map(|k| {
+                let ox = 20.0 + (k as f32) * 12.0;
+                let oy = 15.0 + (k as f32) * 8.0;
+                let s = 1.25_f32;
+                [
+                    s, 0.0, ox, 0.0, s, oy, 0.0, 0.0, 1.0, s, 0.0, ox, 0.0, s, oy, 0.0, 0.0, 1.0,
+                ]
+            })
+            .collect();
+
+        let bayer_em =
+            emit_l0_warp_projective_crop_bayer_rg8(out_p, out_p, VisionDType::F32, &nuc).unwrap();
+        let bgr_spec = VisionKernelSpec::WarpProjectiveCrop {
+            out_h: out_p,
+            out_w: out_p,
+            dtype: VisionDType::F32,
+        };
+        let bgr_em = emit_level_zero_vision(&bgr_spec, &nuc).unwrap();
+        let k_bayer = rt
+            .compile_opencl_module(&bayer_em.source)
+            .unwrap()
+            .create_kernel(&bayer_em.entry_symbol)
+            .unwrap();
+        let k_bgr = rt
+            .compile_opencl_module(&bgr_em.source)
+            .unwrap()
+            .create_kernel(&bgr_em.entry_symbol)
+            .unwrap();
+
+        let b_bt = rt.alloc_host_bytes(&bayer_t).unwrap();
+        let b_bp = rt.alloc_host_bytes(&bayer_p).unwrap();
+        let b_gt = rt.alloc_host_bytes(&bgr_t).unwrap();
+        let b_gp = rt.alloc_host_bytes(&bgr_p).unwrap();
+        let b_h = rt.alloc_host_f32(&h_invs).unwrap();
+        let out_elems = batch * out_p * out_p * 16;
+        let out_bayer = rt.alloc_host(out_elems * 4).unwrap();
+        let out_bgr = rt.alloc_host(out_elems * 4).unwrap();
+
+        let (gc, gs) = l0_warp_projective_crop_bayer_rg8_dispatch_dims(out_p, out_p, batch as u32);
+        imm.dispatch_sync(
+            &k_bayer,
+            &[
+                LevelZeroArg::Buffer(&b_bt),
+                LevelZeroArg::Buffer(&b_bp),
+                LevelZeroArg::Buffer(&b_h),
+                LevelZeroArg::Buffer(&out_bayer),
+                LevelZeroArg::U32(batch as u32),
+                LevelZeroArg::U32(src_w as u32),
+                LevelZeroArg::U32(src_h as u32),
+                LevelZeroArg::U32(src_w as u32),
+            ],
+            gc,
+            gs,
+        )
+        .unwrap();
+        imm.dispatch_sync(
+            &k_bgr,
+            &[
+                LevelZeroArg::Buffer(&b_gt),
+                LevelZeroArg::Buffer(&b_gp),
+                LevelZeroArg::Buffer(&b_h),
+                LevelZeroArg::Buffer(&out_bgr),
+                LevelZeroArg::U32(batch as u32),
+                LevelZeroArg::U32(src_w as u32),
+                LevelZeroArg::U32(src_h as u32),
+                LevelZeroArg::U32((src_w * 3) as u32),
+            ],
+            gc,
+            gs,
+        )
+        .unwrap();
+
+        let got_bayer = out_bayer.read_f32(out_elems).unwrap();
+        let got_bgr = out_bgr.read_f32(out_elems).unwrap();
+        let err = max_abs_err(&got_bayer, &got_bgr);
+        eprintln!("  [L0] WarpProjectiveCropBayerRg8 vs BGR: max_abs_err={err:.3e}");
+        assert!(err < 1e-6, "Bayer warp vs BGR warp err={err}");
+    }
+
+    // 2. BayerRg8LetterboxStem vs BgrLetterboxStem(reference_bayer_rg8_to_bgr)
+    for (ksize, stride, out_ch, dst_h, dst_w) in [(3, 2, 16, 64, 96), (6, 4, 32, 96, 128)] {
+        let (src_h, src_w) = (120usize, 160usize);
+        let bayer: Vec<u8> = (0..src_w * src_h)
+            .map(|i| ((i.wrapping_mul(41) ^ (i >> 3)) & 0xff) as u8)
+            .collect();
+        let bgr = reference_bayer_rg8_to_bgr(&bayer, src_w, src_h);
+        let weight = det_vec_f32(out_ch * 3 * ksize * ksize, 701, 0.2);
+        let bias = det_vec_f32(out_ch, 702, 0.1);
+        let w_pack = pack_weights_oihw_to_osv16_isv16(&weight, out_ch, 3, ksize).unwrap();
+        let b_pad = pad_to_c16(&bias);
+
+        let bayer_spec = L0VisionSpec::BayerRg8LetterboxStem {
+            src_h,
+            src_w,
+            dst_h,
+            dst_w,
+            out_ch,
+            kernel_size: ksize,
+            stride,
+            pad: 1,
+            pad_value: 114,
+            activation: L0Activation::ReLU,
+            dtype: VisionDType::F32,
+            out_dp4a_u8: false,
+        };
+        let bgr_spec = L0VisionSpec::BgrLetterboxStem {
+            src_h,
+            src_w,
+            dst_h,
+            dst_w,
+            out_ch,
+            kernel_size: ksize,
+            stride,
+            pad: 1,
+            pad_value: 114,
+            activation: L0Activation::ReLU,
+            dtype: VisionDType::F32,
+            out_dp4a_u8: false,
+        };
+        let (oh, ow) = bayer_spec.output_hw();
+        let out_elems = out_ch.div_ceil(16) * oh * ow * 16;
+
+        let em_bayer = emit_level_zero_cnn(&bayer_spec, &nuc).unwrap();
+        let em_bgr = emit_level_zero_cnn(&bgr_spec, &nuc).unwrap();
+        let k_bayer = rt
+            .compile_opencl_module(&em_bayer.source)
+            .unwrap()
+            .create_kernel(&em_bayer.entry_symbol)
+            .unwrap();
+        let k_bgr = rt
+            .compile_opencl_module(&em_bgr.source)
+            .unwrap()
+            .create_kernel(&em_bgr.entry_symbol)
+            .unwrap();
+
+        let b_in_bayer = rt.alloc_host_bytes(&bayer).unwrap();
+        let b_in_bgr = rt.alloc_host_bytes(&bgr).unwrap();
+        let b_w = rt.alloc_host_f32(&w_pack).unwrap();
+        let b_b = rt.alloc_host_f32(&b_pad).unwrap();
+        let b_out_bayer = rt.alloc_host(out_elems * 4).unwrap();
+        let b_out_bgr = rt.alloc_host(out_elems * 4).unwrap();
+
+        let (gc, gs) = level_zero_cnn_dispatch_dims(&bayer_spec);
+        imm.dispatch_sync(
+            &k_bayer,
+            &[
+                LevelZeroArg::Buffer(&b_in_bayer),
+                LevelZeroArg::Buffer(&b_w),
+                LevelZeroArg::Buffer(&b_b),
+                LevelZeroArg::Buffer(&b_out_bayer),
+            ],
+            gc,
+            gs,
+        )
+        .unwrap();
+        imm.dispatch_sync(
+            &k_bgr,
+            &[
+                LevelZeroArg::Buffer(&b_in_bgr),
+                LevelZeroArg::Buffer(&b_w),
+                LevelZeroArg::Buffer(&b_b),
+                LevelZeroArg::Buffer(&b_out_bgr),
+            ],
+            gc,
+            gs,
+        )
+        .unwrap();
+
+        let got_bayer = b_out_bayer.read_f32(out_elems).unwrap();
+        let got_bgr = b_out_bgr.read_f32(out_elems).unwrap();
+        let err = max_abs_err(&got_bayer, &got_bgr);
+        eprintln!(
+            "  [L0] BayerRg8LetterboxStem {ksize}x{ksize} s={stride} vs BGR: max_abs_err={err:.3e}"
+        );
+        assert!(err < 1e-5, "Bayer stem vs BGR stem err={err}");
+    }
+
+    // 3. FpnPeakExtract synthetic P3/P4 peaks + prior merge + NMS + H_inv verification
+    {
+        let (p3_h, p3_w, p4_h, p4_w, max_k, patch) =
+            (24usize, 32usize, 12usize, 16usize, 4usize, 64usize);
+        let p3_plane = p3_h * p3_w;
+        let p4_plane = p4_h * p4_w;
+        let mut p3 = vec![-10.0_f32; 5 * p3_plane];
+        let mut p4 = vec![-10.0_f32; 5 * p4_plane];
+        // Peak 1 on P3 at (gx=10, gy=8): logit=3.0, l=2, t=2, r=2, b=2
+        let idx1 = 8 * p3_w + 10;
+        p3[idx1] = 3.0;
+        p3[idx1 + 1] = 2.5; // neighbor suppressed by 3x3 local max
+        p3[p3_plane + idx1] = 2.0;
+        p3[2 * p3_plane + idx1] = 2.0;
+        p3[3 * p3_plane + idx1] = 2.0;
+        p3[4 * p3_plane + idx1] = 2.0;
+        // Peak 2 on P4 at (gx=12, gy=6): logit=2.0, l=1.5, t=1.5, r=1.5, b=1.5
+        let idx2 = 6 * p4_w + 12;
+        p4[idx2] = 2.0;
+        p4[p4_plane + idx2] = 1.5;
+        p4[2 * p4_plane + idx2] = 1.5;
+        p4[3 * p4_plane + idx2] = 1.5;
+        p4[4 * p4_plane + idx2] = 1.5;
+
+        let spec = L0VisionSpec::FpnPeakExtract {
+            p3_h,
+            p3_w,
+            p4_h,
+            p4_w,
+            max_k,
+            patch_size: patch,
+            local_max_3x3: true,
+            use_softplus: false,
+        };
+        let em = emit_level_zero_cnn(&spec, &nuc).unwrap();
+        let kern = rt
+            .compile_opencl_module(&em.source)
+            .unwrap()
+            .create_kernel(&em.entry_symbol)
+            .unwrap();
+        let b_p3 = rt.alloc_host_f32(&p3).unwrap();
+        let b_p4 = rt.alloc_host_f32(&p4).unwrap();
+        let priors = [40.0_f32, 30.0, 90.0, 80.0];
+        let b_priors = rt.alloc_host_f32(&priors).unwrap();
+        let params = [
+            1.0_f32, -1.7346, 0.55, 1.05, 1.0, 512.0, 384.0, 2.05, 20.0, 640.0,
+        ];
+        let b_params = rt.alloc_host_f32(&params).unwrap();
+        let b_props = rt.alloc_host(max_k * 5 * 4).unwrap();
+        let b_hinv = rt.alloc_host(max_k * 18 * 4).unwrap();
+        let b_cnt = rt.alloc_host_u32(&[0]).unwrap();
+
+        let (gc, gs) = level_zero_cnn_dispatch_dims(&spec);
+        imm.dispatch_sync(
+            &kern,
+            &[
+                LevelZeroArg::Buffer(&b_p3),
+                LevelZeroArg::Buffer(&b_p4),
+                LevelZeroArg::Buffer(&b_priors),
+                LevelZeroArg::Buffer(&b_params),
+                LevelZeroArg::Buffer(&b_props),
+                LevelZeroArg::Buffer(&b_hinv),
+                LevelZeroArg::Buffer(&b_cnt),
+            ],
+            gc,
+            gs,
+        )
+        .unwrap();
+
+        let kept = b_cnt.as_u32_slice()[0];
+        let props = b_props.read_f32(max_k * 5).unwrap();
+        let hinvs = b_hinv.read_f32(max_k * 18).unwrap();
+        eprintln!(
+            "  [L0] FpnPeakExtract: kept={kept} scores=[{:.3}, {:.3}, {:.3}]",
+            props[4], props[9], props[14]
+        );
+        assert_eq!(kept, 3, "expected 1 prior + 2 distinct peaks");
+        assert!((props[4] - 1.05).abs() < 1e-5, "prior should rank first");
+        assert!(props[9] > props[14], "P3 peak should outrank P4 peak");
+        assert!(hinvs[0] > 0.0 && (hinvs[8] - 1.0).abs() < 1e-6);
+    }
+
+    // 4. DMA-BUF external memory properties + export/import RAII check
+    {
+        let props = rt
+            .external_memory_properties()
+            .expect("external_memory_properties");
+        eprintln!("  [L0] ExternalMemoryProperties: {props:?}");
+        if props.mem_export_dmabuf && props.mem_import_dmabuf {
+            let exported = rt.export_dmabuf(65536).expect("export_dmabuf");
+            assert!(exported.dmabuf_fd() >= 0);
+            let imported = rt
+                .import_dmabuf(exported.dmabuf_fd(), exported.byte_len())
+                .expect("import_dmabuf");
+            assert!(!imported.buffer().device_ptr().is_null());
+            drop(imported);
+            drop(exported);
+        }
     }
 }

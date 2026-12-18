@@ -26,15 +26,18 @@ use anyhow::{Context as _, anyhow, bail, ensure};
 use laminar_core::{
     dsl::{
         L0Activation, L0ResidualMode, L0VisionSpec, VisionDType, VisionKernelSpec,
-        emit_level_zero_cnn, emit_level_zero_vision, f32_to_f16_bits, level_zero_cnn_dispatch_dims,
+        emit_l0_bayer_rg8_to_nv12, emit_l0_warp_projective_crop_bayer_rg8, emit_level_zero_cnn,
+        emit_level_zero_vision, f32_to_f16_bits, l0_bayer_rg8_to_nv12_dispatch_dims,
+        l0_warp_projective_crop_bayer_rg8_dispatch_dims, level_zero_cnn_dispatch_dims,
         level_zero_dispatch_dims, nchw_to_fsv16, pack_weights_oihw_to_dp4a_osv16_isv64,
-        pack_weights_oihw_to_fsv16, pack_weights_oihw_to_osv16_isv16,
+        pack_weights_oihw_to_fsv16, pack_weights_oihw_to_osv16_isv16, reference_bayer_rg8_to_bgr,
     },
     target::TargetSpec,
 };
 
 use crate::{
-    LevelZeroArg, LevelZeroBuffer, LevelZeroGraph, LevelZeroKernel, LevelZeroRuntime,
+    LevelZeroArg, LevelZeroBuffer, LevelZeroExternalMemory, LevelZeroGraph, LevelZeroKernel,
+    LevelZeroRuntime,
     vision_onnx_l0::{OnnxGraph, parse_onnx_file},
 };
 
@@ -3849,6 +3852,2309 @@ impl ProposalFpnL0Session {
     }
 }
 
+// ============================================================================
+// Nv12DmabufTarget & BayerRg8ToNv12L0Session
+// ============================================================================
+
+/// External `DMA-BUF` NV12 surface layout for zero-copy GPU color conversion (e.g. VA-API).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Nv12DmabufTarget {
+    /// Linux `DMA-BUF` file descriptor exported from the consumer (e.g. VA-API surface).
+    pub fd: i32,
+    /// Total byte size of the backing `DMA-BUF` allocation.
+    pub byte_len: usize,
+    /// Byte offset of the `Y` luma plane inside the `DMA-BUF` allocation (typically `0`).
+    pub offset_y: usize,
+    /// Byte offset of the interleaved `UV` chroma plane inside the `DMA-BUF` allocation.
+    pub offset_uv: usize,
+    /// Row stride in bytes of the `Y` plane (multiple of 4; multiple of 128 when `tile_y`).
+    pub stride_y: usize,
+    /// Row stride in bytes of the `UV` plane (multiple of 4; multiple of 128 when `tile_y`).
+    pub stride_uv: usize,
+    /// `true` for Intel Gen12 legacy `TileY` (`I915_FORMAT_MOD_Y_TILED`), `false` for linear.
+    pub tile_y: bool,
+}
+
+impl Nv12DmabufTarget {
+    fn validate(&self, width: usize, height: usize) -> anyhow::Result<()> {
+        ensure!(self.fd >= 0, "invalid DMA-BUF fd {}", self.fd);
+        ensure!(
+            self.stride_y >= width && self.stride_y.is_multiple_of(4),
+            "invalid NV12 DMA-BUF stride_y {} for width {width}",
+            self.stride_y
+        );
+        ensure!(
+            self.stride_uv >= width && self.stride_uv.is_multiple_of(4),
+            "invalid NV12 DMA-BUF stride_uv {} for width {width}",
+            self.stride_uv
+        );
+        if self.tile_y {
+            ensure!(
+                self.stride_y.is_multiple_of(128) && self.stride_uv.is_multiple_of(128),
+                "TileY NV12 requires 128-byte aligned strides, got y={} uv={}",
+                self.stride_y,
+                self.stride_uv
+            );
+            ensure!(
+                self.offset_y.is_multiple_of(4096) && self.offset_uv.is_multiple_of(4096),
+                "TileY NV12 requires 4096-byte aligned plane offsets, got y={} uv={}",
+                self.offset_y,
+                self.offset_uv
+            );
+        }
+        let min_y_end = self.offset_y + self.stride_y * height;
+        let min_uv_end = self.offset_uv + self.stride_uv * (height / 2);
+        ensure!(
+            min_y_end <= self.byte_len && min_uv_end <= self.byte_len,
+            "DMA-BUF size {} too small for NV12 planes (y_end={min_y_end}, uv_end={min_uv_end})",
+            self.byte_len
+        );
+        Ok(())
+    }
+}
+
+/// Pre-recorded single-dispatch Intel Level Zero GPU session converting raw `u8` `BayerRG8`
+/// (`width × height`) via exact `3×3` bilinear demosaicing directly into limited-range BT.601
+/// NV12 — targeting either zero-copy unified host memory (USM) or imported `DMA-BUF` surfaces.
+pub struct BayerRg8ToNv12L0Session {
+    rt: LevelZeroRuntime,
+    width: usize,
+    height: usize,
+    bayer_buf: LevelZeroBuffer,
+    y_buf: Option<LevelZeroBuffer>,
+    uv_buf: Option<LevelZeroBuffer>,
+    graph_usm: Option<LevelZeroGraph>,
+    _dmabuf_mems: Vec<LevelZeroExternalMemory>,
+    dmabuf_graphs: Vec<LevelZeroGraph>,
+}
+
+impl fmt::Debug for BayerRg8ToNv12L0Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BayerRg8ToNv12L0Session")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("dmabuf_slots", &self.dmabuf_graphs.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl BayerRg8ToNv12L0Session {
+    /// Creates a new Level Zero `BayerRG8` → linear USM NV12 session for `width × height` frames.
+    pub fn new(width: usize, height: usize) -> anyhow::Result<Self> {
+        let rt =
+            LevelZeroRuntime::new().context("initialize Level Zero runtime for BayerRg8ToNv12")?;
+        Self::with_runtime(rt, width, height)
+    }
+
+    /// Creates a new `BayerRG8` → linear USM NV12 session sharing an existing [`LevelZeroRuntime`].
+    pub fn with_runtime(rt: LevelZeroRuntime, width: usize, height: usize) -> anyhow::Result<Self> {
+        let target = nuc_target()?;
+        let emitted = emit_l0_bayer_rg8_to_nv12(width, height, &target)?;
+        let module = rt.compile_opencl_module(&emitted.source)?;
+        let kernel = module.create_kernel(&emitted.entry_symbol)?;
+
+        let bayer_buf = rt.alloc_host(width * height)?;
+        let y_buf = rt.alloc_host(width * height)?;
+        let uv_buf = rt.alloc_host(width * (height / 2))?;
+
+        let (gc, gs) = l0_bayer_rg8_to_nv12_dispatch_dims(width, height);
+        let mut gb = rt.begin_graph(false)?;
+        gb.add_dispatch(
+            &kernel,
+            &[
+                LevelZeroArg::Buffer(&bayer_buf),
+                LevelZeroArg::Buffer(&y_buf),
+                LevelZeroArg::Buffer(&uv_buf),
+                LevelZeroArg::U32(u32::try_from(width)?),
+                LevelZeroArg::U32(u32::try_from(height)?),
+                LevelZeroArg::U32(u32::try_from(width)?),
+                LevelZeroArg::U32(u32::try_from(width)?),
+                LevelZeroArg::U32(u32::try_from(width)?),
+                LevelZeroArg::U32(0),
+            ],
+            gc,
+            gs,
+        )?;
+        let graph_usm = gb.finish()?;
+
+        Ok(Self {
+            rt,
+            width,
+            height,
+            bayer_buf,
+            y_buf: Some(y_buf),
+            uv_buf: Some(uv_buf),
+            graph_usm: Some(graph_usm),
+            _dmabuf_mems: Vec::new(),
+            dmabuf_graphs: Vec::new(),
+        })
+    }
+
+    /// Creates a zero-copy `BayerRG8` → `DMA-BUF` NV12 session importing each target `DMA-BUF`
+    /// surface (linear or Intel Gen12 `TileY`) and pre-recording one Level Zero graph per slot.
+    pub fn with_dmabuf_targets(
+        rt: LevelZeroRuntime,
+        width: usize,
+        height: usize,
+        targets: &[Nv12DmabufTarget],
+    ) -> anyhow::Result<Self> {
+        ensure!(
+            !targets.is_empty(),
+            "at least one DMA-BUF target is required"
+        );
+        let target_spec = nuc_target()?;
+        let emitted = emit_l0_bayer_rg8_to_nv12(width, height, &target_spec)?;
+        let module = rt.compile_opencl_module(&emitted.source)?;
+        let kernel = module.create_kernel(&emitted.entry_symbol)?;
+
+        let bayer_buf = rt.alloc_host(width * height)?;
+        let (gc, gs) = l0_bayer_rg8_to_nv12_dispatch_dims(width, height);
+
+        let mut dmabuf_mems = Vec::with_capacity(targets.len());
+        let mut dmabuf_graphs = Vec::with_capacity(targets.len());
+        for t in targets {
+            t.validate(width, height)?;
+            let ext = rt.import_dmabuf(t.fd, t.byte_len)?;
+            let mut gb = rt.begin_graph(false)?;
+            gb.add_dispatch(
+                &kernel,
+                &[
+                    LevelZeroArg::Buffer(&bayer_buf),
+                    LevelZeroArg::BufferOffset(ext.buffer(), t.offset_y),
+                    LevelZeroArg::BufferOffset(ext.buffer(), t.offset_uv),
+                    LevelZeroArg::U32(u32::try_from(width)?),
+                    LevelZeroArg::U32(u32::try_from(height)?),
+                    LevelZeroArg::U32(u32::try_from(width)?),
+                    LevelZeroArg::U32(u32::try_from(t.stride_y)?),
+                    LevelZeroArg::U32(u32::try_from(t.stride_uv)?),
+                    LevelZeroArg::U32(u32::from(t.tile_y)),
+                ],
+                gc,
+                gs,
+            )?;
+            dmabuf_graphs.push(gb.finish()?);
+            dmabuf_mems.push(ext);
+        }
+
+        Ok(Self {
+            rt,
+            width,
+            height,
+            bayer_buf,
+            y_buf: None,
+            uv_buf: None,
+            graph_usm: None,
+            _dmabuf_mems: dmabuf_mems,
+            dmabuf_graphs,
+        })
+    }
+
+    /// Returns a cloned handle to the underlying [`LevelZeroRuntime`].
+    #[must_use]
+    pub fn runtime(&self) -> LevelZeroRuntime {
+        self.rt.clone()
+    }
+
+    /// Returns `(width, height)` configured for this session.
+    #[must_use]
+    pub const fn dimensions(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+
+    /// Returns the number of imported `DMA-BUF` target slots (`0` for linear USM mode).
+    #[must_use]
+    pub fn dmabuf_slot_count(&self) -> usize {
+        self.dmabuf_graphs.len()
+    }
+
+    /// Converts a raw `u8` `BayerRG8` frame (`width × height` bytes) into linear USM NV12.
+    pub fn convert(&mut self, bayer: &[u8]) -> anyhow::Result<(&[u8], &[u8])> {
+        let expected = self.width * self.height;
+        ensure!(
+            bayer.len() == expected,
+            "BayerRG8 frame byte length {} does not match {}x{} ({expected})",
+            bayer.len(),
+            self.width,
+            self.height
+        );
+        let graph = self
+            .graph_usm
+            .as_mut()
+            .ok_or_else(|| anyhow!("BayerRg8ToNv12L0Session was created in DMA-BUF-only mode"))?;
+        self.bayer_buf.write_bytes(bayer)?;
+        graph.replay()?;
+        let y_len = self.width * self.height;
+        let uv_len = self.width * (self.height / 2);
+        let y_buf = self
+            .y_buf
+            .as_ref()
+            .ok_or_else(|| anyhow!("missing USM Y buffer"))?;
+        let uv_buf = self
+            .uv_buf
+            .as_ref()
+            .ok_or_else(|| anyhow!("missing USM UV buffer"))?;
+        Ok((&y_buf.as_slice()[..y_len], &uv_buf.as_slice()[..uv_len]))
+    }
+
+    /// Converts a raw `u8` `BayerRG8` frame (`width × height` bytes) directly into the imported
+    /// `DMA-BUF` surface at `slot` with zero CPU debayer and zero CPU NV12 copy.
+    pub fn convert_to_dmabuf(&mut self, bayer: &[u8], slot: usize) -> anyhow::Result<()> {
+        let expected = self.width * self.height;
+        ensure!(
+            bayer.len() == expected,
+            "BayerRG8 frame byte length {} does not match {}x{} ({expected})",
+            bayer.len(),
+            self.width,
+            self.height
+        );
+        ensure!(
+            slot < self.dmabuf_graphs.len(),
+            "DMA-BUF slot {slot} out of range (len={})",
+            self.dmabuf_graphs.len()
+        );
+        self.bayer_buf.write_bytes(bayer)?;
+        self.dmabuf_graphs[slot].replay()
+    }
+}
+
+// ============================================================================
+// UnifiedVisionL0Session (Single-Submit BayerRG8 Stage 1 -> PeakExtract -> Stage 2 -> NV12)
+// ============================================================================
+
+/// Configuration for compiling a single-submit [`UnifiedVisionL0Session`].
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "explicit flat configuration struct mirroring runtime feature switches"
+)]
+#[derive(Clone, Copy, Debug)]
+pub struct UnifiedVisionL0Config {
+    /// Source raw `BayerRG8` camera frame width (e.g. `1440`).
+    pub frame_width: usize,
+    /// Source raw `BayerRG8` camera frame height (e.g. `1080`).
+    pub frame_height: usize,
+    /// Constant letterbox pad value in `[0, 255]` (default `114`).
+    pub pad_value: u8,
+    /// Stage 1 FPN precision (`Fp16`, `Fp16Acc32`, `Fp32`, or `Int8Dp4a`).
+    pub router_precision: ProposalFpnPrecision,
+    /// Stage 2 static GPU batch capacity `K` (`None` uses the ONNX model's batch dimension).
+    pub roi_max_batch: Option<usize>,
+    /// Stage 2 storage precision (`VisionDType::F16` recommended on Intel Iris Xe).
+    pub roi_dtype: VisionDType,
+    /// Stage 2 FP32 accumulation on all Conv2D layers (`false` = native FP16 inner FMA).
+    pub roi_accumulate_f32: bool,
+    /// Stage 1 objectness confidence threshold in `(0, 1)`.
+    pub router_conf: f32,
+    /// Greedy NMS IoU threshold for Stage 1 + prior box merging (e.g. `0.55`).
+    pub nms_iou: f32,
+    /// Priority score assigned to tracked prior boxes during NMS (`> 1.0`, e.g. `1.05`).
+    pub prior_priority: f32,
+    /// Stage 2 square crop expansion factor relative to max box side (e.g. `2.05`).
+    pub crop_scale: f32,
+    /// Minimum Stage 2 square crop side in source pixels (e.g. `20.0`).
+    pub min_crop_side: f32,
+    /// Maximum Stage 2 square crop side in source pixels (e.g. `640.0`).
+    pub max_crop_side: f32,
+    /// Enable `3×3` local-maximum filtering in `FpnPeakExtract` before NMS.
+    pub local_max_3x3: bool,
+    /// Decode `ltrb` box distances with `softplus` (`true`) or `max(v, 0)` (`false`).
+    pub use_softplus_ltrb: bool,
+    /// Pre-record optional fused linear USM `BayerRg8ToNv12` graphs.
+    pub enable_nv12: bool,
+    /// Enable Level Zero GPU global timestamps for latency profiling.
+    pub enable_timestamps: bool,
+}
+
+impl UnifiedVisionL0Config {
+    /// Production default for raw `BayerRG8` frames on Intel NUC Iris Xe.
+    #[must_use]
+    pub const fn for_frame(frame_width: usize, frame_height: usize) -> Self {
+        Self {
+            frame_width,
+            frame_height,
+            pad_value: 114,
+            router_precision: ProposalFpnPrecision::Fp16,
+            roi_max_batch: None,
+            roi_dtype: VisionDType::F16,
+            roi_accumulate_f32: false,
+            router_conf: 0.15,
+            nms_iou: 0.55,
+            prior_priority: 1.05,
+            crop_scale: 2.05,
+            min_crop_side: 20.0,
+            max_crop_side: 640.0,
+            local_max_3x3: true,
+            use_softplus_ltrb: false,
+            enable_nv12: false,
+            enable_timestamps: false,
+        }
+    }
+}
+
+/// Summary metadata for a compiled [`UnifiedVisionL0Session`].
+#[derive(Clone, Debug)]
+pub struct UnifiedVisionL0Stats {
+    pub frame_width: usize,
+    pub frame_height: usize,
+    pub model_width: usize,
+    pub model_height: usize,
+    pub letterbox_scale: f32,
+    pub p3_shape: [usize; 3],
+    pub p4_shape: [usize; 3],
+    pub max_batch: usize,
+    pub patch_size: usize,
+    pub sem_dim: usize,
+    pub sem_head: KeypointHeadKind,
+    pub router_precision: ProposalFpnPrecision,
+    pub roi_dtype: VisionDType,
+    pub discovery_dispatches: usize,
+    pub tracked_dispatches: usize,
+    pub arena_bytes: usize,
+    pub weight_bytes: usize,
+}
+
+/// Zero-round-trip output of a single [`UnifiedVisionL0Session`] submission.
+#[derive(Debug)]
+pub struct UnifiedVisionOutput<'a> {
+    /// Kept proposal bounding boxes `[active_k][4]` (`[x1, y1, x2, y2]` in source pixels).
+    pub boxes: Vec<[f32; 4]>,
+    /// Proposal scores `[active_k]` (`prior_priority` for kept tracked priors).
+    pub scores: Vec<f32>,
+    /// Inverse affine crop transforms `([inv_s, 0, inv_tx, 0, inv_s, inv_ty], side)` per slot.
+    pub inv_transforms: Vec<([f32; 6], f32)>,
+    /// Subpixel normalized corner coordinates `[active_k][4][2]` in `[0, 1]`.
+    pub corners: Vec<[[f32; 2]; 4]>,
+    /// Subpixel 2D spatial variance `[active_k][4][2]`.
+    pub var: Vec<[[f32; 2]; 4]>,
+    /// Semantic head logits `[active_k][sem_dim]`.
+    pub sem: Vec<Vec<f32>>,
+    /// Zero-copy `(y_plane, uv_plane)` USM slices when `run_nv12 == true`.
+    pub nv12: Option<(&'a [u8], &'a [u8])>,
+    /// Elapsed GPU hardware timestamp nanoseconds (when `enable_timestamps == true`).
+    pub gpu_ns: Option<u64>,
+}
+
+enum UnifiedFpnOp {
+    Stem {
+        bayer_spec: L0VisionSpec,
+        bayer_kern: Arc<LevelZeroKernel>,
+        output: String,
+        w_idx: usize,
+        b_idx: usize,
+        inv_scale_idx: Option<usize>,
+    },
+    ConvFsv {
+        spec: L0VisionSpec,
+        kern: Arc<LevelZeroKernel>,
+        input: String,
+        residual: Option<String>,
+        output: String,
+        w_idx: usize,
+        b_idx: usize,
+    },
+    ConvDp4a {
+        spec: L0VisionSpec,
+        kern: Arc<LevelZeroKernel>,
+        input: String,
+        residual: Option<String>,
+        output: String,
+        w_idx: usize,
+        b_idx: usize,
+        scale_out_idx: usize,
+        inv_out_idx: usize,
+        res_scale_idx: Option<usize>,
+    },
+    UpsampleFsv {
+        spec: VisionKernelSpec,
+        kern: Arc<LevelZeroKernel>,
+        low: String,
+        lat: String,
+        output: String,
+    },
+    UpsampleDp4a {
+        spec: L0VisionSpec,
+        kern: Arc<LevelZeroKernel>,
+        low: String,
+        lat: String,
+        output: String,
+        scales_idx: usize,
+    },
+    Head {
+        spec: L0VisionSpec,
+        kern: Arc<LevelZeroKernel>,
+        input: String,
+        w_idx: usize,
+        b_idx: usize,
+        act_scale_idx: Option<usize>,
+        output_index: usize,
+    },
+}
+
+/// Single-submit unified Intel Level Zero GPU vision session fusing:
+/// - Shared raw `BayerRG8` (`W×H`, 3× smaller than BGR8) ping-pong USM frame pair `(bayer_a, bayer_b)`
+/// - **Full Discovery Graph (1 submit, ~640 B readback)**: `BayerRg8LetterboxStem → ProposalFpnNet
+///   → FpnPeakExtract → WarpProjectiveCropBayerRg8 → PatchKeypointNet` (+ optional `BayerRg8ToNv12`
+///   into USM or imported VA-API `DMA-BUF`!)
+/// - **Tracked Steady-State Graph (1 submit)**: `WarpProjectiveCropBayerRg8 (from tracked priors)
+///   → PatchKeypointNet` (+ optional `BayerRg8ToNv12`!)
+pub struct UnifiedVisionL0Session {
+    rt: LevelZeroRuntime,
+    config: UnifiedVisionL0Config,
+    stats: UnifiedVisionL0Stats,
+    parsed_fpn: FpnParsedGraph,
+
+    // Shared raw BayerRG8 ping-pong USM pair
+    bayer_a: LevelZeroBuffer,
+    bayer_b: LevelZeroBuffer,
+
+    // Stage 1 buffers & weights
+    s1_arena_buf: LevelZeroBuffer,
+    s1_weight_bufs: Vec<LevelZeroBuffer>,
+    s1_scale_bufs: Vec<LevelZeroBuffer>,
+    s1_dp4a_scales: Option<Dp4aScaleBinding>,
+    p3_buf: LevelZeroBuffer,
+    p4_buf: LevelZeroBuffer,
+
+    // FpnPeakExtract bridge buffers (Stage 1 -> Stage 2 directly on GPU!)
+    priors_buf: LevelZeroBuffer,
+    peak_params_buf: LevelZeroBuffer,
+    proposals_buf: LevelZeroBuffer,
+    h_inv_buf: LevelZeroBuffer,
+    active_count_buf: LevelZeroBuffer,
+
+    // Stage 2 buffers & weights
+    crops_buf: LevelZeroBuffer,
+    s2_arena_buf: LevelZeroBuffer,
+    s2_weight_bufs: Vec<LevelZeroBuffer>,
+    corners_buf: LevelZeroBuffer,
+    var_buf: LevelZeroBuffer,
+    sem_buf: LevelZeroBuffer,
+
+    // Optional linear USM NV12 outputs
+    nv12_y_buf: Option<LevelZeroBuffer>,
+    nv12_uv_buf: Option<LevelZeroBuffer>,
+
+    // Retained compiled ops/offsets so `attach_nv12_dmabuf_targets` can pre-record DMA-BUF graphs
+    s1_ops: Vec<UnifiedFpnOp>,
+    s1_offsets: HashMap<String, usize>,
+    peak_spec: L0VisionSpec,
+    peak_kern: Arc<LevelZeroKernel>,
+    warp_kern: Arc<LevelZeroKernel>,
+    nv12_kern: Arc<LevelZeroKernel>,
+    s2_input_name: String,
+    s2_ops: Vec<CompiledOp>,
+    s2_offsets: HashMap<String, usize>,
+
+    // Pre-recorded closed command lists (index 0: a=curr, b=prev; index 1: b=curr, a=prev)
+    graphs_discovery: [LevelZeroGraph; 2],
+    graphs_discovery_nv12: Option<[LevelZeroGraph; 2]>,
+    graphs_tracked: [LevelZeroGraph; 2],
+    graphs_tracked_nv12: Option<[LevelZeroGraph; 2]>,
+
+    // Optional attached VA-API DMA-BUF NV12 targets + pre-recorded graphs per DMA-BUF slot
+    dmabuf_mems: Vec<LevelZeroExternalMemory>,
+    graphs_discovery_dmabuf: Vec<[LevelZeroGraph; 2]>,
+    graphs_tracked_dmabuf: Vec<[LevelZeroGraph; 2]>,
+
+    // Temporal ping-pong state
+    stream_has_prev: bool,
+    stream_next_slot: usize,
+}
+
+impl fmt::Debug for UnifiedVisionL0Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnifiedVisionL0Session")
+            .field("stats", &self.stats)
+            .field("dmabuf_slots", &self.dmabuf_mems.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl UnifiedVisionL0Session {
+    /// Loads both Stage 1 (`ProposalFpnNet`) and Stage 2 (`PatchKeypointNet`) `.onnx` models into
+    /// one unified single-submit Level Zero GPU session accepting raw `BayerRG8` frames.
+    pub fn from_onnx_files(
+        fpn_onnx_path: impl AsRef<Path>,
+        refiner_onnx_path: impl AsRef<Path>,
+        config: UnifiedVisionL0Config,
+    ) -> anyhow::Result<Self> {
+        let rt = LevelZeroRuntime::new()
+            .context("initialize Level Zero runtime for UnifiedVisionL0Session")?;
+        Self::from_onnx_files_with_runtime(rt, fpn_onnx_path, refiner_onnx_path, config)
+    }
+
+    /// Loads both ONNX models sharing an existing [`LevelZeroRuntime`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "compiles Stage 1 FPN, GPU FpnPeakExtract, Bayer warp, Stage 2 Refiner, and BayerRg8ToNv12 into unified single-submit graphs"
+    )]
+    pub fn from_onnx_files_with_runtime(
+        rt: LevelZeroRuntime,
+        fpn_onnx_path: impl AsRef<Path>,
+        refiner_onnx_path: impl AsRef<Path>,
+        config: UnifiedVisionL0Config,
+    ) -> anyhow::Result<Self> {
+        ensure!(
+            config.frame_width >= 4
+                && config.frame_width.is_multiple_of(4)
+                && config.frame_height >= 4
+                && config.frame_height.is_multiple_of(2),
+            "UnifiedVisionL0Session requires frame_width >= 4 (multiple of 4) and frame_height >= 4 (even), got {}x{}",
+            config.frame_width,
+            config.frame_height
+        );
+
+        let fpn_onnx = parse_onnx_file(fpn_onnx_path.as_ref())?;
+        let parsed_fpn = parse_proposal_fpn_dag(&fpn_onnx)?;
+
+        let roi_onnx = parse_onnx_file(refiner_onnx_path.as_ref())?;
+        ensure!(
+            roi_onnx.input_shape.len() == 4
+                && roi_onnx.input_shape[1] == 6
+                && roi_onnx.input_shape[2] == roi_onnx.input_shape[3]
+                && roi_onnx.input_shape[2] > 0,
+            "PatchKeypointNet ONNX expects [K, 6, P, P] input, got {:?}",
+            roi_onnx.input_shape
+        );
+        let max_batch = config
+            .roi_max_batch
+            .unwrap_or(roi_onnx.input_shape[0].max(1));
+        ensure!(
+            max_batch > 0 && max_batch <= 64,
+            "max_batch must be in 1..=64"
+        );
+        let patch_size = roi_onnx.input_shape[2];
+
+        let target = nuc_target()?;
+
+        let mut kernel_cache: HashMap<String, Arc<LevelZeroKernel>> = HashMap::new();
+        let compile_or_get = |cache: &mut HashMap<String, Arc<LevelZeroKernel>>,
+                              source: String,
+                              entry_symbol: &str|
+         -> anyhow::Result<Arc<LevelZeroKernel>> {
+            if let Some(k) = cache.get(&source) {
+                return Ok(Arc::clone(k));
+            }
+            let module = rt.compile_opencl_module(&source)?;
+            let kern = module.create_kernel(entry_symbol)?;
+            cache.insert(source, Arc::clone(&kern));
+            Ok(kern)
+        };
+
+        // ---- Stage 1 FPN compilation (BayerRg8LetterboxStem) ----
+        let is_dp4a = config.router_precision == ProposalFpnPrecision::Int8Dp4a;
+        let s1_dtype = match config.router_precision {
+            ProposalFpnPrecision::Fp32 => VisionDType::F32,
+            ProposalFpnPrecision::Fp16
+            | ProposalFpnPrecision::Fp16Acc32
+            | ProposalFpnPrecision::Int8Dp4a => VisionDType::F16,
+        };
+        let s1_acc32 = matches!(
+            config.router_precision,
+            ProposalFpnPrecision::Fp16Acc32 | ProposalFpnPrecision::Fp32
+        );
+        let scale_f64 = (parsed_fpn.model_w as f64 / config.frame_width as f64)
+            .min(parsed_fpn.model_h as f64 / config.frame_height as f64);
+        let letterbox_scale = scale_f64 as f32;
+
+        let s1_tensor_bytes = |sh: &TensorShape| -> usize {
+            if is_dp4a {
+                sh.ch.div_ceil(64) * sh.h * sh.w * 16 * 4
+            } else {
+                sh.ch.div_ceil(16) * sh.h * sh.w * 16 * s1_dtype.elem_bytes()
+            }
+        };
+        let mut s1_prod: HashMap<String, usize> = HashMap::new();
+        let mut s1_last: HashMap<String, usize> = HashMap::new();
+        for (step, op) in parsed_fpn.ops.iter().enumerate() {
+            match op {
+                FpnOp::StemConv { output, .. } => {
+                    s1_prod.insert(output.clone(), step);
+                }
+                FpnOp::Conv {
+                    input,
+                    residual,
+                    output,
+                    ..
+                } => {
+                    s1_last.insert(input.clone(), step);
+                    if let Some(r) = residual {
+                        s1_last.insert(r.clone(), step);
+                    }
+                    s1_prod.insert(output.clone(), step);
+                }
+                FpnOp::UpsampleAdd {
+                    low, lat, output, ..
+                } => {
+                    s1_last.insert(low.clone(), step);
+                    s1_last.insert(lat.clone(), step);
+                    s1_prod.insert(output.clone(), step);
+                }
+                FpnOp::Head1x1 { input, .. } => {
+                    s1_last.insert(input.clone(), step);
+                }
+            }
+        }
+        let mut s1_intervals: Vec<(String, usize, usize, usize)> = s1_prod
+            .into_iter()
+            .map(|(name, start)| {
+                let end = s1_last.get(&name).copied().unwrap_or(start);
+                let sz = s1_tensor_bytes(&parsed_fpn.shapes[&name]).div_ceil(64) * 64;
+                (name, start, end, sz)
+            })
+            .collect();
+        s1_intervals.sort_by_key(|(_, start, _, _)| *start);
+        let mut s1_active: Vec<(usize, usize, usize)> = Vec::new();
+        let mut s1_offsets: HashMap<String, usize> = HashMap::new();
+        let mut s1_arena_bytes = 64usize;
+        for (name, start, end, sz) in s1_intervals {
+            s1_active.retain(|&(e, _, _)| e >= start);
+            s1_active.sort_by_key(|&(_, off, _)| off);
+            let mut cand = 0usize;
+            for &(_, off, len) in &s1_active {
+                if cand + sz <= off {
+                    break;
+                }
+                cand = (off + len).div_ceil(64) * 64;
+            }
+            s1_arena_bytes = s1_arena_bytes.max(cand + sz);
+            s1_active.push((end, cand, sz));
+            s1_offsets.insert(name, cand);
+        }
+
+        let init_max = if is_dp4a {
+            let synth = synthetic_calibration_nchw_144x192();
+            calibrate_fpn_tensor_max_nchw(&parsed_fpn, &synth, 144, 192)
+        } else {
+            HashMap::new()
+        };
+        let get_act_max =
+            |name: &str| -> f32 { (init_max.get(name).copied().unwrap_or(8.0) * 1.10).max(1e-3) };
+
+        let mut s1_weight_bufs: Vec<LevelZeroBuffer> = Vec::new();
+        let mut s1_scale_bufs: Vec<LevelZeroBuffer> = Vec::new();
+        let mut weight_bytes = 0usize;
+        let mut dp4a_stem_out_name = String::new();
+        let mut dp4a_stem_inv_idx = 0usize;
+        let mut dp4a_conv_bindings: Vec<Dp4aConvScaleBinding> = Vec::new();
+        let mut dp4a_upsample_bindings: Vec<Dp4aUpsampleScaleBinding> = Vec::new();
+        let mut dp4a_head_bindings: Vec<(String, usize)> = Vec::new();
+        let mut s1_ops: Vec<UnifiedFpnOp> = Vec::with_capacity(parsed_fpn.ops.len());
+
+        for op in &parsed_fpn.ops {
+            match op {
+                FpnOp::StemConv {
+                    out_ch,
+                    in_h,
+                    in_w,
+                    kernel_size,
+                    stride,
+                    pad,
+                    relu,
+                    output,
+                    weights,
+                    bias,
+                } => {
+                    let act = if *relu {
+                        L0Activation::ReLU
+                    } else {
+                        L0Activation::Identity
+                    };
+                    let stem_dtype = if is_dp4a { VisionDType::F32 } else { s1_dtype };
+                    let bayer_spec = L0VisionSpec::BayerRg8LetterboxStem {
+                        src_h: config.frame_height,
+                        src_w: config.frame_width,
+                        dst_h: *in_h,
+                        dst_w: *in_w,
+                        out_ch: *out_ch,
+                        kernel_size: *kernel_size,
+                        stride: *stride,
+                        pad: *pad,
+                        pad_value: config.pad_value,
+                        activation: act,
+                        dtype: stem_dtype,
+                        out_dp4a_u8: is_dp4a,
+                    };
+                    let bayer_em = emit_level_zero_cnn(&bayer_spec, &target)?;
+                    let bayer_kern =
+                        compile_or_get(&mut kernel_cache, bayer_em.source, &bayer_em.entry_symbol)?;
+                    let w_packed =
+                        pack_weights_oihw_to_osv16_isv16(weights, *out_ch, 3, *kernel_size)?;
+                    let b_padded = pad_to_c16(bias);
+                    let w_buf = alloc_l0_typed(&rt, &w_packed, stem_dtype)?;
+                    let b_buf = alloc_l0_typed(&rt, &b_padded, stem_dtype)?;
+                    weight_bytes += w_buf.byte_len() + b_buf.byte_len();
+                    let w_idx = s1_weight_bufs.len();
+                    s1_weight_bufs.push(w_buf);
+                    let b_idx = s1_weight_bufs.len();
+                    s1_weight_bufs.push(b_buf);
+
+                    let inv_scale_idx = if is_dp4a {
+                        let inv_s = 255.0_f32 / get_act_max(output);
+                        let idx = s1_scale_bufs.len();
+                        s1_scale_bufs.push(rt.alloc_host_f32(&[inv_s])?);
+                        dp4a_stem_out_name.clone_from(output);
+                        dp4a_stem_inv_idx = idx;
+                        Some(idx)
+                    } else {
+                        None
+                    };
+                    s1_ops.push(UnifiedFpnOp::Stem {
+                        bayer_spec,
+                        bayer_kern,
+                        output: output.clone(),
+                        w_idx,
+                        b_idx,
+                        inv_scale_idx,
+                    });
+                }
+                FpnOp::Conv {
+                    in_ch,
+                    out_ch,
+                    in_h,
+                    in_w,
+                    kernel_size,
+                    stride,
+                    pad,
+                    relu,
+                    input,
+                    residual,
+                    output,
+                    weights,
+                    bias,
+                } => {
+                    let act = if *relu {
+                        L0Activation::ReLU
+                    } else {
+                        L0Activation::Identity
+                    };
+                    if is_dp4a {
+                        let spec = L0VisionSpec::Conv2dDp4aU8 {
+                            in_ch: *in_ch,
+                            out_ch: *out_ch,
+                            in_h: *in_h,
+                            in_w: *in_w,
+                            kernel_size: *kernel_size,
+                            stride: *stride,
+                            pad: *pad,
+                            activation: act,
+                            has_residual: residual.is_some(),
+                        };
+                        let em = emit_level_zero_cnn(&spec, &target)?;
+                        let kern = compile_or_get(&mut kernel_cache, em.source, &em.entry_symbol)?;
+                        let (w_i8, w_scale) = quantize_weights_per_channel_i8(weights, *out_ch);
+                        let w_packed = pack_weights_oihw_to_dp4a_osv16_isv64(
+                            &w_i8,
+                            *out_ch,
+                            *in_ch,
+                            *kernel_size,
+                        )?;
+                        let w_buf = rt.alloc_host_u32(&w_packed)?;
+                        let b_buf = rt.alloc_host_f32(&pad_to_c16(bias))?;
+                        weight_bytes += w_buf.byte_len() + b_buf.byte_len();
+                        let w_idx = s1_weight_bufs.len();
+                        s1_weight_bufs.push(w_buf);
+                        let b_idx = s1_weight_bufs.len();
+                        s1_weight_bufs.push(b_buf);
+
+                        let in_scale = get_act_max(input) / 255.0_f32;
+                        let mut sc_out = vec![0.0_f32; out_ch.div_ceil(16) * 16];
+                        for (c, &ws) in w_scale.iter().enumerate() {
+                            sc_out[c] = in_scale * ws;
+                        }
+                        let scale_out_idx = s1_scale_bufs.len();
+                        s1_scale_bufs.push(rt.alloc_host_f32(&sc_out)?);
+                        let inv_out = 255.0_f32 / get_act_max(output);
+                        let inv_out_idx = s1_scale_bufs.len();
+                        s1_scale_bufs.push(rt.alloc_host_f32(&[inv_out])?);
+                        let res_scale_idx = if let Some(r_name) = residual {
+                            let idx = s1_scale_bufs.len();
+                            s1_scale_bufs
+                                .push(rt.alloc_host_f32(&[get_act_max(r_name) / 255.0_f32])?);
+                            Some(idx)
+                        } else {
+                            None
+                        };
+                        dp4a_conv_bindings.push(Dp4aConvScaleBinding {
+                            in_name: input.clone(),
+                            out_name: output.clone(),
+                            res_name: residual.clone(),
+                            w_scale,
+                            scale_out_buf_idx: scale_out_idx,
+                            inv_out_buf_idx: inv_out_idx,
+                            res_scale_buf_idx: res_scale_idx,
+                        });
+                        s1_ops.push(UnifiedFpnOp::ConvDp4a {
+                            spec,
+                            kern,
+                            input: input.clone(),
+                            residual: residual.clone(),
+                            output: output.clone(),
+                            w_idx,
+                            b_idx,
+                            scale_out_idx,
+                            inv_out_idx,
+                            res_scale_idx,
+                        });
+                    } else {
+                        let spec = L0VisionSpec::Conv2dFused {
+                            in_ch: *in_ch,
+                            out_ch: *out_ch,
+                            in_h: *in_h,
+                            in_w: *in_w,
+                            kernel_size: *kernel_size,
+                            stride: *stride,
+                            pad: *pad,
+                            activation: act,
+                            residual: if residual.is_some() {
+                                L0ResidualMode::PreAct
+                            } else {
+                                L0ResidualMode::None
+                            },
+                            in_nchw_f32: false,
+                            dtype: s1_dtype,
+                            accumulate_f32: s1_acc32,
+                        };
+                        let em = emit_level_zero_cnn(&spec, &target)?;
+                        let kern = compile_or_get(&mut kernel_cache, em.source, &em.entry_symbol)?;
+                        let w_packed = pack_weights_oihw_to_osv16_isv16(
+                            weights,
+                            *out_ch,
+                            *in_ch,
+                            *kernel_size,
+                        )?;
+                        let b_padded = pad_to_c16(bias);
+                        let w_buf = alloc_l0_typed(&rt, &w_packed, s1_dtype)?;
+                        let b_buf = alloc_l0_typed(&rt, &b_padded, s1_dtype)?;
+                        weight_bytes += w_buf.byte_len() + b_buf.byte_len();
+                        let w_idx = s1_weight_bufs.len();
+                        s1_weight_bufs.push(w_buf);
+                        let b_idx = s1_weight_bufs.len();
+                        s1_weight_bufs.push(b_buf);
+                        s1_ops.push(UnifiedFpnOp::ConvFsv {
+                            spec,
+                            kern,
+                            input: input.clone(),
+                            residual: residual.clone(),
+                            output: output.clone(),
+                            w_idx,
+                            b_idx,
+                        });
+                    }
+                }
+                FpnOp::UpsampleAdd {
+                    channels,
+                    in_h,
+                    in_w,
+                    low,
+                    lat,
+                    output,
+                } => {
+                    if is_dp4a {
+                        let spec = L0VisionSpec::BilinearUpsampleAddDp4aU8 {
+                            channels: *channels,
+                            in_h: *in_h,
+                            in_w: *in_w,
+                        };
+                        let em = emit_level_zero_cnn(&spec, &target)?;
+                        let kern = compile_or_get(&mut kernel_cache, em.source, &em.entry_symbol)?;
+                        let scales = [
+                            get_act_max(low) / 255.0_f32,
+                            get_act_max(lat) / 255.0_f32,
+                            255.0_f32 / get_act_max(output),
+                        ];
+                        let scales_idx = s1_scale_bufs.len();
+                        s1_scale_bufs.push(rt.alloc_host_f32(&scales)?);
+                        dp4a_upsample_bindings.push(Dp4aUpsampleScaleBinding {
+                            low_name: low.clone(),
+                            lat_name: lat.clone(),
+                            out_name: output.clone(),
+                            scales_buf_idx: scales_idx,
+                        });
+                        s1_ops.push(UnifiedFpnOp::UpsampleDp4a {
+                            spec,
+                            kern,
+                            low: low.clone(),
+                            lat: lat.clone(),
+                            output: output.clone(),
+                            scales_idx,
+                        });
+                    } else {
+                        let spec = VisionKernelSpec::BilinearUpsampleAdd {
+                            channels: *channels,
+                            in_h: *in_h,
+                            in_w: *in_w,
+                            dtype: s1_dtype,
+                        };
+                        let em = emit_level_zero_vision(&spec, &target)?;
+                        let kern = compile_or_get(&mut kernel_cache, em.source, &em.entry_symbol)?;
+                        s1_ops.push(UnifiedFpnOp::UpsampleFsv {
+                            spec,
+                            kern,
+                            low: low.clone(),
+                            lat: lat.clone(),
+                            output: output.clone(),
+                        });
+                    }
+                }
+                FpnOp::Head1x1 {
+                    in_ch,
+                    out_ch,
+                    height,
+                    width,
+                    input,
+                    weights,
+                    bias,
+                    output_index,
+                } => {
+                    let spec = L0VisionSpec::HeadConv1x1NchwF32 {
+                        in_ch: *in_ch,
+                        out_ch: *out_ch,
+                        height: *height,
+                        width: *width,
+                        in_dp4a_u8: is_dp4a,
+                        in_dtype: s1_dtype,
+                    };
+                    let em = emit_level_zero_cnn(&spec, &target)?;
+                    let kern = compile_or_get(&mut kernel_cache, em.source, &em.entry_symbol)?;
+                    let w_buf = rt.alloc_host_f32(weights)?;
+                    let b_buf = rt.alloc_host_f32(bias)?;
+                    weight_bytes += w_buf.byte_len() + b_buf.byte_len();
+                    let w_idx = s1_weight_bufs.len();
+                    s1_weight_bufs.push(w_buf);
+                    let b_idx = s1_weight_bufs.len();
+                    s1_weight_bufs.push(b_buf);
+                    let act_scale_idx = if is_dp4a {
+                        let idx = s1_scale_bufs.len();
+                        s1_scale_bufs.push(rt.alloc_host_f32(&[get_act_max(input) / 255.0_f32])?);
+                        dp4a_head_bindings.push((input.clone(), idx));
+                        Some(idx)
+                    } else {
+                        None
+                    };
+                    s1_ops.push(UnifiedFpnOp::Head {
+                        spec,
+                        kern,
+                        input: input.clone(),
+                        w_idx,
+                        b_idx,
+                        act_scale_idx,
+                        output_index: *output_index,
+                    });
+                }
+            }
+        }
+
+        // ---- GPU FpnPeakExtract + WarpProjectiveCropBayerRg8 + BayerRg8ToNv12 ----
+        let peak_spec = L0VisionSpec::FpnPeakExtract {
+            p3_h: parsed_fpn.p3_shape[1],
+            p3_w: parsed_fpn.p3_shape[2],
+            p4_h: parsed_fpn.p4_shape[1],
+            p4_w: parsed_fpn.p4_shape[2],
+            max_k: max_batch,
+            patch_size,
+            local_max_3x3: config.local_max_3x3,
+            use_softplus: config.use_softplus_ltrb,
+        };
+        let peak_em = emit_level_zero_cnn(&peak_spec, &target)?;
+        let peak_kern = compile_or_get(&mut kernel_cache, peak_em.source, &peak_em.entry_symbol)?;
+
+        let warp_em = emit_l0_warp_projective_crop_bayer_rg8(
+            patch_size,
+            patch_size,
+            config.roi_dtype,
+            &target,
+        )?;
+        let warp_kern = compile_or_get(&mut kernel_cache, warp_em.source, &warp_em.entry_symbol)?;
+
+        let nv12_em = emit_l0_bayer_rg8_to_nv12(config.frame_width, config.frame_height, &target)?;
+        let nv12_kern = compile_or_get(&mut kernel_cache, nv12_em.source, &nv12_em.entry_symbol)?;
+
+        // ---- Stage 2 PatchKeypointNet compilation ----
+        let s2_cfg = KeypointRefinerL0Config {
+            frame_width: config.frame_width,
+            frame_height: config.frame_height,
+            max_batch: Some(max_batch),
+            dtype: config.roi_dtype,
+            accumulate_f32: config.roi_accumulate_f32,
+            enable_nv12: false,
+            enable_timestamps: config.enable_timestamps,
+        };
+        let (parsed_s2_ops, s2_shapes, sem_head) =
+            parse_keypoint_refiner_dag(&roi_onnx, patch_size, s2_cfg)?;
+        let sem_dim = match sem_head {
+            KeypointHeadKind::GapGmpMlp { out_dim, .. }
+            | KeypointHeadKind::MaskedPoolMlp { out_dim, .. } => out_dim,
+        };
+
+        let mut s2_weight_bufs: Vec<LevelZeroBuffer> = Vec::new();
+        let mut s2_ops: Vec<CompiledOp> = Vec::with_capacity(parsed_s2_ops.len());
+        for op in parsed_s2_ops {
+            match op {
+                ParsedOp::Conv {
+                    spec,
+                    input,
+                    residual,
+                    output,
+                    w_name,
+                    b_name,
+                } => {
+                    let VisionKernelSpec::Conv2d3x3Fused {
+                        in_ch,
+                        out_ch,
+                        kernel_size,
+                        ..
+                    } = spec
+                    else {
+                        bail!("unexpected non-conv spec");
+                    };
+                    let em = emit_level_zero_vision(&spec, &target)?;
+                    let kern = compile_or_get(&mut kernel_cache, em.source, &em.entry_symbol)?;
+                    let w_t = roi_onnx
+                        .initializers
+                        .get(&w_name)
+                        .ok_or_else(|| anyhow!("missing Stage 2 weight {w_name}"))?;
+                    let b_t = roi_onnx
+                        .initializers
+                        .get(&b_name)
+                        .ok_or_else(|| anyhow!("missing Stage 2 bias {b_name}"))?;
+                    let w_packed =
+                        pack_weights_oihw_to_fsv16(&w_t.floats, out_ch, in_ch, kernel_size)?;
+                    let b_padded = pad_to_c16(&b_t.floats);
+                    let w_buf = alloc_l0_typed(&rt, &w_packed, config.roi_dtype)?;
+                    let b_buf = alloc_l0_typed(&rt, &b_padded, config.roi_dtype)?;
+                    weight_bytes += w_buf.byte_len() + b_buf.byte_len();
+                    let w_idx = s2_weight_bufs.len();
+                    s2_weight_bufs.push(w_buf);
+                    let b_idx = s2_weight_bufs.len();
+                    s2_weight_bufs.push(b_buf);
+                    s2_ops.push(CompiledOp::Conv {
+                        spec,
+                        kern,
+                        input,
+                        residual,
+                        output,
+                        w_idx,
+                        b_idx,
+                    });
+                }
+                ParsedOp::UpsampleAdd {
+                    spec,
+                    low,
+                    lat,
+                    output,
+                } => {
+                    let em = emit_level_zero_vision(&spec, &target)?;
+                    let kern = compile_or_get(&mut kernel_cache, em.source, &em.entry_symbol)?;
+                    s2_ops.push(CompiledOp::UpsampleAdd {
+                        spec,
+                        kern,
+                        low,
+                        lat,
+                        output,
+                    });
+                }
+                ParsedOp::Dsnt { spec, logits } => {
+                    let em = emit_level_zero_vision(&spec, &target)?;
+                    let kern = compile_or_get(&mut kernel_cache, em.source, &em.entry_symbol)?;
+                    s2_ops.push(CompiledOp::Dsnt { spec, kern, logits });
+                }
+                ParsedOp::GapGmpMlp {
+                    spec,
+                    input,
+                    w1_name,
+                    b1_name,
+                    w2_name,
+                    b2_name,
+                } => {
+                    let em = emit_level_zero_vision(&spec, &target)?;
+                    let kern = compile_or_get(&mut kernel_cache, em.source, &em.entry_symbol)?;
+                    let w1_t = roi_onnx
+                        .initializers
+                        .get(&w1_name)
+                        .ok_or_else(|| anyhow!("missing MLP w1 {w1_name}"))?;
+                    let b1_t = roi_onnx
+                        .initializers
+                        .get(&b1_name)
+                        .ok_or_else(|| anyhow!("missing MLP b1 {b1_name}"))?;
+                    let w2_t = roi_onnx
+                        .initializers
+                        .get(&w2_name)
+                        .ok_or_else(|| anyhow!("missing MLP w2 {w2_name}"))?;
+                    let b2_t = roi_onnx
+                        .initializers
+                        .get(&b2_name)
+                        .ok_or_else(|| anyhow!("missing MLP b2 {b2_name}"))?;
+                    let w1 = alloc_l0_typed(&rt, &w1_t.floats, config.roi_dtype)?;
+                    let b1 = alloc_l0_typed(&rt, &b1_t.floats, config.roi_dtype)?;
+                    let w2 = alloc_l0_typed(&rt, &w2_t.floats, config.roi_dtype)?;
+                    let b2 = alloc_l0_typed(&rt, &b2_t.floats, config.roi_dtype)?;
+                    weight_bytes += w1.byte_len() + b1.byte_len() + w2.byte_len() + b2.byte_len();
+                    let w1_idx = s2_weight_bufs.len();
+                    s2_weight_bufs.push(w1);
+                    let b1_idx = s2_weight_bufs.len();
+                    s2_weight_bufs.push(b1);
+                    let w2_idx = s2_weight_bufs.len();
+                    s2_weight_bufs.push(w2);
+                    let b2_idx = s2_weight_bufs.len();
+                    s2_weight_bufs.push(b2);
+                    s2_ops.push(CompiledOp::GapGmpMlp {
+                        spec,
+                        kern,
+                        input,
+                        w1_idx,
+                        b1_idx,
+                        w2_idx,
+                        b2_idx,
+                    });
+                }
+                ParsedOp::MaskedPoolMlp {
+                    s16_input,
+                    f8_input,
+                    s16_shape,
+                    f8_shape,
+                    hidden,
+                    out_dim,
+                    w1_name,
+                    b1_name,
+                    w2_name,
+                    b2_name,
+                } => {
+                    let (src, entry, wg) = emit_l0_masked_pool_corner_pool_mlp(
+                        &target,
+                        s16_shape.ch,
+                        s16_shape.h,
+                        s16_shape.w,
+                        f8_shape.ch,
+                        f8_shape.h,
+                        f8_shape.w,
+                        hidden,
+                        out_dim,
+                        config.roi_dtype,
+                    );
+                    let kern = compile_or_get(&mut kernel_cache, src, &entry)?;
+                    let w1_t = roi_onnx
+                        .initializers
+                        .get(&w1_name)
+                        .ok_or_else(|| anyhow!("missing MaskedPool w1 {w1_name}"))?;
+                    let b1_t = roi_onnx
+                        .initializers
+                        .get(&b1_name)
+                        .ok_or_else(|| anyhow!("missing MaskedPool b1 {b1_name}"))?;
+                    let w2_t = roi_onnx
+                        .initializers
+                        .get(&w2_name)
+                        .ok_or_else(|| anyhow!("missing MaskedPool w2 {w2_name}"))?;
+                    let b2_t = roi_onnx
+                        .initializers
+                        .get(&b2_name)
+                        .ok_or_else(|| anyhow!("missing MaskedPool b2 {b2_name}"))?;
+                    let w1 = rt.alloc_host_f32(&w1_t.floats)?;
+                    let b1 = rt.alloc_host_f32(&b1_t.floats)?;
+                    let w2 = rt.alloc_host_f32(&w2_t.floats)?;
+                    let b2 = rt.alloc_host_f32(&b2_t.floats)?;
+                    weight_bytes += w1.byte_len() + b1.byte_len() + w2.byte_len() + b2.byte_len();
+                    let w1_idx = s2_weight_bufs.len();
+                    s2_weight_bufs.push(w1);
+                    let b1_idx = s2_weight_bufs.len();
+                    s2_weight_bufs.push(b1);
+                    let w2_idx = s2_weight_bufs.len();
+                    s2_weight_bufs.push(w2);
+                    let b2_idx = s2_weight_bufs.len();
+                    s2_weight_bufs.push(b2);
+                    s2_ops.push(CompiledOp::MaskedPoolMlp {
+                        kern,
+                        group_count: [u32::try_from(max_batch)?, 1, 1],
+                        group_size: [wg, 1, 1],
+                        s16_input,
+                        f8_input,
+                        w1_idx,
+                        b1_idx,
+                        w2_idx,
+                        b2_idx,
+                    });
+                }
+            }
+        }
+
+        // Stage 2 liveness arena
+        let eb2 = config.roi_dtype.elem_bytes();
+        let fsv2_bytes =
+            |sh: &TensorShape| -> usize { max_batch * sh.ch.div_ceil(16) * sh.h * sh.w * 16 * eb2 };
+        let mut s2_prod: HashMap<String, usize> = HashMap::new();
+        let mut s2_last: HashMap<String, usize> = HashMap::new();
+        for (step, op) in s2_ops.iter().enumerate() {
+            match op {
+                CompiledOp::Conv {
+                    input,
+                    residual,
+                    output,
+                    ..
+                } => {
+                    if input != &roi_onnx.input_name {
+                        s2_last.insert(input.clone(), step);
+                    }
+                    if let Some(r) = residual
+                        && r != &roi_onnx.input_name
+                    {
+                        s2_last.insert(r.clone(), step);
+                    }
+                    s2_prod.insert(output.clone(), step);
+                }
+                CompiledOp::UpsampleAdd {
+                    low, lat, output, ..
+                } => {
+                    s2_last.insert(low.clone(), step);
+                    s2_last.insert(lat.clone(), step);
+                    s2_prod.insert(output.clone(), step);
+                }
+                CompiledOp::Dsnt { logits, .. } => {
+                    s2_last.insert(logits.clone(), step);
+                }
+                CompiledOp::GapGmpMlp { input, .. } => {
+                    s2_last.insert(input.clone(), step);
+                }
+                CompiledOp::MaskedPoolMlp {
+                    s16_input,
+                    f8_input,
+                    ..
+                } => {
+                    s2_last.insert(s16_input.clone(), step);
+                    s2_last.insert(f8_input.clone(), step);
+                }
+            }
+        }
+        let mut s2_intervals: Vec<(String, usize, usize, usize)> = s2_prod
+            .into_iter()
+            .map(|(name, start)| {
+                let end = s2_last.get(&name).copied().unwrap_or(start);
+                let sz = fsv2_bytes(&s2_shapes[&name]).div_ceil(64) * 64;
+                (name, start, end, sz)
+            })
+            .collect();
+        s2_intervals.sort_by_key(|(_, start, _, _)| *start);
+        let mut s2_active: Vec<(usize, usize, usize)> = Vec::new();
+        let mut s2_offsets: HashMap<String, usize> = HashMap::new();
+        let mut s2_arena_bytes = 64usize;
+        for (name, start, end, sz) in s2_intervals {
+            s2_active.retain(|&(e, _, _)| e >= start);
+            s2_active.sort_by_key(|&(_, off, _)| off);
+            let mut cand = 0usize;
+            for &(_, off, len) in &s2_active {
+                if cand + sz <= off {
+                    break;
+                }
+                cand = (off + len).div_ceil(64) * 64;
+            }
+            s2_arena_bytes = s2_arena_bytes.max(cand + sz);
+            s2_active.push((end, cand, sz));
+            s2_offsets.insert(name, cand);
+        }
+
+        // ---- Allocate shared USM host buffers ----
+        let bayer_bytes = config.frame_width * config.frame_height;
+        let bayer_a = rt.alloc_host(bayer_bytes)?;
+        let bayer_b = rt.alloc_host(bayer_bytes)?;
+        let mut s1_arena_buf = rt.alloc_host(s1_arena_bytes)?;
+        s1_arena_buf.as_mut_slice().fill(0);
+        let p3_len = parsed_fpn.p3_shape[0] * parsed_fpn.p3_shape[1] * parsed_fpn.p3_shape[2];
+        let p4_len = parsed_fpn.p4_shape[0] * parsed_fpn.p4_shape[1] * parsed_fpn.p4_shape[2];
+        let p3_buf = rt.alloc_host(p3_len * 4)?;
+        let p4_buf = rt.alloc_host(p4_len * 4)?;
+
+        let priors_buf = rt.alloc_host(max_batch * 4 * 4)?;
+        let conf_clamped = config.router_conf.clamp(1e-4, 1.0 - 1e-4);
+        let logit_thr = (conf_clamped / (1.0 - conf_clamped)).ln();
+        let init_params = [
+            0.0_f32,
+            logit_thr,
+            config.nms_iou,
+            config.prior_priority,
+            1.0 / letterbox_scale,
+            config.frame_width as f32,
+            config.frame_height as f32,
+            config.crop_scale,
+            config.min_crop_side,
+            config.max_crop_side,
+        ];
+        let peak_params_buf = rt.alloc_host_f32(&init_params)?;
+        let proposals_buf = rt.alloc_host(max_batch * 5 * 4)?;
+        let h_inv_buf = rt.alloc_host(max_batch * 18 * 4)?;
+        let active_count_buf = rt.alloc_host_u32(&[0])?;
+
+        let crops_buf = rt.alloc_host(max_batch * patch_size * patch_size * 16 * eb2)?;
+        let s2_arena_buf = rt.alloc_host(s2_arena_bytes)?;
+        let corners_buf = rt.alloc_host(max_batch * 8 * 4)?;
+        let var_buf = rt.alloc_host(max_batch * 8 * 4)?;
+        let sem_buf = rt.alloc_host(max_batch * sem_dim * 4)?;
+
+        let (nv12_y_buf, nv12_uv_buf) = if config.enable_nv12 {
+            (
+                Some(rt.alloc_host(config.frame_width * config.frame_height)?),
+                Some(rt.alloc_host(config.frame_width * (config.frame_height / 2))?),
+            )
+        } else {
+            (None, None)
+        };
+
+        let s1_dp4a_scales = if is_dp4a {
+            Some(Dp4aScaleBinding {
+                stem_out_name: dp4a_stem_out_name,
+                stem_inv_buf_idx: dp4a_stem_inv_idx,
+                conv_bindings: dp4a_conv_bindings,
+                upsample_bindings: dp4a_upsample_bindings,
+                head_bindings: dp4a_head_bindings,
+            })
+        } else {
+            None
+        };
+
+        let placeholder_stats = UnifiedVisionL0Stats {
+            frame_width: config.frame_width,
+            frame_height: config.frame_height,
+            model_width: parsed_fpn.model_w,
+            model_height: parsed_fpn.model_h,
+            letterbox_scale,
+            p3_shape: parsed_fpn.p3_shape,
+            p4_shape: parsed_fpn.p4_shape,
+            max_batch,
+            patch_size,
+            sem_dim,
+            sem_head,
+            router_precision: config.router_precision,
+            roi_dtype: config.roi_dtype,
+            discovery_dispatches: 0,
+            tracked_dispatches: 0,
+            arena_bytes: s1_arena_bytes + s2_arena_bytes,
+            weight_bytes,
+        };
+
+        // Temporarily build dummy graphs then record all real pre-recorded command lists via helper.
+        let dummy_disc = [
+            rt.begin_graph(false)?.finish()?,
+            rt.begin_graph(false)?.finish()?,
+        ];
+        let dummy_trk = [
+            rt.begin_graph(false)?.finish()?,
+            rt.begin_graph(false)?.finish()?,
+        ];
+        let mut sess = Self {
+            rt,
+            config,
+            stats: placeholder_stats,
+            parsed_fpn,
+            bayer_a,
+            bayer_b,
+            s1_arena_buf,
+            s1_weight_bufs,
+            s1_scale_bufs,
+            s1_dp4a_scales,
+            p3_buf,
+            p4_buf,
+            priors_buf,
+            peak_params_buf,
+            proposals_buf,
+            h_inv_buf,
+            active_count_buf,
+            crops_buf,
+            s2_arena_buf,
+            s2_weight_bufs,
+            corners_buf,
+            var_buf,
+            sem_buf,
+            nv12_y_buf,
+            nv12_uv_buf,
+            s1_ops,
+            s1_offsets,
+            peak_spec,
+            peak_kern,
+            warp_kern,
+            nv12_kern,
+            s2_input_name: roi_onnx.input_name,
+            s2_ops,
+            s2_offsets,
+            graphs_discovery: dummy_disc,
+            graphs_discovery_nv12: None,
+            graphs_tracked: dummy_trk,
+            graphs_tracked_nv12: None,
+            dmabuf_mems: Vec::new(),
+            graphs_discovery_dmabuf: Vec::new(),
+            graphs_tracked_dmabuf: Vec::new(),
+            stream_has_prev: false,
+            stream_next_slot: 0,
+        };
+
+        let disc_0 = sess.record_graph(0, true, None)?;
+        let disc_1 = sess.record_graph(1, true, None)?;
+        let trk_0 = sess.record_graph(0, false, None)?;
+        let trk_1 = sess.record_graph(1, false, None)?;
+        sess.stats.discovery_dispatches = disc_0.dispatch_count();
+        sess.stats.tracked_dispatches = trk_0.dispatch_count();
+        sess.graphs_discovery = [disc_0, disc_1];
+        sess.graphs_tracked = [trk_0, trk_1];
+
+        if config.enable_nv12 {
+            let d0 = sess.record_graph(0, true, Some(Nv12OutputTarget::Usm))?;
+            let d1 = sess.record_graph(1, true, Some(Nv12OutputTarget::Usm))?;
+            let t0 = sess.record_graph(0, false, Some(Nv12OutputTarget::Usm))?;
+            let t1 = sess.record_graph(1, false, Some(Nv12OutputTarget::Usm))?;
+            sess.graphs_discovery_nv12 = Some([d0, d1]);
+            sess.graphs_tracked_nv12 = Some([t0, t1]);
+        }
+
+        Ok(sess)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "records unified Stage 1 -> FpnPeakExtract -> Bayer warp -> Stage 2 (+ optional NV12) into a single LevelZeroGraph"
+    )]
+    fn record_graph(
+        &self,
+        slot: usize,
+        include_stage1: bool,
+        nv12_target: Option<Nv12OutputTarget<'_>>,
+    ) -> anyhow::Result<LevelZeroGraph> {
+        let (curr_buf, prev_buf) = if slot == 0 {
+            (&self.bayer_a, &self.bayer_b)
+        } else {
+            (&self.bayer_b, &self.bayer_a)
+        };
+        let src_width_u32 = u32::try_from(self.stats.frame_width)?;
+        let src_height_u32 = u32::try_from(self.stats.frame_height)?;
+        let bu = u32::try_from(self.stats.max_batch)?;
+        let mut gb = self.rt.begin_graph(self.config.enable_timestamps)?;
+        let mut need_barrier = false;
+
+        if include_stage1 {
+            let s1_arg = |name: &str| -> anyhow::Result<LevelZeroArg<'_>> {
+                let off = *self
+                    .s1_offsets
+                    .get(name)
+                    .ok_or_else(|| anyhow!("missing Stage 1 arena offset for {name}"))?;
+                Ok(LevelZeroArg::BufferOffset(&self.s1_arena_buf, off))
+            };
+            for op in &self.s1_ops {
+                if need_barrier {
+                    gb.add_barrier()?;
+                }
+                need_barrier = true;
+                match op {
+                    UnifiedFpnOp::Stem {
+                        bayer_spec,
+                        bayer_kern,
+                        output,
+                        w_idx,
+                        b_idx,
+                        inv_scale_idx,
+                    } => {
+                        let (gc, gs) = level_zero_cnn_dispatch_dims(bayer_spec);
+                        let out_arg = s1_arg(output)?;
+                        if let Some(inv_idx) = inv_scale_idx {
+                            gb.add_dispatch(
+                                bayer_kern,
+                                &[
+                                    LevelZeroArg::Buffer(curr_buf),
+                                    LevelZeroArg::Buffer(&self.s1_weight_bufs[*w_idx]),
+                                    LevelZeroArg::Buffer(&self.s1_weight_bufs[*b_idx]),
+                                    LevelZeroArg::Buffer(&self.s1_scale_bufs[*inv_idx]),
+                                    out_arg,
+                                ],
+                                gc,
+                                gs,
+                            )?;
+                        } else {
+                            gb.add_dispatch(
+                                bayer_kern,
+                                &[
+                                    LevelZeroArg::Buffer(curr_buf),
+                                    LevelZeroArg::Buffer(&self.s1_weight_bufs[*w_idx]),
+                                    LevelZeroArg::Buffer(&self.s1_weight_bufs[*b_idx]),
+                                    out_arg,
+                                ],
+                                gc,
+                                gs,
+                            )?;
+                        }
+                    }
+                    UnifiedFpnOp::ConvFsv {
+                        spec,
+                        kern,
+                        input,
+                        residual,
+                        output,
+                        w_idx,
+                        b_idx,
+                    } => {
+                        let (gc, gs) = level_zero_cnn_dispatch_dims(spec);
+                        if let Some(r_name) = residual {
+                            gb.add_dispatch(
+                                kern,
+                                &[
+                                    s1_arg(input)?,
+                                    LevelZeroArg::Buffer(&self.s1_weight_bufs[*w_idx]),
+                                    LevelZeroArg::Buffer(&self.s1_weight_bufs[*b_idx]),
+                                    s1_arg(r_name)?,
+                                    s1_arg(output)?,
+                                ],
+                                gc,
+                                gs,
+                            )?;
+                        } else {
+                            gb.add_dispatch(
+                                kern,
+                                &[
+                                    s1_arg(input)?,
+                                    LevelZeroArg::Buffer(&self.s1_weight_bufs[*w_idx]),
+                                    LevelZeroArg::Buffer(&self.s1_weight_bufs[*b_idx]),
+                                    s1_arg(output)?,
+                                ],
+                                gc,
+                                gs,
+                            )?;
+                        }
+                    }
+                    UnifiedFpnOp::ConvDp4a {
+                        spec,
+                        kern,
+                        input,
+                        residual,
+                        output,
+                        w_idx,
+                        b_idx,
+                        scale_out_idx,
+                        inv_out_idx,
+                        res_scale_idx,
+                    } => {
+                        let (gc, gs) = level_zero_cnn_dispatch_dims(spec);
+                        if let (Some(r_name), Some(rs_idx)) = (residual, res_scale_idx) {
+                            gb.add_dispatch(
+                                kern,
+                                &[
+                                    s1_arg(input)?,
+                                    LevelZeroArg::Buffer(&self.s1_weight_bufs[*w_idx]),
+                                    LevelZeroArg::Buffer(&self.s1_weight_bufs[*b_idx]),
+                                    LevelZeroArg::Buffer(&self.s1_scale_bufs[*scale_out_idx]),
+                                    LevelZeroArg::Buffer(&self.s1_scale_bufs[*inv_out_idx]),
+                                    s1_arg(r_name)?,
+                                    LevelZeroArg::Buffer(&self.s1_scale_bufs[*rs_idx]),
+                                    s1_arg(output)?,
+                                ],
+                                gc,
+                                gs,
+                            )?;
+                        } else {
+                            gb.add_dispatch(
+                                kern,
+                                &[
+                                    s1_arg(input)?,
+                                    LevelZeroArg::Buffer(&self.s1_weight_bufs[*w_idx]),
+                                    LevelZeroArg::Buffer(&self.s1_weight_bufs[*b_idx]),
+                                    LevelZeroArg::Buffer(&self.s1_scale_bufs[*scale_out_idx]),
+                                    LevelZeroArg::Buffer(&self.s1_scale_bufs[*inv_out_idx]),
+                                    s1_arg(output)?,
+                                ],
+                                gc,
+                                gs,
+                            )?;
+                        }
+                    }
+                    UnifiedFpnOp::UpsampleFsv {
+                        spec,
+                        kern,
+                        low,
+                        lat,
+                        output,
+                    } => {
+                        let (gc, gs) = level_zero_dispatch_dims(spec, 1);
+                        gb.add_dispatch(
+                            kern,
+                            &[
+                                s1_arg(low)?,
+                                s1_arg(lat)?,
+                                s1_arg(output)?,
+                                LevelZeroArg::U32(1),
+                            ],
+                            gc,
+                            gs,
+                        )?;
+                    }
+                    UnifiedFpnOp::UpsampleDp4a {
+                        spec,
+                        kern,
+                        low,
+                        lat,
+                        output,
+                        scales_idx,
+                    } => {
+                        let (gc, gs) = level_zero_cnn_dispatch_dims(spec);
+                        gb.add_dispatch(
+                            kern,
+                            &[
+                                s1_arg(low)?,
+                                s1_arg(lat)?,
+                                LevelZeroArg::Buffer(&self.s1_scale_bufs[*scales_idx]),
+                                s1_arg(output)?,
+                            ],
+                            gc,
+                            gs,
+                        )?;
+                    }
+                    UnifiedFpnOp::Head {
+                        spec,
+                        kern,
+                        input,
+                        w_idx,
+                        b_idx,
+                        act_scale_idx,
+                        output_index,
+                    } => {
+                        let (gc, gs) = level_zero_cnn_dispatch_dims(spec);
+                        let out_buf = if *output_index == 0 {
+                            &self.p3_buf
+                        } else {
+                            &self.p4_buf
+                        };
+                        if let Some(sc_idx) = act_scale_idx {
+                            gb.add_dispatch(
+                                kern,
+                                &[
+                                    s1_arg(input)?,
+                                    LevelZeroArg::Buffer(&self.s1_weight_bufs[*w_idx]),
+                                    LevelZeroArg::Buffer(&self.s1_weight_bufs[*b_idx]),
+                                    LevelZeroArg::Buffer(&self.s1_scale_bufs[*sc_idx]),
+                                    LevelZeroArg::Buffer(out_buf),
+                                ],
+                                gc,
+                                gs,
+                            )?;
+                        } else {
+                            gb.add_dispatch(
+                                kern,
+                                &[
+                                    s1_arg(input)?,
+                                    LevelZeroArg::Buffer(&self.s1_weight_bufs[*w_idx]),
+                                    LevelZeroArg::Buffer(&self.s1_weight_bufs[*b_idx]),
+                                    LevelZeroArg::Buffer(out_buf),
+                                ],
+                                gc,
+                                gs,
+                            )?;
+                        }
+                    }
+                }
+            }
+
+            // Stage 1 -> FpnPeakExtract (single workgroup directly on GPU!)
+            gb.add_barrier()?;
+            let (pgc, pgs) = level_zero_cnn_dispatch_dims(&self.peak_spec);
+            gb.add_dispatch(
+                &self.peak_kern,
+                &[
+                    LevelZeroArg::Buffer(&self.p3_buf),
+                    LevelZeroArg::Buffer(&self.p4_buf),
+                    LevelZeroArg::Buffer(&self.priors_buf),
+                    LevelZeroArg::Buffer(&self.peak_params_buf),
+                    LevelZeroArg::Buffer(&self.proposals_buf),
+                    LevelZeroArg::Buffer(&self.h_inv_buf),
+                    LevelZeroArg::Buffer(&self.active_count_buf),
+                ],
+                pgc,
+                pgs,
+            )?;
+        }
+
+        // Optional BayerRg8ToNv12 runs alongside / before Stage 2 using the exact same Bayer USM buffer!
+        if let Some(nv12) = nv12_target {
+            if need_barrier {
+                gb.add_barrier()?;
+            }
+            need_barrier = true;
+            let (ngc, ngs) =
+                l0_bayer_rg8_to_nv12_dispatch_dims(self.stats.frame_width, self.stats.frame_height);
+            match nv12 {
+                Nv12OutputTarget::Usm => {
+                    let y_b = self
+                        .nv12_y_buf
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("missing USM NV12 Y buffer"))?;
+                    let uv_b = self
+                        .nv12_uv_buf
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("missing USM NV12 UV buffer"))?;
+                    gb.add_dispatch(
+                        &self.nv12_kern,
+                        &[
+                            LevelZeroArg::Buffer(curr_buf),
+                            LevelZeroArg::Buffer(y_b),
+                            LevelZeroArg::Buffer(uv_b),
+                            LevelZeroArg::U32(src_width_u32),
+                            LevelZeroArg::U32(src_height_u32),
+                            LevelZeroArg::U32(src_width_u32),
+                            LevelZeroArg::U32(src_width_u32),
+                            LevelZeroArg::U32(src_width_u32),
+                            LevelZeroArg::U32(0),
+                        ],
+                        ngc,
+                        ngs,
+                    )?;
+                }
+                Nv12OutputTarget::Dmabuf(ext, desc) => {
+                    gb.add_dispatch(
+                        &self.nv12_kern,
+                        &[
+                            LevelZeroArg::Buffer(curr_buf),
+                            LevelZeroArg::BufferOffset(ext.buffer(), desc.offset_y),
+                            LevelZeroArg::BufferOffset(ext.buffer(), desc.offset_uv),
+                            LevelZeroArg::U32(src_width_u32),
+                            LevelZeroArg::U32(src_height_u32),
+                            LevelZeroArg::U32(src_width_u32),
+                            LevelZeroArg::U32(u32::try_from(desc.stride_y)?),
+                            LevelZeroArg::U32(u32::try_from(desc.stride_uv)?),
+                            LevelZeroArg::U32(u32::from(desc.tile_y)),
+                        ],
+                        ngc,
+                        ngs,
+                    )?;
+                }
+            }
+        }
+
+        // WarpProjectiveCropBayerRg8 -> Stage 2 PatchKeypointNet
+        if need_barrier {
+            gb.add_barrier()?;
+        }
+        let (wgc, wgs) = l0_warp_projective_crop_bayer_rg8_dispatch_dims(
+            self.stats.patch_size,
+            self.stats.patch_size,
+            bu,
+        );
+        gb.add_dispatch(
+            &self.warp_kern,
+            &[
+                LevelZeroArg::Buffer(curr_buf),
+                LevelZeroArg::Buffer(prev_buf),
+                LevelZeroArg::Buffer(&self.h_inv_buf),
+                LevelZeroArg::Buffer(&self.crops_buf),
+                LevelZeroArg::U32(bu),
+                LevelZeroArg::U32(src_width_u32),
+                LevelZeroArg::U32(src_height_u32),
+                LevelZeroArg::U32(src_width_u32),
+            ],
+            wgc,
+            wgs,
+        )?;
+
+        let s2_arg = |name: &str| -> anyhow::Result<LevelZeroArg<'_>> {
+            if name == self.s2_input_name {
+                Ok(LevelZeroArg::Buffer(&self.crops_buf))
+            } else {
+                let off = *self
+                    .s2_offsets
+                    .get(name)
+                    .ok_or_else(|| anyhow!("missing Stage 2 arena offset for {name}"))?;
+                Ok(LevelZeroArg::BufferOffset(&self.s2_arena_buf, off))
+            }
+        };
+        for op in &self.s2_ops {
+            gb.add_barrier()?;
+            match op {
+                CompiledOp::Conv {
+                    spec,
+                    kern,
+                    input,
+                    residual,
+                    output,
+                    w_idx,
+                    b_idx,
+                } => {
+                    let (gc, gs) = level_zero_dispatch_dims(spec, bu);
+                    if let Some(res_name) = residual {
+                        gb.add_dispatch(
+                            kern,
+                            &[
+                                s2_arg(input)?,
+                                LevelZeroArg::Buffer(&self.s2_weight_bufs[*w_idx]),
+                                LevelZeroArg::Buffer(&self.s2_weight_bufs[*b_idx]),
+                                s2_arg(res_name)?,
+                                s2_arg(output)?,
+                                LevelZeroArg::U32(bu),
+                            ],
+                            gc,
+                            gs,
+                        )?;
+                    } else {
+                        gb.add_dispatch(
+                            kern,
+                            &[
+                                s2_arg(input)?,
+                                LevelZeroArg::Buffer(&self.s2_weight_bufs[*w_idx]),
+                                LevelZeroArg::Buffer(&self.s2_weight_bufs[*b_idx]),
+                                s2_arg(output)?,
+                                LevelZeroArg::U32(bu),
+                            ],
+                            gc,
+                            gs,
+                        )?;
+                    }
+                }
+                CompiledOp::UpsampleAdd {
+                    spec,
+                    kern,
+                    low,
+                    lat,
+                    output,
+                } => {
+                    let (gc, gs) = level_zero_dispatch_dims(spec, bu);
+                    gb.add_dispatch(
+                        kern,
+                        &[
+                            s2_arg(low)?,
+                            s2_arg(lat)?,
+                            s2_arg(output)?,
+                            LevelZeroArg::U32(bu),
+                        ],
+                        gc,
+                        gs,
+                    )?;
+                }
+                CompiledOp::Dsnt { spec, kern, logits } => {
+                    let (gc, gs) = level_zero_dispatch_dims(spec, bu);
+                    gb.add_dispatch(
+                        kern,
+                        &[
+                            s2_arg(logits)?,
+                            LevelZeroArg::Buffer(&self.corners_buf),
+                            LevelZeroArg::Buffer(&self.var_buf),
+                            LevelZeroArg::U32(bu),
+                        ],
+                        gc,
+                        gs,
+                    )?;
+                }
+                CompiledOp::GapGmpMlp {
+                    spec,
+                    kern,
+                    input,
+                    w1_idx,
+                    b1_idx,
+                    w2_idx,
+                    b2_idx,
+                } => {
+                    let (gc, gs) = level_zero_dispatch_dims(spec, bu);
+                    gb.add_dispatch(
+                        kern,
+                        &[
+                            s2_arg(input)?,
+                            LevelZeroArg::Buffer(&self.s2_weight_bufs[*w1_idx]),
+                            LevelZeroArg::Buffer(&self.s2_weight_bufs[*b1_idx]),
+                            LevelZeroArg::Buffer(&self.s2_weight_bufs[*w2_idx]),
+                            LevelZeroArg::Buffer(&self.s2_weight_bufs[*b2_idx]),
+                            LevelZeroArg::Buffer(&self.sem_buf),
+                            LevelZeroArg::U32(bu),
+                        ],
+                        gc,
+                        gs,
+                    )?;
+                }
+                CompiledOp::MaskedPoolMlp {
+                    kern,
+                    group_count,
+                    group_size,
+                    s16_input,
+                    f8_input,
+                    w1_idx,
+                    b1_idx,
+                    w2_idx,
+                    b2_idx,
+                } => {
+                    gb.add_dispatch(
+                        kern,
+                        &[
+                            s2_arg(s16_input)?,
+                            s2_arg(f8_input)?,
+                            LevelZeroArg::Buffer(&self.corners_buf),
+                            LevelZeroArg::Buffer(&self.s2_weight_bufs[*w1_idx]),
+                            LevelZeroArg::Buffer(&self.s2_weight_bufs[*b1_idx]),
+                            LevelZeroArg::Buffer(&self.s2_weight_bufs[*w2_idx]),
+                            LevelZeroArg::Buffer(&self.s2_weight_bufs[*b2_idx]),
+                            LevelZeroArg::Buffer(&self.sem_buf),
+                            LevelZeroArg::U32(bu),
+                        ],
+                        *group_count,
+                        *group_size,
+                    )?;
+                }
+            }
+        }
+        gb.finish()
+    }
+
+    /// Returns a cloned handle to the underlying [`LevelZeroRuntime`].
+    #[must_use]
+    pub fn runtime(&self) -> LevelZeroRuntime {
+        self.rt.clone()
+    }
+
+    /// Returns compiled session metadata.
+    #[must_use]
+    pub const fn stats(&self) -> &UnifiedVisionL0Stats {
+        &self.stats
+    }
+
+    /// Resets the temporal raw `BayerRG8` ping-pong frame buffer.
+    pub fn reset_temporal(&mut self) {
+        self.stream_has_prev = false;
+        self.stream_next_slot = 0;
+    }
+
+    /// Updates runtime `FpnPeakExtract` confidence & NMS thresholds without recompiling graphs.
+    pub fn update_thresholds(&mut self, router_conf: f32, nms_iou: f32) -> anyhow::Result<()> {
+        self.config.router_conf = router_conf;
+        self.config.nms_iou = nms_iou;
+        let conf_clamped = router_conf.clamp(1e-4, 1.0 - 1e-4);
+        let logit_thr = (conf_clamped / (1.0 - conf_clamped)).ln();
+        let params = [
+            0.0_f32,
+            logit_thr,
+            nms_iou,
+            self.config.prior_priority,
+            1.0 / self.stats.letterbox_scale,
+            self.stats.frame_width as f32,
+            self.stats.frame_height as f32,
+            self.config.crop_scale,
+            self.config.min_crop_side,
+            self.config.max_crop_side,
+        ];
+        self.peak_params_buf.write_f32(&params)
+    }
+
+    /// Attaches external `DMA-BUF` NV12 surface targets (e.g. from VA-API) and pre-records
+    /// single-submit Discovery and Tracked graphs that write `BayerRg8ToNv12` directly into each
+    /// `DMA-BUF` slot inside the exact same Level Zero submission as detection.
+    pub fn attach_nv12_dmabuf_targets(
+        &mut self,
+        targets: &[Nv12DmabufTarget],
+    ) -> anyhow::Result<()> {
+        self.dmabuf_mems.clear();
+        self.graphs_discovery_dmabuf.clear();
+        self.graphs_tracked_dmabuf.clear();
+        for t in targets {
+            t.validate(self.stats.frame_width, self.stats.frame_height)?;
+            let ext = self.rt.import_dmabuf(t.fd, t.byte_len)?;
+            let d0 = self.record_graph(0, true, Some(Nv12OutputTarget::Dmabuf(&ext, *t)))?;
+            let d1 = self.record_graph(1, true, Some(Nv12OutputTarget::Dmabuf(&ext, *t)))?;
+            let t0 = self.record_graph(0, false, Some(Nv12OutputTarget::Dmabuf(&ext, *t)))?;
+            let t1 = self.record_graph(1, false, Some(Nv12OutputTarget::Dmabuf(&ext, *t)))?;
+            self.dmabuf_mems.push(ext);
+            self.graphs_discovery_dmabuf.push([d0, d1]);
+            self.graphs_tracked_dmabuf.push([t0, t1]);
+        }
+        Ok(())
+    }
+
+    /// Calibrates Stage 1 `dp4a` INT8 activation scales from a real raw `BayerRG8` frame.
+    /// No-op when `router_precision != Int8Dp4a`.
+    pub fn calibrate_bayer(&mut self, bayer: &[u8]) -> anyhow::Result<()> {
+        let expected = self.stats.frame_width * self.stats.frame_height;
+        ensure!(
+            bayer.len() == expected,
+            "calibrate_bayer byte len {} != {}x{} ({expected})",
+            bayer.len(),
+            self.stats.frame_width,
+            self.stats.frame_height
+        );
+        if self.s1_dp4a_scales.is_none() {
+            return Ok(());
+        }
+        let bgr =
+            reference_bayer_rg8_to_bgr(bayer, self.stats.frame_width, self.stats.frame_height);
+        let (cal_rgb, ch, cw) = extract_calibration_nchw_from_bgr(
+            &bgr,
+            self.stats.frame_height,
+            self.stats.frame_width,
+            self.stats.model_height,
+            self.stats.model_width,
+            self.config.pad_value,
+        );
+        let max_map = calibrate_fpn_tensor_max_nchw(&self.parsed_fpn, &cal_rgb, ch, cw);
+        let Some(ref binding) = self.s1_dp4a_scales else {
+            return Ok(());
+        };
+        let get_max =
+            |name: &str| -> f32 { (max_map.get(name).copied().unwrap_or(8.0) * 1.05).max(1e-3) };
+        self.s1_scale_bufs[binding.stem_inv_buf_idx]
+            .write_f32(&[255.0_f32 / get_max(&binding.stem_out_name)])?;
+        for cb in &binding.conv_bindings {
+            let in_sc = get_max(&cb.in_name) / 255.0_f32;
+            let mut sc_out = vec![0.0_f32; cb.w_scale.len().div_ceil(16) * 16];
+            for (c, &ws) in cb.w_scale.iter().enumerate() {
+                sc_out[c] = in_sc * ws;
+            }
+            self.s1_scale_bufs[cb.scale_out_buf_idx].write_f32(&sc_out)?;
+            self.s1_scale_bufs[cb.inv_out_buf_idx]
+                .write_f32(&[255.0_f32 / get_max(&cb.out_name)])?;
+            if let (Some(r_name), Some(rs_idx)) = (&cb.res_name, cb.res_scale_buf_idx) {
+                self.s1_scale_bufs[rs_idx].write_f32(&[get_max(r_name) / 255.0_f32])?;
+            }
+        }
+        for ub in &binding.upsample_bindings {
+            let scales = [
+                get_max(&ub.low_name) / 255.0_f32,
+                get_max(&ub.lat_name) / 255.0_f32,
+                255.0_f32 / get_max(&ub.out_name),
+            ];
+            self.s1_scale_bufs[ub.scales_buf_idx].write_f32(&scales)?;
+        }
+        for (in_name, idx) in &binding.head_bindings {
+            self.s1_scale_bufs[*idx].write_f32(&[get_max(in_name) / 255.0_f32])?;
+        }
+        Ok(())
+    }
+
+    /// Uploads a raw `BayerRG8` frame into the ping-pong USM buffer without running inference.
+    pub fn record_bayer_only(&mut self, bayer: &[u8]) -> anyhow::Result<()> {
+        let _ = self.upload_bayer_ping_pong(bayer)?;
+        Ok(())
+    }
+
+    fn upload_bayer_ping_pong(&mut self, bayer: &[u8]) -> anyhow::Result<usize> {
+        let expected = self.stats.frame_width * self.stats.frame_height;
+        ensure!(
+            bayer.len() == expected,
+            "BayerRG8 frame byte len {} != {}x{} ({expected})",
+            bayer.len(),
+            self.stats.frame_width,
+            self.stats.frame_height
+        );
+        if self.stream_has_prev {
+            let slot = self.stream_next_slot;
+            if slot == 0 {
+                self.bayer_a.write_bytes(bayer)?;
+            } else {
+                self.bayer_b.write_bytes(bayer)?;
+            }
+            self.stream_next_slot = 1 - slot;
+            Ok(slot)
+        } else {
+            self.bayer_a.write_bytes(bayer)?;
+            self.bayer_b.write_bytes(bayer)?;
+            self.stream_has_prev = true;
+            self.stream_next_slot = 1;
+            Ok(0)
+        }
+    }
+
+    /// Executes the single-submit unified GPU graph on a raw `BayerRG8` frame (`width × height`):
+    /// - When `run_router || priors.is_empty()`: runs **Full Discovery** (`BayerRg8LetterboxStem
+    ///   → ProposalFpnNet → FpnPeakExtract → WarpProjectiveCropBayerRg8 → PatchKeypointNet` +
+    ///   optional USM `BayerRg8ToNv12`) in ONE Level Zero submit!
+    /// - Otherwise: runs **Tracked Steady-State** (`WarpProjectiveCropBayerRg8 → PatchKeypointNet`
+    ///   + optional USM `BayerRg8ToNv12`) in ONE Level Zero submit!
+    pub fn infer_bayer(
+        &mut self,
+        bayer: &[u8],
+        priors: &[[f32; 4]],
+        run_router: bool,
+        run_nv12: bool,
+    ) -> anyhow::Result<UnifiedVisionOutput<'_>> {
+        if run_nv12 {
+            ensure!(
+                self.graphs_discovery_nv12.is_some(),
+                "run_nv12=true requested, but session was created with enable_nv12=false"
+            );
+        }
+        let slot = self.upload_bayer_ping_pong(bayer)?;
+        let need_router = run_router || priors.is_empty();
+        let active_override = self.prepare_inputs(priors, need_router)?;
+        let gpu_ns = match (need_router, run_nv12) {
+            (true, false) => self.graphs_discovery[slot].replay_timed_gpu_ns()?,
+            (true, true) => self
+                .graphs_discovery_nv12
+                .as_mut()
+                .ok_or_else(|| anyhow!("missing discovery NV12 graph"))?[slot]
+                .replay_timed_gpu_ns()?,
+            (false, false) => self.graphs_tracked[slot].replay_timed_gpu_ns()?,
+            (false, true) => self
+                .graphs_tracked_nv12
+                .as_mut()
+                .ok_or_else(|| anyhow!("missing tracked NV12 graph"))?[slot]
+                .replay_timed_gpu_ns()?,
+        };
+        Ok(self.read_outputs(active_override, run_nv12, gpu_ns))
+    }
+
+    /// Executes the single-submit unified GPU graph on a raw `BayerRG8` frame AND writes
+    /// `BayerRg8ToNv12` directly into the attached `DMA-BUF` surface at `dmabuf_slot` in the
+    /// exact same Level Zero submission!
+    pub fn infer_bayer_to_dmabuf(
+        &mut self,
+        bayer: &[u8],
+        priors: &[[f32; 4]],
+        run_router: bool,
+        dmabuf_slot: usize,
+    ) -> anyhow::Result<UnifiedVisionOutput<'_>> {
+        ensure!(
+            dmabuf_slot < self.graphs_discovery_dmabuf.len(),
+            "DMA-BUF slot {dmabuf_slot} out of range (attached={})",
+            self.graphs_discovery_dmabuf.len()
+        );
+        let slot = self.upload_bayer_ping_pong(bayer)?;
+        let need_router = run_router || priors.is_empty();
+        let active_override = self.prepare_inputs(priors, need_router)?;
+        let gpu_ns = if need_router {
+            self.graphs_discovery_dmabuf[dmabuf_slot][slot].replay_timed_gpu_ns()?
+        } else {
+            self.graphs_tracked_dmabuf[dmabuf_slot][slot].replay_timed_gpu_ns()?
+        };
+        Ok(self.read_outputs(active_override, false, gpu_ns))
+    }
+
+    /// Zero-copy read access to raw Stage 1 `P3` and `P4` slices from the most recent discovery run.
+    #[must_use]
+    pub fn last_fpn_slices(&self) -> (&[f32], &[f32]) {
+        let p3_len = self.stats.p3_shape[0] * self.stats.p3_shape[1] * self.stats.p3_shape[2];
+        let p4_len = self.stats.p4_shape[0] * self.stats.p4_shape[1] * self.stats.p4_shape[2];
+        (
+            &self.p3_buf.as_f32_slice()[..p3_len],
+            &self.p4_buf.as_f32_slice()[..p4_len],
+        )
+    }
+
+    fn prepare_inputs(
+        &mut self,
+        priors: &[[f32; 4]],
+        need_router: bool,
+    ) -> anyhow::Result<Option<usize>> {
+        let max_k = self.stats.max_batch;
+        let num_priors = priors.len().min(max_k);
+        if need_router {
+            if num_priors > 0 {
+                let mut flat = [0.0_f32; 64 * 4];
+                for (i, b) in priors.iter().take(num_priors).enumerate() {
+                    flat[i * 4..i * 4 + 4].copy_from_slice(b);
+                }
+                self.priors_buf.write_f32(&flat[..num_priors * 4])?;
+            }
+            self.peak_params_buf.write_f32(&[num_priors as f32])?;
+            Ok(None)
+        } else {
+            let p_f = self.stats.patch_size as f32;
+            let mut h_flat = vec![0.0_f32; max_k * 18];
+            let mut p_flat = vec![0.0_f32; max_k * 5];
+            for (k, &[x1, y1, x2, y2]) in priors.iter().take(num_priors).enumerate() {
+                let cx = f32::midpoint(x1, x2);
+                let cy = f32::midpoint(y1, y2);
+                let side = ((x2 - x1).max(y2 - y1) * self.config.crop_scale)
+                    .clamp(self.config.min_crop_side, self.config.max_crop_side);
+                let inv_s = side / p_f;
+                let origin_x = cx - 0.5 * side;
+                let origin_y = cy - 0.5 * side;
+                let h9 = [inv_s, 0.0, origin_x, 0.0, inv_s, origin_y, 0.0, 0.0, 1.0];
+                h_flat[k * 18..k * 18 + 9].copy_from_slice(&h9);
+                h_flat[k * 18 + 9..k * 18 + 18].copy_from_slice(&h9);
+                p_flat[k * 5..k * 5 + 5].copy_from_slice(&[
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    self.config.prior_priority,
+                ]);
+            }
+            let id9 = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+            for k in num_priors..max_k {
+                h_flat[k * 18..k * 18 + 9].copy_from_slice(&id9);
+                h_flat[k * 18 + 9..k * 18 + 18].copy_from_slice(&id9);
+            }
+            self.h_inv_buf.write_f32(&h_flat)?;
+            self.proposals_buf.write_f32(&p_flat)?;
+            Ok(Some(num_priors))
+        }
+    }
+
+    fn read_outputs(
+        &self,
+        active_override: Option<usize>,
+        run_nv12: bool,
+        gpu_ns: Option<u64>,
+    ) -> UnifiedVisionOutput<'_> {
+        let active_k = active_override
+            .unwrap_or_else(|| self.active_count_buf.as_u32_slice()[0] as usize)
+            .min(self.stats.max_batch);
+        let p_f = self.stats.patch_size as f32;
+        let props_raw = self.proposals_buf.as_f32_slice();
+        let h_raw = self.h_inv_buf.as_f32_slice();
+        let c_raw = self.corners_buf.as_f32_slice();
+        let v_raw = self.var_buf.as_f32_slice();
+        let s_raw = self.sem_buf.as_f32_slice();
+        let sem_dim = self.stats.sem_dim;
+
+        let mut boxes = Vec::with_capacity(active_k);
+        let mut scores = Vec::with_capacity(active_k);
+        let mut inv_transforms = Vec::with_capacity(active_k);
+        let mut corners = Vec::with_capacity(active_k);
+        let mut var = Vec::with_capacity(active_k);
+        let mut sem = Vec::with_capacity(active_k);
+
+        for k in 0..active_k {
+            let po = k * 5;
+            boxes.push([
+                props_raw[po],
+                props_raw[po + 1],
+                props_raw[po + 2],
+                props_raw[po + 3],
+            ]);
+            scores.push(props_raw[po + 4]);
+            let ho = k * 18;
+            let inv_s = h_raw[ho];
+            let origin_x = h_raw[ho + 2];
+            let origin_y = h_raw[ho + 5];
+            inv_transforms.push(([inv_s, 0.0, origin_x, 0.0, inv_s, origin_y], inv_s * p_f));
+
+            let co = k * 8;
+            corners.push([
+                [c_raw[co], c_raw[co + 1]],
+                [c_raw[co + 2], c_raw[co + 3]],
+                [c_raw[co + 4], c_raw[co + 5]],
+                [c_raw[co + 6], c_raw[co + 7]],
+            ]);
+            var.push([
+                [v_raw[co], v_raw[co + 1]],
+                [v_raw[co + 2], v_raw[co + 3]],
+                [v_raw[co + 4], v_raw[co + 5]],
+                [v_raw[co + 6], v_raw[co + 7]],
+            ]);
+            sem.push(s_raw[k * sem_dim..(k + 1) * sem_dim].to_vec());
+        }
+
+        let nv12 = if run_nv12 {
+            let y_len = self.stats.frame_width * self.stats.frame_height;
+            let uv_len = self.stats.frame_width * (self.stats.frame_height / 2);
+            match (&self.nv12_y_buf, &self.nv12_uv_buf) {
+                (Some(y), Some(uv)) => Some((&y.as_slice()[..y_len], &uv.as_slice()[..uv_len])),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        UnifiedVisionOutput {
+            boxes,
+            scores,
+            inv_transforms,
+            corners,
+            var,
+            sem,
+            nv12,
+            gpu_ns,
+        }
+    }
+}
+
+enum Nv12OutputTarget<'a> {
+    Usm,
+    Dmabuf(&'a LevelZeroExternalMemory, Nv12DmabufTarget),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3904,5 +6210,38 @@ mod tests {
             .unwrap_or(0);
         assert!(max_y <= 1, "Y plane max diff {max_y}");
         assert!(max_uv <= 1, "UV plane max diff {max_uv}");
+    }
+
+    #[test]
+    fn bayer_rg8_to_nv12_session_live_parity_when_available() {
+        if !LevelZeroRuntime::is_available() || crate::find_opencl_spirv_compiler().is_none() {
+            return;
+        }
+        let (w, h) = (320usize, 240usize);
+        let mut sess = BayerRg8ToNv12L0Session::new(w, h).expect("BayerRg8ToNv12L0Session::new");
+        let bayer: Vec<u8> = (0..w * h)
+            .map(|i| ((i.wrapping_mul(53) ^ (i >> 4)) & 0xff) as u8)
+            .collect();
+        let (y, uv) = sess.convert(&bayer).expect("convert bayer");
+        let ref_bgr = reference_bayer_rg8_to_bgr(&bayer, w, h);
+        let (ref_y, ref_uv) =
+            laminar_core::dsl::reference_bgr_to_nv12_f64(&ref_bgr, w, h, w * 3, w)
+                .expect("ref nv12");
+        assert_eq!(y.len(), ref_y.len());
+        assert_eq!(uv.len(), ref_uv.len());
+        let max_y = y
+            .iter()
+            .zip(&ref_y)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        let max_uv = uv
+            .iter()
+            .zip(&ref_uv)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(max_y <= 1, "Bayer Y plane max diff {max_y}");
+        assert!(max_uv <= 1, "Bayer UV plane max diff {max_uv}");
     }
 }

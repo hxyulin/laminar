@@ -51,7 +51,8 @@ pub use dlpack::{
     into_dlpack_cpu,
 };
 pub use level_zero::{
-    LevelZeroArg, LevelZeroBuffer, LevelZeroDeviceInfo, LevelZeroGraph, LevelZeroGraphBuilder,
+    LevelZeroArg, LevelZeroBuffer, LevelZeroDeviceInfo, LevelZeroExternalMemory,
+    LevelZeroExternalMemoryProperties, LevelZeroGraph, LevelZeroGraphBuilder,
     LevelZeroImmediateList, LevelZeroKernel, LevelZeroModule, LevelZeroRuntime,
     compile_opencl_cached, compile_opencl_to_spirv, find_opencl_spirv_compiler,
 };
@@ -74,9 +75,11 @@ pub use vision_session_cpu::{
     ProposalFpnCpuConfig, ProposalFpnCpuSession, ProposalFpnCpuStats,
 };
 pub use vision_session_l0::{
-    BgrToNv12L0Session, KeypointHeadKind, KeypointRefinerL0Config, KeypointRefinerL0Session,
-    KeypointRefinerL0Stats, KeypointRefinerOutput, ProposalFpnL0Config, ProposalFpnL0Session,
-    ProposalFpnL0Stats, ProposalFpnOutput, ProposalFpnPrecision,
+    BayerRg8ToNv12L0Session, BgrToNv12L0Session, KeypointHeadKind, KeypointRefinerL0Config,
+    KeypointRefinerL0Session, KeypointRefinerL0Stats, KeypointRefinerOutput, Nv12DmabufTarget,
+    ProposalFpnL0Config, ProposalFpnL0Session, ProposalFpnL0Stats, ProposalFpnOutput,
+    ProposalFpnPrecision, UnifiedVisionL0Config, UnifiedVisionL0Session, UnifiedVisionL0Stats,
+    UnifiedVisionOutput,
 };
 pub use vulkan::{
     VulkanBuffer, VulkanDeviceInfo, VulkanGraph, VulkanGraphBuilder, VulkanPipeline, VulkanRuntime,

@@ -48,13 +48,24 @@ const ZE_RESULT_SUCCESS: ZeResult = 0;
 
 const ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES: ZeStructureType = 0x03;
 const ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES: ZeStructureType = 0x06;
+const ZE_STRUCTURE_TYPE_DEVICE_EXTERNAL_MEMORY_PROPERTIES: ZeStructureType = 0x0c;
 const ZE_STRUCTURE_TYPE_CONTEXT_DESC: ZeStructureType = 0x0d;
 const ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC: ZeStructureType = 0x0e;
 const ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC: ZeStructureType = 0x0f;
 const ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC: ZeStructureType = 0x15;
 const ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC: ZeStructureType = 0x16;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const ZE_STRUCTURE_TYPE_MEMORY_ALLOCATION_PROPERTIES: ZeStructureType = 0x17;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const ZE_STRUCTURE_TYPE_EXTERNAL_MEMORY_EXPORT_DESC: ZeStructureType = 0x18;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const ZE_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMPORT_FD: ZeStructureType = 0x19;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const ZE_STRUCTURE_TYPE_EXTERNAL_MEMORY_EXPORT_FD: ZeStructureType = 0x1a;
 const ZE_STRUCTURE_TYPE_MODULE_DESC: ZeStructureType = 0x1b;
 const ZE_STRUCTURE_TYPE_KERNEL_DESC: ZeStructureType = 0x1d;
+
+const ZE_EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF: ZeFlags = 1 << 1;
 
 const ZE_DEVICE_TYPE_GPU: u32 = 1;
 const ZE_DEVICE_PROPERTY_FLAG_INTEGRATED: ZeFlags = 1 << 0;
@@ -183,6 +194,52 @@ struct ZeDeviceMemAllocDesc {
 }
 
 #[repr(C)]
+struct ZeDeviceExternalMemoryProperties {
+    stype: ZeStructureType,
+    p_next: *mut c_void,
+    memory_allocation_import_types: ZeFlags,
+    memory_allocation_export_types: ZeFlags,
+    image_import_types: ZeFlags,
+    image_export_types: ZeFlags,
+}
+
+#[repr(C)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct ZeMemoryAllocationProperties {
+    stype: ZeStructureType,
+    p_next: *mut c_void,
+    mem_type: u32,
+    id: u64,
+    page_size: u64,
+}
+
+#[repr(C)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct ZeExternalMemoryExportDesc {
+    stype: ZeStructureType,
+    p_next: *const c_void,
+    flags: ZeFlags,
+}
+
+#[repr(C)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct ZeExternalMemoryImportFd {
+    stype: ZeStructureType,
+    p_next: *const c_void,
+    flags: ZeFlags,
+    fd: i32,
+}
+
+#[repr(C)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct ZeExternalMemoryExportFd {
+    stype: ZeStructureType,
+    p_next: *mut c_void,
+    flags: ZeFlags,
+    fd: i32,
+}
+
+#[repr(C)]
 struct ZeModuleDesc {
     stype: ZeStructureType,
     p_next: *const c_void,
@@ -285,6 +342,22 @@ type PfnZeMemAllocShared = unsafe extern "C" fn(
     ZeDeviceHandle,
     *mut *mut c_void,
 ) -> ZeResult;
+type PfnZeMemAllocDevice = unsafe extern "C" fn(
+    ZeContextHandle,
+    *const ZeDeviceMemAllocDesc,
+    usize,
+    usize,
+    ZeDeviceHandle,
+    *mut *mut c_void,
+) -> ZeResult;
+type PfnZeMemGetAllocProperties = unsafe extern "C" fn(
+    ZeContextHandle,
+    *const c_void,
+    *mut ZeMemoryAllocationProperties,
+    *mut ZeDeviceHandle,
+) -> ZeResult;
+type PfnZeDeviceGetExternalMemoryProperties =
+    unsafe extern "C" fn(ZeDeviceHandle, *mut ZeDeviceExternalMemoryProperties) -> ZeResult;
 type PfnZeMemFree = unsafe extern "C" fn(ZeContextHandle, *mut c_void) -> ZeResult;
 type PfnZeModuleCreate = unsafe extern "C" fn(
     ZeContextHandle,
@@ -326,6 +399,11 @@ struct ZeFns {
     ze_command_list_append_write_global_timestamp: PfnZeCommandListAppendWriteGlobalTimestamp,
     ze_mem_alloc_host: PfnZeMemAllocHost,
     ze_mem_alloc_shared: PfnZeMemAllocShared,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    ze_mem_alloc_device: Option<PfnZeMemAllocDevice>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    ze_mem_get_alloc_properties: Option<PfnZeMemGetAllocProperties>,
+    ze_device_get_external_memory_properties: Option<PfnZeDeviceGetExternalMemoryProperties>,
     ze_mem_free: PfnZeMemFree,
     ze_module_create: PfnZeModuleCreate,
     ze_module_destroy: PfnZeModuleDestroy,
@@ -438,6 +516,25 @@ impl ZeFns {
             ),
             ze_mem_alloc_host: load_ze_sym!(lib, "zeMemAllocHost", PfnZeMemAllocHost),
             ze_mem_alloc_shared: load_ze_sym!(lib, "zeMemAllocShared", PfnZeMemAllocShared),
+            ze_mem_alloc_device: lib.symbol("zeMemAllocDevice").ok().map(|raw| {
+                // SAFETY: `dlsym` returned a Level Zero `zeMemAllocDevice` function pointer.
+                unsafe { std::mem::transmute::<*mut c_void, PfnZeMemAllocDevice>(raw) }
+            }),
+            ze_mem_get_alloc_properties: lib.symbol("zeMemGetAllocProperties").ok().map(|raw| {
+                // SAFETY: `dlsym` returned a Level Zero `zeMemGetAllocProperties` function pointer.
+                unsafe { std::mem::transmute::<*mut c_void, PfnZeMemGetAllocProperties>(raw) }
+            }),
+            ze_device_get_external_memory_properties: lib
+                .symbol("zeDeviceGetExternalMemoryProperties")
+                .ok()
+                .map(|raw| {
+                    // SAFETY: `dlsym` returned a Level Zero `zeDeviceGetExternalMemoryProperties` function pointer.
+                    unsafe {
+                        std::mem::transmute::<*mut c_void, PfnZeDeviceGetExternalMemoryProperties>(
+                            raw,
+                        )
+                    }
+                }),
             ze_mem_free: load_ze_sym!(lib, "zeMemFree", PfnZeMemFree),
             ze_module_create: load_ze_sym!(lib, "zeModuleCreate", PfnZeModuleCreate),
             ze_module_destroy: load_ze_sym!(lib, "zeModuleDestroy", PfnZeModuleDestroy),
@@ -511,6 +608,23 @@ pub struct LevelZeroDeviceInfo {
     pub timestamp_valid_bits: u32,
     /// Compute command queue group ordinal.
     pub compute_queue_ordinal: u32,
+}
+
+/// External memory `DMA-BUF` capabilities reported by `zeDeviceGetExternalMemoryProperties`.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors the four independent DMA-BUF import/export capability bits from Level Zero"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LevelZeroExternalMemoryProperties {
+    /// Device supports importing Linux `DMA-BUF` file descriptors as memory allocations.
+    pub mem_import_dmabuf: bool,
+    /// Device supports exporting memory allocations as Linux `DMA-BUF` file descriptors.
+    pub mem_export_dmabuf: bool,
+    /// Device supports importing Linux `DMA-BUF` file descriptors as Level Zero images.
+    pub image_import_dmabuf: bool,
+    /// Device supports exporting Level Zero images as Linux `DMA-BUF` file descriptors.
+    pub image_export_dmabuf: bool,
 }
 
 static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -933,6 +1047,7 @@ impl LevelZeroRuntime {
             ptr: ptr_out,
             byte_len: alloc_bytes,
             is_shared: false,
+            is_device_only: false,
         })
     }
 
@@ -975,7 +1090,199 @@ impl LevelZeroRuntime {
             ptr: ptr_out,
             byte_len: alloc_bytes,
             is_shared: true,
+            is_device_only: false,
         })
+    }
+
+    /// Queries device `DMA-BUF` external memory import/export capabilities.
+    pub fn external_memory_properties(&self) -> anyhow::Result<LevelZeroExternalMemoryProperties> {
+        let Some(query_fn) = self.inner.fns.ze_device_get_external_memory_properties else {
+            return Ok(LevelZeroExternalMemoryProperties::default());
+        };
+        let mut props = ZeDeviceExternalMemoryProperties {
+            stype: ZE_STRUCTURE_TYPE_DEVICE_EXTERNAL_MEMORY_PROPERTIES,
+            p_next: ptr::null_mut(),
+            memory_allocation_import_types: 0,
+            memory_allocation_export_types: 0,
+            image_import_types: 0,
+            image_export_types: 0,
+        };
+        // SAFETY: Valid device handle and initialized `ze_device_external_memory_properties_t`.
+        ze_check(
+            unsafe { query_fn(self.inner.device, &raw mut props) },
+            "zeDeviceGetExternalMemoryProperties",
+        )?;
+        Ok(LevelZeroExternalMemoryProperties {
+            mem_import_dmabuf: (props.memory_allocation_import_types
+                & ZE_EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF)
+                != 0,
+            mem_export_dmabuf: (props.memory_allocation_export_types
+                & ZE_EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF)
+                != 0,
+            image_import_dmabuf: (props.image_import_types & ZE_EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF)
+                != 0,
+            image_export_dmabuf: (props.image_export_types & ZE_EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF)
+                != 0,
+        })
+    }
+
+    /// Imports an external Linux `DMA-BUF` file descriptor (e.g. exported from a VA-API GPU
+    /// surface via `vaExportSurfaceHandle`) into Level Zero device memory without copying.
+    ///
+    /// The caller retains ownership of `fd` and must keep it valid until the returned
+    /// [`LevelZeroExternalMemory`] is dropped (the wrapper does not close an imported `fd`).
+    #[cfg(target_os = "linux")]
+    pub fn import_dmabuf(
+        &self,
+        fd: i32,
+        byte_len: usize,
+    ) -> anyhow::Result<LevelZeroExternalMemory> {
+        ensure!(fd >= 0, "invalid DMA-BUF fd {fd}");
+        ensure!(byte_len > 0, "DMA-BUF byte_len must be positive");
+        let alloc_device = self
+            .inner
+            .fns
+            .ze_mem_alloc_device
+            .context("Level Zero driver missing zeMemAllocDevice")?;
+        let import_fd = ZeExternalMemoryImportFd {
+            stype: ZE_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMPORT_FD,
+            p_next: ptr::null(),
+            flags: ZE_EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF,
+            fd,
+        };
+        let dev_desc = ZeDeviceMemAllocDesc {
+            stype: ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC,
+            p_next: (&raw const import_fd).cast::<c_void>(),
+            flags: 0,
+            ordinal: 0,
+        };
+        let mut ptr_out: *mut c_void = ptr::null_mut();
+        // SAFETY: Valid Level Zero context, device, and `ze_external_memory_import_fd_t` chain.
+        ze_check(
+            unsafe {
+                alloc_device(
+                    self.inner.context,
+                    &raw const dev_desc,
+                    byte_len,
+                    4096,
+                    self.inner.device,
+                    &raw mut ptr_out,
+                )
+            },
+            "zeMemAllocDevice(ZE_EXTERNAL_MEMORY_IMPORT_FD)",
+        )?;
+        Ok(LevelZeroExternalMemory {
+            buffer: LevelZeroBuffer {
+                rt: Arc::clone(&self.inner),
+                ptr: ptr_out,
+                byte_len,
+                is_shared: false,
+                is_device_only: true,
+            },
+            dmabuf_fd: fd,
+        })
+    }
+
+    /// Non-Linux stub returning a clean error without runtime overhead.
+    #[cfg(not(target_os = "linux"))]
+    pub fn import_dmabuf(
+        &self,
+        _fd: i32,
+        _byte_len: usize,
+    ) -> anyhow::Result<LevelZeroExternalMemory> {
+        bail!("Level Zero DMA-BUF import is only supported on Linux")
+    }
+
+    /// Allocates page-aligned exportable Level Zero device memory and exports it as a Linux
+    /// `DMA-BUF` file descriptor whose lifetime is tied to the allocation (`zeMemFree` closes
+    /// the driver-owned descriptor when [`LevelZeroExternalMemory`] is dropped).
+    #[cfg(target_os = "linux")]
+    pub fn export_dmabuf(&self, byte_len: usize) -> anyhow::Result<LevelZeroExternalMemory> {
+        ensure!(byte_len > 0, "DMA-BUF byte_len must be positive");
+        let alloc_bytes = byte_len.div_ceil(4096) * 4096;
+        let alloc_device = self
+            .inner
+            .fns
+            .ze_mem_alloc_device
+            .context("Level Zero driver missing zeMemAllocDevice")?;
+        let get_props = self
+            .inner
+            .fns
+            .ze_mem_get_alloc_properties
+            .context("Level Zero driver missing zeMemGetAllocProperties")?;
+        let export_desc = ZeExternalMemoryExportDesc {
+            stype: ZE_STRUCTURE_TYPE_EXTERNAL_MEMORY_EXPORT_DESC,
+            p_next: ptr::null(),
+            flags: ZE_EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF,
+        };
+        let dev_desc = ZeDeviceMemAllocDesc {
+            stype: ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC,
+            p_next: (&raw const export_desc).cast::<c_void>(),
+            flags: 0,
+            ordinal: 0,
+        };
+        let mut ptr_out: *mut c_void = ptr::null_mut();
+        // SAFETY: Valid context, device, and `ze_external_memory_export_desc_t` chain.
+        ze_check(
+            unsafe {
+                alloc_device(
+                    self.inner.context,
+                    &raw const dev_desc,
+                    alloc_bytes,
+                    4096,
+                    self.inner.device,
+                    &raw mut ptr_out,
+                )
+            },
+            "zeMemAllocDevice(ZE_EXTERNAL_MEMORY_EXPORT_DESC)",
+        )?;
+        let buffer = LevelZeroBuffer {
+            rt: Arc::clone(&self.inner),
+            ptr: ptr_out,
+            byte_len: alloc_bytes,
+            is_shared: false,
+            is_device_only: true,
+        };
+        let mut export_fd = ZeExternalMemoryExportFd {
+            stype: ZE_STRUCTURE_TYPE_EXTERNAL_MEMORY_EXPORT_FD,
+            p_next: ptr::null_mut(),
+            flags: ZE_EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF,
+            fd: -1,
+        };
+        let mut alloc_props = ZeMemoryAllocationProperties {
+            stype: ZE_STRUCTURE_TYPE_MEMORY_ALLOCATION_PROPERTIES,
+            p_next: (&raw mut export_fd).cast::<c_void>(),
+            mem_type: 0,
+            id: 0,
+            page_size: 0,
+        };
+        // SAFETY: `ptr_out` is owned by `buffer` (freed on early error drop) and `alloc_props` chains `export_fd`.
+        ze_check(
+            unsafe {
+                get_props(
+                    self.inner.context,
+                    ptr_out,
+                    &raw mut alloc_props,
+                    ptr::null_mut(),
+                )
+            },
+            "zeMemGetAllocProperties(ZE_EXTERNAL_MEMORY_EXPORT_FD)",
+        )?;
+        ensure!(
+            export_fd.fd >= 0,
+            "zeMemGetAllocProperties returned invalid DMA-BUF fd {}",
+            export_fd.fd
+        );
+        Ok(LevelZeroExternalMemory {
+            buffer,
+            dmabuf_fd: export_fd.fd,
+        })
+    }
+
+    /// Non-Linux stub returning a clean error without runtime overhead.
+    #[cfg(not(target_os = "linux"))]
+    pub fn export_dmabuf(&self, _byte_len: usize) -> anyhow::Result<LevelZeroExternalMemory> {
+        bail!("Level Zero DMA-BUF export is only supported on Linux")
     }
 
     /// Allocates a host USM buffer initialized with `data` (`f32`).
@@ -1208,12 +1515,44 @@ impl LevelZeroRuntime {
 // Unified USM Buffer
 // ============================================================================
 
-/// Zero-copy Unified Shared Memory (host or shared) buffer accessible by CPU and Intel GPU.
+/// Zero-copy Unified Shared Memory (host, shared, or imported/exported external device memory)
+/// buffer accessible by the Intel GPU.
 pub struct LevelZeroBuffer {
     rt: Arc<LevelZeroInner>,
     ptr: *mut c_void,
     byte_len: usize,
     is_shared: bool,
+    is_device_only: bool,
+}
+
+/// RAII handle for external `DMA-BUF` memory imported into or exported from Level Zero.
+///
+/// Dropping frees the Level Zero allocation via `zeMemFree` (which also releases driver-owned
+/// exported `DMA-BUF` descriptors; for imported descriptors, the caller retains fd ownership).
+pub struct LevelZeroExternalMemory {
+    buffer: LevelZeroBuffer,
+    dmabuf_fd: i32,
+}
+
+impl LevelZeroExternalMemory {
+    /// Underlying Level Zero GPU buffer suitable for [`LevelZeroArg::Buffer`] /
+    /// [`LevelZeroArg::BufferOffset`].
+    #[must_use]
+    pub const fn buffer(&self) -> &LevelZeroBuffer {
+        &self.buffer
+    }
+
+    /// Raw Linux `DMA-BUF` file descriptor (`>= 0`).
+    #[must_use]
+    pub const fn dmabuf_fd(&self) -> i32 {
+        self.dmabuf_fd
+    }
+
+    /// Byte size of the external memory allocation.
+    #[must_use]
+    pub const fn byte_len(&self) -> usize {
+        self.buffer.byte_len()
+    }
 }
 
 // SAFETY: USM pointers are raw memory allocations synchronized by the caller around GPU dispatches.
@@ -1234,15 +1573,25 @@ impl LevelZeroBuffer {
         self.is_shared
     }
 
+    /// Returns `true` when this buffer is directly readable/writable from the host CPU.
+    #[must_use]
+    pub const fn is_host_accessible(&self) -> bool {
+        !self.is_device_only
+    }
+
     /// Raw USM pointer passed as kernel argument.
     #[must_use]
     pub const fn device_ptr(&self) -> *mut c_void {
         self.ptr
     }
 
-    /// Immutable byte view into unified memory.
+    /// Immutable byte view into unified host/shared memory.
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
+        assert!(
+            !self.is_device_only,
+            "cannot read device-only LevelZeroBuffer directly on CPU"
+        );
         // SAFETY: `self.ptr` is valid for `self.byte_len` bytes for the lifetime of `self`.
         unsafe { slice::from_raw_parts(self.ptr.cast::<u8>(), self.byte_len) }
     }
@@ -1251,14 +1600,34 @@ impl LevelZeroBuffer {
     /// guaranteed at least 64-byte aligned).
     #[must_use]
     pub fn as_f32_slice(&self) -> &[f32] {
+        assert!(
+            !self.is_device_only,
+            "cannot read device-only LevelZeroBuffer directly on CPU"
+        );
         debug_assert_eq!((self.ptr as usize) % align_of::<f32>(), 0);
         // SAFETY: USM allocations are >=64-byte aligned and valid for `self.byte_len / 4` f32s.
         unsafe { slice::from_raw_parts(self.ptr.cast::<f32>(), self.byte_len / 4) }
     }
 
-    /// Mutable byte view into unified memory.
+    /// Zero-copy immutable `u32` view into unified host/shared memory.
+    #[must_use]
+    pub fn as_u32_slice(&self) -> &[u32] {
+        assert!(
+            !self.is_device_only,
+            "cannot read device-only LevelZeroBuffer directly on CPU"
+        );
+        debug_assert_eq!((self.ptr as usize) % align_of::<u32>(), 0);
+        // SAFETY: USM allocations are >=64-byte aligned and valid for `self.byte_len / 4` u32s.
+        unsafe { slice::from_raw_parts(self.ptr.cast::<u32>(), self.byte_len / 4) }
+    }
+
+    /// Mutable byte view into unified host/shared memory.
     #[must_use]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        assert!(
+            !self.is_device_only,
+            "cannot write device-only LevelZeroBuffer directly on CPU"
+        );
         // SAFETY: `self.ptr` is exclusively borrowed and valid for `self.byte_len` bytes.
         unsafe { slice::from_raw_parts_mut(self.ptr.cast::<u8>(), self.byte_len) }
     }

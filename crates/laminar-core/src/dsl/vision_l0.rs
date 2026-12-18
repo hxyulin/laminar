@@ -885,6 +885,365 @@ fn emit_l0_bgr_to_nv12(
     0
 }
 
+const BAYER_RG8_DEMOSAIC_HELPER_CL: &str = "\
+static inline float3 demosaic_bayer_rg8_u8(\n\
+    global const uchar* bayer,\n\
+    int x,\n\
+    int y,\n\
+    uint w,\n\
+    uint h,\n\
+    uint stride\n\
+) {\n\
+    int cx = clamp(x, 1, (int)w - 2);\n\
+    int cy = clamp(y, 1, (int)h - 2);\n\
+    uint row_m = (uint)(cy - 1) * stride;\n\
+    uint row_0 = (uint)cy * stride;\n\
+    uint row_p = (uint)(cy + 1) * stride;\n\
+    uint xm = (uint)(cx - 1);\n\
+    uint x0 = (uint)cx;\n\
+    uint xp = (uint)(cx + 1);\n\
+    uint c = (uint)bayer[row_0 + x0];\n\
+    uint py = (uint)cy & 1u;\n\
+    uint px = (uint)cx & 1u;\n\
+    uint r, g, b;\n\
+    if (py == 0u) {\n\
+        if (px == 0u) {\n\
+            r = c;\n\
+            g = ((uint)bayer[row_m + x0] + (uint)bayer[row_p + x0] + (uint)bayer[row_0 + xm] + (uint)bayer[row_0 + xp] + 2u) >> 2u;\n\
+            b = ((uint)bayer[row_m + xm] + (uint)bayer[row_m + xp] + (uint)bayer[row_p + xm] + (uint)bayer[row_p + xp] + 2u) >> 2u;\n\
+        } else {\n\
+            r = ((uint)bayer[row_0 + xm] + (uint)bayer[row_0 + xp] + 1u) >> 1u;\n\
+            g = c;\n\
+            b = ((uint)bayer[row_m + x0] + (uint)bayer[row_p + x0] + 1u) >> 1u;\n\
+        }\n\
+    } else {\n\
+        if (px == 0u) {\n\
+            r = ((uint)bayer[row_m + x0] + (uint)bayer[row_p + x0] + 1u) >> 1u;\n\
+            g = c;\n\
+            b = ((uint)bayer[row_0 + xm] + (uint)bayer[row_0 + xp] + 1u) >> 1u;\n\
+        } else {\n\
+            r = ((uint)bayer[row_m + xm] + (uint)bayer[row_m + xp] + (uint)bayer[row_p + xm] + (uint)bayer[row_p + xp] + 2u) >> 2u;\n\
+            g = ((uint)bayer[row_m + x0] + (uint)bayer[row_p + x0] + (uint)bayer[row_0 + xm] + (uint)bayer[row_0 + xp] + 2u) >> 2u;\n\
+            b = c;\n\
+        }\n\
+    }\n\
+    return (float3)((float)r, (float)g, (float)b);\n\
+}\n";
+
+/// Returns `(group_count, group_size)` for dispatching [`emit_l0_bayer_rg8_to_nv12`].
+#[must_use]
+pub fn l0_bayer_rg8_to_nv12_dispatch_dims(width: usize, height: usize) -> ([u32; 3], [u32; 3]) {
+    let blocks_x = (width as u32) / 4;
+    let blocks_y = (height as u32) / 2;
+    ([blocks_x.div_ceil(16), blocks_y.div_ceil(8), 1], [16, 8, 1])
+}
+
+/// Emits a fused Intel Level Zero OpenCL-C kernel converting raw `u8` `BayerRG8` (`W×H`) via
+/// exact `3×3` bilinear RGGB demosaicing directly into limited-range BT.601 NV12 (`Y`, `UV`)
+/// planes with parameterized `stride_y`, `stride_uv`, and optional Intel Gen12 `TileY` addressing
+/// (`tile_y = 1`) for zero-copy VA-API DMA-BUF interop.
+#[expect(
+    clippy::too_many_lines,
+    reason = "emits fast branchless 6x4 interior tile + exact border fallback for BayerRg8ToNv12"
+)]
+pub fn emit_l0_bayer_rg8_to_nv12(
+    width: usize,
+    height: usize,
+    target: &TargetSpec,
+) -> anyhow::Result<EmittedKernelSource> {
+    anyhow::ensure!(
+        width >= 4 && width.is_multiple_of(4) && height >= 4 && height.is_multiple_of(2),
+        "BayerRg8ToNv12 requires width >= 4 (multiple of 4) and height >= 4 (even), got {width}x{height}"
+    );
+    let mut src = String::with_capacity(4096);
+    let entry_symbol = format!("l0_bayer_rg8_to_nv12_{width}x{height}");
+    let (launch_grid, launch_block) = l0_bayer_rg8_to_nv12_dispatch_dims(width, height);
+    emit_l0_preamble(&mut src, target, &entry_symbol, false);
+    let _ = writeln!(
+        src,
+        "{BAYER_RG8_DEMOSAIC_HELPER_CL}\
+         static inline uint rgb_to_y(float3 rgb) {{\n\
+             return (uint)clamp(floor(0.257f * rgb.x + 0.504f * rgb.y + 0.098f * rgb.z + 16.5f), 16.0f, 235.0f);\n\
+         }}\n\
+         static inline uint rgb_to_u(float3 rgb) {{\n\
+             return (uint)clamp(floor(-0.148f * rgb.x - 0.291f * rgb.y + 0.439f * rgb.z + 128.5f), 16.0f, 240.0f);\n\
+         }}\n\
+         static inline uint rgb_to_v(float3 rgb) {{\n\
+             return (uint)clamp(floor(0.439f * rgb.x - 0.368f * rgb.y - 0.071f * rgb.z + 128.5f), 16.0f, 240.0f);\n\
+         }}\n\
+         static inline uint nv12_u32_idx(uint bx, uint y, uint stride_bytes, uint tile_y) {{\n\
+             if (tile_y != 0u) {{\n\
+                 uint x = bx << 2u;\n\
+                 uint byte_off = ((y >> 5u) * (stride_bytes >> 7u) + (x >> 7u)) * 4096u\n\
+                               + (((x & 127u) >> 4u) << 9u)\n\
+                               + ((y & 31u) << 4u)\n\
+                               + (x & 15u);\n\
+                 return byte_off >> 2u;\n\
+             }}\n\
+             return y * (stride_bytes >> 2u) + bx;\n\
+         }}\n\
+         \n\
+         __attribute__((reqd_work_group_size(16, 8, 1)))\n\
+         kernel void {entry_symbol}(\n\
+             global const uchar* restrict bayer_data,\n\
+             global uint* restrict y_plane,\n\
+             global uint* restrict uv_plane,\n\
+             uint width,\n\
+             uint height,\n\
+             uint bayer_stride,\n\
+             uint stride_y,\n\
+             uint stride_uv,\n\
+             uint tile_y\n\
+         ) {{\n\
+             uint bx = get_global_id(0);\n\
+             uint by = get_global_id(1);\n\
+             uint x0 = bx * 4u;\n\
+             uint y0 = by * 2u;\n\
+             if (x0 >= width || y0 >= height) return;\n\
+             float3 p00, p01, p02, p03, p10, p11, p12, p13;\n\
+             if (x0 >= 4u && (x0 + 4u) < width && y0 >= 2u && (y0 + 2u) < height) {{\n\
+                 // Interior 4x2 block: x0 and y0 are even, so Bayer sites are statically known.\n\
+                 uint rm = (y0 - 1u) * bayer_stride + (x0 - 1u);\n\
+                 uint r0 = y0 * bayer_stride + (x0 - 1u);\n\
+                 uint r1 = (y0 + 1u) * bayer_stride + (x0 - 1u);\n\
+                 uint rp = (y0 + 2u) * bayer_stride + (x0 - 1u);\n\
+                 uint a0 = bayer_data[rm + 0u], a1 = bayer_data[rm + 1u], a2 = bayer_data[rm + 2u], a3 = bayer_data[rm + 3u], a4 = bayer_data[rm + 4u], a5 = bayer_data[rm + 5u];\n\
+                 uint b0 = bayer_data[r0 + 0u], b1 = bayer_data[r0 + 1u], b2 = bayer_data[r0 + 2u], b3 = bayer_data[r0 + 3u], b4 = bayer_data[r0 + 4u], b5 = bayer_data[r0 + 5u];\n\
+                 uint c0 = bayer_data[r1 + 0u], c1 = bayer_data[r1 + 1u], c2 = bayer_data[r1 + 2u], c3 = bayer_data[r1 + 3u], c4 = bayer_data[r1 + 4u], c5 = bayer_data[r1 + 5u];\n\
+                 uint d0 = bayer_data[rp + 0u], d1 = bayer_data[rp + 1u], d2 = bayer_data[rp + 2u], d3 = bayer_data[rp + 3u], d4 = bayer_data[rp + 4u], d5 = bayer_data[rp + 5u];\n\
+                 p00 = (float3)((float)b1, (float)((a1 + c1 + b0 + b2 + 2u) >> 2u), (float)((a0 + a2 + c0 + c2 + 2u) >> 2u));\n\
+                 p01 = (float3)((float)((b1 + b3 + 1u) >> 1u), (float)b2, (float)((a2 + c2 + 1u) >> 1u));\n\
+                 p02 = (float3)((float)b3, (float)((a3 + c3 + b2 + b4 + 2u) >> 2u), (float)((a2 + a4 + c2 + c4 + 2u) >> 2u));\n\
+                 p03 = (float3)((float)((b3 + b5 + 1u) >> 1u), (float)b4, (float)((a4 + c4 + 1u) >> 1u));\n\
+                 p10 = (float3)((float)((b1 + d1 + 1u) >> 1u), (float)c1, (float)((c0 + c2 + 1u) >> 1u));\n\
+                 p11 = (float3)((float)((b1 + b3 + d1 + d3 + 2u) >> 2u), (float)((b2 + d2 + c1 + c3 + 2u) >> 2u), (float)c2);\n\
+                 p12 = (float3)((float)((b3 + d3 + 1u) >> 1u), (float)c3, (float)((c2 + c4 + 1u) >> 1u));\n\
+                 p13 = (float3)((float)((b3 + b5 + d3 + d5 + 2u) >> 2u), (float)((b4 + d4 + c3 + c5 + 2u) >> 2u), (float)c4);\n\
+             }} else {{\n\
+                 int ix = (int)x0;\n\
+                 int iy = (int)y0;\n\
+                 p00 = demosaic_bayer_rg8_u8(bayer_data, ix + 0, iy, width, height, bayer_stride);\n\
+                 p01 = demosaic_bayer_rg8_u8(bayer_data, ix + 1, iy, width, height, bayer_stride);\n\
+                 p02 = demosaic_bayer_rg8_u8(bayer_data, ix + 2, iy, width, height, bayer_stride);\n\
+                 p03 = demosaic_bayer_rg8_u8(bayer_data, ix + 3, iy, width, height, bayer_stride);\n\
+                 p10 = demosaic_bayer_rg8_u8(bayer_data, ix + 0, iy + 1, width, height, bayer_stride);\n\
+                 p11 = demosaic_bayer_rg8_u8(bayer_data, ix + 1, iy + 1, width, height, bayer_stride);\n\
+                 p12 = demosaic_bayer_rg8_u8(bayer_data, ix + 2, iy + 1, width, height, bayer_stride);\n\
+                 p13 = demosaic_bayer_rg8_u8(bayer_data, ix + 3, iy + 1, width, height, bayer_stride);\n\
+             }}\n\
+             y_plane[nv12_u32_idx(bx, y0, stride_y, tile_y)] =\n\
+                 rgb_to_y(p00) | (rgb_to_y(p01) << 8u) | (rgb_to_y(p02) << 16u) | (rgb_to_y(p03) << 24u);\n\
+             y_plane[nv12_u32_idx(bx, y0 + 1u, stride_y, tile_y)] =\n\
+                 rgb_to_y(p10) | (rgb_to_y(p11) << 8u) | (rgb_to_y(p12) << 16u) | (rgb_to_y(p13) << 24u);\n\
+             float3 avg0 = 0.25f * (p00 + p01 + p10 + p11);\n\
+             float3 avg1 = 0.25f * (p02 + p03 + p12 + p13);\n\
+             uv_plane[nv12_u32_idx(bx, by, stride_uv, tile_y)] =\n\
+                 rgb_to_u(avg0) | (rgb_to_v(avg0) << 8u) | (rgb_to_u(avg1) << 16u) | (rgb_to_v(avg1) << 24u);\n\
+         }}"
+    );
+    Ok(EmittedKernelSource {
+        program_name: format!("bayer_rg8_to_nv12_{width}x{height}_l0"),
+        arch: TargetArch::VulkanCoopMat,
+        file_ext: "cl".to_owned(),
+        entry_symbol,
+        source: src,
+        compile_flags: vec![
+            "-cl-std=CL2.0".to_owned(),
+            "-cl-ext=+cl_khr_fp16,+cl_intel_subgroups,+cl_intel_subgroups_short".to_owned(),
+        ],
+        launch_grid,
+        launch_block,
+        dynamic_smem_bytes: 0,
+        pdl_safe: true,
+    })
+}
+
+/// Returns `(group_count, group_size)` for dispatching [`emit_l0_warp_projective_crop_bayer_rg8`].
+#[must_use]
+pub fn l0_warp_projective_crop_bayer_rg8_dispatch_dims(
+    out_h: usize,
+    out_w: usize,
+    batch: u32,
+) -> ([u32; 3], [u32; 3]) {
+    let batch = batch.max(1);
+    (
+        [
+            (out_w as u32).div_ceil(8),
+            (out_h as u32).div_ceil(8),
+            batch,
+        ],
+        [8, 8, 1],
+    )
+}
+
+/// Emits a fused Intel Level Zero OpenCL-C kernel reading two consecutive raw `u8` `BayerRG8`
+/// frames (`frame_t`, `frame_prev`) + `[K, 18]` inverse homographies, performing inline `3×3`
+/// bilinear RGGB demosaic + projective bilinear warp directly into `fsv16` `[K, 6, out_h, out_w]`.
+pub fn emit_l0_warp_projective_crop_bayer_rg8(
+    out_h: usize,
+    out_w: usize,
+    dtype: VisionDType,
+    target: &TargetSpec,
+) -> anyhow::Result<EmittedKernelSource> {
+    anyhow::ensure!(
+        out_h > 0 && out_w > 0,
+        "WarpProjectiveCropBayerRg8 requires positive output dims, got {out_h}x{out_w}"
+    );
+    let need_f16 = dtype == VisionDType::F16;
+    let s_ty = if need_f16 { "half" } else { "float" };
+    let entry_symbol = format!(
+        "l0_warp_projective_crop_bayer_rg8_{out_h}x{out_w}_{}",
+        dtype.label()
+    );
+    let (launch_grid, launch_block) =
+        l0_warp_projective_crop_bayer_rg8_dispatch_dims(out_h, out_w, 1);
+    let mut src = String::with_capacity(4096);
+    emit_l0_preamble(&mut src, target, &entry_symbol, need_f16);
+    let _ = writeln!(
+        src,
+        "{BAYER_RG8_DEMOSAIC_HELPER_CL}\
+         static inline float3 sample_bayer_to_rgb(global const uchar* frame, int x, int y, uint src_w, uint src_h, uint stride) {{\n\
+             if (x < 0 || y < 0 || x >= (int)src_w || y >= (int)src_h) return (float3)(0.0f);\n\
+             const float inv255 = 1.0f / 255.0f;\n\
+             return demosaic_bayer_rg8_u8(frame, x, y, src_w, src_h, stride) * inv255;\n\
+         }}\n\
+         \n\
+         __attribute__((reqd_work_group_size(8, 8, 1)))\n\
+         kernel void {entry_symbol}(\n\
+             global const uchar* restrict frame_t,\n\
+             global const uchar* restrict frame_prev,\n\
+             global const float* restrict h_inv,\n\
+             global {s_ty}* restrict out_data,\n\
+             uint batch,\n\
+             uint src_w,\n\
+             uint src_h,\n\
+             uint src_stride\n\
+         ) {{\n\
+             const uint OUT_H = {out_h}u;\n\
+             const uint OUT_W = {out_w}u;\n\
+             uint ox = get_global_id(0);\n\
+             uint oy = get_global_id(1);\n\
+             uint k = get_global_id(2);\n\
+             if (ox >= OUT_W || oy >= OUT_H || k >= batch) return;\n\
+             float u = (float)ox;\n\
+             float v = (float)oy;\n\
+             uint h0 = k * 18u;\n\
+             float inv_w0 = 1.0f / (h_inv[h0 + 6u] * u + h_inv[h0 + 7u] * v + h_inv[h0 + 8u]);\n\
+             float sx0 = (h_inv[h0 + 0u] * u + h_inv[h0 + 1u] * v + h_inv[h0 + 2u]) * inv_w0;\n\
+             float sy0 = (h_inv[h0 + 3u] * u + h_inv[h0 + 4u] * v + h_inv[h0 + 5u]) * inv_w0;\n\
+             int ix0 = (int)floor(sx0); int iy0 = (int)floor(sy0);\n\
+             float fx0 = sx0 - (float)ix0; float fy0 = sy0 - (float)iy0;\n\
+             float3 rgb_t = mix(\n\
+                 mix(sample_bayer_to_rgb(frame_t, ix0, iy0, src_w, src_h, src_stride),\n\
+                     sample_bayer_to_rgb(frame_t, ix0 + 1, iy0, src_w, src_h, src_stride), fx0),\n\
+                 mix(sample_bayer_to_rgb(frame_t, ix0, iy0 + 1, src_w, src_h, src_stride),\n\
+                     sample_bayer_to_rgb(frame_t, ix0 + 1, iy0 + 1, src_w, src_h, src_stride), fx0), fy0);\n\
+             \n\
+             uint h1 = h0 + 9u;\n\
+             float inv_w1 = 1.0f / (h_inv[h1 + 6u] * u + h_inv[h1 + 7u] * v + h_inv[h1 + 8u]);\n\
+             float sx1 = (h_inv[h1 + 0u] * u + h_inv[h1 + 1u] * v + h_inv[h1 + 2u]) * inv_w1;\n\
+             float sy1 = (h_inv[h1 + 3u] * u + h_inv[h1 + 4u] * v + h_inv[h1 + 5u]) * inv_w1;\n\
+             int ix1 = (int)floor(sx1); int iy1 = (int)floor(sy1);\n\
+             float fx1 = sx1 - (float)ix1; float fy1 = sy1 - (float)iy1;\n\
+             float3 rgb_p = mix(\n\
+                 mix(sample_bayer_to_rgb(frame_prev, ix1, iy1, src_w, src_h, src_stride),\n\
+                     sample_bayer_to_rgb(frame_prev, ix1 + 1, iy1, src_w, src_h, src_stride), fx1),\n\
+                 mix(sample_bayer_to_rgb(frame_prev, ix1, iy1 + 1, src_w, src_h, src_stride),\n\
+                     sample_bayer_to_rgb(frame_prev, ix1 + 1, iy1 + 1, src_w, src_h, src_stride), fx1), fy1);\n\
+             \n\
+             uint ob = (k * (OUT_H * OUT_W) + oy * OUT_W + ox) * 16u;\n\
+             out_data[ob + 0u] = ({s_ty})rgb_t.x;\n\
+             out_data[ob + 1u] = ({s_ty})rgb_t.y;\n\
+             out_data[ob + 2u] = ({s_ty})rgb_t.z;\n\
+             out_data[ob + 3u] = ({s_ty})rgb_p.x;\n\
+             out_data[ob + 4u] = ({s_ty})rgb_p.y;\n\
+             out_data[ob + 5u] = ({s_ty})rgb_p.z;\n\
+         }}"
+    );
+    Ok(EmittedKernelSource {
+        program_name: format!("{entry_symbol}_l0"),
+        arch: TargetArch::VulkanCoopMat,
+        file_ext: "cl".to_owned(),
+        entry_symbol,
+        source: src,
+        compile_flags: vec![
+            "-cl-std=CL2.0".to_owned(),
+            "-cl-ext=+cl_khr_fp16,+cl_intel_subgroups,+cl_intel_subgroups_short".to_owned(),
+        ],
+        launch_grid,
+        launch_block,
+        dynamic_smem_bytes: 0,
+        pdl_safe: true,
+    })
+}
+
+/// Exact CPU reference for `3×3` bilinear `BayerRG8` (`(0,0)=R`, `(0,1)=G`, `(1,0)=G`, `(1,1)=B`)
+/// demosaicing to packed `u8` BGR (`[H, W, 3]`), matching OpenCV `COLOR_BayerRGGB2BGR`.
+#[must_use]
+pub fn reference_bayer_rg8_to_bgr(bayer: &[u8], width: usize, height: usize) -> Vec<u8> {
+    assert!(width >= 4 && height >= 4 && bayer.len() == width * height);
+    let mut bgr = vec![0u8; width * height * 3];
+    for y in 0..height {
+        let cy = y.clamp(1, height - 2);
+        let rm = (cy - 1) * width;
+        let r0 = cy * width;
+        let rp = (cy + 1) * width;
+        for x in 0..width {
+            let cx = x.clamp(1, width - 2);
+            let xm = cx - 1;
+            let xp = cx + 1;
+            let center = u32::from(bayer[r0 + cx]);
+            let (red, green, blue) = match (cy & 1, cx & 1) {
+                (0, 0) => (
+                    center,
+                    (u32::from(bayer[rm + cx])
+                        + u32::from(bayer[rp + cx])
+                        + u32::from(bayer[r0 + xm])
+                        + u32::from(bayer[r0 + xp])
+                        + 2)
+                        >> 2,
+                    (u32::from(bayer[rm + xm])
+                        + u32::from(bayer[rm + xp])
+                        + u32::from(bayer[rp + xm])
+                        + u32::from(bayer[rp + xp])
+                        + 2)
+                        >> 2,
+                ),
+                (0, 1) => (
+                    (u32::from(bayer[r0 + xm]) + u32::from(bayer[r0 + xp]) + 1) >> 1,
+                    center,
+                    (u32::from(bayer[rm + cx]) + u32::from(bayer[rp + cx]) + 1) >> 1,
+                ),
+                (1, 0) => (
+                    (u32::from(bayer[rm + cx]) + u32::from(bayer[rp + cx]) + 1) >> 1,
+                    center,
+                    (u32::from(bayer[r0 + xm]) + u32::from(bayer[r0 + xp]) + 1) >> 1,
+                ),
+                _ => (
+                    (u32::from(bayer[rm + xm])
+                        + u32::from(bayer[rm + xp])
+                        + u32::from(bayer[rp + xm])
+                        + u32::from(bayer[rp + xp])
+                        + 2)
+                        >> 2,
+                    (u32::from(bayer[rm + cx])
+                        + u32::from(bayer[rp + cx])
+                        + u32::from(bayer[r0 + xm])
+                        + u32::from(bayer[r0 + xp])
+                        + 2)
+                        >> 2,
+                    center,
+                ),
+            };
+            let out_off = (y * width + x) * 3;
+            bgr[out_off] = blue as u8;
+            bgr[out_off + 1] = green as u8;
+            bgr[out_off + 2] = red as u8;
+        }
+    }
+    bgr
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -943,6 +1302,30 @@ mod tests {
             assert!(emitted.source.contains("cl_intel_subgroups"));
             assert!(emitted.source.contains(&emitted.entry_symbol));
             assert_eq!(emitted.file_ext, "cl");
+        }
+
+        let bayer_nv12 = emit_l0_bayer_rg8_to_nv12(1440, 1080, &nuc).expect("BayerRg8ToNv12");
+        assert!(bayer_nv12.source.contains("nv12_u32_idx"));
+        assert!(bayer_nv12.source.contains(&bayer_nv12.entry_symbol));
+
+        let bayer_warp = emit_l0_warp_projective_crop_bayer_rg8(64, 64, VisionDType::F16, &nuc)
+            .expect("WarpProjectiveCropBayerRg8");
+        assert!(bayer_warp.source.contains("demosaic_bayer_rg8_u8"));
+        assert!(bayer_warp.source.contains(&bayer_warp.entry_symbol));
+
+        // Verify constant RGGB pattern produces uniform BGR = (20, 100, 200)
+        let raw: Vec<u8> = (0..6)
+            .flat_map(|y| {
+                (0..8).map(move |x| match (y & 1, x & 1) {
+                    (0, 0) => 200,
+                    (1, 1) => 20,
+                    _ => 100,
+                })
+            })
+            .collect();
+        let bgr = reference_bayer_rg8_to_bgr(&raw, 8, 6);
+        for px in bgr.as_chunks::<3>().0 {
+            assert_eq!(px, &[20, 100, 200]);
         }
     }
 }
