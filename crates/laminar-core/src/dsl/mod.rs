@@ -42,7 +42,7 @@ use serde::{Deserialize, Serialize};
 
 pub use builder::{KernelBuilder, LamModuleBuilder};
 pub use codec::{CompanionNaming, CudaCodecTier, FormatCodec};
-pub use contract_ir::{ContractGeometry, ContractSpec};
+pub use contract_ir::{AbsVqVariant, ContractGeometry, ContractSpec};
 pub use cuda_modules::{STDLIB_CUDA_MODULES, emit_cuda_stdlib_module};
 pub use epilogue::{EpilogueContext, EpilogueOp, EpilogueRequirements};
 pub use ext::{CustomKernelOp, InlineTarget, PdlMode, SourceLoc};
