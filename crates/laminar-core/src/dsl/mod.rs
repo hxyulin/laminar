@@ -18,18 +18,24 @@ pub mod lower_contract_metal;
 pub mod lower_cpu;
 pub mod lower_cuda;
 pub mod lower_metal;
+pub mod lower_scan_cuda;
+pub mod lower_scan_metal;
 pub mod lower_tile_cuda;
 pub mod lower_tile_metal;
+pub mod lower_tiled_gemm_cuda;
+pub mod lower_tiled_gemm_metal;
 pub mod lower_vulkan;
 pub mod manifest;
 pub mod memory_model;
 pub mod presets;
 pub mod quant;
+pub mod scan_ir;
 pub mod schedule;
 pub mod spec;
 pub mod stdlib;
 pub mod tactic;
 pub mod tile_ir;
+pub mod tiled_gemm_ir;
 pub mod tune;
 
 use serde::{Deserialize, Serialize};
@@ -49,6 +55,7 @@ pub use memory_model::{
 };
 pub use presets::{PRESET_NAMES, all_presets, preset_by_name};
 pub use quant::{BlockQuantSpec, QuantFormat, ScaleDType, TileLayout};
+pub use scan_ir::{ScanExecMode, ScanKind, ScanSpec};
 pub use schedule::{
     CUDA_MAX_SMEM_BYTES, KReductionOrder, L2Swizzle, LoadPolicy, METAL_MAX_SMEM_BYTES, MmaInst,
     OccupancyContract, PdlPolicy, PdlTrigger, ReduceScope, StagingMode, TargetArch, TileSchedule,
@@ -68,6 +75,7 @@ pub use tile_ir::{
     IndexExpr, TileBinaryOp, TileDomain, TileExpr, TileMacroOp, TileParam, TileProgramSpec,
     TileReduceKind, TileStmt, TileStoreOp, TileUnaryOp, ValueKind,
 };
+pub use tiled_gemm_ir::{TiledGemmSpec, TiledGemmSwizzle};
 pub use tune::{
     KNOWN_SCHEDULE_FIELDS, KNOWN_TARGET_PROPS, TuneBinOp, TuneConstraint, TuneExpr, TuneParam,
     TuneSpace, TuneUnaryOp, TuneValue, lookup_target_prop, schedule_context_for,

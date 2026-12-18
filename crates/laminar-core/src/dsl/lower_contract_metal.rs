@@ -1077,7 +1077,7 @@ fn emit_tiled_gemm_metal(
 // Shared Metal MSL TileExpr Scalar Epilogue Emitter
 // =============================================================================
 
-fn emit_metal_epilogue_expr(
+pub(crate) fn emit_metal_epilogue_expr(
     expr: &TileExpr,
     acc_map: &BTreeMap<&str, &str>,
     buf_encs: &BTreeMap<&str, QuantEncoding>,

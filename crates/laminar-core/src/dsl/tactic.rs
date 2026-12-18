@@ -553,6 +553,117 @@ impl KernelContract {
                     }
                 }
             }
+            KernelBody::TiledGemmDesc(_) => {
+                if target.arch == TargetArch::Metal {
+                    let sg64 = KernelBuilder::from_program(clean.clone())
+                        .tiles(64, 64, 32)
+                        .tune_int("threads", [128, 256])
+                        .build();
+                    out.push(KernelTactic {
+                        id: "gemm_metal_sg64".to_owned(),
+                        rationale:
+                            "Apple Silicon 64x64x32 simdgroup_matrix sweep (128/256 threads)"
+                                .to_owned(),
+                        program: sg64,
+                        constraints: Vec::new(),
+                        default_params: BTreeMap::new(),
+                    });
+                    let sg32 = KernelBuilder::from_program(clean.clone())
+                        .tiles(32, 32, 16)
+                        .tune_int("threads", [64, 128])
+                        .build();
+                    out.push(KernelTactic {
+                        id: "gemm_metal_sg32".to_owned(),
+                        rationale: "Apple Silicon 32x32x16 small-tile simdgroup_matrix sweep"
+                            .to_owned(),
+                        program: sg32,
+                        constraints: Vec::new(),
+                        default_params: BTreeMap::new(),
+                    });
+                } else {
+                    let tc64 = KernelBuilder::from_program(clean.clone())
+                        .tiles(64, 64, 32)
+                        .pipeline(2, 0)
+                        .tune_int("threads", [128, 256])
+                        .tune_int("min_blocks", [1, 2])
+                        .build();
+                    out.push(KernelTactic {
+                        id: "gemm_tc_64x64".to_owned(),
+                        rationale: "CUDA 64x64x32 2-stage Tensor Core MMA sweep".to_owned(),
+                        program: tc64,
+                        constraints: Vec::new(),
+                        default_params: BTreeMap::new(),
+                    });
+                    let tc64x128 = KernelBuilder::from_program(clean.clone())
+                        .tiles(64, 128, 32)
+                        .pipeline(2, 0)
+                        .tune_int("threads", [256])
+                        .tune_int("min_blocks", [1, 2])
+                        .build();
+                    out.push(KernelTactic {
+                        id: "gemm_tc_64x128".to_owned(),
+                        rationale: "CUDA 64x128x32 2-stage Tensor Core MMA sweep".to_owned(),
+                        program: tc64x128,
+                        constraints: Vec::new(),
+                        default_params: BTreeMap::new(),
+                    });
+                    let tc128 = KernelBuilder::from_program(clean.clone())
+                        .tiles(128, 128, 32)
+                        .pipeline(2, 0)
+                        .tune_int("threads", [256])
+                        .tune_int("min_blocks", [1])
+                        .build();
+                    out.push(KernelTactic {
+                        id: "gemm_tc_128x128".to_owned(),
+                        rationale: "CUDA 128x128x32 2-stage Tensor Core MMA sweep".to_owned(),
+                        program: tc128,
+                        constraints: Vec::new(),
+                        default_params: BTreeMap::new(),
+                    });
+                }
+            }
+            KernelBody::Scan(_) => {
+                if target.arch == TargetArch::Metal {
+                    let sweep = KernelBuilder::from_program(clean.clone())
+                        .tune_int("threads", [64, 128, 256])
+                        .build();
+                    out.push(KernelTactic {
+                        id: "scan_metal_threads".to_owned(),
+                        rationale: "Apple Silicon scan threadgroup width sweep (64/128/256)"
+                            .to_owned(),
+                        program: sweep,
+                        constraints: Vec::new(),
+                        default_params: BTreeMap::new(),
+                    });
+                } else {
+                    let occ = KernelBuilder::from_program(clean.clone())
+                        .tune_int("threads", [128, 256, 512])
+                        .tune_int("min_blocks", [0, 2, 4])
+                        .build();
+                    out.push(KernelTactic {
+                        id: "scan_cuda_occ".to_owned(),
+                        rationale: "CUDA scan thread-block x occupancy sweep (128/256/512 threads)"
+                            .to_owned(),
+                        program: occ,
+                        constraints: Vec::new(),
+                        default_params: BTreeMap::new(),
+                    });
+                    if target.pdl_overlap {
+                        let pdl = KernelBuilder::from_program(clean.clone())
+                            .pdl(PdlTrigger::EarlyStage(0))
+                            .tune_int("threads", [128, 256])
+                            .tune_int("min_blocks", [0, 2, 4])
+                            .build();
+                        out.push(KernelTactic {
+                            id: "scan_cuda_pdl".to_owned(),
+                            rationale: "Blackwell/Hopper PDL weight-preload scan sweep".to_owned(),
+                            program: pdl,
+                            constraints: Vec::new(),
+                            default_params: BTreeMap::new(),
+                        });
+                    }
+                }
+            }
             _ => {}
         }
         out
@@ -586,7 +697,10 @@ impl KernelContract {
         let effective_tactics: Vec<KernelTactic> = if self.tactics.is_empty() {
             if matches!(
                 self.baseline.body,
-                KernelBody::TileProgram(_) | KernelBody::Contract(_)
+                KernelBody::TileProgram(_)
+                    | KernelBody::Contract(_)
+                    | KernelBody::TiledGemmDesc(_)
+                    | KernelBody::Scan(_)
             ) {
                 let mut auto = Self::auto_tactics_for(&self.baseline, target);
                 if self.baseline.tune_space.is_some() {

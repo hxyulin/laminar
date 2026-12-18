@@ -590,7 +590,9 @@ impl TileSchedule {
             | KernelBody::H256QuantB256f { .. }
             | KernelBody::MoeRouter { .. }
             | KernelBody::ArgmaxPartials { .. }
-            | KernelBody::Contract(_) => 0,
+            | KernelBody::Contract(_)
+            | KernelBody::Scan(_) => 0,
+            KernelBody::TiledGemmDesc(g) => g.estimated_smem_bytes(),
             KernelBody::Hint4XlGemm { .. } => 8192 + 512,
             KernelBody::Hint4XlMoe { is_down, .. } => {
                 if *is_down {
@@ -1218,7 +1220,11 @@ impl TileSchedule {
                 if matches!(s.reduce_scope, ReduceScope::Cluster { .. }) {
                     s.reduce_scope = ReduceScope::Block;
                 }
-                s.mma = if s.mma != MmaInst::None || matches!(body, KernelBody::TiledGemm { .. }) {
+                s.mma = if s.mma != MmaInst::None
+                    || matches!(
+                        body,
+                        KernelBody::TiledGemm { .. } | KernelBody::TiledGemmDesc(_)
+                    ) {
                     MmaInst::MetalSimdgroup8x8
                 } else {
                     MmaInst::None
@@ -1249,7 +1255,11 @@ impl TileSchedule {
                 if matches!(s.reduce_scope, ReduceScope::Cluster { .. }) {
                     s.reduce_scope = ReduceScope::Block;
                 }
-                s.mma = if s.mma != MmaInst::None || matches!(body, KernelBody::TiledGemm { .. }) {
+                s.mma = if s.mma != MmaInst::None
+                    || matches!(
+                        body,
+                        KernelBody::TiledGemm { .. } | KernelBody::TiledGemmDesc(_)
+                    ) {
                     MmaInst::VulkanCoopMat16x16
                 } else {
                     MmaInst::None
@@ -1694,6 +1704,12 @@ fn validate_body_structural(body: &KernelBody) -> anyhow::Result<()> {
         }
         KernelBody::Contract(contract) => {
             contract.validate()?;
+        }
+        KernelBody::TiledGemmDesc(gemm) => {
+            gemm.validate()?;
+        }
+        KernelBody::Scan(scan) => {
+            scan.validate()?;
         }
         KernelBody::Custom(custom) => {
             custom.validate_structural()?;

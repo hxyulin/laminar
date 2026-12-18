@@ -31,6 +31,7 @@ pub enum RecipeOpKind {
     MoeCombine,
     TileProgram,
     Contract,
+    Scan,
     Other,
 }
 
@@ -38,7 +39,7 @@ impl RecipeOpKind {
     #[must_use]
     pub fn from_body(body: &KernelBody) -> Self {
         match body {
-            KernelBody::TiledGemm { .. } => Self::TiledGemm,
+            KernelBody::TiledGemm { .. } | KernelBody::TiledGemmDesc(_) => Self::TiledGemm,
             KernelBody::QuantGemv { .. } => Self::QuantGemv,
             KernelBody::SwiGluFused { .. } => Self::SwiGluFused,
             KernelBody::AttentionDecode { .. } => Self::AttentionDecode,
@@ -47,6 +48,7 @@ impl RecipeOpKind {
             KernelBody::MoeCombine { .. } => Self::MoeCombine,
             KernelBody::TileProgram(_) => Self::TileProgram,
             KernelBody::Contract(_) => Self::Contract,
+            KernelBody::Scan(_) => Self::Scan,
             _ => Self::Other,
         }
     }
@@ -251,6 +253,8 @@ fn program_dims(body: &KernelBody) -> (usize, usize, usize) {
             } => (1, hidden, intermediate),
             ContractGeometry::TiledGemm { m, n, k } => (m, n, k),
         },
+        KernelBody::TiledGemmDesc(ref g) => (g.m, g.n, g.k),
+        KernelBody::Scan(ref s) => (s.nominal_rows, s.nominal_channels, s.kernel_size),
         _ => (0, 0, 0),
     }
 }
@@ -386,6 +390,15 @@ impl RecipeSet {
             .with_context(|| format!("failed to parse recipe JSON in `{}`", path.display()))
     }
 
+    /// Ergonomic alias for [`Self::from_file`] accepting any `AsRef<Path>` (for downstream
+    /// engines such as `siphon-kernels` loading a local `recipes.json`).
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be read or contains invalid JSON.
+    pub fn load_from_file(path: impl AsRef<Path>) -> Result<Self> {
+        Self::from_file(path.as_ref())
+    }
+
     /// Parse a JSON recipe set from a string.
     ///
     /// # Errors
@@ -467,6 +480,36 @@ impl RecipeSet {
         entry.schedule.apply(program);
         program.schedule = program.schedule.adapt_for_arch(&program.body, target.arch);
         Some(id)
+    }
+
+    /// Resolve and apply the best matching recipe to `program` for `arch`, returning `true`
+    /// if a recipe matched and was applied.
+    pub fn apply_to_program_for_arch(&self, program: &mut KernelProgram, arch: TargetArch) -> bool {
+        let target = TargetSpec::for_arch(arch);
+        self.apply_to_program(&target, program).is_some()
+    }
+
+    /// Resolve and apply matching recipes across a slice of `programs` for `arch`, returning
+    /// the number of programs updated.
+    pub fn apply_to_programs(&self, programs: &mut [KernelProgram], arch: TargetArch) -> usize {
+        let target = TargetSpec::for_arch(arch);
+        self.apply_to_programs_for_target(&target, programs)
+    }
+
+    /// Resolve and apply matching recipes across a slice of `programs` for `target`, returning
+    /// the number of programs updated.
+    pub fn apply_to_programs_for_target(
+        &self,
+        target: &TargetSpec,
+        programs: &mut [KernelProgram],
+    ) -> usize {
+        let mut applied = 0usize;
+        for prog in programs {
+            if self.apply_to_program(target, prog).is_some() {
+                applied += 1;
+            }
+        }
+        applied
     }
 
     /// Built-in hardware-verified recipe database derived from live MFU/BFU sweeps across
@@ -967,5 +1010,65 @@ mod tests {
 
         let rt = RecipeSet::from_json_str(&combined.to_json_pretty().unwrap()).unwrap();
         assert_eq!(rt.recipes.len(), combined.recipes.len());
+    }
+
+    #[test]
+    fn recipe_set_load_from_file_and_arch_batch_application() {
+        let dir = std::env::temp_dir().join(format!("laminar_recipe_api_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("recipes.json");
+
+        let mut recipes = RecipeSet::default();
+        recipes.upsert_entry(RecipeEntry {
+            id: "scan-sm120a-tuned".into(),
+            priority: 1000,
+            match_rule: RecipeMatch {
+                arch: Some(TargetArch::CudaSm120a),
+                op: Some(RecipeOpKind::Scan),
+                ..RecipeMatch::default()
+            },
+            schedule: ScheduleOverride {
+                block_threads: Some(512),
+                min_blocks_per_sm: Some(2),
+                ..ScheduleOverride::default()
+            },
+            notes: "Tuned scan schedule for sm_120a".into(),
+        });
+        recipes.upsert_entry(RecipeEntry {
+            id: "gemm-desc-sm120a-tuned".into(),
+            priority: 1000,
+            match_rule: RecipeMatch {
+                arch: Some(TargetArch::CudaSm120a),
+                op: Some(RecipeOpKind::TiledGemm),
+                kernel_name: Some("tiled_gemm_bf16_*".into()),
+                ..RecipeMatch::default()
+            },
+            schedule: ScheduleOverride {
+                tile_m: Some(128),
+                tile_n: Some(128),
+                tile_k: Some(32),
+                block_threads: Some(256),
+                ..ScheduleOverride::default()
+            },
+            notes: "Tuned TiledGemmDesc schedule for sm_120a".into(),
+        });
+        recipes.save_to_file(&path).unwrap();
+
+        let loaded = RecipeSet::load_from_file(&path).unwrap();
+        let mut gemm_progs =
+            crate::lang::parse_lam(include_str!("../../../stdlib/tiled_gemm_descriptors.lam"))
+                .unwrap();
+        let mut scan_progs =
+            crate::lang::parse_lam(include_str!("../../../stdlib/scan_descriptors.lam")).unwrap();
+
+        assert!(loaded.apply_to_program_for_arch(&mut gemm_progs[0], TargetArch::CudaSm120a));
+        assert_eq!(gemm_progs[0].schedule.tile_m, 128);
+        assert_eq!(gemm_progs[0].schedule.tile_n, 128);
+
+        let updated = loaded.apply_to_programs(&mut scan_progs, TargetArch::CudaSm120a);
+        assert_eq!(updated, scan_progs.len());
+        assert_eq!(scan_progs[0].schedule.block_threads, 512);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -17,8 +17,10 @@ use crate::{
         epilogue::EpilogueOp,
         ext::CustomKernelOp,
         lower_cpu, lower_cuda, lower_metal, lower_vulkan,
+        scan_ir::ScanSpec,
         schedule::{TargetArch, TileSchedule},
         tile_ir::TileProgramSpec,
+        tiled_gemm_ir::TiledGemmSpec,
         tune::TuneSpace,
     },
     graph::PointwiseStep,
@@ -812,6 +814,12 @@ pub enum KernelBody {
     /// Composable Contraction IR (`DenseGemv`, `GroupedMoeGateUp`, `GroupedMoeDownCombine`, `TiledGemm`)
     /// with pluggable [`crate::dsl::codec::FormatCodec`] and shared [`crate::dsl::tile_ir::TileExpr`] epilogue DAG.
     Contract(ContractSpec),
+    /// Composable Tensor Core / `simdgroup_matrix` Tiled GEMM IR with pluggable [`crate::dsl::codec::FormatCodec`]
+    /// and shared [`crate::dsl::tile_ir::TileExpr`] epilogue DAG.
+    TiledGemmDesc(TiledGemmSpec),
+    /// Composable Causal / Dilated Conv1D & Linear-Recurrence Scan IR with exact C ABI preservation
+    /// and shared [`crate::dsl::tile_ir::TileExpr`] epilogue DAG.
+    Scan(ScanSpec),
     /// Open extension operator carrying typed per-backend inline intrinsics while inheriting
     /// all DSL safety contracts (PDL `__restrict__` hygiene, `__launch_bounds__`, validation).
     Custom(CustomKernelOp),
@@ -858,6 +866,8 @@ impl KernelBody {
             Self::ArgmaxPartials { .. } => "argmax_partials",
             Self::TileProgram(_) => "tile_program",
             Self::Contract(_) => "contract",
+            Self::TiledGemmDesc(_) => "tiled_gemm_desc",
+            Self::Scan(_) => "scan",
             Self::Custom(_) => "custom",
         }
     }
@@ -901,6 +911,8 @@ impl KernelBody {
             Self::AdamWStep { param_enc, .. } => *param_enc,
             Self::TileProgram(tp) => tp.primary_encoding(),
             Self::Contract(c) => c.weight_enc,
+            Self::TiledGemmDesc(g) => g.weight_enc,
+            Self::Scan(s) => s.primary_encoding(),
             Self::Custom(custom) => custom.primary_encoding(),
         }
     }
@@ -1012,6 +1024,12 @@ impl KernelProgram {
             }
             KernelBody::Contract(c) => {
                 out.extend(c.read_only_param_names());
+            }
+            KernelBody::TiledGemmDesc(g) => {
+                out.extend(g.read_only_param_names());
+            }
+            KernelBody::Scan(s) => {
+                out.extend(s.read_only_param_names());
             }
             KernelBody::Custom(custom) => {
                 for arg in &custom.args {

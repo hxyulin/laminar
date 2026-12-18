@@ -1,0 +1,78 @@
+#[doc("Composable Scan IR depthwise causal conv1d + SiLU (K=4, dilation=1, stateful decode/prefill scan, portable CUDA + Metal).")]
+#[pdl(wait_after_preload = false, trigger = early_stage(0))]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel scan_gdn_conv1d_silu(
+    act x: bf16,
+    weight weight: bf16,
+    state conv_state: bf16,
+    out out: bf16,
+    param rows: i32,
+    param channels: i32,
+) {
+    scan causal_conv1d(
+        kernel_size = 4,
+        nominal_channels = 6144,
+        channels = channels,
+        rows = rows,
+        input = x,
+        weight = weight,
+        state = conv_state,
+        output = out,
+    ) {
+        epilogue {
+            silu(acc)
+        }
+    }
+}
+
+#[doc("Composable Scan IR dilated causal conv1d + gated residual add (K=4, dilation=3, PLE style, portable CUDA + Metal).")]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel scan_ple_dilated_conv_add(
+    out hidden_states: bf16,
+    weight gated_value: bf16,
+    weight x_normed: bf16,
+    weight weight: bf16,
+    out conv_state: bf16,
+    param rows: i32,
+    param channels: i32,
+) {
+    scan causal_conv1d(
+        kernel_size = 4,
+        dilation = 3,
+        nominal_channels = 8192,
+        channels = channels,
+        rows = rows,
+        input = x_normed,
+        weight = weight,
+        state = conv_state,
+        output = hidden_states,
+    ) {
+        epilogue {
+            load_scalar(hidden_states, elem) + load_scalar(gated_value, elem) + silu(acc)
+        }
+    }
+}
+
+#[doc("Composable Scan IR first-order linear state-decay recurrence (h_t = decay_t * h_{t-1} + x_t, portable CUDA + Metal).")]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel scan_linear_decay_f32(
+    act x: f32,
+    act decay: f32,
+    state state: f32,
+    out out: f32,
+    param rows: i32,
+    param channels: i32,
+) {
+    scan linear_recurrence(
+        channels = channels,
+        rows = rows,
+        input = x,
+        decay = decay,
+        state = state,
+        output = out,
+    ) {
+        epilogue {
+            acc
+        }
+    }
+}

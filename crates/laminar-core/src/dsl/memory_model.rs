@@ -485,9 +485,47 @@ pub fn verify_program_memory_model(
             let (model, ops) = synthesize_tile_program_memory_model(tp, sched.block_threads);
             model.verify(&ops)
         }
-        KernelBody::Contract(_) => {
-            // Zero-SMEM register-resident contractions have no shared-memory hazards.
+        KernelBody::Contract(_) | KernelBody::Scan(_) => {
+            // Zero-SMEM register-resident contractions and scans have no shared-memory hazards.
             Ok(())
+        }
+        KernelBody::TiledGemmDesc(g) => {
+            let mut m = CtaMemoryModel::new();
+            let smem_half = (g.estimated_smem_bytes() / 2).max(1024);
+            let a_tile = m.add_region("a_smem", 0, smem_half);
+            let b_tile = m.add_region("b_smem", smem_half, smem_half);
+            let ops = vec![SyncOp::Loop {
+                label: "tiled_gemm_desc_k_loop".to_owned(),
+                body: vec![
+                    SyncOp::Access(SharedAccess {
+                        label: "stage_a".to_owned(),
+                        region: a_tile,
+                        kind: AccessKind::Write,
+                        scope: AccessScope::CrossWarp,
+                    }),
+                    SyncOp::Access(SharedAccess {
+                        label: "stage_b".to_owned(),
+                        region: b_tile,
+                        kind: AccessKind::Write,
+                        scope: AccessScope::CrossWarp,
+                    }),
+                    SyncOp::CtaBarrier,
+                    SyncOp::Access(SharedAccess {
+                        label: "mma_a".to_owned(),
+                        region: a_tile,
+                        kind: AccessKind::Read,
+                        scope: AccessScope::CrossWarp,
+                    }),
+                    SyncOp::Access(SharedAccess {
+                        label: "mma_b".to_owned(),
+                        region: b_tile,
+                        kind: AccessKind::Read,
+                        scope: AccessScope::CrossWarp,
+                    }),
+                    SyncOp::CtaBarrier,
+                ],
+            }];
+            m.verify(&ops)
         }
         KernelBody::Custom(custom) => {
             let sym = custom.op_name.as_str();

@@ -628,6 +628,12 @@ fn emit_metal_body(
         KernelBody::Contract(c) => {
             super::lower_contract_metal::emit_contract_metal(src, entry_symbol, c, program)
         }
+        KernelBody::TiledGemmDesc(g) => {
+            super::lower_tiled_gemm_metal::emit_tiled_gemm_desc_metal(src, entry_symbol, g, program)
+        }
+        KernelBody::Scan(s) => {
+            super::lower_scan_metal::emit_scan_metal(src, entry_symbol, s, program)
+        }
         KernelBody::Custom(custom) => {
             if custom.resolve_target(TargetArch::Metal).is_none()
                 && let Some(fallback) = &custom.fallback_op

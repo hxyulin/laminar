@@ -9,10 +9,10 @@ use crate::dsl::{
     ArgRole, BlockQuantSpec, ContractGeometry, ContractSpec, CustomKernelOp, EpilogueOp, IndexExpr,
     InlineTarget, KReductionOrder, KernelArgSpec, KernelBody, KernelProgram, L2Swizzle, LoadPolicy,
     MemLayout, MmaInst, OccupancyContract, PdlMode, PdlPolicy, PdlTrigger, QuantEncoding,
-    QuantFormat, ReduceScope, SourceLoc, StagingMode, TileBinaryOp, TileDomain, TileExpr,
-    TileParam, TileProgramSpec, TileReduceKind, TileSchedule, TileStmt, TileStoreOp, TileUnaryOp,
-    TuneBinOp, TuneConstraint, TuneExpr, TuneParam, TuneSpace, TuneUnaryOp, TuneValue,
-    WarpSpecialize,
+    QuantFormat, ReduceScope, ScanExecMode, ScanKind, ScanSpec, SourceLoc, StagingMode,
+    TileBinaryOp, TileDomain, TileExpr, TileParam, TileProgramSpec, TileReduceKind, TileSchedule,
+    TileStmt, TileStoreOp, TileUnaryOp, TiledGemmSpec, TiledGemmSwizzle, TuneBinOp, TuneConstraint,
+    TuneExpr, TuneParam, TuneSpace, TuneUnaryOp, TuneValue, WarpSpecialize,
 };
 
 use super::{
@@ -411,6 +411,8 @@ impl Parser {
         let mut op_body: Option<KernelBody> = None;
         let mut tile_program_body: Option<(TileDomain, Vec<TileStmt>)> = None;
         let mut contract_body: Option<ContractSpec> = None;
+        let mut tiled_gemm_body: Option<TiledGemmSpec> = None;
+        let mut scan_body: Option<ScanSpec> = None;
         let mut fallback_op: Option<Box<KernelBody>> = None;
         let mut grid_exprs: Option<[DimExpr; 3]> = None;
         let mut smem: Option<usize> = None;
@@ -454,6 +456,24 @@ impl Parser {
                         ));
                     }
                     contract_body = Some(self.parse_contract_block(&scalar_name_set)?);
+                }
+                "tiled_gemm" => {
+                    if tiled_gemm_body.is_some() {
+                        return Err(ParseError::new(
+                            kw_span,
+                            format!("duplicate `tiled_gemm` block in kernel `{name}`"),
+                        ));
+                    }
+                    tiled_gemm_body = Some(self.parse_tiled_gemm_block(&scalar_name_set)?);
+                }
+                "scan" => {
+                    if scan_body.is_some() {
+                        return Err(ParseError::new(
+                            kw_span,
+                            format!("duplicate `scan` block in kernel `{name}`"),
+                        ));
+                    }
+                    scan_body = Some(self.parse_scan_block(&scalar_name_set)?);
                 }
                 "fallback" => {
                     let (next_kw, next_span) = self.expect_ident("`op` after `fallback`")?;
@@ -567,6 +587,133 @@ impl Parser {
             }
         }
         self.expect(&TokenKind::RBrace)?;
+
+        if let Some(mut spec) = tiled_gemm_body {
+            if op_body.is_some()
+                || tile_program_body.is_some()
+                || contract_body.is_some()
+                || scan_body.is_some()
+                || !targets.is_empty()
+                || !uses_preludes.is_empty()
+            {
+                return Err(ParseError::new(
+                    kernel_span,
+                    format!(
+                        "kernel `{name}` cannot combine `tiled_gemm` with `op`, `tile_program`, `contract`, `scan`, `uses`, or `intrinsic` blocks"
+                    ),
+                ));
+            }
+            let mut extra_params = Vec::with_capacity(raw_order.len());
+            let mut ai = 0usize;
+            let mut si = 0usize;
+            for &is_arg in &raw_order {
+                if is_arg {
+                    let a = &args[ai];
+                    extra_params.push(TileParam::Buffer {
+                        name: a.name.clone(),
+                        role: a.role,
+                        encoding: a.encoding,
+                        read_only: a.read_only,
+                        layout: a.layout,
+                        shape: a.shape.clone(),
+                    });
+                    ai += 1;
+                } else {
+                    let (ty, pname) = &scalar_params[si];
+                    let enc = c_scalar_to_quant_encoding(ty, kernel_span)?;
+                    extra_params.push(TileParam::Scalar {
+                        name: pname.clone(),
+                        encoding: enc,
+                    });
+                    si += 1;
+                }
+            }
+            spec.extra_params = extra_params;
+            let schedule = if let Some((sched, _, _)) = schedule_parsed {
+                sched
+            } else {
+                let mut s = spec.default_schedule();
+                if let Some(pdl) = attrs.pdl {
+                    s.pdl = pdl;
+                }
+                if let Some(occ) = attrs.occupancy {
+                    s.occupancy = occ;
+                }
+                s
+            };
+            return Ok(KernelProgram {
+                name,
+                entry_symbol: attrs.entry,
+                body: KernelBody::TiledGemmDesc(spec),
+                schedule,
+                epilogue: epilogue.unwrap_or_default(),
+                tune_space,
+                description: attrs.doc.unwrap_or_default(),
+            });
+        }
+
+        if let Some(mut spec) = scan_body {
+            if op_body.is_some()
+                || tile_program_body.is_some()
+                || contract_body.is_some()
+                || !targets.is_empty()
+                || !uses_preludes.is_empty()
+            {
+                return Err(ParseError::new(
+                    kernel_span,
+                    format!(
+                        "kernel `{name}` cannot combine `scan` with `op`, `tile_program`, `contract`, `uses`, or `intrinsic` blocks"
+                    ),
+                ));
+            }
+            let mut scan_params = Vec::with_capacity(raw_order.len());
+            let mut ai = 0usize;
+            let mut si = 0usize;
+            for &is_arg in &raw_order {
+                if is_arg {
+                    let a = &args[ai];
+                    scan_params.push(TileParam::Buffer {
+                        name: a.name.clone(),
+                        role: a.role,
+                        encoding: a.encoding,
+                        read_only: a.read_only,
+                        layout: a.layout,
+                        shape: a.shape.clone(),
+                    });
+                    ai += 1;
+                } else {
+                    let (ty, pname) = &scalar_params[si];
+                    let enc = c_scalar_to_quant_encoding(ty, kernel_span)?;
+                    scan_params.push(TileParam::Scalar {
+                        name: pname.clone(),
+                        encoding: enc,
+                    });
+                    si += 1;
+                }
+            }
+            spec.params = scan_params;
+            let schedule = if let Some((sched, _, _)) = schedule_parsed {
+                sched
+            } else {
+                let mut s = spec.default_schedule();
+                if let Some(pdl) = attrs.pdl {
+                    s.pdl = pdl;
+                }
+                if let Some(occ) = attrs.occupancy {
+                    s.occupancy = occ;
+                }
+                s
+            };
+            return Ok(KernelProgram {
+                name,
+                entry_symbol: attrs.entry,
+                body: KernelBody::Scan(spec),
+                schedule,
+                epilogue: epilogue.unwrap_or_default(),
+                tune_space,
+                description: attrs.doc.unwrap_or_default(),
+            });
+        }
 
         if let Some(mut spec) = contract_body {
             if op_body.is_some()
@@ -4681,6 +4828,452 @@ impl Parser {
             out_enc,
             round_expert,
             extra_params: Vec::new(),
+            epilogue: epilogue_expr,
+        })
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Parses composable `tiled_gemm(...) { epilogue { <TileExpr> } }` blocks."
+    )]
+    fn parse_tiled_gemm_block(
+        &mut self,
+        scalar_params: &std::collections::BTreeSet<String>,
+    ) -> Result<TiledGemmSpec, ParseError> {
+        let block_span = self.peek().span;
+        self.expect(&TokenKind::LParen)?;
+
+        let mut m: Option<usize> = None;
+        let mut n: Option<usize> = None;
+        let mut k: Option<usize> = None;
+        let mut bm: Option<u32> = None;
+        let mut bn: Option<u32> = None;
+        let mut bk: Option<u32> = None;
+        let mut weight_enc: Option<QuantEncoding> = None;
+        let mut act_enc: Option<QuantEncoding> = None;
+        let mut out_enc: Option<QuantEncoding> = None;
+        let mut stages: Option<u32> = None;
+        let mut swizzle: Option<TiledGemmSwizzle> = None;
+        let mut trans_a: Option<bool> = None;
+        let mut trans_b: Option<bool> = None;
+        let mut accumulate: Option<bool> = None;
+        let mut interleaved_scales: Option<bool> = None;
+
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("tiled_gemm parameter name")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "m" => set_once(&mut m, self.expect_usize("m")?, "m", fspan)?,
+                "n" => set_once(&mut n, self.expect_usize("n")?, "n", fspan)?,
+                "k" => set_once(&mut k, self.expect_usize("k")?, "k", fspan)?,
+                "tile" => {
+                    self.expect(&TokenKind::LParen)?;
+                    let t_m = self.expect_u32("tile.bm")?;
+                    self.expect(&TokenKind::Comma)?;
+                    let t_n = self.expect_u32("tile.bn")?;
+                    self.expect(&TokenKind::Comma)?;
+                    let t_k = self.expect_u32("tile.bk")?;
+                    if self.at(&TokenKind::Comma) {
+                        self.bump();
+                    }
+                    self.expect(&TokenKind::RParen)?;
+                    set_once(&mut bm, t_m, "bm", fspan)?;
+                    set_once(&mut bn, t_n, "bn", fspan)?;
+                    set_once(&mut bk, t_k, "bk", fspan)?;
+                }
+                "bm" => set_once(&mut bm, self.expect_u32("bm")?, "bm", fspan)?,
+                "bn" => set_once(&mut bn, self.expect_u32("bn")?, "bn", fspan)?,
+                "bk" => set_once(&mut bk, self.expect_u32("bk")?, "bk", fspan)?,
+                "weight" => set_once(&mut weight_enc, self.expect_encoding()?, "weight", fspan)?,
+                "act" => set_once(&mut act_enc, self.expect_encoding()?, "act", fspan)?,
+                "out" => set_once(&mut out_enc, self.expect_encoding()?, "out", fspan)?,
+                "stages" => set_once(&mut stages, self.expect_u32("stages")?, "stages", fspan)?,
+                "swizzle" => {
+                    let (sw, sw_span) = self.expect_ident("swizzle mode")?;
+                    let parsed = match sw.as_str() {
+                        "none" => TiledGemmSwizzle::None,
+                        "xor_128b" => TiledGemmSwizzle::Xor128B,
+                        "pad_16b" => TiledGemmSwizzle::Pad16B,
+                        "l2_raster" => TiledGemmSwizzle::L2Raster,
+                        other => {
+                            return Err(ParseError::new(
+                                sw_span,
+                                format!(
+                                    "unknown swizzle `{other}`; expected `none`, `xor_128b`, `pad_16b`, or `l2_raster`"
+                                ),
+                            ));
+                        }
+                    };
+                    set_once(&mut swizzle, parsed, "swizzle", fspan)?;
+                }
+                "trans_a" => {
+                    set_once(&mut trans_a, self.expect_bool("trans_a")?, "trans_a", fspan)?;
+                }
+                "trans_b" => {
+                    set_once(&mut trans_b, self.expect_bool("trans_b")?, "trans_b", fspan)?;
+                }
+                "accumulate" => set_once(
+                    &mut accumulate,
+                    self.expect_bool("accumulate")?,
+                    "accumulate",
+                    fspan,
+                )?,
+                "interleaved_scales" => set_once(
+                    &mut interleaved_scales,
+                    self.expect_bool("interleaved_scales")?,
+                    "interleaved_scales",
+                    fspan,
+                )?,
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `tiled_gemm` parameter `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+
+        let mut epilogue_expr: Option<TileExpr> = None;
+        if self.at(&TokenKind::LBrace) {
+            self.bump();
+            while !self.at(&TokenKind::RBrace) {
+                let (kw, kw_span) = self.expect_ident("`epilogue` inside `tiled_gemm { ... }`")?;
+                if kw != "epilogue" {
+                    return Err(ParseError::new(
+                        kw_span,
+                        format!(
+                            "unexpected member `{kw}` in `tiled_gemm` block; expected `epilogue`"
+                        ),
+                    ));
+                }
+                if epilogue_expr.is_some() {
+                    return Err(ParseError::new(
+                        kw_span,
+                        "duplicate `epilogue` block inside `tiled_gemm`",
+                    ));
+                }
+                self.expect(&TokenKind::LBrace)?;
+                let mut local_vars = std::collections::BTreeSet::new();
+                local_vars.insert("acc".to_owned());
+                local_vars.insert("outer_scale".to_owned());
+                let empty_loops = std::collections::BTreeSet::new();
+                let expr = self.parse_tile_expr(scalar_params, &local_vars, &empty_loops)?;
+                if self.at(&TokenKind::Semi) {
+                    self.bump();
+                }
+                self.expect(&TokenKind::RBrace)?;
+                epilogue_expr = Some(expr);
+            }
+            self.expect(&TokenKind::RBrace)?;
+        } else {
+            self.expect(&TokenKind::Semi)?;
+        }
+
+        let weight_enc = require_field(weight_enc, "weight", "tiled_gemm", block_span)?;
+        Ok(TiledGemmSpec {
+            m: require_field(m, "m", "tiled_gemm", block_span)?,
+            n: require_field(n, "n", "tiled_gemm", block_span)?,
+            k: require_field(k, "k", "tiled_gemm", block_span)?,
+            bm: bm.unwrap_or(64),
+            bn: bn.unwrap_or(64),
+            bk: bk.unwrap_or(32),
+            weight_enc,
+            act_enc: act_enc.unwrap_or(QuantEncoding::Bf16),
+            out_enc: out_enc.unwrap_or(QuantEncoding::Bf16),
+            stages: stages.unwrap_or(2),
+            swizzle: swizzle.unwrap_or_default(),
+            trans_a: trans_a.unwrap_or(false),
+            trans_b: trans_b.unwrap_or(true),
+            accumulate: accumulate.unwrap_or(false),
+            interleaved_scales: interleaved_scales.unwrap_or(false),
+            extra_params: Vec::new(),
+            epilogue: epilogue_expr,
+        })
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Parses composable `scan <kind>(...) { epilogue { <TileExpr> } }` blocks."
+    )]
+    fn parse_scan_block(
+        &mut self,
+        scalar_params: &std::collections::BTreeSet<String>,
+    ) -> Result<ScanSpec, ParseError> {
+        let (kind_kw, kind_span) =
+            self.expect_ident("scan kind (`causal_conv1d` or `linear_recurrence`)")?;
+        let kind = match kind_kw.as_str() {
+            "causal_conv1d" => ScanKind::CausalConv1d,
+            "linear_recurrence" => ScanKind::LinearRecurrence,
+            other => {
+                return Err(ParseError::new(
+                    kind_span,
+                    format!(
+                        "unknown scan kind `{other}`; expected `causal_conv1d` or `linear_recurrence`"
+                    ),
+                ));
+            }
+        };
+        self.expect(&TokenKind::LParen)?;
+
+        let mut mode: Option<ScanExecMode> = None;
+        let mut kernel_size: Option<usize> = None;
+        let mut dilation: Option<usize> = None;
+        let mut nominal_channels: Option<usize> = None;
+        let mut nominal_rows: Option<usize> = None;
+        let mut input_buf: Option<String> = None;
+        let mut weight_buf: Option<String> = None;
+        let mut decay_buf: Option<String> = None;
+        let mut state_buf: Option<String> = None;
+        let mut output_buf: Option<String> = None;
+        let mut hist_buf: Option<String> = None;
+        let mut ptrs_buf: Option<String> = None;
+        let mut slot_ids_buf: Option<String> = None;
+        let mut branch_parent_buf: Option<String> = None;
+        let mut channels_param: Option<String> = None;
+        let mut rows_param: Option<String> = None;
+        let mut batch_param: Option<String> = None;
+        let mut window_param: Option<String> = None;
+
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("scan parameter name")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "mode" => {
+                    let (mkw, mspan) = self.expect_ident("scan mode")?;
+                    let parsed = match mkw.as_str() {
+                        "sequential" => ScanExecMode::Sequential,
+                        "parallel" => {
+                            let rpb = if self.at(&TokenKind::LParen) {
+                                self.bump();
+                                let v = self.expect_u32("rows_per_block")?;
+                                self.expect(&TokenKind::RParen)?;
+                                v
+                            } else {
+                                32
+                            };
+                            ScanExecMode::Parallel {
+                                rows_per_block: rpb,
+                            }
+                        }
+                        "update_state" => ScanExecMode::UpdateStateOnly,
+                        "verify_history" => ScanExecMode::VerifyHistory,
+                        "batch_indirect" => {
+                            let by = if self.at(&TokenKind::LParen) {
+                                self.bump();
+                                let (axis, aspan) = self.expect_ident("batch axis (`y` or `x`)")?;
+                                self.expect(&TokenKind::RParen)?;
+                                match axis.as_str() {
+                                    "y" => true,
+                                    "x" => false,
+                                    other => {
+                                        return Err(ParseError::new(
+                                            aspan,
+                                            format!("expected `x` or `y`, found `{other}`"),
+                                        ));
+                                    }
+                                }
+                            } else {
+                                true
+                            };
+                            ScanExecMode::BatchIndirect { batch_on_y: by }
+                        }
+                        "batch_verify_indirect" => {
+                            let by = if self.at(&TokenKind::LParen) {
+                                self.bump();
+                                let (axis, aspan) = self.expect_ident("batch axis (`y` or `x`)")?;
+                                self.expect(&TokenKind::RParen)?;
+                                match axis.as_str() {
+                                    "y" => true,
+                                    "x" => false,
+                                    other => {
+                                        return Err(ParseError::new(
+                                            aspan,
+                                            format!("expected `x` or `y`, found `{other}`"),
+                                        ));
+                                    }
+                                }
+                            } else {
+                                true
+                            };
+                            ScanExecMode::BatchVerifyIndirect { batch_on_y: by }
+                        }
+                        other => {
+                            return Err(ParseError::new(
+                                mspan,
+                                format!("unknown scan mode `{other}`"),
+                            ));
+                        }
+                    };
+                    set_once(&mut mode, parsed, "mode", fspan)?;
+                }
+                "kernel_size" => set_once(
+                    &mut kernel_size,
+                    self.expect_usize("kernel_size")?,
+                    "kernel_size",
+                    fspan,
+                )?,
+                "dilation" => set_once(
+                    &mut dilation,
+                    self.expect_usize("dilation")?,
+                    "dilation",
+                    fspan,
+                )?,
+                "nominal_channels" => set_once(
+                    &mut nominal_channels,
+                    self.expect_usize("nominal_channels")?,
+                    "nominal_channels",
+                    fspan,
+                )?,
+                "nominal_rows" => set_once(
+                    &mut nominal_rows,
+                    self.expect_usize("nominal_rows")?,
+                    "nominal_rows",
+                    fspan,
+                )?,
+                "input" => set_once(
+                    &mut input_buf,
+                    self.expect_ident("input")?.0,
+                    "input",
+                    fspan,
+                )?,
+                "weight" => {
+                    set_once(
+                        &mut weight_buf,
+                        self.expect_ident("weight")?.0,
+                        "weight",
+                        fspan,
+                    )?;
+                }
+                "decay" => set_once(
+                    &mut decay_buf,
+                    self.expect_ident("decay")?.0,
+                    "decay",
+                    fspan,
+                )?,
+                "state" => set_once(
+                    &mut state_buf,
+                    self.expect_ident("state")?.0,
+                    "state",
+                    fspan,
+                )?,
+                "output" => {
+                    set_once(
+                        &mut output_buf,
+                        self.expect_ident("output")?.0,
+                        "output",
+                        fspan,
+                    )?;
+                }
+                "hist" => set_once(&mut hist_buf, self.expect_ident("hist")?.0, "hist", fspan)?,
+                "ptrs" => set_once(&mut ptrs_buf, self.expect_ident("ptrs")?.0, "ptrs", fspan)?,
+                "slot_ids" => set_once(
+                    &mut slot_ids_buf,
+                    self.expect_ident("slot_ids")?.0,
+                    "slot_ids",
+                    fspan,
+                )?,
+                "branch_parent" => set_once(
+                    &mut branch_parent_buf,
+                    self.expect_ident("branch_parent")?.0,
+                    "branch_parent",
+                    fspan,
+                )?,
+                "channels" => set_once(
+                    &mut channels_param,
+                    self.expect_ident("channels")?.0,
+                    "channels",
+                    fspan,
+                )?,
+                "rows" => set_once(&mut rows_param, self.expect_ident("rows")?.0, "rows", fspan)?,
+                "batch" => {
+                    set_once(
+                        &mut batch_param,
+                        self.expect_ident("batch")?.0,
+                        "batch",
+                        fspan,
+                    )?;
+                }
+                "window" => set_once(
+                    &mut window_param,
+                    self.expect_ident("window")?.0,
+                    "window",
+                    fspan,
+                )?,
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `scan {kind_kw}` parameter `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+
+        let mut epilogue_expr: Option<TileExpr> = None;
+        if self.at(&TokenKind::LBrace) {
+            self.bump();
+            while !self.at(&TokenKind::RBrace) {
+                let (kw, kw_span) = self.expect_ident("`epilogue` inside `scan { ... }`")?;
+                if kw != "epilogue" {
+                    return Err(ParseError::new(
+                        kw_span,
+                        format!("unexpected member `{kw}` in `scan` block; expected `epilogue`"),
+                    ));
+                }
+                if epilogue_expr.is_some() {
+                    return Err(ParseError::new(
+                        kw_span,
+                        "duplicate `epilogue` block inside `scan`",
+                    ));
+                }
+                self.expect(&TokenKind::LBrace)?;
+                let mut local_vars = std::collections::BTreeSet::new();
+                local_vars.insert("acc".to_owned());
+                let empty_loops = std::collections::BTreeSet::new();
+                let expr = self.parse_tile_expr(scalar_params, &local_vars, &empty_loops)?;
+                if self.at(&TokenKind::Semi) {
+                    self.bump();
+                }
+                self.expect(&TokenKind::RBrace)?;
+                epilogue_expr = Some(expr);
+            }
+            self.expect(&TokenKind::RBrace)?;
+        } else {
+            self.expect(&TokenKind::Semi)?;
+        }
+
+        Ok(ScanSpec {
+            params: Vec::new(),
+            kind,
+            mode: mode.unwrap_or_default(),
+            kernel_size: kernel_size.unwrap_or(if kind == ScanKind::CausalConv1d { 4 } else { 1 }),
+            dilation: dilation.unwrap_or(1),
+            nominal_channels: nominal_channels.unwrap_or(2048),
+            nominal_rows: nominal_rows.unwrap_or(1),
+            input_buf: require_field(input_buf, "input", "scan", kind_span)?,
+            weight_buf,
+            decay_buf,
+            state_buf,
+            output_buf,
+            hist_buf,
+            ptrs_buf,
+            slot_ids_buf,
+            branch_parent_buf,
+            channels_param: require_field(channels_param, "channels", "scan", kind_span)?,
+            rows_param,
+            batch_param,
+            window_param,
             epilogue: epilogue_expr,
         })
     }

@@ -471,6 +471,8 @@ fn emit_metal_host_module(
             KernelBody::Custom(custom) => Some(custom.args.clone()),
             KernelBody::TileProgram(tp) => Some(tp.to_cuda_abi().0),
             KernelBody::Contract(c) => Some(c.to_cuda_abi().0),
+            KernelBody::TiledGemmDesc(g) => Some(g.to_cuda_abi().0),
+            KernelBody::Scan(s) => Some(s.to_cuda_abi().0),
             _ => None,
         };
         if let Some(args) = metal_buf_args {
@@ -655,6 +657,8 @@ fn kernel_cuda_abi(
     match &k.body {
         KernelBody::TileProgram(tp) => Some(tp.to_cuda_abi()),
         KernelBody::Contract(c) => Some(c.to_cuda_abi()),
+        KernelBody::TiledGemmDesc(g) => Some(g.to_cuda_abi()),
+        KernelBody::Scan(s) => Some(s.to_cuda_abi()),
         KernelBody::Custom(c) => Some((
             c.args.clone(),
             c.scalar_params.clone(),

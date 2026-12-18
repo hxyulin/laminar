@@ -1613,6 +1613,60 @@ fn workload_for_body(
                 extra_reduce_us: 0.2,
             }
         }
+        KernelBody::TiledGemmDesc(g) => {
+            let bm = schedule.tile_m.max(16);
+            let bn = schedule.tile_n.max(16);
+            let gx = (g.n as u32).div_ceil(bn).max(1);
+            let gy = (g.m as u32).div_ceil(bm).max(1);
+            let a_bytes = (g.m as u64).saturating_mul(g.act_enc.payload_row_bytes(g.k) as u64);
+            let b_bytes = (g.n as u64).saturating_mul(g.weight_enc.payload_row_bytes(g.k) as u64);
+            let c_bytes = (g.m as u64).saturating_mul(g.out_enc.payload_row_bytes(g.n) as u64);
+            let flops = (g.m as u64)
+                .saturating_mul(g.n as u64)
+                .saturating_mul(g.k as u64)
+                .saturating_mul(2);
+            BodyWorkload {
+                grid_dims: [gx, gy, 1],
+                bytes_read: a_bytes.saturating_add(b_bytes).max(64),
+                bytes_written: c_bytes.max(64),
+                flops: flops.max(64),
+                est_regs: schedule.occupancy.max_registers.unwrap_or(96),
+                extra_reduce_us: 0.0,
+            }
+        }
+        KernelBody::Scan(s) => {
+            let ch = s.nominal_channels.max(1) as u64;
+            let rows = s.nominal_rows.max(1) as u64;
+            let elem_bytes = (s.primary_encoding().payload_bits() / 8).max(1) as u64;
+            let gx = (s.nominal_channels as u32)
+                .div_ceil(schedule.block_threads.max(32))
+                .max(1);
+            let bytes_read = rows
+                .saturating_mul(ch)
+                .saturating_mul(elem_bytes)
+                .saturating_add(
+                    ch.saturating_mul((s.kernel_size + s.state_len()) as u64)
+                        .saturating_mul(elem_bytes),
+                );
+            let bytes_written = rows
+                .saturating_mul(ch)
+                .saturating_mul(elem_bytes)
+                .saturating_add(
+                    ch.saturating_mul(s.state_len() as u64)
+                        .saturating_mul(elem_bytes),
+                );
+            let flops = rows
+                .saturating_mul(ch)
+                .saturating_mul((s.kernel_size.max(1) * 2 + 4) as u64);
+            BodyWorkload {
+                grid_dims: [gx, 1, 1],
+                bytes_read: bytes_read.max(64),
+                bytes_written: bytes_written.max(64),
+                flops: flops.max(64),
+                est_regs: schedule.occupancy.max_registers.unwrap_or(32),
+                extra_reduce_us: 0.0,
+            }
+        }
         KernelBody::Custom(custom) => {
             let gx = custom.grid_expr[0].max(1);
             let gy = custom.grid_expr[1].max(1);
@@ -2232,6 +2286,41 @@ fn generate_default_points(
                         }
                     }
                 }
+            }
+        }
+        KernelBody::TiledGemmDesc(_) => {
+            if target.arch == TargetArch::Metal {
+                for &threads in &[128_i64, 256] {
+                    for &(tm, tn, tk) in &[(32_i64, 32_i64, 16_i64), (64, 64, 32)] {
+                        let mut pt = BTreeMap::new();
+                        pt.insert("threads".to_owned(), TuneValue::Int(threads));
+                        pt.insert("tile_m".to_owned(), TuneValue::Int(tm));
+                        pt.insert("tile_n".to_owned(), TuneValue::Int(tn));
+                        pt.insert("tile_k".to_owned(), TuneValue::Int(tk));
+                        points.push(pt);
+                    }
+                }
+            } else {
+                for &(threads, tm, tn, tk, stages) in &[
+                    (128_i64, 64_i64, 64_i64, 32_i64, 2_i64),
+                    (256, 64, 128, 32, 2),
+                    (256, 128, 128, 32, 2),
+                ] {
+                    let mut pt = BTreeMap::new();
+                    pt.insert("threads".to_owned(), TuneValue::Int(threads));
+                    pt.insert("tile_m".to_owned(), TuneValue::Int(tm));
+                    pt.insert("tile_n".to_owned(), TuneValue::Int(tn));
+                    pt.insert("tile_k".to_owned(), TuneValue::Int(tk));
+                    pt.insert("stages".to_owned(), TuneValue::Int(stages));
+                    points.push(pt);
+                }
+            }
+        }
+        KernelBody::Scan(_) => {
+            for &threads in &[128_i64, 256, 512] {
+                let mut pt = BTreeMap::new();
+                pt.insert("threads".to_owned(), TuneValue::Int(threads));
+                points.push(pt);
             }
         }
         KernelBody::Contract(spec) => {

@@ -930,6 +930,24 @@ fn emit_cuda_body(
             is_sm89,
             pdl_enabled,
         ),
+        KernelBody::TiledGemmDesc(g) => super::lower_tiled_gemm_cuda::emit_tiled_gemm_desc_cuda(
+            src,
+            entry_symbol,
+            g,
+            program,
+            arch,
+            is_sm89,
+            pdl_enabled,
+        ),
+        KernelBody::Scan(s) => super::lower_scan_cuda::emit_scan_cuda(
+            src,
+            entry_symbol,
+            s,
+            program,
+            arch,
+            is_sm89,
+            pdl_enabled,
+        ),
         KernelBody::Custom(custom) => {
             if custom.resolve_target(arch).is_none()
                 && let Some(fallback) = &custom.fallback_op

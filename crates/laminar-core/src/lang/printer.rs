@@ -8,9 +8,10 @@ use std::fmt::Write as _;
 use crate::dsl::{
     ArgRole, ContractGeometry, ContractSpec, CustomKernelOp, EpilogueOp, IndexExpr, InlineTarget,
     KReductionOrder, KernelArgSpec, KernelBody, KernelProgram, L2Swizzle, LoadPolicy, MemLayout,
-    MmaInst, OccupancyContract, PdlPolicy, PdlTrigger, QuantEncoding, ReduceScope, StagingMode,
-    TileBinaryOp, TileDomain, TileExpr, TileParam, TileProgramSpec, TileReduceKind, TileSchedule,
-    TileStmt, TileStoreOp, TileUnaryOp, TuneSpace, WarpSpecialize,
+    MmaInst, OccupancyContract, PdlPolicy, PdlTrigger, QuantEncoding, ReduceScope, ScanExecMode,
+    ScanKind, ScanSpec, StagingMode, TileBinaryOp, TileDomain, TileExpr, TileParam,
+    TileProgramSpec, TileReduceKind, TileSchedule, TileStmt, TileStoreOp, TileUnaryOp,
+    TiledGemmSpec, TiledGemmSwizzle, TuneSpace, WarpSpecialize,
 };
 
 use super::{
@@ -135,6 +136,48 @@ fn write_program(out: &mut String, program: &KernelProgram) {
             write_contract_body(out, contract);
             let default_sched =
                 contract.default_schedule(program.schedule.pdl, program.schedule.occupancy);
+            if program.schedule != default_sched {
+                out.push('\n');
+                write_schedule(out, &program.schedule, true);
+            }
+            if !program.epilogue.is_empty() {
+                out.push('\n');
+                write_epilogue(out, &program.epilogue);
+            }
+            if let Some(tune) = &program.tune_space
+                && !tune.is_empty()
+            {
+                out.push('\n');
+                write_tune_space(out, tune);
+            }
+        }
+        KernelBody::TiledGemmDesc(gemm) => {
+            write_params_header(out, &program.name, &gemm.extra_params);
+            write_tiled_gemm_desc_body(out, gemm);
+            let mut default_sched = gemm.default_schedule();
+            default_sched.pdl = program.schedule.pdl;
+            default_sched.occupancy = program.schedule.occupancy;
+            if program.schedule != default_sched {
+                out.push('\n');
+                write_schedule(out, &program.schedule, true);
+            }
+            if !program.epilogue.is_empty() {
+                out.push('\n');
+                write_epilogue(out, &program.epilogue);
+            }
+            if let Some(tune) = &program.tune_space
+                && !tune.is_empty()
+            {
+                out.push('\n');
+                write_tune_space(out, tune);
+            }
+        }
+        KernelBody::Scan(scan) => {
+            write_params_header(out, &program.name, &scan.params);
+            write_scan_body(out, scan);
+            let mut default_sched = scan.default_schedule();
+            default_sched.pdl = program.schedule.pdl;
+            default_sched.occupancy = program.schedule.occupancy;
             if program.schedule != default_sched {
                 out.push('\n');
                 write_schedule(out, &program.schedule, true);
@@ -979,6 +1022,8 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
         }
         KernelBody::TileProgram(_) => unreachable!("TileProgram body handled separately"),
         KernelBody::Contract(_) => unreachable!("Contract body handled separately"),
+        KernelBody::TiledGemmDesc(_) => unreachable!("TiledGemmDesc body handled separately"),
+        KernelBody::Scan(_) => unreachable!("Scan body handled separately"),
         KernelBody::Custom(_) => unreachable!("Custom body handled separately"),
     }
 }
@@ -1455,6 +1500,166 @@ fn write_contract_body(out: &mut String, contract: &ContractSpec) {
         let _ = writeln!(out, "        round_expert = {re},");
     }
     if let Some(epi) = &contract.epilogue {
+        out.push_str("    ) {\n");
+        out.push_str("        epilogue {\n");
+        let _ = writeln!(out, "            {}", format_tile_expr(epi, 0));
+        out.push_str("        }\n");
+        out.push_str("    }\n");
+    } else {
+        out.push_str("    );\n");
+    }
+}
+
+fn write_params_header(out: &mut String, name: &str, params: &[TileParam]) {
+    if params.is_empty() {
+        let _ = writeln!(out, "kernel {name} {{");
+    } else {
+        let _ = writeln!(out, "kernel {name}(");
+        for param in params {
+            match param {
+                TileParam::Buffer {
+                    name,
+                    role,
+                    encoding,
+                    read_only,
+                    layout,
+                    shape,
+                } => {
+                    let spec = KernelArgSpec {
+                        name: name.clone(),
+                        role: *role,
+                        encoding: *encoding,
+                        layout: *layout,
+                        read_only: *read_only,
+                        shape: shape.clone(),
+                    };
+                    write_arg_spec(out, &spec);
+                }
+                TileParam::Scalar { name, encoding } => {
+                    let _ = writeln!(
+                        out,
+                        "    param {name}: {},",
+                        format_tile_scalar_enc(*encoding)
+                    );
+                }
+            }
+        }
+        out.push_str(") {\n");
+    }
+}
+
+fn write_tiled_gemm_desc_body(out: &mut String, gemm: &TiledGemmSpec) {
+    out.push_str("    tiled_gemm(\n");
+    let _ = writeln!(out, "        m = {},", gemm.m);
+    let _ = writeln!(out, "        n = {},", gemm.n);
+    let _ = writeln!(out, "        k = {},", gemm.k);
+    let _ = writeln!(
+        out,
+        "        tile = ({}, {}, {}),",
+        gemm.bm, gemm.bn, gemm.bk
+    );
+    let _ = writeln!(out, "        weight = {},", gemm.weight_enc);
+    let _ = writeln!(out, "        act = {},", gemm.act_enc);
+    let _ = writeln!(out, "        out = {},", gemm.out_enc);
+    if gemm.stages != 2 {
+        let _ = writeln!(out, "        stages = {},", gemm.stages);
+    }
+    if gemm.swizzle != TiledGemmSwizzle::Xor128B {
+        let _ = writeln!(out, "        swizzle = {},", gemm.swizzle.keyword());
+    }
+    if gemm.trans_a {
+        out.push_str("        trans_a = true,\n");
+    }
+    if !gemm.trans_b {
+        out.push_str("        trans_b = false,\n");
+    }
+    if gemm.accumulate {
+        out.push_str("        accumulate = true,\n");
+    }
+    if gemm.interleaved_scales {
+        out.push_str("        interleaved_scales = true,\n");
+    }
+    if let Some(epi) = &gemm.epilogue {
+        out.push_str("    ) {\n");
+        out.push_str("        epilogue {\n");
+        let _ = writeln!(out, "            {}", format_tile_expr(epi, 0));
+        out.push_str("        }\n");
+        out.push_str("    }\n");
+    } else {
+        out.push_str("    );\n");
+    }
+}
+
+fn write_scan_body(out: &mut String, scan: &ScanSpec) {
+    let _ = writeln!(out, "    scan {}(", scan.kind.keyword());
+    match scan.mode {
+        ScanExecMode::Sequential => {}
+        ScanExecMode::Parallel { rows_per_block } => {
+            let _ = writeln!(out, "        mode = parallel({rows_per_block}),");
+        }
+        ScanExecMode::UpdateStateOnly => {
+            out.push_str("        mode = update_state,\n");
+        }
+        ScanExecMode::VerifyHistory => {
+            out.push_str("        mode = verify_history,\n");
+        }
+        ScanExecMode::BatchIndirect { batch_on_y } => {
+            let axis = if batch_on_y { "y" } else { "x" };
+            let _ = writeln!(out, "        mode = batch_indirect({axis}),");
+        }
+        ScanExecMode::BatchVerifyIndirect { batch_on_y } => {
+            let axis = if batch_on_y { "y" } else { "x" };
+            let _ = writeln!(out, "        mode = batch_verify_indirect({axis}),");
+        }
+    }
+    if scan.kind == ScanKind::CausalConv1d {
+        let _ = writeln!(out, "        kernel_size = {},", scan.kernel_size);
+        if scan.dilation != 1 {
+            let _ = writeln!(out, "        dilation = {},", scan.dilation);
+        }
+    }
+    if scan.nominal_channels != 2048 {
+        let _ = writeln!(out, "        nominal_channels = {},", scan.nominal_channels);
+    }
+    if scan.nominal_rows != 1 {
+        let _ = writeln!(out, "        nominal_rows = {},", scan.nominal_rows);
+    }
+    let _ = writeln!(out, "        channels = {},", scan.channels_param);
+    if let Some(ref r) = scan.rows_param {
+        let _ = writeln!(out, "        rows = {r},");
+    }
+    if let Some(ref b) = scan.batch_param {
+        let _ = writeln!(out, "        batch = {b},");
+    }
+    if let Some(ref w) = scan.window_param {
+        let _ = writeln!(out, "        window = {w},");
+    }
+    let _ = writeln!(out, "        input = {},", scan.input_buf);
+    if let Some(ref w) = scan.weight_buf {
+        let _ = writeln!(out, "        weight = {w},");
+    }
+    if let Some(ref d) = scan.decay_buf {
+        let _ = writeln!(out, "        decay = {d},");
+    }
+    if let Some(ref s) = scan.state_buf {
+        let _ = writeln!(out, "        state = {s},");
+    }
+    if let Some(ref o) = scan.output_buf {
+        let _ = writeln!(out, "        output = {o},");
+    }
+    if let Some(ref h) = scan.hist_buf {
+        let _ = writeln!(out, "        hist = {h},");
+    }
+    if let Some(ref p) = scan.ptrs_buf {
+        let _ = writeln!(out, "        ptrs = {p},");
+    }
+    if let Some(ref sl) = scan.slot_ids_buf {
+        let _ = writeln!(out, "        slot_ids = {sl},");
+    }
+    if let Some(ref bp) = scan.branch_parent_buf {
+        let _ = writeln!(out, "        branch_parent = {bp},");
+    }
+    if let Some(epi) = &scan.epilogue {
         out.push_str("    ) {\n");
         out.push_str("        epilogue {\n");
         let _ = writeln!(out, "            {}", format_tile_expr(epi, 0));

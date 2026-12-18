@@ -92,6 +92,40 @@ impl KernelBuilder {
         }
     }
 
+    /// Starts a composable [`crate::dsl::TiledGemmSpec`] tiled GEMM kernel with a smart default schedule.
+    #[must_use]
+    pub fn tiled_gemm_desc(name: impl Into<String>, spec: crate::dsl::TiledGemmSpec) -> Self {
+        let schedule = spec.default_schedule();
+        Self {
+            program: KernelProgram {
+                name: name.into(),
+                description: String::new(),
+                entry_symbol: None,
+                body: KernelBody::TiledGemmDesc(spec),
+                schedule,
+                epilogue: Vec::new(),
+                tune_space: None,
+            },
+        }
+    }
+
+    /// Starts a composable [`crate::dsl::ScanSpec`] scan / causal-conv1d kernel with a smart default schedule.
+    #[must_use]
+    pub fn scan(name: impl Into<String>, spec: crate::dsl::ScanSpec) -> Self {
+        let schedule = spec.default_schedule();
+        Self {
+            program: KernelProgram {
+                name: name.into(),
+                description: String::new(),
+                entry_symbol: None,
+                body: KernelBody::Scan(spec),
+                schedule,
+                epilogue: Vec::new(),
+                tune_space: None,
+            },
+        }
+    }
+
     /// Starts a quantized decode GEMV kernel (`y = W @ x`, `[m, k]`).
     #[must_use]
     pub fn quant_gemv(

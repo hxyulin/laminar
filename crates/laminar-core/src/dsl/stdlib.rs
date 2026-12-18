@@ -121,6 +121,14 @@ pub const STDLIB_SUITE_SOURCES: &[(&str, &str)] = &[
         "contract_descriptors.lam",
         include_str!("../../../../stdlib/contract_descriptors.lam"),
     ),
+    (
+        "tiled_gemm_descriptors.lam",
+        include_str!("../../../../stdlib/tiled_gemm_descriptors.lam"),
+    ),
+    (
+        "scan_descriptors.lam",
+        include_str!("../../../../stdlib/scan_descriptors.lam"),
+    ),
 ];
 
 /// Environment variable specifying colon/semicolon-separated directories of external `*.lam`
@@ -503,6 +511,14 @@ fn classify_program(program: &KernelProgram) -> (String, Vec<String>) {
                 | crate::dsl::ContractGeometry::GroupedMoeDownCombine { .. } => "moe",
                 crate::dsl::ContractGeometry::TiledGemm { .. } => "gemm",
             }
+        }
+        KernelBody::TiledGemmDesc(_) => {
+            tags.push("tiled_gemm".to_owned());
+            "gemm"
+        }
+        KernelBody::Scan(_) => {
+            tags.push("scan".to_owned());
+            "recurrent"
         }
         KernelBody::Custom(custom) => {
             tags.push("custom".to_owned());

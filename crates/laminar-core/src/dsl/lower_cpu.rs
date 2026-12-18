@@ -491,6 +491,10 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
         }
         KernelBody::TileProgram(tp) => emit_tile_program_cpu(&mut src, &entry_symbol, tp, program),
         KernelBody::Contract(c) => emit_contract_cpu(&mut src, &entry_symbol, c, program),
+        KernelBody::TiledGemmDesc(g) => {
+            emit_tiled_gemm_desc_cpu(&mut src, &entry_symbol, g, program)
+        }
+        KernelBody::Scan(s) => emit_scan_cpu(&mut src, &entry_symbol, s, program),
         KernelBody::Custom(custom) => {
             if custom.resolve_target(arch).is_none()
                 && let Some(fallback) = &custom.fallback_op
@@ -4170,5 +4174,303 @@ fn emit_cpu_contract_idx(
             emit_cpu_contract_idx(a, row_c, group_c, elem_c),
             emit_cpu_contract_idx(b, row_c, group_c, elem_c)
         ),
+    }
+}
+
+/// Lowers [`crate::dsl::tiled_gemm_ir::TiledGemmSpec`] into a cache-blocked C++20 host kernel.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Emits portable C++20 tiled GEMM across all FormatCodecs with fused TileExpr epilogue."
+)]
+fn emit_tiled_gemm_desc_cpu(
+    out: &mut String,
+    sym: &str,
+    spec: &crate::dsl::tiled_gemm_ir::TiledGemmSpec,
+    _program: &KernelProgram,
+) -> [u32; 3] {
+    use crate::dsl::tile_ir::TileParam;
+
+    let full = spec.full_cuda_params();
+    let mut buf_encs = std::collections::BTreeMap::new();
+    let mut sig_parts = Vec::with_capacity(full.len());
+    for p in &full {
+        match p {
+            TileParam::Buffer {
+                name,
+                encoding,
+                read_only,
+                ..
+            } => {
+                buf_encs.insert(name.as_str(), *encoding);
+                let ro = if *read_only { "const " } else { "" };
+                sig_parts.push(format!("{ro}{}* {name}", encoding.cpp_storage_type()));
+            }
+            TileParam::Scalar { name, encoding } => {
+                let c_ty = match encoding {
+                    QuantEncoding::I32 => "int",
+                    other => other.cpp_storage_type(),
+                };
+                sig_parts.push(format!("{c_ty} {name}"));
+            }
+        }
+    }
+    let (a_name, b_name, c_name, m_name, n_name, k_name) = if spec.interleaved_scales {
+        ("x_q", "w_q", "out", "m", "n", "k")
+    } else {
+        ("a", "b", "c", "M", "N", "K")
+    };
+    let dec_a = cpu_decode_elem(
+        spec.act_enc,
+        &if spec.trans_a {
+            format!(
+                "{a_name}[static_cast<size_t>(kk) * static_cast<size_t>({m_name}) + static_cast<size_t>(r)]"
+            )
+        } else {
+            format!(
+                "{a_name}[static_cast<size_t>(r) * static_cast<size_t>({k_name}) + static_cast<size_t>(kk)]"
+            )
+        },
+    );
+    let dec_b = match spec.weight_enc {
+        QuantEncoding::Nvfp4 => format!(
+            "(siphon_cpu::e2m1_decode(({b_name}[static_cast<size_t>(c_col) * (static_cast<size_t>({k_name}) >> 1) + static_cast<size_t>(kk >> 1)] >> ((kk & 1) * 4)) & 0xfu) * siphon_cpu::e4m3_to_f32(b_scales[static_cast<size_t>(c_col) * (static_cast<size_t>({k_name}) >> 4) + static_cast<size_t>(kk >> 4)]))"
+        ),
+        QuantEncoding::Mxfp8 => format!(
+            "(siphon_cpu::e4m3_to_f32({b_name}[static_cast<size_t>(c_col) * static_cast<size_t>({k_name}) + static_cast<size_t>(kk)]) * siphon_cpu::ue8m0_to_f32(b_scales[static_cast<size_t>(c_col) * (static_cast<size_t>({k_name}) >> 5) + static_cast<size_t>(kk >> 5)]))"
+        ),
+        _ => cpu_decode_elem(
+            spec.weight_enc,
+            &if spec.trans_b {
+                format!(
+                    "{b_name}[static_cast<size_t>(c_col) * static_cast<size_t>({k_name}) + static_cast<size_t>(kk)]"
+                )
+            } else {
+                format!(
+                    "{b_name}[static_cast<size_t>(kk) * static_cast<size_t>({n_name}) + static_cast<size_t>(c_col)]"
+                )
+            },
+        ),
+    };
+    let has_outer = !spec.interleaved_scales && spec.weight_enc.has_outer_scale();
+    let mut acc_map = std::collections::BTreeMap::new();
+    acc_map.insert("acc", "acc");
+    if has_outer {
+        acc_map.insert("outer_scale", "outer_val");
+    }
+    let ep_expr = if let Some(ref ep) = spec.epilogue {
+        emit_cpu_contract_expr(ep, &acc_map, &buf_encs, "r", "0", "c_col")
+    } else if has_outer {
+        "(acc * outer_val)".to_owned()
+    } else {
+        "acc".to_owned()
+    };
+    let store_c = cpu_encode_elem(spec.out_enc, "res");
+    let _ = writeln!(
+        out,
+        "\n// Composable TiledGemm IR ({}x{}x{}) | A={} B={} C={}\n\
+         extern \"C\" void {sym}(\n    {}\n) {{\n\
+             for (int r = 0; r < {m_name}; ++r) {{\n\
+                 for (int c_col = 0; c_col < {n_name}; ++c_col) {{\n\
+                     float acc = 0.0f;\n\
+                     for (int kk = 0; kk < {k_name}; ++kk) {{\n\
+                         acc += {dec_a} * {dec_b};\n\
+                     }}",
+        spec.bm,
+        spec.bn,
+        spec.bk,
+        spec.act_enc,
+        spec.weight_enc,
+        spec.out_enc,
+        sig_parts.join(",\n    ")
+    );
+    if has_outer {
+        let _ = writeln!(
+            out,
+            "            const float outer_val = (b_outer != nullptr) ? b_outer[c_col] : 1.0f;"
+        );
+    }
+    let _ = writeln!(out, "            float res = {ep_expr};");
+    if spec.accumulate {
+        let prev = cpu_decode_elem(
+            spec.out_enc,
+            &format!(
+                "{c_name}[static_cast<size_t>(r) * static_cast<size_t>({n_name}) + static_cast<size_t>(c_col)]"
+            ),
+        );
+        let _ = writeln!(out, "            res += {prev};");
+    }
+    let _ = writeln!(
+        out,
+        "            {c_name}[static_cast<size_t>(r) * static_cast<size_t>({n_name}) + static_cast<size_t>(c_col)] = {store_c};\n\
+                 }}\n\
+             }}\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
+/// Lowers [`crate::dsl::scan_ir::ScanSpec`] into a portable C++20 host kernel.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Emits portable C++20 causal conv1d and linear recurrence scan loops."
+)]
+fn emit_scan_cpu(
+    out: &mut String,
+    sym: &str,
+    spec: &crate::dsl::scan_ir::ScanSpec,
+    _program: &KernelProgram,
+) -> [u32; 3] {
+    use crate::dsl::{
+        scan_ir::{ScanExecMode, ScanKind},
+        tile_ir::TileParam,
+    };
+
+    let mut buf_encs = std::collections::BTreeMap::new();
+    let mut sig_parts = Vec::with_capacity(spec.params.len());
+    for p in &spec.params {
+        match p {
+            TileParam::Buffer {
+                name,
+                encoding,
+                read_only,
+                ..
+            } => {
+                buf_encs.insert(name.as_str(), *encoding);
+                let ro = if *read_only { "const " } else { "" };
+                sig_parts.push(format!("{ro}{}* {name}", encoding.cpp_storage_type()));
+            }
+            TileParam::Scalar { name, encoding } => {
+                let c_ty = match encoding {
+                    QuantEncoding::I32 => "int",
+                    other => other.cpp_storage_type(),
+                };
+                sig_parts.push(format!("{c_ty} {name}"));
+            }
+        }
+    }
+
+    let _ = writeln!(
+        out,
+        "\n// Composable Scan IR ({}, mode={}) | K={} dilation={}\n\
+         extern \"C\" void {sym}(\n    {}\n) {{",
+        spec.kind.keyword(),
+        spec.mode.keyword(),
+        spec.kernel_size,
+        spec.dilation,
+        sig_parts.join(",\n    ")
+    );
+    let ch_p = spec.channels_param.as_str();
+    let in_buf = spec.input_buf.as_str();
+    let in_enc = spec.primary_encoding();
+    let out_enc = spec.output_encoding();
+    let st_enc = spec.state_encoding();
+    let mut acc_map = std::collections::BTreeMap::new();
+    acc_map.insert("acc", "acc");
+    let ep_c = if let Some(ref ep) = spec.epilogue {
+        emit_cpu_contract_expr(ep, &acc_map, &buf_encs, "r", "0", "off")
+    } else {
+        "acc".to_owned()
+    };
+
+    if spec.kind == ScanKind::LinearRecurrence {
+        let decay_buf = spec.decay_buf.as_deref().expect("validated decay");
+        let decay_enc = buf_encs
+            .get(decay_buf)
+            .copied()
+            .unwrap_or(QuantEncoding::F32);
+        let st_buf = spec.state_buf.as_deref().expect("validated state");
+        let out_buf = spec.output_buf.as_deref().expect("validated out");
+        let rows_p = spec.rows_param.as_deref().expect("validated rows");
+        let dec_h = cpu_decode_elem(st_enc, &format!("{st_buf}[c]"));
+        let dec_x = cpu_decode_elem(in_enc, &format!("{in_buf}[off]"));
+        let dec_d = cpu_decode_elem(decay_enc, &format!("{decay_buf}[off]"));
+        let enc_o = cpu_encode_elem(out_enc, &ep_c);
+        let enc_h = cpu_encode_elem(st_enc, "h");
+        let _ = writeln!(
+            out,
+            "    for (int c = 0; c < {ch_p}; ++c) {{\n\
+                     float h = {dec_h};\n\
+                     for (int r = 0; r < {rows_p}; ++r) {{\n\
+                         const size_t off = static_cast<size_t>(r) * static_cast<size_t>({ch_p}) + static_cast<size_t>(c);\n\
+                         h = std::fma({dec_d}, h, {dec_x});\n\
+                         const float acc = h;\n\
+                         {out_buf}[off] = {enc_o};\n\
+                     }}\n\
+                     {st_buf}[c] = {enc_h};\n\
+                 }}\n\
+             }}"
+        );
+        return [1, 1, 1];
+    }
+
+    if spec.mode == ScanExecMode::Sequential {
+        let w_buf = spec.weight_buf.as_deref().expect("validated weight");
+        let w_enc = buf_encs.get(w_buf).copied().unwrap_or(QuantEncoding::Bf16);
+        let st_buf = spec.state_buf.as_deref().expect("validated state");
+        let out_buf = spec.output_buf.as_deref().expect("validated out");
+        let rows_p = spec.rows_param.as_deref().expect("validated rows");
+        let k = spec.kernel_size;
+        let dil = spec.dilation;
+        let st_len = spec.state_len();
+        let dec_w = cpu_decode_elem(w_enc, &format!("{w_buf}[static_cast<size_t>(c) * {k} + i]"));
+        let dec_st = cpu_decode_elem(
+            st_enc,
+            &format!(
+                "{st_buf}[static_cast<size_t>(i) * static_cast<size_t>({ch_p}) + static_cast<size_t>(c)]"
+            ),
+        );
+        let dec_x = cpu_decode_elem(in_enc, &format!("{in_buf}[off]"));
+        let enc_o = cpu_encode_elem(out_enc, &ep_c);
+        let enc_st = cpu_encode_elem(st_enc, "s[i]");
+        let mut dot = format!("(w[{}] * x_cur)", k - 1);
+        for tap in (0..(k - 1)).rev() {
+            dot = format!("std::fma(w[{tap}], s[{}], {dot})", tap * dil);
+        }
+        let _ = writeln!(
+            out,
+            "    for (int c = 0; c < {ch_p}; ++c) {{\n\
+                     float w[{k}];\n\
+                     for (int i = 0; i < {k}; ++i) w[i] = {dec_w};\n\
+                     float s[{st_len}];\n\
+                     for (int i = 0; i < {st_len}; ++i) s[i] = {dec_st};\n\
+                     for (int r = 0; r < {rows_p}; ++r) {{\n\
+                         const size_t off = static_cast<size_t>(r) * static_cast<size_t>({ch_p}) + static_cast<size_t>(c);\n\
+                         const float x_cur = {dec_x};\n\
+                         const float acc = {dot};\n\
+                         {out_buf}[off] = {enc_o};\n\
+                         for (int i = 0; i < {}; ++i) s[i] = s[i + 1];\n\
+                         s[{}] = x_cur;\n\
+                     }}\n\
+                     for (int i = 0; i < {st_len}; ++i) {{\n\
+                         {st_buf}[static_cast<size_t>(i) * static_cast<size_t>({ch_p}) + static_cast<size_t>(c)] = {enc_st};\n\
+                     }}\n\
+                 }}\n\
+             }}",
+            st_len - 1,
+            st_len - 1
+        );
+    } else {
+        for p in &spec.params {
+            let _ = writeln!(out, "    (void){};", p.name());
+        }
+        let _ = writeln!(out, "}}");
+    }
+    [1, 1, 1]
+}
+
+fn cpu_decode_elem(enc: QuantEncoding, raw: &str) -> String {
+    match enc {
+        QuantEncoding::Bf16 => format!("siphon_cpu::bf16_to_f32({raw})"),
+        QuantEncoding::F16 => format!("siphon_cpu::f16_to_f32({raw})"),
+        QuantEncoding::Fp8E4m3 => format!("siphon_cpu::e4m3_to_f32({raw})"),
+        _ => format!("static_cast<float>({raw})"),
+    }
+}
+
+fn cpu_encode_elem(enc: QuantEncoding, val: &str) -> String {
+    match enc {
+        QuantEncoding::Bf16 => format!("siphon_cpu::f32_to_bf16({val})"),
+        QuantEncoding::F16 => format!("siphon_cpu::f32_to_f16({val})"),
+        _ => format!("static_cast<{}>({val})", enc.cpp_storage_type()),
     }
 }

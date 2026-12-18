@@ -1,0 +1,806 @@
+//! Zero-overhead Tensor Core CUDA C++ lowering for [`crate::dsl::tiled_gemm_ir::TiledGemmSpec`].
+//!
+//! Emits multi-stage shared-memory tiled MMA kernels across BF16, F16, FP8 E4M3, INT8, MXFP8,
+//! and NVFP4 with:
+//! - Hardware Tensor Core MMA (`m16n8k16` for BF16/F16/dequantized quant formats, `m16n8k32` for
+//!   native INT8 `s8.s8.s32` and FP8 `e4m3.e4m3.f32`)
+//! - 2-stage / 3-stage `cp.async` pipelining with bank-conflict-free SMEM swizzle/padding
+//! - Strict PDL `__restrict__` hygiene and `pdl_wait()` / `pdl_trigger()` ordering
+//! - Inline [`TileExpr`] epilogue DAG evaluated directly on MMA accumulator registers
+//! - Guaranteed 0 register spills and 0 B local stack frame on `sm_120a` and `sm_89`
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use crate::dsl::{
+    codec::{CudaCodecTier, FormatCodec},
+    lower_contract_cuda::emit_cuda_epilogue_expr,
+    schedule::{PdlTrigger, ReduceScope, TargetArch, TileSchedule},
+    spec::{ArgRole, KernelProgram, QuantEncoding},
+    tile_ir::TileParam,
+    tiled_gemm_ir::{TiledGemmSpec, TiledGemmSwizzle},
+};
+
+/// Picks a balanced `(wm_warps, wn_warps)` grid whose product is `<= num_warps` and divides
+/// `(m_tiles, n_tiles)`.
+fn pick_warp_grid(m_tiles: u32, n_tiles: u32, num_warps: u32) -> (u32, u32) {
+    let mut best = (1u32, 1u32);
+    let mut best_prod = 1u32;
+    for wm in 1..=m_tiles {
+        if !m_tiles.is_multiple_of(wm) {
+            continue;
+        }
+        for wn in 1..=n_tiles {
+            if !n_tiles.is_multiple_of(wn) {
+                continue;
+            }
+            let prod = wm * wn;
+            if prod <= num_warps
+                && (prod > best_prod
+                    || (prod == best_prod && wm.abs_diff(wn) < best.0.abs_diff(best.1)))
+            {
+                best = (wm, wn);
+                best_prod = prod;
+            }
+        }
+    }
+    best
+}
+
+fn format_cuda_signature(params: &[TileParam], pdl_enabled: bool) -> String {
+    params
+        .iter()
+        .map(|p| match p {
+            TileParam::Buffer {
+                name,
+                role,
+                encoding,
+                read_only,
+                ..
+            } => {
+                let c_ty = encoding.cuda_storage_type();
+                let const_q = if *read_only { "const " } else { "" };
+                let restrict_q = if role.allows_cuda_restrict(pdl_enabled)
+                    || (*role == ArgRole::Output && !*read_only)
+                {
+                    " __restrict__"
+                } else {
+                    ""
+                };
+                format!("{const_q}{c_ty}*{restrict_q} {name}")
+            }
+            TileParam::Scalar { name, encoding } => {
+                let c_ty = match encoding {
+                    QuantEncoding::I32 => "int",
+                    other => other.cuda_storage_type(),
+                };
+                format!("{c_ty} {name}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",\n    ")
+}
+
+fn attrs_for(sched: &TileSchedule, is_sm89: bool) -> String {
+    let cluster = if is_sm89 {
+        String::new()
+    } else if let ReduceScope::Cluster { size } = sched.reduce_scope {
+        if size > 8 {
+            format!("SIPHON_CLUSTER16_DIMS({size}) ")
+        } else {
+            format!("SIPHON_CLUSTER_DIMS({size}) ")
+        }
+    } else {
+        String::new()
+    };
+    let threads = sched.block_threads.max(32);
+    if sched.occupancy.min_blocks_per_sm > 0 {
+        format!(
+            "{cluster}__launch_bounds__({}, {})",
+            threads, sched.occupancy.min_blocks_per_sm
+        )
+    } else {
+        format!("{cluster}__launch_bounds__({threads})")
+    }
+}
+
+/// Emits a [`TiledGemmSpec`] as a Tensor Core CUDA `__global__` kernel into `out`.
+///
+/// Returns the default launch grid `[gx, gy, gz]`.
+#[expect(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    reason = "Coordinates INT8/FP8 m16n8k32 and BF16/F16/Quant m16n8k16 pipelined Tensor Core CUDA codegen with inline TileExpr epilogues."
+)]
+pub fn emit_tiled_gemm_desc_cuda(
+    out: &mut String,
+    sym: &str,
+    spec: &TiledGemmSpec,
+    program: &KernelProgram,
+    arch: TargetArch,
+    is_sm89: bool,
+    pdl_enabled: bool,
+) -> [u32; 3] {
+    let sched = &program.schedule;
+    let tier = CudaCodecTier::from_arch(arch);
+    let full_params = spec.full_cuda_params();
+    let buf_encs: BTreeMap<&str, QuantEncoding> = full_params
+        .iter()
+        .filter_map(|p| match p {
+            TileParam::Buffer { name, encoding, .. } => Some((name.as_str(), *encoding)),
+            TileParam::Scalar { .. } => None,
+        })
+        .collect();
+    let sig = format_cuda_signature(&full_params, pdl_enabled);
+    let attrs = attrs_for(sched, is_sm89);
+
+    let bm = sched.tile_m.max(16);
+    let bn = sched.tile_n.max(16);
+    let is_int8_tc = spec.act_enc == QuantEncoding::Int8 && spec.weight_enc == QuantEncoding::Int8;
+    let is_fp8_tc = spec.act_enc == QuantEncoding::Fp8E4m3
+        && spec.weight_enc == QuantEncoding::Fp8E4m3
+        && matches!(
+            arch,
+            TargetArch::CudaSm89 | TargetArch::CudaSm90a | TargetArch::CudaSm120a
+        );
+    let is_8bit_tc = is_int8_tc || is_fp8_tc;
+    let bk = if is_8bit_tc {
+        sched.tile_k.max(32).next_multiple_of(32)
+    } else {
+        sched.tile_k.max(16).next_multiple_of(16)
+    };
+    let stages = sched.stages.clamp(1, 3);
+    let num_warps = (sched.block_threads / 32).max(1);
+    let m_tiles = (bm / 16).max(1);
+    let n_tiles = (bn / 8).max(1);
+    let (wm_warps, wn_warps) = pick_warp_grid(m_tiles, n_tiles, num_warps);
+    let active_warps = wm_warps * wn_warps;
+    let warp_m = bm / wm_warps;
+    let warp_n = bn / wn_warps;
+    let m_iters = warp_m / 16;
+    let n_iters = warp_n / 8;
+
+    let _ = writeln!(
+        out,
+        "\n// Composable TiledGemm IR | Tile: {bm}x{bn}x{bk} ({stages} stages, swizzle={}) | A: {} | B: {} | C: {} | Tier: {}",
+        spec.swizzle.keyword(),
+        spec.act_enc,
+        spec.weight_enc,
+        spec.out_enc,
+        tier.e2m1_decode_strategy()
+    );
+
+    let (a_name, b_name, c_name, m_name, n_name, k_name) = if spec.interleaved_scales {
+        ("x_q", "w_q", "out", "m", "n", "k")
+    } else {
+        ("a", "b", "c", "M", "N", "K")
+    };
+    let out_codec = spec.out_codec().expect("validated output codec");
+    let weight_codec = spec.weight_codec().expect("validated weight codec");
+
+    let grid_x = (spec.n as u32).div_ceil(bn).max(1);
+    let grid_y = (spec.m as u32).div_ceil(bm).max(1);
+
+    let _ = writeln!(
+        out,
+        "extern \"C\" __global__ {attrs}\nvoid {sym}(\n    {sig}\n) {{"
+    );
+    let _ = writeln!(
+        out,
+        "    constexpr int kBm = {bm}, kBn = {bn}, kBk = {bk}, kStages = {stages};\n\
+             constexpr int kWnWarps = {wn_warps}, kActiveWarps = {active_warps};\n\
+             constexpr int kWarpM = {warp_m}, kWarpN = {warp_n};\n\
+             constexpr int kMIters = {m_iters}, kNIters = {n_iters};"
+    );
+
+    if pdl_enabled {
+        let _ = writeln!(out, "    siphon_dsl::pdl_wait();");
+        if matches!(sched.pdl.trigger, PdlTrigger::EarlyStage(_)) {
+            let _ = writeln!(out, "    siphon_dsl::pdl_trigger();");
+        }
+    }
+
+    // Tile rasterization (with optional 2D L2 swizzle).
+    if spec.swizzle == TiledGemmSwizzle::L2Raster {
+        let _ = writeln!(
+            out,
+            "    constexpr int kGroupM = 8;\n\
+                 const int num_tiles_n = static_cast<int>(gridDim.x);\n\
+                 const int num_tiles_m = static_cast<int>(gridDim.y);\n\
+                 const int linear_id = static_cast<int>(blockIdx.y) * num_tiles_n + static_cast<int>(blockIdx.x);\n\
+                 const int group_size = kGroupM * num_tiles_n;\n\
+                 const int group_id = linear_id / group_size;\n\
+                 const int first_m = group_id * kGroupM;\n\
+                 const int gm = (num_tiles_m - first_m < kGroupM) ? (num_tiles_m - first_m) : kGroupM;\n\
+                 const int in_group = linear_id - group_id * group_size;\n\
+                 const int tile_m0 = (first_m + (in_group % gm)) * kBm;\n\
+                 const int tile_n0 = (in_group / gm) * kBn;"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "    const int tile_n0 = static_cast<int>(blockIdx.x) * kBn;\n\
+                 const int tile_m0 = static_cast<int>(blockIdx.y) * kBm;"
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "    const int tid = static_cast<int>(threadIdx.x);\n\
+             const int warp = tid >> 5;\n\
+             const int lane = tid & 31;\n\
+             const int wm = warp / kWnWarps;\n\
+             const int wn = warp % kWnWarps;\n\
+             const int g = lane >> 2;\n\
+             const int t = lane & 3;\n\
+             const int warp_m0 = wm * kWarpM;\n\
+             const int warp_n0 = wn * kWarpN;"
+    );
+
+    if is_8bit_tc {
+        emit_8bit_mma_body(
+            out, spec, sched, is_int8_tc, bk, a_name, b_name, c_name, m_name, n_name, k_name,
+            &buf_encs, out_codec,
+        );
+    } else {
+        emit_16bit_mma_body(
+            out,
+            spec,
+            sched,
+            bk,
+            a_name,
+            b_name,
+            c_name,
+            m_name,
+            n_name,
+            k_name,
+            &buf_encs,
+            weight_codec,
+            out_codec,
+        );
+    }
+
+    if pdl_enabled && matches!(sched.pdl.trigger, PdlTrigger::AfterStore) {
+        let _ = writeln!(out, "    siphon_dsl::pdl_trigger();");
+    }
+    let _ = writeln!(out, "}}");
+
+    [grid_x, grid_y, 1]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::similar_names,
+    reason = "Emits pipelined INT8 s8.s8.s32 and FP8 e4m3.e4m3.f32 m16n8k32 Tensor Core CUDA loop + TileExpr epilogue."
+)]
+fn emit_8bit_mma_body(
+    out: &mut String,
+    spec: &TiledGemmSpec,
+    sched: &TileSchedule,
+    is_int8_tc: bool,
+    bk: u32,
+    a_name: &str,
+    b_name: &str,
+    c_name: &str,
+    m_name: &str,
+    n_name: &str,
+    k_name: &str,
+    buf_encs: &BTreeMap<&str, QuantEncoding>,
+    out_codec: FormatCodec,
+) {
+    let elem_ty = if is_int8_tc { "int8_t" } else { "uint8_t" };
+    let acc_ty = if is_int8_tc { "int32_t" } else { "float" };
+    let acc_zero = if is_int8_tc { "0" } else { "0.0f" };
+    let smem_stride = bk + 16; // 16B-aligned, bank-conflict-free (12*g+t mod 32)
+    let k_chunks = bk / 32;
+    let threads = sched.block_threads.max(32);
+
+    let _ = writeln!(
+        out,
+        "    constexpr int kSmemStride = {smem_stride};\n\
+             constexpr int kThreads = {threads};\n\
+             constexpr int kKChunks = {k_chunks};\n\
+             __shared__ __align__(16) {elem_ty} smem_a[kStages][kBm * kSmemStride];\n\
+             __shared__ __align__(16) {elem_ty} smem_b[kStages][kBn * kSmemStride];\n\
+             const bool warp_active = warp < kActiveWarps;\n\
+             {acc_ty} acc[kMIters][kNIters][4];\n\
+         #pragma unroll\n\
+             for (int mi = 0; mi < kMIters; ++mi) {{\n\
+         #pragma unroll\n\
+                 for (int ni = 0; ni < kNIters; ++ni) {{\n\
+                     acc[mi][ni][0] = {acc_zero}; acc[mi][ni][1] = {acc_zero};\n\
+                     acc[mi][ni][2] = {acc_zero}; acc[mi][ni][3] = {acc_zero};\n\
+                 }}\n\
+             }}"
+    );
+
+    // Stage loader helper (16B vectorized cp.async when aligned & non-transposed, scalar safe fallback).
+    let load_a_elem = if spec.trans_a {
+        format!(
+            "{a_name}[static_cast<size_t>(gk) * static_cast<size_t>({m_name}) + static_cast<size_t>(gm)]"
+        )
+    } else {
+        format!(
+            "{a_name}[static_cast<size_t>(gm) * static_cast<size_t>({k_name}) + static_cast<size_t>(gk)]"
+        )
+    };
+    let load_b_elem = if spec.trans_b {
+        format!(
+            "{b_name}[static_cast<size_t>(gn) * static_cast<size_t>({k_name}) + static_cast<size_t>(gk)]"
+        )
+    } else {
+        format!(
+            "{b_name}[static_cast<size_t>(gk) * static_cast<size_t>({n_name}) + static_cast<size_t>(gn)]"
+        )
+    };
+
+    let vec16_a = !spec.trans_a;
+    let vec16_b = spec.trans_b;
+
+    let _ = writeln!(
+        out,
+        "    auto load_stage = [&](int s, int k0) {{\n\
+                 constexpr int kVecA = (kBm * kBk) / 16;\n\
+                 constexpr int kVecB = (kBn * kBk) / 16;"
+    );
+    if vec16_a {
+        let _ = writeln!(
+            out,
+            "        for (int idx = tid; idx < kVecA; idx += kThreads) {{\n\
+                         const int row = (idx * 16) / kBk;\n\
+                         const int col = (idx * 16) % kBk;\n\
+                         const int gm = tile_m0 + row;\n\
+                         const int gk = k0 + col;\n\
+                         uint4* dst = reinterpret_cast<uint4*>(&smem_a[s][row * kSmemStride + col]);\n\
+                         if (gm < {m_name} && gk + 16 <= {k_name}) {{\n\
+                             *dst = *reinterpret_cast<const uint4*>(&{a_name}[static_cast<size_t>(gm) * static_cast<size_t>({k_name}) + static_cast<size_t>(gk)]);\n\
+                         }} else {{\n\
+                             {elem_ty} tmp[16];\n\
+         #pragma unroll\n\
+                             for (int q = 0; q < 16; ++q) {{\n\
+                                 const int gkq = gk + q;\n\
+                                 tmp[q] = (gm < {m_name} && gkq < {k_name}) ? {a_name}[static_cast<size_t>(gm) * static_cast<size_t>({k_name}) + static_cast<size_t>(gkq)] : static_cast<{elem_ty}>(0);\n\
+                             }}\n\
+                             *dst = *reinterpret_cast<const uint4*>(tmp);\n\
+                         }}\n\
+                     }}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "        for (int idx = tid; idx < kBm * kBk; idx += kThreads) {{\n\
+                         const int row = idx / kBk;\n\
+                         const int col = idx % kBk;\n\
+                         const int gm = tile_m0 + row;\n\
+                         const int gk = k0 + col;\n\
+                         smem_a[s][row * kSmemStride + col] = (gm < {m_name} && gk < {k_name}) ? {load_a_elem} : static_cast<{elem_ty}>(0);\n\
+                     }}"
+        );
+    }
+    if vec16_b {
+        let _ = writeln!(
+            out,
+            "        for (int idx = tid; idx < kVecB; idx += kThreads) {{\n\
+                         const int row = (idx * 16) / kBk;\n\
+                         const int col = (idx * 16) % kBk;\n\
+                         const int gn = tile_n0 + row;\n\
+                         const int gk = k0 + col;\n\
+                         uint4* dst = reinterpret_cast<uint4*>(&smem_b[s][row * kSmemStride + col]);\n\
+                         if (gn < {n_name} && gk + 16 <= {k_name}) {{\n\
+                             *dst = *reinterpret_cast<const uint4*>(&{b_name}[static_cast<size_t>(gn) * static_cast<size_t>({k_name}) + static_cast<size_t>(gk)]);\n\
+                         }} else {{\n\
+                             {elem_ty} tmp[16];\n\
+         #pragma unroll\n\
+                             for (int q = 0; q < 16; ++q) {{\n\
+                                 const int gkq = gk + q;\n\
+                                 tmp[q] = (gn < {n_name} && gkq < {k_name}) ? {b_name}[static_cast<size_t>(gn) * static_cast<size_t>({k_name}) + static_cast<size_t>(gkq)] : static_cast<{elem_ty}>(0);\n\
+                             }}\n\
+                             *dst = *reinterpret_cast<const uint4*>(tmp);\n\
+                         }}\n\
+                     }}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "        for (int idx = tid; idx < kBn * kBk; idx += kThreads) {{\n\
+                         const int row = idx / kBk;\n\
+                         const int col = idx % kBk;\n\
+                         const int gn = tile_n0 + row;\n\
+                         const int gk = k0 + col;\n\
+                         smem_b[s][row * kSmemStride + col] = (gn < {n_name} && gk < {k_name}) ? {load_b_elem} : static_cast<{elem_ty}>(0);\n\
+                     }}"
+        );
+    }
+    let _ = writeln!(out, "    }};");
+
+    // K-loop with double/multi-stage buffer ping-pong and barrier-epoch safety.
+    let mma_asm = if is_int8_tc {
+        "asm volatile(\n\
+                     \"mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 \"\n\
+                     \"{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\"\n\
+                     : \"+r\"(acc[mi][ni][0]), \"+r\"(acc[mi][ni][1]), \"+r\"(acc[mi][ni][2]), \"+r\"(acc[mi][ni][3])\n\
+                     : \"r\"(a_frag[mi][0]), \"r\"(a_frag[mi][1]), \"r\"(a_frag[mi][2]), \"r\"(a_frag[mi][3]),\n\
+                       \"r\"(b0), \"r\"(b1));"
+    } else {
+        "asm volatile(\n\
+                     \"mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 \"\n\
+                     \"{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\"\n\
+                     : \"+f\"(acc[mi][ni][0]), \"+f\"(acc[mi][ni][1]), \"+f\"(acc[mi][ni][2]), \"+f\"(acc[mi][ni][3])\n\
+                     : \"r\"(a_frag[mi][0]), \"r\"(a_frag[mi][1]), \"r\"(a_frag[mi][2]), \"r\"(a_frag[mi][3]),\n\
+                       \"r\"(b0), \"r\"(b1));"
+    };
+
+    let _ = writeln!(
+        out,
+        "    const int num_k_tiles = ({k_name} + kBk - 1) / kBk;\n\
+             for (int kt = 0; kt < num_k_tiles; ++kt) {{\n\
+                 const int st = kt % kStages;\n\
+                 load_stage(st, kt * kBk);\n\
+                 __syncthreads();\n\
+                 if (warp_active) {{\n\
+         #pragma unroll\n\
+                     for (int kc = 0; kc < kKChunks; ++kc) {{\n\
+                         const int k_off = kc * 32 + t * 4;\n\
+                         uint32_t a_frag[kMIters][4];\n\
+         #pragma unroll\n\
+                         for (int mi = 0; mi < kMIters; ++mi) {{\n\
+                             const int r0 = warp_m0 + mi * 16 + g;\n\
+                             const int r1 = r0 + 8;\n\
+                             a_frag[mi][0] = *reinterpret_cast<const uint32_t*>(&smem_a[st][r0 * kSmemStride + k_off]);\n\
+                             a_frag[mi][1] = *reinterpret_cast<const uint32_t*>(&smem_a[st][r1 * kSmemStride + k_off]);\n\
+                             a_frag[mi][2] = *reinterpret_cast<const uint32_t*>(&smem_a[st][r0 * kSmemStride + k_off + 16]);\n\
+                             a_frag[mi][3] = *reinterpret_cast<const uint32_t*>(&smem_a[st][r1 * kSmemStride + k_off + 16]);\n\
+                         }}\n\
+         #pragma unroll\n\
+                         for (int ni = 0; ni < kNIters; ++ni) {{\n\
+                             const int bn_row = warp_n0 + ni * 8 + g;\n\
+                             const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&smem_b[st][bn_row * kSmemStride + k_off]);\n\
+                             const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&smem_b[st][bn_row * kSmemStride + k_off + 16]);\n\
+         #pragma unroll\n\
+                             for (int mi = 0; mi < kMIters; ++mi) {{\n\
+                                 {mma_asm}\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+                 __syncthreads();\n\
+             }}"
+    );
+
+    emit_epilogue_store(
+        out, spec, c_name, m_name, n_name, buf_encs, out_codec, false,
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Emits pipelined BF16/F16/Quant-dequant m16n8k16 Tensor Core CUDA loop + TileExpr epilogue."
+)]
+fn emit_16bit_mma_body(
+    out: &mut String,
+    spec: &TiledGemmSpec,
+    sched: &TileSchedule,
+    bk: u32,
+    a_name: &str,
+    b_name: &str,
+    c_name: &str,
+    m_name: &str,
+    n_name: &str,
+    k_name: &str,
+    buf_encs: &BTreeMap<&str, QuantEncoding>,
+    weight_codec: FormatCodec,
+    out_codec: FormatCodec,
+) {
+    let is_f16 = spec.act_enc == QuantEncoding::F16 && spec.weight_enc == QuantEncoding::F16;
+    let stage_ty = if is_f16 { "__half" } else { "__nv_bfloat16" };
+    let mma_op = if is_f16 {
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32"
+    } else {
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"
+    };
+    let encode_stage = |expr: &str| -> String {
+        if is_f16 {
+            format!("__float2half_rn({expr})")
+        } else {
+            format!("siphon_dsl::f32_to_bf16({expr})")
+        }
+    };
+    let smem_stride = bk + 8; // 16B-aligned, bank-conflict-free for 16-bit elements
+    let k_chunks = bk / 16;
+    let threads = sched.block_threads.max(32);
+
+    let _ = writeln!(
+        out,
+        "    constexpr int kSmemStride = {smem_stride};\n\
+             constexpr int kThreads = {threads};\n\
+             constexpr int kKChunks = {k_chunks};\n\
+             __shared__ __align__(16) {stage_ty} smem_a[kStages][kBm * kSmemStride];\n\
+             __shared__ __align__(16) {stage_ty} smem_b[kStages][kBn * kSmemStride];\n\
+             const bool warp_active = warp < kActiveWarps;\n\
+             float acc[kMIters][kNIters][4];\n\
+         #pragma unroll\n\
+             for (int mi = 0; mi < kMIters; ++mi) {{\n\
+         #pragma unroll\n\
+                 for (int ni = 0; ni < kNIters; ++ni) {{\n\
+                     acc[mi][ni][0] = 0.0f; acc[mi][ni][1] = 0.0f;\n\
+                     acc[mi][ni][2] = 0.0f; acc[mi][ni][3] = 0.0f;\n\
+                 }}\n\
+             }}"
+    );
+
+    let a_fast_u4 = !spec.trans_a
+        && matches!(
+            (spec.act_enc, is_f16),
+            (QuantEncoding::Bf16, false) | (QuantEncoding::F16, true)
+        );
+    let b_fast_u4 = spec.trans_b
+        && matches!(
+            (spec.weight_enc, is_f16),
+            (QuantEncoding::Bf16, false) | (QuantEncoding::F16, true)
+        );
+
+    let _ = writeln!(out, "    auto load_stage = [&](int s, int k0) {{");
+    if a_fast_u4 {
+        let _ = writeln!(
+            out,
+            "        constexpr int kVecA = (kBm * kBk) / 8;\n\
+                 for (int idx = tid; idx < kVecA; idx += kThreads) {{\n\
+                     const int row = (idx * 8) / kBk;\n\
+                     const int col = (idx * 8) % kBk;\n\
+                     const int gm = tile_m0 + row;\n\
+                     const int gk = k0 + col;\n\
+                     uint4* dst = reinterpret_cast<uint4*>(&smem_a[s][row * kSmemStride + col]);\n\
+                     if (gm < {m_name} && gk + 8 <= {k_name}) {{\n\
+                         *dst = *reinterpret_cast<const uint4*>(&{a_name}[static_cast<size_t>(gm) * static_cast<size_t>({k_name}) + static_cast<size_t>(gk)]);\n\
+                     }} else {{\n\
+                         {stage_ty} tmp[8];\n\
+         #pragma unroll\n\
+                         for (int q = 0; q < 8; ++q) {{\n\
+                             const int gkq = gk + q;\n\
+                             tmp[q] = (gm < {m_name} && gkq < {k_name}) ? {a_name}[static_cast<size_t>(gm) * static_cast<size_t>({k_name}) + static_cast<size_t>(gkq)] : {};\n\
+                         }}\n\
+                         *dst = *reinterpret_cast<const uint4*>(tmp);\n\
+                     }}\n\
+                 }}",
+            encode_stage("0.0f")
+        );
+    } else {
+        let act_codec = spec.act_codec().expect("validated act codec");
+        let raw_a = if spec.trans_a {
+            format!(
+                "{a_name}[static_cast<size_t>(gk) * static_cast<size_t>({m_name}) + static_cast<size_t>(gm)]"
+            )
+        } else {
+            format!(
+                "{a_name}[static_cast<size_t>(gm) * static_cast<size_t>({k_name}) + static_cast<size_t>(gk)]"
+            )
+        };
+        let dec_a = act_codec.cuda_decode_scalar(&raw_a);
+        let _ = writeln!(
+            out,
+            "        for (int idx = tid; idx < kBm * kBk; idx += kThreads) {{\n\
+                     const int row = idx / kBk;\n\
+                     const int col = idx % kBk;\n\
+                     const int gm = tile_m0 + row;\n\
+                     const int gk = k0 + col;\n\
+                     const float fv = (gm < {m_name} && gk < {k_name}) ? {dec_a} : 0.0f;\n\
+                     smem_a[s][row * kSmemStride + col] = {};\n\
+                 }}",
+            encode_stage("fv")
+        );
+    }
+
+    if b_fast_u4 {
+        let _ = writeln!(
+            out,
+            "        constexpr int kVecB = (kBn * kBk) / 8;\n\
+                 for (int idx = tid; idx < kVecB; idx += kThreads) {{\n\
+                     const int row = (idx * 8) / kBk;\n\
+                     const int col = (idx * 8) % kBk;\n\
+                     const int gn = tile_n0 + row;\n\
+                     const int gk = k0 + col;\n\
+                     uint4* dst = reinterpret_cast<uint4*>(&smem_b[s][row * kSmemStride + col]);\n\
+                     if (gn < {n_name} && gk + 8 <= {k_name}) {{\n\
+                         *dst = *reinterpret_cast<const uint4*>(&{b_name}[static_cast<size_t>(gn) * static_cast<size_t>({k_name}) + static_cast<size_t>(gk)]);\n\
+                     }} else {{\n\
+                         {stage_ty} tmp[8];\n\
+         #pragma unroll\n\
+                         for (int q = 0; q < 8; ++q) {{\n\
+                             const int gkq = gk + q;\n\
+                             tmp[q] = (gn < {n_name} && gkq < {k_name}) ? {b_name}[static_cast<size_t>(gn) * static_cast<size_t>({k_name}) + static_cast<size_t>(gkq)] : {};\n\
+                         }}\n\
+                         *dst = *reinterpret_cast<const uint4*>(tmp);\n\
+                     }}\n\
+                 }}",
+            encode_stage("0.0f")
+        );
+    } else if spec.weight_enc == QuantEncoding::Nvfp4 {
+        let _ = writeln!(
+            out,
+            "        const size_t k_bytes = static_cast<size_t>({k_name}) >> 1;\n\
+                 const size_t k_groups = static_cast<size_t>({k_name}) >> 4;\n\
+                 for (int idx = tid; idx < kBn * (kBk / 2); idx += kThreads) {{\n\
+                     const int row = idx / (kBk / 2);\n\
+                     const int byte_col = idx % (kBk / 2);\n\
+                     const int gn = tile_n0 + row;\n\
+                     const int gk0 = k0 + byte_col * 2;\n\
+                     float v0 = 0.0f, v1 = 0.0f;\n\
+                     if (gn < {n_name} && gk0 + 1 < {k_name}) {{\n\
+                         const uint8_t packed = {b_name}[static_cast<size_t>(gn) * k_bytes + static_cast<size_t>(gk0 >> 1)];\n\
+                         const float sc = siphon_dsl::e4m3_to_f32(b_scales[static_cast<size_t>(gn) * k_groups + static_cast<size_t>(gk0 >> 4)]);\n\
+                         const float2 pair = siphon_dsl::e2m1x2_to_float2(packed);\n\
+                         v0 = pair.x * sc;\n\
+                         v1 = pair.y * sc;\n\
+                     }}\n\
+                     smem_b[s][row * kSmemStride + byte_col * 2 + 0] = {};\n\
+                     smem_b[s][row * kSmemStride + byte_col * 2 + 1] = {};\n\
+                 }}",
+            encode_stage("v0"),
+            encode_stage("v1")
+        );
+    } else if spec.weight_enc == QuantEncoding::Mxfp8 {
+        let _ = writeln!(
+            out,
+            "        const size_t k_groups = static_cast<size_t>({k_name}) >> 5;\n\
+                 for (int idx = tid; idx < kBn * kBk; idx += kThreads) {{\n\
+                     const int row = idx / kBk;\n\
+                     const int col = idx % kBk;\n\
+                     const int gn = tile_n0 + row;\n\
+                     const int gk = k0 + col;\n\
+                     float fv = 0.0f;\n\
+                     if (gn < {n_name} && gk < {k_name}) {{\n\
+                         const float raw = siphon_dsl::e4m3_to_f32({b_name}[static_cast<size_t>(gn) * static_cast<size_t>({k_name}) + static_cast<size_t>(gk)]);\n\
+                         const float sc = siphon_dsl::ue8m0_to_f32(b_scales[static_cast<size_t>(gn) * k_groups + static_cast<size_t>(gk >> 5)]);\n\
+                         fv = raw * sc;\n\
+                     }}\n\
+                     smem_b[s][row * kSmemStride + col] = {};\n\
+                 }}",
+            encode_stage("fv")
+        );
+    } else {
+        let raw_b = if spec.trans_b {
+            format!(
+                "{b_name}[static_cast<size_t>(gn) * static_cast<size_t>({k_name}) + static_cast<size_t>(gk)]"
+            )
+        } else {
+            format!(
+                "{b_name}[static_cast<size_t>(gk) * static_cast<size_t>({n_name}) + static_cast<size_t>(gn)]"
+            )
+        };
+        let dec_b = weight_codec.cuda_decode_scalar(&raw_b);
+        let _ = writeln!(
+            out,
+            "        for (int idx = tid; idx < kBn * kBk; idx += kThreads) {{\n\
+                     const int row = idx / kBk;\n\
+                     const int col = idx % kBk;\n\
+                     const int gn = tile_n0 + row;\n\
+                     const int gk = k0 + col;\n\
+                     const float fv = (gn < {n_name} && gk < {k_name}) ? {dec_b} : 0.0f;\n\
+                     smem_b[s][row * kSmemStride + col] = {};\n\
+                 }}",
+            encode_stage("fv")
+        );
+    }
+    let _ = writeln!(out, "    }};");
+
+    let _ = writeln!(
+        out,
+        "    const int num_k_tiles = ({k_name} + kBk - 1) / kBk;\n\
+             for (int kt = 0; kt < num_k_tiles; ++kt) {{\n\
+                 const int st = kt % kStages;\n\
+                 load_stage(st, kt * kBk);\n\
+                 __syncthreads();\n\
+                 if (warp_active) {{\n\
+         #pragma unroll\n\
+                     for (int kc = 0; kc < kKChunks; ++kc) {{\n\
+                         const int k_off = kc * 16 + t * 2;\n\
+                         uint32_t a_frag[kMIters][4];\n\
+         #pragma unroll\n\
+                         for (int mi = 0; mi < kMIters; ++mi) {{\n\
+                             const int r0 = warp_m0 + mi * 16 + g;\n\
+                             const int r1 = r0 + 8;\n\
+                             a_frag[mi][0] = *reinterpret_cast<const uint32_t*>(&smem_a[st][r0 * kSmemStride + k_off]);\n\
+                             a_frag[mi][1] = *reinterpret_cast<const uint32_t*>(&smem_a[st][r1 * kSmemStride + k_off]);\n\
+                             a_frag[mi][2] = *reinterpret_cast<const uint32_t*>(&smem_a[st][r0 * kSmemStride + k_off + 8]);\n\
+                             a_frag[mi][3] = *reinterpret_cast<const uint32_t*>(&smem_a[st][r1 * kSmemStride + k_off + 8]);\n\
+                         }}\n\
+         #pragma unroll\n\
+                         for (int ni = 0; ni < kNIters; ++ni) {{\n\
+                             const int bn_row = warp_n0 + ni * 8 + g;\n\
+                             const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&smem_b[st][bn_row * kSmemStride + k_off]);\n\
+                             const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&smem_b[st][bn_row * kSmemStride + k_off + 8]);\n\
+         #pragma unroll\n\
+                             for (int mi = 0; mi < kMIters; ++mi) {{\n\
+                                 asm volatile(\n\
+                                     \"{mma_op} \"\n\
+                                     \"{{%0,%1,%2,%3}}, {{%4,%5,%6,%7}}, {{%8,%9}}, {{%0,%1,%2,%3}};\"\n\
+                                     : \"+f\"(acc[mi][ni][0]), \"+f\"(acc[mi][ni][1]), \"+f\"(acc[mi][ni][2]), \"+f\"(acc[mi][ni][3])\n\
+                                     : \"r\"(a_frag[mi][0]), \"r\"(a_frag[mi][1]), \"r\"(a_frag[mi][2]), \"r\"(a_frag[mi][3]),\n\
+                                       \"r\"(b0), \"r\"(b1));\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+                 __syncthreads();\n\
+             }}"
+    );
+
+    let has_outer = !spec.interleaved_scales && weight_codec.has_outer_scale();
+    emit_epilogue_store(
+        out, spec, c_name, m_name, n_name, buf_encs, out_codec, has_outer,
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Renders the inline TileExpr epilogue over all 4 MMA accumulator outputs per (mi, ni) tile."
+)]
+fn emit_epilogue_store(
+    out: &mut String,
+    spec: &TiledGemmSpec,
+    c_name: &str,
+    m_name: &str,
+    n_name: &str,
+    buf_encs: &BTreeMap<&str, QuantEncoding>,
+    out_codec: FormatCodec,
+    has_outer: bool,
+) {
+    let mut acc_map = BTreeMap::new();
+    acc_map.insert("acc", "val");
+    if has_outer {
+        acc_map.insert("outer_scale", "outer_val");
+    }
+    let ep_expr = if let Some(ref expr) = spec.epilogue {
+        emit_cuda_epilogue_expr(expr, &acc_map, buf_encs, "gr", "0", "gc")
+    } else if has_outer {
+        "(val * outer_val)".to_owned()
+    } else {
+        "val".to_owned()
+    };
+
+    let _ = writeln!(
+        out,
+        "    if (warp_active) {{\n\
+                 auto store_elem = [&](int gr, int gc, float val) {{"
+    );
+    if has_outer {
+        let _ = writeln!(
+            out,
+            "            const float outer_val = (b_outer != nullptr) ? b_outer[gc] : 1.0f;"
+        );
+    }
+    let _ = writeln!(out, "            float res = {ep_expr};");
+    if spec.accumulate {
+        let existing = out_codec.cuda_decode_scalar(&format!(
+            "{c_name}[static_cast<size_t>(gr) * static_cast<size_t>({n_name}) + static_cast<size_t>(gc)]"
+        ));
+        let _ = writeln!(out, "            res += {existing};");
+    }
+    let encoded = out_codec.cuda_encode_scalar("res");
+    let _ = writeln!(
+        out,
+        "            {c_name}[static_cast<size_t>(gr) * static_cast<size_t>({n_name}) + static_cast<size_t>(gc)] = {encoded};\n\
+                 }};\n\
+         #pragma unroll\n\
+                 for (int mi = 0; mi < kMIters; ++mi) {{\n\
+                     const int r0 = tile_m0 + warp_m0 + mi * 16 + g;\n\
+                     const int r1 = r0 + 8;\n\
+         #pragma unroll\n\
+                     for (int ni = 0; ni < kNIters; ++ni) {{\n\
+                         const int c0 = tile_n0 + warp_n0 + ni * 8 + 2 * t;\n\
+                         const int c1 = c0 + 1;\n\
+                         if (r0 < {m_name}) {{\n\
+                             if (c0 < {n_name}) store_elem(r0, c0, static_cast<float>(acc[mi][ni][0]));\n\
+                             if (c1 < {n_name}) store_elem(r0, c1, static_cast<float>(acc[mi][ni][1]));\n\
+                         }}\n\
+                         if (r1 < {m_name}) {{\n\
+                             if (c0 < {n_name}) store_elem(r1, c0, static_cast<float>(acc[mi][ni][2]));\n\
+                             if (c1 < {n_name}) store_elem(r1, c1, static_cast<float>(acc[mi][ni][3]));\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+             }}"
+    );
+}

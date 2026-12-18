@@ -1,0 +1,81 @@
+#[doc("Composable TiledGemm BF16 Tensor Core / simdgroup_matrix 64x64x32 GEMM with fused per-column bias + SiLU TileExpr epilogue (portable CUDA sm_120a/sm_89 + Apple Metal).")]
+#[occupancy(min_blocks = 1, max_spills = 0)]
+kernel tiled_gemm_bf16_bias_silu(
+    weight bias: bf16,
+) {
+    tiled_gemm(
+        m = 256,
+        n = 2048,
+        k = 2048,
+        tile = (64, 64, 32),
+        weight = bf16,
+        act = bf16,
+        out = bf16,
+    ) {
+        epilogue {
+            silu(acc + load_scalar(bias, elem))
+        }
+    }
+}
+
+#[doc("Composable TiledGemm INT8 Tensor Core m16n8k32 64x128x32 GEMM with interleaved per-row x_scale and per-col w_scale -> BF16 epilogue.")]
+#[occupancy(min_blocks = 1, max_spills = 0)]
+kernel tiled_gemm_int8_scaled_64x128(
+    act x_scale: f32,
+    weight w_scale: f32,
+) {
+    tiled_gemm(
+        m = 256,
+        n = 2048,
+        k = 2048,
+        tile = (64, 128, 32),
+        weight = int8,
+        act = int8,
+        out = bf16,
+        swizzle = pad_16b,
+        interleaved_scales = true,
+    ) {
+        epilogue {
+            acc * load_scalar(x_scale, row) * load_scalar(w_scale, elem)
+        }
+    }
+}
+
+#[doc("Composable TiledGemm FP8 E4M3 Tensor Core m16n8k32 64x64x32 GEMM with per-row outer scale epilogue.")]
+#[occupancy(min_blocks = 1, max_spills = 0)]
+kernel tiled_gemm_fp8_scaled_64x64(
+    weight out_scale: f32,
+) {
+    tiled_gemm(
+        m = 256,
+        n = 2048,
+        k = 2048,
+        tile = (64, 64, 32),
+        weight = fp8_e4m3,
+        act = fp8_e4m3,
+        out = bf16,
+        swizzle = pad_16b,
+    ) {
+        epilogue {
+            acc * load_scalar(out_scale, elem)
+        }
+    }
+}
+
+#[doc("Composable TiledGemm NVFP4 weight x BF16 activation 64x64x32 GEMM with FormatCodec on-the-fly E2M1 dequantization and outer_scale epilogue.")]
+#[occupancy(min_blocks = 1, max_spills = 0)]
+kernel tiled_gemm_nvfp4_bf16_64x64 {
+    tiled_gemm(
+        m = 128,
+        n = 2048,
+        k = 2048,
+        tile = (64, 64, 32),
+        weight = nvfp4,
+        act = bf16,
+        out = bf16,
+    ) {
+        epilogue {
+            acc * outer_scale
+        }
+    }
+}
