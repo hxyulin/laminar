@@ -2735,7 +2735,7 @@ extern "C" void laminar_cpu_vision_run_graph(
             all_batch_indep = false;
         }
     }
-    if (all_batch_indep && common_batch >= n_pcores) {
+    if (all_batch_indep) {
         for (int32_t i = 0; i < num_ops; ++i) {
             bundle_ops[i].fn = &exec_op_trampoline;
             bundle_ops[i].args = &ops[i];
