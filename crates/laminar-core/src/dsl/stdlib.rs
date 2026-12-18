@@ -164,6 +164,12 @@ pub const MISTRAL5_KERNEL_NAMES: &[&str] = &[
     "ml5_moe_sigmoid_bias_topk",
     "ml5_moe_mxfp4_w1_act",
     "ml5_moe_mxfp4_w2_combine",
+    "ml5_moe_nvfp4_w1_act",
+    "ml5_moe_nvfp4_w2_combine",
+    "ml5_moe_absvq4d256_w1_act",
+    "ml5_moe_absvq4d256_w2_combine",
+    "ml5_moe_absvq8d16_w1_act",
+    "ml5_moe_absvq8d16_w2_combine",
     "ml5_moe_absvq256_w1_act",
     "ml5_moe_absvq256_w2_combine",
     "ml5_moe_absvq4096_w1_act",
@@ -658,7 +664,7 @@ mod tests {
     #[test]
     fn mistral5_suite_emits_metal_and_cuda_bundles() {
         let progs = mistral5_suite_programs();
-        assert_eq!(progs.len(), 34);
+        assert_eq!(progs.len(), 40);
 
         let metal_src = emit_metal_bundle(&progs).expect("emit Mistral 5 Metal bundle");
         let cuda_sm120 =

@@ -96,6 +96,21 @@ inline float absvq_dot8(device const uchar* cb_u8, uint idx, uint sgn, float sc6
     return sub * sc64;
 }
 
+inline float absvq_dot4x2(device const uchar* cb4d_u8, uint idx0, uint idx1, uint sgn, float sc64, thread const float x[8]) {
+    uchar4 b0 = *(device const uchar4*)(cb4d_u8 + ulong(idx0) * 4ul);
+    uchar4 b1 = *(device const uchar4*)(cb4d_u8 + ulong(idx1) * 4ul);
+    float sub = 0.0f;
+    sub = fma(((sgn & 1u)   != 0u ? -float(b0.x) : float(b0.x)), x[0], sub);
+    sub = fma(((sgn & 2u)   != 0u ? -float(b0.y) : float(b0.y)), x[1], sub);
+    sub = fma(((sgn & 4u)   != 0u ? -float(b0.z) : float(b0.z)), x[2], sub);
+    sub = fma(((sgn & 8u)   != 0u ? -float(b0.w) : float(b0.w)), x[3], sub);
+    sub = fma(((sgn & 16u)  != 0u ? -float(b1.x) : float(b1.x)), x[4], sub);
+    sub = fma(((sgn & 32u)  != 0u ? -float(b1.y) : float(b1.y)), x[5], sub);
+    sub = fma(((sgn & 64u)  != 0u ? -float(b1.z) : float(b1.z)), x[6], sub);
+    sub = fma(((sgn & 128u) != 0u ? -float(b1.w) : float(b1.w)), x[7], sub);
+    return sub * sc64;
+}
+
 } // namespace ml5_metal"#;
 }
 
@@ -406,6 +421,36 @@ __device__ __forceinline__ float absvq_dot8(
     const float c5 = static_cast<float>((cv.y >> 8u) & 0xffu);
     const float c6 = static_cast<float>((cv.y >> 16u) & 0xffu);
     const float c7 = static_cast<float>(cv.y >> 24u);
+    float sub = 0.0f;
+    sub = fmaf(((sgn & 1u)   != 0u ? -c0 : c0), x[0], sub);
+    sub = fmaf(((sgn & 2u)   != 0u ? -c1 : c1), x[1], sub);
+    sub = fmaf(((sgn & 4u)   != 0u ? -c2 : c2), x[2], sub);
+    sub = fmaf(((sgn & 8u)   != 0u ? -c3 : c3), x[3], sub);
+    sub = fmaf(((sgn & 16u)  != 0u ? -c4 : c4), x[4], sub);
+    sub = fmaf(((sgn & 32u)  != 0u ? -c5 : c5), x[5], sub);
+    sub = fmaf(((sgn & 64u)  != 0u ? -c6 : c6), x[6], sub);
+    sub = fmaf(((sgn & 128u) != 0u ? -c7 : c7), x[7], sub);
+    return sub * sc64;
+}
+
+__device__ __forceinline__ float absvq_dot4x2(
+    const uint8_t* __restrict__ cb4d_u8,
+    uint32_t idx0,
+    uint32_t idx1,
+    uint32_t sgn,
+    float sc64,
+    const float x[8]
+) {
+    const uint32_t cv0 = *reinterpret_cast<const uint32_t*>(cb4d_u8 + static_cast<uint64_t>(idx0) * 4ull);
+    const uint32_t cv1 = *reinterpret_cast<const uint32_t*>(cb4d_u8 + static_cast<uint64_t>(idx1) * 4ull);
+    const float c0 = static_cast<float>(cv0 & 0xffu);
+    const float c1 = static_cast<float>((cv0 >> 8u) & 0xffu);
+    const float c2 = static_cast<float>((cv0 >> 16u) & 0xffu);
+    const float c3 = static_cast<float>(cv0 >> 24u);
+    const float c4 = static_cast<float>(cv1 & 0xffu);
+    const float c5 = static_cast<float>((cv1 >> 8u) & 0xffu);
+    const float c6 = static_cast<float>((cv1 >> 16u) & 0xffu);
+    const float c7 = static_cast<float>(cv1 >> 24u);
     float sub = 0.0f;
     sub = fmaf(((sgn & 1u)   != 0u ? -c0 : c0), x[0], sub);
     sub = fmaf(((sgn & 2u)   != 0u ? -c1 : c1), x[1], sub);
@@ -4784,6 +4829,748 @@ kernel ml5_moe_absvq4096_w2_combine(
             uint s_idx = (c0 + lane * 8u) >> p.group_shift;
             float sc64 = float(s_ptr[s_idx]) * 0.015625f;
             acc += absvq_dot8(cb_u8, idx, sgn, sc64, x);
+        }
+        total = fma(acc, weight, total);
+    }
+
+    total = simd_sum(total);
+    if (lane == 0u) {
+        latent_out[ulong(row) * ulong(p.latent_dim) + ulong(out_d)] = bfloat(total);
+    }"#;
+    }
+}
+
+#[doc("Mistral 5 fused AbsVQ-4D-256 (3.0625/3.125 bpw, 96B/256w: 64B u8 idxs + 32B signs + F16 g128/g256 scales + 1 KB LUT) routed expert W1 + clamped squared-ReLU.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel ml5_moe_absvq4d256_w1_act(
+    act latent_in: bf16,
+    meta topk_ids: u32,
+    weight w1_q: u8,
+    weight w1_s: f16,
+    weight cb_u8: u8,
+    out expert_hidden: bf16,
+    param num_tokens: u32,
+    param topk: u32,
+    param latent_dim: u32,
+    param hidden_dim: u32,
+    param group_shift: u32,
+    param clamp_scale: f32,
+    param inv_clamp_scale: f32,
+) {
+    uses ml5_common;
+    grid (1024, 10, 1);
+
+    schedule {
+        threads: 128,
+        tile: (4, 1, 256),
+        unroll: 4,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
+        body r#"    using namespace ml5_cuda;
+    const uint32_t warp_id = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t out_n = blockIdx.x * 4u + warp_id;
+    const uint32_t slot = blockIdx.y;
+    const uint32_t row = blockIdx.z;
+    if (out_n >= hidden_dim || slot >= topk || row >= num_tokens) return;
+
+    const uint32_t expert_id = topk_ids[static_cast<uint64_t>(row) * static_cast<uint64_t>(topk) + slot];
+    const uint32_t n_chunks = latent_dim >> 8u;
+    const uint32_t row_bytes = n_chunks * 96u;
+    const uint32_t row_scales = latent_dim >> group_shift;
+
+    const uint64_t expert_row = static_cast<uint64_t>(expert_id) * static_cast<uint64_t>(hidden_dim) + out_n;
+    const uint8_t* q_ptr = w1_q + expert_row * static_cast<uint64_t>(row_bytes);
+    const __half* s_ptr = w1_s + expert_row * static_cast<uint64_t>(row_scales);
+    const __nv_bfloat16* x_ptr = latent_in + static_cast<uint64_t>(row) * static_cast<uint64_t>(latent_dim);
+
+    float acc = 0.0f;
+    for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+        const uint32_t c0 = ch << 8u;
+        const uint4 xv = *reinterpret_cast<const uint4*>(x_ptr + c0 + lane * 8u);
+        float x[8];
+        x[0] = siphon_dsl::bf16_lo(xv.x);
+        x[1] = siphon_dsl::bf16_hi(xv.x);
+        x[2] = siphon_dsl::bf16_lo(xv.y);
+        x[3] = siphon_dsl::bf16_hi(xv.y);
+        x[4] = siphon_dsl::bf16_lo(xv.z);
+        x[5] = siphon_dsl::bf16_hi(xv.z);
+        x[6] = siphon_dsl::bf16_lo(xv.w);
+        x[7] = siphon_dsl::bf16_hi(xv.w);
+        fwht256_warp(x, lane);
+
+        const uint8_t* ch_q = q_ptr + static_cast<uint64_t>(ch) * 96ull;
+        const uint32_t idxs = *reinterpret_cast<const uint16_t*>(ch_q + lane * 2u);
+        const uint32_t idx0 = idxs & 0xffu;
+        const uint32_t idx1 = idxs >> 8u;
+        const uint32_t sgn = ch_q[64u + lane];
+        const uint32_t s_idx = (c0 + lane * 8u) >> group_shift;
+        const float sc64 = __half2float(s_ptr[s_idx]) * 0.015625f;
+        acc += absvq_dot4x2(cb_u8, idx0, idx1, sgn, sc64, x);
+    }
+
+    acc = warp_sum_f32(acc);
+    if (lane == 0u) {
+        const uint64_t dst = (static_cast<uint64_t>(row) * static_cast<uint64_t>(topk) + slot) * static_cast<uint64_t>(hidden_dim) + out_n;
+        expert_hidden[dst] = apply_clamped_relu2(acc, clamp_scale, inv_clamp_scale);
+    }"#;
+    }
+
+    intrinsic metal {
+        body r#"    using namespace ml5_metal;
+    uint sg_id = sg;
+    uint out_n = tgid.x * 4u + sg_id;
+    uint slot = tgid.y;
+    uint row = tgid.z;
+    if (out_n >= p.hidden_dim || slot >= p.topk || row >= p.num_tokens) return;
+
+    uint expert_id = topk_ids[ulong(row) * ulong(p.topk) + ulong(slot)];
+    uint n_chunks = p.latent_dim >> 8u;
+    uint row_bytes = n_chunks * 96u;
+    uint row_scales = p.latent_dim >> p.group_shift;
+
+    ulong expert_row = ulong(expert_id) * ulong(p.hidden_dim) + ulong(out_n);
+    device const uchar* q_ptr = w1_q + expert_row * ulong(row_bytes);
+    device const half* s_ptr = w1_s + expert_row * ulong(row_scales);
+    device const bfloat* x_ptr = latent_in + ulong(row) * ulong(p.latent_dim);
+
+    float acc = 0.0f;
+    for (uint ch = 0u; ch < n_chunks; ++ch) {
+        uint c0 = ch << 8u;
+        bfloat4 x0 = *(device const bfloat4*)(x_ptr + c0 + lane * 8u);
+        bfloat4 x1 = *(device const bfloat4*)(x_ptr + c0 + lane * 8u + 4u);
+        float x[8] = {
+            float(x0.x), float(x0.y), float(x0.z), float(x0.w),
+            float(x1.x), float(x1.y), float(x1.z), float(x1.w)
+        };
+        fwht256_simd(x, lane);
+
+        device const uchar* ch_q = q_ptr + ulong(ch) * 96ul;
+        uint idxs = uint(*(device const ushort*)(ch_q + lane * 2u));
+        uint idx0 = idxs & 0xffu;
+        uint idx1 = idxs >> 8u;
+        uint sgn = uint(ch_q[64u + lane]);
+        uint s_idx = (c0 + lane * 8u) >> p.group_shift;
+        float sc64 = float(s_ptr[s_idx]) * 0.015625f;
+        acc += absvq_dot4x2(cb_u8, idx0, idx1, sgn, sc64, x);
+    }
+
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        ulong dst = (ulong(row) * ulong(p.topk) + ulong(slot)) * ulong(p.hidden_dim) + ulong(out_n);
+        expert_hidden[dst] = apply_clamped_relu2(acc, p.clamp_scale, p.inv_clamp_scale);
+    }"#;
+    }
+}
+
+#[doc("Mistral 5 fused AbsVQ-4D-256 (3.0625/3.125 bpw, 96B/256w + F16 g128/g256 scales + 1 KB LUT) routed expert W2 + weighted combine.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel ml5_moe_absvq4d256_w2_combine(
+    act expert_hidden: bf16,
+    meta topk_ids: u32,
+    meta topk_weights: f32,
+    weight w2_q: u8,
+    weight w2_s: f16,
+    weight cb_u8: u8,
+    out latent_out: bf16,
+    param num_tokens: u32,
+    param topk: u32,
+    param latent_dim: u32,
+    param hidden_dim: u32,
+    param group_shift: u32,
+) {
+    uses ml5_common;
+    grid (192, 1, 1);
+
+    schedule {
+        threads: 128,
+        tile: (4, 1, 256),
+        unroll: 4,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
+        body r#"    using namespace ml5_cuda;
+    const uint32_t warp_id = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t out_d = blockIdx.x * 4u + warp_id;
+    const uint32_t row = blockIdx.y;
+    if (out_d >= latent_dim || row >= num_tokens) return;
+
+    const uint32_t n_chunks = hidden_dim >> 8u;
+    const uint32_t row_bytes = n_chunks * 96u;
+    const uint32_t row_scales = hidden_dim >> group_shift;
+
+    float total = 0.0f;
+    for (uint32_t slot = 0u; slot < topk; ++slot) {
+        const uint64_t slot_idx = static_cast<uint64_t>(row) * static_cast<uint64_t>(topk) + slot;
+        const uint32_t expert_id = topk_ids[slot_idx];
+        const float weight = topk_weights[slot_idx];
+
+        const uint64_t expert_row = static_cast<uint64_t>(expert_id) * static_cast<uint64_t>(latent_dim) + out_d;
+        const uint8_t* q_ptr = w2_q + expert_row * static_cast<uint64_t>(row_bytes);
+        const __half* s_ptr = w2_s + expert_row * static_cast<uint64_t>(row_scales);
+        const __nv_bfloat16* h_ptr = expert_hidden + slot_idx * static_cast<uint64_t>(hidden_dim);
+
+        float acc = 0.0f;
+        for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+            const uint32_t c0 = ch << 8u;
+            const uint4 hv = *reinterpret_cast<const uint4*>(h_ptr + c0 + lane * 8u);
+            float x[8];
+            x[0] = siphon_dsl::bf16_lo(hv.x);
+            x[1] = siphon_dsl::bf16_hi(hv.x);
+            x[2] = siphon_dsl::bf16_lo(hv.y);
+            x[3] = siphon_dsl::bf16_hi(hv.y);
+            x[4] = siphon_dsl::bf16_lo(hv.z);
+            x[5] = siphon_dsl::bf16_hi(hv.z);
+            x[6] = siphon_dsl::bf16_lo(hv.w);
+            x[7] = siphon_dsl::bf16_hi(hv.w);
+            fwht256_warp(x, lane);
+
+            const uint8_t* ch_q = q_ptr + static_cast<uint64_t>(ch) * 96ull;
+            const uint32_t idxs = *reinterpret_cast<const uint16_t*>(ch_q + lane * 2u);
+            const uint32_t idx0 = idxs & 0xffu;
+            const uint32_t idx1 = idxs >> 8u;
+            const uint32_t sgn = ch_q[64u + lane];
+            const uint32_t s_idx = (c0 + lane * 8u) >> group_shift;
+            const float sc64 = __half2float(s_ptr[s_idx]) * 0.015625f;
+            acc += absvq_dot4x2(cb_u8, idx0, idx1, sgn, sc64, x);
+        }
+        total = fmaf(acc, weight, total);
+    }
+
+    total = warp_sum_f32(total);
+    if (lane == 0u) {
+        latent_out[static_cast<uint64_t>(row) * static_cast<uint64_t>(latent_dim) + out_d] = __float2bfloat16_rn(total);
+    }"#;
+    }
+
+    intrinsic metal {
+        body r#"    using namespace ml5_metal;
+    uint sg_id = sg;
+    uint out_d = tgid.x * 4u + sg_id;
+    uint row = tgid.y;
+    if (out_d >= p.latent_dim || row >= p.num_tokens) return;
+
+    uint n_chunks = p.hidden_dim >> 8u;
+    uint row_bytes = n_chunks * 96u;
+    uint row_scales = p.hidden_dim >> p.group_shift;
+
+    float total = 0.0f;
+    for (uint slot = 0u; slot < p.topk; ++slot) {
+        ulong slot_idx = ulong(row) * ulong(p.topk) + ulong(slot);
+        uint expert_id = topk_ids[slot_idx];
+        float weight = topk_weights[slot_idx];
+
+        ulong expert_row = ulong(expert_id) * ulong(p.latent_dim) + ulong(out_d);
+        device const uchar* q_ptr = w2_q + expert_row * ulong(row_bytes);
+        device const half* s_ptr = w2_s + expert_row * ulong(row_scales);
+        device const bfloat* h_ptr = expert_hidden + slot_idx * ulong(p.hidden_dim);
+
+        float acc = 0.0f;
+        for (uint ch = 0u; ch < n_chunks; ++ch) {
+            uint c0 = ch << 8u;
+            bfloat4 h0 = *(device const bfloat4*)(h_ptr + c0 + lane * 8u);
+            bfloat4 h1 = *(device const bfloat4*)(h_ptr + c0 + lane * 8u + 4u);
+            float x[8] = {
+                float(h0.x), float(h0.y), float(h0.z), float(h0.w),
+                float(h1.x), float(h1.y), float(h1.z), float(h1.w)
+            };
+            fwht256_simd(x, lane);
+
+            device const uchar* ch_q = q_ptr + ulong(ch) * 96ul;
+            uint idxs = uint(*(device const ushort*)(ch_q + lane * 2u));
+            uint idx0 = idxs & 0xffu;
+            uint idx1 = idxs >> 8u;
+            uint sgn = uint(ch_q[64u + lane]);
+            uint s_idx = (c0 + lane * 8u) >> p.group_shift;
+            float sc64 = float(s_ptr[s_idx]) * 0.015625f;
+            acc += absvq_dot4x2(cb_u8, idx0, idx1, sgn, sc64, x);
+        }
+        total = fma(acc, weight, total);
+    }
+
+    total = simd_sum(total);
+    if (lane == 0u) {
+        latent_out[ulong(row) * ulong(p.latent_dim) + ulong(out_d)] = bfloat(total);
+    }"#;
+    }
+}
+
+#[doc("Mistral 5 fused AbsVQ-8D-16 (1.5625/1.625 bpw, 48B/256w: 16B nibbles + 32B signs + F16 g128/g256 scales + 128 B LUT) routed expert W1 + clamped squared-ReLU.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel ml5_moe_absvq8d16_w1_act(
+    act latent_in: bf16,
+    meta topk_ids: u32,
+    weight w1_q: u8,
+    weight w1_s: f16,
+    weight cb_u8: u8,
+    out expert_hidden: bf16,
+    param num_tokens: u32,
+    param topk: u32,
+    param latent_dim: u32,
+    param hidden_dim: u32,
+    param group_shift: u32,
+    param clamp_scale: f32,
+    param inv_clamp_scale: f32,
+) {
+    uses ml5_common;
+    grid (1024, 10, 1);
+
+    schedule {
+        threads: 128,
+        tile: (4, 1, 256),
+        unroll: 4,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
+        body r#"    using namespace ml5_cuda;
+    const uint32_t warp_id = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t out_n = blockIdx.x * 4u + warp_id;
+    const uint32_t slot = blockIdx.y;
+    const uint32_t row = blockIdx.z;
+    if (out_n >= hidden_dim || slot >= topk || row >= num_tokens) return;
+
+    const uint32_t expert_id = topk_ids[static_cast<uint64_t>(row) * static_cast<uint64_t>(topk) + slot];
+    const uint32_t n_chunks = latent_dim >> 8u;
+    const uint32_t row_bytes = n_chunks * 48u;
+    const uint32_t row_scales = latent_dim >> group_shift;
+
+    const uint64_t expert_row = static_cast<uint64_t>(expert_id) * static_cast<uint64_t>(hidden_dim) + out_n;
+    const uint8_t* q_ptr = w1_q + expert_row * static_cast<uint64_t>(row_bytes);
+    const __half* s_ptr = w1_s + expert_row * static_cast<uint64_t>(row_scales);
+    const __nv_bfloat16* x_ptr = latent_in + static_cast<uint64_t>(row) * static_cast<uint64_t>(latent_dim);
+
+    float acc = 0.0f;
+    for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+        const uint32_t c0 = ch << 8u;
+        const uint4 xv = *reinterpret_cast<const uint4*>(x_ptr + c0 + lane * 8u);
+        float x[8];
+        x[0] = siphon_dsl::bf16_lo(xv.x);
+        x[1] = siphon_dsl::bf16_hi(xv.x);
+        x[2] = siphon_dsl::bf16_lo(xv.y);
+        x[3] = siphon_dsl::bf16_hi(xv.y);
+        x[4] = siphon_dsl::bf16_lo(xv.z);
+        x[5] = siphon_dsl::bf16_hi(xv.z);
+        x[6] = siphon_dsl::bf16_lo(xv.w);
+        x[7] = siphon_dsl::bf16_hi(xv.w);
+        fwht256_warp(x, lane);
+
+        const uint8_t* ch_q = q_ptr + static_cast<uint64_t>(ch) * 48ull;
+        const uint8_t nib_b = ch_q[lane >> 1u];
+        const uint32_t idx = ((lane & 1u) != 0u) ? (nib_b >> 4u) : (nib_b & 0x0fu);
+        const uint32_t sgn = ch_q[16u + lane];
+        const uint32_t s_idx = (c0 + lane * 8u) >> group_shift;
+        const float sc64 = __half2float(s_ptr[s_idx]) * 0.015625f;
+        acc += absvq_dot8(cb_u8, idx, sgn, sc64, x);
+    }
+
+    acc = warp_sum_f32(acc);
+    if (lane == 0u) {
+        const uint64_t dst = (static_cast<uint64_t>(row) * static_cast<uint64_t>(topk) + slot) * static_cast<uint64_t>(hidden_dim) + out_n;
+        expert_hidden[dst] = apply_clamped_relu2(acc, clamp_scale, inv_clamp_scale);
+    }"#;
+    }
+
+    intrinsic metal {
+        body r#"    using namespace ml5_metal;
+    uint sg_id = sg;
+    uint out_n = tgid.x * 4u + sg_id;
+    uint slot = tgid.y;
+    uint row = tgid.z;
+    if (out_n >= p.hidden_dim || slot >= p.topk || row >= p.num_tokens) return;
+
+    uint expert_id = topk_ids[ulong(row) * ulong(p.topk) + ulong(slot)];
+    uint n_chunks = p.latent_dim >> 8u;
+    uint row_bytes = n_chunks * 48u;
+    uint row_scales = p.latent_dim >> p.group_shift;
+
+    ulong expert_row = ulong(expert_id) * ulong(p.hidden_dim) + ulong(out_n);
+    device const uchar* q_ptr = w1_q + expert_row * ulong(row_bytes);
+    device const half* s_ptr = w1_s + expert_row * ulong(row_scales);
+    device const bfloat* x_ptr = latent_in + ulong(row) * ulong(p.latent_dim);
+
+    float acc = 0.0f;
+    for (uint ch = 0u; ch < n_chunks; ++ch) {
+        uint c0 = ch << 8u;
+        bfloat4 x0 = *(device const bfloat4*)(x_ptr + c0 + lane * 8u);
+        bfloat4 x1 = *(device const bfloat4*)(x_ptr + c0 + lane * 8u + 4u);
+        float x[8] = {
+            float(x0.x), float(x0.y), float(x0.z), float(x0.w),
+            float(x1.x), float(x1.y), float(x1.z), float(x1.w)
+        };
+        fwht256_simd(x, lane);
+
+        device const uchar* ch_q = q_ptr + ulong(ch) * 48ul;
+        uchar nib_b = ch_q[lane >> 1u];
+        uint idx = ((lane & 1u) != 0u) ? uint(nib_b >> 4u) : uint(nib_b & 0x0fu);
+        uint sgn = uint(ch_q[16u + lane]);
+        uint s_idx = (c0 + lane * 8u) >> p.group_shift;
+        float sc64 = float(s_ptr[s_idx]) * 0.015625f;
+        acc += absvq_dot8(cb_u8, idx, sgn, sc64, x);
+    }
+
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        ulong dst = (ulong(row) * ulong(p.topk) + ulong(slot)) * ulong(p.hidden_dim) + ulong(out_n);
+        expert_hidden[dst] = apply_clamped_relu2(acc, p.clamp_scale, p.inv_clamp_scale);
+    }"#;
+    }
+}
+
+#[doc("Mistral 5 fused AbsVQ-8D-16 (1.5625/1.625 bpw, 48B/256w + F16 g128/g256 scales + 128 B LUT) routed expert W2 + weighted combine.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel ml5_moe_absvq8d16_w2_combine(
+    act expert_hidden: bf16,
+    meta topk_ids: u32,
+    meta topk_weights: f32,
+    weight w2_q: u8,
+    weight w2_s: f16,
+    weight cb_u8: u8,
+    out latent_out: bf16,
+    param num_tokens: u32,
+    param topk: u32,
+    param latent_dim: u32,
+    param hidden_dim: u32,
+    param group_shift: u32,
+) {
+    uses ml5_common;
+    grid (192, 1, 1);
+
+    schedule {
+        threads: 128,
+        tile: (4, 1, 256),
+        unroll: 4,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
+        body r#"    using namespace ml5_cuda;
+    const uint32_t warp_id = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t out_d = blockIdx.x * 4u + warp_id;
+    const uint32_t row = blockIdx.y;
+    if (out_d >= latent_dim || row >= num_tokens) return;
+
+    const uint32_t n_chunks = hidden_dim >> 8u;
+    const uint32_t row_bytes = n_chunks * 48u;
+    const uint32_t row_scales = hidden_dim >> group_shift;
+
+    float total = 0.0f;
+    for (uint32_t slot = 0u; slot < topk; ++slot) {
+        const uint64_t slot_idx = static_cast<uint64_t>(row) * static_cast<uint64_t>(topk) + slot;
+        const uint32_t expert_id = topk_ids[slot_idx];
+        const float weight = topk_weights[slot_idx];
+
+        const uint64_t expert_row = static_cast<uint64_t>(expert_id) * static_cast<uint64_t>(latent_dim) + out_d;
+        const uint8_t* q_ptr = w2_q + expert_row * static_cast<uint64_t>(row_bytes);
+        const __half* s_ptr = w2_s + expert_row * static_cast<uint64_t>(row_scales);
+        const __nv_bfloat16* h_ptr = expert_hidden + slot_idx * static_cast<uint64_t>(hidden_dim);
+
+        float acc = 0.0f;
+        for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+            const uint32_t c0 = ch << 8u;
+            const uint4 hv = *reinterpret_cast<const uint4*>(h_ptr + c0 + lane * 8u);
+            float x[8];
+            x[0] = siphon_dsl::bf16_lo(hv.x);
+            x[1] = siphon_dsl::bf16_hi(hv.x);
+            x[2] = siphon_dsl::bf16_lo(hv.y);
+            x[3] = siphon_dsl::bf16_hi(hv.y);
+            x[4] = siphon_dsl::bf16_lo(hv.z);
+            x[5] = siphon_dsl::bf16_hi(hv.z);
+            x[6] = siphon_dsl::bf16_lo(hv.w);
+            x[7] = siphon_dsl::bf16_hi(hv.w);
+            fwht256_warp(x, lane);
+
+            const uint8_t* ch_q = q_ptr + static_cast<uint64_t>(ch) * 48ull;
+            const uint8_t nib_b = ch_q[lane >> 1u];
+            const uint32_t idx = ((lane & 1u) != 0u) ? (nib_b >> 4u) : (nib_b & 0x0fu);
+            const uint32_t sgn = ch_q[16u + lane];
+            const uint32_t s_idx = (c0 + lane * 8u) >> group_shift;
+            const float sc64 = __half2float(s_ptr[s_idx]) * 0.015625f;
+            acc += absvq_dot8(cb_u8, idx, sgn, sc64, x);
+        }
+        total = fmaf(acc, weight, total);
+    }
+
+    total = warp_sum_f32(total);
+    if (lane == 0u) {
+        latent_out[static_cast<uint64_t>(row) * static_cast<uint64_t>(latent_dim) + out_d] = __float2bfloat16_rn(total);
+    }"#;
+    }
+
+    intrinsic metal {
+        body r#"    using namespace ml5_metal;
+    uint sg_id = sg;
+    uint out_d = tgid.x * 4u + sg_id;
+    uint row = tgid.y;
+    if (out_d >= p.latent_dim || row >= p.num_tokens) return;
+
+    uint n_chunks = p.hidden_dim >> 8u;
+    uint row_bytes = n_chunks * 48u;
+    uint row_scales = p.hidden_dim >> p.group_shift;
+
+    float total = 0.0f;
+    for (uint slot = 0u; slot < p.topk; ++slot) {
+        ulong slot_idx = ulong(row) * ulong(p.topk) + ulong(slot);
+        uint expert_id = topk_ids[slot_idx];
+        float weight = topk_weights[slot_idx];
+
+        ulong expert_row = ulong(expert_id) * ulong(p.latent_dim) + ulong(out_d);
+        device const uchar* q_ptr = w2_q + expert_row * ulong(row_bytes);
+        device const half* s_ptr = w2_s + expert_row * ulong(row_scales);
+        device const bfloat* h_ptr = expert_hidden + slot_idx * ulong(p.hidden_dim);
+
+        float acc = 0.0f;
+        for (uint ch = 0u; ch < n_chunks; ++ch) {
+            uint c0 = ch << 8u;
+            bfloat4 h0 = *(device const bfloat4*)(h_ptr + c0 + lane * 8u);
+            bfloat4 h1 = *(device const bfloat4*)(h_ptr + c0 + lane * 8u + 4u);
+            float x[8] = {
+                float(h0.x), float(h0.y), float(h0.z), float(h0.w),
+                float(h1.x), float(h1.y), float(h1.z), float(h1.w)
+            };
+            fwht256_simd(x, lane);
+
+            device const uchar* ch_q = q_ptr + ulong(ch) * 48ul;
+            uchar nib_b = ch_q[lane >> 1u];
+            uint idx = ((lane & 1u) != 0u) ? uint(nib_b >> 4u) : uint(nib_b & 0x0fu);
+            uint sgn = uint(ch_q[16u + lane]);
+            uint s_idx = (c0 + lane * 8u) >> p.group_shift;
+            float sc64 = float(s_ptr[s_idx]) * 0.015625f;
+            acc += absvq_dot8(cb_u8, idx, sgn, sc64, x);
+        }
+        total = fma(acc, weight, total);
+    }
+
+    total = simd_sum(total);
+    if (lane == 0u) {
+        latent_out[ulong(row) * ulong(p.latent_dim) + ulong(out_d)] = bfloat(total);
+    }"#;
+    }
+}
+
+#[doc("Mistral 5 fused NVFP4 (E2M1 + block-16 UE4M3 scales + global_scale) routed expert W1 + clamped squared-ReLU.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel ml5_moe_nvfp4_w1_act(
+    act latent_in: bf16,
+    meta topk_ids: u32,
+    weight w1_q: u8,
+    weight w1_s: u8,
+    out expert_hidden: bf16,
+    param num_tokens: u32,
+    param topk: u32,
+    param latent_dim: u32,
+    param hidden_dim: u32,
+    param global_scale: f32,
+    param clamp_scale: f32,
+    param inv_clamp_scale: f32,
+) {
+    uses ml5_common;
+    grid (1024, 10, 1);
+
+    schedule {
+        threads: 128,
+        tile: (4, 1, 512),
+        unroll: 4,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
+        body r#"    using namespace ml5_cuda;
+    const uint32_t warp_id = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t out_n = blockIdx.x * 4u + warp_id;
+    const uint32_t slot = blockIdx.y;
+    const uint32_t row = blockIdx.z;
+    if (out_n >= hidden_dim || slot >= topk || row >= num_tokens) return;
+
+    const uint32_t expert_id = topk_ids[static_cast<uint64_t>(row) * static_cast<uint64_t>(topk) + slot];
+    const uint32_t n_blocks16 = latent_dim >> 4u;
+    const uint32_t row_q_bytes = latent_dim >> 1u;
+
+    const uint64_t expert_row = static_cast<uint64_t>(expert_id) * static_cast<uint64_t>(hidden_dim) + out_n;
+    const uint8_t* q_ptr = w1_q + expert_row * static_cast<uint64_t>(row_q_bytes);
+    const uint8_t* s_ptr = w1_s + expert_row * static_cast<uint64_t>(n_blocks16);
+    const __nv_bfloat16* x_ptr = latent_in + static_cast<uint64_t>(row) * static_cast<uint64_t>(latent_dim);
+
+    float acc = 0.0f;
+    uint32_t b0 = 0u;
+    for (; b0 + 32u <= n_blocks16; b0 += 32u) {
+        const uint32_t b = b0 + lane;
+        const float sc = fp8_e4m3_to_float(s_ptr[b]);
+        const uint2 q8 = *reinterpret_cast<const uint2*>(q_ptr + (b << 3u));
+        const uint32_t* x_bf16x2 = reinterpret_cast<const uint32_t*>(x_ptr + (b << 4u));
+        acc = fmaf(siphon_dsl::dot16_e2m1_bf16(x_bf16x2, q8.x, q8.y), sc, acc);
+    }
+    if (b0 + lane < n_blocks16) {
+        const uint32_t b = b0 + lane;
+        const float sc = fp8_e4m3_to_float(s_ptr[b]);
+        const uint2 q8 = *reinterpret_cast<const uint2*>(q_ptr + (b << 3u));
+        const uint32_t* x_bf16x2 = reinterpret_cast<const uint32_t*>(x_ptr + (b << 4u));
+        acc = fmaf(siphon_dsl::dot16_e2m1_bf16(x_bf16x2, q8.x, q8.y), sc, acc);
+    }
+
+    acc = warp_sum_f32(acc) * global_scale;
+    if (lane == 0u) {
+        const uint64_t dst = (static_cast<uint64_t>(row) * static_cast<uint64_t>(topk) + slot) * static_cast<uint64_t>(hidden_dim) + out_n;
+        expert_hidden[dst] = apply_clamped_relu2(acc, clamp_scale, inv_clamp_scale);
+    }"#;
+    }
+
+    intrinsic metal {
+        body r#"    using namespace ml5_metal;
+    uint sg_id = sg;
+    uint out_n = tgid.x * 4u + sg_id;
+    uint slot = tgid.y;
+    uint row = tgid.z;
+    if (out_n >= p.hidden_dim || slot >= p.topk || row >= p.num_tokens) return;
+
+    uint expert_id = topk_ids[ulong(row) * ulong(p.topk) + ulong(slot)];
+    uint n_blocks16 = p.latent_dim >> 4u;
+    uint row_q_bytes = p.latent_dim >> 1u;
+
+    ulong expert_row = ulong(expert_id) * ulong(p.hidden_dim) + ulong(out_n);
+    device const uchar* q_ptr = w1_q + expert_row * ulong(row_q_bytes);
+    device const uchar* s_ptr = w1_s + expert_row * ulong(n_blocks16);
+    device const bfloat* x_ptr = latent_in + ulong(row) * ulong(p.latent_dim);
+
+    uint lane_blk = lane >> 2u;
+    uint lane_sub = (lane & 3u) * 2u;
+    uint lane_x = (lane & 3u) * 4u;
+
+    float acc = 0.0f;
+    for (uint b0 = 0u; b0 < n_blocks16; b0 += 8u) {
+        uint b = b0 + lane_blk;
+        if (b < n_blocks16) {
+            float sc = fp8_e4m3_to_float(s_ptr[b]);
+            uchar b_lo = q_ptr[b * 8u + lane_sub];
+            uchar b_hi = q_ptr[b * 8u + lane_sub + 1u];
+            bfloat4 xv = *(device const bfloat4*)(x_ptr + b * 16u + lane_x);
+            float sub = fma(E2M1_LUT[b_lo & 0xFu], float(xv.x),
+                        fma(E2M1_LUT[b_lo >> 4u],  float(xv.y),
+                        fma(E2M1_LUT[b_hi & 0xFu], float(xv.z),
+                            E2M1_LUT[b_hi >> 4u] * float(xv.w))));
+            acc = fma(sub, sc, acc);
+        }
+    }
+
+    acc = simd_sum(acc) * p.global_scale;
+    if (lane == 0u) {
+        ulong dst = (ulong(row) * ulong(p.topk) + ulong(slot)) * ulong(p.hidden_dim) + ulong(out_n);
+        expert_hidden[dst] = apply_clamped_relu2(acc, p.clamp_scale, p.inv_clamp_scale);
+    }"#;
+    }
+}
+
+#[doc("Mistral 5 fused NVFP4 (E2M1 + block-16 UE4M3 scales + global_scale) routed expert W2 + weighted combine.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel ml5_moe_nvfp4_w2_combine(
+    act expert_hidden: bf16,
+    meta topk_ids: u32,
+    meta topk_weights: f32,
+    weight w2_q: u8,
+    weight w2_s: u8,
+    out latent_out: bf16,
+    param num_tokens: u32,
+    param topk: u32,
+    param latent_dim: u32,
+    param hidden_dim: u32,
+    param global_scale: f32,
+) {
+    uses ml5_common;
+    grid (192, 1, 1);
+
+    schedule {
+        threads: 128,
+        tile: (4, 1, 512),
+        unroll: 4,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
+        body r#"    using namespace ml5_cuda;
+    const uint32_t warp_id = threadIdx.x >> 5u;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t out_d = blockIdx.x * 4u + warp_id;
+    const uint32_t row = blockIdx.y;
+    if (out_d >= latent_dim || row >= num_tokens) return;
+
+    const uint32_t n_blocks16 = hidden_dim >> 4u;
+    const uint32_t row_q_bytes = hidden_dim >> 1u;
+
+    float total = 0.0f;
+    for (uint32_t slot = 0u; slot < topk; ++slot) {
+        const uint64_t slot_idx = static_cast<uint64_t>(row) * static_cast<uint64_t>(topk) + slot;
+        const uint32_t expert_id = topk_ids[slot_idx];
+        const float weight = topk_weights[slot_idx] * global_scale;
+
+        const uint64_t expert_row = static_cast<uint64_t>(expert_id) * static_cast<uint64_t>(latent_dim) + out_d;
+        const uint8_t* q_ptr = w2_q + expert_row * static_cast<uint64_t>(row_q_bytes);
+        const uint8_t* s_ptr = w2_s + expert_row * static_cast<uint64_t>(n_blocks16);
+        const __nv_bfloat16* h_ptr = expert_hidden + slot_idx * static_cast<uint64_t>(hidden_dim);
+
+        float acc = 0.0f;
+        uint32_t b0 = 0u;
+        for (; b0 + 32u <= n_blocks16; b0 += 32u) {
+            const uint32_t b = b0 + lane;
+            const float sc = fp8_e4m3_to_float(s_ptr[b]);
+            const uint2 q8 = *reinterpret_cast<const uint2*>(q_ptr + (b << 3u));
+            const uint32_t* h_bf16x2 = reinterpret_cast<const uint32_t*>(h_ptr + (b << 4u));
+            acc = fmaf(siphon_dsl::dot16_e2m1_bf16(h_bf16x2, q8.x, q8.y), sc, acc);
+        }
+        if (b0 + lane < n_blocks16) {
+            const uint32_t b = b0 + lane;
+            const float sc = fp8_e4m3_to_float(s_ptr[b]);
+            const uint2 q8 = *reinterpret_cast<const uint2*>(q_ptr + (b << 3u));
+            const uint32_t* h_bf16x2 = reinterpret_cast<const uint32_t*>(h_ptr + (b << 4u));
+            acc = fmaf(siphon_dsl::dot16_e2m1_bf16(h_bf16x2, q8.x, q8.y), sc, acc);
+        }
+        total = fmaf(acc, weight, total);
+    }
+
+    total = warp_sum_f32(total);
+    if (lane == 0u) {
+        latent_out[static_cast<uint64_t>(row) * static_cast<uint64_t>(latent_dim) + out_d] = __float2bfloat16_rn(total);
+    }"#;
+    }
+
+    intrinsic metal {
+        body r#"    using namespace ml5_metal;
+    uint sg_id = sg;
+    uint out_d = tgid.x * 4u + sg_id;
+    uint row = tgid.y;
+    if (out_d >= p.latent_dim || row >= p.num_tokens) return;
+
+    uint n_blocks16 = p.hidden_dim >> 4u;
+    uint row_q_bytes = p.hidden_dim >> 1u;
+    uint lane_blk = lane >> 2u;
+    uint lane_sub = (lane & 3u) * 2u;
+    uint lane_x = (lane & 3u) * 4u;
+
+    float total = 0.0f;
+    for (uint slot = 0u; slot < p.topk; ++slot) {
+        ulong slot_idx = ulong(row) * ulong(p.topk) + ulong(slot);
+        uint expert_id = topk_ids[slot_idx];
+        float weight = topk_weights[slot_idx] * p.global_scale;
+
+        ulong expert_row = ulong(expert_id) * ulong(p.latent_dim) + ulong(out_d);
+        device const uchar* q_ptr = w2_q + expert_row * ulong(row_q_bytes);
+        device const uchar* s_ptr = w2_s + expert_row * ulong(n_blocks16);
+        device const bfloat* h_ptr = expert_hidden + slot_idx * ulong(p.hidden_dim);
+
+        float acc = 0.0f;
+        for (uint b0 = 0u; b0 < n_blocks16; b0 += 8u) {
+            uint b = b0 + lane_blk;
+            if (b < n_blocks16) {
+                float sc = fp8_e4m3_to_float(s_ptr[b]);
+                uchar b_lo = q_ptr[b * 8u + lane_sub];
+                uchar b_hi = q_ptr[b * 8u + lane_sub + 1u];
+                bfloat4 hv = *(device const bfloat4*)(h_ptr + b * 16u + lane_x);
+                float sub = fma(E2M1_LUT[b_lo & 0xFu], float(hv.x),
+                            fma(E2M1_LUT[b_lo >> 4u],  float(hv.y),
+                            fma(E2M1_LUT[b_hi & 0xFu], float(hv.z),
+                                E2M1_LUT[b_hi >> 4u] * float(hv.w))));
+                acc = fma(sub, sc, acc);
+            }
         }
         total = fma(acc, weight, total);
     }
