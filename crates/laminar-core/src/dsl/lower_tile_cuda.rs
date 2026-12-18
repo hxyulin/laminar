@@ -1157,6 +1157,17 @@ impl CudaLowerCtx<'_> {
                 TileStmt::ForUnroll { body, .. } if body_mutates_any(body, &need_recompute) => {
                     collect_stmt_vars(st, &mut need_recompute);
                 }
+                TileStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } if !body_has_store(then_body)
+                    && !body_has_store(else_body)
+                    && (body_mutates_any(then_body, &need_recompute)
+                        || body_mutates_any(else_body, &need_recompute)) =>
+                {
+                    collect_stmt_vars(st, &mut need_recompute);
+                }
                 _ => {}
             }
         }
@@ -1215,6 +1226,25 @@ impl CudaLowerCtx<'_> {
                     );
                 }
                 TileStmt::ForUnroll { body, .. } if body_mutates_any(body, &need_recompute) => {
+                    self.emit_single_stmt(
+                        out,
+                        indent,
+                        st,
+                        vec_elems,
+                        vec_idx_expr,
+                        "width_f",
+                        &mut dummy_red,
+                    );
+                }
+                TileStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } if !body_has_store(then_body)
+                    && !body_has_store(else_body)
+                    && (body_mutates_any(then_body, &need_recompute)
+                        || body_mutates_any(else_body, &need_recompute)) =>
+                {
                     self.emit_single_stmt(
                         out,
                         indent,
