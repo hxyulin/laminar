@@ -65,15 +65,15 @@ pub use spec::{
     ArgRole, HcInjectMode, KernelArgSpec, KernelBody, KernelProgram, MemLayout, QuantEncoding,
 };
 pub use stdlib::{
-    KernelStdlib, STDLIB_CUSTOM_NAMES, STDLIB_EMBEDDED_SOURCES, STDLIB_PATH_ENV,
-    STDLIB_SUITE_SOURCES, StdlibEntry, StdlibOrigin, all_stdlib_custom_kernels, builtin_program,
-    embedded_program, stdlib_flash_decode_splitkv, stdlib_q4_g64_affine_gemv,
-    stdlib_qwen4_experts_down_combine_nvfp4_decode,
+    KernelStdlib, MISTRAL5_KERNEL_NAMES, STDLIB_CUSTOM_NAMES, STDLIB_EMBEDDED_SOURCES,
+    STDLIB_PATH_ENV, STDLIB_SUITE_SOURCES, StdlibEntry, StdlibOrigin, all_stdlib_custom_kernels,
+    builtin_program, embedded_program, mistral5_suite_programs, stdlib_flash_decode_splitkv,
+    stdlib_q4_g64_affine_gemv, stdlib_qwen4_experts_down_combine_nvfp4_decode,
 };
 pub use tactic::{KernelContract, KernelRequirements, KernelTactic, ResolvedTacticCandidate};
 pub use tile_ir::{
-    IndexExpr, TileBinaryOp, TileDomain, TileExpr, TileMacroOp, TileParam, TileProgramSpec,
-    TileReduceKind, TileStmt, TileStoreOp, TileUnaryOp, ValueKind,
+    IndexCmpOp, IndexCond, IndexExpr, TileBinaryOp, TileDomain, TileExpr, TileMacroOp, TileParam,
+    TileProgramSpec, TileReduceKind, TileStmt, TileStoreOp, TileUnaryOp, ValueKind,
 };
 pub use tiled_gemm_ir::{TiledGemmSpec, TiledGemmSwizzle};
 pub use tune::{

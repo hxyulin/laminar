@@ -1194,7 +1194,9 @@ pub(crate) fn emit_metal_epilogue_expr(
                 emit_metal_epilogue_expr(c, acc_map, buf_encs, scalars, row_m, group_m, elem_m);
             format!("fma({ea}, {eb}, {ec})")
         }
-        TileExpr::Reduce { .. } | TileExpr::Mean(_) => "0.0f".to_owned(),
+        TileExpr::LoadPtrTile { .. } | TileExpr::Reduce { .. } | TileExpr::Mean(_) => {
+            "0.0f".to_owned()
+        }
         TileExpr::Macro { .. } => {
             let expanded = expr.desugar();
             emit_metal_epilogue_expr(
@@ -1221,6 +1223,7 @@ fn emit_metal_index_expr(
             }
         }
         IndexExpr::GridRows => "long(tgid.x)".to_owned(),
+        IndexExpr::GridGroups => "long(tgid.y)".to_owned(),
         IndexExpr::Row => format!("long({row_m})"),
         IndexExpr::Group => format!("long({group_m})"),
         IndexExpr::Elem => format!("long({elem_m})"),
@@ -1229,6 +1232,23 @@ fn emit_metal_index_expr(
             let i = emit_metal_index_expr(index, scalars, row_m, group_m, elem_m);
             format!("long({buf}[{i}])")
         }
+        IndexExpr::LoadPtrInt {
+            ptr,
+            encoding,
+            index,
+        } => {
+            let p = emit_metal_index_expr(ptr, scalars, row_m, group_m, elem_m);
+            let i = emit_metal_index_expr(index, scalars, row_m, group_m, elem_m);
+            let m_ty = encoding.metal_storage_type();
+            format!("long(((const device {m_ty}*)(ulong({p})))[{i}])")
+        }
+        IndexExpr::Select {
+            then_val, else_val, ..
+        } => format!(
+            "(true ? {} : {})",
+            emit_metal_index_expr(then_val, scalars, row_m, group_m, elem_m),
+            emit_metal_index_expr(else_val, scalars, row_m, group_m, elem_m)
+        ),
         IndexExpr::Add(a, b) => format!(
             "({} + {})",
             emit_metal_index_expr(a, scalars, row_m, group_m, elem_m),

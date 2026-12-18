@@ -412,3 +412,30 @@ kernel qwen4_experts_combine_shared(
         store_tile(out, row * hidden, gated_add(sg, sh, acc));
     }
 }
+
+#[doc("Composable TileProgram Qwen 4 sliced routed+shared expert combine using `gated_add` alias (exact 9-arg ABI with stride + width, PDL).")]
+#[pdl(wait_after_preload = false, trigger = early_stage(0))]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel qwen4_experts_combine_shared_slice(
+    act down_pair: bf16,
+    act topk_weights: f32,
+    act shared_out: bf16,
+    act shared_gate: bf16,
+    out out: bf16,
+    param rows: i32,
+    param top_k: i32,
+    param stride: i32,
+    param width: i32,
+) {
+    tile_program rows(rows = rows, width = width) {
+        let sg = load_scalar(shared_gate, row);
+        let mut acc = 0.0;
+        for slot in 0..top_k {
+            let w = load_scalar(topk_weights, row * top_k + slot);
+            let dp = load_tile(down_pair, (row * top_k + slot) * width);
+            acc = fma(dp, w, acc);
+        }
+        let sh = load_tile(shared_out, row * stride);
+        store_tile(out, row * stride, gated_add(sg, sh, acc));
+    }
+}

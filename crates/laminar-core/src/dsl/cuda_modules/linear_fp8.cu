@@ -433,6 +433,12 @@ struct alignas(128) TmaBatch {
     int dp_tiles;
 };
 
+// `TmaBatch` plus the x scales `[m, k / 32]` as unswizzled boxes of 16 bytes by the tile's rows.
+struct alignas(128) WideBatch {
+    TmaBatch tma;
+    TensorMap tmap_x_scale[kMaxProducts];
+};
+
 struct SplitKBatch {
     Product p[kMaxProducts];
     float* partials;
@@ -471,6 +477,20 @@ __device__ __forceinline__ void cp_async16_evict(uint32_t dst, const void* src, 
 __device__ __forceinline__ void cp_async4(uint32_t dst, const void* src, bool valid) {
     siphon_ptx::cp_async4_ca_zfill(dst, src, valid ? 4 : 0);
 }
+
+#if !SIPHON_SM89
+// `mbarrier.try_wait.parity` with a suspend-time hint: waiting consumer warps sleep instead
+// of busy-polling shared memory, freeing SM issue slots for warps still issuing MMAs.
+__device__ __forceinline__ void mbar_wait_sleep(uint32_t bar, uint32_t parity) {
+    asm volatile(
+        "{\n.reg .pred p;\n"
+        "wait_mbar_%=:\n"
+        "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1, 0x989680;\n"
+        "@!p bra wait_mbar_%=;\n}" ::"r"(bar),
+        "r"(parity)
+        : "memory");
+}
+#endif
 
 // c += a b: on sm_120a, block-scaled MMA with A scales of rows g and g + 8 from byte kByte
 // of lanes 4g and 4g + 1's `scale_a` (and B scales from `scale_b` if `kBlockScaleB`, else 1).
@@ -549,7 +569,10 @@ __device__ __forceinline__ void swizzle_tile_2d(int local_tile, int tiles_m, int
 // Warp-local SMEM-staged coalesced 128-bit (`uint4`) BF16 epilogue (0 bank conflicts, 0 cross-warp
 // barriers, 64B/96B/128B full-sector row stores eliminating L2 RMW promotion misses).
 // Requires `epi_w` to hold `8 * kWarpCols` BF16 elements (`kWarpCols == 32, 48, or 64`).
-template <int kMi, int kNi, int kWarpRows, int kWarpCols, bool kBlockScaleB, bool kHasRowScale>
+// `kHoldWScale` loads the weight scales once per tile even when `kNi > 4`, which needs `2 kNi`
+// free registers beside the sums; otherwise every 8 rows wait for them again.
+template <int kMi, int kNi, int kWarpRows, int kWarpCols, bool kBlockScaleB, bool kHasRowScale,
+          bool kHoldWScale = false>
 __device__ __forceinline__ void store_bf16_coalesced(
     __nv_bfloat16* __restrict__ out, const void* __restrict__ w_scale,
     const float* __restrict__ x_scale_f32, const float (&res)[kMi][kNi][4],
@@ -562,7 +585,7 @@ __device__ __forceinline__ void store_bf16_coalesced(
             const uint4* const epi_u4 = reinterpret_cast<const uint4*>(epi_w);
             // Preload `w_scale` once across all (mi, h) iterations when register budget allows
             // (`kNi <= 4`), cutting epilogue L1TEX global loads 4x and hiding load latency.
-            constexpr bool kCacheWScale = !kBlockScaleB && (kNi <= 4);
+            constexpr bool kCacheWScale = !kBlockScaleB && (kNi <= 4 || kHoldWScale);
             float2 ws_cache[kCacheWScale ? kNi : 1];
             if constexpr (kCacheWScale) {
                 const auto* const w_scale_f32 = static_cast<const float*>(w_scale);
@@ -803,12 +826,13 @@ __device__ void gemm_tma_ws(const TmaBatch& tb, uint8_t* smem) {
     }
     __syncthreads();
 
+    if (b.pdl) {
+        pdl_wait();
+    }
+    pdl_trigger();
+
     if (warp == kConsWarps) {
         // Dedicated TMA + MXFP8 scale producer warp, streaming across tiles.
-        if (b.pdl) {
-            pdl_wait();
-        }
-        pdl_trigger();
         constexpr int kScaleLoadsA = kBm / 32;
         constexpr int kScaleLoadsB = kBn / 32;
         const size_t scale_stride = size_t(k / 32);
@@ -845,11 +869,11 @@ __device__ void gemm_tma_ws(const TmaBatch& tb, uint8_t* smem) {
             const auto* ws = kBlockScaleB ? static_cast<const uint8_t*>(p.w_scale) : nullptr;
 
             for (int it = k_it0; it < k_it1; ++it) {
-                // Even k64 stage + 4B block scales for this k128 iter. Arrive `fbar0` as soon as
-                // cp.async scales complete (BEFORE waiting on `empty_bar[st1]`) so consumers wake
-                // up immediately when `st0`'s TMA lands without stalling behind `st1`.
+                // Even k64 stage + 4B block scales for this k128 iter. Scale cp.asyncs are
+                // committed here but waited on only after the odd k64 TMA is issued, so both TMA
+                // stages overlap the scale load latency.
                 if (gstep >= kStages) {
-                    mbar_wait(smem_addr(&empty_bar[st]), empty_phase);
+                    mbar_wait_sleep(smem_addr(&empty_bar[st]), empty_phase);
                 }
                 const uint32_t fbar0 = smem_addr(&full_bar[st]);
                 if (lane == 0) {
@@ -877,11 +901,6 @@ __device__ void gemm_tma_ws(const TmaBatch& tb, uint8_t* smem) {
                     }
                 }
                 cp_async_commit();
-                cp_async_wait<0>();
-                __syncwarp();
-                if (lane == 0) {
-                    mbar_arrive(fbar0);
-                }
                 if (++st == kStages) {
                     st = 0;
                     if (gstep >= kStages) {
@@ -892,9 +911,10 @@ __device__ void gemm_tma_ws(const TmaBatch& tb, uint8_t* smem) {
                 sslot = (sslot + 1) & (kScaleSlots - 1);
 
                 // Odd k64 TMA: scales for this k128 iter are already in SMEM, so arrive `fbar1`
-                // immediately upon TMA issue.
+                // immediately upon TMA issue. Issue it BEFORE waiting on the even stage's scale
+                // cp.async so both TMA stages overlap the scale load latency.
                 if (gstep >= kStages) {
-                    mbar_wait(smem_addr(&empty_bar[st]), empty_phase);
+                    mbar_wait_sleep(smem_addr(&empty_bar[st]), empty_phase);
                 }
                 const uint32_t fbar1 = smem_addr(&full_bar[st]);
                 if (lane == 0) {
@@ -912,6 +932,12 @@ __device__ void gemm_tma_ws(const TmaBatch& tb, uint8_t* smem) {
                     }
                 }
                 ++gstep;
+
+                cp_async_wait<0>();
+                __syncwarp();
+                if (lane == 0) {
+                    mbar_arrive(fbar0);
+                }
             }
         }
         return;
@@ -1060,7 +1086,7 @@ __device__ void gemm_tma_ws(const TmaBatch& tb, uint8_t* smem) {
                 st = 0;
                 full_phase ^= 1u;
             }
-            mbar_wait(smem_addr(&full_bar[st0]), ph0);
+            mbar_wait_sleep(smem_addr(&full_bar[st0]), ph0);
             uint32_t sa[kMi] = {};
             uint32_t sb[kNi <= 4 ? kNi : 1] = {};
             if (warp_active) {
@@ -1093,7 +1119,7 @@ __device__ void gemm_tma_ws(const TmaBatch& tb, uint8_t* smem) {
                 st = 0;
                 full_phase ^= 1u;
             }
-            mbar_wait(smem_addr(&full_bar[st1]), ph1);
+            mbar_wait_sleep(smem_addr(&full_bar[st1]), ph1);
             if (warp_active) {
                 compute_k64.template operator()<2, 3>(st1, cur_sslot, sa, sb);
             }
@@ -1170,6 +1196,320 @@ __device__ void gemm_tma_ws(const TmaBatch& tb, uint8_t* smem) {
             reinterpret_cast<__nv_bfloat16*>(smem + kEpiOffset + warp * kEpiWarpBytes);
         store_bf16_coalesced<kMi, kNi, kWarpRows, kWarpCols, kBlockScaleB, false>(
             p.out, p.w_scale, nullptr, acc, epi_w, m, n, m0, n0, wm, wn, lane);
+    }
+}
+
+// Blackwell sm_120a self-feeding wide-tile FP8 GEMM for prefill (`256x192`).
+//
+// Large FP8 GEMMs run power-limited on sm_120a: the SM clock falls from 2.9 GHz to 1.8 GHz
+// while L2 reads are within 10% of their own limit. A 256-row tile reads 28% fewer L2 bytes
+// per multiply than `128x192`, which relieves both. Its accumulators fill 192 registers of 8
+// warps, which leaves no room for a producer warp, so the compute warps feed themselves:
+// - Warps count themselves out of a stage with a shared-memory atomic, and lane 0 of the last
+//   one refills it. Refills therefore run one at a time, in step order, from one `Cursor`
+//   in shared memory, and divide only when they enter a new tile.
+// - The x scales arrive by TMA too, 4 k-units (16 bytes) per row at a time, counted on the
+//   mbarrier of the first stage that needs them. This needs `k % 512 == 0`.
+// - Tiles, Stream-K splits, `partials` and `flags` follow `gemm_tma_ws`.
+template <int kBm, int kBn, int kWarpsM, int kWarpsN>
+__device__ void gemm_tma_wide(const WideBatch& wb, uint8_t* smem) {
+    constexpr int kTmaBk = 64;
+    constexpr int kStages = 3;
+    constexpr int kWarps = kWarpsM * kWarpsN;
+    constexpr int kThreads = 32 * kWarps;
+    constexpr int kWarpRows = kBm / kWarpsM;
+    constexpr int kWarpCols = kBn / kWarpsN;
+    constexpr int kMi = kWarpRows / 16;
+    constexpr int kNi = kWarpCols / 8;
+    constexpr int kAcc = kMi * kNi;
+    constexpr int kStageA = kBm * kTmaBk;
+    constexpr int kStageBytes = kStageA + kBn * kTmaBk;
+    // Scales alternate between two slots. A slot's refill waits for the stage 3 steps back,
+    // and the group in the other slot spans at least 2 steps, so its last reader has left.
+    constexpr int kScaleBytes = kBm * 16;
+    constexpr int kScalesOffset = kStages * kStageBytes;
+    constexpr int kCtrlOffset = kScalesOffset + 2 * kScaleBytes;
+    constexpr int kEpiWarpBytes = 8 * kWarpCols * 2;
+    constexpr int kEpiOffset = kCtrlOffset + 128;
+    static_assert(kEpiOffset + kWarps * kEpiWarpBytes <= 101376, "fits one CTA per SM");
+    static_assert(kNi % 2 == 0, "B fragments load in pairs");
+
+    const TmaBatch& tb = wb.tma;
+    const Batch& b = tb.b;
+    const int m = b.m;
+    const int k_iters = b.k / 128;
+    const int num_ctas = int(gridDim.x);
+    const int cta = int(blockIdx.x);
+    const int dp_tiles = tb.dp_tiles;
+    const int64_t sk_iters = int64_t(tb.total_tiles - dp_tiles) * k_iters;
+    const int sk_begin = int((sk_iters * cta) / num_ctas);
+    const int sk_end = int((sk_iters * (cta + 1)) / num_ctas);
+    const int dp_units = cta < dp_tiles ? ((dp_tiles - 1 - cta) / num_ctas + 1) * k_iters : 0;
+    const int steps = 2 * (dp_units + sk_end - sk_begin);
+    if (steps == 0) {
+        return;
+    }
+
+    struct Tile {
+        int s, m0, n0;
+    };
+    // Where the next refill reads: k-unit `it` of `tile`, up to `it_end`.
+    struct Cursor {
+        Tile tile;
+        int it, it_end, unit, slot;
+    };
+    struct Control {
+        uint64_t full[kStages];
+        uint32_t left[kStages];
+        Cursor cursor;
+    };
+    static_assert(sizeof(Control) <= 128);
+
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const uint32_t smem0 = smem_addr(smem);
+    Control& ctrl = *reinterpret_cast<Control*>(smem + kCtrlOffset);
+
+    auto decode_tile = [&](int tile_id) {
+        int s = 0;
+        int tile_begin = 0;
+        while (s + 1 < b.count && tile_id >= b.p[s].tile_end) {
+            tile_begin = b.p[s].tile_end;
+            ++s;
+        }
+        int mt, nt;
+        swizzle_tile_2d(tile_id - tile_begin, (m + kBm - 1) / kBm, (b.p[s].n + kBn - 1) / kBn, mt,
+                        nt);
+        return Tile{s, mt * kBm, nt * kBn};
+    };
+    // The tile and k-unit of this CTA's k-unit `unit`: its data-parallel tiles, then its
+    // Stream-K range.
+    auto locate = [&](int unit, int& tile_id, int& it) {
+        const bool dp = unit < dp_units;
+        const int u = dp ? unit : unit - dp_units + sk_begin;
+        const int q = u / k_iters;
+        tile_id = dp ? cta + q * num_ctas : dp_tiles + q;
+        it = u - q * k_iters;
+    };
+    // Starts the loads of `step` into stage `st`. One thread, in step order.
+    auto refill = [&](int step, int st) {
+        Cursor& c = ctrl.cursor;
+        const uint32_t bar = smem_addr(&ctrl.full[st]);
+        uint32_t bytes = uint32_t(kStageBytes);
+        int it = c.it;
+        if ((step & 1) == 0) {
+            bool scales = (it & 3) == 0;
+            if (it == c.it_end) {
+                int tile_id;
+                locate(c.unit, tile_id, it);
+                c.tile = decode_tile(tile_id);
+                c.it = it;
+                c.it_end = min(k_iters, it + (steps >> 1) - c.unit);
+                c.unit += c.it_end - it;
+                scales = true;
+            }
+            if (scales) {
+                c.slot ^= 1;
+                bytes += uint32_t(kScaleBytes);
+            }
+            mbar_arrive_expect_tx(bar, bytes);
+            if (scales) {
+                tma_load_2d(smem0 + kScalesOffset + c.slot * kScaleBytes,
+                            &wb.tmap_x_scale[c.tile.s], (it >> 2) * 16, c.tile.m0, bar);
+            }
+        } else {
+            c.it = it + 1;
+            mbar_arrive_expect_tx(bar, bytes);
+        }
+        const int col = (2 * it + (step & 1)) * kTmaBk;
+        const uint32_t dst = smem0 + st * kStageBytes;
+        tma_load_2d(dst, &tb.tmap_x[c.tile.s], col, c.tile.m0, bar);
+        tma_load_2d(dst + kStageA, &tb.tmap_w[c.tile.s], col, c.tile.n0, bar);
+    };
+
+    if (b.pdl) {
+        pdl_wait();
+    }
+    pdl_trigger();
+    if (tid == 0) {
+#pragma unroll
+        for (int i = 0; i < kStages; ++i) {
+            mbar_init(smem_addr(&ctrl.full[i]), 1u);
+            ctrl.left[i] = 0u;
+        }
+        ctrl.cursor = Cursor{{0, 0, 0}, 0, 0, 0, 1};
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        for (int i = 0; i < min(kStages, steps); ++i) {
+            refill(i, i);
+        }
+    }
+    __syncthreads();
+
+    const int wn = warp % kWarpsN;
+    const int wm = warp / kWarpsN;
+    const uint32_t a_addr =
+        smem0 + offset64(wm * kWarpRows + lane % 16, lane / 16);
+    const uint32_t b_addr =
+        smem0 + kStageA + offset64(wn * kWarpCols + lane % 8 + lane / 16 * 8, lane / 8 % 2);
+    // Scales of rows g and g + 8, for lanes 4g and 4g + 1.
+    const uint32_t scale_addr =
+        smem0 + kScalesOffset + 16 * (wm * kWarpRows + lane / 4 + 8 * (lane % 2));
+
+    int step = 0;
+    int st = 0;
+    uint32_t phase = 0u;
+    int slot = 1;
+    while (step < steps) {
+        int tile_id, it;
+        locate(step >> 1, tile_id, it);
+        const int end = step + 2 * min(k_iters - it, (steps - step) >> 1);
+        bool active;
+        {
+            const Tile t = decode_tile(tile_id);
+            active = t.m0 + wm * kWarpRows < m && t.n0 + wn * kWarpCols < b.p[t.s].n;
+        }
+        float acc[kMi][kNi][4] = {};
+
+        // One k32 step: all B fragments stay in registers while A fragments stream through two
+        // buffers, so each load completes behind the previous row's `kNi` MMAs. `offset64`
+        // swaps chunks by XOR, so chunks 2 and 3 sit 32 bytes above or below chunks 0 and 1.
+        auto compute = [&]<int kByte>(uint32_t base, uint32_t scales) {
+            constexpr uint32_t kSub = (kByte & 1) * 32;
+            uint32_t bf[kNi][2];
+            uint32_t a[2][4];
+            uint32_t sa[2];
+            auto load_a = [&](int buf, int mi) {
+                ldmatrix_x4(a[buf], base + (a_addr ^ kSub) + mi * 16 * kTmaBk);
+                asm volatile("ld.shared.u32 %0, [%1];"
+                             : "=r"(sa[buf])
+                             : "r"(scales + mi * 16 * 16));
+            };
+#pragma unroll
+            for (int nj = 0; nj < kNi; nj += 2) {
+                uint32_t f[4];
+                ldmatrix_x4(f, base + (b_addr ^ kSub) + nj * 8 * kTmaBk);
+                bf[nj][0] = f[0];
+                bf[nj][1] = f[1];
+                bf[nj + 1][0] = f[2];
+                bf[nj + 1][1] = f[3];
+            }
+            load_a(0, 0);
+#pragma unroll
+            for (int mi = 0; mi < kMi; ++mi) {
+                if (mi + 1 < kMi) {
+                    load_a((mi + 1) & 1, mi + 1);
+                }
+#pragma unroll
+                for (int ni = 0; ni < kNi; ++ni) {
+                    mma<kByte, false>(acc[mi][ni], a[mi & 1], bf[ni][0], bf[ni][1], sa[mi & 1], 0u);
+                }
+            }
+        };
+
+        // The first unit of a tile or segment, and every fourth unit, starts a new scale slot.
+        slot ^= (it & 3) != 0;
+        for (; step < end; ++step) {
+            if ((step & 1) == 0) {
+                slot ^= (it & 3) == 0;
+            }
+            mbar_wait_sleep(smem_addr(&ctrl.full[st]), phase);
+            if (active) {
+                const uint32_t base = st * kStageBytes;
+                const uint32_t scales = scale_addr + slot * kScaleBytes + (it & 3) * 4;
+                if ((step & 1) == 0) {
+                    compute.template operator()<0>(base, scales);
+                    compute.template operator()<1>(base, scales);
+                } else {
+                    compute.template operator()<2>(base, scales);
+                    compute.template operator()<3>(base, scales);
+                }
+            }
+            it += step & 1;
+            __syncwarp();
+            if (lane == 0) {
+                uint32_t before;
+                asm volatile("atom.acq_rel.cta.shared::cta.add.u32 %0, [%1], 1;"
+                             : "=r"(before)
+                             : "r"(smem_addr(&ctrl.left[st]))
+                             : "memory");
+                if (before == kWarps - 1) {
+                    ctrl.left[st] = 0u;
+                    if (step + kStages < steps) {
+                        refill(step + kStages, st);
+                    }
+                }
+            }
+            if (++st == kStages) {
+                st = 0;
+                phase ^= 1u;
+            }
+        }
+
+        // `step` hidden from the compiler: decoding the tile again costs less than holding it
+        // in registers through the loop.
+        int last = (step >> 1) - 1;
+        asm volatile("" : "+r"(last));
+        locate(last, tile_id, it);
+        if (last >= dp_units && it > last - dp_units) {
+            // This CTA started the tile past k-unit 0: hand the sums to the owner.
+            float4* const dst =
+                reinterpret_cast<float4*>(tb.partials) + size_t(cta) * (kThreads * kAcc);
+#pragma unroll
+            for (int i = 0; i < kAcc; ++i) {
+                const float(&c)[4] = acc[i / kNi][i % kNi];
+                dst[i * kThreads + tid] = make_float4(c[0], c[1], c[2], c[3]);
+            }
+            __threadfence();
+            __syncthreads();
+            if (tid == 0) {
+                asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(&tb.flags[cta]), "r"(1u)
+                             : "memory");
+            }
+            continue;
+        }
+
+        // Add the rest of a split tile in k order, so the sums are deterministic.
+        const int tile_end = (tile_id - dp_tiles + 1) * k_iters;
+        int covered = it + 1;
+        for (int helper = cta + 1; covered < k_iters; ++helper) {
+            if (tid == 0) {
+                uint32_t v = 0u;
+                do {
+                    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+                                 : "=r"(v)
+                                 : "l"(&tb.flags[helper])
+                                 : "memory");
+                } while (v == 0u);
+            }
+            __syncthreads();
+            const float4* const src =
+                reinterpret_cast<const float4*>(tb.partials) + size_t(helper) * (kThreads * kAcc);
+#pragma unroll
+            for (int i = 0; i < kAcc; ++i) {
+                float(&c)[4] = acc[i / kNi][i % kNi];
+                const float4 v = __ldcg(&src[i * kThreads + tid]);
+                c[0] += v.x;
+                c[1] += v.y;
+                c[2] += v.z;
+                c[3] += v.w;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                tb.flags[helper] = 0u;
+            }
+            covered += min(int((sk_iters * (helper + 1)) / num_ctas), tile_end) -
+                       int((sk_iters * helper) / num_ctas);
+        }
+
+        if (active) {
+            const Tile t = decode_tile(tile_id);
+            const Product& p = b.p[t.s];
+            store_bf16_coalesced<kMi, kNi, kWarpRows, kWarpCols, false, false, true>(
+                p.out, p.w_scale, nullptr, acc,
+                reinterpret_cast<__nv_bfloat16*>(smem + kEpiOffset + warp * kEpiWarpBytes), m, p.n,
+                t.m0, t.n0, wm, wn, lane);
+        }
     }
 }
 #endif
@@ -2095,15 +2435,18 @@ extern "C" __global__ void __launch_bounds__(128, 2)
 
 #if !SIPHON_SM89
 // Blackwell sm_120a Persistent Hybrid DP + Stream-K TMA warp-specialized FP8/MXFP8 GEMMs:
-// - 128x128: 16 consumer warps (4x4) + 1 TMA producer warp = 544 threads, 5 stages of k64
-//   + 128B mbarriers + 8,192B coalesced epilogue (92,288B FP8 / 94,336B MXFP8).
+// - FP8 128x128: 8 consumer warps (4x2, 2 warps/SMSP) + 1 TMA producer warp = 288 threads,
+//   5 stages of k64 + 128B mbarriers + 8,192B coalesced epilogue (92,288B).
+// - MXFP8 128x128: 16 consumer warps (4x4) + 1 TMA producer warp = 544 threads (94,336B).
 // - 128x192: 16 consumer warps (4x4, kWarpCols=48 -> kNi=6, 96 regs, 0 spills, 4 warps/SMSP)
 //   + 1 TMA producer warp = 544 threads, 4 stages of k64 + 128B mbarriers + 12,288B coalesced
 //   epilogue (96,384B FP8 / 99,456B MXFP8).
-extern "C" __global__ void __launch_bounds__(544, 1)
+// - FP8 256x192: 8 self-feeding warps (2x4) = 256 threads, 3 stages of k64 + 2 slots of x scales
+//   + 128B control block + 6,144B coalesced epilogue (100,480B).
+extern "C" __global__ void __launch_bounds__(288, 1)
     gemm_fp8_tma_128x128(const __grid_constant__ gemm8::TmaBatch batch) {
     extern __shared__ __align__(128) uint8_t tma_smem[];
-    gemm8::gemm_tma_ws<128, 128, 4, 4, 5, false>(batch, tma_smem);
+    gemm8::gemm_tma_ws<128, 128, 4, 2, 5, false>(batch, tma_smem);
 }
 
 extern "C" __global__ void __launch_bounds__(544, 1)
@@ -2122,6 +2465,14 @@ extern "C" __global__ void __launch_bounds__(544, 1)
     gemm_mxfp8_tma_128x192(const __grid_constant__ gemm8::TmaBatch batch) {
     extern __shared__ __align__(128) uint8_t tma_smem[];
     gemm8::gemm_tma_ws<128, 192, 4, 4, 4, true>(batch, tma_smem);
+}
+
+// Self-feeding wide tile for FP8 prefill: 8 warps, 3 stages of k64 + 2 slots of x scales +
+// 128B control block + 6,144B coalesced epilogue (100,480B).
+extern "C" __global__ void __launch_bounds__(256, 1)
+    gemm_fp8_tma_256x192(const __grid_constant__ gemm8::WideBatch batch) {
+    extern __shared__ __align__(128) uint8_t tma_smem[];
+    gemm8::gemm_tma_wide<256, 192, 2, 4>(batch, tma_smem);
 }
 #endif
 

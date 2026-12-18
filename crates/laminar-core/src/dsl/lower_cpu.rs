@@ -3335,11 +3335,30 @@ fn emit_tile_program_cpu(
         }
     }
 
+    fn cpu_cond(cond: &crate::dsl::tile_ir::IndexCond, elem_name: &str) -> String {
+        use crate::dsl::tile_ir::IndexCond;
+        match cond {
+            IndexCond::NonNull(buf) => format!("({buf} != nullptr)"),
+            IndexCond::Cmp { op, lhs, rhs } => format!(
+                "({} {} {})",
+                cpu_idx(lhs, elem_name),
+                op.as_str(),
+                cpu_idx(rhs, elem_name)
+            ),
+            IndexCond::And(a, b) => {
+                format!("({} && {})", cpu_cond(a, elem_name), cpu_cond(b, elem_name))
+            }
+            IndexCond::Or(a, b) => {
+                format!("({} || {})", cpu_cond(a, elem_name), cpu_cond(b, elem_name))
+            }
+        }
+    }
+
     fn cpu_idx(expr: &IndexExpr, elem_name: &str) -> String {
         match expr {
             IndexExpr::Const(v) => format!("{v}LL"),
             IndexExpr::Param(n) | IndexExpr::LoopVar(n) => format!("static_cast<int64_t>({n})"),
-            IndexExpr::GridRows => "1LL".to_owned(),
+            IndexExpr::GridRows | IndexExpr::GridGroups => "1LL".to_owned(),
             IndexExpr::Row => "static_cast<int64_t>(row)".to_owned(),
             IndexExpr::Group => "static_cast<int64_t>(group)".to_owned(),
             IndexExpr::Elem => format!("static_cast<int64_t>({elem_name})"),
@@ -3349,6 +3368,26 @@ fn emit_tile_program_cpu(
                     cpu_idx(index, elem_name)
                 )
             }
+            IndexExpr::LoadPtrInt {
+                ptr,
+                encoding,
+                index,
+            } => format!(
+                "static_cast<int64_t>(reinterpret_cast<const {}*>(static_cast<uintptr_t>({}))[static_cast<size_t>({})])",
+                cpu_c_ty(*encoding),
+                cpu_idx(ptr, elem_name),
+                cpu_idx(index, elem_name)
+            ),
+            IndexExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => format!(
+                "({} ? {} : {})",
+                cpu_cond(cond, elem_name),
+                cpu_idx(then_val, elem_name),
+                cpu_idx(else_val, elem_name)
+            ),
             IndexExpr::Add(a, b) => {
                 format!("({} + {})", cpu_idx(a, elem_name), cpu_idx(b, elem_name))
             }
@@ -3426,6 +3465,19 @@ fn emit_tile_program_cpu(
                     .map_or(QuantEncoding::F32, |(_, e, _, _)| e);
                 let idx = format!("({}) + ({elem_var})", cpu_idx(base, elem_var));
                 cpu_load(buf, enc, &idx)
+            }
+            TileExpr::LoadPtrTile {
+                ptr,
+                encoding,
+                base,
+            } => {
+                let ptr_c = cpu_idx(ptr, elem_var);
+                let buf_expr = format!(
+                    "reinterpret_cast<const {}*>(static_cast<uintptr_t>({ptr_c}))",
+                    cpu_c_ty(*encoding)
+                );
+                let idx = format!("({}) + ({elem_var})", cpu_idx(base, elem_var));
+                cpu_load(&buf_expr, *encoding, &idx)
             }
             TileExpr::LoadScalar { buf, index } => {
                 let enc = spec
@@ -3741,11 +3793,123 @@ fn emit_tile_program_cpu(
                         "{indent}{buf}[static_cast<size_t>({idx_c})] = {stored};"
                     );
                 }
-                TileStmt::ForUnroll { var, bound, body } => {
+                TileStmt::LetInt {
+                    name,
+                    mutable,
+                    expr,
+                } => {
+                    let const_q = if *mutable { "" } else { "const " };
+                    let v = cpu_idx(expr, "0");
+                    let _ = writeln!(out, "{indent}{const_q}int64_t {name} = {v};");
+                }
+                TileStmt::AssignInt { name, expr } => {
+                    let v = cpu_idx(expr, "0");
+                    let _ = writeln!(out, "{indent}{name} = {v};");
+                }
+                TileStmt::StoreInt { buf, index, value } => {
+                    let Some((_, enc, _, _)) = spec.buffer_param(buf) else {
+                        continue;
+                    };
+                    let idx_c = cpu_idx(index, "0");
+                    let val_c = cpu_idx(value, "0");
+                    let _ = writeln!(
+                        out,
+                        "{indent}{buf}[static_cast<size_t>({idx_c})] = static_cast<{}>({val_c});",
+                        cpu_c_ty(enc)
+                    );
+                }
+                TileStmt::StorePtrInt {
+                    ptr,
+                    encoding,
+                    index,
+                    value,
+                } => {
+                    let ptr_c = cpu_idx(ptr, "0");
+                    let idx_c = cpu_idx(index, "0");
+                    let val_c = cpu_idx(value, "0");
+                    let c_ty = cpu_c_ty(*encoding);
+                    let _ = writeln!(
+                        out,
+                        "{indent}reinterpret_cast<{c_ty}*>(static_cast<uintptr_t>({ptr_c}))[static_cast<size_t>({idx_c})] = static_cast<{c_ty}>({val_c});"
+                    );
+                }
+                TileStmt::StorePtrTile {
+                    ptr,
+                    encoding,
+                    base,
+                    value,
+                    op,
+                } => {
+                    let ptr_c = cpu_idx(ptr, "0");
+                    let buf_expr = format!(
+                        "reinterpret_cast<{}*>(static_cast<uintptr_t>({ptr_c}))",
+                        cpu_c_ty(*encoding)
+                    );
+                    let _ = writeln!(
+                        out,
+                        "{indent}for (int64_t _e = 0; _e < {extent_var}; ++_e) {{"
+                    );
+                    let idx_c = format!("({}) + _e", cpu_idx(base, "_e"));
+                    let rhs_c = cpu_expr(value, spec, kinds, "_e", &empty);
+                    let final_val = match op {
+                        TileStoreOp::Assign => rhs_c,
+                        TileStoreOp::AddAssign => {
+                            format!("({} + {rhs_c})", cpu_load(&buf_expr, *encoding, &idx_c))
+                        }
+                    };
+                    let stored = cpu_store(&final_val, *encoding);
+                    let _ = writeln!(
+                        out,
+                        "{indent}    {buf_expr}[static_cast<size_t>({idx_c})] = {stored};"
+                    );
+                    let _ = writeln!(out, "{indent}}}");
+                }
+                TileStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    let c = cpu_cond(cond, "0");
+                    let _ = writeln!(out, "{indent}if ({c}) {{");
+                    emit_cpu_stmts(
+                        out,
+                        &format!("{indent}    "),
+                        then_body,
+                        spec,
+                        kinds,
+                        extent_var,
+                        red_id,
+                    );
+                    if !else_body.is_empty() {
+                        let _ = writeln!(out, "{indent}}} else {{");
+                        emit_cpu_stmts(
+                            out,
+                            &format!("{indent}    "),
+                            else_body,
+                            spec,
+                            kinds,
+                            extent_var,
+                            red_id,
+                        );
+                    }
+                    let _ = writeln!(out, "{indent}}}");
+                }
+                TileStmt::Once { body } => {
+                    emit_cpu_stmts(out, indent, body, spec, kinds, extent_var, red_id);
+                }
+                TileStmt::ForUnroll {
+                    var,
+                    start,
+                    bound,
+                    body,
+                } => {
+                    let s_c = start
+                        .as_ref()
+                        .map_or_else(|| "0".to_owned(), |s| cpu_idx(s, "0"));
                     let b_c = cpu_idx(bound, "0");
                     let _ = writeln!(
                         out,
-                        "{indent}for (int64_t {var} = 0; {var} < {b_c}; ++{var}) {{"
+                        "{indent}for (int64_t {var} = {s_c}; {var} < {b_c}; ++{var}) {{"
                     );
                     emit_cpu_stmts(
                         out,
@@ -4269,7 +4433,9 @@ fn emit_cpu_contract_expr(
             let ec = emit_cpu_contract_expr(c, acc_map, buf_encs, row_c, group_c, elem_c);
             format!("std::fma({ea}, {eb}, {ec})")
         }
-        TileExpr::Reduce { .. } | TileExpr::Mean(_) => "0.0f".to_owned(),
+        TileExpr::Reduce { .. } | TileExpr::Mean(_) | TileExpr::LoadPtrTile { .. } => {
+            "0.0f".to_owned()
+        }
         TileExpr::Macro { .. } => {
             let expanded = expr.desugar();
             emit_cpu_contract_expr(&expanded, acc_map, buf_encs, row_c, group_c, elem_c)
@@ -4287,13 +4453,30 @@ fn emit_cpu_contract_idx(
     match idx {
         IndexExpr::Const(v) => format!("{v}ll"),
         IndexExpr::Param(n) | IndexExpr::LoopVar(n) => format!("static_cast<int64_t>({n})"),
-        IndexExpr::GridRows => "1ll".to_owned(),
+        IndexExpr::GridRows | IndexExpr::GridGroups => "1ll".to_owned(),
         IndexExpr::Row => format!("static_cast<int64_t>({row_c})"),
         IndexExpr::Group => format!("static_cast<int64_t>({group_c})"),
         IndexExpr::Elem => format!("static_cast<int64_t>({elem_c})"),
         IndexExpr::LoadInt { buf, index } => format!(
             "static_cast<int64_t>({buf}[{}])",
             emit_cpu_contract_idx(index, row_c, group_c, elem_c)
+        ),
+        IndexExpr::LoadPtrInt {
+            ptr,
+            encoding,
+            index,
+        } => format!(
+            "static_cast<int64_t>(reinterpret_cast<const {}*>(static_cast<uintptr_t>({}))[{}])",
+            encoding.cpp_storage_type(),
+            emit_cpu_contract_idx(ptr, row_c, group_c, elem_c),
+            emit_cpu_contract_idx(index, row_c, group_c, elem_c)
+        ),
+        IndexExpr::Select {
+            then_val, else_val, ..
+        } => format!(
+            "(true ? {} : {})",
+            emit_cpu_contract_idx(then_val, row_c, group_c, elem_c),
+            emit_cpu_contract_idx(else_val, row_c, group_c, elem_c)
         ),
         IndexExpr::Add(a, b) => format!(
             "({} + {})",

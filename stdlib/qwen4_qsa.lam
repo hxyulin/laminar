@@ -1090,44 +1090,31 @@ kernel qwen4_qsa_indexer_update_k_groups_fp8<N: dim = 1>(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_qsa_indexer_update_tail` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable TileProgram Qwen 4 QSA indexer 4-slot tail ring updater (exact 4-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_qsa_indexer_update_tail<N: dim = 1>(
-    weight idx_qk: Tensor<[N], bf16>,
-    out idx_tail: Tensor<[N], bf16>,
-    weight start_pos_ptr: Tensor<[N], i32>,
+kernel qwen4_qsa_indexer_update_tail(
+    weight idx_qk: bf16,
+    out idx_tail: bf16,
+    weight start_pos_ptr: i32,
     param rows: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
+    tile_program rows(rows = 1, width = 128) {
+        if rows > 0 {
+            let_int start_pos = load_idx(start_pos_ptr, 0);
+            let_int first = select_idx(rows > 4, rows - 4, 0);
+            for r in first..rows {
+                let_int slot = (start_pos + r) % 4;
+                let v = load_tile(idx_qk, r * 640 + 512);
+                store_tile(idx_tail, slot * 128, v);
+            }
+        }
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4_qsa;
-    constexpr int kDim = 128;
-    const int d = threadIdx.x;
-    if (d >= kDim || rows <= 0) return;
-
-    const int start_pos = start_pos_ptr[0];
-    const int first = rows > 4 ? (rows - 4) : 0;
-    for (int r = first; r < rows; ++r) {
-        const int slot = (start_pos + r) & 3;
-        idx_tail[slot * kDim + d] =
-            idx_qk[static_cast<uint64_t>(r) * (5 * kDim) + 4 * kDim + d];
-    }"#;
+    schedule {
+        threads: 128,
+        tile: (1, 1, 128),
+        vec_bytes: 8,
+        unroll: 4,
     }
 }
 
@@ -1242,32 +1229,65 @@ kernel qwen4_qsa_indexer_select<N: dim = 1>(
     }
 
     const uint32_t thresh = s_prefix;
-    if (tid == 0) {
-        s_write_gt = 0;
-        s_write_eq = 0;
-    }
-    __syncthreads();
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const uint32_t lower_mask = (1u << lane) - 1u;
 
     int32_t* out_g = selected_groups + static_cast<uint64_t>(r) * group_budget;
-    // Pass 1: count strictly greater to know how many equal-threshold items we need.
-    for (int g = tid; g < num_complete; g += 256) {
-        const uint32_t key = __float_as_uint(scores[g]);
-        if (key > thresh) {
-            const int dst = atomicAdd(&s_write_gt, 1);
+    // Pass 1: deterministic ascending-`g` ballot + 8-warp SMEM prefix scan for `key > thresh`.
+    // Reuses `hist[0..7]` for per-warp counts and `s_write_gt` for wave total.
+    int gt_cnt = 0;
+    for (int g_base = 0; g_base < num_complete; g_base += 256) {
+        const int g = g_base + tid;
+        const bool hit = (g < num_complete) && (__float_as_uint(scores[g]) > thresh);
+        const uint32_t mask = __ballot_sync(0xFFFFFFFFu, hit);
+        if (lane == 0) hist[warp] = static_cast<uint32_t>(__popc(mask));
+        __syncthreads();
+        if (tid == 0) {
+            int sum = 0;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const int c = static_cast<int>(hist[w]);
+                hist[w] = static_cast<uint32_t>(sum);
+                sum += c;
+            }
+            s_write_gt = sum;
+        }
+        __syncthreads();
+        if (hit) {
+            const int dst = gt_cnt + static_cast<int>(hist[warp]) + __popc(mask & lower_mask);
             if (dst < group_budget) out_g[dst] = g;
         }
+        gt_cnt += s_write_gt;
+        __syncthreads();
     }
-    __syncthreads();
 
-    const int gt_cnt = s_write_gt;
     const int need_eq = group_budget - gt_cnt;
     if (need_eq > 0) {
-        for (int g = tid; g < num_complete; g += 256) {
-            const uint32_t key = __float_as_uint(scores[g]);
-            if (key == thresh) {
-                const int idx = atomicAdd(&s_write_eq, 1);
+        int eq_cnt = 0;
+        for (int g_base = 0; g_base < num_complete && eq_cnt < need_eq; g_base += 256) {
+            const int g = g_base + tid;
+            const bool hit = (g < num_complete) && (__float_as_uint(scores[g]) == thresh);
+            const uint32_t mask = __ballot_sync(0xFFFFFFFFu, hit);
+            if (lane == 0) hist[warp] = static_cast<uint32_t>(__popc(mask));
+            __syncthreads();
+            if (tid == 0) {
+                int sum = 0;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    const int c = static_cast<int>(hist[w]);
+                    hist[w] = static_cast<uint32_t>(sum);
+                    sum += c;
+                }
+                s_write_eq = sum;
+            }
+            __syncthreads();
+            if (hit) {
+                const int idx = eq_cnt + static_cast<int>(hist[warp]) + __popc(mask & lower_mask);
                 if (idx < need_eq) out_g[gt_cnt + idx] = g;
             }
+            eq_cnt += s_write_eq;
+            __syncthreads();
         }
     }"#;
     }
@@ -2054,7 +2074,7 @@ kernel qwen4_qsa_stage_dedup_groups<N: dim = 1>(
     __syncthreads();
 
     const int total = rows * group_budget;
-    // Pass 1: insert unique group IDs and assign dense slot indices.
+    // Pass 1: collect unique group IDs into `ht_key` and `unique_groups[0..count-1]`.
     for (int idx = tid; idx < total; idx += 256) {
         const int g = selected_groups[idx];
         uint32_t h = (static_cast<uint32_t>(g) * 2654435761u) % static_cast<uint32_t>(kTableSize);
@@ -2063,7 +2083,6 @@ kernel qwen4_qsa_stage_dedup_groups<N: dim = 1>(
             if (prev == -1) {
                 const int u = atomicAdd(&s_count, 1);
                 unique_groups[u] = g;
-                ht_val[h] = static_cast<int16_t>(u);
                 break;
             }
             if (prev == g) break;
@@ -2072,7 +2091,44 @@ kernel qwen4_qsa_stage_dedup_groups<N: dim = 1>(
     }
     __syncthreads();
 
-    // Pass 2: look up remapped slot index for every `(row, slot)` entry.
+    const int count = s_count;
+    // Pass 1b: in-place deterministic ascending sort of `unique_groups[0..count-1]` via
+    // Batcher's Odd-Even Mergesort (every comparator is strictly ascending, so virtual `+INF`
+    // past `count` is a no-op with zero out-of-bounds accesses or extra SMEM).
+    if (count > 1) {
+        int pow2 = 1;
+        while (pow2 < count) pow2 <<= 1;
+        for (int p = 1; p < pow2; p <<= 1) {
+            const int block_mask = ~(2 * p - 1);
+            for (int k = p; k >= 1; k >>= 1) {
+                for (int x = tid; x < count - k; x += 256) {
+                    const bool active = (k == p) ? ((x & k) == 0) : ((x & k) != 0);
+                    if (active && ((x & block_mask) == ((x + k) & block_mask))) {
+                        const int a = unique_groups[x];
+                        const int b = unique_groups[x + k];
+                        if (a > b) {
+                            unique_groups[x] = b;
+                            unique_groups[x + k] = a;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    // Pass 1c: populate `ht_val` with deterministic ascending-`g` slot indices.
+    for (int u = tid; u < count; u += 256) {
+        const int g = unique_groups[u];
+        uint32_t h = (static_cast<uint32_t>(g) * 2654435761u) % static_cast<uint32_t>(kTableSize);
+        while (ht_key[h] != g) {
+            h = (h + 1u == static_cast<uint32_t>(kTableSize)) ? 0u : (h + 1u);
+        }
+        ht_val[h] = static_cast<int16_t>(u);
+    }
+    __syncthreads();
+
+    // Pass 2: look up deterministic remapped slot index for every `(row, slot)` entry.
     for (int idx = tid; idx < total; idx += 256) {
         const int g = selected_groups[idx];
         uint32_t h = (static_cast<uint32_t>(g) * 2654435761u) % static_cast<uint32_t>(kTableSize);
@@ -2081,7 +2137,7 @@ kernel qwen4_qsa_stage_dedup_groups<N: dim = 1>(
         }
         remapped_sel[idx] = static_cast<int32_t>(ht_val[h]);
     }
-    if (tid == 0) num_unique_out[0] = s_count;"#;
+    if (tid == 0) num_unique_out[0] = count;"#;
     }
 }
 
@@ -2127,25 +2183,73 @@ kernel qwen4_qsa_stage_dedup_groups_wide<N: dim = 1>(
         return;
     }
 
-    __shared__ int32_t s_count;
-    if (tid == 0) s_count = 0;
-    __syncthreads();
+    __shared__ int32_t s_warp_cnt[32];
+    __shared__ int32_t s_total;
 
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
     const int total = rows * group_budget;
+
+    // Pass 1 (zero atomics): stamp every selected group with `epoch` and find tight `max_g`.
+    int local_max = -1;
     for (int idx = tid; idx < total; idx += 1024) {
         const int g = selected_groups[idx];
-        if (atomicExch(&epoch_stamp[g], epoch) != epoch) {
-            const int u = atomicAdd(&s_count, 1);
+        epoch_stamp[g] = epoch;
+        if (g > local_max) local_max = g;
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_max = max(local_max, __shfl_xor_sync(0xFFFFFFFFu, local_max, off));
+    }
+    if (lane == 0) s_warp_cnt[warp] = local_max;
+    __syncthreads();
+    if (warp == 0) {
+        int m = s_warp_cnt[lane];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            m = max(m, __shfl_xor_sync(0xFFFFFFFFu, m, off));
+        }
+        if (lane == 0) s_total = m;
+    }
+    __syncthreads();
+    const int max_g = s_total;
+
+    // Pass 2 (zero atomics): 1024-thread waves over `g = 0..=max_g` with ballot + 32-warp SMEM
+    // prefix scan, writing `unique_groups` and `group_to_slot` in strict ascending `g` order.
+    const uint32_t lower_mask = (1u << lane) - 1u;
+    int base_u = 0;
+    for (int g_base = 0; g_base <= max_g; g_base += 1024) {
+        const int g = g_base + tid;
+        const bool hit = (g <= max_g) && (epoch_stamp[g] == epoch);
+        const uint32_t mask = __ballot_sync(0xFFFFFFFFu, hit);
+        if (lane == 0) s_warp_cnt[warp] = __popc(mask);
+        __syncthreads();
+        if (warp == 0) {
+            const int c = s_warp_cnt[lane];
+            int inc = c;
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const int v = __shfl_up_sync(0xFFFFFFFFu, inc, off);
+                if (lane >= off) inc += v;
+            }
+            s_warp_cnt[lane] = inc - c;
+            if (lane == 31) s_total = inc;
+        }
+        __syncthreads();
+        if (hit) {
+            const int u = base_u + s_warp_cnt[warp] + __popc(mask & lower_mask);
             unique_groups[u] = g;
             group_to_slot[g] = u;
         }
+        base_u += s_total;
+        __syncthreads();
     }
-    __syncthreads();
 
+    // Pass 3: remap every `(row, slot)` entry to its deterministic ascending-`g` slot.
     for (int idx = tid; idx < total; idx += 1024) {
         remapped_sel[idx] = group_to_slot[selected_groups[idx]];
     }
-    if (tid == 0) num_unique_out[0] = s_count;"#;
+    if (tid == 0) num_unique_out[0] = base_u;"#;
     }
 }
 
@@ -4886,51 +4990,34 @@ kernel qwen4_qsa_indexer_update_k_batch_verify_fp8<N: dim = 1>(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_qsa_indexer_commit_batch` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable TileProgram Qwen 4 QSA batched indexer tail commit across layers (exact 6-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_qsa_indexer_commit_batch<N: dim = 1>(
-    weight layer_ptrs: Tensor<[N], u64>,
-    weight slot_ids: Tensor<[N], i32>,
-    weight base_positions: Tensor<[N], i32>,
-    weight keep_per_stream: Tensor<[N], i32>,
+kernel qwen4_qsa_indexer_commit_batch(
+    weight layer_ptrs: u64,
+    weight slot_ids: i32,
+    weight base_positions: i32,
+    weight keep_per_stream: i32,
     param batch: i32,
     param w: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
+    tile_program group_rows(rows = batch, groups = grid_groups, width = 128) {
+        let_int tail_ptrs_p = load_idx(layer_ptrs, group * 2);
+        let_int idx_k_hist_p = load_idx(layer_ptrs, group * 2 + 1);
+        let_int idx_tail_p = load_ptr_idx(u64, tail_ptrs_p, load_idx(slot_ids, row));
+        let_int base_pos = load_idx(base_positions, row);
+        let_int keep = load_idx(keep_per_stream, row);
+        for j in 0..keep {
+            let_int tail_slot = (base_pos + j) % 4;
+            let v = load_ptr_tile(bf16, idx_k_hist_p, (row * w + j) * 128);
+            store_ptr_tile(bf16, idx_tail_p, tail_slot * 128, v);
+        }
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4_qsa;
-    constexpr int kDim = 128;
-    const int b = static_cast<int>(blockIdx.x);
-    const int layer = static_cast<int>(blockIdx.y);
-    const int d = static_cast<int>(threadIdx.x);
-    if (b >= batch || d >= kDim) return;
-
-    const uint64_t* lp = layer_ptrs + static_cast<uint64_t>(layer) * 2;
-    const uint64_t* tail_ptrs = reinterpret_cast<const uint64_t*>(lp[0]);
-    const __nv_bfloat16* idx_k_hist = reinterpret_cast<const __nv_bfloat16*>(lp[1]);
-    __nv_bfloat16* idx_tail = reinterpret_cast<__nv_bfloat16*>(tail_ptrs[slot_ids[b]]);
-    const int base_pos = base_positions[b];
-    const int keep = keep_per_stream[b];
-    for (int j = 0; j < keep; ++j) {
-        const int tail_slot = (base_pos + j) & 3;
-        idx_tail[tail_slot * kDim + d] = idx_k_hist[static_cast<uint64_t>(b * w + j) * kDim + d];
-    }"#;
+    schedule {
+        threads: 128,
+        tile: (1, 1, 128),
+        vec_bytes: 8,
+        unroll: 4,
     }
 }
 

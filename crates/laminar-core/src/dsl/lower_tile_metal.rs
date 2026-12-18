@@ -11,8 +11,8 @@ use std::fmt::Write as _;
 use crate::dsl::{
     spec::{KernelProgram, QuantEncoding},
     tile_ir::{
-        IndexExpr, TileBinaryOp, TileDomain, TileExpr, TileParam, TileProgramSpec, TileReduceKind,
-        TileStmt, TileStoreOp, TileUnaryOp, ValueKind,
+        IndexCond, IndexExpr, TileBinaryOp, TileDomain, TileExpr, TileParam, TileProgramSpec,
+        TileReduceKind, TileStmt, TileStoreOp, TileUnaryOp, ValueKind,
     },
 };
 
@@ -385,10 +385,18 @@ impl MetalLowerCtx<'_> {
                     TileStmt::Let { expr, .. } | TileStmt::Assign { expr, .. } => {
                         extract_reductions(expr, &mut extracted, &mut red_id)
                     }
-                    TileStmt::Store { value, .. } | TileStmt::StoreScalar { value, .. } => {
+                    TileStmt::Store { value, .. }
+                    | TileStmt::StoreScalar { value, .. }
+                    | TileStmt::StorePtrTile { value, .. } => {
                         extract_reductions(value, &mut extracted, &mut red_id)
                     }
-                    TileStmt::ForUnroll { .. } => TileExpr::ConstF32(0.0),
+                    TileStmt::LetInt { .. }
+                    | TileStmt::AssignInt { .. }
+                    | TileStmt::StoreInt { .. }
+                    | TileStmt::StorePtrInt { .. }
+                    | TileStmt::If { .. }
+                    | TileStmt::Once { .. }
+                    | TileStmt::ForUnroll { .. } => TileExpr::ConstF32(0.0),
                 };
 
                 for ex in &extracted {
@@ -405,14 +413,32 @@ impl MetalLowerCtx<'_> {
                     ex.inner.collect_vars(&mut needed_vars);
                 }
                 for st in pre_stmts {
-                    if matches!(st, TileStmt::Store { .. } | TileStmt::StoreScalar { .. }) {
+                    if matches!(
+                        st,
+                        TileStmt::Store { .. }
+                            | TileStmt::StoreScalar { .. }
+                            | TileStmt::StoreInt { .. }
+                            | TileStmt::StorePtrInt { .. }
+                            | TileStmt::StorePtrTile { .. }
+                    ) {
                         collect_stmt_vars(st, &mut needed_vars);
                     }
                 }
                 for st in pre_stmts.iter().rev() {
                     match st {
-                        TileStmt::ForUnroll { body, .. }
+                        TileStmt::ForUnroll { body, .. } | TileStmt::Once { body }
                             if body_has_store(body) || body_mutates_any(body, &needed_vars) =>
+                        {
+                            collect_stmt_vars(st, &mut needed_vars);
+                        }
+                        TileStmt::If {
+                            then_body,
+                            else_body,
+                            ..
+                        } if body_has_store(then_body)
+                            || body_has_store(else_body)
+                            || body_mutates_any(then_body, &needed_vars)
+                            || body_mutates_any(else_body, &needed_vars) =>
                         {
                             collect_stmt_vars(st, &mut needed_vars);
                         }
@@ -448,12 +474,28 @@ impl MetalLowerCtx<'_> {
                 );
                 for st in pre_stmts {
                     let should_emit = match st {
-                        TileStmt::Store { .. } | TileStmt::StoreScalar { .. } => true,
+                        TileStmt::Store { .. }
+                        | TileStmt::StoreScalar { .. }
+                        | TileStmt::LetInt { .. }
+                        | TileStmt::AssignInt { .. }
+                        | TileStmt::StoreInt { .. }
+                        | TileStmt::StorePtrInt { .. }
+                        | TileStmt::StorePtrTile { .. } => true,
                         TileStmt::Let { name, .. } | TileStmt::Assign { name, .. } => {
                             needed_vars.contains(name)
                         }
-                        TileStmt::ForUnroll { body, .. } => {
+                        TileStmt::ForUnroll { body, .. } | TileStmt::Once { body } => {
                             body_has_store(body) || body_mutates_any(body, &needed_vars)
+                        }
+                        TileStmt::If {
+                            then_body,
+                            else_body,
+                            ..
+                        } => {
+                            body_has_store(then_body)
+                                || body_has_store(else_body)
+                                || body_mutates_any(then_body, &needed_vars)
+                                || body_mutates_any(else_body, &needed_vars)
                         }
                     };
                     if should_emit {
@@ -846,11 +888,145 @@ impl MetalLowerCtx<'_> {
                 }
                 self.emit_store_scalar_stmt(out, indent, buf, index, &rewritten, *op);
             }
-            TileStmt::ForUnroll { var, bound, body } => {
-                let bound_m = self.emit_index(bound);
+            TileStmt::LetInt {
+                name,
+                mutable,
+                expr,
+            } => {
+                let const_q = if *mutable { "" } else { "const " };
+                let val_m = self.emit_index_with_elem(expr, vec_idx_expr);
+                let _ = writeln!(out, "{indent}{const_q}long {name} = {val_m};");
+            }
+            TileStmt::AssignInt { name, expr } => {
+                let val_m = self.emit_index_with_elem(expr, vec_idx_expr);
+                let _ = writeln!(out, "{indent}{name} = {val_m};");
+            }
+            TileStmt::StoreInt { buf, index, value } => {
+                let Some((_, enc, _, _)) = self.spec.buffer_param(buf) else {
+                    return;
+                };
+                let idx_m = self.emit_index_with_elem(index, vec_idx_expr);
+                let val_m = self.emit_index_with_elem(value, vec_idx_expr);
+                let m_ty = metal_scalar_type(enc);
+                let _ = writeln!(out, "{indent}{buf}[ulong({idx_m})] = {m_ty}({val_m});");
+            }
+            TileStmt::StorePtrInt {
+                ptr,
+                encoding,
+                index,
+                value,
+            } => {
+                let ptr_m = self.emit_index_with_elem(ptr, vec_idx_expr);
+                let idx_m = self.emit_index_with_elem(index, vec_idx_expr);
+                let val_m = self.emit_index_with_elem(value, vec_idx_expr);
+                let m_ty = metal_scalar_type(*encoding);
                 let _ = writeln!(
                     out,
-                    "{indent}for (int {var} = 0; {var} < int({bound_m}); ++{var}) {{"
+                    "{indent}((device {m_ty}*)(ulong({ptr_m})))[ulong({idx_m})] = {m_ty}({val_m});"
+                );
+            }
+            TileStmt::StorePtrTile {
+                ptr,
+                encoding,
+                base,
+                value,
+                op,
+            } => {
+                let mut extracted = Vec::new();
+                let rewritten = extract_reductions(value, &mut extracted, red_id);
+                for ex in &extracted {
+                    let _ = writeln!(
+                        out,
+                        "{indent}float _acc_{} = {};",
+                        ex.id,
+                        reduce_identity(ex.kind)
+                    );
+                    self.emit_reduce_accum(out, indent, ex, vec_elems, vec_idx_expr);
+                    self.emit_reduce_finalize(out, indent, ex, width_f_expr);
+                }
+                let ptr_m = self.emit_index_with_elem(ptr, vec_idx_expr);
+                let buf_expr = format!(
+                    "((device {}*)(ulong({ptr_m})))",
+                    encoding.metal_storage_type()
+                );
+                let base_m = self.emit_index(base);
+                self.emit_store_tile(
+                    out,
+                    indent,
+                    &buf_expr,
+                    *encoding,
+                    &base_m,
+                    &rewritten,
+                    *op,
+                    vec_elems,
+                    vec_idx_expr,
+                );
+            }
+            TileStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let cond_m = self.emit_index_cond_with_elem(cond, vec_idx_expr);
+                let _ = writeln!(out, "{indent}if ({cond_m}) {{");
+                let inner_ind = format!("{indent}    ");
+                for inner in then_body {
+                    self.emit_single_stmt(
+                        out,
+                        &inner_ind,
+                        inner,
+                        vec_elems,
+                        vec_idx_expr,
+                        width_f_expr,
+                        red_id,
+                    );
+                }
+                if !else_body.is_empty() {
+                    let _ = writeln!(out, "{indent}}} else {{");
+                    for inner in else_body {
+                        self.emit_single_stmt(
+                            out,
+                            &inner_ind,
+                            inner,
+                            vec_elems,
+                            vec_idx_expr,
+                            width_f_expr,
+                            red_id,
+                        );
+                    }
+                }
+                let _ = writeln!(out, "{indent}}}");
+            }
+            TileStmt::Once { body } => {
+                let _ = writeln!(out, "{indent}if (({vec_idx_expr}) == 0) {{");
+                let inner_ind = format!("{indent}    ");
+                for inner in body {
+                    self.emit_single_stmt(
+                        out,
+                        &inner_ind,
+                        inner,
+                        vec_elems,
+                        vec_idx_expr,
+                        width_f_expr,
+                        red_id,
+                    );
+                }
+                let _ = writeln!(out, "{indent}}}");
+            }
+            TileStmt::ForUnroll {
+                var,
+                start,
+                bound,
+                body,
+            } => {
+                let start_m = start.as_ref().map_or_else(
+                    || "0".to_owned(),
+                    |s| format!("int({})", self.emit_index_with_elem(s, vec_idx_expr)),
+                );
+                let bound_m = self.emit_index_with_elem(bound, vec_idx_expr);
+                let _ = writeln!(
+                    out,
+                    "{indent}for (int {var} = {start_m}; {var} < int({bound_m}); ++{var}) {{"
                 );
                 let inner_ind = format!("{indent}    ");
                 for inner in body {
@@ -1261,6 +1437,7 @@ impl MetalLowerCtx<'_> {
                 self.emit_scalar_expr(c)
             ),
             TileExpr::LoadTile { .. }
+            | TileExpr::LoadPtrTile { .. }
             | TileExpr::Reduce { .. }
             | TileExpr::Mean(_)
             | TileExpr::Macro { .. } => "0.0f".to_owned(),
@@ -1283,6 +1460,23 @@ impl MetalLowerCtx<'_> {
                     format!("ulong({vec_idx_expr}) * {vec_elems}ul + ulong({j_expr})")
                 };
                 format!("float({buf}[ulong({base_m}) + {elem_m}])")
+            }
+            TileExpr::LoadPtrTile {
+                ptr,
+                encoding,
+                base,
+            } => {
+                let ptr_m = self.emit_index_with_elem(ptr, vec_idx_expr);
+                let base_m = self.emit_index(base);
+                let elem_m = if vec_elems == 1 {
+                    format!("ulong({vec_idx_expr})")
+                } else {
+                    format!("ulong({vec_idx_expr}) * {vec_elems}ul + ulong({j_expr})")
+                };
+                let m_ty = encoding.metal_storage_type();
+                format!(
+                    "float(((const device {m_ty}*)(ulong({ptr_m})))[ulong({base_m}) + {elem_m}])"
+                )
             }
             TileExpr::LoadScalar { buf, index } => {
                 let elem_m = if vec_elems == 1 {
@@ -1354,6 +1548,50 @@ impl MetalLowerCtx<'_> {
         }
     }
 
+    fn emit_index_cond_with_elem(&self, cond: &IndexCond, elem_m: &str) -> String {
+        match cond {
+            IndexCond::NonNull(buf) => format!("(({buf}) != nullptr)"),
+            IndexCond::Cmp { op, lhs, rhs } => format!(
+                "({} {} {})",
+                self.emit_index_with_elem(lhs, elem_m),
+                op.as_str(),
+                self.emit_index_with_elem(rhs, elem_m)
+            ),
+            IndexCond::And(a, b) => format!(
+                "({} && {})",
+                self.emit_index_cond_with_elem(a, elem_m),
+                self.emit_index_cond_with_elem(b, elem_m)
+            ),
+            IndexCond::Or(a, b) => format!(
+                "({} || {})",
+                self.emit_index_cond_with_elem(a, elem_m),
+                self.emit_index_cond_with_elem(b, elem_m)
+            ),
+        }
+    }
+
+    fn emit_index_cond_with_loop_const(&self, cond: &IndexCond, loop_val: i64) -> String {
+        match cond {
+            IndexCond::NonNull(buf) => format!("(({buf}) != nullptr)"),
+            IndexCond::Cmp { op, lhs, rhs } => format!(
+                "({} {} {})",
+                self.emit_index_with_loop_const(lhs, loop_val),
+                op.as_str(),
+                self.emit_index_with_loop_const(rhs, loop_val)
+            ),
+            IndexCond::And(a, b) => format!(
+                "({} && {})",
+                self.emit_index_cond_with_loop_const(a, loop_val),
+                self.emit_index_cond_with_loop_const(b, loop_val)
+            ),
+            IndexCond::Or(a, b) => format!(
+                "({} || {})",
+                self.emit_index_cond_with_loop_const(a, loop_val),
+                self.emit_index_cond_with_loop_const(b, loop_val)
+            ),
+        }
+    }
+
     fn emit_index(&self, expr: &IndexExpr) -> String {
         self.emit_index_with_elem(expr, "0")
     }
@@ -1369,6 +1607,7 @@ impl MetalLowerCtx<'_> {
                 }
             }
             IndexExpr::GridRows => "long(grid_size.x)".to_owned(),
+            IndexExpr::GridGroups => "long(grid_size.y)".to_owned(),
             IndexExpr::Row => "long(row)".to_owned(),
             IndexExpr::Group => "long(group)".to_owned(),
             IndexExpr::Elem => format!("long({elem_m})"),
@@ -1377,6 +1616,26 @@ impl MetalLowerCtx<'_> {
                 let idx_m = self.emit_index_with_elem(index, elem_m);
                 format!("long({buf}[ulong({idx_m})])")
             }
+            IndexExpr::LoadPtrInt {
+                ptr,
+                encoding,
+                index,
+            } => {
+                let ptr_m = self.emit_index_with_elem(ptr, elem_m);
+                let idx_m = self.emit_index_with_elem(index, elem_m);
+                let m_ty = metal_scalar_type(*encoding);
+                format!("long(((const device {m_ty}*)(ulong({ptr_m})))[ulong({idx_m})])")
+            }
+            IndexExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => format!(
+                "({} ? {} : {})",
+                self.emit_index_cond_with_elem(cond, elem_m),
+                self.emit_index_with_elem(then_val, elem_m),
+                self.emit_index_with_elem(else_val, elem_m)
+            ),
             IndexExpr::Add(a, b) => format!(
                 "({} + {})",
                 self.emit_index_with_elem(a, elem_m),
@@ -1416,6 +1675,7 @@ impl MetalLowerCtx<'_> {
                 }
             }
             IndexExpr::GridRows => "long(grid_size.x)".to_owned(),
+            IndexExpr::GridGroups => "long(grid_size.y)".to_owned(),
             IndexExpr::Row => "long(row)".to_owned(),
             IndexExpr::Group => "long(group)".to_owned(),
             IndexExpr::Elem => "0l".to_owned(),
@@ -1424,6 +1684,26 @@ impl MetalLowerCtx<'_> {
                 let idx_m = self.emit_index_with_loop_const(index, loop_val);
                 format!("long({buf}[ulong({idx_m})])")
             }
+            IndexExpr::LoadPtrInt {
+                ptr,
+                encoding,
+                index,
+            } => {
+                let ptr_m = self.emit_index_with_loop_const(ptr, loop_val);
+                let idx_m = self.emit_index_with_loop_const(index, loop_val);
+                let m_ty = metal_scalar_type(*encoding);
+                format!("long(((const device {m_ty}*)(ulong({ptr_m})))[ulong({idx_m})])")
+            }
+            IndexExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => format!(
+                "({} ? {} : {})",
+                self.emit_index_cond_with_loop_const(cond, loop_val),
+                self.emit_index_with_loop_const(then_val, loop_val),
+                self.emit_index_with_loop_const(else_val, loop_val)
+            ),
             IndexExpr::Add(a, b) => format!(
                 "({} + {})",
                 self.emit_index_with_loop_const(a, loop_val),
@@ -1591,10 +1871,24 @@ fn format_msl_f32(v: f32) -> String {
 fn stmt_contains_reduction(stmt: &TileStmt) -> bool {
     match stmt {
         TileStmt::Let { expr, .. } | TileStmt::Assign { expr, .. } => expr.contains_reduction(),
-        TileStmt::Store { value, .. } | TileStmt::StoreScalar { value, .. } => {
-            value.contains_reduction()
+        TileStmt::Store { value, .. }
+        | TileStmt::StoreScalar { value, .. }
+        | TileStmt::StorePtrTile { value, .. } => value.contains_reduction(),
+        TileStmt::LetInt { .. }
+        | TileStmt::AssignInt { .. }
+        | TileStmt::StoreInt { .. }
+        | TileStmt::StorePtrInt { .. } => false,
+        TileStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            then_body.iter().any(stmt_contains_reduction)
+                || else_body.iter().any(stmt_contains_reduction)
         }
-        TileStmt::ForUnroll { body, .. } => body.iter().any(stmt_contains_reduction),
+        TileStmt::Once { body } | TileStmt::ForUnroll { body, .. } => {
+            body.iter().any(stmt_contains_reduction)
+        }
     }
 }
 
@@ -1605,10 +1899,28 @@ fn collect_stmt_vars(stmt: &TileStmt, out: &mut BTreeSet<String>) {
             out.insert(name.clone());
             expr.collect_vars(out);
         }
-        TileStmt::Store { value, .. } | TileStmt::StoreScalar { value, .. } => {
+        TileStmt::Store { value, .. }
+        | TileStmt::StoreScalar { value, .. }
+        | TileStmt::StorePtrTile { value, .. } => {
             value.collect_vars(out);
         }
-        TileStmt::ForUnroll { body, .. } => {
+        TileStmt::LetInt { .. }
+        | TileStmt::AssignInt { .. }
+        | TileStmt::StoreInt { .. }
+        | TileStmt::StorePtrInt { .. } => {}
+        TileStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            for s in then_body {
+                collect_stmt_vars(s, out);
+            }
+            for s in else_body {
+                collect_stmt_vars(s, out);
+            }
+        }
+        TileStmt::Once { body } | TileStmt::ForUnroll { body, .. } => {
             for s in body {
                 collect_stmt_vars(s, out);
             }
@@ -1619,14 +1931,34 @@ fn collect_stmt_vars(stmt: &TileStmt, out: &mut BTreeSet<String>) {
 fn stmt_defined_or_mutated_var(stmt: &TileStmt) -> Option<&str> {
     match stmt {
         TileStmt::Let { name, .. } | TileStmt::Assign { name, .. } => Some(name.as_str()),
-        TileStmt::Store { .. } | TileStmt::StoreScalar { .. } | TileStmt::ForUnroll { .. } => None,
+        TileStmt::Store { .. }
+        | TileStmt::StoreScalar { .. }
+        | TileStmt::LetInt { .. }
+        | TileStmt::AssignInt { .. }
+        | TileStmt::StoreInt { .. }
+        | TileStmt::StorePtrInt { .. }
+        | TileStmt::StorePtrTile { .. }
+        | TileStmt::If { .. }
+        | TileStmt::Once { .. }
+        | TileStmt::ForUnroll { .. } => None,
     }
 }
 
 fn body_has_store(body: &[TileStmt]) -> bool {
     body.iter().any(|s| match s {
-        TileStmt::Store { .. } | TileStmt::StoreScalar { .. } => true,
-        TileStmt::ForUnroll { body: inner, .. } => body_has_store(inner),
+        TileStmt::Store { .. }
+        | TileStmt::StoreScalar { .. }
+        | TileStmt::StoreInt { .. }
+        | TileStmt::StorePtrInt { .. }
+        | TileStmt::StorePtrTile { .. } => true,
+        TileStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => body_has_store(then_body) || body_has_store(else_body),
+        TileStmt::Once { body: inner } | TileStmt::ForUnroll { body: inner, .. } => {
+            body_has_store(inner)
+        }
         _ => false,
     })
 }
@@ -1634,7 +1966,20 @@ fn body_has_store(body: &[TileStmt]) -> bool {
 fn body_mutates_any(body: &[TileStmt], vars: &BTreeSet<String>) -> bool {
     body.iter().any(|s| match s {
         TileStmt::Assign { name, .. } | TileStmt::Let { name, .. } => vars.contains(name),
-        TileStmt::ForUnroll { body: inner, .. } => body_mutates_any(inner, vars),
-        TileStmt::Store { .. } | TileStmt::StoreScalar { .. } => false,
+        TileStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => body_mutates_any(then_body, vars) || body_mutates_any(else_body, vars),
+        TileStmt::Once { body: inner } | TileStmt::ForUnroll { body: inner, .. } => {
+            body_mutates_any(inner, vars)
+        }
+        TileStmt::Store { .. }
+        | TileStmt::StoreScalar { .. }
+        | TileStmt::LetInt { .. }
+        | TileStmt::AssignInt { .. }
+        | TileStmt::StoreInt { .. }
+        | TileStmt::StorePtrInt { .. }
+        | TileStmt::StorePtrTile { .. } => false,
     })
 }

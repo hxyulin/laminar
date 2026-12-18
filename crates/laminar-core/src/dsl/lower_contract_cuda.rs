@@ -1194,7 +1194,9 @@ pub(crate) fn emit_cuda_epilogue_expr(
             let ec = emit_cuda_epilogue_expr(c, acc_map, buf_encs, row_c, group_c, elem_c);
             format!("fmaf({ea}, {eb}, {ec})")
         }
-        TileExpr::Reduce { .. } | TileExpr::Mean(_) => "0.0f".to_owned(),
+        TileExpr::LoadPtrTile { .. } | TileExpr::Reduce { .. } | TileExpr::Mean(_) => {
+            "0.0f".to_owned()
+        }
         TileExpr::Macro { .. } => {
             let expanded = expr.desugar();
             emit_cuda_epilogue_expr(&expanded, acc_map, buf_encs, row_c, group_c, elem_c)
@@ -1209,6 +1211,7 @@ fn emit_cuda_index_expr(idx: &IndexExpr, row_c: &str, group_c: &str, elem_c: &st
             format!("static_cast<int64_t>({name})")
         }
         IndexExpr::GridRows => "static_cast<int64_t>(gridDim.x)".to_owned(),
+        IndexExpr::GridGroups => "static_cast<int64_t>(gridDim.y)".to_owned(),
         IndexExpr::Row => format!("static_cast<int64_t>({row_c})"),
         IndexExpr::Group => format!("static_cast<int64_t>({group_c})"),
         IndexExpr::Elem => format!("static_cast<int64_t>({elem_c})"),
@@ -1216,6 +1219,25 @@ fn emit_cuda_index_expr(idx: &IndexExpr, row_c: &str, group_c: &str, elem_c: &st
             let i = emit_cuda_index_expr(index, row_c, group_c, elem_c);
             format!("static_cast<int64_t>({buf}[{i}])")
         }
+        IndexExpr::LoadPtrInt {
+            ptr,
+            encoding,
+            index,
+        } => {
+            let p = emit_cuda_index_expr(ptr, row_c, group_c, elem_c);
+            let i = emit_cuda_index_expr(index, row_c, group_c, elem_c);
+            let c_ty = encoding.cuda_storage_type();
+            format!(
+                "static_cast<int64_t>(reinterpret_cast<const {c_ty}*>(static_cast<uintptr_t>({p}))[{i}])"
+            )
+        }
+        IndexExpr::Select {
+            then_val, else_val, ..
+        } => format!(
+            "(true ? {} : {})",
+            emit_cuda_index_expr(then_val, row_c, group_c, elem_c),
+            emit_cuda_index_expr(else_val, row_c, group_c, elem_c)
+        ),
         IndexExpr::Add(a, b) => format!(
             "({} + {})",
             emit_cuda_index_expr(a, row_c, group_c, elem_c),

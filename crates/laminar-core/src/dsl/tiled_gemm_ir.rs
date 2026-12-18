@@ -457,7 +457,7 @@ fn validate_epilogue_expr(
     vars: &BTreeSet<&str>,
 ) -> anyhow::Result<()> {
     match expr {
-        TileExpr::LoadTile { .. } => {
+        TileExpr::LoadTile { .. } | TileExpr::LoadPtrTile { .. } => {
             bail!("tiled_gemm epilogue uses scalar `load_scalar(buf, idx)`, not `load_tile`")
         }
         TileExpr::LoadScalar { buf, .. } => {

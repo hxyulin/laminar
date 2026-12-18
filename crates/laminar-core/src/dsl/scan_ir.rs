@@ -508,7 +508,7 @@ fn validate_scan_epilogue(
     vars: &BTreeSet<&str>,
 ) -> anyhow::Result<()> {
     match expr {
-        TileExpr::LoadTile { .. } => {
+        TileExpr::LoadTile { .. } | TileExpr::LoadPtrTile { .. } => {
             bail!("scan epilogue uses `load_scalar(buf, elem)`, not `load_tile`")
         }
         TileExpr::LoadScalar { buf, .. } => {

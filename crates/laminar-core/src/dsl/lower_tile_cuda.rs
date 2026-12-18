@@ -15,8 +15,8 @@ use crate::dsl::{
     schedule::{PdlTrigger, ReduceScope, TargetArch, TileSchedule},
     spec::{ArgRole, KernelProgram, QuantEncoding},
     tile_ir::{
-        IndexExpr, TileBinaryOp, TileDomain, TileExpr, TileParam, TileProgramSpec, TileReduceKind,
-        TileStmt, TileStoreOp, TileUnaryOp, ValueKind,
+        IndexCond, IndexExpr, TileBinaryOp, TileDomain, TileExpr, TileParam, TileProgramSpec,
+        TileReduceKind, TileStmt, TileStoreOp, TileUnaryOp, ValueKind,
     },
 };
 
@@ -199,18 +199,29 @@ pub fn emit_tile_program_cuda(
         } => {
             let _ = writeln!(out, "    const int row = static_cast<int>(blockIdx.x);");
             let _ = writeln!(out, "    const int group = static_cast<int>(blockIdx.y);");
-            let groups_c = emit_index_expr(groups);
-            if matches!(rows, IndexExpr::GridRows) {
-                let _ = writeln!(
-                    out,
-                    "    if (group >= static_cast<int>({groups_c})) return;"
-                );
-            } else {
-                let rows_c = emit_index_expr(rows);
-                let _ = writeln!(
-                    out,
-                    "    if (row >= static_cast<int>({rows_c}) || group >= static_cast<int>({groups_c})) return;"
-                );
+            let check_rows = !matches!(rows, IndexExpr::GridRows);
+            let check_groups = !matches!(groups, IndexExpr::GridGroups);
+            match (check_rows, check_groups) {
+                (true, true) => {
+                    let rows_c = emit_index_expr(rows);
+                    let groups_c = emit_index_expr(groups);
+                    let _ = writeln!(
+                        out,
+                        "    if (row >= static_cast<int>({rows_c}) || group >= static_cast<int>({groups_c})) return;"
+                    );
+                }
+                (true, false) => {
+                    let rows_c = emit_index_expr(rows);
+                    let _ = writeln!(out, "    if (row >= static_cast<int>({rows_c})) return;");
+                }
+                (false, true) => {
+                    let groups_c = emit_index_expr(groups);
+                    let _ = writeln!(
+                        out,
+                        "    if (group >= static_cast<int>({groups_c})) return;"
+                    );
+                }
+                (false, false) => {}
             }
             ctx.emit_row_or_group_body(out, group_width, fast_vec);
         }
@@ -384,11 +395,16 @@ impl CudaLowerCtx<'_> {
             }
         }
 
-        let align_cond = self.runtime_alignment_check(fast_vec);
-        let fast_width = self.threads * fast_vec;
+        let eff_fast_vec = if self.spec.has_elem_dependent_scalar_ops() {
+            1
+        } else {
+            fast_vec
+        };
+        let align_cond = self.runtime_alignment_check(eff_fast_vec);
+        let fast_width = self.threads * eff_fast_vec;
 
         // 1. Zero-overhead single-pass register-resident fast path (`width == kThreads * fast_vec`).
-        if fast_vec > 1 {
+        if eff_fast_vec > 1 {
             let grid_guard = if self.allow_grid_y_cols {
                 " && gridDim.y == 1 && blockDim.x == kThreads"
             } else {
@@ -398,7 +414,7 @@ impl CudaLowerCtx<'_> {
                 out,
                 "    if (width_val == {fast_width}{grid_guard} && ({align_cond})) {{"
             );
-            self.emit_single_pass_block(out, "        ", fast_vec, "tid", "width_f");
+            self.emit_single_pass_block(out, "        ", eff_fast_vec, "tid", "width_f");
             let _ = writeln!(out, "        return;");
             let _ = writeln!(out, "    }}");
 
@@ -406,9 +422,9 @@ impl CudaLowerCtx<'_> {
             let _ = writeln!(
                 out,
                 "    if ((width_val & {}) == 0 && ({align_cond})) {{",
-                fast_vec - 1
+                eff_fast_vec - 1
             );
-            self.emit_general_loop_path(out, "        ", fast_vec);
+            self.emit_general_loop_path(out, "        ", eff_fast_vec);
             let _ = writeln!(out, "        return;");
             let _ = writeln!(out, "    }}");
         }
@@ -424,16 +440,22 @@ impl CudaLowerCtx<'_> {
         if self.emit_trigger && matches!(self.sched.pdl.trigger, PdlTrigger::EarlyStage(_)) {
             let _ = writeln!(out, "    siphon_dsl::pdl_trigger();");
         }
-        let align_cond = self.runtime_alignment_check(fast_vec);
-        if fast_vec > 1 {
+        let effective_vec =
+            if self.spec.has_elem_dependent_scalar_ops() || !self.spec.has_tile_ops() {
+                1
+            } else {
+                fast_vec
+            };
+        let align_cond = self.runtime_alignment_check(effective_vec);
+        if effective_vec > 1 {
             let _ = writeln!(
                 out,
                 "    if ((_tile_total_elems & {}) == 0 && ({align_cond})) {{",
-                fast_vec - 1
+                effective_vec - 1
             );
             let _ = writeln!(
                 out,
-                "        const int64_t _tile_vec_n = _tile_total_elems / {fast_vec};"
+                "        const int64_t _tile_vec_n = _tile_total_elems / {effective_vec};"
             );
             let _ = writeln!(
                 out,
@@ -449,7 +471,7 @@ impl CudaLowerCtx<'_> {
                     out,
                     "            ",
                     stmt,
-                    fast_vec,
+                    effective_vec,
                     "_vi",
                     "1.0f",
                     &mut red_id,
@@ -668,11 +690,18 @@ impl CudaLowerCtx<'_> {
         }
 
         // Find index of last top-level Store for BeforeEpilogue / AfterStore trigger placement.
-        let last_store_idx = self
-            .spec
-            .stmts
-            .iter()
-            .rposition(|s| matches!(s, TileStmt::Store { .. } | TileStmt::StoreScalar { .. }));
+        let last_store_idx = self.spec.stmts.iter().rposition(|s| {
+            matches!(
+                s,
+                TileStmt::Store { .. }
+                    | TileStmt::StoreScalar { .. }
+                    | TileStmt::StoreInt { .. }
+                    | TileStmt::StorePtrInt { .. }
+                    | TileStmt::StorePtrTile { .. }
+                    | TileStmt::If { .. }
+                    | TileStmt::Once { .. }
+            )
+        });
 
         let mut red_id = 0usize;
         let mut unpacked_weights = BTreeSet::new();
@@ -782,11 +811,19 @@ impl CudaLowerCtx<'_> {
                     TileStmt::Let { expr, .. } | TileStmt::Assign { expr, .. } => {
                         extract_reductions(expr, &mut extracted, &mut red_id)
                     }
-                    TileStmt::Store { value, .. } | TileStmt::StoreScalar { value, .. } => {
+                    TileStmt::Store { value, .. }
+                    | TileStmt::StoreScalar { value, .. }
+                    | TileStmt::StorePtrTile { value, .. } => {
                         extract_reductions(value, &mut extracted, &mut red_id)
                     }
-                    TileStmt::ForUnroll { .. } => {
-                        // Fallback: run directly inside single-pass style if a reduction is in ForUnroll.
+                    TileStmt::LetInt { .. }
+                    | TileStmt::AssignInt { .. }
+                    | TileStmt::StoreInt { .. }
+                    | TileStmt::StorePtrInt { .. }
+                    | TileStmt::If { .. }
+                    | TileStmt::Once { .. }
+                    | TileStmt::ForUnroll { .. } => {
+                        // Fallback: run directly inside single-pass style if a reduction is in control flow.
                         TileExpr::ConstF32(0.0)
                     }
                 };
@@ -803,15 +840,33 @@ impl CudaLowerCtx<'_> {
                     ex.inner.collect_vars(&mut needed_vars);
                 }
                 for st in pre_stmts {
-                    if matches!(st, TileStmt::Store { .. } | TileStmt::StoreScalar { .. }) {
+                    if matches!(
+                        st,
+                        TileStmt::Store { .. }
+                            | TileStmt::StoreScalar { .. }
+                            | TileStmt::StoreInt { .. }
+                            | TileStmt::StorePtrInt { .. }
+                            | TileStmt::StorePtrTile { .. }
+                    ) {
                         collect_stmt_vars(st, &mut needed_vars);
                     }
                 }
                 // Propagate backwards through `pre_stmts`.
                 for st in pre_stmts.iter().rev() {
                     match st {
-                        TileStmt::ForUnroll { body, .. }
+                        TileStmt::ForUnroll { body, .. } | TileStmt::Once { body }
                             if body_has_store(body) || body_mutates_any(body, &needed_vars) =>
+                        {
+                            collect_stmt_vars(st, &mut needed_vars);
+                        }
+                        TileStmt::If {
+                            then_body,
+                            else_body,
+                            ..
+                        } if body_has_store(then_body)
+                            || body_has_store(else_body)
+                            || body_mutates_any(then_body, &needed_vars)
+                            || body_mutates_any(else_body, &needed_vars) =>
                         {
                             collect_stmt_vars(st, &mut needed_vars);
                         }
@@ -851,12 +906,28 @@ impl CudaLowerCtx<'_> {
                 // Emit needed pre_stmts in this loop.
                 for st in pre_stmts {
                     let should_emit = match st {
-                        TileStmt::Store { .. } | TileStmt::StoreScalar { .. } => true,
+                        TileStmt::Store { .. }
+                        | TileStmt::StoreScalar { .. }
+                        | TileStmt::LetInt { .. }
+                        | TileStmt::AssignInt { .. }
+                        | TileStmt::StoreInt { .. }
+                        | TileStmt::StorePtrInt { .. }
+                        | TileStmt::StorePtrTile { .. } => true,
                         TileStmt::Let { name, .. } | TileStmt::Assign { name, .. } => {
                             needed_vars.contains(name)
                         }
-                        TileStmt::ForUnroll { body, .. } => {
+                        TileStmt::ForUnroll { body, .. } | TileStmt::Once { body } => {
                             body_has_store(body) || body_mutates_any(body, &needed_vars)
+                        }
+                        TileStmt::If {
+                            then_body,
+                            else_body,
+                            ..
+                        } => {
+                            body_has_store(then_body)
+                                || body_has_store(else_body)
+                                || body_mutates_any(then_body, &needed_vars)
+                                || body_mutates_any(else_body, &needed_vars)
                         }
                     };
                     if should_emit {
@@ -921,7 +992,16 @@ impl CudaLowerCtx<'_> {
                         }
                     }
                 } else if let TileStmt::StoreScalar { buf, index, op, .. } = red_stmt {
-                    self.emit_store_scalar_stmt(out, indent, buf, index, &rewritten_red_expr, *op);
+                    self.emit_store_scalar_stmt(
+                        out,
+                        indent,
+                        buf,
+                        index,
+                        &rewritten_red_expr,
+                        *op,
+                        1,
+                        "tid",
+                    );
                 }
             } else {
                 // Final (or only) reduction-free segment.
@@ -1148,6 +1228,31 @@ impl CudaLowerCtx<'_> {
                                 vec_idx_expr,
                             );
                         }
+                    }
+                    (
+                        TileExpr::LoadPtrTile {
+                            ptr,
+                            encoding,
+                            base,
+                        },
+                        ValueKind::Tile,
+                    ) => {
+                        let ptr_c = emit_index_expr_with_elem(ptr, vec_idx_expr);
+                        let buf_expr = format!(
+                            "reinterpret_cast<const {}*>(static_cast<uintptr_t>({ptr_c}))",
+                            encoding.cuda_storage_type()
+                        );
+                        let base_c = self.base_c(base);
+                        self.emit_load_tile(
+                            out,
+                            indent,
+                            name,
+                            &buf_expr,
+                            *encoding,
+                            &base_c,
+                            vec_elems,
+                            vec_idx_expr,
+                        );
                     }
                     (
                         TileExpr::LoadScalar {
@@ -1423,6 +1528,31 @@ impl CudaLowerCtx<'_> {
                             }
                         }
                         let _ = writeln!(out, "{indent}}}");
+                    } else if *op == TileStoreOp::Assign
+                        && vec_elems > 1
+                        && let TileExpr::LoadTile { buf, base } = &rewritten
+                        && let Some((_, enc, _, _)) = self.spec.buffer_param(buf)
+                        && matches!(enc, QuantEncoding::Bf16 | QuantEncoding::F32)
+                    {
+                        let base_c = self.base_c(base);
+                        let _ = writeln!(out, "{indent}{{");
+                        let ind = format!("{indent}    ");
+                        self.emit_load_tile(
+                            out,
+                            &ind,
+                            "_ld",
+                            buf,
+                            enc,
+                            &base_c,
+                            vec_elems,
+                            vec_idx_expr,
+                        );
+                        let _ = writeln!(out, "{ind}#pragma unroll");
+                        let _ = writeln!(
+                            out,
+                            "{ind}for (int _j = 0; _j < {vec_elems}; ++_j) {name}[_j] = _ld[_j];"
+                        );
+                        let _ = writeln!(out, "{indent}}}");
                     } else if vec_elems == 1 {
                         let rhs_c = self.emit_elem_expr(&rewritten, "0", vec_elems, vec_idx_expr);
                         match op {
@@ -1523,14 +1653,163 @@ impl CudaLowerCtx<'_> {
                     self.emit_reduce_accum(out, indent, ex, vec_elems, vec_idx_expr);
                     self.emit_reduce_finalize(out, indent, ex, width_f_expr);
                 }
-                self.emit_store_scalar_stmt(out, indent, buf, index, &rewritten, *op);
+                self.emit_store_scalar_stmt(
+                    out,
+                    indent,
+                    buf,
+                    index,
+                    &rewritten,
+                    *op,
+                    vec_elems,
+                    vec_idx_expr,
+                );
             }
-            TileStmt::ForUnroll { var, bound, body } => {
-                let bound_c = emit_index_expr(bound);
-                let _ = writeln!(out, "{indent}#pragma unroll");
+            TileStmt::LetInt {
+                name,
+                mutable,
+                expr,
+            } => {
+                let const_q = if *mutable { "" } else { "const " };
+                let val_c = emit_index_expr_with_elem(expr, vec_idx_expr);
+                let _ = writeln!(out, "{indent}{const_q}int64_t {name} = {val_c};");
+            }
+            TileStmt::AssignInt { name, expr } => {
+                let val_c = emit_index_expr_with_elem(expr, vec_idx_expr);
+                let _ = writeln!(out, "{indent}{name} = {val_c};");
+            }
+            TileStmt::StoreInt { buf, index, value } => {
+                let Some((_, enc, _, _)) = self.spec.buffer_param(buf) else {
+                    return;
+                };
+                let idx_c = emit_index_expr_with_elem(index, vec_idx_expr);
+                let val_c = emit_index_expr_with_elem(value, vec_idx_expr);
                 let _ = writeln!(
                     out,
-                    "{indent}for (int {var} = 0; {var} < static_cast<int>({bound_c}); ++{var}) {{"
+                    "{indent}{buf}[static_cast<uint64_t>({idx_c})] = static_cast<{}>({val_c});",
+                    enc.cuda_storage_type()
+                );
+            }
+            TileStmt::StorePtrInt {
+                ptr,
+                encoding,
+                index,
+                value,
+            } => {
+                let ptr_c = emit_index_expr_with_elem(ptr, vec_idx_expr);
+                let idx_c = emit_index_expr_with_elem(index, vec_idx_expr);
+                let val_c = emit_index_expr_with_elem(value, vec_idx_expr);
+                let c_ty = encoding.cuda_storage_type();
+                let _ = writeln!(
+                    out,
+                    "{indent}reinterpret_cast<{c_ty}*>(static_cast<uintptr_t>({ptr_c}))[static_cast<uint64_t>({idx_c})] = static_cast<{c_ty}>({val_c});"
+                );
+            }
+            TileStmt::StorePtrTile {
+                ptr,
+                encoding,
+                base,
+                value,
+                op,
+            } => {
+                let mut extracted = Vec::new();
+                let rewritten = extract_reductions(value, &mut extracted, red_id);
+                for ex in &extracted {
+                    let init = reduce_identity(ex.kind);
+                    let _ = writeln!(out, "{indent}float _acc_{} = {init};", ex.id);
+                    self.emit_reduce_accum(out, indent, ex, vec_elems, vec_idx_expr);
+                    self.emit_reduce_finalize(out, indent, ex, width_f_expr);
+                }
+                let ptr_c = emit_index_expr_with_elem(ptr, vec_idx_expr);
+                let buf_expr = format!(
+                    "reinterpret_cast<{}*>(static_cast<uintptr_t>({ptr_c}))",
+                    encoding.cuda_storage_type()
+                );
+                let base_c = self.base_c(base);
+                self.emit_store_tile(
+                    out,
+                    indent,
+                    &buf_expr,
+                    *encoding,
+                    &base_c,
+                    &rewritten,
+                    *op,
+                    vec_elems,
+                    vec_idx_expr,
+                );
+            }
+            TileStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let cond_c = emit_index_cond_with_elem(cond, vec_idx_expr);
+                let _ = writeln!(out, "{indent}if ({cond_c}) {{");
+                let inner_ind = format!("{indent}    ");
+                for inner in then_body {
+                    self.emit_single_stmt(
+                        out,
+                        &inner_ind,
+                        inner,
+                        vec_elems,
+                        vec_idx_expr,
+                        width_f_expr,
+                        red_id,
+                    );
+                }
+                if !else_body.is_empty() {
+                    let _ = writeln!(out, "{indent}}} else {{");
+                    for inner in else_body {
+                        self.emit_single_stmt(
+                            out,
+                            &inner_ind,
+                            inner,
+                            vec_elems,
+                            vec_idx_expr,
+                            width_f_expr,
+                            red_id,
+                        );
+                    }
+                }
+                let _ = writeln!(out, "{indent}}}");
+            }
+            TileStmt::Once { body } => {
+                let _ = writeln!(out, "{indent}if (({vec_idx_expr}) == 0) {{");
+                let inner_ind = format!("{indent}    ");
+                for inner in body {
+                    self.emit_single_stmt(
+                        out,
+                        &inner_ind,
+                        inner,
+                        vec_elems,
+                        vec_idx_expr,
+                        width_f_expr,
+                        red_id,
+                    );
+                }
+                let _ = writeln!(out, "{indent}}}");
+            }
+            TileStmt::ForUnroll {
+                var,
+                start,
+                bound,
+                body,
+            } => {
+                let start_c = start.as_ref().map_or_else(
+                    || "0".to_owned(),
+                    |s| {
+                        format!(
+                            "static_cast<int>({})",
+                            emit_index_expr_with_elem(s, vec_idx_expr)
+                        )
+                    },
+                );
+                let bound_c = emit_index_expr_with_elem(bound, vec_idx_expr);
+                if start.is_none() && bound.eval_const().is_some() {
+                    let _ = writeln!(out, "{indent}#pragma unroll");
+                }
+                let _ = writeln!(
+                    out,
+                    "{indent}for (int {var} = {start_c}; {var} < static_cast<int>({bound_c}); ++{var}) {{"
                 );
                 let inner_ind = format!("{indent}    ");
                 for inner in body {
@@ -1972,6 +2251,10 @@ impl CudaLowerCtx<'_> {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Handles scalar and element-indexed scalar stores across Row/Warp/Element domains."
+    )]
     fn emit_store_scalar_stmt(
         &self,
         out: &mut String,
@@ -1980,11 +2263,19 @@ impl CudaLowerCtx<'_> {
         index: &IndexExpr,
         value: &TileExpr,
         op: TileStoreOp,
+        vec_elems: usize,
+        vec_idx_expr: &str,
     ) {
         let Some((_, enc, _, _)) = self.spec.buffer_param(buf) else {
             return;
         };
-        let idx_c = emit_index_expr(index);
+        let uses_elem = index.uses_elem()
+            || TileProgramSpec::expr_value_kind(value, self.kinds) == ValueKind::Tile;
+        let idx_c = if uses_elem {
+            emit_index_expr_with_elem(index, vec_idx_expr)
+        } else {
+            emit_index_expr(index)
+        };
         let is_int_buf = matches!(
             enc,
             QuantEncoding::I32
@@ -1995,7 +2286,7 @@ impl CudaLowerCtx<'_> {
                 | QuantEncoding::Int8
                 | QuantEncoding::U16
         );
-        let guard = if self.is_element_domain {
+        let guard = if self.is_element_domain || uses_elem {
             None
         } else if self.is_warp_domain {
             Some("lane == 0")
@@ -2015,7 +2306,11 @@ impl CudaLowerCtx<'_> {
                 other => format!(
                     "static_cast<{}>({})",
                     enc.cuda_storage_type(),
-                    self.emit_scalar_expr(other)
+                    if uses_elem {
+                        self.emit_elem_expr(other, "0", vec_elems, vec_idx_expr)
+                    } else {
+                        self.emit_scalar_expr(other)
+                    }
                 ),
             };
             match op {
@@ -2033,7 +2328,11 @@ impl CudaLowerCtx<'_> {
                 }
             }
         } else {
-            let rhs_f = self.emit_scalar_expr(value);
+            let rhs_f = if uses_elem {
+                self.emit_elem_expr(value, "0", vec_elems, vec_idx_expr)
+            } else {
+                self.emit_scalar_expr(value)
+            };
             let target = format!("{buf}[static_cast<uint64_t>({idx_c})]");
             match op {
                 TileStoreOp::Assign => {
@@ -2109,12 +2408,17 @@ impl CudaLowerCtx<'_> {
                 self.emit_scalar_expr(c)
             ),
             TileExpr::LoadTile { .. }
+            | TileExpr::LoadPtrTile { .. }
             | TileExpr::Reduce { .. }
             | TileExpr::Mean(_)
             | TileExpr::Macro { .. } => "0.0f".to_owned(),
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Dispatches all TileExpr variants including indirect pointer tiles and scalar/vector loads."
+    )]
     fn emit_elem_expr(
         &self,
         expr: &TileExpr,
@@ -2136,6 +2440,25 @@ impl CudaLowerCtx<'_> {
                 };
                 let full_idx = format!("static_cast<uint64_t>({base_c}) + {elem_c}");
                 emit_scalar_load_expr(buf, enc, &full_idx)
+            }
+            TileExpr::LoadPtrTile {
+                ptr,
+                encoding,
+                base,
+            } => {
+                let ptr_c = emit_index_expr_with_elem(ptr, vec_idx_expr);
+                let buf_expr = format!(
+                    "reinterpret_cast<const {}*>(static_cast<uintptr_t>({ptr_c}))",
+                    encoding.cuda_storage_type()
+                );
+                let base_c = self.base_c(base);
+                let elem_c = if vec_elems == 1 {
+                    format!("static_cast<uint64_t>({vec_idx_expr})")
+                } else {
+                    format!("static_cast<uint64_t>({vec_idx_expr}) * {vec_elems} + ({j_expr})")
+                };
+                let full_idx = format!("static_cast<uint64_t>({base_c}) + {elem_c}");
+                emit_scalar_load_expr(&buf_expr, *encoding, &full_idx)
             }
             TileExpr::LoadScalar { buf, index } => {
                 let enc = self
@@ -2396,6 +2719,50 @@ fn format_cuda_f32(v: f32) -> String {
     }
 }
 
+fn emit_index_cond_with_elem(cond: &IndexCond, elem_c: &str) -> String {
+    match cond {
+        IndexCond::NonNull(buf) => format!("({buf} != nullptr)"),
+        IndexCond::Cmp { op, lhs, rhs } => format!(
+            "({} {} {})",
+            emit_index_expr_with_elem(lhs, elem_c),
+            op.as_str(),
+            emit_index_expr_with_elem(rhs, elem_c)
+        ),
+        IndexCond::And(a, b) => format!(
+            "({} && {})",
+            emit_index_cond_with_elem(a, elem_c),
+            emit_index_cond_with_elem(b, elem_c)
+        ),
+        IndexCond::Or(a, b) => format!(
+            "({} || {})",
+            emit_index_cond_with_elem(a, elem_c),
+            emit_index_cond_with_elem(b, elem_c)
+        ),
+    }
+}
+
+fn emit_index_cond_with_loop_const(cond: &IndexCond, loop_val: i64) -> String {
+    match cond {
+        IndexCond::NonNull(buf) => format!("({buf} != nullptr)"),
+        IndexCond::Cmp { op, lhs, rhs } => format!(
+            "({} {} {})",
+            emit_index_expr_with_loop_const(lhs, loop_val),
+            op.as_str(),
+            emit_index_expr_with_loop_const(rhs, loop_val)
+        ),
+        IndexCond::And(a, b) => format!(
+            "({} && {})",
+            emit_index_cond_with_loop_const(a, loop_val),
+            emit_index_cond_with_loop_const(b, loop_val)
+        ),
+        IndexCond::Or(a, b) => format!(
+            "({} || {})",
+            emit_index_cond_with_loop_const(a, loop_val),
+            emit_index_cond_with_loop_const(b, loop_val)
+        ),
+    }
+}
+
 fn emit_index_expr(expr: &IndexExpr) -> String {
     emit_index_expr_with_elem(expr, "0")
 }
@@ -2407,6 +2774,7 @@ fn emit_index_expr_u64(expr: &IndexExpr) -> String {
             format!("static_cast<uint64_t>({name})")
         }
         IndexExpr::GridRows => "static_cast<uint64_t>(gridDim.x)".to_owned(),
+        IndexExpr::GridGroups => "static_cast<uint64_t>(gridDim.y)".to_owned(),
         IndexExpr::Row => "static_cast<uint64_t>(row)".to_owned(),
         IndexExpr::Group => "static_cast<uint64_t>(group)".to_owned(),
         IndexExpr::Elem => "0ULL".to_owned(),
@@ -2416,6 +2784,28 @@ fn emit_index_expr_u64(expr: &IndexExpr) -> String {
                 "static_cast<uint64_t>(static_cast<int64_t>({buf}[static_cast<uint64_t>({idx_c})]))"
             )
         }
+        IndexExpr::LoadPtrInt {
+            ptr,
+            encoding,
+            index,
+        } => {
+            let ptr_c = emit_index_expr_with_elem(ptr, "0");
+            let idx_c = emit_index_expr_with_elem(index, "0");
+            let c_ty = encoding.cuda_storage_type();
+            format!(
+                "static_cast<uint64_t>(reinterpret_cast<const {c_ty}*>(static_cast<uintptr_t>({ptr_c}))[static_cast<uint64_t>({idx_c})])"
+            )
+        }
+        IndexExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => format!(
+            "({} ? {} : {})",
+            emit_index_cond_with_elem(cond, "0"),
+            emit_index_expr_u64(then_val),
+            emit_index_expr_u64(else_val)
+        ),
         IndexExpr::Add(a, b) => {
             format!("({} + {})", emit_index_expr_u64(a), emit_index_expr_u64(b))
         }
@@ -2441,6 +2831,7 @@ fn emit_index_expr_with_elem(expr: &IndexExpr, elem_c: &str) -> String {
             format!("static_cast<int64_t>({name})")
         }
         IndexExpr::GridRows => "static_cast<int64_t>(gridDim.x)".to_owned(),
+        IndexExpr::GridGroups => "static_cast<int64_t>(gridDim.y)".to_owned(),
         IndexExpr::Row => "static_cast<int64_t>(row)".to_owned(),
         IndexExpr::Group => "static_cast<int64_t>(group)".to_owned(),
         IndexExpr::Elem => format!("static_cast<int64_t>({elem_c})"),
@@ -2448,6 +2839,28 @@ fn emit_index_expr_with_elem(expr: &IndexExpr, elem_c: &str) -> String {
             let idx_c = emit_index_expr_with_elem(index, elem_c);
             format!("static_cast<int64_t>({buf}[static_cast<uint64_t>({idx_c})])")
         }
+        IndexExpr::LoadPtrInt {
+            ptr,
+            encoding,
+            index,
+        } => {
+            let ptr_c = emit_index_expr_with_elem(ptr, elem_c);
+            let idx_c = emit_index_expr_with_elem(index, elem_c);
+            let c_ty = encoding.cuda_storage_type();
+            format!(
+                "static_cast<int64_t>(reinterpret_cast<const {c_ty}*>(static_cast<uintptr_t>({ptr_c}))[static_cast<uint64_t>({idx_c})])"
+            )
+        }
+        IndexExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => format!(
+            "({} ? {} : {})",
+            emit_index_cond_with_elem(cond, elem_c),
+            emit_index_expr_with_elem(then_val, elem_c),
+            emit_index_expr_with_elem(else_val, elem_c)
+        ),
         IndexExpr::Add(a, b) => format!(
             "({} + {})",
             emit_index_expr_with_elem(a, elem_c),
@@ -2481,6 +2894,7 @@ fn emit_index_expr_with_loop_const(expr: &IndexExpr, loop_val: i64) -> String {
         IndexExpr::Const(v) => format!("{v}LL"),
         IndexExpr::Param(name) => format!("static_cast<int64_t>({name})"),
         IndexExpr::GridRows => "static_cast<int64_t>(gridDim.x)".to_owned(),
+        IndexExpr::GridGroups => "static_cast<int64_t>(gridDim.y)".to_owned(),
         IndexExpr::Row => "static_cast<int64_t>(row)".to_owned(),
         IndexExpr::Group => "static_cast<int64_t>(group)".to_owned(),
         IndexExpr::Elem => "0LL".to_owned(),
@@ -2489,6 +2903,28 @@ fn emit_index_expr_with_loop_const(expr: &IndexExpr, loop_val: i64) -> String {
             let idx_c = emit_index_expr_with_loop_const(index, loop_val);
             format!("static_cast<int64_t>({buf}[static_cast<uint64_t>({idx_c})])")
         }
+        IndexExpr::LoadPtrInt {
+            ptr,
+            encoding,
+            index,
+        } => {
+            let ptr_c = emit_index_expr_with_loop_const(ptr, loop_val);
+            let idx_c = emit_index_expr_with_loop_const(index, loop_val);
+            let c_ty = encoding.cuda_storage_type();
+            format!(
+                "static_cast<int64_t>(reinterpret_cast<const {c_ty}*>(static_cast<uintptr_t>({ptr_c}))[static_cast<uint64_t>({idx_c})])"
+            )
+        }
+        IndexExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => format!(
+            "({} ? {} : {})",
+            emit_index_cond_with_loop_const(cond, loop_val),
+            emit_index_expr_with_loop_const(then_val, loop_val),
+            emit_index_expr_with_loop_const(else_val, loop_val)
+        ),
         IndexExpr::Add(a, b) => format!(
             "({} + {})",
             emit_index_expr_with_loop_const(a, loop_val),
@@ -2519,12 +2955,15 @@ fn emit_index_expr_with_loop_const(expr: &IndexExpr, loop_val: i64) -> String {
 
 fn index_uses_load_int(expr: &IndexExpr) -> bool {
     match expr {
-        IndexExpr::LoadInt { .. } => true,
+        IndexExpr::LoadInt { .. } | IndexExpr::LoadPtrInt { .. } => true,
         IndexExpr::Add(a, b)
         | IndexExpr::Sub(a, b)
         | IndexExpr::Mul(a, b)
         | IndexExpr::Div(a, b)
         | IndexExpr::Mod(a, b) => index_uses_load_int(a) || index_uses_load_int(b),
+        IndexExpr::Select {
+            then_val, else_val, ..
+        } => index_uses_load_int(then_val) || index_uses_load_int(else_val),
         _ => false,
     }
 }
@@ -2532,10 +2971,24 @@ fn index_uses_load_int(expr: &IndexExpr) -> bool {
 fn stmt_contains_reduction(stmt: &TileStmt) -> bool {
     match stmt {
         TileStmt::Let { expr, .. } | TileStmt::Assign { expr, .. } => expr.contains_reduction(),
-        TileStmt::Store { value, .. } | TileStmt::StoreScalar { value, .. } => {
-            value.contains_reduction()
+        TileStmt::Store { value, .. }
+        | TileStmt::StoreScalar { value, .. }
+        | TileStmt::StorePtrTile { value, .. } => value.contains_reduction(),
+        TileStmt::LetInt { .. }
+        | TileStmt::AssignInt { .. }
+        | TileStmt::StoreInt { .. }
+        | TileStmt::StorePtrInt { .. } => false,
+        TileStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            then_body.iter().any(stmt_contains_reduction)
+                || else_body.iter().any(stmt_contains_reduction)
         }
-        TileStmt::ForUnroll { body, .. } => body.iter().any(stmt_contains_reduction),
+        TileStmt::Once { body } | TileStmt::ForUnroll { body, .. } => {
+            body.iter().any(stmt_contains_reduction)
+        }
     }
 }
 
@@ -2546,10 +2999,28 @@ fn collect_stmt_vars(stmt: &TileStmt, out: &mut BTreeSet<String>) {
             out.insert(name.clone());
             expr.collect_vars(out);
         }
-        TileStmt::Store { value, .. } | TileStmt::StoreScalar { value, .. } => {
+        TileStmt::Store { value, .. }
+        | TileStmt::StoreScalar { value, .. }
+        | TileStmt::StorePtrTile { value, .. } => {
             value.collect_vars(out);
         }
-        TileStmt::ForUnroll { body, .. } => {
+        TileStmt::LetInt { .. }
+        | TileStmt::AssignInt { .. }
+        | TileStmt::StoreInt { .. }
+        | TileStmt::StorePtrInt { .. } => {}
+        TileStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            for s in then_body {
+                collect_stmt_vars(s, out);
+            }
+            for s in else_body {
+                collect_stmt_vars(s, out);
+            }
+        }
+        TileStmt::Once { body } | TileStmt::ForUnroll { body, .. } => {
             for s in body {
                 collect_stmt_vars(s, out);
             }
@@ -2560,14 +3031,34 @@ fn collect_stmt_vars(stmt: &TileStmt, out: &mut BTreeSet<String>) {
 fn stmt_defined_or_mutated_var(stmt: &TileStmt) -> Option<&str> {
     match stmt {
         TileStmt::Let { name, .. } | TileStmt::Assign { name, .. } => Some(name.as_str()),
-        TileStmt::Store { .. } | TileStmt::StoreScalar { .. } | TileStmt::ForUnroll { .. } => None,
+        TileStmt::Store { .. }
+        | TileStmt::StoreScalar { .. }
+        | TileStmt::LetInt { .. }
+        | TileStmt::AssignInt { .. }
+        | TileStmt::StoreInt { .. }
+        | TileStmt::StorePtrInt { .. }
+        | TileStmt::StorePtrTile { .. }
+        | TileStmt::If { .. }
+        | TileStmt::Once { .. }
+        | TileStmt::ForUnroll { .. } => None,
     }
 }
 
 fn body_has_store(body: &[TileStmt]) -> bool {
     body.iter().any(|s| match s {
-        TileStmt::Store { .. } | TileStmt::StoreScalar { .. } => true,
-        TileStmt::ForUnroll { body: inner, .. } => body_has_store(inner),
+        TileStmt::Store { .. }
+        | TileStmt::StoreScalar { .. }
+        | TileStmt::StoreInt { .. }
+        | TileStmt::StorePtrInt { .. }
+        | TileStmt::StorePtrTile { .. } => true,
+        TileStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => body_has_store(then_body) || body_has_store(else_body),
+        TileStmt::Once { body: inner } | TileStmt::ForUnroll { body: inner, .. } => {
+            body_has_store(inner)
+        }
         _ => false,
     })
 }
@@ -2575,7 +3066,20 @@ fn body_has_store(body: &[TileStmt]) -> bool {
 fn body_mutates_any(body: &[TileStmt], vars: &BTreeSet<String>) -> bool {
     body.iter().any(|s| match s {
         TileStmt::Assign { name, .. } | TileStmt::Let { name, .. } => vars.contains(name),
-        TileStmt::ForUnroll { body: inner, .. } => body_mutates_any(inner, vars),
-        TileStmt::Store { .. } | TileStmt::StoreScalar { .. } => false,
+        TileStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => body_mutates_any(then_body, vars) || body_mutates_any(else_body, vars),
+        TileStmt::Once { body: inner } | TileStmt::ForUnroll { body: inner, .. } => {
+            body_mutates_any(inner, vars)
+        }
+        TileStmt::Store { .. }
+        | TileStmt::StoreScalar { .. }
+        | TileStmt::LetInt { .. }
+        | TileStmt::AssignInt { .. }
+        | TileStmt::StoreInt { .. }
+        | TileStmt::StorePtrInt { .. }
+        | TileStmt::StorePtrTile { .. } => false,
     })
 }

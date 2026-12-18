@@ -826,6 +826,9 @@ fn validate_epilogue_expr(
             validate_epilogue_expr(b, acc_syms, bufs, scalars)?;
             validate_epilogue_expr(c, acc_syms, bufs, scalars)?;
         }
+        TileExpr::LoadPtrTile { .. } => {
+            bail!("Contract scalar epilogue DAG does not permit `load_ptr_tile` expressions");
+        }
         TileExpr::Reduce { .. } | TileExpr::Mean(_) => {
             bail!(
                 "Contract scalar epilogue DAG does not permit CTA-wide `reduce`/`mean` expressions"
@@ -862,7 +865,8 @@ fn validate_epilogue_index(
         | IndexExpr::Row
         | IndexExpr::Group
         | IndexExpr::Elem
-        | IndexExpr::GridRows => Ok(()),
+        | IndexExpr::GridRows
+        | IndexExpr::GridGroups => Ok(()),
         IndexExpr::Param(name) => {
             ensure!(
                 scalars.contains(name),
@@ -879,6 +883,16 @@ fn validate_epilogue_index(
                 "Contract epilogue `load_idx` references unknown buffer `{buf}`"
             );
             validate_epilogue_index(index, bufs, scalars)
+        }
+        IndexExpr::LoadPtrInt { ptr, index, .. } => {
+            validate_epilogue_index(ptr, bufs, scalars)?;
+            validate_epilogue_index(index, bufs, scalars)
+        }
+        IndexExpr::Select {
+            then_val, else_val, ..
+        } => {
+            validate_epilogue_index(then_val, bufs, scalars)?;
+            validate_epilogue_index(else_val, bufs, scalars)
         }
         IndexExpr::Add(a, b)
         | IndexExpr::Sub(a, b)

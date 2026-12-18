@@ -134,6 +134,104 @@ impl TileDomain {
     }
 }
 
+/// Integer comparison operator for [`IndexCond`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexCmpOp {
+    /// Equality (`==`).
+    Eq,
+    /// Inequality (`!=`).
+    Ne,
+    /// Less than (`<`).
+    Lt,
+    /// Less than or equal (`<=`).
+    Le,
+    /// Greater than (`>`).
+    Gt,
+    /// Greater than or equal (`>=`).
+    Ge,
+}
+
+impl IndexCmpOp {
+    /// Canonical `.lam` / C / MSL / GLSL infix token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Eq => "==",
+            Self::Ne => "!=",
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::Gt => ">",
+            Self::Ge => ">=",
+        }
+    }
+}
+
+/// Exact integer/pointer boolean condition for [`IndexExpr::Select`] and [`TileStmt::If`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexCond {
+    /// Integer comparison (`lhs <op> rhs`).
+    Cmp {
+        /// Comparison operator.
+        op: IndexCmpOp,
+        /// Left integer operand.
+        lhs: Box<IndexExpr>,
+        /// Right integer operand.
+        rhs: Box<IndexExpr>,
+    },
+    /// Runtime non-null buffer check (`buf != nullptr` on CUDA/CPU; always `true` on Metal/Vulkan).
+    NonNull(String),
+    /// Short-circuit logical AND (`lhs && rhs`).
+    And(Box<IndexCond>, Box<IndexCond>),
+    /// Short-circuit logical OR (`lhs || rhs`).
+    Or(Box<IndexCond>, Box<IndexCond>),
+}
+
+impl IndexCond {
+    /// Shorthand for `Cmp`.
+    #[must_use]
+    pub fn cmp(op: IndexCmpOp, lhs: IndexExpr, rhs: IndexExpr) -> Self {
+        Self::Cmp {
+            op,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        }
+    }
+
+    /// Shorthand for `And`.
+    #[must_use]
+    pub fn and_expr(lhs: Self, rhs: Self) -> Self {
+        Self::And(Box::new(lhs), Box::new(rhs))
+    }
+
+    /// Shorthand for `Or`.
+    #[must_use]
+    pub fn or_expr(lhs: Self, rhs: Self) -> Self {
+        Self::Or(Box::new(lhs), Box::new(rhs))
+    }
+
+    /// Returns `true` if this condition mentions [`IndexExpr::Elem`].
+    #[must_use]
+    pub fn uses_elem(&self) -> bool {
+        match self {
+            Self::Cmp { lhs, rhs, .. } => lhs.uses_elem() || rhs.uses_elem(),
+            Self::NonNull(_) => false,
+            Self::And(a, b) | Self::Or(a, b) => a.uses_elem() || b.uses_elem(),
+        }
+    }
+
+    /// Returns `true` if this condition mentions any [`IndexExpr::LoopVar`].
+    #[must_use]
+    pub fn uses_loop_var(&self) -> bool {
+        match self {
+            Self::Cmp { lhs, rhs, .. } => lhs.uses_loop_var() || rhs.uses_loop_var(),
+            Self::NonNull(_) => false,
+            Self::And(a, b) | Self::Or(a, b) => a.uses_loop_var() || b.uses_loop_var(),
+        }
+    }
+}
+
 /// Pure integer index expression for tile base offsets, scalar indices, and loop bounds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -144,13 +242,15 @@ pub enum IndexExpr {
     Param(String),
     /// Implicit row count equal to launch `gridDim.x` (for kernels without a `rows` scalar arg).
     GridRows,
+    /// Implicit group count equal to launch `gridDim.y` (for `GroupRowParallel` without a `groups` scalar arg).
+    GridGroups,
     /// Current CTA row index (`blockIdx.x` in `RowParallel` / `GroupRowParallel`).
     Row,
     /// Current CTA group index (`blockIdx.y` in `GroupRowParallel`).
     Group,
     /// Current logical element index within the lane's slice (`0..width` or `0..count`).
     Elem,
-    /// Enclosing [`TileStmt::ForUnroll`] induction variable.
+    /// Enclosing [`TileStmt::ForUnroll`] induction variable or [`TileStmt::LetInt`] integer local.
     LoopVar(String),
     /// Integer addition (`a + b`).
     Add(Box<IndexExpr>, Box<IndexExpr>),
@@ -168,6 +268,24 @@ pub enum IndexExpr {
         buf: String,
         /// Element index expression into `buf`.
         index: Box<IndexExpr>,
+    },
+    /// Indirect integer lookup through a device pointer value (`load_ptr_idx(enc, ptr, idx)`).
+    LoadPtrInt {
+        /// Device pointer expression (`u64` address).
+        ptr: Box<IndexExpr>,
+        /// Pointee integer encoding (`i32`, `u32`, `i64`, `u64`).
+        encoding: QuantEncoding,
+        /// Element index expression relative to `ptr`.
+        index: Box<IndexExpr>,
+    },
+    /// Exact integer conditional expression (`select_idx(cond, then_val, else_val)`).
+    Select {
+        /// Condition expression.
+        cond: Box<IndexCond>,
+        /// Value when `cond` holds.
+        then_val: Box<IndexExpr>,
+        /// Value when `cond` is false.
+        else_val: Box<IndexExpr>,
     },
 }
 
@@ -211,6 +329,26 @@ impl IndexExpr {
         }
     }
 
+    /// Shorthand for `LoadPtrInt`.
+    #[must_use]
+    pub fn load_ptr_int(encoding: QuantEncoding, ptr: Self, index: Self) -> Self {
+        Self::LoadPtrInt {
+            ptr: Box::new(ptr),
+            encoding,
+            index: Box::new(index),
+        }
+    }
+
+    /// Shorthand for `Select`.
+    #[must_use]
+    pub fn select(cond: IndexCond, then_val: Self, else_val: Self) -> Self {
+        Self::Select {
+            cond: Box::new(cond),
+            then_val: Box::new(then_val),
+            else_val: Box::new(else_val),
+        }
+    }
+
     /// Evaluates this expression if it is purely compile-time constant.
     #[must_use]
     pub fn eval_const(&self) -> Option<i64> {
@@ -237,11 +375,14 @@ impl IndexExpr {
             }
             Self::Param(_)
             | Self::GridRows
+            | Self::GridGroups
             | Self::Row
             | Self::Group
             | Self::Elem
             | Self::LoopVar(_)
-            | Self::LoadInt { .. } => None,
+            | Self::LoadInt { .. }
+            | Self::LoadPtrInt { .. }
+            | Self::Select { .. } => None,
         }
     }
 
@@ -256,9 +397,16 @@ impl IndexExpr {
             | Self::Div(a, b)
             | Self::Mod(a, b) => a.uses_elem() || b.uses_elem(),
             Self::LoadInt { index, .. } => index.uses_elem(),
+            Self::LoadPtrInt { ptr, index, .. } => ptr.uses_elem() || index.uses_elem(),
+            Self::Select {
+                cond,
+                then_val,
+                else_val,
+            } => cond.uses_elem() || then_val.uses_elem() || else_val.uses_elem(),
             Self::Const(_)
             | Self::Param(_)
             | Self::GridRows
+            | Self::GridGroups
             | Self::Row
             | Self::Group
             | Self::LoopVar(_) => false,
@@ -276,9 +424,16 @@ impl IndexExpr {
             | Self::Div(a, b)
             | Self::Mod(a, b) => a.uses_loop_var() || b.uses_loop_var(),
             Self::LoadInt { index, .. } => index.uses_loop_var(),
+            Self::LoadPtrInt { ptr, index, .. } => ptr.uses_loop_var() || index.uses_loop_var(),
+            Self::Select {
+                cond,
+                then_val,
+                else_val,
+            } => cond.uses_loop_var() || then_val.uses_loop_var() || else_val.uses_loop_var(),
             Self::Const(_)
             | Self::Param(_)
             | Self::GridRows
+            | Self::GridGroups
             | Self::Row
             | Self::Group
             | Self::Elem => false,
@@ -439,6 +594,15 @@ pub enum TileExpr {
         /// Base offset in elements (added to `elem_idx`).
         base: IndexExpr,
     },
+    /// Load the current lane's tile elements through a device pointer `ptr[base + elem_idx]`.
+    LoadPtrTile {
+        /// Device pointer expression (`u64` address).
+        ptr: IndexExpr,
+        /// Element storage encoding at `ptr`.
+        encoding: QuantEncoding,
+        /// Base offset in elements (added to `elem_idx`).
+        base: IndexExpr,
+    },
     /// Load scalar element `buf[index]` as `f32` (broadcast across lane elements unless `index` uses `Elem`).
     LoadScalar {
         /// Source buffer parameter name.
@@ -522,6 +686,16 @@ impl TileExpr {
     pub fn load_tile(buf: impl Into<String>, base: IndexExpr) -> Self {
         Self::LoadTile {
             buf: buf.into(),
+            base,
+        }
+    }
+
+    /// Helper for `LoadPtrTile`.
+    #[must_use]
+    pub fn load_ptr_tile(encoding: QuantEncoding, ptr: IndexExpr, base: IndexExpr) -> Self {
+        Self::LoadPtrTile {
+            ptr,
+            encoding,
             base,
         }
     }
@@ -658,6 +832,7 @@ impl TileExpr {
     pub fn desugar(&self) -> Self {
         match self {
             Self::LoadTile { .. }
+            | Self::LoadPtrTile { .. }
             | Self::LoadScalar { .. }
             | Self::Param(_)
             | Self::Var(_)
@@ -781,6 +956,7 @@ impl TileExpr {
                     || else_val.contains_reduction()
             }
             Self::LoadTile { .. }
+            | Self::LoadPtrTile { .. }
             | Self::LoadScalar { .. }
             | Self::Param(_)
             | Self::Var(_)
@@ -827,7 +1003,11 @@ impl TileExpr {
                     a.collect_read_buffers(out);
                 }
             }
-            Self::Param(_) | Self::Var(_) | Self::ConstF32(_) | Self::ConstI32(_) => {}
+            Self::LoadPtrTile { .. }
+            | Self::Param(_)
+            | Self::Var(_)
+            | Self::ConstF32(_)
+            | Self::ConstI32(_) => {}
         }
     }
 
@@ -867,6 +1047,7 @@ impl TileExpr {
                 }
             }
             Self::LoadTile { .. }
+            | Self::LoadPtrTile { .. }
             | Self::LoadScalar { .. }
             | Self::Param(_)
             | Self::ConstF32(_)
@@ -878,6 +1059,7 @@ impl TileExpr {
     pub fn collect_tile_bases<'a>(&'a self, out: &mut Vec<(&'a str, &'a IndexExpr)>) {
         match self {
             Self::LoadTile { buf, base } => out.push((buf.as_str(), base)),
+            Self::LoadPtrTile { base, .. } => out.push(("", base)),
             Self::Unary { operand, .. }
             | Self::Mean(operand)
             | Self::Reduce { expr: operand, .. } => {
@@ -965,11 +1147,80 @@ pub enum TileStmt {
         #[serde(default)]
         op: TileStoreOp,
     },
-    /// Compile-time unrolled loop (`for var in 0..bound { ... }`).
+    /// Bind an exact 64-bit integer local variable (`let_int x = ...;` or `let_int mut x = ...;`).
+    LetInt {
+        /// Local integer variable name (referenced via [`IndexExpr::LoopVar`]).
+        name: String,
+        /// Whether subsequent [`Self::AssignInt`] statements may update this binding.
+        #[serde(default)]
+        mutable: bool,
+        /// Integer initializer expression.
+        expr: IndexExpr,
+    },
+    /// Update an existing mutable integer local (`set_int x = ...;`).
+    AssignInt {
+        /// Existing mutable integer variable name.
+        name: String,
+        /// New integer value expression.
+        expr: IndexExpr,
+    },
+    /// Store an exact integer expression into an integer buffer parameter (`store_int(buf, idx, val);`).
+    StoreInt {
+        /// Destination buffer parameter name.
+        buf: String,
+        /// Element index expression.
+        index: IndexExpr,
+        /// Exact integer value expression.
+        value: IndexExpr,
+    },
+    /// Store an exact integer expression through a device pointer (`store_ptr_int(enc, ptr, idx, val);`).
+    StorePtrInt {
+        /// Device pointer expression (`u64` address).
+        ptr: IndexExpr,
+        /// Pointee integer encoding.
+        encoding: QuantEncoding,
+        /// Element index expression relative to `ptr`.
+        index: IndexExpr,
+        /// Exact integer value expression.
+        value: IndexExpr,
+    },
+    /// Store a tile expression through a device pointer (`store_ptr_tile(enc, ptr, base, val);`).
+    StorePtrTile {
+        /// Device pointer expression (`u64` address).
+        ptr: IndexExpr,
+        /// Element storage encoding at `ptr`.
+        encoding: QuantEncoding,
+        /// Base offset in elements.
+        base: IndexExpr,
+        /// Value expression to convert and store.
+        value: TileExpr,
+        /// `Assign` (`=`) or `AddAssign` (`+=`).
+        #[serde(default)]
+        op: TileStoreOp,
+    },
+    /// Structured conditional (`if cond { ... } else { ... }`).
+    If {
+        /// Integer/null-check condition.
+        cond: IndexCond,
+        /// Statements executed when `cond` holds.
+        then_body: Vec<TileStmt>,
+        /// Optional statements executed when `cond` is false.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        else_body: Vec<TileStmt>,
+    },
+    /// Single-lane side-effect block executed once per row/CTA (or once per launch in `ElementParallel`).
+    Once {
+        /// Statements executed by lane 0.
+        body: Vec<TileStmt>,
+    },
+    /// Compile-time/runtime range loop (`for var in start..bound { ... }`).
     ForUnroll {
         /// Induction variable name (available via [`IndexExpr::LoopVar`]).
         var: String,
-        /// Exclusive upper bound (`0..bound`).
+        /// Optional inclusive lower bound (defaults to `0` when omitted).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<IndexExpr>,
+        /// Exclusive upper bound (`start..bound`).
         bound: IndexExpr,
         /// Loop body statements.
         body: Vec<TileStmt>,
@@ -1101,19 +1352,34 @@ impl TileProgramSpec {
         out
     }
 
-    /// Collects all buffer encodings accessed via `LoadTile` or `Store`.
+    /// Collects all buffer encodings accessed via `LoadTile`, `Store`, `LoadPtrTile`, or `StorePtrTile`.
     #[must_use]
     pub fn tile_buffer_encodings(&self) -> Vec<QuantEncoding> {
         let mut seen = BTreeSet::new();
         let mut encs = Vec::new();
         for (buf, _) in self.all_tile_accesses() {
-            if seen.insert(buf)
+            if !buf.is_empty()
+                && seen.insert(buf.to_owned())
                 && let Some((_, enc, _, _)) = self.buffer_param(buf)
             {
                 encs.push(enc);
             }
         }
+        collect_stmt_ptr_tile_encodings(&self.stmts, &mut encs);
         encs
+    }
+
+    /// Returns `true` if any statement uses element-dependent scalar/integer operations that
+    /// require scalar per-element iteration in `ElementParallel` (instead of 8-wide tile vectorization).
+    #[must_use]
+    pub fn has_elem_dependent_scalar_ops(&self) -> bool {
+        stmts_have_elem_scalar_ops(&self.stmts)
+    }
+
+    /// Returns `true` if any statement contains a `LoadTile`, `Store`, `LoadPtrTile`, or `StorePtrTile`.
+    #[must_use]
+    pub fn has_tile_ops(&self) -> bool {
+        !self.all_tile_accesses().is_empty()
     }
 
     /// Constructs the exact 4-arg Inkling 2 `round_normed_bf16` RMSNorm [`TileProgramSpec`].
@@ -1642,6 +1908,7 @@ impl TileProgramSpec {
                 },
                 TileStmt::ForUnroll {
                     var: "s".to_owned(),
+                    start: None,
                     bound: IndexExpr::Const(streams_i64),
                     body: vec![
                         TileStmt::Let {
@@ -2326,7 +2593,7 @@ impl TileProgramSpec {
     #[must_use]
     pub fn expr_value_kind(expr: &TileExpr, vars: &BTreeMap<String, ValueKind>) -> ValueKind {
         match expr {
-            TileExpr::LoadTile { .. } => ValueKind::Tile,
+            TileExpr::LoadTile { .. } | TileExpr::LoadPtrTile { .. } => ValueKind::Tile,
             TileExpr::LoadScalar { index, .. } => {
                 if index.uses_elem() {
                     ValueKind::Tile
@@ -2491,6 +2758,7 @@ impl TileProgramSpec {
                     &self.domain,
                     false,
                     true,
+                    false,
                 )?;
                 validate_index_expr(
                     width,
@@ -2498,6 +2766,7 @@ impl TileProgramSpec {
                     &scalars,
                     &empty_loops,
                     &self.domain,
+                    false,
                     false,
                     false,
                 )?;
@@ -2521,6 +2790,7 @@ impl TileProgramSpec {
                     &self.domain,
                     false,
                     true,
+                    false,
                 )?;
                 validate_index_expr(
                     groups,
@@ -2530,6 +2800,7 @@ impl TileProgramSpec {
                     &self.domain,
                     false,
                     false,
+                    true,
                 )?;
                 validate_index_expr(
                     group_width,
@@ -2537,6 +2808,7 @@ impl TileProgramSpec {
                     &scalars,
                     &empty_loops,
                     &self.domain,
+                    false,
                     false,
                     false,
                 )?;
@@ -2551,6 +2823,7 @@ impl TileProgramSpec {
                     &scalars,
                     &empty_loops,
                     &self.domain,
+                    false,
                     false,
                     false,
                 )?;
@@ -2580,6 +2853,42 @@ impl TileProgramSpec {
     }
 }
 
+fn validate_index_cond(
+    cond: &IndexCond,
+    buffers: &BTreeMap<&str, (ArgRole, QuantEncoding, bool)>,
+    scalars: &BTreeMap<&str, QuantEncoding>,
+    loop_vars: &BTreeSet<String>,
+    domain: &TileDomain,
+    in_body: bool,
+) -> anyhow::Result<()> {
+    match cond {
+        IndexCond::Cmp { lhs, rhs, .. } => {
+            validate_index_expr(
+                lhs, buffers, scalars, loop_vars, domain, in_body, false, false,
+            )?;
+            validate_index_expr(
+                rhs, buffers, scalars, loop_vars, domain, in_body, false, false,
+            )
+        }
+        IndexCond::NonNull(buf) => {
+            ensure!(
+                buffers.contains_key(buf.as_str()),
+                "`non_null` references unknown buffer parameter `{buf}`"
+            );
+            Ok(())
+        }
+        IndexCond::And(a, b) | IndexCond::Or(a, b) => {
+            validate_index_cond(a, buffers, scalars, loop_vars, domain, in_body)?;
+            validate_index_cond(b, buffers, scalars, loop_vars, domain, in_body)
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Tracks buffer/scalar/loop scopes and validates all IndexExpr variants including LoadPtrInt and Select."
+)]
 fn validate_index_expr(
     expr: &IndexExpr,
     buffers: &BTreeMap<&str, (ArgRole, QuantEncoding, bool)>,
@@ -2588,6 +2897,7 @@ fn validate_index_expr(
     domain: &TileDomain,
     in_body: bool,
     allow_grid_rows: bool,
+    allow_grid_groups: bool,
 ) -> anyhow::Result<()> {
     match expr {
         IndexExpr::Const(_) => Ok(()),
@@ -2602,6 +2912,13 @@ fn validate_index_expr(
             ensure!(
                 allow_grid_rows,
                 "`grid_rows` is only valid as the `rows` extent of `RowParallel` or `GroupRowParallel`"
+            );
+            Ok(())
+        }
+        IndexExpr::GridGroups => {
+            ensure!(
+                allow_grid_groups,
+                "`grid_groups` is only valid as the `groups` extent of `GroupRowParallel`"
             );
             Ok(())
         }
@@ -2632,7 +2949,7 @@ fn validate_index_expr(
         IndexExpr::LoopVar(name) => {
             ensure!(
                 loop_vars.contains(name),
-                "index expression references undeclared loop variable `{name}`"
+                "index expression references undeclared loop or integer variable `{name}`"
             );
             Ok(())
         }
@@ -2641,8 +2958,12 @@ fn validate_index_expr(
         | IndexExpr::Mul(a, b)
         | IndexExpr::Div(a, b)
         | IndexExpr::Mod(a, b) => {
-            validate_index_expr(a, buffers, scalars, loop_vars, domain, in_body, false)?;
-            validate_index_expr(b, buffers, scalars, loop_vars, domain, in_body, false)?;
+            validate_index_expr(
+                a, buffers, scalars, loop_vars, domain, in_body, false, false,
+            )?;
+            validate_index_expr(
+                b, buffers, scalars, loop_vars, domain, in_body, false, false,
+            )?;
             Ok(())
         }
         IndexExpr::LoadInt { buf, index } => {
@@ -2654,7 +2975,34 @@ fn validate_index_expr(
                 buffers.contains_key(buf.as_str()),
                 "`load_idx` references unknown buffer parameter `{buf}`"
             );
-            validate_index_expr(index, buffers, scalars, loop_vars, domain, in_body, false)
+            validate_index_expr(
+                index, buffers, scalars, loop_vars, domain, in_body, false, false,
+            )
+        }
+        IndexExpr::LoadPtrInt { ptr, index, .. } => {
+            ensure!(
+                in_body,
+                "`load_ptr_idx` is only valid inside TileProgram statements"
+            );
+            validate_index_expr(
+                ptr, buffers, scalars, loop_vars, domain, in_body, false, false,
+            )?;
+            validate_index_expr(
+                index, buffers, scalars, loop_vars, domain, in_body, false, false,
+            )
+        }
+        IndexExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            validate_index_cond(cond, buffers, scalars, loop_vars, domain, in_body)?;
+            validate_index_expr(
+                then_val, buffers, scalars, loop_vars, domain, in_body, false, false,
+            )?;
+            validate_index_expr(
+                else_val, buffers, scalars, loop_vars, domain, in_body, false, false,
+            )
         }
     }
 }
@@ -2678,14 +3026,24 @@ fn validate_expr(
                 buffers.contains_key(buf.as_str()),
                 "`load_tile` references unknown buffer parameter `{buf}`"
             );
-            validate_index_expr(base, buffers, scalars, loop_vars, domain, true, false)
+            validate_index_expr(
+                base, buffers, scalars, loop_vars, domain, true, false, false,
+            )
+        }
+        TileExpr::LoadPtrTile { ptr, base, .. } => {
+            validate_index_expr(ptr, buffers, scalars, loop_vars, domain, true, false, false)?;
+            validate_index_expr(
+                base, buffers, scalars, loop_vars, domain, true, false, false,
+            )
         }
         TileExpr::LoadScalar { buf, index } => {
             ensure!(
                 buffers.contains_key(buf.as_str()),
                 "`load_scalar` references unknown buffer parameter `{buf}`"
             );
-            validate_index_expr(index, buffers, scalars, loop_vars, domain, true, false)
+            validate_index_expr(
+                index, buffers, scalars, loop_vars, domain, true, false, false,
+            )
         }
         TileExpr::LoadScalarOpt {
             buf,
@@ -2696,7 +3054,9 @@ fn validate_expr(
                 buffers.contains_key(buf.as_str()),
                 "`load_scalar_or` references unknown buffer parameter `{buf}`"
             );
-            validate_index_expr(index, buffers, scalars, loop_vars, domain, true, false)?;
+            validate_index_expr(
+                index, buffers, scalars, loop_vars, domain, true, false, false,
+            )?;
             validate_expr(
                 default,
                 buffers,
@@ -2870,6 +3230,10 @@ fn is_trivial_tile_expr(expr: &TileExpr) -> bool {
     )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Desugars macros and hoists embedded reductions across all TileStmt variants."
+)]
 fn lower_stmts_list(stmts: &[TileStmt], out: &mut Vec<TileStmt>, next_tmp: &mut usize) {
     for stmt in stmts {
         match stmt {
@@ -2943,11 +3307,64 @@ fn lower_stmts_list(stmts: &[TileStmt], out: &mut Vec<TileStmt>, next_tmp: &mut 
                     op: *op,
                 });
             }
-            TileStmt::ForUnroll { var, bound, body } => {
+            TileStmt::LetInt { .. }
+            | TileStmt::AssignInt { .. }
+            | TileStmt::StoreInt { .. }
+            | TileStmt::StorePtrInt { .. } => {
+                out.push(stmt.clone());
+            }
+            TileStmt::StorePtrTile {
+                ptr,
+                encoding,
+                base,
+                value,
+                op,
+            } => {
+                let expanded = expand_macros_in_expr(value, out, next_tmp);
+                let final_val = if expanded.contains_reduction() {
+                    hoist_embedded_reductions(&expanded, out, next_tmp)
+                } else {
+                    expanded
+                };
+                out.push(TileStmt::StorePtrTile {
+                    ptr: ptr.clone(),
+                    encoding: *encoding,
+                    base: base.clone(),
+                    value: final_val,
+                    op: *op,
+                });
+            }
+            TileStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let mut then_out = Vec::with_capacity(then_body.len());
+                lower_stmts_list(then_body, &mut then_out, next_tmp);
+                let mut else_out = Vec::with_capacity(else_body.len());
+                lower_stmts_list(else_body, &mut else_out, next_tmp);
+                out.push(TileStmt::If {
+                    cond: cond.clone(),
+                    then_body: then_out,
+                    else_body: else_out,
+                });
+            }
+            TileStmt::Once { body } => {
+                let mut inner_out = Vec::with_capacity(body.len());
+                lower_stmts_list(body, &mut inner_out, next_tmp);
+                out.push(TileStmt::Once { body: inner_out });
+            }
+            TileStmt::ForUnroll {
+                var,
+                start,
+                bound,
+                body,
+            } => {
                 let mut inner_out = Vec::with_capacity(body.len());
                 lower_stmts_list(body, &mut inner_out, next_tmp);
                 out.push(TileStmt::ForUnroll {
                     var: var.clone(),
+                    start: start.clone(),
                     bound: bound.clone(),
                     body: inner_out,
                 });
@@ -2958,7 +3375,7 @@ fn lower_stmts_list(stmts: &[TileStmt], out: &mut Vec<TileStmt>, next_tmp: &mut 
 
 fn expr_uses_tile_value(expr: &TileExpr) -> bool {
     match expr {
-        TileExpr::LoadTile { .. } | TileExpr::Var(_) => true,
+        TileExpr::LoadTile { .. } | TileExpr::LoadPtrTile { .. } | TileExpr::Var(_) => true,
         TileExpr::LoadScalar { index, .. } => index.uses_elem(),
         TileExpr::LoadScalarOpt { index, default, .. } => {
             index.uses_elem() || expr_uses_tile_value(default)
@@ -2997,6 +3414,7 @@ fn expand_macros_in_expr(
 ) -> TileExpr {
     match expr {
         TileExpr::LoadTile { .. }
+        | TileExpr::LoadPtrTile { .. }
         | TileExpr::LoadScalar { .. }
         | TileExpr::Param(_)
         | TileExpr::Var(_)
@@ -3264,7 +3682,9 @@ fn validate_stmts(
                     !read_only,
                     "cannot store into read-only (`const`) buffer `{buf}`; declare as `out` or `state` (or `(mut)`)"
                 );
-                validate_index_expr(base, buffers, scalars, loop_vars, domain, true, false)?;
+                validate_index_expr(
+                    base, buffers, scalars, loop_vars, domain, true, false, false,
+                )?;
                 validate_expr(value, buffers, scalars, domain, env, loop_vars, false)?;
                 *has_store = true;
             }
@@ -3282,11 +3702,127 @@ fn validate_stmts(
                     !read_only,
                     "cannot store into read-only (`const`) buffer `{buf}`; declare as `out` or `state` (or `(mut)`)"
                 );
-                validate_index_expr(index, buffers, scalars, loop_vars, domain, true, false)?;
+                validate_index_expr(
+                    index, buffers, scalars, loop_vars, domain, true, false, false,
+                )?;
                 validate_expr(value, buffers, scalars, domain, env, loop_vars, false)?;
                 *has_store = true;
             }
-            TileStmt::ForUnroll { var, bound, body } => {
+            TileStmt::LetInt { name, expr, .. } => {
+                ensure!(
+                    !name.trim().is_empty(),
+                    "`let_int` binding name cannot be empty"
+                );
+                ensure!(
+                    !buffers.contains_key(name.as_str()) && !scalars.contains_key(name.as_str()),
+                    "`let_int` binding `{name}` cannot shadow kernel parameter `{name}`"
+                );
+                validate_index_expr(
+                    expr, buffers, scalars, loop_vars, domain, true, false, false,
+                )?;
+                loop_vars.insert(name.clone());
+            }
+            TileStmt::AssignInt { name, expr } => {
+                ensure!(
+                    loop_vars.contains(name),
+                    "`set_int` targets undeclared integer variable `{name}`"
+                );
+                validate_index_expr(
+                    expr, buffers, scalars, loop_vars, domain, true, false, false,
+                )?;
+            }
+            TileStmt::StoreInt { buf, index, value } => {
+                let Some(&(role, _, read_only)) = buffers.get(buf.as_str()) else {
+                    bail!("`store_int` references unknown buffer parameter `{buf}`");
+                };
+                ensure!(
+                    role != ArgRole::ReadOnlyWeight,
+                    "cannot store into read-only weight buffer `{buf}`"
+                );
+                ensure!(
+                    !read_only,
+                    "cannot store into read-only (`const`) buffer `{buf}`; declare as `out` or `state` (or `(mut)`)"
+                );
+                validate_index_expr(
+                    index, buffers, scalars, loop_vars, domain, true, false, false,
+                )?;
+                validate_index_expr(
+                    value, buffers, scalars, loop_vars, domain, true, false, false,
+                )?;
+                *has_store = true;
+            }
+            TileStmt::StorePtrInt {
+                ptr, index, value, ..
+            } => {
+                validate_index_expr(ptr, buffers, scalars, loop_vars, domain, true, false, false)?;
+                validate_index_expr(
+                    index, buffers, scalars, loop_vars, domain, true, false, false,
+                )?;
+                validate_index_expr(
+                    value, buffers, scalars, loop_vars, domain, true, false, false,
+                )?;
+                *has_store = true;
+            }
+            TileStmt::StorePtrTile {
+                ptr, base, value, ..
+            } => {
+                validate_index_expr(ptr, buffers, scalars, loop_vars, domain, true, false, false)?;
+                validate_index_expr(
+                    base, buffers, scalars, loop_vars, domain, true, false, false,
+                )?;
+                validate_expr(value, buffers, scalars, domain, env, loop_vars, false)?;
+                *has_store = true;
+            }
+            TileStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                validate_index_cond(cond, buffers, scalars, loop_vars, domain, true)?;
+                let mut then_env = env.clone();
+                let mut then_loops = loop_vars.clone();
+                validate_stmts(
+                    then_body,
+                    buffers,
+                    scalars,
+                    domain,
+                    &mut then_env,
+                    &mut then_loops,
+                    has_store,
+                )?;
+                if !else_body.is_empty() {
+                    let mut else_env = env.clone();
+                    let mut else_loops = loop_vars.clone();
+                    validate_stmts(
+                        else_body,
+                        buffers,
+                        scalars,
+                        domain,
+                        &mut else_env,
+                        &mut else_loops,
+                        has_store,
+                    )?;
+                }
+            }
+            TileStmt::Once { body } => {
+                let mut once_env = env.clone();
+                let mut once_loops = loop_vars.clone();
+                validate_stmts(
+                    body,
+                    buffers,
+                    scalars,
+                    domain,
+                    &mut once_env,
+                    &mut once_loops,
+                    has_store,
+                )?;
+            }
+            TileStmt::ForUnroll {
+                var,
+                start,
+                bound,
+                body,
+            } => {
                 ensure!(
                     !var.trim().is_empty(),
                     "`for` loop variable cannot be empty"
@@ -3297,15 +3833,25 @@ fn validate_stmts(
                         && !scalars.contains_key(var.as_str()),
                     "`for` loop variable `{var}` shadows an existing binding or parameter"
                 );
-                validate_index_expr(bound, buffers, scalars, loop_vars, domain, true, false)?;
-                if let Some(n) = bound.eval_const() {
+                if let Some(s) = start {
+                    validate_index_expr(
+                        s, buffers, scalars, loop_vars, domain, true, false, false,
+                    )?;
+                }
+                validate_index_expr(
+                    bound, buffers, scalars, loop_vars, domain, true, false, false,
+                )?;
+                if start.is_none()
+                    && let Some(n) = bound.eval_const()
+                {
                     ensure!(n > 0, "`for {var} in 0..{n}` bound must be > 0");
                 }
                 ensure!(
                     !body.is_empty(),
                     "`for {var}` loop body must contain at least one statement"
                 );
-                loop_vars.insert(var.clone());
+                let mut inner_loops = loop_vars.clone();
+                inner_loops.insert(var.clone());
                 let mut inner_env = env.clone();
                 validate_stmts(
                     body,
@@ -3313,10 +3859,9 @@ fn validate_stmts(
                     scalars,
                     domain,
                     &mut inner_env,
-                    loop_vars,
+                    &mut inner_loops,
                     has_store,
                 )?;
-                loop_vars.remove(var);
             }
         }
     }
@@ -3349,8 +3894,22 @@ fn infer_stmts_kinds(
                     *changed = true;
                 }
             }
-            TileStmt::Store { .. } | TileStmt::StoreScalar { .. } => {}
-            TileStmt::ForUnroll { body, .. } => {
+            TileStmt::Store { .. }
+            | TileStmt::StoreScalar { .. }
+            | TileStmt::LetInt { .. }
+            | TileStmt::AssignInt { .. }
+            | TileStmt::StoreInt { .. }
+            | TileStmt::StorePtrInt { .. }
+            | TileStmt::StorePtrTile { .. } => {}
+            TileStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                infer_stmts_kinds(then_body, kinds, changed);
+                infer_stmts_kinds(else_body, kinds, changed);
+            }
+            TileStmt::Once { body } | TileStmt::ForUnroll { body, .. } => {
                 infer_stmts_kinds(body, kinds, changed);
             }
         }
@@ -3384,6 +3943,7 @@ fn count_expr_reductions(expr: &TileExpr) -> usize {
                 + args.iter().map(count_expr_reductions).sum::<usize>()
         }
         TileExpr::LoadTile { .. }
+        | TileExpr::LoadPtrTile { .. }
         | TileExpr::LoadScalar { .. }
         | TileExpr::Param(_)
         | TileExpr::Var(_)
@@ -3399,10 +3959,21 @@ fn count_stmt_reductions(stmts: &[TileStmt]) -> usize {
             TileStmt::Let { expr, .. } | TileStmt::Assign { expr, .. } => {
                 count_expr_reductions(expr)
             }
-            TileStmt::Store { value, .. } | TileStmt::StoreScalar { value, .. } => {
-                count_expr_reductions(value)
+            TileStmt::Store { value, .. }
+            | TileStmt::StoreScalar { value, .. }
+            | TileStmt::StorePtrTile { value, .. } => count_expr_reductions(value),
+            TileStmt::LetInt { .. }
+            | TileStmt::AssignInt { .. }
+            | TileStmt::StoreInt { .. }
+            | TileStmt::StorePtrInt { .. } => 0,
+            TileStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => count_stmt_reductions(then_body) + count_stmt_reductions(else_body),
+            TileStmt::Once { body } | TileStmt::ForUnroll { body, .. } => {
+                count_stmt_reductions(body)
             }
-            TileStmt::ForUnroll { body, .. } => count_stmt_reductions(body),
         })
         .sum()
 }
@@ -3415,8 +3986,30 @@ fn stmts_have_reduction_in_loop(stmts: &[TileStmt], in_loop: bool) -> bool {
                     return true;
                 }
             }
-            TileStmt::Store { value, .. } | TileStmt::StoreScalar { value, .. } => {
+            TileStmt::Store { value, .. }
+            | TileStmt::StoreScalar { value, .. }
+            | TileStmt::StorePtrTile { value, .. } => {
                 if in_loop && value.contains_reduction() {
+                    return true;
+                }
+            }
+            TileStmt::LetInt { .. }
+            | TileStmt::AssignInt { .. }
+            | TileStmt::StoreInt { .. }
+            | TileStmt::StorePtrInt { .. } => {}
+            TileStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if stmts_have_reduction_in_loop(then_body, in_loop)
+                    || stmts_have_reduction_in_loop(else_body, in_loop)
+                {
+                    return true;
+                }
+            }
+            TileStmt::Once { body } => {
+                if stmts_have_reduction_in_loop(body, in_loop) {
                     return true;
                 }
             }
@@ -3442,14 +4035,134 @@ fn collect_stmt_tile_bases<'a>(stmts: &'a [TileStmt], out: &mut Vec<(&'a str, &'
                 out.push((buf.as_str(), base));
                 value.collect_tile_bases(out);
             }
+            TileStmt::StorePtrTile { base, value, .. } => {
+                out.push(("", base));
+                value.collect_tile_bases(out);
+            }
             TileStmt::StoreScalar { value, .. } => {
                 value.collect_tile_bases(out);
             }
-            TileStmt::ForUnroll { body, .. } => {
+            TileStmt::LetInt { .. }
+            | TileStmt::AssignInt { .. }
+            | TileStmt::StoreInt { .. }
+            | TileStmt::StorePtrInt { .. } => {}
+            TileStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_stmt_tile_bases(then_body, out);
+                collect_stmt_tile_bases(else_body, out);
+            }
+            TileStmt::Once { body } | TileStmt::ForUnroll { body, .. } => {
                 collect_stmt_tile_bases(body, out);
             }
         }
     }
+}
+
+fn collect_expr_ptr_tile_encodings(expr: &TileExpr, out: &mut Vec<QuantEncoding>) {
+    match expr {
+        TileExpr::LoadPtrTile { encoding, .. } => {
+            if !out.contains(encoding) {
+                out.push(*encoding);
+            }
+        }
+        TileExpr::Unary { operand, .. }
+        | TileExpr::Mean(operand)
+        | TileExpr::Reduce { expr: operand, .. } => collect_expr_ptr_tile_encodings(operand, out),
+        TileExpr::Binary { lhs, rhs, .. } => {
+            collect_expr_ptr_tile_encodings(lhs, out);
+            collect_expr_ptr_tile_encodings(rhs, out);
+        }
+        TileExpr::Fma { a, b, c } => {
+            collect_expr_ptr_tile_encodings(a, out);
+            collect_expr_ptr_tile_encodings(b, out);
+            collect_expr_ptr_tile_encodings(c, out);
+        }
+        TileExpr::LoadScalarOpt { default, .. } => collect_expr_ptr_tile_encodings(default, out),
+        TileExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            collect_expr_ptr_tile_encodings(cond, out);
+            collect_expr_ptr_tile_encodings(then_val, out);
+            collect_expr_ptr_tile_encodings(else_val, out);
+        }
+        TileExpr::Macro { args, .. } => {
+            for a in args {
+                collect_expr_ptr_tile_encodings(a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_stmt_ptr_tile_encodings(stmts: &[TileStmt], out: &mut Vec<QuantEncoding>) {
+    for stmt in stmts {
+        match stmt {
+            TileStmt::Let { expr, .. } | TileStmt::Assign { expr, .. } => {
+                collect_expr_ptr_tile_encodings(expr, out);
+            }
+            TileStmt::Store { value, .. } | TileStmt::StoreScalar { value, .. } => {
+                collect_expr_ptr_tile_encodings(value, out);
+            }
+            TileStmt::StorePtrTile {
+                encoding, value, ..
+            } => {
+                if !out.contains(encoding) {
+                    out.push(*encoding);
+                }
+                collect_expr_ptr_tile_encodings(value, out);
+            }
+            TileStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_stmt_ptr_tile_encodings(then_body, out);
+                collect_stmt_ptr_tile_encodings(else_body, out);
+            }
+            TileStmt::Once { body } | TileStmt::ForUnroll { body, .. } => {
+                collect_stmt_ptr_tile_encodings(body, out);
+            }
+            TileStmt::LetInt { .. }
+            | TileStmt::AssignInt { .. }
+            | TileStmt::StoreInt { .. }
+            | TileStmt::StorePtrInt { .. } => {}
+        }
+    }
+}
+
+fn stmts_have_elem_scalar_ops(stmts: &[TileStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        TileStmt::LetInt { expr, .. } | TileStmt::AssignInt { expr, .. } => expr.uses_elem(),
+        TileStmt::StoreInt { .. } | TileStmt::StorePtrInt { .. } | TileStmt::StoreScalar { .. } => {
+            true
+        }
+        TileStmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            cond.uses_elem()
+                || stmts_have_elem_scalar_ops(then_body)
+                || stmts_have_elem_scalar_ops(else_body)
+        }
+        TileStmt::ForUnroll {
+            start, bound, body, ..
+        } => {
+            start.as_ref().is_some_and(IndexExpr::uses_elem)
+                || bound.uses_elem()
+                || stmts_have_elem_scalar_ops(body)
+        }
+        TileStmt::Once { .. }
+        | TileStmt::Let { .. }
+        | TileStmt::Assign { .. }
+        | TileStmt::Store { .. }
+        | TileStmt::StorePtrTile { .. } => false,
+    })
 }
 
 #[cfg(test)]

@@ -4582,6 +4582,33 @@ fn emit_tile_program_vulkan(
         let _ = writeln!(out, "shared float tile_sg[32];");
     }
 
+    fn glsl_cond(
+        cond: &crate::dsl::tile_ir::IndexCond,
+        scalars: &BTreeSet<String>,
+        elem_name: &str,
+    ) -> String {
+        use crate::dsl::tile_ir::IndexCond;
+        match cond {
+            IndexCond::NonNull(_) => "true".to_owned(),
+            IndexCond::Cmp { op, lhs, rhs } => format!(
+                "({} {} {})",
+                glsl_idx(lhs, scalars, elem_name),
+                op.as_str(),
+                glsl_idx(rhs, scalars, elem_name)
+            ),
+            IndexCond::And(a, b) => format!(
+                "({} && {})",
+                glsl_cond(a, scalars, elem_name),
+                glsl_cond(b, scalars, elem_name)
+            ),
+            IndexCond::Or(a, b) => format!(
+                "({} || {})",
+                glsl_cond(a, scalars, elem_name),
+                glsl_cond(b, scalars, elem_name)
+            ),
+        }
+    }
+
     fn glsl_idx(expr: &IndexExpr, scalars: &BTreeSet<String>, elem_name: &str) -> String {
         match expr {
             IndexExpr::Const(v) => format!("{v}"),
@@ -4594,6 +4621,7 @@ fn emit_tile_program_vulkan(
                 }
             }
             IndexExpr::GridRows => "int(gl_NumWorkGroups.x)".to_owned(),
+            IndexExpr::GridGroups => "int(gl_NumWorkGroups.y)".to_owned(),
             IndexExpr::Row => "row".to_owned(),
             IndexExpr::Group => "grp".to_owned(),
             IndexExpr::Elem => elem_name.to_owned(),
@@ -4602,6 +4630,17 @@ fn emit_tile_program_vulkan(
                 let sb = sanitize_glsl_ident(buf);
                 format!("int({sb}[{}])", glsl_idx(index, scalars, elem_name))
             }
+            IndexExpr::LoadPtrInt { .. } => "0".to_owned(),
+            IndexExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => format!(
+                "({} ? {} : {})",
+                glsl_cond(cond, scalars, elem_name),
+                glsl_idx(then_val, scalars, elem_name),
+                glsl_idx(else_val, scalars, elem_name)
+            ),
             IndexExpr::Add(a, b) => format!(
                 "({} + {})",
                 glsl_idx(a, scalars, elem_name),
@@ -4639,6 +4678,7 @@ fn emit_tile_program_vulkan(
                     glsl_idx(base, scalars, elem_name)
                 )
             }
+            TileExpr::LoadPtrTile { .. } => "0.0".to_owned(),
             TileExpr::LoadScalar { buf, index }
             | TileExpr::LoadScalarOpt {
                 buf,
@@ -4882,10 +4922,56 @@ fn emit_tile_program_vulkan(
                         }
                     }
                 }
-                TileStmt::ForUnroll { var, bound, body } => {
+                TileStmt::LetInt { name, expr, .. } => {
+                    let sname = sanitize_glsl_ident(name);
+                    let rhs = glsl_idx(expr, scalars, elem_var);
+                    let _ = writeln!(out, "{indent}int {sname} = {rhs};");
+                }
+                TileStmt::AssignInt { name, expr } => {
+                    let sname = sanitize_glsl_ident(name);
+                    let rhs = glsl_idx(expr, scalars, elem_var);
+                    let _ = writeln!(out, "{indent}{sname} = {rhs};");
+                }
+                TileStmt::StoreInt { buf, index, value } => {
+                    let sb = sanitize_glsl_ident(buf);
+                    let idx = glsl_idx(index, scalars, elem_var);
+                    let rhs = glsl_idx(value, scalars, elem_var);
+                    let _ = writeln!(out, "{indent}{sb}[{idx}] = float({rhs});");
+                }
+                TileStmt::StorePtrInt { .. } | TileStmt::StorePtrTile { .. } => {
+                    let _ = writeln!(out, "{indent}// indirect pointer store (CUDA/Metal/CPU)");
+                }
+                TileStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    let c = glsl_cond(cond, scalars, elem_var);
+                    let _ = writeln!(out, "{indent}if ({c}) {{");
+                    emit_vk_body(out, &format!("{indent}    "), then_body, scalars, elem_var);
+                    if !else_body.is_empty() {
+                        let _ = writeln!(out, "{indent}}} else {{");
+                        emit_vk_body(out, &format!("{indent}    "), else_body, scalars, elem_var);
+                    }
+                    let _ = writeln!(out, "{indent}}}");
+                }
+                TileStmt::Once { body } => {
+                    let _ = writeln!(out, "{indent}if ({elem_var} == 0) {{");
+                    emit_vk_body(out, &format!("{indent}    "), body, scalars, elem_var);
+                    let _ = writeln!(out, "{indent}}}");
+                }
+                TileStmt::ForUnroll {
+                    var,
+                    start,
+                    bound,
+                    body,
+                } => {
                     let sv = sanitize_glsl_ident(var);
+                    let s = start
+                        .as_ref()
+                        .map_or_else(|| "0".to_owned(), |e| glsl_idx(e, scalars, elem_var));
                     let b = glsl_idx(bound, scalars, elem_var);
-                    let _ = writeln!(out, "{indent}for (int {sv} = 0; {sv} < {b}; ++{sv}) {{");
+                    let _ = writeln!(out, "{indent}for (int {sv} = {s}; {sv} < {b}; ++{sv}) {{");
                     emit_vk_body(out, &format!("{indent}    "), body, scalars, elem_var);
                     let _ = writeln!(out, "{indent}}}");
                 }
@@ -4913,10 +4999,16 @@ fn emit_tile_program_vulkan(
                 TileStmt::Let { expr, .. } | TileStmt::Assign { expr, .. } => {
                     expr.contains_reduction()
                 }
-                TileStmt::Store { value, .. } | TileStmt::StoreScalar { value, .. } => {
-                    value.contains_reduction()
-                }
-                TileStmt::ForUnroll { .. } => false,
+                TileStmt::Store { value, .. }
+                | TileStmt::StoreScalar { value, .. }
+                | TileStmt::StorePtrTile { value, .. } => value.contains_reduction(),
+                TileStmt::LetInt { .. }
+                | TileStmt::AssignInt { .. }
+                | TileStmt::StoreInt { .. }
+                | TileStmt::StorePtrInt { .. }
+                | TileStmt::If { .. }
+                | TileStmt::Once { .. }
+                | TileStmt::ForUnroll { .. } => false,
             };
             if has_r {
                 let mut reds = Vec::new();
@@ -4924,10 +5016,18 @@ fn emit_tile_program_vulkan(
                     TileStmt::Let { expr, .. } | TileStmt::Assign { expr, .. } => {
                         extract_vk_reds(expr, &mut reds, &mut red_id)
                     }
-                    TileStmt::Store { value, .. } | TileStmt::StoreScalar { value, .. } => {
+                    TileStmt::Store { value, .. }
+                    | TileStmt::StoreScalar { value, .. }
+                    | TileStmt::StorePtrTile { value, .. } => {
                         extract_vk_reds(value, &mut reds, &mut red_id)
                     }
-                    TileStmt::ForUnroll { .. } => TileExpr::ConstF32(0.0),
+                    TileStmt::LetInt { .. }
+                    | TileStmt::AssignInt { .. }
+                    | TileStmt::StoreInt { .. }
+                    | TileStmt::StorePtrInt { .. }
+                    | TileStmt::If { .. }
+                    | TileStmt::Once { .. }
+                    | TileStmt::ForUnroll { .. } => TileExpr::ConstF32(0.0),
                 };
                 for (id, kind, _, _) in &reds {
                     let init = match kind {

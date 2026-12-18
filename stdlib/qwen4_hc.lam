@@ -42,49 +42,27 @@ kernel qwen4_tiny_gemv_bf16_rows<N: dim = 1>(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_hc_silu_div` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable TileProgram Qwen 4 HC down SiLU/hc_count + optional inject weight sigmoid (exact 6-arg ABI).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_hc_silu_div<N: dim = 1>(
-    out down: Tensor<[N], bf16>,
-    weight inj_logits: Tensor<[N], bf16>,
-    out inj_w: Tensor<[N], f32>,
+kernel qwen4_hc_silu_div(
+    out down: bf16,
+    weight inj_logits: bf16,
+    out inj_w: f32,
     param rows: i32,
     param hc_lowrank: i32,
     param hc_count: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4;
-    using namespace siphon_qwen4_hc;
-    pdl_trigger();
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const float inv_hc = 1.0f / static_cast<float>(hc_count);
-    const int total_down = rows * hc_lowrank;
-    if (idx < total_down) {
-        down[idx] = f32_to_bf16(siluf(bf16_to_f32(down[idx]) * inv_hc));
-    }
-    if (inj_logits != nullptr && inj_w != nullptr) {
-        const int total_inj = rows * hc_count;
-        if (idx < total_inj) {
-            inj_w[idx] = 2.0f * sigmoidf_fast(bf16_to_f32(inj_logits[idx]) * inv_hc);
+    tile_program elements(count = select_idx(rows * hc_lowrank > rows * hc_count, rows * hc_lowrank, rows * hc_count)) {
+        let inv_hc = 1.0 / hc_count;
+        if elem < rows * hc_lowrank {
+            let d = load_scalar(down, elem);
+            store_scalar(down, elem, silu(d * inv_hc));
         }
-    }"#;
+        if non_null(inj_logits) && non_null(inj_w) && elem < rows * hc_count {
+            let il = load_scalar(inj_logits, elem);
+            store_scalar(inj_w, elem, 2.0 * sigmoid(il * inv_hc));
+        }
     }
 }
 
@@ -1501,41 +1479,23 @@ kernel qwen4_ple_copy_staged_bf16(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_ple_update_hist` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable TileProgram Qwen 4 PLE 2-token history update (exact 3-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_ple_update_hist<N: dim = 1>(
-    weight token_ids: Tensor<[N], u32>,
-    out token_hist: Tensor<[N], i64>,
+kernel qwen4_ple_update_hist(
+    weight token_ids: u32,
+    out token_hist: i64,
     param rows: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4;
-    using namespace siphon_qwen4_hc;
-    if (rows <= 0) return;
-    if (rows == 1) {
-        token_hist[0] = token_hist[1];
-        token_hist[1] = static_cast<int64_t>(token_ids[0]);
-    } else {
-        token_hist[0] = static_cast<int64_t>(token_ids[rows - 2]);
-        token_hist[1] = static_cast<int64_t>(token_ids[rows - 1]);
-    }"#;
+    tile_program elements(count = 1) {
+        if rows > 0 {
+            if rows == 1 {
+                store_int(token_hist, 0, load_idx(token_hist, 1));
+                store_int(token_hist, 1, load_idx(token_ids, 0));
+            } else {
+                store_int(token_hist, 0, load_idx(token_ids, rows - 2));
+                store_int(token_hist, 1, load_idx(token_ids, rows - 1));
+            }
+        }
     }
 }
 
@@ -1795,39 +1755,18 @@ kernel qwen4_ple_gather_bf16_batch<N: dim = 1>(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_ple_update_hist_batch` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable TileProgram Qwen 4 batched PLE 2-token history update via pointer table (exact 4-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_ple_update_hist_batch<N: dim = 1>(
-    weight token_ids: Tensor<[N], u32>,
-    weight hist_ptrs: Tensor<[N], u64>,
-    weight slot_ids: Tensor<[N], i32>,
+kernel qwen4_ple_update_hist_batch(
+    weight token_ids: u32,
+    weight hist_ptrs: u64,
+    weight slot_ids: i32,
     param batch: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4;
-    using namespace siphon_qwen4_hc;
-    for (int r = static_cast<int>(threadIdx.x); r < batch; r += static_cast<int>(blockDim.x)) {
-        int64_t* token_hist = reinterpret_cast<int64_t*>(hist_ptrs[slot_ids[r]]);
-        token_hist[0] = token_hist[1];
-        token_hist[1] = static_cast<int64_t>(token_ids[r]);
-    }"#;
+    tile_program elements(count = batch) {
+        let_int hist_p = load_idx(hist_ptrs, load_idx(slot_ids, elem));
+        store_ptr_int(i64, hist_p, 0, load_ptr_idx(i64, hist_p, 1));
+        store_ptr_int(i64, hist_p, 1, load_idx(token_ids, elem));
     }
 }
 
@@ -2035,69 +1974,44 @@ kernel qwen4_ple_dilated_conv_add_batch_verify(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_ple_commit_batch` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable TileProgram Qwen 4 batched PLE conv + token-history speculative commit (exact 9-arg ABI, 128-bit vectorized).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_ple_commit_batch<N: dim = 1>(
-    weight x_hist: Tensor<[N], bf16>,
-    weight token_ids: Tensor<[N], u32>,
-    weight conv_ptrs: Tensor<[N], u64>,
-    weight hist_ptrs: Tensor<[N], u64>,
-    weight slot_ids: Tensor<[N], i32>,
-    weight keep_per_stream: Tensor<[N], i32>,
+kernel qwen4_ple_commit_batch(
+    weight x_hist: bf16,
+    weight token_ids: u32,
+    weight conv_ptrs: u64,
+    weight hist_ptrs: u64,
+    weight slot_ids: i32,
+    weight keep_per_stream: i32,
     param batch: i32,
     param w: i32,
     param channels: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4;
-    using namespace siphon_qwen4_hc;
-    const int b = static_cast<int>(blockIdx.x);
-    const int c = static_cast<int>(blockIdx.y) * static_cast<int>(blockDim.x) +
-                  static_cast<int>(threadIdx.x);
-    if (b >= batch || c >= channels) return;
-
-    const int slot = slot_ids[b];
-    const int keep = keep_per_stream[b];
-    if (c == 0) {
-        int64_t* token_hist = reinterpret_cast<int64_t*>(hist_ptrs[slot]);
-        int64_t h0 = token_hist[0];
-        int64_t h1 = token_hist[1];
-        for (int j = 0; j < keep; ++j) {
-            h0 = h1;
-            h1 = static_cast<int64_t>(token_ids[b * w + j]);
+    tile_program rows(rows = batch, width = channels) {
+        let_int slot = load_idx(slot_ids, row);
+        let_int keep = load_idx(keep_per_stream, row);
+        once {
+            let_int hist_p = load_idx(hist_ptrs, slot);
+            let_int mut h0 = load_ptr_idx(i64, hist_p, 0);
+            let_int mut h1 = load_ptr_idx(i64, hist_p, 1);
+            for j in 0..keep {
+                set_int h0 = h1;
+                set_int h1 = load_idx(token_ids, row * w + j);
+            }
+            store_ptr_int(i64, hist_p, 0, h0);
+            store_ptr_int(i64, hist_p, 1, h1);
         }
-        token_hist[0] = h0;
-        token_hist[1] = h1;
-    }
-
-    __nv_bfloat16* conv_state = reinterpret_cast<__nv_bfloat16*>(conv_ptrs[slot]);
-    const int keep_old = max(0, 9 - keep);
-    for (int i = 0; i < keep_old; ++i) {
-        conv_state[static_cast<uint64_t>(i) * channels + c] =
-            conv_state[static_cast<uint64_t>(i + keep) * channels + c];
-    }
-    const int hist_start = max(0, keep - 9);
-    for (int i = keep_old; i < 9; ++i) {
-        const int j = hist_start + (i - keep_old);
-        conv_state[static_cast<uint64_t>(i) * channels + c] =
-            x_hist[static_cast<uint64_t>(b * w + j) * channels + c];
-    }"#;
+        let_int conv_p = load_idx(conv_ptrs, slot);
+        let_int keep_old = select_idx(9 - keep > 0, 9 - keep, 0);
+        for i in 0..keep_old {
+            let v = load_ptr_tile(bf16, conv_p, (i + keep) * channels);
+            store_ptr_tile(bf16, conv_p, i * channels, v);
+        }
+        let_int hist_start = select_idx(keep - 9 > 0, keep - 9, 0);
+        for i in keep_old..9 {
+            let_int j = hist_start + i - keep_old;
+            let v = load_tile(x_hist, (row * w + j) * channels);
+            store_ptr_tile(bf16, conv_p, i * channels, v);
+        }
     }
 }

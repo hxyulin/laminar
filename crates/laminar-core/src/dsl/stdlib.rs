@@ -129,6 +129,39 @@ pub const STDLIB_SUITE_SOURCES: &[(&str, &str)] = &[
         "scan_descriptors.lam",
         include_str!("../../../../stdlib/scan_descriptors.lam"),
     ),
+    (
+        "mistral5.lam",
+        include_str!("../../../../stdlib/mistral5.lam"),
+    ),
+];
+
+/// Canonical names of all 25 unified Mistral 5 (`NemoChonk-Nano-95B-A7B`) Metal + CUDA kernels.
+pub const MISTRAL5_KERNEL_NAMES: &[&str] = &[
+    "ml5_embed_wide_init",
+    "ml5_wide_residual_op",
+    "ml5_rmsnorm_bf16",
+    "ml5_layernorm_bf16",
+    "ml5_gemv_bf16",
+    "ml5_gemv_bf16_f32",
+    "ml5_gemm_bf16",
+    "ml5_gemv_mxfp8",
+    "ml5_gemv_mxfp8_f32",
+    "ml5_gemm_mxfp8",
+    "ml5_gdp_conv1d_silu",
+    "ml5_gdp_delta_householder3",
+    "ml5_gdp_mamba2_gated_rmsnorm",
+    "ml5_dsa_kv_append",
+    "ml5_dsa_idx_k_norm_append",
+    "ml5_dsa_indexer_scores",
+    "ml5_dsa_indexer_topk",
+    "ml5_dsa_mqa_attention",
+    "ml5_clamped_relu2_inplace",
+    "ml5_moe_sigmoid_bias_topk",
+    "ml5_moe_mxfp4_w1_act",
+    "ml5_moe_mxfp4_w2_combine",
+    "ml5_copy_f32",
+    "ml5_mtp_embed_concat_norm",
+    "ml5_add_rmsnorm_bf16",
 ];
 
 /// Environment variable specifying colon/semicolon-separated directories of external `*.lam`
@@ -575,9 +608,23 @@ pub fn stdlib_qwen4_experts_down_combine_nvfp4_decode() -> KernelProgram {
         .expect("embedded stdlib_qwen4_experts_down_combine_nvfp4_decode")
 }
 
+/// Returns all 25 unified Mistral 5 (`NemoChonk-Nano-95B-A7B`) Metal + CUDA kernel programs
+/// from `stdlib/mistral5.lam` in canonical order.
+#[must_use]
+pub fn mistral5_suite_programs() -> Vec<KernelProgram> {
+    MISTRAL5_KERNEL_NAMES
+        .iter()
+        .map(|&name| {
+            embedded_program(name)
+                .unwrap_or_else(|| panic!("missing embedded Mistral 5 kernel {name}"))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dsl::{TargetArch, emit_cuda_bundle, emit_metal_bundle};
 
     #[test]
     fn no_duplicate_embedded_kernel_names() {
@@ -597,5 +644,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn mistral5_suite_emits_metal_and_cuda_bundles() {
+        let progs = mistral5_suite_programs();
+        assert_eq!(progs.len(), 25);
+
+        let metal_src = emit_metal_bundle(&progs).expect("emit Mistral 5 Metal bundle");
+        let cuda_sm120 =
+            emit_cuda_bundle(&progs, TargetArch::CudaSm120a).expect("emit Mistral 5 sm_120a CUDA");
+        let cuda_sm89 =
+            emit_cuda_bundle(&progs, TargetArch::CudaSm89).expect("emit Mistral 5 sm_89 CUDA");
+
+        for &name in MISTRAL5_KERNEL_NAMES {
+            assert!(
+                metal_src.contains(&format!("kernel void {name}(")),
+                "Metal bundle missing `kernel void {name}(`"
+            );
+            assert!(
+                cuda_sm120.contains(&format!("void {name}(")),
+                "CUDA sm_120a bundle missing `void {name}(`"
+            );
+            assert!(
+                cuda_sm89.contains(&format!("void {name}(")),
+                "CUDA sm_89 bundle missing `void {name}(`"
+            );
+        }
+        assert!(metal_src.contains("namespace ml5_metal"));
+        assert!(!metal_src.contains("namespace ml5_cuda"));
+        assert!(cuda_sm120.contains("namespace ml5_cuda"));
+        assert!(!cuda_sm120.contains("namespace ml5_metal"));
     }
 }

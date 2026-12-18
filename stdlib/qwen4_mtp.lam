@@ -1,120 +1,73 @@
-#[doc("Qwen 4 kernel `qwen4_pack_mtp_verify_tokens` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable TileProgram Qwen 4 MTP speculative verify token packer (exact 11-arg ABI, PDL).")]
 #[pdl(wait_after_preload = false, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_pack_mtp_verify_tokens<N: dim = 1>(
+kernel qwen4_pack_mtp_verify_tokens(
     param root_token: u32,
-    state draft_tokens: Tensor<[N], u32>,
-    act last_draft_tok: Tensor<[N], u32>,
-    out verify_tokens: Tensor<[N], u32>,
-    out pos_dev: Tensor<[N], i32>,
-    out branch_parent_dev: Tensor<[N], i32>,
+    state draft_tokens: u32,
+    act last_draft_tok: u32,
+    out verify_tokens: u32,
+    out pos_dev: i32,
+    out branch_parent_dev: i32,
     param start_pos: i32,
     param k: i32,
     param has_leaf: i32,
     param leaf_token: u32,
     param branch_parent: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = true) {
-        body r#"    using namespace siphon_qwen4_mtp;
-    pdl_wait();
-    pdl_trigger();
-    const int tid = static_cast<int>(threadIdx.x);
-    if (tid == 0) {
-        verify_tokens[0] = root_token;
-        pos_dev[0] = start_pos;
-        if (branch_parent_dev != nullptr) {
-            branch_parent_dev[0] = branch_parent;
+    tile_program elements(count = k + 2) {
+        if elem == 0 {
+            store_int(verify_tokens, 0, root_token);
+            store_int(pos_dev, 0, start_pos);
+            if non_null(branch_parent_dev) {
+                store_int(branch_parent_dev, 0, branch_parent);
+            }
+        } else if elem <= k {
+            if elem == k && non_null(last_draft_tok) {
+                let_int t = load_idx(last_draft_tok, 0);
+                store_int(draft_tokens, k - 1, t);
+                store_int(verify_tokens, k, t);
+            } else {
+                store_int(verify_tokens, elem, load_idx(draft_tokens, elem - 1));
+            }
+        } else if has_leaf != 0 && elem == k + 1 {
+            store_int(verify_tokens, elem, leaf_token);
         }
-    } else if (tid <= k) {
-        if (tid == k && last_draft_tok != nullptr) {
-            const uint32_t t = last_draft_tok[0];
-            draft_tokens[k - 1] = t;
-            verify_tokens[k] = t;
-        } else {
-            verify_tokens[tid] = draft_tokens[tid - 1];
-        }
-    } else if (has_leaf && tid == k + 1) {
-        verify_tokens[tid] = leaf_token;
-    }"#;
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_mtp_chain_step` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable TileProgram Qwen 4 MTP inter-draft chain step copy + metadata update (exact 12-arg ABI, 128-bit vectorized, PDL).")]
 #[pdl(wait_after_preload = false, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_mtp_chain_step<N: dim = 1>(
-    act hyper_out: Tensor<[N], bf16>,
-    out hyper_in: Tensor<[N], bf16>,
-    act pending_t1_tok: Tensor<[N], u32>,
-    out token_ids: Tensor<[N], u32>,
-    out draft_tokens: Tensor<[N], u32>,
-    out mtp_pos_dev: Tensor<[N], i32>,
-    out mtp_sample_pos_dev: Tensor<[N], i32>,
+kernel qwen4_mtp_chain_step(
+    act hyper_out: bf16,
+    out hyper_in: bf16,
+    act pending_t1_tok: u32,
+    out token_ids: u32,
+    out draft_tokens: u32,
+    out mtp_pos_dev: i32,
+    out mtp_sample_pos_dev: i32,
     param hc_h: i32,
     param prev_draft_slot: i32,
     param cur_mtp_pos: i32,
     param cur_sample_pos: i32,
     param rope_delta: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = true) {
-        body r#"    using namespace siphon_qwen4_mtp;
-    pdl_wait();
-    pdl_trigger();
-    const int gtid = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-    const int vec8 = hc_h >> 3;
-    const int stride = static_cast<int>(gridDim.x) * 256;
-    const uint4* src = reinterpret_cast<const uint4*>(hyper_out);
-    uint4* dst = reinterpret_cast<uint4*>(hyper_in);
-    for (int i = gtid; i < vec8; i += stride) {
-        dst[i] = src[i];
-    }
-    if (gtid == 0) {
-        const uint32_t tok = pending_t1_tok[0];
-        token_ids[0] = tok;
-        if (prev_draft_slot >= 0 && draft_tokens != nullptr) {
-            draft_tokens[prev_draft_slot] = tok;
+    tile_program elements(count = hc_h) {
+        let v = load_tile(hyper_out, 0);
+        store_tile(hyper_in, 0, v);
+        once {
+            let_int tok = load_idx(pending_t1_tok, 0);
+            store_int(token_ids, 0, tok);
+            if prev_draft_slot >= 0 && non_null(draft_tokens) {
+                store_int(draft_tokens, prev_draft_slot, tok);
+            }
+            store_int(mtp_pos_dev, 0, cur_mtp_pos);
+            store_int(mtp_pos_dev, 1, rope_delta);
+            if non_null(mtp_sample_pos_dev) {
+                store_int(mtp_sample_pos_dev, 0, cur_sample_pos);
+                store_int(mtp_sample_pos_dev, 1, rope_delta);
+            }
         }
-        mtp_pos_dev[0] = cur_mtp_pos;
-        mtp_pos_dev[1] = rope_delta;
-        if (mtp_sample_pos_dev != nullptr) {
-            mtp_sample_pos_dev[0] = cur_sample_pos;
-            mtp_sample_pos_dev[1] = rope_delta;
-        }
-    }"#;
     }
 }
 
@@ -279,84 +232,46 @@ kernel qwen4_qsa_ple_commit_batch<N: dim = 1>(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_pack_verify_tokens` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable TileProgram Qwen 4 speculative verify token packer (exact 6-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_pack_verify_tokens<N: dim = 1>(
+kernel qwen4_pack_verify_tokens(
     param root_token: u32,
-    weight draft_ids: Tensor<[N], i32>,
-    out verify_tokens: Tensor<[N], u32>,
-    out pos_dev: Tensor<[N], i32>,
+    weight draft_ids: i32,
+    out verify_tokens: u32,
+    out pos_dev: i32,
     param start_pos: i32,
     param k: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4_mtp;
-    const int tid = static_cast<int>(threadIdx.x);
-    if (tid == 0) {
-        verify_tokens[0] = root_token;
-        pos_dev[0] = start_pos;
-    } else if (tid <= k) {
-        verify_tokens[tid] = static_cast<uint32_t>(draft_ids[tid - 1]);
-    }"#;
+    tile_program elements(count = k + 1) {
+        if elem == 0 {
+            store_int(verify_tokens, 0, root_token);
+            store_int(pos_dev, 0, start_pos);
+        } else {
+            store_int(verify_tokens, elem, load_idx(draft_ids, elem - 1));
+        }
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_pack_dmtp_verify_tokens` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable TileProgram Qwen 4 DMTP verify token packer (exact 7-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_pack_dmtp_verify_tokens<N: dim = 1>(
+kernel qwen4_pack_dmtp_verify_tokens(
     param root_token: u32,
-    weight t1_ptr: Tensor<[N], u32>,
-    weight tail_ids: Tensor<[N], i32>,
-    out verify_tokens: Tensor<[N], u32>,
-    out pos_dev: Tensor<[N], i32>,
+    weight t1_ptr: u32,
+    weight tail_ids: i32,
+    out verify_tokens: u32,
+    out pos_dev: i32,
     param start_pos: i32,
     param tail_k: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4_mtp;
-    const int tid = static_cast<int>(threadIdx.x);
-    if (tid == 0) {
-        verify_tokens[0] = root_token;
-        pos_dev[0] = start_pos;
-    } else if (tid == 1) {
-        verify_tokens[1] = t1_ptr[0];
-    } else if (tid < 2 + tail_k) {
-        verify_tokens[tid] = static_cast<uint32_t>(tail_ids[tid - 2]);
-    }"#;
+    tile_program elements(count = 2 + tail_k) {
+        if elem == 0 {
+            store_int(verify_tokens, 0, root_token);
+            store_int(pos_dev, 0, start_pos);
+        } else if elem == 1 {
+            store_int(verify_tokens, 1, load_idx(t1_ptr, 0));
+        } else {
+            store_int(verify_tokens, elem, load_idx(tail_ids, elem - 2));
+        }
     }
 }
 
@@ -2621,103 +2536,62 @@ kernel qwen4_dflash2_rms_norm(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_dflash2_block_input` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable TileProgram Qwen 4 DFlash 2 anchor + mask block input gather (exact 7-arg ABI, 128-bit vectorized, PDL).")]
 #[pdl(wait_after_preload = false, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_dflash2_block_input<N: dim = 1>(
-    act anchor_ptr: Tensor<[N], i32>,
-    weight embed: Tensor<[N], bf16>,
+kernel qwen4_dflash2_block_input(
+    act anchor_ptr: i32,
+    weight embed: bf16,
     param vocab: i32,
     param mask_token_id: i32,
-    out out: Tensor<[N], bf16>,
+    out out: bf16,
     param block_size: i32,
     param hidden: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = true) {
-        body r#"    using namespace siphon_qwen4_mtp;
-    const int r = blockIdx.x;
-    const int d = blockIdx.y * blockDim.x + threadIdx.x;
-    if (r >= block_size || d >= hidden) return;
-    pdl_wait();
-    pdl_trigger();
-    const int32_t tok = (r == 0) ? anchor_ptr[0] : mask_token_id;
-    const bool valid = tok >= 0 && tok < vocab;
-    out[static_cast<uint64_t>(r) * hidden + d] =
-        valid ? embed[static_cast<uint64_t>(tok) * hidden + d] : f32_to_bf16(0.0f);"#;
+    tile_program rows(rows = block_size, width = hidden) {
+        let_int tok = select_idx(row == 0, load_idx(anchor_ptr, 0), mask_token_id);
+        if tok >= 0 && tok < vocab {
+            let v = load_tile(embed, tok * hidden);
+            store_tile(out, row * hidden, v);
+        } else {
+            store_tile(out, row * hidden, 0.0);
+        }
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_dmtp_block_input` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable TileProgram Qwen 4 DMTP dual-anchor block input gather + HC broadcast (exact 11-arg ABI, 128-bit vectorized).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_dmtp_block_input<N: dim = 1>(
-    weight anchor_ptr: Tensor<[N], i32>,
-    weight t1_ptr: Tensor<[N], u32>,
-    weight t1_delta: Tensor<[N], bf16>,
-    weight embed: Tensor<[N], bf16>,
+kernel qwen4_dmtp_block_input(
+    weight anchor_ptr: i32,
+    weight t1_ptr: u32,
+    weight t1_delta: bf16,
+    weight embed: bf16,
     param vocab: i32,
     param mask_token_id: i32,
-    out out: Tensor<[N], bf16>,
-    out select_control: Tensor<[N], i32>,
+    out out: bf16,
+    out select_control: i32,
     param block_size: i32,
     param hidden: i32,
     param hc_count: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4_mtp;
-    const int r = blockIdx.x;
-    const int d = blockIdx.y * blockDim.x + threadIdx.x;
-    if (r >= block_size || d >= hidden) return;
-    const uint32_t t1_u = t1_ptr[0];
-    if (r == 0 && d == 0 && select_control != nullptr) {
-        select_control[2] = static_cast<int32_t>(t1_u);
-    }
-    const int32_t tok = (r == 0) ? anchor_ptr[0]
-                        : (r == 1) ? static_cast<int32_t>(t1_u)
-                                   : mask_token_id;
-    const bool valid = tok >= 0 && tok < vocab;
-    __nv_bfloat16 val =
-        valid ? embed[static_cast<uint64_t>(tok) * hidden + d] : f32_to_bf16(0.0f);
-    if (r == 1) {
-        val = f32_to_bf16(__fadd_rn(bf16_to_f32(val), bf16_to_f32(t1_delta[d])));
-    }
-    const uint64_t row_base = static_cast<uint64_t>(r) * hc_count * hidden + d;
-    for (int s = 0; s < hc_count; ++s) {
-        out[row_base + static_cast<uint64_t>(s) * hidden] = val;
-    }"#;
+    tile_program rows(rows = block_size, width = hidden) {
+        let_int t1_u = load_idx(t1_ptr, 0);
+        once {
+            if row == 0 && non_null(select_control) {
+                store_int(select_control, 2, t1_u);
+            }
+        }
+        let_int tok = select_idx(row == 0, load_idx(anchor_ptr, 0), select_idx(row == 1, t1_u, mask_token_id));
+        let mut val = 0.0;
+        if tok >= 0 && tok < vocab {
+            val = load_tile(embed, tok * hidden);
+        }
+        if row == 1 {
+            val = round_to(bf16, val + load_tile(t1_delta, 0));
+        }
+        for s in 0..hc_count {
+            store_tile(out, (row * hc_count + s) * hidden, val);
+        }
     }
 }
 
@@ -3490,127 +3364,65 @@ kernel qwen4_batch_gather_rows_bf16(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_batch_ptr_copy_bf16` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable TileProgram Qwen 4 batched indirect pointer BF16 row copy (exact 7-arg ABI, 128-bit vectorized).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_batch_ptr_copy_bf16<N: dim = 1>(
-    weight ptr_table: Tensor<[N], u64>,
-    weight slot_ids: Tensor<[N], i32>,
-    state packed: Tensor<[N], bf16>,
-    weight packed_rows: Tensor<[N], i32>,
+kernel qwen4_batch_ptr_copy_bf16(
+    weight ptr_table: u64,
+    weight slot_ids: i32,
+    state packed: bf16,
+    weight packed_rows: i32,
     param count: i32,
     param row_elems: i32,
     param to_slot: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4_mtp;
-    const int i = static_cast<int>(blockIdx.x);
-    const int vec8 = row_elems >> 3;
-    const int c8 = static_cast<int>(blockIdx.y) * 128 + static_cast<int>(threadIdx.x);
-    if (i >= count || c8 >= vec8) return;
-    uint4* slot_u4 = reinterpret_cast<uint4*>(ptr_table[slot_ids[i]]);
-    if (to_slot == 0) {
-        uint4* dst_u4 = reinterpret_cast<uint4*>(packed) + static_cast<uint64_t>(i) * vec8;
-        dst_u4[c8] = slot_u4[c8];
-    } else {
-        const int pr = packed_rows[i];
-        const uint4* src_u4 =
-            reinterpret_cast<const uint4*>(packed) + static_cast<uint64_t>(pr) * vec8;
-        slot_u4[c8] = src_u4[c8];
-    }"#;
+    tile_program rows(rows = count, width = row_elems) {
+        let_int slot_p = load_idx(ptr_table, load_idx(slot_ids, row));
+        if to_slot == 0 {
+            let v = load_ptr_tile(bf16, slot_p, 0);
+            store_tile(packed, row * row_elems, v);
+        } else {
+            let_int pr = load_idx(packed_rows, row);
+            let v = load_tile(packed, pr * row_elems);
+            store_ptr_tile(bf16, slot_p, 0, v);
+        }
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_batch_ptr_pair_copy_bf16` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable TileProgram Qwen 4 batched indirect pointer-pair BF16 copy (exact 5-arg ABI, 128-bit vectorized).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_batch_ptr_pair_copy_bf16<N: dim = 1>(
-    weight src_ptrs: Tensor<[N], u64>,
-    weight dst_ptrs: Tensor<[N], u64>,
-    weight slot_ids: Tensor<[N], i32>,
+kernel qwen4_batch_ptr_pair_copy_bf16(
+    weight src_ptrs: u64,
+    weight dst_ptrs: u64,
+    weight slot_ids: i32,
     param count: i32,
     param row_elems: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4_mtp;
-    const int i = static_cast<int>(blockIdx.x);
-    const int vec8 = row_elems >> 3;
-    const int c8 = static_cast<int>(blockIdx.y) * 128 + static_cast<int>(threadIdx.x);
-    if (i >= count || c8 >= vec8) return;
-    const int s = slot_ids[i];
-    const uint4* src_u4 = reinterpret_cast<const uint4*>(src_ptrs[s]);
-    uint4* dst_u4 = reinterpret_cast<uint4*>(dst_ptrs[s]);
-    dst_u4[c8] = src_u4[c8];"#;
+    tile_program rows(rows = count, width = row_elems) {
+        let_int s = load_idx(slot_ids, row);
+        let_int src_p = load_idx(src_ptrs, s);
+        let_int dst_p = load_idx(dst_ptrs, s);
+        let v = load_ptr_tile(bf16, src_p, 0);
+        store_ptr_tile(bf16, dst_p, 0, v);
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_pack_batch_verify_tokens` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable TileProgram Qwen 4 batched speculative verify token packer (exact 5-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_pack_batch_verify_tokens<N: dim = 1>(
-    weight root_tokens: Tensor<[N], u32>,
-    weight draft_steps: Tensor<[N], u32>,
-    out out_verify_tokens: Tensor<[N], u32>,
+kernel qwen4_pack_batch_verify_tokens(
+    weight root_tokens: u32,
+    weight draft_steps: u32,
+    out out_verify_tokens: u32,
     param batch: i32,
     param k_draft: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4_mtp;
-    const int w = k_draft + 1;
-    const int total = batch * w;
-    for (int idx = static_cast<int>(threadIdx.x); idx < total; idx += 256) {
-        const int i = idx / w;
-        const int j = idx - i * w;
-        out_verify_tokens[idx] =
-            (j == 0) ? root_tokens[i] : draft_steps[(j - 1) * batch + i];
-    }"#;
+    tile_program elements(count = batch * (k_draft + 1)) {
+        let_int w = k_draft + 1;
+        let_int i = elem / w;
+        let_int j = elem - i * w;
+        if j == 0 {
+            store_int(out_verify_tokens, elem, load_idx(root_tokens, i));
+        } else {
+            store_int(out_verify_tokens, elem, load_idx(draft_steps, (j - 1) * batch + i));
+        }
     }
 }

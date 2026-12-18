@@ -6,10 +6,10 @@
 use std::fmt::Write as _;
 
 use crate::dsl::{
-    ArgRole, ContractGeometry, ContractSpec, CustomKernelOp, EpilogueOp, IndexExpr, InlineTarget,
-    KReductionOrder, KernelArgSpec, KernelBody, KernelProgram, L2Swizzle, LoadPolicy, MemLayout,
-    MmaInst, OccupancyContract, PdlPolicy, PdlTrigger, QuantEncoding, ReduceScope, ScanExecMode,
-    ScanKind, ScanSpec, StagingMode, TileBinaryOp, TileDomain, TileExpr, TileParam,
+    ArgRole, ContractGeometry, ContractSpec, CustomKernelOp, EpilogueOp, IndexCond, IndexExpr,
+    InlineTarget, KReductionOrder, KernelArgSpec, KernelBody, KernelProgram, L2Swizzle, LoadPolicy,
+    MemLayout, MmaInst, OccupancyContract, PdlPolicy, PdlTrigger, QuantEncoding, ReduceScope,
+    ScanExecMode, ScanKind, ScanSpec, StagingMode, TileBinaryOp, TileDomain, TileExpr, TileParam,
     TileProgramSpec, TileReduceKind, TileSchedule, TileStmt, TileStoreOp, TileUnaryOp,
     TiledGemmSpec, TiledGemmSwizzle, TuneSpace, WarpSpecialize,
 };
@@ -1727,6 +1727,10 @@ fn write_tile_program_body(out: &mut String, tp: &TileProgramSpec) {
     out.push_str("    }\n");
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Formats all TileStmt variants including integer locals, indirect pointer ops, conditionals, and loops."
+)]
 fn write_tile_stmts(out: &mut String, stmts: &[TileStmt], indent: &str) {
     for stmt in stmts {
         match stmt {
@@ -1787,10 +1791,96 @@ fn write_tile_stmts(out: &mut String, stmts: &[TileStmt], indent: &str) {
                     }
                 }
             }
-            TileStmt::ForUnroll { var, bound, body } => {
+            TileStmt::LetInt {
+                name,
+                mutable,
+                expr,
+            } => {
+                let mut_kw = if *mutable { "mut " } else { "" };
                 let _ = writeln!(
                     out,
-                    "{indent}for {var} in 0..{} {{",
+                    "{indent}let_int {mut_kw}{name} = {};",
+                    format_tile_index(expr, 0)
+                );
+            }
+            TileStmt::AssignInt { name, expr } => {
+                let _ = writeln!(
+                    out,
+                    "{indent}set_int {name} = {};",
+                    format_tile_index(expr, 0)
+                );
+            }
+            TileStmt::StoreInt { buf, index, value } => {
+                let _ = writeln!(
+                    out,
+                    "{indent}store_int({buf}, {}, {});",
+                    format_tile_index(index, 0),
+                    format_tile_index(value, 0)
+                );
+            }
+            TileStmt::StorePtrInt {
+                ptr,
+                encoding,
+                index,
+                value,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{indent}store_ptr_int({encoding}, {}, {}, {});",
+                    format_tile_index(ptr, 0),
+                    format_tile_index(index, 0),
+                    format_tile_index(value, 0)
+                );
+            }
+            TileStmt::StorePtrTile {
+                ptr,
+                encoding,
+                base,
+                value,
+                op,
+            } => {
+                let ptr_s = format_tile_index(ptr, 0);
+                let base_s = format_tile_index(base, 0);
+                let val_s = format_tile_expr(value, 0);
+                match op {
+                    TileStoreOp::Assign => {
+                        let _ = writeln!(
+                            out,
+                            "{indent}store_ptr_tile({encoding}, {ptr_s}, {base_s}, {val_s});"
+                        );
+                    }
+                    TileStoreOp::AddAssign => {
+                        let _ = writeln!(
+                            out,
+                            "{indent}store_ptr_tile({encoding}, {ptr_s}, {base_s}, {val_s}, +=);"
+                        );
+                    }
+                }
+            }
+            TileStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                write_tile_if(out, cond, then_body, else_body, indent, false);
+            }
+            TileStmt::Once { body } => {
+                let _ = writeln!(out, "{indent}once {{");
+                write_tile_stmts(out, body, &format!("{indent}    "));
+                let _ = writeln!(out, "{indent}}}");
+            }
+            TileStmt::ForUnroll {
+                var,
+                start,
+                bound,
+                body,
+            } => {
+                let start_s = start
+                    .as_ref()
+                    .map_or_else(|| "0".to_owned(), |s| format_tile_index(s, 0));
+                let _ = writeln!(
+                    out,
+                    "{indent}for {var} in {start_s}..{} {{",
                     format_tile_index(bound, 0)
                 );
                 write_tile_stmts(out, body, &format!("{indent}    "));
@@ -1800,17 +1890,105 @@ fn write_tile_stmts(out: &mut String, stmts: &[TileStmt], indent: &str) {
     }
 }
 
+fn write_tile_if(
+    out: &mut String,
+    cond: &IndexCond,
+    then_body: &[TileStmt],
+    else_body: &[TileStmt],
+    indent: &str,
+    is_else_if: bool,
+) {
+    let prefix = if is_else_if { " else if " } else { "" };
+    if is_else_if {
+        let _ = writeln!(out, "{prefix}{} {{", format_tile_cond(cond, 0));
+    } else {
+        let _ = writeln!(out, "{indent}if {} {{", format_tile_cond(cond, 0));
+    }
+    write_tile_stmts(out, then_body, &format!("{indent}    "));
+    if else_body.is_empty() {
+        let _ = writeln!(out, "{indent}}}");
+    } else if let [
+        TileStmt::If {
+            cond: next_cond,
+            then_body: next_then,
+            else_body: next_else,
+        },
+    ] = else_body
+    {
+        let _ = write!(out, "{indent}}}");
+        write_tile_if(out, next_cond, next_then, next_else, indent, true);
+    } else {
+        let _ = writeln!(out, "{indent}}} else {{");
+        write_tile_stmts(out, else_body, &format!("{indent}    "));
+        let _ = writeln!(out, "{indent}}}");
+    }
+}
+
+fn format_tile_cond(cond: &IndexCond, parent_prec: u8) -> String {
+    let (prec, s) = match cond {
+        IndexCond::NonNull(buf) => (3, format!("non_null({buf})")),
+        IndexCond::Cmp { op, lhs, rhs } => (
+            2,
+            format!(
+                "{} {} {}",
+                format_tile_index(lhs, 0),
+                op.as_str(),
+                format_tile_index(rhs, 0)
+            ),
+        ),
+        IndexCond::And(a, b) => (
+            1,
+            format!("{} && {}", format_tile_cond(a, 1), format_tile_cond(b, 1)),
+        ),
+        IndexCond::Or(a, b) => (
+            0,
+            format!("{} || {}", format_tile_cond(a, 0), format_tile_cond(b, 0)),
+        ),
+    };
+    if prec < parent_prec {
+        format!("({s})")
+    } else {
+        s
+    }
+}
+
 fn format_tile_index(expr: &IndexExpr, parent_prec: u8) -> String {
     let (prec, s) = match expr {
         IndexExpr::Const(v) => (3, v.to_string()),
         IndexExpr::Param(n) | IndexExpr::LoopVar(n) => (3, n.clone()),
         IndexExpr::GridRows => (3, "grid_rows".to_owned()),
+        IndexExpr::GridGroups => (3, "grid_groups".to_owned()),
         IndexExpr::Row => (3, "row".to_owned()),
         IndexExpr::Group => (3, "group".to_owned()),
         IndexExpr::Elem => (3, "elem".to_owned()),
         IndexExpr::LoadInt { buf, index } => (
             3,
             format!("load_idx({buf}, {})", format_tile_index(index, 0)),
+        ),
+        IndexExpr::LoadPtrInt {
+            ptr,
+            encoding,
+            index,
+        } => (
+            3,
+            format!(
+                "load_ptr_idx({encoding}, {}, {})",
+                format_tile_index(ptr, 0),
+                format_tile_index(index, 0)
+            ),
+        ),
+        IndexExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => (
+            3,
+            format!(
+                "select_idx({}, {}, {})",
+                format_tile_cond(cond, 0),
+                format_tile_index(then_val, 0),
+                format_tile_index(else_val, 0)
+            ),
         ),
         IndexExpr::Add(a, b) => (
             1,
@@ -1849,6 +2027,18 @@ fn format_tile_expr(expr: &TileExpr, parent_prec: u8) -> String {
         TileExpr::LoadTile { buf, base } => (
             4,
             format!("load_tile({buf}, {})", format_tile_index(base, 0)),
+        ),
+        TileExpr::LoadPtrTile {
+            ptr,
+            encoding,
+            base,
+        } => (
+            4,
+            format!(
+                "load_ptr_tile({encoding}, {}, {})",
+                format_tile_index(ptr, 0),
+                format_tile_index(base, 0)
+            ),
         ),
         TileExpr::LoadScalar { buf, index } => (
             4,

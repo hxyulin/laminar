@@ -6,13 +6,14 @@
 use std::{collections::BTreeMap, str::FromStr as _};
 
 use crate::dsl::{
-    ArgRole, BlockQuantSpec, ContractGeometry, ContractSpec, CustomKernelOp, EpilogueOp, IndexExpr,
-    InlineTarget, KReductionOrder, KernelArgSpec, KernelBody, KernelProgram, L2Swizzle, LoadPolicy,
-    MemLayout, MmaInst, OccupancyContract, PdlMode, PdlPolicy, PdlTrigger, QuantEncoding,
-    QuantFormat, ReduceScope, ScanExecMode, ScanKind, ScanSpec, SourceLoc, StagingMode,
-    TileBinaryOp, TileDomain, TileExpr, TileParam, TileProgramSpec, TileReduceKind, TileSchedule,
-    TileStmt, TileStoreOp, TileUnaryOp, TiledGemmSpec, TiledGemmSwizzle, TuneBinOp, TuneConstraint,
-    TuneExpr, TuneParam, TuneSpace, TuneUnaryOp, TuneValue, WarpSpecialize,
+    ArgRole, BlockQuantSpec, ContractGeometry, ContractSpec, CustomKernelOp, EpilogueOp,
+    IndexCmpOp, IndexCond, IndexExpr, InlineTarget, KReductionOrder, KernelArgSpec, KernelBody,
+    KernelProgram, L2Swizzle, LoadPolicy, MemLayout, MmaInst, OccupancyContract, PdlMode,
+    PdlPolicy, PdlTrigger, QuantEncoding, QuantFormat, ReduceScope, ScanExecMode, ScanKind,
+    ScanSpec, SourceLoc, StagingMode, TileBinaryOp, TileDomain, TileExpr, TileParam,
+    TileProgramSpec, TileReduceKind, TileSchedule, TileStmt, TileStoreOp, TileUnaryOp,
+    TiledGemmSpec, TiledGemmSwizzle, TuneBinOp, TuneConstraint, TuneExpr, TuneParam, TuneSpace,
+    TuneUnaryOp, TuneValue, WarpSpecialize,
 };
 
 use super::{
@@ -4312,27 +4313,127 @@ impl Parser {
                         });
                     }
                 }
+                "let_int" => {
+                    let mutable = matches!(&self.peek().kind, TokenKind::Ident(s) if s == "mut");
+                    if mutable {
+                        self.bump();
+                    }
+                    let (vname, _) = self.expect_ident("local integer variable name")?;
+                    self.expect(&TokenKind::Eq)?;
+                    let expr = self.parse_tile_index_expr(loop_vars)?;
+                    self.expect(&TokenKind::Semi)?;
+                    loop_vars.insert(vname.clone());
+                    stmts.push(TileStmt::LetInt {
+                        name: vname,
+                        mutable,
+                        expr,
+                    });
+                }
+                "set_int" => {
+                    let (vname, _) = self.expect_ident("mutable integer variable name")?;
+                    self.expect(&TokenKind::Eq)?;
+                    let expr = self.parse_tile_index_expr(loop_vars)?;
+                    self.expect(&TokenKind::Semi)?;
+                    stmts.push(TileStmt::AssignInt { name: vname, expr });
+                }
+                "store_int" => {
+                    self.expect(&TokenKind::LParen)?;
+                    let (buf, _) = self.expect_ident("destination integer buffer name")?;
+                    self.expect(&TokenKind::Comma)?;
+                    let index = self.parse_tile_index_expr(loop_vars)?;
+                    self.expect(&TokenKind::Comma)?;
+                    let value = self.parse_tile_index_expr(loop_vars)?;
+                    self.expect(&TokenKind::RParen)?;
+                    self.expect(&TokenKind::Semi)?;
+                    stmts.push(TileStmt::StoreInt { buf, index, value });
+                }
+                "store_ptr_int" => {
+                    self.expect(&TokenKind::LParen)?;
+                    let encoding = self.expect_encoding()?;
+                    self.expect(&TokenKind::Comma)?;
+                    let ptr = self.parse_tile_index_expr(loop_vars)?;
+                    self.expect(&TokenKind::Comma)?;
+                    let index = self.parse_tile_index_expr(loop_vars)?;
+                    self.expect(&TokenKind::Comma)?;
+                    let value = self.parse_tile_index_expr(loop_vars)?;
+                    self.expect(&TokenKind::RParen)?;
+                    self.expect(&TokenKind::Semi)?;
+                    stmts.push(TileStmt::StorePtrInt {
+                        ptr,
+                        encoding,
+                        index,
+                        value,
+                    });
+                }
+                "store_ptr_tile" => {
+                    self.expect(&TokenKind::LParen)?;
+                    let encoding = self.expect_encoding()?;
+                    self.expect(&TokenKind::Comma)?;
+                    let ptr = self.parse_tile_index_expr(loop_vars)?;
+                    self.expect(&TokenKind::Comma)?;
+                    let base = self.parse_tile_index_expr(loop_vars)?;
+                    self.expect(&TokenKind::Comma)?;
+                    let value = self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                    let mut op = TileStoreOp::Assign;
+                    if self.at(&TokenKind::Comma) {
+                        self.bump();
+                        if self.at(&TokenKind::Plus) {
+                            self.bump();
+                            self.expect(&TokenKind::Eq)?;
+                            op = TileStoreOp::AddAssign;
+                        } else if self.at(&TokenKind::Eq) {
+                            self.bump();
+                            op = TileStoreOp::Assign;
+                        }
+                    }
+                    self.expect(&TokenKind::RParen)?;
+                    self.expect(&TokenKind::Semi)?;
+                    stmts.push(TileStmt::StorePtrTile {
+                        ptr,
+                        encoding,
+                        base,
+                        value,
+                        op,
+                    });
+                }
+                "if" => {
+                    let stmt = self.parse_tile_if_stmt(scalar_params, local_vars, loop_vars)?;
+                    stmts.push(stmt);
+                }
+                "once" => {
+                    self.expect(&TokenKind::LBrace)?;
+                    let mut inner_locals = local_vars.clone();
+                    let mut inner_loops = loop_vars.clone();
+                    let body =
+                        self.parse_tile_stmts(scalar_params, &mut inner_locals, &mut inner_loops)?;
+                    self.expect(&TokenKind::RBrace)?;
+                    stmts.push(TileStmt::Once { body });
+                }
                 "for" => {
                     let (var, _) = self.expect_ident("loop induction variable")?;
                     self.expect_keyword("in")?;
-                    let (start, start_span) = self.expect_u64("loop start `0`")?;
-                    if start != 0 {
-                        return Err(ParseError::new(
-                            start_span,
-                            format!("`for` loop must start at `0`, found `{start}`"),
-                        ));
-                    }
+                    let start_expr = self.parse_tile_index_expr(loop_vars)?;
+                    let start = if start_expr == IndexExpr::Const(0) {
+                        None
+                    } else {
+                        Some(start_expr)
+                    };
                     self.expect(&TokenKind::Dot)?;
                     self.expect(&TokenKind::Dot)?;
                     let bound = self.parse_tile_index_expr(loop_vars)?;
                     self.expect(&TokenKind::LBrace)?;
-                    loop_vars.insert(var.clone());
+                    let mut inner_loops = loop_vars.clone();
+                    inner_loops.insert(var.clone());
                     let mut inner_locals = local_vars.clone();
                     let body =
-                        self.parse_tile_stmts(scalar_params, &mut inner_locals, loop_vars)?;
-                    loop_vars.remove(&var);
+                        self.parse_tile_stmts(scalar_params, &mut inner_locals, &mut inner_loops)?;
                     self.expect(&TokenKind::RBrace)?;
-                    stmts.push(TileStmt::ForUnroll { var, bound, body });
+                    stmts.push(TileStmt::ForUnroll {
+                        var,
+                        start,
+                        bound,
+                        body,
+                    });
                 }
                 var_name => {
                     let op = if self.at(&TokenKind::Plus) {
@@ -4441,11 +4542,32 @@ impl Parser {
                     self.expect(&TokenKind::RParen)?;
                     return Ok(IndexExpr::load_int(buf, index));
                 }
+                if s == "load_ptr_idx" && self.at(&TokenKind::LParen) {
+                    self.bump();
+                    let encoding = self.expect_encoding()?;
+                    self.expect(&TokenKind::Comma)?;
+                    let ptr = self.parse_tile_index_expr(loop_vars)?;
+                    self.expect(&TokenKind::Comma)?;
+                    let index = self.parse_tile_index_expr(loop_vars)?;
+                    self.expect(&TokenKind::RParen)?;
+                    return Ok(IndexExpr::load_ptr_int(encoding, ptr, index));
+                }
+                if s == "select_idx" && self.at(&TokenKind::LParen) {
+                    self.bump();
+                    let cond = self.parse_tile_index_cond(loop_vars)?;
+                    self.expect(&TokenKind::Comma)?;
+                    let then_val = self.parse_tile_index_expr(loop_vars)?;
+                    self.expect(&TokenKind::Comma)?;
+                    let else_val = self.parse_tile_index_expr(loop_vars)?;
+                    self.expect(&TokenKind::RParen)?;
+                    return Ok(IndexExpr::select(cond, then_val, else_val));
+                }
                 match s.as_str() {
                     "row" => Ok(IndexExpr::Row),
                     "group" => Ok(IndexExpr::Group),
                     "elem" => Ok(IndexExpr::Elem),
                     "grid_rows" => Ok(IndexExpr::GridRows),
+                    "grid_groups" => Ok(IndexExpr::GridGroups),
                     _ if loop_vars.contains(&s) => Ok(IndexExpr::LoopVar(s)),
                     _ => Ok(IndexExpr::Param(s)),
                 }
@@ -4461,6 +4583,103 @@ impl Parser {
                 format!("expected index expression, found {}", tok.kind.describe()),
             )),
         }
+    }
+
+    fn parse_tile_if_stmt(
+        &mut self,
+        scalar_params: &std::collections::BTreeSet<String>,
+        local_vars: &std::collections::BTreeSet<String>,
+        loop_vars: &std::collections::BTreeSet<String>,
+    ) -> Result<TileStmt, ParseError> {
+        let cond = self.parse_tile_index_cond(loop_vars)?;
+        self.expect(&TokenKind::LBrace)?;
+        let mut then_locals = local_vars.clone();
+        let mut then_loops = loop_vars.clone();
+        let then_body = self.parse_tile_stmts(scalar_params, &mut then_locals, &mut then_loops)?;
+        self.expect(&TokenKind::RBrace)?;
+        let else_body = if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "else") {
+            self.bump();
+            if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "if") {
+                self.bump();
+                vec![self.parse_tile_if_stmt(scalar_params, local_vars, loop_vars)?]
+            } else {
+                self.expect(&TokenKind::LBrace)?;
+                let mut else_locals = local_vars.clone();
+                let mut else_loops = loop_vars.clone();
+                let body =
+                    self.parse_tile_stmts(scalar_params, &mut else_locals, &mut else_loops)?;
+                self.expect(&TokenKind::RBrace)?;
+                body
+            }
+        } else {
+            Vec::new()
+        };
+        Ok(TileStmt::If {
+            cond,
+            then_body,
+            else_body,
+        })
+    }
+
+    fn parse_tile_index_cond(
+        &mut self,
+        loop_vars: &std::collections::BTreeSet<String>,
+    ) -> Result<IndexCond, ParseError> {
+        let mut lhs = self.parse_tile_index_cond_and(loop_vars)?;
+        while self.at(&TokenKind::OrOr) {
+            self.bump();
+            let rhs = self.parse_tile_index_cond_and(loop_vars)?;
+            lhs = IndexCond::or_expr(lhs, rhs);
+        }
+        Ok(lhs)
+    }
+
+    fn parse_tile_index_cond_and(
+        &mut self,
+        loop_vars: &std::collections::BTreeSet<String>,
+    ) -> Result<IndexCond, ParseError> {
+        let mut lhs = self.parse_tile_index_cond_atom(loop_vars)?;
+        while self.at(&TokenKind::AndAnd) {
+            self.bump();
+            let rhs = self.parse_tile_index_cond_atom(loop_vars)?;
+            lhs = IndexCond::and_expr(lhs, rhs);
+        }
+        Ok(lhs)
+    }
+
+    fn parse_tile_index_cond_atom(
+        &mut self,
+        loop_vars: &std::collections::BTreeSet<String>,
+    ) -> Result<IndexCond, ParseError> {
+        if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "non_null") {
+            self.bump();
+            self.expect(&TokenKind::LParen)?;
+            let (buf, _) = self.expect_ident("buffer parameter name")?;
+            self.expect(&TokenKind::RParen)?;
+            return Ok(IndexCond::NonNull(buf));
+        }
+        let lhs = self.parse_tile_index_expr(loop_vars)?;
+        let tok = self.peek().clone();
+        let op = match tok.kind {
+            TokenKind::EqEq => IndexCmpOp::Eq,
+            TokenKind::BangEq => IndexCmpOp::Ne,
+            TokenKind::Lt => IndexCmpOp::Lt,
+            TokenKind::Le => IndexCmpOp::Le,
+            TokenKind::Gt => IndexCmpOp::Gt,
+            TokenKind::Ge => IndexCmpOp::Ge,
+            _ => {
+                return Err(ParseError::new(
+                    tok.span,
+                    format!(
+                        "expected comparison operator (`==`, `!=`, `<`, `<=`, `>`, `>=`), found {}",
+                        tok.kind.describe()
+                    ),
+                ));
+            }
+        };
+        self.bump();
+        let rhs = self.parse_tile_index_expr(loop_vars)?;
+        Ok(IndexCond::cmp(op, lhs, rhs))
     }
 
     fn parse_tile_expr(
@@ -4562,6 +4781,14 @@ impl Parser {
                             self.expect(&TokenKind::Comma)?;
                             let base = self.parse_tile_index_expr(loop_vars)?;
                             TileExpr::load_tile(buf, base)
+                        }
+                        "load_ptr_tile" => {
+                            let encoding = self.expect_encoding()?;
+                            self.expect(&TokenKind::Comma)?;
+                            let ptr = self.parse_tile_index_expr(loop_vars)?;
+                            self.expect(&TokenKind::Comma)?;
+                            let base = self.parse_tile_index_expr(loop_vars)?;
+                            TileExpr::load_ptr_tile(encoding, ptr, base)
                         }
                         "load_scalar" => {
                             let (buf, _) = self.expect_ident("buffer parameter name")?;

@@ -418,59 +418,58 @@ kernel qwen4_hc_down_splitk_fp8_rows16<R: dim = 32>(
     }
 }
 
-#[doc("Exact-ABI Qwen 4 HC down split-K partial reducer + SiLU + optional inject weight sigmoid (PDL).")]
+#[doc("Composable TileProgram Qwen 4 HC down split-K partial reducer + SiLU + optional inject weight sigmoid with PDL weight preload (exact 6-arg ABI).")]
 #[pdl(wait_after_preload = true, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_hc_down_reduce_silu<R: dim = 32>(
-    weight down_s: Tensor<[256], f32>,
-    act down_partials: Tensor<[R, 260, 8], f32>,
-    out down_bf16: Tensor<[R, 256], bf16>,
-    out inj_w_out: Tensor<[R, 4], f32>,
+kernel qwen4_hc_down_reduce_silu(
+    weight down_s: f32,
+    act down_partials: f32,
+    out down_bf16: bf16,
+    out inj_w_out: f32,
     param rows: i32,
     param stride: i32,
 ) {
-    grid (R, 1, 1);
-    smem 0;
+    tile_program rows(rows = rows, width = 256) {
+        let ds = load_tile(down_s, 0);
+        let a0 = load_scalar(down_partials, (row * stride + elem) * 8 + 0);
+        let a1 = load_scalar(down_partials, (row * stride + elem) * 8 + 1);
+        let a2 = load_scalar(down_partials, (row * stride + elem) * 8 + 2);
+        let a3 = load_scalar(down_partials, (row * stride + elem) * 8 + 3);
+        let b0 = load_scalar(down_partials, (row * stride + elem) * 8 + 4);
+        let b1 = load_scalar(down_partials, (row * stride + elem) * 8 + 5);
+        let b2 = load_scalar(down_partials, (row * stride + elem) * 8 + 6);
+        let b3 = load_scalar(down_partials, (row * stride + elem) * 8 + 7);
+        let s01 = a0 + a1;
+        let s23 = a2 + a3;
+        let s45 = b0 + b1;
+        let s67 = b2 + b3;
+        let sum = s01 + s23 + s45 + s67;
+        let v = round_to(bf16, sum * ds);
+        store_tile(down_bf16, row * 256, silu(v * 0.25));
+        if non_null(inj_w_out) && elem < 4 {
+            let ia0 = load_scalar(down_partials, (row * stride + 256 + elem) * 8 + 0);
+            let ia1 = load_scalar(down_partials, (row * stride + 256 + elem) * 8 + 1);
+            let ia2 = load_scalar(down_partials, (row * stride + 256 + elem) * 8 + 2);
+            let ia3 = load_scalar(down_partials, (row * stride + 256 + elem) * 8 + 3);
+            let ib0 = load_scalar(down_partials, (row * stride + 256 + elem) * 8 + 4);
+            let ib1 = load_scalar(down_partials, (row * stride + 256 + elem) * 8 + 5);
+            let ib2 = load_scalar(down_partials, (row * stride + 256 + elem) * 8 + 6);
+            let ib3 = load_scalar(down_partials, (row * stride + 256 + elem) * 8 + 7);
+            let is01 = ia0 + ia1;
+            let is23 = ia2 + ia3;
+            let is45 = ib0 + ib1;
+            let is67 = ib2 + ib3;
+            let isum = is01 + is23 + is45 + is67;
+            let iv = round_to(bf16, isum);
+            store_scalar(inj_w_out, row * 4 + elem, 2.0 * sigmoid(iv * 0.25));
+        }
+    }
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (256, 1, 8),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
+        tile: (1, 1, 256),
+        unroll: 4,
         preload: 1,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = true) {
-        body r#"    const int r = static_cast<int>(blockIdx.x);
-    const int tid = static_cast<int>(threadIdx.x);
-    if (r >= rows) return;
-
-    const float ds = __ldg(down_s + tid);
-    siphon_dsl::pdl_wait();
-    siphon_dsl::pdl_trigger();
-
-    const float4* dp4 = reinterpret_cast<const float4*>(down_partials);
-    const uint64_t row_base = static_cast<uint64_t>(r) * stride * 2;
-    const float4 a = dp4[row_base + tid * 2];
-    const float4 b = dp4[row_base + tid * 2 + 1];
-    const float sum = (a.x + a.y) + (a.z + a.w) + (b.x + b.y) + (b.z + b.w);
-    const float v = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(sum * ds));
-    down_bf16[static_cast<uint64_t>(r) * 256 + tid] = siphon_dsl::f32_to_bf16(siphon_dsl::siluf(v * 0.25f));
-
-    if (inj_w_out != nullptr && tid < 4) {
-        const uint64_t off = (static_cast<uint64_t>(r) * stride + 256 + tid) * 2;
-        const float4 ia = dp4[off];
-        const float4 ib = dp4[off + 1];
-        const float isum = (ia.x + ia.y) + (ia.z + ia.w) + (ib.x + ib.y) + (ib.z + ib.w);
-        const float iv = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(isum));
-        inj_w_out[r * 4 + tid] = 2.0f * siphon_dsl::sigmoidf_fast(iv * 0.25f);
-    }"#;
     }
 }
 

@@ -581,10 +581,27 @@ pub fn synthesize_tile_program_memory_model(
                         emit_reduce_sync_ops(region, need_trailing, out);
                     }
                 }
-                TileStmt::Store { value, .. } | TileStmt::StoreScalar { value, .. } => {
+                TileStmt::Store { value, .. }
+                | TileStmt::StoreScalar { value, .. }
+                | TileStmt::StorePtrTile { value, .. } => {
                     if value.contains_reduction() {
                         emit_reduce_sync_ops(region, need_trailing, out);
                     }
+                }
+                TileStmt::LetInt { .. }
+                | TileStmt::AssignInt { .. }
+                | TileStmt::StoreInt { .. }
+                | TileStmt::StorePtrInt { .. } => {}
+                TileStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    walk_stmts(then_body, region, need_trailing, out);
+                    walk_stmts(else_body, region, need_trailing, out);
+                }
+                TileStmt::Once { body } => {
+                    walk_stmts(body, region, need_trailing, out);
                 }
                 TileStmt::ForUnroll { var, body, .. } => {
                     let mut inner = Vec::new();
