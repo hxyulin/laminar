@@ -135,7 +135,7 @@ pub const STDLIB_SUITE_SOURCES: &[(&str, &str)] = &[
     ),
 ];
 
-/// Canonical names of all 25 unified Mistral 5 (`NemoChonk-Nano-95B-A7B`) Metal + CUDA kernels.
+/// Canonical names of all 34 unified Mistral 5 (`NemoChonk-Nano-95B-A7B`) Metal + CUDA kernels.
 pub const MISTRAL5_KERNEL_NAMES: &[&str] = &[
     "ml5_embed_wide_init",
     "ml5_wide_residual_op",
@@ -147,18 +147,27 @@ pub const MISTRAL5_KERNEL_NAMES: &[&str] = &[
     "ml5_gemv_mxfp8",
     "ml5_gemv_mxfp8_f32",
     "ml5_gemm_mxfp8",
+    "ml5_gemv_int8",
+    "ml5_gemv_int8_f32",
+    "ml5_gemm_int8",
     "ml5_gdp_conv1d_silu",
     "ml5_gdp_delta_householder3",
     "ml5_gdp_mamba2_gated_rmsnorm",
     "ml5_dsa_kv_append",
+    "ml5_dsa_kv_append_nvfp4",
     "ml5_dsa_idx_k_norm_append",
     "ml5_dsa_indexer_scores",
     "ml5_dsa_indexer_topk",
     "ml5_dsa_mqa_attention",
+    "ml5_dsa_mqa_attention_nvfp4",
     "ml5_clamped_relu2_inplace",
     "ml5_moe_sigmoid_bias_topk",
     "ml5_moe_mxfp4_w1_act",
     "ml5_moe_mxfp4_w2_combine",
+    "ml5_moe_absvq256_w1_act",
+    "ml5_moe_absvq256_w2_combine",
+    "ml5_moe_absvq4096_w1_act",
+    "ml5_moe_absvq4096_w2_combine",
     "ml5_copy_f32",
     "ml5_mtp_embed_concat_norm",
     "ml5_add_rmsnorm_bf16",
@@ -608,7 +617,7 @@ pub fn stdlib_qwen4_experts_down_combine_nvfp4_decode() -> KernelProgram {
         .expect("embedded stdlib_qwen4_experts_down_combine_nvfp4_decode")
 }
 
-/// Returns all 25 unified Mistral 5 (`NemoChonk-Nano-95B-A7B`) Metal + CUDA kernel programs
+/// Returns all 34 unified Mistral 5 (`NemoChonk-Nano-95B-A7B`) Metal + CUDA kernel programs
 /// from `stdlib/mistral5.lam` in canonical order.
 #[must_use]
 pub fn mistral5_suite_programs() -> Vec<KernelProgram> {
@@ -649,7 +658,7 @@ mod tests {
     #[test]
     fn mistral5_suite_emits_metal_and_cuda_bundles() {
         let progs = mistral5_suite_programs();
-        assert_eq!(progs.len(), 25);
+        assert_eq!(progs.len(), 34);
 
         let metal_src = emit_metal_bundle(&progs).expect("emit Mistral 5 Metal bundle");
         let cuda_sm120 =
