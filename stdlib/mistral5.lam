@@ -5607,3 +5607,34 @@ kernel ml5_add_rmsnorm_bf16(
         reduce: block,
     }
 }
+
+#[doc("Mistral 5 coalesced gather of selected NVFP4 KV cache entries into VRAM staging scratch (bit-exact u32 words; accelerates zero-copy UVA host KV).")]
+#[occupancy(min_blocks = 16, max_spills = 0)]
+kernel ml5_dsa_kv_gather_nvfp4(
+    act src_k_q: u32,
+    act src_k_s: u32,
+    act src_v_q: u32,
+    act src_v_s: u32,
+    meta topk_indices: u32,
+    out dst_k_q: u32,
+    out dst_k_s: u32,
+    out dst_v_q: u32,
+    out dst_v_s: u32,
+    param n_tok: u32,
+    param use_sparse: u32,
+) {
+    tile_program rows(rows = n_tok, width = 32) {
+        let_int k_pos = select_idx(use_sparse != 0, load_idx(topk_indices, row), row);
+        store_int(dst_k_q, row * 32 + elem, load_idx(src_k_q, k_pos * 32 + elem));
+        store_int(dst_v_q, row * 32 + elem, load_idx(src_v_q, k_pos * 32 + elem));
+        if elem < 8 {
+            store_int(dst_k_s, row * 8 + elem, load_idx(src_k_s, k_pos * 8 + elem));
+            store_int(dst_v_s, row * 8 + elem, load_idx(src_v_s, k_pos * 8 + elem));
+        }
+    }
+
+    schedule {
+        threads: 32,
+        tile: (1, 1, 32),
+    }
+}
