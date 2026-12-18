@@ -2891,4 +2891,60 @@ mod tests {
             assert_eq!(dst[n_bytes - 1], src[n_bytes - 1]);
         }
     }
+
+    #[test]
+    fn masked_pool_mlp_large_hidden_batch_no_deadlock() {
+        // Exercises `run_batch_graph` + `run_graph` with production MLP dimensions
+        // (`hidden * feat_dim = 64 * 384 = 24576 >= 16384`) where nested `.lam` sub-kernels
+        // must execute serially without re-acquiring `KernelHybridPool::exec_mu`.
+        let lib = load_cpu_vision_lib().expect("compile cpu vision lib");
+        let (s16_ch, s16_h, s16_w) = (128usize, 4usize, 4usize);
+        let (f8_ch, f8_h, f8_w) = (64usize, 8usize, 8usize);
+        let (hidden, out_dim) = (64usize, 25usize);
+        let feat_dim = s16_ch * 2 + f8_ch * 2;
+        let max_b = 4usize;
+
+        let s16 = vec![0.25f32; max_b * s16_h * s16_w * s16_ch];
+        let f8 = vec![0.5f32; max_b * f8_h * f8_w * f8_ch];
+        let corners = vec![0.3f32; max_b * 8];
+        let w1 = vec![0.01f32; hidden * feat_dim];
+        let b1 = vec![0.0f32; hidden];
+        let w2 = vec![0.02f32; out_dim * hidden];
+        let b2 = vec![0.0f32; out_dim];
+        let mut out = vec![0.0f32; max_b * out_dim];
+
+        for batch in [4i32, 1i32, 4i32] {
+            out.fill(0.0);
+            let op = LaminarCpuOp {
+                kind: CpuVisionOpKind::MaskedPoolMlp as i32,
+                batch,
+                in_ch: s16_ch as i32,
+                out_ch: f8_ch as i32,
+                in_h: s16_h as i32,
+                in_w: s16_w as i32,
+                extra0: hidden as i32,
+                extra1: out_dim as i32,
+                extra2: f8_h as i32,
+                extra3: f8_w as i32,
+                in_ptr: s16.as_ptr().cast::<u8>(),
+                res_ptr: f8.as_ptr().cast::<u8>(),
+                scale_ptr: corners.as_ptr(),
+                w_ptr: w1.as_ptr().cast::<u8>(),
+                b_ptr: b1.as_ptr(),
+                aux0_ptr: w2.as_ptr().cast::<u8>(),
+                aux1_ptr: b2.as_ptr().cast::<u8>(),
+                out_ptr: out.as_mut_ptr().cast::<u8>(),
+                ..LaminarCpuOp::default()
+            };
+            // SAFETY: Valid buffers and op descriptor for the synchronous call.
+            unsafe {
+                (lib.run_graph)(&raw const op, 1, 0);
+            }
+            assert!(
+                out[0].is_finite() && out[0] > 0.0,
+                "unexpected out[0]={}",
+                out[0]
+            );
+        }
+    }
 }

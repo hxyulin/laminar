@@ -194,6 +194,7 @@ struct HybridTaskCtx {
 
 static thread_local const HybridTaskCtx* tl_active_graph_ctx = nullptr;
 static thread_local bool tl_active_graph_use_ecores = false;
+static thread_local bool tl_in_pool_dispatch = false;
 
 struct KernelRowSliceCtx {
     int32_t row_lo;
@@ -390,6 +391,11 @@ struct KernelHybridPool {
     }
 
     void worker_body(int32_t tid) {
+        struct DispatchGuard {
+            bool prev;
+            DispatchGuard() : prev(tl_in_pool_dispatch) { tl_in_pool_dispatch = true; }
+            ~DispatchGuard() { tl_in_pool_dispatch = prev; }
+        } dispatch_guard;
         const bool is_p = (tid < cur_n_pcores);
         if (cur_job_kind == 3) {
             const int32_t n = cur_n_active;
@@ -677,7 +683,7 @@ struct KernelHybridPool {
             );
             return;
         }
-        if (total_tiles <= p_chunk || max_workers <= 1) {
+        if (tl_in_pool_dispatch || total_tiles <= p_chunk || max_workers <= 1) {
             fn(0, total_tiles);
             return;
         }

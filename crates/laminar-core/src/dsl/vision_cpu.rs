@@ -2331,11 +2331,15 @@ static void run_gap_gmp_mlp(const LaminarCpuOp& op, const HybridTaskCtx& ctx, bo
         float* hid  = (hidden <= 256) ? hid_stk : (hid_heap.resize(static_cast<size_t>(hidden)), hid_heap.data());
         const float* base = feat_in + static_cast<size_t>(b) * hw * c_pad;
         const HybridTaskCtx* saved = tl_active_graph_ctx;
-        tl_active_graph_ctx = nullptr;
+        const bool saved_use_e = tl_active_graph_use_ecores;
+        HybridTaskCtx serial_ctx{ctx.tid, 1, 1, ctx.is_pcore, nullptr, -1};
+        tl_active_graph_ctx = &serial_ctx;
+        tl_active_graph_use_ecores = false;
         laminar_vision_pool_gap_gmp(base, feat, ch, hw, c_pad, inv_hw);
         laminar_vision_mlp_linear_relu(feat, w1, b1, hid, hidden, feat_dim);
         laminar_vision_mlp_linear(hid, w2, b2, out_sem + static_cast<size_t>(b) * out_dim, out_dim, hidden);
         tl_active_graph_ctx = saved;
+        tl_active_graph_use_ecores = saved_use_e;
     };
 
     if (ctx.batch_idx >= 0) { run_b(ctx.batch_idx); return; }
@@ -2397,12 +2401,16 @@ static void run_masked_pool_mlp(const LaminarCpuOp& op, const HybridTaskCtx& ctx
         const float* s16_b = s16_in + static_cast<size_t>(b) * s16_hw * s16_c_pad;
         const float* f8_b = f8_in + static_cast<size_t>(b) * f8_hw * f8_c_pad;
         const HybridTaskCtx* saved = tl_active_graph_ctx;
-        tl_active_graph_ctx = nullptr;
+        const bool saved_use_e = tl_active_graph_use_ecores;
+        HybridTaskCtx serial_ctx{ctx.tid, 1, 1, ctx.is_pcore, nullptr, -1};
+        tl_active_graph_ctx = &serial_ctx;
+        tl_active_graph_use_ecores = false;
         laminar_vision_pool_gap_gmp(s16_b, feat, s16_ch, s16_hw, s16_c_pad, inv_s16_hw);
         laminar_vision_masked_pool_f8(f8_b, mask, feat + s16_ch * 2, f8_ch, f8_hw, f8_c_pad, inv_msum);
         laminar_vision_mlp_linear_relu(feat, w1, b1, hid, hidden, feat_dim);
         laminar_vision_mlp_linear(hid, w2, b2, out_sem + static_cast<size_t>(b) * out_dim, out_dim, hidden);
         tl_active_graph_ctx = saved;
+        tl_active_graph_use_ecores = saved_use_e;
     };
 
     if (ctx.batch_idx >= 0) { run_b(ctx.batch_idx); return; }
