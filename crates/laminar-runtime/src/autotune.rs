@@ -448,7 +448,10 @@ fn program_accumulates_into_output(prog: &KernelProgram) -> bool {
         KernelBody::TiledGemm {
             accumulate: true,
             ..
-        }
+        } | KernelBody::TiledGemmDesc(laminar_core::dsl::TiledGemmSpec {
+            accumulate: true,
+            ..
+        }) | KernelBody::Scan(_)
     )
 }
 
@@ -545,6 +548,26 @@ impl GpuParityOracle {
                     laminar_core::dsl::TileParam::Buffer {
                         name, read_only, ..
                     } if !read_only => Some(name),
+                    _ => None,
+                })
+                .collect(),
+            KernelBody::TiledGemmDesc(tg) => tg
+                .full_cuda_params()
+                .into_iter()
+                .filter_map(|p| match p {
+                    laminar_core::dsl::TileParam::Buffer {
+                        name, read_only, ..
+                    } if !read_only => Some(name),
+                    _ => None,
+                })
+                .collect(),
+            KernelBody::Scan(sc) => sc
+                .params
+                .iter()
+                .filter_map(|p| match p {
+                    laminar_core::dsl::TileParam::Buffer {
+                        name, read_only, ..
+                    } if !*read_only => Some(name.clone()),
                     _ => None,
                 })
                 .collect(),
@@ -759,6 +782,8 @@ fn resolve_scalar_usize(program: &KernelProgram, ctx: CostContext, param_name: &
     if lower == "seq_len" || lower == "seq_q" || lower == "rows" || lower == "num_rows" {
         return match &program.body {
             KernelBody::TiledGemm { m, .. } => (*m).max(1),
+            KernelBody::TiledGemmDesc(tg) => tg.m.max(1),
+            KernelBody::Scan(sc) => sc.nominal_rows.max(1),
             KernelBody::AttentionPrefill { .. } => ctx.prefill_seq_len.max(1),
             KernelBody::Custom(custom) => custom
                 .dim_params
@@ -793,6 +818,20 @@ fn resolve_scalar_usize(program: &KernelProgram, ctx: CostContext, param_name: &
             "n" => *n,
             "k" => *k,
             "split_k" => program.schedule.split_k.max(1) as usize,
+            _ => 1,
+        },
+        KernelBody::TiledGemmDesc(tg) => match lower.as_str() {
+            "m" => tg.m,
+            "n" => tg.n,
+            "k" => tg.k,
+            "split_k" => program.schedule.split_k.max(1) as usize,
+            _ => 1,
+        },
+        KernelBody::Scan(sc) => match lower.as_str() {
+            "channels" => sc.nominal_channels,
+            "rows" => sc.nominal_rows.max(1),
+            "batch" => ctx.batch.max(1),
+            "w" | "window" => 4,
             _ => 1,
         },
         KernelBody::SwiGluFused {

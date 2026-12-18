@@ -1857,3 +1857,242 @@ fn test_cuda_stdlib_modules_elementwise_norm_compile_zero_spills() {
     }
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+#[cfg(target_os = "macos")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "End-to-end live Metal tactic racing, parity, cache hit, and RecipeSet::load_from_file/apply_to_programs round-trip for TiledGemmDesc and Scan."
+)]
+fn test_live_metal_contract_tactic_racing_tiled_gemm_and_scan() {
+    use laminar_core::{
+        RecipeOpKind, RecipeSet, TargetSpec,
+        dsl::{KernelContract, TargetArch},
+        lang::parse_lam,
+    };
+    use laminar_runtime::{AutotuneConfig, KernelCache, MetalRuntime, autotune_metal_contract};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "laminar_stage4_metal_tactics_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let cache = KernelCache::new(&tmp_dir).unwrap();
+    let Ok(mtl) = MetalRuntime::new(&cache) else {
+        return;
+    };
+    let target = TargetSpec::detect_local();
+
+    let gemm_src = include_str!("../../../stdlib/tiled_gemm_descriptors.lam");
+    let gemm_prog = parse_lam(gemm_src)
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == "tiled_gemm_bf16_bias_silu")
+        .unwrap();
+
+    let scan_src = include_str!("../../../stdlib/scan_descriptors.lam");
+    let scan_prog = parse_lam(scan_src)
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == "scan_gdn_conv1d_silu")
+        .unwrap();
+
+    let cfg = AutotuneConfig {
+        top_k: 6,
+        warmup: 15,
+        iters: 45,
+        timing_rounds: 3,
+        l2_flush_bytes: 0,
+        verify_parity: true,
+        ..AutotuneConfig::default()
+    };
+
+    // 1. Race TiledGemmDesc (`tiled_gemm_bf16_bias_silu`) on Apple Silicon Metal.
+    let gemm_kc = KernelContract::from_program(&gemm_prog.name, gemm_prog.clone())
+        .require_zero_spills()
+        .with_auto_tactics(&target);
+    let gemm_rep = autotune_metal_contract(Some(&mtl), &cache, &gemm_kc, &target, &cfg).unwrap();
+    assert!(!gemm_rep.cache_hit);
+    assert!(gemm_rep.empirical);
+    assert!(gemm_rep.best_tactic_id.is_some());
+    assert!(
+        gemm_rep
+            .candidates
+            .iter()
+            .filter(|c| c.rejected_reason.is_none() && c.measured_us.is_some())
+            .count()
+            >= 3,
+        "expected >=3 empirically timed TiledGemmDesc tactics on Metal, got:\n{}",
+        gemm_rep.format_summary()
+    );
+
+    // Cache hit verification.
+    let gemm_cached = autotune_metal_contract(Some(&mtl), &cache, &gemm_kc, &target, &cfg).unwrap();
+    assert!(gemm_cached.cache_hit);
+    assert_eq!(gemm_cached.best_tactic_id, gemm_rep.best_tactic_id);
+
+    // 2. Race Scan (`scan_gdn_conv1d_silu`) on Apple Silicon Metal.
+    let scan_kc = KernelContract::from_program(&scan_prog.name, scan_prog.clone())
+        .require_zero_spills()
+        .with_auto_tactics(&target);
+    let scan_rep = autotune_metal_contract(Some(&mtl), &cache, &scan_kc, &target, &cfg).unwrap();
+    assert!(!scan_rep.cache_hit);
+    assert!(scan_rep.empirical);
+    assert!(scan_rep.best_tactic_id.is_some());
+    assert!(
+        scan_rep
+            .candidates
+            .iter()
+            .filter(|c| c.rejected_reason.is_none() && c.measured_us.is_some())
+            .count()
+            >= 3,
+        "expected >=3 empirically timed Scan tactics on Metal, got:\n{}",
+        scan_rep.format_summary()
+    );
+
+    // 3. Persist winning tactics into RecipeSet JSON and apply via new public APIs.
+    let mut recipes = RecipeSet::default();
+    recipes.upsert_entry(
+        gemm_rep
+            .to_recipe_entry(RecipeOpKind::TiledGemm, 1000)
+            .unwrap(),
+    );
+    recipes.upsert_entry(scan_rep.to_recipe_entry(RecipeOpKind::Scan, 1000).unwrap());
+    let recipe_path = tmp_dir.join("stage4_metal_recipes.json");
+    recipes.save_to_file(&recipe_path).unwrap();
+    let reloaded = RecipeSet::load_from_file(&recipe_path).unwrap();
+    assert_eq!(reloaded.recipes.len(), 2);
+
+    let mut batch = vec![
+        gemm_prog.adapted_for(TargetArch::Metal),
+        scan_prog.adapted_for(TargetArch::Metal),
+    ];
+    let applied = reloaded.apply_to_programs(&mut batch, TargetArch::Metal);
+    assert_eq!(applied, 2);
+
+    let mut single_scan = scan_prog.adapted_for(TargetArch::Metal);
+    assert!(reloaded.apply_to_program_for_arch(&mut single_scan, TargetArch::Metal));
+    assert_eq!(
+        Some(single_scan.schedule.block_threads),
+        scan_rep
+            .best_override
+            .as_ref()
+            .and_then(|o| o.block_threads)
+    );
+
+    eprintln!("\n{}", gemm_rep.format_summary());
+    eprintln!("{}", scan_rep.format_summary());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn test_live_cuda_contract_tactic_racing_tiled_gemm_and_scan() {
+    use laminar_core::{RecipeOpKind, RecipeSet, TargetSpec, dsl::KernelContract, lang::parse_lam};
+    use laminar_runtime::{AutotuneConfig, CudaRuntime, KernelCache, autotune_contract};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "laminar_stage4_cuda_tactics_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let cache = KernelCache::new(&tmp_dir).unwrap();
+    let Ok(mut rt) = CudaRuntime::new(0, cache.clone()) else {
+        return;
+    };
+    let target = TargetSpec::detect_local();
+    if !target.arch.is_cuda() {
+        return;
+    }
+
+    let gemm_src = include_str!("../../../stdlib/tiled_gemm_descriptors.lam");
+    let gemm_prog = parse_lam(gemm_src)
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == "tiled_gemm_int8_scaled_64x128")
+        .unwrap();
+
+    let scan_src = include_str!("../../../stdlib/scan_descriptors.lam");
+    let scan_prog = parse_lam(scan_src)
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == "scan_gdn_conv1d_silu")
+        .unwrap();
+
+    let cfg = AutotuneConfig {
+        top_k: 6,
+        warmup: 10,
+        iters: 40,
+        timing_rounds: 3,
+        verify_parity: true,
+        reject_spills: true,
+        ..AutotuneConfig::default()
+    };
+
+    // 1. Race TiledGemmDesc (`tiled_gemm_int8_scaled_64x128`) on live CUDA GPU.
+    let gemm_kc = KernelContract::from_program(&gemm_prog.name, gemm_prog.clone())
+        .require_zero_spills()
+        .with_auto_tactics(&target);
+    let gemm_rep = autotune_contract(Some(&mut rt), &cache, &gemm_kc, &target, &cfg).unwrap();
+    assert!(!gemm_rep.cache_hit);
+    assert!(gemm_rep.empirical);
+    assert!(gemm_rep.best_tactic_id.is_some());
+    for c in gemm_rep
+        .candidates
+        .iter()
+        .filter(|c| c.rejected_reason.is_none())
+    {
+        assert_eq!(c.ptxas.stack_frame_bytes, 0);
+        assert_eq!(c.ptxas.spill_stores_bytes, 0);
+        assert_eq!(c.ptxas.spill_loads_bytes, 0);
+        assert!(c.audit.as_ref().is_some_and(|a| a.passed));
+    }
+
+    // 2. Race Scan (`scan_gdn_conv1d_silu`) on live CUDA GPU.
+    let scan_kc = KernelContract::from_program(&scan_prog.name, scan_prog.clone())
+        .require_zero_spills()
+        .require_pdl_safe(true)
+        .with_auto_tactics(&target);
+    let scan_rep = autotune_contract(Some(&mut rt), &cache, &scan_kc, &target, &cfg).unwrap();
+    assert!(!scan_rep.cache_hit);
+    assert!(scan_rep.empirical);
+    assert!(scan_rep.best_tactic_id.is_some());
+    for c in scan_rep
+        .candidates
+        .iter()
+        .filter(|c| c.rejected_reason.is_none())
+    {
+        assert_eq!(c.ptxas.stack_frame_bytes, 0);
+        assert_eq!(c.ptxas.spill_stores_bytes, 0);
+        assert_eq!(c.ptxas.spill_loads_bytes, 0);
+        assert!(c.audit.as_ref().is_some_and(|a| a.passed));
+    }
+
+    // 3. Cache hit + RecipeSet::load_from_file & apply_to_programs round-trip.
+    let scan_cached = autotune_contract(Some(&mut rt), &cache, &scan_kc, &target, &cfg).unwrap();
+    assert!(scan_cached.cache_hit);
+
+    let mut recipes = RecipeSet::default();
+    recipes.upsert_entry(
+        gemm_rep
+            .to_recipe_entry(RecipeOpKind::TiledGemm, 1000)
+            .unwrap(),
+    );
+    recipes.upsert_entry(scan_rep.to_recipe_entry(RecipeOpKind::Scan, 1000).unwrap());
+    let recipe_path = tmp_dir.join("stage4_cuda_recipes.json");
+    recipes.save_to_file(&recipe_path).unwrap();
+    let reloaded = RecipeSet::load_from_file(&recipe_path).unwrap();
+    assert_eq!(reloaded.recipes.len(), 2);
+
+    let mut batch = vec![
+        gemm_prog.adapted_for(target.arch),
+        scan_prog.adapted_for(target.arch),
+    ];
+    assert_eq!(reloaded.apply_to_programs(&mut batch, target.arch), 2);
+    let mut single = gemm_prog.adapted_for(target.arch);
+    assert!(reloaded.apply_to_program_for_arch(&mut single, target.arch));
+
+    eprintln!("\n{}", gemm_rep.format_summary());
+    eprintln!("{}", scan_rep.format_summary());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

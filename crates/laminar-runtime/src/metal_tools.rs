@@ -1119,6 +1119,196 @@ fn build_synthetic_metal_launch(
                 check_bytes: out_bytes.min(64 * 1024),
             }))
         }
+        KernelBody::TiledGemmDesc(spec) => {
+            let full_params = spec.full_cuda_params();
+            let m_dim = spec.m.clamp(16, 128);
+            let n_dim = spec.n.clamp(16, 512);
+            let k_dim = spec.k.clamp(32, 512);
+            let mut buffers = Vec::new();
+            let mut out_buf_idx = 0usize;
+            let mut out_bytes = 64usize;
+            let mut params = Vec::new();
+            let mut seed_idx = 0u32;
+
+            for p in &full_params {
+                match p {
+                    TileParam::Buffer {
+                        name,
+                        encoding,
+                        read_only,
+                        ..
+                    } => {
+                        let lower = name.to_ascii_lowercase();
+                        let eb = encoding.payload_bits().div_ceil(8).max(1);
+                        let buf_bytes = if !*read_only {
+                            (m_dim * n_dim * eb).max(256)
+                        } else if lower == "a" || lower == "x_q" {
+                            (m_dim * k_dim * encoding.payload_bits())
+                                .div_ceil(8)
+                                .max(256)
+                        } else if lower == "b" || lower == "w_q" {
+                            (n_dim * k_dim * encoding.payload_bits())
+                                .div_ceil(8)
+                                .max(256)
+                        } else if lower == "x_scale" {
+                            (m_dim * 4).max(256)
+                        } else if lower == "w_scale" || lower == "bias" || lower == "out_scale" {
+                            (n_dim * eb.max(4)).max(256)
+                        } else if lower.contains("scale") || lower.ends_with("_s") {
+                            (n_dim * k_dim.div_ceil(16) * eb.max(2)).max(256)
+                        } else {
+                            (n_dim * m_dim * eb).max(256)
+                        };
+                        let mut buf = rt.alloc_buffer(buf_bytes)?;
+                        if !*read_only {
+                            out_buf_idx = buffers.len();
+                            out_bytes = buf_bytes;
+                        }
+                        if lower.contains("scale") {
+                            fill_f32_buf(buf.as_bytes_mut(), |i| 0.02 + (i % 7) as f32 * 0.005);
+                        } else if matches!(encoding, QuantEncoding::Bf16) {
+                            fill_bf16_buf(buf.as_bytes_mut(), |i| {
+                                (((i + seed_idx as usize * 13) % 23) as f32 - 11.0) * 0.04
+                            });
+                        } else if matches!(encoding, QuantEncoding::F16) {
+                            fill_f16_buf(buf.as_bytes_mut(), |i| {
+                                (((i + seed_idx as usize * 9) % 19) as f32 - 9.0) * 0.04
+                            });
+                        } else if matches!(encoding, QuantEncoding::F32) {
+                            fill_f32_buf(buf.as_bytes_mut(), |i| {
+                                (((i + seed_idx as usize * 7) % 19) as f32 - 9.0) * 0.04
+                            });
+                        } else {
+                            fill_deterministic_bytes(
+                                buf.as_bytes_mut(),
+                                0x800 + u64::from(seed_idx),
+                                u8::from(lower.ends_with("_s")),
+                            );
+                        }
+                        seed_idx += 1;
+                        buffers.push(buf);
+                    }
+                    TileParam::Scalar { name, encoding } => {
+                        let lower = name.to_ascii_lowercase();
+                        if matches!(encoding, QuantEncoding::F32) {
+                            params.extend_from_slice(&1.0f32.to_le_bytes());
+                        } else {
+                            let val = match lower.as_str() {
+                                "m" => m_dim,
+                                "n" => n_dim,
+                                "k" => k_dim,
+                                _ => 1,
+                            };
+                            params.extend_from_slice(&(val as u32).to_le_bytes());
+                        }
+                    }
+                }
+            }
+            let bm = program.schedule.tile_m.max(16);
+            let bn = program.schedule.tile_n.max(16);
+            let dyn_grid = [
+                (n_dim as u32).div_ceil(bn).max(1),
+                (m_dim as u32).div_ceil(bm).max(1),
+                1,
+            ];
+            Ok(Some(MetalSyntheticLaunch {
+                buffers,
+                params,
+                grid: dyn_grid,
+                block,
+                out_buf_idx,
+                check_bytes: out_bytes.min(64 * 1024),
+            }))
+        }
+        KernelBody::Scan(spec) => {
+            let rows_dim = spec.nominal_rows.clamp(4, 16);
+            let ch_dim = spec.nominal_channels.clamp(256, 6144);
+            let st_len = spec.state_len().max(1);
+            let k_sz = spec.kernel_size.max(1);
+            let mut buffers = Vec::new();
+            let mut out_buf_idx = 0usize;
+            let mut out_bytes = 64usize;
+            let mut params = Vec::new();
+            let mut seed_idx = 0u32;
+
+            for p in &spec.params {
+                match p {
+                    TileParam::Buffer {
+                        name,
+                        encoding,
+                        read_only,
+                        ..
+                    } => {
+                        let eb = encoding.payload_bits().div_ceil(8).max(1);
+                        let elems = if spec.weight_buf.as_deref() == Some(name.as_str()) {
+                            ch_dim * k_sz
+                        } else if spec.state_buf.as_deref() == Some(name.as_str()) {
+                            st_len * ch_dim
+                        } else if spec.hist_buf.as_deref() == Some(name.as_str()) {
+                            rows_dim * st_len * ch_dim
+                        } else {
+                            rows_dim * ch_dim
+                        };
+                        let buf_bytes = (elems * eb).max(256);
+                        let mut buf = rt.alloc_buffer(buf_bytes)?;
+                        if spec.output_buf.as_deref() == Some(name.as_str())
+                            || (!*read_only && out_bytes == 64)
+                        {
+                            out_buf_idx = buffers.len();
+                            out_bytes = buf_bytes;
+                        }
+                        if matches!(encoding, QuantEncoding::Bf16) {
+                            fill_bf16_buf(buf.as_bytes_mut(), |i| {
+                                (((i + seed_idx as usize * 11) % 23) as f32 - 11.0) * 0.04
+                            });
+                        } else if matches!(encoding, QuantEncoding::F16) {
+                            fill_f16_buf(buf.as_bytes_mut(), |i| {
+                                (((i + seed_idx as usize * 7) % 19) as f32 - 9.0) * 0.04
+                            });
+                        } else if matches!(encoding, QuantEncoding::F32) {
+                            fill_f32_buf(buf.as_bytes_mut(), |i| {
+                                0.5 + (((i + seed_idx as usize * 5) % 17) as f32 - 8.0) * 0.03
+                            });
+                        } else {
+                            fill_deterministic_bytes(
+                                buf.as_bytes_mut(),
+                                0x900 + u64::from(seed_idx),
+                                0,
+                            );
+                        }
+                        seed_idx += 1;
+                        buffers.push(buf);
+                    }
+                    TileParam::Scalar { name, encoding } => {
+                        let lower = name.to_ascii_lowercase();
+                        let val = if name == &spec.channels_param {
+                            ch_dim
+                        } else if spec.rows_param.as_deref() == Some(name.as_str())
+                            || lower == "batch"
+                        {
+                            rows_dim
+                        } else {
+                            4
+                        };
+                        if matches!(encoding, QuantEncoding::F32) {
+                            params.extend_from_slice(&1.0f32.to_le_bytes());
+                        } else {
+                            let val_i32 = i32::try_from(val).unwrap_or(i32::MAX);
+                            params.extend_from_slice(&val_i32.to_le_bytes());
+                        }
+                    }
+                }
+            }
+            let dyn_grid = [(ch_dim as u32).div_ceil(block[0].max(32)).max(1), 1, 1];
+            Ok(Some(MetalSyntheticLaunch {
+                buffers,
+                params,
+                grid: dyn_grid,
+                block,
+                out_buf_idx,
+                check_bytes: out_bytes.min(64 * 1024),
+            }))
+        }
         _ => Ok(None),
     }
 }
@@ -1254,6 +1444,45 @@ fn metal_autotune_candidates(
                         kv.insert("rows_per_warp".to_owned(), TuneValue::Int(i64::from(rps)));
                         out.push((p, kv, false));
                     }
+                }
+            }
+        }
+        KernelBody::TiledGemmDesc(_) => {
+            for &(tm, tn, tk, threads) in &[
+                (32u32, 32u32, 32u32, 128u32),
+                (32, 64, 32, 128),
+                (64, 64, 32, 256),
+                (64, 32, 32, 128),
+            ] {
+                if out.len() >= cfg.top_k {
+                    break;
+                }
+                let mut p = baseline.clone();
+                p.schedule.tile_m = tm;
+                p.schedule.tile_n = tn;
+                p.schedule.tile_k = tk;
+                p.schedule.block_threads = threads;
+                if p.schedule != baseline.schedule && p.validate(TargetArch::Metal).is_ok() {
+                    let mut kv = BTreeMap::new();
+                    kv.insert("tile_m".to_owned(), TuneValue::Int(i64::from(tm)));
+                    kv.insert("tile_n".to_owned(), TuneValue::Int(i64::from(tn)));
+                    kv.insert("tile_k".to_owned(), TuneValue::Int(i64::from(tk)));
+                    kv.insert("threads".to_owned(), TuneValue::Int(i64::from(threads)));
+                    out.push((p, kv, false));
+                }
+            }
+        }
+        KernelBody::Scan(_) => {
+            for &threads in &[64u32, 128, 256, 512] {
+                if out.len() >= cfg.top_k {
+                    break;
+                }
+                let mut p = baseline.clone();
+                p.schedule.block_threads = threads;
+                if p.schedule != baseline.schedule && p.validate(TargetArch::Metal).is_ok() {
+                    let mut kv = BTreeMap::new();
+                    kv.insert("threads".to_owned(), TuneValue::Int(i64::from(threads)));
+                    out.push((p, kv, false));
                 }
             }
         }
@@ -1578,6 +1807,8 @@ fn metal_output_is_f32(prog: &KernelProgram) -> bool {
             )
         }),
         KernelBody::Contract(c) => c.out_enc == QuantEncoding::F32,
+        KernelBody::TiledGemmDesc(tg) => tg.out_enc == QuantEncoding::F32,
+        KernelBody::Scan(sc) => sc.output_encoding() == QuantEncoding::F32,
         KernelBody::TileProgram(tp) => tp
             .params
             .iter()
