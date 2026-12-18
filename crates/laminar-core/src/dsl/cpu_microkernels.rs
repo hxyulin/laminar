@@ -286,7 +286,7 @@ pub(crate) const CPU_KERNEL_HYBRID_POOL_CPP: &str = r"struct LaminarCpuBundleOp 
 };
 
 struct KernelHybridPool {
-    static constexpr int32_t MAX_GRAPH_OPS = 64;
+    static constexpr int32_t MAX_GRAPH_OPS = 128;
 
     std::vector<int> cpu_ids;
     int32_t total_pcores = 1;
@@ -306,8 +306,9 @@ struct KernelHybridPool {
     SpinBarrier all_barrier;
     AtomicTileCounter tile_ctr;
     AtomicTileCounter graph_ctrs[MAX_GRAPH_OPS];
+    AtomicTileCounter batch_ctr;
 
-    int32_t cur_job_kind = 0; // 0 = single parallel_for, 1 = multi-op graph
+    int32_t cur_job_kind = 0; // 0 = parallel_for, 1 = graph, 2 = batch_graph, 3 = memcpy
     void (*cur_trampoline)(void*, int32_t, int32_t) = nullptr;
     void* cur_fn_ctx = nullptr;
     int32_t cur_total_tiles = 0;
@@ -319,6 +320,11 @@ struct KernelHybridPool {
 
     const LaminarCpuBundleOp* cur_graph_ops = nullptr;
     int32_t cur_graph_num_ops = 0;
+    int32_t cur_batch_count = 1;
+
+    uint8_t* mc_dst = nullptr;
+    const uint8_t* mc_src = nullptr;
+    size_t mc_bytes = 0;
 
     KernelHybridPool() {
         HybridTopology topo = HybridTopology::detect();
@@ -347,6 +353,48 @@ struct KernelHybridPool {
 
     void worker_body(int32_t tid) {
         const bool is_p = (tid < cur_n_pcores);
+        if (cur_job_kind == 3) {
+            const int32_t n = cur_n_active;
+            size_t chunk = (mc_bytes + static_cast<size_t>(n) - 1) / static_cast<size_t>(n);
+            chunk = (chunk + 63) & ~size_t(63);
+            size_t s = static_cast<size_t>(tid) * chunk;
+            if (s < mc_bytes) {
+                size_t e = std::min(mc_bytes, s + chunk);
+                std::memcpy(mc_dst + s, mc_src + s, e - s);
+            }
+            return;
+        }
+        if (cur_job_kind == 2) {
+            const int32_t B = cur_batch_count;
+            const int32_t want_e = std::max(0, cur_n_active - cur_n_pcores);
+            const int32_t p_limit = B - want_e;
+            const int32_t nops = cur_graph_num_ops;
+            if (!is_p) {
+                const int32_t k = p_limit + (tid - cur_n_pcores);
+                if (k < B) {
+                    HybridTaskCtx ctx{tid, 1, 1, false, nullptr, k};
+                    tl_active_graph_ctx = &ctx;
+                    tl_active_graph_use_ecores = false;
+                    for (int32_t i = 0; i < nops; ++i) {
+                        cur_graph_ops[i].fn(cur_graph_ops[i].args);
+                    }
+                    tl_active_graph_ctx = nullptr;
+                }
+                return;
+            }
+            while (true) {
+                int32_t k = batch_ctr.next.fetch_add(1, std::memory_order_relaxed);
+                if (k >= p_limit) break;
+                HybridTaskCtx ctx{tid, 1, 1, true, nullptr, k};
+                tl_active_graph_ctx = &ctx;
+                tl_active_graph_use_ecores = false;
+                for (int32_t i = 0; i < nops; ++i) {
+                    cur_graph_ops[i].fn(cur_graph_ops[i].args);
+                }
+                tl_active_graph_ctx = nullptr;
+            }
+            return;
+        }
         if (cur_job_kind == 1) {
             bool prev_e = false;
             const int32_t nops = cur_graph_num_ops;
@@ -432,9 +480,13 @@ struct KernelHybridPool {
         if (!ops || num_ops <= 0) return;
         int32_t n_active = (req_threads <= 0) ? max_workers : std::min(req_threads, max_workers);
         if (n_active <= 1 || num_ops > MAX_GRAPH_OPS) {
+            HybridTaskCtx ctx{0, 1, 1, true, nullptr, -1};
+            tl_active_graph_ctx = &ctx;
+            tl_active_graph_use_ecores = false;
             for (int32_t i = 0; i < num_ops; ++i) {
                 ops[i].fn(ops[i].args);
             }
+            tl_active_graph_ctx = nullptr;
             return;
         }
         std::lock_guard<std::mutex> lk(exec_mu);
@@ -459,7 +511,11 @@ struct KernelHybridPool {
         }
         int32_t wake_n = (any_e && n_active > n_pcores) ? n_active : n_pcores;
         if (wake_n <= 1) {
+            HybridTaskCtx ctx{0, 1, 1, true, nullptr, -1};
+            tl_active_graph_ctx = &ctx;
+            tl_active_graph_use_ecores = false;
             for (int32_t i = 0; i < num_ops; ++i) ops[i].fn(ops[i].args);
+            tl_active_graph_ctx = nullptr;
 #if defined(__linux__)
             if (restore_mask) pthread_setaffinity_np(pthread_self(), sizeof(saved_mask), &saved_mask);
 #endif
@@ -491,6 +547,111 @@ struct KernelHybridPool {
 #endif
     }
 
+    void run_batch_graph(
+        const LaminarCpuBundleOp* ops,
+        int32_t num_ops,
+        int32_t batch_count,
+        int32_t req_threads
+    ) {
+        if (!ops || num_ops <= 0 || batch_count <= 0) return;
+        int32_t n_active = (req_threads <= 0) ? max_workers : std::min(req_threads, max_workers);
+        if (n_active <= 1 || num_ops > MAX_GRAPH_OPS) {
+            HybridTaskCtx ctx{0, 1, 1, true, nullptr, -1};
+            tl_active_graph_ctx = &ctx;
+            tl_active_graph_use_ecores = false;
+            for (int32_t i = 0; i < num_ops; ++i) ops[i].fn(ops[i].args);
+            tl_active_graph_ctx = nullptr;
+            return;
+        }
+        std::lock_guard<std::mutex> lk(exec_mu);
+#if defined(__linux__)
+        const int cur_cpu = sched_getcpu();
+        cpu_set_t saved_mask;
+        bool restore_mask = false;
+        if (cur_cpu < 0 || cur_cpu >= 256 || !pcore_cpu_map[cur_cpu]) {
+            restore_mask = (pthread_getaffinity_np(pthread_self(), sizeof(saved_mask), &saved_mask) == 0);
+            if (restore_mask && !CPU_ISSET(cpu_ids[0], &saved_mask)) {
+                restore_mask = false;
+            } else if (restore_mask) {
+                pin_current_thread(cpu_ids[0]);
+            }
+        }
+#endif
+        int32_t n_pcores = std::min(n_active, total_pcores);
+        int32_t wake_n = n_pcores;
+        if (batch_count <= n_pcores * 2) {
+            wake_n = std::min(n_pcores, batch_count);
+        } else {
+            int32_t want_e = std::min(n_active - n_pcores, batch_count - 2 * n_pcores);
+            wake_n = n_pcores + std::max(0, want_e);
+        }
+        if (wake_n <= 1) {
+            HybridTaskCtx ctx{0, 1, 1, true, nullptr, -1};
+            tl_active_graph_ctx = &ctx;
+            tl_active_graph_use_ecores = false;
+            for (int32_t i = 0; i < num_ops; ++i) ops[i].fn(ops[i].args);
+            tl_active_graph_ctx = nullptr;
+#if defined(__linux__)
+            if (restore_mask) pthread_setaffinity_np(pthread_self(), sizeof(saved_mask), &saved_mask);
+#endif
+            return;
+        }
+        batch_ctr.next.store(0, std::memory_order_relaxed);
+        cur_job_kind = 2;
+        cur_graph_ops = ops;
+        cur_graph_num_ops = num_ops;
+        cur_batch_count = batch_count;
+        cur_n_active = wake_n;
+        cur_n_pcores = n_pcores;
+        active_wake.store(wake_n, std::memory_order_relaxed);
+        finished_workers.store(0, std::memory_order_relaxed);
+
+        epoch.fetch_add(1, std::memory_order_seq_cst);
+        if (sleeping_workers.load(std::memory_order_seq_cst) > 0) {
+            epoch.notify_all();
+        }
+        worker_body(0);
+        const int32_t wait_for = wake_n - 1;
+        while (finished_workers.load(std::memory_order_acquire) < wait_for) {
+            cpu_relax();
+        }
+#if defined(__linux__)
+        if (restore_mask) {
+            pthread_setaffinity_np(pthread_self(), sizeof(saved_mask), &saved_mask);
+        }
+#endif
+    }
+
+    void run_memcpy(uint8_t* dst, const uint8_t* src, size_t nbytes, int32_t req_threads) {
+        if (nbytes < 262144 || req_threads == 1 || total_pcores <= 1) {
+            std::memcpy(dst, src, nbytes);
+            return;
+        }
+        std::lock_guard<std::mutex> lk(exec_mu);
+        int32_t n_active = (req_threads <= 0) ? total_pcores : std::min(req_threads, total_pcores);
+        if (n_active <= 1) {
+            std::memcpy(dst, src, nbytes);
+            return;
+        }
+        mc_dst = dst;
+        mc_src = src;
+        mc_bytes = nbytes;
+        cur_job_kind = 3;
+        cur_n_active = n_active;
+        cur_n_pcores = n_active;
+        active_wake.store(n_active, std::memory_order_relaxed);
+        finished_workers.store(0, std::memory_order_relaxed);
+        epoch.fetch_add(1, std::memory_order_seq_cst);
+        if (sleeping_workers.load(std::memory_order_seq_cst) > 0) {
+            epoch.notify_all();
+        }
+        worker_body(0);
+        const int32_t wait_for = n_active - 1;
+        while (finished_workers.load(std::memory_order_acquire) < wait_for) {
+            cpu_relax();
+        }
+    }
+
     template <typename Fn>
     void parallel_for(
         int32_t total_tiles,
@@ -506,7 +667,7 @@ struct KernelHybridPool {
                 total_tiles,
                 std::max(1, p_chunk),
                 std::max(0, e_tail_reserve),
-                tl_active_graph_use_ecores && use_ecores,
+                tl_active_graph_use_ecores,
                 std::forward<Fn>(fn)
             );
             return;

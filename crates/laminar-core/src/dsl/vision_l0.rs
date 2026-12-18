@@ -9,7 +9,8 @@ use std::fmt::Write as _;
 
 use crate::{
     dsl::{
-        EmittedKernelSource, TargetArch,
+        EmittedKernelSource, TargetArch, emit_level_zero, emit_level_zero_conv2d_fsv16,
+        level_zero_conv2d_fsv16_dispatch,
         vision::{VisionDType, VisionKernelSpec},
     },
     target::TargetSpec,
@@ -21,31 +22,18 @@ use crate::{
 pub fn level_zero_dispatch_dims(spec: &VisionKernelSpec, batch: u32) -> ([u32; 3], [u32; 3]) {
     let batch = batch.max(1);
     match spec {
-        VisionKernelSpec::Conv2d3x3Fused {
-            out_ch,
-            kernel_size,
-            stride,
-            ..
-        } => {
+        VisionKernelSpec::Conv2d3x3Fused { out_ch, .. } => {
             let (out_h, out_w) = spec.output_hw();
-            let (sg_y, reg_w) = l0_conv_fsv16_tile(out_h, out_w, *stride, *kernel_size);
-            let oc16 = out_ch.div_ceil(16) as u32;
-            let gx = (out_w as u32).div_ceil(reg_w);
-            let gy = (out_h as u32).div_ceil(sg_y);
-            ([gx, gy, batch * oc16], [16, sg_y, 1])
+            level_zero_conv2d_fsv16_dispatch(out_h, out_w, *out_ch, batch)
         }
         VisionKernelSpec::BilinearUpsampleAdd { channels, .. } => {
             let (out_h, out_w) = spec.output_hw();
             let c16 = channels.div_ceil(16) as u32;
-            let sg_y = (out_h as u32).min(4);
-            (
-                [out_w as u32, (out_h as u32).div_ceil(sg_y), batch * c16],
-                [16, sg_y, 1],
-            )
+            ([batch * c16 * (out_h * out_w) as u32, 1, 1], [16, 1, 1])
         }
-        VisionKernelSpec::Dsnt2dSoftArgmax {
-            num_keypoints, ..
-        } => ([batch * (*num_keypoints as u32), 1, 1], [16, 1, 1]),
+        VisionKernelSpec::Dsnt2dSoftArgmax { num_keypoints, .. } => {
+            ([batch * (*num_keypoints as u32), 1, 1], [16, 1, 1])
+        }
         VisionKernelSpec::WarpProjectiveCrop { out_h, out_w, .. } => (
             [
                 (*out_w as u32).div_ceil(8),
@@ -54,19 +42,7 @@ pub fn level_zero_dispatch_dims(spec: &VisionKernelSpec, batch: u32) -> ([u32; 3
             ],
             [8, 8, 1],
         ),
-        VisionKernelSpec::GapGmpMlp {
-            in_ch,
-            hidden,
-            out_dim,
-            ..
-        } => {
-            let wg = in_ch
-                .max(hidden)
-                .max(out_dim)
-                .next_power_of_two()
-                .clamp(32, 256) as u32;
-            ([batch, 1, 1], [wg, 1, 1])
-        }
+        VisionKernelSpec::GapGmpMlp { .. } => ([batch, 1, 1], [16, 1, 1]),
         VisionKernelSpec::BgrToNv12 { width, height } => {
             let blocks_x = (*width as u32) / 4;
             let blocks_y = (*height as u32) / 2;
@@ -75,31 +51,11 @@ pub fn level_zero_dispatch_dims(spec: &VisionKernelSpec, batch: u32) -> ([u32; 3
     }
 }
 
-const fn l0_conv_fsv16_tile(
-    out_height: usize,
-    out_width: usize,
-    _stride: usize,
-    _kernel_size: usize,
-) -> (u32, u32) {
-    let sg_y = if out_height >= 4 {
-        4
-    } else {
-        out_height as u32
-    };
-    if out_width >= 8 && out_width.is_multiple_of(8) {
-        (sg_y, 8)
-    } else if out_width >= 4 && out_width.is_multiple_of(4) {
-        (sg_y, 4)
-    } else {
-        (sg_y, 1)
-    }
-}
-
 /// Lowers a [`VisionKernelSpec`] into an Intel Level Zero OpenCL-C 2.0 compute kernel
 /// (`cl_intel_subgroups` + `cl_khr_fp16` + `fsv16` layout) ready for `clang-18` + `llvm-spirv-18`.
 #[expect(
     clippy::too_many_lines,
-    reason = "dispatches all six VisionKernelSpec variants to their OpenCL-C fsv16 emitters"
+    reason = "Dispatches all six VisionKernelSpec variants to their Level Zero emitters"
 )]
 pub fn emit_level_zero_vision(
     spec: &VisionKernelSpec,
@@ -107,11 +63,10 @@ pub fn emit_level_zero_vision(
 ) -> anyhow::Result<EmittedKernelSource> {
     spec.validate()?;
 
-    let mut src = String::with_capacity(4096);
     let entry_symbol = format!("l0_{}", spec.kernel_name());
     let (launch_grid, launch_block) = level_zero_dispatch_dims(spec, 1);
 
-    let smem_bytes = match spec {
+    match spec {
         VisionKernelSpec::Conv2d3x3Fused {
             in_ch,
             out_ch,
@@ -125,36 +80,38 @@ pub fn emit_level_zero_vision(
             dtype,
             accumulate_f32,
             ..
-        } => emit_l0_conv2d_fsv16(
-            &mut src,
-            target,
-            &entry_symbol,
-            *in_ch,
-            *out_ch,
-            *in_h,
-            *in_w,
-            *kernel_size,
-            *stride,
-            *pad,
-            *relu,
-            *has_residual,
-            *dtype,
-            *accumulate_f32,
-        ),
+        } => {
+            return emit_l0_conv2d_fsv16_via_contract(
+                target,
+                &entry_symbol,
+                *in_ch,
+                *out_ch,
+                *in_h,
+                *in_w,
+                *kernel_size,
+                *stride,
+                *pad,
+                *relu,
+                *has_residual,
+                *dtype,
+                *accumulate_f32,
+            );
+        }
         VisionKernelSpec::BilinearUpsampleAdd {
             channels,
             in_h,
             in_w,
             dtype,
-        } => emit_l0_bilinear_upsample_add_fsv16(
-            &mut src,
-            target,
-            &entry_symbol,
-            *channels,
-            *in_h,
-            *in_w,
-            *dtype,
-        ),
+        } => {
+            return emit_l0_bilinear_upsample_add_fsv16_via_tile_program(
+                target,
+                &entry_symbol,
+                *channels,
+                *in_h,
+                *in_w,
+                *dtype,
+            );
+        }
         VisionKernelSpec::Dsnt2dSoftArgmax {
             num_keypoints,
             height,
@@ -170,6 +127,30 @@ pub fn emit_level_zero_vision(
                 *dtype,
             );
         }
+        VisionKernelSpec::GapGmpMlp {
+            in_ch,
+            height,
+            width,
+            hidden,
+            out_dim,
+            dtype,
+        } => {
+            return emit_l0_gap_gmp_mlp_fsv16_via_tile_program(
+                target,
+                &entry_symbol,
+                *in_ch,
+                *height,
+                *width,
+                *hidden,
+                *out_dim,
+                *dtype,
+            );
+        }
+        _ => {}
+    }
+
+    let mut src = String::with_capacity(4096);
+    let smem_bytes = match spec {
         VisionKernelSpec::WarpProjectiveCrop {
             out_h,
             out_w,
@@ -182,27 +163,10 @@ pub fn emit_level_zero_vision(
             *out_w,
             *dtype,
         ),
-        VisionKernelSpec::GapGmpMlp {
-            in_ch,
-            height,
-            width,
-            hidden,
-            out_dim,
-            dtype,
-        } => emit_l0_gap_gmp_mlp_fsv16(
-            &mut src,
-            target,
-            &entry_symbol,
-            *in_ch,
-            *height,
-            *width,
-            *hidden,
-            *out_dim,
-            *dtype,
-        ),
         VisionKernelSpec::BgrToNv12 { width, height } => {
             emit_l0_bgr_to_nv12(&mut src, target, &entry_symbol, *width, *height)
         }
+        _ => unreachable!(),
     };
 
     Ok(EmittedKernelSource {
@@ -243,14 +207,14 @@ fn emit_l0_preamble(out: &mut String, target: &TargetSpec, entry: &str, need_f16
     );
 }
 
+/// Lowers `Conv2d3x3Fused` (`fsv16`) from declarative `.lam` `contract conv2d` via
+/// [`emit_level_zero_conv2d_fsv16`].
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
     clippy::similar_names,
-    reason = "OpenCL-C fsv16 Conv2D emitter uses intel_reqd_sub_group_size(16), K4-vectorized weights, and sub_group_broadcast"
+    reason = "Maps VisionKernelSpec::Conv2d3x3Fused fields into a declarative .lam contract conv2d program"
 )]
-fn emit_l0_conv2d_fsv16(
-    out: &mut String,
+fn emit_l0_conv2d_fsv16_via_contract(
     target: &TargetSpec,
     entry: &str,
     in_ch: usize,
@@ -264,267 +228,112 @@ fn emit_l0_conv2d_fsv16(
     has_residual: bool,
     dtype: VisionDType,
     accumulate_f32: bool,
-) -> usize {
-    let in_c16 = in_ch.div_ceil(16);
-    let out_c16 = out_ch.div_ceil(16);
-    let out_h = (in_h + 2 * pad - kernel_size) / stride + 1;
-    let out_w = (in_w + 2 * pad - kernel_size) / stride + 1;
-    let (sg_y, reg_w) = l0_conv_fsv16_tile(out_h, out_w, stride, kernel_size);
-    let rw = reg_w as usize;
-
-    let need_f16 = dtype == VisionDType::F16;
-    let use_f16_acc = need_f16 && !accumulate_f32;
-    let s_ty = if need_f16 { "half" } else { "float" };
-    let v4_ty = if need_f16 { "half4" } else { "float4" };
-    let acc_s = if use_f16_acc { "half" } else { "float" };
-    let acc_v4 = if use_f16_acc { "half4" } else { "float4" };
-    let cast_s = if use_f16_acc {
-        "(half)"
-    } else if need_f16 {
-        "(float)"
-    } else {
-        ""
+) -> anyhow::Result<EmittedKernelSource> {
+    let ty = match dtype {
+        VisionDType::F16 => "f16",
+        VisionDType::F32 => "f32",
     };
-    let cast_v4 = if use_f16_acc {
-        ""
-    } else if need_f16 {
-        "convert_float4"
+    let extra_params = if has_residual {
+        format!("    act bias: {ty},\n    act res: {ty},\n    param batch: u32,\n")
     } else {
-        ""
+        format!("    act bias: {ty},\n    param batch: u32,\n")
     };
-    let k_per_blk = if in_c16 == 1 { in_ch } else { 16 };
-    let k4_per_blk = k_per_blk.div_ceil(4);
-
-    emit_l0_preamble(out, target, entry, need_f16);
-
-    let res_arg = if has_residual {
-        format!("    global const {s_ty}* restrict res_data,\n")
+    let core_expr = if has_residual {
+        "acc + load_scalar(bias, elem) + load_scalar(res, row * out_ch + elem)"
     } else {
-        String::new()
+        "acc + load_scalar(bias, elem)"
     };
-
-    let _ = writeln!(
-        out,
-        "__attribute__((intel_reqd_sub_group_size(16)))\n\
-         __attribute__((reqd_work_group_size(16, {sg_y}, 1)))\n\
-         kernel void {entry}(\n\
-             global const {s_ty}* restrict in_data,\n\
-             global const {v4_ty}* restrict w_v4,\n\
-             global const {s_ty}* restrict b_data,\n\
-         {res_arg}\
-             global {s_ty}* restrict out_data,\n\
-             uint batch\n\
-         ) {{\n\
-             const uint IN_C16 = {in_c16}u;\n\
-             const uint OUT_C16 = {out_c16}u;\n\
-             const uint IN_H = {in_h}u;\n\
-             const uint IN_W = {in_w}u;\n\
-             const uint IN_ROW = {}u;\n\
-             const uint IN_PLANE = {}u;\n\
-             const uint IN_IMG = {}u;\n\
-             const uint OUT_H = {out_h}u;\n\
-             const uint OUT_W = {out_w}u;\n\
-             const uint OUT_ROW = {}u;\n\
-             const uint OUT_PLANE = {}u;\n\
-             const uint OUT_IMG = {}u;\n\
-             \n\
-             uint lane = get_local_id(0);\n\
-             uint ox0 = get_group_id(0) * {reg_w}u;\n\
-             uint oy = get_group_id(1) * {sg_y}u + get_local_id(1);\n\
-             uint gz = get_group_id(2);\n\
-             uint b = gz / OUT_C16;\n\
-             uint oc16 = gz - b * OUT_C16;\n\
-             if (b >= batch || oy >= OUT_H || ox0 >= OUT_W) return;\n\
-             {acc_s} bias_v = {cast_s}b_data[oc16 * 16u + lane];",
-        in_w * 16,
-        in_h * in_w * 16,
-        in_c16 * in_h * in_w * 16,
-        out_w * 16,
-        out_h * out_w * 16,
-        out_c16 * out_h * out_w * 16,
+    let epilogue = if relu {
+        format!("relu({core_expr})")
+    } else {
+        core_expr.to_owned()
+    };
+    let lam = format!(
+        "kernel {entry}(\n{extra_params}) {{\n\
+             contract conv2d(\n\
+                 in_ch = {in_ch}, out_ch = {out_ch}, in_h = {in_h}, in_w = {in_w},\n\
+                 kernel_h = {kernel_size}, kernel_w = {kernel_size}, stride = {stride}, pad = {pad},\n\
+                 packed_weights = true, weight = {ty}, act = {ty}, out = {ty},\n\
+             ) {{\n\
+                 epilogue {{\n\
+                     {epilogue}\n\
+                 }}\n\
+             }}\n\
+         }}"
     );
-
-    for p in 0..rw {
-        let _ = writeln!(out, "    {acc_s} acc_{p} = bias_v;");
-    }
-    let _ = writeln!(out, "    uint in_b = b * IN_IMG;");
-
-    if kernel_size == 3 {
-        let patch_w = (rw - 1) * stride + 3;
-        let _ = writeln!(out, "    int ix0 = (int)(ox0 * {stride}u) - {pad};");
-        for px in 0..patch_w {
-            let _ = writeln!(
-                out,
-                "    int ix_{px} = ix0 + {px};\n\
-                     bool xok_{px} = (ix_{px} >= 0 && ix_{px} < (int)IN_W);\n\
-                     uint xoff_{px} = xok_{px} ? (uint)ix_{px} * 16u + lane : 0u;"
-            );
-        }
-        let _ = writeln!(
-            out,
-            "    uint w_base = oc16 * (IN_C16 * 9u * 64u) + lane;\n\
-                 for (uint ic16 = 0u; ic16 < IN_C16; ++ic16) {{\n\
-                     uint in_c = in_b + ic16 * IN_PLANE;\n\
-                     for (uint ky = 0u; ky < 3u; ++ky) {{\n\
-                         int iy = (int)(oy * {stride}u + ky) - {pad};\n\
-                         if (iy >= 0 && iy < (int)IN_H) {{\n\
-                             uint row = in_c + (uint)iy * IN_ROW;"
-        );
-        for px in 0..patch_w {
-            let _ = writeln!(
-                out,
-                "                {acc_s} r{px} = xok_{px} ? {cast_s}in_data[row + xoff_{px}] : ({acc_s})0.0f;"
-            );
-        }
-        let _ = writeln!(out, "                uint wk = w_base + ky * (3u * 64u);");
-        for kx in 0..3 {
-            for k4 in 0..k4_per_blk {
-                let w_off = kx * 64 + k4 * 16;
-                let _ = writeln!(
-                    out,
-                    "                {{ {acc_v4} wv = {cast_v4}(w_v4[wk + {w_off}u]);"
-                );
-                for (sub, comp) in ["x", "y", "z", "w"].iter().enumerate() {
-                    let k = k4 * 4 + sub;
-                    if k >= k_per_blk {
-                        break;
-                    }
-                    for p in 0..rw {
-                        let px = p * stride + kx;
-                        let _ = writeln!(
-                            out,
-                            "                    acc_{p} = fma(sub_group_broadcast(r{px}, {k}u), wv.{comp}, acc_{p});"
-                        );
-                    }
-                }
-                let _ = writeln!(out, "                }}");
-            }
-        }
-        let _ = writeln!(
-            out,
-            "            }}\n\
-                     }}\n\
-                     w_base += 9u * 64u;\n\
-                 }}"
-        );
-    } else {
-        let _ = writeln!(
-            out,
-            "    uint in_row_off = (oy * {stride}u) * IN_ROW;\n\
-                 uint w_base = oc16 * (IN_C16 * 64u) + lane;\n\
-                 for (uint ic16 = 0u; ic16 < IN_C16; ++ic16) {{\n\
-                     uint row = in_b + ic16 * IN_PLANE + in_row_off;"
-        );
-        for p in 0..rw {
-            let _ = writeln!(
-                out,
-                "        {acc_s} r{p} = {cast_s}in_data[row + ((ox0 + {p}u) * {stride}u) * 16u + lane];"
-            );
-        }
-        for k4 in 0..k4_per_blk {
-            let w_off = k4 * 16;
-            let _ = writeln!(
-                out,
-                "        {{ {acc_v4} wv = {cast_v4}(w_v4[w_base + {w_off}u]);"
-            );
-            for (sub, comp) in ["x", "y", "z", "w"].iter().enumerate() {
-                let k = k4 * 4 + sub;
-                if k >= k_per_blk {
-                    break;
-                }
-                for p in 0..rw {
-                    let _ = writeln!(
-                        out,
-                        "            acc_{p} = fma(sub_group_broadcast(r{p}, {k}u), wv.{comp}, acc_{p});"
-                    );
-                }
-            }
-            let _ = writeln!(out, "        }}");
-        }
-        let _ = writeln!(
-            out,
-            "        w_base += 64u;\n\
-                 }}"
-        );
-    }
-
-    let _ = writeln!(
-        out,
-        "    uint out_row = b * OUT_IMG + oc16 * OUT_PLANE + oy * OUT_ROW + ox0 * 16u + lane;"
-    );
-    for p in 0..rw {
-        let pix_off = p * 16;
-        if has_residual {
-            let _ = writeln!(
-                out,
-                "    acc_{p} += {cast_s}res_data[out_row + {pix_off}u];"
-            );
-        }
-        if relu {
-            let _ = writeln!(out, "    acc_{p} = fmax(acc_{p}, ({acc_s})0.0f);");
-        }
-        let _ = writeln!(out, "    out_data[out_row + {pix_off}u] = ({s_ty})acc_{p};");
-    }
-    let _ = writeln!(out, "}}");
-    0
+    let prog = crate::lang::parse_lam_single(&lam)?;
+    emit_level_zero_conv2d_fsv16(&prog, target, accumulate_f32)
 }
 
-fn emit_l0_bilinear_upsample_add_fsv16(
-    out: &mut String,
+/// Lowers 2× bilinear upsample + residual add over `fsv16` tensors from declarative `.lam`
+/// `tile_program` via [`emit_level_zero`] (zero SLM, zero workgroup barriers, straight-line SIMD16).
+fn emit_l0_bilinear_upsample_add_fsv16_via_tile_program(
     target: &TargetSpec,
     entry: &str,
     channels: usize,
     in_h: usize,
     in_w: usize,
     dtype: VisionDType,
-) -> usize {
+) -> anyhow::Result<EmittedKernelSource> {
     let c16 = channels.div_ceil(16);
     let out_h = in_h * 2;
     let out_w = in_w * 2;
-    let sg_y = (out_h as u32).min(4);
-    let need_f16 = dtype == VisionDType::F16;
-    let s_ty = if need_f16 { "half" } else { "float" };
-
-    emit_l0_preamble(out, target, entry, need_f16);
-    let _ = writeln!(
-        out,
-        "__attribute__((intel_reqd_sub_group_size(16)))\n\
-         __attribute__((reqd_work_group_size(16, {sg_y}, 1)))\n\
-         kernel void {entry}(\n\
-             global const {s_ty}* restrict low_data,\n\
-             global const {s_ty}* restrict lat_data,\n\
-             global {s_ty}* restrict out_data,\n\
-             uint batch\n\
+    let in_hw16 = in_h * in_w * 16;
+    let out_spatial = out_h * out_w;
+    let rows_per_batch = c16 * out_spatial;
+    let ty = match dtype {
+        VisionDType::F16 => "f16",
+        VisionDType::F32 => "f32",
+    };
+    let lam = format!(
+        "kernel {entry}(\n\
+             act low_data: {ty},\n\
+             act lat_data: {ty},\n\
+             out out_data: {ty},\n\
+             param batch: u32,\n\
          ) {{\n\
-             const uint C16 = {c16}u;\n\
-             const uint IN_H = {in_h}u;\n\
-             const uint IN_W = {in_w}u;\n\
-             const uint OUT_H = {out_h}u;\n\
-             const uint OUT_W = {out_w}u;\n\
-             uint lane = get_local_id(0);\n\
-             uint ox = get_group_id(0);\n\
-             uint oy = get_group_id(1) * {sg_y}u + get_local_id(1);\n\
-             uint bc16 = get_group_id(2);\n\
-             if (ox >= OUT_W || oy >= OUT_H || bc16 >= batch * C16) return;\n\
-             float sy = clamp(((float)oy + 0.5f) * 0.5f - 0.5f, 0.0f, (float)(IN_H - 1u));\n\
-             float sx = clamp(((float)ox + 0.5f) * 0.5f - 0.5f, 0.0f, (float)(IN_W - 1u));\n\
-             uint y0 = (uint)floor(sy);\n\
-             uint x0 = (uint)floor(sx);\n\
-             uint y1 = min(y0 + 1u, IN_H - 1u);\n\
-             uint x1 = min(x0 + 1u, IN_W - 1u);\n\
-             float wy = sy - (float)y0;\n\
-             float wx = sx - (float)x0;\n\
-             uint low_b = bc16 * (IN_H * IN_W * 16u) + lane;\n\
-             float v00 = (float)low_data[low_b + (y0 * IN_W + x0) * 16u];\n\
-             float v01 = (float)low_data[low_b + (y0 * IN_W + x1) * 16u];\n\
-             float v10 = (float)low_data[low_b + (y1 * IN_W + x0) * 16u];\n\
-             float v11 = (float)low_data[low_b + (y1 * IN_W + x1) * 16u];\n\
-             float up = mix(mix(v00, v01, wx), mix(v10, v11, wx), wy);\n\
-             uint oidx = bc16 * (OUT_H * OUT_W * 16u) + (oy * OUT_W + ox) * 16u + lane;\n\
-             out_data[oidx] = ({s_ty})(up + (float)lat_data[oidx]);\n\
-         }}"
+             tile_program rows(rows = batch * {rows_per_batch}, width = 16) {{\n\
+                 let_int bc16 = row / {out_spatial};\n\
+                 let_int rem = row % {out_spatial};\n\
+                 let_int oy = rem / {out_w};\n\
+                 let_int ox = rem % {out_w};\n\
+                 let_int y0 = select_idx(oy == 0, 0, select_idx(oy >= {}, {}, (oy - 1) / 2));\n\
+                 let_int y1 = select_idx(y0 + 1 < {in_h}, y0 + 1, {});\n\
+                 let_int wy4 = select_idx(oy == 0, 0, select_idx(oy >= {}, 0, select_idx((oy % 2) == 1, 1, 3)));\n\
+                 let_int x0 = select_idx(ox == 0, 0, select_idx(ox >= {}, {}, (ox - 1) / 2));\n\
+                 let_int x1 = select_idx(x0 + 1 < {in_w}, x0 + 1, {});\n\
+                 let_int wx4 = select_idx(ox == 0, 0, select_idx(ox >= {}, 0, select_idx((ox % 2) == 1, 1, 3)));\n\
+                 let wy = float_idx(wy4) * 0.25;\n\
+                 let wx = float_idx(wx4) * 0.25;\n\
+                 let iwy = 1.0 - wy;\n\
+                 let iwx = 1.0 - wx;\n\
+                 let_int low_b = bc16 * {in_hw16};\n\
+                 let_int out_b = row * 16;\n\
+                 store_tile(\n\
+                     out_data,\n\
+                     out_b,\n\
+                     fma(iwy * iwx, load_tile(low_data, low_b + (y0 * {in_w} + x0) * 16),\n\
+                     fma(iwy * wx,  load_tile(low_data, low_b + (y0 * {in_w} + x1) * 16),\n\
+                     fma(wy * iwx,  load_tile(low_data, low_b + (y1 * {in_w} + x0) * 16),\n\
+                     fma(wy * wx,   load_tile(low_data, low_b + (y1 * {in_w} + x1) * 16),\n\
+                         load_tile(lat_data, out_b))))),\n\
+                 );\n\
+             }}\n\
+         }}",
+        out_h - 1,
+        in_h - 1,
+        in_h - 1,
+        out_h - 1,
+        out_w - 1,
+        in_w - 1,
+        in_w - 1,
+        out_w - 1,
     );
-    0
+    let prog = crate::lang::parse_lam_single(&lam)?;
+    let mut emitted = emit_level_zero(&prog, target)?;
+    emitted.launch_grid = [rows_per_batch as u32, 1, 1];
+    emitted.launch_block = [16, 1, 1];
+    Ok(emitted)
 }
 
 /// Lowers 2D DSNT soft-argmax over `fsv16` heatmaps from declarative `.lam` source via
@@ -651,12 +460,14 @@ fn emit_l0_warp_projective_crop_fsv16(
     0
 }
 
+/// Lowers fused `GAP + GMP + 2-layer ReLU MLP` over `fsv16` tensors from declarative `.lam`
+/// `tile_program` via [`emit_level_zero`] (private lane registers, hardware `sub_group_reduce_add`,
+/// zero SLM, zero workgroup barriers, coalesced `fsv16` and `w1` reads).
 #[expect(
     clippy::too_many_arguments,
-    reason = "OpenCL-C fsv16 GapGmpMlp emitter takes explicit bottleneck and MLP dims"
+    reason = "Maps VisionKernelSpec::GapGmpMlp fields into a declarative .lam tile_program"
 )]
-fn emit_l0_gap_gmp_mlp_fsv16(
-    out: &mut String,
+fn emit_l0_gap_gmp_mlp_fsv16_via_tile_program(
     target: &TargetSpec,
     entry: &str,
     in_ch: usize,
@@ -665,78 +476,75 @@ fn emit_l0_gap_gmp_mlp_fsv16(
     hidden: usize,
     out_dim: usize,
     dtype: VisionDType,
-) -> usize {
+) -> anyhow::Result<EmittedKernelSource> {
     let c16_groups = in_ch.div_ceil(16);
-    let wg = in_ch
-        .max(hidden)
-        .max(out_dim)
-        .next_power_of_two()
-        .clamp(32, 256) as u32;
     let feat_dim = in_ch * 2;
     let hw = height * width;
-    let need_f16 = dtype == VisionDType::F16;
-    let s_ty = if need_f16 { "half" } else { "float" };
+    let hw16 = hw * 16;
+    let inv_hw = 1.0_f32 / (hw as f32);
+    let ty = match dtype {
+        VisionDType::F16 => "f16",
+        VisionDType::F32 => "f32",
+    };
 
-    emit_l0_preamble(out, target, entry, need_f16);
+    let mut lam = String::with_capacity(2048);
     let _ = writeln!(
-        out,
-        "__attribute__((reqd_work_group_size({wg}, 1, 1)))\n\
-         kernel void {entry}(\n\
-             global const {s_ty}* restrict in_data,\n\
-             global const {s_ty}* restrict w1_data,\n\
-             global const {s_ty}* restrict b1_data,\n\
-             global const {s_ty}* restrict w2_data,\n\
-             global const {s_ty}* restrict b2_data,\n\
-             global float* restrict out_data,\n\
-             uint batch\n\
+        lam,
+        "kernel {entry}(\n\
+             act in_data: {ty},\n\
+             act w1_data: {ty},\n\
+             act b1_data: {ty},\n\
+             act w2_data: {ty},\n\
+             act b2_data: {ty},\n\
+             out out_data: f32,\n\
+             param batch: u32,\n\
          ) {{\n\
-             const uint IN_CH = {in_ch}u;\n\
-             const uint IN_C16 = {c16_groups}u;\n\
-             const uint HW = {hw}u;\n\
-             const uint FEAT_DIM = {feat_dim}u;\n\
-             const uint HIDDEN = {hidden}u;\n\
-             const uint OUT_DIM = {out_dim}u;\n\
-             local float s_feat[{feat_dim}];\n\
-             local float s_hid[{hidden}];\n\
-             \n\
-             uint b = get_group_id(0);\n\
-             if (b >= batch) return;\n\
-             uint tid = get_local_id(0);\n\
-             if (tid < IN_CH) {{\n\
-                 uint c16 = tid >> 4u;\n\
-                 uint lane = tid & 15u;\n\
-                 uint base = (b * IN_C16 + c16) * (HW * 16u) + lane;\n\
-                 float sum_v = 0.0f;\n\
-                 float max_v = -3.402823466e+38f;\n\
-                 for (uint i = 0u; i < HW; ++i) {{\n\
-                     float v = (float)in_data[base + i * 16u];\n\
-                     sum_v += v;\n\
-                     max_v = fmax(max_v, v);\n\
+             tile_program rows(rows = batch, width = {in_ch}) {{\n\
+                 let mut gap = load_scalar(in_data, (row * {c16_groups} + elem / 16) * {hw16} + elem % 16);\n\
+                 let mut gmp = gap;\n\
+                 for i in 1..{hw} {{\n\
+                     let v = load_scalar(in_data, (row * {c16_groups} + elem / 16) * {hw16} + i * 16 + elem % 16);\n\
+                     gap += v;\n\
+                     gmp = max(gmp, v);\n\
                  }}\n\
-                 s_feat[tid] = sum_v / (float)HW;\n\
-                 s_feat[IN_CH + tid] = max_v;\n\
-             }}\n\
-             barrier(CLK_LOCAL_MEM_FENCE);\n\
-             if (tid < HIDDEN) {{\n\
-                 float acc = (float)b1_data[tid];\n\
-                 uint row = tid * FEAT_DIM;\n\
-                 for (uint i = 0u; i < FEAT_DIM; ++i) {{\n\
-                     acc = fma((float)w1_data[row + i], s_feat[i], acc);\n\
-                 }}\n\
-                 s_hid[tid] = fmax(acc, 0.0f);\n\
-             }}\n\
-             barrier(CLK_LOCAL_MEM_FENCE);\n\
-             if (tid < OUT_DIM) {{\n\
-                 float acc = (float)b2_data[tid];\n\
-                 uint row = tid * HIDDEN;\n\
-                 for (uint i = 0u; i < HIDDEN; ++i) {{\n\
-                     acc = fma((float)w2_data[row + i], s_hid[i], acc);\n\
-                 }}\n\
-                 out_data[b * OUT_DIM + tid] = acc;\n\
-             }}\n\
-         }}"
+                 gap = gap * {inv_hw:.8e};"
     );
-    (feat_dim + hidden) * 4
+
+    let chunk = if out_dim <= 32 { out_dim } else { 16 };
+    let mut o_start = 0usize;
+    while o_start < out_dim {
+        let o_end = (o_start + chunk).min(out_dim);
+        for o in o_start..o_end {
+            let _ = writeln!(lam, "        let mut acc_{o} = load_scalar(b2_data, {o});");
+        }
+        let _ = writeln!(
+            lam,
+            "        for h in 0..{hidden} {{\n\
+                 let hv = relu(load_scalar(b1_data, h) + reduce_sum(gap * load_tile(w1_data, h * {feat_dim}) + gmp * load_tile(w1_data, h * {feat_dim} + {in_ch})));"
+        );
+        for o in o_start..o_end {
+            let _ = writeln!(
+                lam,
+                "            acc_{o} = fma(load_scalar(w2_data, {} + h), hv, acc_{o});",
+                o * hidden
+            );
+        }
+        let _ = writeln!(lam, "        }}");
+        for o in o_start..o_end {
+            let _ = writeln!(
+                lam,
+                "        store_scalar(out_data, row * {out_dim} + {o}, acc_{o});"
+            );
+        }
+        o_start = o_end;
+    }
+
+    let _ = writeln!(lam, "    }}\n}}");
+    let prog = crate::lang::parse_lam_single(&lam)?;
+    let mut emitted = emit_level_zero(&prog, target)?;
+    emitted.launch_grid = [1, 1, 1];
+    emitted.launch_block = [16, 1, 1];
+    Ok(emitted)
 }
 
 fn emit_l0_bgr_to_nv12(

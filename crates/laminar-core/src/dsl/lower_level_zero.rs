@@ -8,7 +8,7 @@
 //! weight tensor executes with coalesced `intel_sub_group_block_read` on Iris Xe and `vmovdqu`
 //! on Raptor Lake-P CPU with zero layout conversion.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use anyhow::bail;
@@ -25,6 +25,357 @@ use crate::{
     },
     target::TargetSpec,
 };
+
+/// Returns `(sg_y, reg_w)` tile dimensions for `fsv16` Level Zero Conv2D lowering.
+#[must_use]
+pub const fn level_zero_conv2d_fsv16_tile(out_height: usize, out_width: usize) -> (u32, u32) {
+    let sg_y = if out_height >= 4 {
+        4
+    } else {
+        out_height as u32
+    };
+    if out_width >= 8 && out_width.is_multiple_of(8) {
+        (sg_y, 8)
+    } else if out_width >= 4 && out_width.is_multiple_of(4) {
+        (sg_y, 4)
+    } else {
+        (sg_y, 1)
+    }
+}
+
+/// Returns `(group_count [gx, gy, gz], group_size [lx, ly, lz])` for dispatching a Level Zero
+/// `fsv16` `ContractGeometry::Conv2d` kernel at runtime `batch`.
+#[must_use]
+pub fn level_zero_conv2d_fsv16_dispatch(
+    out_height: usize,
+    out_width: usize,
+    out_channels: usize,
+    batch: u32,
+) -> ([u32; 3], [u32; 3]) {
+    let batch = batch.max(1);
+    let (sg_y, reg_w) = level_zero_conv2d_fsv16_tile(out_height, out_width);
+    let oc16 = out_channels.div_ceil(16) as u32;
+    let gx = (out_width.max(1) as u32).div_ceil(reg_w);
+    let gy = (out_height.max(1) as u32).div_ceil(sg_y);
+    ([gx, gy, batch * oc16], [16, sg_y, 1])
+}
+
+fn match_fsv16_conv_epilogue(epilogue: Option<&TileExpr>) -> (bool, bool) {
+    fn contains_residual(e: &TileExpr) -> bool {
+        match e {
+            TileExpr::LoadScalar { buf, .. }
+            | TileExpr::LoadTile { buf, .. }
+            | TileExpr::LoadScalarOpt { buf, .. } => buf == "res" || buf == "residual",
+            TileExpr::Unary { operand, .. } | TileExpr::Mean(operand) => contains_residual(operand),
+            TileExpr::Binary { lhs, rhs, .. } => contains_residual(lhs) || contains_residual(rhs),
+            TileExpr::Fma { a, b, c } => {
+                contains_residual(a) || contains_residual(b) || contains_residual(c)
+            }
+            TileExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                contains_residual(cond)
+                    || contains_residual(then_val)
+                    || contains_residual(else_val)
+            }
+            TileExpr::Macro { .. } => contains_residual(&e.desugar()),
+            _ => false,
+        }
+    }
+    let Some(expr) = epilogue else {
+        return (false, false);
+    };
+    let expanded = expr.desugar();
+    let has_relu = matches!(
+        &expanded,
+        TileExpr::Binary {
+            op: TileBinaryOp::Max,
+            rhs,
+            ..
+        } if matches!(rhs.as_ref(), TileExpr::ConstF32(v) if *v == 0.0)
+    );
+    (has_relu, contains_residual(&expanded))
+}
+
+/// Lowers a declarative `.lam` `ContractGeometry::Conv2d` [`KernelProgram`] into Intel Level Zero
+/// OpenCL-C 2.0 `fsv16` layout (`intel_reqd_sub_group_size(16)`, `K4`-vectorized weights,
+/// `sub_group_broadcast`, zero register spills on Gen12 Iris Xe).
+#[expect(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    reason = "Lowers declarative Contract(Conv2d) into K4-vectorized fsv16 sub_group_broadcast OpenCL-C"
+)]
+pub fn emit_level_zero_conv2d_fsv16(
+    program: &KernelProgram,
+    target: &TargetSpec,
+    accumulate_f32: bool,
+) -> anyhow::Result<EmittedKernelSource> {
+    let KernelBody::Contract(spec) = &program.body else {
+        bail!(
+            "emit_level_zero_conv2d_fsv16 requires a Contract(Conv2d) program, got {:?}",
+            program.body
+        );
+    };
+    let ContractGeometry::Conv2d {
+        in_ch,
+        out_ch,
+        in_h,
+        in_w,
+        kernel_h,
+        kernel_w,
+        stride,
+        pad,
+        ..
+    } = spec.geometry
+    else {
+        bail!(
+            "emit_level_zero_conv2d_fsv16 requires ContractGeometry::Conv2d, got {}",
+            spec.geometry.keyword()
+        );
+    };
+    anyhow::ensure!(
+        kernel_h == kernel_w && (kernel_h == 1 || kernel_h == 3),
+        "emit_level_zero_conv2d_fsv16 supports 1x1 or 3x3 kernels, got {kernel_h}x{kernel_w}"
+    );
+    let kernel_size = kernel_h;
+    let entry_symbol = program
+        .entry_symbol
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&program.name)
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+
+    let (relu, has_residual) = match_fsv16_conv_epilogue(spec.epilogue.as_ref());
+    let in_c16 = in_ch.div_ceil(16);
+    let out_c16 = out_ch.div_ceil(16);
+    let out_h = (in_h + 2 * pad - kernel_size) / stride + 1;
+    let out_w = (in_w + 2 * pad - kernel_size) / stride + 1;
+    let (sg_y, reg_w) = level_zero_conv2d_fsv16_tile(out_h, out_w);
+    let (launch_grid, launch_block) = level_zero_conv2d_fsv16_dispatch(out_h, out_w, out_ch, 1);
+    let rw = reg_w as usize;
+
+    let need_f16 = spec.act_enc == QuantEncoding::F16;
+    let use_f16_acc = need_f16 && !accumulate_f32;
+    let s_ty = if need_f16 { "half" } else { "float" };
+    let v4_ty = if need_f16 { "half4" } else { "float4" };
+    let acc_s = if use_f16_acc { "half" } else { "float" };
+    let acc_v4 = if use_f16_acc { "half4" } else { "float4" };
+    let cast_s = if use_f16_acc {
+        "(half)"
+    } else if need_f16 {
+        "(float)"
+    } else {
+        ""
+    };
+    let cast_v4 = if use_f16_acc {
+        ""
+    } else if need_f16 {
+        "convert_float4"
+    } else {
+        ""
+    };
+    let k_per_blk = if in_c16 == 1 { in_ch } else { 16 };
+    let k4_per_blk = k_per_blk.div_ceil(4);
+
+    let mut out = String::with_capacity(4096);
+    emit_opencl_preamble(&mut out, target, &entry_symbol, need_f16);
+
+    let res_arg = if has_residual {
+        format!("    global const {s_ty}* restrict res_data,\n")
+    } else {
+        String::new()
+    };
+
+    let _ = writeln!(
+        out,
+        "__attribute__((intel_reqd_sub_group_size(16)))\n\
+         __attribute__((reqd_work_group_size(16, {sg_y}, 1)))\n\
+         kernel void {entry_symbol}(\n\
+             global const {s_ty}* restrict in_data,\n\
+             global const {v4_ty}* restrict w_v4,\n\
+             global const {s_ty}* restrict b_data,\n\
+         {res_arg}\
+             global {s_ty}* restrict out_data,\n\
+             uint batch\n\
+         ) {{\n\
+             const uint IN_C16 = {in_c16}u;\n\
+             const uint OUT_C16 = {out_c16}u;\n\
+             const uint IN_H = {in_h}u;\n\
+             const uint IN_W = {in_w}u;\n\
+             const uint IN_ROW = {}u;\n\
+             const uint IN_PLANE = {}u;\n\
+             const uint IN_IMG = {}u;\n\
+             const uint OUT_H = {out_h}u;\n\
+             const uint OUT_W = {out_w}u;\n\
+             const uint OUT_ROW = {}u;\n\
+             const uint OUT_PLANE = {}u;\n\
+             const uint OUT_IMG = {}u;\n\
+             \n\
+             uint lane = get_local_id(0);\n\
+             uint ox0 = get_group_id(0) * {reg_w}u;\n\
+             uint oy = get_group_id(1) * {sg_y}u + get_local_id(1);\n\
+             uint gz = get_group_id(2);\n\
+             uint b = gz / OUT_C16;\n\
+             uint oc16 = gz - b * OUT_C16;\n\
+             if (b >= batch || oy >= OUT_H || ox0 >= OUT_W) return;\n\
+             {acc_s} bias_v = {cast_s}b_data[oc16 * 16u + lane];",
+        in_w * 16,
+        in_h * in_w * 16,
+        in_c16 * in_h * in_w * 16,
+        out_w * 16,
+        out_h * out_w * 16,
+        out_c16 * out_h * out_w * 16,
+    );
+
+    for p in 0..rw {
+        let _ = writeln!(out, "    {acc_s} acc_{p} = bias_v;");
+    }
+    let _ = writeln!(out, "    uint in_b = b * IN_IMG;");
+
+    if kernel_size == 3 {
+        let patch_w = (rw - 1) * stride + 3;
+        let _ = writeln!(out, "    int ix0 = (int)(ox0 * {stride}u) - {pad};");
+        for px in 0..patch_w {
+            let _ = writeln!(
+                out,
+                "    int ix_{px} = ix0 + {px};\n\
+                     bool xok_{px} = (ix_{px} >= 0 && ix_{px} < (int)IN_W);\n\
+                     uint xoff_{px} = xok_{px} ? (uint)ix_{px} * 16u + lane : 0u;"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "    uint w_base = oc16 * (IN_C16 * 9u * 64u) + lane;\n\
+                 for (uint ic16 = 0u; ic16 < IN_C16; ++ic16) {{\n\
+                     uint in_c = in_b + ic16 * IN_PLANE;\n\
+                     for (uint ky = 0u; ky < 3u; ++ky) {{\n\
+                         int iy = (int)(oy * {stride}u + ky) - {pad};\n\
+                         if (iy >= 0 && iy < (int)IN_H) {{\n\
+                             uint row = in_c + (uint)iy * IN_ROW;"
+        );
+        for px in 0..patch_w {
+            let _ = writeln!(
+                out,
+                "                {acc_s} r{px} = xok_{px} ? {cast_s}in_data[row + xoff_{px}] : ({acc_s})0.0f;"
+            );
+        }
+        let _ = writeln!(out, "                uint wk = w_base + ky * (3u * 64u);");
+        for kx in 0..3 {
+            for k4 in 0..k4_per_blk {
+                let w_off = kx * 64 + k4 * 16;
+                let _ = writeln!(
+                    out,
+                    "                {{ {acc_v4} wv = {cast_v4}(w_v4[wk + {w_off}u]);"
+                );
+                for (sub, comp) in ["x", "y", "z", "w"].iter().enumerate() {
+                    let k = k4 * 4 + sub;
+                    if k >= k_per_blk {
+                        break;
+                    }
+                    for p in 0..rw {
+                        let px = p * stride + kx;
+                        let _ = writeln!(
+                            out,
+                            "                    acc_{p} = fma(sub_group_broadcast(r{px}, {k}u), wv.{comp}, acc_{p});"
+                        );
+                    }
+                }
+                let _ = writeln!(out, "                }}");
+            }
+        }
+        let _ = writeln!(
+            out,
+            "            }}\n\
+                     }}\n\
+                     w_base += 9u * 64u;\n\
+                 }}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "    uint in_row_off = (oy * {stride}u) * IN_ROW;\n\
+                 uint w_base = oc16 * (IN_C16 * 64u) + lane;\n\
+                 for (uint ic16 = 0u; ic16 < IN_C16; ++ic16) {{\n\
+                     uint row = in_b + ic16 * IN_PLANE + in_row_off;"
+        );
+        for p in 0..rw {
+            let _ = writeln!(
+                out,
+                "        {acc_s} r{p} = {cast_s}in_data[row + ((ox0 + {p}u) * {stride}u) * 16u + lane];"
+            );
+        }
+        for k4 in 0..k4_per_blk {
+            let w_off = k4 * 16;
+            let _ = writeln!(
+                out,
+                "        {{ {acc_v4} wv = {cast_v4}(w_v4[w_base + {w_off}u]);"
+            );
+            for (sub, comp) in ["x", "y", "z", "w"].iter().enumerate() {
+                let k = k4 * 4 + sub;
+                if k >= k_per_blk {
+                    break;
+                }
+                for p in 0..rw {
+                    let _ = writeln!(
+                        out,
+                        "            acc_{p} = fma(sub_group_broadcast(r{p}, {k}u), wv.{comp}, acc_{p});"
+                    );
+                }
+            }
+            let _ = writeln!(out, "        }}");
+        }
+        let _ = writeln!(
+            out,
+            "        w_base += 64u;\n\
+                 }}"
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "    uint out_row = b * OUT_IMG + oc16 * OUT_PLANE + oy * OUT_ROW + ox0 * 16u + lane;"
+    );
+    for p in 0..rw {
+        let pix_off = p * 16;
+        if has_residual {
+            let _ = writeln!(
+                out,
+                "    acc_{p} += {cast_s}res_data[out_row + {pix_off}u];"
+            );
+        }
+        if relu {
+            let _ = writeln!(out, "    acc_{p} = fmax(acc_{p}, ({acc_s})0.0f);");
+        }
+        let _ = writeln!(out, "    out_data[out_row + {pix_off}u] = ({s_ty})acc_{p};");
+    }
+    let _ = writeln!(out, "}}");
+
+    Ok(EmittedKernelSource {
+        program_name: program.name.clone(),
+        arch: TargetArch::VulkanCoopMat,
+        file_ext: "cl".to_owned(),
+        entry_symbol,
+        source: out,
+        compile_flags: vec![
+            "-cl-std=CL2.0".to_owned(),
+            "-cl-ext=+cl_khr_fp16,+cl_intel_subgroups,+cl_intel_subgroups_short".to_owned(),
+        ],
+        launch_grid,
+        launch_block,
+        dynamic_smem_bytes: 0,
+        pdl_safe: true,
+    })
+}
 
 /// Returns `(group_count [gx, gy, gz], group_size [lx, ly, lz])` for dispatching a Level Zero
 /// `ContractGeometry::Conv2d` kernel at runtime `(out_height, out_width, out_channels)`.
@@ -73,9 +424,7 @@ pub fn emit_level_zero(
 
     let mut src = String::with_capacity(4096);
     let (launch_grid, launch_block) = match &program.body {
-        KernelBody::Contract(spec) => {
-            emit_l0_contract(&mut src, &entry_symbol, spec, target)?
-        }
+        KernelBody::Contract(spec) => emit_l0_contract(&mut src, &entry_symbol, spec, target)?,
         KernelBody::TileProgram(spec) => {
             emit_l0_tile_program(&mut src, &entry_symbol, spec, target)?
         }
@@ -542,7 +891,10 @@ fn emit_ocl_idx(idx: &IndexExpr, row_c: &str, group_c: &str, elem_c: &str) -> St
         IndexExpr::Elem => format!("(long)({elem_c})"),
         IndexExpr::GridRows | IndexExpr::GridGroups => "1L".to_owned(),
         IndexExpr::LoadInt { buf, index } => {
-            format!("(long)({buf}[{}])", emit_ocl_idx(index, row_c, group_c, elem_c))
+            format!(
+                "(long)({buf}[{}])",
+                emit_ocl_idx(index, row_c, group_c, elem_c)
+            )
         }
         IndexExpr::LoadPtrInt { .. } => "0L".to_owned(),
         IndexExpr::Add(a, b) => format!(
@@ -576,7 +928,7 @@ fn emit_ocl_idx(idx: &IndexExpr, row_c: &str, group_c: &str, elem_c: &str) -> St
             else_val,
         } => format!(
             "(({}) ? ({}) : ({}))",
-            emit_ocl_cond(cond),
+            emit_ocl_cond(cond, row_c, group_c, elem_c),
             emit_ocl_idx(then_val, row_c, group_c, elem_c),
             emit_ocl_idx(else_val, row_c, group_c, elem_c)
         ),
@@ -629,11 +981,14 @@ fn emit_l0_tile_program(
         TileDomain::RowParallel { rows, width } | TileDomain::WarpRowParallel { rows, width } => {
             (rows, width)
         }
-        other => bail!("emit_level_zero TileProgram currently supports RowParallel/WarpRowParallel, got {other:?}"),
+        other => bail!(
+            "emit_level_zero TileProgram currently supports RowParallel/WarpRowParallel, got {other:?}"
+        ),
     };
 
     let rows_c = emit_ocl_idx(rows_idx, "0", "0", "0");
     let width_c = emit_ocl_idx(width_idx, "0", "0", "0");
+    let static_width = width_idx.eval_const().and_then(|v| usize::try_from(v).ok());
 
     let _ = writeln!(
         out,
@@ -648,9 +1003,11 @@ fn emit_l0_tile_program(
         sig.join(",\n    ")
     );
 
-    // Track tile expressions by rematerializing them symbolically at each element `_e`, and hoist
-    // every `Reduce` / `Mean` into a hardware `sub_group_reduce_*` scalar pass (zero SLM!).
+    // Track immutable tile expressions symbolically and materialize mutable tile variables into
+    // private per-lane registers (`float _t_<name>[ceil(W/16)]`), hoisting every `Reduce`/`Mean`
+    // into a hardware `sub_group_reduce_*` scalar pass (zero SLM, zero workgroup barriers!).
     let mut tile_exprs: BTreeMap<String, TileExpr> = BTreeMap::new();
+    let mut mat_tiles: BTreeSet<String> = BTreeSet::new();
     let mut scalar_vars: BTreeMap<String, String> = BTreeMap::new();
     let mut red_id = 0usize;
 
@@ -660,8 +1017,10 @@ fn emit_l0_tile_program(
         "    ",
         &spec.stmts,
         spec,
+        static_width,
         &kinds,
         &mut tile_exprs,
+        &mut mat_tiles,
         &mut scalar_vars,
         &mut red_id,
     )?;
@@ -678,40 +1037,138 @@ fn emit_l0_tile_program(
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "Recursive TileProgram -> OpenCL-C statement emitter tracking symbolic tiles and hoisted subgroup reductions"
+    reason = "Recursive TileProgram -> OpenCL-C statement emitter tracking symbolic/materialized tiles and hoisted subgroup reductions"
 )]
 fn emit_ocl_tile_stmts(
     out: &mut String,
     indent: &str,
     stmts: &[TileStmt],
     spec: &TileProgramSpec,
+    static_width: Option<usize>,
     kinds: &BTreeMap<String, ValueKind>,
     tile_exprs: &mut BTreeMap<String, TileExpr>,
+    mat_tiles: &mut BTreeSet<String>,
     scalar_vars: &mut BTreeMap<String, String>,
     red_id: &mut usize,
 ) -> anyhow::Result<()> {
     for stmt in stmts {
         match stmt {
+            TileStmt::LetInt {
+                name,
+                mutable,
+                expr,
+            } => {
+                let cq = if *mutable { "" } else { "const " };
+                let rhs = emit_ocl_idx(expr, "row", "0", "0");
+                let _ = writeln!(out, "{indent}{cq}long {name} = {rhs};");
+            }
+            TileStmt::AssignInt { name, expr } => {
+                let rhs = emit_ocl_idx(expr, "row", "0", "0");
+                let _ = writeln!(out, "{indent}{name} = {rhs};");
+            }
             TileStmt::Let {
                 name,
                 mutable,
                 expr,
             } => {
                 let desugared = inline_tile_expr(&expr.desugar(), tile_exprs);
-                let rewritten = hoist_ocl_reductions(out, indent, &desugared, scalar_vars, red_id);
+                let rewritten = hoist_ocl_reductions(
+                    out,
+                    indent,
+                    &desugared,
+                    static_width,
+                    mat_tiles,
+                    scalar_vars,
+                    red_id,
+                );
                 if kinds.get(name).copied() == Some(ValueKind::Tile) {
-                    tile_exprs.insert(name.clone(), rewritten);
+                    if *mutable {
+                        let Some(w) = static_width.filter(|&w| w > 0 && w <= 512) else {
+                            bail!(
+                                "emit_level_zero mutable tile `{name}` requires compile-time width in 1..=512, got {static_width:?}"
+                            );
+                        };
+                        let slots = w.div_ceil(16);
+                        let val_c = emit_ocl_tile_expr(&rewritten, mat_tiles, scalar_vars, "_e");
+                        if w == 16 {
+                            let _ = writeln!(
+                                out,
+                                "{indent}float _t_{name}[1];\n\
+                                 {indent}{{ const long _e = _lane; _t_{name}[0] = {val_c}; }}"
+                            );
+                        } else if w.is_multiple_of(16) {
+                            let _ = writeln!(
+                                out,
+                                "{indent}float _t_{name}[{slots}];\n\
+                                 {indent}for (long _s = 0L; _s < {slots}L; ++_s) {{\n\
+                                 {indent}    const long _e = (_s << 4L) + _lane;\n\
+                                 {indent}    _t_{name}[_s] = {val_c};\n\
+                                 {indent}}}"
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "{indent}float _t_{name}[{slots}];\n\
+                                 {indent}for (long _s = 0L; _s < {slots}L; ++_s) {{\n\
+                                 {indent}    const long _e = (_s << 4L) + _lane;\n\
+                                 {indent}    if (_e < _width) _t_{name}[_s] = {val_c};\n\
+                                 {indent}}}"
+                            );
+                        }
+                        tile_exprs.remove(name);
+                        mat_tiles.insert(name.clone());
+                    } else {
+                        tile_exprs.insert(name.clone(), rewritten);
+                    }
                 } else {
                     let cq = if *mutable { "" } else { "const " };
-                    let rhs = emit_ocl_tile_expr(&rewritten, scalar_vars, "0");
+                    let rhs = emit_ocl_tile_expr(&rewritten, mat_tiles, scalar_vars, "0");
                     let _ = writeln!(out, "{indent}{cq}float {name} = {rhs};");
                     scalar_vars.insert(name.clone(), name.clone());
                 }
             }
             TileStmt::Assign { name, expr, op } => {
                 let desugared = inline_tile_expr(&expr.desugar(), tile_exprs);
-                let rewritten = hoist_ocl_reductions(out, indent, &desugared, scalar_vars, red_id);
-                if kinds.get(name).copied() == Some(ValueKind::Tile) {
+                let rewritten = hoist_ocl_reductions(
+                    out,
+                    indent,
+                    &desugared,
+                    static_width,
+                    mat_tiles,
+                    scalar_vars,
+                    red_id,
+                );
+                let sym_op = match op {
+                    TileStoreOp::Assign => "=",
+                    TileStoreOp::AddAssign => "+=",
+                };
+                if mat_tiles.contains(name) {
+                    let w = static_width.unwrap_or(16);
+                    let slots = w.div_ceil(16);
+                    let val_c = emit_ocl_tile_expr(&rewritten, mat_tiles, scalar_vars, "_e");
+                    if w == 16 {
+                        let _ = writeln!(
+                            out,
+                            "{indent}{{ const long _e = _lane; _t_{name}[0] {sym_op} {val_c}; }}"
+                        );
+                    } else if w.is_multiple_of(16) {
+                        let _ = writeln!(
+                            out,
+                            "{indent}for (long _s = 0L; _s < {slots}L; ++_s) {{\n\
+                             {indent}    const long _e = (_s << 4L) + _lane;\n\
+                             {indent}    _t_{name}[_s] {sym_op} {val_c};\n\
+                             {indent}}}"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "{indent}for (long _s = 0L; _s < {slots}L; ++_s) {{\n\
+                             {indent}    const long _e = (_s << 4L) + _lane;\n\
+                             {indent}    if (_e < _width) _t_{name}[_s] {sym_op} {val_c};\n\
+                             {indent}}}"
+                        );
+                    }
+                } else if kinds.get(name).copied() == Some(ValueKind::Tile) {
                     let next = match op {
                         TileStoreOp::Assign => rewritten,
                         TileStoreOp::AddAssign => {
@@ -728,11 +1185,7 @@ fn emit_ocl_tile_stmts(
                     };
                     tile_exprs.insert(name.clone(), next);
                 } else {
-                    let rhs = emit_ocl_tile_expr(&rewritten, scalar_vars, "0");
-                    let sym_op = match op {
-                        TileStoreOp::Assign => "=",
-                        TileStoreOp::AddAssign => "+=",
-                    };
+                    let rhs = emit_ocl_tile_expr(&rewritten, mat_tiles, scalar_vars, "0");
                     let _ = writeln!(out, "{indent}{name} {sym_op} {rhs};");
                 }
             }
@@ -746,20 +1199,35 @@ fn emit_ocl_tile_stmts(
                     continue;
                 };
                 let desugared = inline_tile_expr(&value.desugar(), tile_exprs);
-                let rewritten = hoist_ocl_reductions(out, indent, &desugared, scalar_vars, red_id);
+                let rewritten = hoist_ocl_reductions(
+                    out,
+                    indent,
+                    &desugared,
+                    static_width,
+                    mat_tiles,
+                    scalar_vars,
+                    red_id,
+                );
                 let idx_c = format!("({}) + _e", emit_ocl_idx(base, "row", "0", "_e"));
-                let val_c = emit_ocl_tile_expr(&rewritten, scalar_vars, "_e");
+                let val_c = emit_ocl_tile_expr(&rewritten, mat_tiles, scalar_vars, "_e");
                 let final_v = match op {
                     TileStoreOp::Assign => val_c,
                     TileStoreOp::AddAssign => format!("((float)({buf}[{idx_c}]) + ({val_c}))"),
                 };
                 let st = ocl_cast_store(&final_v, enc);
-                let _ = writeln!(
-                    out,
-                    "{indent}for (long _e = _lane; _e < _width; _e += 16L) {{\n\
-                     {indent}    {buf}[{idx_c}] = {st};\n\
-                     {indent}}}"
-                );
+                if static_width == Some(16) {
+                    let _ = writeln!(
+                        out,
+                        "{indent}{{ const long _e = _lane; {buf}[{idx_c}] = {st}; }}"
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "{indent}for (long _e = _lane; _e < _width; _e += 16L) {{\n\
+                         {indent}    {buf}[{idx_c}] = {st};\n\
+                         {indent}}}"
+                    );
+                }
             }
             TileStmt::StoreScalar {
                 buf,
@@ -771,9 +1239,17 @@ fn emit_ocl_tile_stmts(
                     continue;
                 };
                 let desugared = inline_tile_expr(&value.desugar(), tile_exprs);
-                let rewritten = hoist_ocl_reductions(out, indent, &desugared, scalar_vars, red_id);
+                let rewritten = hoist_ocl_reductions(
+                    out,
+                    indent,
+                    &desugared,
+                    static_width,
+                    mat_tiles,
+                    scalar_vars,
+                    red_id,
+                );
                 let idx_c = emit_ocl_idx(index, "row", "0", "0");
-                let val_c = emit_ocl_tile_expr(&rewritten, scalar_vars, "0");
+                let val_c = emit_ocl_tile_expr(&rewritten, mat_tiles, scalar_vars, "0");
                 let final_v = match op {
                     TileStoreOp::Assign => val_c,
                     TileStoreOp::AddAssign => format!("((float)({buf}[{idx_c}]) + ({val_c}))"),
@@ -786,34 +1262,73 @@ fn emit_ocl_tile_stmts(
                      {indent}}}"
                 );
             }
+            TileStmt::ForUnroll {
+                var,
+                start,
+                bound,
+                body,
+            } => {
+                let start_c = start
+                    .as_ref()
+                    .map_or_else(|| "0L".to_owned(), |s| emit_ocl_idx(s, "row", "0", "0"));
+                let bound_c = emit_ocl_idx(bound, "row", "0", "0");
+                let _ = writeln!(
+                    out,
+                    "{indent}for (long {var} = {start_c}; {var} < {bound_c}; ++{var}) {{"
+                );
+                let inner = format!("{indent}    ");
+                let mut inner_tiles = tile_exprs.clone();
+                let mut inner_scalars = scalar_vars.clone();
+                emit_ocl_tile_stmts(
+                    out,
+                    &inner,
+                    body,
+                    spec,
+                    static_width,
+                    kinds,
+                    &mut inner_tiles,
+                    mat_tiles,
+                    &mut inner_scalars,
+                    red_id,
+                )?;
+                let _ = writeln!(out, "{indent}}}");
+            }
             TileStmt::If {
                 cond,
                 then_body,
                 else_body,
             } => {
-                let cond_c = emit_ocl_cond(cond);
+                let cond_c = emit_ocl_cond(cond, "row", "0", "0");
                 let _ = writeln!(out, "{indent}if ({cond_c}) {{");
                 let inner = format!("{indent}    ");
+                let mut then_tiles = tile_exprs.clone();
+                let mut then_scalars = scalar_vars.clone();
                 emit_ocl_tile_stmts(
                     out,
                     &inner,
                     then_body,
                     spec,
+                    static_width,
                     kinds,
-                    tile_exprs,
-                    scalar_vars,
+                    &mut then_tiles,
+                    mat_tiles,
+                    &mut then_scalars,
                     red_id,
                 )?;
                 if !else_body.is_empty() {
                     let _ = writeln!(out, "{indent}}} else {{");
+                    let mut else_tiles = tile_exprs.clone();
+                    let mut else_scalars = scalar_vars.clone();
                     emit_ocl_tile_stmts(
                         out,
                         &inner,
                         else_body,
                         spec,
+                        static_width,
                         kinds,
-                        tile_exprs,
-                        scalar_vars,
+                        &mut else_tiles,
+                        mat_tiles,
+                        &mut else_scalars,
                         red_id,
                     )?;
                 }
@@ -837,7 +1352,7 @@ fn ocl_cast_store(val: &str, enc: QuantEncoding) -> String {
     }
 }
 
-fn emit_ocl_cond(cond: &IndexCond) -> String {
+fn emit_ocl_cond(cond: &IndexCond, row_c: &str, group_c: &str, elem_c: &str) -> String {
     match cond {
         IndexCond::NonNull(b) => format!("({b} != 0)"),
         IndexCond::Cmp { op, lhs, rhs } => {
@@ -851,12 +1366,20 @@ fn emit_ocl_cond(cond: &IndexCond) -> String {
             };
             format!(
                 "({} {sym} {})",
-                emit_ocl_idx(lhs, "row", "0", "0"),
-                emit_ocl_idx(rhs, "row", "0", "0")
+                emit_ocl_idx(lhs, row_c, group_c, elem_c),
+                emit_ocl_idx(rhs, row_c, group_c, elem_c)
             )
         }
-        IndexCond::And(a, b) => format!("({} && {})", emit_ocl_cond(a), emit_ocl_cond(b)),
-        IndexCond::Or(a, b) => format!("({} || {})", emit_ocl_cond(a), emit_ocl_cond(b)),
+        IndexCond::And(a, b) => format!(
+            "({} && {})",
+            emit_ocl_cond(a, row_c, group_c, elem_c),
+            emit_ocl_cond(b, row_c, group_c, elem_c)
+        ),
+        IndexCond::Or(a, b) => format!(
+            "({} || {})",
+            emit_ocl_cond(a, row_c, group_c, elem_c),
+            emit_ocl_cond(b, row_c, group_c, elem_c)
+        ),
     }
 }
 
@@ -893,9 +1416,7 @@ fn inline_tile_expr(expr: &TileExpr, tile_exprs: &BTreeMap<String, TileExpr>) ->
             kind: *kind,
             expr: Box::new(inline_tile_expr(expr, tile_exprs)),
         },
-        TileExpr::Mean(operand) => {
-            TileExpr::Mean(Box::new(inline_tile_expr(operand, tile_exprs)))
-        }
+        TileExpr::Mean(operand) => TileExpr::Mean(Box::new(inline_tile_expr(operand, tile_exprs))),
         TileExpr::Macro { .. } => inline_tile_expr(&expr.desugar(), tile_exprs),
         other => other.clone(),
     }
@@ -909,16 +1430,26 @@ fn hoist_ocl_reductions(
     out: &mut String,
     indent: &str,
     expr: &TileExpr,
+    static_width: Option<usize>,
+    mat_tiles: &BTreeSet<String>,
     scalar_vars: &mut BTreeMap<String, String>,
     red_id: &mut usize,
 ) -> TileExpr {
     match expr {
         TileExpr::Reduce { kind, expr } => {
-            let inner = hoist_ocl_reductions(out, indent, expr, scalar_vars, red_id);
+            let inner = hoist_ocl_reductions(
+                out,
+                indent,
+                expr,
+                static_width,
+                mat_tiles,
+                scalar_vars,
+                red_id,
+            );
             let id = *red_id;
             *red_id += 1;
             let var_name = format!("_sg_red_{id}");
-            let body_c = emit_ocl_tile_expr(&inner, scalar_vars, "_e");
+            let body_c = emit_ocl_tile_expr(&inner, mat_tiles, scalar_vars, "_e");
             let (init_v, comb_stmt, sg_fn) = match kind {
                 TileReduceKind::Sum => (
                     "0.0f",
@@ -936,14 +1467,34 @@ fn hoist_ocl_reductions(
                     "sub_group_reduce_min",
                 ),
             };
-            let _ = writeln!(
-                out,
-                "{indent}float _part_{id} = {init_v};\n\
-                 {indent}for (long _e = _lane; _e < _width; _e += 16L) {{\n\
-                 {indent}    {comb_stmt}\n\
-                 {indent}}}\n\
-                 {indent}const float {var_name} = {sg_fn}(_part_{id});"
-            );
+            if static_width == Some(16) {
+                let _ = writeln!(
+                    out,
+                    "{indent}float _part_{id} = {init_v};\n\
+                     {indent}{{ const long _e = _lane; {comb_stmt} }}\n\
+                     {indent}const float {var_name} = {sg_fn}(_part_{id});"
+                );
+            } else if let Some(w) = static_width.filter(|&w| w > 0 && w.is_multiple_of(16)) {
+                let slots = w / 16;
+                let _ = writeln!(
+                    out,
+                    "{indent}float _part_{id} = {init_v};\n\
+                     {indent}for (long _s = 0L; _s < {slots}L; ++_s) {{\n\
+                     {indent}    const long _e = (_s << 4L) + _lane;\n\
+                     {indent}    {comb_stmt}\n\
+                     {indent}}}\n\
+                     {indent}const float {var_name} = {sg_fn}(_part_{id});"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{indent}float _part_{id} = {init_v};\n\
+                     {indent}for (long _e = _lane; _e < _width; _e += 16L) {{\n\
+                     {indent}    {comb_stmt}\n\
+                     {indent}}}\n\
+                     {indent}const float {var_name} = {sg_fn}(_part_{id});"
+                );
+            }
             scalar_vars.insert(var_name.clone(), var_name.clone());
             TileExpr::Var(var_name)
         }
@@ -955,13 +1506,15 @@ fn hoist_ocl_reductions(
                     kind: TileReduceKind::Sum,
                     expr: operand.clone(),
                 },
+                static_width,
+                mat_tiles,
                 scalar_vars,
                 red_id,
             );
             let id = *red_id;
             *red_id += 1;
             let var_name = format!("_sg_mean_{id}");
-            let sum_c = emit_ocl_tile_expr(&sum_e, scalar_vars, "0");
+            let sum_c = emit_ocl_tile_expr(&sum_e, mat_tiles, scalar_vars, "0");
             let _ = writeln!(
                 out,
                 "{indent}const float {var_name} = ({sum_c}) / (float)_width;"
@@ -975,30 +1528,82 @@ fn hoist_ocl_reductions(
                 out,
                 indent,
                 operand,
+                static_width,
+                mat_tiles,
                 scalar_vars,
                 red_id,
             )),
         },
         TileExpr::Binary { op, lhs, rhs } => TileExpr::Binary {
             op: *op,
-            lhs: Box::new(hoist_ocl_reductions(out, indent, lhs, scalar_vars, red_id)),
-            rhs: Box::new(hoist_ocl_reductions(out, indent, rhs, scalar_vars, red_id)),
+            lhs: Box::new(hoist_ocl_reductions(
+                out,
+                indent,
+                lhs,
+                static_width,
+                mat_tiles,
+                scalar_vars,
+                red_id,
+            )),
+            rhs: Box::new(hoist_ocl_reductions(
+                out,
+                indent,
+                rhs,
+                static_width,
+                mat_tiles,
+                scalar_vars,
+                red_id,
+            )),
         },
         TileExpr::Fma { a, b, c } => TileExpr::Fma {
-            a: Box::new(hoist_ocl_reductions(out, indent, a, scalar_vars, red_id)),
-            b: Box::new(hoist_ocl_reductions(out, indent, b, scalar_vars, red_id)),
-            c: Box::new(hoist_ocl_reductions(out, indent, c, scalar_vars, red_id)),
+            a: Box::new(hoist_ocl_reductions(
+                out,
+                indent,
+                a,
+                static_width,
+                mat_tiles,
+                scalar_vars,
+                red_id,
+            )),
+            b: Box::new(hoist_ocl_reductions(
+                out,
+                indent,
+                b,
+                static_width,
+                mat_tiles,
+                scalar_vars,
+                red_id,
+            )),
+            c: Box::new(hoist_ocl_reductions(
+                out,
+                indent,
+                c,
+                static_width,
+                mat_tiles,
+                scalar_vars,
+                red_id,
+            )),
         },
         TileExpr::Select {
             cond,
             then_val,
             else_val,
         } => TileExpr::Select {
-            cond: Box::new(hoist_ocl_reductions(out, indent, cond, scalar_vars, red_id)),
+            cond: Box::new(hoist_ocl_reductions(
+                out,
+                indent,
+                cond,
+                static_width,
+                mat_tiles,
+                scalar_vars,
+                red_id,
+            )),
             then_val: Box::new(hoist_ocl_reductions(
                 out,
                 indent,
                 then_val,
+                static_width,
+                mat_tiles,
                 scalar_vars,
                 red_id,
             )),
@@ -1006,27 +1611,42 @@ fn hoist_ocl_reductions(
                 out,
                 indent,
                 else_val,
+                static_width,
+                mat_tiles,
                 scalar_vars,
                 red_id,
             )),
         },
-        TileExpr::Macro { .. } => {
-            hoist_ocl_reductions(out, indent, &expr.desugar(), scalar_vars, red_id)
-        }
+        TileExpr::Macro { .. } => hoist_ocl_reductions(
+            out,
+            indent,
+            &expr.desugar(),
+            static_width,
+            mat_tiles,
+            scalar_vars,
+            red_id,
+        ),
         other => other.clone(),
     }
 }
 
 fn emit_ocl_tile_expr(
     expr: &TileExpr,
+    mat_tiles: &BTreeSet<String>,
     scalar_vars: &BTreeMap<String, String>,
     elem_c: &str,
 ) -> String {
     match expr {
-        TileExpr::Var(n) => scalar_vars
-            .get(n)
-            .cloned()
-            .unwrap_or_else(|| format!("(float)({n})")),
+        TileExpr::Var(n) => {
+            if mat_tiles.contains(n) {
+                format!("_t_{n}[({elem_c}) >> 4L]")
+            } else {
+                scalar_vars
+                    .get(n)
+                    .cloned()
+                    .unwrap_or_else(|| format!("(float)({n})"))
+            }
+        }
         TileExpr::Param(n) => format!("(float)({n})"),
         TileExpr::LoadTile { buf, base } => {
             let idx = format!("({}) + {elem_c}", emit_ocl_idx(base, "row", "0", elem_c));
@@ -1042,7 +1662,7 @@ fn emit_ocl_tile_expr(
             default,
         } => {
             let idx = emit_ocl_idx(index, "row", "0", elem_c);
-            let def = emit_ocl_tile_expr(default, scalar_vars, elem_c);
+            let def = emit_ocl_tile_expr(default, mat_tiles, scalar_vars, elem_c);
             format!("(({buf} != 0) ? ((float)({buf}[{idx}])) : ({def}))")
         }
         TileExpr::ConstF32(v) => format!("{v:.8e}f"),
@@ -1051,7 +1671,7 @@ fn emit_ocl_tile_expr(
             format!("(float)({})", emit_ocl_idx(idx, "row", "0", elem_c))
         }
         TileExpr::Unary { op, operand } => {
-            let a = emit_ocl_tile_expr(operand, scalar_vars, elem_c);
+            let a = emit_ocl_tile_expr(operand, mat_tiles, scalar_vars, elem_c);
             match op {
                 TileUnaryOp::Neg => format!("(-({a}))"),
                 TileUnaryOp::Abs => format!("fabs({a})"),
@@ -1076,8 +1696,8 @@ fn emit_ocl_tile_expr(
             }
         }
         TileExpr::Binary { op, lhs, rhs } => {
-            let l = emit_ocl_tile_expr(lhs, scalar_vars, elem_c);
-            let r = emit_ocl_tile_expr(rhs, scalar_vars, elem_c);
+            let l = emit_ocl_tile_expr(lhs, mat_tiles, scalar_vars, elem_c);
+            let r = emit_ocl_tile_expr(rhs, mat_tiles, scalar_vars, elem_c);
             match op {
                 TileBinaryOp::Add => format!("({l} + {r})"),
                 TileBinaryOp::Sub => format!("({l} - {r})"),
@@ -1088,9 +1708,9 @@ fn emit_ocl_tile_expr(
             }
         }
         TileExpr::Fma { a, b, c } => {
-            let ea = emit_ocl_tile_expr(a, scalar_vars, elem_c);
-            let eb = emit_ocl_tile_expr(b, scalar_vars, elem_c);
-            let ec = emit_ocl_tile_expr(c, scalar_vars, elem_c);
+            let ea = emit_ocl_tile_expr(a, mat_tiles, scalar_vars, elem_c);
+            let eb = emit_ocl_tile_expr(b, mat_tiles, scalar_vars, elem_c);
+            let ec = emit_ocl_tile_expr(c, mat_tiles, scalar_vars, elem_c);
             format!("fma({ea}, {eb}, {ec})")
         }
         TileExpr::Select {
@@ -1099,11 +1719,13 @@ fn emit_ocl_tile_expr(
             else_val,
         } => format!(
             "((({}) != 0.0f) ? ({}) : ({}))",
-            emit_ocl_tile_expr(cond, scalar_vars, elem_c),
-            emit_ocl_tile_expr(then_val, scalar_vars, elem_c),
-            emit_ocl_tile_expr(else_val, scalar_vars, elem_c),
+            emit_ocl_tile_expr(cond, mat_tiles, scalar_vars, elem_c),
+            emit_ocl_tile_expr(then_val, mat_tiles, scalar_vars, elem_c),
+            emit_ocl_tile_expr(else_val, mat_tiles, scalar_vars, elem_c),
         ),
-        TileExpr::Macro { .. } => emit_ocl_tile_expr(&expr.desugar(), scalar_vars, elem_c),
+        TileExpr::Macro { .. } => {
+            emit_ocl_tile_expr(&expr.desugar(), mat_tiles, scalar_vars, elem_c)
+        }
         _ => "0.0f".to_owned(),
     }
 }

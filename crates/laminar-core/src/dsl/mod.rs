@@ -56,7 +56,9 @@ pub use ext::{CustomKernelOp, InlineTarget, PdlMode, SourceLoc};
 pub use lower_cpu::emit_cpu_bundle;
 pub use lower_cuda::emit_cuda_bundle;
 pub use lower_level_zero::{
-    emit_level_zero, level_zero_contract_conv2d_dispatch, level_zero_tile_program_dispatch,
+    emit_level_zero, emit_level_zero_conv2d_fsv16, level_zero_contract_conv2d_dispatch,
+    level_zero_conv2d_fsv16_dispatch, level_zero_conv2d_fsv16_tile,
+    level_zero_tile_program_dispatch,
 };
 pub use lower_metal::emit_metal_bundle;
 pub use manifest::{DispatchKey, LaminarManifest, ManifestEntry, sha256_hex};

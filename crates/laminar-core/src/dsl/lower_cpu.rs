@@ -3685,6 +3685,9 @@ fn emit_tile_program_cpu(
             QuantEncoding::Bf16 => format!("f32_to_bf16_bits({val})"),
             QuantEncoding::F16 => format!("f32_to_f16_bits({val})"),
             QuantEncoding::F32 => val.to_owned(),
+            QuantEncoding::U8 => {
+                format!("static_cast<uint8_t>(std::min(std::max(({val}), 0.0f), 255.0f) + 0.5f)")
+            }
             other => format!("static_cast<{}>({val})", cpu_c_ty(other)),
         }
     }
@@ -3956,57 +3959,99 @@ fn emit_tile_program_cpu(
                     let mut reds = Vec::new();
                     let rew = extract_cpu_reds(expr, &mut reds, red_id);
                     for (id, kind, is_mean, inner) in reds {
-                        let init = match kind {
-                            TileReduceKind::Sum => "0.0",
-                            TileReduceKind::Max => "-3.402823466e+38",
-                            TileReduceKind::Min => "3.402823466e+38",
+                        // Fast path: `reduce_sum(a * b)` where both operands are contiguous f32 tile
+                        // reads/locals -> dispatch to 4-accumulator AVX2/NEON `simd_dot_f32`.
+                        let dot_ptrs = if matches!(kind, TileReduceKind::Sum) {
+                            if let TileExpr::Binary {
+                                op: TileBinaryOp::Mul,
+                                lhs,
+                                rhs,
+                            } = &inner
+                            {
+                                let tile_f32_ptr = |e: &TileExpr| -> Option<String> {
+                                    match e {
+                                        TileExpr::Var(vn)
+                                            if kinds.get(vn).copied() == Some(ValueKind::Tile) =>
+                                        {
+                                            Some(vn.clone())
+                                        }
+                                        TileExpr::LoadTile { buf, base }
+                                            if spec.buffer_param(buf).is_some_and(
+                                                |(_, enc, _, _)| enc == QuantEncoding::F32,
+                                            ) =>
+                                        {
+                                            let b = cpu_idx(base, "0");
+                                            Some(format!("({buf} + static_cast<size_t>({b}))"))
+                                        }
+                                        _ => None,
+                                    }
+                                };
+                                match (tile_f32_ptr(lhs), tile_f32_ptr(rhs)) {
+                                    (Some(pa), Some(pb)) => Some((pa, pb)),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
                         };
-                        let _ = writeln!(out, "{indent}double _acc_{id} = {init};");
-                        let _ = writeln!(
-                            out,
-                            "{indent}for (int64_t _e = 0; _e < {extent_var}; ++_e) {{"
-                        );
-                        let val_c = cpu_expr(&inner, spec, kinds, "_e", &empty);
-                        match kind {
-                            TileReduceKind::Sum => {
-                                let _ = writeln!(
-                                    out,
-                                    "{indent}    _acc_{id} += static_cast<double>({val_c});"
-                                );
+                        if let Some((pa, pb)) = dot_ptrs {
+                            let _ = writeln!(
+                                out,
+                                "{indent}const float _acc_{id} = simd_dot_f32({pa}, {pb}, static_cast<int32_t>({extent_var}));"
+                            );
+                        } else {
+                            let init = match kind {
+                                TileReduceKind::Sum => "0.0f",
+                                TileReduceKind::Max => "-3.402823466e+38f",
+                                TileReduceKind::Min => "3.402823466e+38f",
+                            };
+                            let _ = writeln!(out, "{indent}float _acc_{id} = {init};");
+                            let _ = writeln!(
+                                out,
+                                "{indent}for (int64_t _e = 0; _e < {extent_var}; ++_e) {{"
+                            );
+                            let val_c = cpu_expr(&inner, spec, kinds, "_e", &empty);
+                            match kind {
+                                TileReduceKind::Sum => {
+                                    let _ = writeln!(out, "{indent}    _acc_{id} += ({val_c});");
+                                }
+                                TileReduceKind::Max => {
+                                    let _ = writeln!(
+                                        out,
+                                        "{indent}    float _v = ({val_c}); if (_v > _acc_{id}) _acc_{id} = _v;"
+                                    );
+                                }
+                                TileReduceKind::Min => {
+                                    let _ = writeln!(
+                                        out,
+                                        "{indent}    float _v = ({val_c}); if (_v < _acc_{id}) _acc_{id} = _v;"
+                                    );
+                                }
                             }
-                            TileReduceKind::Max => {
-                                let _ = writeln!(
-                                    out,
-                                    "{indent}    double _v = static_cast<double>({val_c}); if (_v > _acc_{id}) _acc_{id} = _v;"
-                                );
-                            }
-                            TileReduceKind::Min => {
-                                let _ = writeln!(
-                                    out,
-                                    "{indent}    double _v = static_cast<double>({val_c}); if (_v < _acc_{id}) _acc_{id} = _v;"
-                                );
-                            }
+                            let _ = writeln!(out, "{indent}}}");
                         }
-                        let _ = writeln!(out, "{indent}}}");
                         if is_mean {
                             let _ = writeln!(
                                 out,
-                                "{indent}const float _red_{id} = static_cast<float>(_acc_{id} / static_cast<double>({extent_var}));"
+                                "{indent}const float _red_{id} = _acc_{id} / static_cast<float>({extent_var});"
                             );
                         } else {
-                            let _ = writeln!(
-                                out,
-                                "{indent}const float _red_{id} = static_cast<float>(_acc_{id});"
-                            );
+                            let _ = writeln!(out, "{indent}const float _red_{id} = _acc_{id};");
                         }
                     }
 
                     if kinds.get(name).copied() == Some(ValueKind::Tile) {
                         let _ = writeln!(
                             out,
-                            "{indent}float _stk_{name}[512];\n\
-                             {indent}thread_local std::vector<float> _heap_{name};\n\
-                             {indent}float* {name} = ({extent_var} <= 512) ? _stk_{name} : (_heap_{name}.resize(static_cast<size_t>({extent_var})), _heap_{name}.data());"
+                            "{indent}alignas(32) float _stk_{name}[512];\n\
+                             {indent}float* __restrict__ {name} = _stk_{name};\n\
+                             {indent}if (__builtin_expect({extent_var} > 512, 0)) {{\n\
+                             {indent}    thread_local std::vector<float> _heap_{name};\n\
+                             {indent}    if (_heap_{name}.size() < static_cast<size_t>({extent_var})) _heap_{name}.resize(static_cast<size_t>({extent_var}));\n\
+                             {indent}    {name} = _heap_{name}.data();\n\
+                             {indent}}}"
                         );
                         let _ = writeln!(
                             out,
@@ -4067,24 +4112,61 @@ fn emit_tile_program_cpu(
                     let Some((_, enc, _, _)) = spec.buffer_param(buf) else {
                         continue;
                     };
-                    let _ = writeln!(
-                        out,
-                        "{indent}for (int64_t _e = 0; _e < {extent_var}; ++_e) {{"
-                    );
-                    let idx_c = format!("({}) + _e", cpu_idx(base, "_e"));
-                    let rhs_c = cpu_expr(value, spec, kinds, "_e", &empty);
-                    let final_val = match op {
-                        TileStoreOp::Assign => rhs_c,
-                        TileStoreOp::AddAssign => {
-                            format!("({} + {rhs_c})", cpu_load(buf, enc, &idx_c))
-                        }
-                    };
-                    let stored = cpu_store(&final_val, enc);
-                    let _ = writeln!(
-                        out,
-                        "{indent}    {buf}[static_cast<size_t>({idx_c})] = {stored};"
-                    );
-                    let _ = writeln!(out, "{indent}}}");
+                    if enc == QuantEncoding::U8 && matches!(op, TileStoreOp::Assign) {
+                        let base_c = cpu_idx(base, "0");
+                        let rhs_c = cpu_expr(value, spec, kinds, "_e", &empty);
+                        let _ = writeln!(
+                            out,
+                            "{indent}if (__builtin_expect({extent_var} <= 256, 1)) {{\n\
+                             {indent}    alignas(32) float _u8_tmp[256];\n\
+                             {indent}#if defined(__GNUC__) && !defined(__clang__)\n\
+                             {indent}#pragma GCC ivdep\n\
+                             {indent}#endif\n\
+                             {indent}    for (int64_t _e = 0; _e < {extent_var}; ++_e) {{\n\
+                             {indent}        _u8_tmp[_e] = ({rhs_c});\n\
+                             {indent}    }}\n\
+                             {indent}    uint8_t* __restrict__ _u8_dst = {buf} + static_cast<size_t>({base_c});\n\
+                             {indent}    int64_t _ue = 0;\n\
+                             {indent}    for (; _ue + 16 <= {extent_var}; _ue += 16) store_f32x16_to_u8(_u8_tmp + _ue, _u8_dst + _ue);\n\
+                             {indent}    for (; _ue + 8 <= {extent_var}; _ue += 8) store_f32x8_to_u8(_u8_tmp + _ue, _u8_dst + _ue);\n\
+                             {indent}    for (; _ue < {extent_var}; ++_ue) {{\n\
+                             {indent}        float _q = _u8_tmp[_ue];\n\
+                             {indent}        _q = (_q > 0.0f) ? _q : 0.0f;\n\
+                             {indent}        _q = (_q < 255.0f) ? _q : 255.0f;\n\
+                             {indent}        _u8_dst[_ue] = static_cast<uint8_t>(_q + 0.5f);\n\
+                             {indent}    }}\n\
+                             {indent}}} else {{\n\
+                             {indent}    for (int64_t _e = 0; _e < {extent_var}; ++_e) {{\n\
+                             {indent}        float _q = ({rhs_c});\n\
+                             {indent}        _q = (_q > 0.0f) ? _q : 0.0f;\n\
+                             {indent}        _q = (_q < 255.0f) ? _q : 255.0f;\n\
+                             {indent}        {buf}[static_cast<size_t>(({base_c}) + _e)] = static_cast<uint8_t>(_q + 0.5f);\n\
+                             {indent}    }}\n\
+                             {indent}}}"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "{indent}#if defined(__GNUC__) && !defined(__clang__)\n\
+                             {indent}#pragma GCC ivdep\n\
+                             {indent}#endif\n\
+                             {indent}for (int64_t _e = 0; _e < {extent_var}; ++_e) {{"
+                        );
+                        let idx_c = format!("({}) + _e", cpu_idx(base, "_e"));
+                        let rhs_c = cpu_expr(value, spec, kinds, "_e", &empty);
+                        let final_val = match op {
+                            TileStoreOp::Assign => rhs_c,
+                            TileStoreOp::AddAssign => {
+                                format!("({} + {rhs_c})", cpu_load(buf, enc, &idx_c))
+                            }
+                        };
+                        let stored = cpu_store(&final_val, enc);
+                        let _ = writeln!(
+                            out,
+                            "{indent}    {buf}[static_cast<size_t>({idx_c})] = {stored};"
+                        );
+                        let _ = writeln!(out, "{indent}}}");
+                    }
                 }
                 TileStmt::StoreScalar {
                     buf,
@@ -4099,11 +4181,11 @@ fn emit_tile_program_cpu(
                     let rew = extract_cpu_reds(value, &mut reds, red_id);
                     for (id, kind, is_mean, inner) in reds {
                         let init = match kind {
-                            TileReduceKind::Sum => "0.0",
-                            TileReduceKind::Max => "-3.402823466e+38",
-                            TileReduceKind::Min => "3.402823466e+38",
+                            TileReduceKind::Sum => "0.0f",
+                            TileReduceKind::Max => "-3.402823466e+38f",
+                            TileReduceKind::Min => "3.402823466e+38f",
                         };
-                        let _ = writeln!(out, "{indent}double _acc_{id} = {init};");
+                        let _ = writeln!(out, "{indent}float _acc_{id} = {init};");
                         let _ = writeln!(
                             out,
                             "{indent}for (int64_t _e = 0; _e < {extent_var}; ++_e) {{"
@@ -4111,21 +4193,18 @@ fn emit_tile_program_cpu(
                         let val_c = cpu_expr(&inner, spec, kinds, "_e", &empty);
                         match kind {
                             TileReduceKind::Sum => {
-                                let _ = writeln!(
-                                    out,
-                                    "{indent}    _acc_{id} += static_cast<double>({val_c});"
-                                );
+                                let _ = writeln!(out, "{indent}    _acc_{id} += ({val_c});");
                             }
                             TileReduceKind::Max => {
                                 let _ = writeln!(
                                     out,
-                                    "{indent}    double _v = static_cast<double>({val_c}); if (_v > _acc_{id}) _acc_{id} = _v;"
+                                    "{indent}    float _v = ({val_c}); if (_v > _acc_{id}) _acc_{id} = _v;"
                                 );
                             }
                             TileReduceKind::Min => {
                                 let _ = writeln!(
                                     out,
-                                    "{indent}    double _v = static_cast<double>({val_c}); if (_v < _acc_{id}) _acc_{id} = _v;"
+                                    "{indent}    float _v = ({val_c}); if (_v < _acc_{id}) _acc_{id} = _v;"
                                 );
                             }
                         }
@@ -4133,13 +4212,10 @@ fn emit_tile_program_cpu(
                         if is_mean {
                             let _ = writeln!(
                                 out,
-                                "{indent}const float _red_{id} = static_cast<float>(_acc_{id} / static_cast<double>({extent_var}));"
+                                "{indent}const float _red_{id} = _acc_{id} / static_cast<float>({extent_var});"
                             );
                         } else {
-                            let _ = writeln!(
-                                out,
-                                "{indent}const float _red_{id} = static_cast<float>(_acc_{id});"
-                            );
+                            let _ = writeln!(out, "{indent}const float _red_{id} = _acc_{id};");
                         }
                     }
                     let idx_c = cpu_idx(index, "0");
@@ -4210,7 +4286,10 @@ fn emit_tile_program_cpu(
                     );
                     let _ = writeln!(
                         out,
-                        "{indent}for (int64_t _e = 0; _e < {extent_var}; ++_e) {{"
+                        "{indent}#if defined(__GNUC__) && !defined(__clang__)\n\
+                         {indent}#pragma GCC ivdep\n\
+                         {indent}#endif\n\
+                         {indent}for (int64_t _e = 0; _e < {extent_var}; ++_e) {{"
                     );
                     let idx_c = format!("({}) + _e", cpu_idx(base, "_e"));
                     let rhs_c = cpu_expr(value, spec, kinds, "_e", &empty);
@@ -4293,6 +4372,7 @@ fn emit_tile_program_cpu(
     let spec = &lowered;
     let kinds = spec.infer_value_kinds();
     let mut sig_params = Vec::with_capacity(spec.params.len());
+    let mut lambda_binds = String::new();
     for p in &spec.params {
         match p {
             TileParam::Buffer {
@@ -4303,7 +4383,11 @@ fn emit_tile_program_cpu(
             } => {
                 let c_ty = cpu_c_ty(*encoding);
                 let const_q = if *read_only { "const " } else { "" };
-                sig_params.push(format!("{const_q}{c_ty}* {name}"));
+                sig_params.push(format!("{const_q}{c_ty}* __restrict__ _p_{name}"));
+                let _ = writeln!(
+                    lambda_binds,
+                    "        {const_q}{c_ty}* __restrict__ {name} = _p_{name};"
+                );
             }
             TileParam::Scalar { name, encoding } => {
                 sig_params.push(format!("{} {name}", cpu_c_ty(*encoding)));
@@ -4324,8 +4408,9 @@ fn emit_tile_program_cpu(
             let _ = writeln!(out, "    const int64_t _width = {width_c};");
             let _ = writeln!(
                 out,
-                "    auto _run_rows = [&](int32_t _rb, int32_t _re) {{\n\
-                     for (int64_t row = _rb; row < _re; ++row) {{"
+                "    auto _run_rows = [=](int32_t _rb, int32_t _re) {{\n\
+{lambda_binds}\
+                      for (int64_t row = _rb; row < _re; ++row) {{"
             );
             emit_cpu_stmts(
                 out,
@@ -4342,21 +4427,13 @@ fn emit_tile_program_cpu(
                      }};\n\
                      if ((tl_active_graph_ctx != nullptr && _rows > 0 && _rows <= 2147483647LL) || (_rows >= 4 && _rows * _width >= 16384LL && _rows <= 2147483647LL)) {{\n\
                          const int32_t _n = static_cast<int32_t>(_rows);\n\
+                         const int32_t _p_chunk = (_n >= 64) ? 4 : ((_n >= 32) ? 2 : 1);\n\
                          const bool _use_e = (_rows * _width >= 262144LL);\n\
-                         get_kernel_hybrid_pool().parallel_for(_n, 1, std::min(_n / 3, 12), _use_e, _run_rows);\n\
+                         get_kernel_hybrid_pool().parallel_for(_n, _p_chunk, std::min(_n / 3, 12), _use_e, _run_rows);\n\
                      }} else if (_rows > 0) {{\n\
-                         for (int64_t row = 0; row < _rows; ++row) {{"
+                         _run_rows(0, static_cast<int32_t>(_rows));\n\
+                     }}"
             );
-            emit_cpu_stmts(
-                out,
-                "            ",
-                &spec.stmts,
-                spec,
-                &kinds,
-                "_width",
-                &mut red_id,
-            );
-            let _ = writeln!(out, "        }}\n    }}");
         }
         TileDomain::GroupRowParallel {
             rows,
@@ -4371,9 +4448,10 @@ fn emit_tile_program_cpu(
             let _ = writeln!(out, "    const int64_t _width = {width_c};");
             let _ = writeln!(
                 out,
-                "    auto _run_rows = [&](int32_t _rb, int32_t _re) {{\n\
-                     for (int64_t row = _rb; row < _re; ++row) {{\n\
-                         for (int64_t group = 0; group < _groups; ++group) {{"
+                "    auto _run_rows = [=](int32_t _rb, int32_t _re) {{\n\
+{lambda_binds}\
+                      for (int64_t row = _rb; row < _re; ++row) {{\n\
+                          for (int64_t group = 0; group < _groups; ++group) {{"
             );
             emit_cpu_stmts(
                 out,
@@ -4391,25 +4469,17 @@ fn emit_tile_program_cpu(
                      }};\n\
                      if ((tl_active_graph_ctx != nullptr && _rows > 0 && _rows <= 2147483647LL) || (_rows >= 4 && _rows * _groups * _width >= 16384LL && _rows <= 2147483647LL)) {{\n\
                          const int32_t _n = static_cast<int32_t>(_rows);\n\
+                         const int32_t _p_chunk = (_n >= 64) ? 4 : ((_n >= 32) ? 2 : 1);\n\
                          const bool _use_e = (_rows * _groups * _width >= 262144LL);\n\
-                         get_kernel_hybrid_pool().parallel_for(_n, 1, std::min(_n / 3, 12), _use_e, _run_rows);\n\
+                         get_kernel_hybrid_pool().parallel_for(_n, _p_chunk, std::min(_n / 3, 12), _use_e, _run_rows);\n\
                      }} else if (_rows > 0) {{\n\
-                         for (int64_t row = 0; row < _rows; ++row) {{\n\
-                             for (int64_t group = 0; group < _groups; ++group) {{"
+                         _run_rows(0, static_cast<int32_t>(_rows));\n\
+                     }}"
             );
-            emit_cpu_stmts(
-                out,
-                "                ",
-                &spec.stmts,
-                spec,
-                &kinds,
-                "_width",
-                &mut red_id,
-            );
-            let _ = writeln!(out, "            }}\n        }}\n    }}");
         }
         TileDomain::ElementParallel { count } => {
             let count_c = cpu_idx(count, "0");
+            let _ = writeln!(out, "{lambda_binds}");
             let _ = writeln!(out, "    const int64_t _count = {count_c};");
             emit_cpu_stmts(
                 out,
@@ -6024,6 +6094,8 @@ fn emit_contract_cpu(
                     } else {
                         "static_cast<float>(reinterpret_cast<const int8_t*>(w)[(((static_cast<size_t>((c0 + ci) >> 4) * static_cast<size_t>(kKh * kKw) + static_cast<size_t>(kk / in_ch)) * static_cast<size_t>((in_ch + 3) >> 2) + static_cast<size_t>((kk % in_ch) >> 2)) * 64) + static_cast<size_t>(((c0 + ci) & 15) >> 3) * 32 + static_cast<size_t>((c0 + ci) & 7) * 4 + static_cast<size_t>((kk % in_ch) & 3)])".to_owned()
                     }
+                } else if packed_weights && spec.weight_enc == QuantEncoding::F32 {
+                    "reinterpret_cast<const float*>(w)[(static_cast<size_t>((c0 + ci) >> 3) * static_cast<size_t>(K) + static_cast<size_t>(kk)) * 8 + static_cast<size_t>((c0 + ci) & 7)]".to_owned()
                 } else {
                     cpu_load_w(
                         "w",
@@ -6033,6 +6105,300 @@ fn emit_contract_cpu(
                         "K",
                     )
                 };
+                if packed_weights
+                    && spec.weight_enc == QuantEncoding::F32
+                    && spec.act_enc == QuantEncoding::F32
+                    && spec.out_enc == QuantEncoding::F32
+                    && kernel_h == kernel_w
+                    && let Some(fp32_epi) =
+                        match_fp32_conv_epilogue(spec.epilogue.as_ref(), &buf_encs)
+                {
+                    let bias_load0 = fp32_epi.bias_buf.as_ref().map_or_else(
+                        || "_mm256_setzero_ps()".to_owned(),
+                        |b| format!("_mm256_loadu_ps(_arg_{b} + ob * 8)"),
+                    );
+                    let bias_load1 = fp32_epi.bias_buf.as_ref().map_or_else(
+                        || "_mm256_setzero_ps()".to_owned(),
+                        |b| format!("_mm256_loadu_ps(_arg_{b} + (ob + 1) * 8)"),
+                    );
+                    let (res_row_decl, res_add_pair, res_add_single) = if let Some(ref rb) =
+                        fp32_epi.res_buf
+                    {
+                        (
+                            format!(
+                                "const float* __restrict__ res_row = _arg_{rb} + static_cast<size_t>(oh) * static_cast<size_t>(out_w) * static_cast<size_t>(out_ch);"
+                            ),
+                            "a0 = _mm256_add_ps(a0, _mm256_loadu_ps(res_row + off0));\n\
+                                 a1 = _mm256_add_ps(a1, _mm256_loadu_ps(res_row + off0 + 8));"
+                                .to_owned(),
+                            "a0 = _mm256_add_ps(a0, _mm256_loadu_ps(res_row + off0));".to_owned(),
+                        )
+                    } else {
+                        (String::new(), String::new(), String::new())
+                    };
+                    let relu_pair = if fp32_epi.relu {
+                        "a0 = _mm256_max_ps(a0, vzero); a1 = _mm256_max_ps(a1, vzero);"
+                    } else {
+                        ""
+                    };
+                    let relu_single = if fp32_epi.relu {
+                        "a0 = _mm256_max_ps(a0, vzero);"
+                    } else {
+                        ""
+                    };
+                    let _ = writeln!(
+                        out,
+                        "#if defined(__AVX2__) && defined(__FMA__)\n\
+                         if ((out_ch & 7) == 0) {{\n\
+                             const int oc_blocks = out_ch >> 3;\n\
+                             const size_t w_ob_stride = static_cast<size_t>(kKh * kKw) * static_cast<size_t>(in_ch) * 8;\n\
+                             const size_t x_step = static_cast<size_t>(kStride) * static_cast<size_t>(in_ch);\n\
+                             const int ox_lo = (kPad + kStride - 1) / kStride;\n\
+                             const int ox_hi = std::min(out_w, (in_w + kPad - kKw) / kStride + 1);\n\
+                             const float* __restrict__ in_base = reinterpret_cast<const float*>(x);\n\
+                             const float* __restrict__ w_p = reinterpret_cast<const float*>(w);\n\
+                             float* __restrict__ out_base = reinterpret_cast<float*>(out);\n\
+                             auto run_fp32_direct = [=](int32_t y_lo, int32_t y_hi) {{\n\
+                                 const __m256 vzero = _mm256_setzero_ps();\n\
+                                 for (int32_t oh = y_lo; oh < y_hi; ++oh) {{\n\
+                                     float* __restrict__ out_row = out_base + static_cast<size_t>(oh) * static_cast<size_t>(out_w) * static_cast<size_t>(out_ch);\n\
+                                     {res_row_decl}\n\
+                                     const float* in_rows[kKh];\n\
+                                     for (int ky = 0; ky < kKh; ++ky) {{\n\
+                                         const int iy = oh * kStride + ky - kPad;\n\
+                                         in_rows[ky] = (static_cast<unsigned>(iy) < static_cast<unsigned>(in_h))\n\
+                                             ? (in_base + static_cast<size_t>(iy) * static_cast<size_t>(in_w) * static_cast<size_t>(in_ch)) : nullptr;\n\
+                                     }}\n\
+                                     auto store_pair = [&](int ox, int ob, __m256 a0, __m256 a1) {{\n\
+                                         const size_t off0 = static_cast<size_t>(ox) * static_cast<size_t>(out_ch) + static_cast<size_t>(ob) * 8;\n\
+                                         {res_add_pair}\n\
+                                         {relu_pair}\n\
+                                         _mm256_storeu_ps(out_row + off0, a0);\n\
+                                         _mm256_storeu_ps(out_row + off0 + 8, a1);\n\
+                                     }};\n\
+                                     int ob = 0;\n\
+                                     for (; ob + 1 < oc_blocks; ob += 2) {{\n\
+                                         const float* __restrict__ wb0 = w_p + static_cast<size_t>(ob) * w_ob_stride;\n\
+                                         const float* __restrict__ wb1 = wb0 + w_ob_stride;\n\
+                                         const __m256 bv0 = {bias_load0};\n\
+                                         const __m256 bv1 = {bias_load1};\n\
+                                         auto do_px1 = [&](int ox) {{\n\
+                                             __m256 a0 = bv0, a1 = bv1;\n\
+                                             const int ix0 = ox * kStride - kPad;\n\
+                                             for (int ky = 0; ky < kKh; ++ky) {{\n\
+                                                 const float* in_row = in_rows[ky];\n\
+                                                 if (!in_row) continue;\n\
+                                                 for (int kx = 0; kx < kKw; ++kx) {{\n\
+                                                     const int ix = ix0 + kx;\n\
+                                                     if constexpr (kKw > 1) {{ if (static_cast<unsigned>(ix) >= static_cast<unsigned>(in_w)) continue; }}\n\
+                                                     const float* px = in_row + static_cast<size_t>(ix) * static_cast<size_t>(in_ch);\n\
+                                                     const float* wp0 = wb0 + static_cast<size_t>(ky * kKw + kx) * static_cast<size_t>(in_ch) * 8;\n\
+                                                     const float* wp1 = wb1 + static_cast<size_t>(ky * kKw + kx) * static_cast<size_t>(in_ch) * 8;\n\
+                                                     for (int ic = 0; ic < in_ch; ++ic) {{\n\
+                                                         __m256 xv = _mm256_broadcast_ss(px + ic);\n\
+                                                         a0 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp0 + ic * 8), a0);\n\
+                                                         a1 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(wp1 + ic * 8), a1);\n\
+                                                     }}\n\
+                                                 }}\n\
+                                             }}\n\
+                                             store_pair(ox, ob, a0, a1);\n\
+                                         }};\n\
+                                         if constexpr (kKh == 3 && kStride == 1 && kPad == 1) {{\n\
+                                             if ((out_w % 4 == 0) && out_w <= 32) {{\n\
+                                                 for (int ox = 0; ox < out_w; ox += 4) {{\n\
+                                                     __m256 a00 = bv0, a01 = bv0, a02 = bv0, a03 = bv0;\n\
+                                                     __m256 a10 = bv1, a11 = bv1, a12 = bv1, a13 = bv1;\n\
+                                                     const bool has_left = (ox > 0);\n\
+                                                     const bool has_right = (ox + 4 < in_w);\n\
+                                                     for (int ky = 0; ky < 3; ++ky) {{\n\
+                                                         const float* in_row = in_rows[ky];\n\
+                                                         if (!in_row) continue;\n\
+                                                         {{\n\
+                                                             const float* wp0 = wb0 + static_cast<size_t>(ky * 3 + 0) * static_cast<size_t>(in_ch) * 8;\n\
+                                                             const float* wp1 = wb1 + static_cast<size_t>(ky * 3 + 0) * static_cast<size_t>(in_ch) * 8;\n\
+                                                             const float* p1 = in_row + static_cast<size_t>(ox) * static_cast<size_t>(in_ch);\n\
+                                                             const float* p2 = p1 + in_ch;\n\
+                                                             const float* p3 = p2 + in_ch;\n\
+                                                             if (has_left) {{\n\
+                                                                 const float* p0 = p1 - in_ch;\n\
+                                                                 for (int ic = 0; ic < in_ch; ++ic) {{\n\
+                                                                     __m256 w0 = _mm256_loadu_ps(wp0 + ic * 8), w1 = _mm256_loadu_ps(wp1 + ic * 8), x;\n\
+                                                                     x = _mm256_broadcast_ss(p0 + ic); a00 = _mm256_fmadd_ps(x, w0, a00); a10 = _mm256_fmadd_ps(x, w1, a10);\n\
+                                                                     x = _mm256_broadcast_ss(p1 + ic); a01 = _mm256_fmadd_ps(x, w0, a01); a11 = _mm256_fmadd_ps(x, w1, a11);\n\
+                                                                     x = _mm256_broadcast_ss(p2 + ic); a02 = _mm256_fmadd_ps(x, w0, a02); a12 = _mm256_fmadd_ps(x, w1, a12);\n\
+                                                                     x = _mm256_broadcast_ss(p3 + ic); a03 = _mm256_fmadd_ps(x, w0, a03); a13 = _mm256_fmadd_ps(x, w1, a13);\n\
+                                                                 }}\n\
+                                                             }} else {{\n\
+                                                                 for (int ic = 0; ic < in_ch; ++ic) {{\n\
+                                                                     __m256 w0 = _mm256_loadu_ps(wp0 + ic * 8), w1 = _mm256_loadu_ps(wp1 + ic * 8), x;\n\
+                                                                     x = _mm256_broadcast_ss(p1 + ic); a01 = _mm256_fmadd_ps(x, w0, a01); a11 = _mm256_fmadd_ps(x, w1, a11);\n\
+                                                                     x = _mm256_broadcast_ss(p2 + ic); a02 = _mm256_fmadd_ps(x, w0, a02); a12 = _mm256_fmadd_ps(x, w1, a12);\n\
+                                                                     x = _mm256_broadcast_ss(p3 + ic); a03 = _mm256_fmadd_ps(x, w0, a03); a13 = _mm256_fmadd_ps(x, w1, a13);\n\
+                                                                 }}\n\
+                                                             }}\n\
+                                                         }}\n\
+                                                         {{\n\
+                                                             const float* wp0 = wb0 + static_cast<size_t>(ky * 3 + 1) * static_cast<size_t>(in_ch) * 8;\n\
+                                                             const float* wp1 = wb1 + static_cast<size_t>(ky * 3 + 1) * static_cast<size_t>(in_ch) * 8;\n\
+                                                             const float* p0 = in_row + static_cast<size_t>(ox) * static_cast<size_t>(in_ch);\n\
+                                                             const float* p1 = p0 + in_ch, *p2 = p1 + in_ch, *p3 = p2 + in_ch;\n\
+                                                             for (int ic = 0; ic < in_ch; ++ic) {{\n\
+                                                                 __m256 w0 = _mm256_loadu_ps(wp0 + ic * 8), w1 = _mm256_loadu_ps(wp1 + ic * 8), x;\n\
+                                                                 x = _mm256_broadcast_ss(p0 + ic); a00 = _mm256_fmadd_ps(x, w0, a00); a10 = _mm256_fmadd_ps(x, w1, a10);\n\
+                                                                 x = _mm256_broadcast_ss(p1 + ic); a01 = _mm256_fmadd_ps(x, w0, a01); a11 = _mm256_fmadd_ps(x, w1, a11);\n\
+                                                                 x = _mm256_broadcast_ss(p2 + ic); a02 = _mm256_fmadd_ps(x, w0, a02); a12 = _mm256_fmadd_ps(x, w1, a12);\n\
+                                                                 x = _mm256_broadcast_ss(p3 + ic); a03 = _mm256_fmadd_ps(x, w0, a03); a13 = _mm256_fmadd_ps(x, w1, a13);\n\
+                                                             }}\n\
+                                                         }}\n\
+                                                         {{\n\
+                                                             const float* wp0 = wb0 + static_cast<size_t>(ky * 3 + 2) * static_cast<size_t>(in_ch) * 8;\n\
+                                                             const float* wp1 = wb1 + static_cast<size_t>(ky * 3 + 2) * static_cast<size_t>(in_ch) * 8;\n\
+                                                             const float* p0 = in_row + static_cast<size_t>(ox + 1) * static_cast<size_t>(in_ch);\n\
+                                                             const float* p1 = p0 + in_ch, *p2 = p1 + in_ch;\n\
+                                                             if (has_right) {{\n\
+                                                                 const float* p3 = p2 + in_ch;\n\
+                                                                 for (int ic = 0; ic < in_ch; ++ic) {{\n\
+                                                                     __m256 w0 = _mm256_loadu_ps(wp0 + ic * 8), w1 = _mm256_loadu_ps(wp1 + ic * 8), x;\n\
+                                                                     x = _mm256_broadcast_ss(p0 + ic); a00 = _mm256_fmadd_ps(x, w0, a00); a10 = _mm256_fmadd_ps(x, w1, a10);\n\
+                                                                     x = _mm256_broadcast_ss(p1 + ic); a01 = _mm256_fmadd_ps(x, w0, a01); a11 = _mm256_fmadd_ps(x, w1, a11);\n\
+                                                                     x = _mm256_broadcast_ss(p2 + ic); a02 = _mm256_fmadd_ps(x, w0, a02); a12 = _mm256_fmadd_ps(x, w1, a12);\n\
+                                                                     x = _mm256_broadcast_ss(p3 + ic); a03 = _mm256_fmadd_ps(x, w0, a03); a13 = _mm256_fmadd_ps(x, w1, a13);\n\
+                                                                 }}\n\
+                                                             }} else {{\n\
+                                                                 for (int ic = 0; ic < in_ch; ++ic) {{\n\
+                                                                     __m256 w0 = _mm256_loadu_ps(wp0 + ic * 8), w1 = _mm256_loadu_ps(wp1 + ic * 8), x;\n\
+                                                                     x = _mm256_broadcast_ss(p0 + ic); a00 = _mm256_fmadd_ps(x, w0, a00); a10 = _mm256_fmadd_ps(x, w1, a10);\n\
+                                                                     x = _mm256_broadcast_ss(p1 + ic); a01 = _mm256_fmadd_ps(x, w0, a01); a11 = _mm256_fmadd_ps(x, w1, a11);\n\
+                                                                     x = _mm256_broadcast_ss(p2 + ic); a02 = _mm256_fmadd_ps(x, w0, a02); a12 = _mm256_fmadd_ps(x, w1, a12);\n\
+                                                                 }}\n\
+                                                             }}\n\
+                                                         }}\n\
+                                                     }}\n\
+                                                     store_pair(ox + 0, ob, a00, a10);\n\
+                                                     store_pair(ox + 1, ob, a01, a11);\n\
+                                                     store_pair(ox + 2, ob, a02, a12);\n\
+                                                     store_pair(ox + 3, ob, a03, a13);\n\
+                                                 }}\n\
+                                                 continue;\n\
+                                             }}\n\
+                                         }}\n\
+                                         int ox = 0;\n\
+                                         for (; ox < ox_lo && ox < out_w; ++ox) do_px1(ox);\n\
+                                         for (; ox + 5 <= ox_hi; ox += 5) {{\n\
+                                             __m256 a00 = bv0, a01 = bv0, a02 = bv0, a03 = bv0, a04 = bv0;\n\
+                                             __m256 a10 = bv1, a11 = bv1, a12 = bv1, a13 = bv1, a14 = bv1;\n\
+                                             const int ix0 = ox * kStride - kPad;\n\
+                                             for (int ky = 0; ky < kKh; ++ky) {{\n\
+                                                 const float* in_row = in_rows[ky];\n\
+                                                 if (!in_row) continue;\n\
+                                                 for (int kx = 0; kx < kKw; ++kx) {{\n\
+                                                     const float* p0 = in_row + static_cast<size_t>(ix0 + kx) * static_cast<size_t>(in_ch);\n\
+                                                     const float* p1 = p0 + x_step, *p2 = p1 + x_step, *p3 = p2 + x_step, *p4 = p3 + x_step;\n\
+                                                     const float* wp0 = wb0 + static_cast<size_t>(ky * kKw + kx) * static_cast<size_t>(in_ch) * 8;\n\
+                                                     const float* wp1 = wb1 + static_cast<size_t>(ky * kKw + kx) * static_cast<size_t>(in_ch) * 8;\n\
+                                                     for (int ic = 0; ic < in_ch; ++ic) {{\n\
+                                                         __m256 w0 = _mm256_loadu_ps(wp0 + ic * 8), w1 = _mm256_loadu_ps(wp1 + ic * 8), x;\n\
+                                                         x = _mm256_broadcast_ss(p0 + ic); a00 = _mm256_fmadd_ps(x, w0, a00); a10 = _mm256_fmadd_ps(x, w1, a10);\n\
+                                                         x = _mm256_broadcast_ss(p1 + ic); a01 = _mm256_fmadd_ps(x, w0, a01); a11 = _mm256_fmadd_ps(x, w1, a11);\n\
+                                                         x = _mm256_broadcast_ss(p2 + ic); a02 = _mm256_fmadd_ps(x, w0, a02); a12 = _mm256_fmadd_ps(x, w1, a12);\n\
+                                                         x = _mm256_broadcast_ss(p3 + ic); a03 = _mm256_fmadd_ps(x, w0, a03); a13 = _mm256_fmadd_ps(x, w1, a13);\n\
+                                                         x = _mm256_broadcast_ss(p4 + ic); a04 = _mm256_fmadd_ps(x, w0, a04); a14 = _mm256_fmadd_ps(x, w1, a14);\n\
+                                                     }}\n\
+                                                 }}\n\
+                                             }}\n\
+                                             store_pair(ox + 0, ob, a00, a10);\n\
+                                             store_pair(ox + 1, ob, a01, a11);\n\
+                                             store_pair(ox + 2, ob, a02, a12);\n\
+                                             store_pair(ox + 3, ob, a03, a13);\n\
+                                             store_pair(ox + 4, ob, a04, a14);\n\
+                                         }}\n\
+                                         for (; ox + 4 <= ox_hi; ox += 4) {{\n\
+                                             __m256 a00 = bv0, a01 = bv0, a02 = bv0, a03 = bv0;\n\
+                                             __m256 a10 = bv1, a11 = bv1, a12 = bv1, a13 = bv1;\n\
+                                             const int ix0 = ox * kStride - kPad;\n\
+                                             for (int ky = 0; ky < kKh; ++ky) {{\n\
+                                                 const float* in_row = in_rows[ky];\n\
+                                                 if (!in_row) continue;\n\
+                                                 for (int kx = 0; kx < kKw; ++kx) {{\n\
+                                                     const float* p0 = in_row + static_cast<size_t>(ix0 + kx) * static_cast<size_t>(in_ch);\n\
+                                                     const float* p1 = p0 + x_step, *p2 = p1 + x_step, *p3 = p2 + x_step;\n\
+                                                     const float* wp0 = wb0 + static_cast<size_t>(ky * kKw + kx) * static_cast<size_t>(in_ch) * 8;\n\
+                                                     const float* wp1 = wb1 + static_cast<size_t>(ky * kKw + kx) * static_cast<size_t>(in_ch) * 8;\n\
+                                                     for (int ic = 0; ic < in_ch; ++ic) {{\n\
+                                                         __m256 w0 = _mm256_loadu_ps(wp0 + ic * 8), w1 = _mm256_loadu_ps(wp1 + ic * 8), x;\n\
+                                                         x = _mm256_broadcast_ss(p0 + ic); a00 = _mm256_fmadd_ps(x, w0, a00); a10 = _mm256_fmadd_ps(x, w1, a10);\n\
+                                                         x = _mm256_broadcast_ss(p1 + ic); a01 = _mm256_fmadd_ps(x, w0, a01); a11 = _mm256_fmadd_ps(x, w1, a11);\n\
+                                                         x = _mm256_broadcast_ss(p2 + ic); a02 = _mm256_fmadd_ps(x, w0, a02); a12 = _mm256_fmadd_ps(x, w1, a12);\n\
+                                                         x = _mm256_broadcast_ss(p3 + ic); a03 = _mm256_fmadd_ps(x, w0, a03); a13 = _mm256_fmadd_ps(x, w1, a13);\n\
+                                                     }}\n\
+                                                 }}\n\
+                                             }}\n\
+                                             store_pair(ox + 0, ob, a00, a10);\n\
+                                             store_pair(ox + 1, ob, a01, a11);\n\
+                                             store_pair(ox + 2, ob, a02, a12);\n\
+                                             store_pair(ox + 3, ob, a03, a13);\n\
+                                         }}\n\
+                                         for (; ox + 2 <= ox_hi; ox += 2) {{\n\
+                                             __m256 a00 = bv0, a01 = bv0, a10 = bv1, a11 = bv1;\n\
+                                             const int ix0 = ox * kStride - kPad;\n\
+                                             for (int ky = 0; ky < kKh; ++ky) {{\n\
+                                                 const float* in_row = in_rows[ky];\n\
+                                                 if (!in_row) continue;\n\
+                                                 for (int kx = 0; kx < kKw; ++kx) {{\n\
+                                                     const float* p0 = in_row + static_cast<size_t>(ix0 + kx) * static_cast<size_t>(in_ch);\n\
+                                                     const float* p1 = p0 + x_step;\n\
+                                                     const float* wp0 = wb0 + static_cast<size_t>(ky * kKw + kx) * static_cast<size_t>(in_ch) * 8;\n\
+                                                     const float* wp1 = wb1 + static_cast<size_t>(ky * kKw + kx) * static_cast<size_t>(in_ch) * 8;\n\
+                                                     for (int ic = 0; ic < in_ch; ++ic) {{\n\
+                                                         __m256 w0 = _mm256_loadu_ps(wp0 + ic * 8), w1 = _mm256_loadu_ps(wp1 + ic * 8);\n\
+                                                         __m256 x0 = _mm256_broadcast_ss(p0 + ic); a00 = _mm256_fmadd_ps(x0, w0, a00); a10 = _mm256_fmadd_ps(x0, w1, a10);\n\
+                                                         __m256 x1 = _mm256_broadcast_ss(p1 + ic); a01 = _mm256_fmadd_ps(x1, w0, a01); a11 = _mm256_fmadd_ps(x1, w1, a11);\n\
+                                                     }}\n\
+                                                 }}\n\
+                                             }}\n\
+                                             store_pair(ox + 0, ob, a00, a10);\n\
+                                             store_pair(ox + 1, ob, a01, a11);\n\
+                                         }}\n\
+                                         for (; ox < out_w; ++ox) do_px1(ox);\n\
+                                     }}\n\
+                                     if (ob < oc_blocks) {{\n\
+                                         const float* __restrict__ wb0 = w_p + static_cast<size_t>(ob) * w_ob_stride;\n\
+                                         const __m256 bv0 = {bias_load0};\n\
+                                         for (int ox = 0; ox < out_w; ++ox) {{\n\
+                                             __m256 a0 = bv0;\n\
+                                             const int ix0 = ox * kStride - kPad;\n\
+                                             for (int ky = 0; ky < kKh; ++ky) {{\n\
+                                                 const float* in_row = in_rows[ky];\n\
+                                                 if (!in_row) continue;\n\
+                                                 for (int kx = 0; kx < kKw; ++kx) {{\n\
+                                                     const int ix = ix0 + kx;\n\
+                                                     if constexpr (kKw > 1) {{ if (static_cast<unsigned>(ix) >= static_cast<unsigned>(in_w)) continue; }}\n\
+                                                     const float* px = in_row + static_cast<size_t>(ix) * static_cast<size_t>(in_ch);\n\
+                                                     const float* wp0 = wb0 + static_cast<size_t>(ky * kKw + kx) * static_cast<size_t>(in_ch) * 8;\n\
+                                                     for (int ic = 0; ic < in_ch; ++ic) {{\n\
+                                                         a0 = _mm256_fmadd_ps(_mm256_broadcast_ss(px + ic), _mm256_loadu_ps(wp0 + ic * 8), a0);\n\
+                                                     }}\n\
+                                                 }}\n\
+                                             }}\n\
+                                             const size_t off0 = static_cast<size_t>(ox) * static_cast<size_t>(out_ch) + static_cast<size_t>(ob) * 8;\n\
+                                             {res_add_single}\n\
+                                             {relu_single}\n\
+                                             _mm256_storeu_ps(out_row + off0, a0);\n\
+                                         }}\n\
+                                     }}\n\
+                                 }}\n\
+                             }};\n\
+                             const int64_t total_macs = static_cast<int64_t>(M) * static_cast<int64_t>(out_ch) * static_cast<int64_t>(K);\n\
+                             if (tl_active_graph_ctx != nullptr || (total_macs >= 32768LL && out_h >= 4)) {{\n\
+                                 get_kernel_hybrid_pool().parallel_for(out_h, 2, std::min(out_h / 3, 16), total_macs >= 1500000LL, run_fp32_direct);\n\
+                             }} else {{\n\
+                                 run_fp32_direct(0, out_h);\n\
+                             }}\n\
+                             return;\n\
+                         }}\n\
+                         #endif"
+                    );
+                }
                 let x_elem = cpu_load_act("x", "src_off + static_cast<size_t>(ic)");
                 let is_direct_f32 = is_pointwise && spec.act_enc == QuantEncoding::F32;
                 let _ = writeln!(
@@ -6152,6 +6518,107 @@ fn emit_contract_cpu(
     }
     let _ = writeln!(out, "}}");
     spec.default_grid(&program.schedule)
+}
+
+/// Simple FP32 Conv2d epilogue pattern (`[acc] [+ bias[elem]] [+ res[row*out_ch+elem]]` with
+/// optional `relu`), used to lower pre-packed `oc8` FP32 convs directly via AVX2+FMA without
+/// weight repacking or im2col copying.
+struct Fp32ConvEpilogue {
+    bias_buf: Option<String>,
+    res_buf: Option<String>,
+    relu: bool,
+}
+
+fn match_fp32_conv_epilogue(
+    epilogue: Option<&crate::dsl::tile_ir::TileExpr>,
+    buf_encs: &std::collections::BTreeMap<&str, QuantEncoding>,
+) -> Option<Fp32ConvEpilogue> {
+    use crate::dsl::tile_ir::{IndexExpr, TileBinaryOp, TileExpr, TileMacroOp};
+
+    fn is_row_mul_out_ch(idx: &IndexExpr) -> bool {
+        match idx {
+            IndexExpr::Mul(a, b) => {
+                (matches!(a.as_ref(), IndexExpr::Row)
+                    && matches!(b.as_ref(), IndexExpr::Param(p) if p == "out_ch"))
+                    || (matches!(b.as_ref(), IndexExpr::Row)
+                        && matches!(a.as_ref(), IndexExpr::Param(p) if p == "out_ch"))
+            }
+            _ => false,
+        }
+    }
+
+    fn collect_adds<'a>(expr: &'a TileExpr, out: &mut Vec<&'a TileExpr>) {
+        if let TileExpr::Binary {
+            op: TileBinaryOp::Add,
+            lhs,
+            rhs,
+        } = expr
+        {
+            collect_adds(lhs, out);
+            collect_adds(rhs, out);
+        } else {
+            out.push(expr);
+        }
+    }
+
+    let Some(root) = epilogue else {
+        return Some(Fp32ConvEpilogue {
+            bias_buf: None,
+            res_buf: None,
+            relu: false,
+        });
+    };
+    let (inner, relu) = match root {
+        TileExpr::Macro {
+            op: TileMacroOp::Relu,
+            args,
+        } if args.len() == 1 => (&args[0], true),
+        TileExpr::Binary {
+            op: TileBinaryOp::Max,
+            lhs,
+            rhs,
+        } if matches!(rhs.as_ref(), TileExpr::ConstF32(v) if *v == 0.0)
+            || matches!(rhs.as_ref(), TileExpr::ConstI32(0)) =>
+        {
+            (lhs.as_ref(), true)
+        }
+        other => (other, false),
+    };
+
+    let mut terms = Vec::new();
+    collect_adds(inner, &mut terms);
+    let mut saw_acc = false;
+    let mut bias_buf: Option<String> = None;
+    let mut res_buf: Option<String> = None;
+    for t in terms {
+        if matches!(t, TileExpr::Var(n) if n == "acc") {
+            if saw_acc {
+                return None;
+            }
+            saw_acc = true;
+        } else if let TileExpr::LoadScalar { buf, index } = t
+            && buf_encs.get(buf.as_str()).copied() == Some(QuantEncoding::F32)
+        {
+            if matches!(index, IndexExpr::Elem) && bias_buf.is_none() {
+                bias_buf = Some(buf.clone());
+            } else if let IndexExpr::Add(a, b) = index
+                && res_buf.is_none()
+                && ((is_row_mul_out_ch(a) && matches!(b.as_ref(), IndexExpr::Elem))
+                    || (is_row_mul_out_ch(b) && matches!(a.as_ref(), IndexExpr::Elem)))
+            {
+                res_buf = Some(buf.clone());
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    saw_acc.then_some(Fp32ConvEpilogue {
+        bias_buf,
+        res_buf,
+        relu,
+    })
 }
 
 /// Loop-invariant affine `u8` epilogue pattern hoisted once per Conv2d invocation.
