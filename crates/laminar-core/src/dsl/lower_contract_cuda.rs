@@ -888,12 +888,6 @@ fn emit_grouped_moe_down_combine_cuda(
             let _ = writeln!(out, "    siphon_dsl::pdl_trigger();");
         }
     }
-    if use_evict {
-        let _ = writeln!(
-            out,
-            "    const uint64_t pol = siphon_dsl::evict_first_policy();"
-        );
-    }
     let row_bytes_c = codec.row_bytes_expr("inter");
     let scale_row_c = codec.scale_row_elems_expr("inter");
     let load_dw = FormatCodec::cuda_load_u4("dw4 + idx", sched.load_policy, "pol", true);
