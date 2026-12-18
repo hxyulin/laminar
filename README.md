@@ -181,8 +181,8 @@ Compiled directly from declarative `.lam` kernels (`CpuAvx2Vnni16x6` / `CpuAvx2F
 | **`.lam` `TiledGemm` `U8×I8` `512³`** (`CpuAvx2Vnni16x6`) | **`0.179 ms`** — **`1,500.8 GOPS`** (`1.55 TOPS` peak) | `0.679 ms` — `395.6 GOPS` |
 | **`.lam` `TiledGemm` `FP32` `512³`** (`CpuAvx2Fma16x4` / `CpuNeonFma8x4`) | **`0.501 ms`** — **`535.5 GFLOP/s`** (`546.3` peak) | **`0.294 ms`** — **`913.3 GFLOP/s`** (`930.0` peak) |
 | **`.lam` `QuantGemv` `FP32` `4096²`** (4-row FMA) | **`1.424 ms`** — **`47.1 GB/s`** (`92%` DDR4-3200 peak) | **`0.243 ms`** — **`276.3 GB/s`** (`289.3` peak) |
-| **`.lam` `contract conv2d` `U8×I8` `3×3 s=2`** (`240×320×32→48`) | **`0.811 ms`** — **`654.6 GOPS`** (fused scale+bias+ReLU+u8) | **`0.722 ms`** — **`735.1 GOPS`** |
-| **`.lam` `contract conv2d` `FP32` `3×3 s=1`** (`64×64×32→48`) | **`0.272 ms`** — **`416.6 GFLOP/s`** (`431.1` peak) | **`0.168 ms`** — **`674.1 GFLOP/s`** (`703.4` peak) |
+| **`.lam` `contract conv2d` `U8×I8` `3×3 s=2`** (`240×320×32→48`) | **`0.457 ms`** — **`1,162.0 GOPS`** (`1.20 TOPS` peak, direct VNNI) | **`0.722 ms`** — **`735.1 GOPS`** |
+| **`.lam` `contract conv2d` `FP32` `3×3 s=1`** (`64×64×32→48`) | **`0.217 ms`** — **`521.4 GFLOP/s`** (`97.4%` GEMM peak) | **`0.168 ms`** — **`674.1 GFLOP/s`** (`703.4` peak) |
 | **`ProposalFPN` `960` INT8** (`vision_cpu.rs`, incl. `1440×1080` `u8` resize) | **`1.318 ms`** (`4.0` P-core IPC, **`1.80–1.90×`** vs OV CPU+rsz) | — |
 
 ---

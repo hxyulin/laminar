@@ -3209,7 +3209,7 @@ fn cpp_pointwise_expr(op: PointwiseOp, args: &[String]) -> String {
         PointwiseOp::Scale(c) => format!("({} * {c:?}f)", args[0]),
         PointwiseOp::AddScalar(c) => format!("({} + {c:?}f)", args[0]),
         PointwiseOp::Clamp { min, max } => {
-            format!("std::fmin(std::fmax({}, {min:?}f), {max:?}f)", args[0])
+            format!("std::min(std::max({}, {min:?}f), {max:?}f)", args[0])
         }
         PointwiseOp::LeakyRelu(alpha) => {
             format!("({a} >= 0.0f ? {a} : ({a} * {alpha:?}f))", a = args[0])
@@ -3219,8 +3219,8 @@ fn cpp_pointwise_expr(op: PointwiseOp, args: &[String]) -> String {
         PointwiseOp::Sub => format!("({} - {})", args[0], args[1]),
         PointwiseOp::Mul => format!("({} * {})", args[0], args[1]),
         PointwiseOp::Div => format!("({} / {})", args[0], args[1]),
-        PointwiseOp::Max => format!("std::fmax({}, {})", args[0], args[1]),
-        PointwiseOp::Min => format!("std::fmin({}, {})", args[0], args[1]),
+        PointwiseOp::Max => format!("std::max({}, {})", args[0], args[1]),
+        PointwiseOp::Min => format!("std::min({}, {})", args[0], args[1]),
         PointwiseOp::Pow => format!("std::pow({}, {})", args[0], args[1]),
         PointwiseOp::Where => format!("({} != 0.0f ? {} : {})", args[0], args[1], args[2]),
     }
@@ -3682,7 +3682,7 @@ fn emit_tile_program_cpu(
             ),
             TileUnaryOp::Log => format!("std::log({x})"),
             TileUnaryOp::Relu2 => {
-                format!("([](float _r) {{ float _p = std::fmax(_r, 0.0f); return _p * _p; }}({x}))")
+                format!("([](float _r) {{ float _p = std::max(_r, 0.0f); return _p * _p; }}({x}))")
             }
             TileUnaryOp::Sign => format!(
                 "([](float _s) {{ return (_s > 0.0f) ? 1.0f : ((_s < 0.0f) ? -1.0f : 0.0f); }}({x}))"
@@ -3703,8 +3703,8 @@ fn emit_tile_program_cpu(
             TileBinaryOp::Sub => format!("({a} - {b})"),
             TileBinaryOp::Mul => format!("({a} * {b})"),
             TileBinaryOp::Div => format!("({a} / {b})"),
-            TileBinaryOp::Max => format!("std::fmax({a}, {b})"),
-            TileBinaryOp::Min => format!("std::fmin({a}, {b})"),
+            TileBinaryOp::Max => format!("std::max({a}, {b})"),
+            TileBinaryOp::Min => format!("std::min({a}, {b})"),
         }
     }
 
@@ -4721,57 +4721,87 @@ fn emit_contract_cpu(
                              thread_local std::vector<uint8_t> a_patch;\n\
                              const size_t ap_bytes = static_cast<size_t>(kMr) * static_cast<size_t>(k_pad);\n\
                              if (a_patch.size() < ap_bytes) a_patch.resize(ap_bytes);\n\
+                             uint8_t* const a_patch_ptr = a_patch.data();\n\
                              alignas(64) int32_t c_tile[kMr * kNr];\n\
+                             const uint8_t* const x_base = reinterpret_cast<const uint8_t*>(x);\n\
+                             const size_t x_row_bytes = static_cast<size_t>(in_w) * static_cast<size_t>(in_ch);\n\
+                             #if defined(__AVXVNNI__) && defined(__x86_64__)\n\
+                             const bool can_direct_vnni = (!{is_signed_a}) && (kKh == kKw) && ((in_ch & 3) == 0) && (!{is_8x12});\n\
+                             #else\n\
+                             const bool can_direct_vnni = false;\n\
+                             #endif\n\
                              for (int32_t oh = y_lo; oh < y_hi; ++oh) {{\n\
+                                 const uint8_t* sp_rows[kKh];\n\
+                                 if (can_direct_vnni) {{\n\
+                                     for (int ky = 0; ky < kKh; ++ky) {{\n\
+                                         const int iy = oh * kStride + ky - kPad;\n\
+                                         sp_rows[ky] = (static_cast<unsigned>(iy) < static_cast<unsigned>(in_h))\n\
+                                             ? (x_base + static_cast<size_t>(iy) * x_row_bytes) : nullptr;\n\
+                                     }}\n\
+                                 }}\n\
                                  for (int ow0 = 0; ow0 < out_w; ow0 += kMr) {{\n\
                                      const int rm = std::min(kMr, out_w - ow0);\n\
                                      const int r0 = oh * out_w + ow0;\n\
+                                     const int ix0_strip = ow0 * kStride - kPad;\n\
+                                     const int ix_end_strip = (ow0 + kMr - 1) * kStride + kKw - 1 - kPad;\n\
+                                     const bool use_direct = can_direct_vnni && (rm == 6) && (ix0_strip >= 0) && (ix_end_strip < in_w);\n\
                                      const uint8_t* a_strip = nullptr;\n\
-                                     if ({is_pointwise} && !{is_signed_a} && (K == k_pad)) {{\n\
-                                         a_strip = reinterpret_cast<const uint8_t*>(x) + static_cast<size_t>(r0) * static_cast<size_t>(in_ch);\n\
-                                     }} else {{\n\
-                                         for (int ri = 0; ri < rm; ++ri) {{\n\
-                                             const int ow = ow0 + ri;\n\
-                                             uint8_t* dst = a_patch.data() + static_cast<size_t>(ri) * static_cast<size_t>(k_pad);\n\
-                                             int off = 0;\n\
-                                             for (int ky = 0; ky < kKh; ++ky) {{\n\
-                                                 const int iy = oh * kStride + ky - kPad;\n\
-                                                 if (static_cast<unsigned>(iy) >= static_cast<unsigned>(in_h)) {{\n\
-                                                     std::memset(dst + off, {pad_byte}, static_cast<size_t>(kKw) * static_cast<size_t>(in_ch));\n\
-                                                     off += kKw * in_ch;\n\
-                                                     continue;\n\
-                                                 }}\n\
-                                                 const uint8_t* xrow = reinterpret_cast<const uint8_t*>(x) + static_cast<size_t>(iy) * static_cast<size_t>(in_w) * static_cast<size_t>(in_ch);\n\
-                                                 const int ix0 = ow * kStride - kPad;\n\
-                                                 if (!{is_signed_a} && ix0 >= 0 && ix0 + kKw <= in_w) {{\n\
-                                                     std::memcpy(dst + off, xrow + static_cast<size_t>(ix0) * static_cast<size_t>(in_ch), static_cast<size_t>(kKw) * static_cast<size_t>(in_ch));\n\
-                                                     off += kKw * in_ch;\n\
-                                                 }} else {{\n\
-                                                     for (int kx = 0; kx < kKw; ++kx) {{\n\
-                                                         const int ix = ix0 + kx;\n\
-                                                         if (static_cast<unsigned>(ix) < static_cast<unsigned>(in_w)) {{\n\
-                                                             const uint8_t* src = xrow + static_cast<size_t>(ix) * static_cast<size_t>(in_ch);\n\
-                                                             if ({is_signed_a}) {{\n\
-                                                                 for (int ic = 0; ic < in_ch; ++ic) dst[off + ic] = static_cast<uint8_t>(src[ic] ^ 0x80u);\n\
+                                     if (!use_direct) {{\n\
+                                         if ({is_pointwise} && !{is_signed_a} && (K == k_pad)) {{\n\
+                                             a_strip = x_base + static_cast<size_t>(r0) * static_cast<size_t>(in_ch);\n\
+                                         }} else {{\n\
+                                             for (int ri = 0; ri < rm; ++ri) {{\n\
+                                                 const int ow = ow0 + ri;\n\
+                                                 uint8_t* dst = a_patch_ptr + static_cast<size_t>(ri) * static_cast<size_t>(k_pad);\n\
+                                                 int off = 0;\n\
+                                                 for (int ky = 0; ky < kKh; ++ky) {{\n\
+                                                     const int iy = oh * kStride + ky - kPad;\n\
+                                                     if (static_cast<unsigned>(iy) >= static_cast<unsigned>(in_h)) {{\n\
+                                                         std::memset(dst + off, {pad_byte}, static_cast<size_t>(kKw) * static_cast<size_t>(in_ch));\n\
+                                                         off += kKw * in_ch;\n\
+                                                         continue;\n\
+                                                     }}\n\
+                                                     const uint8_t* xrow = x_base + static_cast<size_t>(iy) * x_row_bytes;\n\
+                                                     const int ix0 = ow * kStride - kPad;\n\
+                                                     if (!{is_signed_a} && ix0 >= 0 && ix0 + kKw <= in_w) {{\n\
+                                                         std::memcpy(dst + off, xrow + static_cast<size_t>(ix0) * static_cast<size_t>(in_ch), static_cast<size_t>(kKw) * static_cast<size_t>(in_ch));\n\
+                                                         off += kKw * in_ch;\n\
+                                                     }} else {{\n\
+                                                         for (int kx = 0; kx < kKw; ++kx) {{\n\
+                                                             const int ix = ix0 + kx;\n\
+                                                             if (static_cast<unsigned>(ix) < static_cast<unsigned>(in_w)) {{\n\
+                                                                 const uint8_t* src = xrow + static_cast<size_t>(ix) * static_cast<size_t>(in_ch);\n\
+                                                                 if ({is_signed_a}) {{\n\
+                                                                     for (int ic = 0; ic < in_ch; ++ic) dst[off + ic] = static_cast<uint8_t>(src[ic] ^ 0x80u);\n\
+                                                                 }} else {{\n\
+                                                                     std::memcpy(dst + off, src, static_cast<size_t>(in_ch));\n\
+                                                                 }}\n\
                                                              }} else {{\n\
-                                                                 std::memcpy(dst + off, src, static_cast<size_t>(in_ch));\n\
+                                                                 std::memset(dst + off, {pad_byte}, static_cast<size_t>(in_ch));\n\
                                                              }}\n\
-                                                         }} else {{\n\
-                                                             std::memset(dst + off, {pad_byte}, static_cast<size_t>(in_ch));\n\
+                                                             off += in_ch;\n\
                                                          }}\n\
-                                                         off += in_ch;\n\
                                                      }}\n\
                                                  }}\n\
+                                                 for (int kk = K; kk < k_pad; ++kk) dst[kk] = 0u;\n\
                                              }}\n\
-                                             for (int kk = K; kk < k_pad; ++kk) dst[kk] = 0u;\n\
+                                             a_strip = a_patch_ptr;\n\
                                          }}\n\
-                                         a_strip = a_patch.data();\n\
                                      }}\n\
                                      for (int nb = 0; nb < n_blocks; ++nb) {{\n\
                                          const int c0 = nb * kNr;\n\
                                          const int cn = std::min(kNr, out_ch - c0);\n\
                                          const int8_t* bp_nb = b_all_ptr + static_cast<size_t>(nb) * nb_bytes;\n\
+                                         #if defined(__AVXVNNI__) && defined(__x86_64__)\n\
+                                         if (use_direct) {{\n\
+                                             VnniAsmArgs dargs{{sp_rows, kKh, static_cast<int64_t>(ix0_strip) * static_cast<int64_t>(in_ch), static_cast<int64_t>(in_ch), static_cast<int64_t>(kStride) * static_cast<int64_t>(in_ch), static_cast<int64_t>(in_ch), static_cast<int64_t>(in_ch >> 2) * 64, bp_nb, reinterpret_cast<__m256i*>(c_tile)}};\n\
+                                             vnni_accum_16x6_asm(&dargs);\n\
+                                         }} else {{\n\
+                                             {micro_call}\n\
+                                         }}\n\
+                                         #else\n\
                                          {micro_call}\n\
+                                         #endif\n\
                                          if (cn == kNr) {{\n\
                                              for (int ri = 0; ri < rm; ++ri) {{\n\
                                                  const int row = r0 + ri;\n\
@@ -4862,6 +4892,7 @@ fn emit_contract_cpu(
                              thread_local std::vector<float> a_patch;\n\
                              const size_t ap_elems = static_cast<size_t>(kMr) * static_cast<size_t>(K);\n\
                              if (!{is_direct_f32} && a_patch.size() < ap_elems) a_patch.resize(ap_elems);\n\
+                             float* const a_patch_ptr = {is_direct_f32} ? nullptr : a_patch.data();\n\
                              alignas(64) float c_tile[kMr * kNr];\n\
                              for (int32_t oh = y_lo; oh < y_hi; ++oh) {{\n\
                                  for (int ow0 = 0; ow0 < out_w; ow0 += kMr) {{\n\
@@ -4873,7 +4904,7 @@ fn emit_contract_cpu(
                                      }} else {{\n\
                                          for (int ri = 0; ri < rm; ++ri) {{\n\
                                              const int ow = ow0 + ri;\n\
-                                             float* dst = a_patch.data() + static_cast<size_t>(ri) * static_cast<size_t>(K);\n\
+                                             float* dst = a_patch_ptr + static_cast<size_t>(ri) * static_cast<size_t>(K);\n\
                                              int off = 0;\n\
                                              for (int ky = 0; ky < kKh; ++ky) {{\n\
                                                  const int iy = oh * kStride + ky - kPad;\n\
@@ -4901,7 +4932,7 @@ fn emit_contract_cpu(
                                                  }}\n\
                                              }}\n\
                                          }}\n\
-                                         a_strip = a_patch.data();\n\
+                                         a_strip = a_patch_ptr;\n\
                                      }}\n\
                                      for (int nb = 0; nb < n_blocks; ++nb) {{\n\
                                          const int c0 = nb * kNr;\n\
@@ -5036,7 +5067,7 @@ fn emit_cpu_contract_expr(
                 ),
                 TileUnaryOp::Log => format!("std::log({a})"),
                 TileUnaryOp::Relu2 => format!(
-                    "([](float _r) {{ float _p = std::fmax(_r, 0.0f); return _p * _p; }}({a}))"
+                    "([](float _r) {{ float _p = std::max(_r, 0.0f); return _p * _p; }}({a}))"
                 ),
                 TileUnaryOp::Sign => format!(
                     "([](float _s) {{ return (_s > 0.0f) ? 1.0f : ((_s < 0.0f) ? -1.0f : 0.0f); }}({a}))"
@@ -5058,8 +5089,8 @@ fn emit_cpu_contract_expr(
                 TileBinaryOp::Sub => format!("({l} - {r})"),
                 TileBinaryOp::Mul => format!("({l} * {r})"),
                 TileBinaryOp::Div => format!("({l} / {r})"),
-                TileBinaryOp::Max => format!("std::fmax({l}, {r})"),
-                TileBinaryOp::Min => format!("std::fmin({l}, {r})"),
+                TileBinaryOp::Max => format!("std::max({l}, {r})"),
+                TileBinaryOp::Min => format!("std::min({l}, {r})"),
             }
         }
         TileExpr::Fma { a, b, c } => {
