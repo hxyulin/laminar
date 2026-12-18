@@ -653,6 +653,7 @@ impl MetalLowerCtx<'_> {
 
     #[expect(
         clippy::too_many_arguments,
+        clippy::too_many_lines,
         reason = "Rematerializes cross-reduction tile variables in Metal dynamic-width loops."
     )]
     fn emit_rematerialized_vars(
@@ -1576,6 +1577,7 @@ impl MetalLowerCtx<'_> {
             TileExpr::Var(name) => name.clone(),
             TileExpr::ConstF32(v) => format_msl_f32(*v),
             TileExpr::ConstI32(v) => format!("{v}.0f"),
+            TileExpr::IndexAsF32(idx) => format!("float({})", self.emit_index(idx)),
             TileExpr::Unary { op, operand } => emit_unary_msl(*op, &self.emit_scalar_expr(operand)),
             TileExpr::Binary { op, lhs, rhs } => emit_binary_msl(
                 *op,
@@ -1597,6 +1599,10 @@ impl MetalLowerCtx<'_> {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Lowers all TileExpr variants into Metal per-element expressions."
+    )]
     fn emit_elem_expr(
         &self,
         expr: &TileExpr,
@@ -1680,6 +1686,14 @@ impl MetalLowerCtx<'_> {
             }
             TileExpr::ConstF32(v) => format_msl_f32(*v),
             TileExpr::ConstI32(v) => format!("{v}.0f"),
+            TileExpr::IndexAsF32(idx) => {
+                let elem_m = if vec_elems == 1 {
+                    vec_idx_expr.to_owned()
+                } else {
+                    format!("(({vec_idx_expr}) * {vec_elems} + ({j_expr}))")
+                };
+                format!("float({})", self.emit_index_with_elem(idx, &elem_m))
+            }
             TileExpr::Unary { op, operand } => emit_unary_msl(
                 *op,
                 &self.emit_elem_expr(operand, j_expr, vec_elems, vec_idx_expr),

@@ -37,8 +37,10 @@ use anyhow::ensure;
 use crate::dsl::{
     EmittedKernelSource, TargetArch,
     cpu_microkernels::{
-        CPU_HYBRID_CORE_PRIMITIVES_CPP, CPU_SIMD_DOT_CPP, CPU_VNNI_SPATIAL_ASM_CPP,
+        CPU_HYBRID_CORE_PRIMITIVES_CPP, CPU_MMA_MICROKERNELS_CPP, CPU_SIMD_DOT_CPP,
+        CPU_VNNI_SPATIAL_ASM_CPP,
     },
+    lower_cpu::emit_cpu_program_body,
 };
 
 /// C ABI operator tag matching `LaminarCpuOp::kind` inside the emitted C++20 kernel library.
@@ -212,6 +214,84 @@ pub fn pack_weights_oihw_to_cpu_vnni_oc16_ic4(
     Ok(out)
 }
 
+/// Generates declarative `.lam` C++20 SIMD kernels lowered via [`emit_cpu_program_body`] for
+/// `OP_CONV2D_VNNI_U8` (6 packed `u8 × i8 -> u8` variants) and `OP_DSNT_2D_SOFTMAX`.
+fn emit_inline_lam_vision_kernels(arch: TargetArch) -> String {
+    let mut out = String::with_capacity(16384);
+    for &(ks, stride, pad) in &[(1usize, 1usize, 0usize), (3, 1, 1), (3, 2, 1)] {
+        for &has_res in &[false, true] {
+            let suffix = if has_res { "res" } else { "nores" };
+            let sym = format!("laminar_vision_vnni_u8_k{ks}s{stride}_{suffix}");
+            let (extra_params, epilogue) = if has_res {
+                (
+                    "    act eff_scale: f32,\n    act eff_bias: f32,\n    act residual: u8,\n    param eff_res_scale: f32,\n",
+                    "fma(load_scalar(residual, row * out_ch + elem), eff_res_scale, fma(acc, load_scalar(eff_scale, elem), load_scalar(eff_bias, elem)))",
+                )
+            } else {
+                (
+                    "    act eff_scale: f32,\n    act eff_bias: f32,\n",
+                    "fma(acc, load_scalar(eff_scale, elem), load_scalar(eff_bias, elem))",
+                )
+            };
+            let lam = format!(
+                "kernel {sym}(\n{extra_params}) {{\n\
+                     contract conv2d(\n\
+                         in_ch = 32, out_ch = 32, in_h = 32, in_w = 32,\n\
+                         kernel_h = {ks}, kernel_w = {ks}, stride = {stride}, pad = {pad},\n\
+                         packed_weights = true, weight = int8, act = u8, out = u8,\n\
+                     ) {{\n\
+                         epilogue {{\n\
+                             {epilogue}\n\
+                         }}\n\
+                     }}\n\
+                 }}"
+            );
+            let prog = crate::lang::parse_lam_single(&lam)
+                .expect("inline Conv2dVnniU8 .lam kernel must parse");
+            let _ = emit_cpu_program_body(&mut out, &sym, &prog, arch)
+                .expect("inline Conv2dVnniU8 .lam kernel must lower to CPU");
+        }
+    }
+
+    let dsnt_lam = "\
+kernel laminar_vision_dsnt2d_soft_argmax(
+    act logits: f32,
+    out corners: f32,
+    out vars: f32,
+    param total_rows: i32,
+    param num_kp: i32,
+    param hw: i32,
+    param w: i32,
+    param c_pad: i32,
+    param inv_w: f32,
+    param inv_h: f32,
+) {
+    tile_program rows(rows = total_rows, width = hw) {
+        let p = softmax_norm(load_scalar(logits, (row / num_kp) * hw * c_pad + elem * c_pad + (row % num_kp)));
+        let gx = (float_idx(elem % w) + 0.5) * inv_w;
+        let gy = (float_idx(elem / w) + 0.5) * inv_h;
+        let ex = reduce_sum(p * gx);
+        let ey = reduce_sum(p * gy);
+        let dx = gx - ex;
+        let dy = gy - ey;
+        store_scalar(corners, row * 2, ex);
+        store_scalar(corners, row * 2 + 1, ey);
+        store_scalar(vars, row * 2, reduce_sum(p * dx * dx));
+        store_scalar(vars, row * 2 + 1, reduce_sum(p * dy * dy));
+    }
+}";
+    let dsnt_prog =
+        crate::lang::parse_lam_single(dsnt_lam).expect("inline DSNT .lam kernel must parse");
+    let _ = emit_cpu_program_body(
+        &mut out,
+        "laminar_vision_dsnt2d_soft_argmax",
+        &dsnt_prog,
+        arch,
+    )
+    .expect("inline DSNT .lam kernel must lower to CPU");
+    out
+}
+
 /// Emits the reusable multi-threaded C++20 CPU SIMD vision kernel library (`AVX2 + FMA + AVX-VNNI`
 /// on x86_64 Linux, `NEON` on ARM64 macOS/Linux) ready for [`CpuSimdRuntime::compile_emitted`].
 #[must_use]
@@ -233,9 +313,13 @@ pub fn emit_cpu_vision_library(arch: TargetArch) -> EmittedKernelSource {
             "-pthread".to_owned(),
             "-fno-trapping-math".to_owned(),
             "-fno-math-errno".to_owned(),
+            "-fno-signed-zeros".to_owned(),
+            "-ffinite-math-only".to_owned(),
+            "-mprefer-vector-width=256".to_owned(),
         ]
     };
 
+    let lam_kernels_cpp = emit_inline_lam_vision_kernels(arch);
     let source = CPU_VISION_CPP_SOURCE
         .replace(
             "/*__LAMINAR_CPU_HYBRID_CORE_PRIMITIVES__*/",
@@ -245,7 +329,12 @@ pub fn emit_cpu_vision_library(arch: TargetArch) -> EmittedKernelSource {
         .replace(
             "/*__LAMINAR_CPU_VNNI_SPATIAL_ASM__*/",
             CPU_VNNI_SPATIAL_ASM_CPP,
-        );
+        )
+        .replace(
+            "/*__LAMINAR_CPU_MMA_MICROKERNELS__*/",
+            CPU_MMA_MICROKERNELS_CPP,
+        )
+        .replace("/*__LAMINAR_CPU_LAM_KERNELS__*/", &lam_kernels_cpp);
 
     EmittedKernelSource {
         program_name: "laminar_cpu_vision_lib".to_owned(),
@@ -266,6 +355,7 @@ const CPU_VISION_CPP_SOURCE: &str = r#"// Auto-generated by Laminar CPU SIMD Vis
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -273,6 +363,8 @@ const CPU_VISION_CPP_SOURCE: &str = r#"// Auto-generated by Laminar CPU SIMD Vis
 #include <sstream>
 #include <string>
 #include <thread>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #if defined(__linux__)
@@ -352,6 +444,43 @@ static inline uint8_t quant_u8(float v, float inv_s) {
 // ============================================================================
 
 /*__LAMINAR_CPU_HYBRID_CORE_PRIMITIVES__*/
+
+// Thin adapter routing `lower_cpu.rs`-emitted `.lam` kernels directly through the active
+// `HybridPool` worker context (`tl_active_graph_ctx`) so zero second thread pool is constructed.
+struct VisionKernelPoolShim {
+    template <typename Fn>
+    inline void parallel_for(
+        int32_t total_tiles,
+        int32_t p_chunk,
+        int32_t e_tail_reserve,
+        bool /*use_ecores*/,
+        Fn&& fn
+    ) {
+        if (total_tiles <= 0) return;
+        if (tl_active_graph_ctx != nullptr) {
+            parallel_for_hybrid(
+                *tl_active_graph_ctx,
+                total_tiles,
+                std::max(1, p_chunk),
+                std::max(0, e_tail_reserve),
+                tl_active_graph_use_ecores,
+                std::forward<Fn>(fn)
+            );
+            return;
+        }
+        fn(0, total_tiles);
+    }
+};
+
+static inline VisionKernelPoolShim& get_kernel_hybrid_pool() {
+    static VisionKernelPoolShim shim;
+    return shim;
+}
+
+/*__LAMINAR_CPU_SIMD_DOT__*/
+/*__LAMINAR_CPU_VNNI_SPATIAL_ASM__*/
+/*__LAMINAR_CPU_MMA_MICROKERNELS__*/
+/*__LAMINAR_CPU_LAM_KERNELS__*/
 
 static constexpr int32_t MAX_GRAPH_OPS = 128;
 
@@ -472,9 +601,12 @@ struct HybridPool {
                 const int32_t k = p_limit + (tid - cur_n_pcores);
                 if (k < B) {
                     HybridTaskCtx ctx{tid, 1, 1, false, nullptr, k};
+                    tl_active_graph_ctx = &ctx;
+                    tl_active_graph_use_ecores = false;
                     for (int32_t i = 0; i < cur_num_ops; ++i) {
                         exec_op_dispatch(cur_ops[i], ctx, false);
                     }
+                    tl_active_graph_ctx = nullptr;
                 }
                 return;
             }
@@ -482,9 +614,12 @@ struct HybridPool {
                 int32_t k = batch_ctr.next.fetch_add(1, std::memory_order_relaxed);
                 if (k >= p_limit) break;
                 HybridTaskCtx ctx{tid, 1, 1, true, nullptr, k};
+                tl_active_graph_ctx = &ctx;
+                tl_active_graph_use_ecores = false;
                 for (int32_t i = 0; i < cur_num_ops; ++i) {
                     exec_op_dispatch(cur_ops[i], ctx, false);
                 }
+                tl_active_graph_ctx = nullptr;
             }
             return;
         }
@@ -498,7 +633,10 @@ struct HybridPool {
                     all_barrier.wait(cur_n_active);
                 }
                 HybridTaskCtx ctx{tid, cur_n_active, cur_n_pcores, is_p, &tile_ctrs[i], -1};
+                tl_active_graph_ctx = &ctx;
+                tl_active_graph_use_ecores = true;
                 exec_op_dispatch(cur_ops[i], ctx, true);
+                tl_active_graph_ctx = nullptr;
                 if (i + 1 < cur_num_ops) {
                     all_barrier.wait(cur_n_active);
                 }
@@ -506,7 +644,10 @@ struct HybridPool {
             } else {
                 if (is_p) {
                     HybridTaskCtx ctx{tid, cur_n_pcores, cur_n_pcores, true, &tile_ctrs[i], -1};
+                    tl_active_graph_ctx = &ctx;
+                    tl_active_graph_use_ecores = false;
                     exec_op_dispatch(cur_ops[i], ctx, false);
+                    tl_active_graph_ctx = nullptr;
                     if (i + 1 < cur_num_ops && !op_use_ecores[i + 1]) {
                         p_barrier.wait(cur_n_pcores);
                     }
@@ -548,9 +689,12 @@ struct HybridPool {
         int32_t n_active = (req_threads <= 0) ? max_workers : std::min(req_threads, max_workers);
         if (n_active <= 1 || num_ops > MAX_GRAPH_OPS) {
             HybridTaskCtx ctx{0, 1, 1, true, nullptr, -1};
+            tl_active_graph_ctx = &ctx;
+            tl_active_graph_use_ecores = false;
             for (int32_t i = 0; i < num_ops; ++i) {
                 exec_op_dispatch(ops[i], ctx, false);
             }
+            tl_active_graph_ctx = nullptr;
             return;
         }
 
@@ -953,8 +1097,6 @@ static inline void epilogue_store_8u8_fast(
 #endif
 
 #if defined(__AVX2__) && defined(__FMA__)
-/*__LAMINAR_CPU_VNNI_SPATIAL_ASM__*/
-
 // Isolated zero-spill AVX-VNNI stem microkernel (12 acc + 2 w + 1 x = 15 YMM, 0 stack spills!)
 template <int KS, int STRIDE>
 [[gnu::noinline]]
@@ -2139,315 +2281,65 @@ static void run_conv2d_fp32(const LaminarCpuOp& op, const HybridTaskCtx& ctx, bo
 }
 
 // ============================================================================
-// 3. Zero-Spill, Zero-False-Sharing AVX-VNNI INT8 Conv2D
-//    - OC_BLK=16 x OW_BLK=6 (12 acc + 2 w + 1 x = 15 YMM, 0 spills!)
-//    - OC_BLK=8  x OW_BLK=12 exact tail for out_ch % 16 == 8 (24-ch layers!)
-//    - Parallelized strictly over `oy` rows (0 false sharing!) with L1d ox tiling
+// 3. Declarative `.lam`-Lowered AVX-VNNI INT8 Conv2D + Portable Scalar Fallback
+//    - Common `(ks, stride, pad) in {(1,1,0), (3,1,1), (3,2,1)}` with `C % 8 == 0`
+//      dispatch directly into `lower_cpu.rs`-emitted `contract conv2d` kernels
+//      (zero-spill `16x6` + `8x12` exact-tail AVX-VNNI / NEON, sharing `HybridPool`).
 // ============================================================================
 
-#if defined(__AVX2__) && defined(__FMA__)
-// Isolated zero-spill AVX-VNNI OC_BLK=16 x OW_BLK=6 interior row microkernel:
-// 12 YMM accumulators + 2 YMM weights + 1 YMM broadcast = 15 YMM (< 16), 0 vmovdqa spills!
-template <int KS, int STRIDE, bool HAS_RES>
-[[gnu::noinline]]
-static int32_t vnni_micro_row_16x6(
-    const uint8_t* const* __restrict__ in_rows,
-    int32_t ox_lo,
-    int32_t ox_hi,
-    int32_t pad,
-    int32_t in_c_pad,
-    int32_t out_c_pad,
-    size_t x_step,
-    const int8_t* __restrict__ wb,
-    int32_t ic4,
-    const float* __restrict__ esc_p,
-    const float* __restrict__ eb_p,
-    float eff_res_s,
-    const uint8_t* __restrict__ res_row_ob,
-    uint8_t* __restrict__ out_row_ob
-) {
-    const __m128i dummy_mask = _mm_set1_epi8(-1);
-    int32_t ox = ox_lo;
-    for (; ox + 6 <= ox_hi; ox += 6) {
-        const size_t base = static_cast<size_t>(ox) * out_c_pad;
-#if defined(__AVXVNNI__) && defined(__x86_64__)
-        alignas(32) __m256i acc[12];
-        const int64_t ix0b = static_cast<int64_t>(ox * STRIDE - pad) * in_c_pad;
-        VnniAsmArgs args{
-            in_rows, KS, ix0b, in_c_pad, static_cast<int64_t>(x_step),
-            static_cast<int64_t>(ic4) * 4, static_cast<int64_t>(ic4) * 64, wb, acc
-        };
-        vnni_accum_16x6_asm(&args);
-        epilogue_store_16u8_fast<HAS_RES, false>(acc[0],  acc[1],  esc_p, eb_p, eff_res_s, HAS_RES ? (res_row_ob + base + 0 * out_c_pad) : nullptr, dummy_mask, out_row_ob + base + 0 * out_c_pad);
-        epilogue_store_16u8_fast<HAS_RES, false>(acc[2],  acc[3],  esc_p, eb_p, eff_res_s, HAS_RES ? (res_row_ob + base + 1 * out_c_pad) : nullptr, dummy_mask, out_row_ob + base + 1 * out_c_pad);
-        epilogue_store_16u8_fast<HAS_RES, false>(acc[4],  acc[5],  esc_p, eb_p, eff_res_s, HAS_RES ? (res_row_ob + base + 2 * out_c_pad) : nullptr, dummy_mask, out_row_ob + base + 2 * out_c_pad);
-        epilogue_store_16u8_fast<HAS_RES, false>(acc[6],  acc[7],  esc_p, eb_p, eff_res_s, HAS_RES ? (res_row_ob + base + 3 * out_c_pad) : nullptr, dummy_mask, out_row_ob + base + 3 * out_c_pad);
-        epilogue_store_16u8_fast<HAS_RES, false>(acc[8],  acc[9],  esc_p, eb_p, eff_res_s, HAS_RES ? (res_row_ob + base + 4 * out_c_pad) : nullptr, dummy_mask, out_row_ob + base + 4 * out_c_pad);
-        epilogue_store_16u8_fast<HAS_RES, false>(acc[10], acc[11], esc_p, eb_p, eff_res_s, HAS_RES ? (res_row_ob + base + 5 * out_c_pad) : nullptr, dummy_mask, out_row_ob + base + 5 * out_c_pad);
-#else
-        alignas(32) __m256i acc[12];
-        for (int i = 0; i < 12; ++i) acc[i] = _mm256_setzero_si256();
-        const int32_t ix0 = ox * STRIDE - pad;
-        for (int32_t ky = 0; ky < KS; ++ky) {
-            const uint8_t* __restrict__ in_row = in_rows[ky];
-            if constexpr (KS > 1) { if (!in_row) continue; }
-            for (int32_t kx = 0; kx < KS; ++kx) {
-                const uint8_t* __restrict__ p0 = in_row + static_cast<size_t>(ix0 + kx) * in_c_pad;
-                const int8_t* __restrict__ wp = wb + static_cast<size_t>(ky * KS + kx) * ic4 * 64;
-                for (int32_t ig = 0; ig < ic4; ++ig, wp += 64) {
-                    __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp));
-                    __m256i w1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp + 32));
-                    const uint8_t* q = p0 + ig * 4;
-                    for (int p = 0; p < 6; ++p) {
-                        __m256i x = broadcast_u8x4(q + p * x_step);
-                        acc[p * 2]     = vnni_dpbusd(acc[p * 2],     x, w0);
-                        acc[p * 2 + 1] = vnni_dpbusd(acc[p * 2 + 1], x, w1);
-                    }
-                }
-            }
-        }
-        for (int p = 0; p < 6; ++p) {
-            epilogue_store_16u8_fast<HAS_RES, false>(acc[p * 2], acc[p * 2 + 1], esc_p, eb_p, eff_res_s, HAS_RES ? (res_row_ob + base + p * out_c_pad) : nullptr, dummy_mask, out_row_ob + base + p * out_c_pad);
-        }
-#endif
-    }
-    return ox;
-}
-
-// Isolated zero-spill AVX-VNNI OC_BLK=8 x OW_BLK=12 exact tail microkernel (for out_ch % 16 == 8)
-template <int KS, int STRIDE, bool HAS_RES>
-[[gnu::noinline]]
-static int32_t vnni_micro_row_8x12(
-    const uint8_t* const* __restrict__ in_rows,
-    int32_t ox_lo,
-    int32_t ox_hi,
-    int32_t pad,
-    int32_t in_c_pad,
-    int32_t out_c_pad,
-    size_t x_step,
-    const int8_t* __restrict__ wb,
-    int32_t ic4,
-    const float* __restrict__ esc_p,
-    const float* __restrict__ eb_p,
-    float eff_res_s,
-    const uint8_t* __restrict__ res_row_ob,
-    uint8_t* __restrict__ out_row_ob
-) {
-    int32_t ox = ox_lo;
-    for (; ox + 12 <= ox_hi; ox += 12) {
-        auto st8 = [&](int32_t p, __m256i v) {
-            const size_t off = static_cast<size_t>(ox + p) * out_c_pad;
-            epilogue_store_8u8_fast<HAS_RES>(v, esc_p, eb_p, eff_res_s, HAS_RES ? (res_row_ob + off) : nullptr, out_row_ob + off);
-        };
-#if defined(__AVXVNNI__) && defined(__x86_64__)
-        alignas(32) __m256i acc[12];
-        const int64_t ix0b = static_cast<int64_t>(ox * STRIDE - pad) * in_c_pad;
-        VnniAsmArgs args{
-            in_rows, KS, ix0b, in_c_pad, static_cast<int64_t>(x_step),
-            static_cast<int64_t>(ic4) * 4, static_cast<int64_t>(ic4) * 64, wb, acc
-        };
-        vnni_accum_8x12_asm(&args);
-        for (int32_t p = 0; p < 12; ++p) st8(p, acc[p]);
-#else
-        alignas(32) __m256i acc[12];
-        for (int i = 0; i < 12; ++i) acc[i] = _mm256_setzero_si256();
-        const int32_t ix0 = ox * STRIDE - pad;
-        for (int32_t ky = 0; ky < KS; ++ky) {
-            const uint8_t* __restrict__ in_row = in_rows[ky];
-            if constexpr (KS > 1) { if (!in_row) continue; }
-            for (int32_t kx = 0; kx < KS; ++kx) {
-                const uint8_t* __restrict__ p0 = in_row + static_cast<size_t>(ix0 + kx) * in_c_pad;
-                const int8_t* __restrict__ wp = wb + static_cast<size_t>(ky * KS + kx) * ic4 * 64;
-                for (int32_t ig = 0; ig < ic4; ++ig, wp += 64) {
-                    __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp));
-                    const uint8_t* q = p0 + ig * 4;
-                    for (int p = 0; p < 12; ++p) {
-                        acc[p] = vnni_dpbusd(acc[p], broadcast_u8x4(q + p * x_step), w0);
-                    }
-                }
-            }
-        }
-        for (int p = 0; p < 12; ++p) st8(p, acc[p]);
-#endif
-    }
-    return ox;
-}
-
-template <int KS, int STRIDE, bool HAS_RES>
-static void run_conv2d_vnni_u8_spec(const LaminarCpuOp& op, const HybridTaskCtx& ctx, bool use_ecores) {
-    const int32_t in_ch = op.in_ch;
-    const int32_t out_ch = op.out_ch;
-    const int32_t in_h = op.in_h;
-    const int32_t in_w = op.in_w;
-    const int32_t out_h = op.out_h;
-    const int32_t out_w = op.out_w;
-    const int32_t pad = op.pad;
-    const int32_t in_c_pad = pad_up(in_ch, 8);
-    const int32_t out_c_pad = pad_up(out_ch, 8);
-    const int32_t oc16 = (out_ch + 15) / 16;
-    const int32_t ic4 = (in_ch + 3) / 4;
-    constexpr int32_t KK = KS * KS;
-    const size_t w_ob_stride = static_cast<size_t>(KK) * ic4 * 64;
-    const size_t x_step = static_cast<size_t>(STRIDE) * in_c_pad;
-
-    const uint8_t* __restrict__ in_all = op.in_ptr;
-    const uint8_t* __restrict__ res_all = HAS_RES ? op.res_ptr : nullptr;
-    const int8_t* __restrict__ w_all = reinterpret_cast<const int8_t*>(op.w_ptr);
-    const float* __restrict__ b_all = op.b_ptr;
-    const float* __restrict__ sc_all = op.scale_ptr;
-    uint8_t* __restrict__ out_all = op.out_ptr;
-    const float inv_out = op.scale0;
-    const float eff_res_s = op.scale1 * inv_out;
-    const int32_t ox_lo = (pad + STRIDE - 1) / STRIDE;
-    const int32_t ox_hi = std::min(out_w, (in_w + pad - KS) / STRIDE + 1);
-
-    alignas(32) float eff_sc_all[256];
-    alignas(32) float eff_b_all[256];
-    const int32_t eff_n = std::min(256, oc16 * 16);
-    for (int32_t c = 0; c < eff_n; ++c) {
-        eff_sc_all[c] = (c < out_ch) ? (sc_all[c] * inv_out) : 0.0f;
-        eff_b_all[c]  = (c < out_ch) ? (b_all[c] * inv_out) : 0.0f;
-    }
-
-    const int32_t p_chunk = (out_h >= 160) ? 4 : ((out_h >= 64) ? 2 : 1);
-    const int32_t tail_res = std::min(out_h / 3, ctx.n_pcores * 4);
-
-    parallel_for_hybrid(ctx, out_h, p_chunk, tail_res, use_ecores, [&](int32_t y_lo, int32_t y_hi) {
-        const __m128i full_mask = _mm_set1_epi8(-1);
-        for (int32_t oy = y_lo; oy < y_hi; ++oy) {
-            uint8_t* __restrict__ out_row = out_all + static_cast<size_t>(oy) * out_w * out_c_pad;
-            const uint8_t* __restrict__ res_row = HAS_RES ? (res_all + static_cast<size_t>(oy) * out_w * out_c_pad) : nullptr;
-
-            const uint8_t* in_rows[KS];
-            for (int32_t ky = 0; ky < KS; ++ky) {
-                int32_t iy = oy * STRIDE + ky - pad;
-                in_rows[ky] = (KS == 1 || static_cast<uint32_t>(iy) < static_cast<uint32_t>(in_h))
-                    ? (in_all + static_cast<size_t>(iy) * in_w * in_c_pad)
-                    : nullptr;
-            }
-
-            for (int32_t ob = 0; ob < oc16; ++ob) {
-                const int8_t* __restrict__ wb = w_all + static_cast<size_t>(ob) * w_ob_stride;
-                alignas(32) float esc_local[16];
-                alignas(32) float eb_local[16];
-                const float* esc_p;
-                const float* eb_p;
-                if (ob * 16 + 16 <= eff_n) {
-                    esc_p = eff_sc_all + ob * 16;
-                    eb_p  = eff_b_all + ob * 16;
-                } else {
-                    for (int32_t l = 0; l < 16; ++l) {
-                        int32_t c = ob * 16 + l;
-                        esc_local[l] = (c < out_ch) ? (sc_all[c] * inv_out) : 0.0f;
-                        eb_local[l]  = (c < out_ch) ? (b_all[c] * inv_out) : 0.0f;
-                    }
-                    esc_p = esc_local;
-                    eb_p  = eb_local;
-                }
-
-                const bool full16 = (ob * 16 + 16 <= out_ch);
-                const bool exact8 = (!full16 && ob * 16 + 8 == out_ch);
-                uint8_t* __restrict__ out_ob = out_row + ob * 16;
-                const uint8_t* __restrict__ res_ob = HAS_RES ? (res_row + ob * 16) : nullptr;
-
-                if (exact8) {
-                    auto do_px8 = [&](int32_t x) {
-                        __m256i a0 = _mm256_setzero_si256();
-                        const int32_t ix0 = x * STRIDE - pad;
-                        for (int32_t ky = 0; ky < KS; ++ky) {
-                            const uint8_t* in_row = in_rows[ky];
-                            if constexpr (KS > 1) { if (!in_row) continue; }
-                            for (int32_t kx = 0; kx < KS; ++kx) {
-                                int32_t ix = ix0 + kx;
-                                if constexpr (KS > 1) {
-                                    if (static_cast<uint32_t>(ix) >= static_cast<uint32_t>(in_w)) continue;
-                                }
-                                const uint8_t* px = in_row + static_cast<size_t>(ix) * in_c_pad;
-                                const int8_t* wp = wb + static_cast<size_t>(ky * KS + kx) * ic4 * 64;
-                                for (int32_t ig = 0; ig < ic4; ++ig) {
-                                    a0 = vnni_dpbusd(a0, broadcast_u8x4(px + ig * 4),
-                                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp + ig * 64)));
-                                }
-                            }
-                        }
-                        const size_t off = static_cast<size_t>(x) * out_c_pad;
-                        epilogue_store_8u8_fast<HAS_RES>(a0, esc_p, eb_p, eff_res_s, HAS_RES ? (res_ob + off) : nullptr, out_ob + off);
-                    };
-
-                    int32_t ox = 0;
-                    for (; ox < ox_lo && ox < out_w; ++ox) do_px8(ox);
-                    if (ox < ox_hi) {
-                        ox = vnni_micro_row_8x12<KS, STRIDE, HAS_RES>(
-                            in_rows, ox, ox_hi, pad, in_c_pad, out_c_pad, x_step,
-                            wb, ic4, esc_p, eb_p, eff_res_s, res_ob, out_ob
-                        );
-                    }
-                    for (; ox < out_w; ++ox) do_px8(ox);
-                    continue;
-                }
-
-                alignas(16) uint8_t mask_arr[16];
-                if (!full16) {
-                    for (int32_t l = 0; l < 16; ++l) mask_arr[l] = (ob * 16 + l < out_ch) ? 0xFFu : 0x00u;
-                }
-                const __m128i ch_mask = full16 ? full_mask : _mm_load_si128(reinterpret_cast<const __m128i*>(mask_arr));
-
-                auto do_px16 = [&](int32_t x) {
-                    __m256i a0 = _mm256_setzero_si256();
-                    __m256i a1 = _mm256_setzero_si256();
-                    const int32_t ix0 = x * STRIDE - pad;
-                    for (int32_t ky = 0; ky < KS; ++ky) {
-                        const uint8_t* in_row = in_rows[ky];
-                        if constexpr (KS > 1) { if (!in_row) continue; }
-                        for (int32_t kx = 0; kx < KS; ++kx) {
-                            int32_t ix = ix0 + kx;
-                            if constexpr (KS > 1) {
-                                if (static_cast<uint32_t>(ix) >= static_cast<uint32_t>(in_w)) continue;
-                            }
-                            const uint8_t* px = in_row + static_cast<size_t>(ix) * in_c_pad;
-                            const int8_t* wp = wb + static_cast<size_t>(ky * KS + kx) * ic4 * 64;
-                            for (int32_t ig = 0; ig < ic4; ++ig) {
-                                __m256i xv = broadcast_u8x4(px + ig * 4);
-                                a0 = vnni_dpbusd(a0, xv, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp + ig * 64)));
-                                a1 = vnni_dpbusd(a1, xv, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp + ig * 64 + 32)));
-                            }
-                        }
-                    }
-                    const size_t off = static_cast<size_t>(x) * out_c_pad;
-                    if (full16) {
-                        epilogue_store_16u8_fast<HAS_RES, false>(a0, a1, esc_p, eb_p, eff_res_s, HAS_RES ? (res_ob + off) : nullptr, ch_mask, out_ob + off);
-                    } else {
-                        epilogue_store_16u8_fast<HAS_RES, true>(a0, a1, esc_p, eb_p, eff_res_s, HAS_RES ? (res_ob + off) : nullptr, ch_mask, out_ob + off);
-                    }
-                };
-
-                int32_t ox = 0;
-                for (; ox < ox_lo && ox < out_w; ++ox) do_px16(ox);
-                if (full16 && ox + 6 <= ox_hi) {
-                    ox = vnni_micro_row_16x6<KS, STRIDE, HAS_RES>(
-                        in_rows, ox, ox_hi, pad, in_c_pad, out_c_pad, x_step,
-                        wb, ic4, esc_p, eb_p, eff_res_s, res_ob, out_ob
-                    );
-                }
-                for (; ox < out_w; ++ox) do_px16(ox);
-            }
-        }
-    });
-}
-
-template <int KS, int STRIDE>
-static inline void dispatch_vnni_res(const LaminarCpuOp& op, const HybridTaskCtx& ctx, bool use_ecores) {
-    if (op.has_residual) run_conv2d_vnni_u8_spec<KS, STRIDE, true>(op, ctx, use_ecores);
-    else                 run_conv2d_vnni_u8_spec<KS, STRIDE, false>(op, ctx, use_ecores);
-}
-#endif
-
 static void run_conv2d_vnni_u8(const LaminarCpuOp& op, const HybridTaskCtx& ctx, bool use_ecores) {
-#if defined(__AVX2__) && defined(__FMA__)
-    if (op.kernel_size == 3 && op.stride == 1) { dispatch_vnni_res<3, 1>(op, ctx, use_ecores); return; }
-    if (op.kernel_size == 3 && op.stride == 2) { dispatch_vnni_res<3, 2>(op, ctx, use_ecores); return; }
-    if (op.kernel_size == 1 && op.stride == 1) { dispatch_vnni_res<1, 1>(op, ctx, use_ecores); return; }
-#endif
+    if ((op.in_ch & 7) == 0 && (op.out_ch & 7) == 0 && op.batch == 1) {
+        const bool is_k1s1 = (op.kernel_size == 1 && op.stride == 1 && op.pad == 0);
+        const bool is_k3s1 = (op.kernel_size == 3 && op.stride == 1 && op.pad == 1);
+        const bool is_k3s2 = (op.kernel_size == 3 && op.stride == 2 && op.pad == 1);
+        if (is_k1s1 || is_k3s1 || is_k3s2) {
+            alignas(32) float esc_stk[256];
+            alignas(32) float eb_stk[256];
+            thread_local std::vector<float> esc_heap;
+            thread_local std::vector<float> eb_heap;
+            float* esc = (op.out_ch <= 256) ? esc_stk : (esc_heap.resize(static_cast<size_t>(op.out_ch)), esc_heap.data());
+            float* eb  = (op.out_ch <= 256) ? eb_stk  : (eb_heap.resize(static_cast<size_t>(op.out_ch)), eb_heap.data());
+            const float inv_out = op.scale0;
+            for (int32_t c = 0; c < op.out_ch; ++c) {
+                esc[c] = op.scale_ptr[c] * inv_out;
+                eb[c]  = op.b_ptr[c] * inv_out;
+            }
+            const float eff_res_s = op.scale1 * inv_out;
+            const auto* w_i8 = reinterpret_cast<const int8_t*>(op.w_ptr);
+            if (is_k1s1) {
+                if (op.has_residual) {
+                    laminar_vision_vnni_u8_k1s1_res(
+                        op.in_ptr, w_i8, op.out_ptr, esc, eb, op.res_ptr, eff_res_s,
+                        op.in_h, op.in_w, op.in_ch, op.out_ch, op.out_h, op.out_w);
+                } else {
+                    laminar_vision_vnni_u8_k1s1_nores(
+                        op.in_ptr, w_i8, op.out_ptr, esc, eb,
+                        op.in_h, op.in_w, op.in_ch, op.out_ch, op.out_h, op.out_w);
+                }
+            } else if (is_k3s1) {
+                if (op.has_residual) {
+                    laminar_vision_vnni_u8_k3s1_res(
+                        op.in_ptr, w_i8, op.out_ptr, esc, eb, op.res_ptr, eff_res_s,
+                        op.in_h, op.in_w, op.in_ch, op.out_ch, op.out_h, op.out_w);
+                } else {
+                    laminar_vision_vnni_u8_k3s1_nores(
+                        op.in_ptr, w_i8, op.out_ptr, esc, eb,
+                        op.in_h, op.in_w, op.in_ch, op.out_ch, op.out_h, op.out_w);
+                }
+            } else {
+                if (op.has_residual) {
+                    laminar_vision_vnni_u8_k3s2_res(
+                        op.in_ptr, w_i8, op.out_ptr, esc, eb, op.res_ptr, eff_res_s,
+                        op.in_h, op.in_w, op.in_ch, op.out_ch, op.out_h, op.out_w);
+                } else {
+                    laminar_vision_vnni_u8_k3s2_nores(
+                        op.in_ptr, w_i8, op.out_ptr, esc, eb,
+                        op.in_h, op.in_w, op.in_ch, op.out_ch, op.out_h, op.out_w);
+                }
+            }
+            return;
+        }
+    }
     const int32_t in_ch = op.in_ch;
     const int32_t out_ch = op.out_ch;
     const int32_t in_h = op.in_h;
@@ -2723,8 +2615,6 @@ static void run_upsample_add_u8(const LaminarCpuOp& op, const HybridTaskCtx& ctx
 // 5. Vectorized AVX2 Final 1x1 FP32-Weight Detection Head -> NCHW FP32 [out_ch, H, W]
 // ============================================================================
 
-/*__LAMINAR_CPU_SIMD_DOT__*/
-
 static void run_head_1x1(const LaminarCpuOp& op, bool in_u8, const HybridTaskCtx& ctx, bool use_ecores) {
     const int32_t in_ch = op.in_ch;
     const int32_t out_ch = op.out_ch;
@@ -2928,8 +2818,7 @@ static void run_warp_affine_crop_fp32(const LaminarCpuOp& op, const HybridTaskCt
     });
 }
 
-static void run_dsnt2d_soft_argmax(const LaminarCpuOp& op, const HybridTaskCtx& ctx, bool use_ecores) {
-    const int32_t batch = op.batch;
+static void run_dsnt2d_soft_argmax(const LaminarCpuOp& op, const HybridTaskCtx& ctx, bool /*use_ecores*/) {
     const int32_t num_kp = op.in_ch;
     const int32_t h = op.in_h;
     const int32_t w = op.in_w;
@@ -2941,62 +2830,19 @@ static void run_dsnt2d_soft_argmax(const LaminarCpuOp& op, const HybridTaskCtx& 
     float* corners = reinterpret_cast<float*>(op.out_ptr);
     float* vars = reinterpret_cast<float*>(op.out1_ptr);
 
-    auto run_kp = [&](int32_t b, int32_t kp) {
-        const int32_t idx = b * num_kp + kp;
-        const float* base = logits + static_cast<size_t>(b) * hw * c_pad;
-        float gmax = -3.402823466e+38f;
-        for (int32_t i = 0; i < hw; ++i) {
-            float v = base[i * c_pad + kp];
-            if (v > gmax) gmax = v;
-        }
-        // Single-pass exp: cache ew[] in stack buffer (saves 50% of std::exp calls!)
-        float ew_stack[512];
-        thread_local static std::vector<float> ew_heap;
-        float* ew = (hw <= 512) ? ew_stack : (ew_heap.resize(static_cast<size_t>(hw)), ew_heap.data());
-        float sum_w = 0.0f, sum_x = 0.0f, sum_y = 0.0f;
-        for (int32_t y = 0; y < h; ++y) {
-            float cy = (static_cast<float>(y) + 0.5f) * inv_h;
-            for (int32_t x = 0; x < w; ++x) {
-                int32_t p = y * w + x;
-                float e = std::exp(base[p * c_pad + kp] - gmax);
-                ew[p] = e;
-                sum_w += e;
-                sum_x += e * ((static_cast<float>(x) + 0.5f) * inv_w);
-                sum_y += e * cy;
-            }
-        }
-        float inv_t = 1.0f / std::max(sum_w, 1e-30f);
-        float ex = sum_x * inv_t;
-        float ey = sum_y * inv_t;
-        float vx = 0.0f, vy = 0.0f;
-        for (int32_t y = 0; y < h; ++y) {
-            float dy = (static_cast<float>(y) + 0.5f) * inv_h - ey;
-            float dy2 = dy * dy;
-            for (int32_t x = 0; x < w; ++x) {
-                float prob = ew[y * w + x] * inv_t;
-                float dx = (static_cast<float>(x) + 0.5f) * inv_w - ex;
-                vx += prob * dx * dx;
-                vy += prob * dy2;
-            }
-        }
-        corners[idx * 2 + 0] = ex;
-        corners[idx * 2 + 1] = ey;
-        vars[idx * 2 + 0] = vx;
-        vars[idx * 2 + 1] = vy;
-    };
-
     if (ctx.batch_idx >= 0) {
-        for (int32_t kp = 0; kp < num_kp; ++kp) run_kp(ctx.batch_idx, kp);
+        const size_t b = static_cast<size_t>(ctx.batch_idx);
+        laminar_vision_dsnt2d_soft_argmax(
+            logits + b * static_cast<size_t>(hw) * static_cast<size_t>(c_pad),
+            corners + b * static_cast<size_t>(num_kp) * 2,
+            vars + b * static_cast<size_t>(num_kp) * 2,
+            num_kp, num_kp, hw, w, c_pad, inv_w, inv_h
+        );
         return;
     }
-    const int32_t total = batch * num_kp;
-    parallel_for_hybrid(ctx, total, 1, ctx.n_pcores, use_ecores, [&](int32_t lo, int32_t hi) {
-        for (int32_t idx = lo; idx < hi; ++idx) {
-            const int32_t b = idx / num_kp;
-            const int32_t kp = idx - b * num_kp;
-            run_kp(b, kp);
-        }
-    });
+    laminar_vision_dsnt2d_soft_argmax(
+        logits, corners, vars, op.batch * num_kp, num_kp, hw, w, c_pad, inv_w, inv_h
+    );
 }
 
 static inline void pool_gap_gmp_nhwc(
@@ -3264,6 +3110,12 @@ mod tests {
         assert!(em.source.contains("laminar_cpu_vision_isa_flags"));
         assert!(em.source.contains("laminar_cpu_vision_topology"));
         assert!(em.source.contains("laminar_cpu_vision_memcpy"));
+        assert!(em.source.contains("laminar_vision_vnni_u8_k1s1_nores"));
+        assert!(em.source.contains("laminar_vision_vnni_u8_k3s1_res"));
+        assert!(em.source.contains("laminar_vision_vnni_u8_k3s2_nores"));
+        assert!(em.source.contains("laminar_vision_dsnt2d_soft_argmax"));
+        assert!(!em.source.contains("run_conv2d_vnni_u8_spec"));
+        assert!(!em.source.contains("vnni_micro_row_8x12"));
 
         let w_f32: Vec<f32> = (0..12 * 6 * 9).map(|i| i as f32 * 0.01).collect();
         let pf = pack_weights_oihw_to_cpu_f32_oc8(&w_f32, 12, 6, 3).expect("pack f32");

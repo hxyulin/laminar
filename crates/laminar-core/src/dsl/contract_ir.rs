@@ -1335,7 +1335,7 @@ fn validate_epilogue_expr(
             );
             validate_epilogue_index(base, bufs, scalars)?;
         }
-        TileExpr::ConstF32(_) | TileExpr::ConstI32(_) => {}
+        TileExpr::ConstF32(_) | TileExpr::ConstI32(_) | TileExpr::IndexAsF32(_) => {}
         TileExpr::Unary { operand, .. } => {
             validate_epilogue_expr(operand, acc_syms, bufs, scalars)?;
         }

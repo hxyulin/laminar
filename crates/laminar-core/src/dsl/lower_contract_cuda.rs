@@ -1598,6 +1598,10 @@ pub(crate) fn emit_cuda_epilogue_expr(
         }
         TileExpr::ConstF32(v) => format_cuda_f32(*v),
         TileExpr::ConstI32(v) => format!("{v}.0f"),
+        TileExpr::IndexAsF32(idx) => format!(
+            "static_cast<float>({})",
+            emit_cuda_index_expr(idx, row_c, group_c, elem_c)
+        ),
         TileExpr::Unary { op, operand } => {
             let a = emit_cuda_epilogue_expr(operand, acc_map, buf_encs, row_c, group_c, elem_c);
             match op {

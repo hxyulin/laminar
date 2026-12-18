@@ -1523,6 +1523,10 @@ pub(crate) fn emit_metal_epilogue_expr(
         }
         TileExpr::ConstF32(v) => format_msl_f32(*v),
         TileExpr::ConstI32(v) => format!("{v}.0f"),
+        TileExpr::IndexAsF32(idx) => format!(
+            "float({})",
+            emit_metal_index_expr(idx, scalars, row_m, group_m, elem_m)
+        ),
         TileExpr::Unary { op, operand } => {
             let a = emit_metal_epilogue_expr(
                 operand, acc_map, buf_encs, scalars, row_m, group_m, elem_m,

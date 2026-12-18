@@ -148,6 +148,7 @@ fn cpu_compile_flags(arch: TargetArch, wants_vnni: bool) -> Vec<String> {
                 "-ffinite-math-only".to_owned(),
                 "-mavx2".to_owned(),
                 "-mfma".to_owned(),
+                "-mprefer-vector-width=256".to_owned(),
             ];
             if wants_vnni {
                 flags.push("-mavxvnni".to_owned());
@@ -232,7 +233,7 @@ fn emit_cpu_bundle_thunk(out: &mut String, sym: &str, program: &KernelProgram) {
     clippy::too_many_lines,
     reason = "Dispatches all KernelBody variants into C++20 SIMD codegen."
 )]
-fn emit_cpu_program_body(
+pub(crate) fn emit_cpu_program_body(
     src: &mut String,
     entry_symbol: &str,
     program: &KernelProgram,
@@ -3879,6 +3880,9 @@ fn emit_tile_program_cpu(
             }
             TileExpr::ConstF32(v) => format!("{v:.8e}f"),
             TileExpr::ConstI32(v) => format!("{v}.0f"),
+            TileExpr::IndexAsF32(idx) => {
+                format!("static_cast<float>({})", cpu_idx(idx, elem_var))
+            }
             TileExpr::Unary { op, operand } => {
                 cpu_unary(*op, &cpu_expr(operand, spec, kinds, elem_var, red_map))
             }
@@ -4007,7 +4011,9 @@ fn emit_tile_program_cpu(
                     if kinds.get(name).copied() == Some(ValueKind::Tile) {
                         let _ = writeln!(
                             out,
-                            "{indent}std::vector<float> {name}(static_cast<size_t>({extent_var}));"
+                            "{indent}float _stk_{name}[512];\n\
+                             {indent}thread_local std::vector<float> _heap_{name};\n\
+                             {indent}float* {name} = ({extent_var} <= 512) ? _stk_{name} : (_heap_{name}.resize(static_cast<size_t>({extent_var})), _heap_{name}.data());"
                         );
                         let _ = writeln!(
                             out,
@@ -4479,12 +4485,7 @@ fn emit_contract_cpu(
                     QuantEncoding::I32 => "int",
                     other => other.cpp_storage_type(),
                 };
-                let is_ep = is_conv2d_contract
-                    && !matches!(
-                        name.as_str(),
-                        "in_h" | "in_w" | "in_ch" | "out_ch" | "out_h" | "out_w"
-                    );
-                if is_ep {
+                if is_conv2d_contract {
                     sig.push(format!("{ty} _arg_{name}"));
                     let _ = writeln!(conv_epilogue_binds, "        const {ty} {name} = _arg_{name};");
                 } else {
@@ -4800,6 +4801,12 @@ fn emit_contract_cpu(
             let _ = writeln!(
                 out,
                 "    // Conv2d ({kernel_h}x{kernel_w} s={stride} p={pad} packed={packed_weights}) | CpuMma={mma:?} + KernelHybridPool\n\
+                     const int in_h = _arg_in_h;\n\
+                     const int in_w = _arg_in_w;\n\
+                     const int in_ch = _arg_in_ch;\n\
+                     const int out_ch = _arg_out_ch;\n\
+                     const int out_h = _arg_out_h;\n\
+                     const int out_w = _arg_out_w;\n\
                      constexpr int kKh = {kernel_h};\n\
                      constexpr int kKw = {kernel_w};\n\
                      constexpr int kStride = {stride};\n\
@@ -4818,6 +4825,119 @@ fn emit_contract_cpu(
                 } else {
                     "gemm_micro_vnni_6x16(a_strip, k_pad, bp_nb, k_pad, rm, c_tile);"
                 };
+                let avx2_lo = emit_cpu_contract_expr_avx2(
+                    spec.epilogue.as_ref(),
+                    &buf_encs,
+                    "ct",
+                    "row",
+                    0,
+                    spec.out_enc == QuantEncoding::U8,
+                );
+                let avx2_hi = emit_cpu_contract_expr_avx2(
+                    spec.epilogue.as_ref(),
+                    &buf_encs,
+                    "ct",
+                    "row",
+                    8,
+                    spec.out_enc == QuantEncoding::U8,
+                );
+                let store_8_body = if spec.out_enc == QuantEncoding::U8 {
+                    if let Some(ref vlo) = avx2_lo {
+                        format!(
+                            "#if defined(__AVX2__) && defined(__FMA__)\n\
+                             {{\n\
+                                 const __m256 _v255 = _mm256_set1_ps(255.0f);\n\
+                                 __m256 _f0 = _mm256_min_ps({vlo}, _v255);\n\
+                                 __m256i _q0 = _mm256_cvtps_epi32(_f0);\n\
+                                 __m256i _p16 = _mm256_permute4x64_epi64(_mm256_packus_epi32(_q0, _q0), 0xD8);\n\
+                                 __m128i _p8 = _mm_packus_epi16(_mm256_castsi256_si128(_p16), _mm256_castsi256_si128(_p16));\n\
+                                 _mm_storel_epi64(reinterpret_cast<__m128i*>(out_p), _p8);\n\
+                             }}\n\
+                             #else\n\
+                             alignas(32) float _fv[8];\n\
+                             for (int ci = 0; ci < 8; ++ci) {{\n\
+                                 const int col = c0 + ci;\n\
+                                 float acc = static_cast<float>(ct[ci]);\n\
+                                 _fv[ci] = {epi};\n\
+                             }}\n\
+                             store_f32x8_to_u8(_fv, out_p);\n\
+                             #endif"
+                        )
+                    } else {
+                        format!(
+                            "alignas(32) float _fv[8];\n\
+                             #if defined(__GNUC__) && !defined(__clang__)\n\
+                             #pragma GCC ivdep\n\
+                             #endif\n\
+                             for (int ci = 0; ci < 8; ++ci) {{\n\
+                                 const int col = c0 + ci;\n\
+                                 float acc = static_cast<float>(ct[ci]);\n\
+                                 _fv[ci] = {epi};\n\
+                             }}\n\
+                             store_f32x8_to_u8(_fv, out_p);"
+                        )
+                    }
+                } else {
+                    format!(
+                        "#if defined(__GNUC__) && !defined(__clang__)\n\
+                         #pragma GCC ivdep\n\
+                         #endif\n\
+                         for (int ci = 0; ci < 8; ++ci) {{\n\
+                             const int col = c0 + ci;\n\
+                             float acc = static_cast<float>(ct[ci]);\n\
+                             out_p[ci] = {st};\n\
+                         }}"
+                    )
+                };
+                let store_16_body = if spec.out_enc == QuantEncoding::U8 {
+                    if let (Some(vlo), Some(vhi)) = (&avx2_lo, &avx2_hi) {
+                        format!(
+                            "#if defined(__AVX2__) && defined(__FMA__)\n\
+                             {{\n\
+                                 const __m256 _v255 = _mm256_set1_ps(255.0f);\n\
+                                 __m256 _f0 = _mm256_min_ps({vlo}, _v255);\n\
+                                 __m256 _f1 = _mm256_min_ps({vhi}, _v255);\n\
+                                 __m256i _p16 = _mm256_permute4x64_epi64(\n\
+                                     _mm256_packus_epi32(_mm256_cvtps_epi32(_f0), _mm256_cvtps_epi32(_f1)), 0xD8);\n\
+                                 __m128i _p8 = _mm_packus_epi16(_mm256_castsi256_si128(_p16), _mm256_extracti128_si256(_p16, 1));\n\
+                                 _mm_storeu_si128(reinterpret_cast<__m128i*>(out_p), _p8);\n\
+                             }}\n\
+                             #else\n\
+                             alignas(32) float _fv[16];\n\
+                             for (int ci = 0; ci < 16; ++ci) {{\n\
+                                 const int col = c0 + ci;\n\
+                                 float acc = static_cast<float>(ct[ci]);\n\
+                                 _fv[ci] = {epi};\n\
+                             }}\n\
+                             store_f32x16_to_u8(_fv, out_p);\n\
+                             #endif"
+                        )
+                    } else {
+                        format!(
+                            "alignas(32) float _fv[16];\n\
+                             #if defined(__GNUC__) && !defined(__clang__)\n\
+                             #pragma GCC ivdep\n\
+                             #endif\n\
+                             for (int ci = 0; ci < 16; ++ci) {{\n\
+                                 const int col = c0 + ci;\n\
+                                 float acc = static_cast<float>(ct[ci]);\n\
+                                 _fv[ci] = {epi};\n\
+                             }}\n\
+                             store_f32x16_to_u8(_fv, out_p);"
+                        )
+                    }
+                } else {
+                    format!(
+                        "#if defined(__GNUC__) && !defined(__clang__)\n\
+                         #pragma GCC ivdep\n\
+                         #endif\n\
+                         for (int ci = 0; ci < 16; ++ci) {{\n\
+                             const int col = c0 + ci;\n\
+                             float acc = static_cast<float>(ct[ci]);\n\
+                             out_p[ci] = {st};\n\
+                         }}"
+                    )
+                };
                 let _ = writeln!(
                     out,
                     "    constexpr int kMr = {};\n\
@@ -4827,13 +4947,13 @@ fn emit_contract_cpu(
                          const int n_blocks = (out_ch + kNr - 1) / kNr;\n\
                          const size_t nb_bytes = static_cast<size_t>(kg_n) * {pack_b_stride};\n\
                          const bool use_prepacked = ({packed_weights}) && (!{is_signed_a}) && (!{is_8x12}) && ((in_ch & 3) == 0);\n\
-                         thread_local std::vector<int8_t> b_all;\n\
-                         thread_local std::vector<int32_t> b_col_sum;\n\
                          const int8_t* b_all_ptr = nullptr;\n\
                          const int32_t* b_sum_ptr = nullptr;\n\
                          if (use_prepacked) {{\n\
                              b_all_ptr = reinterpret_cast<const int8_t*>(w);\n\
                          }} else {{\n\
+                             thread_local std::vector<int8_t> b_all;\n\
+                             thread_local std::vector<int32_t> b_col_sum;\n\
                              if (b_all.size() < static_cast<size_t>(n_blocks) * nb_bytes) b_all.resize(static_cast<size_t>(n_blocks) * nb_bytes);\n\
                              if ({is_signed_a} && b_col_sum.size() < static_cast<size_t>(out_ch)) b_col_sum.resize(static_cast<size_t>(out_ch));\n\
                              std::memset(b_all.data(), 0, static_cast<size_t>(n_blocks) * nb_bytes);\n\
@@ -4866,28 +4986,30 @@ fn emit_contract_cpu(
 {conv_epilogue_binds}\
                                  alignas(64) int32_t c_tile16[6 * 16];\n\
                                  alignas(64) int32_t c_tile8[12 * 8];\n\
-                                 for (int32_t t = t_lo; t < t_hi; ++t) {{\n\
-                                     const int r0 = t * 12;\n\
-                                     const int rm12 = std::min(12, M - r0);\n\
-                                     for (int nb = 0; nb < n_blocks; ++nb) {{\n\
-                                         const int c0 = nb * 16;\n\
-                                         const int cn = std::min(16, out_ch - c0);\n\
-                                         const int8_t* bp_nb = b_all_ptr + static_cast<size_t>(nb) * nb_bytes;\n\
-                                         if (cn <= 8) {{\n\
+                                 for (int nb = 0; nb < n_blocks; ++nb) {{\n\
+                                     const int c0 = nb * 16;\n\
+                                     const int cn = std::min(16, out_ch - c0);\n\
+                                     const int8_t* bp_nb = b_all_ptr + static_cast<size_t>(nb) * nb_bytes;\n\
+                                     if (cn <= 8) {{\n\
+                                         for (int32_t t = t_lo; t < t_hi; ++t) {{\n\
+                                             const int r0 = t * 12;\n\
+                                             const int rm12 = std::min(12, M - r0);\n\
+                                             #if defined(__x86_64__) && (defined(__AVXVNNI__) || defined(__AVX512VNNI__))\n\
+                                             if (rm12 == 12) {{\n\
+                                                 GemmVnniAsmArgs gargs{{x_base + static_cast<size_t>(r0) * static_cast<size_t>(K), K, bp_nb, k_pad, c_tile8, 64}};\n\
+                                                 gemm_vnni_12x8_asm_impl(&gargs);\n\
+                                             }} else {{\n\
+                                                 gemm_micro_vnni_12x8(x_base + static_cast<size_t>(r0) * static_cast<size_t>(K), K, bp_nb, k_pad, rm12, c_tile8, 64);\n\
+                                             }}\n\
+                                             #else\n\
                                              gemm_micro_vnni_12x8(x_base + static_cast<size_t>(r0) * static_cast<size_t>(K), K, bp_nb, k_pad, rm12, c_tile8, 64);\n\
+                                             #endif\n\
                                              if (cn == 8) {{\n\
                                                  for (int ri = 0; ri < rm12; ++ri) {{\n\
                                                      const int row = r0 + ri;\n\
                                                      auto* __restrict__ out_p = out_ptr + static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
                                                      const int32_t* __restrict__ ct = c_tile8 + ri * 8;\n\
-                                                     #if defined(__GNUC__) && !defined(__clang__)\n\
-                                                     #pragma GCC ivdep\n\
-                                                     #endif\n\
-                                                     for (int ci = 0; ci < 8; ++ci) {{\n\
-                                                         const int col = c0 + ci;\n\
-                                                         float acc = static_cast<float>(ct[ci]);\n\
-                                                         out_p[ci] = {st};\n\
-                                                     }}\n\
+                                                     {store_8_body}\n\
                                                  }}\n\
                                              }} else {{\n\
                                                  for (int ri = 0; ri < rm12; ++ri) {{\n\
@@ -4901,24 +5023,30 @@ fn emit_contract_cpu(
                                                      }}\n\
                                                  }}\n\
                                              }}\n\
-                                         }} else {{\n\
+                                         }}\n\
+                                     }} else {{\n\
+                                         for (int32_t t = t_lo; t < t_hi; ++t) {{\n\
+                                             const int r0 = t * 12;\n\
+                                             const int rm12 = std::min(12, M - r0);\n\
                                              for (int sub = 0; sub < rm12; sub += 6) {{\n\
                                                  const int r_sub = r0 + sub;\n\
                                                  const int rm6 = std::min(6, rm12 - sub);\n\
+                                                 #if defined(__x86_64__) && (defined(__AVXVNNI__) || defined(__AVX512VNNI__))\n\
+                                                 if (rm6 == 6) {{\n\
+                                                     GemmVnniAsmArgs gargs{{x_base + static_cast<size_t>(r_sub) * static_cast<size_t>(K), K, bp_nb, k_pad, c_tile16, 64}};\n\
+                                                     gemm_vnni_6x16_asm_impl(&gargs);\n\
+                                                 }} else {{\n\
+                                                     gemm_micro_vnni_6x16(x_base + static_cast<size_t>(r_sub) * static_cast<size_t>(K), K, bp_nb, k_pad, rm6, c_tile16);\n\
+                                                 }}\n\
+                                                 #else\n\
                                                  gemm_micro_vnni_6x16(x_base + static_cast<size_t>(r_sub) * static_cast<size_t>(K), K, bp_nb, k_pad, rm6, c_tile16);\n\
+                                                 #endif\n\
                                                  if (cn == 16) {{\n\
                                                      for (int ri = 0; ri < rm6; ++ri) {{\n\
                                                          const int row = r_sub + ri;\n\
                                                          auto* __restrict__ out_p = out_ptr + static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
                                                          const int32_t* __restrict__ ct = c_tile16 + ri * 16;\n\
-                                                         #if defined(__GNUC__) && !defined(__clang__)\n\
-                                                         #pragma GCC ivdep\n\
-                                                         #endif\n\
-                                                         for (int ci = 0; ci < 16; ++ci) {{\n\
-                                                             const int col = c0 + ci;\n\
-                                                             float acc = static_cast<float>(ct[ci]);\n\
-                                                             out_p[ci] = {st};\n\
-                                                         }}\n\
+                                                         {store_16_body}\n\
                                                      }}\n\
                                                  }} else {{\n\
                                                      for (int ri = 0; ri < rm6; ++ri) {{\n\
@@ -4938,7 +5066,7 @@ fn emit_contract_cpu(
                                  }}\n\
                              }};\n\
                              if (tl_active_graph_ctx != nullptr || (total_macs >= 65536LL && n_m12 >= 8)) {{\n\
-                                 const int32_t p_chunk = std::max(4, std::min(16, n_m12 / 16));\n\
+                                 const int32_t p_chunk = std::max(4, std::min(8, n_m12 / 32));\n\
                                  get_kernel_hybrid_pool().parallel_for(n_m12, p_chunk, std::min(n_m12 / 3, 32), total_macs >= 8000000LL, run_pw_tiles);\n\
                              }} else {{\n\
                                  run_pw_tiles(0, n_m12);\n\
@@ -4949,7 +5077,7 @@ fn emit_contract_cpu(
                              auto* __restrict__ out_ptr = out;\n\
 {conv_epilogue_binds}\
                              thread_local std::vector<uint8_t> a_patch;\n\
-                             const size_t ap_bytes = static_cast<size_t>(kMr) * static_cast<size_t>(k_pad);\n\
+                             const size_t ap_bytes = static_cast<size_t>(std::max(12, kMr)) * static_cast<size_t>(k_pad);\n\
                              if (a_patch.size() < ap_bytes) a_patch.resize(ap_bytes);\n\
                              uint8_t* const a_patch_ptr = a_patch.data();\n\
                              alignas(64) int32_t c_tile[kMr * kNr];\n\
@@ -4957,81 +5085,194 @@ fn emit_contract_cpu(
                              const size_t x_row_bytes = static_cast<size_t>(in_w) * static_cast<size_t>(in_ch);\n\
                              #if defined(__AVXVNNI__) && defined(__x86_64__)\n\
                              const bool can_direct_vnni = (!{is_signed_a}) && (kKh == kKw) && ((in_ch & 3) == 0) && (!{is_8x12});\n\
-                             #else\n\
-                             const bool can_direct_vnni = false;\n\
-                             #endif\n\
-                             for (int32_t oh = y_lo; oh < y_hi; ++oh) {{\n\
-                                 const uint8_t* sp_rows[kKh];\n\
-                                 if (can_direct_vnni) {{\n\
+                             if (can_direct_vnni) {{\n\
+                                 const int ox_lo = std::min(out_w, (kPad + kStride - 1) / kStride);\n\
+                                 const int ox_hi = (in_w + kPad >= kKw) ? std::min(out_w, (in_w + kPad - kKw) / kStride + 1) : ox_lo;\n\
+                                 for (int32_t oh = y_lo; oh < y_hi; ++oh) {{\n\
+                                     const uint8_t* sp_rows[kKh];\n\
                                      for (int ky = 0; ky < kKh; ++ky) {{\n\
                                          const int iy = oh * kStride + ky - kPad;\n\
                                          sp_rows[ky] = (static_cast<unsigned>(iy) < static_cast<unsigned>(in_h))\n\
                                              ? (x_base + static_cast<size_t>(iy) * x_row_bytes) : nullptr;\n\
                                      }}\n\
-                                 }}\n\
-                                 for (int ow0 = 0; ow0 < out_w; ow0 += kMr) {{\n\
-                                     const int rm = std::min(kMr, out_w - ow0);\n\
-                                     const int r0 = oh * out_w + ow0;\n\
-                                     const int ix0_strip = ow0 * kStride - kPad;\n\
-                                     const int ix_end_strip = (ow0 + kMr - 1) * kStride + kKw - 1 - kPad;\n\
-                                     const bool use_direct = can_direct_vnni && (rm == 6) && (ix0_strip >= 0) && (ix_end_strip < in_w);\n\
-                                     const uint8_t* a_strip = nullptr;\n\
-                                     if (!use_direct) {{\n\
-                                         if ({is_pointwise} && !{is_signed_a} && (K == k_pad)) {{\n\
-                                             a_strip = x_base + static_cast<size_t>(r0) * static_cast<size_t>(in_ch);\n\
-                                         }} else {{\n\
-                                             for (int ri = 0; ri < rm; ++ri) {{\n\
-                                                 const int ow = ow0 + ri;\n\
-                                                 uint8_t* dst = a_patch_ptr + static_cast<size_t>(ri) * static_cast<size_t>(k_pad);\n\
-                                                 int off = 0;\n\
-                                                 for (int ky = 0; ky < kKh; ++ky) {{\n\
-                                                     const int iy = oh * kStride + ky - kPad;\n\
-                                                     if (static_cast<unsigned>(iy) >= static_cast<unsigned>(in_h)) {{\n\
-                                                         std::memset(dst + off, {pad_byte}, static_cast<size_t>(kKw) * static_cast<size_t>(in_ch));\n\
-                                                         off += kKw * in_ch;\n\
-                                                         continue;\n\
+                                     auto pack_border = [&](int ow0, int rm) {{\n\
+                                         for (int ri = 0; ri < rm; ++ri) {{\n\
+                                             const int ow = ow0 + ri;\n\
+                                             uint8_t* dst = a_patch_ptr + static_cast<size_t>(ri) * static_cast<size_t>(k_pad);\n\
+                                             int off = 0;\n\
+                                             for (int ky = 0; ky < kKh; ++ky) {{\n\
+                                                 const uint8_t* xrow = sp_rows[ky];\n\
+                                                 if (!xrow) {{\n\
+                                                     std::memset(dst + off, 0, static_cast<size_t>(kKw) * static_cast<size_t>(in_ch));\n\
+                                                     off += kKw * in_ch;\n\
+                                                     continue;\n\
+                                                 }}\n\
+                                                 const int ix0 = ow * kStride - kPad;\n\
+                                                 if (ix0 >= 0 && ix0 + kKw <= in_w) {{\n\
+                                                     std::memcpy(dst + off, xrow + static_cast<size_t>(ix0) * static_cast<size_t>(in_ch), static_cast<size_t>(kKw) * static_cast<size_t>(in_ch));\n\
+                                                     off += kKw * in_ch;\n\
+                                                 }} else {{\n\
+                                                     for (int kx = 0; kx < kKw; ++kx) {{\n\
+                                                         const int ix = ix0 + kx;\n\
+                                                         if (static_cast<unsigned>(ix) < static_cast<unsigned>(in_w)) {{\n\
+                                                             std::memcpy(dst + off, xrow + static_cast<size_t>(ix) * static_cast<size_t>(in_ch), static_cast<size_t>(in_ch));\n\
+                                                         }} else {{\n\
+                                                             std::memset(dst + off, 0, static_cast<size_t>(in_ch));\n\
+                                                         }}\n\
+                                                         off += in_ch;\n\
                                                      }}\n\
-                                                     const uint8_t* xrow = x_base + static_cast<size_t>(iy) * x_row_bytes;\n\
-                                                     const int ix0 = ow * kStride - kPad;\n\
-                                                     if (!{is_signed_a} && ix0 >= 0 && ix0 + kKw <= in_w) {{\n\
-                                                         std::memcpy(dst + off, xrow + static_cast<size_t>(ix0) * static_cast<size_t>(in_ch), static_cast<size_t>(kKw) * static_cast<size_t>(in_ch));\n\
-                                                         off += kKw * in_ch;\n\
-                                                     }} else {{\n\
-                                                         for (int kx = 0; kx < kKw; ++kx) {{\n\
-                                                             const int ix = ix0 + kx;\n\
-                                                             if (static_cast<unsigned>(ix) < static_cast<unsigned>(in_w)) {{\n\
-                                                                 const uint8_t* src = xrow + static_cast<size_t>(ix) * static_cast<size_t>(in_ch);\n\
-                                                                 if ({is_signed_a}) {{\n\
-                                                                     for (int ic = 0; ic < in_ch; ++ic) dst[off + ic] = static_cast<uint8_t>(src[ic] ^ 0x80u);\n\
-                                                                 }} else {{\n\
-                                                                     std::memcpy(dst + off, src, static_cast<size_t>(in_ch));\n\
-                                                                 }}\n\
-                                                             }} else {{\n\
-                                                                 std::memset(dst + off, {pad_byte}, static_cast<size_t>(in_ch));\n\
-                                                             }}\n\
-                                                             off += in_ch;\n\
+                                                 }}\n\
+                                             }}\n\
+                                         }}\n\
+                                     }};\n\
+                                     for (int nb = 0; nb < n_blocks; ++nb) {{\n\
+                                         const int c0 = nb * 16;\n\
+                                         const int cn = std::min(16, out_ch - c0);\n\
+                                         const int8_t* bp_nb = b_all_ptr + static_cast<size_t>(nb) * nb_bytes;\n\
+                                         if (cn <= 8) {{\n\
+                                             auto store_tile8 = [&](int ow0, int rm) {{\n\
+                                                 const int r0 = oh * out_w + ow0;\n\
+                                                 if (cn == 8) {{\n\
+                                                     for (int ri = 0; ri < rm; ++ri) {{\n\
+                                                         const int row = r0 + ri;\n\
+                                                         auto* __restrict__ out_p = out_ptr + static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
+                                                         const int32_t* __restrict__ ct = c_tile + ri * 8;\n\
+                                                         {store_8_body}\n\
+                                                     }}\n\
+                                                 }} else {{\n\
+                                                     for (int ri = 0; ri < rm; ++ri) {{\n\
+                                                         const int row = r0 + ri;\n\
+                                                         auto* __restrict__ out_p = out_ptr + static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
+                                                         const int32_t* __restrict__ ct = c_tile + ri * 8;\n\
+                                                         for (int ci = 0; ci < cn; ++ci) {{\n\
+                                                             const int col = c0 + ci;\n\
+                                                             float acc = static_cast<float>(ct[ci]);\n\
+                                                             out_p[ci] = {st};\n\
                                                          }}\n\
                                                      }}\n\
                                                  }}\n\
-                                                 for (int kk = K; kk < k_pad; ++kk) dst[kk] = 0u;\n\
+                                             }};\n\
+                                             int ow0 = 0;\n\
+                                             while (ow0 < ox_lo) {{\n\
+                                                 const int rm = std::min(12, ox_lo - ow0);\n\
+                                                 pack_border(ow0, rm);\n\
+                                                 gemm_micro_vnni_12x8(a_patch_ptr, k_pad, bp_nb, k_pad, rm, c_tile, 64);\n\
+                                                 store_tile8(ow0, rm);\n\
+                                                 ow0 += rm;\n\
                                              }}\n\
-                                             a_strip = a_patch_ptr;\n\
+                                             for (; ow0 + 12 <= ox_hi; ow0 += 12) {{\n\
+                                                 const int ix0_strip = ow0 * kStride - kPad;\n\
+                                                 VnniAsmArgs dargs{{sp_rows, kKh, static_cast<int64_t>(ix0_strip) * static_cast<int64_t>(in_ch), static_cast<int64_t>(in_ch), static_cast<int64_t>(kStride) * static_cast<int64_t>(in_ch), static_cast<int64_t>(in_ch), static_cast<int64_t>(in_ch >> 2) * 64, bp_nb, reinterpret_cast<__m256i*>(c_tile)}};\n\
+                                                 vnni_accum_8x12_asm(&dargs);\n\
+                                                 store_tile8(ow0, 12);\n\
+                                             }}\n\
+                                             while (ow0 < out_w) {{\n\
+                                                 const int rm = std::min(12, out_w - ow0);\n\
+                                                 pack_border(ow0, rm);\n\
+                                                 gemm_micro_vnni_12x8(a_patch_ptr, k_pad, bp_nb, k_pad, rm, c_tile, 64);\n\
+                                                 store_tile8(ow0, rm);\n\
+                                                 ow0 += rm;\n\
+                                             }}\n\
+                                         }} else {{\n\
+                                             auto store_tile16 = [&](int ow0, int rm) {{\n\
+                                                 const int r0 = oh * out_w + ow0;\n\
+                                                 if (cn == 16) {{\n\
+                                                     for (int ri = 0; ri < rm; ++ri) {{\n\
+                                                         const int row = r0 + ri;\n\
+                                                         auto* __restrict__ out_p = out_ptr + static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
+                                                         const int32_t* __restrict__ ct = c_tile + ri * 16;\n\
+                                                         {store_16_body}\n\
+                                                     }}\n\
+                                                 }} else {{\n\
+                                                     for (int ri = 0; ri < rm; ++ri) {{\n\
+                                                         const int row = r0 + ri;\n\
+                                                         auto* __restrict__ out_p = out_ptr + static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
+                                                         const int32_t* __restrict__ ct = c_tile + ri * 16;\n\
+                                                         for (int ci = 0; ci < cn; ++ci) {{\n\
+                                                             const int col = c0 + ci;\n\
+                                                             float acc = static_cast<float>(ct[ci]);\n\
+                                                             out_p[ci] = {st};\n\
+                                                         }}\n\
+                                                     }}\n\
+                                                 }}\n\
+                                             }};\n\
+                                             int ow0 = 0;\n\
+                                             while (ow0 < ox_lo) {{\n\
+                                                 const int rm = std::min(6, ox_lo - ow0);\n\
+                                                 pack_border(ow0, rm);\n\
+                                                 gemm_micro_vnni_6x16(a_patch_ptr, k_pad, bp_nb, k_pad, rm, c_tile);\n\
+                                                 store_tile16(ow0, rm);\n\
+                                                 ow0 += rm;\n\
+                                             }}\n\
+                                             for (; ow0 + 6 <= ox_hi; ow0 += 6) {{\n\
+                                                 const int ix0_strip = ow0 * kStride - kPad;\n\
+                                                 VnniAsmArgs dargs{{sp_rows, kKh, static_cast<int64_t>(ix0_strip) * static_cast<int64_t>(in_ch), static_cast<int64_t>(in_ch), static_cast<int64_t>(kStride) * static_cast<int64_t>(in_ch), static_cast<int64_t>(in_ch), static_cast<int64_t>(in_ch >> 2) * 64, bp_nb, reinterpret_cast<__m256i*>(c_tile)}};\n\
+                                                 vnni_accum_16x6_asm(&dargs);\n\
+                                                 store_tile16(ow0, 6);\n\
+                                             }}\n\
+                                             while (ow0 < out_w) {{\n\
+                                                 const int rm = std::min(6, out_w - ow0);\n\
+                                                 pack_border(ow0, rm);\n\
+                                                 gemm_micro_vnni_6x16(a_patch_ptr, k_pad, bp_nb, k_pad, rm, c_tile);\n\
+                                                 store_tile16(ow0, rm);\n\
+                                                 ow0 += rm;\n\
+                                             }}\n\
                                          }}\n\
+                                     }}\n\
+                                 }}\n\
+                                 return;\n\
+                             }}\n\
+                             #endif\n\
+                             for (int32_t oh = y_lo; oh < y_hi; ++oh) {{\n\
+                                 for (int ow0 = 0; ow0 < out_w; ow0 += kMr) {{\n\
+                                     const int rm = std::min(kMr, out_w - ow0);\n\
+                                     const int r0 = oh * out_w + ow0;\n\
+                                     const uint8_t* a_strip = nullptr;\n\
+                                     if ({is_pointwise} && !{is_signed_a} && (K == k_pad)) {{\n\
+                                         a_strip = x_base + static_cast<size_t>(r0) * static_cast<size_t>(in_ch);\n\
+                                     }} else {{\n\
+                                         for (int ri = 0; ri < rm; ++ri) {{\n\
+                                             const int ow = ow0 + ri;\n\
+                                             uint8_t* dst = a_patch_ptr + static_cast<size_t>(ri) * static_cast<size_t>(k_pad);\n\
+                                             int off = 0;\n\
+                                             for (int ky = 0; ky < kKh; ++ky) {{\n\
+                                                 const int iy = oh * kStride + ky - kPad;\n\
+                                                 if (static_cast<unsigned>(iy) >= static_cast<unsigned>(in_h)) {{\n\
+                                                     std::memset(dst + off, {pad_byte}, static_cast<size_t>(kKw) * static_cast<size_t>(in_ch));\n\
+                                                     off += kKw * in_ch;\n\
+                                                     continue;\n\
+                                                 }}\n\
+                                                 const uint8_t* xrow = x_base + static_cast<size_t>(iy) * x_row_bytes;\n\
+                                                 const int ix0 = ow * kStride - kPad;\n\
+                                                 if (!{is_signed_a} && ix0 >= 0 && ix0 + kKw <= in_w) {{\n\
+                                                     std::memcpy(dst + off, xrow + static_cast<size_t>(ix0) * static_cast<size_t>(in_ch), static_cast<size_t>(kKw) * static_cast<size_t>(in_ch));\n\
+                                                     off += kKw * in_ch;\n\
+                                                 }} else {{\n\
+                                                     for (int kx = 0; kx < kKw; ++kx) {{\n\
+                                                         const int ix = ix0 + kx;\n\
+                                                         if (static_cast<unsigned>(ix) < static_cast<unsigned>(in_w)) {{\n\
+                                                             const uint8_t* src = xrow + static_cast<size_t>(ix) * static_cast<size_t>(in_ch);\n\
+                                                             if ({is_signed_a}) {{\n\
+                                                                 for (int ic = 0; ic < in_ch; ++ic) dst[off + ic] = static_cast<uint8_t>(src[ic] ^ 0x80u);\n\
+                                                             }} else {{\n\
+                                                                 std::memcpy(dst + off, src, static_cast<size_t>(in_ch));\n\
+                                                             }}\n\
+                                                         }} else {{\n\
+                                                             std::memset(dst + off, {pad_byte}, static_cast<size_t>(in_ch));\n\
+                                                         }}\n\
+                                                         off += in_ch;\n\
+                                                     }}\n\
+                                                 }}\n\
+                                             }}\n\
+                                             for (int kk = K; kk < k_pad; ++kk) dst[kk] = 0u;\n\
+                                         }}\n\
+                                         a_strip = a_patch_ptr;\n\
                                      }}\n\
                                      for (int nb = 0; nb < n_blocks; ++nb) {{\n\
                                          const int c0 = nb * kNr;\n\
                                          const int cn = std::min(kNr, out_ch - c0);\n\
                                          const int8_t* bp_nb = b_all_ptr + static_cast<size_t>(nb) * nb_bytes;\n\
-                                         #if defined(__AVXVNNI__) && defined(__x86_64__)\n\
-                                         if (use_direct) {{\n\
-                                             VnniAsmArgs dargs{{sp_rows, kKh, static_cast<int64_t>(ix0_strip) * static_cast<int64_t>(in_ch), static_cast<int64_t>(in_ch), static_cast<int64_t>(kStride) * static_cast<int64_t>(in_ch), static_cast<int64_t>(in_ch), static_cast<int64_t>(in_ch >> 2) * 64, bp_nb, reinterpret_cast<__m256i*>(c_tile)}};\n\
-                                             vnni_accum_16x6_asm(&dargs);\n\
-                                         }} else {{\n\
-                                             {micro_call}\n\
-                                         }}\n\
-                                         #else\n\
                                          {micro_call}\n\
-                                         #endif\n\
                                          if (cn == kNr) {{\n\
                                              for (int ri = 0; ri < rm; ++ri) {{\n\
                                                  const int row = r0 + ri;\n\
@@ -5067,7 +5308,7 @@ fn emit_contract_cpu(
                              }}\n\
                          }};\n\
                          if (tl_active_graph_ctx != nullptr || (total_macs >= 65536LL && out_h >= 4)) {{\n\
-                             const int32_t p_chunk = (total_macs < 8000000LL) ? 4 : 2;\n\
+                             const int32_t p_chunk = (out_h >= 160) ? 4 : ((out_h >= 64) ? 2 : 1);\n\
                              get_kernel_hybrid_pool().parallel_for(out_h, p_chunk, std::min(out_h / 3, 16), total_macs >= 8000000LL, run_rows);\n\
                          }} else {{\n\
                              run_rows(0, out_h);\n\
@@ -5228,6 +5469,158 @@ fn emit_contract_cpu(
     spec.default_grid(&program.schedule)
 }
 
+/// Attempts to lower a `TileExpr` epilogue DAG into an explicit 256-bit AVX2 `__m256` C++
+/// expression over 8 contiguous output channels `[c0 + lane_off .. c0 + lane_off + 8)`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Lowers TileExpr epilogue variants and contiguous elem-indexed loads to 256-bit AVX2 intrinsics."
+)]
+fn emit_cpu_contract_expr_avx2(
+    epilogue: Option<&crate::dsl::tile_ir::TileExpr>,
+    buf_encs: &std::collections::BTreeMap<&str, QuantEncoding>,
+    ct_expr: &str,
+    row_c: &str,
+    lane_off: usize,
+    u8_saturating: bool,
+) -> Option<String> {
+    use crate::dsl::tile_ir::{IndexExpr, TileBinaryOp, TileExpr, TileMacroOp};
+
+    fn index_uses_elem(idx: &IndexExpr) -> bool {
+        match idx {
+            IndexExpr::Elem => true,
+            IndexExpr::Add(lhs, rhs)
+            | IndexExpr::Sub(lhs, rhs)
+            | IndexExpr::Mul(lhs, rhs)
+            | IndexExpr::Div(lhs, rhs)
+            | IndexExpr::Mod(lhs, rhs) => index_uses_elem(lhs) || index_uses_elem(rhs),
+            IndexExpr::LoadInt { index, .. } => index_uses_elem(index),
+            IndexExpr::LoadPtrInt { ptr, index, .. } => {
+                index_uses_elem(ptr) || index_uses_elem(index)
+            }
+            IndexExpr::Select {
+                then_val, else_val, ..
+            } => index_uses_elem(then_val) || index_uses_elem(else_val),
+            _ => false,
+        }
+    }
+
+    fn split_elem_index(idx: &IndexExpr, row_c: &str) -> Option<String> {
+        match idx {
+            IndexExpr::Elem => Some("0".to_owned()),
+            IndexExpr::Add(lhs, rhs) if matches!(**rhs, IndexExpr::Elem) && !index_uses_elem(lhs) => {
+                Some(emit_cpu_contract_idx(lhs, row_c, "0", "0"))
+            }
+            IndexExpr::Add(lhs, rhs) if matches!(**lhs, IndexExpr::Elem) && !index_uses_elem(rhs) => {
+                Some(emit_cpu_contract_idx(rhs, row_c, "0", "0"))
+            }
+            _ => None,
+        }
+    }
+
+    fn lower(
+        expr: &TileExpr,
+        buf_encs: &std::collections::BTreeMap<&str, QuantEncoding>,
+        ct_expr: &str,
+        row_c: &str,
+        lane_off: usize,
+        u8_saturating: bool,
+    ) -> Option<String> {
+        match expr {
+            TileExpr::Var(n) if n == "acc" => Some(format!(
+                "_mm256_cvtepi32_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>({ct_expr} + {lane_off})))"
+            )),
+            TileExpr::Param(n) => Some(format!("_mm256_set1_ps(static_cast<float>({n}))")),
+            TileExpr::ConstF32(v) => Some(format!("_mm256_set1_ps({v:.8e}f)")),
+            TileExpr::ConstI32(v) => Some(format!("_mm256_set1_ps({v}.0f)")),
+            TileExpr::LoadScalar { buf, index } => {
+                let enc = buf_encs
+                    .get(buf.as_str())
+                    .copied()
+                    .unwrap_or(QuantEncoding::F32);
+                if !index_uses_elem(index) {
+                    let idx = emit_cpu_contract_idx(index, row_c, "0", "0");
+                    return match enc {
+                        QuantEncoding::F32
+                        | QuantEncoding::U8
+                        | QuantEncoding::Int8
+                        | QuantEncoding::I32 => {
+                            Some(format!("_mm256_set1_ps(static_cast<float>({buf}[{idx}]))"))
+                        }
+                        _ => None,
+                    };
+                }
+                let base = split_elem_index(index, row_c)?;
+                let ptr = if base == "0" {
+                    format!("{buf} + static_cast<size_t>(c0 + {lane_off})")
+                } else {
+                    format!(
+                        "{buf} + static_cast<size_t>({base}) + static_cast<size_t>(c0 + {lane_off})"
+                    )
+                };
+                match enc {
+                    QuantEncoding::F32 => Some(format!("_mm256_loadu_ps({ptr})")),
+                    QuantEncoding::U8 => Some(format!(
+                        "_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>({ptr}))))"
+                    )),
+                    QuantEncoding::Int8 => Some(format!(
+                        "_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>({ptr}))))"
+                    )),
+                    QuantEncoding::I32 => Some(format!(
+                        "_mm256_cvtepi32_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>({ptr})))"
+                    )),
+                    _ => None,
+                }
+            }
+            TileExpr::Binary { op, lhs, rhs } => {
+                let l = lower(lhs, buf_encs, ct_expr, row_c, lane_off, false)?;
+                let r = lower(rhs, buf_encs, ct_expr, row_c, lane_off, false)?;
+                let intr = match op {
+                    TileBinaryOp::Add => "_mm256_add_ps",
+                    TileBinaryOp::Sub => "_mm256_sub_ps",
+                    TileBinaryOp::Mul => "_mm256_mul_ps",
+                    TileBinaryOp::Div => "_mm256_div_ps",
+                    TileBinaryOp::Max => "_mm256_max_ps",
+                    TileBinaryOp::Min => "_mm256_min_ps",
+                };
+                Some(format!("{intr}({l}, {r})"))
+            }
+            TileExpr::Fma { a, b, c } => {
+                let ea = lower(a, buf_encs, ct_expr, row_c, lane_off, false)?;
+                let eb = lower(b, buf_encs, ct_expr, row_c, lane_off, false)?;
+                let ec = lower(c, buf_encs, ct_expr, row_c, lane_off, false)?;
+                Some(format!("_mm256_fmadd_ps({ea}, {eb}, {ec})"))
+            }
+            TileExpr::Macro {
+                op: TileMacroOp::RequantU8,
+                args,
+            } if u8_saturating && args.len() == 2 => {
+                let x = lower(&args[0], buf_encs, ct_expr, row_c, lane_off, false)?;
+                let inv_s = lower(&args[1], buf_encs, ct_expr, row_c, lane_off, false)?;
+                Some(format!("_mm256_mul_ps({x}, {inv_s})"))
+            }
+            TileExpr::Macro { .. } => {
+                let expanded = expr.desugar();
+                lower(
+                    &expanded,
+                    buf_encs,
+                    ct_expr,
+                    row_c,
+                    lane_off,
+                    u8_saturating,
+                )
+            }
+            _ => None,
+        }
+    }
+
+    match epilogue {
+        Some(expr) => lower(expr, buf_encs, ct_expr, row_c, lane_off, u8_saturating),
+        None => Some(format!(
+            "_mm256_cvtepi32_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>({ct_expr} + {lane_off})))"
+        )),
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "Lowers all TileExpr epilogue variants including optional loads and ternary selects to C++ CPU reference."
@@ -5293,6 +5686,10 @@ fn emit_cpu_contract_expr(
         ),
         TileExpr::ConstF32(v) => format!("{v:.8e}f"),
         TileExpr::ConstI32(v) => format!("{v}.0f"),
+        TileExpr::IndexAsF32(idx) => format!(
+            "static_cast<float>({})",
+            emit_cpu_contract_idx(idx, row_c, group_c, elem_c)
+        ),
         TileExpr::Unary { op, operand } => {
             let a = emit_cpu_contract_expr(operand, acc_map, buf_encs, row_c, group_c, elem_c);
             match op {

@@ -192,6 +192,9 @@ struct HybridTaskCtx {
     int32_t batch_idx; // >= 0 for zero-barrier single-item batch-parallel execution
 };
 
+static thread_local const HybridTaskCtx* tl_active_graph_ctx = nullptr;
+static thread_local bool tl_active_graph_use_ecores = false;
+
 template <typename Fn>
 static inline void parallel_for_hybrid(
     const HybridTaskCtx& ctx,
@@ -275,15 +278,12 @@ struct HybridTopology {
 /// threads), pinned strictly to physical cores (P-cores first, then E-cores), with brief spinning,
 /// C++20 `atomic::wait` futex idle sleep, zero-wakeup multi-op `run_graph` via sense-reversing
 /// `SpinBarrier`, and clean thread join in `~KernelHybridPool()`.
-const CPU_KERNEL_HYBRID_POOL_CPP: &str = r"struct LaminarCpuBundleOp {
+pub(crate) const CPU_KERNEL_HYBRID_POOL_CPP: &str = r"struct LaminarCpuBundleOp {
     void (*fn)(const void*);
     const void* args;
     int32_t use_ecores;
     int32_t pad;
 };
-
-static thread_local const HybridTaskCtx* tl_active_graph_ctx = nullptr;
-static thread_local bool tl_active_graph_use_ecores = false;
 
 struct KernelHybridPool {
     static constexpr int32_t MAX_GRAPH_OPS = 64;
@@ -631,7 +631,7 @@ static inline float simd_dot_f32(const float* a, const float* b, int n) {
 
 /// Register-blocked CPU `Mr x Nr x K` microkernel atoms (FP32 FMA, 4-row GEMV, and zero-spill
 /// inline-asm AVX-VNNI `u8 x i8 -> i32`).
-const CPU_MMA_MICROKERNELS_CPP: &str = r#"// ============================================================================
+pub(crate) const CPU_MMA_MICROKERNELS_CPP: &str = r#"// ============================================================================
 // Laminar CPU Microkernel Atoms (CpuMma):
 //   - gemv_dot4_f32            : 4-row FMA GEMV reusing x in registers (4x fewer x loads)
 //   - gemm_micro_f32_4x16      : AVX2+FMA   Mr=4 x Nr=16 (8 YMM acc, 2x K-unrolled)
@@ -939,8 +939,8 @@ struct GemmVnniAsmArgs {
 #if defined(__x86_64__) && (defined(__AVXVNNI__) || defined(__AVX512VNNI__))
 // CpuAvx2Vnni16x6: zero-spill register-pinned x86_64 AVX-VNNI Mr=6 x Nr=16 (2x kg-unrolled).
 // `a` is [6, lda] u8, `b_packed` is [k_bytes/4, 2, 8, 4] i8 (64 bytes per kg step), `out` is [6, 16] i32.
-[[gnu::noinline]]
-static void gemm_vnni_6x16_asm_impl(const GemmVnniAsmArgs* args) {
+[[gnu::always_inline]]
+static inline void gemm_vnni_6x16_asm_impl(const GemmVnniAsmArgs* args) {
     asm volatile(
         "vpxor %%ymm4,  %%ymm4,  %%ymm4\n\t"
         "vpxor %%ymm5,  %%ymm5,  %%ymm5\n\t"
@@ -1056,8 +1056,8 @@ static void gemm_vnni_6x16_asm_impl(const GemmVnniAsmArgs* args) {
 }
 
 // CpuAvx2Vnni8x12: zero-spill register-pinned x86_64 AVX-VNNI Mr=12 x Nr=8 exact tail.
-[[gnu::noinline]]
-static void gemm_vnni_12x8_asm_impl(const GemmVnniAsmArgs* args) {
+[[gnu::always_inline]]
+static inline void gemm_vnni_12x8_asm_impl(const GemmVnniAsmArgs* args) {
     asm volatile(
         "vpxor %%ymm4,  %%ymm4,  %%ymm4\n\t"
         "vpxor %%ymm5,  %%ymm5,  %%ymm5\n\t"
@@ -1080,6 +1080,8 @@ static void gemm_vnni_12x8_asm_impl(const GemmVnniAsmArgs* args) {
         "add %%rdx, %%r10\n\t"                   // r10 = row 3
         "lea (%%r10, %%rdx, 2), %%rax\n\t"
         "add %%rdx, %%rax\n\t"                   // rax = row 6
+        "lea (%%rax, %%rdx, 2), %%rcx\n\t"
+        "add %%rdx, %%rcx\n\t"                   // rcx = row 9
         "test %%r11, %%r11\n\t"
         "jz 2f\n\t"
         "1:\n\t"
@@ -1103,8 +1105,6 @@ static void gemm_vnni_12x8_asm_impl(const GemmVnniAsmArgs* args) {
         "%{vex%} vpdpbusd %%ymm0, %%ymm2, %%ymm11\n\t"
         "vpbroadcastd 0(%%rax, %%rdx, 2), %%ymm2\n\t"
         "%{vex%} vpdpbusd %%ymm0, %%ymm2, %%ymm12\n\t"
-        "lea (%%rax, %%rdx, 2), %%rcx\n\t"
-        "add %%rdx, %%rcx\n\t"                   // rcx = row 9
         "vpbroadcastd 0(%%rcx), %%ymm2\n\t"
         "%{vex%} vpdpbusd %%ymm0, %%ymm2, %%ymm13\n\t"
         "vpbroadcastd 0(%%rcx, %%rdx, 1), %%ymm2\n\t"
@@ -1114,6 +1114,7 @@ static void gemm_vnni_12x8_asm_impl(const GemmVnniAsmArgs* args) {
         "add $4, %%r9\n\t"
         "add $4, %%r10\n\t"
         "add $4, %%rax\n\t"
+        "add $4, %%rcx\n\t"
         "sub $4, %%r11\n\t"
         "jnz 1b\n\t"
         "2:\n\t"
@@ -1285,6 +1286,46 @@ LAMINAR_VNNI_TARGET static void gemm_micro_vnni_12x8(
                 c_tile[r * 8 + ol] = acc;
             }
         }
+    }
+#endif
+}
+
+// Fast 256-bit AVX2 saturating f32 -> u8 pack stores (16-ch and 8-ch) used by `lower_cpu.rs`
+// `ContractSpec` epilogues so GCC vectorizes arbitrary `.lam` float epilogue DAGs at full 256-bit
+// YMM width without mixed-width `uint8_t*` aliasing stalls.
+[[gnu::always_inline]]
+static inline void store_f32x16_to_u8(const float* __restrict__ f, uint8_t* __restrict__ dst) {
+#if defined(__AVX2__)
+    const __m256 v255 = _mm256_set1_ps(255.0f);
+    __m256 f0 = _mm256_min_ps(_mm256_loadu_ps(f), v255);
+    __m256 f1 = _mm256_min_ps(_mm256_loadu_ps(f + 8), v255);
+    __m256i p16 = _mm256_permute4x64_epi64(
+        _mm256_packus_epi32(_mm256_cvtps_epi32(f0), _mm256_cvtps_epi32(f1)), 0xD8);
+    __m128i p8 = _mm_packus_epi16(_mm256_castsi256_si128(p16), _mm256_extracti128_si256(p16, 1));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), p8);
+#else
+    for (int i = 0; i < 16; ++i) {
+        float q = (f[i] > 0.0f) ? f[i] : 0.0f;
+        q = (q < 255.0f) ? q : 255.0f;
+        dst[i] = static_cast<uint8_t>(q + 0.5f);
+    }
+#endif
+}
+
+[[gnu::always_inline]]
+static inline void store_f32x8_to_u8(const float* __restrict__ f, uint8_t* __restrict__ dst) {
+#if defined(__AVX2__)
+    const __m256 v255 = _mm256_set1_ps(255.0f);
+    __m256 f0 = _mm256_min_ps(_mm256_loadu_ps(f), v255);
+    __m256i q0 = _mm256_cvtps_epi32(f0);
+    __m256i p16 = _mm256_permute4x64_epi64(_mm256_packus_epi32(q0, q0), 0xD8);
+    __m128i p8 = _mm_packus_epi16(_mm256_castsi256_si128(p16), _mm256_castsi256_si128(p16));
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(dst), p8);
+#else
+    for (int i = 0; i < 8; ++i) {
+        float q = (f[i] > 0.0f) ? f[i] : 0.0f;
+        q = (q < 255.0f) ? q : 255.0f;
+        dst[i] = static_cast<uint8_t>(q + 0.5f);
     }
 #endif
 }

@@ -497,7 +497,7 @@ fn validate_epilogue_expr(
             );
             Ok(())
         }
-        TileExpr::ConstF32(_) | TileExpr::ConstI32(_) => Ok(()),
+        TileExpr::ConstF32(_) | TileExpr::ConstI32(_) | TileExpr::IndexAsF32(_) => Ok(()),
         TileExpr::Unary { operand, .. } => validate_epilogue_expr(operand, bufs, scalars, vars),
         TileExpr::Binary { lhs, rhs, .. } => {
             validate_epilogue_expr(lhs, bufs, scalars, vars)?;

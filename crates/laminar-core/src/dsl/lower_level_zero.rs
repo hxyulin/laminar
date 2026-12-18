@@ -476,6 +476,9 @@ fn emit_ocl_contract_expr(
         ),
         TileExpr::ConstF32(v) => format!("{v:.8e}f"),
         TileExpr::ConstI32(v) => format!("{v}.0f"),
+        TileExpr::IndexAsF32(idx) => {
+            format!("(float)({})", emit_ocl_idx(idx, row_c, group_c, elem_c))
+        }
         TileExpr::Unary { op, operand } => {
             let a = emit_ocl_contract_expr(operand, acc_map, buf_encs, row_c, group_c, elem_c);
             match op {
@@ -1044,6 +1047,9 @@ fn emit_ocl_tile_expr(
         }
         TileExpr::ConstF32(v) => format!("{v:.8e}f"),
         TileExpr::ConstI32(v) => format!("{v}.0f"),
+        TileExpr::IndexAsF32(idx) => {
+            format!("(float)({})", emit_ocl_idx(idx, "row", "0", elem_c))
+        }
         TileExpr::Unary { op, operand } => {
             let a = emit_ocl_tile_expr(operand, scalar_vars, elem_c);
             match op {

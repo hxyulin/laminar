@@ -690,6 +690,9 @@ pub enum TileExpr {
     /// Warp/simdgroup 256-point orthonormal Fast Walsh-Hadamard Transform (`1/16 * H_256 * x`)
     /// across a 32-lane × 8-element tile slice.
     Fwht256(Box<TileExpr>),
+    /// Integer index expression converted to `f32` (e.g. `float_idx(elem % W)` for spatial grids,
+    /// positional encodings, and DSNT soft-argmax without precomputed lookup buffers).
+    IndexAsF32(IndexExpr),
     /// High-level expression macro alias (e.g. `rms_norm`, `rms_norm_1p`, `silu_mul`, `gated_add`,
     /// `unit_norm`, `softcap`), preserved for canonical `.lam` formatting and desugared before lowering.
     Macro {
@@ -903,7 +906,8 @@ impl TileExpr {
             | Self::Param(_)
             | Self::Var(_)
             | Self::ConstF32(_)
-            | Self::ConstI32(_) => self.clone(),
+            | Self::ConstI32(_)
+            | Self::IndexAsF32(_) => self.clone(),
             Self::LoadScalarOpt {
                 buf,
                 index,
@@ -1058,7 +1062,8 @@ impl TileExpr {
             | Self::Param(_)
             | Self::Var(_)
             | Self::ConstF32(_)
-            | Self::ConstI32(_) => false,
+            | Self::ConstI32(_)
+            | Self::IndexAsF32(_) => false,
         }
     }
 
@@ -1105,7 +1110,8 @@ impl TileExpr {
             | Self::Param(_)
             | Self::Var(_)
             | Self::ConstF32(_)
-            | Self::ConstI32(_) => {}
+            | Self::ConstI32(_)
+            | Self::IndexAsF32(_) => {}
         }
     }
 
@@ -1150,7 +1156,8 @@ impl TileExpr {
             | Self::LoadScalar { .. }
             | Self::Param(_)
             | Self::ConstF32(_)
-            | Self::ConstI32(_) => {}
+            | Self::ConstI32(_)
+            | Self::IndexAsF32(_) => {}
         }
     }
 
@@ -1193,7 +1200,8 @@ impl TileExpr {
             | Self::Param(_)
             | Self::Var(_)
             | Self::ConstF32(_)
-            | Self::ConstI32(_) => {}
+            | Self::ConstI32(_)
+            | Self::IndexAsF32(_) => {}
         }
     }
 }
@@ -1443,7 +1451,8 @@ impl TileProgramSpec {
                 | TileExpr::Param(_)
                 | TileExpr::Var(_)
                 | TileExpr::ConstF32(_)
-                | TileExpr::ConstI32(_) => false,
+                | TileExpr::ConstI32(_)
+                | TileExpr::IndexAsF32(_) => false,
             }
         }
         fn stmts_have_fwht(stmts: &[TileStmt]) -> bool {
@@ -2774,6 +2783,13 @@ impl TileProgramSpec {
                     ValueKind::Scalar
                 }
             }
+            TileExpr::IndexAsF32(idx) => {
+                if idx.uses_elem() {
+                    ValueKind::Tile
+                } else {
+                    ValueKind::Scalar
+                }
+            }
             TileExpr::Param(_)
             | TileExpr::ConstF32(_)
             | TileExpr::ConstI32(_)
@@ -3270,6 +3286,9 @@ fn validate_expr(
             Ok(())
         }
         TileExpr::ConstF32(_) | TileExpr::ConstI32(_) => Ok(()),
+        TileExpr::IndexAsF32(idx) => {
+            validate_index_expr(idx, buffers, scalars, loop_vars, domain, true, false, false)
+        }
         TileExpr::Unary { operand, .. } => validate_expr(
             operand,
             buffers,
@@ -3555,6 +3574,7 @@ fn expr_uses_tile_value(expr: &TileExpr) -> bool {
                 || expr_uses_tile_value(then_val)
                 || expr_uses_tile_value(else_val)
         }
+        TileExpr::IndexAsF32(idx) => idx.uses_elem(),
         TileExpr::Param(_)
         | TileExpr::ConstF32(_)
         | TileExpr::ConstI32(_)
@@ -3585,7 +3605,8 @@ fn expand_macros_in_expr(
         | TileExpr::Param(_)
         | TileExpr::Var(_)
         | TileExpr::ConstF32(_)
-        | TileExpr::ConstI32(_) => expr.clone(),
+        | TileExpr::ConstI32(_)
+        | TileExpr::IndexAsF32(_) => expr.clone(),
         TileExpr::Unary { op, operand } => {
             TileExpr::unary(*op, expand_macros_in_expr(operand, hoisted, next_tmp))
         }
@@ -4194,7 +4215,8 @@ fn count_expr_reductions(expr: &TileExpr) -> usize {
         | TileExpr::Param(_)
         | TileExpr::Var(_)
         | TileExpr::ConstF32(_)
-        | TileExpr::ConstI32(_) => 0,
+        | TileExpr::ConstI32(_)
+        | TileExpr::IndexAsF32(_) => 0,
     }
 }
 

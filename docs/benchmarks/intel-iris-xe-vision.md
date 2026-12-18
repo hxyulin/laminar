@@ -109,10 +109,13 @@ Using sysfs physical-core discovery (`/sys/devices/cpu_core`, `/sys/devices/cpu_
 | **`.lam` `TiledGemm` `U8×I8` `512³`** (`lower_cpu.rs` `CpuAvx2Vnni16x6`) | — | **`0.179 ms`** (**`1,500.8 GOPS`**) | `1.55 TOPS` peak from generic `.lam` |
 | **`.lam` `TiledGemm` `FP32` `512³`** (`lower_cpu.rs` `CpuAvx2Fma16x4`) | — | **`0.501 ms`** (**`535.5 GFLOP/s`**) | `546.3 GFLOP/s` peak (`913.3 GFLOP/s` on M5 Max) |
 | **`.lam` `QuantGemv` `FP32` `4096²`** (`lower_cpu.rs` 4-row FMA) | — | **`1.424 ms`** (**`47.1 GB/s`**) | **`92%`** of DDR4-3200 peak (`276.3 GB/s` on M5 Max) |
-| **`.lam` `contract conv2d` `U8×I8` `3×3 s=2`** (`stdlib/vision.lam`) | — | **`0.278 ms`** (**`1,911.0 GOPS`**) | **`1.93 TOPS`** peak, direct-spatial VNNI + AVX2 vectorized u8 requant |
-| **`.lam` `contract conv2d` `U8×I8` `1×1 s=1`** (`60×80×48→24`, packed) | — | **`0.022 ms`** (**`499.0 GOPS`**) | **`505.4 GOPS`** peak, zero-repack + flat `12`-px sweep + auto `8×12` tail |
+| **`.lam` `contract conv2d` `U8×I8` `3×3 s=2`** (`240×320×32→48`, `vision_cpu.rs` / `lower_cpu.rs`) | — | **`0.225 ms`** (`min 0.218`, **`2,357.1 GOPS`**) | **`2.43 TOPS`** peak, direct-spatial VNNI + explicit 256-bit AVX2 epilogue |
+| **`.lam` `contract conv2d` `U8×I8` `3×3 s=1 + res`** (`120×160×24→24`, `vision_cpu.rs`) | — | **`0.098 ms`** (`min 0.097`, **`2,036.1 GOPS`**) | Auto `8×12` exact-tail `vnni_accum_8x12_asm` + residual (`-148` net lines in `vision_cpu.rs`) |
+| **`.lam` `contract conv2d` `U8×I8` `1×1 s=1`** (`60×80×48→24`, packed) | — | **`0.0118 ms`** (`min 0.0116`, **`933.9 GOPS`**) | Beats prior handwritten C++ (`0.0119 ms`), zero-repack + flat `12`-px sweep + auto `8×12` tail |
+| **`.lam`-backed 12-op `ProposalFPN`-shaped INT8 graph** (`vision_cpu.rs` `HybridPool`) | — | **`1.104 ms`** (`p95 1.139`, `min 1.050`) | Parity with prior handwritten C++ (`1.077 ms`), shared `tl_active_graph_ctx` (0 extra pools) |
 | **`.lam` 6-op `emit_cpu_bundle` graph** (`6× 1×1` packed, `SpinBarrier`) | — | **`0.152 ms`** (`0.146` min) | Single-wakeup multi-op `HybridPool` (`~25 µs`/layer, bit-exact parity) |
 | **`.lam` `stdlib/vision.lam` on Intel Level Zero** (`emit_level_zero`, Iris Xe) | — | **`0.065 ms`** (`1×1`) · **`0.658 ms`** min (`3×3 s=2`) | **`806.5 GOPS`** `dp4a` `block_read4`, shared CPU-VNNI `oc16_ic4` weights, `max_diff=0` |
+| **`.lam` `Dsnt2dSoftArgmax`** (`vision_l0.rs` + `vision_cpu.rs` via `float_idx`) | — | Iris Xe F16 `1.192e-7` · CPU F32 `<1e-5` | Retired handwritten L0 (`-88` net lines) and CPU DSNT onto shared `.lam` `tile_program` |
 | **`.lam` `contract conv2d` `FP32` `3×3 s=1`** (`stdlib/vision.lam`) | — | **`0.197 ms`** (**`574.0 GFLOP/s`**) | **`590.8 GFLOP/s`** peak (`674.1 GFLOP/s` on M5 Max) |
 
 ---

@@ -2131,6 +2131,7 @@ fn format_tile_expr(expr: &TileExpr, parent_prec: u8) -> String {
             (4, lit)
         }
         TileExpr::ConstI32(v) => (4, v.to_string()),
+        TileExpr::IndexAsF32(idx) => (4, format!("float_idx({})", format_tile_index(idx, 0))),
         TileExpr::Unary {
             op: TileUnaryOp::Neg,
             operand,

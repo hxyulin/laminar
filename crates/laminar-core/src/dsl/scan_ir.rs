@@ -548,7 +548,7 @@ fn validate_scan_epilogue(
             );
             Ok(())
         }
-        TileExpr::ConstF32(_) | TileExpr::ConstI32(_) => Ok(()),
+        TileExpr::ConstF32(_) | TileExpr::ConstI32(_) | TileExpr::IndexAsF32(_) => Ok(()),
         TileExpr::Unary { operand, .. } => validate_scan_epilogue(operand, bufs, scalars, vars),
         TileExpr::Binary { lhs, rhs, .. } => {
             validate_scan_epilogue(lhs, bufs, scalars, vars)?;

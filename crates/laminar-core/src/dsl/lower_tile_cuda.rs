@@ -1114,6 +1114,7 @@ impl CudaLowerCtx<'_> {
 
     #[expect(
         clippy::too_many_arguments,
+        clippy::too_many_lines,
         reason = "Rematerializes cross-reduction tile variables using Rule 1 (reload from stored buffer) or Rule 2 (recompute from non-mutated buffers)."
     )]
     fn emit_rematerialized_vars(
@@ -2551,6 +2552,7 @@ impl CudaLowerCtx<'_> {
             TileExpr::Var(name) => name.clone(),
             TileExpr::ConstF32(v) => format_cuda_f32(*v),
             TileExpr::ConstI32(v) => format!("{v}.0f"),
+            TileExpr::IndexAsF32(idx) => format!("static_cast<float>({})", emit_index_expr(idx)),
             TileExpr::Unary { op, operand } => {
                 emit_unary_cuda(*op, &self.emit_scalar_expr(operand))
             }
@@ -2671,6 +2673,17 @@ impl CudaLowerCtx<'_> {
             }
             TileExpr::ConstF32(v) => format_cuda_f32(*v),
             TileExpr::ConstI32(v) => format!("{v}.0f"),
+            TileExpr::IndexAsF32(idx) => {
+                let elem_c = if vec_elems == 1 {
+                    vec_idx_expr.to_owned()
+                } else {
+                    format!("(({vec_idx_expr}) * {vec_elems} + ({j_expr}))")
+                };
+                format!(
+                    "static_cast<float>({})",
+                    emit_index_expr_with_elem(idx, &elem_c)
+                )
+            }
             TileExpr::Unary { op, operand } => emit_unary_cuda(
                 *op,
                 &self.emit_elem_expr(operand, j_expr, vec_elems, vec_idx_expr),

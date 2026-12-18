@@ -4801,6 +4801,10 @@ impl Parser {
                             let index = self.parse_tile_index_expr(loop_vars)?;
                             TileExpr::load_scalar(buf, index)
                         }
+                        "float_idx" => {
+                            let index = self.parse_tile_index_expr(loop_vars)?;
+                            TileExpr::IndexAsF32(index)
+                        }
                         "load_scalar_or" => {
                             let (buf, _) = self.expect_ident("buffer parameter name")?;
                             self.expect(&TokenKind::Comma)?;

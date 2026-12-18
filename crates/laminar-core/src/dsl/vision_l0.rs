@@ -44,14 +44,8 @@ pub fn level_zero_dispatch_dims(spec: &VisionKernelSpec, batch: u32) -> ([u32; 3
             )
         }
         VisionKernelSpec::Dsnt2dSoftArgmax {
-            num_keypoints,
-            height,
-            width,
-            ..
-        } => {
-            let wg = (height * width).next_power_of_two().clamp(32, 256) as u32;
-            ([batch * (*num_keypoints as u32), 1, 1], [wg, 1, 1])
-        }
+            num_keypoints, ..
+        } => ([batch * (*num_keypoints as u32), 1, 1], [16, 1, 1]),
         VisionKernelSpec::WarpProjectiveCrop { out_h, out_w, .. } => (
             [
                 (*out_w as u32).div_ceil(8),
@@ -166,15 +160,16 @@ pub fn emit_level_zero_vision(
             height,
             width,
             dtype,
-        } => emit_l0_dsnt2d_fsv16(
-            &mut src,
-            target,
-            &entry_symbol,
-            *num_keypoints,
-            *height,
-            *width,
-            *dtype,
-        ),
+        } => {
+            return emit_l0_dsnt2d_fsv16_via_tile_program(
+                target,
+                &entry_symbol,
+                *num_keypoints,
+                *height,
+                *width,
+                *dtype,
+            );
+        }
         VisionKernelSpec::WarpProjectiveCrop {
             out_h,
             out_w,
@@ -532,135 +527,52 @@ fn emit_l0_bilinear_upsample_add_fsv16(
     0
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "OpenCL-C 3-pass FP32 2D DSNT soft-argmax kernel with sub_group reductions"
-)]
-fn emit_l0_dsnt2d_fsv16(
-    out: &mut String,
+/// Lowers 2D DSNT soft-argmax over `fsv16` heatmaps from declarative `.lam` source via
+/// [`crate::dsl::emit_level_zero`] (zero SLM, zero workgroup barriers, hardware `sub_group_reduce_*`).
+fn emit_l0_dsnt2d_fsv16_via_tile_program(
     target: &TargetSpec,
     entry: &str,
     num_keypoints: usize,
     height: usize,
     width: usize,
     dtype: VisionDType,
-) -> usize {
+) -> anyhow::Result<EmittedKernelSource> {
     let hw = height * width;
-    let wg = hw.next_power_of_two().clamp(32, 256) as u32;
+    let hw16 = hw * 16;
     let kp_c16 = num_keypoints.div_ceil(16);
-    let need_f16 = dtype == VisionDType::F16;
-    let s_ty = if need_f16 { "half" } else { "float" };
-
-    emit_l0_preamble(out, target, entry, need_f16);
-    let _ = writeln!(
-        out,
-        "__attribute__((intel_reqd_sub_group_size(16)))\n\
-         __attribute__((reqd_work_group_size({wg}, 1, 1)))\n\
-         kernel void {entry}(\n\
-             global const {s_ty}* restrict logits,\n\
-             global float* restrict corners,\n\
-             global float* restrict vars,\n\
-             uint batch\n\
+    let inv_w = 1.0_f32 / (width as f32);
+    let inv_h = 1.0_f32 / (height as f32);
+    let ty = match dtype {
+        VisionDType::F16 => "f16",
+        VisionDType::F32 => "f32",
+    };
+    let lam = format!(
+        "kernel {entry}(\n\
+             act logits: {ty},\n\
+             out corners: f32,\n\
+             out vars: f32,\n\
+             param batch: u32,\n\
          ) {{\n\
-             const uint NUM_KP = {num_keypoints}u;\n\
-             const uint KP_C16 = {kp_c16}u;\n\
-             const uint H = {height}u;\n\
-             const uint W = {width}u;\n\
-             const uint HW = {hw}u;\n\
-             const uint WG = {wg}u;\n\
-             local float s_max[16];\n\
-             local float s_sum[16];\n\
-             local float s_x[16];\n\
-             local float s_y[16];\n\
-             \n\
-             uint kp_idx = get_group_id(0);\n\
-             if (kp_idx >= batch * NUM_KP) return;\n\
-             uint b = kp_idx / NUM_KP;\n\
-             uint kp = kp_idx - b * NUM_KP;\n\
-             uint c16 = kp >> 4u;\n\
-             uint lane = kp & 15u;\n\
-             uint base = (b * KP_C16 + c16) * (HW * 16u) + lane;\n\
-             uint tid = get_local_id(0);\n\
-             uint sg_id = get_sub_group_id();\n\
-             uint sg_lid = get_sub_group_local_id();\n\
-             uint num_sg = get_num_sub_groups();\n\
-             float inv_w = 1.0f / (float)W;\n\
-             float inv_h = 1.0f / (float)H;\n\
-             \n\
-             float lmax = -3.402823466e+38f;\n\
-             for (uint i = tid; i < HW; i += WG) {{\n\
-                 lmax = fmax(lmax, (float)logits[base + i * 16u]);\n\
-             }}\n\
-             float sm = sub_group_reduce_max(lmax);\n\
-             if (sg_lid == 0u) s_max[sg_id] = sm;\n\
-             barrier(CLK_LOCAL_MEM_FENCE);\n\
-             if (sg_id == 0u) {{\n\
-                 float lv = (sg_lid < num_sg) ? s_max[sg_lid] : -3.402823466e+38f;\n\
-                 float r = sub_group_reduce_max(lv);\n\
-                 if (sg_lid == 0u) s_max[0] = r;\n\
-             }}\n\
-             barrier(CLK_LOCAL_MEM_FENCE);\n\
-             float gmax = s_max[0];\n\
-             \n\
-             float lw = 0.0f, lwx = 0.0f, lwy = 0.0f;\n\
-             for (uint i = tid; i < HW; i += WG) {{\n\
-                 float w = exp((float)logits[base + i * 16u] - gmax);\n\
-                 uint y = i / W;\n\
-                 uint x = i - y * W;\n\
-                 lw += w;\n\
-                 lwx += w * (((float)x + 0.5f) * inv_w);\n\
-                 lwy += w * (((float)y + 0.5f) * inv_h);\n\
-             }}\n\
-             float sw = sub_group_reduce_add(lw);\n\
-             float swx = sub_group_reduce_add(lwx);\n\
-             float swy = sub_group_reduce_add(lwy);\n\
-             if (sg_lid == 0u) {{ s_sum[sg_id] = sw; s_x[sg_id] = swx; s_y[sg_id] = swy; }}\n\
-             barrier(CLK_LOCAL_MEM_FENCE);\n\
-             if (sg_id == 0u) {{\n\
-                 bool ok = sg_lid < num_sg;\n\
-                 float tw = sub_group_reduce_add(ok ? s_sum[sg_lid] : 0.0f);\n\
-                 float tx = sub_group_reduce_add(ok ? s_x[sg_lid] : 0.0f);\n\
-                 float ty = sub_group_reduce_add(ok ? s_y[sg_lid] : 0.0f);\n\
-                 if (sg_lid == 0u) {{\n\
-                     float inv_t = 1.0f / fmax(tw, 1e-30f);\n\
-                     s_sum[0] = inv_t;\n\
-                     s_x[0] = tx * inv_t;\n\
-                     s_y[0] = ty * inv_t;\n\
-                 }}\n\
-             }}\n\
-             barrier(CLK_LOCAL_MEM_FENCE);\n\
-             float inv_tot = s_sum[0];\n\
-             float ex = s_x[0];\n\
-             float ey = s_y[0];\n\
-             \n\
-             float lvx = 0.0f, lvy = 0.0f;\n\
-             for (uint i = tid; i < HW; i += WG) {{\n\
-                 float p = exp((float)logits[base + i * 16u] - gmax) * inv_tot;\n\
-                 uint y = i / W;\n\
-                 uint x = i - y * W;\n\
-                 float dx = ((float)x + 0.5f) * inv_w - ex;\n\
-                 float dy = ((float)y + 0.5f) * inv_h - ey;\n\
-                 lvx += p * dx * dx;\n\
-                 lvy += p * dy * dy;\n\
-             }}\n\
-             float svx = sub_group_reduce_add(lvx);\n\
-             float svy = sub_group_reduce_add(lvy);\n\
-             if (sg_lid == 0u) {{ s_x[sg_id] = svx; s_y[sg_id] = svy; }}\n\
-             barrier(CLK_LOCAL_MEM_FENCE);\n\
-             if (sg_id == 0u) {{\n\
-                 bool ok = sg_lid < num_sg;\n\
-                 float rx = sub_group_reduce_add(ok ? s_x[sg_lid] : 0.0f);\n\
-                 float ry = sub_group_reduce_add(ok ? s_y[sg_lid] : 0.0f);\n\
-                 if (sg_lid == 0u) {{\n\
-                     corners[kp_idx * 2u + 0u] = ex;\n\
-                     corners[kp_idx * 2u + 1u] = ey;\n\
-                     vars[kp_idx * 2u + 0u] = rx;\n\
-                     vars[kp_idx * 2u + 1u] = ry;\n\
-                 }}\n\
+             tile_program rows(rows = batch * {num_keypoints}, width = {hw}) {{\n\
+                 let p = softmax_norm(load_scalar(logits, (((row / {num_keypoints}) * {kp_c16} + (row % {num_keypoints}) / 16) * {hw16} + (row % {num_keypoints}) % 16) + elem * 16));\n\
+                 let gx = (float_idx(elem % {width}) + 0.5) * {inv_w:.8e};\n\
+                 let gy = (float_idx(elem / {width}) + 0.5) * {inv_h:.8e};\n\
+                 let ex = reduce_sum(p * gx);\n\
+                 let ey = reduce_sum(p * gy);\n\
+                 let dx = gx - ex;\n\
+                 let dy = gy - ey;\n\
+                 store_scalar(corners, row * 2, ex);\n\
+                 store_scalar(corners, row * 2 + 1, ey);\n\
+                 store_scalar(vars, row * 2, reduce_sum(p * dx * dx));\n\
+                 store_scalar(vars, row * 2 + 1, reduce_sum(p * dy * dy));\n\
              }}\n\
          }}"
     );
-    4 * 16 * 4
+    let prog = crate::lang::parse_lam_single(&lam)?;
+    let mut emitted = crate::dsl::emit_level_zero(&prog, target)?;
+    emitted.launch_grid = [num_keypoints as u32, 1, 1];
+    emitted.launch_block = [16, 1, 1];
+    Ok(emitted)
 }
 
 fn emit_l0_warp_projective_crop_fsv16(

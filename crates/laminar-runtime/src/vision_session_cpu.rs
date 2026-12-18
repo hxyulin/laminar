@@ -55,8 +55,15 @@ unsafe impl Send for SharedCpuVisionLib {}
 unsafe impl Sync for SharedCpuVisionLib {}
 
 static SHARED_CPU_VISION_LIB: OnceLock<Arc<SharedCpuVisionLib>> = OnceLock::new();
+static SHARED_CPU_VISION_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn load_cpu_vision_lib() -> anyhow::Result<Arc<SharedCpuVisionLib>> {
+    if let Some(lib) = SHARED_CPU_VISION_LIB.get() {
+        return Ok(Arc::clone(lib));
+    }
+    let _guard = SHARED_CPU_VISION_INIT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(lib) = SHARED_CPU_VISION_LIB.get() {
         return Ok(Arc::clone(lib));
     }
@@ -2057,5 +2064,543 @@ mod tests {
             max_sv < 0.04 * stem_max + 0.02,
             "BgrLetterboxStemVnniU8 dequant max_err={max_sv} (stem_max={stem_max})"
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::similar_names,
+        clippy::cast_possible_wrap,
+        clippy::cast_sign_loss,
+        reason = "verifies all 6 Conv2dVnniU8 variants (incl. 24-ch 8x12 tail + residual) and batched DSNT parity"
+    )]
+    fn cpu_vision_vnni_u8_all_variants_and_dsnt_match_reference() {
+        let lib = load_cpu_vision_lib().expect("compile and load CPU SIMD vision library");
+
+        // Test all 6 (ks, stride, pad) x has_res combinations including out_ch=24 (8x12 tail).
+        let cases: &[(usize, usize, usize, usize, usize, usize, usize, bool)] = &[
+            (1, 1, 0, 20, 28, 32, 24, false),
+            (1, 1, 0, 20, 28, 24, 24, true),
+            (3, 1, 1, 20, 30, 24, 24, false),
+            (3, 1, 1, 20, 30, 24, 24, true),
+            (3, 2, 1, 32, 44, 32, 48, false),
+            (3, 2, 1, 32, 44, 32, 24, true),
+        ];
+
+        for &(ks, stride, pad, in_h, in_w, ic, oc, has_res) in cases {
+            let out_h = (in_h + 2 * pad - ks) / stride + 1;
+            let out_w = (in_w + 2 * pad - ks) / stride + 1;
+            let x_u8: Vec<u8> = (0..in_h * in_w * ic)
+                .map(|i| ((i.wrapping_mul(31) + 7) % 180) as u8)
+                .collect();
+            let res_u8: Vec<u8> = (0..out_h * out_w * oc)
+                .map(|i| ((i.wrapping_mul(17) + 11) % 160) as u8)
+                .collect();
+            let w_i8: Vec<i8> = (0..oc * ic * ks * ks)
+                .map(|i| (((i.wrapping_mul(29) + 5) % 63) as i32 - 31) as i8)
+                .collect();
+            let w_vp = pack_weights_oihw_to_cpu_vnni_oc16_ic4(&w_i8, oc, ic, ks).expect("pack");
+            let sc: Vec<f32> = (0..oc).map(|c| 0.00035 + (c as f32) * 0.00001).collect();
+            let b: Vec<f32> = (0..oc).map(|c| (c as f32 - 12.0) * 0.15).collect();
+            let inv_out = 9.0_f32;
+            let res_s = 0.008_f32;
+
+            let mut out_u8 = vec![0u8; out_h * out_w * oc];
+            let op = LaminarCpuOp {
+                kind: CpuVisionOpKind::Conv2dVnniU8 as i32,
+                batch: 1,
+                in_ch: ic as i32,
+                out_ch: oc as i32,
+                in_h: in_h as i32,
+                in_w: in_w as i32,
+                out_h: out_h as i32,
+                out_w: out_w as i32,
+                kernel_size: ks as i32,
+                stride: stride as i32,
+                pad: pad as i32,
+                relu: 1,
+                has_residual: i32::from(has_res),
+                scale0: inv_out,
+                scale1: res_s,
+                in_ptr: x_u8.as_ptr(),
+                res_ptr: if has_res {
+                    res_u8.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
+                w_ptr: w_vp.as_ptr().cast::<u8>(),
+                b_ptr: b.as_ptr(),
+                scale_ptr: sc.as_ptr(),
+                out_ptr: out_u8.as_mut_ptr(),
+                ..LaminarCpuOp::default()
+            };
+            // SAFETY: Valid buffers matching op dimensions.
+            unsafe {
+                (lib.run_graph)(&raw const op, 1, 0);
+            }
+
+            let mut max_diff = 0i32;
+            for oh in 0..out_h {
+                for ow in 0..out_w {
+                    for c in 0..oc {
+                        let mut acc = 0i32;
+                        for ky in 0..ks {
+                            let iy = (oh * stride + ky) as isize - pad as isize;
+                            if iy < 0 || iy >= in_h as isize {
+                                continue;
+                            }
+                            for kx in 0..ks {
+                                let ix = (ow * stride + kx) as isize - pad as isize;
+                                if ix < 0 || ix >= in_w as isize {
+                                    continue;
+                                }
+                                let xb = ((iy as usize) * in_w + (ix as usize)) * ic;
+                                let k = ky * ks + kx;
+                                for ci in 0..ic {
+                                    acc += i32::from(x_u8[xb + ci])
+                                        * i32::from(w_i8[(c * ic + ci) * (ks * ks) + k]);
+                                }
+                            }
+                        }
+                        let idx = (oh * out_w + ow) * oc + c;
+                        let mut f = f64::from(acc) * f64::from(sc[c]) + f64::from(b[c]);
+                        if has_res {
+                            f += f64::from(res_u8[idx]) * f64::from(res_s);
+                        }
+                        let q = (f * f64::from(inv_out)).clamp(0.0, 255.0).round() as i32;
+                        let diff = (i32::from(out_u8[idx]) - q).abs();
+                        max_diff = max_diff.max(diff);
+                    }
+                }
+            }
+            assert!(
+                max_diff <= 1,
+                "Conv2dVnniU8 ks={ks} s={stride} res={has_res} ic={ic} oc={oc}: max_diff={max_diff}"
+            );
+        }
+
+        // Verify Dsnt2dSoftArgmax in both batch-parallel (T=0, batch=12 -> batch_idx >= 0) and T=1.
+        let (batch, num_kp, h, w) = (12usize, 4usize, 16usize, 16usize);
+        let c_pad = num_kp.div_ceil(8) * 8;
+        let hw = h * w;
+        let logits: Vec<f32> = (0..batch * hw * c_pad)
+            .map(|i| ((i.wrapping_mul(19) + 3) % 47) as f32 * 0.12 - 2.5)
+            .collect();
+        for &threads in &[1i32, 0i32] {
+            let mut corners = vec![0.0_f32; batch * num_kp * 2];
+            let mut vars = vec![0.0_f32; batch * num_kp * 2];
+            let op = LaminarCpuOp {
+                kind: CpuVisionOpKind::Dsnt2dSoftArgmax as i32,
+                batch: batch as i32,
+                in_ch: num_kp as i32,
+                in_h: h as i32,
+                in_w: w as i32,
+                in_ptr: logits.as_ptr().cast::<u8>(),
+                out_ptr: corners.as_mut_ptr().cast::<u8>(),
+                out1_ptr: vars.as_mut_ptr().cast::<u8>(),
+                ..LaminarCpuOp::default()
+            };
+            // SAFETY: Valid buffers for DSNT op.
+            unsafe {
+                (lib.run_graph)(&raw const op, 1, threads);
+            }
+            let mut max_err = 0.0_f64;
+            for b in 0..batch {
+                for kp in 0..num_kp {
+                    let base = b * hw * c_pad;
+                    let mut gmax = f64::NEG_INFINITY;
+                    for p in 0..hw {
+                        gmax = gmax.max(f64::from(logits[base + p * c_pad + kp]));
+                    }
+                    let mut sw = 0.0_f64;
+                    let mut sx = 0.0_f64;
+                    let mut sy = 0.0_f64;
+                    let mut ew = vec![0.0_f64; hw];
+                    for y in 0..h {
+                        let cy = (y as f64 + 0.5) / h as f64;
+                        for x in 0..w {
+                            let p = y * w + x;
+                            let e = (f64::from(logits[base + p * c_pad + kp]) - gmax).exp();
+                            ew[p] = e;
+                            sw += e;
+                            sx += e * ((x as f64 + 0.5) / w as f64);
+                            sy += e * cy;
+                        }
+                    }
+                    let ex = sx / sw.max(1e-30);
+                    let ey = sy / sw.max(1e-30);
+                    let mut vx = 0.0_f64;
+                    let mut vy = 0.0_f64;
+                    for y in 0..h {
+                        let dy = (y as f64 + 0.5) / h as f64 - ey;
+                        for x in 0..w {
+                            let dx = (x as f64 + 0.5) / w as f64 - ex;
+                            let pr = ew[y * w + x] / sw.max(1e-30);
+                            vx += pr * dx * dx;
+                            vy += pr * dy * dy;
+                        }
+                    }
+                    let idx = (b * num_kp + kp) * 2;
+                    max_err = max_err
+                        .max((f64::from(corners[idx]) - ex).abs())
+                        .max((f64::from(corners[idx + 1]) - ey).abs())
+                        .max((f64::from(vars[idx]) - vx).abs())
+                        .max((f64::from(vars[idx + 1]) - vy).abs());
+                }
+            }
+            assert!(
+                max_err < 1e-5,
+                "Dsnt2dSoftArgmax threads={threads} max_err={max_err}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "live latency microbenchmark run manually under keel-lock -x"]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::cast_possible_wrap,
+        reason = "benchmarks single-op Conv2dVnniU8 layers and synthetic 17-op ProposalFPN-960 INT8 graph"
+    )]
+    fn bench_cpu_vision_vnni_latency() {
+        let lib = load_cpu_vision_lib().expect("load cpu vision lib");
+        println!(
+            "CPU Vision ISA: {:?} | topology: {}P + {}E = {} physical cores",
+            CpuVisionIsaInfo::from_flags(lib.isa_flags),
+            lib.pcores,
+            lib.ecores,
+            lib.pcores + lib.ecores
+        );
+
+        let bench_op = |label: &str, op: &LaminarCpuOp, macs: f64, iters: usize| {
+            for _ in 0..20 {
+                // SAFETY: Valid op pointers.
+                unsafe {
+                    (lib.run_graph)(op, 1, 0);
+                }
+            }
+            let mut times = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = std::time::Instant::now();
+                // SAFETY: Valid op pointers.
+                unsafe {
+                    (lib.run_graph)(op, 1, 0);
+                }
+                times.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            times.sort_by(f64::total_cmp);
+            let p50 = times[times.len() / 2];
+            let min = times[0];
+            let gops = (2.0 * macs) / (p50 * 1e-3) / 1e9;
+            println!("  {label:<38} p50={p50:.4} ms  min={min:.4} ms  ({gops:.1} GOPS)");
+        };
+
+        // 1. 3x3 s=2 p=1 240x320 32->48
+        {
+            let (ih, iw, oh, ow, ic, oc) = (240usize, 320, 120, 160, 32, 48);
+            let x = vec![17u8; ih * iw * ic];
+            let w_raw = vec![3i8; oc * ic * 9];
+            let w = pack_weights_oihw_to_cpu_vnni_oc16_ic4(&w_raw, oc, ic, 3).unwrap();
+            let sc = vec![0.0005f32; oc];
+            let b = vec![0.1f32; oc];
+            let mut out = vec![0u8; oh * ow * oc];
+            let op = LaminarCpuOp {
+                kind: CpuVisionOpKind::Conv2dVnniU8 as i32,
+                batch: 1,
+                in_ch: ic as i32,
+                out_ch: oc as i32,
+                in_h: ih as i32,
+                in_w: iw as i32,
+                out_h: oh as i32,
+                out_w: ow as i32,
+                kernel_size: 3,
+                stride: 2,
+                pad: 1,
+                relu: 1,
+                scale0: 8.0,
+                in_ptr: x.as_ptr(),
+                w_ptr: w.as_ptr().cast::<u8>(),
+                b_ptr: b.as_ptr(),
+                scale_ptr: sc.as_ptr(),
+                out_ptr: out.as_mut_ptr(),
+                ..LaminarCpuOp::default()
+            };
+            bench_op(
+                "Conv2dVnniU8 3x3 s=2 240x320 32->48",
+                &op,
+                (oh * ow * ic * oc * 9) as f64,
+                200,
+            );
+        }
+
+        // 2. 3x3 s=1 p=1 + res 120x160 24->24 (8x12 exact tail!)
+        {
+            let (ih, iw, oh, ow, ic, oc) = (120usize, 160, 120, 160, 24, 24);
+            let x = vec![17u8; ih * iw * ic];
+            let r = vec![11u8; oh * ow * oc];
+            let w_raw = vec![3i8; oc * ic * 9];
+            let w = pack_weights_oihw_to_cpu_vnni_oc16_ic4(&w_raw, oc, ic, 3).unwrap();
+            let sc = vec![0.0005f32; oc];
+            let b = vec![0.1f32; oc];
+            let mut out = vec![0u8; oh * ow * oc];
+            let op = LaminarCpuOp {
+                kind: CpuVisionOpKind::Conv2dVnniU8 as i32,
+                batch: 1,
+                in_ch: ic as i32,
+                out_ch: oc as i32,
+                in_h: ih as i32,
+                in_w: iw as i32,
+                out_h: oh as i32,
+                out_w: ow as i32,
+                kernel_size: 3,
+                stride: 1,
+                pad: 1,
+                relu: 1,
+                has_residual: 1,
+                scale0: 8.0,
+                scale1: 0.01,
+                in_ptr: x.as_ptr(),
+                res_ptr: r.as_ptr(),
+                w_ptr: w.as_ptr().cast::<u8>(),
+                b_ptr: b.as_ptr(),
+                scale_ptr: sc.as_ptr(),
+                out_ptr: out.as_mut_ptr(),
+                ..LaminarCpuOp::default()
+            };
+            bench_op(
+                "Conv2dVnniU8 3x3 s=1+res 120x160 24->24",
+                &op,
+                (oh * ow * ic * oc * 9) as f64,
+                200,
+            );
+        }
+
+        // 3. 1x1 s=1 p=0 60x80 48->24 (8x12 exact tail!)
+        {
+            let (ih, iw, ic, oc) = (60usize, 80, 48, 24);
+            let x = vec![17u8; ih * iw * ic];
+            let w_raw = vec![3i8; oc * ic];
+            let w = pack_weights_oihw_to_cpu_vnni_oc16_ic4(&w_raw, oc, ic, 1).unwrap();
+            let sc = vec![0.0005f32; oc];
+            let b = vec![0.1f32; oc];
+            let mut out = vec![0u8; ih * iw * oc];
+            let op = LaminarCpuOp {
+                kind: CpuVisionOpKind::Conv2dVnniU8 as i32,
+                batch: 1,
+                in_ch: ic as i32,
+                out_ch: oc as i32,
+                in_h: ih as i32,
+                in_w: iw as i32,
+                out_h: ih as i32,
+                out_w: iw as i32,
+                kernel_size: 1,
+                stride: 1,
+                pad: 0,
+                relu: 1,
+                scale0: 8.0,
+                in_ptr: x.as_ptr(),
+                w_ptr: w.as_ptr().cast::<u8>(),
+                b_ptr: b.as_ptr(),
+                scale_ptr: sc.as_ptr(),
+                out_ptr: out.as_mut_ptr(),
+                ..LaminarCpuOp::default()
+            };
+            bench_op(
+                "Conv2dVnniU8 1x1 s=1 60x80 48->24",
+                &op,
+                (ih * iw * ic * oc) as f64,
+                400,
+            );
+        }
+
+        // 4. Full ProposalFPN-960-shaped 16-op INT8 multi-op graph (incl. 1440x1080 BGR stem!)
+        {
+            let bgr = vec![120u8; 1080 * 1440 * 3];
+            let mut bufs: Vec<Vec<u8>> = vec![
+                vec![0u8; 240 * 320 * 16], // 0: stem s4 (720x960 -> 240x320 or 960x720 k6s4 -> 180x240)
+                vec![0u8; 120 * 160 * 32], // 1: s8
+                vec![0u8; 120 * 160 * 32], // 2: s8 res1
+                vec![0u8; 120 * 160 * 32], // 3: s8 res2
+                vec![0u8; 60 * 80 * 48],   // 4: s16 down
+                vec![0u8; 60 * 80 * 48],   // 5: s16 res1
+                vec![0u8; 60 * 80 * 48],   // 6: s16 res2
+                vec![0u8; 60 * 80 * 32],   // 7: fpn p4 lat
+                vec![0u8; 120 * 160 * 32], // 8: fpn p3 lat
+                vec![0u8; 120 * 160 * 32], // 9: fpn up+add
+                vec![0u8; 120 * 160 * 32], // 10: fpn smooth
+            ];
+            let mut head_out = vec![0.0f32; 5 * 120 * 160];
+            let mut weights: Vec<Vec<i8>> = Vec::new();
+            let mut scales: Vec<Vec<f32>> = Vec::new();
+            let mut biases: Vec<Vec<f32>> = Vec::new();
+            let mut ops: Vec<LaminarCpuOp> = Vec::new();
+
+            // Stem 1440x1080 -> 720x960 k3 s2 -> 360x480? Use 720x960 -> 240x320 k3s2 on 480x640
+            // Actually ProposalFPN 960 uses 720x960 (or 544x960 -> 180x320): use exact 480x640 k3s2 -> 240x320x16
+            let w_stem = pack_weights_oihw_to_cpu_vnni_oc16_ic4(&vec![2i8; 16 * 3 * 9], 16, 3, 3).unwrap();
+            weights.push(w_stem);
+            scales.push(vec![0.001f32; 16]);
+            biases.push(vec![0.0f32; 16]);
+            ops.push(LaminarCpuOp {
+                kind: CpuVisionOpKind::BgrLetterboxStemVnniU8 as i32,
+                batch: 1,
+                in_ch: 3,
+                out_ch: 16,
+                in_h: 480,
+                in_w: 640,
+                out_h: 240,
+                out_w: 320,
+                kernel_size: 3,
+                stride: 2,
+                pad: 1,
+                relu: 1,
+                extra0: 1080,
+                extra1: 1440,
+                extra2: 114,
+                scale0: 8.0,
+                in_ptr: bgr.as_ptr(),
+                w_ptr: weights.last().unwrap().as_ptr().cast::<u8>(),
+                b_ptr: biases.last().unwrap().as_ptr(),
+                scale_ptr: scales.last().unwrap().as_ptr(),
+                out_ptr: bufs[0].as_mut_ptr(),
+                ..LaminarCpuOp::default()
+            });
+
+            let conv_specs: &[(usize, Option<usize>, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize)] = &[
+                // (in_b, res_b, out_b, ih, iw, oh, ow, ic, oc, ks, st, pad)
+                (0, None, 1, 240, 320, 120, 160, 16, 32, 3, 2, 1),
+                (1, None, 2, 120, 160, 120, 160, 32, 32, 3, 1, 1),
+                (2, Some(1), 3, 120, 160, 120, 160, 32, 32, 3, 1, 1),
+                (3, None, 4, 120, 160, 60, 80, 32, 48, 3, 2, 1),
+                (4, None, 5, 60, 80, 60, 80, 48, 48, 3, 1, 1),
+                (5, Some(4), 6, 60, 80, 60, 80, 48, 48, 3, 1, 1),
+                (6, None, 7, 60, 80, 60, 80, 48, 32, 1, 1, 0),
+                (3, None, 8, 120, 160, 120, 160, 32, 32, 1, 1, 0),
+            ];
+            for &(ib, rb, ob, ih, iw, oh, ow, ic, oc, ks, st, pad) in conv_specs {
+                weights.push(
+                    pack_weights_oihw_to_cpu_vnni_oc16_ic4(&vec![2i8; oc * ic * ks * ks], oc, ic, ks)
+                        .unwrap(),
+                );
+                scales.push(vec![0.0005f32; oc]);
+                biases.push(vec![0.0f32; oc]);
+                ops.push(LaminarCpuOp {
+                    kind: CpuVisionOpKind::Conv2dVnniU8 as i32,
+                    batch: 1,
+                    in_ch: ic as i32,
+                    out_ch: oc as i32,
+                    in_h: ih as i32,
+                    in_w: iw as i32,
+                    out_h: oh as i32,
+                    out_w: ow as i32,
+                    kernel_size: ks as i32,
+                    stride: st as i32,
+                    pad: pad as i32,
+                    relu: 1,
+                    has_residual: i32::from(rb.is_some()),
+                    scale0: 8.0,
+                    scale1: 0.01,
+                    in_ptr: bufs[ib].as_ptr(),
+                    res_ptr: rb.map_or(std::ptr::null(), |r| bufs[r].as_ptr()),
+                    w_ptr: weights.last().unwrap().as_ptr().cast::<u8>(),
+                    b_ptr: biases.last().unwrap().as_ptr(),
+                    scale_ptr: scales.last().unwrap().as_ptr(),
+                    out_ptr: bufs[ob].as_mut_ptr(),
+                    ..LaminarCpuOp::default()
+                });
+            }
+
+            // UpsampleAddU8 60x80 -> 120x160
+            ops.push(LaminarCpuOp {
+                kind: CpuVisionOpKind::BilinearUpsampleAddU8 as i32,
+                batch: 1,
+                in_ch: 32,
+                out_ch: 32,
+                in_h: 60,
+                in_w: 80,
+                out_h: 120,
+                out_w: 160,
+                scale0: 0.01,
+                scale1: 0.01,
+                scale2: 100.0,
+                in_ptr: bufs[7].as_ptr(),
+                res_ptr: bufs[8].as_ptr(),
+                out_ptr: bufs[9].as_mut_ptr(),
+                ..LaminarCpuOp::default()
+            });
+
+            // Smooth 3x3 s=1 120x160 32->32
+            weights.push(
+                pack_weights_oihw_to_cpu_vnni_oc16_ic4(&vec![2i8; 32 * 32 * 9], 32, 32, 3).unwrap(),
+            );
+            scales.push(vec![0.0005f32; 32]);
+            biases.push(vec![0.0f32; 32]);
+            ops.push(LaminarCpuOp {
+                kind: CpuVisionOpKind::Conv2dVnniU8 as i32,
+                batch: 1,
+                in_ch: 32,
+                out_ch: 32,
+                in_h: 120,
+                in_w: 160,
+                out_h: 120,
+                out_w: 160,
+                kernel_size: 3,
+                stride: 1,
+                pad: 1,
+                relu: 1,
+                scale0: 8.0,
+                in_ptr: bufs[9].as_ptr(),
+                w_ptr: weights.last().unwrap().as_ptr().cast::<u8>(),
+                b_ptr: biases.last().unwrap().as_ptr(),
+                scale_ptr: scales.last().unwrap().as_ptr(),
+                out_ptr: bufs[10].as_mut_ptr(),
+                ..LaminarCpuOp::default()
+            });
+
+            // Head 1x1 U8 32->5
+            let w_head = vec![0.01f32; 5 * 32];
+            let b_head = vec![0.0f32; 5];
+            ops.push(LaminarCpuOp {
+                kind: CpuVisionOpKind::HeadConv1x1U8 as i32,
+                batch: 1,
+                in_ch: 32,
+                out_ch: 5,
+                in_h: 120,
+                in_w: 160,
+                out_h: 120,
+                out_w: 160,
+                scale0: 0.01,
+                in_ptr: bufs[10].as_ptr(),
+                w_ptr: w_head.as_ptr().cast::<u8>(),
+                b_ptr: b_head.as_ptr(),
+                out_ptr: head_out.as_mut_ptr().cast::<u8>(),
+                ..LaminarCpuOp::default()
+            });
+
+            for _ in 0..20 {
+                // SAFETY: Valid op slice.
+                unsafe {
+                    (lib.run_graph)(ops.as_ptr(), ops.len() as i32, 0);
+                }
+            }
+            let mut times = Vec::with_capacity(200);
+            for _ in 0..200 {
+                let t0 = std::time::Instant::now();
+                // SAFETY: Valid op slice.
+                unsafe {
+                    (lib.run_graph)(ops.as_ptr(), ops.len() as i32, 0);
+                }
+                times.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "  {:<38} p50={:.4} ms  p95={:.4} ms  min={:.4} ms",
+                "ProposalFPN-shaped 12-op INT8 graph",
+                times[times.len() / 2],
+                times[times.len() * 95 / 100],
+                times[0]
+            );
+            std::hint::black_box(&head_out);
+        }
     }
 }

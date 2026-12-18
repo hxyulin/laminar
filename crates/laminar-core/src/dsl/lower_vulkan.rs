@@ -4719,6 +4719,7 @@ fn emit_tile_program_vulkan(
                 }
             }
             TileExpr::ConstI32(v) => format!("{v}.0"),
+            TileExpr::IndexAsF32(idx) => format!("float({})", glsl_idx(idx, scalars, elem_name)),
             TileExpr::Unary { op, operand } => {
                 let x = glsl_expr(operand, scalars, elem_name);
                 match op {
