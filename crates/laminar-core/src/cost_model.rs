@@ -388,7 +388,8 @@ pub fn peak_tflops_for(target: &TargetSpec, mma: MmaInst) -> f64 {
                 CpuSimdKind::Avx2 => 0.08,
                 CpuSimdKind::Scalar => 0.02,
             };
-            sm * per_core
+            let vnni_scale = if mma.is_cpu_vnni() { 3.5 } else { 1.0 };
+            sm * per_core * vnni_scale
         }
     }
 }

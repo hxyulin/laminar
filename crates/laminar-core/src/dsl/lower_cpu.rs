@@ -8,9 +8,10 @@ use std::fmt::Write as _;
 use crate::{
     dsl::{
         EmittedKernelSource,
+        cpu_microkernels::{cpu_mma_shape, emit_cpu_hybrid_and_microkernels, resolve_cpu_mma},
         epilogue::{EpilogueContext, EpilogueRequirements, emit_cpu_epilogue},
         ext::{CustomKernelOp, InlineTarget},
-        schedule::TargetArch,
+        schedule::{MmaInst, TargetArch},
         spec::{ArgRole, KernelBody, KernelProgram, QuantEncoding},
     },
     graph::{PointwiseOp, PointwiseStep},
@@ -492,7 +493,7 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
         KernelBody::TileProgram(tp) => emit_tile_program_cpu(&mut src, &entry_symbol, tp, program),
         KernelBody::Contract(c) => emit_contract_cpu(&mut src, &entry_symbol, c, program),
         KernelBody::TiledGemmDesc(g) => {
-            emit_tiled_gemm_desc_cpu(&mut src, &entry_symbol, g, program)
+            emit_tiled_gemm_desc_cpu(&mut src, &entry_symbol, g, program, arch)
         }
         KernelBody::Scan(s) => emit_scan_cpu(&mut src, &entry_symbol, s, program),
         KernelBody::Custom(custom) => {
@@ -508,21 +509,40 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
         }
     };
 
+    let wants_vnni = program.schedule.mma.is_cpu_vnni();
     let compile_flags = match arch {
-        TargetArch::CpuAvx512 => vec![
+        TargetArch::CpuAvx512 => {
+            let mut flags = vec![
+                "-std=c++20".to_owned(),
+                "-O3".to_owned(),
+                "-pthread".to_owned(),
+                "-mavx512f".to_owned(),
+                "-mavx512vl".to_owned(),
+                "-mfma".to_owned(),
+            ];
+            if wants_vnni {
+                flags.push("-mavx512vnni".to_owned());
+            }
+            flags
+        }
+        TargetArch::CpuAvx2 => {
+            let mut flags = vec![
+                "-std=c++20".to_owned(),
+                "-O3".to_owned(),
+                "-pthread".to_owned(),
+                "-mavx2".to_owned(),
+                "-mfma".to_owned(),
+            ];
+            if wants_vnni {
+                flags.push("-mavxvnni".to_owned());
+            }
+            flags
+        }
+        _ => vec![
             "-std=c++20".to_owned(),
             "-O3".to_owned(),
-            "-mavx512f".to_owned(),
-            "-mavx512vl".to_owned(),
-            "-mfma".to_owned(),
+            "-pthread".to_owned(),
         ],
-        TargetArch::CpuAvx2 => vec![
-            "-std=c++20".to_owned(),
-            "-O3".to_owned(),
-            "-mavx2".to_owned(),
-            "-mfma".to_owned(),
-        ],
-        _ => vec!["-std=c++20".to_owned(), "-O3".to_owned()],
     };
 
     Ok(EmittedKernelSource {
@@ -629,11 +649,22 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch) {
          // Description: {}\n\
          \n\
          #include <algorithm>\n\
+         #include <atomic>\n\
          #include <cmath>\n\
          #include <cstddef>\n\
          #include <cstdint>\n\
          #include <cstring>\n\
+         #include <fstream>\n\
+         #include <mutex>\n\
+         #include <sstream>\n\
+         #include <string>\n\
+         #include <thread>\n\
+         #include <type_traits>\n\
          #include <vector>\n\
+         #if defined(__linux__)\n\
+         #include <pthread.h>\n\
+         #include <sched.h>\n\
+         #endif\n\
          {simd_inc}\n\
          \n\
          namespace {{\n\
@@ -871,6 +902,9 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch) {
         program.body.kind_name(),
         program.description,
     );
+    out.push_str("\nnamespace {\n");
+    emit_cpu_hybrid_and_microkernels(out);
+    out.push_str("}  // namespace\n");
 }
 
 #[expect(
@@ -911,6 +945,17 @@ fn emit_quant_gemv(
         _ => "static_cast<float>(residual[row])",
     };
 
+    let is_f32_weights = matches!(
+        weight_enc,
+        QuantEncoding::F64
+            | QuantEncoding::F32
+            | QuantEncoding::U8
+            | QuantEncoding::U16
+            | QuantEncoding::I32
+            | QuantEncoding::U32
+            | QuantEncoding::I64
+            | QuantEncoding::U64
+    );
     let _ = writeln!(
         out,
         "extern \"C\" {}void {sym}(\n\
@@ -929,13 +974,30 @@ fn emit_quant_gemv(
              constexpr int kDefaultM = {m};\n\
              constexpr int kDefaultK = {k};\n\
              (void)kDefaultM; (void)kDefaultK;\n\
-             std::vector<float> x_f32(static_cast<size_t>(K));\n\
-             for (int c = 0; c < K; ++c) x_f32[c] = {act_load};\n\
-             const float inv_block_scale = 1.0f;\n\
+             if (M <= 0 || K <= 0) return;",
+        target_attr(arch)
+    );
+    if act_enc == QuantEncoding::F32 {
+        let _ = writeln!(out, "    const float* x_ptr = x;");
+    } else {
+        let _ = writeln!(
+            out,
+            "    thread_local std::vector<float> x_f32;\n\
+                 if (x_f32.size() < static_cast<size_t>(K)) x_f32.resize(static_cast<size_t>(K));\n\
+                 for (int c = 0; c < K; ++c) x_f32[static_cast<size_t>(c)] = {act_load};\n\
+                 const float* x_ptr = x_f32.data();"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "    const float inv_block_scale = 1.0f;\n\
              const uint8_t block_ue8m0 = 127u;\n\
              (void)inv_block_scale; (void)block_ue8m0;\n\
-             for (int row = 0; row < M; ++row) {{",
-        target_attr(arch)
+             const int n_groups = (M + 3) / 4;\n\
+             auto run_groups = [&](int32_t gb, int32_t ge) {{\n\
+                 for (int32_t g = gb; g < ge; ++g) {{\n\
+                     const int r0 = g * 4;\n\
+                     const int rm = std::min(4, M - r0);"
     );
 
     let val_expr = match weight_enc {
@@ -943,45 +1005,45 @@ fn emit_quant_gemv(
             "dot_nvfp4_row(\n\
                  reinterpret_cast<const uint8_t*>(w) + static_cast<size_t>(row) * static_cast<size_t>(K >> 1),\n\
                  w_scales ? (w_scales + static_cast<size_t>(row) * static_cast<size_t>(K >> 4)) : nullptr,\n\
-                 x_f32.data(), K)"
+                 x_ptr, K)"
         }
         QuantEncoding::Int4G64 => {
             "dot_q4g64_row(\n\
                  reinterpret_cast<const uint8_t*>(w) + static_cast<size_t>(row) * static_cast<size_t>(K >> 1),\n\
                  w_scales ? (reinterpret_cast<const uint16_t*>(w_scales) + static_cast<size_t>(row) * static_cast<size_t>(K >> 5)) : nullptr,\n\
-                 x_f32.data(), K)"
+                 x_ptr, K)"
         }
         QuantEncoding::Int4G32 => {
             "dot_q4g32_row(\n\
                  reinterpret_cast<const uint8_t*>(w) + static_cast<size_t>(row) * static_cast<size_t>(K >> 1),\n\
                  w_scales ? (reinterpret_cast<const uint16_t*>(w_scales) + static_cast<size_t>(row) * static_cast<size_t>(K >> 5)) : nullptr,\n\
-                 x_f32.data(), K)"
+                 x_ptr, K)"
         }
         QuantEncoding::Mxfp8 => {
             "dot_fp8_row(\n\
                  reinterpret_cast<const uint8_t*>(w) + static_cast<size_t>(row) * static_cast<size_t>(K),\n\
                  w_scales ? (w_scales + static_cast<size_t>(row) * static_cast<size_t>(K >> 5)) : nullptr,\n\
-                 x_f32.data(), K, true)"
+                 x_ptr, K, true)"
         }
         QuantEncoding::Fp8E4m3 => {
             "dot_fp8_row(\n\
                  reinterpret_cast<const uint8_t*>(w) + static_cast<size_t>(row) * static_cast<size_t>(K),\n\
-                 nullptr, x_f32.data(), K, false)"
+                 nullptr, x_ptr, K, false)"
         }
         QuantEncoding::Int8 => {
             "dot_i8_row(\n\
                  reinterpret_cast<const int8_t*>(w) + static_cast<size_t>(row) * static_cast<size_t>(K),\n\
-                 x_f32.data(), K)"
+                 x_ptr, K)"
         }
         QuantEncoding::Bf16 => {
             "dot_bf16_row(\n\
                  reinterpret_cast<const uint16_t*>(w) + static_cast<size_t>(row) * static_cast<size_t>(K),\n\
-                 x_f32.data(), K)"
+                 x_ptr, K)"
         }
         QuantEncoding::F16 => {
             "dot_f16_row(\n\
                  reinterpret_cast<const uint16_t*>(w) + static_cast<size_t>(row) * static_cast<size_t>(K),\n\
-                 x_f32.data(), K)"
+                 x_ptr, K)"
         }
         QuantEncoding::F64
         | QuantEncoding::F32
@@ -993,15 +1055,10 @@ fn emit_quant_gemv(
         | QuantEncoding::U64 => {
             "simd_dot_f32(\n\
                  reinterpret_cast<const float*>(w) + static_cast<size_t>(row) * static_cast<size_t>(K),\n\
-                 x_f32.data(), K)"
+                 x_ptr, K)"
         }
     };
 
-    let _ = writeln!(
-        out,
-        "        float val = {val_expr};\n\
-         const float outer_scale = w_outer ? w_outer[row] : 1.0f;"
-    );
     let epilogue_ctx = EpilogueContext {
         acc: "val",
         gate: "val",
@@ -1013,16 +1070,63 @@ fn emit_quant_gemv(
         out_scale_buf: "out_scales",
         out_idx: "row",
         default_out_enc: effective_out,
-        indent: "        ",
+        indent: "                ",
     };
-    out.push_str(&emit_cpu_epilogue(&program.epilogue, &epilogue_ctx));
-    let _ = writeln!(out, "    }}\n}}");
+    let ep_code = emit_cpu_epilogue(&program.epilogue, &epilogue_ctx);
+    if is_f32_weights && weight_enc == QuantEncoding::F32 {
+        let _ = writeln!(
+            out,
+            "            if (rm == 4) {{\n\
+                             float acc4[4];\n\
+                             const float* wf = reinterpret_cast<const float*>(w) + static_cast<size_t>(r0) * static_cast<size_t>(K);\n\
+                             gemv_dot4_f32(wf, wf + K, wf + static_cast<size_t>(2) * K, wf + static_cast<size_t>(3) * K, x_ptr, K, acc4);\n\
+                             for (int ri = 0; ri < 4; ++ri) {{\n\
+                                 const int row = r0 + ri;\n\
+                                 float val = acc4[ri];\n\
+                                 const float outer_scale = w_outer ? w_outer[row] : 1.0f;\n\
+             {ep_code}\n\
+                             }}\n\
+                         }} else {{\n\
+                             for (int ri = 0; ri < rm; ++ri) {{\n\
+                                 const int row = r0 + ri;\n\
+                                 float val = {val_expr};\n\
+                                 const float outer_scale = w_outer ? w_outer[row] : 1.0f;\n\
+             {ep_code}\n\
+                             }}\n\
+                         }}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "            for (int ri = 0; ri < rm; ++ri) {{\n\
+                             const int row = r0 + ri;\n\
+                             float val = {val_expr};\n\
+                             const float outer_scale = w_outer ? w_outer[row] : 1.0f;\n\
+             {ep_code}\n\
+                         }}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "        }}\n\
+             }};\n\
+             const int64_t total_macs = static_cast<int64_t>(M) * static_cast<int64_t>(K);\n\
+             if (total_macs >= 32768LL && n_groups >= 4) {{\n\
+                 const bool use_e = (total_macs >= 262144LL);\n\
+                 const int32_t e_tail = std::min(n_groups / 3, 16);\n\
+                 get_kernel_hybrid_pool().parallel_for(n_groups, 2, e_tail, use_e, run_groups);\n\
+             }} else {{\n\
+                 run_groups(0, n_groups);\n\
+             }}\n\
+         }}"
+    );
     [1, 1, 1]
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Passes unpacked KernelBody::TiledGemm fields directly for cache-blocked C++ SIMD codegen."
+    clippy::too_many_lines,
+    reason = "Emits HybridPool + CpuMma FP32 and VNNI INT8 tiled GEMM C++ SIMD codegen."
 )]
 fn emit_tiled_gemm(
     out: &mut String,
@@ -1071,9 +1175,31 @@ fn emit_tiled_gemm(
         _ => "static_cast<float>(residual[out_idx])",
     };
 
+    let mma = resolve_cpu_mma(arch, program.schedule.mma, act_enc, weight_enc);
+    let shape = cpu_mma_shape(mma);
+    let use_vnni = shape.is_vnni
+        && matches!(act_enc, QuantEncoding::U8 | QuantEncoding::Int8)
+        && weight_enc == QuantEncoding::Int8;
+
+    let epilogue_ctx = EpilogueContext {
+        acc: "val",
+        gate: "val",
+        outer_scale: "1.0f",
+        residual_expr: res_load,
+        bias_expr: "0.0f",
+        scatter_weight: "1.0f",
+        out_buf: "out",
+        out_scale_buf: "nullptr",
+        out_idx: "out_idx",
+        default_out_enc: effective_out,
+        indent: "                        ",
+    };
+    let ep_code = emit_cpu_epilogue(&program.epilogue, &epilogue_ctx);
+
     let _ = writeln!(
         out,
-        "extern \"C\" {}void {sym}(\n\
+        "// CpuMma={mma:?} (Mr={}, Nr={}, vnni={use_vnni}) + KernelHybridPool\n\
+         extern \"C\" {}void {sym}(\n\
              const {act_ty}* a,\n\
              const {w_ty}* b,\n\
              {out_ty}* out,\n\
@@ -1086,55 +1212,181 @@ fn emit_tiled_gemm(
              constexpr int kDefaultM = {m};\n\
              constexpr int kDefaultN = {n};\n\
              constexpr int kDefaultK = {k};\n\
-             constexpr int kTileM = 4;\n\
-             constexpr int kTileN = 4;\n\
+             constexpr int kMr = {};\n\
+             constexpr int kNr = {};\n\
              (void)kDefaultM; (void)kDefaultN; (void)kDefaultK;\n\
-             // Cache-blocked 4x4 panel SIMD GEMM reusing unpacked A & B panels in L1.\n\
-             std::vector<float> panel_a(static_cast<size_t>(kTileM) * static_cast<size_t>(K));\n\
-             std::vector<float> panel_b(static_cast<size_t>(kTileN) * static_cast<size_t>(K));\n\
+             if (M <= 0 || N <= 0 || K <= 0) return;\n\
              const float inv_block_scale = 1.0f;\n\
              const uint8_t block_ue8m0 = 127u;\n\
              (void)inv_block_scale; (void)block_ue8m0;\n\
-             for (int r0 = 0; r0 < M; r0 += kTileM) {{\n\
-                 const int rm = std::min(kTileM, M - r0);\n\
-                 for (int ri = 0; ri < rm; ++ri) {{\n\
-                     const int r = r0 + ri;\n\
-                     float* dst = panel_a.data() + static_cast<size_t>(ri) * K;\n\
-                     for (int kk = 0; kk < K; ++kk) dst[kk] = {a_load};\n\
-                 }}\n\
-                 for (int c0 = 0; c0 < N; c0 += kTileN) {{\n\
-                     const int cn = std::min(kTileN, N - c0);\n\
-                     for (int ci = 0; ci < cn; ++ci) {{\n\
-                         const int c = c0 + ci;\n\
-                         float* dst = panel_b.data() + static_cast<size_t>(ci) * K;\n\
-                         for (int kk = 0; kk < K; ++kk) dst[kk] = {b_load};\n\
-                     }}\n\
-                     for (int ri = 0; ri < rm; ++ri) {{\n\
-                         const float* pa = panel_a.data() + static_cast<size_t>(ri) * K;\n\
+             const int n_blocks = (N + kNr - 1) / kNr;\n\
+             const int m_strip = kMr * 8;\n\
+             const int m_chunks = (n_blocks >= 16) ? 1 : std::max(1, (M + m_strip - 1) / m_strip);\n\
+             const int total_tiles = m_chunks * n_blocks;",
+        shape.mr,
+        shape.nr,
+        target_attr(arch),
+        shape.mr,
+        shape.nr,
+    );
+
+    if use_vnni {
+        let is_signed_a = act_enc == QuantEncoding::Int8;
+        let is_8x12 = mma == MmaInst::CpuAvx2Vnni8x12;
+        let pack_b_stride = if is_8x12 { 32 } else { 64 };
+        let micro_call = if is_8x12 {
+            "gemm_micro_vnni_12x8(a_strip, k_pad, b_panel.data(), k_pad, rm, c_tile, 32);"
+        } else {
+            "gemm_micro_vnni_6x16(a_strip, k_pad, b_panel.data(), k_pad, rm, c_tile);"
+        };
+        let _ = writeln!(
+            out,
+            "    const int k_pad = (K + 3) & ~3;\n\
+                 const int kg_n = k_pad >> 2;\n\
+                 auto run_tiles = [&](int32_t tb, int32_t te) {{\n\
+                     thread_local std::vector<int8_t> b_panel;\n\
+                     thread_local std::vector<uint8_t> a_pack;\n\
+                     const size_t bp_bytes = static_cast<size_t>(kg_n) * {pack_b_stride};\n\
+                     if (b_panel.size() < bp_bytes) b_panel.resize(bp_bytes);\n\
+                     const size_t ap_bytes = static_cast<size_t>(kMr) * static_cast<size_t>(k_pad);\n\
+                     if (a_pack.size() < ap_bytes) a_pack.resize(ap_bytes);\n\
+                     alignas(64) int32_t c_tile[kMr * kNr];\n\
+                     int32_t b_col_sum[kNr];\n\
+                     for (int32_t tile = tb; tile < te; ++tile) {{\n\
+                         const int mc = tile / n_blocks;\n\
+                         const int nb = tile % n_blocks;\n\
+                         const int c0 = nb * kNr;\n\
+                         const int cn = std::min(kNr, N - c0);\n\
+                         const int m_lo = (m_chunks == 1) ? 0 : (mc * m_strip);\n\
+                         const int m_hi = (m_chunks == 1) ? M : std::min(M, m_lo + m_strip);\n\
+                         std::memset(b_panel.data(), 0, bp_bytes);\n\
+                         for (int ci = 0; ci < kNr; ++ci) b_col_sum[ci] = 0;\n\
                          for (int ci = 0; ci < cn; ++ci) {{\n\
-                             const float* pb = panel_b.data() + static_cast<size_t>(ci) * K;\n\
-                             float val = simd_dot_f32(pa, pb, K);\n\
-                             const size_t out_idx = static_cast<size_t>(r0 + ri) * static_cast<size_t>(N) + static_cast<size_t>(c0 + ci);",
-        target_attr(arch)
-    );
-    let epilogue_ctx = EpilogueContext {
-        acc: "val",
-        gate: "val",
-        outer_scale: "1.0f",
-        residual_expr: res_load,
-        bias_expr: "0.0f",
-        scatter_weight: "1.0f",
-        out_buf: "out",
-        out_scale_buf: "nullptr",
-        out_idx: "out_idx",
-        default_out_enc: effective_out,
-        indent: "                    ",
-    };
-    out.push_str(&emit_cpu_epilogue(&program.epilogue, &epilogue_ctx));
-    let _ = writeln!(
-        out,
-        "                }}\n            }}\n        }}\n    }}\n}}"
-    );
+                             const int8_t* brow = reinterpret_cast<const int8_t*>(b) + static_cast<size_t>(c0 + ci) * static_cast<size_t>(K);\n\
+                             int32_t csum = 0;\n\
+                             const int half = ci >> 3;\n\
+                             const int ol = ci & 7;\n\
+                             for (int kk = 0; kk < K; ++kk) {{\n\
+                                 const int8_t bv = brow[kk];\n\
+                                 csum += static_cast<int32_t>(bv);\n\
+                                 b_panel[static_cast<size_t>(kk >> 2) * {pack_b_stride} + static_cast<size_t>(half) * 32 + static_cast<size_t>(ol) * 4 + static_cast<size_t>(kk & 3)] = bv;\n\
+                             }}\n\
+                             b_col_sum[ci] = csum;\n\
+                         }}\n\
+                         for (int r0 = m_lo; r0 < m_hi; r0 += kMr) {{\n\
+                             const int rm = std::min(kMr, m_hi - r0);\n\
+                             const uint8_t* a_strip = nullptr;\n\
+                             if (!{is_signed_a} && (K == k_pad)) {{\n\
+                                 a_strip = reinterpret_cast<const uint8_t*>(a) + static_cast<size_t>(r0) * static_cast<size_t>(K);\n\
+                             }} else {{\n\
+                                 for (int ri = 0; ri < rm; ++ri) {{\n\
+                                     const uint8_t* src = reinterpret_cast<const uint8_t*>(a) + static_cast<size_t>(r0 + ri) * static_cast<size_t>(K);\n\
+                                     uint8_t* dst = a_pack.data() + static_cast<size_t>(ri) * static_cast<size_t>(k_pad);\n\
+                                     if ({is_signed_a}) {{\n\
+                                         for (int kk = 0; kk < K; ++kk) dst[kk] = static_cast<uint8_t>(src[kk] ^ 0x80u);\n\
+                                     }} else {{\n\
+                                         std::memcpy(dst, src, static_cast<size_t>(K));\n\
+                                     }}\n\
+                                     for (int kk = K; kk < k_pad; ++kk) dst[kk] = 0u;\n\
+                                 }}\n\
+                                 a_strip = a_pack.data();\n\
+                             }}\n\
+                             {micro_call}\n\
+                             for (int ri = 0; ri < rm; ++ri) {{\n\
+                                 const size_t row_off = static_cast<size_t>(r0 + ri) * static_cast<size_t>(N) + static_cast<size_t>(c0);\n\
+                                 for (int ci = 0; ci < cn; ++ci) {{\n\
+                                     int32_t acc_i32 = c_tile[ri * kNr + ci];\n\
+                                     if ({is_signed_a}) acc_i32 -= 128 * b_col_sum[ci];\n\
+                                     float val = static_cast<float>(acc_i32);\n\
+                                     const size_t out_idx = row_off + static_cast<size_t>(ci);\n\
+             {ep_code}\n\
+                                 }}\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                 }};\n\
+                 const int64_t total_macs = static_cast<int64_t>(M) * static_cast<int64_t>(N) * static_cast<int64_t>(K);\n\
+                 if (total_macs >= 65536LL && total_tiles >= 2) {{\n\
+                     const bool use_e = (total_macs >= 8000000LL);\n\
+                     const int32_t e_tail = std::min(total_tiles / 3, 12);\n\
+                     get_kernel_hybrid_pool().parallel_for(total_tiles, 1, e_tail, use_e, run_tiles);\n\
+                 }} else {{\n\
+                     run_tiles(0, total_tiles);\n\
+                 }}\n\
+             }}"
+        );
+    } else {
+        let micro_call = match mma {
+            MmaInst::CpuAvx512Fma32x6 => {
+                "gemm_micro_f32_6x32(a_strip, K, b_panel.data(), K, rm, c_tile);"
+            }
+            MmaInst::CpuNeonFma8x4 => {
+                "gemm_micro_f32_4x8(a_strip, K, b_panel.data(), K, rm, c_tile);"
+            }
+            _ => "gemm_micro_f32_4x16(a_strip, K, b_panel.data(), K, rm, c_tile);",
+        };
+        let is_f32_a = act_enc == QuantEncoding::F32;
+        let _ = writeln!(
+            out,
+            "    auto run_tiles = [&](int32_t tb, int32_t te) {{\n\
+                     thread_local std::vector<float> b_panel;\n\
+                     thread_local std::vector<float> a_pack;\n\
+                     const size_t bp_elems = static_cast<size_t>(K) * static_cast<size_t>(kNr);\n\
+                     if (b_panel.size() < bp_elems) b_panel.resize(bp_elems);\n\
+                     const size_t ap_elems = static_cast<size_t>(kMr) * static_cast<size_t>(K);\n\
+                     if (!{is_f32_a} && a_pack.size() < ap_elems) a_pack.resize(ap_elems);\n\
+                     alignas(64) float c_tile[kMr * kNr];\n\
+                     for (int32_t tile = tb; tile < te; ++tile) {{\n\
+                         const int mc = tile / n_blocks;\n\
+                         const int nb = tile % n_blocks;\n\
+                         const int c0 = nb * kNr;\n\
+                         const int cn = std::min(kNr, N - c0);\n\
+                         const int m_lo = (m_chunks == 1) ? 0 : (mc * m_strip);\n\
+                         const int m_hi = (m_chunks == 1) ? M : std::min(M, m_lo + m_strip);\n\
+                         for (int kk = 0; kk < K; ++kk) {{\n\
+                             float* bp = b_panel.data() + static_cast<size_t>(kk) * static_cast<size_t>(kNr);\n\
+                             for (int ci = 0; ci < cn; ++ci) {{\n\
+                                 const int c = c0 + ci;\n\
+                                 bp[ci] = {b_load};\n\
+                             }}\n\
+                             for (int ci = cn; ci < kNr; ++ci) bp[ci] = 0.0f;\n\
+                         }}\n\
+                         for (int r0 = m_lo; r0 < m_hi; r0 += kMr) {{\n\
+                             const int rm = std::min(kMr, m_hi - r0);\n\
+                             const float* a_strip = nullptr;\n\
+                             if ({is_f32_a}) {{\n\
+                                 a_strip = reinterpret_cast<const float*>(a) + static_cast<size_t>(r0) * static_cast<size_t>(K);\n\
+                             }} else {{\n\
+                                 for (int ri = 0; ri < rm; ++ri) {{\n\
+                                     const int r = r0 + ri;\n\
+                                     float* dst = a_pack.data() + static_cast<size_t>(ri) * static_cast<size_t>(K);\n\
+                                     for (int kk = 0; kk < K; ++kk) dst[kk] = {a_load};\n\
+                                 }}\n\
+                                 a_strip = a_pack.data();\n\
+                             }}\n\
+                             {micro_call}\n\
+                             for (int ri = 0; ri < rm; ++ri) {{\n\
+                                 const size_t row_off = static_cast<size_t>(r0 + ri) * static_cast<size_t>(N) + static_cast<size_t>(c0);\n\
+                                 for (int ci = 0; ci < cn; ++ci) {{\n\
+                                     float val = c_tile[ri * kNr + ci];\n\
+                                     const size_t out_idx = row_off + static_cast<size_t>(ci);\n\
+             {ep_code}\n\
+                                 }}\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                 }};\n\
+                 const int64_t total_macs = static_cast<int64_t>(M) * static_cast<int64_t>(N) * static_cast<int64_t>(K);\n\
+                 if (total_macs >= 32768LL && total_tiles >= 2) {{\n\
+                     const bool use_e = (total_macs >= 1500000LL);\n\
+                     const int32_t e_tail = std::min(total_tiles / 3, 12);\n\
+                     get_kernel_hybrid_pool().parallel_for(total_tiles, 1, e_tail, use_e, run_tiles);\n\
+                 }} else {{\n\
+                     run_tiles(0, total_tiles);\n\
+                 }}\n\
+             }}"
+        );
+    }
     [1, 1, 1]
 }
 
@@ -3963,17 +4215,41 @@ fn emit_tile_program_cpu(
             let width_c = cpu_idx(width, "0");
             let _ = writeln!(out, "    const int64_t _rows = {rows_c};");
             let _ = writeln!(out, "    const int64_t _width = {width_c};");
-            let _ = writeln!(out, "    for (int64_t row = 0; row < _rows; ++row) {{");
+            let _ = writeln!(
+                out,
+                "    auto _run_rows = [&](int32_t _rb, int32_t _re) {{\n\
+                     for (int64_t row = _rb; row < _re; ++row) {{"
+            );
             emit_cpu_stmts(
                 out,
-                "        ",
+                "            ",
                 &spec.stmts,
                 spec,
                 &kinds,
                 "_width",
                 &mut red_id,
             );
-            let _ = writeln!(out, "    }}");
+            let _ = writeln!(
+                out,
+                "        }}\n\
+                     }};\n\
+                     if (_rows >= 4 && _rows * _width >= 16384LL && _rows <= 2147483647LL) {{\n\
+                         const int32_t _n = static_cast<int32_t>(_rows);\n\
+                         const bool _use_e = (_rows * _width >= 262144LL);\n\
+                         get_kernel_hybrid_pool().parallel_for(_n, 1, std::min(_n / 3, 12), _use_e, _run_rows);\n\
+                     }} else if (_rows > 0) {{\n\
+                         for (int64_t row = 0; row < _rows; ++row) {{"
+            );
+            emit_cpu_stmts(
+                out,
+                "            ",
+                &spec.stmts,
+                spec,
+                &kinds,
+                "_width",
+                &mut red_id,
+            );
+            let _ = writeln!(out, "        }}\n    }}");
         }
         TileDomain::GroupRowParallel {
             rows,
@@ -3986,22 +4262,44 @@ fn emit_tile_program_cpu(
             let _ = writeln!(out, "    const int64_t _rows = {rows_c};");
             let _ = writeln!(out, "    const int64_t _groups = {groups_c};");
             let _ = writeln!(out, "    const int64_t _width = {width_c};");
-            let _ = writeln!(out, "    for (int64_t row = 0; row < _rows; ++row) {{");
             let _ = writeln!(
                 out,
-                "        for (int64_t group = 0; group < _groups; ++group) {{"
+                "    auto _run_rows = [&](int32_t _rb, int32_t _re) {{\n\
+                     for (int64_t row = _rb; row < _re; ++row) {{\n\
+                         for (int64_t group = 0; group < _groups; ++group) {{"
             );
             emit_cpu_stmts(
                 out,
-                "            ",
+                "                ",
                 &spec.stmts,
                 spec,
                 &kinds,
                 "_width",
                 &mut red_id,
             );
-            let _ = writeln!(out, "        }}");
-            let _ = writeln!(out, "    }}");
+            let _ = writeln!(
+                out,
+                "            }}\n\
+                         }}\n\
+                     }};\n\
+                     if (_rows >= 4 && _rows * _groups * _width >= 16384LL && _rows <= 2147483647LL) {{\n\
+                         const int32_t _n = static_cast<int32_t>(_rows);\n\
+                         const bool _use_e = (_rows * _groups * _width >= 262144LL);\n\
+                         get_kernel_hybrid_pool().parallel_for(_n, 1, std::min(_n / 3, 12), _use_e, _run_rows);\n\
+                     }} else if (_rows > 0) {{\n\
+                         for (int64_t row = 0; row < _rows; ++row) {{\n\
+                             for (int64_t group = 0; group < _groups; ++group) {{"
+            );
+            emit_cpu_stmts(
+                out,
+                "                ",
+                &spec.stmts,
+                spec,
+                &kinds,
+                "_width",
+                &mut red_id,
+            );
+            let _ = writeln!(out, "            }}\n        }}\n    }}");
         }
         TileDomain::ElementParallel { count } => {
             let count_c = cpu_idx(count, "0");
@@ -4161,17 +4459,29 @@ fn emit_contract_cpu(
             let _ = writeln!(
                 out,
                 "    (void)pdl_active;\n\
-                     for (int row = 0; row < M; ++row) {{\n\
-                         float acc = 0.0f;\n\
-                         for (int k = 0; k < K; ++k) {{ acc += {wv} * {xv}; }}"
+                     auto _run_rows = [&](int32_t _rb, int32_t _re) {{\n\
+                         for (int row = _rb; row < _re; ++row) {{\n\
+                             float acc = 0.0f;\n\
+                             for (int k = 0; k < K; ++k) {{ acc += {wv} * {xv}; }}"
             );
             if has_outer {
                 let _ = writeln!(
                     out,
-                    "        const float outer_val = w_outer ? w_outer[row] : 1.0f;"
+                    "            const float outer_val = w_outer ? w_outer[row] : 1.0f;"
                 );
             }
-            let _ = writeln!(out, "        out[row] = {st};\n    }}");
+            let _ = writeln!(
+                out,
+                "            out[row] = {st};\n\
+                         }}\n\
+                     }};\n\
+                     const int64_t _macs = static_cast<int64_t>(M) * static_cast<int64_t>(K);\n\
+                     if (_macs >= 32768LL && M >= 8) {{\n\
+                         get_kernel_hybrid_pool().parallel_for(M, 4, std::min(M / 3, 16), _macs >= 262144LL, _run_rows);\n\
+                     }} else {{\n\
+                         _run_rows(0, M);\n\
+                     }}"
+            );
         }
         ContractGeometry::GroupedMoeGateUp { .. } => {
             let gw = cpu_load_w(
@@ -4527,7 +4837,8 @@ fn emit_tiled_gemm_desc_cpu(
     out: &mut String,
     sym: &str,
     spec: &crate::dsl::tiled_gemm_ir::TiledGemmSpec,
-    _program: &KernelProgram,
+    program: &KernelProgram,
+    arch: TargetArch,
 ) -> [u32; 3] {
     use crate::dsl::tile_ir::TileParam;
 
@@ -4606,47 +4917,286 @@ fn emit_tiled_gemm_desc_cpu(
         "acc".to_owned()
     };
     let store_c = cpu_encode_elem(spec.out_enc, "res");
+    let mma = resolve_cpu_mma(arch, program.schedule.mma, spec.act_enc, spec.weight_enc);
+    let shape = cpu_mma_shape(mma);
+    let use_vnni = !spec.interleaved_scales
+        && !spec.trans_a
+        && spec.trans_b
+        && shape.is_vnni
+        && matches!(spec.act_enc, QuantEncoding::U8 | QuantEncoding::Int8)
+        && spec.weight_enc == QuantEncoding::Int8;
+
     let _ = writeln!(
         out,
-        "\n// Composable TiledGemm IR ({}x{}x{}) | A={} B={} C={}\n\
-         extern \"C\" void {sym}(\n    {}\n) {{\n\
-             for (int r = 0; r < {m_name}; ++r) {{\n\
-                 for (int c_col = 0; c_col < {n_name}; ++c_col) {{\n\
-                     float acc = 0.0f;\n\
-                     for (int kk = 0; kk < {k_name}; ++kk) {{\n\
-                         acc += {dec_a} * {dec_b};\n\
-                     }}",
+        "\n// Composable TiledGemm IR ({}x{}x{}) | A={} B={} C={} | CpuMma={mma:?} + KernelHybridPool\n\
+         extern \"C\" {}void {sym}(\n    {}\n) {{\n\
+             if ({m_name} <= 0 || {n_name} <= 0 || {k_name} <= 0) return;",
         spec.bm,
         spec.bn,
         spec.bk,
         spec.act_enc,
         spec.weight_enc,
         spec.out_enc,
+        target_attr(arch),
         sig_parts.join(",\n    ")
     );
-    if has_outer {
+
+    if use_vnni {
+        let is_signed_a = spec.act_enc == QuantEncoding::Int8;
+        let is_8x12 = mma == MmaInst::CpuAvx2Vnni8x12;
+        let pack_b_stride = if is_8x12 { 32 } else { 64 };
+        let micro_call = if is_8x12 {
+            "gemm_micro_vnni_12x8(a_strip, k_pad, b_panel.data(), k_pad, rm, c_tile, 32);"
+        } else {
+            "gemm_micro_vnni_6x16(a_strip, k_pad, b_panel.data(), k_pad, rm, c_tile);"
+        };
         let _ = writeln!(
             out,
-            "            const float outer_val = (b_outer != nullptr) ? b_outer[c_col] : 1.0f;"
+            "    constexpr int kMr = {};\n\
+                 constexpr int kNr = {};\n\
+                 const int k_pad = ({k_name} + 3) & ~3;\n\
+                 const int kg_n = k_pad >> 2;\n\
+                 const int n_blocks = ({n_name} + kNr - 1) / kNr;\n\
+                 const int m_strip = kMr * 8;\n\
+                 const int m_chunks = (n_blocks >= 16) ? 1 : std::max(1, ({m_name} + m_strip - 1) / m_strip);\n\
+                 const int total_tiles = m_chunks * n_blocks;\n\
+                 auto run_tiles = [&](int32_t tb, int32_t te) {{\n\
+                     thread_local std::vector<int8_t> b_panel;\n\
+                     thread_local std::vector<uint8_t> a_pack;\n\
+                     const size_t bp_bytes = static_cast<size_t>(kg_n) * {pack_b_stride};\n\
+                     if (b_panel.size() < bp_bytes) b_panel.resize(bp_bytes);\n\
+                     const size_t ap_bytes = static_cast<size_t>(kMr) * static_cast<size_t>(k_pad);\n\
+                     if (a_pack.size() < ap_bytes) a_pack.resize(ap_bytes);\n\
+                     alignas(64) int32_t c_tile[kMr * kNr];\n\
+                     int32_t b_col_sum[kNr];\n\
+                     for (int32_t tile = tb; tile < te; ++tile) {{\n\
+                         const int mc = tile / n_blocks;\n\
+                         const int nb = tile % n_blocks;\n\
+                         const int c0 = nb * kNr;\n\
+                         const int cn = std::min(kNr, {n_name} - c0);\n\
+                         const int m_lo = (m_chunks == 1) ? 0 : (mc * m_strip);\n\
+                         const int m_hi = (m_chunks == 1) ? {m_name} : std::min({m_name}, m_lo + m_strip);\n\
+                         std::memset(b_panel.data(), 0, bp_bytes);\n\
+                         for (int ci = 0; ci < kNr; ++ci) b_col_sum[ci] = 0;\n\
+                         for (int ci = 0; ci < cn; ++ci) {{\n\
+                             const int8_t* brow = reinterpret_cast<const int8_t*>({b_name}) + static_cast<size_t>(c0 + ci) * static_cast<size_t>({k_name});\n\
+                             int32_t csum = 0;\n\
+                             const int half = ci >> 3;\n\
+                             const int ol = ci & 7;\n\
+                             for (int kk = 0; kk < {k_name}; ++kk) {{\n\
+                                 const int8_t bv = brow[kk];\n\
+                                 csum += static_cast<int32_t>(bv);\n\
+                                 b_panel[static_cast<size_t>(kk >> 2) * {pack_b_stride} + static_cast<size_t>(half) * 32 + static_cast<size_t>(ol) * 4 + static_cast<size_t>(kk & 3)] = bv;\n\
+                             }}\n\
+                             b_col_sum[ci] = csum;\n\
+                         }}\n\
+                         for (int r0 = m_lo; r0 < m_hi; r0 += kMr) {{\n\
+                             const int rm = std::min(kMr, m_hi - r0);\n\
+                             const uint8_t* a_strip = nullptr;\n\
+                             if (!{is_signed_a} && ({k_name} == k_pad)) {{\n\
+                                 a_strip = reinterpret_cast<const uint8_t*>({a_name}) + static_cast<size_t>(r0) * static_cast<size_t>({k_name});\n\
+                             }} else {{\n\
+                                 for (int ri = 0; ri < rm; ++ri) {{\n\
+                                     const uint8_t* src = reinterpret_cast<const uint8_t*>({a_name}) + static_cast<size_t>(r0 + ri) * static_cast<size_t>({k_name});\n\
+                                     uint8_t* dst = a_pack.data() + static_cast<size_t>(ri) * static_cast<size_t>(k_pad);\n\
+                                     if ({is_signed_a}) {{\n\
+                                         for (int kk = 0; kk < {k_name}; ++kk) dst[kk] = static_cast<uint8_t>(src[kk] ^ 0x80u);\n\
+                                     }} else {{\n\
+                                         std::memcpy(dst, src, static_cast<size_t>({k_name}));\n\
+                                     }}\n\
+                                     for (int kk = {k_name}; kk < k_pad; ++kk) dst[kk] = 0u;\n\
+                                 }}\n\
+                                 a_strip = a_pack.data();\n\
+                             }}\n\
+                             {micro_call}\n\
+                             for (int ri = 0; ri < rm; ++ri) {{\n\
+                                 const int r = r0 + ri;\n\
+                                 for (int ci = 0; ci < cn; ++ci) {{\n\
+                                     const int c_col = c0 + ci;\n\
+                                     int32_t acc_i32 = c_tile[ri * kNr + ci];\n\
+                                     if ({is_signed_a}) acc_i32 -= 128 * b_col_sum[ci];\n\
+                                     float acc = static_cast<float>(acc_i32);",
+            shape.mr, shape.nr
         );
-    }
-    let _ = writeln!(out, "            float res = {ep_expr};");
-    if spec.accumulate {
-        let prev = cpu_decode_elem(
-            spec.out_enc,
-            &format!(
-                "{c_name}[static_cast<size_t>(r) * static_cast<size_t>({n_name}) + static_cast<size_t>(c_col)]"
-            ),
-        );
-        let _ = writeln!(out, "            res += {prev};");
-    }
-    let _ = writeln!(
-        out,
-        "            {c_name}[static_cast<size_t>(r) * static_cast<size_t>({n_name}) + static_cast<size_t>(c_col)] = {store_c};\n\
+        if has_outer {
+            let _ = writeln!(
+                out,
+                "                        const float outer_val = (b_outer != nullptr) ? b_outer[c_col] : 1.0f;"
+            );
+        }
+        let _ = writeln!(out, "                        float res = {ep_expr};");
+        if spec.accumulate {
+            let prev = cpu_decode_elem(
+                spec.out_enc,
+                &format!(
+                    "{c_name}[static_cast<size_t>(r) * static_cast<size_t>({n_name}) + static_cast<size_t>(c_col)]"
+                ),
+            );
+            let _ = writeln!(out, "                        res += {prev};");
+        }
+        let _ = writeln!(
+            out,
+            "                        {c_name}[static_cast<size_t>(r) * static_cast<size_t>({n_name}) + static_cast<size_t>(c_col)] = {store_c};\n\
+                                 }}\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                 }};\n\
+                 const int64_t total_macs = static_cast<int64_t>({m_name}) * static_cast<int64_t>({n_name}) * static_cast<int64_t>({k_name});\n\
+                 if (total_macs >= 65536LL && total_tiles >= 2) {{\n\
+                     get_kernel_hybrid_pool().parallel_for(total_tiles, 1, std::min(total_tiles / 3, 12), total_macs >= 8000000LL, run_tiles);\n\
+                 }} else {{\n\
+                     run_tiles(0, total_tiles);\n\
                  }}\n\
-             }}\n\
-         }}"
-    );
+             }}"
+        );
+    } else if !spec.interleaved_scales {
+        let micro_call = match mma {
+            MmaInst::CpuAvx512Fma32x6 => {
+                format!(
+                    "gemm_micro_f32_6x32(a_strip, {k_name}, b_panel.data(), {k_name}, rm, c_tile);"
+                )
+            }
+            MmaInst::CpuNeonFma8x4 => {
+                format!(
+                    "gemm_micro_f32_4x8(a_strip, {k_name}, b_panel.data(), {k_name}, rm, c_tile);"
+                )
+            }
+            _ => format!(
+                "gemm_micro_f32_4x16(a_strip, {k_name}, b_panel.data(), {k_name}, rm, c_tile);"
+            ),
+        };
+        let f32_shape = if shape.is_vnni {
+            cpu_mma_shape(resolve_cpu_mma(
+                arch,
+                MmaInst::None,
+                QuantEncoding::F32,
+                QuantEncoding::F32,
+            ))
+        } else {
+            shape
+        };
+        let is_direct_f32_a = spec.act_enc == QuantEncoding::F32 && !spec.trans_a;
+        let _ = writeln!(
+            out,
+            "    constexpr int kMr = {};\n\
+                 constexpr int kNr = {};\n\
+                 const int n_blocks = ({n_name} + kNr - 1) / kNr;\n\
+                 const int m_strip = kMr * 8;\n\
+                 const int m_chunks = (n_blocks >= 16) ? 1 : std::max(1, ({m_name} + m_strip - 1) / m_strip);\n\
+                 const int total_tiles = m_chunks * n_blocks;\n\
+                 auto run_tiles = [&](int32_t tb, int32_t te) {{\n\
+                     thread_local std::vector<float> b_panel;\n\
+                     thread_local std::vector<float> a_pack;\n\
+                     const size_t bp_elems = static_cast<size_t>({k_name}) * static_cast<size_t>(kNr);\n\
+                     if (b_panel.size() < bp_elems) b_panel.resize(bp_elems);\n\
+                     const size_t ap_elems = static_cast<size_t>(kMr) * static_cast<size_t>({k_name});\n\
+                     if (!{is_direct_f32_a} && a_pack.size() < ap_elems) a_pack.resize(ap_elems);\n\
+                     alignas(64) float c_tile[kMr * kNr];\n\
+                     for (int32_t tile = tb; tile < te; ++tile) {{\n\
+                         const int mc = tile / n_blocks;\n\
+                         const int nb = tile % n_blocks;\n\
+                         const int c0 = nb * kNr;\n\
+                         const int cn = std::min(kNr, {n_name} - c0);\n\
+                         const int m_lo = (m_chunks == 1) ? 0 : (mc * m_strip);\n\
+                         const int m_hi = (m_chunks == 1) ? {m_name} : std::min({m_name}, m_lo + m_strip);\n\
+                         for (int kk = 0; kk < {k_name}; ++kk) {{\n\
+                             float* bp = b_panel.data() + static_cast<size_t>(kk) * static_cast<size_t>(kNr);\n\
+                             for (int ci = 0; ci < cn; ++ci) {{\n\
+                                 const int c_col = c0 + ci;\n\
+                                 bp[ci] = {dec_b};\n\
+                             }}\n\
+                             for (int ci = cn; ci < kNr; ++ci) bp[ci] = 0.0f;\n\
+                         }}\n\
+                         for (int r0 = m_lo; r0 < m_hi; r0 += kMr) {{\n\
+                             const int rm = std::min(kMr, m_hi - r0);\n\
+                             const float* a_strip = nullptr;\n\
+                             if ({is_direct_f32_a}) {{\n\
+                                 a_strip = reinterpret_cast<const float*>({a_name}) + static_cast<size_t>(r0) * static_cast<size_t>({k_name});\n\
+                             }} else {{\n\
+                                 for (int ri = 0; ri < rm; ++ri) {{\n\
+                                     const int r = r0 + ri;\n\
+                                     float* dst = a_pack.data() + static_cast<size_t>(ri) * static_cast<size_t>({k_name});\n\
+                                     for (int kk = 0; kk < {k_name}; ++kk) dst[kk] = {dec_a};\n\
+                                 }}\n\
+                                 a_strip = a_pack.data();\n\
+                             }}\n\
+                             {micro_call}\n\
+                             for (int ri = 0; ri < rm; ++ri) {{\n\
+                                 const int r = r0 + ri;\n\
+                                 for (int ci = 0; ci < cn; ++ci) {{\n\
+                                     const int c_col = c0 + ci;\n\
+                                     float acc = c_tile[ri * kNr + ci];",
+            f32_shape.mr, f32_shape.nr
+        );
+        if has_outer {
+            let _ = writeln!(
+                out,
+                "                        const float outer_val = (b_outer != nullptr) ? b_outer[c_col] : 1.0f;"
+            );
+        }
+        let _ = writeln!(out, "                        float res = {ep_expr};");
+        if spec.accumulate {
+            let prev = cpu_decode_elem(
+                spec.out_enc,
+                &format!(
+                    "{c_name}[static_cast<size_t>(r) * static_cast<size_t>({n_name}) + static_cast<size_t>(c_col)]"
+                ),
+            );
+            let _ = writeln!(out, "                        res += {prev};");
+        }
+        let _ = writeln!(
+            out,
+            "                        {c_name}[static_cast<size_t>(r) * static_cast<size_t>({n_name}) + static_cast<size_t>(c_col)] = {store_c};\n\
+                                 }}\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                 }};\n\
+                 const int64_t total_macs = static_cast<int64_t>({m_name}) * static_cast<int64_t>({n_name}) * static_cast<int64_t>({k_name});\n\
+                 if (total_macs >= 32768LL && total_tiles >= 2) {{\n\
+                     get_kernel_hybrid_pool().parallel_for(total_tiles, 1, std::min(total_tiles / 3, 12), total_macs >= 1500000LL, run_tiles);\n\
+                 }} else {{\n\
+                     run_tiles(0, total_tiles);\n\
+                 }}\n\
+             }}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "    auto run_rows = [&](int32_t rb, int32_t re) {{\n\
+                     for (int r = rb; r < re; ++r) {{\n\
+                         for (int c_col = 0; c_col < {n_name}; ++c_col) {{\n\
+                             float acc = 0.0f;\n\
+                             for (int kk = 0; kk < {k_name}; ++kk) {{\n\
+                                 acc += {dec_a} * {dec_b};\n\
+                             }}\n\
+                             float res = {ep_expr};"
+        );
+        if spec.accumulate {
+            let prev = cpu_decode_elem(
+                spec.out_enc,
+                &format!(
+                    "{c_name}[static_cast<size_t>(r) * static_cast<size_t>({n_name}) + static_cast<size_t>(c_col)]"
+                ),
+            );
+            let _ = writeln!(out, "                    res += {prev};");
+        }
+        let _ = writeln!(
+            out,
+            "                    {c_name}[static_cast<size_t>(r) * static_cast<size_t>({n_name}) + static_cast<size_t>(c_col)] = {store_c};\n\
+                         }}\n\
+                     }}\n\
+                 }};\n\
+                 const int64_t total_macs = static_cast<int64_t>({m_name}) * static_cast<int64_t>({n_name}) * static_cast<int64_t>({k_name});\n\
+                 if (total_macs >= 32768LL && {m_name} >= 4) {{\n\
+                     get_kernel_hybrid_pool().parallel_for({m_name}, 1, std::min({m_name} / 3, 12), total_macs >= 1500000LL, run_rows);\n\
+                 }} else {{\n\
+                     run_rows(0, {m_name});\n\
+                 }}\n\
+             }}"
+        );
+    }
     [1, 1, 1]
 }
 

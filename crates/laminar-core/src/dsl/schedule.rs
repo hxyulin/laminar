@@ -338,6 +338,37 @@ pub enum MmaInst {
     MetalSimdgroup8x8,
     /// Vulkan `VK_KHR_cooperative_matrix` 16x16x16 (`coopMatMulAdd`).
     VulkanCoopMat16x16,
+    /// x86-64 AVX2+FMA register-blocked `16x4` (`2x8` YMM lanes x `4` rows, 8 YMM accumulators) microkernel.
+    CpuAvx2Fma16x4,
+    /// x86-64 AVX-VNNI register-pinned `16x6` (`2x8` YMM lanes x `6` rows, 12 YMM accumulators, `vpdpbusd`) microkernel.
+    CpuAvx2Vnni16x6,
+    /// x86-64 AVX-VNNI register-pinned `8x12` (`8` YMM lanes x `12` rows, exact tail for `N % 16 == 8`, `vpdpbusd`) microkernel.
+    CpuAvx2Vnni8x12,
+    /// x86-64 AVX-512F+FMA register-blocked `32x6` (`2x16` ZMM lanes x `6` rows, 12 ZMM accumulators) microkernel.
+    CpuAvx512Fma32x6,
+    /// AArch64 / Apple Silicon NEON register-blocked `8x4` (`2x4` Q lanes x `4` rows, 8 NEON accumulators) microkernel.
+    CpuNeonFma8x4,
+}
+
+impl MmaInst {
+    /// Returns `true` for CPU SIMD microkernel atoms (`Cpu*`).
+    #[must_use]
+    pub const fn is_cpu(self) -> bool {
+        matches!(
+            self,
+            Self::CpuAvx2Fma16x4
+                | Self::CpuAvx2Vnni16x6
+                | Self::CpuAvx2Vnni8x12
+                | Self::CpuAvx512Fma32x6
+                | Self::CpuNeonFma8x4
+        )
+    }
+
+    /// Returns `true` for x86-64 AVX-VNNI INT8 microkernel atoms.
+    #[must_use]
+    pub const fn is_cpu_vnni(self) -> bool {
+        matches!(self, Self::CpuAvx2Vnni16x6 | Self::CpuAvx2Vnni8x12)
+    }
 }
 
 /// Register/SMEM weight staging strategy for GEMV/GEMM kernels.
@@ -780,6 +811,11 @@ impl TileSchedule {
                             | MmaInst::CudaMxf8Sm120
                             | MmaInst::MetalSimdgroup8x8
                             | MmaInst::VulkanCoopMat16x16
+                            | MmaInst::CpuAvx2Fma16x4
+                            | MmaInst::CpuAvx2Vnni16x6
+                            | MmaInst::CpuAvx2Vnni8x12
+                            | MmaInst::CpuAvx512Fma32x6
+                            | MmaInst::CpuNeonFma8x4
                     ),
                     "MmaInst::{:?} is unsupported on Ampere ({arch}); use CudaM16n8k16Bf16/F16/F16Accum, CudaM16n8k32Int8, or None",
                     self.mma
@@ -807,6 +843,11 @@ impl TileSchedule {
                             | MmaInst::CudaMxf8Sm120
                             | MmaInst::MetalSimdgroup8x8
                             | MmaInst::VulkanCoopMat16x16
+                            | MmaInst::CpuAvx2Fma16x4
+                            | MmaInst::CpuAvx2Vnni16x6
+                            | MmaInst::CpuAvx2Vnni8x12
+                            | MmaInst::CpuAvx512Fma32x6
+                            | MmaInst::CpuNeonFma8x4
                     ),
                     "MmaInst::{:?} is unsupported on Ada (cuda-sm89); use CudaM16n8k16Bf16/F16/F16Accum, CudaM16n8k32Int8/Fp8F16Accum, or None",
                     self.mma
@@ -829,6 +870,11 @@ impl TileSchedule {
                             | MmaInst::CudaMxf8Sm120
                             | MmaInst::MetalSimdgroup8x8
                             | MmaInst::VulkanCoopMat16x16
+                            | MmaInst::CpuAvx2Fma16x4
+                            | MmaInst::CpuAvx2Vnni16x6
+                            | MmaInst::CpuAvx2Vnni8x12
+                            | MmaInst::CpuAvx512Fma32x6
+                            | MmaInst::CpuNeonFma8x4
                     ),
                     "MmaInst::{:?} is unsupported on Hopper (cuda-sm90a)",
                     self.mma
@@ -847,6 +893,11 @@ impl TileSchedule {
                         MmaInst::CudaWgmmaSm90
                             | MmaInst::MetalSimdgroup8x8
                             | MmaInst::VulkanCoopMat16x16
+                            | MmaInst::CpuAvx2Fma16x4
+                            | MmaInst::CpuAvx2Vnni16x6
+                            | MmaInst::CpuAvx2Vnni8x12
+                            | MmaInst::CpuAvx512Fma32x6
+                            | MmaInst::CpuNeonFma8x4
                     ),
                     "MmaInst::{:?} is not a CUDA MMA instruction for cuda-sm120a",
                     self.mma
@@ -906,9 +957,30 @@ impl TileSchedule {
                     !matches!(self.reduce_scope, ReduceScope::Cluster { .. }),
                     "thread-block clusters are unsupported on CPU target {arch}"
                 );
+                let mma_ok = match arch {
+                    TargetArch::CpuAvx512 => matches!(
+                        self.mma,
+                        MmaInst::None
+                            | MmaInst::CpuAvx512Fma32x6
+                            | MmaInst::CpuAvx2Fma16x4
+                            | MmaInst::CpuAvx2Vnni16x6
+                            | MmaInst::CpuAvx2Vnni8x12
+                    ),
+                    TargetArch::CpuAvx2 => matches!(
+                        self.mma,
+                        MmaInst::None
+                            | MmaInst::CpuAvx2Fma16x4
+                            | MmaInst::CpuAvx2Vnni16x6
+                            | MmaInst::CpuAvx2Vnni8x12
+                    ),
+                    TargetArch::CpuNeon => {
+                        matches!(self.mma, MmaInst::None | MmaInst::CpuNeonFma8x4)
+                    }
+                    _ => unreachable!(),
+                };
                 ensure!(
-                    self.mma == MmaInst::None,
-                    "GPU MMA instruction {:?} is unsupported on CPU target {arch}",
+                    mma_ok,
+                    "MmaInst::{:?} is unsupported on CPU target {arch}",
                     self.mma
                 );
             }
@@ -1040,7 +1112,12 @@ impl TileSchedule {
                     | MmaInst::CudaMxf4Nvf4Sm120
                     | MmaInst::CudaMxf8Sm120
                     | MmaInst::MetalSimdgroup8x8
-                    | MmaInst::VulkanCoopMat16x16 => {
+                    | MmaInst::VulkanCoopMat16x16
+                    | MmaInst::CpuAvx2Fma16x4
+                    | MmaInst::CpuAvx2Vnni16x6
+                    | MmaInst::CpuAvx2Vnni8x12
+                    | MmaInst::CpuAvx512Fma32x6
+                    | MmaInst::CpuNeonFma8x4 => {
                         if matches!(body.primary_encoding(), QuantEncoding::F16) {
                             MmaInst::CudaM16n8k16F16
                         } else {
@@ -1108,7 +1185,12 @@ impl TileSchedule {
                     | MmaInst::CudaMxf4Nvf4Sm120
                     | MmaInst::CudaMxf8Sm120
                     | MmaInst::MetalSimdgroup8x8
-                    | MmaInst::VulkanCoopMat16x16 => {
+                    | MmaInst::VulkanCoopMat16x16
+                    | MmaInst::CpuAvx2Fma16x4
+                    | MmaInst::CpuAvx2Vnni16x6
+                    | MmaInst::CpuAvx2Vnni8x12
+                    | MmaInst::CpuAvx512Fma32x6
+                    | MmaInst::CpuNeonFma8x4 => {
                         if matches!(body.primary_encoding(), QuantEncoding::F16) {
                             MmaInst::CudaM16n8k16F16
                         } else {
@@ -1153,7 +1235,12 @@ impl TileSchedule {
                     MmaInst::CudaMxf4Nvf4Sm120
                     | MmaInst::CudaMxf8Sm120
                     | MmaInst::MetalSimdgroup8x8
-                    | MmaInst::VulkanCoopMat16x16 => MmaInst::CudaWgmmaSm90,
+                    | MmaInst::VulkanCoopMat16x16
+                    | MmaInst::CpuAvx2Fma16x4
+                    | MmaInst::CpuAvx2Vnni16x6
+                    | MmaInst::CpuAvx2Vnni8x12
+                    | MmaInst::CpuAvx512Fma32x6
+                    | MmaInst::CpuNeonFma8x4 => MmaInst::CudaWgmmaSm90,
                     other => other,
                 };
                 s.vec_bytes = s.vec_bytes.clamp(4, 16).next_power_of_two().min(16);
@@ -1169,6 +1256,11 @@ impl TileSchedule {
                     MmaInst::CudaWgmmaSm90
                         | MmaInst::MetalSimdgroup8x8
                         | MmaInst::VulkanCoopMat16x16
+                        | MmaInst::CpuAvx2Fma16x4
+                        | MmaInst::CpuAvx2Vnni16x6
+                        | MmaInst::CpuAvx2Vnni8x12
+                        | MmaInst::CpuAvx512Fma32x6
+                        | MmaInst::CpuNeonFma8x4
                 ) || (s.mma == MmaInst::None
                     && matches!(
                         body,
@@ -1283,7 +1375,48 @@ impl TileSchedule {
                 if matches!(s.reduce_scope, ReduceScope::Cluster { .. }) {
                     s.reduce_scope = ReduceScope::Block;
                 }
-                s.mma = MmaInst::None;
+                let wants_gemm = matches!(
+                    body,
+                    KernelBody::TiledGemm { .. } | KernelBody::TiledGemmDesc(_)
+                );
+                let wants_int8 = matches!(
+                    body,
+                    KernelBody::TiledGemm {
+                        act_enc: QuantEncoding::U8 | QuantEncoding::Int8,
+                        weight_enc: QuantEncoding::Int8,
+                        ..
+                    }
+                ) || matches!(
+                    body,
+                    KernelBody::TiledGemmDesc(spec)
+                        if matches!(spec.act_enc, QuantEncoding::U8 | QuantEncoding::Int8)
+                            && spec.weight_enc == QuantEncoding::Int8
+                );
+                s.mma = match arch {
+                    TargetArch::CpuAvx512 => match s.mma {
+                        MmaInst::CpuAvx512Fma32x6
+                        | MmaInst::CpuAvx2Fma16x4
+                        | MmaInst::CpuAvx2Vnni16x6
+                        | MmaInst::CpuAvx2Vnni8x12 => s.mma,
+                        _ if wants_int8 => MmaInst::CpuAvx2Vnni16x6,
+                        _ if wants_gemm || s.mma != MmaInst::None => MmaInst::CpuAvx512Fma32x6,
+                        _ => MmaInst::None,
+                    },
+                    TargetArch::CpuAvx2 => match s.mma {
+                        MmaInst::CpuAvx2Fma16x4
+                        | MmaInst::CpuAvx2Vnni16x6
+                        | MmaInst::CpuAvx2Vnni8x12 => s.mma,
+                        _ if wants_int8 => MmaInst::CpuAvx2Vnni16x6,
+                        _ if wants_gemm || s.mma != MmaInst::None => MmaInst::CpuAvx2Fma16x4,
+                        _ => MmaInst::None,
+                    },
+                    TargetArch::CpuNeon => match s.mma {
+                        MmaInst::CpuNeonFma8x4 => s.mma,
+                        _ if wants_gemm || s.mma != MmaInst::None => MmaInst::CpuNeonFma8x4,
+                        _ => MmaInst::None,
+                    },
+                    _ => unreachable!(),
+                };
                 s.vec_bytes = match arch {
                     TargetArch::CpuAvx512 => 64,
                     TargetArch::CpuAvx2 => 32,

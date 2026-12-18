@@ -326,6 +326,548 @@ fn test_live_cpu_simd_fused_elementwise_and_layernorm() {
 #[test]
 #[expect(
     clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::many_single_char_names,
+    reason = "End-to-end live CPU HybridPool + CpuMma parity test across FP32, U8xI8, I8xI8 GEMM, and QuantGemv"
+)]
+fn test_live_cpu_hybrid_mma_tiled_gemm_and_gemv_parity() {
+    use laminar_core::dsl::{EpilogueOp, TargetArch};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = KernelCache::new(dir.path()).unwrap();
+    let rt = CpuSimdRuntime::detect_local(cache);
+
+    // 1. TiledGemm FP32 with odd dimensions (tests Mr x Nr main tiles, edge tails, and HybridPool).
+    {
+        let (m, n, k) = (131usize, 197usize, 135usize);
+        let body = KernelBody::TiledGemm {
+            m,
+            n,
+            k,
+            weight_enc: QuantEncoding::F32,
+            act_enc: QuantEncoding::F32,
+            out_enc: QuantEncoding::F32,
+            trans_a: false,
+            trans_b: true,
+            accumulate: false,
+        };
+        let sched = test_schedule().adapt_for_arch(&body, TargetArch::CpuNeon);
+        let sched = if cfg!(target_arch = "aarch64") {
+            sched
+        } else {
+            test_schedule().adapt_for_arch(&body, TargetArch::CpuAvx2)
+        };
+        let prog = KernelProgram {
+            name: "test_cpu_mma_gemm_f32".to_owned(),
+            entry_symbol: None,
+            body,
+            schedule: sched,
+            epilogue: vec![EpilogueOp::AddResidual],
+            tune_space: None,
+            description: "HybridPool + CpuMma FP32 GEMM + residual".to_owned(),
+        };
+        let compiled = rt.compile_and_load(&prog).unwrap();
+        let sym = compiled.symbol_ptr().unwrap();
+        // SAFETY: Matches `extern "C" void sym(const float*, const float*, float*, const float*, int, int, int)`.
+        let func: unsafe extern "C" fn(
+            *const f32,
+            *const f32,
+            *mut f32,
+            *const f32,
+            i32,
+            i32,
+            i32,
+        ) = unsafe { std::mem::transmute(sym) };
+        let a: Vec<f32> = (0..m * k)
+            .map(|i| ((i as i32 * 17 + 3) % 29 - 14) as f32 * 0.05)
+            .collect();
+        let b: Vec<f32> = (0..n * k)
+            .map(|i| ((i as i32 * 31 + 7) % 23 - 11) as f32 * 0.05)
+            .collect();
+        let res: Vec<f32> = (0..m * n).map(|i| ((i % 19) as f32 - 9.0) * 0.1).collect();
+        let mut out = vec![0.0_f32; m * n];
+        // SAFETY: All pointers and extents match (m, n, k).
+        unsafe {
+            func(
+                a.as_ptr(),
+                b.as_ptr(),
+                out.as_mut_ptr(),
+                res.as_ptr(),
+                m as i32,
+                n as i32,
+                k as i32,
+            );
+        }
+        let mut max_err = 0.0_f64;
+        for r in 0..m {
+            for c in 0..n {
+                let mut acc = 0.0_f64;
+                for kk in 0..k {
+                    acc += f64::from(a[r * k + kk]) * f64::from(b[c * k + kk]);
+                }
+                let expected = acc + f64::from(res[r * n + c]);
+                max_err = max_err.max((f64::from(out[r * n + c]) - expected).abs());
+            }
+        }
+        assert!(max_err < 1e-4, "FP32 TiledGemm max_err={max_err}");
+    }
+
+    // 2. TiledGemm U8 x Int8 (odd K not divisible by 4, exact integer parity).
+    {
+        let (m, n, k) = (75usize, 117usize, 131usize);
+        let body = KernelBody::TiledGemm {
+            m,
+            n,
+            k,
+            weight_enc: QuantEncoding::Int8,
+            act_enc: QuantEncoding::U8,
+            out_enc: QuantEncoding::F32,
+            trans_a: false,
+            trans_b: true,
+            accumulate: false,
+        };
+        let target_arch = if cfg!(target_arch = "aarch64") {
+            TargetArch::CpuNeon
+        } else {
+            TargetArch::CpuAvx2
+        };
+        let mut sched = test_schedule().adapt_for_arch(&body, target_arch);
+        if cfg!(target_arch = "x86_64") {
+            // Leave MmaInst::None so CpuSimdRuntime compiles portably with -march=native.
+            sched.mma = laminar_core::dsl::MmaInst::None;
+        }
+        let prog = KernelProgram {
+            name: "test_cpu_mma_gemm_u8i8".to_owned(),
+            entry_symbol: None,
+            body,
+            schedule: sched,
+            epilogue: Vec::new(),
+            tune_space: None,
+            description: "HybridPool + CpuMma U8xI8 GEMM".to_owned(),
+        };
+        let compiled = rt.compile_and_load(&prog).unwrap();
+        let sym = compiled.symbol_ptr().unwrap();
+        // SAFETY: Matches `extern "C" void sym(const uint8_t*, const int8_t*, float*, const uint8_t*, int, int, int)`.
+        let func: unsafe extern "C" fn(*const u8, *const i8, *mut f32, *const u8, i32, i32, i32) =
+            unsafe { std::mem::transmute(sym) };
+        let a: Vec<u8> = (0..m * k).map(|i| ((i * 29 + 11) % 251) as u8).collect();
+        let b: Vec<i8> = (0..n * k)
+            .map(|i| (((i * 37 + 5) % 127) as i32 - 63) as i8)
+            .collect();
+        let mut out = vec![0.0_f32; m * n];
+        // SAFETY: All pointers and extents match (m, n, k).
+        unsafe {
+            func(
+                a.as_ptr(),
+                b.as_ptr(),
+                out.as_mut_ptr(),
+                std::ptr::null(),
+                m as i32,
+                n as i32,
+                k as i32,
+            );
+        }
+        for r in 0..m {
+            for c in 0..n {
+                let mut acc = 0_i32;
+                for kk in 0..k {
+                    acc += i32::from(a[r * k + kk]) * i32::from(b[c * k + kk]);
+                }
+                assert_eq!(out[r * n + c] as i32, acc, "U8xI8 mismatch at ({r},{c})");
+            }
+        }
+    }
+
+    // 3. TiledGemm Int8 x Int8 (bit-exact signed-to-unsigned VNNI shift parity).
+    {
+        let (m, n, k) = (67usize, 89usize, 96usize);
+        let body = KernelBody::TiledGemm {
+            m,
+            n,
+            k,
+            weight_enc: QuantEncoding::Int8,
+            act_enc: QuantEncoding::Int8,
+            out_enc: QuantEncoding::F32,
+            trans_a: false,
+            trans_b: true,
+            accumulate: false,
+        };
+        let target_arch = if cfg!(target_arch = "aarch64") {
+            TargetArch::CpuNeon
+        } else {
+            TargetArch::CpuAvx2
+        };
+        let mut sched = test_schedule().adapt_for_arch(&body, target_arch);
+        if cfg!(target_arch = "x86_64") {
+            sched.mma = laminar_core::dsl::MmaInst::None;
+        }
+        let prog = KernelProgram {
+            name: "test_cpu_mma_gemm_i8i8".to_owned(),
+            entry_symbol: None,
+            body,
+            schedule: sched,
+            epilogue: Vec::new(),
+            tune_space: None,
+            description: "HybridPool + CpuMma I8xI8 GEMM".to_owned(),
+        };
+        let compiled = rt.compile_and_load(&prog).unwrap();
+        let sym = compiled.symbol_ptr().unwrap();
+        // SAFETY: Matches `extern "C" void sym(const int8_t*, const int8_t*, float*, const int8_t*, int, int, int)`.
+        let func: unsafe extern "C" fn(*const i8, *const i8, *mut f32, *const i8, i32, i32, i32) =
+            unsafe { std::mem::transmute(sym) };
+        let a: Vec<i8> = (0..m * k)
+            .map(|i| (((i * 19 + 3) % 255) as i32 - 128) as i8)
+            .collect();
+        let b: Vec<i8> = (0..n * k)
+            .map(|i| (((i * 23 + 9) % 251) as i32 - 125) as i8)
+            .collect();
+        let mut out = vec![0.0_f32; m * n];
+        // SAFETY: All pointers and extents match (m, n, k).
+        unsafe {
+            func(
+                a.as_ptr(),
+                b.as_ptr(),
+                out.as_mut_ptr(),
+                std::ptr::null(),
+                m as i32,
+                n as i32,
+                k as i32,
+            );
+        }
+        for r in 0..m {
+            for c in 0..n {
+                let mut acc = 0_i32;
+                for kk in 0..k {
+                    acc += i32::from(a[r * k + kk]) * i32::from(b[c * k + kk]);
+                }
+                assert_eq!(out[r * n + c] as i32, acc, "I8xI8 mismatch at ({r},{c})");
+            }
+        }
+    }
+
+    // 4. QuantGemv FP32 (tests 4-row gemv_dot4_f32 + tail rows + KernelHybridPool).
+    {
+        let (m, k) = (515usize, 256usize);
+        let prog = KernelProgram {
+            name: "test_cpu_hybrid_gemv_f32".to_owned(),
+            entry_symbol: None,
+            body: KernelBody::QuantGemv {
+                m,
+                k,
+                weight_enc: QuantEncoding::F32,
+                act_enc: QuantEncoding::F32,
+                out_enc: QuantEncoding::F32,
+                grouped_experts: None,
+            },
+            schedule: test_schedule(),
+            epilogue: vec![EpilogueOp::BiasAdd],
+            tune_space: None,
+            description: "HybridPool + 4-row SIMD GEMV".to_owned(),
+        };
+        let compiled = rt.compile_and_load(&prog).unwrap();
+        let sym = compiled.symbol_ptr().unwrap();
+        // SAFETY: Matches `extern "C" void sym(...)` for QuantGemv F32.
+        let func: unsafe extern "C" fn(
+            *const f32,
+            *const u8,
+            *const f32,
+            *const f32,
+            *mut f32,
+            *const f32,
+            *const f32,
+            *mut u8,
+            i32,
+            i32,
+        ) = unsafe { std::mem::transmute(sym) };
+        let w: Vec<f32> = (0..m * k)
+            .map(|i| ((i as i32 * 13 + 5) % 17 - 8) as f32 * 0.05)
+            .collect();
+        let x: Vec<f32> = (0..k)
+            .map(|i| ((i as i32 * 7 + 1) % 19 - 9) as f32 * 0.1)
+            .collect();
+        let bias: Vec<f32> = (0..m).map(|i| (i as f32) * 0.001 - 0.25).collect();
+        let mut out = vec![0.0_f32; m];
+        // SAFETY: Valid buffers of matching lengths.
+        unsafe {
+            func(
+                w.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                x.as_ptr(),
+                out.as_mut_ptr(),
+                std::ptr::null(),
+                bias.as_ptr(),
+                std::ptr::null_mut(),
+                m as i32,
+                k as i32,
+            );
+        }
+        let mut max_err = 0.0_f64;
+        for r in 0..m {
+            let mut acc = 0.0_f64;
+            for c in 0..k {
+                acc += f64::from(w[r * k + c]) * f64::from(x[c]);
+            }
+            let expected = acc + f64::from(bias[r]);
+            max_err = max_err.max((f64::from(out[r]) - expected).abs());
+        }
+        assert!(max_err < 1e-4, "FP32 QuantGemv max_err={max_err}");
+    }
+}
+
+#[test]
+#[ignore = "Manual host throughput benchmark for CpuMma + KernelHybridPool"]
+#[expect(
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::many_single_char_names,
+    reason = "Measures FP32 GEMM, U8xI8 VNNI GEMM, and FP32 GEMV throughput on the host CPU"
+)]
+fn bench_live_cpu_hybrid_mma_throughput() {
+    use std::time::Instant;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = KernelCache::new(dir.path()).unwrap();
+    let rt = CpuSimdRuntime::detect_local(cache);
+
+    // 1. FP32 TiledGemm 512x512x512
+    {
+        let (m, n, k) = (512usize, 512usize, 512usize);
+        let prog = KernelProgram {
+            name: "bench_cpu_mma_gemm_f32_512".to_owned(),
+            entry_symbol: None,
+            body: KernelBody::TiledGemm {
+                m,
+                n,
+                k,
+                weight_enc: QuantEncoding::F32,
+                act_enc: QuantEncoding::F32,
+                out_enc: QuantEncoding::F32,
+                trans_a: false,
+                trans_b: true,
+                accumulate: false,
+            },
+            schedule: test_schedule(),
+            epilogue: Vec::new(),
+            tune_space: None,
+            description: "Bench FP32 GEMM 512^3".to_owned(),
+        };
+        let compiled = rt.compile_and_load(&prog).unwrap();
+        let sym = compiled.symbol_ptr().unwrap();
+        let func: unsafe extern "C" fn(
+            *const f32,
+            *const f32,
+            *mut f32,
+            *const f32,
+            i32,
+            i32,
+            i32,
+        ) = unsafe { std::mem::transmute(sym) };
+        let a = vec![0.25_f32; m * k];
+        let b = vec![0.5_f32; n * k];
+        let mut out = vec![0.0_f32; m * n];
+        for _ in 0..10 {
+            unsafe {
+                func(
+                    a.as_ptr(),
+                    b.as_ptr(),
+                    out.as_mut_ptr(),
+                    std::ptr::null(),
+                    m as i32,
+                    n as i32,
+                    k as i32,
+                );
+            }
+        }
+        let mut times = Vec::with_capacity(60);
+        for _ in 0..60 {
+            let t0 = Instant::now();
+            unsafe {
+                func(
+                    a.as_ptr(),
+                    b.as_ptr(),
+                    out.as_mut_ptr(),
+                    std::ptr::null(),
+                    m as i32,
+                    n as i32,
+                    k as i32,
+                );
+            }
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(f64::total_cmp);
+        let p50 = times[times.len() / 2];
+        let min = times[0];
+        let flops = 2.0 * (m as f64) * (n as f64) * (k as f64);
+        eprintln!(
+            "[bench] TiledGemm FP32 512x512x512: p50={p50:.3} ms (min={min:.3} ms) | {:.1} GFLOP/s (peak {:.1}) | artifact={}",
+            flops / (p50 * 1e6),
+            flops / (min * 1e6),
+            compiled.artifact_path().display(),
+        );
+    }
+
+    // 2. U8xI8 VNNI TiledGemm 512x512x512
+    {
+        let (m, n, k) = (512usize, 512usize, 512usize);
+        let prog = KernelProgram {
+            name: "bench_cpu_mma_gemm_u8i8_512".to_owned(),
+            entry_symbol: None,
+            body: KernelBody::TiledGemm {
+                m,
+                n,
+                k,
+                weight_enc: QuantEncoding::Int8,
+                act_enc: QuantEncoding::U8,
+                out_enc: QuantEncoding::F32,
+                trans_a: false,
+                trans_b: true,
+                accumulate: false,
+            },
+            schedule: test_schedule(),
+            epilogue: Vec::new(),
+            tune_space: None,
+            description: "Bench U8xI8 VNNI GEMM 512^3".to_owned(),
+        };
+        let compiled = rt.compile_and_load(&prog).unwrap();
+        let sym = compiled.symbol_ptr().unwrap();
+        let func: unsafe extern "C" fn(*const u8, *const i8, *mut f32, *const u8, i32, i32, i32) =
+            unsafe { std::mem::transmute(sym) };
+        let a = vec![3_u8; m * k];
+        let b = vec![2_i8; n * k];
+        let mut out = vec![0.0_f32; m * n];
+        for _ in 0..15 {
+            unsafe {
+                func(
+                    a.as_ptr(),
+                    b.as_ptr(),
+                    out.as_mut_ptr(),
+                    std::ptr::null(),
+                    m as i32,
+                    n as i32,
+                    k as i32,
+                );
+            }
+        }
+        let mut times = Vec::with_capacity(100);
+        for _ in 0..100 {
+            let t0 = Instant::now();
+            unsafe {
+                func(
+                    a.as_ptr(),
+                    b.as_ptr(),
+                    out.as_mut_ptr(),
+                    std::ptr::null(),
+                    m as i32,
+                    n as i32,
+                    k as i32,
+                );
+            }
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(f64::total_cmp);
+        let p50 = times[times.len() / 2];
+        let min = times[0];
+        let ops = 2.0 * (m as f64) * (n as f64) * (k as f64);
+        assert_eq!(out[0] as i32, 3 * 2 * k as i32);
+        eprintln!(
+            "[bench] TiledGemm U8xI8 512x512x512: p50={p50:.3} ms (min={min:.3} ms) | {:.1} GOPS (peak {:.1}) | artifact={}",
+            ops / (p50 * 1e6),
+            ops / (min * 1e6),
+            compiled.artifact_path().display(),
+        );
+    }
+
+    // 3. FP32 QuantGemv 4096x4096
+    {
+        let (m, k) = (4096usize, 4096usize);
+        let prog = KernelProgram {
+            name: "bench_cpu_hybrid_gemv_f32_4096".to_owned(),
+            entry_symbol: None,
+            body: KernelBody::QuantGemv {
+                m,
+                k,
+                weight_enc: QuantEncoding::F32,
+                act_enc: QuantEncoding::F32,
+                out_enc: QuantEncoding::F32,
+                grouped_experts: None,
+            },
+            schedule: test_schedule(),
+            epilogue: Vec::new(),
+            tune_space: None,
+            description: "Bench FP32 GEMV 4096x4096".to_owned(),
+        };
+        let compiled = rt.compile_and_load(&prog).unwrap();
+        let sym = compiled.symbol_ptr().unwrap();
+        let func: unsafe extern "C" fn(
+            *const f32,
+            *const u8,
+            *const f32,
+            *const f32,
+            *mut f32,
+            *const f32,
+            *const f32,
+            *mut u8,
+            i32,
+            i32,
+        ) = unsafe { std::mem::transmute(sym) };
+        let w = vec![0.125_f32; m * k];
+        let x = vec![0.5_f32; k];
+        let mut out = vec![0.0_f32; m];
+        for _ in 0..10 {
+            unsafe {
+                func(
+                    w.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    x.as_ptr(),
+                    out.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    m as i32,
+                    k as i32,
+                );
+            }
+        }
+        let mut times = Vec::with_capacity(40);
+        for _ in 0..40 {
+            let t0 = Instant::now();
+            unsafe {
+                func(
+                    w.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    x.as_ptr(),
+                    out.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    m as i32,
+                    k as i32,
+                );
+            }
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(f64::total_cmp);
+        let p50 = times[times.len() / 2];
+        let min = times[0];
+        let bytes = (m * k * 4) as f64;
+        eprintln!(
+            "[bench] QuantGemv FP32 4096x4096: p50={p50:.3} ms (min={min:.3} ms) | {:.1} GB/s (peak {:.1})",
+            bytes / (p50 * 1e6),
+            bytes / (min * 1e6),
+        );
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
     reason = "Live Metal integration test verifies both FusedElementwise and Softmax pipelines end-to-end"
 )]
 fn test_live_metal_fused_elementwise_and_softmax() {

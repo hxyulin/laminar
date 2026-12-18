@@ -101,9 +101,26 @@ impl CpuSimdRuntime {
             fs::write(&cpp_tmp, &emitted.source)?;
             let mut cmd = Command::new(compiler);
             cmd.args(["-std=c++20", "-O3", "-shared", "-fPIC"]);
+            let mut has_march_or_mcpu = false;
             for flag in &emitted.compile_flags {
+                if flag.starts_with("-march=") || flag.starts_with("-mcpu=") {
+                    has_march_or_mcpu = true;
+                }
                 if flag != "-std=c++20" && flag != "-O3" {
                     cmd.arg(flag);
+                }
+            }
+            // Enable host SIMD extensions (e.g., AVX-VNNI on Raptor Lake-P, Apple Silicon NEON)
+            // when compiling for the local machine without an explicit -march/-mcpu override.
+            if !has_march_or_mcpu {
+                if cfg!(all(target_os = "macos", target_arch = "aarch64"))
+                    && self.arch == TargetArch::CpuNeon
+                {
+                    cmd.arg("-mcpu=native");
+                } else if cfg!(all(target_os = "linux", target_arch = "x86_64"))
+                    && self.arch == TargetArch::CpuAvx2
+                {
+                    cmd.arg("-march=native");
                 }
             }
             cmd.arg("-o").arg(&out_tmp).arg(&cpp_tmp);

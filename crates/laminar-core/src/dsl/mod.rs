@@ -10,6 +10,7 @@
 pub mod builder;
 pub mod codec;
 pub mod contract_ir;
+pub mod cpu_microkernels;
 pub mod cuda_modules;
 pub mod epilogue;
 pub mod ext;
@@ -47,6 +48,7 @@ use serde::{Deserialize, Serialize};
 pub use builder::{KernelBuilder, LamModuleBuilder};
 pub use codec::{CompanionNaming, CudaCodecTier, FormatCodec};
 pub use contract_ir::{AbsVqVariant, ContractGeometry, ContractSpec};
+pub use cpu_microkernels::{CpuMmaShape, cpu_mma_shape, resolve_cpu_mma};
 pub use cuda_modules::{STDLIB_CUDA_MODULES, emit_cuda_stdlib_module};
 pub use epilogue::{EpilogueContext, EpilogueOp, EpilogueRequirements};
 pub use ext::{CustomKernelOp, InlineTarget, PdlMode, SourceLoc};

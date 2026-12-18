@@ -3485,6 +3485,11 @@ impl Parser {
             "cuda_mxf8_sm120" => Ok(MmaInst::CudaMxf8Sm120),
             "metal_simdgroup_8x8" => Ok(MmaInst::MetalSimdgroup8x8),
             "vulkan_coopmat_16x16" => Ok(MmaInst::VulkanCoopMat16x16),
+            "cpu_avx2_fma_16x4" => Ok(MmaInst::CpuAvx2Fma16x4),
+            "cpu_avx2_vnni_16x6" => Ok(MmaInst::CpuAvx2Vnni16x6),
+            "cpu_avx2_vnni_8x12" => Ok(MmaInst::CpuAvx2Vnni8x12),
+            "cpu_avx512_fma_32x6" => Ok(MmaInst::CpuAvx512Fma32x6),
+            "cpu_neon_fma_8x4" => Ok(MmaInst::CpuNeonFma8x4),
             other => Err(ParseError::new(
                 span,
                 format!("unknown mma instruction `{other}`"),

@@ -34,7 +34,9 @@
 
 use anyhow::ensure;
 
-use crate::dsl::{EmittedKernelSource, TargetArch};
+use crate::dsl::{
+    EmittedKernelSource, TargetArch, cpu_microkernels::CPU_HYBRID_CORE_PRIMITIVES_CPP,
+};
 
 /// C ABI operator tag matching `LaminarCpuOp::kind` inside the emitted C++20 kernel library.
 #[repr(i32)]
@@ -231,12 +233,17 @@ pub fn emit_cpu_vision_library(arch: TargetArch) -> EmittedKernelSource {
         ]
     };
 
+    let source = CPU_VISION_CPP_SOURCE.replace(
+        "/*__LAMINAR_CPU_HYBRID_CORE_PRIMITIVES__*/",
+        CPU_HYBRID_CORE_PRIMITIVES_CPP,
+    );
+
     EmittedKernelSource {
         program_name: "laminar_cpu_vision_lib".to_owned(),
         arch,
         file_ext: "cpp".to_owned(),
         entry_symbol: "laminar_cpu_vision_run_graph".to_owned(),
-        source: CPU_VISION_CPP_SOURCE.to_owned(),
+        source,
         compile_flags,
         launch_grid: [1, 1, 1],
         launch_block: [1, 1, 1],
@@ -324,16 +331,6 @@ static inline int32_t pad_up(int32_t v, int32_t a) {
     return ((v + a - 1) / a) * a;
 }
 
-static inline void cpu_relax() {
-#if defined(__x86_64__) || defined(_M_X64)
-    _mm_pause();
-#elif defined(__aarch64__) || defined(__ARM_NEON)
-    asm volatile("yield" ::: "memory");
-#else
-    std::this_thread::yield();
-#endif
-}
-
 static inline uint8_t quant_u8(float v, float inv_s) {
     float q = std::nearbyintf(v * inv_s);
     if (q <= 0.0f) return 0u;
@@ -345,128 +342,9 @@ static inline uint8_t quant_u8(float v, float inv_s) {
 // 0. Hybrid P-Core / E-Core Persistent Physical-Core Spin Pool
 // ============================================================================
 
-struct SpinBarrier {
-    alignas(64) std::atomic<int32_t> arrived{0};
-    alignas(64) std::atomic<int32_t> gen{0};
-
-    inline void wait(int32_t n) {
-        if (n <= 1) return;
-        int32_t g = gen.load(std::memory_order_relaxed);
-        if (arrived.fetch_add(1, std::memory_order_acq_rel) == n - 1) {
-            arrived.store(0, std::memory_order_relaxed);
-            gen.store(g + 1, std::memory_order_release);
-        } else {
-            while (gen.load(std::memory_order_acquire) == g) {
-                cpu_relax();
-            }
-        }
-    }
-};
-
-struct alignas(64) AtomicTileCounter {
-    std::atomic<int32_t> next{0};
-};
+/*__LAMINAR_CPU_HYBRID_CORE_PRIMITIVES__*/
 
 static constexpr int32_t MAX_GRAPH_OPS = 128;
-
-#if defined(__linux__)
-static std::vector<int> parse_cpu_list_file(const std::string& path) {
-    std::vector<int> out;
-    std::ifstream f(path);
-    if (!f) return out;
-    std::string line;
-    if (!std::getline(f, line)) return out;
-    std::stringstream ss(line);
-    std::string tok;
-    while (std::getline(ss, tok, ',')) {
-        auto dash = tok.find('-');
-        if (dash == std::string::npos) {
-            if (!tok.empty()) out.push_back(std::stoi(tok));
-        } else {
-            int lo = std::stoi(tok.substr(0, dash));
-            int hi = std::stoi(tok.substr(dash + 1));
-            for (int c = lo; c <= hi; ++c) out.push_back(c);
-        }
-    }
-    return out;
-}
-
-static std::vector<int> dedup_physical_cpus(const std::vector<int>& cpus) {
-    std::vector<int> phys;
-    std::vector<bool> seen(1024, false);
-    for (int c : cpus) {
-        if (c < 0 || c >= 1024 || seen[c]) continue;
-        phys.push_back(c);
-        std::string sib_path = "/sys/devices/system/cpu/cpu" + std::to_string(c) + "/topology/thread_siblings_list";
-        auto sibs = parse_cpu_list_file(sib_path);
-        if (sibs.empty()) {
-            seen[c] = true;
-        } else {
-            for (int s : sibs) {
-                if (s >= 0 && s < 1024) seen[s] = true;
-            }
-        }
-    }
-    return phys;
-}
-
-static void pin_current_thread(int cpu) {
-    if (cpu < 0) return;
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    CPU_SET(cpu, &set);
-    pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
-}
-#endif
-
-struct HybridTaskCtx {
-    int32_t tid;
-    int32_t n_active;
-    int32_t n_pcores;
-    bool is_pcore;
-    AtomicTileCounter* tile_ctr;
-    int32_t batch_idx; // >= 0 for zero-barrier single-crop batch-parallel execution
-};
-
-template <typename Fn>
-static inline void parallel_for_hybrid(
-    const HybridTaskCtx& ctx,
-    int32_t total_tiles,
-    int32_t p_chunk,
-    int32_t e_tail_reserve,
-    bool use_ecores,
-    Fn&& fn
-) {
-    if (total_tiles <= 0) return;
-    if (ctx.n_active <= 1 || !ctx.tile_ctr) {
-        fn(0, total_tiles);
-        return;
-    }
-    if (!use_ecores && !ctx.is_pcore) return;
-    auto& ctr = ctx.tile_ctr->next;
-    if (ctx.is_pcore) {
-        while (true) {
-            int32_t s = ctr.fetch_add(p_chunk, std::memory_order_relaxed);
-            if (s >= total_tiles) break;
-            int32_t e = s + p_chunk;
-            if (e > total_tiles) e = total_tiles;
-            fn(s, e);
-        }
-    } else {
-        const int32_t cutoff = std::max(0, total_tiles - e_tail_reserve);
-        while (true) {
-            int32_t cur = ctr.load(std::memory_order_relaxed);
-            if (cur >= cutoff) break;
-            int32_t s = ctr.fetch_add(1, std::memory_order_relaxed);
-            if (s >= cutoff) {
-                // Only process if still in bounds (safe even if 1 past cutoff)
-                if (s < total_tiles) fn(s, s + 1);
-                break;
-            }
-            fn(s, s + 1);
-        }
-    }
-}
 
 // Forward declarations of op executors
 static void exec_op_dispatch(const LaminarCpuOp& op, const HybridTaskCtx& ctx, bool use_ecores);

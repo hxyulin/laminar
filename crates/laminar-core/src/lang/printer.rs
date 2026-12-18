@@ -1333,6 +1333,11 @@ const fn format_mma_inst(mma: MmaInst) -> &'static str {
         MmaInst::CudaMxf8Sm120 => "cuda_mxf8_sm120",
         MmaInst::MetalSimdgroup8x8 => "metal_simdgroup_8x8",
         MmaInst::VulkanCoopMat16x16 => "vulkan_coopmat_16x16",
+        MmaInst::CpuAvx2Fma16x4 => "cpu_avx2_fma_16x4",
+        MmaInst::CpuAvx2Vnni16x6 => "cpu_avx2_vnni_16x6",
+        MmaInst::CpuAvx2Vnni8x12 => "cpu_avx2_vnni_8x12",
+        MmaInst::CpuAvx512Fma32x6 => "cpu_avx512_fma_32x6",
+        MmaInst::CpuNeonFma8x4 => "cpu_neon_fma_8x4",
     }
 }
 
