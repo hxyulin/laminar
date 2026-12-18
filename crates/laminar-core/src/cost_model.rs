@@ -2328,6 +2328,8 @@ fn generate_default_points(
                 crate::dsl::ContractGeometry::DenseGemv { .. }
                 | crate::dsl::ContractGeometry::GroupedMoeDownCombine { .. } => &[1, 2, 4],
                 crate::dsl::ContractGeometry::GroupedMoeGateUp { .. }
+                | crate::dsl::ContractGeometry::GroupedMoeAbsVqW1 { .. }
+                | crate::dsl::ContractGeometry::GroupedMoeAbsVqW2Combine { .. }
                 | crate::dsl::ContractGeometry::TiledGemm { .. } => &[1],
             };
             if target.arch == TargetArch::Metal {

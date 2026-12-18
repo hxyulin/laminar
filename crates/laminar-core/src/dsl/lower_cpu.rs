@@ -3533,9 +3533,10 @@ fn emit_tile_program_cpu(
                 cpu_expr(b, spec, kinds, elem_var, red_map),
                 cpu_expr(c, spec, kinds, elem_var, red_map)
             ),
-            TileExpr::Reduce { .. } | TileExpr::Mean(_) | TileExpr::Macro { .. } => {
-                "0.0f".to_owned()
-            }
+            TileExpr::Reduce { .. }
+            | TileExpr::Mean(_)
+            | TileExpr::Fwht256(_)
+            | TileExpr::Macro { .. } => "0.0f".to_owned(),
         }
     }
 
@@ -3556,6 +3557,9 @@ fn emit_tile_program_cpu(
                 *next_id += 1;
                 out_reds.push((id, TileReduceKind::Sum, true, (**inner).clone()));
                 TileExpr::Var(format!("_red_{id}"))
+            }
+            TileExpr::Fwht256(inner) => {
+                TileExpr::fwht256(extract_cpu_reds(inner, out_reds, next_id))
             }
             TileExpr::Unary { op, operand } => TileExpr::Unary {
                 op: *op,
@@ -4263,6 +4267,13 @@ fn emit_contract_cpu(
                      }}"
             );
         }
+        ContractGeometry::GroupedMoeAbsVqW1 { .. }
+        | ContractGeometry::GroupedMoeAbsVqW2Combine { .. } => {
+            let _ = writeln!(
+                out,
+                "    // AbsVQ grouped MoE contracts are lowered for CUDA and Metal GPU targets."
+            );
+        }
         ContractGeometry::TiledGemm { .. } => {
             let bv = cpu_load_w(
                 "b",
@@ -4433,9 +4444,10 @@ fn emit_cpu_contract_expr(
             let ec = emit_cpu_contract_expr(c, acc_map, buf_encs, row_c, group_c, elem_c);
             format!("std::fma({ea}, {eb}, {ec})")
         }
-        TileExpr::Reduce { .. } | TileExpr::Mean(_) | TileExpr::LoadPtrTile { .. } => {
-            "0.0f".to_owned()
-        }
+        TileExpr::Reduce { .. }
+        | TileExpr::Mean(_)
+        | TileExpr::Fwht256(_)
+        | TileExpr::LoadPtrTile { .. } => "0.0f".to_owned(),
         TileExpr::Macro { .. } => {
             let expanded = expr.desugar();
             emit_cpu_contract_expr(&expanded, acc_map, buf_encs, row_c, group_c, elem_c)

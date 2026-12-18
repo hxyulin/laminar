@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 
 use crate::dsl::{
     codec::FormatCodec,
-    contract_ir::{ContractGeometry, ContractSpec},
+    contract_ir::{AbsVqVariant, ContractGeometry, ContractSpec},
     schedule::TileSchedule,
     spec::{KernelProgram, QuantEncoding},
     tile_ir::{IndexExpr, TileBinaryOp, TileExpr, TileParam, TileUnaryOp},
@@ -25,6 +25,10 @@ use crate::dsl::{
 /// Emits a [`ContractSpec`] as an Apple Silicon Metal `kernel void` function into `out`.
 ///
 /// Returns the default threadgroup dispatch grid `[gx, gy, gz]`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Coordinates MSL param struct synthesis and dispatches all 6 ContractGeometry variants."
+)]
 pub fn emit_contract_metal(
     out: &mut String,
     sym: &str,
@@ -122,6 +126,42 @@ pub fn emit_contract_metal(
             hidden,
             intermediate,
             top_k,
+            spec,
+            sched,
+            &sig_parts,
+            &buf_encs,
+            &scalars,
+        ),
+        ContractGeometry::GroupedMoeAbsVqW1 {
+            hidden,
+            intermediate,
+            top_k,
+            variant,
+        } => emit_grouped_moe_absvq_w1_metal(
+            out,
+            sym,
+            hidden,
+            intermediate,
+            top_k,
+            variant,
+            spec,
+            sched,
+            &sig_parts,
+            &buf_encs,
+            &scalars,
+        ),
+        ContractGeometry::GroupedMoeAbsVqW2Combine {
+            hidden,
+            intermediate,
+            top_k,
+            variant,
+        } => emit_grouped_moe_absvq_w2_combine_metal(
+            out,
+            sym,
+            hidden,
+            intermediate,
+            top_k,
+            variant,
             spec,
             sched,
             &sig_parts,
@@ -1074,6 +1114,294 @@ fn emit_tiled_gemm_metal(
 }
 
 // =============================================================================
+// 5. Declarative AbsVQ Grouped MoE W1 & W2 Combine Metal MSL Lowering
+// =============================================================================
+
+fn emit_metal_absvq_tg_lut(out: &mut String, variant: AbsVqVariant, threads: u32) {
+    match variant {
+        AbsVqVariant::V4d256 => {
+            let _ = writeln!(
+                out,
+                "    threadgroup float4 s_cb[256];\n\
+                 \x20   for (uint i = tid; i < 256u; i += {threads}u) {{\n\
+                 \x20       uchar4 b = *(device const uchar4*)(cb_u8 + i * 4u);\n\
+                 \x20       s_cb[i] = float4(b) * 0.015625f;\n\
+                 \x20   }}\n\
+                 \x20   threadgroup_barrier(mem_flags::mem_threadgroup);"
+            );
+        }
+        AbsVqVariant::V8d16 => {
+            let _ = writeln!(
+                out,
+                "    threadgroup float4 s_cb0[16];\n\
+                 \x20   threadgroup float4 s_cb1[16];\n\
+                 \x20   if (tid < 16u) {{\n\
+                 \x20       uchar4 b0 = *(device const uchar4*)(cb_u8 + tid * 8u);\n\
+                 \x20       uchar4 b1 = *(device const uchar4*)(cb_u8 + tid * 8u + 4u);\n\
+                 \x20       s_cb0[tid] = float4(b0) * 0.015625f;\n\
+                 \x20       s_cb1[tid] = float4(b1) * 0.015625f;\n\
+                 \x20   }}\n\
+                 \x20   threadgroup_barrier(mem_flags::mem_threadgroup);"
+            );
+        }
+        AbsVqVariant::V8d256 => {
+            let _ = writeln!(
+                out,
+                "    threadgroup float4 s_cb0[256];\n\
+                 \x20   threadgroup float4 s_cb1[256];\n\
+                 \x20   for (uint i = tid; i < 256u; i += {threads}u) {{\n\
+                 \x20       uchar4 b0 = *(device const uchar4*)(cb_u8 + i * 8u);\n\
+                 \x20       uchar4 b1 = *(device const uchar4*)(cb_u8 + i * 8u + 4u);\n\
+                 \x20       s_cb0[i] = float4(b0) * 0.015625f;\n\
+                 \x20       s_cb1[i] = float4(b1) * 0.015625f;\n\
+                 \x20   }}\n\
+                 \x20   threadgroup_barrier(mem_flags::mem_threadgroup);"
+            );
+        }
+    }
+}
+
+fn emit_metal_absvq_chunk_dot(out: &mut String, indent: &str, variant: AbsVqVariant) {
+    match variant {
+        AbsVqVariant::V4d256 => {
+            let _ = writeln!(
+                out,
+                "{indent}device const uchar* ch_q = q_ptr + ulong(ch) * 96ul;\n\
+                 {indent}uint idxs = uint(*(device const ushort*)(ch_q + lane * 2u));\n\
+                 {indent}uint sgn = uint(ch_q[64u + lane]);\n\
+                 {indent}float4 c0v = s_cb[idxs & 0xffu];\n\
+                 {indent}float4 c1v = s_cb[idxs >> 8u];"
+            );
+        }
+        AbsVqVariant::V8d16 => {
+            let _ = writeln!(
+                out,
+                "{indent}device const uchar* ch_q = q_ptr + ulong(ch) * 48ul;\n\
+                 {indent}uint pair_byte = uint(ch_q[lane >> 1u]);\n\
+                 {indent}uint idx = ((lane & 1u) == 0u) ? (pair_byte & 0x0fu) : (pair_byte >> 4u);\n\
+                 {indent}uint sgn = uint(ch_q[16u + lane]);\n\
+                 {indent}float4 c0v = s_cb0[idx];\n\
+                 {indent}float4 c1v = s_cb1[idx];"
+            );
+        }
+        AbsVqVariant::V8d256 => {
+            let _ = writeln!(
+                out,
+                "{indent}uint code = uint(q_ptr[(c0 >> 3u) + lane]);\n\
+                 {indent}uint idx = code & 0xffu;\n\
+                 {indent}uint sgn = code >> 8u;\n\
+                 {indent}float4 c0v = s_cb0[idx];\n\
+                 {indent}float4 c1v = s_cb1[idx];"
+            );
+        }
+    }
+    let _ = writeln!(
+        out,
+        "{indent}float sc = float(s_ptr[(c0 + lane * 8u) >> p.group_shift]);\n\
+         {indent}float sub = 0.0f;\n\
+         {indent}sub = fma(((sgn & 1u)   != 0u) ? -c0v.x : c0v.x, x0.x, sub);\n\
+         {indent}sub = fma(((sgn & 2u)   != 0u) ? -c0v.y : c0v.y, x0.y, sub);\n\
+         {indent}sub = fma(((sgn & 4u)   != 0u) ? -c0v.z : c0v.z, x0.z, sub);\n\
+         {indent}sub = fma(((sgn & 8u)   != 0u) ? -c0v.w : c0v.w, x0.w, sub);\n\
+         {indent}sub = fma(((sgn & 16u)  != 0u) ? -c1v.x : c1v.x, x1.x, sub);\n\
+         {indent}sub = fma(((sgn & 32u)  != 0u) ? -c1v.y : c1v.y, x1.y, sub);\n\
+         {indent}sub = fma(((sgn & 64u)  != 0u) ? -c1v.z : c1v.z, x1.z, sub);\n\
+         {indent}sub = fma(((sgn & 128u) != 0u) ? -c1v.w : c1v.w, x1.w, sub);\n\
+         {indent}acc = fma(sub, sc, acc);"
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Emits autotunable Apple Silicon MSL AbsVQ grouped MoE W1 kernel with threadgroup LUT and TileExpr epilogue."
+)]
+fn emit_grouped_moe_absvq_w1_metal(
+    out: &mut String,
+    sym: &str,
+    _default_hidden: usize,
+    default_inter: usize,
+    default_top_k: usize,
+    variant: AbsVqVariant,
+    spec: &ContractSpec,
+    sched: &TileSchedule,
+    sig_parts: &[String],
+    buf_encs: &BTreeMap<&str, QuantEncoding>,
+    scalars: &[(&str, QuantEncoding)],
+) -> [u32; 3] {
+    let out_codec = spec.out_codec().expect("validated output codec");
+    let threads = sched.block_threads.max(32);
+    let warps = threads / 32;
+    let grid_x = (default_inter as u32).div_ceil(warps).max(1);
+    let grid_y = (default_top_k as u32).max(1);
+
+    let mut acc_map = BTreeMap::new();
+    acc_map.insert("acc", "acc");
+    let epilogue_m = spec.epilogue.as_ref().map_or_else(
+        || "acc".to_owned(),
+        |e| emit_metal_epilogue_expr(e, &acc_map, buf_encs, scalars, "row", "slot", "out_n"),
+    );
+    let store_m = out_codec.metal_encode_scalar(&epilogue_m);
+    let q_ty = variant.payload_encoding().metal_storage_type();
+    let row_stride_stmt = match variant {
+        AbsVqVariant::V4d256 => "uint row_stride = n_chunks * 96u;",
+        AbsVqVariant::V8d16 => "uint row_stride = n_chunks * 48u;",
+        AbsVqVariant::V8d256 => "uint row_stride = p.latent_dim >> 3u;",
+    };
+
+    let _ = writeln!(
+        out,
+        "kernel void {sym}(\n    {},\n    uint3 tgid [[threadgroup_position_in_grid]],\n    uint tid [[thread_index_in_threadgroup]],\n    uint sg [[simdgroup_index_in_threadgroup]],\n    uint lane [[thread_index_in_simdgroup]]\n) {{",
+        sig_parts.join(",\n    ")
+    );
+    emit_metal_absvq_tg_lut(out, variant, threads);
+    let _ = writeln!(
+        out,
+        "    uint out_n = tgid.x * {warps}u + sg;\n\
+         \x20   uint slot = tgid.y;\n\
+         \x20   uint row = tgid.z;\n\
+         \x20   if (out_n >= p.hidden_dim || slot >= p.topk || row >= p.num_tokens) return;\n\
+         \x20   uint expert_id = topk_ids[ulong(row) * ulong(p.topk) + ulong(slot)];\n\
+         \x20   uint n_chunks = p.latent_dim >> 8u;\n\
+         \x20   {row_stride_stmt}\n\
+         \x20   uint row_scales = p.latent_dim >> p.group_shift;\n\
+         \x20   ulong expert_row = ulong(expert_id) * ulong(p.hidden_dim) + ulong(out_n);\n\
+         \x20   device const {q_ty}* q_ptr = w1_q + expert_row * ulong(row_stride);\n\
+         \x20   device const half* s_ptr = w1_s + expert_row * ulong(row_scales);\n\
+         \x20   device const float* x_ptr = latent_rot + ulong(row) * ulong(p.latent_dim);\n\
+         \x20   float acc = 0.0f;\n\
+         \x20   for (uint ch = 0u; ch < n_chunks; ++ch) {{\n\
+         \x20       uint c0 = ch << 8u;\n\
+         \x20       float4 x0 = *(device const float4*)(x_ptr + c0 + lane * 8u);\n\
+         \x20       float4 x1 = *(device const float4*)(x_ptr + c0 + lane * 8u + 4u);"
+    );
+    emit_metal_absvq_chunk_dot(out, "        ", variant);
+    let _ = writeln!(
+        out,
+        "    }}\n\
+         \x20   acc = simd_sum(acc);\n\
+         \x20   if (lane == 0u) {{\n\
+         \x20       ulong dst = (ulong(row) * ulong(p.topk) + ulong(slot)) * ulong(p.hidden_dim) + ulong(out_n);\n\
+         \x20       expert_hidden[dst] = {store_m};\n\
+         \x20   }}\n\
+         }}"
+    );
+
+    [grid_x, grid_y, 1]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Emits autotunable Apple Silicon MSL AbsVQ grouped MoE W2 + weighted combine kernel with threadgroup LUT and tunable split-slot."
+)]
+fn emit_grouped_moe_absvq_w2_combine_metal(
+    out: &mut String,
+    sym: &str,
+    default_hidden: usize,
+    _default_inter: usize,
+    _default_top_k: usize,
+    variant: AbsVqVariant,
+    spec: &ContractSpec,
+    sched: &TileSchedule,
+    sig_parts: &[String],
+    buf_encs: &BTreeMap<&str, QuantEncoding>,
+    scalars: &[(&str, QuantEncoding)],
+) -> [u32; 3] {
+    let out_codec = spec.out_codec().expect("validated output codec");
+    let threads = sched.block_threads.max(32);
+    let warps = threads / 32;
+    let split_slot = sched.split_k.clamp(1, warps);
+    let out_per_cta = (warps / split_slot).max(1);
+    let active_warps = out_per_cta * split_slot;
+    let grid_x = (default_hidden as u32).div_ceil(out_per_cta).max(1);
+
+    let mut acc_map = BTreeMap::new();
+    acc_map.insert("routed", "combined");
+    let epilogue_m = spec.epilogue.as_ref().map_or_else(
+        || "combined".to_owned(),
+        |e| emit_metal_epilogue_expr(e, &acc_map, buf_encs, scalars, "row", "0", "out_d"),
+    );
+    let store_m = out_codec.metal_encode_scalar(&epilogue_m);
+    let q_ty = variant.payload_encoding().metal_storage_type();
+    let row_stride_stmt = match variant {
+        AbsVqVariant::V4d256 => "uint row_stride = n_chunks * 96u;",
+        AbsVqVariant::V8d16 => "uint row_stride = n_chunks * 48u;",
+        AbsVqVariant::V8d256 => "uint row_stride = p.hidden_dim >> 3u;",
+    };
+
+    let _ = writeln!(
+        out,
+        "kernel void {sym}(\n    {},\n    uint3 tgid [[threadgroup_position_in_grid]],\n    uint tid [[thread_index_in_threadgroup]],\n    uint sg [[simdgroup_index_in_threadgroup]],\n    uint lane [[thread_index_in_simdgroup]]\n) {{",
+        sig_parts.join(",\n    ")
+    );
+    emit_metal_absvq_tg_lut(out, variant, threads);
+    if split_slot > 1 {
+        let _ = writeln!(out, "    threadgroup float sh_part[{active_warps}];");
+    }
+    let _ = writeln!(
+        out,
+        "    uint local_d = sg / {split_slot}u;\n\
+         \x20   uint slot_part = sg - local_d * {split_slot}u;\n\
+         \x20   uint out_d = tgid.x * {out_per_cta}u + local_d;\n\
+         \x20   uint row = tgid.y;\n\
+         \x20   float total = 0.0f;\n\
+         \x20   if (sg < {active_warps}u && out_d < p.latent_dim && row < p.num_tokens) {{\n\
+         \x20       uint n_chunks = p.hidden_dim >> 8u;\n\
+         \x20       {row_stride_stmt}\n\
+         \x20       uint row_scales = p.hidden_dim >> p.group_shift;\n\
+         \x20       for (uint slot = slot_part; slot < p.topk; slot += {split_slot}u) {{\n\
+         \x20           ulong slot_idx = ulong(row) * ulong(p.topk) + ulong(slot);\n\
+         \x20           uint expert_id = topk_ids[slot_idx];\n\
+         \x20           float weight = topk_weights[slot_idx];\n\
+         \x20           ulong expert_row = ulong(expert_id) * ulong(p.latent_dim) + ulong(out_d);\n\
+         \x20           device const {q_ty}* q_ptr = w2_q + expert_row * ulong(row_stride);\n\
+         \x20           device const half* s_ptr = w2_s + expert_row * ulong(row_scales);\n\
+         \x20           device const float* h_ptr = hidden_rot + slot_idx * ulong(p.hidden_dim);\n\
+         \x20           float acc = 0.0f;\n\
+         \x20           for (uint ch = 0u; ch < n_chunks; ++ch) {{\n\
+         \x20               uint c0 = ch << 8u;\n\
+         \x20               float4 x0 = *(device const float4*)(h_ptr + c0 + lane * 8u);\n\
+         \x20               float4 x1 = *(device const float4*)(h_ptr + c0 + lane * 8u + 4u);"
+    );
+    emit_metal_absvq_chunk_dot(out, "                ", variant);
+    let _ = writeln!(
+        out,
+        "            }}\n\
+         \x20           total = fma(acc, weight, total);\n\
+         \x20       }}\n\
+         \x20       total = simd_sum(total);\n\
+         \x20   }}"
+    );
+    if split_slot > 1 {
+        let _ = writeln!(
+            out,
+            "    if (lane == 0u && sg < {active_warps}u) {{\n\
+             \x20       sh_part[local_d * {split_slot}u + slot_part] = total;\n\
+             \x20   }}\n\
+             \x20   threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             \x20   if (slot_part == 0u && lane == 0u && sg < {active_warps}u && out_d < p.latent_dim && row < p.num_tokens) {{\n\
+             \x20       float combined = total;\n\
+             \x20       for (uint _p = 1u; _p < {split_slot}u; ++_p) {{\n\
+             \x20           combined += sh_part[local_d * {split_slot}u + _p];\n\
+             \x20       }}\n\
+             \x20       latent_out[ulong(row) * ulong(p.latent_dim) + ulong(out_d)] = {store_m};\n\
+             \x20   }}\n\
+             }}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "    if (lane == 0u && sg < {active_warps}u && out_d < p.latent_dim && row < p.num_tokens) {{\n\
+             \x20       float combined = total;\n\
+             \x20       latent_out[ulong(row) * ulong(p.latent_dim) + ulong(out_d)] = {store_m};\n\
+             \x20   }}\n\
+             }}"
+        );
+    }
+
+    [grid_x, 1, 1]
+}
+
+// =============================================================================
 // Shared Metal MSL TileExpr Scalar Epilogue Emitter
 // =============================================================================
 
@@ -1194,9 +1522,10 @@ pub(crate) fn emit_metal_epilogue_expr(
                 emit_metal_epilogue_expr(c, acc_map, buf_encs, scalars, row_m, group_m, elem_m);
             format!("fma({ea}, {eb}, {ec})")
         }
-        TileExpr::LoadPtrTile { .. } | TileExpr::Reduce { .. } | TileExpr::Mean(_) => {
-            "0.0f".to_owned()
-        }
+        TileExpr::LoadPtrTile { .. }
+        | TileExpr::Reduce { .. }
+        | TileExpr::Mean(_)
+        | TileExpr::Fwht256(_) => "0.0f".to_owned(),
         TileExpr::Macro { .. } => {
             let expanded = expr.desugar();
             emit_metal_epilogue_expr(

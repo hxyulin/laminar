@@ -245,8 +245,18 @@ fn program_dims(body: &KernelBody) -> (usize, usize, usize) {
                 hidden,
                 intermediate,
                 ..
+            }
+            | ContractGeometry::GroupedMoeAbsVqW1 {
+                hidden,
+                intermediate,
+                ..
             } => (1, intermediate, hidden),
             ContractGeometry::GroupedMoeDownCombine {
+                hidden,
+                intermediate,
+                ..
+            }
+            | ContractGeometry::GroupedMoeAbsVqW2Combine {
                 hidden,
                 intermediate,
                 ..

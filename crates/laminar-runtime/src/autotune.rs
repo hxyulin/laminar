@@ -523,7 +523,9 @@ impl GpuParityOracle {
             KernelBody::MoeCombine { top_k, .. } => (*top_k).max(1) as u64,
             KernelBody::Contract(c) => match c.geometry {
                 laminar_core::dsl::ContractGeometry::GroupedMoeGateUp { top_k, .. }
-                | laminar_core::dsl::ContractGeometry::GroupedMoeDownCombine { top_k, .. } => {
+                | laminar_core::dsl::ContractGeometry::GroupedMoeDownCombine { top_k, .. }
+                | laminar_core::dsl::ContractGeometry::GroupedMoeAbsVqW1 { top_k, .. }
+                | laminar_core::dsl::ContractGeometry::GroupedMoeAbsVqW2Combine { top_k, .. } => {
                     top_k.max(1) as u64
                 }
                 _ => 8u64,
@@ -890,11 +892,13 @@ fn resolve_scalar_usize(program: &KernelProgram, ctx: CostContext, param_name: &
             }
         }
         KernelBody::TileProgram(tp) => {
-            let w = tp.static_width().unwrap_or(2048);
+            let w = tp.static_width().unwrap_or(3072);
             match lower.as_str() {
                 "hidden" | "k" | "cols" | "width" | "dim" | "d" | "n" => w,
-                "rows" | "m" | "num_rows" | "num_tokens" => ctx.batch.max(4),
-                "streams" | "groups" | "num_groups" | "heads" | "num_heads" => 4,
+                "rows" | "m" | "num_rows" | "num_tokens" => ctx.batch.max(1),
+                "streams" | "num_streams" => 3,
+                "groups" | "num_groups" | "heads" | "num_heads" => 4,
+                "flags" => 15,
                 "num_elems" | "count" | "total" | "total_elems" => (ctx.batch.max(4) * w).max(4096),
                 "inter" | "intermediate" => 1152,
                 _ => 1,
@@ -920,6 +924,25 @@ fn resolve_scalar_usize(program: &KernelProgram, ctx: CostContext, param_name: &
                 "hidden" | "k" => hidden,
                 "inter" | "intermediate" | "n" => intermediate,
                 "top_k" | "experts" => top_k,
+                _ => 1,
+            },
+            laminar_core::dsl::ContractGeometry::GroupedMoeAbsVqW1 {
+                hidden,
+                intermediate,
+                top_k,
+                ..
+            }
+            | laminar_core::dsl::ContractGeometry::GroupedMoeAbsVqW2Combine {
+                hidden,
+                intermediate,
+                top_k,
+                ..
+            } => match lower.as_str() {
+                "num_tokens" | "rows" | "m" => ctx.batch.max(1),
+                "topk" | "top_k" | "experts" => top_k,
+                "latent_dim" => hidden,
+                "hidden_dim" | "inter" | "intermediate" => intermediate,
+                "group_shift" => 6,
                 _ => 1,
             },
             laminar_core::dsl::ContractGeometry::TiledGemm { m, n, k } => match lower.as_str() {

@@ -23,6 +23,60 @@ use crate::dsl::{
     tile_ir::{IndexExpr, TileExpr, TileParam},
 };
 
+/// AbsVQ codebook geometry variant for declarative MoE vector-quantized contractions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AbsVqVariant {
+    /// 4D codebook with 256 centroids (3.0 bpw: 96 bytes per 256-element Hadamard chunk).
+    V4d256,
+    /// 8D codebook with 16 centroids (1.5 bpw: 48 bytes per 256-element Hadamard chunk).
+    V8d16,
+    /// 8D codebook with 256 centroids (2.0 bpw: 32 × u16 codes per 256-element Hadamard chunk).
+    V8d256,
+}
+
+impl AbsVqVariant {
+    /// Canonical `.lam` identifier.
+    #[must_use]
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::V4d256 => "absvq_4d256",
+            Self::V8d16 => "absvq_8d16",
+            Self::V8d256 => "absvq_256",
+        }
+    }
+
+    /// Parses a `.lam` variant identifier.
+    #[must_use]
+    pub fn from_keyword(s: &str) -> Option<Self> {
+        match s {
+            "absvq_4d256" => Some(Self::V4d256),
+            "absvq_8d16" => Some(Self::V8d16),
+            "absvq_256" | "absvq_8d256" => Some(Self::V8d256),
+            _ => None,
+        }
+    }
+
+    /// Payload storage element encoding (`u8` for packed byte-stream 4D-256/8D-16, `u16` for 8D-256).
+    #[must_use]
+    pub const fn payload_encoding(self) -> QuantEncoding {
+        match self {
+            Self::V4d256 | Self::V8d16 => QuantEncoding::U8,
+            Self::V8d256 => QuantEncoding::U16,
+        }
+    }
+
+    /// Effective bits per weight (excluding per-group FP16 scales).
+    #[must_use]
+    pub const fn payload_bits_f64(self) -> f64 {
+        match self {
+            Self::V4d256 => 3.0,
+            Self::V8d16 => 1.5,
+            Self::V8d256 => 2.0,
+        }
+    }
+}
+
 /// Contraction geometry and memory indexing pattern.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -53,6 +107,28 @@ pub enum ContractGeometry {
         /// Number of routed experts per token (`top_k`).
         top_k: usize,
     },
+    /// Grouped MoE single projection (`W1`) using pre-rotated F32 activations + AbsVQ codebook LUT.
+    GroupedMoeAbsVqW1 {
+        /// Input latent/hidden dimension (`latent_dim`, multiple of 256).
+        hidden: usize,
+        /// Per-expert intermediate dimension (`hidden_dim`).
+        intermediate: usize,
+        /// Number of routed experts per token (`top_k`).
+        top_k: usize,
+        /// AbsVQ codebook geometry (`absvq_4d256`, `absvq_8d16`, or `absvq_256`).
+        variant: AbsVqVariant,
+    },
+    /// Grouped MoE down-projection (`W2`) + weighted combine using pre-rotated F32 activations + AbsVQ LUT.
+    GroupedMoeAbsVqW2Combine {
+        /// Output latent/hidden dimension (`latent_dim`).
+        hidden: usize,
+        /// Per-expert intermediate dimension (`hidden_dim`, multiple of 256).
+        intermediate: usize,
+        /// Number of routed experts per token (`top_k`).
+        top_k: usize,
+        /// AbsVQ codebook geometry (`absvq_4d256`, `absvq_8d16`, or `absvq_256`).
+        variant: AbsVqVariant,
+    },
     /// Tiled matrix-matrix contraction `acc[row, col] = dot(A[row, :], B[col, :])` (`[m, k] x [n, k]^T -> [m, n]`).
     TiledGemm {
         /// Output rows (`M`).
@@ -72,6 +148,8 @@ impl ContractGeometry {
             Self::DenseGemv { .. } => "dense_gemv",
             Self::GroupedMoeGateUp { .. } => "grouped_moe_gate_up",
             Self::GroupedMoeDownCombine { .. } => "grouped_moe_down_combine",
+            Self::GroupedMoeAbsVqW1 { .. } => "grouped_moe_absvq_w1",
+            Self::GroupedMoeAbsVqW2Combine { .. } => "grouped_moe_absvq_w2_combine",
             Self::TiledGemm { .. } => "tiled_gemm",
         }
     }
@@ -87,8 +165,11 @@ impl ContractGeometry {
                     &["acc"]
                 }
             }
+            Self::GroupedMoeAbsVqW1 { .. } => &["acc"],
             Self::GroupedMoeGateUp { .. } => &["gate", "up"],
-            Self::GroupedMoeDownCombine { .. } => &["routed"],
+            Self::GroupedMoeDownCombine { .. } | Self::GroupedMoeAbsVqW2Combine { .. } => {
+                &["routed"]
+            }
         }
     }
 }
@@ -365,6 +446,156 @@ impl ContractSpec {
                     encoding: QuantEncoding::I32,
                 });
             }
+            ContractGeometry::GroupedMoeAbsVqW1 { variant, .. } => {
+                params.push(TileParam::Buffer {
+                    name: "latent_rot".to_owned(),
+                    role: ArgRole::ActivationIn,
+                    encoding: self.act_enc,
+                    read_only: true,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                });
+                params.push(TileParam::Buffer {
+                    name: "topk_ids".to_owned(),
+                    role: ArgRole::Metadata,
+                    encoding: QuantEncoding::U32,
+                    read_only: true,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                });
+                params.push(TileParam::Buffer {
+                    name: "w1_q".to_owned(),
+                    role: ArgRole::ReadOnlyWeight,
+                    encoding: variant.payload_encoding(),
+                    read_only: true,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                });
+                params.push(TileParam::Buffer {
+                    name: "w1_s".to_owned(),
+                    role: ArgRole::ReadOnlyWeight,
+                    encoding: QuantEncoding::F16,
+                    read_only: true,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                });
+                params.push(TileParam::Buffer {
+                    name: "cb_u8".to_owned(),
+                    role: ArgRole::ReadOnlyWeight,
+                    encoding: QuantEncoding::U8,
+                    read_only: true,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                });
+                params.push(TileParam::Buffer {
+                    name: "expert_hidden".to_owned(),
+                    role: ArgRole::Output,
+                    encoding: self.out_enc,
+                    read_only: false,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                });
+                params.push(TileParam::Scalar {
+                    name: "num_tokens".to_owned(),
+                    encoding: QuantEncoding::U32,
+                });
+                params.push(TileParam::Scalar {
+                    name: "topk".to_owned(),
+                    encoding: QuantEncoding::U32,
+                });
+                params.push(TileParam::Scalar {
+                    name: "latent_dim".to_owned(),
+                    encoding: QuantEncoding::U32,
+                });
+                params.push(TileParam::Scalar {
+                    name: "hidden_dim".to_owned(),
+                    encoding: QuantEncoding::U32,
+                });
+                params.push(TileParam::Scalar {
+                    name: "group_shift".to_owned(),
+                    encoding: QuantEncoding::U32,
+                });
+                params.extend(self.extra_params.iter().cloned());
+            }
+            ContractGeometry::GroupedMoeAbsVqW2Combine { variant, .. } => {
+                params.push(TileParam::Buffer {
+                    name: "hidden_rot".to_owned(),
+                    role: ArgRole::ActivationIn,
+                    encoding: self.act_enc,
+                    read_only: true,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                });
+                params.push(TileParam::Buffer {
+                    name: "topk_ids".to_owned(),
+                    role: ArgRole::Metadata,
+                    encoding: QuantEncoding::U32,
+                    read_only: true,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                });
+                params.push(TileParam::Buffer {
+                    name: "topk_weights".to_owned(),
+                    role: ArgRole::Metadata,
+                    encoding: QuantEncoding::F32,
+                    read_only: true,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                });
+                params.push(TileParam::Buffer {
+                    name: "w2_q".to_owned(),
+                    role: ArgRole::ReadOnlyWeight,
+                    encoding: variant.payload_encoding(),
+                    read_only: true,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                });
+                params.push(TileParam::Buffer {
+                    name: "w2_s".to_owned(),
+                    role: ArgRole::ReadOnlyWeight,
+                    encoding: QuantEncoding::F16,
+                    read_only: true,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                });
+                params.push(TileParam::Buffer {
+                    name: "cb_u8".to_owned(),
+                    role: ArgRole::ReadOnlyWeight,
+                    encoding: QuantEncoding::U8,
+                    read_only: true,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                });
+                params.push(TileParam::Buffer {
+                    name: "latent_out".to_owned(),
+                    role: ArgRole::Output,
+                    encoding: self.out_enc,
+                    read_only: false,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                });
+                params.push(TileParam::Scalar {
+                    name: "num_tokens".to_owned(),
+                    encoding: QuantEncoding::U32,
+                });
+                params.push(TileParam::Scalar {
+                    name: "topk".to_owned(),
+                    encoding: QuantEncoding::U32,
+                });
+                params.push(TileParam::Scalar {
+                    name: "latent_dim".to_owned(),
+                    encoding: QuantEncoding::U32,
+                });
+                params.push(TileParam::Scalar {
+                    name: "hidden_dim".to_owned(),
+                    encoding: QuantEncoding::U32,
+                });
+                params.push(TileParam::Scalar {
+                    name: "group_shift".to_owned(),
+                    encoding: QuantEncoding::U32,
+                });
+                params.extend(self.extra_params.iter().cloned());
+            }
             ContractGeometry::TiledGemm { .. } => {
                 params.push(TileParam::Buffer {
                     name: "a".to_owned(),
@@ -481,6 +712,10 @@ impl ContractSpec {
     }
 
     /// Synthesizes a target-optimal default [`TileSchedule`] when omitted in `.lam` source.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Synthesizes target-optimal schedules across all 6 ContractGeometry variants."
+    )]
     #[must_use]
     pub fn default_schedule(&self, pdl: PdlPolicy, occupancy: OccupancyContract) -> TileSchedule {
         match self.geometry {
@@ -551,6 +786,48 @@ impl ContractSpec {
                 l2_swizzle: L2Swizzle::None,
                 warp_spec: WarpSpecialize::None,
             },
+            ContractGeometry::GroupedMoeAbsVqW1 { .. } => TileSchedule {
+                block_threads: 128,
+                rows_per_warp: 1,
+                tile_m: 4,
+                tile_n: 1,
+                tile_k: 256,
+                split_k: 1,
+                vec_bytes: 16,
+                unroll: 4,
+                load_policy: LoadPolicy::CachedCa,
+                stages: 1,
+                preload_stages: 0,
+                reduce_scope: ReduceScope::Warp,
+                mma: MmaInst::None,
+                staging: StagingMode::Smem,
+                pdl,
+                occupancy,
+                k_reduce: KReductionOrder::Default,
+                l2_swizzle: L2Swizzle::None,
+                warp_spec: WarpSpecialize::None,
+            },
+            ContractGeometry::GroupedMoeAbsVqW2Combine { .. } => TileSchedule {
+                block_threads: 160,
+                rows_per_warp: 1,
+                tile_m: 1,
+                tile_n: 1,
+                tile_k: 256,
+                split_k: 5,
+                vec_bytes: 16,
+                unroll: 4,
+                load_policy: LoadPolicy::CachedCa,
+                stages: 1,
+                preload_stages: 0,
+                reduce_scope: ReduceScope::Warp,
+                mma: MmaInst::None,
+                staging: StagingMode::Smem,
+                pdl,
+                occupancy,
+                k_reduce: KReductionOrder::Default,
+                l2_swizzle: L2Swizzle::None,
+                warp_spec: WarpSpecialize::None,
+            },
             ContractGeometry::TiledGemm { .. } => TileSchedule {
                 block_threads: 128,
                 rows_per_warp: 1,
@@ -598,6 +875,20 @@ impl ContractSpec {
             ContractGeometry::GroupedMoeDownCombine { hidden, .. } => {
                 [(hidden as u32).div_ceil(warps * rpw).max(1), 1, 1]
             }
+            ContractGeometry::GroupedMoeAbsVqW1 {
+                intermediate,
+                top_k,
+                ..
+            } => [
+                (intermediate as u32).div_ceil(warps).max(1),
+                top_k as u32,
+                1,
+            ],
+            ContractGeometry::GroupedMoeAbsVqW2Combine { hidden, .. } => {
+                let split_slot = sched.split_k.clamp(1, warps);
+                let out_per_cta = (warps / split_slot).max(1);
+                [(hidden as u32).div_ceil(out_per_cta).max(1), 1, 1]
+            }
             ContractGeometry::TiledGemm { m, n, .. } => {
                 let tm = sched.tile_m.max(16);
                 let tn = sched.tile_n.max(16);
@@ -624,6 +915,18 @@ impl ContractSpec {
                 hidden,
                 intermediate,
                 top_k,
+            }
+            | ContractGeometry::GroupedMoeAbsVqW1 {
+                hidden,
+                intermediate,
+                top_k,
+                ..
+            }
+            | ContractGeometry::GroupedMoeAbsVqW2Combine {
+                hidden,
+                intermediate,
+                top_k,
+                ..
             } => 2.0 * (top_k as f64) * (hidden as f64) * (intermediate as f64),
             ContractGeometry::TiledGemm { m, n, k } => 2.0 * (m as f64) * (n as f64) * (k as f64),
         }
@@ -663,6 +966,28 @@ impl ContractSpec {
                     + (top_k as f64) * (intermediate as f64) * a_bytes
                     + (hidden as f64) * o_bytes
             }
+            ContractGeometry::GroupedMoeAbsVqW1 {
+                hidden,
+                intermediate,
+                top_k,
+                variant,
+            } => {
+                let eff = (variant.payload_bits_f64() + 0.25) / 8.0;
+                (top_k as f64) * (intermediate as f64) * (hidden as f64) * eff
+                    + (hidden as f64) * a_bytes
+                    + (top_k as f64) * (intermediate as f64) * o_bytes
+            }
+            ContractGeometry::GroupedMoeAbsVqW2Combine {
+                hidden,
+                intermediate,
+                top_k,
+                variant,
+            } => {
+                let eff = (variant.payload_bits_f64() + 0.25) / 8.0;
+                (top_k as f64) * (hidden as f64) * (intermediate as f64) * eff
+                    + (top_k as f64) * (intermediate as f64) * a_bytes
+                    + (hidden as f64) * o_bytes
+            }
             ContractGeometry::TiledGemm { m, n, k } => {
                 (m as f64) * (k as f64) * a_bytes
                     + (n as f64) * (k as f64) * eff_w_bytes
@@ -672,12 +997,23 @@ impl ContractSpec {
     }
 
     /// Validates formats, geometry bounds, parameter uniqueness, and epilogue DAG well-formedness.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Validates formats, geometry invariants, ABI uniqueness, and epilogue symbols across all ContractGeometry variants."
+    )]
     pub fn validate(&self) -> anyhow::Result<()> {
-        ensure!(
-            self.weight_codec().is_some(),
-            "Contract weight encoding `{:?}` is not supported by FormatCodec",
-            self.weight_enc
+        let is_absvq = matches!(
+            self.geometry,
+            ContractGeometry::GroupedMoeAbsVqW1 { .. }
+                | ContractGeometry::GroupedMoeAbsVqW2Combine { .. }
         );
+        if !is_absvq {
+            ensure!(
+                self.weight_codec().is_some(),
+                "Contract weight encoding `{:?}` is not supported by FormatCodec",
+                self.weight_enc
+            );
+        }
         ensure!(
             self.act_codec().is_some(),
             "Contract activation encoding `{:?}` is not supported by FormatCodec",
@@ -710,6 +1046,28 @@ impl ContractSpec {
                 ensure!(
                     hidden > 0 && intermediate > 0 && top_k > 0,
                     "GroupedMoeDownCombine requires hidden, intermediate, top_k > 0"
+                );
+            }
+            ContractGeometry::GroupedMoeAbsVqW1 {
+                hidden,
+                intermediate,
+                top_k,
+                ..
+            } => {
+                ensure!(
+                    hidden > 0 && hidden.is_multiple_of(256) && intermediate > 0 && top_k > 0,
+                    "GroupedMoeAbsVqW1 requires hidden > 0 (multiple of 256), intermediate > 0, top_k > 0"
+                );
+            }
+            ContractGeometry::GroupedMoeAbsVqW2Combine {
+                hidden,
+                intermediate,
+                top_k,
+                ..
+            } => {
+                ensure!(
+                    hidden > 0 && intermediate > 0 && intermediate.is_multiple_of(256) && top_k > 0,
+                    "GroupedMoeAbsVqW2Combine requires hidden > 0, intermediate > 0 (multiple of 256), top_k > 0"
                 );
             }
             ContractGeometry::TiledGemm { m, n, k } => {
@@ -829,7 +1187,7 @@ fn validate_epilogue_expr(
         TileExpr::LoadPtrTile { .. } => {
             bail!("Contract scalar epilogue DAG does not permit `load_ptr_tile` expressions");
         }
-        TileExpr::Reduce { .. } | TileExpr::Mean(_) => {
+        TileExpr::Reduce { .. } | TileExpr::Mean(_) | TileExpr::Fwht256(_) => {
             bail!(
                 "Contract scalar epilogue DAG does not permit CTA-wide `reduce`/`mean` expressions"
             );

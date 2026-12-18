@@ -563,7 +563,9 @@ fn classify_program(program: &KernelProgram) -> (String, Vec<String>) {
             match c.geometry {
                 crate::dsl::ContractGeometry::DenseGemv { .. } => "gemv",
                 crate::dsl::ContractGeometry::GroupedMoeGateUp { .. }
-                | crate::dsl::ContractGeometry::GroupedMoeDownCombine { .. } => "moe",
+                | crate::dsl::ContractGeometry::GroupedMoeDownCombine { .. }
+                | crate::dsl::ContractGeometry::GroupedMoeAbsVqW1 { .. }
+                | crate::dsl::ContractGeometry::GroupedMoeAbsVqW2Combine { .. } => "moe",
                 crate::dsl::ContractGeometry::TiledGemm { .. } => "gemm",
             }
         }

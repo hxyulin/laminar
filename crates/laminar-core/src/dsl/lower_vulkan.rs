@@ -4678,7 +4678,11 @@ fn emit_tile_program_vulkan(
                     glsl_idx(base, scalars, elem_name)
                 )
             }
-            TileExpr::LoadPtrTile { .. } => "0.0".to_owned(),
+            TileExpr::LoadPtrTile { .. }
+            | TileExpr::Reduce { .. }
+            | TileExpr::Mean(_)
+            | TileExpr::Fwht256(_)
+            | TileExpr::Macro { .. } => "0.0".to_owned(),
             TileExpr::LoadScalar { buf, index }
             | TileExpr::LoadScalarOpt {
                 buf,
@@ -4755,9 +4759,6 @@ fn emit_tile_program_vulkan(
                 glsl_expr(b, scalars, elem_name),
                 glsl_expr(c, scalars, elem_name)
             ),
-            TileExpr::Reduce { .. } | TileExpr::Mean(_) | TileExpr::Macro { .. } => {
-                "0.0".to_owned()
-            }
         }
     }
 
@@ -4778,6 +4779,9 @@ fn emit_tile_program_vulkan(
                 *next_id += 1;
                 out_reds.push((id, TileReduceKind::Sum, true, (**inner).clone()));
                 TileExpr::Var(format!("_red_{id}"))
+            }
+            TileExpr::Fwht256(inner) => {
+                TileExpr::fwht256(extract_vk_reds(inner, out_reds, next_id))
             }
             TileExpr::Unary { op, operand } => TileExpr::Unary {
                 op: *op,
@@ -5285,6 +5289,13 @@ fn emit_contract_vulkan(
                          routed += acc * topk_weights[slot];\n\
                      }}\n\
                      out[d] = routed;"
+            );
+        }
+        ContractGeometry::GroupedMoeAbsVqW1 { .. }
+        | ContractGeometry::GroupedMoeAbsVqW2Combine { .. } => {
+            let _ = writeln!(
+                out,
+                "    // AbsVQ grouped MoE contracts are lowered for CUDA and Metal GPU targets."
             );
         }
         ContractGeometry::TiledGemm { .. } => {

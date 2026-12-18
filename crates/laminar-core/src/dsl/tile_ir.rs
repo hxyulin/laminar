@@ -670,6 +670,9 @@ pub enum TileExpr {
     },
     /// CTA-wide arithmetic mean across the row/group width in `f32` (`reduce_sum(expr) / width`).
     Mean(Box<TileExpr>),
+    /// Warp/simdgroup 256-point orthonormal Fast Walsh-Hadamard Transform (`1/16 * H_256 * x`)
+    /// across a 32-lane × 8-element tile slice.
+    Fwht256(Box<TileExpr>),
     /// High-level expression macro alias (e.g. `rms_norm`, `rms_norm_1p`, `silu_mul`, `gated_add`,
     /// `unit_norm`, `softcap`), preserved for canonical `.lam` formatting and desugared before lowering.
     Macro {
@@ -773,6 +776,12 @@ impl TileExpr {
         Self::Mean(Box::new(expr))
     }
 
+    /// Helper for `Fwht256`.
+    #[must_use]
+    pub fn fwht256(expr: Self) -> Self {
+        Self::Fwht256(Box::new(expr))
+    }
+
     /// Helper for `rms_norm(x, w, eps)`.
     #[must_use]
     pub fn rms_norm(x: Self, w: Self, eps: Self) -> Self {
@@ -828,6 +837,10 @@ impl TileExpr {
     }
 
     /// Recursively desugars all [`Self::Macro`] nodes into primitive [`TileExpr`] operations.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Desugars all TileExpr and TileMacroOp variants into primitive SSA nodes."
+    )]
     #[must_use]
     pub fn desugar(&self) -> Self {
         match self {
@@ -861,6 +874,7 @@ impl TileExpr {
             Self::Fma { a, b, c } => Self::fma(a.desugar(), b.desugar(), c.desugar()),
             Self::Reduce { kind, expr } => Self::reduce(*kind, expr.desugar()),
             Self::Mean(expr) => Self::mean(expr.desugar()),
+            Self::Fwht256(expr) => Self::fwht256(expr.desugar()),
             Self::Macro { op, args } => {
                 let d: Vec<Self> = args.iter().map(Self::desugar).collect();
                 match (*op, d.as_slice()) {
@@ -940,7 +954,7 @@ impl TileExpr {
             Self::Macro { op, args } => {
                 op.introduces_reduction() || args.iter().any(Self::contains_reduction)
             }
-            Self::Unary { operand, .. } => operand.contains_reduction(),
+            Self::Unary { operand, .. } | Self::Fwht256(operand) => operand.contains_reduction(),
             Self::Binary { lhs, rhs, .. } => lhs.contains_reduction() || rhs.contains_reduction(),
             Self::Fma { a, b, c } => {
                 a.contains_reduction() || b.contains_reduction() || c.contains_reduction()
@@ -986,6 +1000,7 @@ impl TileExpr {
             }
             Self::Unary { operand, .. }
             | Self::Mean(operand)
+            | Self::Fwht256(operand)
             | Self::Reduce { expr: operand, .. } => {
                 operand.collect_read_buffers(out);
             }
@@ -1019,6 +1034,7 @@ impl TileExpr {
             }
             Self::Unary { operand, .. }
             | Self::Mean(operand)
+            | Self::Fwht256(operand)
             | Self::Reduce { expr: operand, .. } => {
                 operand.collect_vars(out);
             }
@@ -1062,6 +1078,7 @@ impl TileExpr {
             Self::LoadPtrTile { base, .. } => out.push(("", base)),
             Self::Unary { operand, .. }
             | Self::Mean(operand)
+            | Self::Fwht256(operand)
             | Self::Reduce { expr: operand, .. } => {
                 operand.collect_tile_bases(out);
             }
@@ -1315,6 +1332,56 @@ impl TileProgramSpec {
     #[must_use]
     pub fn has_reduction(&self) -> bool {
         self.count_reductions() > 0
+    }
+
+    /// Returns `true` if any statement contains a `Fwht256` warp/simd collective.
+    #[must_use]
+    pub fn has_fwht256(&self) -> bool {
+        fn expr_has_fwht(e: &TileExpr) -> bool {
+            match e {
+                TileExpr::Fwht256(_) => true,
+                TileExpr::Unary { operand, .. }
+                | TileExpr::Mean(operand)
+                | TileExpr::Reduce { expr: operand, .. } => expr_has_fwht(operand),
+                TileExpr::Binary { lhs, rhs, .. } => expr_has_fwht(lhs) || expr_has_fwht(rhs),
+                TileExpr::Fma { a, b, c } => {
+                    expr_has_fwht(a) || expr_has_fwht(b) || expr_has_fwht(c)
+                }
+                TileExpr::LoadScalarOpt { default, .. } => expr_has_fwht(default),
+                TileExpr::Select {
+                    cond,
+                    then_val,
+                    else_val,
+                } => expr_has_fwht(cond) || expr_has_fwht(then_val) || expr_has_fwht(else_val),
+                TileExpr::Macro { args, .. } => args.iter().any(expr_has_fwht),
+                TileExpr::LoadTile { .. }
+                | TileExpr::LoadPtrTile { .. }
+                | TileExpr::LoadScalar { .. }
+                | TileExpr::Param(_)
+                | TileExpr::Var(_)
+                | TileExpr::ConstF32(_)
+                | TileExpr::ConstI32(_) => false,
+            }
+        }
+        fn stmts_have_fwht(stmts: &[TileStmt]) -> bool {
+            stmts.iter().any(|s| match s {
+                TileStmt::Let { expr, .. } | TileStmt::Assign { expr, .. } => expr_has_fwht(expr),
+                TileStmt::Store { value, .. }
+                | TileStmt::StoreScalar { value, .. }
+                | TileStmt::StorePtrTile { value, .. } => expr_has_fwht(value),
+                TileStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => stmts_have_fwht(then_body) || stmts_have_fwht(else_body),
+                TileStmt::Once { body } | TileStmt::ForUnroll { body, .. } => stmts_have_fwht(body),
+                TileStmt::LetInt { .. }
+                | TileStmt::AssignInt { .. }
+                | TileStmt::StoreInt { .. }
+                | TileStmt::StorePtrInt { .. } => false,
+            })
+        }
+        stmts_have_fwht(&self.stmts)
     }
 
     /// Counts the total number of `Reduce` / `Mean` collective nodes in `stmts`.
@@ -2593,7 +2660,9 @@ impl TileProgramSpec {
     #[must_use]
     pub fn expr_value_kind(expr: &TileExpr, vars: &BTreeMap<String, ValueKind>) -> ValueKind {
         match expr {
-            TileExpr::LoadTile { .. } | TileExpr::LoadPtrTile { .. } => ValueKind::Tile,
+            TileExpr::LoadTile { .. }
+            | TileExpr::LoadPtrTile { .. }
+            | TileExpr::Fwht256(_) => ValueKind::Tile,
             TileExpr::LoadScalar { index, .. } => {
                 if index.uses_elem() {
                     ValueKind::Tile
@@ -3187,6 +3256,17 @@ fn validate_expr(
             );
             validate_expr(inner, buffers, scalars, domain, env, loop_vars, true)
         }
+        TileExpr::Fwht256(inner) => {
+            ensure!(
+                !inside_reduction,
+                "`fwht256` is not permitted inside a reduction expression"
+            );
+            ensure!(
+                !matches!(domain, TileDomain::ElementParallel { .. }),
+                "`fwht256` requires a `RowParallel`, `GroupRowParallel`, or `WarpRowParallel` domain with width 256"
+            );
+            validate_expr(inner, buffers, scalars, domain, env, loop_vars, false)
+        }
         TileExpr::Macro { op, args } => {
             ensure!(
                 args.len() == op.arity(),
@@ -3375,7 +3455,10 @@ fn lower_stmts_list(stmts: &[TileStmt], out: &mut Vec<TileStmt>, next_tmp: &mut 
 
 fn expr_uses_tile_value(expr: &TileExpr) -> bool {
     match expr {
-        TileExpr::LoadTile { .. } | TileExpr::LoadPtrTile { .. } | TileExpr::Var(_) => true,
+        TileExpr::LoadTile { .. }
+        | TileExpr::LoadPtrTile { .. }
+        | TileExpr::Var(_)
+        | TileExpr::Fwht256(_) => true,
         TileExpr::LoadScalar { index, .. } => index.uses_elem(),
         TileExpr::LoadScalarOpt { index, default, .. } => {
             index.uses_elem() || expr_uses_tile_value(default)
@@ -3455,6 +3538,9 @@ fn expand_macros_in_expr(
             TileExpr::reduce(*kind, expand_macros_in_expr(inner, hoisted, next_tmp))
         }
         TileExpr::Mean(inner) => TileExpr::mean(expand_macros_in_expr(inner, hoisted, next_tmp)),
+        TileExpr::Fwht256(inner) => {
+            TileExpr::fwht256(expand_macros_in_expr(inner, hoisted, next_tmp))
+        }
         TileExpr::Macro { op, args } => {
             let d: Vec<TileExpr> = args
                 .iter()
@@ -3603,6 +3689,17 @@ fn hoist_embedded_reductions(
                 name: tmp.clone(),
                 mutable: false,
                 expr: expr.clone(),
+            });
+            TileExpr::Var(tmp)
+        }
+        TileExpr::Fwht256(inner) => {
+            let lowered_inner = hoist_embedded_reductions(inner, hoisted, next_tmp);
+            let tmp = format!("__tile_fwht_{}", *next_tmp);
+            *next_tmp += 1;
+            hoisted.push(TileStmt::Let {
+                name: tmp.clone(),
+                mutable: false,
+                expr: TileExpr::fwht256(lowered_inner),
             });
             TileExpr::Var(tmp)
         }
@@ -3921,7 +4018,9 @@ fn count_expr_reductions(expr: &TileExpr) -> usize {
         TileExpr::Reduce { expr: inner, .. } | TileExpr::Mean(inner) => {
             1 + count_expr_reductions(inner)
         }
-        TileExpr::Unary { operand, .. } => count_expr_reductions(operand),
+        TileExpr::Unary { operand, .. } | TileExpr::Fwht256(operand) => {
+            count_expr_reductions(operand)
+        }
         TileExpr::Binary { lhs, rhs, .. } => {
             count_expr_reductions(lhs) + count_expr_reductions(rhs)
         }
@@ -4070,6 +4169,7 @@ fn collect_expr_ptr_tile_encodings(expr: &TileExpr, out: &mut Vec<QuantEncoding>
         }
         TileExpr::Unary { operand, .. }
         | TileExpr::Mean(operand)
+        | TileExpr::Fwht256(operand)
         | TileExpr::Reduce { expr: operand, .. } => collect_expr_ptr_tile_encodings(operand, out),
         TileExpr::Binary { lhs, rhs, .. } => {
             collect_expr_ptr_tile_encodings(lhs, out);

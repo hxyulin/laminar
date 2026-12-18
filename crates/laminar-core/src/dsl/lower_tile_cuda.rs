@@ -299,7 +299,8 @@ impl CudaLowerCtx<'_> {
         {
             let items = w_const / 32;
             if matches!(items, 1 | 2 | 4 | 8)
-                && self.all_tile_bases_statically_aligned(i64::try_from(items).unwrap_or(1))
+                && (self.all_tile_bases_statically_aligned(i64::try_from(items).unwrap_or(1))
+                    || (self.spec.has_fwht256() && items == 8))
             {
                 let _ = writeln!(out, "    constexpr int kWidth = {w_const};");
                 self.emit_single_pass_block(
@@ -344,7 +345,8 @@ impl CudaLowerCtx<'_> {
         {
             let items = w_const / self.threads;
             if matches!(items, 1 | 2 | 4 | 8)
-                && self.all_tile_bases_statically_aligned(i64::try_from(items).unwrap_or(1))
+                && (self.all_tile_bases_statically_aligned(i64::try_from(items).unwrap_or(1))
+                    || (self.spec.has_fwht256() && items == 8))
             {
                 let _ = writeln!(out, "    constexpr int kWidth = {w_const};");
                 if self.allow_grid_y_cols {
@@ -880,7 +882,51 @@ impl CudaLowerCtx<'_> {
                     }
                 }
 
-                // Emit scalar-only `Let` bindings (non-Tile) needed before the loop? No, keep inside or hoist uniform scalars.
+                // Hoist loop-invariant `LetInt` and immutable scalar `Let` bindings outside the loop
+                // so they are computed once per CTA and remain in scope across subsequent segments.
+                let mut hoisted_indices: BTreeSet<usize> = BTreeSet::new();
+                for (pi, st) in pre_stmts.iter().enumerate() {
+                    match st {
+                        TileStmt::LetInt {
+                            mutable: false,
+                            expr,
+                            ..
+                        } if !expr.uses_elem() && !expr.uses_loop_var() => {
+                            self.emit_single_stmt(
+                                out,
+                                indent,
+                                st,
+                                vec_elems,
+                                "0",
+                                "width_f",
+                                &mut red_id,
+                            );
+                            hoisted_indices.insert(pi);
+                        }
+                        TileStmt::Let {
+                            name,
+                            mutable: false,
+                            expr,
+                        } if self.kinds.get(name).copied().unwrap_or(ValueKind::Tile)
+                            == ValueKind::Scalar
+                            && !expr.contains_reduction() =>
+                        {
+                            self.emit_single_stmt(
+                                out,
+                                indent,
+                                st,
+                                vec_elems,
+                                "0",
+                                "width_f",
+                                &mut red_id,
+                            );
+                            scalar_vars_defined.insert(name.clone());
+                            hoisted_indices.insert(pi);
+                        }
+                        _ => {}
+                    }
+                }
+
                 let _ = writeln!(
                     out,
                     "{indent}for (int {iter_var} = {loop_init}; {iter_var} < {loop_limit}; {iter_var} += {loop_step}) {{"
@@ -904,7 +950,10 @@ impl CudaLowerCtx<'_> {
                 }
 
                 // Emit needed pre_stmts in this loop.
-                for st in pre_stmts {
+                for (pi, st) in pre_stmts.iter().enumerate() {
+                    if hoisted_indices.contains(&pi) {
+                        continue;
+                    }
                     let should_emit = match st {
                         TileStmt::Store { .. }
                         | TileStmt::StoreScalar { .. }
@@ -1422,6 +1471,58 @@ impl CudaLowerCtx<'_> {
                             let _ = writeln!(out, "{indent}}}");
                         }
                     }
+                    (TileExpr::Fwht256(inner), ValueKind::Tile) => {
+                        let _ = writeln!(out, "{indent}float {name}[{vec_elems}];");
+                        if vec_elems == 1 {
+                            let val_c = self.emit_elem_expr(inner, "0", vec_elems, vec_idx_expr);
+                            let _ = writeln!(out, "{indent}{name}[0] = {val_c};");
+                        } else {
+                            let _ = writeln!(out, "{indent}#pragma unroll");
+                            let _ = writeln!(
+                                out,
+                                "{indent}for (int _j = 0; _j < {vec_elems}; ++_j) {{"
+                            );
+                            let val_c = self.emit_elem_expr(inner, "_j", vec_elems, vec_idx_expr);
+                            let _ = writeln!(out, "{indent}    {name}[_j] = {val_c};");
+                            let _ = writeln!(out, "{indent}}}");
+                        }
+                        if vec_elems == 8 {
+                            let _ = writeln!(
+                                out,
+                                "{indent}{{\n\
+                                 {indent}    const uint32_t _fw_lane = static_cast<uint32_t>(tid) & 31u;\n\
+                                 {indent}    #pragma unroll\n\
+                                 {indent}    for (int _i = 0; _i < 8; _i += 2) {{\n\
+                                 {indent}        const float _a = {name}[_i], _b = {name}[_i + 1];\n\
+                                 {indent}        {name}[_i] = _a + _b; {name}[_i + 1] = _a - _b;\n\
+                                 {indent}    }}\n\
+                                 {indent}    #pragma unroll\n\
+                                 {indent}    for (int _i = 0; _i < 8; _i += 4) {{\n\
+                                 {indent}        const float _a0 = {name}[_i], _a1 = {name}[_i + 1];\n\
+                                 {indent}        const float _b0 = {name}[_i + 2], _b1 = {name}[_i + 3];\n\
+                                 {indent}        {name}[_i] = _a0 + _b0; {name}[_i + 1] = _a1 + _b1;\n\
+                                 {indent}        {name}[_i + 2] = _a0 - _b0; {name}[_i + 3] = _a1 - _b1;\n\
+                                 {indent}    }}\n\
+                                 {indent}    #pragma unroll\n\
+                                 {indent}    for (int _i = 0; _i < 4; ++_i) {{\n\
+                                 {indent}        const float _a = {name}[_i], _b = {name}[_i + 4];\n\
+                                 {indent}        {name}[_i] = _a + _b; {name}[_i + 4] = _a - _b;\n\
+                                 {indent}    }}\n\
+                                 {indent}    #pragma unroll\n\
+                                 {indent}    for (uint32_t _bit = 1u; _bit <= 16u; _bit <<= 1u) {{\n\
+                                 {indent}        const bool _lo = ((_fw_lane & _bit) == 0u);\n\
+                                 {indent}        #pragma unroll\n\
+                                 {indent}        for (int _i = 0; _i < 8; ++_i) {{\n\
+                                 {indent}            const float _o = __shfl_xor_sync(0xffffffffu, {name}[_i], static_cast<int>(_bit));\n\
+                                 {indent}            {name}[_i] = _lo ? ({name}[_i] + _o) : (_o - {name}[_i]);\n\
+                                 {indent}        }}\n\
+                                 {indent}    }}\n\
+                                 {indent}    #pragma unroll\n\
+                                 {indent}    for (int _i = 0; _i < 8; ++_i) {name}[_i] *= 0.0625f;\n\
+                                 {indent}}}"
+                            );
+                        }
+                    }
                     (_, ValueKind::Tile) => {
                         let _ = writeln!(out, "{indent}float {name}[{vec_elems}];");
                         if vec_elems == 1 {
@@ -1925,6 +2026,18 @@ impl CudaLowerCtx<'_> {
                     );
                 }
             }
+            (QuantEncoding::F32, 8) => {
+                let _ = writeln!(
+                    out,
+                    "{indent}const float4* {dst_name}_p = reinterpret_cast<const float4*>({buf} + static_cast<uint64_t>({base_c}) + static_cast<uint64_t>({vec_idx_expr}) * 8ull);"
+                );
+                let _ = writeln!(out, "{indent}const float4 {dst_name}_lo = {dst_name}_p[0];");
+                let _ = writeln!(out, "{indent}const float4 {dst_name}_hi = {dst_name}_p[1];");
+                let _ = writeln!(
+                    out,
+                    "{indent}float {dst_name}[8] = {{{dst_name}_lo.x, {dst_name}_lo.y, {dst_name}_lo.z, {dst_name}_lo.w, {dst_name}_hi.x, {dst_name}_hi.y, {dst_name}_hi.z, {dst_name}_hi.w}};"
+                );
+            }
             (QuantEncoding::F32, 4) => {
                 let _ = writeln!(
                     out,
@@ -1991,6 +2104,7 @@ impl CudaLowerCtx<'_> {
 
     #[expect(
         clippy::too_many_arguments,
+        clippy::too_many_lines,
         reason = "Emits vectorized or scalar tile store (Assign or AddAssign) from float registers."
     )]
     fn emit_store_tile(
@@ -2070,6 +2184,20 @@ impl CudaLowerCtx<'_> {
                 let _ = writeln!(
                     out,
                     "{ind}reinterpret_cast<uint2*>({buf} + static_cast<uint64_t>({base_c}))[{vec_idx_expr}] = _out_q;"
+                );
+            }
+            (QuantEncoding::F32, 8) => {
+                let _ = writeln!(
+                    out,
+                    "{ind}float4* _dst_f4 = reinterpret_cast<float4*>({buf} + static_cast<uint64_t>({base_c}) + static_cast<uint64_t>({vec_idx_expr}) * 8ull);"
+                );
+                let _ = writeln!(
+                    out,
+                    "{ind}_dst_f4[0] = make_float4(_st[0], _st[1], _st[2], _st[3]);"
+                );
+                let _ = writeln!(
+                    out,
+                    "{ind}_dst_f4[1] = make_float4(_st[4], _st[5], _st[6], _st[7]);"
                 );
             }
             (QuantEncoding::F32, 4) => {
@@ -2411,6 +2539,7 @@ impl CudaLowerCtx<'_> {
             | TileExpr::LoadPtrTile { .. }
             | TileExpr::Reduce { .. }
             | TileExpr::Mean(_)
+            | TileExpr::Fwht256(_)
             | TileExpr::Macro { .. } => "0.0f".to_owned(),
         }
     }
@@ -2527,9 +2656,10 @@ impl CudaLowerCtx<'_> {
                 self.emit_elem_expr(b, j_expr, vec_elems, vec_idx_expr),
                 self.emit_elem_expr(c, j_expr, vec_elems, vec_idx_expr)
             ),
-            TileExpr::Reduce { .. } | TileExpr::Mean(_) | TileExpr::Macro { .. } => {
-                "0.0f".to_owned()
-            }
+            TileExpr::Reduce { .. }
+            | TileExpr::Mean(_)
+            | TileExpr::Fwht256(_)
+            | TileExpr::Macro { .. } => "0.0f".to_owned(),
         }
     }
 }
@@ -2569,6 +2699,7 @@ fn extract_reductions(
             });
             TileExpr::Var(format!("_red_{id}"))
         }
+        TileExpr::Fwht256(inner) => TileExpr::fwht256(extract_reductions(inner, out, next_id)),
         TileExpr::Unary { op, operand } => TileExpr::Unary {
             op: *op,
             operand: Box::new(extract_reductions(operand, out, next_id)),

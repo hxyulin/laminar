@@ -967,7 +967,19 @@ fn build_synthetic_metal_launch(
                     hidden,
                     intermediate,
                     top_k,
+                }
+                | ContractGeometry::GroupedMoeAbsVqW2Combine {
+                    hidden,
+                    intermediate,
+                    top_k,
+                    ..
                 } => (hidden, hidden, intermediate, top_k),
+                ContractGeometry::GroupedMoeAbsVqW1 {
+                    hidden,
+                    intermediate,
+                    top_k,
+                    ..
+                } => (intermediate, intermediate, hidden, top_k),
                 ContractGeometry::TiledGemm { m, n, k } => (m.min(64), n, k, 1usize),
             };
             let experts = top_k_dim.max(8);
@@ -999,14 +1011,29 @@ fn build_synthetic_metal_launch(
                                     intermediate,
                                     top_k,
                                     ..
+                                }
+                                | ContractGeometry::GroupedMoeAbsVqW1 {
+                                    intermediate,
+                                    top_k,
+                                    ..
                                 } => top_k * intermediate,
                                 ContractGeometry::TiledGemm { .. } => m_dim * n_dim,
                                 _ => m_dim,
                             };
                             (elems * eb).max(256)
-                        } else if lower == "x" || lower == "mid" || lower == "a" {
+                        } else if lower == "x"
+                            || lower == "mid"
+                            || lower == "a"
+                            || lower == "latent_rot"
+                            || lower == "hidden_rot"
+                        {
                             let elems = match spec.geometry {
                                 ContractGeometry::GroupedMoeDownCombine {
+                                    intermediate,
+                                    top_k,
+                                    ..
+                                }
+                                | ContractGeometry::GroupedMoeAbsVqW2Combine {
                                     intermediate,
                                     top_k,
                                     ..
@@ -1021,14 +1048,22 @@ fn build_synthetic_metal_launch(
                         {
                             let rows = match spec.geometry {
                                 ContractGeometry::GroupedMoeGateUp { .. }
-                                | ContractGeometry::GroupedMoeDownCombine { .. } => experts * m_dim,
+                                | ContractGeometry::GroupedMoeDownCombine { .. }
+                                | ContractGeometry::GroupedMoeAbsVqW1 { .. }
+                                | ContractGeometry::GroupedMoeAbsVqW2Combine { .. } => {
+                                    experts * m_dim
+                                }
                                 _ => m_dim,
                             };
                             (rows * 4).max(256)
                         } else if lower.ends_with("_s") || lower.contains("scale") {
                             let rows = match spec.geometry {
                                 ContractGeometry::GroupedMoeGateUp { .. }
-                                | ContractGeometry::GroupedMoeDownCombine { .. } => experts * m_dim,
+                                | ContractGeometry::GroupedMoeDownCombine { .. }
+                                | ContractGeometry::GroupedMoeAbsVqW1 { .. }
+                                | ContractGeometry::GroupedMoeAbsVqW2Combine { .. } => {
+                                    experts * m_dim
+                                }
                                 _ => m_dim,
                             };
                             (rows * k_dim.div_ceil(16) * eb.max(2)).max(256)
@@ -1038,7 +1073,11 @@ fn build_synthetic_metal_launch(
                             // Weight matrix buffer
                             let rows = match spec.geometry {
                                 ContractGeometry::GroupedMoeGateUp { .. }
-                                | ContractGeometry::GroupedMoeDownCombine { .. } => experts * m_dim,
+                                | ContractGeometry::GroupedMoeDownCombine { .. }
+                                | ContractGeometry::GroupedMoeAbsVqW1 { .. }
+                                | ContractGeometry::GroupedMoeAbsVqW2Combine { .. } => {
+                                    experts * m_dim
+                                }
                                 ContractGeometry::TiledGemm { .. } => n_dim,
                                 ContractGeometry::DenseGemv { .. } => m_dim,
                             };
@@ -1102,7 +1141,26 @@ fn build_synthetic_metal_launch(
                                     } => intermediate,
                                     _ => m_dim,
                                 },
-                                "top_k" => top_k_dim,
+                                "topk" | "top_k" => top_k_dim,
+                                "num_tokens" => 1,
+                                "latent_dim" => match spec.geometry {
+                                    ContractGeometry::GroupedMoeAbsVqW1 { hidden, .. }
+                                    | ContractGeometry::GroupedMoeAbsVqW2Combine {
+                                        hidden, ..
+                                    } => hidden,
+                                    _ => k_dim,
+                                },
+                                "hidden_dim" => match spec.geometry {
+                                    ContractGeometry::GroupedMoeAbsVqW1 {
+                                        intermediate, ..
+                                    }
+                                    | ContractGeometry::GroupedMoeAbsVqW2Combine {
+                                        intermediate,
+                                        ..
+                                    } => intermediate,
+                                    _ => m_dim,
+                                },
+                                "group_shift" => 6,
                                 _ => 1,
                             };
                             params.extend_from_slice(&(val as u32).to_le_bytes());
@@ -1426,9 +1484,10 @@ fn metal_autotune_candidates(
             let rps_opts: &[u32] = match spec.geometry {
                 ContractGeometry::DenseGemv { .. }
                 | ContractGeometry::GroupedMoeDownCombine { .. } => &[1, 2, 4],
-                ContractGeometry::GroupedMoeGateUp { .. } | ContractGeometry::TiledGemm { .. } => {
-                    &[1]
-                }
+                ContractGeometry::GroupedMoeGateUp { .. }
+                | ContractGeometry::GroupedMoeAbsVqW1 { .. }
+                | ContractGeometry::GroupedMoeAbsVqW2Combine { .. }
+                | ContractGeometry::TiledGemm { .. } => &[1],
             };
             for &threads in &[64u32, 128, 256] {
                 for &rps in rps_opts {

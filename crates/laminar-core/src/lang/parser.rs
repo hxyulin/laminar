@@ -4919,6 +4919,11 @@ impl Parser {
                                 self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
                             TileExpr::mean(inner)
                         }
+                        "fwht256" => {
+                            let inner =
+                                self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                            TileExpr::fwht256(inner)
+                        }
                         other => {
                             return Err(ParseError::new(
                                 tok.span,
@@ -4966,6 +4971,7 @@ impl Parser {
         let mut act_enc: Option<QuantEncoding> = None;
         let mut out_enc: Option<QuantEncoding> = None;
         let mut round_expert: Option<QuantEncoding> = None;
+        let mut absvq_variant: Option<crate::dsl::AbsVqVariant> = None;
 
         while !self.at(&TokenKind::RParen) {
             let (field, fspan) = self.expect_ident("contract parameter name")?;
@@ -4982,6 +4988,18 @@ impl Parser {
                     fspan,
                 )?,
                 "top_k" => set_once(&mut top_k, self.expect_usize("top_k")?, "top_k", fspan)?,
+                "variant" => {
+                    let (vkw, vspan) = self.expect_ident(
+                        "AbsVQ variant (`absvq_4d256`, `absvq_8d16`, or `absvq_256`)",
+                    )?;
+                    let parsed = crate::dsl::AbsVqVariant::from_keyword(&vkw).ok_or_else(|| {
+                        ParseError::new(
+                            vspan,
+                            format!("unknown AbsVQ variant `{vkw}`; expected `absvq_4d256`, `absvq_8d16`, or `absvq_256`"),
+                        )
+                    })?;
+                    set_once(&mut absvq_variant, parsed, "variant", fspan)?;
+                }
                 "weight" => set_once(&mut weight_enc, self.expect_encoding()?, "weight", fspan)?,
                 "act" => set_once(&mut act_enc, self.expect_encoding()?, "act", fspan)?,
                 "out" => set_once(&mut out_enc, self.expect_encoding()?, "out", fspan)?,
@@ -5041,6 +5059,53 @@ impl Parser {
                     geom_span,
                 )?,
             },
+            "grouped_moe_absvq_w1" => ContractGeometry::GroupedMoeAbsVqW1 {
+                hidden: require_field(
+                    hidden,
+                    "hidden",
+                    "contract grouped_moe_absvq_w1",
+                    geom_span,
+                )?,
+                intermediate: require_field(
+                    intermediate,
+                    "intermediate",
+                    "contract grouped_moe_absvq_w1",
+                    geom_span,
+                )?,
+                top_k: require_field(top_k, "top_k", "contract grouped_moe_absvq_w1", geom_span)?,
+                variant: require_field(
+                    absvq_variant,
+                    "variant",
+                    "contract grouped_moe_absvq_w1",
+                    geom_span,
+                )?,
+            },
+            "grouped_moe_absvq_w2_combine" => ContractGeometry::GroupedMoeAbsVqW2Combine {
+                hidden: require_field(
+                    hidden,
+                    "hidden",
+                    "contract grouped_moe_absvq_w2_combine",
+                    geom_span,
+                )?,
+                intermediate: require_field(
+                    intermediate,
+                    "intermediate",
+                    "contract grouped_moe_absvq_w2_combine",
+                    geom_span,
+                )?,
+                top_k: require_field(
+                    top_k,
+                    "top_k",
+                    "contract grouped_moe_absvq_w2_combine",
+                    geom_span,
+                )?,
+                variant: require_field(
+                    absvq_variant,
+                    "variant",
+                    "contract grouped_moe_absvq_w2_combine",
+                    geom_span,
+                )?,
+            },
             "tiled_gemm" => ContractGeometry::TiledGemm {
                 m: require_field(m, "m", "contract tiled_gemm", geom_span)?,
                 n: require_field(n, "n", "contract tiled_gemm", geom_span)?,
@@ -5050,13 +5115,19 @@ impl Parser {
                 return Err(ParseError::new(
                     geom_span,
                     format!(
-                        "unknown contract geometry `{other}`; expected `dense_gemv`, `grouped_moe_gate_up`, `grouped_moe_down_combine`, or `tiled_gemm`"
+                        "unknown contract geometry `{other}`; expected `dense_gemv`, `grouped_moe_gate_up`, `grouped_moe_down_combine`, `grouped_moe_absvq_w1`, `grouped_moe_absvq_w2_combine`, or `tiled_gemm`"
                     ),
                 ));
             }
         };
 
-        let weight_enc = require_field(weight_enc, "weight", "contract", geom_span)?;
+        let weight_enc = match geometry {
+            ContractGeometry::GroupedMoeAbsVqW1 { variant, .. }
+            | ContractGeometry::GroupedMoeAbsVqW2Combine { variant, .. } => {
+                weight_enc.unwrap_or_else(|| variant.payload_encoding())
+            }
+            _ => require_field(weight_enc, "weight", "contract", geom_span)?,
+        };
         let act_enc = act_enc.unwrap_or(QuantEncoding::Bf16);
         let out_enc = out_enc.unwrap_or(QuantEncoding::Bf16);
 

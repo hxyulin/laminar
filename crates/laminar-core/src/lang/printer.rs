@@ -1487,13 +1487,36 @@ fn write_contract_body(out: &mut String, contract: &ContractSpec) {
             let _ = writeln!(out, "        intermediate = {intermediate},");
             let _ = writeln!(out, "        top_k = {top_k},");
         }
+        ContractGeometry::GroupedMoeAbsVqW1 {
+            hidden,
+            intermediate,
+            top_k,
+            variant,
+        }
+        | ContractGeometry::GroupedMoeAbsVqW2Combine {
+            hidden,
+            intermediate,
+            top_k,
+            variant,
+        } => {
+            let _ = writeln!(out, "        hidden = {hidden},");
+            let _ = writeln!(out, "        intermediate = {intermediate},");
+            let _ = writeln!(out, "        top_k = {top_k},");
+            let _ = writeln!(out, "        variant = {},", variant.keyword());
+        }
         ContractGeometry::TiledGemm { m, n, k } => {
             let _ = writeln!(out, "        m = {m},");
             let _ = writeln!(out, "        n = {n},");
             let _ = writeln!(out, "        k = {k},");
         }
     }
-    let _ = writeln!(out, "        weight = {},", contract.weight_enc);
+    if !matches!(
+        contract.geometry,
+        ContractGeometry::GroupedMoeAbsVqW1 { .. }
+            | ContractGeometry::GroupedMoeAbsVqW2Combine { .. }
+    ) {
+        let _ = writeln!(out, "        weight = {},", contract.weight_enc);
+    }
     let _ = writeln!(out, "        act = {},", contract.act_enc);
     let _ = writeln!(out, "        out = {},", contract.out_enc);
     if let Some(re) = contract.round_expert {
@@ -2199,6 +2222,7 @@ fn format_tile_expr(expr: &TileExpr, parent_prec: u8) -> String {
             (4, format!("{fname}({})", format_tile_expr(inner, 0)))
         }
         TileExpr::Mean(inner) => (4, format!("mean({})", format_tile_expr(inner, 0))),
+        TileExpr::Fwht256(inner) => (4, format!("fwht256({})", format_tile_expr(inner, 0))),
         TileExpr::Macro { op, args } => {
             let formatted_args: Vec<String> = args.iter().map(|a| format_tile_expr(a, 0)).collect();
             (4, format!("{}({})", op.name(), formatted_args.join(", ")))

@@ -565,7 +565,7 @@ fn validate_scan_epilogue(
             }
             Ok(())
         }
-        TileExpr::Reduce { .. } | TileExpr::Mean(_) => {
+        TileExpr::Reduce { .. } | TileExpr::Mean(_) | TileExpr::Fwht256(_) => {
             bail!("scan epilogue cannot contain CTA-wide reductions")
         }
     }

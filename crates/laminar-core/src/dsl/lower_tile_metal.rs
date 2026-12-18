@@ -198,7 +198,8 @@ impl MetalLowerCtx<'_> {
         {
             let items = w_const / self.threads;
             if matches!(items, 1 | 2 | 4 | 8)
-                && self.all_tile_bases_statically_aligned(i64::try_from(items).unwrap_or(1))
+                && (self.all_tile_bases_statically_aligned(i64::try_from(items).unwrap_or(1))
+                    || (self.spec.has_fwht256() && items == 8))
             {
                 let _ = writeln!(out, "    constexpr int kWidth = {w_const};");
                 let mut red_id = 0usize;
@@ -452,6 +453,51 @@ impl MetalLowerCtx<'_> {
                     }
                 }
 
+                // Hoist loop-invariant `LetInt` and immutable scalar `Let` bindings outside the loop
+                // so they are computed once per threadgroup and stay in scope across later segments.
+                let mut hoisted_indices: BTreeSet<usize> = BTreeSet::new();
+                for (pi, st) in pre_stmts.iter().enumerate() {
+                    match st {
+                        TileStmt::LetInt {
+                            mutable: false,
+                            expr,
+                            ..
+                        } if !expr.uses_elem() && !expr.uses_loop_var() => {
+                            self.emit_single_stmt(
+                                out,
+                                indent,
+                                st,
+                                vec_elems,
+                                "0",
+                                "width_f",
+                                &mut red_id,
+                            );
+                            hoisted_indices.insert(pi);
+                        }
+                        TileStmt::Let {
+                            name,
+                            mutable: false,
+                            expr,
+                        } if self.kinds.get(name).copied().unwrap_or(ValueKind::Tile)
+                            == ValueKind::Scalar
+                            && !expr.contains_reduction() =>
+                        {
+                            self.emit_single_stmt(
+                                out,
+                                indent,
+                                st,
+                                vec_elems,
+                                "0",
+                                "width_f",
+                                &mut red_id,
+                            );
+                            scalar_vars_defined.insert(name.clone());
+                            hoisted_indices.insert(pi);
+                        }
+                        _ => {}
+                    }
+                }
+
                 let (m_init, m_step) = if self.is_warp_domain {
                     ("lane", "32")
                 } else {
@@ -472,7 +518,10 @@ impl MetalLowerCtx<'_> {
                     vec_elems,
                     iter_var,
                 );
-                for st in pre_stmts {
+                for (pi, st) in pre_stmts.iter().enumerate() {
+                    if hoisted_indices.contains(&pi) {
+                        continue;
+                    }
                     let should_emit = match st {
                         TileStmt::Store { .. }
                         | TileStmt::StoreScalar { .. }
@@ -749,6 +798,51 @@ impl MetalLowerCtx<'_> {
                                 &base_m,
                                 vec_elems,
                                 vec_idx_expr,
+                            );
+                        }
+                    }
+                    (TileExpr::Fwht256(inner), ValueKind::Tile) => {
+                        let _ = writeln!(out, "{indent}float {name}[{vec_elems}];");
+                        if vec_elems == 1 {
+                            let val_m = self.emit_elem_expr(inner, "0", vec_elems, vec_idx_expr);
+                            let _ = writeln!(out, "{indent}{name}[0] = {val_m};");
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "{indent}for (int _j = 0; _j < {vec_elems}; ++_j) {{"
+                            );
+                            let val_m = self.emit_elem_expr(inner, "_j", vec_elems, vec_idx_expr);
+                            let _ = writeln!(out, "{indent}    {name}[_j] = {val_m};");
+                            let _ = writeln!(out, "{indent}}}");
+                        }
+                        if vec_elems == 8 {
+                            let _ = writeln!(
+                                out,
+                                "{indent}{{\n\
+                                 {indent}    const uint _fw_lane = tid & 31u;\n\
+                                 {indent}    for (int _i = 0; _i < 8; _i += 2) {{\n\
+                                 {indent}        float _a = {name}[_i], _b = {name}[_i + 1];\n\
+                                 {indent}        {name}[_i] = _a + _b; {name}[_i + 1] = _a - _b;\n\
+                                 {indent}    }}\n\
+                                 {indent}    for (int _i = 0; _i < 8; _i += 4) {{\n\
+                                 {indent}        float _a0 = {name}[_i], _a1 = {name}[_i + 1];\n\
+                                 {indent}        float _b0 = {name}[_i + 2], _b1 = {name}[_i + 3];\n\
+                                 {indent}        {name}[_i] = _a0 + _b0; {name}[_i + 1] = _a1 + _b1;\n\
+                                 {indent}        {name}[_i + 2] = _a0 - _b0; {name}[_i + 3] = _a1 - _b1;\n\
+                                 {indent}    }}\n\
+                                 {indent}    for (int _i = 0; _i < 4; ++_i) {{\n\
+                                 {indent}        float _a = {name}[_i], _b = {name}[_i + 4];\n\
+                                 {indent}        {name}[_i] = _a + _b; {name}[_i + 4] = _a - _b;\n\
+                                 {indent}    }}\n\
+                                 {indent}    for (uint _bit = 1u; _bit <= 16u; _bit <<= 1u) {{\n\
+                                 {indent}        bool _lo = ((_fw_lane & _bit) == 0u);\n\
+                                 {indent}        for (int _i = 0; _i < 8; ++_i) {{\n\
+                                 {indent}            float _o = simd_shuffle_xor({name}[_i], ushort(_bit));\n\
+                                 {indent}            {name}[_i] = _lo ? ({name}[_i] + _o) : (_o - {name}[_i]);\n\
+                                 {indent}        }}\n\
+                                 {indent}    }}\n\
+                                 {indent}    for (int _i = 0; _i < 8; ++_i) {name}[_i] *= 0.0625f;\n\
+                                 {indent}}}"
                             );
                         }
                     }
@@ -1106,18 +1200,26 @@ impl MetalLowerCtx<'_> {
                 );
             }
             (_, 1) => {
-                let _ = writeln!(
-                    out,
-                    "{indent}float {dst_name}[1] = {{float({buf}[ulong({base_m}) + ulong({vec_idx_expr})])}};"
-                );
+                let raw = format!("{buf}[ulong({base_m}) + ulong({vec_idx_expr})]");
+                let conv = if enc == QuantEncoding::Fp8E4m3 {
+                    format!("e4m3_to_f32({raw})")
+                } else {
+                    format!("float({raw})")
+                };
+                let _ = writeln!(out, "{indent}float {dst_name}[1] = {{{conv}}};");
             }
             _ => {
                 let _ = writeln!(out, "{indent}float {dst_name}[{vec_elems}];");
                 let _ = writeln!(out, "{indent}for (int _j = 0; _j < {vec_elems}; ++_j) {{");
-                let _ = writeln!(
-                    out,
-                    "{indent}    {dst_name}[_j] = float({buf}[ulong({base_m}) + ulong({vec_idx_expr}) * {vec_elems}ul + ulong(_j)]);"
+                let raw = format!(
+                    "{buf}[ulong({base_m}) + ulong({vec_idx_expr}) * {vec_elems}ul + ulong(_j)]"
                 );
+                let conv = if enc == QuantEncoding::Fp8E4m3 {
+                    format!("e4m3_to_f32({raw})")
+                } else {
+                    format!("float({raw})")
+                };
+                let _ = writeln!(out, "{indent}    {dst_name}[_j] = {conv};");
                 let _ = writeln!(out, "{indent}}}");
             }
         }
@@ -1188,16 +1290,26 @@ impl MetalLowerCtx<'_> {
                 );
             }
             (_, 1) => {
+                let conv = if enc == QuantEncoding::Fp8E4m3 {
+                    "f32_to_fp8_e4m3_bits(_st[0])".to_owned()
+                } else {
+                    format!("{m_ty}(_st[0])")
+                };
                 let _ = writeln!(
                     out,
-                    "{ind}{buf}[ulong({base_m}) + ulong({vec_idx_expr})] = {m_ty}(_st[0]);"
+                    "{ind}{buf}[ulong({base_m}) + ulong({vec_idx_expr})] = {conv};"
                 );
             }
             _ => {
                 let _ = writeln!(out, "{ind}for (int _j = 0; _j < {vec_elems}; ++_j) {{");
+                let conv = if enc == QuantEncoding::Fp8E4m3 {
+                    "f32_to_fp8_e4m3_bits(_st[_j])".to_owned()
+                } else {
+                    format!("{m_ty}(_st[_j])")
+                };
                 let _ = writeln!(
                     out,
-                    "{ind}    {buf}[ulong({base_m}) + ulong({vec_idx_expr}) * {vec_elems}ul + ulong(_j)] = {m_ty}(_st[_j]);"
+                    "{ind}    {buf}[ulong({base_m}) + ulong({vec_idx_expr}) * {vec_elems}ul + ulong(_j)] = {conv};"
                 );
                 let _ = writeln!(out, "{ind}}}");
             }
@@ -1371,11 +1483,21 @@ impl MetalLowerCtx<'_> {
         let target = format!("{buf}[ulong({idx_m})]");
         match op {
             TileStoreOp::Assign => {
-                let _ = writeln!(out, "{inner_ind}{target} = {m_ty}({rhs_m});");
+                let conv = if enc == QuantEncoding::Fp8E4m3 {
+                    format!("f32_to_fp8_e4m3_bits({rhs_m})")
+                } else {
+                    format!("{m_ty}({rhs_m})")
+                };
+                let _ = writeln!(out, "{inner_ind}{target} = {conv};");
             }
             TileStoreOp::AddAssign => {
                 if enc == QuantEncoding::F32 {
                     let _ = writeln!(out, "{inner_ind}{target} += {rhs_m};");
+                } else if enc == QuantEncoding::Fp8E4m3 {
+                    let _ = writeln!(
+                        out,
+                        "{inner_ind}{target} = f32_to_fp8_e4m3_bits(e4m3_to_f32({target}) + ({rhs_m}));"
+                    );
                 } else {
                     let _ = writeln!(
                         out,
@@ -1440,6 +1562,7 @@ impl MetalLowerCtx<'_> {
             | TileExpr::LoadPtrTile { .. }
             | TileExpr::Reduce { .. }
             | TileExpr::Mean(_)
+            | TileExpr::Fwht256(_)
             | TileExpr::Macro { .. } => "0.0f".to_owned(),
         }
     }
@@ -1542,9 +1665,10 @@ impl MetalLowerCtx<'_> {
                 self.emit_elem_expr(b, j_expr, vec_elems, vec_idx_expr),
                 self.emit_elem_expr(c, j_expr, vec_elems, vec_idx_expr)
             ),
-            TileExpr::Reduce { .. } | TileExpr::Mean(_) | TileExpr::Macro { .. } => {
-                "0.0f".to_owned()
-            }
+            TileExpr::Reduce { .. }
+            | TileExpr::Mean(_)
+            | TileExpr::Fwht256(_)
+            | TileExpr::Macro { .. } => "0.0f".to_owned(),
         }
     }
 
@@ -1768,6 +1892,7 @@ fn extract_reductions(
             });
             TileExpr::Var(format!("_red_{id}"))
         }
+        TileExpr::Fwht256(inner) => TileExpr::fwht256(extract_reductions(inner, out, next_id)),
         TileExpr::Unary { op, operand } => TileExpr::Unary {
             op: *op,
             operand: Box::new(extract_reductions(operand, out, next_id)),

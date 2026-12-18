@@ -514,7 +514,7 @@ fn validate_epilogue_expr(
             }
             Ok(())
         }
-        TileExpr::Reduce { .. } | TileExpr::Mean(_) => {
+        TileExpr::Reduce { .. } | TileExpr::Mean(_) | TileExpr::Fwht256(_) => {
             bail!("tiled_gemm epilogue cannot contain CTA-wide reductions")
         }
     }
