@@ -12,9 +12,13 @@ pub mod cuda;
 pub mod dlpack;
 pub mod dynlib;
 pub mod ffi;
+pub mod level_zero;
 pub mod metal;
 pub mod metal_tools;
 pub mod parity;
+pub mod vision_onnx_l0;
+pub mod vision_session_l0;
+pub mod vulkan;
 
 pub use allocator::{BufferHandle, DeviceAllocator, HostBufferAllocator};
 pub use audit::{
@@ -45,6 +49,11 @@ pub use dlpack::{
     DLDataType, DLDevice, DLDeviceType, DLManagedTensor, DLTensor, consume_dlpack_cpu,
     into_dlpack_cpu,
 };
+pub use level_zero::{
+    LevelZeroArg, LevelZeroBuffer, LevelZeroDeviceInfo, LevelZeroGraph, LevelZeroGraphBuilder,
+    LevelZeroImmediateList, LevelZeroKernel, LevelZeroModule, LevelZeroRuntime,
+    compile_opencl_cached, compile_opencl_to_spirv, find_opencl_spirv_compiler,
+};
 pub use metal::{MetalBuffer, MetalLibrary, MetalPipeline, MetalPipelineStats, MetalRuntime};
 pub use metal_tools::{
     APPLE_GPU_MAX_TG_MEM_BYTES, MetalAuditReport, audit_metal_candidates, audit_metal_program,
@@ -54,4 +63,17 @@ pub use parity::{
     BlockSample, BufferParityMetrics, CustomBlockQuant, CustomNumberFormat, Hint4XlBlockQuant,
     NumberFormat, ParityReport, ParityTolerance, QuantRole, ScaleTransform, TensorFormat,
     TestInputSuite, compare_buffers, synthesize_buffer, synthesize_buffer_for_role,
+};
+pub use vision_onnx_l0::{
+    OnnxGraph, OnnxNode, OnnxTensor, YoloHeadKind, YoloL0Executor, YoloL0GraphStats,
+    compile_yolo_onnx_l0, parse_onnx_bytes, parse_onnx_file,
+};
+pub use vision_session_l0::{
+    BgrToNv12L0Session, KeypointHeadKind, KeypointRefinerL0Config, KeypointRefinerL0Session,
+    KeypointRefinerL0Stats, KeypointRefinerOutput,
+};
+pub use vulkan::{
+    VulkanBuffer, VulkanDeviceInfo, VulkanGraph, VulkanGraphBuilder, VulkanPipeline, VulkanRuntime,
+    compile_glsl_cached, compile_glsl_to_spirv, find_glslang_validator, find_glslc, find_spirv_val,
+    validate_spirv,
 };

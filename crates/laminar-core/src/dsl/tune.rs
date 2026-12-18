@@ -29,6 +29,7 @@ pub const KNOWN_TARGET_PROPS: &[&str] = &[
     "cp_async",
     "tma",
     "unified_memory",
+    "cooperative_matrix",
     "arch",
     "id",
 ];
@@ -566,6 +567,7 @@ pub fn lookup_target_prop(target: &TargetSpec, prop: &str) -> anyhow::Result<Tun
         "cp_async" => Ok(TuneValue::Bool(target.cp_async)),
         "tma" => Ok(TuneValue::Bool(target.tma)),
         "unified_memory" => Ok(TuneValue::Bool(target.unified_memory)),
+        "cooperative_matrix" => Ok(TuneValue::Bool(target.cooperative_matrix)),
         "arch" => Ok(TuneValue::Ident(target.arch.as_str().to_owned())),
         "id" => Ok(TuneValue::Ident(target.id.clone())),
         other => bail!(

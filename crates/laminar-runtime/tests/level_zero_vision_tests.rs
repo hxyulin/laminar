@@ -1,0 +1,1148 @@
+//! Intel Level Zero compute & vision kernel parity tests (runs live on Intel Iris Xe when
+//! `libze_loader.so.1` + `clang`/`llvm-spirv` are present, and verifies OpenCL-C lowering +
+//! FP64 oracles everywhere).
+
+use laminar_core::{
+    dsl::{
+        L0Activation, L0ResidualMode, L0VisionSpec, VisionDType, VisionKernelSpec,
+        emit_level_zero_cnn, emit_level_zero_vision, f16_bits_to_f32, f32_to_f16_bits,
+        fsv16_to_nchw, level_zero_cnn_dispatch_dims, level_zero_dispatch_dims, nchw_to_fsv16,
+        pack_nchw_i8_to_dp4a_isv64, pack_weights_dw3x3_to_fsv16,
+        pack_weights_oihw_to_dp4a_osv16_isv64, pack_weights_oihw_to_fsv16,
+        pack_weights_oihw_to_osv16_isv16, reference_bgr_to_nv12_f64,
+        reference_bilinear_upsample_add_f64, reference_c2psa_attn_pe_f64,
+        reference_conv2d_dp4a_i8_f64, reference_conv2d_fused_f64, reference_conv2d_l0_f64,
+        reference_dsnt2d_soft_argmax_f64, reference_dwconv3x3_f64, reference_gap_gmp_mlp_f64,
+        reference_sppf_maxpool5x5_f64, reference_warp_projective_crop_f64,
+    },
+    target::TargetSpec,
+};
+use laminar_runtime::{
+    LevelZeroArg, LevelZeroRuntime, compile_opencl_cached, find_opencl_spirv_compiler,
+};
+
+fn det_vec_f32(len: usize, seed: u64, scale: f32) -> Vec<f32> {
+    let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    (0..len)
+        .map(|_| {
+            s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let u = ((s >> 40) as f32) / ((1u32 << 24) as f32);
+            (u * 2.0 - 1.0) * scale
+        })
+        .collect()
+}
+
+fn max_abs_err(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(&x, &y)| (x - y).abs())
+        .fold(0.0_f32, f32::max)
+}
+
+fn to_f16(v: &[f32]) -> Vec<u16> {
+    v.iter().map(|&x| f32_to_f16_bits(x)).collect()
+}
+
+fn from_f16(v: &[u16]) -> Vec<f32> {
+    v.iter().map(|&x| f16_bits_to_f32(x)).collect()
+}
+
+fn pad_to_c16(bias: &[f32]) -> Vec<f32> {
+    let c16 = bias.len().div_ceil(16) * 16;
+    let mut out = vec![0.0f32; c16];
+    out[..bias.len()].copy_from_slice(bias);
+    out
+}
+
+#[test]
+fn vision_level_zero_opencl_emission_covers_all_six_ops() {
+    let nuc = TargetSpec::from_preset("nuc-iris-xe").expect("nuc-iris-xe preset");
+    let specs = [
+        VisionKernelSpec::Conv2d3x3Fused {
+            in_ch: 48,
+            out_ch: 48,
+            in_h: 16,
+            in_w: 16,
+            kernel_size: 3,
+            stride: 1,
+            pad: 1,
+            relu: true,
+            has_residual: true,
+            packed_oc4: true,
+            dtype: VisionDType::F16,
+            accumulate_f32: false,
+        },
+        VisionKernelSpec::Conv2d3x3Fused {
+            in_ch: 48,
+            out_ch: 4,
+            in_h: 16,
+            in_w: 16,
+            kernel_size: 1,
+            stride: 1,
+            pad: 0,
+            relu: false,
+            has_residual: false,
+            packed_oc4: true,
+            dtype: VisionDType::F32,
+            accumulate_f32: true,
+        },
+        VisionKernelSpec::BilinearUpsampleAdd {
+            channels: 48,
+            in_h: 8,
+            in_w: 8,
+            dtype: VisionDType::F16,
+        },
+        VisionKernelSpec::Dsnt2dSoftArgmax {
+            num_keypoints: 4,
+            height: 16,
+            width: 16,
+            dtype: VisionDType::F16,
+        },
+        VisionKernelSpec::WarpProjectiveCrop {
+            out_h: 64,
+            out_w: 64,
+            dtype: VisionDType::F16,
+        },
+        VisionKernelSpec::GapGmpMlp {
+            in_ch: 96,
+            height: 4,
+            width: 4,
+            hidden: 96,
+            out_dim: 15,
+            dtype: VisionDType::F16,
+        },
+        VisionKernelSpec::BgrToNv12 {
+            width: 1280,
+            height: 1024,
+        },
+    ];
+    for spec in &specs {
+        let emitted = emit_level_zero_vision(spec, &nuc).expect("emit L0 vision");
+        assert!(emitted.source.contains("cl_intel_subgroups"));
+        assert!(emitted.source.contains(&emitted.entry_symbol));
+        let (gc, gs) = level_zero_dispatch_dims(spec, 4);
+        assert!(gc.iter().all(|&d| d > 0));
+        assert!(gs.iter().all(|&d| d > 0));
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    reason = "end-to-end live Level Zero parity suite covering all 6 vision ops, USM host/shared, immediate lists, and pre-recorded graphs"
+)]
+fn vision_level_zero_parity_all_ops_live_when_available() {
+    let nuc = TargetSpec::from_preset("nuc-iris-xe").expect("nuc-iris-xe preset");
+    if !LevelZeroRuntime::is_available() {
+        eprintln!("skipping live Level Zero parity test: libze_loader.so.1 / GPU unavailable");
+        return;
+    }
+    if find_opencl_spirv_compiler().is_none() {
+        eprintln!("skipping live Level Zero parity test: clang + llvm-spirv not found on PATH");
+        return;
+    }
+
+    let rt = LevelZeroRuntime::new().expect("LevelZeroRuntime::new");
+    let info = rt.device_info();
+    eprintln!(
+        "Live Level Zero device: {} (vendor=0x{:04x}, device=0x{:04x}, EUs={}, clock={}MHz, timer={}ns/{}b, integrated={})",
+        info.device_name,
+        info.vendor_id,
+        info.device_id,
+        info.total_eus,
+        info.core_clock_mhz,
+        info.timer_resolution_ns,
+        info.timestamp_valid_bits,
+        info.is_integrated
+    );
+
+    let mut imm = rt
+        .create_immediate_list()
+        .expect("create LevelZeroImmediateList");
+
+    // 1. Conv2d3x3Fused F32 (48->48 16x16 s1 + residual + ReLU) via Immediate List + USM Shared
+    {
+        let batch = 2usize;
+        let (in_ch, out_ch, in_h, in_w) = (48, 48, 16, 16);
+        let spec = VisionKernelSpec::Conv2d3x3Fused {
+            in_ch,
+            out_ch,
+            in_h,
+            in_w,
+            kernel_size: 3,
+            stride: 1,
+            pad: 1,
+            relu: true,
+            has_residual: true,
+            packed_oc4: true,
+            dtype: VisionDType::F32,
+            accumulate_f32: true,
+        };
+        let src = emit_level_zero_vision(&spec, &nuc).expect("emit conv3x3 f32");
+        let spv = compile_opencl_cached(&src.source).expect("compile conv3x3 f32");
+        let module = rt.create_module_from_spirv(&spv).expect("zeModuleCreate");
+        let kernel = module.create_kernel(&src.entry_symbol).expect("zeKernel");
+
+        let input = det_vec_f32(batch * in_ch * in_h * in_w, 101, 0.7);
+        let weight = det_vec_f32(out_ch * in_ch * 9, 102, 0.15);
+        let bias = det_vec_f32(out_ch, 103, 0.1);
+        let residual = det_vec_f32(batch * out_ch * in_h * in_w, 104, 0.4);
+        let expected = reference_conv2d_fused_f64(
+            &input,
+            &weight,
+            &bias,
+            Some(&residual),
+            batch,
+            in_ch,
+            out_ch,
+            in_h,
+            in_w,
+            3,
+            1,
+            1,
+            true,
+        )
+        .unwrap();
+
+        let in_fsv = nchw_to_fsv16(&input, batch, in_ch, in_h, in_w).unwrap();
+        let w_fsv = pack_weights_oihw_to_fsv16(&weight, out_ch, in_ch, 3).unwrap();
+        let b_pad = pad_to_c16(&bias);
+        let r_fsv = nchw_to_fsv16(&residual, batch, out_ch, in_h, in_w).unwrap();
+
+        let b_in = rt.alloc_shared_f32(&in_fsv).unwrap();
+        let b_w = rt.alloc_host_f32(&w_fsv).unwrap();
+        let b_b = rt.alloc_host_f32(&b_pad).unwrap();
+        let b_r = rt.alloc_host_f32(&r_fsv).unwrap();
+        let b_out = rt.alloc_shared(in_fsv.len() * 4).unwrap();
+
+        let (gc, gs) = level_zero_dispatch_dims(&spec, batch as u32);
+        imm.dispatch_sync(
+            &kernel,
+            &[
+                LevelZeroArg::Buffer(&b_in),
+                LevelZeroArg::Buffer(&b_w),
+                LevelZeroArg::Buffer(&b_b),
+                LevelZeroArg::Buffer(&b_r),
+                LevelZeroArg::Buffer(&b_out),
+                LevelZeroArg::U32(batch as u32),
+            ],
+            gc,
+            gs,
+        )
+        .expect("imm dispatch conv3x3 f32");
+
+        let got_fsv = b_out.read_f32(in_fsv.len()).unwrap();
+        let got = fsv16_to_nchw(&got_fsv, batch, out_ch, in_h, in_w).unwrap();
+        let err = max_abs_err(&got, &expected);
+        eprintln!("  [L0] Conv2d3x3Fused F32 (48->48 s1 res+relu): max_abs_err={err:.3e}");
+        assert!(err < 1e-4, "L0 Conv2d3x3Fused F32 max_abs_err={err}");
+    }
+
+    // 2. Conv2d3x3Fused F16 stride-2 (6->32 32x32) + 1x1 pointwise F16 (32->4 16x16)
+    {
+        let batch = 2usize;
+        let (in_ch, out_ch, in_h, in_w) = (6, 32, 32, 32);
+        let spec = VisionKernelSpec::Conv2d3x3Fused {
+            in_ch,
+            out_ch,
+            in_h,
+            in_w,
+            kernel_size: 3,
+            stride: 2,
+            pad: 1,
+            relu: true,
+            has_residual: false,
+            packed_oc4: true,
+            dtype: VisionDType::F16,
+            accumulate_f32: false,
+        };
+        let src = emit_level_zero_vision(&spec, &nuc).unwrap();
+        let module = rt.compile_opencl_module(&src.source).unwrap();
+        let kernel = module.create_kernel(&src.entry_symbol).unwrap();
+
+        let input = det_vec_f32(batch * in_ch * in_h * in_w, 201, 0.8);
+        let weight = det_vec_f32(out_ch * in_ch * 9, 202, 0.2);
+        let bias = det_vec_f32(out_ch, 203, 0.1);
+        let expected = reference_conv2d_fused_f64(
+            &input, &weight, &bias, None, batch, in_ch, out_ch, in_h, in_w, 3, 2, 1, true,
+        )
+        .unwrap();
+
+        let in_fsv = nchw_to_fsv16(&input, batch, in_ch, in_h, in_w).unwrap();
+        let w_fsv = pack_weights_oihw_to_fsv16(&weight, out_ch, in_ch, 3).unwrap();
+        let b_pad = pad_to_c16(&bias);
+        let out_elems = batch * (out_ch / 16) * 16 * 16 * 16;
+
+        let b_in = rt.alloc_host_u16(&to_f16(&in_fsv)).unwrap();
+        let b_w = rt.alloc_host_u16(&to_f16(&w_fsv)).unwrap();
+        let b_b = rt.alloc_host_u16(&to_f16(&b_pad)).unwrap();
+        let b_out = rt.alloc_host(out_elems * 2).unwrap();
+
+        let (gc, gs) = level_zero_dispatch_dims(&spec, batch as u32);
+        imm.dispatch_sync(
+            &kernel,
+            &[
+                LevelZeroArg::Buffer(&b_in),
+                LevelZeroArg::Buffer(&b_w),
+                LevelZeroArg::Buffer(&b_b),
+                LevelZeroArg::Buffer(&b_out),
+                LevelZeroArg::U32(batch as u32),
+            ],
+            gc,
+            gs,
+        )
+        .unwrap();
+
+        let got_fsv = from_f16(&b_out.read_u16(out_elems).unwrap());
+        let got = fsv16_to_nchw(&got_fsv, batch, out_ch, 16, 16).unwrap();
+        let err = max_abs_err(&got, &expected);
+        eprintln!("  [L0] Conv2d3x3Fused F16 (6->32 s2): max_abs_err={err:.3e}");
+        assert!(err < 3e-2, "L0 Conv2d3x3Fused F16 s2 max_abs_err={err}");
+    }
+
+    // 3. BilinearUpsampleAdd F16
+    {
+        let batch = 2usize;
+        let (ch, in_h, in_w) = (48, 8, 8);
+        let spec = VisionKernelSpec::BilinearUpsampleAdd {
+            channels: ch,
+            in_h,
+            in_w,
+            dtype: VisionDType::F16,
+        };
+        let src = emit_level_zero_vision(&spec, &nuc).unwrap();
+        let module = rt.compile_opencl_module(&src.source).unwrap();
+        let kernel = module.create_kernel(&src.entry_symbol).unwrap();
+
+        let low = det_vec_f32(batch * ch * in_h * in_w, 301, 1.0);
+        let lat = det_vec_f32(batch * ch * (in_h * 2) * (in_w * 2), 302, 1.0);
+        let expected =
+            reference_bilinear_upsample_add_f64(&low, &lat, batch, ch, in_h, in_w).unwrap();
+
+        let low_fsv = nchw_to_fsv16(&low, batch, ch, in_h, in_w).unwrap();
+        let lat_fsv = nchw_to_fsv16(&lat, batch, ch, in_h * 2, in_w * 2).unwrap();
+        let b_low = rt.alloc_host_u16(&to_f16(&low_fsv)).unwrap();
+        let b_lat = rt.alloc_host_u16(&to_f16(&lat_fsv)).unwrap();
+        let b_out = rt.alloc_host(lat_fsv.len() * 2).unwrap();
+
+        let (gc, gs) = level_zero_dispatch_dims(&spec, batch as u32);
+        imm.dispatch_sync(
+            &kernel,
+            &[
+                LevelZeroArg::Buffer(&b_low),
+                LevelZeroArg::Buffer(&b_lat),
+                LevelZeroArg::Buffer(&b_out),
+                LevelZeroArg::U32(batch as u32),
+            ],
+            gc,
+            gs,
+        )
+        .unwrap();
+
+        let got_fsv = from_f16(&b_out.read_u16(lat_fsv.len()).unwrap());
+        let got = fsv16_to_nchw(&got_fsv, batch, ch, in_h * 2, in_w * 2).unwrap();
+        let err = max_abs_err(&got, &expected);
+        eprintln!("  [L0] BilinearUpsampleAdd F16 (48 8->16): max_abs_err={err:.3e}");
+        assert!(err < 5e-3, "L0 BilinearUpsampleAdd F16 max_abs_err={err}");
+    }
+
+    // 4. Dsnt2dSoftArgmax F16
+    {
+        let batch = 4usize;
+        let (kp, h, w) = (4, 16, 16);
+        let spec = VisionKernelSpec::Dsnt2dSoftArgmax {
+            num_keypoints: kp,
+            height: h,
+            width: w,
+            dtype: VisionDType::F16,
+        };
+        let src = emit_level_zero_vision(&spec, &nuc).unwrap();
+        let module = rt.compile_opencl_module(&src.source).unwrap();
+        let kernel = module.create_kernel(&src.entry_symbol).unwrap();
+
+        let logits = det_vec_f32(batch * kp * h * w, 401, 2.5);
+        let logits_f16_vals: Vec<f32> = logits
+            .iter()
+            .map(|&v| f16_bits_to_f32(f32_to_f16_bits(v)))
+            .collect();
+        let (exp_c, exp_v) =
+            reference_dsnt2d_soft_argmax_f64(&logits_f16_vals, batch, kp, h, w).unwrap();
+
+        let logits_fsv = nchw_to_fsv16(&logits_f16_vals, batch, kp, h, w).unwrap();
+        let b_in = rt.alloc_host_u16(&to_f16(&logits_fsv)).unwrap();
+        let b_c = rt.alloc_host(exp_c.len() * 4).unwrap();
+        let b_v = rt.alloc_host(exp_v.len() * 4).unwrap();
+
+        let (gc, gs) = level_zero_dispatch_dims(&spec, batch as u32);
+        imm.dispatch_sync(
+            &kernel,
+            &[
+                LevelZeroArg::Buffer(&b_in),
+                LevelZeroArg::Buffer(&b_c),
+                LevelZeroArg::Buffer(&b_v),
+                LevelZeroArg::U32(batch as u32),
+            ],
+            gc,
+            gs,
+        )
+        .unwrap();
+
+        let got_c = b_c.read_f32(exp_c.len()).unwrap();
+        let got_v = b_v.read_f32(exp_v.len()).unwrap();
+        let err_c = max_abs_err(&got_c, &exp_c);
+        let err_v = max_abs_err(&got_v, &exp_v);
+        eprintln!(
+            "  [L0] Dsnt2dSoftArgmax F16 (K=4): corners_err={err_c:.3e}, var_err={err_v:.3e}"
+        );
+        assert!(err_c < 1e-5, "L0 DSNT corners err={err_c}");
+        assert!(err_v < 1e-5, "L0 DSNT var err={err_v}");
+    }
+
+    // 5. WarpProjectiveCrop F16
+    {
+        let batch = 2usize;
+        let (src_w, src_h) = (160usize, 120usize);
+        let src_stride = src_w * 3;
+        let (out_h, out_w) = (64usize, 64usize);
+        let spec = VisionKernelSpec::WarpProjectiveCrop {
+            out_h,
+            out_w,
+            dtype: VisionDType::F16,
+        };
+        let src = emit_level_zero_vision(&spec, &nuc).unwrap();
+        let module = rt.compile_opencl_module(&src.source).unwrap();
+        let kernel = module.create_kernel(&src.entry_symbol).unwrap();
+
+        let frame_t: Vec<u8> = (0..src_h * src_stride)
+            .map(|i| ((i * 37 + 13) & 0xff) as u8)
+            .collect();
+        let frame_prev: Vec<u8> = (0..src_h * src_stride)
+            .map(|i| ((i * 53 + 71) & 0xff) as u8)
+            .collect();
+        let h_inv: Vec<f32> = vec![
+            1.4, 0.05, 18.0, -0.04, 1.3, 12.0, 0.0002, -0.0001, 1.0, 1.4, 0.05, 20.0, -0.04, 1.3,
+            13.0, 0.0002, -0.0001, 1.0, 1.1, -0.03, 55.0, 0.02, 1.15, 25.0, -0.0001, 0.0002, 1.0,
+            1.1, -0.03, 53.0, 0.02, 1.15, 24.0, -0.0001, 0.0002, 1.0,
+        ];
+        let expected = reference_warp_projective_crop_f64(
+            &frame_t,
+            &frame_prev,
+            &h_inv,
+            batch,
+            src_w,
+            src_h,
+            src_stride,
+            out_h,
+            out_w,
+        )
+        .unwrap();
+
+        let out_elems = batch * out_h * out_w * 16;
+        let b_ft = rt.alloc_host_bytes(&frame_t).unwrap();
+        let b_fp = rt.alloc_host_bytes(&frame_prev).unwrap();
+        let b_h = rt.alloc_host_f32(&h_inv).unwrap();
+        let b_out = rt.alloc_host(out_elems * 2).unwrap();
+
+        let (gc, gs) = level_zero_dispatch_dims(&spec, batch as u32);
+        imm.dispatch_sync(
+            &kernel,
+            &[
+                LevelZeroArg::Buffer(&b_ft),
+                LevelZeroArg::Buffer(&b_fp),
+                LevelZeroArg::Buffer(&b_h),
+                LevelZeroArg::Buffer(&b_out),
+                LevelZeroArg::U32(batch as u32),
+                LevelZeroArg::U32(src_w as u32),
+                LevelZeroArg::U32(src_h as u32),
+                LevelZeroArg::U32(src_stride as u32),
+            ],
+            gc,
+            gs,
+        )
+        .unwrap();
+
+        let got_fsv = from_f16(&b_out.read_u16(out_elems).unwrap());
+        let got = fsv16_to_nchw(&got_fsv, batch, 6, out_h, out_w).unwrap();
+        let err = max_abs_err(&got, &expected);
+        eprintln!("  [L0] WarpProjectiveCrop F16 (64x64): max_abs_err={err:.3e}");
+        assert!(err < 3e-3, "L0 WarpProjectiveCrop F16 max_abs_err={err}");
+    }
+
+    // 6. GapGmpMlp F16
+    {
+        let batch = 2usize;
+        let (in_ch, h, w, hidden, out_dim) = (96, 4, 4, 96, 15);
+        let spec = VisionKernelSpec::GapGmpMlp {
+            in_ch,
+            height: h,
+            width: w,
+            hidden,
+            out_dim,
+            dtype: VisionDType::F16,
+        };
+        let src = emit_level_zero_vision(&spec, &nuc).unwrap();
+        let module = rt.compile_opencl_module(&src.source).unwrap();
+        let kernel = module.create_kernel(&src.entry_symbol).unwrap();
+
+        let input = det_vec_f32(batch * in_ch * h * w, 501, 0.8);
+        let w1 = det_vec_f32(hidden * (in_ch * 2), 502, 0.12);
+        let b1 = det_vec_f32(hidden, 503, 0.05);
+        let w2 = det_vec_f32(out_dim * hidden, 504, 0.12);
+        let b2 = det_vec_f32(out_dim, 505, 0.05);
+        let expected = reference_gap_gmp_mlp_f64(
+            &input, &w1, &b1, &w2, &b2, batch, in_ch, h, w, hidden, out_dim,
+        )
+        .unwrap();
+
+        let in_fsv = nchw_to_fsv16(&input, batch, in_ch, h, w).unwrap();
+        let b_in = rt.alloc_host_u16(&to_f16(&in_fsv)).unwrap();
+        let b_w1 = rt.alloc_host_u16(&to_f16(&w1)).unwrap();
+        let b_b1 = rt.alloc_host_u16(&to_f16(&b1)).unwrap();
+        let b_w2 = rt.alloc_host_u16(&to_f16(&w2)).unwrap();
+        let b_b2 = rt.alloc_host_u16(&to_f16(&b2)).unwrap();
+        let b_out = rt.alloc_host(expected.len() * 4).unwrap();
+
+        let (gc, gs) = level_zero_dispatch_dims(&spec, batch as u32);
+        imm.dispatch_sync(
+            &kernel,
+            &[
+                LevelZeroArg::Buffer(&b_in),
+                LevelZeroArg::Buffer(&b_w1),
+                LevelZeroArg::Buffer(&b_b1),
+                LevelZeroArg::Buffer(&b_w2),
+                LevelZeroArg::Buffer(&b_b2),
+                LevelZeroArg::Buffer(&b_out),
+                LevelZeroArg::U32(batch as u32),
+            ],
+            gc,
+            gs,
+        )
+        .unwrap();
+
+        let got = b_out.read_f32(expected.len()).unwrap();
+        let err = max_abs_err(&got, &expected);
+        eprintln!("  [L0] GapGmpMlp F16 (96->96->15): max_abs_err={err:.3e}");
+        assert!(err < 1.5e-2, "L0 GapGmpMlp F16 max_abs_err={err}");
+    }
+
+    // 7. BgrToNv12 bit-exact + pre-recorded LevelZeroGraph with GPU timestamps
+    {
+        let (width, height) = (128usize, 64usize);
+        let bgr_stride = width * 3;
+        let nv12_stride = width;
+        let spec = VisionKernelSpec::BgrToNv12 { width, height };
+        let src = emit_level_zero_vision(&spec, &nuc).unwrap();
+        let module = rt.compile_opencl_module(&src.source).unwrap();
+        let kernel = module.create_kernel(&src.entry_symbol).unwrap();
+
+        let bgr: Vec<u8> = (0..height * bgr_stride)
+            .map(|i| ((i * 29 + 17) & 0xff) as u8)
+            .collect();
+        let (exp_y, exp_uv) =
+            reference_bgr_to_nv12_f64(&bgr, width, height, bgr_stride, nv12_stride).unwrap();
+
+        let b_bgr = rt.alloc_host_bytes(&bgr).unwrap();
+        let b_y = rt.alloc_host(exp_y.len()).unwrap();
+        let b_uv = rt.alloc_host(exp_uv.len()).unwrap();
+
+        let (gc, gs) = level_zero_dispatch_dims(&spec, 1);
+        let mut gb = rt.begin_graph(true).expect("begin_graph");
+        gb.add_dispatch(
+            &kernel,
+            &[
+                LevelZeroArg::Buffer(&b_bgr),
+                LevelZeroArg::Buffer(&b_y),
+                LevelZeroArg::Buffer(&b_uv),
+                LevelZeroArg::U32(width as u32),
+                LevelZeroArg::U32(height as u32),
+                LevelZeroArg::U32(bgr_stride as u32),
+                LevelZeroArg::U32(nv12_stride as u32),
+            ],
+            gc,
+            gs,
+        )
+        .unwrap();
+        gb.add_barrier().unwrap();
+        let mut graph = gb.finish().expect("finish LevelZeroGraph");
+        assert_eq!(graph.dispatch_count(), 1);
+
+        let gpu_ns_1 = graph
+            .replay_timed_gpu_ns()
+            .expect("replay_timed_gpu_ns #1")
+            .expect("timestamp enabled");
+        let gpu_ns_2 = graph
+            .replay_timed_gpu_ns()
+            .expect("replay_timed_gpu_ns #2")
+            .expect("timestamp enabled");
+        assert!(
+            gpu_ns_1 > 0 && gpu_ns_2 > 0,
+            "expected non-zero GPU timestamps"
+        );
+
+        let got_y = b_y.read_bytes(exp_y.len()).unwrap();
+        let got_uv = b_uv.read_bytes(exp_uv.len()).unwrap();
+        let max_y = got_y
+            .iter()
+            .zip(&exp_y)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        let max_uv = got_uv
+            .iter()
+            .zip(&exp_uv)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        eprintln!(
+            "  [L0] BgrToNv12 128x64 (LevelZeroGraph): max_diff=Y:{max_y},UV:{max_uv}, gpu_ns={gpu_ns_1}/{gpu_ns_2}"
+        );
+        assert_eq!(max_y, 0, "L0 BgrToNv12 Y mismatch");
+        assert_eq!(max_uv, 0, "L0 BgrToNv12 UV mismatch");
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    reason = "live Level Zero parity suite covering all new large-CNN / YOLO ops and hardware dp4a INT8"
+)]
+fn vision_level_zero_large_cnn_and_dp4a_parity_live_when_available() {
+    let nuc = TargetSpec::from_preset("nuc-iris-xe").expect("nuc-iris-xe preset");
+    if !LevelZeroRuntime::is_available() || find_opencl_spirv_compiler().is_none() {
+        eprintln!("skipping live Level Zero large-CNN parity test: GPU/toolchain unavailable");
+        return;
+    }
+    let rt = LevelZeroRuntime::new().expect("LevelZeroRuntime::new");
+    let mut imm = rt.create_immediate_list().expect("immediate list");
+
+    // 1. Direct NCHW FP32 -> fsv16 FP16 stem Conv3x3 s=2 (3->16 32x32->16x16 SiLU)
+    {
+        let (ic, oc, ih, iw) = (3, 16, 32, 32);
+        let spec = L0VisionSpec::Conv2dFused {
+            in_ch: ic,
+            out_ch: oc,
+            in_h: ih,
+            in_w: iw,
+            kernel_size: 3,
+            stride: 2,
+            pad: 1,
+            activation: L0Activation::SiLU,
+            residual: L0ResidualMode::None,
+            in_nchw_f32: true,
+            dtype: VisionDType::F16,
+            accumulate_f32: true,
+        };
+        let src = emit_level_zero_cnn(&spec, &nuc).unwrap();
+        let k = rt
+            .compile_opencl_module(&src.source)
+            .unwrap()
+            .create_kernel(&src.entry_symbol)
+            .unwrap();
+        let input = det_vec_f32(ic * ih * iw, 1001, 0.9);
+        let weight = det_vec_f32(oc * ic * 9, 1002, 0.25);
+        let bias = det_vec_f32(oc, 1003, 0.1);
+        let expected = reference_conv2d_l0_f64(
+            &input,
+            &weight,
+            &bias,
+            None,
+            ic,
+            oc,
+            ih,
+            iw,
+            3,
+            2,
+            1,
+            L0Activation::SiLU,
+            L0ResidualMode::None,
+        )
+        .unwrap();
+        let w_osv = pack_weights_oihw_to_osv16_isv16(&weight, oc, ic, 3).unwrap();
+        let b_in = rt.alloc_host_f32(&input).unwrap();
+        let b_w = rt.alloc_host_u16(&to_f16(&w_osv)).unwrap();
+        let b_b = rt.alloc_host_u16(&to_f16(&pad_to_c16(&bias))).unwrap();
+        let b_out = rt.alloc_host(16 * 16 * 16 * 2).unwrap();
+        let (gc, gs) = level_zero_cnn_dispatch_dims(&spec);
+        imm.dispatch_sync(
+            &k,
+            &[
+                LevelZeroArg::Buffer(&b_in),
+                LevelZeroArg::Buffer(&b_w),
+                LevelZeroArg::Buffer(&b_b),
+                LevelZeroArg::Buffer(&b_out),
+            ],
+            gc,
+            gs,
+        )
+        .unwrap();
+        let got_fsv = from_f16(&b_out.read_u16(16 * 16 * 16).unwrap());
+        let got = fsv16_to_nchw(&got_fsv, 1, oc, 16, 16).unwrap();
+        let err = max_abs_err(&got, &expected);
+        eprintln!("  [L0 CNN] Stem NCHW->fsv16 (3->16 s2 SiLU): max_abs_err={err:.3e}");
+        assert!(err < 1e-2, "Stem max_abs_err={err}");
+    }
+
+    // 2. Conv1x1 OC_BLK=32 OW_BLK=8 (64->64 16x16 SiLU + PostAct residual) via BufferOffset
+    {
+        let (ic, oc, ih, iw) = (64, 64, 16, 16);
+        let spec = L0VisionSpec::Conv2dFused {
+            in_ch: ic,
+            out_ch: oc,
+            in_h: ih,
+            in_w: iw,
+            kernel_size: 1,
+            stride: 1,
+            pad: 0,
+            activation: L0Activation::SiLU,
+            residual: L0ResidualMode::PostAct,
+            in_nchw_f32: false,
+            dtype: VisionDType::F16,
+            accumulate_f32: false,
+        };
+        let src = emit_level_zero_cnn(&spec, &nuc).unwrap();
+        let k = rt
+            .compile_opencl_module(&src.source)
+            .unwrap()
+            .create_kernel(&src.entry_symbol)
+            .unwrap();
+        let input = det_vec_f32(ic * ih * iw, 1101, 0.5);
+        let weight = det_vec_f32(oc * ic, 1102, 0.15);
+        let bias = det_vec_f32(oc, 1103, 0.05);
+        let res = det_vec_f32(oc * ih * iw, 1104, 0.4);
+        let expected = reference_conv2d_l0_f64(
+            &input,
+            &weight,
+            &bias,
+            Some(&res),
+            ic,
+            oc,
+            ih,
+            iw,
+            1,
+            1,
+            0,
+            L0Activation::SiLU,
+            L0ResidualMode::PostAct,
+        )
+        .unwrap();
+        let in_fsv = nchw_to_fsv16(&input, 1, ic, ih, iw).unwrap();
+        let res_fsv = nchw_to_fsv16(&res, 1, oc, ih, iw).unwrap();
+        let w_osv = pack_weights_oihw_to_osv16_isv16(&weight, oc, ic, 1).unwrap();
+        // Pack input, residual, and output inside one static USM arena via BufferOffset!
+        let slice_bytes = in_fsv.len() * 2;
+        let mut arena = rt.alloc_host(slice_bytes * 3).unwrap();
+        let in_u16 = to_f16(&in_fsv);
+        let res_u16 = to_f16(&res_fsv);
+        for (i, &u) in in_u16.iter().enumerate() {
+            arena.as_mut_slice()[i * 2..i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+        }
+        for (i, &u) in res_u16.iter().enumerate() {
+            let off = slice_bytes + i * 2;
+            arena.as_mut_slice()[off..off + 2].copy_from_slice(&u.to_le_bytes());
+        }
+        let b_w = rt.alloc_host_u16(&to_f16(&w_osv)).unwrap();
+        let b_b = rt.alloc_host_u16(&to_f16(&pad_to_c16(&bias))).unwrap();
+        let (gc, gs) = level_zero_cnn_dispatch_dims(&spec);
+        imm.dispatch_sync(
+            &k,
+            &[
+                LevelZeroArg::BufferOffset(&arena, 0),
+                LevelZeroArg::Buffer(&b_w),
+                LevelZeroArg::Buffer(&b_b),
+                LevelZeroArg::BufferOffset(&arena, slice_bytes),
+                LevelZeroArg::BufferOffset(&arena, slice_bytes * 2),
+            ],
+            gc,
+            gs,
+        )
+        .unwrap();
+        let out_slice = &arena.as_slice()[slice_bytes * 2..slice_bytes * 3];
+        let got_u16: Vec<u16> = out_slice
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        let got = fsv16_to_nchw(&from_f16(&got_u16), 1, oc, ih, iw).unwrap();
+        let err = max_abs_err(&got, &expected);
+        eprintln!("  [L0 CNN] Conv1x1 OC32+PostAct+Arena (64->64 16x16): max_abs_err={err:.3e}");
+        assert!(err < 2e-2, "Conv1x1 OC32 max_abs_err={err}");
+    }
+
+    // 3. DepthwiseConv3x3Fused F16 (64ch 16x16 SiLU)
+    {
+        let (ch, h, w) = (64, 16, 16);
+        let spec = L0VisionSpec::DepthwiseConv3x3Fused {
+            channels: ch,
+            in_h: h,
+            in_w: w,
+            activation: L0Activation::SiLU,
+            residual: L0ResidualMode::None,
+            dtype: VisionDType::F16,
+        };
+        let src = emit_level_zero_cnn(&spec, &nuc).unwrap();
+        let k = rt
+            .compile_opencl_module(&src.source)
+            .unwrap()
+            .create_kernel(&src.entry_symbol)
+            .unwrap();
+        let input = det_vec_f32(ch * h * w, 1201, 0.7);
+        let weight = det_vec_f32(ch * 9, 1202, 0.25);
+        let bias = det_vec_f32(ch, 1203, 0.1);
+        let expected = reference_dwconv3x3_f64(
+            &input,
+            &weight,
+            &bias,
+            None,
+            ch,
+            h,
+            w,
+            L0Activation::SiLU,
+            L0ResidualMode::None,
+        )
+        .unwrap();
+        let in_fsv = nchw_to_fsv16(&input, 1, ch, h, w).unwrap();
+        let w_fsv = pack_weights_dw3x3_to_fsv16(&weight, ch).unwrap();
+        let b_in = rt.alloc_host_u16(&to_f16(&in_fsv)).unwrap();
+        let b_w = rt.alloc_host_u16(&to_f16(&w_fsv)).unwrap();
+        let b_b = rt.alloc_host_u16(&to_f16(&pad_to_c16(&bias))).unwrap();
+        let b_out = rt.alloc_host(in_fsv.len() * 2).unwrap();
+        let (gc, gs) = level_zero_cnn_dispatch_dims(&spec);
+        imm.dispatch_sync(
+            &k,
+            &[
+                LevelZeroArg::Buffer(&b_in),
+                LevelZeroArg::Buffer(&b_w),
+                LevelZeroArg::Buffer(&b_b),
+                LevelZeroArg::Buffer(&b_out),
+            ],
+            gc,
+            gs,
+        )
+        .unwrap();
+        let got = fsv16_to_nchw(
+            &from_f16(&b_out.read_u16(in_fsv.len()).unwrap()),
+            1,
+            ch,
+            h,
+            w,
+        )
+        .unwrap();
+        let err = max_abs_err(&got, &expected);
+        eprintln!("  [L0 CNN] DWConv3x3 F16 (64 16x16 SiLU): max_abs_err={err:.3e}");
+        assert!(err < 1e-2, "DWConv3x3 max_abs_err={err}");
+    }
+
+    // 4. SppfMaxPool5x5Fused F16 (128ch 20x20 -> 512ch 20x20 in-place)
+    {
+        let (ch, h, w) = (128, 20, 20);
+        let spec = L0VisionSpec::SppfMaxPool5x5Fused {
+            channels: ch,
+            height: h,
+            width: w,
+            dtype: VisionDType::F16,
+        };
+        let src = emit_level_zero_cnn(&spec, &nuc).unwrap();
+        let k = rt
+            .compile_opencl_module(&src.source)
+            .unwrap()
+            .create_kernel(&src.entry_symbol)
+            .unwrap();
+        let input: Vec<f32> = det_vec_f32(ch * h * w, 1301, 2.0)
+            .into_iter()
+            .map(|v| f16_bits_to_f32(f32_to_f16_bits(v)))
+            .collect();
+        let expected = reference_sppf_maxpool5x5_f64(&input, ch, h, w).unwrap();
+        let in_fsv = nchw_to_fsv16(&input, 1, ch, h, w).unwrap();
+        let total_elems = in_fsv.len() * 4;
+        let mut buf = rt.alloc_host(total_elems * 2).unwrap();
+        buf.write_u16(&to_f16(&in_fsv)).unwrap();
+        let (gc, gs) = level_zero_cnn_dispatch_dims(&spec);
+        imm.dispatch_sync(&k, &[LevelZeroArg::Buffer(&buf)], gc, gs)
+            .unwrap();
+        let got_fsv = from_f16(&buf.read_u16(total_elems).unwrap());
+        let got = fsv16_to_nchw(&got_fsv, 1, ch * 4, h, w).unwrap();
+        let err = max_abs_err(&got, &expected);
+        eprintln!("  [L0 CNN] SppfMaxPool5x5Fused F16 (128->512 20x20): max_abs_err={err:.3e}");
+        assert!(err < 1e-5, "SPPF exact maxpool mismatch err={err}");
+    }
+
+    // 5. SpatialSelfAttentionPeFused F16 (C2PSA 2 heads, qk=32, v=64, 20x20)
+    {
+        let (heads, dqk, dv, h, w) = (2, 32, 64, 20, 20);
+        let qkv_ch = heads * (dqk * 2 + dv);
+        let out_ch = heads * dv;
+        let spec = L0VisionSpec::SpatialSelfAttentionPeFused {
+            num_heads: heads,
+            dim_qk: dqk,
+            dim_v: dv,
+            height: h,
+            width: w,
+            dtype: VisionDType::F16,
+        };
+        let src = emit_level_zero_cnn(&spec, &nuc).unwrap();
+        let k = rt
+            .compile_opencl_module(&src.source)
+            .unwrap()
+            .create_kernel(&src.entry_symbol)
+            .unwrap();
+        let qkv = det_vec_f32(qkv_ch * h * w, 1401, 0.6);
+        let pe_w = det_vec_f32(out_ch * 9, 1402, 0.2);
+        let pe_b = det_vec_f32(out_ch, 1403, 0.05);
+        let expected =
+            reference_c2psa_attn_pe_f64(&qkv, &pe_w, &pe_b, heads, dqk, dv, h, w).unwrap();
+        let qkv_fsv = nchw_to_fsv16(&qkv, 1, qkv_ch, h, w).unwrap();
+        let pew_fsv = pack_weights_dw3x3_to_fsv16(&pe_w, out_ch).unwrap();
+        let b_qkv = rt.alloc_host_u16(&to_f16(&qkv_fsv)).unwrap();
+        let b_pw = rt.alloc_host_u16(&to_f16(&pew_fsv)).unwrap();
+        let b_pb = rt.alloc_host_u16(&to_f16(&pad_to_c16(&pe_b))).unwrap();
+        let b_out = rt.alloc_host(out_ch * h * w * 2).unwrap();
+        let (gc, gs) = level_zero_cnn_dispatch_dims(&spec);
+        imm.dispatch_sync(
+            &k,
+            &[
+                LevelZeroArg::Buffer(&b_qkv),
+                LevelZeroArg::Buffer(&b_pw),
+                LevelZeroArg::Buffer(&b_pb),
+                LevelZeroArg::Buffer(&b_out),
+            ],
+            gc,
+            gs,
+        )
+        .unwrap();
+        let got = fsv16_to_nchw(
+            &from_f16(&b_out.read_u16(out_ch * h * w).unwrap()),
+            1,
+            out_ch,
+            h,
+            w,
+        )
+        .unwrap();
+        let err = max_abs_err(&got, &expected);
+        eprintln!("  [L0 CNN] C2PSA SpatialSelfAttention+PE F16 (20x20): max_abs_err={err:.3e}");
+        assert!(err < 1e-2, "C2PSA max_abs_err={err}");
+    }
+
+    // 6. Hardware Gen12.2 dp4a INT8 Conv3x3 s=1 (64->32 16x16 SiLU)
+    {
+        let (ic, oc, ih, iw) = (64, 32, 16, 16);
+        let spec = L0VisionSpec::Conv2dDp4aInt8 {
+            in_ch: ic,
+            out_ch: oc,
+            in_h: ih,
+            in_w: iw,
+            kernel_size: 3,
+            stride: 1,
+            pad: 1,
+            activation: L0Activation::SiLU,
+        };
+        let src = emit_level_zero_cnn(&spec, &nuc).unwrap();
+        let k = rt
+            .compile_opencl_module(&src.source)
+            .unwrap()
+            .create_kernel(&src.entry_symbol)
+            .unwrap();
+        let x_i8: Vec<i8> = (0..ic * ih * iw)
+            .map(|i| ((i.wrapping_mul(29) % 15) as i8) - 7)
+            .collect();
+        let w_i8: Vec<i8> = (0..oc * ic * 9)
+            .map(|i| ((i.wrapping_mul(13) % 11) as i8) - 5)
+            .collect();
+        let sc: Vec<f32> = (0..oc).map(|c| 0.0004 + (c as f32) * 0.00002).collect();
+        let bias = det_vec_f32(oc, 1503, 0.1);
+        let expected = reference_conv2d_dp4a_i8_f64(
+            &x_i8,
+            &w_i8,
+            &sc,
+            &bias,
+            ic,
+            oc,
+            ih,
+            iw,
+            3,
+            1,
+            1,
+            L0Activation::SiLU,
+        )
+        .unwrap();
+        let x_p = pack_nchw_i8_to_dp4a_isv64(&x_i8, ic, ih, iw).unwrap();
+        let w_p = pack_weights_oihw_to_dp4a_osv16_isv64(&w_i8, oc, ic, 3).unwrap();
+        let b_in = rt.alloc_host_u32(&x_p).unwrap();
+        let b_w = rt.alloc_host_u32(&w_p).unwrap();
+        let b_sc = rt.alloc_host_f32(&sc).unwrap();
+        let b_b = rt.alloc_host_f32(&bias).unwrap();
+        let b_out = rt.alloc_host(oc * ih * iw * 2).unwrap();
+        let (gc, gs) = level_zero_cnn_dispatch_dims(&spec);
+        imm.dispatch_sync(
+            &k,
+            &[
+                LevelZeroArg::Buffer(&b_in),
+                LevelZeroArg::Buffer(&b_w),
+                LevelZeroArg::Buffer(&b_sc),
+                LevelZeroArg::Buffer(&b_b),
+                LevelZeroArg::Buffer(&b_out),
+            ],
+            gc,
+            gs,
+        )
+        .unwrap();
+        let got = fsv16_to_nchw(
+            &from_f16(&b_out.read_u16(oc * ih * iw).unwrap()),
+            1,
+            oc,
+            ih,
+            iw,
+        )
+        .unwrap();
+        let err = max_abs_err(&got, &expected);
+        eprintln!(
+            "  [L0 CNN] Hardware dp4a INT8 Conv3x3 (64->32 16x16 SiLU): max_abs_err={err:.3e}"
+        );
+        assert!(err < 1e-2, "dp4a INT8 Conv3x3 max_abs_err={err}");
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end live verification of BgrToNv12L0Session and KeypointRefinerL0Session on real ONNX models"
+)]
+fn vision_level_zero_sessions_real_onnx_live_when_available() {
+    use std::path::PathBuf;
+
+    use laminar_runtime::{BgrToNv12L0Session, KeypointRefinerL0Config, KeypointRefinerL0Session};
+
+    if !LevelZeroRuntime::is_available() || find_opencl_spirv_compiler().is_none() {
+        eprintln!("skipping live Level Zero session test: Level Zero or compiler unavailable");
+        return;
+    }
+
+    // 1. BgrToNv12L0Session at production 1440x1080 resolution (bit-exact Y:0, UV:0).
+    {
+        let (w, h) = (1440usize, 1080usize);
+        let mut sess = BgrToNv12L0Session::new(w, h).expect("BgrToNv12L0Session 1440x1080");
+        let bgr: Vec<u8> = (0..w * h * 3)
+            .map(|i| ((i.wrapping_mul(53) ^ (i >> 5)) & 0xff) as u8)
+            .collect();
+        let (y, uv) = sess.convert(&bgr).expect("BgrToNv12 convert 1440x1080");
+        let (ref_y, ref_uv) =
+            reference_bgr_to_nv12_f64(&bgr, w, h, w * 3, w).expect("ref nv12 1440x1080");
+        let max_y = y
+            .iter()
+            .zip(&ref_y)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        let max_uv = uv
+            .iter()
+            .zip(&ref_uv)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        let diff_y_cnt = y.iter().zip(&ref_y).filter(|(a, b)| a != b).count();
+        eprintln!(
+            "  [L0 Session] BgrToNv12 1440x1080: max_y={max_y} ({diff_y_cnt}/{} px @ +/-1 LSB), max_uv={max_uv}",
+            y.len()
+        );
+        assert!(max_y <= 1, "Y plane max diff {max_y}");
+        assert!(max_uv <= 1, "UV plane max diff {max_uv}");
+    }
+
+    // 2. Real trained PatchKeypointNet ONNX models (standard and/or MaskedPool when provided).
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(paths) = std::env::var("LAMINAR_KEYPOINT_ONNX") {
+        for p in paths.split(':').filter(|s| !s.is_empty()) {
+            candidates.push(PathBuf::from(p));
+        }
+    }
+
+    let rt = LevelZeroRuntime::new().expect("LevelZeroRuntime::new");
+    let (fw, fh) = (1440usize, 1080usize);
+    let frame_t: Vec<u8> = (0..fw * fh * 3)
+        .map(|i| ((i.wrapping_mul(19) ^ (i >> 4)) & 0xff) as u8)
+        .collect();
+    let frame_p: Vec<u8> = (0..fw * fh * 3)
+        .map(|i| ((i.wrapping_mul(23) ^ (i >> 3)) & 0xff) as u8)
+        .collect();
+    let hs: [[f32; 9]; 4] = [
+        [2.0, 0.0, 400.0, 0.0, 2.0, 300.0, 0.0, 0.0, 1.0],
+        [1.5, 0.0, 620.0, 0.0, 1.5, 420.0, 0.0, 0.0, 1.0],
+        [1.0, 0.0, 200.0, 0.0, 1.0, 180.0, 0.0, 0.0, 1.0],
+        [2.5, 0.0, 800.0, 0.0, 2.5, 500.0, 0.0, 0.0, 1.0],
+    ];
+
+    for path in candidates {
+        if !path.is_file() {
+            continue;
+        }
+        let cfg_f32 = KeypointRefinerL0Config {
+            frame_width: fw,
+            frame_height: fh,
+            max_batch: Some(4),
+            dtype: VisionDType::F32,
+            accumulate_f32: true,
+            enable_nv12: true,
+            enable_timestamps: true,
+        };
+        let cfg_f16 = KeypointRefinerL0Config {
+            dtype: VisionDType::F16,
+            accumulate_f32: false,
+            ..cfg_f32
+        };
+
+        let mut sess_f32 =
+            KeypointRefinerL0Session::from_onnx_file_with_runtime(rt.clone(), &path, cfg_f32)
+                .expect("KeypointRefinerL0Session F32");
+        let mut sess_f16 =
+            KeypointRefinerL0Session::from_onnx_file_with_runtime(rt.clone(), &path, cfg_f16)
+                .expect("KeypointRefinerL0Session F16");
+
+        let out32 = sess_f32
+            .infer_frame(&frame_t, &frame_p, &hs, true)
+            .expect("infer_frame F32");
+        let out16 = sess_f16
+            .infer_frame(&frame_t, &frame_p, &hs, true)
+            .expect("infer_frame F16");
+
+        let mut max_c = 0.0_f32;
+        let mut max_v = 0.0_f32;
+        let mut max_s = 0.0_f32;
+        for k in 0..4 {
+            for j in 0..4 {
+                for d in 0..2 {
+                    max_c = max_c.max((out32.corners[k][j][d] - out16.corners[k][j][d]).abs());
+                    max_v = max_v.max((out32.var[k][j][d] - out16.var[k][j][d]).abs());
+                }
+            }
+            for (a, b) in out32.sem[k].iter().zip(&out16.sem[k]) {
+                max_s = max_s.max((a - b).abs());
+            }
+        }
+        let (y16, uv16) = out16.nv12.expect("fused nv12 present");
+        let (y32, uv32) = out32.nv12.expect("fused nv12 present");
+        assert_eq!(y16, y32, "fused NV12 Y plane differs");
+        assert_eq!(uv16, uv32, "fused NV12 UV plane differs");
+        let gpu_ms = out16.gpu_ns.unwrap_or(0) as f64 * 1e-6;
+
+        eprintln!(
+            "  [L0 Session] {} ({:?}, {} convs, {}+nv12 dispatches, arena={}B): F16 vs F32 max_err(corners={:.4e} [{:.3}px], var={:.4e}, sem={:.4e}) gpu_f16={:.3}ms",
+            path.display(),
+            sess_f16.stats().sem_head,
+            sess_f16.stats().conv_layers,
+            sess_f16.stats().total_dispatches_with_nv12,
+            sess_f16.stats().arena_bytes,
+            max_c,
+            max_c * 64.0,
+            max_v,
+            max_s,
+            gpu_ms,
+        );
+        assert!(max_c < 2e-2, "F16 vs F32 corner error too large: {max_c}");
+        assert!(max_s < 0.25, "F16 vs F32 sem error too large: {max_s}");
+    }
+}

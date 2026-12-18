@@ -126,8 +126,11 @@ pub struct TargetSpec {
     pub cp_async: bool,
     /// Supports Tensor Memory Accelerator bulk async copies (`sm_90+` / `sm_120a` TMA).
     pub tma: bool,
-    /// Shares a unified physical memory pool between CPU and GPU (Apple Silicon, CPU-only).
+    /// Shares a unified physical memory pool between CPU and GPU (Apple Silicon, Intel Iris Xe, CPU-only).
     pub unified_memory: bool,
+    /// Supports Vulkan `VK_KHR_cooperative_matrix` (AMD RDNA3/4 WMMA, Intel Arc XMX; `false` on Gen12 Xe-LP Iris Xe).
+    #[serde(default)]
+    pub cooperative_matrix: bool,
 
     // -- Memory & interconnect bandwidth --
     /// Total device VRAM (or unified RAM) capacity in GiB.
@@ -175,6 +178,8 @@ impl TargetSpec {
         "vulkan-radv",
         "vulkan-intel",
         "intel-iris-xe",
+        "nuc-iris-xe",
+        "nuc-iris-xe-1ch",
         "cpu-avx512",
         "cpu-neon",
     ];
@@ -233,6 +238,7 @@ impl TargetSpec {
                 cp_async: true,
                 tma: true,
                 unified_memory: false,
+                cooperative_matrix: false,
                 vram_gib: 32.0,
                 usable_vram_gib: 30.8,
                 hbm_bw_gbs: 1697.5,
@@ -257,6 +263,7 @@ impl TargetSpec {
                 cp_async: true,
                 tma: true,
                 unified_memory: false,
+                cooperative_matrix: false,
                 vram_gib: 96.0,
                 usable_vram_gib: 93.0,
                 hbm_bw_gbs: 1792.0,
@@ -281,6 +288,7 @@ impl TargetSpec {
                 cp_async: true,
                 tma: true,
                 unified_memory: false,
+                cooperative_matrix: false,
                 vram_gib: 141.0,
                 usable_vram_gib: 138.0,
                 hbm_bw_gbs: 4800.0,
@@ -306,6 +314,7 @@ impl TargetSpec {
                     cp_async: true,
                     tma: true,
                     unified_memory: false,
+                cooperative_matrix: false,
                     vram_gib: 80.0,
                     usable_vram_gib: 77.5,
                     hbm_bw_gbs: 3350.0,
@@ -331,6 +340,7 @@ impl TargetSpec {
                 cp_async: true,
                 tma: false,
                 unified_memory: false,
+                cooperative_matrix: false,
                 vram_gib: 24.0,
                 usable_vram_gib: 23.0,
                 hbm_bw_gbs: 953.8,
@@ -355,6 +365,7 @@ impl TargetSpec {
                 cp_async: true,
                 tma: true,
                 unified_memory: false,
+                cooperative_matrix: false,
                 vram_gib: 16.0,
                 usable_vram_gib: 15.2,
                 hbm_bw_gbs: 960.0,
@@ -379,6 +390,7 @@ impl TargetSpec {
                 cp_async: true,
                 tma: true,
                 unified_memory: false,
+                cooperative_matrix: false,
                 vram_gib: 16.0,
                 usable_vram_gib: 15.2,
                 hbm_bw_gbs: 896.0,
@@ -403,6 +415,7 @@ impl TargetSpec {
                 cp_async: true,
                 tma: false,
                 unified_memory: false,
+                cooperative_matrix: false,
                 vram_gib: 16.0,
                 usable_vram_gib: 15.2,
                 hbm_bw_gbs: 716.8,
@@ -427,6 +440,7 @@ impl TargetSpec {
                 cp_async: true,
                 tma: false,
                 unified_memory: false,
+                cooperative_matrix: false,
                 vram_gib: 12.0,
                 usable_vram_gib: 11.2,
                 hbm_bw_gbs: 504.0,
@@ -451,6 +465,7 @@ impl TargetSpec {
                 cp_async: true,
                 tma: false,
                 unified_memory: false,
+                cooperative_matrix: false,
                 vram_gib: 80.0,
                 usable_vram_gib: 77.5,
                 hbm_bw_gbs: 2039.0,
@@ -475,6 +490,7 @@ impl TargetSpec {
                 cp_async: true,
                 tma: false,
                 unified_memory: false,
+                cooperative_matrix: false,
                 vram_gib: 40.0,
                 usable_vram_gib: 38.5,
                 hbm_bw_gbs: 1555.0,
@@ -499,6 +515,7 @@ impl TargetSpec {
                 cp_async: true,
                 tma: false,
                 unified_memory: false,
+                cooperative_matrix: false,
                 vram_gib: 24.0,
                 usable_vram_gib: 22.8,
                 hbm_bw_gbs: 936.2,
@@ -523,6 +540,7 @@ impl TargetSpec {
                 cp_async: false,
                 tma: false,
                 unified_memory: false,
+                cooperative_matrix: false,
                 vram_gib: 24.0,
                 usable_vram_gib: 22.8,
                 hbm_bw_gbs: 672.0,
@@ -547,6 +565,7 @@ impl TargetSpec {
                 cp_async: false,
                 tma: false,
                 unified_memory: false,
+                cooperative_matrix: false,
                 vram_gib: 11.0,
                 usable_vram_gib: 10.2,
                 hbm_bw_gbs: 616.0,
@@ -571,6 +590,7 @@ impl TargetSpec {
                 cp_async: false,
                 tma: false,
                 unified_memory: true,
+                cooperative_matrix: false,
                 vram_gib: 128.0,
                 usable_vram_gib: 107.5,
                 hbm_bw_gbs: 532.0,
@@ -595,6 +615,7 @@ impl TargetSpec {
                 cp_async: false,
                 tma: false,
                 unified_memory: true,
+                cooperative_matrix: false,
                 vram_gib: 128.0,
                 usable_vram_gib: 107.5,
                 hbm_bw_gbs: 546.0,
@@ -619,6 +640,7 @@ impl TargetSpec {
                 cp_async: false,
                 tma: false,
                 unified_memory: true,
+                cooperative_matrix: false,
                 vram_gib: 128.0,
                 usable_vram_gib: 107.5,
                 hbm_bw_gbs: 400.0,
@@ -643,6 +665,7 @@ impl TargetSpec {
                 cp_async: false,
                 tma: false,
                 unified_memory: true,
+                cooperative_matrix: false,
                 vram_gib: 192.0,
                 usable_vram_gib: 161.0,
                 hbm_bw_gbs: 800.0,
@@ -667,6 +690,7 @@ impl TargetSpec {
                 cp_async: false,
                 tma: false,
                 unified_memory: true,
+                cooperative_matrix: false,
                 vram_gib: 64.0,
                 usable_vram_gib: 53.7,
                 hbm_bw_gbs: 400.0,
@@ -691,6 +715,7 @@ impl TargetSpec {
                 cp_async: false,
                 tma: false,
                 unified_memory: false,
+                cooperative_matrix: true,
                 vram_gib: 24.0,
                 usable_vram_gib: 22.8,
                 hbm_bw_gbs: 960.0,
@@ -715,6 +740,7 @@ impl TargetSpec {
                 cp_async: false,
                 tma: false,
                 unified_memory: false,
+                cooperative_matrix: true,
                 vram_gib: 16.0,
                 usable_vram_gib: 15.2,
                 hbm_bw_gbs: 640.0,
@@ -739,6 +765,7 @@ impl TargetSpec {
                 cp_async: false,
                 tma: false,
                 unified_memory: false,
+                cooperative_matrix: true,
                 vram_gib: 24.0,
                 usable_vram_gib: 22.8,
                 hbm_bw_gbs: 960.0,
@@ -763,6 +790,7 @@ impl TargetSpec {
                 cp_async: false,
                 tma: false,
                 unified_memory: false,
+                cooperative_matrix: true,
                 vram_gib: 16.0,
                 usable_vram_gib: 14.8,
                 hbm_bw_gbs: 512.0,
@@ -787,12 +815,63 @@ impl TargetSpec {
                 cp_async: false,
                 tma: false,
                 unified_memory: true,
+                cooperative_matrix: false,
                 vram_gib: 30.0,
                 usable_vram_gib: 24.0,
                 hbm_bw_gbs: 68.0,
                 pcie_bw_gbs: 68.0,
                 host_ram_gib: 30.0,
                 cpu_ddr_bw_gbs: 68.0,
+                cpu_l3_bytes: 18 * MIB,
+                cpu_simd: CpuSimdKind::Avx2,
+            }),
+            "nuc-iris-xe" | "nuc13-iris-xe" | "i7-1360p" => Some(Self {
+                id: "nuc-iris-xe".to_owned(),
+                name: "Intel NUC 13 Pro i7-1360P Iris Xe (Gen12 Xe-LP, 96 EU / 6 subslices, 2ch DDR4-3200)".to_owned(),
+                arch: TargetArch::VulkanCoopMat,
+                sm_count: 6,
+                l2_bytes: 3_932_160,
+                max_smem_per_block: 65_536,
+                reg_file_per_sm: 65_536,
+                subgroup_size: 16,
+                pdl_overlap: false,
+                native_fp4_mma: false,
+                native_fp8_mma: false,
+                cp_async: false,
+                tma: false,
+                unified_memory: true,
+                cooperative_matrix: false,
+                vram_gib: 30.0,
+                usable_vram_gib: 24.0,
+                hbm_bw_gbs: 42.0,
+                pcie_bw_gbs: 42.0,
+                host_ram_gib: 30.0,
+                cpu_ddr_bw_gbs: 42.0,
+                cpu_l3_bytes: 18 * MIB,
+                cpu_simd: CpuSimdKind::Avx2,
+            }),
+            "nuc-iris-xe-1ch" | "nuc13-iris-xe-1ch" => Some(Self {
+                id: "nuc-iris-xe-1ch".to_owned(),
+                name: "Intel NUC 13 Pro i7-1360P Iris Xe (Gen12 Xe-LP, 96 EU / 6 subslices, 1ch DDR4-3200)".to_owned(),
+                arch: TargetArch::VulkanCoopMat,
+                sm_count: 6,
+                l2_bytes: 3_932_160,
+                max_smem_per_block: 65_536,
+                reg_file_per_sm: 65_536,
+                subgroup_size: 16,
+                pdl_overlap: false,
+                native_fp4_mma: false,
+                native_fp8_mma: false,
+                cp_async: false,
+                tma: false,
+                unified_memory: true,
+                cooperative_matrix: false,
+                vram_gib: 16.0,
+                usable_vram_gib: 13.44,
+                hbm_bw_gbs: 20.0,
+                pcie_bw_gbs: 20.0,
+                host_ram_gib: 16.0,
+                cpu_ddr_bw_gbs: 20.0,
                 cpu_l3_bytes: 18 * MIB,
                 cpu_simd: CpuSimdKind::Avx2,
             }),
@@ -811,6 +890,7 @@ impl TargetSpec {
                 cp_async: false,
                 tma: false,
                 unified_memory: true,
+                cooperative_matrix: false,
                 vram_gib: 128.0,
                 usable_vram_gib: 100.0,
                 hbm_bw_gbs: 70.0,
@@ -835,6 +915,7 @@ impl TargetSpec {
                 cp_async: false,
                 tma: false,
                 unified_memory: true,
+                cooperative_matrix: false,
                 vram_gib: 64.0,
                 usable_vram_gib: 52.0,
                 hbm_bw_gbs: 200.0,
@@ -1336,7 +1417,7 @@ mod tests {
     fn all_presets_load_validate_and_roundtrip_json() {
         let presets = TargetSpec::presets();
         assert_eq!(presets.len(), TargetSpec::PRESET_IDS.len());
-        assert_eq!(presets.len(), 26);
+        assert_eq!(presets.len(), 28);
 
         for spec in &presets {
             spec.validate().expect("preset must validate");
@@ -1376,6 +1457,24 @@ mod tests {
         assert_eq!(radv.subgroup_size, 64);
         let intel = TargetSpec::from_preset("vulkan-intel").expect("vulkan-intel");
         assert_eq!(intel.subgroup_size, 16);
+        assert!(intel.cooperative_matrix);
+
+        let nuc = TargetSpec::from_preset("nuc-iris-xe").expect("nuc-iris-xe");
+        assert_eq!(nuc.sm_count, 6);
+        assert_eq!(nuc.subgroup_size, 16);
+        assert_eq!(nuc.l2_bytes, 3_932_160);
+        assert_eq!(nuc.max_smem_per_block, 65_536);
+        assert!(nuc.unified_memory);
+        assert!(!nuc.cooperative_matrix);
+        assert_eq!(nuc.cpu_simd, CpuSimdKind::Avx2);
+        assert!((nuc.hbm_bw_gbs - 42.0).abs() < 1e-6);
+        assert!((nuc.cpu_ddr_bw_gbs - 42.0).abs() < 1e-6);
+
+        let nuc1 = TargetSpec::from_preset("nuc-iris-xe-1ch").expect("nuc-iris-xe-1ch");
+        assert!(nuc1.unified_memory);
+        assert!(!nuc1.cooperative_matrix);
+        assert!((nuc1.hbm_bw_gbs - 20.0).abs() < 1e-6);
+        assert!((nuc1.cpu_ddr_bw_gbs - 20.0).abs() < 1e-6);
 
         let sim16 = t5090.with_vram_gib(16.0);
         assert!((sim16.vram_gib - 16.0).abs() < 1e-6);
