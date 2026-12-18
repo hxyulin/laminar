@@ -117,7 +117,7 @@ struct SpinBarrier {
 
     inline void wait(int32_t n) {
         if (n <= 1) return;
-        int32_t g = gen.load(std::memory_order_relaxed);
+        int32_t g = gen.load(std::memory_order_acquire);
         if (arrived.fetch_add(1, std::memory_order_acq_rel) == n - 1) {
             arrived.store(0, std::memory_order_relaxed);
             gen.store(g + 1, std::memory_order_release);
@@ -315,8 +315,10 @@ struct KernelHybridPool {
     std::mutex exec_mu;
     std::vector<std::thread> workers;
 
-    alignas(64) std::atomic<uint64_t> epoch{0};
-    alignas(64) std::atomic<int32_t> active_wake{0};
+    // Packed `(gen << 16) | (wake_n & 0xFFFF)` so workers atomically observe both the new job
+    // generation and its exact active-thread count in a single acquire load.
+    alignas(64) std::atomic<uint64_t> epoch_wake{0};
+    uint64_t job_gen = 0; // guarded by exec_mu (and ~KernelHybridPool)
     alignas(64) std::atomic<bool> shutdown{false};
     alignas(64) std::atomic<int32_t> finished_workers{0};
     alignas(64) std::atomic<int32_t> sleeping_workers{0};
@@ -361,11 +363,29 @@ struct KernelHybridPool {
     }
 
     ~KernelHybridPool() {
-        shutdown.store(true, std::memory_order_seq_cst);
-        epoch.fetch_add(1, std::memory_order_seq_cst);
-        epoch.notify_all();
+        {
+            std::lock_guard<std::mutex> lk(exec_mu);
+            shutdown.store(true, std::memory_order_seq_cst);
+            epoch_wake.store((++job_gen) << 16, std::memory_order_seq_cst);
+        }
+        epoch_wake.notify_all();
         for (auto& w : workers) {
             if (w.joinable()) w.join();
+        }
+    }
+
+    inline void dispatch_and_wait(int32_t wake_n) {
+        finished_workers.store(0, std::memory_order_relaxed);
+        const uint64_t next_word =
+            ((++job_gen) << 16) | static_cast<uint64_t>(wake_n & 0xFFFF);
+        epoch_wake.store(next_word, std::memory_order_seq_cst);
+        if (sleeping_workers.load(std::memory_order_seq_cst) > 0) {
+            epoch_wake.notify_all();
+        }
+        worker_body(0);
+        const int32_t wait_for = wake_n - 1;
+        while (finished_workers.load(std::memory_order_acquire) < wait_for) {
+            cpu_relax();
         }
     }
 
@@ -467,27 +487,28 @@ struct KernelHybridPool {
 #endif
         uint64_t seen = 0;
         while (true) {
-            uint64_t cur = epoch.load(std::memory_order_acquire);
+            uint64_t cur = epoch_wake.load(std::memory_order_acquire);
             if (cur == seen) {
                 for (int s = 0; s < 12000; ++s) {
                     cpu_relax();
-                    cur = epoch.load(std::memory_order_acquire);
+                    cur = epoch_wake.load(std::memory_order_acquire);
                     if (cur != seen) break;
                 }
                 while (cur == seen) {
                     if (shutdown.load(std::memory_order_acquire)) return;
                     sleeping_workers.fetch_add(1, std::memory_order_seq_cst);
-                    cur = epoch.load(std::memory_order_seq_cst);
+                    cur = epoch_wake.load(std::memory_order_seq_cst);
                     if (cur == seen && !shutdown.load(std::memory_order_acquire)) {
-                        epoch.wait(seen, std::memory_order_acquire);
+                        epoch_wake.wait(seen, std::memory_order_acquire);
                     }
                     sleeping_workers.fetch_sub(1, std::memory_order_relaxed);
-                    cur = epoch.load(std::memory_order_acquire);
+                    cur = epoch_wake.load(std::memory_order_acquire);
                 }
             }
             if (shutdown.load(std::memory_order_acquire)) return;
             seen = cur;
-            if (tid < active_wake.load(std::memory_order_relaxed)) {
+            const int32_t wake_n = static_cast<int32_t>(cur & 0xFFFFu);
+            if (tid < wake_n) {
                 worker_body(tid);
                 finished_workers.fetch_add(1, std::memory_order_release);
             }
@@ -544,20 +565,7 @@ struct KernelHybridPool {
         cur_graph_num_ops = num_ops;
         cur_n_active = wake_n;
         cur_n_pcores = n_pcores;
-        active_wake.store(wake_n, std::memory_order_relaxed);
-        finished_workers.store(0, std::memory_order_relaxed);
-
-        epoch.fetch_add(1, std::memory_order_seq_cst);
-        if (sleeping_workers.load(std::memory_order_seq_cst) > 0) {
-            epoch.notify_all();
-        }
-
-        worker_body(0);
-
-        const int32_t wait_for = wake_n - 1;
-        while (finished_workers.load(std::memory_order_acquire) < wait_for) {
-            cpu_relax();
-        }
+        dispatch_and_wait(wake_n);
 #if defined(__linux__)
         if (restore_mask) {
             pthread_setaffinity_np(pthread_self(), sizeof(saved_mask), &saved_mask);
@@ -621,18 +629,7 @@ struct KernelHybridPool {
         cur_batch_count = batch_count;
         cur_n_active = wake_n;
         cur_n_pcores = n_pcores;
-        active_wake.store(wake_n, std::memory_order_relaxed);
-        finished_workers.store(0, std::memory_order_relaxed);
-
-        epoch.fetch_add(1, std::memory_order_seq_cst);
-        if (sleeping_workers.load(std::memory_order_seq_cst) > 0) {
-            epoch.notify_all();
-        }
-        worker_body(0);
-        const int32_t wait_for = wake_n - 1;
-        while (finished_workers.load(std::memory_order_acquire) < wait_for) {
-            cpu_relax();
-        }
+        dispatch_and_wait(wake_n);
 #if defined(__linux__)
         if (restore_mask) {
             pthread_setaffinity_np(pthread_self(), sizeof(saved_mask), &saved_mask);
@@ -657,17 +654,7 @@ struct KernelHybridPool {
         cur_job_kind = 3;
         cur_n_active = n_active;
         cur_n_pcores = n_active;
-        active_wake.store(n_active, std::memory_order_relaxed);
-        finished_workers.store(0, std::memory_order_relaxed);
-        epoch.fetch_add(1, std::memory_order_seq_cst);
-        if (sleeping_workers.load(std::memory_order_seq_cst) > 0) {
-            epoch.notify_all();
-        }
-        worker_body(0);
-        const int32_t wait_for = n_active - 1;
-        while (finished_workers.load(std::memory_order_acquire) < wait_for) {
-            cpu_relax();
-        }
+        dispatch_and_wait(n_active);
     }
 
     template <typename Fn>
@@ -731,20 +718,7 @@ struct KernelHybridPool {
         cur_n_pcores = n_pcores;
         cur_use_ecores = use_ecores && (wake_n > n_pcores);
         tile_ctr.next.store(0, std::memory_order_relaxed);
-        active_wake.store(wake_n, std::memory_order_relaxed);
-        finished_workers.store(0, std::memory_order_relaxed);
-
-        epoch.fetch_add(1, std::memory_order_seq_cst);
-        if (sleeping_workers.load(std::memory_order_seq_cst) > 0) {
-            epoch.notify_all();
-        }
-
-        worker_body(0);
-
-        const int32_t wait_for = wake_n - 1;
-        while (finished_workers.load(std::memory_order_acquire) < wait_for) {
-            cpu_relax();
-        }
+        dispatch_and_wait(wake_n);
 #if defined(__linux__)
         if (restore_mask) {
             pthread_setaffinity_np(pthread_self(), sizeof(saved_mask), &saved_mask);

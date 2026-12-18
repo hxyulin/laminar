@@ -2845,4 +2845,50 @@ mod tests {
             std::hint::black_box(&head_out);
         }
     }
+
+    #[test]
+    fn hybrid_pool_alternating_wake_counts_stress() {
+        let lib = load_cpu_vision_lib().expect("compile cpu vision lib");
+        let n_bytes: usize = 512 * 1024;
+        let src: Vec<u8> = (0..n_bytes)
+            .map(|i| (i.wrapping_mul(31) & 0xFF) as u8)
+            .collect();
+        let mut dst = vec![0u8; n_bytes];
+        let mut mid = vec![0u8; 120 * 160 * 16];
+        let inp = vec![7u8; 120 * 160 * 16];
+        let w = vec![1i8; 16 * 16];
+        let b = vec![0.0f32; 16];
+        let sc = vec![0.01f32; 16];
+        let op = LaminarCpuOp {
+            kind: CpuVisionOpKind::Conv2dVnniU8 as i32,
+            batch: 1,
+            in_ch: 16,
+            out_ch: 16,
+            in_h: 120,
+            in_w: 160,
+            out_h: 120,
+            out_w: 160,
+            kernel_size: 1,
+            stride: 1,
+            pad: 0,
+            relu: 1,
+            scale0: 1.0,
+            in_ptr: inp.as_ptr(),
+            w_ptr: w.as_ptr().cast::<u8>(),
+            b_ptr: b.as_ptr(),
+            scale_ptr: sc.as_ptr(),
+            out_ptr: mid.as_mut_ptr(),
+            ..LaminarCpuOp::default()
+        };
+        for iter in 0..200u8 {
+            dst.fill(iter);
+            // SAFETY: Valid op descriptor and buffers for the synchronous call.
+            unsafe {
+                (lib.run_graph)(&raw const op, 1, 0);
+                (lib.memcpy_par)(dst.as_mut_ptr(), src.as_ptr(), n_bytes, 0);
+            }
+            assert_eq!(dst[0], src[0]);
+            assert_eq!(dst[n_bytes - 1], src[n_bytes - 1]);
+        }
+    }
 }
