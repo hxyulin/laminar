@@ -5311,6 +5311,40 @@ fn emit_contract_vulkan(
                      c[row * pc.N + col] = acc;"
             );
         }
+        ContractGeometry::Conv2d {
+            kernel_h,
+            kernel_w,
+            stride,
+            pad,
+            ..
+        } => {
+            let _ = writeln!(
+                out,
+                "    int oc = int(gl_GlobalInvocationID.x);\n\
+                     int row = int(gl_GlobalInvocationID.y);\n\
+                     if (oc >= pc.out_ch || row >= pc.out_h * pc.out_w) return;\n\
+                     int oh = row / pc.out_w;\n\
+                     int ow = row - oh * pc.out_w;\n\
+                     int K = {kernel_h} * {kernel_w} * pc.in_ch;\n\
+                     float acc = 0.0;\n\
+                     int w_off = 0;\n\
+                     for (int ky = 0; ky < {kernel_h}; ++ky) {{\n\
+                         int iy = oh * {stride} + ky - {pad};\n\
+                         for (int kx = 0; kx < {kernel_w}; ++kx) {{\n\
+                             int ix = ow * {stride} + kx - {pad};\n\
+                             if (iy >= 0 && iy < pc.in_h && ix >= 0 && ix < pc.in_w) {{\n\
+                                 int x_base = (iy * pc.in_w + ix) * pc.in_ch;\n\
+                                 int w_base = oc * K + w_off;\n\
+                                 for (int ic = 0; ic < pc.in_ch; ++ic) {{\n\
+                                     acc += float(x[x_base + ic]) * float(w[w_base + ic]);\n\
+                                 }}\n\
+                             }}\n\
+                             w_off += pc.in_ch;\n\
+                         }}\n\
+                     }}\n\
+                     out[row * pc.out_ch + oc] = acc;"
+            );
+        }
     }
     let _ = writeln!(out, "}}");
     spec.default_grid(&program.schedule)

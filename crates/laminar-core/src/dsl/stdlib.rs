@@ -568,6 +568,7 @@ fn classify_program(program: &KernelProgram) -> (String, Vec<String>) {
                 | crate::dsl::ContractGeometry::GroupedMoeAbsVqW1 { .. }
                 | crate::dsl::ContractGeometry::GroupedMoeAbsVqW2Combine { .. } => "moe",
                 crate::dsl::ContractGeometry::TiledGemm { .. } => "gemm",
+                crate::dsl::ContractGeometry::Conv2d { .. } => "conv2d",
             }
         }
         KernelBody::TiledGemmDesc(_) => {

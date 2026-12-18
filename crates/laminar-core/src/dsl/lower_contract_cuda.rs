@@ -161,6 +161,57 @@ pub fn emit_contract_cuda(
             &buf_encs,
             pdl_enabled,
         ),
+        ContractGeometry::Conv2d {
+            kernel_h,
+            kernel_w,
+            stride,
+            pad,
+            ..
+        } => {
+            let mut acc_map = BTreeMap::new();
+            acc_map.insert("acc", "acc");
+            let epi = spec.epilogue.as_ref().map_or_else(
+                || "acc".to_owned(),
+                |e| emit_cuda_epilogue_expr(e, &acc_map, &buf_encs, "row", "0", "oc"),
+            );
+            let st = match spec.out_enc {
+                QuantEncoding::U8 => {
+                    format!("static_cast<uint8_t>(rintf(fminf(fmaxf({epi}, 0.0f), 255.0f)))")
+                }
+                QuantEncoding::F32 => epi,
+                other => FormatCodec::for_encoding(other)
+                    .map_or_else(|| epi.clone(), |c| c.cuda_encode_scalar(&epi)),
+            };
+            let _ = writeln!(
+                out,
+                "\n{attrs}extern \"C\" __global__ void {sym}(\n    {sig}\n) {{\n\
+                     const int oc = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);\n\
+                     const int row = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);\n\
+                     if (oc >= out_ch || row >= out_h * out_w) return;\n\
+                     const int oh = row / out_w;\n\
+                     const int ow = row - oh * out_w;\n\
+                     const int K = {kernel_h} * {kernel_w} * in_ch;\n\
+                     float acc = 0.0f;\n\
+                     int w_off = 0;\n\
+                     for (int ky = 0; ky < {kernel_h}; ++ky) {{\n\
+                         const int iy = oh * {stride} + ky - {pad};\n\
+                         for (int kx = 0; kx < {kernel_w}; ++kx) {{\n\
+                             const int ix = ow * {stride} + kx - {pad};\n\
+                             if (iy >= 0 && iy < in_h && ix >= 0 && ix < in_w) {{\n\
+                                 const size_t x_base = (static_cast<size_t>(iy) * in_w + ix) * in_ch;\n\
+                                 const size_t w_base = static_cast<size_t>(oc) * K + w_off;\n\
+                                 for (int ic = 0; ic < in_ch; ++ic) {{\n\
+                                     acc = fmaf(static_cast<float>(x[x_base + ic]), static_cast<float>(w[w_base + ic]), acc);\n\
+                                 }}\n\
+                             }}\n\
+                             w_off += in_ch;\n\
+                         }}\n\
+                     }}\n\
+                     out[static_cast<size_t>(row) * out_ch + oc] = {st};\n\
+                 }}"
+            );
+            spec.default_grid(sched)
+        }
     }
 }
 

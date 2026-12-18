@@ -171,6 +171,56 @@ pub fn emit_contract_metal(
         ContractGeometry::TiledGemm { m, n, k } => emit_tiled_gemm_metal(
             out, sym, m, n, k, spec, sched, &sig_parts, &buf_encs, &scalars,
         ),
+        ContractGeometry::Conv2d {
+            kernel_h,
+            kernel_w,
+            stride,
+            pad,
+            ..
+        } => {
+            let mut acc_map = BTreeMap::new();
+            acc_map.insert("acc", "acc");
+            let epi = spec.epilogue.as_ref().map_or_else(
+                || "acc".to_owned(),
+                |e| emit_metal_epilogue_expr(e, &acc_map, &buf_encs, &scalars, "row", "0", "oc"),
+            );
+            let st = match spec.out_enc {
+                QuantEncoding::U8 => format!("uchar(rint(clamp({epi}, 0.0f, 255.0f)))"),
+                QuantEncoding::F32 => epi,
+                other => FormatCodec::for_encoding(other)
+                    .map_or_else(|| epi.clone(), |c| c.metal_encode_scalar(&epi)),
+            };
+            let _ = writeln!(
+                out,
+                "\nkernel void {sym}(\n    {},\n    uint2 gid [[thread_position_in_grid]]\n) {{\n\
+                     const int oc = int(gid.x);\n\
+                     const int row = int(gid.y);\n\
+                     if (oc >= p.out_ch || row >= p.out_h * p.out_w) return;\n\
+                     const int oh = row / p.out_w;\n\
+                     const int ow = row - oh * p.out_w;\n\
+                     const int K = {kernel_h} * {kernel_w} * p.in_ch;\n\
+                     float acc = 0.0f;\n\
+                     int w_off = 0;\n\
+                     for (int ky = 0; ky < {kernel_h}; ++ky) {{\n\
+                         const int iy = oh * {stride} + ky - {pad};\n\
+                         for (int kx = 0; kx < {kernel_w}; ++kx) {{\n\
+                             const int ix = ow * {stride} + kx - {pad};\n\
+                             if (iy >= 0 && iy < p.in_h && ix >= 0 && ix < p.in_w) {{\n\
+                                 const size_t x_base = (size_t(iy) * p.in_w + ix) * p.in_ch;\n\
+                                 const size_t w_base = size_t(oc) * K + w_off;\n\
+                                 for (int ic = 0; ic < p.in_ch; ++ic) {{\n\
+                                     acc = fma(float(x[x_base + ic]), float(w[w_base + ic]), acc);\n\
+                                 }}\n\
+                             }}\n\
+                             w_off += p.in_ch;\n\
+                         }}\n\
+                     }}\n\
+                     out[size_t(row) * p.out_ch + oc] = {st};\n\
+                 }}",
+                sig_parts.join(",\n    ")
+            );
+            spec.default_grid(sched)
+        }
     }
 }
 

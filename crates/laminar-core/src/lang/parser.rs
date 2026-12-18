@@ -4889,6 +4889,33 @@ impl Parser {
                             let cap = self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
                             TileExpr::softcap(x, cap)
                         }
+                        "relu" => {
+                            let x = self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                            TileExpr::relu(x)
+                        }
+                        "requant_u8" => {
+                            let x = self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                            self.expect(&TokenKind::Comma)?;
+                            let inv_s =
+                                self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                            TileExpr::requant_u8(x, inv_s)
+                        }
+                        "upsample_add" => {
+                            let lo = self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                            self.expect(&TokenKind::Comma)?;
+                            let lat = self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                            self.expect(&TokenKind::Comma)?;
+                            let s_lo =
+                                self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                            self.expect(&TokenKind::Comma)?;
+                            let s_lat =
+                                self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                            TileExpr::upsample_add(lo, lat, s_lo, s_lat)
+                        }
+                        "softmax_norm" => {
+                            let x = self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                            TileExpr::softmax_norm(x)
+                        }
                         "max" | "min" => {
                             let op = if name == "max" {
                                 TileBinaryOp::Max
@@ -4955,6 +4982,7 @@ impl Parser {
 
     #[expect(
         clippy::too_many_lines,
+        clippy::similar_names,
         reason = "Parses composable `contract <geometry>(...) { epilogue { <TileExpr> } }` blocks."
     )]
     fn parse_contract_block(
@@ -4962,7 +4990,7 @@ impl Parser {
         scalar_params: &std::collections::BTreeSet<String>,
     ) -> Result<ContractSpec, ParseError> {
         let (geom_kw, geom_span) = self.expect_ident(
-            "contract geometry (`dense_gemv`, `grouped_moe_gate_up`, `grouped_moe_down_combine`, or `tiled_gemm`)",
+            "contract geometry (`dense_gemv`, `grouped_moe_gate_up`, `grouped_moe_down_combine`, `tiled_gemm`, or `conv2d`)",
         )?;
         self.expect(&TokenKind::LParen)?;
 
@@ -4972,6 +5000,14 @@ impl Parser {
         let mut hidden: Option<usize> = None;
         let mut intermediate: Option<usize> = None;
         let mut top_k: Option<usize> = None;
+        let mut in_ch: Option<usize> = None;
+        let mut out_ch: Option<usize> = None;
+        let mut in_h: Option<usize> = None;
+        let mut in_w: Option<usize> = None;
+        let mut kernel_h: Option<usize> = None;
+        let mut kernel_w: Option<usize> = None;
+        let mut stride: Option<usize> = None;
+        let mut pad: Option<usize> = None;
         let mut weight_enc: Option<QuantEncoding> = None;
         let mut act_enc: Option<QuantEncoding> = None;
         let mut out_enc: Option<QuantEncoding> = None;
@@ -4993,6 +5029,24 @@ impl Parser {
                     fspan,
                 )?,
                 "top_k" => set_once(&mut top_k, self.expect_usize("top_k")?, "top_k", fspan)?,
+                "in_ch" => set_once(&mut in_ch, self.expect_usize("in_ch")?, "in_ch", fspan)?,
+                "out_ch" => set_once(&mut out_ch, self.expect_usize("out_ch")?, "out_ch", fspan)?,
+                "in_h" => set_once(&mut in_h, self.expect_usize("in_h")?, "in_h", fspan)?,
+                "in_w" => set_once(&mut in_w, self.expect_usize("in_w")?, "in_w", fspan)?,
+                "kernel_h" => set_once(
+                    &mut kernel_h,
+                    self.expect_usize("kernel_h")?,
+                    "kernel_h",
+                    fspan,
+                )?,
+                "kernel_w" => set_once(
+                    &mut kernel_w,
+                    self.expect_usize("kernel_w")?,
+                    "kernel_w",
+                    fspan,
+                )?,
+                "stride" => set_once(&mut stride, self.expect_usize("stride")?, "stride", fspan)?,
+                "pad" => set_once(&mut pad, self.expect_usize("pad")?, "pad", fspan)?,
                 "variant" => {
                     let (vkw, vspan) = self.expect_ident(
                         "AbsVQ variant (`absvq_4d256`, `absvq_8d16`, or `absvq_256`)",
@@ -5115,6 +5169,16 @@ impl Parser {
                 m: require_field(m, "m", "contract tiled_gemm", geom_span)?,
                 n: require_field(n, "n", "contract tiled_gemm", geom_span)?,
                 k: require_field(k, "k", "contract tiled_gemm", geom_span)?,
+            },
+            "conv2d" => ContractGeometry::Conv2d {
+                in_ch: require_field(in_ch, "in_ch", "contract conv2d", geom_span)?,
+                out_ch: require_field(out_ch, "out_ch", "contract conv2d", geom_span)?,
+                in_h: require_field(in_h, "in_h", "contract conv2d", geom_span)?,
+                in_w: require_field(in_w, "in_w", "contract conv2d", geom_span)?,
+                kernel_h: require_field(kernel_h, "kernel_h", "contract conv2d", geom_span)?,
+                kernel_w: require_field(kernel_w, "kernel_w", "contract conv2d", geom_span)?,
+                stride: stride.unwrap_or(1),
+                pad: pad.unwrap_or(0),
             },
             other => {
                 return Err(ParseError::new(

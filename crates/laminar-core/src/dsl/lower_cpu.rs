@@ -491,7 +491,7 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             [1, 1, 1]
         }
         KernelBody::TileProgram(tp) => emit_tile_program_cpu(&mut src, &entry_symbol, tp, program),
-        KernelBody::Contract(c) => emit_contract_cpu(&mut src, &entry_symbol, c, program),
+        KernelBody::Contract(c) => emit_contract_cpu(&mut src, &entry_symbol, c, program, arch),
         KernelBody::TiledGemmDesc(g) => {
             emit_tiled_gemm_desc_cpu(&mut src, &entry_symbol, g, program, arch)
         }
@@ -516,6 +516,8 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
                 "-std=c++20".to_owned(),
                 "-O3".to_owned(),
                 "-pthread".to_owned(),
+                "-fno-trapping-math".to_owned(),
+                "-fno-math-errno".to_owned(),
                 "-mavx512f".to_owned(),
                 "-mavx512vl".to_owned(),
                 "-mfma".to_owned(),
@@ -530,6 +532,8 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
                 "-std=c++20".to_owned(),
                 "-O3".to_owned(),
                 "-pthread".to_owned(),
+                "-fno-trapping-math".to_owned(),
+                "-fno-math-errno".to_owned(),
                 "-mavx2".to_owned(),
                 "-mfma".to_owned(),
             ];
@@ -542,6 +546,8 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             "-std=c++20".to_owned(),
             "-O3".to_owned(),
             "-pthread".to_owned(),
+            "-fno-trapping-math".to_owned(),
+            "-fno-math-errno".to_owned(),
         ],
     };
 
@@ -4328,6 +4334,7 @@ fn emit_contract_cpu(
     sym: &str,
     spec: &crate::dsl::contract_ir::ContractSpec,
     program: &KernelProgram,
+    arch: TargetArch,
 ) -> [u32; 3] {
     use crate::dsl::{contract_ir::ContractGeometry, tile_ir::TileParam};
     use std::collections::BTreeMap;
@@ -4419,6 +4426,9 @@ fn emit_contract_cpu(
             QuantEncoding::Bf16 => format!("siphon_cpu::f32_to_bf16({val})"),
             QuantEncoding::F16 => format!("siphon_cpu::f32_to_f16({val})"),
             QuantEncoding::F32 => val.to_owned(),
+            QuantEncoding::U8 => {
+                format!("static_cast<uint8_t>(std::clamp({val}, 0.0f, 255.0f) + 0.5f)")
+            }
             other => format!("static_cast<{}>({val})", other.cpp_storage_type()),
         }
     };
@@ -4632,6 +4642,264 @@ fn emit_contract_cpu(
                          }}\n\
                      }}"
             );
+        }
+        ContractGeometry::Conv2d {
+            kernel_h,
+            kernel_w,
+            stride,
+            pad,
+            ..
+        } => {
+            let mut acc_map = BTreeMap::new();
+            acc_map.insert("acc", "acc");
+            let epi = spec.epilogue.as_ref().map_or_else(
+                || "acc".to_owned(),
+                |e| emit_cpu_contract_expr(e, &acc_map, &buf_encs, "row", "0", "col"),
+            );
+            let st = cpu_store_out(&epi);
+            let mma = resolve_cpu_mma(arch, program.schedule.mma, spec.act_enc, spec.weight_enc);
+            let shape = cpu_mma_shape(mma);
+            let use_vnni = shape.is_vnni
+                && matches!(spec.act_enc, QuantEncoding::U8 | QuantEncoding::Int8)
+                && spec.weight_enc == QuantEncoding::Int8;
+            let is_pointwise = kernel_h == 1 && kernel_w == 1 && stride == 1 && pad == 0;
+
+            let _ = writeln!(
+                out,
+                "    // Conv2d ({kernel_h}x{kernel_w} s={stride} p={pad}) | CpuMma={mma:?} + KernelHybridPool\n\
+                     constexpr int kKh = {kernel_h};\n\
+                     constexpr int kKw = {kernel_w};\n\
+                     constexpr int kStride = {stride};\n\
+                     constexpr int kPad = {pad};\n\
+                     if (in_h <= 0 || in_w <= 0 || in_ch <= 0 || out_ch <= 0 || out_h <= 0 || out_w <= 0) return;\n\
+                     const int M = out_h * out_w;\n\
+                     const int K = kKh * kKw * in_ch;"
+            );
+
+            if use_vnni {
+                let is_signed_a = spec.act_enc == QuantEncoding::Int8;
+                let is_8x12 = mma == MmaInst::CpuAvx2Vnni8x12;
+                let pack_b_stride = if is_8x12 { 32 } else { 64 };
+                let micro_call = if is_8x12 {
+                    "gemm_micro_vnni_12x8(a_strip, k_pad, bp_nb, k_pad, rm, c_tile, 32);"
+                } else {
+                    "gemm_micro_vnni_6x16(a_strip, k_pad, bp_nb, k_pad, rm, c_tile);"
+                };
+                let _ = writeln!(
+                    out,
+                    "    constexpr int kMr = {};\n\
+                         constexpr int kNr = {};\n\
+                         const int k_pad = (K + 3) & ~3;\n\
+                         const int kg_n = k_pad >> 2;\n\
+                         const int n_blocks = (out_ch + kNr - 1) / kNr;\n\
+                         const size_t nb_bytes = static_cast<size_t>(kg_n) * {pack_b_stride};\n\
+                         thread_local std::vector<int8_t> b_all;\n\
+                         thread_local std::vector<int32_t> b_col_sum;\n\
+                         if (b_all.size() < static_cast<size_t>(n_blocks) * nb_bytes) b_all.resize(static_cast<size_t>(n_blocks) * nb_bytes);\n\
+                         if (b_col_sum.size() < static_cast<size_t>(out_ch)) b_col_sum.resize(static_cast<size_t>(out_ch));\n\
+                         std::memset(b_all.data(), 0, static_cast<size_t>(n_blocks) * nb_bytes);\n\
+                         for (int nb = 0; nb < n_blocks; ++nb) {{\n\
+                             const int c0 = nb * kNr;\n\
+                             const int cn = std::min(kNr, out_ch - c0);\n\
+                             int8_t* bp = b_all.data() + static_cast<size_t>(nb) * nb_bytes;\n\
+                             for (int ci = 0; ci < cn; ++ci) {{\n\
+                                 const int8_t* wrow = reinterpret_cast<const int8_t*>(w) + static_cast<size_t>(c0 + ci) * static_cast<size_t>(K);\n\
+                                 int32_t csum = 0;\n\
+                                 const int half = ci >> 3;\n\
+                                 const int ol = ci & 7;\n\
+                                 for (int kk = 0; kk < K; ++kk) {{\n\
+                                     const int8_t bv = wrow[kk];\n\
+                                     csum += static_cast<int32_t>(bv);\n\
+                                     bp[static_cast<size_t>(kk >> 2) * {pack_b_stride} + static_cast<size_t>(half) * 32 + static_cast<size_t>(ol) * 4 + static_cast<size_t>(kk & 3)] = bv;\n\
+                                 }}\n\
+                                 b_col_sum[static_cast<size_t>(c0 + ci)] = csum;\n\
+                             }}\n\
+                         }}\n\
+                         const int8_t* b_all_ptr = b_all.data();\n\
+                         const int32_t* b_sum_ptr = b_col_sum.data();\n\
+                         auto run_rows = [&](int32_t y_lo, int32_t y_hi) {{\n\
+                             thread_local std::vector<uint8_t> a_patch;\n\
+                             const size_t ap_bytes = static_cast<size_t>(kMr) * static_cast<size_t>(k_pad);\n\
+                             if (a_patch.size() < ap_bytes) a_patch.resize(ap_bytes);\n\
+                             alignas(64) int32_t c_tile[kMr * kNr];\n\
+                             for (int32_t oh = y_lo; oh < y_hi; ++oh) {{\n\
+                                 for (int ow0 = 0; ow0 < out_w; ow0 += kMr) {{\n\
+                                     const int rm = std::min(kMr, out_w - ow0);\n\
+                                     const int r0 = oh * out_w + ow0;\n\
+                                     const uint8_t* a_strip = nullptr;\n\
+                                     if ({is_pointwise} && !{is_signed_a} && (K == k_pad)) {{\n\
+                                         a_strip = reinterpret_cast<const uint8_t*>(x) + static_cast<size_t>(r0) * static_cast<size_t>(in_ch);\n\
+                                     }} else {{\n\
+                                         for (int ri = 0; ri < rm; ++ri) {{\n\
+                                             const int ow = ow0 + ri;\n\
+                                             uint8_t* dst = a_patch.data() + static_cast<size_t>(ri) * static_cast<size_t>(k_pad);\n\
+                                             int off = 0;\n\
+                                             for (int ky = 0; ky < kKh; ++ky) {{\n\
+                                                 const int iy = oh * kStride + ky - kPad;\n\
+                                                 if (static_cast<unsigned>(iy) >= static_cast<unsigned>(in_h)) {{\n\
+                                                     std::memset(dst + off, {pad_byte}, static_cast<size_t>(kKw) * static_cast<size_t>(in_ch));\n\
+                                                     off += kKw * in_ch;\n\
+                                                     continue;\n\
+                                                 }}\n\
+                                                 const uint8_t* xrow = reinterpret_cast<const uint8_t*>(x) + static_cast<size_t>(iy) * static_cast<size_t>(in_w) * static_cast<size_t>(in_ch);\n\
+                                                 for (int kx = 0; kx < kKw; ++kx) {{\n\
+                                                     const int ix = ow * kStride + kx - kPad;\n\
+                                                     if (static_cast<unsigned>(ix) < static_cast<unsigned>(in_w)) {{\n\
+                                                         const uint8_t* src = xrow + static_cast<size_t>(ix) * static_cast<size_t>(in_ch);\n\
+                                                         if ({is_signed_a}) {{\n\
+                                                             for (int ic = 0; ic < in_ch; ++ic) dst[off + ic] = static_cast<uint8_t>(src[ic] ^ 0x80u);\n\
+                                                         }} else {{\n\
+                                                             std::memcpy(dst + off, src, static_cast<size_t>(in_ch));\n\
+                                                         }}\n\
+                                                     }} else {{\n\
+                                                         std::memset(dst + off, {pad_byte}, static_cast<size_t>(in_ch));\n\
+                                                     }}\n\
+                                                     off += in_ch;\n\
+                                                 }}\n\
+                                             }}\n\
+                                             for (int kk = K; kk < k_pad; ++kk) dst[kk] = 0u;\n\
+                                         }}\n\
+                                         a_strip = a_patch.data();\n\
+                                     }}\n\
+                                     for (int nb = 0; nb < n_blocks; ++nb) {{\n\
+                                         const int c0 = nb * kNr;\n\
+                                         const int cn = std::min(kNr, out_ch - c0);\n\
+                                         const int8_t* bp_nb = b_all_ptr + static_cast<size_t>(nb) * nb_bytes;\n\
+                                         {micro_call}\n\
+                                         for (int ri = 0; ri < rm; ++ri) {{\n\
+                                             const int row = r0 + ri;\n\
+                                             const size_t out_row = static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
+                                             for (int ci = 0; ci < cn; ++ci) {{\n\
+                                                 const int col = c0 + ci;\n\
+                                                 int32_t acc_i32 = c_tile[ri * kNr + ci];\n\
+                                                 if ({is_signed_a}) acc_i32 -= 128 * b_sum_ptr[col];\n\
+                                                 float acc = static_cast<float>(acc_i32);\n\
+                                                 out[out_row + static_cast<size_t>(ci)] = {st};\n\
+                                             }}\n\
+                                         }}\n\
+                                     }}\n\
+                                 }}\n\
+                             }}\n\
+                         }};\n\
+                         const int64_t total_macs = static_cast<int64_t>(M) * static_cast<int64_t>(out_ch) * static_cast<int64_t>(K);\n\
+                         if (total_macs >= 65536LL && out_h >= 4) {{\n\
+                             get_kernel_hybrid_pool().parallel_for(out_h, 2, std::min(out_h / 3, 16), total_macs >= 8000000LL, run_rows);\n\
+                         }} else {{\n\
+                             run_rows(0, out_h);\n\
+                         }}",
+                    shape.mr,
+                    shape.nr,
+                    pad_byte = if is_signed_a { "0x80" } else { "0" },
+                );
+            } else {
+                let f32_mma = if shape.is_vnni {
+                    resolve_cpu_mma(arch, MmaInst::None, QuantEncoding::F32, QuantEncoding::F32)
+                } else {
+                    mma
+                };
+                let f32_shape = cpu_mma_shape(f32_mma);
+                let micro_call = match f32_mma {
+                    MmaInst::CpuAvx512Fma32x6 => {
+                        "gemm_micro_f32_6x32(a_strip, K, bp_nb, K, rm, c_tile);"
+                    }
+                    MmaInst::CpuNeonFma8x4 => {
+                        "gemm_micro_f32_4x8(a_strip, K, bp_nb, K, rm, c_tile);"
+                    }
+                    _ => "gemm_micro_f32_4x16(a_strip, K, bp_nb, K, rm, c_tile);",
+                };
+                let w_elem = cpu_load_w(
+                    "w",
+                    None,
+                    "static_cast<size_t>(c0 + ci)",
+                    "static_cast<size_t>(kk)",
+                    "K",
+                );
+                let x_elem = cpu_load_act("x", "src_off + static_cast<size_t>(ic)");
+                let is_direct_f32 = is_pointwise && spec.act_enc == QuantEncoding::F32;
+                let _ = writeln!(
+                    out,
+                    "    constexpr int kMr = {};\n\
+                         constexpr int kNr = {};\n\
+                         const int n_blocks = (out_ch + kNr - 1) / kNr;\n\
+                         const size_t nb_elems = static_cast<size_t>(K) * static_cast<size_t>(kNr);\n\
+                         thread_local std::vector<float> b_all;\n\
+                         if (b_all.size() < static_cast<size_t>(n_blocks) * nb_elems) b_all.resize(static_cast<size_t>(n_blocks) * nb_elems);\n\
+                         for (int nb = 0; nb < n_blocks; ++nb) {{\n\
+                             const int c0 = nb * kNr;\n\
+                             const int cn = std::min(kNr, out_ch - c0);\n\
+                             float* bp_base = b_all.data() + static_cast<size_t>(nb) * nb_elems;\n\
+                             for (int kk = 0; kk < K; ++kk) {{\n\
+                                 float* bp = bp_base + static_cast<size_t>(kk) * static_cast<size_t>(kNr);\n\
+                                 for (int ci = 0; ci < cn; ++ci) bp[ci] = {w_elem};\n\
+                                 for (int ci = cn; ci < kNr; ++ci) bp[ci] = 0.0f;\n\
+                             }}\n\
+                         }}\n\
+                         const float* b_all_ptr = b_all.data();\n\
+                         auto run_rows = [&](int32_t y_lo, int32_t y_hi) {{\n\
+                             thread_local std::vector<float> a_patch;\n\
+                             const size_t ap_elems = static_cast<size_t>(kMr) * static_cast<size_t>(K);\n\
+                             if (!{is_direct_f32} && a_patch.size() < ap_elems) a_patch.resize(ap_elems);\n\
+                             alignas(64) float c_tile[kMr * kNr];\n\
+                             for (int32_t oh = y_lo; oh < y_hi; ++oh) {{\n\
+                                 for (int ow0 = 0; ow0 < out_w; ow0 += kMr) {{\n\
+                                     const int rm = std::min(kMr, out_w - ow0);\n\
+                                     const int r0 = oh * out_w + ow0;\n\
+                                     const float* a_strip = nullptr;\n\
+                                     if ({is_direct_f32}) {{\n\
+                                         a_strip = reinterpret_cast<const float*>(x) + static_cast<size_t>(r0) * static_cast<size_t>(in_ch);\n\
+                                     }} else {{\n\
+                                         for (int ri = 0; ri < rm; ++ri) {{\n\
+                                             const int ow = ow0 + ri;\n\
+                                             float* dst = a_patch.data() + static_cast<size_t>(ri) * static_cast<size_t>(K);\n\
+                                             int off = 0;\n\
+                                             for (int ky = 0; ky < kKh; ++ky) {{\n\
+                                                 const int iy = oh * kStride + ky - kPad;\n\
+                                                 if (static_cast<unsigned>(iy) >= static_cast<unsigned>(in_h)) {{\n\
+                                                     std::memset(dst + off, 0, static_cast<size_t>(kKw) * static_cast<size_t>(in_ch) * sizeof(float));\n\
+                                                     off += kKw * in_ch;\n\
+                                                     continue;\n\
+                                                 }}\n\
+                                                 for (int kx = 0; kx < kKw; ++kx) {{\n\
+                                                     const int ix = ow * kStride + kx - kPad;\n\
+                                                     if (static_cast<unsigned>(ix) < static_cast<unsigned>(in_w)) {{\n\
+                                                         const size_t src_off = (static_cast<size_t>(iy) * static_cast<size_t>(in_w) + static_cast<size_t>(ix)) * static_cast<size_t>(in_ch);\n\
+                                                         for (int ic = 0; ic < in_ch; ++ic) dst[off + ic] = {x_elem};\n\
+                                                     }} else {{\n\
+                                                         std::memset(dst + off, 0, static_cast<size_t>(in_ch) * sizeof(float));\n\
+                                                     }}\n\
+                                                     off += in_ch;\n\
+                                                 }}\n\
+                                             }}\n\
+                                         }}\n\
+                                         a_strip = a_patch.data();\n\
+                                     }}\n\
+                                     for (int nb = 0; nb < n_blocks; ++nb) {{\n\
+                                         const int c0 = nb * kNr;\n\
+                                         const int cn = std::min(kNr, out_ch - c0);\n\
+                                         const float* bp_nb = b_all_ptr + static_cast<size_t>(nb) * nb_elems;\n\
+                                         {micro_call}\n\
+                                         for (int ri = 0; ri < rm; ++ri) {{\n\
+                                             const int row = r0 + ri;\n\
+                                             const size_t out_row = static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
+                                             for (int ci = 0; ci < cn; ++ci) {{\n\
+                                                 const int col = c0 + ci;\n\
+                                                 float acc = c_tile[ri * kNr + ci];\n\
+                                                 out[out_row + static_cast<size_t>(ci)] = {st};\n\
+                                             }}\n\
+                                         }}\n\
+                                     }}\n\
+                                 }}\n\
+                             }}\n\
+                         }};\n\
+                         const int64_t total_macs = static_cast<int64_t>(M) * static_cast<int64_t>(out_ch) * static_cast<int64_t>(K);\n\
+                         if (total_macs >= 32768LL && out_h >= 4) {{\n\
+                             get_kernel_hybrid_pool().parallel_for(out_h, 2, std::min(out_h / 3, 16), total_macs >= 1500000LL, run_rows);\n\
+                         }} else {{\n\
+                             run_rows(0, out_h);\n\
+                         }}",
+                    f32_shape.mr, f32_shape.nr,
+                );
+            }
         }
     }
     let _ = writeln!(out, "}}");

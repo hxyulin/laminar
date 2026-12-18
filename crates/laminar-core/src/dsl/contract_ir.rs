@@ -138,6 +138,26 @@ pub enum ContractGeometry {
         /// Inner reduction width (`K`).
         k: usize,
     },
+    /// 2D spatial convolution contraction (NHWC activations, OHWI weights, NHWC output):
+    /// `acc[oh, ow, oc] = sum_{ky, kx, ic} x[oh*stride + ky - pad, ow*stride + kx - pad, ic] * w[oc, ky, kx, ic]`.
+    Conv2d {
+        /// Input channels (`C_in`).
+        in_ch: usize,
+        /// Output channels (`C_out`).
+        out_ch: usize,
+        /// Input spatial height (`H_in`).
+        in_h: usize,
+        /// Input spatial width (`W_in`).
+        in_w: usize,
+        /// Convolution kernel height (`K_h`).
+        kernel_h: usize,
+        /// Convolution kernel width (`K_w`).
+        kernel_w: usize,
+        /// Spatial stride (`>= 1`).
+        stride: usize,
+        /// Symmetric zero padding (`>= 0`).
+        pad: usize,
+    },
 }
 
 impl ContractGeometry {
@@ -151,6 +171,7 @@ impl ContractGeometry {
             Self::GroupedMoeAbsVqW1 { .. } => "grouped_moe_absvq_w1",
             Self::GroupedMoeAbsVqW2Combine { .. } => "grouped_moe_absvq_w2_combine",
             Self::TiledGemm { .. } => "tiled_gemm",
+            Self::Conv2d { .. } => "conv2d",
         }
     }
 
@@ -158,7 +179,7 @@ impl ContractGeometry {
     #[must_use]
     pub const fn accumulator_symbols(&self, has_outer_scale: bool) -> &'static [&'static str] {
         match self {
-            Self::DenseGemv { .. } | Self::TiledGemm { .. } => {
+            Self::DenseGemv { .. } | Self::TiledGemm { .. } | Self::Conv2d { .. } => {
                 if has_outer_scale {
                     &["acc", "outer_scale"]
                 } else {
@@ -637,6 +658,39 @@ impl ContractSpec {
                     encoding: QuantEncoding::I32,
                 });
             }
+            ContractGeometry::Conv2d { .. } => {
+                params.push(TileParam::Buffer {
+                    name: "x".to_owned(),
+                    role: ArgRole::ActivationIn,
+                    encoding: self.act_enc,
+                    read_only: true,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                });
+                params.push(TileParam::Buffer {
+                    name: "w".to_owned(),
+                    role: ArgRole::ReadOnlyWeight,
+                    encoding: self.weight_enc,
+                    read_only: true,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                });
+                params.push(TileParam::Buffer {
+                    name: "out".to_owned(),
+                    role: ArgRole::Output,
+                    encoding: self.out_enc,
+                    read_only: false,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                });
+                params.extend(self.extra_params.iter().cloned());
+                for name in ["in_h", "in_w", "in_ch", "out_ch", "out_h", "out_w"] {
+                    params.push(TileParam::Scalar {
+                        name: name.to_owned(),
+                        encoding: QuantEncoding::I32,
+                    });
+                }
+            }
         }
         params
     }
@@ -849,6 +903,27 @@ impl ContractSpec {
                 l2_swizzle: L2Swizzle::None,
                 warp_spec: WarpSpecialize::None,
             },
+            ContractGeometry::Conv2d { .. } => TileSchedule {
+                block_threads: 64,
+                rows_per_warp: 1,
+                tile_m: 6,
+                tile_n: 16,
+                tile_k: 4,
+                split_k: 1,
+                vec_bytes: 16,
+                unroll: 2,
+                load_policy: LoadPolicy::CachedCa,
+                stages: 1,
+                preload_stages: 0,
+                reduce_scope: ReduceScope::Warp,
+                mma: MmaInst::None,
+                staging: StagingMode::Smem,
+                pdl,
+                occupancy,
+                k_reduce: KReductionOrder::Default,
+                l2_swizzle: L2Swizzle::None,
+                warp_spec: WarpSpecialize::None,
+            },
         }
     }
 
@@ -898,6 +973,22 @@ impl ContractSpec {
                     1,
                 ]
             }
+            ContractGeometry::Conv2d {
+                out_ch,
+                in_h,
+                in_w,
+                kernel_h,
+                kernel_w,
+                stride,
+                pad,
+                ..
+            } => {
+                let oh = (in_h + 2 * pad).saturating_sub(kernel_h) / stride.max(1) + 1;
+                let ow = (in_w + 2 * pad).saturating_sub(kernel_w) / stride.max(1) + 1;
+                let pixels = (oh * ow) as u32;
+                let oc = out_ch as u32;
+                [oc.div_ceil(16).max(1), pixels.div_ceil(16).max(1), 1]
+            }
         }
     }
 
@@ -929,6 +1020,25 @@ impl ContractSpec {
                 ..
             } => 2.0 * (top_k as f64) * (hidden as f64) * (intermediate as f64),
             ContractGeometry::TiledGemm { m, n, k } => 2.0 * (m as f64) * (n as f64) * (k as f64),
+            ContractGeometry::Conv2d {
+                in_ch,
+                out_ch,
+                in_h,
+                in_w,
+                kernel_h,
+                kernel_w,
+                stride,
+                pad,
+            } => {
+                let oh = (in_h + 2 * pad).saturating_sub(kernel_h) / stride.max(1) + 1;
+                let ow = (in_w + 2 * pad).saturating_sub(kernel_w) / stride.max(1) + 1;
+                2.0 * (oh as f64)
+                    * (ow as f64)
+                    * (out_ch as f64)
+                    * (in_ch as f64)
+                    * (kernel_h as f64)
+                    * (kernel_w as f64)
+            }
         }
     }
 
@@ -993,6 +1103,26 @@ impl ContractSpec {
                     + (n as f64) * (k as f64) * eff_w_bytes
                     + (m as f64) * (n as f64) * o_bytes
             }
+            ContractGeometry::Conv2d {
+                in_ch,
+                out_ch,
+                in_h,
+                in_w,
+                kernel_h,
+                kernel_w,
+                stride,
+                pad,
+            } => {
+                let oh = (in_h + 2 * pad).saturating_sub(kernel_h) / stride.max(1) + 1;
+                let ow = (in_w + 2 * pad).saturating_sub(kernel_w) / stride.max(1) + 1;
+                (in_h as f64) * (in_w as f64) * (in_ch as f64) * a_bytes
+                    + (out_ch as f64)
+                        * (in_ch as f64)
+                        * (kernel_h as f64)
+                        * (kernel_w as f64)
+                        * eff_w_bytes
+                    + (oh as f64) * (ow as f64) * (out_ch as f64) * o_bytes
+            }
         }
     }
 
@@ -1007,6 +1137,7 @@ impl ContractSpec {
             ContractGeometry::GroupedMoeAbsVqW1 { .. }
                 | ContractGeometry::GroupedMoeAbsVqW2Combine { .. }
         );
+        let is_conv2d = matches!(self.geometry, ContractGeometry::Conv2d { .. });
         if !is_absvq {
             ensure!(
                 self.weight_codec().is_some(),
@@ -1015,12 +1146,12 @@ impl ContractSpec {
             );
         }
         ensure!(
-            self.act_codec().is_some(),
+            self.act_codec().is_some() || (is_conv2d && self.act_enc == QuantEncoding::U8),
             "Contract activation encoding `{:?}` is not supported by FormatCodec",
             self.act_enc
         );
         ensure!(
-            self.out_codec().is_some(),
+            self.out_codec().is_some() || (is_conv2d && self.out_enc == QuantEncoding::U8),
             "Contract output encoding `{:?}` is not supported by FormatCodec",
             self.out_enc
         );
@@ -1072,6 +1203,31 @@ impl ContractSpec {
             }
             ContractGeometry::TiledGemm { m, n, k } => {
                 ensure!(m > 0 && n > 0 && k > 0, "TiledGemm requires m, n, k > 0");
+            }
+            ContractGeometry::Conv2d {
+                in_ch,
+                out_ch,
+                in_h,
+                in_w,
+                kernel_h,
+                kernel_w,
+                stride,
+                pad,
+            } => {
+                ensure!(
+                    in_ch > 0
+                        && out_ch > 0
+                        && in_h > 0
+                        && in_w > 0
+                        && kernel_h > 0
+                        && kernel_w > 0
+                        && stride > 0,
+                    "Conv2d requires positive in_ch, out_ch, in_h, in_w, kernel_h, kernel_w, stride"
+                );
+                ensure!(
+                    in_h + 2 * pad >= kernel_h && in_w + 2 * pad >= kernel_w,
+                    "Conv2d kernel ({kernel_h}x{kernel_w}) exceeds padded input ({in_h}x{in_w} + 2*{pad})"
+                );
             }
         }
 
@@ -1539,6 +1695,36 @@ kernel contract_demo_tiled_gemm(
         ] {
             let emitted = prog.adapted_for(arch).emit(arch).expect("emit tiled_gemm");
             assert_ne!(emitted.source, "");
+        }
+    }
+
+    #[test]
+    fn vision_lam_stdlib_roundtrip_and_multi_backend_emit() {
+        let src = include_str!("../../../../stdlib/vision.lam");
+        let parsed = crate::lang::parse_lam(src).expect("parse stdlib/vision.lam");
+        assert_eq!(parsed.len(), 6);
+        let printed = crate::lang::format_lam_file(&parsed);
+        let reparsed = crate::lang::parse_lam(&printed).expect("reparse stdlib/vision.lam");
+        assert_eq!(reparsed, parsed);
+
+        for prog in &parsed {
+            for arch in [
+                crate::dsl::TargetArch::CudaSm120a,
+                crate::dsl::TargetArch::Metal,
+                crate::dsl::TargetArch::VulkanCoopMat,
+                crate::dsl::TargetArch::CpuAvx2,
+                crate::dsl::TargetArch::CpuAvx512,
+                crate::dsl::TargetArch::CpuNeon,
+            ] {
+                let adapted = prog.adapted_for(arch);
+                adapted
+                    .validate(arch)
+                    .unwrap_or_else(|e| panic!("validate {} on {arch}: {e}", prog.name));
+                let emitted = adapted
+                    .emit(arch)
+                    .unwrap_or_else(|e| panic!("emit {} on {arch}: {e}", prog.name));
+                assert_ne!(emitted.source, "");
+            }
         }
     }
 }

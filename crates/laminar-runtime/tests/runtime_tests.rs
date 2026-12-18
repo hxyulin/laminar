@@ -868,6 +868,573 @@ fn bench_live_cpu_hybrid_mma_throughput() {
 #[test]
 #[expect(
     clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::many_single_char_names,
+    clippy::similar_names,
+    reason = "Compiles and verifies all declarative stdlib/vision.lam kernels end-to-end on the host CPU"
+)]
+fn test_live_cpu_vision_lam_stdlib_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = KernelCache::new(dir.path()).unwrap();
+    let rt = CpuSimdRuntime::detect_local(cache);
+
+    let src = include_str!("../../../stdlib/vision.lam");
+    let kernels = laminar_core::lang::parse_lam(src).unwrap();
+    let find = |name: &str| kernels.iter().find(|k| k.name == name).unwrap().clone();
+
+    // 1. vision_conv2d_f32_k3s1_res_relu (3x3 s=1 p=1 FP32 + bias + residual + relu)
+    {
+        let (in_h, in_w, in_ch, out_ch) = (17usize, 23usize, 19usize, 25usize);
+        let prog = find("vision_conv2d_f32_k3s1_res_relu");
+        let compiled = rt.compile_and_load(&prog).unwrap();
+        let sym = compiled.symbol_ptr().unwrap();
+        // SAFETY: Matches ContractGeometry::Conv2d ABI (x, w, out, bias, residual, in_h, in_w, in_ch, out_ch, out_h, out_w).
+        let func: unsafe extern "C" fn(
+            *const f32,
+            *const f32,
+            *mut f32,
+            *const f32,
+            *const f32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+        ) = unsafe { std::mem::transmute(sym) };
+        let x: Vec<f32> = (0..in_h * in_w * in_ch)
+            .map(|i| ((i as i32 * 13 + 7) % 23 - 11) as f32 * 0.05)
+            .collect();
+        let w: Vec<f32> = (0..out_ch * 9 * in_ch)
+            .map(|i| ((i as i32 * 17 + 3) % 19 - 9) as f32 * 0.04)
+            .collect();
+        let bias: Vec<f32> = (0..out_ch).map(|i| (i as f32 - 12.0) * 0.03).collect();
+        let res: Vec<f32> = (0..in_h * in_w * out_ch)
+            .map(|i| ((i % 11) as f32 - 5.0) * 0.05)
+            .collect();
+        let mut out = vec![0.0_f32; in_h * in_w * out_ch];
+        unsafe {
+            func(
+                x.as_ptr(),
+                w.as_ptr(),
+                out.as_mut_ptr(),
+                bias.as_ptr(),
+                res.as_ptr(),
+                in_h as i32,
+                in_w as i32,
+                in_ch as i32,
+                out_ch as i32,
+                in_h as i32,
+                in_w as i32,
+            );
+        }
+        let mut max_err = 0.0_f64;
+        for oh in 0..in_h {
+            for ow in 0..in_w {
+                for oc in 0..out_ch {
+                    let mut acc = 0.0_f64;
+                    for ky in 0..3isize {
+                        let iy = oh as isize + ky - 1;
+                        if iy < 0 || iy >= in_h as isize {
+                            continue;
+                        }
+                        for kx in 0..3isize {
+                            let ix = ow as isize + kx - 1;
+                            if ix < 0 || ix >= in_w as isize {
+                                continue;
+                            }
+                            let x_base = ((iy as usize) * in_w + (ix as usize)) * in_ch;
+                            let w_base = (oc * 9 + (ky as usize) * 3 + (kx as usize)) * in_ch;
+                            for ic in 0..in_ch {
+                                acc += f64::from(x[x_base + ic]) * f64::from(w[w_base + ic]);
+                            }
+                        }
+                    }
+                    let idx = (oh * in_w + ow) * out_ch + oc;
+                    let expected = (acc + f64::from(bias[oc]) + f64::from(res[idx])).max(0.0);
+                    max_err = max_err.max((f64::from(out[idx]) - expected).abs());
+                }
+            }
+        }
+        assert!(max_err < 1e-4, "vision_conv2d_f32 max_err={max_err}");
+    }
+
+    // 2. vision_conv2d_u8_i8_k3s2_requant (3x3 s=2 p=1 u8 x int8 -> u8 with scale + bias + relu + requant)
+    {
+        let (in_h, in_w, in_ch, out_ch) = (24usize, 32usize, 20usize, 36usize);
+        let (out_h, out_w) = (12usize, 16usize);
+        let prog = find("vision_conv2d_u8_i8_k3s2_requant");
+        let compiled = rt.compile_and_load(&prog).unwrap();
+        let sym = compiled.symbol_ptr().unwrap();
+        // SAFETY: Matches ContractGeometry::Conv2d ABI (x, w, out, scale, bias, inv_out_scale, in_h, in_w, in_ch, out_ch, out_h, out_w).
+        let func: unsafe extern "C" fn(
+            *const u8,
+            *const i8,
+            *mut u8,
+            *const f32,
+            *const f32,
+            f32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+        ) = unsafe { std::mem::transmute(sym) };
+        let x: Vec<u8> = (0..in_h * in_w * in_ch)
+            .map(|i| ((i * 31 + 5) % 200) as u8)
+            .collect();
+        let w: Vec<i8> = (0..out_ch * 9 * in_ch)
+            .map(|i| (((i * 29 + 11) % 63) as i32 - 31) as i8)
+            .collect();
+        let scale: Vec<f32> = (0..out_ch).map(|i| 0.0004 + (i as f32) * 0.00001).collect();
+        let bias: Vec<f32> = (0..out_ch).map(|i| (i as f32 - 18.0) * 0.25).collect();
+        let inv_out_scale = 8.0_f32;
+        let mut out = vec![0_u8; out_h * out_w * out_ch];
+        unsafe {
+            func(
+                x.as_ptr(),
+                w.as_ptr(),
+                out.as_mut_ptr(),
+                scale.as_ptr(),
+                bias.as_ptr(),
+                inv_out_scale,
+                in_h as i32,
+                in_w as i32,
+                in_ch as i32,
+                out_ch as i32,
+                out_h as i32,
+                out_w as i32,
+            );
+        }
+        let mut max_diff = 0i32;
+        for oh in 0..out_h {
+            for ow in 0..out_w {
+                for oc in 0..out_ch {
+                    let mut acc = 0_i32;
+                    for ky in 0..3isize {
+                        let iy = (oh as isize) * 2 + ky - 1;
+                        if iy < 0 || iy >= in_h as isize {
+                            continue;
+                        }
+                        for kx in 0..3isize {
+                            let ix = (ow as isize) * 2 + kx - 1;
+                            if ix < 0 || ix >= in_w as isize {
+                                continue;
+                            }
+                            let x_base = ((iy as usize) * in_w + (ix as usize)) * in_ch;
+                            let w_base = (oc * 9 + (ky as usize) * 3 + (kx as usize)) * in_ch;
+                            for ic in 0..in_ch {
+                                acc += i32::from(x[x_base + ic]) * i32::from(w[w_base + ic]);
+                            }
+                        }
+                    }
+                    let y = ((acc as f32) * scale[oc] + bias[oc]).max(0.0);
+                    let q = (y * inv_out_scale).clamp(0.0, 255.0).round_ties_even() as u8;
+                    let idx = (oh * out_w + ow) * out_ch + oc;
+                    max_diff = max_diff.max((i32::from(out[idx]) - i32::from(q)).abs());
+                }
+            }
+        }
+        assert!(
+            max_diff <= 1,
+            "vision_conv2d_u8_i8_k3s2 max_diff={max_diff}"
+        );
+    }
+
+    // 3. vision_conv2d_u8_i8_k1s1_tail (zero-copy 1x1 pointwise path, out_ch=24)
+    {
+        let (h, w_dim, in_ch, out_ch) = (16usize, 20usize, 32usize, 24usize);
+        let prog = find("vision_conv2d_u8_i8_k1s1_tail");
+        let compiled = rt.compile_and_load(&prog).unwrap();
+        let sym = compiled.symbol_ptr().unwrap();
+        let func: unsafe extern "C" fn(
+            *const u8,
+            *const i8,
+            *mut u8,
+            *const f32,
+            *const f32,
+            f32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+        ) = unsafe { std::mem::transmute(sym) };
+        let x: Vec<u8> = (0..h * w_dim * in_ch)
+            .map(|i| ((i * 19 + 3) % 180) as u8)
+            .collect();
+        let wt: Vec<i8> = (0..out_ch * in_ch)
+            .map(|i| (((i * 23 + 7) % 61) as i32 - 30) as i8)
+            .collect();
+        let scale = vec![0.001_f32; out_ch];
+        let bias = vec![2.0_f32; out_ch];
+        let mut out = vec![0_u8; h * w_dim * out_ch];
+        unsafe {
+            func(
+                x.as_ptr(),
+                wt.as_ptr(),
+                out.as_mut_ptr(),
+                scale.as_ptr(),
+                bias.as_ptr(),
+                4.0,
+                h as i32,
+                w_dim as i32,
+                in_ch as i32,
+                out_ch as i32,
+                h as i32,
+                w_dim as i32,
+            );
+        }
+        for pix in 0..h * w_dim {
+            for oc in 0..out_ch {
+                let mut acc = 0_i32;
+                for ic in 0..in_ch {
+                    acc += i32::from(x[pix * in_ch + ic]) * i32::from(wt[oc * in_ch + ic]);
+                }
+                let y = ((acc as f32) * scale[oc] + bias[oc]).max(0.0);
+                let q = (y * 4.0).clamp(0.0, 255.0).round_ties_even() as u8;
+                assert!((i32::from(out[pix * out_ch + oc]) - i32::from(q)).abs() <= 1);
+            }
+        }
+    }
+
+    // 4. vision_fpn_fuse_add_f32 (TileProgram upsample_add + relu alias)
+    {
+        let (pixels, ch) = (512usize, 64usize);
+        let prog = find("vision_fpn_fuse_add_f32");
+        let compiled = rt.compile_and_load(&prog).unwrap();
+        let sym = compiled.symbol_ptr().unwrap();
+        let func: unsafe extern "C" fn(*const f32, *const f32, *mut f32, i32, i32, f32, f32) =
+            unsafe { std::mem::transmute(sym) };
+        let lo: Vec<f32> = (0..pixels * ch)
+            .map(|i| ((i as i32 * 7) % 19 - 9) as f32 * 0.1)
+            .collect();
+        let lat: Vec<f32> = (0..pixels * ch)
+            .map(|i| ((i as i32 * 11) % 17 - 8) as f32 * 0.1)
+            .collect();
+        let mut out = vec![0.0_f32; pixels * ch];
+        unsafe {
+            func(
+                lo.as_ptr(),
+                lat.as_ptr(),
+                out.as_mut_ptr(),
+                pixels as i32,
+                ch as i32,
+                0.7,
+                0.3,
+            );
+        }
+        for i in 0..pixels * ch {
+            let expected = (lo[i] * 0.7 + lat[i] * 0.3).max(0.0);
+            assert!((out[i] - expected).abs() < 1e-5);
+        }
+    }
+
+    // 5. vision_dsnt_soft_argmax (TileProgram softmax_norm alias -> 2D expected coordinates)
+    {
+        let (num_maps, side) = (16usize, 16usize);
+        let hw = side * side;
+        let prog = find("vision_dsnt_soft_argmax");
+        let compiled = rt.compile_and_load(&prog).unwrap();
+        let sym = compiled.symbol_ptr().unwrap();
+        let func: unsafe extern "C" fn(*const f32, *const f32, *const f32, *mut f32, i32, i32) =
+            unsafe { std::mem::transmute(sym) };
+        let mut grid_x = vec![0.0_f32; hw];
+        let mut grid_y = vec![0.0_f32; hw];
+        for y in 0..side {
+            for x in 0..side {
+                grid_x[y * side + x] = (x as f32 + 0.5) / side as f32;
+                grid_y[y * side + x] = (y as f32 + 0.5) / side as f32;
+            }
+        }
+        let logits: Vec<f32> = (0..num_maps * hw)
+            .map(|i| ((i as i32 * 17 + 5) % 41 - 20) as f32 * 0.25)
+            .collect();
+        let mut coords = vec![0.0_f32; num_maps * 2];
+        unsafe {
+            func(
+                logits.as_ptr(),
+                grid_x.as_ptr(),
+                grid_y.as_ptr(),
+                coords.as_mut_ptr(),
+                num_maps as i32,
+                hw as i32,
+            );
+        }
+        for m in 0..num_maps {
+            let slice = &logits[m * hw..(m + 1) * hw];
+            let max_v = slice.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f64> = slice.iter().map(|&v| f64::from(v - max_v).exp()).collect();
+            let sum_e: f64 = exps.iter().sum();
+            let mut ex = 0.0_f64;
+            let mut ey = 0.0_f64;
+            for i in 0..hw {
+                let p = exps[i] / sum_e;
+                ex += p * f64::from(grid_x[i]);
+                ey += p * f64::from(grid_y[i]);
+            }
+            assert!(
+                (f64::from(coords[m * 2]) - ex).abs() < 1e-5,
+                "DSNT x mismatch at map {m}"
+            );
+            assert!(
+                (f64::from(coords[m * 2 + 1]) - ey).abs() < 1e-5,
+                "DSNT y mismatch at map {m}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "Manual host throughput benchmark for declarative stdlib/vision.lam kernels"]
+#[expect(
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::many_single_char_names,
+    clippy::similar_names,
+    reason = "Measures end-to-end latency and GOPS/GFLOP/s of declarative stdlib/vision.lam conv2d and DSNT kernels"
+)]
+fn bench_live_cpu_vision_lam_throughput() {
+    use std::time::Instant;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = KernelCache::new(dir.path()).unwrap();
+    let rt = CpuSimdRuntime::detect_local(cache);
+
+    let src = include_str!("../../../stdlib/vision.lam");
+    let kernels = laminar_core::lang::parse_lam(src).unwrap();
+    let find = |name: &str| kernels.iter().find(|k| k.name == name).unwrap().clone();
+
+    // 1. Declarative .lam INT8 Conv2d 3x3 s=2 (240x320x32 -> 120x160x48)
+    {
+        let (in_h, in_w, in_ch, out_ch, out_h, out_w) =
+            (240usize, 320usize, 32usize, 48usize, 120usize, 160usize);
+        let prog = find("vision_conv2d_u8_i8_k3s2_requant");
+        let compiled = rt.compile_and_load(&prog).unwrap();
+        let sym = compiled.symbol_ptr().unwrap();
+        let func: unsafe extern "C" fn(
+            *const u8,
+            *const i8,
+            *mut u8,
+            *const f32,
+            *const f32,
+            f32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+        ) = unsafe { std::mem::transmute(sym) };
+        let x = vec![4u8; in_h * in_w * in_ch];
+        let w = vec![2i8; out_ch * 9 * in_ch];
+        let scale = vec![0.001f32; out_ch];
+        let bias = vec![0.5f32; out_ch];
+        let mut out = vec![0u8; out_h * out_w * out_ch];
+        for _ in 0..10 {
+            unsafe {
+                func(
+                    x.as_ptr(),
+                    w.as_ptr(),
+                    out.as_mut_ptr(),
+                    scale.as_ptr(),
+                    bias.as_ptr(),
+                    4.0,
+                    in_h as i32,
+                    in_w as i32,
+                    in_ch as i32,
+                    out_ch as i32,
+                    out_h as i32,
+                    out_w as i32,
+                );
+            }
+        }
+        let mut times = Vec::with_capacity(60);
+        for _ in 0..60 {
+            let t0 = Instant::now();
+            unsafe {
+                func(
+                    x.as_ptr(),
+                    w.as_ptr(),
+                    out.as_mut_ptr(),
+                    scale.as_ptr(),
+                    bias.as_ptr(),
+                    4.0,
+                    in_h as i32,
+                    in_w as i32,
+                    in_ch as i32,
+                    out_ch as i32,
+                    out_h as i32,
+                    out_w as i32,
+                );
+            }
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(f64::total_cmp);
+        let p50 = times[times.len() / 2];
+        let min = times[0];
+        let ops = 2.0 * (out_h * out_w * out_ch * 9 * in_ch) as f64;
+        eprintln!(
+            "[bench] .lam Conv2d U8xI8 3x3 s=2 (240x320x32->48): p50={p50:.3} ms (min={min:.3} ms) | {:.1} GOPS (peak {:.1})",
+            ops / (p50 * 1e6),
+            ops / (min * 1e6),
+        );
+    }
+
+    // 2. Declarative .lam FP32 Conv2d 3x3 s=1 (64x64x32 -> 64x64x48)
+    {
+        let (in_h, in_w, in_ch, out_ch) = (64usize, 64usize, 32usize, 48usize);
+        let prog = find("vision_conv2d_f32_k3s1_bias_relu");
+        let compiled = rt.compile_and_load(&prog).unwrap();
+        let sym = compiled.symbol_ptr().unwrap();
+        let func: unsafe extern "C" fn(
+            *const f32,
+            *const f32,
+            *mut f32,
+            *const f32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+        ) = unsafe { std::mem::transmute(sym) };
+        let x = vec![0.25f32; in_h * in_w * in_ch];
+        let w = vec![0.1f32; out_ch * 9 * in_ch];
+        let bias = vec![0.05f32; out_ch];
+        let mut out = vec![0.0f32; in_h * in_w * out_ch];
+        for _ in 0..10 {
+            unsafe {
+                func(
+                    x.as_ptr(),
+                    w.as_ptr(),
+                    out.as_mut_ptr(),
+                    bias.as_ptr(),
+                    in_h as i32,
+                    in_w as i32,
+                    in_ch as i32,
+                    out_ch as i32,
+                    in_h as i32,
+                    in_w as i32,
+                );
+            }
+        }
+        let mut times = Vec::with_capacity(60);
+        for _ in 0..60 {
+            let t0 = Instant::now();
+            unsafe {
+                func(
+                    x.as_ptr(),
+                    w.as_ptr(),
+                    out.as_mut_ptr(),
+                    bias.as_ptr(),
+                    in_h as i32,
+                    in_w as i32,
+                    in_ch as i32,
+                    out_ch as i32,
+                    in_h as i32,
+                    in_w as i32,
+                );
+            }
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(f64::total_cmp);
+        let p50 = times[times.len() / 2];
+        let min = times[0];
+        let flops = 2.0 * (in_h * in_w * out_ch * 9 * in_ch) as f64;
+        eprintln!(
+            "[bench] .lam Conv2d FP32 3x3 s=1 (64x64x32->48): p50={p50:.3} ms (min={min:.3} ms) | {:.1} GFLOP/s (peak {:.1})",
+            flops / (p50 * 1e6),
+            flops / (min * 1e6),
+        );
+    }
+
+    // 3. Declarative .lam 1x1 Pointwise INT8 Conv2d (60x80x48 -> 24, zero-copy)
+    {
+        let (h, w_dim, in_ch, out_ch) = (60usize, 80usize, 48usize, 24usize);
+        let prog = find("vision_conv2d_u8_i8_k1s1_tail");
+        let compiled = rt.compile_and_load(&prog).unwrap();
+        let sym = compiled.symbol_ptr().unwrap();
+        let func: unsafe extern "C" fn(
+            *const u8,
+            *const i8,
+            *mut u8,
+            *const f32,
+            *const f32,
+            f32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+        ) = unsafe { std::mem::transmute(sym) };
+        let x = vec![4u8; h * w_dim * in_ch];
+        let w = vec![2i8; out_ch * in_ch];
+        let scale = vec![0.001f32; out_ch];
+        let bias = vec![0.5f32; out_ch];
+        let mut out = vec![0u8; h * w_dim * out_ch];
+        for _ in 0..10 {
+            unsafe {
+                func(
+                    x.as_ptr(),
+                    w.as_ptr(),
+                    out.as_mut_ptr(),
+                    scale.as_ptr(),
+                    bias.as_ptr(),
+                    4.0,
+                    h as i32,
+                    w_dim as i32,
+                    in_ch as i32,
+                    out_ch as i32,
+                    h as i32,
+                    w_dim as i32,
+                );
+            }
+        }
+        let mut times = Vec::with_capacity(80);
+        for _ in 0..80 {
+            let t0 = Instant::now();
+            unsafe {
+                func(
+                    x.as_ptr(),
+                    w.as_ptr(),
+                    out.as_mut_ptr(),
+                    scale.as_ptr(),
+                    bias.as_ptr(),
+                    4.0,
+                    h as i32,
+                    w_dim as i32,
+                    in_ch as i32,
+                    out_ch as i32,
+                    h as i32,
+                    w_dim as i32,
+                );
+            }
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(f64::total_cmp);
+        let p50 = times[times.len() / 2];
+        let min = times[0];
+        let ops = 2.0 * (h * w_dim * out_ch * in_ch) as f64;
+        eprintln!(
+            "[bench] .lam Conv2d U8xI8 1x1 s=1 (60x80x48->24): p50={p50:.3} ms (min={min:.3} ms) | {:.1} GOPS (peak {:.1})",
+            ops / (p50 * 1e6),
+            ops / (min * 1e6),
+        );
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
     reason = "Live Metal integration test verifies both FusedElementwise and Softmax pipelines end-to-end"
 )]
 fn test_live_metal_fused_elementwise_and_softmax() {

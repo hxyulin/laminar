@@ -1378,6 +1378,14 @@ impl TileSchedule {
                 let wants_gemm = matches!(
                     body,
                     KernelBody::TiledGemm { .. } | KernelBody::TiledGemmDesc(_)
+                ) || matches!(
+                    body,
+                    KernelBody::Contract(c)
+                        if matches!(
+                            c.geometry,
+                            crate::dsl::ContractGeometry::TiledGemm { .. }
+                                | crate::dsl::ContractGeometry::Conv2d { .. }
+                        )
                 );
                 let wants_int8 = matches!(
                     body,
@@ -1391,6 +1399,15 @@ impl TileSchedule {
                     KernelBody::TiledGemmDesc(spec)
                         if matches!(spec.act_enc, QuantEncoding::U8 | QuantEncoding::Int8)
                             && spec.weight_enc == QuantEncoding::Int8
+                ) || matches!(
+                    body,
+                    KernelBody::Contract(c)
+                        if matches!(
+                            c.geometry,
+                            crate::dsl::ContractGeometry::TiledGemm { .. }
+                                | crate::dsl::ContractGeometry::Conv2d { .. }
+                        ) && matches!(c.act_enc, QuantEncoding::U8 | QuantEncoding::Int8)
+                            && c.weight_enc == QuantEncoding::Int8
                 );
                 s.mma = match arch {
                     TargetArch::CpuAvx512 => match s.mma {

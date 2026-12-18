@@ -262,6 +262,20 @@ fn program_dims(body: &KernelBody) -> (usize, usize, usize) {
                 ..
             } => (1, hidden, intermediate),
             ContractGeometry::TiledGemm { m, n, k } => (m, n, k),
+            ContractGeometry::Conv2d {
+                in_ch,
+                out_ch,
+                in_h,
+                in_w,
+                kernel_h,
+                kernel_w,
+                stride,
+                pad,
+            } => {
+                let oh = (in_h + 2 * pad).saturating_sub(kernel_h) / stride.max(1) + 1;
+                let ow = (in_w + 2 * pad).saturating_sub(kernel_w) / stride.max(1) + 1;
+                (oh * ow, out_ch, kernel_h * kernel_w * in_ch)
+            }
         },
         KernelBody::TiledGemmDesc(ref g) => (g.m, g.n, g.k),
         KernelBody::Scan(ref s) => (s.nominal_rows, s.nominal_channels, s.kernel_size),

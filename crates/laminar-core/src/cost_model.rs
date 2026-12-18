@@ -2331,7 +2331,8 @@ fn generate_default_points(
                 crate::dsl::ContractGeometry::GroupedMoeGateUp { .. }
                 | crate::dsl::ContractGeometry::GroupedMoeAbsVqW1 { .. }
                 | crate::dsl::ContractGeometry::GroupedMoeAbsVqW2Combine { .. }
-                | crate::dsl::ContractGeometry::TiledGemm { .. } => &[1],
+                | crate::dsl::ContractGeometry::TiledGemm { .. }
+                | crate::dsl::ContractGeometry::Conv2d { .. } => &[1],
             };
             if target.arch == TargetArch::Metal {
                 for &threads in &[64_i64, 128, 256] {

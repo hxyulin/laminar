@@ -981,6 +981,25 @@ fn build_synthetic_metal_launch(
                     ..
                 } => (intermediate, intermediate, hidden, top_k),
                 ContractGeometry::TiledGemm { m, n, k } => (m.min(64), n, k, 1usize),
+                ContractGeometry::Conv2d {
+                    in_ch,
+                    out_ch,
+                    in_h,
+                    in_w,
+                    kernel_h,
+                    kernel_w,
+                    stride,
+                    pad,
+                } => {
+                    let oh = (in_h + 2 * pad).saturating_sub(kernel_h) / stride.max(1) + 1;
+                    let ow = (in_w + 2 * pad).saturating_sub(kernel_w) / stride.max(1) + 1;
+                    (
+                        (oh * ow).min(64),
+                        out_ch,
+                        kernel_h * kernel_w * in_ch,
+                        1usize,
+                    )
+                }
             };
             let experts = top_k_dim.max(8);
             let mut buffers = Vec::new();
@@ -1017,7 +1036,8 @@ fn build_synthetic_metal_launch(
                                     top_k,
                                     ..
                                 } => top_k * intermediate,
-                                ContractGeometry::TiledGemm { .. } => m_dim * n_dim,
+                                ContractGeometry::TiledGemm { .. }
+                                | ContractGeometry::Conv2d { .. } => m_dim * n_dim,
                                 _ => m_dim,
                             };
                             (elems * eb).max(256)
@@ -1039,6 +1059,9 @@ fn build_synthetic_metal_launch(
                                     ..
                                 } => top_k * intermediate,
                                 ContractGeometry::TiledGemm { .. } => m_dim * k_dim,
+                                ContractGeometry::Conv2d {
+                                    in_h, in_w, in_ch, ..
+                                } => in_h * in_w * in_ch,
                                 _ => k_dim,
                             };
                             (elems * eb).max(256)
@@ -1078,7 +1101,8 @@ fn build_synthetic_metal_launch(
                                 | ContractGeometry::GroupedMoeAbsVqW2Combine { .. } => {
                                     experts * m_dim
                                 }
-                                ContractGeometry::TiledGemm { .. } => n_dim,
+                                ContractGeometry::TiledGemm { .. }
+                                | ContractGeometry::Conv2d { .. } => n_dim,
                                 ContractGeometry::DenseGemv { .. } => m_dim,
                             };
                             (rows * k_dim * encoding.payload_bits())
@@ -1487,7 +1511,8 @@ fn metal_autotune_candidates(
                 ContractGeometry::GroupedMoeGateUp { .. }
                 | ContractGeometry::GroupedMoeAbsVqW1 { .. }
                 | ContractGeometry::GroupedMoeAbsVqW2Combine { .. }
-                | ContractGeometry::TiledGemm { .. } => &[1],
+                | ContractGeometry::TiledGemm { .. }
+                | ContractGeometry::Conv2d { .. } => &[1],
             };
             for &threads in &[64u32, 128, 256] {
                 for &rps in rps_opts {

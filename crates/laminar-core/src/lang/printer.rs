@@ -1514,6 +1514,25 @@ fn write_contract_body(out: &mut String, contract: &ContractSpec) {
             let _ = writeln!(out, "        n = {n},");
             let _ = writeln!(out, "        k = {k},");
         }
+        ContractGeometry::Conv2d {
+            in_ch,
+            out_ch,
+            in_h,
+            in_w,
+            kernel_h,
+            kernel_w,
+            stride,
+            pad,
+        } => {
+            let _ = writeln!(out, "        in_ch = {in_ch},");
+            let _ = writeln!(out, "        out_ch = {out_ch},");
+            let _ = writeln!(out, "        in_h = {in_h},");
+            let _ = writeln!(out, "        in_w = {in_w},");
+            let _ = writeln!(out, "        kernel_h = {kernel_h},");
+            let _ = writeln!(out, "        kernel_w = {kernel_w},");
+            let _ = writeln!(out, "        stride = {stride},");
+            let _ = writeln!(out, "        pad = {pad},");
+        }
     }
     if !matches!(
         contract.geometry,

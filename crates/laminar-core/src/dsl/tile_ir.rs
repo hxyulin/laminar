@@ -521,6 +521,14 @@ pub enum TileMacroOp {
     UnitNorm,
     /// `softcap(x, cap)` -> `cap * tanh(x / cap)`.
     Softcap,
+    /// `relu(x)` -> `max(x, 0.0)`.
+    Relu,
+    /// `requant_u8(x, inv_scale)` -> `min(max(x * inv_scale, 0.0), 255.0)`.
+    RequantU8,
+    /// `upsample_add(lo, lat, s_lo, s_lat)` -> `fma(lo, s_lo, lat * s_lat)`.
+    UpsampleAdd,
+    /// `softmax_norm(x)` -> `exp(x - max(x)) / sum(exp(x - max(x)))`.
+    SoftmaxNorm,
 }
 
 impl TileMacroOp {
@@ -534,6 +542,10 @@ impl TileMacroOp {
             Self::GatedAdd => "gated_add",
             Self::UnitNorm => "unit_norm",
             Self::Softcap => "softcap",
+            Self::Relu => "relu",
+            Self::RequantU8 => "requant_u8",
+            Self::UpsampleAdd => "upsample_add",
+            Self::SoftmaxNorm => "softmax_norm",
         }
     }
 
@@ -541,15 +553,20 @@ impl TileMacroOp {
     #[must_use]
     pub const fn arity(self) -> usize {
         match self {
+            Self::UpsampleAdd => 4,
             Self::RmsNorm | Self::RmsNorm1p | Self::GatedAdd => 3,
-            Self::SiluMul | Self::UnitNorm | Self::Softcap => 2,
+            Self::SiluMul | Self::UnitNorm | Self::Softcap | Self::RequantU8 => 2,
+            Self::Relu | Self::SoftmaxNorm => 1,
         }
     }
 
     /// Returns `true` if expanding this macro introduces a CTA-wide reduction collective.
     #[must_use]
     pub const fn introduces_reduction(self) -> bool {
-        matches!(self, Self::RmsNorm | Self::RmsNorm1p | Self::UnitNorm)
+        matches!(
+            self,
+            Self::RmsNorm | Self::RmsNorm1p | Self::UnitNorm | Self::SoftmaxNorm
+        )
     }
 }
 
@@ -836,6 +853,42 @@ impl TileExpr {
         }
     }
 
+    /// Helper for `relu(x)`.
+    #[must_use]
+    pub fn relu(x: Self) -> Self {
+        Self::Macro {
+            op: TileMacroOp::Relu,
+            args: vec![x],
+        }
+    }
+
+    /// Helper for `requant_u8(x, inv_scale)`.
+    #[must_use]
+    pub fn requant_u8(x: Self, inv_scale: Self) -> Self {
+        Self::Macro {
+            op: TileMacroOp::RequantU8,
+            args: vec![x, inv_scale],
+        }
+    }
+
+    /// Helper for `upsample_add(lo, lat, s_lo, s_lat)`.
+    #[must_use]
+    pub fn upsample_add(lo: Self, lat: Self, s_lo: Self, s_lat: Self) -> Self {
+        Self::Macro {
+            op: TileMacroOp::UpsampleAdd,
+            args: vec![lo, lat, s_lo, s_lat],
+        }
+    }
+
+    /// Helper for `softmax_norm(x)`.
+    #[must_use]
+    pub fn softmax_norm(x: Self) -> Self {
+        Self::Macro {
+            op: TileMacroOp::SoftmaxNorm,
+            args: vec![x],
+        }
+    }
+
     /// Recursively desugars all [`Self::Macro`] nodes into primitive [`TileExpr`] operations.
     #[expect(
         clippy::too_many_lines,
@@ -940,6 +993,36 @@ impl TileExpr {
                             Self::binary(TileBinaryOp::Div, x.clone(), cap.clone()),
                         ),
                     ),
+                    (TileMacroOp::Relu, [x]) => {
+                        Self::binary(TileBinaryOp::Max, x.clone(), Self::ConstF32(0.0))
+                    }
+                    (TileMacroOp::RequantU8, [x, inv_scale]) => Self::binary(
+                        TileBinaryOp::Min,
+                        Self::binary(
+                            TileBinaryOp::Max,
+                            Self::binary(TileBinaryOp::Mul, x.clone(), inv_scale.clone()),
+                            Self::ConstF32(0.0),
+                        ),
+                        Self::ConstF32(255.0),
+                    ),
+                    (TileMacroOp::UpsampleAdd, [lo, lat, s_lo, s_lat]) => Self::fma(
+                        lo.clone(),
+                        s_lo.clone(),
+                        Self::binary(TileBinaryOp::Mul, lat.clone(), s_lat.clone()),
+                    ),
+                    (TileMacroOp::SoftmaxNorm, [x]) => {
+                        let shifted = Self::binary(
+                            TileBinaryOp::Sub,
+                            x.clone(),
+                            Self::reduce(TileReduceKind::Max, x.clone()),
+                        );
+                        let ex = Self::unary(TileUnaryOp::Exp, shifted);
+                        Self::binary(
+                            TileBinaryOp::Div,
+                            ex.clone(),
+                            Self::reduce(TileReduceKind::Sum, ex),
+                        )
+                    }
                     _ => Self::ConstF32(0.0),
                 }
             }
@@ -3655,6 +3738,70 @@ fn expand_macros_in_expr(
                             TileUnaryOp::Tanh,
                             TileExpr::binary(TileBinaryOp::Div, x.clone(), cap_ref),
                         ),
+                    )
+                }
+                (TileMacroOp::Relu, [x]) => {
+                    TileExpr::binary(TileBinaryOp::Max, x.clone(), TileExpr::ConstF32(0.0))
+                }
+                (TileMacroOp::RequantU8, [x, inv_scale]) => TileExpr::binary(
+                    TileBinaryOp::Min,
+                    TileExpr::binary(
+                        TileBinaryOp::Max,
+                        TileExpr::binary(TileBinaryOp::Mul, x.clone(), inv_scale.clone()),
+                        TileExpr::ConstF32(0.0),
+                    ),
+                    TileExpr::ConstF32(255.0),
+                ),
+                (TileMacroOp::UpsampleAdd, [lo, lat, s_lo, s_lat]) => TileExpr::fma(
+                    lo.clone(),
+                    s_lo.clone(),
+                    TileExpr::binary(TileBinaryOp::Mul, lat.clone(), s_lat.clone()),
+                ),
+                (TileMacroOp::SoftmaxNorm, [x]) => {
+                    let x_ref = if is_trivial_tile_expr(x) {
+                        x.clone()
+                    } else {
+                        let tmp = format!("__tile_sm_x_{}", *next_tmp);
+                        *next_tmp += 1;
+                        hoisted.push(TileStmt::Let {
+                            name: tmp.clone(),
+                            mutable: false,
+                            expr: x.clone(),
+                        });
+                        TileExpr::Var(tmp)
+                    };
+                    let max_name = format!("__tile_sm_max_{}", *next_tmp);
+                    *next_tmp += 1;
+                    hoisted.push(TileStmt::Let {
+                        name: max_name.clone(),
+                        mutable: false,
+                        expr: TileExpr::reduce(TileReduceKind::Max, x_ref.clone()),
+                    });
+                    let exp_name = format!("__tile_sm_exp_{}", *next_tmp);
+                    *next_tmp += 1;
+                    hoisted.push(TileStmt::Let {
+                        name: exp_name.clone(),
+                        mutable: false,
+                        expr: TileExpr::unary(
+                            TileUnaryOp::Exp,
+                            TileExpr::binary(TileBinaryOp::Sub, x_ref, TileExpr::Var(max_name)),
+                        ),
+                    });
+                    let inv_sum_name = format!("__tile_sm_inv_{}", *next_tmp);
+                    *next_tmp += 1;
+                    hoisted.push(TileStmt::Let {
+                        name: inv_sum_name.clone(),
+                        mutable: false,
+                        expr: TileExpr::binary(
+                            TileBinaryOp::Div,
+                            TileExpr::ConstF32(1.0),
+                            TileExpr::reduce(TileReduceKind::Sum, TileExpr::Var(exp_name.clone())),
+                        ),
+                    });
+                    TileExpr::binary(
+                        TileBinaryOp::Mul,
+                        TileExpr::Var(exp_name),
+                        TileExpr::Var(inv_sum_name),
                     )
                 }
                 _ => TileExpr::ConstF32(0.0),

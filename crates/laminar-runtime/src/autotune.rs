@@ -951,6 +951,28 @@ fn resolve_scalar_usize(program: &KernelProgram, ctx: CostContext, param_name: &
                 "k" => k,
                 _ => 1,
             },
+            laminar_core::dsl::ContractGeometry::Conv2d {
+                in_ch,
+                out_ch,
+                in_h,
+                in_w,
+                kernel_h,
+                kernel_w,
+                stride,
+                pad,
+            } => {
+                let oh = (in_h + 2 * pad).saturating_sub(kernel_h) / stride.max(1) + 1;
+                let ow = (in_w + 2 * pad).saturating_sub(kernel_w) / stride.max(1) + 1;
+                match lower.as_str() {
+                    "in_h" => in_h,
+                    "in_w" => in_w,
+                    "in_ch" => in_ch,
+                    "out_ch" => out_ch,
+                    "out_h" => oh,
+                    "out_w" => ow,
+                    _ => 1,
+                }
+            }
         },
         _ => match lower.as_str() {
             "k" | "hidden" | "m" | "n" => 2048,
