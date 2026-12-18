@@ -5008,6 +5008,7 @@ impl Parser {
         let mut kernel_w: Option<usize> = None;
         let mut stride: Option<usize> = None;
         let mut pad: Option<usize> = None;
+        let mut packed_weights: Option<bool> = None;
         let mut weight_enc: Option<QuantEncoding> = None;
         let mut act_enc: Option<QuantEncoding> = None;
         let mut out_enc: Option<QuantEncoding> = None;
@@ -5047,6 +5048,12 @@ impl Parser {
                 )?,
                 "stride" => set_once(&mut stride, self.expect_usize("stride")?, "stride", fspan)?,
                 "pad" => set_once(&mut pad, self.expect_usize("pad")?, "pad", fspan)?,
+                "packed_weights" => set_once(
+                    &mut packed_weights,
+                    self.expect_bool("packed_weights")?,
+                    "packed_weights",
+                    fspan,
+                )?,
                 "variant" => {
                     let (vkw, vspan) = self.expect_ident(
                         "AbsVQ variant (`absvq_4d256`, `absvq_8d16`, or `absvq_256`)",
@@ -5179,6 +5186,7 @@ impl Parser {
                 kernel_w: require_field(kernel_w, "kernel_w", "contract conv2d", geom_span)?,
                 stride: stride.unwrap_or(1),
                 pad: pad.unwrap_or(0),
+                packed_weights: packed_weights.unwrap_or(false),
             },
             other => {
                 return Err(ParseError::new(

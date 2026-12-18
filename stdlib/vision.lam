@@ -99,6 +99,33 @@ kernel vision_conv2d_u8_i8_k1s1_tail(
     }
 }
 
+#[doc("Composable Contract INT8 pointwise 1x1 convolution (u8 x int8 -> u8, out_ch=24) with offline pre-packed VNNI weights, flat zero-copy sweep, and automatic 8x12 exact-tail dispatch.")]
+#[occupancy(min_blocks = 1, max_spills = 0)]
+kernel vision_conv2d_u8_i8_k1s1_tail_packed(
+    act scale: f32,
+    act bias: f32,
+    param inv_out_scale: f32,
+) {
+    contract conv2d(
+        in_ch = 48,
+        out_ch = 24,
+        in_h = 60,
+        in_w = 80,
+        kernel_h = 1,
+        kernel_w = 1,
+        stride = 1,
+        pad = 0,
+        packed_weights = true,
+        weight = int8,
+        act = u8,
+        out = u8,
+    ) {
+        epilogue {
+            requant_u8(relu(fma(acc, load_scalar(scale, elem), load_scalar(bias, elem))), inv_out_scale)
+        }
+    }
+}
+
 #[doc("Declarative TileProgram FPN lateral fusion using `upsample_add` + `relu` aliases across spatial rows and channels.")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel vision_fpn_fuse_add_f32(

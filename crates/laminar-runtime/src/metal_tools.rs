@@ -990,6 +990,7 @@ fn build_synthetic_metal_launch(
                     kernel_w,
                     stride,
                     pad,
+                    ..
                 } => {
                     let oh = (in_h + 2 * pad).saturating_sub(kernel_h) / stride.max(1) + 1;
                     let ow = (in_w + 2 * pad).saturating_sub(kernel_w) / stride.max(1) + 1;

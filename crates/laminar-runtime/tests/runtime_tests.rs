@@ -1101,6 +1101,45 @@ fn test_live_cpu_vision_lam_stdlib_parity() {
                 assert!((i32::from(out[pix * out_ch + oc]) - i32::from(q)).abs() <= 1);
             }
         }
+        // Also verify packed_weights = true variant matches bit-exact!
+        let packed_w =
+            laminar_core::dsl::pack_weights_oihw_to_cpu_vnni_oc16_ic4(&wt, out_ch, in_ch, 1)
+                .unwrap();
+        let prog_p = find("vision_conv2d_u8_i8_k1s1_tail_packed");
+        let compiled_p = rt.compile_and_load(&prog_p).unwrap();
+        let sym_p = compiled_p.symbol_ptr().unwrap();
+        let func_p: unsafe extern "C" fn(
+            *const u8,
+            *const i8,
+            *mut u8,
+            *const f32,
+            *const f32,
+            f32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+        ) = unsafe { std::mem::transmute(sym_p) };
+        let mut out_p = vec![0_u8; h * w_dim * out_ch];
+        unsafe {
+            func_p(
+                x.as_ptr(),
+                packed_w.as_ptr(),
+                out_p.as_mut_ptr(),
+                scale.as_ptr(),
+                bias.as_ptr(),
+                4.0,
+                h as i32,
+                w_dim as i32,
+                in_ch as i32,
+                out_ch as i32,
+                h as i32,
+                w_dim as i32,
+            );
+        }
+        assert_eq!(out_p, out, "packed_weights=true must match raw OHWI bit-exact");
     }
 
     // 4. vision_fpn_fuse_add_f32 (TileProgram upsample_add + relu alias)
@@ -1428,6 +1467,44 @@ fn bench_live_cpu_vision_lam_throughput() {
             "[bench] .lam Conv2d U8xI8 1x1 s=1 (60x80x48->24): p50={p50:.3} ms (min={min:.3} ms) | {:.1} GOPS (peak {:.1})",
             ops / (p50 * 1e6),
             ops / (min * 1e6),
+        );
+
+        // 4. Pre-packed weights 1x1 s=1 (60x80x48 -> 24, 0 weight repacking + 8x12 exact tail)
+        let packed_w =
+            laminar_core::dsl::pack_weights_oihw_to_cpu_vnni_oc16_ic4(&w, out_ch, in_ch, 1)
+                .unwrap();
+        let prog_p = find("vision_conv2d_u8_i8_k1s1_tail_packed");
+        let compiled_p = rt.compile_and_load(&prog_p).unwrap();
+        let sym_p = compiled_p.symbol_ptr().unwrap();
+        let func_p: unsafe extern "C" fn(
+            *const u8, *const i8, *mut u8, *const f32, *const f32, f32, i32, i32, i32, i32, i32, i32,
+        ) = unsafe { std::mem::transmute(sym_p) };
+        for _ in 0..10 {
+            unsafe {
+                func_p(
+                    x.as_ptr(), packed_w.as_ptr(), out.as_mut_ptr(), scale.as_ptr(), bias.as_ptr(), 4.0,
+                    h as i32, w_dim as i32, in_ch as i32, out_ch as i32, h as i32, w_dim as i32,
+                );
+            }
+        }
+        let mut times_p = Vec::with_capacity(80);
+        for _ in 0..80 {
+            let t0 = Instant::now();
+            unsafe {
+                func_p(
+                    x.as_ptr(), packed_w.as_ptr(), out.as_mut_ptr(), scale.as_ptr(), bias.as_ptr(), 4.0,
+                    h as i32, w_dim as i32, in_ch as i32, out_ch as i32, h as i32, w_dim as i32,
+                );
+            }
+            times_p.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        times_p.sort_by(f64::total_cmp);
+        let p50_p = times_p[times_p.len() / 2];
+        let min_p = times_p[0];
+        eprintln!(
+            "[bench] .lam Conv2d U8xI8 1x1 s=1 PACKED (60x80x48->24): p50={p50_p:.3} ms (min={min_p:.3} ms) | {:.1} GOPS (peak {:.1})",
+            ops / (p50_p * 1e6),
+            ops / (min_p * 1e6),
         );
     }
 }

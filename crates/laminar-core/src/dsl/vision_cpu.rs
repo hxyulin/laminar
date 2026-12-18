@@ -36,7 +36,9 @@ use anyhow::ensure;
 
 use crate::dsl::{
     EmittedKernelSource, TargetArch,
-    cpu_microkernels::{CPU_HYBRID_CORE_PRIMITIVES_CPP, CPU_VNNI_SPATIAL_ASM_CPP},
+    cpu_microkernels::{
+        CPU_HYBRID_CORE_PRIMITIVES_CPP, CPU_SIMD_DOT_CPP, CPU_VNNI_SPATIAL_ASM_CPP,
+    },
 };
 
 /// C ABI operator tag matching `LaminarCpuOp::kind` inside the emitted C++20 kernel library.
@@ -239,6 +241,7 @@ pub fn emit_cpu_vision_library(arch: TargetArch) -> EmittedKernelSource {
             "/*__LAMINAR_CPU_HYBRID_CORE_PRIMITIVES__*/",
             CPU_HYBRID_CORE_PRIMITIVES_CPP,
         )
+        .replace("/*__LAMINAR_CPU_SIMD_DOT__*/", CPU_SIMD_DOT_CPP)
         .replace(
             "/*__LAMINAR_CPU_VNNI_SPATIAL_ASM__*/",
             CPU_VNNI_SPATIAL_ASM_CPP,
@@ -2801,16 +2804,7 @@ static void run_upsample_add_u8(const LaminarCpuOp& op, const HybridTaskCtx& ctx
 // 5. Vectorized AVX2 Final 1x1 FP32-Weight Detection Head -> NCHW FP32 [out_ch, H, W]
 // ============================================================================
 
-#if defined(__AVX2__) && defined(__FMA__)
-static inline float hsum256_ps(__m256 v) {
-    __m128 lo = _mm256_castps256_ps128(v);
-    __m128 hi = _mm256_extractf128_ps(v, 1);
-    __m128 s = _mm_add_ps(lo, hi);
-    s = _mm_hadd_ps(s, s);
-    s = _mm_hadd_ps(s, s);
-    return _mm_cvtss_f32(s);
-}
-#endif
+/*__LAMINAR_CPU_SIMD_DOT__*/
 
 static void run_head_1x1(const LaminarCpuOp& op, bool in_u8, const HybridTaskCtx& ctx, bool use_ecores) {
     const int32_t in_ch = op.in_ch;
@@ -2902,17 +2896,7 @@ static void run_head_1x1(const LaminarCpuOp& op, bool in_u8, const HybridTaskCtx
                     const int32_t pix = oy * w + ox;
                     for (int32_t oc = 0; oc < out_ch; ++oc) {
                         const float* wr = w_oihw + oc * in_ch;
-                        float acc = b_p[oc];
-                        int32_t ic = 0;
-#if defined(__AVX2__) && defined(__FMA__)
-                        __m256 vacc = _mm256_setzero_ps();
-                        for (; ic + 8 <= in_ch; ic += 8) {
-                            vacc = _mm256_fmadd_ps(_mm256_loadu_ps(px + ic), _mm256_loadu_ps(wr + ic), vacc);
-                        }
-                        acc += hsum256_ps(vacc);
-#endif
-                        for (; ic < in_ch; ++ic) acc += px[ic] * wr[ic];
-                        out_nchw[oc * hw + pix] = acc;
+                        out_nchw[oc * hw + pix] = b_p[oc] + simd_dot_f32(px, wr, in_ch);
                     }
                 }
             }
@@ -3096,6 +3080,44 @@ static void run_dsnt2d_soft_argmax(const LaminarCpuOp& op, const HybridTaskCtx& 
     });
 }
 
+static inline void pool_gap_gmp_nhwc(
+    const float* base, int32_t hw, int32_t ch, int32_t c_pad, float* dst_gap, float* dst_gmp
+) {
+    const float inv_hw = 1.0f / static_cast<float>(hw);
+    for (int32_t c = 0; c < ch; ++c) {
+        float sum = 0.0f;
+        float mx = -3.402823466e+38f;
+        for (int32_t i = 0; i < hw; ++i) {
+            float v = base[i * c_pad + c];
+            sum += v;
+            if (v > mx) mx = v;
+        }
+        dst_gap[c] = sum * inv_hw;
+        dst_gmp[c] = mx;
+    }
+}
+
+static inline void run_two_layer_relu_mlp(
+    const float* feat,
+    int32_t feat_dim,
+    const float* w1,
+    const float* b1,
+    int32_t hidden,
+    const float* w2,
+    const float* b2,
+    int32_t out_dim,
+    float* hid,
+    float* dst
+) {
+    for (int32_t h = 0; h < hidden; ++h) {
+        float acc = b1[h] + simd_dot_f32(w1 + h * feat_dim, feat, feat_dim);
+        hid[h] = (acc > 0.0f) ? acc : 0.0f;
+    }
+    for (int32_t o = 0; o < out_dim; ++o) {
+        dst[o] = b2[o] + simd_dot_f32(w2 + o * hidden, hid, hidden);
+    }
+}
+
 static void run_gap_gmp_mlp(const LaminarCpuOp& op, const HybridTaskCtx& ctx, bool use_ecores) {
     const int32_t batch = op.batch;
     const int32_t ch = op.in_ch;
@@ -3117,46 +3139,10 @@ static void run_gap_gmp_mlp(const LaminarCpuOp& op, const HybridTaskCtx& ctx, bo
         if (feat.size() < static_cast<size_t>(feat_dim)) feat.resize(static_cast<size_t>(feat_dim));
         if (hid.size() < static_cast<size_t>(hidden)) hid.resize(static_cast<size_t>(hidden));
         const float* base = feat_in + static_cast<size_t>(b) * hw * c_pad;
-        for (int32_t c = 0; c < ch; ++c) {
-            float sum = 0.0f;
-            float mx = -3.402823466e+38f;
-            for (int32_t i = 0; i < hw; ++i) {
-                float v = base[i * c_pad + c];
-                sum += v;
-                if (v > mx) mx = v;
-            }
-            feat[c] = sum / static_cast<float>(hw);
-            feat[ch + c] = mx;
-        }
-        for (int32_t h = 0; h < hidden; ++h) {
-            float acc = b1[h];
-            const float* wr = w1 + h * feat_dim;
-            int32_t i = 0;
-#if defined(__AVX2__) && defined(__FMA__)
-            __m256 vacc = _mm256_setzero_ps();
-            for (; i + 8 <= feat_dim; i += 8) {
-                vacc = _mm256_fmadd_ps(_mm256_loadu_ps(wr + i), _mm256_loadu_ps(feat.data() + i), vacc);
-            }
-            acc += hsum256_ps(vacc);
-#endif
-            for (; i < feat_dim; ++i) acc += wr[i] * feat[i];
-            hid[h] = (acc > 0.0f) ? acc : 0.0f;
-        }
-        float* dst = out_sem + b * out_dim;
-        for (int32_t o = 0; o < out_dim; ++o) {
-            float acc = b2[o];
-            const float* wr = w2 + o * hidden;
-            int32_t i = 0;
-#if defined(__AVX2__) && defined(__FMA__)
-            __m256 vacc = _mm256_setzero_ps();
-            for (; i + 8 <= hidden; i += 8) {
-                vacc = _mm256_fmadd_ps(_mm256_loadu_ps(wr + i), _mm256_loadu_ps(hid.data() + i), vacc);
-            }
-            acc += hsum256_ps(vacc);
-#endif
-            for (; i < hidden; ++i) acc += wr[i] * hid[i];
-            dst[o] = acc;
-        }
+        pool_gap_gmp_nhwc(base, hw, ch, c_pad, feat.data(), feat.data() + ch);
+        run_two_layer_relu_mlp(
+            feat.data(), feat_dim, w1, b1, hidden, w2, b2, out_dim, hid.data(), out_sem + b * out_dim
+        );
     };
 
     if (ctx.batch_idx >= 0) { run_b(ctx.batch_idx); return; }
@@ -3221,16 +3207,8 @@ static void run_masked_pool_mlp(const LaminarCpuOp& op, const HybridTaskCtx& ctx
         msum = std::max(msum, 1e-4f);
 
         const float* s16_b = s16_in + static_cast<size_t>(b) * s16_hw * s16_c_pad;
-        for (int32_t c = 0; c < s16_ch; ++c) {
-            float sum = 0.0f, mx = -3.402823466e+38f;
-            for (int32_t i = 0; i < s16_hw; ++i) {
-                float v = s16_b[i * s16_c_pad + c];
-                sum += v;
-                if (v > mx) mx = v;
-            }
-            feat[c] = sum / static_cast<float>(s16_hw);
-            feat[s16_ch + c] = mx;
-        }
+        pool_gap_gmp_nhwc(s16_b, s16_hw, s16_ch, s16_c_pad, feat.data(), feat.data() + s16_ch);
+
         const float* f8_b = f8_in + static_cast<size_t>(b) * f8_hw * f8_c_pad;
         const int32_t f8_off = s16_ch * 2;
         for (int32_t c = 0; c < f8_ch; ++c) {
@@ -3243,35 +3221,9 @@ static void run_masked_pool_mlp(const LaminarCpuOp& op, const HybridTaskCtx& ctx
             feat[f8_off + c] = sum / msum;
             feat[f8_off + f8_ch + c] = mx;
         }
-        for (int32_t h = 0; h < hidden; ++h) {
-            float acc = b1[h];
-            const float* wr = w1 + h * feat_dim;
-            int32_t i = 0;
-#if defined(__AVX2__) && defined(__FMA__)
-            __m256 vacc = _mm256_setzero_ps();
-            for (; i + 8 <= feat_dim; i += 8) {
-                vacc = _mm256_fmadd_ps(_mm256_loadu_ps(wr + i), _mm256_loadu_ps(feat.data() + i), vacc);
-            }
-            acc += hsum256_ps(vacc);
-#endif
-            for (; i < feat_dim; ++i) acc += wr[i] * feat[i];
-            hid[h] = (acc > 0.0f) ? acc : 0.0f;
-        }
-        float* dst = out_sem + b * out_dim;
-        for (int32_t o = 0; o < out_dim; ++o) {
-            float acc = b2[o];
-            const float* wr = w2 + o * hidden;
-            int32_t i = 0;
-#if defined(__AVX2__) && defined(__FMA__)
-            __m256 vacc = _mm256_setzero_ps();
-            for (; i + 8 <= hidden; i += 8) {
-                vacc = _mm256_fmadd_ps(_mm256_loadu_ps(wr + i), _mm256_loadu_ps(hid.data() + i), vacc);
-            }
-            acc += hsum256_ps(vacc);
-#endif
-            for (; i < hidden; ++i) acc += wr[i] * hid[i];
-            dst[o] = acc;
-        }
+        run_two_layer_relu_mlp(
+            feat.data(), feat_dim, w1, b1, hidden, w2, b2, out_dim, hid.data(), out_sem + b * out_dim
+        );
     };
 
     if (ctx.batch_idx >= 0) { run_b(ctx.batch_idx); return; }

@@ -109,8 +109,9 @@ Using sysfs physical-core discovery (`/sys/devices/cpu_core`, `/sys/devices/cpu_
 | **`.lam` `TiledGemm` `U8×I8` `512³`** (`lower_cpu.rs` `CpuAvx2Vnni16x6`) | — | **`0.179 ms`** (**`1,500.8 GOPS`**) | `1.55 TOPS` peak from generic `.lam` |
 | **`.lam` `TiledGemm` `FP32` `512³`** (`lower_cpu.rs` `CpuAvx2Fma16x4`) | — | **`0.501 ms`** (**`535.5 GFLOP/s`**) | `546.3 GFLOP/s` peak (`913.3 GFLOP/s` on M5 Max) |
 | **`.lam` `QuantGemv` `FP32` `4096²`** (`lower_cpu.rs` 4-row FMA) | — | **`1.424 ms`** (**`47.1 GB/s`**) | **`92%`** of DDR4-3200 peak (`276.3 GB/s` on M5 Max) |
-| **`.lam` `contract conv2d` `U8×I8` `3×3 s=2`** (`stdlib/vision.lam`) | — | **`0.457 ms`** (**`1,162.0 GOPS`**) | `1.20 TOPS` peak, direct-spatial VNNI + fused u8 requant |
-| **`.lam` `contract conv2d` `FP32` `3×3 s=1`** (`stdlib/vision.lam`) | — | **`0.217 ms`** (**`521.4 GFLOP/s`**) | `97.4%` of raw GEMM peak (`674.1 GFLOP/s` on M5 Max) |
+| **`.lam` `contract conv2d` `U8×I8` `3×3 s=2`** (`stdlib/vision.lam`) | — | **`0.278 ms`** (**`1,911.0 GOPS`**) | **`1.93 TOPS`** peak, direct-spatial VNNI + AVX2 vectorized u8 requant |
+| **`.lam` `contract conv2d` `U8×I8` `1×1 s=1`** (`60×80×48→24`, packed) | — | **`0.022 ms`** (**`499.0 GOPS`**) | **`505.4 GOPS`** peak, zero-repack + flat `12`-px sweep + auto `8×12` tail |
+| **`.lam` `contract conv2d` `FP32` `3×3 s=1`** (`stdlib/vision.lam`) | — | **`0.197 ms`** (**`574.0 GFLOP/s`**) | **`590.8 GFLOP/s`** peak (`674.1 GFLOP/s` on M5 Max) |
 
 ---
 

@@ -157,6 +157,11 @@ pub enum ContractGeometry {
         stride: usize,
         /// Symmetric zero padding (`>= 0`).
         pad: usize,
+        /// When `true`, weights are pre-packed offline in target-optimal layout (e.g. VNNI
+        /// `[ceil(out_ch/16), kh*kw*ceil(in_ch/4), 2, 8, 4]` on x86_64 CPU) so per-call weight
+        /// repacking is skipped.
+        #[serde(default)]
+        packed_weights: bool,
     },
 }
 
@@ -1029,6 +1034,7 @@ impl ContractSpec {
                 kernel_w,
                 stride,
                 pad,
+                ..
             } => {
                 let oh = (in_h + 2 * pad).saturating_sub(kernel_h) / stride.max(1) + 1;
                 let ow = (in_w + 2 * pad).saturating_sub(kernel_w) / stride.max(1) + 1;
@@ -1112,6 +1118,7 @@ impl ContractSpec {
                 kernel_w,
                 stride,
                 pad,
+                ..
             } => {
                 let oh = (in_h + 2 * pad).saturating_sub(kernel_h) / stride.max(1) + 1;
                 let ow = (in_w + 2 * pad).saturating_sub(kernel_w) / stride.max(1) + 1;
@@ -1213,6 +1220,7 @@ impl ContractSpec {
                 kernel_w,
                 stride,
                 pad,
+                ..
             } => {
                 ensure!(
                     in_ch > 0
@@ -1702,7 +1710,7 @@ kernel contract_demo_tiled_gemm(
     fn vision_lam_stdlib_roundtrip_and_multi_backend_emit() {
         let src = include_str!("../../../../stdlib/vision.lam");
         let parsed = crate::lang::parse_lam(src).expect("parse stdlib/vision.lam");
-        assert_eq!(parsed.len(), 6);
+        assert_eq!(parsed.len(), 7);
         let printed = crate::lang::format_lam_file(&parsed);
         let reparsed = crate::lang::parse_lam(&printed).expect("reparse stdlib/vision.lam");
         assert_eq!(reparsed, parsed);

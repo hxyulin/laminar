@@ -242,6 +242,7 @@ const CPU_KERNEL_HYBRID_POOL_CPP: &str = r#"struct KernelHybridPool {
     int32_t total_pcores = 1;
     int32_t total_ecores = 0;
     int32_t max_workers = 1;
+    bool pcore_cpu_map[256] = {};
 
     std::mutex exec_mu;
     std::vector<std::thread> workers;
@@ -250,6 +251,7 @@ const CPU_KERNEL_HYBRID_POOL_CPP: &str = r#"struct KernelHybridPool {
     alignas(64) std::atomic<int32_t> active_wake{0};
     alignas(64) std::atomic<bool> shutdown{false};
     alignas(64) std::atomic<int32_t> finished_workers{0};
+    alignas(64) std::atomic<int32_t> sleeping_workers{0};
     AtomicTileCounter tile_ctr;
 
     void (*cur_trampoline)(void*, int32_t, int32_t) = nullptr;
@@ -290,6 +292,10 @@ const CPU_KERNEL_HYBRID_POOL_CPP: &str = r#"struct KernelHybridPool {
         for (int i = 0; i < hc; ++i) cpu_ids.push_back(i);
 #endif
         max_workers = std::max(1, static_cast<int32_t>(cpu_ids.size()));
+        for (int32_t i = 0; i < std::min(total_pcores, max_workers); ++i) {
+            int c = cpu_ids[static_cast<size_t>(i)];
+            if (c >= 0 && c < 256) pcore_cpu_map[c] = true;
+        }
         workers.reserve(static_cast<size_t>(max_workers - 1));
         for (int32_t tid = 1; tid < max_workers; ++tid) {
             workers.emplace_back([this, tid]() { worker_loop(tid); });
@@ -297,8 +303,8 @@ const CPU_KERNEL_HYBRID_POOL_CPP: &str = r#"struct KernelHybridPool {
     }
 
     ~KernelHybridPool() {
-        shutdown.store(true, std::memory_order_release);
-        epoch.fetch_add(1, std::memory_order_release);
+        shutdown.store(true, std::memory_order_seq_cst);
+        epoch.fetch_add(1, std::memory_order_seq_cst);
         epoch.notify_all();
         for (auto& w : workers) {
             if (w.joinable()) w.join();
@@ -328,14 +334,19 @@ const CPU_KERNEL_HYBRID_POOL_CPP: &str = r#"struct KernelHybridPool {
         while (true) {
             uint64_t cur = epoch.load(std::memory_order_acquire);
             if (cur == seen) {
-                for (int s = 0; s < 8000; ++s) {
+                for (int s = 0; s < 12000; ++s) {
                     cpu_relax();
                     cur = epoch.load(std::memory_order_acquire);
                     if (cur != seen) break;
                 }
                 while (cur == seen) {
                     if (shutdown.load(std::memory_order_acquire)) return;
-                    epoch.wait(seen, std::memory_order_acquire);
+                    sleeping_workers.fetch_add(1, std::memory_order_seq_cst);
+                    cur = epoch.load(std::memory_order_seq_cst);
+                    if (cur == seen && !shutdown.load(std::memory_order_acquire)) {
+                        epoch.wait(seen, std::memory_order_acquire);
+                    }
+                    sleeping_workers.fetch_sub(1, std::memory_order_relaxed);
                     cur = epoch.load(std::memory_order_acquire);
                 }
             }
@@ -363,12 +374,16 @@ const CPU_KERNEL_HYBRID_POOL_CPP: &str = r#"struct KernelHybridPool {
         }
         std::lock_guard<std::mutex> lk(exec_mu);
 #if defined(__linux__)
+        const int cur_cpu = sched_getcpu();
         cpu_set_t saved_mask;
-        bool restore_mask = (pthread_getaffinity_np(pthread_self(), sizeof(saved_mask), &saved_mask) == 0);
-        if (restore_mask && !CPU_ISSET(cpu_ids[0], &saved_mask)) {
-            restore_mask = false;
-        } else if (restore_mask) {
-            pin_current_thread(cpu_ids[0]);
+        bool restore_mask = false;
+        if (cur_cpu < 0 || cur_cpu >= 256 || !pcore_cpu_map[cur_cpu]) {
+            restore_mask = (pthread_getaffinity_np(pthread_self(), sizeof(saved_mask), &saved_mask) == 0);
+            if (restore_mask && !CPU_ISSET(cpu_ids[0], &saved_mask)) {
+                restore_mask = false;
+            } else if (restore_mask) {
+                pin_current_thread(cpu_ids[0]);
+            }
         }
 #endif
         int32_t n_pcores = std::min(max_workers, total_pcores);
@@ -396,8 +411,10 @@ const CPU_KERNEL_HYBRID_POOL_CPP: &str = r#"struct KernelHybridPool {
         active_wake.store(wake_n, std::memory_order_relaxed);
         finished_workers.store(0, std::memory_order_relaxed);
 
-        epoch.fetch_add(1, std::memory_order_release);
-        epoch.notify_all();
+        epoch.fetch_add(1, std::memory_order_seq_cst);
+        if (sleeping_workers.load(std::memory_order_seq_cst) > 0) {
+            epoch.notify_all();
+        }
 
         worker_body(0);
 
@@ -418,6 +435,55 @@ static KernelHybridPool& get_kernel_hybrid_pool() {
     return pool;
 }
 "#;
+
+/// Portable horizontal sum + FMA dot product (`hsum256_ps` + `simd_dot_f32`) shared across
+/// [`crate::dsl::lower_cpu`] and [`crate::dsl::vision_cpu`].
+pub const CPU_SIMD_DOT_CPP: &str = r"#if defined(__AVX2__)
+static inline float hsum256_ps(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_hadd_ps(s, s);
+    s = _mm_hadd_ps(s, s);
+    return _mm_cvtss_f32(s);
+}
+#endif
+
+static inline float simd_dot_f32(const float* a, const float* b, int n) {
+#if defined(__AVX512F__)
+    __m512 acc = _mm512_setzero_ps();
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        acc = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i), acc);
+    }
+    float sum = _mm512_reduce_add_ps(acc);
+    for (; i < n; ++i) sum += a[i] * b[i];
+    return sum;
+#elif defined(__AVX2__) && defined(__FMA__)
+    __m256 acc = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc);
+    }
+    float sum = hsum256_ps(acc);
+    for (; i < n; ++i) sum += a[i] * b[i];
+    return sum;
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        acc = vfmaq_f32(acc, vld1q_f32(a + i), vld1q_f32(b + i));
+    }
+    float sum = vaddvq_f32(acc);
+    for (; i < n; ++i) sum += a[i] * b[i];
+    return sum;
+#else
+    float sum = 0.0f;
+    for (int i = 0; i < n; ++i) sum += a[i] * b[i];
+    return sum;
+#endif
+}
+";
 
 /// Register-blocked CPU `Mr x Nr x K` microkernel atoms (FP32 FMA, 4-row GEMV, and zero-spill
 /// inline-asm AVX-VNNI `u8 x i8 -> i32`).
@@ -478,15 +544,7 @@ static inline void gemv_dot4_f32(
         a2 = _mm256_fmadd_ps(_mm256_loadu_ps(w2 + i), xv, a2);
         a3 = _mm256_fmadd_ps(_mm256_loadu_ps(w3 + i), xv, a3);
     }
-    auto hsum8 = [](__m256 v) -> float {
-        __m128 lo = _mm256_castps256_ps128(v);
-        __m128 hi = _mm256_extractf128_ps(v, 1);
-        __m128 s = _mm_add_ps(lo, hi);
-        s = _mm_hadd_ps(s, s);
-        s = _mm_hadd_ps(s, s);
-        return _mm_cvtss_f32(s);
-    };
-    float s0 = hsum8(a0), s1 = hsum8(a1), s2 = hsum8(a2), s3 = hsum8(a3);
+    float s0 = hsum256_ps(a0), s1 = hsum256_ps(a1), s2 = hsum256_ps(a2), s3 = hsum256_ps(a3);
     for (; i < k; ++i) {
         float xv = x[i];
         s0 += w0[i] * xv;
