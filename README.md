@@ -181,11 +181,12 @@ Compiled directly from declarative `.lam` kernels (`CpuAvx2Vnni16x6` / `CpuAvx2F
 | **`.lam` `TiledGemm` `U8×I8` `512³`** (`CpuAvx2Vnni16x6`) | **`0.179 ms`** — **`1,500.8 GOPS`** (`1.55 TOPS` peak) | `0.679 ms` — `395.6 GOPS` |
 | **`.lam` `TiledGemm` `FP32` `512³`** (`CpuAvx2Fma16x4` / `CpuNeonFma8x4`) | **`0.501 ms`** — **`535.5 GFLOP/s`** (`546.3` peak) | **`0.294 ms`** — **`913.3 GFLOP/s`** (`930.0` peak) |
 | **`.lam` `QuantGemv` `FP32` `4096²`** (4-row FMA) | **`1.424 ms`** — **`47.1 GB/s`** (`92%` DDR4-3200 peak) | **`0.243 ms`** — **`276.3 GB/s`** (`289.3` peak) |
-| **`.lam` `contract conv2d` `U8×I8` `3×3 s=2`** (`240×320×32→48`) | **`0.225 ms`** — **`2,357.1 GOPS`** (`2.43 TOPS` peak, direct VNNI + explicit 256-bit AVX2 epilogue) | **`0.722 ms`** — **`735.1 GOPS`** |
-| **`.lam` `contract conv2d` `U8×I8` `3×3 s=1 + res`** (`120×160×24→24`) | **`0.098 ms`** — **`2,036.1 GOPS`** (auto `8×12` tail + residual, `vision_cpu.rs` wired to `.lam`) | — |
-| **`.lam` `contract conv2d` `U8×I8` `1×1 s=1`** (`60×80×48→24`, packed) | **`0.012 ms`** — **`933.9 GOPS`** (`0.0116 ms` min, flat `12`-px sweep + auto `8×12` tail) | **`0.041 ms`** — **`270.6 GOPS`** |
+| **`.lam` `contract conv2d` `U8×I8` `3×3 s=2`** (`240×320×32→48`) | **`0.215 ms`** (`min 0.214`) — **`2,465.8 GOPS`** (`2.48 TOPS` peak, hoisted epilogue + L1d `ox`-tiling; beats handwritten `0.220 ms`) | **`0.722 ms`** — **`735.1 GOPS`** |
+| **`.lam` `contract conv2d` `U8×I8` `3×3 s=1 + res`** (`120×160×24→24`) | **`0.090 ms`** (`min 0.089`) — **`2,218.0 GOPS`** (isolated `8×12` tail + hoisted epilogue; beats handwritten `0.092 ms`) | — |
+| **`.lam` `contract conv2d` `U8×I8` `1×1 s=1`** (`60×80×48→24`, packed) | **`0.0097 ms`** (`min 0.0095`) — **`1,141.9 GOPS`** (`-18.5%` vs handwritten `0.0119 ms`, zero-repack `8×12` tail) | **`0.041 ms`** — **`270.6 GOPS`** |
+| **`.lam` 12-op `ProposalFPN`-shaped INT8 graph** (vertical `oy`-strip fusion) | **`1.017–1.022 ms`** p50 (**`min 0.979 ms`**, `-5.1%` p50 / `-9.1%` min vs handwritten `1.077 ms`, `0.000` diff) | — |
 | **`.lam` 6-op `emit_cpu_bundle` graph** (`6× 1×1` packed, `SpinBarrier`) | **`0.152 ms`** (`0.146` min — `25 µs`/layer, single wakeup) | — |
-| **`.lam` `stdlib/vision.lam` on Intel Level Zero** (`emit_level_zero`, Iris Xe) | **`0.065 ms`** (`1×1` packed, `max_diff=0`) · **`0.658 ms` min** (`806.5 GOPS`, `3×3 s=2` `dp4a`) | — |
+| **`.lam` `stdlib/vision.lam` on Intel Level Zero** (`emit_level_zero`, Iris Xe) | **`0.054 ms`** (`1×1` packed, `206.4 GOPS`, `max_diff=0`) · **`0.267 ms`** p50 / **`0.257 ms`** min (**`2.06 TOPS`** peak `3×3 s=2` `dp4a` `block_read8`, **`2.50×`** speedup, `max_diff=0`) | — |
 | **`.lam` `contract conv2d` `FP32` `3×3 s=1`** (`64×64×32→48`) | **`0.197 ms`** — **`574.0 GFLOP/s`** (`590.8` peak) | **`0.168 ms`** — **`674.1 GFLOP/s`** (`703.4` peak) |
 | **`ProposalFPN` `960` INT8** (`vision_cpu.rs`, incl. `1440×1080` `u8` resize) | **`1.318 ms`** (`4.0` P-core IPC, **`1.80–1.90×`** vs OV CPU+rsz) | — |
 
