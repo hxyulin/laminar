@@ -1232,7 +1232,12 @@ impl TileSchedule {
                 if matches!(
                     body,
                     KernelBody::Contract(c)
-                        if !matches!(c.geometry, crate::dsl::ContractGeometry::TiledGemm { .. })
+                        if !matches!(
+                            c.geometry,
+                            crate::dsl::ContractGeometry::TiledGemm { .. }
+                                | crate::dsl::ContractGeometry::GroupedMoeAbsVqW1 { .. }
+                                | crate::dsl::ContractGeometry::GroupedMoeAbsVqW2Combine { .. }
+                        )
                 ) {
                     // Apple Silicon AGX peak-BW sweet spot: 2 simdgroups/TG, 2 rows/simdgroup
                     // (zero stack spills + 16-lane half-warp combine enabled).
