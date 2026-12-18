@@ -224,13 +224,13 @@ fn emit_inline_lam_vision_kernels(arch: TargetArch) -> String {
             let sym = format!("laminar_vision_vnni_u8_k{ks}s{stride}_{suffix}");
             let (extra_params, epilogue) = if has_res {
                 (
-                    "    act eff_scale: f32,\n    act eff_bias: f32,\n    act residual: u8,\n    param eff_res_scale: f32,\n",
-                    "fma(load_scalar(residual, row * out_ch + elem), eff_res_scale, fma(acc, load_scalar(eff_scale, elem), load_scalar(eff_bias, elem)))",
+                    "    act scale: f32,\n    act bias: f32,\n    act residual: u8,\n    param inv_out: f32,\n    param res_scale: f32,\n",
+                    "requant_u8(relu(fma(load_scalar(residual, row * out_ch + elem), res_scale, fma(acc, load_scalar(scale, elem), load_scalar(bias, elem)))), inv_out)",
                 )
             } else {
                 (
-                    "    act eff_scale: f32,\n    act eff_bias: f32,\n",
-                    "fma(acc, load_scalar(eff_scale, elem), load_scalar(eff_bias, elem))",
+                    "    act scale: f32,\n    act bias: f32,\n    param inv_out: f32,\n",
+                    "requant_u8(relu(fma(acc, load_scalar(scale, elem), load_scalar(bias, elem))), inv_out)",
                 )
             };
             let lam = format!(
@@ -2293,47 +2293,35 @@ static void run_conv2d_vnni_u8(const LaminarCpuOp& op, const HybridTaskCtx& ctx,
         const bool is_k3s1 = (op.kernel_size == 3 && op.stride == 1 && op.pad == 1);
         const bool is_k3s2 = (op.kernel_size == 3 && op.stride == 2 && op.pad == 1);
         if (is_k1s1 || is_k3s1 || is_k3s2) {
-            alignas(32) float esc_stk[256];
-            alignas(32) float eb_stk[256];
-            thread_local std::vector<float> esc_heap;
-            thread_local std::vector<float> eb_heap;
-            float* esc = (op.out_ch <= 256) ? esc_stk : (esc_heap.resize(static_cast<size_t>(op.out_ch)), esc_heap.data());
-            float* eb  = (op.out_ch <= 256) ? eb_stk  : (eb_heap.resize(static_cast<size_t>(op.out_ch)), eb_heap.data());
-            const float inv_out = op.scale0;
-            for (int32_t c = 0; c < op.out_ch; ++c) {
-                esc[c] = op.scale_ptr[c] * inv_out;
-                eb[c]  = op.b_ptr[c] * inv_out;
-            }
-            const float eff_res_s = op.scale1 * inv_out;
             const auto* w_i8 = reinterpret_cast<const int8_t*>(op.w_ptr);
             if (is_k1s1) {
                 if (op.has_residual) {
                     laminar_vision_vnni_u8_k1s1_res(
-                        op.in_ptr, w_i8, op.out_ptr, esc, eb, op.res_ptr, eff_res_s,
+                        op.in_ptr, w_i8, op.out_ptr, op.scale_ptr, op.b_ptr, op.res_ptr, op.scale0, op.scale1,
                         op.in_h, op.in_w, op.in_ch, op.out_ch, op.out_h, op.out_w);
                 } else {
                     laminar_vision_vnni_u8_k1s1_nores(
-                        op.in_ptr, w_i8, op.out_ptr, esc, eb,
+                        op.in_ptr, w_i8, op.out_ptr, op.scale_ptr, op.b_ptr, op.scale0,
                         op.in_h, op.in_w, op.in_ch, op.out_ch, op.out_h, op.out_w);
                 }
             } else if (is_k3s1) {
                 if (op.has_residual) {
                     laminar_vision_vnni_u8_k3s1_res(
-                        op.in_ptr, w_i8, op.out_ptr, esc, eb, op.res_ptr, eff_res_s,
+                        op.in_ptr, w_i8, op.out_ptr, op.scale_ptr, op.b_ptr, op.res_ptr, op.scale0, op.scale1,
                         op.in_h, op.in_w, op.in_ch, op.out_ch, op.out_h, op.out_w);
                 } else {
                     laminar_vision_vnni_u8_k3s1_nores(
-                        op.in_ptr, w_i8, op.out_ptr, esc, eb,
+                        op.in_ptr, w_i8, op.out_ptr, op.scale_ptr, op.b_ptr, op.scale0,
                         op.in_h, op.in_w, op.in_ch, op.out_ch, op.out_h, op.out_w);
                 }
             } else {
                 if (op.has_residual) {
                     laminar_vision_vnni_u8_k3s2_res(
-                        op.in_ptr, w_i8, op.out_ptr, esc, eb, op.res_ptr, eff_res_s,
+                        op.in_ptr, w_i8, op.out_ptr, op.scale_ptr, op.b_ptr, op.res_ptr, op.scale0, op.scale1,
                         op.in_h, op.in_w, op.in_ch, op.out_ch, op.out_h, op.out_w);
                 } else {
                     laminar_vision_vnni_u8_k3s2_nores(
-                        op.in_ptr, w_i8, op.out_ptr, esc, eb,
+                        op.in_ptr, w_i8, op.out_ptr, op.scale_ptr, op.b_ptr, op.scale0,
                         op.in_h, op.in_w, op.in_ch, op.out_ch, op.out_h, op.out_w);
                 }
             }

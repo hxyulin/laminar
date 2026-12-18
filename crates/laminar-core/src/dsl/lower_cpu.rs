@@ -513,14 +513,7 @@ pub(crate) fn emit_cpu_program_body(
             eps,
             one_plus_weight,
             act_enc,
-        } => emit_rms_norm_bwd(
-            src,
-            entry_symbol,
-            *hidden,
-            *eps,
-            *one_plus_weight,
-            *act_enc,
-        ),
+        } => emit_rms_norm_bwd(src, entry_symbol, *hidden, *eps, *one_plus_weight, *act_enc),
         KernelBody::SiluMulBwd { hidden, act_enc } => {
             emit_silu_mul_bwd(src, entry_symbol, *hidden, *act_enc)
         }
@@ -4487,7 +4480,10 @@ fn emit_contract_cpu(
                 };
                 if is_conv2d_contract {
                     sig.push(format!("{ty} _arg_{name}"));
-                    let _ = writeln!(conv_epilogue_binds, "        const {ty} {name} = _arg_{name};");
+                    let _ = writeln!(
+                        conv_epilogue_binds,
+                        "        const {ty} {name} = _arg_{name};"
+                    );
                 } else {
                     sig.push(format!("{ty} {name}"));
                 }
@@ -4825,118 +4821,766 @@ fn emit_contract_cpu(
                 } else {
                     "gemm_micro_vnni_6x16(a_strip, k_pad, bp_nb, k_pad, rm, c_tile);"
                 };
-                let avx2_lo = emit_cpu_contract_expr_avx2(
-                    spec.epilogue.as_ref(),
-                    &buf_encs,
-                    "ct",
-                    "row",
-                    0,
-                    spec.out_enc == QuantEncoding::U8,
-                );
-                let avx2_hi = emit_cpu_contract_expr_avx2(
-                    spec.epilogue.as_ref(),
-                    &buf_encs,
-                    "ct",
-                    "row",
-                    8,
-                    spec.out_enc == QuantEncoding::U8,
-                );
-                let store_8_body = if spec.out_enc == QuantEncoding::U8 {
-                    if let Some(ref vlo) = avx2_lo {
-                        format!(
-                            "#if defined(__AVX2__) && defined(__FMA__)\n\
-                             {{\n\
+                let hoisted_u8 = if spec.out_enc == QuantEncoding::U8 {
+                    match_hoisted_u8_affine_epilogue(spec.epilogue.as_ref(), &buf_encs)
+                } else {
+                    None
+                };
+                let avx2_lo = if hoisted_u8.is_some() {
+                    None
+                } else {
+                    emit_cpu_contract_expr_avx2(
+                        spec.epilogue.as_ref(),
+                        &buf_encs,
+                        "ct",
+                        "row",
+                        0,
+                        spec.out_enc == QuantEncoding::U8,
+                    )
+                };
+                let avx2_hi = if hoisted_u8.is_some() {
+                    None
+                } else {
+                    emit_cpu_contract_expr_avx2(
+                        spec.epilogue.as_ref(),
+                        &buf_encs,
+                        "ct",
+                        "row",
+                        8,
+                        spec.out_enc == QuantEncoding::U8,
+                    )
+                };
+                let mut hoist_setup = String::new();
+                if let Some(ref h) = hoisted_u8 {
+                    if let Some(ref inv_out) = h.inv_out_expr {
+                        let _ = writeln!(
+                            hoist_setup,
+                            "    struct _HoistGuard {{ float* p = nullptr; ~_HoistGuard() noexcept {{ if (__builtin_expect(p != nullptr, 0)) delete[] p; }} }} _hg;\n\
+                                 alignas(32) float _hoist_sc_stk[256];\n\
+                                 alignas(32) float _hoist_b_stk[256];\n\
+                                 float* _esc_ptr_mut = _hoist_sc_stk;\n\
+                                 float* _eb_ptr_mut = _hoist_b_stk;\n\
+                                 if (__builtin_expect(out_ch > 256, 0)) {{\n\
+                                     _hg.p = new float[static_cast<size_t>(out_ch) * 2];\n\
+                                     _esc_ptr_mut = _hg.p;\n\
+                                     _eb_ptr_mut = _esc_ptr_mut + out_ch;\n\
+                                 }}\n\
+                                 const float _inv_out_v = {inv_out};\n\
+                                 for (int _hc = 0; _hc < out_ch; ++_hc) {{\n\
+                                     _esc_ptr_mut[_hc] = static_cast<float>(_arg_{sc}[_hc]) * _inv_out_v;\n\
+                                     _eb_ptr_mut[_hc] = static_cast<float>(_arg_{b}[_hc]) * _inv_out_v;\n\
+                                 }}\n\
+                                 const float* const _esc_ptr = _esc_ptr_mut;\n\
+                                 const float* const _eb_ptr = _eb_ptr_mut;",
+                            sc = h.scale_buf,
+                            b = h.bias_buf,
+                        );
+                        if let Some((_, ref res_s)) = h.residual {
+                            let _ = writeln!(
+                                hoist_setup,
+                                "    const float _eff_res_s = ({res_s}) * _inv_out_v;"
+                            );
+                        }
+                    } else {
+                        let _ = writeln!(
+                            hoist_setup,
+                            "    const float* const _esc_ptr = _arg_{sc};\n\
+                                 const float* const _eb_ptr = _arg_{b};",
+                            sc = h.scale_buf,
+                            b = h.bias_buf,
+                        );
+                        if let Some((_, ref res_s)) = h.residual {
+                            let _ = writeln!(hoist_setup, "    const float _eff_res_s = {res_s};");
+                        }
+                    }
+                }
+
+                // Isolated `[[gnu::noinline]]` AVX-VNNI micro-row / strip helpers when the hoisted
+                // affine u8 epilogue matches. Keeping each `asm volatile` loop in its own tiny
+                // (<1 KB) noinline function guarantees zero outer-loop register spills and keeps
+                // every hot inner loop inside Raptor Lake's DSB uop cache.
+                let mut vnni_iso_struct = String::new();
+                if let Some(ref h) = hoisted_u8 {
+                    let has_res = h.residual.is_some();
+                    let res_fma16 = if has_res {
+                        "const __m128i _rb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(_rp));\n\
+                         _f0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_rb)), _vres, _f0);\n\
+                         _f1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(_rb, 8))), _vres, _f1);\n\
+                         _rp += out_ch;\n"
+                    } else {
+                        ""
+                    };
+                    let res_fma8_pair = if has_res {
+                        "const __m128i _rb0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(_rp));\n\
+                         const __m128i _rb1 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(_rp + out_ch));\n\
+                         _f0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_rb0)), _vres, _f0);\n\
+                         _f1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_rb1)), _vres, _f1);\n\
+                         _rp += static_cast<size_t>(out_ch) * 2;\n"
+                    } else {
+                        ""
+                    };
+                    let res_fma8_single = if has_res {
+                        "const __m128i _rb0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(_rp));\n\
+                         _f0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_rb0)), _vres, _f0);\n"
+                    } else {
+                        ""
+                    };
+                    let res_init16_row = if has_res {
+                        "const __m256 _vres = _mm256_set1_ps(eff_res_s);\n\
+                         const uint8_t* __restrict__ _rp = res_c0 + static_cast<size_t>(ow0) * static_cast<size_t>(out_ch);\n"
+                    } else {
+                        "(void)res_c0; (void)eff_res_s;\n"
+                    };
+                    let res_init_pw = if has_res {
+                        "const __m256 _vres = _mm256_set1_ps(eff_res_s);\n\
+                         const uint8_t* __restrict__ _rp = res_c0 + static_cast<size_t>(r_sub) * static_cast<size_t>(out_ch);\n"
+                    } else {
+                        "(void)res_c0; (void)eff_res_s;\n"
+                    };
+                    let res_init_pw8 = if has_res {
+                        "const __m256 _vres = _mm256_set1_ps(eff_res_s);\n\
+                         const uint8_t* __restrict__ _rp = res_c0 + static_cast<size_t>(r0) * static_cast<size_t>(out_ch);\n"
+                    } else {
+                        "(void)res_c0; (void)eff_res_s;\n"
+                    };
+                    let res_px16 = if has_res {
+                        "const __m256 _vres = _mm256_set1_ps(eff_res_s);\n\
+                         const __m128i _rb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(res_px));\n\
+                         _f0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_rb)), _vres, _f0);\n\
+                         _f1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(_rb, 8))), _vres, _f1);\n"
+                    } else {
+                        "(void)res_px; (void)eff_res_s;\n"
+                    };
+                    let res_px8 = if has_res {
+                        "const __m256 _vres = _mm256_set1_ps(eff_res_s);\n\
+                         const __m128i _rb = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(res_px));\n\
+                         _f0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_rb)), _vres, _f0);\n"
+                    } else {
+                        "(void)res_px; (void)eff_res_s;\n"
+                    };
+                    let _ = writeln!(
+                        vnni_iso_struct,
+                        "#if defined(__AVXVNNI__) && defined(__x86_64__)\n\
+                         struct _VnniIso {{\n\
+                             [[gnu::noinline]] static int direct_16x6(\n\
+                                 const uint8_t* const* __restrict__ sp_rows,\n\
+                                 int ow0, int ox_e, int in_ch, int out_ch,\n\
+                                 const int8_t* __restrict__ bp_nb,\n\
+                                 const float* __restrict__ esc_p,\n\
+                                 const float* __restrict__ eb_p,\n\
+                                 const uint8_t* __restrict__ res_c0,\n\
+                                 float eff_res_s,\n\
+                                 uint8_t* __restrict__ out_c0\n\
+                             ) {{\n\
+                                 const int64_t ic4_64 = static_cast<int64_t>(in_ch >> 2) * 64;\n\
+                                 const int64_t x_step = static_cast<int64_t>(kStride) * static_cast<int64_t>(in_ch);\n\
+                                 alignas(64) int32_t c_tile[96];\n\
+                                 for (; ow0 + 6 <= ox_e; ow0 += 6) {{\n\
+                                     const int ix0_strip = ow0 * kStride - kPad;\n\
+                                     VnniAsmArgs dargs{{sp_rows, kKh, static_cast<int64_t>(ix0_strip) * static_cast<int64_t>(in_ch), static_cast<int64_t>(in_ch), x_step, static_cast<int64_t>(in_ch), ic4_64, bp_nb, reinterpret_cast<__m256i*>(c_tile)}};\n\
+                                     vnni_accum_16x6_asm(&dargs);\n\
+                                     const __m256 _v255 = _mm256_set1_ps(255.0f);\n\
+                                     const __m256 _vsc0 = _mm256_loadu_ps(esc_p);\n\
+                                     const __m256 _vb0 = _mm256_loadu_ps(eb_p);\n\
+                                     const __m256 _vsc1 = _mm256_loadu_ps(esc_p + 8);\n\
+                                     const __m256 _vb1 = _mm256_loadu_ps(eb_p + 8);\n\
+                                     {res_init16_row}\
+                                     uint8_t* __restrict__ _op = out_c0 + static_cast<size_t>(ow0) * static_cast<size_t>(out_ch);\n\
+                                     for (int _ri = 0; _ri < 6; ++_ri) {{\n\
+                                         const int32_t* __restrict__ _ct = c_tile + _ri * 16;\n\
+                                         __m256 _f0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_load_si256(reinterpret_cast<const __m256i*>(_ct))), _vsc0, _vb0);\n\
+                                         __m256 _f1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_load_si256(reinterpret_cast<const __m256i*>(_ct + 8))), _vsc1, _vb1);\n\
+                                         {res_fma16}\
+                                         _f0 = _mm256_min_ps(_f0, _v255);\n\
+                                         _f1 = _mm256_min_ps(_f1, _v255);\n\
+                                         __m256i _p16 = _mm256_permute4x64_epi64(_mm256_packus_epi32(_mm256_cvtps_epi32(_f0), _mm256_cvtps_epi32(_f1)), 0xD8);\n\
+                                         __m128i _p8 = _mm_packus_epi16(_mm256_castsi256_si128(_p16), _mm256_extracti128_si256(_p16, 1));\n\
+                                         _mm_storeu_si128(reinterpret_cast<__m128i*>(_op), _p8);\n\
+                                         _op += out_ch;\n\
+                                     }}\n\
+                                 }}\n\
+                                 return ow0;\n\
+                             }}\n\
+                             [[gnu::noinline]] static int direct_8x12(\n\
+                                 const uint8_t* const* __restrict__ sp_rows,\n\
+                                 int ow0, int ox_e, int in_ch, int out_ch,\n\
+                                 const int8_t* __restrict__ bp_nb,\n\
+                                 const float* __restrict__ esc_p,\n\
+                                 const float* __restrict__ eb_p,\n\
+                                 const uint8_t* __restrict__ res_c0,\n\
+                                 float eff_res_s,\n\
+                                 uint8_t* __restrict__ out_c0\n\
+                             ) {{\n\
+                                 const int64_t ic4_64 = static_cast<int64_t>(in_ch >> 2) * 64;\n\
+                                 const int64_t x_step = static_cast<int64_t>(kStride) * static_cast<int64_t>(in_ch);\n\
+                                 alignas(64) int32_t c_tile[96];\n\
+                                 for (; ow0 + 12 <= ox_e; ow0 += 12) {{\n\
+                                     const int ix0_strip = ow0 * kStride - kPad;\n\
+                                     VnniAsmArgs dargs{{sp_rows, kKh, static_cast<int64_t>(ix0_strip) * static_cast<int64_t>(in_ch), static_cast<int64_t>(in_ch), x_step, static_cast<int64_t>(in_ch), ic4_64, bp_nb, reinterpret_cast<__m256i*>(c_tile)}};\n\
+                                     vnni_accum_8x12_asm(&dargs);\n\
+                                     const __m256 _v255 = _mm256_set1_ps(255.0f);\n\
+                                     const __m256 _vsc0 = _mm256_loadu_ps(esc_p);\n\
+                                     const __m256 _vb0 = _mm256_loadu_ps(eb_p);\n\
+                                     {res_init16_row}\
+                                     uint8_t* __restrict__ _op = out_c0 + static_cast<size_t>(ow0) * static_cast<size_t>(out_ch);\n\
+                                     for (int _ri = 0; _ri < 12; _ri += 2) {{\n\
+                                         const int32_t* __restrict__ _ct = c_tile + _ri * 8;\n\
+                                         __m256 _f0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_load_si256(reinterpret_cast<const __m256i*>(_ct))), _vsc0, _vb0);\n\
+                                         __m256 _f1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_load_si256(reinterpret_cast<const __m256i*>(_ct + 8))), _vsc0, _vb0);\n\
+                                         {res_fma8_pair}\
+                                         _f0 = _mm256_min_ps(_f0, _v255);\n\
+                                         _f1 = _mm256_min_ps(_f1, _v255);\n\
+                                         __m256i _p16 = _mm256_permute4x64_epi64(_mm256_packus_epi32(_mm256_cvtps_epi32(_f0), _mm256_cvtps_epi32(_f1)), 0xD8);\n\
+                                         __m128i _p8 = _mm_packus_epi16(_mm256_castsi256_si128(_p16), _mm256_extracti128_si256(_p16, 1));\n\
+                                         _mm_storel_epi64(reinterpret_cast<__m128i*>(_op), _p8);\n\
+                                         _mm_storel_epi64(reinterpret_cast<__m128i*>(_op + out_ch), _mm_srli_si128(_p8, 8));\n\
+                                         _op += static_cast<size_t>(out_ch) * 2;\n\
+                                     }}\n\
+                                 }}\n\
+                                 return ow0;\n\
+                             }}\n\
+                             [[gnu::noinline]] static void direct_px16(\n\
+                                 const uint8_t* const* __restrict__ sp_rows,\n\
+                                 int ow, int in_w, int in_ch,\n\
+                                 const int8_t* __restrict__ bp_nb,\n\
+                                 const float* __restrict__ esc_p,\n\
+                                 const float* __restrict__ eb_p,\n\
+                                 const uint8_t* __restrict__ res_px,\n\
+                                 float eff_res_s,\n\
+                                 uint8_t* __restrict__ out_px\n\
+                             ) {{\n\
+                                 const int ic4 = in_ch >> 2;\n\
+                                 __m256i a0 = _mm256_setzero_si256();\n\
+                                 __m256i a1 = _mm256_setzero_si256();\n\
+                                 const int ix0 = ow * kStride - kPad;\n\
+                                 for (int ky = 0; ky < kKh; ++ky) {{\n\
+                                     const uint8_t* xrow = sp_rows[ky];\n\
+                                     if (!xrow) continue;\n\
+                                     for (int kx = 0; kx < kKw; ++kx) {{\n\
+                                         const int ix = ix0 + kx;\n\
+                                         if (static_cast<unsigned>(ix) >= static_cast<unsigned>(in_w)) continue;\n\
+                                         const uint8_t* px = xrow + static_cast<size_t>(ix) * static_cast<size_t>(in_ch);\n\
+                                         const int8_t* wp = bp_nb + static_cast<size_t>(ky * kKw + kx) * static_cast<size_t>(ic4) * 64;\n\
+                                         for (int ig = 0; ig < ic4; ++ig) {{\n\
+                                             int32_t xv_i;\n\
+                                             std::memcpy(&xv_i, px + ig * 4, 4);\n\
+                                             __m256i xv = _mm256_set1_epi32(xv_i);\n\
+                                             a0 = _mm256_dpbusd_epi32(a0, xv, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp + ig * 64)));\n\
+                                             a1 = _mm256_dpbusd_epi32(a1, xv, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp + ig * 64 + 32)));\n\
+                                         }}\n\
+                                     }}\n\
+                                 }}\n\
                                  const __m256 _v255 = _mm256_set1_ps(255.0f);\n\
-                                 __m256 _f0 = _mm256_min_ps({vlo}, _v255);\n\
+                                 __m256 _f0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(a0), _mm256_loadu_ps(esc_p), _mm256_loadu_ps(eb_p));\n\
+                                 __m256 _f1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(a1), _mm256_loadu_ps(esc_p + 8), _mm256_loadu_ps(eb_p + 8));\n\
+                                 {res_px16}\
+                                 _f0 = _mm256_min_ps(_f0, _v255);\n\
+                                 _f1 = _mm256_min_ps(_f1, _v255);\n\
+                                 __m256i _p16 = _mm256_permute4x64_epi64(_mm256_packus_epi32(_mm256_cvtps_epi32(_f0), _mm256_cvtps_epi32(_f1)), 0xD8);\n\
+                                 __m128i _p8 = _mm_packus_epi16(_mm256_castsi256_si128(_p16), _mm256_extracti128_si256(_p16, 1));\n\
+                                 _mm_storeu_si128(reinterpret_cast<__m128i*>(out_px), _p8);\n\
+                             }}\n\
+                             [[gnu::noinline]] static void direct_px8(\n\
+                                 const uint8_t* const* __restrict__ sp_rows,\n\
+                                 int ow, int in_w, int in_ch,\n\
+                                 const int8_t* __restrict__ bp_nb,\n\
+                                 const float* __restrict__ esc_p,\n\
+                                 const float* __restrict__ eb_p,\n\
+                                 const uint8_t* __restrict__ res_px,\n\
+                                 float eff_res_s,\n\
+                                 uint8_t* __restrict__ out_px\n\
+                             ) {{\n\
+                                 const int ic4 = in_ch >> 2;\n\
+                                 __m256i a0 = _mm256_setzero_si256();\n\
+                                 const int ix0 = ow * kStride - kPad;\n\
+                                 for (int ky = 0; ky < kKh; ++ky) {{\n\
+                                     const uint8_t* xrow = sp_rows[ky];\n\
+                                     if (!xrow) continue;\n\
+                                     for (int kx = 0; kx < kKw; ++kx) {{\n\
+                                         const int ix = ix0 + kx;\n\
+                                         if (static_cast<unsigned>(ix) >= static_cast<unsigned>(in_w)) continue;\n\
+                                         const uint8_t* px = xrow + static_cast<size_t>(ix) * static_cast<size_t>(in_ch);\n\
+                                         const int8_t* wp = bp_nb + static_cast<size_t>(ky * kKw + kx) * static_cast<size_t>(ic4) * 64;\n\
+                                         for (int ig = 0; ig < ic4; ++ig) {{\n\
+                                             int32_t xv_i;\n\
+                                             std::memcpy(&xv_i, px + ig * 4, 4);\n\
+                                             a0 = _mm256_dpbusd_epi32(a0, _mm256_set1_epi32(xv_i), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp + ig * 64)));\n\
+                                         }}\n\
+                                     }}\n\
+                                 }}\n\
+                                 const __m256 _v255 = _mm256_set1_ps(255.0f);\n\
+                                 __m256 _f0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(a0), _mm256_loadu_ps(esc_p), _mm256_loadu_ps(eb_p));\n\
+                                 {res_px8}\
+                                 _f0 = _mm256_min_ps(_f0, _v255);\n\
                                  __m256i _q0 = _mm256_cvtps_epi32(_f0);\n\
                                  __m256i _p16 = _mm256_permute4x64_epi64(_mm256_packus_epi32(_q0, _q0), 0xD8);\n\
                                  __m128i _p8 = _mm_packus_epi16(_mm256_castsi256_si128(_p16), _mm256_castsi256_si128(_p16));\n\
-                                 _mm_storel_epi64(reinterpret_cast<__m128i*>(out_p), _p8);\n\
+                                 _mm_storel_epi64(reinterpret_cast<__m128i*>(out_px), _p8);\n\
                              }}\n\
-                             #else\n\
-                             alignas(32) float _fv[8];\n\
-                             for (int ci = 0; ci < 8; ++ci) {{\n\
-                                 const int col = c0 + ci;\n\
-                                 float acc = static_cast<float>(ct[ci]);\n\
-                                 _fv[ci] = {epi};\n\
+                             [[gnu::noinline]] static void pw_16x6(\n\
+                                 const uint8_t* __restrict__ x_base,\n\
+                                 int32_t t_lo, int32_t t_hi, int M, int K, int k_pad, int out_ch,\n\
+                                 const int8_t* __restrict__ bp_nb,\n\
+                                 const float* __restrict__ esc_p,\n\
+                                 const float* __restrict__ eb_p,\n\
+                                 const uint8_t* __restrict__ res_c0,\n\
+                                 float eff_res_s,\n\
+                                 uint8_t* __restrict__ out_c0\n\
+                             ) {{\n\
+                                 alignas(64) int32_t c_tile[96];\n\
+                                 for (int32_t t = t_lo; t < t_hi; ++t) {{\n\
+                                     const int r0 = t * 12;\n\
+                                     const int rm12 = std::min(12, M - r0);\n\
+                                     for (int sub = 0; sub < rm12; sub += 6) {{\n\
+                                         const int r_sub = r0 + sub;\n\
+                                         const int rm6 = std::min(6, rm12 - sub);\n\
+                                         if (rm6 == 6) {{\n\
+                                             GemmVnniAsmArgs gargs{{x_base + static_cast<size_t>(r_sub) * static_cast<size_t>(K), K, bp_nb, k_pad, c_tile, 64}};\n\
+                                             gemm_vnni_6x16_asm_impl(&gargs);\n\
+                                         }} else {{\n\
+                                             gemm_micro_vnni_6x16(x_base + static_cast<size_t>(r_sub) * static_cast<size_t>(K), K, bp_nb, k_pad, rm6, c_tile);\n\
+                                         }}\n\
+                                         const __m256 _v255 = _mm256_set1_ps(255.0f);\n\
+                                         const __m256 _vsc0 = _mm256_loadu_ps(esc_p);\n\
+                                         const __m256 _vb0 = _mm256_loadu_ps(eb_p);\n\
+                                         const __m256 _vsc1 = _mm256_loadu_ps(esc_p + 8);\n\
+                                         const __m256 _vb1 = _mm256_loadu_ps(eb_p + 8);\n\
+                                         {res_init_pw}\
+                                         uint8_t* __restrict__ _op = out_c0 + static_cast<size_t>(r_sub) * static_cast<size_t>(out_ch);\n\
+                                         for (int _ri = 0; _ri < rm6; ++_ri) {{\n\
+                                             const int32_t* __restrict__ _ct = c_tile + _ri * 16;\n\
+                                             __m256 _f0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_load_si256(reinterpret_cast<const __m256i*>(_ct))), _vsc0, _vb0);\n\
+                                             __m256 _f1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_load_si256(reinterpret_cast<const __m256i*>(_ct + 8))), _vsc1, _vb1);\n\
+                                             {res_fma16}\
+                                             _f0 = _mm256_min_ps(_f0, _v255);\n\
+                                             _f1 = _mm256_min_ps(_f1, _v255);\n\
+                                             __m256i _p16 = _mm256_permute4x64_epi64(_mm256_packus_epi32(_mm256_cvtps_epi32(_f0), _mm256_cvtps_epi32(_f1)), 0xD8);\n\
+                                             __m128i _p8 = _mm_packus_epi16(_mm256_castsi256_si128(_p16), _mm256_extracti128_si256(_p16, 1));\n\
+                                             _mm_storeu_si128(reinterpret_cast<__m128i*>(_op), _p8);\n\
+                                             _op += out_ch;\n\
+                                         }}\n\
+                                     }}\n\
+                                 }}\n\
                              }}\n\
-                             store_f32x8_to_u8(_fv, out_p);\n\
-                             #endif"
-                        )
-                    } else {
-                        format!(
-                            "alignas(32) float _fv[8];\n\
-                             #if defined(__GNUC__) && !defined(__clang__)\n\
-                             #pragma GCC ivdep\n\
-                             #endif\n\
-                             for (int ci = 0; ci < 8; ++ci) {{\n\
-                                 const int col = c0 + ci;\n\
-                                 float acc = static_cast<float>(ct[ci]);\n\
-                                 _fv[ci] = {epi};\n\
+                             [[gnu::noinline]] static void pw_8x12(\n\
+                                 const uint8_t* __restrict__ x_base,\n\
+                                 int32_t t_lo, int32_t t_hi, int M, int K, int k_pad, int out_ch,\n\
+                                 const int8_t* __restrict__ bp_nb,\n\
+                                 const float* __restrict__ esc_p,\n\
+                                 const float* __restrict__ eb_p,\n\
+                                 const uint8_t* __restrict__ res_c0,\n\
+                                 float eff_res_s,\n\
+                                 uint8_t* __restrict__ out_c0\n\
+                             ) {{\n\
+                                 alignas(64) int32_t c_tile[96];\n\
+                                 for (int32_t t = t_lo; t < t_hi; ++t) {{\n\
+                                     const int r0 = t * 12;\n\
+                                     const int rm12 = std::min(12, M - r0);\n\
+                                     if (rm12 == 12) {{\n\
+                                         GemmVnniAsmArgs gargs{{x_base + static_cast<size_t>(r0) * static_cast<size_t>(K), K, bp_nb, k_pad, c_tile, 64}};\n\
+                                         gemm_vnni_12x8_asm_impl(&gargs);\n\
+                                     }} else {{\n\
+                                         gemm_micro_vnni_12x8(x_base + static_cast<size_t>(r0) * static_cast<size_t>(K), K, bp_nb, k_pad, rm12, c_tile, 64);\n\
+                                     }}\n\
+                                     const __m256 _v255 = _mm256_set1_ps(255.0f);\n\
+                                     const __m256 _vsc0 = _mm256_loadu_ps(esc_p);\n\
+                                     const __m256 _vb0 = _mm256_loadu_ps(eb_p);\n\
+                                     {res_init_pw8}\
+                                     uint8_t* __restrict__ _op = out_c0 + static_cast<size_t>(r0) * static_cast<size_t>(out_ch);\n\
+                                     int _ri = 0;\n\
+                                     for (; _ri + 2 <= rm12; _ri += 2) {{\n\
+                                         const int32_t* __restrict__ _ct = c_tile + _ri * 8;\n\
+                                         __m256 _f0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_load_si256(reinterpret_cast<const __m256i*>(_ct))), _vsc0, _vb0);\n\
+                                         __m256 _f1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_load_si256(reinterpret_cast<const __m256i*>(_ct + 8))), _vsc0, _vb0);\n\
+                                         {res_fma8_pair}\
+                                         _f0 = _mm256_min_ps(_f0, _v255);\n\
+                                         _f1 = _mm256_min_ps(_f1, _v255);\n\
+                                         __m256i _p16 = _mm256_permute4x64_epi64(_mm256_packus_epi32(_mm256_cvtps_epi32(_f0), _mm256_cvtps_epi32(_f1)), 0xD8);\n\
+                                         __m128i _p8 = _mm_packus_epi16(_mm256_castsi256_si128(_p16), _mm256_extracti128_si256(_p16, 1));\n\
+                                         _mm_storel_epi64(reinterpret_cast<__m128i*>(_op), _p8);\n\
+                                         _mm_storel_epi64(reinterpret_cast<__m128i*>(_op + out_ch), _mm_srli_si128(_p8, 8));\n\
+                                         _op += static_cast<size_t>(out_ch) * 2;\n\
+                                     }}\n\
+                                     if (_ri < rm12) {{\n\
+                                         const int32_t* __restrict__ _ct = c_tile + _ri * 8;\n\
+                                         __m256 _f0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_load_si256(reinterpret_cast<const __m256i*>(_ct))), _vsc0, _vb0);\n\
+                                         {res_fma8_single}\
+                                         _f0 = _mm256_min_ps(_f0, _v255);\n\
+                                         __m256i _q0 = _mm256_cvtps_epi32(_f0);\n\
+                                         __m256i _p16 = _mm256_permute4x64_epi64(_mm256_packus_epi32(_q0, _q0), 0xD8);\n\
+                                         __m128i _p8 = _mm_packus_epi16(_mm256_castsi256_si128(_p16), _mm256_castsi256_si128(_p16));\n\
+                                         _mm_storel_epi64(reinterpret_cast<__m128i*>(_op), _p8);\n\
+                                     }}\n\
+                                 }}\n\
                              }}\n\
-                             store_f32x8_to_u8(_fv, out_p);"
-                        )
-                    }
-                } else {
-                    format!(
-                        "#if defined(__GNUC__) && !defined(__clang__)\n\
-                         #pragma GCC ivdep\n\
-                         #endif\n\
-                         for (int ci = 0; ci < 8; ++ci) {{\n\
-                             const int col = c0 + ci;\n\
-                             float acc = static_cast<float>(ct[ci]);\n\
-                             out_p[ci] = {st};\n\
-                         }}"
-                    )
-                };
-                let store_16_body = if spec.out_enc == QuantEncoding::U8 {
-                    if let (Some(vlo), Some(vhi)) = (&avx2_lo, &avx2_hi) {
+                         }};\n\
+                         #endif"
+                    );
+                }
+
+                // Helper closures to emit fast hoisted or fallback tile store loops for `cn == 8` and `cn == 16`.
+                let emit_tile8_loop = |ct_buf: &str, r0_expr: &str, rm_expr: &str| -> String {
+                    if let Some(ref h) = hoisted_u8 {
+                        let (res_init, res_fma_pair, res_fma_single) = if let Some((
+                            ref res_buf,
+                            _,
+                        )) = h.residual
+                        {
+                            (
+                                format!(
+                                    "const __m256 _vres = _mm256_set1_ps(_eff_res_s);\n\
+                                     const uint8_t* __restrict__ _rp = {res_buf} + static_cast<size_t>({r0_expr}) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n"
+                                ),
+                                "const __m128i _rb0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(_rp));\n\
+                                 const __m128i _rb1 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(_rp + out_ch));\n\
+                                 _f0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_rb0)), _vres, _f0);\n\
+                                 _f1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_rb1)), _vres, _f1);\n\
+                                 _rp += static_cast<size_t>(out_ch) * 2;\n"
+                                    .to_owned(),
+                                "const __m128i _rb0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(_rp));\n\
+                                 _f0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_rb0)), _vres, _f0);\n\
+                                 _rp += out_ch;\n"
+                                    .to_owned(),
+                            )
+                        } else {
+                            (String::new(), String::new(), String::new())
+                        };
                         format!(
                             "#if defined(__AVX2__) && defined(__FMA__)\n\
                              {{\n\
                                  const __m256 _v255 = _mm256_set1_ps(255.0f);\n\
-                                 __m256 _f0 = _mm256_min_ps({vlo}, _v255);\n\
-                                 __m256 _f1 = _mm256_min_ps({vhi}, _v255);\n\
-                                 __m256i _p16 = _mm256_permute4x64_epi64(\n\
-                                     _mm256_packus_epi32(_mm256_cvtps_epi32(_f0), _mm256_cvtps_epi32(_f1)), 0xD8);\n\
-                                 __m128i _p8 = _mm_packus_epi16(_mm256_castsi256_si128(_p16), _mm256_extracti128_si256(_p16, 1));\n\
-                                 _mm_storeu_si128(reinterpret_cast<__m128i*>(out_p), _p8);\n\
+                                 const __m256 _vsc0 = _mm256_loadu_ps(_esc_ptr + c0);\n\
+                                 const __m256 _vb0 = _mm256_loadu_ps(_eb_ptr + c0);\n\
+                                 {res_init}\
+                                 auto* __restrict__ _op = out_ptr + static_cast<size_t>({r0_expr}) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
+                                 int _ri = 0;\n\
+                                 for (; _ri + 2 <= {rm_expr}; _ri += 2) {{\n\
+                                     const int32_t* __restrict__ _ct0 = {ct_buf} + _ri * 8;\n\
+                                     __m256 _f0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(_ct0))), _vsc0, _vb0);\n\
+                                     __m256 _f1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(_ct0 + 8))), _vsc0, _vb0);\n\
+                                     {res_fma_pair}\
+                                     _f0 = _mm256_min_ps(_f0, _v255);\n\
+                                     _f1 = _mm256_min_ps(_f1, _v255);\n\
+                                     __m256i _p16 = _mm256_permute4x64_epi64(_mm256_packus_epi32(_mm256_cvtps_epi32(_f0), _mm256_cvtps_epi32(_f1)), 0xD8);\n\
+                                     __m128i _p8 = _mm_packus_epi16(_mm256_castsi256_si128(_p16), _mm256_extracti128_si256(_p16, 1));\n\
+                                     _mm_storel_epi64(reinterpret_cast<__m128i*>(_op), _p8);\n\
+                                     _mm_storel_epi64(reinterpret_cast<__m128i*>(_op + out_ch), _mm_srli_si128(_p8, 8));\n\
+                                     _op += static_cast<size_t>(out_ch) * 2;\n\
+                                 }}\n\
+                                 if (_ri < {rm_expr}) {{\n\
+                                     const int32_t* __restrict__ _ct0 = {ct_buf} + _ri * 8;\n\
+                                     __m256 _f0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(_ct0))), _vsc0, _vb0);\n\
+                                     {res_fma_single}\
+                                     _f0 = _mm256_min_ps(_f0, _v255);\n\
+                                     __m256i _q0 = _mm256_cvtps_epi32(_f0);\n\
+                                     __m256i _p16 = _mm256_permute4x64_epi64(_mm256_packus_epi32(_q0, _q0), 0xD8);\n\
+                                     __m128i _p8 = _mm_packus_epi16(_mm256_castsi256_si128(_p16), _mm256_castsi256_si128(_p16));\n\
+                                     _mm_storel_epi64(reinterpret_cast<__m128i*>(_op), _p8);\n\
+                                 }}\n\
                              }}\n\
                              #else\n\
-                             alignas(32) float _fv[16];\n\
-                             for (int ci = 0; ci < 16; ++ci) {{\n\
-                                 const int col = c0 + ci;\n\
-                                 float acc = static_cast<float>(ct[ci]);\n\
-                                 _fv[ci] = {epi};\n\
+                             for (int ri = 0; ri < {rm_expr}; ++ri) {{\n\
+                                 const int row = {r0_expr} + ri;\n\
+                                 auto* __restrict__ out_p = out_ptr + static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
+                                 const int32_t* __restrict__ ct = {ct_buf} + ri * 8;\n\
+                                 alignas(32) float _fv[8];\n\
+                                 for (int ci = 0; ci < 8; ++ci) {{\n\
+                                     const int col = c0 + ci;\n\
+                                     float acc = static_cast<float>(ct[ci]);\n\
+                                     _fv[ci] = {epi};\n\
+                                 }}\n\
+                                 store_f32x8_to_u8(_fv, out_p);\n\
                              }}\n\
-                             store_f32x16_to_u8(_fv, out_p);\n\
                              #endif"
+                        )
+                    } else if spec.out_enc == QuantEncoding::U8 {
+                        let inner = if let Some(ref vlo) = avx2_lo {
+                            format!(
+                                "#if defined(__AVX2__) && defined(__FMA__)\n\
+                                 {{\n\
+                                     const __m256 _v255 = _mm256_set1_ps(255.0f);\n\
+                                     __m256 _f0 = _mm256_min_ps({vlo}, _v255);\n\
+                                     __m256i _q0 = _mm256_cvtps_epi32(_f0);\n\
+                                     __m256i _p16 = _mm256_permute4x64_epi64(_mm256_packus_epi32(_q0, _q0), 0xD8);\n\
+                                     __m128i _p8 = _mm_packus_epi16(_mm256_castsi256_si128(_p16), _mm256_castsi256_si128(_p16));\n\
+                                     _mm_storel_epi64(reinterpret_cast<__m128i*>(out_p), _p8);\n\
+                                 }}\n\
+                                 #else\n\
+                                 alignas(32) float _fv[8];\n\
+                                 for (int ci = 0; ci < 8; ++ci) {{\n\
+                                     const int col = c0 + ci;\n\
+                                     float acc = static_cast<float>(ct[ci]);\n\
+                                     _fv[ci] = {epi};\n\
+                                 }}\n\
+                                 store_f32x8_to_u8(_fv, out_p);\n\
+                                 #endif"
+                            )
+                        } else {
+                            format!(
+                                "alignas(32) float _fv[8];\n\
+                                 for (int ci = 0; ci < 8; ++ci) {{\n\
+                                     const int col = c0 + ci;\n\
+                                     float acc = static_cast<float>(ct[ci]);\n\
+                                     _fv[ci] = {epi};\n\
+                                 }}\n\
+                                 store_f32x8_to_u8(_fv, out_p);"
+                            )
+                        };
+                        format!(
+                            "for (int ri = 0; ri < {rm_expr}; ++ri) {{\n\
+                                 const int row = {r0_expr} + ri;\n\
+                                 auto* __restrict__ out_p = out_ptr + static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
+                                 const int32_t* __restrict__ ct = {ct_buf} + ri * 8;\n\
+                                 {inner}\n\
+                             }}"
                         )
                     } else {
                         format!(
-                            "alignas(32) float _fv[16];\n\
-                             #if defined(__GNUC__) && !defined(__clang__)\n\
-                             #pragma GCC ivdep\n\
-                             #endif\n\
-                             for (int ci = 0; ci < 16; ++ci) {{\n\
-                                 const int col = c0 + ci;\n\
-                                 float acc = static_cast<float>(ct[ci]);\n\
-                                 _fv[ci] = {epi};\n\
-                             }}\n\
-                             store_f32x16_to_u8(_fv, out_p);"
+                            "for (int ri = 0; ri < {rm_expr}; ++ri) {{\n\
+                                 const int row = {r0_expr} + ri;\n\
+                                 auto* __restrict__ out_p = out_ptr + static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
+                                 const int32_t* __restrict__ ct = {ct_buf} + ri * 8;\n\
+                                 for (int ci = 0; ci < 8; ++ci) {{\n\
+                                     const int col = c0 + ci;\n\
+                                     float acc = static_cast<float>(ct[ci]);\n\
+                                     out_p[ci] = {st};\n\
+                                 }}\n\
+                             }}"
                         )
                     }
+                };
+                let emit_tile16_loop = |ct_buf: &str, r0_expr: &str, rm_expr: &str| -> String {
+                    if let Some(ref h) = hoisted_u8 {
+                        let (res_init, res_fma) = if let Some((ref res_buf, _)) = h.residual {
+                            (
+                                format!(
+                                    "const __m256 _vres = _mm256_set1_ps(_eff_res_s);\n\
+                                     const uint8_t* __restrict__ _rp = {res_buf} + static_cast<size_t>({r0_expr}) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n"
+                                ),
+                                "const __m128i _rb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(_rp));\n\
+                                 _f0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_rb)), _vres, _f0);\n\
+                                 _f1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(_rb, 8))), _vres, _f1);\n\
+                                 _rp += out_ch;\n"
+                                    .to_owned(),
+                            )
+                        } else {
+                            (String::new(), String::new())
+                        };
+                        format!(
+                            "#if defined(__AVX2__) && defined(__FMA__)\n\
+                             {{\n\
+                                 const __m256 _v255 = _mm256_set1_ps(255.0f);\n\
+                                 const __m256 _vsc0 = _mm256_loadu_ps(_esc_ptr + c0);\n\
+                                 const __m256 _vb0 = _mm256_loadu_ps(_eb_ptr + c0);\n\
+                                 const __m256 _vsc1 = _mm256_loadu_ps(_esc_ptr + c0 + 8);\n\
+                                 const __m256 _vb1 = _mm256_loadu_ps(_eb_ptr + c0 + 8);\n\
+                                 {res_init}\
+                                 auto* __restrict__ _op = out_ptr + static_cast<size_t>({r0_expr}) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
+                                 for (int _ri = 0; _ri < {rm_expr}; ++_ri) {{\n\
+                                     const int32_t* __restrict__ _ct = {ct_buf} + _ri * 16;\n\
+                                     __m256 _f0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(_ct))), _vsc0, _vb0);\n\
+                                     __m256 _f1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(_ct + 8))), _vsc1, _vb1);\n\
+                                     {res_fma}\
+                                     _f0 = _mm256_min_ps(_f0, _v255);\n\
+                                     _f1 = _mm256_min_ps(_f1, _v255);\n\
+                                     __m256i _p16 = _mm256_permute4x64_epi64(_mm256_packus_epi32(_mm256_cvtps_epi32(_f0), _mm256_cvtps_epi32(_f1)), 0xD8);\n\
+                                     __m128i _p8 = _mm_packus_epi16(_mm256_castsi256_si128(_p16), _mm256_extracti128_si256(_p16, 1));\n\
+                                     _mm_storeu_si128(reinterpret_cast<__m128i*>(_op), _p8);\n\
+                                     _op += out_ch;\n\
+                                 }}\n\
+                             }}\n\
+                             #else\n\
+                             for (int ri = 0; ri < {rm_expr}; ++ri) {{\n\
+                                 const int row = {r0_expr} + ri;\n\
+                                 auto* __restrict__ out_p = out_ptr + static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
+                                 const int32_t* __restrict__ ct = {ct_buf} + ri * 16;\n\
+                                 alignas(32) float _fv[16];\n\
+                                 for (int ci = 0; ci < 16; ++ci) {{\n\
+                                     const int col = c0 + ci;\n\
+                                     float acc = static_cast<float>(ct[ci]);\n\
+                                     _fv[ci] = {epi};\n\
+                                 }}\n\
+                                 store_f32x16_to_u8(_fv, out_p);\n\
+                             }}\n\
+                             #endif"
+                        )
+                    } else if spec.out_enc == QuantEncoding::U8 {
+                        let inner = if let (Some(vlo), Some(vhi)) = (&avx2_lo, &avx2_hi) {
+                            format!(
+                                "#if defined(__AVX2__) && defined(__FMA__)\n\
+                                 {{\n\
+                                     const __m256 _v255 = _mm256_set1_ps(255.0f);\n\
+                                     __m256 _f0 = _mm256_min_ps({vlo}, _v255);\n\
+                                     __m256 _f1 = _mm256_min_ps({vhi}, _v255);\n\
+                                     __m256i _p16 = _mm256_permute4x64_epi64(\n\
+                                         _mm256_packus_epi32(_mm256_cvtps_epi32(_f0), _mm256_cvtps_epi32(_f1)), 0xD8);\n\
+                                     __m128i _p8 = _mm_packus_epi16(_mm256_castsi256_si128(_p16), _mm256_extracti128_si256(_p16, 1));\n\
+                                     _mm_storeu_si128(reinterpret_cast<__m128i*>(out_p), _p8);\n\
+                                 }}\n\
+                                 #else\n\
+                                 alignas(32) float _fv[16];\n\
+                                 for (int ci = 0; ci < 16; ++ci) {{\n\
+                                     const int col = c0 + ci;\n\
+                                     float acc = static_cast<float>(ct[ci]);\n\
+                                     _fv[ci] = {epi};\n\
+                                 }}\n\
+                                 store_f32x16_to_u8(_fv, out_p);\n\
+                                 #endif"
+                            )
+                        } else {
+                            format!(
+                                "alignas(32) float _fv[16];\n\
+                                 for (int ci = 0; ci < 16; ++ci) {{\n\
+                                     const int col = c0 + ci;\n\
+                                     float acc = static_cast<float>(ct[ci]);\n\
+                                     _fv[ci] = {epi};\n\
+                                 }}\n\
+                                 store_f32x16_to_u8(_fv, out_p);"
+                            )
+                        };
+                        format!(
+                            "for (int ri = 0; ri < {rm_expr}; ++ri) {{\n\
+                                 const int row = {r0_expr} + ri;\n\
+                                 auto* __restrict__ out_p = out_ptr + static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
+                                 const int32_t* __restrict__ ct = {ct_buf} + ri * 16;\n\
+                                 {inner}\n\
+                             }}"
+                        )
+                    } else {
+                        format!(
+                            "for (int ri = 0; ri < {rm_expr}; ++ri) {{\n\
+                                 const int row = {r0_expr} + ri;\n\
+                                 auto* __restrict__ out_p = out_ptr + static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
+                                 const int32_t* __restrict__ ct = {ct_buf} + ri * 16;\n\
+                                 for (int ci = 0; ci < 16; ++ci) {{\n\
+                                     const int col = c0 + ci;\n\
+                                     float acc = static_cast<float>(ct[ci]);\n\
+                                     out_p[ci] = {st};\n\
+                                 }}\n\
+                             }}"
+                        )
+                    }
+                };
+                let pw_store8 = emit_tile8_loop("c_tile8", "r0", "rm12");
+                let pw_store16 = emit_tile16_loop("c_tile16", "r_sub", "rm6");
+                let dir_store8 = emit_tile8_loop("c_tile", "r0", "12");
+                let dir_store16 = emit_tile16_loop("c_tile", "r0", "6");
+                let dir_px8_store = emit_tile8_loop("_px_ct", "row", "1");
+                let dir_px16_store = emit_tile16_loop("_px_ct", "row", "1");
+                let (pw_fast_body, direct_fast_dispatch) = if let Some(ref h) = hoisted_u8 {
+                    let (res_ptr_pw, res_ptr_dir, res_s_expr) =
+                        if let Some((ref res_buf, _)) = h.residual {
+                            (
+                                format!("{res_buf} + c0"),
+                                format!("_arg_{res_buf}"),
+                                "_eff_res_s".to_owned(),
+                            )
+                        } else {
+                            (
+                                "nullptr".to_owned(),
+                                "static_cast<const uint8_t*>(nullptr)".to_owned(),
+                                "0.0f".to_owned(),
+                            )
+                        };
+                    let pw_body = format!(
+                        "#if defined(__AVXVNNI__) && defined(__x86_64__)\n\
+                         if ((out_ch & 7) == 0) {{\n\
+                             for (int nb = 0; nb < n_blocks; ++nb) {{\n\
+                                 const int c0 = nb * 16;\n\
+                                 const int cn = std::min(16, out_ch - c0);\n\
+                                 const int8_t* bp_nb = b_all_ptr + static_cast<size_t>(nb) * nb_bytes;\n\
+                                 if (cn == 8) {{\n\
+                                     _VnniIso::pw_8x12(x_base, t_lo, t_hi, M, K, k_pad, out_ch, bp_nb, _esc_ptr + c0, _eb_ptr + c0, {res_ptr_pw}, {res_s_expr}, out_ptr + c0);\n\
+                                 }} else {{\n\
+                                     _VnniIso::pw_16x6(x_base, t_lo, t_hi, M, K, k_pad, out_ch, bp_nb, _esc_ptr + c0, _eb_ptr + c0, {res_ptr_pw}, {res_s_expr}, out_ptr + c0);\n\
+                                 }}\n\
+                             }}\n\
+                             return;\n\
+                         }}\n\
+                         #endif\n"
+                    );
+                    let dir_body = format!(
+                        "if ((out_ch & 7) == 0) {{\n\
+                             const uint8_t* const _res_base = {res_ptr_dir};\n\
+                             const float _res_s_val = {res_s_expr};\n\
+                             auto run_direct_iso = [=](int32_t y_lo, int32_t y_hi) {{\n\
+                                 uint8_t* __restrict__ out_ptr = out;\n\
+                                 for (int32_t oh = y_lo; oh < y_hi; ++oh) {{\n\
+                                     const uint8_t* sp_rows[kKh];\n\
+                                     for (int ky = 0; ky < kKh; ++ky) {{\n\
+                                         const int iy = oh * kStride + ky - kPad;\n\
+                                         sp_rows[ky] = (static_cast<unsigned>(iy) < static_cast<unsigned>(in_h))\n\
+                                             ? (x_base + static_cast<size_t>(iy) * x_row_bytes) : nullptr;\n\
+                                     }}\n\
+                                     const size_t row_off = static_cast<size_t>(oh) * static_cast<size_t>(out_w) * static_cast<size_t>(out_ch);\n\
+                                     uint8_t* __restrict__ out_row = out_ptr + row_off;\n\
+                                     const uint8_t* __restrict__ res_row = _res_base ? (_res_base + row_off) : nullptr;\n\
+                                     if (ox_lo > 0) {{\n\
+                                         for (int nb = 0; nb < n_blocks; ++nb) {{\n\
+                                             const int c0 = nb * 16;\n\
+                                             const int cn = std::min(16, out_ch - c0);\n\
+                                             const int8_t* bp_nb = b_all_ptr + static_cast<size_t>(nb) * nb_bytes;\n\
+                                             if (cn == 8) {{\n\
+                                                 for (int ow = 0; ow < ox_lo; ++ow)\n\
+                                                     _VnniIso::direct_px8(sp_rows, ow, in_w, in_ch, bp_nb, _esc_ptr + c0, _eb_ptr + c0, res_row ? (res_row + static_cast<size_t>(ow) * static_cast<size_t>(out_ch) + c0) : nullptr, _res_s_val, out_row + static_cast<size_t>(ow) * static_cast<size_t>(out_ch) + c0);\n\
+                                             }} else {{\n\
+                                                 for (int ow = 0; ow < ox_lo; ++ow)\n\
+                                                     _VnniIso::direct_px16(sp_rows, ow, in_w, in_ch, bp_nb, _esc_ptr + c0, _eb_ptr + c0, res_row ? (res_row + static_cast<size_t>(ow) * static_cast<size_t>(out_ch) + c0) : nullptr, _res_s_val, out_row + static_cast<size_t>(ow) * static_cast<size_t>(out_ch) + c0);\n\
+                                             }}\n\
+                                         }}\n\
+                                     }}\n\
+                                     for (int ox_s = ox_lo; ox_s < ox_hi; ox_s += ox_tile) {{\n\
+                                         const int ox_e = std::min(ox_hi, ox_s + ox_tile);\n\
+                                         const bool is_last = (ox_e >= ox_hi);\n\
+                                         for (int nb = 0; nb < n_blocks; ++nb) {{\n\
+                                             const int c0 = nb * 16;\n\
+                                             const int cn = std::min(16, out_ch - c0);\n\
+                                             const int8_t* bp_nb = b_all_ptr + static_cast<size_t>(nb) * nb_bytes;\n\
+                                             const uint8_t* res_c0 = res_row ? (res_row + c0) : nullptr;\n\
+                                             uint8_t* out_c0 = out_row + c0;\n\
+                                             if (cn == 8) {{\n\
+                                                 int ow0 = _VnniIso::direct_8x12(sp_rows, ox_s, ox_e, in_ch, out_ch, bp_nb, _esc_ptr + c0, _eb_ptr + c0, res_c0, _res_s_val, out_c0);\n\
+                                                 if (is_last) {{\n\
+                                                     for (; ow0 < out_w; ++ow0)\n\
+                                                         _VnniIso::direct_px8(sp_rows, ow0, in_w, in_ch, bp_nb, _esc_ptr + c0, _eb_ptr + c0, res_c0 ? (res_c0 + static_cast<size_t>(ow0) * static_cast<size_t>(out_ch)) : nullptr, _res_s_val, out_c0 + static_cast<size_t>(ow0) * static_cast<size_t>(out_ch));\n\
+                                                 }}\n\
+                                             }} else {{\n\
+                                                 int ow0 = _VnniIso::direct_16x6(sp_rows, ox_s, ox_e, in_ch, out_ch, bp_nb, _esc_ptr + c0, _eb_ptr + c0, res_c0, _res_s_val, out_c0);\n\
+                                                 if (is_last) {{\n\
+                                                     for (; ow0 < out_w; ++ow0)\n\
+                                                         _VnniIso::direct_px16(sp_rows, ow0, in_w, in_ch, bp_nb, _esc_ptr + c0, _eb_ptr + c0, res_c0 ? (res_c0 + static_cast<size_t>(ow0) * static_cast<size_t>(out_ch)) : nullptr, _res_s_val, out_c0 + static_cast<size_t>(ow0) * static_cast<size_t>(out_ch));\n\
+                                                 }}\n\
+                                             }}\n\
+                                         }}\n\
+                                     }}\n\
+                                     if (ox_hi <= ox_lo) {{\n\
+                                         for (int nb = 0; nb < n_blocks; ++nb) {{\n\
+                                             const int c0 = nb * 16;\n\
+                                             const int cn = std::min(16, out_ch - c0);\n\
+                                             const int8_t* bp_nb = b_all_ptr + static_cast<size_t>(nb) * nb_bytes;\n\
+                                             if (cn == 8) {{\n\
+                                                 for (int ow = ox_lo; ow < out_w; ++ow)\n\
+                                                     _VnniIso::direct_px8(sp_rows, ow, in_w, in_ch, bp_nb, _esc_ptr + c0, _eb_ptr + c0, res_row ? (res_row + static_cast<size_t>(ow) * static_cast<size_t>(out_ch) + c0) : nullptr, _res_s_val, out_row + static_cast<size_t>(ow) * static_cast<size_t>(out_ch) + c0);\n\
+                                             }} else {{\n\
+                                                 for (int ow = ox_lo; ow < out_w; ++ow)\n\
+                                                     _VnniIso::direct_px16(sp_rows, ow, in_w, in_ch, bp_nb, _esc_ptr + c0, _eb_ptr + c0, res_row ? (res_row + static_cast<size_t>(ow) * static_cast<size_t>(out_ch) + c0) : nullptr, _res_s_val, out_row + static_cast<size_t>(ow) * static_cast<size_t>(out_ch) + c0);\n\
+                                             }}\n\
+                                         }}\n\
+                                     }}\n\
+                                 }}\n\
+                             }};\n\
+                             if (tl_active_graph_ctx != nullptr || (total_macs >= 65536LL && out_h >= 4)) {{\n\
+                                 const int32_t p_chunk = (out_h >= 160) ? 4 : ((out_h >= 64) ? 2 : 1);\n\
+                                 get_kernel_hybrid_pool().parallel_for(out_h, p_chunk, std::min(out_h / 3, 16), total_macs >= 8000000LL, run_direct_iso);\n\
+                             }} else {{\n\
+                                 run_direct_iso(0, out_h);\n\
+                             }}\n\
+                             return;\n\
+                         }}\n"
+                    );
+                    (pw_body, dir_body)
                 } else {
-                    format!(
-                        "#if defined(__GNUC__) && !defined(__clang__)\n\
-                         #pragma GCC ivdep\n\
-                         #endif\n\
-                         for (int ci = 0; ci < 16; ++ci) {{\n\
-                             const int col = c0 + ci;\n\
-                             float acc = static_cast<float>(ct[ci]);\n\
-                             out_p[ci] = {st};\n\
-                         }}"
-                    )
+                    (String::new(), String::new())
                 };
                 let _ = writeln!(
                     out,
@@ -4977,6 +5621,8 @@ fn emit_contract_cpu(
                              b_all_ptr = b_all.data();\n\
                              b_sum_ptr = {is_signed_a} ? b_col_sum.data() : nullptr;\n\
                          }}\n\
+{hoist_setup}\
+{vnni_iso_struct}\
                          const int64_t total_macs = static_cast<int64_t>(M) * static_cast<int64_t>(out_ch) * static_cast<int64_t>(K);\n\
                          if ({is_pointwise} && !{is_signed_a} && !{is_8x12} && ((in_ch & 3) == 0)) {{\n\
                              const uint8_t* const x_base = reinterpret_cast<const uint8_t*>(x);\n\
@@ -4984,6 +5630,7 @@ fn emit_contract_cpu(
                              auto run_pw_tiles = [=](int32_t t_lo, int32_t t_hi) {{\n\
                                  auto* __restrict__ out_ptr = out;\n\
 {conv_epilogue_binds}\
+{pw_fast_body}\
                                  alignas(64) int32_t c_tile16[6 * 16];\n\
                                  alignas(64) int32_t c_tile8[12 * 8];\n\
                                  for (int nb = 0; nb < n_blocks; ++nb) {{\n\
@@ -5005,12 +5652,7 @@ fn emit_contract_cpu(
                                              gemm_micro_vnni_12x8(x_base + static_cast<size_t>(r0) * static_cast<size_t>(K), K, bp_nb, k_pad, rm12, c_tile8, 64);\n\
                                              #endif\n\
                                              if (cn == 8) {{\n\
-                                                 for (int ri = 0; ri < rm12; ++ri) {{\n\
-                                                     const int row = r0 + ri;\n\
-                                                     auto* __restrict__ out_p = out_ptr + static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
-                                                     const int32_t* __restrict__ ct = c_tile8 + ri * 8;\n\
-                                                     {store_8_body}\n\
-                                                 }}\n\
+                                                 {pw_store8}\n\
                                              }} else {{\n\
                                                  for (int ri = 0; ri < rm12; ++ri) {{\n\
                                                      const int row = r0 + ri;\n\
@@ -5042,12 +5684,7 @@ fn emit_contract_cpu(
                                                  gemm_micro_vnni_6x16(x_base + static_cast<size_t>(r_sub) * static_cast<size_t>(K), K, bp_nb, k_pad, rm6, c_tile16);\n\
                                                  #endif\n\
                                                  if (cn == 16) {{\n\
-                                                     for (int ri = 0; ri < rm6; ++ri) {{\n\
-                                                         const int row = r_sub + ri;\n\
-                                                         auto* __restrict__ out_p = out_ptr + static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
-                                                         const int32_t* __restrict__ ct = c_tile16 + ri * 16;\n\
-                                                         {store_16_body}\n\
-                                                     }}\n\
+                                                     {pw_store16}\n\
                                                  }} else {{\n\
                                                      for (int ri = 0; ri < rm6; ++ri) {{\n\
                                                          const int row = r_sub + ri;\n\
@@ -5073,6 +5710,192 @@ fn emit_contract_cpu(
                              }}\n\
                              return;\n\
                          }}\n\
+                         #if defined(__AVXVNNI__) && defined(__x86_64__)\n\
+                         const bool can_direct_vnni = (!{is_signed_a}) && (kKh == kKw) && ((in_ch & 3) == 0) && (!{is_8x12});\n\
+                         if (can_direct_vnni) {{\n\
+                             const uint8_t* const x_base = reinterpret_cast<const uint8_t*>(x);\n\
+                             const size_t x_row_bytes = static_cast<size_t>(in_w) * static_cast<size_t>(in_ch);\n\
+                             const int ic4 = in_ch >> 2;\n\
+                             const int ox_lo = std::min(out_w, (kPad + kStride - 1) / kStride);\n\
+                             const int ox_hi = (in_w + kPad >= kKw) ? std::min(out_w, (in_w + kPad - kKw) / kStride + 1) : ox_lo;\n\
+                             const int row_in_bytes = kKh * in_w * in_ch;\n\
+                             const int ox_tile = (n_blocks > 1 && row_in_bytes > 18432) ? 60 : out_w;\n\
+{direct_fast_dispatch}\
+                             auto run_direct_rows = [=](int32_t y_lo, int32_t y_hi) {{\n\
+                                 auto* __restrict__ out_ptr = out;\n\
+{conv_epilogue_binds}\
+                                 alignas(64) int32_t c_tile[96];\n\
+                                 for (int32_t oh = y_lo; oh < y_hi; ++oh) {{\n\
+                                     const uint8_t* sp_rows[kKh];\n\
+                                     for (int ky = 0; ky < kKh; ++ky) {{\n\
+                                         const int iy = oh * kStride + ky - kPad;\n\
+                                         sp_rows[ky] = (static_cast<unsigned>(iy) < static_cast<unsigned>(in_h))\n\
+                                             ? (x_base + static_cast<size_t>(iy) * x_row_bytes) : nullptr;\n\
+                                     }}\n\
+                                     auto do_px8 = [&](int ow, int c0, int cn, const int8_t* bp_nb) {{\n\
+                                         __m256i a0 = _mm256_setzero_si256();\n\
+                                         const int ix0 = ow * kStride - kPad;\n\
+                                         for (int ky = 0; ky < kKh; ++ky) {{\n\
+                                             const uint8_t* xrow = sp_rows[ky];\n\
+                                             if (!xrow) continue;\n\
+                                             for (int kx = 0; kx < kKw; ++kx) {{\n\
+                                                 const int ix = ix0 + kx;\n\
+                                                 if (static_cast<unsigned>(ix) >= static_cast<unsigned>(in_w)) continue;\n\
+                                                 const uint8_t* px = xrow + static_cast<size_t>(ix) * static_cast<size_t>(in_ch);\n\
+                                                 const int8_t* wp = bp_nb + static_cast<size_t>(ky * kKw + kx) * static_cast<size_t>(ic4) * 64;\n\
+                                                 for (int ig = 0; ig < ic4; ++ig) {{\n\
+                                                     int32_t xv_i;\n\
+                                                     std::memcpy(&xv_i, px + ig * 4, 4);\n\
+                                                     a0 = _mm256_dpbusd_epi32(a0, _mm256_set1_epi32(xv_i),\n\
+                                                         _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp + ig * 64)));\n\
+                                                 }}\n\
+                                             }}\n\
+                                         }}\n\
+                                         alignas(32) int32_t _px_ct[8];\n\
+                                         _mm256_store_si256(reinterpret_cast<__m256i*>(_px_ct), a0);\n\
+                                         const int row = oh * out_w + ow;\n\
+                                         if (cn == 8) {{\n\
+                                             {dir_px8_store}\n\
+                                         }} else {{\n\
+                                             auto* __restrict__ out_p = out_ptr + static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
+                                             for (int ci = 0; ci < cn; ++ci) {{\n\
+                                                 const int col = c0 + ci;\n\
+                                                 float acc = static_cast<float>(_px_ct[ci]);\n\
+                                                 out_p[ci] = {st};\n\
+                                             }}\n\
+                                         }}\n\
+                                     }};\n\
+                                     auto do_px16 = [&](int ow, int c0, int cn, const int8_t* bp_nb) {{\n\
+                                         __m256i a0 = _mm256_setzero_si256();\n\
+                                         __m256i a1 = _mm256_setzero_si256();\n\
+                                         const int ix0 = ow * kStride - kPad;\n\
+                                         for (int ky = 0; ky < kKh; ++ky) {{\n\
+                                             const uint8_t* xrow = sp_rows[ky];\n\
+                                             if (!xrow) continue;\n\
+                                             for (int kx = 0; kx < kKw; ++kx) {{\n\
+                                                 const int ix = ix0 + kx;\n\
+                                                 if (static_cast<unsigned>(ix) >= static_cast<unsigned>(in_w)) continue;\n\
+                                                 const uint8_t* px = xrow + static_cast<size_t>(ix) * static_cast<size_t>(in_ch);\n\
+                                                 const int8_t* wp = bp_nb + static_cast<size_t>(ky * kKw + kx) * static_cast<size_t>(ic4) * 64;\n\
+                                                 for (int ig = 0; ig < ic4; ++ig) {{\n\
+                                                     int32_t xv_i;\n\
+                                                     std::memcpy(&xv_i, px + ig * 4, 4);\n\
+                                                     __m256i xv = _mm256_set1_epi32(xv_i);\n\
+                                                     a0 = _mm256_dpbusd_epi32(a0, xv, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp + ig * 64)));\n\
+                                                     a1 = _mm256_dpbusd_epi32(a1, xv, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp + ig * 64 + 32)));\n\
+                                                 }}\n\
+                                             }}\n\
+                                         }}\n\
+                                         alignas(32) int32_t _px_ct[16];\n\
+                                         _mm256_store_si256(reinterpret_cast<__m256i*>(_px_ct), a0);\n\
+                                         _mm256_store_si256(reinterpret_cast<__m256i*>(_px_ct + 8), a1);\n\
+                                         const int row = oh * out_w + ow;\n\
+                                         if (cn == 16) {{\n\
+                                             {dir_px16_store}\n\
+                                         }} else {{\n\
+                                             auto* __restrict__ out_p = out_ptr + static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
+                                             for (int ci = 0; ci < cn; ++ci) {{\n\
+                                                 const int col = c0 + ci;\n\
+                                                 float acc = static_cast<float>(_px_ct[ci]);\n\
+                                                 out_p[ci] = {st};\n\
+                                             }}\n\
+                                         }}\n\
+                                     }};\n\
+                                     if (ox_lo > 0) {{\n\
+                                         for (int nb = 0; nb < n_blocks; ++nb) {{\n\
+                                             const int c0 = nb * 16;\n\
+                                             const int cn = std::min(16, out_ch - c0);\n\
+                                             const int8_t* bp_nb = b_all_ptr + static_cast<size_t>(nb) * nb_bytes;\n\
+                                             if (cn <= 8) {{\n\
+                                                 for (int ow = 0; ow < ox_lo; ++ow) do_px8(ow, c0, cn, bp_nb);\n\
+                                             }} else {{\n\
+                                                 for (int ow = 0; ow < ox_lo; ++ow) do_px16(ow, c0, cn, bp_nb);\n\
+                                             }}\n\
+                                         }}\n\
+                                     }}\n\
+                                     for (int ox_s = ox_lo; ox_s < ox_hi; ox_s += ox_tile) {{\n\
+                                         const int ox_e = std::min(ox_hi, ox_s + ox_tile);\n\
+                                         const bool is_last = (ox_e >= ox_hi);\n\
+                                         for (int nb = 0; nb < n_blocks; ++nb) {{\n\
+                                             const int c0 = nb * 16;\n\
+                                             const int cn = std::min(16, out_ch - c0);\n\
+                                             const int8_t* bp_nb = b_all_ptr + static_cast<size_t>(nb) * nb_bytes;\n\
+                                             if (cn <= 8) {{\n\
+                                                 int ow0 = ox_s;\n\
+                                                 for (; ow0 + 12 <= ox_e; ow0 += 12) {{\n\
+                                                     const int ix0_strip = ow0 * kStride - kPad;\n\
+                                                     VnniAsmArgs dargs{{sp_rows, kKh, static_cast<int64_t>(ix0_strip) * static_cast<int64_t>(in_ch), static_cast<int64_t>(in_ch), static_cast<int64_t>(kStride) * static_cast<int64_t>(in_ch), static_cast<int64_t>(in_ch), static_cast<int64_t>(ic4) * 64, bp_nb, reinterpret_cast<__m256i*>(c_tile)}};\n\
+                                                     vnni_accum_8x12_asm(&dargs);\n\
+                                                     const int r0 = oh * out_w + ow0;\n\
+                                                     if (cn == 8) {{\n\
+                                                         {dir_store8}\n\
+                                                     }} else {{\n\
+                                                         for (int ri = 0; ri < 12; ++ri) {{\n\
+                                                             const int row = r0 + ri;\n\
+                                                             auto* __restrict__ out_p = out_ptr + static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
+                                                             const int32_t* __restrict__ ct = c_tile + ri * 8;\n\
+                                                             for (int ci = 0; ci < cn; ++ci) {{\n\
+                                                                 const int col = c0 + ci;\n\
+                                                                 float acc = static_cast<float>(ct[ci]);\n\
+                                                                 out_p[ci] = {st};\n\
+                                                             }}\n\
+                                                         }}\n\
+                                                     }}\n\
+                                                 }}\n\
+                                                 if (is_last) {{\n\
+                                                     for (; ow0 < out_w; ++ow0) do_px8(ow0, c0, cn, bp_nb);\n\
+                                                 }}\n\
+                                             }} else {{\n\
+                                                 int ow0 = ox_s;\n\
+                                                 for (; ow0 + 6 <= ox_e; ow0 += 6) {{\n\
+                                                     const int ix0_strip = ow0 * kStride - kPad;\n\
+                                                     VnniAsmArgs dargs{{sp_rows, kKh, static_cast<int64_t>(ix0_strip) * static_cast<int64_t>(in_ch), static_cast<int64_t>(in_ch), static_cast<int64_t>(kStride) * static_cast<int64_t>(in_ch), static_cast<int64_t>(in_ch), static_cast<int64_t>(ic4) * 64, bp_nb, reinterpret_cast<__m256i*>(c_tile)}};\n\
+                                                     vnni_accum_16x6_asm(&dargs);\n\
+                                                     const int r0 = oh * out_w + ow0;\n\
+                                                     if (cn == 16) {{\n\
+                                                         {dir_store16}\n\
+                                                     }} else {{\n\
+                                                         for (int ri = 0; ri < 6; ++ri) {{\n\
+                                                             const int row = r0 + ri;\n\
+                                                             auto* __restrict__ out_p = out_ptr + static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
+                                                             const int32_t* __restrict__ ct = c_tile + ri * 16;\n\
+                                                             for (int ci = 0; ci < cn; ++ci) {{\n\
+                                                                 const int col = c0 + ci;\n\
+                                                                 float acc = static_cast<float>(ct[ci]);\n\
+                                                                 out_p[ci] = {st};\n\
+                                                             }}\n\
+                                                         }}\n\
+                                                     }}\n\
+                                                 }}\n\
+                                                 if (is_last) {{\n\
+                                                     for (; ow0 < out_w; ++ow0) do_px16(ow0, c0, cn, bp_nb);\n\
+                                                 }}\n\
+                                             }}\n\
+                                         }}\n\
+                                     }}\n\
+                                     if (ox_hi <= ox_lo) {{\n\
+                                         for (int nb = 0; nb < n_blocks; ++nb) {{\n\
+                                             const int c0 = nb * 16;\n\
+                                             const int cn = std::min(16, out_ch - c0);\n\
+                                             const int8_t* bp_nb = b_all_ptr + static_cast<size_t>(nb) * nb_bytes;\n\
+                                             if (cn <= 8) {{\n\
+                                                 for (int ow = ox_lo; ow < out_w; ++ow) do_px8(ow, c0, cn, bp_nb);\n\
+                                             }} else {{\n\
+                                                 for (int ow = ox_lo; ow < out_w; ++ow) do_px16(ow, c0, cn, bp_nb);\n\
+                                             }}\n\
+                                         }}\n\
+                                     }}\n\
+                                 }}\n\
+                             }};\n\
+                             if (tl_active_graph_ctx != nullptr || (total_macs >= 65536LL && out_h >= 4)) {{\n\
+                                 const int32_t p_chunk = (out_h >= 160) ? 4 : ((out_h >= 64) ? 2 : 1);\n\
+                                 get_kernel_hybrid_pool().parallel_for(out_h, p_chunk, std::min(out_h / 3, 16), total_macs >= 8000000LL, run_direct_rows);\n\
+                             }} else {{\n\
+                                 run_direct_rows(0, out_h);\n\
+                             }}\n\
+                             return;\n\
+                         }}\n\
+                         #endif\n\
                          auto run_rows = [=](int32_t y_lo, int32_t y_hi) {{\n\
                              auto* __restrict__ out_ptr = out;\n\
 {conv_epilogue_binds}\
@@ -5083,148 +5906,12 @@ fn emit_contract_cpu(
                              alignas(64) int32_t c_tile[kMr * kNr];\n\
                              const uint8_t* const x_base = reinterpret_cast<const uint8_t*>(x);\n\
                              const size_t x_row_bytes = static_cast<size_t>(in_w) * static_cast<size_t>(in_ch);\n\
-                             #if defined(__AVXVNNI__) && defined(__x86_64__)\n\
-                             const bool can_direct_vnni = (!{is_signed_a}) && (kKh == kKw) && ((in_ch & 3) == 0) && (!{is_8x12});\n\
-                             if (can_direct_vnni) {{\n\
-                                 const int ox_lo = std::min(out_w, (kPad + kStride - 1) / kStride);\n\
-                                 const int ox_hi = (in_w + kPad >= kKw) ? std::min(out_w, (in_w + kPad - kKw) / kStride + 1) : ox_lo;\n\
-                                 for (int32_t oh = y_lo; oh < y_hi; ++oh) {{\n\
-                                     const uint8_t* sp_rows[kKh];\n\
-                                     for (int ky = 0; ky < kKh; ++ky) {{\n\
-                                         const int iy = oh * kStride + ky - kPad;\n\
-                                         sp_rows[ky] = (static_cast<unsigned>(iy) < static_cast<unsigned>(in_h))\n\
-                                             ? (x_base + static_cast<size_t>(iy) * x_row_bytes) : nullptr;\n\
-                                     }}\n\
-                                     auto pack_border = [&](int ow0, int rm) {{\n\
-                                         for (int ri = 0; ri < rm; ++ri) {{\n\
-                                             const int ow = ow0 + ri;\n\
-                                             uint8_t* dst = a_patch_ptr + static_cast<size_t>(ri) * static_cast<size_t>(k_pad);\n\
-                                             int off = 0;\n\
-                                             for (int ky = 0; ky < kKh; ++ky) {{\n\
-                                                 const uint8_t* xrow = sp_rows[ky];\n\
-                                                 if (!xrow) {{\n\
-                                                     std::memset(dst + off, 0, static_cast<size_t>(kKw) * static_cast<size_t>(in_ch));\n\
-                                                     off += kKw * in_ch;\n\
-                                                     continue;\n\
-                                                 }}\n\
-                                                 const int ix0 = ow * kStride - kPad;\n\
-                                                 if (ix0 >= 0 && ix0 + kKw <= in_w) {{\n\
-                                                     std::memcpy(dst + off, xrow + static_cast<size_t>(ix0) * static_cast<size_t>(in_ch), static_cast<size_t>(kKw) * static_cast<size_t>(in_ch));\n\
-                                                     off += kKw * in_ch;\n\
-                                                 }} else {{\n\
-                                                     for (int kx = 0; kx < kKw; ++kx) {{\n\
-                                                         const int ix = ix0 + kx;\n\
-                                                         if (static_cast<unsigned>(ix) < static_cast<unsigned>(in_w)) {{\n\
-                                                             std::memcpy(dst + off, xrow + static_cast<size_t>(ix) * static_cast<size_t>(in_ch), static_cast<size_t>(in_ch));\n\
-                                                         }} else {{\n\
-                                                             std::memset(dst + off, 0, static_cast<size_t>(in_ch));\n\
-                                                         }}\n\
-                                                         off += in_ch;\n\
-                                                     }}\n\
-                                                 }}\n\
-                                             }}\n\
-                                         }}\n\
-                                     }};\n\
-                                     for (int nb = 0; nb < n_blocks; ++nb) {{\n\
-                                         const int c0 = nb * 16;\n\
-                                         const int cn = std::min(16, out_ch - c0);\n\
-                                         const int8_t* bp_nb = b_all_ptr + static_cast<size_t>(nb) * nb_bytes;\n\
-                                         if (cn <= 8) {{\n\
-                                             auto store_tile8 = [&](int ow0, int rm) {{\n\
-                                                 const int r0 = oh * out_w + ow0;\n\
-                                                 if (cn == 8) {{\n\
-                                                     for (int ri = 0; ri < rm; ++ri) {{\n\
-                                                         const int row = r0 + ri;\n\
-                                                         auto* __restrict__ out_p = out_ptr + static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
-                                                         const int32_t* __restrict__ ct = c_tile + ri * 8;\n\
-                                                         {store_8_body}\n\
-                                                     }}\n\
-                                                 }} else {{\n\
-                                                     for (int ri = 0; ri < rm; ++ri) {{\n\
-                                                         const int row = r0 + ri;\n\
-                                                         auto* __restrict__ out_p = out_ptr + static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
-                                                         const int32_t* __restrict__ ct = c_tile + ri * 8;\n\
-                                                         for (int ci = 0; ci < cn; ++ci) {{\n\
-                                                             const int col = c0 + ci;\n\
-                                                             float acc = static_cast<float>(ct[ci]);\n\
-                                                             out_p[ci] = {st};\n\
-                                                         }}\n\
-                                                     }}\n\
-                                                 }}\n\
-                                             }};\n\
-                                             int ow0 = 0;\n\
-                                             while (ow0 < ox_lo) {{\n\
-                                                 const int rm = std::min(12, ox_lo - ow0);\n\
-                                                 pack_border(ow0, rm);\n\
-                                                 gemm_micro_vnni_12x8(a_patch_ptr, k_pad, bp_nb, k_pad, rm, c_tile, 64);\n\
-                                                 store_tile8(ow0, rm);\n\
-                                                 ow0 += rm;\n\
-                                             }}\n\
-                                             for (; ow0 + 12 <= ox_hi; ow0 += 12) {{\n\
-                                                 const int ix0_strip = ow0 * kStride - kPad;\n\
-                                                 VnniAsmArgs dargs{{sp_rows, kKh, static_cast<int64_t>(ix0_strip) * static_cast<int64_t>(in_ch), static_cast<int64_t>(in_ch), static_cast<int64_t>(kStride) * static_cast<int64_t>(in_ch), static_cast<int64_t>(in_ch), static_cast<int64_t>(in_ch >> 2) * 64, bp_nb, reinterpret_cast<__m256i*>(c_tile)}};\n\
-                                                 vnni_accum_8x12_asm(&dargs);\n\
-                                                 store_tile8(ow0, 12);\n\
-                                             }}\n\
-                                             while (ow0 < out_w) {{\n\
-                                                 const int rm = std::min(12, out_w - ow0);\n\
-                                                 pack_border(ow0, rm);\n\
-                                                 gemm_micro_vnni_12x8(a_patch_ptr, k_pad, bp_nb, k_pad, rm, c_tile, 64);\n\
-                                                 store_tile8(ow0, rm);\n\
-                                                 ow0 += rm;\n\
-                                             }}\n\
-                                         }} else {{\n\
-                                             auto store_tile16 = [&](int ow0, int rm) {{\n\
-                                                 const int r0 = oh * out_w + ow0;\n\
-                                                 if (cn == 16) {{\n\
-                                                     for (int ri = 0; ri < rm; ++ri) {{\n\
-                                                         const int row = r0 + ri;\n\
-                                                         auto* __restrict__ out_p = out_ptr + static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
-                                                         const int32_t* __restrict__ ct = c_tile + ri * 16;\n\
-                                                         {store_16_body}\n\
-                                                     }}\n\
-                                                 }} else {{\n\
-                                                     for (int ri = 0; ri < rm; ++ri) {{\n\
-                                                         const int row = r0 + ri;\n\
-                                                         auto* __restrict__ out_p = out_ptr + static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
-                                                         const int32_t* __restrict__ ct = c_tile + ri * 16;\n\
-                                                         for (int ci = 0; ci < cn; ++ci) {{\n\
-                                                             const int col = c0 + ci;\n\
-                                                             float acc = static_cast<float>(ct[ci]);\n\
-                                                             out_p[ci] = {st};\n\
-                                                         }}\n\
-                                                     }}\n\
-                                                 }}\n\
-                                             }};\n\
-                                             int ow0 = 0;\n\
-                                             while (ow0 < ox_lo) {{\n\
-                                                 const int rm = std::min(6, ox_lo - ow0);\n\
-                                                 pack_border(ow0, rm);\n\
-                                                 gemm_micro_vnni_6x16(a_patch_ptr, k_pad, bp_nb, k_pad, rm, c_tile);\n\
-                                                 store_tile16(ow0, rm);\n\
-                                                 ow0 += rm;\n\
-                                             }}\n\
-                                             for (; ow0 + 6 <= ox_hi; ow0 += 6) {{\n\
-                                                 const int ix0_strip = ow0 * kStride - kPad;\n\
-                                                 VnniAsmArgs dargs{{sp_rows, kKh, static_cast<int64_t>(ix0_strip) * static_cast<int64_t>(in_ch), static_cast<int64_t>(in_ch), static_cast<int64_t>(kStride) * static_cast<int64_t>(in_ch), static_cast<int64_t>(in_ch), static_cast<int64_t>(in_ch >> 2) * 64, bp_nb, reinterpret_cast<__m256i*>(c_tile)}};\n\
-                                                 vnni_accum_16x6_asm(&dargs);\n\
-                                                 store_tile16(ow0, 6);\n\
-                                             }}\n\
-                                             while (ow0 < out_w) {{\n\
-                                                 const int rm = std::min(6, out_w - ow0);\n\
-                                                 pack_border(ow0, rm);\n\
-                                                 gemm_micro_vnni_6x16(a_patch_ptr, k_pad, bp_nb, k_pad, rm, c_tile);\n\
-                                                 store_tile16(ow0, rm);\n\
-                                                 ow0 += rm;\n\
-                                             }}\n\
-                                         }}\n\
-                                     }}\n\
-                                 }}\n\
-                                 return;\n\
-                             }}\n\
-                             #endif\n\
-                             for (int32_t oh = y_lo; oh < y_hi; ++oh) {{\n\
-                                 for (int ow0 = 0; ow0 < out_w; ow0 += kMr) {{\n\
+                             for (int32_t oh = y_lo; oh < y_hi; ++oh) {{",
+                    shape.mr, shape.nr,
+                );
+                let _ = writeln!(
+                    out,
+                    "                                 for (int ow0 = 0; ow0 < out_w; ow0 += kMr) {{\n\
                                      const int rm = std::min(kMr, out_w - ow0);\n\
                                      const int r0 = oh * out_w + ow0;\n\
                                      const uint8_t* a_strip = nullptr;\n\
@@ -5313,8 +6000,6 @@ fn emit_contract_cpu(
                          }} else {{\n\
                              run_rows(0, out_h);\n\
                          }}",
-                    shape.mr,
-                    shape.nr,
                     pad_byte = if is_signed_a { "0x80" } else { "0" },
                 );
             } else {
@@ -5469,6 +6154,258 @@ fn emit_contract_cpu(
     spec.default_grid(&program.schedule)
 }
 
+/// Loop-invariant affine `u8` epilogue pattern hoisted once per Conv2d invocation.
+struct HoistedU8AffineEpilogue {
+    scale_buf: String,
+    bias_buf: String,
+    inv_out_expr: Option<String>,
+    residual: Option<(String, String)>,
+}
+
+/// Matches a `TileExpr` epilogue of the form:
+/// - `requant_u8(relu?(fma(acc, sc[elem], b[elem]) [+ res[row*out_ch+elem] * res_s]), inv_out)`
+/// - or pre-scaled `relu?(fma(acc, esc[elem], eb[elem]) [+ res[row*out_ch+elem] * eff_res_s])`
+///
+/// Hoists `eff_scale[c] = sc[c] * inv_out`, `eff_bias[c] = b[c] * inv_out`, and
+/// `eff_res_s = res_s * inv_out` once per layer invocation and broadcasts them into AVX2 registers
+/// outside the micro-tile store loop.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Pattern-matches commutative affine/residual requant_u8 TileExpr epilogue forms."
+)]
+fn match_hoisted_u8_affine_epilogue(
+    epilogue: Option<&crate::dsl::tile_ir::TileExpr>,
+    buf_encs: &std::collections::BTreeMap<&str, QuantEncoding>,
+) -> Option<HoistedU8AffineEpilogue> {
+    use crate::dsl::tile_ir::{IndexExpr, TileBinaryOp, TileExpr, TileMacroOp};
+
+    fn scalar_invariant_arg(expr: &TileExpr) -> Option<String> {
+        match expr {
+            TileExpr::Param(n) => Some(format!("static_cast<float>(_arg_{n})")),
+            TileExpr::ConstF32(v) => Some(format!("{v:.8e}f")),
+            TileExpr::ConstI32(v) => Some(format!("{v}.0f")),
+            _ => None,
+        }
+    }
+
+    fn is_acc_var(expr: &TileExpr) -> bool {
+        matches!(expr, TileExpr::Var(n) if n == "acc")
+    }
+
+    fn match_elem_f32_buf(
+        expr: &TileExpr,
+        buf_encs: &std::collections::BTreeMap<&str, QuantEncoding>,
+    ) -> Option<String> {
+        if let TileExpr::LoadScalar { buf, index } = expr
+            && matches!(index, IndexExpr::Elem)
+            && buf_encs.get(buf.as_str()).copied() == Some(QuantEncoding::F32)
+        {
+            return Some(buf.clone());
+        }
+        None
+    }
+
+    fn is_row_mul_out_ch(idx: &IndexExpr) -> bool {
+        match idx {
+            IndexExpr::Mul(a, b) => {
+                (matches!(a.as_ref(), IndexExpr::Row)
+                    && matches!(b.as_ref(), IndexExpr::Param(p) if p == "out_ch"))
+                    || (matches!(b.as_ref(), IndexExpr::Row)
+                        && matches!(a.as_ref(), IndexExpr::Param(p) if p == "out_ch"))
+            }
+            _ => false,
+        }
+    }
+
+    fn match_res_u8_buf(
+        expr: &TileExpr,
+        buf_encs: &std::collections::BTreeMap<&str, QuantEncoding>,
+    ) -> Option<String> {
+        if let TileExpr::LoadScalar { buf, index } = expr
+            && buf_encs.get(buf.as_str()).copied() == Some(QuantEncoding::U8)
+            && let IndexExpr::Add(a, b) = index
+        {
+            let ok = (is_row_mul_out_ch(a) && matches!(b.as_ref(), IndexExpr::Elem))
+                || (is_row_mul_out_ch(b) && matches!(a.as_ref(), IndexExpr::Elem));
+            if ok {
+                return Some(buf.clone());
+            }
+        }
+        None
+    }
+
+    fn match_acc_affine(
+        expr: &TileExpr,
+        buf_encs: &std::collections::BTreeMap<&str, QuantEncoding>,
+    ) -> Option<(String, String)> {
+        match expr {
+            TileExpr::Fma { a, b, c } => {
+                let sc = if is_acc_var(a) {
+                    match_elem_f32_buf(b, buf_encs)?
+                } else if is_acc_var(b) {
+                    match_elem_f32_buf(a, buf_encs)?
+                } else {
+                    return None;
+                };
+                let bias = match_elem_f32_buf(c, buf_encs)?;
+                Some((sc, bias))
+            }
+            TileExpr::Binary {
+                op: TileBinaryOp::Add,
+                lhs,
+                rhs,
+            } => {
+                let try_pair =
+                    |mul_side: &TileExpr, bias_side: &TileExpr| -> Option<(String, String)> {
+                        if let TileExpr::Binary {
+                            op: TileBinaryOp::Mul,
+                            lhs: ma,
+                            rhs: mb,
+                        } = mul_side
+                        {
+                            let sc = if is_acc_var(ma) {
+                                match_elem_f32_buf(mb, buf_encs)?
+                            } else if is_acc_var(mb) {
+                                match_elem_f32_buf(ma, buf_encs)?
+                            } else {
+                                return None;
+                            };
+                            let bias = match_elem_f32_buf(bias_side, buf_encs)?;
+                            return Some((sc, bias));
+                        }
+                        None
+                    };
+                try_pair(lhs, rhs).or_else(|| try_pair(rhs, lhs))
+            }
+            _ => None,
+        }
+    }
+
+    fn match_res_term(
+        expr: &TileExpr,
+        buf_encs: &std::collections::BTreeMap<&str, QuantEncoding>,
+    ) -> Option<(String, String)> {
+        if let Some(res_buf) = match_res_u8_buf(expr, buf_encs) {
+            return Some((res_buf, "1.0f".to_owned()));
+        }
+        if let TileExpr::Binary {
+            op: TileBinaryOp::Mul,
+            lhs,
+            rhs,
+        } = expr
+        {
+            if let (Some(rb), Some(rs)) =
+                (match_res_u8_buf(lhs, buf_encs), scalar_invariant_arg(rhs))
+            {
+                return Some((rb, rs));
+            }
+            if let (Some(rb), Some(rs)) =
+                (match_res_u8_buf(rhs, buf_encs), scalar_invariant_arg(lhs))
+            {
+                return Some((rb, rs));
+            }
+        }
+        None
+    }
+
+    fn unwrap_relu(expr: &TileExpr) -> &TileExpr {
+        match expr {
+            TileExpr::Macro {
+                op: TileMacroOp::Relu,
+                args,
+            } if args.len() == 1 => &args[0],
+            TileExpr::Binary {
+                op: TileBinaryOp::Max,
+                lhs,
+                rhs,
+            } if matches!(rhs.as_ref(), TileExpr::ConstF32(v) if *v == 0.0)
+                || matches!(rhs.as_ref(), TileExpr::ConstI32(0)) =>
+            {
+                lhs
+            }
+            TileExpr::Binary {
+                op: TileBinaryOp::Max,
+                lhs,
+                rhs,
+            } if matches!(lhs.as_ref(), TileExpr::ConstF32(v) if *v == 0.0)
+                || matches!(lhs.as_ref(), TileExpr::ConstI32(0)) =>
+            {
+                rhs
+            }
+            other => other,
+        }
+    }
+
+    let root = epilogue?;
+    let (body, inv_out_expr) = match root {
+        TileExpr::Macro {
+            op: TileMacroOp::RequantU8,
+            args,
+        } if args.len() == 2 => {
+            let inv_s = scalar_invariant_arg(&args[1])?;
+            (unwrap_relu(&args[0]), Some(inv_s))
+        }
+        other => (unwrap_relu(other), None),
+    };
+
+    if let Some((scale_buf, bias_buf)) = match_acc_affine(body, buf_encs) {
+        return Some(HoistedU8AffineEpilogue {
+            scale_buf,
+            bias_buf,
+            inv_out_expr,
+            residual: None,
+        });
+    }
+    if let TileExpr::Fma { a, b, c } = body {
+        let res_pair = match_res_u8_buf(a, buf_encs)
+            .and_then(|rb| scalar_invariant_arg(b).map(|rs| (rb, rs)))
+            .or_else(|| {
+                match_res_u8_buf(b, buf_encs)
+                    .and_then(|rb| scalar_invariant_arg(a).map(|rs| (rb, rs)))
+            });
+        if let (Some(residual), Some((scale_buf, bias_buf))) =
+            (res_pair, match_acc_affine(c, buf_encs))
+        {
+            return Some(HoistedU8AffineEpilogue {
+                scale_buf,
+                bias_buf,
+                inv_out_expr,
+                residual: Some(residual),
+            });
+        }
+    }
+    if let TileExpr::Binary {
+        op: TileBinaryOp::Add,
+        lhs,
+        rhs,
+    } = body
+    {
+        if let (Some((scale_buf, bias_buf)), Some(residual)) = (
+            match_acc_affine(lhs, buf_encs),
+            match_res_term(rhs, buf_encs),
+        ) {
+            return Some(HoistedU8AffineEpilogue {
+                scale_buf,
+                bias_buf,
+                inv_out_expr,
+                residual: Some(residual),
+            });
+        }
+        if let (Some((scale_buf, bias_buf)), Some(residual)) = (
+            match_acc_affine(rhs, buf_encs),
+            match_res_term(lhs, buf_encs),
+        ) {
+            return Some(HoistedU8AffineEpilogue {
+                scale_buf,
+                bias_buf,
+                inv_out_expr,
+                residual: Some(residual),
+            });
+        }
+    }
+    None
+}
+
 /// Attempts to lower a `TileExpr` epilogue DAG into an explicit 256-bit AVX2 `__m256` C++
 /// expression over 8 contiguous output channels `[c0 + lane_off .. c0 + lane_off + 8)`.
 #[expect(
@@ -5507,10 +6444,14 @@ fn emit_cpu_contract_expr_avx2(
     fn split_elem_index(idx: &IndexExpr, row_c: &str) -> Option<String> {
         match idx {
             IndexExpr::Elem => Some("0".to_owned()),
-            IndexExpr::Add(lhs, rhs) if matches!(**rhs, IndexExpr::Elem) && !index_uses_elem(lhs) => {
+            IndexExpr::Add(lhs, rhs)
+                if matches!(**rhs, IndexExpr::Elem) && !index_uses_elem(lhs) =>
+            {
                 Some(emit_cpu_contract_idx(lhs, row_c, "0", "0"))
             }
-            IndexExpr::Add(lhs, rhs) if matches!(**lhs, IndexExpr::Elem) && !index_uses_elem(rhs) => {
+            IndexExpr::Add(lhs, rhs)
+                if matches!(**lhs, IndexExpr::Elem) && !index_uses_elem(rhs) =>
+            {
                 Some(emit_cpu_contract_idx(rhs, row_c, "0", "0"))
             }
             _ => None,
@@ -5600,14 +6541,7 @@ fn emit_cpu_contract_expr_avx2(
             }
             TileExpr::Macro { .. } => {
                 let expanded = expr.desugar();
-                lower(
-                    &expanded,
-                    buf_encs,
-                    ct_expr,
-                    row_c,
-                    lane_off,
-                    u8_saturating,
-                )
+                lower(&expanded, buf_encs, ct_expr, row_c, lane_off, u8_saturating)
             }
             _ => None,
         }
