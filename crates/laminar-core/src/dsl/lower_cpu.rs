@@ -6912,6 +6912,9 @@ fn emit_contract_cpu(
                              }}\n\
                          }}\n\
                          const float* b_all_ptr = b_all.data();\n\
+                         const bool _fb_sliced = (tl_row_slice.row_lo >= 0);\n\
+                         const int32_t _fb_in_rb = _fb_sliced ? tl_row_slice.in_row_base : 0;\n\
+                         const int32_t _fb_out_rb = _fb_sliced ? tl_row_slice.out_row_base : 0;\n\
                          auto run_rows = [=](int32_t y_lo, int32_t y_hi) {{\n\
                              auto* __restrict__ out_ptr = out;\n\
 {conv_epilogue_binds}\
@@ -6924,9 +6927,10 @@ fn emit_contract_cpu(
                                  for (int ow0 = 0; ow0 < out_w; ow0 += kMr) {{\n\
                                      const int rm = std::min(kMr, out_w - ow0);\n\
                                      const int r0 = oh * out_w + ow0;\n\
+                                     const int out_r0 = (oh - _fb_out_rb) * out_w + ow0;\n\
                                      const float* a_strip = nullptr;\n\
                                      if ({is_direct_f32}) {{\n\
-                                         a_strip = reinterpret_cast<const float*>(x) + static_cast<size_t>(r0) * static_cast<size_t>(in_ch);\n\
+                                         a_strip = reinterpret_cast<const float*>(x) + static_cast<size_t>((oh - _fb_in_rb) * out_w + ow0) * static_cast<size_t>(in_ch);\n\
                                      }} else {{\n\
                                          for (int ri = 0; ri < rm; ++ri) {{\n\
                                              const int ow = ow0 + ri;\n\
@@ -6941,14 +6945,14 @@ fn emit_contract_cpu(
                                                  }}\n\
                                                  const int ix0 = ow * kStride - kPad;\n\
                                                  if ({is_f32_act} && ix0 >= 0 && ix0 + kKw <= in_w) {{\n\
-                                                     const size_t src_off = (static_cast<size_t>(iy) * static_cast<size_t>(in_w) + static_cast<size_t>(ix0)) * static_cast<size_t>(in_ch);\n\
+                                                     const size_t src_off = (static_cast<size_t>(iy - _fb_in_rb) * static_cast<size_t>(in_w) + static_cast<size_t>(ix0)) * static_cast<size_t>(in_ch);\n\
                                                      std::memcpy(dst + off, reinterpret_cast<const float*>(x) + src_off, static_cast<size_t>(kKw) * static_cast<size_t>(in_ch) * sizeof(float));\n\
                                                      off += kKw * in_ch;\n\
                                                  }} else {{\n\
                                                      for (int kx = 0; kx < kKw; ++kx) {{\n\
                                                          const int ix = ix0 + kx;\n\
                                                          if (static_cast<unsigned>(ix) < static_cast<unsigned>(in_w)) {{\n\
-                                                             const size_t src_off = (static_cast<size_t>(iy) * static_cast<size_t>(in_w) + static_cast<size_t>(ix)) * static_cast<size_t>(in_ch);\n\
+                                                             const size_t src_off = (static_cast<size_t>(iy - _fb_in_rb) * static_cast<size_t>(in_w) + static_cast<size_t>(ix)) * static_cast<size_t>(in_ch);\n\
                                                              for (int ic = 0; ic < in_ch; ++ic) dst[off + ic] = {x_elem};\n\
                                                          }} else {{\n\
                                                              std::memset(dst + off, 0, static_cast<size_t>(in_ch) * sizeof(float));\n\
@@ -6968,7 +6972,7 @@ fn emit_contract_cpu(
                                          if (cn == kNr) {{\n\
                                              for (int ri = 0; ri < rm; ++ri) {{\n\
                                                  const int row = r0 + ri;\n\
-                                                 auto* __restrict__ out_p = out_ptr + static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
+                                                 auto* __restrict__ out_p = out_ptr + static_cast<size_t>(out_r0 + ri) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
                                                  const float* __restrict__ ct = c_tile + ri * kNr;\n\
                                                  #if defined(__GNUC__) && !defined(__clang__)\n\
                                                  #pragma GCC ivdep\n\
@@ -6982,7 +6986,7 @@ fn emit_contract_cpu(
                                          }} else {{\n\
                                              for (int ri = 0; ri < rm; ++ri) {{\n\
                                                  const int row = r0 + ri;\n\
-                                                 auto* __restrict__ out_p = out_ptr + static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
+                                                 auto* __restrict__ out_p = out_ptr + static_cast<size_t>(out_r0 + ri) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
                                                  const float* __restrict__ ct = c_tile + ri * kNr;\n\
                                                  for (int ci = 0; ci < cn; ++ci) {{\n\
                                                      const int col = c0 + ci;\n\
@@ -6996,7 +7000,11 @@ fn emit_contract_cpu(
                              }}\n\
                          }};\n\
                          const int64_t total_macs = static_cast<int64_t>(M) * static_cast<int64_t>(out_ch) * static_cast<int64_t>(K);\n\
-                         if (tl_active_graph_ctx != nullptr || (total_macs >= 32768LL && out_h >= 4)) {{\n\
+                         if (_fb_sliced) {{\n\
+                             const int32_t _lo = tl_row_slice.row_lo;\n\
+                             const int32_t _hi = std::min(tl_row_slice.row_hi, out_h);\n\
+                             if (_hi > _lo) run_rows(_lo, _hi);\n\
+                         }} else if (tl_active_graph_ctx != nullptr || (total_macs >= 32768LL && out_h >= 4)) {{\n\
                              get_kernel_hybrid_pool().parallel_for(out_h, 2, std::min(out_h / 3, 16), total_macs >= 1500000LL, run_rows);\n\
                          }} else {{\n\
                              run_rows(0, out_h);\n\

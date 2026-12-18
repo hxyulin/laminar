@@ -274,6 +274,7 @@ pub struct KeypointRefinerL0Session {
     // index 1 => frame_b is curr, frame_a is prev
     graphs_roi: [LevelZeroGraph; 2],
     graphs_roi_nv12: Option<[LevelZeroGraph; 2]>,
+    graphs_nv12_only: Option<[LevelZeroGraph; 2]>,
     graph_crops_only: LevelZeroGraph,
 
     // Streaming temporal ping-pong state for `infer_next_frame`
@@ -960,6 +961,33 @@ impl KeypointRefinerL0Session {
         } else {
             None
         };
+        let graphs_nv12_only = if config.enable_nv12
+            && let (Some((n_spec, k_nv12)), Some(y_b), Some(uv_b)) =
+                (&nv12_spec, &nv12_y_buf, &nv12_uv_buf)
+        {
+            let record_nv12_only = |curr_buf: &LevelZeroBuffer| -> anyhow::Result<LevelZeroGraph> {
+                let mut gb = rt.begin_graph(config.enable_timestamps)?;
+                let (gc, gs) = level_zero_dispatch_dims(n_spec, 1);
+                gb.add_dispatch(
+                    k_nv12,
+                    &[
+                        LevelZeroArg::Buffer(curr_buf),
+                        LevelZeroArg::Buffer(y_b),
+                        LevelZeroArg::Buffer(uv_b),
+                        LevelZeroArg::U32(fw_u32),
+                        LevelZeroArg::U32(fh_u32),
+                        LevelZeroArg::U32(stride_u32),
+                        LevelZeroArg::U32(fw_u32),
+                    ],
+                    gc,
+                    gs,
+                )?;
+                gb.finish()
+            };
+            Some([record_nv12_only(&frame_a)?, record_nv12_only(&frame_b)?])
+        } else {
+            None
+        };
         let total_dispatches_with_nv12 = graphs_roi_nv12
             .as_ref()
             .map_or(total_dispatches_roi, |g| g[0].dispatch_count());
@@ -999,6 +1027,7 @@ impl KeypointRefinerL0Session {
             nv12_uv_buf,
             graphs_roi: [graph_ab, graph_ba],
             graphs_roi_nv12,
+            graphs_nv12_only,
             graph_crops_only,
             stream_has_prev: false,
             stream_next_slot: 0,
@@ -1082,6 +1111,35 @@ impl KeypointRefinerL0Session {
     /// Uploads a frame into the temporal ping-pong buffer without running Stage 2 (useful on
     /// empty frames when no proposals exist so the next frame has an accurate `I_{t-1}`).
     pub fn record_frame_only(&mut self, bgr_curr: &[u8]) -> anyhow::Result<()> {
+        let _ = self.upload_frame_ping_pong(bgr_curr)?;
+        Ok(())
+    }
+
+    /// Uploads a frame into the temporal ping-pong buffer and optionally executes only the
+    /// pre-recorded `BgrToNv12` GPU kernel so video recorders never drop frames when 0 proposals
+    /// are active.
+    pub fn record_frame_with_nv12(
+        &mut self,
+        bgr_curr: &[u8],
+        run_nv12: bool,
+    ) -> anyhow::Result<Option<(&[u8], &[u8])>> {
+        let slot = self.upload_frame_ping_pong(bgr_curr)?;
+        if !run_nv12 {
+            return Ok(None);
+        }
+        let graphs = self.graphs_nv12_only.as_mut().ok_or_else(|| {
+            anyhow!("run_nv12=true requested, but session was created with enable_nv12=false")
+        })?;
+        let _ = graphs[slot].replay_timed_gpu_ns()?;
+        let y_len = self.stats.frame_width * self.stats.frame_height;
+        let uv_len = self.stats.frame_width * (self.stats.frame_height / 2);
+        match (&self.nv12_y_buf, &self.nv12_uv_buf) {
+            (Some(y), Some(uv)) => Ok(Some((&y.as_slice()[..y_len], &uv.as_slice()[..uv_len]))),
+            _ => Ok(None),
+        }
+    }
+
+    fn upload_frame_ping_pong(&mut self, bgr_curr: &[u8]) -> anyhow::Result<usize> {
         let expected_bytes = self.stats.frame_width * self.stats.frame_height * 3;
         ensure!(
             bgr_curr.len() == expected_bytes,
@@ -1096,13 +1154,14 @@ impl KeypointRefinerL0Session {
                 self.frame_b.write_bytes(bgr_curr)?;
             }
             self.stream_next_slot = 1 - s;
+            Ok(s)
         } else {
             self.frame_a.write_bytes(bgr_curr)?;
             self.frame_b.write_bytes(bgr_curr)?;
             self.stream_has_prev = true;
             self.stream_next_slot = 1;
+            Ok(0)
         }
-        Ok(())
     }
 
     /// Direct NCHW `[active_k, 6, P, P]` FP32 crop inference (bypasses `WarpProjectiveCrop`),
@@ -1844,6 +1903,7 @@ pub enum ProposalFpnPrecision {
 #[derive(Clone, Debug)]
 pub(crate) enum FpnOp {
     StemConv {
+        node_name: String,
         out_ch: usize,
         in_h: usize,
         in_w: usize,
@@ -1856,6 +1916,7 @@ pub(crate) enum FpnOp {
         bias: Vec<f32>,
     },
     Conv {
+        node_name: String,
         in_ch: usize,
         out_ch: usize,
         in_h: usize,
@@ -2171,6 +2232,7 @@ pub(crate) fn parse_proposal_fpn_dag(onnx: &OnnxGraph) -> anyhow::Result<FpnPars
                         "ProposalFpnNet stem expects 3x3 s=2 or 6x6 s=4, got {kh}x{kw} s={stride}"
                     );
                     ops.push(FpnOp::StemConv {
+                        node_name: n.name.clone(),
                         out_ch,
                         in_h: x_sh.h,
                         in_w: x_sh.w,
@@ -2189,6 +2251,7 @@ pub(crate) fn parse_proposal_fpn_dag(onnx: &OnnxGraph) -> anyhow::Result<FpnPars
                         n.name
                     );
                     ops.push(FpnOp::Conv {
+                        node_name: n.name.clone(),
                         in_ch,
                         out_ch,
                         in_h: x_sh.h,
@@ -2291,6 +2354,119 @@ fn tensor_calibration_max_abs(vals: &[f32]) -> f32 {
         .copied()
         .filter(|v| v.is_finite())
         .fold(1e-3_f32, |m, v| m.max(v.abs()))
+}
+
+/// Normalizes a PyTorch ONNX Conv node path (e.g. `"/stem/stem.4/body/body.0/body.0.0/Conv"`
+/// or `"/stem/stem.2/fused/Conv"`) to its dotted module key (`"stem.4.body.0.0"`, `"stem.2.fused"`).
+pub(crate) fn normalize_onnx_conv_module_name(node_name: &str) -> String {
+    let mut parts: Vec<&str> = node_name.split('/').filter(|s| !s.is_empty()).collect();
+    if parts
+        .last()
+        .is_some_and(|s| *s == "Conv" || s.starts_with("Conv_"))
+    {
+        parts.pop();
+    }
+    let mut out: Vec<String> = Vec::with_capacity(parts.len());
+    for seg in parts {
+        if let Some(last) = out.last_mut()
+            && seg.starts_with(last.as_str())
+            && seg.as_bytes().get(last.len()) == Some(&b'.')
+        {
+            *last = seg.to_string();
+        } else {
+            out.push(seg.to_string());
+        }
+    }
+    out.join(".")
+}
+
+/// Loads exported QAT per-layer activation ranges (`quant_scales.json`) into a tensor-name
+/// activation maximum map for [`ProposalFpnCpuSession`], [`ProposalFpnL0Session`], and
+/// [`UnifiedVisionL0Session`].
+///
+/// Each JSON entry maps a module name (e.g. `"stem.1.0"`, `"p3_fuse.fused"`) to an object
+/// containing `"act_max"` (input activation max observed during QAT) and optional `"out_act_max"`.
+/// Any graph tensor not directly observed by a QAT conv (such as final head inputs) falls back to
+/// fast `144×192` synthetic calibration with `1.05×` safety headroom, while all QAT-matched
+/// tensors receive their exact `1.0×` trained `act_max`.
+pub(crate) fn load_fpn_quant_scales_json(
+    parsed: &FpnParsedGraph,
+    path: &Path,
+) -> anyhow::Result<(HashMap<String, f32>, usize)> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("read QAT quant_scales JSON {}", path.display()))?;
+    let root: serde_json::Value = serde_json::from_str(&text)
+        .with_context(|| format!("parse QAT quant_scales JSON {}", path.display()))?;
+    let obj = root
+        .as_object()
+        .ok_or_else(|| anyhow!("expected top-level JSON object in {}", path.display()))?;
+
+    // Initialize fallback maxima for any tensors not directly consumed by a QAT Conv
+    // (e.g. lateral upsample inputs and final 1x1 head inputs) using fast 144x192 calibration.
+    let syn = synthetic_calibration_nchw_144x192();
+    let mut max_map = calibrate_fpn_tensor_max_nchw(parsed, &syn, 144, 192);
+    for v in max_map.values_mut() {
+        *v = (*v * 1.05).max(1e-3);
+    }
+
+    let mut qat_tensors: HashMap<String, f32> = HashMap::new();
+    let mut matched = 0usize;
+    for op in &parsed.ops {
+        let (node_name, in_name, out_name) = match op {
+            FpnOp::StemConv {
+                node_name, output, ..
+            } => (node_name.as_str(), None, output.as_str()),
+            FpnOp::Conv {
+                node_name,
+                input,
+                output,
+                ..
+            } => (node_name.as_str(), Some(input.as_str()), output.as_str()),
+            FpnOp::UpsampleAdd { .. } | FpnOp::Head1x1 { .. } => continue,
+        };
+        let norm = normalize_onnx_conv_module_name(node_name);
+        let entry = obj.get(&norm).or_else(|| obj.get(node_name));
+        let Some(val) = entry.and_then(serde_json::Value::as_object) else {
+            continue;
+        };
+        let mut hit = false;
+        if let (Some(inp), Some(act_max)) = (
+            in_name,
+            val.get("act_max").and_then(serde_json::Value::as_f64),
+        ) && act_max.is_finite()
+            && act_max > 0.0
+        {
+            let m = (act_max as f32).max(1e-3);
+            qat_tensors
+                .entry(inp.to_string())
+                .and_modify(|prev| *prev = prev.max(m))
+                .or_insert(m);
+            hit = true;
+        }
+        if let Some(out_max) = val.get("out_act_max").and_then(serde_json::Value::as_f64)
+            && out_max.is_finite()
+            && out_max > 0.0
+        {
+            let m = (out_max as f32).max(1e-3);
+            qat_tensors
+                .entry(out_name.to_string())
+                .and_modify(|prev| *prev = prev.max(m))
+                .or_insert(m);
+            hit = true;
+        }
+        if hit {
+            matched += 1;
+        }
+    }
+    ensure!(
+        matched > 0,
+        "no layers in {} matched any FPN conv node in ONNX graph",
+        path.display()
+    );
+    for (k, v) in qat_tensors {
+        max_map.insert(k, v);
+    }
+    Ok((max_map, matched))
 }
 
 /// Evaluates an [`FpnParsedGraph`] in FP32 on a compact NCHW `[3, eval_h, eval_w]` image (with
@@ -2997,6 +3173,7 @@ impl ProposalFpnL0Session {
                     output,
                     weights,
                     bias,
+                    ..
                 } => {
                     let act = if *relu {
                         L0Activation::ReLU
@@ -3103,6 +3280,7 @@ impl ProposalFpnL0Session {
                     output,
                     weights,
                     bias,
+                    ..
                 } => {
                     let act = if *relu {
                         L0Activation::ReLU
@@ -3717,7 +3895,19 @@ impl ProposalFpnL0Session {
             114,
         );
         let max_map = calibrate_fpn_tensor_max_nchw(&self.parsed, &cal_rgb, ch, cw);
-        self.apply_dp4a_scales(&max_map)
+        self.apply_dp4a_scales(&max_map, 1.05)
+    }
+
+    /// Loads exported QAT activation scales (`quant_scales.json`) into the `dp4a` INT8 scale
+    /// buffers in-place (instant startup, zero single-frame calibration stall, exact QAT scales).
+    /// Returns the number of matched conv layers. No-op (`Ok(0)`) for FP16/FP32 sessions.
+    pub fn load_quant_scales_json(&mut self, path: impl AsRef<Path>) -> anyhow::Result<usize> {
+        if self.dp4a_scales.is_none() {
+            return Ok(0);
+        }
+        let (max_map, matched) = load_fpn_quant_scales_json(&self.parsed, path.as_ref())?;
+        self.apply_dp4a_scales(&max_map, 1.0)?;
+        Ok(matched)
     }
 
     /// Calibrates per-tensor INT8 `dp4a` activation scales in-place on an NCHW FP32 input tensor.
@@ -3737,15 +3927,20 @@ impl ProposalFpnL0Session {
             self.stats.model_height,
             self.stats.model_width,
         );
-        self.apply_dp4a_scales(&max_map)
+        self.apply_dp4a_scales(&max_map, 1.05)
     }
 
-    fn apply_dp4a_scales(&mut self, max_map: &HashMap<String, f32>) -> anyhow::Result<()> {
+    fn apply_dp4a_scales(
+        &mut self,
+        max_map: &HashMap<String, f32>,
+        headroom: f32,
+    ) -> anyhow::Result<()> {
         let Some(ref binding) = self.dp4a_scales else {
             return Ok(());
         };
-        let get_max =
-            |name: &str| -> f32 { (max_map.get(name).copied().unwrap_or(8.0) * 1.05).max(1e-3) };
+        let get_max = |name: &str| -> f32 {
+            (max_map.get(name).copied().unwrap_or(8.0) * headroom).max(1e-3)
+        };
 
         let stem_inv = 255.0_f32 / get_max(&binding.stem_out_name);
         self.scale_bufs[binding.stem_inv_buf_idx].write_f32(&[stem_inv])?;
@@ -4553,6 +4748,7 @@ impl UnifiedVisionL0Session {
                     output,
                     weights,
                     bias,
+                    ..
                 } => {
                     let act = if *relu {
                         L0Activation::ReLU
@@ -4621,6 +4817,7 @@ impl UnifiedVisionL0Session {
                     output,
                     weights,
                     bias,
+                    ..
                 } => {
                     let act = if *relu {
                         L0Activation::ReLU
@@ -5877,11 +6074,31 @@ impl UnifiedVisionL0Session {
             self.config.pad_value,
         );
         let max_map = calibrate_fpn_tensor_max_nchw(&self.parsed_fpn, &cal_rgb, ch, cw);
+        self.apply_s1_dp4a_scales(&max_map, 1.05)
+    }
+
+    /// Loads exported QAT activation scales (`quant_scales.json`) into Stage 1's `dp4a` INT8
+    /// scale buffers in-place. Returns the number of matched conv layers (`0` for FP16/FP32).
+    pub fn load_quant_scales_json(&mut self, path: impl AsRef<Path>) -> anyhow::Result<usize> {
+        if self.s1_dp4a_scales.is_none() {
+            return Ok(0);
+        }
+        let (max_map, matched) = load_fpn_quant_scales_json(&self.parsed_fpn, path.as_ref())?;
+        self.apply_s1_dp4a_scales(&max_map, 1.0)?;
+        Ok(matched)
+    }
+
+    fn apply_s1_dp4a_scales(
+        &mut self,
+        max_map: &HashMap<String, f32>,
+        headroom: f32,
+    ) -> anyhow::Result<()> {
         let Some(ref binding) = self.s1_dp4a_scales else {
             return Ok(());
         };
-        let get_max =
-            |name: &str| -> f32 { (max_map.get(name).copied().unwrap_or(8.0) * 1.05).max(1e-3) };
+        let get_max = |name: &str| -> f32 {
+            (max_map.get(name).copied().unwrap_or(8.0) * headroom).max(1e-3)
+        };
         self.s1_scale_bufs[binding.stem_inv_buf_idx]
             .write_f32(&[255.0_f32 / get_max(&binding.stem_out_name)])?;
         for cb in &binding.conv_bindings {

@@ -30,8 +30,9 @@ use crate::{
     vision_onnx_l0::parse_onnx_file,
     vision_session_l0::{
         FpnOp, FpnParsedGraph, ParsedOp, TensorShape, calibrate_fpn_tensor_max_nchw,
-        extract_calibration_nchw_from_bgr, parse_keypoint_refiner_dag, parse_proposal_fpn_dag,
-        quantize_weights_per_channel_i8, synthetic_calibration_nchw_144x192,
+        extract_calibration_nchw_from_bgr, load_fpn_quant_scales_json, parse_keypoint_refiner_dag,
+        parse_proposal_fpn_dag, quantize_weights_per_channel_i8,
+        synthetic_calibration_nchw_144x192,
     },
 };
 
@@ -934,8 +935,20 @@ impl ProposalFpnCpuSession {
         for v in sum_max.values_mut() {
             *v *= inv_n;
         }
-        self.apply_int8_scales(&sum_max);
+        self.apply_int8_scales(&sum_max, 1.05);
         Ok(())
+    }
+
+    /// Loads exported QAT activation scales (`quant_scales.json`) into the CPU INT8 VNNI scale
+    /// buffers in-place (instant startup, zero single-frame calibration stall, exact QAT scales).
+    /// Returns the number of matched conv layers (`0` for FP32 sessions).
+    pub fn load_quant_scales_json(&mut self, path: impl AsRef<Path>) -> anyhow::Result<usize> {
+        if !self.is_int8 {
+            return Ok(0);
+        }
+        let (max_map, matched) = load_fpn_quant_scales_json(&self.parsed, path.as_ref())?;
+        self.apply_int8_scales(&max_map, 1.0);
+        Ok(matched)
     }
 
     /// Calibrates per-tensor INT8 activation scales in-place on an NCHW FP32 input tensor.
@@ -955,16 +968,17 @@ impl ProposalFpnCpuSession {
             self.stats.model_height,
             self.stats.model_width,
         );
-        self.apply_int8_scales(&max_map);
+        self.apply_int8_scales(&max_map, 1.05);
         Ok(())
     }
 
-    fn apply_int8_scales(&mut self, max_map: &HashMap<String, f32>) {
+    fn apply_int8_scales(&mut self, max_map: &HashMap<String, f32>, headroom: f32) {
         let Some(ref meta) = self.int8_meta else {
             return;
         };
-        let get_max =
-            |name: &str| -> f32 { (max_map.get(name).copied().unwrap_or(8.0) * 1.05).max(1e-3) };
+        let get_max = |name: &str| -> f32 {
+            (max_map.get(name).copied().unwrap_or(8.0) * headroom).max(1e-3)
+        };
 
         let stem_inv = 255.0_f32 / get_max(&meta.stem_out_name);
         self.ops_bgr[meta.stem_op_idx].scale0 = stem_inv;
@@ -987,7 +1001,7 @@ impl ProposalFpnCpuSession {
         for u in &meta.upsamples {
             let s0 = get_max(&u.low_name) / 255.0_f32;
             let s1 = get_max(&u.lat_name) / 255.0_f32;
-            let s2 = 255.0_f32 / get_act_or_default(max_map, &u.out_name);
+            let s2 = 255.0_f32 / get_max(&u.out_name);
             for ops in [&mut self.ops_bgr, &mut self.ops_nchw] {
                 ops[u.op_idx].scale0 = s0;
                 ops[u.op_idx].scale1 = s1;
@@ -1056,10 +1070,6 @@ impl ProposalFpnCpuSession {
             gpu_ns: None,
         })
     }
-}
-
-fn get_act_or_default(max_map: &HashMap<String, f32>, name: &str) -> f32 {
-    (max_map.get(name).copied().unwrap_or(8.0) * 1.05).max(1e-3)
 }
 
 // ============================================================================
@@ -2953,5 +2963,34 @@ mod tests {
                 out[0]
             );
         }
+    }
+
+    #[test]
+    fn onnx_conv_module_name_normalization_matches_qat_keys() {
+        use crate::vision_session_l0::normalize_onnx_conv_module_name;
+        assert_eq!(
+            normalize_onnx_conv_module_name("/stem/stem.0/stem.0.0/Conv"),
+            "stem.0.0"
+        );
+        assert_eq!(
+            normalize_onnx_conv_module_name("/stem/stem.2/fused/Conv"),
+            "stem.2.fused"
+        );
+        assert_eq!(
+            normalize_onnx_conv_module_name("/stem/stem.4/body/body.0/body.0.0/Conv"),
+            "stem.4.body.0.0"
+        );
+        assert_eq!(
+            normalize_onnx_conv_module_name("/p4_down/p4_down.1/body/body.2/Conv"),
+            "p4_down.1.body.2"
+        );
+        assert_eq!(
+            normalize_onnx_conv_module_name("/head_p3/conv/conv.0/Conv"),
+            "head_p3.conv.0"
+        );
+        assert_eq!(
+            normalize_onnx_conv_module_name("/p3_fuse/fused/Conv"),
+            "p3_fuse.fused"
+        );
     }
 }
