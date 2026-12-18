@@ -36,12 +36,17 @@ use crate::{
 };
 
 type RunGraphFn = unsafe extern "C" fn(*const LaminarCpuOp, i32, i32);
+type MemcpyParFn = unsafe extern "C" fn(*mut u8, *const u8, usize, i32);
+type TopologyFn = unsafe extern "C" fn(*mut i32, *mut i32) -> i32;
 type IsaFlagsFn = unsafe extern "C" fn() -> i32;
 
 struct SharedCpuVisionLib {
     _kernel: CompiledCpuKernel,
     run_graph: RunGraphFn,
+    memcpy_par: MemcpyParFn,
     isa_flags: i32,
+    pcores: usize,
+    ecores: usize,
 }
 
 // SAFETY: Compiled shared library holds immutable code pointers safe to invoke across threads.
@@ -66,18 +71,31 @@ fn load_cpu_vision_lib() -> anyhow::Result<Arc<SharedCpuVisionLib>> {
     let compiled = rt
         .compile_emitted(&emitted)
         .context("compile Laminar C++20 CPU SIMD vision library")?;
-    let run_ptr = compiled.symbol_ptr()?;
-    let isa_ptr = compiled.lookup("laminar_cpu_vision_isa_flags")?;
+    let run_sym = compiled.symbol_ptr()?;
+    let copy_sym = compiled.lookup("laminar_cpu_vision_memcpy")?;
+    let topo_sym = compiled.lookup("laminar_cpu_vision_topology")?;
+    let isa_sym = compiled.lookup("laminar_cpu_vision_isa_flags")?;
     // SAFETY: Symbols were emitted by `emit_cpu_vision_library` with matching `extern "C"` ABIs.
-    let run_graph: RunGraphFn = unsafe { std::mem::transmute(run_ptr) };
+    let run_graph: RunGraphFn = unsafe { std::mem::transmute(run_sym) };
+    // SAFETY: `laminar_cpu_vision_memcpy` has matching `extern "C"` ABI.
+    let memcpy_par: MemcpyParFn = unsafe { std::mem::transmute(copy_sym) };
+    // SAFETY: `laminar_cpu_vision_topology` has matching `extern "C"` ABI.
+    let topo_fn: TopologyFn = unsafe { std::mem::transmute(topo_sym) };
     // SAFETY: `laminar_cpu_vision_isa_flags` returns `i32` taking no arguments.
-    let isa_fn: IsaFlagsFn = unsafe { std::mem::transmute(isa_ptr) };
-    // SAFETY: Pure read-only ISA feature bitmask query.
+    let isa_fn: IsaFlagsFn = unsafe { std::mem::transmute(isa_sym) };
+    // SAFETY: Pure read-only ISA feature bitmask & topology queries.
     let isa_flags = unsafe { isa_fn() };
+    let mut p_i32 = 1i32;
+    let mut e_i32 = 0i32;
+    // SAFETY: Valid mutable stack pointers passed to `laminar_cpu_vision_topology`.
+    let _ = unsafe { topo_fn(&raw mut p_i32, &raw mut e_i32) };
     let shared = Arc::new(SharedCpuVisionLib {
         _kernel: compiled,
         run_graph,
+        memcpy_par,
         isa_flags,
+        pcores: usize::try_from(p_i32.max(1)).unwrap_or(1),
+        ecores: usize::try_from(e_i32.max(0)).unwrap_or(0),
     });
     let _ = SHARED_CPU_VISION_LIB.set(Arc::clone(&shared));
     Ok(shared)
@@ -109,17 +127,12 @@ impl CpuVisionIsaInfo {
     }
 }
 
-fn resolve_cpu_threads(requested: usize) -> usize {
+fn resolve_cpu_threads(requested: usize, lib: &SharedCpuVisionLib) -> usize {
+    let phys = (lib.pcores + lib.ecores).max(1);
     if requested > 0 {
-        return requested;
+        return requested.min(phys);
     }
-    let avail = std::thread::available_parallelism().map_or(8, std::num::NonZeroUsize::get);
-    if avail >= 16 {
-        // Leave headroom for camera capture/demosaic threads on hybrid P+E CPUs.
-        (avail * 3 / 4).clamp(4, 12)
-    } else {
-        avail.max(1)
-    }
+    phys
 }
 
 fn pad_bias(b: &[f32], align: usize) -> Vec<f32> {
@@ -265,7 +278,7 @@ impl ProposalFpnCpuSession {
 
         let tensor_bytes = |sh: &TensorShape| -> usize {
             if is_int8 {
-                sh.h * sh.w * (sh.ch.div_ceil(16) * 16)
+                sh.h * sh.w * (sh.ch.div_ceil(8) * 8)
             } else {
                 sh.h * sh.w * (sh.ch.div_ceil(8) * 8) * 4
             }
@@ -358,6 +371,8 @@ impl ProposalFpnCpuSession {
             Stem {
                 w_f32: usize,
                 b_idx: usize,
+                w_i8: Option<usize>,
+                sc_idx: Option<usize>,
             },
             ConvFp32 {
                 w_f32: usize,
@@ -387,14 +402,37 @@ impl ProposalFpnCpuSession {
                     ..
                 } => {
                     let wp = pack_weights_oihw_to_cpu_f32_oc8(weights, *out_ch, 3, *kernel_size)?;
-                    let bp = pad_bias(bias, 8);
+                    let bp = pad_bias(bias, 16);
                     weight_bytes += (wp.len() + bp.len()) * 4;
                     let w_f32 = weights_f32.len();
                     weights_f32.push(wp);
                     let b_idx = biases.len();
                     biases.push(bp);
+                    let (w_i8, sc_idx) = if is_int8 {
+                        let (w_q, w_scale) = quantize_weights_per_channel_i8(weights, *out_ch);
+                        let wv =
+                            pack_weights_oihw_to_cpu_vnni_oc16_ic4(&w_q, *out_ch, 3, *kernel_size)?;
+                        let mut sc = vec![0.0_f32; out_ch.div_ceil(16) * 16];
+                        for (c, &ws) in w_scale.iter().enumerate() {
+                            // Input RGB0 pixels are exact u8 [0..255], representing x_f32 * 255.0.
+                            sc[c] = ws / 255.0_f32;
+                        }
+                        weight_bytes += wv.len();
+                        let wi = weights_i8.len();
+                        weights_i8.push(wv);
+                        let si = scale_vecs.len();
+                        scale_vecs.push(sc);
+                        (Some(wi), Some(si))
+                    } else {
+                        (None, None)
+                    };
                     conv_layers += 1;
-                    backings.push(BackingIdx::Stem { w_f32, b_idx });
+                    backings.push(BackingIdx::Stem {
+                        w_f32,
+                        b_idx,
+                        w_i8,
+                        sc_idx,
+                    });
                 }
                 FpnOp::Conv {
                     in_ch,
@@ -489,7 +527,12 @@ impl ProposalFpnCpuSession {
                         output,
                         ..
                     },
-                    BackingIdx::Stem { w_f32, b_idx },
+                    BackingIdx::Stem {
+                        w_f32,
+                        b_idx,
+                        w_i8,
+                        sc_idx,
+                    },
                 ) => {
                     let out_sh = &parsed.shapes[output];
                     let out_off = tensor_offsets[output];
@@ -502,12 +545,22 @@ impl ProposalFpnCpuSession {
                     };
                     // SAFETY: `out_off` is within `arena`.
                     let out_ptr = unsafe { arena_base.add(out_off) };
-                    let bgr_op = LaminarCpuOp {
-                        kind: if is_int8 {
-                            CpuVisionOpKind::BgrLetterboxStemU8 as i32
+                    let (bgr_kind, bgr_w_ptr, bgr_sc_ptr) =
+                        if let (Some(wi), Some(si)) = (w_i8, sc_idx) {
+                            (
+                                CpuVisionOpKind::BgrLetterboxStemVnniU8 as i32,
+                                weights_i8[wi].as_ptr().cast::<u8>(),
+                                scale_vecs[si].as_ptr(),
+                            )
                         } else {
-                            CpuVisionOpKind::BgrLetterboxStemFp32 as i32
-                        },
+                            (
+                                CpuVisionOpKind::BgrLetterboxStemFp32 as i32,
+                                weights_f32[w_f32].as_ptr().cast::<u8>(),
+                                std::ptr::null(),
+                            )
+                        };
+                    let bgr_op = LaminarCpuOp {
+                        kind: bgr_kind,
                         batch: 1,
                         in_ch: 3,
                         out_ch: i32::try_from(*out_ch)?,
@@ -523,8 +576,9 @@ impl ProposalFpnCpuSession {
                         extra1: i32::try_from(config.frame_width)?,
                         extra2: i32::from(config.pad_value),
                         scale0: inv_out,
-                        w_ptr: weights_f32[w_f32].as_ptr().cast::<u8>(),
+                        w_ptr: bgr_w_ptr,
                         b_ptr: biases[b_idx].as_ptr(),
+                        scale_ptr: bgr_sc_ptr,
                         out_ptr,
                         ..LaminarCpuOp::default()
                     };
@@ -534,6 +588,8 @@ impl ProposalFpnCpuSession {
                     } else {
                         CpuVisionOpKind::NchwStemFp32 as i32
                     };
+                    nchw_op.w_ptr = weights_f32[w_f32].as_ptr().cast::<u8>();
+                    nchw_op.scale_ptr = std::ptr::null();
                     ops_bgr.push(bgr_op);
                     ops_nchw.push(nchw_op);
                 }
@@ -797,7 +853,7 @@ impl ProposalFpnCpuSession {
             arena_bytes,
             weight_bytes,
             isa,
-            num_threads: resolve_cpu_threads(config.num_threads),
+            num_threads: resolve_cpu_threads(config.num_threads, &lib),
         };
 
         Ok(Self {
@@ -826,25 +882,52 @@ impl ProposalFpnCpuSession {
 
     /// Calibrates per-tensor INT8 activation scales in-place on a real `u8` BGR camera frame.
     pub fn calibrate_bgr(&mut self, bgr: &[u8]) -> anyhow::Result<()> {
-        let expected = self.stats.frame_width * self.stats.frame_height * 3;
+        self.calibrate_bgr_frames(&[bgr])
+    }
+
+    /// Calibrates per-tensor INT8 activation scales in-place across multiple representative `u8`
+    /// BGR camera frames by averaging each frame's per-tensor peak activation (matching NNCF's
+    /// mean-min-max calibration to resist single-frame outlier inflation).
+    pub fn calibrate_bgr_frames(&mut self, frames: &[&[u8]]) -> anyhow::Result<()> {
         ensure!(
-            bgr.len() == expected,
-            "calibrate_bgr byte len {} != {expected}",
-            bgr.len()
+            !frames.is_empty(),
+            "calibrate_bgr_frames requires at least one frame"
         );
+        let expected = self.stats.frame_width * self.stats.frame_height * 3;
+        for (i, bgr) in frames.iter().enumerate() {
+            ensure!(
+                bgr.len() == expected,
+                "calibrate_bgr_frames[{i}] byte len {} != {expected}",
+                bgr.len()
+            );
+        }
         if !self.is_int8 {
             return Ok(());
         }
-        let (cal_rgb, ch, cw) = extract_calibration_nchw_from_bgr(
-            bgr,
-            self.stats.frame_height,
-            self.stats.frame_width,
-            self.stats.model_height,
-            self.stats.model_width,
-            114,
-        );
-        let max_map = calibrate_fpn_tensor_max_nchw(&self.parsed, &cal_rgb, ch, cw);
-        self.apply_int8_scales(&max_map);
+        let mut sum_max: HashMap<String, f32> = HashMap::new();
+        for bgr in frames {
+            let (cal_rgb, ch, cw) = extract_calibration_nchw_from_bgr(
+                bgr,
+                self.stats.frame_height,
+                self.stats.frame_width,
+                self.stats.model_height,
+                self.stats.model_width,
+                114,
+            );
+            let max_map = calibrate_fpn_tensor_max_nchw(&self.parsed, &cal_rgb, ch, cw);
+            for (k, v) in max_map {
+                sum_max.entry(k).and_modify(|m| *m += v).or_insert(v);
+            }
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "calibration frame count is small (< 10^4) and exact in f32"
+        )]
+        let inv_n = 1.0_f32 / (frames.len() as f32);
+        for v in sum_max.values_mut() {
+            *v *= inv_n;
+        }
+        self.apply_int8_scales(&sum_max);
         Ok(())
     }
 
@@ -1494,7 +1577,7 @@ impl KeypointRefinerCpuSession {
             arena_bytes,
             weight_bytes,
             isa,
-            num_threads: resolve_cpu_threads(config.num_threads),
+            num_threads: resolve_cpu_threads(config.num_threads, &lib),
         };
 
         Ok(Self {
@@ -1584,9 +1667,14 @@ impl KeypointRefinerCpuSession {
         // SAFETY: All op pointers point into live owned buffers for the synchronous call.
         unsafe {
             (self.lib.run_graph)(self.ops_with_warp.as_ptr(), n_ops, n_threads);
+            (self.lib.memcpy_par)(
+                self.prev_bgr.as_mut_ptr(),
+                bgr.as_ptr(),
+                bgr.len(),
+                n_threads,
+            );
         }
 
-        self.prev_bgr.copy_from_slice(bgr);
         self.has_prev = true;
         let _ = &self.arena;
         Ok(self.pack_outputs(active_k))
@@ -1844,7 +1932,7 @@ mod tests {
         let x_max = x_nchw.iter().fold(1e-3_f32, |m, &v| m.max(v));
         let in_sc = x_max / 255.0;
         let inv_in = 1.0 / in_sc;
-        let ic_pad = ic.div_ceil(16) * 16;
+        let ic_pad = ic.div_ceil(8) * 8;
         let mut x_u8 = vec![0u8; h * w * ic_pad];
         for y in 0..h {
             for x in 0..w {
@@ -1917,6 +2005,57 @@ mod tests {
         assert!(
             max_q < 0.03 * out_max + 0.01,
             "Conv2dVnniU8 dequant max_err={max_q} (out_max={out_max})"
+        );
+
+        // 4. Verify BgrLetterboxStemVnniU8 (k=6 s=4, multi-threaded) against FP64 reference.
+        let stem_max = ref_out.iter().fold(1e-3_f32, |m, &v| m.max(v));
+        let inv_stem_out = 255.0 / stem_max;
+        let (ws_i8, ws_sc) = quantize_weights_per_channel_i8(&w_oihw, out_ch);
+        let ws_vp =
+            pack_weights_oihw_to_cpu_vnni_oc16_ic4(&ws_i8, out_ch, 3, ks).expect("pack stem vnni");
+        let ws_sc_eff: Vec<f32> = ws_sc.iter().map(|&s| s / 255.0).collect();
+        let mut stem_u8 = vec![0u8; out_h * out_w * out_ch];
+        let op4 = LaminarCpuOp {
+            kind: CpuVisionOpKind::BgrLetterboxStemVnniU8 as i32,
+            batch: 1,
+            in_ch: 3,
+            out_ch: out_ch as i32,
+            in_h: dst_h as i32,
+            in_w: dst_w as i32,
+            out_h: out_h as i32,
+            out_w: out_w as i32,
+            kernel_size: ks as i32,
+            stride: stride as i32,
+            pad: pad as i32,
+            relu: 1,
+            scale0: inv_stem_out,
+            extra0: src_h as i32,
+            extra1: src_w as i32,
+            extra2: 114,
+            in_ptr: bgr.as_ptr(),
+            w_ptr: ws_vp.as_ptr().cast::<u8>(),
+            b_ptr: bp.as_ptr(),
+            scale_ptr: ws_sc_eff.as_ptr(),
+            out_ptr: stem_u8.as_mut_ptr(),
+            ..LaminarCpuOp::default()
+        };
+        // SAFETY: Valid pointers for multi-threaded test op.
+        unsafe {
+            (lib.run_graph)(&raw const op4, 1, 4);
+        }
+        let mut max_sv = 0.0_f32;
+        for c in 0..out_ch {
+            for y in 0..out_h {
+                for x in 0..out_w {
+                    let got = f32::from(stem_u8[(y * out_w + x) * out_ch + c]) / inv_stem_out;
+                    let exp = ref_out[(c * out_h + y) * out_w + x];
+                    max_sv = max_sv.max((got - exp).abs());
+                }
+            }
+        }
+        assert!(
+            max_sv < 0.04 * stem_max + 0.02,
+            "BgrLetterboxStemVnniU8 dequant max_err={max_sv} (stem_max={stem_max})"
         );
     }
 }
