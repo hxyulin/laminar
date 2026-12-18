@@ -72,7 +72,44 @@ pub fn emit_cpu_bundle(
 
     let _ = writeln!(
         src,
-        "\nextern \"C\" void laminar_cpu_bundle_run_graph(\n\
+        "\nstruct LaminarCpuFusedStripPair {{\n\
+             void (*prod_fn)(const void*);\n\
+             const void* prod_args;\n\
+             void (*cons_fn)(const void*);\n\
+             const void* cons_args;\n\
+             int32_t out_h;\n\
+             int32_t prod_h;\n\
+             int32_t prod_stride;\n\
+             int32_t cons_pad;\n\
+             int32_t cons_kh;\n\
+             int32_t strip_rows;\n\
+             int32_t use_ecores;\n\
+         }};\n\
+         \n\
+         extern \"C\" void laminar_cpu_bundle_run_fused_pair(\n\
+             const LaminarCpuFusedStripPair* pair,\n\
+             int32_t req_threads\n\
+         ) {{\n\
+             if (!pair || !pair->prod_fn || !pair->cons_fn || pair->out_h <= 0) return;\n\
+             const int32_t chunk = (pair->strip_rows > 0) ? pair->strip_rows : 8;\n\
+             const int32_t e_tail = std::min(pair->out_h / 3, 16);\n\
+             get_kernel_hybrid_pool().parallel_for(\n\
+                 pair->out_h, chunk, e_tail, pair->use_ecores != 0,\n\
+                 [pair](int32_t y_lo, int32_t y_hi) {{\n\
+                     const int32_t in_lo = std::max(0, y_lo * pair->prod_stride - pair->cons_pad);\n\
+                     const int32_t in_hi = std::min(pair->prod_h, (y_hi - 1) * pair->prod_stride + pair->cons_kh - pair->cons_pad);\n\
+                     if (in_hi > in_lo) {{\n\
+                         RowSliceGuard pg(in_lo, in_hi, 0, 0);\n\
+                         pair->prod_fn(pair->prod_args);\n\
+                     }}\n\
+                     RowSliceGuard cg(y_lo, y_hi, 0, 0);\n\
+                     pair->cons_fn(pair->cons_args);\n\
+                 }}\n\
+             );\n\
+             (void)req_threads;\n\
+         }}\n\
+         \n\
+         extern \"C\" void laminar_cpu_bundle_run_graph(\n\
              const LaminarCpuBundleOp* ops,\n\
              int32_t num_ops,\n\
              int32_t req_threads\n\
@@ -3888,7 +3925,7 @@ fn emit_tile_program_cpu(
                 &cpu_expr(rhs, spec, kinds, elem_var, red_map),
             ),
             TileExpr::Fma { a, b, c } => format!(
-                "std::fma({}, {}, {})",
+                "(({}) * ({}) + ({}))",
                 cpu_expr(a, spec, kinds, elem_var, red_map),
                 cpu_expr(b, spec, kinds, elem_var, red_map),
                 cpu_expr(c, spec, kinds, elem_var, red_map)
@@ -3959,35 +3996,60 @@ fn emit_tile_program_cpu(
                     let mut reds = Vec::new();
                     let rew = extract_cpu_reds(expr, &mut reds, red_id);
                     for (id, kind, is_mean, inner) in reds {
-                        // Fast path: `reduce_sum(a * b)` where both operands are contiguous f32 tile
-                        // reads/locals -> dispatch to 4-accumulator AVX2/NEON `simd_dot_f32`.
-                        let dot_ptrs = if matches!(kind, TileReduceKind::Sum) {
+                        // Fast path: `reduce_sum(a * b)` where operands are contiguous f32/u8 tile
+                        // reads/locals -> dispatch to AVX2/NEON `simd_dot_f32` or `simd_dot_u8_f32`.
+                        let dot_call = if matches!(kind, TileReduceKind::Sum) {
                             if let TileExpr::Binary {
                                 op: TileBinaryOp::Mul,
                                 lhs,
                                 rhs,
                             } = &inner
                             {
-                                let tile_f32_ptr = |e: &TileExpr| -> Option<String> {
-                                    match e {
-                                        TileExpr::Var(vn)
-                                            if kinds.get(vn).copied() == Some(ValueKind::Tile) =>
-                                        {
-                                            Some(vn.clone())
+                                let tile_typed_ptr =
+                                    |e: &TileExpr| -> Option<(QuantEncoding, String)> {
+                                        match e {
+                                            TileExpr::Var(vn)
+                                                if kinds.get(vn).copied()
+                                                    == Some(ValueKind::Tile) =>
+                                            {
+                                                Some((QuantEncoding::F32, vn.clone()))
+                                            }
+                                            TileExpr::LoadTile { buf, base } => {
+                                                let (_, enc, _, _) = spec.buffer_param(buf)?;
+                                                if enc == QuantEncoding::F32
+                                                    || enc == QuantEncoding::U8
+                                                {
+                                                    let b = cpu_idx(base, "0");
+                                                    Some((
+                                                        enc,
+                                                        format!(
+                                                            "({buf} + static_cast<size_t>({b}))"
+                                                        ),
+                                                    ))
+                                                } else {
+                                                    None
+                                                }
+                                            }
+                                            _ => None,
                                         }
-                                        TileExpr::LoadTile { buf, base }
-                                            if spec.buffer_param(buf).is_some_and(
-                                                |(_, enc, _, _)| enc == QuantEncoding::F32,
-                                            ) =>
-                                        {
-                                            let b = cpu_idx(base, "0");
-                                            Some(format!("({buf} + static_cast<size_t>({b}))"))
-                                        }
-                                        _ => None,
-                                    }
-                                };
-                                match (tile_f32_ptr(lhs), tile_f32_ptr(rhs)) {
-                                    (Some(pa), Some(pb)) => Some((pa, pb)),
+                                    };
+                                match (tile_typed_ptr(lhs), tile_typed_ptr(rhs)) {
+                                    (
+                                        Some((QuantEncoding::F32, pa)),
+                                        Some((QuantEncoding::F32, pb)),
+                                    ) => Some(format!(
+                                        "simd_dot_f32({pa}, {pb}, static_cast<int32_t>({extent_var}))"
+                                    )),
+                                    (
+                                        Some((QuantEncoding::U8, pa)),
+                                        Some((QuantEncoding::F32, pb)),
+                                    )
+                                    | (
+                                        Some((QuantEncoding::F32, pb)),
+                                        Some((QuantEncoding::U8, pa)),
+                                    ) => Some(format!(
+                                        "simd_dot_u8_f32({pa}, {pb}, static_cast<int32_t>({extent_var}))"
+                                    )),
                                     _ => None,
                                 }
                             } else {
@@ -3996,11 +4058,8 @@ fn emit_tile_program_cpu(
                         } else {
                             None
                         };
-                        if let Some((pa, pb)) = dot_ptrs {
-                            let _ = writeln!(
-                                out,
-                                "{indent}const float _acc_{id} = simd_dot_f32({pa}, {pb}, static_cast<int32_t>({extent_var}));"
-                            );
+                        if let Some(call_c) = dot_call {
+                            let _ = writeln!(out, "{indent}const float _acc_{id} = {call_c};");
                         } else {
                             let init = match kind {
                                 TileReduceKind::Sum => "0.0f",
@@ -4113,37 +4172,221 @@ fn emit_tile_program_cpu(
                         continue;
                     };
                     if enc == QuantEncoding::U8 && matches!(op, TileStoreOp::Assign) {
+                        // Fast path: direct register-only AVX2 linear combination of u8 tile loads
+                        // (`sum_k (scalar_k * load_tile(u8_buf_k, base_k))`), zero stack bounce!
+                        fn collect_u8_linear_terms(
+                            e: &TileExpr,
+                            spec: &crate::dsl::tile_ir::TileProgramSpec,
+                            kinds: &std::collections::BTreeMap<String, ValueKind>,
+                            out_terms: &mut Vec<(String, String)>,
+                        ) -> bool {
+                            let empty = std::collections::BTreeMap::new();
+                            let is_scalar = |ex: &TileExpr| {
+                                matches!(
+                                    ex,
+                                    TileExpr::Var(n) if kinds.get(n).copied() != Some(ValueKind::Tile)
+                                ) || matches!(
+                                    ex,
+                                    TileExpr::Param(_)
+                                        | TileExpr::ConstF32(_)
+                                        | TileExpr::ConstI32(_)
+                                )
+                            };
+                            let as_u8_tile_ptr = |ex: &TileExpr| -> Option<String> {
+                                if let TileExpr::LoadTile { buf, base } = ex
+                                    && spec
+                                        .buffer_param(buf)
+                                        .is_some_and(|(_, e, _, _)| e == QuantEncoding::U8)
+                                {
+                                    let b = cpu_idx(base, "0");
+                                    return Some(format!("({buf} + static_cast<size_t>({b}))"));
+                                }
+                                None
+                            };
+                            match e {
+                                TileExpr::Fma { a, b, c } => {
+                                    let ok_ab = if is_scalar(a) {
+                                        if let Some(ptr) = as_u8_tile_ptr(b) {
+                                            out_terms
+                                                .push((cpu_expr(a, spec, kinds, "0", &empty), ptr));
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    } else if is_scalar(b) {
+                                        if let Some(ptr) = as_u8_tile_ptr(a) {
+                                            out_terms
+                                                .push((cpu_expr(b, spec, kinds, "0", &empty), ptr));
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                    ok_ab && collect_u8_linear_terms(c, spec, kinds, out_terms)
+                                }
+                                TileExpr::Binary {
+                                    op: TileBinaryOp::Add,
+                                    lhs,
+                                    rhs,
+                                } => {
+                                    collect_u8_linear_terms(lhs, spec, kinds, out_terms)
+                                        && collect_u8_linear_terms(rhs, spec, kinds, out_terms)
+                                }
+                                TileExpr::Binary {
+                                    op: TileBinaryOp::Mul,
+                                    lhs,
+                                    rhs,
+                                } => {
+                                    if is_scalar(lhs)
+                                        && let Some(ptr) = as_u8_tile_ptr(rhs)
+                                    {
+                                        out_terms
+                                            .push((cpu_expr(lhs, spec, kinds, "0", &empty), ptr));
+                                        true
+                                    } else if is_scalar(rhs)
+                                        && let Some(ptr) = as_u8_tile_ptr(lhs)
+                                    {
+                                        out_terms
+                                            .push((cpu_expr(rhs, spec, kinds, "0", &empty), ptr));
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                _ => {
+                                    if let Some(ptr) = as_u8_tile_ptr(e) {
+                                        out_terms.push(("1.0f".to_owned(), ptr));
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                            }
+                        }
+
                         let base_c = cpu_idx(base, "0");
                         let rhs_c = cpu_expr(value, spec, kinds, "_e", &empty);
-                        let _ = writeln!(
-                            out,
-                            "{indent}if (__builtin_expect({extent_var} <= 256, 1)) {{\n\
-                             {indent}    alignas(32) float _u8_tmp[256];\n\
-                             {indent}#if defined(__GNUC__) && !defined(__clang__)\n\
-                             {indent}#pragma GCC ivdep\n\
-                             {indent}#endif\n\
-                             {indent}    for (int64_t _e = 0; _e < {extent_var}; ++_e) {{\n\
-                             {indent}        _u8_tmp[_e] = ({rhs_c});\n\
-                             {indent}    }}\n\
-                             {indent}    uint8_t* __restrict__ _u8_dst = {buf} + static_cast<size_t>({base_c});\n\
-                             {indent}    int64_t _ue = 0;\n\
-                             {indent}    for (; _ue + 16 <= {extent_var}; _ue += 16) store_f32x16_to_u8(_u8_tmp + _ue, _u8_dst + _ue);\n\
-                             {indent}    for (; _ue + 8 <= {extent_var}; _ue += 8) store_f32x8_to_u8(_u8_tmp + _ue, _u8_dst + _ue);\n\
-                             {indent}    for (; _ue < {extent_var}; ++_ue) {{\n\
-                             {indent}        float _q = _u8_tmp[_ue];\n\
-                             {indent}        _q = (_q > 0.0f) ? _q : 0.0f;\n\
-                             {indent}        _q = (_q < 255.0f) ? _q : 255.0f;\n\
-                             {indent}        _u8_dst[_ue] = static_cast<uint8_t>(_q + 0.5f);\n\
-                             {indent}    }}\n\
-                             {indent}}} else {{\n\
-                             {indent}    for (int64_t _e = 0; _e < {extent_var}; ++_e) {{\n\
-                             {indent}        float _q = ({rhs_c});\n\
-                             {indent}        _q = (_q > 0.0f) ? _q : 0.0f;\n\
-                             {indent}        _q = (_q < 255.0f) ? _q : 255.0f;\n\
-                             {indent}        {buf}[static_cast<size_t>(({base_c}) + _e)] = static_cast<uint8_t>(_q + 0.5f);\n\
-                             {indent}    }}\n\
-                             {indent}}}"
-                        );
+                        let mut lin_terms = Vec::new();
+                        if collect_u8_linear_terms(value, spec, kinds, &mut lin_terms)
+                            && !lin_terms.is_empty()
+                            && lin_terms.len() <= 6
+                        {
+                            let _ = writeln!(out, "{indent}{{");
+                            let _ = writeln!(
+                                out,
+                                "{indent}    uint8_t* __restrict__ _u8_dst = {buf} + static_cast<size_t>({base_c});"
+                            );
+                            for (ti, (sc_c, ptr_c)) in lin_terms.iter().enumerate() {
+                                let _ = writeln!(
+                                    out,
+                                    "{indent}    const float _ls_{ti} = ({sc_c});\n\
+                                     {indent}    const uint8_t* __restrict__ _lp_{ti} = {ptr_c};"
+                                );
+                            }
+                            let _ = writeln!(
+                                out,
+                                "{indent}    int64_t _ue = 0;\n\
+                                 {indent}#if defined(__AVX2__) && defined(__FMA__)\n\
+                                 {indent}    const __m256 _vzero = _mm256_setzero_ps();\n\
+                                 {indent}    const __m256 _v255 = _mm256_set1_ps(255.0f);"
+                            );
+                            for ti in 0..lin_terms.len() {
+                                let _ = writeln!(
+                                    out,
+                                    "{indent}    const __m256 _vw_{ti} = _mm256_set1_ps(_ls_{ti});"
+                                );
+                            }
+                            let _ = writeln!(
+                                out,
+                                "{indent}    for (; _ue + 16 <= {extent_var}; _ue += 16) {{\n\
+                                 {indent}        __m128i _b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(_lp_0 + _ue));\n\
+                                 {indent}        __m256 _a0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_b0)), _vw_0);\n\
+                                 {indent}        __m256 _a1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(_b0, 8))), _vw_0);"
+                            );
+                            for ti in 1..lin_terms.len() {
+                                let _ = writeln!(
+                                    out,
+                                    "{indent}        {{\n\
+                                     {indent}            __m128i _bt = _mm_loadu_si128(reinterpret_cast<const __m128i*>(_lp_{ti} + _ue));\n\
+                                     {indent}            _a0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_bt)), _vw_{ti}, _a0);\n\
+                                     {indent}            _a1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(_bt, 8))), _vw_{ti}, _a1);\n\
+                                     {indent}        }}"
+                                );
+                            }
+                            let _ = writeln!(
+                                out,
+                                "{indent}        _a0 = _mm256_min_ps(_mm256_max_ps(_a0, _vzero), _v255);\n\
+                                 {indent}        _a1 = _mm256_min_ps(_mm256_max_ps(_a1, _vzero), _v255);\n\
+                                 {indent}        __m256i _p16 = _mm256_permute4x64_epi64(_mm256_packus_epi32(_mm256_cvtps_epi32(_a0), _mm256_cvtps_epi32(_a1)), 0xD8);\n\
+                                 {indent}        _mm_storeu_si128(reinterpret_cast<__m128i*>(_u8_dst + _ue), _mm_packus_epi16(_mm256_castsi256_si128(_p16), _mm256_extracti128_si256(_p16, 1)));\n\
+                                 {indent}    }}\n\
+                                 {indent}    for (; _ue + 8 <= {extent_var}; _ue += 8) {{\n\
+                                 {indent}        __m256 _a0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(_lp_0 + _ue)))), _vw_0);"
+                            );
+                            for ti in 1..lin_terms.len() {
+                                let _ = writeln!(
+                                    out,
+                                    "{indent}        _a0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(_lp_{ti} + _ue)))), _vw_{ti}, _a0);"
+                                );
+                            }
+                            let _ = writeln!(
+                                out,
+                                "{indent}        _a0 = _mm256_min_ps(_mm256_max_ps(_a0, _vzero), _v255);\n\
+                                 {indent}        __m256i _i32 = _mm256_cvtps_epi32(_a0);\n\
+                                 {indent}        __m128i _p16 = _mm_packus_epi32(_mm256_castsi256_si128(_i32), _mm256_extracti128_si256(_i32, 1));\n\
+                                 {indent}        _mm_storel_epi64(reinterpret_cast<__m128i*>(_u8_dst + _ue), _mm_packus_epi16(_p16, _p16));\n\
+                                 {indent}    }}\n\
+                                 {indent}#endif\n\
+                                 {indent}    for (; _ue < {extent_var}; ++_ue) {{\n\
+                                 {indent}        float _q = static_cast<float>(_lp_0[_ue]) * _ls_0;"
+                            );
+                            for ti in 1..lin_terms.len() {
+                                let _ = writeln!(
+                                    out,
+                                    "{indent}        _q += static_cast<float>(_lp_{ti}[_ue]) * _ls_{ti};"
+                                );
+                            }
+                            let _ = writeln!(
+                                out,
+                                "{indent}        _q = (_q > 0.0f) ? _q : 0.0f;\n\
+                                 {indent}        _q = (_q < 255.0f) ? _q : 255.0f;\n\
+                                 {indent}        _u8_dst[_ue] = static_cast<uint8_t>(_q + 0.5f);\n\
+                                 {indent}    }}\n\
+                                 {indent}}}"
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "{indent}if (__builtin_expect({extent_var} <= 256, 1)) {{\n\
+                                 {indent}    alignas(32) float _u8_tmp[256];\n\
+                                 {indent}#if defined(__GNUC__) && !defined(__clang__)\n\
+                                 {indent}#pragma GCC ivdep\n\
+                                 {indent}#endif\n\
+                                 {indent}    for (int64_t _e = 0; _e < {extent_var}; ++_e) {{\n\
+                                 {indent}        _u8_tmp[_e] = ({rhs_c});\n\
+                                 {indent}    }}\n\
+                                 {indent}    uint8_t* __restrict__ _u8_dst = {buf} + static_cast<size_t>({base_c});\n\
+                                 {indent}    int64_t _ue = 0;\n\
+                                 {indent}    for (; _ue + 16 <= {extent_var}; _ue += 16) store_f32x16_to_u8(_u8_tmp + _ue, _u8_dst + _ue);\n\
+                                 {indent}    for (; _ue + 8 <= {extent_var}; _ue += 8) store_f32x8_to_u8(_u8_tmp + _ue, _u8_dst + _ue);\n\
+                                 {indent}    for (; _ue < {extent_var}; ++_ue) {{\n\
+                                 {indent}        float _q = _u8_tmp[_ue];\n\
+                                 {indent}        _q = (_q > 0.0f) ? _q : 0.0f;\n\
+                                 {indent}        _q = (_q < 255.0f) ? _q : 255.0f;\n\
+                                 {indent}        _u8_dst[_ue] = static_cast<uint8_t>(_q + 0.5f);\n\
+                                 {indent}    }}\n\
+                                 {indent}}} else {{\n\
+                                 {indent}    for (int64_t _e = 0; _e < {extent_var}; ++_e) {{\n\
+                                 {indent}        float _q = ({rhs_c});\n\
+                                 {indent}        _q = (_q > 0.0f) ? _q : 0.0f;\n\
+                                 {indent}        _q = (_q < 255.0f) ? _q : 255.0f;\n\
+                                 {indent}        {buf}[static_cast<size_t>(({base_c}) + _e)] = static_cast<uint8_t>(_q + 0.5f);\n\
+                                 {indent}    }}\n\
+                                 {indent}}}"
+                            );
+                        }
                     } else {
                         let _ = writeln!(
                             out,
@@ -4345,24 +4588,239 @@ fn emit_tile_program_cpu(
                     bound,
                     body,
                 } => {
+                    struct Dot4LoopMatch {
+                        x_enc: QuantEncoding,
+                        x_buf: String,
+                        xb_c: String,
+                        xs_c: String,
+                        w_buf: String,
+                        wb_c: String,
+                        dst_buf: String,
+                        db_c: String,
+                        scale_opt: Option<String>,
+                        bias_c: String,
+                    }
                     let s_c = start
                         .as_ref()
                         .map_or_else(|| "0".to_owned(), |s| cpu_idx(s, "0"));
                     let b_c = cpu_idx(bound, "0");
-                    let _ = writeln!(
-                        out,
-                        "{indent}for (int64_t {var} = {s_c}; {var} < {b_c}; ++{var}) {{"
-                    );
-                    emit_cpu_stmts(
-                        out,
-                        &format!("{indent}    "),
-                        body,
-                        spec,
-                        kinds,
-                        extent_var,
-                        red_id,
-                    );
-                    let _ = writeln!(out, "{indent}}}");
+
+                    // Fast path: 4-pixel-unrolled SIMD dot loop (`let dot = reduce_sum(load_tile(x, xb + var * xs) * load_tile(w, wb)); store_scalar(dst, db + var, fma(dot, sc, bv) | bv + dot);`).
+                    let dot4_match = (|| -> Option<Dot4LoopMatch> {
+                        if body.len() != 2 {
+                            return None;
+                        }
+                        let TileStmt::Let {
+                            name: dot_name,
+                            mutable: false,
+                            expr:
+                                TileExpr::Reduce {
+                                    kind: TileReduceKind::Sum,
+                                    expr: mul_expr,
+                                },
+                        } = &body[0]
+                        else {
+                            return None;
+                        };
+                        let TileExpr::Binary {
+                            op: TileBinaryOp::Mul,
+                            lhs,
+                            rhs,
+                        } = mul_expr.as_ref()
+                        else {
+                            return None;
+                        };
+                        let TileExpr::LoadTile {
+                            buf: x_buf,
+                            base: x_base_idx,
+                        } = lhs.as_ref()
+                        else {
+                            return None;
+                        };
+                        let TileExpr::LoadTile {
+                            buf: w_buf,
+                            base: w_base_idx,
+                        } = rhs.as_ref()
+                        else {
+                            return None;
+                        };
+                        let (_, x_enc, _, _) = spec.buffer_param(x_buf)?;
+                        let (_, w_enc, _, _) = spec.buffer_param(w_buf)?;
+                        if w_enc != QuantEncoding::F32
+                            || (x_enc != QuantEncoding::U8 && x_enc != QuantEncoding::F32)
+                        {
+                            return None;
+                        }
+                        let idx_mentions = |ix: &IndexExpr, v: &str| -> bool {
+                            fn has_v(ix: &IndexExpr, v: &str) -> bool {
+                                match ix {
+                                    IndexExpr::LoopVar(n) | IndexExpr::Param(n) => n == v,
+                                    IndexExpr::Add(a, b)
+                                    | IndexExpr::Sub(a, b)
+                                    | IndexExpr::Mul(a, b)
+                                    | IndexExpr::Div(a, b)
+                                    | IndexExpr::Mod(a, b) => has_v(a, v) || has_v(b, v),
+                                    IndexExpr::LoadInt { index, .. }
+                                    | IndexExpr::LoadPtrInt { index, .. } => has_v(index, v),
+                                    IndexExpr::Select {
+                                        then_val, else_val, ..
+                                    } => has_v(then_val, v) || has_v(else_val, v),
+                                    _ => false,
+                                }
+                            }
+                            has_v(ix, v)
+                        };
+                        if idx_mentions(w_base_idx, var) {
+                            return None;
+                        }
+                        // Match `x_base + var * x_stride`
+                        let IndexExpr::Add(xb_e, xmul_e) = x_base_idx else {
+                            return None;
+                        };
+                        let IndexExpr::Mul(xm_l, xm_r) = xmul_e.as_ref() else {
+                            return None;
+                        };
+                        let x_stride_e = if matches!(xm_l.as_ref(), IndexExpr::LoopVar(n) if n == var)
+                        {
+                            xm_r.as_ref()
+                        } else if matches!(xm_r.as_ref(), IndexExpr::LoopVar(n) if n == var) {
+                            xm_l.as_ref()
+                        } else {
+                            return None;
+                        };
+                        if idx_mentions(xb_e, var) || idx_mentions(x_stride_e, var) {
+                            return None;
+                        }
+                        let TileStmt::StoreScalar {
+                            buf: dst_buf,
+                            index: dst_idx,
+                            value: st_val,
+                            op: TileStoreOp::Assign,
+                        } = &body[1]
+                        else {
+                            return None;
+                        };
+                        let (_, dst_enc, _, _) = spec.buffer_param(dst_buf)?;
+                        if dst_enc != QuantEncoding::F32 {
+                            return None;
+                        }
+                        let IndexExpr::Add(dst_base_e, dst_var_e) = dst_idx else {
+                            return None;
+                        };
+                        if !matches!(dst_var_e.as_ref(), IndexExpr::LoopVar(n) if n == var)
+                            || idx_mentions(dst_base_e, var)
+                        {
+                            return None;
+                        }
+                        let (scale_opt, bias_c) = match st_val {
+                            TileExpr::Fma { a, b, c } if matches!(a.as_ref(), TileExpr::Var(n) if n == dot_name) => {
+                                (
+                                    Some(cpu_expr(b, spec, kinds, "0", &empty)),
+                                    cpu_expr(c, spec, kinds, "0", &empty),
+                                )
+                            }
+                            TileExpr::Fma { a, b, c } if matches!(b.as_ref(), TileExpr::Var(n) if n == dot_name) => {
+                                (
+                                    Some(cpu_expr(a, spec, kinds, "0", &empty)),
+                                    cpu_expr(c, spec, kinds, "0", &empty),
+                                )
+                            }
+                            TileExpr::Binary {
+                                op: TileBinaryOp::Add,
+                                lhs: al,
+                                rhs: ar,
+                            } if matches!(ar.as_ref(), TileExpr::Var(n) if n == dot_name) => {
+                                (None, cpu_expr(al, spec, kinds, "0", &empty))
+                            }
+                            TileExpr::Binary {
+                                op: TileBinaryOp::Add,
+                                lhs: al,
+                                rhs: ar,
+                            } if matches!(al.as_ref(), TileExpr::Var(n) if n == dot_name) => {
+                                (None, cpu_expr(ar, spec, kinds, "0", &empty))
+                            }
+                            _ => return None,
+                        };
+                        Some(Dot4LoopMatch {
+                            x_enc,
+                            x_buf: x_buf.clone(),
+                            xb_c: cpu_idx(xb_e, "0"),
+                            xs_c: cpu_idx(x_stride_e, "0"),
+                            w_buf: w_buf.clone(),
+                            wb_c: cpu_idx(w_base_idx, "0"),
+                            dst_buf: dst_buf.clone(),
+                            db_c: cpu_idx(dst_base_e, "0"),
+                            scale_opt,
+                            bias_c,
+                        })
+                    })();
+
+                    if let Some(Dot4LoopMatch {
+                        x_enc,
+                        x_buf,
+                        xb_c,
+                        xs_c,
+                        w_buf,
+                        wb_c,
+                        dst_buf,
+                        db_c,
+                        scale_opt,
+                        bias_c,
+                    }) = dot4_match
+                    {
+                        let (fn4, fn1, x_cty) = if x_enc == QuantEncoding::U8 {
+                            ("simd_dot4_u8_f32", "simd_dot_u8_f32", "uint8_t")
+                        } else {
+                            ("simd_dot4_f32", "simd_dot_f32", "float")
+                        };
+                        let sc_expr = scale_opt.as_deref().unwrap_or("1.0f");
+                        let _ = writeln!(
+                            out,
+                            "{indent}{{\n\
+                             {indent}    const {x_cty}* __restrict__ _d4_x = {x_buf} + static_cast<size_t>({xb_c});\n\
+                             {indent}    const size_t _d4_xs = static_cast<size_t>({xs_c});\n\
+                             {indent}    const float* __restrict__ _d4_w = {w_buf} + static_cast<size_t>({wb_c});\n\
+                             {indent}    float* __restrict__ _d4_dst = {dst_buf} + static_cast<size_t>({db_c});\n\
+                             {indent}    const float _d4_sc = ({sc_expr});\n\
+                             {indent}    const float _d4_bv = ({bias_c});\n\
+                             {indent}    const int32_t _d4_n = static_cast<int32_t>({extent_var});\n\
+                             {indent}    int64_t {var} = {s_c};\n\
+                             {indent}    const int64_t _d4_end = {b_c};\n\
+                             {indent}    for (; {var} + 4 <= _d4_end; {var} += 4) {{\n\
+                             {indent}        float _d4_o[4];\n\
+                             {indent}        {fn4}(\n\
+                             {indent}            _d4_x + static_cast<size_t>({var} + 0) * _d4_xs,\n\
+                             {indent}            _d4_x + static_cast<size_t>({var} + 1) * _d4_xs,\n\
+                             {indent}            _d4_x + static_cast<size_t>({var} + 2) * _d4_xs,\n\
+                             {indent}            _d4_x + static_cast<size_t>({var} + 3) * _d4_xs,\n\
+                             {indent}            _d4_w, _d4_n, _d4_o\n\
+                             {indent}        );\n\
+                             {indent}        _d4_dst[{var} + 0] = _d4_o[0] * _d4_sc + _d4_bv;\n\
+                             {indent}        _d4_dst[{var} + 1] = _d4_o[1] * _d4_sc + _d4_bv;\n\
+                             {indent}        _d4_dst[{var} + 2] = _d4_o[2] * _d4_sc + _d4_bv;\n\
+                             {indent}        _d4_dst[{var} + 3] = _d4_o[3] * _d4_sc + _d4_bv;\n\
+                             {indent}    }}\n\
+                             {indent}    for (; {var} < _d4_end; ++{var}) {{\n\
+                             {indent}        _d4_dst[{var}] = {fn1}(_d4_x + static_cast<size_t>({var}) * _d4_xs, _d4_w, _d4_n) * _d4_sc + _d4_bv;\n\
+                             {indent}    }}\n\
+                             {indent}}}"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "{indent}for (int64_t {var} = {s_c}; {var} < {b_c}; ++{var}) {{"
+                        );
+                        emit_cpu_stmts(
+                            out,
+                            &format!("{indent}    "),
+                            body,
+                            spec,
+                            kinds,
+                            extent_var,
+                            red_id,
+                        );
+                        let _ = writeln!(out, "{indent}}}");
+                    }
                 }
             }
         }
@@ -4425,7 +4883,11 @@ fn emit_tile_program_cpu(
                 out,
                 "        }}\n\
                      }};\n\
-                     if ((tl_active_graph_ctx != nullptr && _rows > 0 && _rows <= 2147483647LL) || (_rows >= 4 && _rows * _width >= 16384LL && _rows <= 2147483647LL)) {{\n\
+                     if (tl_row_slice.row_lo >= 0) {{\n\
+                         const int32_t _lo = tl_row_slice.row_lo;\n\
+                         const int32_t _hi = std::min(tl_row_slice.row_hi, static_cast<int32_t>(_rows));\n\
+                         if (_hi > _lo) _run_rows(_lo, _hi);\n\
+                     }} else if ((tl_active_graph_ctx != nullptr && _rows > 0 && _rows <= 2147483647LL) || (_rows >= 4 && _rows * _width >= 16384LL && _rows <= 2147483647LL)) {{\n\
                          const int32_t _n = static_cast<int32_t>(_rows);\n\
                          const int32_t _p_chunk = (_n >= 64) ? 4 : ((_n >= 32) ? 2 : 1);\n\
                          const bool _use_e = (_rows * _width >= 262144LL);\n\
@@ -5538,20 +6000,23 @@ fn emit_contract_cpu(
                 let dir_px8_store = emit_tile8_loop("_px_ct", "row", "1");
                 let dir_px16_store = emit_tile16_loop("_px_ct", "row", "1");
                 let (pw_fast_body, direct_fast_dispatch) = if let Some(ref h) = hoisted_u8 {
-                    let (res_ptr_pw, res_ptr_dir, res_s_expr) =
-                        if let Some((ref res_buf, _)) = h.residual {
-                            (
-                                format!("{res_buf} + c0"),
-                                format!("_arg_{res_buf}"),
-                                "_eff_res_s".to_owned(),
-                            )
-                        } else {
-                            (
-                                "nullptr".to_owned(),
-                                "static_cast<const uint8_t*>(nullptr)".to_owned(),
-                                "0.0f".to_owned(),
-                            )
-                        };
+                    let (res_ptr_pw, res_ptr_dir, res_s_expr) = if let Some((ref res_buf, _)) =
+                        h.residual
+                    {
+                        (
+                            format!(
+                                "{res_buf} + static_cast<size_t>(_pw_lo) * static_cast<size_t>(out_w) * static_cast<size_t>(out_ch) + c0"
+                            ),
+                            format!("_arg_{res_buf}"),
+                            "_eff_res_s".to_owned(),
+                        )
+                    } else {
+                        (
+                            "nullptr".to_owned(),
+                            "static_cast<const uint8_t*>(nullptr)".to_owned(),
+                            "0.0f".to_owned(),
+                        )
+                    };
                     let pw_body = format!(
                         "#if defined(__AVXVNNI__) && defined(__x86_64__)\n\
                          if ((out_ch & 7) == 0) {{\n\
@@ -5573,6 +6038,9 @@ fn emit_contract_cpu(
                         "if ((out_ch & 7) == 0) {{\n\
                              const uint8_t* const _res_base = {res_ptr_dir};\n\
                              const float _res_s_val = {res_s_expr};\n\
+                             const bool _is_sliced = (tl_row_slice.row_lo >= 0);\n\
+                             const int32_t _in_rb = _is_sliced ? tl_row_slice.in_row_base : 0;\n\
+                             const int32_t _out_rb = _is_sliced ? tl_row_slice.out_row_base : 0;\n\
                              auto run_direct_iso = [=](int32_t y_lo, int32_t y_hi) {{\n\
                                  uint8_t* __restrict__ out_ptr = out;\n\
                                  for (int32_t oh = y_lo; oh < y_hi; ++oh) {{\n\
@@ -5580,11 +6048,12 @@ fn emit_contract_cpu(
                                      for (int ky = 0; ky < kKh; ++ky) {{\n\
                                          const int iy = oh * kStride + ky - kPad;\n\
                                          sp_rows[ky] = (static_cast<unsigned>(iy) < static_cast<unsigned>(in_h))\n\
-                                             ? (x_base + static_cast<size_t>(iy) * x_row_bytes) : nullptr;\n\
+                                             ? (x_base + static_cast<size_t>(iy - _in_rb) * x_row_bytes) : nullptr;\n\
                                      }}\n\
-                                     const size_t row_off = static_cast<size_t>(oh) * static_cast<size_t>(out_w) * static_cast<size_t>(out_ch);\n\
-                                     uint8_t* __restrict__ out_row = out_ptr + row_off;\n\
-                                     const uint8_t* __restrict__ res_row = _res_base ? (_res_base + row_off) : nullptr;\n\
+                                     const size_t out_row_off = static_cast<size_t>(oh - _out_rb) * static_cast<size_t>(out_w) * static_cast<size_t>(out_ch);\n\
+                                     const size_t res_row_off = static_cast<size_t>(oh) * static_cast<size_t>(out_w) * static_cast<size_t>(out_ch);\n\
+                                     uint8_t* __restrict__ out_row = out_ptr + out_row_off;\n\
+                                     const uint8_t* __restrict__ res_row = _res_base ? (_res_base + res_row_off) : nullptr;\n\
                                      if (ox_lo > 0) {{\n\
                                          for (int nb = 0; nb < n_blocks; ++nb) {{\n\
                                              const int c0 = nb * 16;\n\
@@ -5639,9 +6108,13 @@ fn emit_contract_cpu(
                                      }}\n\
                                  }}\n\
                              }};\n\
-                             if (tl_active_graph_ctx != nullptr || (total_macs >= 65536LL && out_h >= 4)) {{\n\
+                             if (_is_sliced) {{\n\
+                                 const int32_t _lo = tl_row_slice.row_lo;\n\
+                                 const int32_t _hi = std::min(tl_row_slice.row_hi, out_h);\n\
+                                 if (_hi > _lo) run_direct_iso(_lo, _hi);\n\
+                             }} else if (tl_active_graph_ctx != nullptr || (total_macs >= 65536LL && out_h >= 4)) {{\n\
                                  const int32_t p_chunk = (out_h >= 160) ? 4 : ((out_h >= 64) ? 2 : 1);\n\
-                                 get_kernel_hybrid_pool().parallel_for(out_h, p_chunk, std::min(out_h / 3, 16), total_macs >= 8000000LL, run_direct_iso);\n\
+                                 get_kernel_hybrid_pool().parallel_for(out_h, p_chunk, std::min(out_h / 3, 24), total_macs >= 8000000LL, run_direct_iso);\n\
                              }} else {{\n\
                                  run_direct_iso(0, out_h);\n\
                              }}\n\
@@ -5695,10 +6168,19 @@ fn emit_contract_cpu(
 {vnni_iso_struct}\
                          const int64_t total_macs = static_cast<int64_t>(M) * static_cast<int64_t>(out_ch) * static_cast<int64_t>(K);\n\
                          if ({is_pointwise} && !{is_signed_a} && !{is_8x12} && ((in_ch & 3) == 0)) {{\n\
-                             const uint8_t* const x_base = reinterpret_cast<const uint8_t*>(x);\n\
-                             const int32_t n_m12 = (M + 11) / 12;\n\
+                             const bool _pw_sliced = (tl_row_slice.row_lo >= 0);\n\
+                             const int32_t _pw_lo = _pw_sliced ? tl_row_slice.row_lo : 0;\n\
+                             const int32_t _pw_hi = _pw_sliced ? std::min(tl_row_slice.row_hi, out_h) : out_h;\n\
+                             if (_pw_hi <= _pw_lo) return;\n\
+                             const int32_t _pw_in_rb = _pw_sliced ? tl_row_slice.in_row_base : 0;\n\
+                             const int32_t _pw_out_rb = _pw_sliced ? tl_row_slice.out_row_base : 0;\n\
+                             const uint8_t* const x_base = reinterpret_cast<const uint8_t*>(x) + static_cast<size_t>(_pw_lo - _pw_in_rb) * static_cast<size_t>(out_w) * static_cast<size_t>(K);\n\
+                             auto* const out_pw_base = out + static_cast<size_t>(_pw_lo - _pw_out_rb) * static_cast<size_t>(out_w) * static_cast<size_t>(out_ch);\n\
+                             const int M_pw = (_pw_hi - _pw_lo) * out_w;\n\
+                             const int32_t n_m12 = (M_pw + 11) / 12;\n\
                              auto run_pw_tiles = [=](int32_t t_lo, int32_t t_hi) {{\n\
-                                 auto* __restrict__ out_ptr = out;\n\
+                                 auto* __restrict__ out_ptr = out_pw_base;\n\
+                                 const int M = M_pw;\n\
 {conv_epilogue_binds}\
 {pw_fast_body}\
                                  alignas(64) int32_t c_tile16[6 * 16];\n\
@@ -5772,7 +6254,9 @@ fn emit_contract_cpu(
                                      }}\n\
                                  }}\n\
                              }};\n\
-                             if (tl_active_graph_ctx != nullptr || (total_macs >= 65536LL && n_m12 >= 8)) {{\n\
+                             if (_pw_sliced) {{\n\
+                                 run_pw_tiles(0, n_m12);\n\
+                             }} else if (tl_active_graph_ctx != nullptr || (total_macs >= 65536LL && n_m12 >= 8)) {{\n\
                                  const int32_t p_chunk = std::max(4, std::min(8, n_m12 / 32));\n\
                                  get_kernel_hybrid_pool().parallel_for(n_m12, p_chunk, std::min(n_m12 / 3, 32), total_macs >= 8000000LL, run_pw_tiles);\n\
                              }} else {{\n\
@@ -5966,6 +6450,9 @@ fn emit_contract_cpu(
                              return;\n\
                          }}\n\
                          #endif\n\
+                         const bool _fb_sliced = (tl_row_slice.row_lo >= 0);\n\
+                         const int32_t _fb_in_rb = _fb_sliced ? tl_row_slice.in_row_base : 0;\n\
+                         const int32_t _fb_out_rb = _fb_sliced ? tl_row_slice.out_row_base : 0;\n\
                          auto run_rows = [=](int32_t y_lo, int32_t y_hi) {{\n\
                              auto* __restrict__ out_ptr = out;\n\
 {conv_epilogue_binds}\
@@ -5984,9 +6471,10 @@ fn emit_contract_cpu(
                     "                                 for (int ow0 = 0; ow0 < out_w; ow0 += kMr) {{\n\
                                      const int rm = std::min(kMr, out_w - ow0);\n\
                                      const int r0 = oh * out_w + ow0;\n\
+                                     const int out_r0 = (oh - _fb_out_rb) * out_w + ow0;\n\
                                      const uint8_t* a_strip = nullptr;\n\
                                      if ({is_pointwise} && !{is_signed_a} && (K == k_pad)) {{\n\
-                                         a_strip = x_base + static_cast<size_t>(r0) * static_cast<size_t>(in_ch);\n\
+                                         a_strip = x_base + static_cast<size_t>((oh - _fb_in_rb) * out_w + ow0) * static_cast<size_t>(in_ch);\n\
                                      }} else {{\n\
                                          for (int ri = 0; ri < rm; ++ri) {{\n\
                                              const int ow = ow0 + ri;\n\
@@ -5999,7 +6487,7 @@ fn emit_contract_cpu(
                                                      off += kKw * in_ch;\n\
                                                      continue;\n\
                                                  }}\n\
-                                                 const uint8_t* xrow = x_base + static_cast<size_t>(iy) * x_row_bytes;\n\
+                                                 const uint8_t* xrow = x_base + static_cast<size_t>(iy - _fb_in_rb) * x_row_bytes;\n\
                                                  const int ix0 = ow * kStride - kPad;\n\
                                                  if (!{is_signed_a} && ix0 >= 0 && ix0 + kKw <= in_w) {{\n\
                                                      std::memcpy(dst + off, xrow + static_cast<size_t>(ix0) * static_cast<size_t>(in_ch), static_cast<size_t>(kKw) * static_cast<size_t>(in_ch));\n\
@@ -6033,7 +6521,7 @@ fn emit_contract_cpu(
                                          if (cn == kNr) {{\n\
                                              for (int ri = 0; ri < rm; ++ri) {{\n\
                                                  const int row = r0 + ri;\n\
-                                                 auto* __restrict__ out_p = out_ptr + static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
+                                                 auto* __restrict__ out_p = out_ptr + static_cast<size_t>(out_r0 + ri) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
                                                  const int32_t* __restrict__ ct = c_tile + ri * kNr;\n\
                                                  #if defined(__GNUC__) && !defined(__clang__)\n\
                                                  #pragma GCC ivdep\n\
@@ -6049,7 +6537,7 @@ fn emit_contract_cpu(
                                          }} else {{\n\
                                              for (int ri = 0; ri < rm; ++ri) {{\n\
                                                  const int row = r0 + ri;\n\
-                                                 auto* __restrict__ out_p = out_ptr + static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
+                                                 auto* __restrict__ out_p = out_ptr + static_cast<size_t>(out_r0 + ri) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
                                                  const int32_t* __restrict__ ct = c_tile + ri * kNr;\n\
                                                  for (int ci = 0; ci < cn; ++ci) {{\n\
                                                      const int col = c0 + ci;\n\
@@ -6064,7 +6552,11 @@ fn emit_contract_cpu(
                                  }}\n\
                              }}\n\
                          }};\n\
-                         if (tl_active_graph_ctx != nullptr || (total_macs >= 65536LL && out_h >= 4)) {{\n\
+                         if (_fb_sliced) {{\n\
+                             const int32_t _lo = tl_row_slice.row_lo;\n\
+                             const int32_t _hi = std::min(tl_row_slice.row_hi, out_h);\n\
+                             if (_hi > _lo) run_rows(_lo, _hi);\n\
+                         }} else if (tl_active_graph_ctx != nullptr || (total_macs >= 65536LL && out_h >= 4)) {{\n\
                              const int32_t p_chunk = (out_h >= 160) ? 4 : ((out_h >= 64) ? 2 : 1);\n\
                              get_kernel_hybrid_pool().parallel_for(out_h, p_chunk, std::min(out_h / 3, 16), total_macs >= 8000000LL, run_rows);\n\
                          }} else {{\n\

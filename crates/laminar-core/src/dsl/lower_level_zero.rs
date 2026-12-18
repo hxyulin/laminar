@@ -386,7 +386,7 @@ pub fn level_zero_contract_conv2d_dispatch(
     out_channels: usize,
 ) -> ([u32; 3], [u32; 3]) {
     let reg_w = 8u32;
-    let sg_y = 2u32;
+    let sg_y = if out_height >= 4 { 4u32 } else { 2u32 };
     let gx = (out_width.max(1) as u32).div_ceil(reg_w);
     let gy = (out_height.max(1) as u32).div_ceil(sg_y);
     let gz = (out_channels.max(1) as u32).div_ceil(16);
@@ -597,37 +597,250 @@ fn emit_l0_contract(
                  global const uint* restrict w_u32 = (global const uint*)w;\n\
                  const uint ic4 = (uint)(in_ch >> 2);\n\
                  const uint k_u32 = (uint)(K >> 2);\n\
-                 const uint x_row_u32 = (uint)in_w * ic4;\n\
-                 for (int ky = 0; ky < kKh; ++ky) {{\n\
+                 const uint x_row_u32 = (uint)in_w * ic4;"
+        );
+        if packed_weights {
+            // Byte-exact match with CPU AVX-VNNI `pack_weights_oihw_to_cpu_vnni_oc16_ic4`:
+            // `[ob, k_sp, ig, lane=0..15, sub=0..3]` = 16 consecutive uint32 words per (ob, k_sp, ig).
+            // Fast path A (3x3, ic4==8, interior tile): load ALL 16..17 row pixels ONCE per `ky` via
+            // `intel_sub_group_block_read8` (512B coalesced send) + zero-cycle `sub_group_broadcast`
+            // directly into `dot_4x8packed_us_int` (12x fewer activation SENDs, zero kx overlap!).
+            if kernel_h == 3 && kernel_w == 3 && (stride == 1 || stride == 2) {
+                let patch_px = (reg_w - 1) * stride + 3; // 10 for s=1, 17 for s=2
+                let _ = writeln!(
+                    out,
+                    "    if (ic4 == 8u && (ox0 + {reg_w}) <= out_w && (ox0 * {stride} - {pad}) >= 0 && ((ox0 + {last_p}) * {stride} + 2 - {pad}) < in_w) {{\n\
+                         const uint ix0_row = (uint)(ox0 * {stride} - {pad});\n\
+                         for (int ky = 0; ky < 3; ++ky) {{\n\
+                             const int iy = oy * {stride} + ky - {pad};\n\
+                             if ((uint)iy >= (uint)in_h) continue;\n\
+                             const uint x_row_base = (uint)iy * x_row_u32 + ix0_row * 8u;",
+                    last_p = reg_w - 1,
+                );
+                if stride == 2 {
+                    // 17 pixels = 136 uint32s: pixels 0..15 via ONE 512B block_read8 + pixel 16 safely via lane<8
+                    let _ = writeln!(
+                        out,
+                        "            uint8 xr = intel_sub_group_block_read8(x_u32 + x_row_base);\n\
+                             uint xr8 = (lane < 8) ? x_u32[x_row_base + 128u + (uint)lane] : 0u;"
+                    );
+                } else {
+                    // 10 pixels = 80 uint32s: pixels 0..7 via ONE 256B block_read4 + pixels 8..9 via ONE 64B block_read
+                    let _ = writeln!(
+                        out,
+                        "            uint4 xr = intel_sub_group_block_read4(x_u32 + x_row_base);\n\
+                             uint xr4 = intel_sub_group_block_read(x_u32 + x_row_base + 64u);"
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "            const uint w_ky = ((uint)oc16 * 9u + (uint)(ky * 3)) * 128u;"
+                );
+                for kx in 0..3usize {
+                    let _ = writeln!(
+                        out,
+                        "            {{\n\
+                             uint8 wv = intel_sub_group_block_read8(w_u32 + w_ky + {}u);",
+                        kx * 128
+                    );
+                    for p in 0..reg_w {
+                        let px = p * stride + kx;
+                        debug_assert!(px < patch_px);
+                        let (src_reg, lane_off) = if stride == 2 {
+                            if px < 16 {
+                                (format!("xr.s{}", px / 2), (px & 1) * 8)
+                            } else {
+                                ("xr8".to_owned(), 0usize)
+                            }
+                        } else if px < 8 {
+                            (format!("xr.s{}", px / 2), (px & 1) * 8)
+                        } else {
+                            ("xr4".to_owned(), (px - 8) * 8)
+                        };
+                        for k in 0..8usize {
+                            let _ = writeln!(
+                                out,
+                                "                acc_{p} += dot_4x8packed_us_int(sub_group_broadcast({src_reg}, {}u), wv.s{k});",
+                                lane_off + k
+                            );
+                        }
+                    }
+                    let _ = writeln!(out, "            }}");
+                }
+                let _ = writeln!(
+                    out,
+                    "        }}\n\
+                     }} else if (ic4 == 4u && (ox0 + {reg_w}) <= out_w && (ox0 * {stride} - {pad}) >= 0 && ((ox0 + {last_p}) * {stride} + 2 - {pad}) < in_w) {{\n\
+                         const uint ix0_row = (uint)(ox0 * {stride} - {pad});\n\
+                         for (int ky = 0; ky < 3; ++ky) {{\n\
+                             const int iy = oy * {stride} + ky - {pad};\n\
+                             if ((uint)iy >= (uint)in_h) continue;\n\
+                             const uint x_row_base = (uint)iy * x_row_u32 + ix0_row * 4u;",
+                    last_p = reg_w - 1,
+                );
+                if stride == 2 {
+                    // 17 pixels = 68 uint32s: pixels 0..15 via ONE 256B block_read4 + pixel 16 via lane<4
+                    let _ = writeln!(
+                        out,
+                        "            uint4 xr = intel_sub_group_block_read4(x_u32 + x_row_base);\n\
+                             uint xr4 = (lane < 4) ? x_u32[x_row_base + 64u + (uint)lane] : 0u;"
+                    );
+                } else {
+                    // 10 pixels = 40 uint32s: pixels 0..7 via ONE 128B block_read2 + pixels 8..9 via lane<8
+                    let _ = writeln!(
+                        out,
+                        "            uint2 xr = intel_sub_group_block_read2(x_u32 + x_row_base);\n\
+                             uint xr2 = (lane < 8) ? x_u32[x_row_base + 32u + (uint)lane] : 0u;"
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "            const uint w_ky = ((uint)oc16 * 9u + (uint)(ky * 3)) * 64u;"
+                );
+                for kx in 0..3usize {
+                    let _ = writeln!(
+                        out,
+                        "            {{\n\
+                             uint4 wv = intel_sub_group_block_read4(w_u32 + w_ky + {}u);",
+                        kx * 64
+                    );
+                    for p in 0..reg_w {
+                        let px = p * stride + kx;
+                        let (src_reg, lane_off) = if stride == 2 {
+                            if px < 16 {
+                                (format!("xr.s{}", px / 4), (px & 3) * 4)
+                            } else {
+                                ("xr4".to_owned(), 0usize)
+                            }
+                        } else if px < 8 {
+                            (format!("xr.s{}", px / 4), (px & 3) * 4)
+                        } else {
+                            ("xr2".to_owned(), (px - 8) * 4)
+                        };
+                        for (k, comp) in ["x", "y", "z", "w"].iter().enumerate() {
+                            let _ = writeln!(
+                                out,
+                                "                acc_{p} += dot_4x8packed_us_int(sub_group_broadcast({src_reg}, {}u), wv.{comp});",
+                                lane_off + k
+                            );
+                        }
+                    }
+                    let _ = writeln!(out, "            }}");
+                }
+                let _ = writeln!(
+                    out,
+                    "        }}\n\
+                     }} else {{"
+                );
+            } else if kernel_h == 1 && kernel_w == 1 && stride == 1 && pad == 0 {
+                // Fast path B (1x1 s=1, ic4==8 or ic4==12, full 8-pixel tile):
+                // Load ALL 8 contiguous pixels via coalesced block_read + zero-cycle sub_group_broadcast!
+                let _ = writeln!(
+                    out,
+                    "    if (ic4 == 12u && (ox0 + {reg_w}) <= out_w) {{\n\
+                         const uint x_row_base = (uint)oy * x_row_u32 + (uint)ox0 * 12u;\n\
+                         uint4 xr0 = intel_sub_group_block_read4(x_u32 + x_row_base);\n\
+                         uint2 xr1 = intel_sub_group_block_read2(x_u32 + x_row_base + 64u);\n\
+                         const uint w_base = (uint)oc16 * (12u * 16u);\n\
+                         uint8 w0 = intel_sub_group_block_read8(w_u32 + w_base);\n\
+                         uint4 w1 = intel_sub_group_block_read4(w_u32 + w_base + 128u);"
+                );
+                for p in 0..reg_w {
+                    for k in 0..12usize {
+                        let flat = p * 12 + k;
+                        let reg_idx = flat / 16;
+                        let lane_idx = flat % 16;
+                        let src_reg = if reg_idx < 4 {
+                            format!("xr0.s{reg_idx}")
+                        } else {
+                            format!("xr1.s{}", reg_idx - 4)
+                        };
+                        let w_expr = if k < 8 {
+                            format!("w0.s{k}")
+                        } else {
+                            format!("w1.s{}", k - 8)
+                        };
+                        let _ = writeln!(
+                            out,
+                            "        acc_{p} += dot_4x8packed_us_int(sub_group_broadcast({src_reg}, {lane_idx}u), {w_expr});"
+                        );
+                    }
+                }
+                let _ = writeln!(
+                    out,
+                    "    }} else if (ic4 == 8u && (ox0 + {reg_w}) <= out_w) {{\n\
+                         const uint x_row_base = (uint)oy * x_row_u32 + (uint)ox0 * 8u;\n\
+                         uint4 xr = intel_sub_group_block_read4(x_u32 + x_row_base);\n\
+                         uint8 wv = intel_sub_group_block_read8(w_u32 + (uint)oc16 * 128u);"
+                );
+                for p in 0..reg_w {
+                    let src_reg = format!("xr.s{}", p / 2);
+                    let lane_off = (p & 1) * 8;
+                    for k in 0..8usize {
+                        let _ = writeln!(
+                            out,
+                            "        acc_{p} += dot_4x8packed_us_int(sub_group_broadcast({src_reg}, {}u), wv.s{k});",
+                            lane_off + k
+                        );
+                    }
+                }
+                let _ = writeln!(out, "    }} else {{");
+            }
+            // General packed path: 8x ig-unrolled with `intel_sub_group_block_read8` (512B coalesced send)
+            // + `vload8` on x, with branchless interior fast path!
+            let _ = writeln!(
+                out,
+                "        for (int ky = 0; ky < kKh; ++ky) {{\n\
                      const int iy = oy * kStride + ky - kPad;\n\
                      if ((uint)iy >= (uint)in_h) continue;\n\
                      const uint y_off = (uint)iy * x_row_u32;\n\
                      for (int kx = 0; kx < kKw; ++kx) {{\n\
                          const uint k_sp = (uint)(ky * kKw + kx);"
-        );
-        for p in 0..reg_w {
-            let _ = writeln!(
-                out,
-                "                const int ix_{p} = (ox0 + {p}) * kStride + kx - kPad;\n\
-                 const int valid_{p} = ((ox0 + {p}) < out_w) && ((uint)ix_{p} < (uint)in_w);\n\
-                 const uint x_off_{p} = valid_{p} ? (y_off + (uint)ix_{p} * ic4) : 0u;"
-            );
-        }
-        if packed_weights {
-            // Byte-exact match with CPU AVX-VNNI `pack_weights_oihw_to_cpu_vnni_oc16_ic4`:
-            // `[ob, k_sp, ig, lane=0..15, sub=0..3]` = 16 consecutive uint32 words per (ob, k_sp, ig).
-            // 4x ig-unrolled with `intel_sub_group_block_read4` (256B coalesced send) + `vload4` on x!
-            let _ = writeln!(
-                out,
-                "                const uint w_base = ((uint)oc16 * (uint)(kKh * kKw) + k_sp) * ic4 * 16u;\n\
-                 uint ig = 0u;\n\
-                 for (; ig + 4u <= ic4; ig += 4u) {{\n\
-                     uint4 wv = intel_sub_group_block_read4(w_u32 + w_base + ig * 16u);"
             );
             for p in 0..reg_w {
                 let _ = writeln!(
                     out,
-                    "                    if (valid_{p}) {{\n\
+                    "                const int ix_{p} = (ox0 + {p}) * kStride + kx - kPad;\n\
+                     const int valid_{p} = ((ox0 + {p}) < out_w) && ((uint)ix_{p} < (uint)in_w);\n\
+                     const uint x_off_{p} = valid_{p} ? (y_off + (uint)ix_{p} * ic4) : 0u;"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "                const uint w_base = ((uint)oc16 * (uint)(kKh * kKw) + k_sp) * ic4 * 16u;\n\
+                 const int all_valid = ((ox0 + {reg_w}) <= out_w) && (ix_0 >= 0) && (ix_{last_p} < in_w);\n\
+                 uint ig = 0u;\n\
+                 if (all_valid) {{\n\
+                     for (; ig + 8u <= ic4; ig += 8u) {{\n\
+                         uint8 wv = intel_sub_group_block_read8(w_u32 + w_base + ig * 16u);",
+                last_p = reg_w - 1,
+            );
+            for p in 0..reg_w {
+                let _ = writeln!(
+                    out,
+                    "                        {{\n\
+                         uint8 xv = vload8(0, x_u32 + x_off_{p} + ig);\n\
+                         acc_{p} += dot_4x8packed_us_int(xv.s0, wv.s0);\n\
+                         acc_{p} += dot_4x8packed_us_int(xv.s1, wv.s1);\n\
+                         acc_{p} += dot_4x8packed_us_int(xv.s2, wv.s2);\n\
+                         acc_{p} += dot_4x8packed_us_int(xv.s3, wv.s3);\n\
+                         acc_{p} += dot_4x8packed_us_int(xv.s4, wv.s4);\n\
+                         acc_{p} += dot_4x8packed_us_int(xv.s5, wv.s5);\n\
+                         acc_{p} += dot_4x8packed_us_int(xv.s6, wv.s6);\n\
+                         acc_{p} += dot_4x8packed_us_int(xv.s7, wv.s7);\n\
+                     }}"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "                    }}\n\
+                     for (; ig + 4u <= ic4; ig += 4u) {{\n\
+                         uint4 wv = intel_sub_group_block_read4(w_u32 + w_base + ig * 16u);"
+            );
+            for p in 0..reg_w {
+                let _ = writeln!(
+                    out,
+                    "                        {{\n\
                          uint4 xv = vload4(0, x_u32 + x_off_{p} + ig);\n\
                          acc_{p} += dot_4x8packed_us_int(xv.x, wv.x);\n\
                          acc_{p} += dot_4x8packed_us_int(xv.y, wv.y);\n\
@@ -638,18 +851,94 @@ fn emit_l0_contract(
             }
             let _ = writeln!(
                 out,
-                "                }}\n\
-                 for (; ig < ic4; ++ig) {{\n\
-                     uint wv = intel_sub_group_block_read(w_u32 + w_base + ig * 16u);"
+                "                    }}\n\
+                     for (; ig < ic4; ++ig) {{\n\
+                         uint wv = intel_sub_group_block_read(w_u32 + w_base + ig * 16u);"
             );
             for p in 0..reg_w {
                 let _ = writeln!(
                     out,
-                    "                    if (valid_{p}) acc_{p} += dot_4x8packed_us_int(x_u32[x_off_{p} + ig], wv);"
+                    "                        acc_{p} += dot_4x8packed_us_int(x_u32[x_off_{p} + ig], wv);"
                 );
             }
-            let _ = writeln!(out, "                }}");
+            let _ = writeln!(
+                out,
+                "                    }}\n\
+                 }} else {{\n\
+                     for (; ig + 8u <= ic4; ig += 8u) {{\n\
+                         uint8 wv = intel_sub_group_block_read8(w_u32 + w_base + ig * 16u);"
+            );
+            for p in 0..reg_w {
+                let _ = writeln!(
+                    out,
+                    "                        if (valid_{p}) {{\n\
+                         uint8 xv = vload8(0, x_u32 + x_off_{p} + ig);\n\
+                         acc_{p} += dot_4x8packed_us_int(xv.s0, wv.s0);\n\
+                         acc_{p} += dot_4x8packed_us_int(xv.s1, wv.s1);\n\
+                         acc_{p} += dot_4x8packed_us_int(xv.s2, wv.s2);\n\
+                         acc_{p} += dot_4x8packed_us_int(xv.s3, wv.s3);\n\
+                         acc_{p} += dot_4x8packed_us_int(xv.s4, wv.s4);\n\
+                         acc_{p} += dot_4x8packed_us_int(xv.s5, wv.s5);\n\
+                         acc_{p} += dot_4x8packed_us_int(xv.s6, wv.s6);\n\
+                         acc_{p} += dot_4x8packed_us_int(xv.s7, wv.s7);\n\
+                     }}"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "                    }}\n\
+                     for (; ig + 4u <= ic4; ig += 4u) {{\n\
+                         uint4 wv = intel_sub_group_block_read4(w_u32 + w_base + ig * 16u);"
+            );
+            for p in 0..reg_w {
+                let _ = writeln!(
+                    out,
+                    "                        if (valid_{p}) {{\n\
+                         uint4 xv = vload4(0, x_u32 + x_off_{p} + ig);\n\
+                         acc_{p} += dot_4x8packed_us_int(xv.x, wv.x);\n\
+                         acc_{p} += dot_4x8packed_us_int(xv.y, wv.y);\n\
+                         acc_{p} += dot_4x8packed_us_int(xv.z, wv.z);\n\
+                         acc_{p} += dot_4x8packed_us_int(xv.w, wv.w);\n\
+                     }}"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "                    }}\n\
+                     for (; ig < ic4; ++ig) {{\n\
+                         uint wv = intel_sub_group_block_read(w_u32 + w_base + ig * 16u);"
+            );
+            for p in 0..reg_w {
+                let _ = writeln!(
+                    out,
+                    "                        if (valid_{p}) acc_{p} += dot_4x8packed_us_int(x_u32[x_off_{p} + ig], wv);"
+                );
+            }
+            let _ = writeln!(out, "                    }}\n                }}");
+            let _ = writeln!(out, "            }}\n        }}");
+            if (kernel_h == 3 && kernel_w == 3 && (stride == 1 || stride == 2))
+                || (kernel_h == 1 && kernel_w == 1 && stride == 1 && pad == 0)
+            {
+                let _ = writeln!(out, "    }}");
+            }
         } else {
+            let _ = writeln!(
+                out,
+                "        for (int ky = 0; ky < kKh; ++ky) {{\n\
+                     const int iy = oy * kStride + ky - kPad;\n\
+                     if ((uint)iy >= (uint)in_h) continue;\n\
+                     const uint y_off = (uint)iy * x_row_u32;\n\
+                     for (int kx = 0; kx < kKw; ++kx) {{\n\
+                         const uint k_sp = (uint)(ky * kKw + kx);"
+            );
+            for p in 0..reg_w {
+                let _ = writeln!(
+                    out,
+                    "                const int ix_{p} = (ox0 + {p}) * kStride + kx - kPad;\n\
+                     const int valid_{p} = ((ox0 + {p}) < out_w) && ((uint)ix_{p} < (uint)in_w);\n\
+                     const uint x_off_{p} = valid_{p} ? (y_off + (uint)ix_{p} * ic4) : 0u;"
+                );
+            }
             let _ = writeln!(
                 out,
                 "                const uint w_row_base = (oc < out_ch) ? ((uint)oc * k_u32 + k_sp * ic4) : 0u;\n\
@@ -681,13 +970,11 @@ fn emit_l0_contract(
                     "                    if (valid_{p}) acc_{p} += dot_4x8packed_us_int(x_u32[x_off_{p} + ig], wv);"
                 );
             }
-            let _ = writeln!(out, "                }}");
+            let _ = writeln!(out, "                }}\n            }}\n        }}");
         }
         let _ = writeln!(
             out,
-            "            }}\n\
-                 }}\n\
-             }} else {{\n\
+            "    }} else {{\n\
                  for (int ky = 0; ky < kKh; ++ky) {{\n\
                      const int iy = oy * kStride + ky - kPad;\n\
                      if ((uint)iy >= (uint)in_h) continue;\n\

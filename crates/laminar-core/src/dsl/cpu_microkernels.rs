@@ -195,6 +195,24 @@ struct HybridTaskCtx {
 static thread_local const HybridTaskCtx* tl_active_graph_ctx = nullptr;
 static thread_local bool tl_active_graph_use_ecores = false;
 
+struct KernelRowSliceCtx {
+    int32_t row_lo;
+    int32_t row_hi;
+    int32_t in_row_base;
+    int32_t out_row_base;
+};
+
+static thread_local KernelRowSliceCtx tl_row_slice{-1, -1, 0, 0};
+
+struct RowSliceGuard {
+    KernelRowSliceCtx prev;
+    explicit RowSliceGuard(int32_t lo, int32_t hi, int32_t in_rb = 0, int32_t out_rb = 0)
+        : prev(tl_row_slice) {
+        tl_row_slice = KernelRowSliceCtx{lo, hi, in_rb, out_rb};
+    }
+    ~RowSliceGuard() { tl_row_slice = prev; }
+};
+
 template <typename Fn>
 static inline void parallel_for_hybrid(
     const HybridTaskCtx& ctx,
@@ -754,6 +772,104 @@ static inline float hsum256_ps(__m256 v) {
 }
 #endif
 
+static inline float simd_dot_u8_f32(const uint8_t* a, const float* b, int n) {
+#if defined(__AVX512F__)
+    __m512 acc = _mm512_setzero_ps();
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m512 va = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i))));
+        acc = _mm512_fmadd_ps(va, _mm512_loadu_ps(b + i), acc);
+    }
+    float sum = _mm512_reduce_add_ps(acc);
+    for (; i < n; ++i) sum += static_cast<float>(a[i]) * b[i];
+    return sum;
+#elif defined(__AVX2__) && defined(__FMA__)
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i));
+        __m256 va0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(bytes));
+        __m256 va1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(bytes, 8)));
+        acc0 = _mm256_fmadd_ps(va0, _mm256_loadu_ps(b + i), acc0);
+        acc1 = _mm256_fmadd_ps(va1, _mm256_loadu_ps(b + i + 8), acc1);
+    }
+    acc0 = _mm256_add_ps(acc0, acc1);
+    for (; i + 8 <= n; i += 8) {
+        __m256 va = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(a + i))));
+        acc0 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b + i), acc0);
+    }
+    float sum = hsum256_ps(acc0);
+    for (; i < n; ++i) sum += static_cast<float>(a[i]) * b[i];
+    return sum;
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint16x8_t u16 = vmovl_u8(vld1_u8(a + i));
+        acc0 = vfmaq_f32(acc0, vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16))), vld1q_f32(b + i));
+        acc1 = vfmaq_f32(acc1, vcvtq_f32_u32(vmovl_u16(vget_high_u16(u16))), vld1q_f32(b + i + 4));
+    }
+    float sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+    for (; i < n; ++i) sum += static_cast<float>(a[i]) * b[i];
+    return sum;
+#else
+    float sum = 0.0f;
+    for (int i = 0; i < n; ++i) sum += static_cast<float>(a[i]) * b[i];
+    return sum;
+#endif
+}
+
+static inline void simd_dot4_u8_f32(
+    const uint8_t* x0,
+    const uint8_t* x1,
+    const uint8_t* x2,
+    const uint8_t* x3,
+    const float* w,
+    int n,
+    float out[4]
+) {
+#if defined(__AVX2__) && defined(__FMA__)
+    __m256 a0 = _mm256_setzero_ps();
+    __m256 a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps();
+    __m256 a3 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 vw = _mm256_loadu_ps(w + i);
+        __m256 vx0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(x0 + i))));
+        __m256 vx1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(x1 + i))));
+        __m256 vx2 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(x2 + i))));
+        __m256 vx3 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(x3 + i))));
+        a0 = _mm256_fmadd_ps(vx0, vw, a0);
+        a1 = _mm256_fmadd_ps(vx1, vw, a1);
+        a2 = _mm256_fmadd_ps(vx2, vw, a2);
+        a3 = _mm256_fmadd_ps(vx3, vw, a3);
+    }
+    __m128 s0 = _mm_add_ps(_mm256_castps256_ps128(a0), _mm256_extractf128_ps(a0, 1));
+    __m128 s1 = _mm_add_ps(_mm256_castps256_ps128(a1), _mm256_extractf128_ps(a1, 1));
+    __m128 s2 = _mm_add_ps(_mm256_castps256_ps128(a2), _mm256_extractf128_ps(a2, 1));
+    __m128 s3 = _mm_add_ps(_mm256_castps256_ps128(a3), _mm256_extractf128_ps(a3, 1));
+    __m128 h01 = _mm_hadd_ps(s0, s1);
+    __m128 h23 = _mm_hadd_ps(s2, s3);
+    __m128 sum = _mm_hadd_ps(h01, h23);
+    _mm_storeu_ps(out, sum);
+    for (; i < n; ++i) {
+        float wf = w[i];
+        out[0] += static_cast<float>(x0[i]) * wf;
+        out[1] += static_cast<float>(x1[i]) * wf;
+        out[2] += static_cast<float>(x2[i]) * wf;
+        out[3] += static_cast<float>(x3[i]) * wf;
+    }
+#else
+    out[0] = simd_dot_u8_f32(x0, w, n);
+    out[1] = simd_dot_u8_f32(x1, w, n);
+    out[2] = simd_dot_u8_f32(x2, w, n);
+    out[3] = simd_dot_u8_f32(x3, w, n);
+#endif
+}
+
 static inline float simd_dot_f32(const float* a, const float* b, int n) {
 #if defined(__AVX512F__)
     __m512 acc = _mm512_setzero_ps();
@@ -786,6 +902,51 @@ static inline float simd_dot_f32(const float* a, const float* b, int n) {
     float sum = 0.0f;
     for (int i = 0; i < n; ++i) sum += a[i] * b[i];
     return sum;
+#endif
+}
+
+static inline void simd_dot4_f32(
+    const float* x0,
+    const float* x1,
+    const float* x2,
+    const float* x3,
+    const float* w,
+    int n,
+    float out[4]
+) {
+#if defined(__AVX2__) && defined(__FMA__)
+    __m256 a0 = _mm256_setzero_ps();
+    __m256 a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps();
+    __m256 a3 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 vw = _mm256_loadu_ps(w + i);
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(x0 + i), vw, a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(x1 + i), vw, a1);
+        a2 = _mm256_fmadd_ps(_mm256_loadu_ps(x2 + i), vw, a2);
+        a3 = _mm256_fmadd_ps(_mm256_loadu_ps(x3 + i), vw, a3);
+    }
+    __m128 s0 = _mm_add_ps(_mm256_castps256_ps128(a0), _mm256_extractf128_ps(a0, 1));
+    __m128 s1 = _mm_add_ps(_mm256_castps256_ps128(a1), _mm256_extractf128_ps(a1, 1));
+    __m128 s2 = _mm_add_ps(_mm256_castps256_ps128(a2), _mm256_extractf128_ps(a2, 1));
+    __m128 s3 = _mm_add_ps(_mm256_castps256_ps128(a3), _mm256_extractf128_ps(a3, 1));
+    __m128 h01 = _mm_hadd_ps(s0, s1);
+    __m128 h23 = _mm_hadd_ps(s2, s3);
+    __m128 sum = _mm_hadd_ps(h01, h23);
+    _mm_storeu_ps(out, sum);
+    for (; i < n; ++i) {
+        float wf = w[i];
+        out[0] += x0[i] * wf;
+        out[1] += x1[i] * wf;
+        out[2] += x2[i] * wf;
+        out[3] += x3[i] * wf;
+    }
+#else
+    out[0] = simd_dot_f32(x0, w, n);
+    out[1] = simd_dot_f32(x1, w, n);
+    out[2] = simd_dot_f32(x2, w, n);
+    out[3] = simd_dot_f32(x3, w, n);
 #endif
 }
 ";

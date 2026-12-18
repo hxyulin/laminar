@@ -362,6 +362,8 @@ kernel laminar_vision_upsample_add_u8(
     param out_w: i32,
     param ch: i32,
     param c_pad: i32,
+    param lat_row_base: i32,
+    param out_row_base: i32,
     param s_low_eff: f32,
     param s_lat_eff: f32,
 ) {
@@ -371,29 +373,60 @@ kernel laminar_vision_upsample_add_u8(
         let_int wy4 = select_idx(row == 0, 0, select_idx(row >= out_h - 1, 0, select_idx((row % 2) == 1, 1, 3)));
         let wy = float_idx(wy4) * 0.25;
         let iwy = 1.0 - wy;
+        let w_top = iwy * s_low_eff;
+        let w_bot = wy * s_low_eff;
+        let a00 = w_top * 0.75;
+        let a01 = w_top * 0.25;
+        let a10 = w_bot * 0.75;
+        let a11 = w_bot * 0.25;
         let_int low_r0 = y0 * in_w * c_pad;
         let_int low_r1 = y1 * in_w * c_pad;
-        let_int out_r = row * out_w * c_pad;
-        for ox in 0..out_w {
-            let_int x0 = select_idx(ox == 0, 0, select_idx(ox >= out_w - 1, in_w - 1, (ox - 1) / 2));
-            let_int x1 = select_idx(x0 + 1 < in_w, x0 + 1, in_w - 1);
-            let_int wx4 = select_idx(ox == 0, 0, select_idx(ox >= out_w - 1, 0, select_idx((ox % 2) == 1, 1, 3)));
-            let wx = float_idx(wx4) * 0.25;
-            let iwx = 1.0 - wx;
-            let w00 = iwy * iwx * s_low_eff;
-            let w01 = iwy * wx * s_low_eff;
-            let w10 = wy * iwx * s_low_eff;
-            let w11 = wy * wx * s_low_eff;
+        let_int lat_r = (row - lat_row_base) * out_w * c_pad;
+        let_int out_r = (row - out_row_base) * out_w * c_pad;
+        store_tile(
+            dst,
+            out_r,
+            fma(w_top, load_tile(low, low_r0),
+            fma(w_bot, load_tile(low, low_r1),
+                load_tile(lat, lat_r) * s_lat_eff)),
+        );
+        for ix in 0..(in_w - 1) {
+            let_int x0_off = ix * c_pad;
+            let_int x1_off = (ix + 1) * c_pad;
+            let_int ox_a = (ix * 2 + 1) * c_pad;
+            let_int ox_b = (ix * 2 + 2) * c_pad;
             store_tile(
                 dst,
-                out_r + ox * c_pad,
-                fma(w00, load_tile(low, low_r0 + x0 * c_pad),
-                fma(w01, load_tile(low, low_r0 + x1 * c_pad),
-                fma(w10, load_tile(low, low_r1 + x0 * c_pad),
-                fma(w11, load_tile(low, low_r1 + x1 * c_pad),
-                    load_tile(lat, out_r + ox * c_pad) * s_lat_eff)))),
+                out_r + ox_a,
+                fma(a00, load_tile(low, low_r0 + x0_off),
+                fma(a01, load_tile(low, low_r0 + x1_off),
+                fma(a10, load_tile(low, low_r1 + x0_off),
+                fma(a11, load_tile(low, low_r1 + x1_off),
+                    load_tile(lat, lat_r + ox_a) * s_lat_eff)))),
             );
-            if ch < c_pad {
+            store_tile(
+                dst,
+                out_r + ox_b,
+                fma(a01, load_tile(low, low_r0 + x0_off),
+                fma(a00, load_tile(low, low_r0 + x1_off),
+                fma(a11, load_tile(low, low_r1 + x0_off),
+                fma(a10, load_tile(low, low_r1 + x1_off),
+                    load_tile(lat, lat_r + ox_b) * s_lat_eff)))),
+            );
+        }
+        if out_w > 1 {
+            let_int last_in = (in_w - 1) * c_pad;
+            let_int last_out = (out_w - 1) * c_pad;
+            store_tile(
+                dst,
+                out_r + last_out,
+                fma(w_top, load_tile(low, low_r0 + last_in),
+                fma(w_bot, load_tile(low, low_r1 + last_in),
+                    load_tile(lat, lat_r + last_out) * s_lat_eff)),
+            );
+        }
+        if ch < c_pad {
+            for ox in 0..out_w {
                 for k in ch..c_pad {
                     store_scalar(dst, out_r + ox * c_pad + k, 0.0);
                 }
@@ -415,15 +448,19 @@ kernel laminar_vision_head_1x1_u8(
     param in_ch: i32,
     param in_c_pad: i32,
     param out_ch: i32,
+    param in_row_base: i32,
     param act_s: f32,
 ) {
     tile_program rows(rows = h, width = in_ch) {
         let_int hw = h * w_dim;
-        for ox in 0..w_dim {
-            let xv = load_tile(x, (row * w_dim + ox) * in_c_pad);
-            for oc in 0..out_ch {
-                let dot = reduce_sum(xv * load_tile(w, oc * in_ch));
-                store_scalar(dst, oc * hw + row * w_dim + ox, fma(dot, act_s, load_scalar(b, oc)));
+        let_int in_r = (row - in_row_base) * w_dim * in_c_pad;
+        for oc in 0..out_ch {
+            let bv = load_scalar(b, oc);
+            let_int w_off = oc * in_ch;
+            let_int dst_r = oc * hw + row * w_dim;
+            for ox in 0..w_dim {
+                let dot = reduce_sum(load_tile(x, in_r + ox * in_c_pad) * load_tile(w, w_off));
+                store_scalar(dst, dst_r + ox, fma(dot, act_s, bv));
             }
         }
     }
@@ -442,14 +479,18 @@ kernel laminar_vision_head_1x1_fp32(
     param in_ch: i32,
     param in_c_pad: i32,
     param out_ch: i32,
+    param in_row_base: i32,
 ) {
     tile_program rows(rows = h, width = in_ch) {
         let_int hw = h * w_dim;
-        for ox in 0..w_dim {
-            let xv = load_tile(x, (row * w_dim + ox) * in_c_pad);
-            for oc in 0..out_ch {
-                let dot = reduce_sum(xv * load_tile(w, oc * in_ch));
-                store_scalar(dst, oc * hw + row * w_dim + ox, load_scalar(b, oc) + dot);
+        let_int in_r = (row - in_row_base) * w_dim * in_c_pad;
+        for oc in 0..out_ch {
+            let bv = load_scalar(b, oc);
+            let_int w_off = oc * in_ch;
+            let_int dst_r = oc * hw + row * w_dim;
+            for ox in 0..w_dim {
+                let dot = reduce_sum(load_tile(x, in_r + ox * in_c_pad) * load_tile(w, w_off));
+                store_scalar(dst, dst_r + ox, bv + dot);
             }
         }
     }
@@ -1177,86 +1218,95 @@ static void run_bgr_stem_vnni_spec(const LaminarCpuOp& op, const HybridTaskCtx& 
     const int32_t tail_res = std::min(num_bands / 3, ctx.n_pcores * 2);
 
     const auto& xlut = get_x_lut_u8(src_w, lb_w, inv_sx);
-    const int32_t max_in_rows = (BAND_OY - 1) * STRIDE + KS;
-    const size_t need_bytes = static_cast<size_t>(max_in_rows) * row_stride_b;
 
-    parallel_for_hybrid(ctx, num_bands, 1, tail_res, use_ecores, [&](int32_t b_lo, int32_t b_hi) {
+    auto run_oy_range = [&](int32_t oy0, int32_t oy1, int32_t out_row_base) {
+        if (oy1 <= oy0) return;
+        const int32_t iy_start = oy0 * STRIDE - pad;
+        const int32_t n_in_rows = (oy1 - 1 - oy0) * STRIDE + KS;
+        const size_t need_bytes = static_cast<size_t>(n_in_rows) * row_stride_b;
         thread_local std::vector<uint8_t> band_rgb0;
         if (band_rgb0.size() < need_bytes) band_rgb0.resize(need_bytes);
-        for (int32_t bi = b_lo; bi < b_hi; ++bi) {
-            const int32_t oy0 = bi * BAND_OY;
-            const int32_t oy1 = std::min(out_h, oy0 + BAND_OY);
-            const int32_t iy_start = oy0 * STRIDE - pad;
-            const int32_t n_in_rows = (oy1 - 1 - oy0) * STRIDE + KS;
 
-            // Step A: Resize each unique input row in this band ONCE into private L2 RGB0 buffer!
-            for (int32_t r = 0; r < n_in_rows; ++r) {
-                sample_letterbox_row_rgb0_u8(
-                    op.in_ptr, src_h, src_w, dst_h, dst_w, lb_h, lb_w,
-                    iy_start + r, inv_sy, pad_val, pad, PAD_R, xlut,
-                    band_rgb0.data() + static_cast<size_t>(r) * row_stride_b
-                );
+        // Step A: Resize each unique input row in this strip ONCE into private L2 RGB0 buffer!
+        for (int32_t r = 0; r < n_in_rows; ++r) {
+            sample_letterbox_row_rgb0_u8(
+                op.in_ptr, src_h, src_w, dst_h, dst_w, lb_h, lb_w,
+                iy_start + r, inv_sy, pad_val, pad, PAD_R, xlut,
+                band_rgb0.data() + static_cast<size_t>(r) * row_stride_b
+            );
+        }
+
+        // Step B: Hardware AVX-VNNI vpdpbusd Stem Conv (zero border branches, 0 YMM spills!)
+        for (int32_t ob = 0; ob < oc16; ++ob) {
+            const int8_t* __restrict__ wb = w_all + static_cast<size_t>(ob) * KK * 64;
+            alignas(32) float esc[16];
+            alignas(32) float eb[16];
+            for (int32_t l = 0; l < 16; ++l) {
+                const int32_t c = ob * 16 + l;
+                esc[l] = (c < out_ch) ? (sc_all[c] * inv_out_s) : 0.0f;
+                eb[l] = (c < out_ch) ? (b_all[c] * inv_out_s) : 0.0f;
             }
+            const bool full16 = (ob * 16 + 16 <= out_ch);
+            const bool exact8 = (!full16 && ob * 16 + 8 == out_ch);
+            alignas(16) uint8_t mask_arr[16];
+            if (!full16 && !exact8) {
+                for (int32_t l = 0; l < 16; ++l) mask_arr[l] = (ob * 16 + l < out_ch) ? 0xFFu : 0x00u;
+            }
+            const __m128i ch_mask = (!full16 && !exact8)
+                ? _mm_load_si128(reinterpret_cast<const __m128i*>(mask_arr))
+                : _mm_set1_epi8(-1);
 
-            // Step B: Hardware AVX-VNNI vpdpbusd Stem Conv (zero border branches, 0 YMM spills!)
-            for (int32_t ob = 0; ob < oc16; ++ob) {
-                const int8_t* __restrict__ wb = w_all + static_cast<size_t>(ob) * KK * 64;
-                alignas(32) float esc[16];
-                alignas(32) float eb[16];
-                for (int32_t l = 0; l < 16; ++l) {
-                    const int32_t c = ob * 16 + l;
-                    esc[l] = (c < out_ch) ? (sc_all[c] * inv_out_s) : 0.0f;
-                    eb[l] = (c < out_ch) ? (b_all[c] * inv_out_s) : 0.0f;
-                }
-                const bool full16 = (ob * 16 + 16 <= out_ch);
-                const bool exact8 = (!full16 && ob * 16 + 8 == out_ch);
-                alignas(16) uint8_t mask_arr[16];
-                if (!full16 && !exact8) {
-                    for (int32_t l = 0; l < 16; ++l) mask_arr[l] = (ob * 16 + l < out_ch) ? 0xFFu : 0x00u;
-                }
-                const __m128i ch_mask = (!full16 && !exact8)
-                    ? _mm_load_si128(reinterpret_cast<const __m128i*>(mask_arr))
-                    : _mm_set1_epi8(-1);
-
-                for (int32_t oy = oy0; oy < oy1; ++oy) {
-                    uint8_t* __restrict__ out_row = out_all + static_cast<size_t>(oy) * out_w * out_c_pad + ob * 16;
-                    const uint8_t* __restrict__ rbase = band_rgb0.data() + static_cast<size_t>((oy - oy0) * STRIDE) * row_stride_b;
-                    if (full16) {
-                        stem_vnni_micro_row_16x6<KS, STRIDE>(rbase, row_stride_b, out_w, out_c_pad, wb, esc, eb, out_row);
-                    } else if (exact8) {
-                        for (int32_t ox = 0; ox < out_w; ++ox) {
-                            __m256i a0 = _mm256_setzero_si256();
-                            const size_t x0_b = static_cast<size_t>(ox * STRIDE) * 4;
-                            const int8_t* __restrict__ wp = wb;
-                            for (int32_t ky = 0; ky < KS; ++ky) {
-                                const uint8_t* __restrict__ rp = rbase + static_cast<size_t>(ky) * row_stride_b + x0_b;
-                                for (int32_t kx = 0; kx < KS; ++kx) {
-                                    __m256i x = broadcast_u8x4(rp + kx * 4);
-                                    a0 = vnni_dpbusd(a0, x, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp)));
-                                    wp += 64;
-                                }
+            for (int32_t oy = oy0; oy < oy1; ++oy) {
+                uint8_t* __restrict__ out_row = out_all + static_cast<size_t>(oy - out_row_base) * out_w * out_c_pad + ob * 16;
+                const uint8_t* __restrict__ rbase = band_rgb0.data() + static_cast<size_t>((oy - oy0) * STRIDE) * row_stride_b;
+                if (full16) {
+                    stem_vnni_micro_row_16x6<KS, STRIDE>(rbase, row_stride_b, out_w, out_c_pad, wb, esc, eb, out_row);
+                } else if (exact8) {
+                    for (int32_t ox = 0; ox < out_w; ++ox) {
+                        __m256i a0 = _mm256_setzero_si256();
+                        const size_t x0_b = static_cast<size_t>(ox * STRIDE) * 4;
+                        const int8_t* __restrict__ wp = wb;
+                        for (int32_t ky = 0; ky < KS; ++ky) {
+                            const uint8_t* __restrict__ rp = rbase + static_cast<size_t>(ky) * row_stride_b + x0_b;
+                            for (int32_t kx = 0; kx < KS; ++kx) {
+                                __m256i x = broadcast_u8x4(rp + kx * 4);
+                                a0 = vnni_dpbusd(a0, x, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp)));
+                                wp += 64;
                             }
-                            epilogue_store_8u8_fast<false>(a0, esc, eb, 0.0f, nullptr, out_row + static_cast<size_t>(ox) * out_c_pad);
                         }
-                    } else {
-                        for (int32_t ox = 0; ox < out_w; ++ox) {
-                            __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
-                            const size_t x0_b = static_cast<size_t>(ox * STRIDE) * 4;
-                            const int8_t* __restrict__ wp = wb;
-                            for (int32_t ky = 0; ky < KS; ++ky) {
-                                const uint8_t* __restrict__ rp = rbase + static_cast<size_t>(ky) * row_stride_b + x0_b;
-                                for (int32_t kx = 0; kx < KS; ++kx) {
-                                    __m256i x = broadcast_u8x4(rp + kx * 4);
-                                    a0 = vnni_dpbusd(a0, x, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp)));
-                                    a1 = vnni_dpbusd(a1, x, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp + 32)));
-                                    wp += 64;
-                                }
+                        epilogue_store_8u8_fast<false>(a0, esc, eb, 0.0f, nullptr, out_row + static_cast<size_t>(ox) * out_c_pad);
+                    }
+                } else {
+                    for (int32_t ox = 0; ox < out_w; ++ox) {
+                        __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
+                        const size_t x0_b = static_cast<size_t>(ox * STRIDE) * 4;
+                        const int8_t* __restrict__ wp = wb;
+                        for (int32_t ky = 0; ky < KS; ++ky) {
+                            const uint8_t* __restrict__ rp = rbase + static_cast<size_t>(ky) * row_stride_b + x0_b;
+                            for (int32_t kx = 0; kx < KS; ++kx) {
+                                __m256i x = broadcast_u8x4(rp + kx * 4);
+                                a0 = vnni_dpbusd(a0, x, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp)));
+                                a1 = vnni_dpbusd(a1, x, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp + 32)));
+                                wp += 64;
                             }
-                            epilogue_store_16u8_fast<false, true>(a0, a1, esc, eb, 0.0f, nullptr, ch_mask, out_row + static_cast<size_t>(ox) * out_c_pad);
                         }
+                        epilogue_store_16u8_fast<false, true>(a0, a1, esc, eb, 0.0f, nullptr, ch_mask, out_row + static_cast<size_t>(ox) * out_c_pad);
                     }
                 }
             }
+        }
+    };
+
+    if (tl_row_slice.row_lo >= 0) {
+        run_oy_range(tl_row_slice.row_lo, std::min(tl_row_slice.row_hi, out_h), tl_row_slice.out_row_base);
+        return;
+    }
+
+    parallel_for_hybrid(ctx, num_bands, 1, tail_res, use_ecores, [&](int32_t b_lo, int32_t b_hi) {
+        for (int32_t bi = b_lo; bi < b_hi; ++bi) {
+            const int32_t oy0 = bi * BAND_OY;
+            const int32_t oy1 = std::min(out_h, oy0 + BAND_OY);
+            run_oy_range(oy0, oy1, 0);
         }
     });
 }
@@ -1300,7 +1350,8 @@ static void run_bgr_letterbox_stem_vnni(const LaminarCpuOp& op, const HybridTask
     const auto& xlut = get_x_lut_u8(src_w, lb_w, inv_sx);
     const size_t need = static_cast<size_t>(ks) * row_stride_b;
 
-    parallel_for_hybrid(ctx, out_h, 2, ctx.n_pcores * 2, use_ecores, [&](int32_t y_lo, int32_t y_hi) {
+    const int32_t fb_out_rb = (tl_row_slice.row_lo >= 0) ? tl_row_slice.out_row_base : 0;
+    auto run_fb_rows = [&](int32_t y_lo, int32_t y_hi) {
         thread_local std::vector<uint8_t> row_buf;
         if (row_buf.size() < need) row_buf.resize(need);
         for (int32_t oy = y_lo; oy < y_hi; ++oy) {
@@ -1311,7 +1362,7 @@ static void run_bgr_letterbox_stem_vnni(const LaminarCpuOp& op, const HybridTask
                     row_buf.data() + static_cast<size_t>(ky) * row_stride_b
                 );
             }
-            uint8_t* out_row = out_all + static_cast<size_t>(oy) * out_w * out_c_pad;
+            uint8_t* out_row = out_all + static_cast<size_t>(oy - fb_out_rb) * out_w * out_c_pad;
             for (int32_t ob = 0; ob < oc16; ++ob) {
                 const int8_t* wb = w_all + static_cast<size_t>(ob) * kk * 64;
                 for (int32_t ox = 0; ox < out_w; ++ox) {
@@ -1345,7 +1396,12 @@ static void run_bgr_letterbox_stem_vnni(const LaminarCpuOp& op, const HybridTask
                 }
             }
         }
-    });
+    };
+    if (tl_row_slice.row_lo >= 0) {
+        run_fb_rows(tl_row_slice.row_lo, std::min(tl_row_slice.row_hi, out_h));
+        return;
+    }
+    parallel_for_hybrid(ctx, out_h, 2, ctx.n_pcores * 2, use_ecores, run_fb_rows);
 }
 
 static inline void sample_letterbox_row_f32(
@@ -2086,9 +2142,12 @@ static void run_upsample_add_fp32(const LaminarCpuOp& op, const HybridTaskCtx& c
 
 static void run_upsample_add_u8(const LaminarCpuOp& op, const HybridTaskCtx& /*ctx*/, bool /*use_ecores*/) {
     const int32_t c_pad = pad_up(op.in_ch, 8);
+    const int32_t lat_rb = (tl_row_slice.row_lo >= 0) ? tl_row_slice.in_row_base : 0;
+    const int32_t out_rb = (tl_row_slice.row_lo >= 0) ? tl_row_slice.out_row_base : 0;
     laminar_vision_upsample_add_u8(
         op.in_ptr, op.res_ptr, op.out_ptr,
         op.in_h, op.in_w, op.out_h, op.out_w, op.in_ch, c_pad,
+        lat_rb, out_rb,
         op.scale0 * op.scale2, op.scale1 * op.scale2
     );
 }
@@ -2099,17 +2158,18 @@ static void run_upsample_add_u8(const LaminarCpuOp& op, const HybridTaskCtx& /*c
 
 static void run_head_1x1(const LaminarCpuOp& op, bool in_u8, const HybridTaskCtx& /*ctx*/, bool /*use_ecores*/) {
     const int32_t in_c_pad = pad_up(op.in_ch, 8);
+    const int32_t in_rb = (tl_row_slice.row_lo >= 0) ? tl_row_slice.in_row_base : 0;
     const float* w_oihw = reinterpret_cast<const float*>(op.w_ptr);
     float* out_nchw = reinterpret_cast<float*>(op.out_ptr);
     if (in_u8) {
         laminar_vision_head_1x1_u8(
             op.in_ptr, w_oihw, op.b_ptr, out_nchw,
-            op.in_h, op.in_w, op.in_ch, in_c_pad, op.out_ch, op.scale0
+            op.in_h, op.in_w, op.in_ch, in_c_pad, op.out_ch, in_rb, op.scale0
         );
     } else {
         laminar_vision_head_1x1_fp32(
             reinterpret_cast<const float*>(op.in_ptr), w_oihw, op.b_ptr, out_nchw,
-            op.in_h, op.in_w, op.in_ch, in_c_pad, op.out_ch
+            op.in_h, op.in_w, op.in_ch, in_c_pad, op.out_ch, in_rb
         );
     }
 }
@@ -2412,6 +2472,232 @@ static void exec_op_trampoline(const void* arg) {
     exec_op_dispatch(op, *tl_active_graph_ctx, tl_active_graph_use_ecores);
 }
 
+// ============================================================================
+// Vertical oy-Strip Cross-Layer Fusion Engine (L1d/L2 Resident Multi-Op Chains)
+// ============================================================================
+
+enum FusedChainKind : int32_t {
+    FUSED_STEM_CONV3X3_S2 = 1,       // BgrLetterboxStemVnniU8 -> Conv2dVnniU8 (3x3 s=2)
+    FUSED_CONV_TO_1X1 = 2,           // Conv2dVnniU8 -> Conv2dVnniU8 (1x1 s=1, zero halo)
+    FUSED_CONV_TO_HEAD_U8 = 3,       // Conv2dVnniU8 -> Head1x1U8 (zero halo)
+    FUSED_CONV1X1_UPSAMPLE_U8 = 4,   // Conv2dVnniU8 (1x1) -> UpsampleAddU8 (zero halo)
+    FUSED_FPN_4OP_CHAIN = 5,         // Conv1x1 -> UpsampleAddU8 -> Conv3x3 s=1 -> Head1x1U8
+};
+
+struct FusedChainDesc {
+    FusedChainKind kind;
+    const LaminarCpuOp* op0;
+    const LaminarCpuOp* op1;
+    const LaminarCpuOp* op2;
+    const LaminarCpuOp* op3;
+};
+
+static bool is_vnni_lam_eligible(const LaminarCpuOp& op) {
+    if (op.kind != OP_CONV2D_VNNI_U8 || op.batch != 1) return false;
+    if ((op.in_ch & 7) != 0 || (op.out_ch & 7) != 0) return false;
+    const bool k1s1 = (op.kernel_size == 1 && op.stride == 1 && op.pad == 0);
+    const bool k3s1 = (op.kernel_size == 3 && op.stride == 1 && op.pad == 1);
+    const bool k3s2 = (op.kernel_size == 3 && op.stride == 2 && op.pad == 1);
+    return k1s1 || k3s1 || k3s2;
+}
+
+static bool buf_unused_outside_chain(
+    const LaminarCpuOp* ops,
+    int32_t num_ops,
+    const uint8_t* ptr,
+    int32_t chain_end_inclusive
+) {
+    if (!ptr) return false;
+    for (int32_t j = chain_end_inclusive + 1; j < num_ops; ++j) {
+        if (ops[j].in_ptr == ptr || ops[j].res_ptr == ptr || ops[j].out_ptr == ptr) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void exec_fused_chain_trampoline(const void* arg) {
+    const FusedChainDesc& d = *static_cast<const FusedChainDesc*>(arg);
+    const HybridTaskCtx& ctx = *tl_active_graph_ctx;
+    const bool use_e = tl_active_graph_use_ecores;
+
+    switch (d.kind) {
+        case FUSED_STEM_CONV3X3_S2: {
+            const LaminarCpuOp& stem = *d.op0;
+            const LaminarCpuOp& conv = *d.op1;
+            const int32_t out_h = conv.out_h;
+            const size_t mid_row_b = static_cast<size_t>(stem.out_w) * static_cast<size_t>(pad_up(stem.out_ch, 8));
+            constexpr int32_t kStrip = 4;
+            const int32_t n_strips = (out_h + kStrip - 1) / kStrip;
+            const int32_t p_chunk = (n_strips >= 24) ? 2 : 1;
+            const int32_t e_tail = std::min(n_strips / 2, std::max(8, ctx.n_pcores * 3));
+            parallel_for_hybrid(ctx, n_strips, p_chunk, e_tail, use_e, [&](int32_t s_lo, int32_t s_hi) {
+                const int32_t y_lo = s_lo * kStrip;
+                const int32_t y_hi = std::min(out_h, s_hi * kStrip);
+                const int32_t in_lo = std::max(0, y_lo * conv.stride - conv.pad);
+                const int32_t in_hi = std::min(stem.out_h, (y_hi - 1) * conv.stride + conv.kernel_size - conv.pad);
+                const size_t need = static_cast<size_t>(std::max(1, in_hi - in_lo)) * mid_row_b;
+                thread_local std::vector<uint8_t> strip_buf;
+                if (strip_buf.size() < need) strip_buf.resize(need);
+                LaminarCpuOp s_op = stem;
+                s_op.out_ptr = strip_buf.data();
+                {
+                    RowSliceGuard sg(in_lo, in_hi, 0, in_lo);
+                    run_bgr_letterbox_stem_vnni(s_op, ctx, false);
+                }
+                LaminarCpuOp c_op = conv;
+                c_op.in_ptr = strip_buf.data();
+                {
+                    RowSliceGuard cg(y_lo, y_hi, in_lo, 0);
+                    run_conv2d_vnni_u8(c_op, ctx, false);
+                }
+            });
+            break;
+        }
+        case FUSED_CONV_TO_1X1: {
+            const LaminarCpuOp& c0 = *d.op0;
+            const LaminarCpuOp& c1 = *d.op1;
+            const int32_t out_h = c0.out_h;
+            const size_t mid_row_b = static_cast<size_t>(c0.out_w) * static_cast<size_t>(c0.out_ch);
+            const int32_t p_chunk = (out_h >= 96) ? 4 : 3;
+            parallel_for_hybrid(ctx, out_h, p_chunk, std::min(out_h / 3, 20), use_e, [&](int32_t y_lo, int32_t y_hi) {
+                const size_t need = static_cast<size_t>(y_hi - y_lo) * mid_row_b;
+                alignas(32) uint8_t stk_buf[24576];
+                thread_local std::vector<uint8_t> heap_buf;
+                uint8_t* mid_ptr = (need <= sizeof(stk_buf)) ? stk_buf : (heap_buf.size() < need ? (heap_buf.resize(need), heap_buf.data()) : heap_buf.data());
+                LaminarCpuOp op_a = c0;
+                op_a.out_ptr = mid_ptr;
+                {
+                    RowSliceGuard ag(y_lo, y_hi, 0, y_lo);
+                    run_conv2d_vnni_u8(op_a, ctx, false);
+                }
+                LaminarCpuOp op_b = c1;
+                op_b.in_ptr = mid_ptr;
+                {
+                    RowSliceGuard bg(y_lo, y_hi, y_lo, 0);
+                    run_conv2d_vnni_u8(op_b, ctx, false);
+                }
+            });
+            break;
+        }
+        case FUSED_CONV_TO_HEAD_U8: {
+            const LaminarCpuOp& c0 = *d.op0;
+            const LaminarCpuOp& hd = *d.op1;
+            const int32_t out_h = c0.out_h;
+            const size_t mid_row_b = static_cast<size_t>(c0.out_w) * static_cast<size_t>(c0.out_ch);
+            const int32_t p_chunk = (out_h >= 96) ? 4 : 2;
+            parallel_for_hybrid(ctx, out_h, p_chunk, std::min(out_h / 3, 16), use_e, [&](int32_t y_lo, int32_t y_hi) {
+                const size_t need = static_cast<size_t>(y_hi - y_lo) * mid_row_b;
+                alignas(32) uint8_t stk_buf[24576];
+                thread_local std::vector<uint8_t> heap_buf;
+                uint8_t* mid_ptr = (need <= sizeof(stk_buf)) ? stk_buf : (heap_buf.size() < need ? (heap_buf.resize(need), heap_buf.data()) : heap_buf.data());
+                LaminarCpuOp op_a = c0;
+                op_a.out_ptr = mid_ptr;
+                {
+                    RowSliceGuard ag(y_lo, y_hi, 0, y_lo);
+                    run_conv2d_vnni_u8(op_a, ctx, false);
+                }
+                LaminarCpuOp op_b = hd;
+                op_b.in_ptr = mid_ptr;
+                {
+                    RowSliceGuard bg(y_lo, y_hi, y_lo, 0);
+                    run_head_1x1(op_b, true, ctx, false);
+                }
+            });
+            break;
+        }
+        case FUSED_CONV1X1_UPSAMPLE_U8: {
+            const LaminarCpuOp& c0 = *d.op0;
+            const LaminarCpuOp& up = *d.op1;
+            const int32_t out_h = c0.out_h;
+            const size_t mid_row_b = static_cast<size_t>(c0.out_w) * static_cast<size_t>(c0.out_ch);
+            const int32_t p_chunk = (out_h >= 96) ? 4 : 2;
+            parallel_for_hybrid(ctx, out_h, p_chunk, std::min(out_h / 3, 16), use_e, [&](int32_t y_lo, int32_t y_hi) {
+                const size_t need = static_cast<size_t>(y_hi - y_lo) * mid_row_b;
+                alignas(32) uint8_t stk_buf[24576];
+                thread_local std::vector<uint8_t> heap_buf;
+                uint8_t* mid_ptr = (need <= sizeof(stk_buf)) ? stk_buf : (heap_buf.size() < need ? (heap_buf.resize(need), heap_buf.data()) : heap_buf.data());
+                LaminarCpuOp op_a = c0;
+                op_a.out_ptr = mid_ptr;
+                {
+                    RowSliceGuard ag(y_lo, y_hi, 0, y_lo);
+                    run_conv2d_vnni_u8(op_a, ctx, false);
+                }
+                LaminarCpuOp op_b = up;
+                op_b.res_ptr = mid_ptr;
+                {
+                    RowSliceGuard bg(y_lo, y_hi, y_lo, 0);
+                    run_upsample_add_u8(op_b, ctx, false);
+                }
+            });
+            break;
+        }
+        case FUSED_FPN_4OP_CHAIN: {
+            const LaminarCpuOp& lat_c = *d.op0;
+            const LaminarCpuOp& up_op = *d.op1;
+            const LaminarCpuOp& sm_c  = *d.op2;
+            const LaminarCpuOp& hd_op = *d.op3;
+            const int32_t out_h = sm_c.out_h;
+            const size_t row_b = static_cast<size_t>(sm_c.out_w) * static_cast<size_t>(sm_c.out_ch);
+            constexpr int32_t kStrip = 4;
+            const int32_t n_strips = (out_h + kStrip - 1) / kStrip;
+            const int32_t p_chunk = (n_strips >= 24) ? 2 : 1;
+            const int32_t e_tail = std::min(n_strips / 2, std::max(8, ctx.n_pcores * 3));
+            parallel_for_hybrid(ctx, n_strips, p_chunk, e_tail, use_e, [&](int32_t s_lo, int32_t s_hi) {
+                const int32_t y_lo = s_lo * kStrip;
+                const int32_t y_hi = std::min(out_h, s_hi * kStrip);
+                const int32_t in_lo = std::max(0, y_lo - 1);
+                const int32_t in_hi = std::min(out_h, y_hi + 1);
+                const size_t strip_mid_bytes = static_cast<size_t>(in_hi - in_lo) * row_b;
+                thread_local std::vector<uint8_t> strip_mid;
+                if (strip_mid.size() < strip_mid_bytes) strip_mid.resize(strip_mid_bytes);
+
+                // Stages 1+2 fused in 3-row L1d micro-strips (~15 KB stack buffer, zero L2 spill):
+                alignas(32) uint8_t l1_tmp[24576];
+                thread_local std::vector<uint8_t> l1_heap;
+                const size_t micro3_b = 3 * row_b;
+                uint8_t* l1_ptr = (micro3_b <= sizeof(l1_tmp))
+                    ? l1_tmp
+                    : (l1_heap.size() < micro3_b ? (l1_heap.resize(micro3_b), l1_heap.data()) : l1_heap.data());
+                for (int32_t r0 = in_lo; r0 < in_hi; r0 += 3) {
+                    const int32_t r1 = std::min(in_hi, r0 + 3);
+                    LaminarCpuOp s1 = lat_c;
+                    s1.out_ptr = l1_ptr;
+                    {
+                        RowSliceGuard g1(r0, r1, 0, r0);
+                        run_conv2d_vnni_u8(s1, ctx, false);
+                    }
+                    LaminarCpuOp s2 = up_op;
+                    s2.res_ptr = l1_ptr;
+                    s2.out_ptr = strip_mid.data();
+                    {
+                        RowSliceGuard g2(r0, r1, r0, in_lo);
+                        run_upsample_add_u8(s2, ctx, false);
+                    }
+                }
+                // Stages 3+4 fused in 2-row L1d micro-strips (~10 KB stack buffer):
+                for (int32_t r0 = y_lo; r0 < y_hi; r0 += 2) {
+                    const int32_t r1 = std::min(y_hi, r0 + 2);
+                    LaminarCpuOp s3 = sm_c;
+                    s3.in_ptr = strip_mid.data();
+                    s3.out_ptr = l1_ptr;
+                    {
+                        RowSliceGuard g3(r0, r1, in_lo, r0);
+                        run_conv2d_vnni_u8(s3, ctx, false);
+                    }
+                    LaminarCpuOp s4 = hd_op;
+                    s4.in_ptr = l1_ptr;
+                    {
+                        RowSliceGuard g4(r0, r1, r0, 0);
+                        run_head_1x1(s4, true, ctx, false);
+                    }
+                }
+            });
+            break;
+        }
+    }
+}
+
 extern "C" void laminar_cpu_vision_run_graph(
     const LaminarCpuOp* ops,
     int32_t num_ops,
@@ -2432,22 +2718,130 @@ extern "C" void laminar_cpu_vision_run_graph(
         return;
     }
     LaminarCpuBundleOp bundle_ops[KernelHybridPool::MAX_GRAPH_OPS];
+    FusedChainDesc fused_descs[KernelHybridPool::MAX_GRAPH_OPS];
+    int32_t n_fused_descs = 0;
     bool all_batch_indep = (ops[0].batch >= 2);
     int32_t common_batch = ops[0].batch;
     for (int32_t i = 0; i < num_ops; ++i) {
         if (all_batch_indep && (!is_batch_independent_op(ops[i].kind) || ops[i].batch != common_batch)) {
             all_batch_indep = false;
         }
-        bundle_ops[i].fn = &exec_op_trampoline;
-        bundle_ops[i].args = &ops[i];
-        bundle_ops[i].use_ecores = op_should_use_ecores(ops[i], n_pcores, n_active) ? 1 : 0;
-        bundle_ops[i].pad = 0;
     }
     if (all_batch_indep && common_batch >= n_pcores) {
+        for (int32_t i = 0; i < num_ops; ++i) {
+            bundle_ops[i].fn = &exec_op_trampoline;
+            bundle_ops[i].args = &ops[i];
+            bundle_ops[i].use_ecores = op_should_use_ecores(ops[i], n_pcores, n_active) ? 1 : 0;
+            bundle_ops[i].pad = 0;
+        }
         pool.run_batch_graph(bundle_ops, num_ops, common_batch, num_threads);
-    } else {
-        pool.run_graph(bundle_ops, num_ops, num_threads);
+        return;
     }
+
+    // Automatic liveness-checked Vertical oy-Strip Cross-Layer Fusion Planner for batch==1 graphs
+    int32_t n_bundle = 0;
+    int32_t i = 0;
+    while (i < num_ops) {
+        // Pattern 1: 4-op FPN Super-Fusion: Conv1x1 -> UpsampleAddU8 -> Conv3x3 s=1 -> Head1x1U8
+        if (i + 3 < num_ops
+            && is_vnni_lam_eligible(ops[i]) && ops[i].kernel_size == 1 && ops[i].stride == 1 && !ops[i].has_residual
+            && ops[i + 1].kind == OP_UPSAMPLE_ADD_U8 && ops[i + 1].batch == 1
+            && ops[i + 1].res_ptr == ops[i].out_ptr && ops[i + 1].out_h == ops[i].out_h && ops[i + 1].out_w == ops[i].out_w && ops[i + 1].in_ch == ops[i].out_ch
+            && is_vnni_lam_eligible(ops[i + 2]) && ops[i + 2].kernel_size == 3 && ops[i + 2].stride == 1 && ops[i + 2].pad == 1 && !ops[i + 2].has_residual
+            && ops[i + 2].in_ptr == ops[i + 1].out_ptr && ops[i + 2].in_h == ops[i + 1].out_h && ops[i + 2].in_w == ops[i + 1].out_w && ops[i + 2].in_ch == ops[i + 1].out_ch
+            && ops[i + 3].kind == OP_HEAD_1X1_U8 && ops[i + 3].batch == 1
+            && ops[i + 3].in_ptr == ops[i + 2].out_ptr && ops[i + 3].in_h == ops[i + 2].out_h && ops[i + 3].in_w == ops[i + 2].out_w && ops[i + 3].in_ch == ops[i + 2].out_ch
+            && buf_unused_outside_chain(ops, num_ops, ops[i].out_ptr, i + 3)
+            && buf_unused_outside_chain(ops, num_ops, ops[i + 1].out_ptr, i + 3)
+            && buf_unused_outside_chain(ops, num_ops, ops[i + 2].out_ptr, i + 3)
+        ) {
+            FusedChainDesc& fd = fused_descs[n_fused_descs++];
+            fd = FusedChainDesc{FUSED_FPN_4OP_CHAIN, &ops[i], &ops[i + 1], &ops[i + 2], &ops[i + 3]};
+            bundle_ops[n_bundle].fn = &exec_fused_chain_trampoline;
+            bundle_ops[n_bundle].args = &fd;
+            bundle_ops[n_bundle].use_ecores = op_should_use_ecores(ops[i + 2], n_pcores, n_active) ? 1 : 0;
+            bundle_ops[n_bundle].pad = 0;
+            ++n_bundle;
+            i += 4;
+            continue;
+        }
+        // Pattern 2: BgrLetterboxStemVnniU8 -> Conv2dVnniU8 (3x3 s=2)
+        if (i + 1 < num_ops
+            && ops[i].kind == OP_BGR_LETTERBOX_STEM_VNNI_U8 && ops[i].batch == 1
+            && (ops[i].out_ch & 7) == 0
+            && is_vnni_lam_eligible(ops[i + 1]) && ops[i + 1].kernel_size == 3 && ops[i + 1].stride == 2 && !ops[i + 1].has_residual
+            && ops[i + 1].in_ptr == ops[i].out_ptr && ops[i + 1].in_h == ops[i].out_h && ops[i + 1].in_w == ops[i].out_w && ops[i + 1].in_ch == ops[i].out_ch
+            && buf_unused_outside_chain(ops, num_ops, ops[i].out_ptr, i + 1)
+        ) {
+            FusedChainDesc& fd = fused_descs[n_fused_descs++];
+            fd = FusedChainDesc{FUSED_STEM_CONV3X3_S2, &ops[i], &ops[i + 1], nullptr, nullptr};
+            bundle_ops[n_bundle].fn = &exec_fused_chain_trampoline;
+            bundle_ops[n_bundle].args = &fd;
+            bundle_ops[n_bundle].use_ecores = (op_should_use_ecores(ops[i], n_pcores, n_active) || op_should_use_ecores(ops[i + 1], n_pcores, n_active)) ? 1 : 0;
+            bundle_ops[n_bundle].pad = 0;
+            ++n_bundle;
+            i += 2;
+            continue;
+        }
+        // Pattern 3: Conv2dVnniU8 -> Conv2dVnniU8 (1x1 s=1, zero halo)
+        if (i + 1 < num_ops
+            && is_vnni_lam_eligible(ops[i])
+            && is_vnni_lam_eligible(ops[i + 1]) && ops[i + 1].kernel_size == 1 && ops[i + 1].stride == 1 && !ops[i + 1].has_residual
+            && ops[i + 1].in_ptr == ops[i].out_ptr && ops[i + 1].in_h == ops[i].out_h && ops[i + 1].in_w == ops[i].out_w && ops[i + 1].in_ch == ops[i].out_ch
+            && buf_unused_outside_chain(ops, num_ops, ops[i].out_ptr, i + 1)
+        ) {
+            FusedChainDesc& fd = fused_descs[n_fused_descs++];
+            fd = FusedChainDesc{FUSED_CONV_TO_1X1, &ops[i], &ops[i + 1], nullptr, nullptr};
+            bundle_ops[n_bundle].fn = &exec_fused_chain_trampoline;
+            bundle_ops[n_bundle].args = &fd;
+            bundle_ops[n_bundle].use_ecores = op_should_use_ecores(ops[i], n_pcores, n_active) ? 1 : 0;
+            bundle_ops[n_bundle].pad = 0;
+            ++n_bundle;
+            i += 2;
+            continue;
+        }
+        // Pattern 4: Conv2dVnniU8 -> Head1x1U8 (zero halo)
+        if (i + 1 < num_ops
+            && is_vnni_lam_eligible(ops[i])
+            && ops[i + 1].kind == OP_HEAD_1X1_U8 && ops[i + 1].batch == 1
+            && ops[i + 1].in_ptr == ops[i].out_ptr && ops[i + 1].in_h == ops[i].out_h && ops[i + 1].in_w == ops[i].out_w && ops[i + 1].in_ch == ops[i].out_ch
+            && buf_unused_outside_chain(ops, num_ops, ops[i].out_ptr, i + 1)
+        ) {
+            FusedChainDesc& fd = fused_descs[n_fused_descs++];
+            fd = FusedChainDesc{FUSED_CONV_TO_HEAD_U8, &ops[i], &ops[i + 1], nullptr, nullptr};
+            bundle_ops[n_bundle].fn = &exec_fused_chain_trampoline;
+            bundle_ops[n_bundle].args = &fd;
+            bundle_ops[n_bundle].use_ecores = op_should_use_ecores(ops[i], n_pcores, n_active) ? 1 : 0;
+            bundle_ops[n_bundle].pad = 0;
+            ++n_bundle;
+            i += 2;
+            continue;
+        }
+        // Pattern 5: Conv2dVnniU8 (1x1) -> UpsampleAddU8 (zero halo)
+        if (i + 1 < num_ops
+            && is_vnni_lam_eligible(ops[i]) && ops[i].kernel_size == 1 && ops[i].stride == 1 && !ops[i].has_residual
+            && ops[i + 1].kind == OP_UPSAMPLE_ADD_U8 && ops[i + 1].batch == 1
+            && ops[i + 1].res_ptr == ops[i].out_ptr && ops[i + 1].out_h == ops[i].out_h && ops[i + 1].out_w == ops[i].out_w && ops[i + 1].in_ch == ops[i].out_ch
+            && buf_unused_outside_chain(ops, num_ops, ops[i].out_ptr, i + 1)
+        ) {
+            FusedChainDesc& fd = fused_descs[n_fused_descs++];
+            fd = FusedChainDesc{FUSED_CONV1X1_UPSAMPLE_U8, &ops[i], &ops[i + 1], nullptr, nullptr};
+            bundle_ops[n_bundle].fn = &exec_fused_chain_trampoline;
+            bundle_ops[n_bundle].args = &fd;
+            bundle_ops[n_bundle].use_ecores = op_should_use_ecores(ops[i], n_pcores, n_active) ? 1 : 0;
+            bundle_ops[n_bundle].pad = 0;
+            ++n_bundle;
+            i += 2;
+            continue;
+        }
+        bundle_ops[n_bundle].fn = &exec_op_trampoline;
+        bundle_ops[n_bundle].args = &ops[i];
+        bundle_ops[n_bundle].use_ecores = op_should_use_ecores(ops[i], n_pcores, n_active) ? 1 : 0;
+        bundle_ops[n_bundle].pad = 0;
+        ++n_bundle;
+        ++i;
+    }
+    pool.run_graph(bundle_ops, n_bundle, num_threads);
 }
 
 extern "C" void laminar_cpu_vision_memcpy(

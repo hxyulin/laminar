@@ -1537,10 +1537,14 @@ fn level_zero_declarative_vision_lam_parity_and_bench() {
                     let mut acc = 0.0_f64;
                     for ky in 0..3isize {
                         let iy = oh as isize + ky - 1;
-                        if iy < 0 || iy >= h as isize { continue; }
+                        if iy < 0 || iy >= h as isize {
+                            continue;
+                        }
                         for kx in 0..3isize {
                             let ix = ow as isize + kx - 1;
-                            if ix < 0 || ix >= w_dim as isize { continue; }
+                            if ix < 0 || ix >= w_dim as isize {
+                                continue;
+                            }
                             let xb = ((iy as usize) * w_dim + (ix as usize)) * in_ch;
                             let wb = (oc * 9 + (ky as usize) * 3 + (kx as usize)) * in_ch;
                             for ic in 0..in_ch {
@@ -1645,8 +1649,12 @@ fn level_zero_declarative_vision_lam_parity_and_bench() {
             .expect("compile L0 dp4a 3x3")
             .create_kernel(&em.entry_symbol)
             .unwrap();
-        let x: Vec<u8> = (0..in_h * in_w * in_ch).map(|i| ((i * 7) % 160) as u8).collect();
-        let wt: Vec<u8> = (0..out_ch * 9 * in_ch).map(|i| (((i * 11) % 31) as i8) as u8).collect();
+        let x: Vec<u8> = (0..in_h * in_w * in_ch)
+            .map(|i| ((i * 7) % 160) as u8)
+            .collect();
+        let wt: Vec<u8> = (0..out_ch * 9 * in_ch)
+            .map(|i| (((i * 11) % 31) as i8) as u8)
+            .collect();
         let scale = vec![0.0005_f32; out_ch];
         let bias = vec![0.5_f32; out_ch];
         let bx = rt.alloc_host_bytes(&x).unwrap();
@@ -1681,6 +1689,7 @@ fn level_zero_declarative_vision_lam_parity_and_bench() {
         times.sort_by(f64::total_cmp);
         let p50 = times[times.len() / 2];
         let ops = 2.0 * (out_h * out_w * out_ch * 9 * in_ch) as f64;
+        let out_raw = bout.as_slice().to_vec();
         eprintln!(
             "  [L0 .lam] vision_conv2d_u8_i8_k3s2_requant RAW (240x320x32->48): wall p50={p50:.3} ms (min={:.3} ms) | {:.1} GOPS (peak {:.1})",
             times[0],
@@ -1702,6 +1711,8 @@ fn level_zero_declarative_vision_lam_parity_and_bench() {
         let wt_pk = pack_weights_oihw_to_cpu_vnni_oc16_ic4(&wt_i8, out_ch, in_ch, 3).unwrap();
         let wt_pk_u8: Vec<u8> = wt_pk.iter().map(|&v| v as u8).collect();
         let bw_pk = rt.alloc_host_bytes(&wt_pk_u8).unwrap();
+        let mut bout_pk = rt.alloc_host(out_h * out_w * out_ch).unwrap();
+        bout_pk.as_mut_slice().fill(0);
         let em_pk = emit_level_zero(&prog_pk, &nuc).expect("emit_level_zero k3s2 packed");
         let kern_pk = rt
             .compile_opencl_module(&em_pk.source)
@@ -1711,7 +1722,7 @@ fn level_zero_declarative_vision_lam_parity_and_bench() {
         let args_pk = [
             LevelZeroArg::Buffer(&bx),
             LevelZeroArg::Buffer(&bw_pk),
-            LevelZeroArg::Buffer(&bout),
+            LevelZeroArg::Buffer(&bout_pk),
             LevelZeroArg::Buffer(&bsc),
             LevelZeroArg::Buffer(&bbi),
             LevelZeroArg::F32(8.0),
@@ -1722,6 +1733,17 @@ fn level_zero_declarative_vision_lam_parity_and_bench() {
             LevelZeroArg::I32(out_h as i32),
             LevelZeroArg::I32(out_w as i32),
         ];
+        imm.dispatch_sync(&kern_pk, &args_pk, gc, gs).unwrap();
+        let max_pk_diff = out_raw
+            .iter()
+            .zip(bout_pk.as_slice().iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert_eq!(
+            max_pk_diff, 0,
+            "L0 .lam packed block_read8 dp4a must match RAW dp4a bit-for-bit!"
+        );
         for _ in 0..10 {
             imm.dispatch_sync(&kern_pk, &args_pk, gc, gs).unwrap();
         }
@@ -1734,7 +1756,7 @@ fn level_zero_declarative_vision_lam_parity_and_bench() {
         times_pk.sort_by(f64::total_cmp);
         let p50_pk = times_pk[times_pk.len() / 2];
         eprintln!(
-            "  [L0 .lam] vision_conv2d_u8_i8_k3s2_requant PACKED (240x320x32->48): wall p50={p50_pk:.3} ms (min={:.3} ms) | {:.1} GOPS (peak {:.1})",
+            "  [L0 .lam] vision_conv2d_u8_i8_k3s2_requant PACKED (240x320x32->48): max_diff={max_pk_diff} | wall p50={p50_pk:.3} ms (min={:.3} ms) | {:.1} GOPS (peak {:.1})",
             times_pk[0],
             ops / (p50_pk * 1e6),
             ops / (times_pk[0] * 1e6),
@@ -1837,7 +1859,9 @@ fn level_zero_declarative_vision_lam_parity_and_bench() {
             max_dsnt_err = max_dsnt_err.max((f64::from(coords[m * 2]) - ex).abs());
             max_dsnt_err = max_dsnt_err.max((f64::from(coords[m * 2 + 1]) - ey).abs());
         }
-        eprintln!("  [L0 .lam] vision_fpn_fuse_add_f32 + vision_dsnt_soft_argmax OK (max_dsnt_err={max_dsnt_err:.3e})");
+        eprintln!(
+            "  [L0 .lam] vision_fpn_fuse_add_f32 + vision_dsnt_soft_argmax OK (max_dsnt_err={max_dsnt_err:.3e})"
+        );
         assert!(max_dsnt_err < 1e-5, "L0 .lam dsnt max_err={max_dsnt_err}");
     }
 }

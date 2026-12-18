@@ -2256,6 +2256,229 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::cast_possible_wrap,
+        reason = "verifies bit-exact parity of multi-op vertical oy-strip fusion vs unfused single-thread graph"
+    )]
+    fn cpu_vision_vertical_strip_fusion_matches_unfused_exact() {
+        let lib = load_cpu_vision_lib().expect("load cpu vision lib");
+        // Compact ProposalFPN-shaped 12-op INT8 graph exercising:
+        //   - FUSED_STEM_CONV3X3_S2 (op 0 -> op 1)
+        //   - FUSED_CONV_TO_1X1 (op 6 -> op 7)
+        //   - FUSED_FPN_4OP_CHAIN (op 8 -> op 9 -> op 10 -> op 11)
+        let bgr: Vec<u8> = (0usize..(96 * 128 * 3))
+            .map(|i| ((i.wrapping_mul(37) + 19) % 251) as u8)
+            .collect();
+        let make_weights = |n: usize, seed: usize| -> Vec<i8> {
+            (0..n)
+                .map(|i| (((i.wrapping_mul(17) + seed * 13) % 15) as i8) - 7)
+                .collect()
+        };
+
+        let mut weights: Vec<Vec<i8>> = Vec::new();
+        let mut scales: Vec<Vec<f32>> = Vec::new();
+        let mut biases: Vec<Vec<f32>> = Vec::new();
+
+        weights.push(
+            pack_weights_oihw_to_cpu_vnni_oc16_ic4(&make_weights(16 * 3 * 9, 1), 16, 3, 3)
+                .expect("pack stem"),
+        );
+        scales.push((0..16).map(|c| 0.0004 + (c as f32) * 1e-5).collect());
+        biases.push((0..16).map(|c| -0.05 + (c as f32) * 0.01).collect());
+
+        let conv_specs: &[(
+            usize,
+            Option<usize>,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+        )] = &[
+            (0, None, 1, 32, 48, 16, 24, 16, 32, 3, 2, 1),
+            (1, None, 2, 16, 24, 16, 24, 32, 32, 3, 1, 1),
+            (2, Some(1), 3, 16, 24, 16, 24, 32, 32, 3, 1, 1),
+            (3, None, 4, 16, 24, 8, 12, 32, 48, 3, 2, 1),
+            (4, None, 5, 8, 12, 8, 12, 48, 48, 3, 1, 1),
+            (5, Some(4), 6, 8, 12, 8, 12, 48, 48, 3, 1, 1),
+            (6, None, 7, 8, 12, 8, 12, 48, 32, 1, 1, 0),
+            (3, None, 8, 16, 24, 16, 24, 32, 32, 1, 1, 0),
+        ];
+        for (idx, &(_, _, _, _, _, _, _, ic, oc, ks, _, _)) in conv_specs.iter().enumerate() {
+            weights.push(
+                pack_weights_oihw_to_cpu_vnni_oc16_ic4(
+                    &make_weights(oc * ic * ks * ks, idx + 2),
+                    oc,
+                    ic,
+                    ks,
+                )
+                .expect("pack conv"),
+            );
+            scales.push((0..oc).map(|c| 0.0003 + (c as f32) * 5e-6).collect());
+            biases.push((0..oc).map(|c| 0.02 - (c as f32) * 0.002).collect());
+        }
+        weights.push(
+            pack_weights_oihw_to_cpu_vnni_oc16_ic4(&make_weights(32 * 32 * 9, 20), 32, 32, 3)
+                .expect("pack smooth"),
+        );
+        scales.push((0..32).map(|c| 0.00035 + (c as f32) * 4e-6).collect());
+        biases.push((0..32).map(|c| 0.01 + (c as f32) * 0.001).collect());
+
+        let w_head: Vec<f32> = (0usize..(5 * 32))
+            .map(|i| (((i.wrapping_mul(11) + 5) % 19) as f32 - 9.0) * 0.01)
+            .collect();
+        let b_head: Vec<f32> = vec![0.1, -0.2, 0.05, 0.3, -0.15];
+
+        let run_with_threads = |threads: i32| -> Vec<f32> {
+            let mut bufs: Vec<Vec<u8>> = vec![
+                vec![0u8; 32 * 48 * 16],
+                vec![0u8; 16 * 24 * 32],
+                vec![0u8; 16 * 24 * 32],
+                vec![0u8; 16 * 24 * 32],
+                vec![0u8; 8 * 12 * 48],
+                vec![0u8; 8 * 12 * 48],
+                vec![0u8; 8 * 12 * 48],
+                vec![0u8; 8 * 12 * 32],
+                vec![0u8; 16 * 24 * 32],
+                vec![0u8; 16 * 24 * 32],
+                vec![0u8; 16 * 24 * 32],
+            ];
+            let mut head_out = vec![0.0f32; 5 * 16 * 24];
+            let mut ops: Vec<LaminarCpuOp> = Vec::with_capacity(12);
+            ops.push(LaminarCpuOp {
+                kind: CpuVisionOpKind::BgrLetterboxStemVnniU8 as i32,
+                batch: 1,
+                in_ch: 3,
+                out_ch: 16,
+                in_h: 64,
+                in_w: 96,
+                out_h: 32,
+                out_w: 48,
+                kernel_size: 3,
+                stride: 2,
+                pad: 1,
+                relu: 1,
+                extra0: 96,
+                extra1: 128,
+                extra2: 114,
+                scale0: 8.0,
+                in_ptr: bgr.as_ptr(),
+                w_ptr: weights[0].as_ptr().cast::<u8>(),
+                b_ptr: biases[0].as_ptr(),
+                scale_ptr: scales[0].as_ptr(),
+                out_ptr: bufs[0].as_mut_ptr(),
+                ..LaminarCpuOp::default()
+            });
+            for (idx, &(ib, rb, ob, ih, iw, oh, ow, ic, oc, ks, st, pad)) in
+                conv_specs.iter().enumerate()
+            {
+                ops.push(LaminarCpuOp {
+                    kind: CpuVisionOpKind::Conv2dVnniU8 as i32,
+                    batch: 1,
+                    in_ch: ic as i32,
+                    out_ch: oc as i32,
+                    in_h: ih as i32,
+                    in_w: iw as i32,
+                    out_h: oh as i32,
+                    out_w: ow as i32,
+                    kernel_size: ks as i32,
+                    stride: st as i32,
+                    pad: pad as i32,
+                    relu: 1,
+                    has_residual: i32::from(rb.is_some()),
+                    scale0: 8.0,
+                    scale1: 0.01,
+                    in_ptr: bufs[ib].as_ptr(),
+                    res_ptr: rb.map_or(std::ptr::null(), |r| bufs[r].as_ptr()),
+                    w_ptr: weights[idx + 1].as_ptr().cast::<u8>(),
+                    b_ptr: biases[idx + 1].as_ptr(),
+                    scale_ptr: scales[idx + 1].as_ptr(),
+                    out_ptr: bufs[ob].as_mut_ptr(),
+                    ..LaminarCpuOp::default()
+                });
+            }
+            ops.push(LaminarCpuOp {
+                kind: CpuVisionOpKind::BilinearUpsampleAddU8 as i32,
+                batch: 1,
+                in_ch: 32,
+                out_ch: 32,
+                in_h: 8,
+                in_w: 12,
+                out_h: 16,
+                out_w: 24,
+                scale0: 0.01,
+                scale1: 0.01,
+                scale2: 100.0,
+                in_ptr: bufs[7].as_ptr(),
+                res_ptr: bufs[8].as_ptr(),
+                out_ptr: bufs[9].as_mut_ptr(),
+                ..LaminarCpuOp::default()
+            });
+            let sm_idx = conv_specs.len() + 1;
+            ops.push(LaminarCpuOp {
+                kind: CpuVisionOpKind::Conv2dVnniU8 as i32,
+                batch: 1,
+                in_ch: 32,
+                out_ch: 32,
+                in_h: 16,
+                in_w: 24,
+                out_h: 16,
+                out_w: 24,
+                kernel_size: 3,
+                stride: 1,
+                pad: 1,
+                relu: 1,
+                scale0: 8.0,
+                in_ptr: bufs[9].as_ptr(),
+                w_ptr: weights[sm_idx].as_ptr().cast::<u8>(),
+                b_ptr: biases[sm_idx].as_ptr(),
+                scale_ptr: scales[sm_idx].as_ptr(),
+                out_ptr: bufs[10].as_mut_ptr(),
+                ..LaminarCpuOp::default()
+            });
+            ops.push(LaminarCpuOp {
+                kind: CpuVisionOpKind::HeadConv1x1U8 as i32,
+                batch: 1,
+                in_ch: 32,
+                out_ch: 5,
+                in_h: 16,
+                in_w: 24,
+                out_h: 16,
+                out_w: 24,
+                scale0: 0.01,
+                in_ptr: bufs[10].as_ptr(),
+                w_ptr: w_head.as_ptr().cast::<u8>(),
+                b_ptr: b_head.as_ptr(),
+                out_ptr: head_out.as_mut_ptr().cast::<u8>(),
+                ..LaminarCpuOp::default()
+            });
+            // SAFETY: Valid op slice and buffers alive for call duration.
+            unsafe {
+                (lib.run_graph)(ops.as_ptr(), ops.len() as i32, threads);
+            }
+            head_out
+        };
+
+        let ref_unfused = run_with_threads(1);
+        let fused_mt = run_with_threads(0);
+        let max_diff = ref_unfused
+            .iter()
+            .zip(fused_mt.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff <= 1e-6,
+            "vertical oy-strip fused 12-op graph diverged from unfused 1T ref: max_diff={max_diff}"
+        );
+    }
+
+    #[test]
     #[ignore = "live latency microbenchmark run manually under keel-lock -x"]
     #[expect(
         clippy::too_many_lines,
@@ -2437,7 +2660,8 @@ mod tests {
 
             // Stem 1440x1080 -> 720x960 k3 s2 -> 360x480? Use 720x960 -> 240x320 k3s2 on 480x640
             // Actually ProposalFPN 960 uses 720x960 (or 544x960 -> 180x320): use exact 480x640 k3s2 -> 240x320x16
-            let w_stem = pack_weights_oihw_to_cpu_vnni_oc16_ic4(&vec![2i8; 16 * 3 * 9], 16, 3, 3).unwrap();
+            let w_stem =
+                pack_weights_oihw_to_cpu_vnni_oc16_ic4(&vec![2i8; 16 * 3 * 9], 16, 3, 3).unwrap();
             weights.push(w_stem);
             scales.push(vec![0.001f32; 16]);
             biases.push(vec![0.0f32; 16]);
@@ -2466,7 +2690,20 @@ mod tests {
                 ..LaminarCpuOp::default()
             });
 
-            let conv_specs: &[(usize, Option<usize>, usize, usize, usize, usize, usize, usize, usize, usize, usize, usize)] = &[
+            let conv_specs: &[(
+                usize,
+                Option<usize>,
+                usize,
+                usize,
+                usize,
+                usize,
+                usize,
+                usize,
+                usize,
+                usize,
+                usize,
+                usize,
+            )] = &[
                 // (in_b, res_b, out_b, ih, iw, oh, ow, ic, oc, ks, st, pad)
                 (0, None, 1, 240, 320, 120, 160, 16, 32, 3, 2, 1),
                 (1, None, 2, 120, 160, 120, 160, 32, 32, 3, 1, 1),
@@ -2479,8 +2716,13 @@ mod tests {
             ];
             for &(ib, rb, ob, ih, iw, oh, ow, ic, oc, ks, st, pad) in conv_specs {
                 weights.push(
-                    pack_weights_oihw_to_cpu_vnni_oc16_ic4(&vec![2i8; oc * ic * ks * ks], oc, ic, ks)
-                        .unwrap(),
+                    pack_weights_oihw_to_cpu_vnni_oc16_ic4(
+                        &vec![2i8; oc * ic * ks * ks],
+                        oc,
+                        ic,
+                        ks,
+                    )
+                    .unwrap(),
                 );
                 scales.push(vec![0.0005f32; oc]);
                 biases.push(vec![0.0f32; oc]);
