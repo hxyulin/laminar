@@ -230,14 +230,64 @@ static inline void parallel_for_hybrid(
         }
     }
 }
+struct HybridTopology {
+    std::vector<int> cpu_ids;
+    int32_t total_pcores = 1;
+    int32_t total_ecores = 0;
+
+    static HybridTopology detect() {
+        HybridTopology t;
+#if defined(__linux__)
+        auto p_all = parse_cpu_list_file("/sys/devices/cpu_core/cpus");
+        auto e_all = parse_cpu_list_file("/sys/devices/cpu_atom/cpus");
+        if (!p_all.empty()) {
+            auto p_phys = dedup_physical_cpus(p_all);
+            auto e_phys = dedup_physical_cpus(e_all);
+            t.total_pcores = static_cast<int32_t>(p_phys.size());
+            t.total_ecores = static_cast<int32_t>(e_phys.size());
+            t.cpu_ids = p_phys;
+            t.cpu_ids.insert(t.cpu_ids.end(), e_phys.begin(), e_phys.end());
+        } else {
+            auto online = parse_cpu_list_file("/sys/devices/system/cpu/online");
+            auto phys = dedup_physical_cpus(online);
+            if (phys.empty()) {
+                int hc = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+                for (int i = 0; i < hc; ++i) phys.push_back(i);
+            }
+            t.total_pcores = static_cast<int32_t>(phys.size());
+            t.total_ecores = 0;
+            t.cpu_ids = phys;
+        }
+#else
+        int hc = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+        t.total_pcores = hc;
+        t.total_ecores = 0;
+        for (int i = 0; i < hc; ++i) t.cpu_ids.push_back(i);
+#endif
+        return t;
+    }
+};
 "#;
 
-/// Reusable standalone `KernelHybridPool` for `lower_cpu.rs` kernels.
+/// Reusable standalone `KernelHybridPool` for `lower_cpu.rs` kernels and multi-op `.lam` bundles.
 ///
 /// Lazily initialized on the first parallel dispatch (so small single-threaded calls spawn zero
-/// threads), pinned strictly to physical cores (P-cores first, then E-cores), with brief spinning
-/// + C++20 `atomic::wait` futex idle sleep and clean thread join in `~KernelHybridPool()`.
-const CPU_KERNEL_HYBRID_POOL_CPP: &str = r#"struct KernelHybridPool {
+/// threads), pinned strictly to physical cores (P-cores first, then E-cores), with brief spinning,
+/// C++20 `atomic::wait` futex idle sleep, zero-wakeup multi-op `run_graph` via sense-reversing
+/// `SpinBarrier`, and clean thread join in `~KernelHybridPool()`.
+const CPU_KERNEL_HYBRID_POOL_CPP: &str = r"struct LaminarCpuBundleOp {
+    void (*fn)(const void*);
+    const void* args;
+    int32_t use_ecores;
+    int32_t pad;
+};
+
+static thread_local const HybridTaskCtx* tl_active_graph_ctx = nullptr;
+static thread_local bool tl_active_graph_use_ecores = false;
+
+struct KernelHybridPool {
+    static constexpr int32_t MAX_GRAPH_OPS = 64;
+
     std::vector<int> cpu_ids;
     int32_t total_pcores = 1;
     int32_t total_ecores = 0;
@@ -252,8 +302,12 @@ const CPU_KERNEL_HYBRID_POOL_CPP: &str = r#"struct KernelHybridPool {
     alignas(64) std::atomic<bool> shutdown{false};
     alignas(64) std::atomic<int32_t> finished_workers{0};
     alignas(64) std::atomic<int32_t> sleeping_workers{0};
+    SpinBarrier p_barrier;
+    SpinBarrier all_barrier;
     AtomicTileCounter tile_ctr;
+    AtomicTileCounter graph_ctrs[MAX_GRAPH_OPS];
 
+    int32_t cur_job_kind = 0; // 0 = single parallel_for, 1 = multi-op graph
     void (*cur_trampoline)(void*, int32_t, int32_t) = nullptr;
     void* cur_fn_ctx = nullptr;
     int32_t cur_total_tiles = 0;
@@ -263,34 +317,14 @@ const CPU_KERNEL_HYBRID_POOL_CPP: &str = r#"struct KernelHybridPool {
     int32_t cur_n_pcores = 1;
     bool cur_use_ecores = false;
 
+    const LaminarCpuBundleOp* cur_graph_ops = nullptr;
+    int32_t cur_graph_num_ops = 0;
+
     KernelHybridPool() {
-#if defined(__linux__)
-        auto p_all = parse_cpu_list_file("/sys/devices/cpu_core/cpus");
-        auto e_all = parse_cpu_list_file("/sys/devices/cpu_atom/cpus");
-        if (!p_all.empty()) {
-            auto p_phys = dedup_physical_cpus(p_all);
-            auto e_phys = dedup_physical_cpus(e_all);
-            total_pcores = static_cast<int32_t>(p_phys.size());
-            total_ecores = static_cast<int32_t>(e_phys.size());
-            cpu_ids = p_phys;
-            cpu_ids.insert(cpu_ids.end(), e_phys.begin(), e_phys.end());
-        } else {
-            auto online = parse_cpu_list_file("/sys/devices/system/cpu/online");
-            auto phys = dedup_physical_cpus(online);
-            if (phys.empty()) {
-                int hc = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
-                for (int i = 0; i < hc; ++i) phys.push_back(i);
-            }
-            total_pcores = static_cast<int32_t>(phys.size());
-            total_ecores = 0;
-            cpu_ids = phys;
-        }
-#else
-        int hc = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
-        total_pcores = hc;
-        total_ecores = 0;
-        for (int i = 0; i < hc; ++i) cpu_ids.push_back(i);
-#endif
+        HybridTopology topo = HybridTopology::detect();
+        cpu_ids = std::move(topo.cpu_ids);
+        total_pcores = topo.total_pcores;
+        total_ecores = topo.total_ecores;
         max_workers = std::max(1, static_cast<int32_t>(cpu_ids.size()));
         for (int32_t i = 0; i < std::min(total_pcores, max_workers); ++i) {
             int c = cpu_ids[static_cast<size_t>(i)];
@@ -313,6 +347,41 @@ const CPU_KERNEL_HYBRID_POOL_CPP: &str = r#"struct KernelHybridPool {
 
     void worker_body(int32_t tid) {
         const bool is_p = (tid < cur_n_pcores);
+        if (cur_job_kind == 1) {
+            bool prev_e = false;
+            const int32_t nops = cur_graph_num_ops;
+            for (int32_t i = 0; i < nops; ++i) {
+                const LaminarCpuBundleOp& step = cur_graph_ops[i];
+                const bool use_e = (step.use_ecores != 0) && (cur_n_active > cur_n_pcores);
+                if (use_e) {
+                    if (!prev_e && i > 0) {
+                        all_barrier.wait(cur_n_active);
+                    }
+                    HybridTaskCtx ctx{tid, cur_n_active, cur_n_pcores, is_p, &graph_ctrs[i], -1};
+                    tl_active_graph_ctx = &ctx;
+                    tl_active_graph_use_ecores = true;
+                    step.fn(step.args);
+                    tl_active_graph_ctx = nullptr;
+                    if (i + 1 < nops) {
+                        all_barrier.wait(cur_n_active);
+                    }
+                    prev_e = true;
+                } else {
+                    if (is_p) {
+                        HybridTaskCtx ctx{tid, cur_n_pcores, cur_n_pcores, true, &graph_ctrs[i], -1};
+                        tl_active_graph_ctx = &ctx;
+                        tl_active_graph_use_ecores = false;
+                        step.fn(step.args);
+                        tl_active_graph_ctx = nullptr;
+                        if (i + 1 < nops && !((cur_graph_ops[i + 1].use_ecores != 0) && (cur_n_active > cur_n_pcores))) {
+                            p_barrier.wait(cur_n_pcores);
+                        }
+                    }
+                    prev_e = false;
+                }
+            }
+            return;
+        }
         HybridTaskCtx ctx{tid, cur_n_active, cur_n_pcores, is_p, &tile_ctr, -1};
         auto tramp = cur_trampoline;
         void* fctx = cur_fn_ctx;
@@ -359,6 +428,69 @@ const CPU_KERNEL_HYBRID_POOL_CPP: &str = r#"struct KernelHybridPool {
         }
     }
 
+    void run_graph(const LaminarCpuBundleOp* ops, int32_t num_ops, int32_t req_threads) {
+        if (!ops || num_ops <= 0) return;
+        int32_t n_active = (req_threads <= 0) ? max_workers : std::min(req_threads, max_workers);
+        if (n_active <= 1 || num_ops > MAX_GRAPH_OPS) {
+            for (int32_t i = 0; i < num_ops; ++i) {
+                ops[i].fn(ops[i].args);
+            }
+            return;
+        }
+        std::lock_guard<std::mutex> lk(exec_mu);
+#if defined(__linux__)
+        const int cur_cpu = sched_getcpu();
+        cpu_set_t saved_mask;
+        bool restore_mask = false;
+        if (cur_cpu < 0 || cur_cpu >= 256 || !pcore_cpu_map[cur_cpu]) {
+            restore_mask = (pthread_getaffinity_np(pthread_self(), sizeof(saved_mask), &saved_mask) == 0);
+            if (restore_mask && !CPU_ISSET(cpu_ids[0], &saved_mask)) {
+                restore_mask = false;
+            } else if (restore_mask) {
+                pin_current_thread(cpu_ids[0]);
+            }
+        }
+#endif
+        int32_t n_pcores = std::min(n_active, total_pcores);
+        bool any_e = false;
+        for (int32_t i = 0; i < num_ops; ++i) {
+            graph_ctrs[i].next.store(0, std::memory_order_relaxed);
+            if (ops[i].use_ecores != 0) any_e = true;
+        }
+        int32_t wake_n = (any_e && n_active > n_pcores) ? n_active : n_pcores;
+        if (wake_n <= 1) {
+            for (int32_t i = 0; i < num_ops; ++i) ops[i].fn(ops[i].args);
+#if defined(__linux__)
+            if (restore_mask) pthread_setaffinity_np(pthread_self(), sizeof(saved_mask), &saved_mask);
+#endif
+            return;
+        }
+        cur_job_kind = 1;
+        cur_graph_ops = ops;
+        cur_graph_num_ops = num_ops;
+        cur_n_active = wake_n;
+        cur_n_pcores = n_pcores;
+        active_wake.store(wake_n, std::memory_order_relaxed);
+        finished_workers.store(0, std::memory_order_relaxed);
+
+        epoch.fetch_add(1, std::memory_order_seq_cst);
+        if (sleeping_workers.load(std::memory_order_seq_cst) > 0) {
+            epoch.notify_all();
+        }
+
+        worker_body(0);
+
+        const int32_t wait_for = wake_n - 1;
+        while (finished_workers.load(std::memory_order_acquire) < wait_for) {
+            cpu_relax();
+        }
+#if defined(__linux__)
+        if (restore_mask) {
+            pthread_setaffinity_np(pthread_self(), sizeof(saved_mask), &saved_mask);
+        }
+#endif
+    }
+
     template <typename Fn>
     void parallel_for(
         int32_t total_tiles,
@@ -368,6 +500,17 @@ const CPU_KERNEL_HYBRID_POOL_CPP: &str = r#"struct KernelHybridPool {
         Fn&& fn
     ) {
         if (total_tiles <= 0) return;
+        if (tl_active_graph_ctx != nullptr) {
+            parallel_for_hybrid(
+                *tl_active_graph_ctx,
+                total_tiles,
+                std::max(1, p_chunk),
+                std::max(0, e_tail_reserve),
+                tl_active_graph_use_ecores && use_ecores,
+                std::forward<Fn>(fn)
+            );
+            return;
+        }
         if (total_tiles <= p_chunk || max_workers <= 1) {
             fn(0, total_tiles);
             return;
@@ -397,6 +540,7 @@ const CPU_KERNEL_HYBRID_POOL_CPP: &str = r#"struct KernelHybridPool {
             return;
         }
         using FnT = std::remove_reference_t<Fn>;
+        cur_job_kind = 0;
         cur_trampoline = [](void* ptr, int32_t s, int32_t e) {
             (*static_cast<FnT*>(ptr))(s, e);
         };
@@ -434,7 +578,7 @@ static KernelHybridPool& get_kernel_hybrid_pool() {
     static KernelHybridPool pool;
     return pool;
 }
-"#;
+";
 
 /// Portable horizontal sum + FMA dot product (`hsum256_ps` + `simd_dot_f32`) shared across
 /// [`crate::dsl::lower_cpu`] and [`crate::dsl::vision_cpu`].

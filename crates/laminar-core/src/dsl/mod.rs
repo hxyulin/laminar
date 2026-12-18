@@ -18,6 +18,7 @@ pub mod lower_contract_cuda;
 pub mod lower_contract_metal;
 pub mod lower_cpu;
 pub mod lower_cuda;
+pub mod lower_level_zero;
 pub mod lower_metal;
 pub mod lower_scan_cuda;
 pub mod lower_scan_metal;
@@ -52,7 +53,11 @@ pub use cpu_microkernels::{CpuMmaShape, cpu_mma_shape, resolve_cpu_mma};
 pub use cuda_modules::{STDLIB_CUDA_MODULES, emit_cuda_stdlib_module};
 pub use epilogue::{EpilogueContext, EpilogueOp, EpilogueRequirements};
 pub use ext::{CustomKernelOp, InlineTarget, PdlMode, SourceLoc};
+pub use lower_cpu::emit_cpu_bundle;
 pub use lower_cuda::emit_cuda_bundle;
+pub use lower_level_zero::{
+    emit_level_zero, level_zero_contract_conv2d_dispatch, level_zero_tile_program_dispatch,
+};
 pub use lower_metal::emit_metal_bundle;
 pub use manifest::{DispatchKey, LaminarManifest, ManifestEntry, sha256_hex};
 pub use memory_model::{

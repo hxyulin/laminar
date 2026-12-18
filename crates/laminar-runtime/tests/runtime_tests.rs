@@ -1512,6 +1512,358 @@ fn bench_live_cpu_vision_lam_throughput() {
 #[test]
 #[expect(
     clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::many_single_char_names,
+    clippy::similar_names,
+    reason = "Verifies multi-op single-dispatch emit_cpu_bundle graph execution bit-exact against standalone .lam kernels"
+)]
+fn test_live_cpu_bundle_multi_op_vision_graph_parity() {
+    #[repr(C)]
+    struct LaminarCpuBundleOp {
+        r#fn: *const std::ffi::c_void,
+        args: *const std::ffi::c_void,
+        use_ecores: i32,
+        pad: i32,
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = KernelCache::new(dir.path()).unwrap();
+    let rt = CpuSimdRuntime::detect_local(cache);
+    let arch = if cfg!(target_arch = "aarch64") {
+        laminar_core::dsl::TargetArch::CpuNeon
+    } else {
+        laminar_core::dsl::TargetArch::CpuAvx2
+    };
+
+    let src = include_str!("../../../stdlib/vision.lam");
+    let kernels = laminar_core::lang::parse_lam(src).unwrap();
+    let bundle = laminar_core::dsl::emit_cpu_bundle("vision_stdlib_bundle", &kernels, arch)
+        .expect("emit_cpu_bundle");
+    let compiled = rt.compile_emitted(&bundle).expect("compile cpu bundle");
+
+    let run_graph: unsafe extern "C" fn(*const LaminarCpuBundleOp, i32, i32) =
+        unsafe { std::mem::transmute(compiled.symbol_ptr().unwrap()) };
+    let k3s2_thunk = compiled
+        .lookup("vision_conv2d_u8_i8_k3s2_requant_thunk")
+        .unwrap();
+    let k1p_thunk = compiled
+        .lookup("vision_conv2d_u8_i8_k1s1_tail_packed_thunk")
+        .unwrap();
+    let fpn_thunk = compiled.lookup("vision_fpn_fuse_add_f32_thunk").unwrap();
+    let dsnt_thunk = compiled.lookup("vision_dsnt_soft_argmax_thunk").unwrap();
+
+    // Standalone symbols inside the same compiled library for bit-exact comparison
+    let k3s2_fn: unsafe extern "C" fn(
+        *const u8,
+        *const i8,
+        *mut u8,
+        *const f32,
+        *const f32,
+        f32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+    ) = unsafe {
+        std::mem::transmute(compiled.lookup("vision_conv2d_u8_i8_k3s2_requant").unwrap())
+    };
+    let k1p_fn: unsafe extern "C" fn(
+        *const u8,
+        *const i8,
+        *mut u8,
+        *const f32,
+        *const f32,
+        f32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+    ) = unsafe {
+        std::mem::transmute(
+            compiled
+                .lookup("vision_conv2d_u8_i8_k1s1_tail_packed")
+                .unwrap(),
+        )
+    };
+    let fpn_fn: unsafe extern "C" fn(*const f32, *const f32, *mut f32, i32, i32, f32, f32) =
+        unsafe { std::mem::transmute(compiled.lookup("vision_fpn_fuse_add_f32").unwrap()) };
+    let dsnt_fn: unsafe extern "C" fn(*const f32, *const f32, *const f32, *mut f32, i32, i32) =
+        unsafe { std::mem::transmute(compiled.lookup("vision_dsnt_soft_argmax").unwrap()) };
+
+    // Chain: Conv3x3 s=2 (32x40x32 -> 16x20x48) -> Conv1x1 packed (16x20x48 -> 16x20x24)
+    // + FPN fuse add (256x32) + DSNT (16 maps x 256) in ONE single-wakeup HybridPool graph!
+    let (h0, w0, c0, c1, c2) = (32usize, 40usize, 32usize, 48usize, 24usize);
+    let (h1, w1) = (16usize, 20usize);
+    let x0: Vec<u8> = (0..h0 * w0 * c0)
+        .map(|i| ((i * 29 + 7) % 190) as u8)
+        .collect();
+    let w_conv1: Vec<i8> = (0..c1 * 9 * c0)
+        .map(|i| (((i * 17 + 3) % 51) as i32 - 25) as i8)
+        .collect();
+    let sc1 = vec![0.0005_f32; c1];
+    let b1 = vec![1.0_f32; c1];
+
+    let w_conv2_raw: Vec<i8> = (0..c2 * c1)
+        .map(|i| (((i * 23 + 11) % 45) as i32 - 22) as i8)
+        .collect();
+    let w_conv2 =
+        laminar_core::dsl::pack_weights_oihw_to_cpu_vnni_oc16_ic4(&w_conv2_raw, c2, c1, 1)
+            .unwrap();
+    let sc2 = vec![0.0008_f32; c2];
+    let b2 = vec![0.5_f32; c2];
+
+    let fpn_lo: Vec<f32> = (0..256 * 32).map(|i| ((i % 19) as f32 - 9.0) * 0.1).collect();
+    let fpn_lat: Vec<f32> = (0..256 * 32).map(|i| ((i % 13) as f32 - 6.0) * 0.1).collect();
+
+    let (num_maps, hw) = (16usize, 256usize);
+    let logits: Vec<f32> = (0..num_maps * hw)
+        .map(|i| ((i * 17 + 5) % 41) as f32 * 0.1 - 2.0)
+        .collect();
+    let grid_x: Vec<f32> = (0..hw).map(|i| ((i % 16) as f32 + 0.5) / 16.0).collect();
+    let grid_y: Vec<f32> = (0..hw).map(|i| ((i / 16) as f32 + 0.5) / 16.0).collect();
+
+    // 1. Standalone sequential reference
+    let mut mid_ref = vec![0_u8; h1 * w1 * c1];
+    let mut out_ref = vec![0_u8; h1 * w1 * c2];
+    let mut fpn_ref = vec![0.0_f32; 256 * 32];
+    let mut coords_ref = vec![0.0_f32; num_maps * 2];
+    unsafe {
+        k3s2_fn(
+            x0.as_ptr(), w_conv1.as_ptr(), mid_ref.as_mut_ptr(), sc1.as_ptr(), b1.as_ptr(),
+            6.0, h0 as i32, w0 as i32, c0 as i32, c1 as i32, h1 as i32, w1 as i32,
+        );
+        k1p_fn(
+            mid_ref.as_ptr(), w_conv2.as_ptr(), out_ref.as_mut_ptr(), sc2.as_ptr(), b2.as_ptr(),
+            4.0, h1 as i32, w1 as i32, c1 as i32, c2 as i32, h1 as i32, w1 as i32,
+        );
+        fpn_fn(fpn_lo.as_ptr(), fpn_lat.as_ptr(), fpn_ref.as_mut_ptr(), 256, 32, 0.7, 0.3);
+        dsnt_fn(
+            logits.as_ptr(), grid_x.as_ptr(), grid_y.as_ptr(), coords_ref.as_mut_ptr(),
+            num_maps as i32, hw as i32,
+        );
+    }
+
+    // 2. Single-dispatch multi-op HybridPool graph via laminar_cpu_bundle_run_graph
+    let mut mid_g = vec![0_u8; h1 * w1 * c1];
+    let mut out_g = vec![0_u8; h1 * w1 * c2];
+    let mut fpn_g = vec![0.0_f32; 256 * 32];
+    let mut coords_g = vec![0.0_f32; num_maps * 2];
+
+    let args0: [u64; 12] = [
+        x0.as_ptr() as u64,
+        w_conv1.as_ptr() as u64,
+        mid_g.as_mut_ptr() as u64,
+        sc1.as_ptr() as u64,
+        b1.as_ptr() as u64,
+        u64::from(6.0_f32.to_bits()),
+        h0 as u64,
+        w0 as u64,
+        c0 as u64,
+        c1 as u64,
+        h1 as u64,
+        w1 as u64,
+    ];
+    let args1: [u64; 12] = [
+        mid_g.as_ptr() as u64,
+        w_conv2.as_ptr() as u64,
+        out_g.as_mut_ptr() as u64,
+        sc2.as_ptr() as u64,
+        b2.as_ptr() as u64,
+        u64::from(4.0_f32.to_bits()),
+        h1 as u64,
+        w1 as u64,
+        c1 as u64,
+        c2 as u64,
+        h1 as u64,
+        w1 as u64,
+    ];
+    let args2: [u64; 7] = [
+        fpn_lo.as_ptr() as u64,
+        fpn_lat.as_ptr() as u64,
+        fpn_g.as_mut_ptr() as u64,
+        256,
+        32,
+        u64::from(0.7_f32.to_bits()),
+        u64::from(0.3_f32.to_bits()),
+    ];
+    let args3: [u64; 6] = [
+        logits.as_ptr() as u64,
+        grid_x.as_ptr() as u64,
+        grid_y.as_ptr() as u64,
+        coords_g.as_mut_ptr() as u64,
+        num_maps as u64,
+        hw as u64,
+    ];
+
+    let ops = [
+        LaminarCpuBundleOp {
+            r#fn: k3s2_thunk,
+            args: args0.as_ptr().cast(),
+            use_ecores: 0,
+            pad: 0,
+        },
+        LaminarCpuBundleOp {
+            r#fn: k1p_thunk,
+            args: args1.as_ptr().cast(),
+            use_ecores: 0,
+            pad: 0,
+        },
+        LaminarCpuBundleOp {
+            r#fn: fpn_thunk,
+            args: args2.as_ptr().cast(),
+            use_ecores: 0,
+            pad: 0,
+        },
+        LaminarCpuBundleOp {
+            r#fn: dsnt_thunk,
+            args: args3.as_ptr().cast(),
+            use_ecores: 0,
+            pad: 0,
+        },
+    ];
+    unsafe { run_graph(ops.as_ptr(), ops.len() as i32, 0) };
+
+    assert_eq!(mid_g, mid_ref, "conv3x3 s=2 graph output mismatch");
+    assert_eq!(out_g, out_ref, "conv1x1 packed graph output mismatch");
+    assert_eq!(fpn_g, fpn_ref, "fpn_fuse_add graph output mismatch");
+    assert_eq!(coords_g, coords_ref, "dsnt graph output mismatch");
+}
+
+#[test]
+#[ignore = "Manual host benchmark comparing single-dispatch emit_cpu_bundle graph vs per-op calls"]
+#[expect(
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::many_single_char_names,
+    clippy::similar_names,
+    reason = "Measures single-wakeup multi-op SpinBarrier graph speedup across chained stdlib/vision.lam layers"
+)]
+fn bench_live_cpu_bundle_vision_graph() {
+    use std::time::Instant;
+
+    #[repr(C)]
+    struct LaminarCpuBundleOp {
+        r#fn: *const std::ffi::c_void,
+        args: *const std::ffi::c_void,
+        use_ecores: i32,
+        pad: i32,
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = KernelCache::new(dir.path()).unwrap();
+    let rt = CpuSimdRuntime::detect_local(cache);
+    let arch = if cfg!(target_arch = "aarch64") {
+        laminar_core::dsl::TargetArch::CpuNeon
+    } else {
+        laminar_core::dsl::TargetArch::CpuAvx2
+    };
+    let src = include_str!("../../../stdlib/vision.lam");
+    let kernels = laminar_core::lang::parse_lam(src).unwrap();
+    let bundle = laminar_core::dsl::emit_cpu_bundle("vision_stdlib_bundle", &kernels, arch)
+        .expect("emit_cpu_bundle");
+    let compiled = rt.compile_emitted(&bundle).expect("compile cpu bundle");
+
+    let run_graph: unsafe extern "C" fn(*const LaminarCpuBundleOp, i32, i32) =
+        unsafe { std::mem::transmute(compiled.symbol_ptr().unwrap()) };
+    let k1p_thunk = compiled
+        .lookup("vision_conv2d_u8_i8_k1s1_tail_packed_thunk")
+        .unwrap();
+    let k1p_fn: unsafe extern "C" fn(
+        *const u8, *const i8, *mut u8, *const f32, *const f32, f32, i32, i32, i32, i32, i32, i32,
+    ) = unsafe {
+        std::mem::transmute(
+            compiled
+                .lookup("vision_conv2d_u8_i8_k1s1_tail_packed")
+                .unwrap(),
+        )
+    };
+
+    // 6-layer chained 1x1 packed INT8 pipeline (60x80x48 -> 48 -> ... -> 24)
+    let (h, w_dim, c_in, c_out) = (60usize, 80usize, 48usize, 48usize);
+    let x = vec![4_u8; h * w_dim * c_in];
+    let mut b_a = vec![0_u8; h * w_dim * c_out];
+    let mut b_b = vec![0_u8; h * w_dim * c_out];
+    let w_raw = vec![2_i8; c_out * c_in];
+    let w_pk =
+        laminar_core::dsl::pack_weights_oihw_to_cpu_vnni_oc16_ic4(&w_raw, c_out, c_in, 1).unwrap();
+    let sc = vec![0.001_f32; c_out];
+    let bi = vec![0.5_f32; c_out];
+
+    let mk_args = |inp: *const u8, outp: *mut u8| -> [u64; 12] {
+        [
+            inp as u64,
+            w_pk.as_ptr() as u64,
+            outp as u64,
+            sc.as_ptr() as u64,
+            bi.as_ptr() as u64,
+            u64::from(4.0_f32.to_bits()),
+            h as u64,
+            w_dim as u64,
+            c_in as u64,
+            c_out as u64,
+            h as u64,
+            w_dim as u64,
+        ]
+    };
+    let a0 = mk_args(x.as_ptr(), b_a.as_mut_ptr());
+    let a1 = mk_args(b_a.as_ptr(), b_b.as_mut_ptr());
+    let a2 = mk_args(b_b.as_ptr(), b_a.as_mut_ptr());
+    let a3 = mk_args(b_a.as_ptr(), b_b.as_mut_ptr());
+    let a4 = mk_args(b_b.as_ptr(), b_a.as_mut_ptr());
+    let a5 = mk_args(b_a.as_ptr(), b_b.as_mut_ptr());
+    let ops = [
+        LaminarCpuBundleOp { r#fn: k1p_thunk, args: a0.as_ptr().cast(), use_ecores: 1, pad: 0 },
+        LaminarCpuBundleOp { r#fn: k1p_thunk, args: a1.as_ptr().cast(), use_ecores: 1, pad: 0 },
+        LaminarCpuBundleOp { r#fn: k1p_thunk, args: a2.as_ptr().cast(), use_ecores: 1, pad: 0 },
+        LaminarCpuBundleOp { r#fn: k1p_thunk, args: a3.as_ptr().cast(), use_ecores: 1, pad: 0 },
+        LaminarCpuBundleOp { r#fn: k1p_thunk, args: a4.as_ptr().cast(), use_ecores: 1, pad: 0 },
+        LaminarCpuBundleOp { r#fn: k1p_thunk, args: a5.as_ptr().cast(), use_ecores: 1, pad: 0 },
+    ];
+
+    for _ in 0..10 {
+        unsafe { run_graph(ops.as_ptr(), ops.len() as i32, 0) };
+    }
+    let mut t_graph = Vec::with_capacity(80);
+    for _ in 0..80 {
+        let t0 = Instant::now();
+        unsafe { run_graph(ops.as_ptr(), ops.len() as i32, 0) };
+        t_graph.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let mut t_sep = Vec::with_capacity(80);
+    for _ in 0..80 {
+        let t0 = Instant::now();
+        unsafe {
+            k1p_fn(x.as_ptr(), w_pk.as_ptr(), b_a.as_mut_ptr(), sc.as_ptr(), bi.as_ptr(), 4.0, h as i32, w_dim as i32, c_in as i32, c_out as i32, h as i32, w_dim as i32);
+            k1p_fn(b_a.as_ptr(), w_pk.as_ptr(), b_b.as_mut_ptr(), sc.as_ptr(), bi.as_ptr(), 4.0, h as i32, w_dim as i32, c_in as i32, c_out as i32, h as i32, w_dim as i32);
+            k1p_fn(b_b.as_ptr(), w_pk.as_ptr(), b_a.as_mut_ptr(), sc.as_ptr(), bi.as_ptr(), 4.0, h as i32, w_dim as i32, c_in as i32, c_out as i32, h as i32, w_dim as i32);
+            k1p_fn(b_a.as_ptr(), w_pk.as_ptr(), b_b.as_mut_ptr(), sc.as_ptr(), bi.as_ptr(), 4.0, h as i32, w_dim as i32, c_in as i32, c_out as i32, h as i32, w_dim as i32);
+            k1p_fn(b_b.as_ptr(), w_pk.as_ptr(), b_a.as_mut_ptr(), sc.as_ptr(), bi.as_ptr(), 4.0, h as i32, w_dim as i32, c_in as i32, c_out as i32, h as i32, w_dim as i32);
+            k1p_fn(b_a.as_ptr(), w_pk.as_ptr(), b_b.as_mut_ptr(), sc.as_ptr(), bi.as_ptr(), 4.0, h as i32, w_dim as i32, c_in as i32, c_out as i32, h as i32, w_dim as i32);
+        }
+        t_sep.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    t_graph.sort_by(f64::total_cmp);
+    t_sep.sort_by(f64::total_cmp);
+    let p50_g = t_graph[t_graph.len() / 2];
+    let p50_s = t_sep[t_sep.len() / 2];
+    eprintln!(
+        "[bench] .lam 6-op 1x1 packed graph: single-dispatch={p50_g:.3} ms (min={:.3} ms) vs 6 separate calls={p50_s:.3} ms (min={:.3} ms) | {:.2}x",
+        t_graph[0],
+        t_sep[0],
+        p50_s / p50_g
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
     reason = "Live Metal integration test verifies both FusedElementwise and Softmax pipelines end-to-end"
 )]
 fn test_live_metal_fused_elementwise_and_softmax() {

@@ -20,13 +20,90 @@ use crate::{
 };
 
 /// Lowers `program` into C++20 SIMD source for `arch` (`CpuAvx512`, `CpuAvx2`, or `CpuNeon`).
-#[expect(
-    clippy::too_many_lines,
-    reason = "Dispatches all 7 KernelBody variants into C++20 SIMD codegen."
-)]
 pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<EmittedKernelSource> {
-    let req = EpilogueRequirements::analyze(&program.epilogue);
-    let entry_symbol = if let Some(entry) = &program.entry_symbol
+    let entry_symbol = resolve_cpu_entry_symbol(program);
+
+    let mut src = String::with_capacity(6144);
+    emit_header(&mut src, program, arch);
+
+    let launch_grid = emit_cpu_program_body(&mut src, &entry_symbol, program, arch)?;
+    let wants_vnni = program.schedule.mma.is_cpu_vnni();
+    let compile_flags = cpu_compile_flags(arch, wants_vnni);
+
+    Ok(EmittedKernelSource {
+        program_name: program.name.clone(),
+        arch,
+        file_ext: arch.file_ext().to_owned(),
+        entry_symbol,
+        source: src,
+        compile_flags,
+        launch_grid,
+        launch_block: [1, 1, 1],
+        dynamic_smem_bytes: 0,
+        pdl_safe: true,
+    })
+}
+
+/// Lowers a slice of declarative [`KernelProgram`]s into a single self-contained C++20 shared
+/// library sharing one `KernelHybridPool` and exposing both per-kernel `extern "C"` symbols and
+/// single-dispatch multi-op graph execution (`laminar_cpu_bundle_run_graph` with sense-reversing
+/// `SpinBarrier` between ops and zero inter-layer pool wakeups).
+pub fn emit_cpu_bundle(
+    bundle_name: &str,
+    programs: &[KernelProgram],
+    arch: TargetArch,
+) -> anyhow::Result<EmittedKernelSource> {
+    anyhow::ensure!(
+        !programs.is_empty(),
+        "emit_cpu_bundle requires at least one KernelProgram"
+    );
+    let mut src = String::with_capacity(16384 + programs.len() * 4096);
+    emit_header(&mut src, &programs[0], arch);
+
+    let mut wants_vnni = false;
+    for prog in programs {
+        if prog.schedule.mma.is_cpu_vnni() {
+            wants_vnni = true;
+        }
+        let sym = resolve_cpu_entry_symbol(prog);
+        let _ = emit_cpu_program_body(&mut src, &sym, prog, arch)?;
+        emit_cpu_bundle_thunk(&mut src, &sym, prog);
+    }
+
+    let _ = writeln!(
+        src,
+        "\nextern \"C\" void laminar_cpu_bundle_run_graph(\n\
+             const LaminarCpuBundleOp* ops,\n\
+             int32_t num_ops,\n\
+             int32_t req_threads\n\
+         ) {{\n\
+             get_kernel_hybrid_pool().run_graph(ops, num_ops, req_threads);\n\
+         }}\n\
+         \n\
+         extern \"C\" int32_t laminar_cpu_bundle_topology(int32_t* pcores, int32_t* ecores) {{\n\
+             auto& pool = get_kernel_hybrid_pool();\n\
+             if (pcores) *pcores = pool.total_pcores;\n\
+             if (ecores) *ecores = pool.total_ecores;\n\
+             return pool.max_workers;\n\
+         }}"
+    );
+
+    Ok(EmittedKernelSource {
+        program_name: bundle_name.to_owned(),
+        arch,
+        file_ext: arch.file_ext().to_owned(),
+        entry_symbol: "laminar_cpu_bundle_run_graph".to_owned(),
+        source: src,
+        compile_flags: cpu_compile_flags(arch, wants_vnni),
+        launch_grid: [1, 1, 1],
+        launch_block: [1, 1, 1],
+        dynamic_smem_bytes: 0,
+        pdl_safe: true,
+    })
+}
+
+fn resolve_cpu_entry_symbol(program: &KernelProgram) -> String {
+    if let Some(entry) = &program.entry_symbol
         && !entry.trim().is_empty()
     {
         sanitize_ident(entry)
@@ -37,11 +114,131 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             }
             _ => sanitize_ident(&program.name),
         }
+    }
+}
+
+fn cpu_compile_flags(arch: TargetArch, wants_vnni: bool) -> Vec<String> {
+    match arch {
+        TargetArch::CpuAvx512 => {
+            let mut flags = vec![
+                "-std=c++20".to_owned(),
+                "-O3".to_owned(),
+                "-pthread".to_owned(),
+                "-fno-trapping-math".to_owned(),
+                "-fno-math-errno".to_owned(),
+                "-fno-signed-zeros".to_owned(),
+                "-ffinite-math-only".to_owned(),
+                "-mavx512f".to_owned(),
+                "-mavx512vl".to_owned(),
+                "-mfma".to_owned(),
+            ];
+            if wants_vnni {
+                flags.push("-mavx512vnni".to_owned());
+            }
+            flags
+        }
+        TargetArch::CpuAvx2 => {
+            let mut flags = vec![
+                "-std=c++20".to_owned(),
+                "-O3".to_owned(),
+                "-pthread".to_owned(),
+                "-fno-trapping-math".to_owned(),
+                "-fno-math-errno".to_owned(),
+                "-fno-signed-zeros".to_owned(),
+                "-ffinite-math-only".to_owned(),
+                "-mavx2".to_owned(),
+                "-mfma".to_owned(),
+            ];
+            if wants_vnni {
+                flags.push("-mavxvnni".to_owned());
+            }
+            flags
+        }
+        _ => vec![
+            "-std=c++20".to_owned(),
+            "-O3".to_owned(),
+            "-pthread".to_owned(),
+            "-fno-trapping-math".to_owned(),
+            "-fno-math-errno".to_owned(),
+            "-fno-signed-zeros".to_owned(),
+            "-ffinite-math-only".to_owned(),
+        ],
+    }
+}
+
+fn emit_cpu_bundle_thunk(out: &mut String, sym: &str, program: &KernelProgram) {
+    use crate::dsl::tile_ir::TileParam;
+
+    let params: Vec<TileParam> = match &program.body {
+        KernelBody::Contract(c) => c.full_cuda_params(),
+        KernelBody::TileProgram(tp) => tp.params.clone(),
+        _ => return,
     };
 
-    let mut src = String::with_capacity(6144);
-    emit_header(&mut src, program, arch);
+    let mut args = Vec::with_capacity(params.len());
+    for (idx, p) in params.iter().enumerate() {
+        match p {
+            TileParam::Buffer {
+                encoding,
+                read_only,
+                ..
+            } => {
+                let cq = if *read_only { "const " } else { "" };
+                let cty = match encoding {
+                    QuantEncoding::Bf16 | QuantEncoding::F16 | QuantEncoding::U16 => "uint16_t",
+                    QuantEncoding::F32 => "float",
+                    QuantEncoding::F64 => "double",
+                    QuantEncoding::I32 => "int",
+                    QuantEncoding::U32 => "uint32_t",
+                    QuantEncoding::I64 => "int64_t",
+                    QuantEncoding::U64 => "uint64_t",
+                    QuantEncoding::Int8 => "int8_t",
+                    _ => "uint8_t",
+                };
+                args.push(format!(
+                    "reinterpret_cast<{cq}{cty}*>(static_cast<uintptr_t>(_a[{idx}]))"
+                ));
+            }
+            TileParam::Scalar { encoding, .. } => match encoding {
+                QuantEncoding::F32 => args.push(format!(
+                    "([](uint64_t _v) {{ uint32_t _u = static_cast<uint32_t>(_v); float _f; std::memcpy(&_f, &_u, 4); return _f; }}(_a[{idx}]))"
+                )),
+                QuantEncoding::F64 => args.push(format!(
+                    "([](uint64_t _v) {{ double _d; std::memcpy(&_d, &_v, 8); return _d; }}(_a[{idx}]))"
+                )),
+                QuantEncoding::I32 => args.push(format!("static_cast<int>(_a[{idx}])")),
+                QuantEncoding::U32 => args.push(format!("static_cast<uint32_t>(_a[{idx}])")),
+                QuantEncoding::I64 => args.push(format!("static_cast<int64_t>(_a[{idx}])")),
+                QuantEncoding::U64 => args.push(format!("_a[{idx}]")),
+                other => args.push(format!(
+                    "static_cast<{}>(_a[{idx}])",
+                    other.cpp_storage_type()
+                )),
+            },
+        }
+    }
 
+    let _ = writeln!(
+        out,
+        "\nextern \"C\" void {sym}_thunk(const void* _raw_args) {{\n\
+             const uint64_t* _a = reinterpret_cast<const uint64_t*>(_raw_args);\n\
+             {sym}(\n        {}\n    );\n\
+         }}",
+        args.join(",\n        ")
+    );
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Dispatches all KernelBody variants into C++20 SIMD codegen."
+)]
+fn emit_cpu_program_body(
+    src: &mut String,
+    entry_symbol: &str,
+    program: &KernelProgram,
+    arch: TargetArch,
+) -> anyhow::Result<[u32; 3]> {
+    let req = EpilogueRequirements::analyze(&program.epilogue);
     let launch_grid = match &program.body {
         KernelBody::QuantGemv {
             m,
@@ -51,8 +248,8 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             out_enc,
             grouped_experts,
         } => emit_quant_gemv(
-            &mut src,
-            &entry_symbol,
+            src,
+            entry_symbol,
             *m,
             *k,
             *weight_enc,
@@ -74,8 +271,8 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             trans_b,
             accumulate,
         } => emit_tiled_gemm(
-            &mut src,
-            &entry_symbol,
+            src,
+            entry_symbol,
             *m,
             *n,
             *k,
@@ -96,8 +293,8 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             residual_add,
             ..
         } => emit_rms_norm(
-            &mut src,
-            &entry_symbol,
+            src,
+            entry_symbol,
             *hidden,
             *eps,
             *one_plus_weight,
@@ -114,8 +311,8 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             out_enc,
             ..
         } => emit_swiglu_fused(
-            &mut src,
-            &entry_symbol,
+            src,
+            entry_symbol,
             *hidden,
             *intermediate,
             *weight_enc,
@@ -131,8 +328,8 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             weight_enc,
             shared_gate,
         } => emit_moe_combine(
-            &mut src,
-            &entry_symbol,
+            src,
+            entry_symbol,
             *hidden,
             *top_k,
             *weight_enc,
@@ -154,8 +351,8 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             output_gate,
             paged_block_size,
         } => emit_attention_decode(
-            &mut src,
-            &entry_symbol,
+            src,
+            entry_symbol,
             *head_dim,
             *num_q_heads,
             *num_kv_heads,
@@ -178,8 +375,8 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             out_enc,
             ..
         } => emit_attention_split_reduce(
-            &mut src,
-            &entry_symbol,
+            src,
+            entry_symbol,
             *head_dim,
             *num_q_heads,
             *split_kv,
@@ -197,8 +394,8 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             causal,
             ..
         } => emit_attention_prefill(
-            &mut src,
-            &entry_symbol,
+            src,
+            entry_symbol,
             *head_dim,
             *num_q_heads,
             *num_kv_heads,
@@ -217,8 +414,8 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             kv_enc,
             split_kv,
         } => emit_mla_decode(
-            &mut src,
-            &entry_symbol,
+            src,
+            entry_symbol,
             *kv_lora_rank,
             *qk_rope_head_dim,
             *v_head_dim,
@@ -237,8 +434,8 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             l2_norm_qk,
             gated_rmsnorm,
         } => emit_recurrent_gdn(
-            &mut src,
-            &entry_symbol,
+            src,
+            entry_symbol,
             *head_dim,
             *num_heads,
             *state_enc,
@@ -255,8 +452,8 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             silu,
             act_enc,
         } => emit_causal_conv1d(
-            &mut src,
-            &entry_symbol,
+            src,
+            entry_symbol,
             *channels,
             *kernel_size,
             *silu,
@@ -271,8 +468,8 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             d_state,
             state_enc,
         } => emit_recurrent_ssm(
-            &mut src,
-            &entry_symbol,
+            src,
+            entry_symbol,
             *num_heads,
             *head_dim,
             *d_state,
@@ -291,8 +488,8 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             qk_norm,
             kv_enc,
         } => emit_rope_qknorm_kv_write(
-            &mut src,
-            &entry_symbol,
+            src,
+            entry_symbol,
             *head_dim,
             *num_q_heads,
             *num_kv_heads,
@@ -309,22 +506,22 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             vocab_size,
             act_enc,
             backward,
-        } => emit_cross_entropy_loss(&mut src, &entry_symbol, *vocab_size, *act_enc, *backward),
+        } => emit_cross_entropy_loss(src, entry_symbol, *vocab_size, *act_enc, *backward),
         KernelBody::RmsNormBwd {
             hidden,
             eps,
             one_plus_weight,
             act_enc,
         } => emit_rms_norm_bwd(
-            &mut src,
-            &entry_symbol,
+            src,
+            entry_symbol,
             *hidden,
             *eps,
             *one_plus_weight,
             *act_enc,
         ),
         KernelBody::SiluMulBwd { hidden, act_enc } => {
-            emit_silu_mul_bwd(&mut src, &entry_symbol, *hidden, *act_enc)
+            emit_silu_mul_bwd(src, entry_symbol, *hidden, *act_enc)
         }
         KernelBody::RopeBwd {
             head_dim,
@@ -333,8 +530,8 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             act_enc,
             ..
         } => emit_rope_bwd(
-            &mut src,
-            &entry_symbol,
+            src,
+            entry_symbol,
             *head_dim,
             *rot_dim,
             *rope_theta,
@@ -347,8 +544,8 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             act_enc,
             ..
         } => emit_attention_bwd(
-            &mut src,
-            &entry_symbol,
+            src,
+            entry_symbol,
             *head_dim,
             *causal,
             *sliding_window,
@@ -359,15 +556,15 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             param_enc,
             state_enc,
             ..
-        } => emit_adamw_step(&mut src, &entry_symbol, *num_elems, *param_enc, *state_enc),
+        } => emit_adamw_step(src, entry_symbol, *num_elems, *param_enc, *state_enc),
         KernelBody::FusedElementwise {
             num_inputs,
             steps,
             output_steps,
             act_enc,
         } => emit_fused_elementwise(
-            &mut src,
-            &entry_symbol,
+            src,
+            entry_symbol,
             *num_inputs,
             steps,
             output_steps,
@@ -379,8 +576,8 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             weight_enc,
             out_enc,
         } => emit_embed_lookup(
-            &mut src,
-            &entry_symbol,
+            src,
+            entry_symbol,
             *vocab_size,
             *hidden,
             *weight_enc,
@@ -390,31 +587,31 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             vocab_size,
             hidden,
             act_enc,
-        } => emit_embed_bwd(&mut src, &entry_symbol, *vocab_size, *hidden, *act_enc),
+        } => emit_embed_bwd(src, entry_symbol, *vocab_size, *hidden, *act_enc),
         KernelBody::GradClipNorm {
             num_elems,
             max_norm,
             act_enc,
-        } => emit_grad_clip_norm(&mut src, &entry_symbol, *num_elems, *max_norm, *act_enc),
+        } => emit_grad_clip_norm(src, entry_symbol, *num_elems, *max_norm, *act_enc),
         KernelBody::LayerNorm {
             hidden,
             eps,
             has_bias,
             act_enc,
-        } => emit_layer_norm(&mut src, &entry_symbol, *hidden, *eps, *has_bias, *act_enc),
+        } => emit_layer_norm(src, entry_symbol, *hidden, *eps, *has_bias, *act_enc),
         KernelBody::LayerNormBwd {
             hidden,
             eps,
             has_bias,
             act_enc,
-        } => emit_layer_norm_bwd(&mut src, &entry_symbol, *hidden, *eps, *has_bias, *act_enc),
+        } => emit_layer_norm_bwd(src, entry_symbol, *hidden, *eps, *has_bias, *act_enc),
         KernelBody::Softmax {
             cols,
             act_enc,
             backward,
-        } => emit_softmax(&mut src, &entry_symbol, *cols, *act_enc, *backward),
+        } => emit_softmax(src, entry_symbol, *cols, *act_enc, *backward),
         KernelBody::QuantizeMxfp8 { cols, act_enc } => {
-            emit_quantize_mxfp8(&mut src, &entry_symbol, *cols, *act_enc)
+            emit_quantize_mxfp8(src, entry_symbol, *cols, *act_enc)
         }
         KernelBody::HyperConnectionsMix {
             hidden,
@@ -492,85 +689,26 @@ pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<Emi
             );
             [1, 1, 1]
         }
-        KernelBody::TileProgram(tp) => emit_tile_program_cpu(&mut src, &entry_symbol, tp, program),
-        KernelBody::Contract(c) => emit_contract_cpu(&mut src, &entry_symbol, c, program, arch),
+        KernelBody::TileProgram(tp) => emit_tile_program_cpu(src, entry_symbol, tp, program),
+        KernelBody::Contract(c) => emit_contract_cpu(src, entry_symbol, c, program, arch),
         KernelBody::TiledGemmDesc(g) => {
-            emit_tiled_gemm_desc_cpu(&mut src, &entry_symbol, g, program, arch)
+            emit_tiled_gemm_desc_cpu(src, entry_symbol, g, program, arch)
         }
-        KernelBody::Scan(s) => emit_scan_cpu(&mut src, &entry_symbol, s, program),
+        KernelBody::Scan(s) => emit_scan_cpu(src, entry_symbol, s, program),
         KernelBody::Custom(custom) => {
             if custom.resolve_target(arch).is_none()
                 && let Some(fallback) = &custom.fallback_op
             {
                 let mut fb_prog = program.clone();
-                fb_prog.name = entry_symbol;
+                entry_symbol.clone_into(&mut fb_prog.name);
                 fb_prog.body = (**fallback).clone();
-                return emit_cpu(&fb_prog, arch);
+                return emit_cpu_program_body(src, entry_symbol, &fb_prog, arch);
             }
-            emit_custom_cpu(&mut src, &entry_symbol, custom, program, arch, req)?
+            emit_custom_cpu(src, entry_symbol, custom, program, arch, req)?
         }
     };
 
-    let wants_vnni = program.schedule.mma.is_cpu_vnni();
-    let compile_flags = match arch {
-        TargetArch::CpuAvx512 => {
-            let mut flags = vec![
-                "-std=c++20".to_owned(),
-                "-O3".to_owned(),
-                "-pthread".to_owned(),
-                "-fno-trapping-math".to_owned(),
-                "-fno-math-errno".to_owned(),
-                "-fno-signed-zeros".to_owned(),
-                "-ffinite-math-only".to_owned(),
-                "-mavx512f".to_owned(),
-                "-mavx512vl".to_owned(),
-                "-mfma".to_owned(),
-            ];
-            if wants_vnni {
-                flags.push("-mavx512vnni".to_owned());
-            }
-            flags
-        }
-        TargetArch::CpuAvx2 => {
-            let mut flags = vec![
-                "-std=c++20".to_owned(),
-                "-O3".to_owned(),
-                "-pthread".to_owned(),
-                "-fno-trapping-math".to_owned(),
-                "-fno-math-errno".to_owned(),
-                "-fno-signed-zeros".to_owned(),
-                "-ffinite-math-only".to_owned(),
-                "-mavx2".to_owned(),
-                "-mfma".to_owned(),
-            ];
-            if wants_vnni {
-                flags.push("-mavxvnni".to_owned());
-            }
-            flags
-        }
-        _ => vec![
-            "-std=c++20".to_owned(),
-            "-O3".to_owned(),
-            "-pthread".to_owned(),
-            "-fno-trapping-math".to_owned(),
-            "-fno-math-errno".to_owned(),
-            "-fno-signed-zeros".to_owned(),
-            "-ffinite-math-only".to_owned(),
-        ],
-    };
-
-    Ok(EmittedKernelSource {
-        program_name: program.name.clone(),
-        arch,
-        file_ext: arch.file_ext().to_owned(),
-        entry_symbol,
-        source: src,
-        compile_flags,
-        launch_grid,
-        launch_block: [1, 1, 1],
-        dynamic_smem_bytes: 0,
-        pdl_safe: true,
-    })
+    Ok(launch_grid)
 }
 
 fn sanitize_ident(name: &str) -> String {
@@ -4203,7 +4341,7 @@ fn emit_tile_program_cpu(
                 out,
                 "        }}\n\
                      }};\n\
-                     if (_rows >= 4 && _rows * _width >= 16384LL && _rows <= 2147483647LL) {{\n\
+                     if ((tl_active_graph_ctx != nullptr && _rows > 0 && _rows <= 2147483647LL) || (_rows >= 4 && _rows * _width >= 16384LL && _rows <= 2147483647LL)) {{\n\
                          const int32_t _n = static_cast<int32_t>(_rows);\n\
                          const bool _use_e = (_rows * _width >= 262144LL);\n\
                          get_kernel_hybrid_pool().parallel_for(_n, 1, std::min(_n / 3, 12), _use_e, _run_rows);\n\
@@ -4252,7 +4390,7 @@ fn emit_tile_program_cpu(
                 "            }}\n\
                          }}\n\
                      }};\n\
-                     if (_rows >= 4 && _rows * _groups * _width >= 16384LL && _rows <= 2147483647LL) {{\n\
+                     if ((tl_active_graph_ctx != nullptr && _rows > 0 && _rows <= 2147483647LL) || (_rows >= 4 && _rows * _groups * _width >= 16384LL && _rows <= 2147483647LL)) {{\n\
                          const int32_t _n = static_cast<int32_t>(_rows);\n\
                          const bool _use_e = (_rows * _groups * _width >= 262144LL);\n\
                          get_kernel_hybrid_pool().parallel_for(_n, 1, std::min(_n / 3, 12), _use_e, _run_rows);\n\
@@ -4799,7 +4937,7 @@ fn emit_contract_cpu(
                                      }}\n\
                                  }}\n\
                              }};\n\
-                             if (total_macs >= 65536LL && n_m12 >= 8) {{\n\
+                             if (tl_active_graph_ctx != nullptr || (total_macs >= 65536LL && n_m12 >= 8)) {{\n\
                                  const int32_t p_chunk = std::max(4, std::min(16, n_m12 / 16));\n\
                                  get_kernel_hybrid_pool().parallel_for(n_m12, p_chunk, std::min(n_m12 / 3, 32), total_macs >= 8000000LL, run_pw_tiles);\n\
                              }} else {{\n\
@@ -4928,7 +5066,7 @@ fn emit_contract_cpu(
                                  }}\n\
                              }}\n\
                          }};\n\
-                         if (total_macs >= 65536LL && out_h >= 4) {{\n\
+                         if (tl_active_graph_ctx != nullptr || (total_macs >= 65536LL && out_h >= 4)) {{\n\
                              const int32_t p_chunk = (total_macs < 8000000LL) ? 4 : 2;\n\
                              get_kernel_hybrid_pool().parallel_for(out_h, p_chunk, std::min(out_h / 3, 16), total_macs >= 8000000LL, run_rows);\n\
                          }} else {{\n\
@@ -5074,7 +5212,7 @@ fn emit_contract_cpu(
                              }}\n\
                          }};\n\
                          const int64_t total_macs = static_cast<int64_t>(M) * static_cast<int64_t>(out_ch) * static_cast<int64_t>(K);\n\
-                         if (total_macs >= 32768LL && out_h >= 4) {{\n\
+                         if (tl_active_graph_ctx != nullptr || (total_macs >= 32768LL && out_h >= 4)) {{\n\
                              get_kernel_hybrid_pool().parallel_for(out_h, 2, std::min(out_h / 3, 16), total_macs >= 1500000LL, run_rows);\n\
                          }} else {{\n\
                              run_rows(0, out_h);\n\

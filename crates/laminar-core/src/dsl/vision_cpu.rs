@@ -434,33 +434,10 @@ struct HybridPool {
     alignas(64) std::atomic<int32_t> finished_workers{0};
 
     HybridPool() {
-#if defined(__linux__)
-        auto p_all = parse_cpu_list_file("/sys/devices/cpu_core/cpus");
-        auto e_all = parse_cpu_list_file("/sys/devices/cpu_atom/cpus");
-        if (!p_all.empty()) {
-            auto p_phys = dedup_physical_cpus(p_all);
-            auto e_phys = dedup_physical_cpus(e_all);
-            total_pcores = static_cast<int32_t>(p_phys.size());
-            total_ecores = static_cast<int32_t>(e_phys.size());
-            cpu_ids = p_phys;
-            cpu_ids.insert(cpu_ids.end(), e_phys.begin(), e_phys.end());
-        } else {
-            auto online = parse_cpu_list_file("/sys/devices/system/cpu/online");
-            auto phys = dedup_physical_cpus(online);
-            if (phys.empty()) {
-                int hc = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
-                for (int i = 0; i < hc; ++i) phys.push_back(i);
-            }
-            total_pcores = static_cast<int32_t>(phys.size());
-            total_ecores = 0;
-            cpu_ids = phys;
-        }
-#else
-        int hc = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
-        total_pcores = hc;
-        total_ecores = 0;
-        for (int i = 0; i < hc; ++i) cpu_ids.push_back(i);
-#endif
+        HybridTopology topo = HybridTopology::detect();
+        cpu_ids = std::move(topo.cpu_ids);
+        total_pcores = topo.total_pcores;
+        total_ecores = topo.total_ecores;
         max_workers = std::max(1, static_cast<int32_t>(cpu_ids.size()));
         workers.reserve(static_cast<size_t>(max_workers - 1));
         for (int32_t tid = 1; tid < max_workers; ++tid) {
@@ -2024,35 +2001,7 @@ static void run_conv2d_fp32(const LaminarCpuOp& op, const HybridTaskCtx& ctx, bo
         const float* __restrict__ res_row = res_all ? (res_all + (static_cast<size_t>(bi) * out_h + oy) * out_w * out_c_pad) : nullptr;
 
         int32_t ob = 0;
-#if defined(__AVX2__) && defined(__FMA__)
-        const __m256 vzero = _mm256_setzero_ps();
-        for (; ob < oc_blocks; ++ob) {
-            const float* wb0 = w_p + static_cast<size_t>(ob) * w_ob_stride;
-            const __m256 bv0 = _mm256_loadu_ps(b_p + ob * 8);
-            for (int32_t ox = 0; ox < out_w; ++ox) {
-                __m256 a0 = bv0;
-                const int32_t ix0 = ox * stride - pad;
-                for (int32_t ky = 0; ky < ks; ++ky) {
-                    int32_t iy = oy * stride + ky - pad;
-                    if (static_cast<uint32_t>(iy) >= static_cast<uint32_t>(in_h)) continue;
-                    const float* in_row = in_b + static_cast<size_t>(iy) * in_w * in_c_pad;
-                    for (int32_t kx = 0; kx < ks; ++kx) {
-                        int32_t ix = ix0 + kx;
-                        if (static_cast<uint32_t>(ix) >= static_cast<uint32_t>(in_w)) continue;
-                        const float* px = in_row + static_cast<size_t>(ix) * in_c_pad;
-                        const float* wp0 = wb0 + static_cast<size_t>(ky * ks + kx) * in_ch * 8;
-                        for (int32_t ic = 0; ic < in_ch; ++ic) {
-                            a0 = _mm256_fmadd_ps(_mm256_broadcast_ss(px + ic), _mm256_loadu_ps(wp0 + ic * 8), a0);
-                        }
-                    }
-                }
-                const size_t off0 = static_cast<size_t>(ox) * out_c_pad + ob * 8;
-                if (res_row) a0 = _mm256_add_ps(a0, _mm256_loadu_ps(res_row + off0));
-                if (op.relu) a0 = _mm256_max_ps(a0, vzero);
-                _mm256_storeu_ps(out_row + off0, a0);
-            }
-        }
-#elif defined(__ARM_NEON) || defined(__aarch64__)
+#if defined(__ARM_NEON) || defined(__aarch64__)
         const float32x4_t vzero = vdupq_n_f32(0.0f);
         for (; ob < oc_blocks; ++ob) {
             const float* wb0 = w_p + static_cast<size_t>(ob) * w_ob_stride;
@@ -2236,44 +2185,30 @@ static int32_t vnni_micro_row_16x6(
         epilogue_store_16u8_fast<HAS_RES, false>(acc[8],  acc[9],  esc_p, eb_p, eff_res_s, HAS_RES ? (res_row_ob + base + 4 * out_c_pad) : nullptr, dummy_mask, out_row_ob + base + 4 * out_c_pad);
         epilogue_store_16u8_fast<HAS_RES, false>(acc[10], acc[11], esc_p, eb_p, eff_res_s, HAS_RES ? (res_row_ob + base + 5 * out_c_pad) : nullptr, dummy_mask, out_row_ob + base + 5 * out_c_pad);
 #else
-        __m256i a00 = _mm256_setzero_si256(), a10 = _mm256_setzero_si256();
-        __m256i a01 = _mm256_setzero_si256(), a11 = _mm256_setzero_si256();
-        __m256i a02 = _mm256_setzero_si256(), a12 = _mm256_setzero_si256();
-        __m256i a03 = _mm256_setzero_si256(), a13 = _mm256_setzero_si256();
-        __m256i a04 = _mm256_setzero_si256(), a14 = _mm256_setzero_si256();
-        __m256i a05 = _mm256_setzero_si256(), a15 = _mm256_setzero_si256();
+        alignas(32) __m256i acc[12];
+        for (int i = 0; i < 12; ++i) acc[i] = _mm256_setzero_si256();
         const int32_t ix0 = ox * STRIDE - pad;
         for (int32_t ky = 0; ky < KS; ++ky) {
             const uint8_t* __restrict__ in_row = in_rows[ky];
             if constexpr (KS > 1) { if (!in_row) continue; }
             for (int32_t kx = 0; kx < KS; ++kx) {
                 const uint8_t* __restrict__ p0 = in_row + static_cast<size_t>(ix0 + kx) * in_c_pad;
-                const uint8_t* __restrict__ p1 = p0 + x_step;
-                const uint8_t* __restrict__ p2 = p1 + x_step;
-                const uint8_t* __restrict__ p3 = p2 + x_step;
-                const uint8_t* __restrict__ p4 = p3 + x_step;
-                const uint8_t* __restrict__ p5 = p4 + x_step;
                 const int8_t* __restrict__ wp = wb + static_cast<size_t>(ky * KS + kx) * ic4 * 64;
-                for (int32_t ig = 0; ig < ic4; ++ig) {
+                for (int32_t ig = 0; ig < ic4; ++ig, wp += 64) {
                     __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp));
                     __m256i w1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp + 32));
-                    wp += 64;
-                    __m256i x;
-                    x = broadcast_u8x4(p0 + ig * 4); a00 = vnni_dpbusd(a00, x, w0); a10 = vnni_dpbusd(a10, x, w1);
-                    x = broadcast_u8x4(p1 + ig * 4); a01 = vnni_dpbusd(a01, x, w0); a11 = vnni_dpbusd(a11, x, w1);
-                    x = broadcast_u8x4(p2 + ig * 4); a02 = vnni_dpbusd(a02, x, w0); a12 = vnni_dpbusd(a12, x, w1);
-                    x = broadcast_u8x4(p3 + ig * 4); a03 = vnni_dpbusd(a03, x, w0); a13 = vnni_dpbusd(a13, x, w1);
-                    x = broadcast_u8x4(p4 + ig * 4); a04 = vnni_dpbusd(a04, x, w0); a14 = vnni_dpbusd(a14, x, w1);
-                    x = broadcast_u8x4(p5 + ig * 4); a05 = vnni_dpbusd(a05, x, w0); a15 = vnni_dpbusd(a15, x, w1);
+                    const uint8_t* q = p0 + ig * 4;
+                    for (int p = 0; p < 6; ++p) {
+                        __m256i x = broadcast_u8x4(q + p * x_step);
+                        acc[p * 2]     = vnni_dpbusd(acc[p * 2],     x, w0);
+                        acc[p * 2 + 1] = vnni_dpbusd(acc[p * 2 + 1], x, w1);
+                    }
                 }
             }
         }
-        epilogue_store_16u8_fast<HAS_RES, false>(a00, a10, esc_p, eb_p, eff_res_s, HAS_RES ? (res_row_ob + base + 0 * out_c_pad) : nullptr, dummy_mask, out_row_ob + base + 0 * out_c_pad);
-        epilogue_store_16u8_fast<HAS_RES, false>(a01, a11, esc_p, eb_p, eff_res_s, HAS_RES ? (res_row_ob + base + 1 * out_c_pad) : nullptr, dummy_mask, out_row_ob + base + 1 * out_c_pad);
-        epilogue_store_16u8_fast<HAS_RES, false>(a02, a12, esc_p, eb_p, eff_res_s, HAS_RES ? (res_row_ob + base + 2 * out_c_pad) : nullptr, dummy_mask, out_row_ob + base + 2 * out_c_pad);
-        epilogue_store_16u8_fast<HAS_RES, false>(a03, a13, esc_p, eb_p, eff_res_s, HAS_RES ? (res_row_ob + base + 3 * out_c_pad) : nullptr, dummy_mask, out_row_ob + base + 3 * out_c_pad);
-        epilogue_store_16u8_fast<HAS_RES, false>(a04, a14, esc_p, eb_p, eff_res_s, HAS_RES ? (res_row_ob + base + 4 * out_c_pad) : nullptr, dummy_mask, out_row_ob + base + 4 * out_c_pad);
-        epilogue_store_16u8_fast<HAS_RES, false>(a05, a15, esc_p, eb_p, eff_res_s, HAS_RES ? (res_row_ob + base + 5 * out_c_pad) : nullptr, dummy_mask, out_row_ob + base + 5 * out_c_pad);
+        for (int p = 0; p < 6; ++p) {
+            epilogue_store_16u8_fast<HAS_RES, false>(acc[p * 2], acc[p * 2 + 1], esc_p, eb_p, eff_res_s, HAS_RES ? (res_row_ob + base + p * out_c_pad) : nullptr, dummy_mask, out_row_ob + base + p * out_c_pad);
+        }
 #endif
     }
     return ox;
@@ -2314,12 +2249,8 @@ static int32_t vnni_micro_row_8x12(
         vnni_accum_8x12_asm(&args);
         for (int32_t p = 0; p < 12; ++p) st8(p, acc[p]);
 #else
-        __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
-        __m256i a2 = _mm256_setzero_si256(), a3 = _mm256_setzero_si256();
-        __m256i a4 = _mm256_setzero_si256(), a5 = _mm256_setzero_si256();
-        __m256i a6 = _mm256_setzero_si256(), a7 = _mm256_setzero_si256();
-        __m256i a8 = _mm256_setzero_si256(), a9 = _mm256_setzero_si256();
-        __m256i a10 = _mm256_setzero_si256(), a11 = _mm256_setzero_si256();
+        alignas(32) __m256i acc[12];
+        for (int i = 0; i < 12; ++i) acc[i] = _mm256_setzero_si256();
         const int32_t ix0 = ox * STRIDE - pad;
         for (int32_t ky = 0; ky < KS; ++ky) {
             const uint8_t* __restrict__ in_row = in_rows[ky];
@@ -2327,28 +2258,16 @@ static int32_t vnni_micro_row_8x12(
             for (int32_t kx = 0; kx < KS; ++kx) {
                 const uint8_t* __restrict__ p0 = in_row + static_cast<size_t>(ix0 + kx) * in_c_pad;
                 const int8_t* __restrict__ wp = wb + static_cast<size_t>(ky * KS + kx) * ic4 * 64;
-                for (int32_t ig = 0; ig < ic4; ++ig) {
+                for (int32_t ig = 0; ig < ic4; ++ig, wp += 64) {
                     __m256i w0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wp));
-                    wp += 64;
                     const uint8_t* q = p0 + ig * 4;
-                    a0  = vnni_dpbusd(a0,  broadcast_u8x4(q),               w0);
-                    a1  = vnni_dpbusd(a1,  broadcast_u8x4(q + 1 * x_step),  w0);
-                    a2  = vnni_dpbusd(a2,  broadcast_u8x4(q + 2 * x_step),  w0);
-                    a3  = vnni_dpbusd(a3,  broadcast_u8x4(q + 3 * x_step),  w0);
-                    a4  = vnni_dpbusd(a4,  broadcast_u8x4(q + 4 * x_step),  w0);
-                    a5  = vnni_dpbusd(a5,  broadcast_u8x4(q + 5 * x_step),  w0);
-                    a6  = vnni_dpbusd(a6,  broadcast_u8x4(q + 6 * x_step),  w0);
-                    a7  = vnni_dpbusd(a7,  broadcast_u8x4(q + 7 * x_step),  w0);
-                    a8  = vnni_dpbusd(a8,  broadcast_u8x4(q + 8 * x_step),  w0);
-                    a9  = vnni_dpbusd(a9,  broadcast_u8x4(q + 9 * x_step),  w0);
-                    a10 = vnni_dpbusd(a10, broadcast_u8x4(q + 10 * x_step), w0);
-                    a11 = vnni_dpbusd(a11, broadcast_u8x4(q + 11 * x_step), w0);
+                    for (int p = 0; p < 12; ++p) {
+                        acc[p] = vnni_dpbusd(acc[p], broadcast_u8x4(q + p * x_step), w0);
+                    }
                 }
             }
         }
-        st8(0, a0); st8(1, a1); st8(2, a2); st8(3, a3);
-        st8(4, a4); st8(5, a5); st8(6, a6); st8(7, a7);
-        st8(8, a8); st8(9, a9); st8(10, a10); st8(11, a11);
+        for (int p = 0; p < 12; ++p) st8(p, acc[p]);
 #endif
     }
     return ox;

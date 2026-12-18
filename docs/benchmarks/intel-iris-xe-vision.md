@@ -5,7 +5,7 @@ Live hardware measurements for Laminar's dynamically-loaded **Vulkan 1.2/1.3 Com
 - **Commits**: `7b08e5b` (Vulkan runtime + `nuc-iris-xe` targets + vision kernels), `380b706` (Level Zero runtime + OpenCL-C/SPIR-V lowering + showdown benchmark)
 - **Implementation**:
   - Vulkan vision lowering: [`crates/laminar-core/src/dsl/vision.rs`](../../crates/laminar-core/src/dsl/vision.rs)
-  - Level Zero vision & CNN lowering: [`crates/laminar-core/src/dsl/vision_l0.rs`](../../crates/laminar-core/src/dsl/vision_l0.rs), [`crates/laminar-core/src/dsl/vision_l0_cnn.rs`](../../crates/laminar-core/src/dsl/vision_l0_cnn.rs)
+  - Level Zero vision & CNN lowering: [`crates/laminar-core/src/dsl/lower_level_zero.rs`](../../crates/laminar-core/src/dsl/lower_level_zero.rs), [`crates/laminar-core/src/dsl/vision_l0.rs`](../../crates/laminar-core/src/dsl/vision_l0.rs), [`crates/laminar-core/src/dsl/vision_l0_cnn.rs`](../../crates/laminar-core/src/dsl/vision_l0_cnn.rs)
   - Hybrid CPU SIMD lowering & microkernels: [`crates/laminar-core/src/dsl/cpu_microkernels.rs`](../../crates/laminar-core/src/dsl/cpu_microkernels.rs), [`crates/laminar-core/src/dsl/lower_cpu.rs`](../../crates/laminar-core/src/dsl/lower_cpu.rs), [`crates/laminar-core/src/dsl/vision_cpu.rs`](../../crates/laminar-core/src/dsl/vision_cpu.rs)
   - Declarative `.lam` vision stdlib: [`stdlib/vision.lam`](../../stdlib/vision.lam)
   - Runtimes: [`crates/laminar-runtime/src/vulkan.rs`](../../crates/laminar-runtime/src/vulkan.rs), [`crates/laminar-runtime/src/level_zero.rs`](../../crates/laminar-runtime/src/level_zero.rs), [`crates/laminar-runtime/src/vision_session_l0.rs`](../../crates/laminar-runtime/src/vision_session_l0.rs), [`crates/laminar-runtime/src/vision_session_cpu.rs`](../../crates/laminar-runtime/src/vision_session_cpu.rs)
@@ -111,6 +111,8 @@ Using sysfs physical-core discovery (`/sys/devices/cpu_core`, `/sys/devices/cpu_
 | **`.lam` `QuantGemv` `FP32` `4096²`** (`lower_cpu.rs` 4-row FMA) | — | **`1.424 ms`** (**`47.1 GB/s`**) | **`92%`** of DDR4-3200 peak (`276.3 GB/s` on M5 Max) |
 | **`.lam` `contract conv2d` `U8×I8` `3×3 s=2`** (`stdlib/vision.lam`) | — | **`0.278 ms`** (**`1,911.0 GOPS`**) | **`1.93 TOPS`** peak, direct-spatial VNNI + AVX2 vectorized u8 requant |
 | **`.lam` `contract conv2d` `U8×I8` `1×1 s=1`** (`60×80×48→24`, packed) | — | **`0.022 ms`** (**`499.0 GOPS`**) | **`505.4 GOPS`** peak, zero-repack + flat `12`-px sweep + auto `8×12` tail |
+| **`.lam` 6-op `emit_cpu_bundle` graph** (`6× 1×1` packed, `SpinBarrier`) | — | **`0.152 ms`** (`0.146` min) | Single-wakeup multi-op `HybridPool` (`~25 µs`/layer, bit-exact parity) |
+| **`.lam` `stdlib/vision.lam` on Intel Level Zero** (`emit_level_zero`, Iris Xe) | — | **`0.065 ms`** (`1×1`) · **`0.658 ms`** min (`3×3 s=2`) | **`806.5 GOPS`** `dp4a` `block_read4`, shared CPU-VNNI `oc16_ic4` weights, `max_diff=0` |
 | **`.lam` `contract conv2d` `FP32` `3×3 s=1`** (`stdlib/vision.lam`) | — | **`0.197 ms`** (**`574.0 GFLOP/s`**) | **`590.8 GFLOP/s`** peak (`674.1 GFLOP/s` on M5 Max) |
 
 ---

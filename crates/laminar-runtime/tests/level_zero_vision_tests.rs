@@ -1452,3 +1452,392 @@ fn vision_level_zero_bayer_peak_extract_and_dmabuf_live_when_available() {
         }
     }
 }
+
+#[test]
+#[ignore = "Requires live Intel Level Zero GPU (Iris Xe / Arc) + clang-18 + llvm-spirv-18"]
+#[expect(
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::many_single_char_names,
+    clippy::similar_names,
+    reason = "Live Iris Xe parity and throughput test for declarative stdlib/vision.lam kernels via emit_level_zero"
+)]
+fn level_zero_declarative_vision_lam_parity_and_bench() {
+    use std::time::Instant;
+
+    use laminar_core::dsl::{
+        emit_level_zero, level_zero_contract_conv2d_dispatch, level_zero_tile_program_dispatch,
+        pack_weights_oihw_to_cpu_vnni_oc16_ic4,
+    };
+
+    if !LevelZeroRuntime::is_available() {
+        eprintln!("Level Zero runtime unavailable on this host; skipping.");
+        return;
+    }
+    let rt = LevelZeroRuntime::new().expect("LevelZeroRuntime::new");
+    let mut imm = rt.create_immediate_list().expect("create_immediate_list");
+    let nuc = TargetSpec::from_preset("nuc-iris-xe").expect("nuc-iris-xe");
+
+    let src = include_str!("../../../stdlib/vision.lam");
+    let kernels = laminar_core::lang::parse_lam(src).expect("parse stdlib/vision.lam");
+    let find = |name: &str| kernels.iter().find(|k| k.name == name).unwrap().clone();
+
+    // 1. vision_conv2d_f32_k3s1_res_relu parity (FP32 3x3 + bias + residual + ReLU)
+    {
+        let (h, w_dim, in_ch, out_ch) = (16usize, 20usize, 16usize, 24usize);
+        let prog = find("vision_conv2d_f32_k3s1_res_relu");
+        let em = emit_level_zero(&prog, &nuc).expect("emit_level_zero f32");
+        let kern = rt
+            .compile_opencl_module(&em.source)
+            .expect("compile L0 f32 conv2d")
+            .create_kernel(&em.entry_symbol)
+            .unwrap();
+        let x: Vec<f32> = (0..h * w_dim * in_ch)
+            .map(|i| ((i as i32 * 13 + 7) % 23 - 11) as f32 * 0.05)
+            .collect();
+        let wt: Vec<f32> = (0..out_ch * 9 * in_ch)
+            .map(|i| ((i as i32 * 17 + 3) % 19 - 9) as f32 * 0.04)
+            .collect();
+        let bias: Vec<f32> = (0..out_ch).map(|i| (i as f32 - 12.0) * 0.05).collect();
+        let res: Vec<f32> = (0..h * w_dim * out_ch)
+            .map(|i| ((i as i32 * 7) % 11 - 5) as f32 * 0.03)
+            .collect();
+        let bx = rt.alloc_host_f32(&x).unwrap();
+        let bw = rt.alloc_host_f32(&wt).unwrap();
+        let bout = rt.alloc_host(h * w_dim * out_ch * 4).unwrap();
+        let bb = rt.alloc_host_f32(&bias).unwrap();
+        let bres = rt.alloc_host_f32(&res).unwrap();
+        let (gc, gs) = level_zero_contract_conv2d_dispatch(h, w_dim, out_ch);
+        imm.dispatch_sync(
+            &kern,
+            &[
+                LevelZeroArg::Buffer(&bx),
+                LevelZeroArg::Buffer(&bw),
+                LevelZeroArg::Buffer(&bout),
+                LevelZeroArg::Buffer(&bb),
+                LevelZeroArg::Buffer(&bres),
+                LevelZeroArg::I32(h as i32),
+                LevelZeroArg::I32(w_dim as i32),
+                LevelZeroArg::I32(in_ch as i32),
+                LevelZeroArg::I32(out_ch as i32),
+                LevelZeroArg::I32(h as i32),
+                LevelZeroArg::I32(w_dim as i32),
+            ],
+            gc,
+            gs,
+        )
+        .unwrap();
+        let out = bout.read_f32(h * w_dim * out_ch).unwrap();
+        let mut max_err = 0.0_f64;
+        for oh in 0..h {
+            for ow in 0..w_dim {
+                for oc in 0..out_ch {
+                    let mut acc = 0.0_f64;
+                    for ky in 0..3isize {
+                        let iy = oh as isize + ky - 1;
+                        if iy < 0 || iy >= h as isize { continue; }
+                        for kx in 0..3isize {
+                            let ix = ow as isize + kx - 1;
+                            if ix < 0 || ix >= w_dim as isize { continue; }
+                            let xb = ((iy as usize) * w_dim + (ix as usize)) * in_ch;
+                            let wb = (oc * 9 + (ky as usize) * 3 + (kx as usize)) * in_ch;
+                            for ic in 0..in_ch {
+                                acc += f64::from(x[xb + ic]) * f64::from(wt[wb + ic]);
+                            }
+                        }
+                    }
+                    let idx = (oh * w_dim + ow) * out_ch + oc;
+                    let exp = (acc + f64::from(bias[oc]) + f64::from(res[idx])).max(0.0);
+                    max_err = max_err.max((f64::from(out[idx]) - exp).abs());
+                }
+            }
+        }
+        eprintln!("  [L0 .lam] vision_conv2d_f32_k3s1_res_relu max_err={max_err:.3e}");
+        assert!(max_err < 1e-4, "L0 .lam f32 conv2d max_err={max_err}");
+    }
+
+    // 2. vision_conv2d_u8_i8_k1s1_tail_packed (shared CPU-VNNI / L0-dp4a oc16_ic4 weight layout!)
+    {
+        let (h, w_dim, in_ch, out_ch) = (60usize, 80usize, 48usize, 24usize);
+        let prog = find("vision_conv2d_u8_i8_k1s1_tail_packed");
+        let em = emit_level_zero(&prog, &nuc).expect("emit_level_zero k1 packed");
+        let kern = rt
+            .compile_opencl_module(&em.source)
+            .expect("compile L0 dp4a packed")
+            .create_kernel(&em.entry_symbol)
+            .unwrap();
+        let x: Vec<u8> = (0..h * w_dim * in_ch)
+            .map(|i| ((i * 19 + 3) % 180) as u8)
+            .collect();
+        let wt: Vec<i8> = (0..out_ch * in_ch)
+            .map(|i| (((i * 23 + 7) % 61) as i32 - 30) as i8)
+            .collect();
+        let packed_w = pack_weights_oihw_to_cpu_vnni_oc16_ic4(&wt, out_ch, in_ch, 1).unwrap();
+        let packed_w_u8: Vec<u8> = packed_w.iter().map(|&v| v as u8).collect();
+        let scale = vec![0.001_f32; out_ch];
+        let bias = vec![2.0_f32; out_ch];
+
+        let bx = rt.alloc_host_bytes(&x).unwrap();
+        let bw = rt.alloc_host_bytes(&packed_w_u8).unwrap();
+        let bout = rt.alloc_host(h * w_dim * out_ch).unwrap();
+        let bsc = rt.alloc_host_f32(&scale).unwrap();
+        let bbi = rt.alloc_host_f32(&bias).unwrap();
+        let (gc, gs) = level_zero_contract_conv2d_dispatch(h, w_dim, out_ch);
+        let args = [
+            LevelZeroArg::Buffer(&bx),
+            LevelZeroArg::Buffer(&bw),
+            LevelZeroArg::Buffer(&bout),
+            LevelZeroArg::Buffer(&bsc),
+            LevelZeroArg::Buffer(&bbi),
+            LevelZeroArg::F32(4.0),
+            LevelZeroArg::I32(h as i32),
+            LevelZeroArg::I32(w_dim as i32),
+            LevelZeroArg::I32(in_ch as i32),
+            LevelZeroArg::I32(out_ch as i32),
+            LevelZeroArg::I32(h as i32),
+            LevelZeroArg::I32(w_dim as i32),
+        ];
+        imm.dispatch_sync(&kern, &args, gc, gs).unwrap();
+        let out = bout.read_bytes(h * w_dim * out_ch).unwrap();
+        let mut max_diff = 0i32;
+        for pix in 0..h * w_dim {
+            for oc in 0..out_ch {
+                let mut acc = 0_i32;
+                for ic in 0..in_ch {
+                    acc += i32::from(x[pix * in_ch + ic]) * i32::from(wt[oc * in_ch + ic]);
+                }
+                let y = ((acc as f32) * scale[oc] + bias[oc]).max(0.0);
+                let q = (y * 4.0).clamp(0.0, 255.0).round_ties_even() as u8;
+                max_diff = max_diff.max((i32::from(out[pix * out_ch + oc]) - i32::from(q)).abs());
+            }
+        }
+        assert!(max_diff <= 1, "L0 .lam dp4a packed max_diff={max_diff}");
+
+        for _ in 0..10 {
+            imm.dispatch_sync(&kern, &args, gc, gs).unwrap();
+        }
+        let mut times = Vec::with_capacity(60);
+        for _ in 0..60 {
+            let t0 = Instant::now();
+            imm.dispatch_sync(&kern, &args, gc, gs).unwrap();
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(f64::total_cmp);
+        let p50 = times[times.len() / 2];
+        let ops = 2.0 * (h * w_dim * out_ch * in_ch) as f64;
+        eprintln!(
+            "  [L0 .lam] vision_conv2d_u8_i8_k1s1_tail_packed (60x80x48->24): max_diff={max_diff} | wall p50={p50:.3} ms (min={:.3} ms) | {:.1} GOPS",
+            times[0],
+            ops / (p50 * 1e6),
+        );
+    }
+
+    // 3. vision_conv2d_u8_i8_k3s2_requant (hardware dp4a 3x3 s=2, 240x320x32->48)
+    {
+        let (in_h, in_w, in_ch, out_ch, out_h, out_w) =
+            (240usize, 320usize, 32usize, 48usize, 120usize, 160usize);
+        let prog = find("vision_conv2d_u8_i8_k3s2_requant");
+        let em = emit_level_zero(&prog, &nuc).expect("emit_level_zero k3s2");
+        let kern = rt
+            .compile_opencl_module(&em.source)
+            .expect("compile L0 dp4a 3x3")
+            .create_kernel(&em.entry_symbol)
+            .unwrap();
+        let x: Vec<u8> = (0..in_h * in_w * in_ch).map(|i| ((i * 7) % 160) as u8).collect();
+        let wt: Vec<u8> = (0..out_ch * 9 * in_ch).map(|i| (((i * 11) % 31) as i8) as u8).collect();
+        let scale = vec![0.0005_f32; out_ch];
+        let bias = vec![0.5_f32; out_ch];
+        let bx = rt.alloc_host_bytes(&x).unwrap();
+        let bw = rt.alloc_host_bytes(&wt).unwrap();
+        let bout = rt.alloc_host(out_h * out_w * out_ch).unwrap();
+        let bsc = rt.alloc_host_f32(&scale).unwrap();
+        let bbi = rt.alloc_host_f32(&bias).unwrap();
+        let (gc, gs) = level_zero_contract_conv2d_dispatch(out_h, out_w, out_ch);
+        let args = [
+            LevelZeroArg::Buffer(&bx),
+            LevelZeroArg::Buffer(&bw),
+            LevelZeroArg::Buffer(&bout),
+            LevelZeroArg::Buffer(&bsc),
+            LevelZeroArg::Buffer(&bbi),
+            LevelZeroArg::F32(8.0),
+            LevelZeroArg::I32(in_h as i32),
+            LevelZeroArg::I32(in_w as i32),
+            LevelZeroArg::I32(in_ch as i32),
+            LevelZeroArg::I32(out_ch as i32),
+            LevelZeroArg::I32(out_h as i32),
+            LevelZeroArg::I32(out_w as i32),
+        ];
+        for _ in 0..10 {
+            imm.dispatch_sync(&kern, &args, gc, gs).unwrap();
+        }
+        let mut times = Vec::with_capacity(60);
+        for _ in 0..60 {
+            let t0 = Instant::now();
+            imm.dispatch_sync(&kern, &args, gc, gs).unwrap();
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(f64::total_cmp);
+        let p50 = times[times.len() / 2];
+        let ops = 2.0 * (out_h * out_w * out_ch * 9 * in_ch) as f64;
+        eprintln!(
+            "  [L0 .lam] vision_conv2d_u8_i8_k3s2_requant RAW (240x320x32->48): wall p50={p50:.3} ms (min={:.3} ms) | {:.1} GOPS (peak {:.1})",
+            times[0],
+            ops / (p50 * 1e6),
+            ops / (times[0] * 1e6),
+        );
+
+        // Also measure the exact same 3x3 s=2 kernel with `packed_weights = true` (shared CPU-VNNI / L0-dp4a oc16_ic4 layout)!
+        let mut prog_pk = prog.clone();
+        if let laminar_core::dsl::KernelBody::Contract(ref mut c) = prog_pk.body
+            && let laminar_core::dsl::ContractGeometry::Conv2d {
+                ref mut packed_weights,
+                ..
+            } = c.geometry
+        {
+            *packed_weights = true;
+        }
+        let wt_i8: Vec<i8> = wt.iter().map(|&b| b as i8).collect();
+        let wt_pk = pack_weights_oihw_to_cpu_vnni_oc16_ic4(&wt_i8, out_ch, in_ch, 3).unwrap();
+        let wt_pk_u8: Vec<u8> = wt_pk.iter().map(|&v| v as u8).collect();
+        let bw_pk = rt.alloc_host_bytes(&wt_pk_u8).unwrap();
+        let em_pk = emit_level_zero(&prog_pk, &nuc).expect("emit_level_zero k3s2 packed");
+        let kern_pk = rt
+            .compile_opencl_module(&em_pk.source)
+            .expect("compile L0 dp4a 3x3 packed")
+            .create_kernel(&em_pk.entry_symbol)
+            .unwrap();
+        let args_pk = [
+            LevelZeroArg::Buffer(&bx),
+            LevelZeroArg::Buffer(&bw_pk),
+            LevelZeroArg::Buffer(&bout),
+            LevelZeroArg::Buffer(&bsc),
+            LevelZeroArg::Buffer(&bbi),
+            LevelZeroArg::F32(8.0),
+            LevelZeroArg::I32(in_h as i32),
+            LevelZeroArg::I32(in_w as i32),
+            LevelZeroArg::I32(in_ch as i32),
+            LevelZeroArg::I32(out_ch as i32),
+            LevelZeroArg::I32(out_h as i32),
+            LevelZeroArg::I32(out_w as i32),
+        ];
+        for _ in 0..10 {
+            imm.dispatch_sync(&kern_pk, &args_pk, gc, gs).unwrap();
+        }
+        let mut times_pk = Vec::with_capacity(60);
+        for _ in 0..60 {
+            let t0 = Instant::now();
+            imm.dispatch_sync(&kern_pk, &args_pk, gc, gs).unwrap();
+            times_pk.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        times_pk.sort_by(f64::total_cmp);
+        let p50_pk = times_pk[times_pk.len() / 2];
+        eprintln!(
+            "  [L0 .lam] vision_conv2d_u8_i8_k3s2_requant PACKED (240x320x32->48): wall p50={p50_pk:.3} ms (min={:.3} ms) | {:.1} GOPS (peak {:.1})",
+            times_pk[0],
+            ops / (p50_pk * 1e6),
+            ops / (times_pk[0] * 1e6),
+        );
+    }
+
+    // 4. vision_fpn_fuse_add_f32 + vision_dsnt_soft_argmax TileProgram parity on Iris Xe
+    {
+        let (pixels, ch) = (512usize, 64usize);
+        let prog = find("vision_fpn_fuse_add_f32");
+        let em = emit_level_zero(&prog, &nuc).unwrap();
+        let kern = rt
+            .compile_opencl_module(&em.source)
+            .unwrap()
+            .create_kernel(&em.entry_symbol)
+            .unwrap();
+        let lo: Vec<f32> = (0..pixels * ch)
+            .map(|i| ((i as i32 * 7) % 19 - 9) as f32 * 0.1)
+            .collect();
+        let lat: Vec<f32> = (0..pixels * ch)
+            .map(|i| ((i as i32 * 11) % 17 - 8) as f32 * 0.1)
+            .collect();
+        let blo = rt.alloc_host_f32(&lo).unwrap();
+        let blat = rt.alloc_host_f32(&lat).unwrap();
+        let bout = rt.alloc_host(pixels * ch * 4).unwrap();
+        let (gc, gs) = level_zero_tile_program_dispatch(pixels);
+        imm.dispatch_sync(
+            &kern,
+            &[
+                LevelZeroArg::Buffer(&blo),
+                LevelZeroArg::Buffer(&blat),
+                LevelZeroArg::Buffer(&bout),
+                LevelZeroArg::I32(pixels as i32),
+                LevelZeroArg::I32(ch as i32),
+                LevelZeroArg::F32(0.7),
+                LevelZeroArg::F32(0.3),
+            ],
+            gc,
+            gs,
+        )
+        .unwrap();
+        let out = bout.read_f32(pixels * ch).unwrap();
+        for i in 0..pixels * ch {
+            let exp = (lo[i] * 0.7 + lat[i] * 0.3).max(0.0);
+            assert!((out[i] - exp).abs() < 1e-5);
+        }
+
+        let (num_maps, side) = (16usize, 16usize);
+        let hw = side * side;
+        let prog_d = find("vision_dsnt_soft_argmax");
+        let em_d = emit_level_zero(&prog_d, &nuc).unwrap();
+        let kern_d = rt
+            .compile_opencl_module(&em_d.source)
+            .unwrap()
+            .create_kernel(&em_d.entry_symbol)
+            .unwrap();
+        let mut gx = vec![0.0_f32; hw];
+        let mut gy = vec![0.0_f32; hw];
+        for y in 0..side {
+            for x in 0..side {
+                gx[y * side + x] = (x as f32 + 0.5) / side as f32;
+                gy[y * side + x] = (y as f32 + 0.5) / side as f32;
+            }
+        }
+        let logits: Vec<f32> = (0..num_maps * hw)
+            .map(|i| ((i as i32 * 17 + 5) % 41 - 20) as f32 * 0.25)
+            .collect();
+        let bl = rt.alloc_host_f32(&logits).unwrap();
+        let bgx = rt.alloc_host_f32(&gx).unwrap();
+        let bgy = rt.alloc_host_f32(&gy).unwrap();
+        let bc = rt.alloc_host(num_maps * 2 * 4).unwrap();
+        let (gc_d, gs_d) = level_zero_tile_program_dispatch(num_maps);
+        imm.dispatch_sync(
+            &kern_d,
+            &[
+                LevelZeroArg::Buffer(&bl),
+                LevelZeroArg::Buffer(&bgx),
+                LevelZeroArg::Buffer(&bgy),
+                LevelZeroArg::Buffer(&bc),
+                LevelZeroArg::I32(num_maps as i32),
+                LevelZeroArg::I32(hw as i32),
+            ],
+            gc_d,
+            gs_d,
+        )
+        .unwrap();
+        let coords = bc.read_f32(num_maps * 2).unwrap();
+        let mut max_dsnt_err = 0.0_f64;
+        for m in 0..num_maps {
+            let slice = &logits[m * hw..(m + 1) * hw];
+            let max_v = slice.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f64> = slice.iter().map(|&v| f64::from(v - max_v).exp()).collect();
+            let sum_e: f64 = exps.iter().sum();
+            let (mut ex, mut ey) = (0.0_f64, 0.0_f64);
+            for i in 0..hw {
+                let p = exps[i] / sum_e;
+                ex += p * f64::from(gx[i]);
+                ey += p * f64::from(gy[i]);
+            }
+            max_dsnt_err = max_dsnt_err.max((f64::from(coords[m * 2]) - ex).abs());
+            max_dsnt_err = max_dsnt_err.max((f64::from(coords[m * 2 + 1]) - ey).abs());
+        }
+        eprintln!("  [L0 .lam] vision_fpn_fuse_add_f32 + vision_dsnt_soft_argmax OK (max_dsnt_err={max_dsnt_err:.3e})");
+        assert!(max_dsnt_err < 1e-5, "L0 .lam dsnt max_err={max_dsnt_err}");
+    }
+}
