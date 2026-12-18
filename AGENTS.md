@@ -1,9 +1,9 @@
 # AGENTS.md — Laminar
 
-**Laminar** is the standalone Tile-Schedule Kernel DSL (`.lam`), Graph IR / co-optimizer / VRAM offload solver, AOT manifest & Rust host-binding generator, and autotuner used by Siphon across CUDA (`sm_120a`, `sm_89`), Apple Metal (MSL 3.1), Vulkan (GLSL 4.60 / SPIR-V 1.3), and CPU SIMD (`AVX-512` / `AVX2` / `NEON`).
+**Laminar** is the standalone Tile-Schedule Kernel DSL (`.lam`), Graph IR / co-optimizer / VRAM offload solver, AOT manifest & Rust host-binding generator, and autotuner used by Siphon across CUDA (`sm_120a`, `sm_89`), Apple Metal (MSL 3.1), Vulkan (GLSL 4.60 / SPIR-V 1.3), Intel Level Zero (OpenCL-C / SPIR-V), and CPU SIMD (`AVX-512` / `AVX2` / `NEON`).
 
 **Boundary vs Siphon (`/Users/hxyulin/dev/projects/siphon-engine`)**:
-- **Laminar owns**: `.lam` language/compiler, unified `NumberFormat`/`TensorFormat`/`CustomBlockQuant`, `TargetSpec`, `BlockQuant`/`TileLayout`, `TuneSpace`, `KernelContract`/`KernelTactic`, `ModelGraph` + `MemoryPlan` + `solver` + `coopt`, `cost_model` (`auto-schedule`), multi-backend kernel lowering (`lower_{cuda,metal,vulkan,cpu}`), `LaminarManifest` + Rust host bindings (`bindgen`), and Rust `laminar-runtime` (`laminar audit`, `laminar autotune`, NVRTC PTX JIT, parity oracle).
+- **Laminar owns**: `.lam` language/compiler, unified `NumberFormat`/`TensorFormat`/`CustomBlockQuant`, `TargetSpec`, `BlockQuant`/`TileLayout`, `TuneSpace`, `KernelContract`/`KernelTactic`, `ModelGraph` + `MemoryPlan` + `solver` + `coopt`, `cost_model` (`auto-schedule`), multi-backend kernel lowering (`lower_{cuda,metal,vulkan,cpu}`, `vision`, `vision_l0`), `LaminarManifest` + Rust host bindings (`bindgen`), and Rust `laminar-runtime` (`laminar audit`, `laminar autotune`, NVRTC PTX JIT, `VulkanRuntime`, `LevelZeroRuntime`, parity oracle).
 - **Siphon owns**: safetensors weight loading, KV/GDN cache pools, continuous batching, speculative decoding (MTP/DFlash), and HTTP serving. Keep Laminar free of runtime serving/HTTP/safetensors I/O dependencies.
 
 ---
@@ -75,6 +75,7 @@ Run all applicable gates before committing or reporting completion:
    - **PTX + SASS Spill & PDL Audit**: `laminar audit <file.lam|file.cu|file.cubin> --target rtx5090` must report **0 violations** (0B stack frame, 0B spills, 0 `LDL`/`STL`, 0 pre-`ACQBULK` / `.CONSTANT` mutable reads).
    - **Metal**: compile & verify numerically on Axiom M5 Max (`clang++ -framework Metal -framework Foundation -O3`).
    - **Vulkan**: `/usr/bin/glslc -fshader-stage=comp --target-env=vulkan1.3 -O` + `spirv-val --target-env vulkan1.3` (0 errors) + live dispatch parity when modifying shaders.
+    - **Intel Level Zero (an Intel NUC Iris Xe host Iris Xe)**: `clang-18` + `llvm-spirv-18` + `ZE_ENABLE_VALIDATION_LAYER=1 cargo test -p laminar-runtime --test level_zero_vision_tests` (0 validation errors + FP64 parity).
    - **CPU SIMD**: `clang++ -std=c++20 -O3` (NEON) / `g++ -std=c++20 -O3 -mavx512f` (AVX-512) + numerical parity vs independent `fp64` reference.
 5. **Commit Conventions & Hygiene**:
    - Use Conventional Commits (`feat`, `fix`, `perf`, `chore`, `docs`, `refactor`, `test`).

@@ -6,7 +6,7 @@
 
 [![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
-[![Backends](https://img.shields.io/badge/Backends-CUDA%20sm__75--120a%20%7C%20Metal%203%2F4%20%7C%20Vulkan%20RDNA%20%7C%20CPU-10b981?style=flat-square)](#features)
+[![Backends](https://img.shields.io/badge/Backends-CUDA%20sm__75--120a%20%7C%20Metal%203%2F4%20%7C%20Vulkan%20%7C%20Level%20Zero%20%7C%20CPU-10b981?style=flat-square)](#features)
 [![PyTorch](https://img.shields.io/badge/PyTorch-torch.compile%20backend-EE4C2C?style=flat-square&logo=pytorch&logoColor=white)](#python-sdk--torchcompile)
 [![License](https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue?style=flat-square)](Cargo.toml)
 
@@ -18,10 +18,10 @@
 
 ## Features
 
-- **6-Gen CUDA + Metal 4 + RDNA Vulkan Kernel Compiler (`.lam`)** — Declarative, Rust-inspired Tile-Schedule DSL compiling to **NVIDIA CUDA** across **Turing (`sm_75`)**, **Ampere (`sm_80`/`sm_86`)**, **Ada (`sm_89`)**, **Hopper (`sm_90a` WGMMA)**, and **Blackwell (`sm_120a` NVFP4/MXFP8)**; **Apple Silicon Metal 3 & Metal 4 Neural Accelerators** (`mpp::tensor_ops::matmul2d` on M5 with automatic `simdgroup_matrix` fallback on M1–M4); **AMD RDNA3/4 Vulkan** (LDS-staged `GL_KHR_cooperative_matrix`); and **CPU SIMD** (`AVX-512` / `AVX2` / `NEON`) — all under a strict **0-spill occupancy contract** and PDL safety audit.
-- **Declarative Machine-Specific Recipes & Overrides (`26` Hardware Presets)** — Write one portable `.lam` kernel and deploy empirically tuned tiles, MMA paths, and load policies per GPU and shape bucket (`rtx2080ti`, `titan-rtx`, `rtx3090`, `a100-80gb`, `rtx4090`, `h100-sxm`, `h200-sxm`, `rtx5090`, `metal-m1..m5`, `rx7900xtx`, `rx9070xt`), with layered user JSON overrides via `--target` and `--recipe` ([guide](docs/recipes.md)).
+- **6-Gen CUDA + Metal 4 + Vulkan + Intel Level Zero Kernel Compiler (`.lam`)** — Declarative, Rust-inspired Tile-Schedule DSL compiling to **NVIDIA CUDA** across **Turing (`sm_75`)**, **Ampere (`sm_80`/`sm_86`)**, **Ada (`sm_89`)**, **Hopper (`sm_90a` WGMMA)**, and **Blackwell (`sm_120a` NVFP4/MXFP8)**; **Apple Silicon Metal 3 & Metal 4 Neural Accelerators** (`mpp::tensor_ops::matmul2d` on M5 with automatic `simdgroup_matrix` fallback on M1–M4); **Vulkan 1.2/1.3 Compute** (AMD RDNA3/4 LDS-staged `GL_KHR_cooperative_matrix` + Intel Iris Xe `fsv16` SIMD16 vision kernels); **Intel Level Zero** (OpenCL-C → SPIR-V with USM zero-copy & pre-recorded command lists); and **CPU SIMD** (`AVX-512` / `AVX2` / `NEON`) — all under a strict **0-spill occupancy contract** and PDL safety audit.
+- **Declarative Machine-Specific Recipes & Overrides (`28` Hardware Presets)** — Write one portable `.lam` kernel and deploy empirically tuned tiles, MMA paths, and load policies per GPU and shape bucket (`rtx2080ti`, `titan-rtx`, `rtx3090`, `a100-80gb`, `rtx4090`, `h100-sxm`, `h200-sxm`, `rtx5090`, `metal-m1..m5`, `rx7900xtx`, `rx9070xt`, `nuc-iris-xe`, `nuc-iris-xe-1ch`), with layered user JSON overrides via `--target` and `--recipe` ([guide](docs/recipes.md)).
 - **Autodiff, Fusion & Generic Tensor IR** — Static reverse-mode autodiff over arbitrary scalar losses, activation checkpointing, Inductor-lite `FusedPointwise` DAG fusion, varlen `cu_seqlens` FlashAttention-2 Fwd+Bwd, zero-dependency `.safetensors` checkpoints, and extensible `OpKind::Custom` + `@laminar.custom_op` VJP hooks.
-- **In-Process GPU/CPU Runtime (`laminar-runtime`)** — Zero-bloat `rlib` + `cdylib` runtime featuring dynamic `libcuda.so.1` + **CUDA Graphs**, a zero-Xcode **Metal** shim (auto-enabling Metal 4 on macOS 26+), `dlopen` CPU SIMD execution, content-addressed disk caching (`~/.cache/laminar`), and **DLPack** C-ABI interop.
+- **In-Process GPU/CPU Runtime (`laminar-runtime`)** — Zero-bloat `rlib` + `cdylib` runtime featuring dynamic `libcuda.so.1` + **CUDA Graphs**, a zero-Xcode **Metal** shim (auto-enabling Metal 4 on macOS 26+), dynamically-loaded **Vulkan 1.2/1.3 Compute** (`VulkanRuntime`) and **Intel Level Zero** (`LevelZeroRuntime` + `LevelZeroGraph` / USM zero-copy), `dlopen` CPU SIMD execution, content-addressed disk caching (`~/.cache/laminar`), and **DLPack** C-ABI interop.
 - **Drop-In `torch.compile` & SPMD Distributed** — Zero-copy `torch.compile(model, backend="laminar")` FX graph bridge alongside automatic **DDP**, **ZeRO-2**, **FSDP**, and Megatron-style **Tensor Parallelism** passes over `StreamId::COMM` and dynamic `libnccl.so.2`.
 
 ---
@@ -159,15 +159,27 @@ Benchmarked live against **`cuBLASLt`** (CUDA) and **Apple `MPSMatrixMultiplicat
 | **Softmax** (`4096 × 4096, BF16`) | `60.9 µs` | `100.8 µs` | **`1.65×`** faster than PyTorch (`err 3.8e-6`) |
 | **`torch.compile(backend="laminar")`** (`16M BF16` fused PW) | `315.5 µs` | `508.5 µs` | **`1.61×`** faster & `2×` tighter error vs. FP32 |
 
+### Intel NUC Iris Xe Vision Pipeline (`i7-1360P`, 96 EU — Vulkan & Level Zero vs. OpenVINO)
+
+Full wall-clock measurements (including host submit + GPU execution + sync) for a 21-dispatch folded `PatchKeypointNet` (`474k` params) and a combined 23-dispatch 250 FPS pipeline (`BgrToNv12 1280×1024` + `WarpProjectiveCrop` + `PatchKeypointNet` in one command buffer / list), verified bit-exact / `0.000 px` parity against an FP64 oracle. Full report in [`docs/benchmarks/intel-iris-xe-vision.md`](docs/benchmarks/intel-iris-xe-vision.md).
+
+| Workload (F16) | OpenVINO GPU | OpenVINO CPU | Laminar Vulkan (`fsv16`) | **Laminar Level Zero (`fsv16`)** | L0 Speedup |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **`PatchKeypointNet` `K=4`** (21 dispatches) | `1.18–1.30 ms` | `0.81 ms` | `0.802 ms` | **`0.555 ms`** (`p95 0.584`, GPU `0.500 ms`) | **`2.13–2.34×`** vs OV GPU · **`1.46×`** vs OV CPU |
+| **`PatchKeypointNet` `K=12`** (21 dispatches) | `1.56–1.83 ms` | `2.04 ms` | `0.999 ms` | **`0.869 ms`** (`min 0.848`, GPU `0.809 ms`) | **`1.80–2.11×`** vs OV GPU · **`2.35×`** vs OV CPU |
+| **Combined `K=4`** (+ `BgrToNv12` + `Warp`) | — | — | `0.866 ms` | **`0.651 ms`** (`p95 0.679`, GPU `0.592 ms`) | **`~1,536 FPS`** (incl. bit-exact VA-API NV12) |
+| **`YOLO11n` (`640×640`, `2.73M`, `6.66 GF`)** | `8.955 ms` | `25.99 ms` | — | **`5.795 ms`** (`acc32`: `6.706 ms`) | **`1.55×`** vs OV GPU (`0.038 px` `acc32` parity) |
+| **`YOLO26-E2E-Pose` (`640×640`, `2.52M`)** | `13.738 ms` | `25.09 ms` | — | **`5.679 ms`** (`acc32`: `6.466 ms`) | **`2.42×`** vs OV GPU (`23×` faster TopK) |
+
 ---
 
 ## Workspace
 
 | Path | Description |
 | :--- | :--- |
-| [`crates/laminar-core`](crates/laminar-core) | `.lam` compiler, 4-backend kernel lowerers, Graph IR, autodiff, fusion, SPMD passes, arena planner, cost model, `.safetensors` I/O |
-| [`crates/laminar-runtime`](crates/laminar-runtime) | In-process `rlib`/`cdylib` runtime: CUDA Driver + NVRTC PTX JIT, PTX+SASS spill/PDL auditor, parity oracle, autotuner, Metal/CPU shims, DLPack |
+| [`crates/laminar-core`](crates/laminar-core) | `.lam` compiler, multi-backend kernel lowerers (CUDA, Metal, Vulkan, Level Zero, CPU), Graph IR, autodiff, fusion, SPMD passes, arena planner, cost model, `.safetensors` I/O |
+| [`crates/laminar-runtime`](crates/laminar-runtime) | In-process `rlib`/`cdylib` runtime: CUDA Driver + NVRTC PTX JIT, PTX+SASS spill/PDL auditor, parity oracle, autotuner, Metal, Vulkan Compute, Intel Level Zero, CPU shims, DLPack |
 | [`crates/laminar-cli`](crates/laminar-cli) | `laminar` CLI (`check`, `fmt`, `emit`, `build`, `audit`, `autotune`, `recipes`, `targets`, `list`, `graph`, `compile-model`, `auto-schedule`, `co-opt`, `solve`) |
-| [`docs/`](docs) | Cross-architecture benchmark reports ([`multi-arch-gemm-gemv.md`](docs/benchmarks/multi-arch-gemm-gemv.md)) and machine-specific recipe guide ([`recipes.md`](docs/recipes.md)) |
+| [`docs/`](docs) | Benchmark reports ([`multi-arch-gemm-gemv.md`](docs/benchmarks/multi-arch-gemm-gemv.md), [`intel-iris-xe-vision.md`](docs/benchmarks/intel-iris-xe-vision.md)) and machine-specific recipe guide ([`recipes.md`](docs/recipes.md)) |
 | [`python/laminar`](python/laminar) | Tier-1 Python SDK (`Graph`, `Tensor`, `nn`, in-process `runtime`, `@custom_op`, `.safetensors`, `torch.compile` backend) |
 | [`stdlib/`](stdlib) | Self-hosted `.lam` kernel standard library embedded directly into `laminar-core` |

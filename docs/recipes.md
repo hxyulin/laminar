@@ -1,6 +1,6 @@
 # Machine-Specific Recipes & Schedule Overrides
 
-Laminar separates **portable kernel intent** (`.lam` op + math + epilogue) from **machine-specific schedule tuning** (`RecipeSet`), so a single `.lam` kernel source can deploy empirically tuned tiles, MMA instructions, pipeline depths, and load policies across NVIDIA Turing (`sm_75`), Ampere (`sm_80`/`sm_86`), Ada (`sm_89`), Hopper (`sm_90a`), Blackwell (`sm_120a`), Apple Silicon Metal (M1–M5), and AMD RDNA3/4 Vulkan — while allowing local machine overrides in plain JSON without touching kernel code.
+Laminar separates **portable kernel intent** (`.lam` op + math + epilogue) from **machine-specific schedule tuning** (`RecipeSet`), so a single `.lam` kernel source can deploy empirically tuned tiles, MMA instructions, pipeline depths, and load policies across NVIDIA Turing (`sm_75`), Ampere (`sm_80`/`sm_86`), Ada (`sm_89`), Hopper (`sm_90a`), Blackwell (`sm_120a`), Apple Silicon Metal (M1–M5), AMD RDNA3/4 Vulkan, and Intel Iris Xe (Vulkan / Level Zero) — while allowing local machine overrides in plain JSON without touching kernel code.
 
 Implementation: [`crates/laminar-core/src/recipes.rs`](../crates/laminar-core/src/recipes.rs)
 
@@ -117,7 +117,7 @@ After applying the winning `ScheduleOverride`, Laminar runs `adapt_for_arch()` s
 
 ---
 
-## Built-in Target Presets (26)
+## Built-in Target Presets (28)
 
 | Family | Presets (`laminar targets`) | Built-in Highlight |
 | :--- | :--- | :--- |
@@ -128,4 +128,5 @@ After applying the winning `ScheduleOverride`, Laminar runs `adapt_for_arch()` s
 | **NVIDIA Blackwell (`sm_120a`)** | `rtx5090`, `rtx-pro-6000`, `rtx-pro-6000-maxq`, `dgx-spark` | Native `mxf4nvf4` (`802 TF/s`), `mxf8f6f4`, PDL, 2× FP8-F16, `64×64` small-M |
 | **Apple Silicon (`metal`)** | `metal-m5-max`, `metal-m4-max`, `metal-m3-max`, `metal-m2-ultra`, `metal-m1-max`, `m3-max`, `m4-max`, `m2-ultra` | Auto Metal 4 MPP Neural Accelerators on M5 (`63.6 TF/s` = `98.5%` MPS) + Metal 3 `simdgroup_matrix` fallback |
 | **AMD RDNA3/4 (`vulkan`)** | `rx7900xtx`, `rx9070xt`, `vulkan-generic` | Bank-padded LDS-staged `64×64×32` `GL_KHR_cooperative_matrix` (`C = A @ B^T`) |
+| **Intel Iris Xe (`vulkan` / `level-zero`)** | `nuc-iris-xe`, `nuc-iris-xe-1ch`, `vulkan-intel` | Zero-copy unified-memory SIMD16 `fsv16` vision kernels (`0.555 ms` `PatchKeypointNet K=4` via Level Zero; `0.651 ms` w/ `BgrToNv12` + `Warp`) |
 | **CPU SIMD** | `cpu-avx512`, `cpu-neon` | AVX-512 / AVX2 / NEON C++20 lowering |
