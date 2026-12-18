@@ -1243,8 +1243,15 @@ impl KeypointRefinerCpuSession {
         let mut active: Vec<(usize, usize, usize)> = Vec::new();
         let mut tensor_offsets: HashMap<String, usize> = HashMap::new();
         let mut arena_bytes = 64usize;
+        // When `max_batch > 1`, `run_batch_graph` executes each batch item end-to-end on its own
+        // core with zero inter-layer barriers, so distinct tensors must occupy disjoint arena
+        // ranges (otherwise a faster batch item writing tensor B at `[off + bi * S_B]` would
+        // overwrite a slower batch item still reading tensor A at `[off + bj * S_A]`).
+        let allow_arena_reuse = max_batch <= 1;
         for (name, start, end, sz) in intervals {
-            active.retain(|&(e, _, _)| e >= start);
+            if allow_arena_reuse {
+                active.retain(|&(e, _, _)| e >= start);
+            }
             active.sort_by_key(|&(_, off, _)| off);
             let mut cand = 0usize;
             for &(_, off, len) in &active {
