@@ -4742,19 +4742,25 @@ fn emit_contract_cpu(
                                                      continue;\n\
                                                  }}\n\
                                                  const uint8_t* xrow = reinterpret_cast<const uint8_t*>(x) + static_cast<size_t>(iy) * static_cast<size_t>(in_w) * static_cast<size_t>(in_ch);\n\
-                                                 for (int kx = 0; kx < kKw; ++kx) {{\n\
-                                                     const int ix = ow * kStride + kx - kPad;\n\
-                                                     if (static_cast<unsigned>(ix) < static_cast<unsigned>(in_w)) {{\n\
-                                                         const uint8_t* src = xrow + static_cast<size_t>(ix) * static_cast<size_t>(in_ch);\n\
-                                                         if ({is_signed_a}) {{\n\
-                                                             for (int ic = 0; ic < in_ch; ++ic) dst[off + ic] = static_cast<uint8_t>(src[ic] ^ 0x80u);\n\
+                                                 const int ix0 = ow * kStride - kPad;\n\
+                                                 if (!{is_signed_a} && ix0 >= 0 && ix0 + kKw <= in_w) {{\n\
+                                                     std::memcpy(dst + off, xrow + static_cast<size_t>(ix0) * static_cast<size_t>(in_ch), static_cast<size_t>(kKw) * static_cast<size_t>(in_ch));\n\
+                                                     off += kKw * in_ch;\n\
+                                                 }} else {{\n\
+                                                     for (int kx = 0; kx < kKw; ++kx) {{\n\
+                                                         const int ix = ix0 + kx;\n\
+                                                         if (static_cast<unsigned>(ix) < static_cast<unsigned>(in_w)) {{\n\
+                                                             const uint8_t* src = xrow + static_cast<size_t>(ix) * static_cast<size_t>(in_ch);\n\
+                                                             if ({is_signed_a}) {{\n\
+                                                                 for (int ic = 0; ic < in_ch; ++ic) dst[off + ic] = static_cast<uint8_t>(src[ic] ^ 0x80u);\n\
+                                                             }} else {{\n\
+                                                                 std::memcpy(dst + off, src, static_cast<size_t>(in_ch));\n\
+                                                             }}\n\
                                                          }} else {{\n\
-                                                             std::memcpy(dst + off, src, static_cast<size_t>(in_ch));\n\
+                                                             std::memset(dst + off, {pad_byte}, static_cast<size_t>(in_ch));\n\
                                                          }}\n\
-                                                     }} else {{\n\
-                                                         std::memset(dst + off, {pad_byte}, static_cast<size_t>(in_ch));\n\
+                                                         off += in_ch;\n\
                                                      }}\n\
-                                                     off += in_ch;\n\
                                                  }}\n\
                                              }}\n\
                                              for (int kk = K; kk < k_pad; ++kk) dst[kk] = 0u;\n\
@@ -4766,15 +4772,31 @@ fn emit_contract_cpu(
                                          const int cn = std::min(kNr, out_ch - c0);\n\
                                          const int8_t* bp_nb = b_all_ptr + static_cast<size_t>(nb) * nb_bytes;\n\
                                          {micro_call}\n\
-                                         for (int ri = 0; ri < rm; ++ri) {{\n\
-                                             const int row = r0 + ri;\n\
-                                             const size_t out_row = static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
-                                             for (int ci = 0; ci < cn; ++ci) {{\n\
-                                                 const int col = c0 + ci;\n\
-                                                 int32_t acc_i32 = c_tile[ri * kNr + ci];\n\
-                                                 if ({is_signed_a}) acc_i32 -= 128 * b_sum_ptr[col];\n\
-                                                 float acc = static_cast<float>(acc_i32);\n\
-                                                 out[out_row + static_cast<size_t>(ci)] = {st};\n\
+                                         if (cn == kNr) {{\n\
+                                             for (int ri = 0; ri < rm; ++ri) {{\n\
+                                                 const int row = r0 + ri;\n\
+                                                 const size_t out_row = static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
+                                                 const int32_t* ct = c_tile + ri * kNr;\n\
+                                                 for (int ci = 0; ci < kNr; ++ci) {{\n\
+                                                     const int col = c0 + ci;\n\
+                                                     int32_t acc_i32 = ct[ci];\n\
+                                                     if ({is_signed_a}) acc_i32 -= 128 * b_sum_ptr[col];\n\
+                                                     float acc = static_cast<float>(acc_i32);\n\
+                                                     out[out_row + static_cast<size_t>(ci)] = {st};\n\
+                                                 }}\n\
+                                             }}\n\
+                                         }} else {{\n\
+                                             for (int ri = 0; ri < rm; ++ri) {{\n\
+                                                 const int row = r0 + ri;\n\
+                                                 const size_t out_row = static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
+                                                 const int32_t* ct = c_tile + ri * kNr;\n\
+                                                 for (int ci = 0; ci < cn; ++ci) {{\n\
+                                                     const int col = c0 + ci;\n\
+                                                     int32_t acc_i32 = ct[ci];\n\
+                                                     if ({is_signed_a}) acc_i32 -= 128 * b_sum_ptr[col];\n\
+                                                     float acc = static_cast<float>(acc_i32);\n\
+                                                     out[out_row + static_cast<size_t>(ci)] = {st};\n\
+                                                 }}\n\
                                              }}\n\
                                          }}\n\
                                      }}\n\
@@ -4783,7 +4805,8 @@ fn emit_contract_cpu(
                          }};\n\
                          const int64_t total_macs = static_cast<int64_t>(M) * static_cast<int64_t>(out_ch) * static_cast<int64_t>(K);\n\
                          if (total_macs >= 65536LL && out_h >= 4) {{\n\
-                             get_kernel_hybrid_pool().parallel_for(out_h, 2, std::min(out_h / 3, 16), total_macs >= 8000000LL, run_rows);\n\
+                             const int32_t p_chunk = (total_macs < 8000000LL) ? 4 : 2;\n\
+                             get_kernel_hybrid_pool().parallel_for(out_h, p_chunk, std::min(out_h / 3, 16), total_macs >= 8000000LL, run_rows);\n\
                          }} else {{\n\
                              run_rows(0, out_h);\n\
                          }}",
@@ -4859,15 +4882,22 @@ fn emit_contract_cpu(
                                                      off += kKw * in_ch;\n\
                                                      continue;\n\
                                                  }}\n\
-                                                 for (int kx = 0; kx < kKw; ++kx) {{\n\
-                                                     const int ix = ow * kStride + kx - kPad;\n\
-                                                     if (static_cast<unsigned>(ix) < static_cast<unsigned>(in_w)) {{\n\
-                                                         const size_t src_off = (static_cast<size_t>(iy) * static_cast<size_t>(in_w) + static_cast<size_t>(ix)) * static_cast<size_t>(in_ch);\n\
-                                                         for (int ic = 0; ic < in_ch; ++ic) dst[off + ic] = {x_elem};\n\
-                                                     }} else {{\n\
-                                                         std::memset(dst + off, 0, static_cast<size_t>(in_ch) * sizeof(float));\n\
+                                                 const int ix0 = ow * kStride - kPad;\n\
+                                                 if ({is_f32_act} && ix0 >= 0 && ix0 + kKw <= in_w) {{\n\
+                                                     const size_t src_off = (static_cast<size_t>(iy) * static_cast<size_t>(in_w) + static_cast<size_t>(ix0)) * static_cast<size_t>(in_ch);\n\
+                                                     std::memcpy(dst + off, reinterpret_cast<const float*>(x) + src_off, static_cast<size_t>(kKw) * static_cast<size_t>(in_ch) * sizeof(float));\n\
+                                                     off += kKw * in_ch;\n\
+                                                 }} else {{\n\
+                                                     for (int kx = 0; kx < kKw; ++kx) {{\n\
+                                                         const int ix = ix0 + kx;\n\
+                                                         if (static_cast<unsigned>(ix) < static_cast<unsigned>(in_w)) {{\n\
+                                                             const size_t src_off = (static_cast<size_t>(iy) * static_cast<size_t>(in_w) + static_cast<size_t>(ix)) * static_cast<size_t>(in_ch);\n\
+                                                             for (int ic = 0; ic < in_ch; ++ic) dst[off + ic] = {x_elem};\n\
+                                                         }} else {{\n\
+                                                             std::memset(dst + off, 0, static_cast<size_t>(in_ch) * sizeof(float));\n\
+                                                         }}\n\
+                                                         off += in_ch;\n\
                                                      }}\n\
-                                                     off += in_ch;\n\
                                                  }}\n\
                                              }}\n\
                                          }}\n\
@@ -4878,13 +4908,27 @@ fn emit_contract_cpu(
                                          const int cn = std::min(kNr, out_ch - c0);\n\
                                          const float* bp_nb = b_all_ptr + static_cast<size_t>(nb) * nb_elems;\n\
                                          {micro_call}\n\
-                                         for (int ri = 0; ri < rm; ++ri) {{\n\
-                                             const int row = r0 + ri;\n\
-                                             const size_t out_row = static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
-                                             for (int ci = 0; ci < cn; ++ci) {{\n\
-                                                 const int col = c0 + ci;\n\
-                                                 float acc = c_tile[ri * kNr + ci];\n\
-                                                 out[out_row + static_cast<size_t>(ci)] = {st};\n\
+                                         if (cn == kNr) {{\n\
+                                             for (int ri = 0; ri < rm; ++ri) {{\n\
+                                                 const int row = r0 + ri;\n\
+                                                 const size_t out_row = static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
+                                                 const float* ct = c_tile + ri * kNr;\n\
+                                                 for (int ci = 0; ci < kNr; ++ci) {{\n\
+                                                     const int col = c0 + ci;\n\
+                                                     float acc = ct[ci];\n\
+                                                     out[out_row + static_cast<size_t>(ci)] = {st};\n\
+                                                 }}\n\
+                                             }}\n\
+                                         }} else {{\n\
+                                             for (int ri = 0; ri < rm; ++ri) {{\n\
+                                                 const int row = r0 + ri;\n\
+                                                 const size_t out_row = static_cast<size_t>(row) * static_cast<size_t>(out_ch) + static_cast<size_t>(c0);\n\
+                                                 const float* ct = c_tile + ri * kNr;\n\
+                                                 for (int ci = 0; ci < cn; ++ci) {{\n\
+                                                     const int col = c0 + ci;\n\
+                                                     float acc = ct[ci];\n\
+                                                     out[out_row + static_cast<size_t>(ci)] = {st};\n\
+                                                 }}\n\
                                              }}\n\
                                          }}\n\
                                      }}\n\
@@ -4897,7 +4941,9 @@ fn emit_contract_cpu(
                          }} else {{\n\
                              run_rows(0, out_h);\n\
                          }}",
-                    f32_shape.mr, f32_shape.nr,
+                    f32_shape.mr,
+                    f32_shape.nr,
+                    is_f32_act = spec.act_enc == QuantEncoding::F32,
                 );
             }
         }

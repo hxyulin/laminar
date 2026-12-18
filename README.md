@@ -18,7 +18,7 @@
 
 ## Features
 
-- **6-Gen CUDA + Metal 4 + Vulkan + Intel Level Zero Kernel Compiler (`.lam`)** — Declarative, Rust-inspired Tile-Schedule DSL compiling to **NVIDIA CUDA** across **Turing (`sm_75`)**, **Ampere (`sm_80`/`sm_86`)**, **Ada (`sm_89`)**, **Hopper (`sm_90a` WGMMA)**, and **Blackwell (`sm_120a` NVFP4/MXFP8)**; **Apple Silicon Metal 3 & Metal 4 Neural Accelerators** (`mpp::tensor_ops::matmul2d` on M5 with automatic `simdgroup_matrix` fallback on M1–M4); **Vulkan 1.2/1.3 Compute** (AMD RDNA3/4 LDS-staged `GL_KHR_cooperative_matrix` + Intel Iris Xe `fsv16` SIMD16 vision kernels); **Intel Level Zero** (OpenCL-C → SPIR-V with USM zero-copy & pre-recorded command lists); and **CPU SIMD** (`AVX-512` / `AVX2` / `NEON`) — all under a strict **0-spill occupancy contract** and PDL safety audit.
+- **6-Gen CUDA + Metal 4 + Vulkan + Intel Level Zero + Hybrid CPU Kernel Compiler (`.lam`)** — Declarative, Rust-inspired Tile-Schedule DSL (`contract conv2d`, `tiled_gemm`, `dense_gemv`, `tile_program`) compiling to **NVIDIA CUDA** across **Turing (`sm_75`)**, **Ampere (`sm_80`/`sm_86`)**, **Ada (`sm_89`)**, **Hopper (`sm_90a` WGMMA)**, and **Blackwell (`sm_120a` NVFP4/MXFP8)**; **Apple Silicon Metal 3 & Metal 4 Neural Accelerators** (`mpp::tensor_ops::matmul2d` on M5 with automatic `simdgroup_matrix` fallback on M1–M4); **Vulkan 1.2/1.3 Compute** (AMD RDNA3/4 LDS-staged `GL_KHR_cooperative_matrix` + Intel Iris Xe `fsv16` SIMD16 vision kernels); **Intel Level Zero** (OpenCL-C → SPIR-V with USM zero-copy, direct `BayerRG8` demosaic, Gen12 `TileY` VA-API `DMA-BUF` interop, and single-submit pre-recorded graphs); and **Hybrid CPU SIMD** (`AVX-512` / `AVX2+FMA+AVX-VNNI` / `NEON` with physical-core `HybridPool` + `CpuMma` microkernel atoms) — all under a strict **0-spill occupancy contract** and PDL safety audit.
 - **Declarative Machine-Specific Recipes & Overrides (`28` Hardware Presets)** — Write one portable `.lam` kernel and deploy empirically tuned tiles, MMA paths, and load policies per GPU and shape bucket (`rtx2080ti`, `titan-rtx`, `rtx3090`, `a100-80gb`, `rtx4090`, `h100-sxm`, `h200-sxm`, `rtx5090`, `metal-m1..m5`, `rx7900xtx`, `rx9070xt`, `nuc-iris-xe`, `nuc-iris-xe-1ch`), with layered user JSON overrides via `--target` and `--recipe` ([guide](docs/recipes.md)).
 - **Autodiff, Fusion & Generic Tensor IR** — Static reverse-mode autodiff over arbitrary scalar losses, activation checkpointing, Inductor-lite `FusedPointwise` DAG fusion, varlen `cu_seqlens` FlashAttention-2 Fwd+Bwd, zero-dependency `.safetensors` checkpoints, and extensible `OpKind::Custom` + `@laminar.custom_op` VJP hooks.
 - **In-Process GPU/CPU Runtime (`laminar-runtime`)** — Zero-bloat `rlib` + `cdylib` runtime featuring dynamic `libcuda.so.1` + **CUDA Graphs**, a zero-Xcode **Metal** shim (auto-enabling Metal 4 on macOS 26+), dynamically-loaded **Vulkan 1.2/1.3 Compute** (`VulkanRuntime`) and **Intel Level Zero** (`LevelZeroRuntime` + `LevelZeroGraph` / USM zero-copy), `dlopen` CPU SIMD execution, content-addressed disk caching (`~/.cache/laminar`), and **DLPack** C-ABI interop.
@@ -168,8 +168,22 @@ Full wall-clock measurements (including host submit + GPU execution + sync) for 
 | **`PatchKeypointNet` `K=4`** (21 dispatches) | `1.18–1.30 ms` | `0.81 ms` | `0.802 ms` | **`0.555 ms`** (`p95 0.584`, GPU `0.500 ms`) | **`2.13–2.34×`** vs OV GPU · **`1.46×`** vs OV CPU |
 | **`PatchKeypointNet` `K=12`** (21 dispatches) | `1.56–1.83 ms` | `2.04 ms` | `0.999 ms` | **`0.869 ms`** (`min 0.848`, GPU `0.809 ms`) | **`1.80–2.11×`** vs OV GPU · **`2.35×`** vs OV CPU |
 | **Combined `K=4`** (+ `BgrToNv12` + `Warp`) | — | — | `0.866 ms` | **`0.651 ms`** (`p95 0.679`, GPU `0.592 ms`) | **`~1,536 FPS`** (incl. bit-exact VA-API NV12) |
+| **Unified `BayerRG8` `1440×1080` (`1:4` + `DMA-BUF` NV12)** | — | — | — | **`0.93 ms` p50** (`3.36 ms` p95) | **`664.6 FPS`** compute · **`372.6 FPS`** w/ live VA-API H.264 |
 | **`YOLO11n` (`640×640`, `2.73M`, `6.66 GF`)** | `8.955 ms` | `25.99 ms` | — | **`5.795 ms`** (`acc32`: `6.706 ms`) | **`1.55×`** vs OV GPU (`0.038 px` `acc32` parity) |
 | **`YOLO26-E2E-Pose` (`640×640`, `2.52M`)** | `13.738 ms` | `25.09 ms` | — | **`5.679 ms`** (`acc32`: `6.466 ms`) | **`2.42×`** vs OV GPU (`23×` faster TopK) |
+
+### Hybrid CPU SIMD Backend (`lower_cpu.rs` `CpuMma` + `HybridPool` & `stdlib/vision.lam`)
+
+Compiled directly from declarative `.lam` kernels (`CpuAvx2Vnni16x6` / `CpuAvx2Fma16x4` / `CpuNeonFma8x4` + sysfs physical-core `HybridPool`), alongside Laminar's dedicated `vision_cpu.rs` FPN/keypoint runtime:
+
+| Workload | Intel Core `i7-1360P` (`4P+8E`, AVX-VNNI) | Apple Silicon (`M5 Max`, NEON) |
+| :--- | ---: | ---: |
+| **`.lam` `TiledGemm` `U8×I8` `512³`** (`CpuAvx2Vnni16x6`) | **`0.179 ms`** — **`1,500.8 GOPS`** (`1.55 TOPS` peak) | `0.679 ms` — `395.6 GOPS` |
+| **`.lam` `TiledGemm` `FP32` `512³`** (`CpuAvx2Fma16x4` / `CpuNeonFma8x4`) | **`0.501 ms`** — **`535.5 GFLOP/s`** (`546.3` peak) | **`0.294 ms`** — **`913.3 GFLOP/s`** (`930.0` peak) |
+| **`.lam` `QuantGemv` `FP32` `4096²`** (4-row FMA) | **`1.424 ms`** — **`47.1 GB/s`** (`92%` DDR4-3200 peak) | **`0.243 ms`** — **`276.3 GB/s`** (`289.3` peak) |
+| **`.lam` `contract conv2d` `U8×I8` `3×3 s=2`** (`240×320×32→48`) | **`0.811 ms`** — **`654.6 GOPS`** (fused scale+bias+ReLU+u8) | **`0.722 ms`** — **`735.1 GOPS`** |
+| **`.lam` `contract conv2d` `FP32` `3×3 s=1`** (`64×64×32→48`) | **`0.272 ms`** — **`416.6 GFLOP/s`** (`431.1` peak) | **`0.168 ms`** — **`674.1 GFLOP/s`** (`703.4` peak) |
+| **`ProposalFPN` `960` INT8** (`vision_cpu.rs`, incl. `1440×1080` `u8` resize) | **`1.318 ms`** (`4.0` P-core IPC, **`1.80–1.90×`** vs OV CPU+rsz) | — |
 
 ---
 

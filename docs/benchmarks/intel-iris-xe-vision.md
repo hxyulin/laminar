@@ -5,9 +5,10 @@ Live hardware measurements for Laminar's dynamically-loaded **Vulkan 1.2/1.3 Com
 - **Commits**: `7b08e5b` (Vulkan runtime + `nuc-iris-xe` targets + vision kernels), `380b706` (Level Zero runtime + OpenCL-C/SPIR-V lowering + showdown benchmark)
 - **Implementation**:
   - Vulkan vision lowering: [`crates/laminar-core/src/dsl/vision.rs`](../../crates/laminar-core/src/dsl/vision.rs)
-  - Level Zero vision lowering: [`crates/laminar-core/src/dsl/vision_l0.rs`](../../crates/laminar-core/src/dsl/vision_l0.rs)
-  - Runtimes: [`crates/laminar-runtime/src/vulkan.rs`](../../crates/laminar-runtime/src/vulkan.rs), [`crates/laminar-runtime/src/level_zero.rs`](../../crates/laminar-runtime/src/level_zero.rs)
-  - Benchmarks: [`bench_vision_vulkan.rs`](../../crates/laminar-runtime/examples/bench_vision_vulkan.rs), [`bench_showdown_nuc.rs`](../../crates/laminar-runtime/examples/bench_showdown_nuc.rs)
+  - Level Zero vision & CNN lowering: [`crates/laminar-core/src/dsl/vision_l0.rs`](../../crates/laminar-core/src/dsl/vision_l0.rs), [`crates/laminar-core/src/dsl/vision_l0_cnn.rs`](../../crates/laminar-core/src/dsl/vision_l0_cnn.rs)
+  - Hybrid CPU SIMD lowering & microkernels: [`crates/laminar-core/src/dsl/cpu_microkernels.rs`](../../crates/laminar-core/src/dsl/cpu_microkernels.rs), [`crates/laminar-core/src/dsl/lower_cpu.rs`](../../crates/laminar-core/src/dsl/lower_cpu.rs), [`crates/laminar-core/src/dsl/vision_cpu.rs`](../../crates/laminar-core/src/dsl/vision_cpu.rs)
+  - Declarative `.lam` vision stdlib: [`stdlib/vision.lam`](../../stdlib/vision.lam)
+  - Runtimes: [`crates/laminar-runtime/src/vulkan.rs`](../../crates/laminar-runtime/src/vulkan.rs), [`crates/laminar-runtime/src/level_zero.rs`](../../crates/laminar-runtime/src/level_zero.rs), [`crates/laminar-runtime/src/vision_session_l0.rs`](../../crates/laminar-runtime/src/vision_session_l0.rs), [`crates/laminar-runtime/src/vision_session_cpu.rs`](../../crates/laminar-runtime/src/vision_session_cpu.rs)
 
 ---
 
@@ -83,6 +84,33 @@ Executed via Laminar's zero-dependency ONNX Level Zero compiler (`vision_onnx_l0
 | `Conv1x1 256→64, 80×80` | `312.0 µs` (`0.67 TF/s`) | **`81.8 µs` (`2.56 TF/s`)** | `85.1 µs` (`2.47 TOP/s`) | **`3.81×`** (FP16) / **`3.67×`** (INT8) |
 | `Conv3x3 s1 64→64, 80×80` | `431.0 µs` (`1.09 TF/s`) | `183.3 µs` (`2.57 TF/s`) | **`143.2 µs` (`3.30 TOP/s`)** | **`3.01×`** (`1.28×` vs L0 FP16) |
 | `Conv3x3 s2 64→64, 160→80` | `518.0 µs` (`0.91 TF/s`) | `220.6 µs` (`2.14 TF/s`) | **`169.9 µs` (`2.78 TOP/s`)** | **`3.05×`** (`1.30×` vs L0 FP16) |
+
+### 4. Single-Submit Unified `BayerRG8` + `DMA-BUF` `TileY` Pipeline (`1440×1080`, `K=4`, Zero OpenVINO)
+
+`UnifiedVisionL0Session` ingests raw `1.55 MB` `BayerRG8` frames directly into ping-pong USM and executes **`BayerRg8LetterboxStem → ProposalFPN → FpnPeakExtract → WarpProjectiveCropBayerRg8 → PatchKeypointNet → BayerRg8ToNv12 (Gen12 TileY DMA-BUF)`** in **one Level Zero submit** (eliminating CPU Bayer demosaicing and linear-to-TileY VA-API copies; `0.000e0` bit-exact BayerRG8 demosaic parity vs. standard 3×3 bilinear reference):
+
+| Mode (`1440×1080` `BayerRG8`, `K=4`, FP16) | Wall p50 | Wall p95 | Throughput | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| **Tracked (`PatchKeypointNet` only)** | **`0.74 ms`** | `0.81 ms` | **`1,317.3 FPS`** | Direct `BayerRG8` projective crop |
+| **Tracked + `DMA-BUF` `TileY` NV12** | **`0.79 ms`** | `0.86 ms` | **`1,210.9 FPS`** | Only `+0.07 ms` for `1440×1080` NV12 |
+| **Staggered `1:4` (ProposalFPN + Keypoint)** | **`0.81 ms`** | `3.28 ms` | **`712.5 FPS`** | `2.99 ms` GPU / `3.39 ms` wall ProposalFPN (`1.66–1.88×` vs OV GPU) |
+| **Staggered `1:4` + `DMA-BUF` `TileY` NV12** | **`0.93 ms`** | `3.36 ms` | **`664.6 FPS`** | **`372.6 FPS`** end-to-end with live VA-API H.264 (`93.2%` CPU = ~1/12 cores) |
+| **Every-frame `1:1` + `DMA-BUF` `TileY` NV12** | **`3.42 ms`** | `3.52 ms` | **`292.7 FPS`** | Full 2-stage detection + NV12 on every frame |
+
+### 5. Hybrid Raptor Lake-P CPU SIMD Backend (`i7-1360P`, `4P+8E`, AVX2 + FMA + AVX-VNNI)
+
+Using sysfs physical-core discovery (`/sys/devices/cpu_core`, `/sys/devices/cpu_atom`, HT-sibling exclusion), sense-reversing `SpinBarrier` (`0.20–0.63 µs`), E-core tail-cutoff work stealing, and zero-spill register-pinned `vpdpbusd` microkernels (`4.0–4.1` P-core IPC, `0` inner-loop YMM spills verified via `objdump -d`):
+
+| Workload (`i7-1360P`, `T=12` physical cores) | OpenVINO CPU `2025.4.1` | **Laminar CPU** | Speedup |
+| :--- | ---: | ---: | :--- |
+| **`ProposalFPN` `960` INT8** *(incl. `1440×1080` `u8` resize)* | `1.71–1.78` + `0.65–0.72` rsz = `2.36–2.50 ms` | **`1.318 ms`** p50 (`1.430` p95) | **`1.80–1.90×`** vs OV+rsz (**`1.30×`** vs OV *without* rsz) |
+| **`ProposalFPN` `1280` INT8** *(incl. `1440×1080` `u8` resize)* | `2.82` + `0.65` rsz = `3.47 ms` | **`2.780 ms`** p50 (`2.930` p95) | **`1.25×`** vs OV+rsz (beats OV *without* rsz) |
+| **`PatchKeypointNet` `K=12` FP32** | `2.033 ms` crops (4P) + `0.15` warp | **`1.734 ms`** crops (`1.876 ms` w/ warp) | **`1.17×`** vs OV 4P |
+| **`.lam` `TiledGemm` `U8×I8` `512³`** (`lower_cpu.rs` `CpuAvx2Vnni16x6`) | — | **`0.179 ms`** (**`1,500.8 GOPS`**) | `1.55 TOPS` peak from generic `.lam` |
+| **`.lam` `TiledGemm` `FP32` `512³`** (`lower_cpu.rs` `CpuAvx2Fma16x4`) | — | **`0.501 ms`** (**`535.5 GFLOP/s`**) | `546.3 GFLOP/s` peak (`913.3 GFLOP/s` on M5 Max) |
+| **`.lam` `QuantGemv` `FP32` `4096²`** (`lower_cpu.rs` 4-row FMA) | — | **`1.424 ms`** (**`47.1 GB/s`**) | **`92%`** of DDR4-3200 peak (`276.3 GB/s` on M5 Max) |
+| **`.lam` `contract conv2d` `U8×I8` `3×3 s=2`** (`stdlib/vision.lam`) | — | **`0.811 ms`** (**`654.6 GOPS`**) | `240×320×32 → 120×160×48` fused requant |
+| **`.lam` `contract conv2d` `FP32` `3×3 s=1`** (`stdlib/vision.lam`) | — | **`0.272 ms`** (**`416.6 GFLOP/s`**) | `64×64×32 → 48` (`674.1 GFLOP/s` on M5 Max) |
 
 ---
 
