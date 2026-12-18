@@ -70,6 +70,8 @@ pub struct OnnxGraph {
     pub input_shape: Vec<usize>,
     pub output_name: String,
     pub output_shape: Vec<usize>,
+    /// All graph outputs in ONNX declaration order `(name, shape)`.
+    pub outputs: Vec<(String, Vec<usize>)>,
 }
 
 fn read_varint(buf: &[u8], pos: &mut usize) -> anyhow::Result<u64> {
@@ -336,8 +338,8 @@ pub fn parse_onnx_bytes(bytes: &[u8]) -> anyhow::Result<OnnxGraph> {
         .find(|(n, _)| !initializers.contains_key(n))
         .ok_or_else(|| anyhow!("ONNX graph has no primary input"))?;
     let (output_name, output_shape) = outputs
-        .into_iter()
-        .next()
+        .first()
+        .cloned()
         .ok_or_else(|| anyhow!("ONNX graph has no output"))?;
 
     Ok(OnnxGraph {
@@ -347,6 +349,7 @@ pub fn parse_onnx_bytes(bytes: &[u8]) -> anyhow::Result<OnnxGraph> {
         input_shape,
         output_name,
         output_shape,
+        outputs,
     })
 }
 

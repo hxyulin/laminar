@@ -17,6 +17,7 @@ pub mod metal;
 pub mod metal_tools;
 pub mod parity;
 pub mod vision_onnx_l0;
+pub mod vision_session_cpu;
 pub mod vision_session_l0;
 pub mod vulkan;
 
@@ -68,9 +69,14 @@ pub use vision_onnx_l0::{
     OnnxGraph, OnnxNode, OnnxTensor, YoloHeadKind, YoloL0Executor, YoloL0GraphStats,
     compile_yolo_onnx_l0, parse_onnx_bytes, parse_onnx_file,
 };
+pub use vision_session_cpu::{
+    CpuVisionIsaInfo, KeypointRefinerCpuConfig, KeypointRefinerCpuSession, KeypointRefinerCpuStats,
+    ProposalFpnCpuConfig, ProposalFpnCpuSession, ProposalFpnCpuStats,
+};
 pub use vision_session_l0::{
     BgrToNv12L0Session, KeypointHeadKind, KeypointRefinerL0Config, KeypointRefinerL0Session,
-    KeypointRefinerL0Stats, KeypointRefinerOutput,
+    KeypointRefinerL0Stats, KeypointRefinerOutput, ProposalFpnL0Config, ProposalFpnL0Session,
+    ProposalFpnL0Stats, ProposalFpnOutput, ProposalFpnPrecision,
 };
 pub use vulkan::{
     VulkanBuffer, VulkanDeviceInfo, VulkanGraph, VulkanGraphBuilder, VulkanPipeline, VulkanRuntime,

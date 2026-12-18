@@ -3,7 +3,7 @@
 use std::{ffi::c_void, fs, path::PathBuf, process::Command};
 
 use anyhow::{Context as _, bail};
-use laminar_core::dsl::{KernelProgram, TargetArch};
+use laminar_core::dsl::{EmittedKernelSource, KernelProgram, TargetArch};
 
 use crate::{cache::KernelCache, dynlib::DynLib};
 
@@ -60,6 +60,15 @@ impl CpuSimdRuntime {
     /// Emits, compiles (with disk caching), and loads `program` in-process.
     pub fn compile_and_load(&self, program: &KernelProgram) -> anyhow::Result<CompiledCpuKernel> {
         let emitted = program.emit(self.arch)?;
+        self.compile_emitted(&emitted)
+    }
+
+    /// Compiles (with content-addressed disk caching) and loads an already-emitted C++20
+    /// [`EmittedKernelSource`] in-process.
+    pub fn compile_emitted(
+        &self,
+        emitted: &EmittedKernelSource,
+    ) -> anyhow::Result<CompiledCpuKernel> {
         let ext = if cfg!(target_os = "macos") {
             "dylib"
         } else {
@@ -70,7 +79,16 @@ impl CpuSimdRuntime {
             TargetArch::CpuAvx512 => "cpu_avx512",
             _ => "cpu_avx2",
         };
-        let lib_path = self.cache.artifact_path(arch_tag, &emitted.source, ext);
+        // Include compile flags in the cache key so ISA/OpenMP changes never alias stale objects.
+        let mut cache_key = String::with_capacity(emitted.source.len() + 128);
+        cache_key.push_str("// flags: ");
+        for flag in &emitted.compile_flags {
+            cache_key.push_str(flag);
+            cache_key.push(' ');
+        }
+        cache_key.push('\n');
+        cache_key.push_str(&emitted.source);
+        let lib_path = self.cache.artifact_path(arch_tag, &cache_key, ext);
         if !lib_path.is_file() {
             let compiler = if cfg!(target_os = "macos") {
                 "clang++"
@@ -105,7 +123,7 @@ impl CpuSimdRuntime {
         let lib = DynLib::open_path(&lib_path)?;
         Ok(CompiledCpuKernel {
             lib,
-            entry_symbol: emitted.entry_symbol,
+            entry_symbol: emitted.entry_symbol.clone(),
             artifact_path: lib_path,
         })
     }

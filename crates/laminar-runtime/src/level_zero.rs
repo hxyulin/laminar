@@ -1247,6 +1247,15 @@ impl LevelZeroBuffer {
         unsafe { slice::from_raw_parts(self.ptr.cast::<u8>(), self.byte_len) }
     }
 
+    /// Zero-copy immutable `f32` view into unified host/shared memory (USM allocations are
+    /// guaranteed at least 64-byte aligned).
+    #[must_use]
+    pub fn as_f32_slice(&self) -> &[f32] {
+        debug_assert_eq!((self.ptr as usize) % align_of::<f32>(), 0);
+        // SAFETY: USM allocations are >=64-byte aligned and valid for `self.byte_len / 4` f32s.
+        unsafe { slice::from_raw_parts(self.ptr.cast::<f32>(), self.byte_len / 4) }
+    }
+
     /// Mutable byte view into unified memory.
     #[must_use]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {

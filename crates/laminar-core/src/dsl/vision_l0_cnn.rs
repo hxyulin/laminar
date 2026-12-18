@@ -177,6 +177,61 @@ pub enum L0VisionSpec {
         pad: usize,
         activation: L0Activation,
     },
+    /// Fused `u8` BGR bilinear letterbox resize (`[src_h, src_w, 3]` -> `[dst_h, dst_w, 3]` RGB
+    /// `/ 255.0` with constant border padding) + stem convolution (`3×3 s=2` or `6×6 s=4`, `p=1`)
+    /// writing directly to `fsv16` (`F16`/`F32`) or packed `dp4a_isv64` `u8x4` (`out_dp4a_u8`).
+    BgrLetterboxStem {
+        src_h: usize,
+        src_w: usize,
+        dst_h: usize,
+        dst_w: usize,
+        out_ch: usize,
+        kernel_size: usize,
+        stride: usize,
+        pad: usize,
+        pad_value: u8,
+        activation: L0Activation,
+        dtype: VisionDType,
+        out_dp4a_u8: bool,
+    },
+    /// Hardware Gen12.2 `dp4a` (`dot_4x8packed_us_int`) packed 4×UINT8×INT8 convolution (`1×1` or
+    /// `3×3`) with optional PreAct residual add and inline requantization directly into packed
+    /// `dp4a_isv64` `u8x4` output (`[ceil(out_ch/64), out_h, out_w, 16]` `u32`).
+    Conv2dDp4aU8 {
+        in_ch: usize,
+        out_ch: usize,
+        in_h: usize,
+        in_w: usize,
+        kernel_size: usize,
+        stride: usize,
+        pad: usize,
+        activation: L0Activation,
+        has_residual: bool,
+    },
+    /// Fused `half_pixel` bilinear 2× upsample + lateral add directly on packed `dp4a_isv64`
+    /// `u8x4` tensors with runtime dequant/requant scales.
+    BilinearUpsampleAddDp4aU8 {
+        channels: usize,
+        in_h: usize,
+        in_w: usize,
+    },
+    /// Quantizes an `fsv16` (`F16`/`F32`) activation tensor into packed `dp4a_isv64` `u8x4`.
+    Fsv16ToDp4aU8 {
+        channels: usize,
+        height: usize,
+        width: usize,
+        dtype: VisionDType,
+    },
+    /// Final 1×1 FP32-weight detection head convolution reading `fsv16` (`F16`/`F32`) or packed
+    /// `dp4a_isv64` `u8x4` and writing contiguous NCHW FP32 `[out_ch, height, width]` directly.
+    HeadConv1x1NchwF32 {
+        in_ch: usize,
+        out_ch: usize,
+        height: usize,
+        width: usize,
+        in_dp4a_u8: bool,
+        in_dtype: VisionDType,
+    },
 }
 
 impl L0VisionSpec {
@@ -201,10 +256,13 @@ impl L0VisionSpec {
                 ensure!(*in_ch > 0 && *out_ch > 0, "channels must be non-zero");
                 ensure!(*in_h > 0 && *in_w > 0, "spatial dims must be non-zero");
                 ensure!(
-                    *kernel_size == 1 || *kernel_size == 3,
-                    "kernel_size must be 1 or 3, got {kernel_size}"
+                    *kernel_size == 1 || *kernel_size == 3 || (*in_nchw_f32 && *kernel_size == 6),
+                    "kernel_size must be 1 or 3 (or 6 for in_nchw_f32 stem), got {kernel_size}"
                 );
-                ensure!(*stride == 1 || *stride == 2, "stride must be 1 or 2");
+                ensure!(
+                    *stride == 1 || *stride == 2 || (*in_nchw_f32 && *stride == 4),
+                    "stride must be 1 or 2 (or 4 for in_nchw_f32 stem), got {stride}"
+                );
                 ensure!(
                     *in_h + 2 * *pad >= *kernel_size && *in_w + 2 * *pad >= *kernel_size,
                     "padded input smaller than kernel"
@@ -227,6 +285,11 @@ impl L0VisionSpec {
                 in_h,
                 in_w,
                 ..
+            }
+            | Self::BilinearUpsampleAddDp4aU8 {
+                channels,
+                in_h,
+                in_w,
             } => {
                 ensure!(*channels > 0 && *in_h > 0 && *in_w > 0);
             }
@@ -295,11 +358,60 @@ impl L0VisionSpec {
                 stride,
                 pad,
                 ..
+            }
+            | Self::Conv2dDp4aU8 {
+                in_ch,
+                out_ch,
+                in_h,
+                in_w,
+                kernel_size,
+                stride,
+                pad,
+                ..
             } => {
                 ensure!(*in_ch > 0 && *out_ch > 0 && *in_h > 0 && *in_w > 0);
                 ensure!(*kernel_size == 1 || *kernel_size == 3);
                 ensure!(*stride == 1 || *stride == 2);
                 ensure!(*in_h + 2 * *pad >= *kernel_size && *in_w + 2 * *pad >= *kernel_size);
+            }
+            Self::BgrLetterboxStem {
+                src_h,
+                src_w,
+                dst_h,
+                dst_w,
+                out_ch,
+                kernel_size,
+                stride,
+                pad,
+                ..
+            } => {
+                ensure!(*src_h > 0 && *src_w > 0 && *dst_h > 0 && *dst_w > 0 && *out_ch > 0);
+                ensure!(
+                    *kernel_size == 3 || *kernel_size == 6,
+                    "BgrLetterboxStem kernel_size must be 3 or 6, got {kernel_size}"
+                );
+                ensure!(
+                    *stride == 1 || *stride == 2 || *stride == 4,
+                    "BgrLetterboxStem stride must be 1, 2, or 4, got {stride}"
+                );
+                ensure!(*dst_h + 2 * *pad >= *kernel_size && *dst_w + 2 * *pad >= *kernel_size);
+            }
+            Self::Fsv16ToDp4aU8 {
+                channels,
+                height,
+                width,
+                ..
+            } => {
+                ensure!(*channels > 0 && *height > 0 && *width > 0);
+            }
+            Self::HeadConv1x1NchwF32 {
+                in_ch,
+                out_ch,
+                height,
+                width,
+                ..
+            } => {
+                ensure!(*in_ch > 0 && *out_ch > 0 && *height > 0 && *width > 0);
             }
         }
         Ok(())
@@ -324,14 +436,36 @@ impl L0VisionSpec {
                 stride,
                 pad,
                 ..
+            }
+            | Self::Conv2dDp4aU8 {
+                in_h,
+                in_w,
+                kernel_size,
+                stride,
+                pad,
+                ..
             } => (
                 (*in_h + 2 * *pad - *kernel_size) / *stride + 1,
                 (*in_w + 2 * *pad - *kernel_size) / *stride + 1,
             ),
+            Self::BgrLetterboxStem {
+                dst_h,
+                dst_w,
+                kernel_size,
+                stride,
+                pad,
+                ..
+            } => (
+                (*dst_h + 2 * *pad - *kernel_size) / *stride + 1,
+                (*dst_w + 2 * *pad - *kernel_size) / *stride + 1,
+            ),
             Self::DepthwiseConv3x3Fused { in_h, in_w, .. } => (*in_h, *in_w),
             Self::SppfMaxPool5x5Fused { height, width, .. }
-            | Self::SpatialSelfAttentionPeFused { height, width, .. } => (*height, *width),
-            Self::NearestUpsample2x { in_h, in_w, .. } => (*in_h * 2, *in_w * 2),
+            | Self::SpatialSelfAttentionPeFused { height, width, .. }
+            | Self::Fsv16ToDp4aU8 { height, width, .. }
+            | Self::HeadConv1x1NchwF32 { height, width, .. } => (*height, *width),
+            Self::NearestUpsample2x { in_h, in_w, .. }
+            | Self::BilinearUpsampleAddDp4aU8 { in_h, in_w, .. } => (*in_h * 2, *in_w * 2),
             Self::Yolo11DetectHead { h0, w0, .. }
             | Self::Yolo26E2eScoreMax { h0, w0, .. }
             | Self::Yolo26E2eTopK300Gather { h0, w0, .. } => (*h0, *w0),
@@ -467,6 +601,94 @@ impl L0VisionSpec {
                 in_w,
                 activation.label()
             ),
+            Self::BgrLetterboxStem {
+                src_h,
+                src_w,
+                dst_h,
+                dst_w,
+                out_ch,
+                kernel_size,
+                stride,
+                pad,
+                pad_value,
+                activation,
+                dtype,
+                out_dp4a_u8,
+            } => format!(
+                "l0_bgr_lb_stem{}x{}_s{}_p{}_pv{}_{}x{}to{}x{}_c{}_{}_{}",
+                kernel_size,
+                kernel_size,
+                stride,
+                pad,
+                pad_value,
+                src_h,
+                src_w,
+                dst_h,
+                dst_w,
+                out_ch,
+                activation.label(),
+                if *out_dp4a_u8 {
+                    "dp4au8"
+                } else {
+                    dtype.label()
+                }
+            ),
+            Self::Conv2dDp4aU8 {
+                in_ch,
+                out_ch,
+                in_h,
+                in_w,
+                kernel_size,
+                stride,
+                pad,
+                activation,
+                has_residual,
+            } => format!(
+                "l0_dp4au8_conv{}x{}_s{}_p{}_{}to{}_{}x{}_{}_{}",
+                kernel_size,
+                kernel_size,
+                stride,
+                pad,
+                in_ch,
+                out_ch,
+                in_h,
+                in_w,
+                activation.label(),
+                if *has_residual { "res" } else { "nores" }
+            ),
+            Self::BilinearUpsampleAddDp4aU8 {
+                channels,
+                in_h,
+                in_w,
+            } => format!("l0_up2x_add_dp4au8_c{channels}_{in_h}x{in_w}"),
+            Self::Fsv16ToDp4aU8 {
+                channels,
+                height,
+                width,
+                dtype,
+            } => format!(
+                "l0_fsv16_to_dp4au8_c{channels}_{height}x{width}_{}",
+                dtype.label()
+            ),
+            Self::HeadConv1x1NchwF32 {
+                in_ch,
+                out_ch,
+                height,
+                width,
+                in_dp4a_u8,
+                in_dtype,
+            } => format!(
+                "l0_head1x1_nchw_{}to{}_{}x{}_{}",
+                in_ch,
+                out_ch,
+                height,
+                width,
+                if *in_dp4a_u8 {
+                    "dp4au8"
+                } else {
+                    in_dtype.label()
+                }
+            ),
         }
     }
 }
@@ -481,7 +703,13 @@ const fn cnn_conv_tile(
     accumulate_f32: bool,
 ) -> (u32, u32, u32) {
     let sg_y = if out_h >= 4 { 4 } else { out_h as u32 };
-    let ow_blk = if out_w >= 8 && out_w.is_multiple_of(8) {
+    let ow_blk = if kernel_size == 6 {
+        if out_w >= 2 && out_w.is_multiple_of(2) {
+            2
+        } else {
+            1
+        }
+    } else if out_w >= 8 && out_w.is_multiple_of(8) {
         8
     } else if out_w >= 4 && out_w.is_multiple_of(4) {
         4
@@ -502,7 +730,26 @@ const fn cnn_conv_tile(
     (sg_y, ow_blk, oc_blk_c16)
 }
 
-const fn dp4a_conv_tile(out_h: usize, out_w: usize, out_c16: usize) -> (u32, u32, u32) {
+const fn bgr_stem_ow_blk(out_w: usize, kernel_size: usize) -> u32 {
+    if kernel_size == 6 {
+        if out_w >= 2 && out_w.is_multiple_of(2) {
+            2
+        } else {
+            1
+        }
+    } else if out_w >= 4 && out_w.is_multiple_of(4) {
+        4
+    } else {
+        1
+    }
+}
+
+const fn dp4a_conv_tile(
+    out_h: usize,
+    out_w: usize,
+    out_c16: usize,
+    kernel_size: usize,
+) -> (u32, u32, u32) {
     let sg_y = if out_h >= 4 { 4 } else { out_h as u32 };
     let ow_blk = if out_w >= 8 && out_w.is_multiple_of(8) {
         8
@@ -511,7 +758,9 @@ const fn dp4a_conv_tile(out_h: usize, out_w: usize, out_c16: usize) -> (u32, u32
     } else {
         1
     };
-    let oc_blk_c16 = if out_c16 >= 2 && out_c16.is_multiple_of(2) {
+    // Keep 3x3 conv at OC_BLK=16 (1 block) to avoid GRF spills on 128-GRF Gen12 SIMD16;
+    // 1x1 conv has no spatial patch regs and comfortably fits OC_BLK=32 (2 blocks).
+    let oc_blk_c16 = if kernel_size == 1 && out_c16 >= 2 && out_c16.is_multiple_of(2) {
         2
     } else {
         1
@@ -633,10 +882,19 @@ pub fn level_zero_cnn_dispatch_dims(spec: &L0VisionSpec) -> ([u32; 3], [u32; 3])
             ([(total_anchors as u32).div_ceil(64), 1, 1], [64, 1, 1])
         }
         L0VisionSpec::Yolo26E2eTopK300Gather { .. } => ([1, 1, 1], [256, 1, 1]),
-        L0VisionSpec::Conv2dDp4aInt8 { out_ch, .. } => {
+        L0VisionSpec::Conv2dDp4aInt8 {
+            out_ch,
+            kernel_size,
+            ..
+        }
+        | L0VisionSpec::Conv2dDp4aU8 {
+            out_ch,
+            kernel_size,
+            ..
+        } => {
             let (out_h, out_w) = spec.output_hw();
             let out_c16 = out_ch.div_ceil(16);
-            let (sg_y, ow_blk, oc_blk_c16) = dp4a_conv_tile(out_h, out_w, out_c16);
+            let (sg_y, ow_blk, oc_blk_c16) = dp4a_conv_tile(out_h, out_w, out_c16, *kernel_size);
             (
                 [
                     (out_w as u32).div_ceil(ow_blk),
@@ -645,6 +903,60 @@ pub fn level_zero_cnn_dispatch_dims(spec: &L0VisionSpec) -> ([u32; 3], [u32; 3])
                 ],
                 [16, sg_y, 1],
             )
+        }
+        L0VisionSpec::BgrLetterboxStem {
+            out_ch,
+            kernel_size,
+            ..
+        } => {
+            let (out_h, out_w) = spec.output_hw();
+            let out_c16 = out_ch.div_ceil(16);
+            let sg_y = if out_h >= 4 { 4 } else { out_h as u32 };
+            let ow_blk = bgr_stem_ow_blk(out_w, *kernel_size);
+            let oc_blk_c16 = if out_c16 >= 2 && out_c16.is_multiple_of(2) {
+                2u32
+            } else {
+                1u32
+            };
+            (
+                [
+                    (out_w as u32).div_ceil(ow_blk),
+                    (out_h as u32).div_ceil(sg_y),
+                    (out_c16 as u32).div_ceil(oc_blk_c16),
+                ],
+                [16, sg_y, 1],
+            )
+        }
+        L0VisionSpec::BilinearUpsampleAddDp4aU8 {
+            channels,
+            in_h,
+            in_w,
+        } => {
+            let out_h = *in_h * 2;
+            let out_w = *in_w * 2;
+            let c64 = channels.div_ceil(64) as u32;
+            let sg_y = (out_h as u32).min(4);
+            (
+                [out_w as u32, (out_h as u32).div_ceil(sg_y), c64],
+                [16, sg_y, 1],
+            )
+        }
+        L0VisionSpec::Fsv16ToDp4aU8 {
+            channels,
+            height,
+            width,
+            ..
+        } => {
+            let c64 = channels.div_ceil(64) as u32;
+            let sg_y = (*height as u32).min(4);
+            (
+                [*width as u32, (*height as u32).div_ceil(sg_y), c64],
+                [16, sg_y, 1],
+            )
+        }
+        L0VisionSpec::HeadConv1x1NchwF32 { height, width, .. } => {
+            let total = (*height * *width) as u32;
+            ([total.div_ceil(64), 1, 1], [64, 1, 1])
         }
     }
 }
@@ -856,6 +1168,119 @@ pub fn emit_level_zero_cnn(
                 *activation,
             ),
             true,
+        ),
+        L0VisionSpec::BgrLetterboxStem {
+            src_h,
+            src_w,
+            dst_h,
+            dst_w,
+            out_ch,
+            kernel_size,
+            stride,
+            pad,
+            pad_value,
+            activation,
+            dtype,
+            out_dp4a_u8,
+        } => (
+            emit_bgr_letterbox_stem(
+                &mut src,
+                target,
+                &entry_symbol,
+                *src_h,
+                *src_w,
+                *dst_h,
+                *dst_w,
+                *out_ch,
+                *kernel_size,
+                *stride,
+                *pad,
+                *pad_value,
+                *activation,
+                *dtype,
+                *out_dp4a_u8,
+            ),
+            false,
+        ),
+        L0VisionSpec::Conv2dDp4aU8 {
+            in_ch,
+            out_ch,
+            in_h,
+            in_w,
+            kernel_size,
+            stride,
+            pad,
+            activation,
+            has_residual,
+        } => (
+            emit_conv2d_dp4a_u8(
+                &mut src,
+                target,
+                &entry_symbol,
+                *in_ch,
+                *out_ch,
+                *in_h,
+                *in_w,
+                *kernel_size,
+                *stride,
+                *pad,
+                *activation,
+                *has_residual,
+            ),
+            true,
+        ),
+        L0VisionSpec::BilinearUpsampleAddDp4aU8 {
+            channels,
+            in_h,
+            in_w,
+        } => (
+            emit_bilinear_upsample_add_dp4a_u8(
+                &mut src,
+                target,
+                &entry_symbol,
+                *channels,
+                *in_h,
+                *in_w,
+            ),
+            false,
+        ),
+        L0VisionSpec::Fsv16ToDp4aU8 {
+            channels,
+            height,
+            width,
+            dtype,
+        } => (
+            emit_fsv16_to_dp4a_u8(
+                &mut src,
+                target,
+                &entry_symbol,
+                *channels,
+                *height,
+                *width,
+                *dtype,
+            ),
+            false,
+        ),
+        L0VisionSpec::HeadConv1x1NchwF32 {
+            in_ch,
+            out_ch,
+            height,
+            width,
+            in_dp4a_u8,
+            in_dtype,
+        } => (
+            emit_head_conv1x1_nchw_f32(
+                &mut src,
+                target,
+                &entry_symbol,
+                *in_ch,
+                *out_ch,
+                *height,
+                *width,
+                *in_dp4a_u8,
+                *in_dtype,
+            ),
+            false,
         ),
     };
 
@@ -2403,7 +2828,7 @@ fn emit_conv2d_dp4a_int8(
     let out_c16 = out_ch.div_ceil(16);
     let out_h = (in_h + 2 * pad - kernel_size) / stride + 1;
     let out_w = (in_w + 2 * pad - kernel_size) / stride + 1;
-    let (sg_y, ow_blk, oc_blk_c16) = dp4a_conv_tile(out_h, out_w, out_c16);
+    let (sg_y, ow_blk, oc_blk_c16) = dp4a_conv_tile(out_h, out_w, out_c16, kernel_size);
     let rw = ow_blk as usize;
     let oc_b = oc_blk_c16 as usize;
     let k16_per_blk = if in_c64 == 1 { in_ch.div_ceil(4) } else { 16 };
@@ -2668,6 +3093,819 @@ fn emit_conv2d_dp4a_int8(
     0
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::similar_names,
+    reason = "emits fused u8 BGR bilinear letterbox resize + stem Conv3x3/Conv6x6 kernel targeting fsv16 or dp4a_u8"
+)]
+fn emit_bgr_letterbox_stem(
+    out: &mut String,
+    target: &TargetSpec,
+    entry: &str,
+    src_h: usize,
+    src_w: usize,
+    dst_h: usize,
+    dst_w: usize,
+    out_ch: usize,
+    kernel_size: usize,
+    stride: usize,
+    pad: usize,
+    pad_value: u8,
+    activation: L0Activation,
+    dtype: VisionDType,
+    out_dp4a_u8: bool,
+) -> usize {
+    let out_h = (dst_h + 2 * pad - kernel_size) / stride + 1;
+    let out_w = (dst_w + 2 * pad - kernel_size) / stride + 1;
+    let out_c16 = out_ch.div_ceil(16);
+    let sg_y = if out_h >= 4 { 4 } else { out_h as u32 };
+    let ow_blk = bgr_stem_ow_blk(out_w, kernel_size);
+    let oc_blk_c16 = if out_c16 >= 2 && out_c16.is_multiple_of(2) {
+        2usize
+    } else {
+        1usize
+    };
+    let rw = ow_blk as usize;
+    let patch_w = (rw - 1) * stride + kernel_size;
+    let scale = (dst_w as f64 / src_w as f64).min(dst_h as f64 / src_h as f64);
+    #[expect(
+        clippy::cast_sign_loss,
+        reason = "src_w/src_h/scale are strictly positive"
+    )]
+    let lb_w = ((src_w as f64 * scale).round() as usize).clamp(1, dst_w);
+    #[expect(
+        clippy::cast_sign_loss,
+        reason = "src_w/src_h/scale are strictly positive"
+    )]
+    let lb_h = ((src_h as f64 * scale).round() as usize).clamp(1, dst_h);
+    let inv_sx = (src_w as f64 / lb_w as f64) as f32;
+    let inv_sy = (src_h as f64 / lb_h as f64) as f32;
+    let pad_f = f32::from(pad_value) / 255.0_f32;
+
+    let need_f16 = !out_dp4a_u8 && dtype == VisionDType::F16;
+    let w_ty = if need_f16 { "half" } else { "float" };
+    emit_preamble(out, target, entry, need_f16);
+
+    let out_args = if out_dp4a_u8 {
+        "    global const float* restrict inv_scale_out,\n    global uint* restrict out_u8x4\n"
+    } else if need_f16 {
+        "    global ushort* restrict out_blk\n"
+    } else {
+        "    global uint* restrict out_blk\n"
+    };
+
+    let _ = writeln!(
+        out,
+        "__attribute__((intel_reqd_sub_group_size(16)))\n\
+         __attribute__((reqd_work_group_size(16, {sg_y}, 1)))\n\
+         kernel void {entry}(\n\
+             global const uchar* restrict src_bgr,\n\
+             global const {w_ty}* restrict w_blk,\n\
+             global const {w_ty}* restrict b_data,\n\
+         {out_args}\
+         ) {{\n\
+             const uint SRC_H = {src_h}u;\n\
+             const uint SRC_W = {src_w}u;\n\
+             const uint DST_H = {dst_h}u;\n\
+             const uint DST_W = {dst_w}u;\n\
+             const uint LB_H = {lb_h}u;\n\
+             const uint LB_W = {lb_w}u;\n\
+             const uint OUT_CH = {out_ch}u;\n\
+             const uint OUT_H = {out_h}u;\n\
+             const uint OUT_W = {out_w}u;\n\
+             const uint OUT_ROW = {}u;\n\
+             const uint OUT_PLANE = {}u;\n\
+             const float INV_SX = {inv_sx:.9e}f;\n\
+             const float INV_SY = {inv_sy:.9e}f;\n\
+             const float PAD_F = {pad_f:.9e}f;\n\
+             const float INV255 = 3.921568627e-3f;\n\
+             uint lane = get_local_id(0);\n\
+             uint ox0 = get_group_id(0) * {ow_blk}u;\n\
+             uint oy = get_group_id(1) * {sg_y}u + get_local_id(1);\n\
+             uint oc16 = get_group_id(2) * {oc_blk_c16}u;\n\
+             if (oy >= OUT_H || ox0 >= OUT_W) return;",
+        out_w * 16,
+        out_h * out_w * 16,
+    );
+    for ob in 0..oc_blk_c16 {
+        let _ = writeln!(
+            out,
+            "    float bv_{ob} = (float)b_data[(oc16 + {ob}u) * 16u + lane];"
+        );
+        for p in 0..rw {
+            let _ = writeln!(out, "    float a_{ob}_{p} = bv_{ob};");
+        }
+    }
+    let kk = kernel_size * kernel_size;
+    let _ = writeln!(out, "    int ix0 = (int)(ox0 * {stride}u) - {pad};");
+    for ob in 0..oc_blk_c16 {
+        let _ = writeln!(
+            out,
+            "    uint w_base_{ob} = (oc16 + {ob}u) * ({kk}u * 256u) + lane;"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "    for (uint ky = 0u; ky < {kernel_size}u; ++ky) {{\n\
+             int iy = (int)(oy * {stride}u + ky) - {pad};\n\
+             if (iy < 0 || iy >= (int)DST_H) continue;\n\
+             bool y_in_lb = ((uint)iy < LB_H);\n\
+             float fy = clamp(((float)iy + 0.5f) * INV_SY - 0.5f, 0.0f, (float)(SRC_H - 1u));\n\
+             uint y0 = (uint)fy;\n\
+             uint y1 = min(y0 + 1u, SRC_H - 1u);\n\
+             float wy = fy - (float)y0;\n\
+             float iwy = 1.0f - wy;\n\
+             uint row0 = y0 * SRC_W * 3u;\n\
+             uint row1 = y1 * SRC_W * 3u;"
+    );
+
+    for px in 0..patch_w {
+        let _ = writeln!(
+            out,
+            "        float r_{px} = 0.0f, g_{px} = 0.0f, b_{px} = 0.0f;\n\
+             {{ int ix = ix0 + {px};\n\
+               if (ix >= 0 && ix < (int)DST_W) {{\n\
+                   if (y_in_lb && (uint)ix < LB_W) {{\n\
+                       float fx = clamp(((float)ix + 0.5f) * INV_SX - 0.5f, 0.0f, (float)(SRC_W - 1u));\n\
+                       uint x0 = (uint)fx;\n\
+                       uint x1 = min(x0 + 1u, SRC_W - 1u);\n\
+                       float wx = fx - (float)x0;\n\
+                       float iwx = 1.0f - wx;\n\
+                       uint o00 = row0 + x0 * 3u; uint o01 = row0 + x1 * 3u;\n\
+                       uint o10 = row1 + x0 * 3u; uint o11 = row1 + x1 * 3u;\n\
+                       float w00 = iwy * iwx; float w01 = iwy * wx;\n\
+                       float w10 = wy * iwx;  float w11 = wy * wx;\n\
+                       b_{px} = (w00 * (float)src_bgr[o00] + w01 * (float)src_bgr[o01] + w10 * (float)src_bgr[o10] + w11 * (float)src_bgr[o11]) * INV255;\n\
+                       g_{px} = (w00 * (float)src_bgr[o00 + 1u] + w01 * (float)src_bgr[o01 + 1u] + w10 * (float)src_bgr[o10 + 1u] + w11 * (float)src_bgr[o11 + 1u]) * INV255;\n\
+                       r_{px} = (w00 * (float)src_bgr[o00 + 2u] + w01 * (float)src_bgr[o01 + 2u] + w10 * (float)src_bgr[o10 + 2u] + w11 * (float)src_bgr[o11 + 2u]) * INV255;\n\
+                   }} else {{\n\
+                       r_{px} = PAD_F; g_{px} = PAD_F; b_{px} = PAD_F;\n\
+                   }}\n\
+               }}\n\
+             }}"
+        );
+    }
+
+    for ob in 0..oc_blk_c16 {
+        let _ = writeln!(
+            out,
+            "        uint wk_row_{ob} = w_base_{ob} + ky * ({kernel_size}u * 256u);"
+        );
+    }
+    for kx in 0..kernel_size {
+        let kx_off = kx * 256;
+        for ob in 0..oc_blk_c16 {
+            let _ = writeln!(
+                out,
+                "        {{ float wr = (float)w_blk[wk_row_{ob} + {kx_off}u + 0u];\n\
+                   float wg = (float)w_blk[wk_row_{ob} + {kx_off}u + 16u];\n\
+                   float wb = (float)w_blk[wk_row_{ob} + {kx_off}u + 32u];"
+            );
+            for p in 0..rw {
+                let px = p * stride + kx;
+                let _ = writeln!(
+                    out,
+                    "            a_{ob}_{p} = fma(r_{px}, wr, fma(g_{px}, wg, fma(b_{px}, wb, a_{ob}_{p})));"
+                );
+            }
+            let _ = writeln!(out, "        }}");
+        }
+    }
+    let _ = writeln!(out, "    }}");
+
+    for ob in 0..oc_blk_c16 {
+        for p in 0..rw {
+            let act_s = emit_act_expr(&format!("a_{ob}_{p}"), activation);
+            let _ = writeln!(out, "    a_{ob}_{p} = {act_s};");
+        }
+    }
+
+    if out_dp4a_u8 {
+        let _ = writeln!(
+            out,
+            "    float inv_sc = inv_scale_out[0];\n\
+             uint g = lane & 3u;\n\
+             uint out_xy = oy * OUT_ROW + ox0 * 16u;"
+        );
+        for ob in 0..oc_blk_c16 {
+            let _ = writeln!(
+                out,
+                "    {{ uint oc_b = oc16 + {ob}u;\n\
+                   bool ch_valid = (oc_b * 16u + lane) < OUT_CH;\n\
+                   uint dst_c_base = (oc_b >> 2u) * OUT_PLANE + out_xy + (oc_b & 3u) * 4u;"
+            );
+            for p in 0..rw {
+                let p_off = p * 16;
+                let _ = writeln!(
+                    out,
+                    "        {{ uint q = ch_valid ? (uint)clamp(rint(a_{ob}_{p} * inv_sc), 0.0f, 255.0f) : 0u;\n\
+                       uint b0 = sub_group_shuffle(q, g * 4u + 0u);\n\
+                       uint b1 = sub_group_shuffle(q, g * 4u + 1u);\n\
+                       uint b2 = sub_group_shuffle(q, g * 4u + 2u);\n\
+                       uint b3 = sub_group_shuffle(q, g * 4u + 3u);\n\
+                       if (lane < 4u) {{\n\
+                           out_u8x4[dst_c_base + {p_off}u + lane] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);\n\
+                       }}\n\
+                     }}"
+                );
+            }
+            let _ = writeln!(out, "    }}");
+        }
+    } else {
+        let _ = writeln!(out, "    uint out_xy = oy * OUT_ROW + ox0 * 16u;");
+        for ob in 0..oc_blk_c16 {
+            let _ = writeln!(
+                out,
+                "    {{ uint oc_b = oc16 + {ob}u;\n\
+                   bool ch_valid = (oc_b * 16u + lane) < OUT_CH;\n\
+                   uint o_off = oc_b * OUT_PLANE + out_xy;"
+            );
+            for p in 0..rw {
+                let _ = writeln!(out, "        a_{ob}_{p} = ch_valid ? a_{ob}_{p} : 0.0f;");
+            }
+            if need_f16 {
+                if rw == 4 || rw == 2 {
+                    let comps: Vec<String> = (0..rw).map(|p| format!("(half)a_{ob}_{p}")).collect();
+                    let _ = writeln!(
+                        out,
+                        "        intel_sub_group_block_write_us{rw}(out_blk + o_off, as_ushort{rw}((half{rw})({})));",
+                        comps.join(", ")
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "        intel_sub_group_block_write_us(out_blk + o_off, as_ushort((half)a_{ob}_0));"
+                    );
+                }
+            } else if rw == 4 || rw == 2 {
+                let comps: Vec<String> = (0..rw).map(|p| format!("a_{ob}_{p}")).collect();
+                let _ = writeln!(
+                    out,
+                    "        intel_sub_group_block_write{rw}(out_blk + o_off, as_uint{rw}((float{rw})({})));",
+                    comps.join(", ")
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "        intel_sub_group_block_write(out_blk + o_off, as_uint(a_{ob}_0));"
+                );
+            }
+            let _ = writeln!(out, "    }}");
+        }
+    }
+    let _ = writeln!(out, "}}");
+    0
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::similar_names,
+    reason = "emits Gen12.2 hardware dp4a u8*i8 Conv2D kernel with optional PreAct residual and inline u8x4 requantization"
+)]
+fn emit_conv2d_dp4a_u8(
+    out: &mut String,
+    target: &TargetSpec,
+    entry: &str,
+    in_ch: usize,
+    out_ch: usize,
+    in_h: usize,
+    in_w: usize,
+    kernel_size: usize,
+    stride: usize,
+    pad: usize,
+    activation: L0Activation,
+    has_residual: bool,
+) -> usize {
+    let in_c64 = in_ch.div_ceil(64);
+    let out_c16 = out_ch.div_ceil(16);
+    let out_h = (in_h + 2 * pad - kernel_size) / stride + 1;
+    let out_w = (in_w + 2 * pad - kernel_size) / stride + 1;
+    let (sg_y, ow_blk, oc_blk_c16) = dp4a_conv_tile(out_h, out_w, out_c16, kernel_size);
+    let rw = ow_blk as usize;
+    let oc_b = oc_blk_c16 as usize;
+    let k16_per_blk = if in_c64 == 1 { in_ch.div_ceil(4) } else { 16 };
+    let k4_groups = k16_per_blk.div_ceil(4);
+
+    emit_preamble(out, target, entry, false);
+
+    let res_args = if has_residual {
+        "    global const uint* restrict res_u8x4,\n    global const float* restrict res_scale,\n"
+    } else {
+        ""
+    };
+
+    let _ = writeln!(
+        out,
+        "__attribute__((intel_reqd_sub_group_size(16)))\n\
+         __attribute__((reqd_work_group_size(16, {sg_y}, 1)))\n\
+         kernel void {entry}(\n\
+             global const uint* restrict in_u8x4,\n\
+             global const uint* restrict w_i8x4,\n\
+             global const float* restrict scale_out,\n\
+             global const float* restrict b_data,\n\
+         {res_args}\
+             global const float* restrict inv_scale_out,\n\
+             global uint* restrict out_u8x4\n\
+         ) {{\n\
+             const uint IN_C64 = {in_c64}u;\n\
+             const uint IN_H = {in_h}u;\n\
+             const uint IN_W = {in_w}u;\n\
+             const uint IN_ROW = {}u;\n\
+             const uint IN_PLANE = {}u;\n\
+             const uint OUT_CH = {out_ch}u;\n\
+             const uint OUT_H = {out_h}u;\n\
+             const uint OUT_W = {out_w}u;\n\
+             const uint OUT_ROW = {}u;\n\
+             const uint OUT_PLANE = {}u;\n\
+             uint lane = get_local_id(0);\n\
+             uint ox0 = get_group_id(0) * {ow_blk}u;\n\
+             uint oy = get_group_id(1) * {sg_y}u + get_local_id(1);\n\
+             uint oc16 = get_group_id(2) * {oc_blk_c16}u;\n\
+             if (oy >= OUT_H || ox0 >= OUT_W) return;",
+        in_w * 16,
+        in_h * in_w * 16,
+        out_w * 16,
+        out_h * out_w * 16,
+    );
+
+    for ob in 0..oc_b {
+        for p in 0..rw {
+            let _ = writeln!(out, "    int a_{ob}_{p} = 0;");
+        }
+    }
+
+    if kernel_size == 1 {
+        let _ = writeln!(
+            out,
+            "    uint in_xy = (oy * {stride}u) * IN_ROW + (ox0 * {stride}u) * 16u;\n\
+             uint w_stride = IN_C64 * 256u;"
+        );
+        for ob in 0..oc_b {
+            let _ = writeln!(out, "    uint w_off_{ob} = (oc16 + {ob}u) * w_stride;");
+        }
+        let _ = writeln!(out, "    for (uint ic64 = 0u; ic64 < IN_C64; ++ic64) {{");
+        if stride == 1 && (rw == 8 || rw == 4) {
+            let _ = writeln!(
+                out,
+                "        uint{rw} xv = intel_sub_group_block_read{rw}(in_u8x4 + ic64 * IN_PLANE + in_xy);"
+            );
+            for p in 0..rw {
+                let _ = writeln!(out, "        uint r_{p} = xv.s{p};");
+            }
+        } else {
+            for p in 0..rw {
+                let _ = writeln!(
+                    out,
+                    "        uint r_{p} = intel_sub_group_block_read(in_u8x4 + ic64 * IN_PLANE + in_xy + {}u);",
+                    p * stride * 16
+                );
+            }
+        }
+        let _ = writeln!(
+            out,
+            "        for (uint k4 = 0u; k4 < {k4_groups}u; ++k4) {{\n\
+                 uint k0 = k4 * 4u;"
+        );
+        for ob in 0..oc_b {
+            let _ = writeln!(
+                out,
+                "            uint4 wv_{ob} = intel_sub_group_block_read4(w_i8x4 + w_off_{ob} + k4 * 64u);"
+            );
+        }
+        for (sub, comp) in ["x", "y", "z", "w"].iter().enumerate() {
+            let guard = if in_c64 == 1 && !k16_per_blk.is_multiple_of(4) {
+                format!("            if (k0 + {sub}u < {k16_per_blk}u) {{\n")
+            } else {
+                String::new()
+            };
+            let close = if guard.is_empty() {
+                ""
+            } else {
+                "            }\n"
+            };
+            let _ = write!(out, "{guard}");
+            for p in 0..rw {
+                let _ = writeln!(
+                    out,
+                    "            {{ uint sv = sub_group_broadcast(r_{p}, k0 + {sub}u);"
+                );
+                for ob in 0..oc_b {
+                    let _ = writeln!(
+                        out,
+                        "                a_{ob}_{p} += dot_4x8packed_us_int(sv, wv_{ob}.{comp});"
+                    );
+                }
+                let _ = writeln!(out, "            }}");
+            }
+            let _ = write!(out, "{close}");
+        }
+        let _ = writeln!(out, "        }}");
+        for ob in 0..oc_b {
+            let _ = writeln!(out, "        w_off_{ob} += 256u;");
+        }
+        let _ = writeln!(out, "    }}");
+    } else {
+        let patch_w = (rw - 1) * stride + 3;
+        let fast_s1 = stride == 1 && pad == 1 && (rw == 8 || rw == 4);
+        let fast_s2 = stride == 2 && pad == 1 && in_w == out_w * 2 && (rw == 8 || rw == 4);
+        let _ = writeln!(out, "    uint w_stride = IN_C64 * 9u * 256u;");
+        for ob in 0..oc_b {
+            let _ = writeln!(out, "    uint w_off_{ob} = (oc16 + {ob}u) * w_stride;");
+        }
+        if fast_s1 {
+            let _ = writeln!(
+                out,
+                "    bool has_left = (ox0 > 0u);\n\
+                 bool has_right = (ox0 + {ow_blk}u < IN_W);"
+            );
+        } else if fast_s2 {
+            let _ = writeln!(
+                out,
+                "    uint ix0 = ox0 * 2u;\n\
+                 bool has_left = (ix0 > 0u);"
+            );
+        } else {
+            let _ = writeln!(out, "    int ix0 = (int)(ox0 * {stride}u) - {pad};");
+            for px in 0..patch_w {
+                let _ = writeln!(
+                    out,
+                    "    int ix_{px} = ix0 + {px};\n\
+                     bool xok_{px} = (ix_{px} >= 0 && ix_{px} < (int)IN_W);\n\
+                     uint xoff_{px} = xok_{px} ? (uint)ix_{px} * 16u : 0u;"
+                );
+            }
+        }
+        let _ = writeln!(
+            out,
+            "    for (uint ic64 = 0u; ic64 < IN_C64; ++ic64) {{\n\
+                 uint plane = ic64 * IN_PLANE;\n\
+                 for (uint ky = 0u; ky < 3u; ++ky) {{\n\
+                     int iy = (int)(oy * {stride}u + ky) - {pad};\n\
+                     if (iy >= 0 && iy < (int)IN_H) {{"
+        );
+        if fast_s1 {
+            let _ = writeln!(
+                out,
+                "                uint row = plane + (uint)iy * IN_ROW + ox0 * 16u;\n\
+                 uint{rw} mid = intel_sub_group_block_read{rw}(in_u8x4 + row);\n\
+                 uint r_0 = has_left ? intel_sub_group_block_read(in_u8x4 + row - 16u) : 0u;"
+            );
+            for p in 0..rw {
+                let idx = p + 1;
+                let _ = writeln!(out, "                uint r_{idx} = mid.s{p};");
+            }
+            let hi_idx = rw + 1;
+            let _ = writeln!(
+                out,
+                "                uint r_{hi_idx} = has_right ? intel_sub_group_block_read(in_u8x4 + row + {}u) : 0u;",
+                rw * 16
+            );
+        } else if fast_s2 {
+            let _ = writeln!(
+                out,
+                "                uint row = plane + (uint)iy * IN_ROW + ix0 * 16u;\n\
+                 uint r_0 = has_left ? intel_sub_group_block_read(in_u8x4 + row - 16u) : 0u;\n\
+                 uint8 m0 = intel_sub_group_block_read8(in_u8x4 + row);"
+            );
+            for p in 0..8 {
+                let idx = p + 1;
+                let _ = writeln!(out, "                uint r_{idx} = m0.s{p};");
+            }
+            if rw == 8 {
+                let _ = writeln!(
+                    out,
+                    "                uint8 m1 = intel_sub_group_block_read8(in_u8x4 + row + 128u);"
+                );
+                for p in 0..8 {
+                    let idx = p + 9;
+                    let _ = writeln!(out, "                uint r_{idx} = m1.s{p};");
+                }
+            }
+        } else {
+            let _ = writeln!(out, "                uint row = plane + (uint)iy * IN_ROW;");
+            for px in 0..patch_w {
+                let _ = writeln!(
+                    out,
+                    "                uint r_{px} = xok_{px} ? intel_sub_group_block_read(in_u8x4 + row + xoff_{px}) : 0u;"
+                );
+            }
+        }
+        for ob in 0..oc_b {
+            let _ = writeln!(
+                out,
+                "                uint wk_{ob} = w_off_{ob} + ky * (3u * 256u);"
+            );
+        }
+        for kx in 0..3 {
+            let kx_w = kx * 256;
+            let _ = writeln!(
+                out,
+                "                for (uint k4 = 0u; k4 < {k4_groups}u; ++k4) {{\n\
+                     uint k0 = k4 * 4u;"
+            );
+            for ob in 0..oc_b {
+                let _ = writeln!(
+                    out,
+                    "                    uint4 wv_{ob} = intel_sub_group_block_read4(w_i8x4 + wk_{ob} + {kx_w}u + k4 * 64u);"
+                );
+            }
+            for (sub, comp) in ["x", "y", "z", "w"].iter().enumerate() {
+                let guard = if in_c64 == 1 && !k16_per_blk.is_multiple_of(4) {
+                    format!("                if (k0 + {sub}u < {k16_per_blk}u) {{\n")
+                } else {
+                    String::new()
+                };
+                let close = if guard.is_empty() {
+                    ""
+                } else {
+                    "                }\n"
+                };
+                let _ = write!(out, "{guard}");
+                for p in 0..rw {
+                    let px = p * stride + kx;
+                    let _ = writeln!(
+                        out,
+                        "                    {{ uint sv = sub_group_broadcast(r_{px}, k0 + {sub}u);"
+                    );
+                    for ob in 0..oc_b {
+                        let _ = writeln!(
+                            out,
+                            "                        a_{ob}_{p} += dot_4x8packed_us_int(sv, wv_{ob}.{comp});"
+                        );
+                    }
+                    let _ = writeln!(out, "                    }}");
+                }
+                let _ = write!(out, "{close}");
+            }
+            let _ = writeln!(out, "                }}");
+        }
+        let _ = writeln!(out, "            }}\n        }}");
+        for ob in 0..oc_b {
+            let _ = writeln!(out, "        w_off_{ob} += 9u * 256u;");
+        }
+        let _ = writeln!(out, "    }}");
+    }
+
+    let _ = writeln!(
+        out,
+        "    float inv_sc = inv_scale_out[0];\n\
+         uint g = lane & 3u;\n\
+         uint out_xy = oy * OUT_ROW + ox0 * 16u;"
+    );
+    if has_residual {
+        let _ = writeln!(out, "    float r_sc = res_scale[0];");
+    }
+    for ob in 0..oc_b {
+        let _ = writeln!(
+            out,
+            "    {{ uint oc_b = oc16 + {ob}u;\n\
+               bool ch_valid = (oc_b * 16u + lane) < OUT_CH;\n\
+               float sw = scale_out[oc_b * 16u + lane];\n\
+               float bv = b_data[oc_b * 16u + lane];\n\
+               uint dst_c_base = (oc_b >> 2u) * OUT_PLANE + out_xy + (oc_b & 3u) * 4u;"
+        );
+        for p in 0..rw {
+            let p_off = p * 16;
+            let _ = writeln!(out, "        float f_{p} = fma((float)a_{ob}_{p}, sw, bv);");
+            if has_residual {
+                let _ = writeln!(
+                    out,
+                    "        {{ uint r_word = res_u8x4[dst_c_base + {p_off}u + (lane >> 2u)];\n\
+                       uint r_u8 = (r_word >> ((lane & 3u) * 8u)) & 0xFFu;\n\
+                       f_{p} = fma((float)r_u8, r_sc, f_{p}); }}"
+                );
+            }
+            let act_s = emit_act_expr(&format!("f_{p}"), activation);
+            let _ = writeln!(
+                out,
+                "        f_{p} = {act_s};\n\
+                 {{ uint q = ch_valid ? (uint)clamp(rint(f_{p} * inv_sc), 0.0f, 255.0f) : 0u;\n\
+                    uint b0 = sub_group_shuffle(q, g * 4u + 0u);\n\
+                    uint b1 = sub_group_shuffle(q, g * 4u + 1u);\n\
+                    uint b2 = sub_group_shuffle(q, g * 4u + 2u);\n\
+                    uint b3 = sub_group_shuffle(q, g * 4u + 3u);\n\
+                    if (lane < 4u) {{\n\
+                        out_u8x4[dst_c_base + {p_off}u + lane] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);\n\
+                    }}\n\
+                 }}"
+            );
+        }
+        let _ = writeln!(out, "    }}");
+    }
+    let _ = writeln!(out, "}}");
+    0
+}
+
+fn emit_bilinear_upsample_add_dp4a_u8(
+    out: &mut String,
+    target: &TargetSpec,
+    entry: &str,
+    channels: usize,
+    in_h: usize,
+    in_w: usize,
+) -> usize {
+    let out_h = in_h * 2;
+    let out_w = in_w * 2;
+    let sg_y = (out_h as u32).min(4);
+    emit_preamble(out, target, entry, false);
+    let _ = writeln!(
+        out,
+        "__attribute__((intel_reqd_sub_group_size(16)))\n\
+         __attribute__((reqd_work_group_size(16, {sg_y}, 1)))\n\
+         kernel void {entry}(\n\
+             global const uint* restrict low_u8x4,\n\
+             global const uint* restrict lat_u8x4,\n\
+             global const float* restrict scales,\n\
+             global uint* restrict out_u8x4\n\
+         ) {{\n\
+             const uint CH = {channels}u;\n\
+             const uint IN_H = {in_h}u;\n\
+             const uint IN_W = {in_w}u;\n\
+             const uint OUT_H = {out_h}u;\n\
+             const uint OUT_W = {out_w}u;\n\
+             uint lane = get_local_id(0);\n\
+             uint ox = get_group_id(0);\n\
+             uint oy = get_group_id(1) * {sg_y}u + get_local_id(1);\n\
+             uint c64 = get_group_id(2);\n\
+             if (ox >= OUT_W || oy >= OUT_H) return;\n\
+             float s_low = scales[0];\n\
+             float s_lat = scales[1];\n\
+             float inv_out = scales[2];\n\
+             float sy = clamp(((float)oy + 0.5f) * 0.5f - 0.5f, 0.0f, (float)(IN_H - 1u));\n\
+             float sx = clamp(((float)ox + 0.5f) * 0.5f - 0.5f, 0.0f, (float)(IN_W - 1u));\n\
+             uint y0 = (uint)floor(sy);\n\
+             uint x0 = (uint)floor(sx);\n\
+             uint y1 = min(y0 + 1u, IN_H - 1u);\n\
+             uint x1 = min(x0 + 1u, IN_W - 1u);\n\
+             float wy = sy - (float)y0;\n\
+             float wx = sx - (float)x0;\n\
+             uint low_b = c64 * (IN_H * IN_W * 16u) + lane;\n\
+             uint w00 = low_u8x4[low_b + (y0 * IN_W + x0) * 16u];\n\
+             uint w01 = low_u8x4[low_b + (y0 * IN_W + x1) * 16u];\n\
+             uint w10 = low_u8x4[low_b + (y1 * IN_W + x0) * 16u];\n\
+             uint w11 = low_u8x4[low_b + (y1 * IN_W + x1) * 16u];\n\
+             uint oidx = c64 * (OUT_H * OUT_W * 16u) + (oy * OUT_W + ox) * 16u + lane;\n\
+             uint wlat = lat_u8x4[oidx];\n\
+             uint packed = 0u;\n\
+             uint c_base = c64 * 64u + lane * 4u;\n\
+             for (uint b = 0u; b < 4u; ++b) {{\n\
+                 if (c_base + b >= CH) break;\n\
+                 uint sh = b * 8u;\n\
+                 float v00 = (float)((w00 >> sh) & 0xFFu);\n\
+                 float v01 = (float)((w01 >> sh) & 0xFFu);\n\
+                 float v10 = (float)((w10 >> sh) & 0xFFu);\n\
+                 float v11 = (float)((w11 >> sh) & 0xFFu);\n\
+                 float up = mix(mix(v00, v01, wx), mix(v10, v11, wx), wy);\n\
+                 float lv = (float)((wlat >> sh) & 0xFFu);\n\
+                 float yv = fma(up, s_low, lv * s_lat);\n\
+                 uint q = (uint)clamp(rint(yv * inv_out), 0.0f, 255.0f);\n\
+                 packed |= (q << sh);\n\
+             }}\n\
+             out_u8x4[oidx] = packed;\n\
+         }}"
+    );
+    0
+}
+
+fn emit_fsv16_to_dp4a_u8(
+    out: &mut String,
+    target: &TargetSpec,
+    entry: &str,
+    channels: usize,
+    height: usize,
+    width: usize,
+    dtype: VisionDType,
+) -> usize {
+    let sg_y = (height as u32).min(4);
+    let need_f16 = dtype == VisionDType::F16;
+    let s_ty = if need_f16 { "half" } else { "float" };
+    emit_preamble(out, target, entry, need_f16);
+    let _ = writeln!(
+        out,
+        "__attribute__((intel_reqd_sub_group_size(16)))\n\
+         __attribute__((reqd_work_group_size(16, {sg_y}, 1)))\n\
+         kernel void {entry}(\n\
+             global const {s_ty}* restrict in_fsv16,\n\
+             global const float* restrict inv_scale_out,\n\
+             global uint* restrict out_u8x4\n\
+         ) {{\n\
+             const uint CH = {channels}u;\n\
+             const uint H = {height}u;\n\
+             const uint W = {width}u;\n\
+             const uint HW16 = {}u;\n\
+             uint lane = get_local_id(0);\n\
+             uint ox = get_group_id(0);\n\
+             uint oy = get_group_id(1) * {sg_y}u + get_local_id(1);\n\
+             uint c64 = get_group_id(2);\n\
+             if (ox >= W || oy >= H) return;\n\
+             float inv_sc = inv_scale_out[0];\n\
+             uint pix16 = (oy * W + ox) * 16u;\n\
+             uint c_base = c64 * 64u + lane * 4u;\n\
+             uint packed = 0u;\n\
+             for (uint b = 0u; b < 4u; ++b) {{\n\
+                 uint c = c_base + b;\n\
+                 if (c >= CH) break;\n\
+                 float v = (float)in_fsv16[(c >> 4u) * HW16 + pix16 + (c & 15u)];\n\
+                 uint q = (uint)clamp(rint(v * inv_sc), 0.0f, 255.0f);\n\
+                 packed |= (q << (b * 8u));\n\
+             }}\n\
+             out_u8x4[c64 * HW16 + pix16 + lane] = packed;\n\
+         }}",
+        height * width * 16
+    );
+    0
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "emits final FP32-weight 1x1 head conv writing NCHW f32 directly from fsv16 or dp4a_u8"
+)]
+fn emit_head_conv1x1_nchw_f32(
+    out: &mut String,
+    target: &TargetSpec,
+    entry: &str,
+    in_ch: usize,
+    out_ch: usize,
+    height: usize,
+    width: usize,
+    in_dp4a_u8: bool,
+    in_dtype: VisionDType,
+) -> usize {
+    let hw = height * width;
+    let need_f16 = !in_dp4a_u8 && in_dtype == VisionDType::F16;
+    emit_preamble(out, target, entry, need_f16);
+    if in_dp4a_u8 {
+        let _ = writeln!(
+            out,
+            "__attribute__((reqd_work_group_size(64, 1, 1)))\n\
+             kernel void {entry}(\n\
+                 global const uint* restrict in_u8x4,\n\
+                 global const float* restrict act_scale,\n\
+                 global const float* restrict w_oihw,\n\
+                 global const float* restrict b_data,\n\
+                 global float* restrict out_nchw\n\
+             ) {{\n\
+                 const uint IN_CH = {in_ch}u;\n\
+                 const uint OUT_CH = {out_ch}u;\n\
+                 const uint HW = {hw}u;\n\
+                 const uint HW16 = {}u;\n\
+                 uint pix = get_global_id(0);\n\
+                 if (pix >= HW) return;\n\
+                 float a_sc = act_scale[0];\n\
+                 uint pix16 = pix * 16u;\n\
+                 for (uint oc = 0u; oc < OUT_CH; ++oc) {{\n\
+                     float acc = b_data[oc];\n\
+                     uint w_row = oc * IN_CH;\n\
+                     for (uint ic = 0u; ic < IN_CH; ic += 4u) {{\n\
+                         uint c64 = ic >> 6u;\n\
+                         uint wlane = (ic & 63u) >> 2u;\n\
+                         uint word = in_u8x4[c64 * HW16 + pix16 + wlane];\n\
+                         for (uint b = 0u; b < 4u && (ic + b) < IN_CH; ++b) {{\n\
+                             float xv = (float)((word >> (b * 8u)) & 0xFFu) * a_sc;\n\
+                             acc = fma(xv, w_oihw[w_row + ic + b], acc);\n\
+                         }}\n\
+                     }}\n\
+                     out_nchw[oc * HW + pix] = acc;\n\
+                 }}\n\
+             }}",
+            hw * 16
+        );
+    } else {
+        let s_ty = if need_f16 { "half" } else { "float" };
+        let _ = writeln!(
+            out,
+            "__attribute__((reqd_work_group_size(64, 1, 1)))\n\
+             kernel void {entry}(\n\
+                 global const {s_ty}* restrict in_fsv16,\n\
+                 global const float* restrict w_oihw,\n\
+                 global const float* restrict b_data,\n\
+                 global float* restrict out_nchw\n\
+             ) {{\n\
+                 const uint IN_CH = {in_ch}u;\n\
+                 const uint OUT_CH = {out_ch}u;\n\
+                 const uint HW = {hw}u;\n\
+                 const uint HW16 = {}u;\n\
+                 uint pix = get_global_id(0);\n\
+                 if (pix >= HW) return;\n\
+                 uint pix16 = pix * 16u;\n\
+                 for (uint oc = 0u; oc < OUT_CH; ++oc) {{\n\
+                     float acc = b_data[oc];\n\
+                     uint w_row = oc * IN_CH;\n\
+                     for (uint ic = 0u; ic < IN_CH; ++ic) {{\n\
+                         float xv = (float)in_fsv16[(ic >> 4u) * HW16 + pix16 + (ic & 15u)];\n\
+                         acc = fma(xv, w_oihw[w_row + ic], acc);\n\
+                     }}\n\
+                     out_nchw[oc * HW + pix] = acc;\n\
+                 }}\n\
+             }}",
+            hw * 16
+        );
+    }
+    0
+}
+
 // ============================================================================
 // Weight & Activation Packers for osv16_isv16, DW3x3, and dp4a INT8
 // ============================================================================
@@ -2800,6 +4038,39 @@ pub fn pack_nchw_i8_to_dp4a_isv64(
                         let c = ib * 64 + lane * 4 + b;
                         let v = if c < in_ch {
                             src_i8[(c * h + y) * w + x].cast_unsigned()
+                        } else {
+                            0u8
+                        };
+                        packed |= u32::from(v) << (b * 8);
+                    }
+                    out[dst + lane] = packed;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Packs NCHW `u8` activations `[in_ch, h, w]` into Gen12 `dp4a` layout `[ceil(in_ch/64), h, w, 16]` `u32`.
+pub fn pack_nchw_u8_to_dp4a_isv64(
+    src_u8: &[u8],
+    in_ch: usize,
+    h: usize,
+    w: usize,
+) -> anyhow::Result<Vec<u32>> {
+    ensure!(src_u8.len() == in_ch * h * w);
+    let ic64 = in_ch.div_ceil(64);
+    let mut out = vec![0u32; ic64 * h * w * 16];
+    for ib in 0..ic64 {
+        for y in 0..h {
+            for x in 0..w {
+                let dst = ((ib * h + y) * w + x) * 16;
+                for lane in 0..16 {
+                    let mut packed = 0u32;
+                    for b in 0..4 {
+                        let c = ib * 64 + lane * 4 + b;
+                        let v = if c < in_ch {
+                            src_u8[(c * h + y) * w + x]
                         } else {
                             0u8
                         };
@@ -3124,6 +4395,104 @@ pub fn reference_conv2d_dp4a_i8_f64(
     Ok(out)
 }
 
+/// Independent FP64 reference for `BgrLetterboxStem` (bilinear letterbox resize + RGB swap + `/255.0`
+/// + stem Conv2D + activation).
+#[expect(
+    clippy::too_many_arguments,
+    clippy::similar_names,
+    clippy::cast_sign_loss,
+    reason = "explicit reference signature matching L0VisionSpec::BgrLetterboxStem with non-negative indices"
+)]
+pub fn reference_bgr_letterbox_stem_f64(
+    src_bgr: &[u8],
+    weights_oihw: &[f32],
+    bias: &[f32],
+    src_h: usize,
+    src_w: usize,
+    dst_h: usize,
+    dst_w: usize,
+    out_ch: usize,
+    kernel_size: usize,
+    stride: usize,
+    pad: usize,
+    pad_value: u8,
+    activation: L0Activation,
+) -> anyhow::Result<Vec<f32>> {
+    ensure!(src_bgr.len() == src_h * src_w * 3);
+    let scale = (dst_w as f64 / src_w as f64).min(dst_h as f64 / src_h as f64);
+    #[expect(
+        clippy::cast_sign_loss,
+        reason = "src_w/src_h/scale are strictly positive"
+    )]
+    let lb_w = ((src_w as f64 * scale).round() as usize).clamp(1, dst_w);
+    #[expect(
+        clippy::cast_sign_loss,
+        reason = "src_w/src_h/scale are strictly positive"
+    )]
+    let lb_h = ((src_h as f64 * scale).round() as usize).clamp(1, dst_h);
+    let inv_sx = src_w as f64 / lb_w as f64;
+    let inv_sy = src_h as f64 / lb_h as f64;
+    let pad_f = f64::from(pad_value) / 255.0;
+    let plane = dst_h * dst_w;
+    let mut rgb = vec![pad_f as f32; 3 * plane];
+    for iy in 0..lb_h {
+        let fy = ((iy as f64 + 0.5) * inv_sy - 0.5).clamp(0.0, (src_h - 1) as f64);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(src_h - 1);
+        let wy = fy - y0 as f64;
+        let iwy = 1.0 - wy;
+        for ix in 0..lb_w {
+            let fx = ((ix as f64 + 0.5) * inv_sx - 0.5).clamp(0.0, (src_w - 1) as f64);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(src_w - 1);
+            let wx = fx - x0 as f64;
+            let iwx = 1.0 - wx;
+            let o00 = (y0 * src_w + x0) * 3;
+            let o01 = (y0 * src_w + x1) * 3;
+            let o10 = (y1 * src_w + x0) * 3;
+            let o11 = (y1 * src_w + x1) * 3;
+            let w00 = iwy * iwx;
+            let w01 = iwy * wx;
+            let w10 = wy * iwx;
+            let w11 = wy * wx;
+            let b = (w00 * f64::from(src_bgr[o00])
+                + w01 * f64::from(src_bgr[o01])
+                + w10 * f64::from(src_bgr[o10])
+                + w11 * f64::from(src_bgr[o11]))
+                / 255.0;
+            let g = (w00 * f64::from(src_bgr[o00 + 1])
+                + w01 * f64::from(src_bgr[o01 + 1])
+                + w10 * f64::from(src_bgr[o10 + 1])
+                + w11 * f64::from(src_bgr[o11 + 1]))
+                / 255.0;
+            let r = (w00 * f64::from(src_bgr[o00 + 2])
+                + w01 * f64::from(src_bgr[o01 + 2])
+                + w10 * f64::from(src_bgr[o10 + 2])
+                + w11 * f64::from(src_bgr[o11 + 2]))
+                / 255.0;
+            let p = iy * dst_w + ix;
+            rgb[p] = r as f32;
+            rgb[plane + p] = g as f32;
+            rgb[2 * plane + p] = b as f32;
+        }
+    }
+    reference_conv2d_l0_f64(
+        &rgb,
+        weights_oihw,
+        bias,
+        None,
+        3,
+        out_ch,
+        dst_h,
+        dst_w,
+        kernel_size,
+        stride,
+        pad,
+        activation,
+        L0ResidualMode::None,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3237,6 +4606,64 @@ mod tests {
                 stride: 1,
                 pad: 0,
                 activation: L0Activation::SiLU,
+            },
+            L0VisionSpec::BgrLetterboxStem {
+                src_h: 1080,
+                src_w: 1440,
+                dst_h: 704,
+                dst_w: 960,
+                out_ch: 16,
+                kernel_size: 3,
+                stride: 2,
+                pad: 1,
+                pad_value: 114,
+                activation: L0Activation::ReLU,
+                dtype: VisionDType::F16,
+                out_dp4a_u8: false,
+            },
+            L0VisionSpec::BgrLetterboxStem {
+                src_h: 1080,
+                src_w: 1440,
+                dst_h: 960,
+                dst_w: 1280,
+                out_ch: 32,
+                kernel_size: 6,
+                stride: 4,
+                pad: 1,
+                pad_value: 114,
+                activation: L0Activation::ReLU,
+                dtype: VisionDType::F32,
+                out_dp4a_u8: true,
+            },
+            L0VisionSpec::Conv2dDp4aU8 {
+                in_ch: 48,
+                out_ch: 48,
+                in_h: 88,
+                in_w: 120,
+                kernel_size: 3,
+                stride: 1,
+                pad: 1,
+                activation: L0Activation::ReLU,
+                has_residual: true,
+            },
+            L0VisionSpec::BilinearUpsampleAddDp4aU8 {
+                channels: 48,
+                in_h: 44,
+                in_w: 60,
+            },
+            L0VisionSpec::Fsv16ToDp4aU8 {
+                channels: 32,
+                height: 240,
+                width: 320,
+                dtype: VisionDType::F32,
+            },
+            L0VisionSpec::HeadConv1x1NchwF32 {
+                in_ch: 32,
+                out_ch: 5,
+                height: 88,
+                width: 120,
+                in_dp4a_u8: true,
+                in_dtype: VisionDType::F16,
             },
         ];
 

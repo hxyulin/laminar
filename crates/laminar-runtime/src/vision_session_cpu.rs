@@ -1,0 +1,1922 @@
+//! High-level, 100% safe-API multi-threaded CPU SIMD vision sessions (`ProposalFpnCpuSession`
+//! and `KeypointRefinerCpuSession`) powered by Laminar's C++20 `AVX2 + FMA + AVX-VNNI` / `NEON`
+//! kernel compiler and disk cache (`~/.cache/laminar`).
+//!
+//! Supported models:
+//! - **`ProposalFpnCpuSession`**: loads P3/P4 FPN `.onnx` models (`3×3 s=2` or `6×6 s=4` stem),
+//!   fuses `u8` BGR bilinear letterbox resize + stem Conv, and runs either FP32 (`AVX2+FMA` /
+//!   `NEON`) or INT8 (`AVX-VNNI` `_mm256_dpbusd_epi32` with per-channel symmetric `i8` weights,
+//!   keeping stem and final 5-ch head convs in FP32) inside a single `#pragma omp parallel` region.
+//! - **`KeypointRefinerCpuSession`**: loads 2-frame `PatchKeypointNet` `.onnx` models (v2
+//!   `GapGmpMlp` and v3 `MaskedPool`), fusing `WarpAffineCropCpu` + FP32 SIMD backbone + 2D DSNT
+//!   soft-argmax + semantic MLP in a single OpenMP parallel region with exact active-batch sizing.
+
+use std::{
+    collections::HashMap,
+    fmt,
+    path::Path,
+    sync::{Arc, OnceLock},
+};
+
+use anyhow::{Context as _, anyhow, ensure};
+use laminar_core::dsl::{
+    CpuVisionOpKind, LaminarCpuOp, VisionDType, VisionKernelSpec, emit_cpu_vision_library,
+    pack_weights_oihw_to_cpu_f32_oc8, pack_weights_oihw_to_cpu_vnni_oc16_ic4,
+};
+
+use crate::{
+    CompiledCpuKernel, CpuSimdRuntime, KernelCache, KeypointHeadKind, KeypointRefinerL0Config,
+    KeypointRefinerOutput, ProposalFpnOutput, ProposalFpnPrecision,
+    vision_onnx_l0::parse_onnx_file,
+    vision_session_l0::{
+        FpnOp, FpnParsedGraph, ParsedOp, TensorShape, calibrate_fpn_tensor_max_nchw,
+        extract_calibration_nchw_from_bgr, parse_keypoint_refiner_dag, parse_proposal_fpn_dag,
+        quantize_weights_per_channel_i8, synthetic_calibration_nchw_144x192,
+    },
+};
+
+type RunGraphFn = unsafe extern "C" fn(*const LaminarCpuOp, i32, i32);
+type IsaFlagsFn = unsafe extern "C" fn() -> i32;
+
+struct SharedCpuVisionLib {
+    _kernel: CompiledCpuKernel,
+    run_graph: RunGraphFn,
+    isa_flags: i32,
+}
+
+// SAFETY: Compiled shared library holds immutable code pointers safe to invoke across threads.
+unsafe impl Send for SharedCpuVisionLib {}
+// SAFETY: Compiled shared library holds immutable code pointers safe to invoke across threads.
+unsafe impl Sync for SharedCpuVisionLib {}
+
+static SHARED_CPU_VISION_LIB: OnceLock<Arc<SharedCpuVisionLib>> = OnceLock::new();
+
+fn load_cpu_vision_lib() -> anyhow::Result<Arc<SharedCpuVisionLib>> {
+    if let Some(lib) = SHARED_CPU_VISION_LIB.get() {
+        return Ok(Arc::clone(lib));
+    }
+    let cache = KernelCache::default_dir()?;
+    let rt = CpuSimdRuntime::detect_local(cache);
+    let arch = if cfg!(target_arch = "aarch64") {
+        laminar_core::dsl::TargetArch::CpuNeon
+    } else {
+        laminar_core::dsl::TargetArch::CpuAvx2
+    };
+    let emitted = emit_cpu_vision_library(arch);
+    let compiled = rt
+        .compile_emitted(&emitted)
+        .context("compile Laminar C++20 CPU SIMD vision library")?;
+    let run_ptr = compiled.symbol_ptr()?;
+    let isa_ptr = compiled.lookup("laminar_cpu_vision_isa_flags")?;
+    // SAFETY: Symbols were emitted by `emit_cpu_vision_library` with matching `extern "C"` ABIs.
+    let run_graph: RunGraphFn = unsafe { std::mem::transmute(run_ptr) };
+    // SAFETY: `laminar_cpu_vision_isa_flags` returns `i32` taking no arguments.
+    let isa_fn: IsaFlagsFn = unsafe { std::mem::transmute(isa_ptr) };
+    // SAFETY: Pure read-only ISA feature bitmask query.
+    let isa_flags = unsafe { isa_fn() };
+    let shared = Arc::new(SharedCpuVisionLib {
+        _kernel: compiled,
+        run_graph,
+        isa_flags,
+    });
+    let _ = SHARED_CPU_VISION_LIB.set(Arc::clone(&shared));
+    Ok(shared)
+}
+
+/// Decodes the host CPU SIMD feature bitmask reported by the compiled C++20 vision library.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "represents independent CPU ISA feature flags (AVX2, FMA, AVX-VNNI, NEON, OpenMP)"
+)]
+pub struct CpuVisionIsaInfo {
+    pub avx2: bool,
+    pub fma: bool,
+    pub avx_vnni: bool,
+    pub neon: bool,
+    pub openmp: bool,
+}
+
+impl CpuVisionIsaInfo {
+    fn from_flags(f: i32) -> Self {
+        Self {
+            avx2: (f & 1) != 0,
+            fma: (f & 2) != 0,
+            avx_vnni: (f & 4) != 0,
+            neon: (f & 8) != 0,
+            openmp: (f & 16) != 0,
+        }
+    }
+}
+
+fn resolve_cpu_threads(requested: usize) -> usize {
+    if requested > 0 {
+        return requested;
+    }
+    let avail = std::thread::available_parallelism().map_or(8, std::num::NonZeroUsize::get);
+    if avail >= 16 {
+        // Leave headroom for camera capture/demosaic threads on hybrid P+E CPUs.
+        (avail * 3 / 4).clamp(4, 12)
+    } else {
+        avail.max(1)
+    }
+}
+
+fn pad_bias(b: &[f32], align: usize) -> Vec<f32> {
+    let n = b.len().div_ceil(align) * align;
+    let mut out = vec![0.0_f32; n];
+    out[..b.len()].copy_from_slice(b);
+    out
+}
+
+// ============================================================================
+// ProposalFpnCpuSession
+// ============================================================================
+
+/// Configuration for [`ProposalFpnCpuSession`].
+#[derive(Clone, Copy, Debug)]
+pub struct ProposalFpnCpuConfig {
+    /// Source camera frame width (e.g. `1440`).
+    pub frame_width: usize,
+    /// Source camera frame height (e.g. `1080`).
+    pub frame_height: usize,
+    /// Constant letterbox pad value in `[0, 255]` (default `114`).
+    pub pad_value: u8,
+    /// Precision: `ProposalFpnPrecision::Fp32` (AVX2+FMA / NEON) or `Int8Dp4a` (AVX-VNNI INT8).
+    pub precision: ProposalFpnPrecision,
+    /// OpenMP thread count (`0` = automatic runtime default).
+    pub num_threads: usize,
+}
+
+impl ProposalFpnCpuConfig {
+    /// Production default for a given camera frame size: AVX-VNNI INT8, pad `114`, auto threads.
+    #[must_use]
+    pub const fn for_frame(frame_width: usize, frame_height: usize) -> Self {
+        Self {
+            frame_width,
+            frame_height,
+            pad_value: 114,
+            precision: ProposalFpnPrecision::Int8Dp4a,
+            num_threads: 0,
+        }
+    }
+}
+
+/// Static metadata for a compiled [`ProposalFpnCpuSession`].
+#[derive(Clone, Debug)]
+pub struct ProposalFpnCpuStats {
+    pub frame_width: usize,
+    pub frame_height: usize,
+    pub model_width: usize,
+    pub model_height: usize,
+    pub letterbox_scale: f32,
+    pub p3_shape: [usize; 3],
+    pub p4_shape: [usize; 3],
+    pub precision: ProposalFpnPrecision,
+    pub conv_layers: usize,
+    pub arena_bytes: usize,
+    pub weight_bytes: usize,
+    pub isa: CpuVisionIsaInfo,
+    pub num_threads: usize,
+}
+
+struct CpuInt8ConvScaleMeta {
+    op_idx: usize,
+    in_name: String,
+    out_name: String,
+    res_name: Option<String>,
+    w_scale: Vec<f32>,
+    scale_vec_idx: usize,
+}
+
+struct CpuInt8UpsampleScaleMeta {
+    op_idx: usize,
+    low_name: String,
+    lat_name: String,
+    out_name: String,
+}
+
+struct CpuInt8ScaleState {
+    stem_op_idx: usize,
+    stem_out_name: String,
+    convs: Vec<CpuInt8ConvScaleMeta>,
+    upsamples: Vec<CpuInt8UpsampleScaleMeta>,
+    heads: Vec<(usize, String)>, // (op_idx, input_tensor_name)
+}
+
+/// Multi-threaded Laminar CPU SIMD session for P3/P4 FPN proposal detection (`AVX2 + FMA` FP32,
+/// `AVX-VNNI` INT8, or Apple Silicon `NEON`).
+pub struct ProposalFpnCpuSession {
+    lib: Arc<SharedCpuVisionLib>,
+    stats: ProposalFpnCpuStats,
+    parsed: FpnParsedGraph,
+    is_int8: bool,
+
+    // Backing buffers kept alive for raw pointers in `ops_bgr` / `ops_nchw`.
+    _weights_f32: Vec<Vec<f32>>,
+    _weights_i8: Vec<Vec<i8>>,
+    _biases: Vec<Vec<f32>>,
+    scale_vecs: Vec<Vec<f32>>,
+    int8_meta: Option<CpuInt8ScaleState>,
+
+    arena: Vec<u8>,
+    p3_out: Vec<f32>,
+    p4_out: Vec<f32>,
+    ops_bgr: Vec<LaminarCpuOp>,
+    ops_nchw: Vec<LaminarCpuOp>,
+}
+
+// SAFETY: `ProposalFpnCpuSession` owns all backing Vecs referenced by its internal op descriptors
+// and only executes when exclusively borrowed (`&mut self`).
+unsafe impl Send for ProposalFpnCpuSession {}
+
+impl fmt::Debug for ProposalFpnCpuSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProposalFpnCpuSession")
+            .field("stats", &self.stats)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProposalFpnCpuSession {
+    /// Loads a P3/P4 FPN `.onnx` model into a multi-threaded CPU SIMD session.
+    #[expect(
+        clippy::too_many_lines,
+        clippy::items_after_statements,
+        reason = "packs FP32 or AVX-VNNI INT8 weights, builds liveness arena, and populates pre-bound CPU op descriptors"
+    )]
+    pub fn from_onnx_file(
+        onnx_path: impl AsRef<Path>,
+        config: ProposalFpnCpuConfig,
+    ) -> anyhow::Result<Self> {
+        ensure!(
+            config.frame_width > 0 && config.frame_height > 0,
+            "frame dimensions must be non-zero"
+        );
+        let lib = load_cpu_vision_lib()?;
+        let isa = CpuVisionIsaInfo::from_flags(lib.isa_flags);
+        let onnx = parse_onnx_file(onnx_path.as_ref())?;
+        let parsed = parse_proposal_fpn_dag(&onnx)?;
+
+        let is_int8 = config.precision == ProposalFpnPrecision::Int8Dp4a;
+        let scale_f64 = (parsed.model_w as f64 / config.frame_width as f64)
+            .min(parsed.model_h as f64 / config.frame_height as f64);
+        let letterbox_scale = scale_f64 as f32;
+
+        let tensor_bytes = |sh: &TensorShape| -> usize {
+            if is_int8 {
+                sh.h * sh.w * (sh.ch.div_ceil(16) * 16)
+            } else {
+                sh.h * sh.w * (sh.ch.div_ceil(8) * 8) * 4
+            }
+        };
+
+        let mut produced_at: HashMap<String, usize> = HashMap::new();
+        let mut last_use: HashMap<String, usize> = HashMap::new();
+        for (step, op) in parsed.ops.iter().enumerate() {
+            match op {
+                FpnOp::StemConv { output, .. } => {
+                    produced_at.insert(output.clone(), step);
+                }
+                FpnOp::Conv {
+                    input,
+                    residual,
+                    output,
+                    ..
+                } => {
+                    last_use.insert(input.clone(), step);
+                    if let Some(r) = residual {
+                        last_use.insert(r.clone(), step);
+                    }
+                    produced_at.insert(output.clone(), step);
+                }
+                FpnOp::UpsampleAdd {
+                    low, lat, output, ..
+                } => {
+                    last_use.insert(low.clone(), step);
+                    last_use.insert(lat.clone(), step);
+                    produced_at.insert(output.clone(), step);
+                }
+                FpnOp::Head1x1 { input, .. } => {
+                    last_use.insert(input.clone(), step);
+                }
+            }
+        }
+
+        let mut intervals: Vec<(String, usize, usize, usize)> = produced_at
+            .into_iter()
+            .map(|(name, start)| {
+                let end = last_use.get(&name).copied().unwrap_or(start);
+                let sz = tensor_bytes(&parsed.shapes[&name]).div_ceil(64) * 64;
+                (name, start, end, sz)
+            })
+            .collect();
+        intervals.sort_by_key(|(_, start, _, _)| *start);
+
+        let mut active: Vec<(usize, usize, usize)> = Vec::new();
+        let mut tensor_offsets: HashMap<String, usize> = HashMap::new();
+        let mut arena_bytes = 64usize;
+        for (name, start, end, sz) in intervals {
+            active.retain(|&(e, _, _)| e >= start);
+            active.sort_by_key(|&(_, off, _)| off);
+            let mut cand = 0usize;
+            for &(_, off, len) in &active {
+                if cand + sz <= off {
+                    break;
+                }
+                cand = (off + len).div_ceil(64) * 64;
+            }
+            arena_bytes = arena_bytes.max(cand + sz);
+            active.push((end, cand, sz));
+            tensor_offsets.insert(name, cand);
+        }
+
+        let mut arena = vec![0u8; arena_bytes];
+        let p3_len = parsed.p3_shape[0] * parsed.p3_shape[1] * parsed.p3_shape[2];
+        let p4_len = parsed.p4_shape[0] * parsed.p4_shape[1] * parsed.p4_shape[2];
+        let mut p3_out = vec![0.0_f32; p3_len];
+        let mut p4_out = vec![0.0_f32; p4_len];
+
+        let init_max = if is_int8 {
+            let synth = synthetic_calibration_nchw_144x192();
+            calibrate_fpn_tensor_max_nchw(&parsed, &synth, 144, 192)
+        } else {
+            HashMap::new()
+        };
+        let get_act_max =
+            |name: &str| -> f32 { (init_max.get(name).copied().unwrap_or(8.0) * 1.10).max(1e-3) };
+
+        let mut weights_f32: Vec<Vec<f32>> = Vec::new();
+        let mut weights_i8: Vec<Vec<i8>> = Vec::new();
+        let mut biases: Vec<Vec<f32>> = Vec::new();
+        let mut scale_vecs: Vec<Vec<f32>> = Vec::new();
+        let mut weight_bytes = 0usize;
+        let mut conv_layers = 0usize;
+
+        // First pass: allocate all weight/bias/scale Vecs so their heap addresses stay stable.
+        enum BackingIdx {
+            Stem {
+                w_f32: usize,
+                b_idx: usize,
+            },
+            ConvFp32 {
+                w_f32: usize,
+                b_idx: usize,
+            },
+            ConvInt8 {
+                w_i8: usize,
+                b_idx: usize,
+                sc_idx: usize,
+                w_scale: Vec<f32>,
+            },
+            Upsample,
+            Head {
+                w_f32: usize,
+                b_idx: usize,
+            },
+        }
+        let mut backings: Vec<BackingIdx> = Vec::with_capacity(parsed.ops.len());
+
+        for op in &parsed.ops {
+            match op {
+                FpnOp::StemConv {
+                    out_ch,
+                    kernel_size,
+                    weights,
+                    bias,
+                    ..
+                } => {
+                    let wp = pack_weights_oihw_to_cpu_f32_oc8(weights, *out_ch, 3, *kernel_size)?;
+                    let bp = pad_bias(bias, 8);
+                    weight_bytes += (wp.len() + bp.len()) * 4;
+                    let w_f32 = weights_f32.len();
+                    weights_f32.push(wp);
+                    let b_idx = biases.len();
+                    biases.push(bp);
+                    conv_layers += 1;
+                    backings.push(BackingIdx::Stem { w_f32, b_idx });
+                }
+                FpnOp::Conv {
+                    in_ch,
+                    out_ch,
+                    kernel_size,
+                    input,
+                    weights,
+                    bias,
+                    ..
+                } => {
+                    conv_layers += 1;
+                    if is_int8 {
+                        let (w_q, w_scale) = quantize_weights_per_channel_i8(weights, *out_ch);
+                        let wp = pack_weights_oihw_to_cpu_vnni_oc16_ic4(
+                            &w_q,
+                            *out_ch,
+                            *in_ch,
+                            *kernel_size,
+                        )?;
+                        let bp = pad_bias(bias, 16);
+                        let in_sc = get_act_max(input) / 255.0_f32;
+                        let mut sc = vec![0.0_f32; out_ch.div_ceil(16) * 16];
+                        for (c, &ws) in w_scale.iter().enumerate() {
+                            sc[c] = in_sc * ws;
+                        }
+                        weight_bytes += wp.len() + bp.len() * 4;
+                        let w_i8 = weights_i8.len();
+                        weights_i8.push(wp);
+                        let b_idx = biases.len();
+                        biases.push(bp);
+                        let sc_idx = scale_vecs.len();
+                        scale_vecs.push(sc);
+                        backings.push(BackingIdx::ConvInt8 {
+                            w_i8,
+                            b_idx,
+                            sc_idx,
+                            w_scale,
+                        });
+                    } else {
+                        let wp = pack_weights_oihw_to_cpu_f32_oc8(
+                            weights,
+                            *out_ch,
+                            *in_ch,
+                            *kernel_size,
+                        )?;
+                        let bp = pad_bias(bias, 8);
+                        weight_bytes += (wp.len() + bp.len()) * 4;
+                        let w_f32 = weights_f32.len();
+                        weights_f32.push(wp);
+                        let b_idx = biases.len();
+                        biases.push(bp);
+                        backings.push(BackingIdx::ConvFp32 { w_f32, b_idx });
+                    }
+                }
+                FpnOp::UpsampleAdd { .. } => {
+                    backings.push(BackingIdx::Upsample);
+                }
+                FpnOp::Head1x1 { weights, bias, .. } => {
+                    weight_bytes += (weights.len() + bias.len()) * 4;
+                    let w_f32 = weights_f32.len();
+                    weights_f32.push(weights.clone());
+                    let b_idx = biases.len();
+                    biases.push(bias.clone());
+                    conv_layers += 1;
+                    backings.push(BackingIdx::Head { w_f32, b_idx });
+                }
+            }
+        }
+
+        // Second pass: build LaminarCpuOp tables bound to the stable heap pointers.
+        let arena_base = arena.as_mut_ptr();
+        let mut ops_bgr: Vec<LaminarCpuOp> = Vec::with_capacity(parsed.ops.len());
+        let mut ops_nchw: Vec<LaminarCpuOp> = Vec::with_capacity(parsed.ops.len());
+
+        let mut stem_op_idx = 0usize;
+        let mut stem_out_name = String::new();
+        let mut int8_convs: Vec<CpuInt8ConvScaleMeta> = Vec::new();
+        let mut int8_upsamples: Vec<CpuInt8UpsampleScaleMeta> = Vec::new();
+        let mut int8_heads: Vec<(usize, String)> = Vec::new();
+
+        for (step, (op, backing)) in parsed.ops.iter().zip(backings).enumerate() {
+            match (op, backing) {
+                (
+                    FpnOp::StemConv {
+                        out_ch,
+                        in_h,
+                        in_w,
+                        kernel_size,
+                        stride,
+                        pad,
+                        relu,
+                        output,
+                        ..
+                    },
+                    BackingIdx::Stem { w_f32, b_idx },
+                ) => {
+                    let out_sh = &parsed.shapes[output];
+                    let out_off = tensor_offsets[output];
+                    let inv_out = if is_int8 {
+                        stem_op_idx = step;
+                        stem_out_name.clone_from(output);
+                        255.0_f32 / get_act_max(output)
+                    } else {
+                        1.0
+                    };
+                    // SAFETY: `out_off` is within `arena`.
+                    let out_ptr = unsafe { arena_base.add(out_off) };
+                    let bgr_op = LaminarCpuOp {
+                        kind: if is_int8 {
+                            CpuVisionOpKind::BgrLetterboxStemU8 as i32
+                        } else {
+                            CpuVisionOpKind::BgrLetterboxStemFp32 as i32
+                        },
+                        batch: 1,
+                        in_ch: 3,
+                        out_ch: i32::try_from(*out_ch)?,
+                        in_h: i32::try_from(*in_h)?,
+                        in_w: i32::try_from(*in_w)?,
+                        out_h: i32::try_from(out_sh.h)?,
+                        out_w: i32::try_from(out_sh.w)?,
+                        kernel_size: i32::try_from(*kernel_size)?,
+                        stride: i32::try_from(*stride)?,
+                        pad: i32::try_from(*pad)?,
+                        relu: i32::from(*relu),
+                        extra0: i32::try_from(config.frame_height)?,
+                        extra1: i32::try_from(config.frame_width)?,
+                        extra2: i32::from(config.pad_value),
+                        scale0: inv_out,
+                        w_ptr: weights_f32[w_f32].as_ptr().cast::<u8>(),
+                        b_ptr: biases[b_idx].as_ptr(),
+                        out_ptr,
+                        ..LaminarCpuOp::default()
+                    };
+                    let mut nchw_op = bgr_op;
+                    nchw_op.kind = if is_int8 {
+                        CpuVisionOpKind::NchwStemU8 as i32
+                    } else {
+                        CpuVisionOpKind::NchwStemFp32 as i32
+                    };
+                    ops_bgr.push(bgr_op);
+                    ops_nchw.push(nchw_op);
+                }
+                (
+                    FpnOp::Conv {
+                        in_ch,
+                        out_ch,
+                        in_h,
+                        in_w,
+                        kernel_size,
+                        stride,
+                        pad,
+                        relu,
+                        input,
+                        residual,
+                        output,
+                        ..
+                    },
+                    BackingIdx::ConvFp32 { w_f32, b_idx },
+                ) => {
+                    let out_sh = &parsed.shapes[output];
+                    let in_off = tensor_offsets[input];
+                    let out_off = tensor_offsets[output];
+                    // SAFETY: offsets are inside `arena`.
+                    let in_ptr = unsafe { arena_base.add(in_off) }.cast_const();
+                    // SAFETY: offsets are inside `arena`.
+                    let out_ptr = unsafe { arena_base.add(out_off) };
+                    let res_ptr = residual.as_ref().map_or(std::ptr::null(), |r| {
+                        // SAFETY: offset is inside `arena`.
+                        unsafe { arena_base.add(tensor_offsets[r]) }.cast_const()
+                    });
+                    let desc = LaminarCpuOp {
+                        kind: CpuVisionOpKind::Conv2dFp32 as i32,
+                        batch: 1,
+                        in_ch: i32::try_from(*in_ch)?,
+                        out_ch: i32::try_from(*out_ch)?,
+                        in_h: i32::try_from(*in_h)?,
+                        in_w: i32::try_from(*in_w)?,
+                        out_h: i32::try_from(out_sh.h)?,
+                        out_w: i32::try_from(out_sh.w)?,
+                        kernel_size: i32::try_from(*kernel_size)?,
+                        stride: i32::try_from(*stride)?,
+                        pad: i32::try_from(*pad)?,
+                        relu: i32::from(*relu),
+                        has_residual: i32::from(residual.is_some()),
+                        in_ptr,
+                        res_ptr,
+                        w_ptr: weights_f32[w_f32].as_ptr().cast::<u8>(),
+                        b_ptr: biases[b_idx].as_ptr(),
+                        out_ptr,
+                        ..LaminarCpuOp::default()
+                    };
+                    ops_bgr.push(desc);
+                    ops_nchw.push(desc);
+                }
+                (
+                    FpnOp::Conv {
+                        in_ch,
+                        out_ch,
+                        in_h,
+                        in_w,
+                        kernel_size,
+                        stride,
+                        pad,
+                        relu,
+                        input,
+                        residual,
+                        output,
+                        ..
+                    },
+                    BackingIdx::ConvInt8 {
+                        w_i8,
+                        b_idx,
+                        sc_idx,
+                        w_scale,
+                    },
+                ) => {
+                    let out_sh = &parsed.shapes[output];
+                    let in_off = tensor_offsets[input];
+                    let out_off = tensor_offsets[output];
+                    // SAFETY: offsets are inside `arena`.
+                    let in_ptr = unsafe { arena_base.add(in_off) }.cast_const();
+                    // SAFETY: offsets are inside `arena`.
+                    let out_ptr = unsafe { arena_base.add(out_off) };
+                    let (res_ptr, res_sc) = if let Some(r) = residual {
+                        (
+                            // SAFETY: offset is inside `arena`.
+                            unsafe { arena_base.add(tensor_offsets[r]) }.cast_const(),
+                            get_act_max(r) / 255.0_f32,
+                        )
+                    } else {
+                        (std::ptr::null(), 1.0)
+                    };
+                    let inv_out = 255.0_f32 / get_act_max(output);
+                    int8_convs.push(CpuInt8ConvScaleMeta {
+                        op_idx: step,
+                        in_name: input.clone(),
+                        out_name: output.clone(),
+                        res_name: residual.clone(),
+                        w_scale,
+                        scale_vec_idx: sc_idx,
+                    });
+                    let desc = LaminarCpuOp {
+                        kind: CpuVisionOpKind::Conv2dVnniU8 as i32,
+                        batch: 1,
+                        in_ch: i32::try_from(*in_ch)?,
+                        out_ch: i32::try_from(*out_ch)?,
+                        in_h: i32::try_from(*in_h)?,
+                        in_w: i32::try_from(*in_w)?,
+                        out_h: i32::try_from(out_sh.h)?,
+                        out_w: i32::try_from(out_sh.w)?,
+                        kernel_size: i32::try_from(*kernel_size)?,
+                        stride: i32::try_from(*stride)?,
+                        pad: i32::try_from(*pad)?,
+                        relu: i32::from(*relu),
+                        has_residual: i32::from(residual.is_some()),
+                        scale0: inv_out,
+                        scale1: res_sc,
+                        in_ptr,
+                        res_ptr,
+                        w_ptr: weights_i8[w_i8].as_ptr().cast::<u8>(),
+                        b_ptr: biases[b_idx].as_ptr(),
+                        scale_ptr: scale_vecs[sc_idx].as_ptr(),
+                        out_ptr,
+                        ..LaminarCpuOp::default()
+                    };
+                    ops_bgr.push(desc);
+                    ops_nchw.push(desc);
+                }
+                (
+                    FpnOp::UpsampleAdd {
+                        channels,
+                        in_h,
+                        in_w,
+                        low,
+                        lat,
+                        output,
+                    },
+                    BackingIdx::Upsample,
+                ) => {
+                    let out_sh = &parsed.shapes[output];
+                    // SAFETY: offsets are inside `arena`.
+                    let in_ptr = unsafe { arena_base.add(tensor_offsets[low]) }.cast_const();
+                    // SAFETY: offsets are inside `arena`.
+                    let res_ptr = unsafe { arena_base.add(tensor_offsets[lat]) }.cast_const();
+                    // SAFETY: offsets are inside `arena`.
+                    let out_ptr = unsafe { arena_base.add(tensor_offsets[output]) };
+                    let (s0, s1, s2) = if is_int8 {
+                        int8_upsamples.push(CpuInt8UpsampleScaleMeta {
+                            op_idx: step,
+                            low_name: low.clone(),
+                            lat_name: lat.clone(),
+                            out_name: output.clone(),
+                        });
+                        (
+                            get_act_max(low) / 255.0_f32,
+                            get_act_max(lat) / 255.0_f32,
+                            255.0_f32 / get_act_max(output),
+                        )
+                    } else {
+                        (1.0, 1.0, 1.0)
+                    };
+                    let desc = LaminarCpuOp {
+                        kind: if is_int8 {
+                            CpuVisionOpKind::BilinearUpsampleAddU8 as i32
+                        } else {
+                            CpuVisionOpKind::BilinearUpsampleAddFp32 as i32
+                        },
+                        batch: 1,
+                        in_ch: i32::try_from(*channels)?,
+                        out_ch: i32::try_from(*channels)?,
+                        in_h: i32::try_from(*in_h)?,
+                        in_w: i32::try_from(*in_w)?,
+                        out_h: i32::try_from(out_sh.h)?,
+                        out_w: i32::try_from(out_sh.w)?,
+                        scale0: s0,
+                        scale1: s1,
+                        scale2: s2,
+                        in_ptr,
+                        res_ptr,
+                        out_ptr,
+                        ..LaminarCpuOp::default()
+                    };
+                    ops_bgr.push(desc);
+                    ops_nchw.push(desc);
+                }
+                (
+                    FpnOp::Head1x1 {
+                        in_ch,
+                        out_ch,
+                        height,
+                        width,
+                        input,
+                        output_index,
+                        ..
+                    },
+                    BackingIdx::Head { w_f32, b_idx },
+                ) => {
+                    // SAFETY: offset is inside `arena`.
+                    let in_ptr = unsafe { arena_base.add(tensor_offsets[input]) }.cast_const();
+                    let out_ptr = if *output_index == 0 {
+                        p3_out.as_mut_ptr().cast::<u8>()
+                    } else {
+                        p4_out.as_mut_ptr().cast::<u8>()
+                    };
+                    let act_s = if is_int8 {
+                        int8_heads.push((step, input.clone()));
+                        get_act_max(input) / 255.0_f32
+                    } else {
+                        1.0
+                    };
+                    let desc = LaminarCpuOp {
+                        kind: if is_int8 {
+                            CpuVisionOpKind::HeadConv1x1U8 as i32
+                        } else {
+                            CpuVisionOpKind::HeadConv1x1Fp32 as i32
+                        },
+                        batch: 1,
+                        in_ch: i32::try_from(*in_ch)?,
+                        out_ch: i32::try_from(*out_ch)?,
+                        in_h: i32::try_from(*height)?,
+                        in_w: i32::try_from(*width)?,
+                        out_h: i32::try_from(*height)?,
+                        out_w: i32::try_from(*width)?,
+                        scale0: act_s,
+                        in_ptr,
+                        w_ptr: weights_f32[w_f32].as_ptr().cast::<u8>(),
+                        b_ptr: biases[b_idx].as_ptr(),
+                        out_ptr,
+                        ..LaminarCpuOp::default()
+                    };
+                    ops_bgr.push(desc);
+                    ops_nchw.push(desc);
+                }
+                _ => unreachable!("mismatched FpnOp and backing index"),
+            }
+        }
+
+        let int8_meta = if is_int8 {
+            Some(CpuInt8ScaleState {
+                stem_op_idx,
+                stem_out_name,
+                convs: int8_convs,
+                upsamples: int8_upsamples,
+                heads: int8_heads,
+            })
+        } else {
+            None
+        };
+
+        let stats = ProposalFpnCpuStats {
+            frame_width: config.frame_width,
+            frame_height: config.frame_height,
+            model_width: parsed.model_w,
+            model_height: parsed.model_h,
+            letterbox_scale,
+            p3_shape: parsed.p3_shape,
+            p4_shape: parsed.p4_shape,
+            precision: config.precision,
+            conv_layers,
+            arena_bytes,
+            weight_bytes,
+            isa,
+            num_threads: resolve_cpu_threads(config.num_threads),
+        };
+
+        Ok(Self {
+            lib,
+            stats,
+            parsed,
+            is_int8,
+            _weights_f32: weights_f32,
+            _weights_i8: weights_i8,
+            _biases: biases,
+            scale_vecs,
+            int8_meta,
+            arena,
+            p3_out,
+            p4_out,
+            ops_bgr,
+            ops_nchw,
+        })
+    }
+
+    /// Returns static compilation & ISA metadata for this CPU session.
+    #[must_use]
+    pub const fn stats(&self) -> &ProposalFpnCpuStats {
+        &self.stats
+    }
+
+    /// Calibrates per-tensor INT8 activation scales in-place on a real `u8` BGR camera frame.
+    pub fn calibrate_bgr(&mut self, bgr: &[u8]) -> anyhow::Result<()> {
+        let expected = self.stats.frame_width * self.stats.frame_height * 3;
+        ensure!(
+            bgr.len() == expected,
+            "calibrate_bgr byte len {} != {expected}",
+            bgr.len()
+        );
+        if !self.is_int8 {
+            return Ok(());
+        }
+        let (cal_rgb, ch, cw) = extract_calibration_nchw_from_bgr(
+            bgr,
+            self.stats.frame_height,
+            self.stats.frame_width,
+            self.stats.model_height,
+            self.stats.model_width,
+            114,
+        );
+        let max_map = calibrate_fpn_tensor_max_nchw(&self.parsed, &cal_rgb, ch, cw);
+        self.apply_int8_scales(&max_map);
+        Ok(())
+    }
+
+    /// Calibrates per-tensor INT8 activation scales in-place on an NCHW FP32 input tensor.
+    pub fn calibrate_nchw_f32(&mut self, nchw: &[f32]) -> anyhow::Result<()> {
+        let expected = 3 * self.stats.model_height * self.stats.model_width;
+        ensure!(
+            nchw.len() == expected,
+            "calibrate_nchw_f32 len {} != {expected}",
+            nchw.len()
+        );
+        if !self.is_int8 {
+            return Ok(());
+        }
+        let max_map = calibrate_fpn_tensor_max_nchw(
+            &self.parsed,
+            nchw,
+            self.stats.model_height,
+            self.stats.model_width,
+        );
+        self.apply_int8_scales(&max_map);
+        Ok(())
+    }
+
+    fn apply_int8_scales(&mut self, max_map: &HashMap<String, f32>) {
+        let Some(ref meta) = self.int8_meta else {
+            return;
+        };
+        let get_max =
+            |name: &str| -> f32 { (max_map.get(name).copied().unwrap_or(8.0) * 1.05).max(1e-3) };
+
+        let stem_inv = 255.0_f32 / get_max(&meta.stem_out_name);
+        self.ops_bgr[meta.stem_op_idx].scale0 = stem_inv;
+        self.ops_nchw[meta.stem_op_idx].scale0 = stem_inv;
+
+        for c in &meta.convs {
+            let in_sc = get_max(&c.in_name) / 255.0_f32;
+            let dst = &mut self.scale_vecs[c.scale_vec_idx];
+            for (ch, &ws) in c.w_scale.iter().enumerate() {
+                dst[ch] = in_sc * ws;
+            }
+            let inv_out = 255.0_f32 / get_max(&c.out_name);
+            let res_sc = c.res_name.as_ref().map_or(1.0, |r| get_max(r) / 255.0_f32);
+            self.ops_bgr[c.op_idx].scale0 = inv_out;
+            self.ops_bgr[c.op_idx].scale1 = res_sc;
+            self.ops_nchw[c.op_idx].scale0 = inv_out;
+            self.ops_nchw[c.op_idx].scale1 = res_sc;
+        }
+
+        for u in &meta.upsamples {
+            let s0 = get_max(&u.low_name) / 255.0_f32;
+            let s1 = get_max(&u.lat_name) / 255.0_f32;
+            let s2 = 255.0_f32 / get_act_or_default(max_map, &u.out_name);
+            for ops in [&mut self.ops_bgr, &mut self.ops_nchw] {
+                ops[u.op_idx].scale0 = s0;
+                ops[u.op_idx].scale1 = s1;
+                ops[u.op_idx].scale2 = s2;
+            }
+        }
+
+        for &(op_idx, ref in_name) in &meta.heads {
+            let s0 = get_max(in_name) / 255.0_f32;
+            self.ops_bgr[op_idx].scale0 = s0;
+            self.ops_nchw[op_idx].scale0 = s0;
+        }
+    }
+
+    /// Executes fused `u8` BGR letterbox resize + stem + FPN + P3/P4 heads in a single OpenMP
+    /// parallel region (zero OpenCV resize, zero OpenVINO!).
+    pub fn infer_bgr(&mut self, bgr: &[u8]) -> anyhow::Result<ProposalFpnOutput<'_>> {
+        let expected = self.stats.frame_width * self.stats.frame_height * 3;
+        ensure!(
+            bgr.len() == expected,
+            "BGR frame byte len {} != {expected}",
+            bgr.len()
+        );
+        self.ops_bgr[0].in_ptr = bgr.as_ptr();
+        let n_ops = i32::try_from(self.ops_bgr.len())?;
+        let n_threads = i32::try_from(self.stats.num_threads)?;
+        // SAFETY: All op pointers point into `bgr`, `self.arena`, `self.p3_out`, `self.p4_out`,
+        // and owned weight/bias/scale Vecs valid for the duration of the synchronous call.
+        unsafe {
+            (self.lib.run_graph)(self.ops_bgr.as_ptr(), n_ops, n_threads);
+        }
+        let _ = &self.arena;
+        Ok(ProposalFpnOutput {
+            p3: &self.p3_out,
+            p3_shape: self.stats.p3_shape,
+            p4: &self.p4_out,
+            p4_shape: self.stats.p4_shape,
+            letterbox_scale: self.stats.letterbox_scale,
+            nv12: None,
+            gpu_ns: None,
+        })
+    }
+
+    /// Executes the FPN directly on an NCHW FP32 `[1, 3, model_h, model_w]` input tensor.
+    pub fn infer_nchw_f32(&mut self, nchw: &[f32]) -> anyhow::Result<ProposalFpnOutput<'_>> {
+        let expected = 3 * self.stats.model_height * self.stats.model_width;
+        ensure!(
+            nchw.len() == expected,
+            "NCHW input len {} != {expected}",
+            nchw.len()
+        );
+        self.ops_nchw[0].in_ptr = nchw.as_ptr().cast::<u8>();
+        let n_ops = i32::try_from(self.ops_nchw.len())?;
+        let n_threads = i32::try_from(self.stats.num_threads)?;
+        // SAFETY: All op pointers reference live owned buffers for this synchronous call.
+        unsafe {
+            (self.lib.run_graph)(self.ops_nchw.as_ptr(), n_ops, n_threads);
+        }
+        Ok(ProposalFpnOutput {
+            p3: &self.p3_out,
+            p3_shape: self.stats.p3_shape,
+            p4: &self.p4_out,
+            p4_shape: self.stats.p4_shape,
+            letterbox_scale: self.stats.letterbox_scale,
+            nv12: None,
+            gpu_ns: None,
+        })
+    }
+}
+
+fn get_act_or_default(max_map: &HashMap<String, f32>, name: &str) -> f32 {
+    (max_map.get(name).copied().unwrap_or(8.0) * 1.05).max(1e-3)
+}
+
+// ============================================================================
+// KeypointRefinerCpuSession
+// ============================================================================
+
+/// Configuration for [`KeypointRefinerCpuSession`].
+#[derive(Clone, Copy, Debug)]
+pub struct KeypointRefinerCpuConfig {
+    /// Source camera frame width (e.g. `1440`).
+    pub frame_width: usize,
+    /// Source camera frame height (e.g. `1080`).
+    pub frame_height: usize,
+    /// Maximum batch capacity `K` (`None` uses the ONNX model's batch dimension).
+    pub max_batch: Option<usize>,
+    /// OpenMP thread count (`0` = automatic runtime default).
+    pub num_threads: usize,
+}
+
+impl KeypointRefinerCpuConfig {
+    #[must_use]
+    pub const fn for_frame(frame_width: usize, frame_height: usize) -> Self {
+        Self {
+            frame_width,
+            frame_height,
+            max_batch: None,
+            num_threads: 0,
+        }
+    }
+}
+
+/// Static metadata for a compiled [`KeypointRefinerCpuSession`].
+#[derive(Clone, Debug)]
+pub struct KeypointRefinerCpuStats {
+    pub max_batch: usize,
+    pub patch_size: usize,
+    pub frame_width: usize,
+    pub frame_height: usize,
+    pub sem_dim: usize,
+    pub sem_head: KeypointHeadKind,
+    pub conv_layers: usize,
+    pub arena_bytes: usize,
+    pub weight_bytes: usize,
+    pub isa: CpuVisionIsaInfo,
+    pub num_threads: usize,
+}
+
+/// Multi-threaded Laminar CPU SIMD session for 2-frame `PatchKeypointNet` (v2 `GapGmpMlp` and
+/// v3 `MaskedPool`), fusing `WarpAffineCropCpu` + FP32 SIMD CNN + 2D DSNT + semantic MLP in a
+/// single OpenMP parallel region with exact active-batch execution (`active_k <= max_batch`).
+pub struct KeypointRefinerCpuSession {
+    lib: Arc<SharedCpuVisionLib>,
+    stats: KeypointRefinerCpuStats,
+
+    _weights: Vec<Vec<f32>>,
+    _biases: Vec<Vec<f32>>,
+    arena: Vec<u8>,
+    crops_buf: Vec<f32>,
+    h_inv_flat: Vec<f32>,
+    prev_bgr: Vec<u8>,
+    has_prev: bool,
+
+    corners_out: Vec<f32>,
+    var_out: Vec<f32>,
+    sem_out: Vec<f32>,
+
+    ops_with_warp: Vec<LaminarCpuOp>,
+    ops_crops_only: Vec<LaminarCpuOp>,
+}
+
+// SAFETY: `KeypointRefinerCpuSession` owns all backing Vecs referenced by its internal op tables
+// and only executes under `&mut self`.
+unsafe impl Send for KeypointRefinerCpuSession {}
+
+impl fmt::Debug for KeypointRefinerCpuSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeypointRefinerCpuSession")
+            .field("stats", &self.stats)
+            .finish_non_exhaustive()
+    }
+}
+
+impl KeypointRefinerCpuSession {
+    /// Loads a trained `PatchKeypointNet` `.onnx` model (v2 or v3 `MaskedPool`) onto the Laminar
+    /// CPU SIMD backend.
+    #[expect(
+        clippy::too_many_lines,
+        clippy::items_after_statements,
+        reason = "parses PatchKeypointNet ONNX DAG, allocates liveness arena, and populates fused CPU op descriptors"
+    )]
+    pub fn from_onnx_file(
+        onnx_path: impl AsRef<Path>,
+        config: KeypointRefinerCpuConfig,
+    ) -> anyhow::Result<Self> {
+        let lib = load_cpu_vision_lib()?;
+        let isa = CpuVisionIsaInfo::from_flags(lib.isa_flags);
+        let onnx = parse_onnx_file(onnx_path.as_ref())?;
+        ensure!(
+            onnx.input_shape.len() == 4
+                && onnx.input_shape[1] == 6
+                && onnx.input_shape[2] == onnx.input_shape[3]
+                && onnx.input_shape[2] > 0,
+            "PatchKeypointNet ONNX expects [K, 6, P, P] input, got {:?}",
+            onnx.input_shape
+        );
+        let max_batch = config.max_batch.unwrap_or(onnx.input_shape[0].max(1));
+        ensure!(max_batch > 0, "max_batch must be > 0");
+        let patch_size = onnx.input_shape[2];
+
+        let parse_cfg = KeypointRefinerL0Config {
+            frame_width: config.frame_width.max(1),
+            frame_height: config.frame_height.max(1),
+            max_batch: Some(max_batch),
+            dtype: VisionDType::F32,
+            accumulate_f32: true,
+            enable_nv12: false,
+            enable_timestamps: false,
+        };
+        let (parsed_ops, shapes, sem_head) =
+            parse_keypoint_refiner_dag(&onnx, patch_size, parse_cfg)?;
+        let sem_dim = match sem_head {
+            KeypointHeadKind::GapGmpMlp { out_dim, .. }
+            | KeypointHeadKind::MaskedPoolMlp { out_dim, .. } => out_dim,
+        };
+
+        // Liveness analysis for NHWC-padded f32 (`C_pad % 8 == 0`) static arena.
+        let nhwc_bytes =
+            |sh: &TensorShape| -> usize { max_batch * sh.h * sh.w * (sh.ch.div_ceil(8) * 8) * 4 };
+        let mut produced_at: HashMap<String, usize> = HashMap::new();
+        let mut last_use: HashMap<String, usize> = HashMap::new();
+        for (step, op) in parsed_ops.iter().enumerate() {
+            match op {
+                ParsedOp::Conv {
+                    input,
+                    residual,
+                    output,
+                    ..
+                } => {
+                    if input != &onnx.input_name {
+                        last_use.insert(input.clone(), step);
+                    }
+                    if let Some(r) = residual {
+                        last_use.insert(r.clone(), step);
+                    }
+                    produced_at.insert(output.clone(), step);
+                }
+                ParsedOp::UpsampleAdd {
+                    low, lat, output, ..
+                } => {
+                    last_use.insert(low.clone(), step);
+                    last_use.insert(lat.clone(), step);
+                    produced_at.insert(output.clone(), step);
+                }
+                ParsedOp::Dsnt { logits, .. } => {
+                    last_use.insert(logits.clone(), step);
+                }
+                ParsedOp::GapGmpMlp { input, .. } => {
+                    last_use.insert(input.clone(), step);
+                }
+                ParsedOp::MaskedPoolMlp {
+                    s16_input,
+                    f8_input,
+                    ..
+                } => {
+                    last_use.insert(s16_input.clone(), step);
+                    last_use.insert(f8_input.clone(), step);
+                }
+            }
+        }
+
+        let mut intervals: Vec<(String, usize, usize, usize)> = produced_at
+            .into_iter()
+            .map(|(name, start)| {
+                let end = last_use.get(&name).copied().unwrap_or(start);
+                let sz = nhwc_bytes(&shapes[&name]).div_ceil(64) * 64;
+                (name, start, end, sz)
+            })
+            .collect();
+        intervals.sort_by_key(|(_, start, _, _)| *start);
+
+        let mut active: Vec<(usize, usize, usize)> = Vec::new();
+        let mut tensor_offsets: HashMap<String, usize> = HashMap::new();
+        let mut arena_bytes = 64usize;
+        for (name, start, end, sz) in intervals {
+            active.retain(|&(e, _, _)| e >= start);
+            active.sort_by_key(|&(_, off, _)| off);
+            let mut cand = 0usize;
+            for &(_, off, len) in &active {
+                if cand + sz <= off {
+                    break;
+                }
+                cand = (off + len).div_ceil(64) * 64;
+            }
+            arena_bytes = arena_bytes.max(cand + sz);
+            active.push((end, cand, sz));
+            tensor_offsets.insert(name, cand);
+        }
+
+        let mut arena = vec![0u8; arena_bytes];
+        let mut crops_buf = vec![0.0_f32; max_batch * patch_size * patch_size * 8];
+        let h_inv_flat = vec![0.0_f32; max_batch * 18];
+        let mut corners_out = vec![0.0_f32; max_batch * 8];
+        let mut var_out = vec![0.0_f32; max_batch * 8];
+        let mut sem_out = vec![0.0_f32; max_batch * sem_dim];
+
+        // Pack all weights & biases first so Vec addresses are stable.
+        let mut weights: Vec<Vec<f32>> = Vec::new();
+        let mut biases: Vec<Vec<f32>> = Vec::new();
+        let mut weight_bytes = 0usize;
+        let mut conv_layers = 0usize;
+
+        enum RoiBacking {
+            Conv(usize, usize),
+            Upsample,
+            Dsnt,
+            Mlp(usize, usize, usize, usize),
+        }
+        let mut backings: Vec<RoiBacking> = Vec::with_capacity(parsed_ops.len());
+        for op in &parsed_ops {
+            match op {
+                ParsedOp::Conv {
+                    spec,
+                    w_name,
+                    b_name,
+                    ..
+                } => {
+                    let VisionKernelSpec::Conv2d3x3Fused {
+                        in_ch,
+                        out_ch,
+                        kernel_size,
+                        ..
+                    } = *spec
+                    else {
+                        unreachable!()
+                    };
+                    let w_t = onnx
+                        .initializers
+                        .get(w_name)
+                        .ok_or_else(|| anyhow!("missing conv weight {w_name}"))?;
+                    let b_t = onnx
+                        .initializers
+                        .get(b_name)
+                        .ok_or_else(|| anyhow!("missing conv bias {b_name}"))?;
+                    let wp =
+                        pack_weights_oihw_to_cpu_f32_oc8(&w_t.floats, out_ch, in_ch, kernel_size)?;
+                    let bp = pad_bias(&b_t.floats, 8);
+                    weight_bytes += (wp.len() + bp.len()) * 4;
+                    let wi = weights.len();
+                    weights.push(wp);
+                    let bi = biases.len();
+                    biases.push(bp);
+                    conv_layers += 1;
+                    backings.push(RoiBacking::Conv(wi, bi));
+                }
+                ParsedOp::UpsampleAdd { .. } => backings.push(RoiBacking::Upsample),
+                ParsedOp::Dsnt { .. } => backings.push(RoiBacking::Dsnt),
+                ParsedOp::GapGmpMlp {
+                    w1_name,
+                    b1_name,
+                    w2_name,
+                    b2_name,
+                    ..
+                }
+                | ParsedOp::MaskedPoolMlp {
+                    w1_name,
+                    b1_name,
+                    w2_name,
+                    b2_name,
+                    ..
+                } => {
+                    let w1 = onnx
+                        .initializers
+                        .get(w1_name)
+                        .ok_or_else(|| anyhow!("missing MLP w1 {w1_name}"))?
+                        .floats
+                        .clone();
+                    let b1 = onnx
+                        .initializers
+                        .get(b1_name)
+                        .ok_or_else(|| anyhow!("missing MLP b1 {b1_name}"))?
+                        .floats
+                        .clone();
+                    let w2 = onnx
+                        .initializers
+                        .get(w2_name)
+                        .ok_or_else(|| anyhow!("missing MLP w2 {w2_name}"))?
+                        .floats
+                        .clone();
+                    let b2 = onnx
+                        .initializers
+                        .get(b2_name)
+                        .ok_or_else(|| anyhow!("missing MLP b2 {b2_name}"))?
+                        .floats
+                        .clone();
+                    weight_bytes += (w1.len() + b1.len() + w2.len() + b2.len()) * 4;
+                    let w1i = weights.len();
+                    weights.push(w1);
+                    let w2i = weights.len();
+                    weights.push(w2);
+                    let b1i = biases.len();
+                    biases.push(b1);
+                    let b2i = biases.len();
+                    biases.push(b2);
+                    backings.push(RoiBacking::Mlp(w1i, b1i, w2i, b2i));
+                }
+            }
+        }
+
+        let arena_base = arena.as_mut_ptr();
+        let crops_ptr = crops_buf.as_mut_ptr().cast::<u8>();
+        let ptr_for = |name: &str| -> *const u8 {
+            if name == onnx.input_name {
+                crops_ptr.cast_const()
+            } else {
+                // SAFETY: offset is inside `arena`.
+                unsafe { arena_base.add(tensor_offsets[name]) }.cast_const()
+            }
+        };
+
+        let mut ops_crops_only: Vec<LaminarCpuOp> = Vec::with_capacity(parsed_ops.len());
+        for (op, backing) in parsed_ops.iter().zip(backings) {
+            match (op, backing) {
+                (
+                    ParsedOp::Conv {
+                        spec,
+                        input,
+                        residual,
+                        output,
+                        ..
+                    },
+                    RoiBacking::Conv(wi, bi),
+                ) => {
+                    let VisionKernelSpec::Conv2d3x3Fused {
+                        in_ch,
+                        out_ch,
+                        in_h,
+                        in_w,
+                        kernel_size,
+                        stride,
+                        pad,
+                        relu,
+                        ..
+                    } = *spec
+                    else {
+                        unreachable!()
+                    };
+                    let out_sh = &shapes[output];
+                    let res_ptr = residual.as_ref().map_or(std::ptr::null(), |r| ptr_for(r));
+                    // SAFETY: offset is inside `arena`.
+                    let out_ptr = unsafe { arena_base.add(tensor_offsets[output]) };
+                    ops_crops_only.push(LaminarCpuOp {
+                        kind: CpuVisionOpKind::Conv2dFp32 as i32,
+                        batch: i32::try_from(max_batch)?,
+                        in_ch: i32::try_from(in_ch)?,
+                        out_ch: i32::try_from(out_ch)?,
+                        in_h: i32::try_from(in_h)?,
+                        in_w: i32::try_from(in_w)?,
+                        out_h: i32::try_from(out_sh.h)?,
+                        out_w: i32::try_from(out_sh.w)?,
+                        kernel_size: i32::try_from(kernel_size)?,
+                        stride: i32::try_from(stride)?,
+                        pad: i32::try_from(pad)?,
+                        relu: i32::from(relu),
+                        has_residual: i32::from(residual.is_some()),
+                        in_ptr: ptr_for(input),
+                        res_ptr,
+                        w_ptr: weights[wi].as_ptr().cast::<u8>(),
+                        b_ptr: biases[bi].as_ptr(),
+                        out_ptr,
+                        ..LaminarCpuOp::default()
+                    });
+                }
+                (
+                    ParsedOp::UpsampleAdd {
+                        spec,
+                        low,
+                        lat,
+                        output,
+                    },
+                    RoiBacking::Upsample,
+                ) => {
+                    let VisionKernelSpec::BilinearUpsampleAdd {
+                        channels,
+                        in_h,
+                        in_w,
+                        ..
+                    } = *spec
+                    else {
+                        unreachable!()
+                    };
+                    let out_sh = &shapes[output];
+                    // SAFETY: offset is inside `arena`.
+                    let out_ptr = unsafe { arena_base.add(tensor_offsets[output]) };
+                    ops_crops_only.push(LaminarCpuOp {
+                        kind: CpuVisionOpKind::BilinearUpsampleAddFp32 as i32,
+                        batch: i32::try_from(max_batch)?,
+                        in_ch: i32::try_from(channels)?,
+                        out_ch: i32::try_from(channels)?,
+                        in_h: i32::try_from(in_h)?,
+                        in_w: i32::try_from(in_w)?,
+                        out_h: i32::try_from(out_sh.h)?,
+                        out_w: i32::try_from(out_sh.w)?,
+                        in_ptr: ptr_for(low),
+                        res_ptr: ptr_for(lat),
+                        out_ptr,
+                        ..LaminarCpuOp::default()
+                    });
+                }
+                (ParsedOp::Dsnt { spec, logits }, RoiBacking::Dsnt) => {
+                    let VisionKernelSpec::Dsnt2dSoftArgmax {
+                        num_keypoints,
+                        height,
+                        width,
+                        ..
+                    } = *spec
+                    else {
+                        unreachable!()
+                    };
+                    ops_crops_only.push(LaminarCpuOp {
+                        kind: CpuVisionOpKind::Dsnt2dSoftArgmax as i32,
+                        batch: i32::try_from(max_batch)?,
+                        in_ch: i32::try_from(num_keypoints)?,
+                        in_h: i32::try_from(height)?,
+                        in_w: i32::try_from(width)?,
+                        in_ptr: ptr_for(logits),
+                        out_ptr: corners_out.as_mut_ptr().cast::<u8>(),
+                        out1_ptr: var_out.as_mut_ptr().cast::<u8>(),
+                        ..LaminarCpuOp::default()
+                    });
+                }
+                (ParsedOp::GapGmpMlp { spec, input, .. }, RoiBacking::Mlp(w1i, b1i, w2i, b2i)) => {
+                    let VisionKernelSpec::GapGmpMlp {
+                        in_ch,
+                        height,
+                        width,
+                        hidden,
+                        out_dim,
+                        ..
+                    } = *spec
+                    else {
+                        unreachable!()
+                    };
+                    ops_crops_only.push(LaminarCpuOp {
+                        kind: CpuVisionOpKind::GapGmpMlp as i32,
+                        batch: i32::try_from(max_batch)?,
+                        in_ch: i32::try_from(in_ch)?,
+                        in_h: i32::try_from(height)?,
+                        in_w: i32::try_from(width)?,
+                        extra0: i32::try_from(hidden)?,
+                        extra1: i32::try_from(out_dim)?,
+                        in_ptr: ptr_for(input),
+                        w_ptr: weights[w1i].as_ptr().cast::<u8>(),
+                        b_ptr: biases[b1i].as_ptr(),
+                        aux0_ptr: weights[w2i].as_ptr().cast::<u8>(),
+                        aux1_ptr: biases[b2i].as_ptr().cast::<u8>(),
+                        out_ptr: sem_out.as_mut_ptr().cast::<u8>(),
+                        ..LaminarCpuOp::default()
+                    });
+                }
+                (
+                    ParsedOp::MaskedPoolMlp {
+                        s16_input,
+                        f8_input,
+                        s16_shape,
+                        f8_shape,
+                        hidden,
+                        out_dim,
+                        ..
+                    },
+                    RoiBacking::Mlp(w1i, b1i, w2i, b2i),
+                ) => {
+                    ops_crops_only.push(LaminarCpuOp {
+                        kind: CpuVisionOpKind::MaskedPoolMlp as i32,
+                        batch: i32::try_from(max_batch)?,
+                        in_ch: i32::try_from(s16_shape.ch)?,
+                        out_ch: i32::try_from(f8_shape.ch)?,
+                        in_h: i32::try_from(s16_shape.h)?,
+                        in_w: i32::try_from(s16_shape.w)?,
+                        extra0: i32::try_from(*hidden)?,
+                        extra1: i32::try_from(*out_dim)?,
+                        extra2: i32::try_from(f8_shape.h)?,
+                        extra3: i32::try_from(f8_shape.w)?,
+                        in_ptr: ptr_for(s16_input),
+                        res_ptr: ptr_for(f8_input),
+                        scale_ptr: corners_out.as_ptr(),
+                        w_ptr: weights[w1i].as_ptr().cast::<u8>(),
+                        b_ptr: biases[b1i].as_ptr(),
+                        aux0_ptr: weights[w2i].as_ptr().cast::<u8>(),
+                        aux1_ptr: biases[b2i].as_ptr().cast::<u8>(),
+                        out_ptr: sem_out.as_mut_ptr().cast::<u8>(),
+                        ..LaminarCpuOp::default()
+                    });
+                }
+                _ => unreachable!("mismatched KeypointRefiner ParsedOp and backing"),
+            }
+        }
+
+        let warp_op = LaminarCpuOp {
+            kind: CpuVisionOpKind::WarpAffineCropFp32 as i32,
+            batch: i32::try_from(max_batch)?,
+            out_h: i32::try_from(patch_size)?,
+            out_w: i32::try_from(patch_size)?,
+            extra0: i32::try_from(config.frame_height)?,
+            extra1: i32::try_from(config.frame_width)?,
+            w_ptr: h_inv_flat.as_ptr().cast::<u8>(),
+            out_ptr: crops_ptr,
+            ..LaminarCpuOp::default()
+        };
+        let mut ops_with_warp = Vec::with_capacity(ops_crops_only.len() + 1);
+        ops_with_warp.push(warp_op);
+        ops_with_warp.extend_from_slice(&ops_crops_only);
+
+        let frame_bytes = config.frame_width * config.frame_height * 3;
+        let stats = KeypointRefinerCpuStats {
+            max_batch,
+            patch_size,
+            frame_width: config.frame_width,
+            frame_height: config.frame_height,
+            sem_dim,
+            sem_head,
+            conv_layers,
+            arena_bytes,
+            weight_bytes,
+            isa,
+            num_threads: resolve_cpu_threads(config.num_threads),
+        };
+
+        Ok(Self {
+            lib,
+            stats,
+            _weights: weights,
+            _biases: biases,
+            arena,
+            crops_buf,
+            h_inv_flat,
+            prev_bgr: vec![0u8; frame_bytes],
+            has_prev: false,
+            corners_out,
+            var_out,
+            sem_out,
+            ops_with_warp,
+            ops_crops_only,
+        })
+    }
+
+    /// Returns static compilation & ISA metadata for this CPU session.
+    #[must_use]
+    pub const fn stats(&self) -> &KeypointRefinerCpuStats {
+        &self.stats
+    }
+
+    /// Clears temporal `I_{t-1}` state (e.g. after camera reconnect or seek).
+    pub const fn reset_temporal(&mut self) {
+        self.has_prev = false;
+    }
+
+    /// Records the current frame as `I_{t-1}` without running Stage 2 inference (used when
+    /// Stage 1 produced zero proposals).
+    pub fn record_frame_only(&mut self, bgr: &[u8]) -> anyhow::Result<()> {
+        let expected = self.stats.frame_width * self.stats.frame_height * 3;
+        ensure!(
+            bgr.len() == expected,
+            "record_frame_only byte len {} != {expected}",
+            bgr.len()
+        );
+        self.prev_bgr.copy_from_slice(bgr);
+        self.has_prev = true;
+        Ok(())
+    }
+
+    /// Runs fused `WarpAffineCropCpu` + `PatchKeypointNet` on the live `u8` BGR frame for the
+    /// exact `active_k = homographies_3x3.len()` proposals (`<= max_batch`).
+    pub fn infer_next_frame(
+        &mut self,
+        bgr: &[u8],
+        homographies_3x3: &[[f32; 9]],
+    ) -> anyhow::Result<KeypointRefinerOutput<'_>> {
+        let expected = self.stats.frame_width * self.stats.frame_height * 3;
+        ensure!(
+            bgr.len() == expected,
+            "BGR frame byte len {} != {expected}",
+            bgr.len()
+        );
+        let active_k = homographies_3x3.len();
+        ensure!(
+            active_k > 0 && active_k <= self.stats.max_batch,
+            "active_k {active_k} out of range 1..={}",
+            self.stats.max_batch
+        );
+
+        for (k, h) in homographies_3x3.iter().enumerate() {
+            let base = k * 18;
+            self.h_inv_flat[base..base + 9].copy_from_slice(h);
+            self.h_inv_flat[base + 9..base + 18].copy_from_slice(h);
+        }
+
+        let k_i32 = i32::try_from(active_k)?;
+        let prev_ptr = if self.has_prev {
+            self.prev_bgr.as_ptr()
+        } else {
+            bgr.as_ptr()
+        };
+        self.ops_with_warp[0].in_ptr = bgr.as_ptr();
+        self.ops_with_warp[0].res_ptr = prev_ptr;
+        self.ops_with_warp[0].w_ptr = self.h_inv_flat.as_ptr().cast::<u8>();
+        for op in &mut self.ops_with_warp {
+            op.batch = k_i32;
+        }
+
+        let n_ops = i32::try_from(self.ops_with_warp.len())?;
+        let n_threads = i32::try_from(self.stats.num_threads)?;
+        // SAFETY: All op pointers point into live owned buffers for the synchronous call.
+        unsafe {
+            (self.lib.run_graph)(self.ops_with_warp.as_ptr(), n_ops, n_threads);
+        }
+
+        self.prev_bgr.copy_from_slice(bgr);
+        self.has_prev = true;
+        let _ = &self.arena;
+        Ok(self.pack_outputs(active_k))
+    }
+
+    /// Runs `PatchKeypointNet` directly on pre-warped NCHW FP32 `[active_k, 6, P, P]` crops
+    /// (for exact tensor-to-tensor numerical parity verification against OpenVINO CPU FP32).
+    pub fn infer_crops_nchw_f32(
+        &mut self,
+        crops_nchw: &[f32],
+    ) -> anyhow::Result<KeypointRefinerOutput<'_>> {
+        let p = self.stats.patch_size;
+        let per_crop = 6 * p * p;
+        ensure!(
+            crops_nchw.len().is_multiple_of(per_crop) && !crops_nchw.is_empty(),
+            "crops_nchw len {} not a positive multiple of 6*{p}*{p}",
+            crops_nchw.len()
+        );
+        let active_k = crops_nchw.len() / per_crop;
+        ensure!(
+            active_k <= self.stats.max_batch,
+            "active_k {active_k} > max_batch {}",
+            self.stats.max_batch
+        );
+
+        let plane = p * p;
+        for k in 0..active_k {
+            let src = &crops_nchw[k * per_crop..(k + 1) * per_crop];
+            let dst = &mut self.crops_buf[k * plane * 8..(k + 1) * plane * 8];
+            for px in 0..plane {
+                let o = px * 8;
+                dst[o] = src[px];
+                dst[o + 1] = src[plane + px];
+                dst[o + 2] = src[2 * plane + px];
+                dst[o + 3] = src[3 * plane + px];
+                dst[o + 4] = src[4 * plane + px];
+                dst[o + 5] = src[5 * plane + px];
+                dst[o + 6] = 0.0;
+                dst[o + 7] = 0.0;
+            }
+        }
+
+        let k_i32 = i32::try_from(active_k)?;
+        for op in &mut self.ops_crops_only {
+            op.batch = k_i32;
+        }
+        let n_ops = i32::try_from(self.ops_crops_only.len())?;
+        let n_threads = i32::try_from(self.stats.num_threads)?;
+        // SAFETY: All op pointers point into live owned buffers for the synchronous call.
+        unsafe {
+            (self.lib.run_graph)(self.ops_crops_only.as_ptr(), n_ops, n_threads);
+        }
+        Ok(self.pack_outputs(active_k))
+    }
+
+    fn pack_outputs(&self, active_k: usize) -> KeypointRefinerOutput<'_> {
+        let sem_dim = self.stats.sem_dim;
+        let mut corners = Vec::with_capacity(active_k);
+        let mut var = Vec::with_capacity(active_k);
+        let mut sem = Vec::with_capacity(active_k);
+        for k in 0..active_k {
+            let c = &self.corners_out[k * 8..(k + 1) * 8];
+            corners.push([[c[0], c[1]], [c[2], c[3]], [c[4], c[5]], [c[6], c[7]]]);
+            let v = &self.var_out[k * 8..(k + 1) * 8];
+            var.push([[v[0], v[1]], [v[2], v[3]], [v[4], v[5]], [v[6], v[7]]]);
+            sem.push(self.sem_out[k * sem_dim..(k + 1) * sem_dim].to_vec());
+        }
+        KeypointRefinerOutput {
+            corners,
+            var,
+            sem,
+            nv12: None,
+            gpu_ns: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use laminar_core::dsl::{
+        L0Activation, L0ResidualMode, reference_bgr_letterbox_stem_f64, reference_conv2d_l0_f64,
+    };
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::similar_names,
+        clippy::cast_possible_wrap,
+        clippy::cast_sign_loss,
+        reason = "end-to-end host SIMD parity test across stem, FP32 conv, and VNNI INT8 conv"
+    )]
+    fn cpu_vision_library_compiles_and_matches_fp64_reference_on_host() {
+        let lib = load_cpu_vision_lib().expect("compile and load CPU SIMD vision library");
+        let isa = CpuVisionIsaInfo::from_flags(lib.isa_flags);
+        assert!(
+            isa.avx2 || isa.neon,
+            "expected AVX2 or NEON on host CPU, got {isa:?}"
+        );
+
+        // 1. Verify BgrLetterboxStemFp32 (k=6 s=4) against FP64 reference.
+        let (src_h, src_w, dst_h, dst_w) = (48usize, 64usize, 32usize, 48usize);
+        let (out_ch, ks, stride, pad) = (16usize, 6usize, 4usize, 1usize);
+        let out_h = (dst_h + 2 * pad - ks) / stride + 1;
+        let out_w = (dst_w + 2 * pad - ks) / stride + 1;
+        let bgr: Vec<u8> = (0..src_h * src_w * 3)
+            .map(|i| ((i.wrapping_mul(37) + 19) & 0xff) as u8)
+            .collect();
+        let w_oihw: Vec<f32> = (0..out_ch * 3 * ks * ks)
+            .map(|i| ((i % 19) as f32 - 9.0) * 0.03)
+            .collect();
+        let bias: Vec<f32> = (0..out_ch).map(|c| (c as f32) * 0.02 - 0.1).collect();
+        let ref_out = reference_bgr_letterbox_stem_f64(
+            &bgr,
+            &w_oihw,
+            &bias,
+            src_h,
+            src_w,
+            dst_h,
+            dst_w,
+            out_ch,
+            ks,
+            stride,
+            pad,
+            114,
+            L0Activation::ReLU,
+        )
+        .expect("ref stem");
+
+        let wp = pack_weights_oihw_to_cpu_f32_oc8(&w_oihw, out_ch, 3, ks).expect("pack");
+        let bp = pad_bias(&bias, 8);
+        let mut out_nhwc = vec![0.0_f32; out_h * out_w * out_ch];
+        let op = LaminarCpuOp {
+            kind: CpuVisionOpKind::BgrLetterboxStemFp32 as i32,
+            batch: 1,
+            in_ch: 3,
+            out_ch: out_ch as i32,
+            in_h: dst_h as i32,
+            in_w: dst_w as i32,
+            out_h: out_h as i32,
+            out_w: out_w as i32,
+            kernel_size: ks as i32,
+            stride: stride as i32,
+            pad: pad as i32,
+            relu: 1,
+            extra0: src_h as i32,
+            extra1: src_w as i32,
+            extra2: 114,
+            in_ptr: bgr.as_ptr(),
+            w_ptr: wp.as_ptr().cast::<u8>(),
+            b_ptr: bp.as_ptr(),
+            out_ptr: out_nhwc.as_mut_ptr().cast::<u8>(),
+            ..LaminarCpuOp::default()
+        };
+        // SAFETY: Valid pointers for test op.
+        unsafe {
+            (lib.run_graph)(&raw const op, 1, 1);
+        }
+        let mut max_err = 0.0_f32;
+        for c in 0..out_ch {
+            for y in 0..out_h {
+                for x in 0..out_w {
+                    let got = out_nhwc[(y * out_w + x) * out_ch + c];
+                    let exp = ref_out[(c * out_h + y) * out_w + x];
+                    max_err = max_err.max((got - exp).abs());
+                }
+            }
+        }
+        assert!(max_err < 1e-4, "BgrLetterboxStemFp32 max_err={max_err}");
+
+        // 2. Verify Conv2dFp32 (24 -> 48, 3x3 s=1 + PreAct residual + ReLU) vs FP64 reference.
+        let (ic, oc, h, w) = (24usize, 48usize, 12usize, 16usize);
+        let x_nchw: Vec<f32> = (0..ic * h * w).map(|i| ((i % 23) as f32) * 0.04).collect();
+        let res_nchw: Vec<f32> = (0..oc * h * w)
+            .map(|i| ((i % 17) as f32 - 5.0) * 0.02)
+            .collect();
+        let wc: Vec<f32> = (0..oc * ic * 9)
+            .map(|i| ((i % 13) as f32 - 6.0) * 0.02)
+            .collect();
+        let bc: Vec<f32> = (0..oc).map(|i| (i as f32) * 0.01 - 0.1).collect();
+        let ref_conv = reference_conv2d_l0_f64(
+            &x_nchw,
+            &wc,
+            &bc,
+            Some(&res_nchw),
+            ic,
+            oc,
+            h,
+            w,
+            3,
+            1,
+            1,
+            L0Activation::ReLU,
+            L0ResidualMode::PreAct,
+        )
+        .expect("ref conv");
+
+        let mut x_nhwc = vec![0.0_f32; h * w * ic];
+        let mut r_nhwc = vec![0.0_f32; h * w * oc];
+        for c in 0..ic {
+            for y in 0..h {
+                for x in 0..w {
+                    x_nhwc[(y * w + x) * ic + c] = x_nchw[(c * h + y) * w + x];
+                }
+            }
+        }
+        for c in 0..oc {
+            for y in 0..h {
+                for x in 0..w {
+                    r_nhwc[(y * w + x) * oc + c] = res_nchw[(c * h + y) * w + x];
+                }
+            }
+        }
+        let wcp = pack_weights_oihw_to_cpu_f32_oc8(&wc, oc, ic, 3).expect("pack");
+        let bcp = pad_bias(&bc, 8);
+        let mut out_c = vec![0.0_f32; h * w * oc];
+        let op2 = LaminarCpuOp {
+            kind: CpuVisionOpKind::Conv2dFp32 as i32,
+            batch: 1,
+            in_ch: ic as i32,
+            out_ch: oc as i32,
+            in_h: h as i32,
+            in_w: w as i32,
+            out_h: h as i32,
+            out_w: w as i32,
+            kernel_size: 3,
+            stride: 1,
+            pad: 1,
+            relu: 1,
+            has_residual: 1,
+            in_ptr: x_nhwc.as_ptr().cast::<u8>(),
+            res_ptr: r_nhwc.as_ptr().cast::<u8>(),
+            w_ptr: wcp.as_ptr().cast::<u8>(),
+            b_ptr: bcp.as_ptr(),
+            out_ptr: out_c.as_mut_ptr().cast::<u8>(),
+            ..LaminarCpuOp::default()
+        };
+        // SAFETY: Valid pointers for test op.
+        unsafe {
+            (lib.run_graph)(&raw const op2, 1, 1);
+        }
+        let mut max_c = 0.0_f32;
+        for c in 0..oc {
+            for y in 0..h {
+                for x in 0..w {
+                    let got = out_c[(y * w + x) * oc + c];
+                    let exp = ref_conv[(c * h + y) * w + x];
+                    max_c = max_c.max((got - exp).abs());
+                }
+            }
+        }
+        assert!(max_c < 1e-4, "Conv2dFp32 max_err={max_c}");
+
+        // 3. Verify Conv2dVnniU8 quantized accuracy against exact integer+dequant reference.
+        let x_max = x_nchw.iter().fold(1e-3_f32, |m, &v| m.max(v));
+        let in_sc = x_max / 255.0;
+        let inv_in = 1.0 / in_sc;
+        let ic_pad = ic.div_ceil(16) * 16;
+        let mut x_u8 = vec![0u8; h * w * ic_pad];
+        for y in 0..h {
+            for x in 0..w {
+                for c in 0..ic {
+                    x_u8[(y * w + x) * ic_pad + c] = (x_nchw[(c * h + y) * w + x] * inv_in)
+                        .round()
+                        .clamp(0.0, 255.0)
+                        as u8;
+                }
+            }
+        }
+        let (w_i8, w_sc) = quantize_weights_per_channel_i8(&wc, oc);
+        let w_vp = pack_weights_oihw_to_cpu_vnni_oc16_ic4(&w_i8, oc, ic, 3).expect("pack vnni");
+        let sc_out: Vec<f32> = w_sc.iter().map(|&ws| ws * in_sc).collect();
+        let ref_nores = reference_conv2d_l0_f64(
+            &x_nchw,
+            &wc,
+            &bc,
+            None,
+            ic,
+            oc,
+            h,
+            w,
+            3,
+            1,
+            1,
+            L0Activation::ReLU,
+            L0ResidualMode::None,
+        )
+        .expect("ref nores");
+        let out_max = ref_nores.iter().fold(1e-3_f32, |m, &v| m.max(v));
+        let inv_out = 255.0 / out_max;
+        let mut out_u8 = vec![0u8; h * w * oc];
+        let op3 = LaminarCpuOp {
+            kind: CpuVisionOpKind::Conv2dVnniU8 as i32,
+            batch: 1,
+            in_ch: ic as i32,
+            out_ch: oc as i32,
+            in_h: h as i32,
+            in_w: w as i32,
+            out_h: h as i32,
+            out_w: w as i32,
+            kernel_size: 3,
+            stride: 1,
+            pad: 1,
+            relu: 1,
+            has_residual: 0,
+            scale0: inv_out,
+            in_ptr: x_u8.as_ptr(),
+            w_ptr: w_vp.as_ptr().cast::<u8>(),
+            b_ptr: bcp.as_ptr(),
+            scale_ptr: sc_out.as_ptr(),
+            out_ptr: out_u8.as_mut_ptr(),
+            ..LaminarCpuOp::default()
+        };
+        // SAFETY: Valid pointers for test op.
+        unsafe {
+            (lib.run_graph)(&raw const op3, 1, 1);
+        }
+        let mut max_q = 0.0_f32;
+        for c in 0..oc {
+            for y in 0..h {
+                for x in 0..w {
+                    let got = f32::from(out_u8[(y * w + x) * oc + c]) / inv_out;
+                    let exp = ref_nores[(c * h + y) * w + x];
+                    max_q = max_q.max((got - exp).abs());
+                }
+            }
+        }
+        assert!(
+            max_q < 0.03 * out_max + 0.01,
+            "Conv2dVnniU8 dequant max_err={max_q} (out_max={out_max})"
+        );
+    }
+}

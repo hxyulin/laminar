@@ -2660,9 +2660,9 @@ impl TileProgramSpec {
     #[must_use]
     pub fn expr_value_kind(expr: &TileExpr, vars: &BTreeMap<String, ValueKind>) -> ValueKind {
         match expr {
-            TileExpr::LoadTile { .. }
-            | TileExpr::LoadPtrTile { .. }
-            | TileExpr::Fwht256(_) => ValueKind::Tile,
+            TileExpr::LoadTile { .. } | TileExpr::LoadPtrTile { .. } | TileExpr::Fwht256(_) => {
+                ValueKind::Tile
+            }
             TileExpr::LoadScalar { index, .. } => {
                 if index.uses_elem() {
                     ValueKind::Tile

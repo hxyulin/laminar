@@ -38,6 +38,7 @@ pub mod tile_ir;
 pub mod tiled_gemm_ir;
 pub mod tune;
 pub mod vision;
+pub mod vision_cpu;
 pub mod vision_l0;
 pub mod vision_l0_cnn;
 
@@ -93,11 +94,16 @@ pub use vision::{
     reference_dsnt2d_soft_argmax_f64, reference_gap_gmp_mlp_f64,
     reference_warp_projective_crop_f64,
 };
+pub use vision_cpu::{
+    CpuVisionOpKind, LaminarCpuOp, emit_cpu_vision_library, pack_weights_oihw_to_cpu_f32_oc8,
+    pack_weights_oihw_to_cpu_vnni_oc16_ic4,
+};
 pub use vision_l0::{emit_level_zero_vision, level_zero_dispatch_dims};
 pub use vision_l0_cnn::{
     L0Activation, L0ResidualMode, L0VisionSpec, emit_level_zero_cnn, level_zero_cnn_dispatch_dims,
-    pack_nchw_i8_to_dp4a_isv64, pack_weights_dw3x3_to_fsv16, pack_weights_oihw_to_dp4a_osv16_isv64,
-    pack_weights_oihw_to_osv16_isv16, reference_c2psa_attn_pe_f64, reference_conv2d_dp4a_i8_f64,
+    pack_nchw_i8_to_dp4a_isv64, pack_nchw_u8_to_dp4a_isv64, pack_weights_dw3x3_to_fsv16,
+    pack_weights_oihw_to_dp4a_osv16_isv64, pack_weights_oihw_to_osv16_isv16,
+    reference_bgr_letterbox_stem_f64, reference_c2psa_attn_pe_f64, reference_conv2d_dp4a_i8_f64,
     reference_conv2d_l0_f64, reference_dwconv3x3_f64, reference_sppf_maxpool5x5_f64,
 };
 
