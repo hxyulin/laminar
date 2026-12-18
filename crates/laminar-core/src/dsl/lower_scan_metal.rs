@@ -29,10 +29,10 @@ fn encode_metal(enc: QuantEncoding, val: &str) -> String {
 }
 
 fn conv_dot_metal(k: usize, dilation: usize, x_var: &str) -> String {
-    let mut expr = format!("(w[{}] * {x_var})", k - 1);
+    let mut expr = format!("(_sw[{}] * {x_var})", k - 1);
     for tap in (0..(k - 1)).rev() {
         let s_idx = tap * dilation;
-        expr = format!("fma(w[{tap}], s[{s_idx}], {expr})");
+        expr = format!("fma(_sw[{tap}], s[{s_idx}], {expr})");
     }
     expr
 }
@@ -190,11 +190,11 @@ pub fn emit_scan_metal(
                 out,
                 "    int c = int(gid.x);\n\
                      if (c >= {ch_p}) return;\n\
-                     float w[{k}];"
+                     float _sw[{k}];"
             );
             for i in 0..k {
                 let dec_w = decode_metal(w_enc, &format!("{w_buf}[size_t(c) * {k}u + {i}u]"));
-                let _ = writeln!(out, "    w[{i}] = {dec_w};");
+                let _ = writeln!(out, "    _sw[{i}] = {dec_w};");
             }
             let _ = writeln!(
                 out,
@@ -243,16 +243,16 @@ pub fn emit_scan_metal(
                      int c = int(tgid.y) * {threads} + int(tid);\n\
                      if (r_base >= {rows_p} || c >= {ch_p}) return;\n\
                      int r_end = min({rows_p}, r_base + kRowsPerBlock);\n\
-                     float w[{k}];"
+                     float _sw[{k}];"
             );
             for i in 0..k {
                 let dec_w = decode_metal(w_enc, &format!("{w_buf}[size_t(c) * {k}u + {i}u]"));
-                let _ = writeln!(out, "    w[{i}] = {dec_w};");
+                let _ = writeln!(out, "    _sw[{i}] = {dec_w};");
             }
-            let mut dot = format!("(w[{}] * x_cur)", k - 1);
+            let mut dot = format!("(_sw[{}] * x_cur)", k - 1);
             for tap in (0..(k - 1)).rev() {
                 let lag = (k - 1 - tap) * dil;
-                dot = format!("fma(w[{tap}], t_{tap}, {dot})");
+                dot = format!("fma(_sw[{tap}], t_{tap}, {dot})");
                 let _ = writeln!(out, "    // tap {tap} lag {lag}");
             }
             let _ = writeln!(out, "    for (int r = r_base; r < r_end; ++r) {{");
@@ -324,11 +324,11 @@ pub fn emit_scan_metal(
                 out,
                 "    int c = int(gid.x);\n\
                      if (c >= {ch_p}) return;\n\
-                     float w[{k}];"
+                     float _sw[{k}];"
             );
             for i in 0..k {
                 let dec_w = decode_metal(w_enc, &format!("{w_buf}[size_t(c) * {k}u + {i}u]"));
-                let _ = writeln!(out, "    w[{i}] = {dec_w};");
+                let _ = writeln!(out, "    _sw[{i}] = {dec_w};");
             }
             let _ = writeln!(
                 out,

@@ -112,20 +112,20 @@ fn encode_expr(enc: QuantEncoding, val: &str) -> String {
 
 fn conv_dot_expr(k: usize, dilation: usize, x_var: &str) -> String {
     // Nested FMA matching exact Siphon GDN & PLE tap evaluation order:
-    // fmaf(w[0], s[0], fmaf(w[1], s[d], ..., w[k-1] * x_cur))
-    let mut expr = format!("(w[{}] * {x_var})", k - 1);
+    // fmaf(_sw[0], s[0], fmaf(_sw[1], s[d], ..., _sw[k-1] * x_cur))
+    let mut expr = format!("(_sw[{}] * {x_var})", k - 1);
     for tap in (0..(k - 1)).rev() {
         let s_idx = tap * dilation;
-        expr = format!("fmaf(w[{tap}], s[{s_idx}], {expr})");
+        expr = format!("fmaf(_sw[{tap}], s[{s_idx}], {expr})");
     }
     expr
 }
 
 fn conv_dot_tap_fn(k: usize, dilation: usize, row_var: &str, x_var: &str) -> String {
-    let mut expr = format!("(w[{}] * {x_var})", k - 1);
+    let mut expr = format!("(_sw[{}] * {x_var})", k - 1);
     for tap in (0..(k - 1)).rev() {
         let lag = (k - 1 - tap) * dilation;
-        expr = format!("fmaf(w[{tap}], tap({row_var} - {lag}), {expr})");
+        expr = format!("fmaf(_sw[{tap}], tap({row_var} - {lag}), {expr})");
     }
     expr
 }
@@ -258,7 +258,7 @@ pub fn emit_scan_cuda(
                 out,
                 "    const int c = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);\n\
                      if (c >= {ch_p}) return;\n\
-                     float w[{k}];"
+                     float _sw[{k}];"
             );
             let w_preload = pdl_enabled && is_weight_ro(spec, w_buf);
             if w_preload {
@@ -267,7 +267,7 @@ pub fn emit_scan_cuda(
                         w_enc,
                         &format!("{w_buf}[static_cast<size_t>(c) * {k} + {i}]"),
                     );
-                    let _ = writeln!(out, "    w[{i}] = {dec_w};");
+                    let _ = writeln!(out, "    _sw[{i}] = {dec_w};");
                 }
                 let _ = writeln!(out, "    siphon_dsl::pdl_wait();");
                 if emit_trigger && matches!(sched.pdl.trigger, PdlTrigger::EarlyStage(_)) {
@@ -285,7 +285,7 @@ pub fn emit_scan_cuda(
                         w_enc,
                         &format!("{w_buf}[static_cast<size_t>(c) * {k} + {i}]"),
                     );
-                    let _ = writeln!(out, "    w[{i}] = {dec_w};");
+                    let _ = writeln!(out, "    _sw[{i}] = {dec_w};");
                 }
             }
 
@@ -414,14 +414,14 @@ pub fn emit_scan_cuda(
                 out,
                 "    const int c = static_cast<int>(blockIdx.y) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);\n\
                      if (c >= {ch_p}) return;\n\
-                     float w[{k}];"
+                     float _sw[{k}];"
             );
             for i in 0..k {
                 let dec_w = decode_expr(
                     w_enc,
                     &format!("{w_buf}[static_cast<size_t>(c) * {k} + {i}]"),
                 );
-                let _ = writeln!(out, "    w[{i}] = {dec_w};");
+                let _ = writeln!(out, "    _sw[{i}] = {dec_w};");
             }
             let _ = writeln!(
                 out,
@@ -481,7 +481,7 @@ pub fn emit_scan_cuda(
                 out,
                 "    const int c = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);\n\
                      if (c >= {ch_p}) return;\n\
-                     float w[{k}];"
+                     float _sw[{k}];"
             );
             if pdl_enabled && is_weight_ro(spec, w_buf) {
                 for i in 0..k {
@@ -489,7 +489,7 @@ pub fn emit_scan_cuda(
                         w_enc,
                         &format!("{w_buf}[static_cast<size_t>(c) * {k} + {i}]"),
                     );
-                    let _ = writeln!(out, "    w[{i}] = {dec_w};");
+                    let _ = writeln!(out, "    _sw[{i}] = {dec_w};");
                 }
                 let _ = writeln!(out, "    siphon_dsl::pdl_wait();");
                 if emit_trigger && matches!(sched.pdl.trigger, PdlTrigger::EarlyStage(_)) {
@@ -507,7 +507,7 @@ pub fn emit_scan_cuda(
                         w_enc,
                         &format!("{w_buf}[static_cast<size_t>(c) * {k} + {i}]"),
                     );
-                    let _ = writeln!(out, "    w[{i}] = {dec_w};");
+                    let _ = writeln!(out, "    _sw[{i}] = {dec_w};");
                 }
             }
 
@@ -594,20 +594,92 @@ pub fn emit_scan_cuda(
                 ("blockIdx.x", "blockIdx.y")
             };
 
-            let _ = writeln!(
-                out,
-                "    const int r = static_cast<int>({r_blk});\n\
-                     const int c = static_cast<int>({c_blk}) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);\n\
-                     if (r >= {batch_p} || c >= {ch_p}) return;\n\
-                     float w[{k}];"
-            );
+            // Vectorized 8-channel uint4 fast path for BF16 dilation=1, K=4 SiLU with batch on grid.y.
+            if batch_on_y
+                && dil == 1
+                && k == 4
+                && in_enc == QuantEncoding::Bf16
+                && w_enc == QuantEncoding::Bf16
+                && st_enc == QuantEncoding::Bf16
+                && out_enc == QuantEncoding::Bf16
+                && is_pure_silu_acc(spec.epilogue.as_ref())
+            {
+                let pdl_block = if pdl_enabled {
+                    let trig =
+                        if emit_trigger && matches!(sched.pdl.trigger, PdlTrigger::EarlyStage(_)) {
+                            "\n        siphon_dsl::pdl_trigger();"
+                        } else {
+                            ""
+                        };
+                    format!("\n        siphon_dsl::pdl_wait();{trig}")
+                } else {
+                    String::new()
+                };
+                let after_trig = if pdl_enabled
+                    && emit_trigger
+                    && matches!(sched.pdl.trigger, PdlTrigger::AfterStore)
+                {
+                    "\n        siphon_dsl::pdl_trigger();"
+                } else {
+                    ""
+                };
+                let _ = writeln!(
+                    out,
+                    "    const int r = static_cast<int>(blockIdx.y);\n\
+                         const int tid = static_cast<int>(threadIdx.x);\n\
+                         if (({ch_p} & 7) == 0) {{\n\
+                             const int vec8_total = {ch_p} >> 3;\n\
+                             const int c8 = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + tid;\n\
+                             if (r >= {batch_p} || c8 >= vec8_total) return;\n\
+                             const uint4* w4 = reinterpret_cast<const uint4*>({w_buf}) + c8 * 4;\n\
+                             const uint4 wv0 = __ldg(w4 + 0);\n\
+                             const uint4 wv1 = __ldg(w4 + 1);\n\
+                             const uint4 wv2 = __ldg(w4 + 2);\n\
+                             const uint4 wv3 = __ldg(w4 + 3);\n\
+                             asm volatile(\"\" : : \"r\"(wv0.x), \"r\"(wv1.x), \"r\"(wv2.x), \"r\"(wv3.x));{pdl_block}\n\
+                             uint4* conv_u4 = reinterpret_cast<uint4*>({ptrs_buf}[{slots_buf}[r]]);\n\
+                             const size_t row_u4 = static_cast<size_t>(vec8_total);\n\
+                             const uint4 s0_v = conv_u4[0 * row_u4 + c8];\n\
+                             const uint4 s1_v = conv_u4[1 * row_u4 + c8];\n\
+                             const uint4 s2_v = conv_u4[2 * row_u4 + c8];\n\
+                             const uint4 x_v = reinterpret_cast<const uint4*>({in_buf} + static_cast<size_t>(r) * static_cast<size_t>({ch_p}))[c8];\n\
+                             auto conv_pair = [](uint32_t s0p, uint32_t s1p, uint32_t s2p, uint32_t xp, uint4 wp) -> uint32_t {{\n\
+                                 const float a0 = fmaf(siphon_dsl::bf16_lo(wp.x), siphon_dsl::bf16_lo(s0p), fmaf(siphon_dsl::bf16_hi(wp.x), siphon_dsl::bf16_lo(s1p), fmaf(siphon_dsl::bf16_lo(wp.y), siphon_dsl::bf16_lo(s2p), siphon_dsl::bf16_hi(wp.y) * siphon_dsl::bf16_lo(xp))));\n\
+                                 const float a1 = fmaf(siphon_dsl::bf16_lo(wp.z), siphon_dsl::bf16_hi(s0p), fmaf(siphon_dsl::bf16_hi(wp.z), siphon_dsl::bf16_hi(s1p), fmaf(siphon_dsl::bf16_lo(wp.w), siphon_dsl::bf16_hi(s2p), siphon_dsl::bf16_hi(wp.w) * siphon_dsl::bf16_hi(xp))));\n\
+                                 const __nv_bfloat162 p = __floats2bfloat162_rn(siphon_dsl::siluf(a0), siphon_dsl::siluf(a1));\n\
+                                 return *reinterpret_cast<const uint32_t*>(&p);\n\
+                             }};\n\
+                             uint4 out_v;\n\
+                             out_v.x = conv_pair(s0_v.x, s1_v.x, s2_v.x, x_v.x, wv0);\n\
+                             out_v.y = conv_pair(s0_v.y, s1_v.y, s2_v.y, x_v.y, wv1);\n\
+                             out_v.z = conv_pair(s0_v.z, s1_v.z, s2_v.z, x_v.z, wv2);\n\
+                             out_v.w = conv_pair(s0_v.w, s1_v.w, s2_v.w, x_v.w, wv3);\n\
+                             reinterpret_cast<uint4*>({out_buf} + static_cast<size_t>(r) * static_cast<size_t>({ch_p}))[c8] = out_v;\n\
+                             conv_u4[0 * row_u4 + c8] = s1_v;\n\
+                             conv_u4[1 * row_u4 + c8] = s2_v;\n\
+                             conv_u4[2 * row_u4 + c8] = x_v;{after_trig}\n\
+                             return;\n\
+                         }}\n\
+                         const int c = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + tid;\n\
+                         if (r >= {batch_p} || c >= {ch_p}) return;\n\
+                         float _sw[{k}];"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "    const int r = static_cast<int>({r_blk});\n\
+                         const int c = static_cast<int>({c_blk}) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);\n\
+                         if (r >= {batch_p} || c >= {ch_p}) return;\n\
+                         float _sw[{k}];"
+                );
+            }
             if pdl_enabled && is_weight_ro(spec, w_buf) {
                 for i in 0..k {
                     let dec_w = decode_expr(
                         w_enc,
                         &format!("{w_buf}[static_cast<size_t>(c) * {k} + {i}]"),
                     );
-                    let _ = writeln!(out, "    w[{i}] = {dec_w};");
+                    let _ = writeln!(out, "    _sw[{i}] = {dec_w};");
                 }
                 let _ = writeln!(out, "    siphon_dsl::pdl_wait();");
                 if emit_trigger && matches!(sched.pdl.trigger, PdlTrigger::EarlyStage(_)) {
@@ -625,7 +697,7 @@ pub fn emit_scan_cuda(
                         w_enc,
                         &format!("{w_buf}[static_cast<size_t>(c) * {k} + {i}]"),
                     );
-                    let _ = writeln!(out, "    w[{i}] = {dec_w};");
+                    let _ = writeln!(out, "    _sw[{i}] = {dec_w};");
                 }
             }
 
@@ -689,21 +761,96 @@ pub fn emit_scan_cuda(
                 ("blockIdx.x", "blockIdx.y")
             };
 
-            let _ = writeln!(
-                out,
-                "    const int b = static_cast<int>({b_blk});\n\
-                     const int c = static_cast<int>({c_blk}) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);\n\
-                     if (b >= {batch_p} || c >= {ch_p}) return;\n\
-                     const int w_win = {win_p};\n\
-                     float w[{k}];"
-            );
+            // Vectorized 8-channel uint4 fast path for BF16 dilation=1, K=4 SiLU with batch on grid.y.
+            if batch_on_y
+                && dil == 1
+                && k == 4
+                && in_enc == QuantEncoding::Bf16
+                && w_enc == QuantEncoding::Bf16
+                && st_enc == QuantEncoding::Bf16
+                && out_enc == QuantEncoding::Bf16
+                && is_pure_silu_acc(spec.epilogue.as_ref())
+            {
+                let pdl_block = if pdl_enabled {
+                    let trig =
+                        if emit_trigger && matches!(sched.pdl.trigger, PdlTrigger::EarlyStage(_)) {
+                            "\n        siphon_dsl::pdl_trigger();"
+                        } else {
+                            ""
+                        };
+                    format!("\n        siphon_dsl::pdl_wait();{trig}")
+                } else {
+                    String::new()
+                };
+                let after_trig = if pdl_enabled
+                    && emit_trigger
+                    && matches!(sched.pdl.trigger, PdlTrigger::AfterStore)
+                {
+                    "\n        siphon_dsl::pdl_trigger();"
+                } else {
+                    ""
+                };
+                let _ = writeln!(
+                    out,
+                    "    const int b = static_cast<int>(blockIdx.y);\n\
+                         const int tid = static_cast<int>(threadIdx.x);\n\
+                         const int w_win = {win_p};\n\
+                         if (({ch_p} & 7) == 0) {{\n\
+                             const int vec8_total = {ch_p} >> 3;\n\
+                             const int c8 = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + tid;\n\
+                             if (b >= {batch_p} || c8 >= vec8_total) return;\n\
+                             const uint4* w4 = reinterpret_cast<const uint4*>({w_buf}) + c8 * 4;\n\
+                             const uint4 wv0 = __ldg(w4 + 0);\n\
+                             const uint4 wv1 = __ldg(w4 + 1);\n\
+                             const uint4 wv2 = __ldg(w4 + 2);\n\
+                             const uint4 wv3 = __ldg(w4 + 3);\n\
+                             asm volatile(\"\" : : \"r\"(wv0.x), \"r\"(wv1.x), \"r\"(wv2.x), \"r\"(wv3.x));{pdl_block}\n\
+                             const uint4* conv_u4 = reinterpret_cast<const uint4*>({ptrs_buf}[{slots_buf}[b]]);\n\
+                             const size_t row_u4 = static_cast<size_t>(vec8_total);\n\
+                             uint4 s0_v = conv_u4[0 * row_u4 + c8];\n\
+                             uint4 s1_v = conv_u4[1 * row_u4 + c8];\n\
+                             uint4 s2_v = conv_u4[2 * row_u4 + c8];\n\
+                             auto conv_pair = [](uint32_t s0p, uint32_t s1p, uint32_t s2p, uint32_t xp, uint4 wp) -> uint32_t {{\n\
+                                 const float a0 = fmaf(siphon_dsl::bf16_lo(wp.x), siphon_dsl::bf16_lo(s0p), fmaf(siphon_dsl::bf16_hi(wp.x), siphon_dsl::bf16_lo(s1p), fmaf(siphon_dsl::bf16_lo(wp.y), siphon_dsl::bf16_lo(s2p), siphon_dsl::bf16_hi(wp.y) * siphon_dsl::bf16_lo(xp))));\n\
+                                 const float a1 = fmaf(siphon_dsl::bf16_lo(wp.z), siphon_dsl::bf16_hi(s0p), fmaf(siphon_dsl::bf16_hi(wp.z), siphon_dsl::bf16_hi(s1p), fmaf(siphon_dsl::bf16_lo(wp.w), siphon_dsl::bf16_hi(s2p), siphon_dsl::bf16_hi(wp.w) * siphon_dsl::bf16_hi(xp))));\n\
+                                 const __nv_bfloat162 p = __floats2bfloat162_rn(siphon_dsl::siluf(a0), siphon_dsl::siluf(a1));\n\
+                                 return *reinterpret_cast<const uint32_t*>(&p);\n\
+                             }};\n\
+                             for (int j = 0; j < w_win; ++j) {{\n\
+                                 const size_t row_off = static_cast<size_t>(b * w_win + j) * static_cast<size_t>({ch_p});\n\
+                                 const uint4 x_v = reinterpret_cast<const uint4*>({in_buf} + row_off)[c8];\n\
+                                 reinterpret_cast<uint4*>({hist_buf} + row_off)[c8] = x_v;\n\
+                                 uint4 out_v;\n\
+                                 out_v.x = conv_pair(s0_v.x, s1_v.x, s2_v.x, x_v.x, wv0);\n\
+                                 out_v.y = conv_pair(s0_v.y, s1_v.y, s2_v.y, x_v.y, wv1);\n\
+                                 out_v.z = conv_pair(s0_v.z, s1_v.z, s2_v.z, x_v.z, wv2);\n\
+                                 out_v.w = conv_pair(s0_v.w, s1_v.w, s2_v.w, x_v.w, wv3);\n\
+                                 reinterpret_cast<uint4*>({out_buf} + row_off)[c8] = out_v;\n\
+                                 s0_v = s1_v; s1_v = s2_v; s2_v = x_v;\n\
+                             }}{after_trig}\n\
+                             return;\n\
+                         }}\n\
+                         const int c = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + tid;\n\
+                         if (b >= {batch_p} || c >= {ch_p}) return;\n\
+                         float _sw[{k}];"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "    const int b = static_cast<int>({b_blk});\n\
+                         const int c = static_cast<int>({c_blk}) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);\n\
+                         if (b >= {batch_p} || c >= {ch_p}) return;\n\
+                         const int w_win = {win_p};\n\
+                         float _sw[{k}];"
+                );
+            }
             if pdl_enabled && is_weight_ro(spec, w_buf) {
                 for i in 0..k {
                     let dec_w = decode_expr(
                         w_enc,
                         &format!("{w_buf}[static_cast<size_t>(c) * {k} + {i}]"),
                     );
-                    let _ = writeln!(out, "    w[{i}] = {dec_w};");
+                    let _ = writeln!(out, "    _sw[{i}] = {dec_w};");
                 }
                 let _ = writeln!(out, "    siphon_dsl::pdl_wait();");
                 if emit_trigger && matches!(sched.pdl.trigger, PdlTrigger::EarlyStage(_)) {
@@ -721,7 +868,7 @@ pub fn emit_scan_cuda(
                         w_enc,
                         &format!("{w_buf}[static_cast<size_t>(c) * {k} + {i}]"),
                     );
-                    let _ = writeln!(out, "    w[{i}] = {dec_w};");
+                    let _ = writeln!(out, "    _sw[{i}] = {dec_w};");
                 }
             }
 

@@ -783,14 +783,35 @@ fn validate_epilogue_expr(
                 bufs.contains(buf),
                 "Contract epilogue `load_scalar` references unknown buffer `{buf}`"
             );
-            validate_epilogue_index(index, scalars)?;
+            validate_epilogue_index(index, bufs, scalars)?;
+        }
+        TileExpr::LoadScalarOpt {
+            buf,
+            index,
+            default,
+        } => {
+            ensure!(
+                bufs.contains(buf),
+                "Contract epilogue `load_scalar_or` references unknown buffer `{buf}`"
+            );
+            validate_epilogue_index(index, bufs, scalars)?;
+            validate_epilogue_expr(default, acc_syms, bufs, scalars)?;
+        }
+        TileExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            validate_epilogue_expr(cond, acc_syms, bufs, scalars)?;
+            validate_epilogue_expr(then_val, acc_syms, bufs, scalars)?;
+            validate_epilogue_expr(else_val, acc_syms, bufs, scalars)?;
         }
         TileExpr::LoadTile { buf, base } => {
             ensure!(
                 bufs.contains(buf),
                 "Contract epilogue `load_tile` references unknown buffer `{buf}`"
             );
-            validate_epilogue_index(base, scalars)?;
+            validate_epilogue_index(base, bufs, scalars)?;
         }
         TileExpr::ConstF32(_) | TileExpr::ConstI32(_) => {}
         TileExpr::Unary { operand, .. } => {
@@ -831,7 +852,11 @@ fn validate_epilogue_expr(
     Ok(())
 }
 
-fn validate_epilogue_index(index: &IndexExpr, scalars: &BTreeSet<String>) -> anyhow::Result<()> {
+fn validate_epilogue_index(
+    index: &IndexExpr,
+    bufs: &BTreeSet<String>,
+    scalars: &BTreeSet<String>,
+) -> anyhow::Result<()> {
     match index {
         IndexExpr::Const(_)
         | IndexExpr::Row
@@ -848,13 +873,20 @@ fn validate_epilogue_index(index: &IndexExpr, scalars: &BTreeSet<String>) -> any
         IndexExpr::LoopVar(name) => {
             bail!("Contract epilogue index cannot reference loop variable `{name}`")
         }
+        IndexExpr::LoadInt { buf, index } => {
+            ensure!(
+                bufs.contains(buf),
+                "Contract epilogue `load_idx` references unknown buffer `{buf}`"
+            );
+            validate_epilogue_index(index, bufs, scalars)
+        }
         IndexExpr::Add(a, b)
         | IndexExpr::Sub(a, b)
         | IndexExpr::Mul(a, b)
         | IndexExpr::Div(a, b)
         | IndexExpr::Mod(a, b) => {
-            validate_epilogue_index(a, scalars)?;
-            validate_epilogue_index(b, scalars)
+            validate_epilogue_index(a, bufs, scalars)?;
+            validate_epilogue_index(b, bufs, scalars)
         }
     }
 }

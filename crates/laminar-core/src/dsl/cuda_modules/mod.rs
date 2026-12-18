@@ -128,6 +128,101 @@ fn inline_includes(
     Ok(())
 }
 
+/// Declarative Laminar `TileProgram` kernels that replaced handwritten CUDA in `elementwise.cu`.
+const ELEMENTWISE_DECLARATIVE_LAM: &str = r"
+#[pdl(wait_after_preload = false, trigger = early_stage(0))]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel attention_gate_bf16(
+    act attn: bf16,
+    act gate: bf16,
+    out out: bf16,
+    param n: u64,
+) {
+    tile_program elements(count = n) {
+        let a = load_tile(attn, 0);
+        let g = load_tile(gate, 0);
+        store_tile(out, 0, a * sigmoid(g));
+    }
+}
+
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel log_scale_bf16(
+    out x: bf16,
+    param row_width: u32,
+    act start: u32,
+    param alpha: f32,
+    param n_floor: f32,
+) {
+    tile_program rows(rows = grid_rows, width = row_width) {
+        let pos = load_scalar(start, 0) + row;
+        let ratio = max((pos + 1.0) / n_floor, 1.0);
+        let tau = 1.0 + alpha * log(ratio);
+        let xv = load_tile(x, row * row_width);
+        store_tile(x, row * row_width, xv * tau);
+    }
+}
+";
+
+/// Declarative Laminar `TileProgram` kernels that replaced handwritten CUDA in `norm.cu`.
+const NORM_DECLARATIVE_LAM: &str = r"
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel rms_norm_bf16_2304(
+    act x: bf16,
+    weight weight: bf16,
+    out out: bf16,
+    param eps: f32,
+) {
+    schedule {
+        threads: 576,
+    }
+
+    tile_program rows(rows = grid_rows, width = 2304) {
+        let xv = load_tile(x, row * 2304);
+        let w = load_tile(weight, 0);
+        let inv = rsqrt(mean(xv * xv) + eps);
+        store_tile(out, row * 2304, round_to(bf16, xv * inv) * w);
+    }
+}
+
+#[pdl(wait_after_preload = false, trigger = early_stage(0))]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel unweighted_rms_norm_bf16_f32_2304(
+    act x: bf16,
+    out out: f32,
+    param eps: f32,
+) {
+    schedule {
+        threads: 576,
+    }
+
+    tile_program rows(rows = grid_rows, width = 2304) {
+        let xv = load_tile(x, row * 2304);
+        let inv = rsqrt(mean(xv * xv) + eps);
+        store_tile(out, row * 2304, xv * inv);
+    }
+}
+
+#[pdl(wait_after_preload = false, trigger = early_stage(0))]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel unweighted_rms_norm_bf16_bf16_2304(
+    act x: bf16,
+    out out: bf16,
+    param eps: f32,
+) {
+    schedule {
+        threads: 576,
+    }
+
+    tile_program rows(rows = grid_rows, width = 2304) {
+        let xv = load_tile(x, row * 2304);
+        let inv = rsqrt(mean(xv * xv) + eps);
+        store_tile(out, row * 2304, xv * inv);
+    }
+}
+";
+
 /// Emits a self-contained CUDA translation unit for a registered stdlib CUDA module stem
 /// (e.g. `"linear"`, `"linear_fp8"`, `"linear_nvfp4"`, `"linear_rows"`, `"linear_nvfp4_rows"`).
 ///
@@ -155,6 +250,19 @@ pub fn emit_cuda_stdlib_module(module: &str, arch: TargetArch) -> anyhow::Result
     out.push('\n');
     let mut seen = BTreeSet::new();
     inline_includes(src, &mut seen, &mut out)?;
+    let declarative_lam = match module {
+        "elementwise" => Some(ELEMENTWISE_DECLARATIVE_LAM),
+        "norm" => Some(NORM_DECLARATIVE_LAM),
+        _ => None,
+    };
+    if let Some(lam_src) = declarative_lam {
+        let parsed = crate::lang::parse_lam_module(lam_src)
+            .map_err(|e| anyhow::anyhow!("declarative `{module}` TileProgram parse failed: {e}"))?;
+        let lowered = crate::dsl::lower_cuda::emit_cuda_bundle(&parsed.kernels, arch)?;
+        out.push_str("\n// --- begin Laminar declarative TileProgram kernels ---\n");
+        out.push_str(&lowered);
+        out.push_str("// --- end Laminar declarative TileProgram kernels ---\n");
+    }
     Ok(out)
 }
 
@@ -176,6 +284,22 @@ mod tests {
                     "unresolved local #include in emitted `{module}`"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn retired_elementwise_and_norm_symbols_emit_declaratively() {
+        for arch in [TargetArch::CudaSm120a, TargetArch::CudaSm89] {
+            let elem = emit_cuda_stdlib_module("elementwise", arch).expect("emit elementwise");
+            assert!(elem.contains("void attention_gate_bf16("));
+            assert!(elem.contains("void log_scale_bf16("));
+            assert!(elem.contains("namespace siphon_dsl"));
+
+            let norm = emit_cuda_stdlib_module("norm", arch).expect("emit norm");
+            assert!(norm.contains("void rms_norm_bf16_2304("));
+            assert!(norm.contains("void unweighted_rms_norm_bf16_f32_2304("));
+            assert!(norm.contains("void unweighted_rms_norm_bf16_bf16_2304("));
+            assert!(norm.contains("namespace siphon_dsl"));
         }
     }
 }

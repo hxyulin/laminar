@@ -4098,7 +4098,7 @@ impl Parser {
         self.expect(&TokenKind::LParen)?;
         let empty_loops = std::collections::BTreeSet::new();
         let domain = match dom_kw.as_str() {
-            "rows" => {
+            "rows" | "warp_rows" => {
                 let mut rows = None;
                 let mut width = None;
                 while !self.at(&TokenKind::RParen) {
@@ -4112,7 +4112,7 @@ impl Parser {
                             return Err(ParseError::new(
                                 kspan,
                                 format!(
-                                    "unknown `rows(...)` field `{other}`; expected `rows` or `width`"
+                                    "unknown `{dom_kw}(...)` field `{other}`; expected `rows` or `width`"
                                 ),
                             ));
                         }
@@ -4124,13 +4124,22 @@ impl Parser {
                     }
                 }
                 self.expect(&TokenKind::RParen)?;
-                TileDomain::RowParallel {
-                    rows: rows.ok_or_else(|| {
-                        ParseError::new(dom_span, "missing `rows` in `tile_program rows(...)`")
-                    })?,
-                    width: width.ok_or_else(|| {
-                        ParseError::new(dom_span, "missing `width` in `tile_program rows(...)`")
-                    })?,
+                let rows = rows.ok_or_else(|| {
+                    ParseError::new(
+                        dom_span,
+                        format!("missing `rows` in `tile_program {dom_kw}(...)`"),
+                    )
+                })?;
+                let width = width.ok_or_else(|| {
+                    ParseError::new(
+                        dom_span,
+                        format!("missing `width` in `tile_program {dom_kw}(...)`"),
+                    )
+                })?;
+                if dom_kw == "warp_rows" {
+                    TileDomain::WarpRowParallel { rows, width }
+                } else {
+                    TileDomain::RowParallel { rows, width }
                 }
             }
             "group_rows" => {
@@ -4261,8 +4270,9 @@ impl Parser {
                         expr,
                     });
                 }
-                "store_tile" | "store_tile_add" => {
-                    let mut op = if kw == "store_tile_add" {
+                "store_tile" | "store_tile_add" | "store_scalar" | "store_scalar_add" => {
+                    let is_scalar = kw == "store_scalar" || kw == "store_scalar_add";
+                    let mut op = if kw == "store_tile_add" || kw == "store_scalar_add" {
                         TileStoreOp::AddAssign
                     } else {
                         TileStoreOp::Assign
@@ -4286,12 +4296,21 @@ impl Parser {
                     }
                     self.expect(&TokenKind::RParen)?;
                     self.expect(&TokenKind::Semi)?;
-                    stmts.push(TileStmt::Store {
-                        buf,
-                        base,
-                        value,
-                        op,
-                    });
+                    if is_scalar {
+                        stmts.push(TileStmt::StoreScalar {
+                            buf,
+                            index: base,
+                            value,
+                            op,
+                        });
+                    } else {
+                        stmts.push(TileStmt::Store {
+                            buf,
+                            base,
+                            value,
+                            op,
+                        });
+                    }
                 }
                 "for" => {
                     let (var, _) = self.expect_ident("loop induction variable")?;
@@ -4414,6 +4433,14 @@ impl Parser {
             }
             TokenKind::Ident(s) => {
                 self.bump();
+                if s == "load_idx" && self.at(&TokenKind::LParen) {
+                    self.bump();
+                    let (buf, _) = self.expect_ident("index buffer parameter name")?;
+                    self.expect(&TokenKind::Comma)?;
+                    let index = self.parse_tile_index_expr(loop_vars)?;
+                    self.expect(&TokenKind::RParen)?;
+                    return Ok(IndexExpr::load_int(buf, index));
+                }
                 match s.as_str() {
                     "row" => Ok(IndexExpr::Row),
                     "group" => Ok(IndexExpr::Group),
@@ -4542,6 +4569,26 @@ impl Parser {
                             let index = self.parse_tile_index_expr(loop_vars)?;
                             TileExpr::load_scalar(buf, index)
                         }
+                        "load_scalar_or" => {
+                            let (buf, _) = self.expect_ident("buffer parameter name")?;
+                            self.expect(&TokenKind::Comma)?;
+                            let index = self.parse_tile_index_expr(loop_vars)?;
+                            self.expect(&TokenKind::Comma)?;
+                            let default =
+                                self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                            TileExpr::load_scalar_opt(buf, index, default)
+                        }
+                        "select" => {
+                            let cond =
+                                self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                            self.expect(&TokenKind::Comma)?;
+                            let then_val =
+                                self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                            self.expect(&TokenKind::Comma)?;
+                            let else_val =
+                                self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                            TileExpr::select(cond, then_val, else_val)
+                        }
                         "round_to" => {
                             let enc = self.expect_encoding()?;
                             self.expect(&TokenKind::Comma)?;
@@ -4550,7 +4597,7 @@ impl Parser {
                             TileExpr::unary(TileUnaryOp::RoundTo(enc), inner)
                         }
                         "abs" | "sqrt" | "rsqrt" | "exp" | "sigmoid" | "silu" | "tanh"
-                        | "gelu_tanh" | "relu2" | "sign" => {
+                        | "gelu_tanh" | "gelu_erf" | "log" | "relu2" | "sign" => {
                             let op = match name.as_str() {
                                 "abs" => TileUnaryOp::Abs,
                                 "sqrt" => TileUnaryOp::Sqrt,
@@ -4560,6 +4607,8 @@ impl Parser {
                                 "silu" => TileUnaryOp::Silu,
                                 "tanh" => TileUnaryOp::Tanh,
                                 "gelu_tanh" => TileUnaryOp::GeluTanh,
+                                "gelu_erf" => TileUnaryOp::GeluErf,
+                                "log" => TileUnaryOp::Log,
                                 "relu2" => TileUnaryOp::Relu2,
                                 "sign" => TileUnaryOp::Sign,
                                 _ => unreachable!(),
@@ -4654,7 +4703,7 @@ impl Parser {
                     Ok(expr)
                 } else if local_vars.contains(&name) {
                     Ok(TileExpr::Var(name))
-                } else if scalar_params.contains(&name) {
+                } else if scalar_params.contains(&name) || name == "row" || name == "group" {
                     Ok(TileExpr::Param(name))
                 } else {
                     Ok(TileExpr::Var(name))

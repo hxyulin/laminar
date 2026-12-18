@@ -1077,6 +1077,10 @@ fn emit_tiled_gemm_metal(
 // Shared Metal MSL TileExpr Scalar Epilogue Emitter
 // =============================================================================
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Lowers all TileExpr epilogue variants including optional loads and ternary selects to MSL."
+)]
 pub(crate) fn emit_metal_epilogue_expr(
     expr: &TileExpr,
     acc_map: &BTreeMap<&str, &str>,
@@ -1106,6 +1110,39 @@ pub(crate) fn emit_metal_epilogue_expr(
             FormatCodec::for_encoding(enc)
                 .map_or_else(|| format!("float({raw})"), |c| c.metal_decode_scalar(&raw))
         }
+        TileExpr::LoadScalarOpt {
+            buf,
+            index,
+            default,
+        } => {
+            let idx = emit_metal_index_expr(index, scalars, row_m, group_m, elem_m);
+            let enc = buf_encs
+                .get(buf.as_str())
+                .copied()
+                .unwrap_or(QuantEncoding::F32);
+            let raw = format!("{buf}[{idx}]");
+            let loaded = FormatCodec::for_encoding(enc)
+                .map_or_else(|| format!("float({raw})"), |c| c.metal_decode_scalar(&raw));
+            let def = emit_metal_epilogue_expr(
+                default, acc_map, buf_encs, scalars, row_m, group_m, elem_m,
+            );
+            format!("((({buf}) != nullptr) ? ({loaded}) : ({def}))")
+        }
+        TileExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            let c =
+                emit_metal_epilogue_expr(cond, acc_map, buf_encs, scalars, row_m, group_m, elem_m);
+            let t = emit_metal_epilogue_expr(
+                then_val, acc_map, buf_encs, scalars, row_m, group_m, elem_m,
+            );
+            let e = emit_metal_epilogue_expr(
+                else_val, acc_map, buf_encs, scalars, row_m, group_m, elem_m,
+            );
+            format!("((({c}) != 0.0f) ? ({t}) : ({e}))")
+        }
         TileExpr::ConstF32(v) => format_msl_f32(*v),
         TileExpr::ConstI32(v) => format!("{v}.0f"),
         TileExpr::Unary { op, operand } => {
@@ -1122,6 +1159,8 @@ pub(crate) fn emit_metal_epilogue_expr(
                 TileUnaryOp::Silu => format!("silu_f32({a})"),
                 TileUnaryOp::Tanh => format!("tanh({a})"),
                 TileUnaryOp::GeluTanh => format!("gelu_tanh_f32({a})"),
+                TileUnaryOp::GeluErf => format!("gelu_erf_f32({a})"),
+                TileUnaryOp::Log => format!("log({a})"),
                 TileUnaryOp::Relu2 => format!("relu2_f32({a})"),
                 TileUnaryOp::Sign => format!("sign_f32({a})"),
                 TileUnaryOp::RoundTo(QuantEncoding::Bf16) => format!("float(bfloat({a}))"),
@@ -1186,6 +1225,10 @@ fn emit_metal_index_expr(
         IndexExpr::Group => format!("long({group_m})"),
         IndexExpr::Elem => format!("long({elem_m})"),
         IndexExpr::LoopVar(name) => format!("long({name})"),
+        IndexExpr::LoadInt { buf, index } => {
+            let i = emit_metal_index_expr(index, scalars, row_m, group_m, elem_m);
+            format!("long({buf}[{i}])")
+        }
         IndexExpr::Add(a, b) => format!(
             "({} + {})",
             emit_metal_index_expr(a, scalars, row_m, group_m, elem_m),

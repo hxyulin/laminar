@@ -94,7 +94,8 @@ pub fn emit_tile_program_metal(
     sig_params.push("uint3 grid_size [[threadgroups_per_grid]]".to_owned());
     sig_params.push("uint tid [[thread_index_in_threadgroup]]".to_owned());
     sig_params.push("uint3 tpg_v [[threads_per_threadgroup]]".to_owned());
-    if has_reduce && sgs > 1 {
+    let is_warp_domain = matches!(spec.domain, TileDomain::WarpRowParallel { .. });
+    if has_reduce && sgs > 1 && !is_warp_domain {
         sig_params.push("uint sg [[simdgroup_index_in_threadgroup]]".to_owned());
         sig_params.push("uint lane [[thread_index_in_simdgroup]]".to_owned());
     }
@@ -109,7 +110,7 @@ pub fn emit_tile_program_metal(
     let _ = writeln!(out, "    const uint tpg = tpg_v.x;");
     let _ = writeln!(out, "    const int _tpg = int(tpg);");
     let _ = writeln!(out, "    (void)kThreads; (void)_tpg;");
-    if has_reduce && sgs > 1 {
+    if has_reduce && sgs > 1 && !is_warp_domain {
         let _ = writeln!(out, "    constexpr uint kSgs = {sgs}u;");
         let _ = writeln!(
             out,
@@ -124,6 +125,8 @@ pub fn emit_tile_program_metal(
         scalar_names: &scalar_names,
         threads: threads as usize,
         sgs: sgs as usize,
+        is_warp_domain,
+        is_element_domain: matches!(spec.domain, TileDomain::ElementParallel { .. }),
         need_trailing_barrier,
     };
 
@@ -135,6 +138,16 @@ pub fn emit_tile_program_metal(
                 let _ = writeln!(out, "    if (row >= int({rows_m})) return;");
             }
             ctx.emit_row_or_group_body(out, width, fast_vec);
+        }
+        TileDomain::WarpRowParallel { rows, width } => {
+            let _ = writeln!(out, "    const int warp = tid_i >> 5;");
+            let _ = writeln!(out, "    const int lane = tid_i & 31;");
+            let _ = writeln!(out, "    const int row = int(tgid.x) * (_tpg >> 5) + warp;");
+            if !matches!(rows, IndexExpr::GridRows) {
+                let rows_m = ctx.emit_index(rows);
+                let _ = writeln!(out, "    if (row >= int({rows_m})) return;");
+            }
+            ctx.emit_row_or_group_body(out, width, 1);
         }
         TileDomain::GroupRowParallel {
             rows,
@@ -172,6 +185,8 @@ struct MetalLowerCtx<'a> {
     scalar_names: &'a BTreeSet<String>,
     threads: usize,
     sgs: usize,
+    is_warp_domain: bool,
+    is_element_domain: bool,
     need_trailing_barrier: bool,
 }
 
@@ -370,7 +385,7 @@ impl MetalLowerCtx<'_> {
                     TileStmt::Let { expr, .. } | TileStmt::Assign { expr, .. } => {
                         extract_reductions(expr, &mut extracted, &mut red_id)
                     }
-                    TileStmt::Store { value, .. } => {
+                    TileStmt::Store { value, .. } | TileStmt::StoreScalar { value, .. } => {
                         extract_reductions(value, &mut extracted, &mut red_id)
                     }
                     TileStmt::ForUnroll { .. } => TileExpr::ConstF32(0.0),
@@ -390,7 +405,7 @@ impl MetalLowerCtx<'_> {
                     ex.inner.collect_vars(&mut needed_vars);
                 }
                 for st in pre_stmts {
-                    if matches!(st, TileStmt::Store { .. }) {
+                    if matches!(st, TileStmt::Store { .. } | TileStmt::StoreScalar { .. }) {
                         collect_stmt_vars(st, &mut needed_vars);
                     }
                 }
@@ -411,9 +426,14 @@ impl MetalLowerCtx<'_> {
                     }
                 }
 
+                let (m_init, m_step) = if self.is_warp_domain {
+                    ("lane", "32")
+                } else {
+                    ("tid_i", "_tpg")
+                };
                 let _ = writeln!(
                     out,
-                    "{indent}for (int {iter_var} = tid_i; {iter_var} < {loop_limit}; {iter_var} += _tpg) {{"
+                    "{indent}for (int {iter_var} = {m_init}; {iter_var} < {loop_limit}; {iter_var} += {m_step}) {{"
                 );
                 let inner_ind = format!("{indent}    ");
                 self.emit_rematerialized_vars(
@@ -428,7 +448,7 @@ impl MetalLowerCtx<'_> {
                 );
                 for st in pre_stmts {
                     let should_emit = match st {
-                        TileStmt::Store { .. } => true,
+                        TileStmt::Store { .. } | TileStmt::StoreScalar { .. } => true,
                         TileStmt::Let { name, .. } | TileStmt::Assign { name, .. } => {
                             needed_vars.contains(name)
                         }
@@ -490,6 +510,8 @@ impl MetalLowerCtx<'_> {
                             let _ = writeln!(out, "{indent}{name} += {rhs_m};");
                         }
                     }
+                } else if let TileStmt::StoreScalar { buf, index, op, .. } = red_stmt {
+                    self.emit_store_scalar_stmt(out, indent, buf, index, &rewritten_red_expr, *op);
                 }
             } else {
                 let seg_stmts = &self.spec.stmts[seg_start..seg_end];
@@ -502,9 +524,14 @@ impl MetalLowerCtx<'_> {
                         needed_vars.remove(name);
                     }
                 }
+                let (m_init, m_step) = if self.is_warp_domain {
+                    ("lane", "32")
+                } else {
+                    ("tid_i", "_tpg")
+                };
                 let _ = writeln!(
                     out,
-                    "{indent}for (int {iter_var} = tid_i; {iter_var} < {loop_limit}; {iter_var} += _tpg) {{"
+                    "{indent}for (int {iter_var} = {m_init}; {iter_var} < {loop_limit}; {iter_var} += {m_step}) {{"
                 );
                 let inner_ind = format!("{indent}    ");
                 self.emit_rematerialized_vars(
@@ -799,6 +826,26 @@ impl MetalLowerCtx<'_> {
                     vec_idx_expr,
                 );
             }
+            TileStmt::StoreScalar {
+                buf,
+                index,
+                value,
+                op,
+            } => {
+                let mut extracted = Vec::new();
+                let rewritten = extract_reductions(value, &mut extracted, red_id);
+                for ex in &extracted {
+                    let _ = writeln!(
+                        out,
+                        "{indent}float _acc_{} = {};",
+                        ex.id,
+                        reduce_identity(ex.kind)
+                    );
+                    self.emit_reduce_accum(out, indent, ex, vec_elems, vec_idx_expr);
+                    self.emit_reduce_finalize(out, indent, ex, width_f_expr);
+                }
+                self.emit_store_scalar_stmt(out, indent, buf, index, &rewritten, *op);
+            }
             TileStmt::ForUnroll { var, bound, body } => {
                 let bound_m = self.emit_index(bound);
                 let _ = writeln!(
@@ -1082,7 +1129,7 @@ impl MetalLowerCtx<'_> {
             TileReduceKind::Min => "simd_min",
         };
         let _ = writeln!(out, "{indent}{acc} = {simd_fn}({acc});");
-        if self.sgs > 1 {
+        if self.sgs > 1 && !self.is_warp_domain {
             let identity = reduce_identity(ex.kind);
             let _ = writeln!(out, "{indent}if (lane == 0u) {{ tile_tg[sg] = {acc}; }}");
             let _ = writeln!(
@@ -1117,12 +1164,80 @@ impl MetalLowerCtx<'_> {
         }
     }
 
+    fn emit_store_scalar_stmt(
+        &self,
+        out: &mut String,
+        indent: &str,
+        buf: &str,
+        index: &IndexExpr,
+        value: &TileExpr,
+        op: TileStoreOp,
+    ) {
+        let Some((_, enc, _, _)) = self.spec.buffer_param(buf) else {
+            return;
+        };
+        let idx_m = self.emit_index(index);
+        let m_ty = enc.metal_storage_type();
+        let guard = if self.is_element_domain {
+            None
+        } else if self.is_warp_domain {
+            Some("lane == 0")
+        } else {
+            Some("tid_i == 0")
+        };
+        let inner_ind = if let Some(cond) = guard {
+            let _ = writeln!(out, "{indent}if ({cond}) {{");
+            format!("{indent}    ")
+        } else {
+            indent.to_owned()
+        };
+        let rhs_m = self.emit_scalar_expr(value);
+        let target = format!("{buf}[ulong({idx_m})]");
+        match op {
+            TileStoreOp::Assign => {
+                let _ = writeln!(out, "{inner_ind}{target} = {m_ty}({rhs_m});");
+            }
+            TileStoreOp::AddAssign => {
+                if enc == QuantEncoding::F32 {
+                    let _ = writeln!(out, "{inner_ind}{target} += {rhs_m};");
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "{inner_ind}{target} = {m_ty}(float({target}) + ({rhs_m}));"
+                    );
+                }
+            }
+        }
+        if guard.is_some() {
+            let _ = writeln!(out, "{indent}}}");
+        }
+    }
+
     fn emit_scalar_expr(&self, expr: &TileExpr) -> String {
         match expr {
             TileExpr::LoadScalar { buf, index } => {
                 let idx_m = self.emit_index(index);
                 format!("float({buf}[ulong({idx_m})])")
             }
+            TileExpr::LoadScalarOpt {
+                buf,
+                index,
+                default,
+            } => {
+                let idx_m = self.emit_index(index);
+                let def = self.emit_scalar_expr(default);
+                format!("((({buf}) != nullptr) ? float({buf}[ulong({idx_m})]) : ({def}))")
+            }
+            TileExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => format!(
+                "((({}) != 0.0f) ? ({}) : ({}))",
+                self.emit_scalar_expr(cond),
+                self.emit_scalar_expr(then_val),
+                self.emit_scalar_expr(else_val)
+            ),
             TileExpr::Param(name) => {
                 if self.scalar_names.contains(name) {
                     format!("float(p.{name})")
@@ -1178,6 +1293,30 @@ impl MetalLowerCtx<'_> {
                 let idx_m = self.emit_index_with_elem(index, &elem_m);
                 format!("float({buf}[ulong({idx_m})])")
             }
+            TileExpr::LoadScalarOpt {
+                buf,
+                index,
+                default,
+            } => {
+                let elem_m = if vec_elems == 1 {
+                    vec_idx_expr.to_owned()
+                } else {
+                    format!("(({vec_idx_expr}) * {vec_elems} + ({j_expr}))")
+                };
+                let idx_m = self.emit_index_with_elem(index, &elem_m);
+                let def = self.emit_elem_expr(default, j_expr, vec_elems, vec_idx_expr);
+                format!("((({buf}) != nullptr) ? float({buf}[ulong({idx_m})]) : ({def}))")
+            }
+            TileExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => format!(
+                "((({}) != 0.0f) ? ({}) : ({}))",
+                self.emit_elem_expr(cond, j_expr, vec_elems, vec_idx_expr),
+                self.emit_elem_expr(then_val, j_expr, vec_elems, vec_idx_expr),
+                self.emit_elem_expr(else_val, j_expr, vec_elems, vec_idx_expr)
+            ),
             TileExpr::Param(name) => {
                 if self.scalar_names.contains(name) {
                     format!("float(p.{name})")
@@ -1234,6 +1373,10 @@ impl MetalLowerCtx<'_> {
             IndexExpr::Group => "long(group)".to_owned(),
             IndexExpr::Elem => format!("long({elem_m})"),
             IndexExpr::LoopVar(name) => format!("long({name})"),
+            IndexExpr::LoadInt { buf, index } => {
+                let idx_m = self.emit_index_with_elem(index, elem_m);
+                format!("long({buf}[ulong({idx_m})])")
+            }
             IndexExpr::Add(a, b) => format!(
                 "({} + {})",
                 self.emit_index_with_elem(a, elem_m),
@@ -1277,6 +1420,10 @@ impl MetalLowerCtx<'_> {
             IndexExpr::Group => "long(group)".to_owned(),
             IndexExpr::Elem => "0l".to_owned(),
             IndexExpr::LoopVar(_) => format!("{loop_val}l"),
+            IndexExpr::LoadInt { buf, index } => {
+                let idx_m = self.emit_index_with_loop_const(index, loop_val);
+                format!("long({buf}[ulong({idx_m})])")
+            }
             IndexExpr::Add(a, b) => format!(
                 "({} + {})",
                 self.emit_index_with_loop_const(a, loop_val),
@@ -1355,6 +1502,24 @@ fn extract_reductions(
             b: Box::new(extract_reductions(b, out, next_id)),
             c: Box::new(extract_reductions(c, out, next_id)),
         },
+        TileExpr::LoadScalarOpt {
+            buf,
+            index,
+            default,
+        } => TileExpr::LoadScalarOpt {
+            buf: buf.clone(),
+            index: index.clone(),
+            default: Box::new(extract_reductions(default, out, next_id)),
+        },
+        TileExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => TileExpr::Select {
+            cond: Box::new(extract_reductions(cond, out, next_id)),
+            then_val: Box::new(extract_reductions(then_val, out, next_id)),
+            else_val: Box::new(extract_reductions(else_val, out, next_id)),
+        },
         other => other.clone(),
     }
 }
@@ -1383,6 +1548,8 @@ fn emit_unary_msl(op: TileUnaryOp, x: &str) -> String {
         TileUnaryOp::Silu => format!("(({x}) / (1.0f + exp(-({x}))))"),
         TileUnaryOp::Tanh => format!("tanh({x})"),
         TileUnaryOp::GeluTanh => format!("gelu_tanh_f32({x})"),
+        TileUnaryOp::GeluErf => format!("gelu_erf_f32({x})"),
+        TileUnaryOp::Log => format!("log({x})"),
         TileUnaryOp::Relu2 => format!("relu2_f32({x})"),
         TileUnaryOp::Sign => format!("sign_f32({x})"),
         TileUnaryOp::RoundTo(QuantEncoding::Bf16) => format!("float(bfloat({x}))"),
@@ -1424,7 +1591,9 @@ fn format_msl_f32(v: f32) -> String {
 fn stmt_contains_reduction(stmt: &TileStmt) -> bool {
     match stmt {
         TileStmt::Let { expr, .. } | TileStmt::Assign { expr, .. } => expr.contains_reduction(),
-        TileStmt::Store { value, .. } => value.contains_reduction(),
+        TileStmt::Store { value, .. } | TileStmt::StoreScalar { value, .. } => {
+            value.contains_reduction()
+        }
         TileStmt::ForUnroll { body, .. } => body.iter().any(stmt_contains_reduction),
     }
 }
@@ -1436,7 +1605,9 @@ fn collect_stmt_vars(stmt: &TileStmt, out: &mut BTreeSet<String>) {
             out.insert(name.clone());
             expr.collect_vars(out);
         }
-        TileStmt::Store { value, .. } => value.collect_vars(out),
+        TileStmt::Store { value, .. } | TileStmt::StoreScalar { value, .. } => {
+            value.collect_vars(out);
+        }
         TileStmt::ForUnroll { body, .. } => {
             for s in body {
                 collect_stmt_vars(s, out);
@@ -1448,13 +1619,13 @@ fn collect_stmt_vars(stmt: &TileStmt, out: &mut BTreeSet<String>) {
 fn stmt_defined_or_mutated_var(stmt: &TileStmt) -> Option<&str> {
     match stmt {
         TileStmt::Let { name, .. } | TileStmt::Assign { name, .. } => Some(name.as_str()),
-        TileStmt::Store { .. } | TileStmt::ForUnroll { .. } => None,
+        TileStmt::Store { .. } | TileStmt::StoreScalar { .. } | TileStmt::ForUnroll { .. } => None,
     }
 }
 
 fn body_has_store(body: &[TileStmt]) -> bool {
     body.iter().any(|s| match s {
-        TileStmt::Store { .. } => true,
+        TileStmt::Store { .. } | TileStmt::StoreScalar { .. } => true,
         TileStmt::ForUnroll { body: inner, .. } => body_has_store(inner),
         _ => false,
     })
@@ -1464,6 +1635,6 @@ fn body_mutates_any(body: &[TileStmt], vars: &BTreeSet<String>) -> bool {
     body.iter().any(|s| match s {
         TileStmt::Assign { name, .. } | TileStmt::Let { name, .. } => vars.contains(name),
         TileStmt::ForUnroll { body: inner, .. } => body_mutates_any(inner, vars),
-        TileStmt::Store { .. } => false,
+        TileStmt::Store { .. } | TileStmt::StoreScalar { .. } => false,
     })
 }

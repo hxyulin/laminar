@@ -827,6 +827,7 @@ fn emit_header(out: &mut String, program: &KernelProgram) {
          static inline float sigmoid_f32(float x) {{ return 1.0f / (1.0f + exp(-x)); }}\n\
          static inline float silu_f32(float x) {{ return x * sigmoid_f32(x); }}\n\
          static inline float gelu_tanh_f32(float x) {{ return 0.5f * x * (1.0f + tanh(0.7978845608028654f * (x + 0.044715f * x * x * x))); }}\n\
+         static inline float gelu_erf_f32(float x) {{ const float a = abs(x) * 0.70710678118654752f; const float t = 1.0f / (1.0f + 0.3275911f * a); const float poly = (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t; const float e = 1.0f - poly * exp(-a * a); return 0.5f * x * (1.0f + ((x < 0.0f) ? -e : e)); }}\n\
          static inline float relu2_f32(float x) {{ const float r = max(x, 0.0f); return r * r; }}\n\
          static inline float sign_f32(float x) {{ return (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f); }}\n\
          static inline float softplus_f32(float x) {{ return (x > 20.0f) ? x : log(1.0f + exp(x)); }}\n\

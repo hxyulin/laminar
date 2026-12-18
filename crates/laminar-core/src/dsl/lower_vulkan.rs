@@ -4598,6 +4598,10 @@ fn emit_tile_program_vulkan(
             IndexExpr::Group => "grp".to_owned(),
             IndexExpr::Elem => elem_name.to_owned(),
             IndexExpr::LoopVar(n) => sanitize_glsl_ident(n),
+            IndexExpr::LoadInt { buf, index } => {
+                let sb = sanitize_glsl_ident(buf);
+                format!("int({sb}[{}])", glsl_idx(index, scalars, elem_name))
+            }
             IndexExpr::Add(a, b) => format!(
                 "({} + {})",
                 glsl_idx(a, scalars, elem_name),
@@ -4635,10 +4639,25 @@ fn emit_tile_program_vulkan(
                     glsl_idx(base, scalars, elem_name)
                 )
             }
-            TileExpr::LoadScalar { buf, index } => {
+            TileExpr::LoadScalar { buf, index }
+            | TileExpr::LoadScalarOpt {
+                buf,
+                index,
+                default: _,
+            } => {
                 let sb = sanitize_glsl_ident(buf);
                 format!("{sb}[{}]", glsl_idx(index, scalars, elem_name))
             }
+            TileExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => format!(
+                "(({}) != 0.0 ? ({}) : ({}))",
+                glsl_expr(cond, scalars, elem_name),
+                glsl_expr(then_val, scalars, elem_name),
+                glsl_expr(else_val, scalars, elem_name)
+            ),
             TileExpr::Param(n) => {
                 let s = sanitize_glsl_ident(n);
                 if scalars.contains(n) {
@@ -4667,11 +4686,12 @@ fn emit_tile_program_vulkan(
                     TileUnaryOp::Sigmoid => format!("(1.0 / (1.0 + exp(-({x}))))"),
                     TileUnaryOp::Silu => format!("(({x}) / (1.0 + exp(-({x}))))"),
                     TileUnaryOp::Tanh => format!("tanh({x})"),
-                    TileUnaryOp::GeluTanh => {
+                    TileUnaryOp::GeluTanh | TileUnaryOp::GeluErf => {
                         format!(
                             "(0.5 * ({x}) * (1.0 + tanh(0.79788456 * (({x}) + 0.044715 * ({x}) * ({x}) * ({x})))))"
                         )
                     }
+                    TileUnaryOp::Log => format!("log({x})"),
                     TileUnaryOp::Relu2 => format!("(max(({x}), 0.0) * max(({x}), 0.0))"),
                     TileUnaryOp::Sign => format!("sign({x})"),
                     TileUnaryOp::RoundTo(_) => x,
@@ -4742,7 +4762,7 @@ fn emit_tile_program_vulkan(
     let has_red = spec.has_reduction();
 
     let (extent_expr, stride_expr) = match &spec.domain {
-        TileDomain::RowParallel { rows, width } => {
+        TileDomain::RowParallel { rows, width } | TileDomain::WarpRowParallel { rows, width } => {
             let _ = writeln!(out, "    int row = int(gl_WorkGroupID.x);");
             if !matches!(rows, IndexExpr::GridRows) {
                 let _ = writeln!(
@@ -4842,6 +4862,26 @@ fn emit_tile_program_vulkan(
                         }
                     }
                 }
+                TileStmt::StoreScalar {
+                    buf,
+                    index,
+                    value,
+                    op,
+                } => {
+                    let sb = sanitize_glsl_ident(buf);
+                    let idx = glsl_idx(index, scalars, elem_var);
+                    let rhs = glsl_expr(value, scalars, elem_var);
+                    match op {
+                        TileStoreOp::Assign => {
+                            let _ =
+                                writeln!(out, "{indent}if (tid == 0) {{ {sb}[{idx}] = {rhs}; }}");
+                        }
+                        TileStoreOp::AddAssign => {
+                            let _ =
+                                writeln!(out, "{indent}if (tid == 0) {{ {sb}[{idx}] += {rhs}; }}");
+                        }
+                    }
+                }
                 TileStmt::ForUnroll { var, bound, body } => {
                     let sv = sanitize_glsl_ident(var);
                     let b = glsl_idx(bound, scalars, elem_var);
@@ -4873,7 +4913,9 @@ fn emit_tile_program_vulkan(
                 TileStmt::Let { expr, .. } | TileStmt::Assign { expr, .. } => {
                     expr.contains_reduction()
                 }
-                TileStmt::Store { value, .. } => value.contains_reduction(),
+                TileStmt::Store { value, .. } | TileStmt::StoreScalar { value, .. } => {
+                    value.contains_reduction()
+                }
                 TileStmt::ForUnroll { .. } => false,
             };
             if has_r {
@@ -4882,7 +4924,9 @@ fn emit_tile_program_vulkan(
                     TileStmt::Let { expr, .. } | TileStmt::Assign { expr, .. } => {
                         extract_vk_reds(expr, &mut reds, &mut red_id)
                     }
-                    TileStmt::Store { value, .. } => extract_vk_reds(value, &mut reds, &mut red_id),
+                    TileStmt::Store { value, .. } | TileStmt::StoreScalar { value, .. } => {
+                        extract_vk_reds(value, &mut reds, &mut red_id)
+                    }
                     TileStmt::ForUnroll { .. } => TileExpr::ConstF32(0.0),
                 };
                 for (id, kind, _, _) in &reds {

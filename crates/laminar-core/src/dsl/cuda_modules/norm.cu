@@ -120,22 +120,7 @@ __device__ void store_bf16x4(__nv_bfloat16* p, const float (&v)[kVec]) {
 
 }  // namespace
 
-// Weighted RMSNorm of BF16 rows. MLX rounds the normalized value to BF16
-// before the weight multiply because the Metal kernel's T is bfloat.
-extern "C" __global__ void __launch_bounds__(kRowThreads)
-rms_norm_bf16_2304(const __nv_bfloat16* x, const __nv_bfloat16* weight, __nv_bfloat16* out, float eps) {
-    const size_t offset = size_t(blockIdx.x) * kHidden + threadIdx.x * kVec;
-    float v[kVec];
-    load_bf16x4(x + offset, v);
-    const float scale = inv_rms(row_sum_squares(v), kHidden, eps);
-    float w[kVec];
-    load_bf16x4(weight + threadIdx.x * kVec, w);
-#pragma unroll
-    for (int i = 0; i < kVec; ++i) {
-        v[i] = __bfloat162float(__float2bfloat16(v[i] * scale)) * w[i];
-    }
-    store_bf16x4(out + offset, v);
-}
+// `rms_norm_bf16_2304` is emitted declaratively from Laminar TileProgram IR in `cuda_modules/mod.rs`.
 
 // Fused weighted RMSNorm -> MXFP8 / NVFP4 quantization for 2304-wide BF16 rows. Rounds each
 // normalized value to BF16 first (optionally storing `out` if non-null), then quantizes
@@ -219,35 +204,8 @@ rms_norm_quant_bf16_2304(const __nv_bfloat16* x, const __nv_bfloat16* __restrict
     }
 }
 
-// Unweighted RMSNorm of BF16 rows, written as F32: `unweighted_rms_norm(x.astype(float32))`.
-extern "C" __global__ void __launch_bounds__(kRowThreads)
-unweighted_rms_norm_bf16_f32_2304(const __nv_bfloat16* x, float* out, float eps) {
-    pdl_trigger();
-    pdl_wait();
-    const size_t offset = size_t(blockIdx.x) * kHidden + threadIdx.x * kVec;
-    float v[kVec];
-    load_bf16x4(x + offset, v);
-    const float scale = inv_rms(row_sum_squares(v), kHidden, eps);
-    *reinterpret_cast<float4*>(out + offset) =
-        make_float4(v[0] * scale, v[1] * scale, v[2] * scale, v[3] * scale);
-}
-
-// Unweighted RMSNorm of BF16 rows, computed in F32 and stored as BF16 for non-invariant
-// prefill inter-layer block/bank states.
-extern "C" __global__ void __launch_bounds__(kRowThreads)
-unweighted_rms_norm_bf16_bf16_2304(const __nv_bfloat16* x, __nv_bfloat16* out, float eps) {
-    pdl_trigger();
-    pdl_wait();
-    const size_t offset = size_t(blockIdx.x) * kHidden + threadIdx.x * kVec;
-    float v[kVec];
-    load_bf16x4(x + offset, v);
-    const float scale = inv_rms(row_sum_squares(v), kHidden, eps);
-#pragma unroll
-    for (int i = 0; i < kVec; ++i) {
-        v[i] *= scale;
-    }
-    store_bf16x4(out + offset, v);
-}
+// `unweighted_rms_norm_bf16_f32_2304` and `unweighted_rms_norm_bf16_bf16_2304` are emitted
+// declaratively from Laminar TileProgram IR in `cuda_modules/mod.rs`.
 
 // ---------------------------------------------------------------------------
 // Fused multi-row attention post-processing kernels. They keep MLX's summation

@@ -820,160 +820,54 @@ kernel qwen4_hc_down_fp8_rows<N: dim = 1>(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_hc_mix` migrated from Siphon CUDA into Laminar stdlib.")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_hc_mix<N: dim = 1>(
-    weight up_logits: Tensor<[N], bf16>,
-    weight hyper_normed: Tensor<[N], bf16>,
-    out mixed: Tensor<[N], bf16>,
+#[doc("Composable TileProgram Qwen 4 hyper-connection sigmoid-weighted stream mix (exact 6-arg ABI, 128-bit vectorized).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
+#[occupancy(min_blocks = 4, max_spills = 0)]
+kernel qwen4_hc_mix(
+    weight up_logits: bf16,
+    weight hyper_normed: bf16,
+    out mixed: bf16,
     param rows: i32,
     param hidden: i32,
     param hc_count: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4;
-    using namespace siphon_qwen4_hc;
-    const int r = blockIdx.x;
-    if (r >= rows) return;
-    pdl_trigger();
-    const uint64_t row_base = static_cast<uint64_t>(r) * hc_count * hidden;
-    const float inv_hc = 1.0f / static_cast<float>(hc_count);
-    if ((hidden & 7) == 0) {
-        const int vec8 = hidden >> 3;
-        const int v = blockIdx.y * blockDim.x + threadIdx.x;
-        if (v >= vec8) return;
-        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        for (int s = 0; s < hc_count; ++s) {
-            const uint64_t s_off = row_base + static_cast<uint64_t>(s) * hidden;
-            const uint4 uq = reinterpret_cast<const uint4*>(up_logits + s_off)[v];
-            const uint4 hq = reinterpret_cast<const uint4*>(hyper_normed + s_off)[v];
-            acc[0] = fmaf(sigmoidf_fast(bf16_lo(uq.x)), bf16_lo(hq.x), acc[0]);
-            acc[1] = fmaf(sigmoidf_fast(bf16_hi(uq.x)), bf16_hi(hq.x), acc[1]);
-            acc[2] = fmaf(sigmoidf_fast(bf16_lo(uq.y)), bf16_lo(hq.y), acc[2]);
-            acc[3] = fmaf(sigmoidf_fast(bf16_hi(uq.y)), bf16_hi(hq.y), acc[3]);
-            acc[4] = fmaf(sigmoidf_fast(bf16_lo(uq.z)), bf16_lo(hq.z), acc[4]);
-            acc[5] = fmaf(sigmoidf_fast(bf16_hi(uq.z)), bf16_hi(hq.z), acc[5]);
-            acc[6] = fmaf(sigmoidf_fast(bf16_lo(uq.w)), bf16_lo(hq.w), acc[6]);
-            acc[7] = fmaf(sigmoidf_fast(bf16_hi(uq.w)), bf16_hi(hq.w), acc[7]);
+    tile_program rows(rows = rows, width = hidden) {
+        let inv_hc = 1.0 / hc_count;
+        let mut acc = 0.0;
+        for s in 0..hc_count {
+            let u = load_tile(up_logits, (row * hc_count + s) * hidden);
+            let h = load_tile(hyper_normed, (row * hc_count + s) * hidden);
+            acc += sigmoid(u) * h;
         }
-        auto pack = [](float a, float b) -> uint32_t {
-            const __nv_bfloat16 lo = f32_to_bf16(a);
-            const __nv_bfloat16 hi = f32_to_bf16(b);
-            const uint16_t lo_u = *reinterpret_cast<const uint16_t*>(&lo);
-            const uint16_t hi_u = *reinterpret_cast<const uint16_t*>(&hi);
-            return static_cast<uint32_t>(lo_u) | (static_cast<uint32_t>(hi_u) << 16);
-        };
-        uint4 res;
-        res.x = pack(acc[0] * inv_hc, acc[1] * inv_hc);
-        res.y = pack(acc[2] * inv_hc, acc[3] * inv_hc);
-        res.z = pack(acc[4] * inv_hc, acc[5] * inv_hc);
-        res.w = pack(acc[6] * inv_hc, acc[7] * inv_hc);
-        reinterpret_cast<uint4*>(mixed + static_cast<uint64_t>(r) * hidden)[v] = res;
-        return;
-    }
-    const int d = blockIdx.y * blockDim.x + threadIdx.x;
-    if (d >= hidden) return;
-    float acc = 0.0f;
-    for (int s = 0; s < hc_count; ++s) {
-        const uint64_t off = row_base + static_cast<uint64_t>(s) * hidden + d;
-        const float w = sigmoidf_fast(bf16_to_f32(up_logits[off]));
-        acc = fmaf(w, bf16_to_f32(hyper_normed[off]), acc);
-    }
-    mixed[static_cast<uint64_t>(r) * hidden + d] = f32_to_bf16(acc * inv_hc);"#;
+        store_tile(mixed, row * hidden, acc * inv_hc);
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_hc_mix_from_hyper` migrated from Siphon CUDA into Laminar stdlib.")]
-#[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_hc_mix_from_hyper<N: dim = 1>(
-    weight up_logits: Tensor<[N], bf16>,
-    weight hyper: Tensor<[N], bf16>,
-    weight norm_w: Tensor<[N], bf16>,
-    weight inv_rms: Tensor<[N], f32>,
-    out mixed: Tensor<[N], bf16>,
+#[doc("Composable TileProgram Qwen 4 hyper-connection fused RMSNorm1p + stream mix (exact 9-arg ABI, 128-bit vectorized).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
+#[occupancy(min_blocks = 4, max_spills = 0)]
+kernel qwen4_hc_mix_from_hyper(
+    weight up_logits: bf16,
+    weight hyper: bf16,
+    weight norm_w: bf16,
+    weight inv_rms: f32,
+    out mixed: bf16,
     param rows: i32,
     param hidden: i32,
     param hc_count: i32,
     param weight_len: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4;
-    using namespace siphon_qwen4_hc;
-    const int r = blockIdx.x;
-    if (r >= rows) return;
-    pdl_trigger();
-    const uint64_t row_base = static_cast<uint64_t>(r) * hc_count * hidden;
-    const float inv_hc = 1.0f / static_cast<float>(hc_count);
-    const int vec8 = hidden >> 3;
-    const int v = blockIdx.y * blockDim.x + threadIdx.x;
-    if (v >= vec8) return;
-    auto norm1 = [](float hv, float wv, float ir) -> float {
-        return bf16_to_f32(f32_to_bf16(hv * ir * (1.0f + wv)));
-    };
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    for (int s = 0; s < hc_count; ++s) {
-        const uint64_t s_off = row_base + static_cast<uint64_t>(s) * hidden;
-        const int w_base = static_cast<int>((static_cast<uint64_t>(s) * hidden) % weight_len);
-        const float ir = inv_rms[static_cast<uint64_t>(r) * hc_count + s];
-        const uint4 uq = reinterpret_cast<const uint4*>(up_logits + s_off)[v];
-        const uint4 hq = reinterpret_cast<const uint4*>(hyper + s_off)[v];
-        const uint4 wq = reinterpret_cast<const uint4*>(norm_w + w_base)[v];
-        acc[0] = fmaf(sigmoidf_fast(bf16_lo(uq.x)), norm1(bf16_lo(hq.x), bf16_lo(wq.x), ir), acc[0]);
-        acc[1] = fmaf(sigmoidf_fast(bf16_hi(uq.x)), norm1(bf16_hi(hq.x), bf16_hi(wq.x), ir), acc[1]);
-        acc[2] = fmaf(sigmoidf_fast(bf16_lo(uq.y)), norm1(bf16_lo(hq.y), bf16_lo(wq.y), ir), acc[2]);
-        acc[3] = fmaf(sigmoidf_fast(bf16_hi(uq.y)), norm1(bf16_hi(hq.y), bf16_hi(wq.y), ir), acc[3]);
-        acc[4] = fmaf(sigmoidf_fast(bf16_lo(uq.z)), norm1(bf16_lo(hq.z), bf16_lo(wq.z), ir), acc[4]);
-        acc[5] = fmaf(sigmoidf_fast(bf16_hi(uq.z)), norm1(bf16_hi(hq.z), bf16_hi(wq.z), ir), acc[5]);
-        acc[6] = fmaf(sigmoidf_fast(bf16_lo(uq.w)), norm1(bf16_lo(hq.w), bf16_lo(wq.w), ir), acc[6]);
-        acc[7] = fmaf(sigmoidf_fast(bf16_hi(uq.w)), norm1(bf16_hi(hq.w), bf16_hi(wq.w), ir), acc[7]);
-    }
-    auto pack = [](float a, float b) -> uint32_t {
-        const __nv_bfloat16 lo = f32_to_bf16(a);
-        const __nv_bfloat16 hi = f32_to_bf16(b);
-        const uint16_t lo_u = *reinterpret_cast<const uint16_t*>(&lo);
-        const uint16_t hi_u = *reinterpret_cast<const uint16_t*>(&hi);
-        return static_cast<uint32_t>(lo_u) | (static_cast<uint32_t>(hi_u) << 16);
-    };
-    uint4 res;
-    res.x = pack(acc[0] * inv_hc, acc[1] * inv_hc);
-    res.y = pack(acc[2] * inv_hc, acc[3] * inv_hc);
-    res.z = pack(acc[4] * inv_hc, acc[5] * inv_hc);
-    res.w = pack(acc[6] * inv_hc, acc[7] * inv_hc);
-    reinterpret_cast<uint4*>(mixed + static_cast<uint64_t>(r) * hidden)[v] = res;"#;
+    tile_program rows(rows = rows, width = hidden) {
+        let inv_hc = 1.0 / hc_count;
+        let mut acc = 0.0;
+        for s in 0..hc_count {
+            let u = load_tile(up_logits, (row * hc_count + s) * hidden);
+            let h = load_tile(hyper, (row * hc_count + s) * hidden);
+            let w = load_tile(norm_w, (s * hidden) % weight_len);
+            let ir = load_scalar(inv_rms, row * hc_count + s);
+            acc += sigmoid(u) * round_to(bf16, h * ir * (1.0 + w));
+        }
+        store_tile(mixed, row * hidden, acc * inv_hc);
     }
 }
 
@@ -1667,267 +1561,117 @@ kernel qwen4_ple_gate(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_ple_dilated_conv_add` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable Scan IR Qwen 4 PLE dilated causal conv1d + gated residual add (K=4, dilation=3, exact 7-arg ABI).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_ple_dilated_conv_add<N: dim = 1>(
-    out hidden_states: Tensor<[N], bf16>,
-    weight gated_value: Tensor<[N], bf16>,
-    weight x_normed: Tensor<[N], bf16>,
-    weight weight: Tensor<[N], bf16>,
-    out conv_state: Tensor<[N], bf16>,
+kernel qwen4_ple_dilated_conv_add(
+    out hidden_states: bf16,
+    weight gated_value: bf16,
+    weight x_normed: bf16,
+    weight weight: bf16,
+    out conv_state: bf16,
     param rows: i32,
     param channels: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4;
-    using namespace siphon_qwen4_hc;
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= channels) return;
-
-    const float w0 = bf16_to_f32(weight[c * 4 + 0]);
-    const float w1 = bf16_to_f32(weight[c * 4 + 1]);
-    const float w2 = bf16_to_f32(weight[c * 4 + 2]);
-    const float w3 = bf16_to_f32(weight[c * 4 + 3]);
-
-    float s[9];
-#pragma unroll
-    for (int i = 0; i < 9; ++i) {
-        s[i] = bf16_to_f32(conv_state[static_cast<uint64_t>(i) * channels + c]);
-    }
-
-    for (int r = 0; r < rows; ++r) {
-        const uint64_t off = static_cast<uint64_t>(r) * channels + c;
-        const float x_cur = bf16_to_f32(x_normed[off]);
-        // Dilation = 3: taps at t-9 (s[0]), t-6 (s[3]), t-3 (s[6]), t (x_cur).
-        const float acc = fmaf(w0, s[0], fmaf(w1, s[3], fmaf(w2, s[6], w3 * x_cur)));
-        const float conv_out = siluf(acc);
-        const float h_in = bf16_to_f32(hidden_states[off]);
-        const float gv = bf16_to_f32(gated_value[off]);
-        hidden_states[off] = f32_to_bf16(h_in + gv + conv_out);
-
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            s[i] = s[i + 1];
+    scan causal_conv1d(
+        kernel_size = 4,
+        dilation = 3,
+        nominal_channels = 8192,
+        channels = channels,
+        rows = rows,
+        input = x_normed,
+        weight = weight,
+        state = conv_state,
+        output = hidden_states,
+    ) {
+        epilogue {
+            load_scalar(hidden_states, elem) + load_scalar(gated_value, elem) + silu(acc)
         }
-        s[8] = x_cur;
-    }
-
-#pragma unroll
-    for (int i = 0; i < 9; ++i) {
-        conv_state[static_cast<uint64_t>(i) * channels + c] = f32_to_bf16(s[i]);
-    }"#;
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_ple_dilated_conv_add_parallel` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable Scan IR Qwen 4 PLE parallel dilated causal conv1d + gated residual add (K=4, dilation=3, exact 7-arg ABI).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_ple_dilated_conv_add_parallel<N: dim = 1>(
-    out hidden_states: Tensor<[N], bf16>,
-    weight gated_value: Tensor<[N], bf16>,
-    weight x_normed: Tensor<[N], bf16>,
-    weight weight: Tensor<[N], bf16>,
-    weight conv_state: Tensor<[N], bf16>,
+kernel qwen4_ple_dilated_conv_add_parallel(
+    out hidden_states: bf16,
+    weight gated_value: bf16,
+    weight x_normed: bf16,
+    weight weight: bf16,
+    weight conv_state: bf16,
     param rows: i32,
     param channels: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4;
-    using namespace siphon_qwen4_hc;
-    constexpr int kRowsPerBlock = 8;
-    const int r_base = static_cast<int>(blockIdx.x) * kRowsPerBlock;
-    const int c = static_cast<int>(blockIdx.y) * static_cast<int>(blockDim.x) +
-                  static_cast<int>(threadIdx.x);
-    if (c >= channels) return;
-
-    const float w0 = bf16_to_f32(weight[c * 4 + 0]);
-    const float w1 = bf16_to_f32(weight[c * 4 + 1]);
-    const float w2 = bf16_to_f32(weight[c * 4 + 2]);
-    const float w3 = bf16_to_f32(weight[c * 4 + 3]);
-
-    auto tap = [&](int idx) -> float {
-        if (idx < 0) {
-            return bf16_to_f32(conv_state[static_cast<uint64_t>(idx + 9) * channels + c]);
+    scan causal_conv1d(
+        mode = parallel(8),
+        kernel_size = 4,
+        dilation = 3,
+        nominal_channels = 8192,
+        channels = channels,
+        rows = rows,
+        input = x_normed,
+        weight = weight,
+        state = conv_state,
+        output = hidden_states,
+    ) {
+        epilogue {
+            load_scalar(hidden_states, elem) + load_scalar(gated_value, elem) + silu(acc)
         }
-        return bf16_to_f32(x_normed[static_cast<uint64_t>(idx) * channels + c]);
-    };
-
-    const int r_end = min(rows, r_base + kRowsPerBlock);
-    for (int r = r_base; r < r_end; ++r) {
-        const uint64_t off = static_cast<uint64_t>(r) * channels + c;
-        const float x_cur = bf16_to_f32(x_normed[off]);
-        const float acc = fmaf(w0, tap(r - 9), fmaf(w1, tap(r - 6), fmaf(w2, tap(r - 3), w3 * x_cur)));
-        const float conv_out = siluf(acc);
-        const float h_in = bf16_to_f32(hidden_states[off]);
-        const float gv = bf16_to_f32(gated_value[off]);
-        hidden_states[off] = f32_to_bf16(h_in + gv + conv_out);
-    }"#;
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_ple_dilated_conv_update_state` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable Scan IR Qwen 4 PLE dilated conv1d state update (K=4, dilation=3, exact 4-arg ABI).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_ple_dilated_conv_update_state<N: dim = 1>(
-    weight x_normed: Tensor<[N], bf16>,
-    out conv_state: Tensor<[N], bf16>,
+kernel qwen4_ple_dilated_conv_update_state(
+    weight x_normed: bf16,
+    out conv_state: bf16,
     param rows: i32,
     param channels: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4;
-    using namespace siphon_qwen4_hc;
-    const int c = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
-                  static_cast<int>(threadIdx.x);
-    if (c >= channels) return;
-
-    __nv_bfloat16 s[9];
-#pragma unroll
-    for (int t = 0; t < 9; ++t) {
-        const int src = rows - 9 + t;
-        s[t] = src < 0 ? conv_state[static_cast<uint64_t>(src + 9) * channels + c]
-                       : x_normed[static_cast<uint64_t>(src) * channels + c];
-    }
-#pragma unroll
-    for (int t = 0; t < 9; ++t) {
-        conv_state[static_cast<uint64_t>(t) * channels + c] = s[t];
-    }"#;
-    }
+    scan causal_conv1d(
+        mode = update_state,
+        kernel_size = 4,
+        dilation = 3,
+        nominal_channels = 8192,
+        channels = channels,
+        rows = rows,
+        input = x_normed,
+        state = conv_state,
+    ) {}
 }
 
-#[doc("Qwen 4 kernel `qwen4_ple_dilated_conv_add_verify` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable Scan IR Qwen 4 PLE verify dilated causal conv1d + history recording (K=4, dilation=3, exact 9-arg ABI).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_ple_dilated_conv_add_verify<N: dim = 1>(
-    out hidden_states: Tensor<[N], bf16>,
-    weight gated_value: Tensor<[N], bf16>,
-    weight x_normed: Tensor<[N], bf16>,
-    weight weight: Tensor<[N], bf16>,
-    weight conv_in: Tensor<[N], bf16>,
-    out conv_hist: Tensor<[N], bf16>,
-    act branch_parent_ptr: Tensor<[N], i32>,
+kernel qwen4_ple_dilated_conv_add_verify(
+    out hidden_states: bf16,
+    weight gated_value: bf16,
+    weight x_normed: bf16,
+    weight weight: bf16,
+    weight conv_in: bf16,
+    out conv_hist: bf16,
+    act branch_parent_ptr: i32,
     param rows: i32,
     param channels: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4;
-    using namespace siphon_qwen4_hc;
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= channels) return;
-
-    const float w0 = bf16_to_f32(weight[c * 4 + 0]);
-    const float w1 = bf16_to_f32(weight[c * 4 + 1]);
-    const float w2 = bf16_to_f32(weight[c * 4 + 2]);
-    const float w3 = bf16_to_f32(weight[c * 4 + 3]);
-
-    const int bp = (branch_parent_ptr != nullptr) ? branch_parent_ptr[0] : (rows - 2);
-    const bool has_branch = (bp >= 0 && bp < rows - 2);
-    float s[9];
-    float s_bp[9];
-#pragma unroll
-    for (int i = 0; i < 9; ++i) {
-        s[i] = bf16_to_f32(conv_in[static_cast<uint64_t>(i) * channels + c]);
-    }
-
-    const uint64_t stride = 9ull * channels;
-    for (int r = 0; r < rows; ++r) {
-        if (has_branch && r == rows - 1) {
-#pragma unroll
-            for (int i = 0; i < 9; ++i) {
-                s[i] = s_bp[i];
-            }
+    scan causal_conv1d(
+        mode = verify_history,
+        kernel_size = 4,
+        dilation = 3,
+        nominal_channels = 8192,
+        channels = channels,
+        rows = rows,
+        input = x_normed,
+        weight = weight,
+        state = conv_in,
+        hist = conv_hist,
+        output = hidden_states,
+        branch_parent = branch_parent_ptr,
+    ) {
+        epilogue {
+            load_scalar(hidden_states, elem) + load_scalar(gated_value, elem) + silu(acc)
         }
-        const uint64_t off = static_cast<uint64_t>(r) * channels + c;
-        const float x_cur = bf16_to_f32(x_normed[off]);
-        const float acc = fmaf(w0, s[0], fmaf(w1, s[3], fmaf(w2, s[6], w3 * x_cur)));
-        const float conv_out = siluf(acc);
-        const float h_in = bf16_to_f32(hidden_states[off]);
-        const float gv = bf16_to_f32(gated_value[off]);
-        hidden_states[off] = f32_to_bf16(h_in + gv + conv_out);
-
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            s[i] = s[i + 1];
-        }
-        s[8] = x_cur;
-        if (has_branch && r == bp) {
-#pragma unroll
-            for (int i = 0; i < 9; ++i) {
-                s_bp[i] = s[i];
-            }
-        }
-
-        __nv_bfloat16* dst = conv_hist + static_cast<uint64_t>(r) * stride;
-#pragma unroll
-        for (int i = 0; i < 9; ++i) {
-            dst[static_cast<uint64_t>(i) * channels + c] = f32_to_bf16(s[i]);
-        }
-    }"#;
     }
 }
 
@@ -2087,67 +1831,35 @@ kernel qwen4_ple_update_hist_batch<N: dim = 1>(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_ple_dilated_conv_add_batch` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable Scan IR Qwen 4 PLE batched indirect dilated causal conv1d + add (K=4, dilation=3, exact 8-arg ABI).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_ple_dilated_conv_add_batch<N: dim = 1>(
-    out hidden_states: Tensor<[N], bf16>,
-    weight gated_value: Tensor<[N], bf16>,
-    weight x_normed: Tensor<[N], bf16>,
-    weight weight: Tensor<[N], bf16>,
-    weight conv_ptrs: Tensor<[N], u64>,
-    weight slot_ids: Tensor<[N], i32>,
+kernel qwen4_ple_dilated_conv_add_batch(
+    out hidden_states: bf16,
+    weight gated_value: bf16,
+    weight x_normed: bf16,
+    weight weight: bf16,
+    weight conv_ptrs: u64,
+    weight slot_ids: i32,
     param batch: i32,
     param channels: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4;
-    using namespace siphon_qwen4_hc;
-    const int r = static_cast<int>(blockIdx.x);
-    const int c = static_cast<int>(blockIdx.y) * static_cast<int>(blockDim.x) +
-                  static_cast<int>(threadIdx.x);
-    if (r >= batch || c >= channels) return;
-
-    const float w0 = bf16_to_f32(weight[c * 4 + 0]);
-    const float w1 = bf16_to_f32(weight[c * 4 + 1]);
-    const float w2 = bf16_to_f32(weight[c * 4 + 2]);
-    const float w3 = bf16_to_f32(weight[c * 4 + 3]);
-
-    __nv_bfloat16* conv_state = reinterpret_cast<__nv_bfloat16*>(conv_ptrs[slot_ids[r]]);
-    float s[9];
-#pragma unroll
-    for (int i = 0; i < 9; ++i) {
-        s[i] = bf16_to_f32(conv_state[static_cast<uint64_t>(i) * channels + c]);
-    }
-    const uint64_t off = static_cast<uint64_t>(r) * channels + c;
-    const float x_cur = bf16_to_f32(x_normed[off]);
-    const float acc = fmaf(w0, s[0], fmaf(w1, s[3], fmaf(w2, s[6], w3 * x_cur)));
-    const float conv_out = siluf(acc);
-    const float h_in = bf16_to_f32(hidden_states[off]);
-    const float gv = bf16_to_f32(gated_value[off]);
-    hidden_states[off] = f32_to_bf16(h_in + gv + conv_out);
-
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        conv_state[static_cast<uint64_t>(i) * channels + c] = f32_to_bf16(s[i + 1]);
-    }
-    conv_state[8 * static_cast<uint64_t>(channels) + c] = f32_to_bf16(x_cur);"#;
+    scan causal_conv1d(
+        mode = batch_indirect(x),
+        kernel_size = 4,
+        dilation = 3,
+        nominal_channels = 8192,
+        channels = channels,
+        batch = batch,
+        input = x_normed,
+        weight = weight,
+        ptrs = conv_ptrs,
+        slot_ids = slot_ids,
+        output = hidden_states,
+    ) {
+        epilogue {
+            load_scalar(hidden_states, elem) + load_scalar(gated_value, elem) + silu(acc)
+        }
     }
 }
 
@@ -2287,72 +1999,39 @@ kernel qwen4_ple_gather_bf16_batch_verify<N: dim = 1>(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_ple_dilated_conv_add_batch_verify` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable Scan IR Qwen 4 PLE batched verify dilated causal conv1d + add (K=4, dilation=3, exact 10-arg ABI).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_ple_dilated_conv_add_batch_verify<N: dim = 1>(
-    out hidden_states: Tensor<[N], bf16>,
-    weight gated_value: Tensor<[N], bf16>,
-    weight x_normed: Tensor<[N], bf16>,
-    weight weight: Tensor<[N], bf16>,
-    weight conv_ptrs: Tensor<[N], u64>,
-    weight slot_ids: Tensor<[N], i32>,
-    out x_hist: Tensor<[N], bf16>,
+kernel qwen4_ple_dilated_conv_add_batch_verify(
+    out hidden_states: bf16,
+    weight gated_value: bf16,
+    weight x_normed: bf16,
+    weight weight: bf16,
+    weight conv_ptrs: u64,
+    weight slot_ids: i32,
+    out x_hist: bf16,
     param batch: i32,
     param w: i32,
     param channels: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4;
-    using namespace siphon_qwen4_hc;
-    const int b = static_cast<int>(blockIdx.x);
-    const int c = static_cast<int>(blockIdx.y) * static_cast<int>(blockDim.x) +
-                  static_cast<int>(threadIdx.x);
-    if (b >= batch || c >= channels) return;
-
-    const float w0 = bf16_to_f32(weight[c * 4 + 0]);
-    const float w1 = bf16_to_f32(weight[c * 4 + 1]);
-    const float w2 = bf16_to_f32(weight[c * 4 + 2]);
-    const float w3 = bf16_to_f32(weight[c * 4 + 3]);
-
-    const __nv_bfloat16* conv_state = reinterpret_cast<const __nv_bfloat16*>(conv_ptrs[slot_ids[b]]);
-    float s[9];
-#pragma unroll
-    for (int i = 0; i < 9; ++i) {
-        s[i] = bf16_to_f32(conv_state[static_cast<uint64_t>(i) * channels + c]);
-    }
-    for (int j = 0; j < w; ++j) {
-        const uint64_t off = static_cast<uint64_t>(b * w + j) * channels + c;
-        const __nv_bfloat16 x_bf = x_normed[off];
-        x_hist[off] = x_bf;
-        const float x_cur = bf16_to_f32(x_bf);
-        const float acc = fmaf(w0, s[0], fmaf(w1, s[3], fmaf(w2, s[6], w3 * x_cur)));
-        const float conv_out = siluf(acc);
-        const float h_in = bf16_to_f32(hidden_states[off]);
-        const float gv = bf16_to_f32(gated_value[off]);
-        hidden_states[off] = f32_to_bf16(h_in + gv + conv_out);
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            s[i] = s[i + 1];
+    scan causal_conv1d(
+        mode = batch_verify_indirect(x),
+        kernel_size = 4,
+        dilation = 3,
+        nominal_channels = 8192,
+        channels = channels,
+        batch = batch,
+        window = w,
+        input = x_normed,
+        weight = weight,
+        ptrs = conv_ptrs,
+        slot_ids = slot_ids,
+        hist = x_hist,
+        output = hidden_states,
+    ) {
+        epilogue {
+            load_scalar(hidden_states, elem) + load_scalar(gated_value, elem) + silu(acc)
         }
-        s[8] = x_cur;
-    }"#;
     }
 }
 

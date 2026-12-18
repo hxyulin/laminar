@@ -907,6 +907,12 @@ fn emit_grouped_moe_down_combine_cuda(
         "            ",
     );
 
+    if use_evict {
+        let _ = writeln!(
+            out,
+            "    const uint64_t pol = siphon_dsl::evict_first_policy();\n    (void)pol;"
+        );
+    }
     let _ = writeln!(
         out,
         "    if (d >= hidden) return;\n\
@@ -1084,6 +1090,10 @@ fn emit_tiled_gemm_cuda(
 // =============================================================================
 
 /// Renders a scalar [`TileExpr`] epilogue DAG into a CUDA C++ `float` expression.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Lowers all TileExpr epilogue variants including optional loads and ternary selects to CUDA."
+)]
 pub(crate) fn emit_cuda_epilogue_expr(
     expr: &TileExpr,
     acc_map: &BTreeMap<&str, &str>,
@@ -1112,6 +1122,34 @@ pub(crate) fn emit_cuda_epilogue_expr(
                 |c| c.cuda_decode_scalar(&raw),
             )
         }
+        TileExpr::LoadScalarOpt {
+            buf,
+            index,
+            default,
+        } => {
+            let idx = emit_cuda_index_expr(index, row_c, group_c, elem_c);
+            let enc = buf_encs
+                .get(buf.as_str())
+                .copied()
+                .unwrap_or(QuantEncoding::F32);
+            let raw = format!("{buf}[{idx}]");
+            let loaded = FormatCodec::for_encoding(enc).map_or_else(
+                || format!("static_cast<float>({raw})"),
+                |c| c.cuda_decode_scalar(&raw),
+            );
+            let def = emit_cuda_epilogue_expr(default, acc_map, buf_encs, row_c, group_c, elem_c);
+            format!("(({buf} != nullptr) ? ({loaded}) : ({def}))")
+        }
+        TileExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            let c = emit_cuda_epilogue_expr(cond, acc_map, buf_encs, row_c, group_c, elem_c);
+            let t = emit_cuda_epilogue_expr(then_val, acc_map, buf_encs, row_c, group_c, elem_c);
+            let e = emit_cuda_epilogue_expr(else_val, acc_map, buf_encs, row_c, group_c, elem_c);
+            format!("((({c}) != 0.0f) ? ({t}) : ({e}))")
+        }
         TileExpr::ConstF32(v) => format_cuda_f32(*v),
         TileExpr::ConstI32(v) => format!("{v}.0f"),
         TileExpr::Unary { op, operand } => {
@@ -1126,6 +1164,10 @@ pub(crate) fn emit_cuda_epilogue_expr(
                 TileUnaryOp::Silu => format!("siphon_dsl::siluf({a})"),
                 TileUnaryOp::Tanh => format!("tanhf({a})"),
                 TileUnaryOp::GeluTanh => format!("siphon_dsl::gelu_tanh_f32({a})"),
+                TileUnaryOp::GeluErf => {
+                    format!("(0.5f * ({a}) * (1.0f + erff(({a}) * 0.70710678118654752f)))")
+                }
+                TileUnaryOp::Log => format!("__logf({a})"),
                 TileUnaryOp::Relu2 => format!("siphon_dsl::relu2_f32({a})"),
                 TileUnaryOp::Sign => format!("siphon_dsl::sign_f32({a})"),
                 TileUnaryOp::RoundTo(QuantEncoding::Bf16) => {
@@ -1176,6 +1218,10 @@ fn emit_cuda_index_expr(idx: &IndexExpr, row_c: &str, group_c: &str, elem_c: &st
         IndexExpr::Row => format!("static_cast<int64_t>({row_c})"),
         IndexExpr::Group => format!("static_cast<int64_t>({group_c})"),
         IndexExpr::Elem => format!("static_cast<int64_t>({elem_c})"),
+        IndexExpr::LoadInt { buf, index } => {
+            let i = emit_cuda_index_expr(index, row_c, group_c, elem_c);
+            format!("static_cast<int64_t>({buf}[{i}])")
+        }
         IndexExpr::Add(a, b) => format!(
             "({} + {})",
             emit_cuda_index_expr(a, row_c, group_c, elem_c),

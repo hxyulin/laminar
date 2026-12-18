@@ -581,7 +581,7 @@ pub fn synthesize_tile_program_memory_model(
                         emit_reduce_sync_ops(region, need_trailing, out);
                     }
                 }
-                TileStmt::Store { value, .. } => {
+                TileStmt::Store { value, .. } | TileStmt::StoreScalar { value, .. } => {
                     if value.contains_reduction() {
                         emit_reduce_sync_ops(region, need_trailing, out);
                     }
@@ -603,7 +603,13 @@ pub fn synthesize_tile_program_memory_model(
     let mut m = CtaMemoryModel::new();
     let threads = block_threads.max(32);
     let warps = (threads.div_ceil(32)) as usize;
-    if !spec.has_reduction() || warps <= 1 {
+    if !spec.has_reduction()
+        || warps <= 1
+        || matches!(
+            spec.domain,
+            crate::dsl::tile_ir::TileDomain::WarpRowParallel { .. }
+        )
+    {
         return (m, Vec::new());
     }
     let tile_smem = m.add_region("tile_smem", 0, warps * 4);

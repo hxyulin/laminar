@@ -277,7 +277,7 @@ impl ArgRole {
         } else {
             matches!(
                 self,
-                Self::ReadOnlyWeight | Self::ActivationIn | Self::Output
+                Self::ReadOnlyWeight | Self::ActivationIn | Self::Output | Self::Metadata
             )
         }
     }

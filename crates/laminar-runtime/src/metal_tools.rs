@@ -852,7 +852,8 @@ fn build_synthetic_metal_launch(
                         let n_elems = match &tp.domain {
                             TileDomain::ElementParallel { .. } => total_elems,
                             TileDomain::GroupRowParallel { .. }
-                            | TileDomain::RowParallel { .. } => rows * groups * width,
+                            | TileDomain::RowParallel { .. }
+                            | TileDomain::WarpRowParallel { .. } => rows * groups * width,
                         };
                         let buf_bytes = (n_elems * elem_bytes).max(256);
                         let mut buf = rt.alloc_buffer(buf_bytes)?;
@@ -934,6 +935,9 @@ fn build_synthetic_metal_launch(
             }
             let dyn_grid = match &tp.domain {
                 TileDomain::RowParallel { .. } => [rows as u32, 1, 1],
+                TileDomain::WarpRowParallel { .. } => {
+                    [(rows as u32).div_ceil((block[0] / 32).max(1)).max(1), 1, 1]
+                }
                 TileDomain::GroupRowParallel { .. } => [rows as u32, groups as u32, 1],
                 TileDomain::ElementParallel { .. } => [
                     (total_elems as u32).div_ceil(block[0].max(32) * 4).max(1),

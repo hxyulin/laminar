@@ -337,84 +337,7 @@ fn emit_8bit_mma_body(
 
     let vec16_a = !spec.trans_a;
     let vec16_b = spec.trans_b;
-
-    let _ = writeln!(
-        out,
-        "    auto load_stage = [&](int s, int k0) {{\n\
-                 constexpr int kVecA = (kBm * kBk) / 16;\n\
-                 constexpr int kVecB = (kBn * kBk) / 16;"
-    );
-    if vec16_a {
-        let _ = writeln!(
-            out,
-            "        for (int idx = tid; idx < kVecA; idx += kThreads) {{\n\
-                         const int row = (idx * 16) / kBk;\n\
-                         const int col = (idx * 16) % kBk;\n\
-                         const int gm = tile_m0 + row;\n\
-                         const int gk = k0 + col;\n\
-                         uint4* dst = reinterpret_cast<uint4*>(&smem_a[s][row * kSmemStride + col]);\n\
-                         if (gm < {m_name} && gk + 16 <= {k_name}) {{\n\
-                             *dst = *reinterpret_cast<const uint4*>(&{a_name}[static_cast<size_t>(gm) * static_cast<size_t>({k_name}) + static_cast<size_t>(gk)]);\n\
-                         }} else {{\n\
-                             {elem_ty} tmp[16];\n\
-         #pragma unroll\n\
-                             for (int q = 0; q < 16; ++q) {{\n\
-                                 const int gkq = gk + q;\n\
-                                 tmp[q] = (gm < {m_name} && gkq < {k_name}) ? {a_name}[static_cast<size_t>(gm) * static_cast<size_t>({k_name}) + static_cast<size_t>(gkq)] : static_cast<{elem_ty}>(0);\n\
-                             }}\n\
-                             *dst = *reinterpret_cast<const uint4*>(tmp);\n\
-                         }}\n\
-                     }}"
-        );
-    } else {
-        let _ = writeln!(
-            out,
-            "        for (int idx = tid; idx < kBm * kBk; idx += kThreads) {{\n\
-                         const int row = idx / kBk;\n\
-                         const int col = idx % kBk;\n\
-                         const int gm = tile_m0 + row;\n\
-                         const int gk = k0 + col;\n\
-                         smem_a[s][row * kSmemStride + col] = (gm < {m_name} && gk < {k_name}) ? {load_a_elem} : static_cast<{elem_ty}>(0);\n\
-                     }}"
-        );
-    }
-    if vec16_b {
-        let _ = writeln!(
-            out,
-            "        for (int idx = tid; idx < kVecB; idx += kThreads) {{\n\
-                         const int row = (idx * 16) / kBk;\n\
-                         const int col = (idx * 16) % kBk;\n\
-                         const int gn = tile_n0 + row;\n\
-                         const int gk = k0 + col;\n\
-                         uint4* dst = reinterpret_cast<uint4*>(&smem_b[s][row * kSmemStride + col]);\n\
-                         if (gn < {n_name} && gk + 16 <= {k_name}) {{\n\
-                             *dst = *reinterpret_cast<const uint4*>(&{b_name}[static_cast<size_t>(gn) * static_cast<size_t>({k_name}) + static_cast<size_t>(gk)]);\n\
-                         }} else {{\n\
-                             {elem_ty} tmp[16];\n\
-         #pragma unroll\n\
-                             for (int q = 0; q < 16; ++q) {{\n\
-                                 const int gkq = gk + q;\n\
-                                 tmp[q] = (gn < {n_name} && gkq < {k_name}) ? {b_name}[static_cast<size_t>(gn) * static_cast<size_t>({k_name}) + static_cast<size_t>(gkq)] : static_cast<{elem_ty}>(0);\n\
-                             }}\n\
-                             *dst = *reinterpret_cast<const uint4*>(tmp);\n\
-                         }}\n\
-                     }}"
-        );
-    } else {
-        let _ = writeln!(
-            out,
-            "        for (int idx = tid; idx < kBn * kBk; idx += kThreads) {{\n\
-                         const int row = idx / kBk;\n\
-                         const int col = idx % kBk;\n\
-                         const int gn = tile_n0 + row;\n\
-                         const int gk = k0 + col;\n\
-                         smem_b[s][row * kSmemStride + col] = (gn < {n_name} && gk < {k_name}) ? {load_b_elem} : static_cast<{elem_ty}>(0);\n\
-                     }}"
-        );
-    }
-    let _ = writeln!(out, "    }};");
-
-    // K-loop with double/multi-stage buffer ping-pong and barrier-epoch safety.
+    let use_cp_async_pipe = vec16_a && vec16_b && sched.stages >= 2;
     let mma_asm = if is_int8_tc {
         "asm volatile(\n\
                      \"mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 \"\n\
@@ -431,42 +354,238 @@ fn emit_8bit_mma_body(
                        \"r\"(b0), \"r\"(b1));"
     };
 
-    let _ = writeln!(
-        out,
-        "    const int num_k_tiles = ({k_name} + kBk - 1) / kBk;\n\
-             for (int kt = 0; kt < num_k_tiles; ++kt) {{\n\
-                 const int st = kt % kStages;\n\
-                 load_stage(st, kt * kBk);\n\
-                 __syncthreads();\n\
-                 if (warp_active) {{\n\
-         #pragma unroll\n\
-                     for (int kc = 0; kc < kKChunks; ++kc) {{\n\
-                         const int k_off = kc * 32 + t * 4;\n\
-                         uint32_t a_frag[kMIters][4];\n\
-         #pragma unroll\n\
-                         for (int mi = 0; mi < kMIters; ++mi) {{\n\
-                             const int r0 = warp_m0 + mi * 16 + g;\n\
-                             const int r1 = r0 + 8;\n\
-                             a_frag[mi][0] = *reinterpret_cast<const uint32_t*>(&smem_a[st][r0 * kSmemStride + k_off]);\n\
-                             a_frag[mi][1] = *reinterpret_cast<const uint32_t*>(&smem_a[st][r1 * kSmemStride + k_off]);\n\
-                             a_frag[mi][2] = *reinterpret_cast<const uint32_t*>(&smem_a[st][r0 * kSmemStride + k_off + 16]);\n\
-                             a_frag[mi][3] = *reinterpret_cast<const uint32_t*>(&smem_a[st][r1 * kSmemStride + k_off + 16]);\n\
+    if use_cp_async_pipe {
+        let _ = writeln!(
+            out,
+            "    const int num_k_tiles = ({k_name} + kBk - 1) / kBk;\n\
+                 if (num_k_tiles <= 0) return;\n\
+                 const bool k_aligned16 = (({k_name} & 15) == 0);\n\
+                 auto load_stage_async = [&](int s, int k0) {{\n\
+                     constexpr int kVecA = (kBm * kBk) / 16;\n\
+                     constexpr int kVecB = (kBn * kBk) / 16;\n\
+             #pragma unroll\n\
+                     for (int idx = tid; idx < kVecA; idx += kThreads) {{\n\
+                         const int row = (idx * 16) / kBk;\n\
+                         const int col = (idx * 16) % kBk;\n\
+                         const int gm = tile_m0 + row;\n\
+                         const int gk = k0 + col;\n\
+                         const bool valid = (gm < {m_name}) && (gk + 16 <= {k_name});\n\
+                         const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(&smem_a[s][row * kSmemStride + col]));\n\
+                         const {elem_ty}* src = valid ? (&{a_name}[static_cast<size_t>(gm) * static_cast<size_t>({k_name}) + static_cast<size_t>(gk)]) : {a_name};\n\
+                         const int sz = valid ? 16 : 0;\n\
+                         asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16, %2;\" : : \"r\"(dst), \"l\"(src), \"r\"(sz) : \"memory\");\n\
+                     }}\n\
+             #pragma unroll\n\
+                     for (int idx = tid; idx < kVecB; idx += kThreads) {{\n\
+                         const int row = (idx * 16) / kBk;\n\
+                         const int col = (idx * 16) % kBk;\n\
+                         const int gn = tile_n0 + row;\n\
+                         const int gk = k0 + col;\n\
+                         const bool valid = (gn < {n_name}) && (gk + 16 <= {k_name});\n\
+                         const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(&smem_b[s][row * kSmemStride + col]));\n\
+                         const {elem_ty}* src = valid ? (&{b_name}[static_cast<size_t>(gn) * static_cast<size_t>({k_name}) + static_cast<size_t>(gk)]) : {b_name};\n\
+                         const int sz = valid ? 16 : 0;\n\
+                         asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16, %2;\" : : \"r\"(dst), \"l\"(src), \"r\"(sz) : \"memory\");\n\
+                     }}\n\
+                     asm volatile(\"cp.async.commit_group;\" ::: \"memory\");\n\
+                 }};\n\
+                 if (k_aligned16) {{\n\
+                     load_stage_async(0, 0);\n\
+                     int st = 0;\n\
+                     for (int kt = 0; kt < num_k_tiles; ++kt) {{\n\
+                         if (kt + 1 < num_k_tiles) {{\n\
+                             load_stage_async((st + 1) % kStages, (kt + 1) * kBk);\n\
+                             asm volatile(\"cp.async.wait_group 1;\" ::: \"memory\");\n\
+                         }} else {{\n\
+                             asm volatile(\"cp.async.wait_group 0;\" ::: \"memory\");\n\
                          }}\n\
-         #pragma unroll\n\
-                         for (int ni = 0; ni < kNIters; ++ni) {{\n\
-                             const int bn_row = warp_n0 + ni * 8 + g;\n\
-                             const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&smem_b[st][bn_row * kSmemStride + k_off]);\n\
-                             const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&smem_b[st][bn_row * kSmemStride + k_off + 16]);\n\
-         #pragma unroll\n\
+                         __syncthreads();\n\
+                         if (warp_active) {{\n\
+             #pragma unroll\n\
+                             for (int kc = 0; kc < kKChunks; ++kc) {{\n\
+                                 const int k_off = kc * 32 + t * 4;\n\
+                                 uint32_t a_frag[kMIters][4];\n\
+             #pragma unroll\n\
+                                 for (int mi = 0; mi < kMIters; ++mi) {{\n\
+                                     const int r0 = warp_m0 + mi * 16 + g;\n\
+                                     const int r1 = r0 + 8;\n\
+                                     a_frag[mi][0] = *reinterpret_cast<const uint32_t*>(&smem_a[st][r0 * kSmemStride + k_off]);\n\
+                                     a_frag[mi][1] = *reinterpret_cast<const uint32_t*>(&smem_a[st][r1 * kSmemStride + k_off]);\n\
+                                     a_frag[mi][2] = *reinterpret_cast<const uint32_t*>(&smem_a[st][r0 * kSmemStride + k_off + 16]);\n\
+                                     a_frag[mi][3] = *reinterpret_cast<const uint32_t*>(&smem_a[st][r1 * kSmemStride + k_off + 16]);\n\
+                                 }}\n\
+             #pragma unroll\n\
+                                 for (int ni = 0; ni < kNIters; ++ni) {{\n\
+                                     const int bn_row = warp_n0 + ni * 8 + g;\n\
+                                     const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&smem_b[st][bn_row * kSmemStride + k_off]);\n\
+                                     const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&smem_b[st][bn_row * kSmemStride + k_off + 16]);\n\
+             #pragma unroll\n\
+                                     for (int mi = 0; mi < kMIters; ++mi) {{\n\
+                                         {mma_asm}\n\
+                                     }}\n\
+                                 }}\n\
+                             }}\n\
+                         }}\n\
+                         __syncthreads();\n\
+                         st = (st + 1) % kStages;\n\
+                     }}\n\
+                 }} else {{\n\
+                     for (int kt = 0; kt < num_k_tiles; ++kt) {{\n\
+                         const int k0 = kt * kBk;\n\
+                         for (int idx = tid; idx < kBm * kBk; idx += kThreads) {{\n\
+                             const int row = idx / kBk, col = idx % kBk;\n\
+                             const int gm = tile_m0 + row, gk = k0 + col;\n\
+                             smem_a[0][row * kSmemStride + col] = (gm < {m_name} && gk < {k_name}) ? {load_a_elem} : static_cast<{elem_ty}>(0);\n\
+                         }}\n\
+                         for (int idx = tid; idx < kBn * kBk; idx += kThreads) {{\n\
+                             const int row = idx / kBk, col = idx % kBk;\n\
+                             const int gn = tile_n0 + row, gk = k0 + col;\n\
+                             smem_b[0][row * kSmemStride + col] = (gn < {n_name} && gk < {k_name}) ? {load_b_elem} : static_cast<{elem_ty}>(0);\n\
+                         }}\n\
+                         __syncthreads();\n\
+                         if (warp_active) {{\n\
+             #pragma unroll\n\
+                             for (int kc = 0; kc < kKChunks; ++kc) {{\n\
+                                 const int k_off = kc * 32 + t * 4;\n\
+                                 uint32_t a_frag[kMIters][4];\n\
+             #pragma unroll\n\
+                                 for (int mi = 0; mi < kMIters; ++mi) {{\n\
+                                     const int r0 = warp_m0 + mi * 16 + g;\n\
+                                     const int r1 = r0 + 8;\n\
+                                     a_frag[mi][0] = *reinterpret_cast<const uint32_t*>(&smem_a[0][r0 * kSmemStride + k_off]);\n\
+                                     a_frag[mi][1] = *reinterpret_cast<const uint32_t*>(&smem_a[0][r1 * kSmemStride + k_off]);\n\
+                                     a_frag[mi][2] = *reinterpret_cast<const uint32_t*>(&smem_a[0][r0 * kSmemStride + k_off + 16]);\n\
+                                     a_frag[mi][3] = *reinterpret_cast<const uint32_t*>(&smem_a[0][r1 * kSmemStride + k_off + 16]);\n\
+                                 }}\n\
+             #pragma unroll\n\
+                                 for (int ni = 0; ni < kNIters; ++ni) {{\n\
+                                     const int bn_row = warp_n0 + ni * 8 + g;\n\
+                                     const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&smem_b[0][bn_row * kSmemStride + k_off]);\n\
+                                     const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&smem_b[0][bn_row * kSmemStride + k_off + 16]);\n\
+             #pragma unroll\n\
+                                     for (int mi = 0; mi < kMIters; ++mi) {{\n\
+                                         {mma_asm}\n\
+                                     }}\n\
+                                 }}\n\
+                             }}\n\
+                         }}\n\
+                         __syncthreads();\n\
+                     }}\n\
+                 }}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "    auto load_stage = [&](int s, int k0) {{\n\
+                     constexpr int kVecA = (kBm * kBk) / 16;\n\
+                     constexpr int kVecB = (kBn * kBk) / 16;"
+        );
+        if vec16_a {
+            let _ = writeln!(
+                out,
+                "        for (int idx = tid; idx < kVecA; idx += kThreads) {{\n\
+                             const int row = (idx * 16) / kBk;\n\
+                             const int col = (idx * 16) % kBk;\n\
+                             const int gm = tile_m0 + row;\n\
+                             const int gk = k0 + col;\n\
+                             uint4* dst = reinterpret_cast<uint4*>(&smem_a[s][row * kSmemStride + col]);\n\
+                             if (gm < {m_name} && gk + 16 <= {k_name}) {{\n\
+                                 *dst = *reinterpret_cast<const uint4*>(&{a_name}[static_cast<size_t>(gm) * static_cast<size_t>({k_name}) + static_cast<size_t>(gk)]);\n\
+                             }} else {{\n\
+                                 {elem_ty} tmp[16];\n\
+             #pragma unroll\n\
+                                 for (int q = 0; q < 16; ++q) {{\n\
+                                     const int gkq = gk + q;\n\
+                                     tmp[q] = (gm < {m_name} && gkq < {k_name}) ? {a_name}[static_cast<size_t>(gm) * static_cast<size_t>({k_name}) + static_cast<size_t>(gkq)] : static_cast<{elem_ty}>(0);\n\
+                                 }}\n\
+                                 *dst = *reinterpret_cast<const uint4*>(tmp);\n\
+                             }}\n\
+                         }}"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "        for (int idx = tid; idx < kBm * kBk; idx += kThreads) {{\n\
+                             const int row = idx / kBk;\n\
+                             const int col = idx % kBk;\n\
+                             const int gm = tile_m0 + row;\n\
+                             const int gk = k0 + col;\n\
+                             smem_a[s][row * kSmemStride + col] = (gm < {m_name} && gk < {k_name}) ? {load_a_elem} : static_cast<{elem_ty}>(0);\n\
+                         }}"
+            );
+        }
+        if vec16_b {
+            let _ = writeln!(
+                out,
+                "        for (int idx = tid; idx < kVecB; idx += kThreads) {{\n\
+                             const int row = (idx * 16) / kBk;\n\
+                             const int col = (idx * 16) % kBk;\n\
+                             const int gn = tile_n0 + row;\n\
+                             const int gk = k0 + col;\n\
+                             uint4* dst = reinterpret_cast<uint4*>(&smem_b[s][row * kSmemStride + col]);\n\
+                             if (gn < {n_name} && gk + 16 <= {k_name}) {{\n\
+                                 *dst = *reinterpret_cast<const uint4*>(&{b_name}[static_cast<size_t>(gn) * static_cast<size_t>({k_name}) + static_cast<size_t>(gk)]);\n\
+                             }} else {{\n\
+                                 {elem_ty} tmp[16];\n\
+             #pragma unroll\n\
+                                 for (int q = 0; q < 16; ++q) {{\n\
+                                     const int gkq = gk + q;\n\
+                                     tmp[q] = (gn < {n_name} && gkq < {k_name}) ? {b_name}[static_cast<size_t>(gn) * static_cast<size_t>({k_name}) + static_cast<size_t>(gkq)] : static_cast<{elem_ty}>(0);\n\
+                                 }}\n\
+                                 *dst = *reinterpret_cast<const uint4*>(tmp);\n\
+                             }}\n\
+                         }}"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "        for (int idx = tid; idx < kBn * kBk; idx += kThreads) {{\n\
+                             const int row = idx / kBk;\n\
+                             const int col = idx % kBk;\n\
+                             const int gn = tile_n0 + row;\n\
+                             const int gk = k0 + col;\n\
+                             smem_b[s][row * kSmemStride + col] = (gn < {n_name} && gk < {k_name}) ? {load_b_elem} : static_cast<{elem_ty}>(0);\n\
+                         }}"
+            );
+        }
+        let _ = writeln!(out, "    }};");
+        let _ = writeln!(
+            out,
+            "    const int num_k_tiles = ({k_name} + kBk - 1) / kBk;\n\
+                 for (int kt = 0; kt < num_k_tiles; ++kt) {{\n\
+                     const int st = kt % kStages;\n\
+                     load_stage(st, kt * kBk);\n\
+                     __syncthreads();\n\
+                     if (warp_active) {{\n\
+             #pragma unroll\n\
+                         for (int kc = 0; kc < kKChunks; ++kc) {{\n\
+                             const int k_off = kc * 32 + t * 4;\n\
+                             uint32_t a_frag[kMIters][4];\n\
+             #pragma unroll\n\
                              for (int mi = 0; mi < kMIters; ++mi) {{\n\
-                                 {mma_asm}\n\
+                                 const int r0 = warp_m0 + mi * 16 + g;\n\
+                                 const int r1 = r0 + 8;\n\
+                                 a_frag[mi][0] = *reinterpret_cast<const uint32_t*>(&smem_a[st][r0 * kSmemStride + k_off]);\n\
+                                 a_frag[mi][1] = *reinterpret_cast<const uint32_t*>(&smem_a[st][r1 * kSmemStride + k_off]);\n\
+                                 a_frag[mi][2] = *reinterpret_cast<const uint32_t*>(&smem_a[st][r0 * kSmemStride + k_off + 16]);\n\
+                                 a_frag[mi][3] = *reinterpret_cast<const uint32_t*>(&smem_a[st][r1 * kSmemStride + k_off + 16]);\n\
+                             }}\n\
+             #pragma unroll\n\
+                             for (int ni = 0; ni < kNIters; ++ni) {{\n\
+                                 const int bn_row = warp_n0 + ni * 8 + g;\n\
+                                 const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&smem_b[st][bn_row * kSmemStride + k_off]);\n\
+                                 const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&smem_b[st][bn_row * kSmemStride + k_off + 16]);\n\
+             #pragma unroll\n\
+                                 for (int mi = 0; mi < kMIters; ++mi) {{\n\
+                                     {mma_asm}\n\
+                                 }}\n\
                              }}\n\
                          }}\n\
                      }}\n\
-                 }}\n\
-                 __syncthreads();\n\
-             }}"
-    );
+                     __syncthreads();\n\
+                 }}"
+        );
+    }
 
     emit_epilogue_store(
         out, spec, c_name, m_name, n_name, buf_encs, out_codec, false,

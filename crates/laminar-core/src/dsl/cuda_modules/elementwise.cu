@@ -60,27 +60,7 @@ embedding_bf16_2304(const int32_t* ids, const __nv_bfloat16* table, __nv_bfloat1
     *reinterpret_cast<uint4*>(out + size_t(blockIdx.x) * kHidden + col) = row;
 }
 
-// out = bf16(f32(attn) * sigmoid(f32(gate))), the end of `Attention._attend`, for n
-// elements, a multiple of 8. Each thread takes 8 consecutive elements per step.
-extern "C" __global__ void attention_gate_bf16(const __nv_bfloat16* attn,
-                                               const __nv_bfloat16* gate,
-                                               __nv_bfloat16* out, size_t n) {
-    pdl_trigger();
-    pdl_wait();
-    for (size_t v = grid_index(); v < n / kVec; v += grid_stride()) {
-        const uint4 a = reinterpret_cast<const uint4*>(attn)[v];
-        const uint4 g = reinterpret_cast<const uint4*>(gate)[v];
-        const auto* av = reinterpret_cast<const __nv_bfloat16*>(&a);
-        const auto* gv = reinterpret_cast<const __nv_bfloat16*>(&g);
-        uint4 o;
-        auto* ov = reinterpret_cast<__nv_bfloat16*>(&o);
-#pragma unroll
-        for (int i = 0; i < kVec; ++i) {
-            ov[i] = to_bf16(fmul(__bfloat162float(av[i]), mlx_sigmoid(__bfloat162float(gv[i]))));
-        }
-        reinterpret_cast<uint4*>(out)[v] = o;
-    }
-}
+// `attention_gate_bf16` is emitted declaratively from Laminar TileProgram IR in `cuda_modules/mod.rs`.
 
 // Fused `attention_gate_bf16` + dense FP8 activation quantization: computes
 // `y = bf16(f32(attn) * sigmoid(f32(gate)))` and immediately quantizes directly from
@@ -170,20 +150,7 @@ attention_gate_quant_mxfp8(const __nv_bfloat16* attn, const __nv_bfloat16* gate,
 }
 #endif
 
-// In-place x = bf16(f32(x) * tau) for rows at positions *start, *start + 1, ..., with
-// tau = 1 + alpha * log(max((position + 1) / n_floor, 1)) as `FullAttention` computes
-// it in F32. One block per row. __logf (hardware log2 times ln 2) agrees with Metal's
-// log for 96.5% of positions below 2^21, logf for 86.7%.
-extern "C" __global__ void log_scale_bf16(__nv_bfloat16* x, uint32_t row_width,
-                                          const uint32_t* start, float alpha, float n_floor) {
-    const float position = float(*start + blockIdx.x);
-    const float ratio = fmaxf(fdiv(fadd(position, 1.f), n_floor), 1.f);
-    const float tau = fadd(1.f, fmul(alpha, __logf(ratio)));
-    __nv_bfloat16* row = x + size_t(blockIdx.x) * row_width;
-    for (uint32_t c = threadIdx.x; c < row_width; c += blockDim.x) {
-        row[c] = to_bf16(fmul(__bfloat162float(row[c]), tau));
-    }
-}
+// `log_scale_bf16` is emitted declaratively from Laminar TileProgram IR in `cuda_modules/mod.rs`.
 
 // out[l, c] = tanh(f32(logits[l, c]) / cap) * cap for the first out_width of in_width
 // columns, dropping the padded vocabulary entries as `Model.__call__` does.

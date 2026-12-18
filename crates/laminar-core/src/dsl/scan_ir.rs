@@ -518,6 +518,22 @@ fn validate_scan_epilogue(
             );
             Ok(())
         }
+        TileExpr::LoadScalarOpt { buf, default, .. } => {
+            ensure!(
+                bufs.contains(buf.as_str()),
+                "scan epilogue references undeclared buffer `{buf}`"
+            );
+            validate_scan_epilogue(default, bufs, scalars, vars)
+        }
+        TileExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            validate_scan_epilogue(cond, bufs, scalars, vars)?;
+            validate_scan_epilogue(then_val, bufs, scalars, vars)?;
+            validate_scan_epilogue(else_val, bufs, scalars, vars)
+        }
         TileExpr::Param(p) => {
             ensure!(
                 scalars.contains(p.as_str()),

@@ -450,32 +450,15 @@ kernel qwen4_argmax_bf16<N: dim = 1>(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_add_i32` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable TileProgram Qwen 4 scalar i32 in-place increment (exact 2-arg ABI).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_add_i32<N: dim = 1>(
-    out ptr: Tensor<[N], i32>,
+kernel qwen4_add_i32(
+    out ptr: i32,
     param delta: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4_mtp;
-    ptr[0] += delta;"#;
+    tile_program elements(count = 1) {
+        store_scalar(ptr, 0, delta, +=);
     }
 }
 
@@ -1816,39 +1799,18 @@ kernel qwen4_lm_head_nvfp4_flashhead_logits_1row<N: dim = 1>(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_gather_bf16_rows` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable TileProgram Qwen 4 fixed-2048 BF16 row gather (exact 4-arg ABI, 128-bit vectorized).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gather_bf16_rows<N: dim = 1>(
-    weight src: Tensor<[N], bf16>,
-    weight row_ids: Tensor<[N], u32>,
-    out dst: Tensor<[N], bf16>,
+kernel qwen4_gather_bf16_rows(
+    weight src: bf16,
+    weight row_ids: u32,
+    out dst: bf16,
     param n: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4_mtp;
-    const int i = static_cast<int>(blockIdx.x);
-    if (i >= n) return;
-    const int tid = static_cast<int>(threadIdx.x);
-    const uint64_t r = static_cast<uint64_t>(row_ids[i]);
-    reinterpret_cast<uint4*>(dst + static_cast<uint64_t>(i) * 2048)[tid] =
-        reinterpret_cast<const uint4*>(src + r * 2048)[tid];"#;
+    tile_program rows(rows = n, width = 2048) {
+        let v = load_tile(src, load_idx(row_ids, row) * 2048);
+        store_tile(dst, row * 2048, v);
     }
 }
 
@@ -3512,42 +3474,19 @@ kernel qwen4_dflash2_attention_256_gated<N: dim = 1>(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_batch_gather_rows_bf16` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Composable TileProgram Qwen 4 dynamic-width BF16 row gather (exact 5-arg ABI, 128-bit vectorized).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_batch_gather_rows_bf16<N: dim = 1>(
-    weight src: Tensor<[N], bf16>,
-    out dst: Tensor<[N], bf16>,
-    weight src_rows: Tensor<[N], i32>,
+kernel qwen4_batch_gather_rows_bf16(
+    weight src: bf16,
+    out dst: bf16,
+    weight src_rows: i32,
     param count: i32,
     param row_elems: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4_mtp;
-    const int i = static_cast<int>(blockIdx.x);
-    const int vec8 = row_elems >> 3;
-    const int c8 = static_cast<int>(blockIdx.y) * 128 + static_cast<int>(threadIdx.x);
-    if (i >= count || c8 >= vec8) return;
-    const int sr = src_rows[i];
-    const uint4* src_u4 = reinterpret_cast<const uint4*>(src) + static_cast<uint64_t>(sr) * vec8;
-    uint4* dst_u4 = reinterpret_cast<uint4*>(dst) + static_cast<uint64_t>(i) * vec8;
-    dst_u4[c8] = src_u4[c8];"#;
+    tile_program rows(rows = count, width = row_elems) {
+        let v = load_tile(src, load_idx(src_rows, row) * row_elems);
+        store_tile(dst, row * row_elems, v);
     }
 }
 

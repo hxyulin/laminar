@@ -108,6 +108,13 @@ pub enum TileDomain {
         /// Logical width of each `(row, group)` slice in elements.
         group_width: IndexExpr,
     },
+    /// One warp (32 lanes) per row (`row = blockIdx.x * (blockDim.x / 32) + warp`), zero SMEM.
+    WarpRowParallel {
+        /// Number of logical rows/heads.
+        rows: IndexExpr,
+        /// Logical width of each row/head in elements (e.g. `128`).
+        width: IndexExpr,
+    },
     /// Flat vectorized grid-stride element-parallel domain covering `count` elements.
     ElementParallel {
         /// Total logical element count.
@@ -120,7 +127,7 @@ impl TileDomain {
     #[must_use]
     pub const fn extent(&self) -> &IndexExpr {
         match self {
-            Self::RowParallel { width, .. } => width,
+            Self::RowParallel { width, .. } | Self::WarpRowParallel { width, .. } => width,
             Self::GroupRowParallel { group_width, .. } => group_width,
             Self::ElementParallel { count } => count,
         }
@@ -155,6 +162,13 @@ pub enum IndexExpr {
     Div(Box<IndexExpr>, Box<IndexExpr>),
     /// Integer remainder (`a % b`).
     Mod(Box<IndexExpr>, Box<IndexExpr>),
+    /// Indirect integer lookup from an integer buffer parameter (`load_idx(buf, idx)`).
+    LoadInt {
+        /// Integer buffer parameter name (`i32`, `u32`, `i64`, `u64`).
+        buf: String,
+        /// Element index expression into `buf`.
+        index: Box<IndexExpr>,
+    },
 }
 
 impl IndexExpr {
@@ -188,6 +202,15 @@ impl IndexExpr {
         Self::Mod(Box::new(lhs), Box::new(rhs))
     }
 
+    /// Shorthand for `LoadInt`.
+    #[must_use]
+    pub fn load_int(buf: impl Into<String>, index: Self) -> Self {
+        Self::LoadInt {
+            buf: buf.into(),
+            index: Box::new(index),
+        }
+    }
+
     /// Evaluates this expression if it is purely compile-time constant.
     #[must_use]
     pub fn eval_const(&self) -> Option<i64> {
@@ -217,7 +240,8 @@ impl IndexExpr {
             | Self::Row
             | Self::Group
             | Self::Elem
-            | Self::LoopVar(_) => None,
+            | Self::LoopVar(_)
+            | Self::LoadInt { .. } => None,
         }
     }
 
@@ -231,6 +255,7 @@ impl IndexExpr {
             | Self::Mul(a, b)
             | Self::Div(a, b)
             | Self::Mod(a, b) => a.uses_elem() || b.uses_elem(),
+            Self::LoadInt { index, .. } => index.uses_elem(),
             Self::Const(_)
             | Self::Param(_)
             | Self::GridRows
@@ -250,6 +275,7 @@ impl IndexExpr {
             | Self::Mul(a, b)
             | Self::Div(a, b)
             | Self::Mod(a, b) => a.uses_loop_var() || b.uses_loop_var(),
+            Self::LoadInt { index, .. } => index.uses_loop_var(),
             Self::Const(_)
             | Self::Param(_)
             | Self::GridRows
@@ -311,6 +337,10 @@ pub enum TileUnaryOp {
     Tanh,
     /// Tanh-approximate GELU (`0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`).
     GeluTanh,
+    /// Exact erf GELU (`0.5 * x * (1 + erf(x / sqrt(2)))`).
+    GeluErf,
+    /// Natural logarithm (`log(x)`).
+    Log,
     /// Squared ReLU (`max(x, 0)^2`).
     Relu2,
     /// Signum (`+1` if `x > 0`, `-1` if `x < 0`, `0` otherwise).
@@ -416,6 +446,24 @@ pub enum TileExpr {
         /// Element index expression.
         index: IndexExpr,
     },
+    /// Null-safe optional scalar load: `(buf != nullptr) ? buf[index] : default`.
+    LoadScalarOpt {
+        /// Source buffer parameter name (may be null at runtime on CUDA/CPU).
+        buf: String,
+        /// Element index expression.
+        index: IndexExpr,
+        /// Fallback expression when `buf == nullptr`.
+        default: Box<TileExpr>,
+    },
+    /// Branchless conditional selection: `(cond != 0.0) ? then_val : else_val`.
+    Select {
+        /// Condition expression (non-zero selects `then_val`).
+        cond: Box<TileExpr>,
+        /// Value when `cond != 0.0`.
+        then_val: Box<TileExpr>,
+        /// Value when `cond == 0.0`.
+        else_val: Box<TileExpr>,
+    },
     /// Reference to a scalar kernel parameter (converted to `f32`).
     Param(String),
     /// Reference to a local variable bound by [`TileStmt::Let`].
@@ -484,6 +532,26 @@ impl TileExpr {
         Self::LoadScalar {
             buf: buf.into(),
             index,
+        }
+    }
+
+    /// Helper for `LoadScalarOpt`.
+    #[must_use]
+    pub fn load_scalar_opt(buf: impl Into<String>, index: IndexExpr, default: Self) -> Self {
+        Self::LoadScalarOpt {
+            buf: buf.into(),
+            index,
+            default: Box::new(default),
+        }
+    }
+
+    /// Helper for `Select`.
+    #[must_use]
+    pub fn select(cond: Self, then_val: Self, else_val: Self) -> Self {
+        Self::Select {
+            cond: Box::new(cond),
+            then_val: Box::new(then_val),
+            else_val: Box::new(else_val),
         }
     }
 
@@ -595,6 +663,24 @@ impl TileExpr {
             | Self::Var(_)
             | Self::ConstF32(_)
             | Self::ConstI32(_) => self.clone(),
+            Self::LoadScalarOpt {
+                buf,
+                index,
+                default,
+            } => Self::LoadScalarOpt {
+                buf: buf.clone(),
+                index: index.clone(),
+                default: Box::new(default.desugar()),
+            },
+            Self::Select {
+                cond,
+                then_val,
+                else_val,
+            } => Self::Select {
+                cond: Box::new(cond.desugar()),
+                then_val: Box::new(then_val.desugar()),
+                else_val: Box::new(else_val.desugar()),
+            },
             Self::Unary { op, operand } => Self::unary(*op, operand.desugar()),
             Self::Binary { op, lhs, rhs } => Self::binary(*op, lhs.desugar(), rhs.desugar()),
             Self::Fma { a, b, c } => Self::fma(a.desugar(), b.desugar(), c.desugar()),
@@ -684,6 +770,16 @@ impl TileExpr {
             Self::Fma { a, b, c } => {
                 a.contains_reduction() || b.contains_reduction() || c.contains_reduction()
             }
+            Self::LoadScalarOpt { default, .. } => default.contains_reduction(),
+            Self::Select {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                cond.contains_reduction()
+                    || then_val.contains_reduction()
+                    || else_val.contains_reduction()
+            }
             Self::LoadTile { .. }
             | Self::LoadScalar { .. }
             | Self::Param(_)
@@ -698,6 +794,19 @@ impl TileExpr {
         match self {
             Self::LoadTile { buf, .. } | Self::LoadScalar { buf, .. } => {
                 out.insert(buf.clone());
+            }
+            Self::LoadScalarOpt { buf, default, .. } => {
+                out.insert(buf.clone());
+                default.collect_read_buffers(out);
+            }
+            Self::Select {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                cond.collect_read_buffers(out);
+                then_val.collect_read_buffers(out);
+                else_val.collect_read_buffers(out);
             }
             Self::Unary { operand, .. }
             | Self::Mean(operand)
@@ -742,6 +851,16 @@ impl TileExpr {
                 b.collect_vars(out);
                 c.collect_vars(out);
             }
+            Self::LoadScalarOpt { default, .. } => default.collect_vars(out),
+            Self::Select {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                cond.collect_vars(out);
+                then_val.collect_vars(out);
+                else_val.collect_vars(out);
+            }
             Self::Macro { args, .. } => {
                 for a in args {
                     a.collect_vars(out);
@@ -772,6 +891,16 @@ impl TileExpr {
                 a.collect_tile_bases(out);
                 b.collect_tile_bases(out);
                 c.collect_tile_bases(out);
+            }
+            Self::LoadScalarOpt { default, .. } => default.collect_tile_bases(out),
+            Self::Select {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                cond.collect_tile_bases(out);
+                then_val.collect_tile_bases(out);
+                else_val.collect_tile_bases(out);
             }
             Self::Macro { args, .. } => {
                 for a in args {
@@ -818,6 +947,19 @@ pub enum TileStmt {
         /// Base offset in elements.
         base: IndexExpr,
         /// Value expression to convert and store.
+        value: TileExpr,
+        /// `Assign` (`=`) or `AddAssign` (`+=`).
+        #[serde(default)]
+        op: TileStoreOp,
+    },
+    /// Store a scalar expression to a mutable buffer at `buf[index]` (executed by lane 0 in
+    /// row/group/warp domains, or per element in element-parallel domains).
+    StoreScalar {
+        /// Destination buffer parameter name.
+        buf: String,
+        /// Element index expression.
+        index: IndexExpr,
+        /// Scalar value expression to convert and store.
         value: TileExpr,
         /// `Assign` (`=`) or `AddAssign` (`+=`).
         #[serde(default)]
@@ -907,6 +1049,7 @@ impl TileProgramSpec {
     pub fn static_width(&self) -> Option<usize> {
         match &self.domain {
             TileDomain::RowParallel { width, .. }
+            | TileDomain::WarpRowParallel { width, .. }
             | TileDomain::GroupRowParallel {
                 group_width: width, ..
             } => width
@@ -2031,7 +2174,9 @@ impl TileProgramSpec {
             }
         } else {
             match &self.domain {
-                TileDomain::RowParallel { .. } | TileDomain::GroupRowParallel { .. } => {
+                TileDomain::RowParallel { .. }
+                | TileDomain::GroupRowParallel { .. }
+                | TileDomain::WarpRowParallel { .. } => {
                     (256u32, (256 * default_vec_elems) as u32, 16u32)
                 }
                 TileDomain::ElementParallel { .. } => (256u32, 256u32, 16u32),
@@ -2081,6 +2226,15 @@ impl TileProgramSpec {
                     .and_then(|v| u32::try_from(v).ok())
                     .filter(|&v| v > 0)
                     .unwrap_or(1);
+                [gx, 1, 1]
+            }
+            TileDomain::WarpRowParallel { rows, .. } => {
+                let warps = (threads / 32).max(1);
+                let gx = rows
+                    .eval_const()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&v| v > 0)
+                    .map_or(1, |r| r.div_ceil(warps).max(1));
                 [gx, 1, 1]
             }
             TileDomain::GroupRowParallel { rows, groups, .. } => {
@@ -2175,6 +2329,27 @@ impl TileProgramSpec {
             TileExpr::LoadTile { .. } => ValueKind::Tile,
             TileExpr::LoadScalar { index, .. } => {
                 if index.uses_elem() {
+                    ValueKind::Tile
+                } else {
+                    ValueKind::Scalar
+                }
+            }
+            TileExpr::LoadScalarOpt { index, default, .. } => {
+                if index.uses_elem() || Self::expr_value_kind(default, vars) == ValueKind::Tile {
+                    ValueKind::Tile
+                } else {
+                    ValueKind::Scalar
+                }
+            }
+            TileExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                if Self::expr_value_kind(cond, vars) == ValueKind::Tile
+                    || Self::expr_value_kind(then_val, vars) == ValueKind::Tile
+                    || Self::expr_value_kind(else_val, vars) == ValueKind::Tile
+                {
                     ValueKind::Tile
                 } else {
                     ValueKind::Scalar
@@ -2306,11 +2481,31 @@ impl TileProgramSpec {
 
         let empty_loops = BTreeSet::new();
         match &self.domain {
-            TileDomain::RowParallel { rows, width } => {
-                validate_index_expr(rows, &scalars, &empty_loops, &self.domain, false, true)?;
-                validate_index_expr(width, &scalars, &empty_loops, &self.domain, false, false)?;
+            TileDomain::RowParallel { rows, width }
+            | TileDomain::WarpRowParallel { rows, width } => {
+                validate_index_expr(
+                    rows,
+                    &buffers,
+                    &scalars,
+                    &empty_loops,
+                    &self.domain,
+                    false,
+                    true,
+                )?;
+                validate_index_expr(
+                    width,
+                    &buffers,
+                    &scalars,
+                    &empty_loops,
+                    &self.domain,
+                    false,
+                    false,
+                )?;
                 if let Some(w) = width.eval_const() {
-                    ensure!(w > 0, "RowParallel width must be > 0, got {w}");
+                    ensure!(
+                        w > 0,
+                        "RowParallel/WarpRowParallel width must be > 0, got {w}"
+                    );
                 }
             }
             TileDomain::GroupRowParallel {
@@ -2318,10 +2513,27 @@ impl TileProgramSpec {
                 groups,
                 group_width,
             } => {
-                validate_index_expr(rows, &scalars, &empty_loops, &self.domain, false, true)?;
-                validate_index_expr(groups, &scalars, &empty_loops, &self.domain, false, false)?;
+                validate_index_expr(
+                    rows,
+                    &buffers,
+                    &scalars,
+                    &empty_loops,
+                    &self.domain,
+                    false,
+                    true,
+                )?;
+                validate_index_expr(
+                    groups,
+                    &buffers,
+                    &scalars,
+                    &empty_loops,
+                    &self.domain,
+                    false,
+                    false,
+                )?;
                 validate_index_expr(
                     group_width,
+                    &buffers,
                     &scalars,
                     &empty_loops,
                     &self.domain,
@@ -2333,7 +2545,15 @@ impl TileProgramSpec {
                 }
             }
             TileDomain::ElementParallel { count } => {
-                validate_index_expr(count, &scalars, &empty_loops, &self.domain, false, false)?;
+                validate_index_expr(
+                    count,
+                    &buffers,
+                    &scalars,
+                    &empty_loops,
+                    &self.domain,
+                    false,
+                    false,
+                )?;
                 if let Some(c) = count.eval_const() {
                     ensure!(c > 0, "ElementParallel count must be > 0, got {c}");
                 }
@@ -2362,6 +2582,7 @@ impl TileProgramSpec {
 
 fn validate_index_expr(
     expr: &IndexExpr,
+    buffers: &BTreeMap<&str, (ArgRole, QuantEncoding, bool)>,
     scalars: &BTreeMap<&str, QuantEncoding>,
     loop_vars: &BTreeSet<String>,
     domain: &TileDomain,
@@ -2389,9 +2610,11 @@ fn validate_index_expr(
                 in_body
                     && matches!(
                         domain,
-                        TileDomain::RowParallel { .. } | TileDomain::GroupRowParallel { .. }
+                        TileDomain::RowParallel { .. }
+                            | TileDomain::WarpRowParallel { .. }
+                            | TileDomain::GroupRowParallel { .. }
                     ),
-                "`row` index is only valid inside `RowParallel` or `GroupRowParallel` statements"
+                "`row` index is only valid inside `RowParallel`, `WarpRowParallel`, or `GroupRowParallel` statements"
             );
             Ok(())
         }
@@ -2418,9 +2641,20 @@ fn validate_index_expr(
         | IndexExpr::Mul(a, b)
         | IndexExpr::Div(a, b)
         | IndexExpr::Mod(a, b) => {
-            validate_index_expr(a, scalars, loop_vars, domain, in_body, false)?;
-            validate_index_expr(b, scalars, loop_vars, domain, in_body, false)?;
+            validate_index_expr(a, buffers, scalars, loop_vars, domain, in_body, false)?;
+            validate_index_expr(b, buffers, scalars, loop_vars, domain, in_body, false)?;
             Ok(())
+        }
+        IndexExpr::LoadInt { buf, index } => {
+            ensure!(
+                in_body,
+                "`load_idx` is only valid inside TileProgram statements"
+            );
+            ensure!(
+                buffers.contains_key(buf.as_str()),
+                "`load_idx` references unknown buffer parameter `{buf}`"
+            );
+            validate_index_expr(index, buffers, scalars, loop_vars, domain, in_body, false)
         }
     }
 }
@@ -2444,18 +2678,74 @@ fn validate_expr(
                 buffers.contains_key(buf.as_str()),
                 "`load_tile` references unknown buffer parameter `{buf}`"
             );
-            validate_index_expr(base, scalars, loop_vars, domain, true, false)
+            validate_index_expr(base, buffers, scalars, loop_vars, domain, true, false)
         }
         TileExpr::LoadScalar { buf, index } => {
             ensure!(
                 buffers.contains_key(buf.as_str()),
                 "`load_scalar` references unknown buffer parameter `{buf}`"
             );
-            validate_index_expr(index, scalars, loop_vars, domain, true, false)
+            validate_index_expr(index, buffers, scalars, loop_vars, domain, true, false)
+        }
+        TileExpr::LoadScalarOpt {
+            buf,
+            index,
+            default,
+        } => {
+            ensure!(
+                buffers.contains_key(buf.as_str()),
+                "`load_scalar_or` references unknown buffer parameter `{buf}`"
+            );
+            validate_index_expr(index, buffers, scalars, loop_vars, domain, true, false)?;
+            validate_expr(
+                default,
+                buffers,
+                scalars,
+                domain,
+                env,
+                loop_vars,
+                inside_reduction,
+            )
+        }
+        TileExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            validate_expr(
+                cond,
+                buffers,
+                scalars,
+                domain,
+                env,
+                loop_vars,
+                inside_reduction,
+            )?;
+            validate_expr(
+                then_val,
+                buffers,
+                scalars,
+                domain,
+                env,
+                loop_vars,
+                inside_reduction,
+            )?;
+            validate_expr(
+                else_val,
+                buffers,
+                scalars,
+                domain,
+                env,
+                loop_vars,
+                inside_reduction,
+            )
         }
         TileExpr::Param(name) => {
+            let is_domain_coord = (name == "row"
+                && !matches!(domain, TileDomain::ElementParallel { .. }))
+                || (name == "group" && matches!(domain, TileDomain::GroupRowParallel { .. }));
             ensure!(
-                scalars.contains_key(name.as_str()),
+                is_domain_coord || scalars.contains_key(name.as_str()),
                 "expression references unknown scalar parameter `{name}`"
             );
             Ok(())
@@ -2634,6 +2924,25 @@ fn lower_stmts_list(stmts: &[TileStmt], out: &mut Vec<TileStmt>, next_tmp: &mut 
                     op: *op,
                 });
             }
+            TileStmt::StoreScalar {
+                buf,
+                index,
+                value,
+                op,
+            } => {
+                let expanded = expand_macros_in_expr(value, out, next_tmp);
+                let final_val = if expanded.contains_reduction() {
+                    hoist_embedded_reductions(&expanded, out, next_tmp)
+                } else {
+                    expanded
+                };
+                out.push(TileStmt::StoreScalar {
+                    buf: buf.clone(),
+                    index: index.clone(),
+                    value: final_val,
+                    op: *op,
+                });
+            }
             TileStmt::ForUnroll { var, bound, body } => {
                 let mut inner_out = Vec::with_capacity(body.len());
                 lower_stmts_list(body, &mut inner_out, next_tmp);
@@ -2651,6 +2960,18 @@ fn expr_uses_tile_value(expr: &TileExpr) -> bool {
     match expr {
         TileExpr::LoadTile { .. } | TileExpr::Var(_) => true,
         TileExpr::LoadScalar { index, .. } => index.uses_elem(),
+        TileExpr::LoadScalarOpt { index, default, .. } => {
+            index.uses_elem() || expr_uses_tile_value(default)
+        }
+        TileExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            expr_uses_tile_value(cond)
+                || expr_uses_tile_value(then_val)
+                || expr_uses_tile_value(else_val)
+        }
         TileExpr::Param(_)
         | TileExpr::ConstF32(_)
         | TileExpr::ConstI32(_)
@@ -2694,6 +3015,24 @@ fn expand_macros_in_expr(
             expand_macros_in_expr(b, hoisted, next_tmp),
             expand_macros_in_expr(c, hoisted, next_tmp),
         ),
+        TileExpr::LoadScalarOpt {
+            buf,
+            index,
+            default,
+        } => TileExpr::LoadScalarOpt {
+            buf: buf.clone(),
+            index: index.clone(),
+            default: Box::new(expand_macros_in_expr(default, hoisted, next_tmp)),
+        },
+        TileExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => TileExpr::Select {
+            cond: Box::new(expand_macros_in_expr(cond, hoisted, next_tmp)),
+            then_val: Box::new(expand_macros_in_expr(then_val, hoisted, next_tmp)),
+            else_val: Box::new(expand_macros_in_expr(else_val, hoisted, next_tmp)),
+        },
         TileExpr::Reduce { kind, expr: inner } => {
             TileExpr::reduce(*kind, expand_macros_in_expr(inner, hoisted, next_tmp))
         }
@@ -2866,6 +3205,10 @@ fn hoist_embedded_reductions(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Validates all TileStmt variants including StoreScalar, ForUnroll, and mutable variable scoping."
+)]
 fn validate_stmts(
     stmts: &[TileStmt],
     buffers: &BTreeMap<&str, (ArgRole, QuantEncoding, bool)>,
@@ -2921,7 +3264,25 @@ fn validate_stmts(
                     !read_only,
                     "cannot store into read-only (`const`) buffer `{buf}`; declare as `out` or `state` (or `(mut)`)"
                 );
-                validate_index_expr(base, scalars, loop_vars, domain, true, false)?;
+                validate_index_expr(base, buffers, scalars, loop_vars, domain, true, false)?;
+                validate_expr(value, buffers, scalars, domain, env, loop_vars, false)?;
+                *has_store = true;
+            }
+            TileStmt::StoreScalar {
+                buf, index, value, ..
+            } => {
+                let Some(&(role, _, read_only)) = buffers.get(buf.as_str()) else {
+                    bail!("`store_scalar` references unknown buffer parameter `{buf}`");
+                };
+                ensure!(
+                    role != ArgRole::ReadOnlyWeight,
+                    "cannot store into read-only weight buffer `{buf}`"
+                );
+                ensure!(
+                    !read_only,
+                    "cannot store into read-only (`const`) buffer `{buf}`; declare as `out` or `state` (or `(mut)`)"
+                );
+                validate_index_expr(index, buffers, scalars, loop_vars, domain, true, false)?;
                 validate_expr(value, buffers, scalars, domain, env, loop_vars, false)?;
                 *has_store = true;
             }
@@ -2936,7 +3297,7 @@ fn validate_stmts(
                         && !scalars.contains_key(var.as_str()),
                     "`for` loop variable `{var}` shadows an existing binding or parameter"
                 );
-                validate_index_expr(bound, scalars, loop_vars, domain, true, false)?;
+                validate_index_expr(bound, buffers, scalars, loop_vars, domain, true, false)?;
                 if let Some(n) = bound.eval_const() {
                     ensure!(n > 0, "`for {var} in 0..{n}` bound must be > 0");
                 }
@@ -2988,7 +3349,7 @@ fn infer_stmts_kinds(
                     *changed = true;
                 }
             }
-            TileStmt::Store { .. } => {}
+            TileStmt::Store { .. } | TileStmt::StoreScalar { .. } => {}
             TileStmt::ForUnroll { body, .. } => {
                 infer_stmts_kinds(body, kinds, changed);
             }
@@ -3007,6 +3368,16 @@ fn count_expr_reductions(expr: &TileExpr) -> usize {
         }
         TileExpr::Fma { a, b, c } => {
             count_expr_reductions(a) + count_expr_reductions(b) + count_expr_reductions(c)
+        }
+        TileExpr::LoadScalarOpt { default, .. } => count_expr_reductions(default),
+        TileExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            count_expr_reductions(cond)
+                + count_expr_reductions(then_val)
+                + count_expr_reductions(else_val)
         }
         TileExpr::Macro { op, args } => {
             usize::from(op.introduces_reduction())
@@ -3028,7 +3399,9 @@ fn count_stmt_reductions(stmts: &[TileStmt]) -> usize {
             TileStmt::Let { expr, .. } | TileStmt::Assign { expr, .. } => {
                 count_expr_reductions(expr)
             }
-            TileStmt::Store { value, .. } => count_expr_reductions(value),
+            TileStmt::Store { value, .. } | TileStmt::StoreScalar { value, .. } => {
+                count_expr_reductions(value)
+            }
             TileStmt::ForUnroll { body, .. } => count_stmt_reductions(body),
         })
         .sum()
@@ -3042,7 +3415,7 @@ fn stmts_have_reduction_in_loop(stmts: &[TileStmt], in_loop: bool) -> bool {
                     return true;
                 }
             }
-            TileStmt::Store { value, .. } => {
+            TileStmt::Store { value, .. } | TileStmt::StoreScalar { value, .. } => {
                 if in_loop && value.contains_reduction() {
                     return true;
                 }
@@ -3067,6 +3440,9 @@ fn collect_stmt_tile_bases<'a>(stmts: &'a [TileStmt], out: &mut Vec<(&'a str, &'
                 buf, base, value, ..
             } => {
                 out.push((buf.as_str(), base));
+                value.collect_tile_bases(out);
+            }
+            TileStmt::StoreScalar { value, .. } => {
                 value.collect_tile_bases(out);
             }
             TileStmt::ForUnroll { body, .. } => {

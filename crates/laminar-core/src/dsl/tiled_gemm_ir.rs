@@ -467,6 +467,22 @@ fn validate_epilogue_expr(
             );
             Ok(())
         }
+        TileExpr::LoadScalarOpt { buf, default, .. } => {
+            ensure!(
+                bufs.contains(buf.as_str()),
+                "tiled_gemm epilogue references undeclared buffer `{buf}`"
+            );
+            validate_epilogue_expr(default, bufs, scalars, vars)
+        }
+        TileExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            validate_epilogue_expr(cond, bufs, scalars, vars)?;
+            validate_epilogue_expr(then_val, bufs, scalars, vars)?;
+            validate_epilogue_expr(else_val, bufs, scalars, vars)
+        }
         TileExpr::Param(p) => {
             ensure!(
                 scalars.contains(p.as_str()),

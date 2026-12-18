@@ -1694,6 +1694,14 @@ fn write_tile_program_body(out: &mut String, tp: &TileProgramSpec) {
                 format_tile_index(width, 0)
             );
         }
+        TileDomain::WarpRowParallel { rows, width } => {
+            let _ = writeln!(
+                out,
+                "    tile_program warp_rows(rows = {}, width = {}) {{",
+                format_tile_index(rows, 0),
+                format_tile_index(width, 0)
+            );
+        }
         TileDomain::GroupRowParallel {
             rows,
             groups,
@@ -1762,6 +1770,23 @@ fn write_tile_stmts(out: &mut String, stmts: &[TileStmt], indent: &str) {
                     }
                 }
             }
+            TileStmt::StoreScalar {
+                buf,
+                index,
+                value,
+                op,
+            } => {
+                let idx_s = format_tile_index(index, 0);
+                let val_s = format_tile_expr(value, 0);
+                match op {
+                    TileStoreOp::Assign => {
+                        let _ = writeln!(out, "{indent}store_scalar({buf}, {idx_s}, {val_s});");
+                    }
+                    TileStoreOp::AddAssign => {
+                        let _ = writeln!(out, "{indent}store_scalar({buf}, {idx_s}, {val_s}, +=);");
+                    }
+                }
+            }
             TileStmt::ForUnroll { var, bound, body } => {
                 let _ = writeln!(
                     out,
@@ -1783,6 +1808,10 @@ fn format_tile_index(expr: &IndexExpr, parent_prec: u8) -> String {
         IndexExpr::Row => (3, "row".to_owned()),
         IndexExpr::Group => (3, "group".to_owned()),
         IndexExpr::Elem => (3, "elem".to_owned()),
+        IndexExpr::LoadInt { buf, index } => (
+            3,
+            format!("load_idx({buf}, {})", format_tile_index(index, 0)),
+        ),
         IndexExpr::Add(a, b) => (
             1,
             format!("{} + {}", format_tile_index(a, 1), format_tile_index(b, 1)),
@@ -1825,6 +1854,31 @@ fn format_tile_expr(expr: &TileExpr, parent_prec: u8) -> String {
             4,
             format!("load_scalar({buf}, {})", format_tile_index(index, 0)),
         ),
+        TileExpr::LoadScalarOpt {
+            buf,
+            index,
+            default,
+        } => (
+            4,
+            format!(
+                "load_scalar_or({buf}, {}, {})",
+                format_tile_index(index, 0),
+                format_tile_expr(default, 0)
+            ),
+        ),
+        TileExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => (
+            4,
+            format!(
+                "select({}, {}, {})",
+                format_tile_expr(cond, 0),
+                format_tile_expr(then_val, 0),
+                format_tile_expr(else_val, 0)
+            ),
+        ),
         TileExpr::Param(n) | TileExpr::Var(n) => (4, n.clone()),
         TileExpr::ConstF32(v) => {
             let raw = format!("{v}");
@@ -1857,6 +1911,8 @@ fn format_tile_expr(expr: &TileExpr, parent_prec: u8) -> String {
                 TileUnaryOp::Silu => "silu",
                 TileUnaryOp::Tanh => "tanh",
                 TileUnaryOp::GeluTanh => "gelu_tanh",
+                TileUnaryOp::GeluErf => "gelu_erf",
+                TileUnaryOp::Log => "log",
                 TileUnaryOp::Relu2 => "relu2",
                 TileUnaryOp::Sign => "sign",
                 TileUnaryOp::Neg | TileUnaryOp::RoundTo(_) => unreachable!(),
