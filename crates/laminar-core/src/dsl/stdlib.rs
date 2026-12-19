@@ -185,6 +185,8 @@ pub const MISTRAL5_KERNEL_NAMES: &[&str] = &[
     "ml5_mtp_embed_concat_norm",
     "ml5_add_rmsnorm_bf16",
     "ml5_dsa_kv_gather_nvfp4",
+    "ml5_dsa_idx_k_norm_append_int4",
+    "ml5_dsa_indexer_scores_int4",
 ];
 
 /// Environment variable specifying colon/semicolon-separated directories of external `*.lam`
@@ -675,7 +677,7 @@ mod tests {
     #[test]
     fn mistral5_suite_emits_metal_and_cuda_bundles() {
         let progs = mistral5_suite_programs();
-        assert_eq!(progs.len(), 48);
+        assert_eq!(progs.len(), 50);
 
         let metal_src = emit_metal_bundle(&progs).expect("emit Mistral 5 Metal bundle");
         let cuda_sm120 =
