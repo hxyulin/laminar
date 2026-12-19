@@ -27,7 +27,6 @@ pub mod epilogue;
 pub mod ext;
 pub mod lower_attention_cuda;
 pub mod lower_attention_metal;
-pub mod lower_canonical_cpu;
 pub mod lower_canonical_vulkan;
 pub mod lower_contract_cuda;
 pub mod lower_contract_metal;
@@ -97,8 +96,7 @@ pub use builder::{KernelBuilder, LamModuleBuilder};
 pub use canonical::{
     CANONICAL_CORE_KERNEL_NAMES, CanonicalAttentionKind, CanonicalBundleSpec, CanonicalKvPrecision,
     CanonicalMoeKind, CanonicalOpSet, CanonicalWeightPrecision, DecoderKernelRequirements,
-    canonical_core_programs, emit_canonical_decoder_cpu_source,
-    emit_canonical_decoder_cpu_source_for_arch, emit_canonical_decoder_cuda_source,
+    canonical_core_programs, emit_canonical_decoder_cuda_source,
     emit_canonical_decoder_level_zero_source, emit_canonical_decoder_metal_source,
     emit_canonical_decoder_vulkan_shaders, select_canonical_decoder_programs,
 };

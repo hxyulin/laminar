@@ -723,29 +723,33 @@ pub(crate) fn emit_cpu_program_body(
         KernelBody::TileProgram(tp) => emit_tile_program_cpu(src, entry_symbol, tp, program),
         KernelBody::Contract(c) => emit_contract_cpu(src, entry_symbol, c, program, arch),
         KernelBody::TiledGemmDesc(g) => {
-            if let Some(grid) = crate::dsl::lower_canonical_cpu::emit_canonical_tiled_gemm_cpu(
-                src,
-                entry_symbol,
-                g,
-                arch,
-            ) {
-                grid
-            } else {
-                emit_tiled_gemm_desc_cpu(src, entry_symbol, g, program, arch)
+            if g.is_modelopt_nvfp4() || g.is_u32_bf16() || g.is_strided_io() {
+                anyhow::bail!(
+                    "canonical TiledGemmDesc `{entry_symbol}` C++ CPU lowering has been retired; use `laminar_runtime::cpu_rust::RustCpuRuntime`"
+                );
             }
+            emit_tiled_gemm_desc_cpu(src, entry_symbol, g, program, arch)
         }
         KernelBody::Scan(s) => emit_scan_cpu(src, entry_symbol, s, program),
-        KernelBody::AttentionDesc(a) => {
-            crate::dsl::lower_canonical_cpu::emit_attention_desc_cpu(src, entry_symbol, a, arch)
+        KernelBody::AttentionDesc(_) => {
+            anyhow::bail!(
+                "canonical AttentionDesc `{entry_symbol}` C++ CPU lowering has been retired; use `laminar_runtime::cpu_rust::RustCpuRuntime`"
+            );
         }
-        KernelBody::DflashDesc(d) => {
-            crate::dsl::lower_canonical_cpu::emit_dflash_desc_cpu(src, entry_symbol, d, arch)
+        KernelBody::DflashDesc(_) => {
+            anyhow::bail!(
+                "canonical DflashDesc `{entry_symbol}` C++ CPU lowering has been retired; use `laminar_runtime::cpu_rust::RustCpuRuntime`"
+            );
         }
-        KernelBody::UtilityDesc(u) => {
-            crate::dsl::lower_canonical_cpu::emit_utility_desc_cpu(src, entry_symbol, u, arch)
+        KernelBody::UtilityDesc(_) => {
+            anyhow::bail!(
+                "canonical UtilityDesc `{entry_symbol}` C++ CPU lowering has been retired; use `laminar_runtime::cpu_rust::RustCpuRuntime`"
+            );
         }
-        KernelBody::MoeDesc(m) => {
-            crate::dsl::lower_canonical_cpu::emit_moe_desc_cpu(src, entry_symbol, m, arch)
+        KernelBody::MoeDesc(_) => {
+            anyhow::bail!(
+                "canonical MoeDesc `{entry_symbol}` C++ CPU lowering has been retired; use `laminar_runtime::cpu_rust::RustCpuRuntime`"
+            );
         }
         KernelBody::Custom(custom) => {
             if custom.resolve_target(arch).is_none()
@@ -1061,7 +1065,6 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch) {
     out.push_str("\nnamespace {\n");
     emit_cpu_hybrid_and_microkernels(out);
     out.push_str("}  // namespace\n");
-    out.push_str(crate::dsl::lower_canonical_cpu::CANONICAL_CPU_SIMD_HELPERS);
 }
 
 #[expect(

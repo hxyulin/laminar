@@ -78,6 +78,25 @@ kernel laminar_swiglu_bf16(
     }
 }
 
+#[doc("Canonical elementwise unclamped squared ReLU: out = max(0, x)^2.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_relu2_bf16(
+    act x: bf16,
+    out y: bf16,
+    param n_elems: u32,
+) {
+    tile_program elements(count = n_elems) {
+        let xv = load_tile(x, 0);
+        let r = max(0.0, xv);
+        store_tile(y, 0, r * r);
+    }
+
+    schedule {
+        threads: 256,
+        tile: (1, 1, 256),
+    }
+}
+
 #[doc("Canonical BF16 residual add: a += b.")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel laminar_add_inplace_bf16(
@@ -688,6 +707,49 @@ kernel laminar_moe_bf16_gate_up_swiglu {
 kernel laminar_moe_bf16_down_combine {
     moe_desc(
         op = expert_down_combine,
+    );
+}
+
+#[doc("Canonical dense BF16 routed expert W1 + unclamped ReLU^2.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_bf16_w1_relu2 {
+    moe_desc(
+        op = expert_w1_act,
+        activation = relu2,
+    );
+}
+
+#[doc("Canonical NVFP4 routed expert W1 + unclamped ReLU^2.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_nvfp4_w1_relu2 {
+    moe_desc(
+        op = expert_w1_act,
+        weight = nvfp4,
+        activation = relu2,
+    );
+}
+
+#[doc("Canonical multi-token Mamba-2 strided causal depthwise Conv1D + SiLU with in-place F32 conv_state.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_mamba2_conv1d_silu {
+    utility_desc(
+        op = mamba2_conv1d_silu,
+    );
+}
+
+#[doc("Canonical multi-token Mamba-2 grouped SSD state-space scan with in-place F32 ssm_state.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_mamba2_ssd_scan {
+    utility_desc(
+        op = mamba2_ssd_scan,
+    );
+}
+
+#[doc("Canonical multi-token Mamba-2 gated per-group RMSNorm (norm_before_gate = false).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_mamba_rmsnorm_gated_bf16 {
+    utility_desc(
+        op = mamba_rmsnorm_gated,
     );
 }
 

@@ -248,6 +248,7 @@ fn emit_expert_w1_metal(out: &mut String, sym: &str, spec: &MoeSpec, sig: &str) 
         MoeActivation::ClampedRelu2 => {
             "expert_hidden[dst] = laminar_moe_metal::apply_clamped_relu2(acc, p.clamp_scale, p.inv_clamp_scale);"
         }
+        MoeActivation::Relu2 => "expert_hidden[dst] = bfloat(::relu2_f32(acc));",
         MoeActivation::SwiGlu => "expert_hidden[dst] = bfloat(::silu_f32(acc));",
         MoeActivation::None => "expert_hidden[dst] = bfloat(acc);",
     };

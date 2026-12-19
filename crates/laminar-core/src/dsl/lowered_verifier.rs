@@ -1,9 +1,8 @@
 //! Post-Lowering Static Source Verifier for CUDA, Metal, Vulkan GLSL, and CPU C++20.
 //!
 //! Analyzes **actual emitted kernel source** produced by Laminar's multi-backend lowerers
-//! (`lower_cuda`, `lower_metal`, `lower_vulkan`, `lower_canonical_vulkan`, `lower_cpu`,
-//! `lower_canonical_cpu`, etc.) to catch real hardware/compiler hazards before driver or
-//! runtime execution:
+//! (`lower_cuda`, `lower_metal`, `lower_vulkan`, `lower_canonical_vulkan`, `lower_cpu`, etc.)
+//! to catch real hardware/compiler hazards before driver or runtime execution:
 //!
 //! 1. **Uniform barrier hygiene** (CUDA `__syncthreads()` / `__syncwarp()`, Metal
 //!    `threadgroup_barrier(...)`, Vulkan `barrier()`): rejects barriers nested inside
@@ -1578,13 +1577,16 @@ extern "C" uint32_t bad_cpu(float x) {
     #[test]
     fn verifies_all_57_canonical_kernels_across_all_4_backends() {
         let programs = canonical_core_programs();
-        assert_eq!(programs.len(), 57, "expected 57 canonical core_ops kernels");
+        assert_eq!(
+            programs.len(),
+            crate::dsl::CANONICAL_CORE_KERNEL_NAMES.len(),
+            "expected all canonical core_ops kernels"
+        );
 
         let arches = [
             TargetArch::CudaSm120a,
             TargetArch::Metal,
             TargetArch::VulkanCoopMat,
-            TargetArch::CpuNeon,
         ];
 
         let mut failures = Vec::new();
@@ -1607,7 +1609,7 @@ extern "C" uint32_t bad_cpu(float x) {
         }
         assert!(
             failures.is_empty(),
-            "post-lowering verifier found {} hazard(s) across 57 canonical kernels x 4 backends:\n{}",
+            "post-lowering verifier found {} hazard(s) across canonical kernels x 3 GPU backends:\n{}",
             failures.len(),
             failures.join("\n")
         );
@@ -1665,19 +1667,44 @@ extern "C" uint32_t bad_cpu(float x) {
     }
 
     #[test]
-    fn canonical_57_cpu_bundle_compiles_cleanly_with_wall_wextra_werror() {
+    fn tile_program_cpu_bundle_compiles_cleanly_and_canonical_cpu_lowering_points_to_rust_runtime()
+    {
         let programs = canonical_core_programs();
         let arch = if cfg!(target_arch = "aarch64") {
             TargetArch::CpuNeon
         } else {
             TargetArch::CpuAvx2
         };
-        let emitted = emit_cpu_bundle("laminar_canonical_57_strict", &programs, arch)
-            .expect("emit_cpu_bundle for 57 canonical kernels");
+
+        // Non-TileProgram canonical descriptors (TiledGemmDesc/AttentionDesc/DflashDesc/UtilityDesc/MoeDesc)
+        // must return a clear error pointing callers to `laminar_runtime::cpu_rust::RustCpuRuntime`.
+        let mut tile_progs = Vec::new();
+        for prog in &programs {
+            if matches!(prog.body, crate::dsl::KernelBody::TileProgram(_)) {
+                tile_progs.push(prog.clone());
+            } else {
+                let err = prog
+                    .adapted_for(arch)
+                    .emit(arch)
+                    .expect_err("retired canonical CPU descriptor must error");
+                assert!(
+                    err.to_string().contains("RustCpuRuntime"),
+                    "expected error pointing to RustCpuRuntime for `{}`, got: {err}",
+                    prog.name
+                );
+            }
+        }
+        assert!(
+            !tile_progs.is_empty(),
+            "expected canonical TileProgram kernels"
+        );
+
+        let emitted = emit_cpu_bundle("laminar_tile_program_strict", &tile_progs, arch)
+            .expect("emit_cpu_bundle for canonical TileProgram kernels");
         let report = verify_emitted_kernel(&emitted);
         assert!(
             report.passed,
-            "static CPU UB verifier failed on 57-kernel bundle: {:?}",
+            "static CPU UB verifier failed on TileProgram CPU bundle: {:?}",
             report.hazards
         );
 
@@ -1697,8 +1724,8 @@ extern "C" uint32_t bad_cpu(float x) {
         let tmp_dir =
             std::env::temp_dir().join(format!("laminar_cpu_strict_{}", std::process::id()));
         fs::create_dir_all(&tmp_dir).expect("create temp dir");
-        let cpp_path = tmp_dir.join("canonical_57.cpp");
-        let obj_path = tmp_dir.join("canonical_57.o");
+        let cpp_path = tmp_dir.join("tile_programs.cpp");
+        let obj_path = tmp_dir.join("tile_programs.o");
         fs::write(&cpp_path, &emitted.source).expect("write cpp");
 
         let mut cmd = std::process::Command::new(compiler);
@@ -1711,7 +1738,7 @@ extern "C" uint32_t bad_cpu(float x) {
         let _ = fs::remove_dir_all(&tmp_dir);
         assert!(
             out.status.success(),
-            "{compiler} -std=c++20 -O2 -Wall -Wextra -Werror failed on 57 canonical CPU kernels:\n{}",
+            "{compiler} -std=c++20 -O2 -Wall -Wextra -Werror failed on TileProgram CPU kernels:\n{}",
             String::from_utf8_lossy(&out.stderr)
         );
     }

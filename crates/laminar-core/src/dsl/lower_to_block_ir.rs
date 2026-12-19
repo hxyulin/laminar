@@ -70,11 +70,12 @@ pub const BLOCK_IR_PHASE2A_KERNEL_NAMES: [&str; 5] = [
     "laminar_qk_norm_kv_append_nvfp4_batched",
 ];
 
-/// All 19 canonical `stdlib/core_ops.lam` kernels lowered end-to-end through `BlockIr` (Phase 1 + Phase 2A).
-pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: [&str; 19] = [
+/// All 20 canonical `stdlib/core_ops.lam` kernels lowered end-to-end through `BlockIr` (Phase 1 + Phase 2A + Wave L1).
+pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: [&str; 20] = [
     "laminar_rmsnorm_bf16",
     "laminar_post_norm_add_rmsnorm_bf16",
     "laminar_swiglu_bf16",
+    "laminar_relu2_bf16",
     "laminar_add_inplace_bf16",
     "laminar_embed_nvfp4_bf16",
     "laminar_argmax_f32",
@@ -116,6 +117,7 @@ pub fn try_lower_to_block_ir(
                 build_post_norm_add_rmsnorm_bf16(sym, abi, launch)
             }
             "laminar_swiglu_bf16" => build_swiglu_bf16(sym, abi, launch),
+            "laminar_relu2_bf16" => build_relu2_bf16(sym, abi, launch),
             "laminar_add_inplace_bf16" => build_add_inplace_bf16(sym, abi, launch),
             _ => return None,
         },
@@ -1455,6 +1457,61 @@ fn build_swiglu_bf16(name: &str, abi: KernelAbi, launch: LaunchGeometry) -> Bloc
                 value: BlockExpr::var("g")
                     .unary(BlockUnaryOp::Silu)
                     .bin(BlockBinaryOp::Mul, BlockExpr::var("u"))
+                    .codec(CodecConvertOp::F32ToBf16),
+                scope: AccessScope::DisjointPerLane,
+                align: AlignProof::Unaligned,
+            },
+        ],
+    }];
+
+    mk_kernel(name, abi, launch, Vec::new(), body)
+}
+
+// ============================================================================
+// 3b. laminar_relu2_bf16
+// ============================================================================
+
+fn build_relu2_bf16(name: &str, abi: KernelAbi, launch: LaunchGeometry) -> BlockKernel {
+    let threads = launch.block_dim[0];
+    let start_idx = BlockExpr::Builtin(BlockBuiltin::BlockIdxX)
+        .bin(BlockBinaryOp::Mul, BlockExpr::u32_lit(threads))
+        .bin(
+            BlockBinaryOp::Add,
+            BlockExpr::Builtin(BlockBuiltin::ThreadIdxX),
+        );
+    let stride = BlockExpr::Builtin(BlockBuiltin::GridDimX)
+        .bin(BlockBinaryOp::Mul, BlockExpr::u32_lit(threads));
+
+    let body = vec![BlockStmt::LaneFor {
+        var: "idx".to_owned(),
+        ty: ScalarType::U32,
+        start: start_idx,
+        end: BlockExpr::var("n_elems"),
+        step: ForStep::Add(stride),
+        unroll: None,
+        body: vec![
+            LaneStmt::Let {
+                name: "xv".to_owned(),
+                ty: BlockType::scalar(ScalarType::F32),
+                expr: BlockExpr::load_global(
+                    "x",
+                    ScalarType::Bf16,
+                    BlockExpr::var("idx").cast(ScalarType::U64),
+                )
+                .codec(CodecConvertOp::Bf16ToF32),
+            },
+            LaneStmt::Let {
+                name: "r".to_owned(),
+                ty: BlockType::scalar(ScalarType::F32),
+                expr: BlockExpr::var("xv").bin(BlockBinaryOp::Max, BlockExpr::f32_lit(0.0)),
+            },
+            LaneStmt::Store {
+                space: MemSpace::Global,
+                buf: "y".to_owned(),
+                elem_ty: ScalarType::Bf16,
+                index: BlockExpr::var("idx").cast(ScalarType::U64),
+                value: BlockExpr::var("r")
+                    .bin(BlockBinaryOp::Mul, BlockExpr::var("r"))
                     .codec(CodecConvertOp::F32ToBf16),
                 scope: AccessScope::DisjointPerLane,
                 align: AlignProof::Unaligned,
@@ -3925,11 +3982,9 @@ fn build_moe_router_sigmoid_bias(
                 LaneStmt::Let {
                     name: "inv_sum".to_owned(),
                     ty: BlockType::scalar(ScalarType::F32),
-                    expr: BlockExpr::select(
-                        BlockExpr::var("w_sum").bin(BlockBinaryOp::Gt, BlockExpr::f32_lit(0.0)),
-                        BlockExpr::var("routed_scale")
-                            .bin(BlockBinaryOp::Div, BlockExpr::var("w_sum")),
-                        BlockExpr::f32_lit(0.0),
+                    expr: BlockExpr::var("routed_scale").bin(
+                        BlockBinaryOp::Div,
+                        BlockExpr::var("w_sum").bin(BlockBinaryOp::Add, BlockExpr::f32_lit(1e-20)),
                     ),
                 },
                 LaneStmt::Let {

@@ -7224,6 +7224,9 @@ impl Parser {
                         "embed_wide_init" => UtilityOp::EmbedWideInit,
                         "gemv_fp8" => UtilityOp::GemvFp8,
                         "linear_int8_dp4a" => UtilityOp::LinearInt8Dp4a,
+                        "mamba2_conv1d_silu" => UtilityOp::Mamba2Conv1dSilu,
+                        "mamba2_ssd_scan" => UtilityOp::Mamba2SsdScan,
+                        "mamba_rmsnorm_gated" => UtilityOp::MambaRmsnormGated,
                         other => {
                             return Err(ParseError::new(
                                 sp,
@@ -7260,12 +7263,18 @@ impl Parser {
             | UtilityOp::QuantActInt8
             | UtilityOp::EmbedWideInit
             | UtilityOp::GemvFp8
-            | UtilityOp::LinearInt8Dp4a => QuantEncoding::Bf16,
+            | UtilityOp::LinearInt8Dp4a
+            | UtilityOp::Mamba2Conv1dSilu
+            | UtilityOp::Mamba2SsdScan
+            | UtilityOp::MambaRmsnormGated => QuantEncoding::Bf16,
         };
         let default_out = match op_val {
-            UtilityOp::EmbedQuant | UtilityOp::GemvFp8 | UtilityOp::LinearInt8Dp4a => {
-                QuantEncoding::Bf16
-            }
+            UtilityOp::EmbedQuant
+            | UtilityOp::GemvFp8
+            | UtilityOp::LinearInt8Dp4a
+            | UtilityOp::Mamba2Conv1dSilu
+            | UtilityOp::Mamba2SsdScan
+            | UtilityOp::MambaRmsnormGated => QuantEncoding::Bf16,
             UtilityOp::Argmax => QuantEncoding::U32,
             UtilityOp::QuantActNvfp4 => QuantEncoding::Nvfp4,
             UtilityOp::QuantActFp8E4m3 => QuantEncoding::Fp8E4m3,
@@ -7363,6 +7372,7 @@ impl Parser {
                         "none" => MoeActivation::None,
                         "swiglu" => MoeActivation::SwiGlu,
                         "clamped_relu2" => MoeActivation::ClampedRelu2,
+                        "relu2" => MoeActivation::Relu2,
                         other => {
                             return Err(ParseError::new(
                                 sp,

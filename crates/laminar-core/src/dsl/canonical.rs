@@ -13,18 +13,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     dsl::{
-        KernelProgram, TargetArch, embedded_program, emit_cpu_bundle, emit_cuda_bundle,
-        emit_level_zero_bundle, emit_metal_bundle, lower_vulkan,
+        KernelProgram, TargetArch, embedded_program, emit_cuda_bundle, emit_level_zero_bundle,
+        emit_metal_bundle, lower_vulkan,
     },
     target::TargetSpec,
 };
 
-/// Canonical names of all 57 model-agnostic declarative kernels in `stdlib/core_ops.lam`.
+/// Canonical names of all 63 model-agnostic declarative kernels in `stdlib/core_ops.lam`.
 pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
-    // Elementwise, norms, and utilities (8)
+    // Elementwise, norms, and utilities (9)
     "laminar_rmsnorm_bf16",
     "laminar_post_norm_add_rmsnorm_bf16",
     "laminar_swiglu_bf16",
+    "laminar_relu2_bf16",
     "laminar_add_inplace_bf16",
     "laminar_embed_nvfp4_bf16",
     "laminar_argmax_f32",
@@ -67,7 +68,7 @@ pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     "laminar_gqa_attn_nvfp4_splitk",
     "laminar_gqa_attn_nvfp4_splitk_batched",
     "laminar_gqa_attn_splitk_reduce",
-    // MoE (9)
+    // MoE (11)
     "laminar_moe_router_sigmoid_bias_topk",
     "laminar_moe_router_softmax_topk",
     "laminar_moe_mxfp4_w1_act",
@@ -77,6 +78,12 @@ pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     "laminar_moe_nvfp4_gate_up_swiglu",
     "laminar_moe_bf16_gate_up_swiglu",
     "laminar_moe_bf16_down_combine",
+    "laminar_moe_bf16_w1_relu2",
+    "laminar_moe_nvfp4_w1_relu2",
+    // Mamba-2 SSM (3)
+    "laminar_mamba2_conv1d_silu",
+    "laminar_mamba2_ssd_scan",
+    "laminar_mamba_rmsnorm_gated_bf16",
     // DFlash-2 Speculative Draft & Verify (7)
     "laminar_dflash_qk_norm_rope_kv_append",
     "laminar_dflash_conv_apply",
@@ -141,6 +148,10 @@ pub enum CanonicalMoeKind {
     SoftmaxNvfp4SwiGlu,
     /// Softmax top-K router + dense BF16 SwiGLU experts.
     SoftmaxBf16SwiGlu,
+    /// Sigmoid+bias top-K router + dense BF16 unclamped ReLU² experts (Nemotron-H / Mamba-2 MoE).
+    SigmoidBiasBf16Relu2,
+    /// Sigmoid+bias top-K router + NVFP4 unclamped ReLU² experts.
+    SigmoidBiasNvfp4Relu2,
     /// Include all canonical MoE router + expert kernels.
     All,
 }
@@ -161,6 +172,9 @@ pub struct CanonicalBundleSpec {
     pub include_dflash: bool,
     /// Whether to include ModelOpt NVFP4 embedding lookup (`laminar_embed_nvfp4_bf16`).
     pub include_nvfp4_embed: bool,
+    /// Whether to include generic Mamba-2 SSM kernels (`conv1d_silu`, `ssd_scan`, `rmsnorm_gated`).
+    #[serde(default)]
+    pub include_mamba2: bool,
 }
 
 /// Alias emphasizing architecture-level kernel requirements for `GenericDecoderEngine`.
@@ -173,7 +187,7 @@ impl Default for CanonicalBundleSpec {
 }
 
 impl CanonicalBundleSpec {
-    /// Full canonical suite containing all 57 declarative kernels in `stdlib/core_ops.lam`.
+    /// Full canonical suite containing all 63 declarative kernels in `stdlib/core_ops.lam`.
     #[must_use]
     pub fn full() -> Self {
         Self {
@@ -192,6 +206,7 @@ impl CanonicalBundleSpec {
             moe: CanonicalMoeKind::All,
             include_dflash: true,
             include_nvfp4_embed: true,
+            include_mamba2: true,
         }
     }
 
@@ -214,6 +229,7 @@ impl CanonicalBundleSpec {
             moe: CanonicalMoeKind::None,
             include_dflash: false,
             include_nvfp4_embed: true,
+            include_mamba2: false,
         }
     }
 
@@ -230,6 +246,7 @@ impl CanonicalBundleSpec {
             moe: CanonicalMoeKind::None,
             include_dflash: false,
             include_nvfp4_embed: false,
+            include_mamba2: false,
         }
     }
 
@@ -249,6 +266,7 @@ impl CanonicalBundleSpec {
             moe: CanonicalMoeKind::SoftmaxNvfp4SwiGlu,
             include_dflash: false,
             include_nvfp4_embed: true,
+            include_mamba2: false,
         }
     }
 
@@ -265,6 +283,7 @@ impl CanonicalBundleSpec {
         selected.insert("laminar_rmsnorm_bf16");
         selected.insert("laminar_post_norm_add_rmsnorm_bf16");
         selected.insert("laminar_swiglu_bf16");
+        selected.insert("laminar_relu2_bf16");
         selected.insert("laminar_add_inplace_bf16");
         selected.insert("laminar_argmax_f32");
         if self.include_nvfp4_embed {
@@ -378,6 +397,16 @@ impl CanonicalBundleSpec {
                 selected.insert("laminar_moe_bf16_gate_up_swiglu");
                 selected.insert("laminar_moe_bf16_down_combine");
             }
+            CanonicalMoeKind::SigmoidBiasBf16Relu2 => {
+                selected.insert("laminar_moe_router_sigmoid_bias_topk");
+                selected.insert("laminar_moe_bf16_w1_relu2");
+                selected.insert("laminar_moe_bf16_down_combine");
+            }
+            CanonicalMoeKind::SigmoidBiasNvfp4Relu2 => {
+                selected.insert("laminar_moe_router_sigmoid_bias_topk");
+                selected.insert("laminar_moe_nvfp4_w1_relu2");
+                selected.insert("laminar_moe_nvfp4_w2_combine");
+            }
             CanonicalMoeKind::All => {
                 selected.insert("laminar_moe_router_sigmoid_bias_topk");
                 selected.insert("laminar_moe_router_softmax_topk");
@@ -388,7 +417,15 @@ impl CanonicalBundleSpec {
                 selected.insert("laminar_moe_nvfp4_gate_up_swiglu");
                 selected.insert("laminar_moe_bf16_gate_up_swiglu");
                 selected.insert("laminar_moe_bf16_down_combine");
+                selected.insert("laminar_moe_bf16_w1_relu2");
+                selected.insert("laminar_moe_nvfp4_w1_relu2");
             }
+        }
+
+        if self.include_mamba2 {
+            selected.insert("laminar_mamba2_conv1d_silu");
+            selected.insert("laminar_mamba2_ssd_scan");
+            selected.insert("laminar_mamba_rmsnorm_gated_bf16");
         }
 
         if self.include_dflash {
@@ -438,7 +475,7 @@ impl CanonicalOpSet {
     }
 }
 
-/// Returns all 57 canonical model-agnostic [`KernelProgram`]s from `stdlib/core_ops.lam`.
+/// Returns all 63 canonical model-agnostic [`KernelProgram`]s from `stdlib/core_ops.lam`.
 #[must_use]
 pub fn canonical_core_programs() -> Vec<KernelProgram> {
     CANONICAL_CORE_KERNEL_NAMES
@@ -483,34 +520,6 @@ pub fn emit_canonical_decoder_cuda_source(
 pub fn emit_canonical_decoder_metal_source(spec: &CanonicalBundleSpec) -> anyhow::Result<String> {
     let programs = select_canonical_decoder_programs(spec);
     emit_metal_bundle(&programs)
-}
-
-/// Emits one minimal, self-contained C++20 CPU SIMD (`AVX-512` / `AVX2` / `NEON`) source bundle
-/// for `spec`, selecting the local host SIMD target (`CpuNeon` on `aarch64`, `CpuAvx512` on `x86_64`).
-///
-/// # Errors
-/// Returns an error if any selected kernel fails validation or CPU lowering.
-pub fn emit_canonical_decoder_cpu_source(spec: &CanonicalBundleSpec) -> anyhow::Result<String> {
-    let arch = if cfg!(target_arch = "aarch64") {
-        TargetArch::CpuNeon
-    } else {
-        TargetArch::CpuAvx512
-    };
-    emit_canonical_decoder_cpu_source_for_arch(spec, arch)
-}
-
-/// Emits one minimal, self-contained C++20 CPU SIMD source bundle for `spec` targeting an explicit
-/// CPU [`TargetArch`] (`CpuAvx512`, `CpuAvx2`, or `CpuNeon`).
-///
-/// # Errors
-/// Returns an error if any selected kernel fails validation or CPU lowering.
-pub fn emit_canonical_decoder_cpu_source_for_arch(
-    spec: &CanonicalBundleSpec,
-    arch: TargetArch,
-) -> anyhow::Result<String> {
-    let programs = select_canonical_decoder_programs(spec);
-    let emitted = emit_cpu_bundle("laminar_canonical_cpu", &programs, arch)?;
-    Ok(emitted.source)
 }
 
 /// Emits one GLSL 4.60 / SPIR-V 1.3 compute shader per selected canonical kernel in `spec`,
@@ -634,33 +643,10 @@ mod tests {
     }
 
     #[test]
-    fn canonical_core_suite_emits_all_57_for_cpu_vulkan_and_level_zero() {
+    fn canonical_core_suite_emits_all_for_vulkan_and_level_zero() {
         let spec = CanonicalBundleSpec::full();
 
-        // 1. CPU SIMD (NEON & AVX-512)
-        let cpu_neon = emit_canonical_decoder_cpu_source_for_arch(&spec, TargetArch::CpuNeon)
-            .expect("emit full canonical CPU NEON bundle");
-        let cpu_avx512 = emit_canonical_decoder_cpu_source_for_arch(&spec, TargetArch::CpuAvx512)
-            .expect("emit full canonical CPU AVX-512 bundle");
-        let cpu_host =
-            emit_canonical_decoder_cpu_source(&spec).expect("emit full canonical CPU host bundle");
-        assert_ne!(cpu_host, "");
-        for &name in CANONICAL_CORE_KERNEL_NAMES {
-            assert!(
-                cpu_neon.contains(&format!("void {name}(")),
-                "canonical CPU NEON bundle missing `void {name}(`"
-            );
-            assert!(
-                cpu_avx512.contains(&format!("void {name}(")),
-                "canonical CPU AVX-512 bundle missing `void {name}(`"
-            );
-            assert!(
-                cpu_neon.contains(&format!("void {name}_thunk(")),
-                "canonical CPU bundle missing thunk `{name}_thunk`"
-            );
-        }
-
-        // 2. Vulkan GLSL 4.60 / SPIR-V 1.3
+        // 1. Vulkan GLSL 4.60 / SPIR-V 1.3
         let vk_shaders = emit_canonical_decoder_vulkan_shaders(&spec)
             .expect("emit full canonical Vulkan shaders");
         assert_eq!(vk_shaders.len(), CANONICAL_CORE_KERNEL_NAMES.len());
@@ -674,7 +660,7 @@ mod tests {
             );
         }
 
-        // 3. Intel Level Zero OpenCL-C 2.0 (all 57 canonical kernels with 0 errors)
+        // 2. Intel Level Zero OpenCL-C 2.0 (all canonical kernels with 0 errors)
         let l0_src = emit_canonical_decoder_level_zero_source(&spec)
             .expect("emit full canonical Level Zero OpenCL-C bundle");
         for &name in CANONICAL_CORE_KERNEL_NAMES {
@@ -683,7 +669,7 @@ mod tests {
                 "canonical Level Zero OpenCL-C bundle missing `kernel void {name}(`"
             );
         }
-        // Also verify per-kernel TargetArch::LevelZero emission across all 57 kernels.
+        // Also verify per-kernel TargetArch::LevelZero emission across all canonical kernels.
         for prog in canonical_core_programs() {
             let emitted = prog
                 .adapted_for(TargetArch::LevelZero)

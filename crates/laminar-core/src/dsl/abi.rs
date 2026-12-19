@@ -679,14 +679,14 @@ mod tests {
     use crate::dsl::{CANONICAL_CORE_KERNEL_NAMES, canonical_core_programs};
 
     #[test]
-    fn canonical_core_57_kernels_have_valid_unique_abis() {
+    fn canonical_core_kernels_have_valid_unique_abis() {
         const FORBIDDEN_C_TYPES: &[&str] = &[
             "int", "float", "double", "uint32_t", "int64_t", "uint64_t", "uint8_t", "uint16_t",
         ];
 
         let programs = canonical_core_programs();
-        assert_eq!(programs.len(), 57);
-        assert_eq!(CANONICAL_CORE_KERNEL_NAMES.len(), 57);
+        assert_eq!(programs.len(), 63);
+        assert_eq!(CANONICAL_CORE_KERNEL_NAMES.len(), 63);
 
         for prog in &programs {
             let abi = prog
@@ -801,7 +801,7 @@ mod tests {
             assert!(vk_meta.block_dim[0] > 0);
             struct_count += 1;
         }
-        assert_eq!(struct_count, 57);
+        assert_eq!(struct_count, 63);
 
         // Compile the generated Rust module with real `rustc` to verify every generated
         // `#[repr(C)]` struct and `const _: () = assert!(size_of::<...>() == ...)` passes.

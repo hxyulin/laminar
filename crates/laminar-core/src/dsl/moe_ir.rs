@@ -164,6 +164,8 @@ pub enum MoeActivation {
     SwiGlu,
     /// Clamped tanh + squared ReLU (`relu(bf16(clamp_scale * tanh(clamp(x * inv_clamp_scale, -10, 10))))^2`).
     ClampedRelu2,
+    /// Unclamped squared ReLU (`max(0.0, x) * max(0.0, x)`).
+    Relu2,
 }
 
 impl MoeActivation {
@@ -174,6 +176,7 @@ impl MoeActivation {
             Self::None => "none",
             Self::SwiGlu => "swiglu",
             Self::ClampedRelu2 => "clamped_relu2",
+            Self::Relu2 => "relu2",
         }
     }
 }

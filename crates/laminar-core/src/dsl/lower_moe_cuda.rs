@@ -383,6 +383,9 @@ fn emit_expert_w1_cuda(
         MoeActivation::ClampedRelu2 => {
             "expert_hidden[dst] = siphon_moe_cuda::apply_clamped_relu2(acc, clamp_scale, inv_clamp_scale);"
         }
+        MoeActivation::Relu2 => {
+            "{ const float r = fmaxf(0.0f, acc); expert_hidden[dst] = __float2bfloat16_rn(r * r); }"
+        }
         MoeActivation::SwiGlu => {
             "expert_hidden[dst] = __float2bfloat16_rn(siphon_dsl::fast_silu_f32(acc));"
         }

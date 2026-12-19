@@ -1585,11 +1585,7 @@ pub fn ref_moe_router_topk(input: &MoeRouterInput<'_>) -> MoeRouterOutput {
                     chosen.push(best_e);
                     w_sum += scores[best_e];
                 }
-                let inv_sum = if w_sum > 0.0 {
-                    routed_scale / w_sum
-                } else {
-                    0.0
-                };
+                let inv_sum = routed_scale / (w_sum + 1e-20_f64);
                 for (k, &e) in chosen.iter().enumerate() {
                     topk_ids[r * topk + k] = e as u32;
                     topk_weights[r * topk + k] = (scores[e] * inv_sum) as f32;
@@ -1695,6 +1691,18 @@ pub enum MoeExpertNvfp4Input<'a> {
         clamp_scale: f64,
         inv_clamp_scale: f64,
     },
+    /// Routed expert W1 + unclamped ReLU² (`laminar_moe_nvfp4_w1_relu2`).
+    Relu2 {
+        latent_in: &'a [u16],
+        topk_ids: &'a [u32],
+        w1_q: &'a [u8],
+        w1_s: &'a [u8],
+        num_tokens: usize,
+        topk: usize,
+        latent_dim: usize,
+        hidden_dim: usize,
+        global_scale: f64,
+    },
 }
 
 /// Returns the [`MoeActivation`] tag corresponding to a [`MoeExpertNvfp4Input`].
@@ -1703,6 +1711,7 @@ pub const fn moe_expert_activation(input: &MoeExpertNvfp4Input<'_>) -> MoeActiva
     match input {
         MoeExpertNvfp4Input::SwiGlu { .. } => MoeActivation::SwiGlu,
         MoeExpertNvfp4Input::ClampedRelu2 { .. } => MoeActivation::ClampedRelu2,
+        MoeExpertNvfp4Input::Relu2 { .. } => MoeActivation::Relu2,
     }
 }
 
@@ -1719,7 +1728,11 @@ fn nvfp4_dot_row(x_bf16: &[u16], w_row_u8: &[u8], s_row_u8: &[u8], gs2: f64) -> 
     acc * gs2
 }
 
-/// Pure `f64` reference for NVFP4 routed expert projections (`SwiGlu` & `ClampedRelu2`).
+/// Pure `f64` reference for NVFP4 routed expert projections (`SwiGlu`, `ClampedRelu2`, & `Relu2`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "Covers SwiGlu, ClampedRelu2, and Relu2 routed expert NVFP4 paths."
+)]
 #[must_use]
 pub fn ref_moe_expert_nvfp4(input: &MoeExpertNvfp4Input<'_>) -> Vec<u16> {
     match input {
@@ -1797,6 +1810,40 @@ pub fn ref_moe_expert_nvfp4(input: &MoeExpertNvfp4Input<'_>) -> Vec<u16> {
                         let scaled = (acc * inv_clamp_scale).clamp(-10.0, 10.0);
                         let c = bf16_to_f64(f64_to_bf16(clamp_scale * scaled.tanh()));
                         let r = c.max(0.0);
+                        out[(t * topk + s) * hidden_dim + n] = f64_to_bf16(r * r);
+                    }
+                }
+            }
+            out
+        }
+        MoeExpertNvfp4Input::Relu2 {
+            latent_in,
+            topk_ids,
+            w1_q,
+            w1_s,
+            num_tokens,
+            topk,
+            latent_dim,
+            hidden_dim,
+            global_scale,
+        } => {
+            assert!(latent_dim.is_multiple_of(16));
+            let row_q = latent_dim / 2;
+            let row_s = latent_dim / 16;
+            let mut out = vec![0u16; num_tokens * topk * hidden_dim];
+            for t in 0..*num_tokens {
+                let x_row = &latent_in[t * latent_dim..(t + 1) * latent_dim];
+                for s in 0..*topk {
+                    let e = topk_ids[t * topk + s] as usize;
+                    for n in 0..*hidden_dim {
+                        let erow = e * hidden_dim + n;
+                        let acc = nvfp4_dot_row(
+                            x_row,
+                            &w1_q[erow * row_q..(erow + 1) * row_q],
+                            &w1_s[erow * row_s..(erow + 1) * row_s],
+                            *global_scale,
+                        );
+                        let r = acc.max(0.0);
                         out[(t * topk + s) * hidden_dim + n] = f64_to_bf16(r * r);
                     }
                 }
@@ -2720,6 +2767,234 @@ pub fn ref_scan_delta_rule(
 #[must_use]
 pub fn gdn_decay_f64(a_log: f64, a_val: f64, dt_bias: f64) -> f64 {
     (-a_log.exp() * softplus_f64(a_val + dt_bias)).exp()
+}
+
+/// Pure `f64` reference for `laminar_relu2_bf16`: `y[i] = bf16(max(0, x[i])^2)`.
+#[must_use]
+pub fn ref_relu2_bf16(x_bf16: &[u16]) -> Vec<u16> {
+    x_bf16
+        .iter()
+        .map(|&b| {
+            let r = bf16_to_f64(b).max(0.0);
+            f64_to_bf16(r * r)
+        })
+        .collect()
+}
+
+/// Pure `f64` reference for `laminar_moe_bf16_w1_relu2`: dense BF16 routed expert W1 + unclamped ReLU².
+#[must_use]
+pub fn ref_moe_bf16_w1_relu2(
+    latent_in: &[u16],
+    topk_ids: &[u32],
+    w1: &[u16],
+    num_tokens: usize,
+    topk: usize,
+    latent_dim: usize,
+    hidden_dim: usize,
+) -> Vec<u16> {
+    assert_eq!(latent_in.len(), num_tokens * latent_dim);
+    assert_eq!(topk_ids.len(), num_tokens * topk);
+    let mut out = vec![0u16; num_tokens * topk * hidden_dim];
+    for t in 0..num_tokens {
+        let x_row = &latent_in[t * latent_dim..(t + 1) * latent_dim];
+        for s in 0..topk {
+            let e = topk_ids[t * topk + s] as usize;
+            for n in 0..hidden_dim {
+                let erow = e * hidden_dim + n;
+                let w_row = &w1[erow * latent_dim..(erow + 1) * latent_dim];
+                let mut acc = 0.0_f64;
+                for c in 0..latent_dim {
+                    acc += bf16_to_f64(w_row[c]) * bf16_to_f64(x_row[c]);
+                }
+                let r = acc.max(0.0);
+                out[(t * topk + s) * hidden_dim + n] = f64_to_bf16(r * r);
+            }
+        }
+    }
+    out
+}
+
+/// Output of [`ref_mamba2_conv1d_silu`].
+#[derive(Clone, Debug)]
+pub struct Mamba2Conv1dOutput {
+    /// BF16 output `[n_toks, channels]`.
+    pub out_y: Vec<u16>,
+    /// Updated F32 conv state `[channels, kernel_size - 1]`.
+    pub conv_state: Vec<f32>,
+}
+
+/// Pure `f64` reference for `laminar_mamba2_conv1d_silu`.
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Matches laminar_mamba2_conv1d_silu exact ABI parameters."
+)]
+pub fn ref_mamba2_conv1d_silu(
+    x_in: &[u16],
+    conv_w: &[f32],
+    conv_b: &[f32],
+    conv_state_init: &[f32],
+    n_toks: usize,
+    channels: usize,
+    kernel_size: usize,
+    in_stride: usize,
+    in_offset: usize,
+    has_bias: bool,
+) -> Mamba2Conv1dOutput {
+    assert!(kernel_size >= 1);
+    let state_len = kernel_size - 1;
+    assert_eq!(conv_w.len(), channels * kernel_size);
+    assert_eq!(conv_state_init.len(), channels * state_len);
+    let mut state_f64: Vec<f64> = conv_state_init.iter().map(|&v| f64::from(v)).collect();
+    let mut out_y = vec![0u16; n_toks * channels];
+
+    for c in 0..channels {
+        let bias = if has_bias { f64::from(conv_b[c]) } else { 0.0 };
+        let st_base = c * state_len;
+        let w_base = c * kernel_size;
+        for t in 0..n_toks {
+            let x_t = bf16_to_f64(x_in[t * in_stride + in_offset + c]);
+            let mut acc = bias;
+            for k in 0..state_len {
+                acc += state_f64[st_base + k] * f64::from(conv_w[w_base + k]);
+            }
+            acc += x_t * f64::from(conv_w[w_base + state_len]);
+            if state_len > 0 {
+                for k in 0..(state_len - 1) {
+                    state_f64[st_base + k] = state_f64[st_base + k + 1];
+                }
+                state_f64[st_base + state_len - 1] = x_t;
+            }
+            out_y[t * channels + c] = f64_to_bf16(silu_f64(acc));
+        }
+    }
+
+    Mamba2Conv1dOutput {
+        out_y,
+        conv_state: state_f64.into_iter().map(|v| v as f32).collect(),
+    }
+}
+
+/// Output of [`ref_mamba2_ssd_scan`].
+#[derive(Clone, Debug)]
+pub struct Mamba2SsdScanOutput {
+    /// BF16 output `[n_toks, n_heads * head_dim]`.
+    pub y_out: Vec<u16>,
+    /// Updated F32 SSM state `[n_heads, head_dim, d_state]`.
+    pub ssm_state: Vec<f32>,
+}
+
+/// Pure `f64` reference for `laminar_mamba2_ssd_scan` (`g = h / (n_heads / n_groups)`).
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::similar_names,
+    reason = "Matches laminar_mamba2_ssd_scan exact ABI parameters (dt_in, dt_min, dt_max)."
+)]
+pub fn ref_mamba2_ssd_scan(
+    x_bc: &[u16],
+    dt_in: &[u16],
+    dt_bias: &[f32],
+    a_neg: &[f32],
+    d_skip: &[f32],
+    ssm_state_init: &[f32],
+    n_toks: usize,
+    n_heads: usize,
+    head_dim: usize,
+    d_state: usize,
+    n_groups: usize,
+    dt_stride: usize,
+    dt_offset: usize,
+    dt_min: f64,
+    dt_max: f64,
+) -> Mamba2SsdScanOutput {
+    assert!(n_groups > 0 && n_heads.is_multiple_of(n_groups));
+    let heads_per_group = n_heads / n_groups;
+    let d_inner = n_heads * head_dim;
+    let ng_ds = n_groups * d_state;
+    let x_bc_stride = d_inner + 2 * ng_ds;
+    assert_eq!(x_bc.len(), n_toks * x_bc_stride);
+    assert_eq!(ssm_state_init.len(), n_heads * head_dim * d_state);
+
+    let mut state_f64: Vec<f64> = ssm_state_init.iter().map(|&v| f64::from(v)).collect();
+    let mut y_out = vec![0u16; n_toks * d_inner];
+
+    for h in 0..n_heads {
+        let g = h / heads_per_group;
+        let bias_h = f64::from(dt_bias[h]);
+        let aneg_h = f64::from(a_neg[h]);
+        let dskip_h = f64::from(d_skip[h]);
+        for t in 0..n_toks {
+            let dt_raw = bf16_to_f64(dt_in[t * dt_stride + dt_offset + h]) + bias_h;
+            let dt = softplus_f64(dt_raw).clamp(dt_min, dt_max);
+            let da = (dt * aneg_h).exp();
+            let xbc_row = t * x_bc_stride;
+            let b_base = xbc_row + d_inner + g * d_state;
+            let c_base = b_base + ng_ds;
+            for p in 0..head_dim {
+                let x_val = bf16_to_f64(x_bc[xbc_row + h * head_dim + p]);
+                let dtx = dt * x_val;
+                let st_base = (h * head_dim + p) * d_state;
+                let mut acc = 0.0_f64;
+                for s in 0..d_state {
+                    let b_val = bf16_to_f64(x_bc[b_base + s]);
+                    let c_val = bf16_to_f64(x_bc[c_base + s]);
+                    let ns = state_f64[st_base + s] * da + dtx * b_val;
+                    state_f64[st_base + s] = ns;
+                    acc += ns * c_val;
+                }
+                y_out[t * d_inner + h * head_dim + p] = f64_to_bf16(acc + dskip_h * x_val);
+            }
+        }
+    }
+
+    Mamba2SsdScanOutput {
+        y_out,
+        ssm_state: state_f64.into_iter().map(|v| v as f32).collect(),
+    }
+}
+
+/// Pure `f64` reference for `laminar_mamba_rmsnorm_gated_bf16` (`norm_before_gate = false`).
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Matches laminar_mamba_rmsnorm_gated_bf16 exact ABI parameters."
+)]
+pub fn ref_mamba_rmsnorm_gated_bf16(
+    y: &[u16],
+    z_in: &[u16],
+    w: &[f32],
+    n_toks: usize,
+    n_groups: usize,
+    group_size: usize,
+    gate_stride: usize,
+    gate_offset: usize,
+    eps: f64,
+) -> Vec<u16> {
+    let d_inner = n_groups * group_size;
+    assert_eq!(y.len(), n_toks * d_inner);
+    assert_eq!(w.len(), d_inner);
+    let mut out = vec![0u16; n_toks * d_inner];
+
+    for t in 0..n_toks {
+        for g in 0..n_groups {
+            let y_base = t * d_inner + g * group_size;
+            let z_base = t * gate_stride + gate_offset + g * group_size;
+            let w_base = g * group_size;
+            let mut gated = vec![0.0_f64; group_size];
+            let mut ss = 0.0_f64;
+            for i in 0..group_size {
+                let gv = bf16_to_f64(y[y_base + i]) * silu_f64(bf16_to_f64(z_in[z_base + i]));
+                gated[i] = gv;
+                ss += gv * gv;
+            }
+            let inv_rms = 1.0 / (ss / (group_size as f64) + eps).sqrt();
+            for i in 0..group_size {
+                out[y_base + i] = f64_to_bf16(gated[i] * inv_rms * f64::from(w[w_base + i]));
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

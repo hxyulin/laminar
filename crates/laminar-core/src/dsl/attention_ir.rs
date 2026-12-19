@@ -901,7 +901,6 @@ mod tests {
                 TargetArch::CudaSm89,
                 TargetArch::Metal,
                 TargetArch::VulkanCoopMat,
-                TargetArch::CpuNeon,
             ] {
                 let adapted = prog.adapted_for(arch);
                 let emitted = adapted

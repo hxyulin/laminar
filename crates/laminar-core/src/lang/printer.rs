@@ -2102,12 +2102,18 @@ fn write_utility_desc_body(out: &mut String, util: &UtilitySpec) {
         | UtilityOp::QuantActInt8
         | UtilityOp::EmbedWideInit
         | UtilityOp::GemvFp8
-        | UtilityOp::LinearInt8Dp4a => QuantEncoding::Bf16,
+        | UtilityOp::LinearInt8Dp4a
+        | UtilityOp::Mamba2Conv1dSilu
+        | UtilityOp::Mamba2SsdScan
+        | UtilityOp::MambaRmsnormGated => QuantEncoding::Bf16,
     };
     let default_out = match util.op {
-        UtilityOp::EmbedQuant | UtilityOp::GemvFp8 | UtilityOp::LinearInt8Dp4a => {
-            QuantEncoding::Bf16
-        }
+        UtilityOp::EmbedQuant
+        | UtilityOp::GemvFp8
+        | UtilityOp::LinearInt8Dp4a
+        | UtilityOp::Mamba2Conv1dSilu
+        | UtilityOp::Mamba2SsdScan
+        | UtilityOp::MambaRmsnormGated => QuantEncoding::Bf16,
         UtilityOp::Argmax => QuantEncoding::U32,
         UtilityOp::QuantActNvfp4 => QuantEncoding::Nvfp4,
         UtilityOp::QuantActFp8E4m3 => QuantEncoding::Fp8E4m3,

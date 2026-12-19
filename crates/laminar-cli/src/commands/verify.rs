@@ -100,43 +100,11 @@ fn resolve_target_for_sanitizer(target: VerifyTarget) -> VerifyTarget {
     }
 }
 
-/// Queries the host C++ compiler for its shared ASan runtime path (`libclang_rt.asan_osx_dynamic.dylib`
-/// on macOS, `libasan.so` on Linux) so `dlopen` of an ASan-instrumented kernel library works cleanly.
-fn resolve_asan_runtime_path() -> anyhow::Result<PathBuf> {
-    let (compiler, lib_name) = if cfg!(target_os = "macos") {
-        ("clang++", "libclang_rt.asan_osx_dynamic.dylib")
-    } else {
-        ("g++", "libasan.so")
-    };
-    let out = ProcessCommand::new(compiler)
-        .arg(format!("--print-file-name={lib_name}"))
-        .output()
-        .with_context(|| format!("failed to query `{compiler} --print-file-name={lib_name}`"))?;
-    ensure!(
-        out.status.success(),
-        "{compiler} --print-file-name={lib_name} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    let path = PathBuf::from(&raw);
-    ensure!(
-        path.is_file(),
-        "could not locate ASan shared runtime `{lib_name}` (compiler returned `{raw}`)"
-    );
-    Ok(path)
-}
-
 /// If the current process does not yet have the requested backend sanitizer active in its
 /// startup environment, re-execs the current `laminar` binary with the appropriate sanitizer
 /// wrapper/environment and returns `Ok(true)` once the child exits cleanly.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Dispatches clean sanitizer startup re-exec across CPU (ASan/UBSan), Metal, CUDA, and Vulkan."
-)]
 fn maybe_reexec_under_sanitizer(target: VerifyTarget) -> anyhow::Result<bool> {
-    // Explicit recursion sentinel: macOS ASan's own initializer strips itself from
-    // `DYLD_INSERT_LIBRARIES` after dyld loads it, so checking `DYLD_INSERT_LIBRARIES` alone
-    // would loop forever!
+    // Explicit recursion sentinel to prevent infinite re-exec loops.
     if std::env::var("LAMINAR_SANITIZER_REEXEC").as_deref() == Ok("1") {
         return Ok(false);
     }
@@ -145,37 +113,6 @@ fn maybe_reexec_under_sanitizer(target: VerifyTarget) -> anyhow::Result<bool> {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
 
     match target {
-        VerifyTarget::Cpu => {
-            let preload_var = if cfg!(target_os = "macos") {
-                "DYLD_INSERT_LIBRARIES"
-            } else {
-                "LD_PRELOAD"
-            };
-            let current = std::env::var(preload_var).unwrap_or_default();
-            if current.contains("asan") {
-                return Ok(false);
-            }
-            let asan_path = resolve_asan_runtime_path()?;
-            let asan_str = asan_path.to_string_lossy();
-            let merged = if current.is_empty() {
-                asan_str.into_owned()
-            } else {
-                format!("{asan_str}:{current}")
-            };
-            let status = ProcessCommand::new(&exe)
-                .args(&args)
-                .env(preload_var, merged)
-                .env("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1")
-                .env("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
-                .env("LAMINAR_SANITIZER_REEXEC", "1")
-                .status()
-                .with_context(|| format!("re-exec `{}` under ASan/UBSan", exe.display()))?;
-            ensure!(
-                status.success(),
-                "CPU ASan/UBSan verification failed (exit status: {status})"
-            );
-            Ok(true)
-        }
         VerifyTarget::Metal | VerifyTarget::Metal3 => {
             if std::env::var("MTL_SHADER_VALIDATION").as_deref() == Ok("1") {
                 return Ok(false);
@@ -238,7 +175,7 @@ fn maybe_reexec_under_sanitizer(target: VerifyTarget) -> anyhow::Result<bool> {
             );
             Ok(true)
         }
-        VerifyTarget::Auto | VerifyTarget::CpuRust => Ok(false),
+        VerifyTarget::Auto | VerifyTarget::Cpu | VerifyTarget::CpuRust => Ok(false),
     }
 }
 

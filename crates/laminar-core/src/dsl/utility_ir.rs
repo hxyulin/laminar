@@ -42,6 +42,12 @@ pub enum UtilityOp {
     GemvFp8,
     /// Multi-segment native INT8 `dp4a` GEMV (1-row fused quant, multi-row, or LM-head argmax).
     LinearInt8Dp4a,
+    /// Multi-token Mamba-2 strided causal depthwise Conv1D + SiLU with in-place F32 `conv_state`.
+    Mamba2Conv1dSilu,
+    /// Multi-token Mamba-2 grouped SSD state-space scan (`g = h / (n_heads / n_groups)`) with in-place F32 `ssm_state`.
+    Mamba2SsdScan,
+    /// Multi-token Mamba-2 gated per-group RMSNorm (`norm_before_gate = false`: `RMSNorm(y * silu(z)) * w`).
+    MambaRmsnormGated,
 }
 
 impl UtilityOp {
@@ -57,6 +63,9 @@ impl UtilityOp {
             Self::EmbedWideInit => "embed_wide_init",
             Self::GemvFp8 => "gemv_fp8",
             Self::LinearInt8Dp4a => "linear_int8_dp4a",
+            Self::Mamba2Conv1dSilu => "mamba2_conv1d_silu",
+            Self::Mamba2SsdScan => "mamba2_ssd_scan",
+            Self::MambaRmsnormGated => "mamba_rmsnorm_gated",
         }
     }
 }
@@ -93,7 +102,11 @@ impl UtilitySpec {
             UtilityOp::EmbedQuant | UtilityOp::QuantActNvfp4 => QuantEncoding::Nvfp4,
             UtilityOp::QuantActFp8E4m3 | UtilityOp::GemvFp8 => QuantEncoding::Fp8E4m3,
             UtilityOp::QuantActInt8 | UtilityOp::LinearInt8Dp4a => QuantEncoding::Int8,
-            UtilityOp::Argmax | UtilityOp::EmbedWideInit => self.in_enc,
+            UtilityOp::Argmax
+            | UtilityOp::EmbedWideInit
+            | UtilityOp::Mamba2Conv1dSilu
+            | UtilityOp::Mamba2SsdScan
+            | UtilityOp::MambaRmsnormGated => self.in_enc,
         }
     }
 
@@ -104,7 +117,10 @@ impl UtilitySpec {
             UtilityOp::EmbedQuant
             | UtilityOp::EmbedWideInit
             | UtilityOp::GemvFp8
-            | UtilityOp::LinearInt8Dp4a => self.out_enc,
+            | UtilityOp::LinearInt8Dp4a
+            | UtilityOp::Mamba2Conv1dSilu
+            | UtilityOp::Mamba2SsdScan
+            | UtilityOp::MambaRmsnormGated => self.out_enc,
             UtilityOp::Argmax => QuantEncoding::U32,
             UtilityOp::QuantActNvfp4 | UtilityOp::QuantActFp8E4m3 => QuantEncoding::U8,
             UtilityOp::QuantActInt8 => QuantEncoding::Int8,
@@ -112,6 +128,10 @@ impl UtilitySpec {
     }
 
     /// Returns the ordered CUDA/Metal ABI parameter list for this descriptor.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Derives exact canonical ABIs across all UtilityOp variants."
+    )]
     #[must_use]
     pub fn full_cuda_params(&self) -> Vec<TileParam> {
         if !self.params.is_empty() {
@@ -197,6 +217,49 @@ impl UtilitySpec {
                 buf("partial_idxs", ArgRole::Output, QuantEncoding::I32, false),
                 scl("vocab", QuantEncoding::I32),
             ],
+            UtilityOp::Mamba2Conv1dSilu => vec![
+                buf("x_in", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf("conv_w", ArgRole::ReadOnlyWeight, QuantEncoding::F32, true),
+                buf("conv_b", ArgRole::ReadOnlyWeight, QuantEncoding::F32, true),
+                buf("conv_state", ArgRole::State, QuantEncoding::F32, false),
+                buf("out_y", ArgRole::Output, QuantEncoding::Bf16, false),
+                scl("n_toks", QuantEncoding::U32),
+                scl("channels", QuantEncoding::U32),
+                scl("kernel_size", QuantEncoding::U32),
+                scl("in_stride", QuantEncoding::U32),
+                scl("in_offset", QuantEncoding::U32),
+                scl("has_bias", QuantEncoding::U32),
+            ],
+            UtilityOp::Mamba2SsdScan => vec![
+                buf("x_bc", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf("dt_in", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf("dt_bias", ArgRole::ReadOnlyWeight, QuantEncoding::F32, true),
+                buf("a_neg", ArgRole::ReadOnlyWeight, QuantEncoding::F32, true),
+                buf("d_skip", ArgRole::ReadOnlyWeight, QuantEncoding::F32, true),
+                buf("ssm_state", ArgRole::State, QuantEncoding::F32, false),
+                buf("y_out", ArgRole::Output, QuantEncoding::Bf16, false),
+                scl("n_toks", QuantEncoding::U32),
+                scl("n_heads", QuantEncoding::U32),
+                scl("head_dim", QuantEncoding::U32),
+                scl("d_state", QuantEncoding::U32),
+                scl("n_groups", QuantEncoding::U32),
+                scl("dt_stride", QuantEncoding::U32),
+                scl("dt_offset", QuantEncoding::U32),
+                scl("dt_min", QuantEncoding::F32),
+                scl("dt_max", QuantEncoding::F32),
+            ],
+            UtilityOp::MambaRmsnormGated => vec![
+                buf("y", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf("z_in", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf("w", ArgRole::ReadOnlyWeight, QuantEncoding::F32, true),
+                buf("out_y", ArgRole::Output, QuantEncoding::Bf16, false),
+                scl("n_toks", QuantEncoding::U32),
+                scl("n_groups", QuantEncoding::U32),
+                scl("group_size", QuantEncoding::U32),
+                scl("gate_stride", QuantEncoding::U32),
+                scl("gate_offset", QuantEncoding::U32),
+                scl("eps", QuantEncoding::F32),
+            ],
         }
     }
 
@@ -224,12 +287,17 @@ impl UtilitySpec {
     #[must_use]
     pub const fn estimated_smem_bytes(&self) -> usize {
         match self.op {
-            UtilityOp::EmbedQuant | UtilityOp::QuantActNvfp4 | UtilityOp::QuantActFp8E4m3 => 8 * 4,
+            UtilityOp::EmbedQuant
+            | UtilityOp::QuantActNvfp4
+            | UtilityOp::QuantActFp8E4m3
+            | UtilityOp::MambaRmsnormGated => 8 * 4,
             UtilityOp::Argmax => 8 * 8,
             UtilityOp::QuantActInt8
             | UtilityOp::EmbedWideInit
             | UtilityOp::GemvFp8
-            | UtilityOp::LinearInt8Dp4a => 0,
+            | UtilityOp::LinearInt8Dp4a
+            | UtilityOp::Mamba2Conv1dSilu
+            | UtilityOp::Mamba2SsdScan => 0,
         }
     }
 
@@ -238,14 +306,17 @@ impl UtilitySpec {
     pub const fn estimated_smem_bytes_for_arch(&self, arch: TargetArch) -> usize {
         if matches!(arch, TargetArch::Metal) {
             return match self.op {
-                UtilityOp::EmbedQuant | UtilityOp::QuantActNvfp4 | UtilityOp::QuantActFp8E4m3 => {
-                    8 * 4
-                }
+                UtilityOp::EmbedQuant
+                | UtilityOp::QuantActNvfp4
+                | UtilityOp::QuantActFp8E4m3
+                | UtilityOp::MambaRmsnormGated => 8 * 4,
                 UtilityOp::Argmax => 256 * 8,
                 UtilityOp::QuantActInt8
                 | UtilityOp::EmbedWideInit
                 | UtilityOp::GemvFp8
-                | UtilityOp::LinearInt8Dp4a => 0,
+                | UtilityOp::LinearInt8Dp4a
+                | UtilityOp::Mamba2Conv1dSilu
+                | UtilityOp::Mamba2SsdScan => 0,
             };
         }
         self.estimated_smem_bytes()
@@ -254,12 +325,16 @@ impl UtilitySpec {
     /// Default [`TileSchedule`] matching the exact block/tile geometry of this op.
     #[must_use]
     pub const fn default_schedule(&self) -> TileSchedule {
+        let block_threads = match self.op {
+            UtilityOp::Mamba2SsdScan => 128,
+            _ => 256,
+        };
         TileSchedule {
-            block_threads: 256,
+            block_threads,
             rows_per_warp: 1,
             tile_m: 1,
             tile_n: 1,
-            tile_k: 256,
+            tile_k: block_threads,
             split_k: 1,
             vec_bytes: 16,
             unroll: 1,
@@ -312,6 +387,15 @@ impl UtilitySpec {
                 ensure!(
                     self.in_enc == QuantEncoding::Bf16 && self.out_enc == QuantEncoding::F32,
                     "utility_desc `embed_wide_init` requires `in_enc = bf16` and `out_enc = f32`"
+                );
+            }
+            UtilityOp::Mamba2Conv1dSilu
+            | UtilityOp::Mamba2SsdScan
+            | UtilityOp::MambaRmsnormGated => {
+                ensure!(
+                    self.in_enc == QuantEncoding::Bf16 && self.out_enc == QuantEncoding::Bf16,
+                    "utility_desc `{}` requires `in_enc = bf16` and `out_enc = bf16`",
+                    self.op.keyword()
                 );
             }
             UtilityOp::GemvFp8 | UtilityOp::LinearInt8Dp4a => {}

@@ -20,12 +20,13 @@ use anyhow::{Context as _, bail, ensure};
 
 use crate::cpu_pool::RustHybridPool;
 
-/// All 47 canonical kernels natively accelerated by [`RustCpuRuntime`].
+/// All 53 canonical kernels natively accelerated by [`RustCpuRuntime`].
 pub const RUST_CPU_CANONICAL_KERNELS: &[&str] = &[
-    // Norm / Elementwise / Utility (8)
+    // Norm / Elementwise / Utility (9)
     "laminar_rmsnorm_bf16",
     "laminar_post_norm_add_rmsnorm_bf16",
     "laminar_swiglu_bf16",
+    "laminar_relu2_bf16",
     "laminar_add_inplace_bf16",
     "laminar_embed_nvfp4_bf16",
     "laminar_argmax_f32",
@@ -56,7 +57,7 @@ pub const RUST_CPU_CANONICAL_KERNELS: &[&str] = &[
     "laminar_gqa_attn_nvfp4_splitk",
     "laminar_gqa_attn_nvfp4_splitk_batched",
     "laminar_gqa_attn_splitk_reduce",
-    // MoE (9)
+    // MoE (11)
     "laminar_moe_router_sigmoid_bias_topk",
     "laminar_moe_router_softmax_topk",
     "laminar_moe_mxfp4_w1_act",
@@ -66,6 +67,12 @@ pub const RUST_CPU_CANONICAL_KERNELS: &[&str] = &[
     "laminar_moe_nvfp4_gate_up_swiglu",
     "laminar_moe_bf16_gate_up_swiglu",
     "laminar_moe_bf16_down_combine",
+    "laminar_moe_bf16_w1_relu2",
+    "laminar_moe_nvfp4_w1_relu2",
+    // Mamba-2 SSM (3)
+    "laminar_mamba2_conv1d_silu",
+    "laminar_mamba2_ssd_scan",
+    "laminar_mamba_rmsnorm_gated_bf16",
     // DFlash-2 (7)
     "laminar_dflash_qk_norm_rope_kv_append",
     "laminar_dflash_conv_apply",
@@ -1178,6 +1185,7 @@ impl RustCpuRuntime {
                 self.k_post_norm_add_rmsnorm_bf16(bufs, scalars)
             }
             "laminar_swiglu_bf16" => self.k_swiglu_bf16(bufs, scalars),
+            "laminar_relu2_bf16" => self.k_relu2_bf16(bufs, scalars),
             "laminar_add_inplace_bf16" => self.k_add_inplace_bf16(bufs, scalars),
             "laminar_embed_nvfp4_bf16" => self.k_embed_nvfp4_bf16(bufs, scalars),
             "laminar_argmax_f32" => self.k_argmax_f32(bufs, scalars),
@@ -1238,6 +1246,13 @@ impl RustCpuRuntime {
             "laminar_moe_nvfp4_gate_up_swiglu" => self.k_moe_nvfp4_gate_up_swiglu(bufs, scalars),
             "laminar_moe_bf16_gate_up_swiglu" => self.k_moe_bf16_gate_up_swiglu(bufs, scalars),
             "laminar_moe_bf16_down_combine" => self.k_moe_bf16_down_combine(bufs, scalars),
+            "laminar_moe_bf16_w1_relu2" => self.k_moe_bf16_w1_relu2(bufs, scalars),
+            "laminar_moe_nvfp4_w1_relu2" => self.k_moe_nvfp4_w1_relu2(bufs, scalars),
+
+            // --- Group 5: Mamba-2 SSM (3) ---
+            "laminar_mamba2_conv1d_silu" => self.k_mamba2_conv1d_silu(bufs, scalars),
+            "laminar_mamba2_ssd_scan" => self.k_mamba2_ssd_scan(bufs, scalars),
+            "laminar_mamba_rmsnorm_gated_bf16" => self.k_mamba_rmsnorm_gated_bf16(bufs, scalars),
 
             // --- Group 5: DFlash-2 (7) ---
             "laminar_dflash_qk_norm_rope_kv_append" => {
@@ -1397,6 +1412,31 @@ impl RustCpuRuntime {
                     let g = read_bf16(gate, idx);
                     let u = read_bf16(up, idx);
                     write_bf16(y_sub, i, silu_f32(g) * u);
+                }
+            });
+        Ok(())
+    }
+
+    fn k_relu2_bf16(
+        &self,
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        ensure!(bufs.len() >= 2 && !scalars.is_empty(), "relu2_bf16 ABI");
+        let n = scalars[0].as_usize();
+        let (head, tail) = bufs.split_at_mut(1);
+        let x: &[u8] = head[0];
+        let y: &mut [u8] = tail[0];
+        ensure!(
+            x.len() >= n * 2 && y.len() >= n * 2,
+            "relu2_bf16 buffer too small"
+        );
+        self.pool
+            .parallel_chunks_mut(&mut y[..n * 2], 2, 256, |lo, y_sub, _| {
+                let count = y_sub.len() / 2;
+                for i in 0..count {
+                    let r = read_bf16(x, lo + i).max(0.0);
+                    write_bf16(y_sub, i, r * r);
                 }
             });
         Ok(())
@@ -3251,11 +3291,7 @@ impl RustCpuRuntime {
                         write_u32(id_row, k_idx, best_e as u32);
                         w_sum += scores[best_e];
                     }
-                    let inv_sum = if w_sum > 0.0 {
-                        routed_scale / w_sum
-                    } else {
-                        0.0
-                    };
+                    let inv_sum = routed_scale / (w_sum + 1e-20_f32);
                     for k_idx in 0..topk {
                         let e = read_u32(id_row, k_idx) as usize;
                         write_f32(wt_row, k_idx, scores[e] * inv_sum);
@@ -4424,6 +4460,355 @@ pub(crate) fn with_disjoint_logical_slices<R>(
     f(&mut ordered)
 }
 
+impl RustCpuRuntime {
+    fn k_moe_bf16_w1_relu2(
+        &self,
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        ensure!(
+            bufs.len() >= 4 && scalars.len() >= 4,
+            "moe_bf16_w1_relu2 ABI"
+        );
+        let num_tokens = scalars[0].as_usize();
+        let topk = scalars[1].as_usize();
+        let latent_dim = scalars[2].as_usize();
+        let hidden_dim = scalars[3].as_usize();
+        let out_slot_bytes = hidden_dim * 2;
+        let total_slots = num_tokens * topk;
+
+        let (ins, outs) = bufs.split_at_mut(3);
+        let latent_in: &[u8] = ins[0];
+        let topk_ids: &[u8] = ins[1];
+        let w1: &[u8] = ins[2];
+        let out: &mut [u8] = outs[0];
+
+        self.pool.parallel_chunks_mut(
+            &mut out[..total_slots * out_slot_bytes],
+            out_slot_bytes,
+            2,
+            |lo_slot, out_sub, scratch| {
+                let (x_f32, w_f32) = scratch.f32_pair(latent_dim, latent_dim);
+                let count = out_sub.len() / out_slot_bytes;
+                for sl in 0..count {
+                    let slot = lo_slot + sl;
+                    let t = slot / topk;
+                    let e = read_u32(topk_ids, slot) as usize;
+                    decode_bf16_row_to_f32(
+                        &latent_in[t * latent_dim * 2..(t + 1) * latent_dim * 2],
+                        x_f32,
+                    );
+                    let dst = &mut out_sub[sl * out_slot_bytes..(sl + 1) * out_slot_bytes];
+                    for n in 0..hidden_dim {
+                        let erow = e * hidden_dim + n;
+                        decode_bf16_row_to_f32(
+                            &w1[erow * latent_dim * 2..(erow + 1) * latent_dim * 2],
+                            w_f32,
+                        );
+                        let r = dot_f32(x_f32, w_f32).max(0.0);
+                        write_bf16(dst, n, r * r);
+                    }
+                }
+            },
+        );
+        Ok(())
+    }
+
+    fn k_moe_nvfp4_w1_relu2(
+        &self,
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        ensure!(
+            bufs.len() >= 5 && scalars.len() >= 5,
+            "moe_nvfp4_w1_relu2 ABI"
+        );
+        let num_tokens = scalars[0].as_usize();
+        let topk = scalars[1].as_usize();
+        let latent_dim = scalars[2].as_usize();
+        let hidden_dim = scalars[3].as_usize();
+        let global_scale = scalars[4].as_f32();
+        ensure!(latent_dim.is_multiple_of(16), "NVFP4 latent_dim % 16 != 0");
+        let row_q = latent_dim / 2;
+        let row_s = latent_dim / 16;
+        let out_slot_bytes = hidden_dim * 2;
+        let total_slots = num_tokens * topk;
+
+        let (ins, outs) = bufs.split_at_mut(4);
+        let latent_in: &[u8] = ins[0];
+        let topk_ids: &[u8] = ins[1];
+        let w1_q: &[u8] = ins[2];
+        let w1_s: &[u8] = ins[3];
+        let out: &mut [u8] = outs[0];
+
+        self.pool.parallel_chunks_mut(
+            &mut out[..total_slots * out_slot_bytes],
+            out_slot_bytes,
+            2,
+            |lo_slot, out_sub, scratch| {
+                let x_f32 = scratch.f32_slice(latent_dim);
+                let count = out_sub.len() / out_slot_bytes;
+                for sl in 0..count {
+                    let slot = lo_slot + sl;
+                    let t = slot / topk;
+                    let e = read_u32(topk_ids, slot) as usize;
+                    decode_bf16_row_to_f32(
+                        &latent_in[t * latent_dim * 2..(t + 1) * latent_dim * 2],
+                        x_f32,
+                    );
+                    let dst = &mut out_sub[sl * out_slot_bytes..(sl + 1) * out_slot_bytes];
+                    for n in 0..hidden_dim {
+                        let erow = e * hidden_dim + n;
+                        let acc = dot_f32_nvfp4_row(
+                            x_f32,
+                            &w1_q[erow * row_q..(erow + 1) * row_q],
+                            &w1_s[erow * row_s..(erow + 1) * row_s],
+                        ) * global_scale;
+                        let r = acc.max(0.0);
+                        write_bf16(dst, n, r * r);
+                    }
+                }
+            },
+        );
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Group 5: Mamba-2 SSM Kernels (3)
+    // -----------------------------------------------------------------------
+
+    fn k_mamba2_conv1d_silu(
+        &self,
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        let _ = self;
+        ensure!(
+            bufs.len() >= 5 && scalars.len() >= 6,
+            "mamba2_conv1d_silu ABI"
+        );
+        let n_toks = scalars[0].as_usize();
+        let channels = scalars[1].as_usize();
+        let kernel_size = scalars[2].as_usize();
+        let in_stride = scalars[3].as_usize();
+        let in_offset = scalars[4].as_usize();
+        let has_bias = scalars[5].as_u32() != 0;
+        if n_toks == 0 || channels == 0 || kernel_size == 0 {
+            return Ok(());
+        }
+        let state_len = kernel_size - 1;
+        let (ins, rest) = bufs.split_at_mut(3);
+        let (st_arr, out_arr) = rest.split_at_mut(1);
+        let x_in: &[u8] = ins[0];
+        let conv_w: &[u8] = ins[1];
+        let conv_b: &[u8] = ins[2];
+        let conv_state: &mut [u8] = st_arr[0];
+        let out_y: &mut [u8] = out_arr[0];
+
+        ensure!(
+            conv_w.len() >= channels * kernel_size * 4
+                && conv_state.len() >= channels * state_len * 4
+                && out_y.len() >= n_toks * channels * 2,
+            "mamba2_conv1d_silu buffer too small"
+        );
+        if has_bias {
+            ensure!(
+                conv_b.len() >= channels * 4,
+                "mamba2_conv1d_silu conv_b too small"
+            );
+        }
+
+        let mut st_row = vec![0.0_f32; state_len];
+        for c in 0..channels {
+            let bias = if has_bias { read_f32(conv_b, c) } else { 0.0 };
+            let st_base = c * state_len;
+            let w_base = c * kernel_size;
+            for (k, st_v) in st_row.iter_mut().enumerate().take(state_len) {
+                *st_v = read_f32(conv_state, st_base + k);
+            }
+            for t in 0..n_toks {
+                let x_t = read_bf16(x_in, t * in_stride + in_offset + c);
+                let mut acc = bias;
+                for (k, &st_v) in st_row.iter().enumerate().take(state_len) {
+                    acc = st_v.mul_add(read_f32(conv_w, w_base + k), acc);
+                }
+                acc = x_t.mul_add(read_f32(conv_w, w_base + state_len), acc);
+                if state_len > 0 {
+                    for k in 0..(state_len - 1) {
+                        st_row[k] = st_row[k + 1];
+                    }
+                    st_row[state_len - 1] = x_t;
+                }
+                write_bf16(out_y, t * channels + c, silu_f32(acc));
+            }
+            for (k, &st_v) in st_row.iter().enumerate().take(state_len) {
+                write_f32(conv_state, st_base + k, st_v);
+            }
+        }
+        Ok(())
+    }
+
+    fn k_mamba2_ssd_scan(
+        &self,
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        let _ = self;
+        ensure!(bufs.len() >= 7 && scalars.len() >= 9, "mamba2_ssd_scan ABI");
+        let n_toks = scalars[0].as_usize();
+        let n_heads = scalars[1].as_usize();
+        let head_dim = scalars[2].as_usize();
+        let d_state = scalars[3].as_usize();
+        let n_groups = scalars[4].as_usize();
+        let dt_stride = scalars[5].as_usize();
+        let dt_offset = scalars[6].as_usize();
+        let dt_lo = scalars[7].as_f32();
+        let dt_hi = scalars[8].as_f32();
+        if n_toks == 0 || n_heads == 0 || head_dim == 0 || d_state == 0 || n_groups == 0 {
+            return Ok(());
+        }
+        ensure!(
+            n_heads.is_multiple_of(n_groups),
+            "mamba2_ssd_scan n_heads must be divisible by n_groups"
+        );
+        let heads_per_group = n_heads / n_groups;
+        let d_inner = n_heads * head_dim;
+        let ng_ds = n_groups * d_state;
+        let x_bc_stride = d_inner + 2 * ng_ds;
+
+        let (ins, rest) = bufs.split_at_mut(5);
+        let (st_arr, out_arr) = rest.split_at_mut(1);
+        let x_bc: &[u8] = ins[0];
+        let dt_in: &[u8] = ins[1];
+        let dt_bias: &[u8] = ins[2];
+        let a_neg: &[u8] = ins[3];
+        let d_skip: &[u8] = ins[4];
+        let ssm_state: &mut [u8] = st_arr[0];
+        let y_out: &mut [u8] = out_arr[0];
+
+        ensure!(
+            x_bc.len() >= n_toks * x_bc_stride * 2
+                && dt_bias.len() >= n_heads * 4
+                && a_neg.len() >= n_heads * 4
+                && d_skip.len() >= n_heads * 4
+                && ssm_state.len() >= n_heads * head_dim * d_state * 4
+                && y_out.len() >= n_toks * d_inner * 2,
+            "mamba2_ssd_scan buffer too small"
+        );
+
+        let mut b_buf = vec![0.0_f32; d_state];
+        let mut c_buf = vec![0.0_f32; d_state];
+        for h in 0..n_heads {
+            let g = h / heads_per_group;
+            let bias_h = read_f32(dt_bias, h);
+            let aneg_h = read_f32(a_neg, h);
+            let dskip_h = read_f32(d_skip, h);
+            for t in 0..n_toks {
+                let raw = read_bf16(dt_in, t * dt_stride + dt_offset + h) + bias_h;
+                let sp = if raw > 20.0 {
+                    raw
+                } else if raw < -20.0 {
+                    raw.exp()
+                } else {
+                    (1.0_f32 + raw.exp()).ln()
+                };
+                let dt = sp.clamp(dt_lo, dt_hi);
+                let da = (dt * aneg_h).exp();
+                let xbc_row = t * x_bc_stride;
+                let b_base = xbc_row + d_inner + g * d_state;
+                let c_base = b_base + ng_ds;
+                for s in 0..d_state {
+                    b_buf[s] = read_bf16(x_bc, b_base + s);
+                    c_buf[s] = read_bf16(x_bc, c_base + s);
+                }
+                for p in 0..head_dim {
+                    let x_val = read_bf16(x_bc, xbc_row + h * head_dim + p);
+                    let dtx = dt * x_val;
+                    let st_base = (h * head_dim + p) * d_state;
+                    let mut acc = 0.0_f32;
+                    for s in 0..d_state {
+                        let old_s = read_f32(ssm_state, st_base + s);
+                        let ns = old_s.mul_add(da, dtx * b_buf[s]);
+                        write_f32(ssm_state, st_base + s, ns);
+                        acc = ns.mul_add(c_buf[s], acc);
+                    }
+                    write_bf16(
+                        y_out,
+                        t * d_inner + h * head_dim + p,
+                        dskip_h.mul_add(x_val, acc),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn k_mamba_rmsnorm_gated_bf16(
+        &self,
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        ensure!(
+            bufs.len() >= 4 && scalars.len() >= 6,
+            "mamba_rmsnorm_gated_bf16 ABI"
+        );
+        let n_toks = scalars[0].as_usize();
+        let n_groups = scalars[1].as_usize();
+        let group_size = scalars[2].as_usize();
+        let gate_stride = scalars[3].as_usize();
+        let gate_offset = scalars[4].as_usize();
+        let eps = scalars[5].as_f32();
+        if n_toks == 0 || n_groups == 0 || group_size == 0 {
+            return Ok(());
+        }
+        let d_inner = n_groups * group_size;
+        let grp_bytes = group_size * 2;
+        let total_groups = n_toks * n_groups;
+
+        let (ins, outs) = bufs.split_at_mut(3);
+        let y: &[u8] = ins[0];
+        let z_in: &[u8] = ins[1];
+        let w: &[u8] = ins[2];
+        let out_y: &mut [u8] = outs[0];
+        ensure!(
+            y.len() >= n_toks * d_inner * 2
+                && w.len() >= d_inner * 4
+                && out_y.len() >= n_toks * d_inner * 2,
+            "mamba_rmsnorm_gated_bf16 buffer too small"
+        );
+
+        self.pool.parallel_chunks_mut(
+            &mut out_y[..total_groups * grp_bytes],
+            grp_bytes,
+            2,
+            |lo_gt, out_sub, scratch| {
+                let g_buf = scratch.f32_slice(group_size);
+                let count = out_sub.len() / grp_bytes;
+                for i_gt in 0..count {
+                    let gt = lo_gt + i_gt;
+                    let t = gt / n_groups;
+                    let g = gt % n_groups;
+                    let y_base = t * d_inner + g * group_size;
+                    let z_base = t * gate_stride + gate_offset + g * group_size;
+                    let w_base = g * group_size;
+                    let mut ss = 0.0_f32;
+                    for (i, g_slot) in g_buf.iter_mut().enumerate().take(group_size) {
+                        let gv = read_bf16(y, y_base + i) * silu_f32(read_bf16(z_in, z_base + i));
+                        *g_slot = gv;
+                        ss = gv.mul_add(gv, ss);
+                    }
+                    let inv_rms = 1.0_f32 / (ss / (group_size as f32) + eps).sqrt();
+                    let dst = &mut out_sub[i_gt * grp_bytes..(i_gt + 1) * grp_bytes];
+                    for (i, &gv) in g_buf.iter().enumerate().take(group_size) {
+                        write_bf16(dst, i, gv * inv_rms * read_f32(w, w_base + i));
+                    }
+                }
+            },
+        );
+        Ok(())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Kani Formal Verification Proof Harnesses (CBMC Bounded Model Checking)
 // ---------------------------------------------------------------------------
@@ -4774,13 +5159,13 @@ mod tests {
     }
 
     #[test]
-    fn supported_kernels_list_has_47_unique_symbols() {
+    fn supported_kernels_list_has_53_unique_symbols() {
         use std::collections::BTreeSet;
         let set: BTreeSet<&str> = RustCpuRuntime::supported_kernels()
             .iter()
             .copied()
             .collect();
-        assert_eq!(set.len(), 47);
-        assert_eq!(RustCpuRuntime::supported_kernels().len(), 47);
+        assert_eq!(set.len(), 53);
+        assert_eq!(RustCpuRuntime::supported_kernels().len(), 53);
     }
 }
