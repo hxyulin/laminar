@@ -155,138 +155,6 @@ __device__ __forceinline__ void gqa16_load_q_reg(
     }
 }
 
-__device__ __forceinline__ void qk_norm_rope_kv_append_bf16_impl(
-    __nv_bfloat16* q,
-    __nv_bfloat16* k,
-    const __nv_bfloat16* v,
-    __nv_bfloat16* kv_k,
-    __nv_bfloat16* kv_v,
-    uint32_t h_idx,
-    uint32_t row_idx,
-    uint32_t pos,
-    uint64_t kv_slot_base,
-    uint32_t n_q,
-    uint32_t n_kv,
-    uint32_t head_dim,
-    float eps,
-    float rope_theta,
-    uint32_t use_rope,
-    uint32_t kv_cap,
-    uint32_t is_ring,
-    float* s_w
-) {
-    const uint32_t tid = threadIdx.x;
-    const uint32_t half_d = head_dim >> 1u;
-    const bool active = (tid < half_d);
-
-    const bool is_q = (h_idx < n_q);
-    const uint32_t h = is_q ? h_idx : (h_idx - n_q);
-    __nv_bfloat16* vec = is_q
-        ? (q + (static_cast<uint64_t>(row_idx) * static_cast<uint64_t>(n_q) + h) * static_cast<uint64_t>(head_dim))
-        : (k + (static_cast<uint64_t>(row_idx) * static_cast<uint64_t>(n_kv) + h) * static_cast<uint64_t>(head_dim));
-
-    float x0 = active ? __bfloat162float(vec[tid]) : 0.0f;
-    float x1 = active ? __bfloat162float(vec[tid + half_d]) : 0.0f;
-
-    float ss = x0 * x0 + x1 * x1;
-    ss = siphon_dsl::warp_sum_f32(ss);
-    if ((tid & 31u) == 0u) s_w[tid >> 5u] = ss;
-    __syncthreads();
-    if (!active) return;
-    const float inv = rsqrtf((s_w[0] + s_w[1]) / static_cast<float>(head_dim) + eps);
-    x0 *= inv;
-    x1 *= inv;
-
-    if (use_rope != 0u) {
-        const float fpos = static_cast<float>(pos);
-        const float freq = fpos / powf(rope_theta, static_cast<float>(2u * tid) / static_cast<float>(head_dim));
-        float sn, cs;
-        __sincosf(freq, &sn, &cs);
-        const float r0 = x0 * cs - x1 * sn;
-        const float r1 = x1 * cs + x0 * sn;
-        x0 = r0;
-        x1 = r1;
-    }
-
-    vec[tid] = __float2bfloat16_rn(x0);
-    vec[tid + half_d] = __float2bfloat16_rn(x1);
-
-    if (!is_q) {
-        const uint32_t slot = (is_ring != 0u) ? (pos % kv_cap) : pos;
-        const uint64_t dst_off = kv_slot_base
-            + (static_cast<uint64_t>(slot) * static_cast<uint64_t>(n_kv) + h) * static_cast<uint64_t>(head_dim);
-        const uint64_t v_off = (static_cast<uint64_t>(row_idx) * static_cast<uint64_t>(n_kv) + h) * static_cast<uint64_t>(head_dim);
-        kv_k[dst_off + tid] = __float2bfloat16_rn(x0);
-        kv_k[dst_off + tid + half_d] = __float2bfloat16_rn(x1);
-        kv_v[dst_off + tid] = v[v_off + tid];
-        kv_v[dst_off + tid + half_d] = v[v_off + tid + half_d];
-    }
-}
-
-__device__ __forceinline__ void qk_norm_kv_append_nvfp4_impl(
-    __nv_bfloat16* q,
-    __nv_bfloat16* k,
-    const __nv_bfloat16* v,
-    uint8_t* kv_k_u8,
-    uint8_t* kv_k_sc,
-    uint8_t* kv_v_u8,
-    uint8_t* kv_v_sc,
-    uint32_t h_idx,
-    uint32_t row_idx,
-    uint64_t tok_idx,
-    uint32_t n_q,
-    uint32_t n_kv,
-    uint32_t head_dim,
-    float eps,
-    float* s_w,
-    float* s_buf,
-    float* s_vbuf
-) {
-    const uint32_t tid = threadIdx.x;
-    const bool is_q = (h_idx < n_q);
-    const uint32_t h = is_q ? h_idx : (h_idx - n_q);
-    __nv_bfloat16* vec = is_q
-        ? (q + (static_cast<uint64_t>(row_idx) * static_cast<uint64_t>(n_q) + h) * static_cast<uint64_t>(head_dim))
-        : (k + (static_cast<uint64_t>(row_idx) * static_cast<uint64_t>(n_kv) + h) * static_cast<uint64_t>(head_dim));
-
-    const float raw = __bfloat162float(vec[tid]);
-    float ss = siphon_dsl::warp_sum_f32(raw * raw);
-    if ((tid & 31u) == 0u) s_w[tid >> 5u] = ss;
-    __syncthreads();
-    const float inv = rsqrtf((s_w[0] + s_w[1] + s_w[2] + s_w[3]) / static_cast<float>(head_dim) + eps);
-    const float normed = raw * inv;
-    vec[tid] = __float2bfloat16_rn(normed);
-
-    if (is_q) return;
-
-    s_buf[tid] = normed;
-    const uint64_t v_off = (static_cast<uint64_t>(row_idx) * static_cast<uint64_t>(n_kv) + h) * static_cast<uint64_t>(head_dim);
-    s_vbuf[tid] = __bfloat162float(v[v_off + tid]);
-    __syncthreads();
-
-    // 8 blocks of 16 elements along head_dim=128 -> threads 0..7 encode K, threads 8..15 encode V
-    const uint64_t slot_h = tok_idx * static_cast<uint64_t>(n_kv) + h;
-    if (tid < 16u) {
-        const bool is_v = (tid >= 8u);
-        const uint32_t blk = tid & 7u;
-        const float* src = is_v ? &s_vbuf[blk * 16u] : &s_buf[blk * 16u];
-        uint8_t* dst_u8 = (is_v ? kv_v_u8 : kv_k_u8) + slot_h * 64u + blk * 8u;
-        uint8_t* dst_sc = (is_v ? kv_v_sc : kv_k_sc) + slot_h * 8u + blk;
-        float amax = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < 16; ++j) amax = fmaxf(amax, fabsf(src[j]));
-        const uint8_t sc_b = siphon_dsl::f32_to_fp8_e4m3_bits(fmaxf(amax / 6.0f, 1.0f / 512.0f));
-        const float inv_sc = 1.0f / siphon_dsl::e4m3_to_f32(sc_b);
-        *dst_sc = sc_b;
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const uint8_t n0 = siphon_dsl::f32_to_e2m1_nibble(src[2 * j] * inv_sc);
-            const uint8_t n1 = siphon_dsl::f32_to_e2m1_nibble(src[2 * j + 1] * inv_sc);
-            dst_u8[j] = static_cast<uint8_t>(n0 | (n1 << 4u));
-        }
-    }
-}
-
 __device__ __forceinline__ void gqa_attn_bf16_impl(
     const __nv_bfloat16* q,
     const __nv_bfloat16* kv_k_b,
@@ -890,77 +758,13 @@ pub fn emit_attention_desc_cuda(
 
     match spec.op {
         AttentionOp::QkNormKvAppend => {
-            if spec.kv_enc == QuantEncoding::Nvfp4 {
-                if is_batched {
-                    let _ = writeln!(
-                        out,
-                        "    const uint32_t h_idx = blockIdx.x;\n\
-                             const uint32_t b = blockIdx.y;\n\
-                             if (b >= batch || h_idx >= n_q + n_kv || threadIdx.x >= head_dim) return;\n\
-                             __shared__ float s_w[4];\n\
-                             __shared__ float s_buf[128];\n\
-                             __shared__ float s_vbuf[128];\n\
-                             laminar_attn_cuda::qk_norm_kv_append_nvfp4_impl(\n\
-                                 q, k, v, kv_k_u8, kv_k_sc, kv_v_u8, kv_v_sc,\n\
-                                 h_idx, b, static_cast<uint64_t>(slot_tok_offsets[b]) + static_cast<uint64_t>(pos_ids[b]),\n\
-                                 n_q, n_kv, head_dim, eps, s_w, s_buf, s_vbuf\n\
-                             );\n\
-                         }}"
-                    );
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "    const uint32_t h_idx = blockIdx.x;\n\
-                             const uint32_t t = blockIdx.y;\n\
-                             if (t >= n_toks || h_idx >= n_q + n_kv || threadIdx.x >= head_dim) return;\n\
-                             __shared__ float s_w[4];\n\
-                             __shared__ float s_buf[128];\n\
-                             __shared__ float s_vbuf[128];\n\
-                             laminar_attn_cuda::qk_norm_kv_append_nvfp4_impl(\n\
-                                 q, k, v, kv_k_u8, kv_k_sc, kv_v_u8, kv_v_sc,\n\
-                                 h_idx, t, static_cast<uint64_t>(pos0 + t),\n\
-                                 n_q, n_kv, head_dim, eps, s_w, s_buf, s_vbuf\n\
-                             );\n\
-                         }}"
-                    );
-                }
-                return [(spec.num_q_heads + spec.num_kv_heads) as u32, 1, 1];
-            }
-
-            // Fast exact path for BF16 + Weightless + RopeHalfSplit (Muse Glimmer SWA/global KV append).
-            if spec.kv_enc == QuantEncoding::Bf16
+            if spec.params.is_empty()
                 && spec.qk_norm == QkNormKind::Weightless
-                && matches!(spec.pos_enc, PosEncKind::RopeHalfSplit | PosEncKind::None)
+                && (spec.kv_enc == QuantEncoding::Nvfp4
+                    || (spec.kv_enc == QuantEncoding::Bf16
+                        && matches!(spec.pos_enc, PosEncKind::RopeHalfSplit | PosEncKind::None)))
             {
-                if is_batched {
-                    let _ = writeln!(
-                        out,
-                        "    const uint32_t h_idx = blockIdx.x;\n\
-                             const uint32_t b = blockIdx.y;\n\
-                             if (b >= batch || h_idx >= n_q + n_kv) return;\n\
-                             __shared__ float s_w[2];\n\
-                             laminar_attn_cuda::qk_norm_rope_kv_append_bf16_impl(\n\
-                                 q, k, v, kv_k, kv_v, h_idx, b, pos_ids[b],\n\
-                                 static_cast<uint64_t>(b) * static_cast<uint64_t>(slot_kv_stride),\n\
-                                 n_q, n_kv, head_dim, eps, rope_theta, use_rope, kv_cap, is_ring, s_w\n\
-                             );\n\
-                         }}"
-                    );
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "    const uint32_t h_idx = blockIdx.x;\n\
-                             const uint32_t t = blockIdx.y;\n\
-                             if (t >= n_toks || h_idx >= n_q + n_kv) return;\n\
-                             __shared__ float s_w[2];\n\
-                             laminar_attn_cuda::qk_norm_rope_kv_append_bf16_impl(\n\
-                                 q, k, v, kv_k, kv_v, h_idx, t, pos0 + t, 0ull,\n\
-                                 n_q, n_kv, head_dim, eps, rope_theta, use_rope, kv_cap, is_ring, s_w\n\
-                             );\n\
-                         }}"
-                    );
-                }
-                return [(spec.num_q_heads + spec.num_kv_heads) as u32, 1, 1];
+                unreachable!("lowered by BlockIr Phase 2A");
             }
 
             // Generalized path for F16/FP8 KV, Standard/OnePlusW QK-norm, or Interleaved RoPE.
@@ -1301,42 +1105,7 @@ pub fn emit_attention_desc_cuda(
             [spec.num_q_heads as u32, 1, spec.num_splits as u32]
         }
 
-        AttentionOp::SplitkReduce => {
-            let _ = writeln!(
-                out,
-                "    const uint32_t qh = blockIdx.x;\n\
-                     const uint32_t t = blockIdx.y;\n\
-                     const uint32_t tid = threadIdx.x;\n\
-                     if (qh >= n_q || t >= n_toks || tid >= head_dim) return;\n\
-                     const uint64_t base_slot = (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_q) + qh) * static_cast<uint64_t>(n_splits);\n\
-                     float m_max = -1e30f;\n\
-                     for (uint32_t sp = 0u; sp < n_splits; ++sp) {{\n\
-                         const float l_sp = part_ml[(base_slot + sp) * 2u + 1u];\n\
-                         if (l_sp > 0.0f) {{\n\
-                             m_max = fmaxf(m_max, part_ml[(base_slot + sp) * 2u]);\n\
-                         }}\n\
-                     }}\n\
-                     float o_tot = 0.0f;\n\
-                     float l_tot = 0.0f;\n\
-                     for (uint32_t sp = 0u; sp < n_splits; ++sp) {{\n\
-                         const float l_sp = part_ml[(base_slot + sp) * 2u + 1u];\n\
-                         if (l_sp > 0.0f) {{\n\
-                             const float m_sp = part_ml[(base_slot + sp) * 2u];\n\
-                             const float w = __expf(m_sp - m_max);\n\
-                             o_tot += part_o[(base_slot + sp) * static_cast<uint64_t>(head_dim) + tid] * w;\n\
-                             l_tot += l_sp * w;\n\
-                         }}\n\
-                     }}\n\
-                     const uint64_t q_off = (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_q) + qh) * static_cast<uint64_t>(head_dim);\n\
-                     float res = (l_tot > 0.0f) ? (o_tot / l_tot) : 0.0f;\n\
-                     if (use_gate != 0u) {{\n\
-                         res *= siphon_dsl::fast_sigmoid_f32(__bfloat162float(gate[q_off + tid]));\n\
-                     }}\n\
-                     out_y[q_off + tid] = __float2bfloat16_rn(res);\n\
-                 }}"
-            );
-            [spec.num_q_heads as u32, 1, 1]
-        }
+        AttentionOp::SplitkReduce => unreachable!("lowered by BlockIr Phase 2A"),
 
         AttentionOp::DsaKvAppend => {
             if spec.kv_enc == QuantEncoding::Nvfp4 {
