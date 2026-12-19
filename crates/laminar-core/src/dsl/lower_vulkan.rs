@@ -30,6 +30,26 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
     let entry_symbol = "main".to_owned();
 
     let mut src = String::with_capacity(6144);
+    if let Some(res) = super::lower_to_block_ir::try_lower_to_block_ir(program) {
+        let (kernel, _report) = res?;
+        let launch_grid = super::emit_block_vulkan::emit_block_kernel_vulkan(&mut src, &kernel);
+        return Ok(EmittedKernelSource {
+            program_name: program.name.clone(),
+            arch: TargetArch::VulkanCoopMat,
+            file_ext: TargetArch::VulkanCoopMat.file_ext().to_owned(),
+            entry_symbol,
+            source: src,
+            compile_flags: vec![
+                "--target-env=vulkan1.3".to_owned(),
+                "-S".to_owned(),
+                "comp".to_owned(),
+            ],
+            launch_grid,
+            launch_block: kernel.launch.block_dim,
+            dynamic_smem_bytes: kernel.total_shared_bytes(),
+            pdl_safe: true,
+        });
+    }
     let launch_grid = match &program.body {
         KernelBody::QuantGemv {
             m,

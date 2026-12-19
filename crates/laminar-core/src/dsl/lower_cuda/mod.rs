@@ -335,6 +335,16 @@ fn emit_cuda_body(
     is_sm89: bool,
     pdl_enabled: bool,
 ) -> anyhow::Result<[u32; 3]> {
+    if let Some(res) = super::lower_to_block_ir::try_lower_to_block_ir(program) {
+        let (mut kernel, _report) = res?;
+        entry_symbol.clone_into(&mut kernel.name);
+        return Ok(super::emit_block_cuda::emit_block_kernel_cuda(
+            src,
+            &kernel,
+            is_sm89,
+            pdl_enabled,
+        ));
+    }
     let req = EpilogueRequirements::analyze(&program.epilogue);
     let launch_grid = match &program.body {
         KernelBody::QuantGemv {

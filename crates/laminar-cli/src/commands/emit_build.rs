@@ -183,6 +183,38 @@ pub(crate) fn run_emit(
     Ok(())
 }
 
+pub(crate) fn run_emit_keel(
+    stdlib: &KernelStdlib,
+    spec: &str,
+    arch: TargetArch,
+    kernel_name: Option<&str>,
+    out_path: Option<&Path>,
+) -> anyhow::Result<()> {
+    let program = load_program(stdlib, spec, kernel_name)?;
+    let keel_ir = laminar_core::dsl::emit_keel_ir(&program, arch)?;
+    if let Some(path) = out_path {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("creating parent directory {}", parent.display()))?;
+        }
+        fs::write(path, &keel_ir)
+            .with_context(|| format!("writing emitted Keel IR to {}", path.display()))?;
+        eprintln!(
+            "wrote {} (keel-ir, kernel={})",
+            path.display(),
+            program.name
+        );
+    } else {
+        print!("{keel_ir}");
+        if !keel_ir.ends_with('\n') {
+            println!();
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) fn run_check(
     stdlib: &KernelStdlib,

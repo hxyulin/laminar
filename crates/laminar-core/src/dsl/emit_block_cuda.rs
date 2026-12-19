@@ -1,0 +1,791 @@
+//! Thin CUDA C++ backend printer for [`crate::dsl::block_ir::BlockKernel`].
+//!
+//! Prints verified `BlockIr` kernels directly to zero-spill CUDA C++ (`sm_89` / `sm_120a`)
+//! using [`crate::dsl::abi::KernelAbi`] and Pass-2-synthesized barrier metadata.
+
+use std::{collections::BTreeMap, fmt::Write as _};
+
+use crate::dsl::{
+    abi::KernelAbiParam,
+    block_ir::{
+        AsyncCopyOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockQuantAccess,
+        BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt,
+        MmaTailGuard, PdlOp, ScalarType, SyncOp, SyncScope, VecLoadStore,
+    },
+    spec::ArgRole,
+};
+
+/// Emits a verified [`BlockKernel`] as an `extern "C" __global__` CUDA C++ kernel into `out`.
+///
+/// Returns `kernel.launch.default_grid`.
+pub fn emit_block_kernel_cuda(
+    out: &mut String,
+    kernel: &BlockKernel,
+    is_sm89: bool,
+    pdl_enabled: bool,
+) -> [u32; 3] {
+    let mut var_types = BTreeMap::new();
+    let mut sig_params = Vec::with_capacity(kernel.abi.params.len());
+    for param in &kernel.abi.params {
+        match param {
+            KernelAbiParam::Buffer(arg) => {
+                let c_ty = arg.encoding.cuda_storage_type();
+                let const_q = if arg.read_only { "const " } else { "" };
+                let restrict_q = if arg.role.allows_cuda_restrict(pdl_enabled)
+                    || (arg.role == ArgRole::Output && !arg.read_only)
+                {
+                    " __restrict__"
+                } else {
+                    ""
+                };
+                sig_params.push(format!("{const_q}{c_ty}*{restrict_q} {}", arg.name));
+            }
+            KernelAbiParam::Scalar(s) => {
+                var_types.insert(s.name.clone(), ScalarType::from_quant_encoding(s.encoding));
+                sig_params.push(format!("{} {}", s.c_type(), s.name));
+            }
+        }
+    }
+
+    let threads = kernel.launch.block_dim[0].max(32);
+    let cluster_attr = if !is_sm89 && kernel.launch.cluster_size > 1 {
+        if kernel.launch.cluster_size > 8 {
+            format!("SIPHON_CLUSTER16_DIMS({}) ", kernel.launch.cluster_size)
+        } else {
+            format!("SIPHON_CLUSTER_DIMS({}) ", kernel.launch.cluster_size)
+        }
+    } else {
+        String::new()
+    };
+    let launch_bounds = if kernel.launch.min_blocks_per_sm > 0 {
+        format!(
+            "__launch_bounds__({threads}, {})",
+            kernel.launch.min_blocks_per_sm
+        )
+    } else {
+        format!("__launch_bounds__({threads})")
+    };
+
+    let _ = writeln!(
+        out,
+        "\n// Lowered via Laminar BlockIr (4-pass verified)\n\
+         extern \"C\" __global__ {cluster_attr}{launch_bounds} void {}(\n    {}\n) {{",
+        kernel.name,
+        sig_params.join(",\n    ")
+    );
+
+    for alloc in &kernel.shared_allocs {
+        let ty = cuda_scalar_type(alloc.elem_ty);
+        let _ = writeln!(out, "    __shared__ {ty} {}[{}];", alloc.name, alloc.count);
+    }
+
+    let mut ctx = CudaPrinter {
+        var_types,
+        reduce_id: 0,
+    };
+    ctx.emit_block_stmts(out, &kernel.body, 1);
+
+    let _ = writeln!(out, "}}");
+    kernel.launch.default_grid
+}
+
+struct CudaPrinter {
+    var_types: BTreeMap<String, ScalarType>,
+    reduce_id: usize,
+}
+
+impl CudaPrinter {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Directly prints every BlockStmt variant to CUDA C++."
+    )]
+    fn emit_block_stmts(&mut self, out: &mut String, stmts: &[BlockStmt], indent: usize) {
+        let pad = "    ".repeat(indent);
+        for stmt in stmts {
+            match stmt {
+                BlockStmt::Let { name, ty, expr } => {
+                    if let BlockType::Scalar(st) = ty {
+                        self.var_types.insert(name.clone(), *st);
+                    }
+                    let cty = cuda_block_type(*ty);
+                    let rhs = self.emit_expr(expr);
+                    let _ = writeln!(out, "{pad}{cty} {name} = {rhs};");
+                }
+                BlockStmt::LocalArray { name, elem_ty, len } => {
+                    let cty = cuda_scalar_type(*elem_ty);
+                    let _ = writeln!(out, "{pad}{cty} {name}[{len}];");
+                }
+                BlockStmt::Assign { name, expr } => {
+                    let rhs = self.emit_expr(expr);
+                    let _ = writeln!(out, "{pad}{name} = {rhs};");
+                }
+                BlockStmt::Store {
+                    buf, index, value, ..
+                } => {
+                    let idx = self.emit_expr(index);
+                    let val = self.emit_expr(value);
+                    let _ = writeln!(out, "{pad}{buf}[{idx}] = {val};");
+                }
+                BlockStmt::VecStore(vs) => {
+                    self.emit_vec_store(out, vs, &pad);
+                }
+                BlockStmt::UniformEarlyReturn { cond } => {
+                    let c = self.emit_expr(cond);
+                    let _ = writeln!(out, "{pad}if ({c}) return;");
+                }
+                BlockStmt::UniformIf {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    let c = self.emit_expr(cond);
+                    let _ = writeln!(out, "{pad}if ({c}) {{");
+                    self.emit_block_stmts(out, then_body, indent + 1);
+                    if !else_body.is_empty() {
+                        let _ = writeln!(out, "{pad}}} else {{");
+                        self.emit_block_stmts(out, else_body, indent + 1);
+                    }
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                BlockStmt::UniformFor {
+                    var,
+                    ty,
+                    start,
+                    end,
+                    step,
+                    unroll,
+                    body,
+                } => {
+                    self.var_types.insert(var.clone(), *ty);
+                    let cty = cuda_scalar_type(*ty);
+                    let s = self.emit_expr(start);
+                    let e = self.emit_expr(end);
+                    if let Some(u) = unroll {
+                        if *u == 0 {
+                            let _ = writeln!(out, "{pad}#pragma unroll");
+                        } else {
+                            let _ = writeln!(out, "{pad}#pragma unroll {u}");
+                        }
+                    }
+                    match step {
+                        ForStep::Add(st) => {
+                            let st_s = self.emit_expr(st);
+                            let _ = writeln!(
+                                out,
+                                "{pad}for ({cty} {var} = {s}; {var} < {e}; {var} += {st_s}) {{"
+                            );
+                        }
+                        ForStep::Shr(shift) => {
+                            let _ = writeln!(
+                                out,
+                                "{pad}for ({cty} {var} = {s}; {var} > {e}; {var} >>= {shift}u) {{"
+                            );
+                        }
+                    }
+                    self.emit_block_stmts(out, body, indent + 1);
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                BlockStmt::LanePredicated { cond, body } => {
+                    let c = self.emit_expr(cond);
+                    let _ = writeln!(out, "{pad}if ({c}) {{");
+                    self.emit_lane_stmts(out, body, indent + 1);
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                BlockStmt::LaneIf {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    let c = self.emit_expr(cond);
+                    let _ = writeln!(out, "{pad}if ({c}) {{");
+                    self.emit_lane_stmts(out, then_body, indent + 1);
+                    if !else_body.is_empty() {
+                        let _ = writeln!(out, "{pad}}} else {{");
+                        self.emit_lane_stmts(out, else_body, indent + 1);
+                    }
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                BlockStmt::LaneFor {
+                    var,
+                    ty,
+                    start,
+                    end,
+                    step,
+                    unroll,
+                    body,
+                } => {
+                    self.var_types.insert(var.clone(), *ty);
+                    let cty = cuda_scalar_type(*ty);
+                    let s = self.emit_expr(start);
+                    let e = self.emit_expr(end);
+                    if let Some(u) = unroll {
+                        if *u == 0 {
+                            let _ = writeln!(out, "{pad}#pragma unroll");
+                        } else {
+                            let _ = writeln!(out, "{pad}#pragma unroll {u}");
+                        }
+                    }
+                    match step {
+                        ForStep::Add(st) => {
+                            let st_s = self.emit_expr(st);
+                            let _ = writeln!(
+                                out,
+                                "{pad}for ({cty} {var} = {s}; {var} < {e}; {var} += {st_s}) {{"
+                            );
+                        }
+                        ForStep::Shr(shift) => {
+                            let _ = writeln!(
+                                out,
+                                "{pad}for ({cty} {var} = {s}; {var} > {e}; {var} >>= {shift}u) {{"
+                            );
+                        }
+                    }
+                    self.emit_lane_stmts(out, body, indent + 1);
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                BlockStmt::Sync(op) => {
+                    emit_cuda_sync(out, op, &pad);
+                }
+                BlockStmt::BlockReduce {
+                    dst,
+                    op,
+                    value,
+                    scratch,
+                    width,
+                    trailing_barrier,
+                } => {
+                    self.var_types.insert(dst.clone(), ScalarType::F32);
+                    let val = self.emit_expr(value);
+                    let rid = self.reduce_id;
+                    self.reduce_id += 1;
+                    let warps = (*width).max(32).div_ceil(32);
+                    let init_lit = match op {
+                        BlockReduceOp::Sum => "0.0f",
+                        BlockReduceOp::Max => "-3.402823466e38f",
+                        BlockReduceOp::Min => "3.402823466e38f",
+                    };
+                    let warp_fn = match op {
+                        BlockReduceOp::Sum => format!("siphon_dsl::warp_sum_f32(_rv_{rid})"),
+                        BlockReduceOp::Max => format!("siphon_dsl::warp_max_f32(_rv_{rid})"),
+                        BlockReduceOp::Min => format!(
+                            "([&](float _v) {{ for (int _o = 16; _o > 0; _o >>= 1) _v = fminf(_v, __shfl_xor_sync(0xffffffffu, _v, _o)); return _v; }})(_rv_{rid})"
+                        ),
+                    };
+                    let combine = |acc: &str, item: &str| match op {
+                        BlockReduceOp::Sum => format!("{acc} += {item}"),
+                        BlockReduceOp::Max => format!("{acc} = fmaxf({acc}, {item})"),
+                        BlockReduceOp::Min => format!("{acc} = fminf({acc}, {item})"),
+                    };
+                    let comb = combine(&format!("_rtot_{rid}"), &format!("{scratch}[_rw_{rid}]"));
+                    let _ = writeln!(out, "{pad}float _rv_{rid} = {val};");
+                    let _ = writeln!(out, "{pad}_rv_{rid} = {warp_fn};");
+                    let _ = writeln!(
+                        out,
+                        "{pad}if ((threadIdx.x & 31u) == 0u) {scratch}[threadIdx.x >> 5u] = _rv_{rid};"
+                    );
+                    let _ = writeln!(out, "{pad}__syncthreads();");
+                    let _ = writeln!(out, "{pad}if (threadIdx.x == 0u) {{");
+                    let _ = writeln!(out, "{pad}    float _rtot_{rid} = {init_lit};");
+                    let _ = writeln!(
+                        out,
+                        "{pad}    #pragma unroll\n{pad}    for (uint32_t _rw_{rid} = 0u; _rw_{rid} < {warps}u; ++_rw_{rid}) {comb};"
+                    );
+                    let _ = writeln!(out, "{pad}    {scratch}[0] = _rtot_{rid};");
+                    let _ = writeln!(out, "{pad}}}");
+                    let _ = writeln!(out, "{pad}__syncthreads();");
+                    let _ = writeln!(out, "{pad}float {dst} = {scratch}[0];");
+                    if *trailing_barrier {
+                        let _ = writeln!(out, "{pad}__syncthreads();");
+                    }
+                }
+                BlockStmt::AsyncCopy(op) => match op {
+                    AsyncCopyOp::Copy {
+                        dst_shared,
+                        dst_index,
+                        src_global,
+                        src_index,
+                        bytes,
+                        ..
+                    } => {
+                        let di = self.emit_expr(dst_index);
+                        let si = self.emit_expr(src_index);
+                        if *bytes == 16 {
+                            let _ = writeln!(
+                                out,
+                                "{pad}siphon_dsl::cp_async16_cg(&{dst_shared}[{di}], &{src_global}[{si}]);"
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "{pad}asm volatile(\"cp.async.ca.shared.global [%0], [%1], {bytes};\\n\" :: \"r\"(static_cast<uint32_t>(__cvta_generic_to_shared(&{dst_shared}[{di}]))), \"l\"(&{src_global}[{si}]));"
+                            );
+                        }
+                    }
+                    AsyncCopyOp::CommitGroup => {
+                        let _ = writeln!(out, "{pad}asm volatile(\"cp.async.commit_group;\\n\");");
+                    }
+                    AsyncCopyOp::WaitGroup { pending } => {
+                        let _ = writeln!(
+                            out,
+                            "{pad}asm volatile(\"cp.async.wait_group {pending};\\n\");"
+                        );
+                    }
+                },
+                BlockStmt::MmaTile(mma) => {
+                    let _ = writeln!(
+                        out,
+                        "{pad}// MmaTile `{}` ({}x{}x{})",
+                        mma.label, mma.m, mma.n, mma.k
+                    );
+                    if let MmaTailGuard::UniformGuarded {
+                        guard_cond,
+                        tail_fallback,
+                    } = &mma.tail_guard
+                    {
+                        let g = self.emit_expr(guard_cond);
+                        let _ = writeln!(out, "{pad}if (!({g})) {{");
+                        self.emit_block_stmts(out, tail_fallback, indent + 1);
+                        let _ = writeln!(out, "{pad}}}");
+                    }
+                }
+                BlockStmt::Pdl(PdlOp::Wait) => {
+                    let _ = writeln!(out, "{pad}siphon_dsl::pdl_wait();");
+                }
+                BlockStmt::Pdl(PdlOp::Trigger) => {
+                    let _ = writeln!(out, "{pad}siphon_dsl::pdl_trigger();");
+                }
+                BlockStmt::Comment(c) => {
+                    let _ = writeln!(out, "{pad}// {c}");
+                }
+            }
+        }
+    }
+
+    fn emit_lane_stmts(&mut self, out: &mut String, stmts: &[LaneStmt], indent: usize) {
+        let pad = "    ".repeat(indent);
+        for stmt in stmts {
+            match stmt {
+                LaneStmt::Let { name, ty, expr } => {
+                    if let BlockType::Scalar(st) = ty {
+                        self.var_types.insert(name.clone(), *st);
+                    }
+                    let cty = cuda_block_type(*ty);
+                    let rhs = self.emit_expr(expr);
+                    let _ = writeln!(out, "{pad}{cty} {name} = {rhs};");
+                }
+                LaneStmt::LocalArray { name, elem_ty, len } => {
+                    let cty = cuda_scalar_type(*elem_ty);
+                    let _ = writeln!(out, "{pad}{cty} {name}[{len}];");
+                }
+                LaneStmt::Assign { name, expr } => {
+                    let rhs = self.emit_expr(expr);
+                    let _ = writeln!(out, "{pad}{name} = {rhs};");
+                }
+                LaneStmt::Store {
+                    buf, index, value, ..
+                } => {
+                    let idx = self.emit_expr(index);
+                    let val = self.emit_expr(value);
+                    let _ = writeln!(out, "{pad}{buf}[{idx}] = {val};");
+                }
+                LaneStmt::VecStore(vs) => {
+                    self.emit_vec_store(out, vs, &pad);
+                }
+                LaneStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    let c = self.emit_expr(cond);
+                    let _ = writeln!(out, "{pad}if ({c}) {{");
+                    self.emit_lane_stmts(out, then_body, indent + 1);
+                    if !else_body.is_empty() {
+                        let _ = writeln!(out, "{pad}}} else {{");
+                        self.emit_lane_stmts(out, else_body, indent + 1);
+                    }
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                LaneStmt::For {
+                    var,
+                    ty,
+                    start,
+                    end,
+                    step,
+                    unroll,
+                    body,
+                } => {
+                    self.var_types.insert(var.clone(), *ty);
+                    let cty = cuda_scalar_type(*ty);
+                    let s = self.emit_expr(start);
+                    let e = self.emit_expr(end);
+                    if let Some(u) = unroll {
+                        if *u == 0 {
+                            let _ = writeln!(out, "{pad}#pragma unroll");
+                        } else {
+                            let _ = writeln!(out, "{pad}#pragma unroll {u}");
+                        }
+                    }
+                    match step {
+                        ForStep::Add(st) => {
+                            let st_s = self.emit_expr(st);
+                            let _ = writeln!(
+                                out,
+                                "{pad}for ({cty} {var} = {s}; {var} < {e}; {var} += {st_s}) {{"
+                            );
+                        }
+                        ForStep::Shr(shift) => {
+                            let _ = writeln!(
+                                out,
+                                "{pad}for ({cty} {var} = {s}; {var} > {e}; {var} >>= {shift}u) {{"
+                            );
+                        }
+                    }
+                    self.emit_lane_stmts(out, body, indent + 1);
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                LaneStmt::Comment(c) => {
+                    let _ = writeln!(out, "{pad}// {c}");
+                }
+            }
+        }
+    }
+
+    fn emit_vec_store(&self, out: &mut String, vs: &VecLoadStore, pad: &str) {
+        let vty = cuda_vec_type(vs.elem_ty, vs.lanes);
+        let idx = self.emit_expr(&vs.index);
+        let val = vs
+            .value
+            .as_ref()
+            .map_or_else(|| "{}".to_owned(), |v| self.emit_expr(v));
+        let _ = writeln!(
+            out,
+            "{pad}*reinterpret_cast<{vty}*>(&{}[{idx}]) = {val};",
+            vs.buf
+        );
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Directly prints every BlockExpr variant to CUDA C++."
+    )]
+    fn emit_expr(&self, expr: &BlockExpr) -> String {
+        match expr {
+            BlockExpr::IntLit(v, ScalarType::I64) => format!("{v}LL"),
+            BlockExpr::IntLit(v, _) => format!("{v}"),
+            BlockExpr::UIntLit(v, ScalarType::U64) => format!("{v}ULL"),
+            BlockExpr::UIntLit(v, _) => format!("{v}u"),
+            BlockExpr::FloatLit(v, ScalarType::F64) => format_f64_lit(*v),
+            BlockExpr::FloatLit(v, ScalarType::F16) => {
+                format!("__float2half_rn({})", format_f32_lit(*v))
+            }
+            BlockExpr::FloatLit(v, ScalarType::Bf16) => {
+                format!("__float2bfloat16_rn({})", format_f32_lit(*v))
+            }
+            BlockExpr::FloatLit(v, _) => format_f32_lit(*v),
+            BlockExpr::BoolLit(b) => if *b { "true" } else { "false" }.to_owned(),
+            BlockExpr::Var(name) => name.clone(),
+            BlockExpr::Builtin(b) => match b {
+                BlockBuiltin::BlockIdxX => "blockIdx.x".to_owned(),
+                BlockBuiltin::BlockIdxY => "blockIdx.y".to_owned(),
+                BlockBuiltin::BlockIdxZ => "blockIdx.z".to_owned(),
+                BlockBuiltin::ThreadIdxX => "threadIdx.x".to_owned(),
+                BlockBuiltin::ThreadIdxY => "threadIdx.y".to_owned(),
+                BlockBuiltin::ThreadIdxZ => "threadIdx.z".to_owned(),
+                BlockBuiltin::BlockDimX => "blockDim.x".to_owned(),
+                BlockBuiltin::GridDimX => "gridDim.x".to_owned(),
+                BlockBuiltin::WarpId => "(threadIdx.x >> 5u)".to_owned(),
+                BlockBuiltin::LaneId => "(threadIdx.x & 31u)".to_owned(),
+            },
+            BlockExpr::Cast { expr, to } => {
+                let inner = self.emit_expr(expr);
+                match to {
+                    ScalarType::Bf16 => format!("__float2bfloat16_rn(static_cast<float>({inner}))"),
+                    ScalarType::F16 => format!("__float2half_rn(static_cast<float>({inner}))"),
+                    other => format!("static_cast<{}>({inner})", cuda_scalar_type(*other)),
+                }
+            }
+            BlockExpr::CodecConvert { op, expr } => {
+                let x = self.emit_expr(expr);
+                match op {
+                    CodecConvertOp::Bf16ToF32 => format!("__bfloat162float({x})"),
+                    CodecConvertOp::F32ToBf16 => format!("__float2bfloat16_rn({x})"),
+                    CodecConvertOp::F16ToF32 => format!("__half2float({x})"),
+                    CodecConvertOp::F32ToF16 => format!("__float2half_rn({x})"),
+                    CodecConvertOp::E4m3ToF32 => {
+                        format!("siphon_dsl::e4m3_to_f32(static_cast<uint8_t>({x}))")
+                    }
+                    CodecConvertOp::F32ToE4m3 => {
+                        format!("siphon_dsl::f32_to_fp8_e4m3_bits({x})")
+                    }
+                    CodecConvertOp::E2m1NibbleToF32 => {
+                        format!("siphon_dsl::e2m1_to_f32(static_cast<uint32_t>({x}) & 0xFu)")
+                    }
+                    CodecConvertOp::F32ToE2m1Nibble => {
+                        format!("siphon_dsl::f32_to_e2m1_nibble({x})")
+                    }
+                    CodecConvertOp::Ue8m0ToF32 => format!(
+                        "__uint_as_float((static_cast<uint32_t>({x}) == 0u) ? 0x00400000u : (static_cast<uint32_t>({x}) << 23u))"
+                    ),
+                }
+            }
+            BlockExpr::Unary { op, expr } => {
+                let x = self.emit_expr(expr);
+                match op {
+                    BlockUnaryOp::Neg => format!("(-({x}))"),
+                    BlockUnaryOp::Not => format!("(!({x}))"),
+                    BlockUnaryOp::Abs => format!("fabsf({x})"),
+                    BlockUnaryOp::Sqrt => format!("sqrtf({x})"),
+                    BlockUnaryOp::Rsqrt => format!("rsqrtf({x})"),
+                    BlockUnaryOp::Exp => format!("expf({x})"),
+                    BlockUnaryOp::Tanh => format!("tanhf({x})"),
+                    BlockUnaryOp::Sigmoid => format!("siphon_dsl::fast_sigmoid_f32({x})"),
+                    BlockUnaryOp::Silu => format!("siphon_dsl::fast_silu_f32({x})"),
+                    BlockUnaryOp::Floor => format!("floorf({x})"),
+                    BlockUnaryOp::Ceil => format!("ceilf({x})"),
+                    BlockUnaryOp::RoundEven => format!("rintf({x})"),
+                }
+            }
+            BlockExpr::Binary { op, lhs, rhs } => {
+                let l = self.emit_expr(lhs);
+                let r = self.emit_expr(rhs);
+                match op {
+                    BlockBinaryOp::Min => {
+                        if self.is_float_expr(lhs) || self.is_float_expr(rhs) {
+                            format!("fminf({l}, {r})")
+                        } else {
+                            format!("(({l}) < ({r}) ? ({l}) : ({r}))")
+                        }
+                    }
+                    BlockBinaryOp::Max => {
+                        if self.is_float_expr(lhs) || self.is_float_expr(rhs) {
+                            format!("fmaxf({l}, {r})")
+                        } else {
+                            format!("(({l}) > ({r}) ? ({l}) : ({r}))")
+                        }
+                    }
+                    other => {
+                        let tok = binary_op_token(*other);
+                        format!("({l} {tok} {r})")
+                    }
+                }
+            }
+            BlockExpr::Fma { a, b, c } => {
+                format!(
+                    "fmaf({}, {}, {})",
+                    self.emit_expr(a),
+                    self.emit_expr(b),
+                    self.emit_expr(c)
+                )
+            }
+            BlockExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => format!(
+                "(({}) ? ({}) : ({}))",
+                self.emit_expr(cond),
+                self.emit_expr(then_val),
+                self.emit_expr(else_val)
+            ),
+            BlockExpr::Load { buf, index, .. } => {
+                format!("{buf}[{}]", self.emit_expr(index))
+            }
+            BlockExpr::VecLoad(vl) => {
+                let vty = cuda_vec_type(vl.elem_ty, vl.lanes);
+                format!(
+                    "(*reinterpret_cast<const {vty}*>(&{}[{}]))",
+                    vl.buf,
+                    self.emit_expr(&vl.index)
+                )
+            }
+            BlockExpr::QuantRead(q) => self.emit_quant_read(q),
+            BlockExpr::WarpShuffleXor { value, mask } => format!(
+                "__shfl_xor_sync(0xffffffffu, {}, {})",
+                self.emit_expr(value),
+                self.emit_expr(mask)
+            ),
+            BlockExpr::WarpReduce { op, value } => {
+                let v = self.emit_expr(value);
+                match op {
+                    BlockReduceOp::Sum => format!("siphon_dsl::warp_sum_f32({v})"),
+                    BlockReduceOp::Max => format!("siphon_dsl::warp_max_f32({v})"),
+                    BlockReduceOp::Min => format!(
+                        "([&](float _v) {{ for (int _o = 16; _o > 0; _o >>= 1) _v = fminf(_v, __shfl_xor_sync(0xffffffffu, _v, _o)); return _v; }})({v})"
+                    ),
+                }
+            }
+        }
+    }
+
+    fn emit_quant_read(&self, q: &BlockQuantAccess) -> String {
+        let dbase = self.emit_expr(&q.data_base);
+        let sbase = self.emit_expr(&q.scale_base);
+        let bi = self.emit_expr(&q.block_index);
+        let nb = self.emit_expr(&q.n_blocks);
+        let eib = self.emit_expr(&q.elem_in_block);
+        let byte_idx = format!("({dbase} + ({bi}) * 8ULL + (({eib}) >> 1u))");
+        let shift = format!("((({eib}) & 1u) << 2u)");
+        let nib = format!(
+            "((static_cast<uint32_t>({}[{byte_idx}]) >> {shift}) & 0xFu)",
+            q.data_buf
+        );
+        let sc = format!("siphon_dsl::e4m3_to_f32({}[{sbase} + ({bi})])", q.scale_buf);
+        let full_sc = match &q.outer_scale {
+            Some(os) => format!("({sc} * ({}))", self.emit_expr(os)),
+            None => sc,
+        };
+        let val = format!("(siphon_dsl::e2m1_to_f32({nib}) * {full_sc})");
+        if q.predicated {
+            format!("((({bi}) < ({nb})) ? {val} : 0.0f)")
+        } else {
+            val
+        }
+    }
+
+    fn is_float_expr(&self, expr: &BlockExpr) -> bool {
+        match expr {
+            BlockExpr::FloatLit(..)
+            | BlockExpr::Fma { .. }
+            | BlockExpr::QuantRead(_)
+            | BlockExpr::WarpReduce { .. } => true,
+            BlockExpr::Var(n) => self.var_types.get(n).is_some_and(|t| t.is_float()),
+            BlockExpr::Cast { to, .. } => to.is_float(),
+            BlockExpr::CodecConvert { op, .. } => matches!(
+                op,
+                CodecConvertOp::Bf16ToF32
+                    | CodecConvertOp::F16ToF32
+                    | CodecConvertOp::E4m3ToF32
+                    | CodecConvertOp::E2m1NibbleToF32
+                    | CodecConvertOp::Ue8m0ToF32
+            ),
+            BlockExpr::Load { elem_ty, .. } => elem_ty.is_float(),
+            BlockExpr::Unary { op, expr } => match op {
+                BlockUnaryOp::Not => false,
+                BlockUnaryOp::Neg => self.is_float_expr(expr),
+                _ => true,
+            },
+            BlockExpr::Binary { lhs, rhs, .. } => {
+                self.is_float_expr(lhs) || self.is_float_expr(rhs)
+            }
+            BlockExpr::Select { then_val, .. } => self.is_float_expr(then_val),
+            _ => false,
+        }
+    }
+}
+
+fn emit_cuda_sync(out: &mut String, op: &SyncOp, pad: &str) {
+    if let Some(pending) = op.synthesized.cuda_drain_async_groups {
+        let _ = writeln!(out, "{pad}asm volatile(\"cp.async.commit_group;\\n\");");
+        let _ = writeln!(
+            out,
+            "{pad}asm volatile(\"cp.async.wait_group {pending};\\n\");"
+        );
+    }
+    match op.scope {
+        SyncScope::Warp => {
+            let _ = writeln!(out, "{pad}__syncwarp();");
+        }
+        SyncScope::Cta => {
+            let _ = writeln!(out, "{pad}__syncthreads();");
+        }
+        SyncScope::Cluster => {
+            let _ = writeln!(
+                out,
+                "{pad}asm volatile(\"barrier.cluster.arrive.release.aligned;\\nbarrier.cluster.wait.acquire.aligned;\\n\");"
+            );
+        }
+        SyncScope::Device => {
+            let _ = writeln!(out, "{pad}__threadfence();");
+        }
+    }
+}
+
+const fn cuda_scalar_type(ty: ScalarType) -> &'static str {
+    match ty {
+        ScalarType::Bool => "bool",
+        ScalarType::I8 => "int8_t",
+        ScalarType::U8 => "uint8_t",
+        ScalarType::I16 => "int16_t",
+        ScalarType::U16 => "uint16_t",
+        ScalarType::I32 => "int",
+        ScalarType::U32 => "uint32_t",
+        ScalarType::I64 => "int64_t",
+        ScalarType::U64 => "uint64_t",
+        ScalarType::F16 => "__half",
+        ScalarType::Bf16 => "__nv_bfloat16",
+        ScalarType::F32 => "float",
+        ScalarType::F64 => "double",
+    }
+}
+
+fn cuda_block_type(ty: BlockType) -> String {
+    match ty {
+        BlockType::Scalar(s) => cuda_scalar_type(s).to_owned(),
+        BlockType::Vector { elem, lanes } => cuda_vec_type(elem, lanes).to_owned(),
+        BlockType::Array { elem, .. } => cuda_scalar_type(elem).to_owned(),
+    }
+}
+
+const fn cuda_vec_type(elem: ScalarType, lanes: u8) -> &'static str {
+    match (elem, lanes) {
+        (ScalarType::F32, 2) => "float2",
+        (ScalarType::F32, 4) => "float4",
+        (ScalarType::U32, 2) => "uint2",
+        (ScalarType::I32, 2) => "int2",
+        (ScalarType::I32, 4) => "int4",
+        (ScalarType::U8, 4) => "uchar4",
+        _ => "uint4",
+    }
+}
+
+const fn binary_op_token(op: BlockBinaryOp) -> &'static str {
+    match op {
+        BlockBinaryOp::Add => "+",
+        BlockBinaryOp::Sub => "-",
+        BlockBinaryOp::Mul => "*",
+        BlockBinaryOp::Div => "/",
+        BlockBinaryOp::Rem => "%",
+        BlockBinaryOp::BitAnd => "&",
+        BlockBinaryOp::BitOr => "|",
+        BlockBinaryOp::BitXor => "^",
+        BlockBinaryOp::Shl => "<<",
+        BlockBinaryOp::Shr => ">>",
+        BlockBinaryOp::Eq => "==",
+        BlockBinaryOp::Ne => "!=",
+        BlockBinaryOp::Lt => "<",
+        BlockBinaryOp::Le => "<=",
+        BlockBinaryOp::Gt => ">",
+        BlockBinaryOp::Ge => ">=",
+        BlockBinaryOp::And => "&&",
+        BlockBinaryOp::Or => "||",
+        BlockBinaryOp::Min | BlockBinaryOp::Max => "",
+    }
+}
+
+fn format_f32_lit(v: f64) -> String {
+    if v.is_infinite() {
+        return if v.is_sign_negative() {
+            "-3.402823466e38f".to_owned()
+        } else {
+            "3.402823466e38f".to_owned()
+        };
+    }
+    if v != 0.0 && (v.abs() >= 1e12 || v.abs() < 1e-6) {
+        return format!("{v:e}f");
+    }
+    let s = format!("{v}");
+    if s.contains('.') || s.contains('e') || s.contains('E') {
+        format!("{s}f")
+    } else {
+        format!("{s}.0f")
+    }
+}
+
+fn format_f64_lit(v: f64) -> String {
+    let s = format!("{v}");
+    if s.contains('.') || s.contains('e') || s.contains('E') {
+        s
+    } else {
+        format!("{s}.0")
+    }
+}

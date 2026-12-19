@@ -165,6 +165,13 @@ fn emit_metal_body(
     entry_symbol: &str,
     bundle_idx: Option<usize>,
 ) -> anyhow::Result<[u32; 3]> {
+    if let Some(res) = super::lower_to_block_ir::try_lower_to_block_ir(program) {
+        let (mut kernel, _report) = res?;
+        entry_symbol.clone_into(&mut kernel.name);
+        return Ok(super::emit_block_metal::emit_block_kernel_metal(
+            src, &kernel,
+        ));
+    }
     let req = EpilogueRequirements::analyze(&program.epilogue);
     let launch_grid = match &program.body {
         KernelBody::QuantGemv {

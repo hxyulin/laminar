@@ -15,9 +15,9 @@ use commands::{
     eval_graph_command, graph_command, inspect_command, jit_command, load_stdlib, manifest_command,
     recipes_command, run_audit, run_audit_lowered, run_auto_schedule, run_autotune, run_bindgen,
     run_build, run_check_with_options, run_compile_graph, run_compile_model, run_coopt, run_doctor,
-    run_emit, run_eval_graph, run_export_stdlib, run_fmt, run_graph, run_inspect, run_jit,
-    run_list, run_manifest, run_recipes, run_solve, run_targets, run_verify, solve_command,
-    stdlib_arg, targets_command, verify_command,
+    run_emit, run_emit_keel, run_eval_graph, run_export_stdlib, run_fmt, run_graph, run_inspect,
+    run_jit, run_list, run_manifest, run_recipes, run_solve, run_targets, run_verify,
+    solve_command, stdlib_arg, targets_command, verify_command,
 };
 
 #[expect(
@@ -49,7 +49,13 @@ fn command() -> Command {
                         .value_name("ARCH")
                         .value_parser(value_parser!(TargetArch))
                         .help("Target architecture (cuda-sm75, cuda-sm80, cuda-sm86, cuda-sm89, cuda-sm90a, cuda-sm120a, metal, vulkan, cpu-avx512, cpu-avx2, cpu-neon)")
-                        .required(true),
+                        .required_unless_present("keel"),
+                )
+                .arg(
+                    Arg::new("keel")
+                        .long("keel")
+                        .action(ArgAction::SetTrue)
+                        .help("Emit Keel SSA IR (.keel) via Laminar's 4-pass verified BlockIr"),
                 )
                 .arg(
                     Arg::new("target")
@@ -227,7 +233,13 @@ fn command() -> Command {
                         .value_name("ARCH")
                         .value_parser(value_parser!(TargetArch))
                         .help("Target architecture (cuda-sm75, cuda-sm80, cuda-sm86, cuda-sm89, cuda-sm90a, cuda-sm120a, metal, vulkan, cpu-avx512, cpu-avx2, cpu-neon)")
-                        .required(true),
+                        .required_unless_present("keel"),
+                )
+                .arg(
+                    Arg::new("keel")
+                        .long("keel")
+                        .action(ArgAction::SetTrue)
+                        .help("Emit Keel SSA IR (.keel) via Laminar's 4-pass verified BlockIr"),
                 )
                 .arg(
                     Arg::new("target")
@@ -326,9 +338,8 @@ fn main() -> ExitCode {
             let spec = sub_m
                 .remove_one::<String>("spec")
                 .expect("spec argument is required");
-            let arch = sub_m
-                .remove_one::<TargetArch>("arch")
-                .expect("--arch is required");
+            let emit_keel = sub_m.get_flag("keel");
+            let arch = sub_m.remove_one::<TargetArch>("arch");
             let target_preset = sub_m.remove_one::<String>("target");
             let recipe_files: Vec<PathBuf> = sub_m
                 .remove_many::<PathBuf>("recipe")
@@ -339,17 +350,27 @@ fn main() -> ExitCode {
             let adapt = sub_m.get_flag("adapt");
             let json = sub_m.get_flag("json");
             load_stdlib(stdlib_dir.as_deref()).and_then(|stdlib| {
-                run_emit(
-                    &stdlib,
-                    &spec,
-                    arch,
-                    target_preset.as_deref(),
-                    &recipe_files,
-                    kernel_name.as_deref(),
-                    out_path.as_deref(),
-                    adapt,
-                    json,
-                )
+                if emit_keel {
+                    run_emit_keel(
+                        &stdlib,
+                        &spec,
+                        arch.unwrap_or(TargetArch::CpuNeon),
+                        kernel_name.as_deref(),
+                        out_path.as_deref(),
+                    )
+                } else {
+                    run_emit(
+                        &stdlib,
+                        &spec,
+                        arch.expect("--arch is required unless --keel is set"),
+                        target_preset.as_deref(),
+                        &recipe_files,
+                        kernel_name.as_deref(),
+                        out_path.as_deref(),
+                        adapt,
+                        json,
+                    )
+                }
             })
         }
         "check" => {

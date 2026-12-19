@@ -9,6 +9,8 @@
 
 pub mod abi;
 pub mod attention_ir;
+pub mod block_ir;
+pub mod block_passes;
 pub mod builder;
 pub mod canonical;
 pub mod codec;
@@ -17,6 +19,10 @@ pub mod contract_ir;
 pub mod cpu_microkernels;
 pub mod cuda_modules;
 pub mod dflash_ir;
+pub mod emit_block_cuda;
+pub mod emit_block_keel;
+pub mod emit_block_metal;
+pub mod emit_block_vulkan;
 pub mod epilogue;
 pub mod ext;
 pub mod lower_attention_cuda;
@@ -42,6 +48,7 @@ pub mod lower_tiled_gemm_cuda;
 mod lower_tiled_gemm_cuda_nvfp4;
 pub mod lower_tiled_gemm_metal;
 mod lower_tiled_gemm_metal_nvfp4;
+pub mod lower_to_block_ir;
 pub mod lower_utility_cuda;
 pub mod lower_utility_metal;
 pub mod lower_vulkan;
@@ -75,6 +82,17 @@ pub use attention_ir::{
     AttentionBatchMode, AttentionMaskKind, AttentionOp, AttentionSpec, OutputGateKind, PosEncKind,
     QkNormKind,
 };
+pub use block_ir::{
+    AlignProof, AsyncCopyOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockQuantAccess,
+    BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt,
+    LaunchGeometry, MemSpace, MmaSourceKind, MmaTailGuard, MmaTileOp, PdlOp, QuantDecodeMode,
+    ScalarType, SharedAlloc, SyncKind, SyncOp as BlockSyncOp, SyncScope, SynthesizedBarrier,
+    Uniformity, VecLoadStore,
+};
+pub use block_passes::{
+    BlockPassError, BlockPassReport, run_block_passes, synthesize_memory_barriers,
+    verify_alignment_bounds_and_codecs, verify_shared_memory_epochs, verify_uniformity,
+};
 pub use builder::{KernelBuilder, LamModuleBuilder};
 pub use canonical::{
     CANONICAL_CORE_KERNEL_NAMES, CanonicalAttentionKind, CanonicalBundleSpec, CanonicalKvPrecision,
@@ -95,6 +113,10 @@ pub use contract_ir::{AbsVqVariant, ContractGeometry, ContractSpec};
 pub use cpu_microkernels::{CpuMmaShape, cpu_mma_shape, resolve_cpu_mma};
 pub use cuda_modules::{STDLIB_CUDA_MODULES, emit_cuda_stdlib_module};
 pub use dflash_ir::{DflashOp, DflashSpec};
+pub use emit_block_cuda::emit_block_kernel_cuda;
+pub use emit_block_keel::{emit_block_kernel_keel, emit_keel_ir};
+pub use emit_block_metal::emit_block_kernel_metal;
+pub use emit_block_vulkan::emit_block_kernel_vulkan;
 pub use epilogue::{EpilogueContext, EpilogueOp, EpilogueRequirements};
 pub use ext::{CustomKernelOp, InlineTarget, PdlMode, SourceLoc};
 pub use lower_cpu::emit_cpu_bundle;
@@ -105,6 +127,7 @@ pub use lower_level_zero::{
     level_zero_conv2d_fsv16_tile, level_zero_tile_program_dispatch,
 };
 pub use lower_metal::emit_metal_bundle;
+pub use lower_to_block_ir::{BLOCK_IR_PHASE1_KERNEL_NAMES, try_lower_to_block_ir};
 pub use lowered_verifier::{
     LoweredBackend, LoweredHazard, LoweredHazardKind, LoweredVerificationReport,
     verify_emitted_kernel, verify_lowered_source, verify_program_lowered,

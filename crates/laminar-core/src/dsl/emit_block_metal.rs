@@ -1,0 +1,677 @@
+//! Thin Apple Metal Shading Language (MSL 3.1/4.0) printer for
+//! [`crate::dsl::block_ir::BlockKernel`].
+//!
+//! Emits exact Laminar Metal ABI parameter structs (`struct <sym>_params`), device buffer
+//! bindings, Pass-2-synthesized `threadgroup_barrier(mem_flags::...)` flags, and
+//! simdgroup-accelerated block reductions.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+};
+
+use crate::dsl::{
+    abi::KernelAbiParam,
+    block_ir::{
+        AsyncCopyOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockQuantAccess,
+        BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt,
+        MmaTailGuard, PdlOp, ScalarType, SyncOp, SyncScope, VecLoadStore,
+    },
+    memory_model::MetalMemFlags,
+    spec::QuantEncoding,
+};
+
+/// Emits a verified [`BlockKernel`] as a Metal `kernel void` compute function into `out`.
+///
+/// Returns `kernel.launch.default_grid`.
+pub fn emit_block_kernel_metal(out: &mut String, kernel: &BlockKernel) -> [u32; 3] {
+    let mut scalar_names = BTreeSet::new();
+    let mut var_types = BTreeMap::new();
+    let mut scalar_fields = Vec::new();
+    let mut sig_parts = Vec::new();
+    let mut buf_idx = 0usize;
+
+    for param in &kernel.abi.params {
+        match param {
+            KernelAbiParam::Buffer(arg) => {
+                let const_q = if arg.read_only { "const " } else { "" };
+                let mty = arg.encoding.metal_storage_type();
+                sig_parts.push(format!(
+                    "device {const_q}{mty}* {} [[buffer({buf_idx})]]",
+                    arg.name
+                ));
+                buf_idx += 1;
+            }
+            KernelAbiParam::Scalar(s) => {
+                let mty = metal_abi_scalar_type(s.encoding);
+                scalar_fields.push(format!("    {mty} {};", s.name));
+                scalar_names.insert(s.name.clone());
+                var_types.insert(s.name.clone(), ScalarType::from_quant_encoding(s.encoding));
+            }
+        }
+    }
+
+    if !scalar_fields.is_empty() {
+        let _ = writeln!(out, "\nstruct {}_params {{", kernel.name);
+        for f in &scalar_fields {
+            let _ = writeln!(out, "{f}");
+        }
+        let _ = writeln!(out, "}};\n");
+        sig_parts.push(format!(
+            "constant {}_params& p [[buffer({buf_idx})]]",
+            kernel.name
+        ));
+    }
+
+    sig_parts.push("uint3 tgid [[threadgroup_position_in_grid]]".to_owned());
+    sig_parts.push("uint3 grid_size [[threadgroups_per_grid]]".to_owned());
+    sig_parts.push("uint tid [[thread_index_in_threadgroup]]".to_owned());
+    sig_parts.push("uint3 tpg_v [[threads_per_threadgroup]]".to_owned());
+    sig_parts.push("uint sg [[simdgroup_index_in_threadgroup]]".to_owned());
+    sig_parts.push("uint lane [[thread_index_in_simdgroup]]".to_owned());
+
+    let _ = writeln!(
+        out,
+        "// Lowered via Laminar BlockIr (4-pass verified)\n\
+         kernel void {}(\n    {}\n) {{",
+        kernel.name,
+        sig_parts.join(",\n    ")
+    );
+    let _ = writeln!(
+        out,
+        "    (void)tgid; (void)grid_size; (void)tid; (void)tpg_v; (void)sg; (void)lane;"
+    );
+
+    for alloc in &kernel.shared_allocs {
+        let mty = metal_scalar_type(alloc.elem_ty);
+        let _ = writeln!(
+            out,
+            "    threadgroup {mty} {}[{}];",
+            alloc.name, alloc.count
+        );
+    }
+
+    let mut ctx = MetalPrinter {
+        scalar_names,
+        var_types,
+        reduce_id: 0,
+    };
+    ctx.emit_block_stmts(out, &kernel.body, 1);
+
+    let _ = writeln!(out, "}}");
+    kernel.launch.default_grid
+}
+
+struct MetalPrinter {
+    scalar_names: BTreeSet<String>,
+    var_types: BTreeMap<String, ScalarType>,
+    reduce_id: usize,
+}
+
+impl MetalPrinter {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Directly prints every BlockStmt variant to Metal MSL."
+    )]
+    fn emit_block_stmts(&mut self, out: &mut String, stmts: &[BlockStmt], indent: usize) {
+        let pad = "    ".repeat(indent);
+        for stmt in stmts {
+            match stmt {
+                BlockStmt::Let { name, ty, expr } => {
+                    if let BlockType::Scalar(st) = ty {
+                        self.var_types.insert(name.clone(), *st);
+                    }
+                    let mty = metal_block_type(*ty);
+                    let rhs = self.emit_expr(expr);
+                    let _ = writeln!(out, "{pad}{mty} {name} = {rhs};");
+                }
+                BlockStmt::LocalArray { name, elem_ty, len } => {
+                    let mty = metal_scalar_type(*elem_ty);
+                    let _ = writeln!(out, "{pad}{mty} {name}[{len}];");
+                }
+                BlockStmt::Assign { name, expr } => {
+                    let rhs = self.emit_expr(expr);
+                    let _ = writeln!(out, "{pad}{name} = {rhs};");
+                }
+                BlockStmt::Store {
+                    buf, index, value, ..
+                } => {
+                    let idx = self.emit_expr(index);
+                    let val = self.emit_expr(value);
+                    let _ = writeln!(out, "{pad}{buf}[{idx}] = {val};");
+                }
+                BlockStmt::VecStore(vs) => {
+                    self.emit_vec_store(out, vs, &pad);
+                }
+                BlockStmt::UniformEarlyReturn { cond } => {
+                    let c = self.emit_expr(cond);
+                    let _ = writeln!(out, "{pad}if ({c}) return;");
+                }
+                BlockStmt::UniformIf {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    let c = self.emit_expr(cond);
+                    let _ = writeln!(out, "{pad}if ({c}) {{");
+                    self.emit_block_stmts(out, then_body, indent + 1);
+                    if !else_body.is_empty() {
+                        let _ = writeln!(out, "{pad}}} else {{");
+                        self.emit_block_stmts(out, else_body, indent + 1);
+                    }
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                BlockStmt::UniformFor {
+                    var,
+                    ty,
+                    start,
+                    end,
+                    step,
+                    body,
+                    ..
+                } => {
+                    self.var_types.insert(var.clone(), *ty);
+                    let mty = metal_scalar_type(*ty);
+                    let s = self.emit_expr(start);
+                    let e = self.emit_expr(end);
+                    match step {
+                        ForStep::Add(st) => {
+                            let st_s = self.emit_expr(st);
+                            let _ = writeln!(
+                                out,
+                                "{pad}for ({mty} {var} = {s}; {var} < {e}; {var} += {st_s}) {{"
+                            );
+                        }
+                        ForStep::Shr(shift) => {
+                            let _ = writeln!(
+                                out,
+                                "{pad}for ({mty} {var} = {s}; {var} > {e}; {var} >>= {shift}u) {{"
+                            );
+                        }
+                    }
+                    self.emit_block_stmts(out, body, indent + 1);
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                BlockStmt::LanePredicated { cond, body } => {
+                    let c = self.emit_expr(cond);
+                    let _ = writeln!(out, "{pad}if ({c}) {{");
+                    self.emit_lane_stmts(out, body, indent + 1);
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                BlockStmt::LaneIf {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    let c = self.emit_expr(cond);
+                    let _ = writeln!(out, "{pad}if ({c}) {{");
+                    self.emit_lane_stmts(out, then_body, indent + 1);
+                    if !else_body.is_empty() {
+                        let _ = writeln!(out, "{pad}}} else {{");
+                        self.emit_lane_stmts(out, else_body, indent + 1);
+                    }
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                BlockStmt::LaneFor {
+                    var,
+                    ty,
+                    start,
+                    end,
+                    step,
+                    body,
+                    ..
+                } => {
+                    self.var_types.insert(var.clone(), *ty);
+                    let mty = metal_scalar_type(*ty);
+                    let s = self.emit_expr(start);
+                    let e = self.emit_expr(end);
+                    match step {
+                        ForStep::Add(st) => {
+                            let st_s = self.emit_expr(st);
+                            let _ = writeln!(
+                                out,
+                                "{pad}for ({mty} {var} = {s}; {var} < {e}; {var} += {st_s}) {{"
+                            );
+                        }
+                        ForStep::Shr(shift) => {
+                            let _ = writeln!(
+                                out,
+                                "{pad}for ({mty} {var} = {s}; {var} > {e}; {var} >>= {shift}u) {{"
+                            );
+                        }
+                    }
+                    self.emit_lane_stmts(out, body, indent + 1);
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                BlockStmt::Sync(op) => {
+                    emit_metal_sync(out, op, &pad);
+                }
+                BlockStmt::BlockReduce {
+                    dst,
+                    op,
+                    value,
+                    scratch,
+                    width,
+                    trailing_barrier,
+                } => {
+                    self.var_types.insert(dst.clone(), ScalarType::F32);
+                    let val = self.emit_expr(value);
+                    let rid = self.reduce_id;
+                    self.reduce_id += 1;
+                    let sgs = (*width).max(32).div_ceil(32);
+                    let simd_fn = match op {
+                        BlockReduceOp::Sum => "simd_sum",
+                        BlockReduceOp::Max => "simd_max",
+                        BlockReduceOp::Min => "simd_min",
+                    };
+                    let init_lit = match op {
+                        BlockReduceOp::Sum => "0.0f",
+                        BlockReduceOp::Max => "-3.402823466e38f",
+                        BlockReduceOp::Min => "3.402823466e38f",
+                    };
+                    let comb = match op {
+                        BlockReduceOp::Sum => {
+                            format!("_rtot_{rid} += {scratch}[_rsg_{rid}]")
+                        }
+                        BlockReduceOp::Max => {
+                            format!("_rtot_{rid} = max(_rtot_{rid}, {scratch}[_rsg_{rid}])")
+                        }
+                        BlockReduceOp::Min => {
+                            format!("_rtot_{rid} = min(_rtot_{rid}, {scratch}[_rsg_{rid}])")
+                        }
+                    };
+                    let _ = writeln!(out, "{pad}float _rv_{rid} = {simd_fn}({val});");
+                    let _ = writeln!(out, "{pad}if (lane == 0u) {scratch}[sg] = _rv_{rid};");
+                    let _ = writeln!(out, "{pad}threadgroup_barrier(mem_flags::mem_threadgroup);");
+                    let _ = writeln!(out, "{pad}if (tid == 0u) {{");
+                    let _ = writeln!(out, "{pad}    float _rtot_{rid} = {init_lit};");
+                    let _ = writeln!(
+                        out,
+                        "{pad}    for (uint _rsg_{rid} = 0u; _rsg_{rid} < {sgs}u; ++_rsg_{rid}) {comb};"
+                    );
+                    let _ = writeln!(out, "{pad}    {scratch}[0] = _rtot_{rid};");
+                    let _ = writeln!(out, "{pad}}}");
+                    let _ = writeln!(out, "{pad}threadgroup_barrier(mem_flags::mem_threadgroup);");
+                    let _ = writeln!(out, "{pad}float {dst} = {scratch}[0];");
+                    if *trailing_barrier {
+                        let _ =
+                            writeln!(out, "{pad}threadgroup_barrier(mem_flags::mem_threadgroup);");
+                    }
+                }
+                BlockStmt::AsyncCopy(AsyncCopyOp::Copy {
+                    dst_shared,
+                    dst_index,
+                    src_global,
+                    src_index,
+                    ..
+                }) => {
+                    let di = self.emit_expr(dst_index);
+                    let si = self.emit_expr(src_index);
+                    let _ = writeln!(out, "{pad}{dst_shared}[{di}] = {src_global}[{si}];");
+                }
+                BlockStmt::AsyncCopy(AsyncCopyOp::CommitGroup | AsyncCopyOp::WaitGroup { .. })
+                | BlockStmt::Pdl(PdlOp::Wait | PdlOp::Trigger) => {}
+                BlockStmt::MmaTile(mma) => {
+                    let _ = writeln!(
+                        out,
+                        "{pad}// MmaTile `{}` ({}x{}x{})",
+                        mma.label, mma.m, mma.n, mma.k
+                    );
+                    if let MmaTailGuard::UniformGuarded {
+                        guard_cond,
+                        tail_fallback,
+                    } = &mma.tail_guard
+                    {
+                        let g = self.emit_expr(guard_cond);
+                        let _ = writeln!(out, "{pad}if (!({g})) {{");
+                        self.emit_block_stmts(out, tail_fallback, indent + 1);
+                        let _ = writeln!(out, "{pad}}}");
+                    }
+                }
+                BlockStmt::Comment(c) => {
+                    let _ = writeln!(out, "{pad}// {c}");
+                }
+            }
+        }
+    }
+
+    fn emit_lane_stmts(&mut self, out: &mut String, stmts: &[LaneStmt], indent: usize) {
+        let pad = "    ".repeat(indent);
+        for stmt in stmts {
+            match stmt {
+                LaneStmt::Let { name, ty, expr } => {
+                    if let BlockType::Scalar(st) = ty {
+                        self.var_types.insert(name.clone(), *st);
+                    }
+                    let mty = metal_block_type(*ty);
+                    let rhs = self.emit_expr(expr);
+                    let _ = writeln!(out, "{pad}{mty} {name} = {rhs};");
+                }
+                LaneStmt::LocalArray { name, elem_ty, len } => {
+                    let mty = metal_scalar_type(*elem_ty);
+                    let _ = writeln!(out, "{pad}{mty} {name}[{len}];");
+                }
+                LaneStmt::Assign { name, expr } => {
+                    let rhs = self.emit_expr(expr);
+                    let _ = writeln!(out, "{pad}{name} = {rhs};");
+                }
+                LaneStmt::Store {
+                    buf, index, value, ..
+                } => {
+                    let idx = self.emit_expr(index);
+                    let val = self.emit_expr(value);
+                    let _ = writeln!(out, "{pad}{buf}[{idx}] = {val};");
+                }
+                LaneStmt::VecStore(vs) => {
+                    self.emit_vec_store(out, vs, &pad);
+                }
+                LaneStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    let c = self.emit_expr(cond);
+                    let _ = writeln!(out, "{pad}if ({c}) {{");
+                    self.emit_lane_stmts(out, then_body, indent + 1);
+                    if !else_body.is_empty() {
+                        let _ = writeln!(out, "{pad}}} else {{");
+                        self.emit_lane_stmts(out, else_body, indent + 1);
+                    }
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                LaneStmt::For {
+                    var,
+                    ty,
+                    start,
+                    end,
+                    step,
+                    body,
+                    ..
+                } => {
+                    self.var_types.insert(var.clone(), *ty);
+                    let mty = metal_scalar_type(*ty);
+                    let s = self.emit_expr(start);
+                    let e = self.emit_expr(end);
+                    match step {
+                        ForStep::Add(st) => {
+                            let st_s = self.emit_expr(st);
+                            let _ = writeln!(
+                                out,
+                                "{pad}for ({mty} {var} = {s}; {var} < {e}; {var} += {st_s}) {{"
+                            );
+                        }
+                        ForStep::Shr(shift) => {
+                            let _ = writeln!(
+                                out,
+                                "{pad}for ({mty} {var} = {s}; {var} > {e}; {var} >>= {shift}u) {{"
+                            );
+                        }
+                    }
+                    self.emit_lane_stmts(out, body, indent + 1);
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                LaneStmt::Comment(c) => {
+                    let _ = writeln!(out, "{pad}// {c}");
+                }
+            }
+        }
+    }
+
+    fn emit_vec_store(&self, out: &mut String, vs: &VecLoadStore, pad: &str) {
+        let vty = metal_vec_type(vs.elem_ty, vs.lanes);
+        let idx = self.emit_expr(&vs.index);
+        let val = vs
+            .value
+            .as_ref()
+            .map_or_else(|| "{}".to_owned(), |v| self.emit_expr(v));
+        let _ = writeln!(out, "{pad}*(device {vty}*)(&{}[{idx}]) = {val};", vs.buf);
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Directly prints every BlockExpr variant to Metal MSL."
+    )]
+    fn emit_expr(&self, expr: &BlockExpr) -> String {
+        match expr {
+            BlockExpr::IntLit(v, ScalarType::I64) => format!("{v}l"),
+            BlockExpr::IntLit(v, _) => format!("{v}"),
+            BlockExpr::UIntLit(v, ScalarType::U64) => format!("{v}ul"),
+            BlockExpr::UIntLit(v, _) => format!("{v}u"),
+            BlockExpr::FloatLit(v, ScalarType::F16) => format!("half({})", format_f32_lit(*v)),
+            BlockExpr::FloatLit(v, ScalarType::Bf16) => format!("bfloat({})", format_f32_lit(*v)),
+            BlockExpr::FloatLit(v, _) => format_f32_lit(*v),
+            BlockExpr::BoolLit(b) => if *b { "true" } else { "false" }.to_owned(),
+            BlockExpr::Var(name) => {
+                if self.scalar_names.contains(name) {
+                    format!("p.{name}")
+                } else {
+                    name.clone()
+                }
+            }
+            BlockExpr::Builtin(b) => match b {
+                BlockBuiltin::BlockIdxX => "tgid.x".to_owned(),
+                BlockBuiltin::BlockIdxY => "tgid.y".to_owned(),
+                BlockBuiltin::BlockIdxZ => "tgid.z".to_owned(),
+                BlockBuiltin::ThreadIdxX => "tid".to_owned(),
+                BlockBuiltin::ThreadIdxY | BlockBuiltin::ThreadIdxZ => "0u".to_owned(),
+                BlockBuiltin::BlockDimX => "tpg_v.x".to_owned(),
+                BlockBuiltin::GridDimX => "grid_size.x".to_owned(),
+                BlockBuiltin::WarpId => "sg".to_owned(),
+                BlockBuiltin::LaneId => "lane".to_owned(),
+            },
+            BlockExpr::Cast { expr, to } => {
+                format!("{}({})", metal_scalar_type(*to), self.emit_expr(expr))
+            }
+            BlockExpr::CodecConvert { op, expr } => {
+                let x = self.emit_expr(expr);
+                match op {
+                    CodecConvertOp::Bf16ToF32 | CodecConvertOp::F16ToF32 => format!("float({x})"),
+                    CodecConvertOp::F32ToBf16 => format!("bfloat({x})"),
+                    CodecConvertOp::F32ToF16 => format!("half({x})"),
+                    CodecConvertOp::E4m3ToF32 => format!("::e4m3_to_f32(uchar({x}))"),
+                    CodecConvertOp::F32ToE4m3 => format!("::f32_to_fp8_e4m3_bits({x})"),
+                    CodecConvertOp::E2m1NibbleToF32 => {
+                        format!("laminar_metal::E2M1_LUT[uint({x}) & 0xFu]")
+                    }
+                    CodecConvertOp::F32ToE2m1Nibble => format!("::f32_to_e2m1_nibble({x})"),
+                    CodecConvertOp::Ue8m0ToF32 => format!(
+                        "as_type<float>((uint({x}) == 0u) ? 0x00400000u : (uint({x}) << 23u))"
+                    ),
+                }
+            }
+            BlockExpr::Unary { op, expr } => {
+                let x = self.emit_expr(expr);
+                match op {
+                    BlockUnaryOp::Neg => format!("(-({x}))"),
+                    BlockUnaryOp::Not => format!("(!({x}))"),
+                    BlockUnaryOp::Abs => format!("fabs({x})"),
+                    BlockUnaryOp::Sqrt => format!("sqrt({x})"),
+                    BlockUnaryOp::Rsqrt => format!("rsqrt({x})"),
+                    BlockUnaryOp::Exp => format!("exp({x})"),
+                    BlockUnaryOp::Tanh => format!("tanh({x})"),
+                    BlockUnaryOp::Sigmoid => format!("::sigmoid_f32({x})"),
+                    BlockUnaryOp::Silu => format!("::silu_f32({x})"),
+                    BlockUnaryOp::Floor => format!("floor({x})"),
+                    BlockUnaryOp::Ceil => format!("ceil({x})"),
+                    BlockUnaryOp::RoundEven => format!("rint({x})"),
+                }
+            }
+            BlockExpr::Binary { op, lhs, rhs } => {
+                let l = self.emit_expr(lhs);
+                let r = self.emit_expr(rhs);
+                match op {
+                    BlockBinaryOp::Min => format!("min({l}, {r})"),
+                    BlockBinaryOp::Max => format!("max({l}, {r})"),
+                    other => format!("({l} {} {r})", binary_op_token(*other)),
+                }
+            }
+            BlockExpr::Fma { a, b, c } => format!(
+                "fma({}, {}, {})",
+                self.emit_expr(a),
+                self.emit_expr(b),
+                self.emit_expr(c)
+            ),
+            BlockExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => format!(
+                "(({}) ? ({}) : ({}))",
+                self.emit_expr(cond),
+                self.emit_expr(then_val),
+                self.emit_expr(else_val)
+            ),
+            BlockExpr::Load { buf, index, .. } => format!("{buf}[{}]", self.emit_expr(index)),
+            BlockExpr::VecLoad(vl) => {
+                let vty = metal_vec_type(vl.elem_ty, vl.lanes);
+                format!(
+                    "(*(device const {vty}*)(&{}[{}]))",
+                    vl.buf,
+                    self.emit_expr(&vl.index)
+                )
+            }
+            BlockExpr::QuantRead(q) => self.emit_quant_read(q),
+            BlockExpr::WarpShuffleXor { value, mask } => format!(
+                "simd_shuffle_xor({}, ushort({}))",
+                self.emit_expr(value),
+                self.emit_expr(mask)
+            ),
+            BlockExpr::WarpReduce { op, value } => {
+                let f = match op {
+                    BlockReduceOp::Sum => "simd_sum",
+                    BlockReduceOp::Max => "simd_max",
+                    BlockReduceOp::Min => "simd_min",
+                };
+                format!("{f}({})", self.emit_expr(value))
+            }
+        }
+    }
+
+    fn emit_quant_read(&self, q: &BlockQuantAccess) -> String {
+        let dbase = self.emit_expr(&q.data_base);
+        let sbase = self.emit_expr(&q.scale_base);
+        let bi = self.emit_expr(&q.block_index);
+        let nb = self.emit_expr(&q.n_blocks);
+        let eib = self.emit_expr(&q.elem_in_block);
+        let byte_idx = format!("({dbase} + ulong({bi}) * 8ul + ulong(({eib}) >> 1u))");
+        let shift = format!("((({eib}) & 1u) << 2u)");
+        let nib = format!("((uint({}[{byte_idx}]) >> {shift}) & 0xFu)", q.data_buf);
+        let sc = format!("::e4m3_to_f32({}[{sbase} + ulong({bi})])", q.scale_buf);
+        let full_sc = match &q.outer_scale {
+            Some(os) => format!("({sc} * ({}))", self.emit_expr(os)),
+            None => sc,
+        };
+        let val = format!("(laminar_metal::E2M1_LUT[{nib}] * {full_sc})");
+        if q.predicated {
+            format!("((({bi}) < ({nb})) ? {val} : 0.0f)")
+        } else {
+            val
+        }
+    }
+}
+
+fn emit_metal_sync(out: &mut String, op: &SyncOp, pad: &str) {
+    let flag = match op.synthesized.metal_flags {
+        MetalMemFlags::None => "mem_flags::mem_none",
+        MetalMemFlags::Threadgroup => "mem_flags::mem_threadgroup",
+        MetalMemFlags::Device => "mem_flags::mem_device",
+        MetalMemFlags::DeviceAndThreadgroup => "mem_flags::mem_device | mem_flags::mem_threadgroup",
+    };
+    match op.scope {
+        SyncScope::Warp => {
+            let _ = writeln!(out, "{pad}simdgroup_barrier({flag});");
+        }
+        SyncScope::Cta | SyncScope::Cluster | SyncScope::Device => {
+            let _ = writeln!(out, "{pad}threadgroup_barrier({flag});");
+        }
+    }
+}
+
+const fn metal_abi_scalar_type(enc: QuantEncoding) -> &'static str {
+    match enc {
+        QuantEncoding::I32 => "int",
+        QuantEncoding::U32 => "uint",
+        QuantEncoding::F32 => "float",
+        other => other.metal_storage_type(),
+    }
+}
+
+const fn metal_scalar_type(ty: ScalarType) -> &'static str {
+    match ty {
+        ScalarType::Bool => "bool",
+        ScalarType::I8 => "char",
+        ScalarType::U8 => "uchar",
+        ScalarType::I16 => "short",
+        ScalarType::U16 => "ushort",
+        ScalarType::I32 => "int",
+        ScalarType::U32 => "uint",
+        ScalarType::I64 => "long",
+        ScalarType::U64 => "ulong",
+        ScalarType::F16 => "half",
+        ScalarType::Bf16 => "bfloat",
+        ScalarType::F32 | ScalarType::F64 => "float",
+    }
+}
+
+fn metal_block_type(ty: BlockType) -> String {
+    match ty {
+        BlockType::Scalar(s) => metal_scalar_type(s).to_owned(),
+        BlockType::Vector { elem, lanes } => metal_vec_type(elem, lanes).to_owned(),
+        BlockType::Array { elem, .. } => metal_scalar_type(elem).to_owned(),
+    }
+}
+
+const fn metal_vec_type(elem: ScalarType, lanes: u8) -> &'static str {
+    match (elem, lanes) {
+        (ScalarType::F32, 2) => "float2",
+        (ScalarType::F32, 4) => "float4",
+        (ScalarType::Bf16, 4) => "bfloat4",
+        (ScalarType::F16, 4) => "half4",
+        (ScalarType::U32, 2) => "uint2",
+        (ScalarType::U8, 4) => "uchar4",
+        _ => "uint4",
+    }
+}
+
+const fn binary_op_token(op: BlockBinaryOp) -> &'static str {
+    match op {
+        BlockBinaryOp::Add => "+",
+        BlockBinaryOp::Sub => "-",
+        BlockBinaryOp::Mul => "*",
+        BlockBinaryOp::Div => "/",
+        BlockBinaryOp::Rem => "%",
+        BlockBinaryOp::BitAnd => "&",
+        BlockBinaryOp::BitOr => "|",
+        BlockBinaryOp::BitXor => "^",
+        BlockBinaryOp::Shl => "<<",
+        BlockBinaryOp::Shr => ">>",
+        BlockBinaryOp::Eq => "==",
+        BlockBinaryOp::Ne => "!=",
+        BlockBinaryOp::Lt => "<",
+        BlockBinaryOp::Le => "<=",
+        BlockBinaryOp::Gt => ">",
+        BlockBinaryOp::Ge => ">=",
+        BlockBinaryOp::And => "&&",
+        BlockBinaryOp::Or => "||",
+        BlockBinaryOp::Min | BlockBinaryOp::Max => "",
+    }
+}
+
+fn format_f32_lit(v: f64) -> String {
+    if v.is_infinite() {
+        return if v.is_sign_negative() {
+            "-3.402823466e38f".to_owned()
+        } else {
+            "3.402823466e38f".to_owned()
+        };
+    }
+    if v != 0.0 && (v.abs() >= 1e12 || v.abs() < 1e-6) {
+        return format!("{v:e}f");
+    }
+    let s = format!("{v}");
+    if s.contains('.') || s.contains('e') || s.contains('E') {
+        format!("{s}f")
+    } else {
+        format!("{s}.0f")
+    }
+}

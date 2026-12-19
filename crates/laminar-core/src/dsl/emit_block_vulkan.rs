@@ -1,0 +1,834 @@
+//! Thin Vulkan 1.3 GLSL 4.60 compute shader printer for
+//! [`crate::dsl::block_ir::BlockKernel`].
+//!
+//! Always pairs execution `barrier()` with Pass-2-synthesized `memoryBarrierShared()`,
+//! `memoryBarrierBuffer()`, or `groupMemoryBarrier()`, making missing GLSL shared-memory
+//! barriers impossible by construction.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+};
+
+use crate::dsl::{
+    abi::KernelAbiParam,
+    block_ir::{
+        AsyncCopyOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockQuantAccess,
+        BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt,
+        MmaTailGuard, PdlOp, ScalarType, SyncKind, SyncOp, VecLoadStore,
+    },
+    memory_model::VulkanMemoryBarrier,
+    spec::QuantEncoding,
+};
+
+const GLSL_BLOCK_HELPERS: &str = r"
+const float E2M1_LUT[16] = float[16](
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+   -0.0,-0.5,-1.0,-1.5,-2.0,-3.0,-4.0,-6.0
+);
+
+float bf16_to_f32(uint16_t b) {
+    return uintBitsToFloat(uint(b) << 16u);
+}
+
+uint16_t f32_to_bf16(float v) {
+    uint u = floatBitsToUint(v);
+    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+        return uint16_t((u >> 16u) | 0x0040u);
+    }
+    uint lsb = (u >> 16u) & 1u;
+    uint r = u + 0x7FFFu + lsb;
+    return uint16_t(r >> 16u);
+}
+
+float e4m3_to_f32(uint bits) {
+    uint sign = (bits >> 7u) & 1u;
+    uint exp_v = (bits >> 3u) & 0xFu;
+    uint mant = bits & 0x7u;
+    float val;
+    if (exp_v == 0u) {
+        val = float(mant) * (1.0 / 512.0);
+    } else if (exp_v == 15u && mant == 7u) {
+        val = uintBitsToFloat(0x7FC00000u);
+    } else {
+        val = uintBitsToFloat(((exp_v + 120u) << 23u) | (mant << 20u));
+    }
+    return (sign != 0u) ? -val : val;
+}
+
+uint f32_to_fp8_e4m3(float v) {
+    uint sign = (v < 0.0) ? 0x80u : 0u;
+    float a = clamp(abs(v), 0.0, 448.0);
+    if (a == 0.0) return sign;
+    if (a < 0.015625) {
+        uint sm = uint(roundEven(a * 512.0));
+        if (sm == 0u) return sign;
+        if (sm >= 8u) return sign | (1u << 3u);
+        return sign | sm;
+    }
+    uint u = floatBitsToUint(a);
+    int exp_unbiased = int((u >> 23u) & 0xFFu) - 127;
+    int exp_biased = exp_unbiased + 7;
+    uint mant23 = u & 0x7FFFFFu;
+    uint mant3 = mant23 >> 20u;
+    uint rem = mant23 & 0xFFFFFu;
+    if (rem > 0x80000u || (rem == 0x80000u && (mant3 & 1u) != 0u)) {
+        mant3 += 1u;
+        if (mant3 >= 8u) {
+            mant3 = 0u;
+            exp_biased += 1;
+        }
+    }
+    if (exp_biased >= 15) {
+        exp_biased = 15;
+        if (mant3 > 6u) mant3 = 6u;
+    }
+    return sign | (uint(exp_biased) << 3u) | mant3;
+}
+
+uint f32_to_e2m1(float v) {
+    uint sign = (v < 0.0) ? 8u : 0u;
+    float a = min(abs(v), 6.0);
+    uint code = (a < 0.25) ? 0u : (a < 0.75) ? 1u : (a < 1.25) ? 2u :
+                (a < 1.75) ? 3u : (a < 2.50) ? 4u : (a < 3.50) ? 5u :
+                (a < 5.00) ? 6u : 7u;
+    return sign | code;
+}
+
+float ue8m0_to_f32(uint bits) {
+    uint u = (bits == 0u) ? 0x00400000u : (bits << 23u);
+    return uintBitsToFloat(u);
+}
+
+float sigmoid_f32(float x) {
+    return 1.0 / (1.0 + exp(-x));
+}
+
+float silu_f32(float x) {
+    return x * sigmoid_f32(x);
+}
+";
+
+/// Emits a verified [`BlockKernel`] as a complete standalone Vulkan 1.3 GLSL 4.60 compute
+/// shader into `out`.
+///
+/// Returns `kernel.launch.default_grid`.
+pub fn emit_block_kernel_vulkan(out: &mut String, kernel: &BlockKernel) -> [u32; 3] {
+    let _ = writeln!(out, "#version 460");
+    let _ = writeln!(out, "#extension GL_EXT_shader_16bit_storage : require");
+    let _ = writeln!(
+        out,
+        "#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require"
+    );
+    let _ = writeln!(out, "#extension GL_EXT_shader_8bit_storage : require");
+    let _ = writeln!(
+        out,
+        "#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require"
+    );
+    let _ = writeln!(
+        out,
+        "// Lowered via Laminar BlockIr (4-pass verified) — {}",
+        kernel.name
+    );
+    let [lx, ly, lz] = kernel.launch.block_dim;
+    let _ = writeln!(
+        out,
+        "layout(local_size_x = {lx}, local_size_y = {ly}, local_size_z = {lz}) in;"
+    );
+
+    let mut binding = 0u32;
+    let mut push_fields = Vec::new();
+    let mut scalar_names = BTreeSet::new();
+    let mut buf_elem_tys = BTreeMap::new();
+    let mut var_types = BTreeMap::new();
+
+    for param in &kernel.abi.params {
+        match param {
+            KernelAbiParam::Buffer(arg) => {
+                let ro = if arg.read_only { "readonly " } else { "" };
+                let gty = glsl_buf_type(arg.encoding);
+                let sname = glsl_safe_ident(&arg.name);
+                let _ = writeln!(
+                    out,
+                    "layout(std430, set = 0, binding = {binding}) {ro}buffer Buf_{binding} {{ {gty} {sname}[]; }};"
+                );
+                buf_elem_tys.insert(
+                    arg.name.clone(),
+                    ScalarType::from_quant_encoding(arg.encoding),
+                );
+                binding += 1;
+            }
+            KernelAbiParam::Scalar(s) => {
+                let gty = glsl_abi_scalar_type(s.encoding);
+                let sname = glsl_safe_ident(&s.name);
+                push_fields.push(format!("    {gty} {sname};"));
+                scalar_names.insert(s.name.clone());
+                var_types.insert(s.name.clone(), ScalarType::from_quant_encoding(s.encoding));
+            }
+        }
+    }
+
+    if !push_fields.is_empty() {
+        let _ = writeln!(out, "layout(push_constant) uniform Params {{");
+        for f in &push_fields {
+            let _ = writeln!(out, "{f}");
+        }
+        let _ = writeln!(out, "}} pc;");
+    }
+
+    out.push_str(GLSL_BLOCK_HELPERS);
+
+    for alloc in &kernel.shared_allocs {
+        let gty = glsl_scalar_type(alloc.elem_ty);
+        let sname = glsl_safe_ident(&alloc.name);
+        let _ = writeln!(out, "shared {gty} {sname}[{}];", alloc.count);
+        buf_elem_tys.insert(alloc.name.clone(), alloc.elem_ty);
+    }
+
+    let _ = writeln!(out, "void main() {{");
+    let mut ctx = VulkanPrinter {
+        scalar_names,
+        buf_elem_tys,
+        var_types,
+        reduce_id: 0,
+    };
+    ctx.emit_block_stmts(out, &kernel.body, 1);
+    let _ = writeln!(out, "}}");
+
+    kernel.launch.default_grid
+}
+
+struct VulkanPrinter {
+    scalar_names: BTreeSet<String>,
+    buf_elem_tys: BTreeMap<String, ScalarType>,
+    var_types: BTreeMap<String, ScalarType>,
+    reduce_id: usize,
+}
+
+impl VulkanPrinter {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Directly prints every BlockStmt variant to Vulkan GLSL 4.60."
+    )]
+    fn emit_block_stmts(&mut self, out: &mut String, stmts: &[BlockStmt], indent: usize) {
+        let pad = "    ".repeat(indent);
+        for stmt in stmts {
+            match stmt {
+                BlockStmt::Let { name, ty, expr } => {
+                    let sname = glsl_safe_ident(name);
+                    if let BlockType::Scalar(st) = ty {
+                        self.var_types.insert(name.clone(), *st);
+                    }
+                    let gty = glsl_block_type(*ty);
+                    let rhs = self.emit_expr_as(expr, scalar_of(*ty));
+                    let _ = writeln!(out, "{pad}{gty} {sname} = {rhs};");
+                }
+                BlockStmt::LocalArray { name, elem_ty, len } => {
+                    let sname = glsl_safe_ident(name);
+                    let gty = glsl_scalar_type(*elem_ty);
+                    self.buf_elem_tys.insert(name.clone(), *elem_ty);
+                    let _ = writeln!(out, "{pad}{gty} {sname}[{len}];");
+                }
+                BlockStmt::Assign { name, expr } => {
+                    let sname = glsl_safe_ident(name);
+                    let target = self.var_types.get(name).copied();
+                    let rhs = self.emit_expr_as(expr, target);
+                    let _ = writeln!(out, "{pad}{sname} = {rhs};");
+                }
+                BlockStmt::Store {
+                    buf,
+                    elem_ty,
+                    index,
+                    value,
+                    ..
+                } => {
+                    let sbuf = glsl_safe_ident(buf);
+                    let idx = self.emit_expr(index);
+                    let val = self.emit_store_value(buf, *elem_ty, value);
+                    let _ = writeln!(out, "{pad}{sbuf}[uint({idx})] = {val};");
+                }
+                BlockStmt::VecStore(vs) => {
+                    self.emit_vec_store(out, vs, &pad);
+                }
+                BlockStmt::UniformEarlyReturn { cond } => {
+                    let c = self.emit_expr(cond);
+                    let _ = writeln!(out, "{pad}if ({c}) return;");
+                }
+                BlockStmt::UniformIf {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    let c = self.emit_expr(cond);
+                    let _ = writeln!(out, "{pad}if ({c}) {{");
+                    self.emit_block_stmts(out, then_body, indent + 1);
+                    if !else_body.is_empty() {
+                        let _ = writeln!(out, "{pad}}} else {{");
+                        self.emit_block_stmts(out, else_body, indent + 1);
+                    }
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                BlockStmt::UniformFor {
+                    var,
+                    ty,
+                    start,
+                    end,
+                    step,
+                    body,
+                    ..
+                } => {
+                    self.var_types.insert(var.clone(), *ty);
+                    let svar = glsl_safe_ident(var);
+                    let gty = glsl_scalar_type(*ty);
+                    let s = self.emit_expr_as(start, Some(*ty));
+                    let e = self.emit_expr_as(end, Some(*ty));
+                    match step {
+                        ForStep::Add(st) => {
+                            let st_s = self.emit_expr_as(st, Some(*ty));
+                            let _ = writeln!(
+                                out,
+                                "{pad}for ({gty} {svar} = {s}; {svar} < {e}; {svar} += {st_s}) {{"
+                            );
+                        }
+                        ForStep::Shr(shift) => {
+                            let _ = writeln!(
+                                out,
+                                "{pad}for ({gty} {svar} = {s}; {svar} > {e}; {svar} >>= {shift}u) {{"
+                            );
+                        }
+                    }
+                    self.emit_block_stmts(out, body, indent + 1);
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                BlockStmt::LanePredicated { cond, body } => {
+                    let c = self.emit_expr(cond);
+                    let _ = writeln!(out, "{pad}if ({c}) {{");
+                    self.emit_lane_stmts(out, body, indent + 1);
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                BlockStmt::LaneIf {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    let c = self.emit_expr(cond);
+                    let _ = writeln!(out, "{pad}if ({c}) {{");
+                    self.emit_lane_stmts(out, then_body, indent + 1);
+                    if !else_body.is_empty() {
+                        let _ = writeln!(out, "{pad}}} else {{");
+                        self.emit_lane_stmts(out, else_body, indent + 1);
+                    }
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                BlockStmt::LaneFor {
+                    var,
+                    ty,
+                    start,
+                    end,
+                    step,
+                    body,
+                    ..
+                } => {
+                    self.var_types.insert(var.clone(), *ty);
+                    let svar = glsl_safe_ident(var);
+                    let gty = glsl_scalar_type(*ty);
+                    let s = self.emit_expr_as(start, Some(*ty));
+                    let e = self.emit_expr_as(end, Some(*ty));
+                    match step {
+                        ForStep::Add(st) => {
+                            let st_s = self.emit_expr_as(st, Some(*ty));
+                            let _ = writeln!(
+                                out,
+                                "{pad}for ({gty} {svar} = {s}; {svar} < {e}; {svar} += {st_s}) {{"
+                            );
+                        }
+                        ForStep::Shr(shift) => {
+                            let _ = writeln!(
+                                out,
+                                "{pad}for ({gty} {svar} = {s}; {svar} > {e}; {svar} >>= {shift}u) {{"
+                            );
+                        }
+                    }
+                    self.emit_lane_stmts(out, body, indent + 1);
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                BlockStmt::Sync(op) => {
+                    emit_vulkan_sync(out, op, &pad);
+                }
+                BlockStmt::BlockReduce {
+                    dst,
+                    op,
+                    value,
+                    scratch,
+                    width,
+                    trailing_barrier,
+                } => {
+                    self.var_types.insert(dst.clone(), ScalarType::F32);
+                    let sdst = glsl_safe_ident(dst);
+                    let sscr = glsl_safe_ident(scratch);
+                    let val = self.emit_expr(value);
+                    let rid = self.reduce_id;
+                    self.reduce_id += 1;
+                    let half = (*width).max(2) / 2;
+                    let comb = match op {
+                        BlockReduceOp::Sum => {
+                            format!(
+                                "{sscr}[gl_LocalInvocationID.x] += {sscr}[gl_LocalInvocationID.x + _rs_{rid}];"
+                            )
+                        }
+                        BlockReduceOp::Max => format!(
+                            "{sscr}[gl_LocalInvocationID.x] = max({sscr}[gl_LocalInvocationID.x], {sscr}[gl_LocalInvocationID.x + _rs_{rid}]);"
+                        ),
+                        BlockReduceOp::Min => format!(
+                            "{sscr}[gl_LocalInvocationID.x] = min({sscr}[gl_LocalInvocationID.x], {sscr}[gl_LocalInvocationID.x + _rs_{rid}]);"
+                        ),
+                    };
+                    let _ = writeln!(out, "{pad}{sscr}[gl_LocalInvocationID.x] = {val};");
+                    let _ = writeln!(out, "{pad}memoryBarrierShared(); barrier();");
+                    let _ = writeln!(
+                        out,
+                        "{pad}for (uint _rs_{rid} = {half}u; _rs_{rid} > 0u; _rs_{rid} >>= 1u) {{"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "{pad}    if (gl_LocalInvocationID.x < _rs_{rid}) {{ {comb} }}"
+                    );
+                    let _ = writeln!(out, "{pad}    memoryBarrierShared(); barrier();");
+                    let _ = writeln!(out, "{pad}}}");
+                    let _ = writeln!(out, "{pad}float {sdst} = {sscr}[0];");
+                    if *trailing_barrier {
+                        let _ = writeln!(out, "{pad}memoryBarrierShared(); barrier();");
+                    }
+                }
+                BlockStmt::AsyncCopy(AsyncCopyOp::Copy {
+                    dst_shared,
+                    dst_index,
+                    src_global,
+                    src_index,
+                    ..
+                }) => {
+                    let sd = glsl_safe_ident(dst_shared);
+                    let sg = glsl_safe_ident(src_global);
+                    let di = self.emit_expr(dst_index);
+                    let si = self.emit_expr(src_index);
+                    let _ = writeln!(out, "{pad}{sd}[uint({di})] = {sg}[uint({si})];");
+                }
+                BlockStmt::AsyncCopy(AsyncCopyOp::CommitGroup | AsyncCopyOp::WaitGroup { .. })
+                | BlockStmt::Pdl(PdlOp::Wait | PdlOp::Trigger) => {}
+                BlockStmt::MmaTile(mma) => {
+                    let _ = writeln!(
+                        out,
+                        "{pad}// MmaTile `{}` ({}x{}x{})",
+                        mma.label, mma.m, mma.n, mma.k
+                    );
+                    if let MmaTailGuard::UniformGuarded {
+                        guard_cond,
+                        tail_fallback,
+                    } = &mma.tail_guard
+                    {
+                        let g = self.emit_expr(guard_cond);
+                        let _ = writeln!(out, "{pad}if (!({g})) {{");
+                        self.emit_block_stmts(out, tail_fallback, indent + 1);
+                        let _ = writeln!(out, "{pad}}}");
+                    }
+                }
+                BlockStmt::Comment(c) => {
+                    let _ = writeln!(out, "{pad}// {c}");
+                }
+            }
+        }
+    }
+
+    fn emit_lane_stmts(&mut self, out: &mut String, stmts: &[LaneStmt], indent: usize) {
+        let pad = "    ".repeat(indent);
+        for stmt in stmts {
+            match stmt {
+                LaneStmt::Let { name, ty, expr } => {
+                    let sname = glsl_safe_ident(name);
+                    if let BlockType::Scalar(st) = ty {
+                        self.var_types.insert(name.clone(), *st);
+                    }
+                    let gty = glsl_block_type(*ty);
+                    let rhs = self.emit_expr_as(expr, scalar_of(*ty));
+                    let _ = writeln!(out, "{pad}{gty} {sname} = {rhs};");
+                }
+                LaneStmt::LocalArray { name, elem_ty, len } => {
+                    let sname = glsl_safe_ident(name);
+                    let gty = glsl_scalar_type(*elem_ty);
+                    self.buf_elem_tys.insert(name.clone(), *elem_ty);
+                    let _ = writeln!(out, "{pad}{gty} {sname}[{len}];");
+                }
+                LaneStmt::Assign { name, expr } => {
+                    let sname = glsl_safe_ident(name);
+                    let target = self.var_types.get(name).copied();
+                    let rhs = self.emit_expr_as(expr, target);
+                    let _ = writeln!(out, "{pad}{sname} = {rhs};");
+                }
+                LaneStmt::Store {
+                    buf,
+                    elem_ty,
+                    index,
+                    value,
+                    ..
+                } => {
+                    let sbuf = glsl_safe_ident(buf);
+                    let idx = self.emit_expr(index);
+                    let val = self.emit_store_value(buf, *elem_ty, value);
+                    let _ = writeln!(out, "{pad}{sbuf}[uint({idx})] = {val};");
+                }
+                LaneStmt::VecStore(vs) => {
+                    self.emit_vec_store(out, vs, &pad);
+                }
+                LaneStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    let c = self.emit_expr(cond);
+                    let _ = writeln!(out, "{pad}if ({c}) {{");
+                    self.emit_lane_stmts(out, then_body, indent + 1);
+                    if !else_body.is_empty() {
+                        let _ = writeln!(out, "{pad}}} else {{");
+                        self.emit_lane_stmts(out, else_body, indent + 1);
+                    }
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                LaneStmt::For {
+                    var,
+                    ty,
+                    start,
+                    end,
+                    step,
+                    body,
+                    ..
+                } => {
+                    self.var_types.insert(var.clone(), *ty);
+                    let svar = glsl_safe_ident(var);
+                    let gty = glsl_scalar_type(*ty);
+                    let s = self.emit_expr_as(start, Some(*ty));
+                    let e = self.emit_expr_as(end, Some(*ty));
+                    match step {
+                        ForStep::Add(st) => {
+                            let st_s = self.emit_expr_as(st, Some(*ty));
+                            let _ = writeln!(
+                                out,
+                                "{pad}for ({gty} {svar} = {s}; {svar} < {e}; {svar} += {st_s}) {{"
+                            );
+                        }
+                        ForStep::Shr(shift) => {
+                            let _ = writeln!(
+                                out,
+                                "{pad}for ({gty} {svar} = {s}; {svar} > {e}; {svar} >>= {shift}u) {{"
+                            );
+                        }
+                    }
+                    self.emit_lane_stmts(out, body, indent + 1);
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                LaneStmt::Comment(c) => {
+                    let _ = writeln!(out, "{pad}// {c}");
+                }
+            }
+        }
+    }
+
+    fn emit_vec_store(&self, out: &mut String, vs: &VecLoadStore, pad: &str) {
+        let sbuf = glsl_safe_ident(&vs.buf);
+        let idx = self.emit_expr(&vs.index);
+        let val = vs
+            .value
+            .as_ref()
+            .map_or_else(|| "0".to_owned(), |v| self.emit_expr(v));
+        let _ = writeln!(out, "{pad}{sbuf}[uint({idx})] = {val};");
+    }
+
+    fn emit_store_value(&self, buf: &str, elem_ty: ScalarType, value: &BlockExpr) -> String {
+        let actual = self.buf_elem_tys.get(buf).copied().unwrap_or(elem_ty);
+        let raw = self.emit_expr(value);
+        match actual {
+            ScalarType::U8 => format!("uint8_t({raw})"),
+            ScalarType::I8 => format!("int8_t({raw})"),
+            ScalarType::U16 | ScalarType::Bf16 | ScalarType::F16 => format!("uint16_t({raw})"),
+            ScalarType::I32 => format!("int({raw})"),
+            ScalarType::U32 => format!("uint({raw})"),
+            _ => raw,
+        }
+    }
+
+    fn emit_expr_as(&self, expr: &BlockExpr, target: Option<ScalarType>) -> String {
+        let raw = self.emit_expr(expr);
+        match target {
+            Some(ScalarType::I32) => format!("int({raw})"),
+            Some(ScalarType::U8 | ScalarType::U32 | ScalarType::U64) => format!("uint({raw})"),
+            _ => raw,
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Directly prints every BlockExpr variant to Vulkan GLSL 4.60."
+    )]
+    fn emit_expr(&self, expr: &BlockExpr) -> String {
+        match expr {
+            BlockExpr::IntLit(v, _) => format!("{v}"),
+            BlockExpr::UIntLit(v, _) => format!("{v}u"),
+            BlockExpr::FloatLit(v, _) => format_glsl_f32(*v),
+            BlockExpr::BoolLit(b) => if *b { "true" } else { "false" }.to_owned(),
+            BlockExpr::Var(name) => {
+                let sname = glsl_safe_ident(name);
+                if self.scalar_names.contains(name) {
+                    format!("pc.{sname}")
+                } else {
+                    sname
+                }
+            }
+            BlockExpr::Builtin(b) => match b {
+                BlockBuiltin::BlockIdxX => "gl_WorkGroupID.x".to_owned(),
+                BlockBuiltin::BlockIdxY => "gl_WorkGroupID.y".to_owned(),
+                BlockBuiltin::BlockIdxZ => "gl_WorkGroupID.z".to_owned(),
+                BlockBuiltin::ThreadIdxX => "gl_LocalInvocationID.x".to_owned(),
+                BlockBuiltin::ThreadIdxY => "gl_LocalInvocationID.y".to_owned(),
+                BlockBuiltin::ThreadIdxZ => "gl_LocalInvocationID.z".to_owned(),
+                BlockBuiltin::BlockDimX => "gl_WorkGroupSize.x".to_owned(),
+                BlockBuiltin::GridDimX => "gl_NumWorkGroups.x".to_owned(),
+                BlockBuiltin::WarpId => "(gl_LocalInvocationID.x >> 5u)".to_owned(),
+                BlockBuiltin::LaneId => "(gl_LocalInvocationID.x & 31u)".to_owned(),
+            },
+            BlockExpr::Cast { expr, to } => {
+                let x = self.emit_expr(expr);
+                match to {
+                    ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64 => {
+                        format!("uint({x})")
+                    }
+                    ScalarType::I8 | ScalarType::I16 | ScalarType::I32 | ScalarType::I64 => {
+                        format!("int({x})")
+                    }
+                    ScalarType::F32 | ScalarType::F64 => format!("float({x})"),
+                    ScalarType::Bf16 => format!("f32_to_bf16({x})"),
+                    ScalarType::F16 => format!("uint16_t({x})"),
+                    ScalarType::Bool => format!("bool({x})"),
+                }
+            }
+            BlockExpr::CodecConvert { op, expr } => {
+                let x = self.emit_expr(expr);
+                match op {
+                    CodecConvertOp::Bf16ToF32 => format!("bf16_to_f32({x})"),
+                    CodecConvertOp::F32ToBf16 => format!("f32_to_bf16({x})"),
+                    CodecConvertOp::F16ToF32 => format!("unpackHalf2x16(uint({x})).x"),
+                    CodecConvertOp::F32ToF16 => {
+                        format!("uint16_t(packHalf2x16(vec2({x}, 0.0)))")
+                    }
+                    CodecConvertOp::E4m3ToF32 => format!("e4m3_to_f32(uint({x}))"),
+                    CodecConvertOp::F32ToE4m3 => format!("f32_to_fp8_e4m3({x})"),
+                    CodecConvertOp::E2m1NibbleToF32 => format!("E2M1_LUT[uint({x}) & 0xFu]"),
+                    CodecConvertOp::F32ToE2m1Nibble => format!("f32_to_e2m1({x})"),
+                    CodecConvertOp::Ue8m0ToF32 => format!("ue8m0_to_f32(uint({x}))"),
+                }
+            }
+            BlockExpr::Unary { op, expr } => {
+                let x = self.emit_expr(expr);
+                match op {
+                    BlockUnaryOp::Neg => format!("(-({x}))"),
+                    BlockUnaryOp::Not => format!("(!({x}))"),
+                    BlockUnaryOp::Abs => format!("abs({x})"),
+                    BlockUnaryOp::Sqrt => format!("sqrt({x})"),
+                    BlockUnaryOp::Rsqrt => format!("inversesqrt({x})"),
+                    BlockUnaryOp::Exp => format!("exp({x})"),
+                    BlockUnaryOp::Tanh => format!("tanh({x})"),
+                    BlockUnaryOp::Sigmoid => format!("sigmoid_f32({x})"),
+                    BlockUnaryOp::Silu => format!("silu_f32({x})"),
+                    BlockUnaryOp::Floor => format!("floor({x})"),
+                    BlockUnaryOp::Ceil => format!("ceil({x})"),
+                    BlockUnaryOp::RoundEven => format!("roundEven({x})"),
+                }
+            }
+            BlockExpr::Binary { op, lhs, rhs } => {
+                let l = self.emit_expr(lhs);
+                let r = self.emit_expr(rhs);
+                match op {
+                    BlockBinaryOp::Min => format!("min({l}, {r})"),
+                    BlockBinaryOp::Max => format!("max({l}, {r})"),
+                    other => format!("({l} {} {r})", binary_op_token(*other)),
+                }
+            }
+            BlockExpr::Fma { a, b, c } => format!(
+                "fma({}, {}, {})",
+                self.emit_expr(a),
+                self.emit_expr(b),
+                self.emit_expr(c)
+            ),
+            BlockExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => format!(
+                "(({}) ? ({}) : ({}))",
+                self.emit_expr(cond),
+                self.emit_expr(then_val),
+                self.emit_expr(else_val)
+            ),
+            BlockExpr::Load {
+                buf,
+                elem_ty,
+                index,
+                ..
+            } => {
+                let sbuf = glsl_safe_ident(buf);
+                let idx = self.emit_expr(index);
+                match elem_ty {
+                    ScalarType::U8 => format!("uint({sbuf}[uint({idx})])"),
+                    ScalarType::I8 => format!("int({sbuf}[uint({idx})])"),
+                    _ => format!("{sbuf}[uint({idx})]"),
+                }
+            }
+            BlockExpr::VecLoad(vl) => {
+                let sbuf = glsl_safe_ident(&vl.buf);
+                format!("{sbuf}[uint({})]", self.emit_expr(&vl.index))
+            }
+            BlockExpr::QuantRead(q) => self.emit_quant_read(q),
+            BlockExpr::WarpShuffleXor { value, .. } | BlockExpr::WarpReduce { value, .. } => {
+                self.emit_expr(value)
+            }
+        }
+    }
+
+    fn emit_quant_read(&self, q: &BlockQuantAccess) -> String {
+        let sdata = glsl_safe_ident(&q.data_buf);
+        let sscale = glsl_safe_ident(&q.scale_buf);
+        let dbase = self.emit_expr(&q.data_base);
+        let sbase = self.emit_expr(&q.scale_base);
+        let bi = self.emit_expr(&q.block_index);
+        let nb = self.emit_expr(&q.n_blocks);
+        let eib = self.emit_expr(&q.elem_in_block);
+        let byte_idx = format!("uint({dbase}) + uint({bi}) * 8u + (uint({eib}) >> 1u)");
+        let shift = format!("((uint({eib}) & 1u) << 2u)");
+        let nib = format!("((uint({sdata}[{byte_idx}]) >> {shift}) & 0xFu)");
+        let sc = format!("e4m3_to_f32(uint({sscale}[uint({sbase}) + uint({bi})]))");
+        let full_sc = match &q.outer_scale {
+            Some(os) => format!("({sc} * ({}))", self.emit_expr(os)),
+            None => sc,
+        };
+        let val = format!("(E2M1_LUT[{nib}] * {full_sc})");
+        if q.predicated {
+            format!("((uint({bi}) < uint({nb})) ? {val} : 0.0)")
+        } else {
+            val
+        }
+    }
+}
+
+fn emit_vulkan_sync(out: &mut String, op: &SyncOp, pad: &str) {
+    let mem = match op.synthesized.vulkan_mem {
+        VulkanMemoryBarrier::None => "",
+        VulkanMemoryBarrier::Shared => "memoryBarrierShared(); ",
+        VulkanMemoryBarrier::Buffer => "memoryBarrierBuffer(); ",
+        VulkanMemoryBarrier::Group => "groupMemoryBarrier(); ",
+    };
+    let exec = if matches!(op.kind, SyncKind::MemOnly) {
+        ""
+    } else {
+        "barrier();"
+    };
+    let line = format!("{mem}{exec}");
+    if !line.is_empty() {
+        let _ = writeln!(out, "{pad}{}", line.trim_end());
+    }
+}
+
+fn glsl_safe_ident(name: &str) -> String {
+    match name {
+        "packed" => "packed_buf".to_owned(),
+        "out" => "out_buf".to_owned(),
+        "in" => "in_buf".to_owned(),
+        "shared" => "shared_buf".to_owned(),
+        "buffer" => "buf_data".to_owned(),
+        "sample" => "sample_buf".to_owned(),
+        other => other.replace("__", "_t_"),
+    }
+}
+
+const fn glsl_buf_type(enc: QuantEncoding) -> &'static str {
+    match enc {
+        QuantEncoding::Bf16 | QuantEncoding::F16 | QuantEncoding::U16 => "uint16_t",
+        QuantEncoding::F32 => "float",
+        QuantEncoding::I32 => "int",
+        QuantEncoding::U32 => "uint",
+        QuantEncoding::Int8 => "int8_t",
+        _ => "uint8_t",
+    }
+}
+
+const fn glsl_abi_scalar_type(enc: QuantEncoding) -> &'static str {
+    match enc {
+        QuantEncoding::F32 | QuantEncoding::F64 => "float",
+        QuantEncoding::I32 => "int",
+        _ => "uint",
+    }
+}
+
+const fn glsl_scalar_type(ty: ScalarType) -> &'static str {
+    match ty {
+        ScalarType::Bool => "bool",
+        ScalarType::I8 | ScalarType::I16 | ScalarType::I32 | ScalarType::I64 => "int",
+        ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64 => "uint",
+        ScalarType::Bf16 | ScalarType::F16 => "uint16_t",
+        ScalarType::F32 | ScalarType::F64 => "float",
+    }
+}
+
+const fn glsl_block_type(ty: BlockType) -> &'static str {
+    match ty {
+        BlockType::Scalar(s) | BlockType::Array { elem: s, .. } => glsl_scalar_type(s),
+        BlockType::Vector { elem, .. } => glsl_scalar_type(elem),
+    }
+}
+
+const fn scalar_of(ty: BlockType) -> Option<ScalarType> {
+    match ty {
+        BlockType::Scalar(s) => Some(s),
+        _ => None,
+    }
+}
+
+const fn binary_op_token(op: BlockBinaryOp) -> &'static str {
+    match op {
+        BlockBinaryOp::Add => "+",
+        BlockBinaryOp::Sub => "-",
+        BlockBinaryOp::Mul => "*",
+        BlockBinaryOp::Div => "/",
+        BlockBinaryOp::Rem => "%",
+        BlockBinaryOp::BitAnd => "&",
+        BlockBinaryOp::BitOr => "|",
+        BlockBinaryOp::BitXor => "^",
+        BlockBinaryOp::Shl => "<<",
+        BlockBinaryOp::Shr => ">>",
+        BlockBinaryOp::Eq => "==",
+        BlockBinaryOp::Ne => "!=",
+        BlockBinaryOp::Lt => "<",
+        BlockBinaryOp::Le => "<=",
+        BlockBinaryOp::Gt => ">",
+        BlockBinaryOp::Ge => ">=",
+        BlockBinaryOp::And => "&&",
+        BlockBinaryOp::Or => "||",
+        BlockBinaryOp::Min | BlockBinaryOp::Max => "",
+    }
+}
+
+fn format_glsl_f32(v: f64) -> String {
+    if v.is_infinite() {
+        return if v.is_sign_negative() {
+            "-3.402823466e38".to_owned()
+        } else {
+            "3.402823466e38".to_owned()
+        };
+    }
+    if v != 0.0 && (v.abs() >= 1e12 || v.abs() < 1e-6) {
+        return format!("{v:e}");
+    }
+    let s = format!("{v}");
+    if s.contains('.') || s.contains('e') || s.contains('E') {
+        s
+    } else {
+        format!("{s}.0")
+    }
+}
