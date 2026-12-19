@@ -902,3 +902,181 @@ fn to_pascal_case(snake: &str) -> String {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::BTreeSet,
+        fs,
+        path::{Path, PathBuf},
+    };
+
+    use super::*;
+    use crate::lang::{parse_lam_module_unresolved, resolve_lam_preludes};
+
+    fn stdlib_lam_files() -> Vec<PathBuf> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib");
+        let mut files: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", dir.display()))
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "lam"))
+            .collect();
+        files.sort();
+        assert!(!files.is_empty(), "expected stdlib/*.lam files");
+        files
+    }
+
+    /// Parses generated Rust `pub fn launch_*(...)` signatures and returns `(fn_name, param_names)`.
+    fn extract_launch_fn_params(rust_src: &str) -> Vec<(String, Vec<(String, String)>)> {
+        let mut results = Vec::new();
+        let lines: Vec<&str> = rust_src.lines().collect();
+        let mut i = 0;
+        while i < lines.len() {
+            let trimmed = lines[i].trim();
+            if let Some(rest) = trimmed.strip_prefix("pub fn launch_")
+                && let Some(fn_name_end) = rest.find('(')
+            {
+                let fn_name = format!("launch_{}", &rest[..fn_name_end]);
+                let mut params = Vec::new();
+                i += 1;
+                while i < lines.len() {
+                    let pline = lines[i].trim();
+                    if pline.starts_with(") ->") || pline == ")" {
+                        break;
+                    }
+                    if pline != "&self,"
+                        && !pline.is_empty()
+                        && let Some((pname, pty)) = pline.split_once(':')
+                    {
+                        params.push((
+                            pname.trim().to_owned(),
+                            pty.trim().trim_end_matches(',').to_owned(),
+                        ));
+                    }
+                    i += 1;
+                }
+                results.push((fn_name, params));
+            }
+            i += 1;
+        }
+        results
+    }
+
+    #[test]
+    fn emit_rust_bindings_all_stdlib_files_have_valid_unique_param_names() {
+        const FORBIDDEN_C_TYPES: &[&str] = &[
+            "int", "float", "double", "uint32_t", "int64_t", "uint64_t", "uint8_t", "uint16_t",
+        ];
+
+        let files = stdlib_lam_files();
+        // Collect all shared preludes across stdlib so cross-file `use_prelude` resolves cleanly.
+        let mut all_preludes = Vec::new();
+        let mut raw_modules = Vec::with_capacity(files.len());
+        for path in &files {
+            let src = fs::read_to_string(path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            let parsed = parse_lam_module_unresolved(&src, path.to_str())
+                .unwrap_or_else(|e| panic!("failed to parse {}: {e}", path.display()));
+            all_preludes.extend(parsed.preludes.iter().cloned());
+            raw_modules.push((path.clone(), parsed));
+        }
+
+        let mut total_launch_fns = 0usize;
+        let mut checked_batch_fp8 = false;
+        let mut checked_verify_record_fp8 = false;
+
+        for (path, mut module) in raw_modules {
+            resolve_lam_preludes(&mut module, &all_preludes)
+                .unwrap_or_else(|e| panic!("prelude resolve failed for {}: {e}", path.display()));
+
+            // Filter to kernels that have a CUDA backend (e.g. skip Metal-only custom kernels).
+            let cuda_kernels: Vec<KernelProgram> = module
+                .kernels
+                .iter()
+                .filter(|k| {
+                    k.adapted_for(TargetArch::CudaSm120a)
+                        .emit(TargetArch::CudaSm120a)
+                        .is_ok()
+                })
+                .cloned()
+                .collect();
+            let cuda_module = LamModule {
+                preludes: module.preludes,
+                kernels: cuda_kernels,
+                graphs: module.graphs,
+            };
+
+            let rust_src = emit_rust_bindings(
+                &cuda_module,
+                HostCodegenTarget::CudaRust,
+                TargetArch::CudaSm120a,
+                "StdlibKernels",
+            )
+            .unwrap_or_else(|e| panic!("emit_rust_bindings failed for {}: {e}", path.display()));
+
+            let launch_fns = extract_launch_fn_params(&rust_src);
+            total_launch_fns += launch_fns.len();
+
+            for (fn_name, params) in &launch_fns {
+                let mut seen = BTreeSet::new();
+                for (pname, _pty) in params {
+                    assert!(
+                        !FORBIDDEN_C_TYPES.contains(&pname.as_str()),
+                        "{}: `{fn_name}` has parameter named after a C type: `{pname}`",
+                        path.display()
+                    );
+                    assert!(
+                        seen.insert(pname.clone()),
+                        "{}: `{fn_name}` has duplicate parameter name `{pname}`",
+                        path.display()
+                    );
+                }
+
+                if fn_name == "launch_qwen4_gdn_recurrence_batch_fp8" {
+                    assert!(
+                        params.contains(&("batch".to_owned(), "i32".to_owned())),
+                        "expected `batch: i32` in {fn_name}, got {params:?}"
+                    );
+                    assert!(
+                        params.contains(&("num_k_heads".to_owned(), "i32".to_owned())),
+                        "expected `num_k_heads: i32` in {fn_name}, got {params:?}"
+                    );
+                    assert!(
+                        params.contains(&("num_v_heads".to_owned(), "i32".to_owned())),
+                        "expected `num_v_heads: i32` in {fn_name}, got {params:?}"
+                    );
+                    checked_batch_fp8 = true;
+                }
+                if fn_name == "launch_qwen4_gdn_recurrence_verify_record_fp8" {
+                    assert!(
+                        params.contains(&("rows".to_owned(), "i32".to_owned())),
+                        "expected `rows: i32` in {fn_name}, got {params:?}"
+                    );
+                    assert!(
+                        params.contains(&("num_k_heads".to_owned(), "i32".to_owned())),
+                        "expected `num_k_heads: i32` in {fn_name}, got {params:?}"
+                    );
+                    assert!(
+                        params.contains(&("num_v_heads".to_owned(), "i32".to_owned())),
+                        "expected `num_v_heads: i32` in {fn_name}, got {params:?}"
+                    );
+                    checked_verify_record_fp8 = true;
+                }
+            }
+        }
+
+        assert!(
+            total_launch_fns > 100,
+            "expected >100 generated CUDA launch functions across stdlib/*.lam, got {total_launch_fns}"
+        );
+        assert!(
+            checked_batch_fp8,
+            "did not encounter `launch_qwen4_gdn_recurrence_batch_fp8` in stdlib/*.lam"
+        );
+        assert!(
+            checked_verify_record_fp8,
+            "did not encounter `launch_qwen4_gdn_recurrence_verify_record_fp8` in stdlib/*.lam"
+        );
+    }
+}

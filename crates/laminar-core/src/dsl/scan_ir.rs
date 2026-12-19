@@ -322,7 +322,7 @@ impl ScanSpec {
                         QuantEncoding::F64 => "double",
                         other => other.cuda_storage_type(),
                     };
-                    scalars.push((name.clone(), c_ty.to_owned()));
+                    scalars.push((c_ty.to_owned(), name.clone()));
                     param_is_arg.push(false);
                 }
             }

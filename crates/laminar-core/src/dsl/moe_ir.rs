@@ -662,7 +662,7 @@ impl MoeSpec {
                         QuantEncoding::F64 => "double",
                         other => other.cuda_storage_type(),
                     };
-                    scalars.push((name, c_ty.to_owned()));
+                    scalars.push((c_ty.to_owned(), name));
                     param_is_arg.push(false);
                 }
             }
