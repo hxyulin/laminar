@@ -608,6 +608,13 @@ fn vision_vulkan_parity_all_ops_live_when_available() {
         let src = emit_vision_vulkan_with_layout(&spec, &nuc, layout).unwrap();
         let spv = compile_glsl_to_spirv(&src.source).unwrap();
         validate_spirv(&spv).unwrap();
+        if !rt.supports_subgroup_size(16) {
+            eprintln!(
+                "skipping live {layout:?} dispatch on {} (subgroup_size={}; SIMD16 required)",
+                info.device_name, info.subgroup_size
+            );
+            continue;
+        }
         let pipe = rt
             .create_pipeline_from_spirv_with_subgroup(
                 &spv,

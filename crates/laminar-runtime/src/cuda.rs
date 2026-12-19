@@ -135,15 +135,9 @@ struct CudaDriverApi {
 
 macro_rules! load_sym {
     ($lib:expr, $name:literal) => {{
-        let ptr = $lib.symbol($name)?;
-        #[expect(
-            clippy::missing_transmute_annotations,
-            reason = "Target function pointer types are explicit on CudaDriverApi fields"
-        )]
-        // SAFETY: Symbol signature matches the official NVIDIA CUDA Driver API C header.
-        unsafe {
-            std::mem::transmute(ptr)
-        }
+        // SAFETY: Symbol signature matches the official NVIDIA CUDA Driver / NVRTC C header,
+        // and `_lib` is retained in the owning API struct for the lifetime of these pointers.
+        unsafe { $lib.get_symbol($name)? }
     }};
 }
 

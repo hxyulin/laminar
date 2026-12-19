@@ -417,11 +417,9 @@ struct ZeFns {
 
 macro_rules! load_ze_sym {
     ($lib:expr, $name:literal, $ty:ty) => {{
-        let raw = $lib
-            .symbol($name)
-            .with_context(|| format!("missing Level Zero symbol {}", $name))?;
-        // SAFETY: `dlsym` returned a non-null C function pointer matching the Level Zero 1.x ABI.
-        unsafe { std::mem::transmute::<*mut c_void, $ty>(raw) }
+        // SAFETY: Symbol matches the Level Zero 1.x C ABI and `_lib` outlives all pointers.
+        unsafe { $lib.get_symbol::<$ty>($name) }
+            .with_context(|| format!("missing Level Zero symbol {}", $name))?
     }};
 }
 
@@ -516,25 +514,23 @@ impl ZeFns {
             ),
             ze_mem_alloc_host: load_ze_sym!(lib, "zeMemAllocHost", PfnZeMemAllocHost),
             ze_mem_alloc_shared: load_ze_sym!(lib, "zeMemAllocShared", PfnZeMemAllocShared),
-            ze_mem_alloc_device: lib.symbol("zeMemAllocDevice").ok().map(|raw| {
-                // SAFETY: `dlsym` returned a Level Zero `zeMemAllocDevice` function pointer.
-                unsafe { std::mem::transmute::<*mut c_void, PfnZeMemAllocDevice>(raw) }
-            }),
-            ze_mem_get_alloc_properties: lib.symbol("zeMemGetAllocProperties").ok().map(|raw| {
-                // SAFETY: `dlsym` returned a Level Zero `zeMemGetAllocProperties` function pointer.
-                unsafe { std::mem::transmute::<*mut c_void, PfnZeMemGetAllocProperties>(raw) }
-            }),
-            ze_device_get_external_memory_properties: lib
-                .symbol("zeDeviceGetExternalMemoryProperties")
-                .ok()
-                .map(|raw| {
-                    // SAFETY: `dlsym` returned a Level Zero `zeDeviceGetExternalMemoryProperties` function pointer.
-                    unsafe {
-                        std::mem::transmute::<*mut c_void, PfnZeDeviceGetExternalMemoryProperties>(
-                            raw,
-                        )
-                    }
-                }),
+            // SAFETY: Optional Level Zero 1.x symbols match their C ABI; `_lib` outlives them.
+            ze_mem_alloc_device: unsafe {
+                lib.get_symbol::<PfnZeMemAllocDevice>("zeMemAllocDevice")
+            }
+            .ok(),
+            // SAFETY: Optional Level Zero 1.x symbols match their C ABI; `_lib` outlives them.
+            ze_mem_get_alloc_properties: unsafe {
+                lib.get_symbol::<PfnZeMemGetAllocProperties>("zeMemGetAllocProperties")
+            }
+            .ok(),
+            // SAFETY: Optional Level Zero 1.x symbols match their C ABI; `_lib` outlives them.
+            ze_device_get_external_memory_properties: unsafe {
+                lib.get_symbol::<PfnZeDeviceGetExternalMemoryProperties>(
+                    "zeDeviceGetExternalMemoryProperties",
+                )
+            }
+            .ok(),
             ze_mem_free: load_ze_sym!(lib, "zeMemFree", PfnZeMemFree),
             ze_module_create: load_ze_sym!(lib, "zeModuleCreate", PfnZeModuleCreate),
             ze_module_destroy: load_ze_sym!(lib, "zeModuleDestroy", PfnZeModuleDestroy),

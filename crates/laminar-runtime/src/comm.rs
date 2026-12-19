@@ -188,20 +188,15 @@ impl NcclLoader {
         for name in &candidates {
             match DynLib::open(name) {
                 Ok(lib) => {
-                    let gv = lib
-                        .symbol("ncclGetVersion")
+                    // SAFETY: Symbols match the canonical NCCL C ABI and `_lib` is retained in `Self`.
+                    let get_version = unsafe { lib.get_symbol("ncclGetVersion") }
                         .context("missing ncclGetVersion")?;
-                    let ar = lib
-                        .symbol("ncclAllReduce")
+                    // SAFETY: Symbols match the canonical NCCL C ABI and `_lib` is retained in `Self`.
+                    let all_reduce = unsafe { lib.get_symbol("ncclAllReduce") }
                         .context("missing ncclAllReduce")?;
-                    #[expect(
-                        clippy::missing_transmute_annotations,
-                        reason = "Target function pointer types are explicit on NcclLoader struct fields"
-                    )]
-                    // SAFETY: Symbols match the canonical NCCL C ABI.
                     return Ok(Self {
-                        get_version: unsafe { std::mem::transmute(gv) },
-                        all_reduce: unsafe { std::mem::transmute(ar) },
+                        get_version,
+                        all_reduce,
                         _lib: lib,
                     });
                 }

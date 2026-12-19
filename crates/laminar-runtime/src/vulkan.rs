@@ -1,14 +1,14 @@
-//! Live Vulkan 1.2/1.3 Compute runtime via dynamic loading (`libvulkan.so.1` / `libMoltenVK.dylib`)
-//! with zero external crate dependencies, unified zero-copy `HOST_VISIBLE | HOST_COHERENT`
+//! Live Vulkan 1.2/1.3 Compute runtime via [`ash`] dynamic loading (`libvulkan.so.1` /
+//! `libMoltenVK.dylib` / `vulkan-1.dll`), unified zero-copy `HOST_VISIBLE | HOST_COHERENT`
 //! buffers, `glslc` → SPIR-V disk caching (`KernelCache`), `spirv-val` validation, and
 //! pre-recorded reusable `VkCommandBuffer` graph replay (`VulkanGraph`).
 //!
 //! Designed specifically for integrated GPUs like Intel NUC Iris Xe (Mesa ANV) and Apple Silicon
-//! MoltenVK where unified memory eliminates CPU↔GPU staging copies and single-submit command
-//! buffer replay amortizes driver submission overhead to ~40–80 µs.
+//! MoltenVK as well as discrete Vulkan 1.3/1.4 GPUs (NVIDIA / AMD RADV), where unified memory
+//! eliminates CPU↔GPU staging copies and single-submit command buffer replay amortizes driver
+//! submission overhead to ~40–80 µs.
 
 use std::{
-    ffi::{CStr, CString, c_char, c_void},
     fs,
     path::PathBuf,
     process::Command,
@@ -20,917 +20,46 @@ use std::{
 };
 
 use anyhow::{Context as _, bail, ensure};
+use ash::vk;
 use serde::{Deserialize, Serialize};
 
-use crate::{cache::KernelCache, dynlib::DynLib};
+use crate::cache::KernelCache;
 
 // ============================================================================
-// Raw Vulkan 1.2/1.3 C ABI Types & Constants (64-bit LP64)
+// Dynamic Vulkan Loader Entry Point
 // ============================================================================
 
-type VkResult = i32;
-type VkBool32 = u32;
-type VkFlags = u32;
-type VkDeviceSize = u64;
-type VkStructureType = u32;
+fn load_vulkan_entry() -> anyhow::Result<ash::Entry> {
+    // SAFETY: Dynamically loading the platform Vulkan loader (`libvulkan.so.1`, `libvulkan.dylib`,
+    // or `vulkan-1.dll`) via `ash::Entry::load()`.
+    let first_err = match unsafe { ash::Entry::load() } {
+        Ok(entry) => return Ok(entry),
+        Err(e) => e,
+    };
 
-// Dispatchable handles (pointers on all platforms).
-type VkInstance = *mut c_void;
-type VkPhysicalDevice = *mut c_void;
-type VkDevice = *mut c_void;
-type VkQueue = *mut c_void;
-type VkCommandBuffer = *mut c_void;
-
-// Non-dispatchable handles (64-bit integers on LP64).
-type VkBuffer = u64;
-type VkDeviceMemory = u64;
-type VkShaderModule = u64;
-type VkDescriptorSetLayout = u64;
-type VkPipelineLayout = u64;
-type VkPipeline = u64;
-type VkDescriptorPool = u64;
-type VkDescriptorSet = u64;
-type VkCommandPool = u64;
-type VkFence = u64;
-type VkQueryPool = u64;
-
-const VK_SUCCESS: VkResult = 0;
-const VK_TRUE: VkBool32 = 1;
-
-const VK_API_VERSION_1_2: u32 = (1 << 22) | (2 << 12);
-const VK_API_VERSION_1_3: u32 = (1 << 22) | (3 << 12);
-
-const VK_STRUCTURE_TYPE_APPLICATION_INFO: VkStructureType = 0;
-const VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: VkStructureType = 1;
-const VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO: VkStructureType = 2;
-const VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO: VkStructureType = 3;
-const VK_STRUCTURE_TYPE_SUBMIT_INFO: VkStructureType = 4;
-const VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO: VkStructureType = 5;
-const VK_STRUCTURE_TYPE_FENCE_CREATE_INFO: VkStructureType = 8;
-const VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO: VkStructureType = 11;
-const VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO: VkStructureType = 12;
-const VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO: VkStructureType = 16;
-const VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO: VkStructureType = 18;
-const VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO: VkStructureType = 29;
-const VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO: VkStructureType = 30;
-const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO: VkStructureType = 32;
-const VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO: VkStructureType = 33;
-const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO: VkStructureType = 34;
-const VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET: VkStructureType = 35;
-const VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: VkStructureType = 39;
-const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: VkStructureType = 40;
-const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: VkStructureType = 42;
-const VK_STRUCTURE_TYPE_MEMORY_BARRIER: VkStructureType = 46;
-const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: VkStructureType = 1_000_059_000;
-const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2: VkStructureType = 1_000_059_001;
-const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: VkStructureType =
-    1_000_082_000;
-const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: VkStructureType = 1_000_083_000;
-const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES: VkStructureType = 1_000_094_000;
-const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES: VkStructureType =
-    1_000_175_000;
-const VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO: VkStructureType =
-    1_000_225_001;
-const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES: VkStructureType =
-    1_000_225_002;
-const VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT: VkFlags = 0x0000_0002;
-
-const VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: u32 = 1;
-const VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: u32 = 2;
-const VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: u32 = 3;
-const VK_PHYSICAL_DEVICE_TYPE_CPU: u32 = 4;
-
-const VK_QUEUE_COMPUTE_BIT: VkFlags = 0x0000_0002;
-const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: VkFlags = 0x0000_0001;
-const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: VkFlags = 0x0000_0002;
-const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: VkFlags = 0x0000_0004;
-const VK_MEMORY_PROPERTY_HOST_CACHED_BIT: VkFlags = 0x0000_0008;
-
-const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: VkFlags = 0x0000_0001;
-const VK_BUFFER_USAGE_TRANSFER_DST_BIT: VkFlags = 0x0000_0002;
-const VK_BUFFER_USAGE_STORAGE_BUFFER_BIT: VkFlags = 0x0000_0020;
-const VK_SHARING_MODE_EXCLUSIVE: u32 = 0;
-
-const VK_SHADER_STAGE_COMPUTE_BIT: VkFlags = 0x0000_0020;
-const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
-const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
-
-const VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: VkFlags = 0x0000_0002;
-const VK_COMMAND_BUFFER_LEVEL_PRIMARY: u32 = 0;
-const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: VkFlags = 0x0000_0001;
-const VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT: VkFlags = 0x0000_0004;
-
-const VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: VkFlags = 0x0000_0800;
-const VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT: VkFlags = 0x0000_0001;
-const VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT: VkFlags = 0x0000_2000;
-const VK_ACCESS_SHADER_READ_BIT: VkFlags = 0x0000_0020;
-const VK_ACCESS_SHADER_WRITE_BIT: VkFlags = 0x0000_0040;
-
-const VK_QUERY_TYPE_TIMESTAMP: u32 = 2;
-const VK_QUERY_RESULT_64_BIT: VkFlags = 0x0000_0001;
-const VK_QUERY_RESULT_WAIT_BIT: VkFlags = 0x0000_0002;
-const VK_WHOLE_SIZE: VkDeviceSize = u64::MAX;
-
-#[cfg(target_os = "macos")]
-const VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR: VkFlags = 0x0000_0001;
-
-#[repr(C)]
-struct VkApplicationInfo {
-    s_type: VkStructureType,
-    p_next: *const c_void,
-    p_application_name: *const c_char,
-    application_version: u32,
-    p_engine_name: *const c_char,
-    engine_version: u32,
-    api_version: u32,
-}
-
-#[repr(C)]
-struct VkInstanceCreateInfo {
-    s_type: VkStructureType,
-    p_next: *const c_void,
-    flags: VkFlags,
-    p_application_info: *const VkApplicationInfo,
-    enabled_layer_count: u32,
-    pp_enabled_layer_names: *const *const c_char,
-    enabled_extension_count: u32,
-    pp_enabled_extension_names: *const *const c_char,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct VkPhysicalDeviceLimits {
-    max_image_dimension_1d: u32,
-    max_image_dimension_2d: u32,
-    max_image_dimension_3d: u32,
-    max_image_dimension_cube: u32,
-    max_image_array_layers: u32,
-    max_texel_buffer_elements: u32,
-    max_uniform_buffer_range: u32,
-    max_storage_buffer_range: u32,
-    max_push_constants_size: u32,
-    max_memory_allocation_count: u32,
-    max_sampler_allocation_count: u32,
-    buffer_image_granularity: VkDeviceSize,
-    sparse_address_space_size: VkDeviceSize,
-    max_bound_descriptor_sets: u32,
-    max_per_stage_descriptor_samplers: u32,
-    max_per_stage_descriptor_uniform_buffers: u32,
-    max_per_stage_descriptor_storage_buffers: u32,
-    max_per_stage_descriptor_sampled_images: u32,
-    max_per_stage_descriptor_storage_images: u32,
-    max_per_stage_descriptor_input_attachments: u32,
-    max_per_stage_resources: u32,
-    max_descriptor_set_samplers: u32,
-    max_descriptor_set_uniform_buffers: u32,
-    max_descriptor_set_uniform_buffers_dynamic: u32,
-    max_descriptor_set_storage_buffers: u32,
-    max_descriptor_set_storage_buffers_dynamic: u32,
-    max_descriptor_set_sampled_images: u32,
-    max_descriptor_set_storage_images: u32,
-    max_descriptor_set_input_attachments: u32,
-    max_vertex_input_attributes: u32,
-    max_vertex_input_bindings: u32,
-    max_vertex_input_attribute_offset: u32,
-    max_vertex_input_binding_stride: u32,
-    max_vertex_output_components: u32,
-    max_tessellation_generation_level: u32,
-    max_tessellation_patch_size: u32,
-    max_tessellation_control_per_vertex_input_components: u32,
-    max_tessellation_control_per_vertex_output_components: u32,
-    max_tessellation_control_per_patch_output_components: u32,
-    max_tessellation_control_total_output_components: u32,
-    max_tessellation_evaluation_input_components: u32,
-    max_tessellation_evaluation_output_components: u32,
-    max_geometry_shader_invocations: u32,
-    max_geometry_input_components: u32,
-    max_geometry_output_components: u32,
-    max_geometry_output_vertices: u32,
-    max_geometry_total_output_components: u32,
-    max_fragment_input_components: u32,
-    max_fragment_output_attachments: u32,
-    max_fragment_dual_src_attachments: u32,
-    max_fragment_combined_output_resources: u32,
-    max_compute_shared_memory_size: u32,
-    max_compute_work_group_count: [u32; 3],
-    max_compute_work_group_invocations: u32,
-    max_compute_work_group_size: [u32; 3],
-    sub_pixel_precision_bits: u32,
-    sub_texel_precision_bits: u32,
-    mipmap_precision_bits: u32,
-    max_draw_indexed_index_value: u32,
-    max_draw_indirect_count: u32,
-    max_sampler_lod_bias: f32,
-    max_sampler_anisotropy: f32,
-    max_viewports: u32,
-    max_viewport_dimensions: [u32; 2],
-    viewport_bounds_range: [f32; 2],
-    viewport_sub_pixel_bits: u32,
-    min_memory_map_alignment: usize,
-    min_texel_buffer_offset_alignment: VkDeviceSize,
-    min_uniform_buffer_offset_alignment: VkDeviceSize,
-    min_storage_buffer_offset_alignment: VkDeviceSize,
-    min_texel_offset: i32,
-    max_texel_offset: u32,
-    min_texel_gather_offset: i32,
-    max_texel_gather_offset: u32,
-    min_interpolation_offset: f32,
-    max_interpolation_offset: f32,
-    sub_pixel_interpolation_offset_bits: u32,
-    max_framebuffer_width: u32,
-    max_framebuffer_height: u32,
-    max_framebuffer_layers: u32,
-    framebuffer_color_sample_counts: VkFlags,
-    framebuffer_depth_sample_counts: VkFlags,
-    framebuffer_stencil_sample_counts: VkFlags,
-    framebuffer_no_attachments_sample_counts: VkFlags,
-    max_color_attachments: u32,
-    sampled_image_color_sample_counts: VkFlags,
-    sampled_image_integer_sample_counts: VkFlags,
-    sampled_image_depth_sample_counts: VkFlags,
-    sampled_image_stencil_sample_counts: VkFlags,
-    storage_image_sample_counts: VkFlags,
-    max_sample_mask_words: u32,
-    timestamp_compute_and_graphics: VkBool32,
-    timestamp_period: f32,
-    max_clip_distances: u32,
-    max_cull_distances: u32,
-    max_combined_clip_and_cull_distances: u32,
-    discrete_queue_priorities: u32,
-    point_size_range: [f32; 2],
-    line_width_range: [f32; 2],
-    point_size_granularity: f32,
-    line_width_granularity: f32,
-    strict_lines: VkBool32,
-    standard_sample_locations: VkBool32,
-    optimal_buffer_copy_offset_alignment: VkDeviceSize,
-    optimal_buffer_copy_row_pitch_alignment: VkDeviceSize,
-    non_coherent_atom_size: VkDeviceSize,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct VkPhysicalDeviceSparseProperties {
-    flags: [VkBool32; 5],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct VkPhysicalDeviceProperties {
-    api_version: u32,
-    driver_version: u32,
-    vendor_id: u32,
-    device_id: u32,
-    device_type: u32,
-    device_name: [c_char; 256],
-    pipeline_cache_uuid: [u8; 16],
-    limits: VkPhysicalDeviceLimits,
-    sparse_properties: VkPhysicalDeviceSparseProperties,
-}
-
-#[repr(C)]
-struct VkPhysicalDeviceProperties2 {
-    s_type: VkStructureType,
-    p_next: *mut c_void,
-    properties: VkPhysicalDeviceProperties,
-}
-
-#[repr(C)]
-struct VkPhysicalDeviceSubgroupProperties {
-    s_type: VkStructureType,
-    p_next: *mut c_void,
-    subgroup_size: u32,
-    supported_stages: VkFlags,
-    supported_operations: VkFlags,
-    quad_operations_in_all_stages: VkBool32,
-}
-
-#[repr(C)]
-struct VkPhysicalDeviceFeatures2 {
-    s_type: VkStructureType,
-    p_next: *mut c_void,
-    features: [VkBool32; 55],
-}
-
-#[repr(C)]
-struct VkPhysicalDevice16BitStorageFeatures {
-    s_type: VkStructureType,
-    p_next: *mut c_void,
-    storage_buffer_16bit_access: VkBool32,
-    uniform_and_storage_buffer_16bit_access: VkBool32,
-    storage_push_constant_16: VkBool32,
-    storage_input_output_16: VkBool32,
-}
-
-#[repr(C)]
-struct VkPhysicalDeviceShaderFloat16Int8Features {
-    s_type: VkStructureType,
-    p_next: *mut c_void,
-    shader_float16: VkBool32,
-    shader_int8: VkBool32,
-}
-
-#[repr(C)]
-struct VkPhysicalDeviceSubgroupSizeControlFeatures {
-    s_type: VkStructureType,
-    p_next: *mut c_void,
-    subgroup_size_control: VkBool32,
-    compute_full_subgroups: VkBool32,
-}
-
-#[repr(C)]
-struct VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures {
-    s_type: VkStructureType,
-    p_next: *mut c_void,
-    shader_subgroup_extended_types: VkBool32,
-}
-
-#[repr(C)]
-struct VkPipelineShaderStageRequiredSubgroupSizeCreateInfo {
-    s_type: VkStructureType,
-    p_next: *const c_void,
-    required_subgroup_size: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct VkQueueFamilyProperties {
-    queue_flags: VkFlags,
-    queue_count: u32,
-    timestamp_valid_bits: u32,
-    min_image_transfer_granularity: [u32; 3],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct VkMemoryType {
-    property_flags: VkFlags,
-    heap_index: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct VkMemoryHeap {
-    size: VkDeviceSize,
-    flags: VkFlags,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-#[expect(
-    clippy::struct_field_names,
-    reason = "matches official Vulkan C ABI VkPhysicalDeviceMemoryProperties field names"
-)]
-struct VkPhysicalDeviceMemoryProperties {
-    memory_type_count: u32,
-    memory_types: [VkMemoryType; 32],
-    memory_heap_count: u32,
-    memory_heaps: [VkMemoryHeap; 16],
-}
-
-#[repr(C)]
-struct VkDeviceQueueCreateInfo {
-    s_type: VkStructureType,
-    p_next: *const c_void,
-    flags: VkFlags,
-    queue_family_index: u32,
-    queue_count: u32,
-    p_queue_priorities: *const f32,
-}
-
-#[repr(C)]
-struct VkDeviceCreateInfo {
-    s_type: VkStructureType,
-    p_next: *const c_void,
-    flags: VkFlags,
-    queue_create_info_count: u32,
-    p_queue_create_infos: *const VkDeviceQueueCreateInfo,
-    enabled_layer_count: u32,
-    pp_enabled_layer_names: *const *const c_char,
-    enabled_extension_count: u32,
-    pp_enabled_extension_names: *const *const c_char,
-    p_enabled_features: *const c_void,
-}
-
-#[repr(C)]
-struct VkBufferCreateInfo {
-    s_type: VkStructureType,
-    p_next: *const c_void,
-    flags: VkFlags,
-    size: VkDeviceSize,
-    usage: VkFlags,
-    sharing_mode: u32,
-    queue_family_index_count: u32,
-    p_queue_family_indices: *const u32,
-}
-
-#[repr(C)]
-struct VkMemoryRequirements {
-    size: VkDeviceSize,
-    alignment: VkDeviceSize,
-    memory_type_bits: u32,
-}
-
-#[repr(C)]
-struct VkMemoryAllocateInfo {
-    s_type: VkStructureType,
-    p_next: *const c_void,
-    allocation_size: VkDeviceSize,
-    memory_type_index: u32,
-}
-
-#[repr(C)]
-struct VkShaderModuleCreateInfo {
-    s_type: VkStructureType,
-    p_next: *const c_void,
-    flags: VkFlags,
-    code_size: usize,
-    p_code: *const u32,
-}
-
-#[repr(C)]
-struct VkDescriptorSetLayoutBinding {
-    binding: u32,
-    descriptor_type: u32,
-    descriptor_count: u32,
-    stage_flags: VkFlags,
-    p_immutable_samplers: *const c_void,
-}
-
-#[repr(C)]
-struct VkDescriptorSetLayoutCreateInfo {
-    s_type: VkStructureType,
-    p_next: *const c_void,
-    flags: VkFlags,
-    binding_count: u32,
-    p_bindings: *const VkDescriptorSetLayoutBinding,
-}
-
-#[repr(C)]
-struct VkPushConstantRange {
-    stage_flags: VkFlags,
-    offset: u32,
-    size: u32,
-}
-
-#[repr(C)]
-struct VkPipelineLayoutCreateInfo {
-    s_type: VkStructureType,
-    p_next: *const c_void,
-    flags: VkFlags,
-    set_layout_count: u32,
-    p_set_layouts: *const VkDescriptorSetLayout,
-    push_constant_range_count: u32,
-    p_push_constant_ranges: *const VkPushConstantRange,
-}
-
-#[repr(C)]
-struct VkPipelineShaderStageCreateInfo {
-    s_type: VkStructureType,
-    p_next: *const c_void,
-    flags: VkFlags,
-    stage: VkFlags,
-    module: VkShaderModule,
-    p_name: *const c_char,
-    p_specialization_info: *const c_void,
-}
-
-#[repr(C)]
-struct VkComputePipelineCreateInfo {
-    s_type: VkStructureType,
-    p_next: *const c_void,
-    flags: VkFlags,
-    stage: VkPipelineShaderStageCreateInfo,
-    layout: VkPipelineLayout,
-    base_pipeline_handle: VkPipeline,
-    base_pipeline_index: i32,
-}
-
-#[repr(C)]
-struct VkDescriptorPoolSize {
-    descriptor_type: u32,
-    descriptor_count: u32,
-}
-
-#[repr(C)]
-struct VkDescriptorPoolCreateInfo {
-    s_type: VkStructureType,
-    p_next: *const c_void,
-    flags: VkFlags,
-    max_sets: u32,
-    pool_size_count: u32,
-    p_pool_sizes: *const VkDescriptorPoolSize,
-}
-
-#[repr(C)]
-struct VkDescriptorSetAllocateInfo {
-    s_type: VkStructureType,
-    p_next: *const c_void,
-    descriptor_pool: VkDescriptorPool,
-    descriptor_set_count: u32,
-    p_set_layouts: *const VkDescriptorSetLayout,
-}
-
-#[repr(C)]
-struct VkDescriptorBufferInfo {
-    buffer: VkBuffer,
-    offset: VkDeviceSize,
-    range: VkDeviceSize,
-}
-
-#[repr(C)]
-struct VkWriteDescriptorSet {
-    s_type: VkStructureType,
-    p_next: *const c_void,
-    dst_set: VkDescriptorSet,
-    dst_binding: u32,
-    dst_array_element: u32,
-    descriptor_count: u32,
-    descriptor_type: u32,
-    p_image_info: *const c_void,
-    p_buffer_info: *const VkDescriptorBufferInfo,
-    p_texel_buffer_view: *const c_void,
-}
-
-#[repr(C)]
-struct VkCommandPoolCreateInfo {
-    s_type: VkStructureType,
-    p_next: *const c_void,
-    flags: VkFlags,
-    queue_family_index: u32,
-}
-
-#[repr(C)]
-struct VkCommandBufferAllocateInfo {
-    s_type: VkStructureType,
-    p_next: *const c_void,
-    command_pool: VkCommandPool,
-    level: u32,
-    command_buffer_count: u32,
-}
-
-#[repr(C)]
-struct VkCommandBufferBeginInfo {
-    s_type: VkStructureType,
-    p_next: *const c_void,
-    flags: VkFlags,
-    p_inheritance_info: *const c_void,
-}
-
-#[repr(C)]
-struct VkMemoryBarrier {
-    s_type: VkStructureType,
-    p_next: *const c_void,
-    src_access_mask: VkFlags,
-    dst_access_mask: VkFlags,
-}
-
-#[repr(C)]
-struct VkSubmitInfo {
-    s_type: VkStructureType,
-    p_next: *const c_void,
-    wait_semaphore_count: u32,
-    p_wait_semaphores: *const u64,
-    p_wait_dst_stage_mask: *const VkFlags,
-    command_buffer_count: u32,
-    p_command_buffers: *const VkCommandBuffer,
-    signal_semaphore_count: u32,
-    p_signal_semaphores: *const u64,
-}
-
-#[repr(C)]
-struct VkFenceCreateInfo {
-    s_type: VkStructureType,
-    p_next: *const c_void,
-    flags: VkFlags,
-}
-
-#[repr(C)]
-struct VkQueryPoolCreateInfo {
-    s_type: VkStructureType,
-    p_next: *const c_void,
-    flags: VkFlags,
-    query_type: u32,
-    query_count: u32,
-    pipeline_statistics: VkFlags,
-}
-
-// Compile-time ABI sanity checks for 64-bit LP64 Vulkan structs.
-const _: () = assert!(size_of::<VkPhysicalDeviceLimits>() == 504);
-const _: () = assert!(size_of::<VkPhysicalDeviceProperties>() == 824);
-
-// ============================================================================
-// Dynamically Loaded Vulkan Function Table
-// ============================================================================
-
-struct VulkanApi {
-    _lib: DynLib,
-    vk_create_instance: unsafe extern "C" fn(
-        *const VkInstanceCreateInfo,
-        *const c_void,
-        *mut VkInstance,
-    ) -> VkResult,
-    vk_destroy_instance: unsafe extern "C" fn(VkInstance, *const c_void),
-    vk_enumerate_physical_devices:
-        unsafe extern "C" fn(VkInstance, *mut u32, *mut VkPhysicalDevice) -> VkResult,
-    vk_get_physical_device_properties:
-        unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties),
-    vk_get_physical_device_properties2:
-        Option<unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties2)>,
-    vk_get_physical_device_features2:
-        Option<unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceFeatures2)>,
-    vk_get_physical_device_queue_family_properties:
-        unsafe extern "C" fn(VkPhysicalDevice, *mut u32, *mut VkQueueFamilyProperties),
-    vk_get_physical_device_memory_properties:
-        unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceMemoryProperties),
-    vk_create_device: unsafe extern "C" fn(
-        VkPhysicalDevice,
-        *const VkDeviceCreateInfo,
-        *const c_void,
-        *mut VkDevice,
-    ) -> VkResult,
-    vk_destroy_device: unsafe extern "C" fn(VkDevice, *const c_void),
-    vk_get_device_queue: unsafe extern "C" fn(VkDevice, u32, u32, *mut VkQueue),
-    vk_device_wait_idle: unsafe extern "C" fn(VkDevice) -> VkResult,
-    vk_create_buffer: unsafe extern "C" fn(
-        VkDevice,
-        *const VkBufferCreateInfo,
-        *const c_void,
-        *mut VkBuffer,
-    ) -> VkResult,
-    vk_destroy_buffer: unsafe extern "C" fn(VkDevice, VkBuffer, *const c_void),
-    vk_get_buffer_memory_requirements:
-        unsafe extern "C" fn(VkDevice, VkBuffer, *mut VkMemoryRequirements),
-    vk_allocate_memory: unsafe extern "C" fn(
-        VkDevice,
-        *const VkMemoryAllocateInfo,
-        *const c_void,
-        *mut VkDeviceMemory,
-    ) -> VkResult,
-    vk_free_memory: unsafe extern "C" fn(VkDevice, VkDeviceMemory, *const c_void),
-    vk_bind_buffer_memory:
-        unsafe extern "C" fn(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize) -> VkResult,
-    vk_map_memory: unsafe extern "C" fn(
-        VkDevice,
-        VkDeviceMemory,
-        VkDeviceSize,
-        VkDeviceSize,
-        VkFlags,
-        *mut *mut c_void,
-    ) -> VkResult,
-    vk_unmap_memory: unsafe extern "C" fn(VkDevice, VkDeviceMemory),
-    vk_create_shader_module: unsafe extern "C" fn(
-        VkDevice,
-        *const VkShaderModuleCreateInfo,
-        *const c_void,
-        *mut VkShaderModule,
-    ) -> VkResult,
-    vk_destroy_shader_module: unsafe extern "C" fn(VkDevice, VkShaderModule, *const c_void),
-    vk_create_descriptor_set_layout: unsafe extern "C" fn(
-        VkDevice,
-        *const VkDescriptorSetLayoutCreateInfo,
-        *const c_void,
-        *mut VkDescriptorSetLayout,
-    ) -> VkResult,
-    vk_destroy_descriptor_set_layout:
-        unsafe extern "C" fn(VkDevice, VkDescriptorSetLayout, *const c_void),
-    vk_create_pipeline_layout: unsafe extern "C" fn(
-        VkDevice,
-        *const VkPipelineLayoutCreateInfo,
-        *const c_void,
-        *mut VkPipelineLayout,
-    ) -> VkResult,
-    vk_destroy_pipeline_layout: unsafe extern "C" fn(VkDevice, VkPipelineLayout, *const c_void),
-    vk_create_compute_pipelines: unsafe extern "C" fn(
-        VkDevice,
-        u64,
-        u32,
-        *const VkComputePipelineCreateInfo,
-        *const c_void,
-        *mut VkPipeline,
-    ) -> VkResult,
-    vk_destroy_pipeline: unsafe extern "C" fn(VkDevice, VkPipeline, *const c_void),
-    vk_create_descriptor_pool: unsafe extern "C" fn(
-        VkDevice,
-        *const VkDescriptorPoolCreateInfo,
-        *const c_void,
-        *mut VkDescriptorPool,
-    ) -> VkResult,
-    vk_destroy_descriptor_pool: unsafe extern "C" fn(VkDevice, VkDescriptorPool, *const c_void),
-    vk_allocate_descriptor_sets: unsafe extern "C" fn(
-        VkDevice,
-        *const VkDescriptorSetAllocateInfo,
-        *mut VkDescriptorSet,
-    ) -> VkResult,
-    vk_update_descriptor_sets:
-        unsafe extern "C" fn(VkDevice, u32, *const VkWriteDescriptorSet, u32, *const c_void),
-    vk_create_command_pool: unsafe extern "C" fn(
-        VkDevice,
-        *const VkCommandPoolCreateInfo,
-        *const c_void,
-        *mut VkCommandPool,
-    ) -> VkResult,
-    vk_destroy_command_pool: unsafe extern "C" fn(VkDevice, VkCommandPool, *const c_void),
-    vk_allocate_command_buffers: unsafe extern "C" fn(
-        VkDevice,
-        *const VkCommandBufferAllocateInfo,
-        *mut VkCommandBuffer,
-    ) -> VkResult,
-    vk_free_command_buffers:
-        unsafe extern "C" fn(VkDevice, VkCommandPool, u32, *const VkCommandBuffer),
-    vk_begin_command_buffer:
-        unsafe extern "C" fn(VkCommandBuffer, *const VkCommandBufferBeginInfo) -> VkResult,
-    vk_end_command_buffer: unsafe extern "C" fn(VkCommandBuffer) -> VkResult,
-    vk_cmd_bind_pipeline: unsafe extern "C" fn(VkCommandBuffer, u32, VkPipeline),
-    vk_cmd_bind_descriptor_sets: unsafe extern "C" fn(
-        VkCommandBuffer,
-        u32,
-        VkPipelineLayout,
-        u32,
-        u32,
-        *const VkDescriptorSet,
-        u32,
-        *const u32,
-    ),
-    vk_cmd_push_constants:
-        unsafe extern "C" fn(VkCommandBuffer, VkPipelineLayout, VkFlags, u32, u32, *const c_void),
-    vk_cmd_dispatch: unsafe extern "C" fn(VkCommandBuffer, u32, u32, u32),
-    vk_cmd_pipeline_barrier: unsafe extern "C" fn(
-        VkCommandBuffer,
-        VkFlags,
-        VkFlags,
-        VkFlags,
-        u32,
-        *const VkMemoryBarrier,
-        u32,
-        *const c_void,
-        u32,
-        *const c_void,
-    ),
-    vk_create_fence: unsafe extern "C" fn(
-        VkDevice,
-        *const VkFenceCreateInfo,
-        *const c_void,
-        *mut VkFence,
-    ) -> VkResult,
-    vk_destroy_fence: unsafe extern "C" fn(VkDevice, VkFence, *const c_void),
-    vk_reset_fences: unsafe extern "C" fn(VkDevice, u32, *const VkFence) -> VkResult,
-    vk_wait_for_fences:
-        unsafe extern "C" fn(VkDevice, u32, *const VkFence, VkBool32, u64) -> VkResult,
-    vk_queue_submit: unsafe extern "C" fn(VkQueue, u32, *const VkSubmitInfo, VkFence) -> VkResult,
-    vk_create_query_pool: unsafe extern "C" fn(
-        VkDevice,
-        *const VkQueryPoolCreateInfo,
-        *const c_void,
-        *mut VkQueryPool,
-    ) -> VkResult,
-    vk_destroy_query_pool: unsafe extern "C" fn(VkDevice, VkQueryPool, *const c_void),
-    vk_cmd_reset_query_pool: unsafe extern "C" fn(VkCommandBuffer, VkQueryPool, u32, u32),
-    vk_cmd_write_timestamp: unsafe extern "C" fn(VkCommandBuffer, VkFlags, VkQueryPool, u32),
-    vk_get_query_pool_results: unsafe extern "C" fn(
-        VkDevice,
-        VkQueryPool,
-        u32,
-        u32,
-        usize,
-        *mut c_void,
-        VkDeviceSize,
-        VkFlags,
-    ) -> VkResult,
-}
-
-// SAFETY: Vulkan loader entry points are thread-safe immutable function pointers.
-unsafe impl Send for VulkanApi {}
-// SAFETY: Vulkan loader entry points are thread-safe immutable function pointers.
-unsafe impl Sync for VulkanApi {}
-
-impl VulkanApi {
-    #[expect(
-        clippy::too_many_lines,
-        clippy::missing_transmute_annotations,
-        reason = "dynamic Vulkan C API table resolution; target fn-pointer types are declared on struct fields"
-    )]
-    fn load() -> anyhow::Result<Self> {
-        let candidates: &[&str] = if cfg!(target_os = "macos") {
-            &[
-                "libvulkan.1.dylib",
-                "libvulkan.dylib",
-                "libMoltenVK.dylib",
-                "/opt/homebrew/lib/libvulkan.1.dylib",
-                "/opt/homebrew/lib/libMoltenVK.dylib",
-                "/usr/local/lib/libvulkan.1.dylib",
-                "/usr/local/lib/libMoltenVK.dylib",
-            ]
-        } else {
-            &["libvulkan.so.1", "libvulkan.so"]
-        };
-
-        let mut last_err = None;
-        let mut loaded = None;
-        for name in candidates {
-            match DynLib::open(name) {
-                Ok(lib) => {
-                    loaded = Some(lib);
-                    break;
-                }
-                Err(e) => last_err = Some(e),
-            }
-        }
-        let Some(lib) = loaded else {
-            bail!(
-                "failed to load Vulkan loader ({}): {}",
-                candidates.join(", "),
-                last_err.map_or_else(|| "unknown error".to_owned(), |e| e.to_string())
-            );
-        };
-
-        macro_rules! load_sym {
-            ($name:literal, $ty:ty) => {{
-                let ptr = lib.symbol($name)?;
-                // SAFETY: Symbol matches the Vulkan C API signature.
-                unsafe { std::mem::transmute::<*mut c_void, $ty>(ptr) }
-            }};
-        }
-        macro_rules! load_opt_sym {
-            ($name:literal, $ty:ty) => {{
-                lib.symbol($name)
-                    .ok()
-                    // SAFETY: Optional Vulkan 1.1+ symbol matches the Vulkan C API signature.
-                    .map(|ptr| unsafe { std::mem::transmute::<*mut c_void, $ty>(ptr) })
-            }};
-        }
-
-        Ok(Self {
-            vk_create_instance: load_sym!("vkCreateInstance", _),
-            vk_destroy_instance: load_sym!("vkDestroyInstance", _),
-            vk_enumerate_physical_devices: load_sym!("vkEnumeratePhysicalDevices", _),
-            vk_get_physical_device_properties: load_sym!("vkGetPhysicalDeviceProperties", _),
-            vk_get_physical_device_properties2: load_opt_sym!("vkGetPhysicalDeviceProperties2", _),
-            vk_get_physical_device_features2: load_opt_sym!("vkGetPhysicalDeviceFeatures2", _),
-            vk_get_physical_device_queue_family_properties: load_sym!(
-                "vkGetPhysicalDeviceQueueFamilyProperties",
-                _
-            ),
-            vk_get_physical_device_memory_properties: load_sym!(
-                "vkGetPhysicalDeviceMemoryProperties",
-                _
-            ),
-            vk_create_device: load_sym!("vkCreateDevice", _),
-            vk_destroy_device: load_sym!("vkDestroyDevice", _),
-            vk_get_device_queue: load_sym!("vkGetDeviceQueue", _),
-            vk_device_wait_idle: load_sym!("vkDeviceWaitIdle", _),
-            vk_create_buffer: load_sym!("vkCreateBuffer", _),
-            vk_destroy_buffer: load_sym!("vkDestroyBuffer", _),
-            vk_get_buffer_memory_requirements: load_sym!("vkGetBufferMemoryRequirements", _),
-            vk_allocate_memory: load_sym!("vkAllocateMemory", _),
-            vk_free_memory: load_sym!("vkFreeMemory", _),
-            vk_bind_buffer_memory: load_sym!("vkBindBufferMemory", _),
-            vk_map_memory: load_sym!("vkMapMemory", _),
-            vk_unmap_memory: load_sym!("vkUnmapMemory", _),
-            vk_create_shader_module: load_sym!("vkCreateShaderModule", _),
-            vk_destroy_shader_module: load_sym!("vkDestroyShaderModule", _),
-            vk_create_descriptor_set_layout: load_sym!("vkCreateDescriptorSetLayout", _),
-            vk_destroy_descriptor_set_layout: load_sym!("vkDestroyDescriptorSetLayout", _),
-            vk_create_pipeline_layout: load_sym!("vkCreatePipelineLayout", _),
-            vk_destroy_pipeline_layout: load_sym!("vkDestroyPipelineLayout", _),
-            vk_create_compute_pipelines: load_sym!("vkCreateComputePipelines", _),
-            vk_destroy_pipeline: load_sym!("vkDestroyPipeline", _),
-            vk_create_descriptor_pool: load_sym!("vkCreateDescriptorPool", _),
-            vk_destroy_descriptor_pool: load_sym!("vkDestroyDescriptorPool", _),
-            vk_allocate_descriptor_sets: load_sym!("vkAllocateDescriptorSets", _),
-            vk_update_descriptor_sets: load_sym!("vkUpdateDescriptorSets", _),
-            vk_create_command_pool: load_sym!("vkCreateCommandPool", _),
-            vk_destroy_command_pool: load_sym!("vkDestroyCommandPool", _),
-            vk_allocate_command_buffers: load_sym!("vkAllocateCommandBuffers", _),
-            vk_free_command_buffers: load_sym!("vkFreeCommandBuffers", _),
-            vk_begin_command_buffer: load_sym!("vkBeginCommandBuffer", _),
-            vk_end_command_buffer: load_sym!("vkEndCommandBuffer", _),
-            vk_cmd_bind_pipeline: load_sym!("vkCmdBindPipeline", _),
-            vk_cmd_bind_descriptor_sets: load_sym!("vkCmdBindDescriptorSets", _),
-            vk_cmd_push_constants: load_sym!("vkCmdPushConstants", _),
-            vk_cmd_dispatch: load_sym!("vkCmdDispatch", _),
-            vk_cmd_pipeline_barrier: load_sym!("vkCmdPipelineBarrier", _),
-            vk_create_fence: load_sym!("vkCreateFence", _),
-            vk_destroy_fence: load_sym!("vkDestroyFence", _),
-            vk_reset_fences: load_sym!("vkResetFences", _),
-            vk_wait_for_fences: load_sym!("vkWaitForFences", _),
-            vk_queue_submit: load_sym!("vkQueueSubmit", _),
-            vk_create_query_pool: load_sym!("vkCreateQueryPool", _),
-            vk_destroy_query_pool: load_sym!("vkDestroyQueryPool", _),
-            vk_cmd_reset_query_pool: load_sym!("vkCmdResetQueryPool", _),
-            vk_cmd_write_timestamp: load_sym!("vkCmdWriteTimestamp", _),
-            vk_get_query_pool_results: load_sym!("vkGetQueryPoolResults", _),
-            _lib: lib,
-        })
-    }
-}
-
-fn check_vk(res: VkResult, op: &str) -> anyhow::Result<()> {
-    if res == VK_SUCCESS {
-        Ok(())
+    let fallbacks: &[&str] = if cfg!(target_os = "macos") {
+        &[
+            "libvulkan.1.dylib",
+            "libMoltenVK.dylib",
+            "/opt/homebrew/lib/libvulkan.1.dylib",
+            "/opt/homebrew/lib/libMoltenVK.dylib",
+            "/usr/local/lib/libvulkan.1.dylib",
+            "/usr/local/lib/libMoltenVK.dylib",
+        ]
+    } else if cfg!(unix) {
+        &["libvulkan.so"]
     } else {
-        bail!("Vulkan error {res} during {op}")
+        &[]
+    };
+
+    for path in fallbacks {
+        // SAFETY: Dynamically loading a fallback platform Vulkan loader / MoltenVK library path.
+        if let Ok(entry) = unsafe { ash::Entry::load_from(path) } {
+            return Ok(entry);
+        }
     }
+
+    bail!("failed to load Vulkan loader: {first_err}")
 }
 
 // ============================================================================
@@ -1135,28 +264,29 @@ pub struct VulkanDeviceInfo {
 }
 
 struct VulkanContextInner {
-    api: VulkanApi,
-    instance: VkInstance,
-    device: VkDevice,
-    queue: VkQueue,
-    command_pool: VkCommandPool,
-    mem_props: VkPhysicalDeviceMemoryProperties,
+    // Field drop order runs AFTER `Drop::drop`, keeping the loaded Vulkan library alive until
+    // `vkDestroyInstance` completes.
+    _entry: ash::Entry,
+    instance: ash::Instance,
+    device: ash::Device,
+    queue: vk::Queue,
+    command_pool: vk::CommandPool,
+    mem_props: vk::PhysicalDeviceMemoryProperties,
+    min_subgroup_size: u32,
+    max_subgroup_size: u32,
+    required_subgroup_size_compute: bool,
     info: VulkanDeviceInfo,
 }
 
-// SAFETY: Vulkan device/queue handles are synchronized via fences in this single-queue runtime.
-unsafe impl Send for VulkanContextInner {}
-// SAFETY: Shared read-only access to immutable Vulkan device handles.
-unsafe impl Sync for VulkanContextInner {}
-
 impl Drop for VulkanContextInner {
     fn drop(&mut self) {
-        // SAFETY: Context owns all Vulkan handles and waits idle before tearing down.
+        // SAFETY: Context owns all Vulkan handles and waits idle before tearing down in reverse
+        // creation order (`command_pool` -> `device` -> `instance`), before `_entry` unloads.
         unsafe {
-            let _ = (self.api.vk_device_wait_idle)(self.device);
-            (self.api.vk_destroy_command_pool)(self.device, self.command_pool, ptr::null());
-            (self.api.vk_destroy_device)(self.device, ptr::null());
-            (self.api.vk_destroy_instance)(self.instance, ptr::null());
+            let _ = self.device.device_wait_idle();
+            self.device.destroy_command_pool(self.command_pool, None);
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
         }
     }
 }
@@ -1182,130 +312,73 @@ impl VulkanRuntime {
         reason = "Vulkan instance, physical device selection, feature probe, logical device, and command pool initialization"
     )]
     pub fn new() -> anyhow::Result<Self> {
-        let api = VulkanApi::load()?;
+        let entry = load_vulkan_entry()?;
 
-        // Create VkInstance.
-        let app_name = CString::new("laminar-vulkan")?;
-        let app_info = VkApplicationInfo {
-            s_type: VK_STRUCTURE_TYPE_APPLICATION_INFO,
-            p_next: ptr::null(),
-            p_application_name: app_name.as_ptr(),
-            application_version: 1,
-            p_engine_name: app_name.as_ptr(),
-            engine_version: 1,
-            api_version: VK_API_VERSION_1_3,
+        // Create VkInstance (Vulkan 1.3 with macOS portability enumeration, falling back to 1.2).
+        let app_13 = vk::ApplicationInfo::default()
+            .application_name(c"laminar-vulkan")
+            .application_version(1)
+            .engine_name(c"laminar-vulkan")
+            .engine_version(1)
+            .api_version(vk::API_VERSION_1_3);
+
+        #[cfg(target_os = "macos")]
+        let portability_exts = [ash::khr::portability_enumeration::NAME.as_ptr()];
+
+        let inst_ci_13 = {
+            let ci = vk::InstanceCreateInfo::default().application_info(&app_13);
+            #[cfg(target_os = "macos")]
+            let ci = ci
+                .flags(vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR)
+                .enabled_extension_names(&portability_exts);
+            ci
         };
 
-        #[cfg(target_os = "macos")]
-        let port_ext = CString::new("VK_KHR_portability_enumeration")?;
-        #[cfg(target_os = "macos")]
-        let exts = [port_ext.as_ptr()];
-
-        let mut inst_ci = VkInstanceCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-            p_next: ptr::null(),
-            flags: 0,
-            p_application_info: &raw const app_info,
-            enabled_layer_count: 0,
-            pp_enabled_layer_names: ptr::null(),
-            enabled_extension_count: 0,
-            pp_enabled_extension_names: ptr::null(),
+        // SAFETY: Valid `InstanceCreateInfo`; `entry` outlives `instance`.
+        let instance = if let Ok(inst) = unsafe { entry.create_instance(&inst_ci_13, None) } {
+            inst
+        } else {
+            let app_12 = app_13.api_version(vk::API_VERSION_1_2);
+            let inst_ci_12 = vk::InstanceCreateInfo::default().application_info(&app_12);
+            // SAFETY: Valid fallback Vulkan 1.2 `InstanceCreateInfo`.
+            unsafe { entry.create_instance(&inst_ci_12, None) }
+                .context("vkCreateInstance failed")?
         };
-
-        let mut instance: VkInstance = ptr::null_mut();
-        #[cfg(target_os = "macos")]
-        {
-            inst_ci.flags = VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
-            inst_ci.enabled_extension_count = 1;
-            inst_ci.pp_enabled_extension_names = exts.as_ptr();
-        }
-        // SAFETY: Valid `VkInstanceCreateInfo`.
-        let mut rc =
-            unsafe { (api.vk_create_instance)(&raw const inst_ci, ptr::null(), &raw mut instance) };
-        if rc != VK_SUCCESS {
-            // Fallback to Vulkan 1.2 without portability flag if needed.
-            let mut app_12 = app_info;
-            app_12.api_version = VK_API_VERSION_1_2;
-            inst_ci.p_application_info = &raw const app_12;
-            inst_ci.flags = 0;
-            inst_ci.enabled_extension_count = 0;
-            inst_ci.pp_enabled_extension_names = ptr::null();
-            // SAFETY: Valid fallback `VkInstanceCreateInfo`.
-            rc = unsafe {
-                (api.vk_create_instance)(&raw const inst_ci, ptr::null(), &raw mut instance)
-            };
-        }
-        check_vk(rc, "vkCreateInstance")?;
 
         // Enumerate physical devices.
-        let mut dev_count = 0u32;
-        // SAFETY: Valid instance.
-        check_vk(
-            unsafe {
-                (api.vk_enumerate_physical_devices)(instance, &raw mut dev_count, ptr::null_mut())
-            },
-            "vkEnumeratePhysicalDevices(count)",
-        )?;
-        if dev_count == 0 {
-            // SAFETY: Clean up instance on error.
-            unsafe { (api.vk_destroy_instance)(instance, ptr::null()) };
+        // SAFETY: `instance` is valid.
+        let phys_devs = match unsafe { instance.enumerate_physical_devices() } {
+            Ok(devs) => devs,
+            Err(e) => {
+                // SAFETY: Clean up instance before returning error.
+                unsafe { instance.destroy_instance(None) };
+                return Err(e).context("vkEnumeratePhysicalDevices failed");
+            }
+        };
+        if phys_devs.is_empty() {
+            // SAFETY: Clean up instance before returning error.
+            unsafe { instance.destroy_instance(None) };
             bail!("no Vulkan physical devices found");
         }
-        let mut phys_devs = vec![ptr::null_mut(); dev_count as usize];
-        // SAFETY: Valid instance and buffer of length `dev_count`.
-        check_vk(
-            unsafe {
-                (api.vk_enumerate_physical_devices)(
-                    instance,
-                    &raw mut dev_count,
-                    phys_devs.as_mut_ptr(),
-                )
-            },
-            "vkEnumeratePhysicalDevices(list)",
-        )?;
 
-        // Pick best compute physical device: prefer integrated/discrete hardware GPU over CPU llvmpipe.
-        let mut best: Option<(i32, VkPhysicalDevice, VkPhysicalDeviceProperties, u32)> = None;
-        for &pd in &phys_devs {
-            // SAFETY: Valid physical device.
-            let props = unsafe {
-                let mut p = std::mem::zeroed::<VkPhysicalDeviceProperties>();
-                (api.vk_get_physical_device_properties)(pd, &raw mut p);
-                p
-            };
-            let mut q_count = 0u32;
-            // SAFETY: Valid physical device.
-            unsafe {
-                (api.vk_get_physical_device_queue_family_properties)(
-                    pd,
-                    &raw mut q_count,
-                    ptr::null_mut(),
-                );
-            }
-            let mut q_props = vec![
-                // SAFETY: POD struct.
-                unsafe { std::mem::zeroed::<VkQueueFamilyProperties>() };
-                q_count as usize
-            ];
-            // SAFETY: Valid physical device and slice.
-            unsafe {
-                (api.vk_get_physical_device_queue_family_properties)(
-                    pd,
-                    &raw mut q_count,
-                    q_props.as_mut_ptr(),
-                );
-            }
+        // Pick best compute physical device: prefer discrete/integrated hardware GPU over CPU llvmpipe.
+        let mut best: Option<(i32, vk::PhysicalDevice, vk::PhysicalDeviceProperties, u32)> = None;
+        for pd in phys_devs {
+            // SAFETY: `pd` belongs to `instance`.
+            let props = unsafe { instance.get_physical_device_properties(pd) };
+            // SAFETY: `pd` belongs to `instance`.
+            let q_props = unsafe { instance.get_physical_device_queue_family_properties(pd) };
             let Some(q_idx) = q_props
                 .iter()
-                .position(|q| q.queue_count > 0 && (q.queue_flags & VK_QUEUE_COMPUTE_BIT) != 0)
+                .position(|q| q.queue_count > 0 && q.queue_flags.contains(vk::QueueFlags::COMPUTE))
             else {
                 continue;
             };
             let score = match props.device_type {
-                VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU => 100,
-                VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU => 90,
-                VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU => 50,
-                VK_PHYSICAL_DEVICE_TYPE_CPU => 10,
+                vk::PhysicalDeviceType::DISCRETE_GPU => 100,
+                vk::PhysicalDeviceType::INTEGRATED_GPU => 90,
+                vk::PhysicalDeviceType::VIRTUAL_GPU => 50,
+                vk::PhysicalDeviceType::CPU => 10,
                 _ => 20,
             };
             if best.as_ref().is_none_or(|b| score > b.0) {
@@ -1314,222 +387,150 @@ impl VulkanRuntime {
         }
 
         let Some((_, phys_dev, props, queue_family)) = best else {
-            // SAFETY: Clean up instance.
-            unsafe { (api.vk_destroy_instance)(instance, ptr::null()) };
+            // SAFETY: Clean up instance on error.
+            unsafe { instance.destroy_instance(None) };
             bail!("no Vulkan physical device with a compute queue family found");
         };
 
-        // Query subgroup properties & FP16 / 16-bit storage features (Vulkan 1.1+ / 1.2).
+        // Query subgroup properties & Vulkan 1.2/1.3 features via pNext chains.
         let mut subgroup_size = 32u32;
-        if let Some(get_props2) = api.vk_get_physical_device_properties2 {
-            let mut sub_props = VkPhysicalDeviceSubgroupProperties {
-                s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
-                p_next: ptr::null_mut(),
-                subgroup_size: 32,
-                supported_stages: 0,
-                supported_operations: 0,
-                quad_operations_in_all_stages: 0,
-            };
-            let mut props2 = VkPhysicalDeviceProperties2 {
-                s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-                p_next: (&raw mut sub_props).cast::<c_void>(),
-                properties: props,
-            };
-            // SAFETY: Valid pNext chain.
-            unsafe { get_props2(phys_dev, &raw mut props2) };
+        let mut min_subgroup_size = 32u32;
+        let mut max_subgroup_size = 32u32;
+        let mut required_subgroup_size_compute = false;
+        let mut feat_f16 = vk::PhysicalDeviceShaderFloat16Int8Features::default();
+        let mut feat_16bit = vk::PhysicalDevice16BitStorageFeatures::default();
+        let mut feat_sg_ctrl = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
+        let mut feat_sg_ext = vk::PhysicalDeviceShaderSubgroupExtendedTypesFeatures::default();
+
+        if props.api_version >= vk::API_VERSION_1_1 {
+            let mut sub_props = vk::PhysicalDeviceSubgroupProperties::default();
+            let mut sg_ctrl_props = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+            let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut sub_props);
+            if props.api_version >= vk::API_VERSION_1_3 {
+                props2 = props2.push_next(&mut sg_ctrl_props);
+            }
+            // SAFETY: `phys_dev` supports Vulkan 1.1+ and `pNext` chain stays live across call.
+            unsafe { instance.get_physical_device_properties2(phys_dev, &mut props2) };
             if sub_props.subgroup_size > 0 {
                 subgroup_size = sub_props.subgroup_size;
+                min_subgroup_size = sub_props.subgroup_size;
+                max_subgroup_size = sub_props.subgroup_size;
             }
+            if props.api_version >= vk::API_VERSION_1_3
+                && sg_ctrl_props.min_subgroup_size > 0
+                && sg_ctrl_props.max_subgroup_size >= sg_ctrl_props.min_subgroup_size
+            {
+                min_subgroup_size = sg_ctrl_props.min_subgroup_size;
+                max_subgroup_size = sg_ctrl_props.max_subgroup_size;
+                required_subgroup_size_compute = sg_ctrl_props
+                    .required_subgroup_size_stages
+                    .contains(vk::ShaderStageFlags::COMPUTE);
+            }
+
+            let mut feats2 = vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut feat_f16)
+                .push_next(&mut feat_16bit)
+                .push_next(&mut feat_sg_ctrl)
+                .push_next(&mut feat_sg_ext);
+            // SAFETY: `phys_dev` supports Vulkan 1.1+ and `pNext` chain stays live across call.
+            unsafe { instance.get_physical_device_features2(phys_dev, &mut feats2) };
         }
 
-        let mut feat_sg_ext = VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures {
-            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES,
-            p_next: ptr::null_mut(),
-            shader_subgroup_extended_types: 0,
-        };
-        let mut feat_sg_ctrl = VkPhysicalDeviceSubgroupSizeControlFeatures {
-            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES,
-            p_next: (&raw mut feat_sg_ext).cast::<c_void>(),
-            subgroup_size_control: 0,
-            compute_full_subgroups: 0,
-        };
-        let mut feat_16bit = VkPhysicalDevice16BitStorageFeatures {
-            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES,
-            p_next: (&raw mut feat_sg_ctrl).cast::<c_void>(),
-            storage_buffer_16bit_access: 0,
-            uniform_and_storage_buffer_16bit_access: 0,
-            storage_push_constant_16: 0,
-            storage_input_output_16: 0,
-        };
-        let mut feat_f16 = VkPhysicalDeviceShaderFloat16Int8Features {
-            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
-            p_next: (&raw mut feat_16bit).cast::<c_void>(),
-            shader_float16: 0,
-            shader_int8: 0,
-        };
-        if let Some(get_feats2) = api.vk_get_physical_device_features2 {
-            let mut feats2 = VkPhysicalDeviceFeatures2 {
-                s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-                p_next: (&raw mut feat_f16).cast::<c_void>(),
-                features: [0; 55],
-            };
-            // SAFETY: Valid pNext chain for querying Vulkan 1.2/1.3 features.
-            unsafe { get_feats2(phys_dev, &raw mut feats2) };
-        }
-        let supports_fp16 = feat_f16.shader_float16 == VK_TRUE;
-        let supports_16bit_storage = feat_16bit.storage_buffer_16bit_access == VK_TRUE;
-        let supports_subgroup_size_control = feat_sg_ctrl.subgroup_size_control == VK_TRUE
-            && feat_sg_ctrl.compute_full_subgroups == VK_TRUE
-            && props.api_version >= VK_API_VERSION_1_3;
-
-        let supports_sg_ext = feat_sg_ext.shader_subgroup_extended_types == VK_TRUE;
+        let supports_fp16 = feat_f16.shader_float16 == vk::TRUE;
+        let supports_16bit_storage = feat_16bit.storage_buffer16_bit_access == vk::TRUE;
+        let supports_subgroup_size_control = feat_sg_ctrl.subgroup_size_control == vk::TRUE
+            && feat_sg_ctrl.compute_full_subgroups == vk::TRUE
+            && props.api_version >= vk::API_VERSION_1_3;
+        let supports_sg_ext = feat_sg_ext.shader_subgroup_extended_types == vk::TRUE;
 
         // Query memory properties to detect unified zero-copy memory.
-        // SAFETY: POD struct.
-        let mut mem_props = unsafe { std::mem::zeroed::<VkPhysicalDeviceMemoryProperties>() };
-        // SAFETY: Valid physical device.
-        unsafe {
-            (api.vk_get_physical_device_memory_properties)(phys_dev, &raw mut mem_props);
+        // SAFETY: `phys_dev` belongs to `instance`.
+        let mem_props = unsafe { instance.get_physical_device_memory_properties(phys_dev) };
+        let unified_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL
+            | vk::MemoryPropertyFlags::HOST_VISIBLE
+            | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let unified_memory = mem_props.memory_types[..mem_props.memory_type_count as usize]
+            .iter()
+            .any(|mt| mt.property_flags.contains(unified_flags));
+
+        // Create logical VkDevice enabling supported FP16, 16-bit SSBO storage, subgroup extended
+        // types, and Vulkan 1.3 subgroup size control features.
+        let mut enable_sg_ext = vk::PhysicalDeviceShaderSubgroupExtendedTypesFeatures::default()
+            .shader_subgroup_extended_types(supports_sg_ext);
+        let mut enable_sg_ctrl = vk::PhysicalDeviceSubgroupSizeControlFeatures::default()
+            .subgroup_size_control(supports_subgroup_size_control)
+            .compute_full_subgroups(supports_subgroup_size_control);
+        let mut enable_16bit = vk::PhysicalDevice16BitStorageFeatures::default()
+            .storage_buffer16_bit_access(supports_16bit_storage)
+            .uniform_and_storage_buffer16_bit_access(
+                feat_16bit.uniform_and_storage_buffer16_bit_access == vk::TRUE,
+            );
+        let mut enable_f16 =
+            vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_float16(supports_fp16);
+
+        let priorities = [1.0_f32];
+        let queue_cis = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(queue_family)
+            .queue_priorities(&priorities)];
+        let mut dev_ci = vk::DeviceCreateInfo::default().queue_create_infos(&queue_cis);
+        if supports_sg_ext {
+            dev_ci = dev_ci.push_next(&mut enable_sg_ext);
         }
-        let unified_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
-            | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-            | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        let unified_memory = (0..mem_props.memory_type_count as usize)
-            .any(|i| (mem_props.memory_types[i].property_flags & unified_flags) == unified_flags);
-
-        // Create logical VkDevice enabling FP16, 16-bit SSBO storage, subgroup extended types, and Vulkan 1.3 subgroup size control.
-        let mut enable_sg_ext = VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures {
-            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES,
-            p_next: ptr::null_mut(),
-            shader_subgroup_extended_types: VkBool32::from(supports_sg_ext),
-        };
-        let mut enable_sg_ctrl = VkPhysicalDeviceSubgroupSizeControlFeatures {
-            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES,
-            p_next: if supports_sg_ext {
-                (&raw mut enable_sg_ext).cast::<c_void>()
-            } else {
-                ptr::null_mut()
-            },
-            subgroup_size_control: VkBool32::from(supports_subgroup_size_control),
-            compute_full_subgroups: VkBool32::from(supports_subgroup_size_control),
-        };
-        let mut enable_16bit = VkPhysicalDevice16BitStorageFeatures {
-            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES,
-            p_next: if supports_subgroup_size_control {
-                (&raw mut enable_sg_ctrl).cast::<c_void>()
-            } else {
-                ptr::null_mut()
-            },
-            storage_buffer_16bit_access: VkBool32::from(supports_16bit_storage),
-            uniform_and_storage_buffer_16bit_access: feat_16bit
-                .uniform_and_storage_buffer_16bit_access,
-            storage_push_constant_16: 0,
-            storage_input_output_16: 0,
-        };
-        let enable_f16 = VkPhysicalDeviceShaderFloat16Int8Features {
-            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
-            p_next: if supports_16bit_storage {
-                (&raw mut enable_16bit).cast::<c_void>()
-            } else if supports_subgroup_size_control {
-                (&raw mut enable_sg_ctrl).cast::<c_void>()
-            } else {
-                ptr::null_mut()
-            },
-            shader_float16: VkBool32::from(supports_fp16),
-            shader_int8: 0,
-        };
-        let dev_pnext: *const c_void = if supports_fp16 {
-            (&raw const enable_f16).cast::<c_void>()
-        } else if supports_16bit_storage {
-            (&raw const enable_16bit).cast::<c_void>()
-        } else if supports_subgroup_size_control {
-            (&raw const enable_sg_ctrl).cast::<c_void>()
-        } else {
-            ptr::null()
-        };
-
-        let priority = 1.0_f32;
-        let q_ci = VkDeviceQueueCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-            p_next: ptr::null(),
-            flags: 0,
-            queue_family_index: queue_family,
-            queue_count: 1,
-            p_queue_priorities: &raw const priority,
-        };
-        let dev_ci = VkDeviceCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-            p_next: dev_pnext,
-            flags: 0,
-            queue_create_info_count: 1,
-            p_queue_create_infos: &raw const q_ci,
-            enabled_layer_count: 0,
-            pp_enabled_layer_names: ptr::null(),
-            enabled_extension_count: 0,
-            pp_enabled_extension_names: ptr::null(),
-            p_enabled_features: ptr::null(),
-        };
-
-        let mut device: VkDevice = ptr::null_mut();
-        // SAFETY: Valid `VkDeviceCreateInfo`.
-        if let Err(e) = check_vk(
-            unsafe {
-                (api.vk_create_device)(phys_dev, &raw const dev_ci, ptr::null(), &raw mut device)
-            },
-            "vkCreateDevice",
-        ) {
-            // SAFETY: Clean up instance on failure.
-            unsafe { (api.vk_destroy_instance)(instance, ptr::null()) };
-            return Err(e);
+        if supports_subgroup_size_control {
+            dev_ci = dev_ci.push_next(&mut enable_sg_ctrl);
+        }
+        if supports_16bit_storage {
+            dev_ci = dev_ci.push_next(&mut enable_16bit);
+        }
+        if supports_fp16 {
+            dev_ci = dev_ci.push_next(&mut enable_f16);
         }
 
-        let mut queue: VkQueue = ptr::null_mut();
-        // SAFETY: Valid device and queue family.
-        unsafe { (api.vk_get_device_queue)(device, queue_family, 0, &raw mut queue) };
-
-        let pool_ci = VkCommandPoolCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-            p_next: ptr::null(),
-            flags: VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-            queue_family_index: queue_family,
-        };
-        let mut command_pool: VkCommandPool = 0;
-        // SAFETY: Valid device and pool info.
-        if let Err(e) = check_vk(
-            unsafe {
-                (api.vk_create_command_pool)(
-                    device,
-                    &raw const pool_ci,
-                    ptr::null(),
-                    &raw mut command_pool,
-                )
-            },
-            "vkCreateCommandPool",
-        ) {
-            // SAFETY: Clean up device & instance on failure.
-            unsafe {
-                (api.vk_destroy_device)(device, ptr::null());
-                (api.vk_destroy_instance)(instance, ptr::null());
+        // SAFETY: Valid `DeviceCreateInfo` and feature `pNext` chain.
+        let device = match unsafe { instance.create_device(phys_dev, &dev_ci, None) } {
+            Ok(dev) => dev,
+            Err(e) => {
+                // SAFETY: Clean up instance on failure.
+                unsafe { instance.destroy_instance(None) };
+                return Err(e).context("vkCreateDevice failed");
             }
-            return Err(e);
-        }
+        };
 
-        // SAFETY: `device_name` is a NUL-terminated ASCII/UTF-8 string from the Vulkan driver.
-        let device_name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
-            .to_string_lossy()
-            .into_owned();
+        // SAFETY: Queue family index and queue index 0 were requested in `queue_cis`.
+        let queue = unsafe { device.get_device_queue(queue_family, 0) };
+
+        let pool_ci = vk::CommandPoolCreateInfo::default()
+            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
+            .queue_family_index(queue_family);
+        // SAFETY: Valid `CommandPoolCreateInfo`.
+        let command_pool = match unsafe { device.create_command_pool(&pool_ci, None) } {
+            Ok(pool) => pool,
+            Err(e) => {
+                // SAFETY: Clean up device & instance on failure.
+                unsafe {
+                    device.destroy_device(None);
+                    instance.destroy_instance(None);
+                }
+                return Err(e).context("vkCreateCommandPool failed");
+            }
+        };
+
+        let device_name = props.device_name_as_c_str().map_or_else(
+            |_| "unknown".to_owned(),
+            |s| s.to_string_lossy().into_owned(),
+        );
         let device_type = match props.device_type {
-            VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU => "integrated",
-            VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU => "discrete",
-            VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU => "virtual",
-            VK_PHYSICAL_DEVICE_TYPE_CPU => "cpu",
+            vk::PhysicalDeviceType::INTEGRATED_GPU => "integrated",
+            vk::PhysicalDeviceType::DISCRETE_GPU => "discrete",
+            vk::PhysicalDeviceType::VIRTUAL_GPU => "virtual",
+            vk::PhysicalDeviceType::CPU => "cpu",
             _ => "other",
         }
         .to_owned();
         let api_version = (
-            (props.api_version >> 22) & 0x7F,
-            (props.api_version >> 12) & 0x3FF,
-            props.api_version & 0xFFF,
+            vk::api_version_major(props.api_version),
+            vk::api_version_minor(props.api_version),
+            vk::api_version_patch(props.api_version),
         );
 
         let info = VulkanDeviceInfo {
@@ -1552,12 +553,15 @@ impl VulkanRuntime {
         let cache = KernelCache::default_dir().ok();
         Ok(Self {
             inner: Arc::new(VulkanContextInner {
-                api,
+                _entry: entry,
                 instance,
                 device,
                 queue,
                 command_pool,
                 mem_props,
+                min_subgroup_size,
+                max_subgroup_size,
+                required_subgroup_size_compute,
                 info,
             }),
             cache,
@@ -1570,110 +574,88 @@ impl VulkanRuntime {
         &self.inner.info
     }
 
+    /// Returns `true` if compute shaders on this device can run with subgroup width `size`
+    /// (either natively or via Vulkan 1.3 `requiredSubgroupSize`).
+    #[must_use]
+    pub fn supports_subgroup_size(&self, size: u32) -> bool {
+        if size == 0 || !size.is_power_of_two() {
+            return false;
+        }
+        if self.inner.info.supports_subgroup_size_control
+            && self.inner.required_subgroup_size_compute
+        {
+            size >= self.inner.min_subgroup_size && size <= self.inner.max_subgroup_size
+        } else {
+            size == self.inner.info.subgroup_size
+        }
+    }
+
     /// Allocates a persistently-mapped, zero-copy unified `HOST_VISIBLE | HOST_COHERENT`
     /// storage buffer (preferring `DEVICE_LOCAL | HOST_CACHED` on Iris Xe / MoltenVK).
     pub fn alloc_buffer(&self, byte_len: usize) -> anyhow::Result<VulkanBuffer> {
-        let alloc_bytes = byte_len.max(4) as VkDeviceSize;
-        let buf_ci = VkBufferCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-            p_next: ptr::null(),
-            flags: 0,
-            size: alloc_bytes,
-            usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
-                | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
-                | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
-            queue_family_index_count: 0,
-            p_queue_family_indices: ptr::null(),
-        };
-        let mut buffer: VkBuffer = 0;
+        let alloc_bytes = byte_len.max(4) as vk::DeviceSize;
+        let buf_ci = vk::BufferCreateInfo::default()
+            .size(alloc_bytes)
+            .usage(
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::TRANSFER_DST,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: Valid device and buffer create info.
-        check_vk(
-            unsafe {
-                (self.inner.api.vk_create_buffer)(
-                    self.inner.device,
-                    &raw const buf_ci,
-                    ptr::null(),
-                    &raw mut buffer,
-                )
-            },
-            "vkCreateBuffer",
-        )?;
+        let buffer = unsafe { self.inner.device.create_buffer(&buf_ci, None) }
+            .context("vkCreateBuffer failed")?;
 
-        let mut reqs = VkMemoryRequirements {
-            size: 0,
-            alignment: 0,
-            memory_type_bits: 0,
+        // SAFETY: Valid device and buffer handle.
+        let reqs = unsafe { self.inner.device.get_buffer_memory_requirements(buffer) };
+        let mem_type_idx = match self.find_unified_memory_type(reqs.memory_type_bits) {
+            Ok(idx) => idx,
+            Err(e) => {
+                // SAFETY: Clean up buffer on error.
+                unsafe { self.inner.device.destroy_buffer(buffer, None) };
+                return Err(e);
+            }
         };
-        // SAFETY: Valid device and buffer.
-        unsafe {
-            (self.inner.api.vk_get_buffer_memory_requirements)(
-                self.inner.device,
-                buffer,
-                &raw mut reqs,
-            );
-        }
 
-        let mem_type_idx = self.find_unified_memory_type(reqs.memory_type_bits)?;
-        let alloc_info = VkMemoryAllocateInfo {
-            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            p_next: ptr::null(),
-            allocation_size: reqs.size,
-            memory_type_index: mem_type_idx,
-        };
-        let mut memory: VkDeviceMemory = 0;
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(reqs.size)
+            .memory_type_index(mem_type_idx);
         // SAFETY: Valid memory allocation info.
-        if let Err(e) = check_vk(
-            unsafe {
-                (self.inner.api.vk_allocate_memory)(
-                    self.inner.device,
-                    &raw const alloc_info,
-                    ptr::null(),
-                    &raw mut memory,
-                )
-            },
-            "vkAllocateMemory",
-        ) {
-            // SAFETY: Clean up buffer on error.
-            unsafe { (self.inner.api.vk_destroy_buffer)(self.inner.device, buffer, ptr::null()) };
-            return Err(e);
-        }
+        let memory = match unsafe { self.inner.device.allocate_memory(&alloc_info, None) } {
+            Ok(mem) => mem,
+            Err(e) => {
+                // SAFETY: Clean up buffer on error.
+                unsafe { self.inner.device.destroy_buffer(buffer, None) };
+                return Err(e).context("vkAllocateMemory failed");
+            }
+        };
 
         // SAFETY: Valid buffer and device memory.
-        if let Err(e) = check_vk(
-            unsafe { (self.inner.api.vk_bind_buffer_memory)(self.inner.device, buffer, memory, 0) },
-            "vkBindBufferMemory",
-        ) {
+        if let Err(e) = unsafe { self.inner.device.bind_buffer_memory(buffer, memory, 0) } {
             // SAFETY: Clean up on error.
             unsafe {
-                (self.inner.api.vk_free_memory)(self.inner.device, memory, ptr::null());
-                (self.inner.api.vk_destroy_buffer)(self.inner.device, buffer, ptr::null());
+                self.inner.device.free_memory(memory, None);
+                self.inner.device.destroy_buffer(buffer, None);
             }
-            return Err(e);
+            return Err(e).context("vkBindBufferMemory failed");
         }
 
-        let mut mapped: *mut c_void = ptr::null_mut();
         // SAFETY: Memory type is guaranteed `HOST_VISIBLE | HOST_COHERENT`.
-        if let Err(e) = check_vk(
-            unsafe {
-                (self.inner.api.vk_map_memory)(
-                    self.inner.device,
-                    memory,
-                    0,
-                    VK_WHOLE_SIZE,
-                    0,
-                    &raw mut mapped,
-                )
-            },
-            "vkMapMemory",
-        ) {
-            // SAFETY: Clean up on error.
-            unsafe {
-                (self.inner.api.vk_free_memory)(self.inner.device, memory, ptr::null());
-                (self.inner.api.vk_destroy_buffer)(self.inner.device, buffer, ptr::null());
+        let mapped = match unsafe {
+            self.inner
+                .device
+                .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+        } {
+            Ok(ptr) => ptr,
+            Err(e) => {
+                // SAFETY: Clean up on error.
+                unsafe {
+                    self.inner.device.free_memory(memory, None);
+                    self.inner.device.destroy_buffer(buffer, None);
+                }
+                return Err(e).context("vkMapMemory failed");
             }
-            return Err(e);
-        }
+        };
 
         // Zero-initialize for deterministic padding/tails.
         // SAFETY: `mapped` points to at least `alloc_bytes` writable coherent host memory.
@@ -1716,22 +698,23 @@ impl VulkanRuntime {
     fn find_unified_memory_type(&self, type_bits: u32) -> anyhow::Result<u32> {
         let preferences = [
             // 1. Unified zero-copy + CPU-cached (ideal on Iris Xe: memoryTypes[2]!)
-            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
-                | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-                | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-                | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL
+                | vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT
+                | vk::MemoryPropertyFlags::HOST_CACHED,
             // 2. Unified zero-copy (DEVICE_LOCAL + HOST_VISIBLE + HOST_COHERENT)
-            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
-                | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-                | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL
+                | vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT,
             // 3. Fallback host-visible coherent (discrete GPUs / llvmpipe)
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
         ];
         for req_flags in preferences {
             for i in 0..self.inner.mem_props.memory_type_count {
                 if (type_bits & (1u32 << i)) != 0
-                    && (self.inner.mem_props.memory_types[i as usize].property_flags & req_flags)
-                        == req_flags
+                    && self.inner.mem_props.memory_types[i as usize]
+                        .property_flags
+                        .contains(req_flags)
                 {
                     return Ok(i);
                 }
@@ -1787,183 +770,110 @@ impl VulkanRuntime {
             self.inner.info.max_push_constants_size
         );
 
-        let mod_ci = VkShaderModuleCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-            p_next: ptr::null(),
-            flags: 0,
-            code_size: std::mem::size_of_val(spirv),
-            p_code: spirv.as_ptr(),
-        };
-        let mut shader_module: VkShaderModule = 0;
+        let mod_ci = vk::ShaderModuleCreateInfo::default().code(spirv);
         // SAFETY: Valid SPIR-V slice.
-        check_vk(
-            unsafe {
-                (self.inner.api.vk_create_shader_module)(
-                    self.inner.device,
-                    &raw const mod_ci,
-                    ptr::null(),
-                    &raw mut shader_module,
-                )
-            },
-            "vkCreateShaderModule",
-        )?;
+        let shader_module = unsafe { self.inner.device.create_shader_module(&mod_ci, None) }
+            .context("vkCreateShaderModule failed")?;
 
-        let bindings: Vec<VkDescriptorSetLayoutBinding> = (0..num_bindings)
-            .map(|binding| VkDescriptorSetLayoutBinding {
-                binding,
-                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                descriptor_count: 1,
-                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
-                p_immutable_samplers: ptr::null(),
+        let bindings: Vec<vk::DescriptorSetLayoutBinding<'_>> = (0..num_bindings)
+            .map(|binding| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(binding)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
             })
             .collect();
-        let dsl_ci = VkDescriptorSetLayoutCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            p_next: ptr::null(),
-            flags: 0,
-            binding_count: num_bindings,
-            p_bindings: bindings.as_ptr(),
-        };
-        let mut set_layout: VkDescriptorSetLayout = 0;
+        let dsl_ci = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
         // SAFETY: Valid descriptor set layout info.
-        if let Err(e) = check_vk(
-            unsafe {
-                (self.inner.api.vk_create_descriptor_set_layout)(
-                    self.inner.device,
-                    &raw const dsl_ci,
-                    ptr::null(),
-                    &raw mut set_layout,
-                )
-            },
-            "vkCreateDescriptorSetLayout",
-        ) {
-            // SAFETY: Clean up shader module.
-            unsafe {
-                (self.inner.api.vk_destroy_shader_module)(
-                    self.inner.device,
-                    shader_module,
-                    ptr::null(),
-                );
+        let set_layout = match unsafe {
+            self.inner
+                .device
+                .create_descriptor_set_layout(&dsl_ci, None)
+        } {
+            Ok(layout) => layout,
+            Err(e) => {
+                // SAFETY: Clean up shader module on error.
+                unsafe { self.inner.device.destroy_shader_module(shader_module, None) };
+                return Err(e).context("vkCreateDescriptorSetLayout failed");
             }
-            return Err(e);
-        }
+        };
 
-        let pc_range = VkPushConstantRange {
-            stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
-            offset: 0,
-            size: push_constant_bytes,
-        };
-        let pl_ci = VkPipelineLayoutCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-            p_next: ptr::null(),
-            flags: 0,
-            set_layout_count: 1,
-            p_set_layouts: &raw const set_layout,
-            push_constant_range_count: u32::from(push_constant_bytes > 0),
-            p_push_constant_ranges: if push_constant_bytes > 0 {
-                &raw const pc_range
-            } else {
-                ptr::null()
-            },
-        };
-        let mut pipeline_layout: VkPipelineLayout = 0;
+        let set_layouts = [set_layout];
+        let pc_ranges = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .offset(0)
+            .size(push_constant_bytes)];
+        let mut pl_ci = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+        if push_constant_bytes > 0 {
+            pl_ci = pl_ci.push_constant_ranges(&pc_ranges);
+        }
         // SAFETY: Valid pipeline layout info.
-        if let Err(e) = check_vk(
-            unsafe {
-                (self.inner.api.vk_create_pipeline_layout)(
-                    self.inner.device,
-                    &raw const pl_ci,
-                    ptr::null(),
-                    &raw mut pipeline_layout,
-                )
-            },
-            "vkCreatePipelineLayout",
-        ) {
-            // SAFETY: Clean up on error.
-            unsafe {
-                (self.inner.api.vk_destroy_descriptor_set_layout)(
-                    self.inner.device,
-                    set_layout,
-                    ptr::null(),
-                );
-                (self.inner.api.vk_destroy_shader_module)(
-                    self.inner.device,
-                    shader_module,
-                    ptr::null(),
-                );
-            }
-            return Err(e);
-        }
+        let pipeline_layout =
+            match unsafe { self.inner.device.create_pipeline_layout(&pl_ci, None) } {
+                Ok(layout) => layout,
+                Err(e) => {
+                    // SAFETY: Clean up on error.
+                    unsafe {
+                        self.inner
+                            .device
+                            .destroy_descriptor_set_layout(set_layout, None);
+                        self.inner.device.destroy_shader_module(shader_module, None);
+                    }
+                    return Err(e).context("vkCreatePipelineLayout failed");
+                }
+            };
 
-        let entry = CString::new("main")?;
-        let req_sg = required_subgroup_size
-            .filter(|_| self.inner.info.supports_subgroup_size_control)
-            .map(|sz| VkPipelineShaderStageRequiredSubgroupSizeCreateInfo {
-                s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
-                p_next: ptr::null(),
-                required_subgroup_size: sz,
+        let mut req_sg = required_subgroup_size
+            .filter(|&sz| {
+                self.inner.info.supports_subgroup_size_control
+                    && self.inner.required_subgroup_size_compute
+                    && self.supports_subgroup_size(sz)
+            })
+            .map(|sz| {
+                vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                    .required_subgroup_size(sz)
             });
-        let (stage_pnext, stage_flags) = match &req_sg {
-            Some(info) => (
-                (&raw const *info).cast::<c_void>(),
-                VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT,
-            ),
-            None => (ptr::null(), 0),
-        };
-        let cp_ci = VkComputePipelineCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-            p_next: ptr::null(),
-            flags: 0,
-            stage: VkPipelineShaderStageCreateInfo {
-                s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                p_next: stage_pnext,
-                flags: stage_flags,
-                stage: VK_SHADER_STAGE_COMPUTE_BIT,
-                module: shader_module,
-                p_name: entry.as_ptr(),
-                p_specialization_info: ptr::null(),
-            },
-            layout: pipeline_layout,
-            base_pipeline_handle: 0,
-            base_pipeline_index: -1,
-        };
-        let mut pipeline: VkPipeline = 0;
-        // SAFETY: Valid compute pipeline create info.
+        let mut stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(shader_module)
+            .name(c"main");
+        if let Some(ref mut sg_info) = req_sg {
+            stage = stage
+                .flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS)
+                .push_next(sg_info);
+        }
+        let cp_ci = vk::ComputePipelineCreateInfo::default()
+            .stage(stage)
+            .layout(pipeline_layout);
+
+        // SAFETY: Valid compute pipeline create info and `shader_module` stays alive across call.
         let res = unsafe {
-            (self.inner.api.vk_create_compute_pipelines)(
-                self.inner.device,
-                0,
-                1,
-                &raw const cp_ci,
-                ptr::null(),
-                &raw mut pipeline,
-            )
+            self.inner
+                .device
+                .create_compute_pipelines(vk::PipelineCache::null(), &[cp_ci], None)
         };
         // Shader module is no longer needed once pipeline is created.
         // SAFETY: Valid shader module handle.
         unsafe {
-            (self.inner.api.vk_destroy_shader_module)(
-                self.inner.device,
-                shader_module,
-                ptr::null(),
-            );
+            self.inner.device.destroy_shader_module(shader_module, None);
         }
-        if let Err(e) = check_vk(res, "vkCreateComputePipelines") {
-            // SAFETY: Clean up on error.
-            unsafe {
-                (self.inner.api.vk_destroy_pipeline_layout)(
-                    self.inner.device,
-                    pipeline_layout,
-                    ptr::null(),
-                );
-                (self.inner.api.vk_destroy_descriptor_set_layout)(
-                    self.inner.device,
-                    set_layout,
-                    ptr::null(),
-                );
+
+        let pipeline = match res {
+            Ok(pipelines) => pipelines[0],
+            Err((_, err)) => {
+                // SAFETY: Clean up on error.
+                unsafe {
+                    self.inner
+                        .device
+                        .destroy_pipeline_layout(pipeline_layout, None);
+                    self.inner
+                        .device
+                        .destroy_descriptor_set_layout(set_layout, None);
+                }
+                return Err(err).context("vkCreateComputePipelines failed");
             }
-            return Err(e);
-        }
+        };
 
         Ok(VulkanPipeline {
             ctx: Arc::clone(&self.inner),
@@ -2005,8 +915,8 @@ impl VulkanRuntime {
 /// Unified zero-copy persistently-mapped Vulkan storage buffer (`HOST_VISIBLE | HOST_COHERENT`).
 pub struct VulkanBuffer {
     ctx: Arc<VulkanContextInner>,
-    buffer: VkBuffer,
-    memory: VkDeviceMemory,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
     mapped: *mut u8,
     byte_len: usize,
 }
@@ -2097,9 +1007,9 @@ impl Drop for VulkanBuffer {
     fn drop(&mut self) {
         // SAFETY: Buffer owns its `VkBuffer` and mapped `VkDeviceMemory`.
         unsafe {
-            (self.ctx.api.vk_unmap_memory)(self.ctx.device, self.memory);
-            (self.ctx.api.vk_destroy_buffer)(self.ctx.device, self.buffer, ptr::null());
-            (self.ctx.api.vk_free_memory)(self.ctx.device, self.memory, ptr::null());
+            self.ctx.device.unmap_memory(self.memory);
+            self.ctx.device.destroy_buffer(self.buffer, None);
+            self.ctx.device.free_memory(self.memory, None);
         }
     }
 }
@@ -2107,9 +1017,9 @@ impl Drop for VulkanBuffer {
 /// Compiled Vulkan compute pipeline and its descriptor/push-constant layouts.
 pub struct VulkanPipeline {
     ctx: Arc<VulkanContextInner>,
-    set_layout: VkDescriptorSetLayout,
-    pipeline_layout: VkPipelineLayout,
-    pipeline: VkPipeline,
+    set_layout: vk::DescriptorSetLayout,
+    pipeline_layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
     num_bindings: u32,
     push_constant_bytes: u32,
 }
@@ -2118,26 +1028,22 @@ impl Drop for VulkanPipeline {
     fn drop(&mut self) {
         // SAFETY: Pipeline owns its Vulkan pipeline, pipeline layout, and descriptor set layout.
         unsafe {
-            (self.ctx.api.vk_destroy_pipeline)(self.ctx.device, self.pipeline, ptr::null());
-            (self.ctx.api.vk_destroy_pipeline_layout)(
-                self.ctx.device,
-                self.pipeline_layout,
-                ptr::null(),
-            );
-            (self.ctx.api.vk_destroy_descriptor_set_layout)(
-                self.ctx.device,
-                self.set_layout,
-                ptr::null(),
-            );
+            self.ctx.device.destroy_pipeline(self.pipeline, None);
+            self.ctx
+                .device
+                .destroy_pipeline_layout(self.pipeline_layout, None);
+            self.ctx
+                .device
+                .destroy_descriptor_set_layout(self.set_layout, None);
         }
     }
 }
 
 struct RecordedDispatch {
-    set_layout: VkDescriptorSetLayout,
-    pipeline_layout: VkPipelineLayout,
-    pipeline: VkPipeline,
-    buffers: Vec<(VkBuffer, VkDeviceSize)>,
+    set_layout: vk::DescriptorSetLayout,
+    pipeline_layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    buffers: Vec<(vk::Buffer, vk::DeviceSize)>,
     push_constants: Vec<u8>,
     workgroups: [u32; 3],
     barrier_after: bool,
@@ -2182,7 +1088,7 @@ impl VulkanGraphBuilder {
             pipeline: pipeline.pipeline,
             buffers: buffers
                 .iter()
-                .map(|b| (b.buffer, b.byte_len as VkDeviceSize))
+                .map(|b| (b.buffer, b.byte_len as vk::DeviceSize))
                 .collect(),
             push_constants: push_constants.to_vec(),
             workgroups,
@@ -2210,264 +1116,243 @@ impl VulkanGraphBuilder {
             .sum();
 
         // 1. Descriptor pool sized strictly to this graph.
-        let pool_size = VkDescriptorPoolSize {
-            descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            descriptor_count: total_descs.max(1),
-        };
-        let dp_ci = VkDescriptorPoolCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-            p_next: ptr::null(),
-            flags: 0,
-            max_sets: num_sets,
-            pool_size_count: 1,
-            p_pool_sizes: &raw const pool_size,
-        };
-        let mut descriptor_pool: VkDescriptorPool = 0;
+        let pool_sizes = [vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(total_descs.max(1))];
+        let dp_ci = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(num_sets)
+            .pool_sizes(&pool_sizes);
         // SAFETY: Valid descriptor pool create info.
-        check_vk(
-            unsafe {
-                (self.ctx.api.vk_create_descriptor_pool)(
-                    self.ctx.device,
-                    &raw const dp_ci,
-                    ptr::null(),
-                    &raw mut descriptor_pool,
-                )
-            },
-            "vkCreateDescriptorPool",
-        )?;
+        let descriptor_pool = unsafe { self.ctx.device.create_descriptor_pool(&dp_ci, None) }
+            .context("vkCreateDescriptorPool failed")?;
 
         // 2. Allocate and update one descriptor set per dispatch step.
         let mut desc_sets = Vec::with_capacity(self.steps.len());
         for step in &self.steps {
-            let alloc_info = VkDescriptorSetAllocateInfo {
-                s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-                p_next: ptr::null(),
-                descriptor_pool,
-                descriptor_set_count: 1,
-                p_set_layouts: &raw const step.set_layout,
-            };
-            let mut ds: VkDescriptorSet = 0;
+            let layouts = [step.set_layout];
+            let alloc_info = vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(descriptor_pool)
+                .set_layouts(&layouts);
             // SAFETY: Valid descriptor set allocate info.
-            check_vk(
-                unsafe {
-                    (self.ctx.api.vk_allocate_descriptor_sets)(
-                        self.ctx.device,
-                        &raw const alloc_info,
-                        &raw mut ds,
-                    )
-                },
-                "vkAllocateDescriptorSets",
-            )?;
+            let ds = match unsafe { self.ctx.device.allocate_descriptor_sets(&alloc_info) } {
+                Ok(sets) => sets[0],
+                Err(e) => {
+                    // SAFETY: Clean up descriptor pool on error.
+                    unsafe {
+                        self.ctx
+                            .device
+                            .destroy_descriptor_pool(descriptor_pool, None);
+                    }
+                    return Err(e).context("vkAllocateDescriptorSets failed");
+                }
+            };
 
-            let buf_infos: Vec<VkDescriptorBufferInfo> = step
+            let buf_infos: Vec<vk::DescriptorBufferInfo> = step
                 .buffers
                 .iter()
-                .map(|&(buffer, range)| VkDescriptorBufferInfo {
-                    buffer,
-                    offset: 0,
-                    range,
+                .map(|&(buffer, range)| {
+                    vk::DescriptorBufferInfo::default()
+                        .buffer(buffer)
+                        .offset(0)
+                        .range(range)
                 })
                 .collect();
-            let writes: Vec<VkWriteDescriptorSet> = buf_infos
-                .iter()
-                .enumerate()
-                .map(|(binding, info)| VkWriteDescriptorSet {
-                    s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                    p_next: ptr::null(),
-                    dst_set: ds,
-                    dst_binding: binding as u32,
-                    dst_array_element: 0,
-                    descriptor_count: 1,
-                    descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                    p_image_info: ptr::null(),
-                    p_buffer_info: info,
-                    p_texel_buffer_view: ptr::null(),
+            let writes: Vec<vk::WriteDescriptorSet<'_>> = (0..buf_infos.len())
+                .map(|binding| {
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(ds)
+                        .dst_binding(binding as u32)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&buf_infos[binding..=binding])
                 })
                 .collect();
-            // SAFETY: `buf_infos` stays alive across `vkUpdateDescriptorSets`.
+            // SAFETY: `buf_infos` stays alive across `update_descriptor_sets`.
             unsafe {
-                (self.ctx.api.vk_update_descriptor_sets)(
-                    self.ctx.device,
-                    writes.len() as u32,
-                    writes.as_ptr(),
-                    0,
-                    ptr::null(),
-                );
+                self.ctx.device.update_descriptor_sets(&writes, &[]);
             }
             desc_sets.push(ds);
         }
 
         // 3. Optional GPU timestamp query pool (2 queries: start, end).
-        let mut query_pool: VkQueryPool = 0;
-        if self.enable_timestamps {
-            let qp_ci = VkQueryPoolCreateInfo {
-                s_type: VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-                p_next: ptr::null(),
-                flags: 0,
-                query_type: VK_QUERY_TYPE_TIMESTAMP,
-                query_count: 2,
-                pipeline_statistics: 0,
-            };
+        let query_pool = if self.enable_timestamps {
+            let qp_ci = vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count(2);
             // SAFETY: Valid query pool create info.
-            check_vk(
-                unsafe {
-                    (self.ctx.api.vk_create_query_pool)(
-                        self.ctx.device,
-                        &raw const qp_ci,
-                        ptr::null(),
-                        &raw mut query_pool,
-                    )
-                },
-                "vkCreateQueryPool",
-            )?;
-        }
+            match unsafe { self.ctx.device.create_query_pool(&qp_ci, None) } {
+                Ok(qp) => Some(qp),
+                Err(e) => {
+                    // SAFETY: Clean up descriptor pool on error.
+                    unsafe {
+                        self.ctx
+                            .device
+                            .destroy_descriptor_pool(descriptor_pool, None);
+                    }
+                    return Err(e).context("vkCreateQueryPool failed");
+                }
+            }
+        } else {
+            None
+        };
 
         // 4. Allocate & record reusable primary VkCommandBuffer.
-        let cb_ai = VkCommandBufferAllocateInfo {
-            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-            p_next: ptr::null(),
-            command_pool: self.ctx.command_pool,
-            level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-            command_buffer_count: 1,
-        };
-        let mut cmd_buf: VkCommandBuffer = ptr::null_mut();
+        let cb_ai = vk::CommandBufferAllocateInfo::default()
+            .command_pool(self.ctx.command_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
         // SAFETY: Valid command buffer allocate info.
-        check_vk(
-            unsafe {
-                (self.ctx.api.vk_allocate_command_buffers)(
-                    self.ctx.device,
-                    &raw const cb_ai,
-                    &raw mut cmd_buf,
-                )
-            },
-            "vkAllocateCommandBuffers",
-        )?;
-
-        let begin_info = VkCommandBufferBeginInfo {
-            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-            p_next: ptr::null(),
-            flags: if self.enable_timestamps {
-                // Queries reset on each submission; simultaneous reuse is still valid when serialized by fence.
-                0
-            } else {
-                VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT
-            },
-            p_inheritance_info: ptr::null(),
+        let cmd_buf = match unsafe { self.ctx.device.allocate_command_buffers(&cb_ai) } {
+            Ok(cbs) => cbs[0],
+            Err(e) => {
+                // SAFETY: Clean up pool(s) on error.
+                unsafe {
+                    if let Some(qp) = query_pool {
+                        self.ctx.device.destroy_query_pool(qp, None);
+                    }
+                    self.ctx
+                        .device
+                        .destroy_descriptor_pool(descriptor_pool, None);
+                }
+                return Err(e).context("vkAllocateCommandBuffers failed");
+            }
         };
-        // SAFETY: Valid allocated command buffer.
-        check_vk(
-            unsafe { (self.ctx.api.vk_begin_command_buffer)(cmd_buf, &raw const begin_info) },
-            "vkBeginCommandBuffer",
-        )?;
 
-        if query_pool != 0 {
+        let begin_flags = if self.enable_timestamps {
+            // Queries reset on each submission; reuse is serialized by the graph fence.
+            vk::CommandBufferUsageFlags::empty()
+        } else {
+            vk::CommandBufferUsageFlags::SIMULTANEOUS_USE
+        };
+        let begin_info = vk::CommandBufferBeginInfo::default().flags(begin_flags);
+        // SAFETY: Valid allocated command buffer.
+        if let Err(e) = unsafe { self.ctx.device.begin_command_buffer(cmd_buf, &begin_info) } {
+            // SAFETY: Clean up on error.
+            unsafe {
+                self.ctx
+                    .device
+                    .free_command_buffers(self.ctx.command_pool, &[cmd_buf]);
+                if let Some(qp) = query_pool {
+                    self.ctx.device.destroy_query_pool(qp, None);
+                }
+                self.ctx
+                    .device
+                    .destroy_descriptor_pool(descriptor_pool, None);
+            }
+            return Err(e).context("vkBeginCommandBuffer failed");
+        }
+
+        if let Some(qp) = query_pool {
             // SAFETY: Valid command buffer and query pool.
             unsafe {
-                (self.ctx.api.vk_cmd_reset_query_pool)(cmd_buf, query_pool, 0, 2);
-                (self.ctx.api.vk_cmd_write_timestamp)(
+                self.ctx.device.cmd_reset_query_pool(cmd_buf, qp, 0, 2);
+                self.ctx.device.cmd_write_timestamp(
                     cmd_buf,
-                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                    query_pool,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    qp,
                     0,
                 );
             }
         }
 
-        let barrier = VkMemoryBarrier {
-            s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-            p_next: ptr::null(),
-            src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
-            dst_access_mask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-        };
+        let barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
 
         for (step, &ds) in self.steps.iter().zip(&desc_sets) {
             // SAFETY: Pipeline, descriptor set, and push constants are valid for this step.
             unsafe {
-                (self.ctx.api.vk_cmd_bind_pipeline)(
+                self.ctx.device.cmd_bind_pipeline(
                     cmd_buf,
-                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    vk::PipelineBindPoint::COMPUTE,
                     step.pipeline,
                 );
-                (self.ctx.api.vk_cmd_bind_descriptor_sets)(
+                self.ctx.device.cmd_bind_descriptor_sets(
                     cmd_buf,
-                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    vk::PipelineBindPoint::COMPUTE,
                     step.pipeline_layout,
                     0,
-                    1,
-                    &raw const ds,
-                    0,
-                    ptr::null(),
+                    &[ds],
+                    &[],
                 );
                 if !step.push_constants.is_empty() {
-                    (self.ctx.api.vk_cmd_push_constants)(
+                    self.ctx.device.cmd_push_constants(
                         cmd_buf,
                         step.pipeline_layout,
-                        VK_SHADER_STAGE_COMPUTE_BIT,
+                        vk::ShaderStageFlags::COMPUTE,
                         0,
-                        step.push_constants.len() as u32,
-                        step.push_constants.as_ptr().cast::<c_void>(),
+                        &step.push_constants,
                     );
                 }
-                (self.ctx.api.vk_cmd_dispatch)(
+                self.ctx.device.cmd_dispatch(
                     cmd_buf,
                     step.workgroups[0],
                     step.workgroups[1],
                     step.workgroups[2],
                 );
                 if step.barrier_after {
-                    (self.ctx.api.vk_cmd_pipeline_barrier)(
+                    self.ctx.device.cmd_pipeline_barrier(
                         cmd_buf,
-                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                        0,
-                        1,
-                        &raw const barrier,
-                        0,
-                        ptr::null(),
-                        0,
-                        ptr::null(),
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        slice::from_ref(&barrier),
+                        &[],
+                        &[],
                     );
                 }
             }
         }
 
-        if query_pool != 0 {
+        if let Some(qp) = query_pool {
             // SAFETY: Valid command buffer and query pool.
             unsafe {
-                (self.ctx.api.vk_cmd_write_timestamp)(
+                self.ctx.device.cmd_write_timestamp(
                     cmd_buf,
-                    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                    query_pool,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    qp,
                     1,
                 );
             }
         }
 
-        // SAFETY: Matching `vkBeginCommandBuffer`.
-        check_vk(
-            unsafe { (self.ctx.api.vk_end_command_buffer)(cmd_buf) },
-            "vkEndCommandBuffer",
-        )?;
+        // SAFETY: Matching `begin_command_buffer`.
+        if let Err(e) = unsafe { self.ctx.device.end_command_buffer(cmd_buf) } {
+            // SAFETY: Clean up on error.
+            unsafe {
+                self.ctx
+                    .device
+                    .free_command_buffers(self.ctx.command_pool, &[cmd_buf]);
+                if let Some(qp) = query_pool {
+                    self.ctx.device.destroy_query_pool(qp, None);
+                }
+                self.ctx
+                    .device
+                    .destroy_descriptor_pool(descriptor_pool, None);
+            }
+            return Err(e).context("vkEndCommandBuffer failed");
+        }
 
         // 5. Persistent reusable fence.
-        let fence_ci = VkFenceCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-            p_next: ptr::null(),
-            flags: 0,
-        };
-        let mut fence: VkFence = 0;
+        let fence_ci = vk::FenceCreateInfo::default();
         // SAFETY: Valid fence create info.
-        check_vk(
-            unsafe {
-                (self.ctx.api.vk_create_fence)(
-                    self.ctx.device,
-                    &raw const fence_ci,
-                    ptr::null(),
-                    &raw mut fence,
-                )
-            },
-            "vkCreateFence",
-        )?;
+        let fence = match unsafe { self.ctx.device.create_fence(&fence_ci, None) } {
+            Ok(f) => f,
+            Err(e) => {
+                // SAFETY: Clean up on error.
+                unsafe {
+                    self.ctx
+                        .device
+                        .free_command_buffers(self.ctx.command_pool, &[cmd_buf]);
+                    if let Some(qp) = query_pool {
+                        self.ctx.device.destroy_query_pool(qp, None);
+                    }
+                    self.ctx
+                        .device
+                        .destroy_descriptor_pool(descriptor_pool, None);
+                }
+                return Err(e).context("vkCreateFence failed");
+            }
+        };
 
         Ok(VulkanGraph {
             ctx: self.ctx,
@@ -2483,10 +1368,10 @@ impl VulkanGraphBuilder {
 /// Pre-recorded reusable Vulkan compute command buffer supporting single-submit graph replay.
 pub struct VulkanGraph {
     ctx: Arc<VulkanContextInner>,
-    descriptor_pool: VkDescriptorPool,
-    cmd_buf: VkCommandBuffer,
-    fence: VkFence,
-    query_pool: VkQueryPool,
+    descriptor_pool: vk::DescriptorPool,
+    cmd_buf: vk::CommandBuffer,
+    fence: vk::Fence,
+    query_pool: Option<vk::QueryPool>,
     dispatch_count: usize,
 }
 
@@ -2500,37 +1385,21 @@ impl VulkanGraph {
     /// Submits the entire pre-recorded command buffer in a single `vkQueueSubmit` and waits for
     /// completion via its reusable `VkFence`.
     pub fn replay(&self) -> anyhow::Result<()> {
-        let submit = VkSubmitInfo {
-            s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
-            p_next: ptr::null(),
-            wait_semaphore_count: 0,
-            p_wait_semaphores: ptr::null(),
-            p_wait_dst_stage_mask: ptr::null(),
-            command_buffer_count: 1,
-            p_command_buffers: &raw const self.cmd_buf,
-            signal_semaphore_count: 0,
-            p_signal_semaphores: ptr::null(),
-        };
+        let submit = vk::SubmitInfo::default().command_buffers(slice::from_ref(&self.cmd_buf));
         // SAFETY: Fence and recorded command buffer are owned and serialized per replay call.
         unsafe {
-            check_vk(
-                (self.ctx.api.vk_reset_fences)(self.ctx.device, 1, &raw const self.fence),
-                "vkResetFences",
-            )?;
-            check_vk(
-                (self.ctx.api.vk_queue_submit)(self.ctx.queue, 1, &raw const submit, self.fence),
-                "vkQueueSubmit",
-            )?;
-            check_vk(
-                (self.ctx.api.vk_wait_for_fences)(
-                    self.ctx.device,
-                    1,
-                    &raw const self.fence,
-                    VK_TRUE,
-                    u64::MAX,
-                ),
-                "vkWaitForFences",
-            )?;
+            self.ctx
+                .device
+                .reset_fences(&[self.fence])
+                .context("vkResetFences failed")?;
+            self.ctx
+                .device
+                .queue_submit(self.ctx.queue, &[submit], self.fence)
+                .context("vkQueueSubmit failed")?;
+            self.ctx
+                .device
+                .wait_for_fences(&[self.fence], true, u64::MAX)
+                .context("vkWaitForFences failed")?;
         }
         Ok(())
     }
@@ -2538,28 +1407,21 @@ impl VulkanGraph {
     /// Replays the graph and returns hardware GPU execution duration in nanoseconds from
     /// Vulkan timestamp queries (requires `begin_graph(true)`).
     pub fn replay_timed_gpu_ns(&self) -> anyhow::Result<f64> {
-        ensure!(
-            self.query_pool != 0,
-            "VulkanGraph was built with enable_timestamps = false"
-        );
+        let Some(qp) = self.query_pool else {
+            bail!("VulkanGraph was built with enable_timestamps = false");
+        };
         self.replay()?;
         let mut ts = [0u64; 2];
         // SAFETY: `ts` holds 2 `u64` timestamp results.
-        check_vk(
-            unsafe {
-                (self.ctx.api.vk_get_query_pool_results)(
-                    self.ctx.device,
-                    self.query_pool,
-                    0,
-                    2,
-                    std::mem::size_of_val(&ts),
-                    ts.as_mut_ptr().cast::<c_void>(),
-                    size_of::<u64>() as VkDeviceSize,
-                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT,
-                )
-            },
-            "vkGetQueryPoolResults",
-        )?;
+        unsafe {
+            self.ctx.device.get_query_pool_results(
+                qp,
+                0,
+                &mut ts,
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+            )
+        }
+        .context("vkGetQueryPoolResults failed")?;
         let ticks = ts[1].saturating_sub(ts[0]);
         Ok((ticks as f64) * f64::from(self.ctx.info.timestamp_period_ns))
     }
@@ -2569,28 +1431,25 @@ impl Drop for VulkanGraph {
     fn drop(&mut self) {
         // SAFETY: Graph owns its fence, command buffer, query pool, and descriptor pool.
         unsafe {
-            let _ = (self.ctx.api.vk_device_wait_idle)(self.ctx.device);
-            (self.ctx.api.vk_destroy_fence)(self.ctx.device, self.fence, ptr::null());
-            if self.query_pool != 0 {
-                (self.ctx.api.vk_destroy_query_pool)(self.ctx.device, self.query_pool, ptr::null());
+            let _ = self.ctx.device.device_wait_idle();
+            self.ctx.device.destroy_fence(self.fence, None);
+            if let Some(qp) = self.query_pool {
+                self.ctx.device.destroy_query_pool(qp, None);
             }
-            (self.ctx.api.vk_free_command_buffers)(
-                self.ctx.device,
-                self.ctx.command_pool,
-                1,
-                &raw const self.cmd_buf,
-            );
-            (self.ctx.api.vk_destroy_descriptor_pool)(
-                self.ctx.device,
-                self.descriptor_pool,
-                ptr::null(),
-            );
+            self.ctx
+                .device
+                .free_command_buffers(self.ctx.command_pool, &[self.cmd_buf]);
+            self.ctx
+                .device
+                .destroy_descriptor_pool(self.descriptor_pool, None);
         }
     }
 }
 
-/// Suppresses dead-code warning for the one-time submit flag constant kept for clarity.
-const _: u32 = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<VulkanContextInner>();
+};
 
 #[cfg(test)]
 mod tests {

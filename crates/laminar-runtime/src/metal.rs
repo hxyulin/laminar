@@ -553,9 +553,9 @@ fn ensure_metal_shim(cache: &KernelCache) -> anyhow::Result<PathBuf> {
 
 macro_rules! load_metal_sym {
     ($lib:expr, $name:literal, $ty:ty) => {{
-        let ptr = $lib.symbol($name)?;
-        // SAFETY: Matches the exact `extern "C"` signature in `METAL_SHIM_SOURCE`.
-        unsafe { std::mem::transmute::<*mut c_void, $ty>(ptr) }
+        // SAFETY: Matches the exact `extern "C"` signature in `METAL_SHIM_SOURCE`, and `_lib`
+        // is retained inside `MetalRuntime` for the lifetime of these pointers.
+        unsafe { $lib.get_symbol::<$ty>($name)? }
     }};
 }
 
@@ -576,11 +576,12 @@ impl MetalRuntime {
             let Ok(lib) = DynLib::open_path(&path) else {
                 return false;
             };
-            let Ok(sym) = lib.symbol("laminar_metal_is_available") else {
+            // SAFETY: Matches `int laminar_metal_is_available()` and `lib` stays alive across call.
+            let Ok(func) = (unsafe {
+                lib.get_symbol::<unsafe extern "C" fn() -> c_int>("laminar_metal_is_available")
+            }) else {
                 return false;
             };
-            // SAFETY: Matches `int laminar_metal_is_available()`.
-            let func: unsafe extern "C" fn() -> c_int = unsafe { std::mem::transmute(sym) };
             // SAFETY: Safe Metal availability query.
             unsafe { func() != 0 }
         }
