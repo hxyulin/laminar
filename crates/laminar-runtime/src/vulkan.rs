@@ -14,7 +14,7 @@ use std::{
     process::Command,
     ptr, slice,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -264,6 +264,93 @@ fn validate_buffer_slice_alignment(
     Ok(())
 }
 
+fn validate_graph_step_index(step_idx: usize, step_count: usize) -> anyhow::Result<()> {
+    ensure!(
+        step_idx < step_count,
+        "VulkanGraph step_idx ({step_idx}) out of bounds for graph with {step_count} steps"
+    );
+    Ok(())
+}
+
+fn validate_graph_push_constants_len(
+    step_idx: usize,
+    expected: usize,
+    got: usize,
+) -> anyhow::Result<()> {
+    ensure!(
+        got == expected,
+        "VulkanGraph step {step_idx} expects {expected} push constant bytes, got {got}"
+    );
+    Ok(())
+}
+
+fn validate_graph_slices_len(step_idx: usize, expected: usize, got: usize) -> anyhow::Result<()> {
+    ensure!(
+        got == expected,
+        "VulkanGraph step {step_idx} expects {expected} buffer bindings, got {got}"
+    );
+    Ok(())
+}
+
+fn select_unified_memory_type(
+    type_bits: u32,
+    mem_types: &[vk::MemoryType],
+) -> anyhow::Result<(u32, vk::MemoryPropertyFlags)> {
+    let preferences = [
+        // 1. Unified zero-copy + CPU-cached (ideal on Iris Xe: memoryTypes[2]!)
+        vk::MemoryPropertyFlags::DEVICE_LOCAL
+            | vk::MemoryPropertyFlags::HOST_VISIBLE
+            | vk::MemoryPropertyFlags::HOST_COHERENT
+            | vk::MemoryPropertyFlags::HOST_CACHED,
+        // 2. Unified zero-copy (DEVICE_LOCAL + HOST_VISIBLE + HOST_COHERENT)
+        vk::MemoryPropertyFlags::DEVICE_LOCAL
+            | vk::MemoryPropertyFlags::HOST_VISIBLE
+            | vk::MemoryPropertyFlags::HOST_COHERENT,
+        // 3. Fallback host-visible coherent (discrete GPUs / llvmpipe)
+        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+    ];
+    for req_flags in preferences {
+        for (i, mt) in mem_types.iter().enumerate() {
+            if i < 32 && (type_bits & (1u32 << i)) != 0 && mt.property_flags.contains(req_flags) {
+                return Ok((i as u32, mt.property_flags));
+            }
+        }
+    }
+    bail!("no HOST_VISIBLE | HOST_COHERENT Vulkan memory type found for type_bits=0x{type_bits:x}")
+}
+
+fn select_device_local_memory_type(
+    type_bits: u32,
+    mem_types: &[vk::MemoryType],
+) -> anyhow::Result<(u32, vk::MemoryPropertyFlags)> {
+    // 1. Prefer pure DEVICE_LOCAL && !HOST_VISIBLE (dedicated VRAM, avoiding 256 MiB BAR limits).
+    for (i, mt) in mem_types.iter().enumerate() {
+        if i < 32
+            && (type_bits & (1u32 << i)) != 0
+            && mt
+                .property_flags
+                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            && !mt
+                .property_flags
+                .contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+        {
+            return Ok((i as u32, mt.property_flags));
+        }
+    }
+    // 2. Fallback to any DEVICE_LOCAL memory type (unified-memory GPUs like Iris Xe / MoltenVK).
+    for (i, mt) in mem_types.iter().enumerate() {
+        if i < 32
+            && (type_bits & (1u32 << i)) != 0
+            && mt
+                .property_flags
+                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        {
+            return Ok((i as u32, mt.property_flags));
+        }
+    }
+    bail!("no DEVICE_LOCAL Vulkan memory type found for type_bits=0x{type_bits:x}")
+}
+
 /// Hardware properties queried from the active Vulkan compute physical device.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[expect(
@@ -326,6 +413,11 @@ impl Default for VulkanDeviceInfo {
     }
 }
 
+struct TransferState {
+    cmd_buf: vk::CommandBuffer,
+    fence: vk::Fence,
+}
+
 struct VulkanContextInner {
     // Field drop order runs AFTER `Drop::drop`, keeping the loaded Vulkan library alive until
     // `vkDestroyInstance` completes.
@@ -334,6 +426,7 @@ struct VulkanContextInner {
     device: ash::Device,
     queue: vk::Queue,
     command_pool: vk::CommandPool,
+    transfer: Mutex<TransferState>,
     mem_props: vk::PhysicalDeviceMemoryProperties,
     min_subgroup_size: u32,
     max_subgroup_size: u32,
@@ -344,9 +437,14 @@ struct VulkanContextInner {
 impl Drop for VulkanContextInner {
     fn drop(&mut self) {
         // SAFETY: Context owns all Vulkan handles and waits idle before tearing down in reverse
-        // creation order (`command_pool` -> `device` -> `instance`), before `_entry` unloads.
+        // creation order (`transfer` -> `command_pool` -> `device` -> `instance`), before `_entry` unloads.
         unsafe {
             let _ = self.device.device_wait_idle();
+            if let Ok(transfer) = self.transfer.get_mut() {
+                self.device.destroy_fence(transfer.fence, None);
+                self.device
+                    .free_command_buffers(self.command_pool, &[transfer.cmd_buf]);
+            }
             self.device.destroy_command_pool(self.command_pool, None);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
@@ -596,6 +694,39 @@ impl VulkanRuntime {
             }
         };
 
+        let transfer_cb_ai = vk::CommandBufferAllocateInfo::default()
+            .command_pool(command_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: Valid transfer command buffer allocate info.
+        let transfer_cmd_buf = match unsafe { device.allocate_command_buffers(&transfer_cb_ai) } {
+            Ok(cbs) => cbs[0],
+            Err(e) => {
+                // SAFETY: Clean up command pool, device & instance on failure.
+                unsafe {
+                    device.destroy_command_pool(command_pool, None);
+                    device.destroy_device(None);
+                    instance.destroy_instance(None);
+                }
+                return Err(e).context("vkAllocateCommandBuffers (transfer) failed");
+            }
+        };
+        let transfer_fence_ci = vk::FenceCreateInfo::default();
+        // SAFETY: Valid transfer fence create info.
+        let transfer_fence = match unsafe { device.create_fence(&transfer_fence_ci, None) } {
+            Ok(fence) => fence,
+            Err(e) => {
+                // SAFETY: Clean up transfer command buffer, pool, device & instance on failure.
+                unsafe {
+                    device.free_command_buffers(command_pool, &[transfer_cmd_buf]);
+                    device.destroy_command_pool(command_pool, None);
+                    device.destroy_device(None);
+                    instance.destroy_instance(None);
+                }
+                return Err(e).context("vkCreateFence (transfer) failed");
+            }
+        };
+
         let device_name = props.device_name_as_c_str().map_or_else(
             |_| "unknown".to_owned(),
             |s| s.to_string_lossy().into_owned(),
@@ -640,6 +771,10 @@ impl VulkanRuntime {
                 device,
                 queue,
                 command_pool,
+                transfer: Mutex::new(TransferState {
+                    cmd_buf: transfer_cmd_buf,
+                    fence: transfer_fence,
+                }),
                 mem_props,
                 min_subgroup_size,
                 max_subgroup_size,
@@ -690,8 +825,8 @@ impl VulkanRuntime {
 
         // SAFETY: Valid device and buffer handle.
         let reqs = unsafe { self.inner.device.get_buffer_memory_requirements(buffer) };
-        let mem_type_idx = match self.find_unified_memory_type(reqs.memory_type_bits) {
-            Ok(idx) => idx,
+        let (mem_type_idx, mem_flags) = match self.find_unified_memory_type(reqs.memory_type_bits) {
+            Ok(found) => found,
             Err(e) => {
                 // SAFETY: Clean up buffer on error.
                 unsafe { self.inner.device.destroy_buffer(buffer, None) };
@@ -751,7 +886,323 @@ impl VulkanRuntime {
             memory,
             mapped: mapped.cast::<u8>(),
             byte_len: alloc_bytes as usize,
+            is_host_visible: true,
+            is_device_local: mem_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL),
         })
+    }
+
+    /// Allocates a `DEVICE_LOCAL` storage buffer (`STORAGE_BUFFER | TRANSFER_DST | TRANSFER_SRC`),
+    /// preferring pure non-host-visible VRAM on discrete GPUs (avoiding 256 MiB BAR limits) and
+    /// falling back to unified `DEVICE_LOCAL` memory on integrated GPUs.
+    ///
+    /// Zero-initializes via direct `memcpy` when host-visible or `vkCmdFillBuffer` + transfer
+    /// barrier when backed by dedicated VRAM.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Allocates DEVICE_LOCAL buffer with unified host-map or vkCmdFillBuffer zero-init and cleanup."
+    )]
+    pub fn alloc_device_local_buffer(&self, byte_len: usize) -> anyhow::Result<VulkanBuffer> {
+        let alloc_bytes = byte_len.next_multiple_of(4).max(4) as vk::DeviceSize;
+        let buf_ci = vk::BufferCreateInfo::default()
+            .size(alloc_bytes)
+            .usage(
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_DST
+                    | vk::BufferUsageFlags::TRANSFER_SRC,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: Valid device and buffer create info.
+        let buffer = unsafe { self.inner.device.create_buffer(&buf_ci, None) }
+            .context("vkCreateBuffer (device_local) failed")?;
+
+        // SAFETY: Valid device and buffer handle.
+        let reqs = unsafe { self.inner.device.get_buffer_memory_requirements(buffer) };
+        let (mem_type_idx, mem_flags) =
+            match self.find_device_local_memory_type(reqs.memory_type_bits) {
+                Ok(found) => found,
+                Err(e) => {
+                    // SAFETY: Clean up buffer on error.
+                    unsafe { self.inner.device.destroy_buffer(buffer, None) };
+                    return Err(e);
+                }
+            };
+
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(reqs.size)
+            .memory_type_index(mem_type_idx);
+        // SAFETY: Valid memory allocation info.
+        let memory = match unsafe { self.inner.device.allocate_memory(&alloc_info, None) } {
+            Ok(mem) => mem,
+            Err(e) => {
+                // SAFETY: Clean up buffer on error.
+                unsafe { self.inner.device.destroy_buffer(buffer, None) };
+                return Err(e).context("vkAllocateMemory (device_local) failed");
+            }
+        };
+
+        // SAFETY: Valid buffer and device memory.
+        if let Err(e) = unsafe { self.inner.device.bind_buffer_memory(buffer, memory, 0) } {
+            // SAFETY: Clean up on error.
+            unsafe {
+                self.inner.device.free_memory(memory, None);
+                self.inner.device.destroy_buffer(buffer, None);
+            }
+            return Err(e).context("vkBindBufferMemory (device_local) failed");
+        }
+
+        let is_host_visible = mem_flags.contains(
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        );
+        let is_device_local = mem_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL);
+
+        if is_host_visible {
+            // SAFETY: Memory type is `HOST_VISIBLE | HOST_COHERENT`.
+            let mapped = match unsafe {
+                self.inner
+                    .device
+                    .map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+            } {
+                Ok(ptr) => ptr,
+                Err(e) => {
+                    // SAFETY: Clean up on error.
+                    unsafe {
+                        self.inner.device.free_memory(memory, None);
+                        self.inner.device.destroy_buffer(buffer, None);
+                    }
+                    return Err(e).context("vkMapMemory (device_local) failed");
+                }
+            };
+            // SAFETY: `mapped` points to at least `alloc_bytes` writable coherent host memory.
+            unsafe {
+                ptr::write_bytes(mapped.cast::<u8>(), 0, alloc_bytes as usize);
+            }
+            return Ok(VulkanBuffer {
+                ctx: Arc::clone(&self.inner),
+                buffer,
+                memory,
+                mapped: mapped.cast::<u8>(),
+                byte_len: alloc_bytes as usize,
+                is_host_visible: true,
+                is_device_local,
+            });
+        }
+
+        let fill_res = self.run_transfer_commands(|dev, cmd| {
+            let barrier = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+            // SAFETY: `alloc_bytes` is a non-zero multiple of 4 and `buffer` has `TRANSFER_DST`.
+            unsafe {
+                dev.cmd_fill_buffer(cmd, buffer, 0, alloc_bytes, 0);
+                dev.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    slice::from_ref(&barrier),
+                    &[],
+                    &[],
+                );
+            }
+        });
+        if let Err(e) = fill_res {
+            // SAFETY: Clean up buffer & memory on transfer error.
+            unsafe {
+                self.inner.device.destroy_buffer(buffer, None);
+                self.inner.device.free_memory(memory, None);
+            }
+            return Err(e).context("vkCmdFillBuffer zero-init failed");
+        }
+
+        Ok(VulkanBuffer {
+            ctx: Arc::clone(&self.inner),
+            buffer,
+            memory,
+            mapped: ptr::null_mut(),
+            byte_len: alloc_bytes as usize,
+            is_host_visible: false,
+            is_device_local,
+        })
+    }
+
+    /// Synchronously copies `byte_len` bytes from `src` to `dst` using the reusable transfer
+    /// command buffer and fence, followed by a `TRANSFER_WRITE -> SHADER_READ | SHADER_WRITE`
+    /// pipeline barrier.
+    pub fn copy_buffer_sync(
+        &self,
+        src: &VulkanBuffer,
+        dst: &VulkanBuffer,
+        byte_len: u64,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            byte_len <= src.byte_len as u64,
+            "copy_buffer_sync ({byte_len}B) exceeds src buffer len ({}B)",
+            src.byte_len
+        );
+        ensure!(
+            byte_len <= dst.byte_len as u64,
+            "copy_buffer_sync ({byte_len}B) exceeds dst buffer len ({}B)",
+            dst.byte_len
+        );
+        if byte_len == 0 {
+            return Ok(());
+        }
+        let region = vk::BufferCopy::default()
+            .src_offset(0)
+            .dst_offset(0)
+            .size(byte_len);
+        let barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+        self.run_transfer_commands(|dev, cmd| {
+            // SAFETY: Both buffers are valid, bounds-checked, and created with TRANSFER_SRC/DST.
+            unsafe {
+                dev.cmd_copy_buffer(cmd, src.buffer, dst.buffer, slice::from_ref(&region));
+                dev.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    slice::from_ref(&barrier),
+                    &[],
+                    &[],
+                );
+            }
+        })
+    }
+
+    /// Allocates a `DEVICE_LOCAL` buffer initialized with `data`: zero-copy `memcpy` on unified
+    /// GPUs, or staged DMA upload into dedicated VRAM on discrete GPUs.
+    pub fn alloc_device_local_bytes(&self, data: &[u8]) -> anyhow::Result<VulkanBuffer> {
+        let padded = data.len().next_multiple_of(4).max(4);
+        let mut buf = self.alloc_device_local_buffer(padded)?;
+        if !data.is_empty() {
+            if buf.is_host_visible() {
+                buf.as_mut_slice()[..data.len()].copy_from_slice(data);
+            } else {
+                let staging = self.alloc_bytes(data)?;
+                self.copy_buffer_sync(&staging, &buf, data.len() as u64)?;
+            }
+        }
+        Ok(buf)
+    }
+
+    /// Uploads `data` into `dst` (direct `memcpy` if `dst` is host-visible, staged copy into
+    /// dedicated `DEVICE_LOCAL` VRAM otherwise).
+    pub fn upload_bytes(&self, dst: &mut VulkanBuffer, data: &[u8]) -> anyhow::Result<()> {
+        ensure!(
+            data.len() <= dst.byte_len,
+            "upload_bytes ({}B) exceeds dst buffer len ({}B)",
+            data.len(),
+            dst.byte_len
+        );
+        if data.is_empty() {
+            return Ok(());
+        }
+        if dst.is_host_visible() {
+            dst.as_mut_slice()[..data.len()].copy_from_slice(data);
+            Ok(())
+        } else {
+            let staging = self.alloc_bytes(data)?;
+            self.copy_buffer_sync(&staging, dst, data.len() as u64)
+        }
+    }
+
+    /// Downloads `byte_len` bytes from `src` to host memory (direct slice copy if `src` is
+    /// host-visible, or `SHADER_WRITE -> TRANSFER_READ` barrier + staged DMA readback otherwise).
+    pub fn download_bytes(&self, src: &VulkanBuffer, byte_len: usize) -> anyhow::Result<Vec<u8>> {
+        ensure!(
+            byte_len <= src.byte_len,
+            "download_bytes ({byte_len}B) exceeds src buffer len ({}B)",
+            src.byte_len
+        );
+        if byte_len == 0 {
+            return Ok(Vec::new());
+        }
+        if src.is_host_visible() {
+            return Ok(src.as_slice()[..byte_len].to_vec());
+        }
+        let staging = self.alloc_buffer(byte_len)?;
+        let pre_barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+        let post_barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ);
+        let region = vk::BufferCopy::default()
+            .src_offset(0)
+            .dst_offset(0)
+            .size(byte_len as u64);
+        self.run_transfer_commands(|dev, cmd| {
+            // SAFETY: Both buffers are valid and bounds-checked.
+            unsafe {
+                dev.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    slice::from_ref(&pre_barrier),
+                    &[],
+                    &[],
+                );
+                dev.cmd_copy_buffer(cmd, src.buffer, staging.buffer, slice::from_ref(&region));
+                dev.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    slice::from_ref(&post_barrier),
+                    &[],
+                    &[],
+                );
+            }
+        })?;
+        Ok(staging.as_slice()[..byte_len].to_vec())
+    }
+
+    fn run_transfer_commands<F>(&self, record: F) -> anyhow::Result<()>
+    where
+        F: FnOnce(&ash::Device, vk::CommandBuffer),
+    {
+        let transfer = self
+            .inner
+            .transfer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Vulkan transfer mutex poisoned"))?;
+        let cmd = transfer.cmd_buf;
+        let fence = transfer.fence;
+        let begin_info = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        let submit = vk::SubmitInfo::default().command_buffers(slice::from_ref(&cmd));
+        // SAFETY: Transfer mutex serializes command buffer & fence reuse across callers.
+        unsafe {
+            self.inner
+                .device
+                .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .context("vkResetCommandBuffer (transfer) failed")?;
+            self.inner
+                .device
+                .reset_fences(&[fence])
+                .context("vkResetFences (transfer) failed")?;
+            self.inner
+                .device
+                .begin_command_buffer(cmd, &begin_info)
+                .context("vkBeginCommandBuffer (transfer) failed")?;
+            record(&self.inner.device, cmd);
+            self.inner
+                .device
+                .end_command_buffer(cmd)
+                .context("vkEndCommandBuffer (transfer) failed")?;
+            self.inner
+                .device
+                .queue_submit(self.inner.queue, &[submit], fence)
+                .context("vkQueueSubmit (transfer) failed")?;
+            self.inner
+                .device
+                .wait_for_fences(&[fence], true, u64::MAX)
+                .context("vkWaitForFences (transfer) failed")?;
+        }
+        Ok(())
     }
 
     /// Allocates a unified buffer initialized with `data` (`f32` elements).
@@ -777,34 +1228,20 @@ impl VulkanRuntime {
         Ok(buf)
     }
 
-    fn find_unified_memory_type(&self, type_bits: u32) -> anyhow::Result<u32> {
-        let preferences = [
-            // 1. Unified zero-copy + CPU-cached (ideal on Iris Xe: memoryTypes[2]!)
-            vk::MemoryPropertyFlags::DEVICE_LOCAL
-                | vk::MemoryPropertyFlags::HOST_VISIBLE
-                | vk::MemoryPropertyFlags::HOST_COHERENT
-                | vk::MemoryPropertyFlags::HOST_CACHED,
-            // 2. Unified zero-copy (DEVICE_LOCAL + HOST_VISIBLE + HOST_COHERENT)
-            vk::MemoryPropertyFlags::DEVICE_LOCAL
-                | vk::MemoryPropertyFlags::HOST_VISIBLE
-                | vk::MemoryPropertyFlags::HOST_COHERENT,
-            // 3. Fallback host-visible coherent (discrete GPUs / llvmpipe)
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        ];
-        for req_flags in preferences {
-            for i in 0..self.inner.mem_props.memory_type_count {
-                if (type_bits & (1u32 << i)) != 0
-                    && self.inner.mem_props.memory_types[i as usize]
-                        .property_flags
-                        .contains(req_flags)
-                {
-                    return Ok(i);
-                }
-            }
-        }
-        bail!(
-            "no HOST_VISIBLE | HOST_COHERENT Vulkan memory type found for type_bits=0x{type_bits:x}"
-        )
+    fn find_unified_memory_type(
+        &self,
+        type_bits: u32,
+    ) -> anyhow::Result<(u32, vk::MemoryPropertyFlags)> {
+        let count = self.inner.mem_props.memory_type_count as usize;
+        select_unified_memory_type(type_bits, &self.inner.mem_props.memory_types[..count])
+    }
+
+    fn find_device_local_memory_type(
+        &self,
+        type_bits: u32,
+    ) -> anyhow::Result<(u32, vk::MemoryPropertyFlags)> {
+        let count = self.inner.mem_props.memory_type_count as usize;
+        select_device_local_memory_type(type_bits, &self.inner.mem_props.memory_types[..count])
     }
 
     /// Compiles GLSL 4.60 compute shader source (using on-disk cache) and creates a [`VulkanPipeline`].
@@ -1007,13 +1444,16 @@ impl VulkanRuntime {
     }
 }
 
-/// Unified zero-copy persistently-mapped Vulkan storage buffer (`HOST_VISIBLE | HOST_COHERENT`).
+/// Vulkan storage buffer backed by either persistently-mapped host-coherent memory or
+/// dedicated non-host-visible `DEVICE_LOCAL` VRAM.
 pub struct VulkanBuffer {
     ctx: Arc<VulkanContextInner>,
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     mapped: *mut u8,
     byte_len: usize,
+    is_host_visible: bool,
+    is_device_local: bool,
 }
 
 // SAFETY: Host-coherent persistently mapped Vulkan memory may be moved between threads.
@@ -1053,6 +1493,29 @@ impl VulkanBuffer {
         self.buffer
     }
 
+    /// Returns `true` if this buffer is persistently host-mapped (`HOST_VISIBLE | HOST_COHERENT`).
+    #[must_use]
+    pub const fn is_host_visible(&self) -> bool {
+        self.is_host_visible
+    }
+
+    /// Returns `true` if this buffer resides in `DEVICE_LOCAL` GPU memory.
+    #[must_use]
+    pub const fn is_device_local(&self) -> bool {
+        self.is_device_local
+    }
+
+    /// Returns a zero-copy read slice of raw bytes when this buffer is host-visible, or `None`
+    /// for dedicated non-host-visible `DEVICE_LOCAL` VRAM buffers.
+    #[must_use]
+    pub fn try_as_slice(&self) -> Option<&[u8]> {
+        if !self.is_host_visible || self.mapped.is_null() {
+            return None;
+        }
+        // SAFETY: `mapped` is non-null and persistently mapped for `byte_len` bytes until Drop.
+        Some(unsafe { slice::from_raw_parts(self.mapped, self.byte_len) })
+    }
+
     /// Returns a [`VulkanBufferSlice`] spanning the entire buffer (`offset = 0`, `len = byte_len`).
     #[must_use]
     pub const fn as_slice_full(&self) -> VulkanBufferSlice<'_> {
@@ -1073,16 +1536,32 @@ impl VulkanBuffer {
         })
     }
 
-    /// Zero-copy read slice of raw bytes directly in unified memory.
+    /// Zero-copy read slice of raw bytes directly in host-visible memory.
+    ///
+    /// # Panics
+    /// Panics if called on a non-host-visible `DEVICE_LOCAL` buffer; use [`Self::try_as_slice`]
+    /// or [`VulkanRuntime::download_bytes`] instead.
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: `mapped` is persistently mapped for `byte_len` bytes until Drop.
+        assert!(
+            self.is_host_visible && !self.mapped.is_null(),
+            "VulkanBuffer is not host-visible; use try_as_slice() or VulkanRuntime::download_bytes()"
+        );
+        // SAFETY: `mapped` is non-null and persistently mapped for `byte_len` bytes until Drop.
         unsafe { slice::from_raw_parts(self.mapped, self.byte_len) }
     }
 
-    /// Zero-copy mutable slice of raw bytes directly in unified memory.
+    /// Zero-copy mutable slice of raw bytes directly in host-visible memory.
+    ///
+    /// # Panics
+    /// Panics if called on a non-host-visible `DEVICE_LOCAL` buffer; use
+    /// [`VulkanRuntime::upload_bytes`] instead.
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: `&mut self` guarantees exclusive access to mapped unified memory.
+        assert!(
+            self.is_host_visible && !self.mapped.is_null(),
+            "VulkanBuffer is not host-visible; use VulkanRuntime::upload_bytes()"
+        );
+        // SAFETY: `&mut self` guarantees exclusive access to mapped host-visible memory.
         unsafe { slice::from_raw_parts_mut(self.mapped, self.byte_len) }
     }
 
@@ -1147,9 +1626,11 @@ impl VulkanBuffer {
 
 impl Drop for VulkanBuffer {
     fn drop(&mut self) {
-        // SAFETY: Buffer owns its `VkBuffer` and mapped `VkDeviceMemory`.
+        // SAFETY: Buffer owns its `VkBuffer` and `VkDeviceMemory`; unmap only when host-mapped.
         unsafe {
-            self.ctx.device.unmap_memory(self.memory);
+            if !self.mapped.is_null() {
+                self.ctx.device.unmap_memory(self.memory);
+            }
             self.ctx.device.destroy_buffer(self.buffer, None);
             self.ctx.device.free_memory(self.memory, None);
         }
@@ -1360,7 +1841,7 @@ impl VulkanGraphBuilder {
             None
         };
 
-        // 4. Allocate & record reusable primary VkCommandBuffer.
+        // 4. Allocate reusable primary VkCommandBuffer.
         let cb_ai = vk::CommandBufferAllocateInfo::default()
             .command_pool(self.ctx.command_pool)
             .level(vk::CommandBufferLevel::PRIMARY)
@@ -1381,121 +1862,6 @@ impl VulkanGraphBuilder {
                 return Err(e).context("vkAllocateCommandBuffers failed");
             }
         };
-
-        let begin_flags = if self.enable_timestamps {
-            // Queries reset on each submission; reuse is serialized by the graph fence.
-            vk::CommandBufferUsageFlags::empty()
-        } else {
-            vk::CommandBufferUsageFlags::SIMULTANEOUS_USE
-        };
-        let begin_info = vk::CommandBufferBeginInfo::default().flags(begin_flags);
-        // SAFETY: Valid allocated command buffer.
-        if let Err(e) = unsafe { self.ctx.device.begin_command_buffer(cmd_buf, &begin_info) } {
-            // SAFETY: Clean up on error.
-            unsafe {
-                self.ctx
-                    .device
-                    .free_command_buffers(self.ctx.command_pool, &[cmd_buf]);
-                if let Some(qp) = query_pool {
-                    self.ctx.device.destroy_query_pool(qp, None);
-                }
-                self.ctx
-                    .device
-                    .destroy_descriptor_pool(descriptor_pool, None);
-            }
-            return Err(e).context("vkBeginCommandBuffer failed");
-        }
-
-        if let Some(qp) = query_pool {
-            // SAFETY: Valid command buffer and query pool.
-            unsafe {
-                self.ctx.device.cmd_reset_query_pool(cmd_buf, qp, 0, 2);
-                self.ctx.device.cmd_write_timestamp(
-                    cmd_buf,
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                    qp,
-                    0,
-                );
-            }
-        }
-
-        let barrier = vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
-
-        for (step, &ds) in self.steps.iter().zip(&desc_sets) {
-            // SAFETY: Pipeline, descriptor set, and push constants are valid for this step.
-            unsafe {
-                self.ctx.device.cmd_bind_pipeline(
-                    cmd_buf,
-                    vk::PipelineBindPoint::COMPUTE,
-                    step.pipeline,
-                );
-                self.ctx.device.cmd_bind_descriptor_sets(
-                    cmd_buf,
-                    vk::PipelineBindPoint::COMPUTE,
-                    step.pipeline_layout,
-                    0,
-                    &[ds],
-                    &[],
-                );
-                if !step.push_constants.is_empty() {
-                    self.ctx.device.cmd_push_constants(
-                        cmd_buf,
-                        step.pipeline_layout,
-                        vk::ShaderStageFlags::COMPUTE,
-                        0,
-                        &step.push_constants,
-                    );
-                }
-                self.ctx.device.cmd_dispatch(
-                    cmd_buf,
-                    step.workgroups[0],
-                    step.workgroups[1],
-                    step.workgroups[2],
-                );
-                if step.barrier_after {
-                    self.ctx.device.cmd_pipeline_barrier(
-                        cmd_buf,
-                        vk::PipelineStageFlags::COMPUTE_SHADER,
-                        vk::PipelineStageFlags::COMPUTE_SHADER,
-                        vk::DependencyFlags::empty(),
-                        slice::from_ref(&barrier),
-                        &[],
-                        &[],
-                    );
-                }
-            }
-        }
-
-        if let Some(qp) = query_pool {
-            // SAFETY: Valid command buffer and query pool.
-            unsafe {
-                self.ctx.device.cmd_write_timestamp(
-                    cmd_buf,
-                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                    qp,
-                    1,
-                );
-            }
-        }
-
-        // SAFETY: Matching `begin_command_buffer`.
-        if let Err(e) = unsafe { self.ctx.device.end_command_buffer(cmd_buf) } {
-            // SAFETY: Clean up on error.
-            unsafe {
-                self.ctx
-                    .device
-                    .free_command_buffers(self.ctx.command_pool, &[cmd_buf]);
-                if let Some(qp) = query_pool {
-                    self.ctx.device.destroy_query_pool(qp, None);
-                }
-                self.ctx
-                    .device
-                    .destroy_descriptor_pool(descriptor_pool, None);
-            }
-            return Err(e).context("vkEndCommandBuffer failed");
-        }
 
         // 5. Persistent reusable fence.
         let fence_ci = vk::FenceCreateInfo::default();
@@ -1519,26 +1885,33 @@ impl VulkanGraphBuilder {
             }
         };
 
-        Ok(VulkanGraph {
+        let graph = VulkanGraph {
             ctx: self.ctx,
             descriptor_pool,
+            desc_sets,
+            steps: self.steps,
             cmd_buf,
             fence,
             query_pool,
-            dispatch_count: self.steps.len(),
+            dirty: false,
             in_flight: AtomicBool::new(false),
-        })
+        };
+        graph.record_command_buffer()?;
+        Ok(graph)
     }
 }
 
-/// Pre-recorded reusable Vulkan compute command buffer supporting single-submit graph replay.
+/// Pre-recorded reusable Vulkan compute command buffer supporting single-submit graph replay
+/// and zero-allocation in-place mutation of push constants, workgroups, and buffer slices.
 pub struct VulkanGraph {
     ctx: Arc<VulkanContextInner>,
     descriptor_pool: vk::DescriptorPool,
+    desc_sets: Vec<vk::DescriptorSet>,
+    steps: Vec<RecordedDispatch>,
     cmd_buf: vk::CommandBuffer,
     fence: vk::Fence,
     query_pool: Option<vk::QueryPool>,
-    dispatch_count: usize,
+    dirty: bool,
     in_flight: AtomicBool,
 }
 
@@ -1546,12 +1919,214 @@ impl VulkanGraph {
     /// Number of compute dispatches recorded in this graph.
     #[must_use]
     pub const fn dispatch_count(&self) -> usize {
-        self.dispatch_count
+        self.steps.len()
+    }
+
+    /// Returns `true` if step parameters or descriptor bindings were mutated since the last
+    /// [`Self::commit_updates`] / [`Self::replay_mut`].
+    #[must_use]
+    pub const fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Updates push constant bytes for `step_idx` in place (zero heap allocations) and marks
+    /// the command buffer dirty for re-recording on [`Self::commit_updates`] / [`Self::replay_mut`].
+    pub fn update_push_constants(&mut self, step_idx: usize, bytes: &[u8]) -> anyhow::Result<()> {
+        validate_graph_step_index(step_idx, self.steps.len())?;
+        let step = &mut self.steps[step_idx];
+        validate_graph_push_constants_len(step_idx, step.push_constants.len(), bytes.len())?;
+        step.push_constants.copy_from_slice(bytes);
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Updates dispatch workgroup dimensions for `step_idx` in place and marks the command buffer
+    /// dirty for re-recording on [`Self::commit_updates`] / [`Self::replay_mut`].
+    pub fn update_workgroups(
+        &mut self,
+        step_idx: usize,
+        workgroups: [u32; 3],
+    ) -> anyhow::Result<()> {
+        validate_graph_step_index(step_idx, self.steps.len())?;
+        self.steps[step_idx].workgroups = workgroups;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Updates storage buffer descriptor slices for `step_idx` in place (zero heap allocations),
+    /// validating bounds and `minStorageBufferOffsetAlignment`, updating the existing
+    /// `VkDescriptorSet`, and marking the command buffer dirty for re-recording.
+    pub fn update_step_slices(
+        &mut self,
+        step_idx: usize,
+        slices: &[VulkanBufferSlice<'_>],
+    ) -> anyhow::Result<()> {
+        validate_graph_step_index(step_idx, self.steps.len())?;
+        let expected = self.steps[step_idx].buffers.len();
+        validate_graph_slices_len(step_idx, expected, slices.len())?;
+        let min_align = self.ctx.info.min_storage_buffer_offset_alignment;
+        for (idx, s) in slices.iter().enumerate() {
+            validate_buffer_slice_bounds(s.buffer.byte_len() as u64, s.byte_offset, s.byte_len)
+                .with_context(|| format!("invalid buffer slice at binding {idx}"))?;
+            validate_buffer_slice_alignment(s.byte_offset, min_align)
+                .with_context(|| format!("misaligned buffer slice at binding {idx}"))?;
+        }
+        let step = &mut self.steps[step_idx];
+        let ds = self.desc_sets[step_idx];
+        for (binding, (slot, s)) in step.buffers.iter_mut().zip(slices.iter()).enumerate() {
+            let entry = (s.buffer.raw_buffer(), s.byte_offset, s.byte_len);
+            *slot = entry;
+            let info = vk::DescriptorBufferInfo::default()
+                .buffer(entry.0)
+                .offset(entry.1)
+                .range(entry.2);
+            let write = vk::WriteDescriptorSet::default()
+                .dst_set(ds)
+                .dst_binding(binding as u32)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(slice::from_ref(&info));
+            // SAFETY: Graph holds `&mut self` (no submission in flight) and `info` stays live across call.
+            unsafe {
+                self.ctx
+                    .device
+                    .update_descriptor_sets(slice::from_ref(&write), &[]);
+            }
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Re-records the primary `VkCommandBuffer` if any step was mutated via `update_*`.
+    pub fn commit_updates(&mut self) -> anyhow::Result<()> {
+        if self.dirty {
+            self.record_command_buffer()?;
+            self.dirty = false;
+        }
+        Ok(())
+    }
+
+    /// Commits any pending `update_*` mutations (re-recording the command buffer in place) and
+    /// submits the graph in a single `vkQueueSubmit`, waiting on its reusable `VkFence`.
+    pub fn replay_mut(&mut self) -> anyhow::Result<()> {
+        self.commit_updates()?;
+        self.replay()
+    }
+
+    fn record_command_buffer(&self) -> anyhow::Result<()> {
+        // SAFETY: Pool has `RESET_COMMAND_BUFFER` and graph is idle.
+        unsafe {
+            self.ctx
+                .device
+                .reset_command_buffer(self.cmd_buf, vk::CommandBufferResetFlags::empty())
+                .context("vkResetCommandBuffer failed")?;
+        }
+
+        let begin_flags = if self.query_pool.is_some() {
+            // Queries reset on each submission; reuse is serialized by the graph fence.
+            vk::CommandBufferUsageFlags::empty()
+        } else {
+            vk::CommandBufferUsageFlags::SIMULTANEOUS_USE
+        };
+        let begin_info = vk::CommandBufferBeginInfo::default().flags(begin_flags);
+        // SAFETY: Valid allocated command buffer.
+        unsafe {
+            self.ctx
+                .device
+                .begin_command_buffer(self.cmd_buf, &begin_info)
+                .context("vkBeginCommandBuffer failed")?;
+        }
+
+        if let Some(qp) = self.query_pool {
+            // SAFETY: Valid command buffer and query pool.
+            unsafe {
+                self.ctx.device.cmd_reset_query_pool(self.cmd_buf, qp, 0, 2);
+                self.ctx.device.cmd_write_timestamp(
+                    self.cmd_buf,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    qp,
+                    0,
+                );
+            }
+        }
+
+        let barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+
+        for (step, &ds) in self.steps.iter().zip(&self.desc_sets) {
+            // SAFETY: Pipeline, descriptor set, and push constants are valid for this step.
+            unsafe {
+                self.ctx.device.cmd_bind_pipeline(
+                    self.cmd_buf,
+                    vk::PipelineBindPoint::COMPUTE,
+                    step.pipeline,
+                );
+                self.ctx.device.cmd_bind_descriptor_sets(
+                    self.cmd_buf,
+                    vk::PipelineBindPoint::COMPUTE,
+                    step.pipeline_layout,
+                    0,
+                    &[ds],
+                    &[],
+                );
+                if !step.push_constants.is_empty() {
+                    self.ctx.device.cmd_push_constants(
+                        self.cmd_buf,
+                        step.pipeline_layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        &step.push_constants,
+                    );
+                }
+                self.ctx.device.cmd_dispatch(
+                    self.cmd_buf,
+                    step.workgroups[0],
+                    step.workgroups[1],
+                    step.workgroups[2],
+                );
+                if step.barrier_after {
+                    self.ctx.device.cmd_pipeline_barrier(
+                        self.cmd_buf,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        slice::from_ref(&barrier),
+                        &[],
+                        &[],
+                    );
+                }
+            }
+        }
+
+        if let Some(qp) = self.query_pool {
+            // SAFETY: Valid command buffer and query pool.
+            unsafe {
+                self.ctx.device.cmd_write_timestamp(
+                    self.cmd_buf,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    qp,
+                    1,
+                );
+            }
+        }
+
+        // SAFETY: Matching `begin_command_buffer`.
+        unsafe {
+            self.ctx
+                .device
+                .end_command_buffer(self.cmd_buf)
+                .context("vkEndCommandBuffer failed")?;
+        }
+        Ok(())
     }
 
     /// Submits the entire pre-recorded command buffer in a single `vkQueueSubmit` and waits for
     /// completion via its reusable `VkFence`.
     pub fn replay(&self) -> anyhow::Result<()> {
+        ensure!(
+            !self.dirty,
+            "VulkanGraph has uncommitted updates; call commit_updates() or replay_mut()"
+        );
         let submit = vk::SubmitInfo::default().command_buffers(slice::from_ref(&self.cmd_buf));
         // SAFETY: Fence and recorded command buffer are owned and serialized per replay call.
         unsafe {
@@ -1716,5 +2291,219 @@ mod tests {
         let legacy: VulkanDeviceInfo =
             serde_json::from_value(obj).expect("deserialize legacy VulkanDeviceInfo");
         assert_eq!(legacy.min_storage_buffer_offset_alignment, 256);
+    }
+
+    #[test]
+    fn device_local_memory_selector_prefers_dedicated_vram_over_bar_and_falls_back_unified() {
+        let make_mt = |flags: vk::MemoryPropertyFlags| {
+            vk::MemoryType::default()
+                .property_flags(flags)
+                .heap_index(0)
+        };
+        let bar_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL
+            | vk::MemoryPropertyFlags::HOST_VISIBLE
+            | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let vram_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        let host_flags =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+
+        // Discrete GPU layout (e.g. RTX 5090): BAR (type 0), dedicated VRAM (type 1), host (type 2).
+        let discrete = [make_mt(bar_flags), make_mt(vram_flags), make_mt(host_flags)];
+        let (idx, flags) =
+            select_device_local_memory_type(0b111, &discrete).expect("select dedicated VRAM");
+        assert_eq!(idx, 1, "must prefer pure DEVICE_LOCAL && !HOST_VISIBLE");
+        assert_eq!(flags.as_raw(), vram_flags.as_raw());
+
+        // Unified GPU layout (e.g. Iris Xe / Apple Silicon): only unified DEVICE_LOCAL | HOST_VISIBLE.
+        let unified = [make_mt(host_flags), make_mt(bar_flags)];
+        let (idx, flags) =
+            select_device_local_memory_type(0b11, &unified).expect("fallback to unified");
+        assert_eq!(idx, 1);
+        assert_eq!(flags.as_raw(), bar_flags.as_raw());
+
+        // Type-bit mask respected: when dedicated VRAM bit is disallowed, falls back to BAR.
+        let (idx, flags) =
+            select_device_local_memory_type(0b101, &discrete).expect("respect type_bits");
+        assert_eq!(idx, 0);
+        assert_eq!(flags.as_raw(), bar_flags.as_raw());
+
+        // No DEVICE_LOCAL type available -> clean error.
+        let host_only = [make_mt(host_flags)];
+        let err = select_device_local_memory_type(0b1, &host_only)
+            .err()
+            .expect("must fail without DEVICE_LOCAL");
+        assert!(err.to_string().contains("DEVICE_LOCAL"));
+    }
+
+    #[test]
+    fn graph_mutation_validators_catch_oob_and_size_mismatch() {
+        validate_graph_step_index(0, 2).expect("step 0 valid");
+        validate_graph_step_index(1, 2).expect("step 1 valid");
+        assert!(validate_graph_step_index(2, 2).is_err());
+
+        validate_graph_push_constants_len(0, 12, 12).expect("matching pc len");
+        assert!(validate_graph_push_constants_len(0, 12, 8).is_err());
+
+        validate_graph_slices_len(0, 2, 2).expect("matching slices len");
+        assert!(validate_graph_slices_len(0, 2, 3).is_err());
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "End-to-end live Vulkan DEVICE_LOCAL VRAM + persistent VulkanGraph::replay_mut test."
+    )]
+    fn live_device_local_vram_and_persistent_graph_replay_mut() {
+        let Ok(rt) = VulkanRuntime::new() else {
+            return;
+        };
+        if find_glslc().is_none() && find_glslang_validator().is_none() {
+            return;
+        }
+
+        // Affine compute shader: out[i] = in[i] * scale + bias.
+        let glsl = r"
+#version 460
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer InBuf { float src[]; };
+layout(set = 0, binding = 1) writeonly buffer OutBuf { float dst[]; };
+layout(push_constant) uniform PC {
+    uint n;
+    float scale;
+    float bias;
+} pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < pc.n) {
+        dst[i] = src[i] * pc.scale + pc.bias;
+    }
+}
+";
+        let pipeline = rt
+            .compile_glsl_pipeline(glsl, 2, 12)
+            .expect("compile affine test shader");
+
+        let n: usize = 128;
+        let first_in: Vec<f32> = (0..n).map(|i| (i as f32) * 0.5).collect();
+        let first_bytes: Vec<u8> = first_in.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut src_buf = rt
+            .alloc_device_local_bytes(&first_bytes)
+            .expect("alloc_device_local_bytes");
+        assert!(src_buf.is_device_local());
+        if rt.device_info().device_type == "discrete" {
+            assert!(
+                !src_buf.is_host_visible(),
+                "discrete GPU DEVICE_LOCAL buffer must avoid BAR HOST_VISIBLE memory"
+            );
+            assert!(src_buf.try_as_slice().is_none());
+        }
+
+        let dst_buf = rt
+            .alloc_device_local_buffer(n * 4)
+            .expect("alloc_device_local_buffer");
+        assert!(dst_buf.is_device_local());
+
+        // Verify zero-init via download_bytes before any dispatch.
+        let zeroed = rt
+            .download_bytes(&dst_buf, n * 4)
+            .expect("download zeroed buffer");
+        assert!(
+            zeroed.iter().all(|&b| b == 0),
+            "DEVICE_LOCAL buffer must be zero-filled"
+        );
+
+        // Verify copy_buffer_sync between two DEVICE_LOCAL buffers.
+        let copied_src = rt
+            .alloc_device_local_buffer(n * 4)
+            .expect("alloc_device_local_buffer copy");
+        rt.copy_buffer_sync(&src_buf, &copied_src, (n * 4) as u64)
+            .expect("copy_buffer_sync");
+
+        let pack_pc = |count: u32, scale: f32, bias: f32| -> [u8; 12] {
+            let mut pc = [0u8; 12];
+            pc[0..4].copy_from_slice(&count.to_le_bytes());
+            pc[4..8].copy_from_slice(&scale.to_le_bytes());
+            pc[8..12].copy_from_slice(&bias.to_le_bytes());
+            pc
+        };
+
+        // 1. Build persistent graph & run initial replay().
+        let pc1 = pack_pc(n as u32, 2.0, 1.5);
+        let mut builder = rt.begin_graph(false).expect("begin_graph");
+        builder
+            .add_dispatch(&pipeline, &[&copied_src, &dst_buf], &pc1, [2, 1, 1], false)
+            .expect("add_dispatch");
+        let mut graph = builder.build().expect("build VulkanGraph");
+        assert_eq!(graph.dispatch_count(), 1);
+        assert!(!graph.is_dirty());
+        graph.replay().expect("initial replay");
+
+        let out1_bytes = rt.download_bytes(&dst_buf, n * 4).expect("download out1");
+        for (i, chunk) in out1_bytes.as_chunks::<4>().0.iter().enumerate() {
+            let got = f32::from_le_bytes(*chunk);
+            let want = first_in[i] * 2.0 + 1.5;
+            assert!(
+                (got - want).abs() < 1e-5,
+                "run1[{i}]: got={got} want={want}"
+            );
+        }
+
+        // 2. Mutate push constants & workgroups in place, replay via replay_mut().
+        let pc2 = pack_pc(64, -3.0, 10.0);
+        graph
+            .update_push_constants(0, &pc2)
+            .expect("update_push_constants");
+        graph
+            .update_workgroups(0, [1, 1, 1])
+            .expect("update_workgroups");
+        assert!(graph.is_dirty());
+        // Calling immutable replay() while dirty must fail cleanly.
+        assert!(graph.replay().is_err());
+        graph.replay_mut().expect("replay_mut after pc+wg update");
+        assert!(!graph.is_dirty());
+
+        let out2_bytes = rt.download_bytes(&dst_buf, n * 4).expect("download out2");
+        for (i, chunk) in out2_bytes.as_chunks::<4>().0.iter().enumerate() {
+            let got = f32::from_le_bytes(*chunk);
+            let want = if i < 64 {
+                first_in[i] * -3.0 + 10.0
+            } else {
+                first_in[i] * 2.0 + 1.5
+            };
+            assert!(
+                (got - want).abs() < 1e-5,
+                "run2[{i}]: got={got} want={want}"
+            );
+        }
+
+        // 3. Upload new input via upload_bytes, swap output buffer via update_step_slices, replay_mut().
+        let second_in: Vec<f32> = (0..n).map(|i| 100.0 - (i as f32)).collect();
+        let second_bytes: Vec<u8> = second_in.iter().flat_map(|v| v.to_le_bytes()).collect();
+        rt.upload_bytes(&mut src_buf, &second_bytes)
+            .expect("upload_bytes into DEVICE_LOCAL");
+        let alt_dst = rt
+            .alloc_device_local_buffer(n * 4)
+            .expect("alloc second output");
+        let pc3 = pack_pc(n as u32, 0.25, -5.0);
+        graph
+            .update_push_constants(0, &pc3)
+            .expect("update_push_constants 3");
+        graph
+            .update_workgroups(0, [2, 1, 1])
+            .expect("update_workgroups 3");
+        graph
+            .update_step_slices(0, &[src_buf.as_slice_full(), alt_dst.as_slice_full()])
+            .expect("update_step_slices");
+        graph.replay_mut().expect("replay_mut after slice swap");
+
+        let out3_bytes = rt.download_bytes(&alt_dst, n * 4).expect("download out3");
+        for (i, chunk) in out3_bytes.as_chunks::<4>().0.iter().enumerate() {
+            let got = f32::from_le_bytes(*chunk);
+            let want = second_in[i] * 0.25 - 5.0;
+            assert!(
+                (got - want).abs() < 1e-5,
+                "run3[{i}]: got={got} want={want}"
+            );
+        }
     }
 }
