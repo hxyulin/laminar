@@ -8,7 +8,7 @@
 //! formatted `.lam` files via [`KernelStdlib::export_lam_dir`].
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     path::{Path, PathBuf},
     sync::OnceLock,
@@ -19,7 +19,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     dsl::spec::{KernelBody, KernelProgram},
-    lang::{format_lam, parse_lam_with_file},
+    lang::{
+        PreludeDef, format_lam, parse_lam_module_unresolved, parse_lam_suite, parse_lam_with_file,
+        resolve_lam_preludes,
+    },
 };
 
 /// Embedded self-hosted `.lam` standard library source files `(filename, source)`.
@@ -134,8 +137,28 @@ pub const STDLIB_SUITE_SOURCES: &[(&str, &str)] = &[
         include_str!("../../../../stdlib/mistral5.lam"),
     ),
     (
-        "muse_glimmer.lam",
-        include_str!("../../../../stdlib/muse_glimmer.lam"),
+        "muse_glimmer_common.lam",
+        include_str!("../../../../stdlib/muse_glimmer_common.lam"),
+    ),
+    (
+        "muse_glimmer_gemv.lam",
+        include_str!("../../../../stdlib/muse_glimmer_gemv.lam"),
+    ),
+    (
+        "muse_glimmer_gemm.lam",
+        include_str!("../../../../stdlib/muse_glimmer_gemm.lam"),
+    ),
+    (
+        "muse_glimmer_quant_gemm.lam",
+        include_str!("../../../../stdlib/muse_glimmer_quant_gemm.lam"),
+    ),
+    (
+        "muse_glimmer_attn.lam",
+        include_str!("../../../../stdlib/muse_glimmer_attn.lam"),
+    ),
+    (
+        "muse_glimmer_dflash.lam",
+        include_str!("../../../../stdlib/muse_glimmer_dflash.lam"),
     ),
 ];
 
@@ -300,6 +323,54 @@ fn suite_name_index() -> &'static BTreeMap<String, usize> {
     })
 }
 
+/// Fast zero-parse scan indexing every `prelude <backend> <name>` in [`STDLIB_SUITE_SOURCES`]
+/// to its defining file indices so cross-file `uses <name>;` references resolve lazily without
+/// parsing unrelated suite `.lam` files.
+fn suite_prelude_index() -> &'static BTreeMap<String, Vec<usize>> {
+    static INDEX: OnceLock<BTreeMap<String, Vec<usize>>> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut map: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (idx, &(_file, src)) in STDLIB_SUITE_SOURCES.iter().enumerate() {
+            for line in src.lines() {
+                let trimmed = line.trim_start();
+                if let Some(rest) = trimmed.strip_prefix("prelude ") {
+                    let mut parts = rest.split_whitespace();
+                    let _backend = parts.next();
+                    if let Some(raw_name) = parts.next() {
+                        let name: String = raw_name
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .collect();
+                        if !name.is_empty() {
+                            let owners = map.entry(name).or_default();
+                            if !owners.contains(&idx) {
+                                owners.push(idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        map
+    })
+}
+
+fn parsed_suite_preludes(file_idx: usize) -> &'static [PreludeDef] {
+    static PRELUDE_CACHES: OnceLock<Vec<OnceLock<Vec<PreludeDef>>>> = OnceLock::new();
+    let caches = PRELUDE_CACHES.get_or_init(|| {
+        (0..STDLIB_SUITE_SOURCES.len())
+            .map(|_| OnceLock::new())
+            .collect()
+    });
+    caches[file_idx].get_or_init(|| {
+        let (file, src) = STDLIB_SUITE_SOURCES[file_idx];
+        let vpath = format!("stdlib/{file}");
+        parse_lam_module_unresolved(src, Some(&vpath))
+            .unwrap_or_else(|err| panic!("embedded {vpath} failed to parse: {err}"))
+            .preludes
+    })
+}
+
 fn parsed_suite_file(file_idx: usize) -> &'static [KernelProgram] {
     static FILE_CACHES: OnceLock<Vec<OnceLock<Vec<KernelProgram>>>> = OnceLock::new();
     let caches = FILE_CACHES.get_or_init(|| {
@@ -310,8 +381,33 @@ fn parsed_suite_file(file_idx: usize) -> &'static [KernelProgram] {
     caches[file_idx].get_or_init(|| {
         let (file, src) = STDLIB_SUITE_SOURCES[file_idx];
         let vpath = format!("stdlib/{file}");
-        parse_lam_with_file(src, &vpath)
-            .unwrap_or_else(|err| panic!("embedded {vpath} failed to parse: {err}"))
+        let mut module = parse_lam_module_unresolved(src, Some(&vpath))
+            .unwrap_or_else(|err| panic!("embedded {vpath} failed to parse: {err}"));
+
+        let local_names: BTreeSet<&str> = module.preludes.iter().map(|p| p.name.as_str()).collect();
+        let mut needed_files: BTreeSet<usize> = BTreeSet::new();
+        for prog in &module.kernels {
+            if let KernelBody::Custom(custom) = &prog.body {
+                for pname in &custom.uses_preludes {
+                    if !local_names.contains(pname.as_str())
+                        && let Some(owners) = suite_prelude_index().get(pname.as_str())
+                    {
+                        for &owner_idx in owners {
+                            if owner_idx != file_idx {
+                                needed_files.insert(owner_idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut extra_preludes = Vec::new();
+        for owner_idx in needed_files {
+            extra_preludes.extend_from_slice(parsed_suite_preludes(owner_idx));
+        }
+        resolve_lam_preludes(&mut module, &extra_preludes)
+            .unwrap_or_else(|err| panic!("embedded {vpath} failed to resolve preludes: {err}"));
+        module.kernels
     })
 }
 
@@ -538,16 +634,20 @@ impl KernelStdlib {
         }
         lam_paths.sort();
 
-        let mut loaded = 0usize;
-        for path in lam_paths {
-            let text = fs::read_to_string(&path)
+        let mut raw_files: Vec<(String, String)> = Vec::with_capacity(lam_paths.len());
+        for path in &lam_paths {
+            let text = fs::read_to_string(path)
                 .with_context(|| format!("reading .lam source from {}", path.display()))?;
-            let programs = parse_lam_with_file(&text, &path.display().to_string())
-                .map_err(|err| anyhow::anyhow!("{}:{err}", path.display()))?;
-            for program in programs {
-                self.register(program);
-                loaded += 1;
-            }
+            raw_files.push((path.display().to_string(), text));
+        }
+        let pairs: Vec<(&str, &str)> = raw_files
+            .iter()
+            .map(|(p, s)| (p.as_str(), s.as_str()))
+            .collect();
+        let suite = parse_lam_suite(&pairs).map_err(|err| anyhow::anyhow!("{err}"))?;
+        let loaded = suite.kernels.len();
+        for program in suite.kernels {
+            self.register(program);
         }
         Ok(loaded)
     }
@@ -704,7 +804,7 @@ pub fn mistral5_suite_programs() -> Vec<KernelProgram> {
 }
 
 /// Returns all 46 unified Muse Glimmer 1.5 (+ DFlash-2) Metal + CUDA kernel programs
-/// from `stdlib/muse_glimmer.lam` in canonical order.
+/// from `stdlib/muse_glimmer_*.lam` in canonical order.
 #[must_use]
 pub fn muse_glimmer_suite_programs() -> Vec<KernelProgram> {
     MUSE_GLIMMER_KERNEL_NAMES
@@ -724,13 +824,20 @@ mod tests {
     #[test]
     fn no_duplicate_embedded_kernel_names() {
         let mut seen: BTreeMap<String, &str> = BTreeMap::new();
-        for &(file, src) in STDLIB_EMBEDDED_SOURCES
-            .iter()
-            .chain(STDLIB_SUITE_SOURCES.iter())
-        {
+        for &(file, src) in STDLIB_EMBEDDED_SOURCES {
             let progs = parse_lam_with_file(src, file)
                 .unwrap_or_else(|err| panic!("embedded stdlib/{file} failed to parse: {err}"));
             for prog in progs {
+                if let Some(prev) = seen.insert(prog.name.clone(), file) {
+                    panic!(
+                        "duplicate embedded kernel `{}` in stdlib/{file} (already defined in stdlib/{prev})",
+                        prog.name
+                    );
+                }
+            }
+        }
+        for (idx, &(file, _src)) in STDLIB_SUITE_SOURCES.iter().enumerate() {
+            for prog in parsed_suite_file(idx) {
                 if let Some(prev) = seen.insert(prog.name.clone(), file) {
                     panic!(
                         "duplicate embedded kernel `{}` in stdlib/{file} (already defined in stdlib/{prev})",

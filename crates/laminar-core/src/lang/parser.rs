@@ -28,11 +28,21 @@ pub fn parse_module(src: &str) -> Result<LamModule, ParseError> {
     parse_module_with_file(src, None)
 }
 
-/// Parses a `.lam` source file, recording optional `source_file` in [`SourceLoc`] for `#line` directives.
-pub fn parse_module_with_file(
+/// Parses a `.lam` source file without resolving `uses <name>;` prelude references.
+///
+/// Useful for single-file formatting (`laminar fmt`) or multi-file suite parsing where a
+/// prelude is defined in another `.lam` file.
+pub fn parse_module_unresolved(
     src: &str,
     source_file: Option<&str>,
 ) -> Result<LamModule, ParseError> {
+    Ok(parse_module_unresolved_with_spans(src, source_file)?.0)
+}
+
+fn parse_module_unresolved_with_spans(
+    src: &str,
+    source_file: Option<&str>,
+) -> Result<(LamModule, Vec<(usize, Span)>), ParseError> {
     let tokens = tokenize(src)?;
     let mut parser = Parser::new(tokens, source_file.map(ToOwned::to_owned));
     let mut module = LamModule::default();
@@ -86,17 +96,26 @@ pub fn parse_module_with_file(
             }
         }
     }
-    // Resolve `uses <name>;` references on custom kernels against top-level `prelude` blocks.
+    Ok((module, kernel_use_spans))
+}
+
+fn resolve_preludes_with_spans(
+    module: &mut LamModule,
+    kernel_use_spans: &[(usize, Span)],
+    extra_preludes: &[PreludeDef],
+) -> Result<(), ParseError> {
+    // Resolve `uses <name>;` references on custom kernels against top-level `prelude` blocks
+    // (local module preludes + any external suite preludes).
     // Supports coexisting per-backend preludes with the same name (e.g. `prelude cuda foo` +
     // `prelude metal foo`) by keying resolved entries as `<backend>::<name>`.
     let mut prelude_by_name: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
-    for p in &module.preludes {
-        prelude_by_name
-            .entry(p.name.as_str())
-            .or_default()
-            .push((p.backend.as_str(), p.code.as_str()));
+    for p in module.preludes.iter().chain(extra_preludes.iter()) {
+        let entries = prelude_by_name.entry(p.name.as_str()).or_default();
+        if !entries.iter().any(|&(b, _)| b == p.backend.as_str()) {
+            entries.push((p.backend.as_str(), p.code.as_str()));
+        }
     }
-    for (idx, kspan) in kernel_use_spans {
+    for &(idx, kspan) in kernel_use_spans {
         let kname = module.kernels[idx].name.clone();
         if let KernelBody::Custom(custom) = &mut module.kernels[idx].body {
             for pname in &custom.uses_preludes {
@@ -114,7 +133,74 @@ pub fn parse_module_with_file(
             }
         }
     }
+    Ok(())
+}
+
+/// Resolves `uses <name>;` references on all custom kernels in `module` against `module.preludes`
+/// plus `extra_preludes`.
+pub fn resolve_preludes(
+    module: &mut LamModule,
+    extra_preludes: &[PreludeDef],
+) -> Result<(), ParseError> {
+    let spans: Vec<(usize, Span)> = (0..module.kernels.len())
+        .map(|idx| (idx, Span { line: 1, col: 1 }))
+        .collect();
+    resolve_preludes_with_spans(module, &spans, extra_preludes)
+}
+
+/// Parses a `.lam` source file, recording optional `source_file` in [`SourceLoc`] for `#line`
+/// directives, and resolving `uses <name>;` against both local and `extra_preludes`.
+pub fn parse_module_with_preludes(
+    src: &str,
+    source_file: Option<&str>,
+    extra_preludes: &[PreludeDef],
+) -> Result<LamModule, ParseError> {
+    let (mut module, kernel_use_spans) = parse_module_unresolved_with_spans(src, source_file)?;
+    resolve_preludes_with_spans(&mut module, &kernel_use_spans, extra_preludes)?;
     Ok(module)
+}
+
+/// Parses a `.lam` source file, recording optional `source_file` in [`SourceLoc`] for `#line` directives.
+pub fn parse_module_with_file(
+    src: &str,
+    source_file: Option<&str>,
+) -> Result<LamModule, ParseError> {
+    parse_module_with_preludes(src, source_file, &[])
+}
+
+/// Parses a multi-file `.lam` suite `(filename, source)`, merging top-level `prelude` blocks
+/// across all files before resolving `uses <name>;` references on custom kernels.
+pub fn parse_suite(files: &[(&str, &str)]) -> Result<LamModule, ParseError> {
+    let mut merged = LamModule::default();
+    let mut prelude_owners: BTreeMap<String, &str> = BTreeMap::new();
+    let mut kernel_use_spans: Vec<(usize, Span)> = Vec::new();
+
+    for &(file, src) in files {
+        let (mut parsed, spans) = parse_module_unresolved_with_spans(src, Some(file))
+            .map_err(|err| ParseError::new(err.span, format!("{file}: {}", err.message)))?;
+        for def in parsed.preludes {
+            let pkey = format!("{}::{}", def.backend, def.name);
+            if let Some(prev_file) = prelude_owners.insert(pkey, file) {
+                return Err(ParseError::new(
+                    Span { line: 1, col: 1 },
+                    format!(
+                        "{file}: duplicate `prelude {}` definition `{}` (already defined in `{prev_file}`)",
+                        def.backend, def.name
+                    ),
+                ));
+            }
+            merged.preludes.push(def);
+        }
+        let base_idx = merged.kernels.len();
+        for (idx, span) in spans {
+            kernel_use_spans.push((base_idx + idx, span));
+        }
+        merged.kernels.append(&mut parsed.kernels);
+        merged.graphs.append(&mut parsed.graphs);
+    }
+
+    resolve_preludes_with_spans(&mut merged, &kernel_use_spans, &[])?;
+    Ok(merged)
 }
 
 /// Parses a `.lam` source file containing zero or more `kernel` items.

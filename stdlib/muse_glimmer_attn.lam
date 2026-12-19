@@ -1,0 +1,1333 @@
+prelude metal mg_attn {
+    r#"namespace mg_metal {
+
+inline void qk_norm_rope_kv_append_bf16_impl(
+    device bfloat* q,
+    device bfloat* k,
+    device const bfloat* v,
+    device bfloat* kv_k,
+    device bfloat* kv_v,
+    uint h_idx,
+    uint row_idx,
+    uint pos,
+    ulong kv_slot_base,
+    uint tid,
+    uint n_q,
+    uint n_kv,
+    uint head_dim,
+    float eps,
+    float rope_theta,
+    uint use_rope,
+    uint kv_cap,
+    uint is_ring,
+    threadgroup float* s_sg
+) {
+    uint half_d = head_dim >> 1u;
+    if (tid >= half_d) return;
+
+    bool is_q = (h_idx < n_q);
+    uint h = is_q ? h_idx : (h_idx - n_q);
+    device bfloat* vec = is_q
+        ? (q + (ulong(row_idx) * ulong(n_q) + ulong(h)) * ulong(head_dim))
+        : (k + (ulong(row_idx) * ulong(n_kv) + ulong(h)) * ulong(head_dim));
+
+    float x0 = float(vec[tid]);
+    float x1 = float(vec[tid + half_d]);
+
+    float ss = simd_sum(x0 * x0 + x1 * x1);
+    if ((tid & 31u) == 0u) s_sg[tid >> 5u] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = rsqrt((s_sg[0] + s_sg[1]) / float(head_dim) + eps);
+    x0 *= inv;
+    x1 *= inv;
+
+    if (use_rope != 0u) {
+        float fpos = float(pos);
+        float freq = fpos / pow(rope_theta, float(2u * tid) / float(head_dim));
+        float cs = cos(freq);
+        float sn = sin(freq);
+        float r0 = x0 * cs - x1 * sn;
+        float r1 = x1 * cs + x0 * sn;
+        x0 = r0;
+        x1 = r1;
+    }
+
+    vec[tid] = bfloat(x0);
+    vec[tid + half_d] = bfloat(x1);
+
+    if (!is_q) {
+        uint slot = (is_ring != 0u) ? (pos % kv_cap) : pos;
+        ulong dst_off = kv_slot_base + (ulong(slot) * ulong(n_kv) + ulong(h)) * ulong(head_dim);
+        ulong v_off = (ulong(row_idx) * ulong(n_kv) + ulong(h)) * ulong(head_dim);
+        kv_k[dst_off + tid] = bfloat(x0);
+        kv_k[dst_off + tid + half_d] = bfloat(x1);
+        kv_v[dst_off + tid] = v[v_off + tid];
+        kv_v[dst_off + tid + half_d] = v[v_off + tid + half_d];
+    }
+}
+
+inline void qk_norm_kv_append_nvfp4_impl(
+    device bfloat* q,
+    device bfloat* k,
+    device const bfloat* v,
+    device uchar* kv_k_u8,
+    device uchar* kv_k_sc,
+    device uchar* kv_v_u8,
+    device uchar* kv_v_sc,
+    uint h_idx,
+    uint row_idx,
+    ulong tok_idx,
+    uint tid,
+    uint n_q,
+    uint n_kv,
+    uint head_dim,
+    float eps,
+    threadgroup float* s_sg,
+    threadgroup float* s_buf,
+    threadgroup float* s_vbuf
+) {
+    bool is_q = (h_idx < n_q);
+    uint h = is_q ? h_idx : (h_idx - n_q);
+    device bfloat* vec = is_q
+        ? (q + (ulong(row_idx) * ulong(n_q) + ulong(h)) * ulong(head_dim))
+        : (k + (ulong(row_idx) * ulong(n_kv) + ulong(h)) * ulong(head_dim));
+
+    float raw = float(vec[tid]);
+    float ss = simd_sum(raw * raw);
+    if ((tid & 31u) == 0u) s_sg[tid >> 5u] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = rsqrt((s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3]) / float(head_dim) + eps);
+    float normed = raw * inv;
+    vec[tid] = bfloat(normed);
+
+    if (is_q) return;
+
+    s_buf[tid] = normed;
+    ulong v_off = (ulong(row_idx) * ulong(n_kv) + ulong(h)) * ulong(head_dim);
+    s_vbuf[tid] = float(v[v_off + tid]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    ulong slot_h = tok_idx * ulong(n_kv) + ulong(h);
+    if (tid < 16u) {
+        bool is_v = (tid >= 8u);
+        uint blk = tid & 7u;
+        threadgroup const float* src = is_v ? &s_vbuf[blk * 16u] : &s_buf[blk * 16u];
+        device uchar* dst_u8 = (is_v ? kv_v_u8 : kv_k_u8) + slot_h * 64ul + ulong(blk) * 8ul;
+        device uchar* dst_sc = (is_v ? kv_v_sc : kv_k_sc) + slot_h * 8ul + ulong(blk);
+        float amax = 0.0f;
+        for (uint j = 0u; j < 16u; ++j) amax = max(amax, fabs(src[j]));
+        uchar sc_b = mg_metal::f32_to_fp8_e4m3(max(amax / 6.0f, 1.0f / 512.0f));
+        float inv_sc = 1.0f / mg_metal::fp8_e4m3_to_float(sc_b);
+        *dst_sc = sc_b;
+        for (uint j = 0u; j < 8u; ++j) {
+            uchar n0 = mg_metal::e2m1_encode_nibble(src[2u * j] * inv_sc);
+            uchar n1 = mg_metal::e2m1_encode_nibble(src[2u * j + 1u] * inv_sc);
+            dst_u8[j] = uchar(n0 | (n1 << 4u));
+        }
+    }
+}
+
+inline void gqa_attn_bf16_impl(
+    device const bfloat* q,
+    device const bfloat* kv_k_b,
+    device const bfloat* kv_v_b,
+    device const bfloat* gate,
+    device bfloat* out_y,
+    uint qh,
+    uint row_idx,
+    uint q_pos,
+    uint lane,
+    uint n_q,
+    uint n_kv,
+    uint head_dim,
+    float scale,
+    uint window,
+    uint kv_cap,
+    uint is_ring,
+    uint use_gate
+) {
+    uint kvh = qh / (n_q / n_kv);
+    uint start_pos = (window > 0u && q_pos + 1u > window) ? (q_pos + 1u - window) : 0u;
+    uint end_pos = q_pos + 1u;
+
+    ulong q_off = (ulong(row_idx) * ulong(n_q) + ulong(qh)) * ulong(head_dim) + ulong(lane) * 4ul;
+    float4 qv = float4(*(device const bfloat4*)(q + q_off)) * scale;
+
+    float m_run = -1e30f;
+    float l_run = 0.0f;
+    float4 o_run = float4(0.0f);
+
+    for (uint p_idx = start_pos; p_idx < end_pos; ++p_idx) {
+        uint slot = (is_ring != 0u) ? (p_idx % kv_cap) : p_idx;
+        ulong kv_off = (ulong(slot) * ulong(n_kv) + ulong(kvh)) * ulong(head_dim) + ulong(lane) * 4ul;
+        float4 kv = float4(*(device const bfloat4*)(kv_k_b + kv_off));
+        float4 vv = float4(*(device const bfloat4*)(kv_v_b + kv_off));
+
+        float score = simd_sum(dot(qv, kv));
+        float m_new = max(m_run, score);
+        float alpha = exp(m_run - m_new);
+        float pw = exp(score - m_new);
+        o_run = o_run * alpha + vv * pw;
+        l_run = l_run * alpha + pw;
+        m_run = m_new;
+    }
+
+    float4 res = (l_run > 0.0f) ? (o_run / l_run) : float4(0.0f);
+    if (use_gate != 0u) {
+        float4 gv = float4(*(device const bfloat4*)(gate + q_off));
+        res *= float4(
+            mg_metal::fast_sigmoid(gv.x),
+            mg_metal::fast_sigmoid(gv.y),
+            mg_metal::fast_sigmoid(gv.z),
+            mg_metal::fast_sigmoid(gv.w)
+        );
+    }
+    *(device bfloat4*)(out_y + q_off) = bfloat4(res);
+}
+
+inline void gqa_attn_nvfp4_splitk_impl(
+    device const bfloat* q,
+    device const uchar* kv_k_u8,
+    device const uchar* kv_k_sc,
+    device const uchar* kv_v_u8,
+    device const uchar* kv_v_sc,
+    device float* part_o,
+    device float* part_ml,
+    uint qh,
+    uint row_idx,
+    uint sp,
+    uint end_pos,
+    ulong tok_base,
+    uint lane,
+    uint n_q,
+    uint n_kv,
+    uint head_dim,
+    float scale,
+    uint n_splits
+) {
+    uint kvh = qh / (n_q / n_kv);
+    uint chunk = (end_pos + n_splits - 1u) / n_splits;
+    uint s_start = sp * chunk;
+    uint s_end = min(end_pos, s_start + chunk);
+
+    ulong q_off = (ulong(row_idx) * ulong(n_q) + ulong(qh)) * ulong(head_dim) + ulong(lane) * 4ul;
+    float4 qv = float4(*(device const bfloat4*)(q + q_off)) * scale;
+
+    float m_run = -1e30f;
+    float l_run = 0.0f;
+    float4 o_run = float4(0.0f);
+
+    uint blk = lane >> 2u;
+    uint byte_off = lane * 2u;
+
+    for (uint p_idx = s_start; p_idx < s_end; ++p_idx) {
+        ulong slot_h = (tok_base + ulong(p_idx)) * ulong(n_kv) + ulong(kvh);
+        float k_sc = mg_metal::E4M3_POS_F[kv_k_sc[slot_h * 8ul + ulong(blk)] & 0x7Fu];
+        ushort kb = *(device const ushort*)(kv_k_u8 + slot_h * 64ul + ulong(byte_off));
+        float4 kv = float4(half4(mg_metal::E2M1_PAIR_H2[kb & 255u], mg_metal::E2M1_PAIR_H2[kb >> 8u]));
+
+        float v_sc = mg_metal::E4M3_POS_F[kv_v_sc[slot_h * 8ul + ulong(blk)] & 0x7Fu];
+        ushort vb = *(device const ushort*)(kv_v_u8 + slot_h * 64ul + ulong(byte_off));
+        float4 vv = float4(half4(mg_metal::E2M1_PAIR_H2[vb & 255u], mg_metal::E2M1_PAIR_H2[vb >> 8u]));
+
+        float score = simd_sum(dot(qv, kv) * k_sc);
+        float m_new = max(m_run, score);
+        float alpha = exp(m_run - m_new);
+        float pw = exp(score - m_new);
+        o_run = o_run * alpha + vv * (pw * v_sc);
+        l_run = l_run * alpha + pw;
+        m_run = m_new;
+    }
+
+    ulong slot_out = (ulong(row_idx) * ulong(n_q) + ulong(qh)) * ulong(n_splits) + ulong(sp);
+    *(device float4*)(part_o + slot_out * ulong(head_dim) + ulong(lane) * 4ul) = o_run;
+    if (lane == 0u) {
+        part_ml[slot_out * 2ul] = m_run;
+        part_ml[slot_out * 2ul + 1ul] = l_run;
+    }
+}
+
+} // namespace mg_metal"#;
+}
+
+prelude cuda mg_attn {
+    r#"namespace mg_cuda {
+
+__device__ __forceinline__ void qk_norm_rope_kv_append_bf16_impl(
+    __nv_bfloat16* q,
+    __nv_bfloat16* k,
+    const __nv_bfloat16* v,
+    __nv_bfloat16* kv_k,
+    __nv_bfloat16* kv_v,
+    uint32_t h_idx,
+    uint32_t row_idx,
+    uint32_t pos,
+    uint64_t kv_slot_base,
+    uint32_t n_q,
+    uint32_t n_kv,
+    uint32_t head_dim,
+    float eps,
+    float rope_theta,
+    uint32_t use_rope,
+    uint32_t kv_cap,
+    uint32_t is_ring,
+    float* s_w
+) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t half_d = head_dim >> 1u;
+    if (tid >= half_d) return;
+
+    const bool is_q = (h_idx < n_q);
+    const uint32_t h = is_q ? h_idx : (h_idx - n_q);
+    __nv_bfloat16* vec = is_q
+        ? (q + (static_cast<uint64_t>(row_idx) * static_cast<uint64_t>(n_q) + h) * static_cast<uint64_t>(head_dim))
+        : (k + (static_cast<uint64_t>(row_idx) * static_cast<uint64_t>(n_kv) + h) * static_cast<uint64_t>(head_dim));
+
+    float x0 = __bfloat162float(vec[tid]);
+    float x1 = __bfloat162float(vec[tid + half_d]);
+
+    float ss = x0 * x0 + x1 * x1;
+    ss = mg_cuda::warp_sum_f32(ss);
+    if ((tid & 31u) == 0u) s_w[tid >> 5u] = ss;
+    __syncthreads();
+    const float inv = rsqrtf((s_w[0] + s_w[1]) / static_cast<float>(head_dim) + eps);
+    x0 *= inv;
+    x1 *= inv;
+
+    if (use_rope != 0u) {
+        const float fpos = static_cast<float>(pos);
+        const float freq = fpos / powf(rope_theta, static_cast<float>(2u * tid) / static_cast<float>(head_dim));
+        float sn, cs;
+        __sincosf(freq, &sn, &cs);
+        const float r0 = x0 * cs - x1 * sn;
+        const float r1 = x1 * cs + x0 * sn;
+        x0 = r0;
+        x1 = r1;
+    }
+
+    vec[tid] = __float2bfloat16_rn(x0);
+    vec[tid + half_d] = __float2bfloat16_rn(x1);
+
+    if (!is_q) {
+        const uint32_t slot = (is_ring != 0u) ? (pos % kv_cap) : pos;
+        const uint64_t dst_off = kv_slot_base
+            + (static_cast<uint64_t>(slot) * static_cast<uint64_t>(n_kv) + h) * static_cast<uint64_t>(head_dim);
+        const uint64_t v_off = (static_cast<uint64_t>(row_idx) * static_cast<uint64_t>(n_kv) + h) * static_cast<uint64_t>(head_dim);
+        kv_k[dst_off + tid] = __float2bfloat16_rn(x0);
+        kv_k[dst_off + tid + half_d] = __float2bfloat16_rn(x1);
+        kv_v[dst_off + tid] = v[v_off + tid];
+        kv_v[dst_off + tid + half_d] = v[v_off + tid + half_d];
+    }
+}
+
+__device__ __forceinline__ void qk_norm_kv_append_nvfp4_impl(
+    __nv_bfloat16* q,
+    __nv_bfloat16* k,
+    const __nv_bfloat16* v,
+    uint8_t* kv_k_u8,
+    uint8_t* kv_k_sc,
+    uint8_t* kv_v_u8,
+    uint8_t* kv_v_sc,
+    uint32_t h_idx,
+    uint32_t row_idx,
+    uint64_t tok_idx,
+    uint32_t n_q,
+    uint32_t n_kv,
+    uint32_t head_dim,
+    float eps,
+    float* s_w,
+    float* s_buf,
+    float* s_vbuf
+) {
+    const uint32_t tid = threadIdx.x;
+    const bool is_q = (h_idx < n_q);
+    const uint32_t h = is_q ? h_idx : (h_idx - n_q);
+    __nv_bfloat16* vec = is_q
+        ? (q + (static_cast<uint64_t>(row_idx) * static_cast<uint64_t>(n_q) + h) * static_cast<uint64_t>(head_dim))
+        : (k + (static_cast<uint64_t>(row_idx) * static_cast<uint64_t>(n_kv) + h) * static_cast<uint64_t>(head_dim));
+
+    const float raw = __bfloat162float(vec[tid]);
+    float ss = mg_cuda::warp_sum_f32(raw * raw);
+    if ((tid & 31u) == 0u) s_w[tid >> 5u] = ss;
+    __syncthreads();
+    const float inv = rsqrtf((s_w[0] + s_w[1] + s_w[2] + s_w[3]) / static_cast<float>(head_dim) + eps);
+    const float normed = raw * inv;
+    vec[tid] = __float2bfloat16_rn(normed);
+
+    if (is_q) return;
+
+    s_buf[tid] = normed;
+    const uint64_t v_off = (static_cast<uint64_t>(row_idx) * static_cast<uint64_t>(n_kv) + h) * static_cast<uint64_t>(head_dim);
+    s_vbuf[tid] = __bfloat162float(v[v_off + tid]);
+    __syncthreads();
+
+    // 8 blocks of 16 elements along head_dim=128 -> threads 0..7 encode K, threads 8..15 encode V
+    const uint64_t slot_h = tok_idx * static_cast<uint64_t>(n_kv) + h;
+    if (tid < 16u) {
+        const bool is_v = (tid >= 8u);
+        const uint32_t blk = tid & 7u;
+        const float* src = is_v ? &s_vbuf[blk * 16u] : &s_buf[blk * 16u];
+        uint8_t* dst_u8 = (is_v ? kv_v_u8 : kv_k_u8) + slot_h * 64u + blk * 8u;
+        uint8_t* dst_sc = (is_v ? kv_v_sc : kv_k_sc) + slot_h * 8u + blk;
+        float amax = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) amax = fmaxf(amax, fabsf(src[j]));
+        const uint8_t sc_b = mg_cuda::f32_to_fp8_e4m3(fmaxf(amax / 6.0f, 1.0f / 512.0f));
+        const float inv_sc = 1.0f / mg_cuda::fp8_e4m3_to_float(sc_b);
+        *dst_sc = sc_b;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint8_t n0 = mg_cuda::e2m1_encode_nibble(src[2 * j] * inv_sc);
+            const uint8_t n1 = mg_cuda::e2m1_encode_nibble(src[2 * j + 1] * inv_sc);
+            dst_u8[j] = static_cast<uint8_t>(n0 | (n1 << 4u));
+        }
+    }
+}
+
+__device__ __forceinline__ void gqa_attn_bf16_impl(
+    const __nv_bfloat16* q,
+    const __nv_bfloat16* kv_k_b,
+    const __nv_bfloat16* kv_v_b,
+    const __nv_bfloat16* gate,
+    __nv_bfloat16* out_y,
+    uint32_t kvh,
+    uint32_t row_idx,
+    uint32_t q_pos,
+    uint32_t n_q,
+    uint32_t n_kv,
+    uint32_t head_dim,
+    float scale,
+    uint32_t window,
+    uint32_t kv_cap,
+    uint32_t is_ring,
+    uint32_t use_gate,
+    uint4* s_kv,
+    float (*s_m)[16],
+    float (*s_l)[16]
+) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t gqa = n_q / n_kv;
+    const uint32_t qh0 = kvh * gqa;
+    const uint32_t start_pos = (window > 0u && q_pos + 1u > window) ? (q_pos + 1u - window) : 0u;
+    const uint32_t end_pos = q_pos + 1u;
+
+    if (head_dim == 128u && gqa >= 1u && gqa <= 16u) {
+        const __nv_bfloat16* q_base = q + (static_cast<uint64_t>(row_idx) * static_cast<uint64_t>(n_q) + qh0) * 128u;
+        uint32_t q_frag[8][4];
+        mg_cuda::gqa16_load_q_reg(q_base, gqa, lane, q_frag);
+
+        float m_run0 = -1e30f, m_run1 = -1e30f;
+        float l_run0 = 0.0f,   l_run1 = 0.0f;
+        float o_acc[16][4];
+        #pragma unroll
+        for (uint32_t dt = 0u; dt < 16u; ++dt) {
+            o_acc[dt][0] = 0.0f; o_acc[dt][1] = 0.0f;
+            o_acc[dt][2] = 0.0f; o_acc[dt][3] = 0.0f;
+        }
+
+        const uint32_t kv_len = (end_pos > start_pos) ? (end_pos - start_pos) : 0u;
+        const uint32_t n_tiles = (kv_len + 15u) >> 4u;
+        const uint32_t w_iters = (n_tiles > warp) ? ((n_tiles - warp + 3u) >> 2u) : 0u;
+
+        uint4* k_buf = s_kv + (warp * 2u + 0u) * 256u;
+        uint4* v_buf = s_kv + (warp * 2u + 1u) * 256u;
+        const uint32_t k_smem_base = siphon_dsl::smem_addr(k_buf);
+        const uint32_t v_smem_base = siphon_dsl::smem_addr(v_buf);
+
+        const uint32_t ld_r0 = lane >> 4u;
+        const uint32_t ld_c = lane & 15u;
+
+        auto issue_tile = [&](uint4* dst_buf, const __nv_bfloat16* src_base, uint32_t p0) {
+            #pragma unroll
+            for (uint32_t rb = 0u; rb < 8u; ++rb) {
+                const uint32_t r = rb * 2u + ld_r0;
+                const uint32_t p_idx = p0 + r;
+                const uint32_t c_swiz = ld_c ^ (r & 7u);
+                const bool live = (p_idx < end_pos);
+                const uint32_t slot = live ? ((is_ring != 0u) ? (p_idx % kv_cap) : p_idx) : 0u;
+                const __nv_bfloat16* src_p = src_base + (static_cast<uint64_t>(slot) * static_cast<uint64_t>(n_kv) + kvh) * 128u + ld_c * 8u;
+                mg_cuda::cp_async16_cg_ptr_zfill(dst_buf + r * 16u + c_swiz, src_p, live ? 16 : 0);
+            }
+            siphon_dsl::cp_async_commit();
+        };
+
+        if (w_iters > 0u) {
+            issue_tile(k_buf, kv_k_b, start_pos + warp * 16u);
+        }
+
+        for (uint32_t it = 0u; it < w_iters; ++it) {
+            const uint32_t p0 = start_pos + (warp + it * 4u) * 16u;
+            const uint32_t valid_cnt = min(16u, end_pos - p0);
+            issue_tile(v_buf, kv_v_b, p0);
+            mg_cuda::cp_async_wait_n<1>();
+            __syncwarp();
+
+            uint32_t p_frag[4];
+            mg_cuda::gqa16_qk_softmax_step(
+                q_frag, k_smem_base, valid_cnt, scale,
+                m_run0, m_run1, l_run0, l_run1, o_acc, p_frag, lane
+            );
+            __syncwarp();
+
+            if (it + 1u < w_iters) {
+                issue_tile(k_buf, kv_k_b, start_pos + (warp + (it + 1u) * 4u) * 16u);
+                mg_cuda::cp_async_wait_n<1>();
+            } else {
+                mg_cuda::cp_async_wait_n<0>();
+            }
+            __syncwarp();
+
+            mg_cuda::gqa16_pv_step(p_frag, v_smem_base, o_acc, lane);
+            __syncwarp();
+        }
+
+        const uint32_t g = lane >> 2u;
+        const uint32_t lt = lane & 3u;
+        if (lt == 0u) {
+            s_m[warp][g]      = m_run0;
+            s_l[warp][g]      = l_run0;
+            s_m[warp][g + 8u] = m_run1;
+            s_l[warp][g + 8u] = l_run1;
+        }
+        __syncthreads();
+
+        float* s_o = reinterpret_cast<float*>(s_kv);
+        #pragma unroll
+        for (uint32_t dt = 0u; dt < 16u; ++dt) {
+            const uint32_t d = dt * 8u + 2u * lt;
+            const uint32_t base0 = (warp * 16u + g) * 128u + d;
+            const uint32_t base1 = (warp * 16u + g + 8u) * 128u + d;
+            s_o[base0 + 0u] = o_acc[dt][0];
+            s_o[base0 + 1u] = o_acc[dt][1];
+            s_o[base1 + 0u] = o_acc[dt][2];
+            s_o[base1 + 1u] = o_acc[dt][3];
+        }
+        __syncthreads();
+
+        const uint32_t d = tid;
+        for (uint32_t r = 0u; r < gqa; ++r) {
+            float m_tot = -1e30f;
+            #pragma unroll
+            for (uint32_t w = 0u; w < 4u; ++w) {
+                if (s_l[w][r] > 0.0f) m_tot = fmaxf(m_tot, s_m[w][r]);
+            }
+            float o_tot = 0.0f;
+            float l_tot = 0.0f;
+            #pragma unroll
+            for (uint32_t w = 0u; w < 4u; ++w) {
+                const float lw = s_l[w][r];
+                if (lw > 0.0f) {
+                    const float ws = __expf(s_m[w][r] - m_tot);
+                    o_tot = fmaf(s_o[(w * 16u + r) * 128u + d], ws, o_tot);
+                    l_tot = fmaf(lw, ws, l_tot);
+                }
+            }
+            float res = (l_tot > 0.0f) ? __fdividef(o_tot, l_tot) : 0.0f;
+            const uint64_t q_off = (static_cast<uint64_t>(row_idx) * static_cast<uint64_t>(n_q) + (qh0 + r)) * 128u + d;
+            if (use_gate != 0u) {
+                res *= mg_cuda::fast_sigmoid(__bfloat162float(gate[q_off]));
+            }
+            out_y[q_off] = __float2bfloat16_rn(res);
+        }
+        return;
+    }
+
+    // Generic fallback for non-128 head_dim or gqa > 16
+    for (uint32_t r = warp; r < gqa; r += 4u) {
+        const uint32_t qh = qh0 + r;
+        const uint64_t q_base = (static_cast<uint64_t>(row_idx) * static_cast<uint64_t>(n_q) + qh) * static_cast<uint64_t>(head_dim);
+        float m_run = -1e30f;
+        float l_run = 0.0f;
+        for (uint32_t d0 = lane; d0 < head_dim; d0 += 32u) {
+            out_y[q_base + d0] = __float2bfloat16_rn(0.0f);
+        }
+        float o_val = 0.0f;
+        for (uint32_t p_idx = start_pos; p_idx < end_pos; ++p_idx) {
+            const uint32_t slot = (is_ring != 0u) ? (p_idx % kv_cap) : p_idx;
+            const uint64_t kv_base = (static_cast<uint64_t>(slot) * static_cast<uint64_t>(n_kv) + kvh) * static_cast<uint64_t>(head_dim);
+            float dot = 0.0f;
+            for (uint32_t d = lane; d < head_dim; d += 32u) {
+                dot = fmaf(__bfloat162float(q[q_base + d]) * scale, __bfloat162float(kv_k_b[kv_base + d]), dot);
+            }
+            const float score = mg_cuda::warp_sum_f32(dot);
+            const float m_new = fmaxf(m_run, score);
+            const float alpha = __expf(m_run - m_new);
+            const float pw = __expf(score - m_new);
+            if (lane < head_dim) {
+                o_val = fmaf(pw, __bfloat162float(kv_v_b[kv_base + lane]), o_val * alpha);
+            }
+            l_run = fmaf(l_run, alpha, pw);
+            m_run = m_new;
+        }
+        if (lane < head_dim) {
+            float res = (l_run > 0.0f) ? (o_val / l_run) : 0.0f;
+            if (use_gate != 0u) res *= mg_cuda::fast_sigmoid(__bfloat162float(gate[q_base + lane]));
+            out_y[q_base + lane] = __float2bfloat16_rn(res);
+        }
+    }
+}
+
+__device__ __forceinline__ void gqa_attn_nvfp4_splitk_impl(
+    const __nv_bfloat16* q,
+    const uint8_t* kv_k_u8,
+    const uint8_t* kv_k_sc,
+    const uint8_t* kv_v_u8,
+    const uint8_t* kv_v_sc,
+    float* part_o,
+    float* part_ml,
+    uint32_t kvh,
+    uint32_t row_idx,
+    uint32_t sp,
+    uint32_t end_pos,
+    uint64_t tok_base,
+    uint32_t n_q,
+    uint32_t n_kv,
+    uint32_t head_dim,
+    float scale,
+    uint32_t n_splits,
+    uint4* s_kv,
+    float (*s_m)[16],
+    float (*s_l)[16]
+) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t gqa = n_q / n_kv;
+    const uint32_t qh0 = kvh * gqa;
+    const uint32_t chunk = (end_pos + n_splits - 1u) / n_splits;
+    const uint32_t s_start = sp * chunk;
+    const uint32_t s_end = min(end_pos, s_start + chunk);
+
+    if (head_dim == 128u && gqa >= 1u && gqa <= 16u) {
+        if (s_start >= s_end) {
+            const uint32_t d = tid;
+            for (uint32_t r = 0u; r < gqa; ++r) {
+                const uint64_t slot_out = (static_cast<uint64_t>(row_idx) * static_cast<uint64_t>(n_q) + (qh0 + r)) * static_cast<uint64_t>(n_splits) + sp;
+                part_o[slot_out * 128u + d] = 0.0f;
+                if (d == 0u) {
+                    part_ml[slot_out * 2u] = -1e30f;
+                    part_ml[slot_out * 2u + 1u] = 0.0f;
+                }
+            }
+            return;
+        }
+
+        const __nv_bfloat16* q_base = q + (static_cast<uint64_t>(row_idx) * static_cast<uint64_t>(n_q) + qh0) * 128u;
+        uint32_t q_frag[8][4];
+        mg_cuda::gqa16_load_q_reg(q_base, gqa, lane, q_frag);
+
+        float m_run0 = -1e30f, m_run1 = -1e30f;
+        float l_run0 = 0.0f,   l_run1 = 0.0f;
+        float o_acc[16][4];
+        #pragma unroll
+        for (uint32_t dt = 0u; dt < 16u; ++dt) {
+            o_acc[dt][0] = 0.0f; o_acc[dt][1] = 0.0f;
+            o_acc[dt][2] = 0.0f; o_acc[dt][3] = 0.0f;
+        }
+
+        const uint32_t kv_len = s_end - s_start;
+        const uint32_t n_tiles = (kv_len + 15u) >> 4u;
+        const uint32_t w_iters = (n_tiles > warp) ? ((n_tiles - warp + 3u) >> 2u) : 0u;
+
+        uint4* kv_buf = s_kv + (warp * 2u) * 256u;
+        const uint32_t kv_smem_base = siphon_dsl::smem_addr(kv_buf);
+
+        const uint32_t tok_sub = lane >> 2u;
+        const uint32_t pair = lane & 3u;
+
+        auto dequant_tile = [&](const uint8_t* src_u8, const uint8_t* src_sc, uint32_t p0) {
+            #pragma unroll
+            for (uint32_t tg = 0u; tg < 2u; ++tg) {
+                const uint32_t r = tg * 8u + tok_sub;
+                const uint32_t p_idx = p0 + r;
+                const uint32_t r_swiz = r & 7u;
+                const uint32_t c0 = pair * 4u;
+                if (p_idx < s_end) {
+                    const uint64_t slot_h = (tok_base + static_cast<uint64_t>(p_idx)) * static_cast<uint64_t>(n_kv) + kvh;
+                    const uint4 wv = *reinterpret_cast<const uint4*>(src_u8 + slot_h * 64u + pair * 16u);
+                    const uint32_t sc_pair = static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(src_sc + slot_h * 8u + pair * 2u));
+                    uint32_t sc0, sc1;
+                    mg_cuda::e4m3x2_scale_pairs(sc_pair, sc0, sc1);
+                    const uint4 d0 = make_uint4(
+                        mg_cuda::e2m1x2_to_bf16x2_scaled(wv.x, sc0),
+                        mg_cuda::e2m1x2_to_bf16x2_scaled(wv.x >> 8u, sc0),
+                        mg_cuda::e2m1x2_to_bf16x2_scaled(wv.x >> 16u, sc0),
+                        mg_cuda::e2m1x2_to_bf16x2_scaled(wv.x >> 24u, sc0)
+                    );
+                    const uint4 d1 = make_uint4(
+                        mg_cuda::e2m1x2_to_bf16x2_scaled(wv.y, sc0),
+                        mg_cuda::e2m1x2_to_bf16x2_scaled(wv.y >> 8u, sc0),
+                        mg_cuda::e2m1x2_to_bf16x2_scaled(wv.y >> 16u, sc0),
+                        mg_cuda::e2m1x2_to_bf16x2_scaled(wv.y >> 24u, sc0)
+                    );
+                    const uint4 d2 = make_uint4(
+                        mg_cuda::e2m1x2_to_bf16x2_scaled(wv.z, sc1),
+                        mg_cuda::e2m1x2_to_bf16x2_scaled(wv.z >> 8u, sc1),
+                        mg_cuda::e2m1x2_to_bf16x2_scaled(wv.z >> 16u, sc1),
+                        mg_cuda::e2m1x2_to_bf16x2_scaled(wv.z >> 24u, sc1)
+                    );
+                    const uint4 d3 = make_uint4(
+                        mg_cuda::e2m1x2_to_bf16x2_scaled(wv.w, sc1),
+                        mg_cuda::e2m1x2_to_bf16x2_scaled(wv.w >> 8u, sc1),
+                        mg_cuda::e2m1x2_to_bf16x2_scaled(wv.w >> 16u, sc1),
+                        mg_cuda::e2m1x2_to_bf16x2_scaled(wv.w >> 24u, sc1)
+                    );
+                    kv_buf[r * 16u + ((c0 + 0u) ^ r_swiz)] = d0;
+                    kv_buf[r * 16u + ((c0 + 1u) ^ r_swiz)] = d1;
+                    kv_buf[r * 16u + ((c0 + 2u) ^ r_swiz)] = d2;
+                    kv_buf[r * 16u + ((c0 + 3u) ^ r_swiz)] = d3;
+                } else {
+                    const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+                    kv_buf[r * 16u + ((c0 + 0u) ^ r_swiz)] = z;
+                    kv_buf[r * 16u + ((c0 + 1u) ^ r_swiz)] = z;
+                    kv_buf[r * 16u + ((c0 + 2u) ^ r_swiz)] = z;
+                    kv_buf[r * 16u + ((c0 + 3u) ^ r_swiz)] = z;
+                }
+            }
+            __syncwarp();
+        };
+
+        for (uint32_t it = 0u; it < w_iters; ++it) {
+            const uint32_t p0 = s_start + (warp + it * 4u) * 16u;
+            const uint32_t valid_cnt = min(16u, s_end - p0);
+
+            dequant_tile(kv_k_u8, kv_k_sc, p0);
+            uint32_t p_frag[4];
+            mg_cuda::gqa16_qk_softmax_step(
+                q_frag, kv_smem_base, valid_cnt, scale,
+                m_run0, m_run1, l_run0, l_run1, o_acc, p_frag, lane
+            );
+            __syncwarp();
+
+            dequant_tile(kv_v_u8, kv_v_sc, p0);
+            mg_cuda::gqa16_pv_step(p_frag, kv_smem_base, o_acc, lane);
+            __syncwarp();
+        }
+
+        const uint32_t g = lane >> 2u;
+        const uint32_t lt = lane & 3u;
+        if (lt == 0u) {
+            s_m[warp][g]      = m_run0;
+            s_l[warp][g]      = l_run0;
+            s_m[warp][g + 8u] = m_run1;
+            s_l[warp][g + 8u] = l_run1;
+        }
+        __syncthreads();
+
+        float* s_o = reinterpret_cast<float*>(s_kv);
+        #pragma unroll
+        for (uint32_t dt = 0u; dt < 16u; ++dt) {
+            const uint32_t d = dt * 8u + 2u * lt;
+            const uint32_t base0 = (warp * 16u + g) * 128u + d;
+            const uint32_t base1 = (warp * 16u + g + 8u) * 128u + d;
+            s_o[base0 + 0u] = o_acc[dt][0];
+            s_o[base0 + 1u] = o_acc[dt][1];
+            s_o[base1 + 0u] = o_acc[dt][2];
+            s_o[base1 + 1u] = o_acc[dt][3];
+        }
+        __syncthreads();
+
+        const uint32_t d = tid;
+        for (uint32_t r = 0u; r < gqa; ++r) {
+            float m_tot = -1e30f;
+            #pragma unroll
+            for (uint32_t w = 0u; w < 4u; ++w) {
+                if (s_l[w][r] > 0.0f) m_tot = fmaxf(m_tot, s_m[w][r]);
+            }
+            float o_tot = 0.0f;
+            float l_tot = 0.0f;
+            #pragma unroll
+            for (uint32_t w = 0u; w < 4u; ++w) {
+                const float lw = s_l[w][r];
+                if (lw > 0.0f) {
+                    const float ws = __expf(s_m[w][r] - m_tot);
+                    o_tot = fmaf(s_o[(w * 16u + r) * 128u + d], ws, o_tot);
+                    l_tot = fmaf(lw, ws, l_tot);
+                }
+            }
+            const uint64_t slot_out = (static_cast<uint64_t>(row_idx) * static_cast<uint64_t>(n_q) + (qh0 + r)) * static_cast<uint64_t>(n_splits) + sp;
+            part_o[slot_out * 128u + d] = o_tot;
+            if (d == 0u) {
+                part_ml[slot_out * 2u] = m_tot;
+                part_ml[slot_out * 2u + 1u] = l_tot;
+            }
+        }
+        return;
+    }
+
+    // Fallback for head_dim == 128 && gqa > 16
+    const uint32_t blk = lane >> 2u;
+    const uint32_t byte_off = lane * 2u;
+    for (uint32_t r = warp; r < gqa; r += 4u) {
+        const uint32_t qh = qh0 + r;
+        const uint64_t q_off = (static_cast<uint64_t>(row_idx) * static_cast<uint64_t>(n_q) + qh) * static_cast<uint64_t>(head_dim) + lane * 4u;
+        const uint2 q_raw = *reinterpret_cast<const uint2*>(q + q_off);
+        const float q0 = siphon_dsl::bf16_lo(q_raw.x) * scale;
+        const float q1 = siphon_dsl::bf16_hi(q_raw.x) * scale;
+        const float q2 = siphon_dsl::bf16_lo(q_raw.y) * scale;
+        const float q3 = siphon_dsl::bf16_hi(q_raw.y) * scale;
+        float m_run = -1e30f, l_run = 0.0f;
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+        for (uint32_t p_idx = s_start; p_idx < s_end; ++p_idx) {
+            const uint64_t slot_h = (tok_base + static_cast<uint64_t>(p_idx)) * static_cast<uint64_t>(n_kv) + kvh;
+            const float k_sc = siphon_dsl::e4m3_to_f32(kv_k_sc[slot_h * 8u + blk]);
+            const uint16_t kb = *reinterpret_cast<const uint16_t*>(kv_k_u8 + slot_h * 64u + byte_off);
+            const float2 k01 = siphon_dsl::e2m1x2_to_float2(kb & 0xFFu);
+            const float2 k23 = siphon_dsl::e2m1x2_to_float2(kb >> 8u);
+            const float v_sc = siphon_dsl::e4m3_to_f32(kv_v_sc[slot_h * 8u + blk]);
+            const uint16_t vb = *reinterpret_cast<const uint16_t*>(kv_v_u8 + slot_h * 64u + byte_off);
+            const float2 v01 = siphon_dsl::e2m1x2_to_float2(vb & 0xFFu);
+            const float2 v23 = siphon_dsl::e2m1x2_to_float2(vb >> 8u);
+            const float dot = (fmaf(q0, k01.x, fmaf(q1, k01.y, fmaf(q2, k23.x, q3 * k23.y)))) * k_sc;
+            const float score = mg_cuda::warp_sum_f32(dot);
+            const float m_new = fmaxf(m_run, score);
+            const float alpha = __expf(m_run - m_new);
+            const float pw = __expf(score - m_new);
+            const float pv = pw * v_sc;
+            o0 = fmaf(pv, v01.x, o0 * alpha);
+            o1 = fmaf(pv, v01.y, o1 * alpha);
+            o2 = fmaf(pv, v23.x, o2 * alpha);
+            o3 = fmaf(pv, v23.y, o3 * alpha);
+            l_run = fmaf(l_run, alpha, pw);
+            m_run = m_new;
+        }
+        const uint64_t slot_out = (static_cast<uint64_t>(row_idx) * static_cast<uint64_t>(n_q) + qh) * static_cast<uint64_t>(n_splits) + sp;
+        *reinterpret_cast<float4*>(part_o + slot_out * static_cast<uint64_t>(head_dim) + lane * 4u) = make_float4(o0, o1, o2, o3);
+        if (lane == 0u) {
+            part_ml[slot_out * 2u] = m_run;
+            part_ml[slot_out * 2u + 1u] = l_run;
+        }
+    }
+}
+
+} // namespace mg_cuda"#;
+}
+
+#[doc("Parameterless QK-RMSNorm + optional half-split RoPE + BF16 KV cache append (linear or SWA ring).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel mg_qk_norm_rope_kv_append_bf16(
+    state q: bf16,
+    state k: bf16,
+    act v: bf16,
+    out kv_k: bf16,
+    out kv_v: bf16,
+    param pos0: u32,
+    param n_toks: u32,
+    param n_q: u32,
+    param n_kv: u32,
+    param head_dim: u32,
+    param eps: f32,
+    param rope_theta: f32,
+    param use_rope: u32,
+    param kv_cap: u32,
+    param is_ring: u32,
+) {
+    uses mg_common, mg_attn;
+
+    schedule {
+        threads: 64,
+        tile: (1, 1, 64),
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
+        body r#"    // grid = (n_q + n_kv, n_toks, 1); 64 threads = head_dim / 2
+    const uint32_t h_idx = blockIdx.x;
+    const uint32_t t = blockIdx.y;
+    if (t >= n_toks || h_idx >= n_q + n_kv) return;
+    __shared__ float s_w[2];
+    mg_cuda::qk_norm_rope_kv_append_bf16_impl(
+        q, k, v, kv_k, kv_v, h_idx, t, pos0 + t, 0ull,
+        n_q, n_kv, head_dim, eps, rope_theta, use_rope, kv_cap, is_ring, s_w
+    );"#;
+    }
+
+    intrinsic metal {
+        body r#"    uint h_idx = tgid.x;
+    uint t = tgid.y;
+    if (t >= p.n_toks || h_idx >= p.n_q + p.n_kv) return;
+    threadgroup float s_sg[2];
+    mg_metal::qk_norm_rope_kv_append_bf16_impl(
+        q, k, v, kv_k, kv_v, h_idx, t, p.pos0 + t, 0ul, tid,
+        p.n_q, p.n_kv, p.head_dim, p.eps, p.rope_theta, p.use_rope, p.kv_cap, p.is_ring, s_sg
+    );"#;
+    }
+}
+
+#[doc("Parameterless QK-RMSNorm + unit-scale NVFP4 global NoPE KV append (block_size=16, global_scale=1.0).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel mg_qk_norm_kv_append_nvfp4(
+    state q: bf16,
+    state k: bf16,
+    act v: bf16,
+    out kv_k_u8: u8,
+    out kv_k_sc: u8,
+    out kv_v_u8: u8,
+    out kv_v_sc: u8,
+    param pos0: u32,
+    param n_toks: u32,
+    param n_q: u32,
+    param n_kv: u32,
+    param head_dim: u32,
+    param eps: f32,
+) {
+    uses mg_common, mg_attn;
+
+    schedule {
+        threads: 128,
+        tile: (1, 1, 128),
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
+        body r#"    // grid = (n_q + n_kv, n_toks, 1); 128 threads = head_dim
+    const uint32_t h_idx = blockIdx.x;
+    const uint32_t t = blockIdx.y;
+    if (t >= n_toks || h_idx >= n_q + n_kv || threadIdx.x >= head_dim) return;
+    __shared__ float s_w[4];
+    __shared__ float s_buf[128];
+    __shared__ float s_vbuf[128];
+    mg_cuda::qk_norm_kv_append_nvfp4_impl(
+        q, k, v, kv_k_u8, kv_k_sc, kv_v_u8, kv_v_sc,
+        h_idx, t, static_cast<uint64_t>(pos0 + t),
+        n_q, n_kv, head_dim, eps, s_w, s_buf, s_vbuf
+    );"#;
+    }
+
+    intrinsic metal {
+        body r#"    uint h_idx = tgid.x;
+    uint t = tgid.y;
+    if (t >= p.n_toks || h_idx >= p.n_q + p.n_kv || tid >= p.head_dim) return;
+    threadgroup float s_sg[4];
+    threadgroup float s_buf[128];
+    threadgroup float s_vbuf[128];
+    mg_metal::qk_norm_kv_append_nvfp4_impl(
+        q, k, v, kv_k_u8, kv_k_sc, kv_v_u8, kv_v_sc,
+        h_idx, t, ulong(p.pos0 + t), tid,
+        p.n_q, p.n_kv, p.head_dim, p.eps, s_sg, s_buf, s_vbuf
+    );"#;
+    }
+}
+
+#[doc("Causal GQA attention over BF16 KV cache (CUDA: 4-warp 16-Q-head BF16 Tensor Core FlashAttention; grid=(n_kv,n_toks,1), block=128).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel mg_gqa_attn_bf16(
+    act q: bf16,
+    act kv_k: bf16,
+    act kv_v: bf16,
+    act gate: bf16,
+    out out_y: bf16,
+    param pos0: u32,
+    param n_toks: u32,
+    param n_q: u32,
+    param n_kv: u32,
+    param head_dim: u32,
+    param scale: f32,
+    param window: u32,
+    param kv_cap: u32,
+    param is_ring: u32,
+    param use_gate: u32,
+) {
+    uses mg_common, mg_attn;
+
+    schedule {
+        threads: 128,
+        tile: (1, 1, 128),
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
+        body r#"    // grid = (n_kv, n_toks, 1), block = (128, 1, 1) (4 warps).
+    // Fast GQA-grouped Tensor Core path for head_dim == 128 && gqa <= 16 (Muse Glimmer: n_q=32, n_kv=2, gqa=16).
+    const uint32_t kvh = blockIdx.x;
+    const uint32_t t = blockIdx.y;
+    if (kvh >= n_kv || t >= n_toks) return;
+
+    // 32 KB dual-use SMEM: during KV loop holds 4 warps x 2 buffers x [16, 128] bf16; during merge holds [4, 16, 128] f32.
+    __shared__ __align__(128) uint4 s_kv[4u * 2u * 256u];
+    __shared__ float s_m[4u][16u];
+    __shared__ float s_l[4u][16u];
+
+    mg_cuda::gqa_attn_bf16_impl(
+        q, kv_k, kv_v, gate, out_y, kvh, t, pos0 + t,
+        n_q, n_kv, head_dim, scale, window, kv_cap, is_ring, use_gate,
+        s_kv, s_m, s_l
+    );"#;
+    }
+
+    intrinsic metal {
+        body r#"    uint qh = tgid.x;
+    uint t = tgid.y;
+    if (qh >= p.n_q || t >= p.n_toks) return;
+    mg_metal::gqa_attn_bf16_impl(
+        q, kv_k, kv_v, gate, out_y, qh, t, p.pos0 + t, lane,
+        p.n_q, p.n_kv, p.head_dim, p.scale, p.window, p.kv_cap, p.is_ring, p.use_gate
+    );"#;
+    }
+}
+
+#[doc("Split-K causal GQA attention over unit-scale NVFP4 global NoPE KV cache (CUDA: 4-warp 16-Q-head TC FlashDecoding; grid=(n_kv,n_toks,n_splits), block=128).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel mg_gqa_attn_nvfp4_splitk(
+    act q: bf16,
+    act kv_k_u8: u8,
+    act kv_k_sc: u8,
+    act kv_v_u8: u8,
+    act kv_v_sc: u8,
+    out part_o: f32,
+    out part_ml: f32,
+    param pos0: u32,
+    param n_toks: u32,
+    param n_q: u32,
+    param n_kv: u32,
+    param head_dim: u32,
+    param scale: f32,
+    param n_splits: u32,
+) {
+    uses mg_common, mg_attn;
+
+    schedule {
+        threads: 128,
+        tile: (1, 1, 128),
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
+        body r#"    // grid = (n_kv, n_toks, n_splits), block = (128, 1, 1) (4 warps).
+    // Dequantizes each NVFP4 KV token ONCE for all 16 Q heads, then runs mma.m16n8k16 FlashDecoding!
+    const uint32_t kvh = blockIdx.x;
+    const uint32_t t = blockIdx.y;
+    const uint32_t sp = blockIdx.z;
+    if (kvh >= n_kv || t >= n_toks || sp >= n_splits) return;
+
+    // 32 KB dual-use SMEM: 4 warps x 2 tiles x [16, 128] bf16 (or [4, 16, 128] f32 during merge).
+    __shared__ __align__(128) uint4 s_kv[4u * 2u * 256u];
+    __shared__ float s_m[4u][16u];
+    __shared__ float s_l[4u][16u];
+
+    mg_cuda::gqa_attn_nvfp4_splitk_impl(
+        q, kv_k_u8, kv_k_sc, kv_v_u8, kv_v_sc, part_o, part_ml,
+        kvh, t, sp, pos0 + t + 1u, 0ull,
+        n_q, n_kv, head_dim, scale, n_splits, s_kv, s_m, s_l
+    );"#;
+    }
+
+    intrinsic metal {
+        body r#"    uint qh = tgid.x;
+    uint t = tgid.y;
+    uint sp = tgid.z;
+    if (qh >= p.n_q || t >= p.n_toks || sp >= p.n_splits) return;
+    mg_metal::gqa_attn_nvfp4_splitk_impl(
+        q, kv_k_u8, kv_k_sc, kv_v_u8, kv_v_sc, part_o, part_ml,
+        qh, t, sp, p.pos0 + t + 1u, 0ul, lane,
+        p.n_q, p.n_kv, p.head_dim, p.scale, p.n_splits
+    );"#;
+    }
+}
+
+#[doc("Split-K GQA attention reduction with optional sigmoid output gating.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel mg_gqa_attn_splitk_reduce(
+    act part_o: f32,
+    act part_ml: f32,
+    act gate: bf16,
+    out out_y: bf16,
+    param n_toks: u32,
+    param n_q: u32,
+    param head_dim: u32,
+    param n_splits: u32,
+    param use_gate: u32,
+) {
+    uses mg_common;
+
+    schedule {
+        threads: 128,
+        tile: (1, 1, 128),
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
+        body r#"    const uint32_t qh = blockIdx.x;
+    const uint32_t t = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    if (qh >= n_q || t >= n_toks || tid >= head_dim) return;
+
+    const uint64_t base_slot = (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_q) + qh) * static_cast<uint64_t>(n_splits);
+    float m_max = -1e30f;
+    for (uint32_t sp = 0u; sp < n_splits; ++sp) {
+        const float l_sp = part_ml[(base_slot + sp) * 2u + 1u];
+        if (l_sp > 0.0f) {
+            m_max = fmaxf(m_max, part_ml[(base_slot + sp) * 2u]);
+        }
+    }
+    float o_tot = 0.0f;
+    float l_tot = 0.0f;
+    for (uint32_t sp = 0u; sp < n_splits; ++sp) {
+        const float l_sp = part_ml[(base_slot + sp) * 2u + 1u];
+        if (l_sp > 0.0f) {
+            const float m_sp = part_ml[(base_slot + sp) * 2u];
+            const float w = __expf(m_sp - m_max);
+            o_tot += part_o[(base_slot + sp) * static_cast<uint64_t>(head_dim) + tid] * w;
+            l_tot += l_sp * w;
+        }
+    }
+    const uint64_t q_off = (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_q) + qh) * static_cast<uint64_t>(head_dim);
+    float res = (l_tot > 0.0f) ? (o_tot / l_tot) : 0.0f;
+    if (use_gate != 0u) {
+        res *= mg_cuda::fast_sigmoid(__bfloat162float(gate[q_off + tid]));
+    }
+    out_y[q_off + tid] = __float2bfloat16_rn(res);"#;
+    }
+
+    intrinsic metal {
+        body r#"    uint qh = tgid.x;
+    uint t = tgid.y;
+    if (qh >= p.n_q || t >= p.n_toks || tid >= p.head_dim) return;
+
+    ulong base_slot = (ulong(t) * ulong(p.n_q) + ulong(qh)) * ulong(p.n_splits);
+    float m_max = -1e30f;
+    for (uint sp = 0u; sp < p.n_splits; ++sp) {
+        float l_sp = part_ml[(base_slot + ulong(sp)) * 2ul + 1ul];
+        if (l_sp > 0.0f) m_max = max(m_max, part_ml[(base_slot + ulong(sp)) * 2ul]);
+    }
+    float o_tot = 0.0f;
+    float l_tot = 0.0f;
+    for (uint sp = 0u; sp < p.n_splits; ++sp) {
+        float l_sp = part_ml[(base_slot + ulong(sp)) * 2ul + 1ul];
+        if (l_sp > 0.0f) {
+            float m_sp = part_ml[(base_slot + ulong(sp)) * 2ul];
+            float w = exp(m_sp - m_max);
+            o_tot += part_o[(base_slot + ulong(sp)) * ulong(p.head_dim) + tid] * w;
+            l_tot += l_sp * w;
+        }
+    }
+    ulong q_off = (ulong(t) * ulong(p.n_q) + ulong(qh)) * ulong(p.head_dim);
+    float res = (l_tot > 0.0f) ? (o_tot / l_tot) : 0.0f;
+    if (p.use_gate != 0u) {
+        res *= mg_metal::fast_sigmoid(float(gate[q_off + tid]));
+    }
+    out_y[q_off + tid] = bfloat(res);"#;
+    }
+}
+
+#[doc("Batched multi-stream parameterless QK-RMSNorm + optional half-split RoPE + BF16 KV cache append (supports kv_cap != window, per-slot stride).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel mg_qk_norm_rope_kv_append_bf16_batched(
+    state q: bf16,
+    state k: bf16,
+    act v: bf16,
+    out kv_k: bf16,
+    out kv_v: bf16,
+    meta pos_ids: u32,
+    param batch: u32,
+    param n_q: u32,
+    param n_kv: u32,
+    param head_dim: u32,
+    param eps: f32,
+    param rope_theta: f32,
+    param use_rope: u32,
+    param kv_cap: u32,
+    param is_ring: u32,
+    param slot_kv_stride: u32,
+) {
+    uses mg_common, mg_attn;
+
+    schedule {
+        threads: 64,
+        tile: (1, 1, 64),
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
+        body r#"    // grid = (n_q + n_kv, batch, 1); 64 threads = head_dim / 2
+    const uint32_t h_idx = blockIdx.x;
+    const uint32_t b = blockIdx.y;
+    if (b >= batch || h_idx >= n_q + n_kv) return;
+    __shared__ float s_w[2];
+    mg_cuda::qk_norm_rope_kv_append_bf16_impl(
+        q, k, v, kv_k, kv_v, h_idx, b, pos_ids[b],
+        static_cast<uint64_t>(b) * static_cast<uint64_t>(slot_kv_stride),
+        n_q, n_kv, head_dim, eps, rope_theta, use_rope, kv_cap, is_ring, s_w
+    );"#;
+    }
+
+    intrinsic metal {
+        body r#"    uint h_idx = tgid.x;
+    uint b = tgid.y;
+    if (b >= p.batch || h_idx >= p.n_q + p.n_kv) return;
+    threadgroup float s_sg[2];
+    mg_metal::qk_norm_rope_kv_append_bf16_impl(
+        q, k, v, kv_k, kv_v, h_idx, b, pos_ids[b],
+        ulong(b) * ulong(p.slot_kv_stride), tid,
+        p.n_q, p.n_kv, p.head_dim, p.eps, p.rope_theta, p.use_rope, p.kv_cap, p.is_ring, s_sg
+    );"#;
+    }
+}
+
+#[doc("Batched multi-stream parameterless QK-RMSNorm + unit-scale NVFP4 global NoPE KV append at slot_tok_offsets[b] + pos_ids[b].")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel mg_qk_norm_kv_append_nvfp4_batched(
+    state q: bf16,
+    state k: bf16,
+    act v: bf16,
+    out kv_k_u8: u8,
+    out kv_k_sc: u8,
+    out kv_v_u8: u8,
+    out kv_v_sc: u8,
+    meta pos_ids: u32,
+    meta slot_tok_offsets: u32,
+    param batch: u32,
+    param n_q: u32,
+    param n_kv: u32,
+    param head_dim: u32,
+    param eps: f32,
+) {
+    uses mg_common, mg_attn;
+
+    schedule {
+        threads: 128,
+        tile: (1, 1, 128),
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
+        body r#"    // grid = (n_q + n_kv, batch, 1); 128 threads = head_dim
+    const uint32_t h_idx = blockIdx.x;
+    const uint32_t b = blockIdx.y;
+    if (b >= batch || h_idx >= n_q + n_kv || threadIdx.x >= head_dim) return;
+    __shared__ float s_w[4];
+    __shared__ float s_buf[128];
+    __shared__ float s_vbuf[128];
+    mg_cuda::qk_norm_kv_append_nvfp4_impl(
+        q, k, v, kv_k_u8, kv_k_sc, kv_v_u8, kv_v_sc,
+        h_idx, b, static_cast<uint64_t>(slot_tok_offsets[b]) + static_cast<uint64_t>(pos_ids[b]),
+        n_q, n_kv, head_dim, eps, s_w, s_buf, s_vbuf
+    );"#;
+    }
+
+    intrinsic metal {
+        body r#"    uint h_idx = tgid.x;
+    uint b = tgid.y;
+    if (b >= p.batch || h_idx >= p.n_q + p.n_kv || tid >= p.head_dim) return;
+    threadgroup float s_sg[4];
+    threadgroup float s_buf[128];
+    threadgroup float s_vbuf[128];
+    mg_metal::qk_norm_kv_append_nvfp4_impl(
+        q, k, v, kv_k_u8, kv_k_sc, kv_v_u8, kv_v_sc,
+        h_idx, b, ulong(slot_tok_offsets[b]) + ulong(pos_ids[b]), tid,
+        p.n_q, p.n_kv, p.head_dim, p.eps, s_sg, s_buf, s_vbuf
+    );"#;
+    }
+}
+
+#[doc("Batched multi-stream causal GQA attention over BF16 KV cache (supports kv_cap != window; CUDA: 4-warp 16-Q-head TC; grid=(n_kv,batch,1), block=128).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel mg_gqa_attn_bf16_batched(
+    act q: bf16,
+    act kv_k: bf16,
+    act kv_v: bf16,
+    act gate: bf16,
+    out out_y: bf16,
+    meta pos_ids: u32,
+    param batch: u32,
+    param n_q: u32,
+    param n_kv: u32,
+    param head_dim: u32,
+    param scale: f32,
+    param window: u32,
+    param kv_cap: u32,
+    param is_ring: u32,
+    param use_gate: u32,
+    param slot_kv_stride: u32,
+) {
+    uses mg_common, mg_attn;
+
+    schedule {
+        threads: 128,
+        tile: (1, 1, 128),
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
+        body r#"    // grid = (n_kv, batch, 1), block = (128, 1, 1) (4 warps).
+    // Slot b attends over [start_pos, q_pos + 1) in kv_k/kv_v + b * slot_kv_stride, indexing (p_idx % kv_cap) when is_ring != 0.
+    const uint32_t kvh = blockIdx.x;
+    const uint32_t b = blockIdx.y;
+    if (kvh >= n_kv || b >= batch) return;
+
+    const uint64_t slot_base = static_cast<uint64_t>(b) * static_cast<uint64_t>(slot_kv_stride);
+    __shared__ __align__(128) uint4 s_kv[4u * 2u * 256u];
+    __shared__ float s_m[4u][16u];
+    __shared__ float s_l[4u][16u];
+
+    mg_cuda::gqa_attn_bf16_impl(
+        q, kv_k + slot_base, kv_v + slot_base, gate, out_y, kvh, b, pos_ids[b],
+        n_q, n_kv, head_dim, scale, window, kv_cap, is_ring, use_gate,
+        s_kv, s_m, s_l
+    );"#;
+    }
+
+    intrinsic metal {
+        body r#"    uint qh = tgid.x;
+    uint b = tgid.y;
+    if (qh >= p.n_q || b >= p.batch) return;
+    ulong slot_base = ulong(b) * ulong(p.slot_kv_stride);
+    mg_metal::gqa_attn_bf16_impl(
+        q, kv_k + slot_base, kv_v + slot_base, gate, out_y, qh, b, pos_ids[b], lane,
+        p.n_q, p.n_kv, p.head_dim, p.scale, p.window, p.kv_cap, p.is_ring, p.use_gate
+    );"#;
+    }
+}
+
+#[doc("Batched multi-stream Split-K causal GQA attention over unit-scale NVFP4 global NoPE KV cache (CUDA: grid=(n_kv,batch,n_splits), block=128; pairs with mg_gqa_attn_splitk_reduce with n_toks=batch).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel mg_gqa_attn_nvfp4_splitk_batched(
+    act q: bf16,
+    act kv_k_u8: u8,
+    act kv_k_sc: u8,
+    act kv_v_u8: u8,
+    act kv_v_sc: u8,
+    out part_o: f32,
+    out part_ml: f32,
+    meta pos_ids: u32,
+    meta slot_tok_offsets: u32,
+    param batch: u32,
+    param n_q: u32,
+    param n_kv: u32,
+    param head_dim: u32,
+    param scale: f32,
+    param n_splits: u32,
+) {
+    uses mg_common, mg_attn;
+
+    schedule {
+        threads: 128,
+        tile: (1, 1, 128),
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
+        body r#"    // grid = (n_kv, batch, n_splits), block = (128, 1, 1) (4 warps).
+    // Slot b attends over [slot_tok_offsets[b], slot_tok_offsets[b] + pos_ids[b] + 1) and writes partial
+    // (o, m, l) at slot_out = (b * n_q + qh) * n_splits + sp so mg_gqa_attn_splitk_reduce works with n_toks = batch.
+    const uint32_t kvh = blockIdx.x;
+    const uint32_t b = blockIdx.y;
+    const uint32_t sp = blockIdx.z;
+    if (kvh >= n_kv || b >= batch || sp >= n_splits) return;
+
+    __shared__ __align__(128) uint4 s_kv[4u * 2u * 256u];
+    __shared__ float s_m[4u][16u];
+    __shared__ float s_l[4u][16u];
+
+    mg_cuda::gqa_attn_nvfp4_splitk_impl(
+        q, kv_k_u8, kv_k_sc, kv_v_u8, kv_v_sc, part_o, part_ml,
+        kvh, b, sp, pos_ids[b] + 1u, static_cast<uint64_t>(slot_tok_offsets[b]),
+        n_q, n_kv, head_dim, scale, n_splits, s_kv, s_m, s_l
+    );"#;
+    }
+
+    intrinsic metal {
+        body r#"    uint qh = tgid.x;
+    uint b = tgid.y;
+    uint sp = tgid.z;
+    if (qh >= p.n_q || b >= p.batch || sp >= p.n_splits) return;
+    mg_metal::gqa_attn_nvfp4_splitk_impl(
+        q, kv_k_u8, kv_k_sc, kv_v_u8, kv_v_sc, part_o, part_ml,
+        qh, b, sp, pos_ids[b] + 1u, ulong(slot_tok_offsets[b]), lane,
+        p.n_q, p.n_kv, p.head_dim, p.scale, p.n_splits
+    );"#;
+    }
+}

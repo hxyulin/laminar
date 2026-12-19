@@ -1,6 +1,7 @@
 //! Per-command CLI submodules and shared `.lam` / stdlib / recipe loaders.
 
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
 };
@@ -10,7 +11,9 @@ use clap::{Arg, ValueHint, value_parser};
 use laminar_core::{
     RecipeSet, TargetSpec,
     dsl::{KernelBody, KernelProgram, KernelStdlib, TargetArch},
-    lang::{LamModule, parse_lam_module_with_file, parse_lam_with_file, typecheck_module},
+    lang::{
+        LamModule, PreludeDef, parse_lam_module_unresolved, resolve_lam_preludes, typecheck_module,
+    },
 };
 
 pub(crate) mod audit_jit;
@@ -53,11 +56,130 @@ pub(crate) fn load_stdlib(extra_dir: Option<&Path>) -> anyhow::Result<KernelStdl
     Ok(stdlib)
 }
 
+fn collect_unresolved_prelude_names(
+    modules: &[LamModule],
+    known_preludes: &[PreludeDef],
+) -> BTreeSet<String> {
+    let mut known: BTreeSet<&str> = known_preludes.iter().map(|p| p.name.as_str()).collect();
+    for m in modules {
+        for p in &m.preludes {
+            known.insert(p.name.as_str());
+        }
+    }
+    let mut missing = BTreeSet::new();
+    for m in modules {
+        for k in &m.kernels {
+            if let KernelBody::Custom(custom) = &k.body {
+                for pname in &custom.uses_preludes {
+                    if !known.contains(pname.as_str()) {
+                        missing.insert(pname.clone());
+                    }
+                }
+            }
+        }
+    }
+    missing
+}
+
+fn file_declares_any_prelude(src: &str, wanted: &BTreeSet<String>) -> bool {
+    for line in src.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("prelude ") {
+            let mut parts = rest.split_whitespace();
+            let _backend = parts.next();
+            if let Some(raw_name) = parts.next() {
+                let name: String = raw_name
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if wanted.contains(&name) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Discovers preludes from sibling `*_common.lam` (and any other sibling `*.lam` defining a
+/// requested prelude name) in the parent directories of `paths`.
+pub(crate) fn discover_sibling_preludes(
+    paths: &[PathBuf],
+    missing: &BTreeSet<String>,
+) -> anyhow::Result<Vec<PreludeDef>> {
+    if missing.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut seen_paths: BTreeSet<PathBuf> = paths.iter().cloned().collect();
+    let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for p in paths {
+        if let Some(parent) = p.parent() {
+            let dir = if parent.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                parent.to_path_buf()
+            };
+            dirs.insert(dir);
+        }
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let candidate = entry.path();
+            if candidate.is_file()
+                && candidate
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("lam"))
+                && !seen_paths.contains(&candidate)
+            {
+                candidates.push(candidate);
+            }
+        }
+    }
+    // Check `*_common.lam` files first, then lexical order.
+    candidates.sort_by(|a, b| {
+        let a_common = a
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.ends_with("_common.lam"));
+        let b_common = b
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.ends_with("_common.lam"));
+        b_common.cmp(&a_common).then_with(|| a.cmp(b))
+    });
+
+    let mut found = Vec::new();
+    let mut remaining = missing.clone();
+    for candidate in candidates {
+        if remaining.is_empty() {
+            break;
+        }
+        seen_paths.insert(candidate.clone());
+        let Ok(text) = fs::read_to_string(&candidate) else {
+            continue;
+        };
+        if !file_declares_any_prelude(&text, &remaining) {
+            continue;
+        }
+        let parsed = parse_lam_module_unresolved(&text, Some(&candidate.display().to_string()))
+            .map_err(|err| anyhow::anyhow!("{}:{err}", candidate.display()))?;
+        for def in parsed.preludes {
+            if missing.contains(&def.name) {
+                remaining.remove(&def.name);
+                found.push(def);
+            }
+        }
+    }
+    Ok(found)
+}
+
 pub(crate) fn parse_lam_file(path: &Path) -> anyhow::Result<Vec<KernelProgram>> {
-    let text = fs::read_to_string(path)
-        .with_context(|| format!("reading .lam source from {}", path.display()))?;
-    parse_lam_with_file(&text, &path.display().to_string())
-        .map_err(|err| anyhow::anyhow!("{}:{err}", path.display()))
+    Ok(parse_lam_module_file(path)?.kernels)
 }
 
 pub(crate) fn load_program(
@@ -130,8 +252,37 @@ pub(crate) fn load_recipe_context(
 pub(crate) fn parse_lam_module_file(path: &Path) -> anyhow::Result<LamModule> {
     let text = fs::read_to_string(path)
         .with_context(|| format!("reading .lam source from {}", path.display()))?;
-    parse_lam_module_with_file(&text, &path.display().to_string())
-        .map_err(|err| anyhow::anyhow!("{}:{err}", path.display()))
+    let mut module = parse_lam_module_unresolved(&text, Some(&path.display().to_string()))
+        .map_err(|err| anyhow::anyhow!("{}:{err}", path.display()))?;
+    let missing = collect_unresolved_prelude_names(std::slice::from_ref(&module), &[]);
+    let extra = discover_sibling_preludes(&[path.to_path_buf()], &missing)?;
+    resolve_lam_preludes(&mut module, &extra)
+        .map_err(|err| anyhow::anyhow!("{}:{err}", path.display()))?;
+    Ok(module)
+}
+
+/// Parses multiple `.lam` files while sharing top-level `prelude` blocks across all files
+/// (and falling back to sibling `*_common.lam` discovery for any remaining external preludes).
+pub(crate) fn parse_lam_module_files(files: &[PathBuf]) -> anyhow::Result<Vec<LamModule>> {
+    let mut modules = Vec::with_capacity(files.len());
+    let mut all_preludes = Vec::new();
+    for path in files {
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("reading .lam source from {}", path.display()))?;
+        let parsed = parse_lam_module_unresolved(&text, Some(&path.display().to_string()))
+            .map_err(|err| anyhow::anyhow!("{}:{err}", path.display()))?;
+        all_preludes.extend(parsed.preludes.iter().cloned());
+        modules.push(parsed);
+    }
+    let missing = collect_unresolved_prelude_names(&modules, &all_preludes);
+    if !missing.is_empty() {
+        all_preludes.extend(discover_sibling_preludes(files, &missing)?);
+    }
+    for (path, module) in files.iter().zip(&mut modules) {
+        resolve_lam_preludes(module, &all_preludes)
+            .map_err(|err| anyhow::anyhow!("{}:{err}", path.display()))?;
+    }
+    Ok(modules)
 }
 
 pub(crate) fn parse_lam_modules(
@@ -144,8 +295,7 @@ pub(crate) fn parse_lam_modules(
         kernels: Vec::new(),
         graphs: Vec::new(),
     };
-    for path in files {
-        let mut parsed = parse_lam_module_file(path)?;
+    for mut parsed in parse_lam_module_files(files)? {
         merged.preludes.append(&mut parsed.preludes);
         merged.kernels.append(&mut parsed.kernels);
         merged.graphs.append(&mut parsed.graphs);

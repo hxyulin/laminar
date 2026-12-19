@@ -15,11 +15,12 @@ use laminar_core::{
     dsl::{KernelStdlib, TargetArch},
     graph,
     lang::{
-        LamModule, format_lam_module, lower_checked_graph_to_ir, parse_lam_module, typecheck_module,
+        LamModule, format_lam_module, lower_checked_graph_to_ir, parse_lam_module_unresolved,
+        typecheck_module,
     },
 };
 
-use super::{load_program, load_recipe_context, parse_lam_module_file, parse_lam_modules};
+use super::{load_program, load_recipe_context, parse_lam_module_files, parse_lam_modules};
 
 pub(crate) fn recipes_command() -> Command {
     Command::new("recipes")
@@ -187,10 +188,19 @@ pub(crate) fn run_check(
     specs: &[String],
     arch: Option<TargetArch>,
 ) -> anyhow::Result<()> {
+    let file_paths: Vec<PathBuf> = specs
+        .iter()
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .collect();
+    let mut parsed_files = parse_lam_module_files(&file_paths)?.into_iter();
+
     for spec in specs {
         let path = Path::new(spec);
         let module = if path.is_file() {
-            let parsed = parse_lam_module_file(path)?;
+            let parsed = parsed_files
+                .next()
+                .expect("parsed_files matches file specs");
             ensure!(
                 !parsed.kernels.is_empty() || !parsed.graphs.is_empty(),
                 "{}: file contains no `kernel` or `graph` definitions",
@@ -201,6 +211,12 @@ pub(crate) fn run_check(
             LamModule {
                 preludes: Vec::new(),
                 kernels: vec![prog.clone()],
+                graphs: Vec::new(),
+            }
+        } else if let Some(prog) = laminar_core::dsl::embedded_program(spec) {
+            LamModule {
+                preludes: Vec::new(),
+                kernels: vec![prog],
                 graphs: Vec::new(),
             }
         } else {
@@ -279,7 +295,7 @@ pub(crate) fn run_fmt(files: &[PathBuf], write: bool, check: bool) -> anyhow::Re
     for path in files {
         let original = fs::read_to_string(path)
             .with_context(|| format!("reading .lam source from {}", path.display()))?;
-        let module = parse_lam_module(&original)
+        let module = parse_lam_module_unresolved(&original, Some(&path.display().to_string()))
             .map_err(|err| anyhow::anyhow!("{}:{err}", path.display()))?;
         let formatted = format_lam_module(&module);
         if check {

@@ -2,7 +2,7 @@
 //! autotuning, and lowering `.lam` Tile-Schedule DSL kernels and planning fused
 //! `ModelGraph` activation arenas.
 
-use std::{fs, path::PathBuf, process::ExitCode};
+use std::{path::PathBuf, process::ExitCode};
 
 use clap::{Arg, ArgAction, Command, ValueHint, parser::ValueSource, value_parser};
 use laminar_core::{TargetSpec, codegen_rust::HostCodegenTarget, dsl::TargetArch, graph};
@@ -705,14 +705,7 @@ fn main() -> ExitCode {
                 policy.allow_abi_frame = false;
             }
             for lam_path in &lam_files {
-                let raw = match fs::read_to_string(lam_path) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        eprintln!("error: failed to read --lam {}: {err}", lam_path.display());
-                        return ExitCode::FAILURE;
-                    }
-                };
-                let progs = match laminar_core::lang::parse_lam(&raw) {
+                let progs = match commands::parse_lam_file(lam_path) {
                     Ok(p) => p,
                     Err(err) => {
                         eprintln!(
@@ -931,6 +924,8 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use crate::commands::load_program;
     use laminar_core::dsl::{KernelStdlib, LaminarManifest};
@@ -1595,5 +1590,95 @@ kernel demo_tunable {
         )
         .expect("Metal jit should succeed for metal_decode stdlib kernel");
         assert!(dir.path().join("siphon_rmsnorm_f32.metal").is_file());
+    }
+
+    #[test]
+    fn check_and_fmt_resolve_cross_file_and_sibling_preludes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let common_path = dir.path().join("demo_common.lam");
+        let ops_path = dir.path().join("demo_ops.lam");
+
+        fs::write(
+            &common_path,
+            r##"prelude cuda demo_common {
+    r#"namespace demo_cu { __device__ __forceinline__ float id(float v) { return v; } }"#;
+}
+
+prelude metal demo_common {
+    r#"namespace demo_mtl { inline float id(float v) { return v; } }"#;
+}
+
+kernel demo_base(
+    act x: f32,
+    out y: f32,
+) {
+    uses demo_common;
+
+    schedule {
+        threads: 64,
+        tile: (1, 1, 64),
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
+        body r#"    y[threadIdx.x] = demo_cu::id(x[threadIdx.x]);"#;
+    }
+
+    intrinsic metal {
+        body r#"    y[tid] = demo_mtl::id(x[tid]);"#;
+    }
+}
+"##,
+        )
+        .expect("write common");
+
+        fs::write(
+            &ops_path,
+            r##"kernel demo_user(
+    act x: f32,
+    out y: f32,
+) {
+    uses demo_common;
+
+    schedule {
+        threads: 64,
+        tile: (1, 1, 64),
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
+        body r#"    y[threadIdx.x] = demo_cu::id(x[threadIdx.x]);"#;
+    }
+
+    intrinsic metal {
+        body r#"    y[tid] = demo_mtl::id(x[tid]);"#;
+    }
+}
+"##,
+        )
+        .expect("write ops");
+
+        let stdlib = KernelStdlib::with_builtins();
+        // Multi-file check
+        run_check(
+            &stdlib,
+            &[
+                common_path.display().to_string(),
+                ops_path.display().to_string(),
+            ],
+            None,
+        )
+        .expect("multi-file check must pass");
+
+        // Single-file check with sibling *_common.lam auto-discovery
+        run_check(&stdlib, &[ops_path.display().to_string()], None)
+            .expect("single-file check must resolve sibling prelude");
+
+        // Single-file fmt --write and --check without passing common file
+        run_fmt(std::slice::from_ref(&ops_path), true, false)
+            .expect("fmt --write on split file must pass");
+        let formatted_ops = fs::read_to_string(&ops_path).expect("read formatted ops");
+        assert!(formatted_ops.contains("uses demo_common;"));
+        assert!(!formatted_ops.contains("prelude "));
+        run_fmt(std::slice::from_ref(&ops_path), false, true)
+            .expect("fmt --check on split file must pass");
     }
 }

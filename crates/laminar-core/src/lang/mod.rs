@@ -70,10 +70,39 @@ pub fn parse_lam_module(src: &str) -> Result<LamModule, ParseError> {
     parser::parse_module(src)
 }
 
+/// Parses a `.lam` source file without resolving `uses <name>;` prelude references.
+pub fn parse_lam_module_unresolved(src: &str, file: Option<&str>) -> Result<LamModule, ParseError> {
+    parser::parse_module_unresolved(src, file)
+}
+
 /// Parses a `.lam` source file, recording `file` in inline target [`crate::dsl::SourceLoc`]
 /// metadata for `#line` directives.
 pub fn parse_lam_module_with_file(src: &str, file: &str) -> Result<LamModule, ParseError> {
     parser::parse_module_with_file(src, Some(file))
+}
+
+/// Parses a `.lam` source file and resolves `uses <name>;` against both local and external preludes.
+pub fn parse_lam_module_with_preludes(
+    src: &str,
+    file: Option<&str>,
+    extra_preludes: &[PreludeDef],
+) -> Result<LamModule, ParseError> {
+    parser::parse_module_with_preludes(src, file, extra_preludes)
+}
+
+/// Parses a multi-file `.lam` suite `(filename, source)`, resolving cross-file `prelude` blocks
+/// across all files in the suite.
+pub fn parse_lam_suite(files: &[(&str, &str)]) -> Result<LamModule, ParseError> {
+    parser::parse_suite(files)
+}
+
+/// Resolves `uses <name>;` references on custom kernels in `module` against `module.preludes`
+/// plus `extra_preludes`.
+pub fn resolve_lam_preludes(
+    module: &mut LamModule,
+    extra_preludes: &[PreludeDef],
+) -> Result<(), ParseError> {
+    parser::resolve_preludes(module, extra_preludes)
 }
 
 /// Parses a `.lam` source file into `KernelProgram`s, recording `file` for `#line` directives.
@@ -1234,5 +1263,71 @@ static inline float scale_it(float v) { return v + 3.0f; }
             bundle.contains("#line ") && bundle.contains("\"tests/metal_demo.lam\""),
             "metal #line directives must point to tests/metal_demo.lam:\n{bundle}"
         );
+    }
+
+    #[test]
+    fn cross_file_suite_resolves_shared_preludes_and_rejects_duplicates() {
+        let common_src = r##"
+prelude cuda suite_common {
+    r#"namespace suite_cu { __device__ __forceinline__ float sq(float v) { return v * v; } }"#;
+}
+
+prelude metal suite_common {
+    r#"namespace suite_mtl { inline float sq(float v) { return v * v; } }"#;
+}
+"##;
+        let ops_src = r##"
+kernel suite_k1(
+    act x: f32,
+    out y: f32,
+    param n: u32,
+) {
+    uses suite_common;
+
+    schedule {
+        threads: 64,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
+        body r#"    if (threadIdx.x < n) y[threadIdx.x] = suite_cu::sq(x[threadIdx.x]);"#;
+    }
+
+    intrinsic metal {
+        body r#"    if (tid < p.n) y[tid] = suite_mtl::sq(x[tid]);"#;
+    }
+}
+"##;
+        // Single-file parse_lam_module must still reject missing prelude.
+        assert!(parse_lam_module(ops_src).is_err());
+
+        // Unresolved parse succeeds and round-trips through format_lam_module.
+        let unresolved =
+            parse_lam_module_unresolved(ops_src, Some("ops.lam")).expect("parse unresolved");
+        assert_eq!(unresolved.preludes.len(), 0);
+        assert_eq!(unresolved.kernels.len(), 1);
+        let formatted = format_lam_module(&unresolved);
+        assert!(formatted.contains("uses suite_common;"));
+
+        // Multi-file parse_lam_suite resolves cross-file preludes for both CUDA and Metal.
+        let suite = parse_lam_suite(&[("common.lam", common_src), ("ops.lam", ops_src)])
+            .expect("parse cross-file suite");
+        assert_eq!(suite.preludes.len(), 2);
+        assert_eq!(suite.kernels.len(), 1);
+
+        let cuda_bundle =
+            crate::dsl::emit_cuda_bundle(&suite.kernels, crate::dsl::TargetArch::CudaSm120a)
+                .expect("emit cuda bundle");
+        assert!(cuda_bundle.contains("namespace suite_cu"));
+        assert!(!cuda_bundle.contains("namespace suite_mtl"));
+
+        let metal_bundle =
+            crate::dsl::emit_metal_bundle(&suite.kernels).expect("emit metal bundle");
+        assert!(metal_bundle.contains("namespace suite_mtl"));
+        assert!(!metal_bundle.contains("namespace suite_cu"));
+
+        // Duplicate prelude across files must fail cleanly.
+        let dup_err = parse_lam_suite(&[("a.lam", common_src), ("b.lam", common_src)])
+            .expect_err("duplicate prelude across files must error");
+        assert!(dup_err.message.contains("duplicate `prelude"));
     }
 }
