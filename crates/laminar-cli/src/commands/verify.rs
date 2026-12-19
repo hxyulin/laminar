@@ -29,7 +29,7 @@ pub(crate) fn verify_command() -> Command {
                 .long("suite")
                 .value_name("SUITE")
                 .default_value("all")
-                .help("Canonical kernel family filter (all, norm, gemm, attn, moe)"),
+                .help("Canonical kernel family filter (all, norm, gemm, attn, moe, dflash)"),
         )
         .arg(
             Arg::new("stress")

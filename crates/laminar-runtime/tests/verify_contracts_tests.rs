@@ -1,12 +1,24 @@
 //! Live GPU contract verification integration tests across Apple Silicon Metal 4.0,
 //! Apple Silicon MSL 3.1, and NVIDIA CUDA (`sm_120a`).
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use laminar_runtime::{
-    CudaRuntime, KernelCache, MetalRuntime, VerifyConfig, VerifySuiteFilter, VerifyTarget,
-    verify_canonical_contracts,
+    CudaRuntime, KernelCache, MetalRuntime, VERIFIED_CANONICAL_KERNELS, VerifyConfig,
+    VerifySuiteFilter, VerifyTarget, verify_canonical_contracts,
 };
+
+fn assert_all_47_kernels_verified(report: &laminar_runtime::VerifyReport, tag: &str) {
+    let expected: BTreeSet<&str> = VERIFIED_CANONICAL_KERNELS.iter().copied().collect();
+    let observed: BTreeSet<&str> = report.results.iter().map(|r| r.kernel.as_str()).collect();
+    for k in &expected {
+        assert!(
+            observed.contains(k),
+            "canonical kernel `{k}` missing from {tag} VerifyReport"
+        );
+    }
+}
 
 #[test]
 fn live_gpu_canonical_contracts_pass_with_stress_and_qnan_canaries() {
@@ -31,11 +43,7 @@ fn live_gpu_canonical_contracts_pass_with_stress_and_qnan_canaries() {
             "Metal 4 contract verification failed:\n{}",
             rep4.format_table()
         );
-        assert!(
-            rep4.total >= 20,
-            "expected >= 20 verified contracts, got {}",
-            rep4.total
-        );
+        assert_all_47_kernels_verified(&rep4, "metal4");
         for r in &rep4.results {
             assert_eq!(r.nonfinite_count, 0, "NaN in {}", r.kernel);
             assert!(!r.guard_corrupted, "guard corrupted in {}", r.kernel);
@@ -57,6 +65,7 @@ fn live_gpu_canonical_contracts_pass_with_stress_and_qnan_canaries() {
             rep3.format_table()
         );
         assert_eq!(rep3.target, "metal-3.1");
+        assert_all_47_kernels_verified(&rep3, "metal3");
         for r in &rep3.results {
             assert_eq!(r.nonfinite_count, 0, "NaN in {} (metal3)", r.kernel);
             assert!(
@@ -81,6 +90,7 @@ fn live_gpu_canonical_contracts_pass_with_stress_and_qnan_canaries() {
             "CUDA contract verification failed:\n{}",
             rep_cu.format_table()
         );
+        assert_all_47_kernels_verified(&rep_cu, "cuda");
         for r in &rep_cu.results {
             assert_eq!(r.nonfinite_count, 0, "NaN in {} (cuda)", r.kernel);
             assert!(!r.guard_corrupted, "guard corrupted in {} (cuda)", r.kernel);
@@ -101,9 +111,10 @@ fn live_gpu_canonical_contracts_pass_with_stress_and_qnan_canaries() {
         "CPU SIMD contract verification failed:\n{}",
         rep_cpu.format_table()
     );
+    assert_all_47_kernels_verified(&rep_cpu, "cpu");
     assert_eq!(
-        rep_cpu.total, 31,
-        "expected all 31 canonical contracts on CPU SIMD"
+        rep_cpu.total, 85,
+        "expected all 85 canonical contract cases across all 47 kernels on CPU SIMD"
     );
     for r in &rep_cpu.results {
         assert_eq!(r.nonfinite_count, 0, "NaN in {} (cpu)", r.kernel);

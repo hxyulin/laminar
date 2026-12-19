@@ -116,16 +116,22 @@ pub use moe_ir::{MoeActivation, MoeBatchMode, MoeOp, MoeRouterMode, MoeSpec, Moe
 pub use presets::{PRESET_NAMES, all_presets, preset_by_name};
 pub use quant::{BlockQuantSpec, QuantFormat, ScaleDType, TileLayout};
 pub use reference_eval::{
-    DeltaRuleConfig, E2M1_TABLE_F64, MoeExpertNvfp4Input, MoeRouterInput, MoeRouterOutput,
-    Nvfp4GemmInput, Nvfp4GemmOutput, QuantActFp8Ref, QuantActNvfp4Ref, bf16_to_f64,
-    dequant_int8_row, dequant_mxfp4_block32, dequant_mxfp8_block32, dequant_nvfp4_block16,
-    f16_to_f64, f64_to_bf16, f64_to_f16, f64_to_fp4_e2m1, f64_to_fp8_e4m3, f64_to_ue8m0,
-    fp4_e2m1_to_f64, fp8_e4m3_to_f64, gdn_decay_f64, ref_add_inplace_bf16, ref_argmax_f32,
+    DeltaRuleConfig, DflashTopkRef, E2M1_TABLE_F64, MoeExpertNvfp4Input, MoeRouterInput,
+    MoeRouterOutput, Nvfp4GemmInput, Nvfp4GemmOutput, QuantActFp8Ref, QuantActNvfp4Ref,
+    SampleTopkpRef, bf16_to_f64, dequant_int8_row, dequant_mxfp4_block32, dequant_mxfp8_block32,
+    dequant_nvfp4_block16, f16_to_f64, f64_to_bf16, f64_to_f16, f64_to_fp4_e2m1, f64_to_fp8_e4m3,
+    f64_to_ue8m0, fp4_e2m1_to_f64, fp8_e4m3_to_f64, gdn_decay_f64, ref_add_inplace_bf16,
+    ref_argmax_f32, ref_dflash_attn_bf16, ref_dflash_conv_apply, ref_dflash_pack_taps,
+    ref_dflash_qk_norm_rope_kv_append, ref_dflash_selector_score, ref_dflash_topk_vocab,
     ref_embed_nvfp4_bf16, ref_gemm_bf16, ref_gemm_nvfp4_w4a16, ref_gqa_attn_bf16,
-    ref_gqa_attn_bf16_splitk, ref_gqa_attn_nvfp4, ref_moe_expert_nvfp4, ref_moe_router_topk,
-    ref_post_norm_add_rmsnorm_bf16, ref_qk_norm_kv_append_nvfp4, ref_qk_norm_rope_kv_append_bf16,
-    ref_quant_act_fp8_e4m3, ref_quant_act_nvfp4, ref_rmsnorm_bf16, ref_scan_delta_rule,
-    ref_swiglu_bf16, ue8m0_to_f64,
+    ref_gqa_attn_bf16_batched, ref_gqa_attn_bf16_splitk, ref_gqa_attn_nvfp4,
+    ref_gqa_attn_nvfp4_batched, ref_moe_bf16_down_combine, ref_moe_bf16_gate_up_swiglu,
+    ref_moe_expert_nvfp4, ref_moe_mxfp4_w1_act, ref_moe_mxfp4_w2_combine, ref_moe_nvfp4_w2_combine,
+    ref_moe_router_topk, ref_post_norm_add_rmsnorm_bf16, ref_qk_norm_kv_append_nvfp4,
+    ref_qk_norm_kv_append_nvfp4_batched, ref_qk_norm_rope_kv_append_bf16,
+    ref_qk_norm_rope_kv_append_bf16_batched, ref_quant_act_fp8_e4m3, ref_quant_act_nvfp4,
+    ref_rmsnorm_bf16, ref_sample_topkp_dflash_f32, ref_scan_delta_rule, ref_swiglu_bf16,
+    ue8m0_to_f64,
 };
 pub use scan_ir::{ScanExecMode, ScanKind, ScanSpec};
 pub use schedule::{

@@ -78,9 +78,10 @@ pub use parity::{
 };
 pub use verify::{
     BF16_QNAN_BITS, DEFAULT_GUARD_CANARY_BYTES, F32_QNAN_BITS, GuardCanaryPattern,
-    KernelContractCheck, OutputElemFormat, VerifyCaseResult, VerifyConfig, VerifyContract,
-    VerifyInputSuite, VerifyReport, VerifySuiteFilter, VerifyTarget, evaluate_output_contract,
-    fill_qnan_canary, pack_with_qnan_canary, verify_canonical_contracts, verify_qnan_canary_intact,
+    KernelContractCheck, OutputElemFormat, VERIFIED_CANONICAL_KERNELS, VerifyCaseResult,
+    VerifyConfig, VerifyContract, VerifyInputSuite, VerifyReport, VerifySuiteFilter, VerifyTarget,
+    evaluate_output_contract, fill_qnan_canary, pack_with_qnan_canary, verify_canonical_contracts,
+    verify_qnan_canary_intact,
 };
 #[cfg(feature = "level-zero")]
 pub use vision_onnx_l0::{
