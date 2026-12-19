@@ -263,7 +263,9 @@ pub(crate) fn run_check(
             Some(TargetArch::CudaSm89) => graph::BackendProfile::CudaSm89,
             Some(TargetArch::CudaSm90a) => graph::BackendProfile::CudaSm90,
             Some(TargetArch::Metal) => graph::BackendProfile::Metal,
-            Some(TargetArch::VulkanCoopMat) => graph::BackendProfile::Vulkan,
+            Some(TargetArch::VulkanCoopMat | TargetArch::LevelZero) => {
+                graph::BackendProfile::Vulkan
+            }
             Some(TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon) => {
                 graph::BackendProfile::CpuSimd
             }

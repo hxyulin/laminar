@@ -365,53 +365,27 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
         }
         KernelBody::TileProgram(tp) => emit_tile_program_vulkan(&mut src, tp, program),
         KernelBody::Contract(c) => emit_contract_vulkan(&mut src, c, program),
-        KernelBody::TiledGemmDesc(g) => emit_tiled_gemm_desc_vulkan(&mut src, g, program),
+        KernelBody::TiledGemmDesc(g) => {
+            if let Some(grid) =
+                crate::dsl::lower_canonical_vulkan::emit_canonical_tiled_gemm_vulkan(&mut src, g)
+            {
+                grid
+            } else {
+                emit_tiled_gemm_desc_vulkan(&mut src, g, program)
+            }
+        }
         KernelBody::Scan(s) => emit_scan_vulkan(&mut src, s, program),
         KernelBody::AttentionDesc(a) => {
-            let _ = writeln!(
-                src,
-                "// Composable Attention IR ({}, kv={}) Vulkan compute stub\n\
-                 layout(local_size_x = {}, local_size_y = 1, local_size_z = 1) in;\n\
-                 void main() {{}}",
-                a.op.keyword(),
-                a.kv_enc,
-                sched.block_threads.max(1)
-            );
-            [a.num_kv_heads as u32, 1, a.num_splits as u32]
+            crate::dsl::lower_canonical_vulkan::emit_attention_desc_vulkan(&mut src, a)
         }
         KernelBody::DflashDesc(d) => {
-            let _ = writeln!(
-                src,
-                "// Composable DFlash-2 IR ({}) Vulkan compute stub\n\
-                 layout(local_size_x = {}, local_size_y = 1, local_size_z = 1) in;\n\
-                 void main() {{}}",
-                d.op.keyword(),
-                sched.block_threads.max(1)
-            );
-            [1, 1, 1]
+            crate::dsl::lower_canonical_vulkan::emit_dflash_desc_vulkan(&mut src, d)
         }
         KernelBody::UtilityDesc(u) => {
-            let _ = writeln!(
-                src,
-                "// Composable Utility IR ({}) Vulkan compute stub\n\
-                 layout(local_size_x = {}, local_size_y = 1, local_size_z = 1) in;\n\
-                 void main() {{}}",
-                u.op.keyword(),
-                sched.block_threads.max(1)
-            );
-            [1, 1, 1]
+            crate::dsl::lower_canonical_vulkan::emit_utility_desc_vulkan(&mut src, u)
         }
         KernelBody::MoeDesc(m) => {
-            let _ = writeln!(
-                src,
-                "// Composable MoE IR ({}, weight={}) Vulkan compute stub\n\
-                 layout(local_size_x = {}, local_size_y = 1, local_size_z = 1) in;\n\
-                 void main() {{}}",
-                m.op.keyword(),
-                m.weight_enc.keyword(),
-                sched.block_threads.max(1)
-            );
-            [1, 1, 1]
+            crate::dsl::lower_canonical_vulkan::emit_moe_desc_vulkan(&mut src, m)
         }
         KernelBody::Custom(custom) => {
             if custom.resolve_target(TargetArch::VulkanCoopMat).is_none()
@@ -4557,7 +4531,8 @@ fn sanitize_glsl_ident(name: &str) -> String {
         "shared" => "shared_buf".to_owned(),
         "buffer" => "buf_data".to_owned(),
         "sample" => "sample_buf".to_owned(),
-        other => other.to_owned(),
+        "packed" => "packed_buf".to_owned(),
+        other => other.replace("__", "_t_"),
     }
 }
 
@@ -4572,7 +4547,7 @@ fn emit_tile_program_vulkan(
     spec: &crate::dsl::tile_ir::TileProgramSpec,
     program: &KernelProgram,
 ) -> [u32; 3] {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use crate::dsl::tile_ir::{
         IndexExpr, TileBinaryOp, TileDomain, TileExpr, TileParam, TileReduceKind, TileStmt,
@@ -4582,8 +4557,48 @@ fn emit_tile_program_vulkan(
     let lowered = spec.lowered_form();
     let spec = &lowered;
 
-    emit_common_preamble(out, program, &[]);
+    let mut need_16bit = false;
+    let mut need_8bit = false;
+    let mut buf_encs: BTreeMap<String, QuantEncoding> = BTreeMap::new();
+    for p in &spec.params {
+        if let TileParam::Buffer { name, encoding, .. } = p {
+            buf_encs.insert(name.clone(), *encoding);
+            if matches!(
+                encoding,
+                QuantEncoding::Bf16 | QuantEncoding::F16 | QuantEncoding::U16
+            ) {
+                need_16bit = true;
+            }
+            if matches!(encoding, QuantEncoding::U8 | QuantEncoding::Int8) {
+                need_8bit = true;
+            }
+        }
+    }
+    let mut extra_exts: Vec<&str> = Vec::new();
+    if need_16bit {
+        extra_exts.push("GL_EXT_shader_16bit_storage");
+        extra_exts.push("GL_EXT_shader_explicit_arithmetic_types_int16");
+    }
+    if need_8bit {
+        extra_exts.push("GL_EXT_shader_8bit_storage");
+        extra_exts.push("GL_EXT_shader_explicit_arithmetic_types_int8");
+    }
+
+    emit_common_preamble(out, program, &extra_exts);
     let threads = program.schedule.block_threads.max(32);
+
+    if need_16bit {
+        let _ = writeln!(
+            out,
+            "float tp_bf16_to_f32(uint16_t b) {{ return uintBitsToFloat(uint(b) << 16u); }}\n\
+             uint16_t tp_f32_to_bf16(float v) {{\n\
+                 uint u = floatBitsToUint(v);\n\
+                 if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) return uint16_t((u >> 16u) | 0x0040u);\n\
+                 uint lsb = (u >> 16u) & 1u;\n\
+                 return uint16_t((u + 0x7FFFu + lsb) >> 16u);\n\
+             }}"
+        );
+    }
 
     let mut binding = 0usize;
     let mut scalar_fields = Vec::new();
@@ -4591,17 +4606,28 @@ fn emit_tile_program_vulkan(
     for p in &spec.params {
         match p {
             TileParam::Buffer {
-                name, read_only, ..
+                name,
+                encoding,
+                read_only,
+                ..
             } => {
                 let qual = if *read_only {
                     "readonly buffer"
                 } else {
                     "buffer"
                 };
+                let bty = match encoding {
+                    QuantEncoding::Bf16 | QuantEncoding::F16 | QuantEncoding::U16 => "uint16_t",
+                    QuantEncoding::U8 => "uint8_t",
+                    QuantEncoding::Int8 => "int8_t",
+                    QuantEncoding::I32 => "int",
+                    QuantEncoding::U32 => "uint",
+                    _ => "float",
+                };
                 let sname = sanitize_glsl_ident(name);
                 let _ = writeln!(
                     out,
-                    "layout(std430, binding = {binding}) {qual} Buf_{binding} {{ float {sname}[]; }};"
+                    "layout(std430, set = 0, binding = {binding}) {qual} Buf_{binding} {{ {bty} {sname}[]; }};"
                 );
                 binding += 1;
             }
@@ -4625,7 +4651,32 @@ fn emit_tile_program_vulkan(
         );
     }
     if spec.has_reduction() {
-        let _ = writeln!(out, "shared float tile_sg[32];");
+        let _ = writeln!(out, "shared float tile_red[{threads}];");
+    }
+
+    fn glsl_load_buf(buf: &str, enc: QuantEncoding, idx: &str) -> String {
+        let sb = sanitize_glsl_ident(buf);
+        match enc {
+            QuantEncoding::Bf16 => format!("tp_bf16_to_f32({sb}[{idx}])"),
+            QuantEncoding::F32 => format!("{sb}[{idx}]"),
+            QuantEncoding::U8 | QuantEncoding::U16 | QuantEncoding::U32 => {
+                format!("float(uint({sb}[{idx}]))")
+            }
+            QuantEncoding::Int8 | QuantEncoding::I32 => format!("float(int({sb}[{idx}]))"),
+            _ => format!("float({sb}[{idx}])"),
+        }
+    }
+
+    fn glsl_encode_buf(val: &str, enc: QuantEncoding) -> String {
+        match enc {
+            QuantEncoding::Bf16 => format!("tp_f32_to_bf16({val})"),
+            QuantEncoding::U8 => format!("uint8_t(clamp({val}, 0.0, 255.0) + 0.5)"),
+            QuantEncoding::Int8 => format!("int8_t(clamp({val}, -128.0, 127.0))"),
+            QuantEncoding::U16 => format!("uint16_t({val})"),
+            QuantEncoding::U32 => format!("uint({val})"),
+            QuantEncoding::I32 => format!("int({val})"),
+            _ => val.to_owned(),
+        }
     }
 
     fn glsl_cond(
@@ -4715,14 +4766,17 @@ fn emit_tile_program_vulkan(
         }
     }
 
-    fn glsl_expr(expr: &TileExpr, scalars: &BTreeSet<String>, elem_name: &str) -> String {
+    fn glsl_expr(
+        expr: &TileExpr,
+        scalars: &BTreeSet<String>,
+        buf_encs: &BTreeMap<String, QuantEncoding>,
+        elem_name: &str,
+    ) -> String {
         match expr {
             TileExpr::LoadTile { buf, base } => {
-                let sb = sanitize_glsl_ident(buf);
-                format!(
-                    "{sb}[({}) + ({elem_name})]",
-                    glsl_idx(base, scalars, elem_name)
-                )
+                let enc = buf_encs.get(buf).copied().unwrap_or(QuantEncoding::F32);
+                let idx = format!("({}) + ({elem_name})", glsl_idx(base, scalars, elem_name));
+                glsl_load_buf(buf, enc, &idx)
             }
             TileExpr::LoadPtrTile { .. }
             | TileExpr::Reduce { .. }
@@ -4735,8 +4789,9 @@ fn emit_tile_program_vulkan(
                 index,
                 default: _,
             } => {
-                let sb = sanitize_glsl_ident(buf);
-                format!("{sb}[{}]", glsl_idx(index, scalars, elem_name))
+                let enc = buf_encs.get(buf).copied().unwrap_or(QuantEncoding::F32);
+                let idx = glsl_idx(index, scalars, elem_name);
+                glsl_load_buf(buf, enc, &idx)
             }
             TileExpr::Select {
                 cond,
@@ -4744,9 +4799,9 @@ fn emit_tile_program_vulkan(
                 else_val,
             } => format!(
                 "(({}) != 0.0 ? ({}) : ({}))",
-                glsl_expr(cond, scalars, elem_name),
-                glsl_expr(then_val, scalars, elem_name),
-                glsl_expr(else_val, scalars, elem_name)
+                glsl_expr(cond, scalars, buf_encs, elem_name),
+                glsl_expr(then_val, scalars, buf_encs, elem_name),
+                glsl_expr(else_val, scalars, buf_encs, elem_name)
             ),
             TileExpr::Param(n) => {
                 let s = sanitize_glsl_ident(n);
@@ -4767,7 +4822,7 @@ fn emit_tile_program_vulkan(
             TileExpr::ConstI32(v) => format!("{v}.0"),
             TileExpr::IndexAsF32(idx) => format!("float({})", glsl_idx(idx, scalars, elem_name)),
             TileExpr::Unary { op, operand } => {
-                let x = glsl_expr(operand, scalars, elem_name);
+                let x = glsl_expr(operand, scalars, buf_encs, elem_name);
                 match op {
                     TileUnaryOp::Neg => format!("(-({x}))"),
                     TileUnaryOp::Abs => format!("abs({x})"),
@@ -4785,12 +4840,15 @@ fn emit_tile_program_vulkan(
                     TileUnaryOp::Log => format!("log({x})"),
                     TileUnaryOp::Relu2 => format!("(max(({x}), 0.0) * max(({x}), 0.0))"),
                     TileUnaryOp::Sign => format!("sign({x})"),
+                    TileUnaryOp::RoundTo(QuantEncoding::Bf16) => {
+                        format!("tp_bf16_to_f32(tp_f32_to_bf16({x}))")
+                    }
                     TileUnaryOp::RoundTo(_) => x,
                 }
             }
             TileExpr::Binary { op, lhs, rhs } => {
-                let a = glsl_expr(lhs, scalars, elem_name);
-                let b = glsl_expr(rhs, scalars, elem_name);
+                let a = glsl_expr(lhs, scalars, buf_encs, elem_name);
+                let b = glsl_expr(rhs, scalars, buf_encs, elem_name);
                 match op {
                     TileBinaryOp::Add => format!("({a} + {b})"),
                     TileBinaryOp::Sub => format!("({a} - {b})"),
@@ -4802,9 +4860,9 @@ fn emit_tile_program_vulkan(
             }
             TileExpr::Fma { a, b, c } => format!(
                 "fma({}, {}, {})",
-                glsl_expr(a, scalars, elem_name),
-                glsl_expr(b, scalars, elem_name),
-                glsl_expr(c, scalars, elem_name)
+                glsl_expr(a, scalars, buf_encs, elem_name),
+                glsl_expr(b, scalars, buf_encs, elem_name),
+                glsl_expr(c, scalars, buf_encs, elem_name)
             ),
         }
     }
@@ -4914,18 +4972,19 @@ fn emit_tile_program_vulkan(
         indent: &str,
         stmts: &[TileStmt],
         scalars: &BTreeSet<String>,
+        buf_encs: &BTreeMap<String, QuantEncoding>,
         elem_var: &str,
     ) {
         for stmt in stmts {
             match stmt {
                 TileStmt::Let { name, expr, .. } => {
                     let sname = sanitize_glsl_ident(name);
-                    let rhs = glsl_expr(expr, scalars, elem_var);
+                    let rhs = glsl_expr(expr, scalars, buf_encs, elem_var);
                     let _ = writeln!(out, "{indent}float {sname} = {rhs};");
                 }
                 TileStmt::Assign { name, expr, op } => {
                     let sname = sanitize_glsl_ident(name);
-                    let rhs = glsl_expr(expr, scalars, elem_var);
+                    let rhs = glsl_expr(expr, scalars, buf_encs, elem_var);
                     match op {
                         TileStoreOp::Assign => {
                             let _ = writeln!(out, "{indent}{sname} = {rhs};");
@@ -4942,16 +5001,17 @@ fn emit_tile_program_vulkan(
                     op,
                 } => {
                     let sb = sanitize_glsl_ident(buf);
+                    let enc = buf_encs.get(buf).copied().unwrap_or(QuantEncoding::F32);
                     let idx = format!("({}) + ({elem_var})", glsl_idx(base, scalars, elem_var));
-                    let rhs = glsl_expr(value, scalars, elem_var);
-                    match op {
-                        TileStoreOp::Assign => {
-                            let _ = writeln!(out, "{indent}{sb}[{idx}] = {rhs};");
-                        }
+                    let rhs = glsl_expr(value, scalars, buf_encs, elem_var);
+                    let final_v = match op {
+                        TileStoreOp::Assign => rhs,
                         TileStoreOp::AddAssign => {
-                            let _ = writeln!(out, "{indent}{sb}[{idx}] += {rhs};");
+                            format!("({} + ({rhs}))", glsl_load_buf(buf, enc, &idx))
                         }
-                    }
+                    };
+                    let enc_v = glsl_encode_buf(&final_v, enc);
+                    let _ = writeln!(out, "{indent}{sb}[{idx}] = {enc_v};");
                 }
                 TileStmt::StoreScalar {
                     buf,
@@ -4960,18 +5020,17 @@ fn emit_tile_program_vulkan(
                     op,
                 } => {
                     let sb = sanitize_glsl_ident(buf);
+                    let enc = buf_encs.get(buf).copied().unwrap_or(QuantEncoding::F32);
                     let idx = glsl_idx(index, scalars, elem_var);
-                    let rhs = glsl_expr(value, scalars, elem_var);
-                    match op {
-                        TileStoreOp::Assign => {
-                            let _ =
-                                writeln!(out, "{indent}if (tid == 0) {{ {sb}[{idx}] = {rhs}; }}");
-                        }
+                    let rhs = glsl_expr(value, scalars, buf_encs, elem_var);
+                    let final_v = match op {
+                        TileStoreOp::Assign => rhs,
                         TileStoreOp::AddAssign => {
-                            let _ =
-                                writeln!(out, "{indent}if (tid == 0) {{ {sb}[{idx}] += {rhs}; }}");
+                            format!("({} + ({rhs}))", glsl_load_buf(buf, enc, &idx))
                         }
-                    }
+                    };
+                    let enc_v = glsl_encode_buf(&final_v, enc);
+                    let _ = writeln!(out, "{indent}if (tid == 0) {{ {sb}[{idx}] = {enc_v}; }}");
                 }
                 TileStmt::LetInt { name, expr, .. } => {
                     let sname = sanitize_glsl_ident(name);
@@ -4985,9 +5044,11 @@ fn emit_tile_program_vulkan(
                 }
                 TileStmt::StoreInt { buf, index, value } => {
                     let sb = sanitize_glsl_ident(buf);
+                    let enc = buf_encs.get(buf).copied().unwrap_or(QuantEncoding::F32);
                     let idx = glsl_idx(index, scalars, elem_var);
                     let rhs = glsl_idx(value, scalars, elem_var);
-                    let _ = writeln!(out, "{indent}{sb}[{idx}] = float({rhs});");
+                    let enc_v = glsl_encode_buf(&format!("float({rhs})"), enc);
+                    let _ = writeln!(out, "{indent}{sb}[{idx}] = {enc_v};");
                 }
                 TileStmt::StorePtrInt { .. } | TileStmt::StorePtrTile { .. } => {
                     let _ = writeln!(out, "{indent}// indirect pointer store (CUDA/Metal/CPU)");
@@ -4999,16 +5060,37 @@ fn emit_tile_program_vulkan(
                 } => {
                     let c = glsl_cond(cond, scalars, elem_var);
                     let _ = writeln!(out, "{indent}if ({c}) {{");
-                    emit_vk_body(out, &format!("{indent}    "), then_body, scalars, elem_var);
+                    emit_vk_body(
+                        out,
+                        &format!("{indent}    "),
+                        then_body,
+                        scalars,
+                        buf_encs,
+                        elem_var,
+                    );
                     if !else_body.is_empty() {
                         let _ = writeln!(out, "{indent}}} else {{");
-                        emit_vk_body(out, &format!("{indent}    "), else_body, scalars, elem_var);
+                        emit_vk_body(
+                            out,
+                            &format!("{indent}    "),
+                            else_body,
+                            scalars,
+                            buf_encs,
+                            elem_var,
+                        );
                     }
                     let _ = writeln!(out, "{indent}}}");
                 }
                 TileStmt::Once { body } => {
                     let _ = writeln!(out, "{indent}if ({elem_var} == 0) {{");
-                    emit_vk_body(out, &format!("{indent}    "), body, scalars, elem_var);
+                    emit_vk_body(
+                        out,
+                        &format!("{indent}    "),
+                        body,
+                        scalars,
+                        buf_encs,
+                        elem_var,
+                    );
                     let _ = writeln!(out, "{indent}}}");
                 }
                 TileStmt::ForUnroll {
@@ -5023,7 +5105,14 @@ fn emit_tile_program_vulkan(
                         .map_or_else(|| "0".to_owned(), |e| glsl_idx(e, scalars, elem_var));
                     let b = glsl_idx(bound, scalars, elem_var);
                     let _ = writeln!(out, "{indent}for (int {sv} = {s}; {sv} < {b}; ++{sv}) {{");
-                    emit_vk_body(out, &format!("{indent}    "), body, scalars, elem_var);
+                    emit_vk_body(
+                        out,
+                        &format!("{indent}    "),
+                        body,
+                        scalars,
+                        buf_encs,
+                        elem_var,
+                    );
                     let _ = writeln!(out, "{indent}}}");
                 }
             }
@@ -5035,13 +5124,12 @@ fn emit_tile_program_vulkan(
             out,
             "    for (int _e = {init_e}; _e < {extent_expr}; _e += {stride_expr}) {{"
         );
-        emit_vk_body(out, "        ", &spec.stmts, &scalar_names, "_e");
+        emit_vk_body(out, "        ", &spec.stmts, &scalar_names, &buf_encs, "_e");
         let _ = writeln!(out, "    }}");
     } else {
-        // Two-pass GLSL reduction layout mirroring emit_rms_norm.
+        // Multi-pass deterministic shared-memory tree reduction layout (wave32/wave64 agnostic).
         let mut red_id = 0usize;
-        let mut stored_var: std::collections::BTreeMap<String, (String, IndexExpr)> =
-            std::collections::BTreeMap::new();
+        let mut stored_var: BTreeMap<String, (String, IndexExpr)> = BTreeMap::new();
         let mut prior: Vec<&TileStmt> = Vec::new();
         let mut scalar_defs: BTreeSet<String> = BTreeSet::new();
         let mut seg_start = 0usize;
@@ -5092,15 +5180,41 @@ fn emit_tile_program_vulkan(
                     out,
                     "    for (int _e = {init_e}; _e < {extent_expr}; _e += {stride_expr}) {{"
                 );
+                for (v, (buf, base)) in &stored_var {
+                    let sv = sanitize_glsl_ident(v);
+                    let enc = buf_encs.get(buf).copied().unwrap_or(QuantEncoding::F32);
+                    let idx_s = format!("({}) + _e", glsl_idx(base, &scalar_names, "_e"));
+                    let _ = writeln!(
+                        out,
+                        "        float {sv} = {};",
+                        glsl_load_buf(buf, enc, &idx_s)
+                    );
+                }
+                for st in &prior {
+                    match st {
+                        TileStmt::Store { .. } => {}
+                        TileStmt::Let { name, .. }
+                            if stored_var.contains_key(name) || scalar_defs.contains(name) => {}
+                        _ => emit_vk_body(
+                            out,
+                            "        ",
+                            std::slice::from_ref(st),
+                            &scalar_names,
+                            &buf_encs,
+                            "_e",
+                        ),
+                    }
+                }
                 emit_vk_body(
                     out,
                     "        ",
                     &spec.stmts[seg_start..idx],
                     &scalar_names,
+                    &buf_encs,
                     "_e",
                 );
                 for (id, kind, _, inner) in &reds {
-                    let v = glsl_expr(inner, &scalar_names, "_e");
+                    let v = glsl_expr(inner, &scalar_names, &buf_encs, "_e");
                     match kind {
                         TileReduceKind::Sum => {
                             let _ = writeln!(out, "        _acc_{id} += {v};");
@@ -5127,23 +5241,34 @@ fn emit_tile_program_vulkan(
                     prior.push(st);
                 }
                 for (id, kind, is_mean, _) in &reds {
-                    let (sg_fn, ident) = match kind {
-                        TileReduceKind::Sum => ("subgroupAdd", "0.0"),
-                        TileReduceKind::Max => ("subgroupMax", "-3.402823466e+38"),
-                        TileReduceKind::Min => ("subgroupMin", "3.402823466e+38"),
-                    };
-                    let _ = writeln!(out, "    float _sg_{id} = {sg_fn}(_acc_{id});");
-                    let _ = writeln!(
-                        out,
-                        "    if (subgroupElect()) tile_sg[gl_SubgroupID] = _sg_{id};"
-                    );
+                    let _ = writeln!(out, "    tile_red[tid] = _acc_{id};");
                     let _ = writeln!(out, "    barrier();");
-                    let _ = writeln!(
-                        out,
-                        "    float _tot_{id} = (gl_SubgroupInvocationID < gl_NumSubgroups) ? tile_sg[gl_SubgroupInvocationID] : {ident};"
-                    );
-                    let _ = writeln!(out, "    _tot_{id} = {sg_fn}(_tot_{id});");
-                    let _ = writeln!(out, "    barrier();");
+                    let mut stride = threads / 2;
+                    while stride > 0 {
+                        match kind {
+                            TileReduceKind::Sum => {
+                                let _ = writeln!(
+                                    out,
+                                    "    if (tid < {stride}) tile_red[tid] += tile_red[tid + {stride}];"
+                                );
+                            }
+                            TileReduceKind::Max => {
+                                let _ = writeln!(
+                                    out,
+                                    "    if (tid < {stride}) tile_red[tid] = max(tile_red[tid], tile_red[tid + {stride}]);"
+                                );
+                            }
+                            TileReduceKind::Min => {
+                                let _ = writeln!(
+                                    out,
+                                    "    if (tid < {stride}) tile_red[tid] = min(tile_red[tid], tile_red[tid + {stride}]);"
+                                );
+                            }
+                        }
+                        let _ = writeln!(out, "    barrier();");
+                        stride >>= 1;
+                    }
+                    let _ = writeln!(out, "    float _tot_{id} = tile_red[0];");
                     if *is_mean {
                         let _ = writeln!(
                             out,
@@ -5153,11 +5278,61 @@ fn emit_tile_program_vulkan(
                         let _ = writeln!(out, "    float _red_{id} = _tot_{id};");
                     }
                 }
-                if let TileStmt::Let { name, .. } = stmt {
-                    let sname = sanitize_glsl_ident(name);
-                    let rhs = glsl_expr(&rew, &scalar_names, "0");
-                    let _ = writeln!(out, "    float {sname} = {rhs};");
-                    scalar_defs.insert(name.clone());
+                match stmt {
+                    TileStmt::Let { name, .. } => {
+                        let sname = sanitize_glsl_ident(name);
+                        let rhs = glsl_expr(&rew, &scalar_names, &buf_encs, "0");
+                        let _ = writeln!(out, "    float {sname} = {rhs};");
+                        scalar_defs.insert(name.clone());
+                    }
+                    TileStmt::Store { buf, base, op, .. } => {
+                        let rewritten_store = TileStmt::Store {
+                            buf: buf.clone(),
+                            base: base.clone(),
+                            value: rew,
+                            op: *op,
+                        };
+                        let _ = writeln!(
+                            out,
+                            "    for (int _e = {init_e}; _e < {extent_expr}; _e += {stride_expr}) {{"
+                        );
+                        for (v, (sbuf, sbase)) in &stored_var {
+                            let sv = sanitize_glsl_ident(v);
+                            let enc = buf_encs.get(sbuf).copied().unwrap_or(QuantEncoding::F32);
+                            let idx_s = format!("({}) + _e", glsl_idx(sbase, &scalar_names, "_e"));
+                            let _ = writeln!(
+                                out,
+                                "        float {sv} = {};",
+                                glsl_load_buf(sbuf, enc, &idx_s)
+                            );
+                        }
+                        for st in &prior {
+                            match st {
+                                TileStmt::Store { .. } => {}
+                                TileStmt::Let { name, .. }
+                                    if stored_var.contains_key(name)
+                                        || scalar_defs.contains(name) => {}
+                                _ => emit_vk_body(
+                                    out,
+                                    "        ",
+                                    std::slice::from_ref(st),
+                                    &scalar_names,
+                                    &buf_encs,
+                                    "_e",
+                                ),
+                            }
+                        }
+                        emit_vk_body(
+                            out,
+                            "        ",
+                            &[rewritten_store],
+                            &scalar_names,
+                            &buf_encs,
+                            "_e",
+                        );
+                        let _ = writeln!(out, "    }}");
+                    }
+                    _ => {}
                 }
                 seg_start = idx + 1;
             }
@@ -5170,11 +5345,12 @@ fn emit_tile_program_vulkan(
             // Reload stored vars or recompute prior non-store defs.
             for (v, (buf, base)) in &stored_var {
                 let sv = sanitize_glsl_ident(v);
-                let sb = sanitize_glsl_ident(buf);
+                let enc = buf_encs.get(buf).copied().unwrap_or(QuantEncoding::F32);
+                let idx_s = format!("({}) + _e", glsl_idx(base, &scalar_names, "_e"));
                 let _ = writeln!(
                     out,
-                    "        float {sv} = {sb}[({}) + _e];",
-                    glsl_idx(base, &scalar_names, "_e")
+                    "        float {sv} = {};",
+                    glsl_load_buf(buf, enc, &idx_s)
                 );
             }
             for st in &prior {
@@ -5187,6 +5363,7 @@ fn emit_tile_program_vulkan(
                         "        ",
                         std::slice::from_ref(st),
                         &scalar_names,
+                        &buf_encs,
                         "_e",
                     ),
                 }
@@ -5196,6 +5373,7 @@ fn emit_tile_program_vulkan(
                 "        ",
                 &spec.stmts[seg_start..],
                 &scalar_names,
+                &buf_encs,
                 "_e",
             );
             let _ = writeln!(out, "    }}");

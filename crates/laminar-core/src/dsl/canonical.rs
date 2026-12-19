@@ -11,8 +11,12 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::dsl::{
-    KernelProgram, TargetArch, embedded_program, emit_cuda_bundle, emit_metal_bundle,
+use crate::{
+    dsl::{
+        KernelProgram, TargetArch, embedded_program, emit_cpu_bundle, emit_cuda_bundle,
+        emit_level_zero_bundle, emit_metal_bundle, lower_vulkan,
+    },
+    target::TargetSpec,
 };
 
 /// Canonical names of all 57 model-agnostic declarative kernels in `stdlib/core_ops.lam`.
@@ -482,6 +486,63 @@ pub fn emit_canonical_decoder_metal_source(spec: &CanonicalBundleSpec) -> anyhow
     emit_metal_bundle(&programs)
 }
 
+/// Emits one minimal, self-contained C++20 CPU SIMD (`AVX-512` / `AVX2` / `NEON`) source bundle
+/// for `spec`, selecting the local host SIMD target (`CpuNeon` on `aarch64`, `CpuAvx512` on `x86_64`).
+///
+/// # Errors
+/// Returns an error if any selected kernel fails validation or CPU lowering.
+pub fn emit_canonical_decoder_cpu_source(spec: &CanonicalBundleSpec) -> anyhow::Result<String> {
+    let arch = if cfg!(target_arch = "aarch64") {
+        TargetArch::CpuNeon
+    } else {
+        TargetArch::CpuAvx512
+    };
+    emit_canonical_decoder_cpu_source_for_arch(spec, arch)
+}
+
+/// Emits one minimal, self-contained C++20 CPU SIMD source bundle for `spec` targeting an explicit
+/// CPU [`TargetArch`] (`CpuAvx512`, `CpuAvx2`, or `CpuNeon`).
+///
+/// # Errors
+/// Returns an error if any selected kernel fails validation or CPU lowering.
+pub fn emit_canonical_decoder_cpu_source_for_arch(
+    spec: &CanonicalBundleSpec,
+    arch: TargetArch,
+) -> anyhow::Result<String> {
+    let programs = select_canonical_decoder_programs(spec);
+    let emitted = emit_cpu_bundle("laminar_canonical_cpu", &programs, arch)?;
+    Ok(emitted.source)
+}
+
+/// Emits one GLSL 4.60 / SPIR-V 1.3 compute shader per selected canonical kernel in `spec`,
+/// returning ordered `(kernel_name, glsl_source)` pairs ready for `glslc` + `spirv-val` + `ash`.
+///
+/// # Errors
+/// Returns an error if any selected kernel fails Vulkan lowering.
+pub fn emit_canonical_decoder_vulkan_shaders(
+    spec: &CanonicalBundleSpec,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let programs = select_canonical_decoder_programs(spec);
+    let mut shaders = Vec::with_capacity(programs.len());
+    for prog in &programs {
+        let emitted = lower_vulkan::emit_vulkan(prog)?;
+        shaders.push((prog.name.clone(), emitted.source));
+    }
+    Ok(shaders)
+}
+
+/// Emits one Intel Level Zero OpenCL-C 2.0 source bundle covering all selected canonical kernels
+/// in `spec`.
+///
+/// # Errors
+/// Returns an error if any selected kernel fails Level Zero OpenCL-C lowering.
+pub fn emit_canonical_decoder_level_zero_source(
+    spec: &CanonicalBundleSpec,
+) -> anyhow::Result<String> {
+    let programs = select_canonical_decoder_programs(spec);
+    emit_level_zero_bundle(&programs, &TargetSpec::for_arch(TargetArch::LevelZero))
+}
+
 /// Mapping from legacy model-prefixed kernel symbols (`mg_*`, `ml5_*`, `qwen4_*`) to their
 /// model-agnostic canonical `laminar_*` counterparts in `stdlib/core_ops.lam`.
 const CANONICAL_SYMBOL_ALIASES: &[(&str, &str)] = &[
@@ -728,6 +789,71 @@ mod tests {
                 !matches!(p.body, KernelBody::Custom(_)),
                 "Muse Glimmer kernel `{}` must be declarative (not Custom)",
                 p.name
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_core_suite_emits_all_57_for_cpu_vulkan_and_level_zero() {
+        let spec = CanonicalBundleSpec::full();
+
+        // 1. CPU SIMD (NEON & AVX-512)
+        let cpu_neon = emit_canonical_decoder_cpu_source_for_arch(&spec, TargetArch::CpuNeon)
+            .expect("emit full canonical CPU NEON bundle");
+        let cpu_avx512 = emit_canonical_decoder_cpu_source_for_arch(&spec, TargetArch::CpuAvx512)
+            .expect("emit full canonical CPU AVX-512 bundle");
+        let cpu_host =
+            emit_canonical_decoder_cpu_source(&spec).expect("emit full canonical CPU host bundle");
+        assert_ne!(cpu_host, "");
+        for &name in CANONICAL_CORE_KERNEL_NAMES {
+            assert!(
+                cpu_neon.contains(&format!("void {name}(")),
+                "canonical CPU NEON bundle missing `void {name}(`"
+            );
+            assert!(
+                cpu_avx512.contains(&format!("void {name}(")),
+                "canonical CPU AVX-512 bundle missing `void {name}(`"
+            );
+            assert!(
+                cpu_neon.contains(&format!("void {name}_thunk(")),
+                "canonical CPU bundle missing thunk `{name}_thunk`"
+            );
+        }
+
+        // 2. Vulkan GLSL 4.60 / SPIR-V 1.3
+        let vk_shaders = emit_canonical_decoder_vulkan_shaders(&spec)
+            .expect("emit full canonical Vulkan shaders");
+        assert_eq!(vk_shaders.len(), CANONICAL_CORE_KERNEL_NAMES.len());
+        for ((kname, glsl), &expected_name) in
+            vk_shaders.iter().zip(CANONICAL_CORE_KERNEL_NAMES.iter())
+        {
+            assert_eq!(kname, expected_name);
+            assert!(
+                glsl.contains("#version 460") && glsl.contains("void main()"),
+                "canonical Vulkan shader `{kname}` missing GLSL 4.60 header or main()"
+            );
+        }
+
+        // 3. Intel Level Zero OpenCL-C 2.0 (all 57 canonical kernels with 0 errors)
+        let l0_src = emit_canonical_decoder_level_zero_source(&spec)
+            .expect("emit full canonical Level Zero OpenCL-C bundle");
+        for &name in CANONICAL_CORE_KERNEL_NAMES {
+            assert!(
+                l0_src.contains(&format!("kernel void {name}(")),
+                "canonical Level Zero OpenCL-C bundle missing `kernel void {name}(`"
+            );
+        }
+        // Also verify per-kernel TargetArch::LevelZero emission across all 57 kernels.
+        for prog in canonical_core_programs() {
+            let emitted = prog
+                .adapted_for(TargetArch::LevelZero)
+                .emit(TargetArch::LevelZero)
+                .unwrap_or_else(|e| panic!("LevelZero emit `{}` failed: {e:#}", prog.name));
+            assert_eq!(emitted.file_ext, "cl");
+            assert!(
+                emitted
+                    .source
+                    .contains(&format!("kernel void {}(", prog.name))
             );
         }
     }

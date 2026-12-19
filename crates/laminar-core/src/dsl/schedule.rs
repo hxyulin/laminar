@@ -49,6 +49,8 @@ pub enum TargetArch {
     Metal,
     /// Vulkan 1.3 / GLSL 4.60 (`GL_KHR_shader_subgroup_arithmetic` + `GL_KHR_cooperative_matrix`).
     VulkanCoopMat,
+    /// Intel Level Zero / OpenCL-C 2.0 (`cl_intel_subgroups` -> SPIR-V).
+    LevelZero,
     /// x86-64 AVX-512F/VL C++20 SIMD target.
     CpuAvx512,
     /// x86-64 AVX2 + FMA C++20 SIMD target.
@@ -59,7 +61,7 @@ pub enum TargetArch {
 
 impl TargetArch {
     /// All supported target architectures in canonical order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::CudaSm75,
         Self::CudaSm80,
         Self::CudaSm86,
@@ -68,6 +70,7 @@ impl TargetArch {
         Self::CudaSm120a,
         Self::Metal,
         Self::VulkanCoopMat,
+        Self::LevelZero,
         Self::CpuAvx512,
         Self::CpuAvx2,
         Self::CpuNeon,
@@ -85,6 +88,7 @@ impl TargetArch {
             Self::CudaSm120a => "cuda-sm120a",
             Self::Metal => "metal",
             Self::VulkanCoopMat => "vulkan",
+            Self::LevelZero => "level-zero",
             Self::CpuAvx512 => "cpu-avx512",
             Self::CpuAvx2 => "cpu-avx2",
             Self::CpuNeon => "cpu-neon",
@@ -181,7 +185,7 @@ impl TargetArch {
             Self::CudaSm86 | Self::CudaSm89 | Self::CudaSm120a => Some(CUDA_MAX_SMEM_BYTES),
             Self::CudaSm90a => Some(CUDA_SM90_MAX_SMEM_BYTES),
             Self::Metal => Some(METAL_MAX_SMEM_BYTES),
-            Self::VulkanCoopMat => Some(VULKAN_MAX_SMEM_BYTES),
+            Self::VulkanCoopMat | Self::LevelZero => Some(VULKAN_MAX_SMEM_BYTES),
             Self::CpuAvx512 | Self::CpuAvx2 | Self::CpuNeon => None,
         }
     }
@@ -195,6 +199,7 @@ impl TargetArch {
             match self {
                 Self::Metal => "metal",
                 Self::VulkanCoopMat => "comp",
+                Self::LevelZero => "cl",
                 Self::CpuAvx512 | Self::CpuAvx2 | Self::CpuNeon => "cpp",
                 _ => "cu",
             }
@@ -225,11 +230,12 @@ impl FromStr for TargetArch {
             }
             "metal" | "msl" => Ok(Self::Metal),
             "vulkan" | "vulkan-coopmat" | "glsl" => Ok(Self::VulkanCoopMat),
+            "level-zero" | "level_zero" | "levelzero" | "l0" | "opencl" => Ok(Self::LevelZero),
             "cpu-avx512" | "avx512" => Ok(Self::CpuAvx512),
             "cpu-avx2" | "avx2" => Ok(Self::CpuAvx2),
             "cpu-neon" | "neon" => Ok(Self::CpuNeon),
             other => bail!(
-                "unknown target arch {other:?}; expected one of: cuda-sm75, cuda-sm80, cuda-sm86, cuda-sm89, cuda-sm90a, cuda-sm120a, metal, vulkan, cpu-avx512, cpu-avx2, cpu-neon"
+                "unknown target arch {other:?}; expected one of: cuda-sm75, cuda-sm80, cuda-sm86, cuda-sm89, cuda-sm90a, cuda-sm120a, metal, vulkan, level-zero, cpu-avx512, cpu-avx2, cpu-neon"
             ),
         }
     }
@@ -936,19 +942,23 @@ impl TileSchedule {
             TargetArch::VulkanCoopMat => {
                 ensure!(
                     !matches!(self.load_policy, LoadPolicy::TmaBulk | LoadPolicy::CpAsync),
-                    "LoadPolicy::{:?} is unsupported on Vulkan",
+                    "LoadPolicy::{:?} is unsupported on {arch}",
                     self.load_policy
                 );
-                ensure!(!self.pdl.enabled, "PDL is unsupported on Vulkan");
+                ensure!(!self.pdl.enabled, "PDL is unsupported on {arch}");
                 ensure!(
                     !matches!(self.reduce_scope, ReduceScope::Cluster { .. }),
-                    "thread-block clusters are unsupported on Vulkan"
+                    "thread-block clusters are unsupported on {arch}"
                 );
                 ensure!(
                     matches!(self.mma, MmaInst::None | MmaInst::VulkanCoopMat16x16),
-                    "MmaInst::{:?} is unsupported on Vulkan (expected None or VulkanCoopMat16x16)",
+                    "MmaInst::{:?} is unsupported on {arch} (expected None or VulkanCoopMat16x16)",
                     self.mma
                 );
+            }
+            TargetArch::LevelZero => {
+                // Level Zero OpenCL-C 2.0 baseline lowering lowers portable `.lam` schedules
+                // (ignoring CUDA-specific async copy / PDL / MMA hints) with zero unsupported-op errors.
             }
             TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => {
                 ensure!(
@@ -1343,7 +1353,7 @@ impl TileSchedule {
                 s.vec_bytes = s.vec_bytes.clamp(4, 16).next_power_of_two().min(16);
                 s.clamp_smem_for_limit(body, arch, METAL_MAX_SMEM_BYTES);
             }
-            TargetArch::VulkanCoopMat => {
+            TargetArch::VulkanCoopMat | TargetArch::LevelZero => {
                 s.pdl = PdlPolicy::disabled();
                 s.warp_spec = WarpSpecialize::None;
                 s.l2_swizzle = L2Swizzle::None;
@@ -1356,11 +1366,12 @@ impl TileSchedule {
                 if matches!(s.reduce_scope, ReduceScope::Cluster { .. }) {
                     s.reduce_scope = ReduceScope::Block;
                 }
-                s.mma = if s.mma != MmaInst::None
-                    || matches!(
-                        body,
-                        KernelBody::TiledGemm { .. } | KernelBody::TiledGemmDesc(_)
-                    ) {
+                s.mma = if arch == TargetArch::VulkanCoopMat
+                    && (s.mma != MmaInst::None
+                        || matches!(
+                            body,
+                            KernelBody::TiledGemm { .. } | KernelBody::TiledGemmDesc(_)
+                        )) {
                     MmaInst::VulkanCoopMat16x16
                 } else {
                     MmaInst::None

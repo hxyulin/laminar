@@ -80,7 +80,7 @@ pub fn emit_rust_bindings(
         TargetArch::CudaSm80 | TargetArch::CudaSm86 => BackendProfile::CudaSm80,
         TargetArch::CudaSm75 => BackendProfile::CudaSm75,
         TargetArch::Metal => BackendProfile::Metal,
-        TargetArch::VulkanCoopMat => BackendProfile::Vulkan,
+        TargetArch::VulkanCoopMat | TargetArch::LevelZero => BackendProfile::Vulkan,
         TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => {
             BackendProfile::CpuSimd
         }

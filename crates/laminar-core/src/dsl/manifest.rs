@@ -454,6 +454,7 @@ const fn backend_family(arch: TargetArch) -> &'static str {
         | TargetArch::CudaSm120a => "cuda",
         TargetArch::Metal => "metal",
         TargetArch::VulkanCoopMat => "vulkan",
+        TargetArch::LevelZero => "level_zero",
         TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => "cpu",
     }
 }

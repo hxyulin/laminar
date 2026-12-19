@@ -163,9 +163,8 @@ fn cpu_compile_flags(arch: TargetArch, wants_vnni: bool) -> Vec<String> {
                 "-pthread".to_owned(),
                 "-fno-trapping-math".to_owned(),
                 "-fno-math-errno".to_owned(),
-                "-fno-signed-zeros".to_owned(),
-                "-ffinite-math-only".to_owned(),
                 "-mavx512f".to_owned(),
+                "-mavx512bw".to_owned(),
                 "-mavx512vl".to_owned(),
                 "-mfma".to_owned(),
             ];
@@ -181,8 +180,6 @@ fn cpu_compile_flags(arch: TargetArch, wants_vnni: bool) -> Vec<String> {
                 "-pthread".to_owned(),
                 "-fno-trapping-math".to_owned(),
                 "-fno-math-errno".to_owned(),
-                "-fno-signed-zeros".to_owned(),
-                "-ffinite-math-only".to_owned(),
                 "-mavx2".to_owned(),
                 "-mfma".to_owned(),
                 "-mprefer-vector-width=256".to_owned(),
@@ -198,8 +195,6 @@ fn cpu_compile_flags(arch: TargetArch, wants_vnni: bool) -> Vec<String> {
             "-pthread".to_owned(),
             "-fno-trapping-math".to_owned(),
             "-fno-math-errno".to_owned(),
-            "-fno-signed-zeros".to_owned(),
-            "-ffinite-math-only".to_owned(),
         ],
     }
 }
@@ -210,6 +205,11 @@ fn emit_cpu_bundle_thunk(out: &mut String, sym: &str, program: &KernelProgram) {
     let params: Vec<TileParam> = match &program.body {
         KernelBody::Contract(c) => c.full_cuda_params(),
         KernelBody::TileProgram(tp) => tp.params.clone(),
+        KernelBody::TiledGemmDesc(g) => g.full_cuda_params(),
+        KernelBody::AttentionDesc(a) => a.full_cuda_params(),
+        KernelBody::MoeDesc(m) => m.full_cuda_params(),
+        KernelBody::UtilityDesc(u) => u.full_cuda_params(),
+        KernelBody::DflashDesc(d) => d.full_cuda_params(),
         _ => return,
     };
 
@@ -723,46 +723,29 @@ pub(crate) fn emit_cpu_program_body(
         KernelBody::TileProgram(tp) => emit_tile_program_cpu(src, entry_symbol, tp, program),
         KernelBody::Contract(c) => emit_contract_cpu(src, entry_symbol, c, program, arch),
         KernelBody::TiledGemmDesc(g) => {
-            emit_tiled_gemm_desc_cpu(src, entry_symbol, g, program, arch)
+            if let Some(grid) = crate::dsl::lower_canonical_cpu::emit_canonical_tiled_gemm_cpu(
+                src,
+                entry_symbol,
+                g,
+                arch,
+            ) {
+                grid
+            } else {
+                emit_tiled_gemm_desc_cpu(src, entry_symbol, g, program, arch)
+            }
         }
         KernelBody::Scan(s) => emit_scan_cpu(src, entry_symbol, s, program),
         KernelBody::AttentionDesc(a) => {
-            let _ = writeln!(
-                src,
-                "\n// Composable Attention IR ({}, kv={}) C++20 host fallback\n\
-                 extern \"C\" void {entry_symbol}(void* arg0) {{ (void)arg0; }}",
-                a.op.keyword(),
-                a.kv_enc
-            );
-            [a.num_kv_heads as u32, 1, a.num_splits as u32]
+            crate::dsl::lower_canonical_cpu::emit_attention_desc_cpu(src, entry_symbol, a, arch)
         }
         KernelBody::DflashDesc(d) => {
-            let _ = writeln!(
-                src,
-                "\n// Composable DFlash-2 IR ({}) C++20 host fallback\n\
-                 extern \"C\" void {entry_symbol}(void* arg0) {{ (void)arg0; }}",
-                d.op.keyword()
-            );
-            [1, 1, 1]
+            crate::dsl::lower_canonical_cpu::emit_dflash_desc_cpu(src, entry_symbol, d, arch)
         }
         KernelBody::UtilityDesc(u) => {
-            let _ = writeln!(
-                src,
-                "\n// Composable Utility IR ({}) C++20 host fallback\n\
-                 extern \"C\" void {entry_symbol}(void* arg0) {{ (void)arg0; }}",
-                u.op.keyword()
-            );
-            [1, 1, 1]
+            crate::dsl::lower_canonical_cpu::emit_utility_desc_cpu(src, entry_symbol, u, arch)
         }
         KernelBody::MoeDesc(m) => {
-            let _ = writeln!(
-                src,
-                "\n// Composable MoE IR ({}, weight={}) C++20 host fallback\n\
-                 extern \"C\" void {entry_symbol}(void* arg0) {{ (void)arg0; }}",
-                m.op.keyword(),
-                m.weight_enc.keyword()
-            );
-            [1, 1, 1]
+            crate::dsl::lower_canonical_cpu::emit_moe_desc_cpu(src, entry_symbol, m, arch)
         }
         KernelBody::Custom(custom) => {
             if custom.resolve_target(arch).is_none()
@@ -801,7 +784,7 @@ fn sanitize_ident(name: &str) -> String {
 
 const fn target_attr(arch: TargetArch) -> &'static str {
     match arch {
-        TargetArch::CpuAvx512 => "__attribute__((target(\"avx512f,avx512vl,fma\"))) ",
+        TargetArch::CpuAvx512 => "__attribute__((target(\"avx512f,avx512vl,avx512bw,fma\"))) ",
         TargetArch::CpuAvx2 => "__attribute__((target(\"avx2,fma\"))) ",
         _ => "",
     }
@@ -812,11 +795,7 @@ const fn target_attr(arch: TargetArch) -> &'static str {
     reason = "Emits self-contained C++20 SIMD dot-product and quantization helpers."
 )]
 fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch) {
-    let simd_inc = match arch {
-        TargetArch::CpuAvx512 | TargetArch::CpuAvx2 => "#include <immintrin.h>",
-        TargetArch::CpuNeon => "#include <arm_neon.h>",
-        _ => "",
-    };
+    let simd_inc = "#if defined(__x86_64__) || defined(_M_X64)\n#include <immintrin.h>\n#elif defined(__aarch64__) || defined(__ARM_NEON)\n#include <arm_neon.h>\n#endif";
     let simd_dot_impl = CPU_SIMD_DOT_CPP;
 
     let _ = writeln!(
@@ -1082,6 +1061,7 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch) {
     out.push_str("\nnamespace {\n");
     emit_cpu_hybrid_and_microkernels(out);
     out.push_str("}  // namespace\n");
+    out.push_str(crate::dsl::lower_canonical_cpu::CANONICAL_CPU_SIMD_HELPERS);
 }
 
 #[expect(

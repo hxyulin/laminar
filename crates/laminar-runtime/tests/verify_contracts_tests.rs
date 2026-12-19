@@ -87,4 +87,27 @@ fn live_gpu_canonical_contracts_pass_with_stress_and_qnan_canaries() {
             assert!(r.deterministic, "nondeterministic {} (cuda)", r.kernel);
         }
     }
+
+    // 3. Live host CPU SIMD (NEON on ARM64, AVX-512/AVX2 on x86_64) via DynLib.
+    let cfg_cpu = VerifyConfig {
+        target: VerifyTarget::Cpu,
+        suite: VerifySuiteFilter::All,
+        stress: true,
+        ..VerifyConfig::default()
+    };
+    let rep_cpu = verify_canonical_contracts(&cfg_cpu).expect("CPU SIMD verify run");
+    assert!(
+        rep_cpu.passed,
+        "CPU SIMD contract verification failed:\n{}",
+        rep_cpu.format_table()
+    );
+    assert_eq!(
+        rep_cpu.total, 31,
+        "expected all 31 canonical contracts on CPU SIMD"
+    );
+    for r in &rep_cpu.results {
+        assert_eq!(r.nonfinite_count, 0, "NaN in {} (cpu)", r.kernel);
+        assert!(!r.guard_corrupted, "guard corrupted in {} (cpu)", r.kernel);
+        assert!(r.deterministic, "nondeterministic {} (cpu)", r.kernel);
+    }
 }

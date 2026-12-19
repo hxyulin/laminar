@@ -421,7 +421,8 @@ fn default_coopt_build_options(cfg: &ModelConfig, target: &TargetSpec) -> GraphB
         | TargetArch::CudaSm86
         | TargetArch::CudaSm80
         | TargetArch::CudaSm75
-        | TargetArch::VulkanCoopMat => {
+        | TargetArch::VulkanCoopMat
+        | TargetArch::LevelZero => {
             // Drop from 8-bit to 4-bit whenever 8-bit weights exceed 85% of usable VRAM.
             let fits_8bit = estimate_fp8_weight_gib(cfg) <= target.usable_vram_gib * 0.85;
             let w_dt = if fits_8bit {
@@ -1702,7 +1703,10 @@ const fn default_mma_for(target: &TargetSpec) -> MmaInst {
         TargetArch::CudaSm75 => MmaInst::CudaM16n8k8F16,
         TargetArch::Metal => MmaInst::MetalSimdgroup8x8,
         TargetArch::VulkanCoopMat => MmaInst::VulkanCoopMat16x16,
-        TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => MmaInst::None,
+        TargetArch::LevelZero
+        | TargetArch::CpuAvx512
+        | TargetArch::CpuAvx2
+        | TargetArch::CpuNeon => MmaInst::None,
     }
 }
 
@@ -2169,6 +2173,7 @@ fn discover_concurrent_groups(
         | TargetArch::CudaSm80
         | TargetArch::CudaSm75 => "CUDA dual-stream",
         TargetArch::VulkanCoopMat => "Vulkan async compute",
+        TargetArch::LevelZero => "Level Zero command list",
         TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => "CPU parallel task",
     };
 
@@ -3357,6 +3362,7 @@ fn assign_concurrent_streams(
         | TargetArch::CudaSm80
         | TargetArch::CudaSm75 => "CUDA dual-stream",
         TargetArch::VulkanCoopMat => "Vulkan async compute",
+        TargetArch::LevelZero => "Level Zero command list",
         TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => "CPU parallel task",
     };
 

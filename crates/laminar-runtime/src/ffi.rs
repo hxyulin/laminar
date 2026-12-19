@@ -97,6 +97,7 @@ pub unsafe extern "C" fn laminar_rt_emit_kernel_json(
         "cuda-sm120" | "sm_120a" | "cuda" => TargetArch::CudaSm120a,
         "metal" => TargetArch::Metal,
         "vulkan" => TargetArch::VulkanCoopMat,
+        "level-zero" | "level_zero" | "l0" => TargetArch::LevelZero,
         "cpu" | "neon" => TargetArch::CpuNeon,
         "avx512" => TargetArch::CpuAvx512,
         "avx2" => TargetArch::CpuAvx2,

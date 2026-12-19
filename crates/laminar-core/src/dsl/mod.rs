@@ -19,6 +19,8 @@ pub mod epilogue;
 pub mod ext;
 pub mod lower_attention_cuda;
 pub mod lower_attention_metal;
+pub mod lower_canonical_cpu;
+pub mod lower_canonical_vulkan;
 pub mod lower_contract_cuda;
 pub mod lower_contract_metal;
 pub mod lower_cpu;
@@ -71,8 +73,10 @@ pub use builder::{KernelBuilder, LamModuleBuilder};
 pub use canonical::{
     CANONICAL_CORE_KERNEL_NAMES, CanonicalAttentionKind, CanonicalBundleSpec, CanonicalKvPrecision,
     CanonicalMoeKind, CanonicalOpSet, CanonicalWeightPrecision, DecoderKernelRequirements,
-    canonical_core_programs, canonical_symbol_aliases, emit_canonical_decoder_cuda_source,
-    emit_canonical_decoder_metal_source, select_canonical_decoder_programs,
+    canonical_core_programs, canonical_symbol_aliases, emit_canonical_decoder_cpu_source,
+    emit_canonical_decoder_cpu_source_for_arch, emit_canonical_decoder_cuda_source,
+    emit_canonical_decoder_level_zero_source, emit_canonical_decoder_metal_source,
+    emit_canonical_decoder_vulkan_shaders, select_canonical_decoder_programs,
 };
 pub use codec::{CompanionNaming, CudaCodecTier, FormatCodec};
 pub use contract_ir::{AbsVqVariant, ContractGeometry, ContractSpec};
@@ -84,9 +88,9 @@ pub use ext::{CustomKernelOp, InlineTarget, PdlMode, SourceLoc};
 pub use lower_cpu::emit_cpu_bundle;
 pub use lower_cuda::emit_cuda_bundle;
 pub use lower_level_zero::{
-    emit_level_zero, emit_level_zero_conv2d_fsv16, level_zero_contract_conv2d_dispatch,
-    level_zero_conv2d_fsv16_dispatch, level_zero_conv2d_fsv16_tile,
-    level_zero_tile_program_dispatch,
+    emit_level_zero, emit_level_zero_bundle, emit_level_zero_conv2d_fsv16,
+    level_zero_contract_conv2d_dispatch, level_zero_conv2d_fsv16_dispatch,
+    level_zero_conv2d_fsv16_tile, level_zero_tile_program_dispatch,
 };
 pub use lower_metal::emit_metal_bundle;
 pub use manifest::{DispatchKey, LaminarManifest, ManifestEntry, sha256_hex};
@@ -427,6 +431,9 @@ mod tests {
                     TargetArch::VulkanCoopMat => {
                         assert!(emitted.source.contains("#version 460"));
                         assert!(emitted.source.contains("GL_KHR_shader_subgroup_arithmetic"));
+                    }
+                    TargetArch::LevelZero => {
+                        assert!(emitted.source.contains("kernel void "));
                     }
                     TargetArch::CpuAvx512 => {
                         assert!(emitted.source.contains("avx512f,avx512vl"));

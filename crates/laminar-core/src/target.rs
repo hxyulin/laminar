@@ -205,6 +205,7 @@ impl TargetSpec {
             TargetArch::CudaSm120a => "rtx5090",
             TargetArch::Metal => "metal-m5-max",
             TargetArch::VulkanCoopMat => "rx7900xtx",
+            TargetArch::LevelZero => "nuc-iris-xe",
             TargetArch::CpuAvx512 => "cpu-avx512",
             TargetArch::CpuAvx2 => "cpu-avx2",
             TargetArch::CpuNeon => "cpu-neon",
@@ -939,7 +940,7 @@ impl TargetSpec {
             TargetArch::CudaSm80 | TargetArch::CudaSm86 => BackendProfile::CudaSm80,
             TargetArch::CudaSm75 => BackendProfile::CudaSm75,
             TargetArch::Metal => BackendProfile::Metal,
-            TargetArch::VulkanCoopMat => BackendProfile::Vulkan,
+            TargetArch::VulkanCoopMat | TargetArch::LevelZero => BackendProfile::Vulkan,
             TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => {
                 BackendProfile::CpuSimd
             }

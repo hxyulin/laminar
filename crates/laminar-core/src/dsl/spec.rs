@@ -1187,6 +1187,10 @@ impl KernelProgram {
             | TargetArch::CudaSm120a => lower_cuda::emit_cuda(self, arch),
             TargetArch::Metal => lower_metal::emit_metal(self),
             TargetArch::VulkanCoopMat => lower_vulkan::emit_vulkan(self),
+            TargetArch::LevelZero => super::lower_level_zero::emit_level_zero(
+                self,
+                &crate::target::TargetSpec::for_arch(TargetArch::LevelZero),
+            ),
             TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => {
                 lower_cpu::emit_cpu(self, arch)
             }

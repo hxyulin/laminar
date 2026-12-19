@@ -22,7 +22,7 @@ pub(crate) fn verify_command() -> Command {
                 .long("target")
                 .value_name("TARGET")
                 .default_value("auto")
-                .help("Execution backend (auto, metal, metal3, cuda)"),
+                .help("Execution backend (auto, metal, metal3, cuda, vulkan, cpu)"),
         )
         .arg(
             Arg::new("suite")

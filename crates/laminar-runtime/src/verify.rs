@@ -17,6 +17,7 @@
 //!    [`laminar_core::dsl::reference_eval`].
 
 use std::{
+    collections::BTreeMap,
     ffi::c_void,
     fmt::Write as _,
     path::{Path, PathBuf},
@@ -25,8 +26,8 @@ use std::{
 use anyhow::{Context as _, bail, ensure};
 use laminar_core::{
     dsl::{
-        KernelProgram, NormWeightMode, TargetArch, canonical_core_programs, emit_cuda_bundle,
-        emit_metal_bundle,
+        KernelBody, KernelProgram, NormWeightMode, TargetArch, canonical_core_programs,
+        emit_cpu_bundle, emit_cuda_bundle, emit_metal_bundle,
         reference_eval::{
             MoeRouterInput, Nvfp4GemmInput, Nvfp4GemmOutput, bf16_to_f64, dequant_nvfp4_block16,
             f64_to_bf16, f64_to_fp8_e4m3, ref_add_inplace_bf16, ref_argmax_f32,
@@ -34,6 +35,7 @@ use laminar_core::{
             ref_moe_router_topk, ref_post_norm_add_rmsnorm_bf16, ref_qk_norm_kv_append_nvfp4,
             ref_qk_norm_rope_kv_append_bf16, ref_rmsnorm_bf16, ref_swiglu_bf16,
         },
+        tile_ir::TileParam,
         verify_program_memory_model,
     },
     lang::parse_lam,
@@ -42,9 +44,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     cache::KernelCache,
+    cpu::{CompiledCpuKernel, CpuSimdRuntime},
     cuda::{CuDevicePtr, CudaRuntime, compile_cubin_cached},
     metal::{MetalBuffer, MetalLanguageVersion, MetalLibrary, MetalRuntime},
     parity::{NumberFormat, QuantRole, TestInputSuite, synthesize_buffer_for_role},
+    vulkan::{VulkanBuffer, VulkanPipeline, VulkanRuntime, compile_glsl_cached, validate_spirv},
 };
 
 /// Default guard canary tail appended after every logical GPU input and output buffer (4 KiB).
@@ -150,11 +154,11 @@ impl Default for VerifyContract {
     }
 }
 
-/// Target GPU backend selected for live contract verification.
+/// Target execution backend selected for live contract verification.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerifyTarget {
-    /// Automatically pick the live GPU backend on this host (`Metal` on macOS, `Cuda` on Linux).
+    /// Automatically pick the live backend on this host (`Metal` -> `Cuda` -> `Vulkan` -> `Cpu`).
     #[default]
     Auto,
     /// Apple Silicon Metal (Metal 4.0 Neural Accelerator on macOS 26+, else highest supported).
@@ -163,6 +167,10 @@ pub enum VerifyTarget {
     Metal3,
     /// NVIDIA CUDA (`sm_120a` on Blackwell / `sm_89` on Ada via `libcuda.so.1` + `nvcc`).
     Cuda,
+    /// Vulkan 1.3 (`ash` dynamic loader + `glslc` + `spirv-val`, NVIDIA / AMD RADV / Intel ANV).
+    Vulkan,
+    /// Host CPU SIMD (`clang++` NEON on Apple Silicon, `g++` AVX-512/AVX2 on x86_64 via `DynLib`).
+    Cpu,
 }
 
 impl VerifyTarget {
@@ -173,7 +181,11 @@ impl VerifyTarget {
             "metal" | "metal4" => Ok(Self::Metal),
             "metal3" | "msl31" | "msl3" => Ok(Self::Metal3),
             "cuda" | "sm120" | "sm120a" | "sm89" => Ok(Self::Cuda),
-            other => bail!("unknown verify target `{other}` (expected: auto, metal, metal3, cuda)"),
+            "vulkan" | "vk" | "spirv" => Ok(Self::Vulkan),
+            "cpu" | "cpu-simd" | "avx512" | "avx2" | "neon" => Ok(Self::Cpu),
+            other => bail!(
+                "unknown verify target `{other}` (expected: auto, metal, metal3, cuda, vulkan, cpu)"
+            ),
         }
     }
 }
@@ -611,6 +623,8 @@ enum ActiveBackendKind {
     Metal4,
     Metal31,
     Cuda,
+    Vulkan,
+    Cpu,
 }
 
 enum GpuExecutor {
@@ -624,6 +638,17 @@ enum GpuExecutor {
     Cuda {
         rt: CudaRuntime,
         cubin_path: PathBuf,
+        label: String,
+        device_name: String,
+    },
+    Vulkan {
+        rt: VulkanRuntime,
+        pipelines: BTreeMap<String, VulkanPipeline>,
+        label: String,
+        device_name: String,
+    },
+    Cpu {
+        compiled: CompiledCpuKernel,
         label: String,
         device_name: String,
     },
@@ -661,7 +686,55 @@ fn select_verified_programs() -> Vec<KernelProgram> {
         .collect()
 }
 
+fn detect_host_cpu_arch() -> TargetArch {
+    #[cfg(target_arch = "aarch64")]
+    {
+        TargetArch::CpuNeon
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+        {
+            TargetArch::CpuAvx512
+        } else {
+            TargetArch::CpuAvx2
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        TargetArch::CpuAvx2
+    }
+}
+
+fn program_vk_binding_and_push_counts(prog: &KernelProgram) -> (u32, u32) {
+    let params: Vec<TileParam> = match &prog.body {
+        KernelBody::TileProgram(tp) => tp.params.clone(),
+        KernelBody::TiledGemmDesc(g) => g.full_cuda_params(),
+        KernelBody::AttentionDesc(a) => a.full_cuda_params(),
+        KernelBody::MoeDesc(m) => m.full_cuda_params(),
+        KernelBody::UtilityDesc(u) => u.full_cuda_params(),
+        KernelBody::DflashDesc(d) => d.full_cuda_params(),
+        KernelBody::Contract(c) => c.full_cuda_params(),
+        _ => Vec::new(),
+    };
+    let mut num_bindings = 0u32;
+    let mut num_scalars = 0u32;
+    for p in params {
+        match p {
+            TileParam::Buffer { .. } => num_bindings += 1,
+            TileParam::Scalar { .. } => num_scalars += 1,
+        }
+    }
+    (num_bindings, num_scalars * 4)
+}
+
 impl GpuExecutor {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Initializes Metal 4/3.1, CUDA, Vulkan 1.3 (ash + glslc + spirv-val), or CPU SIMD (DynLib) executors."
+    )]
     fn open(cfg: &VerifyConfig) -> anyhow::Result<Self> {
         let cache = KernelCache::default_dir()?;
         let programs = select_verified_programs();
@@ -672,8 +745,10 @@ impl GpuExecutor {
                     VerifyTarget::Metal
                 } else if CudaRuntime::is_available() {
                     VerifyTarget::Cuda
+                } else if VulkanRuntime::is_available() {
+                    VerifyTarget::Vulkan
                 } else {
-                    bail!("no live Metal or CUDA GPU detected on this host");
+                    VerifyTarget::Cpu
                 }
             }
             other => other,
@@ -725,6 +800,51 @@ impl GpuExecutor {
                     device_name,
                 })
             }
+            VerifyTarget::Vulkan => {
+                let rt = VulkanRuntime::new()?;
+                let info = rt.device_info().clone();
+                let mut pipelines = BTreeMap::new();
+                for prog in &programs {
+                    let emitted = prog
+                        .adapted_for(TargetArch::VulkanCoopMat)
+                        .emit(TargetArch::VulkanCoopMat)
+                        .with_context(|| format!("emit Vulkan GLSL for `{}`", prog.name))?;
+                    let spirv = compile_glsl_cached(&emitted.source, Some(&cache))
+                        .with_context(|| format!("compile GLSL -> SPIR-V for `{}`", prog.name))?;
+                    let _validated = validate_spirv(&spirv)
+                        .with_context(|| format!("spirv-val failed for `{}`", prog.name))?;
+                    let (num_bindings, push_bytes) = program_vk_binding_and_push_counts(prog);
+                    let pipe = rt
+                        .create_pipeline_from_spirv(&spirv, num_bindings, push_bytes)
+                        .with_context(|| format!("create Vulkan pipeline for `{}`", prog.name))?;
+                    pipelines.insert(prog.name.clone(), pipe);
+                }
+                let label = format!("vulkan-{}.{}", info.api_version.0, info.api_version.1);
+                let device_name = info.device_name;
+                Ok(Self::Vulkan {
+                    rt,
+                    pipelines,
+                    label,
+                    device_name,
+                })
+            }
+            VerifyTarget::Cpu => {
+                let cpu_arch = detect_host_cpu_arch();
+                let emitted = emit_cpu_bundle("laminar_verify_cpu", &programs, cpu_arch)?;
+                let cpu_rt = CpuSimdRuntime::with_arch(cache, cpu_arch);
+                let compiled = cpu_rt.compile_emitted(&emitted)?;
+                let label = format!("{cpu_arch}");
+                let device_name = format!(
+                    "Host CPU ({}, {})",
+                    std::env::consts::ARCH,
+                    cpu_arch.as_str()
+                );
+                Ok(Self::Cpu {
+                    compiled,
+                    label,
+                    device_name,
+                })
+            }
             VerifyTarget::Auto => unreachable!("resolved above"),
         }
     }
@@ -733,18 +853,26 @@ impl GpuExecutor {
         match self {
             Self::Metal { kind, .. } => *kind,
             Self::Cuda { .. } => ActiveBackendKind::Cuda,
+            Self::Vulkan { .. } => ActiveBackendKind::Vulkan,
+            Self::Cpu { .. } => ActiveBackendKind::Cpu,
         }
     }
 
     fn label(&self) -> &str {
         match self {
-            Self::Metal { label, .. } | Self::Cuda { label, .. } => label,
+            Self::Metal { label, .. }
+            | Self::Cuda { label, .. }
+            | Self::Vulkan { label, .. }
+            | Self::Cpu { label, .. } => label,
         }
     }
 
     fn device_name(&self) -> &str {
         match self {
-            Self::Metal { device_name, .. } | Self::Cuda { device_name, .. } => device_name,
+            Self::Metal { device_name, .. }
+            | Self::Cuda { device_name, .. }
+            | Self::Vulkan { device_name, .. }
+            | Self::Cpu { device_name, .. } => device_name,
         }
     }
 
@@ -762,6 +890,10 @@ impl GpuExecutor {
             Self::Cuda { rt, cubin_path, .. } => {
                 run_cuda_guarded_twice(rt, cubin_path, bufs, steps, guard_bytes)
             }
+            Self::Vulkan { rt, pipelines, .. } => {
+                run_vulkan_guarded_twice(rt, pipelines, bufs, steps, guard_bytes)
+            }
+            Self::Cpu { compiled, .. } => run_cpu_guarded_twice(compiled, bufs, steps, guard_bytes),
         }
     }
 }
@@ -934,6 +1066,141 @@ fn run_cuda_guarded_twice(
         let _ = unsafe { rt.free(p) };
     }
     exec_result
+}
+
+fn run_vulkan_guarded_twice(
+    rt: &VulkanRuntime,
+    pipelines: &BTreeMap<String, VulkanPipeline>,
+    bufs: &[GuardedBufArg],
+    steps: &[DispatchStep<'_>],
+    guard_bytes: usize,
+) -> anyhow::Result<GuardedRunResult> {
+    let mut vk_bufs: Vec<VulkanBuffer> = Vec::with_capacity(bufs.len());
+    for b in bufs {
+        let total = (b.initial_bytes.len() + guard_bytes).next_multiple_of(4);
+        vk_bufs.push(rt.alloc_buffer(total)?);
+    }
+
+    let mut graph_builder = rt.begin_graph(false)?;
+    for st in steps {
+        let pipe = pipelines
+            .get(st.symbol)
+            .ok_or_else(|| anyhow::anyhow!("missing Vulkan pipeline for `{}`", st.symbol))?;
+        let bound: Vec<&VulkanBuffer> = st.buf_indices.iter().map(|&i| &vk_bufs[i]).collect();
+        let pc = pack_metal_params(&st.scalars);
+        graph_builder.add_dispatch(pipe, &bound, &pc, st.grid, true)?;
+    }
+    let graph = graph_builder.build()?;
+
+    let mut run_once = || -> anyhow::Result<(Vec<Vec<u8>>, bool)> {
+        for (spec, vb) in bufs.iter().zip(vk_bufs.iter_mut()) {
+            let n = spec.initial_bytes.len();
+            let dst = vb.as_mut_slice();
+            dst[..n].copy_from_slice(&spec.initial_bytes);
+            fill_qnan_canary(&mut dst[n..n + guard_bytes], spec.canary);
+        }
+
+        graph.replay()?;
+
+        let mut corrupted = false;
+        let mut outputs = Vec::with_capacity(bufs.len());
+        for (spec, vb) in bufs.iter().zip(&vk_bufs) {
+            let n = spec.initial_bytes.len();
+            let raw = vb.as_slice();
+            if !verify_qnan_canary_intact(&raw[n..n + guard_bytes], spec.canary) {
+                corrupted = true;
+            }
+            if spec.is_output {
+                outputs.push(raw[..n].to_vec());
+            } else {
+                outputs.push(Vec::new());
+            }
+        }
+        Ok((outputs, corrupted))
+    };
+
+    let (run1, c1) = run_once()?;
+    let (run2, c2) = run_once()?;
+    Ok(GuardedRunResult {
+        run1,
+        run2,
+        guard_corrupted: c1 || c2,
+    })
+}
+
+fn run_cpu_guarded_twice(
+    compiled: &CompiledCpuKernel,
+    bufs: &[GuardedBufArg],
+    steps: &[DispatchStep<'_>],
+    guard_bytes: usize,
+) -> anyhow::Result<GuardedRunResult> {
+    type CpuThunkFn = unsafe extern "C" fn(*const c_void);
+
+    let mut thunks: Vec<CpuThunkFn> = Vec::with_capacity(steps.len());
+    for st in steps {
+        let sym_name = format!("{}_thunk", st.symbol);
+        let ptr = compiled
+            .lookup(&sym_name)
+            .with_context(|| format!("missing CPU thunk symbol `{sym_name}`"))?;
+        // SAFETY: `emit_cpu_bundle_thunk` emits `extern "C" void <sym>_thunk(const void*)`.
+        let f: CpuThunkFn = unsafe { std::mem::transmute::<*mut c_void, CpuThunkFn>(ptr) };
+        thunks.push(f);
+    }
+
+    let run_once = || -> anyhow::Result<(Vec<Vec<u8>>, bool)> {
+        let mut host_bufs: Vec<Vec<u8>> = bufs
+            .iter()
+            .map(|spec| {
+                let n = spec.initial_bytes.len();
+                let mut v = vec![0u8; n + guard_bytes];
+                v[..n].copy_from_slice(&spec.initial_bytes);
+                fill_qnan_canary(&mut v[n..], spec.canary);
+                v
+            })
+            .collect();
+
+        for (st, &thunk) in steps.iter().zip(&thunks) {
+            let mut raw_args: Vec<u64> =
+                Vec::with_capacity(st.buf_indices.len() + st.scalars.len());
+            for &bi in &st.buf_indices {
+                raw_args.push(host_bufs[bi].as_mut_ptr() as usize as u64);
+            }
+            for &s in &st.scalars {
+                match s {
+                    ScalarArg::U32(v) => raw_args.push(u64::from(v)),
+                    ScalarArg::F32(v) => raw_args.push(u64::from(v.to_bits())),
+                }
+            }
+            // SAFETY: `thunk` expects a pointer to `uint64_t[]` matching `full_cuda_params()`,
+            // and all buffer pointers stay live across the synchronous CPU call.
+            unsafe {
+                thunk(raw_args.as_ptr().cast::<c_void>());
+            }
+        }
+
+        let mut corrupted = false;
+        let mut outputs = Vec::with_capacity(bufs.len());
+        for (spec, hb) in bufs.iter().zip(&host_bufs) {
+            let n = spec.initial_bytes.len();
+            if !verify_qnan_canary_intact(&hb[n..], spec.canary) {
+                corrupted = true;
+            }
+            if spec.is_output {
+                outputs.push(hb[..n].to_vec());
+            } else {
+                outputs.push(Vec::new());
+            }
+        }
+        Ok((outputs, corrupted))
+    };
+
+    let (run1, c1) = run_once()?;
+    let (run2, c2) = run_once()?;
+    Ok(GuardedRunResult {
+        run1,
+        run2,
+        guard_corrupted: c1 || c2,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1503,6 +1770,7 @@ fn verify_gemm_suite(
         ActiveBackendKind::Metal4 => [256, 1, 1],
         ActiveBackendKind::Metal31 => [64, 1, 1],
         ActiveBackendKind::Cuda => [128, 1, 1],
+        ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => [16, 16, 1],
     };
     for (case_name, m, n, k, stress, suite_tag) in [
         (
@@ -1631,7 +1899,7 @@ fn verify_gemm_suite(
             GuardedBufArg::output_bf16(m * n),
         ];
         let tile_m = match kind {
-            ActiveBackendKind::Cuda => 64u32,
+            ActiveBackendKind::Cuda | ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => 64u32,
             ActiveBackendKind::Metal4 | ActiveBackendKind::Metal31 => 128u32,
         };
         let steps = vec![DispatchStep {
@@ -2047,6 +2315,9 @@ fn verify_attn_suite(
                 ([n_kv as u32, (n_toks as u32).div_ceil(2), 1], [128, 1, 1])
             }
             ActiveBackendKind::Cuda => ([n_kv as u32, n_toks as u32, 1], [128, 1, 1]),
+            ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => {
+                ([n_q as u32, n_toks as u32, 1], [128, 1, 1])
+            }
         };
         let steps = vec![DispatchStep {
             symbol: "laminar_gqa_attn_bf16",
@@ -2187,6 +2458,11 @@ fn verify_attn_suite(
                 [n_q as u32, n_toks as u32, n_splits as u32],
                 [32, 1, 1],
                 [head_dim as u32, 1, 1],
+            ),
+            ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => (
+                [n_q as u32, n_toks as u32, n_splits as u32],
+                [128, 1, 1],
+                [128, 1, 1],
             ),
         };
         let steps = vec![
@@ -2363,6 +2639,9 @@ fn verify_attn_suite(
                 [n_kv as u32, n_toks as u32, n_splits as u32],
                 [head_dim as u32, 1, 1],
             ),
+            ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => {
+                ([n_q as u32, n_toks as u32, n_splits as u32], [128, 1, 1])
+            }
         };
         let steps = vec![
             DispatchStep {

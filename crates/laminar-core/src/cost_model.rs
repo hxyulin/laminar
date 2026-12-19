@@ -314,7 +314,7 @@ pub fn launch_overhead_us(
                 (1.10, 1.10)
             }
         }
-        TargetArch::VulkanCoopMat => (1.50, 1.00),
+        TargetArch::VulkanCoopMat | TargetArch::LevelZero => (1.50, 1.00),
         TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => (0.45, 0.30),
     }
 }
@@ -370,7 +370,7 @@ pub fn peak_tflops_for(target: &TargetSpec, mma: MmaInst) -> f64 {
             MmaInst::MetalSimdgroup8x8 => sm * 0.95,
             _ => sm * 0.48,
         },
-        TargetArch::VulkanCoopMat => match mma {
+        TargetArch::VulkanCoopMat | TargetArch::LevelZero => match mma {
             MmaInst::VulkanCoopMat16x16 => {
                 if target.subgroup_size == 16 {
                     sm * 2.0
@@ -445,7 +445,10 @@ pub fn estimate_blocks_per_sm(
     let max_threads_per_sm: u32 = match target.arch {
         TargetArch::CudaSm90a | TargetArch::CudaSm80 => 2048,
         TargetArch::CudaSm120a | TargetArch::CudaSm89 | TargetArch::CudaSm86 => 1536,
-        TargetArch::CudaSm75 | TargetArch::Metal | TargetArch::VulkanCoopMat => 1024,
+        TargetArch::CudaSm75
+        | TargetArch::Metal
+        | TargetArch::VulkanCoopMat
+        | TargetArch::LevelZero => 1024,
         TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => 1,
     };
     let max_hw_blocks_per_sm: u32 = match target.arch {
@@ -454,7 +457,8 @@ pub fn estimate_blocks_per_sm(
         TargetArch::CudaSm86
         | TargetArch::CudaSm75
         | TargetArch::Metal
-        | TargetArch::VulkanCoopMat => 16,
+        | TargetArch::VulkanCoopMat
+        | TargetArch::LevelZero => 16,
         TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => 1,
     };
 
@@ -606,7 +610,7 @@ pub fn effective_bandwidth_gbs(
         | TargetArch::CudaSm86
         | TargetArch::CudaSm80 => 0.93,
         TargetArch::CudaSm75 | TargetArch::Metal => 0.90,
-        TargetArch::VulkanCoopMat => 0.86,
+        TargetArch::VulkanCoopMat | TargetArch::LevelZero => 0.86,
         TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => 0.88,
     };
 

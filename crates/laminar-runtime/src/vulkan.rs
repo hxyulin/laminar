@@ -399,8 +399,10 @@ impl VulkanRuntime {
         let mut required_subgroup_size_compute = false;
         let mut feat_f16 = vk::PhysicalDeviceShaderFloat16Int8Features::default();
         let mut feat_16bit = vk::PhysicalDevice16BitStorageFeatures::default();
+        let mut feat_8bit = vk::PhysicalDevice8BitStorageFeatures::default();
         let mut feat_sg_ctrl = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
         let mut feat_sg_ext = vk::PhysicalDeviceShaderSubgroupExtendedTypesFeatures::default();
+        let mut supports_int16 = false;
 
         if props.api_version >= vk::API_VERSION_1_1 {
             let mut sub_props = vk::PhysicalDeviceSubgroupProperties::default();
@@ -430,14 +432,18 @@ impl VulkanRuntime {
             let mut feats2 = vk::PhysicalDeviceFeatures2::default()
                 .push_next(&mut feat_f16)
                 .push_next(&mut feat_16bit)
+                .push_next(&mut feat_8bit)
                 .push_next(&mut feat_sg_ctrl)
                 .push_next(&mut feat_sg_ext);
             // SAFETY: `phys_dev` supports Vulkan 1.1+ and `pNext` chain stays live across call.
             unsafe { instance.get_physical_device_features2(phys_dev, &mut feats2) };
+            supports_int16 = feats2.features.shader_int16 == vk::TRUE;
         }
 
         let supports_fp16 = feat_f16.shader_float16 == vk::TRUE;
+        let supports_int8 = feat_f16.shader_int8 == vk::TRUE;
         let supports_16bit_storage = feat_16bit.storage_buffer16_bit_access == vk::TRUE;
+        let supports_8bit_storage = feat_8bit.storage_buffer8_bit_access == vk::TRUE;
         let supports_subgroup_size_control = feat_sg_ctrl.subgroup_size_control == vk::TRUE
             && feat_sg_ctrl.compute_full_subgroups == vk::TRUE
             && props.api_version >= vk::API_VERSION_1_3;
@@ -453,36 +459,48 @@ impl VulkanRuntime {
             .iter()
             .any(|mt| mt.property_flags.contains(unified_flags));
 
-        // Create logical VkDevice enabling supported FP16, 16-bit SSBO storage, subgroup extended
-        // types, and Vulkan 1.3 subgroup size control features.
+        // Create logical VkDevice enabling supported FP16/Int8/Int16, 8/16-bit SSBO storage,
+        // subgroup extended types, and Vulkan 1.3 subgroup size control features.
         let mut enable_sg_ext = vk::PhysicalDeviceShaderSubgroupExtendedTypesFeatures::default()
             .shader_subgroup_extended_types(supports_sg_ext);
         let mut enable_sg_ctrl = vk::PhysicalDeviceSubgroupSizeControlFeatures::default()
             .subgroup_size_control(supports_subgroup_size_control)
             .compute_full_subgroups(supports_subgroup_size_control);
+        let mut enable_8bit = vk::PhysicalDevice8BitStorageFeatures::default()
+            .storage_buffer8_bit_access(supports_8bit_storage)
+            .uniform_and_storage_buffer8_bit_access(
+                feat_8bit.uniform_and_storage_buffer8_bit_access == vk::TRUE,
+            );
         let mut enable_16bit = vk::PhysicalDevice16BitStorageFeatures::default()
             .storage_buffer16_bit_access(supports_16bit_storage)
             .uniform_and_storage_buffer16_bit_access(
                 feat_16bit.uniform_and_storage_buffer16_bit_access == vk::TRUE,
             );
-        let mut enable_f16 =
-            vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_float16(supports_fp16);
+        let mut enable_f16 = vk::PhysicalDeviceShaderFloat16Int8Features::default()
+            .shader_float16(supports_fp16)
+            .shader_int8(supports_int8);
+        let core_feats = vk::PhysicalDeviceFeatures::default().shader_int16(supports_int16);
 
         let priorities = [1.0_f32];
         let queue_cis = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family)
             .queue_priorities(&priorities)];
-        let mut dev_ci = vk::DeviceCreateInfo::default().queue_create_infos(&queue_cis);
+        let mut dev_ci = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queue_cis)
+            .enabled_features(&core_feats);
         if supports_sg_ext {
             dev_ci = dev_ci.push_next(&mut enable_sg_ext);
         }
         if supports_subgroup_size_control {
             dev_ci = dev_ci.push_next(&mut enable_sg_ctrl);
         }
+        if supports_8bit_storage {
+            dev_ci = dev_ci.push_next(&mut enable_8bit);
+        }
         if supports_16bit_storage {
             dev_ci = dev_ci.push_next(&mut enable_16bit);
         }
-        if supports_fp16 {
+        if supports_fp16 || supports_int8 {
             dev_ci = dev_ci.push_next(&mut enable_f16);
         }
 
