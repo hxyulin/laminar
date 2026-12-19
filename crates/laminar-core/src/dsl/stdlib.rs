@@ -160,6 +160,10 @@ pub const STDLIB_SUITE_SOURCES: &[(&str, &str)] = &[
         "muse_glimmer_dflash.lam",
         include_str!("../../../../stdlib/muse_glimmer_dflash.lam"),
     ),
+    (
+        "core_ops.lam",
+        include_str!("../../../../stdlib/core_ops.lam"),
+    ),
 ];
 
 /// Canonical names of all 34 unified Mistral 5 (`NemoChonk-Nano-95B-A7B`) Metal + CUDA kernels.
@@ -741,6 +745,18 @@ fn classify_program(program: &KernelProgram) -> (String, Vec<String>) {
             tags.push("attention_desc".to_owned());
             "attention"
         }
+        KernelBody::DflashDesc(_) => {
+            tags.push("dflash_desc".to_owned());
+            "dflash"
+        }
+        KernelBody::UtilityDesc(_) => {
+            tags.push("utility_desc".to_owned());
+            "utility"
+        }
+        KernelBody::MoeDesc(_) => {
+            tags.push("moe_desc".to_owned());
+            "moe"
+        }
         KernelBody::Custom(custom) => {
             tags.push("custom".to_owned());
             if custom.op_name.contains("gemv") {
@@ -910,9 +926,16 @@ mod tests {
                 "CUDA sm_89 bundle missing `void {name}(`"
             );
         }
-        assert!(metal_src.contains("namespace mg_metal"));
+        for p in &progs {
+            assert!(
+                !matches!(p.body, KernelBody::Custom(_)),
+                "Muse Glimmer kernel `{}` must be 100% declarative (not Custom)",
+                p.name
+            );
+        }
+        assert!(!metal_src.contains("namespace mg_metal"));
         assert!(!metal_src.contains("namespace mg_cuda"));
-        assert!(cuda_sm120.contains("namespace mg_cuda"));
+        assert!(!cuda_sm120.contains("namespace mg_cuda"));
         assert!(!cuda_sm120.contains("namespace mg_metal"));
     }
 }

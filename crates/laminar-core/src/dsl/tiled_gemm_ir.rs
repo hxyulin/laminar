@@ -130,6 +130,10 @@ pub struct TiledGemmSpec {
     /// for NVFP4 W4A4 (`nvfp4 x nvfp4`), W4A8 (`fp8_e4m3 x nvfp4`), and W4A16 (`bf16 x nvfp4`).
     #[serde(default)]
     pub scalar_outer_scale: bool,
+    /// When `true`, emits the compact `u32` dims ABI `(x, w, y, m, n, k)` for dense BF16 tiled
+    /// GEMM and small-N K-reduction BF16 GEMM kernels.
+    #[serde(default)]
+    pub u32_dims: bool,
     /// Typed extra epilogue parameters (e.g. `bias`, `residual`, `x_scale`, `w_scale`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_params: Vec<TileParam>,
@@ -171,6 +175,16 @@ impl TiledGemmSpec {
     #[must_use]
     pub const fn is_modelopt_nvfp4(&self) -> bool {
         self.scalar_outer_scale && matches!(self.weight_enc, QuantEncoding::Nvfp4)
+    }
+
+    /// Returns `true` when this descriptor uses the compact `u32` dims dense BF16 GEMM ABI
+    /// (`(x, w, y, m, n, k)` with `bf16 x bf16 -> bf16`).
+    #[must_use]
+    pub const fn is_u32_bf16(&self) -> bool {
+        self.u32_dims
+            && matches!(self.act_enc, QuantEncoding::Bf16)
+            && matches!(self.weight_enc, QuantEncoding::Bf16)
+            && matches!(self.out_enc, QuantEncoding::Bf16)
     }
 
     /// Returns the ordered CUDA C ABI parameter list.
@@ -336,6 +350,49 @@ impl TiledGemmSpec {
             return params;
         }
 
+        if self.is_u32_bf16() {
+            let mut params = vec![
+                TileParam::Buffer {
+                    name: "x".to_owned(),
+                    role: ArgRole::ActivationIn,
+                    encoding: QuantEncoding::Bf16,
+                    read_only: true,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                },
+                TileParam::Buffer {
+                    name: "w".to_owned(),
+                    role: ArgRole::ReadOnlyWeight,
+                    encoding: QuantEncoding::Bf16,
+                    read_only: true,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                },
+                TileParam::Buffer {
+                    name: "y".to_owned(),
+                    role: ArgRole::Output,
+                    encoding: QuantEncoding::Bf16,
+                    read_only: false,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                },
+            ];
+            params.extend(self.extra_params.iter().cloned());
+            params.push(TileParam::Scalar {
+                name: "m".to_owned(),
+                encoding: QuantEncoding::U32,
+            });
+            params.push(TileParam::Scalar {
+                name: "n".to_owned(),
+                encoding: QuantEncoding::U32,
+            });
+            params.push(TileParam::Scalar {
+                name: "k".to_owned(),
+                encoding: QuantEncoding::U32,
+            });
+            return params;
+        }
+
         if self.interleaved_scales && self.extra_params.len() >= 2 {
             let mut params = vec![
                 TileParam::Buffer {
@@ -494,10 +551,16 @@ impl TiledGemmSpec {
             (QuantEncoding::Nvfp4, QuantEncoding::Nvfp4) => MmaInst::CudaMxf4Nvf4Sm120,
             (QuantEncoding::F16, QuantEncoding::F16) => MmaInst::CudaM16n8k16F16,
             (QuantEncoding::Bf16, QuantEncoding::Nvfp4) if self.bm == 1 => MmaInst::None,
+            (QuantEncoding::Bf16, QuantEncoding::Bf16)
+                if self.is_u32_bf16() && self.bm <= 4 && self.bn <= 8 =>
+            {
+                MmaInst::None
+            }
             _ => MmaInst::CudaM16n8k16Bf16,
         };
         let block_threads = if self.bm >= 128
             || self.bn >= 128
+            || (self.is_u32_bf16() && self.bm <= 4 && self.bn <= 8)
             || (self.is_modelopt_nvfp4()
                 && self.act_enc == QuantEncoding::Bf16
                 && self.bm >= 64
@@ -509,6 +572,8 @@ impl TiledGemmSpec {
         };
         let (tile_m, tile_n, tile_k) = if self.bm == 1 {
             (1, self.bn.max(4), self.bk.max(16))
+        } else if self.is_u32_bf16() && self.bm <= 4 && self.bn <= 8 {
+            (self.bm, self.bn, self.bk.max(16))
         } else {
             (self.bm.max(16), self.bn.max(16), self.bk.max(16))
         };
@@ -594,6 +659,12 @@ impl TiledGemmSpec {
     /// Estimates CTA shared-memory bytes required by this tiled GEMM descriptor.
     #[must_use]
     pub fn estimated_smem_bytes(&self) -> usize {
+        if self.is_u32_bf16() {
+            if self.bm <= 4 && self.bn <= 8 {
+                return 8 * 8 * 4;
+            }
+            return 4 * 2 * 128 * 16;
+        }
         if self.is_modelopt_nvfp4() {
             if self.bm == 1 {
                 return 0;
@@ -664,6 +735,11 @@ impl TiledGemmSpec {
                 self.bn >= 4 && self.bn.is_multiple_of(4),
                 "tiled_gemm GEMV `bn` ({}) must be a multiple of 4",
                 self.bn
+            );
+        } else if self.is_u32_bf16() && self.bm <= 4 && self.bn <= 8 {
+            ensure!(
+                self.bm >= 1 && self.bn >= 1,
+                "tiled_gemm small-N `bm`/`bn` must be >= 1"
             );
         } else {
             ensure!(
@@ -875,15 +951,15 @@ mod tests {
             .collect();
         assert_eq!(
             tiled.len(),
-            20,
-            "expected all 20 Muse Glimmer NVFP4 GEMV/GEMM kernels to use TiledGemmDesc"
+            22,
+            "expected all 22 Muse Glimmer NVFP4 + BF16 GEMV/GEMM kernels to use TiledGemmDesc"
         );
 
         let mut seen_fusions = std::collections::BTreeSet::new();
         for prog in &tiled {
             if let crate::dsl::KernelBody::TiledGemmDesc(spec) = &prog.body {
                 seen_fusions.insert(spec.output_fusion.keyword());
-                assert!(spec.is_modelopt_nvfp4());
+                assert!(spec.is_modelopt_nvfp4() || spec.is_u32_bf16());
             }
             for arch in [
                 TargetArch::CudaSm120a,

@@ -7,12 +7,13 @@ use std::fmt::Write as _;
 
 use crate::dsl::{
     ArgRole, AttentionBatchMode, AttentionMaskKind, AttentionSpec, ContractGeometry, ContractSpec,
-    CustomKernelOp, EpilogueOp, IndexCond, IndexExpr, InlineTarget, KReductionOrder, KernelArgSpec,
-    KernelBody, KernelProgram, L2Swizzle, LoadPolicy, MemLayout, MmaInst, OccupancyContract,
+    CustomKernelOp, DflashSpec, EpilogueOp, IndexCond, IndexExpr, InlineTarget, KReductionOrder,
+    KernelArgSpec, KernelBody, KernelProgram, L2Swizzle, LoadPolicy, MemLayout, MmaInst,
+    MoeActivation, MoeBatchMode, MoeOp, MoeRouterMode, MoeSpec, MoeWeightEnc, OccupancyContract,
     OutputFusion, OutputGateKind, PdlPolicy, PdlTrigger, PosEncKind, QkNormKind, QuantEncoding,
     ReduceScope, ScanExecMode, ScanKind, ScanSpec, StagingMode, TileBinaryOp, TileDomain, TileExpr,
     TileParam, TileProgramSpec, TileReduceKind, TileSchedule, TileStmt, TileStoreOp, TileUnaryOp,
-    TiledGemmSpec, TiledGemmSwizzle, TuneSpace, WarpSpecialize,
+    TiledGemmSpec, TiledGemmSwizzle, TuneSpace, UtilityOp, UtilitySpec, WarpSpecialize,
 };
 
 use super::{
@@ -198,6 +199,69 @@ fn write_program(out: &mut String, program: &KernelProgram) {
             write_params_header(out, &program.name, &attn.params);
             write_attention_desc_body(out, attn);
             let mut default_sched = attn.default_schedule();
+            default_sched.pdl = program.schedule.pdl;
+            default_sched.occupancy = program.schedule.occupancy;
+            if program.schedule != default_sched {
+                out.push('\n');
+                write_schedule(out, &program.schedule, true);
+            }
+            if !program.epilogue.is_empty() {
+                out.push('\n');
+                write_epilogue(out, &program.epilogue);
+            }
+            if let Some(tune) = &program.tune_space
+                && !tune.is_empty()
+            {
+                out.push('\n');
+                write_tune_space(out, tune);
+            }
+        }
+        KernelBody::DflashDesc(dflash) => {
+            write_params_header(out, &program.name, &dflash.params);
+            write_dflash_desc_body(out, dflash);
+            let mut default_sched = dflash.default_schedule();
+            default_sched.pdl = program.schedule.pdl;
+            default_sched.occupancy = program.schedule.occupancy;
+            if program.schedule != default_sched {
+                out.push('\n');
+                write_schedule(out, &program.schedule, true);
+            }
+            if !program.epilogue.is_empty() {
+                out.push('\n');
+                write_epilogue(out, &program.epilogue);
+            }
+            if let Some(tune) = &program.tune_space
+                && !tune.is_empty()
+            {
+                out.push('\n');
+                write_tune_space(out, tune);
+            }
+        }
+        KernelBody::UtilityDesc(util) => {
+            write_params_header(out, &program.name, &util.params);
+            write_utility_desc_body(out, util);
+            let mut default_sched = util.default_schedule();
+            default_sched.pdl = program.schedule.pdl;
+            default_sched.occupancy = program.schedule.occupancy;
+            if program.schedule != default_sched {
+                out.push('\n');
+                write_schedule(out, &program.schedule, true);
+            }
+            if !program.epilogue.is_empty() {
+                out.push('\n');
+                write_epilogue(out, &program.epilogue);
+            }
+            if let Some(tune) = &program.tune_space
+                && !tune.is_empty()
+            {
+                out.push('\n');
+                write_tune_space(out, tune);
+            }
+        }
+        KernelBody::MoeDesc(moe) => {
+            write_params_header(out, &program.name, &moe.params);
+            write_moe_desc_body(out, moe);
+            let mut default_sched = moe.default_schedule();
             default_sched.pdl = program.schedule.pdl;
             default_sched.occupancy = program.schedule.occupancy;
             if program.schedule != default_sched {
@@ -1047,6 +1111,9 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
         KernelBody::TiledGemmDesc(_) => unreachable!("TiledGemmDesc body handled separately"),
         KernelBody::Scan(_) => unreachable!("Scan body handled separately"),
         KernelBody::AttentionDesc(_) => unreachable!("AttentionDesc body handled separately"),
+        KernelBody::DflashDesc(_) => unreachable!("DflashDesc body handled separately"),
+        KernelBody::UtilityDesc(_) => unreachable!("UtilityDesc body handled separately"),
+        KernelBody::MoeDesc(_) => unreachable!("MoeDesc body handled separately"),
         KernelBody::Custom(_) => unreachable!("Custom body handled separately"),
     }
 }
@@ -1659,6 +1726,9 @@ fn write_tiled_gemm_desc_body(out: &mut String, gemm: &TiledGemmSpec) {
     if gemm.scalar_outer_scale {
         out.push_str("        scalar_outer_scale = true,\n");
     }
+    if gemm.u32_dims {
+        out.push_str("        u32_dims = true,\n");
+    }
     if let Some(epi) = &gemm.epilogue {
         out.push_str("    ) {\n");
         out.push_str("        epilogue {\n");
@@ -1786,6 +1856,84 @@ fn write_attention_desc_body(out: &mut String, attn: &AttentionSpec) {
     }
     if attn.num_splits != 1 {
         let _ = writeln!(out, "        num_splits = {},", attn.num_splits);
+    }
+    out.push_str("    );\n");
+}
+
+fn write_dflash_desc_body(out: &mut String, dflash: &DflashSpec) {
+    out.push_str("    dflash_desc(\n");
+    let _ = writeln!(out, "        op = {},", dflash.op.keyword());
+    if dflash.act_enc != QuantEncoding::Bf16 {
+        let _ = writeln!(out, "        act_enc = {},", dflash.act_enc);
+    }
+    if dflash.logits_enc != QuantEncoding::F32 {
+        let _ = writeln!(out, "        logits_enc = {},", dflash.logits_enc);
+    }
+    if dflash.num_taps != 5 {
+        let _ = writeln!(out, "        num_taps = {},", dflash.num_taps);
+    }
+    if dflash.max_top_k != 16 {
+        let _ = writeln!(out, "        max_top_k = {},", dflash.max_top_k);
+    }
+    out.push_str("    );\n");
+}
+
+fn write_utility_desc_body(out: &mut String, util: &UtilitySpec) {
+    out.push_str("    utility_desc(\n");
+    let _ = writeln!(out, "        op = {},", util.op.keyword());
+    let default_in = match util.op {
+        UtilityOp::Argmax => QuantEncoding::F32,
+        UtilityOp::EmbedQuant => QuantEncoding::Nvfp4,
+        UtilityOp::QuantActNvfp4 | UtilityOp::QuantActFp8E4m3 => QuantEncoding::Bf16,
+    };
+    let default_out = match util.op {
+        UtilityOp::EmbedQuant => QuantEncoding::Bf16,
+        UtilityOp::Argmax => QuantEncoding::U32,
+        UtilityOp::QuantActNvfp4 => QuantEncoding::Nvfp4,
+        UtilityOp::QuantActFp8E4m3 => QuantEncoding::Fp8E4m3,
+    };
+    if util.in_enc != default_in {
+        let _ = writeln!(out, "        in_enc = {},", util.in_enc);
+    }
+    if util.out_enc != default_out {
+        let _ = writeln!(out, "        out_enc = {},", util.out_enc);
+    }
+    out.push_str("    );\n");
+}
+
+fn write_moe_desc_body(out: &mut String, moe: &MoeSpec) {
+    out.push_str("    moe_desc(\n");
+    let _ = writeln!(out, "        op = {},", moe.op.keyword());
+    if moe.op == MoeOp::RouterTopK {
+        if moe.router_mode != MoeRouterMode::SigmoidBias {
+            let _ = writeln!(out, "        router = {},", moe.router_mode.keyword());
+        }
+    } else if moe.weight_enc != MoeWeightEnc::Bf16 {
+        let _ = writeln!(out, "        weight = {},", moe.weight_enc.keyword());
+    }
+    if moe.activation != MoeActivation::None {
+        let _ = writeln!(out, "        activation = {},", moe.activation.keyword());
+    }
+    if moe.act_enc != QuantEncoding::Bf16 {
+        let _ = writeln!(out, "        act = {},", moe.act_enc);
+    }
+    if moe.out_enc != QuantEncoding::Bf16 {
+        let _ = writeln!(out, "        out = {},", moe.out_enc);
+    }
+    if moe.num_experts != 512 {
+        let _ = writeln!(out, "        num_experts = {},", moe.num_experts);
+    }
+    if moe.top_k != 10 {
+        let _ = writeln!(out, "        top_k = {},", moe.top_k);
+    }
+    if moe.hidden_dim != 768 {
+        let _ = writeln!(out, "        hidden_dim = {},", moe.hidden_dim);
+    }
+    if moe.intermediate_dim != 4096 {
+        let _ = writeln!(out, "        intermediate_dim = {},", moe.intermediate_dim);
+    }
+    if moe.batch_mode != MoeBatchMode::TokenParallel {
+        let _ = writeln!(out, "        batch_mode = {},", moe.batch_mode.keyword());
     }
     out.push_str("    );\n");
 }

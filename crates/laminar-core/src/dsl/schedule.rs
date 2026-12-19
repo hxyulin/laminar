@@ -625,6 +625,9 @@ impl TileSchedule {
             KernelBody::Scan(s) => s.estimated_smem_bytes(),
             KernelBody::TiledGemmDesc(g) => g.estimated_smem_bytes(),
             KernelBody::AttentionDesc(a) => a.estimated_smem_bytes(),
+            KernelBody::DflashDesc(d) => d.estimated_smem_bytes(),
+            KernelBody::UtilityDesc(u) => u.estimated_smem_bytes(),
+            KernelBody::MoeDesc(m) => m.estimated_smem_bytes(),
             KernelBody::Hint4XlGemm { .. } => 8192 + 512,
             KernelBody::Hint4XlMoe { is_down, .. } => {
                 if *is_down {
@@ -1460,6 +1463,21 @@ impl TileSchedule {
                 .estimated_smem_bytes_for_arch(arch)
                 .max(self.occupancy.max_dynamic_smem);
         }
+        if let KernelBody::DflashDesc(d) = body {
+            return d
+                .estimated_smem_bytes_for_arch(arch)
+                .max(self.occupancy.max_dynamic_smem);
+        }
+        if let KernelBody::UtilityDesc(u) = body {
+            return u
+                .estimated_smem_bytes_for_arch(arch)
+                .max(self.occupancy.max_dynamic_smem);
+        }
+        if let KernelBody::MoeDesc(m) = body {
+            return m
+                .estimated_smem_bytes_for_arch(arch)
+                .max(self.occupancy.max_dynamic_smem);
+        }
         self.estimate_smem_bytes(body)
     }
 
@@ -1885,6 +1903,15 @@ fn validate_body_structural(body: &KernelBody) -> anyhow::Result<()> {
         }
         KernelBody::AttentionDesc(attn) => {
             attn.validate()?;
+        }
+        KernelBody::DflashDesc(dflash) => {
+            dflash.validate()?;
+        }
+        KernelBody::UtilityDesc(util) => {
+            util.validate()?;
+        }
+        KernelBody::MoeDesc(moe) => {
+            moe.validate()?;
         }
         KernelBody::Custom(custom) => {
             custom.validate_structural()?;

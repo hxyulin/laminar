@@ -407,6 +407,10 @@ fn emit_cuda_host_module(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Emits complete typed Metal host wrapper module across all KernelBody variants."
+)]
 fn emit_metal_host_module(
     out: &mut String,
     module: &LamModule,
@@ -474,6 +478,9 @@ fn emit_metal_host_module(
             KernelBody::TiledGemmDesc(g) => Some(g.to_cuda_abi().0),
             KernelBody::Scan(s) => Some(s.to_cuda_abi().0),
             KernelBody::AttentionDesc(a) => Some(a.to_cuda_abi().0),
+            KernelBody::DflashDesc(d) => Some(d.to_cuda_abi().0),
+            KernelBody::UtilityDesc(u) => Some(u.to_cuda_abi().0),
+            KernelBody::MoeDesc(m) => Some(m.to_cuda_abi().0),
             _ => None,
         };
         if let Some(args) = metal_buf_args {
@@ -661,6 +668,9 @@ fn kernel_cuda_abi(
         KernelBody::TiledGemmDesc(g) => Some(g.to_cuda_abi()),
         KernelBody::Scan(s) => Some(s.to_cuda_abi()),
         KernelBody::AttentionDesc(a) => Some(a.to_cuda_abi()),
+        KernelBody::DflashDesc(d) => Some(d.to_cuda_abi()),
+        KernelBody::UtilityDesc(u) => Some(u.to_cuda_abi()),
+        KernelBody::MoeDesc(m) => Some(m.to_cuda_abi()),
         KernelBody::Custom(c) => Some((
             c.args.clone(),
             c.scalar_params.clone(),

@@ -47,6 +47,10 @@ pub enum AttentionOp {
     DsaKvAppend,
     /// Online sparse top-K / dense causal MQA attention (DeepSeek / Mistral 5 DSA, `BF16` or `NVFP4`).
     MqaAttn,
+    /// DFlash-2 weighted QK-RMSNorm + half-split RoPE + optional SWA ring KV append.
+    DflashQkNormKvAppend,
+    /// DFlash-2 hybrid context-SWA + bidirectional draft-block GQA attention.
+    DflashBlockAttn,
 }
 
 impl AttentionOp {
@@ -60,6 +64,8 @@ impl AttentionOp {
             Self::SplitkReduce => "splitk_reduce",
             Self::DsaKvAppend => "dsa_kv_append",
             Self::MqaAttn => "mqa_attn",
+            Self::DflashQkNormKvAppend => "dflash_qk_norm_kv_append",
+            Self::DflashBlockAttn => "dflash_block_attn",
         }
     }
 }
@@ -258,10 +264,13 @@ impl AttentionSpec {
     pub const fn output_encoding(&self) -> QuantEncoding {
         match self.op {
             AttentionOp::GqaSplitk => QuantEncoding::F32,
-            AttentionOp::QkNormKvAppend | AttentionOp::DsaKvAppend => self.kv_enc,
-            AttentionOp::GqaAttn | AttentionOp::SplitkReduce | AttentionOp::MqaAttn => {
-                QuantEncoding::Bf16
-            }
+            AttentionOp::QkNormKvAppend
+            | AttentionOp::DsaKvAppend
+            | AttentionOp::DflashQkNormKvAppend => self.kv_enc,
+            AttentionOp::GqaAttn
+            | AttentionOp::SplitkReduce
+            | AttentionOp::MqaAttn
+            | AttentionOp::DflashBlockAttn => QuantEncoding::Bf16,
         }
     }
 
@@ -532,6 +541,51 @@ impl AttentionSpec {
                 params.push(scl("scale", QuantEncoding::F32));
                 params
             }
+            AttentionOp::DflashQkNormKvAppend => vec![
+                buf("q", ArgRole::State, QuantEncoding::Bf16, false),
+                buf("k", ArgRole::State, QuantEncoding::Bf16, false),
+                buf("v", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf(
+                    "q_norm_w",
+                    ArgRole::ReadOnlyWeight,
+                    QuantEncoding::Bf16,
+                    true,
+                ),
+                buf(
+                    "k_norm_w",
+                    ArgRole::ReadOnlyWeight,
+                    QuantEncoding::Bf16,
+                    true,
+                ),
+                buf("kv_k", ArgRole::Output, QuantEncoding::Bf16, false),
+                buf("kv_v", ArgRole::Output, QuantEncoding::Bf16, false),
+                scl("pos0", QuantEncoding::U32),
+                scl("n_toks", QuantEncoding::U32),
+                scl("n_q", QuantEncoding::U32),
+                scl("n_kv", QuantEncoding::U32),
+                scl("head_dim", QuantEncoding::U32),
+                scl("eps", QuantEncoding::F32),
+                scl("rope_theta", QuantEncoding::F32),
+                scl("kv_cap", QuantEncoding::U32),
+                scl("do_q", QuantEncoding::U32),
+                scl("write_kv", QuantEncoding::U32),
+            ],
+            AttentionOp::DflashBlockAttn => vec![
+                buf("q", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf("k_blk", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf("v_blk", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf("kv_k", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf("kv_v", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf("out_y", ArgRole::Output, QuantEncoding::Bf16, false),
+                scl("ctx_len", QuantEncoding::U32),
+                scl("blk_len", QuantEncoding::U32),
+                scl("n_q", QuantEncoding::U32),
+                scl("n_kv", QuantEncoding::U32),
+                scl("head_dim", QuantEncoding::U32),
+                scl("scale", QuantEncoding::F32),
+                scl("window", QuantEncoding::U32),
+                scl("kv_cap", QuantEncoding::U32),
+            ],
         }
     }
 
@@ -606,7 +660,9 @@ impl AttentionSpec {
                     2 * 4
                 }
             }
-            AttentionOp::GqaAttn => 4 * 2 * 256 * 16 + 2 * 4 * 16 * 4,
+            AttentionOp::GqaAttn | AttentionOp::DflashBlockAttn => {
+                4 * 2 * 256 * 16 + 2 * 4 * 16 * 4
+            }
             AttentionOp::GqaSplitk => {
                 if matches!(self.kv_enc, QuantEncoding::Nvfp4) {
                     4 * 2 * 256 * 16 + 2 * 4 * 16 * 4
@@ -615,6 +671,7 @@ impl AttentionSpec {
                 }
             }
             AttentionOp::SplitkReduce | AttentionOp::DsaKvAppend => 0,
+            AttentionOp::DflashQkNormKvAppend => 2 * 4,
             AttentionOp::MqaAttn => 4 * 256 * 4 + 32,
         }
     }
@@ -641,7 +698,8 @@ impl AttentionSpec {
                     (_, AttentionBatchMode::BatchedIndirect) => 0,
                 },
                 AttentionOp::SplitkReduce => 256 * 4,
-                AttentionOp::DsaKvAppend => 0,
+                AttentionOp::DsaKvAppend | AttentionOp::DflashBlockAttn => 0,
+                AttentionOp::DflashQkNormKvAppend => 2 * 4,
                 AttentionOp::MqaAttn => 4 * 256 * 4 + 32,
             };
         }
@@ -659,9 +717,11 @@ impl AttentionSpec {
                     (64, 1, 64, 1)
                 }
             }
-            AttentionOp::GqaAttn | AttentionOp::GqaSplitk | AttentionOp::SplitkReduce => {
-                (128, 1, 128, 1)
-            }
+            AttentionOp::DflashQkNormKvAppend => (64, 1, 64, 1),
+            AttentionOp::GqaAttn
+            | AttentionOp::GqaSplitk
+            | AttentionOp::SplitkReduce
+            | AttentionOp::DflashBlockAttn => (128, 1, 128, 1),
             AttentionOp::DsaKvAppend => {
                 if matches!(self.kv_enc, QuantEncoding::Nvfp4) {
                     (32, 1, 256, 1)

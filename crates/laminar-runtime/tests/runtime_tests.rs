@@ -3856,3 +3856,27 @@ fn test_live_metal_mistral5_suite_compiles_all_50_kernels() {
             .unwrap_or_else(|e| panic!("Metal pipeline `{name}` failed to build: {e}"));
     }
 }
+
+#[test]
+fn test_live_metal_canonical_decoder_suite_compiles() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = KernelCache::new(dir.path()).expect("KernelCache::new");
+    if !MetalRuntime::is_available(&cache) {
+        eprintln!("skipping live Metal canonical decoder suite compile test (no Metal GPU)");
+        return;
+    }
+    let mtl = MetalRuntime::new(&cache).expect("MetalRuntime::new");
+    let spec = laminar_core::dsl::CanonicalBundleSpec::full();
+    let progs = laminar_core::dsl::select_canonical_decoder_programs(&spec);
+    assert_eq!(
+        progs.len(),
+        laminar_core::dsl::CANONICAL_CORE_KERNEL_NAMES.len()
+    );
+    let lib = mtl
+        .compile_bundle(&progs)
+        .expect("compile full canonical decoder Metal bundle");
+    for &name in laminar_core::dsl::CANONICAL_CORE_KERNEL_NAMES {
+        mtl.library_pipeline(&lib, name)
+            .unwrap_or_else(|e| panic!("Metal canonical pipeline `{name}` failed to build: {e}"));
+    }
+}

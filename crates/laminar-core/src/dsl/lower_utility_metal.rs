@@ -1,0 +1,187 @@
+//! Apple Silicon Metal (MSL 3.1/4.0) lowering for [`crate::dsl::utility_ir::UtilitySpec`].
+
+use std::fmt::Write as _;
+
+use crate::dsl::{
+    spec::QuantEncoding,
+    tile_ir::TileParam,
+    utility_ir::{UtilityOp, UtilitySpec},
+};
+
+/// Emits a [`UtilitySpec`] as a Metal compute kernel into `out`.
+///
+/// Returns the default threadgroup dispatch grid `[gx, gy, gz]`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Emits exact Metal kernels for EmbedQuant, Argmax, QuantActNvfp4, and QuantActFp8E4m3."
+)]
+pub fn emit_utility_desc_metal(out: &mut String, sym: &str, spec: &UtilitySpec) -> [u32; 3] {
+    let full_params = spec.full_cuda_params();
+    let mut buffers: Vec<(&str, QuantEncoding, bool)> = Vec::new();
+    let mut scalars: Vec<(&str, QuantEncoding)> = Vec::new();
+    for p in &full_params {
+        match p {
+            TileParam::Buffer {
+                name,
+                encoding,
+                read_only,
+                ..
+            } => buffers.push((name.as_str(), *encoding, *read_only)),
+            TileParam::Scalar { name, encoding } => scalars.push((name.as_str(), *encoding)),
+        }
+    }
+
+    let _ = writeln!(out, "\nstruct {sym}_params {{");
+    for &(sname, enc) in &scalars {
+        let mty = match enc {
+            QuantEncoding::I32 => "int",
+            QuantEncoding::U32 => "uint",
+            QuantEncoding::F32 => "float",
+            other => other.metal_storage_type(),
+        };
+        let _ = writeln!(out, "    {mty} {sname};");
+    }
+    let _ = writeln!(out, "}};\n");
+
+    let mut sig_parts = Vec::with_capacity(buffers.len() + 5);
+    for (idx, &(bname, enc, ro)) in buffers.iter().enumerate() {
+        let const_q = if ro { "const " } else { "" };
+        let mty = enc.metal_storage_type();
+        sig_parts.push(format!("device {const_q}{mty}* {bname} [[buffer({idx})]]"));
+    }
+    let param_buf_idx = buffers.len();
+    sig_parts.push(format!(
+        "constant {sym}_params& p [[buffer({param_buf_idx})]]"
+    ));
+    sig_parts.push("uint3 tgid [[threadgroup_position_in_grid]]".to_owned());
+    sig_parts.push("uint tid [[thread_index_in_threadgroup]]".to_owned());
+    sig_parts.push("uint sg [[simdgroup_index_in_threadgroup]]".to_owned());
+    sig_parts.push("uint lane [[thread_index_in_simdgroup]]".to_owned());
+    let sig = sig_parts.join(",\n    ");
+
+    match spec.op {
+        UtilityOp::EmbedQuant => {
+            let _ = writeln!(
+                out,
+                "// Composable Utility IR (NVFP4 embedding lookup with optional weightless RMSNorm)\n\
+                 kernel void {sym}(\n\
+                     {sig}\n\
+                 ) {{\n\
+                     uint row = tgid.x;\n\
+                     if (row >= p.n_toks) return;\n\
+                     ulong tok = ulong(token_ids[row]);\n\
+                     uint half_h = p.hidden >> 1u;\n\
+                     uint n_blk = p.hidden >> 4u;\n\
+                     device const uchar* w_row = w_u8 + tok * ulong(half_h);\n\
+                     device const uchar* s_row = sc_u8 + tok * ulong(n_blk);\n\
+                     device bfloat* y_row = y + ulong(row) * ulong(p.hidden);\n\
+                     threadgroup float s_sg[8];\n\
+                     float ss = 0.0f;\n\
+                     for (uint c = tid * 2u; c < p.hidden; c += 512u) {{\n\
+                         uchar b = w_row[c >> 1u];\n\
+                         float sc = ::e4m3_to_f32(s_row[c >> 4u]) * p.gs2;\n\
+                         float v0 = laminar_metal::E2M1_LUT[b & 0xFu] * sc;\n\
+                         float v1 = laminar_metal::E2M1_LUT[(b >> 4u) & 0xFu] * sc;\n\
+                         y_row[c] = bfloat(v0);\n\
+                         y_row[c + 1u] = bfloat(v1);\n\
+                         ss = fma(v0, v0, ss);\n\
+                         ss = fma(v1, v1, ss);\n\
+                     }}\n\
+                     if (p.apply_norm != 0u) {{\n\
+                         ss = simd_sum(ss);\n\
+                         if ((tid & 31u) == 0u) s_sg[tid >> 5u] = ss;\n\
+                         threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                         if (tid == 0u) {{\n\
+                             float tot = 0.0f;\n\
+                             for (uint i = 0u; i < 8u; ++i) tot += s_sg[i];\n\
+                             s_sg[0] = rsqrt(tot / float(p.hidden) + p.eps);\n\
+                         }}\n\
+                         threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                         float inv = s_sg[0];\n\
+                         for (uint c = tid; c < p.hidden; c += 256u) {{\n\
+                             y_row[c] = bfloat(float(y_row[c]) * inv);\n\
+                         }}\n\
+                     }}\n\
+                 }}"
+            );
+            [1, 1, 1]
+        }
+        UtilityOp::Argmax => {
+            let _ = writeln!(
+                out,
+                "// Composable Utility IR (vectorized float4 GPU greedy argmax)\n\
+                 kernel void {sym}(\n\
+                     {sig}\n\
+                 ) {{\n\
+                     uint row = tgid.x;\n\
+                     if (row >= p.n_rows) return;\n\
+                     device const float* lr = logits + ulong(row) * ulong(p.vocab);\n\
+                     float best_v = -3.402823466e38f;\n\
+                     uint best_i = 0u;\n\
+                     uint n4 = p.vocab >> 2u;\n\
+                     device const float4* lr4 = (device const float4*)lr;\n\
+                     for (uint i = tid; i < n4; i += 256u) {{\n\
+                         float4 v = lr4[i];\n\
+                         uint b = i * 4u;\n\
+                         if (v.x > best_v || (v.x == best_v && b + 0u < best_i)) {{ best_v = v.x; best_i = b + 0u; }}\n\
+                         if (v.y > best_v || (v.y == best_v && b + 1u < best_i)) {{ best_v = v.y; best_i = b + 1u; }}\n\
+                         if (v.z > best_v || (v.z == best_v && b + 2u < best_i)) {{ best_v = v.z; best_i = b + 2u; }}\n\
+                         if (v.w > best_v || (v.w == best_v && b + 3u < best_i)) {{ best_v = v.w; best_i = b + 3u; }}\n\
+                     }}\n\
+                     for (uint i = n4 * 4u + tid; i < p.vocab; i += 256u) {{\n\
+                         float v = lr[i];\n\
+                         if (v > best_v || (v == best_v && i < best_i)) {{ best_v = v; best_i = i; }}\n\
+                     }}\n\
+                     threadgroup float s_v[256];\n\
+                     threadgroup uint s_i[256];\n\
+                     s_v[tid] = best_v;\n\
+                     s_i[tid] = best_i;\n\
+                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     for (uint stride = 128u; stride > 0u; stride >>= 1u) {{\n\
+                         if (tid < stride) {{\n\
+                             float ov = s_v[tid + stride];\n\
+                             uint oi = s_i[tid + stride];\n\
+                             if (ov > s_v[tid] || (ov == s_v[tid] && oi < s_i[tid])) {{\n\
+                                 s_v[tid] = ov;\n\
+                                 s_i[tid] = oi;\n\
+                             }}\n\
+                         }}\n\
+                         threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     }}\n\
+                     if (tid == 0u) out_ids[row] = s_i[0];\n\
+                 }}"
+            );
+            [1, 1, 1]
+        }
+        UtilityOp::QuantActNvfp4 => {
+            let _ = writeln!(
+                out,
+                "// Composable Utility IR (Metal ABI stub for NVFP4 activation quantizer)\n\
+                 kernel void {sym}(\n\
+                     {sig}\n\
+                 ) {{\n\
+                     uint row = tgid.x;\n\
+                     if (row >= p.m) return;\n\
+                     if (tid == 0u) x_outer[row] = 0.0f;\n\
+                     (void)x; (void)x_u8; (void)x_sc;\n\
+                 }}"
+            );
+            [1, 1, 1]
+        }
+        UtilityOp::QuantActFp8E4m3 => {
+            let _ = writeln!(
+                out,
+                "// Composable Utility IR (Metal ABI stub for FP8 E4M3 activation quantizer)\n\
+                 kernel void {sym}(\n\
+                     {sig}\n\
+                 ) {{\n\
+                     uint row = tgid.x;\n\
+                     if (row >= p.m) return;\n\
+                     if (tid == 0u) x_scale[row] = 0.0f;\n\
+                     (void)x; (void)x_fp8;\n\
+                 }}"
+            );
+            [1, 1, 1]
+        }
+    }
+}

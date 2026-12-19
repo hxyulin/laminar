@@ -1092,6 +1092,95 @@ pub fn emit_attention_desc_metal(
             );
             [spec.num_q_heads as u32, 1, 1]
         }
+        AttentionOp::DflashQkNormKvAppend => {
+            let _ = writeln!(
+                out,
+                "    uint h_idx = tgid.x;\n\
+                     uint t = tgid.y;\n\
+                     uint half_d = p.head_dim >> 1u;\n\
+                     if (t >= p.n_toks || tid >= half_d) return;\n\
+                     bool is_q = (p.do_q != 0u) && (h_idx < p.n_q);\n\
+                     if (!is_q && ((p.do_q != 0u) ? (h_idx >= p.n_q + p.n_kv) : (h_idx >= p.n_kv))) return;\n\
+                     uint h = is_q ? h_idx : ((p.do_q != 0u) ? (h_idx - p.n_q) : h_idx);\n\
+                     device bfloat* vec = is_q\n\
+                         ? (q + (ulong(t) * ulong(p.n_q) + ulong(h)) * ulong(p.head_dim))\n\
+                         : (k + (ulong(t) * ulong(p.n_kv) + ulong(h)) * ulong(p.head_dim));\n\
+                     device const bfloat* nw = is_q ? q_norm_w : k_norm_w;\n\
+                     float x0 = float(vec[tid]);\n\
+                     float x1 = float(vec[tid + half_d]);\n\
+                     threadgroup float s_sg[2];\n\
+                     float ss = simd_sum(x0 * x0 + x1 * x1);\n\
+                     if ((tid & 31u) == 0u) s_sg[tid >> 5u] = ss;\n\
+                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     float inv = rsqrt((s_sg[0] + s_sg[1]) / float(p.head_dim) + p.eps);\n\
+                     x0 = x0 * inv * float(nw[tid]);\n\
+                     x1 = x1 * inv * float(nw[tid + half_d]);\n\
+                     float pos = float(p.pos0 + t);\n\
+                     float freq = pos / pow(p.rope_theta, float(2u * tid) / float(p.head_dim));\n\
+                     float cs = cos(freq);\n\
+                     float sn = sin(freq);\n\
+                     float r0 = x0 * cs - x1 * sn;\n\
+                     float r1 = x1 * cs + x0 * sn;\n\
+                     vec[tid] = bfloat(r0);\n\
+                     vec[tid + half_d] = bfloat(r1);\n\
+                     if (!is_q && p.write_kv != 0u) {{\n\
+                         uint slot = (p.pos0 + t) % p.kv_cap;\n\
+                         ulong dst_off = (ulong(slot) * ulong(p.n_kv) + ulong(h)) * ulong(p.head_dim);\n\
+                         ulong v_off = (ulong(t) * ulong(p.n_kv) + ulong(h)) * ulong(p.head_dim);\n\
+                         kv_k[dst_off + tid] = bfloat(r0);\n\
+                         kv_k[dst_off + tid + half_d] = bfloat(r1);\n\
+                         kv_v[dst_off + tid] = v[v_off + tid];\n\
+                         kv_v[dst_off + tid + half_d] = v[v_off + tid + half_d];\n\
+                     }}\n\
+                 }}"
+            );
+            [(spec.num_q_heads + spec.num_kv_heads) as u32, 1, 1]
+        }
+        AttentionOp::DflashBlockAttn => {
+            let _ = writeln!(
+                out,
+                "    uint qh = tgid.x;\n\
+                     uint t = tgid.y;\n\
+                     if (qh >= p.n_q || t >= p.blk_len) return;\n\
+                     uint kvh = qh / (p.n_q / p.n_kv);\n\
+                     uint q_pos = p.ctx_len + t;\n\
+                     uint ctx_start = (q_pos + 1u > p.window) ? (q_pos + 1u - p.window) : 0u;\n\
+                     ulong q_off = (ulong(t) * ulong(p.n_q) + ulong(qh)) * ulong(p.head_dim) + ulong(lane) * 4ul;\n\
+                     float4 qv = float4(*(device const bfloat4*)(q + q_off)) * p.scale;\n\
+                     float m_run = -1e30f;\n\
+                     float l_run = 0.0f;\n\
+                     float4 o_run = float4(0.0f);\n\
+                     for (uint p_idx = ctx_start; p_idx < p.ctx_len; ++p_idx) {{\n\
+                         uint slot = p_idx % p.kv_cap;\n\
+                         ulong kv_off = (ulong(slot) * ulong(p.n_kv) + ulong(kvh)) * ulong(p.head_dim) + ulong(lane) * 4ul;\n\
+                         float4 kv = float4(*(device const bfloat4*)(kv_k + kv_off));\n\
+                         float4 vv = float4(*(device const bfloat4*)(kv_v + kv_off));\n\
+                         float score = simd_sum(dot(qv, kv));\n\
+                         float m_new = max(m_run, score);\n\
+                         float alpha = exp(m_run - m_new);\n\
+                         float pw = exp(score - m_new);\n\
+                         o_run = o_run * alpha + vv * pw;\n\
+                         l_run = l_run * alpha + pw;\n\
+                         m_run = m_new;\n\
+                     }}\n\
+                     for (uint b_idx = 0u; b_idx < p.blk_len; ++b_idx) {{\n\
+                         ulong kv_off = (ulong(b_idx) * ulong(p.n_kv) + ulong(kvh)) * ulong(p.head_dim) + ulong(lane) * 4ul;\n\
+                         float4 kv = float4(*(device const bfloat4*)(k_blk + kv_off));\n\
+                         float4 vv = float4(*(device const bfloat4*)(v_blk + kv_off));\n\
+                         float score = simd_sum(dot(qv, kv));\n\
+                         float m_new = max(m_run, score);\n\
+                         float alpha = exp(m_run - m_new);\n\
+                         float pw = exp(score - m_new);\n\
+                         o_run = o_run * alpha + vv * pw;\n\
+                         l_run = l_run * alpha + pw;\n\
+                         m_run = m_new;\n\
+                     }}\n\
+                     float4 res = (l_run > 0.0f) ? (o_run / l_run) : float4(0.0f);\n\
+                     *(device bfloat4*)(out_y + q_off) = bfloat4(res);\n\
+                 }}"
+            );
+            [spec.num_q_heads as u32, 1, 1]
+        }
     }
 }
 

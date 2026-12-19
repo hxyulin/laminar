@@ -15,14 +15,17 @@ use crate::{
         EmittedKernelSource,
         attention_ir::AttentionSpec,
         contract_ir::ContractSpec,
+        dflash_ir::DflashSpec,
         epilogue::EpilogueOp,
         ext::CustomKernelOp,
         lower_cpu, lower_cuda, lower_metal, lower_vulkan,
+        moe_ir::MoeSpec,
         scan_ir::ScanSpec,
         schedule::{TargetArch, TileSchedule},
         tile_ir::TileProgramSpec,
         tiled_gemm_ir::TiledGemmSpec,
         tune::TuneSpace,
+        utility_ir::UtilitySpec,
     },
     graph::PointwiseStep,
     lang::types::DimExpr,
@@ -825,6 +828,15 @@ pub enum KernelBody {
     /// `DsaKvAppend`, `MqaAttn`) lowering to zero-spill CUDA Tensor Core FlashDecoding and
     /// Apple Metal 4.0 Neural Accelerator / MSL 3.1 kernels.
     AttentionDesc(AttentionSpec),
+    /// Composable DFlash-2 speculative draft & GPU-side coupled sampling IR (`ConvApply`,
+    /// `TopkVocab`, `SelectorScore`, `PackTaps`, `SampleTopkpVerify`).
+    DflashDesc(DflashSpec),
+    /// Composable Decoder Utility & Dynamic Quantization IR (`EmbedQuant`, `Argmax`,
+    /// `QuantActNvfp4`, `QuantActFp8E4m3`).
+    UtilityDesc(UtilitySpec),
+    /// Composable Mixture-of-Experts IR (`RouterTopK`, `ExpertW1Act`, `ExpertGateUp`,
+    /// `ExpertDownCombine`) across MXFP4, NVFP4, BF16, and AbsVQ encodings.
+    MoeDesc(MoeSpec),
     /// Open extension operator carrying typed per-backend inline intrinsics while inheriting
     /// all DSL safety contracts (PDL `__restrict__` hygiene, `__launch_bounds__`, validation).
     Custom(CustomKernelOp),
@@ -874,6 +886,9 @@ impl KernelBody {
             Self::TiledGemmDesc(_) => "tiled_gemm_desc",
             Self::Scan(_) => "scan",
             Self::AttentionDesc(_) => "attention_desc",
+            Self::DflashDesc(_) => "dflash_desc",
+            Self::UtilityDesc(_) => "utility_desc",
+            Self::MoeDesc(_) => "moe_desc",
             Self::Custom(_) => "custom",
         }
     }
@@ -920,6 +935,9 @@ impl KernelBody {
             Self::TiledGemmDesc(g) => g.weight_enc,
             Self::Scan(s) => s.primary_encoding(),
             Self::AttentionDesc(a) => a.primary_encoding(),
+            Self::DflashDesc(d) => d.primary_encoding(),
+            Self::UtilityDesc(u) => u.primary_encoding(),
+            Self::MoeDesc(m) => m.primary_encoding(),
             Self::Custom(custom) => custom.primary_encoding(),
         }
     }
@@ -1040,6 +1058,15 @@ impl KernelProgram {
             }
             KernelBody::AttentionDesc(a) => {
                 out.extend(a.read_only_param_names());
+            }
+            KernelBody::DflashDesc(d) => {
+                out.extend(d.read_only_param_names());
+            }
+            KernelBody::UtilityDesc(u) => {
+                out.extend(u.read_only_param_names());
+            }
+            KernelBody::MoeDesc(m) => {
+                out.extend(m.read_only_param_names());
             }
             KernelBody::Custom(custom) => {
                 for arg in &custom.args {

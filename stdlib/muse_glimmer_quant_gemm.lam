@@ -1,74 +1,9 @@
 #[doc("On-the-fly BF16 -> Four-Over-Six NVFP4 activation quantizer for Blackwell sm_120a W4A4 Tensor Core GEMM.")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
-kernel mg_quant_act_nvfp4(
-    act x: bf16,
-    out x_u8: u8,
-    out x_sc: u8,
-    out x_outer: f32,
-    param m: u32,
-    param k: u32,
-) {
-    uses mg_common;
-
-    schedule {
-        threads: 256,
-        tile: (1, 1, 256),
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = off) {
-        body r#"    const uint32_t row = blockIdx.x;
-    if (row >= m) return;
-    const uint32_t tid = threadIdx.x;
-    const __nv_bfloat16* xr = x + static_cast<uint64_t>(row) * static_cast<uint64_t>(k);
-    uint8_t* dst_v = x_u8 + static_cast<uint64_t>(row) * static_cast<uint64_t>(k >> 1u);
-    uint8_t* dst_s = x_sc + static_cast<uint64_t>(row) * static_cast<uint64_t>(k >> 4u);
-
-    __shared__ float s_w[8];
-    float amax = 0.0f;
-    const uint32_t n_vec = k >> 3u;
-    const uint4* xv = reinterpret_cast<const uint4*>(xr);
-    for (uint32_t i = tid; i < n_vec; i += 256u) {
-        const uint4 v = xv[i];
-        amax = fmaxf(amax, fabsf(siphon_dsl::bf16_lo(v.x)));
-        amax = fmaxf(amax, fabsf(siphon_dsl::bf16_hi(v.x)));
-        amax = fmaxf(amax, fabsf(siphon_dsl::bf16_lo(v.y)));
-        amax = fmaxf(amax, fabsf(siphon_dsl::bf16_hi(v.y)));
-        amax = fmaxf(amax, fabsf(siphon_dsl::bf16_lo(v.z)));
-        amax = fmaxf(amax, fabsf(siphon_dsl::bf16_hi(v.z)));
-        amax = fmaxf(amax, fabsf(siphon_dsl::bf16_lo(v.w)));
-        amax = fmaxf(amax, fabsf(siphon_dsl::bf16_hi(v.w)));
-    }
-    amax = mg_cuda::warp_max_f32(amax);
-    if ((tid & 31u) == 0u) s_w[tid >> 5u] = amax;
-    __syncthreads();
-    float tot = (tid < 8u) ? s_w[tid] : 0.0f;
-    if (tid < 32u) {
-        tot = mg_cuda::warp_max_f32(tot);
-        if (tid == 0u) s_w[0] = tot;
-    }
-    __syncthreads();
-    const float row_amax = s_w[0];
-    const float encoder = fminf(__fdiv_rn(1536.0f, row_amax), 3.4028234663852886e38f);
-    const float decoder = __fdiv_rn(1.0f, encoder);
-    const float outer = __fmul_rn(row_amax, 1.0f / 1536.0f);
-    if (tid == 0u) x_outer[row] = outer;
-    const float enc6 = __fmul_rn(encoder, 1.0f / 6.0f);
-    const float enc4 = __fmul_rn(encoder, 0.25f);
-
-    const uint32_t n_blk = k >> 4u;
-    for (uint32_t b = tid; b < n_blk; b += 256u) {
-        mg_cuda::quantize_block16_nvfp4_f46(
-            xr + b * 16u, enc6, enc4, decoder, outer, dst_v + b * 8u, dst_s + b
-        );
-    }"#;
-    }
-
-    intrinsic metal {
-        body r#"    uint row = tgid.x;
-    if (row >= p.m) return;
-    if (tid == 0u) x_outer[row] = 0.0f;
-    (void)x; (void)x_u8; (void)x_sc;"#;
-    }
+kernel mg_quant_act_nvfp4 {
+    utility_desc(
+        op = quant_act_nvfp4,
+    );
 }
 
 #[doc("Blackwell sm_120a native W4A4 block-scaled FP4 Tensor Core GEMM (BM=16, BN=32, BK=128, 3-stage cp.async + ldmatrix).")]
@@ -189,90 +124,10 @@ kernel mg_gemm_nvfp4_w4a4_prefill_gate_up_swiglu_bf16 {
 
 #[doc("Per-row dynamic FP8 E4M3 activation quantization for Ada sm_89+ W4A8 prefill GEMMs (scale = max(|x|)/240.0).")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
-kernel mg_quant_act_fp8_e4m3(
-    act x: bf16,
-    out x_fp8: u8,
-    out x_scale: f32,
-    param m: u32,
-    param k: u32,
-) {
-    uses mg_common;
-
-    schedule {
-        threads: 256,
-        tile: (1, 1, 256),
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = off) {
-        body r#"    // Grid: (M, 1, 1), block = (256, 1, 1).
-    // Pass 1 computes per-row amax with uint4 (8 BF16s) vectorized loads; scale = max(amax / 240.0, 1e-12)
-    // guarantees |x_fp8| <= 240.0 so 32 * 240 * 6 = 46,080 < 65,504 (mathematically impossible to overflow FP16 MMA).
-    const uint32_t row = blockIdx.x;
-    if (row >= m) return;
-    const uint32_t tid = threadIdx.x;
-    const __nv_bfloat16* xr = x + static_cast<uint64_t>(row) * static_cast<uint64_t>(k);
-    uint8_t* dst = x_fp8 + static_cast<uint64_t>(row) * static_cast<uint64_t>(k);
-
-    __shared__ float s_w[8];
-    float amax = 0.0f;
-    const uint32_t n_vec = k >> 3u;
-    const uint4* xv = reinterpret_cast<const uint4*>(xr);
-    for (uint32_t i = tid; i < n_vec; i += 256u) {
-        const uint4 v = xv[i];
-        amax = fmaxf(amax, fabsf(siphon_dsl::bf16_lo(v.x)));
-        amax = fmaxf(amax, fabsf(siphon_dsl::bf16_hi(v.x)));
-        amax = fmaxf(amax, fabsf(siphon_dsl::bf16_lo(v.y)));
-        amax = fmaxf(amax, fabsf(siphon_dsl::bf16_hi(v.y)));
-        amax = fmaxf(amax, fabsf(siphon_dsl::bf16_lo(v.z)));
-        amax = fmaxf(amax, fabsf(siphon_dsl::bf16_hi(v.z)));
-        amax = fmaxf(amax, fabsf(siphon_dsl::bf16_lo(v.w)));
-        amax = fmaxf(amax, fabsf(siphon_dsl::bf16_hi(v.w)));
-    }
-    for (uint32_t j = (n_vec << 3u) + tid; j < k; j += 256u) {
-        amax = fmaxf(amax, fabsf(__bfloat162float(xr[j])));
-    }
-    amax = mg_cuda::warp_max_f32(amax);
-    if ((tid & 31u) == 0u) s_w[tid >> 5u] = amax;
-    __syncthreads();
-    float tot = (tid < 8u) ? s_w[tid] : 0.0f;
-    if (tid < 32u) {
-        tot = mg_cuda::warp_max_f32(tot);
-        if (tid == 0u) s_w[0] = tot;
-    }
-    __syncthreads();
-
-    const float scale = fmaxf(s_w[0] * (1.0f / 240.0f), 1e-12f);
-    const float inv_scale = __fdividef(1.0f, scale);
-    if (tid == 0u) x_scale[row] = scale;
-
-    uint2* dst_u2 = reinterpret_cast<uint2*>(dst);
-    for (uint32_t i = tid; i < n_vec; i += 256u) {
-        const uint4 v = xv[i];
-        const uint32_t p0 = mg_cuda::pack_e4m3x4_f32(
-            siphon_dsl::bf16_lo(v.x) * inv_scale,
-            siphon_dsl::bf16_hi(v.x) * inv_scale,
-            siphon_dsl::bf16_lo(v.y) * inv_scale,
-            siphon_dsl::bf16_hi(v.y) * inv_scale
-        );
-        const uint32_t p1 = mg_cuda::pack_e4m3x4_f32(
-            siphon_dsl::bf16_lo(v.z) * inv_scale,
-            siphon_dsl::bf16_hi(v.z) * inv_scale,
-            siphon_dsl::bf16_lo(v.w) * inv_scale,
-            siphon_dsl::bf16_hi(v.w) * inv_scale
-        );
-        dst_u2[i] = make_uint2(p0, p1);
-    }
-    for (uint32_t j = (n_vec << 3u) + tid; j < k; j += 256u) {
-        dst[j] = mg_cuda::f32_to_fp8_e4m3(__bfloat162float(xr[j]) * inv_scale);
-    }"#;
-    }
-
-    intrinsic metal {
-        body r#"    uint row = tgid.x;
-    if (row >= p.m) return;
-    if (tid == 0u) x_scale[row] = 0.0f;
-    (void)x; (void)x_fp8;"#;
-    }
+kernel mg_quant_act_fp8_e4m3 {
+    utility_desc(
+        op = quant_act_fp8_e4m3,
+    );
 }
 
 #[doc("Ada sm_89+ 660-TFLOPS W4A8 (FP8 E4M3 x FP8 E4M3 -> FP16, FP32 outer accum) prefill GEMM (BM=128, BN=128, BK=64, 2-stage cp.async, 256t).")]

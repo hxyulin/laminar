@@ -1,218 +1,24 @@
-#[doc("Qwen 4 kernel `qwen4_moe_router` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Qwen 4 softmax top-K MoE router (<=256 experts, declarative MoeSpec).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_moe_router<N: dim = 1>(
-    weight logits: Tensor<[N], bf16>,
-    out topk_ids: Tensor<[N], i32>,
-    out topk_weights: Tensor<[N], f32>,
-    param rows: i32,
-    param num_experts: i32,
-    param top_k: i32,
-    param norm_topk: i32,
-) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4_moe;
-    const int r = blockIdx.x;
-    const int tid = threadIdx.x;
-    if (r >= rows) return;
-
-    __shared__ float s_max[8];
-    __shared__ int32_t s_id[8];
-    __shared__ float s_sum[8];
-    __shared__ int32_t s_ids[16];
-    __shared__ float s_ws[16];
-    __shared__ int32_t s_win_id;
-
-    const bool active = tid < num_experts;
-    const float v = active ? bf16_to_f32(logits[static_cast<uint64_t>(r) * num_experts + tid])
-                           : -FLT_MAX;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-
-    float wm = warp_max(v);
-    if (lane == 0) s_max[warp] = wm;
-    __syncthreads();
-    if (warp == 0) {
-        float m = lane < 8 ? s_max[lane] : -FLT_MAX;
-        m = warp_max(m);
-        if (lane == 0) s_max[0] = m;
-    }
-    __syncthreads();
-
-    const float e = active ? expf(v - s_max[0]) : 0.0f;
-    const float total = block_sum_256(e, s_sum);
-    float prob = active ? (e / total) : -2.0f;
-
-    float w_sum = 0.0f;
-    for (int k = 0; k < top_k; ++k) {
-        float bv = prob;
-        int32_t bi = tid;
-#pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, offset);
-            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, offset);
-            if (ov > bv || (ov == bv && oi < bi)) {
-                bv = ov;
-                bi = oi;
-            }
-        }
-        if (lane == 0) {
-            s_max[warp] = bv;
-            s_id[warp] = bi;
-        }
-        __syncthreads();
-        if (warp == 0) {
-            float gv = lane < 8 ? s_max[lane] : -2.0f;
-            int32_t gi = lane < 8 ? s_id[lane] : num_experts;
-#pragma unroll
-            for (int offset = 4; offset > 0; offset >>= 1) {
-                const float ov = __shfl_xor_sync(0xffffffffu, gv, offset);
-                const int32_t oi = __shfl_xor_sync(0xffffffffu, gi, offset);
-                if (ov > gv || (ov == gv && oi < gi)) {
-                    gv = ov;
-                    gi = oi;
-                }
-            }
-            if (lane == 0) {
-                s_win_id = gi;
-                s_ids[k] = gi;
-                s_ws[k] = gv;
-                w_sum += gv;
-            }
-        }
-        __syncthreads();
-        if (tid == s_win_id) {
-            prob = -2.0f;
-        }
-    }
-
-    if (tid == 0) {
-        const float inv = (norm_topk && w_sum > 0.0f) ? (1.0f / w_sum) : 1.0f;
-        for (int k = 0; k < top_k; ++k) {
-            topk_ids[r * top_k + k] = s_ids[k];
-            // Match PyTorch line 723: router_top_value.to(bf16).
-            topk_weights[r * top_k + k] = bf16_to_f32(f32_to_bf16(s_ws[k] * inv));
-        }
-    }"#;
-    }
+kernel qwen4_moe_router {
+    moe_desc(
+        op = router_topk,
+        router = softmax,
+        num_experts = 256,
+        top_k = 8,
+    );
 }
 
-#[doc("Qwen 4 kernel `qwen4_moe_router_256` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Qwen 4 fast 1-warp 256-expert softmax top-K MoE router with PDL (declarative MoeSpec).")]
 #[pdl(wait_after_preload = false, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_moe_router_256<N: dim = 1>(
-    act logits: Tensor<[N], bf16>,
-    out topk_ids: Tensor<[N], i32>,
-    out topk_weights: Tensor<[N], f32>,
-    param rows: i32,
-    param top_k: i32,
-    param norm_topk: i32,
-) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = true) {
-        body r#"    using namespace siphon_qwen4_moe;
-    const int r = blockIdx.x;
-    if (r >= rows) return;
-    pdl_wait();
-    pdl_trigger();
-    const int lane = threadIdx.x;
-
-    const uint4 q =
-        reinterpret_cast<const uint4*>(logits + static_cast<uint64_t>(r) * 256)[lane];
-    float v[8] = {
-        bf16_lo(q.x), bf16_hi(q.x), bf16_lo(q.y), bf16_hi(q.y),
-        bf16_lo(q.z), bf16_hi(q.z), bf16_lo(q.w), bf16_hi(q.w),
-    };
-    float lm = v[0];
-#pragma unroll
-    for (int j = 1; j < 8; ++j) lm = fmaxf(lm, v[j]);
-    const float gmax = warp_max(lm);
-
-    float lsum = 0.0f;
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        v[j] = expf(v[j] - gmax);
-        lsum += v[j];
-    }
-    const float inv_total = 1.0f / warp_sum(lsum);
-#pragma unroll
-    for (int j = 0; j < 8; ++j) v[j] *= inv_total;
-
-    const int base_id = lane * 8;
-    int32_t my_id = 0;
-    float my_w = 0.0f;
-    float w_sum = 0.0f;
-
-    for (int k = 0; k < top_k; ++k) {
-        float bv = v[0];
-        int32_t bi = base_id;
-#pragma unroll
-        for (int j = 1; j < 8; ++j) {
-            if (v[j] > bv) {
-                bv = v[j];
-                bi = base_id + j;
-            }
-        }
-#pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, offset);
-            const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, offset);
-            if (ov > bv || (ov == bv && oi < bi)) {
-                bv = ov;
-                bi = oi;
-            }
-        }
-        if (lane == k) {
-            my_id = bi;
-            my_w = bv;
-        }
-        w_sum += bv;
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            if (base_id + j == bi) {
-                v[j] = -2.0f;
-            }
-        }
-    }
-
-    if (lane < top_k) {
-        const float inv = (norm_topk && w_sum > 0.0f) ? (1.0f / w_sum) : 1.0f;
-        topk_ids[r * top_k + lane] = my_id;
-        topk_weights[r * top_k + lane] = bf16_to_f32(f32_to_bf16(my_w * inv));
-    }"#;
-    }
+kernel qwen4_moe_router_256 {
+    moe_desc(
+        op = router_topk,
+        router = softmax_256,
+        num_experts = 256,
+        top_k = 8,
+    );
 }
 
 #[doc("Composable TileProgram Qwen 4 small BF16 dot-product batch K=2048 N=1 (exact 4-arg ABI, 128-thread PDL).")]
@@ -224,16 +30,15 @@ kernel qwen4_small_bf16_k2048_n1_batch(
     out out0: bf16,
     param rows: i32,
 ) {
-    schedule {
-        threads: 128,
-        vec_bytes: 16,
-    }
-
     tile_program rows(rows = rows, width = 2048) {
         let w = load_tile(w0, 0);
         let xv = load_tile(x, row * 2048);
         let acc = reduce_sum(w * xv);
         store_scalar(out0, row, acc);
+    }
+
+    schedule {
+        threads: 128,
     }
 }
 
@@ -253,24 +58,11 @@ kernel qwen4_moe_router_gemv_top8_bf16<N: dim = 1>(
     param top_k: i32,
     param norm_topk: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_moe;
     small_bf16_k2048_rows_impl<8, 1, false>(w0, w1, x, router_logits, shared_gate, rows, 256, 1);
 
@@ -388,24 +180,11 @@ kernel qwen4_linear_fp8_k2048_warp_rows_b8<N: dim = 1>(
     act x: Tensor<[N], bf16>,
     param rows: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_moe;
 #if SIPHON_SM89
     linear_fp8_mma_128b_rows_impl<2048, 2, 2, 16>(w0, s0, o0, n0, w1, s1, o1, n1, w2, s2, o2, n2, w3, s3, o3, n3, x, rows);
@@ -438,24 +217,11 @@ kernel qwen4_linear_fp8_k2048_warp_rows16<N: dim = 1>(
     act x: Tensor<[N], bf16>,
     param rows: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_moe;
 #if SIPHON_SM89
     linear_fp8_mma_128b_rows16_split_impl<2048, 2, 2, 16>(w0, s0, o0, n0, w1, s1, o1, n1, w2, s2, o2, n2, w3, s3, o3, n3, x, rows);
@@ -488,24 +254,11 @@ kernel qwen4_linear_fp8_k4096_warp_rows<N: dim = 1>(
     act x: Tensor<[N], bf16>,
     param rows: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_moe;
 #if SIPHON_SM89
     linear_fp8_mma_128b_rows_impl<4096, 4, 2, 16>(w0, s0, o0, n0, w1, s1, o1, n1, w2, s2, o2, n2, w3, s3, o3, n3, x, rows);
@@ -538,24 +291,11 @@ kernel qwen4_linear_fp8_k4096_warp_rows_b8<N: dim = 1>(
     act x: Tensor<[N], bf16>,
     param rows: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_moe;
 #if SIPHON_SM89
     linear_fp8_mma_128b_rows_impl<4096, 4, 2, 16>(w0, s0, o0, n0, w1, s1, o1, n1, w2, s2, o2, n2, w3, s3, o3, n3, x, rows);
@@ -588,24 +328,11 @@ kernel qwen4_linear_fp8_k4096_warp_rows16<N: dim = 1>(
     act x: Tensor<[N], bf16>,
     param rows: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_moe;
 #if SIPHON_SM89
     linear_fp8_mma_128b_rows16_split_impl<4096, 4, 2, 16>(w0, s0, o0, n0, w1, s1, o1, n1, w2, s2, o2, n2, w3, s3, o3, n3, x, rows);
@@ -646,24 +373,11 @@ kernel qwen4_cpu_moe_doorbell_send<N: dim = 1>(
     param inter: i32,
     param hidden: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_moe;
     pdl_wait();
     pdl_trigger();
@@ -708,24 +422,11 @@ kernel qwen4_cpu_moe_wait_combine<N: dim = 1>(
     param hidden: i32,
     param accumulate_out: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_moe;
     const auto* db = reinterpret_cast<const Qwen4CpuMoeDoorbell*>(doorbell_bytes);
     const int tid = static_cast<int>(threadIdx.x);
@@ -808,24 +509,11 @@ kernel qwen4_experts_gate_up_nvfp4_rows<N: dim = 1>(
     param inter: i32,
     param hidden: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_moe;
     const int pair = blockIdx.x;
     const int r = pair / top_k;
@@ -853,24 +541,11 @@ kernel qwen4_experts_down_combine_nvfp4_rows<N: dim = 1>(
     param inter: i32,
     param hidden: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_moe;
     const int r = blockIdx.x;
     if (r >= rows) return;
@@ -894,24 +569,11 @@ kernel qwen4_gemv_fp8<N: dim = 1>(
     param k: i32,
     param rows_per_warp: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_moe;
     extern __shared__ uint32_t sx[];
     const int warp = threadIdx.x >> 5;
@@ -1026,24 +688,11 @@ kernel qwen4_gemv_fp8_rows<N: dim = 1>(
     param n: i32,
     param k: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_moe;
     switch (rows) {
         case 1: gemv_fp8_rows_impl<1>(w, scale, x, out, n, k); break;
@@ -1074,24 +723,11 @@ kernel qwen4_mtp_experts_gate_up_fp8<N: dim = 1>(
     param inter: i32,
     param hidden: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_moe;
     const int pair = blockIdx.x;
     const int r = pair / top_k;
@@ -1171,24 +807,11 @@ kernel qwen4_mtp_experts_down_combine_fp8<N: dim = 1>(
     param inter: i32,
     param hidden: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_moe;
     const int r = blockIdx.x;
     const int warp = threadIdx.x >> 5;
@@ -1252,24 +875,11 @@ kernel qwen4_experts_gate_up_bf16_decode<N: dim = 1>(
     param inter: i32,
     param hidden: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_moe;
     const int slot = blockIdx.x;
     const int warp = threadIdx.x >> 5;
@@ -1322,24 +932,11 @@ kernel qwen4_experts_gate_up_bf16_rows<N: dim = 1>(
     param inter: i32,
     param hidden: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_moe;
     const int pair = blockIdx.x;
     const int r = pair / top_k;
@@ -1384,17 +981,11 @@ kernel qwen4_experts_gate_up_bf16_rows<N: dim = 1>(
 }
 
 #[doc("Composable Contract IR Qwen 4 BF16 MoE down-projection + gated shared expert combine (exact 10-arg ABI).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_experts_down_combine_bf16_decode(
     weight shared_out: bf16,
     weight shared_gate: bf16,
 ) {
-    schedule {
-        threads: 128,
-        load: cached_ca,
-    }
-
     contract grouped_moe_down_combine(
         hidden = 2048,
         intermediate = 512,
@@ -1407,6 +998,10 @@ kernel qwen4_experts_down_combine_bf16_decode(
         epilogue {
             fma(sigmoid(load_scalar(shared_gate, 0)), load_scalar(shared_out, row), routed)
         }
+    }
+
+    schedule {
+        threads: 128,
     }
 }
 
@@ -1425,24 +1020,11 @@ kernel qwen4_experts_down_combine_bf16_rows<N: dim = 1>(
     param inter: i32,
     param hidden: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_moe;
     const int r = blockIdx.x;
     if (r >= rows) return;
@@ -1499,24 +1081,11 @@ kernel qwen4_experts_gate_up_fp8_b128_decode<N: dim = 1>(
     param inter: i32,
     param hidden: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_moe;
     const int slot = blockIdx.x;
     experts_gate_up_fp8_b128_body(x, topk_ids[slot], gate_w, gate_s, up_w, up_s,
@@ -1539,24 +1108,11 @@ kernel qwen4_experts_gate_up_fp8_b128_rows<N: dim = 1>(
     param inter: i32,
     param hidden: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_moe;
     const int pair = blockIdx.x;
     const int r = pair / top_k;
@@ -1582,24 +1138,11 @@ kernel qwen4_experts_down_combine_fp8_b128_decode<N: dim = 1>(
     param inter: i32,
     param hidden: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_moe;
     const int d = blockIdx.x * 4 + (threadIdx.x >> 5);
     experts_down_combine_fp8_b128_body(mid, topk_ids, topk_weights, down_w, down_s, shared_out,
@@ -1623,24 +1166,11 @@ kernel qwen4_experts_down_combine_fp8_b128_rows<N: dim = 1>(
     param inter: i32,
     param hidden: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_moe;
     const int r = blockIdx.x;
     if (r >= rows) return;
@@ -1679,24 +1209,11 @@ kernel qwen4_linear_nvfp4_k256_rows<N: dim = 1>(
     act x: Tensor<[N], bf16>,
     param rows: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 32,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_moe;
     linear_nvfp4_mma_rows_impl<256, 1, 1, 16, 1>(w0, s0, s2_0, o0, n0, w1, s1, s2_1, o1, n1,
                                                  w2, s2, s2_2, o2, n2, w3, s3, s2_3, o3, n3, x, rows);"#;
@@ -1730,24 +1247,11 @@ kernel qwen4_linear_nvfp4_k256_rows16<N: dim = 1>(
     act x: Tensor<[N], bf16>,
     param rows: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 32,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_moe;
     linear_nvfp4_mma_rows_impl<256, 1, 1, 16, 2>(w0, s0, s2_0, o0, n0, w1, s1, s2_1, o1, n1,
                                                  w2, s2, s2_2, o2, n2, w3, s3, s2_3, o3, n3, x, rows);"#;
@@ -1781,24 +1285,11 @@ kernel qwen4_linear_nvfp4_k8192_rows16<N: dim = 1>(
     act x: Tensor<[N], bf16>,
     param rows: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_moe;
     linear_nvfp4_mma_rows16_split_impl<8192, 4, 2>(w0, s0, s2_0, o0, n0, w1, s1, s2_1, o1, n1,
                                                    w2, s2, s2_2, o2, n2, w3, s3, s2_3, o3, n3, x, rows);"#;
@@ -1817,24 +1308,11 @@ kernel qwen4_hc_down_splitk_nvfp4_rows<N: dim = 1>(
     param rows: i32,
     param stride: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 128,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_moe;
     hc_down_splitk_nvfp4_rows_impl<8, 1>(down_w, down_s, inject_w, hn, partials, rows, stride);"#;
     }
@@ -1852,24 +1330,11 @@ kernel qwen4_hc_down_splitk_nvfp4_rows16<N: dim = 1>(
     param rows: i32,
     param stride: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 128,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_moe;
     hc_down_splitk_nvfp4_rows_impl<16, 2>(down_w, down_s, inject_w, hn, partials, rows, stride);"#;
     }
@@ -1891,24 +1356,11 @@ kernel qwen4_hc_up_mix_nvfp4_rows<N: dim = 1>(
     param rows: i32,
     param stride: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 128,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_moe;
     hc_up_mix_nvfp4_rows_impl<1>(up_w, up_s, up_s2, down_s2, down_partials, pre_down, hyper_normed,
                                  mixed, inj_w_out, rows, stride);"#;
@@ -1927,24 +1379,11 @@ kernel qwen4_hc_up_mix_nvfp4_rows16<N: dim = 1>(
     out mixed: Tensor<[N], bf16>,
     param rows: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_moe;
     hc_up_mix_nvfp4_rows16_split_impl(up_w, up_s, up_s2, pre_down, hyper_normed, mixed, rows);"#;
     }
@@ -1959,24 +1398,11 @@ kernel qwen4_quantize_int8_rows<N: dim = 1>(
     param rows: i32,
     param k: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_moe;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -2036,24 +1462,11 @@ kernel qwen4_linear_int8_dp4a_1row<N: dim = 1>(
     param num_segs: i32,
     param k: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_moe;
     extern __shared__ int8_t smem_x_q[];
     __shared__ float warp_buf[8];
@@ -2140,24 +1553,11 @@ kernel qwen4_lm_head_int8_argmax_1row<N: dim = 1>(
     out partial_idxs: Tensor<[N], i32>,
     param vocab: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_moe;
     __shared__ int8_t smem_x_q[2048];
     __shared__ float warp_buf[8];
@@ -2257,24 +1657,11 @@ kernel qwen4_linear_int8_dp4a_rows<N: dim = 1>(
     param m: i32,
     param k: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_moe;
     int cta = static_cast<int>(blockIdx.x);
     int n_rows = n0;
@@ -2347,7 +1734,6 @@ kernel qwen4_linear_int8_dp4a_rows<N: dim = 1>(
 }
 
 #[doc("Composable TiledGemm IR Qwen 4 INT8 Tensor Core m16n8k32 64x128x32 GEMM with interleaved x_scale/w_scale -> BF16 (exact 8-arg ABI).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel qwen4_gemm_int8_tc_64x128(
     act x_scale: f32,
@@ -2365,7 +1751,7 @@ kernel qwen4_gemm_int8_tc_64x128(
         interleaved_scales = true,
     ) {
         epilogue {
-            acc * (load_scalar(x_scale, row) * load_scalar(w_scale, elem))
+            acc * load_scalar(x_scale, row) * load_scalar(w_scale, elem)
         }
     }
 }

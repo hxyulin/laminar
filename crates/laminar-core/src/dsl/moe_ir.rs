@@ -1,0 +1,763 @@
+//! Composable Mixture-of-Experts Descriptor IR (`MoeSpec`).
+//!
+//! Unifies MoE routing (`RouterTopK`: sigmoid+bias, softmax, fast 256-expert softmax),
+//! routed expert W1/Gate+Up projection with fused activation (`ExpertW1Act`, `ExpertGateUp`:
+//! `ClampedRelu2`, `SwiGlu`), and routed expert W2 down-projection + weighted combine
+//! (`ExpertDownCombine`) across quantization encodings (`Bf16`, `Fp8E4m3`, `Mxfp8`, `Mxfp4`,
+//! `Nvfp4`, `Int8`, `AbsVq256`, `AbsVq4096`, `AbsVq4d256`, `AbsVq8d16`).
+//!
+//! Lowers to zero-spill CUDA (`sm_120a` / `sm_89`) and Apple Silicon Metal (MSL 3.1/4.0) while
+//! preserving exact C/CUDA/Metal symbol names and parameter ABIs.
+
+use std::collections::BTreeSet;
+
+use anyhow::ensure;
+use serde::{Deserialize, Serialize};
+
+use crate::dsl::{
+    schedule::{
+        KReductionOrder, L2Swizzle, LoadPolicy, MmaInst, OccupancyContract, PdlPolicy, ReduceScope,
+        StagingMode, TargetArch, TileSchedule, WarpSpecialize,
+    },
+    spec::{ArgRole, KernelArgSpec, MemLayout, QuantEncoding},
+    tile_ir::TileParam,
+};
+
+/// Core MoE operation family described by [`MoeSpec`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MoeOp {
+    /// Router scoring + deterministic top-K expert selection + optional weight normalization/scaling.
+    RouterTopK,
+    /// Single-matrix routed expert up/W1 projection + fused activation (e.g. Mistral 5 clamped ReLU²).
+    ExpertW1Act,
+    /// Dual-matrix routed expert Gate + Up projection + fused SwiGLU (Llama/Qwen/Mixtral MoE).
+    ExpertGateUp,
+    /// Routed expert down/W2 projection + weighted combine across all `top_k` active slots.
+    ExpertDownCombine,
+}
+
+impl MoeOp {
+    /// Canonical lowercase `.lam` keyword.
+    #[must_use]
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::RouterTopK => "router_topk",
+            Self::ExpertW1Act => "expert_w1_act",
+            Self::ExpertGateUp => "expert_gate_up",
+            Self::ExpertDownCombine => "expert_down_combine",
+        }
+    }
+}
+
+/// Router scoring & normalization strategy for [`MoeOp::RouterTopK`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MoeRouterMode {
+    /// Sigmoid scoring + load-balancing bias + top-K + `routed_scale` renormalization (DeepSeek / Mistral 5).
+    #[default]
+    SigmoidBias,
+    /// Softmax over `num_experts <= 256` BF16 logits + top-K + optional `norm_topk` + BF16 rounding (Qwen / Mixtral).
+    Softmax,
+    /// Fast 1-warp 256-expert softmax router with PDL wait/trigger (Qwen 4 decode).
+    Softmax256,
+}
+
+impl MoeRouterMode {
+    /// Canonical lowercase `.lam` keyword.
+    #[must_use]
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::SigmoidBias => "sigmoid_bias",
+            Self::Softmax => "softmax",
+            Self::Softmax256 => "softmax_256",
+        }
+    }
+}
+
+/// Expert weight storage encoding for [`MoeSpec`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MoeWeightEnc {
+    /// Dense BF16 expert weights.
+    #[default]
+    Bf16,
+    /// FP8 E4M3 expert weights.
+    Fp8E4m3,
+    /// OCP MXFP8 (E4M3 + UE8M0 block-32 scales).
+    Mxfp8,
+    /// OCP MXFP4 (E2M1 + UE8M0 block-32 scales).
+    Mxfp4,
+    /// NVIDIA NVFP4 (E2M1 + FP8 E4M3 block-16 scales + F32 global scale).
+    Nvfp4,
+    /// Symmetric INT8 expert weights.
+    Int8,
+    /// AbsVQ-8D-256 (uint16 codes + F16 group scales + 2 KB u8 LUT + FWHT-256).
+    AbsVq256,
+    /// AbsVQ-8D-4096 (80 B/256w packed 12-bit idx + 8-bit signs + F16 scales + 32 KB LUT + FWHT-256).
+    AbsVq4096,
+    /// AbsVQ-4D-256 (96 B/256w 64 B u8 idxs + 32 B signs + F16 scales + 1 KB LUT + FWHT-256).
+    AbsVq4d256,
+    /// AbsVQ-8D-16 (48 B/256w 16 B nibbles + 32 B signs + F16 scales + 128 B LUT + FWHT-256).
+    AbsVq8d16,
+}
+
+impl MoeWeightEnc {
+    /// Canonical lowercase `.lam` keyword.
+    #[must_use]
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::Fp8E4m3 => "fp8_e4m3",
+            Self::Mxfp8 => "mxfp8",
+            Self::Mxfp4 => "mxfp4",
+            Self::Nvfp4 => "nvfp4",
+            Self::Int8 => "int8",
+            Self::AbsVq256 => "absvq_256",
+            Self::AbsVq4096 => "absvq_4096",
+            Self::AbsVq4d256 => "absvq_4d256",
+            Self::AbsVq8d16 => "absvq_8d16",
+        }
+    }
+
+    /// Maps to the closest [`QuantEncoding`] for cost-model / summary tables.
+    #[must_use]
+    pub const fn to_quant_encoding(self) -> QuantEncoding {
+        match self {
+            Self::Bf16 => QuantEncoding::Bf16,
+            Self::Fp8E4m3 => QuantEncoding::Fp8E4m3,
+            Self::Mxfp8 => QuantEncoding::Mxfp8,
+            Self::Int8 => QuantEncoding::Int8,
+            Self::Mxfp4
+            | Self::Nvfp4
+            | Self::AbsVq256
+            | Self::AbsVq4096
+            | Self::AbsVq4d256
+            | Self::AbsVq8d16 => QuantEncoding::Nvfp4,
+        }
+    }
+
+    /// Returns `true` for Hadamard-rotated AbsVQ codebook encodings.
+    #[must_use]
+    pub const fn is_absvq(self) -> bool {
+        matches!(
+            self,
+            Self::AbsVq256 | Self::AbsVq4096 | Self::AbsVq4d256 | Self::AbsVq8d16
+        )
+    }
+}
+
+/// Fused activation function for routed expert projections.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MoeActivation {
+    /// No activation (used by `RouterTopK` and `ExpertDownCombine`).
+    #[default]
+    None,
+    /// Fused SwiGLU (`silu(gate) * up`).
+    SwiGlu,
+    /// Clamped tanh + squared ReLU (`relu(bf16(clamp_scale * tanh(clamp(x * inv_clamp_scale, -10, 10))))^2`).
+    ClampedRelu2,
+}
+
+impl MoeActivation {
+    /// Canonical lowercase `.lam` keyword.
+    #[must_use]
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::SwiGlu => "swiglu",
+            Self::ClampedRelu2 => "clamped_relu2",
+        }
+    }
+}
+
+/// Token dispatch / grouping mode for [`MoeSpec`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MoeBatchMode {
+    /// Token-parallel routed dispatch (`grid = (ceil(dim/4), topk, num_tokens)` or `(ceil(dim/4), num_tokens, 1)`).
+    #[default]
+    TokenParallel,
+    /// Grouped-expert tile dispatch over permuted token-expert pairs.
+    Grouped,
+}
+
+impl MoeBatchMode {
+    /// Canonical lowercase `.lam` keyword.
+    #[must_use]
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::TokenParallel => "token_parallel",
+            Self::Grouped => "grouped",
+        }
+    }
+}
+
+/// Complete composable MoE IR descriptor (`KernelBody::MoeDesc`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MoeSpec {
+    /// Core MoE operation family.
+    pub op: MoeOp,
+    /// Expert weight storage encoding.
+    #[serde(default)]
+    pub weight_enc: MoeWeightEnc,
+    /// Router scoring strategy (for `RouterTopK`).
+    #[serde(default)]
+    pub router_mode: MoeRouterMode,
+    /// Fused expert activation (for `ExpertW1Act` / `ExpertGateUp`).
+    #[serde(default)]
+    pub activation: MoeActivation,
+    /// Input activation encoding (default `Bf16`).
+    #[serde(default = "default_bf16")]
+    pub act_enc: QuantEncoding,
+    /// Output tensor encoding (default `Bf16`).
+    #[serde(default = "default_bf16")]
+    pub out_enc: QuantEncoding,
+    /// Nominal total expert count (e.g. `512` for Mistral 5, `256` for Qwen 4).
+    #[serde(default = "default_num_experts")]
+    pub num_experts: usize,
+    /// Nominal active experts per token (`top_k`).
+    #[serde(default = "default_top_k")]
+    pub top_k: usize,
+    /// Nominal model / latent hidden dimension.
+    #[serde(default = "default_hidden_dim")]
+    pub hidden_dim: usize,
+    /// Nominal per-expert intermediate dimension.
+    #[serde(default = "default_intermediate_dim")]
+    pub intermediate_dim: usize,
+    /// Token-parallel vs grouped batch dispatch mode.
+    #[serde(default)]
+    pub batch_mode: MoeBatchMode,
+    /// Optional explicit ordered parameter list (empty uses canonical derived ABI).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<TileParam>,
+}
+
+const fn default_bf16() -> QuantEncoding {
+    QuantEncoding::Bf16
+}
+
+const fn default_num_experts() -> usize {
+    512
+}
+
+const fn default_top_k() -> usize {
+    10
+}
+
+const fn default_hidden_dim() -> usize {
+    768
+}
+
+const fn default_intermediate_dim() -> usize {
+    4096
+}
+
+impl MoeSpec {
+    /// Primary encoding for summary tables and recipe lookup.
+    #[must_use]
+    pub const fn primary_encoding(&self) -> QuantEncoding {
+        match self.op {
+            MoeOp::RouterTopK => match self.router_mode {
+                MoeRouterMode::SigmoidBias => QuantEncoding::F32,
+                MoeRouterMode::Softmax | MoeRouterMode::Softmax256 => QuantEncoding::Bf16,
+            },
+            MoeOp::ExpertW1Act | MoeOp::ExpertGateUp | MoeOp::ExpertDownCombine => {
+                self.weight_enc.to_quant_encoding()
+            }
+        }
+    }
+
+    /// Output storage encoding for Metal/runtime harnesses.
+    #[must_use]
+    pub const fn output_encoding(&self) -> QuantEncoding {
+        match self.op {
+            MoeOp::RouterTopK => QuantEncoding::F32,
+            MoeOp::ExpertW1Act | MoeOp::ExpertGateUp | MoeOp::ExpertDownCombine => self.out_enc,
+        }
+    }
+
+    /// Returns the ordered CUDA/Metal ABI parameter list for this descriptor.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Derives exact canonical ABIs across RouterTopK, ExpertW1Act, ExpertGateUp, and ExpertDownCombine encodings."
+    )]
+    #[must_use]
+    pub fn full_cuda_params(&self) -> Vec<TileParam> {
+        if !self.params.is_empty() {
+            return self.params.clone();
+        }
+        let buf = |name: &str, role: ArgRole, encoding: QuantEncoding, read_only: bool| {
+            TileParam::Buffer {
+                name: name.to_owned(),
+                role,
+                encoding,
+                read_only,
+                layout: MemLayout::RowMajor,
+                shape: None,
+            }
+        };
+        let scl = |name: &str, encoding: QuantEncoding| TileParam::Scalar {
+            name: name.to_owned(),
+            encoding,
+        };
+
+        match self.op {
+            MoeOp::RouterTopK => match self.router_mode {
+                MoeRouterMode::SigmoidBias => vec![
+                    buf("logits", ArgRole::ActivationIn, QuantEncoding::F32, true),
+                    buf("biases", ArgRole::ReadOnlyWeight, QuantEncoding::F32, true),
+                    buf("topk_ids", ArgRole::Output, QuantEncoding::U32, false),
+                    buf("topk_weights", ArgRole::Output, QuantEncoding::F32, false),
+                    scl("num_tokens", QuantEncoding::U32),
+                    scl("num_experts", QuantEncoding::U32),
+                    scl("topk", QuantEncoding::U32),
+                    scl("bias_on_logits", QuantEncoding::U32),
+                    scl("routed_scale", QuantEncoding::F32),
+                ],
+                MoeRouterMode::Softmax => vec![
+                    buf("logits", ArgRole::ReadOnlyWeight, QuantEncoding::Bf16, true),
+                    buf("topk_ids", ArgRole::Output, QuantEncoding::I32, false),
+                    buf("topk_weights", ArgRole::Output, QuantEncoding::F32, false),
+                    scl("rows", QuantEncoding::I32),
+                    scl("num_experts", QuantEncoding::I32),
+                    scl("top_k", QuantEncoding::I32),
+                    scl("norm_topk", QuantEncoding::I32),
+                ],
+                MoeRouterMode::Softmax256 => vec![
+                    buf("logits", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                    buf("topk_ids", ArgRole::Output, QuantEncoding::I32, false),
+                    buf("topk_weights", ArgRole::Output, QuantEncoding::F32, false),
+                    scl("rows", QuantEncoding::I32),
+                    scl("top_k", QuantEncoding::I32),
+                    scl("norm_topk", QuantEncoding::I32),
+                ],
+            },
+            MoeOp::ExpertW1Act => {
+                let mut params = vec![
+                    buf("latent_in", ArgRole::ActivationIn, self.act_enc, true),
+                    buf("topk_ids", ArgRole::Metadata, QuantEncoding::U32, true),
+                ];
+                match self.weight_enc {
+                    MoeWeightEnc::Mxfp4
+                    | MoeWeightEnc::Nvfp4
+                    | MoeWeightEnc::Fp8E4m3
+                    | MoeWeightEnc::Mxfp8 => {
+                        params.push(buf(
+                            "w1_q",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::U8,
+                            true,
+                        ));
+                        params.push(buf(
+                            "w1_s",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::U8,
+                            true,
+                        ));
+                    }
+                    MoeWeightEnc::AbsVq256 => {
+                        params.push(buf(
+                            "w1_q",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::U16,
+                            true,
+                        ));
+                        params.push(buf(
+                            "w1_s",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::F16,
+                            true,
+                        ));
+                        params.push(buf(
+                            "cb_u8",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::U8,
+                            true,
+                        ));
+                    }
+                    MoeWeightEnc::AbsVq4096
+                    | MoeWeightEnc::AbsVq4d256
+                    | MoeWeightEnc::AbsVq8d16 => {
+                        params.push(buf(
+                            "w1_q",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::U8,
+                            true,
+                        ));
+                        params.push(buf(
+                            "w1_s",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::F16,
+                            true,
+                        ));
+                        params.push(buf(
+                            "cb_u8",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::U8,
+                            true,
+                        ));
+                    }
+                    MoeWeightEnc::Bf16 => {
+                        params.push(buf(
+                            "w1",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::Bf16,
+                            true,
+                        ));
+                    }
+                    MoeWeightEnc::Int8 => {
+                        params.push(buf(
+                            "w1_q",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::Int8,
+                            true,
+                        ));
+                        params.push(buf(
+                            "w1_s",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::F32,
+                            true,
+                        ));
+                    }
+                }
+                params.push(buf("expert_hidden", ArgRole::Output, self.out_enc, false));
+                params.push(scl("num_tokens", QuantEncoding::U32));
+                params.push(scl("topk", QuantEncoding::U32));
+                params.push(scl("latent_dim", QuantEncoding::U32));
+                params.push(scl("hidden_dim", QuantEncoding::U32));
+                if self.weight_enc == MoeWeightEnc::Nvfp4 {
+                    params.push(scl("global_scale", QuantEncoding::F32));
+                }
+                if self.weight_enc.is_absvq() {
+                    params.push(scl("group_shift", QuantEncoding::U32));
+                }
+                if self.activation == MoeActivation::ClampedRelu2 {
+                    params.push(scl("clamp_scale", QuantEncoding::F32));
+                    params.push(scl("inv_clamp_scale", QuantEncoding::F32));
+                }
+                params
+            }
+            MoeOp::ExpertGateUp => {
+                let mut params = vec![
+                    buf("x", ArgRole::ActivationIn, self.act_enc, true),
+                    buf("topk_ids", ArgRole::Metadata, QuantEncoding::U32, true),
+                ];
+                match self.weight_enc {
+                    MoeWeightEnc::Nvfp4 | MoeWeightEnc::Mxfp4 => {
+                        params.push(buf(
+                            "w_gate_q",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::U8,
+                            true,
+                        ));
+                        params.push(buf(
+                            "w_gate_s",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::U8,
+                            true,
+                        ));
+                        params.push(buf(
+                            "w_up_q",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::U8,
+                            true,
+                        ));
+                        params.push(buf(
+                            "w_up_s",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::U8,
+                            true,
+                        ));
+                    }
+                    _ => {
+                        params.push(buf(
+                            "w_gate",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::Bf16,
+                            true,
+                        ));
+                        params.push(buf(
+                            "w_up",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::Bf16,
+                            true,
+                        ));
+                    }
+                }
+                params.push(buf("expert_hidden", ArgRole::Output, self.out_enc, false));
+                params.push(scl("num_tokens", QuantEncoding::U32));
+                params.push(scl("topk", QuantEncoding::U32));
+                params.push(scl("hidden_dim", QuantEncoding::U32));
+                params.push(scl("inter_dim", QuantEncoding::U32));
+                if self.weight_enc == MoeWeightEnc::Nvfp4 {
+                    params.push(scl("gs2_gate", QuantEncoding::F32));
+                    params.push(scl("gs2_up", QuantEncoding::F32));
+                }
+                params
+            }
+            MoeOp::ExpertDownCombine => {
+                let mut params = vec![
+                    buf("expert_hidden", ArgRole::ActivationIn, self.act_enc, true),
+                    buf("topk_ids", ArgRole::Metadata, QuantEncoding::U32, true),
+                    buf("topk_weights", ArgRole::Metadata, QuantEncoding::F32, true),
+                ];
+                match self.weight_enc {
+                    MoeWeightEnc::Mxfp4
+                    | MoeWeightEnc::Nvfp4
+                    | MoeWeightEnc::Fp8E4m3
+                    | MoeWeightEnc::Mxfp8 => {
+                        params.push(buf(
+                            "w2_q",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::U8,
+                            true,
+                        ));
+                        params.push(buf(
+                            "w2_s",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::U8,
+                            true,
+                        ));
+                    }
+                    MoeWeightEnc::AbsVq256 => {
+                        params.push(buf(
+                            "w2_q",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::U16,
+                            true,
+                        ));
+                        params.push(buf(
+                            "w2_s",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::F16,
+                            true,
+                        ));
+                        params.push(buf(
+                            "cb_u8",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::U8,
+                            true,
+                        ));
+                    }
+                    MoeWeightEnc::AbsVq4096
+                    | MoeWeightEnc::AbsVq4d256
+                    | MoeWeightEnc::AbsVq8d16 => {
+                        params.push(buf(
+                            "w2_q",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::U8,
+                            true,
+                        ));
+                        params.push(buf(
+                            "w2_s",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::F16,
+                            true,
+                        ));
+                        params.push(buf(
+                            "cb_u8",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::U8,
+                            true,
+                        ));
+                    }
+                    MoeWeightEnc::Bf16 => {
+                        params.push(buf(
+                            "w2",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::Bf16,
+                            true,
+                        ));
+                    }
+                    MoeWeightEnc::Int8 => {
+                        params.push(buf(
+                            "w2_q",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::Int8,
+                            true,
+                        ));
+                        params.push(buf(
+                            "w2_s",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::F32,
+                            true,
+                        ));
+                    }
+                }
+                params.push(buf("latent_out", ArgRole::Output, self.out_enc, false));
+                params.push(scl("num_tokens", QuantEncoding::U32));
+                params.push(scl("topk", QuantEncoding::U32));
+                params.push(scl("latent_dim", QuantEncoding::U32));
+                params.push(scl("hidden_dim", QuantEncoding::U32));
+                if self.weight_enc == MoeWeightEnc::Nvfp4 {
+                    params.push(scl("global_scale", QuantEncoding::F32));
+                }
+                if self.weight_enc.is_absvq() {
+                    params.push(scl("group_shift", QuantEncoding::U32));
+                }
+                params
+            }
+        }
+    }
+
+    /// Converts the canonical ABI into `(args, scalars, param_is_arg)`.
+    #[must_use]
+    pub fn to_cuda_abi(&self) -> (Vec<KernelArgSpec>, Vec<(String, String)>, Vec<bool>) {
+        let params = self.full_cuda_params();
+        let mut args = Vec::new();
+        let mut scalars = Vec::new();
+        let mut param_is_arg = Vec::with_capacity(params.len());
+        for p in params {
+            match p {
+                TileParam::Buffer {
+                    name,
+                    role,
+                    encoding,
+                    read_only,
+                    layout,
+                    shape,
+                } => {
+                    args.push(KernelArgSpec {
+                        name,
+                        role,
+                        encoding,
+                        layout,
+                        read_only,
+                        shape,
+                    });
+                    param_is_arg.push(true);
+                }
+                TileParam::Scalar { name, encoding } => {
+                    let c_ty = match encoding {
+                        QuantEncoding::I32 => "int",
+                        QuantEncoding::U32 => "uint32_t",
+                        QuantEncoding::I64 => "int64_t",
+                        QuantEncoding::U64 => "uint64_t",
+                        QuantEncoding::F32 => "float",
+                        QuantEncoding::F64 => "double",
+                        other => other.cuda_storage_type(),
+                    };
+                    scalars.push((name, c_ty.to_owned()));
+                    param_is_arg.push(false);
+                }
+            }
+        }
+        (args, scalars, param_is_arg)
+    }
+
+    /// Returns read-only weight parameter names safe ahead of `pdl_wait()`.
+    #[must_use]
+    pub fn read_only_param_names(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for p in self.full_cuda_params() {
+            if let TileParam::Buffer { name, role, .. } = p
+                && role.safe_before_pdl_wait()
+            {
+                out.insert(name);
+            }
+        }
+        out
+    }
+
+    /// Estimates CTA shared / threadgroup memory footprint in bytes.
+    #[must_use]
+    pub const fn estimated_smem_bytes(&self) -> usize {
+        match self.op {
+            MoeOp::RouterTopK => match self.router_mode {
+                MoeRouterMode::SigmoidBias => (512 * 2 + 4 * 2 + 16) * 4,
+                MoeRouterMode::Softmax => (8 * 3 + 16 * 2 + 1) * 4,
+                MoeRouterMode::Softmax256 => 0,
+            },
+            MoeOp::ExpertW1Act | MoeOp::ExpertGateUp | MoeOp::ExpertDownCombine => 0,
+        }
+    }
+
+    /// Architecture-aware shared / threadgroup memory estimate.
+    #[must_use]
+    pub const fn estimated_smem_bytes_for_arch(&self, arch: TargetArch) -> usize {
+        let _ = arch;
+        self.estimated_smem_bytes()
+    }
+
+    /// Default [`TileSchedule`] matching the exact block/tile geometry of this MoE op.
+    #[must_use]
+    pub const fn default_schedule(&self) -> TileSchedule {
+        let (threads, tile_m, tile_k, reduce, unroll, min_blocks) = match self.op {
+            MoeOp::RouterTopK => match self.router_mode {
+                MoeRouterMode::SigmoidBias => (128, 1, 512, ReduceScope::Block, 1, 2),
+                MoeRouterMode::Softmax => (256, 1, 256, ReduceScope::Block, 1, 0),
+                MoeRouterMode::Softmax256 => (256, 1, 256, ReduceScope::Warp, 1, 0),
+            },
+            MoeOp::ExpertW1Act | MoeOp::ExpertGateUp | MoeOp::ExpertDownCombine => {
+                let tk = match self.weight_enc {
+                    MoeWeightEnc::Nvfp4 => 512,
+                    MoeWeightEnc::Mxfp4 | MoeWeightEnc::AbsVq256 | MoeWeightEnc::AbsVq4096
+                        if matches!(self.op, MoeOp::ExpertDownCombine) =>
+                    {
+                        512
+                    }
+                    _ => 256,
+                };
+                (128, 4, tk, ReduceScope::Warp, 4, 2)
+            }
+        };
+        TileSchedule {
+            block_threads: threads,
+            rows_per_warp: 1,
+            tile_m,
+            tile_n: 1,
+            tile_k,
+            split_k: 1,
+            vec_bytes: 16,
+            unroll,
+            load_policy: LoadPolicy::CachedCa,
+            stages: 1,
+            preload_stages: 0,
+            reduce_scope: reduce,
+            mma: MmaInst::None,
+            pdl: PdlPolicy::disabled(),
+            occupancy: OccupancyContract {
+                min_blocks_per_sm: min_blocks,
+                max_registers: None,
+                max_spills: 0,
+                max_dynamic_smem: 0,
+                smem_carveout: None,
+            },
+            staging: StagingMode::RegisterDirect,
+            l2_swizzle: L2Swizzle::None,
+            k_reduce: KReductionOrder::Default,
+            warp_spec: WarpSpecialize::None,
+        }
+    }
+
+    /// Validates structural invariants of this MoE descriptor.
+    ///
+    /// # Errors
+    /// Returns an error if dimensions or encoding combinations are invalid.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        ensure!(self.num_experts > 0, "moe_desc `num_experts` must be > 0");
+        ensure!(self.top_k > 0, "moe_desc `top_k` must be > 0");
+        ensure!(self.hidden_dim > 0, "moe_desc `hidden_dim` must be > 0");
+        ensure!(
+            self.intermediate_dim > 0,
+            "moe_desc `intermediate_dim` must be > 0"
+        );
+        if self.op == MoeOp::RouterTopK {
+            ensure!(
+                self.top_k <= 16,
+                "moe_desc `router_topk` supports `top_k <= 16` (got {})",
+                self.top_k
+            );
+            if matches!(self.router_mode, MoeRouterMode::SigmoidBias) {
+                ensure!(
+                    self.num_experts <= 512,
+                    "moe_desc `sigmoid_bias` router supports `num_experts <= 512` (got {})",
+                    self.num_experts
+                );
+            }
+        }
+        Ok(())
+    }
+}

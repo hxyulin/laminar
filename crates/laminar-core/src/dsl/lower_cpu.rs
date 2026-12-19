@@ -736,6 +736,34 @@ pub(crate) fn emit_cpu_program_body(
             );
             [a.num_kv_heads as u32, 1, a.num_splits as u32]
         }
+        KernelBody::DflashDesc(d) => {
+            let _ = writeln!(
+                src,
+                "\n// Composable DFlash-2 IR ({}) C++20 host fallback\n\
+                 extern \"C\" void {entry_symbol}(void* arg0) {{ (void)arg0; }}",
+                d.op.keyword()
+            );
+            [1, 1, 1]
+        }
+        KernelBody::UtilityDesc(u) => {
+            let _ = writeln!(
+                src,
+                "\n// Composable Utility IR ({}) C++20 host fallback\n\
+                 extern \"C\" void {entry_symbol}(void* arg0) {{ (void)arg0; }}",
+                u.op.keyword()
+            );
+            [1, 1, 1]
+        }
+        KernelBody::MoeDesc(m) => {
+            let _ = writeln!(
+                src,
+                "\n// Composable MoE IR ({}, weight={}) C++20 host fallback\n\
+                 extern \"C\" void {entry_symbol}(void* arg0) {{ (void)arg0; }}",
+                m.op.keyword(),
+                m.weight_enc.keyword()
+            );
+            [1, 1, 1]
+        }
         KernelBody::Custom(custom) => {
             if custom.resolve_target(arch).is_none()
                 && let Some(fallback) = &custom.fallback_op

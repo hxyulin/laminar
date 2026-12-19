@@ -7,14 +7,15 @@ use std::{collections::BTreeMap, str::FromStr as _};
 
 use crate::dsl::{
     ArgRole, AttentionBatchMode, AttentionMaskKind, AttentionOp, AttentionSpec, BlockQuantSpec,
-    ContractGeometry, ContractSpec, CustomKernelOp, EpilogueOp, IndexCmpOp, IndexCond, IndexExpr,
-    InlineTarget, KReductionOrder, KernelArgSpec, KernelBody, KernelProgram, L2Swizzle, LoadPolicy,
-    MemLayout, MmaInst, OccupancyContract, OutputFusion, OutputGateKind, PdlMode, PdlPolicy,
+    ContractGeometry, ContractSpec, CustomKernelOp, DflashOp, DflashSpec, EpilogueOp, IndexCmpOp,
+    IndexCond, IndexExpr, InlineTarget, KReductionOrder, KernelArgSpec, KernelBody, KernelProgram,
+    L2Swizzle, LoadPolicy, MemLayout, MmaInst, MoeActivation, MoeBatchMode, MoeOp, MoeRouterMode,
+    MoeSpec, MoeWeightEnc, OccupancyContract, OutputFusion, OutputGateKind, PdlMode, PdlPolicy,
     PdlTrigger, PosEncKind, QkNormKind, QuantEncoding, QuantFormat, ReduceScope, ScanExecMode,
     ScanKind, ScanSpec, SourceLoc, StagingMode, TileBinaryOp, TileDomain, TileExpr, TileParam,
     TileProgramSpec, TileReduceKind, TileSchedule, TileStmt, TileStoreOp, TileUnaryOp,
     TiledGemmSpec, TiledGemmSwizzle, TuneBinOp, TuneConstraint, TuneExpr, TuneParam, TuneSpace,
-    TuneUnaryOp, TuneValue, WarpSpecialize,
+    TuneUnaryOp, TuneValue, UtilityOp, UtilitySpec, WarpSpecialize,
 };
 
 use super::{
@@ -502,6 +503,9 @@ impl Parser {
         let mut tiled_gemm_body: Option<TiledGemmSpec> = None;
         let mut scan_body: Option<ScanSpec> = None;
         let mut attention_desc_body: Option<AttentionSpec> = None;
+        let mut dflash_desc_body: Option<DflashSpec> = None;
+        let mut utility_desc_body: Option<UtilitySpec> = None;
+        let mut moe_desc_body: Option<MoeSpec> = None;
         let mut fallback_op: Option<Box<KernelBody>> = None;
         let mut grid_exprs: Option<[DimExpr; 3]> = None;
         let mut smem: Option<usize> = None;
@@ -572,6 +576,33 @@ impl Parser {
                         ));
                     }
                     attention_desc_body = Some(self.parse_attention_desc_block(kw_span)?);
+                }
+                "dflash_desc" => {
+                    if dflash_desc_body.is_some() {
+                        return Err(ParseError::new(
+                            kw_span,
+                            format!("duplicate `dflash_desc` block in kernel `{name}`"),
+                        ));
+                    }
+                    dflash_desc_body = Some(self.parse_dflash_desc_block(kw_span)?);
+                }
+                "utility_desc" => {
+                    if utility_desc_body.is_some() {
+                        return Err(ParseError::new(
+                            kw_span,
+                            format!("duplicate `utility_desc` block in kernel `{name}`"),
+                        ));
+                    }
+                    utility_desc_body = Some(self.parse_utility_desc_block(kw_span)?);
+                }
+                "moe_desc" => {
+                    if moe_desc_body.is_some() {
+                        return Err(ParseError::new(
+                            kw_span,
+                            format!("duplicate `moe_desc` block in kernel `{name}`"),
+                        ));
+                    }
+                    moe_desc_body = Some(self.parse_moe_desc_block(kw_span)?);
                 }
                 "fallback" => {
                     let (next_kw, next_span) = self.expect_ident("`op` after `fallback`")?;
@@ -872,6 +903,204 @@ impl Parser {
                 name,
                 entry_symbol: attrs.entry,
                 body: KernelBody::AttentionDesc(spec),
+                schedule,
+                epilogue: epilogue.unwrap_or_default(),
+                tune_space,
+                description: attrs.doc.unwrap_or_default(),
+            });
+        }
+
+        if let Some(mut spec) = dflash_desc_body {
+            if op_body.is_some()
+                || tile_program_body.is_some()
+                || contract_body.is_some()
+                || tiled_gemm_body.is_some()
+                || !targets.is_empty()
+                || !uses_preludes.is_empty()
+            {
+                return Err(ParseError::new(
+                    kernel_span,
+                    format!(
+                        "kernel `{name}` cannot combine `dflash_desc` with `op`, `tile_program`, `contract`, `tiled_gemm`, `uses`, or `intrinsic` blocks"
+                    ),
+                ));
+            }
+            if !raw_order.is_empty() {
+                let mut params_vec = Vec::with_capacity(raw_order.len());
+                let mut ai = 0usize;
+                let mut si = 0usize;
+                for &is_arg in &raw_order {
+                    if is_arg {
+                        let a = &args[ai];
+                        params_vec.push(TileParam::Buffer {
+                            name: a.name.clone(),
+                            role: a.role,
+                            encoding: a.encoding,
+                            read_only: a.read_only,
+                            layout: a.layout,
+                            shape: a.shape.clone(),
+                        });
+                        ai += 1;
+                    } else {
+                        let (ty, pname) = &scalar_params[si];
+                        let enc = c_scalar_to_quant_encoding(ty, kernel_span)?;
+                        params_vec.push(TileParam::Scalar {
+                            name: pname.clone(),
+                            encoding: enc,
+                        });
+                        si += 1;
+                    }
+                }
+                spec.params = params_vec;
+            }
+            let schedule = if let Some((sched, _, _)) = schedule_parsed {
+                sched
+            } else {
+                let mut s = spec.default_schedule();
+                if let Some(pdl) = attrs.pdl {
+                    s.pdl = pdl;
+                }
+                if let Some(occ) = attrs.occupancy {
+                    s.occupancy = occ;
+                }
+                s
+            };
+            return Ok(KernelProgram {
+                name,
+                entry_symbol: attrs.entry,
+                body: KernelBody::DflashDesc(spec),
+                schedule,
+                epilogue: epilogue.unwrap_or_default(),
+                tune_space,
+                description: attrs.doc.unwrap_or_default(),
+            });
+        }
+
+        if let Some(mut spec) = utility_desc_body {
+            if op_body.is_some()
+                || tile_program_body.is_some()
+                || contract_body.is_some()
+                || tiled_gemm_body.is_some()
+                || !targets.is_empty()
+                || !uses_preludes.is_empty()
+            {
+                return Err(ParseError::new(
+                    kernel_span,
+                    format!(
+                        "kernel `{name}` cannot combine `utility_desc` with `op`, `tile_program`, `contract`, `tiled_gemm`, `uses`, or `intrinsic` blocks"
+                    ),
+                ));
+            }
+            if !raw_order.is_empty() {
+                let mut params_vec = Vec::with_capacity(raw_order.len());
+                let mut ai = 0usize;
+                let mut si = 0usize;
+                for &is_arg in &raw_order {
+                    if is_arg {
+                        let a = &args[ai];
+                        params_vec.push(TileParam::Buffer {
+                            name: a.name.clone(),
+                            role: a.role,
+                            encoding: a.encoding,
+                            read_only: a.read_only,
+                            layout: a.layout,
+                            shape: a.shape.clone(),
+                        });
+                        ai += 1;
+                    } else {
+                        let (ty, pname) = &scalar_params[si];
+                        let enc = c_scalar_to_quant_encoding(ty, kernel_span)?;
+                        params_vec.push(TileParam::Scalar {
+                            name: pname.clone(),
+                            encoding: enc,
+                        });
+                        si += 1;
+                    }
+                }
+                spec.params = params_vec;
+            }
+            let schedule = if let Some((sched, _, _)) = schedule_parsed {
+                sched
+            } else {
+                let mut s = spec.default_schedule();
+                if let Some(pdl) = attrs.pdl {
+                    s.pdl = pdl;
+                }
+                if let Some(occ) = attrs.occupancy {
+                    s.occupancy = occ;
+                }
+                s
+            };
+            return Ok(KernelProgram {
+                name,
+                entry_symbol: attrs.entry,
+                body: KernelBody::UtilityDesc(spec),
+                schedule,
+                epilogue: epilogue.unwrap_or_default(),
+                tune_space,
+                description: attrs.doc.unwrap_or_default(),
+            });
+        }
+
+        if let Some(mut spec) = moe_desc_body {
+            if op_body.is_some()
+                || tile_program_body.is_some()
+                || contract_body.is_some()
+                || tiled_gemm_body.is_some()
+                || !targets.is_empty()
+                || !uses_preludes.is_empty()
+            {
+                return Err(ParseError::new(
+                    kernel_span,
+                    format!(
+                        "kernel `{name}` cannot combine `moe_desc` with `op`, `tile_program`, `contract`, `tiled_gemm`, `uses`, or `intrinsic` blocks"
+                    ),
+                ));
+            }
+            if !raw_order.is_empty() {
+                let mut params_vec = Vec::with_capacity(raw_order.len());
+                let mut ai = 0usize;
+                let mut si = 0usize;
+                for &is_arg in &raw_order {
+                    if is_arg {
+                        let a = &args[ai];
+                        params_vec.push(TileParam::Buffer {
+                            name: a.name.clone(),
+                            role: a.role,
+                            encoding: a.encoding,
+                            read_only: a.read_only,
+                            layout: a.layout,
+                            shape: a.shape.clone(),
+                        });
+                        ai += 1;
+                    } else {
+                        let (ty, pname) = &scalar_params[si];
+                        let enc = c_scalar_to_quant_encoding(ty, kernel_span)?;
+                        params_vec.push(TileParam::Scalar {
+                            name: pname.clone(),
+                            encoding: enc,
+                        });
+                        si += 1;
+                    }
+                }
+                spec.params = params_vec;
+            }
+            let schedule = if let Some((sched, _, _)) = schedule_parsed {
+                sched
+            } else {
+                let mut s = spec.default_schedule();
+                if let Some(pdl) = attrs.pdl {
+                    s.pdl = pdl;
+                }
+                if let Some(occ) = attrs.occupancy {
+                    s.occupancy = occ;
+                }
+                s
+            };
+            return Ok(KernelProgram {
+                name,
+                entry_symbol: attrs.entry,
+                body: KernelBody::MoeDesc(spec),
                 schedule,
                 epilogue: epilogue.unwrap_or_default(),
                 tune_space,
@@ -5468,6 +5697,7 @@ impl Parser {
         let mut accumulate: Option<bool> = None;
         let mut interleaved_scales: Option<bool> = None;
         let mut scalar_outer_scale: Option<bool> = None;
+        let mut u32_dims: Option<bool> = None;
 
         while !self.at(&TokenKind::RParen) {
             let (field, fspan) = self.expect_ident("tiled_gemm parameter name")?;
@@ -5558,6 +5788,12 @@ impl Parser {
                     "scalar_outer_scale",
                     fspan,
                 )?,
+                "u32_dims" => set_once(
+                    &mut u32_dims,
+                    self.expect_bool("u32_dims")?,
+                    "u32_dims",
+                    fspan,
+                )?,
                 other => {
                     return Err(ParseError::new(
                         fspan,
@@ -5628,6 +5864,7 @@ impl Parser {
             accumulate: accumulate.unwrap_or(false),
             interleaved_scales: interleaved_scales.unwrap_or(false),
             scalar_outer_scale: scalar_outer_scale.unwrap_or(false),
+            u32_dims: u32_dims.unwrap_or(false),
             extra_params: Vec::new(),
             epilogue: epilogue_expr,
         })
@@ -5962,6 +6199,8 @@ impl Parser {
                         "splitk_reduce" => AttentionOp::SplitkReduce,
                         "dsa_kv_append" => AttentionOp::DsaKvAppend,
                         "mqa_attn" => AttentionOp::MqaAttn,
+                        "dflash_qk_norm_kv_append" => AttentionOp::DflashQkNormKvAppend,
+                        "dflash_block_attn" => AttentionOp::DflashBlockAttn,
                         other => {
                             return Err(ParseError::new(
                                 sp,
@@ -6091,6 +6330,309 @@ impl Parser {
             num_q_heads: num_q_heads.unwrap_or(32),
             num_kv_heads: num_kv_heads.unwrap_or(2),
             num_splits: num_splits.unwrap_or(1),
+            params: Vec::new(),
+        })
+    }
+
+    fn parse_dflash_desc_block(&mut self, block_span: Span) -> Result<DflashSpec, ParseError> {
+        self.expect(&TokenKind::LParen)?;
+        let mut op: Option<DflashOp> = None;
+        let mut act_enc: Option<QuantEncoding> = None;
+        let mut logits_enc: Option<QuantEncoding> = None;
+        let mut num_taps: Option<usize> = None;
+        let mut max_top_k: Option<usize> = None;
+
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("dflash_desc parameter name")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "op" => {
+                    let (kw, sp) = self.expect_ident("dflash_desc op")?;
+                    let parsed = match kw.as_str() {
+                        "conv_apply" => DflashOp::ConvApply,
+                        "topk_vocab" => DflashOp::TopkVocab,
+                        "selector_score" => DflashOp::SelectorScore,
+                        "pack_taps" => DflashOp::PackTaps,
+                        "sample_topkp_verify" => DflashOp::SampleTopkpVerify,
+                        other => {
+                            return Err(ParseError::new(
+                                sp,
+                                format!("unknown dflash_desc op `{other}`"),
+                            ));
+                        }
+                    };
+                    set_once(&mut op, parsed, "op", fspan)?;
+                }
+                "act_enc" => set_once(&mut act_enc, self.expect_encoding()?, "act_enc", fspan)?,
+                "logits_enc" => {
+                    set_once(
+                        &mut logits_enc,
+                        self.expect_encoding()?,
+                        "logits_enc",
+                        fspan,
+                    )?;
+                }
+                "num_taps" => {
+                    set_once(
+                        &mut num_taps,
+                        self.expect_usize("num_taps")?,
+                        "num_taps",
+                        fspan,
+                    )?;
+                }
+                "max_top_k" => set_once(
+                    &mut max_top_k,
+                    self.expect_usize("max_top_k")?,
+                    "max_top_k",
+                    fspan,
+                )?,
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `dflash_desc` parameter `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+        self.expect(&TokenKind::Semi)?;
+
+        Ok(DflashSpec {
+            op: require_field(op, "op", "dflash_desc", block_span)?,
+            act_enc: act_enc.unwrap_or(QuantEncoding::Bf16),
+            logits_enc: logits_enc.unwrap_or(QuantEncoding::F32),
+            num_taps: num_taps.unwrap_or(5),
+            max_top_k: max_top_k.unwrap_or(16),
+            params: Vec::new(),
+        })
+    }
+
+    fn parse_utility_desc_block(&mut self, block_span: Span) -> Result<UtilitySpec, ParseError> {
+        self.expect(&TokenKind::LParen)?;
+        let mut op: Option<UtilityOp> = None;
+        let mut in_enc: Option<QuantEncoding> = None;
+        let mut out_enc: Option<QuantEncoding> = None;
+
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("utility_desc parameter name")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "op" => {
+                    let (kw, sp) = self.expect_ident("utility_desc op")?;
+                    let parsed = match kw.as_str() {
+                        "embed_quant" => UtilityOp::EmbedQuant,
+                        "argmax" => UtilityOp::Argmax,
+                        "quant_act_nvfp4" => UtilityOp::QuantActNvfp4,
+                        "quant_act_fp8_e4m3" => UtilityOp::QuantActFp8E4m3,
+                        other => {
+                            return Err(ParseError::new(
+                                sp,
+                                format!("unknown utility_desc op `{other}`"),
+                            ));
+                        }
+                    };
+                    set_once(&mut op, parsed, "op", fspan)?;
+                }
+                "in_enc" => set_once(&mut in_enc, self.expect_encoding()?, "in_enc", fspan)?,
+                "out_enc" => set_once(&mut out_enc, self.expect_encoding()?, "out_enc", fspan)?,
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `utility_desc` parameter `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+        self.expect(&TokenKind::Semi)?;
+
+        let op_val = require_field(op, "op", "utility_desc", block_span)?;
+        let default_in = match op_val {
+            UtilityOp::Argmax => QuantEncoding::F32,
+            UtilityOp::EmbedQuant => QuantEncoding::Nvfp4,
+            UtilityOp::QuantActNvfp4 | UtilityOp::QuantActFp8E4m3 => QuantEncoding::Bf16,
+        };
+        let default_out = match op_val {
+            UtilityOp::EmbedQuant => QuantEncoding::Bf16,
+            UtilityOp::Argmax => QuantEncoding::U32,
+            UtilityOp::QuantActNvfp4 => QuantEncoding::Nvfp4,
+            UtilityOp::QuantActFp8E4m3 => QuantEncoding::Fp8E4m3,
+        };
+        Ok(UtilitySpec {
+            op: op_val,
+            in_enc: in_enc.unwrap_or(default_in),
+            out_enc: out_enc.unwrap_or(default_out),
+            params: Vec::new(),
+        })
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Parses all orthogonal moe_desc fields (op, weight, router, activation, dims, batch_mode)."
+    )]
+    fn parse_moe_desc_block(&mut self, block_span: Span) -> Result<MoeSpec, ParseError> {
+        self.expect(&TokenKind::LParen)?;
+        let mut op: Option<MoeOp> = None;
+        let mut weight_enc: Option<MoeWeightEnc> = None;
+        let mut router_mode: Option<MoeRouterMode> = None;
+        let mut activation: Option<MoeActivation> = None;
+        let mut act_enc: Option<QuantEncoding> = None;
+        let mut out_enc: Option<QuantEncoding> = None;
+        let mut num_experts: Option<usize> = None;
+        let mut top_k: Option<usize> = None;
+        let mut hidden_dim: Option<usize> = None;
+        let mut intermediate_dim: Option<usize> = None;
+        let mut batch_mode: Option<MoeBatchMode> = None;
+
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("moe_desc parameter name")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "op" => {
+                    let (kw, sp) = self.expect_ident("moe_desc op")?;
+                    let parsed = match kw.as_str() {
+                        "router_topk" => MoeOp::RouterTopK,
+                        "expert_w1_act" => MoeOp::ExpertW1Act,
+                        "expert_gate_up" => MoeOp::ExpertGateUp,
+                        "expert_down_combine" => MoeOp::ExpertDownCombine,
+                        other => {
+                            return Err(ParseError::new(
+                                sp,
+                                format!("unknown moe_desc op `{other}`"),
+                            ));
+                        }
+                    };
+                    set_once(&mut op, parsed, "op", fspan)?;
+                }
+                "weight" | "weight_enc" => {
+                    let (kw, sp) = self.expect_ident("moe_desc weight")?;
+                    let parsed = match kw.as_str() {
+                        "bf16" => MoeWeightEnc::Bf16,
+                        "fp8_e4m3" => MoeWeightEnc::Fp8E4m3,
+                        "mxfp8" => MoeWeightEnc::Mxfp8,
+                        "mxfp4" => MoeWeightEnc::Mxfp4,
+                        "nvfp4" => MoeWeightEnc::Nvfp4,
+                        "int8" => MoeWeightEnc::Int8,
+                        "absvq_256" => MoeWeightEnc::AbsVq256,
+                        "absvq_4096" => MoeWeightEnc::AbsVq4096,
+                        "absvq_4d256" => MoeWeightEnc::AbsVq4d256,
+                        "absvq_8d16" => MoeWeightEnc::AbsVq8d16,
+                        other => {
+                            return Err(ParseError::new(
+                                sp,
+                                format!("unknown moe_desc weight encoding `{other}`"),
+                            ));
+                        }
+                    };
+                    set_once(&mut weight_enc, parsed, "weight", fspan)?;
+                }
+                "router" | "router_mode" => {
+                    let (kw, sp) = self.expect_ident("moe_desc router")?;
+                    let parsed = match kw.as_str() {
+                        "sigmoid_bias" => MoeRouterMode::SigmoidBias,
+                        "softmax" => MoeRouterMode::Softmax,
+                        "softmax_256" => MoeRouterMode::Softmax256,
+                        other => {
+                            return Err(ParseError::new(
+                                sp,
+                                format!("unknown moe_desc router `{other}`"),
+                            ));
+                        }
+                    };
+                    set_once(&mut router_mode, parsed, "router", fspan)?;
+                }
+                "activation" => {
+                    let (kw, sp) = self.expect_ident("moe_desc activation")?;
+                    let parsed = match kw.as_str() {
+                        "none" => MoeActivation::None,
+                        "swiglu" => MoeActivation::SwiGlu,
+                        "clamped_relu2" => MoeActivation::ClampedRelu2,
+                        other => {
+                            return Err(ParseError::new(
+                                sp,
+                                format!("unknown moe_desc activation `{other}`"),
+                            ));
+                        }
+                    };
+                    set_once(&mut activation, parsed, "activation", fspan)?;
+                }
+                "act" | "act_enc" => {
+                    set_once(&mut act_enc, self.expect_encoding()?, "act_enc", fspan)?;
+                }
+                "out" | "out_enc" => {
+                    set_once(&mut out_enc, self.expect_encoding()?, "out_enc", fspan)?;
+                }
+                "num_experts" => set_once(
+                    &mut num_experts,
+                    self.expect_usize("num_experts")?,
+                    "num_experts",
+                    fspan,
+                )?,
+                "top_k" => set_once(&mut top_k, self.expect_usize("top_k")?, "top_k", fspan)?,
+                "hidden_dim" => set_once(
+                    &mut hidden_dim,
+                    self.expect_usize("hidden_dim")?,
+                    "hidden_dim",
+                    fspan,
+                )?,
+                "intermediate_dim" => set_once(
+                    &mut intermediate_dim,
+                    self.expect_usize("intermediate_dim")?,
+                    "intermediate_dim",
+                    fspan,
+                )?,
+                "batch_mode" => {
+                    let (kw, sp) = self.expect_ident("moe_desc batch_mode")?;
+                    let parsed = match kw.as_str() {
+                        "token_parallel" => MoeBatchMode::TokenParallel,
+                        "grouped" => MoeBatchMode::Grouped,
+                        other => {
+                            return Err(ParseError::new(
+                                sp,
+                                format!("unknown moe_desc batch_mode `{other}`"),
+                            ));
+                        }
+                    };
+                    set_once(&mut batch_mode, parsed, "batch_mode", fspan)?;
+                }
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `moe_desc` parameter `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+        self.expect(&TokenKind::Semi)?;
+
+        Ok(MoeSpec {
+            op: require_field(op, "op", "moe_desc", block_span)?,
+            weight_enc: weight_enc.unwrap_or_default(),
+            router_mode: router_mode.unwrap_or_default(),
+            activation: activation.unwrap_or_default(),
+            act_enc: act_enc.unwrap_or(QuantEncoding::Bf16),
+            out_enc: out_enc.unwrap_or(QuantEncoding::Bf16),
+            num_experts: num_experts.unwrap_or(512),
+            top_k: top_k.unwrap_or(10),
+            hidden_dim: hidden_dim.unwrap_or(768),
+            intermediate_dim: intermediate_dim.unwrap_or(4096),
+            batch_mode: batch_mode.unwrap_or_default(),
             params: Vec::new(),
         })
     }

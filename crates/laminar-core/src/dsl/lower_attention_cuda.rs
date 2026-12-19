@@ -1507,5 +1507,214 @@ pub fn emit_attention_desc_cuda(
             );
             [spec.num_q_heads as u32, 1, 1]
         }
+        AttentionOp::DflashQkNormKvAppend => {
+            let _ = writeln!(
+                out,
+                "    const uint32_t h_idx = blockIdx.x;\n\
+                     const uint32_t t = blockIdx.y;\n\
+                     const uint32_t tid = threadIdx.x;\n\
+                     const uint32_t half_d = head_dim >> 1u;\n\
+                     if (t >= n_toks || tid >= half_d) return;\n\
+                     const bool is_q = (do_q != 0u) && (h_idx < n_q);\n\
+                     if (!is_q && ((do_q != 0u) ? (h_idx >= n_q + n_kv) : (h_idx >= n_kv))) return;\n\
+                     const uint32_t h = is_q ? h_idx : ((do_q != 0u) ? (h_idx - n_q) : h_idx);\n\
+                     __nv_bfloat16* vec = is_q\n\
+                         ? (q + (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_q) + h) * static_cast<uint64_t>(head_dim))\n\
+                         : (k + (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_kv) + h) * static_cast<uint64_t>(head_dim));\n\
+                     const __nv_bfloat16* nw = is_q ? q_norm_w : k_norm_w;\n\
+                     float x0 = __bfloat162float(vec[tid]);\n\
+                     float x1 = __bfloat162float(vec[tid + half_d]);\n\
+                     __shared__ float s_w[2];\n\
+                     float ss = siphon_dsl::warp_sum_f32(x0 * x0 + x1 * x1);\n\
+                     if ((tid & 31u) == 0u) s_w[tid >> 5u] = ss;\n\
+                     __syncthreads();\n\
+                     const float inv = rsqrtf((s_w[0] + s_w[1]) / static_cast<float>(head_dim) + eps);\n\
+                     x0 = x0 * inv * __bfloat162float(nw[tid]);\n\
+                     x1 = x1 * inv * __bfloat162float(nw[tid + half_d]);\n\
+                     const float pos = static_cast<float>(pos0 + t);\n\
+                     const float freq = pos / powf(rope_theta, static_cast<float>(2u * tid) / static_cast<float>(head_dim));\n\
+                     float sn, cs;\n\
+                     __sincosf(freq, &sn, &cs);\n\
+                     const float r0 = x0 * cs - x1 * sn;\n\
+                     const float r1 = x1 * cs + x0 * sn;\n\
+                     vec[tid] = __float2bfloat16_rn(r0);\n\
+                     vec[tid + half_d] = __float2bfloat16_rn(r1);\n\
+                     if (!is_q && write_kv != 0u) {{\n\
+                         const uint32_t slot = (pos0 + t) % kv_cap;\n\
+                         const uint64_t dst_off = (static_cast<uint64_t>(slot) * static_cast<uint64_t>(n_kv) + h) * static_cast<uint64_t>(head_dim);\n\
+                         const uint64_t v_off = (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_kv) + h) * static_cast<uint64_t>(head_dim);\n\
+                         kv_k[dst_off + tid] = __float2bfloat16_rn(r0);\n\
+                         kv_k[dst_off + tid + half_d] = __float2bfloat16_rn(r1);\n\
+                         kv_v[dst_off + tid] = v[v_off + tid];\n\
+                         kv_v[dst_off + tid + half_d] = v[v_off + tid + half_d];\n\
+                     }}\n\
+                 }}"
+            );
+            [(spec.num_q_heads + spec.num_kv_heads) as u32, 1, 1]
+        }
+        AttentionOp::DflashBlockAttn => {
+            let _ = writeln!(
+                out,
+                "    const uint32_t kvh = blockIdx.x;\n\
+                     const uint32_t t = blockIdx.y;\n\
+                     const uint32_t tid = threadIdx.x;\n\
+                     const uint32_t warp = tid >> 5u;\n\
+                     const uint32_t lane = tid & 31u;\n\
+                     if (kvh >= n_kv || t >= blk_len) return;\n\
+                     const uint32_t gqa = n_q / n_kv;\n\
+                     const uint32_t qh0 = kvh * gqa;\n\
+                     const uint32_t q_pos = ctx_len + t;\n\
+                     const uint32_t ctx_start = (q_pos + 1u > window) ? (q_pos + 1u - window) : 0u;\n\
+                     const uint32_t ctx_cnt = (ctx_len > ctx_start) ? (ctx_len - ctx_start) : 0u;\n\
+                     const uint32_t total_len = ctx_cnt + blk_len;\n\
+                     __shared__ __align__(128) uint4 s_kv[4u * 2u * 256u];\n\
+                     __shared__ float s_m[4u][16u];\n\
+                     __shared__ float s_l[4u][16u];\n\
+                     if (head_dim == 128u && gqa >= 1u && gqa <= 16u) {{\n\
+                         const __nv_bfloat16* q_base = q + (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_q) + qh0) * 128u;\n\
+                         uint32_t q_frag[8][4];\n\
+                         laminar_attn_cuda::gqa16_load_q_reg(q_base, gqa, lane, q_frag);\n\
+                         float m_run0 = -1e30f, m_run1 = -1e30f;\n\
+                         float l_run0 = 0.0f,   l_run1 = 0.0f;\n\
+                         float o_acc[16][4];\n\
+                         #pragma unroll\n\
+                         for (uint32_t dt = 0u; dt < 16u; ++dt) {{\n\
+                             o_acc[dt][0] = 0.0f; o_acc[dt][1] = 0.0f;\n\
+                             o_acc[dt][2] = 0.0f; o_acc[dt][3] = 0.0f;\n\
+                         }}\n\
+                         const uint32_t n_tiles = (total_len + 15u) >> 4u;\n\
+                         const uint32_t w_iters = (n_tiles > warp) ? ((n_tiles - warp + 3u) >> 2u) : 0u;\n\
+                         uint4* k_buf = s_kv + (warp * 2u + 0u) * 256u;\n\
+                         uint4* v_buf = s_kv + (warp * 2u + 1u) * 256u;\n\
+                         const uint32_t k_smem_base = siphon_dsl::smem_addr(k_buf);\n\
+                         const uint32_t v_smem_base = siphon_dsl::smem_addr(v_buf);\n\
+                         const uint32_t ld_r0 = lane >> 4u;\n\
+                         const uint32_t ld_c = lane & 15u;\n\
+                         auto issue_unified = [&](uint4* dst_buf, const __nv_bfloat16* ctx_base, const __nv_bfloat16* blk_base, uint32_t idx0) {{\n\
+                             #pragma unroll\n\
+                             for (uint32_t rb = 0u; rb < 8u; ++rb) {{\n\
+                                 const uint32_t r = rb * 2u + ld_r0;\n\
+                                 const uint32_t v_idx = idx0 + r;\n\
+                                 const uint32_t c_swiz = ld_c ^ (r & 7u);\n\
+                                 const bool live = (v_idx < total_len);\n\
+                                 const bool in_ctx = (v_idx < ctx_cnt);\n\
+                                 const uint32_t slot = live ? (in_ctx ? ((ctx_start + v_idx) % kv_cap) : (v_idx - ctx_cnt)) : 0u;\n\
+                                 const __nv_bfloat16* base_ptr = in_ctx ? ctx_base : blk_base;\n\
+                                 const __nv_bfloat16* src_p = base_ptr + (static_cast<uint64_t>(slot) * static_cast<uint64_t>(n_kv) + kvh) * 128u + ld_c * 8u;\n\
+                                 siphon_dsl::cp_async16_cg_ptr_zfill(dst_buf + r * 16u + c_swiz, src_p, live ? 16 : 0);\n\
+                             }}\n\
+                             siphon_dsl::cp_async_commit();\n\
+                         }};\n\
+                         if (w_iters > 0u) {{\n\
+                             issue_unified(k_buf, kv_k, k_blk, warp * 16u);\n\
+                         }}\n\
+                         for (uint32_t it = 0u; it < w_iters; ++it) {{\n\
+                             const uint32_t idx0 = (warp + it * 4u) * 16u;\n\
+                             const uint32_t valid_cnt = min(16u, total_len - idx0);\n\
+                             issue_unified(v_buf, kv_v, v_blk, idx0);\n\
+                             siphon_dsl::cp_async_wait_n<1>();\n\
+                             __syncwarp();\n\
+                             uint32_t p_frag[4];\n\
+                             laminar_attn_cuda::gqa16_qk_softmax_step(\n\
+                                 q_frag, k_smem_base, valid_cnt, scale,\n\
+                                 m_run0, m_run1, l_run0, l_run1, o_acc, p_frag, lane\n\
+                             );\n\
+                             __syncwarp();\n\
+                             if (it + 1u < w_iters) {{\n\
+                                 issue_unified(k_buf, kv_k, k_blk, (warp + (it + 1u) * 4u) * 16u);\n\
+                                 siphon_dsl::cp_async_wait_n<1>();\n\
+                             }} else {{\n\
+                                 siphon_dsl::cp_async_wait_n<0>();\n\
+                             }}\n\
+                             __syncwarp();\n\
+                             laminar_attn_cuda::gqa16_pv_step(p_frag, v_smem_base, o_acc, lane);\n\
+                             __syncwarp();\n\
+                         }}\n\
+                         const uint32_t g = lane >> 2u;\n\
+                         const uint32_t lt = lane & 3u;\n\
+                         if (lt == 0u) {{\n\
+                             s_m[warp][g]      = m_run0;\n\
+                             s_l[warp][g]      = l_run0;\n\
+                             s_m[warp][g + 8u] = m_run1;\n\
+                             s_l[warp][g + 8u] = l_run1;\n\
+                         }}\n\
+                         __syncthreads();\n\
+                         float* s_o = reinterpret_cast<float*>(s_kv);\n\
+                         #pragma unroll\n\
+                         for (uint32_t dt = 0u; dt < 16u; ++dt) {{\n\
+                             const uint32_t d = dt * 8u + 2u * lt;\n\
+                             const uint32_t base0 = (warp * 16u + g) * 128u + d;\n\
+                             const uint32_t base1 = (warp * 16u + g + 8u) * 128u + d;\n\
+                             s_o[base0 + 0u] = o_acc[dt][0];\n\
+                             s_o[base0 + 1u] = o_acc[dt][1];\n\
+                             s_o[base1 + 0u] = o_acc[dt][2];\n\
+                             s_o[base1 + 1u] = o_acc[dt][3];\n\
+                         }}\n\
+                         __syncthreads();\n\
+                         const uint32_t d = tid;\n\
+                         for (uint32_t r = 0u; r < gqa; ++r) {{\n\
+                             float m_tot = -1e30f;\n\
+                             #pragma unroll\n\
+                             for (uint32_t w = 0u; w < 4u; ++w) {{\n\
+                                 if (s_l[w][r] > 0.0f) m_tot = fmaxf(m_tot, s_m[w][r]);\n\
+                             }}\n\
+                             float o_tot = 0.0f;\n\
+                             float l_tot = 0.0f;\n\
+                             #pragma unroll\n\
+                             for (uint32_t w = 0u; w < 4u; ++w) {{\n\
+                                 const float lw = s_l[w][r];\n\
+                                 if (lw > 0.0f) {{\n\
+                                     const float ws = __expf(s_m[w][r] - m_tot);\n\
+                                     o_tot = fmaf(s_o[(w * 16u + r) * 128u + d], ws, o_tot);\n\
+                                     l_tot = fmaf(lw, ws, l_tot);\n\
+                                 }}\n\
+                             }}\n\
+                             const float res = (l_tot > 0.0f) ? __fdividef(o_tot, l_tot) : 0.0f;\n\
+                             const uint64_t q_off = (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_q) + (qh0 + r)) * 128u + d;\n\
+                             out_y[q_off] = __float2bfloat16_rn(res);\n\
+                         }}\n\
+                         return;\n\
+                     }}\n\
+                     for (uint32_t r = warp; r < gqa; r += 4u) {{\n\
+                         const uint32_t qh = qh0 + r;\n\
+                         const uint64_t q_off = (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_q) + qh) * static_cast<uint64_t>(head_dim) + lane * 4u;\n\
+                         const uint2 q_raw = *reinterpret_cast<const uint2*>(q + q_off);\n\
+                         const float q0 = siphon_dsl::bf16_lo(q_raw.x) * scale;\n\
+                         const float q1 = siphon_dsl::bf16_hi(q_raw.x) * scale;\n\
+                         const float q2 = siphon_dsl::bf16_lo(q_raw.y) * scale;\n\
+                         const float q3 = siphon_dsl::bf16_hi(q_raw.y) * scale;\n\
+                         float m_run = -1e30f, l_run = 0.0f;\n\
+                         float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;\n\
+                         for (uint32_t v_idx = 0u; v_idx < total_len; ++v_idx) {{\n\
+                             const bool in_ctx = (v_idx < ctx_cnt);\n\
+                             const uint32_t slot = in_ctx ? ((ctx_start + v_idx) % kv_cap) : (v_idx - ctx_cnt);\n\
+                             const uint64_t kv_off = (static_cast<uint64_t>(slot) * static_cast<uint64_t>(n_kv) + kvh) * static_cast<uint64_t>(head_dim) + lane * 4u;\n\
+                             const uint2 k_raw = *reinterpret_cast<const uint2*>((in_ctx ? kv_k : k_blk) + kv_off);\n\
+                             const uint2 v_raw = *reinterpret_cast<const uint2*>((in_ctx ? kv_v : v_blk) + kv_off);\n\
+                             const float dot = fmaf(q0, siphon_dsl::bf16_lo(k_raw.x),\n\
+                                               fmaf(q1, siphon_dsl::bf16_hi(k_raw.x),\n\
+                                               fmaf(q2, siphon_dsl::bf16_lo(k_raw.y),\n\
+                                                    q3 * siphon_dsl::bf16_hi(k_raw.y))));\n\
+                             const float score = siphon_dsl::warp_sum_f32(dot);\n\
+                             const float m_new = fmaxf(m_run, score);\n\
+                             const float alpha = __expf(m_run - m_new);\n\
+                             const float pw = __expf(score - m_new);\n\
+                             o0 = fmaf(pw, siphon_dsl::bf16_lo(v_raw.x), o0 * alpha);\n\
+                             o1 = fmaf(pw, siphon_dsl::bf16_hi(v_raw.x), o1 * alpha);\n\
+                             o2 = fmaf(pw, siphon_dsl::bf16_lo(v_raw.y), o2 * alpha);\n\
+                             o3 = fmaf(pw, siphon_dsl::bf16_hi(v_raw.y), o3 * alpha);\n\
+                             l_run = fmaf(l_run, alpha, pw);\n\
+                             m_run = m_new;\n\
+                         }}\n\
+                         const float inv_l = (l_run > 0.0f) ? __fdividef(1.0f, l_run) : 0.0f;\n\
+                         uint2 out_v;\n\
+                         out_v.x = siphon_dsl::pack_bf16x2(o0 * inv_l, o1 * inv_l);\n\
+                         out_v.y = siphon_dsl::pack_bf16x2(o2 * inv_l, o3 * inv_l);\n\
+                         *reinterpret_cast<uint2*>(out_y + q_off) = out_v;\n\
+                     }}\n\
+                 }}"
+            );
+            [spec.num_kv_heads as u32, 1, 1]
+        }
     }
 }

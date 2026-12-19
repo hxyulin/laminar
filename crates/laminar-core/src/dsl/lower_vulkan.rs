@@ -379,6 +379,40 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
             );
             [a.num_kv_heads as u32, 1, a.num_splits as u32]
         }
+        KernelBody::DflashDesc(d) => {
+            let _ = writeln!(
+                src,
+                "// Composable DFlash-2 IR ({}) Vulkan compute stub\n\
+                 layout(local_size_x = {}, local_size_y = 1, local_size_z = 1) in;\n\
+                 void main() {{}}",
+                d.op.keyword(),
+                sched.block_threads.max(1)
+            );
+            [1, 1, 1]
+        }
+        KernelBody::UtilityDesc(u) => {
+            let _ = writeln!(
+                src,
+                "// Composable Utility IR ({}) Vulkan compute stub\n\
+                 layout(local_size_x = {}, local_size_y = 1, local_size_z = 1) in;\n\
+                 void main() {{}}",
+                u.op.keyword(),
+                sched.block_threads.max(1)
+            );
+            [1, 1, 1]
+        }
+        KernelBody::MoeDesc(m) => {
+            let _ = writeln!(
+                src,
+                "// Composable MoE IR ({}, weight={}) Vulkan compute stub\n\
+                 layout(local_size_x = {}, local_size_y = 1, local_size_z = 1) in;\n\
+                 void main() {{}}",
+                m.op.keyword(),
+                m.weight_enc.keyword(),
+                sched.block_threads.max(1)
+            );
+            [1, 1, 1]
+        }
         KernelBody::Custom(custom) => {
             if custom.resolve_target(TargetArch::VulkanCoopMat).is_none()
                 && let Some(fallback) = &custom.fallback_op

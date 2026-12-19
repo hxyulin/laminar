@@ -83,6 +83,10 @@ pub fn emit_tiled_gemm_desc_metal(
         );
     }
 
+    if spec.is_u32_bf16() {
+        return emit_u32_bf16_gemm_metal(out, sym, spec, &buffers, &scalars);
+    }
+
     let _ = writeln!(
         out,
         "\n// Composable TiledGemm IR (simdgroup_matrix) | A: {} | B: {} | C: {} | Apple Silicon MSL 3.1",
@@ -295,4 +299,232 @@ pub fn emit_tiled_gemm_desc_metal(
     );
 
     [grid_x, grid_y, 1]
+}
+
+/// Emits dense BF16 `u32_dims` Metal kernels (`mg_gemm_bf16` and `mg_gemm_bf16_small_n`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "Emits exact MSL 3.1 dense BF16 tiled GEMM and small-N K-reduction kernels."
+)]
+fn emit_u32_bf16_gemm_metal(
+    out: &mut String,
+    sym: &str,
+    spec: &TiledGemmSpec,
+    buffers: &[(&str, QuantEncoding, bool)],
+    scalars: &[(&str, QuantEncoding)],
+) -> [u32; 3] {
+    let _ = writeln!(out, "\nstruct {sym}_params {{");
+    for &(sname, enc) in scalars {
+        let mty = match enc {
+            QuantEncoding::I32 | QuantEncoding::U32 => "uint",
+            QuantEncoding::F32 => "float",
+            other => other.metal_storage_type(),
+        };
+        let _ = writeln!(out, "    {mty} {sname};");
+    }
+    let _ = writeln!(out, "}};\n");
+
+    let mut sig_parts = Vec::with_capacity(buffers.len() + 5);
+    for (idx, &(bname, enc, ro)) in buffers.iter().enumerate() {
+        let const_q = if ro { "const " } else { "" };
+        let mty = enc.metal_storage_type();
+        sig_parts.push(format!("device {const_q}{mty}* {bname} [[buffer({idx})]]"));
+    }
+    let param_buf_idx = buffers.len();
+    sig_parts.push(format!(
+        "constant {sym}_params& p [[buffer({param_buf_idx})]]"
+    ));
+    sig_parts.push("uint3 tgid [[threadgroup_position_in_grid]]".to_owned());
+    sig_parts.push("uint tid [[thread_index_in_threadgroup]]".to_owned());
+    sig_parts.push("uint sg [[simdgroup_index_in_threadgroup]]".to_owned());
+    sig_parts.push("uint lane [[thread_index_in_simdgroup]]".to_owned());
+    let sig = sig_parts.join(",\n    ");
+
+    if spec.bm <= 4 && spec.bn <= 8 {
+        let _ = writeln!(
+            out,
+            "// Composable TiledGemm IR (dense BF16 small-N K-reduction, BM=2, BN=4, 8 SGs)\n\
+             kernel void {sym}(\n\
+                 {sig}\n\
+             ) {{\n\
+                 uint n0 = tgid.x * 4u;\n\
+                 uint m0 = tgid.y * 2u;\n\
+                 if (n0 >= p.n || m0 >= p.m) return;\n\
+                 float acc[8] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};\n\
+                 uint mr0 = min(m0 + 0u, p.m - 1u);\n\
+                 uint mr1 = min(m0 + 1u, p.m - 1u);\n\
+                 device const bfloat* x0 = x + ulong(mr0) * ulong(p.k);\n\
+                 device const bfloat* x1 = x + ulong(mr1) * ulong(p.k);\n\
+                 device const bfloat* w0 = w + ulong(min(n0 + 0u, p.n - 1u)) * ulong(p.k);\n\
+                 device const bfloat* w1 = w + ulong(min(n0 + 1u, p.n - 1u)) * ulong(p.k);\n\
+                 device const bfloat* w2 = w + ulong(min(n0 + 2u, p.n - 1u)) * ulong(p.k);\n\
+                 device const bfloat* w3 = w + ulong(min(n0 + 3u, p.n - 1u)) * ulong(p.k);\n\
+                 if ((p.k & 3u) == 0u) {{\n\
+                     uint n4 = p.k >> 2u;\n\
+                     device const bfloat4* x0_4 = (device const bfloat4*)x0;\n\
+                     device const bfloat4* x1_4 = (device const bfloat4*)x1;\n\
+                     device const bfloat4* w0_4 = (device const bfloat4*)w0;\n\
+                     device const bfloat4* w1_4 = (device const bfloat4*)w1;\n\
+                     device const bfloat4* w2_4 = (device const bfloat4*)w2;\n\
+                     device const bfloat4* w3_4 = (device const bfloat4*)w3;\n\
+                     for (uint i = tid; i < n4; i += 256u) {{\n\
+                         float4 a0 = float4(x0_4[i]);\n\
+                         float4 a1 = float4(x1_4[i]);\n\
+                         float4 b0 = float4(w0_4[i]);\n\
+                         float4 b1 = float4(w1_4[i]);\n\
+                         float4 b2 = float4(w2_4[i]);\n\
+                         float4 b3 = float4(w3_4[i]);\n\
+                         acc[0] += dot(a0, b0); acc[1] += dot(a0, b1); acc[2] += dot(a0, b2); acc[3] += dot(a0, b3);\n\
+                         acc[4] += dot(a1, b0); acc[5] += dot(a1, b1); acc[6] += dot(a1, b2); acc[7] += dot(a1, b3);\n\
+                     }}\n\
+                 }} else {{\n\
+                     for (uint c = tid; c < p.k; c += 256u) {{\n\
+                         float a0 = float(x0[c]);\n\
+                         float a1 = float(x1[c]);\n\
+                         float b0 = float(w0[c]), b1 = float(w1[c]), b2 = float(w2[c]), b3 = float(w3[c]);\n\
+                         acc[0] = fma(a0, b0, acc[0]); acc[1] = fma(a0, b1, acc[1]); acc[2] = fma(a0, b2, acc[2]); acc[3] = fma(a0, b3, acc[3]);\n\
+                         acc[4] = fma(a1, b0, acc[4]); acc[5] = fma(a1, b1, acc[5]); acc[6] = fma(a1, b2, acc[6]); acc[7] = fma(a1, b3, acc[7]);\n\
+                     }}\n\
+                 }}\n\
+                 threadgroup float s_red[8][8];\n\
+                 for (uint j = 0u; j < 8u; ++j) {{\n\
+                     float v = simd_sum(acc[j]);\n\
+                     if (lane == 0u) s_red[sg][j] = v;\n\
+                 }}\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 if (tid < 8u) {{\n\
+                     uint mi = tid >> 2u;\n\
+                     uint ni = tid & 3u;\n\
+                     float tot = 0.0f;\n\
+                     for (uint wi = 0u; wi < 8u; ++wi) tot += s_red[wi][tid];\n\
+                     if (m0 + mi < p.m && n0 + ni < p.n) {{\n\
+                         y[ulong(m0 + mi) * ulong(p.n) + ulong(n0 + ni)] = bfloat(tot);\n\
+                     }}\n\
+                 }}\n\
+             }}"
+        );
+        return [
+            u32::try_from(spec.n.div_ceil(4)).unwrap_or(1).max(1),
+            u32::try_from(spec.m.div_ceil(2)).unwrap_or(1).max(1),
+            1,
+        ];
+    }
+
+    let _ = writeln!(
+        out,
+        "// Composable TiledGemm IR (dense BF16 M=1 GEMV + simdgroup_half8x8 tiled GEMM)\n\
+         kernel void {sym}(\n\
+             {sig}\n\
+         ) {{\n\
+             if (p.m == 1u) {{\n\
+                 uint row = tgid.x * 4u + sg;\n\
+                 if (row >= p.n) return;\n\
+                 device const bfloat* wr = w + ulong(row) * ulong(p.k);\n\
+                 float acc = 0.0f;\n\
+                 if ((p.k & 3u) == 0u) {{\n\
+                     uint n4 = p.k >> 2u;\n\
+                     device const bfloat4* w4 = (device const bfloat4*)wr;\n\
+                     device const bfloat4* x4 = (device const bfloat4*)x;\n\
+                     for (uint i = lane; i < n4; i += 32u) acc += dot(float4(w4[i]), float4(x4[i]));\n\
+                 }} else {{\n\
+                     for (uint c = lane; c < p.k; c += 32u) acc = fma(float(wr[c]), float(x[c]), acc);\n\
+                 }}\n\
+                 acc = simd_sum(acc);\n\
+                 if (lane == 0u) y[row] = bfloat(acc);\n\
+                 return;\n\
+             }}\n\
+             if (p.m <= 16u && p.n <= 512u && p.k >= 1024u) {{\n\
+                 uint col = tgid.x;\n\
+                 uint row = tgid.y;\n\
+                 if (col >= p.n || row >= p.m) return;\n\
+                 device const bfloat* xr = x + ulong(row) * ulong(p.k);\n\
+                 device const bfloat* wr = w + ulong(col) * ulong(p.k);\n\
+                 float acc = 0.0f;\n\
+                 if ((p.k & 3u) == 0u) {{\n\
+                     uint n4 = p.k >> 2u;\n\
+                     device const bfloat4* x4 = (device const bfloat4*)xr;\n\
+                     device const bfloat4* w4 = (device const bfloat4*)wr;\n\
+                     for (uint i = tid; i < n4; i += 128u) acc += dot(float4(x4[i]), float4(w4[i]));\n\
+                 }} else {{\n\
+                     for (uint c = tid; c < p.k; c += 128u) acc = fma(float(xr[c]), float(wr[c]), acc);\n\
+                 }}\n\
+                 acc = simd_sum(acc);\n\
+                 threadgroup float s_sg[4];\n\
+                 if (lane == 0u) s_sg[sg] = acc;\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 if (tid == 0u) {{\n\
+                     y[ulong(row) * ulong(p.n) + ulong(col)] = bfloat(s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3]);\n\
+                 }}\n\
+                 return;\n\
+             }}\n\
+             uint n0 = tgid.x * 32u;\n\
+             uint m0 = tgid.y * 16u;\n\
+             threadgroup half s_x[16 * 64];\n\
+             threadgroup half s_w[32 * 64];\n\
+             uint sg_m = sg >> 1u;\n\
+             uint sg_n = sg & 1u;\n\
+             simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n\
+             simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n\
+             uint xm_l = tid >> 3u;\n\
+             uint xk_l = (tid & 7u) * 8u;\n\
+             uint xm_g = m0 + xm_l;\n\
+             uint w_row_l = tid >> 2u;\n\
+             uint w_k_l = (tid & 3u) * 16u;\n\
+             uint w_row_g = n0 + w_row_l;\n\
+             for (uint k0 = 0u; k0 < p.k; k0 += 64u) {{\n\
+                 threadgroup half4* sx4 = (threadgroup half4*)(&s_x[xm_l * 64u + xk_l]);\n\
+                 if (xm_g < p.m && k0 + xk_l + 7u < p.k) {{\n\
+                     device const bfloat4* xp4 = (device const bfloat4*)(x + ulong(xm_g) * ulong(p.k) + ulong(k0 + xk_l));\n\
+                     sx4[0] = half4(xp4[0]);\n\
+                     sx4[1] = half4(xp4[1]);\n\
+                 }} else {{\n\
+                     for (uint j = 0u; j < 8u; ++j) {{\n\
+                         s_x[xm_l * 64u + xk_l + j] = (xm_g < p.m && k0 + xk_l + j < p.k)\n\
+                             ? half(float(x[ulong(xm_g) * ulong(p.k) + ulong(k0 + xk_l + j)])) : half(0.0h);\n\
+                     }}\n\
+                 }}\n\
+                 threadgroup half4* sw4 = (threadgroup half4*)(&s_w[w_row_l * 64u + w_k_l]);\n\
+                 if (w_row_g < p.n && k0 + w_k_l + 15u < p.k) {{\n\
+                     device const bfloat4* wp4 = (device const bfloat4*)(w + ulong(w_row_g) * ulong(p.k) + ulong(k0 + w_k_l));\n\
+                     sw4[0] = half4(wp4[0]);\n\
+                     sw4[1] = half4(wp4[1]);\n\
+                     sw4[2] = half4(wp4[2]);\n\
+                     sw4[3] = half4(wp4[3]);\n\
+                 }} else {{\n\
+                     for (uint j = 0u; j < 16u; ++j) {{\n\
+                         s_w[w_row_l * 64u + w_k_l + j] = (w_row_g < p.n && k0 + w_k_l + j < p.k)\n\
+                             ? half(float(w[ulong(w_row_g) * ulong(p.k) + ulong(k0 + w_k_l + j)])) : half(0.0h);\n\
+                     }}\n\
+                 }}\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 for (uint kk = 0u; kk < 64u; kk += 8u) {{\n\
+                     simdgroup_half8x8 a_mat, b0_mat, b1_mat;\n\
+                     simdgroup_load(a_mat,  s_x + (sg_m * 8u) * 64u + kk, 64u);\n\
+                     simdgroup_load(b0_mat, s_w + (sg_n * 16u) * 64u + kk, 64u, ulong2(0, 0), true);\n\
+                     simdgroup_load(b1_mat, s_w + (sg_n * 16u + 8u) * 64u + kk, 64u, ulong2(0, 0), true);\n\
+                     simdgroup_multiply_accumulate(acc0, a_mat, b0_mat, acc0);\n\
+                     simdgroup_multiply_accumulate(acc1, a_mat, b1_mat, acc1);\n\
+                 }}\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             }}\n\
+             threadgroup float* s_out = (threadgroup float*)s_w;\n\
+             simdgroup_store(acc0, s_out + (sg_m * 8u) * 32u + sg_n * 16u, 32u);\n\
+             simdgroup_store(acc1, s_out + (sg_m * 8u) * 32u + sg_n * 16u + 8u, 32u);\n\
+             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             for (uint idx = tid; idx < 16u * 32u; idx += 128u) {{\n\
+                 uint lm = idx >> 5u;\n\
+                 uint ln = idx & 31u;\n\
+                 uint gm = m0 + lm;\n\
+                 uint gn = n0 + ln;\n\
+                 if (gm < p.m && gn < p.n) {{\n\
+                     y[ulong(gm) * ulong(p.n) + ulong(gn)] = bfloat(s_out[idx]);\n\
+                 }}\n\
+             }}\n\
+         }}"
+    );
+    [
+        u32::try_from(spec.n.div_ceil(32)).unwrap_or(1).max(1),
+        u32::try_from(spec.m.div_ceil(16)).unwrap_or(1).max(1),
+        1,
+    ]
 }

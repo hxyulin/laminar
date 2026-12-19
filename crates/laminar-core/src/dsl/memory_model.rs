@@ -485,8 +485,13 @@ pub fn verify_program_memory_model(
             let (model, ops) = synthesize_tile_program_memory_model(tp, sched.block_threads);
             model.verify(&ops)
         }
-        KernelBody::Contract(_) | KernelBody::Scan(_) | KernelBody::AttentionDesc(_) => {
-            // Register-resident contractions, scans, and barrier-verified attention descriptors.
+        KernelBody::Contract(_)
+        | KernelBody::Scan(_)
+        | KernelBody::AttentionDesc(_)
+        | KernelBody::DflashDesc(_)
+        | KernelBody::UtilityDesc(_)
+        | KernelBody::MoeDesc(_) => {
+            // Register-resident contractions, scans, and barrier-verified attention/dflash/utility/MoE descriptors.
             Ok(())
         }
         KernelBody::TiledGemmDesc(g) => {

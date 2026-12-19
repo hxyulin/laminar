@@ -9,10 +9,12 @@
 
 pub mod attention_ir;
 pub mod builder;
+pub mod canonical;
 pub mod codec;
 pub mod contract_ir;
 pub mod cpu_microkernels;
 pub mod cuda_modules;
+pub mod dflash_ir;
 pub mod epilogue;
 pub mod ext;
 pub mod lower_attention_cuda;
@@ -21,8 +23,12 @@ pub mod lower_contract_cuda;
 pub mod lower_contract_metal;
 pub mod lower_cpu;
 pub mod lower_cuda;
+pub mod lower_dflash_cuda;
+pub mod lower_dflash_metal;
 pub mod lower_level_zero;
 pub mod lower_metal;
+pub mod lower_moe_cuda;
+pub mod lower_moe_metal;
 pub mod lower_scan_cuda;
 pub mod lower_scan_metal;
 pub mod lower_tile_cuda;
@@ -31,9 +37,12 @@ pub mod lower_tiled_gemm_cuda;
 mod lower_tiled_gemm_cuda_nvfp4;
 pub mod lower_tiled_gemm_metal;
 mod lower_tiled_gemm_metal_nvfp4;
+pub mod lower_utility_cuda;
+pub mod lower_utility_metal;
 pub mod lower_vulkan;
 pub mod manifest;
 pub mod memory_model;
+pub mod moe_ir;
 pub mod presets;
 pub mod quant;
 pub mod scan_ir;
@@ -44,6 +53,7 @@ pub mod tactic;
 pub mod tile_ir;
 pub mod tiled_gemm_ir;
 pub mod tune;
+pub mod utility_ir;
 pub mod vision;
 pub mod vision_cpu;
 pub mod vision_l0;
@@ -56,10 +66,17 @@ pub use attention_ir::{
     QkNormKind,
 };
 pub use builder::{KernelBuilder, LamModuleBuilder};
+pub use canonical::{
+    CANONICAL_CORE_KERNEL_NAMES, CanonicalAttentionKind, CanonicalBundleSpec, CanonicalKvPrecision,
+    CanonicalMoeKind, CanonicalOpSet, CanonicalWeightPrecision, DecoderKernelRequirements,
+    canonical_core_programs, canonical_symbol_aliases, emit_canonical_decoder_cuda_source,
+    emit_canonical_decoder_metal_source, select_canonical_decoder_programs,
+};
 pub use codec::{CompanionNaming, CudaCodecTier, FormatCodec};
 pub use contract_ir::{AbsVqVariant, ContractGeometry, ContractSpec};
 pub use cpu_microkernels::{CpuMmaShape, cpu_mma_shape, resolve_cpu_mma};
 pub use cuda_modules::{STDLIB_CUDA_MODULES, emit_cuda_stdlib_module};
+pub use dflash_ir::{DflashOp, DflashSpec};
 pub use epilogue::{EpilogueContext, EpilogueOp, EpilogueRequirements};
 pub use ext::{CustomKernelOp, InlineTarget, PdlMode, SourceLoc};
 pub use lower_cpu::emit_cpu_bundle;
@@ -75,6 +92,7 @@ pub use memory_model::{
     AccessKind, AccessScope, CtaMemoryModel, HazardKind, MemoryRace, SharedAccess, SharedRegion,
     SyncOp, verify_program_memory_model,
 };
+pub use moe_ir::{MoeActivation, MoeBatchMode, MoeOp, MoeRouterMode, MoeSpec, MoeWeightEnc};
 pub use presets::{PRESET_NAMES, all_presets, preset_by_name};
 pub use quant::{BlockQuantSpec, QuantFormat, ScaleDType, TileLayout};
 pub use scan_ir::{ScanExecMode, ScanKind, ScanSpec};
@@ -104,6 +122,7 @@ pub use tune::{
     KNOWN_SCHEDULE_FIELDS, KNOWN_TARGET_PROPS, TuneBinOp, TuneConstraint, TuneExpr, TuneParam,
     TuneSpace, TuneUnaryOp, TuneValue, lookup_target_prop, schedule_context_for,
 };
+pub use utility_ir::{UtilityOp, UtilitySpec};
 pub use vision::{
     VisionDType, VisionKernelSpec, VisionLayout, emit_vision_vulkan,
     emit_vision_vulkan_with_layout, f16_bits_to_f32, f32_to_f16_bits, fsv16_to_nchw,

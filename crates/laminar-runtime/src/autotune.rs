@@ -587,6 +587,36 @@ impl GpuParityOracle {
                     _ => None,
                 })
                 .collect(),
+            KernelBody::DflashDesc(d) => d
+                .full_cuda_params()
+                .into_iter()
+                .filter_map(|p| match p {
+                    laminar_core::dsl::TileParam::Buffer {
+                        name, read_only, ..
+                    } if !read_only => Some(name),
+                    _ => None,
+                })
+                .collect(),
+            KernelBody::UtilityDesc(u) => u
+                .full_cuda_params()
+                .into_iter()
+                .filter_map(|p| match p {
+                    laminar_core::dsl::TileParam::Buffer {
+                        name, read_only, ..
+                    } if !read_only => Some(name),
+                    _ => None,
+                })
+                .collect(),
+            KernelBody::MoeDesc(m) => m
+                .full_cuda_params()
+                .into_iter()
+                .filter_map(|p| match p {
+                    laminar_core::dsl::TileParam::Buffer {
+                        name, read_only, ..
+                    } if !read_only => Some(name),
+                    _ => None,
+                })
+                .collect(),
             _ => std::collections::BTreeSet::new(),
         };
         let specs = ptr_params
@@ -856,6 +886,23 @@ fn resolve_scalar_usize(program: &KernelProgram, ctx: CostContext, param_name: &
             "n_kv" => a.num_kv_heads,
             "n_splits" => a.num_splits.max(1),
             "batch" | "n_toks" | "num_tokens" => ctx.batch.max(1),
+            _ => 1,
+        },
+        KernelBody::DflashDesc(d) => match lower.as_str() {
+            "top_k" | "k_top" | "k_cand" => d.max_top_k.min(8),
+            "n_rows" | "n_toks" | "block_len" | "blk_size" => ctx.batch.max(1),
+            _ => 1,
+        },
+        KernelBody::UtilityDesc(_) => match lower.as_str() {
+            "n_rows" | "n_toks" | "m" => ctx.batch.max(1),
+            _ => 1,
+        },
+        KernelBody::MoeDesc(m) => match lower.as_str() {
+            "num_experts" => m.num_experts,
+            "top_k" | "topk" => m.top_k,
+            "hidden_dim" | "inter_dim" => m.intermediate_dim,
+            "latent_dim" => m.hidden_dim,
+            "num_tokens" | "rows" => ctx.batch.max(1),
             _ => 1,
         },
         KernelBody::SwiGluFused {

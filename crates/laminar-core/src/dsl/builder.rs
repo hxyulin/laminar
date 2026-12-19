@@ -143,6 +143,57 @@ impl KernelBuilder {
         }
     }
 
+    /// Starts a composable [`crate::dsl::DflashSpec`] DFlash-2 kernel with a smart default schedule.
+    #[must_use]
+    pub fn dflash_desc(name: impl Into<String>, spec: crate::dsl::DflashSpec) -> Self {
+        let schedule = spec.default_schedule();
+        Self {
+            program: KernelProgram {
+                name: name.into(),
+                description: String::new(),
+                entry_symbol: None,
+                body: KernelBody::DflashDesc(spec),
+                schedule,
+                epilogue: Vec::new(),
+                tune_space: None,
+            },
+        }
+    }
+
+    /// Starts a composable [`crate::dsl::UtilitySpec`] utility/quantization kernel with a smart default schedule.
+    #[must_use]
+    pub fn utility_desc(name: impl Into<String>, spec: crate::dsl::UtilitySpec) -> Self {
+        let schedule = spec.default_schedule();
+        Self {
+            program: KernelProgram {
+                name: name.into(),
+                description: String::new(),
+                entry_symbol: None,
+                body: KernelBody::UtilityDesc(spec),
+                schedule,
+                epilogue: Vec::new(),
+                tune_space: None,
+            },
+        }
+    }
+
+    /// Starts a composable [`crate::dsl::MoeSpec`] Mixture-of-Experts kernel with a smart default schedule.
+    #[must_use]
+    pub fn moe_desc(name: impl Into<String>, spec: crate::dsl::MoeSpec) -> Self {
+        let schedule = spec.default_schedule();
+        Self {
+            program: KernelProgram {
+                name: name.into(),
+                description: String::new(),
+                entry_symbol: None,
+                body: KernelBody::MoeDesc(spec),
+                schedule,
+                epilogue: Vec::new(),
+                tune_space: None,
+            },
+        }
+    }
+
     /// Starts a quantized decode GEMV kernel (`y = W @ x`, `[m, k]`).
     #[must_use]
     pub fn quant_gemv(

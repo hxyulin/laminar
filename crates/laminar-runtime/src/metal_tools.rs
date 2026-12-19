@@ -1894,6 +1894,9 @@ fn metal_output_is_f32(prog: &KernelProgram) -> bool {
         KernelBody::TiledGemmDesc(tg) => tg.out_enc == QuantEncoding::F32,
         KernelBody::Scan(sc) => sc.output_encoding() == QuantEncoding::F32,
         KernelBody::AttentionDesc(a) => a.output_encoding() == QuantEncoding::F32,
+        KernelBody::DflashDesc(d) => d.output_encoding() == QuantEncoding::F32,
+        KernelBody::UtilityDesc(u) => u.output_encoding() == QuantEncoding::F32,
+        KernelBody::MoeDesc(m) => m.output_encoding() == QuantEncoding::F32,
         KernelBody::TileProgram(tp) => tp
             .params
             .iter()

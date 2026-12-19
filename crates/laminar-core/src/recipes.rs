@@ -47,7 +47,7 @@ impl RecipeOpKind {
             }
             KernelBody::AttentionPrefill { .. } => Self::AttentionPrefill,
             KernelBody::RmsNorm { .. } => Self::RmsNorm,
-            KernelBody::MoeCombine { .. } => Self::MoeCombine,
+            KernelBody::MoeCombine { .. } | KernelBody::MoeDesc(_) => Self::MoeCombine,
             KernelBody::TileProgram(_) => Self::TileProgram,
             KernelBody::Contract(_) => Self::Contract,
             KernelBody::Scan(_) => Self::Scan,
@@ -283,6 +283,7 @@ fn program_dims(body: &KernelBody) -> (usize, usize, usize) {
         KernelBody::TiledGemmDesc(ref g) => (g.m, g.n, g.k),
         KernelBody::Scan(ref s) => (s.nominal_rows, s.nominal_channels, s.kernel_size),
         KernelBody::AttentionDesc(ref a) => (a.num_q_heads, a.num_kv_heads, a.head_dim),
+        KernelBody::MoeDesc(ref m) => (m.num_experts, m.intermediate_dim, m.hidden_dim),
         _ => (0, 0, 0),
     }
 }

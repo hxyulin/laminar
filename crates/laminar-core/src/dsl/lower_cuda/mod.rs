@@ -164,6 +164,18 @@ fn emit_needed_preludes(out: &mut String, programs: &[KernelProgram]) {
     {
         super::lower_attention_cuda::emit_attention_cuda_prelude(out);
     }
+    if programs
+        .iter()
+        .any(|p| matches!(p.body, KernelBody::UtilityDesc(_)))
+    {
+        super::lower_utility_cuda::emit_utility_cuda_prelude(out);
+    }
+    if programs
+        .iter()
+        .any(|p| matches!(p.body, KernelBody::MoeDesc(_)))
+    {
+        super::lower_moe_cuda::emit_moe_cuda_prelude(out);
+    }
 
     // Emit any `.lam`-defined `prelude cuda <name>` blocks referenced via `uses <name>;` once per TU.
     let mut emitted_custom = std::collections::BTreeSet::new();
@@ -965,6 +977,30 @@ fn emit_cuda_body(
             a,
             program,
             arch,
+            is_sm89,
+            pdl_enabled,
+        ),
+        KernelBody::DflashDesc(d) => super::lower_dflash_cuda::emit_dflash_desc_cuda(
+            src,
+            entry_symbol,
+            d,
+            program,
+            is_sm89,
+            pdl_enabled,
+        ),
+        KernelBody::UtilityDesc(u) => super::lower_utility_cuda::emit_utility_desc_cuda(
+            src,
+            entry_symbol,
+            u,
+            program,
+            is_sm89,
+            pdl_enabled,
+        ),
+        KernelBody::MoeDesc(m) => super::lower_moe_cuda::emit_moe_desc_cuda(
+            src,
+            entry_symbol,
+            m,
+            program,
             is_sm89,
             pdl_enabled,
         ),

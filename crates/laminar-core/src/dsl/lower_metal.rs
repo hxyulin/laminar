@@ -49,6 +49,12 @@ fn emit_needed_metal_preludes(out: &mut String, programs: &[KernelProgram]) {
     {
         super::lower_attention_metal::emit_attention_metal_prelude(out);
     }
+    if programs
+        .iter()
+        .any(|p| matches!(p.body, KernelBody::MoeDesc(_)))
+    {
+        super::lower_moe_metal::emit_moe_metal_prelude(out);
+    }
     // Emit any `.lam`-defined `prelude metal <name>` blocks referenced via `uses <name>;` once per TU.
     let mut emitted_custom = std::collections::BTreeSet::new();
     for prog in programs {
@@ -643,6 +649,13 @@ fn emit_metal_body(
         KernelBody::AttentionDesc(a) => {
             super::lower_attention_metal::emit_attention_desc_metal(src, entry_symbol, a, program)
         }
+        KernelBody::DflashDesc(d) => {
+            super::lower_dflash_metal::emit_dflash_desc_metal(src, entry_symbol, d)
+        }
+        KernelBody::UtilityDesc(u) => {
+            super::lower_utility_metal::emit_utility_desc_metal(src, entry_symbol, u)
+        }
+        KernelBody::MoeDesc(m) => super::lower_moe_metal::emit_moe_desc_metal(src, entry_symbol, m),
         KernelBody::Custom(custom) => {
             if custom.resolve_target(TargetArch::Metal).is_none()
                 && let Some(fallback) = &custom.fallback_op

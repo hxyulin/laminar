@@ -1692,6 +1692,63 @@ fn workload_for_body(
                 extra_reduce_us: 0.0,
             }
         }
+        KernelBody::DflashDesc(_d) => {
+            let b = ctx.batch.max(1) as u64;
+            let bytes = b.saturating_mul(65_536).max(64);
+            BodyWorkload {
+                grid_dims: [b as u32, 1, 1],
+                bytes_read: bytes,
+                bytes_written: (bytes / 4).max(64),
+                flops: bytes.saturating_mul(2),
+                est_regs: schedule.occupancy.max_registers.unwrap_or(48),
+                extra_reduce_us: 0.0,
+            }
+        }
+        KernelBody::UtilityDesc(_u) => {
+            let b = ctx.batch.max(1) as u64;
+            let bytes = b.saturating_mul(16_384).max(64);
+            BodyWorkload {
+                grid_dims: [b as u32, 1, 1],
+                bytes_read: bytes,
+                bytes_written: (bytes / 2).max(64),
+                flops: bytes,
+                est_regs: schedule.occupancy.max_registers.unwrap_or(32),
+                extra_reduce_us: 0.0,
+            }
+        }
+        KernelBody::MoeDesc(m) => {
+            let b = ctx.batch.max(1) as u64;
+            let k = m.top_k.max(1) as u64;
+            let h = m.hidden_dim as u64;
+            let inter = m.intermediate_dim as u64;
+            let enc_bits = m.weight_enc.to_quant_encoding().payload_bits() as u64;
+            let bytes_read = b
+                .saturating_mul(k)
+                .saturating_mul(h)
+                .saturating_mul(inter)
+                .saturating_mul(enc_bits)
+                / 8;
+            let bytes_written = b.saturating_mul(k).saturating_mul(inter).saturating_mul(2);
+            let flops = b
+                .saturating_mul(k)
+                .saturating_mul(h)
+                .saturating_mul(inter)
+                .saturating_mul(2);
+            BodyWorkload {
+                grid_dims: [
+                    u32::try_from(m.intermediate_dim.div_ceil(4))
+                        .unwrap_or(1)
+                        .max(1),
+                    k as u32,
+                    b as u32,
+                ],
+                bytes_read: bytes_read.max(64),
+                bytes_written: bytes_written.max(64),
+                flops: flops.max(64),
+                est_regs: schedule.occupancy.max_registers.unwrap_or(48),
+                extra_reduce_us: 0.0,
+            }
+        }
         KernelBody::Custom(custom) => {
             let gx = custom.grid_expr[0].max(1);
             let gy = custom.grid_expr[1].max(1);
@@ -2348,8 +2405,11 @@ fn generate_default_points(
                 points.push(pt);
             }
         }
-        KernelBody::AttentionDesc(_) => {
-            for &threads in &[64_i64, 128] {
+        KernelBody::AttentionDesc(_)
+        | KernelBody::DflashDesc(_)
+        | KernelBody::UtilityDesc(_)
+        | KernelBody::MoeDesc(_) => {
+            for &threads in &[64_i64, 128, 256] {
                 let mut pt = BTreeMap::new();
                 pt.insert("threads".to_owned(), TuneValue::Int(threads));
                 points.push(pt);
