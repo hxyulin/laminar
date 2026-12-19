@@ -1733,7 +1733,8 @@ kernel contract_demo_tiled_gemm(
                     .unwrap_or_else(|e| panic!("emit {} on {arch}: {e}", prog.name));
                 assert_ne!(emitted.source, "");
             }
-            let l0_target = crate::target::TargetSpec::from_preset("nuc-iris-xe").expect("nuc-iris-xe");
+            let l0_target =
+                crate::target::TargetSpec::from_preset("nuc-iris-xe").expect("nuc-iris-xe");
             let l0_emitted = crate::dsl::emit_level_zero(prog, &l0_target)
                 .unwrap_or_else(|e| panic!("emit_level_zero {}: {e}", prog.name));
             assert!(
@@ -1749,7 +1750,11 @@ kernel contract_demo_tiled_gemm(
         )
         .expect("emit_cpu_bundle vision.lam");
         assert!(cpu_bundle.source.contains("laminar_cpu_bundle_run_graph"));
-        assert!(cpu_bundle.source.contains("vision_conv2d_u8_i8_k1s1_tail_packed_thunk"));
+        assert!(
+            cpu_bundle
+                .source
+                .contains("vision_conv2d_u8_i8_k1s1_tail_packed_thunk")
+        );
         assert!(cpu_bundle.source.contains("vision_dsnt_soft_argmax_thunk"));
     }
 }

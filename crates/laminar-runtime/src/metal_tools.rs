@@ -962,6 +962,12 @@ fn build_synthetic_metal_launch(
                     hidden,
                     intermediate,
                     top_k,
+                }
+                | ContractGeometry::GroupedMoeAbsVqW1 {
+                    hidden,
+                    intermediate,
+                    top_k,
+                    ..
                 } => (intermediate, intermediate, hidden, top_k),
                 ContractGeometry::GroupedMoeDownCombine {
                     hidden,
@@ -974,12 +980,6 @@ fn build_synthetic_metal_launch(
                     top_k,
                     ..
                 } => (hidden, hidden, intermediate, top_k),
-                ContractGeometry::GroupedMoeAbsVqW1 {
-                    hidden,
-                    intermediate,
-                    top_k,
-                    ..
-                } => (intermediate, intermediate, hidden, top_k),
                 ContractGeometry::TiledGemm { m, n, k } => (m.min(64), n, k, 1usize),
                 ContractGeometry::Conv2d {
                     in_ch,
@@ -1167,7 +1167,6 @@ fn build_synthetic_metal_launch(
                                     _ => m_dim,
                                 },
                                 "topk" | "top_k" => top_k_dim,
-                                "num_tokens" => 1,
                                 "latent_dim" => match spec.geometry {
                                     ContractGeometry::GroupedMoeAbsVqW1 { hidden, .. }
                                     | ContractGeometry::GroupedMoeAbsVqW2Combine {

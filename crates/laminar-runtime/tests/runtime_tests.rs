@@ -872,7 +872,6 @@ fn bench_live_cpu_hybrid_mma_throughput() {
     clippy::cast_possible_wrap,
     clippy::cast_precision_loss,
     clippy::cast_sign_loss,
-    clippy::many_single_char_names,
     clippy::similar_names,
     reason = "Compiles and verifies all declarative stdlib/vision.lam kernels end-to-end on the host CPU"
 )]
@@ -934,7 +933,7 @@ fn test_live_cpu_vision_lam_stdlib_parity() {
         let mut max_err = 0.0_f64;
         for oh in 0..in_h {
             for ow in 0..in_w {
-                for oc in 0..out_ch {
+                for (oc, &b_oc) in bias.iter().enumerate() {
                     let mut acc = 0.0_f64;
                     for ky in 0..3isize {
                         let iy = oh as isize + ky - 1;
@@ -954,7 +953,7 @@ fn test_live_cpu_vision_lam_stdlib_parity() {
                         }
                     }
                     let idx = (oh * in_w + ow) * out_ch + oc;
-                    let expected = (acc + f64::from(bias[oc]) + f64::from(res[idx])).max(0.0);
+                    let expected = (acc + f64::from(b_oc) + f64::from(res[idx])).max(0.0);
                     max_err = max_err.max((f64::from(out[idx]) - expected).abs());
                 }
             }
@@ -1139,7 +1138,10 @@ fn test_live_cpu_vision_lam_stdlib_parity() {
                 w_dim as i32,
             );
         }
-        assert_eq!(out_p, out, "packed_weights=true must match raw OHWI bit-exact");
+        assert_eq!(
+            out_p, out,
+            "packed_weights=true must match raw OHWI bit-exact"
+        );
     }
 
     // 4. vision_fpn_fuse_add_f32 (TileProgram upsample_add + relu alias)
@@ -1236,7 +1238,6 @@ fn test_live_cpu_vision_lam_stdlib_parity() {
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_precision_loss,
-    clippy::many_single_char_names,
     clippy::similar_names,
     reason = "Measures end-to-end latency and GOPS/GFLOP/s of declarative stdlib/vision.lam conv2d and DSNT kernels"
 )]
@@ -1477,13 +1478,34 @@ fn bench_live_cpu_vision_lam_throughput() {
         let compiled_p = rt.compile_and_load(&prog_p).unwrap();
         let sym_p = compiled_p.symbol_ptr().unwrap();
         let func_p: unsafe extern "C" fn(
-            *const u8, *const i8, *mut u8, *const f32, *const f32, f32, i32, i32, i32, i32, i32, i32,
+            *const u8,
+            *const i8,
+            *mut u8,
+            *const f32,
+            *const f32,
+            f32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
         ) = unsafe { std::mem::transmute(sym_p) };
         for _ in 0..10 {
             unsafe {
                 func_p(
-                    x.as_ptr(), packed_w.as_ptr(), out.as_mut_ptr(), scale.as_ptr(), bias.as_ptr(), 4.0,
-                    h as i32, w_dim as i32, in_ch as i32, out_ch as i32, h as i32, w_dim as i32,
+                    x.as_ptr(),
+                    packed_w.as_ptr(),
+                    out.as_mut_ptr(),
+                    scale.as_ptr(),
+                    bias.as_ptr(),
+                    4.0,
+                    h as i32,
+                    w_dim as i32,
+                    in_ch as i32,
+                    out_ch as i32,
+                    h as i32,
+                    w_dim as i32,
                 );
             }
         }
@@ -1492,8 +1514,18 @@ fn bench_live_cpu_vision_lam_throughput() {
             let t0 = Instant::now();
             unsafe {
                 func_p(
-                    x.as_ptr(), packed_w.as_ptr(), out.as_mut_ptr(), scale.as_ptr(), bias.as_ptr(), 4.0,
-                    h as i32, w_dim as i32, in_ch as i32, out_ch as i32, h as i32, w_dim as i32,
+                    x.as_ptr(),
+                    packed_w.as_ptr(),
+                    out.as_mut_ptr(),
+                    scale.as_ptr(),
+                    bias.as_ptr(),
+                    4.0,
+                    h as i32,
+                    w_dim as i32,
+                    in_ch as i32,
+                    out_ch as i32,
+                    h as i32,
+                    w_dim as i32,
                 );
             }
             times_p.push(t0.elapsed().as_secs_f64() * 1000.0);
@@ -1515,8 +1547,6 @@ fn bench_live_cpu_vision_lam_throughput() {
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_precision_loss,
-    clippy::many_single_char_names,
-    clippy::similar_names,
     reason = "Verifies multi-op single-dispatch emit_cpu_bundle graph execution bit-exact against standalone .lam kernels"
 )]
 fn test_live_cpu_bundle_multi_op_vision_graph_parity() {
@@ -1613,13 +1643,16 @@ fn test_live_cpu_bundle_multi_op_vision_graph_parity() {
         .map(|i| (((i * 23 + 11) % 45) as i32 - 22) as i8)
         .collect();
     let w_conv2 =
-        laminar_core::dsl::pack_weights_oihw_to_cpu_vnni_oc16_ic4(&w_conv2_raw, c2, c1, 1)
-            .unwrap();
+        laminar_core::dsl::pack_weights_oihw_to_cpu_vnni_oc16_ic4(&w_conv2_raw, c2, c1, 1).unwrap();
     let sc2 = vec![0.0008_f32; c2];
     let b2 = vec![0.5_f32; c2];
 
-    let fpn_lo: Vec<f32> = (0..256 * 32).map(|i| ((i % 19) as f32 - 9.0) * 0.1).collect();
-    let fpn_lat: Vec<f32> = (0..256 * 32).map(|i| ((i % 13) as f32 - 6.0) * 0.1).collect();
+    let fpn_lo: Vec<f32> = (0..256 * 32)
+        .map(|i| ((i % 19) as f32 - 9.0) * 0.1)
+        .collect();
+    let fpn_lat: Vec<f32> = (0..256 * 32)
+        .map(|i| ((i % 13) as f32 - 6.0) * 0.1)
+        .collect();
 
     let (num_maps, hw) = (16usize, 256usize);
     let logits: Vec<f32> = (0..num_maps * hw)
@@ -1635,17 +1668,49 @@ fn test_live_cpu_bundle_multi_op_vision_graph_parity() {
     let mut coords_ref = vec![0.0_f32; num_maps * 2];
     unsafe {
         k3s2_fn(
-            x0.as_ptr(), w_conv1.as_ptr(), mid_ref.as_mut_ptr(), sc1.as_ptr(), b1.as_ptr(),
-            6.0, h0 as i32, w0 as i32, c0 as i32, c1 as i32, h1 as i32, w1 as i32,
+            x0.as_ptr(),
+            w_conv1.as_ptr(),
+            mid_ref.as_mut_ptr(),
+            sc1.as_ptr(),
+            b1.as_ptr(),
+            6.0,
+            h0 as i32,
+            w0 as i32,
+            c0 as i32,
+            c1 as i32,
+            h1 as i32,
+            w1 as i32,
         );
         k1p_fn(
-            mid_ref.as_ptr(), w_conv2.as_ptr(), out_ref.as_mut_ptr(), sc2.as_ptr(), b2.as_ptr(),
-            4.0, h1 as i32, w1 as i32, c1 as i32, c2 as i32, h1 as i32, w1 as i32,
+            mid_ref.as_ptr(),
+            w_conv2.as_ptr(),
+            out_ref.as_mut_ptr(),
+            sc2.as_ptr(),
+            b2.as_ptr(),
+            4.0,
+            h1 as i32,
+            w1 as i32,
+            c1 as i32,
+            c2 as i32,
+            h1 as i32,
+            w1 as i32,
         );
-        fpn_fn(fpn_lo.as_ptr(), fpn_lat.as_ptr(), fpn_ref.as_mut_ptr(), 256, 32, 0.7, 0.3);
+        fpn_fn(
+            fpn_lo.as_ptr(),
+            fpn_lat.as_ptr(),
+            fpn_ref.as_mut_ptr(),
+            256,
+            32,
+            0.7,
+            0.3,
+        );
         dsnt_fn(
-            logits.as_ptr(), grid_x.as_ptr(), grid_y.as_ptr(), coords_ref.as_mut_ptr(),
-            num_maps as i32, hw as i32,
+            logits.as_ptr(),
+            grid_x.as_ptr(),
+            grid_y.as_ptr(),
+            coords_ref.as_mut_ptr(),
+            num_maps as i32,
+            hw as i32,
         );
     }
 
@@ -1741,8 +1806,6 @@ fn test_live_cpu_bundle_multi_op_vision_graph_parity() {
     clippy::too_many_lines,
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
-    clippy::many_single_char_names,
-    clippy::similar_names,
     reason = "Measures single-wakeup multi-op SpinBarrier graph speedup across chained stdlib/vision.lam layers"
 )]
 fn bench_live_cpu_bundle_vision_graph() {
@@ -1776,7 +1839,18 @@ fn bench_live_cpu_bundle_vision_graph() {
         .lookup("vision_conv2d_u8_i8_k1s1_tail_packed_thunk")
         .unwrap();
     let k1p_fn: unsafe extern "C" fn(
-        *const u8, *const i8, *mut u8, *const f32, *const f32, f32, i32, i32, i32, i32, i32, i32,
+        *const u8,
+        *const i8,
+        *mut u8,
+        *const f32,
+        *const f32,
+        f32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
     ) = unsafe {
         std::mem::transmute(
             compiled
@@ -1819,12 +1893,42 @@ fn bench_live_cpu_bundle_vision_graph() {
     let a4 = mk_args(b_b.as_ptr(), b_a.as_mut_ptr());
     let a5 = mk_args(b_a.as_ptr(), b_b.as_mut_ptr());
     let ops = [
-        LaminarCpuBundleOp { r#fn: k1p_thunk, args: a0.as_ptr().cast(), use_ecores: 1, pad: 0 },
-        LaminarCpuBundleOp { r#fn: k1p_thunk, args: a1.as_ptr().cast(), use_ecores: 1, pad: 0 },
-        LaminarCpuBundleOp { r#fn: k1p_thunk, args: a2.as_ptr().cast(), use_ecores: 1, pad: 0 },
-        LaminarCpuBundleOp { r#fn: k1p_thunk, args: a3.as_ptr().cast(), use_ecores: 1, pad: 0 },
-        LaminarCpuBundleOp { r#fn: k1p_thunk, args: a4.as_ptr().cast(), use_ecores: 1, pad: 0 },
-        LaminarCpuBundleOp { r#fn: k1p_thunk, args: a5.as_ptr().cast(), use_ecores: 1, pad: 0 },
+        LaminarCpuBundleOp {
+            r#fn: k1p_thunk,
+            args: a0.as_ptr().cast(),
+            use_ecores: 1,
+            pad: 0,
+        },
+        LaminarCpuBundleOp {
+            r#fn: k1p_thunk,
+            args: a1.as_ptr().cast(),
+            use_ecores: 1,
+            pad: 0,
+        },
+        LaminarCpuBundleOp {
+            r#fn: k1p_thunk,
+            args: a2.as_ptr().cast(),
+            use_ecores: 1,
+            pad: 0,
+        },
+        LaminarCpuBundleOp {
+            r#fn: k1p_thunk,
+            args: a3.as_ptr().cast(),
+            use_ecores: 1,
+            pad: 0,
+        },
+        LaminarCpuBundleOp {
+            r#fn: k1p_thunk,
+            args: a4.as_ptr().cast(),
+            use_ecores: 1,
+            pad: 0,
+        },
+        LaminarCpuBundleOp {
+            r#fn: k1p_thunk,
+            args: a5.as_ptr().cast(),
+            use_ecores: 1,
+            pad: 0,
+        },
     ];
 
     for _ in 0..10 {
@@ -1840,12 +1944,90 @@ fn bench_live_cpu_bundle_vision_graph() {
     for _ in 0..80 {
         let t0 = Instant::now();
         unsafe {
-            k1p_fn(x.as_ptr(), w_pk.as_ptr(), b_a.as_mut_ptr(), sc.as_ptr(), bi.as_ptr(), 4.0, h as i32, w_dim as i32, c_in as i32, c_out as i32, h as i32, w_dim as i32);
-            k1p_fn(b_a.as_ptr(), w_pk.as_ptr(), b_b.as_mut_ptr(), sc.as_ptr(), bi.as_ptr(), 4.0, h as i32, w_dim as i32, c_in as i32, c_out as i32, h as i32, w_dim as i32);
-            k1p_fn(b_b.as_ptr(), w_pk.as_ptr(), b_a.as_mut_ptr(), sc.as_ptr(), bi.as_ptr(), 4.0, h as i32, w_dim as i32, c_in as i32, c_out as i32, h as i32, w_dim as i32);
-            k1p_fn(b_a.as_ptr(), w_pk.as_ptr(), b_b.as_mut_ptr(), sc.as_ptr(), bi.as_ptr(), 4.0, h as i32, w_dim as i32, c_in as i32, c_out as i32, h as i32, w_dim as i32);
-            k1p_fn(b_b.as_ptr(), w_pk.as_ptr(), b_a.as_mut_ptr(), sc.as_ptr(), bi.as_ptr(), 4.0, h as i32, w_dim as i32, c_in as i32, c_out as i32, h as i32, w_dim as i32);
-            k1p_fn(b_a.as_ptr(), w_pk.as_ptr(), b_b.as_mut_ptr(), sc.as_ptr(), bi.as_ptr(), 4.0, h as i32, w_dim as i32, c_in as i32, c_out as i32, h as i32, w_dim as i32);
+            k1p_fn(
+                x.as_ptr(),
+                w_pk.as_ptr(),
+                b_a.as_mut_ptr(),
+                sc.as_ptr(),
+                bi.as_ptr(),
+                4.0,
+                h as i32,
+                w_dim as i32,
+                c_in as i32,
+                c_out as i32,
+                h as i32,
+                w_dim as i32,
+            );
+            k1p_fn(
+                b_a.as_ptr(),
+                w_pk.as_ptr(),
+                b_b.as_mut_ptr(),
+                sc.as_ptr(),
+                bi.as_ptr(),
+                4.0,
+                h as i32,
+                w_dim as i32,
+                c_in as i32,
+                c_out as i32,
+                h as i32,
+                w_dim as i32,
+            );
+            k1p_fn(
+                b_b.as_ptr(),
+                w_pk.as_ptr(),
+                b_a.as_mut_ptr(),
+                sc.as_ptr(),
+                bi.as_ptr(),
+                4.0,
+                h as i32,
+                w_dim as i32,
+                c_in as i32,
+                c_out as i32,
+                h as i32,
+                w_dim as i32,
+            );
+            k1p_fn(
+                b_a.as_ptr(),
+                w_pk.as_ptr(),
+                b_b.as_mut_ptr(),
+                sc.as_ptr(),
+                bi.as_ptr(),
+                4.0,
+                h as i32,
+                w_dim as i32,
+                c_in as i32,
+                c_out as i32,
+                h as i32,
+                w_dim as i32,
+            );
+            k1p_fn(
+                b_b.as_ptr(),
+                w_pk.as_ptr(),
+                b_a.as_mut_ptr(),
+                sc.as_ptr(),
+                bi.as_ptr(),
+                4.0,
+                h as i32,
+                w_dim as i32,
+                c_in as i32,
+                c_out as i32,
+                h as i32,
+                w_dim as i32,
+            );
+            k1p_fn(
+                b_a.as_ptr(),
+                w_pk.as_ptr(),
+                b_b.as_mut_ptr(),
+                sc.as_ptr(),
+                bi.as_ptr(),
+                4.0,
+                h as i32,
+                w_dim as i32,
+                c_in as i32,
+                c_out as i32,
+                h as i32,
+                w_dim as i32,
+            );
         }
         t_sep.push(t0.elapsed().as_secs_f64() * 1000.0);
     }

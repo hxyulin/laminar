@@ -927,10 +927,6 @@ impl ProposalFpnCpuSession {
                 sum_max.entry(k).and_modify(|m| *m += v).or_insert(v);
             }
         }
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "calibration frame count is small (< 10^4) and exact in f32"
-        )]
         let inv_n = 1.0_f32 / (frames.len() as f32);
         for v in sum_max.values_mut() {
             *v *= inv_n;
@@ -2086,9 +2082,9 @@ mod tests {
     #[test]
     #[expect(
         clippy::too_many_lines,
-        clippy::similar_names,
         clippy::cast_possible_wrap,
         clippy::cast_sign_loss,
+        clippy::type_complexity,
         reason = "verifies all 6 Conv2dVnniU8 variants (incl. 24-ch 8x12 tail + residual) and batched DSNT parity"
     )]
     fn cpu_vision_vnni_u8_all_variants_and_dsnt_match_reference() {
@@ -2304,6 +2300,7 @@ mod tests {
         scales.push((0..16).map(|c| 0.0004 + (c as f32) * 1e-5).collect());
         biases.push((0..16).map(|c| -0.05 + (c as f32) * 0.01).collect());
 
+        #[expect(clippy::type_complexity, reason = "compact test fixture table")]
         let conv_specs: &[(
             usize,
             Option<usize>,
@@ -2707,6 +2704,7 @@ mod tests {
                 ..LaminarCpuOp::default()
             });
 
+            #[expect(clippy::type_complexity, reason = "compact test fixture table")]
             let conv_specs: &[(
                 usize,
                 Option<usize>,
@@ -2818,7 +2816,7 @@ mod tests {
 
             // Head 1x1 U8 32->5
             let w_head = vec![0.01f32; 5 * 32];
-            let b_head = vec![0.0f32; 5];
+            let b_head = [0.0f32; 5];
             ops.push(LaminarCpuOp {
                 kind: CpuVisionOpKind::HeadConv1x1U8 as i32,
                 batch: 1,
@@ -2874,8 +2872,8 @@ mod tests {
         let mut mid = vec![0u8; 120 * 160 * 16];
         let inp = vec![7u8; 120 * 160 * 16];
         let w = vec![1i8; 16 * 16];
-        let b = vec![0.0f32; 16];
-        let sc = vec![0.01f32; 16];
+        let b = [0.0f32; 16];
+        let sc = [0.01f32; 16];
         let op = LaminarCpuOp {
             kind: CpuVisionOpKind::Conv2dVnniU8 as i32,
             batch: 1,
@@ -2910,6 +2908,11 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::similar_names,
+        clippy::cast_possible_wrap,
+        reason = "test fixture dimension names and small positive i32 ABI casts"
+    )]
     fn masked_pool_mlp_large_hidden_batch_no_deadlock() {
         // Exercises `run_batch_graph` + `run_graph` with production MLP dimensions
         // (`hidden * feat_dim = 64 * 384 = 24576 >= 16384`) where nested `.lam` sub-kernels

@@ -1460,7 +1460,7 @@ fn vision_level_zero_bayer_peak_extract_and_dmabuf_live_when_available() {
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_precision_loss,
-    clippy::many_single_char_names,
+    clippy::cast_sign_loss,
     clippy::similar_names,
     reason = "Live Iris Xe parity and throughput test for declarative stdlib/vision.lam kernels via emit_level_zero"
 )]
@@ -1533,7 +1533,7 @@ fn level_zero_declarative_vision_lam_parity_and_bench() {
         let mut max_err = 0.0_f64;
         for oh in 0..h {
             for ow in 0..w_dim {
-                for oc in 0..out_ch {
+                for (oc, &b_oc) in bias.iter().enumerate() {
                     let mut acc = 0.0_f64;
                     for ky in 0..3isize {
                         let iy = oh as isize + ky - 1;
@@ -1553,7 +1553,7 @@ fn level_zero_declarative_vision_lam_parity_and_bench() {
                         }
                     }
                     let idx = (oh * w_dim + ow) * out_ch + oc;
-                    let exp = (acc + f64::from(bias[oc]) + f64::from(res[idx])).max(0.0);
+                    let exp = (acc + f64::from(b_oc) + f64::from(res[idx])).max(0.0);
                     max_err = max_err.max((f64::from(out[idx]) - exp).abs());
                 }
             }
