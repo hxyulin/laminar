@@ -244,10 +244,10 @@ pub(crate) fn emit_utility_desc_vulkan(out: &mut String, spec: &UtilitySpec) -> 
                      }}\n\
                      if (pc.apply_norm != 0u) {{\n\
                          s_red[tid] = ss;\n\
-                         barrier();\n\
+                         memoryBarrierShared(); barrier();\n\
                          for (uint stride = 128u; stride > 0u; stride >>= 1u) {{\n\
                              if (tid < stride) s_red[tid] += s_red[tid + stride];\n\
-                             barrier();\n\
+                             memoryBarrierShared(); barrier();\n\
                          }}\n\
                          float inv = inversesqrt(s_red[0] / float(pc.hidden) + pc.eps);\n\
                          for (uint c = tid; c < pc.hidden; c += 256u) {{\n\
@@ -278,7 +278,7 @@ pub(crate) fn emit_utility_desc_vulkan(out: &mut String, spec: &UtilitySpec) -> 
                      }}\n\
                      s_v[tid] = best_v;\n\
                      s_i[tid] = best_i;\n\
-                     barrier();\n\
+                     memoryBarrierShared(); barrier();\n\
                      for (uint stride = 128u; stride > 0u; stride >>= 1u) {{\n\
                          if (tid < stride) {{\n\
                              uint oi = s_i[tid + stride];\n\
@@ -290,7 +290,7 @@ pub(crate) fn emit_utility_desc_vulkan(out: &mut String, spec: &UtilitySpec) -> 
                                  s_i[tid] = oi;\n\
                              }}\n\
                          }}\n\
-                         barrier();\n\
+                         memoryBarrierShared(); barrier();\n\
                      }}\n\
                      if (tid == 0u) out_ids[row] = (s_i[0] == 0xFFFFFFFFu) ? 0u : s_i[0];\n\
                  }}"
@@ -310,10 +310,10 @@ pub(crate) fn emit_utility_desc_vulkan(out: &mut String, spec: &UtilitySpec) -> 
                          lmax = max(lmax, abs(bf16_to_f32(x[x_base + c])));\n\
                      }}\n\
                      s_max[tid] = lmax;\n\
-                     barrier();\n\
+                     memoryBarrierShared(); barrier();\n\
                      for (uint stride = 128u; stride > 0u; stride >>= 1u) {{\n\
                          if (tid < stride) s_max[tid] = max(s_max[tid], s_max[tid + stride]);\n\
-                         barrier();\n\
+                         memoryBarrierShared(); barrier();\n\
                      }}\n\
                      float row_amax = s_max[0];\n\
                      float fmax = 3.402823466e38;\n\
@@ -374,10 +374,10 @@ pub(crate) fn emit_utility_desc_vulkan(out: &mut String, spec: &UtilitySpec) -> 
                      float lmax = 0.0;\n\
                      for (uint c = tid; c < pc.k; c += 256u) lmax = max(lmax, abs(bf16_to_f32(x[base + c])));\n\
                      s_max[tid] = lmax;\n\
-                     barrier();\n\
+                     memoryBarrierShared(); barrier();\n\
                      for (uint stride = 128u; stride > 0u; stride >>= 1u) {{\n\
                          if (tid < stride) s_max[tid] = max(s_max[tid], s_max[tid + stride]);\n\
-                         barrier();\n\
+                         memoryBarrierShared(); barrier();\n\
                      }}\n\
                      float sc = max(s_max[0] / 240.0, 1e-12);\n\
                      if (tid == 0u) x_scale[r] = sc;\n\
@@ -400,10 +400,10 @@ pub(crate) fn emit_utility_desc_vulkan(out: &mut String, spec: &UtilitySpec) -> 
                      float lmax = 0.0;\n\
                      for (uint c = tid; c < uint(pc.k); c += 256u) lmax = max(lmax, abs(bf16_to_f32(src[base + c])));\n\
                      s_max[tid] = lmax;\n\
-                     barrier();\n\
+                     memoryBarrierShared(); barrier();\n\
                      for (uint stride = 128u; stride > 0u; stride >>= 1u) {{\n\
                          if (tid < stride) s_max[tid] = max(s_max[tid], s_max[tid + stride]);\n\
-                         barrier();\n\
+                         memoryBarrierShared(); barrier();\n\
                      }}\n\
                      float amax = s_max[0];\n\
                      float sc = (amax > 0.0) ? (amax / 127.0) : 1.0;\n\
@@ -521,10 +521,10 @@ pub(crate) fn emit_canonical_tiled_gemm_vulkan(
                                  }}\n\
                              }}\n\
                              s_red[tid] = acc;\n\
-                             barrier();\n\
-                             if (lane < 8u) s_red[tid] += s_red[tid + 8u]; barrier();\n\
-                             if (lane < 4u) s_red[tid] += s_red[tid + 4u]; barrier();\n\
-                             if (lane < 2u) s_red[tid] += s_red[tid + 2u]; barrier();\n\
+                             memoryBarrierShared(); barrier();\n\
+                             if (lane < 8u) s_red[tid] += s_red[tid + 8u]; memoryBarrierShared(); barrier();\n\
+                             if (lane < 4u) s_red[tid] += s_red[tid + 4u]; memoryBarrierShared(); barrier();\n\
+                             if (lane < 2u) s_red[tid] += s_red[tid + 2u]; memoryBarrierShared(); barrier();\n\
                              if (lane == 0u && col < pc.n) {{\n\
                                  s_red[r_loc * 16u] += s_red[r_loc * 16u + 1u];\n\
                                  {store}\n\
@@ -559,10 +559,10 @@ pub(crate) fn emit_canonical_tiled_gemm_vulkan(
                                  }}\n\
                              }}\n\
                              s_red[tid] = ag; s_red2[tid] = au;\n\
-                             barrier();\n\
-                             if (lane < 8u) {{ s_red[tid] += s_red[tid + 8u]; s_red2[tid] += s_red2[tid + 8u]; }} barrier();\n\
-                             if (lane < 4u) {{ s_red[tid] += s_red[tid + 4u]; s_red2[tid] += s_red2[tid + 4u]; }} barrier();\n\
-                             if (lane < 2u) {{ s_red[tid] += s_red[tid + 2u]; s_red2[tid] += s_red2[tid + 2u]; }} barrier();\n\
+                             memoryBarrierShared(); barrier();\n\
+                             if (lane < 8u) {{ s_red[tid] += s_red[tid + 8u]; s_red2[tid] += s_red2[tid + 8u]; }} memoryBarrierShared(); barrier();\n\
+                             if (lane < 4u) {{ s_red[tid] += s_red[tid + 4u]; s_red2[tid] += s_red2[tid + 4u]; }} memoryBarrierShared(); barrier();\n\
+                             if (lane < 2u) {{ s_red[tid] += s_red[tid + 2u]; s_red2[tid] += s_red2[tid + 2u]; }} memoryBarrierShared(); barrier();\n\
                              if (lane == 0u && col < pc.n) {{\n\
                                  float g = (s_red[r_loc * 16u] + s_red[r_loc * 16u + 1u]) * pc.gs2_gate;\n\
                                  float u = (s_red2[r_loc * 16u] + s_red2[r_loc * 16u + 1u]) * pc.gs2_up;\n\
@@ -600,10 +600,10 @@ pub(crate) fn emit_canonical_tiled_gemm_vulkan(
                                  }}\n\
                              }}\n\
                              s_red[tid] = acc;\n\
-                             barrier();\n\
-                             if (lane < 8u) s_red[tid] += s_red[tid + 8u]; barrier();\n\
-                             if (lane < 4u) s_red[tid] += s_red[tid + 4u]; barrier();\n\
-                             if (lane < 2u) s_red[tid] += s_red[tid + 2u]; barrier();\n\
+                             memoryBarrierShared(); barrier();\n\
+                             if (lane < 8u) s_red[tid] += s_red[tid + 8u]; memoryBarrierShared(); barrier();\n\
+                             if (lane < 4u) s_red[tid] += s_red[tid + 4u]; memoryBarrierShared(); barrier();\n\
+                             if (lane < 2u) s_red[tid] += s_red[tid + 2u]; memoryBarrierShared(); barrier();\n\
                              if (lane == 0u && col < seg_n) {{\n\
                                  uint16_t val = f32_to_bf16((s_red[r_loc * 16u] + s_red[r_loc * 16u + 1u]) * gs);\n\
                                  if (seg == 0u) y_q[col] = val;\n\
@@ -634,10 +634,10 @@ pub(crate) fn emit_canonical_tiled_gemm_vulkan(
                                  }}\n\
                              }}\n\
                              s_red[tid] = acc;\n\
-                             barrier();\n\
-                             if (lane < 8u) s_red[tid] += s_red[tid + 8u]; barrier();\n\
-                             if (lane < 4u) s_red[tid] += s_red[tid + 4u]; barrier();\n\
-                             if (lane < 2u) s_red[tid] += s_red[tid + 2u]; barrier();\n\
+                             memoryBarrierShared(); barrier();\n\
+                             if (lane < 8u) s_red[tid] += s_red[tid + 8u]; memoryBarrierShared(); barrier();\n\
+                             if (lane < 4u) s_red[tid] += s_red[tid + 4u]; memoryBarrierShared(); barrier();\n\
+                             if (lane < 2u) s_red[tid] += s_red[tid + 2u]; memoryBarrierShared(); barrier();\n\
                              if (lane == 0u && col < pc.vocab) {{\n\
                                  float v = (s_red[r_loc * 16u] + s_red[r_loc * 16u + 1u]) * pc.gs2 * pc.out_mul;\n\
                                  if (pc.softcap > 0.0) v = pc.softcap * tanh(v / pc.softcap);\n\
@@ -940,8 +940,8 @@ pub(crate) fn emit_attention_desc_vulkan(out: &mut String, spec: &AttentionSpec)
                                  ss = fma(val, val, ss);\n\
                              }}\n\
                              s_red[tid] = ss;\n\
-                             barrier();\n\
-                             for (uint s = 64u; s > 0u; s >>= 1u) {{ if (tid < s) s_red[tid] += s_red[tid + s]; barrier(); }}\n\
+                             memoryBarrierShared(); barrier();\n\
+                             for (uint s = 64u; s > 0u; s >>= 1u) {{ if (tid < s) s_red[tid] += s_red[tid + s]; memoryBarrierShared(); barrier(); }}\n\
                              float inv = inversesqrt(s_red[0] / float(pc.head_dim) + pc.eps);\n\
                              for (uint d = tid; d < pc.head_dim; d += 128u) {{\n\
                                  q[off + d] = f32_to_bf16(bf16_to_f32(q[off + d]) * inv{q_w});\n\
@@ -957,15 +957,15 @@ pub(crate) fn emit_attention_desc_vulkan(out: &mut String, spec: &AttentionSpec)
                                  ss = fma(kv, kv, ss);\n\
                              }}\n\
                              s_red[tid] = ss;\n\
-                             barrier();\n\
-                             for (uint s = 64u; s > 0u; s >>= 1u) {{ if (tid < s) s_red[tid] += s_red[tid + s]; barrier(); }}\n\
+                             memoryBarrierShared(); barrier();\n\
+                             for (uint s = 64u; s > 0u; s >>= 1u) {{ if (tid < s) s_red[tid] += s_red[tid + s]; memoryBarrierShared(); barrier(); }}\n\
                              float inv = inversesqrt(s_red[0] / float(pc.head_dim) + pc.eps);\n\
                              for (uint d = tid; d < pc.head_dim; d += 128u) {{\n\
                                  float kn = s_k[d] * inv{k_w};\n\
                                  s_k[d] = kn;\n\
                                  k[off + d] = f32_to_bf16(kn);\n\
                              }}\n\
-                             barrier();\n\
+                             memoryBarrierShared(); barrier();\n\
                              uint pos = {pos_expr};\n\
                              uint slot_h = ({tok_slot_expr}) * pc.n_kv + h;\n\
                              uint half_d = pc.head_dim >> 1u;\n\
@@ -1055,8 +1055,8 @@ pub(crate) fn emit_attention_desc_vulkan(out: &mut String, spec: &AttentionSpec)
                                  ss = fma(val, val, ss);\n\
                              }}\n\
                              s_red[tid] = ss;\n\
-                             barrier();\n\
-                             for (uint s = 64u; s > 0u; s >>= 1u) {{ if (tid < s) s_red[tid] += s_red[tid + s]; barrier(); }}\n\
+                             memoryBarrierShared(); barrier();\n\
+                             for (uint s = 64u; s > 0u; s >>= 1u) {{ if (tid < s) s_red[tid] += s_red[tid + s]; memoryBarrierShared(); barrier(); }}\n\
                              float inv = inversesqrt(s_red[0] / float(pc.head_dim) + pc.eps);\n\
                              for (uint d = tid; d < half_d; d += 128u) {{\n\
                                  float x0 = bf16_to_f32(q[off + d]) * inv{q_w0};\n\
@@ -1080,8 +1080,8 @@ pub(crate) fn emit_attention_desc_vulkan(out: &mut String, spec: &AttentionSpec)
                                  ss = fma(val, val, ss);\n\
                              }}\n\
                              s_red[tid] = ss;\n\
-                             barrier();\n\
-                             for (uint s = 64u; s > 0u; s >>= 1u) {{ if (tid < s) s_red[tid] += s_red[tid + s]; barrier(); }}\n\
+                             memoryBarrierShared(); barrier();\n\
+                             for (uint s = 64u; s > 0u; s >>= 1u) {{ if (tid < s) s_red[tid] += s_red[tid + s]; memoryBarrierShared(); barrier(); }}\n\
                              float inv = inversesqrt(s_red[0] / float(pc.head_dim) + pc.eps);\n\
                              uint slot = (pc.is_ring != 0u && pc.kv_cap > 0u) ? (pos % pc.kv_cap) : pos;\n\
                              uint dst = {dst_expr};\n\
@@ -1134,7 +1134,7 @@ pub(crate) fn emit_attention_desc_vulkan(out: &mut String, spec: &AttentionSpec)
                      uint kvh = qh / gqa;\n\
                      uint q_off = (t * pc.n_q + qh) * pc.head_dim;\n\
                      for (uint d = tid; d < pc.head_dim; d += 128u) s_q[d] = bf16_to_f32(q[q_off + d]);\n\
-                     barrier();\n\
+                     memoryBarrierShared(); barrier();\n\
                      uint q_pos = {pos_expr};\n\
                      uint start_pos = (pc.window > 0u && q_pos + 1u > pc.window) ? (q_pos + 1u - pc.window) : 0u;\n\
                      uint end_pos = q_pos + 1u;\n\
@@ -1148,8 +1148,8 @@ pub(crate) fn emit_attention_desc_vulkan(out: &mut String, spec: &AttentionSpec)
                          if (tid < pc.head_dim) dot_p = fma(s_q[tid], bf16_to_f32(kv_k[kv_off + tid]), dot_p);\n\
                          if (tid + 128u < pc.head_dim) dot_p = fma(s_q[tid + 128u], bf16_to_f32(kv_k[kv_off + tid + 128u]), dot_p);\n\
                          s_red[tid] = dot_p;\n\
-                         barrier();\n\
-                         for (uint s = 64u; s > 0u; s >>= 1u) {{ if (tid < s) s_red[tid] += s_red[tid + s]; barrier(); }}\n\
+                         memoryBarrierShared(); barrier();\n\
+                         for (uint s = 64u; s > 0u; s >>= 1u) {{ if (tid < s) s_red[tid] += s_red[tid + s]; memoryBarrierShared(); barrier(); }}\n\
                          float sc = s_red[0] * pc.scale;\n\
                          float m_new = max(m_run, sc);\n\
                          float alpha = (l_run > 0.0) ? exp(m_run - m_new) : 0.0;\n\
@@ -1202,7 +1202,7 @@ pub(crate) fn emit_attention_desc_vulkan(out: &mut String, spec: &AttentionSpec)
                          uint kvh = qh / gqa;\n\
                          uint q_off = (t * pc.n_q + qh) * pc.head_dim;\n\
                          for (uint d = tid; d < pc.head_dim; d += 128u) s_q[d] = bf16_to_f32(q[q_off + d]);\n\
-                         barrier();\n\
+                         memoryBarrierShared(); barrier();\n\
                          uint q_pos = {pos_expr};\n\
                          uint end_pos = q_pos + 1u;\n\
                          uint chunk = (end_pos + pc.n_splits - 1u) / pc.n_splits;\n\
@@ -1239,8 +1239,8 @@ pub(crate) fn emit_attention_desc_vulkan(out: &mut String, spec: &AttentionSpec)
                                  dot_p = fma(s_q[d2], kv, dot_p);\n\
                              }}\n\
                              s_red[tid] = dot_p;\n\
-                             barrier();\n\
-                             for (uint s = 64u; s > 0u; s >>= 1u) {{ if (tid < s) s_red[tid] += s_red[tid + s]; barrier(); }}\n\
+                             memoryBarrierShared(); barrier();\n\
+                             for (uint s = 64u; s > 0u; s >>= 1u) {{ if (tid < s) s_red[tid] += s_red[tid + s]; memoryBarrierShared(); barrier(); }}\n\
                              float sc = s_red[0] * pc.scale;\n\
                              float m_new = max(m_run, sc);\n\
                              float alpha = (l_run > 0.0) ? exp(m_run - m_new) : 0.0;\n\
@@ -1288,7 +1288,7 @@ pub(crate) fn emit_attention_desc_vulkan(out: &mut String, spec: &AttentionSpec)
                          uint kvh = qh / gqa;\n\
                          uint q_off = (t * pc.n_q + qh) * pc.head_dim;\n\
                          for (uint d = tid; d < pc.head_dim; d += 128u) s_q[d] = bf16_to_f32(q[q_off + d]);\n\
-                         barrier();\n\
+                         memoryBarrierShared(); barrier();\n\
                          uint q_pos = {pos_expr};\n\
                          uint start_pos = (pc.window > 0u && q_pos + 1u > pc.window) ? (q_pos + 1u - pc.window) : 0u;\n\
                          uint end_pos = q_pos + 1u;\n\
@@ -1312,8 +1312,8 @@ pub(crate) fn emit_attention_desc_vulkan(out: &mut String, spec: &AttentionSpec)
                              if (tid < pc.head_dim) dot_p = fma(s_q[tid], bf16_to_f32(kv_k[kv_off + tid]), dot_p);\n\
                              if (tid + 128u < pc.head_dim) dot_p = fma(s_q[tid + 128u], bf16_to_f32(kv_k[kv_off + tid + 128u]), dot_p);\n\
                              s_red[tid] = dot_p;\n\
-                             barrier();\n\
-                             for (uint s = 64u; s > 0u; s >>= 1u) {{ if (tid < s) s_red[tid] += s_red[tid + s]; barrier(); }}\n\
+                             memoryBarrierShared(); barrier();\n\
+                             for (uint s = 64u; s > 0u; s >>= 1u) {{ if (tid < s) s_red[tid] += s_red[tid + s]; memoryBarrierShared(); barrier(); }}\n\
                              float sc = s_red[0] * pc.scale;\n\
                              float m_new = max(m_run, sc);\n\
                              float alpha = (l_run > 0.0) ? exp(m_run - m_new) : 0.0;\n\
@@ -1424,7 +1424,7 @@ pub(crate) fn emit_moe_desc_vulkan(out: &mut String, spec: &MoeSpec) -> [u32; 3]
                              s_keys[e] = (pc.bias_on_logits != 0u) ? (l + b) : (sc + b);\n\
                              s_used[e] = 0u;\n\
                          }}\n\
-                         barrier();\n\
+                         memoryBarrierShared(); barrier();\n\
                          if (tid == 0u) {{\n\
                              float w_sum = 0.0;\n\
                              for (uint k = 0u; k < pc.topk; ++k) {{\n\
@@ -1471,7 +1471,7 @@ pub(crate) fn emit_moe_desc_vulkan(out: &mut String, spec: &MoeSpec) -> [u32; 3]
                              s_probs[e] = bf16_to_f32(logits[base + e]);\n\
                              s_used[e] = 0u;\n\
                          }}\n\
-                         barrier();\n\
+                         memoryBarrierShared(); barrier();\n\
                          if (tid == 0u) {{\n\
                              float max_v = -3.402823466e38;\n\
                              for (uint e = 0u; e < ne; ++e) max_v = max(max_v, s_probs[e]);\n\

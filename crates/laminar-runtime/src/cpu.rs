@@ -37,6 +37,7 @@ impl CompiledCpuKernel {
 pub struct CpuSimdRuntime {
     cache: KernelCache,
     arch: TargetArch,
+    sanitize: bool,
 }
 
 impl CpuSimdRuntime {
@@ -48,13 +49,29 @@ impl CpuSimdRuntime {
         } else {
             TargetArch::CpuAvx2
         };
-        Self { cache, arch }
+        Self {
+            cache,
+            arch,
+            sanitize: false,
+        }
     }
 
     /// Creates a CPU SIMD runtime targeting an explicit [`TargetArch`].
     #[must_use]
     pub const fn with_arch(cache: KernelCache, arch: TargetArch) -> Self {
-        Self { cache, arch }
+        Self {
+            cache,
+            arch,
+            sanitize: false,
+        }
+    }
+
+    /// Enables or disables AddressSanitizer + UndefinedBehaviorSanitizer instrumentation
+    /// (`-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all`).
+    #[must_use]
+    pub const fn with_sanitize(mut self, sanitize: bool) -> Self {
+        self.sanitize = sanitize;
+        self
     }
 
     /// Emits, compiles (with disk caching), and loads `program` in-process.
@@ -79,12 +96,16 @@ impl CpuSimdRuntime {
             TargetArch::CpuAvx512 => "cpu_avx512",
             _ => "cpu_avx2",
         };
-        // Include compile flags in the cache key so ISA/OpenMP changes never alias stale objects.
-        let mut cache_key = String::with_capacity(emitted.source.len() + 128);
+        // Include compile flags and sanitizer mode in the cache key so ISA/OpenMP/ASan changes
+        // never alias stale objects.
+        let mut cache_key = String::with_capacity(emitted.source.len() + 160);
         cache_key.push_str("// flags: ");
         for flag in &emitted.compile_flags {
             cache_key.push_str(flag);
             cache_key.push(' ');
+        }
+        if self.sanitize {
+            cache_key.push_str("\n// sanitize: asan+ubsan");
         }
         cache_key.push('\n');
         cache_key.push_str(&emitted.source);
@@ -100,7 +121,20 @@ impl CpuSimdRuntime {
             let out_tmp = lib_path.with_extension(format!("tmp.{pid}.{ext}"));
             fs::write(&cpp_tmp, &emitted.source)?;
             let mut cmd = Command::new(compiler);
-            cmd.args(["-std=c++20", "-O3", "-shared", "-fPIC"]);
+            if self.sanitize {
+                cmd.args([
+                    "-std=c++20",
+                    "-O2",
+                    "-g",
+                    "-shared",
+                    "-fPIC",
+                    "-fsanitize=address,undefined",
+                    "-fno-omit-frame-pointer",
+                    "-fno-sanitize-recover=all",
+                ]);
+            } else {
+                cmd.args(["-std=c++20", "-O3", "-shared", "-fPIC"]);
+            }
             let mut has_march_or_mcpu = false;
             for flag in &emitted.compile_flags {
                 if flag.starts_with("-march=") || flag.starts_with("-mcpu=") {

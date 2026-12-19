@@ -48,7 +48,7 @@ inline void qk_norm_rope_kv_append_bf16_impl(
     threadgroup float* s_sg
 ) {
     uint half_d = head_dim >> 1u;
-    if (tid >= half_d) return;
+    bool active = (tid < half_d);
 
     bool is_q = (h_idx < n_q);
     uint h = is_q ? h_idx : (h_idx - n_q);
@@ -56,12 +56,13 @@ inline void qk_norm_rope_kv_append_bf16_impl(
         ? (q + (ulong(row_idx) * ulong(n_q) + ulong(h)) * ulong(head_dim))
         : (k + (ulong(row_idx) * ulong(n_kv) + ulong(h)) * ulong(head_dim));
 
-    float x0 = float(vec[tid]);
-    float x1 = float(vec[tid + half_d]);
+    float x0 = active ? float(vec[tid]) : 0.0f;
+    float x1 = active ? float(vec[tid + half_d]) : 0.0f;
 
     float ss = simd_sum(x0 * x0 + x1 * x1);
     if ((tid & 31u) == 0u) s_sg[tid >> 5u] = ss;
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!active) return;
     float inv = rsqrt((s_sg[0] + s_sg[1]) / float(head_dim) + eps);
     x0 *= inv;
     x1 *= inv;
@@ -111,25 +112,28 @@ inline void qk_norm_kv_append_nvfp4_impl(
     threadgroup float* s_buf,
     threadgroup float* s_vbuf
 ) {
+    bool active = (tid < head_dim);
     bool is_q = (h_idx < n_q);
     uint h = is_q ? h_idx : (h_idx - n_q);
     device bfloat* vec = is_q
         ? (q + (ulong(row_idx) * ulong(n_q) + ulong(h)) * ulong(head_dim))
         : (k + (ulong(row_idx) * ulong(n_kv) + ulong(h)) * ulong(head_dim));
 
-    float raw = float(vec[tid]);
+    float raw = active ? float(vec[tid]) : 0.0f;
     float ss = simd_sum(raw * raw);
     if ((tid & 31u) == 0u) s_sg[tid >> 5u] = ss;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float inv = rsqrt((s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3]) / float(head_dim) + eps);
     float normed = raw * inv;
-    vec[tid] = bfloat(normed);
+    if (active) vec[tid] = bfloat(normed);
 
     if (is_q) return;
 
-    s_buf[tid] = normed;
-    ulong v_off = (ulong(row_idx) * ulong(n_kv) + ulong(h)) * ulong(head_dim);
-    s_vbuf[tid] = float(v[v_off + tid]);
+    if (tid < 128u) {
+        s_buf[tid] = active ? normed : 0.0f;
+        ulong v_off = (ulong(row_idx) * ulong(n_kv) + ulong(h)) * ulong(head_dim);
+        s_vbuf[tid] = active ? float(v[v_off + tid]) : 0.0f;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     ulong slot_h = tok_idx * ulong(n_kv) + ulong(h);
@@ -529,7 +533,7 @@ pub fn emit_attention_desc_metal(
                         out,
                         "    uint h_idx = tgid.x;\n\
                              uint b = tgid.y;\n\
-                             if (b >= p.batch || h_idx >= p.n_q + p.n_kv || tid >= p.head_dim) return;\n\
+                             if (b >= p.batch || h_idx >= p.n_q + p.n_kv) return;\n\
                              threadgroup float s_sg[4];\n\
                              threadgroup float s_buf[128];\n\
                              threadgroup float s_vbuf[128];\n\
@@ -545,7 +549,7 @@ pub fn emit_attention_desc_metal(
                         out,
                         "    uint h_idx = tgid.x;\n\
                              uint t = tgid.y;\n\
-                             if (t >= p.n_toks || h_idx >= p.n_q + p.n_kv || tid >= p.head_dim) return;\n\
+                             if (t >= p.n_toks || h_idx >= p.n_q + p.n_kv) return;\n\
                              threadgroup float s_sg[4];\n\
                              threadgroup float s_buf[128];\n\
                              threadgroup float s_vbuf[128];\n\
@@ -647,7 +651,8 @@ pub fn emit_attention_desc_metal(
                 "    uint h_idx = tgid.x;\n\
                      uint row = tgid.y;\n\
                      uint half_d = p.head_dim >> 1u;\n\
-                     if (row >= {row_lim} || h_idx >= p.n_q + p.n_kv || tid >= half_d) return;\n\
+                     if (row >= {row_lim} || h_idx >= p.n_q + p.n_kv) return;\n\
+                     bool active = (tid < half_d);\n\
                      threadgroup float s_sg[2];\n\
                      bool is_q = (h_idx < p.n_q);\n\
                      uint h = is_q ? h_idx : (h_idx - p.n_q);\n\
@@ -655,9 +660,10 @@ pub fn emit_attention_desc_metal(
                          ? (q + (ulong(row) * ulong(p.n_q) + ulong(h)) * ulong(p.head_dim))\n\
                          : (k + (ulong(row) * ulong(p.n_kv) + ulong(h)) * ulong(p.head_dim));\n\
                      uint i0 = {idx0}, i1 = {idx1};\n\
-                     float x0 = float(vec[i0]);\n\
-                     float x1 = float(vec[i1]);\n\
+                     float x0 = active ? float(vec[i0]) : 0.0f;\n\
+                     float x1 = active ? float(vec[i1]) : 0.0f;\n\
                  {norm_block}\
+                     if (!active) return;\n\
                      uint pos = {pos_expr};\n\
                      if (p.use_rope != 0u) {{\n\
                          float freq = float(pos) / pow(p.rope_theta, float(2u * tid) / float(p.head_dim));\n\
@@ -1098,20 +1104,22 @@ pub fn emit_attention_desc_metal(
                 "    uint h_idx = tgid.x;\n\
                      uint t = tgid.y;\n\
                      uint half_d = p.head_dim >> 1u;\n\
-                     if (t >= p.n_toks || tid >= half_d) return;\n\
+                     if (t >= p.n_toks) return;\n\
                      bool is_q = (p.do_q != 0u) && (h_idx < p.n_q);\n\
                      if (!is_q && ((p.do_q != 0u) ? (h_idx >= p.n_q + p.n_kv) : (h_idx >= p.n_kv))) return;\n\
+                     bool active = (tid < half_d);\n\
                      uint h = is_q ? h_idx : ((p.do_q != 0u) ? (h_idx - p.n_q) : h_idx);\n\
                      device bfloat* vec = is_q\n\
                          ? (q + (ulong(t) * ulong(p.n_q) + ulong(h)) * ulong(p.head_dim))\n\
                          : (k + (ulong(t) * ulong(p.n_kv) + ulong(h)) * ulong(p.head_dim));\n\
                      device const bfloat* nw = is_q ? q_norm_w : k_norm_w;\n\
-                     float x0 = float(vec[tid]);\n\
-                     float x1 = float(vec[tid + half_d]);\n\
+                     float x0 = active ? float(vec[tid]) : 0.0f;\n\
+                     float x1 = active ? float(vec[tid + half_d]) : 0.0f;\n\
                      threadgroup float s_sg[2];\n\
                      float ss = simd_sum(x0 * x0 + x1 * x1);\n\
                      if ((tid & 31u) == 0u) s_sg[tid >> 5u] = ss;\n\
                      threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     if (!active) return;\n\
                      float inv = rsqrt((s_sg[0] + s_sg[1]) / float(p.head_dim) + p.eps);\n\
                      x0 = x0 * inv * float(nw[tid]);\n\
                      x1 = x1 * inv * float(nw[tid + half_d]);\n\

@@ -11,6 +11,7 @@ pub mod attention_ir;
 pub mod builder;
 pub mod canonical;
 pub mod codec;
+pub mod codec_proofs;
 pub mod contract_ir;
 pub mod cpu_microkernels;
 pub mod cuda_modules;
@@ -43,6 +44,7 @@ mod lower_tiled_gemm_metal_nvfp4;
 pub mod lower_utility_cuda;
 pub mod lower_utility_metal;
 pub mod lower_vulkan;
+pub mod lowered_verifier;
 pub mod manifest;
 pub mod memory_model;
 pub mod moe_ir;
@@ -79,6 +81,12 @@ pub use canonical::{
     emit_canonical_decoder_vulkan_shaders, select_canonical_decoder_programs,
 };
 pub use codec::{CompanionNaming, CudaCodecTier, FormatCodec};
+pub use codec_proofs::{
+    Fp4PackProofSummary, Fp4ScalePairProofSummary, SwaRingProofSummary, e2m1_nibble_to_f16_bits,
+    e2m1_u16_to_h4_bits, e4m3_to_f32_alu, prove_bf16_exhaustive, prove_fp4_e2m1_all_u16_packs,
+    prove_fp4_e2m1_x_e4m3_all_pairs, prove_fp8_e4m3_exhaustive, prove_fp16_exhaustive,
+    prove_swa_ring_buffer_exhaustive,
+};
 pub use contract_ir::{AbsVqVariant, ContractGeometry, ContractSpec};
 pub use cpu_microkernels::{CpuMmaShape, cpu_mma_shape, resolve_cpu_mma};
 pub use cuda_modules::{STDLIB_CUDA_MODULES, emit_cuda_stdlib_module};
@@ -93,10 +101,16 @@ pub use lower_level_zero::{
     level_zero_conv2d_fsv16_tile, level_zero_tile_program_dispatch,
 };
 pub use lower_metal::emit_metal_bundle;
+pub use lowered_verifier::{
+    LoweredBackend, LoweredHazard, LoweredHazardKind, LoweredVerificationReport,
+    verify_emitted_kernel, verify_lowered_source, verify_program_lowered,
+};
 pub use manifest::{DispatchKey, LaminarManifest, ManifestEntry, sha256_hex};
 pub use memory_model::{
-    AccessKind, AccessScope, CtaMemoryModel, HazardKind, MemoryRace, SharedAccess, SharedRegion,
-    SyncOp, verify_program_memory_model,
+    AccessKind, AccessScope, BackendMemoryModel, BackendMemorySpec, BackendMemoryViolation,
+    BackendSyncOp, BackendSyncRule, BackendViolationKind, BarrierScope, CtaMemoryModel, HazardKind,
+    MemoryProxy, MemoryRace, MemorySpace, MetalMemFlags, SharedAccess, SharedRegion, SyncOp,
+    VulkanMemoryBarrier, verify_program_memory_model,
 };
 pub use moe_ir::{MoeActivation, MoeBatchMode, MoeOp, MoeRouterMode, MoeSpec, MoeWeightEnc};
 pub use presets::{PRESET_NAMES, all_presets, preset_by_name};

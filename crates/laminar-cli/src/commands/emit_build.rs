@@ -183,10 +183,24 @@ pub(crate) fn run_emit(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn run_check(
     stdlib: &KernelStdlib,
     specs: &[String],
     arch: Option<TargetArch>,
+) -> anyhow::Result<()> {
+    run_check_with_options(stdlib, specs, arch, false)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Handles parsing, typechecking, structural/arch validation, post-lowering verification, and graph planning."
+)]
+pub(crate) fn run_check_with_options(
+    stdlib: &KernelStdlib,
+    specs: &[String],
+    arch: Option<TargetArch>,
+    verify_lowered: bool,
 ) -> anyhow::Result<()> {
     let file_paths: Vec<PathBuf> = specs
         .iter()
@@ -254,6 +268,46 @@ pub(crate) fn run_check(
                     program.schedule.pdl.enabled,
                     smem,
                 );
+            }
+            if verify_lowered {
+                let target_arches: Vec<TargetArch> = match arch {
+                    Some(a) => vec![a],
+                    None => vec![
+                        TargetArch::CudaSm120a,
+                        TargetArch::Metal,
+                        TargetArch::VulkanCoopMat,
+                        TargetArch::CpuNeon,
+                    ],
+                };
+                for target_arch in target_arches {
+                    let emitted = match program.adapted_for(target_arch).emit(target_arch) {
+                        Ok(e) => e,
+                        Err(_) if arch.is_none() => continue,
+                        Err(err) => return Err(err),
+                    };
+                    let rep = laminar_core::dsl::verify_emitted_kernel(&emitted);
+                    if !rep.passed {
+                        let details: Vec<String> = rep
+                            .hazards
+                            .iter()
+                            .map(|h| {
+                                format!(
+                                    "  line {} [{:?}]: {} (`{}`)",
+                                    h.line, h.kind, h.message, h.snippet
+                                )
+                            })
+                            .collect();
+                        bail!(
+                            "post-lowering verification failed for kernel `{}` on {target_arch}:\n{}",
+                            program.name,
+                            details.join("\n")
+                        );
+                    }
+                    println!(
+                        "ok: lowered {} ({target_arch}, 0 static hazards)",
+                        program.name
+                    );
+                }
             }
         }
 

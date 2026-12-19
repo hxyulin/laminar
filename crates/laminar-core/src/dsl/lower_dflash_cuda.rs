@@ -203,15 +203,20 @@ pub fn emit_dflash_desc_cuda(
                      const uint32_t p_idx = blockIdx.x;\n\
                      const uint32_t e = blockIdx.y;\n\
                      const uint32_t tid = threadIdx.x;\n\
-                     if (e >= n_slots || p_idx >= top_k || tid >= rank) return;\n\
+                     if (e >= n_slots || p_idx >= top_k) return;\n\
                      if (e == 0u && p_idx > 0u) return;\n\
+                     const bool active = (tid < rank);\n\
                      const uint32_t pred_tok = (e == 0u) ? anchor_tok : cand_ids[(e - 1u) * top_k + p_idx];\n\
-                     const float ph = __bfloat162float(pred_cb[static_cast<uint64_t>(pred_tok) * static_cast<uint64_t>(rank) + tid])\n\
-                                    * __bfloat162float(h_proj[static_cast<uint64_t>(e) * static_cast<uint64_t>(rank) + tid]);\n\
+                     const float ph = active\n\
+                         ? (__bfloat162float(pred_cb[static_cast<uint64_t>(pred_tok) * static_cast<uint64_t>(rank) + tid])\n\
+                            * __bfloat162float(h_proj[static_cast<uint64_t>(e) * static_cast<uint64_t>(rank) + tid]))\n\
+                         : 0.0f;\n\
                      __shared__ float s_w[8];\n\
                      for (uint32_t c = 0u; c < top_k; ++c) {{\n\
                          const uint32_t succ_tok = cand_ids[e * top_k + c];\n\
-                         const float sv = __bfloat162float(succ_cb[static_cast<uint64_t>(succ_tok) * static_cast<uint64_t>(rank) + tid]);\n\
+                         const float sv = active\n\
+                             ? __bfloat162float(succ_cb[static_cast<uint64_t>(succ_tok) * static_cast<uint64_t>(rank) + tid])\n\
+                             : 0.0f;\n\
                          float dot = siphon_dsl::warp_sum_f32(ph * sv);\n\
                          if ((tid & 31u) == 0u) s_w[tid >> 5u] = dot;\n\
                          __syncthreads();\n\

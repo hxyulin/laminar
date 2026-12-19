@@ -246,6 +246,12 @@ pub struct VerifyConfig {
     pub suite: VerifySuiteFilter,
     /// Include extended `ScaleRescaleStress` + `PartialTileAndRingWrap` stress contracts.
     pub stress: bool,
+    /// Enable backend hardware/memory sanitizers:
+    /// - CPU: `-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all`
+    /// - Metal: `MTL_SHADER_VALIDATION=1`
+    /// - CUDA: `compute-sanitizer --tool memcheck --error-exitcode 1`
+    /// - Vulkan: `VK_LAYER_KHRONOS_validation`
+    pub sanitize: bool,
     /// Guard canary tail bytes appended after every GPU buffer (default 4 KiB).
     pub guard_canary_bytes: usize,
     /// CUDA device ordinal when running on CUDA (default `0`).
@@ -262,6 +268,7 @@ impl Default for VerifyConfig {
             target: VerifyTarget::Auto,
             suite: VerifySuiteFilter::All,
             stress: true,
+            sanitize: false,
             guard_canary_bytes: DEFAULT_GUARD_CANARY_BYTES,
             device_ordinal: 0,
             cuda_arch: TargetArch::CudaSm120a,
@@ -307,6 +314,9 @@ pub struct VerifyReport {
     pub target: String,
     /// Live hardware device name.
     pub device_name: String,
+    /// Whether backend sanitizer instrumentation / validation layers were enabled.
+    #[serde(default)]
+    pub sanitized: bool,
     /// Total contracts executed.
     pub total: usize,
     /// Number of passing contracts.
@@ -324,9 +334,10 @@ impl VerifyReport {
     #[must_use]
     pub fn format_table(&self) -> String {
         let mut out = String::new();
+        let sanitize_tag = if self.sanitized { " | sanitize=on" } else { "" };
         let _ = writeln!(
             out,
-            "Laminar Contract Verification | target={} | device={}",
+            "Laminar Contract Verification | target={} | device={}{sanitize_tag}",
             self.target, self.device_name
         );
         let _ = writeln!(
@@ -756,10 +767,16 @@ impl GpuExecutor {
 
         match resolved {
             VerifyTarget::Metal | VerifyTarget::Metal3 => {
+                if cfg.sanitize {
+                    ensure!(
+                        std::env::var("MTL_SHADER_VALIDATION").as_deref() == Ok("1"),
+                        "Metal --sanitize requires MTL_SHADER_VALIDATION=1 to be set before MTLCreateSystemDefaultDevice(); invoke via `laminar verify --target metal --sanitize` or set MTL_SHADER_VALIDATION=1 in the environment"
+                    );
+                }
                 let rt = MetalRuntime::new(&cache)?;
                 let device_name = rt.device_name();
                 let msl = emit_metal_bundle(&programs)?;
-                let (ver, kind, label) = if resolved == VerifyTarget::Metal3 {
+                let (ver, kind, mut label) = if resolved == VerifyTarget::Metal3 {
                     (
                         MetalLanguageVersion::Msl31,
                         ActiveBackendKind::Metal31,
@@ -778,6 +795,9 @@ impl GpuExecutor {
                         "metal-3.1".to_owned(),
                     )
                 };
+                if cfg.sanitize {
+                    label.push_str("+shader-validation");
+                }
                 let lib = rt.compile_library_with_version(&msl, ver)?;
                 Ok(Self::Metal {
                     rt,
@@ -791,7 +811,10 @@ impl GpuExecutor {
                 let rt = CudaRuntime::new(cfg.device_ordinal, cache.clone())?;
                 let cuda_src = emit_cuda_bundle(&programs, cfg.cuda_arch)?;
                 let cubin_path = compile_cubin_cached(&cache, &cuda_src, cfg.cuda_arch)?;
-                let label = format!("{}", cfg.cuda_arch);
+                let mut label = format!("{}", cfg.cuda_arch);
+                if cfg.sanitize {
+                    label.push_str("+memcheck");
+                }
                 let device_name = format!("CUDA GPU #{} ({})", cfg.device_ordinal, cfg.cuda_arch);
                 Ok(Self::Cuda {
                     rt,
@@ -819,7 +842,10 @@ impl GpuExecutor {
                         .with_context(|| format!("create Vulkan pipeline for `{}`", prog.name))?;
                     pipelines.insert(prog.name.clone(), pipe);
                 }
-                let label = format!("vulkan-{}.{}", info.api_version.0, info.api_version.1);
+                let mut label = format!("vulkan-{}.{}", info.api_version.0, info.api_version.1);
+                if cfg.sanitize {
+                    label.push_str("+validation");
+                }
                 let device_name = info.device_name;
                 Ok(Self::Vulkan {
                     rt,
@@ -831,9 +857,12 @@ impl GpuExecutor {
             VerifyTarget::Cpu => {
                 let cpu_arch = detect_host_cpu_arch();
                 let emitted = emit_cpu_bundle("laminar_verify_cpu", &programs, cpu_arch)?;
-                let cpu_rt = CpuSimdRuntime::with_arch(cache, cpu_arch);
+                let cpu_rt = CpuSimdRuntime::with_arch(cache, cpu_arch).with_sanitize(cfg.sanitize);
                 let compiled = cpu_rt.compile_emitted(&emitted)?;
-                let label = format!("{cpu_arch}");
+                let mut label = format!("{cpu_arch}");
+                if cfg.sanitize {
+                    label.push_str("+asan+ubsan");
+                }
                 let device_name = format!(
                     "Host CPU ({}, {})",
                     std::env::consts::ARCH,
@@ -2893,6 +2922,7 @@ pub fn verify_canonical_contracts(cfg: &VerifyConfig) -> anyhow::Result<VerifyRe
     Ok(VerifyReport {
         target,
         device_name,
+        sanitized: cfg.sanitize,
         total,
         passed_count,
         failed_count,

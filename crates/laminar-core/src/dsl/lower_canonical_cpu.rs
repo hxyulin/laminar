@@ -24,7 +24,7 @@ use crate::dsl::{
 pub(crate) const CANONICAL_CPU_SIMD_HELPERS: &str = r"
 namespace laminar_cpu {
 
-static inline const float* e4m3_lut_safe() {
+[[maybe_unused]] static inline const float* e4m3_lut_safe() {
     static const float lut[256] = {
         // Initialized once via C++11 thread-safe magic static lambda below.
         0.0f
@@ -54,11 +54,11 @@ static inline const float* e4m3_lut_safe() {
     return table.v;
 }
 
-static inline float e4m3_decode(uint8_t b) {
+[[maybe_unused]] static inline float e4m3_decode(uint8_t b) {
     return e4m3_lut_safe()[b];
 }
 
-static inline uint8_t f32_to_fp8_e4m3_exact(float v) {
+[[maybe_unused]] static inline uint8_t f32_to_fp8_e4m3_exact(float v) {
     uint32_t sign = std::signbit(v) ? 0x80u : 0u;
     if (std::isnan(v)) return 0x7fu;
     float a = std::min(std::fabs(v), 448.0f);
@@ -95,7 +95,7 @@ static inline uint8_t f32_to_fp8_e4m3_exact(float v) {
     return static_cast<uint8_t>(sign | (static_cast<uint32_t>(exp_biased) << 3) | mant3);
 }
 
-static inline uint8_t f32_to_e2m1_exact(float v) {
+[[maybe_unused]] static inline uint8_t f32_to_e2m1_exact(float v) {
     uint8_t sign = std::signbit(v) ? 8u : 0u;
     float a = std::min(std::fabs(v), 6.0f);
     uint8_t code = (a < 0.25f) ? 0u : (a < 0.75f) ? 1u : (a < 1.25f) ? 2u :
@@ -104,7 +104,7 @@ static inline uint8_t f32_to_e2m1_exact(float v) {
     return static_cast<uint8_t>(sign | code);
 }
 
-static inline void bf16_to_f32_row(const uint16_t* src, float* dst, uint32_t n) {
+[[maybe_unused]] static inline void bf16_to_f32_row(const uint16_t* src, float* dst, uint32_t n) {
     uint32_t i = 0u;
 #if defined(__AVX512F__)
     for (; i + 16u <= n; i += 16u) {
@@ -132,7 +132,7 @@ static inline void bf16_to_f32_row(const uint16_t* src, float* dst, uint32_t n) 
     }
 }
 
-static inline float simd_sum_sq_bf16(const uint16_t* x, uint32_t n) {
+[[maybe_unused]] static inline float simd_sum_sq_bf16(const uint16_t* x, uint32_t n) {
     uint32_t i = 0u;
     float sum = 0.0f;
 #if defined(__AVX512F__)
@@ -172,7 +172,7 @@ static inline float simd_sum_sq_bf16(const uint16_t* x, uint32_t n) {
     return sum;
 }
 
-static inline float simd_dot_f32_bf16(const float* a, const uint16_t* b, uint32_t n) {
+[[maybe_unused]] static inline float simd_dot_f32_bf16(const float* a, const uint16_t* b, uint32_t n) {
     uint32_t i = 0u;
     float sum = 0.0f;
 #if defined(__AVX512F__)
@@ -213,7 +213,7 @@ static inline float simd_dot_f32_bf16(const float* a, const uint16_t* b, uint32_
     return sum;
 }
 
-static inline float simd_dot_bf16_bf16(const uint16_t* a, const uint16_t* b, uint32_t n) {
+[[maybe_unused]] static inline float simd_dot_bf16_bf16(const uint16_t* a, const uint16_t* b, uint32_t n) {
     uint32_t i = 0u;
     float sum = 0.0f;
 #if defined(__AVX512F__)
@@ -259,7 +259,7 @@ static inline float simd_dot_bf16_bf16(const uint16_t* a, const uint16_t* b, uin
     return sum;
 }
 
-static inline void simd_axpy_f32_bf16(float* acc, const uint16_t* v, float w, uint32_t n) {
+[[maybe_unused]] static inline void simd_axpy_f32_bf16(float* acc, const uint16_t* v, float w, uint32_t n) {
     uint32_t i = 0u;
 #if defined(__AVX512F__)
     __m512 vw = _mm512_set1_ps(w);
@@ -296,7 +296,7 @@ static inline void simd_axpy_f32_bf16(float* acc, const uint16_t* v, float w, ui
 // AVX-512 uses single-instruction vpermps across kE2m1Lut[16].
 // ARM NEON uses single-instruction vqtbl1q_s8 across 2x-scaled int8 E2M1 LUT.
 // AVX2 uses pshufb across 2x-scaled int8 E2M1 LUT.
-static inline float simd_dot_nvfp4_f32(
+[[maybe_unused]] static inline float simd_dot_nvfp4_f32(
     const float* x_f32,
     const uint8_t* w_u8,
     const uint8_t* sc_u8,
@@ -398,7 +398,7 @@ static inline float simd_dot_nvfp4_f32(
 #endif
 }
 
-static inline float simd_dot_nvfp4_bf16(
+[[maybe_unused]] static inline float simd_dot_nvfp4_bf16(
     const uint16_t* x_bf16,
     const uint8_t* w_u8,
     const uint8_t* sc_u8,
@@ -471,7 +471,7 @@ static inline float simd_dot_nvfp4_bf16(
 #endif
 }
 
-static inline float simd_dot_mxfp4_bf16(
+[[maybe_unused]] static inline float simd_dot_mxfp4_bf16(
     const uint16_t* x_bf16,
     const uint8_t* w_u8,
     const uint8_t* sc_u8,
@@ -494,7 +494,7 @@ static inline float simd_dot_mxfp4_bf16(
     return acc;
 }
 
-static inline void simd_axpy_f32_nvfp4(
+[[maybe_unused]] static inline void simd_axpy_f32_nvfp4(
     float* acc,
     const uint8_t* v_u8,
     const uint8_t* v_sc,
@@ -549,7 +549,7 @@ static inline void simd_axpy_f32_nvfp4(
 #endif
 }
 
-static inline void quantize_nvfp4_unit_head(
+[[maybe_unused]] static inline void quantize_nvfp4_unit_head(
     const float* src,
     uint8_t* dst_u8,
     uint8_t* dst_sc,
@@ -572,7 +572,7 @@ static inline void quantize_nvfp4_unit_head(
     }
 }
 
-static inline void decode_nvfp4_row_f32(
+[[maybe_unused]] static inline void decode_nvfp4_row_f32(
     const uint8_t* u8_row,
     const uint8_t* sc_row,
     float outer,
@@ -593,7 +593,7 @@ static inline void decode_nvfp4_row_f32(
     }
 }
 
-static inline void decode_fp8_row_f32(
+[[maybe_unused]] static inline void decode_fp8_row_f32(
     const uint8_t* fp8_row,
     float row_scale,
     float* dst,

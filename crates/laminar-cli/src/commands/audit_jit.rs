@@ -129,6 +129,12 @@ pub(crate) fn audit_command() -> Command {
                 .help("Print every pre-wait load and every LDL/STL spill PC address"),
         )
         .arg(
+            Arg::new("verify_lowered")
+                .long("verify-lowered")
+                .action(ArgAction::SetTrue)
+                .help("Run post-lowering static source verifier across CUDA/Metal/Vulkan/CPU sources (works offline without nvcc)"),
+        )
+        .arg(
             Arg::new("json")
                 .long("json")
                 .action(ArgAction::SetTrue)
@@ -617,6 +623,84 @@ pub(crate) fn run_jit(
         if let Some(rep) = audit_report {
             print!("{}", rep.format_report(verbose));
         }
+    }
+    Ok(())
+}
+
+/// Runs the offline post-lowering static source verifier (`laminar audit --verify-lowered`).
+pub(crate) fn run_audit_lowered(
+    stdlib: &KernelStdlib,
+    spec: &str,
+    kernel_filter: Option<&str>,
+    json: bool,
+) -> anyhow::Result<()> {
+    use laminar_core::dsl::{
+        LoweredBackend, LoweredVerificationReport, verify_emitted_kernel, verify_lowered_source,
+    };
+
+    let path = Path::new(spec);
+    let mut reports: Vec<LoweredVerificationReport> = Vec::new();
+    if path.is_file()
+        && let Some(ext) = path.extension().and_then(|e| e.to_str())
+        && let Some(backend) = LoweredBackend::from_extension(ext)
+    {
+        let src = fs::read_to_string(path)
+            .with_context(|| format!("failed to read source file {}", path.display()))?;
+        let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or(spec);
+        reports.push(verify_lowered_source(backend, name, &src));
+    } else {
+        let programs = load_programs_for_inspect(stdlib, spec, kernel_filter)?;
+        let arches = [
+            TargetArch::CudaSm120a,
+            TargetArch::Metal,
+            TargetArch::VulkanCoopMat,
+            TargetArch::CpuNeon,
+        ];
+        for prog in &programs {
+            for arch in arches {
+                if let Ok(emitted) = prog.adapted_for(arch).emit(arch) {
+                    reports.push(verify_emitted_kernel(&emitted));
+                }
+            }
+        }
+    }
+
+    let failed: Vec<&LoweredVerificationReport> = reports.iter().filter(|r| !r.passed).collect();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&reports)?);
+    } else {
+        for r in &reports {
+            if r.passed {
+                println!(
+                    "PASS [{:?}] {} (0 static hazards)",
+                    r.backend, r.kernel_name
+                );
+            } else {
+                println!(
+                    "FAIL [{:?}] {} ({} hazard(s))",
+                    r.backend,
+                    r.kernel_name,
+                    r.hazards.len()
+                );
+                for h in &r.hazards {
+                    println!(
+                        "  line {} [{:?}]: {} (`{}`)",
+                        h.line, h.kind, h.message, h.snippet
+                    );
+                }
+            }
+        }
+        println!(
+            "Summary: {}/{} lowered kernel targets passed post-lowering verification",
+            reports.len() - failed.len(),
+            reports.len()
+        );
+    }
+    if !failed.is_empty() {
+        bail!(
+            "post-lowering verification failed on {} target(s)",
+            failed.len()
+        );
     }
     Ok(())
 }

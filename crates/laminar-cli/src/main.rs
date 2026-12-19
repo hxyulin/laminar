@@ -13,11 +13,11 @@ use commands::{
     GraphPlanOptions, SolveCliOptions, audit_command, auto_schedule_command, autotune_command,
     compile_graph_command, compile_model_command, coopt_command, doctor_command,
     eval_graph_command, graph_command, inspect_command, jit_command, load_stdlib, manifest_command,
-    recipes_command, run_audit, run_auto_schedule, run_autotune, run_bindgen, run_build, run_check,
-    run_compile_graph, run_compile_model, run_coopt, run_doctor, run_emit, run_eval_graph,
-    run_export_stdlib, run_fmt, run_graph, run_inspect, run_jit, run_list, run_manifest,
-    run_recipes, run_solve, run_targets, run_verify, solve_command, stdlib_arg, targets_command,
-    verify_command,
+    recipes_command, run_audit, run_audit_lowered, run_auto_schedule, run_autotune, run_bindgen,
+    run_build, run_check_with_options, run_compile_graph, run_compile_model, run_coopt, run_doctor,
+    run_emit, run_eval_graph, run_export_stdlib, run_fmt, run_graph, run_inspect, run_jit,
+    run_list, run_manifest, run_recipes, run_solve, run_targets, run_verify, solve_command,
+    stdlib_arg, targets_command, verify_command,
 };
 
 #[expect(
@@ -109,6 +109,12 @@ fn command() -> Command {
                         .value_name("ARCH")
                         .value_parser(value_parser!(TargetArch))
                         .help("Optional target architecture to validate hardware invariants against"),
+                )
+                .arg(
+                    Arg::new("verify_lowered")
+                        .long("verify-lowered")
+                        .action(ArgAction::SetTrue)
+                        .help("Additionally lower each kernel and run the post-lowering static source verifier across supported backends"),
                 )
                 .arg(stdlib_arg()),
             Command::new("fmt")
@@ -353,7 +359,9 @@ fn main() -> ExitCode {
                 .expect("at least one spec is required")
                 .collect();
             let arch = sub_m.remove_one::<TargetArch>("arch");
-            load_stdlib(stdlib_dir.as_deref()).and_then(|stdlib| run_check(&stdlib, &specs, arch))
+            let verify_lowered = sub_m.get_flag("verify_lowered");
+            load_stdlib(stdlib_dir.as_deref())
+                .and_then(|stdlib| run_check_with_options(&stdlib, &specs, arch, verify_lowered))
         }
         "fmt" => {
             let files: Vec<PathBuf> = sub_m
@@ -729,19 +737,25 @@ fn main() -> ExitCode {
             }
             policy.read_only_params.extend(extra_ro);
 
-            load_stdlib(stdlib_dir.as_deref()).and_then(|stdlib| {
-                run_audit(
-                    &stdlib,
-                    &spec,
-                    &target,
-                    kernel.as_deref(),
-                    &includes,
-                    &policy,
-                    audit_config.as_ref(),
-                    verbose,
-                    json,
-                )
-            })
+            let verify_lowered = sub_m.get_flag("verify_lowered");
+            if verify_lowered {
+                load_stdlib(stdlib_dir.as_deref())
+                    .and_then(|stdlib| run_audit_lowered(&stdlib, &spec, kernel.as_deref(), json))
+            } else {
+                load_stdlib(stdlib_dir.as_deref()).and_then(|stdlib| {
+                    run_audit(
+                        &stdlib,
+                        &spec,
+                        &target,
+                        kernel.as_deref(),
+                        &includes,
+                        &policy,
+                        audit_config.as_ref(),
+                        verbose,
+                        json,
+                    )
+                })
+            }
         }
         "jit" => {
             let stdlib_dir = sub_m.remove_one::<PathBuf>("stdlib");
@@ -920,6 +934,7 @@ fn main() -> ExitCode {
                 .remove_one::<String>("suite")
                 .unwrap_or_else(|| "all".to_owned());
             let stress = sub_m.get_flag("stress");
+            let sanitize = sub_m.get_flag("sanitize");
             let guard_bytes = sub_m.remove_one::<usize>("guard_bytes").unwrap_or(4096);
             let device = sub_m.remove_one::<i32>("device").unwrap_or(0);
             let cuda_arch = sub_m
@@ -934,6 +949,7 @@ fn main() -> ExitCode {
                 &target,
                 &suite,
                 stress,
+                sanitize,
                 guard_bytes,
                 device,
                 cuda_arch,
@@ -958,7 +974,7 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::commands::load_program;
+    use crate::commands::{load_program, run_check};
     use laminar_core::dsl::{KernelStdlib, LaminarManifest};
 
     #[test]

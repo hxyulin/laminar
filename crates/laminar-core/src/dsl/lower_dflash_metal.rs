@@ -170,15 +170,20 @@ pub fn emit_dflash_desc_metal(out: &mut String, sym: &str, spec: &DflashSpec) ->
                  ) {{\n\
                      uint p_idx = tgid.x;\n\
                      uint e = tgid.y;\n\
-                     if (e >= p.n_slots || p_idx >= p.top_k || tid >= p.rank) return;\n\
+                     if (e >= p.n_slots || p_idx >= p.top_k) return;\n\
                      if (e == 0u && p_idx > 0u) return;\n\
+                     bool active = (tid < p.rank);\n\
                      uint pred_tok = (e == 0u) ? p.anchor_tok : cand_ids[(e - 1u) * p.top_k + p_idx];\n\
-                     float ph = float(pred_cb[ulong(pred_tok) * ulong(p.rank) + tid])\n\
-                              * float(h_proj[ulong(e) * ulong(p.rank) + tid]);\n\
+                     float ph = active\n\
+                         ? (float(pred_cb[ulong(pred_tok) * ulong(p.rank) + tid])\n\
+                            * float(h_proj[ulong(e) * ulong(p.rank) + tid]))\n\
+                         : 0.0f;\n\
                      threadgroup float s_sg[8];\n\
                      for (uint c = 0u; c < p.top_k; ++c) {{\n\
                          uint succ_tok = cand_ids[e * p.top_k + c];\n\
-                         float sv = float(succ_cb[ulong(succ_tok) * ulong(p.rank) + tid]);\n\
+                         float sv = active\n\
+                             ? float(succ_cb[ulong(succ_tok) * ulong(p.rank) + tid])\n\
+                             : 0.0f;\n\
                          float dot = simd_sum(ph * sv);\n\
                          if ((tid & 31u) == 0u) s_sg[tid >> 5u] = dot;\n\
                          threadgroup_barrier(mem_flags::mem_threadgroup);\n\

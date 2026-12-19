@@ -23,11 +23,13 @@ pub(crate) mod graph_solve;
 pub(crate) mod inspect_manifest;
 pub(crate) mod verify;
 
-pub(crate) use audit_jit::{audit_command, jit_command, run_audit, run_jit};
+pub(crate) use audit_jit::{audit_command, jit_command, run_audit, run_audit_lowered, run_jit};
 pub(crate) use autotune::{autotune_command, run_autotune};
+#[cfg(test)]
+pub(crate) use emit_build::run_check;
 pub(crate) use emit_build::{
-    recipes_command, run_bindgen, run_build, run_check, run_emit, run_export_stdlib, run_fmt,
-    run_list, run_recipes,
+    recipes_command, run_bindgen, run_build, run_check_with_options, run_emit, run_export_stdlib,
+    run_fmt, run_list, run_recipes,
 };
 pub(crate) use graph_solve::{
     GraphPlanOptions, SolveCliOptions, auto_schedule_command, compile_graph_command,

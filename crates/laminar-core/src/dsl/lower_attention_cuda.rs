@@ -177,7 +177,7 @@ __device__ __forceinline__ void qk_norm_rope_kv_append_bf16_impl(
 ) {
     const uint32_t tid = threadIdx.x;
     const uint32_t half_d = head_dim >> 1u;
-    if (tid >= half_d) return;
+    const bool active = (tid < half_d);
 
     const bool is_q = (h_idx < n_q);
     const uint32_t h = is_q ? h_idx : (h_idx - n_q);
@@ -185,13 +185,14 @@ __device__ __forceinline__ void qk_norm_rope_kv_append_bf16_impl(
         ? (q + (static_cast<uint64_t>(row_idx) * static_cast<uint64_t>(n_q) + h) * static_cast<uint64_t>(head_dim))
         : (k + (static_cast<uint64_t>(row_idx) * static_cast<uint64_t>(n_kv) + h) * static_cast<uint64_t>(head_dim));
 
-    float x0 = __bfloat162float(vec[tid]);
-    float x1 = __bfloat162float(vec[tid + half_d]);
+    float x0 = active ? __bfloat162float(vec[tid]) : 0.0f;
+    float x1 = active ? __bfloat162float(vec[tid + half_d]) : 0.0f;
 
     float ss = x0 * x0 + x1 * x1;
     ss = siphon_dsl::warp_sum_f32(ss);
     if ((tid & 31u) == 0u) s_w[tid >> 5u] = ss;
     __syncthreads();
+    if (!active) return;
     const float inv = rsqrtf((s_w[0] + s_w[1]) / static_cast<float>(head_dim) + eps);
     x0 *= inv;
     x1 *= inv;
@@ -1018,7 +1019,8 @@ pub fn emit_attention_desc_cuda(
                      const uint32_t row = blockIdx.y;\n\
                      const uint32_t tid = threadIdx.x;\n\
                      const uint32_t half_d = head_dim >> 1u;\n\
-                     if (row >= {row_lim} || h_idx >= n_q + n_kv || tid >= half_d) return;\n\
+                     if (row >= {row_lim} || h_idx >= n_q + n_kv) return;\n\
+                     const bool active = (tid < half_d);\n\
                      __shared__ float s_w[2];\n\
                      const bool is_q = (h_idx < n_q);\n\
                      const uint32_t h = is_q ? h_idx : (h_idx - n_q);\n\
@@ -1027,9 +1029,10 @@ pub fn emit_attention_desc_cuda(
                          : (k + (static_cast<uint64_t>(row) * static_cast<uint64_t>(n_kv) + h) * static_cast<uint64_t>(head_dim));\n\
                      const uint32_t i0 = {idx0};\n\
                      const uint32_t i1 = {idx1};\n\
-                     float x0 = __bfloat162float(vec[i0]);\n\
-                     float x1 = __bfloat162float(vec[i1]);\n\
+                     float x0 = active ? __bfloat162float(vec[i0]) : 0.0f;\n\
+                     float x1 = active ? __bfloat162float(vec[i1]) : 0.0f;\n\
                  {norm_block}\
+                     if (!active) return;\n\
                      const uint32_t pos = {pos_expr};\n\
                      if (use_rope != 0u) {{\n\
                          const float freq = static_cast<float>(pos) / powf(rope_theta, static_cast<float>(2u * tid) / static_cast<float>(head_dim));\n\
@@ -1514,20 +1517,22 @@ pub fn emit_attention_desc_cuda(
                      const uint32_t t = blockIdx.y;\n\
                      const uint32_t tid = threadIdx.x;\n\
                      const uint32_t half_d = head_dim >> 1u;\n\
-                     if (t >= n_toks || tid >= half_d) return;\n\
+                     if (t >= n_toks) return;\n\
                      const bool is_q = (do_q != 0u) && (h_idx < n_q);\n\
                      if (!is_q && ((do_q != 0u) ? (h_idx >= n_q + n_kv) : (h_idx >= n_kv))) return;\n\
+                     const bool active = (tid < half_d);\n\
                      const uint32_t h = is_q ? h_idx : ((do_q != 0u) ? (h_idx - n_q) : h_idx);\n\
                      __nv_bfloat16* vec = is_q\n\
                          ? (q + (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_q) + h) * static_cast<uint64_t>(head_dim))\n\
                          : (k + (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_kv) + h) * static_cast<uint64_t>(head_dim));\n\
                      const __nv_bfloat16* nw = is_q ? q_norm_w : k_norm_w;\n\
-                     float x0 = __bfloat162float(vec[tid]);\n\
-                     float x1 = __bfloat162float(vec[tid + half_d]);\n\
+                     float x0 = active ? __bfloat162float(vec[tid]) : 0.0f;\n\
+                     float x1 = active ? __bfloat162float(vec[tid + half_d]) : 0.0f;\n\
                      __shared__ float s_w[2];\n\
                      float ss = siphon_dsl::warp_sum_f32(x0 * x0 + x1 * x1);\n\
                      if ((tid & 31u) == 0u) s_w[tid >> 5u] = ss;\n\
                      __syncthreads();\n\
+                     if (!active) return;\n\
                      const float inv = rsqrtf((s_w[0] + s_w[1]) / static_cast<float>(head_dim) + eps);\n\
                      x0 = x0 * inv * __bfloat162float(nw[tid]);\n\
                      x1 = x1 * inv * __bfloat162float(nw[tid + half_d]);\n\

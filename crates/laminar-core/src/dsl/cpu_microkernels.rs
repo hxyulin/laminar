@@ -101,7 +101,7 @@ pub const fn cpu_mma_shape(mma: MmaInst) -> CpuMmaShape {
 ///
 /// Embedded by both [`crate::dsl::lower_cpu`] and [`crate::dsl::vision_cpu`] so there is a single
 /// source of truth for hybrid P-core / E-core discovery and tail-cutoff work stealing.
-pub const CPU_HYBRID_CORE_PRIMITIVES_CPP: &str = r#"static inline void cpu_relax() {
+pub const CPU_HYBRID_CORE_PRIMITIVES_CPP: &str = r#"[[maybe_unused]] static inline void cpu_relax() {
 #if defined(__x86_64__) || defined(_M_X64)
     _mm_pause();
 #elif defined(__aarch64__) || defined(__ARM_NEON)
@@ -215,7 +215,7 @@ struct RowSliceGuard {
 };
 
 template <typename Fn>
-static inline void parallel_for_hybrid(
+[[maybe_unused]] static inline void parallel_for_hybrid(
     const HybridTaskCtx& ctx,
     int32_t total_tiles,
     int32_t p_chunk,
@@ -742,7 +742,7 @@ static KernelHybridPool& get_kernel_hybrid_pool() {
 /// Portable horizontal sum + FMA dot product (`hsum256_ps` + `simd_dot_f32`) shared across
 /// [`crate::dsl::lower_cpu`] and [`crate::dsl::vision_cpu`].
 pub const CPU_SIMD_DOT_CPP: &str = r"#if defined(__AVX2__)
-static inline float hsum256_ps(__m256 v) {
+[[maybe_unused]] static inline float hsum256_ps(__m256 v) {
     __m128 lo = _mm256_castps256_ps128(v);
     __m128 hi = _mm256_extractf128_ps(v, 1);
     __m128 s = _mm_add_ps(lo, hi);
@@ -752,7 +752,7 @@ static inline float hsum256_ps(__m256 v) {
 }
 #endif
 
-static inline float simd_dot_u8_f32(const uint8_t* a, const float* b, int n) {
+[[maybe_unused]] static inline float simd_dot_u8_f32(const uint8_t* a, const float* b, int n) {
 #if defined(__AVX512F__)
     __m512 acc = _mm512_setzero_ps();
     int i = 0;
@@ -801,7 +801,7 @@ static inline float simd_dot_u8_f32(const uint8_t* a, const float* b, int n) {
 #endif
 }
 
-static inline void simd_dot4_u8_f32(
+[[maybe_unused]] static inline void simd_dot4_u8_f32(
     const uint8_t* x0,
     const uint8_t* x1,
     const uint8_t* x2,
@@ -850,7 +850,7 @@ static inline void simd_dot4_u8_f32(
 #endif
 }
 
-static inline float simd_dot_f32(const float* a, const float* b, int n) {
+[[maybe_unused]] static inline float simd_dot_f32(const float* a, const float* b, int n) {
 #if defined(__AVX512F__)
     __m512 acc = _mm512_setzero_ps();
     int i = 0;
@@ -885,7 +885,7 @@ static inline float simd_dot_f32(const float* a, const float* b, int n) {
 #endif
 }
 
-static inline void simd_dot4_f32(
+[[maybe_unused]] static inline void simd_dot4_f32(
     const float* x0,
     const float* x1,
     const float* x2,
@@ -943,7 +943,7 @@ pub(crate) const CPU_MMA_MICROKERNELS_CPP: &str = r#"// ========================
 //   - gemm_micro_vnni_12x8     : AVX-VNNI   Mr=12 x Nr=8 (12 YMM acc, 0-spill inline asm)
 // ============================================================================
 
-static inline void gemv_dot4_f32(
+[[maybe_unused]] static inline void gemv_dot4_f32(
     const float* w0,
     const float* w1,
     const float* w2,
@@ -1036,7 +1036,7 @@ static inline void gemv_dot4_f32(
 
 // CpuAvx2Fma16x4: Mr=4 x Nr=16 FP32 microkernel (8 YMM acc, 2x K-unrolled, zero spills).
 // `a` has row stride `lda`; `b_packed` is contiguous [K, 16]; `c_tile` is [4, 16].
-static inline void gemm_micro_f32_4x16(
+[[maybe_unused]] static inline void gemm_micro_f32_4x16(
     const float* a,
     int lda,
     const float* b_packed,
@@ -1110,7 +1110,7 @@ static inline void gemm_micro_f32_4x16(
 }
 
 // CpuAvx512Fma32x6: Mr=6 x Nr=32 FP32 microkernel (12 ZMM acc, 2x K-unrolled, zero spills).
-static inline void gemm_micro_f32_6x32(
+[[maybe_unused]] static inline void gemm_micro_f32_6x32(
     const float* a,
     int lda,
     const float* b_packed,
@@ -1168,7 +1168,7 @@ static inline void gemm_micro_f32_6x32(
 }
 
 // CpuNeonFma8x4: Mr=4 x Nr=8 FP32 microkernel (8 NEON Q acc, 2x K-unrolled, zero spills).
-static inline void gemm_micro_f32_4x8(
+[[maybe_unused]] static inline void gemm_micro_f32_4x8(
     const float* a,
     int lda,
     const float* b_packed,
@@ -1242,7 +1242,7 @@ struct GemmVnniAsmArgs {
 // CpuAvx2Vnni16x6: zero-spill register-pinned x86_64 AVX-VNNI Mr=6 x Nr=16 (2x kg-unrolled).
 // `a` is [6, lda] u8, `b_packed` is [k_bytes/4, 2, 8, 4] i8 (64 bytes per kg step), `out` is [6, 16] i32.
 [[gnu::always_inline]]
-static inline void gemm_vnni_6x16_asm_impl(const GemmVnniAsmArgs* args) {
+[[maybe_unused]] static inline void gemm_vnni_6x16_asm_impl(const GemmVnniAsmArgs* args) {
     asm volatile(
         "vpxor %%ymm4,  %%ymm4,  %%ymm4\n\t"
         "vpxor %%ymm5,  %%ymm5,  %%ymm5\n\t"
@@ -1359,7 +1359,7 @@ static inline void gemm_vnni_6x16_asm_impl(const GemmVnniAsmArgs* args) {
 
 // CpuAvx2Vnni8x12: zero-spill register-pinned x86_64 AVX-VNNI Mr=12 x Nr=8 exact tail.
 [[gnu::always_inline]]
-static inline void gemm_vnni_12x8_asm_impl(const GemmVnniAsmArgs* args) {
+[[maybe_unused]] static inline void gemm_vnni_12x8_asm_impl(const GemmVnniAsmArgs* args) {
     asm volatile(
         "vpxor %%ymm4,  %%ymm4,  %%ymm4\n\t"
         "vpxor %%ymm5,  %%ymm5,  %%ymm5\n\t"
@@ -1454,7 +1454,7 @@ static inline void gemm_vnni_12x8_asm_impl(const GemmVnniAsmArgs* args) {
 // Portable wrapper for CpuAvx2Vnni16x6 (uses hardware vpdpbusd asm when available, AVX2
 // vpmaddubsw/vpmaddwd or scalar fallback otherwise). `a` is [rm, lda] u8 (padded to k_pad % 4 == 0).
 [[gnu::noinline]]
-LAMINAR_VNNI_TARGET static void gemm_micro_vnni_6x16(
+LAMINAR_VNNI_TARGET [[maybe_unused]] static void gemm_micro_vnni_6x16(
     const uint8_t* a,
     int lda,
     const int8_t* b_packed,
@@ -1528,7 +1528,7 @@ LAMINAR_VNNI_TARGET static void gemm_micro_vnni_6x16(
 
 // Portable wrapper for CpuAvx2Vnni8x12 (`b_packed` stride `b_stride` = 32 bytes for 8-col panels).
 [[gnu::noinline]]
-LAMINAR_VNNI_TARGET static void gemm_micro_vnni_12x8(
+LAMINAR_VNNI_TARGET [[maybe_unused]] static void gemm_micro_vnni_12x8(
     const uint8_t* a,
     int lda,
     const int8_t* b_packed,
@@ -1596,7 +1596,7 @@ LAMINAR_VNNI_TARGET static void gemm_micro_vnni_12x8(
 // `ContractSpec` epilogues so GCC vectorizes arbitrary `.lam` float epilogue DAGs at full 256-bit
 // YMM width without mixed-width `uint8_t*` aliasing stalls.
 [[gnu::always_inline]]
-static inline void store_f32x16_to_u8(const float* __restrict__ f, uint8_t* __restrict__ dst) {
+[[maybe_unused]] static inline void store_f32x16_to_u8(const float* __restrict__ f, uint8_t* __restrict__ dst) {
 #if defined(__AVX2__)
     const __m256 v255 = _mm256_set1_ps(255.0f);
     __m256 f0 = _mm256_min_ps(_mm256_loadu_ps(f), v255);
@@ -1615,7 +1615,7 @@ static inline void store_f32x16_to_u8(const float* __restrict__ f, uint8_t* __re
 }
 
 [[gnu::always_inline]]
-static inline void store_f32x8_to_u8(const float* __restrict__ f, uint8_t* __restrict__ dst) {
+[[maybe_unused]] static inline void store_f32x8_to_u8(const float* __restrict__ f, uint8_t* __restrict__ dst) {
 #if defined(__AVX2__)
     const __m256 v255 = _mm256_set1_ps(255.0f);
     __m256 f0 = _mm256_min_ps(_mm256_loadu_ps(f), v255);
@@ -1652,7 +1652,7 @@ struct VnniAsmArgs {
 // Zero-spill register-pinned x86_64 AVX-VNNI OC_BLK=16 x OW_BLK=6 direct-spatial accumulator
 // (2x ig-unrolled with alternating ymm2/ymm3 broadcasts, 0 inner-loop YMM spills).
 [[gnu::always_inline]]
-static inline void vnni_accum_16x6_asm(const VnniAsmArgs* args) {
+[[maybe_unused]] static inline void vnni_accum_16x6_asm(const VnniAsmArgs* args) {
     asm volatile(
         "vpxor %%ymm4,  %%ymm4,  %%ymm4\n\t"
         "vpxor %%ymm5,  %%ymm5,  %%ymm5\n\t"
@@ -1791,7 +1791,7 @@ static inline void vnni_accum_16x6_asm(const VnniAsmArgs* args) {
 
 // Dedicated zero-spill stem VNNI accumulator (ic4 == 1, kx is the inner loop).
 [[gnu::always_inline]]
-static inline void stem_vnni_accum_16x6_asm(const VnniAsmArgs* args) {
+[[maybe_unused]] static inline void stem_vnni_accum_16x6_asm(const VnniAsmArgs* args) {
     asm volatile(
         "vpxor %%ymm4,  %%ymm4,  %%ymm4\n\t"
         "vpxor %%ymm5,  %%ymm5,  %%ymm5\n\t"
@@ -1869,7 +1869,7 @@ static inline void stem_vnni_accum_16x6_asm(const VnniAsmArgs* args) {
 
 // Zero-spill register-pinned x86_64 AVX-VNNI OC_BLK=8 x OW_BLK=12 exact-tail accumulator.
 [[gnu::always_inline]]
-static inline void vnni_accum_8x12_asm(const VnniAsmArgs* args) {
+[[maybe_unused]] static inline void vnni_accum_8x12_asm(const VnniAsmArgs* args) {
     asm volatile(
         "vpxor %%ymm4,  %%ymm4,  %%ymm4\n\t"
         "vpxor %%ymm5,  %%ymm5,  %%ymm5\n\t"

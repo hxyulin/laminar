@@ -5242,6 +5242,7 @@ fn emit_tile_program_vulkan(
                 }
                 for (id, kind, is_mean, _) in &reds {
                     let _ = writeln!(out, "    tile_red[tid] = _acc_{id};");
+                    let _ = writeln!(out, "    memoryBarrierShared();");
                     let _ = writeln!(out, "    barrier();");
                     let mut stride = threads / 2;
                     while stride > 0 {
@@ -5265,6 +5266,7 @@ fn emit_tile_program_vulkan(
                                 );
                             }
                         }
+                        let _ = writeln!(out, "    memoryBarrierShared();");
                         let _ = writeln!(out, "    barrier();");
                         stride >>= 1;
                     }

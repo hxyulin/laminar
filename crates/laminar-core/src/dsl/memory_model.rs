@@ -116,7 +116,7 @@ pub enum SyncOp {
 }
 
 /// Shared-memory data hazard classification.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HazardKind {
     /// Write followed by conflicting Read without an intervening CTA barrier.
@@ -827,6 +827,767 @@ fn verify_gdn_chunk64_pattern() -> Result<(), Vec<MemoryRace>> {
     m.verify(&ops)
 }
 
+// ============================================================================
+// Wave F1a: Backend-Scoped Memory Models (CUDA, Metal, Vulkan, CPU)
+// ============================================================================
+
+/// Backend family whose hardware memory-space, proxy, and synchronization rules govern
+/// post-lowering safety.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendMemoryModel {
+    /// NVIDIA CUDA (`sm_80`–`sm_120a`): async `cp.async`/TMA proxy vs generic shared-memory
+    /// proxy, CTA vs cluster barrier scopes, and Blackwell PDL `ACQBULK` / `__restrict__` rules.
+    Cuda,
+    /// Apple Silicon Metal (MSL 3.1 / Metal 4.0): explicit `mem_flags` (`mem_threadgroup` vs
+    /// `mem_device` vs `mem_none`), `simdgroup_barrier` vs `threadgroup_barrier`, Metal 4
+    /// `matmul2d` static-extent OOB safety, and FP16 fast-math overflow avoidance.
+    Metal,
+    /// Vulkan 1.3 GLSL 4.60 / SPIR-V 1.3: explicit separation of execution (`barrier()`) and
+    /// memory (`memoryBarrierShared()` / `memoryBarrierBuffer()`) barriers, subgroup uniformity.
+    Vulkan,
+    /// Host CPU SIMD (C++20 NEON / AVX2 / AVX-512): cache-coherent thread-disjoint tiles and
+    /// strict bounds/alignment hygiene.
+    Cpu,
+}
+
+impl BackendMemoryModel {
+    /// Maps any [`crate::dsl::TargetArch`] to its governing [`BackendMemoryModel`].
+    #[must_use]
+    pub const fn from_target_arch(arch: crate::dsl::TargetArch) -> Self {
+        use crate::dsl::TargetArch;
+        match arch {
+            TargetArch::CudaSm75
+            | TargetArch::CudaSm80
+            | TargetArch::CudaSm86
+            | TargetArch::CudaSm89
+            | TargetArch::CudaSm90a
+            | TargetArch::CudaSm120a => Self::Cuda,
+            TargetArch::Metal => Self::Metal,
+            TargetArch::VulkanCoopMat | TargetArch::LevelZero => Self::Vulkan,
+            TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => Self::Cpu,
+        }
+    }
+
+    /// Returns the structured memory-space, proxy, barrier-scope, and synchronization rule
+    /// specification for this backend.
+    #[must_use]
+    pub const fn spec(self) -> BackendMemorySpec {
+        match self {
+            Self::Cuda => CUDA_MEMORY_SPEC,
+            Self::Metal => METAL_MEMORY_SPEC,
+            Self::Vulkan => VULKAN_MEMORY_SPEC,
+            Self::Cpu => CPU_MEMORY_SPEC,
+        }
+    }
+
+    /// Verifies a backend-scoped synchronization and memory-proxy operation sequence against
+    /// this backend's hardware visibility rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns all detected [`BackendMemoryViolation`] records if any proxy visibility,
+    /// barrier-scope, alignment, PDL, or backend-specific safety rule is violated.
+    pub fn verify_ops(
+        self,
+        model: &CtaMemoryModel,
+        ops: &[BackendSyncOp],
+    ) -> Result<(), Vec<BackendMemoryViolation>> {
+        let mut state = BackendEpochState::default();
+        let mut violations = Vec::new();
+        verify_backend_seq(self, model, ops, &mut state, &mut violations);
+        if violations.is_empty() {
+            Ok(())
+        } else {
+            Err(violations)
+        }
+    }
+}
+
+/// Hardware memory space modeled by [`BackendMemorySpec`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemorySpace {
+    /// CUDA/generic global device memory.
+    Global,
+    /// CUDA CTA `__shared__` memory.
+    Shared,
+    /// Per-thread register file.
+    Register,
+    /// Read-only constant/parameter cache (`__constant__` / `.CONSTANT`).
+    Constant,
+    /// Metal `threadgroup` shared memory.
+    Threadgroup,
+    /// Metal `device` unified/VRAM buffer space.
+    Device,
+    /// Vulkan GLSL `shared` workgroup memory.
+    WorkgroupShared,
+    /// Vulkan GLSL `buffer` SSBO storage space.
+    StorageBuffer,
+    /// Host CPU cache-coherent RAM.
+    HostCacheCoherent,
+}
+
+/// Hardware memory proxy (visibility domain) modeled by [`BackendMemorySpec`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryProxy {
+    /// CUDA generic load/store proxy (`LDS`/`STS`/`LDG`/`STG`).
+    Generic,
+    /// CUDA asynchronous global->shared proxy (`cp.async` / TMA `cp.async.bulk`).
+    AsyncCopy,
+    /// Tensor Core / matrix-unit proxy (`wgmma` / `tcgen05` / `matmul2d`).
+    TensorCore,
+    /// Metal `mem_flags::mem_threadgroup` visibility domain.
+    MetalThreadgroup,
+    /// Metal `mem_flags::mem_device` visibility domain.
+    MetalDevice,
+    /// Metal `mem_flags::mem_none` execution-only domain (no memory visibility guarantee).
+    MetalNone,
+    /// Vulkan `memoryBarrierShared()` workgroup memory domain.
+    VulkanShared,
+    /// Vulkan `memoryBarrierBuffer()` storage-buffer memory domain.
+    VulkanBuffer,
+    /// CPU hardware cache-coherency protocol (MESI/MOESI).
+    CpuCoherent,
+}
+
+/// Synchronization barrier scope modeled by [`BackendMemorySpec`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BarrierScope {
+    /// Warp (CUDA 32) / SIMD-group (Metal 32) / Subgroup (Vulkan 32/64).
+    WarpOrSubgroup,
+    /// CTA (CUDA) / Threadgroup (Metal) / Workgroup (Vulkan).
+    WorkgroupOrCta,
+    /// Thread Block Cluster (CUDA Hopper/Blackwell `cluster.sync()`).
+    Cluster,
+    /// Full device / host-coherent scope.
+    Device,
+}
+
+/// Metal `mem_flags` passed to `threadgroup_barrier` / `simdgroup_barrier`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetalMemFlags {
+    /// `mem_flags::mem_none` — execution sync only; does NOT guarantee threadgroup memory visibility.
+    None,
+    /// `mem_flags::mem_threadgroup` — flushes/orders `threadgroup` memory across simdgroups.
+    Threadgroup,
+    /// `mem_flags::mem_device` — flushes/orders `device` memory writes.
+    Device,
+    /// `mem_flags::mem_device | mem_flags::mem_threadgroup` — orders both `device` and `threadgroup`.
+    DeviceAndThreadgroup,
+}
+
+impl MetalMemFlags {
+    /// Returns `true` if this flag orders `threadgroup` shared-memory reads and writes.
+    #[must_use]
+    pub const fn orders_threadgroup(self) -> bool {
+        matches!(self, Self::Threadgroup | Self::DeviceAndThreadgroup)
+    }
+
+    /// Returns `true` if this flag orders `device` memory reads and writes.
+    #[must_use]
+    pub const fn orders_device(self) -> bool {
+        matches!(self, Self::Device | Self::DeviceAndThreadgroup)
+    }
+}
+
+/// Vulkan GLSL memory barrier kind paired with execution `barrier()`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VulkanMemoryBarrier {
+    /// No memory barrier emitted before `barrier()`.
+    #[default]
+    None,
+    /// `memoryBarrierShared()` — orders `shared` workgroup memory writes.
+    Shared,
+    /// `memoryBarrierBuffer()` — orders SSBO `buffer` writes.
+    Buffer,
+    /// `groupMemoryBarrier()` — orders both `shared` and `buffer` memory within the workgroup.
+    Group,
+}
+
+impl VulkanMemoryBarrier {
+    /// Returns `true` if this barrier makes `shared` workgroup writes visible.
+    #[must_use]
+    pub const fn orders_shared(self) -> bool {
+        matches!(self, Self::Shared | Self::Group)
+    }
+
+    /// Returns `true` if this barrier makes SSBO `buffer` writes visible.
+    #[must_use]
+    pub const fn orders_buffer(self) -> bool {
+        matches!(self, Self::Buffer | Self::Group)
+    }
+}
+
+/// One declarative synchronization or memory-safety rule belonging to a [`BackendMemorySpec`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct BackendSyncRule {
+    /// Stable machine-readable rule identifier (e.g. `"cuda.cp_async_visibility_chain"`).
+    pub id: &'static str,
+    /// Concise description of the hardware hazard prevented.
+    pub summary: &'static str,
+    /// Required ordering / synchronization sequence.
+    pub required_ordering: &'static str,
+}
+
+/// Complete structured memory-model specification for one [`BackendMemoryModel`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct BackendMemorySpec {
+    /// Governing backend.
+    pub backend: BackendMemoryModel,
+    /// Supported hardware memory spaces.
+    pub memory_spaces: &'static [MemorySpace],
+    /// Distinct hardware memory proxies.
+    pub proxies: &'static [MemoryProxy],
+    /// Supported synchronization scopes.
+    pub barrier_scopes: &'static [BarrierScope],
+    /// `true` when async-copy writes live in a separate proxy requiring explicit commit + wait + barrier.
+    pub requires_explicit_async_wait: bool,
+    /// `true` when execution barriers and memory barriers are separate primitives (Vulkan GLSL).
+    pub separates_exec_and_mem_barrier: bool,
+    /// `true` when threads share a hardware cache-coherent address space without explicit workgroup fences.
+    pub coherent_shared_space: bool,
+    /// Declarative rules enforced for this backend.
+    pub rules: &'static [BackendSyncRule],
+}
+
+const CUDA_MEMORY_SPEC: BackendMemorySpec = BackendMemorySpec {
+    backend: BackendMemoryModel::Cuda,
+    memory_spaces: &[
+        MemorySpace::Global,
+        MemorySpace::Shared,
+        MemorySpace::Register,
+        MemorySpace::Constant,
+    ],
+    proxies: &[
+        MemoryProxy::Generic,
+        MemoryProxy::AsyncCopy,
+        MemoryProxy::TensorCore,
+    ],
+    barrier_scopes: &[
+        BarrierScope::WarpOrSubgroup,
+        BarrierScope::WorkgroupOrCta,
+        BarrierScope::Cluster,
+        BarrierScope::Device,
+    ],
+    requires_explicit_async_wait: true,
+    separates_exec_and_mem_barrier: false,
+    coherent_shared_space: false,
+    rules: &[
+        BackendSyncRule {
+            id: "cuda.cp_async_visibility_chain",
+            summary: "Async global->shared copies operate in the async proxy and are not visible to generic LDS reads until committed, waited, and CTA-synchronized.",
+            required_ordering: "cp.async -> cp.async.commit_group -> cp.async.wait_group(0) -> __syncthreads()",
+        },
+        BackendSyncRule {
+            id: "cuda.cp_async_cg_16b_alignment",
+            summary: "16-byte bulk async copies (cp.async.cg) require 16-byte aligned global and shared addresses.",
+            required_ordering: "assert((addr & 15) == 0) or static 16B-aligned stride before cp.async.cg",
+        },
+        BackendSyncRule {
+            id: "cuda.cta_vs_cluster_barrier_scope",
+            summary: "__syncthreads() synchronizes only within one CTA; distributed shared memory across CTAs requires cluster.sync().",
+            required_ordering: "intra-CTA -> __syncthreads(); inter-CTA DSMEM -> barrier.cluster.arrive/wait",
+        },
+        BackendSyncRule {
+            id: "cuda.pdl_acqbulk_readonly",
+            summary: "Before griddepcontrol.wait (ACQBULK), only immutable __restrict__ read-only weights may be loaded.",
+            required_ordering: "read-only weight preload -> griddepcontrol.wait -> mutable activation/state reads",
+        },
+    ],
+};
+
+const METAL_MEMORY_SPEC: BackendMemorySpec = BackendMemorySpec {
+    backend: BackendMemoryModel::Metal,
+    memory_spaces: &[
+        MemorySpace::Device,
+        MemorySpace::Threadgroup,
+        MemorySpace::Register,
+        MemorySpace::Constant,
+    ],
+    proxies: &[
+        MemoryProxy::MetalThreadgroup,
+        MemoryProxy::MetalDevice,
+        MemoryProxy::MetalNone,
+        MemoryProxy::TensorCore,
+    ],
+    barrier_scopes: &[
+        BarrierScope::WarpOrSubgroup,
+        BarrierScope::WorkgroupOrCta,
+        BarrierScope::Device,
+    ],
+    requires_explicit_async_wait: false,
+    separates_exec_and_mem_barrier: false,
+    coherent_shared_space: false,
+    rules: &[
+        BackendSyncRule {
+            id: "metal.threadgroup_mem_flags",
+            summary: "Cross-simdgroup threadgroup memory visibility requires mem_flags::mem_threadgroup; mem_none only orders execution.",
+            required_ordering: "threadgroup write -> threadgroup_barrier(mem_flags::mem_threadgroup) -> cross-simdgroup read",
+        },
+        BackendSyncRule {
+            id: "metal.simdgroup_vs_threadgroup_scope",
+            summary: "simdgroup_barrier only synchronizes lanes within a single 32-lane simdgroup, not across the threadgroup.",
+            required_ordering: "intra-simdgroup -> simdgroup_barrier; cross-simdgroup -> threadgroup_barrier(mem_flags::mem_threadgroup)",
+        },
+        BackendSyncRule {
+            id: "metal.matmul2d_static_extent_oob",
+            summary: "Metal 4 mpp::tensor_ops::matmul2d uses static descriptor extents; partial tail or SWA ring-wrap steps must be explicitly guarded.",
+            required_ordering: "guard (step == BKV && !wraps) -> static matmul2d; else guarded partial/scalar tail",
+        },
+        BackendSyncRule {
+            id: "metal.fp16_fast_math_overflow",
+            summary: "Under MTLMathModeFast, multiplying E2M1 nibbles by 16384.0h can reassociate with E4M3 scales >= 4.0 and overflow FP16 (> 65504).",
+            required_ordering: "construct exact IEEE FP16 bits directly (e2m1_u16_to_h4) without 16384.0h rescaling",
+        },
+    ],
+};
+
+const VULKAN_MEMORY_SPEC: BackendMemorySpec = BackendMemorySpec {
+    backend: BackendMemoryModel::Vulkan,
+    memory_spaces: &[
+        MemorySpace::StorageBuffer,
+        MemorySpace::WorkgroupShared,
+        MemorySpace::Register,
+    ],
+    proxies: &[MemoryProxy::VulkanShared, MemoryProxy::VulkanBuffer],
+    barrier_scopes: &[
+        BarrierScope::WarpOrSubgroup,
+        BarrierScope::WorkgroupOrCta,
+        BarrierScope::Device,
+    ],
+    requires_explicit_async_wait: false,
+    separates_exec_and_mem_barrier: true,
+    coherent_shared_space: false,
+    rules: &[
+        BackendSyncRule {
+            id: "vulkan.memory_barrier_before_exec_barrier",
+            summary: "GLSL barrier() is strictly an execution barrier; visibility of shared/buffer writes requires memoryBarrierShared()/memoryBarrierBuffer()/groupMemoryBarrier().",
+            required_ordering: "shared write -> memoryBarrierShared(); barrier(); -> cross-invocation shared read",
+        },
+        BackendSyncRule {
+            id: "vulkan.uniform_barrier_control_flow",
+            summary: "barrier() and subgroup ops must execute in dynamically uniform control flow across the workgroup/subgroup.",
+            required_ordering: "avoid barrier() inside gl_LocalInvocationID-dependent branches or after thread-divergent returns",
+        },
+    ],
+};
+
+const CPU_MEMORY_SPEC: BackendMemorySpec = BackendMemorySpec {
+    backend: BackendMemoryModel::Cpu,
+    memory_spaces: &[MemorySpace::HostCacheCoherent, MemorySpace::Register],
+    proxies: &[MemoryProxy::CpuCoherent],
+    barrier_scopes: &[BarrierScope::Device],
+    requires_explicit_async_wait: false,
+    separates_exec_and_mem_barrier: false,
+    coherent_shared_space: true,
+    rules: &[
+        BackendSyncRule {
+            id: "cpu.disjoint_tile_ownership",
+            summary: "Parallel CPU worker threads must own disjoint output tile ranges to remain data-race free under C++20 memory model.",
+            required_ordering: "partition output rows/tiles disjointly per thread",
+        },
+        BackendSyncRule {
+            id: "cpu.bounds_and_alignment_hygiene",
+            summary: "All SIMD vector loads/stores and tail loops must respect buffer bounds and avoid C++20 undefined behavior.",
+            required_ordering: "explicit tail scalar loop + zero UB (no out-of-range shifts or strict-aliasing violations)",
+        },
+    ],
+};
+
+/// Backend-scoped synchronization and memory-access IR verified by
+/// [`BackendMemoryModel::verify_ops`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BackendSyncOp {
+    /// Generic shared/threadgroup/workgroup memory access.
+    GenericAccess(SharedAccess),
+    /// CUDA asynchronous global->shared write (`cp.async`).
+    CudaAsyncCopyWrite {
+        /// Diagnostic label.
+        label: String,
+        /// Region index in [`CtaMemoryModel::regions`].
+        region: usize,
+        /// Copy width in bytes (4, 8, or 16).
+        bytes: usize,
+        /// Whether the address/stride is proven 16-byte aligned (required for 16B `cp.async.cg`).
+        aligned_16b: bool,
+    },
+    /// CUDA `cp.async.commit_group`.
+    CudaAsyncCommitGroup,
+    /// CUDA `cp.async.wait_group N` (`pending == 0` waits for all committed groups).
+    CudaAsyncWaitGroup {
+        /// Maximum committed groups allowed to remain in-flight (`0` drains all committed groups).
+        pending: usize,
+    },
+    /// CUDA CTA-wide `__syncthreads()`.
+    CudaCtaBarrier,
+    /// CUDA cluster-wide `cluster.sync()`.
+    CudaClusterBarrier,
+    /// Blackwell PDL `griddepcontrol.wait` (`ACQBULK`).
+    CudaPdlWait,
+    /// CUDA global memory load executed before `CudaPdlWait`.
+    CudaGlobalLoad {
+        /// Diagnostic label.
+        label: String,
+        /// `true` iff the loaded buffer is immutable `__restrict__` read-only weight memory.
+        is_read_only: bool,
+    },
+    /// Metal `threadgroup_barrier(flags)`.
+    MetalThreadgroupBarrier(MetalMemFlags),
+    /// Metal `simdgroup_barrier(flags)` (intra-32-lane only).
+    MetalSimdgroupBarrier(MetalMemFlags),
+    /// Metal 4 `mpp::tensor_ops::matmul2d` invocation.
+    MetalMatmul2d {
+        /// Diagnostic label.
+        label: String,
+        /// `true` iff partial/ring-wrap tail extents are explicitly guarded before static `matmul2d`.
+        has_tail_guard: bool,
+        /// `true` if the kernel uses the forbidden `* 16384.0h` FP16 rescaling anti-pattern.
+        uses_16384h_scale: bool,
+    },
+    /// Vulkan GLSL explicit memory barrier (`memoryBarrierShared()` / `memoryBarrierBuffer()` / `groupMemoryBarrier()`).
+    VulkanMemoryBarrier(VulkanMemoryBarrier),
+    /// Vulkan GLSL execution-only `barrier()`.
+    VulkanExecBarrier,
+    /// CPU parallel tile memory access.
+    CpuTileAccess {
+        /// Diagnostic label.
+        label: String,
+        /// Region index in [`CtaMemoryModel::regions`].
+        region: usize,
+        /// Read or write.
+        kind: AccessKind,
+        /// `true` iff each worker thread touches provably disjoint elements.
+        disjoint_per_thread: bool,
+        /// `true` iff index bounds are explicitly guarded.
+        bounds_checked: bool,
+    },
+    /// Counted or uncounted loop whose trailing state flows across the back-edge.
+    Loop {
+        /// Loop name for diagnostics.
+        label: String,
+        /// Operations inside one loop iteration.
+        body: Vec<BackendSyncOp>,
+    },
+}
+
+/// Classification of violations caught by [`BackendMemoryModel::verify_ops`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendViolationKind {
+    /// Generic shared-memory RAW/WAR/WAW race within an epoch or across a loop back-edge.
+    SharedMemoryRace(HazardKind),
+    /// CUDA generic read of a shared region whose `cp.async` write was not committed, waited, and CTA-barriered.
+    CudaAsyncProxyNotVisible,
+    /// CUDA 16-byte `cp.async.cg` issued without a 16-byte alignment proof/guard.
+    CudaUnalignedAsyncCopy16B,
+    /// CUDA mutable global load issued before Blackwell PDL `ACQBULK` (`griddepcontrol.wait`).
+    CudaPdlMutablePreWaitRead,
+    /// Metal `threadgroup_barrier(mem_flags::mem_none)` or `simdgroup_barrier` used to order cross-simdgroup threadgroup memory.
+    MetalInsufficientMemoryFlags,
+    /// Metal 4 `matmul2d` called with unguarded variable/ring-wrap extent.
+    MetalUncheckedMatmul2dExtent,
+    /// Metal kernel uses `* 16384.0h` FP16 fast-math overflow anti-pattern.
+    MetalFp16FastMathOverflow,
+    /// Vulkan GLSL `barrier()` executed after a `shared` write without `memoryBarrierShared()`/`groupMemoryBarrier()`.
+    VulkanExecutionOnlyBarrier,
+    /// CPU parallel worker threads perform overlapping non-disjoint tile writes.
+    CpuNonDisjointTileWrite,
+    /// CPU tile access lacks bounds check.
+    CpuUnboundedAccess,
+}
+
+/// A concrete backend memory-model violation returned by [`BackendMemoryModel::verify_ops`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendMemoryViolation {
+    /// Governing backend.
+    pub backend: BackendMemoryModel,
+    /// Rule violation kind.
+    pub kind: BackendViolationKind,
+    /// Diagnostic label of the offending operation.
+    pub label: String,
+    /// Human-readable diagnostic explanation.
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AsyncWritePhase {
+    Uncommitted,
+    Committed,
+    WaitedNeedsBarrier,
+}
+
+#[derive(Clone, Debug, Default)]
+struct BackendEpochState {
+    generic: EpochState,
+    cuda_async_writes: Vec<(usize, String, AsyncWritePhase)>,
+    cuda_pdl_waited: bool,
+    vulkan_pending_mem: VulkanMemoryBarrier,
+    vulkan_dirty_shared: bool,
+}
+
+impl BackendEpochState {
+    fn merge_from(&mut self, other: &Self, mark_backedge: bool) {
+        self.generic.merge_from(&other.generic, mark_backedge);
+        for item in &other.cuda_async_writes {
+            if !self.cuda_async_writes.contains(item) {
+                self.cuda_async_writes.push(item.clone());
+            }
+        }
+        self.cuda_pdl_waited &= other.cuda_pdl_waited;
+        if other.vulkan_dirty_shared {
+            self.vulkan_dirty_shared = true;
+        }
+        if !other.vulkan_pending_mem.orders_shared() {
+            self.vulkan_pending_mem = VulkanMemoryBarrier::None;
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Explicit state-transition semantics across CUDA, Metal, Vulkan, and CPU memory models."
+)]
+fn verify_backend_seq(
+    backend: BackendMemoryModel,
+    model: &CtaMemoryModel,
+    ops: &[BackendSyncOp],
+    state: &mut BackendEpochState,
+    violations: &mut Vec<BackendMemoryViolation>,
+) {
+    let push_v = |violations: &mut Vec<BackendMemoryViolation>,
+                  kind: BackendViolationKind,
+                  label: String,
+                  message: String| {
+        let v = BackendMemoryViolation {
+            backend,
+            kind,
+            label,
+            message,
+        };
+        if !violations.contains(&v) {
+            violations.push(v);
+        }
+    };
+
+    for op in ops {
+        match op {
+            BackendSyncOp::GenericAccess(acc) => {
+                // Check CUDA async-copy proxy visibility before recording generic access.
+                if backend == BackendMemoryModel::Cuda
+                    && let Some(r_cur) = model.regions.get(acc.region)
+                {
+                    for (async_region, async_label, phase) in &state.cuda_async_writes {
+                        if let Some(r_async) = model.regions.get(*async_region)
+                            && r_async.overlaps(r_cur)
+                        {
+                            let missing = match phase {
+                                AsyncWritePhase::Uncommitted => {
+                                    "commit_group + wait_group + __syncthreads()"
+                                }
+                                AsyncWritePhase::Committed => "wait_group + __syncthreads()",
+                                AsyncWritePhase::WaitedNeedsBarrier => "__syncthreads()",
+                            };
+                            push_v(
+                                violations,
+                                BackendViolationKind::CudaAsyncProxyNotVisible,
+                                acc.label.clone(),
+                                format!(
+                                    "CUDA generic shared access `{}` on `{}` observes async-proxy write `{async_label}` without completing {missing}",
+                                    acc.label, r_cur.name
+                                ),
+                            );
+                        }
+                    }
+                }
+                if backend == BackendMemoryModel::Vulkan
+                    && matches!(acc.kind, AccessKind::Write | AccessKind::AtomicCommutative)
+                {
+                    state.vulkan_dirty_shared = true;
+                    state.vulkan_pending_mem = VulkanMemoryBarrier::None;
+                }
+                let mut races = Vec::new();
+                model.record_access(acc, &mut state.generic, &mut races);
+                for race in races {
+                    push_v(
+                        violations,
+                        BackendViolationKind::SharedMemoryRace(race.kind),
+                        race.second_op.clone(),
+                        race.message,
+                    );
+                }
+            }
+            BackendSyncOp::CudaAsyncCopyWrite {
+                label,
+                region,
+                bytes,
+                aligned_16b,
+            } => {
+                if *bytes >= 16 && !aligned_16b {
+                    push_v(
+                        violations,
+                        BackendViolationKind::CudaUnalignedAsyncCopy16B,
+                        label.clone(),
+                        format!(
+                            "CUDA 16-byte cp.async.cg `{label}` lacks a 16-byte alignment proof/guard"
+                        ),
+                    );
+                }
+                state.cuda_async_writes.push((
+                    *region,
+                    label.clone(),
+                    AsyncWritePhase::Uncommitted,
+                ));
+            }
+            BackendSyncOp::CudaAsyncCommitGroup => {
+                for (_, _, phase) in &mut state.cuda_async_writes {
+                    if *phase == AsyncWritePhase::Uncommitted {
+                        *phase = AsyncWritePhase::Committed;
+                    }
+                }
+            }
+            BackendSyncOp::CudaAsyncWaitGroup { pending } => {
+                if *pending == 0 {
+                    for (_, _, phase) in &mut state.cuda_async_writes {
+                        if *phase == AsyncWritePhase::Committed {
+                            *phase = AsyncWritePhase::WaitedNeedsBarrier;
+                        }
+                    }
+                }
+            }
+            BackendSyncOp::CudaCtaBarrier | BackendSyncOp::CudaClusterBarrier => {
+                state
+                    .cuda_async_writes
+                    .retain(|(_, _, phase)| *phase != AsyncWritePhase::WaitedNeedsBarrier);
+                state.generic.clear();
+            }
+            BackendSyncOp::CudaPdlWait => {
+                state.cuda_pdl_waited = true;
+            }
+            BackendSyncOp::CudaGlobalLoad {
+                label,
+                is_read_only,
+            } => {
+                if backend == BackendMemoryModel::Cuda && !state.cuda_pdl_waited && !is_read_only {
+                    push_v(
+                        violations,
+                        BackendViolationKind::CudaPdlMutablePreWaitRead,
+                        label.clone(),
+                        format!(
+                            "CUDA mutable global load `{label}` executes before PDL griddepcontrol.wait (ACQBULK)"
+                        ),
+                    );
+                }
+            }
+            BackendSyncOp::MetalThreadgroupBarrier(flags) => {
+                if flags.orders_threadgroup() {
+                    state.generic.clear();
+                } else if state.generic.accesses.iter().any(|(a, _)| {
+                    matches!(a.kind, AccessKind::Write | AccessKind::AtomicCommutative)
+                }) {
+                    push_v(
+                        violations,
+                        BackendViolationKind::MetalInsufficientMemoryFlags,
+                        "threadgroup_barrier".to_owned(),
+                        format!(
+                            "Metal threadgroup_barrier({flags:?}) after threadgroup write does not include mem_flags::mem_threadgroup"
+                        ),
+                    );
+                }
+            }
+            BackendSyncOp::MetalSimdgroupBarrier(_) => {
+                // Only synchronizes a single 32-lane simdgroup; cross-simdgroup hazards persist.
+            }
+            BackendSyncOp::MetalMatmul2d {
+                label,
+                has_tail_guard,
+                uses_16384h_scale,
+            } => {
+                if !has_tail_guard {
+                    push_v(
+                        violations,
+                        BackendViolationKind::MetalUncheckedMatmul2dExtent,
+                        label.clone(),
+                        format!(
+                            "Metal 4 matmul2d `{label}` lacks a partial-tail / ring-wrap extent guard"
+                        ),
+                    );
+                }
+                if *uses_16384h_scale {
+                    push_v(
+                        violations,
+                        BackendViolationKind::MetalFp16FastMathOverflow,
+                        label.clone(),
+                        format!(
+                            "Metal kernel `{label}` uses forbidden `* 16384.0h` FP16 fast-math overflow anti-pattern"
+                        ),
+                    );
+                }
+            }
+            BackendSyncOp::VulkanMemoryBarrier(kind) => {
+                state.vulkan_pending_mem = *kind;
+            }
+            BackendSyncOp::VulkanExecBarrier => {
+                if backend == BackendMemoryModel::Vulkan {
+                    if state.vulkan_dirty_shared && !state.vulkan_pending_mem.orders_shared() {
+                        push_v(
+                            violations,
+                            BackendViolationKind::VulkanExecutionOnlyBarrier,
+                            "barrier()".to_owned(),
+                            "Vulkan GLSL barrier() after shared-memory write is missing memoryBarrierShared() / groupMemoryBarrier()".to_owned(),
+                        );
+                    } else if state.vulkan_pending_mem.orders_shared() {
+                        state.vulkan_dirty_shared = false;
+                        state.vulkan_pending_mem = VulkanMemoryBarrier::None;
+                        state.generic.clear();
+                    }
+                } else {
+                    state.generic.clear();
+                }
+            }
+            BackendSyncOp::CpuTileAccess {
+                label,
+                region,
+                kind,
+                disjoint_per_thread,
+                bounds_checked,
+            } => {
+                if !bounds_checked {
+                    push_v(
+                        violations,
+                        BackendViolationKind::CpuUnboundedAccess,
+                        label.clone(),
+                        format!("CPU tile access `{label}` lacks an explicit bounds check"),
+                    );
+                }
+                if matches!(kind, AccessKind::Write) && !disjoint_per_thread {
+                    push_v(
+                        violations,
+                        BackendViolationKind::CpuNonDisjointTileWrite,
+                        label.clone(),
+                        format!(
+                            "CPU parallel tile write `{label}` on region #{region} is not proven disjoint per thread"
+                        ),
+                    );
+                }
+            }
+            BackendSyncOp::Loop { body, .. } => {
+                let mut iter1 = state.clone();
+                verify_backend_seq(backend, model, body, &mut iter1, violations);
+                let mut iter2 = BackendEpochState::default();
+                iter2.merge_from(&iter1, true);
+                verify_backend_seq(backend, model, body, &mut iter2, violations);
+                state.merge_from(&iter1, false);
+                state.merge_from(&iter2, false);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1486,5 +2247,260 @@ mod tests {
         model
             .verify(&ops)
             .expect("GdnChunk64 2-buffer ping-pong pipeline must verify race-free");
+    }
+
+    #[test]
+    fn backend_memory_specs_cover_all_four_backends() {
+        for backend in [
+            BackendMemoryModel::Cuda,
+            BackendMemoryModel::Metal,
+            BackendMemoryModel::Vulkan,
+            BackendMemoryModel::Cpu,
+        ] {
+            let spec = backend.spec();
+            assert_eq!(spec.backend, backend);
+            assert_ne!(spec.memory_spaces, []);
+            assert_ne!(spec.proxies, []);
+            assert_ne!(spec.barrier_scopes, []);
+            assert_ne!(spec.rules, []);
+        }
+        assert!(BackendMemoryModel::Cuda.spec().requires_explicit_async_wait);
+        assert!(
+            BackendMemoryModel::Vulkan
+                .spec()
+                .separates_exec_and_mem_barrier
+        );
+        assert!(BackendMemoryModel::Cpu.spec().coherent_shared_space);
+        assert_eq!(
+            BackendMemoryModel::from_target_arch(crate::dsl::TargetArch::CudaSm120a),
+            BackendMemoryModel::Cuda
+        );
+        assert_eq!(
+            BackendMemoryModel::from_target_arch(crate::dsl::TargetArch::Metal),
+            BackendMemoryModel::Metal
+        );
+        assert_eq!(
+            BackendMemoryModel::from_target_arch(crate::dsl::TargetArch::VulkanCoopMat),
+            BackendMemoryModel::Vulkan
+        );
+        assert_eq!(
+            BackendMemoryModel::from_target_arch(crate::dsl::TargetArch::CpuNeon),
+            BackendMemoryModel::Cpu
+        );
+    }
+
+    #[test]
+    fn cuda_backend_model_catches_incomplete_cp_async_chain_and_accepts_complete_chain() {
+        let mut model = CtaMemoryModel::new();
+        let tile = model.add_region("s_tile", 0, 4096);
+
+        // Missing wait_group + __syncthreads() -> must reject!
+        let missing_wait = vec![
+            BackendSyncOp::CudaAsyncCopyWrite {
+                label: "cp_async_tile".to_owned(),
+                region: tile,
+                bytes: 16,
+                aligned_16b: true,
+            },
+            BackendSyncOp::CudaAsyncCommitGroup,
+            BackendSyncOp::GenericAccess(SharedAccess {
+                label: "lds_tile".to_owned(),
+                region: tile,
+                kind: AccessKind::Read,
+                scope: AccessScope::CrossWarp,
+            }),
+        ];
+        let errs = BackendMemoryModel::Cuda
+            .verify_ops(&model, &missing_wait)
+            .expect_err("unwaited cp.async read must fail");
+        assert!(
+            errs.iter()
+                .any(|e| e.kind == BackendViolationKind::CudaAsyncProxyNotVisible)
+        );
+
+        // Missing CTA barrier after wait_group -> must reject!
+        let missing_barrier = vec![
+            BackendSyncOp::CudaAsyncCopyWrite {
+                label: "cp_async_tile".to_owned(),
+                region: tile,
+                bytes: 16,
+                aligned_16b: true,
+            },
+            BackendSyncOp::CudaAsyncCommitGroup,
+            BackendSyncOp::CudaAsyncWaitGroup { pending: 0 },
+            BackendSyncOp::GenericAccess(SharedAccess {
+                label: "lds_tile".to_owned(),
+                region: tile,
+                kind: AccessKind::Read,
+                scope: AccessScope::CrossWarp,
+            }),
+        ];
+        let errs = BackendMemoryModel::Cuda
+            .verify_ops(&model, &missing_barrier)
+            .expect_err("cp.async without CTA barrier must fail");
+        assert!(
+            errs.iter()
+                .any(|e| e.kind == BackendViolationKind::CudaAsyncProxyNotVisible)
+        );
+
+        // Complete chain + PDL read-only preload -> must pass!
+        let valid = vec![
+            BackendSyncOp::CudaGlobalLoad {
+                label: "preload_weight".to_owned(),
+                is_read_only: true,
+            },
+            BackendSyncOp::CudaPdlWait,
+            BackendSyncOp::CudaGlobalLoad {
+                label: "load_act".to_owned(),
+                is_read_only: false,
+            },
+            BackendSyncOp::CudaAsyncCopyWrite {
+                label: "cp_async_tile".to_owned(),
+                region: tile,
+                bytes: 16,
+                aligned_16b: true,
+            },
+            BackendSyncOp::CudaAsyncCommitGroup,
+            BackendSyncOp::CudaAsyncWaitGroup { pending: 0 },
+            BackendSyncOp::CudaCtaBarrier,
+            BackendSyncOp::GenericAccess(SharedAccess {
+                label: "lds_tile".to_owned(),
+                region: tile,
+                kind: AccessKind::Read,
+                scope: AccessScope::CrossWarp,
+            }),
+        ];
+        BackendMemoryModel::Cuda
+            .verify_ops(&model, &valid)
+            .expect("complete cp.async visibility chain + PDL preload must pass");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Verifies Metal, Vulkan, and CPU backend memory models with paired negative and positive cases."
+    )]
+    fn metal_vulkan_cpu_backend_models_catch_real_hazards_and_accept_fixes() {
+        let mut model = CtaMemoryModel::new();
+        let buf = model.add_region("s_red", 0, 1024);
+
+        // Metal: mem_none barrier after threadgroup write fails; mem_threadgroup passes.
+        let metal_bad = vec![
+            BackendSyncOp::GenericAccess(SharedAccess {
+                label: "tg_write".to_owned(),
+                region: buf,
+                kind: AccessKind::Write,
+                scope: AccessScope::DisjointPerLane,
+            }),
+            BackendSyncOp::MetalThreadgroupBarrier(MetalMemFlags::None),
+            BackendSyncOp::GenericAccess(SharedAccess {
+                label: "tg_read".to_owned(),
+                region: buf,
+                kind: AccessKind::Read,
+                scope: AccessScope::CrossWarp,
+            }),
+        ];
+        let metal_errs = BackendMemoryModel::Metal
+            .verify_ops(&model, &metal_bad)
+            .expect_err("Metal mem_none barrier must fail");
+        assert!(
+            metal_errs
+                .iter()
+                .any(|e| e.kind == BackendViolationKind::MetalInsufficientMemoryFlags)
+        );
+
+        let metal_ok = vec![
+            BackendSyncOp::GenericAccess(SharedAccess {
+                label: "tg_write".to_owned(),
+                region: buf,
+                kind: AccessKind::Write,
+                scope: AccessScope::DisjointPerLane,
+            }),
+            BackendSyncOp::MetalThreadgroupBarrier(MetalMemFlags::Threadgroup),
+            BackendSyncOp::GenericAccess(SharedAccess {
+                label: "tg_read".to_owned(),
+                region: buf,
+                kind: AccessKind::Read,
+                scope: AccessScope::CrossWarp,
+            }),
+            BackendSyncOp::MetalMatmul2d {
+                label: "gqa_qk".to_owned(),
+                has_tail_guard: true,
+                uses_16384h_scale: false,
+            },
+        ];
+        BackendMemoryModel::Metal
+            .verify_ops(&model, &metal_ok)
+            .expect("Metal mem_threadgroup + guarded matmul2d must pass");
+
+        // Vulkan: execution-only barrier() after shared write fails; memoryBarrierShared() + barrier() passes.
+        let vk_bad = vec![
+            BackendSyncOp::GenericAccess(SharedAccess {
+                label: "sh_write".to_owned(),
+                region: buf,
+                kind: AccessKind::Write,
+                scope: AccessScope::DisjointPerLane,
+            }),
+            BackendSyncOp::VulkanExecBarrier,
+            BackendSyncOp::GenericAccess(SharedAccess {
+                label: "sh_read".to_owned(),
+                region: buf,
+                kind: AccessKind::Read,
+                scope: AccessScope::CrossWarp,
+            }),
+        ];
+        let vk_errs = BackendMemoryModel::Vulkan
+            .verify_ops(&model, &vk_bad)
+            .expect_err("Vulkan execution-only barrier must fail");
+        assert!(
+            vk_errs
+                .iter()
+                .any(|e| e.kind == BackendViolationKind::VulkanExecutionOnlyBarrier)
+        );
+
+        let vk_ok = vec![
+            BackendSyncOp::GenericAccess(SharedAccess {
+                label: "sh_write".to_owned(),
+                region: buf,
+                kind: AccessKind::Write,
+                scope: AccessScope::DisjointPerLane,
+            }),
+            BackendSyncOp::VulkanMemoryBarrier(VulkanMemoryBarrier::Shared),
+            BackendSyncOp::VulkanExecBarrier,
+            BackendSyncOp::GenericAccess(SharedAccess {
+                label: "sh_read".to_owned(),
+                region: buf,
+                kind: AccessKind::Read,
+                scope: AccessScope::CrossWarp,
+            }),
+        ];
+        BackendMemoryModel::Vulkan
+            .verify_ops(&model, &vk_ok)
+            .expect("Vulkan memoryBarrierShared() + barrier() must pass");
+
+        // CPU: non-disjoint write fails; disjoint + bounds-checked passes.
+        let cpu_bad = vec![BackendSyncOp::CpuTileAccess {
+            label: "tile_store".to_owned(),
+            region: buf,
+            kind: AccessKind::Write,
+            disjoint_per_thread: false,
+            bounds_checked: true,
+        }];
+        assert!(
+            BackendMemoryModel::Cpu
+                .verify_ops(&model, &cpu_bad)
+                .is_err()
+        );
+
+        let cpu_ok = vec![BackendSyncOp::CpuTileAccess {
+            label: "tile_store".to_owned(),
+            region: buf,
+            kind: AccessKind::Write,
+            disjoint_per_thread: true,
+            bounds_checked: true,
+        }];
+        BackendMemoryModel::Cpu
+            .verify_ops(&model, &cpu_ok)
+            .expect("disjoint bounds-checked CPU tile store must pass");
     }
 }

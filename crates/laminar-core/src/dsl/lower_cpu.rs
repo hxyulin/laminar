@@ -830,14 +830,14 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch) {
              -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f\n\
          }};\n\
          \n\
-         static inline float bf16_to_f32(uint16_t bits) {{\n\
+         [[maybe_unused]] static inline float bf16_to_f32(uint16_t bits) {{\n\
              uint32_t u = static_cast<uint32_t>(bits) << 16;\n\
              float f;\n\
              std::memcpy(&f, &u, sizeof(f));\n\
              return f;\n\
          }}\n\
          \n\
-         static inline float f16_to_f32(uint16_t bits) {{\n\
+         [[maybe_unused]] static inline float f16_to_f32(uint16_t bits) {{\n\
              uint32_t sign = (static_cast<uint32_t>(bits) & 0x8000u) << 16;\n\
              uint32_t exp_v = (bits >> 10) & 0x1fu;\n\
              uint32_t mant = bits & 0x3ffu;\n\
@@ -858,13 +858,13 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch) {
              return f;\n\
          }}\n\
          \n\
-         static inline uint16_t f32_to_bf16_bits(float v) {{\n\
+         [[maybe_unused]] static inline uint16_t f32_to_bf16_bits(float v) {{\n\
              uint32_t u;\n\
              std::memcpy(&u, &v, sizeof(u));\n\
              return static_cast<uint16_t>((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);\n\
          }}\n\
          \n\
-         static inline uint16_t f32_to_f16_bits(float v) {{\n\
+         [[maybe_unused]] static inline uint16_t f32_to_f16_bits(float v) {{\n\
              uint32_t u;\n\
              std::memcpy(&u, &v, sizeof(u));\n\
              uint32_t sign = (u >> 16) & 0x8000u;\n\
@@ -875,7 +875,7 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch) {
              return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp_v) << 10) | ((mant + 0x1000u) >> 13));\n\
          }}\n\
          \n\
-         static inline float e4m3_to_f32_slow(uint8_t bits) {{\n\
+         [[maybe_unused]] static inline float e4m3_to_f32_slow(uint8_t bits) {{\n\
              uint32_t sign = (bits >> 7) & 1u;\n\
              uint32_t exp_v = (bits >> 3) & 0xfu;\n\
              uint32_t mant = bits & 0x7u;\n\
@@ -885,7 +885,7 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch) {
              return sign ? -val : val;\n\
          }}\n\
          \n\
-         static inline const float* e4m3_lut() {{\n\
+         [[maybe_unused]] static inline const float* e4m3_lut() {{\n\
              static float lut[256];\n\
              static bool init = false;\n\
              if (!init) {{\n\
@@ -895,16 +895,16 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch) {
              return lut;\n\
          }}\n\
          \n\
-         static inline float e4m3_to_f32(uint8_t bits) {{ return e4m3_lut()[bits]; }}\n\
+         [[maybe_unused]] static inline float e4m3_to_f32(uint8_t bits) {{ return e4m3_lut()[bits]; }}\n\
          \n\
-         static inline float ue8m0_to_f32(uint8_t bits) {{\n\
+         [[maybe_unused]] static inline float ue8m0_to_f32(uint8_t bits) {{\n\
              uint32_t u = bits == 0u ? 0x00400000u : (static_cast<uint32_t>(bits) << 23);\n\
              float f;\n\
              std::memcpy(&f, &u, sizeof(f));\n\
              return f;\n\
          }}\n\
          \n\
-         static inline uint8_t amax_to_ue8m0(float amax) {{\n\
+         [[maybe_unused]] static inline uint8_t amax_to_ue8m0(float amax) {{\n\
              float scaled = std::max(amax / 448.0f, 1.17549435e-38f);\n\
              uint32_t bits;\n\
              std::memcpy(&bits, &scaled, sizeof(bits));\n\
@@ -913,7 +913,7 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch) {
              return static_cast<uint8_t>(exp_u);\n\
          }}\n\
          \n\
-         static inline uint8_t f32_to_fp8_e4m3_bits(float v) {{\n\
+         [[maybe_unused]] static inline uint8_t f32_to_fp8_e4m3_bits(float v) {{\n\
              uint32_t sign = (v < 0.0f) ? 0x80u : 0u;\n\
              float a = std::clamp(std::fabs(v), 0.0f, 448.0f);\n\
              if (a < 0.015625f) {{\n\
@@ -931,7 +931,7 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch) {
              return static_cast<uint8_t>(sign | (static_cast<uint32_t>(exp_biased) << 3) | static_cast<uint32_t>(mant));\n\
          }}\n\
          \n\
-         static inline uint8_t f32_to_e2m1_nibble(float v) {{\n\
+         [[maybe_unused]] static inline uint8_t f32_to_e2m1_nibble(float v) {{\n\
              uint8_t sign = v < 0.0f ? 8u : 0u;\n\
              float a = std::min(std::fabs(v), 6.0f);\n\
              uint8_t code = (a < 0.25f) ? 0u : (a < 0.75f) ? 1u : (a < 1.25f) ? 2u :\n\
@@ -940,17 +940,17 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch) {
              return static_cast<uint8_t>(sign | code);\n\
          }}\n\
          \n\
-         static inline float sigmoid_f32(float x) {{ return 1.0f / (1.0f + std::exp(-x)); }}\n\
-         static inline float silu_f32(float x) {{ return x * sigmoid_f32(x); }}\n\
-         static inline float softplus_f32(float x) {{ return (x > 20.0f) ? x : std::log1p(std::exp(x)); }}\n\
+         [[maybe_unused]] static inline float sigmoid_f32(float x) {{ return 1.0f / (1.0f + std::exp(-x)); }}\n\
+         [[maybe_unused]] static inline float silu_f32(float x) {{ return x * sigmoid_f32(x); }}\n\
+         [[maybe_unused]] static inline float softplus_f32(float x) {{ return (x > 20.0f) ? x : std::log1p(std::exp(x)); }}\n\
          \n\
          {simd_dot_impl}\n\
          \n\
-         static inline float simd_dot16_f32(const float* a, const float* b) {{\n\
+         [[maybe_unused]] static inline float simd_dot16_f32(const float* a, const float* b) {{\n\
              return simd_dot_f32(a, b, 16);\n\
          }}\n\
          \n\
-         static inline float dot_nvfp4_row(const uint8_t* wr, const uint8_t* sr, const float* xf, int K) {{\n\
+         [[maybe_unused]] static inline float dot_nvfp4_row(const uint8_t* wr, const uint8_t* sr, const float* xf, int K) {{\n\
              const float* lut = e4m3_lut();\n\
              float acc = 0.0f;\n\
              alignas(64) float tmp[16];\n\
@@ -968,7 +968,7 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch) {
              return acc;\n\
          }}\n\
          \n\
-         static inline float dot_q4g64_row(const uint8_t* wr, const uint16_t* sb, const float* xf, int K) {{\n\
+         [[maybe_unused]] static inline float dot_q4g64_row(const uint8_t* wr, const uint16_t* sb, const float* xf, int K) {{\n\
              float acc = 0.0f;\n\
              alignas(64) float tmp[64];\n\
              const int groups = K >> 6;\n\
@@ -986,7 +986,7 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch) {
              return acc;\n\
          }}\n\
          \n\
-         static inline float dot_q4g32_row(const uint8_t* wr, const uint16_t* sr, const float* xf, int K) {{\n\
+         [[maybe_unused]] static inline float dot_q4g32_row(const uint8_t* wr, const uint16_t* sr, const float* xf, int K) {{\n\
              float acc = 0.0f;\n\
              alignas(64) float tmp[32];\n\
              const int groups = K >> 5;\n\
@@ -1003,7 +1003,7 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch) {
              return acc;\n\
          }}\n\
          \n\
-         static inline float dot_fp8_row(const uint8_t* wr, const uint8_t* sr, const float* xf, int K, bool is_mx) {{\n\
+         [[maybe_unused]] static inline float dot_fp8_row(const uint8_t* wr, const uint8_t* sr, const float* xf, int K, bool is_mx) {{\n\
              const float* lut = e4m3_lut();\n\
              float acc = 0.0f;\n\
              alignas(64) float tmp[32];\n\
@@ -1017,7 +1017,7 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch) {
              return acc;\n\
          }}\n\
          \n\
-         static inline float dot_i8_row(const int8_t* wr, const float* xf, int K) {{\n\
+         [[maybe_unused]] static inline float dot_i8_row(const int8_t* wr, const float* xf, int K) {{\n\
              float acc = 0.0f;\n\
              alignas(64) float tmp[32];\n\
              int c = 0;\n\
@@ -1029,7 +1029,7 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch) {
              return acc;\n\
          }}\n\
          \n\
-         static inline float dot_bf16_row(const uint16_t* wr, const float* xf, int K) {{\n\
+         [[maybe_unused]] static inline float dot_bf16_row(const uint16_t* wr, const float* xf, int K) {{\n\
              float acc = 0.0f;\n\
              alignas(64) float tmp[32];\n\
              int c = 0;\n\
@@ -1041,7 +1041,7 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch) {
              return acc;\n\
          }}\n\
          \n\
-         static inline float dot_f16_row(const uint16_t* wr, const float* xf, int K) {{\n\
+         [[maybe_unused]] static inline float dot_f16_row(const uint16_t* wr, const float* xf, int K) {{\n\
              float acc = 0.0f;\n\
              alignas(64) float tmp[32];\n\
              int c = 0;\n\
