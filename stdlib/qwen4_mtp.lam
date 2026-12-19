@@ -92,24 +92,11 @@ kernel qwen4_spec_accept<N: dim = 1>(
     out mtp_sample_pos_dev: Tensor<[N], i32>,
     out accept_out_dev: Tensor<[N], u32>,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_mtp;
     pdl_wait();
     pdl_trigger();
@@ -169,24 +156,11 @@ kernel qwen4_qsa_ple_commit_batch<N: dim = 1>(
     param slot: i32,
     weight slot_ptr: Tensor<[N], i32>,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_mtp;
     pdl_trigger();
     const int eff_slot = (slot_ptr != nullptr) ? slot_ptr[0] : slot;
@@ -282,24 +256,11 @@ kernel qwen4_argmax_bf16<N: dim = 1>(
     out out_id: Tensor<[N], u32>,
     param vocab: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_mtp;
     __shared__ float s_val[32];
     __shared__ uint32_t s_idx[32];
@@ -366,7 +327,6 @@ kernel qwen4_argmax_bf16<N: dim = 1>(
 }
 
 #[doc("Composable TileProgram Qwen 4 scalar i32 in-place increment (exact 2-arg ABI).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_add_i32(
     out ptr: i32,
@@ -386,24 +346,11 @@ kernel qwen4_quantize_fp8_rows<N: dim = 1>(
     param rows: i32,
     param k: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_mtp;
     const int r = blockIdx.x;
     const int tid = threadIdx.x;
@@ -448,24 +395,11 @@ kernel qwen4_quantize_nvfp4_experts<N: dim = 1>(
     param rows_per_expert: i32,
     param k: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_mtp;
     const int e = static_cast<int>(blockIdx.x);
     if (e >= experts) return;
@@ -530,24 +464,11 @@ kernel qwen4_quantize_nvfp4_rows_bf16<N: dim = 1>(
     param rows: i32,
     param k: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_mtp;
     const int r = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
     if (r >= rows) return;
@@ -568,24 +489,11 @@ kernel qwen4_quantize_nvfp4_rows_fp8<N: dim = 1>(
     param rows: i32,
     param k: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_mtp;
     const int r = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
     if (r >= rows) return;
@@ -652,24 +560,11 @@ kernel qwen4_lm_head_nvfp4_logits_1row<N: dim = 1>(
     param head_limit: i32,
     param tail_start: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_mtp;
     const int tile = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
@@ -766,24 +661,11 @@ kernel qwen4_sample_compact_1row<N: dim = 1>(
     param tail_start: i32,
     param cand_count: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 512,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_mtp;
     const race::DraftRace* race_cfg_ptr = reinterpret_cast<const race::DraftRace*>(race_cfg);
     constexpr int kBins = 2048;
@@ -1111,24 +993,11 @@ kernel qwen4_dequant_nvfp4_unit_rows<N: dim = 1>(
     out out_unit: Tensor<[N], bf16>,
     param rows: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_mtp;
     const int row = static_cast<int>(blockIdx.x);
     if (row >= rows) return;
@@ -1182,7 +1051,6 @@ kernel qwen4_dequant_nvfp4_unit_rows<N: dim = 1>(
 }
 
 #[doc("Composable TileProgram Qwen 4 FlashHead unit-norm BF16 rows using `unit_norm` alias (exact 3-arg ABI, 2048-wide single-pass fast path).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_unit_norm_bf16_rows(
     weight src: bf16,
@@ -1191,7 +1059,7 @@ kernel qwen4_unit_norm_bf16_rows(
 ) {
     tile_program rows(rows = rows, width = 2048) {
         let x = load_tile(src, row * 2048);
-        store_tile(out_unit, row * 2048, unit_norm(x, 1e-12));
+        store_tile(out_unit, row * 2048, unit_norm(x, 0.000000000001));
     }
 }
 
@@ -1206,24 +1074,11 @@ kernel qwen4_flashhead_pick_tiles<N: dim = 1>(
     param num_clusters: i32,
     param budget_tiles: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_mtp;
     constexpr int kMaxC = 2048;
     constexpr int kBins = 256;
@@ -1447,24 +1302,11 @@ kernel qwen4_lm_head_nvfp4_flashhead_argmax_1row<N: dim = 1>(
     out partial_sum_exp: Tensor<[N], f32>,
     param vocab: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_mtp;
     const int tile = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
@@ -1608,24 +1450,11 @@ kernel qwen4_lm_head_nvfp4_flashhead_logits_1row<N: dim = 1>(
     out partial_vals: Tensor<[N], f32>,
     param vocab: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_mtp;
     const int tile = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
@@ -1715,7 +1544,6 @@ kernel qwen4_lm_head_nvfp4_flashhead_logits_1row<N: dim = 1>(
 }
 
 #[doc("Composable TileProgram Qwen 4 fixed-2048 BF16 row gather (exact 4-arg ABI, 128-bit vectorized).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_gather_bf16_rows(
     weight src: bf16,
@@ -1739,24 +1567,11 @@ kernel qwen4_flashhead_accum_centroids_smallk<N: dim = 1>(
     param n: i32,
     param k: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_mtp;
     const int c = static_cast<int>(blockIdx.x);
     if (c >= k) return;
@@ -1838,24 +1653,11 @@ kernel qwen4_flashhead_accum_centroids<N: dim = 1>(
     param n: i32,
     param k: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_mtp;
     const int tid = static_cast<int>(threadIdx.x);
     const int stride = static_cast<int>(gridDim.x);
@@ -1886,24 +1688,11 @@ kernel qwen4_flashhead_norm_centroids<N: dim = 1>(
     param k: i32,
     param n: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_mtp;
     const int c = static_cast<int>(blockIdx.x);
     if (c >= k) return;
@@ -1959,24 +1748,11 @@ kernel qwen4_lm_head_nvfp4_rows<N: dim = 1>(
     param rows: i32,
     param vocab: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_mtp;
     using siphon_ptx::cp_async16_cg;
     using siphon_ptx::cp_async16_cg_evict;
@@ -2172,24 +1948,11 @@ kernel qwen4_argmax_partials_conf<N: dim = 1>(
     out out_meta: Tensor<[N], u32>,
     param count: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_mtp;
     __shared__ float s_val[8];
     __shared__ int s_idx[8];
@@ -2328,24 +2091,11 @@ kernel qwen4_argmax_bf16_rows<N: dim = 1>(
     param rows: i32,
     param vocab: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_mtp;
     const int r = blockIdx.x;
     if (r >= rows) return;
@@ -2428,24 +2178,11 @@ kernel qwen4_argmax_bf16_rows_small<N: dim = 1>(
     param rows: i32,
     param vocab: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_mtp;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -2480,7 +2217,6 @@ kernel qwen4_argmax_bf16_rows_small<N: dim = 1>(
 }
 
 #[doc("Composable TileProgram Qwen 4 DFlash tap copy (exact 6-arg ABI, 128-bit vectorized).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_copy_tap(
     weight src: bf16,
@@ -2497,7 +2233,6 @@ kernel qwen4_copy_tap(
 }
 
 #[doc("Composable TileProgram Qwen 4 HC stream mean tap writer (exact 7-arg ABI, 128-bit vectorized).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_hc_mean_tap(
     weight hyper: bf16,
@@ -2609,24 +2344,11 @@ kernel qwen4_dflash2_conv<N: dim = 1>(
     param conv_group: i32,
     param clip_abs: f32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_mtp;
     const int row = blockIdx.x;
     if (row >= rows) return;
@@ -2669,24 +2391,11 @@ kernel qwen4_dflash2_conv_add_rms_norm<N: dim = 1>(
     param conv_group: i32,
     param eps: f32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_mtp;
     const int row = blockIdx.x;
     if (row >= rows) return;
@@ -2781,24 +2490,11 @@ kernel qwen4_dflash2_rope_store<N: dim = 1>(
     param ring_slots: i32,
     param eps: f32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_mtp;
     constexpr int kHeadDim = 128;
     constexpr int kHalf = 64;
@@ -2847,24 +2543,11 @@ kernel qwen4_dflash2_attention<N: dim = 1>(
     param ring_slots: i32,
     param causal_block: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_mtp;
     using siphon_ptx::cp_async16_cg_zfill;
     using siphon_ptx::cp_async_commit;
@@ -3168,24 +2851,11 @@ kernel qwen4_dflash2_rope_store_256<N: dim = 1>(
     param eps: f32,
     param rope_theta: f32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_mtp;
     constexpr int kHeadDim = 256;
     const int r = blockIdx.x;
@@ -3245,24 +2915,11 @@ kernel qwen4_dflash2_attention_256_gated<N: dim = 1>(
     param ring_slots: i32,
     param causal_block: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_mtp;
     constexpr int kHeadDim = 256;
     constexpr float kScale = 0.0625f;  // 1 / sqrt(256)
@@ -3349,7 +3006,6 @@ kernel qwen4_dflash2_attention_256_gated<N: dim = 1>(
 }
 
 #[doc("Composable TileProgram Qwen 4 dynamic-width BF16 row gather (exact 5-arg ABI, 128-bit vectorized).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_batch_gather_rows_bf16(
     weight src: bf16,

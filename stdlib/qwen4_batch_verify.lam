@@ -16,23 +16,17 @@ kernel qwen4_experts_gate_up_nvfp4_dedup<U: dim = 64, I: dim = 512, H: dim = 204
     param hidden: i32,
 ) {
     grid (ceil_div(I, 8), U, 1);
-    smem 0;
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (8, 2, 2048),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
         stages: 2,
         preload: 1,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         helper r#"__device__ __forceinline__ float lam_dot16_e2m1_bf16_dedup(
     const uint32_t* x_bf16x2, uint32_t w0, uint32_t w1) {
 #if SIPHON_SM89
@@ -346,23 +340,18 @@ kernel qwen4_experts_down_nvfp4_dedup<U: dim = 64, I: dim = 512, H: dim = 2048>(
     param hidden: i32,
 ) {
     grid (ceil_div(H, 32), U, 1);
-    smem 0;
 
     schedule {
         threads: 128,
         rows_per_warp: 8,
         tile: (32, 8, 512),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
         stages: 2,
         preload: 1,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         helper r#"__device__ __forceinline__ uint32_t lam_pack_bf16x2_f32(float lo, float hi) {
     const uint16_t a = __bfloat16_as_ushort(siphon_dsl::f32_to_bf16(lo));
     const uint16_t b = __bfloat16_as_ushort(siphon_dsl::f32_to_bf16(hi));
@@ -638,23 +627,20 @@ kernel qwen4_linear_nvfp4_k512_rows16<B: dim = 16, N0: dim = 2048>(
     param rows: i32,
 ) {
     grid (ceil_div(N0, 16), ceil_div(B, 16), 1);
-    smem 0;
 
     schedule {
         threads: 128,
         rows_per_warp: 4,
         tile: (16, 16, 512),
         split_k: 2,
-        vec_bytes: 16,
         unroll: 4,
         load: cp_async,
-        stages: 1,
         preload: 1,
         reduce: block,
         mma: cuda_m16n8k16_bf16,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         helper r#"struct __align__(16) LamNvfp4StageBuf16 {
     uint2 w[16][16];
     uint8_t s[16][16];
@@ -922,14 +908,12 @@ kernel qwen4_linear_nvfp4_k2048_rows16<B: dim = 16, N0: dim = 4096>(
     param rows: i32,
 ) {
     grid (ceil_div(N0, 16), ceil_div(B, 16), 1);
-    smem 0;
 
     schedule {
         threads: 256,
         rows_per_warp: 4,
         tile: (16, 16, 2048),
         split_k: 4,
-        vec_bytes: 16,
         unroll: 4,
         load: cp_async,
         stages: 2,
@@ -938,7 +922,7 @@ kernel qwen4_linear_nvfp4_k2048_rows16<B: dim = 16, N0: dim = 4096>(
         mma: cuda_m16n8k16_bf16,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         helper r#"struct __align__(16) LamNvfp4StageBuf16K2048 {
     uint2 w[16][16];
     uint8_t s[16][16];
@@ -1162,14 +1146,12 @@ kernel qwen4_linear_nvfp4_k4096_rows16<B: dim = 16, N0: dim = 2048>(
     param rows: i32,
 ) {
     grid (ceil_div(N0, 16), ceil_div(B, 16), 1);
-    smem 0;
 
     schedule {
         threads: 256,
         rows_per_warp: 4,
         tile: (16, 16, 4096),
         split_k: 4,
-        vec_bytes: 16,
         unroll: 4,
         load: cp_async,
         stages: 2,
@@ -1178,7 +1160,7 @@ kernel qwen4_linear_nvfp4_k4096_rows16<B: dim = 16, N0: dim = 2048>(
         mma: cuda_m16n8k16_bf16,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         helper r#"struct __align__(16) LamNvfp4StageBuf16K4096 {
     uint2 w[16][16];
     uint8_t s[16][16];
@@ -1392,23 +1374,19 @@ kernel qwen4_experts_gate_up_nvfp4_dedup_mma16<U: dim = 128, I: dim = 512, H: di
     param hidden: i32,
 ) {
     grid (ceil_div(I, 32), U, 1);
-    smem 0;
 
     schedule {
         threads: 128,
         rows_per_warp: 8,
         tile: (32, 16, 256),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: cp_async,
         stages: 2,
         preload: 1,
-        reduce: warp,
         mma: cuda_m16n8k16_bf16,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         helper r#"struct __align__(16) LamDedupNvfp4Stage {
     uint2 w[16][16];
     uint8_t s[16][16];
@@ -1689,23 +1667,19 @@ kernel qwen4_experts_gate_up_nvfp4_dedup_mma32<U: dim = 256, I: dim = 512, H: di
     param hidden: i32,
 ) {
     grid (ceil_div(I, 32), U, 1);
-    smem 0;
 
     schedule {
         threads: 128,
         rows_per_warp: 8,
         tile: (32, 32, 256),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: cp_async,
         stages: 2,
         preload: 1,
-        reduce: warp,
         mma: cuda_m16n8k16_bf16,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         helper r#"struct __align__(16) LamDedupNvfp4Stage32 {
     uint2 w[16][16];
     uint8_t s[16][16];
@@ -2017,23 +1991,19 @@ kernel qwen4_experts_gate_up_nvfp4_dedup_mma64<U: dim = 256, I: dim = 512, H: di
     param hidden: i32,
 ) {
     grid (ceil_div(I, 32), U, 1);
-    smem 0;
 
     schedule {
         threads: 128,
         rows_per_warp: 8,
         tile: (32, 64, 256),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: cp_async,
         stages: 2,
         preload: 1,
-        reduce: warp,
         mma: cuda_m16n8k16_bf16,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         helper r#"struct __align__(16) LamDedupNvfp4Stage64 {
     uint2 w[16][16];
     uint8_t s[16][16];
@@ -2346,23 +2316,19 @@ kernel qwen4_experts_down_nvfp4_dedup_mma16<U: dim = 128, I: dim = 512, H: dim =
     param hidden: i32,
 ) {
     grid (ceil_div(H, 32), U, 1);
-    smem 0;
 
     schedule {
         threads: 64,
         rows_per_warp: 16,
         tile: (32, 16, 256),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: cp_async,
         stages: 2,
         preload: 2,
-        reduce: warp,
         mma: cuda_m16n8k16_bf16,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         helper r#"struct __align__(16) LamDedupDownStage16 {
     uint2 w[16][16];
     uint8_t s[16][16];
@@ -2615,23 +2581,19 @@ kernel qwen4_experts_down_nvfp4_dedup_mma32<U: dim = 256, I: dim = 512, H: dim =
     param hidden: i32,
 ) {
     grid (ceil_div(H, 32), U, 1);
-    smem 0;
 
     schedule {
         threads: 64,
         rows_per_warp: 16,
         tile: (32, 32, 256),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: cp_async,
         stages: 2,
         preload: 2,
-        reduce: warp,
         mma: cuda_m16n8k16_bf16,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         helper r#"struct __align__(16) LamDedupDownStage32 {
     uint2 w[16][16];
     uint8_t s[16][16];
@@ -2886,23 +2848,19 @@ kernel qwen4_experts_down_nvfp4_dedup_mma64<U: dim = 256, I: dim = 512, H: dim =
     param hidden: i32,
 ) {
     grid (ceil_div(H, 32), U, 1);
-    smem 0;
 
     schedule {
         threads: 64,
         rows_per_warp: 16,
         tile: (32, 64, 256),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: cp_async,
         stages: 2,
         preload: 2,
-        reduce: warp,
         mma: cuda_m16n8k16_bf16,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         helper r#"struct __align__(16) LamDedupDownStage64 {
     uint2 w[16][16];
     uint8_t s[16][16];

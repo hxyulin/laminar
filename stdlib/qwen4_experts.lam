@@ -24,24 +24,11 @@ kernel qwen4_experts_gate_up_fp8_b128_grouped<N: dim = 1>(
     param hidden: i32,
     param top_k: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_experts;
     const int4* tiles4 = reinterpret_cast<const int4*>(tiles);
     experts_fp8_b128_grouped_impl<true>(x, gate_w, gate_s, up_w, up_s, mid, perm, tiles4,
@@ -63,24 +50,11 @@ kernel qwen4_experts_down_fp8_b128_grouped<N: dim = 1>(
     param inter: i32,
     param top_k: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_experts;
     const int4* tiles4 = reinterpret_cast<const int4*>(tiles);
     experts_fp8_b128_grouped_impl<false>(mid, down_w, down_s, nullptr, nullptr, down_pair, perm,
@@ -106,24 +80,11 @@ kernel qwen4_experts_gate_up_nvfp4_grouped<N: dim = 1>(
     param hidden: i32,
     param top_k: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_experts;
     const int4* tiles4 = reinterpret_cast<const int4*>(tiles);
     experts_nvfp4_grouped_impl<true>(x, gate_w, gate_s, gate_s2, up_w, up_s, up_s2, mid, perm,
@@ -146,24 +107,11 @@ kernel qwen4_experts_down_nvfp4_grouped<N: dim = 1>(
     param inter: i32,
     param top_k: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_experts;
     const int4* tiles4 = reinterpret_cast<const int4*>(tiles);
     experts_nvfp4_grouped_impl<false>(mid, down_w, down_s, down_s2, nullptr, nullptr, nullptr,
@@ -181,24 +129,11 @@ kernel qwen4_quantize_rows_nvfp4<N: dim = 1>(
     out scales: Tensor<[N], fp8_e4m3>,
     out outer: Tensor<[N], f32>,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_experts;
     pdl_trigger();
     const int row = static_cast<int>(blockIdx.x) * 8 + (threadIdx.x >> 5);
@@ -237,24 +172,11 @@ kernel qwen4_experts_gate_up_nvfp4_tc<N: dim = 1>(
     param hidden: i32,
     param top_k: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_experts;
     const int4* tiles4 = reinterpret_cast<const int4*>(tiles);
 #if !SIPHON_SM89
@@ -286,24 +208,11 @@ kernel qwen4_experts_down_nvfp4_tc<N: dim = 1>(
     param inter: i32,
     param top_k: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_experts;
     const int4* tiles4 = reinterpret_cast<const int4*>(tiles);
 #if !SIPHON_SM89

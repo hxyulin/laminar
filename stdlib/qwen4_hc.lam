@@ -8,24 +8,11 @@ kernel qwen4_tiny_gemv_bf16_rows<N: dim = 1>(
     param n: i32,
     param k: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4;
     using namespace siphon_qwen4_hc;
     switch (rows) {
@@ -76,24 +63,11 @@ kernel qwen4_hc_silu_div_fp8_sm89<N: dim = 1>(
     out inj_w: Tensor<[N], f32>,
     param rows: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4;
     using namespace siphon_qwen4_hc;
     const int r = static_cast<int>(blockIdx.x);
@@ -146,24 +120,11 @@ kernel qwen4_hc_up_mix_prefill_fp8<N: dim = 1>(
     out mixed: Tensor<[N], bf16>,
     param rows: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 128,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4;
     using namespace siphon_qwen4_hc;
     using siphon_ptx::cp_async16_cg;
@@ -396,24 +357,11 @@ kernel qwen4_hc_silu_div_mxfp8<N: dim = 1>(
     out inj_w: Tensor<[N], f32>,
     param rows: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4;
     using namespace siphon_qwen4_hc;
 #if SIPHON_SM89
@@ -476,24 +424,11 @@ kernel qwen4_hc_up_mix_from_hyper_prefill_mxfp8<N: dim = 1>(
     param rows: i32,
     param weight_len: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4;
     using namespace siphon_qwen4_hc;
 #if SIPHON_SM89
@@ -763,24 +698,11 @@ kernel qwen4_hc_down_fp8_rows<N: dim = 1>(
     param hc_count: i32,
     param hc_h: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4;
     using namespace siphon_qwen4_hc;
     __shared__ float s_red[8][8];
@@ -799,7 +721,6 @@ kernel qwen4_hc_down_fp8_rows<N: dim = 1>(
 }
 
 #[doc("Composable TileProgram Qwen 4 hyper-connection sigmoid-weighted stream mix (exact 6-arg ABI, 128-bit vectorized).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 4, max_spills = 0)]
 kernel qwen4_hc_mix(
     weight up_logits: bf16,
@@ -822,7 +743,6 @@ kernel qwen4_hc_mix(
 }
 
 #[doc("Composable TileProgram Qwen 4 hyper-connection fused RMSNorm1p + stream mix (exact 9-arg ABI, 128-bit vectorized).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 4, max_spills = 0)]
 kernel qwen4_hc_mix_from_hyper(
     weight up_logits: bf16,
@@ -841,7 +761,7 @@ kernel qwen4_hc_mix_from_hyper(
         for s in 0..hc_count {
             let u = load_tile(up_logits, (row * hc_count + s) * hidden);
             let h = load_tile(hyper, (row * hc_count + s) * hidden);
-            let w = load_tile(norm_w, (s * hidden) % weight_len);
+            let w = load_tile(norm_w, s * hidden % weight_len);
             let ir = load_scalar(inv_rms, row * hc_count + s);
             acc += sigmoid(u) * round_to(bf16, h * ir * (1.0 + w));
         }
@@ -866,24 +786,11 @@ kernel qwen4_hc_inject_rms_norm_1p_prefill_mxfp8<N: dim = 1>(
     param weight_len: i32,
     param eps: f32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4;
     using namespace siphon_qwen4_hc;
     constexpr int kHidden = 2048;
@@ -1120,24 +1027,11 @@ kernel qwen4_hc_up_mix_bf16<N: dim = 1>(
     param hidden: i32,
     param pdl: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4;
     using namespace siphon_qwen4_hc;
     const int tid = threadIdx.x;
@@ -1222,24 +1116,11 @@ kernel qwen4_ple_gather_fp8<N: dim = 1>(
     param ple_head_dim: i32,
     param eos_id: i64,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4;
     using namespace siphon_qwen4_hc;
     const int r = blockIdx.x;
@@ -1299,24 +1180,11 @@ kernel qwen4_ple_gather_fp8_vec4<N: dim = 1>(
     param heads_per_ngram: i32,
     param eos_id: i64,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4;
     using namespace siphon_qwen4_hc;
     const int warp_in_cta = static_cast<int>(threadIdx.x) >> 5;
@@ -1391,24 +1259,11 @@ kernel qwen4_ple_gather_bf16<N: dim = 1>(
     param ple_head_dim: i32,
     param eos_id: i64,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4;
     using namespace siphon_qwen4_hc;
     const int r = blockIdx.x;
@@ -1451,7 +1306,6 @@ kernel qwen4_ple_gather_bf16<N: dim = 1>(
 }
 
 #[doc("Composable TileProgram Qwen 4 staged FP8 E4M3 -> BF16 PLE dequantization (exact 4-arg ABI).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_ple_dequant_staged_fp8(
     weight staged_fp8: fp8_e4m3,
@@ -1466,7 +1320,6 @@ kernel qwen4_ple_dequant_staged_fp8(
 }
 
 #[doc("Composable TileProgram Qwen 4 staged BF16 PLE vectorized copy (exact 3-arg ABI).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_ple_copy_staged_bf16(
     weight staged_bf16: bf16,
@@ -1500,7 +1353,6 @@ kernel qwen4_ple_update_hist(
 }
 
 #[doc("Composable TileProgram Qwen 4 PLE signed-sqrt gating (exact 7-arg ABI, 128-bit vectorized fast path).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_ple_gate(
     weight key_normed: bf16,
@@ -1515,14 +1367,13 @@ kernel qwen4_ple_gate(
         let k = load_tile(key_normed, row * hidden);
         let q = load_tile(query_normed, row * hidden);
         let g_raw = reduce_sum(k * q) * rsqrt(hidden);
-        let sig = sigmoid(sign(g_raw) * sqrt(max(abs(g_raw), 1e-6)));
-        let v = load_tile(value, (row / hc_count) * hidden);
+        let sig = sigmoid(sign(g_raw) * sqrt(max(abs(g_raw), 0.000001)));
+        let v = load_tile(value, row / hc_count * hidden);
         store_tile(gated_value, row * hidden, sig * v);
     }
 }
 
 #[doc("Composable Scan IR Qwen 4 PLE dilated causal conv1d + gated residual add (K=4, dilation=3, exact 7-arg ABI).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_ple_dilated_conv_add(
     out hidden_states: bf16,
@@ -1551,7 +1402,6 @@ kernel qwen4_ple_dilated_conv_add(
 }
 
 #[doc("Composable Scan IR Qwen 4 PLE parallel dilated causal conv1d + gated residual add (K=4, dilation=3, exact 7-arg ABI).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_ple_dilated_conv_add_parallel(
     out hidden_states: bf16,
@@ -1581,7 +1431,6 @@ kernel qwen4_ple_dilated_conv_add_parallel(
 }
 
 #[doc("Composable Scan IR Qwen 4 PLE dilated conv1d state update (K=4, dilation=3, exact 4-arg ABI).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_ple_dilated_conv_update_state(
     weight x_normed: bf16,
@@ -1598,11 +1447,10 @@ kernel qwen4_ple_dilated_conv_update_state(
         rows = rows,
         input = x_normed,
         state = conv_state,
-    ) {}
+    );
 }
 
 #[doc("Composable Scan IR Qwen 4 PLE verify dilated causal conv1d + history recording (K=4, dilation=3, exact 9-arg ABI).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_ple_dilated_conv_add_verify(
     out hidden_states: bf16,
@@ -1625,8 +1473,8 @@ kernel qwen4_ple_dilated_conv_add_verify(
         input = x_normed,
         weight = weight,
         state = conv_in,
-        hist = conv_hist,
         output = hidden_states,
+        hist = conv_hist,
         branch_parent = branch_parent_ptr,
     ) {
         epilogue {
@@ -1652,24 +1500,11 @@ kernel qwen4_ple_gather_fp8_batch<N: dim = 1>(
     param ple_head_dim: i32,
     param eos_id: i64,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4;
     using namespace siphon_qwen4_hc;
     const int r = static_cast<int>(blockIdx.x);
@@ -1712,24 +1547,11 @@ kernel qwen4_ple_gather_bf16_batch<N: dim = 1>(
     param ple_head_dim: i32,
     param eos_id: i64,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4;
     using namespace siphon_qwen4_hc;
     const int r = static_cast<int>(blockIdx.x);
@@ -1771,7 +1593,6 @@ kernel qwen4_ple_update_hist_batch(
 }
 
 #[doc("Composable Scan IR Qwen 4 PLE batched indirect dilated causal conv1d + add (K=4, dilation=3, exact 8-arg ABI).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_ple_dilated_conv_add_batch(
     out hidden_states: bf16,
@@ -1792,9 +1613,9 @@ kernel qwen4_ple_dilated_conv_add_batch(
         batch = batch,
         input = x_normed,
         weight = weight,
+        output = hidden_states,
         ptrs = conv_ptrs,
         slot_ids = slot_ids,
-        output = hidden_states,
     ) {
         epilogue {
             load_scalar(hidden_states, elem) + load_scalar(gated_value, elem) + silu(acc)
@@ -1820,24 +1641,11 @@ kernel qwen4_ple_gather_fp8_batch_verify<N: dim = 1>(
     param ple_head_dim: i32,
     param eos_id: i64,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4;
     using namespace siphon_qwen4_hc;
     const int r = static_cast<int>(blockIdx.x);
@@ -1888,24 +1696,11 @@ kernel qwen4_ple_gather_bf16_batch_verify<N: dim = 1>(
     param ple_head_dim: i32,
     param eos_id: i64,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4;
     using namespace siphon_qwen4_hc;
     const int r = static_cast<int>(blockIdx.x);
@@ -1939,7 +1734,6 @@ kernel qwen4_ple_gather_bf16_batch_verify<N: dim = 1>(
 }
 
 #[doc("Composable Scan IR Qwen 4 PLE batched verify dilated causal conv1d + add (K=4, dilation=3, exact 10-arg ABI).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_ple_dilated_conv_add_batch_verify(
     out hidden_states: bf16,
@@ -1963,10 +1757,10 @@ kernel qwen4_ple_dilated_conv_add_batch_verify(
         window = w,
         input = x_normed,
         weight = weight,
+        output = hidden_states,
+        hist = x_hist,
         ptrs = conv_ptrs,
         slot_ids = slot_ids,
-        hist = x_hist,
-        output = hidden_states,
     ) {
         epilogue {
             load_scalar(hidden_states, elem) + load_scalar(gated_value, elem) + silu(acc)

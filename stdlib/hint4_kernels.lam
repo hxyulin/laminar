@@ -8,23 +8,14 @@ kernel hint4_h256_quant_b256f(
     param K: i32,
 ) {
     grid (64, 1, 1);
-    smem 0;
 
     schedule {
         threads: 128,
-        rows_per_warp: 1,
         tile: (1, 1, 256),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    siphon_hint4::hint4_h256_quant_b256f_impl(x, xq, xs_bm, M, K);"#;
     }
 }
@@ -39,23 +30,14 @@ kernel hint4_h256_quant_b256f_rm(
     param K: i32,
 ) {
     grid (64, 1, 1);
-    smem 0;
 
     schedule {
         threads: 128,
-        rows_per_warp: 1,
         tile: (1, 1, 256),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    siphon_dsl::pdl_trigger();
     siphon_hint4::hint4_h256_quant_b256f_rm_impl(x, xq, xs_rm, M, K);"#;
     }
@@ -70,23 +52,14 @@ kernel hint4_h256_rot_bf16_to_f16(
     param K: i32,
 ) {
     grid (64, 1, 1);
-    smem 0;
 
     schedule {
         threads: 128,
-        rows_per_warp: 1,
         tile: (1, 1, 256),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    siphon_hint4::hint4_h256_rot_bf16_to_f16_impl(x, out, M, K);"#;
     }
 }
@@ -100,23 +73,14 @@ kernel hint4_repack_codes_paired(
     param K: i32,
 ) {
     grid (256, 1, 1);
-    smem 0;
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (1, 1, 32),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    siphon_hint4::hint4_repack_codes_paired_impl(src, dst, total_rows, K);"#;
     }
 }
@@ -139,19 +103,14 @@ kernel hint4l_gemm_b256f_128x64(
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (128, 64, 64),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: cp_async,
         stages: 3,
-        preload: 0,
-        reduce: warp,
         mma: cuda_m16n8k32_int8,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    siphon_hint4::hint4_gemm_b256f_impl<false, 128, 64, 8, 1>(X, Xs, W, Wsel, Ws, Out, M_e, N, K);"#;
     }
 }
@@ -174,19 +133,14 @@ kernel hint4l_gemm_b256f_64x128(
 
     schedule {
         threads: 128,
-        rows_per_warp: 1,
         tile: (64, 128, 64),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: cp_async,
         stages: 3,
-        preload: 0,
-        reduce: warp,
         mma: cuda_m16n8k32_int8,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    siphon_hint4::hint4_gemm_b256f_impl<false, 64, 128, 4, 1>(X, Xs, W, Wsel, Ws, Out, M_e, N, K);"#;
     }
 }
@@ -209,19 +163,14 @@ kernel hint4xl_gemm_b256f_128x64(
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (128, 64, 64),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: cp_async,
         stages: 3,
-        preload: 0,
-        reduce: warp,
         mma: cuda_m16n8k32_int8,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    siphon_hint4::hint4_gemm_b256f_impl<true, 128, 64, 8, 1>(X, Xs, W, Wsel, Ws, Out, M_e, N, K);"#;
     }
 }
@@ -244,19 +193,14 @@ kernel hint4xl_gemm_b256f_64x128(
 
     schedule {
         threads: 128,
-        rows_per_warp: 1,
         tile: (64, 128, 64),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: cp_async,
         stages: 3,
-        preload: 0,
-        reduce: warp,
         mma: cuda_m16n8k32_int8,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    siphon_hint4::hint4_gemm_b256f_impl<true, 64, 128, 4, 1>(X, Xs, W, Wsel, Ws, Out, M_e, N, K);"#;
     }
 }
@@ -279,19 +223,14 @@ kernel hint4l_moe_gate_up_swiglu_prefill_128x64(
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (128, 64, 64),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: cp_async,
         stages: 3,
-        preload: 0,
-        reduce: warp,
         mma: cuda_m16n8k32_int8,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    siphon_hint4::hint4_moe_gate_up_swiglu_prefill_impl<false, 64, 64>(X, Xs, W_gu, Sel_gu, Sc_gu, Mid, M_e, inter, K);"#;
     }
 }
@@ -314,19 +253,14 @@ kernel hint4l_moe_gate_up_swiglu_prefill_64x128(
 
     schedule {
         threads: 128,
-        rows_per_warp: 1,
         tile: (64, 128, 64),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: cp_async,
         stages: 3,
-        preload: 0,
-        reduce: warp,
         mma: cuda_m16n8k32_int8,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    siphon_hint4::hint4_moe_gate_up_swiglu_prefill_impl<false, 32, 128>(X, Xs, W_gu, Sel_gu, Sc_gu, Mid, M_e, inter, K);"#;
     }
 }
@@ -349,19 +283,14 @@ kernel hint4xl_moe_gate_up_swiglu_prefill_128x64(
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (128, 64, 64),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: cp_async,
         stages: 3,
-        preload: 0,
-        reduce: warp,
         mma: cuda_m16n8k32_int8,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    siphon_hint4::hint4_moe_gate_up_swiglu_prefill_impl<true, 64, 64>(X, Xs, W_gu, Sel_gu, Sc_gu, Mid, M_e, inter, K);"#;
     }
 }
@@ -384,19 +313,14 @@ kernel hint4xl_moe_gate_up_swiglu_prefill_64x128(
 
     schedule {
         threads: 128,
-        rows_per_warp: 1,
         tile: (64, 128, 64),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: cp_async,
         stages: 3,
-        preload: 0,
-        reduce: warp,
         mma: cuda_m16n8k32_int8,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    siphon_hint4::hint4_moe_gate_up_swiglu_prefill_impl<true, 32, 128>(X, Xs, W_gu, Sel_gu, Sc_gu, Mid, M_e, inter, K);"#;
     }
 }
@@ -420,17 +344,13 @@ kernel hint4l_moe_gate_up_swiglu_decode_dp4a(
         threads: 256,
         rows_per_warp: 2,
         tile: (16, 1, 2048),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
         stages: 2,
         preload: 1,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    siphon_hint4::hint4_moe_gate_up_swiglu_decode_impl<false, false>(X_bf16, topk_ids, W_gu, Sel_gu, Sc_gu, Mid, inter);"#;
     }
 }
@@ -454,17 +374,13 @@ kernel hint4l_moe_gate_up_swiglu_decode_w4a16(
         threads: 256,
         rows_per_warp: 2,
         tile: (16, 1, 2048),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
         stages: 2,
         preload: 1,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    siphon_hint4::hint4_moe_gate_up_swiglu_decode_impl<false, true>(X_bf16, topk_ids, W_gu, Sel_gu, Sc_gu, Mid, inter);"#;
     }
 }
@@ -488,17 +404,13 @@ kernel hint4xl_moe_gate_up_swiglu_decode_w4a16(
         threads: 256,
         rows_per_warp: 2,
         tile: (16, 1, 2048),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
         stages: 2,
         preload: 1,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    siphon_hint4::hint4_moe_gate_up_swiglu_decode_impl<true, true>(X_bf16, topk_ids, W_gu, Sel_gu, Sc_gu, Mid, inter);"#;
     }
 }
@@ -524,19 +436,14 @@ kernel hint4l_moe_down_combine_decode_dp4a(
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (8, 1, 512),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
         stages: 2,
         preload: 1,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    siphon_hint4::hint4_moe_down_combine_decode_impl<false, false>(Mid_bf16, topk_ids, topk_weights, W_dn, Sel_dn, Sc_dn, shared_out, shared_gate, Out, H, top_k);"#;
     }
 }
@@ -562,19 +469,14 @@ kernel hint4l_moe_down_combine_decode_w4a16(
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (8, 1, 512),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
         stages: 2,
         preload: 1,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    siphon_hint4::hint4_moe_down_combine_decode_impl<false, true>(Mid_bf16, topk_ids, topk_weights, W_dn, Sel_dn, Sc_dn, shared_out, shared_gate, Out, H, top_k);"#;
     }
 }
@@ -600,19 +502,14 @@ kernel hint4xl_moe_down_combine_decode_w4a16(
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (8, 1, 512),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
         stages: 2,
         preload: 1,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    siphon_hint4::hint4_moe_down_combine_decode_impl<true, true>(Mid_bf16, topk_ids, topk_weights, W_dn, Sel_dn, Sc_dn, shared_out, shared_gate, Out, H, top_k);"#;
     }
 }
@@ -639,19 +536,14 @@ kernel hint4l_moe_gate_up_swiglu_grouped(
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (128, 64, 64),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: cp_async,
         stages: 3,
-        preload: 0,
-        reduce: warp,
         mma: cuda_m16n8k32_int8,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    siphon_hint4::hint4_moe_gate_up_swiglu_grouped_impl<false>(X_i8, Xs_rm, W_gu, Sel_gu, Sc_gu, Mid, perm, tiles, group_counts, inter, K, top_k);"#;
     }
 }
@@ -678,19 +570,14 @@ kernel hint4xl_moe_gate_up_swiglu_grouped(
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (128, 64, 64),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: cp_async,
         stages: 3,
-        preload: 0,
-        reduce: warp,
         mma: cuda_m16n8k32_int8,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    siphon_hint4::hint4_moe_gate_up_swiglu_grouped_impl<true>(X_i8, Xs_rm, W_gu, Sel_gu, Sc_gu, Mid, perm, tiles, group_counts, inter, K, top_k);"#;
     }
 }
@@ -716,19 +603,14 @@ kernel hint4l_moe_down_grouped(
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (128, 64, 64),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: cp_async,
         stages: 3,
-        preload: 0,
-        reduce: warp,
         mma: cuda_m16n8k32_int8,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    siphon_hint4::hint4_moe_down_grouped_impl<false>(Mid_i8, Mid_s_rm, W_dn, Sel_dn, Sc_dn, DownPair, perm, tiles, group_counts, H, K);"#;
     }
 }
@@ -754,19 +636,14 @@ kernel hint4xl_moe_down_grouped(
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (128, 64, 64),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: cp_async,
         stages: 3,
-        preload: 0,
-        reduce: warp,
         mma: cuda_m16n8k32_int8,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    siphon_hint4::hint4_moe_down_grouped_impl<true>(Mid_i8, Mid_s_rm, W_dn, Sel_dn, Sc_dn, DownPair, perm, tiles, group_counts, H, K);"#;
     }
 }
@@ -793,19 +670,14 @@ kernel hint4xl_moe_gate_up_swiglu_grouped_k128(
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (128, 64, 128),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: cp_async,
         stages: 2,
-        preload: 0,
-        reduce: warp,
         mma: cuda_m16n8k32_int8,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    siphon_hint4::hint4xl_moe_gate_up_swiglu_grouped_k128_impl(X_i8, Xs_rm, W_gu, Sel_gu, Sc_gu, Mid, perm, tiles, group_counts, inter, K, top_k);"#;
     }
 }
@@ -831,19 +703,14 @@ kernel hint4xl_moe_down_grouped_k128(
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (128, 64, 128),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: cp_async,
         stages: 2,
-        preload: 0,
-        reduce: warp,
         mma: cuda_m16n8k32_int8,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    siphon_hint4::hint4xl_moe_down_grouped_k128_impl(Mid_i8, Mid_s_rm, W_dn, Sel_dn, Sc_dn, DownPair, perm, tiles, group_counts, H, K);"#;
     }
 }

@@ -26,7 +26,6 @@ kernel qwen4_gdn_conv1d_silu(
 }
 
 #[doc("Composable Scan IR Qwen 4 GDN parallel causal conv1d + SiLU (exact 6-arg ABI, 8-ch uint4 fast path).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_gdn_conv1d_silu_parallel(
     weight x: bf16,
@@ -54,7 +53,6 @@ kernel qwen4_gdn_conv1d_silu_parallel(
 }
 
 #[doc("Composable Scan IR Qwen 4 GDN conv1d state update (exact 4-arg ABI).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_gdn_conv1d_update_state(
     weight x: bf16,
@@ -70,7 +68,7 @@ kernel qwen4_gdn_conv1d_update_state(
         rows = rows,
         input = x,
         state = conv_state,
-    ) {}
+    );
 }
 
 #[doc("Declarative Scan IR Qwen 4 GDN recurrence (f32 state, exact 10-arg ABI, PDL).")]
@@ -117,24 +115,11 @@ kernel qwen4_gdn_prefill_chunk32<N: dim = 1>(
     param num_k_heads: i32,
     param num_v_heads: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_gdn;
     using siphon_ptx::ldmatrix_x2;
     using siphon_ptx::ldmatrix_x2_trans;
@@ -622,24 +607,11 @@ kernel qwen4_gdn_chunk64_wy<N: dim = 1>(
     param num_k_heads: i32,
     param num_v_heads: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_gdn;
     using siphon_ptx::ldmatrix_x2;
     using siphon_ptx::ldmatrix_x2_trans;
@@ -1148,24 +1120,11 @@ kernel qwen4_gdn_chunk64_state<N: dim = 1>(
     param num_k_heads: i32,
     param num_v_heads: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_gdn;
     gdn_chunk64_state_impl<0>(q_norm_buf, k_norm_buf, w_buf, u_buf, qs_buf, exp_g_buf, exp_tail_buf,
                               state, rows, num_k_heads, num_v_heads);"#;
@@ -1187,24 +1146,11 @@ kernel qwen4_gdn_chunk64_state_fp16<N: dim = 1>(
     param num_k_heads: i32,
     param num_v_heads: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_gdn;
     gdn_chunk64_state_impl<1>(q_norm_buf, k_norm_buf, w_buf, u_buf, qs_buf, exp_g_buf, exp_tail_buf,
                               state, rows, num_k_heads, num_v_heads);"#;
@@ -1226,24 +1172,11 @@ kernel qwen4_gdn_chunk64_state_bf16<N: dim = 1>(
     param num_k_heads: i32,
     param num_v_heads: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_gdn;
     gdn_chunk64_state_impl<2>(q_norm_buf, k_norm_buf, w_buf, u_buf, qs_buf, exp_g_buf, exp_tail_buf,
                               state, rows, num_k_heads, num_v_heads);"#;
@@ -1265,24 +1198,11 @@ kernel qwen4_gdn_chunk64_state_fp8<N: dim = 1>(
     param num_k_heads: i32,
     param num_v_heads: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_gdn;
     gdn_chunk64_state_impl<3>(q_norm_buf, k_norm_buf, w_buf, u_buf, qs_buf, exp_g_buf, exp_tail_buf,
                               state, rows, num_k_heads, num_v_heads);"#;
@@ -1302,24 +1222,11 @@ kernel qwen4_gdn_chunk64_out<N: dim = 1>(
     param num_k_heads: i32,
     param num_v_heads: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_gdn;
     using siphon_ptx::ldmatrix_x2;
     using siphon_ptx::ldmatrix_x2_trans;
@@ -1533,10 +1440,6 @@ kernel qwen4_rms_norm_gated(
     param eps: f32,
     param use_sigmoid: i32,
 ) {
-    schedule {
-        threads: 256,
-    }
-
     tile_program warp_rows(rows = total_heads, width = 128) {
         let w = load_tile(weight, 0);
         let g = load_tile(gate, row * 128);
@@ -1546,6 +1449,10 @@ kernel qwen4_rms_norm_gated(
         let sc = round_to(bf16, w * n);
         let act_v = select(use_sigmoid, sigmoid(g), silu(g));
         store_tile(out, row * 128, sc * act_v);
+    }
+
+    schedule {
+        threads: 256,
     }
 }
 
@@ -1563,24 +1470,11 @@ kernel qwen4_rms_norm_gated_vec4<N: dim = 1>(
     param eps: f32,
     param use_sigmoid: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_gdn;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -1677,8 +1571,8 @@ kernel qwen4_gdn_conv1d_silu_verify(
         input = x,
         weight = weight,
         state = conv_in,
-        hist = conv_hist,
         output = out,
+        hist = conv_hist,
         branch_parent = branch_parent_ptr,
     ) {
         epilogue {
@@ -1688,7 +1582,6 @@ kernel qwen4_gdn_conv1d_silu_verify(
 }
 
 #[doc("Declarative Scan IR Qwen 4 GDN verify recurrence saving full F32 state history (exact 11-arg ABI).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_gdn_recurrence_verify(
     weight conv_qkv: bf16,
@@ -1721,7 +1614,6 @@ kernel qwen4_gdn_recurrence_verify(
 }
 
 #[doc("Declarative Scan IR Qwen 4 GDN verify-record recurrence (f32 state, exact 14-arg ABI).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_gdn_recurrence_verify_record(
     weight conv_qkv: bf16,
@@ -1758,7 +1650,6 @@ kernel qwen4_gdn_recurrence_verify_record(
 }
 
 #[doc("Declarative Scan IR Qwen 4 single-layer GDN commit replay (F32 state, exact 10-arg ABI).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_gdn_commit_replay(
     weight rec_k: f32,
@@ -1786,7 +1677,6 @@ kernel qwen4_gdn_commit_replay(
 }
 
 #[doc("Declarative Scan IR Qwen 4 multi-layer GDN commit replay (f32 state, exact 9-arg ABI).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_gdn_commit_replay_batch(
     weight layer_ptrs: u64,
@@ -1831,9 +1721,9 @@ kernel qwen4_gdn_conv1d_silu_batch(
         batch = batch,
         input = x,
         weight = weight,
+        output = out,
         ptrs = conv_ptrs,
         slot_ids = slot_ids,
-        output = out,
     ) {
         epilogue {
             silu(acc)
@@ -2013,7 +1903,6 @@ kernel qwen4_gdn_recurrence_verify_record_bf16(
 }
 
 #[doc("Declarative Scan IR Qwen 4 multi-layer GDN commit replay (f16 state, exact 9-arg ABI).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_gdn_commit_replay_batch_fp16(
     weight layer_ptrs: u64,
@@ -2040,7 +1929,6 @@ kernel qwen4_gdn_commit_replay_batch_fp16(
 }
 
 #[doc("Declarative Scan IR Qwen 4 multi-layer GDN commit replay (bf16 state, exact 9-arg ABI).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_gdn_commit_replay_batch_bf16(
     weight layer_ptrs: u64,
@@ -2160,24 +2048,11 @@ kernel qwen4_gdn_fused_step_fp16<N: dim = 1>(
     param eps: f32,
     param use_sigmoid: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_gdn;
     gdn_fused_step_u16_impl<false>(raw_qkv, conv_w, conv_state, b_in, a_in, x_mixed, w_b, w_a,
                                    a_log, dt_bias, z_in, norm_w, state, core_out, normed_out,
@@ -2211,24 +2086,11 @@ kernel qwen4_gdn_fused_step_bf16<N: dim = 1>(
     param eps: f32,
     param use_sigmoid: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_gdn;
     gdn_fused_step_u16_impl<true>(raw_qkv, conv_w, conv_state, b_in, a_in, x_mixed, w_b, w_a,
                                   a_log, dt_bias, z_in, norm_w, state, core_out, normed_out,
@@ -2268,7 +2130,6 @@ kernel qwen4_gdn_recurrence_fp8(
 }
 
 #[doc("Declarative Scan IR Qwen 4 multi-layer GDN commit replay (fp8_e4m3 state, exact 9-arg ABI).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_gdn_commit_replay_batch_fp8(
     weight layer_ptrs: u64,
@@ -2317,10 +2178,10 @@ kernel qwen4_gdn_conv1d_silu_batch_verify(
         window = w,
         input = x,
         weight = weight,
+        output = out,
+        hist = raw_qkv_hist,
         ptrs = conv_ptrs,
         slot_ids = slot_ids,
-        hist = raw_qkv_hist,
-        output = out,
     ) {
         epilogue {
             silu(acc)
@@ -2488,7 +2349,6 @@ kernel qwen4_gdn_recurrence_verify_record_batch_fp8(
 }
 
 #[doc("Declarative Scan IR Qwen 4 multi-slot GDN commit replay (f32 state, exact 8-arg ABI).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_gdn_commit_replay_multi_slot_f32(
     weight layer_ptrs: u64,
@@ -2516,7 +2376,6 @@ kernel qwen4_gdn_commit_replay_multi_slot_f32(
 }
 
 #[doc("Declarative Scan IR Qwen 4 multi-slot GDN commit replay (f16 state, exact 8-arg ABI).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_gdn_commit_replay_multi_slot_fp16(
     weight layer_ptrs: u64,
@@ -2545,7 +2404,6 @@ kernel qwen4_gdn_commit_replay_multi_slot_fp16(
 }
 
 #[doc("Declarative Scan IR Qwen 4 multi-slot GDN commit replay (bf16 state, exact 8-arg ABI).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_gdn_commit_replay_multi_slot_bf16(
     weight layer_ptrs: u64,
@@ -2574,7 +2432,6 @@ kernel qwen4_gdn_commit_replay_multi_slot_bf16(
 }
 
 #[doc("Declarative Scan IR Qwen 4 multi-slot GDN commit replay (fp8_e4m3 state, exact 8-arg ABI).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_gdn_commit_replay_multi_slot_fp8(
     weight layer_ptrs: u64,

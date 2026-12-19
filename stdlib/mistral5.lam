@@ -477,7 +477,6 @@ kernel ml5_dsa_indexer_scores {
     attention_desc(
         op = dsa_indexer_scores,
         kv_enc = bf16,
-        head_dim = 128,
         num_q_heads = 4,
         num_kv_heads = 1,
     );
@@ -489,7 +488,6 @@ kernel ml5_dsa_indexer_topk {
     attention_desc(
         op = dsa_indexer_topk,
         kv_enc = bf16,
-        head_dim = 128,
         num_q_heads = 4,
         num_kv_heads = 1,
     );
@@ -816,7 +814,6 @@ kernel ml5_dsa_indexer_scores_fp8 {
     attention_desc(
         op = dsa_indexer_scores,
         kv_enc = fp8_e4m3,
-        head_dim = 128,
         num_q_heads = 4,
         num_kv_heads = 1,
     );
@@ -949,7 +946,6 @@ kernel ml5_dsa_idx_k_norm_append_int4 {
     attention_desc(
         op = dsa_idx_k_norm_append,
         kv_enc = int4_g32,
-        head_dim = 128,
         num_q_heads = 4,
         num_kv_heads = 1,
     );
@@ -961,7 +957,6 @@ kernel ml5_dsa_indexer_scores_int4 {
     attention_desc(
         op = dsa_indexer_scores,
         kv_enc = int4_g32,
-        head_dim = 128,
         num_q_heads = 4,
         num_kv_heads = 1,
     );

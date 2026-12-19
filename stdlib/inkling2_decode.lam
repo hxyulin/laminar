@@ -62,24 +62,14 @@ kernel inkling2_depth_attn_c1_pre_2304(
     param eps: f32,
     param scale: f32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 576,
-        rows_per_warp: 1,
         tile: (1, 1, 2304),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
         reduce: block,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    constexpr int kHidden = 2304;
     constexpr int kVec = 4;
     constexpr int kWarps = 18;
@@ -234,23 +224,15 @@ kernel inkling2_experts_w13_softcap_nvfp4_decode<E: dim = 8>(
     param up_cap: f32,
 ) {
     grid (288, E, 1);
-    smem 0;
 
     schedule {
         threads: 128,
-        rows_per_warp: 1,
         tile: (4, 1, 2304),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         helper r#"__device__ __forceinline__ float ink2_softcap(float v, float cap) {
     return cap * tanhf(v / cap);
 }

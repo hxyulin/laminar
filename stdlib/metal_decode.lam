@@ -1,8 +1,3 @@
-// Pure declarative F32 / Q4G64 decode kernels (previously Metal-only intrinsics).
-//
-// Zero handwritten MSL: lowers automatically to vectorized Apple Silicon Metal (`float4` / `uint4`),
-// CUDA, Vulkan, and CPU SIMD via Laminar's first-class declarative IR.
-
 #[doc("Pure declarative F32 RMSNorm (128-bit float4 vectorized on Metal, CUDA, Vulkan, and CPU SIMD).")]
 #[occupancy(min_blocks = 4, max_spills = 0)]
 kernel siphon_rmsnorm_f32 {

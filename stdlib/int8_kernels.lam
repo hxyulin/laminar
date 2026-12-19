@@ -437,17 +437,21 @@ kernel stdlib_hint4xl_gemv_dp4a(
         threads: 256,
         rows_per_warp: 2,
         tile: (16, 1, 256),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
         stages: 2,
         preload: 1,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    fallback op hint4xl_gemm(
+        m = 1,
+        n = 4096,
+        k = 2048,
+        per_row = false,
+        out = bf16,
+    );
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
         helper r#"__device__ __constant__ uint8_t kLaminarGemvH256SignMask[512] = {
     0x8b, 0xb8, 0x23, 0x02, 0x3d, 0xd6, 0x45, 0xb3, 0xe7, 0xa6, 0x4b, 0x71, 0x2f, 0xc2, 0xd4, 0x58,
     0x16, 0xdb, 0x96, 0x94, 0xe4, 0x43, 0xeb, 0xe8, 0xba, 0x91, 0xdc, 0x6e, 0x67, 0xd7, 0xb4, 0x68,
@@ -663,14 +667,6 @@ __device__ __forceinline__ void laminar_gemv_decode_lut16_8w(
     }"#;
     }
 
-    fallback op hint4xl_gemm(
-        m = 1,
-        n = 4096,
-        k = 2048,
-        per_row = false,
-        out = bf16,
-    );
-
     intrinsic vulkan {
         helper r#"float laminar_vk_h256_sign(uint k) {
     uint x = k ^ 0x9e3779b9u;
@@ -825,17 +821,21 @@ kernel stdlib_hint4xl_gate_up_dp4a(
         threads: 256,
         rows_per_warp: 2,
         tile: (16, 1, 2048),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
         stages: 2,
         preload: 1,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    fallback op hint4xl_moe(
+        hidden = 2048,
+        intermediate = 512,
+        top_k = 8,
+        stage = gate_up,
+        out = bf16,
+    );
+
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         helper r#"__device__ __constant__ uint8_t kLaminarH256SignMask[512] = {
     0x8b, 0xb8, 0x23, 0x02, 0x3d, 0xd6, 0x45, 0xb3, 0xe7, 0xa6, 0x4b, 0x71, 0x2f, 0xc2, 0xd4, 0x58,
     0x16, 0xdb, 0x96, 0x94, 0xe4, 0x43, 0xeb, 0xe8, 0xba, 0x91, 0xdc, 0x6e, 0x67, 0xd7, 0xb4, 0x68,
@@ -1225,14 +1225,6 @@ __device__ __forceinline__ void laminar_decode_lut16_8w(
     }"#;
     }
 
-    fallback op hint4xl_moe(
-        hidden = 2048,
-        intermediate = 512,
-        top_k = 8,
-        stage = gate_up,
-        out = bf16,
-    );
-
     intrinsic vulkan {
         helper r#"float laminar_gu_vk_load_bf16(uint word, uint half_idx) {
     uint bits = ((word >> (half_idx * 16u)) & 0xffffu) << 16u;
@@ -1402,17 +1394,21 @@ kernel stdlib_hint4xl_down_combine_dp4a(
         threads: 256,
         rows_per_warp: 2,
         tile: (16, 1, 512),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
         stages: 2,
         preload: 1,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    fallback op hint4xl_moe(
+        hidden = 2048,
+        intermediate = 512,
+        top_k = 8,
+        stage = down_combine,
+        out = bf16,
+    );
+
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         helper r#"__device__ __constant__ uint8_t kLaminarDnH256SignMask[512] = {
     0x8b, 0xb8, 0x23, 0x02, 0x3d, 0xd6, 0x45, 0xb3, 0xe7, 0xa6, 0x4b, 0x71, 0x2f, 0xc2, 0xd4, 0x58,
     0x16, 0xdb, 0x96, 0x94, 0xe4, 0x43, 0xeb, 0xe8, 0xba, 0x91, 0xdc, 0x6e, 0x67, 0xd7, 0xb4, 0x68,
@@ -1816,14 +1812,6 @@ __device__ __forceinline__ void laminar_dn_decode_lut16_8w(
         }
     }"#;
     }
-
-    fallback op hint4xl_moe(
-        hidden = 2048,
-        intermediate = 512,
-        top_k = 8,
-        stage = down_combine,
-        out = bf16,
-    );
 
     intrinsic vulkan {
         helper r#"float laminar_dn_vk_load_bf16(uint word, uint half_idx) {

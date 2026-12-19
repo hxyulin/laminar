@@ -22,24 +22,11 @@ kernel qwen4_qsa_prep_kv<N: dim = 1>(
     param eps: f32,
     param rope_theta: f32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_qsa;
     constexpr int kHeadDim = 256;
     const int r = blockIdx.x;
@@ -121,24 +108,11 @@ kernel qwen4_qsa_prep_kv_nvfp4<N: dim = 1>(
     param eps: f32,
     param rope_theta: f32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_qsa;
     constexpr int kHeadDim = 256;
     constexpr int kPackedDim = kHeadDim / 2;
@@ -246,24 +220,11 @@ kernel qwen4_qsa_indexer_write_leaf_fp8<N: dim = 1>(
     out k_comp_fp8: Tensor<[N], fp8_e4m3>,
     param g: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_qsa;
     const int d = static_cast<int>(threadIdx.x);
     if (d >= 128) return;
@@ -299,24 +260,11 @@ kernel qwen4_qsa_prep_kv_idx_k_fp8<N: dim = 1>(
     param eps: f32,
     param rope_theta: f32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_qsa;
     qsa_prep_kv_idx_k_fp8_body<false>(
         q_proj_out, k_proj_out, v_proj_out, idx_qk, q_norm_w, k_norm_w, idx_k_ln_w, q_out,
@@ -352,24 +300,11 @@ kernel qwen4_qsa_prep_kv_idx_k_fp8_idxfp8<N: dim = 1>(
     param eps: f32,
     param rope_theta: f32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_qsa;
     qsa_prep_kv_idx_k_fp8_body<true>(
         q_proj_out, k_proj_out, v_proj_out, idx_qk, q_norm_w, k_norm_w, idx_k_ln_w, q_out,
@@ -394,24 +329,11 @@ kernel qwen4_qsa_indexer_prep_q_update_k<N: dim = 1>(
     param eps: f32,
     param rope_theta: f32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_qsa;
     qsa_indexer_prep_q_update_k_body<false>(
         idx_qk, q_ln_w, k_ln_w, q_idx_out, idx_tail, k_comp_cache, start_pos_ptr, rope_delta_ptr,
@@ -435,24 +357,11 @@ kernel qwen4_qsa_indexer_prep_q_update_k_fp8<N: dim = 1>(
     param eps: f32,
     param rope_theta: f32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_qsa;
     qsa_indexer_prep_q_update_k_body<true>(
         idx_qk, q_ln_w, k_ln_w, q_idx_out, idx_tail, k_comp_cache, start_pos_ptr, rope_delta_ptr,
@@ -485,24 +394,11 @@ kernel qwen4_qsa_prep_kv_fp8_prefill<N: dim = 1>(
     param eps: f32,
     param rope_theta: f32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_qsa;
     constexpr int kHeadDim = 256;
     const int r = static_cast<int>(blockIdx.x);
@@ -685,24 +581,11 @@ kernel qwen4_qsa_prep_kv_nvfp4_prefill<N: dim = 1>(
     param eps: f32,
     param rope_theta: f32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_qsa;
     constexpr int kHeadDim = 256;
     constexpr int kPackedDim = kHeadDim / 2;
@@ -861,24 +744,11 @@ kernel qwen4_qsa_indexer_prep_q<N: dim = 1>(
     param eps: f32,
     param rope_theta: f32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_qsa;
     constexpr int kDim = 128;
     const int rh = blockIdx.x;
@@ -924,24 +794,11 @@ kernel qwen4_qsa_indexer_prep_q_prefill<N: dim = 1>(
     param eps: f32,
     param rope_theta: f32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_qsa;
     constexpr int kDim = 128;
     const int r = static_cast<int>(blockIdx.x);
@@ -1023,24 +880,11 @@ kernel qwen4_qsa_indexer_update_k_groups<N: dim = 1>(
     param eps: f32,
     param rope_theta: f32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_qsa;
     qsa_indexer_update_k_groups_body<false>(
         idx_qk, k_ln_w, idx_tail, k_comp_cache, start_pos_ptr, rope_delta_ptr, mrope_t, mrope_h,
@@ -1065,24 +909,11 @@ kernel qwen4_qsa_indexer_update_k_groups_fp8<N: dim = 1>(
     param eps: f32,
     param rope_theta: f32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_qsa;
     qsa_indexer_update_k_groups_body<true>(
         idx_qk, k_ln_w, idx_tail, k_comp_cache, start_pos_ptr, rope_delta_ptr, mrope_t, mrope_h,
@@ -1130,24 +961,11 @@ kernel qwen4_qsa_indexer_select<N: dim = 1>(
     param group_budget: i32,
     param max_groups: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_qsa;
     const int r = blockIdx.x;
     const int tid = threadIdx.x;
@@ -1306,24 +1124,11 @@ kernel qwen4_qsa_indexer_score<N: dim = 1>(
     param group_budget: i32,
     param max_groups: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_qsa;
     qsa_indexer_score_body<false>(
         q_idx, k_comp_cache, score_scratch, start_pos_ptr, row_offset, rows, group_budget,
@@ -1344,24 +1149,11 @@ kernel qwen4_qsa_indexer_score_fp8<N: dim = 1>(
     param group_budget: i32,
     param max_groups: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_qsa;
     qsa_indexer_score_body<true>(
         q_idx, k_comp_cache, score_scratch, start_pos_ptr, row_offset, rows, group_budget,
@@ -1381,24 +1173,11 @@ kernel qwen4_qsa_indexer_score_tc<N: dim = 1>(
     param group_budget: i32,
     param max_groups: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 128,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_qsa;
     qsa_indexer_score_tc_body<false>(
         q_idx, k_comp_cache, score_scratch, start_pos_ptr, row_offset, rows, group_budget,
@@ -1418,24 +1197,11 @@ kernel qwen4_qsa_indexer_score_tc_fp8<N: dim = 1>(
     param group_budget: i32,
     param max_groups: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 128,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_qsa;
     qsa_indexer_score_tc_body<true>(
         q_idx, k_comp_cache, score_scratch, start_pos_ptr, row_offset, rows, group_budget,
@@ -1455,24 +1221,11 @@ kernel qwen4_qsa_indexer_topk<N: dim = 1>(
     param group_budget: i32,
     param max_groups: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 1024,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_qsa;
     pdl_wait();
     pdl_trigger();
@@ -1730,24 +1483,11 @@ kernel qwen4_qsa_attention<N: dim = 1>(
     param num_kv_heads: i32,
     param group_budget: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_qsa;
     constexpr int kHeadDim = 256;
     constexpr float kScale = 0.0625f;  // 1 / sqrt(256)
@@ -1873,24 +1613,11 @@ kernel qwen4_qsa_attention_fp8<N: dim = 1>(
     param num_kv_heads: i32,
     param group_budget: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_qsa;
     constexpr int kHeadDim = 256;
     constexpr float kScale = 0.0625f;  // 1 / sqrt(256)
@@ -2026,24 +1753,11 @@ kernel qwen4_qsa_stage_dedup_groups<N: dim = 1>(
     param rows: i32,
     param group_budget: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_qsa;
     constexpr int kTableSize = 6144;
     const int tid = threadIdx.x;
@@ -2156,24 +1870,11 @@ kernel qwen4_qsa_stage_dedup_groups_wide<N: dim = 1>(
     param group_budget: i32,
     param epoch: u32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 1024,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_qsa;
     const int tid = threadIdx.x;
     const int start_pos = start_pos_ptr[0] + row_offset;
@@ -2271,24 +1972,11 @@ kernel qwen4_qsa_stage_kv_fp8<N: dim = 1>(
     param rows: i32,
     param group_budget: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_qsa;
     const int warp = (static_cast<int>(blockIdx.x) * 8) + (threadIdx.x >> 5);
     const int total_warps = static_cast<int>(gridDim.x) * 8;
@@ -2358,24 +2046,11 @@ kernel qwen4_qsa_stage_kv_nvfp4<N: dim = 1>(
     param rows: i32,
     param group_budget: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_qsa;
     const int warp = (static_cast<int>(blockIdx.x) * 8) + (threadIdx.x >> 5);
     const int total_warps = static_cast<int>(gridDim.x) * 8;
@@ -2447,24 +2122,11 @@ kernel qwen4_qsa_attention_fp8_staged<N: dim = 1>(
     param num_kv_heads: i32,
     param group_budget: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_qsa;
     constexpr int kHeadDim = 256;
     constexpr float kScale = 0.0625f;  // 1 / sqrt(256)
@@ -2615,24 +2277,11 @@ kernel qwen4_qsa_attention_fp8_staged_gqa4<N: dim = 1>(
     param num_kv_heads: i32,
     param group_budget: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 128,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_qsa;
     qsa_attention_fp8_gqa_impl<4>(q, gate, k_q_buf, k_s_buf, v_q_buf, v_s_buf, selected_groups,
                                   remapped_sel, num_unique_dev, attn_out, start_pos_ptr, row_offset,
@@ -2660,24 +2309,11 @@ kernel qwen4_qsa_attention_fp8_staged_gqa8<N: dim = 1>(
     param num_kv_heads: i32,
     param group_budget: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 128,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_qsa;
     using siphon_ptx::ldmatrix_x4;
     using siphon_ptx::ldmatrix_x4_trans;
@@ -3011,24 +2647,11 @@ kernel qwen4_qsa_attention_fp8_sparse_q8_gqa8<N: dim = 1>(
     param num_kv_heads: i32,
     param group_budget: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_qsa;
     qsa_attention_fp8_sparse_gqa8_impl<8, false>(q, gate, k_q_buf, k_s_buf, v_q_buf, v_s_buf,
                                                  selected_groups, remapped_sel, num_unique_dev,
@@ -3057,24 +2680,11 @@ kernel qwen4_qsa_attention_fp8_sparse_q4_gqa8<N: dim = 1>(
     param num_kv_heads: i32,
     param group_budget: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 128,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_qsa;
 #if SIPHON_SM89
     qsa_attention_fp8_sparse_gqa8_impl<4, false>(q, gate, k_q_buf, k_s_buf, v_q_buf, v_s_buf,
@@ -3102,24 +2712,11 @@ kernel qwen4_qsa_attention_fp8_dense_gqa8<N: dim = 1>(
     param num_q_heads: i32,
     param num_kv_heads: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_qsa;
     using siphon_ptx::ldmatrix_x4;
     using siphon_ptx::ldmatrix_x4_trans;
@@ -3480,24 +3077,11 @@ kernel qwen4_qsa_attention_fp8_split_gqa8_batch<N: dim = 1>(
     param group_budget: i32,
     param num_splits: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 64,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_qsa;
     pdl_wait();
     const int r = static_cast<int>(blockIdx.x);
@@ -3546,24 +3130,11 @@ kernel qwen4_qsa_attention_fp8_direct_gqa8_batch<N: dim = 1>(
     param num_kv_heads: i32,
     param group_budget: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 64,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_qsa;
     pdl_wait();
     const int r = static_cast<int>(blockIdx.x);
@@ -3613,24 +3184,11 @@ kernel qwen4_qsa_attention_fp8_host_split_gqa8_batch<N: dim = 1>(
     param group_budget: i32,
     param num_splits: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 64,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_qsa;
     pdl_wait();
     const int r = static_cast<int>(blockIdx.x);
@@ -3679,24 +3237,11 @@ kernel qwen4_qsa_attention_fp8_host_direct_gqa8_batch<N: dim = 1>(
     param num_kv_heads: i32,
     param group_budget: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 64,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_qsa;
     pdl_wait();
     const int r = static_cast<int>(blockIdx.x);
@@ -3746,24 +3291,11 @@ kernel qwen4_qsa_attention_nvfp4_split_gqa8_batch<N: dim = 1>(
     param group_budget: i32,
     param num_splits: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 64,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_qsa;
     pdl_wait();
     const int r = static_cast<int>(blockIdx.x);
@@ -3812,24 +3344,11 @@ kernel qwen4_qsa_attention_nvfp4_direct_gqa8_batch<N: dim = 1>(
     param num_kv_heads: i32,
     param group_budget: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 64,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_qsa;
     pdl_wait();
     const int r = static_cast<int>(blockIdx.x);
@@ -3871,24 +3390,11 @@ kernel qwen4_qsa_attention_fp8_split_reduce_n<N: dim = 1>(
     param num_q_heads: i32,
     param num_splits: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 32,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_qsa;
     pdl_wait();
     pdl_trigger();
@@ -3949,24 +3455,11 @@ kernel qwen4_qsa_indexer_update_k_verify<N: dim = 1>(
     param eps: f32,
     param rope_theta: f32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_qsa;
     qsa_indexer_update_k_verify_body<false>(
         idx_qk, k_ln_w, idx_tail_in, idx_tail_hist, k_comp_cache, leaf_k_comp_out, start_pos_ptr,
@@ -3990,24 +3483,11 @@ kernel qwen4_qsa_indexer_update_k_verify_fp8<N: dim = 1>(
     param eps: f32,
     param rope_theta: f32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_qsa;
     qsa_indexer_update_k_verify_body<true>(
         idx_qk, k_ln_w, idx_tail_in, idx_tail_hist, k_comp_cache, leaf_k_comp_out, start_pos_ptr,
@@ -4036,24 +3516,11 @@ kernel qwen4_qsa_prep_kv_batch<N: dim = 1>(
     param eps: f32,
     param rope_theta: f32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_qsa;
     constexpr int kHeadDim = 256;
     const int r = static_cast<int>(blockIdx.x);
@@ -4127,24 +3594,11 @@ kernel qwen4_qsa_prep_kv_fp8_batch<N: dim = 1>(
     param eps: f32,
     param rope_theta: f32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_qsa;
     constexpr int kHeadDim = 256;
     const int r = static_cast<int>(blockIdx.x);
@@ -4238,24 +3692,11 @@ kernel qwen4_qsa_prep_kv_nvfp4_batch<N: dim = 1>(
     param eps: f32,
     param rope_theta: f32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_qsa;
     constexpr int kHeadDim = 256;
     constexpr int kPackedDim = kHeadDim / 2;
@@ -4368,24 +3809,11 @@ kernel qwen4_qsa_indexer_prep_q_batch<N: dim = 1>(
     param eps: f32,
     param rope_theta: f32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_qsa;
     constexpr int kDim = 128;
     const int rh = static_cast<int>(blockIdx.x);
@@ -4430,24 +3858,11 @@ kernel qwen4_qsa_indexer_update_k_batch<N: dim = 1>(
     param eps: f32,
     param rope_theta: f32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_qsa;
     qsa_indexer_update_k_batch_body<false>(
         idx_qk, k_ln_w, tail_ptrs, k_comp_ptrs, slot_ids, positions, rope_deltas, batch, eps,
@@ -4470,24 +3885,11 @@ kernel qwen4_qsa_indexer_update_k_batch_fp8<N: dim = 1>(
     param eps: f32,
     param rope_theta: f32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_qsa;
     qsa_indexer_update_k_batch_body<true>(
         idx_qk, k_ln_w, tail_ptrs, k_comp_ptrs, slot_ids, positions, rope_deltas, batch, eps,
@@ -4508,24 +3910,11 @@ kernel qwen4_qsa_indexer_score_batch<N: dim = 1>(
     param group_budget: i32,
     param max_groups: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_qsa;
     qsa_indexer_score_batch_body<false>(
         q_idx, k_comp_ptrs, score_scratch, slot_ids, positions, row_offset, rows, group_budget,
@@ -4546,24 +3935,11 @@ kernel qwen4_qsa_indexer_score_batch_fp8<N: dim = 1>(
     param group_budget: i32,
     param max_groups: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_qsa;
     qsa_indexer_score_batch_body<true>(
         q_idx, k_comp_ptrs, score_scratch, slot_ids, positions, row_offset, rows, group_budget,
@@ -4582,24 +3958,11 @@ kernel qwen4_qsa_indexer_topk_batch<N: dim = 1>(
     param group_budget: i32,
     param max_groups: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 1024,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_qsa;
     pdl_trigger();
     const int r = static_cast<int>(blockIdx.x);
@@ -4783,24 +4146,11 @@ kernel qwen4_qsa_attention_batch<N: dim = 1>(
     param num_kv_heads: i32,
     param group_budget: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = false) {
+    intrinsic cuda(min_sm = 80, pdl = off) {
         body r#"    using namespace siphon_qwen4_qsa;
     constexpr int kHeadDim = 256;
     constexpr float kScale = 0.0625f;
@@ -4923,24 +4273,11 @@ kernel qwen4_qsa_indexer_update_k_batch_verify<N: dim = 1>(
     param eps: f32,
     param rope_theta: f32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_qsa;
     qsa_indexer_update_k_batch_verify_body<false>(
         idx_qk, k_ln_w, tail_ptrs, k_comp_ptrs, slot_ids, base_positions, rope_deltas, idx_k_hist,
@@ -4965,24 +4302,11 @@ kernel qwen4_qsa_indexer_update_k_batch_verify_fp8<N: dim = 1>(
     param eps: f32,
     param rope_theta: f32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_qsa;
     qsa_indexer_update_k_batch_verify_body<true>(
         idx_qk, k_ln_w, tail_ptrs, k_comp_ptrs, slot_ids, base_positions, rope_deltas, idx_k_hist,
@@ -5038,24 +4362,11 @@ kernel qwen4_qsa_indexer_update_k_ragged_batch<N: dim = 1>(
     param eps: f32,
     param rope_theta: f32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_qsa;
     qsa_indexer_update_k_ragged_batch_body<false>(
         idx_qk, k_ln_w, tail_ptrs, k_comp_ptrs, slot_ids, base_positions, rope_deltas, row_starts,
@@ -5080,24 +4391,11 @@ kernel qwen4_qsa_indexer_update_k_ragged_batch_fp8<N: dim = 1>(
     param eps: f32,
     param rope_theta: f32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
-
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    using namespace siphon_qwen4_qsa;
     qsa_indexer_update_k_ragged_batch_body<true>(
         idx_qk, k_ln_w, tail_ptrs, k_comp_ptrs, slot_ids, base_positions, rope_deltas, row_starts,

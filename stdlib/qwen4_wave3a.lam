@@ -10,17 +10,13 @@ kernel qwen4_hc_down_splitk_fp8_mma_reg<B: dim = 1>(
     param stride: i32,
 ) {
     grid (17, 8, 1);
-    smem 0;
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (16, 8, 1024),
         split_k: 8,
-        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
-        stages: 1,
         preload: 1,
         reduce: block,
         mma: cuda_m16n8k16_bf16,
@@ -28,7 +24,7 @@ kernel qwen4_hc_down_splitk_fp8_mma_reg<B: dim = 1>(
         k_reduce: row_invariant_tree,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         helper r#"template <int kNT>
 __device__ __forceinline__ void hc_down_splitk_fp8_mma_reg_impl(
     const uint8_t* __restrict__ weight0, const __nv_bfloat16* __restrict__ weight1,
@@ -220,17 +216,13 @@ kernel qwen4_hc_down_splitk_fp8_mma_reg16<B: dim = 16>(
     param stride: i32,
 ) {
     grid (17, 8, ceil_div(B, 16));
-    smem 0;
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (16, 16, 1024),
         split_k: 8,
-        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
-        stages: 1,
         preload: 1,
         reduce: block,
         mma: cuda_m16n8k16_bf16,
@@ -238,7 +230,7 @@ kernel qwen4_hc_down_splitk_fp8_mma_reg16<B: dim = 16>(
         k_reduce: row_invariant_tree,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         helper r#"template <int kNT>
 __device__ __forceinline__ void hc_down_splitk_fp8_mma_reg_impl(
     const uint8_t* __restrict__ weight0, const __nv_bfloat16* __restrict__ weight1,
@@ -434,17 +426,12 @@ kernel qwen4_hc_up_mix_fp8_mma_reg<B: dim = 1>(
     param stride: i32,
 ) {
     grid (128, 1, 1);
-    smem 0;
 
     schedule {
         threads: 128,
-        rows_per_warp: 1,
         tile: (16, 8, 256),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
-        stages: 1,
         preload: 1,
         reduce: block,
         mma: cuda_m16n8k16_bf16,
@@ -452,7 +439,7 @@ kernel qwen4_hc_up_mix_fp8_mma_reg<B: dim = 1>(
         k_reduce: row_invariant_tree,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         helper r#"template <int kNT>
 __device__ __forceinline__ void hc_up_mix_fp8_mma_reg_impl(
     const uint8_t* __restrict__ weight0, const float* __restrict__ down_scale0,
@@ -692,17 +679,12 @@ kernel qwen4_hc_up_mix_fp8_mma_reg16<B: dim = 16>(
     param stride: i32,
 ) {
     grid (128, ceil_div(B, 16), 1);
-    smem 0;
 
     schedule {
         threads: 128,
-        rows_per_warp: 1,
         tile: (16, 16, 256),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
-        stages: 1,
         preload: 1,
         reduce: block,
         mma: cuda_m16n8k16_bf16,
@@ -710,7 +692,7 @@ kernel qwen4_hc_up_mix_fp8_mma_reg16<B: dim = 16>(
         k_reduce: row_invariant_tree,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         helper r#"template <int kNT>
 __device__ __forceinline__ void hc_up_mix_fp8_mma_reg_impl(
     const uint8_t* __restrict__ weight0, const float* __restrict__ down_scale0,
@@ -869,17 +851,12 @@ kernel qwen4_shared_gate_up_swiglu_fp8_rows<B: dim = 1, I: dim = 512>(
     param inter: i32,
 ) {
     grid (ceil_div(I, 4), 1, 1);
-    smem 0;
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (4, 8, 2048),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
-        stages: 1,
         preload: 1,
         reduce: block,
         mma: cuda_m16n8k16_bf16,
@@ -887,7 +864,7 @@ kernel qwen4_shared_gate_up_swiglu_fp8_rows<B: dim = 1, I: dim = 512>(
         k_reduce: row_invariant_tree,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         helper r#"template <int kNT>
 __device__ __forceinline__ void shared_gate_up_swiglu_fp8_rows_impl(
     const uint8_t* __restrict__ gate_q, const float* __restrict__ gate_s,
@@ -1025,17 +1002,12 @@ kernel qwen4_shared_gate_up_swiglu_fp8_rows16<B: dim = 16, I: dim = 512>(
     param inter: i32,
 ) {
     grid (ceil_div(I, 4), ceil_div(B, 16), 1);
-    smem 0;
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (4, 16, 2048),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
-        stages: 1,
         preload: 1,
         reduce: block,
         mma: cuda_m16n8k16_bf16,
@@ -1043,7 +1015,7 @@ kernel qwen4_shared_gate_up_swiglu_fp8_rows16<B: dim = 16, I: dim = 512>(
         k_reduce: row_invariant_tree,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         helper r#"template <int kNT>
 __device__ __forceinline__ void shared_gate_up_swiglu_fp8_rows_impl(
     const uint8_t* __restrict__ gate_q, const float* __restrict__ gate_s,
@@ -1191,17 +1163,12 @@ kernel qwen4_linear_fp8_k512_warp_rows<B: dim = 1, N0: dim = 2048>(
     param rows: i32,
 ) {
     grid (ceil_div(N0, 16), 1, 1);
-    smem 0;
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (16, 8, 512),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
-        stages: 1,
         preload: 1,
         reduce: block,
         mma: cuda_m16n8k16_bf16,
@@ -1209,7 +1176,7 @@ kernel qwen4_linear_fp8_k512_warp_rows<B: dim = 1, N0: dim = 2048>(
         k_reduce: row_invariant_tree,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         helper r#"template <int kNT>
 __device__ __forceinline__ void linear_fp8_k512_mma_reg_impl(
     const uint8_t* __restrict__ w0, const float* __restrict__ s0, __nv_bfloat16* __restrict__ o0, int n0,
@@ -1398,17 +1365,12 @@ kernel qwen4_linear_fp8_k512_warp_rows_b8<B: dim = 8, N0: dim = 2048>(
     param rows: i32,
 ) {
     grid (ceil_div(N0, 16), 1, 1);
-    smem 0;
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (16, 8, 512),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
-        stages: 1,
         preload: 1,
         reduce: block,
         mma: cuda_m16n8k16_bf16,
@@ -1416,7 +1378,7 @@ kernel qwen4_linear_fp8_k512_warp_rows_b8<B: dim = 8, N0: dim = 2048>(
         k_reduce: row_invariant_tree,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         helper r#"template <int kNT>
 __device__ __forceinline__ void linear_fp8_k512_mma_reg_impl(
     const uint8_t* __restrict__ w0, const float* __restrict__ s0, __nv_bfloat16* __restrict__ o0, int n0,
@@ -1605,17 +1567,12 @@ kernel qwen4_linear_fp8_k512_warp_rows16<B: dim = 16, N0: dim = 2048>(
     param rows: i32,
 ) {
     grid (ceil_div(N0, 16), ceil_div(B, 16), 1);
-    smem 0;
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (16, 16, 512),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
-        stages: 1,
         preload: 1,
         reduce: block,
         mma: cuda_m16n8k16_bf16,
@@ -1623,7 +1580,7 @@ kernel qwen4_linear_fp8_k512_warp_rows16<B: dim = 16, N0: dim = 2048>(
         k_reduce: row_invariant_tree,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         helper r#"template <int kNT>
 __device__ __forceinline__ void linear_fp8_k512_mma_reg_impl(
     const uint8_t* __restrict__ w0, const float* __restrict__ s0, __nv_bfloat16* __restrict__ o0, int n0,
@@ -1804,17 +1761,12 @@ kernel qwen4_moe_router_gemv_top8_bf16_1row_fast<E: dim = 256, H: dim = 2048, K:
     param norm_topk: i32,
 ) {
     grid (33, 1, 1);
-    smem 0;
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
         tile: (8, 1, 2048),
-        split_k: 1,
-        vec_bytes: 16,
         unroll: 4,
         load: evict_first_l2,
-        stages: 1,
         preload: 1,
         reduce: block,
         mma: cuda_m16n8k16_bf16,
@@ -1822,7 +1774,7 @@ kernel qwen4_moe_router_gemv_top8_bf16_1row_fast<E: dim = 256, H: dim = 2048, K:
         k_reduce: row_invariant_tree,
     }
 
-    intrinsic cuda(min_sm = 80, pdl = true) {
+    intrinsic cuda(min_sm = 80, pdl = auto) {
         body r#"    const int cta = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
