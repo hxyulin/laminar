@@ -1808,6 +1808,36 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
              return static_cast<uint8_t>(sign | code);\n\
          }}\n\
          \n\
+         __device__ __forceinline__ float warp_sum_f32(float v) {{\n\
+             #pragma unroll\n\
+             for (int offset = 16; offset > 0; offset >>= 1) {{\n\
+                 v += __shfl_xor_sync(0xffffffffu, v, offset);\n\
+             }}\n\
+             return v;\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ float warp_max_f32(float v) {{\n\
+             #pragma unroll\n\
+             for (int offset = 16; offset > 0; offset >>= 1) {{\n\
+                 v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, offset));\n\
+             }}\n\
+             return v;\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ float fast_sigmoid_f32(float x) {{\n\
+             return __fdividef(1.0f, 1.0f + __expf(-x));\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ float fast_silu_f32(float x) {{\n\
+             return __fdividef(x, 1.0f + __expf(-x));\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ float fast_tanh_f32(float x) {{\n\
+             float y;\n\
+             asm(\"tanh.approx.f32 %0, %1;\" : \"=f\"(y) : \"f\"(x));\n\
+             return y;\n\
+         }}\n\
+         \n\
          __device__ __forceinline__ void mma_f16_m16n8k8_f32(\n\
              float* c, uint32_t a0, uint32_t a1, uint32_t b0) {{\n\
              asm volatile(\n\

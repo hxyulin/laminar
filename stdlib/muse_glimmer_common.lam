@@ -13,54 +13,10 @@ constant float E2M1_LUT[16] = {
    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
 };
 
-inline float fp8_e4m3_to_float(uchar b) {
-    uint sign = (uint(b) & 0x80u) << 24;
-    uint exp4 = (uint(b) >> 3) & 0xFu;
-    uint mant = uint(b) & 0x7u;
-    if (exp4 == 0u) {
-        float mag = float(mant) * 0.001953125f;
-        return (sign != 0u) ? -mag : mag;
-    }
-    uint f_bits = sign | ((exp4 + 120u) << 23) | (mant << 20);
-    return as_type<float>(f_bits);
-}
-
-inline uchar e2m1_encode_nibble(float u) {
-    uchar sgn = (u < 0.0f) ? 8u : 0u;
-    float a = fabs(u);
-    uchar mag = (a < 0.25f) ? 0u : (a < 0.75f) ? 1u : (a < 1.25f) ? 2u :
-                (a < 1.75f) ? 3u : (a < 2.50f) ? 4u : (a < 3.50f) ? 5u :
-                (a < 5.00f) ? 6u : 7u;
-    return sgn | mag;
-}
-
-inline uchar f32_to_fp8_e4m3(float val) {
-    float clamped = clamp(val, -448.0f, 448.0f);
-    uint bits = as_type<uint>(clamped);
-    uchar sign = uchar((bits >> 24) & 0x80u);
-    float abs_f = fabs(clamped);
-    if (abs_f == 0.0f) return sign;
-    int exp_f = int((bits >> 23) & 0xFFu) - 127;
-    if (exp_f < -6) {
-        uint m = uint(rint(abs_f * 512.0f));
-        if (m == 0u) return sign;
-        if (m >= 8u) return sign | 0x08u;
-        return sign | uchar(m);
-    }
-    uint frac = bits & 0x7FFFFFu;
-    uint shifted = frac >> 20;
-    uint rem = frac & 0xFFFFFu;
-    uint ru = (rem > 0x80000u || (rem == 0x80000u && (shifted & 1u) != 0u)) ? 1u : 0u;
-    uint m3 = shifted + ru;
-    uint e4 = uint(exp_f + 7);
-    if (m3 == 8u) { m3 = 0u; e4 += 1u; }
-    if (e4 > 15u || (e4 == 15u && m3 >= 7u)) return sign | 0x7Eu;
-    return sign | uchar((e4 << 3) | m3);
-}
-
-inline float fast_sigmoid(float x) {
-    return 1.0f / (1.0f + exp(-x));
-}
+inline float fp8_e4m3_to_float(uchar b) { return ::e4m3_to_f32(b); }
+inline uchar e2m1_encode_nibble(float u) { return ::f32_to_e2m1_nibble(u); }
+inline uchar f32_to_fp8_e4m3(float val) { return ::f32_to_fp8_e4m3_bits(val); }
+inline float fast_sigmoid(float x) { return ::sigmoid_f32(x); }
 
 constant float E4M3_POS_F[128] = {
     0.0f, 0.001953125f, 0.00390625f, 0.005859375f, 0.0078125f, 0.009765625f, 0.01171875f, 0.013671875f,
@@ -206,21 +162,8 @@ inline void unpack32_nvfp4_to_half4(threadgroup half4* sw4, uint4 wv, ushort sc_
 prelude cuda mg_common {
     r#"namespace mg_cuda {
 
-__device__ __forceinline__ float warp_sum_f32(float v) {
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        v += __shfl_xor_sync(0xffffffffu, v, offset);
-    }
-    return v;
-}
-
-__device__ __forceinline__ float warp_max_f32(float v) {
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, offset));
-    }
-    return v;
-}
+__device__ __forceinline__ float warp_sum_f32(float v) { return siphon_dsl::warp_sum_f32(v); }
+__device__ __forceinline__ float warp_max_f32(float v) { return siphon_dsl::warp_max_f32(v); }
 
 __device__ __forceinline__ float e2m1_to_f32(uint32_t nib) {
     const uint32_t m = nib & 7u;
@@ -231,64 +174,12 @@ __device__ __forceinline__ float e2m1_to_f32(uint32_t nib) {
     return __uint_as_float(bits);
 }
 
-__device__ __forceinline__ float fp8_e4m3_to_float(uint8_t b) {
-    const uint32_t sign = (static_cast<uint32_t>(b) & 0x80u) << 24u;
-    const uint32_t exp4 = (static_cast<uint32_t>(b) >> 3u) & 0xFu;
-    const uint32_t mant = static_cast<uint32_t>(b) & 0x7u;
-    if (exp4 == 0u) {
-        const float mag = static_cast<float>(mant) * 0.001953125f;
-        return (sign != 0u) ? -mag : mag;
-    }
-    const uint32_t f_bits = sign | ((exp4 + 120u) << 23u) | (mant << 20u);
-    return __uint_as_float(f_bits);
-}
-
-__device__ __forceinline__ uint8_t e2m1_encode_nibble(float u) {
-    const uint8_t sgn = (u < 0.0f) ? 8u : 0u;
-    const float a = fabsf(u);
-    const uint8_t mag = (a < 0.25f) ? 0u : (a < 0.75f) ? 1u : (a < 1.25f) ? 2u :
-                        (a < 1.75f) ? 3u : (a < 2.50f) ? 4u : (a < 3.50f) ? 5u :
-                        (a < 5.00f) ? 6u : 7u;
-    return sgn | mag;
-}
-
-__device__ __forceinline__ uint8_t f32_to_fp8_e4m3(float val) {
-    const float clamped = fminf(fmaxf(val, -448.0f), 448.0f);
-    const uint32_t bits = __float_as_uint(clamped);
-    const uint8_t sign = static_cast<uint8_t>((bits >> 24u) & 0x80u);
-    const float abs_f = fabsf(clamped);
-    if (abs_f == 0.0f) return sign;
-    const int exp_f = static_cast<int>((bits >> 23u) & 0xFFu) - 127;
-    if (exp_f < -6) {
-        const uint32_t m = static_cast<uint32_t>(rintf(abs_f * 512.0f));
-        if (m == 0u) return sign;
-        if (m >= 8u) return sign | 0x08u;
-        return sign | static_cast<uint8_t>(m);
-    }
-    const uint32_t frac = bits & 0x7FFFFFu;
-    const uint32_t shifted = frac >> 20u;
-    const uint32_t rem = frac & 0xFFFFFu;
-    const uint32_t ru = (rem > 0x80000u || (rem == 0x80000u && (shifted & 1u) != 0u)) ? 1u : 0u;
-    uint32_t m3 = shifted + ru;
-    uint32_t e4 = static_cast<uint32_t>(exp_f + 7);
-    if (m3 == 8u) { m3 = 0u; e4 += 1u; }
-    if (e4 > 15u || (e4 == 15u && m3 >= 7u)) return sign | 0x7Eu;
-    return sign | static_cast<uint8_t>((e4 << 3u) | m3);
-}
-
-__device__ __forceinline__ float fast_sigmoid(float x) {
-    return __fdividef(1.0f, 1.0f + __expf(-x));
-}
-
-__device__ __forceinline__ float fast_silu(float x) {
-    return __fdividef(x, 1.0f + __expf(-x));
-}
-
-__device__ __forceinline__ float fast_tanhf(float x) {
-    float y;
-    asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
-    return y;
-}
+__device__ __forceinline__ float fp8_e4m3_to_float(uint8_t b) { return siphon_dsl::e4m3_to_f32(b); }
+__device__ __forceinline__ uint8_t e2m1_encode_nibble(float u) { return siphon_dsl::f32_to_e2m1_nibble(u); }
+__device__ __forceinline__ uint8_t f32_to_fp8_e4m3(float val) { return siphon_dsl::f32_to_fp8_e4m3_bits(val); }
+__device__ __forceinline__ float fast_sigmoid(float x) { return siphon_dsl::fast_sigmoid_f32(x); }
+__device__ __forceinline__ float fast_silu(float x) { return siphon_dsl::fast_silu_f32(x); }
+__device__ __forceinline__ float fast_tanhf(float x) { return siphon_dsl::fast_tanh_f32(x); }
 
 __device__ __forceinline__ float dot16_nvfp4_bf16(
     const __nv_bfloat16* __restrict__ x_blk,
