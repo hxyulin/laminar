@@ -11,6 +11,32 @@ description = "In-process multi-backend GPU/CPU execution runtime, kernel disk c
 name = "laminar_runtime"
 crate-type = ["rlib", "cdylib"]
 
+[features]
+default = ["vision-cpu", "level-zero", "vulkan"]
+level-zero = []
+vision-cpu = ["level-zero"]
+vulkan = []
+
+[[test]]
+name = "level_zero_vision_tests"
+required-features = ["level-zero"]
+
+[[test]]
+name = "vulkan_vision_tests"
+required-features = ["vulkan"]
+
+[[example]]
+name = "bench_yolo_nuc"
+required-features = ["level-zero"]
+
+[[example]]
+name = "bench_vision_vulkan"
+required-features = ["vulkan"]
+
+[[example]]
+name = "bench_showdown_nuc"
+required-features = ["level-zero", "vulkan"]
+
 [dependencies]
 anyhow.workspace = true
 laminar-core.workspace = true
