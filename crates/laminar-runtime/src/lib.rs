@@ -8,6 +8,8 @@ pub mod autotune;
 pub mod cache;
 pub mod comm;
 pub mod cpu;
+pub mod cpu_pool;
+pub mod cpu_rust;
 pub mod cuda;
 pub mod dlpack;
 pub mod dynlib;
@@ -43,6 +45,12 @@ pub use autotune::{
 pub use cache::KernelCache;
 pub use comm::{CommBackend, CommOp, InProcessRingComm, NcclLoader};
 pub use cpu::{CompiledCpuKernel, CpuSimdRuntime};
+pub use cpu_pool::{RustHybridPool, ScratchArena, TilePartition, partition_tile_range};
+pub use cpu_rust::{
+    E2M1_LUT, FP8_E4M3_LUT, RUST_CPU_CANONICAL_KERNELS, RustCpuRuntime, RustCpuScalar, UE8M0_LUT,
+    bf16_to_f32, f32_to_bf16, f32_to_e2m1, f32_to_fp8_e4m3, fp8_e4m3_to_f32_const, swa_ring_slot,
+    ue8m0_to_f32_const,
+};
 pub use cuda::{
     CapturedCudaGraph, CompiledCudaArtifacts, CuDevicePtr, CuEvent, CuFunction, CuGraph,
     CuGraphExec, CuModule, CuStream, CudaRuntime, PtxCompilerKind, PtxasStats,

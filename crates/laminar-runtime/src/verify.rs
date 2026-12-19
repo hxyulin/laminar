@@ -59,6 +59,7 @@ use crate::vulkan::{
 use crate::{
     cache::KernelCache,
     cpu::{CompiledCpuKernel, CpuSimdRuntime},
+    cpu_rust::{RustCpuRuntime, RustCpuScalar, with_disjoint_logical_slices},
     cuda::{CuDevicePtr, CudaRuntime, compile_cubin_cached},
     metal::{MetalBuffer, MetalLanguageVersion, MetalLibrary, MetalRuntime},
     parity::{NumberFormat, QuantRole, TestInputSuite, synthesize_buffer_for_role},
@@ -184,6 +185,8 @@ pub enum VerifyTarget {
     Vulkan,
     /// Host CPU SIMD (`clang++` NEON on Apple Silicon, `g++` AVX-512/AVX2 on x86_64 via `DynLib`).
     Cpu,
+    /// Zero-C++ Ahead-of-Time Rust CPU backend (`RustCpuRuntime` + `RustHybridPool`, 0 ms startup).
+    CpuRust,
 }
 
 impl VerifyTarget {
@@ -196,8 +199,9 @@ impl VerifyTarget {
             "cuda" | "sm120" | "sm120a" | "sm89" => Ok(Self::Cuda),
             "vulkan" | "vk" | "spirv" => Ok(Self::Vulkan),
             "cpu" | "cpu-simd" | "avx512" | "avx2" | "neon" => Ok(Self::Cpu),
+            "cpu-rust" | "rust-cpu" | "rust" => Ok(Self::CpuRust),
             other => bail!(
-                "unknown verify target `{other}` (expected: auto, metal, metal3, cuda, vulkan, cpu)"
+                "unknown verify target `{other}` (expected: auto, metal, metal3, cuda, vulkan, cpu, cpu-rust)"
             ),
         }
     }
@@ -693,6 +697,11 @@ enum GpuExecutor {
         label: String,
         device_name: String,
     },
+    CpuRust {
+        rt: RustCpuRuntime,
+        label: String,
+        device_name: String,
+    },
 }
 
 /// All 47 Metal + CPU canonical kernels from `stdlib/core_ops.lam`
@@ -816,6 +825,21 @@ impl GpuExecutor {
         reason = "Initializes Metal 4/3.1, CUDA, Vulkan 1.3 (ash + glslc + spirv-val), or CPU SIMD (DynLib) executors."
     )]
     fn open(cfg: &VerifyConfig) -> anyhow::Result<Self> {
+        // Fast path: AOT Rust CPU backend needs 0 ms compile latency and zero cache/compiler I/O!
+        if cfg.target == VerifyTarget::CpuRust {
+            let rt = RustCpuRuntime::new();
+            let mut label = format!("cpu-rust-{}", rt.isa_name());
+            if cfg.sanitize {
+                label.push_str("+bounds-checked");
+            }
+            let device_name = rt.device_name();
+            return Ok(Self::CpuRust {
+                rt,
+                label,
+                device_name,
+            });
+        }
+
         let cache = KernelCache::default_dir()?;
         let programs = select_verified_programs();
 
@@ -963,7 +987,7 @@ impl GpuExecutor {
                     device_name,
                 })
             }
-            VerifyTarget::Auto => unreachable!("resolved above"),
+            VerifyTarget::Auto | VerifyTarget::CpuRust => unreachable!("resolved above"),
         }
     }
 
@@ -973,13 +997,16 @@ impl GpuExecutor {
             Self::Cuda { .. } => ActiveBackendKind::Cuda,
             #[cfg(feature = "vulkan")]
             Self::Vulkan { .. } => ActiveBackendKind::Vulkan,
-            Self::Cpu { .. } => ActiveBackendKind::Cpu,
+            Self::Cpu { .. } | Self::CpuRust { .. } => ActiveBackendKind::Cpu,
         }
     }
 
     fn label(&self) -> &str {
         match self {
-            Self::Metal { label, .. } | Self::Cuda { label, .. } | Self::Cpu { label, .. } => label,
+            Self::Metal { label, .. }
+            | Self::Cuda { label, .. }
+            | Self::Cpu { label, .. }
+            | Self::CpuRust { label, .. } => label,
             #[cfg(feature = "vulkan")]
             Self::Vulkan { label, .. } => label,
         }
@@ -989,7 +1016,8 @@ impl GpuExecutor {
         match self {
             Self::Metal { device_name, .. }
             | Self::Cuda { device_name, .. }
-            | Self::Cpu { device_name, .. } => device_name,
+            | Self::Cpu { device_name, .. }
+            | Self::CpuRust { device_name, .. } => device_name,
             #[cfg(feature = "vulkan")]
             Self::Vulkan { device_name, .. } => device_name,
         }
@@ -1014,6 +1042,7 @@ impl GpuExecutor {
                 run_vulkan_guarded_twice(rt, pipelines, bufs, steps, guard_bytes)
             }
             Self::Cpu { compiled, .. } => run_cpu_guarded_twice(compiled, bufs, steps, guard_bytes),
+            Self::CpuRust { rt, .. } => run_cpu_rust_guarded_twice(rt, bufs, steps, guard_bytes),
         }
     }
 }
@@ -1297,6 +1326,68 @@ fn run_cpu_guarded_twice(
             unsafe {
                 thunk(raw_args.as_ptr().cast::<c_void>());
             }
+        }
+
+        let mut corrupted = false;
+        let mut outputs = Vec::with_capacity(bufs.len());
+        for (spec, hb) in bufs.iter().zip(&host_bufs) {
+            let n = spec.initial_bytes.len();
+            if !verify_qnan_canary_intact(&hb[n..], spec.canary) {
+                corrupted = true;
+            }
+            if spec.is_output {
+                outputs.push(hb[..n].to_vec());
+            } else {
+                outputs.push(Vec::new());
+            }
+        }
+        Ok((outputs, corrupted))
+    };
+
+    let (run1, c1) = run_once()?;
+    let (run2, c2) = run_once()?;
+    Ok(GuardedRunResult {
+        run1,
+        run2,
+        guard_corrupted: c1 || c2,
+    })
+}
+
+fn run_cpu_rust_guarded_twice(
+    rt: &RustCpuRuntime,
+    bufs: &[GuardedBufArg],
+    steps: &[DispatchStep<'_>],
+    guard_bytes: usize,
+) -> anyhow::Result<GuardedRunResult> {
+    let logical_lens: Vec<usize> = bufs.iter().map(|b| b.initial_bytes.len()).collect();
+
+    let run_once = || -> anyhow::Result<(Vec<Vec<u8>>, bool)> {
+        let mut host_bufs: Vec<Vec<u8>> = bufs
+            .iter()
+            .map(|spec| {
+                let n = spec.initial_bytes.len();
+                let mut v = vec![0u8; n + guard_bytes];
+                v[..n].copy_from_slice(&spec.initial_bytes);
+                fill_qnan_canary(&mut v[n..], spec.canary);
+                v
+            })
+            .collect();
+
+        for st in steps {
+            let scalars: Vec<RustCpuScalar> = st
+                .scalars
+                .iter()
+                .map(|&s| match s {
+                    ScalarArg::U32(v) => RustCpuScalar::U32(v),
+                    ScalarArg::F32(v) => RustCpuScalar::F32(v),
+                })
+                .collect();
+            with_disjoint_logical_slices(
+                &mut host_bufs,
+                &st.buf_indices,
+                &logical_lens,
+                |slices| rt.dispatch(st.symbol, slices, &scalars),
+            )?;
         }
 
         let mut corrupted = false;
@@ -6254,5 +6345,27 @@ mod tests {
             verified_set, expected_47,
             "VERIFIED_CANONICAL_KERNELS must cover 100% of non-W4A4/W4A8 canonical kernels"
         );
+    }
+
+    #[test]
+    fn cpu_rust_backend_verifies_all_85_canonical_contracts() {
+        let cfg = VerifyConfig {
+            target: VerifyTarget::CpuRust,
+            suite: VerifySuiteFilter::All,
+            stress: true,
+            sanitize: false,
+            guard_canary_bytes: 256,
+            ..VerifyConfig::default()
+        };
+        let report =
+            verify_canonical_contracts(&cfg).expect("cpu-rust verification should succeed");
+        assert!(
+            report.passed,
+            "cpu-rust contract failures:\n{}",
+            report.format_table()
+        );
+        assert_eq!(report.total, 85);
+        assert_eq!(report.passed_count, 85);
+        assert_eq!(report.failed_count, 0);
     }
 }

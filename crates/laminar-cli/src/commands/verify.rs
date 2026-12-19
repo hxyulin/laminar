@@ -22,7 +22,7 @@ pub(crate) fn verify_command() -> Command {
                 .long("target")
                 .value_name("TARGET")
                 .default_value("auto")
-                .help("Execution backend (auto, metal, metal3, cuda, vulkan, cpu)"),
+                .help("Execution backend (auto, metal, metal3, cuda, vulkan, cpu, cpu-rust)"),
         )
         .arg(
             Arg::new("suite")
@@ -238,7 +238,7 @@ fn maybe_reexec_under_sanitizer(target: VerifyTarget) -> anyhow::Result<bool> {
             );
             Ok(true)
         }
-        VerifyTarget::Auto => Ok(false),
+        VerifyTarget::Auto | VerifyTarget::CpuRust => Ok(false),
     }
 }
 
