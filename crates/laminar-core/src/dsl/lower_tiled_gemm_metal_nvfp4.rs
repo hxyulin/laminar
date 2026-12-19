@@ -731,6 +731,77 @@ fn emit_w4a16_prefill_metal(
              }}\n\
          #else"
     );
-    emit_metal_stub(out, buffers);
-    let _ = writeln!(out, "#endif");
+    // MSL 3.1 4-SG (128-thread) simdgroup_half8x8 fallback matching exact (ceil(n/64), ceil(m/128)) grid.
+    let (msl3_n_expr, msl3_gs2_expr) = if fusion == OutputFusion::MultiConcat {
+        emit_qkvg_mux_metal(out, 64, 6, "tgid.x", true);
+        ("n", "gs2")
+    } else {
+        let _ = writeln!(out, "    uint n0 = tgid.x * 64u;");
+        ("p.n", "p.gs2")
+    };
+    let _ = writeln!(
+        out,
+        "    uint m0_tile = tgid.y * 128u;\n\
+             if (n0 >= {msl3_n_expr} || m0_tile >= p.m) return;\n\
+             uint half_k = p.k >> 1u, n_blk = p.k >> 4u;\n\
+             threadgroup half s_x[16 * 64], s_w[64 * 64];\n\
+             uint sg_m = sg >> 1u, sg_n = sg & 1u;\n\
+             uint xm_l = tid >> 3u, xk_l = (tid & 7u) * 8u;\n\
+             uint w_row_l = tid >> 1u, w_pr_l = tid & 1u, w_row_g = n0 + w_row_l;\n\
+             for (uint m_sub = 0u; m_sub < 128u; m_sub += 16u) {{\n\
+                 uint m0 = m0_tile + m_sub;\n\
+                 if (m0 >= p.m) break;\n\
+                 simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n\
+                 simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n\
+                 simdgroup_float8x8 acc2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n\
+                 simdgroup_float8x8 acc3 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n\
+                 uint xm_g = m0 + xm_l;\n\
+                 for (uint k0 = 0u; k0 < p.k; k0 += 64u) {{\n\
+                     threadgroup half4* sx4 = (threadgroup half4*)(&s_x[xm_l * 64u + xk_l]);\n\
+                     if (xm_g < p.m) {{\n\
+                         if (k0 + xk_l + 7u < p.k) {{\n\
+                             device const bfloat4* xp4 = (device const bfloat4*)(x + ulong(xm_g) * ulong(p.k) + ulong(k0 + xk_l));\n\
+                             sx4[0] = half4(xp4[0]); sx4[1] = half4(xp4[1]);\n\
+                         }} else {{\n\
+                             device const bfloat* xp = x + ulong(xm_g) * ulong(p.k);\n\
+                             threadgroup half* sx = &s_x[xm_l * 64u + xk_l];\n\
+                             for (uint j = 0u; j < 8u; ++j) sx[j] = (k0 + xk_l + j < p.k) ? half(float(xp[k0 + xk_l + j])) : half(0.0h);\n\
+                         }}\n\
+                     }} else {{ sx4[0] = half4(0.0h); sx4[1] = half4(0.0h); }}\n\
+                     uint blk0 = (k0 >> 4u) + w_pr_l * 2u;\n\
+                     threadgroup half4* sw4 = (threadgroup half4*)(&s_w[w_row_l * 64u + w_pr_l * 32u]);\n\
+                     if (w_row_g < {msl3_n_expr} && blk0 + 1u < n_blk) {{\n\
+                         uint4 wv = *(device const uint4*)(w_u8 + ulong(w_row_g) * ulong(half_k) + ulong(blk0) * 8ul);\n\
+                         ushort sc_pair = *(device const ushort*)(sc_u8 + ulong(w_row_g) * ulong(n_blk) + ulong(blk0));\n\
+                         laminar_metal::unpack32_nvfp4_to_half4(sw4, wv, sc_pair);\n\
+                     }} else {{ for (uint j = 0u; j < 8u; ++j) sw4[j] = half4(0.0h); }}\n\
+                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     for (uint kk = 0u; kk < 64u; kk += 8u) {{\n\
+                         simdgroup_half8x8 a_mat, b0_mat, b1_mat, b2_mat, b3_mat;\n\
+                         simdgroup_load(a_mat, s_x + (sg_m * 8u) * 64u + kk, 64u);\n\
+                         simdgroup_load(b0_mat, s_w + (sg_n * 32u +  0u) * 64u + kk, 64u, ulong2(0, 0), true);\n\
+                         simdgroup_load(b1_mat, s_w + (sg_n * 32u +  8u) * 64u + kk, 64u, ulong2(0, 0), true);\n\
+                         simdgroup_load(b2_mat, s_w + (sg_n * 32u + 16u) * 64u + kk, 64u, ulong2(0, 0), true);\n\
+                         simdgroup_load(b3_mat, s_w + (sg_n * 32u + 24u) * 64u + kk, 64u, ulong2(0, 0), true);\n\
+                         simdgroup_multiply_accumulate(acc0, a_mat, b0_mat, acc0);\n\
+                         simdgroup_multiply_accumulate(acc1, a_mat, b1_mat, acc1);\n\
+                         simdgroup_multiply_accumulate(acc2, a_mat, b2_mat, acc2);\n\
+                         simdgroup_multiply_accumulate(acc3, a_mat, b3_mat, acc3);\n\
+                     }}\n\
+                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 }}\n\
+                 threadgroup float* s_out = (threadgroup float*)s_w;\n\
+                 simdgroup_store(acc0, s_out + (sg_m * 8u) * 64u + sg_n * 32u +  0u, 64u);\n\
+                 simdgroup_store(acc1, s_out + (sg_m * 8u) * 64u + sg_n * 32u +  8u, 64u);\n\
+                 simdgroup_store(acc2, s_out + (sg_m * 8u) * 64u + sg_n * 32u + 16u, 64u);\n\
+                 simdgroup_store(acc3, s_out + (sg_m * 8u) * 64u + sg_n * 32u + 24u, 64u);\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 for (uint idx = tid; idx < 16u * 64u; idx += 128u) {{\n\
+                     uint gm = m0 + (idx >> 6u), gn = n0 + (idx & 63u);\n\
+                     if (gm < p.m && gn < {msl3_n_expr}) y[ulong(gm) * ulong({msl3_n_expr}) + ulong(gn)] = bfloat(s_out[idx] * {msl3_gs2_expr});\n\
+                 }}\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             }}\n\
+         #endif"
+    );
 }

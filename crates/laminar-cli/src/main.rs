@@ -16,7 +16,8 @@ use commands::{
     recipes_command, run_audit, run_auto_schedule, run_autotune, run_bindgen, run_build, run_check,
     run_compile_graph, run_compile_model, run_coopt, run_doctor, run_emit, run_eval_graph,
     run_export_stdlib, run_fmt, run_graph, run_inspect, run_jit, run_list, run_manifest,
-    run_recipes, run_solve, run_targets, solve_command, stdlib_arg, targets_command,
+    run_recipes, run_solve, run_targets, run_verify, solve_command, stdlib_arg, targets_command,
+    verify_command,
 };
 
 #[expect(
@@ -294,6 +295,7 @@ fn command() -> Command {
             doctor_command(),
             compile_graph_command(),
             eval_graph_command(),
+            verify_command(),
         ])
 }
 
@@ -910,6 +912,35 @@ fn main() -> ExitCode {
             let eps = sub_m.remove_one::<f32>("eps").unwrap_or(1e-3);
             run_eval_graph(&graph_path, &inputs_path, check_grad_loss, eps)
         }
+        "verify" => {
+            let target = sub_m
+                .remove_one::<String>("target")
+                .unwrap_or_else(|| "auto".to_owned());
+            let suite = sub_m
+                .remove_one::<String>("suite")
+                .unwrap_or_else(|| "all".to_owned());
+            let stress = sub_m.get_flag("stress");
+            let guard_bytes = sub_m.remove_one::<usize>("guard_bytes").unwrap_or(4096);
+            let device = sub_m.remove_one::<i32>("device").unwrap_or(0);
+            let cuda_arch = sub_m
+                .remove_one::<TargetArch>("cuda_arch")
+                .unwrap_or(TargetArch::CudaSm120a);
+            let json = sub_m.get_flag("json");
+            let files: Vec<PathBuf> = sub_m
+                .remove_many::<PathBuf>("files")
+                .map(Iterator::collect)
+                .unwrap_or_default();
+            run_verify(
+                &target,
+                &suite,
+                stress,
+                guard_bytes,
+                device,
+                cuda_arch,
+                json,
+                files,
+            )
+        }
         other => unreachable!("clap accepted unknown subcommand {other}"),
     };
 
@@ -1007,6 +1038,32 @@ mod tests {
         assert_eq!(gsub_m.get_one::<usize>("seq_len"), Some(&2));
         assert_eq!(gsub_m.get_one::<usize>("kv_len"), Some(&8192));
         assert_eq!(gsub_m.get_one::<usize>("offload_experts"), Some(&8));
+
+        let vm = command()
+            .try_get_matches_from([
+                "laminar",
+                "verify",
+                "--target",
+                "metal3",
+                "--suite",
+                "attn",
+                "--stress",
+                "--json",
+                "stdlib/core_ops.lam",
+            ])
+            .expect("verify should parse");
+        let (vsub, vsub_m) = vm.subcommand().expect("verify");
+        assert_eq!(vsub, "verify");
+        assert_eq!(
+            vsub_m.get_one::<String>("target").map(String::as_str),
+            Some("metal3")
+        );
+        assert_eq!(
+            vsub_m.get_one::<String>("suite").map(String::as_str),
+            Some("attn")
+        );
+        assert!(vsub_m.get_flag("stress"));
+        assert!(vsub_m.get_flag("json"));
     }
 
     #[test]

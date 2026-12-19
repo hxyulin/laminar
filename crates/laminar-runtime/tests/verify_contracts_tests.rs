@@ -1,0 +1,90 @@
+//! Live GPU contract verification integration tests across Apple Silicon Metal 4.0,
+//! Apple Silicon MSL 3.1, and NVIDIA CUDA (`sm_120a`).
+
+use std::path::PathBuf;
+
+use laminar_runtime::{
+    CudaRuntime, KernelCache, MetalRuntime, VerifyConfig, VerifySuiteFilter, VerifyTarget,
+    verify_canonical_contracts,
+};
+
+#[test]
+fn live_gpu_canonical_contracts_pass_with_stress_and_qnan_canaries() {
+    let cache = KernelCache::default_dir().expect("default cache");
+
+    if MetalRuntime::is_available(&cache) {
+        let core_ops = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("stdlib/core_ops.lam");
+
+        // 1. Metal 4.0 (or highest supported on macOS) with full stress + qNaN guard canaries.
+        let cfg_metal4 = VerifyConfig {
+            target: VerifyTarget::Metal,
+            suite: VerifySuiteFilter::All,
+            stress: true,
+            lam_files: vec![core_ops.clone()],
+            ..VerifyConfig::default()
+        };
+        let rep4 = verify_canonical_contracts(&cfg_metal4).expect("Metal 4 verify run");
+        assert!(
+            rep4.passed,
+            "Metal 4 contract verification failed:\n{}",
+            rep4.format_table()
+        );
+        assert!(
+            rep4.total >= 20,
+            "expected >= 20 verified contracts, got {}",
+            rep4.total
+        );
+        for r in &rep4.results {
+            assert_eq!(r.nonfinite_count, 0, "NaN in {}", r.kernel);
+            assert!(!r.guard_corrupted, "guard corrupted in {}", r.kernel);
+            assert!(r.deterministic, "nondeterministic {}", r.kernel);
+        }
+
+        // 2. Explicit MSL 3.1 fallback path with full stress + qNaN guard canaries.
+        let cfg_metal3 = VerifyConfig {
+            target: VerifyTarget::Metal3,
+            suite: VerifySuiteFilter::All,
+            stress: true,
+            lam_files: vec![core_ops],
+            ..VerifyConfig::default()
+        };
+        let rep3 = verify_canonical_contracts(&cfg_metal3).expect("MSL 3.1 verify run");
+        assert!(
+            rep3.passed,
+            "MSL 3.1 contract verification failed:\n{}",
+            rep3.format_table()
+        );
+        assert_eq!(rep3.target, "metal-3.1");
+        for r in &rep3.results {
+            assert_eq!(r.nonfinite_count, 0, "NaN in {} (metal3)", r.kernel);
+            assert!(
+                !r.guard_corrupted,
+                "guard corrupted in {} (metal3)",
+                r.kernel
+            );
+            assert!(r.deterministic, "nondeterministic {} (metal3)", r.kernel);
+        }
+    }
+
+    if CudaRuntime::is_available() {
+        let cfg_cuda = VerifyConfig {
+            target: VerifyTarget::Cuda,
+            suite: VerifySuiteFilter::All,
+            stress: true,
+            ..VerifyConfig::default()
+        };
+        let rep_cu = verify_canonical_contracts(&cfg_cuda).expect("CUDA verify run");
+        assert!(
+            rep_cu.passed,
+            "CUDA contract verification failed:\n{}",
+            rep_cu.format_table()
+        );
+        for r in &rep_cu.results {
+            assert_eq!(r.nonfinite_count, 0, "NaN in {} (cuda)", r.kernel);
+            assert!(!r.guard_corrupted, "guard corrupted in {} (cuda)", r.kernel);
+            assert!(r.deterministic, "nondeterministic {} (cuda)", r.kernel);
+        }
+    }
+}

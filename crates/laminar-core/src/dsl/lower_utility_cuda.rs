@@ -232,17 +232,21 @@ pub fn emit_utility_desc_cuda(
                      const float* lr = logits + static_cast<uint64_t>(row) * static_cast<uint64_t>(vocab);\n\
                      float best_v = -3.402823466e38f;\n\
                      uint32_t best_i = 0u;\n\
-                     const uint32_t n4 = vocab >> 2u;\n\
-                     const float4* lr4 = reinterpret_cast<const float4*>(lr);\n\
-                     for (uint32_t i = tid; i < n4; i += 256u) {{\n\
-                         const float4 v = lr4[i];\n\
-                         const uint32_t b = i * 4u;\n\
-                         if (v.x > best_v || (v.x == best_v && b + 0u < best_i)) {{ best_v = v.x; best_i = b + 0u; }}\n\
-                         if (v.y > best_v || (v.y == best_v && b + 1u < best_i)) {{ best_v = v.y; best_i = b + 1u; }}\n\
-                         if (v.z > best_v || (v.z == best_v && b + 2u < best_i)) {{ best_v = v.z; best_i = b + 2u; }}\n\
-                         if (v.w > best_v || (v.w == best_v && b + 3u < best_i)) {{ best_v = v.w; best_i = b + 3u; }}\n\
+                     uint32_t tail_start = 0u;\n\
+                     if ((reinterpret_cast<uintptr_t>(lr) & 15u) == 0u) {{\n\
+                         const uint32_t n4 = vocab >> 2u;\n\
+                         const float4* lr4 = reinterpret_cast<const float4*>(lr);\n\
+                         for (uint32_t i = tid; i < n4; i += 256u) {{\n\
+                             const float4 v = lr4[i];\n\
+                             const uint32_t b = i * 4u;\n\
+                             if (v.x > best_v || (v.x == best_v && b + 0u < best_i)) {{ best_v = v.x; best_i = b + 0u; }}\n\
+                             if (v.y > best_v || (v.y == best_v && b + 1u < best_i)) {{ best_v = v.y; best_i = b + 1u; }}\n\
+                             if (v.z > best_v || (v.z == best_v && b + 2u < best_i)) {{ best_v = v.z; best_i = b + 2u; }}\n\
+                             if (v.w > best_v || (v.w == best_v && b + 3u < best_i)) {{ best_v = v.w; best_i = b + 3u; }}\n\
+                         }}\n\
+                         tail_start = n4 * 4u;\n\
                      }}\n\
-                     for (uint32_t i = n4 * 4u + tid; i < vocab; i += 256u) {{\n\
+                     for (uint32_t i = tail_start + tid; i < vocab; i += 256u) {{\n\
                          const float v = lr[i];\n\
                          if (v > best_v || (v == best_v && i < best_i)) {{ best_v = v; best_i = i; }}\n\
                      }}\n\

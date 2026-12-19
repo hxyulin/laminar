@@ -17,6 +17,7 @@ pub mod level_zero;
 pub mod metal;
 pub mod metal_tools;
 pub mod parity;
+pub mod verify;
 #[cfg(feature = "level-zero")]
 pub mod vision_onnx_l0;
 #[cfg(feature = "vision-cpu")]
@@ -62,7 +63,10 @@ pub use level_zero::{
     LevelZeroImmediateList, LevelZeroKernel, LevelZeroModule, LevelZeroRuntime,
     compile_opencl_cached, compile_opencl_to_spirv, find_opencl_spirv_compiler,
 };
-pub use metal::{MetalBuffer, MetalLibrary, MetalPipeline, MetalPipelineStats, MetalRuntime};
+pub use metal::{
+    MetalBuffer, MetalLanguageVersion, MetalLibrary, MetalPipeline, MetalPipelineStats,
+    MetalRuntime,
+};
 pub use metal_tools::{
     APPLE_GPU_MAX_TG_MEM_BYTES, MetalAuditReport, audit_metal_candidates, audit_metal_program,
     autotune_metal_contract, autotune_metal_kernel,
@@ -71,6 +75,12 @@ pub use parity::{
     BlockSample, BufferParityMetrics, CustomBlockQuant, CustomNumberFormat, Hint4XlBlockQuant,
     NumberFormat, ParityReport, ParityTolerance, QuantRole, ScaleTransform, TensorFormat,
     TestInputSuite, compare_buffers, synthesize_buffer, synthesize_buffer_for_role,
+};
+pub use verify::{
+    BF16_QNAN_BITS, DEFAULT_GUARD_CANARY_BYTES, F32_QNAN_BITS, GuardCanaryPattern,
+    KernelContractCheck, OutputElemFormat, VerifyCaseResult, VerifyConfig, VerifyContract,
+    VerifyInputSuite, VerifyReport, VerifySuiteFilter, VerifyTarget, evaluate_output_contract,
+    fill_qnan_canary, pack_with_qnan_canary, verify_canonical_contracts, verify_qnan_canary_intact,
 };
 #[cfg(feature = "level-zero")]
 pub use vision_onnx_l0::{

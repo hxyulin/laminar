@@ -1066,8 +1066,18 @@ fn emit_w4a16_splitk_body(out: &mut String, fusion: OutputFusion, split_k: u32) 
                              const int srem = static_cast<int>(n_blk) - static_cast<int>(soff);\n\
                              const int sbytes = (srem >= 16) ? 16 : (srem > 0 ? srem : 0);\n\
                              const uint64_t srow_off = static_cast<uint64_t>(row) * static_cast<uint64_t>(n_blk) + soff;\n\
-                             siphon_dsl::cp_async16_cg_ptr_zfill(slot_g + kValVecs + lane, sc_gate + srow_off, sbytes);\n\
-                             siphon_dsl::cp_async16_cg_ptr_zfill(slot_u + kValVecs + lane, sc_up + srow_off, sbytes);\n\
+                             if ((n_blk & 15u) == 0u) {{\n\
+                                 siphon_dsl::cp_async16_cg_ptr_zfill(slot_g + kValVecs + lane, sc_gate + srow_off, sbytes);\n\
+                                 siphon_dsl::cp_async16_cg_ptr_zfill(slot_u + kValVecs + lane, sc_up + srow_off, sbytes);\n\
+                             }} else {{\n\
+                                 uint8_t* dg = reinterpret_cast<uint8_t*>(slot_g + kValVecs + lane);\n\
+                                 uint8_t* du = reinterpret_cast<uint8_t*>(slot_u + kValVecs + lane);\n\
+                                 #pragma unroll\n\
+                                 for (int b = 0; b < 16; ++b) {{\n\
+                                     dg[b] = (b < sbytes) ? sc_gate[srow_off + static_cast<uint64_t>(b)] : 0u;\n\
+                                     du[b] = (b < sbytes) ? sc_up[srow_off + static_cast<uint64_t>(b)] : 0u;\n\
+                                 }}\n\
+                             }}\n\
                          }}\n\
                      }}\n\
                      siphon_dsl::cp_async_commit();\n\
@@ -1339,7 +1349,14 @@ fn emit_w4a16_splitk_body(out: &mut String, fusion: OutputFusion, split_k: u32) 
                          const uint32_t row = min(r0 + lane, {n_dim} - 1u), soff = st * 16u;\n\
                          const int srem = static_cast<int>(n_blk) - static_cast<int>(soff);\n\
                          const int sbytes = (srem >= 16) ? 16 : (srem > 0 ? srem : 0);\n\
-                         siphon_dsl::cp_async16_cg_ptr_zfill(slot + kValVecs + lane, sc_u8 + static_cast<uint64_t>(row) * static_cast<uint64_t>(n_blk) + soff, sbytes);\n\
+                         const uint8_t* sc_src = sc_u8 + static_cast<uint64_t>(row) * static_cast<uint64_t>(n_blk) + soff;\n\
+                         if ((n_blk & 15u) == 0u) {{\n\
+                             siphon_dsl::cp_async16_cg_ptr_zfill(slot + kValVecs + lane, sc_src, sbytes);\n\
+                         }} else {{\n\
+                             uint8_t* dst_sc = reinterpret_cast<uint8_t*>(slot + kValVecs + lane);\n\
+                             #pragma unroll\n\
+                             for (int b = 0; b < 16; ++b) dst_sc[b] = (b < sbytes) ? sc_src[b] : 0u;\n\
+                         }}\n\
                      }}\n\
                  }}\n\
                  siphon_dsl::cp_async_commit();\n\

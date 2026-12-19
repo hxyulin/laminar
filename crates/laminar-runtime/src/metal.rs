@@ -86,23 +86,27 @@ const char* laminar_metal_last_error(void* raw) {
     return ctx ? ctx->last_error.c_str() : "null metal ctx";
 }
 
-void* laminar_metal_compile_library(void* raw, const char* source) {
+void* laminar_metal_compile_library_version(void* raw, const char* source, int force_msl31) {
     @autoreleasepool {
         auto* ctx = reinterpret_cast<LaminarMetalCtx*>(raw);
         if (!ctx) return nullptr;
         NSError* err = nil;
         NSString* src = [NSString stringWithUTF8String:source];
         MTLCompileOptions* opts = [MTLCompileOptions new];
+        if (force_msl31 != 0) {
+            opts.languageVersion = MTLLanguageVersion3_1;
+        } else {
 #ifdef MTLLanguageVersion4_1
-        if (@available(macOS 27.0, *)) {
-            opts.languageVersion = MTLLanguageVersion4_1;
-        } else
+            if (@available(macOS 27.0, *)) {
+                opts.languageVersion = MTLLanguageVersion4_1;
+            } else
 #endif
 #ifdef MTLLanguageVersion4_0
-        if (@available(macOS 26.0, *)) {
-            opts.languageVersion = MTLLanguageVersion4_0;
-        }
+            if (@available(macOS 26.0, *)) {
+                opts.languageVersion = MTLLanguageVersion4_0;
+            }
 #endif
+        }
         id<MTLLibrary> lib = [ctx->device newLibraryWithSource:src options:opts error:&err];
         if (lib == nil) {
             ctx->last_error = err ? [[err localizedDescription] UTF8String] : "newLibraryWithSource failed";
@@ -112,6 +116,10 @@ void* laminar_metal_compile_library(void* raw, const char* source) {
         out->lib = lib;
         return out;
     }
+}
+
+void* laminar_metal_compile_library(void* raw, const char* source) {
+    return laminar_metal_compile_library_version(raw, source, 0);
 }
 
 void laminar_metal_destroy_library(void* raw) {
@@ -347,6 +355,17 @@ int laminar_metal_dispatch_buffers(
 } // extern "C"
 "##;
 
+/// MSL language version requested when compiling a [`MetalLibrary`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetalLanguageVersion {
+    /// Highest supported version on the host OS (Metal 4.0/4.1 on macOS 26+).
+    #[default]
+    Auto,
+    /// Explicitly force MSL 3.1 (`MTLLanguageVersion3_1`, exercising non-Metal-4 fallback paths).
+    Msl31,
+}
+
 /// Hardware pipeline properties queried from `MTLComputePipelineState`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetalPipelineStats {
@@ -366,6 +385,7 @@ pub struct MetalRuntime {
     device_name_fn: unsafe extern "C" fn(*mut c_void) -> *const c_char,
     last_error_fn: unsafe extern "C" fn(*mut c_void) -> *const c_char,
     compile_library_fn: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
+    compile_library_ver_fn: unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> *mut c_void,
     destroy_library_fn: unsafe extern "C" fn(*mut c_void),
     library_pipeline_fn:
         unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char) -> *mut c_void,
@@ -620,6 +640,11 @@ impl MetalRuntime {
             "laminar_metal_compile_library",
             unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void
         );
+        let compile_library_ver_fn = load_metal_sym!(
+            lib,
+            "laminar_metal_compile_library_version",
+            unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> *mut c_void
+        );
         let destroy_library_fn = load_metal_sym!(
             lib,
             "laminar_metal_destroy_library",
@@ -715,6 +740,7 @@ impl MetalRuntime {
             device_name_fn,
             last_error_fn,
             compile_library_fn,
+            compile_library_ver_fn,
             destroy_library_fn,
             library_pipeline_fn,
             compile_msl_fn,
@@ -789,10 +815,43 @@ impl MetalRuntime {
         })
     }
 
+    /// Compiles a multi-kernel MSL source string with an explicit [`MetalLanguageVersion`]
+    /// (`Auto` for Metal 4.0/4.1, `Msl31` to force the MSL 3.1 fallback path).
+    pub fn compile_library_with_version(
+        &self,
+        source: &str,
+        version: MetalLanguageVersion,
+    ) -> anyhow::Result<MetalLibrary> {
+        let c_src = CString::new(source)?;
+        let force_msl31 = c_int::from(matches!(version, MetalLanguageVersion::Msl31));
+        // SAFETY: Valid C string and live Metal context.
+        let raw = unsafe { (self.compile_library_ver_fn)(self.ctx, c_src.as_ptr(), force_msl31) };
+        if raw.is_null() {
+            bail!(
+                "Metal {version:?} library compile failed: {}",
+                self.last_error()
+            );
+        }
+        Ok(MetalLibrary {
+            raw,
+            destroy_fn: self.destroy_library_fn,
+        })
+    }
+
     /// Emits and compiles a bundle of [`KernelProgram`]s into one shared [`MetalLibrary`].
     pub fn compile_bundle(&self, programs: &[KernelProgram]) -> anyhow::Result<MetalLibrary> {
         let msl = emit_metal_bundle(programs)?;
         self.compile_library(&msl)
+    }
+
+    /// Emits and compiles a bundle of [`KernelProgram`]s with an explicit [`MetalLanguageVersion`].
+    pub fn compile_bundle_with_version(
+        &self,
+        programs: &[KernelProgram],
+        version: MetalLanguageVersion,
+    ) -> anyhow::Result<MetalLibrary> {
+        let msl = emit_metal_bundle(programs)?;
+        self.compile_library_with_version(&msl, version)
     }
 
     /// Resolves a compute pipeline `entry_name` from an already-compiled [`MetalLibrary`].

@@ -21,6 +21,7 @@ pub(crate) mod autotune;
 pub(crate) mod emit_build;
 pub(crate) mod graph_solve;
 pub(crate) mod inspect_manifest;
+pub(crate) mod verify;
 
 pub(crate) use audit_jit::{audit_command, jit_command, run_audit, run_jit};
 pub(crate) use autotune::{autotune_command, run_autotune};
@@ -38,6 +39,7 @@ pub(crate) use inspect_manifest::{
     doctor_command, inspect_command, manifest_command, run_doctor, run_inspect, run_manifest,
     run_targets, targets_command,
 };
+pub(crate) use verify::{run_verify, verify_command};
 
 pub(crate) fn stdlib_arg() -> Arg {
     Arg::new("stdlib")

@@ -46,6 +46,7 @@ pub mod memory_model;
 pub mod moe_ir;
 pub mod presets;
 pub mod quant;
+pub mod reference_eval;
 pub mod scan_ir;
 pub mod schedule;
 pub mod spec;
@@ -96,6 +97,18 @@ pub use memory_model::{
 pub use moe_ir::{MoeActivation, MoeBatchMode, MoeOp, MoeRouterMode, MoeSpec, MoeWeightEnc};
 pub use presets::{PRESET_NAMES, all_presets, preset_by_name};
 pub use quant::{BlockQuantSpec, QuantFormat, ScaleDType, TileLayout};
+pub use reference_eval::{
+    DeltaRuleConfig, E2M1_TABLE_F64, MoeExpertNvfp4Input, MoeRouterInput, MoeRouterOutput,
+    Nvfp4GemmInput, Nvfp4GemmOutput, QuantActFp8Ref, QuantActNvfp4Ref, bf16_to_f64,
+    dequant_int8_row, dequant_mxfp4_block32, dequant_mxfp8_block32, dequant_nvfp4_block16,
+    f16_to_f64, f64_to_bf16, f64_to_f16, f64_to_fp4_e2m1, f64_to_fp8_e4m3, f64_to_ue8m0,
+    fp4_e2m1_to_f64, fp8_e4m3_to_f64, gdn_decay_f64, ref_add_inplace_bf16, ref_argmax_f32,
+    ref_embed_nvfp4_bf16, ref_gemm_bf16, ref_gemm_nvfp4_w4a16, ref_gqa_attn_bf16,
+    ref_gqa_attn_bf16_splitk, ref_gqa_attn_nvfp4, ref_moe_expert_nvfp4, ref_moe_router_topk,
+    ref_post_norm_add_rmsnorm_bf16, ref_qk_norm_kv_append_nvfp4, ref_qk_norm_rope_kv_append_bf16,
+    ref_quant_act_fp8_e4m3, ref_quant_act_nvfp4, ref_rmsnorm_bf16, ref_scan_delta_rule,
+    ref_swiglu_bf16, ue8m0_to_f64,
+};
 pub use scan_ir::{ScanExecMode, ScanKind, ScanSpec};
 pub use schedule::{
     CUDA_MAX_SMEM_BYTES, KReductionOrder, L2Swizzle, LoadPolicy, METAL_MAX_SMEM_BYTES, MmaInst,
