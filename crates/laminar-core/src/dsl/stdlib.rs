@@ -193,7 +193,7 @@ pub const MISTRAL5_KERNEL_NAMES: &[&str] = &[
     "ml5_dsa_indexer_scores_int4",
 ];
 
-/// Canonical names of all 37 unified Muse Glimmer 1.5 (+ DFlash-2) Metal + CUDA kernels.
+/// Canonical names of all 42 unified Muse Glimmer 1.5 (+ DFlash-2) Metal + CUDA kernels.
 pub const MUSE_GLIMMER_KERNEL_NAMES: &[&str] = &[
     "mg_embed_nvfp4",
     "mg_rmsnorm_bf16",
@@ -202,11 +202,16 @@ pub const MUSE_GLIMMER_KERNEL_NAMES: &[&str] = &[
     "mg_gemm_nvfp4_bf16",
     "mg_lm_head_nvfp4_f32",
     "mg_gemm_bf16",
+    "mg_gemm_bf16_small_n",
     "mg_qk_norm_rope_kv_append_bf16",
     "mg_qk_norm_kv_append_nvfp4",
     "mg_gqa_attn_bf16",
     "mg_gqa_attn_nvfp4_splitk",
     "mg_gqa_attn_splitk_reduce",
+    "mg_qk_norm_rope_kv_append_bf16_batched",
+    "mg_qk_norm_kv_append_nvfp4_batched",
+    "mg_gqa_attn_bf16_batched",
+    "mg_gqa_attn_nvfp4_splitk_batched",
     "mg_swiglu_bf16",
     "mg_add_inplace_bf16",
     "mg_dflash_qk_norm_rope_kv_append",
@@ -766,7 +771,7 @@ mod tests {
     #[test]
     fn muse_glimmer_suite_emits_metal_and_cuda_bundles() {
         let progs = muse_glimmer_suite_programs();
-        assert_eq!(progs.len(), 37);
+        assert_eq!(progs.len(), 42);
 
         let metal_src = emit_metal_bundle(&progs).expect("emit Muse Glimmer Metal bundle");
         let cuda_sm120 = emit_cuda_bundle(&progs, TargetArch::CudaSm120a)
