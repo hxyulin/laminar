@@ -515,18 +515,9 @@ fn infer_stmt_types(
         other => {
             // Look up a custom or tile_program kernel in the same module so graphs can invoke `.lam` kernels directly!
             if let Some(kernel) = kernels.iter().find(|k| k.name == other) {
-                let kernel_args: Option<Vec<crate::dsl::KernelArgSpec>> = match &kernel.body {
-                    KernelBody::Custom(custom) => Some(custom.args.clone()),
-                    KernelBody::TileProgram(tp) => Some(tp.to_cuda_abi().0),
-                    KernelBody::Contract(c) => Some(c.to_cuda_abi().0),
-                    KernelBody::TiledGemmDesc(g) => Some(g.to_cuda_abi().0),
-                    KernelBody::Scan(s) => Some(s.to_cuda_abi().0),
-                    KernelBody::AttentionDesc(a) => Some(a.to_cuda_abi().0),
-                    KernelBody::DflashDesc(d) => Some(d.to_cuda_abi().0),
-                    KernelBody::UtilityDesc(u) => Some(u.to_cuda_abi().0),
-                    KernelBody::MoeDesc(m) => Some(m.to_cuda_abi().0),
-                    _ => None,
-                };
+                let kernel_args: Option<Vec<crate::dsl::KernelArgSpec>> = kernel
+                    .kernel_abi()
+                    .map(|abi| abi.buffers().cloned().collect());
                 if let Some(kargs) = kernel_args {
                     let in_args: Vec<_> =
                         kargs.iter().filter(|a| a.role != ArgRole::Output).collect();

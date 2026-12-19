@@ -682,46 +682,7 @@ impl AttentionSpec {
     /// and `typecheck`.
     #[must_use]
     pub fn to_cuda_abi(&self) -> (Vec<KernelArgSpec>, Vec<(String, String)>, Vec<bool>) {
-        let params = self.full_cuda_params();
-        let mut args = Vec::new();
-        let mut scalars = Vec::new();
-        let mut param_is_arg = Vec::with_capacity(params.len());
-        for p in params {
-            match p {
-                TileParam::Buffer {
-                    name,
-                    role,
-                    encoding,
-                    read_only,
-                    layout,
-                    shape,
-                } => {
-                    args.push(KernelArgSpec {
-                        name,
-                        role,
-                        encoding,
-                        layout,
-                        read_only,
-                        shape,
-                    });
-                    param_is_arg.push(true);
-                }
-                TileParam::Scalar { name, encoding } => {
-                    let c_ty = match encoding {
-                        QuantEncoding::I32 => "int",
-                        QuantEncoding::U32 => "uint32_t",
-                        QuantEncoding::I64 => "int64_t",
-                        QuantEncoding::U64 => "uint64_t",
-                        QuantEncoding::F32 => "float",
-                        QuantEncoding::F64 => "double",
-                        other => other.cuda_storage_type(),
-                    };
-                    scalars.push((c_ty.to_owned(), name));
-                    param_is_arg.push(false);
-                }
-            }
-        }
-        (args, scalars, param_is_arg)
+        crate::dsl::abi::KernelAbi::from_tile_params(&self.full_cuda_params()).to_cuda_abi_legacy()
     }
 
     /// Returns read-only parameter names safe ahead of `pdl_wait()`.

@@ -2830,46 +2830,7 @@ impl TileProgramSpec {
     /// Rust CUDA/Metal host binding generation.
     #[must_use]
     pub fn to_cuda_abi(&self) -> (Vec<KernelArgSpec>, Vec<(String, String)>, Vec<bool>) {
-        let mut args = Vec::new();
-        let mut scalars = Vec::new();
-        let mut raw_order = Vec::with_capacity(self.params.len());
-        for p in &self.params {
-            match p {
-                TileParam::Buffer {
-                    name,
-                    role,
-                    encoding,
-                    read_only,
-                    layout,
-                    shape,
-                } => {
-                    args.push(KernelArgSpec {
-                        name: name.clone(),
-                        role: *role,
-                        encoding: *encoding,
-                        layout: *layout,
-                        read_only: *read_only,
-                        shape: shape.clone(),
-                    });
-                    raw_order.push(true);
-                }
-                TileParam::Scalar { name, encoding } => {
-                    let c_ty = match encoding {
-                        QuantEncoding::I32 => "int",
-                        other => other.cuda_storage_type(),
-                    };
-                    scalars.push((c_ty.to_owned(), name.clone()));
-                    raw_order.push(false);
-                }
-            }
-        }
-        let saw_scalar_before_ptr = raw_order.windows(2).any(|w| !w[0] && w[1]);
-        let param_order = if saw_scalar_before_ptr {
-            raw_order
-        } else {
-            Vec::new()
-        };
-        (args, scalars, param_order)
+        crate::dsl::abi::KernelAbi::from_tile_params(&self.params).to_cuda_abi_legacy()
     }
 
     /// Infers [`ValueKind`] (`Scalar` vs `Tile`) for every local `Let` variable using a

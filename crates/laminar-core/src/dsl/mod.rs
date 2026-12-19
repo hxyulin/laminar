@@ -7,6 +7,7 @@
 //! - Vulkan 1.3 GLSL 4.60 (`GL_KHR_shader_subgroup_arithmetic` + `GL_KHR_cooperative_matrix`)
 //! - C++20 host CPU SIMD (AVX-512, AVX2+FMA, ARM NEON)
 
+pub mod abi;
 pub mod attention_ir;
 pub mod builder;
 pub mod canonical;
@@ -67,6 +68,9 @@ pub mod vision_l0_cnn;
 
 use serde::{Deserialize, Serialize};
 
+pub use abi::{
+    KernelAbi, KernelAbiParam, KernelLaunchMeta, ScalarParam, emit_canonical_rust_param_structs,
+};
 pub use attention_ir::{
     AttentionBatchMode, AttentionMaskKind, AttentionOp, AttentionSpec, OutputGateKind, PosEncKind,
     QkNormKind,

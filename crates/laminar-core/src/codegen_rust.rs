@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use anyhow::Context as _;
 
 use crate::{
-    dsl::{KernelBody, KernelProgram, QuantEncoding, TargetArch},
+    dsl::{KernelAbiParam, KernelBody, KernelProgram, QuantEncoding, TargetArch},
     graph::{
         BackendProfile, DEFAULT_BUFFER_ALIGN, MemoryPlan, OptimizationReport, optimize_graph,
         plan_memory,
@@ -110,14 +110,14 @@ fn emit_cuda_host_module(
     struct_name: &str,
 ) -> anyhow::Result<()> {
     let needs_bfloat16 = module.kernels.iter().any(|k| {
-        kernel_cuda_abi(k)
-            .is_some_and(|(args, _, _)| args.iter().any(|a| a.encoding == QuantEncoding::Bf16))
+        k.kernel_abi()
+            .is_some_and(|abi| abi.buffers().any(|a| a.encoding == QuantEncoding::Bf16))
     });
     let needs_half16 = module.kernels.iter().any(|k| {
-        kernel_cuda_abi(k)
-            .is_some_and(|(args, _, _)| args.iter().any(|a| a.encoding == QuantEncoding::F16))
+        k.kernel_abi()
+            .is_some_and(|abi| abi.buffers().any(|a| a.encoding == QuantEncoding::F16))
     });
-    let has_launchers = module.kernels.iter().any(|k| kernel_cuda_abi(k).is_some());
+    let has_launchers = module.kernels.iter().any(|k| k.kernel_abi().is_some());
 
     if !module.kernels.is_empty() {
         out.push_str("use std::sync::Arc;\n\n");
@@ -222,7 +222,7 @@ fn emit_cuda_host_module(
         let block_z = emitted.launch_block[2];
         let smem = u32::try_from(emitted.dynamic_smem_bytes).unwrap_or(0);
 
-        if let Some((abi_args, abi_scalars, param_order)) = kernel_cuda_abi(k) {
+        if let Some(abi) = k.kernel_abi() {
             let entry_sym = kernel_entry_symbol(k);
             let _ = writeln!(
                 out,
@@ -233,12 +233,9 @@ fn emit_cuda_host_module(
                  /// Returns an error if the CUDA driver launch fails.",
                 k.name
             );
-            let param_names: Vec<String> = abi_args
-                .iter()
-                .map(|a| rust_ident(&a.name))
-                .chain(abi_scalars.iter().map(|(_, s)| rust_ident(s)))
-                .collect();
-            let total_fn_args = 3 + abi_args.len() + abi_scalars.len();
+            let param_names: Vec<String> =
+                abi.params.iter().map(|p| rust_ident(p.name())).collect();
+            let total_fn_args = 3 + abi.params.len();
             if total_fn_args > 7 {
                 let _ = writeln!(
                     out,
@@ -255,14 +252,9 @@ fn emit_cuda_host_module(
             let _ = writeln!(out, "        &self,");
             let _ = writeln!(out, "        stream: &Arc<CudaStream>,");
             let _ = writeln!(out, "        grid_dim: (u32, u32, u32),");
-            let interleaved =
-                param_order.len() == abi_args.len() + abi_scalars.len() && !param_order.is_empty();
-            if interleaved {
-                let mut ai = 0usize;
-                let mut si = 0usize;
-                for &is_arg in &param_order {
-                    if is_arg {
-                        let arg = &abi_args[ai];
+            for param in &abi.params {
+                match param {
+                    KernelAbiParam::Buffer(arg) => {
                         let rty = cuda_rust_elem_type(arg.encoding);
                         let pname = rust_ident(&arg.name);
                         if arg.read_only {
@@ -270,29 +262,12 @@ fn emit_cuda_host_module(
                         } else {
                             let _ = writeln!(out, "        {pname}: &mut impl DeviceOut<{rty}>,");
                         }
-                        ai += 1;
-                    } else {
-                        let (cty, sname) = &abi_scalars[si];
-                        let rty = c_scalar_to_rust(cty);
-                        let pname = rust_ident(sname);
+                    }
+                    KernelAbiParam::Scalar(scalar) => {
+                        let rty = scalar.rust_type();
+                        let pname = rust_ident(&scalar.name);
                         let _ = writeln!(out, "        {pname}: {rty},");
-                        si += 1;
                     }
-                }
-            } else {
-                for arg in &abi_args {
-                    let rty = cuda_rust_elem_type(arg.encoding);
-                    let pname = rust_ident(&arg.name);
-                    if arg.read_only {
-                        let _ = writeln!(out, "        {pname}: &impl DeviceIn<{rty}>,");
-                    } else {
-                        let _ = writeln!(out, "        {pname}: &mut impl DeviceOut<{rty}>,");
-                    }
-                }
-                for (cty, sname) in &abi_scalars {
-                    let rty = c_scalar_to_rust(cty);
-                    let pname = rust_ident(sname);
-                    let _ = writeln!(out, "        {pname}: {rty},");
                 }
             }
             let _ = writeln!(out, "    ) -> anyhow::Result<()> {{");
@@ -305,12 +280,9 @@ fn emit_cuda_host_module(
             let _ = writeln!(out, "            shared_mem_bytes: {smem},");
             let _ = writeln!(out, "        }};");
             let _ = writeln!(out, "        let mut args = KernelArgs::default();");
-            if interleaved {
-                let mut ai = 0usize;
-                let mut si = 0usize;
-                for &is_arg in &param_order {
-                    if is_arg {
-                        let arg = &abi_args[ai];
+            for param in &abi.params {
+                match param {
+                    KernelAbiParam::Buffer(arg) => {
                         let pname = rust_ident(&arg.name);
                         if arg.read_only {
                             let _ = writeln!(out, "        args.ptr(&{pname}.view(), stream);");
@@ -320,31 +292,12 @@ fn emit_cuda_host_module(
                                 "        args.ptr_mut(&mut {pname}.view_mut(), stream);"
                             );
                         }
-                        ai += 1;
-                    } else {
-                        let (cty, sname) = &abi_scalars[si];
-                        let pname = rust_ident(sname);
-                        let push = c_scalar_to_kernel_args_method(cty);
+                    }
+                    KernelAbiParam::Scalar(scalar) => {
+                        let pname = rust_ident(&scalar.name);
+                        let push = scalar.kernel_args_method();
                         let _ = writeln!(out, "        args.{push}({pname});");
-                        si += 1;
                     }
-                }
-            } else {
-                for arg in &abi_args {
-                    let pname = rust_ident(&arg.name);
-                    if arg.read_only {
-                        let _ = writeln!(out, "        args.ptr(&{pname}.view(), stream);");
-                    } else {
-                        let _ = writeln!(
-                            out,
-                            "        args.ptr_mut(&mut {pname}.view_mut(), stream);"
-                        );
-                    }
-                }
-                for (cty, sname) in &abi_scalars {
-                    let pname = rust_ident(sname);
-                    let push = c_scalar_to_kernel_args_method(cty);
-                    let _ = writeln!(out, "        args.{push}({pname});");
                 }
             }
             let launch_call = if pdl { "launch_pdl" } else { "launch" };
@@ -407,10 +360,6 @@ fn emit_cuda_host_module(
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Emits complete typed Metal host wrapper module across all KernelBody variants."
-)]
 fn emit_metal_host_module(
     out: &mut String,
     module: &LamModule,
@@ -471,18 +420,8 @@ fn emit_metal_host_module(
     for k in &module.kernels {
         let field = rust_ident(&k.name);
         let emitted = k.adapted_for(TargetArch::Metal).emit(TargetArch::Metal)?;
-        let metal_buf_args: Option<Vec<crate::dsl::KernelArgSpec>> = match &k.body {
-            KernelBody::Custom(custom) => Some(custom.args.clone()),
-            KernelBody::TileProgram(tp) => Some(tp.to_cuda_abi().0),
-            KernelBody::Contract(c) => Some(c.to_cuda_abi().0),
-            KernelBody::TiledGemmDesc(g) => Some(g.to_cuda_abi().0),
-            KernelBody::Scan(s) => Some(s.to_cuda_abi().0),
-            KernelBody::AttentionDesc(a) => Some(a.to_cuda_abi().0),
-            KernelBody::DflashDesc(d) => Some(d.to_cuda_abi().0),
-            KernelBody::UtilityDesc(u) => Some(u.to_cuda_abi().0),
-            KernelBody::MoeDesc(m) => Some(m.to_cuda_abi().0),
-            _ => None,
-        };
+        let metal_buf_args: Option<Vec<crate::dsl::KernelArgSpec>> =
+            k.kernel_abi().map(|abi| abi.buffers().cloned().collect());
         if let Some(args) = metal_buf_args {
             let _ = writeln!(
                 out,
@@ -633,212 +572,6 @@ fn kernel_entry_symbol(k: &KernelProgram) -> &str {
     }
 }
 
-fn mk_arg(
-    name: &str,
-    role: crate::dsl::ArgRole,
-    encoding: QuantEncoding,
-    read_only: bool,
-) -> crate::dsl::KernelArgSpec {
-    crate::dsl::KernelArgSpec {
-        name: name.to_owned(),
-        role,
-        encoding,
-        layout: crate::dsl::MemLayout::RowMajor,
-        read_only,
-        shape: None,
-    }
-}
-
-#[expect(
-    clippy::type_complexity,
-    clippy::too_many_lines,
-    reason = "Returns typed pointer args, scalar params, and optional interleaving order for Rust CUDA launcher codegen."
-)]
-fn kernel_cuda_abi(
-    k: &KernelProgram,
-) -> Option<(
-    Vec<crate::dsl::KernelArgSpec>,
-    Vec<(String, String)>,
-    Vec<bool>,
-)> {
-    use crate::dsl::{ArgRole, HcInjectMode};
-    match &k.body {
-        KernelBody::TileProgram(tp) => Some(tp.to_cuda_abi()),
-        KernelBody::Contract(c) => Some(c.to_cuda_abi()),
-        KernelBody::TiledGemmDesc(g) => Some(g.to_cuda_abi()),
-        KernelBody::Scan(s) => Some(s.to_cuda_abi()),
-        KernelBody::AttentionDesc(a) => Some(a.to_cuda_abi()),
-        KernelBody::DflashDesc(d) => Some(d.to_cuda_abi()),
-        KernelBody::UtilityDesc(u) => Some(u.to_cuda_abi()),
-        KernelBody::MoeDesc(m) => Some(m.to_cuda_abi()),
-        KernelBody::Custom(c) => Some((
-            c.args.clone(),
-            c.scalar_params.clone(),
-            c.param_order.clone(),
-        )),
-        KernelBody::MoeCombine {
-            shared_gate: true,
-            weight_enc: QuantEncoding::Nvfp4,
-            ..
-        } => Some((
-            vec![
-                mk_arg("mid", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
-                mk_arg("topk_ids", ArgRole::Metadata, QuantEncoding::I32, true),
-                mk_arg("topk_weights", ArgRole::Metadata, QuantEncoding::F32, true),
-                mk_arg(
-                    "down_w",
-                    ArgRole::ReadOnlyWeight,
-                    QuantEncoding::Nvfp4,
-                    true,
-                ),
-                mk_arg(
-                    "down_s",
-                    ArgRole::ReadOnlyWeight,
-                    QuantEncoding::Fp8E4m3,
-                    true,
-                ),
-                mk_arg("down_s2", ArgRole::ReadOnlyWeight, QuantEncoding::F32, true),
-                mk_arg(
-                    "shared_out",
-                    ArgRole::ActivationIn,
-                    QuantEncoding::Bf16,
-                    true,
-                ),
-                mk_arg(
-                    "shared_gate",
-                    ArgRole::ActivationIn,
-                    QuantEncoding::Bf16,
-                    true,
-                ),
-                mk_arg("out", ArgRole::Output, QuantEncoding::Bf16, false),
-            ],
-            vec![
-                ("int".to_owned(), "top_k".to_owned()),
-                ("int".to_owned(), "inter".to_owned()),
-                ("int".to_owned(), "hidden".to_owned()),
-            ],
-            Vec::new(),
-        )),
-        KernelBody::RmsNorm { grouped: true, .. } => Some((
-            vec![
-                mk_arg("x", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
-                mk_arg("w", ArgRole::ReadOnlyWeight, QuantEncoding::Bf16, true),
-                mk_arg("out", ArgRole::Output, QuantEncoding::Bf16, false),
-            ],
-            vec![
-                ("int".to_owned(), "total_groups".to_owned()),
-                ("int".to_owned(), "group_size".to_owned()),
-                ("int".to_owned(), "weight_len".to_owned()),
-                ("float".to_owned(), "eps".to_owned()),
-            ],
-            Vec::new(),
-        )),
-        KernelBody::HyperConnectionsMix {
-            inject_mode: HcInjectMode::Inject,
-            ..
-        } => Some((
-            vec![
-                mk_arg("hyper", ArgRole::Output, QuantEncoding::Bf16, false),
-                mk_arg(
-                    "block_out",
-                    ArgRole::ActivationIn,
-                    QuantEncoding::Bf16,
-                    true,
-                ),
-                mk_arg("inj_w", ArgRole::ActivationIn, QuantEncoding::F32, true),
-            ],
-            vec![
-                ("int".to_owned(), "rows".to_owned()),
-                ("int".to_owned(), "hidden".to_owned()),
-                ("int".to_owned(), "hc_count".to_owned()),
-            ],
-            Vec::new(),
-        )),
-        KernelBody::HyperConnectionsMix {
-            inject_mode: HcInjectMode::InjectRmsNorm1p,
-            ..
-        } => Some((
-            vec![
-                mk_arg("hyper", ArgRole::State, QuantEncoding::Bf16, false),
-                mk_arg(
-                    "block_out",
-                    ArgRole::ActivationIn,
-                    QuantEncoding::Bf16,
-                    true,
-                ),
-                mk_arg("inj_w", ArgRole::ActivationIn, QuantEncoding::F32, true),
-                mk_arg("norm_w", ArgRole::ReadOnlyWeight, QuantEncoding::Bf16, true),
-                mk_arg("hyper_normed", ArgRole::Output, QuantEncoding::Bf16, false),
-            ],
-            vec![
-                ("int".to_owned(), "rows".to_owned()),
-                ("int".to_owned(), "hidden".to_owned()),
-                ("int".to_owned(), "hc_count".to_owned()),
-                ("int".to_owned(), "weight_len".to_owned()),
-                ("float".to_owned(), "eps".to_owned()),
-            ],
-            Vec::new(),
-        )),
-        KernelBody::RmsNorm {
-            round_normed_bf16: true,
-            ..
-        } => Some((
-            vec![
-                mk_arg("x", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
-                mk_arg("weight", ArgRole::ReadOnlyWeight, QuantEncoding::Bf16, true),
-                mk_arg("out", ArgRole::Output, QuantEncoding::Bf16, false),
-            ],
-            vec![("float".to_owned(), "eps".to_owned())],
-            Vec::new(),
-        )),
-        KernelBody::MoeRouter { .. } => Some((
-            vec![
-                mk_arg("logits", ArgRole::ActivationIn, QuantEncoding::F32, true),
-                mk_arg("bias", ArgRole::ReadOnlyWeight, QuantEncoding::F32, true),
-                mk_arg("indices", ArgRole::Output, QuantEncoding::I32, false),
-                mk_arg("weights", ArgRole::Output, QuantEncoding::F32, false),
-            ],
-            vec![
-                ("int".to_owned(), "rows".to_owned()),
-                ("float".to_owned(), "route_scale".to_owned()),
-            ],
-            Vec::new(),
-        )),
-        KernelBody::ArgmaxPartials { .. } => Some((
-            vec![
-                mk_arg("vals", ArgRole::ActivationIn, QuantEncoding::F32, true),
-                mk_arg("idxs", ArgRole::ActivationIn, QuantEncoding::I32, true),
-                mk_arg("out_ids", ArgRole::Output, QuantEncoding::U32, false),
-            ],
-            vec![
-                ("int".to_owned(), "rows".to_owned()),
-                ("int".to_owned(), "count".to_owned()),
-                ("int".to_owned(), "stride".to_owned()),
-            ],
-            Vec::new(),
-        )),
-        KernelBody::AttentionSplitReduce {
-            output_gate: true,
-            out_enc,
-            ..
-        } => Some((
-            vec![
-                mk_arg("part_m", ArgRole::ActivationIn, QuantEncoding::F32, true),
-                mk_arg("part_l", ArgRole::ActivationIn, QuantEncoding::F32, true),
-                mk_arg("part_o", ArgRole::ActivationIn, QuantEncoding::F32, true),
-                mk_arg("gate", ArgRole::ActivationIn, *out_enc, true),
-                mk_arg("attn_out", ArgRole::Output, *out_enc, false),
-            ],
-            vec![
-                ("int".to_owned(), "rows".to_owned()),
-                ("int".to_owned(), "num_q_heads".to_owned()),
-            ],
-            Vec::new(),
-        )),
-        _ => None,
-    }
-}
-
 const fn cuda_rust_elem_type(enc: QuantEncoding) -> &'static str {
     match enc {
         QuantEncoding::F64 => "f64",
@@ -856,25 +589,6 @@ const fn cuda_rust_elem_type(enc: QuantEncoding) -> &'static str {
         QuantEncoding::I64 => "i64",
         QuantEncoding::U64 => "u64",
         QuantEncoding::I32 => "i32",
-    }
-}
-
-fn c_scalar_to_rust(cty: &str) -> &'static str {
-    match cty.trim() {
-        "int" | "int32_t" => "i32",
-        "unsigned int" | "uint32_t" => "u32",
-        "float" => "f32",
-        "int64_t" => "i64",
-        _ => "u64",
-    }
-}
-
-fn c_scalar_to_kernel_args_method(cty: &str) -> &'static str {
-    match cty.trim() {
-        "int" | "int32_t" => "i32",
-        "unsigned int" | "uint32_t" => "u32",
-        "float" => "f32",
-        _ => "u64",
     }
 }
 

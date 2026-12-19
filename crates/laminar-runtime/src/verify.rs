@@ -25,8 +25,6 @@ use std::{
 };
 
 use anyhow::{Context as _, bail, ensure};
-#[cfg(feature = "vulkan")]
-use laminar_core::dsl::{KernelBody, tile_ir::TileParam};
 use laminar_core::{
     dsl::{
         KernelProgram, NormWeightMode, TargetArch, canonical_core_programs, emit_cpu_bundle,
@@ -796,29 +794,6 @@ fn detect_host_cpu_arch() -> TargetArch {
     }
 }
 
-#[cfg(feature = "vulkan")]
-fn program_vk_binding_and_push_counts(prog: &KernelProgram) -> (u32, u32) {
-    let params: Vec<TileParam> = match &prog.body {
-        KernelBody::TileProgram(tp) => tp.params.clone(),
-        KernelBody::TiledGemmDesc(g) => g.full_cuda_params(),
-        KernelBody::AttentionDesc(a) => a.full_cuda_params(),
-        KernelBody::MoeDesc(m) => m.full_cuda_params(),
-        KernelBody::UtilityDesc(u) => u.full_cuda_params(),
-        KernelBody::DflashDesc(d) => d.full_cuda_params(),
-        KernelBody::Contract(c) => c.full_cuda_params(),
-        _ => Vec::new(),
-    };
-    let mut num_bindings = 0u32;
-    let mut num_scalars = 0u32;
-    for p in params {
-        match p {
-            TileParam::Buffer { .. } => num_bindings += 1,
-            TileParam::Scalar { .. } => num_scalars += 1,
-        }
-    }
-    (num_bindings, num_scalars * 4)
-}
-
 impl GpuExecutor {
     #[expect(
         clippy::too_many_lines,
@@ -940,7 +915,9 @@ impl GpuExecutor {
                             })?;
                         let _validated = validate_spirv(&spirv)
                             .with_context(|| format!("spirv-val failed for `{}`", prog.name))?;
-                        let (num_bindings, push_bytes) = program_vk_binding_and_push_counts(prog);
+                        let (num_bindings, push_bytes) = prog
+                            .kernel_abi()
+                            .map_or((0, 0), |abi| abi.vulkan_binding_and_push_counts());
                         let pipe = rt
                             .create_pipeline_from_spirv(&spirv, num_bindings, push_bytes)
                             .with_context(|| {

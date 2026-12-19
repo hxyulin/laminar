@@ -289,45 +289,7 @@ impl ScanSpec {
     /// `typecheck`.
     #[must_use]
     pub fn to_cuda_abi(&self) -> (Vec<KernelArgSpec>, Vec<(String, String)>, Vec<bool>) {
-        let mut args = Vec::new();
-        let mut scalars = Vec::new();
-        let mut param_is_arg = Vec::with_capacity(self.params.len());
-        for p in &self.params {
-            match p {
-                TileParam::Buffer {
-                    name,
-                    role,
-                    encoding,
-                    read_only,
-                    layout,
-                    shape,
-                } => {
-                    args.push(KernelArgSpec {
-                        name: name.clone(),
-                        role: *role,
-                        encoding: *encoding,
-                        layout: *layout,
-                        read_only: *read_only,
-                        shape: shape.clone(),
-                    });
-                    param_is_arg.push(true);
-                }
-                TileParam::Scalar { name, encoding } => {
-                    let c_ty = match encoding {
-                        QuantEncoding::I32 => "int",
-                        QuantEncoding::U32 => "uint32_t",
-                        QuantEncoding::I64 => "int64_t",
-                        QuantEncoding::U64 => "uint64_t",
-                        QuantEncoding::F32 => "float",
-                        QuantEncoding::F64 => "double",
-                        other => other.cuda_storage_type(),
-                    };
-                    scalars.push((c_ty.to_owned(), name.clone()));
-                    param_is_arg.push(false);
-                }
-            }
-        }
-        (args, scalars, param_is_arg)
+        crate::dsl::abi::KernelAbi::from_tile_params(&self.params).to_cuda_abi_legacy()
     }
 
     /// Returns read-only parameter names safe ahead of `pdl_wait()`.
