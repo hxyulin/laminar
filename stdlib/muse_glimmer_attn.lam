@@ -128,15 +128,15 @@ inline void qk_norm_kv_append_nvfp4_impl(
 }
 
 // Pure-ALU branchless FP4 E2M1 (4 nibbles in low 16 bits) -> half4.
-// Exact under MTLMathModeFast: bit-places (sign << 15) | (mag << 9) as FP16
-// (subnormal for mag=1 -> 0.5 * 2^-14, normal for mag=2..7 -> val * 2^-14)
-// and scales by 2^14 = 16384.0h. Zero constant-cache gather stalls.
+// Directly constructs IEEE FP16 bits (no 16384.0h scale factor that MTLMathModeFast
+// could reassociate with E4M3 scale >= 4.0h and overflow FP16 > 65504.0h).
 inline half4 e2m1_u16_to_half4_alu(uint w16) {
-    ushort h0 = ushort(((w16 & 0x0008u) << 12u) | ((w16 & 0x0007u) << 9u));
-    ushort h1 = ushort(((w16 & 0x0080u) <<  8u) | ((w16 & 0x0070u) << 5u));
-    ushort h2 = ushort(((w16 & 0x0800u) <<  4u) | ((w16 & 0x0700u) << 1u));
-    ushort h3 = ushort(((w16 & 0x8000u)       ) | ((w16 & 0x7000u) >> 3u));
-    return as_type<half4>(ushort4(h0, h1, h2, h3)) * half4(16384.0h);
+    return ::e2m1_u16_to_h4(ushort4(
+        ushort(w16 & 0x000Fu),
+        ushort((w16 >> 4u) & 0x000Fu),
+        ushort((w16 >> 8u) & 0x000Fu),
+        ushort((w16 >> 12u) & 0x000Fu)
+    ));
 }
 
 // Pure-ALU positive FP8 E4M3 (7-bit magnitude) -> half. Exact for all 0..127.

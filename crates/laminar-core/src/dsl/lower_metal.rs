@@ -690,9 +690,13 @@ fn emit_header(out: &mut String, program: &KernelProgram) {
          #endif\n\
          using namespace metal;\n\
          \n\
-         // Pure 0-select ALU E2M1 (NVFP4) 4-nibble decoder -> half4 (exploits exact IEEE FP16 bit layout * 2^14).
+         // Pure branchless ALU E2M1 (NVFP4) 4-nibble decoder -> half4 (exact IEEE FP16 bit layout; safe under MTLMathModeFast).\n\
          static inline half4 e2m1_u16_to_h4(ushort4 n) {{\n\
-             return as_type<half4>(((n & ushort4(8u)) << 12u) | ((n & ushort4(7u)) << 9u)) * half4(16384.0h);\n\
+             ushort4 mag = n & ushort4(7u);\n\
+             ushort4 sgn = (n & ushort4(8u)) << 12u;\n\
+             ushort4 norm = ushort4(0x3800u) + (mag << 9u);\n\
+             ushort4 sub = select(ushort4(0x0000u), ushort4(0x3800u), mag == ushort4(1u));\n\
+             return as_type<half4>(sgn | select(norm, sub, mag < ushort4(2u)));\n\
          }}\n\
          \n\
          static inline float4 e2m1_nib4(uint4 nib) {{\n\
