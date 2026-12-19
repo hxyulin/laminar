@@ -3818,7 +3818,7 @@ fn test_live_cuda_contract_tactic_racing_tiled_gemm_and_scan() {
 }
 
 #[test]
-fn test_live_metal_muse_glimmer_suite_compiles_all_46_kernels() {
+fn test_live_metal_muse_glimmer_suite_compiles_all_48_kernels() {
     let dir = tempfile::tempdir().expect("tempdir");
     let cache = KernelCache::new(dir.path()).expect("KernelCache::new");
     if !MetalRuntime::is_available(&cache) {
@@ -3827,10 +3827,10 @@ fn test_live_metal_muse_glimmer_suite_compiles_all_46_kernels() {
     }
     let mtl = MetalRuntime::new(&cache).expect("MetalRuntime::new");
     let progs = laminar_core::dsl::muse_glimmer_suite_programs();
-    assert_eq!(progs.len(), 46);
+    assert_eq!(progs.len(), 48);
     let lib = mtl
         .compile_bundle(&progs)
-        .expect("compile full 46-kernel Muse Glimmer Metal bundle");
+        .expect("compile full 48-kernel Muse Glimmer Metal bundle");
     for &name in laminar_core::dsl::MUSE_GLIMMER_KERNEL_NAMES {
         mtl.library_pipeline(&lib, name)
             .unwrap_or_else(|e| panic!("Metal pipeline `{name}` failed to build: {e}"));
