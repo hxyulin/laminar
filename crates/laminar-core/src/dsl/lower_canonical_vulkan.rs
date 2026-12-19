@@ -422,7 +422,7 @@ pub(crate) fn emit_utility_desc_vulkan(out: &mut String, spec: &UtilitySpec) -> 
                      uint p_idx = gl_WorkGroupID.x * 4u + grp;\n\
                      uint h = gl_WorkGroupID.y;\n\
                      if (h >= pc.n_heads || pc.n_toks == 0u || pc.head_dim == 0u || pc.d_state == 0u || pc.n_groups == 0u) return;\n\
-                     bool active = (p_idx < pc.head_dim);\n\
+                     bool is_active = (p_idx < pc.head_dim);\n\
                      uint heads_per_group = pc.n_heads / pc.n_groups;\n\
                      uint g = h / heads_per_group;\n\
                      uint d_inner = pc.n_heads * pc.head_dim;\n\
@@ -431,24 +431,24 @@ pub(crate) fn emit_utility_desc_vulkan(out: &mut String, spec: &UtilitySpec) -> 
                      float bias_h = dt_bias[h];\n\
                      float aneg_h = a_neg[h];\n\
                      float dskip_h = d_skip[h];\n\
-                     uint st_base = active ? ((h * pc.head_dim + p_idx) * pc.d_state) : 0u;\n\
+                     uint st_base = is_active ? ((h * pc.head_dim + p_idx) * pc.d_state) : 0u;\n\
                      if (pc.d_state == 128u) {{\n\
-                         float st0 = active ? ssm_state[st_base + lane] : 0.0;\n\
-                         float st1 = active ? ssm_state[st_base + lane + 32u] : 0.0;\n\
-                         float st2 = active ? ssm_state[st_base + lane + 64u] : 0.0;\n\
-                         float st3 = active ? ssm_state[st_base + lane + 96u] : 0.0;\n\
+                         float st0 = is_active ? ssm_state[st_base + lane] : 0.0;\n\
+                         float st1 = is_active ? ssm_state[st_base + lane + 32u] : 0.0;\n\
+                         float st2 = is_active ? ssm_state[st_base + lane + 64u] : 0.0;\n\
+                         float st3 = is_active ? ssm_state[st_base + lane + 96u] : 0.0;\n\
                          for (uint t = 0u; t < pc.n_toks; ++t) {{\n\
                              float raw = bf16_to_f32(dt_in[t * pc.dt_stride + pc.dt_offset + h]) + bias_h;\n\
                              float sp = (raw > 20.0) ? raw : ((raw < -20.0) ? exp(raw) : log(1.0 + exp(raw)));\n\
                              float dt = clamp(sp, pc.dt_min, pc.dt_max);\n\
                              float dA = exp(dt * aneg_h);\n\
                              uint xbc_row = t * x_bc_stride;\n\
-                             float x_val = active ? bf16_to_f32(x_bc[xbc_row + h * pc.head_dim + p_idx]) : 0.0;\n\
+                             float x_val = is_active ? bf16_to_f32(x_bc[xbc_row + h * pc.head_dim + p_idx]) : 0.0;\n\
                              float dtx = dt * x_val;\n\
                              uint b_base = xbc_row + d_inner + g * 128u;\n\
                              uint c_base = b_base + ng_ds;\n\
                              float dot_p = 0.0;\n\
-                             if (active) {{\n\
+                             if (is_active) {{\n\
                                  st0 = fma(st0, dA, dtx * bf16_to_f32(x_bc[b_base + lane]));\n\
                                  st1 = fma(st1, dA, dtx * bf16_to_f32(x_bc[b_base + lane + 32u]));\n\
                                  st2 = fma(st2, dA, dtx * bf16_to_f32(x_bc[b_base + lane + 64u]));\n\
@@ -476,11 +476,11 @@ pub(crate) fn emit_utility_desc_vulkan(out: &mut String, spec: &UtilitySpec) -> 
                                  sum_y = s_red[grp * 32u] + s_red[grp * 32u + 1u];\n\
                                  memoryBarrierShared(); barrier();\n\
                              }}\n\
-                             if (active && lane == 0u) {{\n\
+                             if (is_active && lane == 0u) {{\n\
                                  y_out[t * d_inner + h * pc.head_dim + p_idx] = f32_to_bf16(fma(dskip_h, x_val, sum_y));\n\
                              }}\n\
                          }}\n\
-                         if (active) {{\n\
+                         if (is_active) {{\n\
                              ssm_state[st_base + lane] = st0;\n\
                              ssm_state[st_base + lane + 32u] = st1;\n\
                              ssm_state[st_base + lane + 64u] = st2;\n\
@@ -493,12 +493,12 @@ pub(crate) fn emit_utility_desc_vulkan(out: &mut String, spec: &UtilitySpec) -> 
                              float dt = clamp(sp, pc.dt_min, pc.dt_max);\n\
                              float dA = exp(dt * aneg_h);\n\
                              uint xbc_row = t * x_bc_stride;\n\
-                             float x_val = active ? bf16_to_f32(x_bc[xbc_row + h * pc.head_dim + p_idx]) : 0.0;\n\
+                             float x_val = is_active ? bf16_to_f32(x_bc[xbc_row + h * pc.head_dim + p_idx]) : 0.0;\n\
                              float dtx = dt * x_val;\n\
                              uint b_base = xbc_row + d_inner + g * pc.d_state;\n\
                              uint c_base = b_base + ng_ds;\n\
                              float dot_p = 0.0;\n\
-                             if (active) {{\n\
+                             if (is_active) {{\n\
                                  for (uint s = lane; s < pc.d_state; s += 32u) {{\n\
                                      float ns = fma(ssm_state[st_base + s], dA, dtx * bf16_to_f32(x_bc[b_base + s]));\n\
                                      ssm_state[st_base + s] = ns;\n\
@@ -523,7 +523,7 @@ pub(crate) fn emit_utility_desc_vulkan(out: &mut String, spec: &UtilitySpec) -> 
                                  sum_y = s_red[grp * 32u] + s_red[grp * 32u + 1u];\n\
                                  memoryBarrierShared(); barrier();\n\
                              }}\n\
-                             if (active && lane == 0u) {{\n\
+                             if (is_active && lane == 0u) {{\n\
                                  y_out[t * d_inner + h * pc.head_dim + p_idx] = f32_to_bf16(fma(dskip_h, x_val, sum_y));\n\
                              }}\n\
                          }}\n\
