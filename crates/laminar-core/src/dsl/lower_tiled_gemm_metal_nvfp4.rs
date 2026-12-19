@@ -115,24 +115,52 @@ fn emit_qkvg_mux_metal(out: &mut String, block_n: u32, shift: u32, bx_expr: &str
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Emits ModelOpt NVFP4 M=1 GEMV for Single, MultiConcat, and DualSwiGlu with even and odd block counts."
+)]
 fn emit_w4a16_gemv_metal(out: &mut String, fusion: OutputFusion) {
     if fusion == OutputFusion::DualSwiGlu {
         let _ = writeln!(
             out,
             "    uint row = tgid.x * 4u + sg;\n\
                  if (row >= p.n) return;\n\
-                 uint half_k = p.k >> 1u, n_blk = p.k >> 4u, n_pairs = n_blk >> 1u;\n\
-                 device const uint4* wg = (device const uint4*)(w_gate + ulong(row) * ulong(half_k));\n\
-                 device const uint4* wu = (device const uint4*)(w_up + ulong(row) * ulong(half_k));\n\
-                 device const ushort* sg_p = (device const ushort*)(sc_gate + ulong(row) * ulong(n_blk));\n\
-                 device const ushort* su_p = (device const ushort*)(sc_up + ulong(row) * ulong(n_blk));\n\
+                 uint half_k = p.k >> 1u, n_blk = p.k >> 4u;\n\
+                 device const uchar* wg_b = w_gate + ulong(row) * ulong(half_k);\n\
+                 device const uchar* wu_b = w_up + ulong(row) * ulong(half_k);\n\
+                 device const uchar* sg_b = sc_gate + ulong(row) * ulong(n_blk);\n\
+                 device const uchar* su_b = sc_up + ulong(row) * ulong(n_blk);\n\
                  float acc_g = 0.0f, acc_u = 0.0f;\n\
-                 for (uint pr = lane; pr < n_pairs; pr += 32u) {{\n\
-                     device const bfloat4* xb = (device const bfloat4*)(x + ulong(pr) * 32ul);\n\
-                     half4 x0 = half4(xb[0]), x1 = half4(xb[1]), x2 = half4(xb[2]), x3 = half4(xb[3]);\n\
-                     half4 x4 = half4(xb[4]), x5 = half4(xb[5]), x6 = half4(xb[6]), x7 = half4(xb[7]);\n\
-                     acc_g += laminar_metal::dot32_nvfp4_h4(x0, x1, x2, x3, x4, x5, x6, x7, wg[pr], sg_p[pr]);\n\
-                     acc_u += laminar_metal::dot32_nvfp4_h4(x0, x1, x2, x3, x4, x5, x6, x7, wu[pr], su_p[pr]);\n\
+                 if ((n_blk & 1u) == 0u) {{\n\
+                     uint n_pairs = n_blk >> 1u;\n\
+                     device const uint4* wg = (device const uint4*)wg_b;\n\
+                     device const uint4* wu = (device const uint4*)wu_b;\n\
+                     device const ushort* sg_p = (device const ushort*)sg_b;\n\
+                     device const ushort* su_p = (device const ushort*)su_b;\n\
+                     for (uint pr = lane; pr < n_pairs; pr += 32u) {{\n\
+                         device const bfloat4* xb = (device const bfloat4*)(x + ulong(pr) * 32ul);\n\
+                         half4 x0 = half4(xb[0]), x1 = half4(xb[1]), x2 = half4(xb[2]), x3 = half4(xb[3]);\n\
+                         half4 x4 = half4(xb[4]), x5 = half4(xb[5]), x6 = half4(xb[6]), x7 = half4(xb[7]);\n\
+                         acc_g += laminar_metal::dot32_nvfp4_h4(x0, x1, x2, x3, x4, x5, x6, x7, wg[pr], sg_p[pr]);\n\
+                         acc_u += laminar_metal::dot32_nvfp4_h4(x0, x1, x2, x3, x4, x5, x6, x7, wu[pr], su_p[pr]);\n\
+                     }}\n\
+                 }} else {{\n\
+                     for (uint b = lane; b < n_blk; b += 32u) {{\n\
+                         device const bfloat4* xb = (device const bfloat4*)(x + ulong(b) * 16ul);\n\
+                         half4 x0 = half4(xb[0]), x1 = half4(xb[1]), x2 = half4(xb[2]), x3 = half4(xb[3]);\n\
+                         uint2 a = *(device const uint2*)(wg_b + ulong(b) * 8ul);\n\
+                         half dg = dot(half4(laminar_metal::E2M1_PAIR_H2[a.x & 255u], laminar_metal::E2M1_PAIR_H2[(a.x >> 8u) & 255u]), x0)\n\
+                                 + dot(half4(laminar_metal::E2M1_PAIR_H2[(a.x >> 16u) & 255u], laminar_metal::E2M1_PAIR_H2[a.x >> 24u]), x1)\n\
+                                 + dot(half4(laminar_metal::E2M1_PAIR_H2[a.y & 255u], laminar_metal::E2M1_PAIR_H2[(a.y >> 8u) & 255u]), x2)\n\
+                                 + dot(half4(laminar_metal::E2M1_PAIR_H2[(a.y >> 16u) & 255u], laminar_metal::E2M1_PAIR_H2[a.y >> 24u]), x3);\n\
+                         acc_g = fma(float(dg), laminar_metal::E4M3_POS_F[sg_b[b] & 0x7Fu], acc_g);\n\
+                         uint2 c = *(device const uint2*)(wu_b + ulong(b) * 8ul);\n\
+                         half du = dot(half4(laminar_metal::E2M1_PAIR_H2[c.x & 255u], laminar_metal::E2M1_PAIR_H2[(c.x >> 8u) & 255u]), x0)\n\
+                                 + dot(half4(laminar_metal::E2M1_PAIR_H2[(c.x >> 16u) & 255u], laminar_metal::E2M1_PAIR_H2[c.x >> 24u]), x1)\n\
+                                 + dot(half4(laminar_metal::E2M1_PAIR_H2[c.y & 255u], laminar_metal::E2M1_PAIR_H2[(c.y >> 8u) & 255u]), x2)\n\
+                                 + dot(half4(laminar_metal::E2M1_PAIR_H2[(c.y >> 16u) & 255u], laminar_metal::E2M1_PAIR_H2[c.y >> 24u]), x3);\n\
+                         acc_u = fma(float(du), laminar_metal::E4M3_POS_F[su_b[b] & 0x7Fu], acc_u);\n\
+                     }}\n\
                  }}\n\
                  float g = simd_sum(acc_g) * p.gs2_gate;\n\
                  float u = simd_sum(acc_u) * p.gs2_up;\n\
@@ -210,18 +238,43 @@ fn emit_w4a16_small_m_metal(out: &mut String, fusion: OutputFusion) {
                      if (row0 >= p.vocab) return;\n\
                      uint row1 = row0 + 1u;\n\
                      bool has1 = (row1 < p.vocab);\n\
-                     device const uint4* w0 = (device const uint4*)(w_u8 + ulong(row0) * ulong(half_k));\n\
-                     device const ushort* s0 = (device const ushort*)(sc_u8 + ulong(row0) * ulong(n_blk));\n\
-                     device const uint4* w1 = has1 ? (device const uint4*)(w_u8 + ulong(row1) * ulong(half_k)) : w0;\n\
-                     device const ushort* s1 = has1 ? (device const ushort*)(sc_u8 + ulong(row1) * ulong(n_blk)) : s0;\n\
-                     uint n_pairs = n_blk >> 1u;\n\
+                     device const uchar* w0_b = w_u8 + ulong(row0) * ulong(half_k);\n\
+                     device const uchar* s0_b = sc_u8 + ulong(row0) * ulong(n_blk);\n\
+                     device const uchar* w1_b = has1 ? (w_u8 + ulong(row1) * ulong(half_k)) : w0_b;\n\
+                     device const uchar* s1_b = has1 ? (sc_u8 + ulong(row1) * ulong(n_blk)) : s0_b;\n\
                      float acc0 = 0.0f, acc1 = 0.0f;\n\
-                     for (uint pr = lane; pr < n_pairs; pr += 32u) {{\n\
-                         device const bfloat4* xb = (device const bfloat4*)(x + ulong(pr) * 32ul);\n\
-                         half4 x0 = half4(xb[0]), x1 = half4(xb[1]), x2 = half4(xb[2]), x3 = half4(xb[3]);\n\
-                         half4 x4 = half4(xb[4]), x5 = half4(xb[5]), x6 = half4(xb[6]), x7 = half4(xb[7]);\n\
-                         acc0 += laminar_metal::dot32_nvfp4_h4(x0, x1, x2, x3, x4, x5, x6, x7, w0[pr], s0[pr]);\n\
-                         acc1 += laminar_metal::dot32_nvfp4_h4(x0, x1, x2, x3, x4, x5, x6, x7, w1[pr], s1[pr]);\n\
+                     if ((n_blk & 1u) == 0u) {{\n\
+                         uint n_pairs = n_blk >> 1u;\n\
+                         device const uint4* w0 = (device const uint4*)w0_b;\n\
+                         device const ushort* s0 = (device const ushort*)s0_b;\n\
+                         device const uint4* w1 = (device const uint4*)w1_b;\n\
+                         device const ushort* s1 = (device const ushort*)s1_b;\n\
+                         for (uint pr = lane; pr < n_pairs; pr += 32u) {{\n\
+                             device const bfloat4* xb = (device const bfloat4*)(x + ulong(pr) * 32ul);\n\
+                             half4 x0 = half4(xb[0]), x1 = half4(xb[1]), x2 = half4(xb[2]), x3 = half4(xb[3]);\n\
+                             half4 x4 = half4(xb[4]), x5 = half4(xb[5]), x6 = half4(xb[6]), x7 = half4(xb[7]);\n\
+                             acc0 += laminar_metal::dot32_nvfp4_h4(x0, x1, x2, x3, x4, x5, x6, x7, w0[pr], s0[pr]);\n\
+                             acc1 += laminar_metal::dot32_nvfp4_h4(x0, x1, x2, x3, x4, x5, x6, x7, w1[pr], s1[pr]);\n\
+                         }}\n\
+                     }} else {{\n\
+                         for (uint b = lane; b < n_blk; b += 32u) {{\n\
+                             device const bfloat4* xb = (device const bfloat4*)(x + ulong(b) * 16ul);\n\
+                             half4 x0 = half4(xb[0]), x1 = half4(xb[1]), x2 = half4(xb[2]), x3 = half4(xb[3]);\n\
+                             uint2 a = *(device const uint2*)(w0_b + ulong(b) * 8ul);\n\
+                             half d0 = dot(half4(laminar_metal::E2M1_PAIR_H2[a.x & 255u], laminar_metal::E2M1_PAIR_H2[(a.x >> 8u) & 255u]), x0)\n\
+                                     + dot(half4(laminar_metal::E2M1_PAIR_H2[(a.x >> 16u) & 255u], laminar_metal::E2M1_PAIR_H2[a.x >> 24u]), x1)\n\
+                                     + dot(half4(laminar_metal::E2M1_PAIR_H2[a.y & 255u], laminar_metal::E2M1_PAIR_H2[(a.y >> 8u) & 255u]), x2)\n\
+                                     + dot(half4(laminar_metal::E2M1_PAIR_H2[(a.y >> 16u) & 255u], laminar_metal::E2M1_PAIR_H2[a.y >> 24u]), x3);\n\
+                             acc0 = fma(float(d0), laminar_metal::E4M3_POS_F[s0_b[b] & 0x7Fu], acc0);\n\
+                             if (has1) {{\n\
+                                 uint2 c = *(device const uint2*)(w1_b + ulong(b) * 8ul);\n\
+                                 half d1 = dot(half4(laminar_metal::E2M1_PAIR_H2[c.x & 255u], laminar_metal::E2M1_PAIR_H2[(c.x >> 8u) & 255u]), x0)\n\
+                                         + dot(half4(laminar_metal::E2M1_PAIR_H2[(c.x >> 16u) & 255u], laminar_metal::E2M1_PAIR_H2[c.x >> 24u]), x1)\n\
+                                         + dot(half4(laminar_metal::E2M1_PAIR_H2[c.y & 255u], laminar_metal::E2M1_PAIR_H2[(c.y >> 8u) & 255u]), x2)\n\
+                                         + dot(half4(laminar_metal::E2M1_PAIR_H2[(c.y >> 16u) & 255u], laminar_metal::E2M1_PAIR_H2[c.y >> 24u]), x3);\n\
+                                 acc1 = fma(float(d1), laminar_metal::E4M3_POS_F[s1_b[b] & 0x7Fu], acc1);\n\
+                             }}\n\
+                         }}\n\
                      }}\n\
                      float scale = p.gs2 * p.out_mul;\n\
                      acc0 = simd_sum(acc0) * scale; acc1 = simd_sum(acc1) * scale;\n\
@@ -477,15 +530,10 @@ fn emit_w4a16_small_m_metal(out: &mut String, fusion: OutputFusion) {
             );
         }
         OutputFusion::MultiConcat => {
+            emit_qkvg_mux_metal(out, 32, 5, "tgid.x", true);
             let _ = writeln!(
                 out,
-                "    uint g_row0 = tgid.x * 32u;\n\
-                     device const uchar* w_u8; device const uchar* sc_u8; device bfloat* y; float gs2; uint n; uint n0;\n\
-                     if (g_row0 < p.n_q) {{ w_u8 = w_q; sc_u8 = sc_q; y = y_q; gs2 = p.gs2_q; n = p.n_q; n0 = g_row0; }}\n\
-                     else if (g_row0 < p.n_q + p.n_kv) {{ w_u8 = w_k; sc_u8 = sc_k; y = y_k; gs2 = p.gs2_k; n = p.n_kv; n0 = g_row0 - p.n_q; }}\n\
-                     else if (g_row0 < p.n_q + 2u * p.n_kv) {{ w_u8 = w_v; sc_u8 = sc_v; y = y_v; gs2 = p.gs2_v; n = p.n_kv; n0 = g_row0 - p.n_q - p.n_kv; }}\n\
-                     else {{ w_u8 = w_g; sc_u8 = sc_g; y = y_g; gs2 = p.gs2_g; n = p.n_q; n0 = g_row0 - p.n_q - 2u * p.n_kv; }}\n\
-                     if (n0 >= n) return;\n\
+                "    if (n0 >= n) return;\n\
                      uint m0 = tgid.y * 16u, half_k = p.k >> 1u, n_blk = p.k >> 4u;\n\
                      threadgroup half s_x[16 * 64], s_w[32 * 64];\n\
                      uint sg_m = sg >> 1u, sg_n = sg & 1u;\n\
@@ -611,7 +659,7 @@ fn emit_w4a16_small_m_metal(out: &mut String, fusion: OutputFusion) {
 fn emit_w4a16_prefill_metal(
     out: &mut String,
     fusion: OutputFusion,
-    buffers: &[(&str, QuantEncoding, bool)],
+    _buffers: &[(&str, QuantEncoding, bool)],
 ) {
     let _ = writeln!(
         out,
@@ -677,10 +725,73 @@ fn emit_w4a16_prefill_metal(
                          if (gm < p.m && gn < p.n) y[ulong(gm) * ulong(p.n) + ulong(gn)] = bfloat(::silu_f32(cg[i] * p.gs2_gate) * (cu[i] * p.gs2_up));\n\
                      }}\n\
                  }}\n\
-             #else"
+             #else\n\
+                 uint n0 = tgid.x * 64u, m0_tile = tgid.y * 128u;\n\
+                 if (n0 >= p.n || m0_tile >= p.m) return;\n\
+                 uint half_k = p.k >> 1u, n_blk = p.k >> 4u;\n\
+                 threadgroup half s_x[16 * 64], s_wg[64 * 64], s_wu[64 * 64];\n\
+                 uint sg_m = sg >> 2u, sg_n = sg & 3u;\n\
+                 uint xm_l = tid >> 4u, xk_l = (tid & 15u) * 4u;\n\
+                 bool is_up = (tid >= 128u);\n\
+                 uint lt = tid & 127u, w_row_l = lt >> 1u, w_pr_l = lt & 1u, w_row_g = n0 + w_row_l;\n\
+                 for (uint m_sub = 0u; m_sub < 128u; m_sub += 16u) {{\n\
+                     uint m0 = m0_tile + m_sub;\n\
+                     if (m0 >= p.m) break;\n\
+                     simdgroup_float8x8 ag0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n\
+                     simdgroup_float8x8 ag1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n\
+                     simdgroup_float8x8 au0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n\
+                     simdgroup_float8x8 au1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n\
+                     uint xm_g = m0 + xm_l;\n\
+                     for (uint k0 = 0u; k0 < p.k; k0 += 64u) {{\n\
+                         threadgroup half4* sx4 = (threadgroup half4*)(&s_x[xm_l * 64u + xk_l]);\n\
+                         if (xm_g < p.m) {{\n\
+                             if (k0 + xk_l + 3u < p.k) {{\n\
+                                 sx4[0] = half4(*(device const bfloat4*)(x + ulong(xm_g) * ulong(p.k) + ulong(k0 + xk_l)));\n\
+                             }} else {{\n\
+                                 device const bfloat* xp = x + ulong(xm_g) * ulong(p.k);\n\
+                                 threadgroup half* sx = &s_x[xm_l * 64u + xk_l];\n\
+                                 for (uint j = 0u; j < 4u; ++j) sx[j] = (k0 + xk_l + j < p.k) ? half(float(xp[k0 + xk_l + j])) : half(0.0h);\n\
+                             }}\n\
+                         }} else {{ sx4[0] = half4(0.0h); }}\n\
+                         uint blk0 = (k0 >> 4u) + w_pr_l * 2u;\n\
+                         threadgroup half4* sw4 = (threadgroup half4*)(is_up ? &s_wu[w_row_l * 64u + w_pr_l * 32u] : &s_wg[w_row_l * 64u + w_pr_l * 32u]);\n\
+                         device const uchar* wp = is_up ? w_up : w_gate;\n\
+                         device const uchar* sp = is_up ? sc_up : sc_gate;\n\
+                         if (w_row_g < p.n && blk0 + 1u < n_blk) {{\n\
+                             uint4 wv = *(device const uint4*)(wp + ulong(w_row_g) * ulong(half_k) + ulong(blk0) * 8ul);\n\
+                             ushort sc_pair = *(device const ushort*)(sp + ulong(w_row_g) * ulong(n_blk) + ulong(blk0));\n\
+                             laminar_metal::unpack32_nvfp4_to_half4(sw4, wv, sc_pair);\n\
+                         }} else {{ for (uint j = 0u; j < 8u; ++j) sw4[j] = half4(0.0h); }}\n\
+                         threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                         for (uint kk = 0u; kk < 64u; kk += 8u) {{\n\
+                             simdgroup_half8x8 a_mat, bg0, bg1, bu0, bu1;\n\
+                             simdgroup_load(a_mat, s_x + (sg_m * 8u) * 64u + kk, 64u);\n\
+                             simdgroup_load(bg0, s_wg + (sg_n * 16u + 0u) * 64u + kk, 64u, ulong2(0, 0), true);\n\
+                             simdgroup_load(bg1, s_wg + (sg_n * 16u + 8u) * 64u + kk, 64u, ulong2(0, 0), true);\n\
+                             simdgroup_load(bu0, s_wu + (sg_n * 16u + 0u) * 64u + kk, 64u, ulong2(0, 0), true);\n\
+                             simdgroup_load(bu1, s_wu + (sg_n * 16u + 8u) * 64u + kk, 64u, ulong2(0, 0), true);\n\
+                             simdgroup_multiply_accumulate(ag0, a_mat, bg0, ag0);\n\
+                             simdgroup_multiply_accumulate(ag1, a_mat, bg1, ag1);\n\
+                             simdgroup_multiply_accumulate(au0, a_mat, bu0, au0);\n\
+                             simdgroup_multiply_accumulate(au1, a_mat, bu1, au1);\n\
+                         }}\n\
+                         threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     }}\n\
+                     threadgroup float* og = (threadgroup float*)s_wg;\n\
+                     threadgroup float* ou = (threadgroup float*)s_wu;\n\
+                     simdgroup_store(ag0, og + (sg_m * 8u) * 64u + sg_n * 16u + 0u, 64u);\n\
+                     simdgroup_store(ag1, og + (sg_m * 8u) * 64u + sg_n * 16u + 8u, 64u);\n\
+                     simdgroup_store(au0, ou + (sg_m * 8u) * 64u + sg_n * 16u + 0u, 64u);\n\
+                     simdgroup_store(au1, ou + (sg_m * 8u) * 64u + sg_n * 16u + 8u, 64u);\n\
+                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     for (uint idx = tid; idx < 16u * 64u; idx += 256u) {{\n\
+                         uint gm = m0 + (idx >> 6u), gn = n0 + (idx & 63u);\n\
+                         if (gm < p.m && gn < p.n) y[ulong(gm) * ulong(p.n) + ulong(gn)] = bfloat(::silu_f32(og[idx] * p.gs2_gate) * (ou[idx] * p.gs2_up));\n\
+                     }}\n\
+                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 }}\n\
+             #endif"
         );
-        emit_metal_stub(out, buffers);
-        let _ = writeln!(out, "#endif");
         return;
     }
 

@@ -1460,9 +1460,98 @@ pub(crate) fn emit_attention_desc_cpu(
                      }}"
             );
         }
-        AttentionOp::DflashQkNormKvAppend
-        | AttentionOp::DflashBlockAttn
-        | AttentionOp::DsaKvAppend
+        AttentionOp::DflashQkNormKvAppend => {
+            let _ = writeln!(
+                out,
+                "    const uint32_t half_d = head_dim >> 1u;\n\
+                     for (uint32_t t = 0u; t < n_toks; ++t) {{\n\
+                         const uint32_t pos = pos0 + t;\n\
+                         if (do_q != 0u) {{\n\
+                             for (uint32_t h = 0u; h < n_q; ++h) {{\n\
+                                 uint16_t* qh = q + (static_cast<uint64_t>(t) * n_q + h) * head_dim;\n\
+                                 const float inv = 1.0f / std::sqrt(laminar_cpu::simd_sum_sq_bf16(qh, head_dim) / static_cast<float>(head_dim) + eps);\n\
+                                 for (uint32_t d = 0u; d < half_d; ++d) {{\n\
+                                     const float x0 = bf16_to_f32(qh[d]) * inv * bf16_to_f32(q_norm_w[d]);\n\
+                                     const float x1 = bf16_to_f32(qh[d + half_d]) * inv * bf16_to_f32(q_norm_w[d + half_d]);\n\
+                                     const double freq = static_cast<double>(pos) / std::pow(static_cast<double>(rope_theta), static_cast<double>(2u * d) / static_cast<double>(head_dim));\n\
+                                     const float cs = static_cast<float>(std::cos(freq));\n\
+                                     const float sn = static_cast<float>(std::sin(freq));\n\
+                                     qh[d] = f32_to_bf16_bits(x0 * cs - x1 * sn);\n\
+                                     qh[d + half_d] = f32_to_bf16_bits(x1 * cs + x0 * sn);\n\
+                                 }}\n\
+                             }}\n\
+                         }}\n\
+                         const uint32_t slot = pos % kv_cap;\n\
+                         for (uint32_t h = 0u; h < n_kv; ++h) {{\n\
+                             uint16_t* kh = k + (static_cast<uint64_t>(t) * n_kv + h) * head_dim;\n\
+                             const uint16_t* vh = v + (static_cast<uint64_t>(t) * n_kv + h) * head_dim;\n\
+                             const float inv = 1.0f / std::sqrt(laminar_cpu::simd_sum_sq_bf16(kh, head_dim) / static_cast<float>(head_dim) + eps);\n\
+                             for (uint32_t d = 0u; d < half_d; ++d) {{\n\
+                                 const float x0 = bf16_to_f32(kh[d]) * inv * bf16_to_f32(k_norm_w[d]);\n\
+                                 const float x1 = bf16_to_f32(kh[d + half_d]) * inv * bf16_to_f32(k_norm_w[d + half_d]);\n\
+                                 const double freq = static_cast<double>(pos) / std::pow(static_cast<double>(rope_theta), static_cast<double>(2u * d) / static_cast<double>(head_dim));\n\
+                                 const float cs = static_cast<float>(std::cos(freq));\n\
+                                 const float sn = static_cast<float>(std::sin(freq));\n\
+                                 kh[d] = f32_to_bf16_bits(x0 * cs - x1 * sn);\n\
+                                 kh[d + half_d] = f32_to_bf16_bits(x1 * cs + x0 * sn);\n\
+                             }}\n\
+                             if (write_kv != 0u) {{\n\
+                                 const uint64_t dst = (static_cast<uint64_t>(slot) * n_kv + h) * head_dim;\n\
+                                 std::memcpy(kv_k + dst, kh, static_cast<size_t>(head_dim) * sizeof(uint16_t));\n\
+                                 std::memcpy(kv_v + dst, vh, static_cast<size_t>(head_dim) * sizeof(uint16_t));\n\
+                             }}\n\
+                         }}\n\
+                     }}"
+            );
+        }
+        AttentionOp::DflashBlockAttn => {
+            let _ = writeln!(
+                out,
+                "    const uint32_t gqa = n_q / n_kv;\n\
+                     std::vector<float> q_vec(static_cast<size_t>(head_dim));\n\
+                     std::vector<float> acc(static_cast<size_t>(head_dim));\n\
+                     for (uint32_t t = 0u; t < blk_len; ++t) {{\n\
+                         const uint32_t q_pos = ctx_len + t;\n\
+                         const uint32_t ctx_start = (q_pos + 1u > window) ? (q_pos + 1u - window) : 0u;\n\
+                         for (uint32_t qh = 0u; qh < n_q; ++qh) {{\n\
+                             const uint32_t kvh = qh / gqa;\n\
+                             const uint64_t q_off = (static_cast<uint64_t>(t) * n_q + qh) * head_dim;\n\
+                             laminar_cpu::bf16_to_f32_row(q + q_off, q_vec.data(), head_dim);\n\
+                             std::fill(acc.begin(), acc.end(), 0.0f);\n\
+                             float m_run = -3.402823466e38f;\n\
+                             float l_run = 0.0f;\n\
+                             for (uint32_t p_idx = ctx_start; p_idx < ctx_len; ++p_idx) {{\n\
+                                 const uint32_t slot = p_idx % kv_cap;\n\
+                                 const uint64_t kv_off = (static_cast<uint64_t>(slot) * n_kv + kvh) * head_dim;\n\
+                                 const float s = laminar_cpu::simd_dot_f32_bf16(q_vec.data(), kv_k + kv_off, head_dim) * scale;\n\
+                                 const float m_new = std::max(m_run, s);\n\
+                                 const float alpha = (l_run > 0.0f) ? std::exp(m_run - m_new) : 0.0f;\n\
+                                 const float pw = std::exp(s - m_new);\n\
+                                 if (alpha != 1.0f) {{ for (uint32_t d = 0u; d < head_dim; ++d) acc[d] *= alpha; }}\n\
+                                 laminar_cpu::simd_axpy_f32_bf16(acc.data(), kv_v + kv_off, pw, head_dim);\n\
+                                 l_run = l_run * alpha + pw;\n\
+                                 m_run = m_new;\n\
+                             }}\n\
+                             for (uint32_t b_idx = 0u; b_idx < blk_len; ++b_idx) {{\n\
+                                 const uint64_t kv_off = (static_cast<uint64_t>(b_idx) * n_kv + kvh) * head_dim;\n\
+                                 const float s = laminar_cpu::simd_dot_f32_bf16(q_vec.data(), k_blk + kv_off, head_dim) * scale;\n\
+                                 const float m_new = std::max(m_run, s);\n\
+                                 const float alpha = (l_run > 0.0f) ? std::exp(m_run - m_new) : 0.0f;\n\
+                                 const float pw = std::exp(s - m_new);\n\
+                                 if (alpha != 1.0f) {{ for (uint32_t d = 0u; d < head_dim; ++d) acc[d] *= alpha; }}\n\
+                                 laminar_cpu::simd_axpy_f32_bf16(acc.data(), v_blk + kv_off, pw, head_dim);\n\
+                                 l_run = l_run * alpha + pw;\n\
+                                 m_run = m_new;\n\
+                             }}\n\
+                             const float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;\n\
+                             for (uint32_t d = 0u; d < head_dim; ++d) {{\n\
+                                 out_y[q_off + d] = f32_to_bf16_bits(acc[d] * inv_l);\n\
+                             }}\n\
+                         }}\n\
+                     }}"
+            );
+        }
+        AttentionOp::DsaKvAppend
         | AttentionOp::MqaAttn
         | AttentionOp::DsaIndexerScores
         | AttentionOp::DsaIdxKNormAppend
@@ -1799,6 +1888,10 @@ pub(crate) fn emit_moe_desc_cpu(
 }
 
 /// Emits C++20 lowering for [`DflashSpec`] matching `spec.full_cuda_params()`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Covers all 5 canonical DFlash-2 ops (ConvApply, TopkVocab, SelectorScore, PackTaps, SampleTopkpVerify)."
+)]
 pub(crate) fn emit_dflash_desc_cpu(
     out: &mut String,
     sym: &str,
@@ -1814,6 +1907,68 @@ pub(crate) fn emit_dflash_desc_cpu(
         spec.op.keyword()
     );
     match spec.op {
+        DflashOp::ConvApply => {
+            let _ = writeln!(
+                out,
+                "    const uint32_t num_groups = hidden / group_size;\n\
+                     const uint32_t b_base = (side * 2u) * hidden;\n\
+                     for (uint32_t r = 0u; r < block_len; ++r) {{\n\
+                         const uint32_t d_base = (r * 4u + side * 2u) * num_groups;\n\
+                         for (uint32_t c = 0u; c < hidden; ++c) {{\n\
+                             const uint32_t g = c / group_size;\n\
+                             const float c0 = bf16_to_f32(base_k[b_base + c]) + bf16_to_f32(delta[d_base + g]);\n\
+                             const float c1 = bf16_to_f32(base_k[b_base + hidden + c]) + bf16_to_f32(delta[d_base + num_groups + g]);\n\
+                             float acc = c0 * bf16_to_f32(x[static_cast<uint64_t>(r) * hidden + c]);\n\
+                             if (r > 0u) {{\n\
+                                 acc = std::fma(c1, bf16_to_f32(x[static_cast<uint64_t>(r - 1u) * hidden + c]), acc);\n\
+                             }}\n\
+                             y[static_cast<uint64_t>(r) * hidden + c] = f32_to_bf16_bits(acc);\n\
+                         }}\n\
+                     }}"
+            );
+        }
+        DflashOp::TopkVocab => {
+            let _ = writeln!(
+                out,
+                "    std::vector<uint32_t> idx(static_cast<size_t>(vocab));\n\
+                     for (uint32_t r = 0u; r < n_rows; ++r) {{\n\
+                         const float* lr = logits + static_cast<uint64_t>(r) * vocab;\n\
+                         for (uint32_t i = 0u; i < vocab; ++i) idx[i] = i;\n\
+                         const uint32_t k_lim = std::min(k_top, vocab);\n\
+                         std::partial_sort(idx.begin(), idx.begin() + static_cast<std::ptrdiff_t>(k_lim), idx.end(),\n\
+                             [lr](uint32_t a, uint32_t b) {{\n\
+                                 if (lr[a] != lr[b]) return lr[a] > lr[b];\n\
+                                 return a < b;\n\
+                             }});\n\
+                         for (uint32_t s = 0u; s < k_lim; ++s) {{\n\
+                             top_ids[static_cast<uint64_t>(r) * k_top + s] = idx[s];\n\
+                             top_vals[static_cast<uint64_t>(r) * k_top + s] = lr[idx[s]];\n\
+                         }}\n\
+                     }}"
+            );
+        }
+        DflashOp::SelectorScore => {
+            let _ = writeln!(
+                out,
+                "    for (uint32_t e = 0u; e < n_slots; ++e) {{\n\
+                         const uint32_t p_lim = (e == 0u) ? 1u : top_k;\n\
+                         const uint16_t* hp = h_proj + static_cast<uint64_t>(e) * rank;\n\
+                         for (uint32_t p_idx = 0u; p_idx < p_lim; ++p_idx) {{\n\
+                             const uint32_t pred_tok = (e == 0u) ? anchor_tok : cand_ids[(e - 1u) * top_k + p_idx];\n\
+                             const uint16_t* pcb = pred_cb + static_cast<uint64_t>(pred_tok) * rank;\n\
+                             for (uint32_t c = 0u; c < top_k; ++c) {{\n\
+                                 const uint32_t succ_tok = cand_ids[e * top_k + c];\n\
+                                 const uint16_t* scb = succ_cb + static_cast<uint64_t>(succ_tok) * rank;\n\
+                                 float dot = 0.0f;\n\
+                                 for (uint32_t d = 0u; d < rank; ++d) {{\n\
+                                     dot = std::fma(bf16_to_f32(pcb[d]) * bf16_to_f32(hp[d]), bf16_to_f32(scb[d]), dot);\n\
+                                 }}\n\
+                                 scores_out[(static_cast<uint64_t>(e) * top_k + p_idx) * top_k + c] = unary_logits[e * top_k + c] + dot;\n\
+                             }}\n\
+                         }}\n\
+                     }}"
+            );
+        }
         DflashOp::PackTaps => {
             let n_taps = spec.num_taps;
             let _ = writeln!(
@@ -1829,10 +1984,112 @@ pub(crate) fn emit_dflash_desc_cpu(
             }
             let _ = writeln!(out, "    }}");
         }
-        _ => {
-            for p in &params {
-                let _ = writeln!(out, "    (void){};", p.name());
-            }
+        DflashOp::SampleTopkpVerify => {
+            let _ = writeln!(
+                out,
+                "    const bool greedy = (temperature <= 0.0f);\n\
+                     const float inv_t = greedy ? 1.0f : (1.0f / std::max(temperature, 1e-6f));\n\
+                     const bool use_topk = (!greedy) && (top_k > 0u) && (top_k <= 256u);\n\
+                     const bool use_topp = (!greedy) && (top_p > 0.0f) && (top_p < 1.0f);\n\
+                     const uint32_t kc = std::min(k_cand, 32u);\n\
+                     std::vector<std::pair<float, uint32_t>> scaled(static_cast<size_t>(vocab));\n\
+                     for (uint32_t e = 0u; e < blk_size; ++e) {{\n\
+                         const float* lr = logits + static_cast<uint64_t>(e) * vocab;\n\
+                         float g_max_v = -1e38f;\n\
+                         uint32_t g_argmax = 0u;\n\
+                         for (uint32_t i = 0u; i < vocab; ++i) {{\n\
+                             const float raw = lr[i];\n\
+                             const float v = (!std::isnan(raw)) ? (raw * inv_t) : -1e38f;\n\
+                             scaled[i] = {{v, i}};\n\
+                             if (v > g_max_v || (v == g_max_v && i < g_argmax)) {{ g_max_v = v; g_argmax = i; }}\n\
+                         }}\n\
+                         const bool is_verify = (e < n_slots);\n\
+                         if (greedy) {{\n\
+                             if (is_verify) {{\n\
+                                 out_accept[e] = (g_argmax == draft_toks[e]) ? 1u : 0u;\n\
+                                 out_corr[e] = g_argmax;\n\
+                             }} else if (e == n_slots) {{\n\
+                                 out_bonus[0] = g_argmax;\n\
+                             }}\n\
+                             continue;\n\
+                         }}\n\
+                         const float u_acc = rng_u[2u * e + 0u];\n\
+                         const float u_samp = rng_u[2u * e + 1u];\n\
+                         if (use_topk || use_topp) {{\n\
+                             std::sort(scaled.begin(), scaled.end(), [](const auto& a, const auto& b) {{\n\
+                                 if (a.first != b.first) return a.first > b.first;\n\
+                                 return a.second < b.second;\n\
+                             }});\n\
+                         }}\n\
+                         const uint32_t cap = use_topk ? std::min(top_k, vocab) : vocab;\n\
+                         const float min_p_thresh = (min_p > 0.0f) ? (g_max_v + std::log(min_p)) : -1e37f;\n\
+                         std::vector<std::pair<uint32_t, float>> cands;\n\
+                         cands.reserve(cap);\n\
+                         float sum_w = 0.0f;\n\
+                         for (uint32_t j = 0u; j < cap; ++j) {{\n\
+                             const float ex = std::exp(scaled[j].first - g_max_v);\n\
+                             float w = 0.0f;\n\
+                             if (use_topk || use_topp) {{\n\
+                                 w = (min_p > 0.0f && j > 0u && ex < min_p) ? 0.0f : ex;\n\
+                             }} else {{\n\
+                                 w = (scaled[j].first >= min_p_thresh) ? ex : 0.0f;\n\
+                             }}\n\
+                             if (w > 0.0f || ((use_topk || use_topp) && j == 0u)) {{\n\
+                                 cands.push_back({{scaled[j].second, w}});\n\
+                                 sum_w += w;\n\
+                             }}\n\
+                         }}\n\
+                         const float inv_w = (sum_w > 0.0f) ? (1.0f / sum_w) : 0.0f;\n\
+                         for (auto& kv : cands) kv.second *= inv_w;\n\
+                         if (use_topp) {{\n\
+                             float cdf = 0.0f;\n\
+                             size_t cut = cands.size();\n\
+                             for (size_t j = 0u; j < cands.size(); ++j) {{\n\
+                                 cdf += cands[j].second;\n\
+                                 if (cdf >= top_p) {{ cut = j + 1u; break; }}\n\
+                             }}\n\
+                             cands.resize(std::max<size_t>(1u, cut));\n\
+                             float renorm = 0.0f;\n\
+                             for (const auto& kv : cands) renorm += kv.second;\n\
+                             const float inv_r = (renorm > 0.0f) ? (1.0f / renorm) : 0.0f;\n\
+                             for (auto& kv : cands) kv.second *= inv_r;\n\
+                         }}\n\
+                         if (is_verify) {{\n\
+                             const uint32_t d_tok = draft_toks[e];\n\
+                             float p_draft = 0.0f;\n\
+                             for (const auto& kv : cands) {{ if (kv.first == d_tok) {{ p_draft = kv.second; break; }} }}\n\
+                             float q_draft = 0.0f;\n\
+                             for (uint32_t c = 0u; c < kc; ++c) {{ if (cand_ids[e * k_cand + c] == d_tok) {{ q_draft = q_rows[e * k_cand + c]; break; }} }}\n\
+                             out_accept[e] = (q_draft > 0.0f && u_acc * q_draft <= p_draft) ? 1u : 0u;\n\
+                             float res_sum = 0.0f;\n\
+                             for (auto& kv : cands) {{\n\
+                                 float qj = 0.0f;\n\
+                                 for (uint32_t c = 0u; c < kc; ++c) {{ if (cand_ids[e * k_cand + c] == kv.first) qj += q_rows[e * k_cand + c]; }}\n\
+                                 kv.second = std::max(0.0f, kv.second - qj);\n\
+                                 res_sum += kv.second;\n\
+                             }}\n\
+                             uint32_t corr = cands[0].first;\n\
+                             if (res_sum > 1e-12f) {{\n\
+                                 const float target = u_samp * res_sum;\n\
+                                 float acc = 0.0f;\n\
+                                 corr = cands.back().first;\n\
+                                 for (const auto& kv : cands) {{\n\
+                                     acc += kv.second;\n\
+                                     if (target < acc) {{ corr = kv.first; break; }}\n\
+                                 }}\n\
+                             }}\n\
+                             out_corr[e] = corr;\n\
+                         }} else if (e == n_slots) {{\n\
+                             float acc = 0.0f;\n\
+                             uint32_t bonus = cands.back().first;\n\
+                             for (const auto& kv : cands) {{\n\
+                                 acc += kv.second;\n\
+                                 if (u_samp < acc) {{ bonus = kv.first; break; }}\n\
+                             }}\n\
+                             out_bonus[0] = bonus;\n\
+                         }}\n\
+                     }}"
+            );
         }
     }
     let _ = writeln!(out, "}}");

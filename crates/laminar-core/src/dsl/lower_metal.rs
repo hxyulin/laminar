@@ -55,6 +55,12 @@ fn emit_needed_metal_preludes(out: &mut String, programs: &[KernelProgram]) {
     {
         super::lower_moe_metal::emit_moe_metal_prelude(out);
     }
+    if programs
+        .iter()
+        .any(|p| matches!(p.body, KernelBody::DflashDesc(_)))
+    {
+        super::lower_dflash_metal::emit_dflash_metal_prelude(out);
+    }
     // Emit any `.lam`-defined `prelude metal <name>` blocks referenced via `uses <name>;` once per TU.
     let mut emitted_custom = std::collections::BTreeSet::new();
     for prog in programs {

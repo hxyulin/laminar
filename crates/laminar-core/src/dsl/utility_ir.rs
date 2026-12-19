@@ -277,11 +277,11 @@ impl UtilitySpec {
     pub const fn estimated_smem_bytes_for_arch(&self, arch: TargetArch) -> usize {
         if matches!(arch, TargetArch::Metal) {
             return match self.op {
-                UtilityOp::EmbedQuant => 8 * 4,
+                UtilityOp::EmbedQuant | UtilityOp::QuantActNvfp4 | UtilityOp::QuantActFp8E4m3 => {
+                    8 * 4
+                }
                 UtilityOp::Argmax => 256 * 8,
-                UtilityOp::QuantActNvfp4
-                | UtilityOp::QuantActFp8E4m3
-                | UtilityOp::QuantActInt8
+                UtilityOp::QuantActInt8
                 | UtilityOp::EmbedWideInit
                 | UtilityOp::GemvFp8
                 | UtilityOp::LinearInt8Dp4a => 0,

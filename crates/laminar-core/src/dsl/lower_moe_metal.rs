@@ -315,16 +315,18 @@ fn emit_expert_w1_metal(out: &mut String, sym: &str, spec: &MoeSpec, sig: &str) 
     float acc = 0.0f;
     for (uint b0 = 0; b0 < n_blocks; b0 += 4u) {
         uint b = b0 + lane_blk;
-        float sc = laminar_moe_metal::e8m0_to_float(s_ptr[b]);
-        uint q_off = b * 16u + lane_in_blk;
-        uchar byte0 = q_ptr[q_off];
-        uchar byte1 = q_ptr[q_off + 1u];
-        bfloat4 xv = *(device const bfloat4*)(x_ptr + b * 32u + lane_x_off);
-        float sub = fma(laminar_metal::E2M1_LUT[byte0 & 0xFu], float(xv.x),
-                    fma(laminar_metal::E2M1_LUT[byte0 >> 4],   float(xv.y),
-                    fma(laminar_metal::E2M1_LUT[byte1 & 0xFu], float(xv.z),
-                        laminar_metal::E2M1_LUT[byte1 >> 4]  * float(xv.w))));
-        acc = fma(sub, sc, acc);
+        if (b < n_blocks) {
+            float sc = laminar_moe_metal::e8m0_to_float(s_ptr[b]);
+            uint q_off = b * 16u + lane_in_blk;
+            uchar byte0 = q_ptr[q_off];
+            uchar byte1 = q_ptr[q_off + 1u];
+            bfloat4 xv = *(device const bfloat4*)(x_ptr + b * 32u + lane_x_off);
+            float sub = fma(laminar_metal::E2M1_LUT[byte0 & 0xFu], float(xv.x),
+                        fma(laminar_metal::E2M1_LUT[byte0 >> 4],   float(xv.y),
+                        fma(laminar_metal::E2M1_LUT[byte1 & 0xFu], float(xv.z),
+                            laminar_metal::E2M1_LUT[byte1 >> 4]  * float(xv.w))));
+            acc = fma(sub, sc, acc);
+        }
     }
     acc = simd_sum(acc);"
         }
@@ -610,16 +612,18 @@ fn emit_expert_w2_combine_metal(
         float acc = 0.0f;
         for (uint b0 = 0; b0 < n_blocks; b0 += 4u) {
             uint b = b0 + lane_blk;
-            float sc = laminar_moe_metal::e8m0_to_float(s_ptr[b]);
-            uint q_off = b * 16u + lane_in_blk;
-            uchar byte0 = q_ptr[q_off];
-            uchar byte1 = q_ptr[q_off + 1u];
-            bfloat4 hv = *(device const bfloat4*)(h_ptr + b * 32u + lane_x_off);
-            float sub = fma(laminar_metal::E2M1_LUT[byte0 & 0xFu], float(hv.x),
-                        fma(laminar_metal::E2M1_LUT[byte0 >> 4],   float(hv.y),
-                        fma(laminar_metal::E2M1_LUT[byte1 & 0xFu], float(hv.z),
-                            laminar_metal::E2M1_LUT[byte1 >> 4]  * float(hv.w))));
-            acc = fma(sub, sc, acc);
+            if (b < n_blocks) {
+                float sc = laminar_moe_metal::e8m0_to_float(s_ptr[b]);
+                uint q_off = b * 16u + lane_in_blk;
+                uchar byte0 = q_ptr[q_off];
+                uchar byte1 = q_ptr[q_off + 1u];
+                bfloat4 hv = *(device const bfloat4*)(h_ptr + b * 32u + lane_x_off);
+                float sub = fma(laminar_metal::E2M1_LUT[byte0 & 0xFu], float(hv.x),
+                            fma(laminar_metal::E2M1_LUT[byte0 >> 4],   float(hv.y),
+                            fma(laminar_metal::E2M1_LUT[byte1 & 0xFu], float(hv.z),
+                                laminar_metal::E2M1_LUT[byte1 >> 4]  * float(hv.w))));
+                acc = fma(sub, sc, acc);
+            }
         }
         total = fma(acc, weight, total);
     }"

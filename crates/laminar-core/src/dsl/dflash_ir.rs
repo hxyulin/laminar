@@ -275,10 +275,7 @@ impl DflashSpec {
 
     /// Architecture-aware shared / threadgroup memory estimate.
     #[must_use]
-    pub const fn estimated_smem_bytes_for_arch(&self, arch: TargetArch) -> usize {
-        if matches!(arch, TargetArch::Metal) && matches!(self.op, DflashOp::SampleTopkpVerify) {
-            return 0;
-        }
+    pub const fn estimated_smem_bytes_for_arch(&self, _arch: TargetArch) -> usize {
         self.estimated_smem_bytes()
     }
 

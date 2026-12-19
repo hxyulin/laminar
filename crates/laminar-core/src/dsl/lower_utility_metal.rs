@@ -156,14 +156,74 @@ pub fn emit_utility_desc_metal(out: &mut String, sym: &str, spec: &UtilitySpec) 
         UtilityOp::QuantActNvfp4 => {
             let _ = writeln!(
                 out,
-                "// Composable Utility IR (Metal ABI stub for NVFP4 activation quantizer)\n\
+                "// Composable Utility IR (BF16 -> Four-Over-Six NVFP4 activation quantizer)\n\
                  kernel void {sym}(\n\
                      {sig}\n\
                  ) {{\n\
                      uint row = tgid.x;\n\
                      if (row >= p.m) return;\n\
-                     if (tid == 0u) x_outer[row] = 0.0f;\n\
-                     (void)x; (void)x_u8; (void)x_sc;\n\
+                     device const bfloat* xr = x + ulong(row) * ulong(p.k);\n\
+                     device uchar* dst_v = x_u8 + ulong(row) * ulong(p.k >> 1u);\n\
+                     device uchar* dst_s = x_sc + ulong(row) * ulong(p.k >> 4u);\n\
+                     threadgroup float s_sg[8];\n\
+                     float amax = 0.0f;\n\
+                     for (uint c = tid; c < p.k; c += 256u) {{\n\
+                         amax = max(amax, fabs(float(xr[c])));\n\
+                     }}\n\
+                     amax = simd_max(amax);\n\
+                     if (lane == 0u) s_sg[sg] = amax;\n\
+                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     if (tid == 0u) {{\n\
+                         float tot = 0.0f;\n\
+                         for (uint w = 0u; w < 8u; ++w) tot = max(tot, s_sg[w]);\n\
+                         s_sg[0] = tot;\n\
+                     }}\n\
+                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     float row_amax = s_sg[0];\n\
+                     constexpr float FMAX = 3.402823466e38f;\n\
+                     float encoder = (row_amax > 0.0f) ? min(1536.0f / row_amax, FMAX) : FMAX;\n\
+                     float decoder = 1.0f / encoder;\n\
+                     float outer = row_amax * (1.0f / 1536.0f);\n\
+                     if (tid == 0u) x_outer[row] = outer;\n\
+                     float enc6 = encoder * (1.0f / 6.0f);\n\
+                     float enc4 = encoder * 0.25f;\n\
+                     uint n_blk = p.k >> 4u;\n\
+                     for (uint b = tid; b < n_blk; b += 256u) {{\n\
+                         float blk[16];\n\
+                         float bmax = 0.0f;\n\
+                         for (uint j = 0u; j < 16u; ++j) {{\n\
+                             float v = float(xr[b * 16u + j]);\n\
+                             blk[j] = v;\n\
+                             bmax = max(bmax, fabs(v));\n\
+                         }}\n\
+                         uchar sc6_b = ::f32_to_fp8_e4m3_bits(min(bmax * enc6, 448.0f));\n\
+                         uchar sc4_b = ::f32_to_fp8_e4m3_bits(min(bmax * enc4, 448.0f));\n\
+                         float sc6 = ::e4m3_to_f32(sc6_b);\n\
+                         float sc4 = ::e4m3_to_f32(sc4_b);\n\
+                         float inv6 = (sc6 * decoder > 0.0f) ? min(1.0f / (sc6 * decoder), FMAX) : FMAX;\n\
+                         float inv4 = (sc4 * decoder > 0.0f) ? min(1.0f / (sc4 * decoder), FMAX) : FMAX;\n\
+                         float e6 = 0.0f, e4 = 0.0f;\n\
+                         uchar p6[8], p4[8];\n\
+                         for (uint j = 0u; j < 8u; ++j) {{\n\
+                             uchar a0 = ::f32_to_e2m1_nibble(blk[2u * j] * inv6);\n\
+                             uchar a1 = ::f32_to_e2m1_nibble(blk[2u * j + 1u] * inv6);\n\
+                             p6[j] = uchar(a0 | (a1 << 4u));\n\
+                             float d0 = laminar_metal::E2M1_LUT[a0] * sc6 * outer - blk[2u * j];\n\
+                             float d1 = laminar_metal::E2M1_LUT[a1] * sc6 * outer - blk[2u * j + 1u];\n\
+                             e6 = fma(d0, d0, fma(d1, d1, e6));\n\
+                             uchar b0 = ::f32_to_e2m1_nibble(blk[2u * j] * inv4);\n\
+                             uchar b1 = ::f32_to_e2m1_nibble(blk[2u * j + 1u] * inv4);\n\
+                             p4[j] = uchar(b0 | (b1 << 4u));\n\
+                             float q0 = laminar_metal::E2M1_LUT[b0] * sc4 * outer - blk[2u * j];\n\
+                             float q1 = laminar_metal::E2M1_LUT[b1] * sc4 * outer - blk[2u * j + 1u];\n\
+                             e4 = fma(q0, q0, fma(q1, q1, e4));\n\
+                         }}\n\
+                         bool use4 = (e4 < e6);\n\
+                         dst_s[b] = use4 ? sc4_b : sc6_b;\n\
+                         for (uint j = 0u; j < 8u; ++j) {{\n\
+                             dst_v[b * 8u + j] = use4 ? p4[j] : p6[j];\n\
+                         }}\n\
+                     }}\n\
                  }}"
             );
             [1, 1, 1]
@@ -171,14 +231,34 @@ pub fn emit_utility_desc_metal(out: &mut String, sym: &str, spec: &UtilitySpec) 
         UtilityOp::QuantActFp8E4m3 => {
             let _ = writeln!(
                 out,
-                "// Composable Utility IR (Metal ABI stub for FP8 E4M3 activation quantizer)\n\
+                "// Composable Utility IR (per-row dynamic FP8 E4M3 activation quantizer)\n\
                  kernel void {sym}(\n\
                      {sig}\n\
                  ) {{\n\
                      uint row = tgid.x;\n\
                      if (row >= p.m) return;\n\
-                     if (tid == 0u) x_scale[row] = 0.0f;\n\
-                     (void)x; (void)x_fp8;\n\
+                     device const bfloat* xr = x + ulong(row) * ulong(p.k);\n\
+                     device uchar* dst = x_fp8 + ulong(row) * ulong(p.k);\n\
+                     threadgroup float s_sg[8];\n\
+                     float amax = 0.0f;\n\
+                     for (uint c = tid; c < p.k; c += 256u) {{\n\
+                         amax = max(amax, fabs(float(xr[c])));\n\
+                     }}\n\
+                     amax = simd_max(amax);\n\
+                     if (lane == 0u) s_sg[sg] = amax;\n\
+                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     if (tid == 0u) {{\n\
+                         float tot = 0.0f;\n\
+                         for (uint w = 0u; w < 8u; ++w) tot = max(tot, s_sg[w]);\n\
+                         s_sg[0] = tot;\n\
+                     }}\n\
+                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     float sc = max(s_sg[0] * (1.0f / 240.0f), 1e-12f);\n\
+                     float inv_sc = 1.0f / sc;\n\
+                     if (tid == 0u) x_scale[row] = sc;\n\
+                     for (uint c = tid; c < p.k; c += 256u) {{\n\
+                         dst[c] = ::f32_to_fp8_e4m3_bits(float(xr[c]) * inv_sc);\n\
+                     }}\n\
                  }}"
             );
             [1, 1, 1]
