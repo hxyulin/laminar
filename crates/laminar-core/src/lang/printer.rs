@@ -6,9 +6,10 @@
 use std::fmt::Write as _;
 
 use crate::dsl::{
-    ArgRole, ContractGeometry, ContractSpec, CustomKernelOp, EpilogueOp, IndexCond, IndexExpr,
-    InlineTarget, KReductionOrder, KernelArgSpec, KernelBody, KernelProgram, L2Swizzle, LoadPolicy,
-    MemLayout, MmaInst, OccupancyContract, OutputFusion, PdlPolicy, PdlTrigger, QuantEncoding,
+    ArgRole, AttentionBatchMode, AttentionMaskKind, AttentionSpec, ContractGeometry, ContractSpec,
+    CustomKernelOp, EpilogueOp, IndexCond, IndexExpr, InlineTarget, KReductionOrder, KernelArgSpec,
+    KernelBody, KernelProgram, L2Swizzle, LoadPolicy, MemLayout, MmaInst, OccupancyContract,
+    OutputFusion, OutputGateKind, PdlPolicy, PdlTrigger, PosEncKind, QkNormKind, QuantEncoding,
     ReduceScope, ScanExecMode, ScanKind, ScanSpec, StagingMode, TileBinaryOp, TileDomain, TileExpr,
     TileParam, TileProgramSpec, TileReduceKind, TileSchedule, TileStmt, TileStoreOp, TileUnaryOp,
     TiledGemmSpec, TiledGemmSwizzle, TuneSpace, WarpSpecialize,
@@ -176,6 +177,27 @@ fn write_program(out: &mut String, program: &KernelProgram) {
             write_params_header(out, &program.name, &scan.params);
             write_scan_body(out, scan);
             let mut default_sched = scan.default_schedule();
+            default_sched.pdl = program.schedule.pdl;
+            default_sched.occupancy = program.schedule.occupancy;
+            if program.schedule != default_sched {
+                out.push('\n');
+                write_schedule(out, &program.schedule, true);
+            }
+            if !program.epilogue.is_empty() {
+                out.push('\n');
+                write_epilogue(out, &program.epilogue);
+            }
+            if let Some(tune) = &program.tune_space
+                && !tune.is_empty()
+            {
+                out.push('\n');
+                write_tune_space(out, tune);
+            }
+        }
+        KernelBody::AttentionDesc(attn) => {
+            write_params_header(out, &program.name, &attn.params);
+            write_attention_desc_body(out, attn);
+            let mut default_sched = attn.default_schedule();
             default_sched.pdl = program.schedule.pdl;
             default_sched.occupancy = program.schedule.occupancy;
             if program.schedule != default_sched {
@@ -1024,6 +1046,7 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
         KernelBody::Contract(_) => unreachable!("Contract body handled separately"),
         KernelBody::TiledGemmDesc(_) => unreachable!("TiledGemmDesc body handled separately"),
         KernelBody::Scan(_) => unreachable!("Scan body handled separately"),
+        KernelBody::AttentionDesc(_) => unreachable!("AttentionDesc body handled separately"),
         KernelBody::Custom(_) => unreachable!("Custom body handled separately"),
     }
 }
@@ -1675,6 +1698,12 @@ fn write_scan_body(out: &mut String, scan: &ScanSpec) {
             let _ = writeln!(out, "        dilation = {},", scan.dilation);
         }
     }
+    if scan.state_enc != QuantEncoding::F32 {
+        let _ = writeln!(out, "        state_enc = {},", scan.state_enc);
+    }
+    if scan.householder_rank != 1 {
+        let _ = writeln!(out, "        householder_rank = {},", scan.householder_rank);
+    }
     if scan.nominal_channels != 2048 {
         let _ = writeln!(out, "        nominal_channels = {},", scan.nominal_channels);
     }
@@ -1725,6 +1754,40 @@ fn write_scan_body(out: &mut String, scan: &ScanSpec) {
     } else {
         out.push_str("    );\n");
     }
+}
+
+fn write_attention_desc_body(out: &mut String, attn: &AttentionSpec) {
+    out.push_str("    attention_desc(\n");
+    let _ = writeln!(out, "        op = {},", attn.op.keyword());
+    let _ = writeln!(out, "        kv_enc = {},", attn.kv_enc);
+    if attn.pos_enc != PosEncKind::None {
+        let _ = writeln!(out, "        pos_enc = {},", attn.pos_enc.keyword());
+    }
+    if attn.mask != AttentionMaskKind::Causal {
+        let _ = writeln!(out, "        mask = {},", attn.mask.keyword());
+    }
+    if attn.qk_norm != QkNormKind::None {
+        let _ = writeln!(out, "        qk_norm = {},", attn.qk_norm.keyword());
+    }
+    if attn.output_gate != OutputGateKind::None {
+        let _ = writeln!(out, "        output_gate = {},", attn.output_gate.keyword());
+    }
+    if attn.batch_mode != AttentionBatchMode::SingleSlot {
+        let _ = writeln!(out, "        batch_mode = {},", attn.batch_mode.keyword());
+    }
+    if attn.head_dim != 128 {
+        let _ = writeln!(out, "        head_dim = {},", attn.head_dim);
+    }
+    if attn.num_q_heads != 32 {
+        let _ = writeln!(out, "        num_q_heads = {},", attn.num_q_heads);
+    }
+    if attn.num_kv_heads != 2 {
+        let _ = writeln!(out, "        num_kv_heads = {},", attn.num_kv_heads);
+    }
+    if attn.num_splits != 1 {
+        let _ = writeln!(out, "        num_splits = {},", attn.num_splits);
+    }
+    out.push_str("    );\n");
 }
 
 const fn format_tile_scalar_enc(enc: QuantEncoding) -> &'static str {

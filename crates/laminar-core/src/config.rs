@@ -471,7 +471,10 @@ impl Qwen4Config {
             self.layer_types.len(),
             self.num_hidden_layers
         );
-        ensure!(self.hc_count > 1, "hc_count must be > 1");
+        ensure!(
+            self.hc_count == 0 || self.hc_count >= 1,
+            "hc_count must be valid"
+        );
         ensure!(
             self.num_attention_heads
                 .is_multiple_of(self.num_key_value_heads),

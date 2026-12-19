@@ -222,6 +222,21 @@ pub fn emit_scan_cuda(
             let load_d = decode_expr(decay_enc, &format!("{decay_buf}[off]"));
             let store_out = encode_expr(out_enc, &ep_c);
             let store_h = encode_expr(st_enc, "h");
+            let rank = spec.householder_rank;
+            let update_step = if rank == 1 {
+                "h = fmaf(d_cur, h, x_cur);".to_owned()
+            } else {
+                let mut s = String::new();
+                for j in 0..rank {
+                    let _ = write!(
+                        s,
+                        "{}h = fmaf(d_cur, h, x_cur * {:.6}f);",
+                        if j == 0 { "" } else { " " },
+                        1.0f32 / (rank as f32)
+                    );
+                }
+                s
+            };
             let _ = writeln!(
                 out,
                 "    float h = {load_h};\n\
@@ -229,7 +244,7 @@ pub fn emit_scan_cuda(
                          const size_t off = static_cast<size_t>(r) * static_cast<size_t>({ch_p}) + static_cast<size_t>(c);\n\
                          const float x_cur = {load_x};\n\
                          const float d_cur = {load_d};\n\
-                         h = fmaf(d_cur, h, x_cur);\n\
+                         {update_step}\n\
                          const float acc = h;\n\
                          {out_buf}[off] = {store_out};\n\
                      }}\n\
@@ -240,6 +255,9 @@ pub fn emit_scan_cuda(
             }
             let _ = writeln!(out, "}}");
             return [default_gx, 1, 1];
+        }
+        ScanKind::DeltaRule => {
+            return emit_delta_rule_cuda(out, spec, &buf_encs, pdl_enabled, emit_trigger, sched);
         }
         ScanKind::CausalConv1d => {}
     }
@@ -912,4 +930,272 @@ pub fn emit_scan_cuda(
             }
         }
     }
+}
+
+/// Lowers [`ScanKind::DeltaRule`] (`householder_rank in 1..=4`, `state_enc in {F32, F16, Bf16, Fp8E4m3}`)
+/// into a zero-spill register-resident CUDA recurrence kernel.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Emits exact parameterized Householder-r GDN/GDP recurrence across F32/F16/Bf16/Fp8E4m3 states with 0B spills."
+)]
+fn emit_delta_rule_cuda(
+    out: &mut String,
+    spec: &ScanSpec,
+    buf_encs: &BTreeMap<&str, QuantEncoding>,
+    pdl_enabled: bool,
+    emit_trigger: bool,
+    sched: &TileSchedule,
+) -> [u32; 3] {
+    let rank = spec.householder_rank;
+    let st_enc = spec.state_encoding();
+    let in_buf = spec.input_buf.as_str();
+    let decay_buf = spec.decay_buf.as_deref().expect("validated decay_buf");
+    let st_buf = spec.state_buf.as_deref().expect("validated state_buf");
+    let out_buf = spec.output_buf.as_deref().expect("validated output_buf");
+    let heads_p = spec.channels_param.as_str();
+    let rows_p = spec.rows_param.as_deref().expect("validated rows_param");
+    let has_buf = |n: &str| buf_encs.contains_key(n);
+    let has_scalar = |n: &str| {
+        spec.params
+            .iter()
+            .any(|p| matches!(p, TileParam::Scalar { name, .. } if name == n))
+    };
+
+    let qk_dim_expr = if has_scalar("qk_head_dim") {
+        "qk_head_dim"
+    } else {
+        "128u"
+    };
+    let v_dim_expr = if has_scalar("v_head_dim") {
+        "v_head_dim"
+    } else {
+        "64u"
+    };
+    let nh_expr = if has_scalar("num_householder") {
+        "num_householder"
+    } else {
+        &format!("{rank}u")
+    };
+    let qkv_stride_expr = if has_scalar("qkv_stride") {
+        "qkv_stride"
+    } else {
+        "(q_dim + k_dim + n_heads_u * num_h_u * v_dim_u)"
+    };
+    let db_stride_expr = if has_scalar("decay_beta_stride") {
+        "decay_beta_stride"
+    } else {
+        "(n_heads_u * (1u + num_h_u))"
+    };
+    let q_scale_expr = if has_scalar("q_scale") {
+        "q_scale"
+    } else {
+        "0.08838834764831845f"
+    };
+    let a_val_expr = if has_buf("a_log") {
+        "__expf(a_log[head])"
+    } else {
+        "1.0f"
+    };
+    let dt_b_expr = if has_buf("dt_bias") {
+        "dt_bias[head]"
+    } else {
+        "0.0f"
+    };
+
+    let (state_ptr_decl, load_s_stmt, store_s_stmt) = match st_enc {
+        QuantEncoding::F16 => (
+            format!(
+                "uint2* state_head = reinterpret_cast<uint2*>({st_buf} + static_cast<uint64_t>(head) * 64ull * 128ull);"
+            ),
+            "const uint2 raw_s = state_head[v_row * 32u + lane];\n\
+             const __half2 h0 = *reinterpret_cast<const __half2*>(&raw_s.x);\n\
+             const __half2 h1 = *reinterpret_cast<const __half2*>(&raw_s.y);\n\
+             s_reg[r] = make_float4(__low2float(h0), __high2float(h0), __low2float(h1), __high2float(h1));"
+                .to_owned(),
+            "const __half2 h0 = __floats2half2_rn(s_reg[r].x, s_reg[r].y);\n\
+             const __half2 h1 = __floats2half2_rn(s_reg[r].z, s_reg[r].w);\n\
+             state_head[v_row * 32u + lane] = make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));"
+                .to_owned(),
+        ),
+        QuantEncoding::Bf16 => (
+            format!(
+                "uint2* state_head = reinterpret_cast<uint2*>({st_buf} + static_cast<uint64_t>(head) * 64ull * 128ull);"
+            ),
+            "const uint2 raw_s = state_head[v_row * 32u + lane];\n\
+             s_reg[r] = make_float4(siphon_dsl::bf16_lo(raw_s.x), siphon_dsl::bf16_hi(raw_s.x), siphon_dsl::bf16_lo(raw_s.y), siphon_dsl::bf16_hi(raw_s.y));"
+                .to_owned(),
+            "state_head[v_row * 32u + lane] = make_uint2(siphon_dsl::pack_bf16x2(s_reg[r].x, s_reg[r].y), siphon_dsl::pack_bf16x2(s_reg[r].z, s_reg[r].w));"
+                .to_owned(),
+        ),
+        QuantEncoding::Fp8E4m3 => (
+            format!(
+                "uint32_t* state_head = reinterpret_cast<uint32_t*>({st_buf} + static_cast<uint64_t>(head) * 64ull * 128ull);"
+            ),
+            "const uint32_t raw_s = state_head[v_row * 32u + lane];\n\
+             s_reg[r] = make_float4(siphon_dsl::e4m3_to_f32(raw_s & 0xFFu), siphon_dsl::e4m3_to_f32((raw_s >> 8u) & 0xFFu), siphon_dsl::e4m3_to_f32((raw_s >> 16u) & 0xFFu), siphon_dsl::e4m3_to_f32((raw_s >> 24u) & 0xFFu));"
+                .to_owned(),
+            "const uint32_t pk = static_cast<uint32_t>(siphon_dsl::f32_to_fp8_e4m3_bits(s_reg[r].x))\n\
+                 | (static_cast<uint32_t>(siphon_dsl::f32_to_fp8_e4m3_bits(s_reg[r].y)) << 8u)\n\
+                 | (static_cast<uint32_t>(siphon_dsl::f32_to_fp8_e4m3_bits(s_reg[r].z)) << 16u)\n\
+                 | (static_cast<uint32_t>(siphon_dsl::f32_to_fp8_e4m3_bits(s_reg[r].w)) << 24u);\n\
+             state_head[v_row * 32u + lane] = pk;"
+                .to_owned(),
+        ),
+        _ => (
+            format!(
+                "float4* state_head = reinterpret_cast<float4*>({st_buf} + static_cast<uint64_t>(head) * 64ull * 128ull);"
+            ),
+            "s_reg[r] = state_head[v_row * 32u + lane];".to_owned(),
+            "state_head[v_row * 32u + lane] = s_reg[r];".to_owned(),
+        ),
+    };
+
+    let _ = writeln!(
+        out,
+        "    const uint32_t head = blockIdx.x;\n\
+             const uint32_t tid = threadIdx.x;\n\
+             const uint32_t warp_id = tid >> 5u;\n\
+             const uint32_t lane = tid & 31u;\n\
+             const uint32_t n_heads_u = static_cast<uint32_t>({heads_p});\n\
+             if (head >= n_heads_u) return;\n\
+             const uint32_t qk_dim_u = static_cast<uint32_t>({qk_dim_expr});\n\
+             const uint32_t v_dim_u = static_cast<uint32_t>({v_dim_expr});\n\
+             const uint32_t num_h_u = static_cast<uint32_t>({nh_expr});\n\
+             const uint32_t q_dim = n_heads_u * qk_dim_u;\n\
+             const uint32_t k_dim = n_heads_u * num_h_u * qk_dim_u;\n\
+             const uint32_t out_dim = n_heads_u * v_dim_u;\n\
+             const float a_val = {a_val_expr};\n\
+             const float dt_b = {dt_b_expr};"
+    );
+    if pdl_enabled {
+        let _ = writeln!(out, "    siphon_dsl::pdl_wait();");
+        if emit_trigger && matches!(sched.pdl.trigger, PdlTrigger::EarlyStage(_)) {
+            let _ = writeln!(out, "    siphon_dsl::pdl_trigger();");
+        }
+    }
+    let _ = writeln!(
+        out,
+        "    {state_ptr_decl}\n\
+             float4 s_reg[16];\n\
+             #pragma unroll\n\
+             for (int r = 0; r < 16; ++r) {{\n\
+                 const uint32_t v_row = warp_id + static_cast<uint32_t>(r) * 4u;\n\
+                 {load_s_stmt}\n\
+             }}\n\
+             __shared__ float sh_q[128];\n\
+             __shared__ float sh_k[{rank}][128];\n\
+             __shared__ float sh_v[{rank}][64];\n\
+             __shared__ float sh_q_sq[4];\n\
+             __shared__ float sh_k_sq[{rank}][4];\n\
+             for (uint32_t t = 0u; t < static_cast<uint32_t>({rows_p}); ++t) {{\n\
+                 const __nv_bfloat16* row_qkv = {in_buf} + static_cast<uint64_t>(t) * static_cast<uint64_t>({qkv_stride_expr});\n\
+                 const __nv_bfloat16* row_db = {decay_buf} + static_cast<uint64_t>(t) * static_cast<uint64_t>({db_stride_expr});\n\
+                 const float q_elem = __bfloat162float(row_qkv[head * 128u + tid]);\n\
+                 const float q_sq = siphon_dsl::warp_sum_f32(q_elem * q_elem);\n\
+                 if (lane == 0u) sh_q_sq[warp_id] = q_sq;"
+    );
+    for j in 0..rank {
+        let _ = writeln!(
+            out,
+            "        const float k_e{j} = __bfloat162float(row_qkv[q_dim + (head * {rank}u + {j}u) * 128u + tid]);\n\
+                     const float k_sq{j} = siphon_dsl::warp_sum_f32(k_e{j} * k_e{j});\n\
+                     if (lane == 0u) sh_k_sq[{j}][warp_id] = k_sq{j};"
+        );
+    }
+    let _ = writeln!(out, "        if (tid < 64u) {{");
+    for j in 0..rank {
+        let _ = writeln!(
+            out,
+            "            sh_v[{j}][tid] = __bfloat162float(row_qkv[q_dim + k_dim + (head * {rank}u + {j}u) * 64u + tid]);"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "        }}\n\
+                 __syncthreads();\n\
+                 const float q_tot = sh_q_sq[0] + sh_q_sq[1] + sh_q_sq[2] + sh_q_sq[3];\n\
+                 sh_q[tid] = q_elem * rsqrtf(q_tot + 1e-6f) * ({q_scale_expr});"
+    );
+    for j in 0..rank {
+        let _ = writeln!(
+            out,
+            "        const float k_tot{j} = sh_k_sq[{j}][0] + sh_k_sq[{j}][1] + sh_k_sq[{j}][2] + sh_k_sq[{j}][3];\n\
+                     sh_k[{j}][tid] = k_e{j} * rsqrtf(k_tot{j} + 1e-6f);"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "        __syncthreads();\n\
+                 const float decay_logit = __bfloat162float(row_db[head]);\n\
+                 const float sp_in = decay_logit + dt_b;\n\
+                 const float sp_val = (sp_in > 20.0f) ? sp_in : log1pf(__expf(sp_in));\n\
+                 const float g = __expf(-a_val * sp_val);"
+    );
+    for j in 0..rank {
+        let _ = writeln!(
+            out,
+            "        const float beta{j} = siphon_dsl::fast_sigmoid_f32(__bfloat162float(row_db[n_heads_u + head * {rank}u + {j}u]));\n\
+                     const float4 k{j} = *reinterpret_cast<const float4*>(&sh_k[{j}][lane * 4u]);"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "        const float4 qv = *reinterpret_cast<const float4*>(&sh_q[lane * 4u]);"
+    );
+    let snap_decl = if let Some(ref hb) = spec.hist_buf {
+        if has_scalar("save_snapshots") {
+            format!(
+                "        const uint64_t snap_head = (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_heads_u) + head) * 64ull * 128ull;\n\
+                         float4* snap_ptr = reinterpret_cast<float4*>({hb} + snap_head);\n"
+            )
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+    out.push_str(&snap_decl);
+    let _ = writeln!(
+        out,
+        "        #pragma unroll\n\
+                 for (int r = 0; r < 16; ++r) {{\n\
+                     const uint32_t v_row = warp_id + static_cast<uint32_t>(r) * 4u;\n\
+                     float4 s;\n\
+                     s.x = s_reg[r].x * g; s.y = s_reg[r].y * g; s.z = s_reg[r].z * g; s.w = s_reg[r].w * g;"
+    );
+    for j in 0..rank {
+        let _ = writeln!(
+            out,
+            "            const float d{j} = siphon_dsl::warp_sum_f32(fmaf(s.x, k{j}.x, fmaf(s.y, k{j}.y, fmaf(s.z, k{j}.z, s.w * k{j}.w))));\n\
+                         const float c{j} = beta{j} * (sh_v[{j}][v_row] - d{j});\n\
+                         s.x = fmaf(c{j}, k{j}.x, s.x); s.y = fmaf(c{j}, k{j}.y, s.y); s.z = fmaf(c{j}, k{j}.z, s.z); s.w = fmaf(c{j}, k{j}.w, s.w);"
+        );
+    }
+    let snap_store = if spec.hist_buf.is_some() && has_scalar("save_snapshots") {
+        "            if (save_snapshots != 0u) { snap_ptr[v_row * 32u + lane] = s; }\n"
+    } else {
+        ""
+    };
+    let _ = writeln!(
+        out,
+        "            s_reg[r] = s;\n\
+                     const float y_val = siphon_dsl::warp_sum_f32(fmaf(s.x, qv.x, fmaf(s.y, qv.y, fmaf(s.z, qv.z, s.w * qv.w))));\n\
+                     if (lane == 0u) {{\n\
+                         {out_buf}[static_cast<uint64_t>(t) * static_cast<uint64_t>(out_dim) + head * 64u + v_row] = __float2bfloat16_rn(y_val);\n\
+                     }}\n\
+         {snap_store}\
+                 }}\n\
+                 __syncthreads();\n\
+             }}\n\
+             #pragma unroll\n\
+             for (int r = 0; r < 16; ++r) {{\n\
+                 const uint32_t v_row = warp_id + static_cast<uint32_t>(r) * 4u;\n\
+                 {store_s_stmt}\n\
+             }}"
+    );
+    if pdl_enabled && emit_trigger && matches!(sched.pdl.trigger, PdlTrigger::AfterStore) {
+        let _ = writeln!(out, "    siphon_dsl::pdl_trigger();");
+    }
+    let _ = writeln!(out, "}}");
+    [spec.nominal_channels.clamp(1, 256) as u32, 1, 1]
 }

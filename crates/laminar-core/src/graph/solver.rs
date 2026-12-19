@@ -28,6 +28,7 @@ use crate::{
 
 use super::{
     ir::{BufferKind, DEFAULT_BUFFER_ALIGN, ModelGraph, OpKind},
+    models::{GraphBuildOptions, build_model_graph},
     planner::plan_memory,
 };
 
@@ -162,25 +163,24 @@ pub struct ModelMemoryProfile {
 }
 
 impl ModelMemoryProfile {
-    /// Derives a [`ModelMemoryProfile`] directly from a [`ModelConfig`] with zero hardcoded
-    /// model-specific lookup tables.
+    /// Derives a [`ModelMemoryProfile`] from a [`ModelConfig`] through the single unified
+    /// [`build_model_graph`] -> [`ModelMemoryProfile::from_graph`] path, eliminating duplicated
+    /// layer-by-layer parameter accounting across architectures.
     #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Builds ModelGraph via unified from_graph path and overlays config metadata."
+    )]
     pub fn from_config(cfg: &ModelConfig) -> Self {
-        match cfg {
-            ModelConfig::Qwen4Moe(q) => Self::from_qwen4_config(q),
-            ModelConfig::Transformer(arch, t) => Self::from_transformer_config(*arch, t),
-            ModelConfig::Inkling2(t) => Self::from_inkling2_config(t),
+        let normalized_other;
+        let effective_cfg = match cfg {
             ModelConfig::Other(g) => {
-                let hidden = g.hidden_size.unwrap_or(4096);
-                let layers = g.num_hidden_layers.unwrap_or(32);
-                let vocab = g.vocab_size.unwrap_or(128_256);
-                let q_heads = g.num_attention_heads.unwrap_or(32);
                 let synth = TransformerConfig {
                     model_type: g.model_type.clone().unwrap_or_else(|| "generic".to_owned()),
-                    hidden_size: hidden,
-                    num_hidden_layers: layers,
-                    vocab_size: vocab,
-                    num_attention_heads: q_heads,
+                    hidden_size: g.hidden_size.unwrap_or(4096),
+                    num_hidden_layers: g.num_hidden_layers.unwrap_or(32),
+                    vocab_size: g.vocab_size.unwrap_or(128_256),
+                    num_attention_heads: g.num_attention_heads.unwrap_or(32),
                     num_key_value_heads: g.num_key_value_heads,
                     head_dim: g.head_dim,
                     intermediate_size: g.intermediate_size,
@@ -192,311 +192,131 @@ impl ModelMemoryProfile {
                     rope_theta: 1_000_000.0,
                     tie_word_embeddings: false,
                 };
-                Self::from_transformer_config(ModelArch::Other, &synth)
+                normalized_other = ModelConfig::Transformer(ModelArch::Other, Box::new(synth));
+                &normalized_other
             }
+            _ => cfg,
+        };
+
+        let opts = GraphBuildOptions::for_model(effective_cfg);
+        let mut profile = build_model_graph(effective_cfg, &opts)
+            .and_then(|graph| Self::from_graph(&graph, 1, 1))
+            .unwrap_or_else(|_| Self::minimal_fallback(effective_cfg));
+
+        // Overlay config-level metadata not represented as tensor shapes inside ModelGraph
+        // (human-readable labels, context limit, host PLE table size, MTP head budget, indexer width).
+        match effective_cfg {
+            ModelConfig::Qwen4Moe(q) => {
+                let is_moe = q.num_experts > 0 && q.moe_intermediate_size > 0;
+                profile.model_name = if is_moe {
+                    format!(
+                        "qwen4-{}L-E{}x{}",
+                        q.num_hidden_layers, q.num_experts, q.num_experts_per_tok
+                    )
+                } else {
+                    format!(
+                        "qwen-hybrid-dense-{}L-h{}",
+                        q.num_hidden_layers, q.hidden_size
+                    )
+                };
+                profile.arch_label = if is_moe {
+                    ModelArch::Qwen4Moe.label().to_owned()
+                } else {
+                    "qwen_hybrid_dense".to_owned()
+                };
+                profile.max_position_embeddings = q.max_position_embeddings;
+                profile.has_ple = !q.ple_layer_ids.is_empty();
+                profile.ple_table_gib = if profile.has_ple {
+                    let bytes = (q.ple_layer_ids.len() as f64)
+                        * (q.ngram_vocab_size_base as f64)
+                        * (q.ple_dim() as f64);
+                    bytes / GIB
+                } else {
+                    0.0
+                };
+                profile.has_mtp = q.mtp_num_hidden_layers > 0;
+                profile.mtp_extra_vram_gib = if profile.has_mtp {
+                    0.50 * (q.mtp_num_hidden_layers as f64)
+                } else {
+                    0.0
+                };
+                let full_layers = q.num_full_attention_layers();
+                profile.has_indexer = full_layers > 0 && q.indexer_n_heads > 0;
+                profile.indexer_elems_per_pos = if profile.has_indexer {
+                    full_layers
+                        * (q.indexer_kv_heads * q.indexer_head_dim)
+                            .div_ceil(q.indexer_compress_ratio.max(1))
+                } else {
+                    0
+                };
+                profile.activation_arena_bytes =
+                    profile.activation_arena_bytes.max(16 * 1024 * 1024);
+            }
+            ModelConfig::Transformer(arch, t) => {
+                profile.model_name = if t.model_type.is_empty() {
+                    format!("{}-{}L", arch.label(), t.num_hidden_layers)
+                } else {
+                    format!(
+                        "{}-{}L-h{}",
+                        t.model_type, t.num_hidden_layers, t.hidden_size
+                    )
+                };
+                arch.label().clone_into(&mut profile.arch_label);
+                profile.max_position_embeddings = t.max_position_embeddings;
+                profile.activation_arena_bytes =
+                    profile.activation_arena_bytes.max(8 * 1024 * 1024);
+            }
+            ModelConfig::Inkling2(t) => {
+                let visits = t.layer_visits();
+                profile.model_name = format!("inkling2-{}L-{visits}visits", t.num_hidden_layers);
+                ModelArch::Inkling2
+                    .label()
+                    .clone_into(&mut profile.arch_label);
+                profile.max_position_embeddings = t.model_max_length;
+                profile.activation_arena_bytes =
+                    profile.activation_arena_bytes.max(12 * 1024 * 1024);
+            }
+            ModelConfig::Other(_) => {}
         }
+
+        profile
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Derives full hybrid dense/MoE memory profile from Qwen4Config in one cohesive pass."
-    )]
-    fn from_qwen4_config(q: &Qwen4Config) -> Self {
-        let h = q.hidden_size as u64;
-        let full_layers = q.num_full_attention_layers();
-        let linear_layers = q.num_linear_attention_layers();
-        let total_layers = q.num_hidden_layers;
-
-        let is_moe = q.num_experts > 0 && q.moe_intermediate_size > 0;
-        let num_moe_layers = if is_moe { total_layers } else { 0 };
-
-        // Routed experts: 3 matrices (gate, up, down) * E * H * I per layer.
-        let routed_per_layer = if is_moe {
-            3 * (q.num_experts as u64) * h * (q.moe_intermediate_size as u64)
-        } else {
-            0
+    fn minimal_fallback(cfg: &ModelConfig) -> Self {
+        let (hidden, layers, vocab) = match cfg {
+            ModelConfig::Qwen4Moe(q) => (q.hidden_size, q.num_hidden_layers, q.vocab_size),
+            ModelConfig::Transformer(_, t) => (t.hidden_size, t.num_hidden_layers, t.vocab_size),
+            ModelConfig::Inkling2(t) => (t.hidden_size, t.num_hidden_layers, t.vocab_size),
+            ModelConfig::Other(g) => (
+                g.hidden_size.unwrap_or(4096),
+                g.num_hidden_layers.unwrap_or(1),
+                g.vocab_size.unwrap_or(32_000),
+            ),
         };
-        let ffn_dense_per_layer = 3 * h * (q.shared_expert_intermediate_size as u64);
-        let shared_per_layer = if is_moe { ffn_dense_per_layer } else { 0 };
-
-        // Linear-attention (Gated DeltaNet) dense weights per layer:
-        // qkv_proj (H -> 2*key_dim + val_dim), z_proj (H -> val_dim), out_proj (val_dim -> H),
-        // decay/gate projections + conv weights.
-        let lin_conv_dim = q.linear_conv_dim() as u64;
-        let lin_val_dim = q.linear_value_dim() as u64;
-        let lin_attn_per_layer = h * lin_conv_dim
-            + h * lin_val_dim
-            + lin_val_dim * h
-            + 2 * h * (q.linear_num_value_heads as u64)
-            + lin_conv_dim * (q.linear_conv_kernel_dim as u64);
-
-        // Full-attention (Gated GQA / QSA) dense weights per layer:
-        // q_proj (gated 2x if output_gate_type is set), k_proj, v_proj, o_proj, optional indexer proj.
-        let q_dim = (q.num_attention_heads * q.head_dim) as u64;
-        let kv_dim = (q.num_key_value_heads * q.head_dim) as u64;
-        let q_mult = if q.output_gate_type.is_some() { 2 } else { 1 };
-        let idx_dim = (q.indexer_n_heads * q.indexer_head_dim) as u64;
-        let idx_proj = if q.indexer_n_heads > 0 {
-            h * (idx_dim + q.indexer_head_dim as u64)
-        } else {
-            0
-        };
-        let full_attn_per_layer = h * (q_dim * q_mult) + 2 * h * kv_dim + q_dim * h + idx_proj;
-
-        // Router + Hyper-Connections mixers + shared/dense FFN per layer.
-        let gate_router_per_layer = if is_moe {
-            h * (q.num_experts as u64)
-        } else {
-            0
-        };
-        let hc_per_layer = 2 * ((q.hc_count as u64) * h * (q.hc_lowrank as u64));
-
-        let dense_params = (linear_layers as u64) * lin_attn_per_layer
-            + (full_layers as u64) * full_attn_per_layer
-            + (total_layers as u64) * (ffn_dense_per_layer + gate_router_per_layer + hc_per_layer);
-
-        let vocab_h = (q.vocab_size as u64) * h;
-        let has_ple = !q.ple_layer_ids.is_empty();
-        // Host PLE n-gram table footprint (each PLE layer holds ngram_vocab_size_base * ple_dim bytes
-        // across split BF16/FP8 n-gram tables).
-        let ple_table_gib = if has_ple {
-            let bytes = (q.ple_layer_ids.len() as f64)
-                * (q.ngram_vocab_size_base as f64)
-                * (q.ple_dim() as f64);
-            bytes / GIB
-        } else {
-            0.0
-        };
-
-        let recurrent_state_elems = linear_layers
-            * (q.linear_num_value_heads * q.linear_key_head_dim * q.linear_value_head_dim
-                + q.linear_conv_dim() * q.linear_conv_kernel_dim.saturating_sub(1));
-
-        let has_indexer = full_layers > 0 && q.indexer_n_heads > 0;
-        let indexer_elems_per_pos = if has_indexer {
-            full_layers
-                * (q.indexer_kv_heads * q.indexer_head_dim)
-                    .div_ceil(q.indexer_compress_ratio.max(1))
-        } else {
-            0
-        };
-
-        let has_mtp = q.mtp_num_hidden_layers > 0;
-        let mtp_extra_vram_gib = if has_mtp {
-            // MTP draft block + scratch activations (~0.5 GiB for 1 MTP layer).
-            0.50 * (q.mtp_num_hidden_layers as f64)
-        } else {
-            0.0
-        };
-
-        let (model_name, arch_label) = if is_moe {
-            (
-                format!(
-                    "qwen4-{}L-E{}x{}",
-                    q.num_hidden_layers, q.num_experts, q.num_experts_per_tok
-                ),
-                ModelArch::Qwen4Moe.label().to_owned(),
-            )
-        } else {
-            (
-                format!(
-                    "qwen-hybrid-dense-{}L-h{}",
-                    q.num_hidden_layers, q.hidden_size
-                ),
-                "qwen_hybrid_dense".to_owned(),
-            )
-        };
-
+        let hidden = hidden.max(1);
+        let layers = layers.max(1);
+        let vocab_h = (vocab as u64) * (hidden as u64);
         Self {
-            model_name,
-            arch_label,
-            hidden_size: q.hidden_size,
-            vocab_size: q.vocab_size,
-            num_layers: total_layers,
-            layer_visits: total_layers,
-            num_moe_layers,
-            num_experts: q.num_experts,
-            num_experts_per_tok: q.num_experts_per_tok,
-            expert_intermediate_size: q.moe_intermediate_size,
-            has_shared_expert: is_moe && q.shared_expert_intermediate_size > 0,
-            shared_expert_intermediate_size: if is_moe {
-                q.shared_expert_intermediate_size
-            } else {
-                0
-            },
-            num_full_attn_layers: full_layers,
-            num_linear_attn_layers: linear_layers,
-            kv_heads: q.num_key_value_heads,
-            head_dim: q.head_dim,
-            effective_attn_window: if has_indexer {
-                Some(q.indexer_budget)
-            } else {
-                None
-            },
-            routed_expert_params_per_layer: routed_per_layer,
-            dense_params,
-            active_dense_params_per_tok: dense_params,
-            shared_expert_params_per_layer: shared_per_layer,
-            lm_head_params: vocab_h,
-            embed_params: vocab_h,
-            has_ple,
-            ple_table_gib,
-            has_mtp,
-            mtp_extra_vram_gib,
-            has_indexer,
-            indexer_elems_per_pos,
-            recurrent_state_elems_per_stream: recurrent_state_elems,
-            max_position_embeddings: q.max_position_embeddings,
-            activation_arena_bytes: 16 * 1024 * 1024,
-        }
-    }
-
-    fn from_transformer_config(arch: ModelArch, t: &TransformerConfig) -> Self {
-        let h = t.hidden_size as u64;
-        let layers = t.num_hidden_layers;
-        let is_deepseek_mla = arch == ModelArch::DeepSeek;
-        let is_gemma3 = arch == ModelArch::Gemma && t.model_type.contains("gemma3");
-
-        let q_dim = (t.num_attention_heads * t.head_dim()) as u64;
-        let kv_dim = (t.kv_heads() * t.head_dim()) as u64;
-        let attn_per_layer = if is_deepseek_mla {
-            // MLA projections: q_a (H->1536), q_b (1536->H_q*192), kv_a (H->576), kv_b (512->H_q*256), o_proj (H_q*128->H)
-            let nh = t.num_attention_heads as u64;
-            h * 1536 + 1536 * nh * 192 + h * 576 + 512 * nh * 256 + nh * 128 * h
-        } else {
-            h * q_dim + 2 * h * kv_dim + q_dim * h
-        };
-
-        let is_moe = t.num_experts.is_some_and(|e| e > 1);
-        let num_experts = t.num_experts.unwrap_or(0);
-        let top_k = t.num_experts_per_tok.unwrap_or(0);
-        let expert_inter = t.moe_intermediate_size.or(t.intermediate_size).unwrap_or(0);
-
-        let (
-            num_moe_layers,
-            routed_per_layer,
-            has_shared_expert,
-            shared_inter,
-            shared_per_layer,
-            dense_params,
-        ) = if is_deepseek_mla && is_moe {
-            // DeepSeek-V3 / R1: first 3 dense FFN layers + remaining MoE layers with 1 shared expert.
-            let dense_layers = 3usize.min(layers);
-            let moe_layers = layers.saturating_sub(dense_layers);
-            let expert_params = 3 * (num_experts as u64) * h * (expert_inter as u64);
-            let shared_params = 3 * h * (expert_inter as u64);
-            let gate_params = h * (num_experts as u64);
-            let dense_inter = t.intermediate_size.unwrap_or(t.hidden_size * 4) as u64;
-            let total_dense = (layers as u64) * attn_per_layer
-                + (dense_layers as u64) * (3 * h * dense_inter)
-                + (moe_layers as u64) * (shared_params + gate_params);
-            (
-                moe_layers,
-                expert_params,
-                true,
-                expert_inter,
-                shared_params,
-                total_dense,
-            )
-        } else if is_moe {
-            let expert_params = 3 * (num_experts as u64) * h * (expert_inter as u64);
-            let gate_params = h * (num_experts as u64);
-            let total_dense = (layers as u64) * (attn_per_layer + gate_params);
-            (layers, expert_params, false, 0, 0, total_dense)
-        } else {
-            let dense_inter = t.intermediate_size.unwrap_or(t.hidden_size * 4) as u64;
-            let total_dense = (layers as u64) * (attn_per_layer + 3 * h * dense_inter);
-            (0, 0, false, 0, 0, total_dense)
-        };
-
-        let vocab_h = (t.vocab_size as u64) * h;
-        // DeepSeek MLA compresses per-layer KV cache to (kv_lora_rank=512 + qk_rope_head_dim=64) = 576 elems
-        // (represented as 1 KV head * 288 head_dim so 2 * kv_heads * head_dim == 576).
-        let (eff_kv_heads, eff_head_dim) = if is_deepseek_mla {
-            (1, 288)
-        } else {
-            (t.kv_heads(), t.head_dim())
-        };
-        let effective_attn_window = if is_gemma3 { Some(1024) } else { None };
-
-        Self {
-            model_name: if t.model_type.is_empty() {
-                format!("{}-{}L", arch.label(), layers)
-            } else {
-                format!("{}-{}L-h{}", t.model_type, layers, t.hidden_size)
-            },
-            arch_label: arch.label().to_owned(),
-            hidden_size: t.hidden_size,
-            vocab_size: t.vocab_size,
+            model_name: "fallback".to_owned(),
+            arch_label: cfg.arch().label().to_owned(),
+            hidden_size: hidden,
+            vocab_size: vocab,
             num_layers: layers,
             layer_visits: layers,
-            num_moe_layers,
-            num_experts,
-            num_experts_per_tok: top_k,
-            expert_intermediate_size: if is_moe { expert_inter } else { 0 },
-            has_shared_expert,
-            shared_expert_intermediate_size: shared_inter,
-            num_full_attn_layers: layers,
-            num_linear_attn_layers: 0,
-            kv_heads: eff_kv_heads,
-            head_dim: eff_head_dim,
-            effective_attn_window,
-            routed_expert_params_per_layer: routed_per_layer,
-            dense_params,
-            active_dense_params_per_tok: dense_params,
-            shared_expert_params_per_layer: shared_per_layer,
-            lm_head_params: vocab_h,
-            embed_params: if t.tie_word_embeddings { 0 } else { vocab_h },
-            has_ple: false,
-            ple_table_gib: 0.0,
-            has_mtp: false,
-            mtp_extra_vram_gib: 0.0,
-            has_indexer: false,
-            indexer_elems_per_pos: 0,
-            recurrent_state_elems_per_stream: 0,
-            max_position_embeddings: t.max_position_embeddings,
-            activation_arena_bytes: 8 * 1024 * 1024,
-        }
-    }
-
-    fn from_inkling2_config(t: &TextConfig) -> Self {
-        let h = t.hidden_size as u64;
-        let layers = t.num_hidden_layers;
-        let visits = t.layer_visits();
-        let q_dim = (t.num_attention_heads * t.head_dim) as u64;
-        let kv_dim = (t.num_key_value_heads * t.head_dim) as u64;
-        let attn_per_layer = h * q_dim + 2 * h * kv_dim + q_dim * h;
-        let gate_router_per_layer = h * (t.n_routed_experts as u64);
-        let routed_per_layer = 3 * (t.n_routed_experts as u64) * h * (t.intermediate_size as u64);
-
-        let dense_per_layer = attn_per_layer + gate_router_per_layer;
-        let dense_params = (layers as u64) * dense_per_layer;
-        let active_dense_params_per_tok = (visits as u64) * dense_per_layer;
-        let vocab_h = (t.vocab_size as u64) * h;
-
-        let conv_state_elems = layers * t.hidden_size * t.sconv_kernel_size.saturating_sub(1);
-
-        Self {
-            model_name: format!("inkling2-{layers}L-{visits}visits"),
-            arch_label: ModelArch::Inkling2.label().to_owned(),
-            hidden_size: t.hidden_size,
-            vocab_size: t.vocab_size,
-            num_layers: layers,
-            layer_visits: visits,
-            num_moe_layers: layers,
-            num_experts: t.n_routed_experts,
-            num_experts_per_tok: t.num_experts_per_tok,
-            expert_intermediate_size: t.intermediate_size,
+            num_moe_layers: 0,
+            num_experts: 0,
+            num_experts_per_tok: 0,
+            expert_intermediate_size: 0,
             has_shared_expert: false,
             shared_expert_intermediate_size: 0,
-            num_full_attn_layers: visits,
+            num_full_attn_layers: layers,
             num_linear_attn_layers: 0,
-            kv_heads: t.num_key_value_heads,
-            head_dim: t.head_dim,
-            effective_attn_window: Some(t.sliding_window_size),
-            routed_expert_params_per_layer: routed_per_layer,
-            dense_params,
-            active_dense_params_per_tok,
+            kv_heads: 1,
+            head_dim: 128,
+            effective_attn_window: None,
+            routed_expert_params_per_layer: 0,
+            dense_params: 0,
+            active_dense_params_per_tok: 0,
             shared_expert_params_per_layer: 0,
             lm_head_params: vocab_h,
             embed_params: vocab_h,
@@ -506,9 +326,9 @@ impl ModelMemoryProfile {
             mtp_extra_vram_gib: 0.0,
             has_indexer: false,
             indexer_elems_per_pos: 0,
-            recurrent_state_elems_per_stream: conv_state_elems,
-            max_position_embeddings: t.model_max_length,
-            activation_arena_bytes: 12 * 1024 * 1024,
+            recurrent_state_elems_per_stream: 0,
+            max_position_embeddings: 131_072,
+            activation_arena_bytes: 8 * 1024 * 1024,
         }
     }
 
@@ -670,6 +490,7 @@ impl ModelMemoryProfile {
         let mut embed_params = 0u64;
         let mut lm_head_params = 0u64;
         let mut recurrent_state_elems = 0usize;
+        let mut kv_cache_count = 0usize;
 
         for desc in &graph.tensors {
             match desc.kind {
@@ -688,6 +509,9 @@ impl ModelMemoryProfile {
                 BufferKind::RecurrentState => {
                     recurrent_state_elems =
                         recurrent_state_elems.saturating_add(desc.shape.numel(1, 1));
+                }
+                BufferKind::KvCache => {
+                    kv_cache_count += 1;
                 }
                 _ => {}
             }
@@ -748,7 +572,9 @@ impl ModelMemoryProfile {
             expert_intermediate_size: expert_inter,
             has_shared_expert: shared_per_layer > 0,
             shared_expert_intermediate_size: shared_inter,
-            num_full_attn_layers: if full_attn_layers_seen.is_empty() {
+            num_full_attn_layers: if kv_cache_count > 0 {
+                kv_cache_count
+            } else if full_attn_layers_seen.is_empty() {
                 full_attn_nodes
             } else {
                 full_attn_layers_seen.len()
@@ -3050,6 +2876,108 @@ mod tests {
             assert!(
                 res.feasible_count > 0,
                 "expected feasible plan for {preset} on rtx5080"
+            );
+        }
+    }
+
+    #[test]
+    fn unified_graph_and_config_memory_profiles_match_across_models() {
+        let muse_glimmer = ModelConfig::Transformer(
+            ModelArch::Other,
+            Box::new(TransformerConfig {
+                model_type: "muse_glimmer".to_owned(),
+                hidden_size: 6656,
+                num_hidden_layers: 48,
+                vocab_size: 131_072,
+                num_attention_heads: 32,
+                num_key_value_heads: Some(2),
+                head_dim: Some(128),
+                intermediate_size: Some(17_920),
+                moe_intermediate_size: None,
+                num_experts: None,
+                num_experts_per_tok: None,
+                max_position_embeddings: 131_072,
+                rms_norm_eps: 1e-6,
+                rope_theta: 1_000_000.0,
+                tie_word_embeddings: false,
+            }),
+        );
+        let cases: Vec<(&str, ModelConfig)> = vec![
+            (
+                "qwen4-35b-a3b",
+                model_config_preset("qwen4-35b-a3b").unwrap(),
+            ),
+            ("qwen27b", model_config_preset("qwen27b").unwrap()),
+            (
+                "inkling2-mini",
+                model_config_preset("inkling2-mini").unwrap(),
+            ),
+            ("llama3-8b", model_config_preset("llama3-8b").unwrap()),
+            ("deepseek-v3", model_config_preset("deepseek-v3").unwrap()),
+            ("muse-glimmer-1.5", muse_glimmer),
+        ];
+
+        for (label, cfg) in cases {
+            let graph =
+                build_model_graph(&cfg, &GraphBuildOptions::for_model(&cfg)).expect("build graph");
+            let from_g = ModelMemoryProfile::from_graph(&graph, 1, 1).expect("from_graph");
+            let from_c = ModelMemoryProfile::from_config(&cfg);
+            assert_eq!(
+                from_g.hidden_size, from_c.hidden_size,
+                "{label}: hidden_size"
+            );
+            assert_eq!(from_g.vocab_size, from_c.vocab_size, "{label}: vocab_size");
+            assert_eq!(from_g.num_layers, from_c.num_layers, "{label}: num_layers");
+            assert_eq!(
+                from_g.layer_visits, from_c.layer_visits,
+                "{label}: layer_visits"
+            );
+            assert_eq!(
+                from_g.num_moe_layers, from_c.num_moe_layers,
+                "{label}: num_moe_layers"
+            );
+            assert_eq!(
+                from_g.num_experts, from_c.num_experts,
+                "{label}: num_experts"
+            );
+            assert_eq!(
+                from_g.num_full_attn_layers, from_c.num_full_attn_layers,
+                "{label}: num_full_attn_layers"
+            );
+            assert_eq!(
+                from_g.num_linear_attn_layers, from_c.num_linear_attn_layers,
+                "{label}: num_linear_attn_layers"
+            );
+            assert_eq!(from_g.kv_heads, from_c.kv_heads, "{label}: kv_heads");
+            assert_eq!(from_g.head_dim, from_c.head_dim, "{label}: head_dim");
+            assert_eq!(
+                from_g.routed_expert_params_per_layer, from_c.routed_expert_params_per_layer,
+                "{label}: routed_expert_params_per_layer"
+            );
+            assert_eq!(
+                from_g.dense_params, from_c.dense_params,
+                "{label}: dense_params"
+            );
+            assert_eq!(
+                from_g.active_dense_params_per_tok, from_c.active_dense_params_per_tok,
+                "{label}: active_dense_params_per_tok"
+            );
+            assert_eq!(
+                from_g.shared_expert_params_per_layer, from_c.shared_expert_params_per_layer,
+                "{label}: shared_expert_params_per_layer"
+            );
+            assert_eq!(
+                from_g.lm_head_params, from_c.lm_head_params,
+                "{label}: lm_head_params"
+            );
+            assert_eq!(
+                from_g.embed_params, from_c.embed_params,
+                "{label}: embed_params"
+            );
+            assert_eq!(
+                from_g.total_params(),
+                from_c.total_params(),
+                "{label}: total_params"
             );
         }
     }

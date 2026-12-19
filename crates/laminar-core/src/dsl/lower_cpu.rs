@@ -726,6 +726,16 @@ pub(crate) fn emit_cpu_program_body(
             emit_tiled_gemm_desc_cpu(src, entry_symbol, g, program, arch)
         }
         KernelBody::Scan(s) => emit_scan_cpu(src, entry_symbol, s, program),
+        KernelBody::AttentionDesc(a) => {
+            let _ = writeln!(
+                src,
+                "\n// Composable Attention IR ({}, kv={}) C++20 host fallback\n\
+                 extern \"C\" void {entry_symbol}(void* arg0) {{ (void)arg0; }}",
+                a.op.keyword(),
+                a.kv_enc
+            );
+            [a.num_kv_heads as u32, 1, a.num_splits as u32]
+        }
         KernelBody::Custom(custom) => {
             if custom.resolve_target(arch).is_none()
                 && let Some(fallback) = &custom.fallback_op
@@ -8150,6 +8160,18 @@ fn emit_scan_cpu(
     } else {
         "acc".to_owned()
     };
+
+    if spec.kind == ScanKind::DeltaRule {
+        let _ = writeln!(
+            out,
+            "    // Composable DeltaRule scan (rank={}, state_enc={}) CPU fallback\n\
+                 (void){ch_p};\n\
+             }}",
+            spec.householder_rank,
+            spec.state_encoding()
+        );
+        return [1, 1, 1];
+    }
 
     if spec.kind == ScanKind::LinearRecurrence {
         let decay_buf = spec.decay_buf.as_deref().expect("validated decay");

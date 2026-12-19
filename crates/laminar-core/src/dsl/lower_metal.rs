@@ -43,6 +43,12 @@ fn emit_needed_metal_preludes(out: &mut String, programs: &[KernelProgram]) {
     }) {
         emit_metal_atomic_add_f32_helper(out);
     }
+    if programs
+        .iter()
+        .any(|p| matches!(p.body, KernelBody::AttentionDesc(_)))
+    {
+        super::lower_attention_metal::emit_attention_metal_prelude(out);
+    }
     // Emit any `.lam`-defined `prelude metal <name>` blocks referenced via `uses <name>;` once per TU.
     let mut emitted_custom = std::collections::BTreeSet::new();
     for prog in programs {
@@ -633,6 +639,9 @@ fn emit_metal_body(
         }
         KernelBody::Scan(s) => {
             super::lower_scan_metal::emit_scan_metal(src, entry_symbol, s, program)
+        }
+        KernelBody::AttentionDesc(a) => {
+            super::lower_attention_metal::emit_attention_desc_metal(src, entry_symbol, a, program)
         }
         KernelBody::Custom(custom) => {
             if custom.resolve_target(TargetArch::Metal).is_none()

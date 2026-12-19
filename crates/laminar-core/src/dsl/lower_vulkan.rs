@@ -367,6 +367,18 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
         KernelBody::Contract(c) => emit_contract_vulkan(&mut src, c, program),
         KernelBody::TiledGemmDesc(g) => emit_tiled_gemm_desc_vulkan(&mut src, g, program),
         KernelBody::Scan(s) => emit_scan_vulkan(&mut src, s, program),
+        KernelBody::AttentionDesc(a) => {
+            let _ = writeln!(
+                src,
+                "// Composable Attention IR ({}, kv={}) Vulkan compute stub\n\
+                 layout(local_size_x = {}, local_size_y = 1, local_size_z = 1) in;\n\
+                 void main() {{}}",
+                a.op.keyword(),
+                a.kv_enc,
+                sched.block_threads.max(1)
+            );
+            [a.num_kv_heads as u32, 1, a.num_splits as u32]
+        }
         KernelBody::Custom(custom) => {
             if custom.resolve_target(TargetArch::VulkanCoopMat).is_none()
                 && let Some(fallback) = &custom.fallback_op

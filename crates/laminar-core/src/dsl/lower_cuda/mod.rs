@@ -83,6 +83,10 @@ fn program_uses_marker(program: &KernelProgram, marker: &str) -> bool {
     })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Lazily emits every referenced CUDA prelude once per translation unit."
+)]
 fn emit_needed_preludes(out: &mut String, programs: &[KernelProgram]) {
     if programs
         .iter()
@@ -152,6 +156,13 @@ fn emit_needed_preludes(out: &mut String, programs: &[KernelProgram]) {
     if uses_qsa {
         out.push('\n');
         out.push_str(QWEN4_QSA_PRELUDE);
+    }
+
+    if programs
+        .iter()
+        .any(|p| matches!(p.body, KernelBody::AttentionDesc(_)))
+    {
+        super::lower_attention_cuda::emit_attention_cuda_prelude(out);
     }
 
     // Emit any `.lam`-defined `prelude cuda <name>` blocks referenced via `uses <name>;` once per TU.
@@ -943,6 +954,15 @@ fn emit_cuda_body(
             src,
             entry_symbol,
             s,
+            program,
+            arch,
+            is_sm89,
+            pdl_enabled,
+        ),
+        KernelBody::AttentionDesc(a) => super::lower_attention_cuda::emit_attention_desc_cuda(
+            src,
+            entry_symbol,
+            a,
             program,
             arch,
             is_sm89,

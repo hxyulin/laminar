@@ -126,6 +126,23 @@ impl KernelBuilder {
         }
     }
 
+    /// Starts a composable [`crate::dsl::AttentionSpec`] attention kernel with a smart default schedule.
+    #[must_use]
+    pub fn attention_desc(name: impl Into<String>, spec: crate::dsl::AttentionSpec) -> Self {
+        let schedule = spec.default_schedule();
+        Self {
+            program: KernelProgram {
+                name: name.into(),
+                description: String::new(),
+                entry_symbol: None,
+                body: KernelBody::AttentionDesc(spec),
+                schedule,
+                epilogue: Vec::new(),
+                tune_space: None,
+            },
+        }
+    }
+
     /// Starts a quantized decode GEMV kernel (`y = W @ x`, `[m, k]`).
     #[must_use]
     pub fn quant_gemv(

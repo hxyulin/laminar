@@ -1668,6 +1668,30 @@ fn workload_for_body(
                 extra_reduce_us: 0.0,
             }
         }
+        KernelBody::AttentionDesc(a) => {
+            let kv_len = ctx.kv_len.max(1) as u64;
+            let d = a.head_dim as u64;
+            let qh = a.num_q_heads as u64;
+            let kvh = a.num_kv_heads as u64;
+            let splits = a.num_splits.max(1) as u64;
+            let kv_bytes = kvh
+                .saturating_mul(kv_len)
+                .saturating_mul(a.kv_enc.payload_row_bytes(a.head_dim) as u64)
+                .saturating_mul(2);
+            let q_bytes = qh.saturating_mul(d).saturating_mul(2);
+            let flops = qh
+                .saturating_mul(kv_len)
+                .saturating_mul(d)
+                .saturating_mul(4);
+            BodyWorkload {
+                grid_dims: [kvh as u32, 1, splits as u32],
+                bytes_read: kv_bytes.saturating_add(q_bytes).max(64),
+                bytes_written: q_bytes.max(64),
+                flops: flops.max(64),
+                est_regs: schedule.occupancy.max_registers.unwrap_or(96),
+                extra_reduce_us: 0.0,
+            }
+        }
         KernelBody::Custom(custom) => {
             let gx = custom.grid_expr[0].max(1);
             let gy = custom.grid_expr[1].max(1);
@@ -2319,6 +2343,13 @@ fn generate_default_points(
         }
         KernelBody::Scan(_) => {
             for &threads in &[128_i64, 256, 512] {
+                let mut pt = BTreeMap::new();
+                pt.insert("threads".to_owned(), TuneValue::Int(threads));
+                points.push(pt);
+            }
+        }
+        KernelBody::AttentionDesc(_) => {
+            for &threads in &[64_i64, 128] {
                 let mut pt = BTreeMap::new();
                 pt.insert("threads".to_owned(), TuneValue::Int(threads));
                 points.push(pt);

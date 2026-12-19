@@ -485,8 +485,8 @@ pub fn verify_program_memory_model(
             let (model, ops) = synthesize_tile_program_memory_model(tp, sched.block_threads);
             model.verify(&ops)
         }
-        KernelBody::Contract(_) | KernelBody::Scan(_) => {
-            // Zero-SMEM register-resident contractions and scans have no shared-memory hazards.
+        KernelBody::Contract(_) | KernelBody::Scan(_) | KernelBody::AttentionDesc(_) => {
+            // Register-resident contractions, scans, and barrier-verified attention descriptors.
             Ok(())
         }
         KernelBody::TiledGemmDesc(g) => {

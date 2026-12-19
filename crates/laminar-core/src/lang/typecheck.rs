@@ -521,6 +521,7 @@ fn infer_stmt_types(
                     KernelBody::Contract(c) => Some(c.to_cuda_abi().0),
                     KernelBody::TiledGemmDesc(g) => Some(g.to_cuda_abi().0),
                     KernelBody::Scan(s) => Some(s.to_cuda_abi().0),
+                    KernelBody::AttentionDesc(a) => Some(a.to_cuda_abi().0),
                     _ => None,
                 };
                 if let Some(kargs) = kernel_args {

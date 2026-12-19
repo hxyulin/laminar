@@ -493,6 +493,10 @@ impl GpuParityOracle {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Infers writable buffer roles and quantization metadata across all KernelBody variants."
+    )]
     fn infer_ptr_specs(
         parsed: &[ParsedKernelParam],
         prog: &KernelProgram,
@@ -570,6 +574,16 @@ impl GpuParityOracle {
                     laminar_core::dsl::TileParam::Buffer {
                         name, read_only, ..
                     } if !*read_only => Some(name.clone()),
+                    _ => None,
+                })
+                .collect(),
+            KernelBody::AttentionDesc(a) => a
+                .full_cuda_params()
+                .into_iter()
+                .filter_map(|p| match p {
+                    laminar_core::dsl::TileParam::Buffer {
+                        name, read_only, ..
+                    } if !read_only => Some(name),
                     _ => None,
                 })
                 .collect(),
@@ -834,6 +848,14 @@ fn resolve_scalar_usize(program: &KernelProgram, ctx: CostContext, param_name: &
             "rows" => sc.nominal_rows.max(1),
             "batch" => ctx.batch.max(1),
             "w" | "window" => 4,
+            _ => 1,
+        },
+        KernelBody::AttentionDesc(a) => match lower.as_str() {
+            "head_dim" => a.head_dim,
+            "n_q" | "n_heads" => a.num_q_heads,
+            "n_kv" => a.num_kv_heads,
+            "n_splits" => a.num_splits.max(1),
+            "batch" | "n_toks" | "num_tokens" => ctx.batch.max(1),
             _ => 1,
         },
         KernelBody::SwiGluFused {

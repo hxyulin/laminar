@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     dsl::{
         EmittedKernelSource,
+        attention_ir::AttentionSpec,
         contract_ir::ContractSpec,
         epilogue::EpilogueOp,
         ext::CustomKernelOp,
@@ -820,6 +821,10 @@ pub enum KernelBody {
     /// Composable Causal / Dilated Conv1D & Linear-Recurrence Scan IR with exact C ABI preservation
     /// and shared [`crate::dsl::tile_ir::TileExpr`] epilogue DAG.
     Scan(ScanSpec),
+    /// Composable Attention IR (`QkNormKvAppend`, `GqaAttn`, `GqaSplitk`, `SplitkReduce`,
+    /// `DsaKvAppend`, `MqaAttn`) lowering to zero-spill CUDA Tensor Core FlashDecoding and
+    /// Apple Metal 4.0 Neural Accelerator / MSL 3.1 kernels.
+    AttentionDesc(AttentionSpec),
     /// Open extension operator carrying typed per-backend inline intrinsics while inheriting
     /// all DSL safety contracts (PDL `__restrict__` hygiene, `__launch_bounds__`, validation).
     Custom(CustomKernelOp),
@@ -868,6 +873,7 @@ impl KernelBody {
             Self::Contract(_) => "contract",
             Self::TiledGemmDesc(_) => "tiled_gemm_desc",
             Self::Scan(_) => "scan",
+            Self::AttentionDesc(_) => "attention_desc",
             Self::Custom(_) => "custom",
         }
     }
@@ -913,6 +919,7 @@ impl KernelBody {
             Self::Contract(c) => c.weight_enc,
             Self::TiledGemmDesc(g) => g.weight_enc,
             Self::Scan(s) => s.primary_encoding(),
+            Self::AttentionDesc(a) => a.primary_encoding(),
             Self::Custom(custom) => custom.primary_encoding(),
         }
     }
@@ -1030,6 +1037,9 @@ impl KernelProgram {
             }
             KernelBody::Scan(s) => {
                 out.extend(s.read_only_param_names());
+            }
+            KernelBody::AttentionDesc(a) => {
+                out.extend(a.read_only_param_names());
             }
             KernelBody::Custom(custom) => {
                 for arg in &custom.args {

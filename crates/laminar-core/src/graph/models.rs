@@ -161,9 +161,16 @@ pub fn build_transformer_graph(
     let q_dim = q_heads * head_dim;
     let kv_dim = kv_heads * head_dim;
     let is_gemma = cfg.model_type.starts_with("gemma");
+    let is_gemma3 = cfg.model_type.contains("gemma3");
+    let is_deepseek_mla = cfg.model_type.contains("deepseek");
     let one_plus_weight = is_gemma;
     let is_moe =
         cfg.num_experts.is_some_and(|e| e > 0) && cfg.num_experts_per_tok.is_some_and(|k| k > 0);
+    let deepseek_dense_layers = if is_deepseek_mla && is_moe {
+        3usize.min(cfg.num_hidden_layers)
+    } else {
+        0
+    };
     let graph_name = if cfg.model_type.is_empty() {
         "transformer".to_owned()
     } else {
@@ -220,99 +227,186 @@ pub fn build_transformer_graph(
             &format!("layers.{layer}.attn_quant"),
         );
 
-        let q = emit_linear(
-            &mut graph,
-            norm1_in,
-            hidden,
-            q_dim,
-            opts.weight_dtype,
-            opts.act_dtype,
-            Some(layer),
-            &format!("layers.{layer}.self_attn.q_proj"),
-            &format!("model.layers.{layer}.self_attn.q_proj.weight"),
-        );
-        let k = emit_linear(
-            &mut graph,
-            norm1_in,
-            hidden,
-            kv_dim,
-            opts.weight_dtype,
-            opts.act_dtype,
-            Some(layer),
-            &format!("layers.{layer}.self_attn.k_proj"),
-            &format!("model.layers.{layer}.self_attn.k_proj.weight"),
-        );
-        let v = emit_linear(
-            &mut graph,
-            norm1_in,
-            hidden,
-            kv_dim,
-            opts.weight_dtype,
-            opts.act_dtype,
-            Some(layer),
-            &format!("layers.{layer}.self_attn.v_proj"),
-            &format!("model.layers.{layer}.self_attn.v_proj.weight"),
-        );
+        let attn_ctx = if is_deepseek_mla {
+            // DeepSeek MLA projections: q_a (H->1536), q_b (1536->H_q*192),
+            // kv_a (H->576), kv_b (512->H_q*256), compressed latent KV cache (1 head x 288 -> 576 elems).
+            let q_a = emit_linear(
+                &mut graph,
+                norm1_in,
+                hidden,
+                1536,
+                opts.weight_dtype,
+                opts.act_dtype,
+                Some(layer),
+                &format!("layers.{layer}.self_attn.q_a_proj"),
+                &format!("model.layers.{layer}.self_attn.q_a_proj.weight"),
+            );
+            let q_b = emit_linear(
+                &mut graph,
+                q_a,
+                1536,
+                q_heads * 192,
+                opts.weight_dtype,
+                opts.act_dtype,
+                Some(layer),
+                &format!("layers.{layer}.self_attn.q_b_proj"),
+                &format!("model.layers.{layer}.self_attn.q_b_proj.weight"),
+            );
+            let kv_a = emit_linear(
+                &mut graph,
+                norm1_in,
+                hidden,
+                576,
+                opts.weight_dtype,
+                opts.act_dtype,
+                Some(layer),
+                &format!("layers.{layer}.self_attn.kv_a_proj"),
+                &format!("model.layers.{layer}.self_attn.kv_a_proj.weight"),
+            );
+            let kv_b = emit_linear(
+                &mut graph,
+                kv_a,
+                512,
+                q_heads * 256,
+                opts.weight_dtype,
+                opts.act_dtype,
+                Some(layer),
+                &format!("layers.{layer}.self_attn.kv_b_proj"),
+                &format!("model.layers.{layer}.self_attn.kv_b_proj.weight"),
+            );
+            let kv_cache = graph.add_kv_cache(
+                format!("layers.{layer}.self_attn.kv_cache"),
+                opts.kv_dtype,
+                Shape::new(vec![
+                    Dim::Batch,
+                    Dim::Const(2),
+                    Dim::Const(1),
+                    Dim::Const(opts.kv_cache_len),
+                    Dim::Const(288),
+                ]),
+            );
+            let ctx = graph.add_activation(
+                format!("layers.{layer}.self_attn.ctx"),
+                opts.act_dtype,
+                Shape::tokens(q_heads * 128),
+            );
+            graph.add_node(
+                OpKind::Sdpa {
+                    num_q_heads: q_heads,
+                    num_kv_heads: 1,
+                    head_dim: 288,
+                    causal: true,
+                    sliding_window: None,
+                    kv_dtype: opts.kv_dtype,
+                    varlen: false,
+                },
+                vec![q_b, kv_b, kv_a, kv_cache],
+                vec![ctx],
+                Some(layer),
+                format!("layers.{layer}.self_attn.mla_sdpa"),
+            );
+            ctx
+        } else {
+            let q = emit_linear(
+                &mut graph,
+                norm1_in,
+                hidden,
+                q_dim,
+                opts.weight_dtype,
+                opts.act_dtype,
+                Some(layer),
+                &format!("layers.{layer}.self_attn.q_proj"),
+                &format!("model.layers.{layer}.self_attn.q_proj.weight"),
+            );
+            let k = emit_linear(
+                &mut graph,
+                norm1_in,
+                hidden,
+                kv_dim,
+                opts.weight_dtype,
+                opts.act_dtype,
+                Some(layer),
+                &format!("layers.{layer}.self_attn.k_proj"),
+                &format!("model.layers.{layer}.self_attn.k_proj.weight"),
+            );
+            let v = emit_linear(
+                &mut graph,
+                norm1_in,
+                hidden,
+                kv_dim,
+                opts.weight_dtype,
+                opts.act_dtype,
+                Some(layer),
+                &format!("layers.{layer}.self_attn.v_proj"),
+                &format!("model.layers.{layer}.self_attn.v_proj.weight"),
+            );
 
-        let q_rot = graph.add_activation(
-            format!("layers.{layer}.self_attn.q_rot"),
-            opts.act_dtype,
-            Shape::tokens(q_dim),
-        );
-        let k_rot = graph.add_activation(
-            format!("layers.{layer}.self_attn.k_rot"),
-            opts.act_dtype,
-            Shape::tokens(kv_dim),
-        );
-        graph.add_node(
-            OpKind::Rope {
-                head_dim,
-                rope_theta: cfg.rope_theta,
-                partial_rotary_dim: None,
-                mrope: false,
-            },
-            vec![q, k],
-            vec![q_rot, k_rot],
-            Some(layer),
-            format!("layers.{layer}.self_attn.rope"),
-        );
+            let q_rot = graph.add_activation(
+                format!("layers.{layer}.self_attn.q_rot"),
+                opts.act_dtype,
+                Shape::tokens(q_dim),
+            );
+            let k_rot = graph.add_activation(
+                format!("layers.{layer}.self_attn.k_rot"),
+                opts.act_dtype,
+                Shape::tokens(kv_dim),
+            );
+            graph.add_node(
+                OpKind::Rope {
+                    head_dim,
+                    rope_theta: cfg.rope_theta,
+                    partial_rotary_dim: None,
+                    mrope: false,
+                },
+                vec![q, k],
+                vec![q_rot, k_rot],
+                Some(layer),
+                format!("layers.{layer}.self_attn.rope"),
+            );
 
-        let kv_cache = graph.add_kv_cache(
-            format!("layers.{layer}.self_attn.kv_cache"),
-            opts.kv_dtype,
-            Shape::new(vec![
-                Dim::Batch,
-                Dim::Const(2),
-                Dim::Const(kv_heads),
-                Dim::Const(opts.kv_cache_len),
-                Dim::Const(head_dim),
-            ]),
-        );
-        let attn_ctx = graph.add_activation(
-            format!("layers.{layer}.self_attn.ctx"),
-            opts.act_dtype,
-            Shape::tokens(q_dim),
-        );
-        graph.add_node(
-            OpKind::Sdpa {
-                num_q_heads: q_heads,
-                num_kv_heads: kv_heads,
-                head_dim,
-                causal: true,
-                sliding_window: None,
-                kv_dtype: opts.kv_dtype,
-                varlen: false,
-            },
-            vec![q_rot, k_rot, v, kv_cache],
-            vec![attn_ctx],
-            Some(layer),
-            format!("layers.{layer}.self_attn.sdpa"),
-        );
+            let kv_cache = graph.add_kv_cache(
+                format!("layers.{layer}.self_attn.kv_cache"),
+                opts.kv_dtype,
+                Shape::new(vec![
+                    Dim::Batch,
+                    Dim::Const(2),
+                    Dim::Const(kv_heads),
+                    Dim::Const(opts.kv_cache_len),
+                    Dim::Const(head_dim),
+                ]),
+            );
+            let ctx = graph.add_activation(
+                format!("layers.{layer}.self_attn.ctx"),
+                opts.act_dtype,
+                Shape::tokens(q_dim),
+            );
+            graph.add_node(
+                OpKind::Sdpa {
+                    num_q_heads: q_heads,
+                    num_kv_heads: kv_heads,
+                    head_dim,
+                    causal: true,
+                    sliding_window: is_gemma3.then_some(1024),
+                    kv_dtype: opts.kv_dtype,
+                    varlen: false,
+                },
+                vec![q_rot, k_rot, v, kv_cache],
+                vec![ctx],
+                Some(layer),
+                format!("layers.{layer}.self_attn.sdpa"),
+            );
+            ctx
+        };
 
+        let o_in_dim = if is_deepseek_mla {
+            q_heads * 128
+        } else {
+            q_dim
+        };
         let o_out = emit_linear(
             &mut graph,
             attn_ctx,
-            q_dim,
+            o_in_dim,
             hidden,
             opts.weight_dtype,
             opts.act_dtype,
@@ -360,7 +454,8 @@ pub fn build_transformer_graph(
             &format!("layers.{layer}.post_attention_layernorm"),
         );
 
-        let ffn_out = if is_moe {
+        let layer_is_moe = is_moe && layer >= deepseek_dense_layers;
+        let ffn_out = if layer_is_moe {
             let num_experts = cfg.num_experts.unwrap_or(0);
             let top_k = cfg.num_experts_per_tok.unwrap_or(0);
             let inter = cfg
@@ -376,7 +471,7 @@ pub fn build_transformer_graph(
                 Some(layer),
                 &format!("layers.{layer}.moe_quant"),
             );
-            emit_moe_block(
+            let routed = emit_moe_block(
                 &mut graph,
                 norm2,
                 norm2_in,
@@ -388,7 +483,65 @@ pub fn build_transformer_graph(
                 opts.expert_dtype,
                 opts.act_dtype,
                 layer,
-            )
+            );
+            if is_deepseek_mla {
+                let sh_gate = emit_linear(
+                    &mut graph,
+                    norm2,
+                    hidden,
+                    inter,
+                    opts.weight_dtype,
+                    opts.act_dtype,
+                    Some(layer),
+                    &format!("layers.{layer}.mlp.shared_expert.gate_proj"),
+                    &format!("model.layers.{layer}.mlp.shared_expert.gate_proj.weight"),
+                );
+                let sh_up = emit_linear(
+                    &mut graph,
+                    norm2,
+                    hidden,
+                    inter,
+                    opts.weight_dtype,
+                    opts.act_dtype,
+                    Some(layer),
+                    &format!("layers.{layer}.mlp.shared_expert.up_proj"),
+                    &format!("model.layers.{layer}.mlp.shared_expert.up_proj.weight"),
+                );
+                let sh_act = graph.add_activation(
+                    format!("layers.{layer}.mlp.shared_expert.swiglu"),
+                    opts.act_dtype,
+                    Shape::tokens(inter),
+                );
+                graph.add_node(
+                    OpKind::SiluMul,
+                    vec![sh_gate, sh_up],
+                    vec![sh_act],
+                    Some(layer),
+                    format!("layers.{layer}.mlp.shared_expert.silu_mul"),
+                );
+                let sh_down = emit_linear(
+                    &mut graph,
+                    sh_act,
+                    inter,
+                    hidden,
+                    opts.weight_dtype,
+                    opts.act_dtype,
+                    Some(layer),
+                    &format!("layers.{layer}.mlp.shared_expert.down_proj"),
+                    &format!("model.layers.{layer}.mlp.shared_expert.down_proj.weight"),
+                );
+                emit_add(
+                    &mut graph,
+                    routed,
+                    sh_down,
+                    hidden,
+                    opts.act_dtype,
+                    Some(layer),
+                    &format!("layers.{layer}.mlp.routed_plus_shared"),
+                )
+            } else {
+                routed
+            }
         } else {
             let inter = cfg.intermediate_size.unwrap_or(hidden * 4);
             let norm2_in = maybe_cast_quant(
@@ -530,6 +683,8 @@ pub fn build_qwen4_graph(
     let hidden = cfg.hidden_size;
     let hc_count = cfg.hc_count;
     let hc_hidden = cfg.hc_hidden_size();
+    let is_moe = cfg.num_experts > 0 && cfg.moe_intermediate_size > 0;
+    let has_hc = hc_count > 1 && cfg.hc_lowrank > 0;
 
     let mut g = ModelGraph::new("qwen4_moe");
     let token_ids = g.add_input("token_ids", DType::U32, Shape::new(vec![Dim::BatchSeq]));
@@ -552,15 +707,20 @@ pub fn build_qwen4_graph(
         "embed_tokens",
     );
 
-    // Expand residual stream into `hc_count` parallel Hyper-Connection lanes.
-    let mut hc_state = g.add_activation("hc.init", opts.act_dtype, Shape::tokens(hc_hidden));
-    g.add_node(
-        OpKind::ResidualMix { width: hc_count },
-        vec![embed_out],
-        vec![hc_state],
-        None,
-        "hc_expand",
-    );
+    // Expand residual stream into `hc_count` parallel Hyper-Connection lanes when HC is enabled.
+    let mut hc_state = if has_hc {
+        let s = g.add_activation("hc.init", opts.act_dtype, Shape::tokens(hc_hidden));
+        g.add_node(
+            OpKind::ResidualMix { width: hc_count },
+            vec![embed_out],
+            vec![s],
+            None,
+            "hc_expand",
+        );
+        s
+    } else {
+        embed_out
+    };
 
     for layer in 0..cfg.num_hidden_layers {
         // Optional Per-Layer N-gram Embedding (PLE) gated residual injection.
@@ -622,27 +782,32 @@ pub fn build_qwen4_graph(
             hc_state = next_hc;
         }
 
-        // Pre-attention Hyper-Connection mix -> single hidden stream.
-        let hc_attn_in_w = g.add_weight(
-            format!("layers.{layer}.hc_attn.in.weight"),
-            opts.act_dtype,
-            Shape::matrix(hc_count, cfg.hc_lowrank),
-            Some(format!(
-                "model.language_model.layers.{layer}.hc_attn.in.weight"
-            )),
-        );
-        let attn_in = g.add_activation(
-            format!("layers.{layer}.hc_attn.in"),
-            opts.act_dtype,
-            Shape::tokens(hidden),
-        );
-        g.add_node(
-            OpKind::ResidualMix { width: hc_count },
-            vec![hc_state, hc_attn_in_w],
-            vec![attn_in],
-            Some(layer),
-            format!("layers.{layer}.hc_attn.mix"),
-        );
+        // Pre-attention Hyper-Connection mix -> single hidden stream (identity when `!has_hc`).
+        let attn_in = if has_hc {
+            let hc_attn_in_w = g.add_weight(
+                format!("layers.{layer}.hc_attn.in.weight"),
+                opts.act_dtype,
+                Shape::matrix(hc_count * hidden, cfg.hc_lowrank),
+                Some(format!(
+                    "model.language_model.layers.{layer}.hc_attn.in.weight"
+                )),
+            );
+            let s = g.add_activation(
+                format!("layers.{layer}.hc_attn.in"),
+                opts.act_dtype,
+                Shape::tokens(hidden),
+            );
+            g.add_node(
+                OpKind::ResidualMix { width: hc_count },
+                vec![hc_state, hc_attn_in_w],
+                vec![s],
+                Some(layer),
+                format!("layers.{layer}.hc_attn.mix"),
+            );
+            s
+        } else {
+            hc_state
+        };
 
         let in_ln_w = g.add_weight(
             format!("layers.{layer}.input_layernorm.weight"),
@@ -688,6 +853,28 @@ pub fn build_qwen4_graph(
                     Some(layer),
                     &format!("layers.{layer}.linear_attn.in_proj_qkv"),
                     &format!("model.language_model.layers.{layer}.linear_attn.in_proj_qkv.weight"),
+                );
+                let z_proj = emit_linear(
+                    &mut g,
+                    norm1_in,
+                    hidden,
+                    val_dim,
+                    opts.weight_dtype,
+                    opts.act_dtype,
+                    Some(layer),
+                    &format!("layers.{layer}.linear_attn.in_proj_z"),
+                    &format!("model.language_model.layers.{layer}.linear_attn.in_proj_z.weight"),
+                );
+                let ba_proj = emit_linear(
+                    &mut g,
+                    norm1_in,
+                    hidden,
+                    2 * cfg.linear_num_value_heads,
+                    opts.weight_dtype,
+                    opts.act_dtype,
+                    Some(layer),
+                    &format!("layers.{layer}.linear_attn.in_proj_ba"),
+                    &format!("model.language_model.layers.{layer}.linear_attn.in_proj_ba.weight"),
                 );
                 let conv_w = g.add_weight(
                     format!("layers.{layer}.linear_attn.conv1d.weight"),
@@ -744,7 +931,7 @@ pub fn build_qwen4_graph(
                         head_dim: cfg.linear_value_head_dim,
                         state_dtype: DType::F16,
                     },
-                    vec![qkv_conv, rec_state],
+                    vec![qkv_conv, rec_state, z_proj, ba_proj],
                     vec![gdn_out],
                     Some(layer),
                     format!("layers.{layer}.linear_attn.gdn"),
@@ -764,11 +951,16 @@ pub fn build_qwen4_graph(
             Qwen4LayerType::FullAttention => {
                 let q_dim = cfg.num_attention_heads * cfg.head_dim;
                 let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+                let q_out_dim = if cfg.output_gate_type.is_some() {
+                    q_dim * 2
+                } else {
+                    q_dim
+                };
                 let q = emit_linear(
                     &mut g,
                     norm1_in,
                     hidden,
-                    q_dim,
+                    q_out_dim,
                     opts.weight_dtype,
                     opts.act_dtype,
                     Some(layer),
@@ -835,20 +1027,53 @@ pub fn build_qwen4_graph(
                     opts.act_dtype,
                     Shape::tokens(q_dim),
                 );
-                g.add_node(
-                    OpKind::Qsa {
-                        num_q_heads: cfg.num_attention_heads,
-                        num_kv_heads: cfg.num_key_value_heads,
-                        head_dim: cfg.head_dim,
-                        topk: cfg.indexer_budget,
-                        compress_ratio: cfg.indexer_compress_ratio,
-                        kv_dtype: opts.kv_dtype,
-                    },
-                    vec![q_rot, k_rot, v, kv_cache],
-                    vec![qsa_ctx],
-                    Some(layer),
-                    format!("layers.{layer}.self_attn.qsa"),
-                );
+                if cfg.indexer_n_heads > 0 {
+                    let idx_proj_dim =
+                        cfg.indexer_n_heads * cfg.indexer_head_dim + cfg.indexer_head_dim;
+                    let idx_proj = emit_linear(
+                        &mut g,
+                        norm1_in,
+                        hidden,
+                        idx_proj_dim,
+                        opts.weight_dtype,
+                        opts.act_dtype,
+                        Some(layer),
+                        &format!("layers.{layer}.self_attn.indexer_proj"),
+                        &format!(
+                            "model.language_model.layers.{layer}.self_attn.indexer_proj.weight"
+                        ),
+                    );
+                    g.add_node(
+                        OpKind::Qsa {
+                            num_q_heads: cfg.num_attention_heads,
+                            num_kv_heads: cfg.num_key_value_heads,
+                            head_dim: cfg.head_dim,
+                            topk: cfg.indexer_budget,
+                            compress_ratio: cfg.indexer_compress_ratio,
+                            kv_dtype: opts.kv_dtype,
+                        },
+                        vec![q_rot, k_rot, v, kv_cache, idx_proj],
+                        vec![qsa_ctx],
+                        Some(layer),
+                        format!("layers.{layer}.self_attn.qsa"),
+                    );
+                } else {
+                    g.add_node(
+                        OpKind::Sdpa {
+                            num_q_heads: cfg.num_attention_heads,
+                            num_kv_heads: cfg.num_key_value_heads,
+                            head_dim: cfg.head_dim,
+                            causal: true,
+                            sliding_window: None,
+                            kv_dtype: opts.kv_dtype,
+                            varlen: false,
+                        },
+                        vec![q_rot, k_rot, v, kv_cache],
+                        vec![qsa_ctx],
+                        Some(layer),
+                        format!("layers.{layer}.self_attn.sdpa"),
+                    );
+                }
                 emit_linear(
                     &mut g,
                     qsa_ctx,
@@ -873,50 +1098,67 @@ pub fn build_qwen4_graph(
             &format!("layers.{layer}.attn.all_reduce"),
         );
 
-        // Post-attention Hyper-Connection inject into 4-stream state.
-        let hc_attn_out_w = g.add_weight(
-            format!("layers.{layer}.hc_attn.out.weight"),
-            opts.act_dtype,
-            Shape::matrix(hc_count, hc_count),
-            Some(format!(
-                "model.language_model.layers.{layer}.hc_attn.out.weight"
-            )),
-        );
-        let hc_after_attn = g.add_activation(
-            format!("layers.{layer}.hc_attn.out"),
-            opts.act_dtype,
-            Shape::tokens(hc_hidden),
-        );
-        g.add_node(
-            OpKind::ResidualMix { width: hc_count },
-            vec![hc_state, attn_out, hc_attn_out_w],
-            vec![hc_after_attn],
-            Some(layer),
-            format!("layers.{layer}.hc_attn.inject"),
-        );
-        hc_state = hc_after_attn;
+        // Post-attention Hyper-Connection inject (or standard residual add when `!has_hc`).
+        hc_state = if has_hc {
+            let hc_attn_out_w = g.add_weight(
+                format!("layers.{layer}.hc_attn.out.weight"),
+                opts.act_dtype,
+                Shape::matrix(hc_count, hc_count),
+                Some(format!(
+                    "model.language_model.layers.{layer}.hc_attn.out.weight"
+                )),
+            );
+            let hc_after_attn = g.add_activation(
+                format!("layers.{layer}.hc_attn.out"),
+                opts.act_dtype,
+                Shape::tokens(hc_hidden),
+            );
+            g.add_node(
+                OpKind::ResidualMix { width: hc_count },
+                vec![hc_state, attn_out, hc_attn_out_w],
+                vec![hc_after_attn],
+                Some(layer),
+                format!("layers.{layer}.hc_attn.inject"),
+            );
+            hc_after_attn
+        } else {
+            emit_add(
+                &mut g,
+                hc_state,
+                attn_out,
+                hidden,
+                opts.act_dtype,
+                Some(layer),
+                &format!("layers.{layer}.attn_residual"),
+            )
+        };
 
         // Pre-MoE Hyper-Connection mix + RMSNorm.
-        let hc_moe_in_w = g.add_weight(
-            format!("layers.{layer}.hc_moe.in.weight"),
-            opts.act_dtype,
-            Shape::matrix(hc_count, cfg.hc_lowrank),
-            Some(format!(
-                "model.language_model.layers.{layer}.hc_moe.in.weight"
-            )),
-        );
-        let moe_in = g.add_activation(
-            format!("layers.{layer}.hc_moe.in"),
-            opts.act_dtype,
-            Shape::tokens(hidden),
-        );
-        g.add_node(
-            OpKind::ResidualMix { width: hc_count },
-            vec![hc_state, hc_moe_in_w],
-            vec![moe_in],
-            Some(layer),
-            format!("layers.{layer}.hc_moe.mix"),
-        );
+        let moe_in = if has_hc {
+            let hc_moe_in_w = g.add_weight(
+                format!("layers.{layer}.hc_moe.in.weight"),
+                opts.act_dtype,
+                Shape::matrix(hc_count * hidden, cfg.hc_lowrank),
+                Some(format!(
+                    "model.language_model.layers.{layer}.hc_moe.in.weight"
+                )),
+            );
+            let s = g.add_activation(
+                format!("layers.{layer}.hc_moe.in"),
+                opts.act_dtype,
+                Shape::tokens(hidden),
+            );
+            g.add_node(
+                OpKind::ResidualMix { width: hc_count },
+                vec![hc_state, hc_moe_in_w],
+                vec![s],
+                Some(layer),
+                format!("layers.{layer}.hc_moe.mix"),
+            );
+            s
+        } else {
+            hc_state
+        };
 
         let post_ln_w = g.add_weight(
             format!("layers.{layer}.post_attention_layernorm.weight"),
@@ -937,88 +1179,147 @@ pub fn build_qwen4_graph(
             Some(layer),
             &format!("layers.{layer}.post_attention_layernorm"),
         );
-        let norm2_q = maybe_cast_quant(
-            &mut g,
-            norm2,
-            hidden,
-            opts.expert_dtype,
-            opts.quantize_activations,
-            Some(layer),
-            &format!("layers.{layer}.moe_quant"),
-        );
 
-        // Routed MoE (`num_experts` top-`num_experts_per_tok`).
-        let routed_out = emit_moe_block(
-            &mut g,
-            norm2,
-            norm2_q,
-            hidden,
-            cfg.moe_intermediate_size,
-            cfg.num_experts,
-            cfg.num_experts_per_tok,
-            cfg.norm_topk_prob,
-            opts.expert_dtype,
-            opts.act_dtype,
-            layer,
-        );
-
-        // Shared dense SwiGLU expert.
         let sh_inter = cfg.shared_expert_intermediate_size;
-        let sh_gate = emit_linear(
-            &mut g,
-            norm2,
-            hidden,
-            sh_inter,
-            opts.weight_dtype,
-            opts.act_dtype,
-            Some(layer),
-            &format!("layers.{layer}.mlp.shared_expert.gate_proj"),
-            &format!("model.language_model.layers.{layer}.mlp.shared_expert.gate_proj.weight"),
-        );
-        let sh_up = emit_linear(
-            &mut g,
-            norm2,
-            hidden,
-            sh_inter,
-            opts.weight_dtype,
-            opts.act_dtype,
-            Some(layer),
-            &format!("layers.{layer}.mlp.shared_expert.up_proj"),
-            &format!("model.language_model.layers.{layer}.mlp.shared_expert.up_proj.weight"),
-        );
-        let sh_act = g.add_activation(
-            format!("layers.{layer}.mlp.shared_expert.swiglu"),
-            opts.act_dtype,
-            Shape::tokens(sh_inter),
-        );
-        g.add_node(
-            OpKind::SiluMul,
-            vec![sh_gate, sh_up],
-            vec![sh_act],
-            Some(layer),
-            format!("layers.{layer}.mlp.shared_expert.silu_mul"),
-        );
-        let sh_down = emit_linear(
-            &mut g,
-            sh_act,
-            sh_inter,
-            hidden,
-            opts.weight_dtype,
-            opts.act_dtype,
-            Some(layer),
-            &format!("layers.{layer}.mlp.shared_expert.down_proj"),
-            &format!("model.language_model.layers.{layer}.mlp.shared_expert.down_proj.weight"),
-        );
+        let moe_sum = if is_moe {
+            let norm2_q = maybe_cast_quant(
+                &mut g,
+                norm2,
+                hidden,
+                opts.expert_dtype,
+                opts.quantize_activations,
+                Some(layer),
+                &format!("layers.{layer}.moe_quant"),
+            );
 
-        let moe_sum = emit_add(
-            &mut g,
-            routed_out,
-            sh_down,
-            hidden,
-            opts.act_dtype,
-            Some(layer),
-            &format!("layers.{layer}.mlp.routed_plus_shared"),
-        );
+            // Routed MoE (`num_experts` top-`num_experts_per_tok`).
+            let routed_out = emit_moe_block(
+                &mut g,
+                norm2,
+                norm2_q,
+                hidden,
+                cfg.moe_intermediate_size,
+                cfg.num_experts,
+                cfg.num_experts_per_tok,
+                cfg.norm_topk_prob,
+                opts.expert_dtype,
+                opts.act_dtype,
+                layer,
+            );
+
+            // Shared dense SwiGLU expert.
+            let sh_gate = emit_linear(
+                &mut g,
+                norm2,
+                hidden,
+                sh_inter,
+                opts.weight_dtype,
+                opts.act_dtype,
+                Some(layer),
+                &format!("layers.{layer}.mlp.shared_expert.gate_proj"),
+                &format!("model.language_model.layers.{layer}.mlp.shared_expert.gate_proj.weight"),
+            );
+            let sh_up = emit_linear(
+                &mut g,
+                norm2,
+                hidden,
+                sh_inter,
+                opts.weight_dtype,
+                opts.act_dtype,
+                Some(layer),
+                &format!("layers.{layer}.mlp.shared_expert.up_proj"),
+                &format!("model.language_model.layers.{layer}.mlp.shared_expert.up_proj.weight"),
+            );
+            let sh_act = g.add_activation(
+                format!("layers.{layer}.mlp.shared_expert.swiglu"),
+                opts.act_dtype,
+                Shape::tokens(sh_inter),
+            );
+            g.add_node(
+                OpKind::SiluMul,
+                vec![sh_gate, sh_up],
+                vec![sh_act],
+                Some(layer),
+                format!("layers.{layer}.mlp.shared_expert.silu_mul"),
+            );
+            let sh_down = emit_linear(
+                &mut g,
+                sh_act,
+                sh_inter,
+                hidden,
+                opts.weight_dtype,
+                opts.act_dtype,
+                Some(layer),
+                &format!("layers.{layer}.mlp.shared_expert.down_proj"),
+                &format!("model.language_model.layers.{layer}.mlp.shared_expert.down_proj.weight"),
+            );
+
+            emit_add(
+                &mut g,
+                routed_out,
+                sh_down,
+                hidden,
+                opts.act_dtype,
+                Some(layer),
+                &format!("layers.{layer}.mlp.routed_plus_shared"),
+            )
+        } else {
+            // Dense hybrid FFN (e.g. Qwen 27B Dense Hybrid).
+            let norm2_q = maybe_cast_quant(
+                &mut g,
+                norm2,
+                hidden,
+                opts.weight_dtype,
+                opts.quantize_activations,
+                Some(layer),
+                &format!("layers.{layer}.mlp_quant"),
+            );
+            let gate = emit_linear(
+                &mut g,
+                norm2_q,
+                hidden,
+                sh_inter,
+                opts.weight_dtype,
+                opts.act_dtype,
+                Some(layer),
+                &format!("layers.{layer}.mlp.gate_proj"),
+                &format!("model.language_model.layers.{layer}.mlp.gate_proj.weight"),
+            );
+            let up = emit_linear(
+                &mut g,
+                norm2_q,
+                hidden,
+                sh_inter,
+                opts.weight_dtype,
+                opts.act_dtype,
+                Some(layer),
+                &format!("layers.{layer}.mlp.up_proj"),
+                &format!("model.language_model.layers.{layer}.mlp.up_proj.weight"),
+            );
+            let act = g.add_activation(
+                format!("layers.{layer}.mlp.swiglu"),
+                opts.act_dtype,
+                Shape::tokens(sh_inter),
+            );
+            g.add_node(
+                OpKind::SiluMul,
+                vec![gate, up],
+                vec![act],
+                Some(layer),
+                format!("layers.{layer}.mlp.silu_mul"),
+            );
+            emit_linear(
+                &mut g,
+                act,
+                sh_inter,
+                hidden,
+                opts.weight_dtype,
+                opts.act_dtype,
+                Some(layer),
+                &format!("layers.{layer}.mlp.down_proj"),
+                &format!("model.language_model.layers.{layer}.mlp.down_proj.weight"),
+            )
+        };
         let moe_sum = maybe_all_reduce(
             &mut g,
             moe_sum,
@@ -1029,38 +1330,55 @@ pub fn build_qwen4_graph(
             &format!("layers.{layer}.mlp.all_reduce"),
         );
 
-        let hc_moe_out_w = g.add_weight(
-            format!("layers.{layer}.hc_moe.out.weight"),
-            opts.act_dtype,
-            Shape::matrix(hc_count, hc_count),
-            Some(format!(
-                "model.language_model.layers.{layer}.hc_moe.out.weight"
-            )),
-        );
-        let hc_after_moe = g.add_activation(
-            format!("layers.{layer}.hc_moe.out"),
-            opts.act_dtype,
-            Shape::tokens(hc_hidden),
-        );
-        g.add_node(
-            OpKind::ResidualMix { width: hc_count },
-            vec![hc_state, moe_sum, hc_moe_out_w],
-            vec![hc_after_moe],
-            Some(layer),
-            format!("layers.{layer}.hc_moe.inject"),
-        );
-        hc_state = hc_after_moe;
+        hc_state = if has_hc {
+            let hc_moe_out_w = g.add_weight(
+                format!("layers.{layer}.hc_moe.out.weight"),
+                opts.act_dtype,
+                Shape::matrix(hc_count, hc_count),
+                Some(format!(
+                    "model.language_model.layers.{layer}.hc_moe.out.weight"
+                )),
+            );
+            let hc_after_moe = g.add_activation(
+                format!("layers.{layer}.hc_moe.out"),
+                opts.act_dtype,
+                Shape::tokens(hc_hidden),
+            );
+            g.add_node(
+                OpKind::ResidualMix { width: hc_count },
+                vec![hc_state, moe_sum, hc_moe_out_w],
+                vec![hc_after_moe],
+                Some(layer),
+                format!("layers.{layer}.hc_moe.inject"),
+            );
+            hc_after_moe
+        } else {
+            emit_add(
+                &mut g,
+                hc_state,
+                moe_sum,
+                hidden,
+                opts.act_dtype,
+                Some(layer),
+                &format!("layers.{layer}.mlp_residual"),
+            )
+        };
     }
 
     // Collapse Hyper-Connection lanes to a single hidden stream before final RMSNorm & LM head.
-    let final_h = g.add_activation("hc.collapse", opts.act_dtype, Shape::tokens(hidden));
-    g.add_node(
-        OpKind::ResidualMix { width: hc_count },
-        vec![hc_state],
-        vec![final_h],
-        None,
-        "hc_collapse",
-    );
+    let final_h = if has_hc {
+        let fh = g.add_activation("hc.collapse", opts.act_dtype, Shape::tokens(hidden));
+        g.add_node(
+            OpKind::ResidualMix { width: hc_count },
+            vec![hc_state],
+            vec![fh],
+            None,
+            "hc_collapse",
+        );
+        fh
+    } else {
+        hc_state
+    };
 
     emit_lm_head_and_output(
         &mut g,

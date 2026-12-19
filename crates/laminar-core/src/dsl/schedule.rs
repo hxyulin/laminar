@@ -621,9 +621,10 @@ impl TileSchedule {
             | KernelBody::H256QuantB256f { .. }
             | KernelBody::MoeRouter { .. }
             | KernelBody::ArgmaxPartials { .. }
-            | KernelBody::Contract(_)
-            | KernelBody::Scan(_) => 0,
+            | KernelBody::Contract(_) => 0,
+            KernelBody::Scan(s) => s.estimated_smem_bytes(),
             KernelBody::TiledGemmDesc(g) => g.estimated_smem_bytes(),
+            KernelBody::AttentionDesc(a) => a.estimated_smem_bytes(),
             KernelBody::Hint4XlGemm { .. } => 8192 + 512,
             KernelBody::Hint4XlMoe { is_down, .. } => {
                 if *is_down {
@@ -1454,6 +1455,11 @@ impl TileSchedule {
                 .estimated_smem_bytes_for_arch(arch)
                 .max(self.occupancy.max_dynamic_smem);
         }
+        if let KernelBody::AttentionDesc(a) = body {
+            return a
+                .estimated_smem_bytes_for_arch(arch)
+                .max(self.occupancy.max_dynamic_smem);
+        }
         self.estimate_smem_bytes(body)
     }
 
@@ -1876,6 +1882,9 @@ fn validate_body_structural(body: &KernelBody) -> anyhow::Result<()> {
         }
         KernelBody::Scan(scan) => {
             scan.validate()?;
+        }
+        KernelBody::AttentionDesc(attn) => {
+            attn.validate()?;
         }
         KernelBody::Custom(custom) => {
             custom.validate_structural()?;

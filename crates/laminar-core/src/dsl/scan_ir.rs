@@ -33,6 +33,10 @@ pub enum ScanKind {
     /// First-order linear state-decay recurrence `h_t = decay_t * h_{t-1} + x_t` with
     /// persistent per-channel state update and optional fused [`TileExpr`] epilogue.
     LinearRecurrence,
+    /// Matrix-state Gated DeltaNet / Gated DeltaProduct Householder-`r` delta-rule recurrence
+    /// (`S_t = g_t * S_{t-1}; for j in 0..r: S += beta_j * (v_j - S k_j) k_j^T; y_t = S_t q_t`)
+    /// parameterized by `state_enc` (`F32 | F16 | Bf16 | Fp8E4m3`) and `householder_rank` (`1..=4`).
+    DeltaRule,
 }
 
 impl ScanKind {
@@ -42,6 +46,7 @@ impl ScanKind {
         match self {
             Self::CausalConv1d => "causal_conv1d",
             Self::LinearRecurrence => "linear_recurrence",
+            Self::DeltaRule => "delta_rule",
         }
     }
 }
@@ -112,6 +117,12 @@ pub struct ScanSpec {
     /// Convolution dilation factor (`1` for GDN, `3` for PLE dilated conv1d).
     #[serde(default = "default_dilation")]
     pub dilation: usize,
+    /// Recurrent state storage encoding (`F32`, `F16`, `Bf16`, or `Fp8E4m3`; defaults to `F32`).
+    #[serde(default = "default_state_enc")]
+    pub state_enc: QuantEncoding,
+    /// Householder rank for delta-rule / recurrence updates (`1` for Qwen4 GDN, `3` for Mistral5 GDP; defaults to `1`).
+    #[serde(default = "default_householder_rank")]
+    pub householder_rank: u32,
     /// Nominal channel count for cost modeling / static grid sizing (runtime param overrides).
     #[serde(default = "default_nominal_channels")]
     pub nominal_channels: usize,
@@ -170,6 +181,14 @@ const fn default_dilation() -> usize {
     1
 }
 
+const fn default_state_enc() -> QuantEncoding {
+    QuantEncoding::F32
+}
+
+const fn default_householder_rank() -> u32 {
+    1
+}
+
 const fn default_nominal_channels() -> usize {
     2048
 }
@@ -185,7 +204,7 @@ impl ScanSpec {
     pub const fn state_len(&self) -> usize {
         match self.kind {
             ScanKind::CausalConv1d => self.kernel_size.saturating_sub(1) * self.dilation,
-            ScanKind::LinearRecurrence => 1,
+            ScanKind::LinearRecurrence | ScanKind::DeltaRule => 1,
         }
     }
 
@@ -216,13 +235,30 @@ impl ScanSpec {
             .unwrap_or_else(|| self.primary_encoding())
     }
 
-    /// State storage encoding (defaults to input encoding for pointer-table indirect modes).
+    /// State storage encoding (`self.state_enc` when explicitly quantized or for `DeltaRule`,
+    /// falling back to the declared `state_buf` encoding for backwards-compatible conv1d scans).
     #[must_use]
     pub fn state_encoding(&self) -> QuantEncoding {
+        if self.state_enc != QuantEncoding::F32 || self.kind == ScanKind::DeltaRule {
+            return self.state_enc;
+        }
         self.state_buf
             .as_deref()
             .and_then(|n| self.buffer_encoding(n))
             .unwrap_or_else(|| self.primary_encoding())
+    }
+
+    /// Estimates CTA shared memory bytes required by this scan descriptor.
+    #[must_use]
+    pub const fn estimated_smem_bytes(&self) -> usize {
+        match self.kind {
+            ScanKind::DeltaRule => {
+                let r = self.householder_rank as usize;
+                // sh_q[128] + sh_k[r][128] + sh_v[r][64] + sh_q_sq[4] + sh_k_sq[r][4]
+                (128 + r * 128 + r * 64 + 4 + r * 4) * 4
+            }
+            ScanKind::CausalConv1d | ScanKind::LinearRecurrence => 0,
+        }
     }
 
     /// Converts the parameter list into `(args, scalars, param_is_arg)` for `codegen_rust` and
@@ -284,9 +320,38 @@ impl ScanSpec {
         out
     }
 
-    /// Default [`TileSchedule`] for a zero-SMEM register-resident scan kernel.
+    /// Default [`TileSchedule`] for this scan kernel.
     #[must_use]
     pub fn default_schedule(&self) -> TileSchedule {
+        if self.kind == ScanKind::DeltaRule {
+            return TileSchedule {
+                block_threads: 128,
+                rows_per_warp: 1,
+                tile_m: 1,
+                tile_n: 64,
+                tile_k: 128,
+                split_k: 1,
+                vec_bytes: 16,
+                unroll: 4,
+                load_policy: LoadPolicy::CachedCa,
+                stages: 1,
+                preload_stages: 0,
+                reduce_scope: ReduceScope::Warp,
+                mma: MmaInst::None,
+                pdl: PdlPolicy::disabled(),
+                occupancy: OccupancyContract {
+                    min_blocks_per_sm: 1,
+                    max_registers: None,
+                    max_spills: 0,
+                    max_dynamic_smem: 0,
+                    smem_carveout: None,
+                },
+                staging: StagingMode::Smem,
+                l2_swizzle: L2Swizzle::None,
+                k_reduce: KReductionOrder::Default,
+                warp_spec: WarpSpecialize::None,
+            };
+        }
         TileSchedule {
             block_threads: 256,
             rows_per_warp: 1,
@@ -384,6 +449,23 @@ impl ScanSpec {
         check_opt_scalar(&self.batch_param, "batch")?;
         check_opt_scalar(&self.window_param, "window")?;
 
+        ensure!(
+            matches!(
+                self.state_enc,
+                QuantEncoding::F32
+                    | QuantEncoding::F16
+                    | QuantEncoding::Bf16
+                    | QuantEncoding::Fp8E4m3
+            ),
+            "scan `state_enc` ({}) must be one of f32, f16, bf16, fp8_e4m3",
+            self.state_enc
+        );
+        ensure!(
+            (1..=4).contains(&self.householder_rank),
+            "scan `householder_rank` ({}) must be in 1..=4",
+            self.householder_rank
+        );
+
         match self.kind {
             ScanKind::CausalConv1d => {
                 ensure!(
@@ -407,14 +489,16 @@ impl ScanSpec {
                     );
                 }
             }
-            ScanKind::LinearRecurrence => {
+            ScanKind::LinearRecurrence | ScanKind::DeltaRule => {
                 ensure!(
                     self.decay_buf.is_some(),
-                    "scan linear_recurrence requires `decay = <buf>`"
+                    "scan {} requires `decay = <buf>`",
+                    self.kind.keyword()
                 );
                 ensure!(
                     self.output_buf.is_some(),
-                    "scan linear_recurrence requires `output = <buf>`"
+                    "scan {} requires `output = <buf>`",
+                    self.kind.keyword()
                 );
             }
         }
@@ -612,5 +696,125 @@ mod tests {
                 prog.name
             );
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Tests full {F32, F16, Bf16, Fp8E4m3} x {rank=1, rank=3} cross product and Mistral 5 GDP."
+    )]
+    fn scan_state_enc_and_householder_rank_cross_product_roundtrips_and_emits() {
+        use crate::dsl::{
+            ArgRole, KernelBody, KernelBuilder, KernelProgram, MemLayout, QuantEncoding, ScanKind,
+            ScanSpec, TileParam, mistral5_suite_programs,
+        };
+
+        let buf = |name: &str, role: ArgRole, encoding: QuantEncoding, read_only: bool| {
+            TileParam::Buffer {
+                name: name.to_owned(),
+                role,
+                encoding,
+                read_only,
+                layout: MemLayout::RowMajor,
+                shape: None,
+            }
+        };
+        let scl = |name: &str, encoding: QuantEncoding| TileParam::Scalar {
+            name: name.to_owned(),
+            encoding,
+        };
+
+        for state_enc in [
+            QuantEncoding::F32,
+            QuantEncoding::F16,
+            QuantEncoding::Bf16,
+            QuantEncoding::Fp8E4m3,
+        ] {
+            for rank in [1u32, 3u32] {
+                let state_buf_enc = if state_enc == QuantEncoding::Fp8E4m3 {
+                    QuantEncoding::U8
+                } else {
+                    state_enc
+                };
+                let spec = ScanSpec {
+                    params: vec![
+                        buf("qkv_gate", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                        buf(
+                            "decay_beta",
+                            ArgRole::ActivationIn,
+                            QuantEncoding::Bf16,
+                            true,
+                        ),
+                        buf("a_log", ArgRole::ReadOnlyWeight, QuantEncoding::F32, true),
+                        buf("dt_bias", ArgRole::ReadOnlyWeight, QuantEncoding::F32, true),
+                        buf("ssm_state", ArgRole::State, state_buf_enc, false),
+                        buf("out", ArgRole::Output, QuantEncoding::Bf16, false),
+                        scl("num_tokens", QuantEncoding::U32),
+                        scl("n_heads", QuantEncoding::U32),
+                    ],
+                    kind: ScanKind::DeltaRule,
+                    mode: super::ScanExecMode::Sequential,
+                    kernel_size: 1,
+                    dilation: 1,
+                    state_enc,
+                    householder_rank: rank,
+                    nominal_channels: 24,
+                    nominal_rows: 1,
+                    input_buf: "qkv_gate".to_owned(),
+                    weight_buf: None,
+                    decay_buf: Some("decay_beta".to_owned()),
+                    state_buf: Some("ssm_state".to_owned()),
+                    output_buf: Some("out".to_owned()),
+                    hist_buf: None,
+                    ptrs_buf: None,
+                    slot_ids_buf: None,
+                    branch_parent_buf: None,
+                    channels_param: "n_heads".to_owned(),
+                    rows_param: Some("num_tokens".to_owned()),
+                    batch_param: None,
+                    window_param: None,
+                    epilogue: None,
+                };
+                let name = format!("delta_rule_{state_enc}_r{rank}");
+                let prog = KernelBuilder::scan(&name, spec).build();
+                let lam = prog.to_lam();
+                let parsed = KernelProgram::from_lam(&lam)
+                    .unwrap_or_else(|e| panic!("round-trip parse failed for {name}: {e}\n{lam}"));
+                assert_eq!(prog, parsed, "round-trip mismatch for {name}");
+
+                for arch in [
+                    TargetArch::CudaSm120a,
+                    TargetArch::CudaSm89,
+                    TargetArch::Metal,
+                ] {
+                    let emitted = prog
+                        .adapted_for(arch)
+                        .emit(arch)
+                        .unwrap_or_else(|e| panic!("emit {name} for {arch}: {e:#}"));
+                    assert!(emitted.source.contains(&name));
+                    assert!(
+                        emitted.source.contains(&format!("sh_k[{rank}][128]"))
+                            || emitted.source.contains(&format!("tg_k[{rank}][128]")),
+                        "expected rank-{rank} Householder staging in {arch} output for {name}"
+                    );
+                }
+            }
+        }
+
+        // Verify Mistral 5 `ml5_gdp_delta_householder3` is lowered via ScanSpec(DeltaRule, rank=3).
+        let ml5 = mistral5_suite_programs();
+        let gdp = ml5
+            .iter()
+            .find(|p| p.name == "ml5_gdp_delta_householder3")
+            .expect("ml5_gdp_delta_householder3 present");
+        assert!(matches!(
+            &gdp.body,
+            KernelBody::Scan(ScanSpec {
+                kind: ScanKind::DeltaRule,
+                householder_rank: 3,
+                state_enc: QuantEncoding::F32,
+                ..
+            })
+        ));
     }
 }

@@ -737,6 +737,10 @@ fn classify_program(program: &KernelProgram) -> (String, Vec<String>) {
             tags.push("scan".to_owned());
             "recurrent"
         }
+        KernelBody::AttentionDesc(_) => {
+            tags.push("attention_desc".to_owned());
+            "attention"
+        }
         KernelBody::Custom(custom) => {
             tags.push("custom".to_owned());
             if custom.op_name.contains("gemv") {

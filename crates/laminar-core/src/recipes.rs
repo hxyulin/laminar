@@ -42,7 +42,9 @@ impl RecipeOpKind {
             KernelBody::TiledGemm { .. } | KernelBody::TiledGemmDesc(_) => Self::TiledGemm,
             KernelBody::QuantGemv { .. } => Self::QuantGemv,
             KernelBody::SwiGluFused { .. } => Self::SwiGluFused,
-            KernelBody::AttentionDecode { .. } => Self::AttentionDecode,
+            KernelBody::AttentionDecode { .. } | KernelBody::AttentionDesc(_) => {
+                Self::AttentionDecode
+            }
             KernelBody::AttentionPrefill { .. } => Self::AttentionPrefill,
             KernelBody::RmsNorm { .. } => Self::RmsNorm,
             KernelBody::MoeCombine { .. } => Self::MoeCombine,
@@ -280,6 +282,7 @@ fn program_dims(body: &KernelBody) -> (usize, usize, usize) {
         },
         KernelBody::TiledGemmDesc(ref g) => (g.m, g.n, g.k),
         KernelBody::Scan(ref s) => (s.nominal_rows, s.nominal_channels, s.kernel_size),
+        KernelBody::AttentionDesc(ref a) => (a.num_q_heads, a.num_kv_heads, a.head_dim),
         _ => (0, 0, 0),
     }
 }

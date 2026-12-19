@@ -7,6 +7,7 @@
 //! - Vulkan 1.3 GLSL 4.60 (`GL_KHR_shader_subgroup_arithmetic` + `GL_KHR_cooperative_matrix`)
 //! - C++20 host CPU SIMD (AVX-512, AVX2+FMA, ARM NEON)
 
+pub mod attention_ir;
 pub mod builder;
 pub mod codec;
 pub mod contract_ir;
@@ -14,6 +15,8 @@ pub mod cpu_microkernels;
 pub mod cuda_modules;
 pub mod epilogue;
 pub mod ext;
+pub mod lower_attention_cuda;
+pub mod lower_attention_metal;
 pub mod lower_contract_cuda;
 pub mod lower_contract_metal;
 pub mod lower_cpu;
@@ -48,6 +51,10 @@ pub mod vision_l0_cnn;
 
 use serde::{Deserialize, Serialize};
 
+pub use attention_ir::{
+    AttentionBatchMode, AttentionMaskKind, AttentionOp, AttentionSpec, OutputGateKind, PosEncKind,
+    QkNormKind,
+};
 pub use builder::{KernelBuilder, LamModuleBuilder};
 pub use codec::{CompanionNaming, CudaCodecTier, FormatCodec};
 pub use contract_ir::{AbsVqVariant, ContractGeometry, ContractSpec};

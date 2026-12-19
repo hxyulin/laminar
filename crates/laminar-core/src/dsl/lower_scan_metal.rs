@@ -108,6 +108,10 @@ pub fn emit_scan_metal(
     sig_parts.push("uint3 gid [[thread_position_in_grid]]".to_owned());
     sig_parts.push("uint3 tgid [[threadgroup_position_in_grid]]".to_owned());
     sig_parts.push("uint tid [[thread_index_in_threadgroup]]".to_owned());
+    if spec.kind == ScanKind::DeltaRule {
+        sig_parts.push("uint sg [[simdgroup_index_in_threadgroup]]".to_owned());
+        sig_parts.push("uint lane [[thread_index_in_simdgroup]]".to_owned());
+    }
 
     let in_buf = spec.input_buf.as_str();
     let in_enc = spec.primary_encoding();
@@ -150,6 +154,21 @@ pub fn emit_scan_metal(
         let load_d = decode_metal(decay_enc, &format!("{decay_buf}[off]"));
         let store_out = encode_metal(out_enc, &ep_c);
         let store_h = encode_metal(st_enc, "h");
+        let rank = spec.householder_rank;
+        let update_step = if rank == 1 {
+            "h = fma(d_cur, h, x_cur);".to_owned()
+        } else {
+            let mut s = String::new();
+            for j in 0..rank {
+                let _ = write!(
+                    s,
+                    "{}h = fma(d_cur, h, x_cur * {:.6}f);",
+                    if j == 0 { "" } else { " " },
+                    1.0f32 / (rank as f32)
+                );
+            }
+            s
+        };
         let _ = writeln!(
             out,
             "    int c = int(gid.x);\n\
@@ -159,7 +178,7 @@ pub fn emit_scan_metal(
                      size_t off = size_t(r) * size_t({ch_p}) + size_t(c);\n\
                      float x_cur = {load_x};\n\
                      float d_cur = {load_d};\n\
-                     h = fma(d_cur, h, x_cur);\n\
+                     {update_step}\n\
                      float acc = h;\n\
                      {out_buf}[off] = {store_out};\n\
                  }}\n\
@@ -167,6 +186,10 @@ pub fn emit_scan_metal(
              }}"
         );
         return [default_gx, 1, 1];
+    }
+
+    if spec.kind == ScanKind::DeltaRule {
+        return emit_delta_rule_metal(out, spec, &buf_encs, &scalars);
     }
 
     match spec.mode {
@@ -365,4 +388,199 @@ pub fn emit_scan_metal(
             [default_gx, 1, 1]
         }
     }
+}
+
+/// Lowers [`ScanKind::DeltaRule`] (`householder_rank in 1..=4`, `state_enc in {F32, F16, Bf16, Fp8E4m3}`)
+/// into a register-resident Apple Silicon MSL 3.1 recurrence kernel.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Emits exact parameterized Householder-r GDN/GDP recurrence across F32/F16/Bf16/Fp8E4m3 states on Metal."
+)]
+fn emit_delta_rule_metal(
+    out: &mut String,
+    spec: &ScanSpec,
+    buf_encs: &BTreeMap<&str, QuantEncoding>,
+    scalars: &[(&str, QuantEncoding)],
+) -> [u32; 3] {
+    let rank = spec.householder_rank;
+    let st_enc = spec.state_encoding();
+    let in_buf = spec.input_buf.as_str();
+    let decay_buf = spec.decay_buf.as_deref().expect("validated decay_buf");
+    let st_buf = spec.state_buf.as_deref().expect("validated state_buf");
+    let out_buf = spec.output_buf.as_deref().expect("validated output_buf");
+    let heads_p = format!("p.{}", spec.channels_param);
+    let rows_p = format!("p.{}", spec.rows_param.as_deref().expect("validated rows"));
+    let has_buf = |n: &str| buf_encs.contains_key(n);
+    let has_scalar = |n: &str| scalars.iter().any(|&(sn, _)| sn == n);
+
+    let qk_dim_expr = if has_scalar("qk_head_dim") {
+        "p.qk_head_dim"
+    } else {
+        "128u"
+    };
+    let v_dim_expr = if has_scalar("v_head_dim") {
+        "p.v_head_dim"
+    } else {
+        "64u"
+    };
+    let nh_expr = if has_scalar("num_householder") {
+        "p.num_householder"
+    } else {
+        &format!("{rank}u")
+    };
+    let qkv_stride_expr = if has_scalar("qkv_stride") {
+        "p.qkv_stride"
+    } else {
+        "(q_dim + k_dim + n_heads_u * num_h_u * v_dim_u)"
+    };
+    let db_stride_expr = if has_scalar("decay_beta_stride") {
+        "p.decay_beta_stride"
+    } else {
+        "(n_heads_u * (1u + num_h_u))"
+    };
+    let q_scale_expr = if has_scalar("q_scale") {
+        "p.q_scale"
+    } else {
+        "0.08838834764831845f"
+    };
+    let a_val_expr = if has_buf("a_log") {
+        "exp(a_log[head])"
+    } else {
+        "1.0f"
+    };
+    let dt_b_expr = if has_buf("dt_bias") {
+        "dt_bias[head]"
+    } else {
+        "0.0f"
+    };
+
+    let (state_ptr_decl, load_s_stmt, store_s_stmt) = match st_enc {
+        QuantEncoding::F16 => (
+            format!("device half4* state_head = (device half4*)({st_buf} + ulong(head) * 64ul * 128ul);"),
+            "s_reg[r] = float4(state_head[v_row * 32u + lane]);".to_owned(),
+            "state_head[v_row * 32u + lane] = half4(s_reg[r]);".to_owned(),
+        ),
+        QuantEncoding::Bf16 => (
+            format!("device bfloat4* state_head = (device bfloat4*)({st_buf} + ulong(head) * 64ul * 128ul);"),
+            "s_reg[r] = float4(state_head[v_row * 32u + lane]);".to_owned(),
+            "state_head[v_row * 32u + lane] = bfloat4(s_reg[r]);".to_owned(),
+        ),
+        QuantEncoding::Fp8E4m3 => (
+            format!("device uchar4* state_head = (device uchar4*)({st_buf} + ulong(head) * 64ul * 128ul);"),
+            "uchar4 raw_s = state_head[v_row * 32u + lane];\n\
+             s_reg[r] = float4(::e4m3_to_f32(raw_s.x), ::e4m3_to_f32(raw_s.y), ::e4m3_to_f32(raw_s.z), ::e4m3_to_f32(raw_s.w));"
+                .to_owned(),
+            "state_head[v_row * 32u + lane] = uchar4(::f32_to_fp8_e4m3_bits(s_reg[r].x), ::f32_to_fp8_e4m3_bits(s_reg[r].y), ::f32_to_fp8_e4m3_bits(s_reg[r].z), ::f32_to_fp8_e4m3_bits(s_reg[r].w));"
+                .to_owned(),
+        ),
+        _ => (
+            format!("device float4* state_head = (device float4*)({st_buf} + ulong(head) * 64ul * 128ul);"),
+            "s_reg[r] = state_head[v_row * 32u + lane];".to_owned(),
+            "state_head[v_row * 32u + lane] = s_reg[r];".to_owned(),
+        ),
+    };
+
+    let _ = writeln!(
+        out,
+        "    (void)gid;\n\
+             uint head = tgid.x;\n\
+             uint sg_id = sg;\n\
+             uint n_heads_u = uint({heads_p});\n\
+             if (head >= n_heads_u) return;\n\
+             uint qk_dim_u = uint({qk_dim_expr});\n\
+             uint v_dim_u = uint({v_dim_expr});\n\
+             uint num_h_u = uint({nh_expr});\n\
+             uint q_dim = n_heads_u * qk_dim_u;\n\
+             uint k_dim = n_heads_u * num_h_u * qk_dim_u;\n\
+             uint out_dim = n_heads_u * v_dim_u;\n\
+             {state_ptr_decl}\n\
+             float4 s_reg[16];\n\
+             for (uint r = 0u; r < 16u; ++r) {{\n\
+                 uint v_row = sg_id + r * 4u;\n\
+                 {load_s_stmt}\n\
+             }}\n\
+             float a_val = {a_val_expr};\n\
+             float dt_b = {dt_b_expr};\n\
+             threadgroup float tg_q[128];\n\
+             threadgroup float tg_k[{rank}][128];\n\
+             threadgroup float tg_v[{rank}][64];\n\
+             threadgroup float tg_q_sq[4];\n\
+             threadgroup float tg_k_sq[{rank}][4];\n\
+             for (uint t = 0u; t < uint({rows_p}); ++t) {{\n\
+                 device const bfloat* row_qkv = {in_buf} + ulong(t) * ulong({qkv_stride_expr});\n\
+                 device const bfloat* row_db = {decay_buf} + ulong(t) * ulong({db_stride_expr});\n\
+                 float q_elem = float(row_qkv[head * 128u + tid]);\n\
+                 float q_sq = simd_sum(q_elem * q_elem);\n\
+                 if (lane == 0u) tg_q_sq[sg_id] = q_sq;\n\
+                 float k_elem[{rank}];\n\
+                 for (uint j = 0u; j < {rank}u; ++j) {{\n\
+                     k_elem[j] = float(row_qkv[q_dim + (head * {rank}u + j) * 128u + tid]);\n\
+                     float k_sq = simd_sum(k_elem[j] * k_elem[j]);\n\
+                     if (lane == 0u) tg_k_sq[j][sg_id] = k_sq;\n\
+                     if (tid < 64u) tg_v[j][tid] = float(row_qkv[q_dim + k_dim + (head * {rank}u + j) * 64u + tid]);\n\
+                 }}\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 float q_tot = tg_q_sq[0] + tg_q_sq[1] + tg_q_sq[2] + tg_q_sq[3];\n\
+                 tg_q[tid] = q_elem * rsqrt(q_tot + 1e-6f) * ({q_scale_expr});\n\
+                 for (uint j = 0u; j < {rank}u; ++j) {{\n\
+                     float k_tot = tg_k_sq[j][0] + tg_k_sq[j][1] + tg_k_sq[j][2] + tg_k_sq[j][3];\n\
+                     tg_k[j][tid] = k_elem[j] * rsqrt(k_tot + 1e-6f);\n\
+                 }}\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 float decay_logit = float(row_db[head]);\n\
+                 float g = exp(-a_val * ::softplus_f32(decay_logit + dt_b));"
+    );
+    for j in 0..rank {
+        let _ = writeln!(
+            out,
+            "        float beta{j} = ::sigmoid_f32(float(row_db[n_heads_u + head * {rank}u + {j}u]));\n\
+                     float4 k{j} = *(threadgroup float4*)(&tg_k[{j}][lane * 4u]);"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "        float4 qv = *(threadgroup float4*)(&tg_q[lane * 4u]);\n\
+                 for (uint r = 0u; r < 16u; ++r) {{\n\
+                     uint v_row = sg_id + r * 4u;\n\
+                     float4 s = s_reg[r] * g;"
+    );
+    for j in 0..rank {
+        let _ = writeln!(
+            out,
+            "            float d{j} = simd_sum(s.x * k{j}.x + s.y * k{j}.y + s.z * k{j}.z + s.w * k{j}.w);\n\
+                         s += (beta{j} * (tg_v[{j}][v_row] - d{j})) * k{j};"
+        );
+    }
+    let snap_store = if let Some(ref hb) = spec.hist_buf {
+        if has_scalar("save_snapshots") {
+            format!(
+                "            if (p.save_snapshots != 0u) {{\n\
+                                 ulong snap_head = (ulong(t) * ulong(n_heads_u) + ulong(head)) * 64ul * 128ul;\n\
+                                 ((device float4*)({hb} + snap_head))[v_row * 32u + lane] = s;\n\
+                             }}\n"
+            )
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+    let _ = writeln!(
+        out,
+        "            s_reg[r] = s;\n\
+                     float y_val = simd_sum(s.x * qv.x + s.y * qv.y + s.z * qv.z + s.w * qv.w);\n\
+                     if (lane == 0u) {{\n\
+                         {out_buf}[ulong(t) * ulong(out_dim) + head * 64u + v_row] = bfloat(y_val);\n\
+                     }}\n\
+         {snap_store}\
+                 }}\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             }}\n\
+             for (uint r = 0u; r < 16u; ++r) {{\n\
+                 uint v_row = sg_id + r * 4u;\n\
+                 {store_s_stmt}\n\
+             }}\n\
+         }}"
+    );
+    [spec.nominal_channels.clamp(1, 256) as u32, 1, 1]
 }

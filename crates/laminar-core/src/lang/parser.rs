@@ -6,10 +6,11 @@
 use std::{collections::BTreeMap, str::FromStr as _};
 
 use crate::dsl::{
-    ArgRole, BlockQuantSpec, ContractGeometry, ContractSpec, CustomKernelOp, EpilogueOp,
-    IndexCmpOp, IndexCond, IndexExpr, InlineTarget, KReductionOrder, KernelArgSpec, KernelBody,
-    KernelProgram, L2Swizzle, LoadPolicy, MemLayout, MmaInst, OccupancyContract, OutputFusion,
-    PdlMode, PdlPolicy, PdlTrigger, QuantEncoding, QuantFormat, ReduceScope, ScanExecMode,
+    ArgRole, AttentionBatchMode, AttentionMaskKind, AttentionOp, AttentionSpec, BlockQuantSpec,
+    ContractGeometry, ContractSpec, CustomKernelOp, EpilogueOp, IndexCmpOp, IndexCond, IndexExpr,
+    InlineTarget, KReductionOrder, KernelArgSpec, KernelBody, KernelProgram, L2Swizzle, LoadPolicy,
+    MemLayout, MmaInst, OccupancyContract, OutputFusion, OutputGateKind, PdlMode, PdlPolicy,
+    PdlTrigger, PosEncKind, QkNormKind, QuantEncoding, QuantFormat, ReduceScope, ScanExecMode,
     ScanKind, ScanSpec, SourceLoc, StagingMode, TileBinaryOp, TileDomain, TileExpr, TileParam,
     TileProgramSpec, TileReduceKind, TileSchedule, TileStmt, TileStoreOp, TileUnaryOp,
     TiledGemmSpec, TiledGemmSwizzle, TuneBinOp, TuneConstraint, TuneExpr, TuneParam, TuneSpace,
@@ -500,6 +501,7 @@ impl Parser {
         let mut contract_body: Option<ContractSpec> = None;
         let mut tiled_gemm_body: Option<TiledGemmSpec> = None;
         let mut scan_body: Option<ScanSpec> = None;
+        let mut attention_desc_body: Option<AttentionSpec> = None;
         let mut fallback_op: Option<Box<KernelBody>> = None;
         let mut grid_exprs: Option<[DimExpr; 3]> = None;
         let mut smem: Option<usize> = None;
@@ -561,6 +563,15 @@ impl Parser {
                         ));
                     }
                     scan_body = Some(self.parse_scan_block(&scalar_name_set)?);
+                }
+                "attention_desc" => {
+                    if attention_desc_body.is_some() {
+                        return Err(ParseError::new(
+                            kw_span,
+                            format!("duplicate `attention_desc` block in kernel `{name}`"),
+                        ));
+                    }
+                    attention_desc_body = Some(self.parse_attention_desc_block(kw_span)?);
                 }
                 "fallback" => {
                     let (next_kw, next_span) = self.expect_ident("`op` after `fallback`")?;
@@ -795,6 +806,72 @@ impl Parser {
                 name,
                 entry_symbol: attrs.entry,
                 body: KernelBody::Scan(spec),
+                schedule,
+                epilogue: epilogue.unwrap_or_default(),
+                tune_space,
+                description: attrs.doc.unwrap_or_default(),
+            });
+        }
+
+        if let Some(mut spec) = attention_desc_body {
+            if op_body.is_some()
+                || tile_program_body.is_some()
+                || contract_body.is_some()
+                || tiled_gemm_body.is_some()
+                || !targets.is_empty()
+                || !uses_preludes.is_empty()
+            {
+                return Err(ParseError::new(
+                    kernel_span,
+                    format!(
+                        "kernel `{name}` cannot combine `attention_desc` with `op`, `tile_program`, `contract`, `tiled_gemm`, `uses`, or `intrinsic` blocks"
+                    ),
+                ));
+            }
+            if !raw_order.is_empty() {
+                let mut attn_params = Vec::with_capacity(raw_order.len());
+                let mut ai = 0usize;
+                let mut si = 0usize;
+                for &is_arg in &raw_order {
+                    if is_arg {
+                        let a = &args[ai];
+                        attn_params.push(TileParam::Buffer {
+                            name: a.name.clone(),
+                            role: a.role,
+                            encoding: a.encoding,
+                            read_only: a.read_only,
+                            layout: a.layout,
+                            shape: a.shape.clone(),
+                        });
+                        ai += 1;
+                    } else {
+                        let (ty, pname) = &scalar_params[si];
+                        let enc = c_scalar_to_quant_encoding(ty, kernel_span)?;
+                        attn_params.push(TileParam::Scalar {
+                            name: pname.clone(),
+                            encoding: enc,
+                        });
+                        si += 1;
+                    }
+                }
+                spec.params = attn_params;
+            }
+            let schedule = if let Some((sched, _, _)) = schedule_parsed {
+                sched
+            } else {
+                let mut s = spec.default_schedule();
+                if let Some(pdl) = attrs.pdl {
+                    s.pdl = pdl;
+                }
+                if let Some(occ) = attrs.occupancy {
+                    s.occupancy = occ;
+                }
+                s
+            };
+            return Ok(KernelProgram {
+                name,
+                entry_symbol: attrs.entry,
+                body: KernelBody::AttentionDesc(spec),
                 schedule,
                 epilogue: epilogue.unwrap_or_default(),
                 tune_space,
@@ -5565,15 +5642,16 @@ impl Parser {
         scalar_params: &std::collections::BTreeSet<String>,
     ) -> Result<ScanSpec, ParseError> {
         let (kind_kw, kind_span) =
-            self.expect_ident("scan kind (`causal_conv1d` or `linear_recurrence`)")?;
+            self.expect_ident("scan kind (`causal_conv1d`, `linear_recurrence`, or `delta_rule`)")?;
         let kind = match kind_kw.as_str() {
             "causal_conv1d" => ScanKind::CausalConv1d,
             "linear_recurrence" => ScanKind::LinearRecurrence,
+            "delta_rule" => ScanKind::DeltaRule,
             other => {
                 return Err(ParseError::new(
                     kind_span,
                     format!(
-                        "unknown scan kind `{other}`; expected `causal_conv1d` or `linear_recurrence`"
+                        "unknown scan kind `{other}`; expected `causal_conv1d`, `linear_recurrence`, or `delta_rule`"
                     ),
                 ));
             }
@@ -5583,6 +5661,8 @@ impl Parser {
         let mut mode: Option<ScanExecMode> = None;
         let mut kernel_size: Option<usize> = None;
         let mut dilation: Option<usize> = None;
+        let mut state_enc: Option<QuantEncoding> = None;
+        let mut householder_rank: Option<u32> = None;
         let mut nominal_channels: Option<usize> = None;
         let mut nominal_rows: Option<usize> = None;
         let mut input_buf: Option<String> = None;
@@ -5681,6 +5761,15 @@ impl Parser {
                     &mut dilation,
                     self.expect_usize("dilation")?,
                     "dilation",
+                    fspan,
+                )?,
+                "state_enc" => {
+                    set_once(&mut state_enc, self.expect_encoding()?, "state_enc", fspan)?;
+                }
+                "householder_rank" => set_once(
+                    &mut householder_rank,
+                    self.expect_u32("householder_rank")?,
+                    "householder_rank",
                     fspan,
                 )?,
                 "nominal_channels" => set_once(
@@ -5818,6 +5907,8 @@ impl Parser {
             mode: mode.unwrap_or_default(),
             kernel_size: kernel_size.unwrap_or(if kind == ScanKind::CausalConv1d { 4 } else { 1 }),
             dilation: dilation.unwrap_or(1),
+            state_enc: state_enc.unwrap_or(QuantEncoding::F32),
+            householder_rank: householder_rank.unwrap_or(1),
             nominal_channels: nominal_channels.unwrap_or(2048),
             nominal_rows: nominal_rows.unwrap_or(1),
             input_buf: require_field(input_buf, "input", "scan", kind_span)?,
@@ -5834,6 +5925,173 @@ impl Parser {
             batch_param,
             window_param,
             epilogue: epilogue_expr,
+        })
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Parses composable `attention_desc(...)` blocks across all orthogonal attention axes."
+    )]
+    fn parse_attention_desc_block(
+        &mut self,
+        block_span: Span,
+    ) -> Result<AttentionSpec, ParseError> {
+        self.expect(&TokenKind::LParen)?;
+        let mut op: Option<AttentionOp> = None;
+        let mut kv_enc: Option<QuantEncoding> = None;
+        let mut pos_enc: Option<PosEncKind> = None;
+        let mut mask: Option<AttentionMaskKind> = None;
+        let mut qk_norm: Option<QkNormKind> = None;
+        let mut output_gate: Option<OutputGateKind> = None;
+        let mut batch_mode: Option<AttentionBatchMode> = None;
+        let mut head_dim: Option<usize> = None;
+        let mut num_q_heads: Option<usize> = None;
+        let mut num_kv_heads: Option<usize> = None;
+        let mut num_splits: Option<usize> = None;
+
+        while !self.at(&TokenKind::RParen) {
+            let (field, fspan) = self.expect_ident("attention_desc parameter name")?;
+            self.expect(&TokenKind::Eq)?;
+            match field.as_str() {
+                "op" => {
+                    let (kw, sp) = self.expect_ident("attention_desc op")?;
+                    let parsed = match kw.as_str() {
+                        "qk_norm_kv_append" => AttentionOp::QkNormKvAppend,
+                        "gqa_attn" => AttentionOp::GqaAttn,
+                        "gqa_splitk" => AttentionOp::GqaSplitk,
+                        "splitk_reduce" => AttentionOp::SplitkReduce,
+                        "dsa_kv_append" => AttentionOp::DsaKvAppend,
+                        "mqa_attn" => AttentionOp::MqaAttn,
+                        other => {
+                            return Err(ParseError::new(
+                                sp,
+                                format!("unknown attention_desc op `{other}`"),
+                            ));
+                        }
+                    };
+                    set_once(&mut op, parsed, "op", fspan)?;
+                }
+                "kv_enc" => set_once(&mut kv_enc, self.expect_encoding()?, "kv_enc", fspan)?,
+                "pos_enc" => {
+                    let (kw, sp) = self.expect_ident("pos_enc")?;
+                    let parsed = match kw.as_str() {
+                        "none" => PosEncKind::None,
+                        "rope_half_split" => PosEncKind::RopeHalfSplit,
+                        "rope_interleaved" => PosEncKind::RopeInterleaved,
+                        other => {
+                            return Err(ParseError::new(sp, format!("unknown pos_enc `{other}`")));
+                        }
+                    };
+                    set_once(&mut pos_enc, parsed, "pos_enc", fspan)?;
+                }
+                "mask" => {
+                    let (kw, sp) = self.expect_ident("mask")?;
+                    let parsed = match kw.as_str() {
+                        "causal" => AttentionMaskKind::Causal,
+                        "sliding_window" => AttentionMaskKind::SlidingWindow,
+                        "sparse_topk" => AttentionMaskKind::SparseTopK,
+                        other => {
+                            return Err(ParseError::new(sp, format!("unknown mask `{other}`")));
+                        }
+                    };
+                    set_once(&mut mask, parsed, "mask", fspan)?;
+                }
+                "qk_norm" => {
+                    let (kw, sp) = self.expect_ident("qk_norm")?;
+                    let parsed = match kw.as_str() {
+                        "none" => QkNormKind::None,
+                        "weightless" => QkNormKind::Weightless,
+                        "standard" => QkNormKind::Standard,
+                        "one_plus_w" => QkNormKind::OnePlusW,
+                        other => {
+                            return Err(ParseError::new(sp, format!("unknown qk_norm `{other}`")));
+                        }
+                    };
+                    set_once(&mut qk_norm, parsed, "qk_norm", fspan)?;
+                }
+                "output_gate" => {
+                    let (kw, sp) = self.expect_ident("output_gate")?;
+                    let parsed = match kw.as_str() {
+                        "none" => OutputGateKind::None,
+                        "sigmoid_gate" => OutputGateKind::SigmoidGate,
+                        other => {
+                            return Err(ParseError::new(
+                                sp,
+                                format!("unknown output_gate `{other}`"),
+                            ));
+                        }
+                    };
+                    set_once(&mut output_gate, parsed, "output_gate", fspan)?;
+                }
+                "batch_mode" => {
+                    let (kw, sp) = self.expect_ident("batch_mode")?;
+                    let parsed = match kw.as_str() {
+                        "single_slot" => AttentionBatchMode::SingleSlot,
+                        "batched_indirect" => AttentionBatchMode::BatchedIndirect,
+                        other => {
+                            return Err(ParseError::new(
+                                sp,
+                                format!("unknown batch_mode `{other}`"),
+                            ));
+                        }
+                    };
+                    set_once(&mut batch_mode, parsed, "batch_mode", fspan)?;
+                }
+                "head_dim" => {
+                    set_once(
+                        &mut head_dim,
+                        self.expect_usize("head_dim")?,
+                        "head_dim",
+                        fspan,
+                    )?;
+                }
+                "num_q_heads" => set_once(
+                    &mut num_q_heads,
+                    self.expect_usize("num_q_heads")?,
+                    "num_q_heads",
+                    fspan,
+                )?,
+                "num_kv_heads" => set_once(
+                    &mut num_kv_heads,
+                    self.expect_usize("num_kv_heads")?,
+                    "num_kv_heads",
+                    fspan,
+                )?,
+                "num_splits" => set_once(
+                    &mut num_splits,
+                    self.expect_usize("num_splits")?,
+                    "num_splits",
+                    fspan,
+                )?,
+                other => {
+                    return Err(ParseError::new(
+                        fspan,
+                        format!("unknown `attention_desc` parameter `{other}`"),
+                    ));
+                }
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+        self.expect(&TokenKind::Semi)?;
+
+        Ok(AttentionSpec {
+            op: require_field(op, "op", "attention_desc", block_span)?,
+            kv_enc: kv_enc.unwrap_or(QuantEncoding::Bf16),
+            pos_enc: pos_enc.unwrap_or_default(),
+            mask: mask.unwrap_or_default(),
+            qk_norm: qk_norm.unwrap_or_default(),
+            output_gate: output_gate.unwrap_or_default(),
+            batch_mode: batch_mode.unwrap_or_default(),
+            head_dim: head_dim.unwrap_or(128),
+            num_q_heads: num_q_heads.unwrap_or(32),
+            num_kv_heads: num_kv_heads.unwrap_or(2),
+            num_splits: num_splits.unwrap_or(1),
+            params: Vec::new(),
         })
     }
 }
