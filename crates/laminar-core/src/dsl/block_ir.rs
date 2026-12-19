@@ -508,6 +508,9 @@ pub struct MmaTileOp {
     pub b_buf: String,
     /// `true` when executed inside a dynamic-length or ring-wrapping loop.
     pub in_dynamic_loop: bool,
+    /// Optional fast-path tile statements emitted when the tile extent is full (or under `guard_cond`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fast_body: Vec<BlockStmt>,
     /// Tail-extent safety guard verified by Pass 3.
     pub tail_guard: MmaTailGuard,
 }
@@ -630,6 +633,10 @@ pub enum BlockUnaryOp {
     Ceil,
     /// Round to nearest even (`rintf` / `rint` / `roundEven`).
     RoundEven,
+    /// Sine (`sinf` / `sin`).
+    Sin,
+    /// Cosine (`cosf` / `cos`).
+    Cos,
 }
 
 /// Binary scalar arithmetic, bitwise, comparison, and logical operators.
@@ -676,6 +683,8 @@ pub enum BlockBinaryOp {
     And,
     /// Logical OR (`||`).
     Or,
+    /// Floating-point exponentiation (`powf(a, b)` / `pow(a, b)`).
+    Pow,
 }
 
 /// Loop induction variable update rule.

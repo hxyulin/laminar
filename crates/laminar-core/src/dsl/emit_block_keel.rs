@@ -131,6 +131,9 @@ struct SlotInfo {
 struct HelperNeeds {
     expf: bool,
     tanhf: bool,
+    sinf: bool,
+    cosf: bool,
+    powf: bool,
     f32_to_bf16: bool,
     e4m3_to_f32: bool,
     f32_to_e4m3: bool,
@@ -181,6 +184,15 @@ pub fn emit_block_kernel_keel(kernel: &BlockKernel, report: &BlockPassReport) ->
     }
     if needs.tanhf {
         let _ = writeln!(module, "decl @tanhf(f32) -> f32");
+    }
+    if needs.sinf {
+        let _ = writeln!(module, "decl @sinf(f32) -> f32");
+    }
+    if needs.cosf {
+        let _ = writeln!(module, "decl @cosf(f32) -> f32");
+    }
+    if needs.powf {
+        let _ = writeln!(module, "decl @powf(f32, f32) -> f32");
     }
     if needs.e2m1_lut {
         emit_e2m1_lut_data(&mut module);
@@ -425,6 +437,7 @@ impl<'a> KeelFuncEmitter<'a> {
                     self.preallocate_lane_locals(body);
                 }
                 BlockStmt::MmaTile(mma) => {
+                    self.preallocate_block_locals(&mma.fast_body);
                     if let MmaTailGuard::UniformGuarded { tail_fallback, .. } = &mma.tail_guard {
                         self.preallocate_block_locals(tail_fallback);
                     }
@@ -721,25 +734,37 @@ impl<'a> KeelFuncEmitter<'a> {
                 self.switch_to(exit_blk);
                 self.store_var(dst, acc_p, KTy::F32);
             }
-            BlockStmt::MmaTile(mma) => {
-                if let MmaTailGuard::UniformGuarded {
+            BlockStmt::MmaTile(mma) => match &mma.tail_guard {
+                MmaTailGuard::StaticallyFull => {
+                    if !mma.fast_body.is_empty() {
+                        self.lower_block_stmts(&mma.fast_body);
+                    }
+                }
+                MmaTailGuard::UniformGuarded {
                     guard_cond,
                     tail_fallback,
-                } = &mma.tail_guard
-                {
+                } => {
                     let (cv, ct) = self.emit_expr(guard_cond);
                     let c8 = self.coerce_to_bool_i8(cv, ct);
-                    let skip_blk = self.new_block(&[]);
+                    let fast_blk = self.new_block(&[]);
                     let fb_blk = self.new_block(&[]);
-                    self.terminate(format!("brif v{c8}, b{skip_blk}, b{fb_blk}"));
+                    let merge_blk = self.new_block(&[]);
+                    self.terminate(format!("brif v{c8}, b{fast_blk}, b{fb_blk}"));
+                    self.switch_to(fast_blk);
+                    if !mma.fast_body.is_empty() {
+                        self.lower_block_stmts(&mma.fast_body);
+                    }
+                    if !self.terminated {
+                        self.terminate(format!("jump b{merge_blk}"));
+                    }
                     self.switch_to(fb_blk);
                     self.lower_block_stmts(tail_fallback);
                     if !self.terminated {
-                        self.terminate(format!("jump b{skip_blk}"));
+                        self.terminate(format!("jump b{merge_blk}"));
                     }
-                    self.switch_to(skip_blk);
+                    self.switch_to(merge_blk);
                 }
-            }
+            },
             _ => {}
         }
     }
@@ -1260,6 +1285,18 @@ impl<'a> KeelFuncEmitter<'a> {
                         self.push_inst(format!("v{r} = fnearest v{f}"));
                         (r, KTy::F32)
                     }
+                    BlockUnaryOp::Sin => {
+                        let f = self.coerce_val(v, vt, KTy::F32, false);
+                        let r = self.fresh_val();
+                        self.push_inst(format!("v{r} = call @sinf(v{f})"));
+                        (r, KTy::F32)
+                    }
+                    BlockUnaryOp::Cos => {
+                        let f = self.coerce_val(v, vt, KTy::F32, false);
+                        let r = self.fresh_val();
+                        self.push_inst(format!("v{r} = call @cosf(v{f})"));
+                        (r, KTy::F32)
+                    }
                 }
             }
             BlockExpr::Binary { op, lhs, rhs } => self.emit_binary(*op, lhs, rhs),
@@ -1320,6 +1357,10 @@ impl<'a> KeelFuncEmitter<'a> {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Dispatches all BlockBinaryOp variants across float and signed/unsigned integer Keel IR instructions."
+    )]
     fn emit_binary(&mut self, op: BlockBinaryOp, lhs: &BlockExpr, rhs: &BlockExpr) -> (usize, KTy) {
         let uns = self.expr_is_unsigned(lhs) || self.expr_is_unsigned(rhs);
         let (lv, lt) = self.emit_expr(lhs);
@@ -1348,6 +1389,13 @@ impl<'a> KeelFuncEmitter<'a> {
                 BlockBinaryOp::Div => (self.emit_bin("fdiv", lc, rc), ty),
                 BlockBinaryOp::Min => (self.emit_bin("fmin", lc, rc), ty),
                 BlockBinaryOp::Max => (self.emit_bin("fmax", lc, rc), ty),
+                BlockBinaryOp::Pow => {
+                    let lf = self.coerce_val(lc, ty, KTy::F32, false);
+                    let rf = self.coerce_val(rc, ty, KTy::F32, false);
+                    let r = self.fresh_val();
+                    self.push_inst(format!("v{r} = call @powf(v{lf}, v{rf})"));
+                    (r, KTy::F32)
+                }
                 BlockBinaryOp::Eq => (self.emit_fcmp("eq", lc, rc), KTy::I8),
                 BlockBinaryOp::Ne => (self.emit_fcmp("ne", lc, rc), KTy::I8),
                 BlockBinaryOp::Lt => (self.emit_fcmp("lt", lc, rc), KTy::I8),
@@ -1409,6 +1457,13 @@ impl<'a> KeelFuncEmitter<'a> {
                     self.emit_icmp(if uns { "uge" } else { "sge" }, lc, rc),
                     KTy::I8,
                 ),
+                BlockBinaryOp::Pow => {
+                    let lf = self.coerce_val(lc, ty, KTy::F32, uns);
+                    let rf = self.coerce_val(rc, ty, KTy::F32, uns);
+                    let r = self.fresh_val();
+                    self.push_inst(format!("v{r} = call @powf(v{lf}, v{rf})"));
+                    (r, KTy::F32)
+                }
                 BlockBinaryOp::And | BlockBinaryOp::Or => unreachable!(),
             }
         }
@@ -1710,6 +1765,7 @@ fn scan_block_helpers(stmts: &[BlockStmt], needs: &mut HelperNeeds) {
                 scan_lane_helpers(body, needs);
             }
             BlockStmt::MmaTile(mma) => {
+                scan_block_helpers(&mma.fast_body, needs);
                 if let MmaTailGuard::UniformGuarded {
                     guard_cond,
                     tail_fallback,
@@ -1787,6 +1843,8 @@ fn scan_expr_helpers(expr: &BlockExpr, needs: &mut HelperNeeds) {
                     needs.expf = true;
                 }
                 BlockUnaryOp::Tanh => needs.tanhf = true,
+                BlockUnaryOp::Sin => needs.sinf = true,
+                BlockUnaryOp::Cos => needs.cosf = true,
                 _ => {}
             }
             scan_expr_helpers(expr, needs);
@@ -1794,8 +1852,14 @@ fn scan_expr_helpers(expr: &BlockExpr, needs: &mut HelperNeeds) {
         BlockExpr::Cast { expr, .. } | BlockExpr::WarpReduce { value: expr, .. } => {
             scan_expr_helpers(expr, needs);
         }
-        BlockExpr::Binary { lhs, rhs, .. }
-        | BlockExpr::WarpShuffleXor {
+        BlockExpr::Binary { op, lhs, rhs } => {
+            if matches!(op, BlockBinaryOp::Pow) {
+                needs.powf = true;
+            }
+            scan_expr_helpers(lhs, needs);
+            scan_expr_helpers(rhs, needs);
+        }
+        BlockExpr::WarpShuffleXor {
             value: lhs,
             mask: rhs,
         } => {

@@ -415,23 +415,37 @@ impl VulkanPrinter {
                 }
                 BlockStmt::AsyncCopy(AsyncCopyOp::CommitGroup | AsyncCopyOp::WaitGroup { .. })
                 | BlockStmt::Pdl(PdlOp::Wait | PdlOp::Trigger) => {}
-                BlockStmt::MmaTile(mma) => {
-                    let _ = writeln!(
-                        out,
-                        "{pad}// MmaTile `{}` ({}x{}x{})",
-                        mma.label, mma.m, mma.n, mma.k
-                    );
-                    if let MmaTailGuard::UniformGuarded {
+                BlockStmt::MmaTile(mma) => match &mma.tail_guard {
+                    MmaTailGuard::StaticallyFull => {
+                        let _ = writeln!(
+                            out,
+                            "{pad}// MmaTile `{}` fast path ({}x{}x{}, A={}, B={})",
+                            mma.label, mma.m, mma.n, mma.k, mma.a_buf, mma.b_buf
+                        );
+                        if !mma.fast_body.is_empty() {
+                            self.emit_block_stmts(out, &mma.fast_body, indent);
+                        }
+                    }
+                    MmaTailGuard::UniformGuarded {
                         guard_cond,
                         tail_fallback,
-                    } = &mma.tail_guard
-                    {
+                    } => {
                         let g = self.emit_expr(guard_cond);
-                        let _ = writeln!(out, "{pad}if (!({g})) {{");
+                        let _ = writeln!(out, "{pad}if ({g}) {{");
+                        let inner_pad = "    ".repeat(indent + 1);
+                        let _ = writeln!(
+                            out,
+                            "{inner_pad}// MmaTile `{}` fast path ({}x{}x{}, A={}, B={})",
+                            mma.label, mma.m, mma.n, mma.k, mma.a_buf, mma.b_buf
+                        );
+                        if !mma.fast_body.is_empty() {
+                            self.emit_block_stmts(out, &mma.fast_body, indent + 1);
+                        }
+                        let _ = writeln!(out, "{pad}}} else {{");
                         self.emit_block_stmts(out, tail_fallback, indent + 1);
                         let _ = writeln!(out, "{pad}}}");
                     }
-                }
+                },
                 BlockStmt::Comment(c) => {
                     let _ = writeln!(out, "{pad}// {c}");
                 }
@@ -640,6 +654,8 @@ impl VulkanPrinter {
                     BlockUnaryOp::Floor => format!("floor({x})"),
                     BlockUnaryOp::Ceil => format!("ceil({x})"),
                     BlockUnaryOp::RoundEven => format!("roundEven({x})"),
+                    BlockUnaryOp::Sin => format!("sin({x})"),
+                    BlockUnaryOp::Cos => format!("cos({x})"),
                 }
             }
             BlockExpr::Binary { op, lhs, rhs } => {
@@ -648,6 +664,7 @@ impl VulkanPrinter {
                 match op {
                     BlockBinaryOp::Min => format!("min({l}, {r})"),
                     BlockBinaryOp::Max => format!("max({l}, {r})"),
+                    BlockBinaryOp::Pow => format!("pow({l}, {r})"),
                     other => format!("({l} {} {r})", binary_op_token(*other)),
                 }
             }
@@ -810,7 +827,7 @@ const fn binary_op_token(op: BlockBinaryOp) -> &'static str {
         BlockBinaryOp::Ge => ">=",
         BlockBinaryOp::And => "&&",
         BlockBinaryOp::Or => "||",
-        BlockBinaryOp::Min | BlockBinaryOp::Max => "",
+        BlockBinaryOp::Min | BlockBinaryOp::Max | BlockBinaryOp::Pow => "",
     }
 }
 

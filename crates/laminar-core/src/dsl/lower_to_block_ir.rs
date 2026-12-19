@@ -24,6 +24,7 @@ use std::collections::BTreeSet;
 
 use crate::dsl::{
     abi::{KernelAbi, KernelAbiParam},
+    attention_ir::{AttentionBatchMode, AttentionOp, PosEncKind, QkNormKind},
     block_ir::{
         AlignProof, AsyncCopyOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel,
         BlockQuantAccess, BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp,
@@ -42,7 +43,7 @@ use crate::dsl::{
     utility_ir::{UtilityOp, UtilitySpec},
 };
 
-/// Canonical kernel names lowered end-to-end through `BlockIr` in Phase 1.
+/// Canonical kernel names lowered end-to-end through `BlockIr` in Phase 1 (14 kernels).
 pub const BLOCK_IR_PHASE1_KERNEL_NAMES: [&str; 14] = [
     "laminar_rmsnorm_bf16",
     "laminar_post_norm_add_rmsnorm_bf16",
@@ -58,6 +59,38 @@ pub const BLOCK_IR_PHASE1_KERNEL_NAMES: [&str; 14] = [
     "laminar_dflash_topk_vocab",
     "laminar_moe_router_sigmoid_bias_topk",
     "laminar_moe_router_softmax_topk",
+];
+
+/// Canonical Attention kernel names added to `BlockIr` in Phase 2A (5 kernels).
+pub const BLOCK_IR_PHASE2A_KERNEL_NAMES: [&str; 5] = [
+    "laminar_gqa_attn_splitk_reduce",
+    "laminar_qk_norm_rope_kv_append_bf16",
+    "laminar_qk_norm_rope_kv_append_bf16_batched",
+    "laminar_qk_norm_kv_append_nvfp4",
+    "laminar_qk_norm_kv_append_nvfp4_batched",
+];
+
+/// All 19 canonical `stdlib/core_ops.lam` kernels lowered end-to-end through `BlockIr` (Phase 1 + Phase 2A).
+pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: [&str; 19] = [
+    "laminar_rmsnorm_bf16",
+    "laminar_post_norm_add_rmsnorm_bf16",
+    "laminar_swiglu_bf16",
+    "laminar_add_inplace_bf16",
+    "laminar_embed_nvfp4_bf16",
+    "laminar_argmax_f32",
+    "laminar_quant_act_nvfp4",
+    "laminar_quant_act_fp8_e4m3",
+    "laminar_dflash_conv_apply",
+    "laminar_dflash_pack_taps",
+    "laminar_dflash_selector_score",
+    "laminar_dflash_topk_vocab",
+    "laminar_moe_router_sigmoid_bias_topk",
+    "laminar_moe_router_softmax_topk",
+    "laminar_gqa_attn_splitk_reduce",
+    "laminar_qk_norm_rope_kv_append_bf16",
+    "laminar_qk_norm_rope_kv_append_bf16_batched",
+    "laminar_qk_norm_kv_append_nvfp4",
+    "laminar_qk_norm_kv_append_nvfp4_batched",
 ];
 
 /// Attempts to lower `program` into a 4-pass-verified [`BlockKernel`].
@@ -125,6 +158,34 @@ pub fn try_lower_to_block_ir(
                 MoeRouterMode::Softmax256 => return None,
             }
         }
+        KernelBody::AttentionDesc(a) if a.params.is_empty() => match a.op {
+            AttentionOp::SplitkReduce if a.kv_enc == QuantEncoding::Bf16 => {
+                build_gqa_attn_splitk_reduce(sym, abi, launch)
+            }
+            AttentionOp::QkNormKvAppend
+                if a.kv_enc == QuantEncoding::Bf16
+                    && a.qk_norm == QkNormKind::Weightless
+                    && matches!(a.pos_enc, PosEncKind::RopeHalfSplit | PosEncKind::None) =>
+            {
+                build_qk_norm_rope_kv_append_bf16(
+                    sym,
+                    abi,
+                    launch,
+                    a.batch_mode == AttentionBatchMode::BatchedIndirect,
+                )
+            }
+            AttentionOp::QkNormKvAppend
+                if a.kv_enc == QuantEncoding::Nvfp4 && a.qk_norm == QkNormKind::Weightless =>
+            {
+                build_qk_norm_kv_append_nvfp4(
+                    sym,
+                    abi,
+                    launch,
+                    a.batch_mode == AttentionBatchMode::BatchedIndirect,
+                )
+            }
+            _ => return None,
+        },
         _ => return None,
     };
 
@@ -317,6 +378,7 @@ fn update_mma_tile_dims(stmts: &mut [BlockStmt], m: u32, n: u32, k: u32) {
                 mma.m = m;
                 mma.n = n;
                 mma.k = k;
+                update_mma_tile_dims(&mut mma.fast_body, m, n, k);
                 if let MmaTailGuard::UniformGuarded { tail_fallback, .. } = &mut mma.tail_guard {
                     update_mma_tile_dims(tail_fallback, m, n, k);
                 }
@@ -418,6 +480,7 @@ fn update_existing_vec_ops(
                 hit |= update_existing_vec_ops_lane(else_body, buf, width, align);
             }
             BlockStmt::MmaTile(mma) => {
+                hit |= update_existing_vec_ops(&mut mma.fast_body, buf, width, align);
                 if let MmaTailGuard::UniformGuarded { tail_fallback, .. } = &mut mma.tail_guard {
                     hit |= update_existing_vec_ops(tail_fallback, buf, width, align);
                 }
@@ -632,6 +695,7 @@ fn apply_loop_unroll(stmts: &mut [BlockStmt], loop_var: &str, factor: u32) {
                 apply_loop_unroll_lane(else_body, loop_var, factor);
             }
             BlockStmt::MmaTile(mma) => {
+                apply_loop_unroll(&mut mma.fast_body, loop_var, factor);
                 if let MmaTailGuard::UniformGuarded { tail_fallback, .. } = &mut mma.tail_guard {
                     apply_loop_unroll(tail_fallback, loop_var, factor);
                 }
@@ -785,6 +849,7 @@ fn bind_axis_in_block_stmts(stmts: &mut [BlockStmt], axis: &str, builtin: BlockB
                 bind_axis_in_expr(src_index, axis, builtin);
             }
             BlockStmt::MmaTile(mma) => {
+                bind_axis_in_block_stmts(&mut mma.fast_body, axis, builtin);
                 if let MmaTailGuard::UniformGuarded {
                     guard_cond,
                     tail_fallback,
@@ -865,6 +930,12 @@ fn launch_from_program(program: &KernelProgram) -> LaunchGeometry {
             op: UtilityOp::EmbedWideInit,
             ..
         }) => [12, 1, 1],
+        KernelBody::AttentionDesc(a) if a.op == AttentionOp::SplitkReduce => {
+            [a.num_q_heads as u32, 1, 1]
+        }
+        KernelBody::AttentionDesc(a) if a.op == AttentionOp::QkNormKvAppend => {
+            [(a.num_q_heads + a.num_kv_heads) as u32, 1, 1]
+        }
         _ => [1, 1, 1],
     };
     LaunchGeometry {
@@ -4265,6 +4336,1508 @@ fn build_moe_router_softmax(name: &str, abi: KernelAbi, launch: LaunchGeometry) 
     )
 }
 
+// ============================================================================
+// 15. laminar_gqa_attn_splitk_reduce (Phase 2A)
+// ============================================================================
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Encodes exact Split-K LSE reduction with optional sigmoid output gate in BlockIr."
+)]
+fn build_gqa_attn_splitk_reduce(name: &str, abi: KernelAbi, launch: LaunchGeometry) -> BlockKernel {
+    let tid = BlockExpr::Builtin(BlockBuiltin::ThreadIdxX);
+    let bdim = BlockExpr::Builtin(BlockBuiltin::BlockDimX);
+
+    let ml_idx = |sp_var: &str, lane_off: u32| {
+        BlockExpr::var("base_slot")
+            .bin(
+                BlockBinaryOp::Add,
+                BlockExpr::var(sp_var).cast(ScalarType::U64),
+            )
+            .bin(BlockBinaryOp::Mul, BlockExpr::u64_lit(2))
+            .bin(BlockBinaryOp::Add, BlockExpr::u64_lit(u64::from(lane_off)))
+    };
+
+    let body = vec![
+        BlockStmt::Let {
+            name: "qh".to_owned(),
+            ty: BlockType::scalar(ScalarType::U32),
+            expr: BlockExpr::Builtin(BlockBuiltin::BlockIdxX),
+        },
+        BlockStmt::Let {
+            name: "t".to_owned(),
+            ty: BlockType::scalar(ScalarType::U32),
+            expr: BlockExpr::Builtin(BlockBuiltin::BlockIdxY),
+        },
+        BlockStmt::UniformEarlyReturn {
+            cond: BlockExpr::var("qh")
+                .bin(BlockBinaryOp::Ge, BlockExpr::var("n_q"))
+                .bin(
+                    BlockBinaryOp::Or,
+                    BlockExpr::var("t").bin(BlockBinaryOp::Ge, BlockExpr::var("n_toks")),
+                ),
+        },
+        BlockStmt::Let {
+            name: "base_slot".to_owned(),
+            ty: BlockType::scalar(ScalarType::U64),
+            expr: BlockExpr::var("t")
+                .cast(ScalarType::U64)
+                .bin(
+                    BlockBinaryOp::Mul,
+                    BlockExpr::var("n_q").cast(ScalarType::U64),
+                )
+                .bin(
+                    BlockBinaryOp::Add,
+                    BlockExpr::var("qh").cast(ScalarType::U64),
+                )
+                .bin(
+                    BlockBinaryOp::Mul,
+                    BlockExpr::var("n_splits").cast(ScalarType::U64),
+                ),
+        },
+        BlockStmt::Let {
+            name: "m_max".to_owned(),
+            ty: BlockType::scalar(ScalarType::F32),
+            expr: BlockExpr::f32_lit(-1e30),
+        },
+        BlockStmt::UniformFor {
+            var: "sp_m".to_owned(),
+            ty: ScalarType::U32,
+            start: BlockExpr::u32_lit(0),
+            end: BlockExpr::var("n_splits"),
+            step: ForStep::Add(BlockExpr::u32_lit(1)),
+            unroll: None,
+            body: vec![
+                BlockStmt::Let {
+                    name: "l_sp_m".to_owned(),
+                    ty: BlockType::scalar(ScalarType::F32),
+                    expr: BlockExpr::load_global("part_ml", ScalarType::F32, ml_idx("sp_m", 1)),
+                },
+                BlockStmt::Let {
+                    name: "m_sp_m".to_owned(),
+                    ty: BlockType::scalar(ScalarType::F32),
+                    expr: BlockExpr::load_global("part_ml", ScalarType::F32, ml_idx("sp_m", 0)),
+                },
+                BlockStmt::Assign {
+                    name: "m_max".to_owned(),
+                    expr: BlockExpr::select(
+                        BlockExpr::var("l_sp_m").bin(BlockBinaryOp::Gt, BlockExpr::f32_lit(0.0)),
+                        BlockExpr::var("m_max").bin(BlockBinaryOp::Max, BlockExpr::var("m_sp_m")),
+                        BlockExpr::var("m_max"),
+                    ),
+                },
+            ],
+        },
+        BlockStmt::Let {
+            name: "l_tot".to_owned(),
+            ty: BlockType::scalar(ScalarType::F32),
+            expr: BlockExpr::f32_lit(0.0),
+        },
+        BlockStmt::UniformFor {
+            var: "sp_l".to_owned(),
+            ty: ScalarType::U32,
+            start: BlockExpr::u32_lit(0),
+            end: BlockExpr::var("n_splits"),
+            step: ForStep::Add(BlockExpr::u32_lit(1)),
+            unroll: None,
+            body: vec![
+                BlockStmt::Let {
+                    name: "l_sp_l".to_owned(),
+                    ty: BlockType::scalar(ScalarType::F32),
+                    expr: BlockExpr::load_global("part_ml", ScalarType::F32, ml_idx("sp_l", 1)),
+                },
+                BlockStmt::Let {
+                    name: "m_sp_l".to_owned(),
+                    ty: BlockType::scalar(ScalarType::F32),
+                    expr: BlockExpr::load_global("part_ml", ScalarType::F32, ml_idx("sp_l", 0)),
+                },
+                BlockStmt::Let {
+                    name: "w_l".to_owned(),
+                    ty: BlockType::scalar(ScalarType::F32),
+                    expr: BlockExpr::select(
+                        BlockExpr::var("l_sp_l").bin(BlockBinaryOp::Gt, BlockExpr::f32_lit(0.0)),
+                        BlockExpr::var("m_sp_l")
+                            .bin(BlockBinaryOp::Sub, BlockExpr::var("m_max"))
+                            .unary(BlockUnaryOp::Exp),
+                        BlockExpr::f32_lit(0.0),
+                    ),
+                },
+                BlockStmt::Assign {
+                    name: "l_tot".to_owned(),
+                    expr: BlockExpr::fma(
+                        BlockExpr::var("l_sp_l"),
+                        BlockExpr::var("w_l"),
+                        BlockExpr::var("l_tot"),
+                    ),
+                },
+            ],
+        },
+        BlockStmt::Let {
+            name: "inv_l".to_owned(),
+            ty: BlockType::scalar(ScalarType::F32),
+            expr: BlockExpr::select(
+                BlockExpr::var("l_tot").bin(BlockBinaryOp::Gt, BlockExpr::f32_lit(0.0)),
+                BlockExpr::f32_lit(1.0).bin(BlockBinaryOp::Div, BlockExpr::var("l_tot")),
+                BlockExpr::f32_lit(0.0),
+            ),
+        },
+        BlockStmt::Let {
+            name: "q_off".to_owned(),
+            ty: BlockType::scalar(ScalarType::U64),
+            expr: BlockExpr::var("t")
+                .cast(ScalarType::U64)
+                .bin(
+                    BlockBinaryOp::Mul,
+                    BlockExpr::var("n_q").cast(ScalarType::U64),
+                )
+                .bin(
+                    BlockBinaryOp::Add,
+                    BlockExpr::var("qh").cast(ScalarType::U64),
+                )
+                .bin(
+                    BlockBinaryOp::Mul,
+                    BlockExpr::var("head_dim").cast(ScalarType::U64),
+                ),
+        },
+        BlockStmt::LaneFor {
+            var: "d".to_owned(),
+            ty: ScalarType::U32,
+            start: tid,
+            end: BlockExpr::var("head_dim"),
+            step: ForStep::Add(bdim),
+            unroll: None,
+            body: vec![
+                LaneStmt::Let {
+                    name: "o_tot".to_owned(),
+                    ty: BlockType::scalar(ScalarType::F32),
+                    expr: BlockExpr::f32_lit(0.0),
+                },
+                LaneStmt::For {
+                    var: "sp_o".to_owned(),
+                    ty: ScalarType::U32,
+                    start: BlockExpr::u32_lit(0),
+                    end: BlockExpr::var("n_splits"),
+                    step: ForStep::Add(BlockExpr::u32_lit(1)),
+                    unroll: None,
+                    body: vec![
+                        LaneStmt::Let {
+                            name: "l_sp_o".to_owned(),
+                            ty: BlockType::scalar(ScalarType::F32),
+                            expr: BlockExpr::load_global(
+                                "part_ml",
+                                ScalarType::F32,
+                                ml_idx("sp_o", 1),
+                            ),
+                        },
+                        LaneStmt::If {
+                            cond: BlockExpr::var("l_sp_o")
+                                .bin(BlockBinaryOp::Gt, BlockExpr::f32_lit(0.0)),
+                            then_body: vec![
+                                LaneStmt::Let {
+                                    name: "w_o".to_owned(),
+                                    ty: BlockType::scalar(ScalarType::F32),
+                                    expr: BlockExpr::load_global(
+                                        "part_ml",
+                                        ScalarType::F32,
+                                        ml_idx("sp_o", 0),
+                                    )
+                                    .bin(BlockBinaryOp::Sub, BlockExpr::var("m_max"))
+                                    .unary(BlockUnaryOp::Exp),
+                                },
+                                LaneStmt::Let {
+                                    name: "po_idx".to_owned(),
+                                    ty: BlockType::scalar(ScalarType::U64),
+                                    expr: BlockExpr::var("base_slot")
+                                        .bin(
+                                            BlockBinaryOp::Add,
+                                            BlockExpr::var("sp_o").cast(ScalarType::U64),
+                                        )
+                                        .bin(
+                                            BlockBinaryOp::Mul,
+                                            BlockExpr::var("head_dim").cast(ScalarType::U64),
+                                        )
+                                        .bin(
+                                            BlockBinaryOp::Add,
+                                            BlockExpr::var("d").cast(ScalarType::U64),
+                                        ),
+                                },
+                                LaneStmt::Assign {
+                                    name: "o_tot".to_owned(),
+                                    expr: BlockExpr::fma(
+                                        BlockExpr::load_global(
+                                            "part_o",
+                                            ScalarType::F32,
+                                            BlockExpr::var("po_idx"),
+                                        ),
+                                        BlockExpr::var("w_o"),
+                                        BlockExpr::var("o_tot"),
+                                    ),
+                                },
+                            ],
+                            else_body: Vec::new(),
+                        },
+                    ],
+                },
+                LaneStmt::Let {
+                    name: "res".to_owned(),
+                    ty: BlockType::scalar(ScalarType::F32),
+                    expr: BlockExpr::var("o_tot").bin(BlockBinaryOp::Mul, BlockExpr::var("inv_l")),
+                },
+                LaneStmt::If {
+                    cond: BlockExpr::var("use_gate").bin(BlockBinaryOp::Ne, BlockExpr::u32_lit(0)),
+                    then_body: vec![LaneStmt::Assign {
+                        name: "res".to_owned(),
+                        expr: BlockExpr::var("res").bin(
+                            BlockBinaryOp::Mul,
+                            BlockExpr::load_global(
+                                "gate",
+                                ScalarType::Bf16,
+                                BlockExpr::var("q_off").bin(
+                                    BlockBinaryOp::Add,
+                                    BlockExpr::var("d").cast(ScalarType::U64),
+                                ),
+                            )
+                            .codec(CodecConvertOp::Bf16ToF32)
+                            .unary(BlockUnaryOp::Sigmoid),
+                        ),
+                    }],
+                    else_body: Vec::new(),
+                },
+                LaneStmt::Store {
+                    space: MemSpace::Global,
+                    buf: "out_y".to_owned(),
+                    elem_ty: ScalarType::Bf16,
+                    index: BlockExpr::var("q_off").bin(
+                        BlockBinaryOp::Add,
+                        BlockExpr::var("d").cast(ScalarType::U64),
+                    ),
+                    value: BlockExpr::var("res").codec(CodecConvertOp::F32ToBf16),
+                    scope: AccessScope::CrossWarp,
+                    align: AlignProof::Unaligned,
+                },
+            ],
+        },
+    ];
+
+    mk_kernel(name, abi, launch, Vec::new(), body)
+}
+
+// ============================================================================
+// 16 & 17. laminar_qk_norm_rope_kv_append_bf16{,_batched} (Phase 2A)
+// ============================================================================
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Encodes weightless QK-RMSNorm + half-split RoPE + BF16 KV ring/linear append (single & batched) in BlockIr."
+)]
+fn build_qk_norm_rope_kv_append_bf16(
+    name: &str,
+    abi: KernelAbi,
+    launch: LaunchGeometry,
+    batched: bool,
+) -> BlockKernel {
+    let threads = launch.block_dim[0];
+    let tid = BlockExpr::Builtin(BlockBuiltin::ThreadIdxX);
+    let bdim = BlockExpr::Builtin(BlockBuiltin::BlockDimX);
+    let count_var = if batched { "batch" } else { "n_toks" };
+
+    let pos_expr = if batched {
+        BlockExpr::load_global(
+            "pos_ids",
+            ScalarType::U32,
+            BlockExpr::var("row").cast(ScalarType::U64),
+        )
+    } else {
+        BlockExpr::var("pos0").bin(BlockBinaryOp::Add, BlockExpr::var("row"))
+    };
+
+    let slot_base_expr = if batched {
+        BlockExpr::var("row").cast(ScalarType::U64).bin(
+            BlockBinaryOp::Mul,
+            BlockExpr::var("slot_kv_stride").cast(ScalarType::U64),
+        )
+    } else {
+        BlockExpr::u64_lit(0)
+    };
+
+    let make_rope_body = |x0_var: &str, x1_var: &str, d_var: &str, prefix: &str| -> Vec<LaneStmt> {
+        vec![LaneStmt::If {
+            cond: BlockExpr::var("use_rope").bin(BlockBinaryOp::Ne, BlockExpr::u32_lit(0)),
+            then_body: vec![
+                LaneStmt::Let {
+                    name: format!("{prefix}_exp"),
+                    ty: BlockType::scalar(ScalarType::F32),
+                    expr: BlockExpr::u32_lit(2)
+                        .bin(BlockBinaryOp::Mul, BlockExpr::var(d_var))
+                        .cast(ScalarType::F32)
+                        .bin(
+                            BlockBinaryOp::Div,
+                            BlockExpr::var("head_dim").cast(ScalarType::F32),
+                        ),
+                },
+                LaneStmt::Let {
+                    name: format!("{prefix}_freq"),
+                    ty: BlockType::scalar(ScalarType::F32),
+                    expr: BlockExpr::var("pos").cast(ScalarType::F32).bin(
+                        BlockBinaryOp::Div,
+                        BlockExpr::var("rope_theta")
+                            .bin(BlockBinaryOp::Pow, BlockExpr::var(format!("{prefix}_exp"))),
+                    ),
+                },
+                LaneStmt::Let {
+                    name: format!("{prefix}_sn"),
+                    ty: BlockType::scalar(ScalarType::F32),
+                    expr: BlockExpr::var(format!("{prefix}_freq")).unary(BlockUnaryOp::Sin),
+                },
+                LaneStmt::Let {
+                    name: format!("{prefix}_cs"),
+                    ty: BlockType::scalar(ScalarType::F32),
+                    expr: BlockExpr::var(format!("{prefix}_freq")).unary(BlockUnaryOp::Cos),
+                },
+                LaneStmt::Let {
+                    name: format!("{prefix}_r0"),
+                    ty: BlockType::scalar(ScalarType::F32),
+                    expr: BlockExpr::var(x0_var)
+                        .bin(BlockBinaryOp::Mul, BlockExpr::var(format!("{prefix}_cs")))
+                        .bin(
+                            BlockBinaryOp::Sub,
+                            BlockExpr::var(x1_var)
+                                .bin(BlockBinaryOp::Mul, BlockExpr::var(format!("{prefix}_sn"))),
+                        ),
+                },
+                LaneStmt::Let {
+                    name: format!("{prefix}_r1"),
+                    ty: BlockType::scalar(ScalarType::F32),
+                    expr: BlockExpr::var(x1_var)
+                        .bin(BlockBinaryOp::Mul, BlockExpr::var(format!("{prefix}_cs")))
+                        .bin(
+                            BlockBinaryOp::Add,
+                            BlockExpr::var(x0_var)
+                                .bin(BlockBinaryOp::Mul, BlockExpr::var(format!("{prefix}_sn"))),
+                        ),
+                },
+                LaneStmt::Assign {
+                    name: x0_var.to_owned(),
+                    expr: BlockExpr::var(format!("{prefix}_r0")),
+                },
+                LaneStmt::Assign {
+                    name: x1_var.to_owned(),
+                    expr: BlockExpr::var(format!("{prefix}_r1")),
+                },
+            ],
+            else_body: Vec::new(),
+        }]
+    };
+
+    let mut q_store_body = vec![
+        LaneStmt::Let {
+            name: "qx0".to_owned(),
+            ty: BlockType::scalar(ScalarType::F32),
+            expr: BlockExpr::load_global(
+                "q",
+                ScalarType::Bf16,
+                BlockExpr::var("q_off").bin(
+                    BlockBinaryOp::Add,
+                    BlockExpr::var("dq2").cast(ScalarType::U64),
+                ),
+            )
+            .codec(CodecConvertOp::Bf16ToF32)
+            .bin(BlockBinaryOp::Mul, BlockExpr::var("inv_q")),
+        },
+        LaneStmt::Let {
+            name: "qx1".to_owned(),
+            ty: BlockType::scalar(ScalarType::F32),
+            expr: BlockExpr::load_global(
+                "q",
+                ScalarType::Bf16,
+                BlockExpr::var("q_off").bin(
+                    BlockBinaryOp::Add,
+                    BlockExpr::var("dq2")
+                        .bin(BlockBinaryOp::Add, BlockExpr::var("half_d"))
+                        .cast(ScalarType::U64),
+                ),
+            )
+            .codec(CodecConvertOp::Bf16ToF32)
+            .bin(BlockBinaryOp::Mul, BlockExpr::var("inv_q")),
+        },
+    ];
+    q_store_body.extend(make_rope_body("qx0", "qx1", "dq2", "qr"));
+    q_store_body.push(LaneStmt::Store {
+        space: MemSpace::Global,
+        buf: "q".to_owned(),
+        elem_ty: ScalarType::Bf16,
+        index: BlockExpr::var("q_off").bin(
+            BlockBinaryOp::Add,
+            BlockExpr::var("dq2").cast(ScalarType::U64),
+        ),
+        value: BlockExpr::var("qx0").codec(CodecConvertOp::F32ToBf16),
+        scope: AccessScope::CrossWarp,
+        align: AlignProof::Unaligned,
+    });
+    q_store_body.push(LaneStmt::Store {
+        space: MemSpace::Global,
+        buf: "q".to_owned(),
+        elem_ty: ScalarType::Bf16,
+        index: BlockExpr::var("q_off").bin(
+            BlockBinaryOp::Add,
+            BlockExpr::var("dq2")
+                .bin(BlockBinaryOp::Add, BlockExpr::var("half_d"))
+                .cast(ScalarType::U64),
+        ),
+        value: BlockExpr::var("qx1").codec(CodecConvertOp::F32ToBf16),
+        scope: AccessScope::CrossWarp,
+        align: AlignProof::Unaligned,
+    });
+
+    let mut k_store_body = vec![
+        LaneStmt::Let {
+            name: "kx0".to_owned(),
+            ty: BlockType::scalar(ScalarType::F32),
+            expr: BlockExpr::load_global(
+                "k",
+                ScalarType::Bf16,
+                BlockExpr::var("k_off").bin(
+                    BlockBinaryOp::Add,
+                    BlockExpr::var("dk2").cast(ScalarType::U64),
+                ),
+            )
+            .codec(CodecConvertOp::Bf16ToF32)
+            .bin(BlockBinaryOp::Mul, BlockExpr::var("inv_k")),
+        },
+        LaneStmt::Let {
+            name: "kx1".to_owned(),
+            ty: BlockType::scalar(ScalarType::F32),
+            expr: BlockExpr::load_global(
+                "k",
+                ScalarType::Bf16,
+                BlockExpr::var("k_off").bin(
+                    BlockBinaryOp::Add,
+                    BlockExpr::var("dk2")
+                        .bin(BlockBinaryOp::Add, BlockExpr::var("half_d"))
+                        .cast(ScalarType::U64),
+                ),
+            )
+            .codec(CodecConvertOp::Bf16ToF32)
+            .bin(BlockBinaryOp::Mul, BlockExpr::var("inv_k")),
+        },
+    ];
+    k_store_body.extend(make_rope_body("kx0", "kx1", "dk2", "kr"));
+    k_store_body.extend([
+        LaneStmt::Let {
+            name: "k0_bf16".to_owned(),
+            ty: BlockType::scalar(ScalarType::Bf16),
+            expr: BlockExpr::var("kx0").codec(CodecConvertOp::F32ToBf16),
+        },
+        LaneStmt::Let {
+            name: "k1_bf16".to_owned(),
+            ty: BlockType::scalar(ScalarType::Bf16),
+            expr: BlockExpr::var("kx1").codec(CodecConvertOp::F32ToBf16),
+        },
+        LaneStmt::Store {
+            space: MemSpace::Global,
+            buf: "k".to_owned(),
+            elem_ty: ScalarType::Bf16,
+            index: BlockExpr::var("k_off").bin(
+                BlockBinaryOp::Add,
+                BlockExpr::var("dk2").cast(ScalarType::U64),
+            ),
+            value: BlockExpr::var("k0_bf16"),
+            scope: AccessScope::CrossWarp,
+            align: AlignProof::Unaligned,
+        },
+        LaneStmt::Store {
+            space: MemSpace::Global,
+            buf: "k".to_owned(),
+            elem_ty: ScalarType::Bf16,
+            index: BlockExpr::var("k_off").bin(
+                BlockBinaryOp::Add,
+                BlockExpr::var("dk2")
+                    .bin(BlockBinaryOp::Add, BlockExpr::var("half_d"))
+                    .cast(ScalarType::U64),
+            ),
+            value: BlockExpr::var("k1_bf16"),
+            scope: AccessScope::CrossWarp,
+            align: AlignProof::Unaligned,
+        },
+        LaneStmt::Store {
+            space: MemSpace::Global,
+            buf: "kv_k".to_owned(),
+            elem_ty: ScalarType::Bf16,
+            index: BlockExpr::var("dst_off").bin(
+                BlockBinaryOp::Add,
+                BlockExpr::var("dk2").cast(ScalarType::U64),
+            ),
+            value: BlockExpr::var("k0_bf16"),
+            scope: AccessScope::CrossWarp,
+            align: AlignProof::Unaligned,
+        },
+        LaneStmt::Store {
+            space: MemSpace::Global,
+            buf: "kv_k".to_owned(),
+            elem_ty: ScalarType::Bf16,
+            index: BlockExpr::var("dst_off").bin(
+                BlockBinaryOp::Add,
+                BlockExpr::var("dk2")
+                    .bin(BlockBinaryOp::Add, BlockExpr::var("half_d"))
+                    .cast(ScalarType::U64),
+            ),
+            value: BlockExpr::var("k1_bf16"),
+            scope: AccessScope::CrossWarp,
+            align: AlignProof::Unaligned,
+        },
+        LaneStmt::Store {
+            space: MemSpace::Global,
+            buf: "kv_v".to_owned(),
+            elem_ty: ScalarType::Bf16,
+            index: BlockExpr::var("dst_off").bin(
+                BlockBinaryOp::Add,
+                BlockExpr::var("dk2").cast(ScalarType::U64),
+            ),
+            value: BlockExpr::load_global(
+                "v",
+                ScalarType::Bf16,
+                BlockExpr::var("k_off").bin(
+                    BlockBinaryOp::Add,
+                    BlockExpr::var("dk2").cast(ScalarType::U64),
+                ),
+            ),
+            scope: AccessScope::CrossWarp,
+            align: AlignProof::Unaligned,
+        },
+        LaneStmt::Store {
+            space: MemSpace::Global,
+            buf: "kv_v".to_owned(),
+            elem_ty: ScalarType::Bf16,
+            index: BlockExpr::var("dst_off").bin(
+                BlockBinaryOp::Add,
+                BlockExpr::var("dk2")
+                    .bin(BlockBinaryOp::Add, BlockExpr::var("half_d"))
+                    .cast(ScalarType::U64),
+            ),
+            value: BlockExpr::load_global(
+                "v",
+                ScalarType::Bf16,
+                BlockExpr::var("k_off").bin(
+                    BlockBinaryOp::Add,
+                    BlockExpr::var("dk2")
+                        .bin(BlockBinaryOp::Add, BlockExpr::var("half_d"))
+                        .cast(ScalarType::U64),
+                ),
+            ),
+            scope: AccessScope::CrossWarp,
+            align: AlignProof::Unaligned,
+        },
+    ]);
+
+    let body = vec![
+        BlockStmt::Let {
+            name: "h_idx".to_owned(),
+            ty: BlockType::scalar(ScalarType::U32),
+            expr: BlockExpr::Builtin(BlockBuiltin::BlockIdxX),
+        },
+        BlockStmt::Let {
+            name: "row".to_owned(),
+            ty: BlockType::scalar(ScalarType::U32),
+            expr: BlockExpr::Builtin(BlockBuiltin::BlockIdxY),
+        },
+        BlockStmt::UniformEarlyReturn {
+            cond: BlockExpr::var("row")
+                .bin(BlockBinaryOp::Ge, BlockExpr::var(count_var))
+                .bin(
+                    BlockBinaryOp::Or,
+                    BlockExpr::var("h_idx").bin(
+                        BlockBinaryOp::Ge,
+                        BlockExpr::var("n_q").bin(BlockBinaryOp::Add, BlockExpr::var("n_kv")),
+                    ),
+                ),
+        },
+        BlockStmt::Let {
+            name: "half_d".to_owned(),
+            ty: BlockType::scalar(ScalarType::U32),
+            expr: BlockExpr::var("head_dim").bin(BlockBinaryOp::Shr, BlockExpr::u32_lit(1)),
+        },
+        BlockStmt::Let {
+            name: "pos".to_owned(),
+            ty: BlockType::scalar(ScalarType::U32),
+            expr: pos_expr,
+        },
+        BlockStmt::UniformIf {
+            cond: BlockExpr::var("h_idx").bin(BlockBinaryOp::Lt, BlockExpr::var("n_q")),
+            then_body: vec![
+                BlockStmt::Let {
+                    name: "q_off".to_owned(),
+                    ty: BlockType::scalar(ScalarType::U64),
+                    expr: BlockExpr::var("row")
+                        .cast(ScalarType::U64)
+                        .bin(
+                            BlockBinaryOp::Mul,
+                            BlockExpr::var("n_q").cast(ScalarType::U64),
+                        )
+                        .bin(
+                            BlockBinaryOp::Add,
+                            BlockExpr::var("h_idx").cast(ScalarType::U64),
+                        )
+                        .bin(
+                            BlockBinaryOp::Mul,
+                            BlockExpr::var("head_dim").cast(ScalarType::U64),
+                        ),
+                },
+                BlockStmt::Let {
+                    name: "ss_q".to_owned(),
+                    ty: BlockType::scalar(ScalarType::F32),
+                    expr: BlockExpr::f32_lit(0.0),
+                },
+                BlockStmt::LaneFor {
+                    var: "dq".to_owned(),
+                    ty: ScalarType::U32,
+                    start: tid.clone(),
+                    end: BlockExpr::var("half_d"),
+                    step: ForStep::Add(bdim.clone()),
+                    unroll: None,
+                    body: vec![
+                        LaneStmt::Let {
+                            name: "v0".to_owned(),
+                            ty: BlockType::scalar(ScalarType::F32),
+                            expr: BlockExpr::load_global(
+                                "q",
+                                ScalarType::Bf16,
+                                BlockExpr::var("q_off").bin(
+                                    BlockBinaryOp::Add,
+                                    BlockExpr::var("dq").cast(ScalarType::U64),
+                                ),
+                            )
+                            .codec(CodecConvertOp::Bf16ToF32),
+                        },
+                        LaneStmt::Let {
+                            name: "v1".to_owned(),
+                            ty: BlockType::scalar(ScalarType::F32),
+                            expr: BlockExpr::load_global(
+                                "q",
+                                ScalarType::Bf16,
+                                BlockExpr::var("q_off").bin(
+                                    BlockBinaryOp::Add,
+                                    BlockExpr::var("dq")
+                                        .bin(BlockBinaryOp::Add, BlockExpr::var("half_d"))
+                                        .cast(ScalarType::U64),
+                                ),
+                            )
+                            .codec(CodecConvertOp::Bf16ToF32),
+                        },
+                        LaneStmt::Assign {
+                            name: "ss_q".to_owned(),
+                            expr: BlockExpr::fma(
+                                BlockExpr::var("v0"),
+                                BlockExpr::var("v0"),
+                                BlockExpr::fma(
+                                    BlockExpr::var("v1"),
+                                    BlockExpr::var("v1"),
+                                    BlockExpr::var("ss_q"),
+                                ),
+                            ),
+                        },
+                    ],
+                },
+                BlockStmt::BlockReduce {
+                    dst: "tot_ss_q".to_owned(),
+                    op: BlockReduceOp::Sum,
+                    value: BlockExpr::var("ss_q"),
+                    scratch: "s_red".to_owned(),
+                    width: threads,
+                    trailing_barrier: false,
+                },
+                BlockStmt::Let {
+                    name: "inv_q".to_owned(),
+                    ty: BlockType::scalar(ScalarType::F32),
+                    expr: BlockExpr::var("tot_ss_q")
+                        .bin(
+                            BlockBinaryOp::Div,
+                            BlockExpr::var("head_dim").cast(ScalarType::F32),
+                        )
+                        .bin(BlockBinaryOp::Add, BlockExpr::var("eps"))
+                        .unary(BlockUnaryOp::Rsqrt),
+                },
+                BlockStmt::LaneFor {
+                    var: "dq2".to_owned(),
+                    ty: ScalarType::U32,
+                    start: tid.clone(),
+                    end: BlockExpr::var("half_d"),
+                    step: ForStep::Add(bdim.clone()),
+                    unroll: None,
+                    body: q_store_body,
+                },
+            ],
+            else_body: vec![
+                BlockStmt::Let {
+                    name: "h_kv".to_owned(),
+                    ty: BlockType::scalar(ScalarType::U32),
+                    expr: BlockExpr::var("h_idx").bin(BlockBinaryOp::Sub, BlockExpr::var("n_q")),
+                },
+                BlockStmt::Let {
+                    name: "k_off".to_owned(),
+                    ty: BlockType::scalar(ScalarType::U64),
+                    expr: BlockExpr::var("row")
+                        .cast(ScalarType::U64)
+                        .bin(
+                            BlockBinaryOp::Mul,
+                            BlockExpr::var("n_kv").cast(ScalarType::U64),
+                        )
+                        .bin(
+                            BlockBinaryOp::Add,
+                            BlockExpr::var("h_kv").cast(ScalarType::U64),
+                        )
+                        .bin(
+                            BlockBinaryOp::Mul,
+                            BlockExpr::var("head_dim").cast(ScalarType::U64),
+                        ),
+                },
+                BlockStmt::Let {
+                    name: "slot".to_owned(),
+                    ty: BlockType::scalar(ScalarType::U32),
+                    expr: BlockExpr::select(
+                        BlockExpr::var("is_ring").bin(BlockBinaryOp::Ne, BlockExpr::u32_lit(0)),
+                        BlockExpr::var("pos").bin(BlockBinaryOp::Rem, BlockExpr::var("kv_cap")),
+                        BlockExpr::var("pos"),
+                    ),
+                },
+                BlockStmt::Let {
+                    name: "dst_off".to_owned(),
+                    ty: BlockType::scalar(ScalarType::U64),
+                    expr: slot_base_expr.bin(
+                        BlockBinaryOp::Add,
+                        BlockExpr::var("slot")
+                            .cast(ScalarType::U64)
+                            .bin(
+                                BlockBinaryOp::Mul,
+                                BlockExpr::var("n_kv").cast(ScalarType::U64),
+                            )
+                            .bin(
+                                BlockBinaryOp::Add,
+                                BlockExpr::var("h_kv").cast(ScalarType::U64),
+                            )
+                            .bin(
+                                BlockBinaryOp::Mul,
+                                BlockExpr::var("head_dim").cast(ScalarType::U64),
+                            ),
+                    ),
+                },
+                BlockStmt::Let {
+                    name: "ss_k".to_owned(),
+                    ty: BlockType::scalar(ScalarType::F32),
+                    expr: BlockExpr::f32_lit(0.0),
+                },
+                BlockStmt::LaneFor {
+                    var: "dk".to_owned(),
+                    ty: ScalarType::U32,
+                    start: tid.clone(),
+                    end: BlockExpr::var("half_d"),
+                    step: ForStep::Add(bdim.clone()),
+                    unroll: None,
+                    body: vec![
+                        LaneStmt::Let {
+                            name: "kv0".to_owned(),
+                            ty: BlockType::scalar(ScalarType::F32),
+                            expr: BlockExpr::load_global(
+                                "k",
+                                ScalarType::Bf16,
+                                BlockExpr::var("k_off").bin(
+                                    BlockBinaryOp::Add,
+                                    BlockExpr::var("dk").cast(ScalarType::U64),
+                                ),
+                            )
+                            .codec(CodecConvertOp::Bf16ToF32),
+                        },
+                        LaneStmt::Let {
+                            name: "kv1".to_owned(),
+                            ty: BlockType::scalar(ScalarType::F32),
+                            expr: BlockExpr::load_global(
+                                "k",
+                                ScalarType::Bf16,
+                                BlockExpr::var("k_off").bin(
+                                    BlockBinaryOp::Add,
+                                    BlockExpr::var("dk")
+                                        .bin(BlockBinaryOp::Add, BlockExpr::var("half_d"))
+                                        .cast(ScalarType::U64),
+                                ),
+                            )
+                            .codec(CodecConvertOp::Bf16ToF32),
+                        },
+                        LaneStmt::Assign {
+                            name: "ss_k".to_owned(),
+                            expr: BlockExpr::fma(
+                                BlockExpr::var("kv0"),
+                                BlockExpr::var("kv0"),
+                                BlockExpr::fma(
+                                    BlockExpr::var("kv1"),
+                                    BlockExpr::var("kv1"),
+                                    BlockExpr::var("ss_k"),
+                                ),
+                            ),
+                        },
+                    ],
+                },
+                BlockStmt::BlockReduce {
+                    dst: "tot_ss_k".to_owned(),
+                    op: BlockReduceOp::Sum,
+                    value: BlockExpr::var("ss_k"),
+                    scratch: "s_red".to_owned(),
+                    width: threads,
+                    trailing_barrier: false,
+                },
+                BlockStmt::Let {
+                    name: "inv_k".to_owned(),
+                    ty: BlockType::scalar(ScalarType::F32),
+                    expr: BlockExpr::var("tot_ss_k")
+                        .bin(
+                            BlockBinaryOp::Div,
+                            BlockExpr::var("head_dim").cast(ScalarType::F32),
+                        )
+                        .bin(BlockBinaryOp::Add, BlockExpr::var("eps"))
+                        .unary(BlockUnaryOp::Rsqrt),
+                },
+                BlockStmt::LaneFor {
+                    var: "dk2".to_owned(),
+                    ty: ScalarType::U32,
+                    start: tid,
+                    end: BlockExpr::var("half_d"),
+                    step: ForStep::Add(bdim),
+                    unroll: None,
+                    body: k_store_body,
+                },
+            ],
+        },
+    ];
+
+    mk_kernel(
+        name,
+        abi,
+        launch,
+        vec![SharedAlloc::new(
+            "s_red",
+            ScalarType::F32,
+            threads as usize,
+            0,
+        )],
+        body,
+    )
+}
+
+// ============================================================================
+// 18 & 19. laminar_qk_norm_kv_append_nvfp4{,_batched} (Phase 2A)
+// ============================================================================
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Encodes weightless QK-RMSNorm + unit-scale NVFP4 block-16 KV append (single & batched) in BlockIr."
+)]
+fn build_qk_norm_kv_append_nvfp4(
+    name: &str,
+    abi: KernelAbi,
+    launch: LaunchGeometry,
+    batched: bool,
+) -> BlockKernel {
+    let threads = launch.block_dim[0];
+    let tid = BlockExpr::Builtin(BlockBuiltin::ThreadIdxX);
+    let bdim = BlockExpr::Builtin(BlockBuiltin::BlockDimX);
+    let count_var = if batched { "batch" } else { "n_toks" };
+
+    let tok_slot_expr = if batched {
+        BlockExpr::load_global(
+            "slot_tok_offsets",
+            ScalarType::U32,
+            BlockExpr::var("row").cast(ScalarType::U64),
+        )
+        .cast(ScalarType::U64)
+        .bin(
+            BlockBinaryOp::Add,
+            BlockExpr::load_global(
+                "pos_ids",
+                ScalarType::U32,
+                BlockExpr::var("row").cast(ScalarType::U64),
+            )
+            .cast(ScalarType::U64),
+        )
+    } else {
+        BlockExpr::var("pos0").cast(ScalarType::U64).bin(
+            BlockBinaryOp::Add,
+            BlockExpr::var("row").cast(ScalarType::U64),
+        )
+    };
+
+    let body = vec![
+        BlockStmt::Let {
+            name: "h_idx".to_owned(),
+            ty: BlockType::scalar(ScalarType::U32),
+            expr: BlockExpr::Builtin(BlockBuiltin::BlockIdxX),
+        },
+        BlockStmt::Let {
+            name: "row".to_owned(),
+            ty: BlockType::scalar(ScalarType::U32),
+            expr: BlockExpr::Builtin(BlockBuiltin::BlockIdxY),
+        },
+        BlockStmt::UniformEarlyReturn {
+            cond: BlockExpr::var("row")
+                .bin(BlockBinaryOp::Ge, BlockExpr::var(count_var))
+                .bin(
+                    BlockBinaryOp::Or,
+                    BlockExpr::var("h_idx").bin(
+                        BlockBinaryOp::Ge,
+                        BlockExpr::var("n_q").bin(BlockBinaryOp::Add, BlockExpr::var("n_kv")),
+                    ),
+                ),
+        },
+        BlockStmt::UniformIf {
+            cond: BlockExpr::var("h_idx").bin(BlockBinaryOp::Lt, BlockExpr::var("n_q")),
+            then_body: vec![
+                BlockStmt::Let {
+                    name: "q_off".to_owned(),
+                    ty: BlockType::scalar(ScalarType::U64),
+                    expr: BlockExpr::var("row")
+                        .cast(ScalarType::U64)
+                        .bin(
+                            BlockBinaryOp::Mul,
+                            BlockExpr::var("n_q").cast(ScalarType::U64),
+                        )
+                        .bin(
+                            BlockBinaryOp::Add,
+                            BlockExpr::var("h_idx").cast(ScalarType::U64),
+                        )
+                        .bin(
+                            BlockBinaryOp::Mul,
+                            BlockExpr::var("head_dim").cast(ScalarType::U64),
+                        ),
+                },
+                BlockStmt::Let {
+                    name: "ss_q".to_owned(),
+                    ty: BlockType::scalar(ScalarType::F32),
+                    expr: BlockExpr::f32_lit(0.0),
+                },
+                BlockStmt::LaneFor {
+                    var: "dq".to_owned(),
+                    ty: ScalarType::U32,
+                    start: tid.clone(),
+                    end: BlockExpr::var("head_dim"),
+                    step: ForStep::Add(bdim.clone()),
+                    unroll: None,
+                    body: vec![
+                        LaneStmt::Let {
+                            name: "qv".to_owned(),
+                            ty: BlockType::scalar(ScalarType::F32),
+                            expr: BlockExpr::load_global(
+                                "q",
+                                ScalarType::Bf16,
+                                BlockExpr::var("q_off").bin(
+                                    BlockBinaryOp::Add,
+                                    BlockExpr::var("dq").cast(ScalarType::U64),
+                                ),
+                            )
+                            .codec(CodecConvertOp::Bf16ToF32),
+                        },
+                        LaneStmt::Assign {
+                            name: "ss_q".to_owned(),
+                            expr: BlockExpr::fma(
+                                BlockExpr::var("qv"),
+                                BlockExpr::var("qv"),
+                                BlockExpr::var("ss_q"),
+                            ),
+                        },
+                    ],
+                },
+                BlockStmt::BlockReduce {
+                    dst: "tot_ss_q".to_owned(),
+                    op: BlockReduceOp::Sum,
+                    value: BlockExpr::var("ss_q"),
+                    scratch: "s_red".to_owned(),
+                    width: threads,
+                    trailing_barrier: false,
+                },
+                BlockStmt::Let {
+                    name: "inv_q".to_owned(),
+                    ty: BlockType::scalar(ScalarType::F32),
+                    expr: BlockExpr::var("tot_ss_q")
+                        .bin(
+                            BlockBinaryOp::Div,
+                            BlockExpr::var("head_dim").cast(ScalarType::F32),
+                        )
+                        .bin(BlockBinaryOp::Add, BlockExpr::var("eps"))
+                        .unary(BlockUnaryOp::Rsqrt),
+                },
+                BlockStmt::LaneFor {
+                    var: "dq2".to_owned(),
+                    ty: ScalarType::U32,
+                    start: tid.clone(),
+                    end: BlockExpr::var("head_dim"),
+                    step: ForStep::Add(bdim.clone()),
+                    unroll: None,
+                    body: vec![LaneStmt::Store {
+                        space: MemSpace::Global,
+                        buf: "q".to_owned(),
+                        elem_ty: ScalarType::Bf16,
+                        index: BlockExpr::var("q_off").bin(
+                            BlockBinaryOp::Add,
+                            BlockExpr::var("dq2").cast(ScalarType::U64),
+                        ),
+                        value: BlockExpr::load_global(
+                            "q",
+                            ScalarType::Bf16,
+                            BlockExpr::var("q_off").bin(
+                                BlockBinaryOp::Add,
+                                BlockExpr::var("dq2").cast(ScalarType::U64),
+                            ),
+                        )
+                        .codec(CodecConvertOp::Bf16ToF32)
+                        .bin(BlockBinaryOp::Mul, BlockExpr::var("inv_q"))
+                        .codec(CodecConvertOp::F32ToBf16),
+                        scope: AccessScope::CrossWarp,
+                        align: AlignProof::Unaligned,
+                    }],
+                },
+            ],
+            else_body: vec![
+                BlockStmt::Let {
+                    name: "h_kv".to_owned(),
+                    ty: BlockType::scalar(ScalarType::U32),
+                    expr: BlockExpr::var("h_idx").bin(BlockBinaryOp::Sub, BlockExpr::var("n_q")),
+                },
+                BlockStmt::Let {
+                    name: "k_off".to_owned(),
+                    ty: BlockType::scalar(ScalarType::U64),
+                    expr: BlockExpr::var("row")
+                        .cast(ScalarType::U64)
+                        .bin(
+                            BlockBinaryOp::Mul,
+                            BlockExpr::var("n_kv").cast(ScalarType::U64),
+                        )
+                        .bin(
+                            BlockBinaryOp::Add,
+                            BlockExpr::var("h_kv").cast(ScalarType::U64),
+                        )
+                        .bin(
+                            BlockBinaryOp::Mul,
+                            BlockExpr::var("head_dim").cast(ScalarType::U64),
+                        ),
+                },
+                BlockStmt::Let {
+                    name: "ss_k".to_owned(),
+                    ty: BlockType::scalar(ScalarType::F32),
+                    expr: BlockExpr::f32_lit(0.0),
+                },
+                BlockStmt::LaneFor {
+                    var: "dk".to_owned(),
+                    ty: ScalarType::U32,
+                    start: tid.clone(),
+                    end: BlockExpr::var("head_dim"),
+                    step: ForStep::Add(bdim.clone()),
+                    unroll: None,
+                    body: vec![
+                        LaneStmt::Let {
+                            name: "kv".to_owned(),
+                            ty: BlockType::scalar(ScalarType::F32),
+                            expr: BlockExpr::load_global(
+                                "k",
+                                ScalarType::Bf16,
+                                BlockExpr::var("k_off").bin(
+                                    BlockBinaryOp::Add,
+                                    BlockExpr::var("dk").cast(ScalarType::U64),
+                                ),
+                            )
+                            .codec(CodecConvertOp::Bf16ToF32),
+                        },
+                        LaneStmt::Let {
+                            name: "vv".to_owned(),
+                            ty: BlockType::scalar(ScalarType::F32),
+                            expr: BlockExpr::load_global(
+                                "v",
+                                ScalarType::Bf16,
+                                BlockExpr::var("k_off").bin(
+                                    BlockBinaryOp::Add,
+                                    BlockExpr::var("dk").cast(ScalarType::U64),
+                                ),
+                            )
+                            .codec(CodecConvertOp::Bf16ToF32),
+                        },
+                        LaneStmt::Store {
+                            space: MemSpace::Shared,
+                            buf: "s_k".to_owned(),
+                            elem_ty: ScalarType::F32,
+                            index: BlockExpr::var("dk"),
+                            value: BlockExpr::var("kv"),
+                            scope: AccessScope::DisjointPerLane,
+                            align: AlignProof::Unaligned,
+                        },
+                        LaneStmt::Store {
+                            space: MemSpace::Shared,
+                            buf: "s_v".to_owned(),
+                            elem_ty: ScalarType::F32,
+                            index: BlockExpr::var("dk"),
+                            value: BlockExpr::var("vv"),
+                            scope: AccessScope::DisjointPerLane,
+                            align: AlignProof::Unaligned,
+                        },
+                        LaneStmt::Assign {
+                            name: "ss_k".to_owned(),
+                            expr: BlockExpr::fma(
+                                BlockExpr::var("kv"),
+                                BlockExpr::var("kv"),
+                                BlockExpr::var("ss_k"),
+                            ),
+                        },
+                    ],
+                },
+                BlockStmt::BlockReduce {
+                    dst: "tot_ss_k".to_owned(),
+                    op: BlockReduceOp::Sum,
+                    value: BlockExpr::var("ss_k"),
+                    scratch: "s_red".to_owned(),
+                    width: threads,
+                    trailing_barrier: false,
+                },
+                BlockStmt::Let {
+                    name: "inv_k".to_owned(),
+                    ty: BlockType::scalar(ScalarType::F32),
+                    expr: BlockExpr::var("tot_ss_k")
+                        .bin(
+                            BlockBinaryOp::Div,
+                            BlockExpr::var("head_dim").cast(ScalarType::F32),
+                        )
+                        .bin(BlockBinaryOp::Add, BlockExpr::var("eps"))
+                        .unary(BlockUnaryOp::Rsqrt),
+                },
+                BlockStmt::LaneFor {
+                    var: "dk2".to_owned(),
+                    ty: ScalarType::U32,
+                    start: tid.clone(),
+                    end: BlockExpr::var("head_dim"),
+                    step: ForStep::Add(bdim.clone()),
+                    unroll: None,
+                    body: vec![
+                        LaneStmt::Let {
+                            name: "kn".to_owned(),
+                            ty: BlockType::scalar(ScalarType::F32),
+                            expr: BlockExpr::load_shared(
+                                "s_k",
+                                ScalarType::F32,
+                                BlockExpr::var("dk2"),
+                                AccessScope::DisjointPerLane,
+                            )
+                            .bin(BlockBinaryOp::Mul, BlockExpr::var("inv_k")),
+                        },
+                        LaneStmt::Store {
+                            space: MemSpace::Shared,
+                            buf: "s_k".to_owned(),
+                            elem_ty: ScalarType::F32,
+                            index: BlockExpr::var("dk2"),
+                            value: BlockExpr::var("kn"),
+                            scope: AccessScope::DisjointPerLane,
+                            align: AlignProof::Unaligned,
+                        },
+                        LaneStmt::Store {
+                            space: MemSpace::Global,
+                            buf: "k".to_owned(),
+                            elem_ty: ScalarType::Bf16,
+                            index: BlockExpr::var("k_off").bin(
+                                BlockBinaryOp::Add,
+                                BlockExpr::var("dk2").cast(ScalarType::U64),
+                            ),
+                            value: BlockExpr::var("kn").codec(CodecConvertOp::F32ToBf16),
+                            scope: AccessScope::CrossWarp,
+                            align: AlignProof::Unaligned,
+                        },
+                    ],
+                },
+                BlockStmt::Sync(SyncOp::cta_shared()),
+                BlockStmt::Let {
+                    name: "slot_h".to_owned(),
+                    ty: BlockType::scalar(ScalarType::U64),
+                    expr: tok_slot_expr
+                        .bin(
+                            BlockBinaryOp::Mul,
+                            BlockExpr::var("n_kv").cast(ScalarType::U64),
+                        )
+                        .bin(
+                            BlockBinaryOp::Add,
+                            BlockExpr::var("h_kv").cast(ScalarType::U64),
+                        ),
+                },
+                BlockStmt::Let {
+                    name: "half_d".to_owned(),
+                    ty: BlockType::scalar(ScalarType::U32),
+                    expr: BlockExpr::var("head_dim").bin(BlockBinaryOp::Shr, BlockExpr::u32_lit(1)),
+                },
+                BlockStmt::Let {
+                    name: "n_blk".to_owned(),
+                    ty: BlockType::scalar(ScalarType::U32),
+                    expr: BlockExpr::var("head_dim").bin(BlockBinaryOp::Shr, BlockExpr::u32_lit(4)),
+                },
+                BlockStmt::LaneFor {
+                    var: "blk".to_owned(),
+                    ty: ScalarType::U32,
+                    start: tid,
+                    end: BlockExpr::var("n_blk"),
+                    step: ForStep::Add(bdim),
+                    unroll: None,
+                    body: vec![
+                        LaneStmt::Let {
+                            name: "kamax".to_owned(),
+                            ty: BlockType::scalar(ScalarType::F32),
+                            expr: BlockExpr::f32_lit(0.0),
+                        },
+                        LaneStmt::Let {
+                            name: "vamax".to_owned(),
+                            ty: BlockType::scalar(ScalarType::F32),
+                            expr: BlockExpr::f32_lit(0.0),
+                        },
+                        LaneStmt::For {
+                            var: "j".to_owned(),
+                            ty: ScalarType::U32,
+                            start: BlockExpr::u32_lit(0),
+                            end: BlockExpr::u32_lit(16),
+                            step: ForStep::Add(BlockExpr::u32_lit(1)),
+                            unroll: Some(16),
+                            body: vec![
+                                LaneStmt::Let {
+                                    name: "sidx".to_owned(),
+                                    ty: BlockType::scalar(ScalarType::U32),
+                                    expr: BlockExpr::var("blk")
+                                        .bin(BlockBinaryOp::Mul, BlockExpr::u32_lit(16))
+                                        .bin(BlockBinaryOp::Add, BlockExpr::var("j")),
+                                },
+                                LaneStmt::Assign {
+                                    name: "kamax".to_owned(),
+                                    expr: BlockExpr::var("kamax").bin(
+                                        BlockBinaryOp::Max,
+                                        BlockExpr::load_shared(
+                                            "s_k",
+                                            ScalarType::F32,
+                                            BlockExpr::var("sidx"),
+                                            AccessScope::CrossWarp,
+                                        )
+                                        .unary(BlockUnaryOp::Abs),
+                                    ),
+                                },
+                                LaneStmt::Assign {
+                                    name: "vamax".to_owned(),
+                                    expr: BlockExpr::var("vamax").bin(
+                                        BlockBinaryOp::Max,
+                                        BlockExpr::load_shared(
+                                            "s_v",
+                                            ScalarType::F32,
+                                            BlockExpr::var("sidx"),
+                                            AccessScope::CrossWarp,
+                                        )
+                                        .unary(BlockUnaryOp::Abs),
+                                    ),
+                                },
+                            ],
+                        },
+                        LaneStmt::Let {
+                            name: "ksc_u8".to_owned(),
+                            ty: BlockType::scalar(ScalarType::U8),
+                            expr: BlockExpr::var("kamax")
+                                .bin(BlockBinaryOp::Div, BlockExpr::f32_lit(6.0))
+                                .bin(BlockBinaryOp::Max, BlockExpr::f32_lit(1.0 / 512.0))
+                                .codec(CodecConvertOp::F32ToE4m3),
+                        },
+                        LaneStmt::Let {
+                            name: "vsc_u8".to_owned(),
+                            ty: BlockType::scalar(ScalarType::U8),
+                            expr: BlockExpr::var("vamax")
+                                .bin(BlockBinaryOp::Div, BlockExpr::f32_lit(6.0))
+                                .bin(BlockBinaryOp::Max, BlockExpr::f32_lit(1.0 / 512.0))
+                                .codec(CodecConvertOp::F32ToE4m3),
+                        },
+                        LaneStmt::Let {
+                            name: "kinv".to_owned(),
+                            ty: BlockType::scalar(ScalarType::F32),
+                            expr: BlockExpr::f32_lit(1.0).bin(
+                                BlockBinaryOp::Div,
+                                BlockExpr::var("ksc_u8").codec(CodecConvertOp::E4m3ToF32),
+                            ),
+                        },
+                        LaneStmt::Let {
+                            name: "vinv".to_owned(),
+                            ty: BlockType::scalar(ScalarType::F32),
+                            expr: BlockExpr::f32_lit(1.0).bin(
+                                BlockBinaryOp::Div,
+                                BlockExpr::var("vsc_u8").codec(CodecConvertOp::E4m3ToF32),
+                            ),
+                        },
+                        LaneStmt::Let {
+                            name: "sc_idx".to_owned(),
+                            ty: BlockType::scalar(ScalarType::U64),
+                            expr: BlockExpr::var("slot_h")
+                                .bin(
+                                    BlockBinaryOp::Mul,
+                                    BlockExpr::var("n_blk").cast(ScalarType::U64),
+                                )
+                                .bin(
+                                    BlockBinaryOp::Add,
+                                    BlockExpr::var("blk").cast(ScalarType::U64),
+                                ),
+                        },
+                        LaneStmt::Store {
+                            space: MemSpace::Global,
+                            buf: "kv_k_sc".to_owned(),
+                            elem_ty: ScalarType::U8,
+                            index: BlockExpr::var("sc_idx"),
+                            value: BlockExpr::var("ksc_u8"),
+                            scope: AccessScope::CrossWarp,
+                            align: AlignProof::Unaligned,
+                        },
+                        LaneStmt::Store {
+                            space: MemSpace::Global,
+                            buf: "kv_v_sc".to_owned(),
+                            elem_ty: ScalarType::U8,
+                            index: BlockExpr::var("sc_idx"),
+                            value: BlockExpr::var("vsc_u8"),
+                            scope: AccessScope::CrossWarp,
+                            align: AlignProof::Unaligned,
+                        },
+                        LaneStmt::Let {
+                            name: "u_off".to_owned(),
+                            ty: BlockType::scalar(ScalarType::U64),
+                            expr: BlockExpr::var("slot_h")
+                                .bin(
+                                    BlockBinaryOp::Mul,
+                                    BlockExpr::var("half_d").cast(ScalarType::U64),
+                                )
+                                .bin(
+                                    BlockBinaryOp::Add,
+                                    BlockExpr::var("blk")
+                                        .bin(BlockBinaryOp::Mul, BlockExpr::u32_lit(8))
+                                        .cast(ScalarType::U64),
+                                ),
+                        },
+                        LaneStmt::For {
+                            var: "p".to_owned(),
+                            ty: ScalarType::U32,
+                            start: BlockExpr::u32_lit(0),
+                            end: BlockExpr::u32_lit(8),
+                            step: ForStep::Add(BlockExpr::u32_lit(1)),
+                            unroll: Some(8),
+                            body: vec![
+                                LaneStmt::Let {
+                                    name: "e0".to_owned(),
+                                    ty: BlockType::scalar(ScalarType::U32),
+                                    expr: BlockExpr::var("blk")
+                                        .bin(BlockBinaryOp::Mul, BlockExpr::u32_lit(16))
+                                        .bin(
+                                            BlockBinaryOp::Add,
+                                            BlockExpr::var("p")
+                                                .bin(BlockBinaryOp::Mul, BlockExpr::u32_lit(2)),
+                                        ),
+                                },
+                                LaneStmt::Let {
+                                    name: "kn0".to_owned(),
+                                    ty: BlockType::scalar(ScalarType::U8),
+                                    expr: BlockExpr::load_shared(
+                                        "s_k",
+                                        ScalarType::F32,
+                                        BlockExpr::var("e0"),
+                                        AccessScope::CrossWarp,
+                                    )
+                                    .bin(BlockBinaryOp::Mul, BlockExpr::var("kinv"))
+                                    .codec(CodecConvertOp::F32ToE2m1Nibble),
+                                },
+                                LaneStmt::Let {
+                                    name: "kn1".to_owned(),
+                                    ty: BlockType::scalar(ScalarType::U8),
+                                    expr: BlockExpr::load_shared(
+                                        "s_k",
+                                        ScalarType::F32,
+                                        BlockExpr::var("e0")
+                                            .bin(BlockBinaryOp::Add, BlockExpr::u32_lit(1)),
+                                        AccessScope::CrossWarp,
+                                    )
+                                    .bin(BlockBinaryOp::Mul, BlockExpr::var("kinv"))
+                                    .codec(CodecConvertOp::F32ToE2m1Nibble),
+                                },
+                                LaneStmt::Store {
+                                    space: MemSpace::Global,
+                                    buf: "kv_k_u8".to_owned(),
+                                    elem_ty: ScalarType::U8,
+                                    index: BlockExpr::var("u_off").bin(
+                                        BlockBinaryOp::Add,
+                                        BlockExpr::var("p").cast(ScalarType::U64),
+                                    ),
+                                    value: BlockExpr::var("kn0")
+                                        .cast(ScalarType::U32)
+                                        .bin(
+                                            BlockBinaryOp::BitOr,
+                                            BlockExpr::var("kn1")
+                                                .cast(ScalarType::U32)
+                                                .bin(BlockBinaryOp::Shl, BlockExpr::u32_lit(4)),
+                                        )
+                                        .cast(ScalarType::U8),
+                                    scope: AccessScope::CrossWarp,
+                                    align: AlignProof::Unaligned,
+                                },
+                                LaneStmt::Let {
+                                    name: "vn0".to_owned(),
+                                    ty: BlockType::scalar(ScalarType::U8),
+                                    expr: BlockExpr::load_shared(
+                                        "s_v",
+                                        ScalarType::F32,
+                                        BlockExpr::var("e0"),
+                                        AccessScope::CrossWarp,
+                                    )
+                                    .bin(BlockBinaryOp::Mul, BlockExpr::var("vinv"))
+                                    .codec(CodecConvertOp::F32ToE2m1Nibble),
+                                },
+                                LaneStmt::Let {
+                                    name: "vn1".to_owned(),
+                                    ty: BlockType::scalar(ScalarType::U8),
+                                    expr: BlockExpr::load_shared(
+                                        "s_v",
+                                        ScalarType::F32,
+                                        BlockExpr::var("e0")
+                                            .bin(BlockBinaryOp::Add, BlockExpr::u32_lit(1)),
+                                        AccessScope::CrossWarp,
+                                    )
+                                    .bin(BlockBinaryOp::Mul, BlockExpr::var("vinv"))
+                                    .codec(CodecConvertOp::F32ToE2m1Nibble),
+                                },
+                                LaneStmt::Store {
+                                    space: MemSpace::Global,
+                                    buf: "kv_v_u8".to_owned(),
+                                    elem_ty: ScalarType::U8,
+                                    index: BlockExpr::var("u_off").bin(
+                                        BlockBinaryOp::Add,
+                                        BlockExpr::var("p").cast(ScalarType::U64),
+                                    ),
+                                    value: BlockExpr::var("vn0")
+                                        .cast(ScalarType::U32)
+                                        .bin(
+                                            BlockBinaryOp::BitOr,
+                                            BlockExpr::var("vn1")
+                                                .cast(ScalarType::U32)
+                                                .bin(BlockBinaryOp::Shl, BlockExpr::u32_lit(4)),
+                                        )
+                                        .cast(ScalarType::U8),
+                                    scope: AccessScope::CrossWarp,
+                                    align: AlignProof::Unaligned,
+                                },
+                            ],
+                        },
+                    ],
+                },
+            ],
+        },
+    ];
+
+    let red_bytes = (threads as usize) * 4;
+    mk_kernel(
+        name,
+        abi,
+        launch,
+        vec![
+            SharedAlloc::new("s_red", ScalarType::F32, threads as usize, 0),
+            SharedAlloc::new("s_k", ScalarType::F32, 256, red_bytes),
+            SharedAlloc::new("s_v", ScalarType::F32, 256, red_bytes + 256 * 4),
+        ],
+        body,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4278,7 +5851,7 @@ mod tests {
     };
 
     #[test]
-    fn all_14_phase1_canonical_kernels_lower_verify_and_emit_all_4_backends() {
+    fn all_19_canonical_kernels_lower_verify_and_emit_all_4_backends() {
         let progs = canonical_core_programs();
         let mut lowered_names = Vec::new();
 
@@ -4332,13 +5905,94 @@ mod tests {
             }
         }
 
-        assert_eq!(lowered_names.len(), BLOCK_IR_PHASE1_KERNEL_NAMES.len());
-        for expected in BLOCK_IR_PHASE1_KERNEL_NAMES {
+        assert_eq!(lowered_names.len(), BLOCK_IR_CANONICAL_KERNEL_NAMES.len());
+        for expected in BLOCK_IR_CANONICAL_KERNEL_NAMES {
             assert!(
                 lowered_names.iter().any(|n| n == expected),
-                "expected Phase 1 BlockIr kernel `{expected}` was not lowered"
+                "expected canonical BlockIr kernel `{expected}` was not lowered"
             );
         }
+    }
+
+    #[test]
+    fn mma_tile_uniform_guarded_emits_both_fast_and_fallback_branches_all_4_backends() {
+        use crate::dsl::{
+            ArgRole, KernelArgSpec, MemLayout, MmaSourceKind, MmaTileOp,
+            abi::{KernelAbi, KernelAbiParam, ScalarParam},
+        };
+
+        let mut kernel = BlockKernel {
+            name: "mma_guarded_demo".to_owned(),
+            abi: KernelAbi {
+                params: vec![
+                    KernelAbiParam::Buffer(KernelArgSpec {
+                        name: "a".to_owned(),
+                        role: ArgRole::ReadOnlyWeight,
+                        encoding: QuantEncoding::Bf16,
+                        read_only: true,
+                        layout: MemLayout::RowMajor,
+                        shape: None,
+                    }),
+                    KernelAbiParam::Buffer(KernelArgSpec {
+                        name: "b".to_owned(),
+                        role: ArgRole::ReadOnlyWeight,
+                        encoding: QuantEncoding::Bf16,
+                        read_only: true,
+                        layout: MemLayout::RowMajor,
+                        shape: None,
+                    }),
+                    KernelAbiParam::Scalar(ScalarParam::new("rem_k", QuantEncoding::U32)),
+                ],
+            },
+            launch: LaunchGeometry::default(),
+            pdl: PdlPolicy::default(),
+            pdl_readonly_buffers: BTreeSet::new(),
+            shared_allocs: Vec::new(),
+            body: vec![BlockStmt::MmaTile(MmaTileOp {
+                label: "qk_mma".to_owned(),
+                m: 16,
+                n: 16,
+                k: 64,
+                a_src: MmaSourceKind::DeviceTensor,
+                b_src: MmaSourceKind::DeviceTensor,
+                a_buf: "a".to_owned(),
+                b_buf: "b".to_owned(),
+                in_dynamic_loop: true,
+                fast_body: vec![BlockStmt::Comment("tensor_core_fast_path".to_owned())],
+                tail_guard: MmaTailGuard::UniformGuarded {
+                    guard_cond: BlockExpr::var("rem_k")
+                        .bin(BlockBinaryOp::Ge, BlockExpr::u32_lit(64)),
+                    tail_fallback: vec![BlockStmt::Comment("scalar_tail_path".to_owned())],
+                },
+            })],
+        };
+
+        let report = run_block_passes(&mut kernel).expect("UniformGuarded MmaTile must pass");
+        assert_eq!(report.checked_mma_ops, 1);
+
+        let mut cu = String::new();
+        emit_block_kernel_cuda(&mut cu, &kernel, false, false);
+        assert!(cu.contains("if ((rem_k >= 64u)) {"));
+        assert!(cu.contains("tensor_core_fast_path"));
+        assert!(cu.contains("} else {"));
+        assert!(cu.contains("scalar_tail_path"));
+
+        let mut msl = String::new();
+        emit_block_kernel_metal(&mut msl, &kernel);
+        assert!(msl.contains("if ((p.rem_k >= 64u)) {"));
+        assert!(msl.contains("tensor_core_fast_path"));
+        assert!(msl.contains("} else {"));
+        assert!(msl.contains("scalar_tail_path"));
+
+        let mut vk = String::new();
+        emit_block_kernel_vulkan(&mut vk, &kernel);
+        assert!(vk.contains("if ((pc.rem_k >= 64u)) {"));
+        assert!(vk.contains("tensor_core_fast_path"));
+        assert!(vk.contains("} else {"));
+        assert!(vk.contains("scalar_tail_path"));
+
+        let keel = emit_block_kernel_keel(&kernel, &report);
+        assert!(keel.contains("brif "));
     }
 
     #[test]
@@ -4479,6 +6133,7 @@ mod tests {
                             a_buf: "stage_x".to_owned(),
                             b_buf: "x".to_owned(),
                             in_dynamic_loop: true,
+                            fast_body: Vec::new(),
                             tail_guard: MmaTailGuard::StaticallyFull,
                         }),
                     ],
@@ -4577,6 +6232,7 @@ mod tests {
                     a_buf: "x".to_owned(),
                     b_buf: "x".to_owned(),
                     in_dynamic_loop: true,
+                    fast_body: Vec::new(),
                     tail_guard: MmaTailGuard::StaticallyFull,
                 }),
             ],

@@ -4110,7 +4110,7 @@ impl Parser {
                         self.expect(&TokenKind::Eq)?;
                         match key.as_str() {
                             "space" => {
-                                set_once(&mut space, self.parse_mem_space()?, "space", kspan)?
+                                set_once(&mut space, self.parse_mem_space()?, "space", kspan)?;
                             }
                             "buf" => {
                                 let (b, _) = self.expect_ident("buffer name")?;

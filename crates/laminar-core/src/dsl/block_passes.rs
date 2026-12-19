@@ -524,6 +524,7 @@ fn check_block_stmts_uniformity(
                 }
             }
             BlockStmt::MmaTile(mma) => {
+                check_block_stmts_uniformity(&mma.fast_body, ctrl, env)?;
                 if let MmaTailGuard::UniformGuarded {
                     guard_cond,
                     tail_fallback,
@@ -707,6 +708,7 @@ fn count_block_reduces(stmts: &[BlockStmt], counts: &mut BTreeMap<String, usize>
                 count_block_reduces(body, counts);
             }
             BlockStmt::MmaTile(mma) => {
+                count_block_reduces(&mma.fast_body, counts);
                 if let MmaTailGuard::UniformGuarded { tail_fallback, .. } = &mma.tail_guard {
                     count_block_reduces(tail_fallback, counts);
                 }
@@ -967,6 +969,21 @@ fn synth_block_stmts(
                         detail: "MmaTile reads shared tile while cp.async copies are still pending"
                             .to_owned(),
                     });
+                }
+                if !mma.fast_body.is_empty() {
+                    let mut fast_state = state.clone();
+                    synth_block_stmts(
+                        &mut mma.fast_body,
+                        &mut fast_state,
+                        in_loop,
+                        has_shared,
+                        pdl_enabled,
+                        pdl_ro,
+                        reduce_counts,
+                        barriers_synthesized,
+                        trailing_barriers_inserted,
+                    )?;
+                    state.join_from(&fast_state);
                 }
                 if let MmaTailGuard::UniformGuarded {
                     guard_cond,
@@ -1466,6 +1483,7 @@ fn verify_block_stmts_pass3(
                 verify_lane_stmts_pass3(body, &mut le, vec_count, quant_count)?;
             }
             BlockStmt::MmaTile(mma) => {
+                verify_block_stmts_pass3(&mma.fast_body, env, vec_count, quant_count, mma_count)?;
                 verify_mma_tail_guard(mma, env, vec_count, quant_count, mma_count)?;
                 *mma_count += 1;
             }
@@ -2443,6 +2461,17 @@ fn collect_backend_ops_block(
                         uses_16384h_scale: false,
                     });
                 }
+                if !mma.fast_body.is_empty() {
+                    collect_backend_ops_block(
+                        backend,
+                        &mma.fast_body,
+                        regions,
+                        alloc_counts,
+                        pdl_enabled,
+                        pdl_ro,
+                        out,
+                    )?;
+                }
                 if let MmaTailGuard::UniformGuarded { tail_fallback, .. } = &mma.tail_guard {
                     collect_backend_ops_block(
                         backend,
@@ -3222,6 +3251,7 @@ mod tests {
             a_buf: "s_buf".to_owned(),
             b_buf: "w".to_owned(),
             in_dynamic_loop: true,
+            fast_body: Vec::new(),
             tail_guard: MmaTailGuard::StaticallyFull,
         }));
         let err = run_block_passes(&mut bad_mma).expect_err("must catch unchecked matmul2d tail");
@@ -3238,6 +3268,7 @@ mod tests {
             a_buf: "s_buf".to_owned(),
             b_buf: "w".to_owned(),
             in_dynamic_loop: true,
+            fast_body: Vec::new(),
             tail_guard: MmaTailGuard::UniformGuarded {
                 guard_cond: BlockExpr::var("n_blk").bin(BlockBinaryOp::Ge, BlockExpr::u32_lit(64)),
                 tail_fallback: vec![BlockStmt::Comment("scalar tail fallback".to_owned())],
