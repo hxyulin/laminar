@@ -1675,6 +1675,47 @@ kernel mg_gemm_bf16(
         return;
     }
 
+    // Small-N tall-K fast path (e.g. DFlash-2 conv projections N=104, selector N=256, K=6656):
+    // grid = (n, m, 1) -> 1664..3840 blocks instead of 4 blocks, 128 threads cooperate along K!
+    if (m <= 16u && n <= 512u && k >= 1024u) {
+        const uint32_t col = blockIdx.x;
+        const uint32_t row = blockIdx.y;
+        if (col >= n || row >= m) return;
+        const __nv_bfloat16* xr = x + static_cast<uint64_t>(row) * static_cast<uint64_t>(k);
+        const __nv_bfloat16* wr = w + static_cast<uint64_t>(col) * static_cast<uint64_t>(k);
+        float acc = 0.0f;
+        if ((k & 7u) == 0u) {
+            const uint32_t n_vec = k >> 3u;
+            const uint4* wv = reinterpret_cast<const uint4*>(wr);
+            const uint4* xv = reinterpret_cast<const uint4*>(xr);
+            for (uint32_t i = tid; i < n_vec; i += 128u) {
+                const uint4 a = wv[i];
+                const uint4 b = xv[i];
+                acc = fmaf(siphon_dsl::bf16_lo(a.x), siphon_dsl::bf16_lo(b.x), acc);
+                acc = fmaf(siphon_dsl::bf16_hi(a.x), siphon_dsl::bf16_hi(b.x), acc);
+                acc = fmaf(siphon_dsl::bf16_lo(a.y), siphon_dsl::bf16_lo(b.y), acc);
+                acc = fmaf(siphon_dsl::bf16_hi(a.y), siphon_dsl::bf16_hi(b.y), acc);
+                acc = fmaf(siphon_dsl::bf16_lo(a.z), siphon_dsl::bf16_lo(b.z), acc);
+                acc = fmaf(siphon_dsl::bf16_hi(a.z), siphon_dsl::bf16_hi(b.z), acc);
+                acc = fmaf(siphon_dsl::bf16_lo(a.w), siphon_dsl::bf16_lo(b.w), acc);
+                acc = fmaf(siphon_dsl::bf16_hi(a.w), siphon_dsl::bf16_hi(b.w), acc);
+            }
+        } else {
+            for (uint32_t c = tid; c < k; c += 128u) {
+                acc = fmaf(__bfloat162float(wr[c]), __bfloat162float(xr[c]), acc);
+            }
+        }
+        acc = mg_cuda::warp_sum_f32(acc);
+        __shared__ float s_w[4];
+        if (lane == 0u) s_w[warp] = acc;
+        __syncthreads();
+        if (tid == 0u) {
+            y[static_cast<uint64_t>(row) * static_cast<uint64_t>(n) + col] =
+                __float2bfloat16_rn(s_w[0] + s_w[1] + s_w[2] + s_w[3]);
+        }
+        return;
+    }
+
     const uint32_t n0 = blockIdx.x * 32u;
     const uint32_t m0 = blockIdx.y * 16u;
     __shared__ uint16_t s_x[2][16][72];
@@ -1783,6 +1824,35 @@ kernel mg_gemm_bf16(
         }
         acc = simd_sum(acc);
         if (lane == 0u) y[row] = bfloat(acc);
+        return;
+    }
+
+    if (p.m <= 16u && p.n <= 512u && p.k >= 1024u) {
+        uint col = tgid.x;
+        uint row = tgid.y;
+        if (col >= p.n || row >= p.m) return;
+        device const bfloat* xr = x + ulong(row) * ulong(p.k);
+        device const bfloat* wr = w + ulong(col) * ulong(p.k);
+        float acc = 0.0f;
+        if ((p.k & 3u) == 0u) {
+            uint n4 = p.k >> 2u;
+            device const bfloat4* x4 = (device const bfloat4*)xr;
+            device const bfloat4* w4 = (device const bfloat4*)wr;
+            for (uint i = tid; i < n4; i += 128u) {
+                acc += dot(float4(x4[i]), float4(w4[i]));
+            }
+        } else {
+            for (uint c = tid; c < p.k; c += 128u) {
+                acc = fma(float(xr[c]), float(wr[c]), acc);
+            }
+        }
+        acc = simd_sum(acc);
+        threadgroup float s_sg[4];
+        if (lane == 0u) s_sg[sg] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            y[ulong(row) * ulong(p.n) + ulong(col)] = bfloat(s_sg[0] + s_sg[1] + s_sg[2] + s_sg[3]);
+        }
         return;
     }
 
@@ -3658,8 +3728,8 @@ kernel mg_gemm_nvfp4_w4a4_bf16(
         siphon_dsl::cp_async_commit();
     };
 
-    if (stages > 0) load_stage(0, 0);
-    if (stages > 1) load_stage(1, 1);
+    if (stages > 0) load_stage(0, 0); else siphon_dsl::cp_async_commit();
+    if (stages > 1) load_stage(1, 1); else siphon_dsl::cp_async_commit();
 
     const int a_ld_row = static_cast<int>((lane & 7u) + 8u * ((lane >> 3u) & 1u));
     const int a_ld_u_half = static_cast<int>(lane >> 4u);
@@ -3680,6 +3750,8 @@ kernel mg_gemm_nvfp4_w4a4_bf16(
                 const int next_s = s + kStages - 1;
                 if (next_s < stages) {
                     load_stage(next_s, (st + kStages - 1) % kStages);
+                } else {
+                    siphon_dsl::cp_async_commit();
                 }
 
                 const uint32_t st_addr = smem0 + static_cast<uint32_t>(st * kStageBytes);
@@ -3869,8 +3941,8 @@ kernel mg_gemm_nvfp4_w4a4_qkvg_bf16(
         siphon_dsl::cp_async_commit();
     };
 
-    if (stages > 0) load_stage(0, 0);
-    if (stages > 1) load_stage(1, 1);
+    if (stages > 0) load_stage(0, 0); else siphon_dsl::cp_async_commit();
+    if (stages > 1) load_stage(1, 1); else siphon_dsl::cp_async_commit();
 
     const int a_ld_row = static_cast<int>((lane & 7u) + 8u * ((lane >> 3u) & 1u));
     const int a_ld_u_half = static_cast<int>(lane >> 4u);
@@ -3891,6 +3963,8 @@ kernel mg_gemm_nvfp4_w4a4_qkvg_bf16(
                 const int next_s = s + kStages - 1;
                 if (next_s < stages) {
                     load_stage(next_s, (st + kStages - 1) % kStages);
+                } else {
+                    siphon_dsl::cp_async_commit();
                 }
 
                 const uint32_t st_addr = smem0 + static_cast<uint32_t>(st * kStageBytes);
@@ -4085,11 +4159,13 @@ kernel mg_gemm_nvfp4_w4a4_gate_up_swiglu_bf16(
 
     for (int s = 0; s < stages; ++s) {
         const int st = s & 1;
-        mg_cuda::cp_async_wait_n<0>();
-        __syncthreads();
         if (s + 1 < stages) {
             load_stage(s + 1, st ^ 1);
+        } else {
+            siphon_dsl::cp_async_commit();
         }
+        mg_cuda::cp_async_wait_n<1>();
+        __syncthreads();
 
         const uint32_t st_addr = smem0 + static_cast<uint32_t>(st * kStageBytes);
         const uint32_t a_addr = st_addr;
@@ -4114,6 +4190,7 @@ kernel mg_gemm_nvfp4_w4a4_gate_up_swiglu_bf16(
             siphon_dsl::mma_mxf4nvf4_m16n8k64(acc_g, a_frag, bg_frag[0], bg_frag[1], sa, sbg);
             siphon_dsl::mma_mxf4nvf4_m16n8k64(acc_u, a_frag, bu_frag[0], bu_frag[1], sa, sbu);
         }
+        __syncthreads();
     }
 
     const uint32_t r0 = m0 + g;
@@ -4258,8 +4335,8 @@ kernel mg_lm_head_nvfp4_w4a4_f32(
         siphon_dsl::cp_async_commit();
     };
 
-    if (stages > 0) load_stage(0, 0);
-    if (stages > 1) load_stage(1, 1);
+    if (stages > 0) load_stage(0, 0); else siphon_dsl::cp_async_commit();
+    if (stages > 1) load_stage(1, 1); else siphon_dsl::cp_async_commit();
 
     const int a_ld_row = static_cast<int>((lane & 7u) + 8u * ((lane >> 3u) & 1u));
     const int a_ld_u_half = static_cast<int>(lane >> 4u);
@@ -4280,6 +4357,8 @@ kernel mg_lm_head_nvfp4_w4a4_f32(
                 const int next_s = s + kStages - 1;
                 if (next_s < stages) {
                     load_stage(next_s, (st + kStages - 1) % kStages);
+                } else {
+                    siphon_dsl::cp_async_commit();
                 }
 
                 const uint32_t st_addr = smem0 + static_cast<uint32_t>(st * kStageBytes);
