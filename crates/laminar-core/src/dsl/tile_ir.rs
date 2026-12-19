@@ -2778,6 +2778,7 @@ impl TileProgramSpec {
             l2_swizzle: L2Swizzle::None,
             warp_spec: WarpSpecialize::None,
             occupancy,
+            transforms: Vec::new(),
         }
     }
 

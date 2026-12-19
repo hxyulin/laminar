@@ -6,21 +6,25 @@
 use std::{collections::BTreeMap, str::FromStr as _};
 
 use crate::dsl::{
-    ArgRole, AttentionBatchMode, AttentionMaskKind, AttentionOp, AttentionSpec, BlockQuantSpec,
-    ContractGeometry, ContractSpec, CustomKernelOp, DflashOp, DflashSpec, EpilogueOp, IndexCmpOp,
-    IndexCond, IndexExpr, InlineTarget, KReductionOrder, KernelArgSpec, KernelBody, KernelProgram,
-    L2Swizzle, LoadPolicy, MemLayout, MmaInst, MoeActivation, MoeBatchMode, MoeOp, MoeRouterMode,
-    MoeSpec, MoeWeightEnc, OccupancyContract, OutputFusion, OutputGateKind, PdlMode, PdlPolicy,
-    PdlTrigger, PosEncKind, QkNormKind, QuantEncoding, QuantFormat, ReduceScope, ScanExecMode,
-    ScanKind, ScanSpec, SourceLoc, StagingMode, TileBinaryOp, TileDomain, TileExpr, TileParam,
-    TileProgramSpec, TileReduceKind, TileSchedule, TileStmt, TileStoreOp, TileUnaryOp,
-    TiledGemmSpec, TiledGemmSwizzle, TuneBinOp, TuneConstraint, TuneExpr, TuneParam, TuneSpace,
-    TuneUnaryOp, TuneValue, UtilityOp, UtilitySpec, WarpSpecialize,
+    ArgRole, AttentionBatchMode, AttentionMaskKind, AttentionOp, AttentionSpec, BindAxis,
+    BlockQuantSpec, ContractGeometry, ContractSpec, CustomKernelOp, DflashOp, DflashSpec,
+    EpilogueOp, IndexCmpOp, IndexCond, IndexExpr, InlineTarget, KReductionOrder, KernelArgSpec,
+    KernelBody, KernelProgram, L2Swizzle, LoadPolicy, MemLayout, MemSpace, MmaInst, MoeActivation,
+    MoeBatchMode, MoeOp, MoeRouterMode, MoeSpec, MoeWeightEnc, OccupancyContract, OutputFusion,
+    OutputGateKind, PdlMode, PdlPolicy, PdlTrigger, PosEncKind, QkNormKind, QuantEncoding,
+    QuantFormat, ReduceScope, ScanExecMode, ScanKind, ScanSpec, ScheduleTransform, SourceLoc,
+    StageCopyKind, StagingMode, TileBinaryOp, TileDomain, TileExpr, TileParam, TileProgramSpec,
+    TileReduceKind, TileSchedule, TileStmt, TileStoreOp, TileUnaryOp, TiledGemmSpec,
+    TiledGemmSwizzle, TuneBinOp, TuneConstraint, TuneExpr, TuneParam, TuneSpace, TuneUnaryOp,
+    TuneValue, UtilityOp, UtilitySpec, VectorizeProofHint, WarpSpecialize,
 };
 
 use super::{
     ParseError, Span,
-    graph_ast::{GraphAttrValue, GraphDef, GraphParam, GraphStmt, LamModule, PreludeDef},
+    graph_ast::{
+        GraphAttrValue, GraphDef, GraphParam, GraphStmt, LamModule, PatternExpr, PreludeDef,
+        RewriteCmpOp, RewriteDef, RewriteGuard, RewriteParam, RewriteParamType,
+    },
     lexer::{Token, TokenKind, tokenize},
     types::{DimExpr, DimParam, TensorType},
 };
@@ -87,11 +91,16 @@ fn parse_module_unresolved_with_spans(
             TokenKind::Ident(kw) if kw == "graph" => {
                 module.graphs.push(parser.parse_graph_with_attrs(attrs)?);
             }
+            TokenKind::Ident(kw) if kw == "rewrite" => {
+                module
+                    .rewrites
+                    .push(parser.parse_rewrite_with_attrs(attrs)?);
+            }
             _ => {
                 return Err(ParseError::new(
                     tok.span,
                     format!(
-                        "expected `prelude`, `kernel`, or `graph`, found {}",
+                        "expected `prelude`, `kernel`, `graph`, or `rewrite`, found {}",
                         tok.kind.describe()
                     ),
                 ));
@@ -199,6 +208,7 @@ pub fn parse_suite(files: &[(&str, &str)]) -> Result<LamModule, ParseError> {
         }
         merged.kernels.append(&mut parsed.kernels);
         merged.graphs.append(&mut parsed.graphs);
+        merged.rewrites.append(&mut parsed.rewrites);
     }
 
     resolve_preludes_with_spans(&mut merged, &kernel_use_spans, &[])?;
@@ -1998,6 +2008,271 @@ impl Parser {
         })
     }
 
+    fn parse_rewrite_with_attrs(&mut self, attrs: KernelAttrs) -> Result<RewriteDef, ParseError> {
+        let rw_span = self.expect_keyword("rewrite")?;
+        if attrs.pdl.is_some()
+            || attrs.occupancy.is_some()
+            || attrs.entry.is_some()
+            || attrs.op_doc.is_some()
+        {
+            return Err(ParseError::new(
+                rw_span,
+                "`rewrite` items only accept `#[doc(...)]` attributes",
+            ));
+        }
+        let (name, _) = self.expect_ident("rewrite name")?;
+        self.expect(&TokenKind::LParen)?;
+        let mut params = Vec::new();
+        while !self.at(&TokenKind::RParen) {
+            let (pname, _) = self.expect_ident("rewrite parameter name")?;
+            self.expect(&TokenKind::Colon)?;
+            let ty = self.parse_rewrite_param_type()?;
+            params.push(RewriteParam { name: pname, ty });
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+
+        self.expect(&TokenKind::LBrace)?;
+        let lhs = self.parse_pattern_expr()?;
+        self.expect(&TokenKind::FatArrow)?;
+        let rhs = self.parse_pattern_expr()?;
+        let guard = if matches!(&self.peek().kind, TokenKind::Ident(kw) if kw == "where") {
+            self.bump();
+            Some(self.parse_rewrite_guard()?)
+        } else {
+            None
+        };
+        self.expect(&TokenKind::Semi)?;
+        self.expect(&TokenKind::RBrace)?;
+
+        let max_abs_tol = guard
+            .as_ref()
+            .and_then(RewriteGuard::min_max_abs_err)
+            .unwrap_or(1e-5);
+
+        Ok(RewriteDef {
+            name,
+            doc: attrs.doc.unwrap_or_default(),
+            params,
+            lhs,
+            rhs,
+            guard,
+            max_abs_tol,
+        })
+    }
+
+    fn parse_rewrite_param_type(&mut self) -> Result<RewriteParamType, ParseError> {
+        let tok = self.peek().clone();
+        match &tok.kind {
+            TokenKind::Ident(kw) if kw == "Tensor" => {
+                let ty = self.parse_tensor_type()?;
+                Ok(RewriteParamType::Tensor {
+                    role: ArgRole::ActivationIn,
+                    ty,
+                })
+            }
+            TokenKind::Ident(kw) if kw == "bool" => {
+                self.bump();
+                Ok(RewriteParamType::Bool)
+            }
+            TokenKind::Ident(kw) if parse_encoding(kw, tok.span).is_ok() => {
+                let enc = parse_encoding(kw, tok.span)?;
+                self.bump();
+                Ok(RewriteParamType::Scalar(enc))
+            }
+            TokenKind::Ident(_) => {
+                let (rkw, rspan) = self.expect_ident("rewrite parameter role or type")?;
+                let role = parse_arg_role(&rkw, rspan)?;
+                let ty = self.parse_tensor_type()?;
+                Ok(RewriteParamType::Tensor { role, ty })
+            }
+            _ => Err(ParseError::new(
+                tok.span,
+                format!(
+                    "expected `Tensor`, role + `Tensor`, scalar dtype, or `bool`, found {}",
+                    tok.kind.describe()
+                ),
+            )),
+        }
+    }
+
+    fn parse_pattern_expr(&mut self) -> Result<PatternExpr, ParseError> {
+        let (ident, _) = self.expect_ident("pattern expression identifier")?;
+        if !self.at(&TokenKind::LParen) {
+            return Ok(PatternExpr::Var(ident));
+        }
+        self.bump();
+        let mut args = Vec::new();
+        let mut attrs = BTreeMap::new();
+        while !self.at(&TokenKind::RParen) {
+            if matches!(&self.peek().kind, TokenKind::Ident(_))
+                && self.peek_next().kind == TokenKind::Eq
+            {
+                let (ak, ak_span) = self.expect_ident("pattern attribute key")?;
+                self.expect(&TokenKind::Eq)?;
+                let av = self.parse_graph_attr_value()?;
+                if attrs.insert(ak.clone(), av).is_some() {
+                    return Err(ParseError::new(
+                        ak_span,
+                        format!("duplicate attribute `{ak}` in pattern `{ident}`"),
+                    ));
+                }
+            } else {
+                args.push(self.parse_pattern_expr()?);
+            }
+            if self.at(&TokenKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen)?;
+        Ok(PatternExpr::Call {
+            op: ident,
+            args,
+            attrs,
+        })
+    }
+
+    fn parse_rewrite_guard(&mut self) -> Result<RewriteGuard, ParseError> {
+        self.parse_rewrite_guard_or()
+    }
+
+    fn parse_rewrite_guard_or(&mut self) -> Result<RewriteGuard, ParseError> {
+        let mut lhs = self.parse_rewrite_guard_and()?;
+        while self.at(&TokenKind::OrOr) {
+            self.bump();
+            let rhs = self.parse_rewrite_guard_and()?;
+            lhs = RewriteGuard::Or(Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_rewrite_guard_and(&mut self) -> Result<RewriteGuard, ParseError> {
+        let mut lhs = self.parse_rewrite_guard_atom()?;
+        while self.at(&TokenKind::AndAnd) {
+            self.bump();
+            let rhs = self.parse_rewrite_guard_atom()?;
+            lhs = RewriteGuard::And(Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Parses all atomic rewrite guard predicates (max_abs_err, dtype, rank, parenthesized)."
+    )]
+    fn parse_rewrite_guard_atom(&mut self) -> Result<RewriteGuard, ParseError> {
+        if self.at(&TokenKind::LParen) {
+            self.bump();
+            let inner = self.parse_rewrite_guard()?;
+            self.expect(&TokenKind::RParen)?;
+            return Ok(inner);
+        }
+        let (kw, span) = self.expect_ident("rewrite guard predicate")?;
+        match kw.as_str() {
+            "max_abs_err" => {
+                self.expect(&TokenKind::Le)?;
+                let tok = self.peek().clone();
+                let tol = match tok.kind {
+                    TokenKind::Float(f) => {
+                        self.bump();
+                        f
+                    }
+                    TokenKind::Int(n) => {
+                        self.bump();
+                        n as f64
+                    }
+                    _ => {
+                        return Err(ParseError::new(
+                            tok.span,
+                            format!(
+                                "expected numeric tolerance after `max_abs_err <=`, found {}",
+                                tok.kind.describe()
+                            ),
+                        ));
+                    }
+                };
+                Ok(RewriteGuard::MaxAbsErrLe(tol))
+            }
+            "dtype" => {
+                self.expect(&TokenKind::LParen)?;
+                let (var, _) = self.expect_ident("tensor variable name")?;
+                self.expect(&TokenKind::RParen)?;
+                let eq = if self.at(&TokenKind::EqEq) {
+                    self.bump();
+                    true
+                } else if self.at(&TokenKind::BangEq) {
+                    self.bump();
+                    false
+                } else {
+                    return Err(ParseError::new(
+                        self.peek().span,
+                        format!(
+                            "expected `==` or `!=` after `dtype({var})`, found {}",
+                            self.peek().kind.describe()
+                        ),
+                    ));
+                };
+                let (enc_name, enc_span) = self.expect_ident("dtype encoding")?;
+                let dtype = parse_encoding(&enc_name, enc_span)?;
+                Ok(RewriteGuard::DtypeCmp { var, eq, dtype })
+            }
+            "rank" => {
+                self.expect(&TokenKind::LParen)?;
+                let (var, _) = self.expect_ident("tensor variable name")?;
+                self.expect(&TokenKind::RParen)?;
+                let op = match self.peek().kind {
+                    TokenKind::EqEq => {
+                        self.bump();
+                        RewriteCmpOp::Eq
+                    }
+                    TokenKind::BangEq => {
+                        self.bump();
+                        RewriteCmpOp::Ne
+                    }
+                    TokenKind::Lt => {
+                        self.bump();
+                        RewriteCmpOp::Lt
+                    }
+                    TokenKind::Le => {
+                        self.bump();
+                        RewriteCmpOp::Le
+                    }
+                    TokenKind::Gt => {
+                        self.bump();
+                        RewriteCmpOp::Gt
+                    }
+                    TokenKind::Ge => {
+                        self.bump();
+                        RewriteCmpOp::Ge
+                    }
+                    _ => {
+                        return Err(ParseError::new(
+                            self.peek().span,
+                            format!(
+                                "expected comparison operator after `rank({var})`, found {}",
+                                self.peek().kind.describe()
+                            ),
+                        ));
+                    }
+                };
+                let rank = self.expect_usize("rank")?;
+                Ok(RewriteGuard::RankCmp { var, op, rank })
+            }
+            other => Err(ParseError::new(
+                span,
+                format!(
+                    "unknown rewrite guard predicate `{other}`; expected `max_abs_err`, `dtype(...)`, or `rank(...)`"
+                ),
+            )),
+        }
+    }
+
     fn parse_graph_attr_value(&mut self) -> Result<GraphAttrValue, ParseError> {
         let tok = self.peek().clone();
         match tok.kind {
@@ -3628,9 +3903,16 @@ impl Parser {
         let mut k_reduce = None;
         let mut l2_swizzle = None;
         let mut warp_spec = None;
+        let mut transforms = Vec::new();
 
         while !self.at(&TokenKind::RBrace) {
-            let (field, fspan) = self.expect_ident("schedule field")?;
+            let (field, fspan) = self.expect_ident("schedule field or transform")?;
+            if self.at(&TokenKind::LParen) {
+                let tr = self.parse_schedule_transform(&field, fspan)?;
+                self.expect(&TokenKind::Semi)?;
+                transforms.push(tr);
+                continue;
+            }
             self.expect(&TokenKind::Colon)?;
             match field.as_str() {
                 "threads" => set_once(&mut threads, self.expect_u32("threads")?, "threads", fspan)?,
@@ -3713,7 +3995,10 @@ impl Parser {
             }
             if self.at(&TokenKind::Comma) {
                 self.bump();
-            } else {
+            } else if !self.at(&TokenKind::RBrace) {
+                // Allow transitioning directly from legacy `field: val` without trailing comma
+                // into transform directives (`ident(...)`) only if comma is present; otherwise break
+                // to let `expect(RBrace)` produce the standard diagnostic.
                 break;
             }
         }
@@ -3742,10 +4027,484 @@ impl Parser {
                 l2_swizzle: l2_swizzle.unwrap_or(L2Swizzle::None),
                 warp_spec: warp_spec.unwrap_or(WarpSpecialize::None),
                 occupancy,
+                transforms,
             },
             has_tile,
             block_span,
         ))
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Parses all 6 composable Exo-style schedule transform directives with named or positional arguments."
+    )]
+    fn parse_schedule_transform(
+        &mut self,
+        name: &str,
+        span: Span,
+    ) -> Result<ScheduleTransform, ParseError> {
+        self.expect(&TokenKind::LParen)?;
+        let tr = match name {
+            "tile" => {
+                let mut m = None;
+                let mut n = None;
+                let mut k = None;
+                let mut pos = 0usize;
+                while !self.at(&TokenKind::RParen) {
+                    if matches!(&self.peek().kind, TokenKind::Ident(_))
+                        && self.peek_next().kind == TokenKind::Eq
+                    {
+                        let (key, kspan) = self.expect_ident("tile argument")?;
+                        self.expect(&TokenKind::Eq)?;
+                        let v = self.expect_u32(&key)?;
+                        match key.as_str() {
+                            "m" => set_once(&mut m, v, "m", kspan)?,
+                            "n" => set_once(&mut n, v, "n", kspan)?,
+                            "k" => set_once(&mut k, v, "k", kspan)?,
+                            other => {
+                                return Err(ParseError::new(
+                                    kspan,
+                                    format!("unknown `tile(...)` argument `{other}`"),
+                                ));
+                            }
+                        }
+                    } else {
+                        let v = self.expect_u32("tile dimension")?;
+                        match pos {
+                            0 => set_once(&mut m, v, "m", span)?,
+                            1 => set_once(&mut n, v, "n", span)?,
+                            2 => set_once(&mut k, v, "k", span)?,
+                            _ => {
+                                return Err(ParseError::new(
+                                    span,
+                                    "`tile(...)` expects at most 3 dimensions (m, n, k)",
+                                ));
+                            }
+                        }
+                        pos += 1;
+                    }
+                    if self.at(&TokenKind::Comma) {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                ScheduleTransform::Tile {
+                    m: require_field(m, "m", "tile", span)?,
+                    n: require_field(n, "n", "tile", span)?,
+                    k: require_field(k, "k", "tile", span)?,
+                }
+            }
+            "stage_to" => {
+                let mut space = None;
+                let mut buf = None;
+                let mut copy = None;
+                let mut stages = None;
+                let mut swizzle = None;
+                let mut pos = 0usize;
+                while !self.at(&TokenKind::RParen) {
+                    if matches!(&self.peek().kind, TokenKind::Ident(_))
+                        && self.peek_next().kind == TokenKind::Eq
+                    {
+                        let (key, kspan) = self.expect_ident("stage_to argument")?;
+                        self.expect(&TokenKind::Eq)?;
+                        match key.as_str() {
+                            "space" => {
+                                set_once(&mut space, self.parse_mem_space()?, "space", kspan)?
+                            }
+                            "buf" => {
+                                let (b, _) = self.expect_ident("buffer name")?;
+                                set_once(&mut buf, b, "buf", kspan)?;
+                            }
+                            "copy" => {
+                                set_once(&mut copy, self.parse_stage_copy_kind()?, "copy", kspan)?;
+                            }
+                            "stages" => {
+                                set_once(&mut stages, self.expect_u32("stages")?, "stages", kspan)?;
+                            }
+                            "swizzle" => {
+                                set_once(
+                                    &mut swizzle,
+                                    self.parse_tiled_gemm_swizzle()?,
+                                    "swizzle",
+                                    kspan,
+                                )?;
+                            }
+                            other => {
+                                return Err(ParseError::new(
+                                    kspan,
+                                    format!("unknown `stage_to(...)` argument `{other}`"),
+                                ));
+                            }
+                        }
+                    } else {
+                        match pos {
+                            0 => set_once(&mut space, self.parse_mem_space()?, "space", span)?,
+                            1 => {
+                                let (b, _) = self.expect_ident("buffer name")?;
+                                set_once(&mut buf, b, "buf", span)?;
+                            }
+                            2 => set_once(&mut copy, self.parse_stage_copy_kind()?, "copy", span)?,
+                            3 => set_once(&mut stages, self.expect_u32("stages")?, "stages", span)?,
+                            4 => set_once(
+                                &mut swizzle,
+                                self.parse_tiled_gemm_swizzle()?,
+                                "swizzle",
+                                span,
+                            )?,
+                            _ => {
+                                return Err(ParseError::new(
+                                    span,
+                                    "`stage_to(...)` expects at most 5 arguments",
+                                ));
+                            }
+                        }
+                        pos += 1;
+                    }
+                    if self.at(&TokenKind::Comma) {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                ScheduleTransform::StageTo {
+                    space: require_field(space, "space", "stage_to", span)?,
+                    buf: require_field(buf, "buf", "stage_to", span)?,
+                    copy: copy.unwrap_or(StageCopyKind::Sync),
+                    stages: stages.unwrap_or(1),
+                    swizzle: swizzle.unwrap_or(TiledGemmSwizzle::None),
+                }
+            }
+            "vectorize" => {
+                let mut buf = None;
+                let mut width = None;
+                let mut proof = None;
+                let mut pos = 0usize;
+                while !self.at(&TokenKind::RParen) {
+                    if matches!(&self.peek().kind, TokenKind::Ident(_))
+                        && self.peek_next().kind == TokenKind::Eq
+                    {
+                        let (key, kspan) = self.expect_ident("vectorize argument")?;
+                        self.expect(&TokenKind::Eq)?;
+                        match key.as_str() {
+                            "buf" => {
+                                let (b, _) = self.expect_ident("buffer name")?;
+                                set_once(&mut buf, b, "buf", kspan)?;
+                            }
+                            "width" => {
+                                let w = u8::try_from(self.expect_u32("width")?).map_err(|_| {
+                                    ParseError::new(kspan, "vectorize width out of u8 range")
+                                })?;
+                                set_once(&mut width, w, "width", kspan)?;
+                            }
+                            "proof" => {
+                                set_once(
+                                    &mut proof,
+                                    self.parse_vectorize_proof_hint()?,
+                                    "proof",
+                                    kspan,
+                                )?;
+                            }
+                            other => {
+                                return Err(ParseError::new(
+                                    kspan,
+                                    format!("unknown `vectorize(...)` argument `{other}`"),
+                                ));
+                            }
+                        }
+                    } else {
+                        match pos {
+                            0 => {
+                                let (b, _) = self.expect_ident("buffer name")?;
+                                set_once(&mut buf, b, "buf", span)?;
+                            }
+                            1 => {
+                                let w = u8::try_from(self.expect_u32("width")?).map_err(|_| {
+                                    ParseError::new(span, "vectorize width out of u8 range")
+                                })?;
+                                set_once(&mut width, w, "width", span)?;
+                            }
+                            2 => set_once(
+                                &mut proof,
+                                self.parse_vectorize_proof_hint()?,
+                                "proof",
+                                span,
+                            )?,
+                            _ => {
+                                return Err(ParseError::new(
+                                    span,
+                                    "`vectorize(...)` expects at most 3 arguments",
+                                ));
+                            }
+                        }
+                        pos += 1;
+                    }
+                    if self.at(&TokenKind::Comma) {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                ScheduleTransform::Vectorize {
+                    buf: require_field(buf, "buf", "vectorize", span)?,
+                    width: require_field(width, "width", "vectorize", span)?,
+                    proof: proof.unwrap_or(VectorizeProofHint::Unaligned),
+                }
+            }
+            "guard_tail" => {
+                let mut mma_label = None;
+                let mut cond_var = None;
+                let mut pos = 0usize;
+                while !self.at(&TokenKind::RParen) {
+                    if matches!(&self.peek().kind, TokenKind::Ident(_))
+                        && self.peek_next().kind == TokenKind::Eq
+                    {
+                        let (key, kspan) = self.expect_ident("guard_tail argument")?;
+                        self.expect(&TokenKind::Eq)?;
+                        let (val, _) = self.expect_ident(&key)?;
+                        match key.as_str() {
+                            "mma_label" => set_once(&mut mma_label, val, "mma_label", kspan)?,
+                            "cond_var" => set_once(&mut cond_var, val, "cond_var", kspan)?,
+                            other => {
+                                return Err(ParseError::new(
+                                    kspan,
+                                    format!("unknown `guard_tail(...)` argument `{other}`"),
+                                ));
+                            }
+                        }
+                    } else {
+                        let (val, _) = self.expect_ident("guard_tail argument")?;
+                        match pos {
+                            0 => set_once(&mut mma_label, val, "mma_label", span)?,
+                            1 => set_once(&mut cond_var, val, "cond_var", span)?,
+                            _ => {
+                                return Err(ParseError::new(
+                                    span,
+                                    "`guard_tail(...)` expects 2 arguments (mma_label, cond_var)",
+                                ));
+                            }
+                        }
+                        pos += 1;
+                    }
+                    if self.at(&TokenKind::Comma) {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                ScheduleTransform::GuardTail {
+                    mma_label: require_field(mma_label, "mma_label", "guard_tail", span)?,
+                    cond_var: require_field(cond_var, "cond_var", "guard_tail", span)?,
+                }
+            }
+            "unroll" => {
+                let mut loop_var = None;
+                let mut factor = None;
+                let mut pos = 0usize;
+                while !self.at(&TokenKind::RParen) {
+                    if matches!(&self.peek().kind, TokenKind::Ident(_))
+                        && self.peek_next().kind == TokenKind::Eq
+                    {
+                        let (key, kspan) = self.expect_ident("unroll argument")?;
+                        self.expect(&TokenKind::Eq)?;
+                        match key.as_str() {
+                            "loop_var" => {
+                                let (v, _) = self.expect_ident("loop_var")?;
+                                set_once(&mut loop_var, v, "loop_var", kspan)?;
+                            }
+                            "factor" => {
+                                set_once(&mut factor, self.expect_u32("factor")?, "factor", kspan)?;
+                            }
+                            other => {
+                                return Err(ParseError::new(
+                                    kspan,
+                                    format!("unknown `unroll(...)` argument `{other}`"),
+                                ));
+                            }
+                        }
+                    } else {
+                        match pos {
+                            0 => {
+                                let (v, _) = self.expect_ident("loop_var")?;
+                                set_once(&mut loop_var, v, "loop_var", span)?;
+                            }
+                            1 => set_once(&mut factor, self.expect_u32("factor")?, "factor", span)?,
+                            _ => {
+                                return Err(ParseError::new(
+                                    span,
+                                    "`unroll(...)` expects 2 arguments (loop_var, factor)",
+                                ));
+                            }
+                        }
+                        pos += 1;
+                    }
+                    if self.at(&TokenKind::Comma) {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                ScheduleTransform::Unroll {
+                    loop_var: require_field(loop_var, "loop_var", "unroll", span)?,
+                    factor: require_field(factor, "factor", "unroll", span)?,
+                }
+            }
+            "bind" => {
+                let mut axis = None;
+                let mut dim = None;
+                let mut pos = 0usize;
+                while !self.at(&TokenKind::RParen) {
+                    if matches!(&self.peek().kind, TokenKind::Ident(_))
+                        && self.peek_next().kind == TokenKind::Eq
+                    {
+                        let (key, kspan) = self.expect_ident("bind argument")?;
+                        self.expect(&TokenKind::Eq)?;
+                        match key.as_str() {
+                            "axis" => {
+                                let (a, _) = self.expect_ident("axis")?;
+                                set_once(&mut axis, a, "axis", kspan)?;
+                            }
+                            "dim" => set_once(&mut dim, self.parse_bind_axis()?, "dim", kspan)?,
+                            other => {
+                                return Err(ParseError::new(
+                                    kspan,
+                                    format!("unknown `bind(...)` argument `{other}`"),
+                                ));
+                            }
+                        }
+                    } else {
+                        match pos {
+                            0 => {
+                                let (a, _) = self.expect_ident("axis")?;
+                                set_once(&mut axis, a, "axis", span)?;
+                            }
+                            1 => set_once(&mut dim, self.parse_bind_axis()?, "dim", span)?,
+                            _ => {
+                                return Err(ParseError::new(
+                                    span,
+                                    "`bind(...)` expects 2 arguments (axis, dim)",
+                                ));
+                            }
+                        }
+                        pos += 1;
+                    }
+                    if self.at(&TokenKind::Comma) {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                ScheduleTransform::Bind {
+                    axis: require_field(axis, "axis", "bind", span)?,
+                    dim: require_field(dim, "dim", "bind", span)?,
+                }
+            }
+            other => {
+                return Err(ParseError::new(
+                    span,
+                    format!(
+                        "unknown schedule transform `{other}`; expected `tile`, `stage_to`, `vectorize`, `guard_tail`, `unroll`, or `bind`"
+                    ),
+                ));
+            }
+        };
+        self.expect(&TokenKind::RParen)?;
+        Ok(tr)
+    }
+
+    fn parse_mem_space(&mut self) -> Result<MemSpace, ParseError> {
+        let (ident, span) = self.expect_ident("memory space")?;
+        match ident.as_str() {
+            "global" => Ok(MemSpace::Global),
+            "shared" => Ok(MemSpace::Shared),
+            "register" => Ok(MemSpace::Register),
+            "constant" => Ok(MemSpace::Constant),
+            other => Err(ParseError::new(
+                span,
+                format!(
+                    "unknown memory space `{other}`; expected `global`, `shared`, `register`, or `constant`"
+                ),
+            )),
+        }
+    }
+
+    fn parse_stage_copy_kind(&mut self) -> Result<StageCopyKind, ParseError> {
+        let (ident, span) = self.expect_ident("stage copy kind")?;
+        match ident.as_str() {
+            "sync" => Ok(StageCopyKind::Sync),
+            "cp_async" => Ok(StageCopyKind::CpAsync),
+            "tma_bulk" => Ok(StageCopyKind::TmaBulk),
+            other => Err(ParseError::new(
+                span,
+                format!("unknown copy kind `{other}`; expected `sync`, `cp_async`, or `tma_bulk`"),
+            )),
+        }
+    }
+
+    fn parse_tiled_gemm_swizzle(&mut self) -> Result<TiledGemmSwizzle, ParseError> {
+        let (ident, span) = self.expect_ident("swizzle mode")?;
+        match ident.as_str() {
+            "none" => Ok(TiledGemmSwizzle::None),
+            "xor_128b" => Ok(TiledGemmSwizzle::Xor128B),
+            "pad_16b" => Ok(TiledGemmSwizzle::Pad16B),
+            "l2_raster" => Ok(TiledGemmSwizzle::L2Raster),
+            other => Err(ParseError::new(
+                span,
+                format!(
+                    "unknown swizzle `{other}`; expected `none`, `xor_128b`, `pad_16b`, or `l2_raster`"
+                ),
+            )),
+        }
+    }
+
+    fn parse_vectorize_proof_hint(&mut self) -> Result<VectorizeProofHint, ParseError> {
+        let (ident, span) = self.expect_ident("vectorize proof hint")?;
+        match ident.as_str() {
+            "static_multiple" => {
+                self.expect(&TokenKind::LParen)?;
+                let align = self.expect_usize("alignment")?;
+                self.expect(&TokenKind::RParen)?;
+                Ok(VectorizeProofHint::StaticMultiple(align))
+            }
+            "runtime_guarded" => {
+                self.expect(&TokenKind::LParen)?;
+                let alignment = self.expect_usize("alignment")?;
+                self.expect(&TokenKind::Comma)?;
+                let (guard_expr, _) = self.expect_ident("guard expression")?;
+                self.expect(&TokenKind::RParen)?;
+                Ok(VectorizeProofHint::RuntimeGuarded {
+                    alignment,
+                    guard_expr,
+                })
+            }
+            "unaligned" => Ok(VectorizeProofHint::Unaligned),
+            other => Err(ParseError::new(
+                span,
+                format!(
+                    "unknown vectorize proof `{other}`; expected `static_multiple(N)`, `runtime_guarded(N, guard)`, or `unaligned`"
+                ),
+            )),
+        }
+    }
+
+    fn parse_bind_axis(&mut self) -> Result<BindAxis, ParseError> {
+        let (ident, span) = self.expect_ident("bind axis")?;
+        match ident.as_str() {
+            "block_x" => Ok(BindAxis::BlockX),
+            "block_y" => Ok(BindAxis::BlockY),
+            "block_z" => Ok(BindAxis::BlockZ),
+            "thread_x" => Ok(BindAxis::ThreadX),
+            "thread_y" => Ok(BindAxis::ThreadY),
+            "thread_z" => Ok(BindAxis::ThreadZ),
+            "warp" => Ok(BindAxis::Warp),
+            "lane" => Ok(BindAxis::Lane),
+            other => Err(ParseError::new(
+                span,
+                format!(
+                    "unknown bind axis `{other}`; expected `block_x`, `block_y`, `block_z`, `thread_x`, `thread_y`, `thread_z`, `warp`, or `lane`"
+                ),
+            )),
+        }
     }
 
     fn parse_staging_mode(&mut self) -> Result<StagingMode, ParseError> {

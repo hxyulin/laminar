@@ -127,7 +127,9 @@ pub use lower_level_zero::{
     level_zero_conv2d_fsv16_tile, level_zero_tile_program_dispatch,
 };
 pub use lower_metal::emit_metal_bundle;
-pub use lower_to_block_ir::{BLOCK_IR_PHASE1_KERNEL_NAMES, try_lower_to_block_ir};
+pub use lower_to_block_ir::{
+    BLOCK_IR_PHASE1_KERNEL_NAMES, apply_schedule_transforms, try_lower_to_block_ir,
+};
 pub use lowered_verifier::{
     LoweredBackend, LoweredHazard, LoweredHazardKind, LoweredVerificationReport,
     verify_emitted_kernel, verify_lowered_source, verify_program_lowered,
@@ -162,9 +164,10 @@ pub use reference_eval::{
 };
 pub use scan_ir::{ScanExecMode, ScanKind, ScanSpec};
 pub use schedule::{
-    CUDA_MAX_SMEM_BYTES, KReductionOrder, L2Swizzle, LoadPolicy, METAL_MAX_SMEM_BYTES, MmaInst,
-    OccupancyContract, PdlPolicy, PdlTrigger, ReduceScope, StagingMode, TargetArch, TileSchedule,
-    VULKAN_MAX_SMEM_BYTES, WarpSpecialize,
+    BindAxis, CUDA_MAX_SMEM_BYTES, KReductionOrder, L2Swizzle, LoadPolicy, METAL_MAX_SMEM_BYTES,
+    MmaInst, OccupancyContract, PdlPolicy, PdlTrigger, ReduceScope, ScheduleTransform,
+    StageCopyKind, StagingMode, TargetArch, TileSchedule, VULKAN_MAX_SMEM_BYTES,
+    VectorizeProofHint, WarpSpecialize,
 };
 pub use spec::{
     ArgRole, HcInjectMode, KernelArgSpec, KernelBody, KernelProgram, MemLayout, QuantEncoding,
@@ -563,6 +566,7 @@ mod tests {
                 l2_swizzle: L2Swizzle::None,
                 warp_spec: WarpSpecialize::None,
                 occupancy: OccupancyContract::default(),
+                transforms: Vec::new(),
             },
             epilogue: vec![EpilogueOp::Clamp {
                 min: -32.0,
@@ -872,6 +876,7 @@ mod tests {
                 l2_swizzle: L2Swizzle::None,
                 warp_spec: WarpSpecialize::None,
                 occupancy: OccupancyContract::default(),
+                transforms: Vec::new(),
             },
             epilogue: Vec::new(),
             tune_space: None,
@@ -956,6 +961,7 @@ mod tests {
             l2_swizzle: L2Swizzle::None,
             warp_spec: WarpSpecialize::None,
             occupancy: OccupancyContract::default(),
+            transforms: Vec::new(),
         };
 
         let programs = vec![

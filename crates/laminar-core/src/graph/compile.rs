@@ -1165,6 +1165,7 @@ fn default_schedule_for_body(body: &KernelBody, target: &TargetSpec) -> TileSche
                     max_dynamic_smem: 0,
                     smem_carveout: None,
                 },
+                transforms: Vec::new(),
             }
         }
         KernelBody::TiledGemm { .. } => {
@@ -1247,6 +1248,7 @@ fn default_schedule_for_body(body: &KernelBody, target: &TargetSpec) -> TileSche
                     max_dynamic_smem: 0,
                     smem_carveout: None,
                 },
+                transforms: Vec::new(),
             }
         }
         KernelBody::RmsNorm { hidden, .. } => TileSchedule {
@@ -1283,6 +1285,7 @@ fn default_schedule_for_body(body: &KernelBody, target: &TargetSpec) -> TileSche
                 max_dynamic_smem: 0,
                 smem_carveout: None,
             },
+            transforms: Vec::new(),
         },
         _ => TileSchedule {
             block_threads: 128,
@@ -1318,6 +1321,7 @@ fn default_schedule_for_body(body: &KernelBody, target: &TargetSpec) -> TileSche
                 max_dynamic_smem: 0,
                 smem_carveout: None,
             },
+            transforms: Vec::new(),
         },
     };
     base.adapt_for_arch(body, target.arch)

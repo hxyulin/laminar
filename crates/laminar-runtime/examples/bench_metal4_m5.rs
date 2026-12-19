@@ -326,6 +326,7 @@ kernel void k(device const int8_t* a [[buffer(0)]], device const int8_t* b [[buf
         warp_spec: WarpSpecialize::None,
         pdl: PdlPolicy::disabled(),
         occupancy: OccupancyContract::default(),
+        transforms: Vec::new(),
     };
     let fp8_old = KernelProgram {
         name: "old_sg_fp8".to_owned(),

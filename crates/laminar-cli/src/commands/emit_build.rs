@@ -248,8 +248,10 @@ pub(crate) fn run_check_with_options(
                 .next()
                 .expect("parsed_files matches file specs");
             ensure!(
-                !parsed.kernels.is_empty() || !parsed.graphs.is_empty(),
-                "{}: file contains no `kernel` or `graph` definitions",
+                !parsed.kernels.is_empty()
+                    || !parsed.graphs.is_empty()
+                    || !parsed.rewrites.is_empty(),
+                "{}: file contains no `kernel`, `graph`, or `rewrite` definitions",
                 path.display()
             );
             parsed
@@ -258,12 +260,14 @@ pub(crate) fn run_check_with_options(
                 preludes: Vec::new(),
                 kernels: vec![prog.clone()],
                 graphs: Vec::new(),
+                rewrites: Vec::new(),
             }
         } else if let Some(prog) = laminar_core::dsl::embedded_program(spec) {
             LamModule {
                 preludes: Vec::new(),
                 kernels: vec![prog],
                 graphs: Vec::new(),
+                rewrites: Vec::new(),
             }
         } else {
             bail!(

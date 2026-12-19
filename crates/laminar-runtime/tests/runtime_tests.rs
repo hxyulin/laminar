@@ -43,6 +43,7 @@ fn test_schedule() -> TileSchedule {
         warp_spec: laminar_core::dsl::WarpSpecialize::None,
         pdl: PdlPolicy::disabled(),
         occupancy: OccupancyContract::default(),
+        transforms: Vec::new(),
     }
 }
 

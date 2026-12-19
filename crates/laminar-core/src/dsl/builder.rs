@@ -42,6 +42,7 @@ fn base_schedule(block_threads: u32) -> TileSchedule {
         l2_swizzle: crate::dsl::L2Swizzle::None,
         warp_spec: crate::dsl::WarpSpecialize::None,
         occupancy: OccupancyContract::default(),
+        transforms: Vec::new(),
     }
 }
 

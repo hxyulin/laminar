@@ -72,6 +72,8 @@ pub enum TokenKind {
     OrOr,
     /// `->`
     Arrow,
+    /// `=>`
+    FatArrow,
     /// End of input.
     Eof,
 }
@@ -112,6 +114,7 @@ impl TokenKind {
             Self::AndAnd => "`&&`".to_owned(),
             Self::OrOr => "`||`".to_owned(),
             Self::Arrow => "`->`".to_owned(),
+            Self::FatArrow => "`=>`".to_owned(),
             Self::Eof => "end of file".to_owned(),
         }
     }
@@ -296,6 +299,9 @@ impl<'a> Lexer<'a> {
                 if self.peek() == Some('=') {
                     self.bump();
                     TokenKind::EqEq
+                } else if self.peek() == Some('>') {
+                    self.bump();
+                    TokenKind::FatArrow
                 } else {
                     TokenKind::Eq
                 }

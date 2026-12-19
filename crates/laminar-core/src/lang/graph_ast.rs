@@ -30,7 +30,7 @@ pub struct PreludeDef {
     pub code: String,
 }
 
-/// A parsed `.lam` module containing zero or more `prelude`, `kernel`, and `graph` definitions.
+/// A parsed `.lam` module containing zero or more `prelude`, `kernel`, `graph`, and `rewrite` definitions.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LamModule {
     /// Named backend prelude blocks in source order.
@@ -40,6 +40,9 @@ pub struct LamModule {
     pub kernels: Vec<KernelProgram>,
     /// High-level typed SSA dataflow graphs in source order.
     pub graphs: Vec<GraphDef>,
+    /// Declarative algebraic/fusion `rewrite` rules in source order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rewrites: Vec<RewriteDef>,
 }
 
 /// Top-level typed SSA dataflow `graph` definition in `.lam`.
@@ -132,4 +135,176 @@ pub enum GraphAttrValue {
     Encoding(QuantEncoding),
     /// String attribute (`weight_key = "layers.0.norm"`).
     Str(String),
+}
+
+/// Parameter type in a declarative `.lam` `rewrite` rule.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RewriteParamType {
+    /// Shaped tensor parameter (`x: Tensor<[B, H], bf16>`, `w: weight Tensor<[H], bf16>`).
+    Tensor {
+        /// Semantic buffer role (`ActivationIn`, `ReadOnlyWeight`, ...).
+        role: ArgRole,
+        /// Shaped tensor type.
+        ty: TensorType,
+    },
+    /// Scalar numeric parameter (`eps: f32`, `alpha: f64`, `k: u32`).
+    Scalar(QuantEncoding),
+    /// Boolean attribute parameter (`flag: bool`).
+    Bool,
+}
+
+/// A typed parameter bound by a top-level `rewrite` rule.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewriteParam {
+    /// Parameter name.
+    pub name: String,
+    /// Parameter type (tensor, scalar numeric, or bool).
+    pub ty: RewriteParamType,
+}
+
+/// Recursive operator pattern expression on the LHS or RHS of a `rewrite` rule.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum PatternExpr {
+    /// Reference to a bound parameter variable (`x`, `res`, `w`).
+    Var(String),
+    /// Operator invocation (`rms_norm(x, w, eps = eps, one_plus_weight = true)`).
+    Call {
+        /// Operator name.
+        op: String,
+        /// Positional sub-pattern arguments.
+        args: Vec<PatternExpr>,
+        /// Named attribute arguments.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        attrs: BTreeMap<String, GraphAttrValue>,
+    },
+}
+
+/// Comparison operator supported in [`RewriteGuard`] predicates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RewriteCmpOp {
+    /// `==`
+    Eq,
+    /// `!=`
+    Ne,
+    /// `<`
+    Lt,
+    /// `<=`
+    Le,
+    /// `>`
+    Gt,
+    /// `>=`
+    Ge,
+}
+
+impl RewriteCmpOp {
+    /// Canonical `.lam` operator token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Eq => "==",
+            Self::Ne => "!=",
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::Gt => ">",
+            Self::Ge => ">=",
+        }
+    }
+}
+
+/// Boolean applicability & numerical-soundness guard attached via `where <guard>;`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum RewriteGuard {
+    /// Numerical tolerance bound (`max_abs_err <= 1e-2`).
+    MaxAbsErrLe(f64),
+    /// Tensor dtype check (`dtype(x) == bf16` or `dtype(x) != f32`).
+    DtypeCmp {
+        /// Tensor parameter name.
+        var: String,
+        /// `true` for `==`, `false` for `!=`.
+        eq: bool,
+        /// Expected/excluded encoding.
+        dtype: QuantEncoding,
+    },
+    /// Tensor rank check (`rank(x) == 2`).
+    RankCmp {
+        /// Tensor parameter name.
+        var: String,
+        /// Comparison operator.
+        op: RewriteCmpOp,
+        /// Expected rank.
+        rank: usize,
+    },
+    /// Logical conjunction (`lhs && rhs`).
+    And(Box<RewriteGuard>, Box<RewriteGuard>),
+    /// Logical disjunction (`lhs || rhs`).
+    Or(Box<RewriteGuard>, Box<RewriteGuard>),
+}
+
+impl RewriteGuard {
+    /// Extracts the tightest `max_abs_err <= <tol>` bound present in this guard, if any.
+    #[must_use]
+    pub fn min_max_abs_err(&self) -> Option<f64> {
+        match self {
+            Self::MaxAbsErrLe(tol) => Some(*tol),
+            Self::DtypeCmp { .. } | Self::RankCmp { .. } => None,
+            Self::And(a, b) | Self::Or(a, b) => match (a.min_max_abs_err(), b.min_max_abs_err()) {
+                (Some(x), Some(y)) => Some(x.min(y)),
+                (Some(x), None) | (None, Some(x)) => Some(x),
+                (None, None) => None,
+            },
+        }
+    }
+}
+
+/// Top-level declarative algebraic/fusion `rewrite` rule in `.lam`:
+///
+/// ```text
+/// rewrite fuse_post_norm_add(
+///     x: Tensor<[B, H], bf16>,
+///     res: Tensor<[B, H], bf16>,
+///     w: weight Tensor<[H], bf16>,
+///     eps: f32,
+/// ) {
+///     add(res, rms_norm(x, w, eps = eps, one_plus_weight = true))
+///         => post_norm_add_rmsnorm(res, x, w, eps = eps)
+///         where max_abs_err <= 1e-2 && dtype(x) == bf16;
+/// }
+/// ```
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RewriteDef {
+    /// Rule identifier.
+    pub name: String,
+    /// Optional `#[doc("...")]` documentation string.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub doc: String,
+    /// Typed parameters bound across `lhs`, `rhs`, and `guard`.
+    pub params: Vec<RewriteParam>,
+    /// Source pattern to match.
+    pub lhs: PatternExpr,
+    /// Replacement pattern.
+    pub rhs: PatternExpr,
+    /// Optional `where ...;` guard predicate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<RewriteGuard>,
+    /// Maximum allowed absolute numerical error verified against `reference_eval`.
+    pub max_abs_tol: f64,
+}
+
+/// Summary report returned by [`super::verify_rewrite_soundness`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RewriteVerifyReport {
+    /// Verified rewrite rule name.
+    pub name: String,
+    /// Number of deterministic + edge-case test vectors evaluated.
+    pub cases_tested: usize,
+    /// Total output elements compared across all cases.
+    pub elements_checked: usize,
+    /// Maximum observed absolute difference `|lhs - rhs|` across all cases.
+    pub max_abs_diff: f64,
+    /// Configured tolerance threshold (`RewriteDef::max_abs_tol`).
+    pub tolerance: f64,
 }

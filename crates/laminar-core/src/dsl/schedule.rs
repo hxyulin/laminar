@@ -9,7 +9,11 @@ use std::{fmt, str::FromStr};
 use anyhow::{bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::dsl::spec::{KernelBody, QuantEncoding};
+use crate::dsl::{
+    block_ir::MemSpace,
+    spec::{KernelBody, QuantEncoding},
+    tiled_gemm_ir::TiledGemmSwizzle,
+};
 
 /// Maximum dynamic shared memory per CTA on NVIDIA Turing (`sm_75`, 64 KiB).
 pub const CUDA_SM75_MAX_SMEM_BYTES: usize = 64 * 1024;
@@ -466,6 +470,144 @@ impl Default for OccupancyContract {
     }
 }
 
+/// Copy mechanism used by [`ScheduleTransform::StageTo`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageCopyKind {
+    /// Synchronous thread-cooperative copy.
+    Sync,
+    /// CUDA asynchronous global-to-shared copy (`cp.async`).
+    CpAsync,
+    /// Hopper/Blackwell 2D TMA bulk tensor copy (`cp.async.bulk`).
+    TmaBulk,
+}
+
+impl StageCopyKind {
+    /// Canonical `.lam` keyword representation.
+    #[must_use]
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::Sync => "sync",
+            Self::CpAsync => "cp_async",
+            Self::TmaBulk => "tma_bulk",
+        }
+    }
+}
+
+/// Alignment proof hint carried by [`ScheduleTransform::Vectorize`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum VectorizeProofHint {
+    /// Static byte-multiple alignment proof (`static_multiple(N)`).
+    StaticMultiple(usize),
+    /// Runtime dominating-guard alignment proof (`runtime_guarded(alignment, guard_expr)`).
+    RuntimeGuarded {
+        /// Required byte alignment (power of two, e.g. 4, 8, 16).
+        alignment: usize,
+        /// Guard variable/expression identifier checked in dominating control flow.
+        guard_expr: String,
+    },
+    /// Unaligned access (rejected by Pass 3 for wide vector accesses).
+    Unaligned,
+}
+
+/// Hardware execution axis targeted by [`ScheduleTransform::Bind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BindAxis {
+    /// `blockIdx.x` / `tgid.x` / `gl_WorkGroupID.x`.
+    BlockX,
+    /// `blockIdx.y` / `tgid.y` / `gl_WorkGroupID.y`.
+    BlockY,
+    /// `blockIdx.z` / `tgid.z` / `gl_WorkGroupID.z`.
+    BlockZ,
+    /// `threadIdx.x` / `tid.x` / `gl_LocalInvocationID.x`.
+    ThreadX,
+    /// `threadIdx.y` / `tid.y` / `gl_LocalInvocationID.y`.
+    ThreadY,
+    /// `threadIdx.z` / `tid.z` / `gl_LocalInvocationID.z`.
+    ThreadZ,
+    /// Warp / simdgroup / subgroup ID within CTA.
+    Warp,
+    /// Lane ID within warp / simdgroup / subgroup.
+    Lane,
+}
+
+impl BindAxis {
+    /// Canonical `.lam` keyword representation.
+    #[must_use]
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::BlockX => "block_x",
+            Self::BlockY => "block_y",
+            Self::BlockZ => "block_z",
+            Self::ThreadX => "thread_x",
+            Self::ThreadY => "thread_y",
+            Self::ThreadZ => "thread_z",
+            Self::Warp => "warp",
+            Self::Lane => "lane",
+        }
+    }
+}
+
+/// Composable Exo-style schedule transformation directive applied to [`crate::dsl::BlockKernel`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScheduleTransform {
+    /// Tile loop/MMA dimensions `(m, n, k)`.
+    Tile {
+        /// M tile extent.
+        m: u32,
+        /// N tile extent.
+        n: u32,
+        /// K tile extent.
+        k: u32,
+    },
+    /// Stage buffer `buf` into `space` with a multi-stage copy pipeline and swizzle layout.
+    StageTo {
+        /// Target memory space (typically [`MemSpace::Shared`]).
+        space: MemSpace,
+        /// Source buffer identifier.
+        buf: String,
+        /// Copy mechanism (`sync`, `cp_async`, `tma_bulk`).
+        copy: StageCopyKind,
+        /// Pipeline stage count (`>= 1`).
+        stages: u32,
+        /// Shared-memory swizzle layout.
+        swizzle: TiledGemmSwizzle,
+    },
+    /// Vectorize accesses to `buf` at `width` lanes with an explicit alignment proof hint.
+    Vectorize {
+        /// Target buffer identifier.
+        buf: String,
+        /// Vector lane width (`2`, `4`, `8`).
+        width: u8,
+        /// Alignment proof hint checked by Pass 3.
+        proof: VectorizeProofHint,
+    },
+    /// Guard an `MmaTileOp` with a CTA-uniform condition variable.
+    GuardTail {
+        /// Target [`crate::dsl::MmaTileOp::label`].
+        mma_label: String,
+        /// Condition variable name (must be `CtaUniform` in Pass 1).
+        cond_var: String,
+    },
+    /// Set unroll factor on a loop induction variable.
+    Unroll {
+        /// Target loop induction variable name.
+        loop_var: String,
+        /// Unroll factor (`>= 1`).
+        factor: u32,
+    },
+    /// Bind a logical axis symbol to a hardware thread/block execution dimension.
+    Bind {
+        /// Logical axis identifier.
+        axis: String,
+        /// Hardware execution axis.
+        dim: BindAxis,
+    },
+}
+
 /// Complete tile, pipeline, memory-policy, MMA, and occupancy schedule for a kernel.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TileSchedule {
@@ -511,6 +653,9 @@ pub struct TileSchedule {
     pub warp_spec: WarpSpecialize,
     /// Occupancy, register, spill, and SMEM budget contract.
     pub occupancy: OccupancyContract,
+    /// Composable Exo-style schedule transforms applied to `BlockIr`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transforms: Vec<ScheduleTransform>,
 }
 
 impl TileSchedule {

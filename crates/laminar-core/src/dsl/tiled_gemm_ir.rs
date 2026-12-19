@@ -659,6 +659,7 @@ impl TiledGemmSpec {
             },
             k_reduce: KReductionOrder::Default,
             warp_spec: WarpSpecialize::None,
+            transforms: Vec::new(),
         }
     }
 

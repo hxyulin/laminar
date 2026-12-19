@@ -23,18 +23,22 @@
 use std::collections::BTreeSet;
 
 use crate::dsl::{
-    abi::KernelAbi,
+    abi::{KernelAbi, KernelAbiParam},
     block_ir::{
-        AlignProof, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockQuantAccess,
-        BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt,
-        LaunchGeometry, MemSpace, QuantDecodeMode, ScalarType, SharedAlloc, SyncOp,
+        AlignProof, AsyncCopyOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel,
+        BlockQuantAccess, BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp,
+        ForStep, LaneStmt, LaunchGeometry, MemSpace, MmaTailGuard, PdlOp, QuantDecodeMode,
+        ScalarType, SharedAlloc, SyncOp, VecLoadStore,
     },
-    block_passes::{BlockPassReport, run_block_passes},
+    block_passes::{BlockPassError, BlockPassReport, run_block_passes},
     dflash_ir::{DflashOp, DflashSpec},
     memory_model::AccessScope,
     moe_ir::{MoeOp, MoeRouterMode, MoeSpec},
-    schedule::{PdlPolicy, ReduceScope},
+    schedule::{
+        BindAxis, PdlPolicy, ReduceScope, ScheduleTransform, StageCopyKind, VectorizeProofHint,
+    },
     spec::{KernelBody, KernelProgram, QuantEncoding},
+    tiled_gemm_ir::TiledGemmSwizzle,
     utility_ir::{UtilityOp, UtilitySpec},
 };
 
@@ -125,9 +129,715 @@ pub fn try_lower_to_block_ir(
     };
 
     kernel.populate_pdl_readonly_from_abi();
-    match run_block_passes(&mut kernel) {
+    let res = if program.schedule.transforms.is_empty() {
+        run_block_passes(&mut kernel)
+    } else {
+        apply_schedule_transforms(&mut kernel, &program.schedule.transforms)
+    };
+    match res {
         Ok(report) => Some(Ok((kernel, report))),
         Err(err) => Some(Err(anyhow::Error::new(err))),
+    }
+}
+
+/// Applies composable Exo-style [`ScheduleTransform`] directives directly to `kernel` and
+/// immediately executes [`run_block_passes`] (Passes 1–4) so any unsound transformation
+/// (e.g., SMEM budget overflow, unverified vector alignment, or non-uniform MMA tail guard)
+/// is deterministically rejected.
+///
+/// # Errors
+/// Returns [`BlockPassError`] if any of Passes 1–4 rejects the transformed [`BlockKernel`].
+#[expect(
+    clippy::too_many_lines,
+    reason = "Applies all 6 Exo-style schedule transforms to BlockKernel before verifying with Passes 1-4."
+)]
+pub fn apply_schedule_transforms(
+    kernel: &mut BlockKernel,
+    transforms: &[ScheduleTransform],
+) -> Result<BlockPassReport, BlockPassError> {
+    let mut current_tile: Option<(u32, u32, u32)> = None;
+
+    for tr in transforms {
+        match tr {
+            ScheduleTransform::Tile { m, n, k } => {
+                current_tile = Some((*m, *n, *k));
+                update_mma_tile_dims(&mut kernel.body, *m, *n, *k);
+            }
+            ScheduleTransform::StageTo {
+                space,
+                buf,
+                copy,
+                stages,
+                swizzle,
+            } => {
+                let elem_ty = lookup_buf_scalar_type(&kernel.abi, buf).unwrap_or(ScalarType::Bf16);
+                let tile_elems = match current_tile {
+                    Some((m, _n, k)) => (m as usize).max(1) * (k as usize).max(1),
+                    None => (kernel.launch.block_dim[0] as usize).max(128) * 16,
+                };
+                let count = tile_elems.saturating_mul((*stages as usize).max(1));
+                let align_bytes = match swizzle {
+                    TiledGemmSwizzle::Xor128B => 128,
+                    TiledGemmSwizzle::Pad16B => 16,
+                    TiledGemmSwizzle::None | TiledGemmSwizzle::L2Raster => {
+                        elem_ty.byte_size().max(16)
+                    }
+                };
+                if *space == MemSpace::Shared {
+                    let raw_end = kernel
+                        .shared_allocs
+                        .iter()
+                        .map(|a| a.offset_bytes + a.size_bytes())
+                        .max()
+                        .unwrap_or(0);
+                    let offset_bytes = raw_end.next_multiple_of(align_bytes);
+                    let stage_name = format!("stage_{buf}");
+                    kernel.shared_allocs.push(SharedAlloc {
+                        name: stage_name.clone(),
+                        elem_ty,
+                        count,
+                        offset_bytes,
+                        align_bytes,
+                    });
+                    if matches!(copy, StageCopyKind::CpAsync | StageCopyKind::TmaBulk) {
+                        let idx_expr = BlockExpr::Binary {
+                            op: BlockBinaryOp::Mul,
+                            lhs: Box::new(BlockExpr::Builtin(BlockBuiltin::ThreadIdxX)),
+                            rhs: Box::new(BlockExpr::u32_lit(16)),
+                        };
+                        let insert_pos = kernel
+                            .body
+                            .iter()
+                            .position(|s| matches!(s, BlockStmt::Pdl(PdlOp::Wait)))
+                            .map_or(0, |p| p + 1);
+                        let stmts = [
+                            BlockStmt::AsyncCopy(AsyncCopyOp::Copy {
+                                label: format!("stage_{buf}_copy"),
+                                dst_shared: stage_name,
+                                dst_index: idx_expr.clone(),
+                                src_global: buf.clone(),
+                                src_index: idx_expr,
+                                bytes: 16,
+                                align: AlignProof::StaticMultiple(16),
+                            }),
+                            BlockStmt::AsyncCopy(AsyncCopyOp::CommitGroup),
+                            BlockStmt::AsyncCopy(AsyncCopyOp::WaitGroup { pending: 0 }),
+                            BlockStmt::Sync(SyncOp::cta_shared()),
+                        ];
+                        for (offset, st) in stmts.into_iter().enumerate() {
+                            kernel.body.insert(insert_pos + offset, st);
+                        }
+                    }
+                }
+            }
+            ScheduleTransform::Vectorize { buf, width, proof } => {
+                let align_proof = match proof {
+                    VectorizeProofHint::StaticMultiple(n) => AlignProof::StaticMultiple(*n),
+                    VectorizeProofHint::RuntimeGuarded {
+                        alignment,
+                        guard_expr,
+                    } => AlignProof::RuntimeGuarded {
+                        alignment: *alignment,
+                        guard_expr: guard_expr.clone(),
+                    },
+                    VectorizeProofHint::Unaligned => AlignProof::Unaligned,
+                };
+                let updated = update_existing_vec_ops(&mut kernel.body, buf, *width, &align_proof);
+                if !updated {
+                    let inserted = insert_vec_load_from_scalar_load(
+                        &mut kernel.body,
+                        buf,
+                        *width,
+                        &align_proof,
+                    );
+                    if !inserted {
+                        let elem_ty =
+                            lookup_buf_scalar_type(&kernel.abi, buf).unwrap_or(ScalarType::Bf16);
+                        kernel.body.push(BlockStmt::Let {
+                            name: format!("__vec_{buf}"),
+                            ty: BlockType::Vector {
+                                elem: elem_ty,
+                                lanes: *width,
+                            },
+                            expr: BlockExpr::VecLoad(Box::new(VecLoadStore {
+                                label: format!("vectorize_{buf}"),
+                                space: MemSpace::Global,
+                                buf: buf.clone(),
+                                elem_ty,
+                                lanes: *width,
+                                index: BlockExpr::Builtin(BlockBuiltin::ThreadIdxX),
+                                value: None,
+                                align: align_proof,
+                            })),
+                        });
+                    }
+                }
+            }
+            ScheduleTransform::GuardTail {
+                mma_label,
+                cond_var,
+            } => {
+                apply_mma_guard_tail(&mut kernel.body, mma_label, cond_var);
+            }
+            ScheduleTransform::Unroll { loop_var, factor } => {
+                apply_loop_unroll(&mut kernel.body, loop_var, *factor);
+            }
+            ScheduleTransform::Bind { axis, dim } => {
+                let builtin = match dim {
+                    BindAxis::BlockX => BlockBuiltin::BlockIdxX,
+                    BindAxis::BlockY => BlockBuiltin::BlockIdxY,
+                    BindAxis::BlockZ => BlockBuiltin::BlockIdxZ,
+                    BindAxis::ThreadX => BlockBuiltin::ThreadIdxX,
+                    BindAxis::ThreadY => BlockBuiltin::ThreadIdxY,
+                    BindAxis::ThreadZ => BlockBuiltin::ThreadIdxZ,
+                    BindAxis::Warp => BlockBuiltin::WarpId,
+                    BindAxis::Lane => BlockBuiltin::LaneId,
+                };
+                bind_axis_in_block_stmts(&mut kernel.body, axis, builtin);
+            }
+        }
+    }
+
+    run_block_passes(kernel)
+}
+
+fn lookup_buf_scalar_type(abi: &KernelAbi, buf: &str) -> Option<ScalarType> {
+    abi.params.iter().find_map(|p| match p {
+        KernelAbiParam::Buffer(arg) if arg.name == buf => {
+            Some(ScalarType::from_quant_encoding(arg.encoding))
+        }
+        _ => None,
+    })
+}
+
+fn update_mma_tile_dims(stmts: &mut [BlockStmt], m: u32, n: u32, k: u32) {
+    for stmt in stmts {
+        match stmt {
+            BlockStmt::MmaTile(mma) => {
+                mma.m = m;
+                mma.n = n;
+                mma.k = k;
+                if let MmaTailGuard::UniformGuarded { tail_fallback, .. } = &mut mma.tail_guard {
+                    update_mma_tile_dims(tail_fallback, m, n, k);
+                }
+            }
+            BlockStmt::UniformIf {
+                then_body,
+                else_body,
+                ..
+            } => {
+                update_mma_tile_dims(then_body, m, n, k);
+                update_mma_tile_dims(else_body, m, n, k);
+            }
+            BlockStmt::UniformFor { body, .. } => update_mma_tile_dims(body, m, n, k),
+            _ => {}
+        }
+    }
+}
+
+fn update_existing_vec_ops_expr(
+    expr: &mut BlockExpr,
+    buf: &str,
+    width: u8,
+    align: &AlignProof,
+) -> bool {
+    match expr {
+        BlockExpr::VecLoad(op) if op.buf == buf => {
+            op.lanes = width;
+            op.align = align.clone();
+            true
+        }
+        BlockExpr::Unary { expr: inner, .. }
+        | BlockExpr::Cast { expr: inner, .. }
+        | BlockExpr::CodecConvert { expr: inner, .. }
+        | BlockExpr::WarpReduce { value: inner, .. } => {
+            update_existing_vec_ops_expr(inner, buf, width, align)
+        }
+        BlockExpr::Binary { lhs, rhs, .. }
+        | BlockExpr::WarpShuffleXor {
+            value: lhs,
+            mask: rhs,
+        } => {
+            update_existing_vec_ops_expr(lhs, buf, width, align)
+                | update_existing_vec_ops_expr(rhs, buf, width, align)
+        }
+        BlockExpr::Fma { a, b, c }
+        | BlockExpr::Select {
+            cond: a,
+            then_val: b,
+            else_val: c,
+        } => {
+            update_existing_vec_ops_expr(a, buf, width, align)
+                | update_existing_vec_ops_expr(b, buf, width, align)
+                | update_existing_vec_ops_expr(c, buf, width, align)
+        }
+        _ => false,
+    }
+}
+
+fn update_existing_vec_ops(
+    stmts: &mut [BlockStmt],
+    buf: &str,
+    width: u8,
+    align: &AlignProof,
+) -> bool {
+    let mut hit = false;
+    for stmt in stmts {
+        match stmt {
+            BlockStmt::VecStore(op) if op.buf == buf => {
+                op.lanes = width;
+                op.align = align.clone();
+                hit = true;
+            }
+            BlockStmt::Let { expr, .. } | BlockStmt::Assign { expr, .. } => {
+                hit |= update_existing_vec_ops_expr(expr, buf, width, align);
+            }
+            BlockStmt::Store { value, .. } => {
+                hit |= update_existing_vec_ops_expr(value, buf, width, align);
+            }
+            BlockStmt::UniformIf {
+                then_body,
+                else_body,
+                ..
+            } => {
+                hit |= update_existing_vec_ops(then_body, buf, width, align);
+                hit |= update_existing_vec_ops(else_body, buf, width, align);
+            }
+            BlockStmt::UniformFor { body, .. } => {
+                hit |= update_existing_vec_ops(body, buf, width, align);
+            }
+            BlockStmt::LanePredicated { body, .. } | BlockStmt::LaneFor { body, .. } => {
+                hit |= update_existing_vec_ops_lane(body, buf, width, align);
+            }
+            BlockStmt::LaneIf {
+                then_body,
+                else_body,
+                ..
+            } => {
+                hit |= update_existing_vec_ops_lane(then_body, buf, width, align);
+                hit |= update_existing_vec_ops_lane(else_body, buf, width, align);
+            }
+            BlockStmt::MmaTile(mma) => {
+                if let MmaTailGuard::UniformGuarded { tail_fallback, .. } = &mut mma.tail_guard {
+                    hit |= update_existing_vec_ops(tail_fallback, buf, width, align);
+                }
+            }
+            _ => {}
+        }
+    }
+    hit
+}
+
+fn update_existing_vec_ops_lane(
+    stmts: &mut [LaneStmt],
+    buf: &str,
+    width: u8,
+    align: &AlignProof,
+) -> bool {
+    let mut hit = false;
+    for stmt in stmts {
+        match stmt {
+            LaneStmt::VecStore(op) if op.buf == buf => {
+                op.lanes = width;
+                op.align = align.clone();
+                hit = true;
+            }
+            LaneStmt::Let { expr, .. } | LaneStmt::Assign { expr, .. } => {
+                hit |= update_existing_vec_ops_expr(expr, buf, width, align);
+            }
+            LaneStmt::Store { value, .. } => {
+                hit |= update_existing_vec_ops_expr(value, buf, width, align);
+            }
+            LaneStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                hit |= update_existing_vec_ops_lane(then_body, buf, width, align);
+                hit |= update_existing_vec_ops_lane(else_body, buf, width, align);
+            }
+            LaneStmt::For { body, .. } => {
+                hit |= update_existing_vec_ops_lane(body, buf, width, align);
+            }
+            _ => {}
+        }
+    }
+    hit
+}
+
+fn find_load_in_expr(expr: &BlockExpr, buf: &str) -> Option<(MemSpace, ScalarType, BlockExpr)> {
+    match expr {
+        BlockExpr::Load {
+            space,
+            buf: b,
+            elem_ty,
+            index,
+            ..
+        } if b == buf => Some((*space, *elem_ty, (**index).clone())),
+        BlockExpr::Unary { expr, .. }
+        | BlockExpr::Cast { expr, .. }
+        | BlockExpr::CodecConvert { expr, .. }
+        | BlockExpr::WarpReduce { value: expr, .. } => find_load_in_expr(expr, buf),
+        BlockExpr::Binary { lhs, rhs, .. }
+        | BlockExpr::WarpShuffleXor {
+            value: lhs,
+            mask: rhs,
+        } => find_load_in_expr(lhs, buf).or_else(|| find_load_in_expr(rhs, buf)),
+        BlockExpr::Fma { a, b, c }
+        | BlockExpr::Select {
+            cond: a,
+            then_val: b,
+            else_val: c,
+        } => find_load_in_expr(a, buf)
+            .or_else(|| find_load_in_expr(b, buf))
+            .or_else(|| find_load_in_expr(c, buf)),
+        _ => None,
+    }
+}
+
+fn insert_vec_load_from_scalar_load(
+    stmts: &mut Vec<BlockStmt>,
+    buf: &str,
+    width: u8,
+    align: &AlignProof,
+) -> bool {
+    for idx in 0..stmts.len() {
+        let found = match &stmts[idx] {
+            BlockStmt::Let { expr, .. }
+            | BlockStmt::Assign { expr, .. }
+            | BlockStmt::Store { value: expr, .. } => find_load_in_expr(expr, buf),
+            _ => None,
+        };
+        if let Some((space, elem_ty, index)) = found {
+            stmts.insert(
+                idx,
+                BlockStmt::Let {
+                    name: format!("__vec_{buf}"),
+                    ty: BlockType::Vector {
+                        elem: elem_ty,
+                        lanes: width,
+                    },
+                    expr: BlockExpr::VecLoad(Box::new(VecLoadStore {
+                        label: format!("vectorize_{buf}"),
+                        space,
+                        buf: buf.to_owned(),
+                        elem_ty,
+                        lanes: width,
+                        index,
+                        value: None,
+                        align: align.clone(),
+                    })),
+                },
+            );
+            return true;
+        }
+        match &mut stmts[idx] {
+            BlockStmt::UniformIf {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if insert_vec_load_from_scalar_load(then_body, buf, width, align)
+                    || insert_vec_load_from_scalar_load(else_body, buf, width, align)
+                {
+                    return true;
+                }
+            }
+            BlockStmt::UniformFor { body, .. } => {
+                if insert_vec_load_from_scalar_load(body, buf, width, align) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn apply_mma_guard_tail(stmts: &mut [BlockStmt], mma_label: &str, cond_var: &str) {
+    for stmt in stmts {
+        match stmt {
+            BlockStmt::MmaTile(mma) => {
+                if mma.label == mma_label {
+                    let existing_fallback = match &mma.tail_guard {
+                        MmaTailGuard::UniformGuarded { tail_fallback, .. }
+                            if !tail_fallback.is_empty() =>
+                        {
+                            tail_fallback.clone()
+                        }
+                        _ => vec![BlockStmt::Comment(format!(
+                            "scalar tail fallback for {mma_label}"
+                        ))],
+                    };
+                    mma.tail_guard = MmaTailGuard::UniformGuarded {
+                        guard_cond: BlockExpr::Var(cond_var.to_owned()),
+                        tail_fallback: existing_fallback,
+                    };
+                } else if let MmaTailGuard::UniformGuarded { tail_fallback, .. } =
+                    &mut mma.tail_guard
+                {
+                    apply_mma_guard_tail(tail_fallback, mma_label, cond_var);
+                }
+            }
+            BlockStmt::UniformIf {
+                then_body,
+                else_body,
+                ..
+            } => {
+                apply_mma_guard_tail(then_body, mma_label, cond_var);
+                apply_mma_guard_tail(else_body, mma_label, cond_var);
+            }
+            BlockStmt::UniformFor { body, .. } => apply_mma_guard_tail(body, mma_label, cond_var),
+            _ => {}
+        }
+    }
+}
+
+fn apply_loop_unroll(stmts: &mut [BlockStmt], loop_var: &str, factor: u32) {
+    for stmt in stmts {
+        match stmt {
+            BlockStmt::UniformFor {
+                var, unroll, body, ..
+            } => {
+                if var == loop_var {
+                    *unroll = Some(factor);
+                }
+                apply_loop_unroll(body, loop_var, factor);
+            }
+            BlockStmt::LaneFor {
+                var, unroll, body, ..
+            } => {
+                if var == loop_var {
+                    *unroll = Some(factor);
+                }
+                apply_loop_unroll_lane(body, loop_var, factor);
+            }
+            BlockStmt::UniformIf {
+                then_body,
+                else_body,
+                ..
+            } => {
+                apply_loop_unroll(then_body, loop_var, factor);
+                apply_loop_unroll(else_body, loop_var, factor);
+            }
+            BlockStmt::LanePredicated { body, .. } => {
+                apply_loop_unroll_lane(body, loop_var, factor);
+            }
+            BlockStmt::LaneIf {
+                then_body,
+                else_body,
+                ..
+            } => {
+                apply_loop_unroll_lane(then_body, loop_var, factor);
+                apply_loop_unroll_lane(else_body, loop_var, factor);
+            }
+            BlockStmt::MmaTile(mma) => {
+                if let MmaTailGuard::UniformGuarded { tail_fallback, .. } = &mut mma.tail_guard {
+                    apply_loop_unroll(tail_fallback, loop_var, factor);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn apply_loop_unroll_lane(stmts: &mut [LaneStmt], loop_var: &str, factor: u32) {
+    for stmt in stmts {
+        match stmt {
+            LaneStmt::For {
+                var, unroll, body, ..
+            } => {
+                if var == loop_var {
+                    *unroll = Some(factor);
+                }
+                apply_loop_unroll_lane(body, loop_var, factor);
+            }
+            LaneStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                apply_loop_unroll_lane(then_body, loop_var, factor);
+                apply_loop_unroll_lane(else_body, loop_var, factor);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn bind_axis_in_expr(expr: &mut BlockExpr, axis: &str, builtin: BlockBuiltin) {
+    match expr {
+        BlockExpr::Var(name) if name == axis => {
+            *expr = BlockExpr::Builtin(builtin);
+        }
+        BlockExpr::Unary { expr: inner, .. }
+        | BlockExpr::Cast { expr: inner, .. }
+        | BlockExpr::CodecConvert { expr: inner, .. }
+        | BlockExpr::WarpReduce { value: inner, .. } => {
+            bind_axis_in_expr(inner, axis, builtin);
+        }
+        BlockExpr::Binary { lhs, rhs, .. }
+        | BlockExpr::WarpShuffleXor {
+            value: lhs,
+            mask: rhs,
+        } => {
+            bind_axis_in_expr(lhs, axis, builtin);
+            bind_axis_in_expr(rhs, axis, builtin);
+        }
+        BlockExpr::Fma { a, b, c }
+        | BlockExpr::Select {
+            cond: a,
+            then_val: b,
+            else_val: c,
+        } => {
+            bind_axis_in_expr(a, axis, builtin);
+            bind_axis_in_expr(b, axis, builtin);
+            bind_axis_in_expr(c, axis, builtin);
+        }
+        BlockExpr::Load { index, .. } => {
+            bind_axis_in_expr(index, axis, builtin);
+        }
+        BlockExpr::VecLoad(op) => {
+            bind_axis_in_expr(&mut op.index, axis, builtin);
+            if let Some(v) = &mut op.value {
+                bind_axis_in_expr(v, axis, builtin);
+            }
+        }
+        BlockExpr::QuantRead(q) => {
+            bind_axis_in_expr(&mut q.data_base, axis, builtin);
+            bind_axis_in_expr(&mut q.scale_base, axis, builtin);
+            bind_axis_in_expr(&mut q.block_index, axis, builtin);
+            bind_axis_in_expr(&mut q.n_blocks, axis, builtin);
+            bind_axis_in_expr(&mut q.elem_in_block, axis, builtin);
+            if let Some(os) = &mut q.outer_scale {
+                bind_axis_in_expr(os, axis, builtin);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn bind_axis_in_block_stmts(stmts: &mut [BlockStmt], axis: &str, builtin: BlockBuiltin) {
+    for stmt in stmts {
+        match stmt {
+            BlockStmt::Let { name, expr, .. } => {
+                if name == axis {
+                    *expr = BlockExpr::Builtin(builtin);
+                } else {
+                    bind_axis_in_expr(expr, axis, builtin);
+                }
+            }
+            BlockStmt::Assign { expr, .. } => bind_axis_in_expr(expr, axis, builtin),
+            BlockStmt::Store { index, value, .. } => {
+                bind_axis_in_expr(index, axis, builtin);
+                bind_axis_in_expr(value, axis, builtin);
+            }
+            BlockStmt::VecStore(op) => {
+                bind_axis_in_expr(&mut op.index, axis, builtin);
+                if let Some(v) = &mut op.value {
+                    bind_axis_in_expr(v, axis, builtin);
+                }
+            }
+            BlockStmt::UniformIf {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                bind_axis_in_expr(cond, axis, builtin);
+                bind_axis_in_block_stmts(then_body, axis, builtin);
+                bind_axis_in_block_stmts(else_body, axis, builtin);
+            }
+            BlockStmt::UniformFor {
+                start, end, body, ..
+            } => {
+                bind_axis_in_expr(start, axis, builtin);
+                bind_axis_in_expr(end, axis, builtin);
+                bind_axis_in_block_stmts(body, axis, builtin);
+            }
+            BlockStmt::UniformEarlyReturn { cond } => bind_axis_in_expr(cond, axis, builtin),
+            BlockStmt::LanePredicated { cond, body } => {
+                bind_axis_in_expr(cond, axis, builtin);
+                bind_axis_in_lane_stmts(body, axis, builtin);
+            }
+            BlockStmt::LaneIf {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                bind_axis_in_expr(cond, axis, builtin);
+                bind_axis_in_lane_stmts(then_body, axis, builtin);
+                bind_axis_in_lane_stmts(else_body, axis, builtin);
+            }
+            BlockStmt::LaneFor {
+                start, end, body, ..
+            } => {
+                bind_axis_in_expr(start, axis, builtin);
+                bind_axis_in_expr(end, axis, builtin);
+                bind_axis_in_lane_stmts(body, axis, builtin);
+            }
+            BlockStmt::BlockReduce { value, .. } => bind_axis_in_expr(value, axis, builtin),
+            BlockStmt::AsyncCopy(AsyncCopyOp::Copy {
+                dst_index,
+                src_index,
+                ..
+            }) => {
+                bind_axis_in_expr(dst_index, axis, builtin);
+                bind_axis_in_expr(src_index, axis, builtin);
+            }
+            BlockStmt::MmaTile(mma) => {
+                if let MmaTailGuard::UniformGuarded {
+                    guard_cond,
+                    tail_fallback,
+                } = &mut mma.tail_guard
+                {
+                    bind_axis_in_expr(guard_cond, axis, builtin);
+                    bind_axis_in_block_stmts(tail_fallback, axis, builtin);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn bind_axis_in_lane_stmts(stmts: &mut [LaneStmt], axis: &str, builtin: BlockBuiltin) {
+    for stmt in stmts {
+        match stmt {
+            LaneStmt::Let { name, expr, .. } => {
+                if name == axis {
+                    *expr = BlockExpr::Builtin(builtin);
+                } else {
+                    bind_axis_in_expr(expr, axis, builtin);
+                }
+            }
+            LaneStmt::Assign { expr, .. } => bind_axis_in_expr(expr, axis, builtin),
+            LaneStmt::Store { index, value, .. } => {
+                bind_axis_in_expr(index, axis, builtin);
+                bind_axis_in_expr(value, axis, builtin);
+            }
+            LaneStmt::VecStore(op) => {
+                bind_axis_in_expr(&mut op.index, axis, builtin);
+                if let Some(v) = &mut op.value {
+                    bind_axis_in_expr(v, axis, builtin);
+                }
+            }
+            LaneStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                bind_axis_in_expr(cond, axis, builtin);
+                bind_axis_in_lane_stmts(then_body, axis, builtin);
+                bind_axis_in_lane_stmts(else_body, axis, builtin);
+            }
+            LaneStmt::For {
+                start, end, body, ..
+            } => {
+                bind_axis_in_expr(start, axis, builtin);
+                bind_axis_in_expr(end, axis, builtin);
+                bind_axis_in_lane_stmts(body, axis, builtin);
+            }
+            LaneStmt::LocalArray { .. } | LaneStmt::Comment(_) => {}
+        }
     }
 }
 
@@ -3629,5 +4339,305 @@ mod tests {
                 "expected Phase 1 BlockIr kernel `{expected}` was not lowered"
             );
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Tests .lam parse/print round-trip and Pass 1-4 verification of all 6 schedule transforms."
+    )]
+    fn schedule_transforms_parse_print_roundtrip_and_apply_cleanly() {
+        use crate::{
+            dsl::{
+                ArgRole, BlockKernel, KernelArgSpec, LaunchGeometry, MemLayout, MemSpace,
+                MmaSourceKind, MmaTailGuard, MmaTileOp, PdlPolicy, QuantEncoding, ScalarType,
+                ScheduleTransform, StageCopyKind, VectorizeProofHint,
+                abi::{KernelAbi, KernelAbiParam, ScalarParam},
+            },
+            lang::{format_lam, parse_lam_single},
+        };
+
+        // 1. Parse/print round-trip of all 6 Exo-style schedule transforms inside `schedule { ... }`
+        let lam_src = r"kernel sched_demo {
+    op rms_norm(
+        hidden = 1024,
+        eps = 1e-6,
+        act = bf16,
+    );
+    schedule {
+        threads: 128,
+        rows_per_warp: 1,
+        tile: (16, 32, 64),
+        split_k: 1,
+        vec_bytes: 16,
+        unroll: 4,
+        load: cp_async,
+        stages: 2,
+        preload: 0,
+        reduce: block,
+        mma: none,
+        tile(16, 32, 64);
+        stage_to(shared, x, copy = cp_async, stages = 2, swizzle = xor_128b);
+        vectorize(x, width = 8, proof = static_multiple(16));
+        guard_tail(mma_qk, is_full_tile);
+        unroll(k, 4);
+        bind(m, block_x);
+    }
+}
+";
+        let prog = parse_lam_single(lam_src).expect("parse kernel with schedule transforms");
+        assert_eq!(prog.schedule.transforms.len(), 6);
+        let printed = format_lam(&prog);
+        let reparsed = parse_lam_single(&printed).expect("reparse printed schedule transforms");
+        assert_eq!(
+            prog, reparsed,
+            "schedule transforms must round-trip losslessly"
+        );
+        assert_eq!(
+            format_lam(&reparsed),
+            printed,
+            "schedule transforms formatter must be idempotent"
+        );
+
+        // 2. Positive apply_schedule_transforms: Tile + StageTo (fits SMEM) + Vectorize (proven) + GuardTail (uniform) + Unroll + Bind
+        let abi = KernelAbi {
+            params: vec![
+                KernelAbiParam::Buffer(KernelArgSpec {
+                    name: "x".to_owned(),
+                    role: ArgRole::ReadOnlyWeight,
+                    encoding: QuantEncoding::Bf16,
+                    read_only: true,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                }),
+                KernelAbiParam::Scalar(ScalarParam::new("n_tiles", QuantEncoding::U32)),
+            ],
+        };
+        let mut kernel = BlockKernel {
+            name: "exo_good".to_owned(),
+            abi,
+            launch: LaunchGeometry {
+                block_dim: [128, 1, 1],
+                default_grid: [1, 1, 1],
+                min_blocks_per_sm: 2,
+                cluster_size: 0,
+            },
+            pdl: PdlPolicy::default(),
+            pdl_readonly_buffers: BTreeSet::new(),
+            shared_allocs: Vec::new(),
+            body: vec![
+                BlockStmt::Let {
+                    name: "row".to_owned(),
+                    ty: BlockType::scalar(ScalarType::U32),
+                    expr: BlockExpr::u32_lit(0),
+                },
+                BlockStmt::Let {
+                    name: "is_full".to_owned(),
+                    ty: BlockType::scalar(ScalarType::Bool),
+                    expr: BlockExpr::Binary {
+                        op: BlockBinaryOp::Lt,
+                        lhs: Box::new(BlockExpr::Var("row".to_owned())),
+                        rhs: Box::new(BlockExpr::Var("n_tiles".to_owned())),
+                    },
+                },
+                BlockStmt::UniformFor {
+                    var: "k".to_owned(),
+                    ty: ScalarType::U32,
+                    start: BlockExpr::u32_lit(0),
+                    end: BlockExpr::Var("n_tiles".to_owned()),
+                    step: ForStep::Add(BlockExpr::u32_lit(1)),
+                    unroll: None,
+                    body: vec![
+                        BlockStmt::Let {
+                            name: "xv".to_owned(),
+                            ty: BlockType::Vector {
+                                elem: ScalarType::Bf16,
+                                lanes: 4,
+                            },
+                            expr: BlockExpr::VecLoad(Box::new(VecLoadStore {
+                                label: "x_load".to_owned(),
+                                space: MemSpace::Global,
+                                buf: "x".to_owned(),
+                                elem_ty: ScalarType::Bf16,
+                                lanes: 4,
+                                index: BlockExpr::Binary {
+                                    op: BlockBinaryOp::Mul,
+                                    lhs: Box::new(BlockExpr::Builtin(BlockBuiltin::ThreadIdxX)),
+                                    rhs: Box::new(BlockExpr::u32_lit(8)),
+                                },
+                                value: None,
+                                align: AlignProof::StaticMultiple(8),
+                            })),
+                        },
+                        BlockStmt::MmaTile(MmaTileOp {
+                            label: "mma_qk".to_owned(),
+                            m: 8,
+                            n: 8,
+                            k: 8,
+                            a_src: MmaSourceKind::SharedTile,
+                            b_src: MmaSourceKind::DeviceTensor,
+                            a_buf: "stage_x".to_owned(),
+                            b_buf: "x".to_owned(),
+                            in_dynamic_loop: true,
+                            tail_guard: MmaTailGuard::StaticallyFull,
+                        }),
+                    ],
+                },
+            ],
+        };
+        let transforms = vec![
+            ScheduleTransform::Bind {
+                axis: "row".to_owned(),
+                dim: BindAxis::BlockX,
+            },
+            ScheduleTransform::Tile {
+                m: 16,
+                n: 16,
+                k: 32,
+            },
+            ScheduleTransform::StageTo {
+                space: MemSpace::Shared,
+                buf: "x".to_owned(),
+                copy: StageCopyKind::CpAsync,
+                stages: 2,
+                swizzle: TiledGemmSwizzle::Xor128B,
+            },
+            ScheduleTransform::Vectorize {
+                buf: "x".to_owned(),
+                width: 8,
+                proof: VectorizeProofHint::StaticMultiple(16),
+            },
+            ScheduleTransform::GuardTail {
+                mma_label: "mma_qk".to_owned(),
+                cond_var: "is_full".to_owned(),
+            },
+            ScheduleTransform::Unroll {
+                loop_var: "k".to_owned(),
+                factor: 4,
+            },
+        ];
+        let report = apply_schedule_transforms(&mut kernel, &transforms)
+            .expect("sound schedule transforms must pass Passes 1-4");
+        assert!(report.checked_mma_ops >= 1);
+        assert!(report.checked_vec_accesses >= 2);
+        assert!(report.shared_bytes_total > 0);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Exercises negative Pass 1, Pass 3, and Pass 4 rejections of unsound schedule transforms."
+    )]
+    fn negative_unsound_schedule_transforms_are_rejected_by_passes_1_to_4() {
+        use crate::dsl::{
+            ArgRole, BlockKernel, KernelArgSpec, LaunchGeometry, MemLayout, MemSpace,
+            MmaSourceKind, MmaTailGuard, MmaTileOp, PdlPolicy, QuantEncoding, ScalarType,
+            ScheduleTransform, StageCopyKind, VectorizeProofHint,
+            abi::{KernelAbi, KernelAbiParam},
+        };
+
+        let base_kernel = || BlockKernel {
+            name: "exo_bad".to_owned(),
+            abi: KernelAbi {
+                params: vec![KernelAbiParam::Buffer(KernelArgSpec {
+                    name: "x".to_owned(),
+                    role: ArgRole::ReadOnlyWeight,
+                    encoding: QuantEncoding::Bf16,
+                    read_only: true,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                })],
+            },
+            launch: LaunchGeometry {
+                block_dim: [128, 1, 1],
+                default_grid: [1, 1, 1],
+                min_blocks_per_sm: 2,
+                cluster_size: 0,
+            },
+            pdl: PdlPolicy::default(),
+            pdl_readonly_buffers: BTreeSet::new(),
+            shared_allocs: Vec::new(),
+            body: vec![
+                BlockStmt::Let {
+                    name: "lane_cond".to_owned(),
+                    ty: BlockType::scalar(ScalarType::Bool),
+                    expr: BlockExpr::Binary {
+                        op: BlockBinaryOp::Lt,
+                        lhs: Box::new(BlockExpr::Builtin(BlockBuiltin::ThreadIdxX)),
+                        rhs: Box::new(BlockExpr::u32_lit(64)),
+                    },
+                },
+                BlockStmt::MmaTile(MmaTileOp {
+                    label: "mma_0".to_owned(),
+                    m: 16,
+                    n: 16,
+                    k: 16,
+                    a_src: MmaSourceKind::DeviceTensor,
+                    b_src: MmaSourceKind::DeviceTensor,
+                    a_buf: "x".to_owned(),
+                    b_buf: "x".to_owned(),
+                    in_dynamic_loop: true,
+                    tail_guard: MmaTailGuard::StaticallyFull,
+                }),
+            ],
+        };
+
+        // Negative 1: StageTo exceeding Metal 32 KiB SMEM budget (Pass 4 rejects)
+        let mut k_smem = base_kernel();
+        k_smem.body.clear();
+        let err_smem = apply_schedule_transforms(
+            &mut k_smem,
+            &[
+                ScheduleTransform::Tile {
+                    m: 128,
+                    n: 128,
+                    k: 128,
+                },
+                ScheduleTransform::StageTo {
+                    space: MemSpace::Shared,
+                    buf: "x".to_owned(),
+                    copy: StageCopyKind::Sync,
+                    stages: 4,
+                    swizzle: TiledGemmSwizzle::None,
+                },
+            ],
+        )
+        .expect_err("StageTo exceeding SMEM budget must be rejected by Pass 4");
+        assert!(
+            matches!(err_smem, BlockPassError::SmemCapacityExceeded { .. }),
+            "expected SmemCapacityExceeded, got {err_smem:?}"
+        );
+
+        // Negative 2: Vectorize violating alignment proof (Pass 3 rejects)
+        let mut k_vec = base_kernel();
+        k_vec.body.clear();
+        let err_vec = apply_schedule_transforms(
+            &mut k_vec,
+            &[ScheduleTransform::Vectorize {
+                buf: "x".to_owned(),
+                width: 8,
+                proof: VectorizeProofHint::StaticMultiple(16),
+            }],
+        )
+        .expect_err("Vectorize on unprovable ThreadIdxX index must be rejected by Pass 3");
+        assert!(
+            matches!(err_vec, BlockPassError::AlignmentProofFailed { .. }),
+            "expected AlignmentProofFailed, got {err_vec:?}"
+        );
+
+        // Negative 3: GuardTail with non-uniform ThreadIdx condition (Pass 1 rejects)
+        let mut k_guard = base_kernel();
+        let err_guard = apply_schedule_transforms(
+            &mut k_guard,
+            &[ScheduleTransform::GuardTail {
+                mma_label: "mma_0".to_owned(),
+                cond_var: "lane_cond".to_owned(),
+            }],
+        )
+        .expect_err("GuardTail with LaneVarying condition must be rejected by Pass 1");
+        assert!(
+            matches!(err_guard, BlockPassError::NonUniformControlFlow { .. }),
+            "expected NonUniformControlFlow, got {err_guard:?}"
+        );
     }
 }

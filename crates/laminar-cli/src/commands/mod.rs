@@ -298,11 +298,13 @@ pub(crate) fn parse_lam_modules(
         preludes: Vec::new(),
         kernels: Vec::new(),
         graphs: Vec::new(),
+        rewrites: Vec::new(),
     };
     for mut parsed in parse_lam_module_files(files)? {
         merged.preludes.append(&mut parsed.preludes);
         merged.kernels.append(&mut parsed.kernels);
         merged.graphs.append(&mut parsed.graphs);
+        merged.rewrites.append(&mut parsed.rewrites);
     }
     if !only.is_empty() {
         merged.kernels.retain(|k| {

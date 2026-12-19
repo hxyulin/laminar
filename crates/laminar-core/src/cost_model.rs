@@ -2835,6 +2835,7 @@ mod tests {
                 l2_swizzle: crate::dsl::L2Swizzle::None,
                 warp_spec: crate::dsl::WarpSpecialize::None,
                 occupancy: OccupancyContract::default(),
+                transforms: Vec::new(),
             },
             epilogue: Vec::new(),
             tune_space: None,

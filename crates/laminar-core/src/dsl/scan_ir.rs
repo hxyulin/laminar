@@ -336,6 +336,7 @@ impl ScanSpec {
                 l2_swizzle: L2Swizzle::None,
                 k_reduce: KReductionOrder::Default,
                 warp_spec: WarpSpecialize::None,
+                transforms: Vec::new(),
             };
         }
         TileSchedule {
@@ -364,6 +365,7 @@ impl ScanSpec {
             l2_swizzle: L2Swizzle::None,
             k_reduce: KReductionOrder::Default,
             warp_spec: WarpSpecialize::None,
+            transforms: Vec::new(),
         }
     }
 

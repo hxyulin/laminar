@@ -763,6 +763,7 @@ impl ContractSpec {
                 k_reduce: KReductionOrder::Default,
                 l2_swizzle: L2Swizzle::None,
                 warp_spec: WarpSpecialize::None,
+                transforms: Vec::new(),
             },
             ContractGeometry::GroupedMoeGateUp { hidden, .. } => TileSchedule {
                 block_threads: 128,
@@ -784,6 +785,7 @@ impl ContractSpec {
                 k_reduce: KReductionOrder::Default,
                 l2_swizzle: L2Swizzle::None,
                 warp_spec: WarpSpecialize::None,
+                transforms: Vec::new(),
             },
             ContractGeometry::GroupedMoeDownCombine { intermediate, .. } => TileSchedule {
                 block_threads: 128,
@@ -805,6 +807,7 @@ impl ContractSpec {
                 k_reduce: KReductionOrder::Default,
                 l2_swizzle: L2Swizzle::None,
                 warp_spec: WarpSpecialize::None,
+                transforms: Vec::new(),
             },
             ContractGeometry::GroupedMoeAbsVqW1 { .. } => TileSchedule {
                 block_threads: 128,
@@ -826,6 +829,7 @@ impl ContractSpec {
                 k_reduce: KReductionOrder::Default,
                 l2_swizzle: L2Swizzle::None,
                 warp_spec: WarpSpecialize::None,
+                transforms: Vec::new(),
             },
             ContractGeometry::GroupedMoeAbsVqW2Combine { .. } => TileSchedule {
                 block_threads: 160,
@@ -847,6 +851,7 @@ impl ContractSpec {
                 k_reduce: KReductionOrder::Default,
                 l2_swizzle: L2Swizzle::None,
                 warp_spec: WarpSpecialize::None,
+                transforms: Vec::new(),
             },
             ContractGeometry::TiledGemm { .. } => TileSchedule {
                 block_threads: 128,
@@ -868,6 +873,7 @@ impl ContractSpec {
                 k_reduce: KReductionOrder::Default,
                 l2_swizzle: L2Swizzle::None,
                 warp_spec: WarpSpecialize::None,
+                transforms: Vec::new(),
             },
             ContractGeometry::Conv2d { .. } => TileSchedule {
                 block_threads: 64,
@@ -889,6 +895,7 @@ impl ContractSpec {
                 k_reduce: KReductionOrder::Default,
                 l2_swizzle: L2Swizzle::None,
                 warp_spec: WarpSpecialize::None,
+                transforms: Vec::new(),
             },
         }
     }

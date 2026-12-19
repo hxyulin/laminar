@@ -16,9 +16,13 @@ pub mod types;
 use std::fmt;
 
 use crate::dsl::KernelProgram;
-pub use graph_ast::{GraphAttrValue, GraphDef, GraphParam, GraphStmt, LamModule, PreludeDef};
+pub use graph_ast::{
+    GraphAttrValue, GraphDef, GraphParam, GraphStmt, LamModule, PatternExpr, PreludeDef,
+    RewriteCmpOp, RewriteDef, RewriteGuard, RewriteParam, RewriteParamType, RewriteVerifyReport,
+};
 pub use typecheck::{
     CheckedGraph, lower_checked_graph_to_ir, typecheck_graph, typecheck_kernel, typecheck_module,
+    typecheck_rewrite, verify_rewrite_soundness,
 };
 pub use types::{BlockQuantType, DimExpr, DimParam, TensorType, TileType};
 
@@ -223,6 +227,7 @@ mod tests {
                 max_dynamic_smem: 4096,
                 smem_carveout: None,
             },
+            transforms: Vec::new(),
         };
 
         let programs = vec![
@@ -736,6 +741,7 @@ mod tests {
                 l2_swizzle: crate::dsl::L2Swizzle::None,
                 warp_spec: crate::dsl::WarpSpecialize::None,
                 occupancy: OccupancyContract::default(),
+                transforms: Vec::new(),
             },
             epilogue: Vec::new(),
             description: "Tests raw string delimiter auto-depth and custom modifiers".to_owned(),

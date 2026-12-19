@@ -8,24 +8,32 @@ use std::fmt::Write as _;
 use crate::dsl::{
     ArgRole, AttentionBatchMode, AttentionMaskKind, AttentionSpec, ContractGeometry, ContractSpec,
     CustomKernelOp, DflashSpec, EpilogueOp, IndexCond, IndexExpr, InlineTarget, KReductionOrder,
-    KernelArgSpec, KernelBody, KernelProgram, L2Swizzle, LoadPolicy, MemLayout, MmaInst,
+    KernelArgSpec, KernelBody, KernelProgram, L2Swizzle, LoadPolicy, MemLayout, MemSpace, MmaInst,
     MoeActivation, MoeBatchMode, MoeOp, MoeRouterMode, MoeSpec, MoeWeightEnc, OccupancyContract,
     OutputFusion, OutputGateKind, PdlPolicy, PdlTrigger, PosEncKind, QkNormKind, QuantEncoding,
-    ReduceScope, ScanExecMode, ScanKind, ScanSpec, StagingMode, TileBinaryOp, TileDomain, TileExpr,
-    TileParam, TileProgramSpec, TileReduceKind, TileSchedule, TileStmt, TileStoreOp, TileUnaryOp,
-    TiledGemmSpec, TiledGemmSwizzle, TuneSpace, UtilityOp, UtilitySpec, WarpSpecialize,
+    ReduceScope, ScanExecMode, ScanKind, ScanSpec, ScheduleTransform, StagingMode, TileBinaryOp,
+    TileDomain, TileExpr, TileParam, TileProgramSpec, TileReduceKind, TileSchedule, TileStmt,
+    TileStoreOp, TileUnaryOp, TiledGemmSpec, TiledGemmSwizzle, TuneSpace, UtilityOp, UtilitySpec,
+    VectorizeProofHint, WarpSpecialize,
 };
 
 use super::{
-    graph_ast::{GraphAttrValue, GraphDef, LamModule},
+    graph_ast::{
+        GraphAttrValue, GraphDef, LamModule, PatternExpr, RewriteDef, RewriteGuard,
+        RewriteParamType,
+    },
     parser::default_read_only,
     types::TensorType,
 };
 
-/// Formats a complete [`LamModule`] (`prelude` + `kernel` + `graph` items) as canonical `.lam` source.
+/// Formats a complete [`LamModule`] (`prelude` + `kernel` + `graph` + `rewrite` items) as canonical `.lam` source.
 #[must_use]
 pub fn format_module(module: &LamModule) -> String {
-    if module.preludes.is_empty() && module.kernels.is_empty() && module.graphs.is_empty() {
+    if module.preludes.is_empty()
+        && module.kernels.is_empty()
+        && module.graphs.is_empty()
+        && module.rewrites.is_empty()
+    {
         return String::new();
     }
     let mut out = String::new();
@@ -52,6 +60,13 @@ pub fn format_module(module: &LamModule) -> String {
         }
         first = false;
         write_graph(&mut out, graph);
+    }
+    for rw in &module.rewrites {
+        if !first {
+            out.push_str("\n\n");
+        }
+        first = false;
+        write_rewrite(&mut out, rw);
     }
     out.push('\n');
     out
@@ -526,6 +541,114 @@ fn write_graph(out: &mut String, graph: &GraphDef) {
         let _ = writeln!(out, "    return ({});", graph.return_values.join(", "));
     }
     out.push('}');
+}
+
+fn write_rewrite(out: &mut String, rw: &RewriteDef) {
+    if !rw.doc.is_empty() {
+        let _ = writeln!(out, "#[doc({})]", format_quoted_string(&rw.doc));
+    }
+    if rw.params.is_empty() {
+        let _ = writeln!(out, "rewrite {}() {{", rw.name);
+    } else {
+        let _ = writeln!(out, "rewrite {}(", rw.name);
+        for p in &rw.params {
+            match &p.ty {
+                RewriteParamType::Tensor { role, ty } => {
+                    let role_prefix = match role {
+                        ArgRole::ActivationIn => "",
+                        ArgRole::ReadOnlyWeight => "weight ",
+                        ArgRole::State => "state ",
+                        ArgRole::Metadata => "meta ",
+                        ArgRole::Scratch => "scratch ",
+                        ArgRole::Output => "out ",
+                    };
+                    let _ = writeln!(out, "    {}: {role_prefix}{ty},", p.name);
+                }
+                RewriteParamType::Scalar(enc) => {
+                    let _ = writeln!(out, "    {}: {enc},", p.name);
+                }
+                RewriteParamType::Bool => {
+                    let _ = writeln!(out, "    {}: bool,", p.name);
+                }
+            }
+        }
+        out.push_str(") {\n");
+    }
+
+    let lhs_s = format_pattern_expr(&rw.lhs);
+    let rhs_s = format_pattern_expr(&rw.rhs);
+    let _ = writeln!(out, "    {lhs_s}");
+    if let Some(guard) = &rw.guard {
+        let _ = writeln!(out, "        => {rhs_s}");
+        let _ = writeln!(out, "        where {};", format_rewrite_guard(guard));
+    } else {
+        let _ = writeln!(out, "        => {rhs_s};");
+    }
+    out.push('}');
+}
+
+fn format_pattern_expr(expr: &PatternExpr) -> String {
+    match expr {
+        PatternExpr::Var(name) => name.clone(),
+        PatternExpr::Call { op, args, attrs } => {
+            let mut parts: Vec<String> = args.iter().map(format_pattern_expr).collect();
+            for (k, v) in attrs {
+                let vs = match v {
+                    GraphAttrValue::Bool(b) => b.to_string(),
+                    GraphAttrValue::Dim(d) => d.to_string(),
+                    GraphAttrValue::Float(f) => format_f64_lit(*f),
+                    GraphAttrValue::Encoding(e) => e.to_string(),
+                    GraphAttrValue::Str(s) => format_quoted_string(s),
+                };
+                parts.push(format!("{k} = {vs}"));
+            }
+            format!("{op}({})", parts.join(", "))
+        }
+    }
+}
+
+fn format_rewrite_guard(guard: &RewriteGuard) -> String {
+    match guard {
+        RewriteGuard::MaxAbsErrLe(tol) => format!("max_abs_err <= {}", format_f64_lit(*tol)),
+        RewriteGuard::DtypeCmp { var, eq, dtype } => {
+            let op = if *eq { "==" } else { "!=" };
+            format!("dtype({var}) {op} {dtype}")
+        }
+        RewriteGuard::RankCmp { var, op, rank } => {
+            format!("rank({var}) {} {rank}", op.as_str())
+        }
+        RewriteGuard::And(a, b) => {
+            let ls = match a.as_ref() {
+                RewriteGuard::Or(_, _) => format!("({})", format_rewrite_guard(a)),
+                _ => format_rewrite_guard(a),
+            };
+            let rs = match b.as_ref() {
+                RewriteGuard::Or(_, _) => format!("({})", format_rewrite_guard(b)),
+                _ => format_rewrite_guard(b),
+            };
+            format!("{ls} && {rs}")
+        }
+        RewriteGuard::Or(a, b) => {
+            format!("{} || {}", format_rewrite_guard(a), format_rewrite_guard(b))
+        }
+    }
+}
+
+fn format_f64_lit(v: f64) -> String {
+    if v == 0.0 {
+        return "0.0".to_owned();
+    }
+    let abs = v.abs();
+    if (1e-1..1e6).contains(&abs) {
+        let s = format!("{v}");
+        if s.contains('.') || s.contains('e') || s.contains('E') {
+            s
+        } else {
+            format!("{s}.0")
+        }
+    } else {
+        format!("{v:e}")
+    }
 }
 
 #[expect(
@@ -1202,7 +1325,69 @@ fn write_schedule(out: &mut String, sched: &TileSchedule, concise_custom: bool) 
             "        warp_spec: producer_consumer({producer_warps}, {consumer_warps}),"
         );
     }
+    for tr in &sched.transforms {
+        write_schedule_transform(out, tr);
+    }
     out.push_str("    }\n");
+}
+
+fn write_schedule_transform(out: &mut String, tr: &ScheduleTransform) {
+    match tr {
+        ScheduleTransform::Tile { m, n, k } => {
+            let _ = writeln!(out, "        tile({m}, {n}, {k});");
+        }
+        ScheduleTransform::StageTo {
+            space,
+            buf,
+            copy,
+            stages,
+            swizzle,
+        } => {
+            let space_kw = match space {
+                MemSpace::Global => "global",
+                MemSpace::Shared => "shared",
+                MemSpace::Register => "register",
+                MemSpace::Constant => "constant",
+            };
+            let swizzle_kw = match swizzle {
+                TiledGemmSwizzle::None => "none",
+                TiledGemmSwizzle::Xor128B => "xor_128b",
+                TiledGemmSwizzle::Pad16B => "pad_16b",
+                TiledGemmSwizzle::L2Raster => "l2_raster",
+            };
+            let _ = writeln!(
+                out,
+                "        stage_to({space_kw}, {buf}, copy = {}, stages = {stages}, swizzle = {swizzle_kw});",
+                copy.keyword(),
+            );
+        }
+        ScheduleTransform::Vectorize { buf, width, proof } => {
+            let proof_str = match proof {
+                VectorizeProofHint::StaticMultiple(n) => format!("static_multiple({n})"),
+                VectorizeProofHint::RuntimeGuarded {
+                    alignment,
+                    guard_expr,
+                } => format!("runtime_guarded({alignment}, {guard_expr})"),
+                VectorizeProofHint::Unaligned => "unaligned".to_owned(),
+            };
+            let _ = writeln!(
+                out,
+                "        vectorize({buf}, width = {width}, proof = {proof_str});"
+            );
+        }
+        ScheduleTransform::GuardTail {
+            mma_label,
+            cond_var,
+        } => {
+            let _ = writeln!(out, "        guard_tail({mma_label}, {cond_var});");
+        }
+        ScheduleTransform::Unroll { loop_var, factor } => {
+            let _ = writeln!(out, "        unroll({loop_var}, {factor});");
+        }
+        ScheduleTransform::Bind { axis, dim } => {
+            let _ = writeln!(out, "        bind({axis}, {});", dim.keyword());
+        }
+    }
 }
 
 fn write_epilogue(out: &mut String, ops: &[EpilogueOp]) {

@@ -280,6 +280,7 @@ impl UtilitySpec {
             l2_swizzle: L2Swizzle::None,
             k_reduce: KReductionOrder::Default,
             warp_spec: WarpSpecialize::None,
+            transforms: Vec::new(),
         }
     }
 
