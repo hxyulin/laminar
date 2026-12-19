@@ -871,31 +871,30 @@ impl AttentionSpec {
 mod tests {
     use super::*;
     use crate::{
-        dsl::{KernelBody, KernelBuilder, KernelProgram, TargetArch, muse_glimmer_suite_programs},
+        dsl::{KernelBody, KernelBuilder, KernelProgram, TargetArch, canonical_core_programs},
         lang::{format_lam_file, parse_lam},
     };
 
     #[test]
-    fn muse_glimmer_attn_all_11_kernels_are_declarative_attention_desc_and_roundtrip() {
-        let src = include_str!("../../../../stdlib/muse_glimmer_attn.lam");
-        let progs = parse_lam(src).expect("parse muse_glimmer_attn.lam");
+    fn canonical_core_attn_all_13_kernels_are_declarative_attention_desc_and_roundtrip() {
+        let src = include_str!("../../../../stdlib/core_ops.lam");
+        let all_progs = parse_lam(src).expect("parse core_ops.lam");
+        assert_eq!(
+            format_lam_file(&all_progs),
+            src,
+            "stdlib/core_ops.lam must be canonically formatted"
+        );
+        let progs: Vec<_> = all_progs
+            .into_iter()
+            .filter(|p| matches!(p.body, KernelBody::AttentionDesc(_)))
+            .collect();
         assert_eq!(
             progs.len(),
-            11,
-            "expected 11 Muse Glimmer attention kernels"
-        );
-        assert_eq!(
-            format_lam_file(&progs),
-            src,
-            "stdlib/muse_glimmer_attn.lam must be canonically formatted"
+            13,
+            "expected 13 canonical attention kernels in stdlib/core_ops.lam"
         );
 
         for prog in &progs {
-            assert!(
-                matches!(prog.body, KernelBody::AttentionDesc(_)),
-                "expected {} to be KernelBody::AttentionDesc",
-                prog.name
-            );
             for arch in [
                 TargetArch::CudaSm120a,
                 TargetArch::CudaSm89,
@@ -920,9 +919,9 @@ mod tests {
         }
 
         // Verify Metal 4 NA FlashAttention, OOB-safe sTail, and fast-math-safe E2M1 decoder are preserved.
-        let mg = muse_glimmer_suite_programs();
+        let core = canonical_core_programs();
         let metal_bundle =
-            crate::dsl::emit_metal_bundle(&mg).expect("emit Muse Glimmer Metal bundle");
+            crate::dsl::emit_metal_bundle(&core).expect("emit canonical core Metal bundle");
         assert!(metal_bundle.contains("#if __METAL_VERSION__ >= 400"));
         assert!(metal_bundle.contains("threadgroup bfloat sTail[2 * 16 * 128]"));
         assert!(metal_bundle.contains("threadgroup bfloat sTail[4 * 16 * 128]"));

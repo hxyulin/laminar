@@ -305,7 +305,7 @@ pub fn emit_tiled_gemm_desc_metal(
     [grid_x, grid_y, 1]
 }
 
-/// Emits dense BF16 `u32_dims` Metal kernels (`mg_gemm_bf16` and `mg_gemm_bf16_small_n`).
+/// Emits dense BF16 `u32_dims` Metal kernels (`laminar_gemm_bf16` and `laminar_gemm_bf16_small_n`).
 #[expect(
     clippy::too_many_lines,
     reason = "Emits exact MSL 3.1 dense BF16 tiled GEMM and small-N K-reduction kernels."

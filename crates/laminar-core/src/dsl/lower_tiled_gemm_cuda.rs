@@ -938,8 +938,8 @@ fn emit_epilogue_store(
     );
 }
 
-/// Emits dense BF16 `u32_dims` GEMM kernels (`mg_gemm_bf16` Split-K Tensor Core / M=1 GEMV and
-/// `mg_gemm_bf16_small_n` 8-warp K-reduction small-N GEMM) with 0 spills on `sm_89` & `sm_120a`.
+/// Emits dense BF16 `u32_dims` GEMM kernels (`laminar_gemm_bf16` Split-K Tensor Core / M=1 GEMV and
+/// `laminar_gemm_bf16_small_n` 8-warp K-reduction small-N GEMM) with 0 spills on `sm_89` & `sm_120a`.
 #[expect(
     clippy::too_many_lines,
     reason = "Emits exact zero-spill Split-K BF16 Tensor Core and small-N K-reduction CUDA kernels."

@@ -431,11 +431,10 @@ impl CanonicalOpSet {
         &self.programs
     }
 
-    /// Resolves either a canonical `laminar_*` name or a legacy `mg_*` / `ml5_*` alias.
+    /// Resolves a canonical `laminar_*` kernel name directly.
     #[must_use]
     pub fn resolve(&self, name: &str) -> Option<&KernelProgram> {
-        let canonical = resolve_canonical_alias(name).unwrap_or(name);
-        self.programs.iter().find(|p| p.name == canonical)
+        self.programs.iter().find(|p| p.name == name)
     }
 }
 
@@ -543,162 +542,10 @@ pub fn emit_canonical_decoder_level_zero_source(
     emit_level_zero_bundle(&programs, &TargetSpec::for_arch(TargetArch::LevelZero))
 }
 
-/// Mapping from legacy model-prefixed kernel symbols (`mg_*`, `ml5_*`, `qwen4_*`) to their
-/// model-agnostic canonical `laminar_*` counterparts in `stdlib/core_ops.lam`.
-const CANONICAL_SYMBOL_ALIASES: &[(&str, &str)] = &[
-    // Muse Glimmer (48/48 mapped)
-    ("mg_embed_nvfp4", "laminar_embed_nvfp4_bf16"),
-    ("mg_rmsnorm_bf16", "laminar_rmsnorm_bf16"),
-    (
-        "mg_post_norm_add_rmsnorm_bf16",
-        "laminar_post_norm_add_rmsnorm_bf16",
-    ),
-    ("mg_swiglu_bf16", "laminar_swiglu_bf16"),
-    ("mg_add_inplace_bf16", "laminar_add_inplace_bf16"),
-    ("mg_argmax_f32", "laminar_argmax_f32"),
-    ("mg_quant_act_nvfp4", "laminar_quant_act_nvfp4"),
-    ("mg_quant_act_fp8_e4m3", "laminar_quant_act_fp8_e4m3"),
-    ("mg_gemv_nvfp4_bf16", "laminar_gemv_nvfp4_bf16"),
-    ("mg_gemv_nvfp4_qkvg_bf16", "laminar_gemv_nvfp4_qkvg_bf16"),
-    (
-        "mg_gemv_nvfp4_gate_up_swiglu_bf16",
-        "laminar_gemv_nvfp4_gate_up_swiglu_bf16",
-    ),
-    ("mg_gemm_nvfp4_bf16", "laminar_gemm_nvfp4_bf16"),
-    ("mg_gemm_nvfp4_qkvg_bf16", "laminar_gemm_nvfp4_qkvg_bf16"),
-    (
-        "mg_gemm_nvfp4_gate_up_swiglu_bf16",
-        "laminar_gemm_nvfp4_gate_up_swiglu_bf16",
-    ),
-    (
-        "mg_gemm_nvfp4_prefill_bf16",
-        "laminar_gemm_nvfp4_prefill_bf16",
-    ),
-    (
-        "mg_gemm_nvfp4_prefill_qkvg_bf16",
-        "laminar_gemm_nvfp4_prefill_qkvg_bf16",
-    ),
-    (
-        "mg_gemm_nvfp4_prefill_gate_up_swiglu_bf16",
-        "laminar_gemm_nvfp4_prefill_gate_up_swiglu_bf16",
-    ),
-    ("mg_lm_head_nvfp4_f32", "laminar_lm_head_nvfp4_f32"),
-    ("mg_gemm_nvfp4_w4a4_bf16", "laminar_gemm_nvfp4_w4a4_bf16"),
-    (
-        "mg_gemm_nvfp4_w4a4_qkvg_bf16",
-        "laminar_gemm_nvfp4_w4a4_qkvg_bf16",
-    ),
-    (
-        "mg_gemm_nvfp4_w4a4_gate_up_swiglu_bf16",
-        "laminar_gemm_nvfp4_w4a4_gate_up_swiglu_bf16",
-    ),
-    (
-        "mg_lm_head_nvfp4_w4a4_f32",
-        "laminar_lm_head_nvfp4_w4a4_f32",
-    ),
-    (
-        "mg_gemm_nvfp4_w4a4_prefill_bf16",
-        "laminar_gemm_nvfp4_w4a4_prefill_bf16",
-    ),
-    (
-        "mg_gemm_nvfp4_w4a4_prefill_qkvg_bf16",
-        "laminar_gemm_nvfp4_w4a4_prefill_qkvg_bf16",
-    ),
-    (
-        "mg_gemm_nvfp4_w4a4_prefill_gate_up_swiglu_bf16",
-        "laminar_gemm_nvfp4_w4a4_prefill_gate_up_swiglu_bf16",
-    ),
-    (
-        "mg_gemm_nvfp4_w4a8_prefill_bf16",
-        "laminar_gemm_nvfp4_w4a8_prefill_bf16",
-    ),
-    (
-        "mg_gemm_nvfp4_w4a8_prefill_qkvg_bf16",
-        "laminar_gemm_nvfp4_w4a8_prefill_qkvg_bf16",
-    ),
-    (
-        "mg_gemm_nvfp4_w4a8_prefill_gate_up_swiglu_bf16",
-        "laminar_gemm_nvfp4_w4a8_prefill_gate_up_swiglu_bf16",
-    ),
-    ("mg_gemm_bf16", "laminar_gemm_bf16"),
-    ("mg_gemm_bf16_small_n", "laminar_gemm_bf16_small_n"),
-    (
-        "mg_qk_norm_rope_kv_append_bf16",
-        "laminar_qk_norm_rope_kv_append_bf16",
-    ),
-    (
-        "mg_qk_norm_rope_kv_append_bf16_batched",
-        "laminar_qk_norm_rope_kv_append_bf16_batched",
-    ),
-    (
-        "mg_qk_norm_kv_append_nvfp4",
-        "laminar_qk_norm_kv_append_nvfp4",
-    ),
-    (
-        "mg_qk_norm_kv_append_nvfp4_batched",
-        "laminar_qk_norm_kv_append_nvfp4_batched",
-    ),
-    ("mg_gqa_attn_bf16", "laminar_gqa_attn_bf16"),
-    ("mg_gqa_attn_bf16_batched", "laminar_gqa_attn_bf16_batched"),
-    ("mg_gqa_attn_bf16_splitk", "laminar_gqa_attn_bf16_splitk"),
-    (
-        "mg_gqa_attn_bf16_batched_splitk",
-        "laminar_gqa_attn_bf16_batched_splitk",
-    ),
-    ("mg_gqa_attn_nvfp4_splitk", "laminar_gqa_attn_nvfp4_splitk"),
-    (
-        "mg_gqa_attn_nvfp4_splitk_batched",
-        "laminar_gqa_attn_nvfp4_splitk_batched",
-    ),
-    (
-        "mg_gqa_attn_splitk_reduce",
-        "laminar_gqa_attn_splitk_reduce",
-    ),
-    (
-        "mg_dflash_qk_norm_rope_kv_append",
-        "laminar_dflash_qk_norm_rope_kv_append",
-    ),
-    ("mg_dflash_conv_apply", "laminar_dflash_conv_apply"),
-    ("mg_dflash_attn_bf16", "laminar_dflash_attn_bf16"),
-    ("mg_dflash_topk_vocab", "laminar_dflash_topk_vocab"),
-    ("mg_dflash_selector_score", "laminar_dflash_selector_score"),
-    ("mg_dflash_pack_taps", "laminar_dflash_pack_taps"),
-    (
-        "mg_sample_topkp_dflash_f32",
-        "laminar_sample_topkp_dflash_f32",
-    ),
-    // Mistral 5 MoE & norms
-    (
-        "ml5_moe_sigmoid_bias_topk",
-        "laminar_moe_router_sigmoid_bias_topk",
-    ),
-    ("ml5_moe_mxfp4_w1_act", "laminar_moe_mxfp4_w1_act"),
-    ("ml5_moe_mxfp4_w2_combine", "laminar_moe_mxfp4_w2_combine"),
-    ("ml5_moe_nvfp4_w1_act", "laminar_moe_nvfp4_w1_act"),
-    ("ml5_moe_nvfp4_w2_combine", "laminar_moe_nvfp4_w2_combine"),
-    // Qwen 4 MoE router
-    ("qwen4_moe_router", "laminar_moe_router_softmax_topk"),
-];
-
-/// Returns the static alias table mapping legacy `mg_*` / `ml5_*` / `qwen4_*` names to
-/// canonical `laminar_*` kernel symbols.
-#[must_use]
-pub const fn canonical_symbol_aliases() -> &'static [(&'static str, &'static str)] {
-    CANONICAL_SYMBOL_ALIASES
-}
-
-/// Resolves a legacy symbol alias to its canonical `laminar_*` symbol name, if any.
-#[must_use]
-pub fn resolve_canonical_alias(legacy_name: &str) -> Option<&'static str> {
-    CANONICAL_SYMBOL_ALIASES
-        .iter()
-        .find_map(|&(legacy, canonical)| (legacy == legacy_name).then_some(canonical))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dsl::{KernelBody, MUSE_GLIMMER_KERNEL_NAMES, muse_glimmer_suite_programs};
+    use crate::dsl::KernelBody;
 
     #[test]
     fn canonical_core_suite_is_100_percent_declarative_and_emits_cuda_metal() {
@@ -738,14 +585,9 @@ mod tests {
         if let Ok(dir) = std::env::var("LAMINAR_DUMP_CUDA_DIR") {
             let out_dir = std::path::Path::new(&dir);
             std::fs::create_dir_all(out_dir).expect("create LAMINAR_DUMP_CUDA_DIR");
-            let mg = crate::dsl::muse_glimmer_suite_programs();
             let ml5 = crate::dsl::mistral5_suite_programs();
-            let mg_sm120 = emit_cuda_bundle(&mg, TargetArch::CudaSm120a).expect("mg sm120a");
-            let mg_sm89 = emit_cuda_bundle(&mg, TargetArch::CudaSm89).expect("mg sm89");
             let ml5_sm120 = emit_cuda_bundle(&ml5, TargetArch::CudaSm120a).expect("ml5 sm120a");
             let ml5_sm89 = emit_cuda_bundle(&ml5, TargetArch::CudaSm89).expect("ml5 sm89");
-            std::fs::write(out_dir.join("muse_glimmer_sm120a.cu"), mg_sm120).expect("write");
-            std::fs::write(out_dir.join("muse_glimmer_sm89.cu"), mg_sm89).expect("write");
             std::fs::write(out_dir.join("mistral5_sm120a.cu"), ml5_sm120).expect("write");
             std::fs::write(out_dir.join("mistral5_sm89.cu"), ml5_sm89).expect("write");
             std::fs::write(out_dir.join("canonical_sm120a.cu"), cuda_sm120).expect("write");
@@ -773,24 +615,22 @@ mod tests {
     }
 
     #[test]
-    fn canonical_aliases_cover_all_48_muse_glimmer_kernels() {
+    fn canonical_opset_resolves_canonical_names_directly_with_zero_legacy_aliases() {
         let opset = CanonicalOpSet::load();
-        for &mg_name in MUSE_GLIMMER_KERNEL_NAMES {
+        assert_eq!(opset.programs().len(), CANONICAL_CORE_KERNEL_NAMES.len());
+        for &name in CANONICAL_CORE_KERNEL_NAMES {
             let resolved = opset
-                .resolve(mg_name)
-                .unwrap_or_else(|| panic!("legacy alias `{mg_name}` failed to resolve"));
-            assert!(resolved.name.starts_with("laminar_"));
-        }
-        // Confirm Muse Glimmer suite itself is now 48/48 declarative!
-        let mg_progs = muse_glimmer_suite_programs();
-        assert_eq!(mg_progs.len(), 48);
-        for p in &mg_progs {
+                .resolve(name)
+                .unwrap_or_else(|| panic!("canonical kernel `{name}` failed to resolve"));
+            assert_eq!(resolved.name, name);
             assert!(
-                !matches!(p.body, KernelBody::Custom(_)),
-                "Muse Glimmer kernel `{}` must be declarative (not Custom)",
-                p.name
+                !matches!(resolved.body, KernelBody::Custom(_)),
+                "canonical kernel `{name}` must be declarative (not Custom)"
             );
         }
+        assert!(opset.resolve("mg_rmsnorm_bf16").is_none());
+        assert!(opset.resolve("mg_gemv_nvfp4_bf16").is_none());
+        assert!(opset.resolve("ml5_moe_sigmoid_bias_topk").is_none());
     }
 
     #[test]

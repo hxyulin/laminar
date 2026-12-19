@@ -1616,16 +1616,7 @@ extern "C" uint32_t bad_cpu(float x) {
     #[test]
     fn verifies_declarative_stdlib_modules_cuda_and_metal() {
         let stdlib_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib");
-        let files = [
-            "muse_glimmer_attn.lam",
-            "muse_glimmer_common.lam",
-            "muse_glimmer_dflash.lam",
-            "muse_glimmer_gemm.lam",
-            "muse_glimmer_gemv.lam",
-            "muse_glimmer_quant_gemm.lam",
-            "mistral5.lam",
-            "qwen4_gdn_batch_mtp.lam",
-        ];
+        let files = ["core_ops.lam", "mistral5.lam", "qwen4_gdn_batch_mtp.lam"];
 
         let mut all_preludes = Vec::new();
         let mut parsed_modules = Vec::new();

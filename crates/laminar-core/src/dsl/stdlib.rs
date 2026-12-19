@@ -137,30 +137,6 @@ pub const STDLIB_SUITE_SOURCES: &[(&str, &str)] = &[
         include_str!("../../../../stdlib/mistral5.lam"),
     ),
     (
-        "muse_glimmer_common.lam",
-        include_str!("../../../../stdlib/muse_glimmer_common.lam"),
-    ),
-    (
-        "muse_glimmer_gemv.lam",
-        include_str!("../../../../stdlib/muse_glimmer_gemv.lam"),
-    ),
-    (
-        "muse_glimmer_gemm.lam",
-        include_str!("../../../../stdlib/muse_glimmer_gemm.lam"),
-    ),
-    (
-        "muse_glimmer_quant_gemm.lam",
-        include_str!("../../../../stdlib/muse_glimmer_quant_gemm.lam"),
-    ),
-    (
-        "muse_glimmer_attn.lam",
-        include_str!("../../../../stdlib/muse_glimmer_attn.lam"),
-    ),
-    (
-        "muse_glimmer_dflash.lam",
-        include_str!("../../../../stdlib/muse_glimmer_dflash.lam"),
-    ),
-    (
         "core_ops.lam",
         include_str!("../../../../stdlib/core_ops.lam"),
     ),
@@ -218,58 +194,6 @@ pub const MISTRAL5_KERNEL_NAMES: &[&str] = &[
     "ml5_dsa_kv_gather_nvfp4",
     "ml5_dsa_idx_k_norm_append_int4",
     "ml5_dsa_indexer_scores_int4",
-];
-
-/// Canonical names of all 48 unified Muse Glimmer 1.5 (+ DFlash-2) Metal + CUDA kernels.
-pub const MUSE_GLIMMER_KERNEL_NAMES: &[&str] = &[
-    "mg_embed_nvfp4",
-    "mg_rmsnorm_bf16",
-    "mg_post_norm_add_rmsnorm_bf16",
-    "mg_gemv_nvfp4_bf16",
-    "mg_gemm_nvfp4_bf16",
-    "mg_lm_head_nvfp4_f32",
-    "mg_gemm_bf16",
-    "mg_gemm_bf16_small_n",
-    "mg_qk_norm_rope_kv_append_bf16",
-    "mg_qk_norm_kv_append_nvfp4",
-    "mg_gqa_attn_bf16",
-    "mg_gqa_attn_bf16_splitk",
-    "mg_gqa_attn_nvfp4_splitk",
-    "mg_gqa_attn_splitk_reduce",
-    "mg_qk_norm_rope_kv_append_bf16_batched",
-    "mg_qk_norm_kv_append_nvfp4_batched",
-    "mg_gqa_attn_bf16_batched",
-    "mg_gqa_attn_bf16_batched_splitk",
-    "mg_gqa_attn_nvfp4_splitk_batched",
-    "mg_swiglu_bf16",
-    "mg_add_inplace_bf16",
-    "mg_dflash_qk_norm_rope_kv_append",
-    "mg_dflash_conv_apply",
-    "mg_dflash_attn_bf16",
-    "mg_dflash_topk_vocab",
-    "mg_dflash_selector_score",
-    "mg_dflash_pack_taps",
-    "mg_argmax_f32",
-    "mg_gemv_nvfp4_qkvg_bf16",
-    "mg_gemv_nvfp4_gate_up_swiglu_bf16",
-    "mg_quant_act_nvfp4",
-    "mg_gemm_nvfp4_w4a4_bf16",
-    "mg_gemm_nvfp4_w4a4_qkvg_bf16",
-    "mg_gemm_nvfp4_w4a4_gate_up_swiglu_bf16",
-    "mg_lm_head_nvfp4_w4a4_f32",
-    "mg_gemm_nvfp4_gate_up_swiglu_bf16",
-    "mg_gemm_nvfp4_qkvg_bf16",
-    "mg_gemm_nvfp4_prefill_bf16",
-    "mg_gemm_nvfp4_prefill_qkvg_bf16",
-    "mg_gemm_nvfp4_prefill_gate_up_swiglu_bf16",
-    "mg_gemm_nvfp4_w4a4_prefill_bf16",
-    "mg_gemm_nvfp4_w4a4_prefill_qkvg_bf16",
-    "mg_gemm_nvfp4_w4a4_prefill_gate_up_swiglu_bf16",
-    "mg_sample_topkp_dflash_f32",
-    "mg_quant_act_fp8_e4m3",
-    "mg_gemm_nvfp4_w4a8_prefill_bf16",
-    "mg_gemm_nvfp4_w4a8_prefill_qkvg_bf16",
-    "mg_gemm_nvfp4_w4a8_prefill_gate_up_swiglu_bf16",
 ];
 
 /// Environment variable specifying colon/semicolon-separated directories of external `*.lam`
@@ -812,7 +736,7 @@ pub fn stdlib_qwen4_experts_down_combine_nvfp4_decode() -> KernelProgram {
         .expect("embedded stdlib_qwen4_experts_down_combine_nvfp4_decode")
 }
 
-/// Returns all 34 unified Mistral 5 (`NemoChonk-Nano-95B-A7B`) Metal + CUDA kernel programs
+/// Returns all 50 unified Mistral 5 (`NemoChonk-Nano-95B-A7B`) Metal + CUDA kernel programs
 /// from `stdlib/mistral5.lam` in canonical order.
 #[must_use]
 pub fn mistral5_suite_programs() -> Vec<KernelProgram> {
@@ -821,19 +745,6 @@ pub fn mistral5_suite_programs() -> Vec<KernelProgram> {
         .map(|&name| {
             embedded_program(name)
                 .unwrap_or_else(|| panic!("missing embedded Mistral 5 kernel {name}"))
-        })
-        .collect()
-}
-
-/// Returns all 48 unified Muse Glimmer 1.5 (+ DFlash-2) Metal + CUDA kernel programs
-/// from `stdlib/muse_glimmer_*.lam` in canonical order.
-#[must_use]
-pub fn muse_glimmer_suite_programs() -> Vec<KernelProgram> {
-    MUSE_GLIMMER_KERNEL_NAMES
-        .iter()
-        .map(|&name| {
-            embedded_program(name)
-                .unwrap_or_else(|| panic!("missing embedded Muse Glimmer kernel {name}"))
         })
         .collect()
 }
@@ -906,43 +817,5 @@ mod tests {
         assert!(!metal_src.contains("namespace ml5_cuda"));
         assert!(!cuda_sm120.contains("namespace ml5_cuda"));
         assert!(!cuda_sm120.contains("namespace ml5_metal"));
-    }
-
-    #[test]
-    fn muse_glimmer_suite_emits_metal_and_cuda_bundles() {
-        let progs = muse_glimmer_suite_programs();
-        assert_eq!(progs.len(), 48);
-
-        let metal_src = emit_metal_bundle(&progs).expect("emit Muse Glimmer Metal bundle");
-        let cuda_sm120 = emit_cuda_bundle(&progs, TargetArch::CudaSm120a)
-            .expect("emit Muse Glimmer sm_120a CUDA");
-        let cuda_sm89 =
-            emit_cuda_bundle(&progs, TargetArch::CudaSm89).expect("emit Muse Glimmer sm_89 CUDA");
-
-        for &name in MUSE_GLIMMER_KERNEL_NAMES {
-            assert!(
-                metal_src.contains(&format!("kernel void {name}(")),
-                "Metal bundle missing `kernel void {name}(`"
-            );
-            assert!(
-                cuda_sm120.contains(&format!("void {name}(")),
-                "CUDA sm_120a bundle missing `void {name}(`"
-            );
-            assert!(
-                cuda_sm89.contains(&format!("void {name}(")),
-                "CUDA sm_89 bundle missing `void {name}(`"
-            );
-        }
-        for p in &progs {
-            assert!(
-                !matches!(p.body, KernelBody::Custom(_)),
-                "Muse Glimmer kernel `{}` must be 100% declarative (not Custom)",
-                p.name
-            );
-        }
-        assert!(!metal_src.contains("namespace mg_metal"));
-        assert!(!metal_src.contains("namespace mg_cuda"));
-        assert!(!cuda_sm120.contains("namespace mg_cuda"));
-        assert!(!cuda_sm120.contains("namespace mg_metal"));
     }
 }

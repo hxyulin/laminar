@@ -994,9 +994,9 @@ mod tests {
     #[test]
     fn modelopt_nvfp4_fusions_and_quant_tiers_roundtrip_and_emit() {
         use super::OutputFusion;
-        use crate::dsl::stdlib::muse_glimmer_suite_programs;
+        use crate::dsl::canonical::canonical_core_programs;
 
-        let progs = muse_glimmer_suite_programs();
+        let progs = canonical_core_programs();
         let tiled: Vec<_> = progs
             .iter()
             .filter(|p| matches!(p.body, crate::dsl::KernelBody::TiledGemmDesc(_)))
@@ -1004,7 +1004,7 @@ mod tests {
         assert_eq!(
             tiled.len(),
             22,
-            "expected all 22 Muse Glimmer NVFP4 + BF16 GEMV/GEMM kernels to use TiledGemmDesc"
+            "expected all 22 canonical NVFP4 + BF16 GEMV/GEMM kernels to use TiledGemmDesc"
         );
 
         let mut seen_fusions = std::collections::BTreeSet::new();
