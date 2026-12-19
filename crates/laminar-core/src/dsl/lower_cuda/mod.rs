@@ -166,12 +166,6 @@ fn emit_needed_preludes(out: &mut String, programs: &[KernelProgram]) {
     }
     if programs
         .iter()
-        .any(|p| matches!(p.body, KernelBody::UtilityDesc(_)))
-    {
-        super::lower_utility_cuda::emit_utility_cuda_prelude(out);
-    }
-    if programs
-        .iter()
         .any(|p| matches!(p.body, KernelBody::MoeDesc(_)))
     {
         super::lower_moe_cuda::emit_moe_cuda_prelude(out);

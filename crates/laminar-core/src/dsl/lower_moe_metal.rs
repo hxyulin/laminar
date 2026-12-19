@@ -188,68 +188,19 @@ pub fn emit_moe_desc_metal(out: &mut String, sym: &str, spec: &MoeSpec) -> [u32;
 
 fn emit_router_metal(out: &mut String, sym: &str, spec: &MoeSpec, sig: &str) -> [u32; 3] {
     match spec.router_mode {
-        MoeRouterMode::SigmoidBias => {
-            let _ = writeln!(
-                out,
-                "// Composable MoE IR (sigmoid + load-balancing bias top-K router)\n\
-                 kernel void {sym}(\n\
-                     {sig}\n\
-                 ) {{\n\
-                     uint row = tgid.x;\n\
-                     if (row >= p.num_tokens) return;\n\
-                     threadgroup float tg_keys[512];\n\
-                     threadgroup float tg_scores[512];\n\
-                     device const float* rl = logits + ulong(row) * ulong(p.num_experts);\n\
-                     for (uint e = tid; e < p.num_experts; e += 128u) {{\n\
-                         float l = rl[e];\n\
-                         float sc = ::sigmoid_f32(l);\n\
-                         float b = biases[e];\n\
-                         tg_scores[e] = sc;\n\
-                         tg_keys[e] = (p.bias_on_logits != 0u) ? (l + b) : (sc + b);\n\
-                     }}\n\
-                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
-                     if (tid == 0u) {{\n\
-                         uint chosen[16];\n\
-                         float w_sum = 0.0f;\n\
-                         for (uint k = 0; k < p.topk; ++k) {{\n\
-                             float best_key = -INFINITY;\n\
-                             uint best_e = 0u;\n\
-                             for (uint e = 0; e < p.num_experts; ++e) {{\n\
-                                 float v = tg_keys[e];\n\
-                                 if (v > best_key) {{ best_key = v; best_e = e; }}\n\
-                             }}\n\
-                             chosen[k] = best_e;\n\
-                             tg_keys[best_e] = -INFINITY;\n\
-                             w_sum += tg_scores[best_e];\n\
-                         }}\n\
-                         float inv_sum = (w_sum > 0.0f) ? (p.routed_scale / w_sum) : 0.0f;\n\
-                         device uint* out_i = topk_ids + ulong(row) * ulong(p.topk);\n\
-                         device float* out_w = topk_weights + ulong(row) * ulong(p.topk);\n\
-                         for (uint k = 0; k < p.topk; ++k) {{\n\
-                             uint e = chosen[k];\n\
-                             out_i[k] = e;\n\
-                             out_w[k] = tg_scores[e] * inv_sum;\n\
-                         }}\n\
-                     }}\n\
-                 }}"
-            );
-            [1, 1, 1]
+        MoeRouterMode::SigmoidBias | MoeRouterMode::Softmax => {
+            unreachable!("lowered by BlockIr Phase 1")
         }
-        MoeRouterMode::Softmax | MoeRouterMode::Softmax256 => {
-            let n_exp_expr = if matches!(spec.router_mode, MoeRouterMode::Softmax256) {
-                "256"
-            } else {
-                "p.num_experts"
-            };
+        MoeRouterMode::Softmax256 => {
             let _ = writeln!(
                 out,
-                "// Composable MoE IR (softmax top-K router)\n\
+                "// Composable MoE IR (softmax top-K router, 256 experts)\n\
                  kernel void {sym}(\n\
                      {sig}\n\
                  ) {{\n\
                      int r = int(tgid.x);\n\
                      if (r >= p.rows) return;\n\
-                     int n_exp = {n_exp_expr};\n\
+                     int n_exp = 256;\n\
                      threadgroup float tg_p[256];\n\
                      device const bfloat* rl = logits + ulong(r) * ulong(n_exp);\n\
                      for (int e = int(tid); e < n_exp; e += 256) tg_p[e] = float(rl[e]);\n\

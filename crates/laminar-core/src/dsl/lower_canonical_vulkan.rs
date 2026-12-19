@@ -199,10 +199,6 @@ fn emit_vk_canonical_header(
 }
 
 /// Emits Vulkan 1.3 GLSL 4.60 compute shader for [`UtilitySpec`].
-#[expect(
-    clippy::too_many_lines,
-    reason = "Covers all 8 UtilityOp variants with exact SPIR-V 1.3 / Vulkan 1.3 compliance."
-)]
 pub(crate) fn emit_utility_desc_vulkan(out: &mut String, spec: &UtilitySpec) -> [u32; 3] {
     let params = spec.full_cuda_params();
     emit_vk_canonical_header(
@@ -217,177 +213,10 @@ pub(crate) fn emit_utility_desc_vulkan(out: &mut String, spec: &UtilitySpec) -> 
     );
 
     match spec.op {
-        UtilityOp::EmbedQuant => {
-            let _ = writeln!(
-                out,
-                "shared float s_red[256];\n\
-                 void main() {{\n\
-                     uint row = gl_WorkGroupID.x;\n\
-                     uint tid = gl_LocalInvocationID.x;\n\
-                     if (row >= pc.n_toks) return;\n\
-                     uint tok = token_ids[row];\n\
-                     uint half_h = pc.hidden >> 1u;\n\
-                     uint n_blk = pc.hidden >> 4u;\n\
-                     uint w_base = tok * half_h;\n\
-                     uint s_base = tok * n_blk;\n\
-                     uint y_base = row * pc.hidden;\n\
-                     float ss = 0.0;\n\
-                     for (uint c = tid * 2u; c < pc.hidden; c += 512u) {{\n\
-                         uint pk = uint(w_u8[w_base + (c >> 1u)]);\n\
-                         float sc = e4m3_to_f32(uint(sc_u8[s_base + (c >> 4u)])) * pc.gs2;\n\
-                         float v0 = E2M1_LUT[pk & 0xFu] * sc;\n\
-                         float v1 = E2M1_LUT[(pk >> 4u) & 0xFu] * sc;\n\
-                         y[y_base + c] = f32_to_bf16(v0);\n\
-                         y[y_base + c + 1u] = f32_to_bf16(v1);\n\
-                         ss = fma(v0, v0, ss);\n\
-                         ss = fma(v1, v1, ss);\n\
-                     }}\n\
-                     if (pc.apply_norm != 0u) {{\n\
-                         s_red[tid] = ss;\n\
-                         memoryBarrierShared(); barrier();\n\
-                         for (uint stride = 128u; stride > 0u; stride >>= 1u) {{\n\
-                             if (tid < stride) s_red[tid] += s_red[tid + stride];\n\
-                             memoryBarrierShared(); barrier();\n\
-                         }}\n\
-                         float inv = inversesqrt(s_red[0] / float(pc.hidden) + pc.eps);\n\
-                         for (uint c = tid; c < pc.hidden; c += 256u) {{\n\
-                             y[y_base + c] = f32_to_bf16(bf16_to_f32(y[y_base + c]) * inv);\n\
-                         }}\n\
-                     }}\n\
-                 }}"
-            );
-        }
-        UtilityOp::Argmax => {
-            let _ = writeln!(
-                out,
-                "shared float s_v[256];\n\
-                 shared uint s_i[256];\n\
-                 void main() {{\n\
-                     uint row = gl_WorkGroupID.x;\n\
-                     uint tid = gl_LocalInvocationID.x;\n\
-                     if (row >= pc.n_rows) return;\n\
-                     uint base = row * pc.vocab;\n\
-                     float best_v = -3.402823466e38;\n\
-                     uint best_i = 0xFFFFFFFFu;\n\
-                     for (uint i = tid; i < pc.vocab; i += 256u) {{\n\
-                         float v = logits[base + i];\n\
-                         if (best_i == 0xFFFFFFFFu || v > best_v || (v == best_v && i < best_i)) {{\n\
-                             best_v = v;\n\
-                             best_i = i;\n\
-                         }}\n\
-                     }}\n\
-                     s_v[tid] = best_v;\n\
-                     s_i[tid] = best_i;\n\
-                     memoryBarrierShared(); barrier();\n\
-                     for (uint stride = 128u; stride > 0u; stride >>= 1u) {{\n\
-                         if (tid < stride) {{\n\
-                             uint oi = s_i[tid + stride];\n\
-                             float ov = s_v[tid + stride];\n\
-                             uint ci = s_i[tid];\n\
-                             float cv = s_v[tid];\n\
-                             if (oi != 0xFFFFFFFFu && (ci == 0xFFFFFFFFu || ov > cv || (ov == cv && oi < ci))) {{\n\
-                                 s_v[tid] = ov;\n\
-                                 s_i[tid] = oi;\n\
-                             }}\n\
-                         }}\n\
-                         memoryBarrierShared(); barrier();\n\
-                     }}\n\
-                     if (tid == 0u) out_ids[row] = (s_i[0] == 0xFFFFFFFFu) ? 0u : s_i[0];\n\
-                 }}"
-            );
-        }
-        UtilityOp::QuantActNvfp4 => {
-            let _ = writeln!(
-                out,
-                "shared float s_max[256];\n\
-                 void main() {{\n\
-                     uint r = gl_WorkGroupID.x;\n\
-                     uint tid = gl_LocalInvocationID.x;\n\
-                     if (r >= pc.m) return;\n\
-                     uint x_base = r * pc.k;\n\
-                     float lmax = 0.0;\n\
-                     for (uint c = tid; c < pc.k; c += 256u) {{\n\
-                         lmax = max(lmax, abs(bf16_to_f32(x[x_base + c])));\n\
-                     }}\n\
-                     s_max[tid] = lmax;\n\
-                     memoryBarrierShared(); barrier();\n\
-                     for (uint stride = 128u; stride > 0u; stride >>= 1u) {{\n\
-                         if (tid < stride) s_max[tid] = max(s_max[tid], s_max[tid + stride]);\n\
-                         memoryBarrierShared(); barrier();\n\
-                     }}\n\
-                     float row_amax = s_max[0];\n\
-                     float fmax = 3.402823466e38;\n\
-                     float encoder = (row_amax > 0.0) ? min(1536.0 / row_amax, fmax) : fmax;\n\
-                     float decoder = 1.0 / encoder;\n\
-                     float outer = row_amax / 1536.0;\n\
-                     if (tid == 0u) x_outer[r] = outer;\n\
-                     float enc6 = encoder / 6.0;\n\
-                     float enc4 = encoder / 4.0;\n\
-                     uint n_blk = pc.k >> 4u;\n\
-                     uint half_k = pc.k >> 1u;\n\
-                     for (uint b = tid; b < n_blk; b += 256u) {{\n\
-                         float blk[16];\n\
-                         float bmax = 0.0;\n\
-                         for (uint j = 0u; j < 16u; ++j) {{\n\
-                             blk[j] = bf16_to_f32(x[x_base + b * 16u + j]);\n\
-                             bmax = max(bmax, abs(blk[j]));\n\
-                         }}\n\
-                         uint sc6_b = f32_to_fp8_e4m3(min(bmax * enc6, 448.0));\n\
-                         uint sc4_b = f32_to_fp8_e4m3(min(bmax * enc4, 448.0));\n\
-                         float sc6 = e4m3_to_f32(sc6_b);\n\
-                         float sc4 = e4m3_to_f32(sc4_b);\n\
-                         float inv6 = (sc6 * decoder > 0.0) ? min(1.0 / (sc6 * decoder), fmax) : fmax;\n\
-                         float inv4 = (sc4 * decoder > 0.0) ? min(1.0 / (sc4 * decoder), fmax) : fmax;\n\
-                         float e6 = 0.0, e4 = 0.0;\n\
-                         uint p6[8], p4[8];\n\
-                         for (uint j = 0u; j < 8u; ++j) {{\n\
-                             uint a0 = f32_to_e2m1(blk[2u * j] * inv6);\n\
-                             uint a1 = f32_to_e2m1(blk[2u * j + 1u] * inv6);\n\
-                             p6[j] = a0 | (a1 << 4u);\n\
-                             float d0 = E2M1_LUT[a0] * sc6 * outer - blk[2u * j];\n\
-                             float d1 = E2M1_LUT[a1] * sc6 * outer - blk[2u * j + 1u];\n\
-                             e6 += d0 * d0 + d1 * d1;\n\
-                             uint b0 = f32_to_e2m1(blk[2u * j] * inv4);\n\
-                             uint b1 = f32_to_e2m1(blk[2u * j + 1u] * inv4);\n\
-                             p4[j] = b0 | (b1 << 4u);\n\
-                             float q0 = E2M1_LUT[b0] * sc4 * outer - blk[2u * j];\n\
-                             float q1 = E2M1_LUT[b1] * sc4 * outer - blk[2u * j + 1u];\n\
-                             e4 += q0 * q0 + q1 * q1;\n\
-                         }}\n\
-                         bool use4 = (e4 < e6);\n\
-                         x_sc[r * n_blk + b] = uint8_t(use4 ? sc4_b : sc6_b);\n\
-                         uint dst_off = r * half_k + b * 8u;\n\
-                         for (uint j = 0u; j < 8u; ++j) x_u8[dst_off + j] = uint8_t(use4 ? p4[j] : p6[j]);\n\
-                     }}\n\
-                 }}"
-            );
-        }
-        UtilityOp::QuantActFp8E4m3 => {
-            let _ = writeln!(
-                out,
-                "shared float s_max[256];\n\
-                 void main() {{\n\
-                     uint r = gl_WorkGroupID.x;\n\
-                     uint tid = gl_LocalInvocationID.x;\n\
-                     if (r >= pc.m) return;\n\
-                     uint base = r * pc.k;\n\
-                     float lmax = 0.0;\n\
-                     for (uint c = tid; c < pc.k; c += 256u) lmax = max(lmax, abs(bf16_to_f32(x[base + c])));\n\
-                     s_max[tid] = lmax;\n\
-                     memoryBarrierShared(); barrier();\n\
-                     for (uint stride = 128u; stride > 0u; stride >>= 1u) {{\n\
-                         if (tid < stride) s_max[tid] = max(s_max[tid], s_max[tid + stride]);\n\
-                         memoryBarrierShared(); barrier();\n\
-                     }}\n\
-                     float sc = max(s_max[0] / 240.0, 1e-12);\n\
-                     if (tid == 0u) x_scale[r] = sc;\n\
-                     float inv = 1.0 / sc;\n\
-                     for (uint c = tid; c < pc.k; c += 256u) {{\n\
-                         x_fp8[base + c] = uint8_t(f32_to_fp8_e4m3(bf16_to_f32(x[base + c]) * inv));\n\
-                     }}\n\
-                 }}"
-            );
-        }
+        UtilityOp::EmbedQuant
+        | UtilityOp::Argmax
+        | UtilityOp::QuantActNvfp4
+        | UtilityOp::QuantActFp8E4m3 => unreachable!("lowered by BlockIr Phase 1"),
         UtilityOp::QuantActInt8 => {
             let _ = writeln!(
                 out,
@@ -1534,58 +1363,10 @@ pub(crate) fn emit_moe_desc_vulkan(out: &mut String, spec: &MoeSpec) -> [u32; 3]
 
     match spec.op {
         MoeOp::RouterTopK => match spec.router_mode {
-            MoeRouterMode::SigmoidBias => {
-                let _ = writeln!(
-                    out,
-                    "shared float s_scores[512];\n\
-                     shared float s_keys[512];\n\
-                     shared uint s_used[512];\n\
-                     void main() {{\n\
-                         uint r = gl_WorkGroupID.x;\n\
-                         uint tid = gl_LocalInvocationID.x;\n\
-                         if (r >= pc.num_tokens) return;\n\
-                         uint base = r * pc.num_experts;\n\
-                         for (uint e = tid; e < pc.num_experts; e += 128u) {{\n\
-                             float l = logits[base + e];\n\
-                             float sc = sigmoid_f32(l);\n\
-                             float b = biases[e];\n\
-                             s_scores[e] = sc;\n\
-                             s_keys[e] = (pc.bias_on_logits != 0u) ? (l + b) : (sc + b);\n\
-                             s_used[e] = 0u;\n\
-                         }}\n\
-                         memoryBarrierShared(); barrier();\n\
-                         if (tid == 0u) {{\n\
-                             float w_sum = 0.0;\n\
-                             for (uint k = 0u; k < pc.topk; ++k) {{\n\
-                                 float best_k = -3.402823466e38;\n\
-                                 uint best_e = 0u;\n\
-                                 bool found = false;\n\
-                                 for (uint e = 0u; e < pc.num_experts; ++e) {{\n\
-                                     if (s_used[e] == 0u && (!found || s_keys[e] > best_k)) {{\n\
-                                         best_k = s_keys[e];\n\
-                                         best_e = e;\n\
-                                         found = true;\n\
-                                     }}\n\
-                                 }}\n\
-                                 s_used[best_e] = 1u;\n\
-                                 topk_ids[r * pc.topk + k] = best_e;\n\
-                                 topk_weights[r * pc.topk + k] = s_scores[best_e];\n\
-                                 w_sum += s_scores[best_e];\n\
-                             }}\n\
-                             float inv_sum = (w_sum > 0.0) ? (pc.routed_scale / w_sum) : 0.0;\n\
-                             for (uint k = 0u; k < pc.topk; ++k) {{\n\
-                                 topk_weights[r * pc.topk + k] *= inv_sum;\n\
-                             }}\n\
-                         }}\n\
-                     }}"
-                );
+            MoeRouterMode::SigmoidBias | MoeRouterMode::Softmax => {
+                unreachable!("lowered by BlockIr Phase 1")
             }
-            MoeRouterMode::Softmax | MoeRouterMode::Softmax256 => {
-                let ne_expr = if spec.router_mode == MoeRouterMode::Softmax256 {
-                    "256u"
-                } else {
-                    "uint(pc.num_experts)"
-                };
+            MoeRouterMode::Softmax256 => {
                 let _ = writeln!(
                     out,
                     "shared float s_probs[512];\n\
@@ -1594,7 +1375,7 @@ pub(crate) fn emit_moe_desc_vulkan(out: &mut String, spec: &MoeSpec) -> [u32; 3]
                          uint r = gl_WorkGroupID.x;\n\
                          uint tid = gl_LocalInvocationID.x;\n\
                          if (r >= uint(pc.rows)) return;\n\
-                         uint ne = {ne_expr};\n\
+                         uint ne = 256u;\n\
                          uint base = r * ne;\n\
                          for (uint e = tid; e < ne; e += 128u) {{\n\
                              s_probs[e] = bf16_to_f32(logits[base + e]);\n\
@@ -1875,29 +1656,12 @@ pub(crate) fn emit_dflash_desc_vulkan(out: &mut String, spec: &DflashSpec) -> [u
         1,
     );
     match spec.op {
-        DflashOp::PackTaps => {
-            let n_taps = spec.num_taps;
-            let _ = writeln!(
-                out,
-                "void main() {{\n\
-                     uint c = gl_GlobalInvocationID.x;\n\
-                     uint t = gl_WorkGroupID.y;\n\
-                     if (c >= pc.hidden || t >= pc.n_toks) return;\n\
-                     uint dst = t * ({n_taps}u * pc.hidden);"
-            );
-            for idx in 0..n_taps {
-                let _ = writeln!(
-                    out,
-                    "    packed_buf[dst + {idx}u * pc.hidden + c] = tap{idx}[t * pc.hidden + c];"
-                );
-            }
-            let _ = writeln!(out, "}}");
-        }
+        DflashOp::ConvApply
+        | DflashOp::TopkVocab
+        | DflashOp::SelectorScore
+        | DflashOp::PackTaps => unreachable!("lowered by BlockIr Phase 1"),
         DflashOp::SampleTopkpVerify => {
             out.push_str(GLSL_SAMPLE_TOPKP_BODY);
-        }
-        _ => {
-            let _ = writeln!(out, "void main() {{}}");
         }
     }
     [1, 1, 1]
