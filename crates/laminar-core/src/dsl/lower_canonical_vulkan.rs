@@ -138,12 +138,14 @@ fn glsl_safe_ident(name: &str) -> String {
     }
 }
 
-fn emit_vk_canonical_header(
+fn emit_vk_canonical_header_ex(
     out: &mut String,
     comment: &str,
     params: &[TileParam],
     local_x: u32,
     local_y: u32,
+    use_subgroup_shuffle: bool,
+    buf_ty_fn: impl Fn(&str, QuantEncoding) -> &'static str,
 ) {
     let _ = writeln!(out, "#version 460");
     let _ = writeln!(out, "#extension GL_EXT_shader_16bit_storage : require");
@@ -156,6 +158,10 @@ fn emit_vk_canonical_header(
         out,
         "#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require"
     );
+    if use_subgroup_shuffle {
+        let _ = writeln!(out, "#extension GL_KHR_shader_subgroup_basic : require");
+        let _ = writeln!(out, "#extension GL_KHR_shader_subgroup_shuffle : require");
+    }
     let _ = writeln!(out, "// {comment}");
     let _ = writeln!(
         out,
@@ -173,7 +179,7 @@ fn emit_vk_canonical_header(
                 ..
             } => {
                 let ro = if *read_only { "readonly " } else { "" };
-                let ty = glsl_buf_type(*encoding);
+                let ty = buf_ty_fn(name, *encoding);
                 let sname = glsl_safe_ident(name);
                 let _ = writeln!(
                     out,
@@ -197,6 +203,78 @@ fn emit_vk_canonical_header(
     }
     out.push_str(GLSL_CANONICAL_HELPERS);
 }
+
+fn emit_vk_canonical_header(
+    out: &mut String,
+    comment: &str,
+    params: &[TileParam],
+    local_x: u32,
+    local_y: u32,
+) {
+    emit_vk_canonical_header_ex(out, comment, params, local_x, local_y, false, |_, enc| {
+        glsl_buf_type(enc)
+    });
+}
+
+fn nvfp4_vec_buf_type(name: &str, enc: QuantEncoding) -> &'static str {
+    match name {
+        "w_u8" | "w_gate" | "w_up" | "w_q" | "w_k" | "w_v" | "w_g" | "x_u8" => "uvec2",
+        "x" if enc == QuantEncoding::Bf16 => "uvec4",
+        "x_fp8" => "uvec4",
+        _ => glsl_buf_type(enc),
+    }
+}
+
+const GLSL_NVFP4_VEC_HELPERS: &str = r"
+float e4m3_fast(uint bits) {
+    uint exp_v = (bits >> 3u) & 0xFu;
+    uint mant = bits & 7u;
+    float val = (exp_v == 0u)
+        ? (float(mant) * (1.0 / 512.0))
+        : uintBitsToFloat(((exp_v + 120u) << 23u) | (mant << 20u));
+    return ((bits & 0x80u) != 0u) ? -val : val;
+}
+
+float e2m1_nib(uint nib) {
+    uint mag = nib & 7u;
+    uint bits = (mag < 2u) ? (mag * 0x3F000000u) : (0x3F000000u + (mag << 22u));
+    return uintBitsToFloat(bits | ((nib & 8u) << 28u));
+}
+
+vec4 unpack_e2m1_x4(uint w16) {
+    return vec4(
+        e2m1_nib(w16 & 0xFu),
+        e2m1_nib((w16 >> 4u) & 0xFu),
+        e2m1_nib((w16 >> 8u) & 0xFu),
+        e2m1_nib((w16 >> 12u) & 0xFu)
+    );
+}
+
+vec4 bf16x4_from_uvec2(uvec2 u) {
+    return vec4(
+        uintBitsToFloat((u.x & 0xFFFFu) << 16u),
+        uintBitsToFloat(u.x & 0xFFFF0000u),
+        uintBitsToFloat((u.y & 0xFFFFu) << 16u),
+        uintBitsToFloat(u.y & 0xFFFF0000u)
+    );
+}
+
+vec4 fp8x4_from_u32(uint u) {
+    return vec4(
+        e4m3_fast(u & 0xFFu),
+        e4m3_fast((u >> 8u) & 0xFFu),
+        e4m3_fast((u >> 16u) & 0xFFu),
+        e4m3_fast(u >> 24u)
+    );
+}
+
+float dot16_nvfp4(uvec2 w, vec4 x0, vec4 x1, vec4 x2, vec4 x3) {
+    return dot(unpack_e2m1_x4(w.x), x0)
+         + dot(unpack_e2m1_x4(w.x >> 16u), x1)
+         + dot(unpack_e2m1_x4(w.y), x2)
+         + dot(unpack_e2m1_x4(w.y >> 16u), x3);
+}
+";
 
 /// Emits Vulkan 1.3 GLSL 4.60 compute shader for [`UtilitySpec`].
 pub(crate) fn emit_utility_desc_vulkan(out: &mut String, spec: &UtilitySpec) -> [u32; 3] {
@@ -293,69 +371,170 @@ pub(crate) fn emit_canonical_tiled_gemm_vulkan(
     );
 
     if spec.is_modelopt_nvfp4() {
-        // Helper expression for loading activation element (r, b * 16 + idx) as FP32.
-        let load_x_expr = |r_expr: &str, k_expr: &str, b_expr: &str| match spec.act_enc {
-            QuantEncoding::Nvfp4 => format!(
-                "(E2M1_LUT[(uint(x_u8[({r_expr}) * half_k + (({k_expr}) >> 1u)]) >> ((({k_expr}) & 1u) * 4u)) & 0xFu] * e4m3_to_f32(uint(x_sc[({r_expr}) * n_blk + ({b_expr})])) * x_outer[{r_expr}])"
-            ),
-            QuantEncoding::Fp8E4m3 => format!(
-                "(e4m3_to_f32(uint(x_fp8[({r_expr}) * pc.k + ({k_expr})])) * x_scale[{r_expr}])"
-            ),
-            _ => format!("bf16_to_f32(x[({r_expr}) * pc.k + ({k_expr})])"),
+        // Cooperative load of 128 blocks (2048 elements) of row 0 of `x` into `shared vec4 s_x[4][128]`.
+        let emit_m1_load_sx_128 = |out: &mut String, act_enc: QuantEncoding, wg_threads: u32| {
+            match act_enc {
+                QuantEncoding::Nvfp4 => {
+                    let _ = writeln!(
+                        out,
+                        "        if (tid < 128u && b_base + tid < n_blk) {{\n\
+                                     uint b = b_base + tid;\n\
+                                     uvec2 xv = x_u8[b];\n\
+                                     float xsc = e4m3_fast(uint(x_sc[b])) * x_outer[0];\n\
+                                     s_x[0][tid] = unpack_e2m1_x4(xv.x) * xsc;\n\
+                                     s_x[1][tid] = unpack_e2m1_x4(xv.x >> 16u) * xsc;\n\
+                                     s_x[2][tid] = unpack_e2m1_x4(xv.y) * xsc;\n\
+                                     s_x[3][tid] = unpack_e2m1_x4(xv.y >> 16u) * xsc;\n\
+                                 }}"
+                    );
+                }
+                QuantEncoding::Fp8E4m3 => {
+                    let _ = writeln!(
+                        out,
+                        "        if (tid < 128u && b_base + tid < n_blk) {{\n\
+                                     uint b = b_base + tid;\n\
+                                     uvec4 xv = x_fp8[b];\n\
+                                     float xsc = x_scale[0];\n\
+                                     s_x[0][tid] = fp8x4_from_u32(xv.x) * xsc;\n\
+                                     s_x[1][tid] = fp8x4_from_u32(xv.y) * xsc;\n\
+                                     s_x[2][tid] = fp8x4_from_u32(xv.z) * xsc;\n\
+                                     s_x[3][tid] = fp8x4_from_u32(xv.w) * xsc;\n\
+                                 }}"
+                    );
+                }
+                _ => {
+                    // Bf16: x[] is uvec4 (8 BF16s = 1/2 block per uvec4); 128 blocks = 256 uvec4s.
+                    if wg_threads == 128 {
+                        let _ = writeln!(
+                            out,
+                            "        uint u4_0 = (b_base << 1u) + tid;\n\
+                                     if (u4_0 < total_u4) {{\n\
+                                         uvec4 xv = x[u4_0];\n\
+                                         uint bl = tid >> 1u;\n\
+                                         uint q0 = (tid & 1u) << 1u;\n\
+                                         s_x[q0][bl] = bf16x4_from_uvec2(xv.xy);\n\
+                                         s_x[q0 + 1u][bl] = bf16x4_from_uvec2(xv.zw);\n\
+                                     }}\n\
+                                     uint u4_1 = u4_0 + 128u;\n\
+                                     if (u4_1 < total_u4) {{\n\
+                                         uvec4 xv = x[u4_1];\n\
+                                         uint bl = (tid >> 1u) + 64u;\n\
+                                         uint q0 = (tid & 1u) << 1u;\n\
+                                         s_x[q0][bl] = bf16x4_from_uvec2(xv.xy);\n\
+                                         s_x[q0 + 1u][bl] = bf16x4_from_uvec2(xv.zw);\n\
+                                     }}"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "        uint u4_idx = (b_base << 1u) + tid;\n\
+                                     if (u4_idx < total_u4) {{\n\
+                                         uvec4 xv = x[u4_idx];\n\
+                                         uint bl = tid >> 1u;\n\
+                                         uint q0 = (tid & 1u) << 1u;\n\
+                                         s_x[q0][bl] = bf16x4_from_uvec2(xv.xy);\n\
+                                         s_x[q0 + 1u][bl] = bf16x4_from_uvec2(xv.zw);\n\
+                                     }}"
+                        );
+                    }
+                }
+            }
         };
 
         if spec.bm <= 1 {
             // M=1 GEMV: local_size_x = 128 -> 8 output rows per workgroup, 16 lanes per row!
-            // Zero subgroup-size assumptions (shared memory 16-lane reduction works on NVIDIA wave32 AND AMD RADV wave64!).
-            emit_vk_canonical_header(out, &comment, &params, 128, 1);
+            // Coalesced 64-bit uvec2 weight loads (128B/half-warp), 128-bit uvec4 BF16 activation
+            // loads into bank-conflict-free shared vec4 s_x[4][128] (8x reuse, half barrier count),
+            // 4x K-unrolled ILP, pure-ALU E2M1 decode, and subgroupShuffleXor 16-lane reduction.
+            emit_vk_canonical_header_ex(out, &comment, &params, 128, 1, true, nvfp4_vec_buf_type);
+            out.push_str(GLSL_NVFP4_VEC_HELPERS);
+            let _ = writeln!(out, "shared vec4 s_x[4][128];");
             let _ = writeln!(out, "shared float s_red[128];");
             if spec.output_fusion == OutputFusion::DualSwiGlu {
                 let _ = writeln!(out, "shared float s_red2[128];");
             }
-            let x_lo = load_x_expr("0u", "b * 16u + 2u * j", "b");
-            let x_hi = load_x_expr("0u", "b * 16u + 2u * j + 1u", "b");
             let _ = writeln!(
                 out,
                 "void main() {{\n\
                      uint tid = gl_LocalInvocationID.x;\n\
                      uint r_loc = tid >> 4u;\n\
                      uint lane = tid & 15u;\n\
-                     uint half_k = pc.k >> 1u;\n\
-                     uint n_blk = pc.k >> 4u;"
+                     uint n_blk = pc.k >> 4u;\n\
+                     uint total_u4 = pc.k >> 3u;"
             );
             match spec.output_fusion {
-                OutputFusion::Single => {
-                    let store = if spec.out_enc == QuantEncoding::F32 {
-                        "y[col] = s_red[r_loc * 16u] * pc.gs2;"
+                OutputFusion::Single | OutputFusion::LmHead => {
+                    let n_lim = if spec.output_fusion == OutputFusion::LmHead {
+                        "pc.vocab"
                     } else {
-                        "y[col] = f32_to_bf16(s_red[r_loc * 16u] * pc.gs2);"
+                        "pc.n"
+                    };
+                    let store = if spec.output_fusion == OutputFusion::LmHead {
+                        "float v = res_sum * pc.gs2 * pc.out_mul;\n\
+                         if (pc.softcap > 0.0) v = pc.softcap * tanh(v / pc.softcap);\n\
+                         logits[col] = v;"
+                    } else if spec.out_enc == QuantEncoding::F32 {
+                        "y[col] = res_sum * pc.gs2;"
+                    } else {
+                        "y[col] = f32_to_bf16(res_sum * pc.gs2);"
                     };
                     let _ = writeln!(
                         out,
                         "    uint col = gl_WorkGroupID.x * 8u + r_loc;\n\
+                             uint row_base = col * n_blk;\n\
                              float acc = 0.0;\n\
-                             if (col < pc.n) {{\n\
-                                 uint w_row = col * half_k;\n\
-                                 uint s_row = col * n_blk;\n\
-                                 for (uint b = lane; b < n_blk; b += 16u) {{\n\
-                                     float sc = e4m3_to_f32(uint(sc_u8[s_row + b]));\n\
-                                     float bsum = 0.0;\n\
-                                     uint wb = w_row + b * 8u;\n\
-                                     for (uint j = 0u; j < 8u; ++j) {{\n\
-                                         uint pk = uint(w_u8[wb + j]);\n\
-                                         bsum = fma(E2M1_LUT[pk & 0xFu], {x_lo}, bsum);\n\
-                                         bsum = fma(E2M1_LUT[(pk >> 4u) & 0xFu], {x_hi}, bsum);\n\
+                             for (uint b_base = 0u; b_base < n_blk; b_base += 128u) {{"
+                    );
+                    emit_m1_load_sx_128(out, spec.act_enc, 128);
+                    let _ = writeln!(
+                        out,
+                        "        memoryBarrierShared(); barrier();\n\
+                                 if (col < {n_lim}) {{\n\
+                                     if (b_base + 128u <= n_blk) {{\n\
+                                         for (uint st = 0u; st < 128u; st += 64u) {{\n\
+                                             uint rb = row_base + b_base + st + lane;\n\
+                                             uvec2 w0 = w_u8[rb];\n\
+                                             uvec2 w1 = w_u8[rb + 16u];\n\
+                                             uvec2 w2 = w_u8[rb + 32u];\n\
+                                             uvec2 w3 = w_u8[rb + 48u];\n\
+                                             float sc0 = e4m3_fast(uint(sc_u8[rb]));\n\
+                                             float sc1 = e4m3_fast(uint(sc_u8[rb + 16u]));\n\
+                                             float sc2 = e4m3_fast(uint(sc_u8[rb + 32u]));\n\
+                                             float sc3 = e4m3_fast(uint(sc_u8[rb + 48u]));\n\
+                                             uint bl0 = st + lane;\n\
+                                             acc = fma(sc0, dot16_nvfp4(w0, s_x[0][bl0], s_x[1][bl0], s_x[2][bl0], s_x[3][bl0]), acc);\n\
+                                             uint bl1 = bl0 + 16u;\n\
+                                             acc = fma(sc1, dot16_nvfp4(w1, s_x[0][bl1], s_x[1][bl1], s_x[2][bl1], s_x[3][bl1]), acc);\n\
+                                             uint bl2 = bl0 + 32u;\n\
+                                             acc = fma(sc2, dot16_nvfp4(w2, s_x[0][bl2], s_x[1][bl2], s_x[2][bl2], s_x[3][bl2]), acc);\n\
+                                             uint bl3 = bl0 + 48u;\n\
+                                             acc = fma(sc3, dot16_nvfp4(w3, s_x[0][bl3], s_x[1][bl3], s_x[2][bl3], s_x[3][bl3]), acc);\n\
+                                         }}\n\
+                                     }} else {{\n\
+                                         for (uint bl = lane; bl < 128u && b_base + bl < n_blk; bl += 16u) {{\n\
+                                             uint idx = row_base + b_base + bl;\n\
+                                             acc = fma(e4m3_fast(uint(sc_u8[idx])), dot16_nvfp4(w_u8[idx], s_x[0][bl], s_x[1][bl], s_x[2][bl], s_x[3][bl]), acc);\n\
+                                         }}\n\
                                      }}\n\
-                                     acc = fma(sc, bsum, acc);\n\
                                  }}\n\
+                                 memoryBarrierShared(); barrier();\n\
                              }}\n\
-                             s_red[tid] = acc;\n\
-                             memoryBarrierShared(); barrier();\n\
-                             if (lane < 8u) s_red[tid] += s_red[tid + 8u]; memoryBarrierShared(); barrier();\n\
-                             if (lane < 4u) s_red[tid] += s_red[tid + 4u]; memoryBarrierShared(); barrier();\n\
-                             if (lane < 2u) s_red[tid] += s_red[tid + 2u]; memoryBarrierShared(); barrier();\n\
-                             if (lane == 0u && col < pc.n) {{\n\
-                                 s_red[r_loc * 16u] += s_red[r_loc * 16u + 1u];\n\
+                             float res_sum;\n\
+                             if (gl_SubgroupSize >= 16u) {{\n\
+                                 acc += subgroupShuffleXor(acc, 8u);\n\
+                                 acc += subgroupShuffleXor(acc, 4u);\n\
+                                 acc += subgroupShuffleXor(acc, 2u);\n\
+                                 acc += subgroupShuffleXor(acc, 1u);\n\
+                                 res_sum = acc;\n\
+                             }} else {{\n\
+                                 s_red[tid] = acc;\n\
+                                 memoryBarrierShared(); barrier();\n\
+                                 if (lane < 8u) s_red[tid] += s_red[tid + 8u]; memoryBarrierShared(); barrier();\n\
+                                 if (lane < 4u) s_red[tid] += s_red[tid + 4u]; memoryBarrierShared(); barrier();\n\
+                                 if (lane < 2u) s_red[tid] += s_red[tid + 2u]; memoryBarrierShared(); barrier();\n\
+                                 res_sum = s_red[r_loc * 16u] + s_red[r_loc * 16u + 1u];\n\
+                             }}\n\
+                             if (lane == 0u && col < {n_lim}) {{\n\
                                  {store}\n\
                              }}"
                     );
@@ -364,38 +543,63 @@ pub(crate) fn emit_canonical_tiled_gemm_vulkan(
                     let _ = writeln!(
                         out,
                         "    uint col = gl_WorkGroupID.x * 8u + r_loc;\n\
+                             uint row_base = col * n_blk;\n\
                              float ag = 0.0, au = 0.0;\n\
-                             if (col < pc.n) {{\n\
-                                 uint w_row = col * half_k;\n\
-                                 uint s_row = col * n_blk;\n\
-                                 for (uint b = lane; b < n_blk; b += 16u) {{\n\
-                                     float scg = e4m3_to_f32(uint(sc_gate[s_row + b]));\n\
-                                     float scu = e4m3_to_f32(uint(sc_up[s_row + b]));\n\
-                                     float bg = 0.0, bu = 0.0;\n\
-                                     uint wb = w_row + b * 8u;\n\
-                                     for (uint j = 0u; j < 8u; ++j) {{\n\
-                                         float xv0 = {x_lo};\n\
-                                         float xv1 = {x_hi};\n\
-                                         uint pkg = uint(w_gate[wb + j]);\n\
-                                         uint pku = uint(w_up[wb + j]);\n\
-                                         bg = fma(E2M1_LUT[pkg & 0xFu], xv0, bg);\n\
-                                         bg = fma(E2M1_LUT[(pkg >> 4u) & 0xFu], xv1, bg);\n\
-                                         bu = fma(E2M1_LUT[pku & 0xFu], xv0, bu);\n\
-                                         bu = fma(E2M1_LUT[(pku >> 4u) & 0xFu], xv1, bu);\n\
+                             for (uint b_base = 0u; b_base < n_blk; b_base += 128u) {{"
+                    );
+                    emit_m1_load_sx_128(out, spec.act_enc, 128);
+                    let _ = writeln!(
+                        out,
+                        "        memoryBarrierShared(); barrier();\n\
+                                 if (col < pc.n) {{\n\
+                                     if (b_base + 128u <= n_blk) {{\n\
+                                         for (uint st = 0u; st < 128u; st += 32u) {{\n\
+                                             uint bl0 = st + lane;\n\
+                                             uint bl1 = bl0 + 16u;\n\
+                                             uint i0 = row_base + b_base + bl0;\n\
+                                             uint i1 = i0 + 16u;\n\
+                                             uvec2 wg0 = w_gate[i0]; uvec2 wu0 = w_up[i0];\n\
+                                             uvec2 wg1 = w_gate[i1]; uvec2 wu1 = w_up[i1];\n\
+                                             float scg0 = e4m3_fast(uint(sc_gate[i0]));\n\
+                                             float scu0 = e4m3_fast(uint(sc_up[i0]));\n\
+                                             float scg1 = e4m3_fast(uint(sc_gate[i1]));\n\
+                                             float scu1 = e4m3_fast(uint(sc_up[i1]));\n\
+                                             vec4 x0 = s_x[0][bl0], x1 = s_x[1][bl0], x2 = s_x[2][bl0], x3 = s_x[3][bl0];\n\
+                                             ag = fma(scg0, dot16_nvfp4(wg0, x0, x1, x2, x3), ag);\n\
+                                             au = fma(scu0, dot16_nvfp4(wu0, x0, x1, x2, x3), au);\n\
+                                             vec4 y0 = s_x[0][bl1], y1 = s_x[1][bl1], y2 = s_x[2][bl1], y3 = s_x[3][bl1];\n\
+                                             ag = fma(scg1, dot16_nvfp4(wg1, y0, y1, y2, y3), ag);\n\
+                                             au = fma(scu1, dot16_nvfp4(wu1, y0, y1, y2, y3), au);\n\
+                                         }}\n\
+                                     }} else {{\n\
+                                         for (uint bl = lane; bl < 128u && b_base + bl < n_blk; bl += 16u) {{\n\
+                                             uint idx = row_base + b_base + bl;\n\
+                                             vec4 x0 = s_x[0][bl], x1 = s_x[1][bl], x2 = s_x[2][bl], x3 = s_x[3][bl];\n\
+                                             ag = fma(e4m3_fast(uint(sc_gate[idx])), dot16_nvfp4(w_gate[idx], x0, x1, x2, x3), ag);\n\
+                                             au = fma(e4m3_fast(uint(sc_up[idx])), dot16_nvfp4(w_up[idx], x0, x1, x2, x3), au);\n\
+                                         }}\n\
                                      }}\n\
-                                     ag = fma(scg, bg, ag);\n\
-                                     au = fma(scu, bu, au);\n\
                                  }}\n\
+                                 memoryBarrierShared(); barrier();\n\
                              }}\n\
-                             s_red[tid] = ag; s_red2[tid] = au;\n\
-                             memoryBarrierShared(); barrier();\n\
-                             if (lane < 8u) {{ s_red[tid] += s_red[tid + 8u]; s_red2[tid] += s_red2[tid + 8u]; }} memoryBarrierShared(); barrier();\n\
-                             if (lane < 4u) {{ s_red[tid] += s_red[tid + 4u]; s_red2[tid] += s_red2[tid + 4u]; }} memoryBarrierShared(); barrier();\n\
-                             if (lane < 2u) {{ s_red[tid] += s_red[tid + 2u]; s_red2[tid] += s_red2[tid + 2u]; }} memoryBarrierShared(); barrier();\n\
+                             float res_g, res_u;\n\
+                             if (gl_SubgroupSize >= 16u) {{\n\
+                                 ag += subgroupShuffleXor(ag, 8u); au += subgroupShuffleXor(au, 8u);\n\
+                                 ag += subgroupShuffleXor(ag, 4u); au += subgroupShuffleXor(au, 4u);\n\
+                                 ag += subgroupShuffleXor(ag, 2u); au += subgroupShuffleXor(au, 2u);\n\
+                                 ag += subgroupShuffleXor(ag, 1u); au += subgroupShuffleXor(au, 1u);\n\
+                                 res_g = ag; res_u = au;\n\
+                             }} else {{\n\
+                                 s_red[tid] = ag; s_red2[tid] = au;\n\
+                                 memoryBarrierShared(); barrier();\n\
+                                 if (lane < 8u) {{ s_red[tid] += s_red[tid + 8u]; s_red2[tid] += s_red2[tid + 8u]; }} memoryBarrierShared(); barrier();\n\
+                                 if (lane < 4u) {{ s_red[tid] += s_red[tid + 4u]; s_red2[tid] += s_red2[tid + 4u]; }} memoryBarrierShared(); barrier();\n\
+                                 if (lane < 2u) {{ s_red[tid] += s_red[tid + 2u]; s_red2[tid] += s_red2[tid + 2u]; }} memoryBarrierShared(); barrier();\n\
+                                 res_g = s_red[r_loc * 16u] + s_red[r_loc * 16u + 1u];\n\
+                                 res_u = s_red2[r_loc * 16u] + s_red2[r_loc * 16u + 1u];\n\
+                             }}\n\
                              if (lane == 0u && col < pc.n) {{\n\
-                                 float g = (s_red[r_loc * 16u] + s_red[r_loc * 16u + 1u]) * pc.gs2_gate;\n\
-                                 float u = (s_red2[r_loc * 16u] + s_red2[r_loc * 16u + 1u]) * pc.gs2_up;\n\
-                                 y[col] = f32_to_bf16(silu_f32(g) * u);\n\
+                                 y[col] = f32_to_bf16(silu_f32(res_g * pc.gs2_gate) * (res_u * pc.gs2_up));\n\
                              }}"
                     );
                 }
@@ -411,66 +615,74 @@ pub(crate) fn emit_canonical_tiled_gemm_vulkan(
                              else if (bx < blk_q + 2u * blk_kv) {{ seg = 2u; loc_bx = bx - blk_q - blk_kv; seg_n = pc.n_kv; gs = pc.gs2_v; }}\n\
                              else {{ seg = 3u; loc_bx = bx - blk_q - 2u * blk_kv; seg_n = pc.n_q; gs = pc.gs2_g; }}\n\
                              uint col = loc_bx * 8u + r_loc;\n\
+                             uint row_base = col * n_blk;\n\
                              float acc = 0.0;\n\
-                             if (col < seg_n) {{\n\
-                                 uint w_row = col * half_k;\n\
-                                 uint s_row = col * n_blk;\n\
-                                 for (uint b = lane; b < n_blk; b += 16u) {{\n\
-                                     uint sc_raw = (seg == 0u) ? uint(sc_q[s_row + b]) : (seg == 1u) ? uint(sc_k[s_row + b]) : (seg == 2u) ? uint(sc_v[s_row + b]) : uint(sc_g[s_row + b]);\n\
-                                     float sc = e4m3_to_f32(sc_raw);\n\
-                                     float bsum = 0.0;\n\
-                                     uint wb = w_row + b * 8u;\n\
-                                     for (uint j = 0u; j < 8u; ++j) {{\n\
-                                         uint pk = (seg == 0u) ? uint(w_q[wb + j]) : (seg == 1u) ? uint(w_k[wb + j]) : (seg == 2u) ? uint(w_v[wb + j]) : uint(w_g[wb + j]);\n\
-                                         bsum = fma(E2M1_LUT[pk & 0xFu], {x_lo}, bsum);\n\
-                                         bsum = fma(E2M1_LUT[(pk >> 4u) & 0xFu], {x_hi}, bsum);\n\
+                             for (uint b_base = 0u; b_base < n_blk; b_base += 128u) {{"
+                    );
+                    emit_m1_load_sx_128(out, spec.act_enc, 128);
+                    let _ = writeln!(
+                        out,
+                        "        memoryBarrierShared(); barrier();\n\
+                                 if (col < seg_n) {{\n\
+                                     if (b_base + 128u <= n_blk) {{\n\
+                                         for (uint st = 0u; st < 128u; st += 64u) {{\n\
+                                             uint rb = row_base + b_base + st + lane;\n\
+                                             uvec2 w0, w1, w2, w3;\n\
+                                             uint s0, s1, s2, s3;\n\
+                                             if (seg == 0u) {{\n\
+                                                 w0 = w_q[rb]; w1 = w_q[rb + 16u]; w2 = w_q[rb + 32u]; w3 = w_q[rb + 48u];\n\
+                                                 s0 = uint(sc_q[rb]); s1 = uint(sc_q[rb + 16u]); s2 = uint(sc_q[rb + 32u]); s3 = uint(sc_q[rb + 48u]);\n\
+                                             }} else if (seg == 1u) {{\n\
+                                                 w0 = w_k[rb]; w1 = w_k[rb + 16u]; w2 = w_k[rb + 32u]; w3 = w_k[rb + 48u];\n\
+                                                 s0 = uint(sc_k[rb]); s1 = uint(sc_k[rb + 16u]); s2 = uint(sc_k[rb + 32u]); s3 = uint(sc_k[rb + 48u]);\n\
+                                             }} else if (seg == 2u) {{\n\
+                                                 w0 = w_v[rb]; w1 = w_v[rb + 16u]; w2 = w_v[rb + 32u]; w3 = w_v[rb + 48u];\n\
+                                                 s0 = uint(sc_v[rb]); s1 = uint(sc_v[rb + 16u]); s2 = uint(sc_v[rb + 32u]); s3 = uint(sc_v[rb + 48u]);\n\
+                                             }} else {{\n\
+                                                 w0 = w_g[rb]; w1 = w_g[rb + 16u]; w2 = w_g[rb + 32u]; w3 = w_g[rb + 48u];\n\
+                                                 s0 = uint(sc_g[rb]); s1 = uint(sc_g[rb + 16u]); s2 = uint(sc_g[rb + 32u]); s3 = uint(sc_g[rb + 48u]);\n\
+                                             }}\n\
+                                             uint bl0 = st + lane;\n\
+                                             acc = fma(e4m3_fast(s0), dot16_nvfp4(w0, s_x[0][bl0], s_x[1][bl0], s_x[2][bl0], s_x[3][bl0]), acc);\n\
+                                             uint bl1 = bl0 + 16u;\n\
+                                             acc = fma(e4m3_fast(s1), dot16_nvfp4(w1, s_x[0][bl1], s_x[1][bl1], s_x[2][bl1], s_x[3][bl1]), acc);\n\
+                                             uint bl2 = bl0 + 32u;\n\
+                                             acc = fma(e4m3_fast(s2), dot16_nvfp4(w2, s_x[0][bl2], s_x[1][bl2], s_x[2][bl2], s_x[3][bl2]), acc);\n\
+                                             uint bl3 = bl0 + 48u;\n\
+                                             acc = fma(e4m3_fast(s3), dot16_nvfp4(w3, s_x[0][bl3], s_x[1][bl3], s_x[2][bl3], s_x[3][bl3]), acc);\n\
+                                         }}\n\
+                                     }} else {{\n\
+                                         for (uint bl = lane; bl < 128u && b_base + bl < n_blk; bl += 16u) {{\n\
+                                             uint idx = row_base + b_base + bl;\n\
+                                             uvec2 wv = (seg == 0u) ? w_q[idx] : (seg == 1u) ? w_k[idx] : (seg == 2u) ? w_v[idx] : w_g[idx];\n\
+                                             uint sc_raw = (seg == 0u) ? uint(sc_q[idx]) : (seg == 1u) ? uint(sc_k[idx]) : (seg == 2u) ? uint(sc_v[idx]) : uint(sc_g[idx]);\n\
+                                             acc = fma(e4m3_fast(sc_raw), dot16_nvfp4(wv, s_x[0][bl], s_x[1][bl], s_x[2][bl], s_x[3][bl]), acc);\n\
+                                         }}\n\
                                      }}\n\
-                                     acc = fma(sc, bsum, acc);\n\
                                  }}\n\
+                                 memoryBarrierShared(); barrier();\n\
                              }}\n\
-                             s_red[tid] = acc;\n\
-                             memoryBarrierShared(); barrier();\n\
-                             if (lane < 8u) s_red[tid] += s_red[tid + 8u]; memoryBarrierShared(); barrier();\n\
-                             if (lane < 4u) s_red[tid] += s_red[tid + 4u]; memoryBarrierShared(); barrier();\n\
-                             if (lane < 2u) s_red[tid] += s_red[tid + 2u]; memoryBarrierShared(); barrier();\n\
+                             float res_sum;\n\
+                             if (gl_SubgroupSize >= 16u) {{\n\
+                                 acc += subgroupShuffleXor(acc, 8u);\n\
+                                 acc += subgroupShuffleXor(acc, 4u);\n\
+                                 acc += subgroupShuffleXor(acc, 2u);\n\
+                                 acc += subgroupShuffleXor(acc, 1u);\n\
+                                 res_sum = acc;\n\
+                             }} else {{\n\
+                                 s_red[tid] = acc;\n\
+                                 memoryBarrierShared(); barrier();\n\
+                                 if (lane < 8u) s_red[tid] += s_red[tid + 8u]; memoryBarrierShared(); barrier();\n\
+                                 if (lane < 4u) s_red[tid] += s_red[tid + 4u]; memoryBarrierShared(); barrier();\n\
+                                 if (lane < 2u) s_red[tid] += s_red[tid + 2u]; memoryBarrierShared(); barrier();\n\
+                                 res_sum = s_red[r_loc * 16u] + s_red[r_loc * 16u + 1u];\n\
+                             }}\n\
                              if (lane == 0u && col < seg_n) {{\n\
-                                 uint16_t val = f32_to_bf16((s_red[r_loc * 16u] + s_red[r_loc * 16u + 1u]) * gs);\n\
+                                 uint16_t val = f32_to_bf16(res_sum * gs);\n\
                                  if (seg == 0u) y_q[col] = val;\n\
                                  else if (seg == 1u) y_k[col] = val;\n\
                                  else if (seg == 2u) y_v[col] = val;\n\
                                  else y_g[col] = val;\n\
-                             }}"
-                    );
-                }
-                OutputFusion::LmHead => {
-                    let _ = writeln!(
-                        out,
-                        "    uint col = gl_WorkGroupID.x * 8u + r_loc;\n\
-                             float acc = 0.0;\n\
-                             if (col < pc.vocab) {{\n\
-                                 uint w_row = col * half_k;\n\
-                                 uint s_row = col * n_blk;\n\
-                                 for (uint b = lane; b < n_blk; b += 16u) {{\n\
-                                     float sc = e4m3_to_f32(uint(sc_u8[s_row + b]));\n\
-                                     float bsum = 0.0;\n\
-                                     uint wb = w_row + b * 8u;\n\
-                                     for (uint j = 0u; j < 8u; ++j) {{\n\
-                                         uint pk = uint(w_u8[wb + j]);\n\
-                                         bsum = fma(E2M1_LUT[pk & 0xFu], {x_lo}, bsum);\n\
-                                         bsum = fma(E2M1_LUT[(pk >> 4u) & 0xFu], {x_hi}, bsum);\n\
-                                     }}\n\
-                                     acc = fma(sc, bsum, acc);\n\
-                                 }}\n\
-                             }}\n\
-                             s_red[tid] = acc;\n\
-                             memoryBarrierShared(); barrier();\n\
-                             if (lane < 8u) s_red[tid] += s_red[tid + 8u]; memoryBarrierShared(); barrier();\n\
-                             if (lane < 4u) s_red[tid] += s_red[tid + 4u]; memoryBarrierShared(); barrier();\n\
-                             if (lane < 2u) s_red[tid] += s_red[tid + 2u]; memoryBarrierShared(); barrier();\n\
-                             if (lane == 0u && col < pc.vocab) {{\n\
-                                 float v = (s_red[r_loc * 16u] + s_red[r_loc * 16u + 1u]) * pc.gs2 * pc.out_mul;\n\
-                                 if (pc.softcap > 0.0) v = pc.softcap * tanh(v / pc.softcap);\n\
-                                 logits[col] = v;\n\
                              }}"
                     );
                 }
@@ -479,162 +691,594 @@ pub(crate) fn emit_canonical_tiled_gemm_vulkan(
             return Some([(spec.n as u32).div_ceil(8).max(1), 1, 1]);
         }
 
-        // Small-M (tile 16x16, 1x1 per thread) or Large-tile Prefill (tile 64x64, 4x4 per thread).
+        // Small-M (tile 16x16, local 16x16) or Large-tile Prefill (tile 64x64, local 16x16, 4x4/thread).
+        // For Small-M (16x16), includes a full-workgroup cooperative M=1 GEMV fast path
+        // (16 rows x 16 coalesced K-lanes = all 256 threads active, 128-block shared s_x[4][128]).
+        // For M>1 (both 16x16 and 64x64), uses zero-bank-conflict transposed shared tiles s_a / s_b
+        // with coalesced uvec4/uvec2 loads and coalesced stores.
         let is_prefill = spec.bm >= 64;
-        let step = if is_prefill { 4u32 } else { 1u32 };
-        let tile_dim = 16u32 * step;
-        emit_vk_canonical_header(out, &comment, &params, 16, 16);
-        let x_lo = load_x_expr("row", "b * 16u + 2u * j", "b");
-        let x_hi = load_x_expr("row", "b * 16u + 2u * j + 1u", "b");
+        let tile_dim = if is_prefill { 64u32 } else { 16u32 };
+        let tile_blk = if is_prefill { 2u32 } else { 4u32 }; // BK = 32 (8 vec4s) for 64x64; BK = 64 (16 vec4s) for 16x16
+        let k_vecs = tile_blk * 4u32;
+        emit_vk_canonical_header_ex(
+            out,
+            &comment,
+            &params,
+            16,
+            16,
+            !is_prefill,
+            nvfp4_vec_buf_type,
+        );
+        out.push_str(GLSL_NVFP4_VEC_HELPERS);
+        if !is_prefill {
+            let _ = writeln!(out, "shared vec4 s_x[4][128];");
+            let _ = writeln!(out, "shared float s_red[256];");
+            if spec.output_fusion == OutputFusion::DualSwiGlu {
+                let _ = writeln!(out, "shared float s_red2[256];");
+            }
+        }
+        let _ = writeln!(out, "shared vec4 s_a[{k_vecs}][{tile_dim}];");
+        let _ = writeln!(out, "shared vec4 s_b[{k_vecs}][{tile_dim}];");
+        if spec.output_fusion == OutputFusion::DualSwiGlu {
+            let _ = writeln!(out, "shared vec4 s_b2[{k_vecs}][{tile_dim}];");
+        }
+
         let _ = writeln!(
             out,
             "void main() {{\n\
-                 uint half_k = pc.k >> 1u;\n\
+                 uint lx = gl_LocalInvocationID.x;\n\
+                 uint ly = gl_LocalInvocationID.y;\n\
+                 uint tid = ly * 16u + lx;\n\
                  uint n_blk = pc.k >> 4u;\n\
-                 uint r0 = gl_WorkGroupID.y * {tile_dim}u + gl_LocalInvocationID.y * {step}u;\n\
-                 uint c0 = gl_WorkGroupID.x * {tile_dim}u + gl_LocalInvocationID.x * {step}u;"
+                 uint total_u4 = pc.k >> 3u;"
         );
-        match spec.output_fusion {
-            OutputFusion::Single => {
-                let store = if spec.out_enc == QuantEncoding::F32 {
-                    "y[row * pc.n + col] = acc * pc.gs2;"
+
+        // Segment selection for MultiConcat (CTA-uniform across both M=1 and M>1 paths).
+        if spec.output_fusion == OutputFusion::MultiConcat {
+            let _ = writeln!(
+                out,
+                "    uint blk_q = (pc.n_q + {tile_dim}u - 1u) / {tile_dim}u;\n\
+                     uint blk_kv = (pc.n_kv + {tile_dim}u - 1u) / {tile_dim}u;\n\
+                     uint bx = gl_WorkGroupID.x;\n\
+                     uint seg = 0u; uint loc_bx = bx; uint seg_n = pc.n_q; float gs = pc.gs2_q;\n\
+                     if (bx < blk_q) {{ seg = 0u; loc_bx = bx; seg_n = pc.n_q; gs = pc.gs2_q; }}\n\
+                     else if (bx < blk_q + blk_kv) {{ seg = 1u; loc_bx = bx - blk_q; seg_n = pc.n_kv; gs = pc.gs2_k; }}\n\
+                     else if (bx < blk_q + 2u * blk_kv) {{ seg = 2u; loc_bx = bx - blk_q - blk_kv; seg_n = pc.n_kv; gs = pc.gs2_v; }}\n\
+                     else {{ seg = 3u; loc_bx = bx - blk_q - 2u * blk_kv; seg_n = pc.n_q; gs = pc.gs2_g; }}\n\
+                     uint wg_c0 = loc_bx * {tile_dim}u;"
+            );
+        } else {
+            let _ = writeln!(out, "    uint wg_c0 = gl_WorkGroupID.x * {tile_dim}u;");
+        }
+
+        let n_lim = match spec.output_fusion {
+            OutputFusion::LmHead => "pc.vocab",
+            OutputFusion::MultiConcat => "seg_n",
+            OutputFusion::Single | OutputFusion::DualSwiGlu => "pc.n",
+        };
+
+        // Cooperative M=1 fast path for all 16x16 small-M & LM-Head shaders!
+        // Repurposes all 256 threads (16x16): ly = output row (0..15), lx = coalesced K-lane (0..15).
+        if !is_prefill {
+            let _ = writeln!(out, "    if (pc.m == 1u) {{");
+            let _ = writeln!(out, "        if (gl_WorkGroupID.y > 0u) return;");
+            let _ = writeln!(out, "        uint col = wg_c0 + ly;");
+            let _ = writeln!(out, "        uint row_base = col * n_blk;");
+            match spec.output_fusion {
+                OutputFusion::Single | OutputFusion::LmHead => {
+                    let store = if spec.output_fusion == OutputFusion::LmHead {
+                        "float v = res_sum * pc.gs2 * pc.out_mul;\n\
+                         if (pc.softcap > 0.0) v = pc.softcap * tanh(v / pc.softcap);\n\
+                         logits[col] = v;"
+                    } else if spec.out_enc == QuantEncoding::F32 {
+                        "y[col] = res_sum * pc.gs2;"
+                    } else {
+                        "y[col] = f32_to_bf16(res_sum * pc.gs2);"
+                    };
+                    let _ = writeln!(
+                        out,
+                        "        float acc = 0.0;\n\
+                                 for (uint b_base = 0u; b_base < n_blk; b_base += 128u) {{"
+                    );
+                    emit_m1_load_sx_128(out, spec.act_enc, 256);
+                    let _ = writeln!(
+                        out,
+                        "            memoryBarrierShared(); barrier();\n\
+                                     if (col < {n_lim}) {{\n\
+                                         if (b_base + 128u <= n_blk) {{\n\
+                                             for (uint step = 0u; step < 128u; step += 64u) {{\n\
+                                                 uint rb = row_base + b_base + step + lx;\n\
+                                                 uvec2 w0 = w_u8[rb];\n\
+                                                 uvec2 w1 = w_u8[rb + 16u];\n\
+                                                 uvec2 w2 = w_u8[rb + 32u];\n\
+                                                 uvec2 w3 = w_u8[rb + 48u];\n\
+                                                 float sc0 = e4m3_fast(uint(sc_u8[rb]));\n\
+                                                 float sc1 = e4m3_fast(uint(sc_u8[rb + 16u]));\n\
+                                                 float sc2 = e4m3_fast(uint(sc_u8[rb + 32u]));\n\
+                                                 float sc3 = e4m3_fast(uint(sc_u8[rb + 48u]));\n\
+                                                 uint bl0 = step + lx;\n\
+                                                 acc = fma(sc0, dot16_nvfp4(w0, s_x[0][bl0], s_x[1][bl0], s_x[2][bl0], s_x[3][bl0]), acc);\n\
+                                                 uint bl1 = bl0 + 16u;\n\
+                                                 acc = fma(sc1, dot16_nvfp4(w1, s_x[0][bl1], s_x[1][bl1], s_x[2][bl1], s_x[3][bl1]), acc);\n\
+                                                 uint bl2 = bl0 + 32u;\n\
+                                                 acc = fma(sc2, dot16_nvfp4(w2, s_x[0][bl2], s_x[1][bl2], s_x[2][bl2], s_x[3][bl2]), acc);\n\
+                                                 uint bl3 = bl0 + 48u;\n\
+                                                 acc = fma(sc3, dot16_nvfp4(w3, s_x[0][bl3], s_x[1][bl3], s_x[2][bl3], s_x[3][bl3]), acc);\n\
+                                             }}\n\
+                                         }} else {{\n\
+                                             for (uint bl = lx; bl < 128u && b_base + bl < n_blk; bl += 16u) {{\n\
+                                                 uint idx = row_base + b_base + bl;\n\
+                                                 acc = fma(e4m3_fast(uint(sc_u8[idx])), dot16_nvfp4(w_u8[idx], s_x[0][bl], s_x[1][bl], s_x[2][bl], s_x[3][bl]), acc);\n\
+                                             }}\n\
+                                         }}\n\
+                                     }}\n\
+                                     memoryBarrierShared(); barrier();\n\
+                                 }}\n\
+                                 float res_sum;\n\
+                                 if (gl_SubgroupSize >= 16u) {{\n\
+                                     acc += subgroupShuffleXor(acc, 8u);\n\
+                                     acc += subgroupShuffleXor(acc, 4u);\n\
+                                     acc += subgroupShuffleXor(acc, 2u);\n\
+                                     acc += subgroupShuffleXor(acc, 1u);\n\
+                                     res_sum = acc;\n\
+                                 }} else {{\n\
+                                     s_red[tid] = acc;\n\
+                                     memoryBarrierShared(); barrier();\n\
+                                     if (lx < 8u) s_red[tid] += s_red[tid + 8u]; memoryBarrierShared(); barrier();\n\
+                                     if (lx < 4u) s_red[tid] += s_red[tid + 4u]; memoryBarrierShared(); barrier();\n\
+                                     if (lx < 2u) s_red[tid] += s_red[tid + 2u]; memoryBarrierShared(); barrier();\n\
+                                     res_sum = s_red[ly * 16u] + s_red[ly * 16u + 1u];\n\
+                                 }}\n\
+                                 if (lx == 0u && col < {n_lim}) {{\n\
+                                     {store}\n\
+                                 }}\n\
+                                 return;"
+                    );
+                }
+                OutputFusion::DualSwiGlu => {
+                    let _ = writeln!(
+                        out,
+                        "        float ag = 0.0, au = 0.0;\n\
+                                 for (uint b_base = 0u; b_base < n_blk; b_base += 128u) {{"
+                    );
+                    emit_m1_load_sx_128(out, spec.act_enc, 256);
+                    let _ = writeln!(
+                        out,
+                        "            memoryBarrierShared(); barrier();\n\
+                                     if (col < pc.n) {{\n\
+                                         for (uint bl = lx; bl < 128u && b_base + bl < n_blk; bl += 16u) {{\n\
+                                             uint idx = row_base + b_base + bl;\n\
+                                             vec4 x0 = s_x[0][bl], x1 = s_x[1][bl], x2 = s_x[2][bl], x3 = s_x[3][bl];\n\
+                                             ag = fma(e4m3_fast(uint(sc_gate[idx])), dot16_nvfp4(w_gate[idx], x0, x1, x2, x3), ag);\n\
+                                             au = fma(e4m3_fast(uint(sc_up[idx])), dot16_nvfp4(w_up[idx], x0, x1, x2, x3), au);\n\
+                                         }}\n\
+                                     }}\n\
+                                     memoryBarrierShared(); barrier();\n\
+                                 }}\n\
+                                 float res_g, res_u;\n\
+                                 if (gl_SubgroupSize >= 16u) {{\n\
+                                     ag += subgroupShuffleXor(ag, 8u); au += subgroupShuffleXor(au, 8u);\n\
+                                     ag += subgroupShuffleXor(ag, 4u); au += subgroupShuffleXor(au, 4u);\n\
+                                     ag += subgroupShuffleXor(ag, 2u); au += subgroupShuffleXor(au, 2u);\n\
+                                     ag += subgroupShuffleXor(ag, 1u); au += subgroupShuffleXor(au, 1u);\n\
+                                     res_g = ag; res_u = au;\n\
+                                 }} else {{\n\
+                                     s_red[tid] = ag; s_red2[tid] = au;\n\
+                                     memoryBarrierShared(); barrier();\n\
+                                     if (lx < 8u) {{ s_red[tid] += s_red[tid + 8u]; s_red2[tid] += s_red2[tid + 8u]; }} memoryBarrierShared(); barrier();\n\
+                                     if (lx < 4u) {{ s_red[tid] += s_red[tid + 4u]; s_red2[tid] += s_red2[tid + 4u]; }} memoryBarrierShared(); barrier();\n\
+                                     if (lx < 2u) {{ s_red[tid] += s_red[tid + 2u]; s_red2[tid] += s_red2[tid + 2u]; }} memoryBarrierShared(); barrier();\n\
+                                     res_g = s_red[ly * 16u] + s_red[ly * 16u + 1u];\n\
+                                     res_u = s_red2[ly * 16u] + s_red2[ly * 16u + 1u];\n\
+                                 }}\n\
+                                 if (lx == 0u && col < pc.n) {{\n\
+                                     y[col] = f32_to_bf16(silu_f32(res_g * pc.gs2_gate) * (res_u * pc.gs2_up));\n\
+                                 }}\n\
+                                 return;"
+                    );
+                }
+                OutputFusion::MultiConcat => {
+                    let _ = writeln!(
+                        out,
+                        "        float acc = 0.0;\n\
+                                 for (uint b_base = 0u; b_base < n_blk; b_base += 128u) {{"
+                    );
+                    emit_m1_load_sx_128(out, spec.act_enc, 256);
+                    let _ = writeln!(
+                        out,
+                        "            memoryBarrierShared(); barrier();\n\
+                                     if (col < seg_n) {{\n\
+                                         for (uint bl = lx; bl < 128u && b_base + bl < n_blk; bl += 16u) {{\n\
+                                             uint idx = row_base + b_base + bl;\n\
+                                             uvec2 wv = (seg == 0u) ? w_q[idx] : (seg == 1u) ? w_k[idx] : (seg == 2u) ? w_v[idx] : w_g[idx];\n\
+                                             uint sc_raw = (seg == 0u) ? uint(sc_q[idx]) : (seg == 1u) ? uint(sc_k[idx]) : (seg == 2u) ? uint(sc_v[idx]) : uint(sc_g[idx]);\n\
+                                             acc = fma(e4m3_fast(sc_raw), dot16_nvfp4(wv, s_x[0][bl], s_x[1][bl], s_x[2][bl], s_x[3][bl]), acc);\n\
+                                         }}\n\
+                                     }}\n\
+                                     memoryBarrierShared(); barrier();\n\
+                                 }}\n\
+                                 float res_sum;\n\
+                                 if (gl_SubgroupSize >= 16u) {{\n\
+                                     acc += subgroupShuffleXor(acc, 8u);\n\
+                                     acc += subgroupShuffleXor(acc, 4u);\n\
+                                     acc += subgroupShuffleXor(acc, 2u);\n\
+                                     acc += subgroupShuffleXor(acc, 1u);\n\
+                                     res_sum = acc;\n\
+                                 }} else {{\n\
+                                     s_red[tid] = acc;\n\
+                                     memoryBarrierShared(); barrier();\n\
+                                     if (lx < 8u) s_red[tid] += s_red[tid + 8u]; memoryBarrierShared(); barrier();\n\
+                                     if (lx < 4u) s_red[tid] += s_red[tid + 4u]; memoryBarrierShared(); barrier();\n\
+                                     if (lx < 2u) s_red[tid] += s_red[tid + 2u]; memoryBarrierShared(); barrier();\n\
+                                     res_sum = s_red[ly * 16u] + s_red[ly * 16u + 1u];\n\
+                                 }}\n\
+                                 if (lx == 0u && col < seg_n) {{\n\
+                                     uint16_t val = f32_to_bf16(res_sum * gs);\n\
+                                     if (seg == 0u) y_q[col] = val;\n\
+                                     else if (seg == 1u) y_k[col] = val;\n\
+                                     else if (seg == 2u) y_v[col] = val;\n\
+                                     else y_g[col] = val;\n\
+                                 }}\n\
+                                 return;"
+                    );
+                }
+            }
+            let _ = writeln!(out, "    }}");
+        }
+
+        // M > 1 (or Prefill 64x64) tiled GEMM with bank-conflict-free s_a[k_vecs][tile_dim] & s_b[k_vecs][tile_dim].
+        let _ = writeln!(out, "    uint wg_r0 = gl_WorkGroupID.y * {tile_dim}u;");
+        if is_prefill {
+            let _ = writeln!(
+                out,
+                "    vec4 acc0 = vec4(0.0), acc1 = vec4(0.0), acc2 = vec4(0.0), acc3 = vec4(0.0);"
+            );
+            if spec.output_fusion == OutputFusion::DualSwiGlu {
+                let _ = writeln!(
+                    out,
+                    "    vec4 acu0 = vec4(0.0), acu1 = vec4(0.0), acu2 = vec4(0.0), acu3 = vec4(0.0);"
+                );
+            }
+        } else {
+            let _ = writeln!(out, "    float acc = 0.0;");
+            if spec.output_fusion == OutputFusion::DualSwiGlu {
+                let _ = writeln!(out, "    float acu = 0.0;");
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "    for (uint b_base = 0u; b_base < n_blk; b_base += {tile_blk}u) {{"
+        );
+
+        // 1. Cooperative load of s_a[k_vecs][tile_dim]
+        let a_u4_cols = tile_blk * 2u32; // 4 for prefill (64x4=256), 8 for small-M (16x8=128)
+        let a_u4_total = tile_dim * a_u4_cols;
+        let a_blk_total = tile_dim * tile_blk; // 128 for prefill, 64 for small-M
+        let a_u4_shift = a_u4_cols.trailing_zeros();
+        let a_u4_mask = a_u4_cols - 1;
+        let a_blk_shift = tile_blk.trailing_zeros();
+        let a_blk_mask = tile_blk - 1;
+        match spec.act_enc {
+            QuantEncoding::Nvfp4 => {
+                let _ = writeln!(
+                    out,
+                    "        if (tid < {a_blk_total}u) {{\n\
+                                 uint ar = tid >> {a_blk_shift}u;\n\
+                                 uint bl = tid & {a_blk_mask}u;\n\
+                                 uint gr = wg_r0 + ar;\n\
+                                 uint kv0 = bl << 2u;\n\
+                                 if (gr < pc.m && b_base + bl < n_blk) {{\n\
+                                     uint idx = gr * n_blk + b_base + bl;\n\
+                                     uvec2 xv = x_u8[idx];\n\
+                                     float xsc = e4m3_fast(uint(x_sc[idx])) * x_outer[gr];\n\
+                                     s_a[kv0][ar] = unpack_e2m1_x4(xv.x) * xsc;\n\
+                                     s_a[kv0 + 1u][ar] = unpack_e2m1_x4(xv.x >> 16u) * xsc;\n\
+                                     s_a[kv0 + 2u][ar] = unpack_e2m1_x4(xv.y) * xsc;\n\
+                                     s_a[kv0 + 3u][ar] = unpack_e2m1_x4(xv.y >> 16u) * xsc;\n\
+                                 }} else {{\n\
+                                     s_a[kv0][ar] = vec4(0.0); s_a[kv0 + 1u][ar] = vec4(0.0);\n\
+                                     s_a[kv0 + 2u][ar] = vec4(0.0); s_a[kv0 + 3u][ar] = vec4(0.0);\n\
+                                 }}\n\
+                             }}"
+                );
+            }
+            QuantEncoding::Fp8E4m3 => {
+                let _ = writeln!(
+                    out,
+                    "        if (tid < {a_blk_total}u) {{\n\
+                                 uint ar = tid >> {a_blk_shift}u;\n\
+                                 uint bl = tid & {a_blk_mask}u;\n\
+                                 uint gr = wg_r0 + ar;\n\
+                                 uint kv0 = bl << 2u;\n\
+                                 if (gr < pc.m && b_base + bl < n_blk) {{\n\
+                                     uint idx = gr * n_blk + b_base + bl;\n\
+                                     uvec4 xv = x_fp8[idx];\n\
+                                     float xsc = x_scale[gr];\n\
+                                     s_a[kv0][ar] = fp8x4_from_u32(xv.x) * xsc;\n\
+                                     s_a[kv0 + 1u][ar] = fp8x4_from_u32(xv.y) * xsc;\n\
+                                     s_a[kv0 + 2u][ar] = fp8x4_from_u32(xv.z) * xsc;\n\
+                                     s_a[kv0 + 3u][ar] = fp8x4_from_u32(xv.w) * xsc;\n\
+                                 }} else {{\n\
+                                     s_a[kv0][ar] = vec4(0.0); s_a[kv0 + 1u][ar] = vec4(0.0);\n\
+                                     s_a[kv0 + 2u][ar] = vec4(0.0); s_a[kv0 + 3u][ar] = vec4(0.0);\n\
+                                 }}\n\
+                             }}"
+                );
+            }
+            _ => {
+                // Bf16: each uvec4 holds 8 BF16s -> 2 vec4s along K.
+                let guard_open = if a_u4_total < 256 {
+                    format!("if (tid < {a_u4_total}u) {{")
                 } else {
-                    "y[row * pc.n + col] = f32_to_bf16(acc * pc.gs2);"
+                    "{".to_owned()
                 };
                 let _ = writeln!(
                     out,
-                    "    for (uint dr = 0u; dr < {step}u; ++dr) {{\n\
-                             uint row = r0 + dr;\n\
-                             if (row >= pc.m) continue;\n\
-                             for (uint dc = 0u; dc < {step}u; ++dc) {{\n\
-                                 uint col = c0 + dc;\n\
-                                 if (col >= pc.n) continue;\n\
-                                 uint w_row = col * half_k;\n\
-                                 uint s_row = col * n_blk;\n\
-                                 float acc = 0.0;\n\
-                                 for (uint b = 0u; b < n_blk; ++b) {{\n\
-                                     float sc = e4m3_to_f32(uint(sc_u8[s_row + b]));\n\
-                                     float bsum = 0.0;\n\
-                                     uint wb = w_row + b * 8u;\n\
-                                     for (uint j = 0u; j < 8u; ++j) {{\n\
-                                         uint pk = uint(w_u8[wb + j]);\n\
-                                         bsum = fma(E2M1_LUT[pk & 0xFu], {x_lo}, bsum);\n\
-                                         bsum = fma(E2M1_LUT[(pk >> 4u) & 0xFu], {x_hi}, bsum);\n\
-                                     }}\n\
-                                     acc = fma(sc, bsum, acc);\n\
+                    "        {guard_open}\n\
+                                 uint ar = tid >> {a_u4_shift}u;\n\
+                                 uint ac = tid & {a_u4_mask}u;\n\
+                                 uint gr = wg_r0 + ar;\n\
+                                 uint kv0 = ac << 1u;\n\
+                                 if (gr < pc.m && b_base + (ac >> 1u) < n_blk) {{\n\
+                                     uvec4 av = x[gr * total_u4 + (b_base << 1u) + ac];\n\
+                                     s_a[kv0][ar] = bf16x4_from_uvec2(av.xy);\n\
+                                     s_a[kv0 + 1u][ar] = bf16x4_from_uvec2(av.zw);\n\
+                                 }} else {{\n\
+                                     s_a[kv0][ar] = vec4(0.0);\n\
+                                     s_a[kv0 + 1u][ar] = vec4(0.0);\n\
                                  }}\n\
-                                 {store}\n\
-                             }}\n\
-                         }}"
+                             }}"
                 );
             }
-            OutputFusion::DualSwiGlu => {
+        }
+
+        // 2. Cooperative load & dequant of s_b[k_vecs][tile_dim] (and s_b2 for DualSwiGlu)
+        match spec.output_fusion {
+            OutputFusion::Single | OutputFusion::LmHead => {
                 let _ = writeln!(
                     out,
-                    "    for (uint dr = 0u; dr < {step}u; ++dr) {{\n\
-                             uint row = r0 + dr;\n\
-                             if (row >= pc.m) continue;\n\
-                             for (uint dc = 0u; dc < {step}u; ++dc) {{\n\
-                                 uint col = c0 + dc;\n\
-                                 if (col >= pc.n) continue;\n\
-                                 uint w_row = col * half_k;\n\
-                                 uint s_row = col * n_blk;\n\
-                                 float ag = 0.0, au = 0.0;\n\
-                                 for (uint b = 0u; b < n_blk; ++b) {{\n\
-                                     float scg = e4m3_to_f32(uint(sc_gate[s_row + b]));\n\
-                                     float scu = e4m3_to_f32(uint(sc_up[s_row + b]));\n\
-                                     float bg = 0.0, bu = 0.0;\n\
-                                     uint wb = w_row + b * 8u;\n\
-                                     for (uint j = 0u; j < 8u; ++j) {{\n\
-                                         float xv0 = {x_lo};\n\
-                                         float xv1 = {x_hi};\n\
-                                         uint pkg = uint(w_gate[wb + j]);\n\
-                                         uint pku = uint(w_up[wb + j]);\n\
-                                         bg = fma(E2M1_LUT[pkg & 0xFu], xv0, bg);\n\
-                                         bg = fma(E2M1_LUT[(pkg >> 4u) & 0xFu], xv1, bg);\n\
-                                         bu = fma(E2M1_LUT[pku & 0xFu], xv0, bu);\n\
-                                         bu = fma(E2M1_LUT[(pku >> 4u) & 0xFu], xv1, bu);\n\
-                                     }}\n\
-                                     ag = fma(scg, bg, ag);\n\
-                                     au = fma(scu, bu, au);\n\
+                    "        if (tid < {a_blk_total}u) {{\n\
+                                 uint bc = tid >> {a_blk_shift}u;\n\
+                                 uint bl = tid & {a_blk_mask}u;\n\
+                                 uint gc = wg_c0 + bc;\n\
+                                 uint kv0 = bl << 2u;\n\
+                                 if (gc < {n_lim} && b_base + bl < n_blk) {{\n\
+                                     uint idx = gc * n_blk + b_base + bl;\n\
+                                     uvec2 wv = w_u8[idx];\n\
+                                     float sc = e4m3_fast(uint(sc_u8[idx]));\n\
+                                     s_b[kv0][bc] = unpack_e2m1_x4(wv.x) * sc;\n\
+                                     s_b[kv0 + 1u][bc] = unpack_e2m1_x4(wv.x >> 16u) * sc;\n\
+                                     s_b[kv0 + 2u][bc] = unpack_e2m1_x4(wv.y) * sc;\n\
+                                     s_b[kv0 + 3u][bc] = unpack_e2m1_x4(wv.y >> 16u) * sc;\n\
+                                 }} else {{\n\
+                                     s_b[kv0][bc] = vec4(0.0); s_b[kv0 + 1u][bc] = vec4(0.0);\n\
+                                     s_b[kv0 + 2u][bc] = vec4(0.0); s_b[kv0 + 3u][bc] = vec4(0.0);\n\
                                  }}\n\
-                                 y[row * pc.n + col] = f32_to_bf16(silu_f32(ag * pc.gs2_gate) * (au * pc.gs2_up));\n\
-                             }}\n\
-                         }}"
+                             }}"
                 );
             }
             OutputFusion::MultiConcat => {
                 let _ = writeln!(
                     out,
-                    "    uint blk_q = (pc.n_q + {tile_dim}u - 1u) / {tile_dim}u;\n\
-                         uint blk_kv = (pc.n_kv + {tile_dim}u - 1u) / {tile_dim}u;\n\
-                         uint bx = gl_WorkGroupID.x;\n\
-                         uint seg = 0u; uint loc_bx = bx; uint seg_n = pc.n_q; float gs = pc.gs2_q;\n\
-                         if (bx < blk_q) {{ seg = 0u; loc_bx = bx; seg_n = pc.n_q; gs = pc.gs2_q; }}\n\
-                         else if (bx < blk_q + blk_kv) {{ seg = 1u; loc_bx = bx - blk_q; seg_n = pc.n_kv; gs = pc.gs2_k; }}\n\
-                         else if (bx < blk_q + 2u * blk_kv) {{ seg = 2u; loc_bx = bx - blk_q - blk_kv; seg_n = pc.n_kv; gs = pc.gs2_v; }}\n\
-                         else {{ seg = 3u; loc_bx = bx - blk_q - 2u * blk_kv; seg_n = pc.n_q; gs = pc.gs2_g; }}\n\
-                         uint sc0 = loc_bx * {tile_dim}u + gl_LocalInvocationID.x * {step}u;\n\
-                         for (uint dr = 0u; dr < {step}u; ++dr) {{\n\
-                             uint row = r0 + dr;\n\
-                             if (row >= pc.m) continue;\n\
-                             for (uint dc = 0u; dc < {step}u; ++dc) {{\n\
-                                 uint col = sc0 + dc;\n\
-                                 if (col >= seg_n) continue;\n\
-                                 uint w_row = col * half_k;\n\
-                                 uint s_row = col * n_blk;\n\
-                                 float acc = 0.0;\n\
-                                 for (uint b = 0u; b < n_blk; ++b) {{\n\
-                                     uint sc_raw = (seg == 0u) ? uint(sc_q[s_row + b]) : (seg == 1u) ? uint(sc_k[s_row + b]) : (seg == 2u) ? uint(sc_v[s_row + b]) : uint(sc_g[s_row + b]);\n\
-                                     float sc = e4m3_to_f32(sc_raw);\n\
-                                     float bsum = 0.0;\n\
-                                     uint wb = w_row + b * 8u;\n\
-                                     for (uint j = 0u; j < 8u; ++j) {{\n\
-                                         uint pk = (seg == 0u) ? uint(w_q[wb + j]) : (seg == 1u) ? uint(w_k[wb + j]) : (seg == 2u) ? uint(w_v[wb + j]) : uint(w_g[wb + j]);\n\
-                                         bsum = fma(E2M1_LUT[pk & 0xFu], {x_lo}, bsum);\n\
-                                         bsum = fma(E2M1_LUT[(pk >> 4u) & 0xFu], {x_hi}, bsum);\n\
-                                     }}\n\
-                                     acc = fma(sc, bsum, acc);\n\
+                    "        if (tid < {a_blk_total}u) {{\n\
+                                 uint bc = tid >> {a_blk_shift}u;\n\
+                                 uint bl = tid & {a_blk_mask}u;\n\
+                                 uint gc = wg_c0 + bc;\n\
+                                 uint kv0 = bl << 2u;\n\
+                                 if (gc < seg_n && b_base + bl < n_blk) {{\n\
+                                     uint idx = gc * n_blk + b_base + bl;\n\
+                                     uvec2 wv = (seg == 0u) ? w_q[idx] : (seg == 1u) ? w_k[idx] : (seg == 2u) ? w_v[idx] : w_g[idx];\n\
+                                     uint sc_raw = (seg == 0u) ? uint(sc_q[idx]) : (seg == 1u) ? uint(sc_k[idx]) : (seg == 2u) ? uint(sc_v[idx]) : uint(sc_g[idx]);\n\
+                                     float sc = e4m3_fast(sc_raw);\n\
+                                     s_b[kv0][bc] = unpack_e2m1_x4(wv.x) * sc;\n\
+                                     s_b[kv0 + 1u][bc] = unpack_e2m1_x4(wv.x >> 16u) * sc;\n\
+                                     s_b[kv0 + 2u][bc] = unpack_e2m1_x4(wv.y) * sc;\n\
+                                     s_b[kv0 + 3u][bc] = unpack_e2m1_x4(wv.y >> 16u) * sc;\n\
+                                 }} else {{\n\
+                                     s_b[kv0][bc] = vec4(0.0); s_b[kv0 + 1u][bc] = vec4(0.0);\n\
+                                     s_b[kv0 + 2u][bc] = vec4(0.0); s_b[kv0 + 3u][bc] = vec4(0.0);\n\
                                  }}\n\
-                                 uint16_t val = f32_to_bf16(acc * gs);\n\
+                             }}"
+                );
+            }
+            OutputFusion::DualSwiGlu => {
+                let dbl_total = a_blk_total * 2;
+                let _ = writeln!(
+                    out,
+                    "        if (tid < {a_blk_total}u) {{\n\
+                                 uint bc = tid >> {a_blk_shift}u;\n\
+                                 uint bl = tid & {a_blk_mask}u;\n\
+                                 uint gc = wg_c0 + bc;\n\
+                                 uint kv0 = bl << 2u;\n\
+                                 if (gc < pc.n && b_base + bl < n_blk) {{\n\
+                                     uint idx = gc * n_blk + b_base + bl;\n\
+                                     uvec2 wv = w_gate[idx];\n\
+                                     float sc = e4m3_fast(uint(sc_gate[idx]));\n\
+                                     s_b[kv0][bc] = unpack_e2m1_x4(wv.x) * sc;\n\
+                                     s_b[kv0 + 1u][bc] = unpack_e2m1_x4(wv.x >> 16u) * sc;\n\
+                                     s_b[kv0 + 2u][bc] = unpack_e2m1_x4(wv.y) * sc;\n\
+                                     s_b[kv0 + 3u][bc] = unpack_e2m1_x4(wv.y >> 16u) * sc;\n\
+                                 }} else {{\n\
+                                     s_b[kv0][bc] = vec4(0.0); s_b[kv0 + 1u][bc] = vec4(0.0);\n\
+                                     s_b[kv0 + 2u][bc] = vec4(0.0); s_b[kv0 + 3u][bc] = vec4(0.0);\n\
+                                 }}\n\
+                             }} else if (tid < {dbl_total}u) {{\n\
+                                 uint lt = tid - {a_blk_total}u;\n\
+                                 uint bc = lt >> {a_blk_shift}u;\n\
+                                 uint bl = lt & {a_blk_mask}u;\n\
+                                 uint gc = wg_c0 + bc;\n\
+                                 uint kv0 = bl << 2u;\n\
+                                 if (gc < pc.n && b_base + bl < n_blk) {{\n\
+                                     uint idx = gc * n_blk + b_base + bl;\n\
+                                     uvec2 wv = w_up[idx];\n\
+                                     float sc = e4m3_fast(uint(sc_up[idx]));\n\
+                                     s_b2[kv0][bc] = unpack_e2m1_x4(wv.x) * sc;\n\
+                                     s_b2[kv0 + 1u][bc] = unpack_e2m1_x4(wv.x >> 16u) * sc;\n\
+                                     s_b2[kv0 + 2u][bc] = unpack_e2m1_x4(wv.y) * sc;\n\
+                                     s_b2[kv0 + 3u][bc] = unpack_e2m1_x4(wv.y >> 16u) * sc;\n\
+                                 }} else {{\n\
+                                     s_b2[kv0][bc] = vec4(0.0); s_b2[kv0 + 1u][bc] = vec4(0.0);\n\
+                                     s_b2[kv0 + 2u][bc] = vec4(0.0); s_b2[kv0 + 3u][bc] = vec4(0.0);\n\
+                                 }}\n\
+                             }}"
+                );
+            }
+        }
+
+        let _ = writeln!(out, "        memoryBarrierShared(); barrier();");
+
+        // 3. Register-blocked inner accumulation from SMEM (zero bank conflicts!)
+        if is_prefill {
+            let _ = writeln!(
+                out,
+                "        for (uint kv = 0u; kv < {k_vecs}u; ++kv) {{\n\
+                             vec4 a0 = s_a[kv][ly];\n\
+                             vec4 a1 = s_a[kv][ly + 16u];\n\
+                             vec4 a2 = s_a[kv][ly + 32u];\n\
+                             vec4 a3 = s_a[kv][ly + 48u];\n\
+                             vec4 b0 = s_b[kv][lx];\n\
+                             vec4 b1 = s_b[kv][lx + 16u];\n\
+                             vec4 b2 = s_b[kv][lx + 32u];\n\
+                             vec4 b3 = s_b[kv][lx + 48u];\n\
+                             acc0 += vec4(dot(a0, b0), dot(a0, b1), dot(a0, b2), dot(a0, b3));\n\
+                             acc1 += vec4(dot(a1, b0), dot(a1, b1), dot(a1, b2), dot(a1, b3));\n\
+                             acc2 += vec4(dot(a2, b0), dot(a2, b1), dot(a2, b2), dot(a2, b3));\n\
+                             acc3 += vec4(dot(a3, b0), dot(a3, b1), dot(a3, b2), dot(a3, b3));"
+            );
+            if spec.output_fusion == OutputFusion::DualSwiGlu {
+                let _ = writeln!(
+                    out,
+                    "            vec4 u0 = s_b2[kv][lx];\n\
+                                 vec4 u1 = s_b2[kv][lx + 16u];\n\
+                                 vec4 u2 = s_b2[kv][lx + 32u];\n\
+                                 vec4 u3 = s_b2[kv][lx + 48u];\n\
+                                 acu0 += vec4(dot(a0, u0), dot(a0, u1), dot(a0, u2), dot(a0, u3));\n\
+                                 acu1 += vec4(dot(a1, u0), dot(a1, u1), dot(a1, u2), dot(a1, u3));\n\
+                                 acu2 += vec4(dot(a2, u0), dot(a2, u1), dot(a2, u2), dot(a2, u3));\n\
+                                 acu3 += vec4(dot(a3, u0), dot(a3, u1), dot(a3, u2), dot(a3, u3));"
+                );
+            }
+            let _ = writeln!(out, "        }}");
+        } else {
+            let _ = writeln!(
+                out,
+                "        for (uint kv = 0u; kv < {k_vecs}u; ++kv) {{\n\
+                             vec4 av = s_a[kv][ly];\n\
+                             acc += dot(av, s_b[kv][lx]);"
+            );
+            if spec.output_fusion == OutputFusion::DualSwiGlu {
+                let _ = writeln!(out, "            acu += dot(av, s_b2[kv][lx]);");
+            }
+            let _ = writeln!(out, "        }}");
+        }
+        let _ = writeln!(out, "        memoryBarrierShared(); barrier();\n    }}");
+
+        // 4. Coalesced output epilogue
+        if is_prefill {
+            let emit_store_row = |out: &mut String, r_off: u32, acc_v: &str, acu_v: &str| {
+                let _ = writeln!(out, "    {{");
+                let _ = writeln!(out, "        uint row = wg_r0 + ly + {r_off}u;");
+                let _ = writeln!(out, "        if (row < pc.m) {{");
+                for (j, comp) in ["x", "y", "z", "w"].iter().enumerate() {
+                    let c_off = (j as u32) * 16;
+                    let _ = writeln!(
+                        out,
+                        "            uint c{j} = wg_c0 + lx + {c_off}u;\n\
+                                     if (c{j} < {n_lim}) {{"
+                    );
+                    match spec.output_fusion {
+                        OutputFusion::Single => {
+                            if spec.out_enc == QuantEncoding::F32 {
+                                let _ = writeln!(
+                                    out,
+                                    "                y[row * pc.n + c{j}] = {acc_v}.{comp} * pc.gs2;"
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    out,
+                                    "                y[row * pc.n + c{j}] = f32_to_bf16({acc_v}.{comp} * pc.gs2);"
+                                );
+                            }
+                        }
+                        OutputFusion::DualSwiGlu => {
+                            let _ = writeln!(
+                                out,
+                                "                y[row * pc.n + c{j}] = f32_to_bf16(silu_f32({acc_v}.{comp} * pc.gs2_gate) * ({acu_v}.{comp} * pc.gs2_up));"
+                            );
+                        }
+                        OutputFusion::MultiConcat => {
+                            let _ = writeln!(
+                                out,
+                                "                uint16_t val = f32_to_bf16({acc_v}.{comp} * gs);\n\
+                                                 if (seg == 0u) y_q[row * seg_n + c{j}] = val;\n\
+                                                 else if (seg == 1u) y_k[row * seg_n + c{j}] = val;\n\
+                                                 else if (seg == 2u) y_v[row * seg_n + c{j}] = val;\n\
+                                                 else y_g[row * seg_n + c{j}] = val;"
+                            );
+                        }
+                        OutputFusion::LmHead => {
+                            let _ = writeln!(
+                                out,
+                                "                float v = {acc_v}.{comp} * pc.gs2 * pc.out_mul;\n\
+                                                 if (pc.softcap > 0.0) v = pc.softcap * tanh(v / pc.softcap);\n\
+                                                 logits[row * pc.vocab + c{j}] = v;"
+                            );
+                        }
+                    }
+                    let _ = writeln!(out, "            }}");
+                }
+                let _ = writeln!(out, "        }}");
+                let _ = writeln!(out, "    }}");
+            };
+            emit_store_row(out, 0, "acc0", "acu0");
+            emit_store_row(out, 16, "acc1", "acu1");
+            emit_store_row(out, 32, "acc2", "acu2");
+            emit_store_row(out, 48, "acc3", "acu3");
+        } else {
+            let _ = writeln!(
+                out,
+                "    uint row = wg_r0 + ly;\n\
+                     uint col = wg_c0 + lx;\n\
+                     if (row < pc.m && col < {n_lim}) {{"
+            );
+            match spec.output_fusion {
+                OutputFusion::Single => {
+                    if spec.out_enc == QuantEncoding::F32 {
+                        let _ = writeln!(out, "        y[row * pc.n + col] = acc * pc.gs2;");
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "        y[row * pc.n + col] = f32_to_bf16(acc * pc.gs2);"
+                        );
+                    }
+                }
+                OutputFusion::DualSwiGlu => {
+                    let _ = writeln!(
+                        out,
+                        "        y[row * pc.n + col] = f32_to_bf16(silu_f32(acc * pc.gs2_gate) * (acu * pc.gs2_up));"
+                    );
+                }
+                OutputFusion::MultiConcat => {
+                    let _ = writeln!(
+                        out,
+                        "        uint16_t val = f32_to_bf16(acc * gs);\n\
                                  if (seg == 0u) y_q[row * seg_n + col] = val;\n\
                                  else if (seg == 1u) y_k[row * seg_n + col] = val;\n\
                                  else if (seg == 2u) y_v[row * seg_n + col] = val;\n\
-                                 else y_g[row * seg_n + col] = val;\n\
-                             }}\n\
-                         }}"
-                );
-            }
-            OutputFusion::LmHead => {
-                let _ = writeln!(
-                    out,
-                    "    for (uint dr = 0u; dr < {step}u; ++dr) {{\n\
-                             uint row = r0 + dr;\n\
-                             if (row >= pc.m) continue;\n\
-                             for (uint dc = 0u; dc < {step}u; ++dc) {{\n\
-                                 uint col = c0 + dc;\n\
-                                 if (col >= pc.vocab) continue;\n\
-                                 uint w_row = col * half_k;\n\
-                                 uint s_row = col * n_blk;\n\
-                                 float acc = 0.0;\n\
-                                 for (uint b = 0u; b < n_blk; ++b) {{\n\
-                                     float sc = e4m3_to_f32(uint(sc_u8[s_row + b]));\n\
-                                     float bsum = 0.0;\n\
-                                     uint wb = w_row + b * 8u;\n\
-                                     for (uint j = 0u; j < 8u; ++j) {{\n\
-                                         uint pk = uint(w_u8[wb + j]);\n\
-                                         bsum = fma(E2M1_LUT[pk & 0xFu], {x_lo}, bsum);\n\
-                                         bsum = fma(E2M1_LUT[(pk >> 4u) & 0xFu], {x_hi}, bsum);\n\
-                                     }}\n\
-                                     acc = fma(sc, bsum, acc);\n\
-                                 }}\n\
-                                 float v = acc * pc.gs2 * pc.out_mul;\n\
+                                 else y_g[row * seg_n + col] = val;"
+                    );
+                }
+                OutputFusion::LmHead => {
+                    let _ = writeln!(
+                        out,
+                        "        float v = acc * pc.gs2 * pc.out_mul;\n\
                                  if (pc.softcap > 0.0) v = pc.softcap * tanh(v / pc.softcap);\n\
-                                 logits[row * pc.vocab + col] = v;\n\
-                             }}\n\
-                         }}"
-                );
+                                 logits[row * pc.vocab + col] = v;"
+                    );
+                }
             }
+            let _ = writeln!(out, "    }}");
         }
         let _ = writeln!(out, "}}");
         return Some([
