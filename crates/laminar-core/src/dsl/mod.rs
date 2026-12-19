@@ -48,6 +48,7 @@ mod lower_tiled_gemm_cuda_nvfp4;
 pub mod lower_tiled_gemm_metal;
 mod lower_tiled_gemm_metal_nvfp4;
 pub mod lower_to_block_ir;
+mod lower_to_block_ir_phase2b;
 pub mod lower_utility_cuda;
 pub mod lower_utility_metal;
 pub mod lower_vulkan;
@@ -127,7 +128,7 @@ pub use lower_level_zero::{
 pub use lower_metal::emit_metal_bundle;
 pub use lower_to_block_ir::{
     BLOCK_IR_CANONICAL_KERNEL_NAMES, BLOCK_IR_PHASE1_KERNEL_NAMES, BLOCK_IR_PHASE2A_KERNEL_NAMES,
-    apply_schedule_transforms, try_lower_to_block_ir,
+    BLOCK_IR_PHASE2B_KERNEL_NAMES, apply_schedule_transforms, try_lower_to_block_ir,
 };
 pub use lowered_verifier::{
     LoweredBackend, LoweredHazard, LoweredHazardKind, LoweredVerificationReport,

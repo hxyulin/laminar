@@ -15,9 +15,7 @@
 use std::fmt::Write as _;
 
 use crate::dsl::{
-    attention_ir::{
-        AttentionBatchMode, AttentionOp, AttentionSpec, OutputGateKind, PosEncKind, QkNormKind,
-    },
+    attention_ir::{AttentionBatchMode, AttentionOp, AttentionSpec},
     spec::{KernelProgram, QuantEncoding},
     tile_ir::TileParam,
 };
@@ -301,22 +299,6 @@ pub fn emit_attention_metal_prelude(out: &mut String) {
     out.push_str(ATTENTION_METAL_PRELUDE);
 }
 
-fn kv_decode_metal(enc: QuantEncoding, expr: &str) -> String {
-    match enc {
-        QuantEncoding::Fp8E4m3 => format!("::e4m3_to_f32({expr})"),
-        _ => format!("float({expr})"),
-    }
-}
-
-fn kv_encode_metal(enc: QuantEncoding, expr: &str) -> String {
-    match enc {
-        QuantEncoding::Bf16 => format!("bfloat({expr})"),
-        QuantEncoding::F16 => format!("half({expr})"),
-        QuantEncoding::Fp8E4m3 => format!("::f32_to_fp8_e4m3_bits({expr})"),
-        _ => expr.to_owned(),
-    }
-}
-
 /// Lowers an [`AttentionSpec`] into an Apple Silicon Metal `kernel void` function.
 ///
 /// Returns the default threadgroup dispatch grid `[gx, gy, gz]`.
@@ -397,180 +379,22 @@ pub fn emit_attention_desc_metal(
 
     match spec.op {
         AttentionOp::QkNormKvAppend => {
-            if spec.params.is_empty()
-                && spec.qk_norm == QkNormKind::Weightless
-                && (spec.kv_enc == QuantEncoding::Nvfp4
-                    || (spec.kv_enc == QuantEncoding::Bf16
-                        && matches!(spec.pos_enc, PosEncKind::RopeHalfSplit | PosEncKind::None)))
-            {
-                unreachable!("lowered by BlockIr Phase 2A");
-            }
-
-            // Generalized path for F16/FP8 KV, Standard/OnePlusW QK-norm, or Interleaved RoPE.
-            let row_lim = if is_batched { "p.batch" } else { "p.n_toks" };
-            let pos_expr = if is_batched {
-                "pos_ids[row]"
-            } else {
-                "p.pos0 + row"
-            };
-            let slot_base = if is_batched {
-                "ulong(row) * ulong(p.slot_kv_stride)"
-            } else {
-                "0ul"
-            };
-            let idx0 = match spec.pos_enc {
-                PosEncKind::RopeInterleaved => "2u * tid",
-                PosEncKind::RopeHalfSplit | PosEncKind::None => "tid",
-            };
-            let idx1 = match spec.pos_enc {
-                PosEncKind::RopeInterleaved => "2u * tid + 1u",
-                PosEncKind::RopeHalfSplit | PosEncKind::None => "tid + half_d",
-            };
-            let norm_block = match spec.qk_norm {
-                QkNormKind::None => String::new(),
-                QkNormKind::Weightless => "    float ss = simd_sum(x0 * x0 + x1 * x1);\n\
-                     if ((tid & 31u) == 0u) s_sg[tid >> 5u] = ss;\n\
-                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
-                     float inv = rsqrt((s_sg[0] + s_sg[1]) / float(p.head_dim) + p.eps);\n\
-                     x0 *= inv; x1 *= inv;\n"
-                    .to_owned(),
-                QkNormKind::Standard => "    float ss = simd_sum(x0 * x0 + x1 * x1);\n\
-                     if ((tid & 31u) == 0u) s_sg[tid >> 5u] = ss;\n\
-                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
-                     float inv = rsqrt((s_sg[0] + s_sg[1]) / float(p.head_dim) + p.eps);\n\
-                     device const bfloat* nw = is_q ? q_norm_w : k_norm_w;\n\
-                     x0 *= inv * float(nw[i0]); x1 *= inv * float(nw[i1]);\n"
-                    .to_owned(),
-                QkNormKind::OnePlusW => "    float ss = simd_sum(x0 * x0 + x1 * x1);\n\
-                     if ((tid & 31u) == 0u) s_sg[tid >> 5u] = ss;\n\
-                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
-                     float inv = rsqrt((s_sg[0] + s_sg[1]) / float(p.head_dim) + p.eps);\n\
-                     device const bfloat* nw = is_q ? q_norm_w : k_norm_w;\n\
-                     x0 *= inv * (1.0f + float(nw[i0])); x1 *= inv * (1.0f + float(nw[i1]));\n"
-                    .to_owned(),
-            };
-            let key_enc0 = kv_encode_metal(spec.kv_enc, "x0");
-            let key_enc1 = kv_encode_metal(spec.kv_enc, "x1");
-            let val_enc0 = kv_encode_metal(spec.kv_enc, "float(v[v_off + i0])");
-            let val_enc1 = kv_encode_metal(spec.kv_enc, "float(v[v_off + i1])");
-            let _ = writeln!(
-                out,
-                "    uint h_idx = tgid.x;\n\
-                     uint row = tgid.y;\n\
-                     uint half_d = p.head_dim >> 1u;\n\
-                     if (row >= {row_lim} || h_idx >= p.n_q + p.n_kv) return;\n\
-                     bool active = (tid < half_d);\n\
-                     threadgroup float s_sg[2];\n\
-                     bool is_q = (h_idx < p.n_q);\n\
-                     uint h = is_q ? h_idx : (h_idx - p.n_q);\n\
-                     device bfloat* vec = is_q\n\
-                         ? (q + (ulong(row) * ulong(p.n_q) + ulong(h)) * ulong(p.head_dim))\n\
-                         : (k + (ulong(row) * ulong(p.n_kv) + ulong(h)) * ulong(p.head_dim));\n\
-                     uint i0 = {idx0}, i1 = {idx1};\n\
-                     float x0 = active ? float(vec[i0]) : 0.0f;\n\
-                     float x1 = active ? float(vec[i1]) : 0.0f;\n\
-                 {norm_block}\
-                     if (!active) return;\n\
-                     uint pos = {pos_expr};\n\
-                     if (p.use_rope != 0u) {{\n\
-                         float freq = float(pos) / pow(p.rope_theta, float(2u * tid) / float(p.head_dim));\n\
-                         float cs = cos(freq), sn = sin(freq);\n\
-                         float r0 = x0 * cs - x1 * sn;\n\
-                         float r1 = x1 * cs + x0 * sn;\n\
-                         x0 = r0; x1 = r1;\n\
-                     }}\n\
-                     vec[i0] = bfloat(x0);\n\
-                     vec[i1] = bfloat(x1);\n\
-                     if (!is_q) {{\n\
-                         uint slot = (p.is_ring != 0u) ? (pos % p.kv_cap) : pos;\n\
-                         ulong dst_off = {slot_base} + (ulong(slot) * ulong(p.n_kv) + ulong(h)) * ulong(p.head_dim);\n\
-                         ulong v_off = (ulong(row) * ulong(p.n_kv) + ulong(h)) * ulong(p.head_dim);\n\
-                         kv_k[dst_off + i0] = {key_enc0};\n\
-                         kv_k[dst_off + i1] = {key_enc1};\n\
-                         kv_v[dst_off + i0] = {val_enc0};\n\
-                         kv_v[dst_off + i1] = {val_enc1};\n\
-                     }}\n\
-                 }}"
-            );
-            [(spec.num_q_heads + spec.num_kv_heads) as u32, 1, 1]
+            unreachable!("AttentionOp::QkNormKvAppend is lowered by BlockIr Phase 2A/2B")
         }
 
         AttentionOp::GqaAttn => {
-            if spec.kv_enc == QuantEncoding::Bf16 && !is_batched {
-                // Exact Apple Metal 4.0 NA FlashAttention (BKV=128 + OOB-safe sTail partial/ring-wrap) + MSL 3.1 simdgroup_matrix fallback.
-                out.push_str(METAL_GQA_ATTN_BF16_SINGLE_BODY);
-                return [spec.num_kv_heads as u32, 1, 1];
-            }
-            if spec.kv_enc == QuantEncoding::Bf16 && is_batched {
+            assert_eq!(
+                spec.kv_enc,
+                QuantEncoding::Bf16,
+                "F16/FP8 GqaAttn is lowered by BlockIr Phase 2B"
+            );
+            if is_batched {
                 // Exact batched 4-SG x 8-Q-head SIMD GQA attention.
                 out.push_str(METAL_GQA_ATTN_BF16_BATCHED_BODY);
-                return [spec.num_kv_heads as u32, 1, 1];
+            } else {
+                // Exact Apple Metal 4.0 NA FlashAttention (BKV=128 + OOB-safe sTail partial/ring-wrap) + MSL 3.1 simdgroup_matrix fallback.
+                out.push_str(METAL_GQA_ATTN_BF16_SINGLE_BODY);
             }
-
-            // Generalized F16 / FP8_E4M3 GQA attention path.
-            let row_lim = if is_batched { "p.batch" } else { "p.n_toks" };
-            let pos_expr = if is_batched {
-                "pos_ids[row]"
-            } else {
-                "p.pos0 + row"
-            };
-            let slot_off = if is_batched {
-                "ulong(row) * ulong(p.slot_kv_stride)"
-            } else {
-                "0ul"
-            };
-            let dec_k = kv_decode_metal(spec.kv_enc, "kv_k[kv_base + ulong(d)]");
-            let dec_v = kv_decode_metal(spec.kv_enc, "kv_v[kv_base + ulong(d)]");
-            let gate_expr = if spec.output_gate == OutputGateKind::SigmoidGate {
-                "if (p.use_gate != 0u) res *= ::sigmoid_f32(float(gate[q_base + ulong(d)]));"
-            } else {
-                "(void)gate;"
-            };
-            let _ = writeln!(
-                out,
-                "    uint kvh = tgid.x;\n\
-                     uint row = tgid.y;\n\
-                     if (kvh >= p.n_kv || row >= {row_lim}) return;\n\
-                     uint gqa = p.n_q / p.n_kv;\n\
-                     uint qh0 = kvh * gqa;\n\
-                     uint q_pos = {pos_expr};\n\
-                     uint start_pos = (p.window > 0u && q_pos + 1u > p.window) ? (q_pos + 1u - p.window) : 0u;\n\
-                     uint end_pos = q_pos + 1u;\n\
-                     ulong slot_base = {slot_off};\n\
-                     for (uint r = sg; r < gqa; r += 4u) {{\n\
-                         uint qh = qh0 + r;\n\
-                         ulong q_base = (ulong(row) * ulong(p.n_q) + ulong(qh)) * ulong(p.head_dim);\n\
-                         float m_run = -1e30f, l_run = 0.0f;\n\
-                         float o_acc[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};\n\
-                         for (uint p_idx = start_pos; p_idx < end_pos; ++p_idx) {{\n\
-                             uint slot = (p.is_ring != 0u) ? (p_idx % p.kv_cap) : p_idx;\n\
-                             ulong kv_base = slot_base + (ulong(slot) * ulong(p.n_kv) + ulong(kvh)) * ulong(p.head_dim);\n\
-                             float dot_v = 0.0f;\n\
-                             for (uint d = lane; d < p.head_dim; d += 32u) {{\n\
-                                 dot_v = fma(float(q[q_base + ulong(d)]) * p.scale, {dec_k}, dot_v);\n\
-                             }}\n\
-                             float sc = simd_sum(dot_v);\n\
-                             float m_new = max(m_run, sc);\n\
-                             float alpha = exp(m_run - m_new);\n\
-                             float pw = exp(sc - m_new);\n\
-                             for (uint j = 0u; j < 4u; ++j) {{\n\
-                                 uint d = lane + j * 32u;\n\
-                                 if (d < p.head_dim) o_acc[j] = fma(pw, {dec_v}, o_acc[j] * alpha);\n\
-                             }}\n\
-                             l_run = fma(l_run, alpha, pw);\n\
-                             m_run = m_new;\n\
-                         }}\n\
-                         for (uint j = 0u; j < 4u; ++j) {{\n\
-                             uint d = lane + j * 32u;\n\
-                             if (d < p.head_dim) {{\n\
-                                 float res = (l_run > 0.0f) ? (o_acc[j] / l_run) : 0.0f;\n\
-                                 {gate_expr}\n\
-                                 out_y[q_base + ulong(d)] = bfloat(res);\n\
-                             }}\n\
-                         }}\n\
-                     }}\n\
-                 }}"
-            );
             [spec.num_kv_heads as u32, 1, 1]
         }
 
@@ -599,142 +423,37 @@ pub fn emit_attention_desc_metal(
                 return [spec.num_kv_heads as u32, 1, spec.num_splits as u32];
             }
 
-            if spec.kv_enc == QuantEncoding::Bf16 {
-                if is_batched {
-                    let _ = writeln!(
-                        out,
-                        "    uint kvh = tgid.x;\n\
-                             uint b = tgid.y;\n\
-                             uint sp = tgid.z;\n\
-                             if (kvh >= p.n_kv || b >= p.batch || sp >= p.n_splits) return;\n\
-                             ulong slot_base = ulong(b) * ulong(p.slot_kv_stride);\n\
-                             laminar_attn_metal::gqa_attn_bf16_splitk_4sg_impl(\n\
-                                 q, kv_k + slot_base, kv_v + slot_base, part_o, part_ml,\n\
-                                 kvh, b, pos_ids[b], sp, sg, lane,\n\
-                                 p.n_q, p.n_kv, p.scale, p.window, p.kv_cap, p.is_ring, p.n_splits\n\
-                             );\n\
-                         }}"
-                    );
-                } else {
-                    // Exact Metal 4.0 NA Split-K (BKV=64 + OOB-safe sTail) + zero-TG-mem 4-SG u4 fallback.
-                    out.push_str(METAL_GQA_SPLITK_BF16_SINGLE_BODY);
-                }
-                return [spec.num_kv_heads as u32, 1, spec.num_splits as u32];
-            }
-
-            // Generalized F16 / FP8_E4M3 Split-K path.
-            let row_lim = if is_batched { "p.batch" } else { "p.n_toks" };
-            let pos_expr = if is_batched {
-                "pos_ids[row]"
-            } else {
-                "p.pos0 + row"
-            };
-            let slot_off = if is_batched {
-                "ulong(row) * ulong(p.slot_kv_stride)"
-            } else {
-                "0ul"
-            };
-            let dec_k = kv_decode_metal(spec.kv_enc, "kv_k[kv_off + ulong(j)]");
-            let dec_v = kv_decode_metal(spec.kv_enc, "kv_v[kv_off + ulong(j)]");
-            let _ = writeln!(
-                out,
-                "    uint kvh = tgid.x;\n\
-                     uint row = tgid.y;\n\
-                     uint sp = tgid.z;\n\
-                     if (kvh >= p.n_kv || row >= {row_lim} || sp >= p.n_splits) return;\n\
-                     uint gqa = p.n_q / p.n_kv;\n\
-                     uint qh0 = kvh * gqa;\n\
-                     uint q_pos = {pos_expr};\n\
-                     uint start_pos = (p.window > 0u && q_pos + 1u > p.window) ? (q_pos + 1u - p.window) : 0u;\n\
-                     uint end_pos = q_pos + 1u;\n\
-                     uint kv_len = end_pos - start_pos;\n\
-                     uint chunk = (kv_len + p.n_splits - 1u) / p.n_splits;\n\
-                     uint s_start = start_pos + sp * chunk;\n\
-                     uint s_end = min(end_pos, s_start + chunk);\n\
-                     ulong slot_base = {slot_off};\n\
-                     for (uint r = sg; r < gqa; r += 4u) {{\n\
-                         uint qh = qh0 + r;\n\
-                         ulong q_off = (ulong(row) * ulong(p.n_q) + ulong(qh)) * ulong(p.head_dim) + ulong(lane) * 4ul;\n\
-                         float qv[4];\n\
-                         for (uint j = 0u; j < 4u; ++j) qv[j] = float(q[q_off + ulong(j)]) * p.scale;\n\
-                         float m_run = -1e30f, l_run = 0.0f;\n\
-                         float o_run[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};\n\
-                         for (uint p_idx = s_start; p_idx < s_end; ++p_idx) {{\n\
-                             uint slot = (p.is_ring != 0u) ? (p_idx % p.kv_cap) : p_idx;\n\
-                             ulong kv_off = slot_base + (ulong(slot) * ulong(p.n_kv) + ulong(kvh)) * ulong(p.head_dim) + ulong(lane) * 4ul;\n\
-                             float dot_loc = 0.0f;\n\
-                             for (uint j = 0u; j < 4u; ++j) dot_loc = fma(qv[j], {dec_k}, dot_loc);\n\
-                             float sc = simd_sum(dot_loc);\n\
-                             float m_new = max(m_run, sc);\n\
-                             float alpha = exp(m_run - m_new);\n\
-                             float pw = exp(sc - m_new);\n\
-                             for (uint j = 0u; j < 4u; ++j) o_run[j] = fma({dec_v}, pw, o_run[j] * alpha);\n\
-                             l_run = fma(l_run, alpha, pw);\n\
-                             m_run = m_new;\n\
-                         }}\n\
-                         ulong slot_out = (ulong(row) * ulong(p.n_q) + ulong(qh)) * ulong(p.n_splits) + ulong(sp);\n\
-                         for (uint j = 0u; j < 4u; ++j) part_o[slot_out * ulong(p.head_dim) + ulong(lane) * 4ul + ulong(j)] = o_run[j];\n\
-                         if (lane == 0u) {{\n\
-                             part_ml[slot_out * 2ul] = (l_run > 0.0f) ? m_run : -1e30f;\n\
-                             part_ml[slot_out * 2ul + 1ul] = l_run;\n\
-                         }}\n\
-                     }}\n\
-                 }}"
+            assert_eq!(
+                spec.kv_enc,
+                QuantEncoding::Bf16,
+                "F16/FP8 GqaSplitk is lowered by BlockIr Phase 2B"
             );
+            if is_batched {
+                let _ = writeln!(
+                    out,
+                    "    uint kvh = tgid.x;\n\
+                         uint b = tgid.y;\n\
+                         uint sp = tgid.z;\n\
+                         if (kvh >= p.n_kv || b >= p.batch || sp >= p.n_splits) return;\n\
+                         ulong slot_base = ulong(b) * ulong(p.slot_kv_stride);\n\
+                         laminar_attn_metal::gqa_attn_bf16_splitk_4sg_impl(\n\
+                             q, kv_k + slot_base, kv_v + slot_base, part_o, part_ml,\n\
+                             kvh, b, pos_ids[b], sp, sg, lane,\n\
+                             p.n_q, p.n_kv, p.scale, p.window, p.kv_cap, p.is_ring, p.n_splits\n\
+                         );\n\
+                     }}"
+                );
+            } else {
+                // Exact Metal 4.0 NA Split-K (BKV=64 + OOB-safe sTail) + zero-TG-mem 4-SG u4 fallback.
+                out.push_str(METAL_GQA_SPLITK_BF16_SINGLE_BODY);
+            }
             [spec.num_kv_heads as u32, 1, spec.num_splits as u32]
         }
 
         AttentionOp::SplitkReduce => unreachable!("lowered by BlockIr Phase 2A"),
 
         AttentionOp::DsaKvAppend => {
-            if spec.kv_enc == QuantEncoding::Nvfp4 {
-                let _ = writeln!(
-                    out,
-                    "    uint tok = tgid.x;\n\
-                         uint is_v = tgid.y;\n\
-                         if (tok >= p.num_tokens) return;\n\
-                         ulong src_off = ulong(tok) * ulong(p.qkv_stride)\n\
-                             + ulong((is_v == 0u) ? p.k_offset : p.v_offset)\n\
-                             + ulong(lane) * 8ul;\n\
-                         bfloat4 x0 = *(device const bfloat4*)(qkv + src_off);\n\
-                         bfloat4 x1 = *(device const bfloat4*)(qkv + src_off + 4ul);\n\
-                         float vals[8] = {{\n\
-                             float(x0.x), float(x0.y), float(x0.z), float(x0.w),\n\
-                             float(x1.x), float(x1.y), float(x1.z), float(x1.w)\n\
-                         }};\n\
-                         float am = 0.0f;\n\
-                         for (int i = 0; i < 8; ++i) am = fmax(am, fabs(vals[i]));\n\
-                         am = fmax(am, simd_shuffle_xor(am, 1));\n\
-                         half sc_h = half(am * (1.0f / 6.0f));\n\
-                         float sc = float(sc_h);\n\
-                         float inv_sc = (sc > 1e-12f) ? (1.0f / sc) : 0.0f;\n\
-                         uchar4 packed;\n\
-                         packed.x = ::f32_to_e2m1_nibble(vals[0] * inv_sc) | (::f32_to_e2m1_nibble(vals[1] * inv_sc) << 4u);\n\
-                         packed.y = ::f32_to_e2m1_nibble(vals[2] * inv_sc) | (::f32_to_e2m1_nibble(vals[3] * inv_sc) << 4u);\n\
-                         packed.z = ::f32_to_e2m1_nibble(vals[4] * inv_sc) | (::f32_to_e2m1_nibble(vals[5] * inv_sc) << 4u);\n\
-                         packed.w = ::f32_to_e2m1_nibble(vals[6] * inv_sc) | (::f32_to_e2m1_nibble(vals[7] * inv_sc) << 4u);\n\
-                         ulong pos = ulong(p.start_pos + tok);\n\
-                         device uchar* dst_q = (is_v == 0u) ? k_q : v_q;\n\
-                         device half* dst_s = (is_v == 0u) ? k_s : v_s;\n\
-                         *(device uchar4*)(dst_q + pos * 128ul + ulong(lane) * 4ul) = packed;\n\
-                         if ((lane & 1u) == 0u) dst_s[pos * 16ul + (lane >> 1u)] = sc_h;\n\
-                     }}"
-                );
-                [1, 2, 1]
-            } else {
-                let _ = writeln!(
-                    out,
-                    "    uint d = tgid.x * 256u + tid;\n\
-                         uint t = tgid.y;\n\
-                         if (d >= p.head_dim || t >= p.num_tokens) return;\n\
-                         ulong src = ulong(t) * ulong(p.qkv_stride);\n\
-                         ulong dst = ulong(p.start_pos + t) * ulong(p.head_dim) + ulong(d);\n\
-                         k_cache[dst] = qkv[src + p.k_offset + d];\n\
-                         v_cache[dst] = qkv[src + p.v_offset + d];\n\
-                     }}"
-                );
-                [(spec.head_dim as u32).div_ceil(256).max(1), 1, 1]
-            }
+            unreachable!("AttentionOp::DsaKvAppend is lowered by BlockIr Phase 2B")
         }
 
         AttentionOp::MqaAttn => {
@@ -832,50 +551,7 @@ pub fn emit_attention_desc_metal(
             [spec.num_q_heads as u32, 1, 1]
         }
         AttentionOp::DflashQkNormKvAppend => {
-            let _ = writeln!(
-                out,
-                "    uint h_idx = tgid.x;\n\
-                     uint t = tgid.y;\n\
-                     uint half_d = p.head_dim >> 1u;\n\
-                     if (t >= p.n_toks) return;\n\
-                     bool is_q = (p.do_q != 0u) && (h_idx < p.n_q);\n\
-                     if (!is_q && ((p.do_q != 0u) ? (h_idx >= p.n_q + p.n_kv) : (h_idx >= p.n_kv))) return;\n\
-                     bool active = (tid < half_d);\n\
-                     uint h = is_q ? h_idx : ((p.do_q != 0u) ? (h_idx - p.n_q) : h_idx);\n\
-                     device bfloat* vec = is_q\n\
-                         ? (q + (ulong(t) * ulong(p.n_q) + ulong(h)) * ulong(p.head_dim))\n\
-                         : (k + (ulong(t) * ulong(p.n_kv) + ulong(h)) * ulong(p.head_dim));\n\
-                     device const bfloat* nw = is_q ? q_norm_w : k_norm_w;\n\
-                     float x0 = active ? float(vec[tid]) : 0.0f;\n\
-                     float x1 = active ? float(vec[tid + half_d]) : 0.0f;\n\
-                     threadgroup float s_sg[2];\n\
-                     float ss = simd_sum(x0 * x0 + x1 * x1);\n\
-                     if ((tid & 31u) == 0u) s_sg[tid >> 5u] = ss;\n\
-                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
-                     if (!active) return;\n\
-                     float inv = rsqrt((s_sg[0] + s_sg[1]) / float(p.head_dim) + p.eps);\n\
-                     x0 = x0 * inv * float(nw[tid]);\n\
-                     x1 = x1 * inv * float(nw[tid + half_d]);\n\
-                     float pos = float(p.pos0 + t);\n\
-                     float freq = pos / pow(p.rope_theta, float(2u * tid) / float(p.head_dim));\n\
-                     float cs = cos(freq);\n\
-                     float sn = sin(freq);\n\
-                     float r0 = x0 * cs - x1 * sn;\n\
-                     float r1 = x1 * cs + x0 * sn;\n\
-                     vec[tid] = bfloat(r0);\n\
-                     vec[tid + half_d] = bfloat(r1);\n\
-                     if (!is_q && p.write_kv != 0u) {{\n\
-                         uint slot = (p.pos0 + t) % p.kv_cap;\n\
-                         ulong dst_off = (ulong(slot) * ulong(p.n_kv) + ulong(h)) * ulong(p.head_dim);\n\
-                         ulong v_off = (ulong(t) * ulong(p.n_kv) + ulong(h)) * ulong(p.head_dim);\n\
-                         kv_k[dst_off + tid] = bfloat(r0);\n\
-                         kv_k[dst_off + tid + half_d] = bfloat(r1);\n\
-                         kv_v[dst_off + tid] = v[v_off + tid];\n\
-                         kv_v[dst_off + tid + half_d] = v[v_off + tid + half_d];\n\
-                     }}\n\
-                 }}"
-            );
-            [(spec.num_q_heads + spec.num_kv_heads) as u32, 1, 1]
+            unreachable!("AttentionOp::DflashQkNormKvAppend is lowered by BlockIr Phase 2B")
         }
         AttentionOp::DflashBlockAttn => {
             let _ = writeln!(
@@ -970,33 +646,7 @@ pub fn emit_attention_desc_metal(
             [512, 1, 1]
         }
         AttentionOp::DsaIdxKNormAppend => {
-            let _ = writeln!(
-                out,
-                "    uint row = tgid.x;\n\
-                     if (row >= p.num_tokens) return;\n\
-                     threadgroup float s_sum[4];\n\
-                     float xv = float(kw[ulong(row) * ulong(p.kw_stride) + tid]);\n\
-                     float ws = simd_sum(xv);\n\
-                     if (lane == 0u) s_sum[sg] = ws;\n\
-                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
-                     float m = (s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3]) * (1.0f / 128.0f);\n\
-                     float d = xv - m;\n\
-                     float wsq = simd_sum(d * d);\n\
-                     if (lane == 0u) s_sum[sg] = wsq;\n\
-                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
-                     float inv_std = rsqrt((s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3]) * (1.0f / 128.0f) + p.eps);\n\
-                     float y = fma(d * inv_std, float(k_norm_w[tid]), float(k_norm_b[tid]));\n\
-                     float amax = simd_max(fabs(y));\n\
-                     half sc_h = half(max(amax * (1.0f / 7.0f), 1e-12f));\n\
-                     float sc = float(sc_h);\n\
-                     ulong dst_pos = ulong(p.start_pos) + ulong(row);\n\
-                     if (lane == 0u) idx_k_s[dst_pos * 4ul + sg] = sc_h;\n\
-                     uint q_u = uint(clamp(rint(y / sc), -7.0f, 7.0f) + 8.0f);\n\
-                     uint peer = simd_shuffle_xor(q_u, 1u);\n\
-                     if ((tid & 1u) == 0u) idx_k_q[dst_pos * 64ul + (tid >> 1u)] = uchar((q_u & 0xfu) | ((peer & 0xfu) << 4u));\n\
-                 }}"
-            );
-            [1, 1, 1]
+            unreachable!("AttentionOp::DsaIdxKNormAppend is lowered by BlockIr Phase 2B")
         }
         AttentionOp::DsaIndexerTopk => {
             let _ = writeln!(

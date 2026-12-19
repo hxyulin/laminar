@@ -24,7 +24,7 @@ use std::collections::BTreeSet;
 
 use crate::dsl::{
     abi::{KernelAbi, KernelAbiParam},
-    attention_ir::{AttentionBatchMode, AttentionOp, PosEncKind, QkNormKind},
+    attention_ir::{AttentionBatchMode, AttentionOp, QkNormKind},
     block_ir::{
         AlignProof, AsyncCopyOp, BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel,
         BlockQuantAccess, BlockReduceOp, BlockStmt, BlockType, BlockUnaryOp, CodecConvertOp,
@@ -70,8 +70,17 @@ pub const BLOCK_IR_PHASE2A_KERNEL_NAMES: [&str; 5] = [
     "laminar_qk_norm_kv_append_nvfp4_batched",
 ];
 
-/// All 20 canonical `stdlib/core_ops.lam` kernels lowered end-to-end through `BlockIr` (Phase 1 + Phase 2A + Wave L1).
-pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: [&str; 20] = [
+/// Canonical Attention & TiledGemm kernel names added to `BlockIr` in Phase 2B (2 canonical
+/// `core_ops.lam` kernels; plus 9 `mistral5.lam` SIMT kernels and all generalized F16/FP8
+/// `QkNormKvAppend` / `GqaAttn` / `GqaSplitk` descriptors).
+pub const BLOCK_IR_PHASE2B_KERNEL_NAMES: [&str; 2] = [
+    "laminar_dflash_qk_norm_rope_kv_append",
+    "laminar_gemm_bf16_small_n",
+];
+
+/// All 22 canonical `stdlib/core_ops.lam` kernels lowered end-to-end through `BlockIr`
+/// (Phase 1 + Phase 2A + Wave L1 + Phase 2B).
+pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: [&str; 22] = [
     "laminar_rmsnorm_bf16",
     "laminar_post_norm_add_rmsnorm_bf16",
     "laminar_swiglu_bf16",
@@ -81,10 +90,12 @@ pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: [&str; 20] = [
     "laminar_argmax_f32",
     "laminar_quant_act_nvfp4",
     "laminar_quant_act_fp8_e4m3",
+    "laminar_gemm_bf16_small_n",
     "laminar_dflash_conv_apply",
     "laminar_dflash_pack_taps",
     "laminar_dflash_selector_score",
     "laminar_dflash_topk_vocab",
+    "laminar_dflash_qk_norm_rope_kv_append",
     "laminar_moe_router_sigmoid_bias_topk",
     "laminar_moe_router_softmax_topk",
     "laminar_gqa_attn_splitk_reduce",
@@ -102,6 +113,10 @@ pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: [&str; 20] = [
 /// # Errors
 /// Returns `Some(Err(..))` if a Phase 1 kernel fails any of the four `BlockIr` verification
 /// passes.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Dispatches all Phase 1, Phase 2A, Wave L1, and Phase 2B declarative kernels onto BlockIr."
+)]
 #[must_use]
 pub fn try_lower_to_block_ir(
     program: &KernelProgram,
@@ -165,18 +180,6 @@ pub fn try_lower_to_block_ir(
                 build_gqa_attn_splitk_reduce(sym, abi, launch)
             }
             AttentionOp::QkNormKvAppend
-                if a.kv_enc == QuantEncoding::Bf16
-                    && a.qk_norm == QkNormKind::Weightless
-                    && matches!(a.pos_enc, PosEncKind::RopeHalfSplit | PosEncKind::None) =>
-            {
-                build_qk_norm_rope_kv_append_bf16(
-                    sym,
-                    abi,
-                    launch,
-                    a.batch_mode == AttentionBatchMode::BatchedIndirect,
-                )
-            }
-            AttentionOp::QkNormKvAppend
                 if a.kv_enc == QuantEncoding::Nvfp4 && a.qk_norm == QkNormKind::Weightless =>
             {
                 build_qk_norm_kv_append_nvfp4(
@@ -186,8 +189,46 @@ pub fn try_lower_to_block_ir(
                     a.batch_mode == AttentionBatchMode::BatchedIndirect,
                 )
             }
+            AttentionOp::QkNormKvAppend
+                if matches!(
+                    a.kv_enc,
+                    QuantEncoding::Bf16 | QuantEncoding::F16 | QuantEncoding::Fp8E4m3
+                ) =>
+            {
+                super::lower_to_block_ir_phase2b::build_qk_norm_kv_append_general(
+                    sym, abi, launch, a,
+                )
+            }
+            AttentionOp::DflashQkNormKvAppend => {
+                super::lower_to_block_ir_phase2b::build_dflash_qk_norm_kv_append(sym, abi, launch)
+            }
+            AttentionOp::DsaKvAppend => {
+                super::lower_to_block_ir_phase2b::build_dsa_kv_append(sym, abi, launch, a.kv_enc)
+            }
+            AttentionOp::DsaIdxKNormAppend => {
+                super::lower_to_block_ir_phase2b::build_dsa_idx_k_norm_append(sym, abi, launch)
+            }
+            AttentionOp::GqaAttn
+                if matches!(a.kv_enc, QuantEncoding::F16 | QuantEncoding::Fp8E4m3) =>
+            {
+                super::lower_to_block_ir_phase2b::build_gqa_attn_f16_fp8(sym, abi, launch, a)
+            }
+            AttentionOp::GqaSplitk
+                if matches!(a.kv_enc, QuantEncoding::F16 | QuantEncoding::Fp8E4m3) =>
+            {
+                super::lower_to_block_ir_phase2b::build_gqa_splitk_f16_fp8(sym, abi, launch, a)
+            }
             _ => return None,
         },
+        KernelBody::TiledGemmDesc(g) if g.extra_params.is_empty() && g.epilogue.is_none() => {
+            if g.is_u32_bf16() && g.bm <= 4 && g.bn <= 8 {
+                super::lower_to_block_ir_phase2b::build_gemm_bf16_small_n(sym, abi, launch)
+            } else if g.is_strided_io() && g.bm <= 8 {
+                super::lower_to_block_ir_phase2b::build_strided_io_gemv(sym, abi, launch, g)
+            } else {
+                return None;
+            }
+        }
         _ => return None,
     };
 
@@ -935,8 +976,34 @@ fn launch_from_program(program: &KernelProgram) -> LaunchGeometry {
         KernelBody::AttentionDesc(a) if a.op == AttentionOp::SplitkReduce => {
             [a.num_q_heads as u32, 1, 1]
         }
-        KernelBody::AttentionDesc(a) if a.op == AttentionOp::QkNormKvAppend => {
+        KernelBody::AttentionDesc(a)
+            if matches!(
+                a.op,
+                AttentionOp::QkNormKvAppend | AttentionOp::DflashQkNormKvAppend
+            ) =>
+        {
             [(a.num_q_heads + a.num_kv_heads) as u32, 1, 1]
+        }
+        KernelBody::AttentionDesc(a) if a.op == AttentionOp::DsaKvAppend => {
+            if a.kv_enc == QuantEncoding::Nvfp4 {
+                [1, 2, 1]
+            } else {
+                [(a.head_dim as u32).div_ceil(256).max(1), 1, 1]
+            }
+        }
+        KernelBody::AttentionDesc(a) if a.op == AttentionOp::GqaAttn => {
+            [a.num_kv_heads as u32, 1, 1]
+        }
+        KernelBody::AttentionDesc(a) if a.op == AttentionOp::GqaSplitk => {
+            [a.num_kv_heads as u32, 1, a.num_splits as u32]
+        }
+        KernelBody::TiledGemmDesc(g) if g.is_u32_bf16() && g.bm <= 4 && g.bn <= 8 => [
+            u32::try_from(g.n.div_ceil(4)).unwrap_or(1).max(1),
+            u32::try_from(g.m.div_ceil(2)).unwrap_or(1).max(1),
+            1,
+        ],
+        KernelBody::TiledGemmDesc(g) if g.is_strided_io() && g.bm <= 8 => {
+            [u32::try_from(g.n.div_ceil(4)).unwrap_or(1).max(1), 1, 1]
         }
         _ => [1, 1, 1],
     };
@@ -4678,605 +4745,6 @@ fn build_gqa_attn_splitk_reduce(name: &str, abi: KernelAbi, launch: LaunchGeomet
 }
 
 // ============================================================================
-// 16 & 17. laminar_qk_norm_rope_kv_append_bf16{,_batched} (Phase 2A)
-// ============================================================================
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "Encodes weightless QK-RMSNorm + half-split RoPE + BF16 KV ring/linear append (single & batched) in BlockIr."
-)]
-fn build_qk_norm_rope_kv_append_bf16(
-    name: &str,
-    abi: KernelAbi,
-    launch: LaunchGeometry,
-    batched: bool,
-) -> BlockKernel {
-    let threads = launch.block_dim[0];
-    let tid = BlockExpr::Builtin(BlockBuiltin::ThreadIdxX);
-    let bdim = BlockExpr::Builtin(BlockBuiltin::BlockDimX);
-    let count_var = if batched { "batch" } else { "n_toks" };
-
-    let pos_expr = if batched {
-        BlockExpr::load_global(
-            "pos_ids",
-            ScalarType::U32,
-            BlockExpr::var("row").cast(ScalarType::U64),
-        )
-    } else {
-        BlockExpr::var("pos0").bin(BlockBinaryOp::Add, BlockExpr::var("row"))
-    };
-
-    let slot_base_expr = if batched {
-        BlockExpr::var("row").cast(ScalarType::U64).bin(
-            BlockBinaryOp::Mul,
-            BlockExpr::var("slot_kv_stride").cast(ScalarType::U64),
-        )
-    } else {
-        BlockExpr::u64_lit(0)
-    };
-
-    let make_rope_body = |x0_var: &str, x1_var: &str, d_var: &str, prefix: &str| -> Vec<LaneStmt> {
-        vec![LaneStmt::If {
-            cond: BlockExpr::var("use_rope").bin(BlockBinaryOp::Ne, BlockExpr::u32_lit(0)),
-            then_body: vec![
-                LaneStmt::Let {
-                    name: format!("{prefix}_exp"),
-                    ty: BlockType::scalar(ScalarType::F32),
-                    expr: BlockExpr::u32_lit(2)
-                        .bin(BlockBinaryOp::Mul, BlockExpr::var(d_var))
-                        .cast(ScalarType::F32)
-                        .bin(
-                            BlockBinaryOp::Div,
-                            BlockExpr::var("head_dim").cast(ScalarType::F32),
-                        ),
-                },
-                LaneStmt::Let {
-                    name: format!("{prefix}_freq"),
-                    ty: BlockType::scalar(ScalarType::F32),
-                    expr: BlockExpr::var("pos").cast(ScalarType::F32).bin(
-                        BlockBinaryOp::Div,
-                        BlockExpr::var("rope_theta")
-                            .bin(BlockBinaryOp::Pow, BlockExpr::var(format!("{prefix}_exp"))),
-                    ),
-                },
-                LaneStmt::Let {
-                    name: format!("{prefix}_sn"),
-                    ty: BlockType::scalar(ScalarType::F32),
-                    expr: BlockExpr::var(format!("{prefix}_freq")).unary(BlockUnaryOp::Sin),
-                },
-                LaneStmt::Let {
-                    name: format!("{prefix}_cs"),
-                    ty: BlockType::scalar(ScalarType::F32),
-                    expr: BlockExpr::var(format!("{prefix}_freq")).unary(BlockUnaryOp::Cos),
-                },
-                LaneStmt::Let {
-                    name: format!("{prefix}_r0"),
-                    ty: BlockType::scalar(ScalarType::F32),
-                    expr: BlockExpr::var(x0_var)
-                        .bin(BlockBinaryOp::Mul, BlockExpr::var(format!("{prefix}_cs")))
-                        .bin(
-                            BlockBinaryOp::Sub,
-                            BlockExpr::var(x1_var)
-                                .bin(BlockBinaryOp::Mul, BlockExpr::var(format!("{prefix}_sn"))),
-                        ),
-                },
-                LaneStmt::Let {
-                    name: format!("{prefix}_r1"),
-                    ty: BlockType::scalar(ScalarType::F32),
-                    expr: BlockExpr::var(x1_var)
-                        .bin(BlockBinaryOp::Mul, BlockExpr::var(format!("{prefix}_cs")))
-                        .bin(
-                            BlockBinaryOp::Add,
-                            BlockExpr::var(x0_var)
-                                .bin(BlockBinaryOp::Mul, BlockExpr::var(format!("{prefix}_sn"))),
-                        ),
-                },
-                LaneStmt::Assign {
-                    name: x0_var.to_owned(),
-                    expr: BlockExpr::var(format!("{prefix}_r0")),
-                },
-                LaneStmt::Assign {
-                    name: x1_var.to_owned(),
-                    expr: BlockExpr::var(format!("{prefix}_r1")),
-                },
-            ],
-            else_body: Vec::new(),
-        }]
-    };
-
-    let mut q_store_body = vec![
-        LaneStmt::Let {
-            name: "qx0".to_owned(),
-            ty: BlockType::scalar(ScalarType::F32),
-            expr: BlockExpr::load_global(
-                "q",
-                ScalarType::Bf16,
-                BlockExpr::var("q_off").bin(
-                    BlockBinaryOp::Add,
-                    BlockExpr::var("dq2").cast(ScalarType::U64),
-                ),
-            )
-            .codec(CodecConvertOp::Bf16ToF32)
-            .bin(BlockBinaryOp::Mul, BlockExpr::var("inv_q")),
-        },
-        LaneStmt::Let {
-            name: "qx1".to_owned(),
-            ty: BlockType::scalar(ScalarType::F32),
-            expr: BlockExpr::load_global(
-                "q",
-                ScalarType::Bf16,
-                BlockExpr::var("q_off").bin(
-                    BlockBinaryOp::Add,
-                    BlockExpr::var("dq2")
-                        .bin(BlockBinaryOp::Add, BlockExpr::var("half_d"))
-                        .cast(ScalarType::U64),
-                ),
-            )
-            .codec(CodecConvertOp::Bf16ToF32)
-            .bin(BlockBinaryOp::Mul, BlockExpr::var("inv_q")),
-        },
-    ];
-    q_store_body.extend(make_rope_body("qx0", "qx1", "dq2", "qr"));
-    q_store_body.push(LaneStmt::Store {
-        space: MemSpace::Global,
-        buf: "q".to_owned(),
-        elem_ty: ScalarType::Bf16,
-        index: BlockExpr::var("q_off").bin(
-            BlockBinaryOp::Add,
-            BlockExpr::var("dq2").cast(ScalarType::U64),
-        ),
-        value: BlockExpr::var("qx0").codec(CodecConvertOp::F32ToBf16),
-        scope: AccessScope::CrossWarp,
-        align: AlignProof::Unaligned,
-    });
-    q_store_body.push(LaneStmt::Store {
-        space: MemSpace::Global,
-        buf: "q".to_owned(),
-        elem_ty: ScalarType::Bf16,
-        index: BlockExpr::var("q_off").bin(
-            BlockBinaryOp::Add,
-            BlockExpr::var("dq2")
-                .bin(BlockBinaryOp::Add, BlockExpr::var("half_d"))
-                .cast(ScalarType::U64),
-        ),
-        value: BlockExpr::var("qx1").codec(CodecConvertOp::F32ToBf16),
-        scope: AccessScope::CrossWarp,
-        align: AlignProof::Unaligned,
-    });
-
-    let mut k_store_body = vec![
-        LaneStmt::Let {
-            name: "kx0".to_owned(),
-            ty: BlockType::scalar(ScalarType::F32),
-            expr: BlockExpr::load_global(
-                "k",
-                ScalarType::Bf16,
-                BlockExpr::var("k_off").bin(
-                    BlockBinaryOp::Add,
-                    BlockExpr::var("dk2").cast(ScalarType::U64),
-                ),
-            )
-            .codec(CodecConvertOp::Bf16ToF32)
-            .bin(BlockBinaryOp::Mul, BlockExpr::var("inv_k")),
-        },
-        LaneStmt::Let {
-            name: "kx1".to_owned(),
-            ty: BlockType::scalar(ScalarType::F32),
-            expr: BlockExpr::load_global(
-                "k",
-                ScalarType::Bf16,
-                BlockExpr::var("k_off").bin(
-                    BlockBinaryOp::Add,
-                    BlockExpr::var("dk2")
-                        .bin(BlockBinaryOp::Add, BlockExpr::var("half_d"))
-                        .cast(ScalarType::U64),
-                ),
-            )
-            .codec(CodecConvertOp::Bf16ToF32)
-            .bin(BlockBinaryOp::Mul, BlockExpr::var("inv_k")),
-        },
-    ];
-    k_store_body.extend(make_rope_body("kx0", "kx1", "dk2", "kr"));
-    k_store_body.extend([
-        LaneStmt::Let {
-            name: "k0_bf16".to_owned(),
-            ty: BlockType::scalar(ScalarType::Bf16),
-            expr: BlockExpr::var("kx0").codec(CodecConvertOp::F32ToBf16),
-        },
-        LaneStmt::Let {
-            name: "k1_bf16".to_owned(),
-            ty: BlockType::scalar(ScalarType::Bf16),
-            expr: BlockExpr::var("kx1").codec(CodecConvertOp::F32ToBf16),
-        },
-        LaneStmt::Store {
-            space: MemSpace::Global,
-            buf: "k".to_owned(),
-            elem_ty: ScalarType::Bf16,
-            index: BlockExpr::var("k_off").bin(
-                BlockBinaryOp::Add,
-                BlockExpr::var("dk2").cast(ScalarType::U64),
-            ),
-            value: BlockExpr::var("k0_bf16"),
-            scope: AccessScope::CrossWarp,
-            align: AlignProof::Unaligned,
-        },
-        LaneStmt::Store {
-            space: MemSpace::Global,
-            buf: "k".to_owned(),
-            elem_ty: ScalarType::Bf16,
-            index: BlockExpr::var("k_off").bin(
-                BlockBinaryOp::Add,
-                BlockExpr::var("dk2")
-                    .bin(BlockBinaryOp::Add, BlockExpr::var("half_d"))
-                    .cast(ScalarType::U64),
-            ),
-            value: BlockExpr::var("k1_bf16"),
-            scope: AccessScope::CrossWarp,
-            align: AlignProof::Unaligned,
-        },
-        LaneStmt::Store {
-            space: MemSpace::Global,
-            buf: "kv_k".to_owned(),
-            elem_ty: ScalarType::Bf16,
-            index: BlockExpr::var("dst_off").bin(
-                BlockBinaryOp::Add,
-                BlockExpr::var("dk2").cast(ScalarType::U64),
-            ),
-            value: BlockExpr::var("k0_bf16"),
-            scope: AccessScope::CrossWarp,
-            align: AlignProof::Unaligned,
-        },
-        LaneStmt::Store {
-            space: MemSpace::Global,
-            buf: "kv_k".to_owned(),
-            elem_ty: ScalarType::Bf16,
-            index: BlockExpr::var("dst_off").bin(
-                BlockBinaryOp::Add,
-                BlockExpr::var("dk2")
-                    .bin(BlockBinaryOp::Add, BlockExpr::var("half_d"))
-                    .cast(ScalarType::U64),
-            ),
-            value: BlockExpr::var("k1_bf16"),
-            scope: AccessScope::CrossWarp,
-            align: AlignProof::Unaligned,
-        },
-        LaneStmt::Store {
-            space: MemSpace::Global,
-            buf: "kv_v".to_owned(),
-            elem_ty: ScalarType::Bf16,
-            index: BlockExpr::var("dst_off").bin(
-                BlockBinaryOp::Add,
-                BlockExpr::var("dk2").cast(ScalarType::U64),
-            ),
-            value: BlockExpr::load_global(
-                "v",
-                ScalarType::Bf16,
-                BlockExpr::var("k_off").bin(
-                    BlockBinaryOp::Add,
-                    BlockExpr::var("dk2").cast(ScalarType::U64),
-                ),
-            ),
-            scope: AccessScope::CrossWarp,
-            align: AlignProof::Unaligned,
-        },
-        LaneStmt::Store {
-            space: MemSpace::Global,
-            buf: "kv_v".to_owned(),
-            elem_ty: ScalarType::Bf16,
-            index: BlockExpr::var("dst_off").bin(
-                BlockBinaryOp::Add,
-                BlockExpr::var("dk2")
-                    .bin(BlockBinaryOp::Add, BlockExpr::var("half_d"))
-                    .cast(ScalarType::U64),
-            ),
-            value: BlockExpr::load_global(
-                "v",
-                ScalarType::Bf16,
-                BlockExpr::var("k_off").bin(
-                    BlockBinaryOp::Add,
-                    BlockExpr::var("dk2")
-                        .bin(BlockBinaryOp::Add, BlockExpr::var("half_d"))
-                        .cast(ScalarType::U64),
-                ),
-            ),
-            scope: AccessScope::CrossWarp,
-            align: AlignProof::Unaligned,
-        },
-    ]);
-
-    let body = vec![
-        BlockStmt::Let {
-            name: "h_idx".to_owned(),
-            ty: BlockType::scalar(ScalarType::U32),
-            expr: BlockExpr::Builtin(BlockBuiltin::BlockIdxX),
-        },
-        BlockStmt::Let {
-            name: "row".to_owned(),
-            ty: BlockType::scalar(ScalarType::U32),
-            expr: BlockExpr::Builtin(BlockBuiltin::BlockIdxY),
-        },
-        BlockStmt::UniformEarlyReturn {
-            cond: BlockExpr::var("row")
-                .bin(BlockBinaryOp::Ge, BlockExpr::var(count_var))
-                .bin(
-                    BlockBinaryOp::Or,
-                    BlockExpr::var("h_idx").bin(
-                        BlockBinaryOp::Ge,
-                        BlockExpr::var("n_q").bin(BlockBinaryOp::Add, BlockExpr::var("n_kv")),
-                    ),
-                ),
-        },
-        BlockStmt::Let {
-            name: "half_d".to_owned(),
-            ty: BlockType::scalar(ScalarType::U32),
-            expr: BlockExpr::var("head_dim").bin(BlockBinaryOp::Shr, BlockExpr::u32_lit(1)),
-        },
-        BlockStmt::Let {
-            name: "pos".to_owned(),
-            ty: BlockType::scalar(ScalarType::U32),
-            expr: pos_expr,
-        },
-        BlockStmt::UniformIf {
-            cond: BlockExpr::var("h_idx").bin(BlockBinaryOp::Lt, BlockExpr::var("n_q")),
-            then_body: vec![
-                BlockStmt::Let {
-                    name: "q_off".to_owned(),
-                    ty: BlockType::scalar(ScalarType::U64),
-                    expr: BlockExpr::var("row")
-                        .cast(ScalarType::U64)
-                        .bin(
-                            BlockBinaryOp::Mul,
-                            BlockExpr::var("n_q").cast(ScalarType::U64),
-                        )
-                        .bin(
-                            BlockBinaryOp::Add,
-                            BlockExpr::var("h_idx").cast(ScalarType::U64),
-                        )
-                        .bin(
-                            BlockBinaryOp::Mul,
-                            BlockExpr::var("head_dim").cast(ScalarType::U64),
-                        ),
-                },
-                BlockStmt::Let {
-                    name: "ss_q".to_owned(),
-                    ty: BlockType::scalar(ScalarType::F32),
-                    expr: BlockExpr::f32_lit(0.0),
-                },
-                BlockStmt::LaneFor {
-                    var: "dq".to_owned(),
-                    ty: ScalarType::U32,
-                    start: tid.clone(),
-                    end: BlockExpr::var("half_d"),
-                    step: ForStep::Add(bdim.clone()),
-                    unroll: None,
-                    body: vec![
-                        LaneStmt::Let {
-                            name: "v0".to_owned(),
-                            ty: BlockType::scalar(ScalarType::F32),
-                            expr: BlockExpr::load_global(
-                                "q",
-                                ScalarType::Bf16,
-                                BlockExpr::var("q_off").bin(
-                                    BlockBinaryOp::Add,
-                                    BlockExpr::var("dq").cast(ScalarType::U64),
-                                ),
-                            )
-                            .codec(CodecConvertOp::Bf16ToF32),
-                        },
-                        LaneStmt::Let {
-                            name: "v1".to_owned(),
-                            ty: BlockType::scalar(ScalarType::F32),
-                            expr: BlockExpr::load_global(
-                                "q",
-                                ScalarType::Bf16,
-                                BlockExpr::var("q_off").bin(
-                                    BlockBinaryOp::Add,
-                                    BlockExpr::var("dq")
-                                        .bin(BlockBinaryOp::Add, BlockExpr::var("half_d"))
-                                        .cast(ScalarType::U64),
-                                ),
-                            )
-                            .codec(CodecConvertOp::Bf16ToF32),
-                        },
-                        LaneStmt::Assign {
-                            name: "ss_q".to_owned(),
-                            expr: BlockExpr::fma(
-                                BlockExpr::var("v0"),
-                                BlockExpr::var("v0"),
-                                BlockExpr::fma(
-                                    BlockExpr::var("v1"),
-                                    BlockExpr::var("v1"),
-                                    BlockExpr::var("ss_q"),
-                                ),
-                            ),
-                        },
-                    ],
-                },
-                BlockStmt::BlockReduce {
-                    dst: "tot_ss_q".to_owned(),
-                    op: BlockReduceOp::Sum,
-                    value: BlockExpr::var("ss_q"),
-                    scratch: "s_red".to_owned(),
-                    width: threads,
-                    trailing_barrier: false,
-                },
-                BlockStmt::Let {
-                    name: "inv_q".to_owned(),
-                    ty: BlockType::scalar(ScalarType::F32),
-                    expr: BlockExpr::var("tot_ss_q")
-                        .bin(
-                            BlockBinaryOp::Div,
-                            BlockExpr::var("head_dim").cast(ScalarType::F32),
-                        )
-                        .bin(BlockBinaryOp::Add, BlockExpr::var("eps"))
-                        .unary(BlockUnaryOp::Rsqrt),
-                },
-                BlockStmt::LaneFor {
-                    var: "dq2".to_owned(),
-                    ty: ScalarType::U32,
-                    start: tid.clone(),
-                    end: BlockExpr::var("half_d"),
-                    step: ForStep::Add(bdim.clone()),
-                    unroll: None,
-                    body: q_store_body,
-                },
-            ],
-            else_body: vec![
-                BlockStmt::Let {
-                    name: "h_kv".to_owned(),
-                    ty: BlockType::scalar(ScalarType::U32),
-                    expr: BlockExpr::var("h_idx").bin(BlockBinaryOp::Sub, BlockExpr::var("n_q")),
-                },
-                BlockStmt::Let {
-                    name: "k_off".to_owned(),
-                    ty: BlockType::scalar(ScalarType::U64),
-                    expr: BlockExpr::var("row")
-                        .cast(ScalarType::U64)
-                        .bin(
-                            BlockBinaryOp::Mul,
-                            BlockExpr::var("n_kv").cast(ScalarType::U64),
-                        )
-                        .bin(
-                            BlockBinaryOp::Add,
-                            BlockExpr::var("h_kv").cast(ScalarType::U64),
-                        )
-                        .bin(
-                            BlockBinaryOp::Mul,
-                            BlockExpr::var("head_dim").cast(ScalarType::U64),
-                        ),
-                },
-                BlockStmt::Let {
-                    name: "slot".to_owned(),
-                    ty: BlockType::scalar(ScalarType::U32),
-                    expr: BlockExpr::select(
-                        BlockExpr::var("is_ring").bin(BlockBinaryOp::Ne, BlockExpr::u32_lit(0)),
-                        BlockExpr::var("pos").bin(BlockBinaryOp::Rem, BlockExpr::var("kv_cap")),
-                        BlockExpr::var("pos"),
-                    ),
-                },
-                BlockStmt::Let {
-                    name: "dst_off".to_owned(),
-                    ty: BlockType::scalar(ScalarType::U64),
-                    expr: slot_base_expr.bin(
-                        BlockBinaryOp::Add,
-                        BlockExpr::var("slot")
-                            .cast(ScalarType::U64)
-                            .bin(
-                                BlockBinaryOp::Mul,
-                                BlockExpr::var("n_kv").cast(ScalarType::U64),
-                            )
-                            .bin(
-                                BlockBinaryOp::Add,
-                                BlockExpr::var("h_kv").cast(ScalarType::U64),
-                            )
-                            .bin(
-                                BlockBinaryOp::Mul,
-                                BlockExpr::var("head_dim").cast(ScalarType::U64),
-                            ),
-                    ),
-                },
-                BlockStmt::Let {
-                    name: "ss_k".to_owned(),
-                    ty: BlockType::scalar(ScalarType::F32),
-                    expr: BlockExpr::f32_lit(0.0),
-                },
-                BlockStmt::LaneFor {
-                    var: "dk".to_owned(),
-                    ty: ScalarType::U32,
-                    start: tid.clone(),
-                    end: BlockExpr::var("half_d"),
-                    step: ForStep::Add(bdim.clone()),
-                    unroll: None,
-                    body: vec![
-                        LaneStmt::Let {
-                            name: "kv0".to_owned(),
-                            ty: BlockType::scalar(ScalarType::F32),
-                            expr: BlockExpr::load_global(
-                                "k",
-                                ScalarType::Bf16,
-                                BlockExpr::var("k_off").bin(
-                                    BlockBinaryOp::Add,
-                                    BlockExpr::var("dk").cast(ScalarType::U64),
-                                ),
-                            )
-                            .codec(CodecConvertOp::Bf16ToF32),
-                        },
-                        LaneStmt::Let {
-                            name: "kv1".to_owned(),
-                            ty: BlockType::scalar(ScalarType::F32),
-                            expr: BlockExpr::load_global(
-                                "k",
-                                ScalarType::Bf16,
-                                BlockExpr::var("k_off").bin(
-                                    BlockBinaryOp::Add,
-                                    BlockExpr::var("dk")
-                                        .bin(BlockBinaryOp::Add, BlockExpr::var("half_d"))
-                                        .cast(ScalarType::U64),
-                                ),
-                            )
-                            .codec(CodecConvertOp::Bf16ToF32),
-                        },
-                        LaneStmt::Assign {
-                            name: "ss_k".to_owned(),
-                            expr: BlockExpr::fma(
-                                BlockExpr::var("kv0"),
-                                BlockExpr::var("kv0"),
-                                BlockExpr::fma(
-                                    BlockExpr::var("kv1"),
-                                    BlockExpr::var("kv1"),
-                                    BlockExpr::var("ss_k"),
-                                ),
-                            ),
-                        },
-                    ],
-                },
-                BlockStmt::BlockReduce {
-                    dst: "tot_ss_k".to_owned(),
-                    op: BlockReduceOp::Sum,
-                    value: BlockExpr::var("ss_k"),
-                    scratch: "s_red".to_owned(),
-                    width: threads,
-                    trailing_barrier: false,
-                },
-                BlockStmt::Let {
-                    name: "inv_k".to_owned(),
-                    ty: BlockType::scalar(ScalarType::F32),
-                    expr: BlockExpr::var("tot_ss_k")
-                        .bin(
-                            BlockBinaryOp::Div,
-                            BlockExpr::var("head_dim").cast(ScalarType::F32),
-                        )
-                        .bin(BlockBinaryOp::Add, BlockExpr::var("eps"))
-                        .unary(BlockUnaryOp::Rsqrt),
-                },
-                BlockStmt::LaneFor {
-                    var: "dk2".to_owned(),
-                    ty: ScalarType::U32,
-                    start: tid,
-                    end: BlockExpr::var("half_d"),
-                    step: ForStep::Add(bdim),
-                    unroll: None,
-                    body: k_store_body,
-                },
-            ],
-        },
-    ];
-
-    mk_kernel(
-        name,
-        abi,
-        launch,
-        vec![SharedAlloc::new(
-            "s_red",
-            ScalarType::F32,
-            threads as usize,
-            0,
-        )],
-        body,
-    )
-}
-
-// ============================================================================
 // 18 & 19. laminar_qk_norm_kv_append_nvfp4{,_batched} (Phase 2A)
 // ============================================================================
 
@@ -5906,7 +5374,7 @@ mod tests {
     };
 
     #[test]
-    fn all_19_canonical_kernels_lower_verify_and_emit_all_4_backends() {
+    fn all_22_canonical_kernels_lower_verify_and_emit_all_4_backends() {
         let progs = canonical_core_programs();
         let mut lowered_names = Vec::new();
 
@@ -5950,11 +5418,16 @@ mod tests {
                     kernel.name, vk_rep.hazards
                 );
 
-                // 4. Keel IR textual emitter
+                // 4. Keel IR textual emitter (kernel + uniform 5-arg grid-loop thunk)
                 let keel = emit_block_kernel_keel(&kernel, &report);
                 assert!(
                     keel.contains(&format!("func @{}(", kernel.name)),
                     "Keel IR missing function header for `{}`",
+                    kernel.name
+                );
+                assert!(
+                    keel.contains(&format!("func @{}_thunk(", kernel.name)),
+                    "Keel IR missing grid-loop thunk for `{}`",
                     kernel.name
                 );
             }
@@ -5967,6 +5440,56 @@ mod tests {
                 "expected canonical BlockIr kernel `{expected}` was not lowered"
             );
         }
+    }
+
+    #[test]
+    fn phase2b_mistral5_simt_kernels_lower_verify_and_emit_all_4_backends() {
+        let expected = [
+            "ml5_dsa_kv_append",
+            "ml5_dsa_kv_append_nvfp4",
+            "ml5_dsa_idx_k_norm_append_int4",
+            "ml5_gemv_bf16",
+            "ml5_gemv_bf16_f32",
+            "ml5_gemv_mxfp8",
+            "ml5_gemv_mxfp8_f32",
+            "ml5_gemv_int8",
+            "ml5_gemv_int8_f32",
+        ];
+        let progs = crate::dsl::stdlib::mistral5_suite_programs();
+        let mut count = 0usize;
+        for name in expected {
+            let prog = progs
+                .iter()
+                .find(|p| p.name == name)
+                .unwrap_or_else(|| panic!("missing mistral5 kernel `{name}`"));
+            let (kernel, report) = try_lower_to_block_ir(prog)
+                .unwrap_or_else(|| panic!("expected `{name}` to lower via BlockIr Phase 2B"))
+                .unwrap_or_else(|e| panic!("BlockIr passes failed for `{name}`: {e:#}"));
+            assert_eq!(report.verified_backends.len(), 4);
+
+            let mut cu = String::new();
+            emit_block_kernel_cuda(&mut cu, &kernel, false, false);
+            assert!(verify_lowered_source(LoweredBackend::Cuda, name, &cu).passed);
+
+            let mut msl = String::new();
+            emit_block_kernel_metal(&mut msl, &kernel);
+            assert!(verify_lowered_source(LoweredBackend::Metal, name, &msl).passed);
+
+            let mut vk = String::new();
+            emit_block_kernel_vulkan(&mut vk, &kernel);
+            assert!(verify_lowered_source(LoweredBackend::Vulkan, name, &vk).passed);
+            if name != "ml5_dsa_kv_append" {
+                assert!(
+                    vk.contains("GL_KHR_shader_subgroup_basic"),
+                    "expected Vulkan subgroup extension in `{name}`"
+                );
+            }
+
+            let keel = emit_block_kernel_keel(&kernel, &report);
+            assert!(keel.contains(&format!("func @{name}_thunk(")));
+            count += 1;
+        }
+        assert_eq!(count, expected.len());
     }
 
     #[test]

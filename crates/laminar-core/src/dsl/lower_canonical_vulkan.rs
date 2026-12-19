@@ -10,7 +10,7 @@
 use std::fmt::Write as _;
 
 use crate::dsl::{
-    attention_ir::{AttentionBatchMode, AttentionOp, AttentionSpec, PosEncKind, QkNormKind},
+    attention_ir::{AttentionBatchMode, AttentionOp, AttentionSpec},
     dflash_ir::{DflashOp, DflashSpec},
     moe_ir::{MoeActivation, MoeOp, MoeRouterMode, MoeSpec, MoeWeightEnc},
     spec::QuantEncoding,
@@ -1833,8 +1833,6 @@ fn emit_vk_bf16_gqa_body(out: &mut String, is_batched: bool, is_splitk: bool) {
 pub(crate) fn emit_attention_desc_vulkan(out: &mut String, spec: &AttentionSpec) -> [u32; 3] {
     let params = spec.full_cuda_params();
     let is_batched = spec.batch_mode == AttentionBatchMode::BatchedIndirect;
-    let has_qk_weights = matches!(spec.qk_norm, QkNormKind::Standard | QkNormKind::OnePlusW);
-    let one_plus = spec.qk_norm == QkNormKind::OnePlusW;
     let needs_subgroups = matches!(spec.op, AttentionOp::GqaAttn)
         || (spec.op == AttentionOp::GqaSplitk && spec.kv_enc != QuantEncoding::Nvfp4);
     emit_vk_canonical_header_ex(
@@ -1854,136 +1852,7 @@ pub(crate) fn emit_attention_desc_vulkan(out: &mut String, spec: &AttentionSpec)
 
     match spec.op {
         AttentionOp::QkNormKvAppend => {
-            if spec.params.is_empty()
-                && spec.qk_norm == QkNormKind::Weightless
-                && (spec.kv_enc == QuantEncoding::Nvfp4
-                    || (spec.kv_enc == QuantEncoding::Bf16
-                        && matches!(spec.pos_enc, PosEncKind::RopeHalfSplit | PosEncKind::None)))
-            {
-                unreachable!("lowered by BlockIr Phase 2A");
-            }
-            if spec.kv_enc == QuantEncoding::Nvfp4 {
-                unreachable!("NVFP4 QkNormKvAppend is lowered by BlockIr Phase 2A");
-            }
-            let count_var = if is_batched { "pc.batch" } else { "pc.n_toks" };
-            let pos_expr = if is_batched {
-                "pos_ids[t]"
-            } else {
-                "pc.pos0 + t"
-            };
-            {
-                let dst_expr = if is_batched {
-                    "t * pc.slot_kv_stride + (slot * pc.n_kv + h) * pc.head_dim"
-                } else {
-                    "(slot * pc.n_kv + h) * pc.head_dim"
-                };
-                let q_w0 = if has_qk_weights {
-                    if one_plus {
-                        " * (1.0 + bf16_to_f32(q_norm_w[d]))"
-                    } else {
-                        " * bf16_to_f32(q_norm_w[d])"
-                    }
-                } else {
-                    ""
-                };
-                let q_w1 = if has_qk_weights {
-                    if one_plus {
-                        " * (1.0 + bf16_to_f32(q_norm_w[d + half_d]))"
-                    } else {
-                        " * bf16_to_f32(q_norm_w[d + half_d])"
-                    }
-                } else {
-                    ""
-                };
-                let k_w0 = if has_qk_weights {
-                    if one_plus {
-                        " * (1.0 + bf16_to_f32(k_norm_w[d]))"
-                    } else {
-                        " * bf16_to_f32(k_norm_w[d])"
-                    }
-                } else {
-                    ""
-                };
-                let k_w1 = if has_qk_weights {
-                    if one_plus {
-                        " * (1.0 + bf16_to_f32(k_norm_w[d + half_d]))"
-                    } else {
-                        " * bf16_to_f32(k_norm_w[d + half_d])"
-                    }
-                } else {
-                    ""
-                };
-                let _ = writeln!(
-                    out,
-                    "shared float s_red[128];\n\
-                     void main() {{\n\
-                         uint hg = gl_WorkGroupID.x;\n\
-                         uint t = gl_WorkGroupID.y;\n\
-                         uint tid = gl_LocalInvocationID.x;\n\
-                         if (t >= {count_var} || hg >= pc.n_q + pc.n_kv) return;\n\
-                         uint pos = {pos_expr};\n\
-                         uint half_d = pc.head_dim >> 1u;\n\
-                         if (hg < pc.n_q) {{\n\
-                             uint off = (t * pc.n_q + hg) * pc.head_dim;\n\
-                             float ss = 0.0;\n\
-                             for (uint d = tid; d < pc.head_dim; d += 128u) {{\n\
-                                 float val = bf16_to_f32(q[off + d]);\n\
-                                 ss = fma(val, val, ss);\n\
-                             }}\n\
-                             s_red[tid] = ss;\n\
-                             memoryBarrierShared(); barrier();\n\
-                             for (uint s = 64u; s > 0u; s >>= 1u) {{ if (tid < s) s_red[tid] += s_red[tid + s]; memoryBarrierShared(); barrier(); }}\n\
-                             float inv = inversesqrt(s_red[0] / float(pc.head_dim) + pc.eps);\n\
-                             for (uint d = tid; d < half_d; d += 128u) {{\n\
-                                 float x0 = bf16_to_f32(q[off + d]) * inv{q_w0};\n\
-                                 float x1 = bf16_to_f32(q[off + d + half_d]) * inv{q_w1};\n\
-                                 if (pc.use_rope != 0u) {{\n\
-                                     float freq = float(pos) * pow(pc.rope_theta, -float(2u * d) / float(pc.head_dim));\n\
-                                     float cs = cos(freq), sn = sin(freq);\n\
-                                     float r0 = x0 * cs - x1 * sn;\n\
-                                     float r1 = x1 * cs + x0 * sn;\n\
-                                     x0 = r0; x1 = r1;\n\
-                                 }}\n\
-                                 q[off + d] = f32_to_bf16(x0);\n\
-                                 q[off + d + half_d] = f32_to_bf16(x1);\n\
-                             }}\n\
-                         }} else {{\n\
-                             uint h = hg - pc.n_q;\n\
-                             uint off = (t * pc.n_kv + h) * pc.head_dim;\n\
-                             float ss = 0.0;\n\
-                             for (uint d = tid; d < pc.head_dim; d += 128u) {{\n\
-                                 float val = bf16_to_f32(k[off + d]);\n\
-                                 ss = fma(val, val, ss);\n\
-                             }}\n\
-                             s_red[tid] = ss;\n\
-                             memoryBarrierShared(); barrier();\n\
-                             for (uint s = 64u; s > 0u; s >>= 1u) {{ if (tid < s) s_red[tid] += s_red[tid + s]; memoryBarrierShared(); barrier(); }}\n\
-                             float inv = inversesqrt(s_red[0] / float(pc.head_dim) + pc.eps);\n\
-                             uint slot = (pc.is_ring != 0u && pc.kv_cap > 0u) ? (pos % pc.kv_cap) : pos;\n\
-                             uint dst = {dst_expr};\n\
-                             for (uint d = tid; d < half_d; d += 128u) {{\n\
-                                 float x0 = bf16_to_f32(k[off + d]) * inv{k_w0};\n\
-                                 float x1 = bf16_to_f32(k[off + d + half_d]) * inv{k_w1};\n\
-                                 if (pc.use_rope != 0u) {{\n\
-                                     float freq = float(pos) * pow(pc.rope_theta, -float(2u * d) / float(pc.head_dim));\n\
-                                     float cs = cos(freq), sn = sin(freq);\n\
-                                     float r0 = x0 * cs - x1 * sn;\n\
-                                     float r1 = x1 * cs + x0 * sn;\n\
-                                     x0 = r0; x1 = r1;\n\
-                                 }}\n\
-                                 uint16_t b0 = f32_to_bf16(x0);\n\
-                                 uint16_t b1 = f32_to_bf16(x1);\n\
-                                 k[off + d] = b0;\n\
-                                 k[off + d + half_d] = b1;\n\
-                                 kv_k[dst + d] = b0;\n\
-                                 kv_k[dst + d + half_d] = b1;\n\
-                                 kv_v[dst + d] = v[off + d];\n\
-                                 kv_v[dst + d + half_d] = v[off + d + half_d];\n\
-                             }}\n\
-                         }}\n\
-                     }}"
-                );
-            }
+            unreachable!("AttentionOp::QkNormKvAppend is lowered by BlockIr Phase 2A/2B")
         }
         AttentionOp::GqaAttn => {
             emit_vk_bf16_gqa_body(out, is_batched, false);
@@ -2088,70 +1957,7 @@ pub(crate) fn emit_attention_desc_vulkan(out: &mut String, spec: &AttentionSpec)
         }
         AttentionOp::SplitkReduce => unreachable!("lowered by BlockIr Phase 2A"),
         AttentionOp::DflashQkNormKvAppend => {
-            let _ = writeln!(
-                out,
-                "shared float s_red[128];\n\
-                 void main() {{\n\
-                     uint h_idx = gl_WorkGroupID.x;\n\
-                     uint t = gl_WorkGroupID.y;\n\
-                     uint tid = gl_LocalInvocationID.x;\n\
-                     if (t >= pc.n_toks) return;\n\
-                     bool is_q = (pc.do_q != 0u) && (h_idx < pc.n_q);\n\
-                     if (!is_q && ((pc.do_q != 0u) ? (h_idx >= pc.n_q + pc.n_kv) : (h_idx >= pc.n_kv))) return;\n\
-                     uint pos = pc.pos0 + t;\n\
-                     uint half_d = pc.head_dim >> 1u;\n\
-                     if (is_q) {{\n\
-                         uint off = (t * pc.n_q + h_idx) * pc.head_dim;\n\
-                         float ss = 0.0;\n\
-                         for (uint d = tid; d < pc.head_dim; d += 128u) {{\n\
-                             float val = bf16_to_f32(q[off + d]);\n\
-                             ss = fma(val, val, ss);\n\
-                         }}\n\
-                         s_red[tid] = ss;\n\
-                         memoryBarrierShared(); barrier();\n\
-                         for (uint s = 64u; s > 0u; s >>= 1u) {{ if (tid < s) s_red[tid] += s_red[tid + s]; memoryBarrierShared(); barrier(); }}\n\
-                         float inv = inversesqrt(s_red[0] / float(pc.head_dim) + pc.eps);\n\
-                         for (uint d = tid; d < half_d; d += 128u) {{\n\
-                             float x0 = bf16_to_f32(q[off + d]) * inv * bf16_to_f32(q_norm_w[d]);\n\
-                             float x1 = bf16_to_f32(q[off + d + half_d]) * inv * bf16_to_f32(q_norm_w[d + half_d]);\n\
-                             float freq = float(pos) * pow(pc.rope_theta, -float(2u * d) / float(pc.head_dim));\n\
-                             float cs = cos(freq), sn = sin(freq);\n\
-                             q[off + d] = f32_to_bf16(x0 * cs - x1 * sn);\n\
-                             q[off + d + half_d] = f32_to_bf16(x1 * cs + x0 * sn);\n\
-                         }}\n\
-                     }} else {{\n\
-                         uint h = (pc.do_q != 0u) ? (h_idx - pc.n_q) : h_idx;\n\
-                         uint off = (t * pc.n_kv + h) * pc.head_dim;\n\
-                         float ss = 0.0;\n\
-                         for (uint d = tid; d < pc.head_dim; d += 128u) {{\n\
-                             float val = bf16_to_f32(k[off + d]);\n\
-                             ss = fma(val, val, ss);\n\
-                         }}\n\
-                         s_red[tid] = ss;\n\
-                         memoryBarrierShared(); barrier();\n\
-                         for (uint s = 64u; s > 0u; s >>= 1u) {{ if (tid < s) s_red[tid] += s_red[tid + s]; memoryBarrierShared(); barrier(); }}\n\
-                         float inv = inversesqrt(s_red[0] / float(pc.head_dim) + pc.eps);\n\
-                         uint slot = (pc.kv_cap > 0u) ? (pos % pc.kv_cap) : pos;\n\
-                         uint dst = (slot * pc.n_kv + h) * pc.head_dim;\n\
-                         for (uint d = tid; d < half_d; d += 128u) {{\n\
-                             float x0 = bf16_to_f32(k[off + d]) * inv * bf16_to_f32(k_norm_w[d]);\n\
-                             float x1 = bf16_to_f32(k[off + d + half_d]) * inv * bf16_to_f32(k_norm_w[d + half_d]);\n\
-                             float freq = float(pos) * pow(pc.rope_theta, -float(2u * d) / float(pc.head_dim));\n\
-                             float cs = cos(freq), sn = sin(freq);\n\
-                             uint16_t b0 = f32_to_bf16(x0 * cs - x1 * sn);\n\
-                             uint16_t b1 = f32_to_bf16(x1 * cs + x0 * sn);\n\
-                             k[off + d] = b0;\n\
-                             k[off + d + half_d] = b1;\n\
-                             if (pc.write_kv != 0u) {{\n\
-                                 kv_k[dst + d] = b0;\n\
-                                 kv_k[dst + d + half_d] = b1;\n\
-                                 kv_v[dst + d] = v[off + d];\n\
-                                 kv_v[dst + d + half_d] = v[off + d + half_d];\n\
-                             }}\n\
-                         }}\n\
-                     }}\n\
-                 }}"
-            );
+            unreachable!("AttentionOp::DflashQkNormKvAppend is lowered by BlockIr Phase 2B")
         }
         AttentionOp::DflashBlockAttn => {
             let _ = writeln!(
@@ -2220,11 +2026,10 @@ pub(crate) fn emit_attention_desc_vulkan(out: &mut String, spec: &AttentionSpec)
                  }}"
             );
         }
-        AttentionOp::DsaKvAppend
-        | AttentionOp::MqaAttn
-        | AttentionOp::DsaIndexerScores
-        | AttentionOp::DsaIdxKNormAppend
-        | AttentionOp::DsaIndexerTopk => {
+        AttentionOp::DsaKvAppend | AttentionOp::DsaIdxKNormAppend => {
+            unreachable!("DsaKvAppend / DsaIdxKNormAppend are lowered by BlockIr Phase 2B")
+        }
+        AttentionOp::MqaAttn | AttentionOp::DsaIndexerScores | AttentionOp::DsaIndexerTopk => {
             let _ = writeln!(out, "void main() {{}}");
         }
     }
