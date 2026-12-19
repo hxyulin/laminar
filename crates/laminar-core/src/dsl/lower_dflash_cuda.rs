@@ -357,6 +357,7 @@ const CUDA_SAMPLE_TOPKP_BODY: &str = r"    const uint32_t e = blockIdx.x;
     }
     const float g_max_v = s_red_v[0];
     const uint32_t g_argmax = s_red_id[0];
+    __syncthreads();
 
     if (greedy) {
         if (tid == 0u) {

@@ -2113,6 +2113,7 @@ void main() {
     }
     float g_max_v = s_red_v[0];
     uint g_argmax = s_red_id[0];
+    memoryBarrierShared(); barrier();
 
     if (greedy) {
         if (tid == 0u) {

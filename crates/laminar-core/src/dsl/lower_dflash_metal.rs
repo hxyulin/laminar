@@ -471,6 +471,7 @@ const METAL_SAMPLE_TOPKP_BODY: &str = r"    uint e = tgid.x;
     }
     float g_max_v = s_red_v[0];
     uint g_argmax = s_red_id[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (greedy) {
         if (tid == 0u) {
