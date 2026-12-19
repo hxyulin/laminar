@@ -16,18 +16,21 @@
 //! 5. **Independent pure-Rust `f64` oracle**: Compares GPU outputs element-by-element against
 //!    [`laminar_core::dsl::reference_eval`].
 
+#[cfg(feature = "vulkan")]
+use std::collections::BTreeMap;
 use std::{
-    collections::BTreeMap,
     ffi::c_void,
     fmt::Write as _,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context as _, bail, ensure};
+#[cfg(feature = "vulkan")]
+use laminar_core::dsl::{KernelBody, tile_ir::TileParam};
 use laminar_core::{
     dsl::{
-        KernelBody, KernelProgram, NormWeightMode, TargetArch, canonical_core_programs,
-        emit_cpu_bundle, emit_cuda_bundle, emit_metal_bundle,
+        KernelProgram, NormWeightMode, TargetArch, canonical_core_programs, emit_cpu_bundle,
+        emit_cuda_bundle, emit_metal_bundle,
         reference_eval::{
             MoeRouterInput, Nvfp4GemmInput, Nvfp4GemmOutput, bf16_to_f64, dequant_nvfp4_block16,
             f64_to_bf16, f64_to_fp8_e4m3, ref_add_inplace_bf16, ref_argmax_f32,
@@ -35,20 +38,22 @@ use laminar_core::{
             ref_moe_router_topk, ref_post_norm_add_rmsnorm_bf16, ref_qk_norm_kv_append_nvfp4,
             ref_qk_norm_rope_kv_append_bf16, ref_rmsnorm_bf16, ref_swiglu_bf16,
         },
-        tile_ir::TileParam,
         verify_program_memory_model,
     },
     lang::parse_lam,
 };
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "vulkan")]
+use crate::vulkan::{
+    VulkanBuffer, VulkanPipeline, VulkanRuntime, compile_glsl_cached, validate_spirv,
+};
 use crate::{
     cache::KernelCache,
     cpu::{CompiledCpuKernel, CpuSimdRuntime},
     cuda::{CuDevicePtr, CudaRuntime, compile_cubin_cached},
     metal::{MetalBuffer, MetalLanguageVersion, MetalLibrary, MetalRuntime},
     parity::{NumberFormat, QuantRole, TestInputSuite, synthesize_buffer_for_role},
-    vulkan::{VulkanBuffer, VulkanPipeline, VulkanRuntime, compile_glsl_cached, validate_spirv},
 };
 
 /// Default guard canary tail appended after every logical GPU input and output buffer (4 KiB).
@@ -634,6 +639,13 @@ enum ActiveBackendKind {
     Metal4,
     Metal31,
     Cuda,
+    #[cfg_attr(
+        not(feature = "vulkan"),
+        expect(
+            dead_code,
+            reason = "Constructed only when the `vulkan` feature is enabled."
+        )
+    )]
     Vulkan,
     Cpu,
 }
@@ -652,6 +664,7 @@ enum GpuExecutor {
         label: String,
         device_name: String,
     },
+    #[cfg(feature = "vulkan")]
     Vulkan {
         rt: VulkanRuntime,
         pipelines: BTreeMap<String, VulkanPipeline>,
@@ -719,6 +732,7 @@ fn detect_host_cpu_arch() -> TargetArch {
     }
 }
 
+#[cfg(feature = "vulkan")]
 fn program_vk_binding_and_push_counts(prog: &KernelProgram) -> (u32, u32) {
     let params: Vec<TileParam> = match &prog.body {
         KernelBody::TileProgram(tp) => tp.params.clone(),
@@ -756,10 +770,17 @@ impl GpuExecutor {
                     VerifyTarget::Metal
                 } else if CudaRuntime::is_available() {
                     VerifyTarget::Cuda
-                } else if VulkanRuntime::is_available() {
-                    VerifyTarget::Vulkan
                 } else {
-                    VerifyTarget::Cpu
+                    #[cfg(feature = "vulkan")]
+                    if VulkanRuntime::is_available() {
+                        VerifyTarget::Vulkan
+                    } else {
+                        VerifyTarget::Cpu
+                    }
+                    #[cfg(not(feature = "vulkan"))]
+                    {
+                        VerifyTarget::Cpu
+                    }
                 }
             }
             other => other,
@@ -824,35 +845,48 @@ impl GpuExecutor {
                 })
             }
             VerifyTarget::Vulkan => {
-                let rt = VulkanRuntime::new()?;
-                let info = rt.device_info().clone();
-                let mut pipelines = BTreeMap::new();
-                for prog in &programs {
-                    let emitted = prog
-                        .adapted_for(TargetArch::VulkanCoopMat)
-                        .emit(TargetArch::VulkanCoopMat)
-                        .with_context(|| format!("emit Vulkan GLSL for `{}`", prog.name))?;
-                    let spirv = compile_glsl_cached(&emitted.source, Some(&cache))
-                        .with_context(|| format!("compile GLSL -> SPIR-V for `{}`", prog.name))?;
-                    let _validated = validate_spirv(&spirv)
-                        .with_context(|| format!("spirv-val failed for `{}`", prog.name))?;
-                    let (num_bindings, push_bytes) = program_vk_binding_and_push_counts(prog);
-                    let pipe = rt
-                        .create_pipeline_from_spirv(&spirv, num_bindings, push_bytes)
-                        .with_context(|| format!("create Vulkan pipeline for `{}`", prog.name))?;
-                    pipelines.insert(prog.name.clone(), pipe);
+                #[cfg(feature = "vulkan")]
+                {
+                    let rt = VulkanRuntime::new()?;
+                    let info = rt.device_info().clone();
+                    let mut pipelines = BTreeMap::new();
+                    for prog in &programs {
+                        let emitted = prog
+                            .adapted_for(TargetArch::VulkanCoopMat)
+                            .emit(TargetArch::VulkanCoopMat)
+                            .with_context(|| format!("emit Vulkan GLSL for `{}`", prog.name))?;
+                        let spirv = compile_glsl_cached(&emitted.source, Some(&cache))
+                            .with_context(|| {
+                                format!("compile GLSL -> SPIR-V for `{}`", prog.name)
+                            })?;
+                        let _validated = validate_spirv(&spirv)
+                            .with_context(|| format!("spirv-val failed for `{}`", prog.name))?;
+                        let (num_bindings, push_bytes) = program_vk_binding_and_push_counts(prog);
+                        let pipe = rt
+                            .create_pipeline_from_spirv(&spirv, num_bindings, push_bytes)
+                            .with_context(|| {
+                                format!("create Vulkan pipeline for `{}`", prog.name)
+                            })?;
+                        pipelines.insert(prog.name.clone(), pipe);
+                    }
+                    let mut label = format!("vulkan-{}.{}", info.api_version.0, info.api_version.1);
+                    if cfg.sanitize {
+                        label.push_str("+validation");
+                    }
+                    let device_name = info.device_name;
+                    Ok(Self::Vulkan {
+                        rt,
+                        pipelines,
+                        label,
+                        device_name,
+                    })
                 }
-                let mut label = format!("vulkan-{}.{}", info.api_version.0, info.api_version.1);
-                if cfg.sanitize {
-                    label.push_str("+validation");
+                #[cfg(not(feature = "vulkan"))]
+                {
+                    bail!(
+                        "Vulkan verify target requested, but `laminar-runtime` was built without the `vulkan` feature"
+                    );
                 }
-                let device_name = info.device_name;
-                Ok(Self::Vulkan {
-                    rt,
-                    pipelines,
-                    label,
-                    device_name,
-                })
             }
             VerifyTarget::Cpu => {
                 let cpu_arch = detect_host_cpu_arch();
@@ -882,6 +916,7 @@ impl GpuExecutor {
         match self {
             Self::Metal { kind, .. } => *kind,
             Self::Cuda { .. } => ActiveBackendKind::Cuda,
+            #[cfg(feature = "vulkan")]
             Self::Vulkan { .. } => ActiveBackendKind::Vulkan,
             Self::Cpu { .. } => ActiveBackendKind::Cpu,
         }
@@ -889,10 +924,9 @@ impl GpuExecutor {
 
     fn label(&self) -> &str {
         match self {
-            Self::Metal { label, .. }
-            | Self::Cuda { label, .. }
-            | Self::Vulkan { label, .. }
-            | Self::Cpu { label, .. } => label,
+            Self::Metal { label, .. } | Self::Cuda { label, .. } | Self::Cpu { label, .. } => label,
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan { label, .. } => label,
         }
     }
 
@@ -900,8 +934,9 @@ impl GpuExecutor {
         match self {
             Self::Metal { device_name, .. }
             | Self::Cuda { device_name, .. }
-            | Self::Vulkan { device_name, .. }
             | Self::Cpu { device_name, .. } => device_name,
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan { device_name, .. } => device_name,
         }
     }
 
@@ -919,6 +954,7 @@ impl GpuExecutor {
             Self::Cuda { rt, cubin_path, .. } => {
                 run_cuda_guarded_twice(rt, cubin_path, bufs, steps, guard_bytes)
             }
+            #[cfg(feature = "vulkan")]
             Self::Vulkan { rt, pipelines, .. } => {
                 run_vulkan_guarded_twice(rt, pipelines, bufs, steps, guard_bytes)
             }
@@ -1097,6 +1133,7 @@ fn run_cuda_guarded_twice(
     exec_result
 }
 
+#[cfg(feature = "vulkan")]
 fn run_vulkan_guarded_twice(
     rt: &VulkanRuntime,
     pipelines: &BTreeMap<String, VulkanPipeline>,
