@@ -152,6 +152,19 @@ pub enum BlockPassError {
         /// Missing shared-memory symbol name.
         name: String,
     },
+    /// Pass 4: `BlockReduce` scratch allocation has fewer elements than required by `backend`.
+    ReduceScratchTooSmall {
+        /// Scratch allocation name.
+        scratch: String,
+        /// Allocated element count.
+        allocated_slots: usize,
+        /// Minimum slots required by `backend`.
+        required_slots: usize,
+        /// Reduction width in lanes.
+        width: u32,
+        /// Backend whose scratch requirement was violated.
+        backend: BackendMemoryModel,
+    },
     /// Pass 4: CTA shared-memory footprint exceeded hardware capacity for a target backend.
     SmemCapacityExceeded {
         /// Total bytes allocated.
@@ -171,6 +184,10 @@ pub enum BlockPassError {
 }
 
 impl fmt::Display for BlockPassError {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Formats all Pass 1-4 BlockPassError variants with actionable diagnostics."
+    )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NonUniformControlFlow { construct, detail } => {
@@ -242,6 +259,17 @@ impl fmt::Display for BlockPassError {
                     "[BlockIr Pass 4] shared-memory allocation `{name}` is not declared in kernel.shared_allocs"
                 )
             }
+            Self::ReduceScratchTooSmall {
+                scratch,
+                allocated_slots,
+                required_slots,
+                width,
+                backend,
+            } => write!(
+                f,
+                "[BlockIr Pass 4] BlockReduce scratch `{scratch}` has {allocated_slots} slot(s), \
+                 but {backend:?} requires at least {required_slots} slot(s) for width={width}"
+            ),
             Self::SmemCapacityExceeded {
                 used_bytes,
                 limit_bytes,
@@ -2008,21 +2036,46 @@ fn expr_mentions_var(expr: &BlockExpr, name: &str) -> bool {
 // Pass 4 — Shared-Memory Lifetime & Epoch Race Verification
 // ============================================================================
 
+/// Minimum number of shared-memory scratch slots required by [`BlockStmt::BlockReduce`] of
+/// `width` lanes on `backend`.
+///
+/// - CUDA & Metal reduce within 32-lane warps/simdgroups first and store one partial per group.
+/// - Vulkan performs a portable CTA-wide tree reduction indexing `0..width` (minimum 2 slots).
+/// - CPU / Keel uses a single scalar slot (`1`).
+#[must_use]
+pub const fn required_reduce_slots(width: u32, backend: BackendMemoryModel) -> usize {
+    match backend {
+        BackendMemoryModel::Cuda | BackendMemoryModel::Metal => {
+            let w = if width < 32 { 32 } else { width };
+            w.div_ceil(32) as usize
+        }
+        BackendMemoryModel::Vulkan => {
+            let w = if width < 2 { 2 } else { width };
+            w as usize
+        }
+        BackendMemoryModel::Cpu => 1,
+    }
+}
+
 /// Runs Pass 4: constructs [`CtaMemoryModel`] and `Vec<BackendSyncOp>` directly from
-/// `kernel.shared_allocs` and `kernel.body`, checks SMEM capacity limits, and runs
-/// [`BackendMemoryModel::verify_ops`] across all 4 backends (`Cuda`, `Metal`, `Vulkan`, `Cpu`).
+/// `kernel.shared_allocs` and `kernel.body`, checks SMEM capacity limits and `BlockReduce`
+/// scratch sizing, and runs [`BackendMemoryModel::verify_ops`] across all 4 backends
+/// (`Cuda`, `Metal`, `Vulkan`, `Cpu`).
 ///
 /// # Errors
 /// Returns [`BlockPassError::SmemCapacityExceeded`], [`BlockPassError::UndeclaredSharedAlloc`],
-/// or [`BlockPassError::MemoryModelViolation`] if any backend detects a race or hazard.
+/// [`BlockPassError::ReduceScratchTooSmall`], or [`BlockPassError::MemoryModelViolation`] if any
+/// backend detects a race, capacity overflow, or scratch-size hazard.
 pub fn verify_shared_memory_epochs(
     kernel: &BlockKernel,
 ) -> Result<(usize, Vec<BackendMemoryModel>), BlockPassError> {
     let mut model = CtaMemoryModel::new();
     let mut region_map: BTreeMap<String, usize> = BTreeMap::new();
+    let mut alloc_counts: BTreeMap<String, usize> = BTreeMap::new();
     for alloc in &kernel.shared_allocs {
         let id = model.add_region(&alloc.name, alloc.offset_bytes, alloc.size_bytes());
         region_map.insert(alloc.name.clone(), id);
+        alloc_counts.insert(alloc.name.clone(), alloc.count);
     }
 
     let total_smem = kernel.total_shared_bytes();
@@ -2047,6 +2100,7 @@ pub fn verify_shared_memory_epochs(
             backend,
             &kernel.body,
             &region_map,
+            &alloc_counts,
             kernel.pdl.enabled,
             &kernel.pdl_readonly_buffers,
             &mut ops,
@@ -2071,6 +2125,7 @@ fn collect_backend_ops_block(
     backend: BackendMemoryModel,
     stmts: &[BlockStmt],
     regions: &BTreeMap<String, usize>,
+    alloc_counts: &BTreeMap<String, usize>,
     pdl_enabled: bool,
     pdl_ro: &BTreeSet<String>,
     out: &mut Vec<BackendSyncOp>,
@@ -2168,8 +2223,24 @@ fn collect_backend_ops_block(
                     pdl_ro,
                     out,
                 )?;
-                collect_backend_ops_block(backend, then_body, regions, pdl_enabled, pdl_ro, out)?;
-                collect_backend_ops_block(backend, else_body, regions, pdl_enabled, pdl_ro, out)?;
+                collect_backend_ops_block(
+                    backend,
+                    then_body,
+                    regions,
+                    alloc_counts,
+                    pdl_enabled,
+                    pdl_ro,
+                    out,
+                )?;
+                collect_backend_ops_block(
+                    backend,
+                    else_body,
+                    regions,
+                    alloc_counts,
+                    pdl_enabled,
+                    pdl_ro,
+                    out,
+                )?;
             }
             BlockStmt::UniformFor {
                 var,
@@ -2189,6 +2260,7 @@ fn collect_backend_ops_block(
                     backend,
                     body,
                     regions,
+                    alloc_counts,
                     pdl_enabled,
                     pdl_ro,
                     &mut loop_ops,
@@ -2261,6 +2333,7 @@ fn collect_backend_ops_block(
                 dst,
                 value,
                 scratch,
+                width,
                 trailing_barrier,
                 ..
             } => {
@@ -2271,6 +2344,21 @@ fn collect_backend_ops_block(
                         .ok_or_else(|| BlockPassError::UndeclaredSharedAlloc {
                             name: scratch.clone(),
                         })?;
+                let allocated_slots = alloc_counts.get(scratch).copied().ok_or_else(|| {
+                    BlockPassError::UndeclaredSharedAlloc {
+                        name: scratch.clone(),
+                    }
+                })?;
+                let required_slots = required_reduce_slots(*width, backend);
+                if allocated_slots < required_slots {
+                    return Err(BlockPassError::ReduceScratchTooSmall {
+                        scratch: scratch.clone(),
+                        allocated_slots,
+                        required_slots,
+                        width: *width,
+                        backend,
+                    });
+                }
                 // Phase 1: warp/thread writes disjoint slot in `scratch`.
                 out.push(BackendSyncOp::GenericAccess(SharedAccess {
                     label: format!("reduce_{dst}_write_slot"),
@@ -2360,6 +2448,7 @@ fn collect_backend_ops_block(
                         backend,
                         tail_fallback,
                         regions,
+                        alloc_counts,
                         pdl_enabled,
                         pdl_ro,
                         out,
@@ -3266,5 +3355,195 @@ mod tests {
             .expect("Pass 2 trailing_barrier must satisfy Pass 4");
         assert_eq!(report.trailing_barriers_inserted, 1);
         assert_eq!(report.verified_backends.len(), 4);
+    }
+
+    #[test]
+    fn pass4_rejects_undersized_block_reduce_scratch() {
+        // Undersized BlockReduce scratch (8 slots for width=256 fails Vulkan's 256-slot check).
+        let mut small_scratch = base_kernel("reduce_scratch_too_small");
+        small_scratch.shared_allocs = vec![SharedAlloc::new("s_small", ScalarType::F32, 8, 0)];
+        small_scratch.body.push(BlockStmt::BlockReduce {
+            dst: "tot".to_owned(),
+            op: BlockReduceOp::Sum,
+            value: BlockExpr::f32_lit(1.0),
+            scratch: "s_small".to_owned(),
+            width: 256,
+            trailing_barrier: false,
+        });
+        let err = run_block_passes(&mut small_scratch)
+            .expect_err("Pass 4 must reject undersized BlockReduce scratch for Vulkan");
+        assert!(matches!(
+            err,
+            BlockPassError::ReduceScratchTooSmall {
+                allocated_slots: 8,
+                required_slots: 256,
+                width: 256,
+                backend: BackendMemoryModel::Vulkan,
+                ..
+            }
+        ));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn any_uniformity() -> Uniformity {
+        match kani::any::<u8>() % 3 {
+            0 => Uniformity::CtaUniform,
+            1 => Uniformity::WarpUniform,
+            _ => Uniformity::LaneVarying,
+        }
+    }
+
+    fn any_backend() -> BackendMemoryModel {
+        match kani::any::<u8>() & 3 {
+            0 => BackendMemoryModel::Cuda,
+            1 => BackendMemoryModel::Metal,
+            2 => BackendMemoryModel::Vulkan,
+            _ => BackendMemoryModel::Cpu,
+        }
+    }
+
+    /// Proves that `Uniformity::join` satisfies all bounded join-semilattice axioms
+    /// (idempotence, commutativity, associativity, bottom/top identities) and order
+    /// monotonicity across all 3 lattice elements (`CtaUniform < WarpUniform < LaneVarying`).
+    #[kani::proof]
+    fn proof_uniformity_lattice_laws_and_monotonicity() {
+        let a = any_uniformity();
+        let b = any_uniformity();
+        let c = any_uniformity();
+
+        // Idempotence, commutativity, associativity.
+        assert!(a.join(a) == a);
+        assert!(a.join(b) == b.join(a));
+        assert!(a.join(b).join(c) == a.join(b.join(c)));
+
+        // Bottom (CtaUniform) identity and Top (LaneVarying) absorber.
+        assert!(Uniformity::CtaUniform.join(a) == a);
+        assert!(Uniformity::LaneVarying.join(a) == Uniformity::LaneVarying);
+
+        // Upper-bound & monotonicity laws.
+        assert!(a <= a.join(b));
+        assert!(b <= a.join(b));
+        if a <= b {
+            assert!(a.join(c) <= b.join(c));
+        }
+    }
+
+    /// Proves `gcd_usize` mathematical correctness and soundness of Pass 3's
+    /// `AlignProof::StaticMultiple` divisibility rules for linear index arithmetic.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn proof_gcd_and_static_multiple_align_soundness() {
+        let f0 = usize::from((kani::any::<u8>() & 0x1F).max(1)); // 1..=31
+        let f1 = usize::from((kani::any::<u8>() & 0x1F).max(1)); // 1..=31
+        let x = usize::from(kani::any::<u8>() & 0x07); // 0..=7
+        let y = usize::from(kani::any::<u8>() & 0x07); // 0..=7
+        let elem_bytes: usize = 1usize << (kani::any::<u8>() % 5); // 1, 2, 4, 8, 16
+        let req_bytes: usize = 1usize << (kani::any::<u8>() % 5); // 1, 2, 4, 8, 16
+
+        // GCD base cases, commutativity, and exact divisibility.
+        assert!(gcd_usize(0, f0) == f0);
+        assert!(gcd_usize(f0, 0) == f0);
+        let g = gcd_usize(f0, f1);
+        assert!(g == gcd_usize(f1, f0));
+        assert!(g > 0 && g <= f0 && g <= f1);
+        assert!(f0 % g == 0);
+        assert!(f1 % g == 0);
+
+        // Pass 3 Add/Sub symbolic factor soundness: `gcd(f0, f1)` divides `f0*x ± f1*y`.
+        let idx0 = f0 * x;
+        let idx1 = f1 * y;
+        let sum_idx = idx0 + idx1;
+        let diff_idx = idx0.abs_diff(idx1);
+        assert!(sum_idx % g == 0);
+        assert!(diff_idx % g == 0);
+
+        // Pass 3 `StaticMultiple` alignment soundness: whenever `g * elem_bytes` is a multiple
+        // of power-of-two `req_bytes`, EVERY concrete byte offset is aligned to `req_bytes`.
+        let byte_factor = g.saturating_mul(elem_bytes);
+        if byte_factor.is_multiple_of(req_bytes) {
+            assert!((sum_idx * elem_bytes).is_multiple_of(req_bytes));
+            assert!((diff_idx * elem_bytes).is_multiple_of(req_bytes));
+        }
+
+        // Pass 3 Mul alignment soundness: `(f0 * f1) * elem_bytes` divides `(f0*x)*(f1*y)*elem_bytes`.
+        let mul_factor = f0.saturating_mul(f1).saturating_mul(elem_bytes);
+        if mul_factor.is_multiple_of(req_bytes) {
+            assert!((idx0 * idx1 * elem_bytes).is_multiple_of(req_bytes));
+        }
+    }
+
+    /// Proves that whenever Pass 4 accepts `alloc_slots >= required_reduce_slots(width, backend)`,
+    /// every thread index, warp/simdgroup slot, tree-reduction partner, and broadcast index
+    /// emitted by CUDA, Metal, Vulkan, and CPU `BlockReduce` printers stays strictly in bounds.
+    #[kani::proof]
+    fn proof_block_reduce_scratch_bounds_safety() {
+        let width: u32 = u32::from((kani::any::<u16>() & 0x03FF).max(1)); // 1..=1023
+        let backend = any_backend();
+        let alloc_slots = usize::from(kani::any::<u16>() & 0x07FF); // 0..=2047
+
+        let req = required_reduce_slots(width, backend);
+        assert!(req >= 1);
+
+        // Vulkan always needs at least as many slots as CUDA/Metal, and >= CPU.
+        assert!(
+            required_reduce_slots(width, BackendMemoryModel::Vulkan)
+                >= required_reduce_slots(width, BackendMemoryModel::Cuda)
+        );
+        assert!(
+            required_reduce_slots(width, BackendMemoryModel::Cuda)
+                == required_reduce_slots(width, BackendMemoryModel::Metal)
+        );
+        assert!(
+            required_reduce_slots(width, BackendMemoryModel::Cuda)
+                >= required_reduce_slots(width, BackendMemoryModel::Cpu)
+        );
+
+        // Monotonicity in width.
+        let width2: u32 = u32::from((kani::any::<u16>() & 0x03FF).max(1));
+        if width <= width2 {
+            assert!(
+                required_reduce_slots(width, backend) <= required_reduce_slots(width2, backend)
+            );
+        }
+
+        kani::assume(alloc_slots >= req);
+
+        // Broadcast slot `0` is always in bounds across all 4 backends.
+        assert!(0 < alloc_slots);
+
+        let tid: u32 = u32::from(kani::any::<u16>() & 0x03FF);
+        kani::assume(tid < width);
+
+        match backend {
+            BackendMemoryModel::Cuda | BackendMemoryModel::Metal => {
+                // Warp / simdgroup slot write: `scratch[tid >> 5]`.
+                let sg = (tid >> 5) as usize;
+                assert!(sg < alloc_slots);
+                // Thread 0 loop over `0..width.max(32).div_ceil(32)`.
+                let groups = width.max(32).div_ceil(32);
+                let g = u32::from(kani::any::<u8>());
+                kani::assume(g < groups);
+                assert!((g as usize) < alloc_slots);
+            }
+            BackendMemoryModel::Vulkan => {
+                // Initial lane write: `scratch[tid]`.
+                assert!((tid as usize) < alloc_slots);
+                // Tree-reduction step: `stride <= width.max(2) / 2` and `tid < stride`.
+                let half = width.max(2) / 2;
+                let stride: u32 = u32::from((kani::any::<u16>() & 0x03FF).max(1));
+                kani::assume(stride <= half);
+                if tid < stride {
+                    assert!((tid as usize) < alloc_slots);
+                    assert!(((tid + stride) as usize) < alloc_slots);
+                }
+            }
+            BackendMemoryModel::Cpu => {
+                assert!(alloc_slots >= 1);
+            }
+        }
     }
 }
