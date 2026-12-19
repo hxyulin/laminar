@@ -183,5 +183,64 @@ pub fn emit_utility_desc_metal(out: &mut String, sym: &str, spec: &UtilitySpec) 
             );
             [1, 1, 1]
         }
+        UtilityOp::QuantActInt8 => {
+            let _ = writeln!(
+                out,
+                "// Composable Utility IR (per-row symmetric INT8 activation quantizer)\n\
+                 kernel void {sym}(\n\
+                     {sig}\n\
+                 ) {{\n\
+                     int row = int(tgid.x) * 8 + int(sg);\n\
+                     if (row >= p.rows) return;\n\
+                     device const bfloat* sr = src + ulong(row) * ulong(p.k);\n\
+                     device char* dr = dst_q + ulong(row) * ulong(p.k);\n\
+                     float amax = 0.0f;\n\
+                     for (int c = int(lane); c < p.k; c += 32) {{\n\
+                         amax = max(amax, fabs(float(sr[c])));\n\
+                     }}\n\
+                     amax = simd_max(amax);\n\
+                     float scale = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;\n\
+                     float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;\n\
+                     if (lane == 0u) dst_scale[row] = scale;\n\
+                     for (int c = int(lane); c < p.k; c += 32) {{\n\
+                         int q = clamp(int(rint(float(sr[c]) * inv)), -127, 127);\n\
+                         dr[c] = char(q);\n\
+                     }}\n\
+                 }}"
+            );
+            [1, 1, 1]
+        }
+        UtilityOp::EmbedWideInit => {
+            let _ = writeln!(
+                out,
+                "// Composable Utility IR (wide residual stream embedding initialization)\n\
+                 kernel void {sym}(\n\
+                     {sig}\n\
+                 ) {{\n\
+                     uint col = tgid.x * 256u + tid;\n\
+                     uint row = tgid.y;\n\
+                     if (col >= p.dim || row >= p.num_tokens) return;\n\
+                     uint tok = token_ids[row];\n\
+                     float val = float(embed_table[ulong(tok) * ulong(p.dim) + ulong(col)]);\n\
+                     ulong base = ulong(row) * ulong(p.num_streams) * ulong(p.dim) + ulong(col);\n\
+                     for (uint s = 0u; s < p.num_streams; ++s) {{\n\
+                         streams[base + ulong(s) * ulong(p.dim)] = val;\n\
+                     }}\n\
+                 }}"
+            );
+            [12, 1, 1]
+        }
+        UtilityOp::GemvFp8 | UtilityOp::LinearInt8Dp4a => {
+            let _ = writeln!(
+                out,
+                "// Composable Utility IR (CUDA-specialized FP8/INT8 dp4a GEMV Metal ABI stub)\n\
+                 kernel void {sym}(\n\
+                     {sig}\n\
+                 ) {{\n\
+                     (void)tgid; (void)tid; (void)sg; (void)lane; (void)p;\n\
+                 }}"
+            );
+            [1, 1, 1]
+        }
     }
 }

@@ -376,14 +376,77 @@ pub fn emit_scan_metal(
             [default_gx, 1, 1]
         }
 
-        // Pointer-table indirect batched modes are CUDA-specific (raw u64 GPU pointers);
+        // Pointer-table indirect batched & GDN commit/verify modes are CUDA-specific;
         // on Metal emit a valid compile-clean stub preserving exact buffer bindings.
-        ScanExecMode::BatchIndirect { .. } | ScanExecMode::BatchVerifyIndirect { .. } => {
+        ScanExecMode::BatchIndirect { .. }
+        | ScanExecMode::BatchVerifyIndirect { .. }
+        | ScanExecMode::VerifyRecord
+        | ScanExecMode::CommitReplay
+        | ScanExecMode::CommitReplayBatch
+        | ScanExecMode::CommitReplayMultiSlot => {
             let _ = writeln!(
                 out,
                 "    (void)gid; (void)tgid; (void)tid; (void)p;\n\
-                     // Pointer-table indirect batched scan uses raw 64-bit device pointers (CUDA-only).\n\
+                     // CUDA-specific indirect/commit-replay scan mode.\n\
                  }}"
+            );
+            [default_gx, 1, 1]
+        }
+        ScanExecMode::InPlaceSnapshots => {
+            let w_buf = spec.weight_buf.as_deref().expect("validated weight");
+            let w_enc = buf_encs.get(w_buf).copied().unwrap_or(QuantEncoding::Bf16);
+            let st_buf = spec.state_buf.as_deref().expect("validated state");
+            let hist_buf = spec.hist_buf.as_deref().expect("validated hist");
+            let rows_p = format!("p.{}", spec.rows_param.as_deref().expect("validated rows"));
+            let stride_p = spec
+                .input_stride_param
+                .as_deref()
+                .map_or_else(|| ch_p.clone(), |s| format!("p.{s}"));
+            let snap_p = spec
+                .save_snapshots_param
+                .as_deref()
+                .map(|s| format!("p.{s}"));
+            let load_w = decode_metal(w_enc, &format!("{w_buf}[w_base + ulong(i)]"));
+            let load_s = decode_metal(st_enc, &format!("{st_buf}[s_base + ulong(i)]"));
+            let load_x = decode_metal(in_enc, &format!("{in_buf}[idx]"));
+            let dot_c = conv_dot_metal(k, dil, "x_cur");
+            let ep_c = ep_expr_for("t", "idx");
+            let store_in = encode_metal(in_enc, &ep_c);
+            let store_s = encode_metal(st_enc, "s[i]");
+            let snap_block = if let Some(sp) = snap_p {
+                format!(
+                    "        if ({sp} != 0u) {{\n\
+                             ulong sb = ulong(t) * snap_stride + s_base;\n\
+                             for (int i = 0; i < {st_len}; ++i) {hist_buf}[sb + ulong(i)] = s[i];\n\
+                         }}\n"
+                )
+            } else {
+                String::new()
+            };
+            let _ = writeln!(
+                out,
+                "    uint c = tgid.x * {threads}u + tid;\n\
+                     if (c >= uint({ch_p})) return;\n\
+                     ulong w_base = ulong(c) * {k}ul;\n\
+                     float _sw[{k}];\n\
+                     for (int i = 0; i < {k}; ++i) _sw[i] = {load_w};\n\
+                     ulong s_base = ulong(c) * {st_len}ul;\n\
+                     float s[{st_len}];\n\
+                     for (int i = 0; i < {st_len}; ++i) s[i] = {load_s};\n\
+                     ulong snap_stride = ulong({ch_p}) * {st_len}ul;\n\
+                     for (uint t = 0u; t < uint({rows_p}); ++t) {{\n\
+                         ulong idx = ulong(t) * ulong({stride_p}) + ulong(c);\n\
+                         float x_cur = {load_x};\n\
+                         float acc = {dot_c};\n\
+                         for (int i = 0; i < {}; ++i) s[i] = s[i + 1];\n\
+                         s[{}] = x_cur;\n\
+                         {in_buf}[idx] = {store_in};\n\
+                 {snap_block}\
+                     }}\n\
+                     for (int i = 0; i < {st_len}; ++i) {st_buf}[s_base + ulong(i)] = {store_s};\n\
+                 }}",
+                st_len - 1,
+                st_len - 1
             );
             [default_gx, 1, 1]
         }
@@ -402,6 +465,25 @@ fn emit_delta_rule_metal(
     buf_encs: &BTreeMap<&str, QuantEncoding>,
     scalars: &[(&str, QuantEncoding)],
 ) -> [u32; 3] {
+    if buf_encs.contains_key("b_in")
+        || matches!(
+            spec.mode,
+            ScanExecMode::BatchIndirect { .. }
+                | ScanExecMode::BatchVerifyIndirect { .. }
+                | ScanExecMode::VerifyRecord
+                | ScanExecMode::CommitReplay
+                | ScanExecMode::CommitReplayBatch
+                | ScanExecMode::CommitReplayMultiSlot
+        )
+    {
+        let _ = writeln!(
+            out,
+            "    (void)gid; (void)tgid; (void)tid; (void)sg; (void)lane; (void)p;\n\
+                 // Qwen 4 GDN CUDA-specific recurrence/verify/commit-replay kernel.\n\
+             }}"
+        );
+        return [spec.nominal_channels.clamp(1, 256) as u32, 1, 1];
+    }
     let rank = spec.householder_rank;
     let st_enc = spec.state_encoding();
     let in_buf = spec.input_buf.as_str();

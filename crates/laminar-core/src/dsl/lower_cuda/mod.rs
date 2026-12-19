@@ -176,6 +176,14 @@ fn emit_needed_preludes(out: &mut String, programs: &[KernelProgram]) {
     {
         super::lower_moe_cuda::emit_moe_cuda_prelude(out);
     }
+    if programs.iter().any(|p| {
+        matches!(
+            p.body,
+            KernelBody::Scan(ref s) if s.kind == super::scan_ir::ScanKind::DeltaRule
+        )
+    }) {
+        super::lower_scan_cuda::emit_scan_delta_cuda_prelude(out);
+    }
 
     // Emit any `.lam`-defined `prelude cuda <name>` blocks referenced via `uses <name>;` once per TU.
     let mut emitted_custom = std::collections::BTreeSet::new();

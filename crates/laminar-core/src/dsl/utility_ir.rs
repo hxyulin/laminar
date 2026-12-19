@@ -34,6 +34,14 @@ pub enum UtilityOp {
     QuantActNvfp4,
     /// Per-row dynamic FP8 E4M3 activation quantizer for W4A8 TC GEMM.
     QuantActFp8E4m3,
+    /// Per-row symmetric INT8 activation quantizer (`[-127, 127]` + per-row F32 scale).
+    QuantActInt8,
+    /// Wide residual stream embedding lookup initializing all `num_streams` FP32 streams.
+    EmbedWideInit,
+    /// Per-row FP8 E4M3 GEMV (single-row SMEM-staged or small-batch 1..=8 rows).
+    GemvFp8,
+    /// Multi-segment native INT8 `dp4a` GEMV (1-row fused quant, multi-row, or LM-head argmax).
+    LinearInt8Dp4a,
 }
 
 impl UtilityOp {
@@ -45,6 +53,10 @@ impl UtilityOp {
             Self::Argmax => "argmax",
             Self::QuantActNvfp4 => "quant_act_nvfp4",
             Self::QuantActFp8E4m3 => "quant_act_fp8_e4m3",
+            Self::QuantActInt8 => "quant_act_int8",
+            Self::EmbedWideInit => "embed_wide_init",
+            Self::GemvFp8 => "gemv_fp8",
+            Self::LinearInt8Dp4a => "linear_int8_dp4a",
         }
     }
 }
@@ -79,8 +91,9 @@ impl UtilitySpec {
     pub const fn primary_encoding(&self) -> QuantEncoding {
         match self.op {
             UtilityOp::EmbedQuant | UtilityOp::QuantActNvfp4 => QuantEncoding::Nvfp4,
-            UtilityOp::QuantActFp8E4m3 => QuantEncoding::Fp8E4m3,
-            UtilityOp::Argmax => self.in_enc,
+            UtilityOp::QuantActFp8E4m3 | UtilityOp::GemvFp8 => QuantEncoding::Fp8E4m3,
+            UtilityOp::QuantActInt8 | UtilityOp::LinearInt8Dp4a => QuantEncoding::Int8,
+            UtilityOp::Argmax | UtilityOp::EmbedWideInit => self.in_enc,
         }
     }
 
@@ -88,9 +101,13 @@ impl UtilitySpec {
     #[must_use]
     pub const fn output_encoding(&self) -> QuantEncoding {
         match self.op {
-            UtilityOp::EmbedQuant => self.out_enc,
+            UtilityOp::EmbedQuant
+            | UtilityOp::EmbedWideInit
+            | UtilityOp::GemvFp8
+            | UtilityOp::LinearInt8Dp4a => self.out_enc,
             UtilityOp::Argmax => QuantEncoding::U32,
             UtilityOp::QuantActNvfp4 | UtilityOp::QuantActFp8E4m3 => QuantEncoding::U8,
+            UtilityOp::QuantActInt8 => QuantEncoding::Int8,
         }
     }
 
@@ -147,6 +164,38 @@ impl UtilitySpec {
                 buf("x_scale", ArgRole::Output, QuantEncoding::F32, false),
                 scl("m", QuantEncoding::U32),
                 scl("k", QuantEncoding::U32),
+            ],
+            UtilityOp::QuantActInt8 => vec![
+                buf("src", ArgRole::ReadOnlyWeight, self.in_enc, true),
+                buf("dst_q", ArgRole::Output, QuantEncoding::Int8, false),
+                buf("dst_scale", ArgRole::Output, QuantEncoding::F32, false),
+                scl("rows", QuantEncoding::I32),
+                scl("k", QuantEncoding::I32),
+            ],
+            UtilityOp::EmbedWideInit => vec![
+                buf("embed_table", ArgRole::ReadOnlyWeight, self.in_enc, true),
+                buf("token_ids", ArgRole::Metadata, QuantEncoding::U32, true),
+                buf("streams", ArgRole::Output, self.out_enc, false),
+                scl("num_tokens", QuantEncoding::U32),
+                scl("dim", QuantEncoding::U32),
+                scl("num_streams", QuantEncoding::U32),
+            ],
+            UtilityOp::GemvFp8 => vec![
+                buf("w", ArgRole::ReadOnlyWeight, QuantEncoding::Fp8E4m3, true),
+                buf("scale", ArgRole::ReadOnlyWeight, QuantEncoding::F32, true),
+                buf("x", ArgRole::ReadOnlyWeight, QuantEncoding::Bf16, true),
+                buf("out", ArgRole::Output, self.out_enc, false),
+                scl("n", QuantEncoding::I32),
+                scl("k", QuantEncoding::I32),
+                scl("rows_per_warp", QuantEncoding::I32),
+            ],
+            UtilityOp::LinearInt8Dp4a => vec![
+                buf("w", ArgRole::ReadOnlyWeight, QuantEncoding::Int8, true),
+                buf("w_scale", ArgRole::ReadOnlyWeight, QuantEncoding::F32, true),
+                buf("x", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf("partial_vals", ArgRole::Output, QuantEncoding::F32, false),
+                buf("partial_idxs", ArgRole::Output, QuantEncoding::I32, false),
+                scl("vocab", QuantEncoding::I32),
             ],
         }
     }
@@ -216,6 +265,10 @@ impl UtilitySpec {
         match self.op {
             UtilityOp::EmbedQuant | UtilityOp::QuantActNvfp4 | UtilityOp::QuantActFp8E4m3 => 8 * 4,
             UtilityOp::Argmax => 8 * 8,
+            UtilityOp::QuantActInt8
+            | UtilityOp::EmbedWideInit
+            | UtilityOp::GemvFp8
+            | UtilityOp::LinearInt8Dp4a => 0,
         }
     }
 
@@ -226,7 +279,12 @@ impl UtilitySpec {
             return match self.op {
                 UtilityOp::EmbedQuant => 8 * 4,
                 UtilityOp::Argmax => 256 * 8,
-                UtilityOp::QuantActNvfp4 | UtilityOp::QuantActFp8E4m3 => 0,
+                UtilityOp::QuantActNvfp4
+                | UtilityOp::QuantActFp8E4m3
+                | UtilityOp::QuantActInt8
+                | UtilityOp::EmbedWideInit
+                | UtilityOp::GemvFp8
+                | UtilityOp::LinearInt8Dp4a => 0,
             };
         }
         self.estimated_smem_bytes()
@@ -282,12 +340,19 @@ impl UtilitySpec {
                     "utility_desc `argmax` requires `in_enc = f32`"
                 );
             }
-            UtilityOp::QuantActNvfp4 | UtilityOp::QuantActFp8E4m3 => {
+            UtilityOp::QuantActNvfp4 | UtilityOp::QuantActFp8E4m3 | UtilityOp::QuantActInt8 => {
                 ensure!(
                     self.in_enc == QuantEncoding::Bf16,
                     "utility_desc activation quantizer requires `in_enc = bf16`"
                 );
             }
+            UtilityOp::EmbedWideInit => {
+                ensure!(
+                    self.in_enc == QuantEncoding::Bf16 && self.out_enc == QuantEncoding::F32,
+                    "utility_desc `embed_wide_init` requires `in_enc = bf16` and `out_enc = f32`"
+                );
+            }
+            UtilityOp::GemvFp8 | UtilityOp::LinearInt8Dp4a => {}
         }
         Ok(())
     }

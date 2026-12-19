@@ -1,79 +1,11 @@
-#[doc("Qwen 4 kernel `qwen4_expert_group` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Declarative MoeSpec Qwen 4 block-1024 expert histogram, prefix scan, tile generation, and permute (exact 6-arg ABI).")]
 #[occupancy(min_blocks = 1, max_spills = 0)]
-kernel qwen4_expert_group<N: dim = 1>(
-    weight topk_ids: Tensor<[N], i32>,
-    out perm: Tensor<[N], i32>,
-    out tiles: Tensor<[N], i32>,
-    out group_counts: Tensor<[N], i32>,
-    param pairs: i32,
-    param num_experts: i32,
-) {
-    grid (1, 1, 1);
-    smem 0;
-
-    schedule {
-        threads: 1024,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4_experts;
-    int4* tiles4 = reinterpret_cast<int4*>(tiles);
-    __shared__ int counts[kMaxExperts];
-    __shared__ int write_off[kMaxExperts];
-    __shared__ int warp_sums[32];
-
-    const int tid = threadIdx.x;
-    counts[tid] = 0;
-    __syncthreads();
-
-    for (int p = tid; p < pairs; p += kGroupThreads) {
-        const int e = topk_ids[p];
-        if (e >= 0 && e < num_experts) {
-            atomicAdd(&counts[e], 1);
-        }
-    }
-    __syncthreads();
-
-    const int cnt = tid < num_experts ? counts[tid] : 0;
-    const int tile_cnt = (cnt + kTileT - 1) / kTileT;
-    const int end_pos = block_scan_1024(cnt, warp_sums);
-    const int start_pos = end_pos - cnt;
-    if (tid < num_experts) {
-        write_off[tid] = start_pos;
-    }
-    const int end_tile = block_scan_1024(tile_cnt, warp_sums);
-    const int start_tile = end_tile - tile_cnt;
-
-    if (tid == num_experts - 1) {
-        group_counts[0] = end_tile;
-        group_counts[1] = end_pos;
-    }
-    if (tid < num_experts) {
-        for (int ti = 0; ti < tile_cnt; ++ti) {
-            tiles4[start_tile + ti] =
-                make_int4(tid, start_pos + ti * kTileT, min(kTileT, cnt - ti * kTileT), 0);
-        }
-    }
-    __syncthreads();
-
-    for (int p = tid; p < pairs; p += kGroupThreads) {
-        const int e = topk_ids[p];
-        if (e >= 0 && e < num_experts) {
-            const int dst = atomicAdd(&write_off[e], 1);
-            perm[dst] = p;
-        }
-    }"#;
-    }
+kernel qwen4_expert_group {
+    moe_desc(
+        op = expert_group,
+        num_experts = 256,
+        top_k = 8,
+    );
 }
 
 #[doc("Qwen 4 kernel `qwen4_experts_gate_up_fp8_b128_grouped` migrated from Siphon CUDA into Laminar stdlib.")]

@@ -1181,6 +1181,128 @@ pub fn emit_attention_desc_metal(
             );
             [spec.num_q_heads as u32, 1, 1]
         }
+        AttentionOp::DsaIndexerScores => {
+            let k_load = match spec.kv_enc {
+                QuantEncoding::Fp8E4m3 => {
+                    "    device const uchar* kc = idx_k_q + ulong(k_pos) * 128ul;\n\
+                         uchar4 kb = *(device const uchar4*)(kc + lane * 4u);\n\
+                         float ks = idx_k_s[k_pos];\n\
+                         float4 kf = float4(::e4m3_to_f32(kb.x), ::e4m3_to_f32(kb.y), ::e4m3_to_f32(kb.z), ::e4m3_to_f32(kb.w)) * ks;"
+                }
+                QuantEncoding::Int4G32 => {
+                    "    device const uchar* kc = idx_k_q + ulong(k_pos) * 64ul;\n\
+                         ushort packed = *(device const ushort*)(kc + lane * 2u);\n\
+                         float ks = float(idx_k_s[ulong(k_pos) * 4ul + (lane >> 3u)]);\n\
+                         float4 kf = float4(float(int(packed & 0xfu) - 8), float(int((packed >> 4u) & 0xfu) - 8), float(int((packed >> 8u) & 0xfu) - 8), float(int((packed >> 12u) & 0xfu) - 8)) * ks;"
+                }
+                _ => {
+                    "    device const bfloat* kc = idx_k_cache + ulong(k_pos) * 128ul;\n\
+                         bfloat4 kv = *(device const bfloat4*)(kc + lane * 4u);\n\
+                         float4 kf = float4(float(kv.x), float(kv.y), float(kv.z), float(kv.w));"
+                }
+            };
+            let _ = writeln!(
+                out,
+                "    uint sg_id = sg;\n\
+                     uint row = tgid.y;\n\
+                     uint k_pos = tgid.x * 4u + sg_id;\n\
+                     if (row >= p.num_tokens) return;\n\
+                     uint q_pos = p.start_pos + row;\n\
+                     if (k_pos > q_pos) return;\n\
+                     if (k_pos == q_pos) {{\n\
+                         if (lane == 0u) scores[ulong(row) * ulong(p.score_stride) + k_pos] = 3.402823e38f;\n\
+                         return;\n\
+                     }}\n\
+                 {k_load}\n\
+                     device const bfloat* qr = q_idx + ulong(row) * 512ul;\n\
+                     device const bfloat* wr = kw + ulong(row) * ulong(p.kw_stride) + 128ul;\n\
+                     float total = 0.0f;\n\
+                     for (uint h = 0u; h < 4u; ++h) {{\n\
+                         bfloat4 qv = *(device const bfloat4*)(qr + h * 128u + lane * 4u);\n\
+                         float dot = simd_sum(float(qv.x) * kf.x + float(qv.y) * kf.y + float(qv.z) * kf.z + float(qv.w) * kf.w);\n\
+                         float w = float(wr[h]) * p.weights_scale;\n\
+                         total += w * max(0.0f, dot);\n\
+                     }}\n\
+                     if (lane == 0u) scores[ulong(row) * ulong(p.score_stride) + k_pos] = total;\n\
+                 }}"
+            );
+            [512, 1, 1]
+        }
+        AttentionOp::DsaIdxKNormAppend => {
+            let _ = writeln!(
+                out,
+                "    uint row = tgid.x;\n\
+                     if (row >= p.num_tokens) return;\n\
+                     threadgroup float s_sum[4];\n\
+                     float xv = float(kw[ulong(row) * ulong(p.kw_stride) + tid]);\n\
+                     float ws = simd_sum(xv);\n\
+                     if (lane == 0u) s_sum[sg] = ws;\n\
+                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     float m = (s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3]) * (1.0f / 128.0f);\n\
+                     float d = xv - m;\n\
+                     float wsq = simd_sum(d * d);\n\
+                     if (lane == 0u) s_sum[sg] = wsq;\n\
+                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     float inv_std = rsqrt((s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3]) * (1.0f / 128.0f) + p.eps);\n\
+                     float y = fma(d * inv_std, float(k_norm_w[tid]), float(k_norm_b[tid]));\n\
+                     float amax = simd_max(fabs(y));\n\
+                     half sc_h = half(max(amax * (1.0f / 7.0f), 1e-12f));\n\
+                     float sc = float(sc_h);\n\
+                     ulong dst_pos = ulong(p.start_pos) + ulong(row);\n\
+                     if (lane == 0u) idx_k_s[dst_pos * 4ul + sg] = sc_h;\n\
+                     uint q_u = uint(clamp(rint(y / sc), -7.0f, 7.0f) + 8.0f);\n\
+                     uint peer = simd_shuffle_xor(q_u, 1u);\n\
+                     if ((tid & 1u) == 0u) idx_k_q[dst_pos * 64ul + (tid >> 1u)] = uchar((q_u & 0xfu) | ((peer & 0xfu) << 4u));\n\
+                 }}"
+            );
+            [1, 1, 1]
+        }
+        AttentionOp::DsaIndexerTopk => {
+            let _ = writeln!(
+                out,
+                "    uint row = tgid.x;\n\
+                     uint sg_id = sg;\n\
+                     if (row >= p.num_tokens) return;\n\
+                     uint n_keys = p.start_pos + row + 1u;\n\
+                     if (n_keys <= p.topk) return;\n\
+                     device const float* row_scores = scores + ulong(row) * ulong(p.score_stride);\n\
+                     device uint* out_ids = topk_indices + ulong(row) * ulong(p.topk);\n\
+                     threadgroup uint tg_cnt[8];\n\
+                     threadgroup atomic_uint out_cursor;\n\
+                     uint lo = 0u, hi = 0xFFFFFFFFu;\n\
+                     while (lo < hi) {{\n\
+                         uint mid = lo + ((hi - lo) >> 1) + 1u;\n\
+                         uint local_c = 0u;\n\
+                         for (uint k = tid; k < n_keys; k += 256u) {{\n\
+                             if (laminar_metal::float_to_ordered_u32(row_scores[k]) >= mid) local_c += 1u;\n\
+                         }}\n\
+                         uint s = simd_sum(local_c);\n\
+                         if (lane == 0u) tg_cnt[sg_id] = s;\n\
+                         threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                         uint total = 0u;\n\
+                         for (uint i = 0u; i < 8u; ++i) total += tg_cnt[i];\n\
+                         if (total >= p.topk) lo = mid; else hi = mid - 1u;\n\
+                         threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     }}\n\
+                     if (tid == 0u) atomic_store_explicit(&out_cursor, 0u, memory_order_relaxed);\n\
+                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     for (uint k = tid; k < n_keys; k += 256u) {{\n\
+                         if (laminar_metal::float_to_ordered_u32(row_scores[k]) > lo) {{\n\
+                             uint pos = atomic_fetch_add_explicit(&out_cursor, 1u, memory_order_relaxed);\n\
+                             if (pos < p.topk) out_ids[pos] = k;\n\
+                         }}\n\
+                     }}\n\
+                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     for (uint k = tid; k < n_keys; k += 256u) {{\n\
+                         if (laminar_metal::float_to_ordered_u32(row_scores[k]) == lo) {{\n\
+                             uint pos = atomic_fetch_add_explicit(&out_cursor, 1u, memory_order_relaxed);\n\
+                             if (pos < p.topk) out_ids[pos] = k;\n\
+                         }}\n\
+                     }}\n\
+                 }}"
+            );
+            [1, 1, 1]
+        }
     }
 }
 

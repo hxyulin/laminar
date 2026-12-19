@@ -5698,6 +5698,7 @@ impl Parser {
         let mut interleaved_scales: Option<bool> = None;
         let mut scalar_outer_scale: Option<bool> = None;
         let mut u32_dims: Option<bool> = None;
+        let mut strided_io: Option<bool> = None;
 
         while !self.at(&TokenKind::RParen) {
             let (field, fspan) = self.expect_ident("tiled_gemm parameter name")?;
@@ -5794,6 +5795,12 @@ impl Parser {
                     "u32_dims",
                     fspan,
                 )?,
+                "strided_io" => set_once(
+                    &mut strided_io,
+                    self.expect_bool("strided_io")?,
+                    "strided_io",
+                    fspan,
+                )?,
                 other => {
                     return Err(ParseError::new(
                         fspan,
@@ -5865,6 +5872,7 @@ impl Parser {
             interleaved_scales: interleaved_scales.unwrap_or(false),
             scalar_outer_scale: scalar_outer_scale.unwrap_or(false),
             u32_dims: u32_dims.unwrap_or(false),
+            strided_io: strided_io.unwrap_or(false),
             extra_params: Vec::new(),
             epilogue: epilogue_expr,
         })
@@ -5915,6 +5923,8 @@ impl Parser {
         let mut rows_param: Option<String> = None;
         let mut batch_param: Option<String> = None;
         let mut window_param: Option<String> = None;
+        let mut input_stride_param: Option<String> = None;
+        let mut save_snapshots_param: Option<String> = None;
 
         while !self.at(&TokenKind::RParen) {
             let (field, fspan) = self.expect_ident("scan parameter name")?;
@@ -5979,6 +5989,11 @@ impl Parser {
                             };
                             ScanExecMode::BatchVerifyIndirect { batch_on_y: by }
                         }
+                        "in_place_snapshots" => ScanExecMode::InPlaceSnapshots,
+                        "verify_record" => ScanExecMode::VerifyRecord,
+                        "commit_replay" => ScanExecMode::CommitReplay,
+                        "commit_replay_batch" => ScanExecMode::CommitReplayBatch,
+                        "commit_replay_multi_slot" => ScanExecMode::CommitReplayMultiSlot,
                         other => {
                             return Err(ParseError::new(
                                 mspan,
@@ -6090,6 +6105,18 @@ impl Parser {
                     "window",
                     fspan,
                 )?,
+                "input_stride" => set_once(
+                    &mut input_stride_param,
+                    self.expect_ident("input_stride")?.0,
+                    "input_stride",
+                    fspan,
+                )?,
+                "save_snapshots" => set_once(
+                    &mut save_snapshots_param,
+                    self.expect_ident("save_snapshots")?.0,
+                    "save_snapshots",
+                    fspan,
+                )?,
                 other => {
                     return Err(ParseError::new(
                         fspan,
@@ -6161,6 +6188,8 @@ impl Parser {
             rows_param,
             batch_param,
             window_param,
+            input_stride_param,
+            save_snapshots_param,
             epilogue: epilogue_expr,
         })
     }
@@ -6201,6 +6230,9 @@ impl Parser {
                         "mqa_attn" => AttentionOp::MqaAttn,
                         "dflash_qk_norm_kv_append" => AttentionOp::DflashQkNormKvAppend,
                         "dflash_block_attn" => AttentionOp::DflashBlockAttn,
+                        "dsa_indexer_scores" => AttentionOp::DsaIndexerScores,
+                        "dsa_idx_k_norm_append" => AttentionOp::DsaIdxKNormAppend,
+                        "dsa_indexer_topk" => AttentionOp::DsaIndexerTopk,
                         other => {
                             return Err(ParseError::new(
                                 sp,
@@ -6429,6 +6461,10 @@ impl Parser {
                         "argmax" => UtilityOp::Argmax,
                         "quant_act_nvfp4" => UtilityOp::QuantActNvfp4,
                         "quant_act_fp8_e4m3" => UtilityOp::QuantActFp8E4m3,
+                        "quant_act_int8" => UtilityOp::QuantActInt8,
+                        "embed_wide_init" => UtilityOp::EmbedWideInit,
+                        "gemv_fp8" => UtilityOp::GemvFp8,
+                        "linear_int8_dp4a" => UtilityOp::LinearInt8Dp4a,
                         other => {
                             return Err(ParseError::new(
                                 sp,
@@ -6460,13 +6496,22 @@ impl Parser {
         let default_in = match op_val {
             UtilityOp::Argmax => QuantEncoding::F32,
             UtilityOp::EmbedQuant => QuantEncoding::Nvfp4,
-            UtilityOp::QuantActNvfp4 | UtilityOp::QuantActFp8E4m3 => QuantEncoding::Bf16,
+            UtilityOp::QuantActNvfp4
+            | UtilityOp::QuantActFp8E4m3
+            | UtilityOp::QuantActInt8
+            | UtilityOp::EmbedWideInit
+            | UtilityOp::GemvFp8
+            | UtilityOp::LinearInt8Dp4a => QuantEncoding::Bf16,
         };
         let default_out = match op_val {
-            UtilityOp::EmbedQuant => QuantEncoding::Bf16,
+            UtilityOp::EmbedQuant | UtilityOp::GemvFp8 | UtilityOp::LinearInt8Dp4a => {
+                QuantEncoding::Bf16
+            }
             UtilityOp::Argmax => QuantEncoding::U32,
             UtilityOp::QuantActNvfp4 => QuantEncoding::Nvfp4,
             UtilityOp::QuantActFp8E4m3 => QuantEncoding::Fp8E4m3,
+            UtilityOp::QuantActInt8 => QuantEncoding::Int8,
+            UtilityOp::EmbedWideInit => QuantEncoding::F32,
         };
         Ok(UtilitySpec {
             op: op_val,
@@ -6505,6 +6550,7 @@ impl Parser {
                         "expert_w1_act" => MoeOp::ExpertW1Act,
                         "expert_gate_up" => MoeOp::ExpertGateUp,
                         "expert_down_combine" => MoeOp::ExpertDownCombine,
+                        "expert_group" => MoeOp::ExpertGroup,
                         other => {
                             return Err(ParseError::new(
                                 sp,
@@ -6519,6 +6565,7 @@ impl Parser {
                     let parsed = match kw.as_str() {
                         "bf16" => MoeWeightEnc::Bf16,
                         "fp8_e4m3" => MoeWeightEnc::Fp8E4m3,
+                        "fp8_b128" => MoeWeightEnc::Fp8B128,
                         "mxfp8" => MoeWeightEnc::Mxfp8,
                         "mxfp4" => MoeWeightEnc::Mxfp4,
                         "nvfp4" => MoeWeightEnc::Nvfp4,

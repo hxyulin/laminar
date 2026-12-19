@@ -140,6 +140,10 @@ pub fn emit_tiled_gemm_desc_cuda(
         );
     }
 
+    if spec.is_strided_io() {
+        return emit_strided_io_gemm_cuda(out, sym, spec, &sig, &attrs);
+    }
+
     if spec.is_u32_bf16() {
         return emit_u32_bf16_gemm_cuda(out, sym, spec, &sig, &attrs);
     }
@@ -1222,4 +1226,395 @@ fn emit_u32_bf16_gemm_cuda(
         u32::try_from(spec.m.div_ceil(16)).unwrap_or(1).max(1),
         1,
     ]
+}
+
+/// Emits strided-slice `BF16` / `MXFP8` / `INT8` multi-row GEMV (`bm <= 8`) and 32x32x32 Tensor
+/// Core `m16n8k16` GEMM (`bm == 32`) kernels with exact `(x_stride, y_stride, x_col_offset,
+/// y_col_offset)` ABI.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Emits zero-spill CUDA multi-row GEMV (bf16/mxfp8/int8 -> bf16/f32) and 32x32x32 MMA GEMM."
+)]
+fn emit_strided_io_gemm_cuda(
+    out: &mut String,
+    sym: &str,
+    spec: &TiledGemmSpec,
+    sig: &str,
+    attrs: &str,
+) -> [u32; 3] {
+    if spec.bm <= 8 {
+        let out_f32 = spec.out_enc == QuantEncoding::F32;
+        let store_stmt = if out_f32 {
+            "y[dst] = s;"
+        } else {
+            "y[dst] = __float2bfloat16_rn(s);"
+        };
+        let helper_sym = format!("{sym}_rows_impl");
+        let (w_params, w_args, body) = match spec.weight_enc {
+            QuantEncoding::Bf16 => (
+                "const __nv_bfloat16* __restrict__ w",
+                "w",
+                format!(
+                    "    const __nv_bfloat16* wr = w + static_cast<uint64_t>(out_n) * static_cast<uint64_t>(k);\n\
+                         const bool vec8_ok = (((k | x_stride | x_col_offset) & 7u) == 0u) &&\n\
+                                              ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) &&\n\
+                                              ((reinterpret_cast<uintptr_t>(w) & 15u) == 0u);\n\
+                         const uint32_t k_vec = vec8_ok ? (k & ~255u) : 0u;\n\
+                         float acc[R];\n\
+                         #pragma unroll\n\
+                         for (int r = 0; r < R; ++r) acc[r] = 0.0f;\n\
+                         for (uint32_t idx = lane * 8u; idx < k_vec; idx += 256u) {{\n\
+                             const uint4 wv = *reinterpret_cast<const uint4*>(wr + idx);\n\
+                             const float w0 = siphon_dsl::bf16_lo(wv.x), w1 = siphon_dsl::bf16_hi(wv.x);\n\
+                             const float w2 = siphon_dsl::bf16_lo(wv.y), w3 = siphon_dsl::bf16_hi(wv.y);\n\
+                             const float w4 = siphon_dsl::bf16_lo(wv.z), w5 = siphon_dsl::bf16_hi(wv.z);\n\
+                             const float w6 = siphon_dsl::bf16_lo(wv.w), w7 = siphon_dsl::bf16_hi(wv.w);\n\
+                             #pragma unroll\n\
+                             for (int r = 0; r < R; ++r) {{\n\
+                                 const __nv_bfloat16* xr = x + static_cast<uint64_t>(row0 + static_cast<uint32_t>(r)) * static_cast<uint64_t>(x_stride) + x_col_offset;\n\
+                                 const uint4 xv = *reinterpret_cast<const uint4*>(xr + idx);\n\
+                                 acc[r] = fmaf(siphon_dsl::bf16_lo(xv.x), w0, acc[r]);\n\
+                                 acc[r] = fmaf(siphon_dsl::bf16_hi(xv.x), w1, acc[r]);\n\
+                                 acc[r] = fmaf(siphon_dsl::bf16_lo(xv.y), w2, acc[r]);\n\
+                                 acc[r] = fmaf(siphon_dsl::bf16_hi(xv.y), w3, acc[r]);\n\
+                                 acc[r] = fmaf(siphon_dsl::bf16_lo(xv.z), w4, acc[r]);\n\
+                                 acc[r] = fmaf(siphon_dsl::bf16_hi(xv.z), w5, acc[r]);\n\
+                                 acc[r] = fmaf(siphon_dsl::bf16_lo(xv.w), w6, acc[r]);\n\
+                                 acc[r] = fmaf(siphon_dsl::bf16_hi(xv.w), w7, acc[r]);\n\
+                             }}\n\
+                         }}\n\
+                         for (uint32_t c = k_vec + lane; c < k; c += 32u) {{\n\
+                             const float fw = __bfloat162float(wr[c]);\n\
+                             #pragma unroll\n\
+                             for (int r = 0; r < R; ++r) {{\n\
+                                 const __nv_bfloat16* xr = x + static_cast<uint64_t>(row0 + static_cast<uint32_t>(r)) * static_cast<uint64_t>(x_stride) + x_col_offset;\n\
+                                 acc[r] = fmaf(__bfloat162float(xr[c]), fw, acc[r]);\n\
+                             }}\n\
+                         }}\n\
+                         #pragma unroll\n\
+                         for (int r = 0; r < R; ++r) {{\n\
+                             const float s = siphon_dsl::warp_sum_f32(acc[r]);\n\
+                             if (lane == 0u) {{\n\
+                                 const uint64_t dst = static_cast<uint64_t>(row0 + static_cast<uint32_t>(r)) * static_cast<uint64_t>(y_stride) + static_cast<uint64_t>(y_col_offset) + static_cast<uint64_t>(out_n);\n\
+                                 {store_stmt}\n\
+                             }}\n\
+                         }}"
+                ),
+            ),
+            QuantEncoding::Mxfp8 => (
+                "const uint8_t* __restrict__ w_q, const uint8_t* __restrict__ w_s",
+                "w_q, w_s",
+                format!(
+                    "    const uint32_t n_blocks = k >> 5u;\n\
+                         const uint8_t* qr = w_q + static_cast<uint64_t>(out_n) * static_cast<uint64_t>(k);\n\
+                         const uint8_t* sr = w_s + static_cast<uint64_t>(out_n) * static_cast<uint64_t>(n_blocks);\n\
+                         const bool vec8_ok = (((x_stride | x_col_offset) & 7u) == 0u) &&\n\
+                                              ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) &&\n\
+                                              ((reinterpret_cast<uintptr_t>(qr) & 7u) == 0u);\n\
+                         float acc[R];\n\
+                         #pragma unroll\n\
+                         for (int r = 0; r < R; ++r) acc[r] = 0.0f;\n\
+                         uint32_t b0 = 0u;\n\
+                         if (vec8_ok) {{\n\
+                             const uint32_t lane_blk8 = lane >> 2u;\n\
+                             const uint32_t lane_off8 = (lane & 3u) * 8u;\n\
+                             for (; b0 + 8u <= n_blocks; b0 += 8u) {{\n\
+                                 const uint32_t b = b0 + lane_blk8;\n\
+                                 const float sc = __uint_as_float(static_cast<uint32_t>(sr[b]) << 23u);\n\
+                                 const uint32_t elem = (b << 5u) + lane_off8;\n\
+                                 const uint2 qv = *reinterpret_cast<const uint2*>(qr + elem);\n\
+                                 const float2 q01 = siphon_dsl::e4m3x2_to_float2(qv.x & 0xffffu);\n\
+                                 const float2 q23 = siphon_dsl::e4m3x2_to_float2(qv.x >> 16u);\n\
+                                 const float2 q45 = siphon_dsl::e4m3x2_to_float2(qv.y & 0xffffu);\n\
+                                 const float2 q67 = siphon_dsl::e4m3x2_to_float2(qv.y >> 16u);\n\
+                                 #pragma unroll\n\
+                                 for (int r = 0; r < R; ++r) {{\n\
+                                     const __nv_bfloat16* xr = x + static_cast<uint64_t>(row0 + static_cast<uint32_t>(r)) * static_cast<uint64_t>(x_stride) + x_col_offset;\n\
+                                     const uint4 xv = *reinterpret_cast<const uint4*>(xr + elem);\n\
+                                     float sub = fmaf(q01.x, siphon_dsl::bf16_lo(xv.x), 0.0f);\n\
+                                     sub = fmaf(q01.y, siphon_dsl::bf16_hi(xv.x), sub);\n\
+                                     sub = fmaf(q23.x, siphon_dsl::bf16_lo(xv.y), sub);\n\
+                                     sub = fmaf(q23.y, siphon_dsl::bf16_hi(xv.y), sub);\n\
+                                     sub = fmaf(q45.x, siphon_dsl::bf16_lo(xv.z), sub);\n\
+                                     sub = fmaf(q45.y, siphon_dsl::bf16_hi(xv.z), sub);\n\
+                                     sub = fmaf(q67.x, siphon_dsl::bf16_lo(xv.w), sub);\n\
+                                     sub = fmaf(q67.y, siphon_dsl::bf16_hi(xv.w), sub);\n\
+                                     acc[r] = fmaf(sub, sc, acc[r]);\n\
+                                 }}\n\
+                             }}\n\
+                         }}\n\
+                         for (uint32_t b = b0; b < n_blocks; ++b) {{\n\
+                             const float sc = __uint_as_float(static_cast<uint32_t>(sr[b]) << 23u);\n\
+                             const uint32_t elem = (b << 5u) + lane;\n\
+                             const float qf = siphon_dsl::e4m3_to_f32(qr[elem]);\n\
+                             #pragma unroll\n\
+                             for (int r = 0; r < R; ++r) {{\n\
+                                 const __nv_bfloat16* xr = x + static_cast<uint64_t>(row0 + static_cast<uint32_t>(r)) * static_cast<uint64_t>(x_stride) + x_col_offset;\n\
+                                 acc[r] = fmaf(qf * __bfloat162float(xr[elem]), sc, acc[r]);\n\
+                             }}\n\
+                         }}\n\
+                         #pragma unroll\n\
+                         for (int r = 0; r < R; ++r) {{\n\
+                             const float s = siphon_dsl::warp_sum_f32(acc[r]);\n\
+                             if (lane == 0u) {{\n\
+                                 const uint64_t dst = static_cast<uint64_t>(row0 + static_cast<uint32_t>(r)) * static_cast<uint64_t>(y_stride) + static_cast<uint64_t>(y_col_offset) + static_cast<uint64_t>(out_n);\n\
+                                 {store_stmt}\n\
+                             }}\n\
+                         }}"
+                ),
+            ),
+            QuantEncoding::Int8 => (
+                "const int8_t* __restrict__ w_q, const float* __restrict__ w_s",
+                "w_q, w_s",
+                format!(
+                    "    const int8_t* qr = w_q + static_cast<uint64_t>(out_n) * static_cast<uint64_t>(k);\n\
+                         const float row_scale = w_s[out_n];\n\
+                         const bool vec8_ok = (((x_stride | x_col_offset | k) & 7u) == 0u) &&\n\
+                                              ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) &&\n\
+                                              ((reinterpret_cast<uintptr_t>(qr) & 7u) == 0u);\n\
+                         float acc[R];\n\
+                         #pragma unroll\n\
+                         for (int r = 0; r < R; ++r) acc[r] = 0.0f;\n\
+                         uint32_t col0 = 0u;\n\
+                         if (vec8_ok) {{\n\
+                             for (; col0 + 256u <= k; col0 += 256u) {{\n\
+                                 const uint32_t elem = col0 + lane * 8u;\n\
+                                 const uint2 qv = *reinterpret_cast<const uint2*>(qr + elem);\n\
+                                 const float q0 = static_cast<float>(static_cast<int8_t>(qv.x & 0xffu));\n\
+                                 const float q1 = static_cast<float>(static_cast<int8_t>((qv.x >> 8u) & 0xffu));\n\
+                                 const float q2 = static_cast<float>(static_cast<int8_t>((qv.x >> 16u) & 0xffu));\n\
+                                 const float q3 = static_cast<float>(static_cast<int8_t>(qv.x >> 24u));\n\
+                                 const float q4 = static_cast<float>(static_cast<int8_t>(qv.y & 0xffu));\n\
+                                 const float q5 = static_cast<float>(static_cast<int8_t>((qv.y >> 8u) & 0xffu));\n\
+                                 const float q6 = static_cast<float>(static_cast<int8_t>((qv.y >> 16u) & 0xffu));\n\
+                                 const float q7 = static_cast<float>(static_cast<int8_t>(qv.y >> 24u));\n\
+                                 #pragma unroll\n\
+                                 for (int r = 0; r < R; ++r) {{\n\
+                                     const __nv_bfloat16* xr = x + static_cast<uint64_t>(row0 + static_cast<uint32_t>(r)) * static_cast<uint64_t>(x_stride) + x_col_offset;\n\
+                                     const uint4 xv = *reinterpret_cast<const uint4*>(xr + elem);\n\
+                                     float sub = fmaf(q0, siphon_dsl::bf16_lo(xv.x), acc[r]);\n\
+                                     sub = fmaf(q1, siphon_dsl::bf16_hi(xv.x), sub);\n\
+                                     sub = fmaf(q2, siphon_dsl::bf16_lo(xv.y), sub);\n\
+                                     sub = fmaf(q3, siphon_dsl::bf16_hi(xv.y), sub);\n\
+                                     sub = fmaf(q4, siphon_dsl::bf16_lo(xv.z), sub);\n\
+                                     sub = fmaf(q5, siphon_dsl::bf16_hi(xv.z), sub);\n\
+                                     sub = fmaf(q6, siphon_dsl::bf16_lo(xv.w), sub);\n\
+                                     acc[r] = fmaf(q7, siphon_dsl::bf16_hi(xv.w), sub);\n\
+                                 }}\n\
+                             }}\n\
+                         }}\n\
+                         for (uint32_t col = col0 + lane; col < k; col += 32u) {{\n\
+                             const float qf = static_cast<float>(qr[col]);\n\
+                             #pragma unroll\n\
+                             for (int r = 0; r < R; ++r) {{\n\
+                                 const __nv_bfloat16* xr = x + static_cast<uint64_t>(row0 + static_cast<uint32_t>(r)) * static_cast<uint64_t>(x_stride) + x_col_offset;\n\
+                                 acc[r] = fmaf(qf, __bfloat162float(xr[col]), acc[r]);\n\
+                             }}\n\
+                         }}\n\
+                         #pragma unroll\n\
+                         for (int r = 0; r < R; ++r) {{\n\
+                             const float s = siphon_dsl::warp_sum_f32(acc[r]) * row_scale;\n\
+                             if (lane == 0u) {{\n\
+                                 const uint64_t dst = static_cast<uint64_t>(row0 + static_cast<uint32_t>(r)) * static_cast<uint64_t>(y_stride) + static_cast<uint64_t>(y_col_offset) + static_cast<uint64_t>(out_n);\n\
+                                 {store_stmt}\n\
+                             }}\n\
+                         }}"
+                ),
+            ),
+            _ => unreachable!("guarded by is_strided_io"),
+        };
+        let y_ty = if out_f32 { "float" } else { "__nv_bfloat16" };
+        let row_setup = if spec.bm >= 8 {
+            "    const uint32_t row0 = blockIdx.y * 8u;\n\
+                 if (row0 >= m || out_n >= n) return;\n\
+                 const uint32_t rows = (m - row0 < 8u) ? (m - row0) : 8u;"
+        } else {
+            "    const uint32_t row0 = 0u;\n\
+                 if (out_n >= n || m == 0u) return;\n\
+                 const uint32_t rows = m;"
+        };
+        let _ = writeln!(
+            out,
+            "\ntemplate <int R>\n\
+             __device__ __forceinline__ void {helper_sym}(\n\
+                 const __nv_bfloat16* x, {w_params}, {y_ty}* __restrict__ y,\n\
+                 uint32_t row0, uint32_t out_n, uint32_t k, uint32_t x_stride, uint32_t y_stride,\n\
+                 uint32_t x_col_offset, uint32_t y_col_offset, uint32_t lane\n\
+             ) {{\n\
+             {body}\n\
+             }}\n\n\
+             // Composable TiledGemm IR (strided-slice {} GEMV -> {})\n\
+             extern \"C\" __global__ {attrs} void {sym}(\n\
+                 {sig}\n\
+             ) {{\n\
+                 const uint32_t warp_id = threadIdx.x >> 5u;\n\
+                 const uint32_t lane = threadIdx.x & 31u;\n\
+                 const uint32_t out_n = blockIdx.x * 4u + warp_id;\n\
+             {row_setup}\n\
+                 switch (rows) {{\n\
+                     case 1u: {helper_sym}<1>(x, {w_args}, y, row0, out_n, k, x_stride, y_stride, x_col_offset, y_col_offset, lane); break;\n\
+                     case 2u: {helper_sym}<2>(x, {w_args}, y, row0, out_n, k, x_stride, y_stride, x_col_offset, y_col_offset, lane); break;\n\
+                     case 3u: {helper_sym}<3>(x, {w_args}, y, row0, out_n, k, x_stride, y_stride, x_col_offset, y_col_offset, lane); break;\n\
+                     case 4u: {helper_sym}<4>(x, {w_args}, y, row0, out_n, k, x_stride, y_stride, x_col_offset, y_col_offset, lane); break;\n\
+                     case 5u: {helper_sym}<5>(x, {w_args}, y, row0, out_n, k, x_stride, y_stride, x_col_offset, y_col_offset, lane); break;\n\
+                     case 6u: {helper_sym}<6>(x, {w_args}, y, row0, out_n, k, x_stride, y_stride, x_col_offset, y_col_offset, lane); break;\n\
+                     case 7u: {helper_sym}<7>(x, {w_args}, y, row0, out_n, k, x_stride, y_stride, x_col_offset, y_col_offset, lane); break;\n\
+                     case 8u: {helper_sym}<8>(x, {w_args}, y, row0, out_n, k, x_stride, y_stride, x_col_offset, y_col_offset, lane); break;\n\
+                     default: break;\n\
+                 }}\n\
+             }}",
+            spec.weight_enc, spec.out_enc
+        );
+        return [u32::try_from(spec.n.div_ceil(4)).unwrap_or(1).max(1), 1, 1];
+    }
+
+    // 32x32x32 BF16 Tensor Core MMA tiled GEMM with strided slice I/O.
+    let (scale_setup, blk_decl, b_load, store_block) = match spec.weight_enc {
+        QuantEncoding::Mxfp8 => (
+            "    const uint32_t n_blocks = k >> 5u;\n",
+            "        const uint32_t blk = k0 >> 5u;\n",
+            "            if (gn < n && gk < k) {\n\
+                             const float sc = __uint_as_float(static_cast<uint32_t>(w_s[static_cast<uint64_t>(gn) * static_cast<uint64_t>(n_blocks) + blk]) << 23u);\n\
+                             const __nv_bfloat16 dq = __float2bfloat16_rn(siphon_dsl::e4m3_to_f32(w_q[static_cast<uint64_t>(gn) * static_cast<uint64_t>(k) + gk]) * sc);\n\
+                             Bs[ln][lk] = *reinterpret_cast<const uint16_t*>(&dq);\n\
+                         } else {\n\
+                             Bs[ln][lk] = 0u;\n\
+                         }",
+            "    if (gm0 < m) {\n\
+                     const uint64_t r0 = static_cast<uint64_t>(gm0) * static_cast<uint64_t>(y_stride) + y_col_offset;\n\
+                     if (gn00 < n) y[r0 + gn00] = __float2bfloat16_rn(c0[0]);\n\
+                     if (gn01 < n) y[r0 + gn01] = __float2bfloat16_rn(c0[1]);\n\
+                     if (gn10 < n) y[r0 + gn10] = __float2bfloat16_rn(c1[0]);\n\
+                     if (gn11 < n) y[r0 + gn11] = __float2bfloat16_rn(c1[1]);\n\
+                 }\n\
+                 if (gm1 < m) {\n\
+                     const uint64_t r1 = static_cast<uint64_t>(gm1) * static_cast<uint64_t>(y_stride) + y_col_offset;\n\
+                     if (gn00 < n) y[r1 + gn00] = __float2bfloat16_rn(c0[2]);\n\
+                     if (gn01 < n) y[r1 + gn01] = __float2bfloat16_rn(c0[3]);\n\
+                     if (gn10 < n) y[r1 + gn10] = __float2bfloat16_rn(c1[2]);\n\
+                     if (gn11 < n) y[r1 + gn11] = __float2bfloat16_rn(c1[3]);\n\
+                 }",
+        ),
+        QuantEncoding::Int8 => (
+            "    __shared__ float Ns[32];\n\
+                 if (tid < 32u) { const uint32_t gn = n0 + tid; Ns[tid] = (gn < n) ? w_s[gn] : 0.0f; }\n\
+                 __syncthreads();\n",
+            "",
+            "            if (gn < n && gk < k) {\n\
+                             const __nv_bfloat16 dq = __float2bfloat16_rn(static_cast<float>(w_q[static_cast<uint64_t>(gn) * static_cast<uint64_t>(k) + gk]));\n\
+                             Bs[ln][lk] = *reinterpret_cast<const uint16_t*>(&dq);\n\
+                         } else {\n\
+                             Bs[ln][lk] = 0u;\n\
+                         }",
+            "    const float s00 = Ns[sg_n + tid_in_grp * 2u];\n\
+                 const float s01 = Ns[sg_n + tid_in_grp * 2u + 1u];\n\
+                 const float s10 = Ns[sg_n + tid_in_grp * 2u + 8u];\n\
+                 const float s11 = Ns[sg_n + tid_in_grp * 2u + 9u];\n\
+                 if (gm0 < m) {\n\
+                     const uint64_t r0 = static_cast<uint64_t>(gm0) * static_cast<uint64_t>(y_stride) + y_col_offset;\n\
+                     if (gn00 < n) y[r0 + gn00] = __float2bfloat16_rn(c0[0] * s00);\n\
+                     if (gn01 < n) y[r0 + gn01] = __float2bfloat16_rn(c0[1] * s01);\n\
+                     if (gn10 < n) y[r0 + gn10] = __float2bfloat16_rn(c1[0] * s10);\n\
+                     if (gn11 < n) y[r0 + gn11] = __float2bfloat16_rn(c1[1] * s11);\n\
+                 }\n\
+                 if (gm1 < m) {\n\
+                     const uint64_t r1 = static_cast<uint64_t>(gm1) * static_cast<uint64_t>(y_stride) + y_col_offset;\n\
+                     if (gn00 < n) y[r1 + gn00] = __float2bfloat16_rn(c0[2] * s00);\n\
+                     if (gn01 < n) y[r1 + gn01] = __float2bfloat16_rn(c0[3] * s01);\n\
+                     if (gn10 < n) y[r1 + gn10] = __float2bfloat16_rn(c1[2] * s10);\n\
+                     if (gn11 < n) y[r1 + gn11] = __float2bfloat16_rn(c1[3] * s11);\n\
+                 }",
+        ),
+        _ => (
+            "",
+            "",
+            "            if (gn < n && gk < k) {\n\
+                             const __nv_bfloat16 bv = w[static_cast<uint64_t>(gn) * static_cast<uint64_t>(k) + gk];\n\
+                             Bs[ln][lk] = *reinterpret_cast<const uint16_t*>(&bv);\n\
+                         } else {\n\
+                             Bs[ln][lk] = 0u;\n\
+                         }",
+            "    if (gm0 < m) {\n\
+                     const uint64_t r0 = static_cast<uint64_t>(gm0) * static_cast<uint64_t>(y_stride) + y_col_offset;\n\
+                     if (gn00 < n) y[r0 + gn00] = __float2bfloat16_rn(c0[0]);\n\
+                     if (gn01 < n) y[r0 + gn01] = __float2bfloat16_rn(c0[1]);\n\
+                     if (gn10 < n) y[r0 + gn10] = __float2bfloat16_rn(c1[0]);\n\
+                     if (gn11 < n) y[r0 + gn11] = __float2bfloat16_rn(c1[1]);\n\
+                 }\n\
+                 if (gm1 < m) {\n\
+                     const uint64_t r1 = static_cast<uint64_t>(gm1) * static_cast<uint64_t>(y_stride) + y_col_offset;\n\
+                     if (gn00 < n) y[r1 + gn00] = __float2bfloat16_rn(c0[2]);\n\
+                     if (gn01 < n) y[r1 + gn01] = __float2bfloat16_rn(c0[3]);\n\
+                     if (gn10 < n) y[r1 + gn10] = __float2bfloat16_rn(c1[2]);\n\
+                     if (gn11 < n) y[r1 + gn11] = __float2bfloat16_rn(c1[3]);\n\
+                 }",
+        ),
+    };
+    let _ = writeln!(
+        out,
+        "\n// Composable TiledGemm IR (strided-slice 32x32x32 {} Tensor Core m16n8k16 GEMM)\n\
+         extern \"C\" __global__ {attrs} void {sym}(\n\
+             {sig}\n\
+         ) {{\n\
+             const uint32_t m0 = blockIdx.y * 32u;\n\
+             const uint32_t n0 = blockIdx.x * 32u;\n\
+             const uint32_t tid = threadIdx.x;\n\
+             const uint32_t warp_id = tid >> 5u;\n\
+             const uint32_t lane = tid & 31u;\n\
+             const uint32_t group = lane >> 2u;\n\
+             const uint32_t tid_in_grp = lane & 3u;\n\
+             __shared__ uint16_t As[32][36];\n\
+             __shared__ uint16_t Bs[32][36];\n\
+         {scale_setup}\
+             float c0[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};\n\
+             float c1[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};\n\
+             const uint32_t sg_m = (warp_id >> 1u) * 16u;\n\
+             const uint32_t sg_n = (warp_id & 1u) * 16u;\n\
+             for (uint32_t k0 = 0u; k0 < k; k0 += 32u) {{\n\
+         {blk_decl}\
+                 #pragma unroll\n\
+                 for (uint32_t t = tid; t < 1024u; t += 128u) {{\n\
+                     const uint32_t lm = t >> 5u;\n\
+                     const uint32_t lk = t & 31u;\n\
+                     const uint32_t gm = m0 + lm;\n\
+                     const uint32_t gk = k0 + lk;\n\
+                     if (gm < m && gk < k) {{\n\
+                         const __nv_bfloat16 xv = x[static_cast<uint64_t>(gm) * static_cast<uint64_t>(x_stride) + x_col_offset + gk];\n\
+                         As[lm][lk] = *reinterpret_cast<const uint16_t*>(&xv);\n\
+                     }} else {{\n\
+                         As[lm][lk] = 0u;\n\
+                     }}\n\
+                     const uint32_t ln = t >> 5u;\n\
+                     const uint32_t gn = n0 + ln;\n\
+         {b_load}\n\
+                 }}\n\
+                 __syncthreads();\n\
+                 #pragma unroll\n\
+                 for (uint32_t kk = 0u; kk < 32u; kk += 16u) {{\n\
+                     const uint32_t k_lo = kk + tid_in_grp * 2u;\n\
+                     const uint32_t k_hi = k_lo + 8u;\n\
+                     const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&As[sg_m + group][k_lo]);\n\
+                     const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&As[sg_m + group + 8u][k_lo]);\n\
+                     const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&As[sg_m + group][k_hi]);\n\
+                     const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&As[sg_m + group + 8u][k_hi]);\n\
+                     const uint32_t b00 = *reinterpret_cast<const uint32_t*>(&Bs[sg_n + group][k_lo]);\n\
+                     const uint32_t b01 = *reinterpret_cast<const uint32_t*>(&Bs[sg_n + group][k_hi]);\n\
+                     siphon_dsl::mma_bf16_m16n8k16(c0, a0, a1, a2, a3, b00, b01);\n\
+                     const uint32_t b10 = *reinterpret_cast<const uint32_t*>(&Bs[sg_n + 8u + group][k_lo]);\n\
+                     const uint32_t b11 = *reinterpret_cast<const uint32_t*>(&Bs[sg_n + 8u + group][k_hi]);\n\
+                     siphon_dsl::mma_bf16_m16n8k16(c1, a0, a1, a2, a3, b10, b11);\n\
+                 }}\n\
+                 __syncthreads();\n\
+             }}\n\
+             const uint32_t gm0 = m0 + sg_m + group;\n\
+             const uint32_t gm1 = gm0 + 8u;\n\
+             const uint32_t gn00 = n0 + sg_n + tid_in_grp * 2u;\n\
+             const uint32_t gn01 = gn00 + 1u;\n\
+             const uint32_t gn10 = gn00 + 8u;\n\
+             const uint32_t gn11 = gn10 + 1u;\n\
+         {store_block}\n\
+         }}",
+        spec.weight_enc
+    );
+    [u32::try_from(spec.n.div_ceil(32)).unwrap_or(1).max(1), 1, 1]
 }

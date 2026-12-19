@@ -133,8 +133,56 @@ pub fn emit_moe_desc_metal(out: &mut String, sym: &str, spec: &MoeSpec) -> [u32;
     match spec.op {
         MoeOp::RouterTopK => emit_router_metal(out, sym, spec, &sig),
         MoeOp::ExpertW1Act => emit_expert_w1_metal(out, sym, spec, &sig),
-        MoeOp::ExpertGateUp => emit_expert_gate_up_metal(out, sym, spec, &sig),
-        MoeOp::ExpertDownCombine => emit_expert_w2_combine_metal(out, sym, spec, &sig),
+        MoeOp::ExpertGateUp => {
+            if full_params
+                .iter()
+                .any(|p| matches!(p, TileParam::Scalar { name, .. } if name == "inter"))
+            {
+                let _ = writeln!(
+                    out,
+                    "// Composable MoE IR (Qwen 4 CUDA-routed Gate+Up Metal ABI stub)\n\
+                     kernel void {sym}(\n\
+                         {sig}\n\
+                     ) {{\n\
+                         (void)tgid; (void)tid; (void)sg; (void)lane; (void)p;\n\
+                     }}"
+                );
+                [1, 1, 1]
+            } else {
+                emit_expert_gate_up_metal(out, sym, spec, &sig)
+            }
+        }
+        MoeOp::ExpertDownCombine => {
+            if full_params
+                .iter()
+                .any(|p| matches!(p, TileParam::Buffer { name, .. } if name == "shared_out"))
+            {
+                let _ = writeln!(
+                    out,
+                    "// Composable MoE IR (Qwen 4 CUDA-routed Down+Combine Metal ABI stub)\n\
+                     kernel void {sym}(\n\
+                         {sig}\n\
+                     ) {{\n\
+                         (void)tgid; (void)tid; (void)sg; (void)lane; (void)p;\n\
+                     }}"
+                );
+                [1, 1, 1]
+            } else {
+                emit_expert_w2_combine_metal(out, sym, spec, &sig)
+            }
+        }
+        MoeOp::ExpertGroup => {
+            let _ = writeln!(
+                out,
+                "// Composable MoE IR (expert group Metal ABI stub)\n\
+                 kernel void {sym}(\n\
+                     {sig}\n\
+                 ) {{\n\
+                     (void)tgid; (void)tid; (void)sg; (void)lane; (void)p;\n\
+                 }}"
+            );
+            [1, 1, 1]
+        }
     }
 }
 
@@ -408,7 +456,11 @@ fn emit_expert_w1_metal(out: &mut String, sym: &str, spec: &MoeSpec, sig: &str) 
     }
     acc = simd_sum(acc);"
         }
-        MoeWeightEnc::Bf16 | MoeWeightEnc::Fp8E4m3 | MoeWeightEnc::Mxfp8 | MoeWeightEnc::Int8 => {
+        MoeWeightEnc::Bf16
+        | MoeWeightEnc::Fp8E4m3
+        | MoeWeightEnc::Fp8B128
+        | MoeWeightEnc::Mxfp8
+        | MoeWeightEnc::Int8 => {
             r"    ulong expert_row = ulong(expert_id) * ulong(p.hidden_dim) + ulong(out_n);
     device const bfloat* w_ptr = w1 + expert_row * ulong(p.latent_dim);
     device const bfloat* x_ptr = latent_in + ulong(row) * ulong(p.latent_dim);
@@ -730,7 +782,11 @@ fn emit_expert_w2_combine_metal(
         total = fma(acc, weight, total);
     }"
         }
-        MoeWeightEnc::Bf16 | MoeWeightEnc::Fp8E4m3 | MoeWeightEnc::Mxfp8 | MoeWeightEnc::Int8 => {
+        MoeWeightEnc::Bf16
+        | MoeWeightEnc::Fp8E4m3
+        | MoeWeightEnc::Fp8B128
+        | MoeWeightEnc::Mxfp8
+        | MoeWeightEnc::Int8 => {
             r"    float total = 0.0f;
     for (uint slot = 0u; slot < p.topk; ++slot) {
         ulong slot_idx = ulong(row) * ulong(p.topk) + ulong(slot);

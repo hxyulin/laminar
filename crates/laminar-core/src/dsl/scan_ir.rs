@@ -84,6 +84,19 @@ pub enum ScanExecMode {
         /// when `false`, `batch` maps to `blockIdx.x` and `channels` maps to `blockIdx.y` (PLE ABI).
         batch_on_y: bool,
     },
+    /// In-place strided causal conv1d with channel-major state `[c, K-1]` and optional per-token
+    /// state snapshot saving (Mistral 5 GDP `ml5_gdp_conv1d_silu`).
+    InPlaceSnapshots,
+    /// Single-stream speculative verify-record recurrence recording `(rec_k, rec_v, rec_db)` with
+    /// optional `branch_parent` snapshot/restore (Qwen 4 GDN MTP verify).
+    VerifyRecord,
+    /// Single-layer post-verify commit replay updating `state` (and optional `conv_dst`) from
+    /// recorded `(rec_k, rec_v, rec_db)`.
+    CommitReplay,
+    /// Multi-layer single-stream post-verify commit replay via `layer_ptrs` table.
+    CommitReplayBatch,
+    /// Multi-layer multi-stream post-verify commit replay with heterogeneous `keep_per_stream[b]`.
+    CommitReplayMultiSlot,
 }
 
 impl ScanExecMode {
@@ -97,6 +110,11 @@ impl ScanExecMode {
             Self::VerifyHistory => "verify_history",
             Self::BatchIndirect { .. } => "batch_indirect",
             Self::BatchVerifyIndirect { .. } => "batch_verify_indirect",
+            Self::InPlaceSnapshots => "in_place_snapshots",
+            Self::VerifyRecord => "verify_record",
+            Self::CommitReplay => "commit_replay",
+            Self::CommitReplayBatch => "commit_replay_batch",
+            Self::CommitReplayMultiSlot => "commit_replay_multi_slot",
         }
     }
 }
@@ -166,6 +184,12 @@ pub struct ScanSpec {
     /// Optional scalar parameter name for draft verify window (`w`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_param: Option<String>,
+    /// Optional scalar parameter name for strided input row pitch (`qkv_stride`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_stride_param: Option<String>,
+    /// Optional scalar parameter name controlling snapshot saving (`save_snapshots`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_snapshots_param: Option<String>,
     /// Optional fused [`TileExpr`] epilogue DAG evaluated per `(row, channel)` element where
     /// `acc` is the raw convolution / recurrence output and `elem` is the linear element offset
     /// `row * channels + c`.
@@ -478,7 +502,10 @@ impl ScanSpec {
                     "scan causal_conv1d `dilation` ({}) must be in 1..=16",
                     self.dilation
                 );
-                if self.mode != ScanExecMode::UpdateStateOnly {
+                if !matches!(
+                    self.mode,
+                    ScanExecMode::UpdateStateOnly | ScanExecMode::InPlaceSnapshots
+                ) {
                     ensure!(
                         self.weight_buf.is_some(),
                         "scan causal_conv1d requires `weight = <buf>`"
@@ -487,9 +514,14 @@ impl ScanSpec {
                         self.output_buf.is_some(),
                         "scan causal_conv1d requires `output = <buf>`"
                     );
+                } else if self.mode == ScanExecMode::InPlaceSnapshots {
+                    ensure!(
+                        self.weight_buf.is_some(),
+                        "scan causal_conv1d in_place_snapshots requires `weight = <buf>`"
+                    );
                 }
             }
-            ScanKind::LinearRecurrence | ScanKind::DeltaRule => {
+            ScanKind::LinearRecurrence => {
                 ensure!(
                     self.decay_buf.is_some(),
                     "scan {} requires `decay = <buf>`",
@@ -501,12 +533,30 @@ impl ScanSpec {
                     self.kind.keyword()
                 );
             }
+            ScanKind::DeltaRule => {
+                if !matches!(
+                    self.mode,
+                    ScanExecMode::CommitReplay
+                        | ScanExecMode::CommitReplayBatch
+                        | ScanExecMode::CommitReplayMultiSlot
+                ) {
+                    ensure!(
+                        self.decay_buf.is_some(),
+                        "scan delta_rule requires `decay = <buf>`"
+                    );
+                    ensure!(
+                        self.output_buf.is_some(),
+                        "scan delta_rule requires `output = <buf>`"
+                    );
+                }
+            }
         }
 
         match self.mode {
             ScanExecMode::Sequential
             | ScanExecMode::Parallel { .. }
-            | ScanExecMode::UpdateStateOnly => {
+            | ScanExecMode::UpdateStateOnly
+            | ScanExecMode::VerifyRecord => {
                 ensure!(
                     self.state_buf.is_some(),
                     "scan mode `{}` requires `state = <buf>`",
@@ -524,18 +574,24 @@ impl ScanSpec {
                     );
                 }
             }
-            ScanExecMode::VerifyHistory => {
+            ScanExecMode::CommitReplay
+            | ScanExecMode::CommitReplayBatch
+            | ScanExecMode::CommitReplayMultiSlot => {}
+            ScanExecMode::VerifyHistory | ScanExecMode::InPlaceSnapshots => {
                 ensure!(
                     self.state_buf.is_some(),
-                    "scan verify_history requires `state = <buf>`"
+                    "scan {} requires `state = <buf>`",
+                    self.mode.keyword()
                 );
                 ensure!(
                     self.hist_buf.is_some(),
-                    "scan verify_history requires `hist = <buf>`"
+                    "scan {} requires `hist = <buf>`",
+                    self.mode.keyword()
                 );
                 ensure!(
                     self.rows_param.is_some(),
-                    "scan verify_history requires `rows = <param>`"
+                    "scan {} requires `rows = <param>`",
+                    self.mode.keyword()
                 );
             }
             ScanExecMode::BatchIndirect { .. } => {
@@ -773,6 +829,8 @@ mod tests {
                     rows_param: Some("num_tokens".to_owned()),
                     batch_param: None,
                     window_param: None,
+                    input_stride_param: None,
+                    save_snapshots_param: None,
                     epilogue: None,
                 };
                 let name = format!("delta_rule_{state_enc}_r{rank}");

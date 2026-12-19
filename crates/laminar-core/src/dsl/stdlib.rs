@@ -895,9 +895,16 @@ mod tests {
                 "CUDA sm_89 bundle missing `void {name}(`"
             );
         }
-        assert!(metal_src.contains("namespace ml5_metal"));
+        for p in &progs {
+            assert!(
+                !matches!(p.body, crate::dsl::KernelBody::Custom(_)),
+                "Mistral 5 kernel `{}` must be 100% declarative IR (zero intrinsics)",
+                p.name
+            );
+        }
+        assert!(!metal_src.contains("namespace ml5_metal"));
         assert!(!metal_src.contains("namespace ml5_cuda"));
-        assert!(cuda_sm120.contains("namespace ml5_cuda"));
+        assert!(!cuda_sm120.contains("namespace ml5_cuda"));
         assert!(!cuda_sm120.contains("namespace ml5_metal"));
     }
 

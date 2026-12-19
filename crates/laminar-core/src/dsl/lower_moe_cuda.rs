@@ -21,7 +21,7 @@ use crate::dsl::{
 )]
 pub fn emit_moe_cuda_prelude(out: &mut String) {
     out.push_str(
-        r"
+        r#"
 // --- Laminar Declarative MoE CUDA Helpers ---
 namespace siphon_moe_cuda {
 
@@ -128,8 +128,69 @@ __device__ __forceinline__ float absvq_dot4x2(
     return sub * sc64;
 }
 
+__device__ __forceinline__ float dot8_bf16_u4(uint4 a, uint4 b, float acc) {
+    acc = fmaf(siphon_dsl::bf16_lo(a.x), siphon_dsl::bf16_lo(b.x), acc);
+    acc = fmaf(siphon_dsl::bf16_hi(a.x), siphon_dsl::bf16_hi(b.x), acc);
+    acc = fmaf(siphon_dsl::bf16_lo(a.y), siphon_dsl::bf16_lo(b.y), acc);
+    acc = fmaf(siphon_dsl::bf16_hi(a.y), siphon_dsl::bf16_hi(b.y), acc);
+    acc = fmaf(siphon_dsl::bf16_lo(a.z), siphon_dsl::bf16_lo(b.z), acc);
+    acc = fmaf(siphon_dsl::bf16_hi(a.z), siphon_dsl::bf16_hi(b.z), acc);
+    acc = fmaf(siphon_dsl::bf16_lo(a.w), siphon_dsl::bf16_lo(b.w), acc);
+    acc = fmaf(siphon_dsl::bf16_hi(a.w), siphon_dsl::bf16_hi(b.w), acc);
+    return acc;
+}
+
+__device__ __forceinline__ float dot16_e4m3_bf16(const uint32_t* xp, uint4 wv) {
+    float acc = 0.0f;
+    const uint32_t words[4] = {wv.x, wv.y, wv.z, wv.w};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 f0 = siphon_dsl::e4m3x2_to_float2(words[j] & 0xffffu);
+        const float2 f1 = siphon_dsl::e4m3x2_to_float2(words[j] >> 16);
+        acc = fmaf(siphon_dsl::bf16_lo(xp[j * 2]), f0.x, acc);
+        acc = fmaf(siphon_dsl::bf16_hi(xp[j * 2]), f0.y, acc);
+        acc = fmaf(siphon_dsl::bf16_lo(xp[j * 2 + 1]), f1.x, acc);
+        acc = fmaf(siphon_dsl::bf16_hi(xp[j * 2 + 1]), f1.y, acc);
+    }
+    return acc;
+}
+
+__device__ __forceinline__ uint4 load_weight_u4(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ uint4 load_weight_u4_evict(const void* p, uint64_t pol) {
+    uint4 v;
+    asm volatile(
+        "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(p), "l"(pol));
+    return v;
+}
+
+__device__ __forceinline__ uint2 load_weight_u2(const void* p) {
+    uint2 v;
+    asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2];"
+                 : "=r"(v.x), "=r"(v.y)
+                 : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ uint2 load_weight_u2_evict(const void* p, uint64_t pol) {
+    uint2 v;
+    asm volatile(
+        "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v2.u32 {%0, %1}, [%2], %3;"
+        : "=r"(v.x), "=r"(v.y)
+        : "l"(p), "l"(pol));
+    return v;
+}
+
 } // namespace siphon_moe_cuda
-",
+"#,
     );
 }
 
@@ -208,8 +269,27 @@ pub fn emit_moe_desc_cuda(
     match spec.op {
         MoeOp::RouterTopK => emit_router_cuda(out, sym, spec, &sig, &attrs, pdl_enabled),
         MoeOp::ExpertW1Act => emit_expert_w1_cuda(out, sym, spec, &sig, &attrs),
-        MoeOp::ExpertGateUp => emit_expert_gate_up_cuda(out, sym, spec, &sig, &attrs),
-        MoeOp::ExpertDownCombine => emit_expert_w2_combine_cuda(out, sym, spec, &sig, &attrs),
+        MoeOp::ExpertGateUp => {
+            if params
+                .iter()
+                .any(|p| matches!(p, TileParam::Scalar { name, .. } if name == "inter"))
+            {
+                emit_qwen4_expert_gate_up_cuda(out, sym, spec, &params, &sig, &attrs)
+            } else {
+                emit_expert_gate_up_cuda(out, sym, spec, &sig, &attrs)
+            }
+        }
+        MoeOp::ExpertDownCombine => {
+            if params
+                .iter()
+                .any(|p| matches!(p, TileParam::Buffer { name, .. } if name == "shared_out"))
+            {
+                emit_qwen4_expert_down_combine_cuda(out, sym, spec, &params, &sig, &attrs)
+            } else {
+                emit_expert_w2_combine_cuda(out, sym, spec, &sig, &attrs)
+            }
+        }
+        MoeOp::ExpertGroup => emit_expert_group_cuda(out, sym, &sig, &attrs),
     }
 }
 
@@ -678,7 +758,11 @@ fn emit_expert_w1_cuda(
     }
     acc = siphon_dsl::warp_sum_f32(acc);"
         }
-        MoeWeightEnc::Bf16 | MoeWeightEnc::Fp8E4m3 | MoeWeightEnc::Mxfp8 | MoeWeightEnc::Int8 => {
+        MoeWeightEnc::Bf16
+        | MoeWeightEnc::Fp8E4m3
+        | MoeWeightEnc::Fp8B128
+        | MoeWeightEnc::Mxfp8
+        | MoeWeightEnc::Int8 => {
             r"    const uint64_t expert_row = static_cast<uint64_t>(expert_id) * static_cast<uint64_t>(hidden_dim) + out_n;
     const __nv_bfloat16* w_ptr = w1 + expert_row * static_cast<uint64_t>(latent_dim);
     const __nv_bfloat16* x_ptr = latent_in + static_cast<uint64_t>(row) * static_cast<uint64_t>(latent_dim);
@@ -1024,7 +1108,11 @@ fn emit_expert_w2_combine_cuda(
         total = fmaf(acc, weight, total);
     }"
         }
-        MoeWeightEnc::Bf16 | MoeWeightEnc::Fp8E4m3 | MoeWeightEnc::Mxfp8 | MoeWeightEnc::Int8 => {
+        MoeWeightEnc::Bf16
+        | MoeWeightEnc::Fp8E4m3
+        | MoeWeightEnc::Fp8B128
+        | MoeWeightEnc::Mxfp8
+        | MoeWeightEnc::Int8 => {
             r"    float total = 0.0f;
     for (uint32_t slot = 0u; slot < topk; ++slot) {
         const uint64_t slot_idx = static_cast<uint64_t>(row) * static_cast<uint64_t>(topk) + slot;
@@ -1068,4 +1156,454 @@ fn emit_expert_w2_combine_cuda(
         1,
         1,
     ]
+}
+
+fn emit_expert_group_cuda(out: &mut String, sym: &str, sig: &str, attrs: &str) -> [u32; 3] {
+    let _ = writeln!(
+        out,
+        "\n// Composable MoE IR (block-1024 expert histogram, prefix scan, tile generation, and permute)\n\
+         extern \"C\" __global__ {attrs} void {sym}(\n\
+             {sig}\n\
+         ) {{\n\
+             constexpr int kMaxExperts = 1024;\n\
+             constexpr int kGroupThreads = 1024;\n\
+             constexpr int kTileT = 16;\n\
+             int4* tiles4 = reinterpret_cast<int4*>(tiles);\n\
+             __shared__ int counts[kMaxExperts];\n\
+             __shared__ int write_off[kMaxExperts];\n\
+             __shared__ int warp_sums[32];\n\
+             const int tid = static_cast<int>(threadIdx.x);\n\
+             const int lane = tid & 31;\n\
+             const int warp = tid >> 5;\n\
+             auto block_scan_1024 = [&](int val) -> int {{\n\
+                 #pragma unroll\n\
+                 for (int off = 1; off < 32; off <<= 1) {{\n\
+                     const int n = __shfl_up_sync(0xffffffffu, val, off);\n\
+                     if (lane >= off) val += n;\n\
+                 }}\n\
+                 if (lane == 31) warp_sums[warp] = val;\n\
+                 __syncthreads();\n\
+                 if (warp == 0) {{\n\
+                     int ws = warp_sums[lane];\n\
+                     #pragma unroll\n\
+                     for (int off = 1; off < 32; off <<= 1) {{\n\
+                         const int n = __shfl_up_sync(0xffffffffu, ws, off);\n\
+                         if (lane >= off) ws += n;\n\
+                     }}\n\
+                     warp_sums[lane] = ws;\n\
+                 }}\n\
+                 __syncthreads();\n\
+                 const int add = (warp > 0) ? warp_sums[warp - 1] : 0;\n\
+                 return val + add;\n\
+             }};\n\
+             counts[tid] = 0;\n\
+             __syncthreads();\n\
+             for (int p = tid; p < pairs; p += kGroupThreads) {{\n\
+                 const int e = topk_ids[p];\n\
+                 if (e >= 0 && e < num_experts) atomicAdd(&counts[e], 1);\n\
+             }}\n\
+             __syncthreads();\n\
+             const int cnt = tid < num_experts ? counts[tid] : 0;\n\
+             const int tile_cnt = (cnt + kTileT - 1) / kTileT;\n\
+             const int end_pos = block_scan_1024(cnt);\n\
+             const int start_pos = end_pos - cnt;\n\
+             if (tid < num_experts) write_off[tid] = start_pos;\n\
+             const int end_tile = block_scan_1024(tile_cnt);\n\
+             const int start_tile = end_tile - tile_cnt;\n\
+             if (tid == num_experts - 1) {{ group_counts[0] = end_tile; group_counts[1] = end_pos; }}\n\
+             if (tid < num_experts) {{\n\
+                 for (int ti = 0; ti < tile_cnt; ++ti) {{\n\
+                     tiles4[start_tile + ti] = make_int4(tid, start_pos + ti * kTileT, min(kTileT, cnt - ti * kTileT), 0);\n\
+                 }}\n\
+             }}\n\
+             __syncthreads();\n\
+             for (int p = tid; p < pairs; p += kGroupThreads) {{\n\
+                 const int e = topk_ids[p];\n\
+                 if (e >= 0 && e < num_experts) {{\n\
+                     const int dst = atomicAdd(&write_off[e], 1);\n\
+                     perm[dst] = p;\n\
+                 }}\n\
+             }}\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Emits Qwen 4 routed expert Gate+Up+SwiGLU CUDA kernels across BF16, per-row FP8, block-128 FP8, and NVFP4."
+)]
+fn emit_qwen4_expert_gate_up_cuda(
+    out: &mut String,
+    sym: &str,
+    spec: &MoeSpec,
+    params: &[TileParam],
+    sig: &str,
+    attrs: &str,
+) -> [u32; 3] {
+    let has_rows = params
+        .iter()
+        .any(|p| matches!(p, TileParam::Scalar { name, .. } if name == "rows"));
+    let row_setup = if has_rows {
+        "    const int pair = static_cast<int>(blockIdx.x);\n\
+             const int r = pair / top_k;\n\
+             if (r >= rows) return;\n\
+             const __nv_bfloat16* x_row = x + static_cast<uint64_t>(r) * hidden;\n\
+             const int e = topk_ids[pair];\n\
+             __nv_bfloat16* mid_row = mid + static_cast<uint64_t>(pair) * inter;\n"
+    } else {
+        "    const int slot = static_cast<int>(blockIdx.x);\n\
+             const __nv_bfloat16* x_row = x;\n\
+             const int e = topk_ids[slot];\n\
+             __nv_bfloat16* mid_row = mid + static_cast<uint64_t>(slot) * inter;\n"
+    };
+    let inner = match spec.weight_enc {
+        MoeWeightEnc::Bf16 => {
+            "    __shared__ __align__(16) uint32_t sx[1024];\n\
+                 const int k_vec8 = hidden >> 3;\n\
+                 const uint4* x_v4 = reinterpret_cast<const uint4*>(x_row);\n\
+                 uint4* sx_v4 = reinterpret_cast<uint4*>(sx);\n\
+                 for (int i = threadIdx.x; i < k_vec8; i += blockDim.x) sx_v4[i] = x_v4[i];\n\
+                 __syncthreads();\n\
+                 if (n >= inter) return;\n\
+                 const uint64_t e_row_base = static_cast<uint64_t>(e) * (2 * inter);\n\
+                 const uint4* gw = reinterpret_cast<const uint4*>(gate_up_w + (e_row_base + n) * hidden);\n\
+                 const uint4* uw = reinterpret_cast<const uint4*>(gate_up_w + (e_row_base + inter + n) * hidden);\n\
+                 float g_acc = 0.0f, u_acc = 0.0f;\n\
+                 for (int i = lane; i < k_vec8; i += 32) {\n\
+                     const uint4 xq = sx_v4[i];\n\
+                     g_acc = siphon_moe_cuda::dot8_bf16_u4(xq, gw[i], g_acc);\n\
+                     u_acc = siphon_moe_cuda::dot8_bf16_u4(xq, uw[i], u_acc);\n\
+                 }\n\
+                 g_acc = siphon_dsl::warp_sum_f32(g_acc);\n\
+                 u_acc = siphon_dsl::warp_sum_f32(u_acc);"
+        }
+        MoeWeightEnc::Fp8E4m3 => {
+            "    __shared__ __align__(16) uint32_t sx[1024];\n\
+                 const int k_vec8 = hidden >> 3;\n\
+                 const uint4* x_v4 = reinterpret_cast<const uint4*>(x_row);\n\
+                 uint4* sx_v4 = reinterpret_cast<uint4*>(sx);\n\
+                 for (int i = threadIdx.x; i < k_vec8; i += blockDim.x) sx_v4[i] = x_v4[i];\n\
+                 __syncthreads();\n\
+                 if (n >= inter) return;\n\
+                 const uint64_t row_idx = static_cast<uint64_t>(e) * inter + n;\n\
+                 const uint4* gw = reinterpret_cast<const uint4*>(gate_q + row_idx * hidden);\n\
+                 const uint4* uw = reinterpret_cast<const uint4*>(up_q + row_idx * hidden);\n\
+                 const int vec16 = hidden >> 4;\n\
+                 float g_acc = 0.0f, u_acc = 0.0f;\n\
+                 for (int v = lane; v < vec16; v += 32) {\n\
+                     const uint32_t* xp = &sx[v * 8];\n\
+                     g_acc += siphon_moe_cuda::dot16_e4m3_bf16(xp, gw[v]);\n\
+                     u_acc += siphon_moe_cuda::dot16_e4m3_bf16(xp, uw[v]);\n\
+                 }\n\
+                 g_acc = siphon_dsl::warp_sum_f32(g_acc) * gate_s[row_idx];\n\
+                 u_acc = siphon_dsl::warp_sum_f32(u_acc) * up_s[row_idx];"
+        }
+        MoeWeightEnc::Fp8B128 => {
+            "    __shared__ __align__(16) uint32_t sx[1024];\n\
+                 const int k_vec8 = hidden >> 3;\n\
+                 const uint4* x_v4 = reinterpret_cast<const uint4*>(x_row);\n\
+                 uint4* sx_v4 = reinterpret_cast<uint4*>(sx);\n\
+                 for (int i = threadIdx.x; i < k_vec8; i += blockDim.x) sx_v4[i] = x_v4[i];\n\
+                 __syncthreads();\n\
+                 if (n >= inter) return;\n\
+                 const uint64_t row_idx = static_cast<uint64_t>(e) * inter + n;\n\
+                 const uint4* gw = reinterpret_cast<const uint4*>(gate_w + row_idx * hidden);\n\
+                 const uint4* uw = reinterpret_cast<const uint4*>(up_w + row_idx * hidden);\n\
+                 const int n_blocks = (inter + 127) >> 7;\n\
+                 const int k_blocks = (hidden + 127) >> 7;\n\
+                 const uint64_t s_row_base = (static_cast<uint64_t>(e) * n_blocks + (n >> 7)) * k_blocks;\n\
+                 const int vec16 = hidden >> 4;\n\
+                 float g_acc = 0.0f, u_acc = 0.0f;\n\
+                 if (vec16 == 128) {\n\
+                     uint4 gw_r[4], uw_r[4];\n\
+                     float gs_r[4], us_r[4];\n\
+                     #pragma unroll\n\
+                     for (int i = 0; i < 4; ++i) {\n\
+                         const int v = lane + i * 32;\n\
+                         const int k_blk = v >> 3;\n\
+                         gw_r[i] = siphon_moe_cuda::load_weight_u4(gw + v);\n\
+                         uw_r[i] = siphon_moe_cuda::load_weight_u4(uw + v);\n\
+                         gs_r[i] = __ldg(gate_s + s_row_base + k_blk);\n\
+                         us_r[i] = __ldg(up_s + s_row_base + k_blk);\n\
+                     }\n\
+                     #pragma unroll\n\
+                     for (int i = 0; i < 4; ++i) {\n\
+                         const uint32_t* xp = &sx[(lane + i * 32) * 8];\n\
+                         g_acc = fmaf(siphon_moe_cuda::dot16_e4m3_bf16(xp, gw_r[i]), gs_r[i], g_acc);\n\
+                         u_acc = fmaf(siphon_moe_cuda::dot16_e4m3_bf16(xp, uw_r[i]), us_r[i], u_acc);\n\
+                     }\n\
+                 } else {\n\
+                     for (int v = lane; v < vec16; v += 32) {\n\
+                         const uint32_t* xp = &sx[v * 8];\n\
+                         const int k_blk = v >> 3;\n\
+                         g_acc = fmaf(siphon_moe_cuda::dot16_e4m3_bf16(xp, siphon_moe_cuda::load_weight_u4(gw + v)), __ldg(gate_s + s_row_base + k_blk), g_acc);\n\
+                         u_acc = fmaf(siphon_moe_cuda::dot16_e4m3_bf16(xp, siphon_moe_cuda::load_weight_u4(uw + v)), __ldg(up_s + s_row_base + k_blk), u_acc);\n\
+                     }\n\
+                 }\n\
+                 g_acc = siphon_dsl::warp_sum_f32(g_acc);\n\
+                 u_acc = siphon_dsl::warp_sum_f32(u_acc);"
+        }
+        MoeWeightEnc::Nvfp4 => {
+            "    const int groups = hidden >> 4;\n\
+                 const uint64_t w_row_bytes = static_cast<uint64_t>(hidden >> 1);\n\
+                 const uint64_t s_row_bytes = static_cast<uint64_t>(hidden >> 4);\n\
+                 uint4 gw0, gw1, uw0, uw1;\n\
+                 uint16_t gsc0 = 0, gsc1 = 0, usc0 = 0, usc1 = 0;\n\
+                 float g_s2 = 0.0f, u_s2 = 0.0f;\n\
+                 if (groups == 128) {\n\
+                     const uint64_t pol = siphon_dsl::evict_first_policy();\n\
+                     const uint64_t row_idx = static_cast<uint64_t>(e) * inter + min(n, inter - 1);\n\
+                     const uint4* gw4 = reinterpret_cast<const uint4*>(gate_w + row_idx * w_row_bytes);\n\
+                     const uint4* uw4 = reinterpret_cast<const uint4*>(up_w + row_idx * w_row_bytes);\n\
+                     const uint16_t* gs2 = reinterpret_cast<const uint16_t*>(gate_s + row_idx * s_row_bytes);\n\
+                     const uint16_t* us2 = reinterpret_cast<const uint16_t*>(up_s + row_idx * s_row_bytes);\n\
+                     gw0 = siphon_moe_cuda::load_weight_u4_evict(gw4 + lane, pol);\n\
+                     gw1 = siphon_moe_cuda::load_weight_u4_evict(gw4 + lane + 32, pol);\n\
+                     uw0 = siphon_moe_cuda::load_weight_u4_evict(uw4 + lane, pol);\n\
+                     uw1 = siphon_moe_cuda::load_weight_u4_evict(uw4 + lane + 32, pol);\n\
+                     gsc0 = __ldg(gs2 + lane); gsc1 = __ldg(gs2 + lane + 32);\n\
+                     usc0 = __ldg(us2 + lane); usc1 = __ldg(us2 + lane + 32);\n\
+                     g_s2 = __ldg(gate_s2 + e); u_s2 = __ldg(up_s2 + e);\n\
+                 }\n\
+                 __shared__ __align__(16) uint32_t sx[1024];\n\
+                 const int k_vec8 = hidden >> 3;\n\
+                 const uint4* x_v4 = reinterpret_cast<const uint4*>(x_row);\n\
+                 uint4* sx_v4 = reinterpret_cast<uint4*>(sx);\n\
+                 for (int i = threadIdx.x; i < k_vec8; i += blockDim.x) sx_v4[i] = x_v4[i];\n\
+                 __syncthreads();\n\
+                 if (n >= inter) return;\n\
+                 float g_acc = 0.0f, u_acc = 0.0f;\n\
+                 if (groups == 128) {\n\
+                     const int g0 = lane * 2, g1 = (lane + 32) * 2;\n\
+                     g_acc = fmaf(siphon_dsl::dot16_e2m1_bf16(&sx[g0 * 8], gw0.x, gw0.y), siphon_dsl::e4m3_to_f32(gsc0 & 0xffu), g_acc);\n\
+                     g_acc = fmaf(siphon_dsl::dot16_e2m1_bf16(&sx[(g0 + 1) * 8], gw0.z, gw0.w), siphon_dsl::e4m3_to_f32(gsc0 >> 8), g_acc);\n\
+                     g_acc = fmaf(siphon_dsl::dot16_e2m1_bf16(&sx[g1 * 8], gw1.x, gw1.y), siphon_dsl::e4m3_to_f32(gsc1 & 0xffu), g_acc);\n\
+                     g_acc = fmaf(siphon_dsl::dot16_e2m1_bf16(&sx[(g1 + 1) * 8], gw1.z, gw1.w), siphon_dsl::e4m3_to_f32(gsc1 >> 8), g_acc);\n\
+                     u_acc = fmaf(siphon_dsl::dot16_e2m1_bf16(&sx[g0 * 8], uw0.x, uw0.y), siphon_dsl::e4m3_to_f32(usc0 & 0xffu), u_acc);\n\
+                     u_acc = fmaf(siphon_dsl::dot16_e2m1_bf16(&sx[(g0 + 1) * 8], uw0.z, uw0.w), siphon_dsl::e4m3_to_f32(usc0 >> 8), u_acc);\n\
+                     u_acc = fmaf(siphon_dsl::dot16_e2m1_bf16(&sx[g1 * 8], uw1.x, uw1.y), siphon_dsl::e4m3_to_f32(usc1 & 0xffu), u_acc);\n\
+                     u_acc = fmaf(siphon_dsl::dot16_e2m1_bf16(&sx[(g1 + 1) * 8], uw1.z, uw1.w), siphon_dsl::e4m3_to_f32(usc1 >> 8), u_acc);\n\
+                     g_acc = siphon_dsl::warp_sum_f32(g_acc) * g_s2;\n\
+                     u_acc = siphon_dsl::warp_sum_f32(u_acc) * u_s2;\n\
+                 } else {\n\
+                     const uint64_t row_idx = static_cast<uint64_t>(e) * inter + n;\n\
+                     const uint2* gw = reinterpret_cast<const uint2*>(gate_w + row_idx * w_row_bytes);\n\
+                     const uint8_t* gs = gate_s + row_idx * s_row_bytes;\n\
+                     const uint2* uw = reinterpret_cast<const uint2*>(up_w + row_idx * w_row_bytes);\n\
+                     const uint8_t* us = up_s + row_idx * s_row_bytes;\n\
+                     for (int grp = lane; grp < groups; grp += 32) {\n\
+                         const uint32_t* xp = &sx[grp * 8];\n\
+                         const uint2 gv = siphon_moe_cuda::load_weight_u2(gw + grp);\n\
+                         const uint2 uv = siphon_moe_cuda::load_weight_u2(uw + grp);\n\
+                         g_acc = fmaf(siphon_dsl::dot16_e2m1_bf16(xp, gv.x, gv.y), siphon_dsl::e4m3_to_f32(__ldg(gs + grp)), g_acc);\n\
+                         u_acc = fmaf(siphon_dsl::dot16_e2m1_bf16(xp, uv.x, uv.y), siphon_dsl::e4m3_to_f32(__ldg(us + grp)), u_acc);\n\
+                     }\n\
+                     g_acc = siphon_dsl::warp_sum_f32(g_acc) * gate_s2[e];\n\
+                     u_acc = siphon_dsl::warp_sum_f32(u_acc) * up_s2[e];\n\
+                 }"
+        }
+        _ => unreachable!("unsupported Qwen 4 gate_up encoding"),
+    };
+    let _ = writeln!(
+        out,
+        "\n// Composable MoE IR (Qwen 4 routed expert Gate+Up+SwiGLU, weight = {})\n\
+         extern \"C\" __global__ {attrs} void {sym}(\n\
+             {sig}\n\
+         ) {{\n\
+         {row_setup}\
+             const int warp = static_cast<int>(threadIdx.x) >> 5;\n\
+             const int lane = static_cast<int>(threadIdx.x) & 31;\n\
+             const int n = static_cast<int>(blockIdx.y) * (static_cast<int>(blockDim.x) >> 5) + warp;\n\
+         {inner}\n\
+             if (lane == 0) {{\n\
+                 const float g_bf = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(g_acc));\n\
+                 const float u_bf = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(u_acc));\n\
+                 mid_row[n] = siphon_dsl::f32_to_bf16(siphon_dsl::siluf(g_bf) * u_bf);\n\
+             }}\n\
+         }}",
+        spec.weight_enc.keyword()
+    );
+    [1, 1, 1]
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Emits Qwen 4 routed expert Down+Combine+Shared CUDA kernels across BF16, per-row FP8, block-128 FP8, and NVFP4."
+)]
+fn emit_qwen4_expert_down_combine_cuda(
+    out: &mut String,
+    sym: &str,
+    spec: &MoeSpec,
+    params: &[TileParam],
+    sig: &str,
+    attrs: &str,
+) -> [u32; 3] {
+    let has_rows = params
+        .iter()
+        .any(|p| matches!(p, TileParam::Scalar { name, .. } if name == "rows"));
+    let row_setup = if has_rows {
+        "    const int r = static_cast<int>(blockIdx.x);\n\
+             if (r >= rows) return;\n\
+             const int d = static_cast<int>(blockIdx.y) * 4 + (static_cast<int>(threadIdx.x) >> 5);\n\
+             const __nv_bfloat16* mid_row = mid + static_cast<uint64_t>(r) * top_k * inter;\n\
+             const int32_t* ids_row = topk_ids + r * top_k;\n\
+             const float* w_row = topk_weights + r * top_k;\n\
+             const __nv_bfloat16* shared_out_row = shared_out + static_cast<uint64_t>(r) * hidden;\n\
+             const __nv_bfloat16 shared_gate_val = shared_gate[r];\n\
+             __nv_bfloat16* out_row = out + static_cast<uint64_t>(r) * hidden;\n"
+    } else {
+        "    const int d = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);\n\
+             const __nv_bfloat16* mid_row = mid;\n\
+             const int32_t* ids_row = topk_ids;\n\
+             const float* w_row = topk_weights;\n\
+             const __nv_bfloat16* shared_out_row = shared_out;\n\
+             const __nv_bfloat16 shared_gate_val = shared_gate[0];\n\
+             __nv_bfloat16* out_row = out;\n"
+    };
+    let inner = match spec.weight_enc {
+        MoeWeightEnc::Bf16 => {
+            "    const int inter_vec8 = inter >> 3;\n\
+                 float total = 0.0f;\n\
+                 for (int slot = 0; slot < top_k; ++slot) {\n\
+                     const int e = ids_row[slot];\n\
+                     const uint64_t row_idx = static_cast<uint64_t>(e) * hidden + d;\n\
+                     const uint4* dw = reinterpret_cast<const uint4*>(down_w + row_idx * inter);\n\
+                     const uint4* mp = reinterpret_cast<const uint4*>(&smid[slot * (inter >> 1)]);\n\
+                     float acc = 0.0f;\n\
+                     for (int i = lane; i < inter_vec8; i += 32) acc = siphon_moe_cuda::dot8_bf16_u4(mp[i], dw[i], acc);\n\
+                     acc = siphon_dsl::warp_sum_f32(acc);\n\
+                     const float exp_bf = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(acc));\n\
+                     total = fmaf(exp_bf, w_row[slot], total);\n\
+                 }"
+        }
+        MoeWeightEnc::Fp8E4m3 => {
+            "    const int vec16 = inter >> 4;\n\
+                 float total = 0.0f;\n\
+                 for (int slot = 0; slot < top_k; ++slot) {\n\
+                     const int e = ids_row[slot];\n\
+                     const uint64_t row_idx = static_cast<uint64_t>(e) * hidden + d;\n\
+                     const uint4* dw = reinterpret_cast<const uint4*>(down_q + row_idx * inter);\n\
+                     const uint32_t* mp = &smid[slot * (inter >> 1)];\n\
+                     float acc = 0.0f;\n\
+                     for (int v = lane; v < vec16; v += 32) acc += siphon_moe_cuda::dot16_e4m3_bf16(&mp[v * 8], dw[v]);\n\
+                     acc = siphon_dsl::warp_sum_f32(acc) * down_s[row_idx];\n\
+                     const float exp_bf = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(acc));\n\
+                     total = fmaf(exp_bf, w_row[slot], total);\n\
+                 }"
+        }
+        MoeWeightEnc::Fp8B128 => {
+            "    const int n_blocks = (hidden + 127) >> 7;\n\
+                 const int k_blocks = (inter + 127) >> 7;\n\
+                 const int vec16 = inter >> 4;\n\
+                 float total = 0.0f;\n\
+                 if (top_k == 8 && vec16 == 32) {\n\
+                     const int d_blk = d >> 7, k_blk = lane >> 3;\n\
+                     #pragma unroll\n\
+                     for (int b = 0; b < 8; b += 4) {\n\
+                         uint4 dw_r[4]; float ds_r[4]; float tw_r[4];\n\
+                         #pragma unroll\n\
+                         for (int j = 0; j < 4; ++j) {\n\
+                             const int slot = b + j, e = ids_row[slot];\n\
+                             const uint64_t row_idx = static_cast<uint64_t>(e) * hidden + d;\n\
+                             dw_r[j] = siphon_moe_cuda::load_weight_u4(reinterpret_cast<const uint4*>(down_w + row_idx * inter) + lane);\n\
+                             const uint64_t s_row_base = (static_cast<uint64_t>(e) * n_blocks + d_blk) * k_blocks;\n\
+                             ds_r[j] = __ldg(down_s + s_row_base + k_blk);\n\
+                             tw_r[j] = w_row[slot];\n\
+                         }\n\
+                         #pragma unroll\n\
+                         for (int j = 0; j < 4; ++j) {\n\
+                             const uint32_t* mp = &smid[(b + j) * (inter >> 1) + lane * 8];\n\
+                             const float acc = siphon_dsl::warp_sum_f32(siphon_moe_cuda::dot16_e4m3_bf16(mp, dw_r[j]) * ds_r[j]);\n\
+                             const float exp_bf = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(acc));\n\
+                             total = fmaf(exp_bf, tw_r[j], total);\n\
+                         }\n\
+                     }\n\
+                 } else {\n\
+                     for (int slot = 0; slot < top_k; ++slot) {\n\
+                         const int e = ids_row[slot];\n\
+                         const uint64_t row_idx = static_cast<uint64_t>(e) * hidden + d;\n\
+                         const uint4* dw = reinterpret_cast<const uint4*>(down_w + row_idx * inter);\n\
+                         const uint64_t s_row_base = (static_cast<uint64_t>(e) * n_blocks + (d >> 7)) * k_blocks;\n\
+                         const uint32_t* mp = &smid[slot * (inter >> 1)];\n\
+                         float acc = 0.0f;\n\
+                         for (int v = lane; v < vec16; v += 32) {\n\
+                             acc = fmaf(siphon_moe_cuda::dot16_e4m3_bf16(&mp[v * 8], siphon_moe_cuda::load_weight_u4(dw + v)), __ldg(down_s + s_row_base + (v >> 3)), acc);\n\
+                         }\n\
+                         acc = siphon_dsl::warp_sum_f32(acc);\n\
+                         const float exp_bf = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(acc));\n\
+                         total = fmaf(exp_bf, w_row[slot], total);\n\
+                     }\n\
+                 }"
+        }
+        MoeWeightEnc::Nvfp4 => {
+            "    const uint64_t w_row_bytes = static_cast<uint64_t>(inter >> 1);\n\
+                 const uint64_t s_row_bytes = static_cast<uint64_t>(inter >> 4);\n\
+                 const int groups = inter >> 4;\n\
+                 float total = 0.0f;\n\
+                 if (top_k == 8 && groups == 32) {\n\
+                     const uint64_t pol = siphon_dsl::evict_first_policy();\n\
+                     uint2 dw_r[8]; uint8_t ds_r[8]; float s2_r[8]; float tw_r[8];\n\
+                     #pragma unroll\n\
+                     for (int slot = 0; slot < 8; ++slot) {\n\
+                         const int e = ids_row[slot];\n\
+                         const uint64_t row_idx = static_cast<uint64_t>(e) * hidden + d;\n\
+                         dw_r[slot] = siphon_moe_cuda::load_weight_u2_evict(reinterpret_cast<const uint2*>(down_w + row_idx * w_row_bytes) + lane, pol);\n\
+                         ds_r[slot] = __ldg(down_s + row_idx * s_row_bytes + lane);\n\
+                         s2_r[slot] = __ldg(down_s2 + e);\n\
+                         tw_r[slot] = w_row[slot];\n\
+                     }\n\
+                     #pragma unroll\n\
+                     for (int slot = 0; slot < 8; ++slot) {\n\
+                         const uint32_t* mp = &smid[slot * (inter >> 1) + lane * 8];\n\
+                         const float dot = siphon_dsl::dot16_e2m1_bf16(mp, dw_r[slot].x, dw_r[slot].y);\n\
+                         const float acc = siphon_dsl::warp_sum_f32(dot * siphon_dsl::e4m3_to_f32(ds_r[slot])) * s2_r[slot];\n\
+                         const float exp_bf = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(acc));\n\
+                         total = fmaf(exp_bf, tw_r[slot], total);\n\
+                     }\n\
+                 } else {\n\
+                     for (int slot = 0; slot < top_k; ++slot) {\n\
+                         const int e = ids_row[slot];\n\
+                         const uint64_t row_idx = static_cast<uint64_t>(e) * hidden + d;\n\
+                         const uint2* dw = reinterpret_cast<const uint2*>(down_w + row_idx * w_row_bytes);\n\
+                         const uint8_t* ds = down_s + row_idx * s_row_bytes;\n\
+                         const uint32_t* mp = &smid[slot * (inter >> 1)];\n\
+                         float acc = 0.0f;\n\
+                         for (int grp = lane; grp < groups; grp += 32) {\n\
+                             const uint2 dv = siphon_moe_cuda::load_weight_u2(dw + grp);\n\
+                             acc = fmaf(siphon_dsl::dot16_e2m1_bf16(&mp[grp * 8], dv.x, dv.y), siphon_dsl::e4m3_to_f32(__ldg(ds + grp)), acc);\n\
+                         }\n\
+                         acc = siphon_dsl::warp_sum_f32(acc) * down_s2[e];\n\
+                         const float exp_bf = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(acc));\n\
+                         total = fmaf(exp_bf, w_row[slot], total);\n\
+                     }\n\
+                 }"
+        }
+        _ => unreachable!("unsupported Qwen 4 down_combine encoding"),
+    };
+    let _ = writeln!(
+        out,
+        "\n// Composable MoE IR (Qwen 4 routed expert Down+Combine+Shared, weight = {})\n\
+         extern \"C\" __global__ {attrs} void {sym}(\n\
+             {sig}\n\
+         ) {{\n\
+         {row_setup}\
+             const int lane = static_cast<int>(threadIdx.x) & 31;\n\
+             __shared__ __align__(16) uint32_t smid[2048];\n\
+             const int total_v4 = (top_k * inter) >> 3;\n\
+             const uint4* mid_v4 = reinterpret_cast<const uint4*>(mid_row);\n\
+             uint4* smid_v4 = reinterpret_cast<uint4*>(smid);\n\
+             for (int i = threadIdx.x; i < total_v4; i += blockDim.x) smid_v4[i] = mid_v4[i];\n\
+             __syncthreads();\n\
+             if (d >= hidden) return;\n\
+         {inner}\n\
+             if (lane == 0) {{\n\
+                 const float sg = siphon_dsl::sigmoidf_fast(siphon_dsl::bf16_to_f32(shared_gate_val));\n\
+                 const float sh = siphon_dsl::bf16_to_f32(shared_out_row[d]);\n\
+                 out_row[d] = siphon_dsl::f32_to_bf16(fmaf(sg, sh, total));\n\
+             }}\n\
+         }}",
+        spec.weight_enc.keyword()
+    );
+    [1, 1, 1]
 }

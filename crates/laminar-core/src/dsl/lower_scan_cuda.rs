@@ -257,6 +257,24 @@ pub fn emit_scan_cuda(
             return [default_gx, 1, 1];
         }
         ScanKind::DeltaRule => {
+            let is_qwen4_gdn = buf_encs.contains_key("b_in")
+                || matches!(
+                    spec.mode,
+                    ScanExecMode::BatchIndirect { .. }
+                        | ScanExecMode::BatchVerifyIndirect { .. }
+                        | ScanExecMode::VerifyRecord
+                        | ScanExecMode::CommitReplay
+                        | ScanExecMode::CommitReplayBatch
+                        | ScanExecMode::CommitReplayMultiSlot
+                );
+            if is_qwen4_gdn {
+                return super::lower_scan_cuda_gdn::emit_qwen4_gdn_delta_cuda(
+                    out,
+                    spec,
+                    pdl_enabled,
+                    sched,
+                );
+            }
             return emit_delta_rule_cuda(out, spec, &buf_encs, pdl_enabled, emit_trigger, sched);
         }
         ScanKind::CausalConv1d => {}
@@ -929,7 +947,78 @@ pub fn emit_scan_cuda(
                 [1, default_gx, 1]
             }
         }
+        ScanExecMode::InPlaceSnapshots => {
+            let w_buf = spec.weight_buf.as_deref().expect("validated weight");
+            let w_enc = buf_encs.get(w_buf).copied().unwrap_or(QuantEncoding::Bf16);
+            let st_buf = spec.state_buf.as_deref().expect("validated state");
+            let hist_buf = spec.hist_buf.as_deref().expect("validated hist");
+            let rows_p = spec.rows_param.as_deref().expect("validated rows");
+            let stride_p = spec.input_stride_param.as_deref().unwrap_or(ch_p);
+            let snap_p = spec.save_snapshots_param.as_deref();
+            let _ = writeln!(
+                out,
+                "    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;\n\
+                     if (c >= static_cast<uint32_t>({ch_p})) return;"
+            );
+            let load_w = decode_expr(w_enc, &format!("{w_buf}[w_base + i]"));
+            let load_s = decode_expr(st_enc, &format!("{st_buf}[s_base + i]"));
+            let load_x = decode_expr(in_enc, &format!("{in_buf}[idx]"));
+            let dot_c = conv_dot_expr(k, dil, "x_cur");
+            let ep_c = ep_expr_for("t", "idx");
+            let store_in = encode_expr(in_enc, &ep_c);
+            let store_s = encode_expr(st_enc, "s[i]");
+            let snap_block = if let Some(sp) = snap_p {
+                format!(
+                    "        if ({sp} != 0u) {{\n\
+                             const uint64_t sb = static_cast<uint64_t>(t) * snap_stride + s_base;\n\
+                     #pragma unroll\n\
+                             for (int i = 0; i < {st_len}; ++i) {hist_buf}[sb + i] = s[i];\n\
+                         }}\n"
+                )
+            } else {
+                String::new()
+            };
+            let _ = writeln!(
+                out,
+                "    const uint64_t w_base = static_cast<uint64_t>(c) * {k}ull;\n\
+                     float _sw[{k}];\n\
+                 #pragma unroll\n\
+                     for (int i = 0; i < {k}; ++i) _sw[i] = {load_w};\n\
+                     const uint64_t s_base = static_cast<uint64_t>(c) * {st_len}ull;\n\
+                     float s[{st_len}];\n\
+                 #pragma unroll\n\
+                     for (int i = 0; i < {st_len}; ++i) s[i] = {load_s};\n\
+                     const uint64_t snap_stride = static_cast<uint64_t>({ch_p}) * {st_len}ull;\n\
+                     for (uint32_t t = 0u; t < static_cast<uint32_t>({rows_p}); ++t) {{\n\
+                         const uint64_t idx = static_cast<uint64_t>(t) * static_cast<uint64_t>({stride_p}) + c;\n\
+                         const float x_cur = {load_x};\n\
+                         const float acc = {dot_c};\n\
+                 #pragma unroll\n\
+                         for (int i = 0; i < {}; ++i) s[i] = s[i + 1];\n\
+                         s[{}] = x_cur;\n\
+                         {in_buf}[idx] = {store_in};\n\
+                 {snap_block}\
+                     }}\n\
+                 #pragma unroll\n\
+                     for (int i = 0; i < {st_len}; ++i) {st_buf}[s_base + i] = {store_s};\n\
+                 }}",
+                st_len - 1,
+                st_len - 1
+            );
+            [default_gx, 1, 1]
+        }
+        ScanExecMode::VerifyRecord
+        | ScanExecMode::CommitReplay
+        | ScanExecMode::CommitReplayBatch
+        | ScanExecMode::CommitReplayMultiSlot => {
+            unreachable!("delta_rule-only scan mode handled before causal_conv1d dispatch")
+        }
     }
+}
+
+/// Re-exports the lazy Qwen 4 GDN `DeltaRule` CUDA device helper prelude.
+pub fn emit_scan_delta_cuda_prelude(out: &mut String) {
+    super::lower_scan_cuda_gdn::emit_scan_delta_cuda_prelude(out);
 }
 
 /// Lowers [`ScanKind::DeltaRule`] (`householder_rank in 1..=4`, `state_enc in {F32, F16, Bf16, Fp8E4m3}`)

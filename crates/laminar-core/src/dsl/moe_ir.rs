@@ -35,6 +35,8 @@ pub enum MoeOp {
     ExpertGateUp,
     /// Routed expert down/W2 projection + weighted combine across all `top_k` active slots.
     ExpertDownCombine,
+    /// Block-1024 expert token-pair histogram, prefix scan, tile generation, and permutation.
+    ExpertGroup,
 }
 
 impl MoeOp {
@@ -46,6 +48,7 @@ impl MoeOp {
             Self::ExpertW1Act => "expert_w1_act",
             Self::ExpertGateUp => "expert_gate_up",
             Self::ExpertDownCombine => "expert_down_combine",
+            Self::ExpertGroup => "expert_group",
         }
     }
 }
@@ -82,8 +85,10 @@ pub enum MoeWeightEnc {
     /// Dense BF16 expert weights.
     #[default]
     Bf16,
-    /// FP8 E4M3 expert weights.
+    /// FP8 E4M3 expert weights (per-row scale).
     Fp8E4m3,
+    /// Block-128x128 FP8 E4M3 expert weights (`[E, ceil(N/128), ceil(K/128)]` F32 scales).
+    Fp8B128,
     /// OCP MXFP8 (E4M3 + UE8M0 block-32 scales).
     Mxfp8,
     /// OCP MXFP4 (E2M1 + UE8M0 block-32 scales).
@@ -109,6 +114,7 @@ impl MoeWeightEnc {
         match self {
             Self::Bf16 => "bf16",
             Self::Fp8E4m3 => "fp8_e4m3",
+            Self::Fp8B128 => "fp8_b128",
             Self::Mxfp8 => "mxfp8",
             Self::Mxfp4 => "mxfp4",
             Self::Nvfp4 => "nvfp4",
@@ -125,7 +131,7 @@ impl MoeWeightEnc {
     pub const fn to_quant_encoding(self) -> QuantEncoding {
         match self {
             Self::Bf16 => QuantEncoding::Bf16,
-            Self::Fp8E4m3 => QuantEncoding::Fp8E4m3,
+            Self::Fp8E4m3 | Self::Fp8B128 => QuantEncoding::Fp8E4m3,
             Self::Mxfp8 => QuantEncoding::Mxfp8,
             Self::Int8 => QuantEncoding::Int8,
             Self::Mxfp4
@@ -266,6 +272,7 @@ impl MoeSpec {
             MoeOp::ExpertW1Act | MoeOp::ExpertGateUp | MoeOp::ExpertDownCombine => {
                 self.weight_enc.to_quant_encoding()
             }
+            MoeOp::ExpertGroup => QuantEncoding::I32,
         }
     }
 
@@ -274,6 +281,7 @@ impl MoeSpec {
     pub const fn output_encoding(&self) -> QuantEncoding {
         match self.op {
             MoeOp::RouterTopK => QuantEncoding::F32,
+            MoeOp::ExpertGroup => QuantEncoding::I32,
             MoeOp::ExpertW1Act | MoeOp::ExpertGateUp | MoeOp::ExpertDownCombine => self.out_enc,
         }
     }
@@ -343,6 +351,7 @@ impl MoeSpec {
                     MoeWeightEnc::Mxfp4
                     | MoeWeightEnc::Nvfp4
                     | MoeWeightEnc::Fp8E4m3
+                    | MoeWeightEnc::Fp8B128
                     | MoeWeightEnc::Mxfp8 => {
                         params.push(buf(
                             "w1_q",
@@ -507,6 +516,7 @@ impl MoeSpec {
                     MoeWeightEnc::Mxfp4
                     | MoeWeightEnc::Nvfp4
                     | MoeWeightEnc::Fp8E4m3
+                    | MoeWeightEnc::Fp8B128
                     | MoeWeightEnc::Mxfp8 => {
                         params.push(buf(
                             "w2_q",
@@ -599,6 +609,19 @@ impl MoeSpec {
                 }
                 params
             }
+            MoeOp::ExpertGroup => vec![
+                buf(
+                    "topk_ids",
+                    ArgRole::ReadOnlyWeight,
+                    QuantEncoding::I32,
+                    true,
+                ),
+                buf("perm", ArgRole::Output, QuantEncoding::I32, false),
+                buf("tiles", ArgRole::Output, QuantEncoding::I32, false),
+                buf("group_counts", ArgRole::Output, QuantEncoding::I32, false),
+                scl("pairs", QuantEncoding::I32),
+                scl("num_experts", QuantEncoding::I32),
+            ],
         }
     }
 
@@ -671,6 +694,7 @@ impl MoeSpec {
                 MoeRouterMode::Softmax256 => 0,
             },
             MoeOp::ExpertW1Act | MoeOp::ExpertGateUp | MoeOp::ExpertDownCombine => 0,
+            MoeOp::ExpertGroup => (1024 * 2 + 32) * 4,
         }
     }
 
@@ -690,6 +714,7 @@ impl MoeSpec {
                 MoeRouterMode::Softmax => (256, 1, 256, ReduceScope::Block, 1, 0),
                 MoeRouterMode::Softmax256 => (256, 1, 256, ReduceScope::Warp, 1, 0),
             },
+            MoeOp::ExpertGroup => (1024, 1, 1, ReduceScope::Block, 1, 1),
             MoeOp::ExpertW1Act | MoeOp::ExpertGateUp | MoeOp::ExpertDownCombine => {
                 let tk = match self.weight_enc {
                     MoeWeightEnc::Nvfp4 => 512,

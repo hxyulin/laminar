@@ -94,31 +94,6 @@ __device__ __forceinline__ void mma_bf16(float (&c)[4], const uint32_t (&a)[4], 
     mma_bf16_m16n8k16(c, a[0], a[1], a[2], a[3], b0, b1);
 }
 
-// Inclusive prefix sum over 1024 threads.
-__device__ __forceinline__ int block_scan_1024(int v, int* warp_sums) {
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-#pragma unroll
-    for (int offset = 1; offset < 32; offset <<= 1) {
-        const int other = __shfl_up_sync(0xffffffffu, v, offset);
-        if (lane >= offset) v += other;
-    }
-    if (lane == 31) warp_sums[warp] = v;
-    __syncthreads();
-    if (warp == 0) {
-        int s = warp_sums[lane];
-#pragma unroll
-        for (int offset = 1; offset < 32; offset <<= 1) {
-            const int other = __shfl_up_sync(0xffffffffu, s, offset);
-            if (lane >= offset) s += other;
-        }
-        warp_sums[lane] = s;
-    }
-    __syncthreads();
-    const int res = v + (warp > 0 ? warp_sums[warp - 1] : 0);
-    __syncthreads();
-    return res;
-}
 
 // Shared memory layout for one pipeline stage.
 template <bool kFp4>

@@ -73,141 +73,33 @@ kernel qwen4_gdn_conv1d_update_state(
     ) {}
 }
 
-#[doc("Qwen 4 kernel `qwen4_gdn_recurrence` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Declarative Scan IR Qwen 4 GDN recurrence (f32 state, exact 10-arg ABI, PDL).")]
 #[pdl(wait_after_preload = false, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_recurrence<N: dim = 1>(
-    act conv_qkv: Tensor<[N], bf16>,
-    act b_in: Tensor<[N], bf16>,
-    act a_in: Tensor<[N], bf16>,
-    weight a_log: Tensor<[N], f32>,
-    weight dt_bias: Tensor<[N], f32>,
-    state state: Tensor<[N], f32>,
-    out core_out: Tensor<[N], bf16>,
+kernel qwen4_gdn_recurrence(
+    act conv_qkv: bf16,
+    act b_in: bf16,
+    act a_in: bf16,
+    weight a_log: f32,
+    weight dt_bias: f32,
+    state state: f32,
+    out core_out: bf16,
     param rows: i32,
     param num_k_heads: i32,
     param num_v_heads: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
+    scan delta_rule(
+        nominal_channels = 32,
+        channels = num_v_heads,
+        rows = rows,
+        input = conv_qkv,
+        decay = a_in,
+        state = state,
+        output = core_out,
+    );
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = true) {
-        body r#"    using namespace siphon_qwen4_gdn;
-    constexpr int kHeadDim = 128;
-    const int h = blockIdx.x >> 3;
-    const int v_tile = blockIdx.x & 7;
-    if (h >= num_v_heads) return;
-
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int kg = tid >> 4;     // 0..7
-    const int vc = tid & 15;     // 0..15
-    const int v_col = v_tile * 16 + vc;
-    const int k_base = kg * 16;
-    const int kh = h / (num_v_heads / num_k_heads);
-    const int key_dim = num_k_heads * kHeadDim;
-    const int value_dim = num_v_heads * kHeadDim;
-    const int qkv_stride = 2 * key_dim + value_dim;
-
-    __shared__ float smem_q[kHeadDim];
-    __shared__ float smem_k[kHeadDim];
-    __shared__ float smem_red[8][16];
-    __shared__ float smem_red_out[8][16];
-    __shared__ float smem_qnorm[4];
-    __shared__ float smem_knorm[4];
-
-    // Preload read-only head scalars before `pdl_wait()`.
-    const float neg_a = -expf(a_log[h]);
-    const float dt_b = dt_bias[h];
-    pdl_wait();
-    pdl_trigger();
-
-    float* s_head = state + static_cast<uint64_t>(h) * (kHeadDim * kHeadDim);
-    float s_reg[16];
-#pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        s_reg[j] = s_head[(k_base + j) * kHeadDim + v_col];
-    }
-
-    constexpr float kQScale = 0.08838834764831845f;  // 1 / sqrt(128)
-
-    for (int r = 0; r < rows; ++r) {
-        const __nv_bfloat16* row_qkv = conv_qkv + static_cast<uint64_t>(r) * qkv_stride;
-        const float q_raw = bf16_to_f32(row_qkv[kh * kHeadDim + tid]);
-        const float k_raw = bf16_to_f32(row_qkv[key_dim + kh * kHeadDim + tid]);
-        const float q_sq = warp_sum(q_raw * q_raw);
-        const float k_sq = warp_sum(k_raw * k_raw);
-        if (lane == 0) {
-            smem_qnorm[warp] = q_sq;
-            smem_knorm[warp] = k_sq;
-        }
-        __syncthreads();
-        const float q_inv =
-            rsqrtf(smem_qnorm[0] + smem_qnorm[1] + smem_qnorm[2] + smem_qnorm[3] + 1e-6f) * kQScale;
-        const float k_inv =
-            rsqrtf(smem_knorm[0] + smem_knorm[1] + smem_knorm[2] + smem_knorm[3] + 1e-6f);
-        smem_q[tid] = q_raw * q_inv;
-        smem_k[tid] = k_raw * k_inv;
-        __syncthreads();
-
-        const float beta =
-            sigmoidf_fast(bf16_to_f32(b_in[static_cast<uint64_t>(r) * num_v_heads + h]));
-        const float a_val = bf16_to_f32(a_in[static_cast<uint64_t>(r) * num_v_heads + h]);
-        const float decay = expf(neg_a * softplusf(a_val + dt_b));
-        const float v_val = bf16_to_f32(row_qkv[2 * key_dim + h * kHeadDim + v_col]);
-
-        float kv_part = 0.0f;
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            s_reg[j] *= decay;
-            kv_part = fmaf(s_reg[j], smem_k[k_base + j], kv_part);
-        }
-        smem_red[kg][vc] = kv_part;
-        __syncthreads();
-        const float kv_mem =
-            ((smem_red[0][vc] + smem_red[1][vc]) + (smem_red[2][vc] + smem_red[3][vc])) +
-            ((smem_red[4][vc] + smem_red[5][vc]) + (smem_red[6][vc] + smem_red[7][vc]));
-        const float delta = (v_val - kv_mem) * beta;
-
-        float out_part = 0.0f;
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            s_reg[j] = fmaf(smem_k[k_base + j], delta, s_reg[j]);
-            out_part = fmaf(s_reg[j], smem_q[k_base + j], out_part);
-        }
-        smem_red_out[kg][vc] = out_part;
-        __syncthreads();
-        if (kg == 0) {
-            const float out_val =
-                ((smem_red_out[0][vc] + smem_red_out[1][vc]) +
-                 (smem_red_out[2][vc] + smem_red_out[3][vc])) +
-                ((smem_red_out[4][vc] + smem_red_out[5][vc]) +
-                 (smem_red_out[6][vc] + smem_red_out[7][vc]));
-            core_out[static_cast<uint64_t>(r) * value_dim + h * kHeadDim + v_col] =
-                f32_to_bf16(out_val);
-        }
-        __syncthreads();
-    }
-
-#pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        s_head[(k_base + j) * kHeadDim + v_col] = s_reg[j];
-    }"#;
     }
 }
 
@@ -1795,465 +1687,109 @@ kernel qwen4_gdn_conv1d_silu_verify(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_gdn_recurrence_verify` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Declarative Scan IR Qwen 4 GDN verify recurrence saving full F32 state history (exact 11-arg ABI).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_recurrence_verify<N: dim = 1>(
-    weight conv_qkv: Tensor<[N], bf16>,
-    weight b_in: Tensor<[N], bf16>,
-    weight a_in: Tensor<[N], bf16>,
-    weight a_log: Tensor<[N], f32>,
-    weight dt_bias: Tensor<[N], f32>,
-    weight state_in: Tensor<[N], f32>,
-    out state_hist: Tensor<[N], f32>,
-    out core_out: Tensor<[N], bf16>,
+kernel qwen4_gdn_recurrence_verify(
+    weight conv_qkv: bf16,
+    weight b_in: bf16,
+    weight a_in: bf16,
+    weight a_log: f32,
+    weight dt_bias: f32,
+    weight state_in: f32,
+    out state_hist: f32,
+    out core_out: bf16,
     param rows: i32,
     param num_k_heads: i32,
     param num_v_heads: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
+    scan delta_rule(
+        mode = verify_history,
+        nominal_channels = 32,
+        channels = num_v_heads,
+        rows = rows,
+        input = conv_qkv,
+        decay = a_in,
+        state = state_in,
+        output = core_out,
+        hist = state_hist,
+    );
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4_gdn;
-    constexpr int kHeadDim = 128;
-    const int h = blockIdx.x >> 2;
-    const int v_tile = blockIdx.x & 3;
-    if (h >= num_v_heads) return;
-
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int v_col = v_tile * 32 + lane;
-    const int k_base = warp * 16;
-    const int kh = h / (num_v_heads / num_k_heads);
-    const int key_dim = num_k_heads * kHeadDim;
-    const int value_dim = num_v_heads * kHeadDim;
-    const int qkv_stride = 2 * key_dim + value_dim;
-
-    __shared__ float smem_q[kHeadDim];
-    __shared__ float smem_k[kHeadDim];
-    __shared__ float smem_red[8][32];
-    __shared__ float smem_red_out[8][32];
-    __shared__ float smem_qnorm[4];
-    __shared__ float smem_knorm[4];
-
-    const float neg_a = -expf(a_log[h]);
-    const float dt_b = dt_bias[h];
-
-    const uint64_t head_elems = static_cast<uint64_t>(kHeadDim * kHeadDim);
-    const uint64_t layer_elems = static_cast<uint64_t>(num_v_heads) * head_elems;
-    const float* s_in_head = state_in + static_cast<uint64_t>(h) * head_elems;
-    float s_reg[16];
-#pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        s_reg[j] = s_in_head[(k_base + j) * kHeadDim + v_col];
-    }
-
-    constexpr float kQScale = 0.08838834764831845f;
-
-    for (int r = 0; r < rows; ++r) {
-        const __nv_bfloat16* row_qkv = conv_qkv + static_cast<uint64_t>(r) * qkv_stride;
-        float q_raw = 0.0f;
-        float k_raw = 0.0f;
-        if (tid < kHeadDim) {
-            q_raw = bf16_to_f32(row_qkv[kh * kHeadDim + tid]);
-            k_raw = bf16_to_f32(row_qkv[key_dim + kh * kHeadDim + tid]);
-            const float q_sq = warp_sum(q_raw * q_raw);
-            const float k_sq = warp_sum(k_raw * k_raw);
-            if (lane == 0) {
-                smem_qnorm[warp] = q_sq;
-                smem_knorm[warp] = k_sq;
-            }
-        }
-        __syncthreads();
-        if (tid < kHeadDim) {
-            const float q_inv =
-                rsqrtf(smem_qnorm[0] + smem_qnorm[1] + smem_qnorm[2] + smem_qnorm[3] + 1e-6f) *
-                kQScale;
-            const float k_inv =
-                rsqrtf(smem_knorm[0] + smem_knorm[1] + smem_knorm[2] + smem_knorm[3] + 1e-6f);
-            smem_q[tid] = q_raw * q_inv;
-            smem_k[tid] = k_raw * k_inv;
-        }
-        __syncthreads();
-
-        const float beta =
-            sigmoidf_fast(bf16_to_f32(b_in[static_cast<uint64_t>(r) * num_v_heads + h]));
-        const float a_val = bf16_to_f32(a_in[static_cast<uint64_t>(r) * num_v_heads + h]);
-        const float decay = expf(neg_a * softplusf(a_val + dt_b));
-        const float v_val = bf16_to_f32(row_qkv[2 * key_dim + h * kHeadDim + v_col]);
-
-        float kv_part = 0.0f;
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            s_reg[j] *= decay;
-            kv_part = fmaf(s_reg[j], smem_k[k_base + j], kv_part);
-        }
-        smem_red[warp][lane] = kv_part;
-        __syncthreads();
-        const float kv_mem =
-            ((smem_red[0][lane] + smem_red[1][lane]) + (smem_red[2][lane] + smem_red[3][lane])) +
-            ((smem_red[4][lane] + smem_red[5][lane]) + (smem_red[6][lane] + smem_red[7][lane]));
-        const float delta = (v_val - kv_mem) * beta;
-
-        float out_part = 0.0f;
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            s_reg[j] = fmaf(smem_k[k_base + j], delta, s_reg[j]);
-            out_part = fmaf(s_reg[j], smem_q[k_base + j], out_part);
-        }
-        smem_red[warp][lane] = out_part;
-        __syncthreads();
-        if (warp == 0) {
-            const float out_val =
-                ((smem_red[0][lane] + smem_red[1][lane]) +
-                 (smem_red[2][lane] + smem_red[3][lane])) +
-                ((smem_red[4][lane] + smem_red[5][lane]) +
-                 (smem_red[6][lane] + smem_red[7][lane]));
-            core_out[static_cast<uint64_t>(r) * value_dim + h * kHeadDim + v_col] =
-                f32_to_bf16(out_val);
-        }
-
-        float* s_dst_head =
-            state_hist + static_cast<uint64_t>(r) * layer_elems + static_cast<uint64_t>(h) * head_elems;
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            s_dst_head[(k_base + j) * kHeadDim + v_col] = s_reg[j];
-        }
-        __syncthreads();
-    }"#;
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_gdn_recurrence_verify_record` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Declarative Scan IR Qwen 4 GDN verify-record recurrence (f32 state, exact 14-arg ABI).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_recurrence_verify_record<N: dim = 1>(
-    weight conv_qkv: Tensor<[N], bf16>,
-    weight b_in: Tensor<[N], bf16>,
-    weight a_in: Tensor<[N], bf16>,
-    weight a_log: Tensor<[N], f32>,
-    weight dt_bias: Tensor<[N], f32>,
-    weight state_in: Tensor<[N], f32>,
-    out rec_k: Tensor<[N], f32>,
-    out rec_v: Tensor<[N], f32>,
-    out rec_db: Tensor<[N], f32>,
-    out core_out: Tensor<[N], bf16>,
-    act branch_parent_ptr: Tensor<[N], i32>,
+kernel qwen4_gdn_recurrence_verify_record(
+    weight conv_qkv: bf16,
+    weight b_in: bf16,
+    weight a_in: bf16,
+    weight a_log: f32,
+    weight dt_bias: f32,
+    weight state_in: f32,
+    out rec_k: f32,
+    out rec_v: f32,
+    out rec_db: f32,
+    out core_out: bf16,
+    act branch_parent_ptr: i32,
     param rows: i32,
     param num_k_heads: i32,
     param num_v_heads: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
+    scan delta_rule(
+        mode = verify_record,
+        nominal_channels = 32,
+        channels = num_v_heads,
+        rows = rows,
+        input = conv_qkv,
+        decay = a_in,
+        state = state_in,
+        output = core_out,
+        hist = rec_k,
+        branch_parent = branch_parent_ptr,
+    );
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4_gdn;
-    pdl_trigger();
-    constexpr int kHeadDim = 128;
-    const int h = static_cast<int>(blockIdx.x) >> 2;
-    const int v_tile = static_cast<int>(blockIdx.x) & 3;
-    if (h >= num_v_heads) return;
-
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int v_col = v_tile * 32 + lane;
-    const int k_base = warp * 16;
-    const int kv_ratio = num_v_heads / num_k_heads;
-    const int kh = h / kv_ratio;
-    const int key_dim = num_k_heads * kHeadDim;
-    const int value_dim = num_v_heads * kHeadDim;
-    const int qkv_stride = 2 * key_dim + value_dim;
-
-    __shared__ float smem_q[8][kHeadDim];
-    __shared__ float smem_k[8][kHeadDim];
-    __shared__ float smem_decay[8];
-    __shared__ float smem_beta[8];
-    __shared__ float smem_red_kv[8][32];
-    __shared__ float smem_red_out[8][32];
-    __shared__ float smem_s_bp[256][16];
-    const int bp = (branch_parent_ptr != nullptr) ? branch_parent_ptr[0] : (rows - 2);
-    const bool has_branch = (bp >= 0 && bp < rows - 2);
-
-    const float neg_a = -expf(a_log[h]);
-    const float dt_b = dt_bias[h];
-
-    // Issue all 16 state_in DRAM loads first so warp-parallel q/k norm + decay/beta overlap them.
-    const uint64_t head_elems = static_cast<uint64_t>(kHeadDim * kHeadDim);
-    const float* s_in_head = state_in + static_cast<uint64_t>(h) * head_elems;
-    float s_reg[16];
-#pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        s_reg[j] = s_in_head[(k_base + j) * kHeadDim + v_col];
-    }
-
-    constexpr float kQScale = 0.08838834764831845f;
-
-    // Tile verify rows in 8-row chunks so SMEM stays identical while supporting `rows <= 16`.
-    for (int r0 = 0; r0 < rows; r0 += 8) {
-        const int chunk = min(8, rows - r0);
-        // Warp `lr` (`0..chunk-1`) precomputes row `r0 + lr`'s L2-normalized Q/K (exact 4-segment
-        // sum order matching `qwen4_gdn_recurrence`), decay, and beta in parallel with zero barriers.
-        if (warp < chunk) {
-            const int lr = warp;
-            const int r = r0 + lr;
-            const __nv_bfloat16* row_qkv = conv_qkv + static_cast<uint64_t>(r) * qkv_stride;
-            const __nv_bfloat16* q_ptr = row_qkv + kh * kHeadDim;
-            const __nv_bfloat16* k_ptr = row_qkv + key_dim + kh * kHeadDim;
-            const float q0 = bf16_to_f32(q_ptr[lane]);
-            const float q1 = bf16_to_f32(q_ptr[lane + 32]);
-            const float q2 = bf16_to_f32(q_ptr[lane + 64]);
-            const float q3 = bf16_to_f32(q_ptr[lane + 96]);
-            const float k0 = bf16_to_f32(k_ptr[lane]);
-            const float k1 = bf16_to_f32(k_ptr[lane + 32]);
-            const float k2 = bf16_to_f32(k_ptr[lane + 64]);
-            const float k3 = bf16_to_f32(k_ptr[lane + 96]);
-
-            const float qs0 = warp_sum(q0 * q0);
-            const float qs1 = warp_sum(q1 * q1);
-            const float qs2 = warp_sum(q2 * q2);
-            const float qs3 = warp_sum(q3 * q3);
-            const float ks0 = warp_sum(k0 * k0);
-            const float ks1 = warp_sum(k1 * k1);
-            const float ks2 = warp_sum(k2 * k2);
-            const float ks3 = warp_sum(k3 * k3);
-
-            const float q_inv = rsqrtf(qs0 + qs1 + qs2 + qs3 + 1e-6f) * kQScale;
-            const float k_inv = rsqrtf(ks0 + ks1 + ks2 + ks3 + 1e-6f);
-            smem_q[lr][lane] = q0 * q_inv;
-            smem_q[lr][lane + 32] = q1 * q_inv;
-            smem_q[lr][lane + 64] = q2 * q_inv;
-            smem_q[lr][lane + 96] = q3 * q_inv;
-            const float kn0 = k0 * k_inv;
-            const float kn1 = k1 * k_inv;
-            const float kn2 = k2 * k_inv;
-            const float kn3 = k3 * k_inv;
-            smem_k[lr][lane] = kn0;
-            smem_k[lr][lane + 32] = kn1;
-            smem_k[lr][lane + 64] = kn2;
-            smem_k[lr][lane + 96] = kn3;
-            if (v_tile == 0 && (h % kv_ratio) == 0) {
-                float* rk = rec_k + (static_cast<uint64_t>(r) * num_k_heads + kh) * kHeadDim;
-                rk[lane] = kn0;
-                rk[lane + 32] = kn1;
-                rk[lane + 64] = kn2;
-                rk[lane + 96] = kn3;
-            }
-            const float v_val = bf16_to_f32(row_qkv[2 * key_dim + h * kHeadDim + v_col]);
-            rec_v[(static_cast<uint64_t>(r) * num_v_heads + h) * kHeadDim + v_col] = v_val;
-            if (lane == 0) {
-                const float beta =
-                    sigmoidf_fast(bf16_to_f32(b_in[static_cast<uint64_t>(r) * num_v_heads + h]));
-                const float a_val = bf16_to_f32(a_in[static_cast<uint64_t>(r) * num_v_heads + h]);
-                const float decay = expf(neg_a * softplusf(a_val + dt_b));
-                smem_decay[lr] = decay;
-                smem_beta[lr] = beta;
-                if (v_tile == 0) {
-                    const uint64_t db_off = (static_cast<uint64_t>(r) * num_v_heads + h) * 2;
-                    rec_db[db_off] = decay;
-                    rec_db[db_off + 1] = beta;
-                }
-            }
-        }
-        __syncthreads();
-
-        for (int lr = 0; lr < chunk; ++lr) {
-            const int r = r0 + lr;
-            const float decay = smem_decay[lr];
-            const float beta = smem_beta[lr];
-            const float v_val = bf16_to_f32(
-                conv_qkv[static_cast<uint64_t>(r) * qkv_stride + 2 * key_dim + h * kHeadDim + v_col]);
-            const float* sk = &smem_k[lr][k_base];
-            const float* sq = &smem_q[lr][k_base];
-
-            float kv_part = 0.0f;
-#pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                s_reg[j] *= decay;
-                kv_part = fmaf(s_reg[j], sk[j], kv_part);
-            }
-            smem_red_kv[warp][lane] = kv_part;
-            __syncthreads();
-            const float kv_mem =
-                ((smem_red_kv[0][lane] + smem_red_kv[1][lane]) +
-                 (smem_red_kv[2][lane] + smem_red_kv[3][lane])) +
-                ((smem_red_kv[4][lane] + smem_red_kv[5][lane]) +
-                 (smem_red_kv[6][lane] + smem_red_kv[7][lane]));
-            const float delta = (v_val - kv_mem) * beta;
-
-            float out_part = 0.0f;
-#pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                s_reg[j] = fmaf(sk[j], delta, s_reg[j]);
-                out_part = fmaf(s_reg[j], sq[j], out_part);
-            }
-            smem_red_out[warp][lane] = out_part;
-            __syncthreads();
-            if (warp == 0) {
-                const float out_val =
-                    ((smem_red_out[0][lane] + smem_red_out[1][lane]) +
-                     (smem_red_out[2][lane] + smem_red_out[3][lane])) +
-                    ((smem_red_out[4][lane] + smem_red_out[5][lane]) +
-                     (smem_red_out[6][lane] + smem_red_out[7][lane]));
-                core_out[static_cast<uint64_t>(r) * value_dim + h * kHeadDim + v_col] =
-                    f32_to_bf16(out_val);
-            }
-            if (has_branch && r == bp) {
-#pragma unroll
-                for (int j = 0; j < 16; ++j) {
-                    smem_s_bp[tid][j] = s_reg[j];
-                }
-            }
-            if (has_branch && r + 1 == rows - 1) {
-#pragma unroll
-                for (int j = 0; j < 16; ++j) {
-                    s_reg[j] = smem_s_bp[tid][j];
-                }
-            }
-        }
-        if (r0 + 8 < rows) {
-            __syncthreads();
-        }
-    }"#;
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_gdn_commit_replay` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Declarative Scan IR Qwen 4 single-layer GDN commit replay (F32 state, exact 10-arg ABI).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_commit_replay<N: dim = 1>(
-    weight rec_k: Tensor<[N], f32>,
-    weight rec_v: Tensor<[N], f32>,
-    weight rec_db: Tensor<[N], f32>,
-    out state: Tensor<[N], f32>,
-    weight conv_src: Tensor<[N], bf16>,
-    out conv_dst: Tensor<[N], bf16>,
+kernel qwen4_gdn_commit_replay(
+    weight rec_k: f32,
+    weight rec_v: f32,
+    weight rec_db: f32,
+    out state: f32,
+    weight conv_src: bf16,
+    out conv_dst: bf16,
     param conv_elems: i32,
     param keep: i32,
     param num_k_heads: i32,
     param num_v_heads: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
+    scan delta_rule(
+        mode = commit_replay,
+        nominal_channels = 32,
+        channels = num_v_heads,
+        input = rec_k,
+        state = state,
+    );
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4_gdn;
-    pdl_trigger();
-    constexpr int kHeadDim = 128;
-    const int b = static_cast<int>(blockIdx.x);
-    const int tid = static_cast<int>(threadIdx.x);
-    if (conv_src != nullptr && conv_dst != nullptr) {
-        const int vec8 = conv_elems >> 3;
-        const int gtid = b * 256 + tid;
-        const int stride = static_cast<int>(gridDim.x) * 256;
-        const uint4* cs = reinterpret_cast<const uint4*>(conv_src);
-        uint4* cd = reinterpret_cast<uint4*>(conv_dst);
-        for (int i = gtid; i < vec8; i += stride) {
-            cd[i] = cs[i];
-        }
-    }
-    const int h = b >> 2;
-    const int v_tile = b & 3;
-    if (h >= num_v_heads) return;
-
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int v_col = v_tile * 32 + lane;
-    const int k_base = warp * 16;
-    const int kh = h / (num_v_heads / num_k_heads);
-
-    __shared__ float smem_k[kHeadDim];
-    __shared__ float smem_red[8][32];
-
-    const uint64_t head_elems = static_cast<uint64_t>(kHeadDim * kHeadDim);
-    float* s_head = state + static_cast<uint64_t>(h) * head_elems;
-    float s_reg[16];
-#pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        s_reg[j] = s_head[(k_base + j) * kHeadDim + v_col];
-    }
-
-    for (int r = 0; r < keep; ++r) {
-        if (tid < kHeadDim) {
-            smem_k[tid] = rec_k[(static_cast<uint64_t>(r) * num_k_heads + kh) * kHeadDim + tid];
-        }
-        const float v_val = rec_v[(static_cast<uint64_t>(r) * num_v_heads + h) * kHeadDim + v_col];
-        const uint64_t db_off = (static_cast<uint64_t>(r) * num_v_heads + h) * 2;
-        const float decay = rec_db[db_off];
-        const float beta = rec_db[db_off + 1];
-        __syncthreads();
-
-        float kv_part = 0.0f;
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            s_reg[j] *= decay;
-            kv_part = fmaf(s_reg[j], smem_k[k_base + j], kv_part);
-        }
-        smem_red[warp][lane] = kv_part;
-        __syncthreads();
-        const float kv_mem =
-            ((smem_red[0][lane] + smem_red[1][lane]) + (smem_red[2][lane] + smem_red[3][lane])) +
-            ((smem_red[4][lane] + smem_red[5][lane]) + (smem_red[6][lane] + smem_red[7][lane]));
-        const float delta = (v_val - kv_mem) * beta;
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            s_reg[j] = fmaf(smem_k[k_base + j], delta, s_reg[j]);
-        }
-        __syncthreads();
-    }
-
-#pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        s_head[(k_base + j) * kHeadDim + v_col] = s_reg[j];
-    }"#;
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_gdn_commit_replay_batch` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Declarative Scan IR Qwen 4 multi-layer GDN commit replay (f32 state, exact 9-arg ABI).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_commit_replay_batch<N: dim = 1>(
-    weight layer_ptrs: Tensor<[N], u64>,
+kernel qwen4_gdn_commit_replay_batch(
+    weight layer_ptrs: u64,
     param num_layers: i32,
     param slot: i32,
     param conv_elems: i32,
@@ -2261,114 +1797,17 @@ kernel qwen4_gdn_commit_replay_batch<N: dim = 1>(
     param leaf_row: i32,
     param num_k_heads: i32,
     param num_v_heads: i32,
-    weight slot_ptr: Tensor<[N], i32>,
+    weight slot_ptr: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
+    scan delta_rule(
+        mode = commit_replay_batch,
+        nominal_channels = 32,
+        channels = num_v_heads,
+        input = layer_ptrs,
+    );
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4_gdn;
-    pdl_trigger();
-    if (slot_ptr != nullptr) {
-        slot = slot_ptr[0];
-        keep = slot + 1;
-    }
-    constexpr int kHeadDim = 128;
-    const int b = static_cast<int>(blockIdx.x);
-    const int tid = static_cast<int>(threadIdx.x);
-    const int conv_slot = (leaf_row >= 0) ? leaf_row : slot;
-    const int h = b >> 3;
-    const int v_tile = b & 7;
-    const int kg = tid >> 4;
-    const int vc = tid & 15;
-    const int v_col = v_tile * 16 + vc;
-    const int k_base = kg * 16;
-    const int kh = h / (num_v_heads / num_k_heads);
-    const uint64_t head_elems = static_cast<uint64_t>(kHeadDim * kHeadDim);
-
-    __shared__ float smem_k[kHeadDim];
-    __shared__ float smem_red[8][16];
-
-    for (int layer = static_cast<int>(blockIdx.y); layer < num_layers;
-         layer += static_cast<int>(gridDim.y)) {
-        const uint64_t* lp = layer_ptrs + static_cast<uint64_t>(layer) * 6;
-        const float* __restrict__ rec_k = reinterpret_cast<const float*>(lp[0]);
-        const float* __restrict__ rec_v = reinterpret_cast<const float*>(lp[1]);
-        const float* __restrict__ rec_db = reinterpret_cast<const float*>(lp[2]);
-        float* __restrict__ state = reinterpret_cast<float*>(lp[3]);
-        const __nv_bfloat16* __restrict__ conv_hist = reinterpret_cast<const __nv_bfloat16*>(lp[4]);
-        __nv_bfloat16* __restrict__ conv_dst = reinterpret_cast<__nv_bfloat16*>(lp[5]);
-
-        if (conv_hist != nullptr && conv_dst != nullptr) {
-            const __nv_bfloat16* conv_src =
-                conv_hist + static_cast<uint64_t>(conv_slot) * conv_elems;
-            const int vec8 = conv_elems >> 3;
-            const int gtid = b * 128 + tid;
-            const int stride = static_cast<int>(gridDim.x) * 128;
-            const uint4* cs = reinterpret_cast<const uint4*>(conv_src);
-            uint4* cd = reinterpret_cast<uint4*>(conv_dst);
-            for (int i = gtid; i < vec8; i += stride) {
-                cd[i] = cs[i];
-            }
-        }
-
-        if (h >= num_v_heads) continue;
-
-        float* s_head = state + static_cast<uint64_t>(h) * head_elems;
-        float s_reg[16];
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            s_reg[j] = s_head[(k_base + j) * kHeadDim + v_col];
-        }
-
-        for (int r = 0; r < keep; ++r) {
-            const int r_idx = (leaf_row >= 0 && r == keep - 1) ? leaf_row : r;
-            smem_k[tid] = rec_k[(static_cast<uint64_t>(r_idx) * num_k_heads + kh) * kHeadDim + tid];
-            const float v_val =
-                rec_v[(static_cast<uint64_t>(r_idx) * num_v_heads + h) * kHeadDim + v_col];
-            const uint64_t db_off = (static_cast<uint64_t>(r_idx) * num_v_heads + h) * 2;
-            const float decay = rec_db[db_off];
-            const float beta = rec_db[db_off + 1];
-            __syncthreads();
-
-            float kv_part = 0.0f;
-#pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                s_reg[j] *= decay;
-                kv_part = fmaf(s_reg[j], smem_k[k_base + j], kv_part);
-            }
-            smem_red[kg][vc] = kv_part;
-            __syncthreads();
-            const float kv_mem =
-                ((smem_red[0][vc] + smem_red[1][vc]) + (smem_red[2][vc] + smem_red[3][vc])) +
-                ((smem_red[4][vc] + smem_red[5][vc]) + (smem_red[6][vc] + smem_red[7][vc]));
-            const float delta = (v_val - kv_mem) * beta;
-#pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                s_reg[j] = fmaf(smem_k[k_base + j], delta, s_reg[j]);
-            }
-            __syncthreads();
-        }
-
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            s_head[(k_base + j) * kHeadDim + v_col] = s_reg[j];
-        }
-    }"#;
     }
 }
 
@@ -2402,339 +1841,182 @@ kernel qwen4_gdn_conv1d_silu_batch(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_gdn_recurrence_batch` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Declarative Scan IR Qwen 4 batched indirect GDN recurrence (f32 state, exact 11-arg ABI, PDL).")]
 #[pdl(wait_after_preload = false, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_recurrence_batch<N: dim = 1>(
-    act conv_qkv: Tensor<[N], bf16>,
-    act b_in: Tensor<[N], bf16>,
-    act a_in: Tensor<[N], bf16>,
-    weight a_log: Tensor<[N], f32>,
-    weight dt_bias: Tensor<[N], f32>,
-    weight state_ptrs: Tensor<[N], u64>,
-    weight slot_ids: Tensor<[N], i32>,
-    out core_out: Tensor<[N], bf16>,
+kernel qwen4_gdn_recurrence_batch(
+    act conv_qkv: bf16,
+    act b_in: bf16,
+    act a_in: bf16,
+    weight a_log: f32,
+    weight dt_bias: f32,
+    weight state_ptrs: u64,
+    weight slot_ids: i32,
+    out core_out: bf16,
     param batch: i32,
     param num_k_heads: i32,
     param num_v_heads: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
+    scan delta_rule(
+        mode = batch_indirect(y),
+        nominal_channels = 32,
+        channels = num_v_heads,
+        batch = batch,
+        input = conv_qkv,
+        decay = a_in,
+        output = core_out,
+        ptrs = state_ptrs,
+        slot_ids = slot_ids,
+    );
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = true) {
-        body r#"    using namespace siphon_qwen4_gdn;
-    constexpr int kHeadDim = 128;
-    const int h = static_cast<int>(blockIdx.x) >> 2;
-    const int v_tile = static_cast<int>(blockIdx.x) & 3;
-    const int r = static_cast<int>(blockIdx.y);
-    if (r >= batch || h >= num_v_heads) return;
-
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int kg = tid >> 4;     // 0..7 (8 k-groups of 16 k-rows)
-    const int vc2 = tid & 15;    // 0..15 (16 float2 pairs = 32 v-cols = 128 B coalesced)
-    const int v_col0 = v_tile * 32 + vc2 * 2;
-    const int k_base = kg * 16;
-    const int kh = h / (num_v_heads / num_k_heads);
-    const int key_dim = num_k_heads * kHeadDim;
-    const int value_dim = num_v_heads * kHeadDim;
-    const int qkv_stride = 2 * key_dim + value_dim;
-
-    __shared__ float smem_q[kHeadDim];
-    __shared__ float smem_k[kHeadDim];
-    __shared__ float smem_red[8][32];
-    __shared__ float smem_red_out[8][32];
-    __shared__ float smem_qnorm[4];
-    __shared__ float smem_knorm[4];
-
-    const float neg_a = -expf(a_log[h]);
-    const float dt_b = dt_bias[h];
-    pdl_wait();
-    pdl_trigger();
-
-    float* state = reinterpret_cast<float*>(state_ptrs[slot_ids[r]]);
-    float* s_head = state + static_cast<uint64_t>(h) * (kHeadDim * kHeadDim);
-    float2 s_reg[16];
-#pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        s_reg[j] = ld_global_cs_f2(s_head + (k_base + j) * kHeadDim + v_col0);
-    }
-
-    constexpr float kQScale = 0.08838834764831845f;
-    const __nv_bfloat16* row_qkv = conv_qkv + static_cast<uint64_t>(r) * qkv_stride;
-    const float q_raw = bf16_to_f32(row_qkv[kh * kHeadDim + tid]);
-    const float k_raw = bf16_to_f32(row_qkv[key_dim + kh * kHeadDim + tid]);
-    const float q_sq = warp_sum(q_raw * q_raw);
-    const float k_sq = warp_sum(k_raw * k_raw);
-    if (lane == 0) {
-        smem_qnorm[warp] = q_sq;
-        smem_knorm[warp] = k_sq;
-    }
-    __syncthreads();
-    const float q_inv =
-        rsqrtf(smem_qnorm[0] + smem_qnorm[1] + smem_qnorm[2] + smem_qnorm[3] + 1e-6f) * kQScale;
-    const float k_inv =
-        rsqrtf(smem_knorm[0] + smem_knorm[1] + smem_knorm[2] + smem_knorm[3] + 1e-6f);
-    smem_q[tid] = q_raw * q_inv;
-    smem_k[tid] = k_raw * k_inv;
-    __syncthreads();
-
-    const float beta =
-        sigmoidf_fast(bf16_to_f32(b_in[static_cast<uint64_t>(r) * num_v_heads + h]));
-    const float a_val = bf16_to_f32(a_in[static_cast<uint64_t>(r) * num_v_heads + h]);
-    const float decay = expf(neg_a * softplusf(a_val + dt_b));
-    const __nv_bfloat16* v_ptr = row_qkv + 2 * key_dim + h * kHeadDim + v_col0;
-    const float v_val0 = bf16_to_f32(v_ptr[0]);
-    const float v_val1 = bf16_to_f32(v_ptr[1]);
-
-    float kv_part0 = 0.0f;
-    float kv_part1 = 0.0f;
-#pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        const float kj = smem_k[k_base + j];
-        s_reg[j].x *= decay;
-        s_reg[j].y *= decay;
-        kv_part0 = fmaf(s_reg[j].x, kj, kv_part0);
-        kv_part1 = fmaf(s_reg[j].y, kj, kv_part1);
-    }
-    smem_red[kg][vc2 * 2] = kv_part0;
-    smem_red[kg][vc2 * 2 + 1] = kv_part1;
-    __syncthreads();
-    const float kv_mem0 =
-        ((smem_red[0][vc2 * 2] + smem_red[1][vc2 * 2]) +
-         (smem_red[2][vc2 * 2] + smem_red[3][vc2 * 2])) +
-        ((smem_red[4][vc2 * 2] + smem_red[5][vc2 * 2]) +
-         (smem_red[6][vc2 * 2] + smem_red[7][vc2 * 2]));
-    const float kv_mem1 =
-        ((smem_red[0][vc2 * 2 + 1] + smem_red[1][vc2 * 2 + 1]) +
-         (smem_red[2][vc2 * 2 + 1] + smem_red[3][vc2 * 2 + 1])) +
-        ((smem_red[4][vc2 * 2 + 1] + smem_red[5][vc2 * 2 + 1]) +
-         (smem_red[6][vc2 * 2 + 1] + smem_red[7][vc2 * 2 + 1]));
-    const float delta0 = (v_val0 - kv_mem0) * beta;
-    const float delta1 = (v_val1 - kv_mem1) * beta;
-
-    float out_part0 = 0.0f;
-    float out_part1 = 0.0f;
-#pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        const float kj = smem_k[k_base + j];
-        const float qj = smem_q[k_base + j];
-        s_reg[j].x = fmaf(kj, delta0, s_reg[j].x);
-        s_reg[j].y = fmaf(kj, delta1, s_reg[j].y);
-        out_part0 = fmaf(s_reg[j].x, qj, out_part0);
-        out_part1 = fmaf(s_reg[j].y, qj, out_part1);
-    }
-    smem_red_out[kg][vc2 * 2] = out_part0;
-    smem_red_out[kg][vc2 * 2 + 1] = out_part1;
-    __syncthreads();
-    if (kg == 0) {
-        const float out_val0 =
-            ((smem_red_out[0][vc2 * 2] + smem_red_out[1][vc2 * 2]) +
-             (smem_red_out[2][vc2 * 2] + smem_red_out[3][vc2 * 2])) +
-            ((smem_red_out[4][vc2 * 2] + smem_red_out[5][vc2 * 2]) +
-             (smem_red_out[6][vc2 * 2] + smem_red_out[7][vc2 * 2]));
-        const float out_val1 =
-            ((smem_red_out[0][vc2 * 2 + 1] + smem_red_out[1][vc2 * 2 + 1]) +
-             (smem_red_out[2][vc2 * 2 + 1] + smem_red_out[3][vc2 * 2 + 1])) +
-            ((smem_red_out[4][vc2 * 2 + 1] + smem_red_out[5][vc2 * 2 + 1]) +
-             (smem_red_out[6][vc2 * 2 + 1] + smem_red_out[7][vc2 * 2 + 1]));
-        __nv_bfloat16* dst = core_out + static_cast<uint64_t>(r) * value_dim + h * kHeadDim + v_col0;
-        dst[0] = f32_to_bf16(out_val0);
-        dst[1] = f32_to_bf16(out_val1);
-    }
-
-#pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        st_global_cs_f2(s_head + (k_base + j) * kHeadDim + v_col0, s_reg[j]);
-    }"#;
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_gdn_recurrence_fp16` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Declarative Scan IR Qwen 4 GDN recurrence (f16 state, exact 10-arg ABI, PDL).")]
 #[pdl(wait_after_preload = true, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_recurrence_fp16<N: dim = 1>(
-    act conv_qkv: Tensor<[N], bf16>,
-    act b_in: Tensor<[N], bf16>,
-    act a_in: Tensor<[N], bf16>,
-    weight a_log: Tensor<[N], f32>,
-    weight dt_bias: Tensor<[N], f32>,
-    state state: Tensor<[N], u16>,
-    out core_out: Tensor<[N], bf16>,
+kernel qwen4_gdn_recurrence_fp16(
+    act conv_qkv: bf16,
+    act b_in: bf16,
+    act a_in: bf16,
+    weight a_log: f32,
+    weight dt_bias: f32,
+    state state: u16,
+    out core_out: bf16,
     param rows: i32,
     param num_k_heads: i32,
     param num_v_heads: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
+    scan delta_rule(
+        state_enc = f16,
+        nominal_channels = 32,
+        channels = num_v_heads,
+        rows = rows,
+        input = conv_qkv,
+        decay = a_in,
+        state = state,
+        output = core_out,
+    );
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = true) {
-        body r#"    using namespace siphon_qwen4_gdn;
-    gdn_recurrence_u16_impl<false>(conv_qkv, b_in, a_in, a_log, dt_bias, state, core_out, rows,
-                                   num_k_heads, num_v_heads);"#;
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_gdn_recurrence_bf16` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Declarative Scan IR Qwen 4 GDN recurrence (bf16 state, exact 10-arg ABI, PDL).")]
 #[pdl(wait_after_preload = true, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_recurrence_bf16<N: dim = 1>(
-    act conv_qkv: Tensor<[N], bf16>,
-    act b_in: Tensor<[N], bf16>,
-    act a_in: Tensor<[N], bf16>,
-    weight a_log: Tensor<[N], f32>,
-    weight dt_bias: Tensor<[N], f32>,
-    state state: Tensor<[N], u16>,
-    out core_out: Tensor<[N], bf16>,
+kernel qwen4_gdn_recurrence_bf16(
+    act conv_qkv: bf16,
+    act b_in: bf16,
+    act a_in: bf16,
+    weight a_log: f32,
+    weight dt_bias: f32,
+    state state: u16,
+    out core_out: bf16,
     param rows: i32,
     param num_k_heads: i32,
     param num_v_heads: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
+    scan delta_rule(
+        state_enc = bf16,
+        nominal_channels = 32,
+        channels = num_v_heads,
+        rows = rows,
+        input = conv_qkv,
+        decay = a_in,
+        state = state,
+        output = core_out,
+    );
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = true) {
-        body r#"    using namespace siphon_qwen4_gdn;
-    gdn_recurrence_u16_impl<true>(conv_qkv, b_in, a_in, a_log, dt_bias, state, core_out, rows,
-                                  num_k_heads, num_v_heads);"#;
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_gdn_recurrence_verify_record_fp16` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Declarative Scan IR Qwen 4 GDN verify-record recurrence (f16 state, exact 14-arg ABI).")]
 #[pdl(wait_after_preload = true, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_recurrence_verify_record_fp16<N: dim = 1>(
-    act conv_qkv: Tensor<[N], bf16>,
-    act b_in: Tensor<[N], bf16>,
-    act a_in: Tensor<[N], bf16>,
-    weight a_log: Tensor<[N], f32>,
-    weight dt_bias: Tensor<[N], f32>,
-    act state_in: Tensor<[N], u16>,
-    out rec_k: Tensor<[N], f32>,
-    out rec_v: Tensor<[N], f32>,
-    out rec_db: Tensor<[N], f32>,
-    out core_out: Tensor<[N], bf16>,
-    act branch_parent_ptr: Tensor<[N], i32>,
+kernel qwen4_gdn_recurrence_verify_record_fp16(
+    act conv_qkv: bf16,
+    act b_in: bf16,
+    act a_in: bf16,
+    weight a_log: f32,
+    weight dt_bias: f32,
+    weight state_in: u16,
+    out rec_k: f32,
+    out rec_v: f32,
+    out rec_db: f32,
+    out core_out: bf16,
+    meta branch_parent_ptr: i32,
     param rows: i32,
     param num_k_heads: i32,
     param num_v_heads: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
+    scan delta_rule(
+        mode = verify_record,
+        state_enc = f16,
+        nominal_channels = 32,
+        channels = num_v_heads,
+        rows = rows,
+        input = conv_qkv,
+        decay = a_in,
+        state = state_in,
+        output = core_out,
+        hist = rec_k,
+        branch_parent = branch_parent_ptr,
+    );
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = true) {
-        body r#"    using namespace siphon_qwen4_gdn;
-    gdn_recurrence_verify_record_u16_impl<false>(conv_qkv, b_in, a_in, a_log, dt_bias, state_in,
-                                                 rec_k, rec_v, rec_db, core_out, branch_parent_ptr,
-                                                 rows, num_k_heads, num_v_heads);"#;
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_gdn_recurrence_verify_record_bf16` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Declarative Scan IR Qwen 4 GDN verify-record recurrence (bf16 state, exact 14-arg ABI).")]
 #[pdl(wait_after_preload = true, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_recurrence_verify_record_bf16<N: dim = 1>(
-    act conv_qkv: Tensor<[N], bf16>,
-    act b_in: Tensor<[N], bf16>,
-    act a_in: Tensor<[N], bf16>,
-    weight a_log: Tensor<[N], f32>,
-    weight dt_bias: Tensor<[N], f32>,
-    act state_in: Tensor<[N], u16>,
-    out rec_k: Tensor<[N], f32>,
-    out rec_v: Tensor<[N], f32>,
-    out rec_db: Tensor<[N], f32>,
-    out core_out: Tensor<[N], bf16>,
-    act branch_parent_ptr: Tensor<[N], i32>,
+kernel qwen4_gdn_recurrence_verify_record_bf16(
+    act conv_qkv: bf16,
+    act b_in: bf16,
+    act a_in: bf16,
+    weight a_log: f32,
+    weight dt_bias: f32,
+    weight state_in: u16,
+    out rec_k: f32,
+    out rec_v: f32,
+    out rec_db: f32,
+    out core_out: bf16,
+    meta branch_parent_ptr: i32,
     param rows: i32,
     param num_k_heads: i32,
     param num_v_heads: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
+    scan delta_rule(
+        mode = verify_record,
+        state_enc = bf16,
+        nominal_channels = 32,
+        channels = num_v_heads,
+        rows = rows,
+        input = conv_qkv,
+        decay = a_in,
+        state = state_in,
+        output = core_out,
+        hist = rec_k,
+        branch_parent = branch_parent_ptr,
+    );
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = true) {
-        body r#"    using namespace siphon_qwen4_gdn;
-    gdn_recurrence_verify_record_u16_impl<true>(conv_qkv, b_in, a_in, a_log, dt_bias, state_in,
-                                                rec_k, rec_v, rec_db, core_out, branch_parent_ptr,
-                                                rows, num_k_heads, num_v_heads);"#;
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_gdn_commit_replay_batch_fp16` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Declarative Scan IR Qwen 4 multi-layer GDN commit replay (f16 state, exact 9-arg ABI).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_commit_replay_batch_fp16<N: dim = 1>(
-    weight layer_ptrs: Tensor<[N], u64>,
+kernel qwen4_gdn_commit_replay_batch_fp16(
+    weight layer_ptrs: u64,
     param num_layers: i32,
     param slot: i32,
     param conv_elems: i32,
@@ -2742,36 +2024,26 @@ kernel qwen4_gdn_commit_replay_batch_fp16<N: dim = 1>(
     param leaf_row: i32,
     param num_k_heads: i32,
     param num_v_heads: i32,
-    weight slot_ptr: Tensor<[N], i32>,
+    weight slot_ptr: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
+    scan delta_rule(
+        mode = commit_replay_batch,
+        state_enc = f16,
+        nominal_channels = 32,
+        channels = num_v_heads,
+        input = layer_ptrs,
+    );
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4_gdn;
-    gdn_commit_replay_batch_u16_impl<false>(layer_ptrs, num_layers, slot, conv_elems, keep,
-                                            leaf_row, num_k_heads, num_v_heads, slot_ptr);"#;
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_gdn_commit_replay_batch_bf16` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Declarative Scan IR Qwen 4 multi-layer GDN commit replay (bf16 state, exact 9-arg ABI).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_commit_replay_batch_bf16<N: dim = 1>(
-    weight layer_ptrs: Tensor<[N], u64>,
+kernel qwen4_gdn_commit_replay_batch_bf16(
+    weight layer_ptrs: u64,
     param num_layers: i32,
     param slot: i32,
     param conv_elems: i32,
@@ -2779,109 +2051,86 @@ kernel qwen4_gdn_commit_replay_batch_bf16<N: dim = 1>(
     param leaf_row: i32,
     param num_k_heads: i32,
     param num_v_heads: i32,
-    weight slot_ptr: Tensor<[N], i32>,
+    weight slot_ptr: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
+    scan delta_rule(
+        mode = commit_replay_batch,
+        state_enc = bf16,
+        nominal_channels = 32,
+        channels = num_v_heads,
+        input = layer_ptrs,
+    );
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4_gdn;
-    gdn_commit_replay_batch_u16_impl<true>(layer_ptrs, num_layers, slot, conv_elems, keep, leaf_row,
-                                           num_k_heads, num_v_heads, slot_ptr);"#;
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_gdn_recurrence_batch_fp16` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Declarative Scan IR Qwen 4 batched indirect GDN recurrence (f16 state, exact 11-arg ABI, PDL).")]
 #[pdl(wait_after_preload = true, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_recurrence_batch_fp16<N: dim = 1>(
-    act conv_qkv: Tensor<[N], bf16>,
-    act b_in: Tensor<[N], bf16>,
-    act a_in: Tensor<[N], bf16>,
-    weight a_log: Tensor<[N], f32>,
-    weight dt_bias: Tensor<[N], f32>,
-    weight state_ptrs: Tensor<[N], u64>,
-    weight slot_ids: Tensor<[N], i32>,
-    out core_out: Tensor<[N], bf16>,
+kernel qwen4_gdn_recurrence_batch_fp16(
+    act conv_qkv: bf16,
+    act b_in: bf16,
+    act a_in: bf16,
+    weight a_log: f32,
+    weight dt_bias: f32,
+    weight state_ptrs: u64,
+    weight slot_ids: i32,
+    out core_out: bf16,
     param batch: i32,
     param num_k_heads: i32,
     param num_v_heads: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
+    scan delta_rule(
+        mode = batch_indirect(y),
+        state_enc = f16,
+        nominal_channels = 32,
+        channels = num_v_heads,
+        batch = batch,
+        input = conv_qkv,
+        decay = a_in,
+        output = core_out,
+        ptrs = state_ptrs,
+        slot_ids = slot_ids,
+    );
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = true) {
-        body r#"    using namespace siphon_qwen4_gdn;
-    gdn_recurrence_batch_u16_impl<false>(conv_qkv, b_in, a_in, a_log, dt_bias, state_ptrs, slot_ids,
-                                         core_out, batch, num_k_heads, num_v_heads);"#;
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_gdn_recurrence_batch_bf16` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Declarative Scan IR Qwen 4 batched indirect GDN recurrence (bf16 state, exact 11-arg ABI, PDL).")]
 #[pdl(wait_after_preload = true, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_recurrence_batch_bf16<N: dim = 1>(
-    act conv_qkv: Tensor<[N], bf16>,
-    act b_in: Tensor<[N], bf16>,
-    act a_in: Tensor<[N], bf16>,
-    weight a_log: Tensor<[N], f32>,
-    weight dt_bias: Tensor<[N], f32>,
-    weight state_ptrs: Tensor<[N], u64>,
-    weight slot_ids: Tensor<[N], i32>,
-    out core_out: Tensor<[N], bf16>,
+kernel qwen4_gdn_recurrence_batch_bf16(
+    act conv_qkv: bf16,
+    act b_in: bf16,
+    act a_in: bf16,
+    weight a_log: f32,
+    weight dt_bias: f32,
+    weight state_ptrs: u64,
+    weight slot_ids: i32,
+    out core_out: bf16,
     param batch: i32,
     param num_k_heads: i32,
     param num_v_heads: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
+    scan delta_rule(
+        mode = batch_indirect(y),
+        state_enc = bf16,
+        nominal_channels = 32,
+        channels = num_v_heads,
+        batch = batch,
+        input = conv_qkv,
+        decay = a_in,
+        output = core_out,
+        ptrs = state_ptrs,
+        slot_ids = slot_ids,
+    );
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = true) {
-        body r#"    using namespace siphon_qwen4_gdn;
-    gdn_recurrence_batch_u16_impl<true>(conv_qkv, b_in, a_in, a_log, dt_bias, state_ptrs, slot_ids,
-                                        core_out, batch, num_k_heads, num_v_heads);"#;
     }
 }
 
@@ -2987,213 +2236,42 @@ kernel qwen4_gdn_fused_step_bf16<N: dim = 1>(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_gdn_recurrence_fp8` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Declarative Scan IR Qwen 4 GDN recurrence (fp8_e4m3 state, exact 10-arg ABI, PDL).")]
 #[pdl(wait_after_preload = false, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_recurrence_fp8<N: dim = 1>(
-    act conv_qkv: Tensor<[N], bf16>,
-    act b_in: Tensor<[N], bf16>,
-    act a_in: Tensor<[N], bf16>,
-    weight a_log: Tensor<[N], f32>,
-    weight dt_bias: Tensor<[N], f32>,
-    state state: Tensor<[N], fp8_e4m3>,
-    out core_out: Tensor<[N], bf16>,
+kernel qwen4_gdn_recurrence_fp8(
+    act conv_qkv: bf16,
+    act b_in: bf16,
+    act a_in: bf16,
+    weight a_log: f32,
+    weight dt_bias: f32,
+    state state: fp8_e4m3,
+    out core_out: bf16,
     param rows: i32,
     param num_k_heads: i32,
     param num_v_heads: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
+    scan delta_rule(
+        state_enc = fp8_e4m3,
+        nominal_channels = 32,
+        channels = num_v_heads,
+        rows = rows,
+        input = conv_qkv,
+        decay = a_in,
+        state = state,
+        output = core_out,
+    );
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = true) {
-        body r#"    using namespace siphon_qwen4_gdn;
-    constexpr int kHeadDim = 128;
-    const int h = static_cast<int>(blockIdx.x) >> 2;
-    const int v_tile = static_cast<int>(blockIdx.x) & 3;
-    if (h >= num_v_heads) return;
-
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int kg = tid >> 4;
-    const int vc2 = tid & 15;
-    const int v_col0 = v_tile * 32 + vc2 * 2;
-    const int k_base = kg * 16;
-    const int kh = h / (num_v_heads / num_k_heads);
-    const int key_dim = num_k_heads * kHeadDim;
-    const int value_dim = num_v_heads * kHeadDim;
-    const int qkv_stride = 2 * key_dim + value_dim;
-
-    __shared__ float smem_q[kHeadDim];
-    __shared__ float smem_k[kHeadDim];
-    __shared__ float smem_red[8][32];
-    __shared__ float smem_red_out[8][32];
-    __shared__ float smem_qnorm[4];
-    __shared__ float smem_knorm[4];
-
-    const float neg_a = -expf(a_log[h]);
-    const float dt_b = dt_bias[h];
-    pdl_wait();
-    pdl_trigger();
-
-    uint8_t* s_head = state + static_cast<uint64_t>(h) * kGdnFp8HeadBytes;
-    float* s_scales = reinterpret_cast<float*>(s_head + kHeadDim * kHeadDim);
-    const float sc0_in = s_scales[v_col0];
-    const float sc1_in = s_scales[v_col0 + 1];
-    float2 s_reg[16];
-#pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        s_reg[j] = unpack_e4m3x2_scaled(
-            ld_global_cs_u16(s_head + (k_base + j) * kHeadDim + v_col0), sc0_in, sc1_in);
-    }
-
-    auto red8_max = [](const float (&arr)[8][32], int col) -> float {
-        return fmaxf(fmaxf(fmaxf(arr[0][col], arr[1][col]), fmaxf(arr[2][col], arr[3][col])),
-                     fmaxf(fmaxf(arr[4][col], arr[5][col]), fmaxf(arr[6][col], arr[7][col])));
-    };
-
-    constexpr float kQScale = 0.08838834764831845f;
-    float final_sc0 = sc0_in;
-    float final_sc1 = sc1_in;
-    float final_inv0 = (sc0_in > 0.0f) ? (1.0f / sc0_in) : 0.0f;
-    float final_inv1 = (sc1_in > 0.0f) ? (1.0f / sc1_in) : 0.0f;
-
-    for (int r = 0; r < rows; ++r) {
-        const __nv_bfloat16* row_qkv = conv_qkv + static_cast<uint64_t>(r) * qkv_stride;
-        const float q_raw = bf16_to_f32(row_qkv[kh * kHeadDim + tid]);
-        const float k_raw = bf16_to_f32(row_qkv[key_dim + kh * kHeadDim + tid]);
-        const float q_sq = warp_sum(q_raw * q_raw);
-        const float k_sq = warp_sum(k_raw * k_raw);
-        if (lane == 0) {
-            smem_qnorm[warp] = q_sq;
-            smem_knorm[warp] = k_sq;
-        }
-        __syncthreads();
-        const float q_inv =
-            rsqrtf(smem_qnorm[0] + smem_qnorm[1] + smem_qnorm[2] + smem_qnorm[3] + 1e-6f) * kQScale;
-        const float k_inv =
-            rsqrtf(smem_knorm[0] + smem_knorm[1] + smem_knorm[2] + smem_knorm[3] + 1e-6f);
-        smem_q[tid] = q_raw * q_inv;
-        smem_k[tid] = k_raw * k_inv;
-        __syncthreads();
-
-        const float beta =
-            sigmoidf_fast(bf16_to_f32(b_in[static_cast<uint64_t>(r) * num_v_heads + h]));
-        const float a_val = bf16_to_f32(a_in[static_cast<uint64_t>(r) * num_v_heads + h]);
-        const float decay = expf(neg_a * softplusf(a_val + dt_b));
-        const __nv_bfloat16* v_ptr = row_qkv + 2 * key_dim + h * kHeadDim + v_col0;
-        const float v_val0 = bf16_to_f32(v_ptr[0]);
-        const float v_val1 = bf16_to_f32(v_ptr[1]);
-
-        float kv_part0 = 0.0f;
-        float kv_part1 = 0.0f;
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            const float kj = smem_k[k_base + j];
-            s_reg[j].x *= decay;
-            s_reg[j].y *= decay;
-            kv_part0 = fmaf(s_reg[j].x, kj, kv_part0);
-            kv_part1 = fmaf(s_reg[j].y, kj, kv_part1);
-        }
-        smem_red[kg][vc2 * 2] = kv_part0;
-        smem_red[kg][vc2 * 2 + 1] = kv_part1;
-        __syncthreads();
-        const float kv_mem0 =
-            ((smem_red[0][vc2 * 2] + smem_red[1][vc2 * 2]) +
-             (smem_red[2][vc2 * 2] + smem_red[3][vc2 * 2])) +
-            ((smem_red[4][vc2 * 2] + smem_red[5][vc2 * 2]) +
-             (smem_red[6][vc2 * 2] + smem_red[7][vc2 * 2]));
-        const float kv_mem1 =
-            ((smem_red[0][vc2 * 2 + 1] + smem_red[1][vc2 * 2 + 1]) +
-             (smem_red[2][vc2 * 2 + 1] + smem_red[3][vc2 * 2 + 1])) +
-            ((smem_red[4][vc2 * 2 + 1] + smem_red[5][vc2 * 2 + 1]) +
-             (smem_red[6][vc2 * 2 + 1] + smem_red[7][vc2 * 2 + 1]));
-        const float delta0 = (v_val0 - kv_mem0) * beta;
-        const float delta1 = (v_val1 - kv_mem1) * beta;
-
-        float out_part0 = 0.0f;
-        float out_part1 = 0.0f;
-        float amax0 = 0.0f;
-        float amax1 = 0.0f;
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            const float kj = smem_k[k_base + j];
-            const float qj = smem_q[k_base + j];
-            s_reg[j].x = fmaf(kj, delta0, s_reg[j].x);
-            s_reg[j].y = fmaf(kj, delta1, s_reg[j].y);
-            out_part0 = fmaf(s_reg[j].x, qj, out_part0);
-            out_part1 = fmaf(s_reg[j].y, qj, out_part1);
-            amax0 = fmaxf(amax0, fabsf(s_reg[j].x));
-            amax1 = fmaxf(amax1, fabsf(s_reg[j].y));
-        }
-        smem_red_out[kg][vc2 * 2] = out_part0;
-        smem_red_out[kg][vc2 * 2 + 1] = out_part1;
-        __syncthreads();
-        smem_red[kg][vc2 * 2] = amax0;
-        smem_red[kg][vc2 * 2 + 1] = amax1;
-        if (kg == 0) {
-            const float out_val0 =
-                ((smem_red_out[0][vc2 * 2] + smem_red_out[1][vc2 * 2]) +
-                 (smem_red_out[2][vc2 * 2] + smem_red_out[3][vc2 * 2])) +
-                ((smem_red_out[4][vc2 * 2] + smem_red_out[5][vc2 * 2]) +
-                 (smem_red_out[6][vc2 * 2] + smem_red_out[7][vc2 * 2]));
-            const float out_val1 =
-                ((smem_red_out[0][vc2 * 2 + 1] + smem_red_out[1][vc2 * 2 + 1]) +
-                 (smem_red_out[2][vc2 * 2 + 1] + smem_red_out[3][vc2 * 2 + 1])) +
-                ((smem_red_out[4][vc2 * 2 + 1] + smem_red_out[5][vc2 * 2 + 1]) +
-                 (smem_red_out[6][vc2 * 2 + 1] + smem_red_out[7][vc2 * 2 + 1]));
-            __nv_bfloat16* dst = core_out + static_cast<uint64_t>(r) * value_dim + h * kHeadDim + v_col0;
-            dst[0] = f32_to_bf16(out_val0);
-            dst[1] = f32_to_bf16(out_val1);
-        }
-        __syncthreads();
-        const float col_max0 = red8_max(smem_red, vc2 * 2);
-        const float col_max1 = red8_max(smem_red, vc2 * 2 + 1);
-        final_sc0 = gdn_fp8_col_scale(col_max0);
-        final_sc1 = gdn_fp8_col_scale(col_max1);
-        final_inv0 = (final_sc0 > 0.0f) ? (1.0f / final_sc0) : 0.0f;
-        final_inv1 = (final_sc1 > 0.0f) ? (1.0f / final_sc1) : 0.0f;
-        if (r + 1 < rows) {
-#pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                s_reg[j] = unpack_e4m3x2_scaled(
-                    pack_e4m3x2_f32(s_reg[j].x * final_inv0, s_reg[j].y * final_inv1), final_sc0,
-                    final_sc1);
-            }
-            __syncthreads();
-        }
-    }
-
-    if (kg == 0) {
-        s_scales[v_col0] = final_sc0;
-        s_scales[v_col0 + 1] = final_sc1;
-    }
-#pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        st_global_cs_u16(s_head + (k_base + j) * kHeadDim + v_col0,
-                         pack_e4m3x2_f32(s_reg[j].x * final_inv0, s_reg[j].y * final_inv1));
-    }"#;
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_gdn_commit_replay_batch_fp8` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Declarative Scan IR Qwen 4 multi-layer GDN commit replay (fp8_e4m3 state, exact 9-arg ABI).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_commit_replay_batch_fp8<N: dim = 1>(
-    weight layer_ptrs: Tensor<[N], u64>,
+kernel qwen4_gdn_commit_replay_batch_fp8(
+    weight layer_ptrs: u64,
     param num_layers: i32,
     param slot: i32,
     param conv_elems: i32,
@@ -3201,171 +2279,18 @@ kernel qwen4_gdn_commit_replay_batch_fp8<N: dim = 1>(
     param leaf_row: i32,
     param num_k_heads: i32,
     param num_v_heads: i32,
-    weight slot_ptr: Tensor<[N], i32>,
+    weight slot_ptr: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
+    scan delta_rule(
+        mode = commit_replay_batch,
+        state_enc = fp8_e4m3,
+        nominal_channels = 32,
+        channels = num_v_heads,
+        input = layer_ptrs,
+    );
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4_gdn;
-    pdl_trigger();
-    if (slot_ptr != nullptr) {
-        slot = slot_ptr[0];
-        keep = slot + 1;
-    }
-    constexpr int kHeadDim = 128;
-    const int b = static_cast<int>(blockIdx.x);
-    const int tid = static_cast<int>(threadIdx.x);
-    const int conv_slot = (leaf_row >= 0) ? leaf_row : slot;
-    const int h = b >> 2;
-    const int v_tile = b & 3;
-    const int kg = tid >> 4;
-    const int vc2 = tid & 15;
-    const int v_col0 = v_tile * 32 + vc2 * 2;
-    const int k_base = kg * 16;
-    const int kh = h / (num_v_heads / num_k_heads);
-
-    __shared__ float smem_k[kHeadDim];
-    __shared__ float smem_red[8][32];
-
-    auto red8_max = [](const float (&arr)[8][32], int col) -> float {
-        return fmaxf(fmaxf(fmaxf(arr[0][col], arr[1][col]), fmaxf(arr[2][col], arr[3][col])),
-                     fmaxf(fmaxf(arr[4][col], arr[5][col]), fmaxf(arr[6][col], arr[7][col])));
-    };
-
-    for (int layer = static_cast<int>(blockIdx.y); layer < num_layers;
-         layer += static_cast<int>(gridDim.y)) {
-        const uint64_t* lp = layer_ptrs + static_cast<uint64_t>(layer) * 6;
-        const float* __restrict__ rec_k = reinterpret_cast<const float*>(lp[0]);
-        const float* __restrict__ rec_v = reinterpret_cast<const float*>(lp[1]);
-        const float* __restrict__ rec_db = reinterpret_cast<const float*>(lp[2]);
-        uint8_t* __restrict__ state = reinterpret_cast<uint8_t*>(lp[3]);
-        const __nv_bfloat16* __restrict__ conv_hist = reinterpret_cast<const __nv_bfloat16*>(lp[4]);
-        __nv_bfloat16* __restrict__ conv_dst = reinterpret_cast<__nv_bfloat16*>(lp[5]);
-
-        if (conv_hist != nullptr && conv_dst != nullptr) {
-            const __nv_bfloat16* conv_src =
-                conv_hist + static_cast<uint64_t>(conv_slot) * conv_elems;
-            const int vec8 = conv_elems >> 3;
-            const int gtid = b * 128 + tid;
-            const int stride = static_cast<int>(gridDim.x) * 128;
-            const uint4* cs = reinterpret_cast<const uint4*>(conv_src);
-            uint4* cd = reinterpret_cast<uint4*>(conv_dst);
-            for (int i = gtid; i < vec8; i += stride) {
-                cd[i] = cs[i];
-            }
-        }
-
-        if (h >= num_v_heads) continue;
-
-        uint8_t* s_head = state + static_cast<uint64_t>(h) * kGdnFp8HeadBytes;
-        float* s_scales = reinterpret_cast<float*>(s_head + kHeadDim * kHeadDim);
-        float final_sc0 = s_scales[v_col0];
-        float final_sc1 = s_scales[v_col0 + 1];
-        float final_inv0 = (final_sc0 > 0.0f) ? (1.0f / final_sc0) : 0.0f;
-        float final_inv1 = (final_sc1 > 0.0f) ? (1.0f / final_sc1) : 0.0f;
-        float2 s_reg[16];
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            s_reg[j] = unpack_e4m3x2_scaled(
-                ld_global_cs_u16(s_head + (k_base + j) * kHeadDim + v_col0), final_sc0, final_sc1);
-        }
-
-        for (int r = 0; r < keep; ++r) {
-            const int r_idx = (leaf_row >= 0 && r == keep - 1) ? leaf_row : r;
-            smem_k[tid] = rec_k[(static_cast<uint64_t>(r_idx) * num_k_heads + kh) * kHeadDim + tid];
-            const float* rv =
-                rec_v + (static_cast<uint64_t>(r_idx) * num_v_heads + h) * kHeadDim + v_col0;
-            const float v_val0 = rv[0];
-            const float v_val1 = rv[1];
-            const uint64_t db_off = (static_cast<uint64_t>(r_idx) * num_v_heads + h) * 2;
-            const float decay = rec_db[db_off];
-            const float beta = rec_db[db_off + 1];
-            __syncthreads();
-
-            float kv_part0 = 0.0f;
-            float kv_part1 = 0.0f;
-#pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                const float kj = smem_k[k_base + j];
-                s_reg[j].x *= decay;
-                s_reg[j].y *= decay;
-                kv_part0 = fmaf(s_reg[j].x, kj, kv_part0);
-                kv_part1 = fmaf(s_reg[j].y, kj, kv_part1);
-            }
-            smem_red[kg][vc2 * 2] = kv_part0;
-            smem_red[kg][vc2 * 2 + 1] = kv_part1;
-            __syncthreads();
-            const float kv_mem0 =
-                ((smem_red[0][vc2 * 2] + smem_red[1][vc2 * 2]) +
-                 (smem_red[2][vc2 * 2] + smem_red[3][vc2 * 2])) +
-                ((smem_red[4][vc2 * 2] + smem_red[5][vc2 * 2]) +
-                 (smem_red[6][vc2 * 2] + smem_red[7][vc2 * 2]));
-            const float kv_mem1 =
-                ((smem_red[0][vc2 * 2 + 1] + smem_red[1][vc2 * 2 + 1]) +
-                 (smem_red[2][vc2 * 2 + 1] + smem_red[3][vc2 * 2 + 1])) +
-                ((smem_red[4][vc2 * 2 + 1] + smem_red[5][vc2 * 2 + 1]) +
-                 (smem_red[6][vc2 * 2 + 1] + smem_red[7][vc2 * 2 + 1]));
-            const float delta0 = (v_val0 - kv_mem0) * beta;
-            const float delta1 = (v_val1 - kv_mem1) * beta;
-            float amax0 = 0.0f;
-            float amax1 = 0.0f;
-#pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                const float kj = smem_k[k_base + j];
-                s_reg[j].x = fmaf(kj, delta0, s_reg[j].x);
-                s_reg[j].y = fmaf(kj, delta1, s_reg[j].y);
-                amax0 = fmaxf(amax0, fabsf(s_reg[j].x));
-                amax1 = fmaxf(amax1, fabsf(s_reg[j].y));
-            }
-            __syncthreads();
-            smem_red[kg][vc2 * 2] = amax0;
-            smem_red[kg][vc2 * 2 + 1] = amax1;
-            __syncthreads();
-            const float col_max0 = red8_max(smem_red, vc2 * 2);
-            const float col_max1 = red8_max(smem_red, vc2 * 2 + 1);
-            final_sc0 = gdn_fp8_col_scale(col_max0);
-            final_sc1 = gdn_fp8_col_scale(col_max1);
-            final_inv0 = (final_sc0 > 0.0f) ? (1.0f / final_sc0) : 0.0f;
-            final_inv1 = (final_sc1 > 0.0f) ? (1.0f / final_sc1) : 0.0f;
-            if (r + 1 < keep) {
-#pragma unroll
-                for (int j = 0; j < 16; ++j) {
-                    s_reg[j] = unpack_e4m3x2_scaled(
-                        pack_e4m3x2_f32(s_reg[j].x * final_inv0, s_reg[j].y * final_inv1),
-                        final_sc0, final_sc1);
-                }
-                __syncthreads();
-            }
-        }
-
-        if (kg == 0) {
-            s_scales[v_col0] = final_sc0;
-            s_scales[v_col0 + 1] = final_sc1;
-        }
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            st_global_cs_u16(s_head + (k_base + j) * kHeadDim + v_col0,
-                             pack_e4m3x2_f32(s_reg[j].x * final_inv0, s_reg[j].y * final_inv1));
-        }
-        if (layer + static_cast<int>(gridDim.y) < num_layers) {
-            __syncthreads();
-        }
-    }"#;
     }
 }
 
@@ -3403,326 +2328,276 @@ kernel qwen4_gdn_conv1d_silu_batch_verify(
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_gdn_recurrence_verify_record_batch_f32` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Declarative Scan IR Qwen 4 batched verify-record GDN recurrence (f32 state, exact 15-arg ABI, PDL).")]
 #[pdl(wait_after_preload = true, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_recurrence_verify_record_batch_f32<N: dim = 1>(
-    act conv_qkv: Tensor<[N], bf16>,
-    act b_in: Tensor<[N], bf16>,
-    act a_in: Tensor<[N], bf16>,
-    weight a_log: Tensor<[N], f32>,
-    weight dt_bias: Tensor<[N], f32>,
-    weight state_ptrs: Tensor<[N], u64>,
-    weight slot_ids: Tensor<[N], i32>,
-    out rec_k: Tensor<[N], f32>,
-    out rec_v: Tensor<[N], f32>,
-    out rec_db: Tensor<[N], f32>,
-    out core_out: Tensor<[N], bf16>,
+kernel qwen4_gdn_recurrence_verify_record_batch_f32(
+    act conv_qkv: bf16,
+    act b_in: bf16,
+    act a_in: bf16,
+    weight a_log: f32,
+    weight dt_bias: f32,
+    weight state_ptrs: u64,
+    weight slot_ids: i32,
+    out rec_k: f32,
+    out rec_v: f32,
+    out rec_db: f32,
+    out core_out: bf16,
     param batch: i32,
     param w: i32,
     param num_k_heads: i32,
     param num_v_heads: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
+    scan delta_rule(
+        mode = batch_verify_indirect(y),
+        nominal_channels = 32,
+        channels = num_v_heads,
+        batch = batch,
+        window = w,
+        input = conv_qkv,
+        decay = a_in,
+        output = core_out,
+        hist = rec_k,
+        ptrs = state_ptrs,
+        slot_ids = slot_ids,
+    );
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = true) {
-        body r#"    using namespace siphon_qwen4_gdn;
-    gdn_recurrence_verify_record_batch_impl<0>(conv_qkv, b_in, a_in, a_log, dt_bias, state_ptrs,
-                                               slot_ids, rec_k, rec_v, rec_db, core_out, batch, w,
-                                               num_k_heads, num_v_heads);"#;
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_gdn_recurrence_verify_record_batch_fp16` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Declarative Scan IR Qwen 4 batched verify-record GDN recurrence (f16 state, exact 15-arg ABI, PDL).")]
 #[pdl(wait_after_preload = true, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_recurrence_verify_record_batch_fp16<N: dim = 1>(
-    act conv_qkv: Tensor<[N], bf16>,
-    act b_in: Tensor<[N], bf16>,
-    act a_in: Tensor<[N], bf16>,
-    weight a_log: Tensor<[N], f32>,
-    weight dt_bias: Tensor<[N], f32>,
-    weight state_ptrs: Tensor<[N], u64>,
-    weight slot_ids: Tensor<[N], i32>,
-    out rec_k: Tensor<[N], f32>,
-    out rec_v: Tensor<[N], f32>,
-    out rec_db: Tensor<[N], f32>,
-    out core_out: Tensor<[N], bf16>,
+kernel qwen4_gdn_recurrence_verify_record_batch_fp16(
+    act conv_qkv: bf16,
+    act b_in: bf16,
+    act a_in: bf16,
+    weight a_log: f32,
+    weight dt_bias: f32,
+    weight state_ptrs: u64,
+    weight slot_ids: i32,
+    out rec_k: f32,
+    out rec_v: f32,
+    out rec_db: f32,
+    out core_out: bf16,
     param batch: i32,
     param w: i32,
     param num_k_heads: i32,
     param num_v_heads: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
+    scan delta_rule(
+        mode = batch_verify_indirect(y),
+        state_enc = f16,
+        nominal_channels = 32,
+        channels = num_v_heads,
+        batch = batch,
+        window = w,
+        input = conv_qkv,
+        decay = a_in,
+        output = core_out,
+        hist = rec_k,
+        ptrs = state_ptrs,
+        slot_ids = slot_ids,
+    );
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = true) {
-        body r#"    using namespace siphon_qwen4_gdn;
-    gdn_recurrence_verify_record_batch_impl<1>(conv_qkv, b_in, a_in, a_log, dt_bias, state_ptrs,
-                                               slot_ids, rec_k, rec_v, rec_db, core_out, batch, w,
-                                               num_k_heads, num_v_heads);"#;
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_gdn_recurrence_verify_record_batch_bf16` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Declarative Scan IR Qwen 4 batched verify-record GDN recurrence (bf16 state, exact 15-arg ABI, PDL).")]
 #[pdl(wait_after_preload = true, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_recurrence_verify_record_batch_bf16<N: dim = 1>(
-    act conv_qkv: Tensor<[N], bf16>,
-    act b_in: Tensor<[N], bf16>,
-    act a_in: Tensor<[N], bf16>,
-    weight a_log: Tensor<[N], f32>,
-    weight dt_bias: Tensor<[N], f32>,
-    weight state_ptrs: Tensor<[N], u64>,
-    weight slot_ids: Tensor<[N], i32>,
-    out rec_k: Tensor<[N], f32>,
-    out rec_v: Tensor<[N], f32>,
-    out rec_db: Tensor<[N], f32>,
-    out core_out: Tensor<[N], bf16>,
+kernel qwen4_gdn_recurrence_verify_record_batch_bf16(
+    act conv_qkv: bf16,
+    act b_in: bf16,
+    act a_in: bf16,
+    weight a_log: f32,
+    weight dt_bias: f32,
+    weight state_ptrs: u64,
+    weight slot_ids: i32,
+    out rec_k: f32,
+    out rec_v: f32,
+    out rec_db: f32,
+    out core_out: bf16,
     param batch: i32,
     param w: i32,
     param num_k_heads: i32,
     param num_v_heads: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
+    scan delta_rule(
+        mode = batch_verify_indirect(y),
+        state_enc = bf16,
+        nominal_channels = 32,
+        channels = num_v_heads,
+        batch = batch,
+        window = w,
+        input = conv_qkv,
+        decay = a_in,
+        output = core_out,
+        hist = rec_k,
+        ptrs = state_ptrs,
+        slot_ids = slot_ids,
+    );
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = true) {
-        body r#"    using namespace siphon_qwen4_gdn;
-    gdn_recurrence_verify_record_batch_impl<2>(conv_qkv, b_in, a_in, a_log, dt_bias, state_ptrs,
-                                               slot_ids, rec_k, rec_v, rec_db, core_out, batch, w,
-                                               num_k_heads, num_v_heads);"#;
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_gdn_recurrence_verify_record_batch_fp8` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Declarative Scan IR Qwen 4 batched verify-record GDN recurrence (fp8_e4m3 state, exact 15-arg ABI, PDL).")]
 #[pdl(wait_after_preload = true, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_recurrence_verify_record_batch_fp8<N: dim = 1>(
-    act conv_qkv: Tensor<[N], bf16>,
-    act b_in: Tensor<[N], bf16>,
-    act a_in: Tensor<[N], bf16>,
-    weight a_log: Tensor<[N], f32>,
-    weight dt_bias: Tensor<[N], f32>,
-    weight state_ptrs: Tensor<[N], u64>,
-    weight slot_ids: Tensor<[N], i32>,
-    out rec_k: Tensor<[N], f32>,
-    out rec_v: Tensor<[N], f32>,
-    out rec_db: Tensor<[N], f32>,
-    out core_out: Tensor<[N], bf16>,
+kernel qwen4_gdn_recurrence_verify_record_batch_fp8(
+    act conv_qkv: bf16,
+    act b_in: bf16,
+    act a_in: bf16,
+    weight a_log: f32,
+    weight dt_bias: f32,
+    weight state_ptrs: u64,
+    weight slot_ids: i32,
+    out rec_k: f32,
+    out rec_v: f32,
+    out rec_db: f32,
+    out core_out: bf16,
     param batch: i32,
     param w: i32,
     param num_k_heads: i32,
     param num_v_heads: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
+    scan delta_rule(
+        mode = batch_verify_indirect(y),
+        state_enc = fp8_e4m3,
+        nominal_channels = 32,
+        channels = num_v_heads,
+        batch = batch,
+        window = w,
+        input = conv_qkv,
+        decay = a_in,
+        output = core_out,
+        hist = rec_k,
+        ptrs = state_ptrs,
+        slot_ids = slot_ids,
+    );
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = true) {
-        body r#"    using namespace siphon_qwen4_gdn;
-    gdn_recurrence_verify_record_batch_impl<3>(conv_qkv, b_in, a_in, a_log, dt_bias, state_ptrs,
-                                               slot_ids, rec_k, rec_v, rec_db, core_out, batch, w,
-                                               num_k_heads, num_v_heads);"#;
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_gdn_commit_replay_multi_slot_f32` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Declarative Scan IR Qwen 4 multi-slot GDN commit replay (f32 state, exact 8-arg ABI).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_commit_replay_multi_slot_f32<N: dim = 1>(
-    weight layer_ptrs: Tensor<[N], u64>,
-    weight slot_ids: Tensor<[N], i32>,
-    weight keep_per_stream: Tensor<[N], i32>,
+kernel qwen4_gdn_commit_replay_multi_slot_f32(
+    weight layer_ptrs: u64,
+    weight slot_ids: i32,
+    weight keep_per_stream: i32,
     param batch: i32,
     param w: i32,
     param conv_dim: i32,
     param num_k_heads: i32,
     param num_v_heads: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
+    scan delta_rule(
+        mode = commit_replay_multi_slot,
+        nominal_channels = 32,
+        channels = num_v_heads,
+        batch = batch,
+        window = w,
+        input = layer_ptrs,
+        slot_ids = slot_ids,
+    );
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4_gdn;
-    gdn_commit_replay_multi_slot_impl<0>(layer_ptrs, slot_ids, keep_per_stream, batch, w, conv_dim,
-                                         num_k_heads, num_v_heads);"#;
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_gdn_commit_replay_multi_slot_fp16` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Declarative Scan IR Qwen 4 multi-slot GDN commit replay (f16 state, exact 8-arg ABI).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_commit_replay_multi_slot_fp16<N: dim = 1>(
-    weight layer_ptrs: Tensor<[N], u64>,
-    weight slot_ids: Tensor<[N], i32>,
-    weight keep_per_stream: Tensor<[N], i32>,
+kernel qwen4_gdn_commit_replay_multi_slot_fp16(
+    weight layer_ptrs: u64,
+    weight slot_ids: i32,
+    weight keep_per_stream: i32,
     param batch: i32,
     param w: i32,
     param conv_dim: i32,
     param num_k_heads: i32,
     param num_v_heads: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
+    scan delta_rule(
+        mode = commit_replay_multi_slot,
+        state_enc = f16,
+        nominal_channels = 32,
+        channels = num_v_heads,
+        batch = batch,
+        window = w,
+        input = layer_ptrs,
+        slot_ids = slot_ids,
+    );
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4_gdn;
-    gdn_commit_replay_multi_slot_impl<1>(layer_ptrs, slot_ids, keep_per_stream, batch, w, conv_dim,
-                                         num_k_heads, num_v_heads);"#;
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_gdn_commit_replay_multi_slot_bf16` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Declarative Scan IR Qwen 4 multi-slot GDN commit replay (bf16 state, exact 8-arg ABI).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_commit_replay_multi_slot_bf16<N: dim = 1>(
-    weight layer_ptrs: Tensor<[N], u64>,
-    weight slot_ids: Tensor<[N], i32>,
-    weight keep_per_stream: Tensor<[N], i32>,
+kernel qwen4_gdn_commit_replay_multi_slot_bf16(
+    weight layer_ptrs: u64,
+    weight slot_ids: i32,
+    weight keep_per_stream: i32,
     param batch: i32,
     param w: i32,
     param conv_dim: i32,
     param num_k_heads: i32,
     param num_v_heads: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
+    scan delta_rule(
+        mode = commit_replay_multi_slot,
+        state_enc = bf16,
+        nominal_channels = 32,
+        channels = num_v_heads,
+        batch = batch,
+        window = w,
+        input = layer_ptrs,
+        slot_ids = slot_ids,
+    );
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4_gdn;
-    gdn_commit_replay_multi_slot_impl<2>(layer_ptrs, slot_ids, keep_per_stream, batch, w, conv_dim,
-                                         num_k_heads, num_v_heads);"#;
     }
 }
 
-#[doc("Qwen 4 kernel `qwen4_gdn_commit_replay_multi_slot_fp8` migrated from Siphon CUDA into Laminar stdlib.")]
+#[doc("Declarative Scan IR Qwen 4 multi-slot GDN commit replay (fp8_e4m3 state, exact 8-arg ABI).")]
+#[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_gdn_commit_replay_multi_slot_fp8<N: dim = 1>(
-    weight layer_ptrs: Tensor<[N], u64>,
-    weight slot_ids: Tensor<[N], i32>,
-    weight keep_per_stream: Tensor<[N], i32>,
+kernel qwen4_gdn_commit_replay_multi_slot_fp8(
+    weight layer_ptrs: u64,
+    weight slot_ids: i32,
+    weight keep_per_stream: i32,
     param batch: i32,
     param w: i32,
     param conv_dim: i32,
     param num_k_heads: i32,
     param num_v_heads: i32,
 ) {
-    grid (1, 1, 1);
-    smem 0;
+    scan delta_rule(
+        mode = commit_replay_multi_slot,
+        state_enc = fp8_e4m3,
+        nominal_channels = 32,
+        channels = num_v_heads,
+        batch = batch,
+        window = w,
+        input = layer_ptrs,
+        slot_ids = slot_ids,
+    );
 
     schedule {
         threads: 256,
-        rows_per_warp: 1,
-        tile: (1, 1, 1),
-        split_k: 1,
-        vec_bytes: 16,
-        unroll: 1,
-        load: cached_ca,
-        stages: 1,
-        preload: 0,
-        reduce: warp,
-        mma: none,
-    }
-
-    intrinsic cuda(min_sm = 80, pdl = false) {
-        body r#"    using namespace siphon_qwen4_gdn;
-    gdn_commit_replay_multi_slot_impl<3>(layer_ptrs, slot_ids, keep_per_stream, batch, w, conv_dim,
-                                         num_k_heads, num_v_heads);"#;
     }
 }

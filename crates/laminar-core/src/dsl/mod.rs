@@ -30,6 +30,7 @@ pub mod lower_metal;
 pub mod lower_moe_cuda;
 pub mod lower_moe_metal;
 pub mod lower_scan_cuda;
+mod lower_scan_cuda_gdn;
 pub mod lower_scan_metal;
 pub mod lower_tile_cuda;
 pub mod lower_tile_metal;

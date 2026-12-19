@@ -51,6 +51,12 @@ pub enum AttentionOp {
     DflashQkNormKvAppend,
     /// DFlash-2 hybrid context-SWA + bidirectional draft-block GQA attention.
     DflashBlockAttn,
+    /// DSA lightning indexer causal score computation (`BF16`, `FP8`, or block-32 `INT4`).
+    DsaIndexerScores,
+    /// DSA lightning indexer K LayerNorm + quantized cache append (block-32 `INT4`).
+    DsaIdxKNormAppend,
+    /// Exact GPU top-K selection via 32-bit monotonic ordered-float binary search + compaction.
+    DsaIndexerTopk,
 }
 
 impl AttentionOp {
@@ -66,6 +72,9 @@ impl AttentionOp {
             Self::MqaAttn => "mqa_attn",
             Self::DflashQkNormKvAppend => "dflash_qk_norm_kv_append",
             Self::DflashBlockAttn => "dflash_block_attn",
+            Self::DsaIndexerScores => "dsa_indexer_scores",
+            Self::DsaIdxKNormAppend => "dsa_idx_k_norm_append",
+            Self::DsaIndexerTopk => "dsa_indexer_topk",
         }
     }
 }
@@ -263,10 +272,12 @@ impl AttentionSpec {
     #[must_use]
     pub const fn output_encoding(&self) -> QuantEncoding {
         match self.op {
-            AttentionOp::GqaSplitk => QuantEncoding::F32,
+            AttentionOp::GqaSplitk | AttentionOp::DsaIndexerScores => QuantEncoding::F32,
+            AttentionOp::DsaIndexerTopk => QuantEncoding::U32,
             AttentionOp::QkNormKvAppend
             | AttentionOp::DsaKvAppend
-            | AttentionOp::DflashQkNormKvAppend => self.kv_enc,
+            | AttentionOp::DflashQkNormKvAppend
+            | AttentionOp::DsaIdxKNormAppend => self.kv_enc,
             AttentionOp::GqaAttn
             | AttentionOp::SplitkReduce
             | AttentionOp::MqaAttn
@@ -586,6 +597,84 @@ impl AttentionSpec {
                 scl("window", QuantEncoding::U32),
                 scl("kv_cap", QuantEncoding::U32),
             ],
+            AttentionOp::DsaIndexerScores => {
+                let mut params = vec![
+                    buf("q_idx", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                    buf("kw", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                ];
+                match self.kv_enc {
+                    QuantEncoding::Fp8E4m3 => {
+                        params.push(buf(
+                            "idx_k_q",
+                            ArgRole::ActivationIn,
+                            QuantEncoding::U8,
+                            true,
+                        ));
+                        params.push(buf(
+                            "idx_k_s",
+                            ArgRole::ActivationIn,
+                            QuantEncoding::F32,
+                            true,
+                        ));
+                    }
+                    QuantEncoding::Int4G32 => {
+                        params.push(buf(
+                            "idx_k_q",
+                            ArgRole::ActivationIn,
+                            QuantEncoding::U8,
+                            true,
+                        ));
+                        params.push(buf(
+                            "idx_k_s",
+                            ArgRole::ActivationIn,
+                            QuantEncoding::F16,
+                            true,
+                        ));
+                    }
+                    _ => {
+                        params.push(buf("idx_k_cache", ArgRole::ActivationIn, self.kv_enc, true));
+                    }
+                }
+                params.push(buf("scores", ArgRole::Output, QuantEncoding::F32, false));
+                params.push(scl("num_tokens", QuantEncoding::U32));
+                params.push(scl("start_pos", QuantEncoding::U32));
+                params.push(scl("idx_heads", QuantEncoding::U32));
+                params.push(scl("idx_dim", QuantEncoding::U32));
+                params.push(scl("kw_stride", QuantEncoding::U32));
+                params.push(scl("score_stride", QuantEncoding::U32));
+                params.push(scl("weights_scale", QuantEncoding::F32));
+                params
+            }
+            AttentionOp::DsaIdxKNormAppend => vec![
+                buf("kw", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf(
+                    "k_norm_w",
+                    ArgRole::ReadOnlyWeight,
+                    QuantEncoding::Bf16,
+                    true,
+                ),
+                buf(
+                    "k_norm_b",
+                    ArgRole::ReadOnlyWeight,
+                    QuantEncoding::Bf16,
+                    true,
+                ),
+                buf("idx_k_q", ArgRole::State, QuantEncoding::U8, false),
+                buf("idx_k_s", ArgRole::State, QuantEncoding::F16, false),
+                scl("num_tokens", QuantEncoding::U32),
+                scl("start_pos", QuantEncoding::U32),
+                scl("idx_dim", QuantEncoding::U32),
+                scl("kw_stride", QuantEncoding::U32),
+                scl("eps", QuantEncoding::F32),
+            ],
+            AttentionOp::DsaIndexerTopk => vec![
+                buf("scores", ArgRole::ActivationIn, QuantEncoding::F32, true),
+                buf("topk_indices", ArgRole::Output, QuantEncoding::U32, false),
+                scl("num_tokens", QuantEncoding::U32),
+                scl("start_pos", QuantEncoding::U32),
+                scl("topk", QuantEncoding::U32),
+                scl("score_stride", QuantEncoding::U32),
+            ],
         }
     }
 
@@ -670,8 +759,12 @@ impl AttentionSpec {
                     0
                 }
             }
-            AttentionOp::SplitkReduce | AttentionOp::DsaKvAppend => 0,
+            AttentionOp::SplitkReduce
+            | AttentionOp::DsaKvAppend
+            | AttentionOp::DsaIndexerScores => 0,
             AttentionOp::DflashQkNormKvAppend => 2 * 4,
+            AttentionOp::DsaIdxKNormAppend => 4 * 4,
+            AttentionOp::DsaIndexerTopk => 9 * 4,
             AttentionOp::MqaAttn => 4 * 256 * 4 + 32,
         }
     }
@@ -698,8 +791,12 @@ impl AttentionSpec {
                     (_, AttentionBatchMode::BatchedIndirect) => 0,
                 },
                 AttentionOp::SplitkReduce => 256 * 4,
-                AttentionOp::DsaKvAppend | AttentionOp::DflashBlockAttn => 0,
+                AttentionOp::DsaKvAppend
+                | AttentionOp::DflashBlockAttn
+                | AttentionOp::DsaIndexerScores => 0,
                 AttentionOp::DflashQkNormKvAppend => 2 * 4,
+                AttentionOp::DsaIdxKNormAppend => 4 * 4,
+                AttentionOp::DsaIndexerTopk => 9 * 4,
                 AttentionOp::MqaAttn => 4 * 256 * 4 + 32,
             };
         }
@@ -721,7 +818,10 @@ impl AttentionSpec {
             AttentionOp::GqaAttn
             | AttentionOp::GqaSplitk
             | AttentionOp::SplitkReduce
-            | AttentionOp::DflashBlockAttn => (128, 1, 128, 1),
+            | AttentionOp::DflashBlockAttn
+            | AttentionOp::DsaIdxKNormAppend => (128, 1, 128, 1),
+            AttentionOp::DsaIndexerScores => (128, 1, 128, 4),
+            AttentionOp::DsaIndexerTopk => (256, 1, 256, 1),
             AttentionOp::DsaKvAppend => {
                 if matches!(self.kv_enc, QuantEncoding::Nvfp4) {
                     (32, 1, 256, 1)
@@ -769,8 +869,9 @@ impl AttentionSpec {
                     | QuantEncoding::F16
                     | QuantEncoding::Fp8E4m3
                     | QuantEncoding::Nvfp4
+                    | QuantEncoding::Int4G32
             ),
-            "attention_desc `kv_enc` ({}) must be one of bf16, f16, fp8_e4m3, nvfp4",
+            "attention_desc `kv_enc` ({}) must be one of bf16, f16, fp8_e4m3, nvfp4, int4_g32",
             self.kv_enc
         );
         ensure!(

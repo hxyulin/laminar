@@ -134,6 +134,10 @@ pub struct TiledGemmSpec {
     /// GEMM and small-N K-reduction BF16 GEMM kernels.
     #[serde(default)]
     pub u32_dims: bool,
+    /// When `true`, emits the strided-slice `u32` dims ABI `(x, w[_q, w_s], y, m, n, k, x_stride,
+    /// y_stride, x_col_offset, y_col_offset)` for dense BF16 / MXFP8 / INT8 GEMV & tiled GEMM.
+    #[serde(default)]
+    pub strided_io: bool,
     /// Typed extra epilogue parameters (e.g. `bias`, `residual`, `x_scale`, `w_scale`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_params: Vec<TileParam>,
@@ -185,6 +189,19 @@ impl TiledGemmSpec {
             && matches!(self.act_enc, QuantEncoding::Bf16)
             && matches!(self.weight_enc, QuantEncoding::Bf16)
             && matches!(self.out_enc, QuantEncoding::Bf16)
+    }
+
+    /// Returns `true` when this descriptor uses the strided-slice `u32` dims ABI
+    /// (`(x, w[_q, w_s], y, m, n, k, x_stride, y_stride, x_col_offset, y_col_offset)`).
+    #[must_use]
+    pub const fn is_strided_io(&self) -> bool {
+        self.strided_io
+            && matches!(self.act_enc, QuantEncoding::Bf16)
+            && matches!(
+                self.weight_enc,
+                QuantEncoding::Bf16 | QuantEncoding::Mxfp8 | QuantEncoding::Int8
+            )
+            && matches!(self.out_enc, QuantEncoding::Bf16 | QuantEncoding::F32)
     }
 
     /// Returns the ordered CUDA C ABI parameter list.
@@ -347,6 +364,57 @@ impl TiledGemmSpec {
                 }
             }
             params.push(scl("k", QuantEncoding::U32));
+            return params;
+        }
+
+        if self.is_strided_io() {
+            let buf = |name: &str, role: ArgRole, encoding: QuantEncoding, read_only: bool| {
+                TileParam::Buffer {
+                    name: name.to_owned(),
+                    role,
+                    encoding,
+                    read_only,
+                    layout: MemLayout::RowMajor,
+                    shape: None,
+                }
+            };
+            let scl = |name: &str, encoding: QuantEncoding| TileParam::Scalar {
+                name: name.to_owned(),
+                encoding,
+            };
+            let mut params = vec![buf("x", ArgRole::ActivationIn, QuantEncoding::Bf16, true)];
+            match self.weight_enc {
+                QuantEncoding::Bf16 => {
+                    params.push(buf("w", ArgRole::ReadOnlyWeight, QuantEncoding::Bf16, true));
+                }
+                QuantEncoding::Mxfp8 => {
+                    params.push(buf("w_q", ArgRole::ReadOnlyWeight, QuantEncoding::U8, true));
+                    params.push(buf("w_s", ArgRole::ReadOnlyWeight, QuantEncoding::U8, true));
+                }
+                QuantEncoding::Int8 => {
+                    params.push(buf(
+                        "w_q",
+                        ArgRole::ReadOnlyWeight,
+                        QuantEncoding::Int8,
+                        true,
+                    ));
+                    params.push(buf(
+                        "w_s",
+                        ArgRole::ReadOnlyWeight,
+                        QuantEncoding::F32,
+                        true,
+                    ));
+                }
+                _ => unreachable!("guarded by is_strided_io"),
+            }
+            params.push(buf("y", ArgRole::Output, self.out_enc, false));
+            params.push(scl("m", QuantEncoding::U32));
+            params.push(scl("n", QuantEncoding::U32));
+            params.push(scl("k", QuantEncoding::U32));
+            params.push(scl("x_stride", QuantEncoding::U32));
+            params.push(scl("y_stride", QuantEncoding::U32));
+            params.push(scl("x_col_offset", QuantEncoding::U32));
+            params.push(scl("y_col_offset", QuantEncoding::U32));
             return params;
         }
 
@@ -556,9 +624,12 @@ impl TiledGemmSpec {
             {
                 MmaInst::None
             }
+            _ if self.is_strided_io() && self.bm <= 8 => MmaInst::None,
             _ => MmaInst::CudaM16n8k16Bf16,
         };
-        let block_threads = if self.bm >= 128
+        let block_threads = if self.is_strided_io() {
+            128
+        } else if self.bm >= 128
             || self.bn >= 128
             || (self.is_u32_bf16() && self.bm <= 4 && self.bn <= 8)
             || (self.is_modelopt_nvfp4()
@@ -570,8 +641,8 @@ impl TiledGemmSpec {
         } else {
             128
         };
-        let (tile_m, tile_n, tile_k) = if self.bm == 1 {
-            (1, self.bn.max(4), self.bk.max(16))
+        let (tile_m, tile_n, tile_k) = if self.bm == 1 || (self.is_strided_io() && self.bm <= 8) {
+            (self.bm, self.bn.max(4), self.bk.max(16))
         } else if self.is_u32_bf16() && self.bm <= 4 && self.bn <= 8 {
             (self.bm, self.bn, self.bk.max(16))
         } else {
@@ -659,6 +730,17 @@ impl TiledGemmSpec {
     /// Estimates CTA shared-memory bytes required by this tiled GEMM descriptor.
     #[must_use]
     pub fn estimated_smem_bytes(&self) -> usize {
+        if self.is_strided_io() {
+            if self.bm <= 8 {
+                return 0;
+            }
+            let extra = if self.weight_enc == QuantEncoding::Int8 {
+                32 * 4
+            } else {
+                0
+            };
+            return 2 * 32 * 36 * 2 + extra;
+        }
         if self.is_u32_bf16() {
             if self.bm <= 4 && self.bn <= 8 {
                 return 8 * 8 * 4;
@@ -722,6 +804,10 @@ impl TiledGemmSpec {
     ///
     /// # Errors
     /// Returns an error if dimensions, tile geometry, codecs, or epilogue references are invalid.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Validates orthogonal tile geometry, codec, scale, and epilogue invariants across standard, ModelOpt, u32_dims, and strided_io modes."
+    )]
     pub fn validate(&self) -> anyhow::Result<()> {
         ensure!(self.m > 0, "tiled_gemm `m` must be > 0");
         ensure!(self.n > 0, "tiled_gemm `n` must be > 0");
@@ -735,6 +821,11 @@ impl TiledGemmSpec {
                 self.bn >= 4 && self.bn.is_multiple_of(4),
                 "tiled_gemm GEMV `bn` ({}) must be a multiple of 4",
                 self.bn
+            );
+        } else if self.is_strided_io() && self.bm <= 8 {
+            ensure!(
+                (1..=8).contains(&self.bm) && self.bn >= 4 && self.bn.is_multiple_of(4),
+                "tiled_gemm strided_io GEMV requires bm in 1..=8 and bn multiple of 4"
             );
         } else if self.is_u32_bf16() && self.bm <= 4 && self.bn <= 8 {
             ensure!(

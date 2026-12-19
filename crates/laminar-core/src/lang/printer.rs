@@ -1729,6 +1729,9 @@ fn write_tiled_gemm_desc_body(out: &mut String, gemm: &TiledGemmSpec) {
     if gemm.u32_dims {
         out.push_str("        u32_dims = true,\n");
     }
+    if gemm.strided_io {
+        out.push_str("        strided_io = true,\n");
+    }
     if let Some(epi) = &gemm.epilogue {
         out.push_str("    ) {\n");
         out.push_str("        epilogue {\n");
@@ -1740,6 +1743,10 @@ fn write_tiled_gemm_desc_body(out: &mut String, gemm: &TiledGemmSpec) {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Prints all canonical ScanSpec execution modes, optional fields, and epilogue block."
+)]
 fn write_scan_body(out: &mut String, scan: &ScanSpec) {
     let _ = writeln!(out, "    scan {}(", scan.kind.keyword());
     match scan.mode {
@@ -1760,6 +1767,21 @@ fn write_scan_body(out: &mut String, scan: &ScanSpec) {
         ScanExecMode::BatchVerifyIndirect { batch_on_y } => {
             let axis = if batch_on_y { "y" } else { "x" };
             let _ = writeln!(out, "        mode = batch_verify_indirect({axis}),");
+        }
+        ScanExecMode::InPlaceSnapshots => {
+            out.push_str("        mode = in_place_snapshots,\n");
+        }
+        ScanExecMode::VerifyRecord => {
+            out.push_str("        mode = verify_record,\n");
+        }
+        ScanExecMode::CommitReplay => {
+            out.push_str("        mode = commit_replay,\n");
+        }
+        ScanExecMode::CommitReplayBatch => {
+            out.push_str("        mode = commit_replay_batch,\n");
+        }
+        ScanExecMode::CommitReplayMultiSlot => {
+            out.push_str("        mode = commit_replay_multi_slot,\n");
         }
     }
     if scan.kind == ScanKind::CausalConv1d {
@@ -1789,6 +1811,12 @@ fn write_scan_body(out: &mut String, scan: &ScanSpec) {
     }
     if let Some(ref w) = scan.window_param {
         let _ = writeln!(out, "        window = {w},");
+    }
+    if let Some(ref s) = scan.input_stride_param {
+        let _ = writeln!(out, "        input_stride = {s},");
+    }
+    if let Some(ref ss) = scan.save_snapshots_param {
+        let _ = writeln!(out, "        save_snapshots = {ss},");
     }
     let _ = writeln!(out, "        input = {},", scan.input_buf);
     if let Some(ref w) = scan.weight_buf {
@@ -1884,13 +1912,22 @@ fn write_utility_desc_body(out: &mut String, util: &UtilitySpec) {
     let default_in = match util.op {
         UtilityOp::Argmax => QuantEncoding::F32,
         UtilityOp::EmbedQuant => QuantEncoding::Nvfp4,
-        UtilityOp::QuantActNvfp4 | UtilityOp::QuantActFp8E4m3 => QuantEncoding::Bf16,
+        UtilityOp::QuantActNvfp4
+        | UtilityOp::QuantActFp8E4m3
+        | UtilityOp::QuantActInt8
+        | UtilityOp::EmbedWideInit
+        | UtilityOp::GemvFp8
+        | UtilityOp::LinearInt8Dp4a => QuantEncoding::Bf16,
     };
     let default_out = match util.op {
-        UtilityOp::EmbedQuant => QuantEncoding::Bf16,
+        UtilityOp::EmbedQuant | UtilityOp::GemvFp8 | UtilityOp::LinearInt8Dp4a => {
+            QuantEncoding::Bf16
+        }
         UtilityOp::Argmax => QuantEncoding::U32,
         UtilityOp::QuantActNvfp4 => QuantEncoding::Nvfp4,
         UtilityOp::QuantActFp8E4m3 => QuantEncoding::Fp8E4m3,
+        UtilityOp::QuantActInt8 => QuantEncoding::Int8,
+        UtilityOp::EmbedWideInit => QuantEncoding::F32,
     };
     if util.in_enc != default_in {
         let _ = writeln!(out, "        in_enc = {},", util.in_enc);

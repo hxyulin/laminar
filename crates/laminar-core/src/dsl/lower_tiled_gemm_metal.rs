@@ -83,6 +83,10 @@ pub fn emit_tiled_gemm_desc_metal(
         );
     }
 
+    if spec.is_strided_io() {
+        return emit_strided_io_gemm_metal(out, sym, spec, &buffers, &scalars);
+    }
+
     if spec.is_u32_bf16() {
         return emit_u32_bf16_gemm_metal(out, sym, spec, &buffers, &scalars);
     }
@@ -527,4 +531,322 @@ fn emit_u32_bf16_gemm_metal(
         u32::try_from(spec.m.div_ceil(16)).unwrap_or(1).max(1),
         1,
     ]
+}
+
+/// Emits strided-slice `BF16` / `MXFP8` / `INT8` multi-row GEMV (`bm <= 8`) and 32x32x32
+/// `simdgroup_float8x8` tiled GEMM (`bm == 32`) Metal kernels.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Emits exact Metal multi-row GEMV and 32x32x32 simdgroup_float8x8 GEMM across bf16/mxfp8/int8."
+)]
+fn emit_strided_io_gemm_metal(
+    out: &mut String,
+    sym: &str,
+    spec: &TiledGemmSpec,
+    buffers: &[(&str, QuantEncoding, bool)],
+    scalars: &[(&str, QuantEncoding)],
+) -> [u32; 3] {
+    let _ = writeln!(out, "\nstruct {sym}_params {{");
+    for &(sname, enc) in scalars {
+        let mty = match enc {
+            QuantEncoding::I32 => "int",
+            QuantEncoding::U32 => "uint",
+            QuantEncoding::F32 => "float",
+            other => other.metal_storage_type(),
+        };
+        let _ = writeln!(out, "    {mty} {sname};");
+    }
+    let _ = writeln!(out, "}};\n");
+
+    let mut sig_parts = Vec::with_capacity(buffers.len() + 5);
+    for (idx, &(bname, enc, ro)) in buffers.iter().enumerate() {
+        let const_q = if ro { "const " } else { "" };
+        let mty = enc.metal_storage_type();
+        sig_parts.push(format!("device {const_q}{mty}* {bname} [[buffer({idx})]]"));
+    }
+    sig_parts.push(format!(
+        "constant {sym}_params& p [[buffer({})]]",
+        buffers.len()
+    ));
+    sig_parts.push("uint3 tgid [[threadgroup_position_in_grid]]".to_owned());
+    sig_parts.push("uint tid [[thread_index_in_threadgroup]]".to_owned());
+    sig_parts.push("uint sg [[simdgroup_index_in_threadgroup]]".to_owned());
+    sig_parts.push("uint lane [[thread_index_in_simdgroup]]".to_owned());
+    let sig = sig_parts.join(",\n    ");
+
+    if spec.bm <= 8 {
+        let out_f32 = spec.out_enc == QuantEncoding::F32;
+        let cast_y = |expr: &str| {
+            if out_f32 {
+                expr.to_owned()
+            } else {
+                format!("bfloat({expr})")
+            }
+        };
+        let row_setup = if spec.bm >= 8 {
+            "    uint row0 = tgid.y * 8u;\n\
+                 if (row0 >= p.m || out_n >= p.n) return;\n\
+                 uint rows = min(8u, p.m - row0);"
+        } else {
+            "    uint row0 = 0u;\n\
+                 if (out_n >= p.n || p.m == 0u) return;\n\
+                 uint rows = min(8u, p.m);"
+        };
+        let y_acc = cast_y("acc");
+        let y_s = cast_y("s");
+        let y_a0 = cast_y("a0");
+        let y_a1 = cast_y("a1");
+        let y_a2 = cast_y("a2");
+        let y_a3 = cast_y("a3");
+        let body = match spec.weight_enc {
+            QuantEncoding::Bf16 => format!(
+                "    device const bfloat* wr = w + ulong(out_n) * ulong(p.k);\n\
+                     uint k_vec = p.k & ~255u;\n\
+                     if (rows == 1u) {{\n\
+                         device const bfloat* xr = x + ulong(row0) * ulong(p.x_stride) + p.x_col_offset;\n\
+                         float acc = 0.0f;\n\
+                         for (uint idx = lane * 8u; idx < k_vec; idx += 256u) {{\n\
+                             bfloat4 x0 = *(device const bfloat4*)(xr + idx);\n\
+                             bfloat4 x1 = *(device const bfloat4*)(xr + idx + 4u);\n\
+                             bfloat4 w0 = *(device const bfloat4*)(wr + idx);\n\
+                             bfloat4 w1 = *(device const bfloat4*)(wr + idx + 4u);\n\
+                             acc += dot(float4(x0), float4(w0)) + dot(float4(x1), float4(w1));\n\
+                         }}\n\
+                         for (uint c = k_vec + lane; c < p.k; c += 32u) acc = fma(float(xr[c]), float(wr[c]), acc);\n\
+                         acc = simd_sum(acc);\n\
+                         if (lane == 0u) y[ulong(row0) * ulong(p.y_stride) + p.y_col_offset + out_n] = {y_acc};\n\
+                         return;\n\
+                     }}\n\
+                     float acc[8];\n\
+                     for (uint r = 0u; r < rows; ++r) acc[r] = 0.0f;\n\
+                     for (uint idx = lane * 8u; idx < k_vec; idx += 256u) {{\n\
+                         float4 fw0 = float4(*(device const bfloat4*)(wr + idx));\n\
+                         float4 fw1 = float4(*(device const bfloat4*)(wr + idx + 4u));\n\
+                         for (uint r = 0u; r < rows; ++r) {{\n\
+                             device const bfloat* xr = x + ulong(row0 + r) * ulong(p.x_stride) + p.x_col_offset;\n\
+                             acc[r] += dot(float4(*(device const bfloat4*)(xr + idx)), fw0) + dot(float4(*(device const bfloat4*)(xr + idx + 4u)), fw1);\n\
+                         }}\n\
+                     }}\n\
+                     for (uint c = k_vec + lane; c < p.k; c += 32u) {{\n\
+                         float fw = float(wr[c]);\n\
+                         for (uint r = 0u; r < rows; ++r) {{\n\
+                             device const bfloat* xr = x + ulong(row0 + r) * ulong(p.x_stride) + p.x_col_offset;\n\
+                             acc[r] = fma(float(xr[c]), fw, acc[r]);\n\
+                         }}\n\
+                     }}\n\
+                     for (uint r = 0u; r < rows; ++r) {{\n\
+                         float s = simd_sum(acc[r]);\n\
+                         if (lane == 0u) y[ulong(row0 + r) * ulong(p.y_stride) + p.y_col_offset + out_n] = {y_s};\n\
+                     }}"
+            ),
+            QuantEncoding::Mxfp8 => format!(
+                "    uint n_blocks = p.k >> 5u;\n\
+                     device const uchar* qr = w_q + ulong(out_n) * ulong(p.k);\n\
+                     device const uchar* sr = w_s + ulong(out_n) * ulong(n_blocks);\n\
+                     uint lane_blk = lane >> 3u;\n\
+                     uint lane_off = (lane & 7u) * 4u;\n\
+                     if (rows == 1u) {{\n\
+                         device const bfloat* xr = x + ulong(row0) * ulong(p.x_stride) + p.x_col_offset;\n\
+                         float acc = 0.0f;\n\
+                         uint b0 = 0u;\n\
+                         for (; b0 + 4u <= n_blocks; b0 += 4u) {{\n\
+                             uint b = b0 + lane_blk;\n\
+                             float sc = as_type<float>(uint(sr[b]) << 23u);\n\
+                             uint elem = b * 32u + lane_off;\n\
+                             uchar4 qv = *(device const uchar4*)(qr + elem);\n\
+                             bfloat4 xv = *(device const bfloat4*)(xr + elem);\n\
+                             float sub = fma(::e4m3_to_f32(qv.x), float(xv.x), fma(::e4m3_to_f32(qv.y), float(xv.y), fma(::e4m3_to_f32(qv.z), float(xv.z), ::e4m3_to_f32(qv.w) * float(xv.w))));\n\
+                             acc = fma(sub, sc, acc);\n\
+                         }}\n\
+                         for (uint b = b0; b < n_blocks; ++b) {{\n\
+                             float sc = as_type<float>(uint(sr[b]) << 23u);\n\
+                             uint elem = b * 32u + lane;\n\
+                             acc = fma(::e4m3_to_f32(qr[elem]) * float(xr[elem]), sc, acc);\n\
+                         }}\n\
+                         acc = simd_sum(acc);\n\
+                         if (lane == 0u) y[ulong(row0) * ulong(p.y_stride) + p.y_col_offset + out_n] = {y_acc};\n\
+                         return;\n\
+                     }}\n\
+                     float acc[8];\n\
+                     for (uint r = 0u; r < rows; ++r) acc[r] = 0.0f;\n\
+                     uint b0 = 0u;\n\
+                     for (; b0 + 4u <= n_blocks; b0 += 4u) {{\n\
+                         uint b = b0 + lane_blk;\n\
+                         float sc = as_type<float>(uint(sr[b]) << 23u);\n\
+                         uint elem = b * 32u + lane_off;\n\
+                         uchar4 qv = *(device const uchar4*)(qr + elem);\n\
+                         float4 qf = float4(::e4m3_to_f32(qv.x), ::e4m3_to_f32(qv.y), ::e4m3_to_f32(qv.z), ::e4m3_to_f32(qv.w));\n\
+                         for (uint r = 0u; r < rows; ++r) {{\n\
+                             device const bfloat* xr = x + ulong(row0 + r) * ulong(p.x_stride) + p.x_col_offset;\n\
+                             float4 xf = float4(*(device const bfloat4*)(xr + elem));\n\
+                             acc[r] = fma(dot(qf, xf), sc, acc[r]);\n\
+                         }}\n\
+                     }}\n\
+                     for (uint b = b0; b < n_blocks; ++b) {{\n\
+                         float sc = as_type<float>(uint(sr[b]) << 23u);\n\
+                         uint elem = b * 32u + lane;\n\
+                         float qf = ::e4m3_to_f32(qr[elem]);\n\
+                         for (uint r = 0u; r < rows; ++r) {{\n\
+                             device const bfloat* xr = x + ulong(row0 + r) * ulong(p.x_stride) + p.x_col_offset;\n\
+                             acc[r] = fma(qf * float(xr[elem]), sc, acc[r]);\n\
+                         }}\n\
+                     }}\n\
+                     for (uint r = 0u; r < rows; ++r) {{\n\
+                         float s = simd_sum(acc[r]);\n\
+                         if (lane == 0u) y[ulong(row0 + r) * ulong(p.y_stride) + p.y_col_offset + out_n] = {y_s};\n\
+                     }}"
+            ),
+            QuantEncoding::Int8 => format!(
+                "    device const char* qr = w_q + ulong(out_n) * ulong(p.k);\n\
+                     float row_scale = w_s[out_n];\n\
+                     if (rows == 1u) {{\n\
+                         device const bfloat* xr = x + ulong(row0) * ulong(p.x_stride) + p.x_col_offset;\n\
+                         float acc = 0.0f;\n\
+                         for (uint c = lane * 4u; c + 3u < p.k; c += 128u) {{\n\
+                             char4 qv = *(device const char4*)(qr + c);\n\
+                             bfloat4 xv = *(device const bfloat4*)(xr + c);\n\
+                             acc += dot(float4(qv), float4(xv));\n\
+                         }}\n\
+                         for (uint t = (p.k & ~3u) + lane; t < p.k; t += 32u) acc = fma(float(qr[t]), float(xr[t]), acc);\n\
+                         acc = simd_sum(acc) * row_scale;\n\
+                         if (lane == 0u) y[ulong(row0) * ulong(p.y_stride) + p.y_col_offset + out_n] = {y_acc};\n\
+                         return;\n\
+                     }}\n\
+                     if (rows == 4u) {{\n\
+                         device const bfloat* xr0 = x + ulong(row0 + 0u) * ulong(p.x_stride) + p.x_col_offset;\n\
+                         device const bfloat* xr1 = x + ulong(row0 + 1u) * ulong(p.x_stride) + p.x_col_offset;\n\
+                         device const bfloat* xr2 = x + ulong(row0 + 2u) * ulong(p.x_stride) + p.x_col_offset;\n\
+                         device const bfloat* xr3 = x + ulong(row0 + 3u) * ulong(p.x_stride) + p.x_col_offset;\n\
+                         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;\n\
+                         for (uint c = lane * 4u; c + 3u < p.k; c += 128u) {{\n\
+                             float4 qf = float4(*(device const char4*)(qr + c));\n\
+                             a0 += dot(qf, float4(*(device const bfloat4*)(xr0 + c)));\n\
+                             a1 += dot(qf, float4(*(device const bfloat4*)(xr1 + c)));\n\
+                             a2 += dot(qf, float4(*(device const bfloat4*)(xr2 + c)));\n\
+                             a3 += dot(qf, float4(*(device const bfloat4*)(xr3 + c)));\n\
+                         }}\n\
+                         a0 = simd_sum(a0) * row_scale; a1 = simd_sum(a1) * row_scale;\n\
+                         a2 = simd_sum(a2) * row_scale; a3 = simd_sum(a3) * row_scale;\n\
+                         if (lane == 0u) {{\n\
+                             y[ulong(row0 + 0u) * ulong(p.y_stride) + p.y_col_offset + out_n] = {y_a0};\n\
+                             y[ulong(row0 + 1u) * ulong(p.y_stride) + p.y_col_offset + out_n] = {y_a1};\n\
+                             y[ulong(row0 + 2u) * ulong(p.y_stride) + p.y_col_offset + out_n] = {y_a2};\n\
+                             y[ulong(row0 + 3u) * ulong(p.y_stride) + p.y_col_offset + out_n] = {y_a3};\n\
+                         }}\n\
+                         return;\n\
+                     }}\n\
+                     for (uint r = 0u; r < rows; ++r) {{\n\
+                         device const bfloat* xr = x + ulong(row0 + r) * ulong(p.x_stride) + p.x_col_offset;\n\
+                         float acc = 0.0f;\n\
+                         for (uint c = lane * 4u; c + 3u < p.k; c += 128u) {{\n\
+                             acc += dot(float4(*(device const char4*)(qr + c)), float4(*(device const bfloat4*)(xr + c)));\n\
+                         }}\n\
+                         for (uint t = (p.k & ~3u) + lane; t < p.k; t += 32u) acc = fma(float(qr[t]), float(xr[t]), acc);\n\
+                         float s = simd_sum(acc) * row_scale;\n\
+                         if (lane == 0u) y[ulong(row0 + r) * ulong(p.y_stride) + p.y_col_offset + out_n] = {y_s};\n\
+                     }}"
+            ),
+            _ => unreachable!("guarded by is_strided_io"),
+        };
+        let _ = writeln!(
+            out,
+            "// Composable TiledGemm IR (strided-slice {} GEMV -> {})\n\
+             kernel void {sym}(\n\
+                 {sig}\n\
+             ) {{\n\
+                 uint out_n = tgid.x * 4u + sg;\n\
+             {row_setup}\n\
+             {body}\n\
+             }}",
+            spec.weight_enc, spec.out_enc
+        );
+        return [u32::try_from(spec.n.div_ceil(4)).unwrap_or(1).max(1), 1, 1];
+    }
+
+    // 32x32x32 Metal simdgroup_float8x8 tiled GEMM with strided slice I/O.
+    let (scale_setup, blk_decl, b_load, store_expr) = match spec.weight_enc {
+        QuantEncoding::Mxfp8 => (
+            "    uint n_blocks = p.k >> 5u;\n",
+            "        uint blk = k0 >> 5u;\n",
+            "            if (gn < p.n && gk < p.k) {\n\
+                             float sc = as_type<float>(uint(w_s[ulong(gn) * ulong(n_blocks) + blk]) << 23u);\n\
+                             Bs[lk][ln] = ::e4m3_to_f32(w_q[ulong(gn) * ulong(p.k) + gk]) * sc;\n\
+                         } else {\n\
+                             Bs[lk][ln] = 0.0f;\n\
+                         }",
+            "bfloat(As[lm][ln])",
+        ),
+        QuantEncoding::Int8 => (
+            "    threadgroup float Ns[32];\n\
+                 if (tid < 32u) { uint gn = n0 + tid; Ns[tid] = (gn < p.n) ? w_s[gn] : 0.0f; }\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n",
+            "",
+            "            Bs[lk][ln] = (gn < p.n && gk < p.k) ? float(w_q[ulong(gn) * ulong(p.k) + gk]) : 0.0f;",
+            "bfloat(As[lm][ln] * Ns[ln])",
+        ),
+        _ => (
+            "",
+            "",
+            "            Bs[lk][ln] = (gn < p.n && gk < p.k) ? float(w[ulong(gn) * ulong(p.k) + gk]) : 0.0f;",
+            "bfloat(As[lm][ln])",
+        ),
+    };
+    let _ = writeln!(
+        out,
+        "// Composable TiledGemm IR (strided-slice 32x32x32 {} Metal simdgroup_float8x8 GEMM)\n\
+         kernel void {sym}(\n\
+             {sig}\n\
+         ) {{\n\
+             uint sg_id = sg;\n\
+             uint m0 = tgid.y * 32u;\n\
+             uint n0 = tgid.x * 32u;\n\
+             threadgroup float As[32][36];\n\
+             threadgroup float Bs[32][36];\n\
+         {scale_setup}\
+             simdgroup_float8x8 acc[2][2];\n\
+             for (uint i = 0u; i < 2u; ++i) for (uint j = 0u; j < 2u; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n\
+             uint sg_m = (sg_id / 2u) * 16u;\n\
+             uint sg_n = (sg_id % 2u) * 16u;\n\
+             for (uint k0 = 0u; k0 < p.k; k0 += 32u) {{\n\
+         {blk_decl}\
+                 for (uint t = tid; t < 1024u; t += 128u) {{\n\
+                     uint lm = t >> 5u;\n\
+                     uint lk = t & 31u;\n\
+                     uint gm = m0 + lm;\n\
+                     uint gk = k0 + lk;\n\
+                     As[lm][lk] = (gm < p.m && gk < p.k) ? float(x[ulong(gm) * ulong(p.x_stride) + p.x_col_offset + gk]) : 0.0f;\n\
+                     uint ln = t >> 5u;\n\
+                     uint gn = n0 + ln;\n\
+         {b_load}\n\
+                 }}\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                 for (uint kk = 0u; kk < 32u; kk += 8u) {{\n\
+                     simdgroup_float8x8 a0, a1, b0, b1;\n\
+                     simdgroup_load(a0, &As[sg_m + 0u][kk], 36);\n\
+                     simdgroup_load(a1, &As[sg_m + 8u][kk], 36);\n\
+                     simdgroup_load(b0, &Bs[kk][sg_n + 0u], 36);\n\
+                     simdgroup_load(b1, &Bs[kk][sg_n + 8u], 36);\n\
+                     simdgroup_multiply_accumulate(acc[0][0], a0, b0, acc[0][0]);\n\
+                     simdgroup_multiply_accumulate(acc[0][1], a0, b1, acc[0][1]);\n\
+                     simdgroup_multiply_accumulate(acc[1][0], a1, b0, acc[1][0]);\n\
+                     simdgroup_multiply_accumulate(acc[1][1], a1, b1, acc[1][1]);\n\
+                 }}\n\
+                 threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             }}\n\
+             simdgroup_store(acc[0][0], &As[sg_m + 0u][sg_n + 0u], 36);\n\
+             simdgroup_store(acc[0][1], &As[sg_m + 0u][sg_n + 8u], 36);\n\
+             simdgroup_store(acc[1][0], &As[sg_m + 8u][sg_n + 0u], 36);\n\
+             simdgroup_store(acc[1][1], &As[sg_m + 8u][sg_n + 8u], 36);\n\
+             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             for (uint t = tid; t < 1024u; t += 128u) {{\n\
+                 uint lm = t >> 5u;\n\
+                 uint ln = t & 31u;\n\
+                 uint gm = m0 + lm;\n\
+                 uint gn = n0 + ln;\n\
+                 if (gm < p.m && gn < p.n) y[ulong(gm) * ulong(p.y_stride) + p.y_col_offset + gn] = {store_expr};\n\
+             }}\n\
+         }}",
+        spec.weight_enc
+    );
+    [u32::try_from(spec.n.div_ceil(32)).unwrap_or(1).max(1), 1, 1]
 }
