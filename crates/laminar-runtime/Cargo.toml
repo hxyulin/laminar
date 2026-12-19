@@ -13,9 +13,14 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 default = ["vision-cpu", "level-zero", "vulkan"]
+keel = ["dep:keel-ir", "dep:keel-opt", "dep:keel-jit", "dep:keel-codegen"]
 level-zero = []
 vision-cpu = ["level-zero"]
 vulkan = ["dep:ash"]
+
+[[test]]
+name = "keel_jit_tests"
+required-features = ["keel"]
 
 [[test]]
 name = "level_zero_vision_tests"
@@ -40,6 +45,10 @@ required-features = ["level-zero", "vulkan"]
 [dependencies]
 anyhow.workspace = true
 ash = { version = "0.38", default-features = false, features = ["loaded"], optional = true }
+keel-codegen = { git = "https://github.com/hxyulin/keel.git", rev = "5a94b8faa", optional = true }
+keel-ir = { git = "https://github.com/hxyulin/keel.git", rev = "5a94b8faa", optional = true }
+keel-jit = { git = "https://github.com/hxyulin/keel.git", rev = "5a94b8faa", optional = true }
+keel-opt = { git = "https://github.com/hxyulin/keel.git", rev = "5a94b8faa", optional = true }
 laminar-core.workspace = true
 libloading = "0.8"
 serde.workspace = true
