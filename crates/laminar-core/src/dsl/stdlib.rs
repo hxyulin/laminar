@@ -193,7 +193,7 @@ pub const MISTRAL5_KERNEL_NAMES: &[&str] = &[
     "ml5_dsa_indexer_scores_int4",
 ];
 
-/// Canonical names of all 20 unified Muse Glimmer 1.5 (+ DFlash-2) Metal + CUDA kernels.
+/// Canonical names of all 29 unified Muse Glimmer 1.5 (+ DFlash-2) Metal + CUDA kernels.
 pub const MUSE_GLIMMER_KERNEL_NAMES: &[&str] = &[
     "mg_embed_nvfp4",
     "mg_rmsnorm_bf16",
@@ -215,6 +215,15 @@ pub const MUSE_GLIMMER_KERNEL_NAMES: &[&str] = &[
     "mg_dflash_topk_vocab",
     "mg_dflash_selector_score",
     "mg_dflash_pack_taps",
+    "mg_argmax_f32",
+    "mg_gemv_nvfp4_qkvg_bf16",
+    "mg_gemv_nvfp4_gate_up_swiglu_bf16",
+    "mg_quant_act_nvfp4",
+    "mg_gemm_nvfp4_w4a4_bf16",
+    "mg_gemm_nvfp4_w4a4_qkvg_bf16",
+    "mg_gemm_nvfp4_w4a4_gate_up_swiglu_bf16",
+    "mg_lm_head_nvfp4_w4a4_f32",
+    "mg_gemm_nvfp4_gate_up_swiglu_bf16",
 ];
 
 /// Environment variable specifying colon/semicolon-separated directories of external `*.lam`
@@ -749,7 +758,7 @@ mod tests {
     #[test]
     fn muse_glimmer_suite_emits_metal_and_cuda_bundles() {
         let progs = muse_glimmer_suite_programs();
-        assert_eq!(progs.len(), 20);
+        assert_eq!(progs.len(), 29);
 
         let metal_src = emit_metal_bundle(&progs).expect("emit Muse Glimmer Metal bundle");
         let cuda_sm120 = emit_cuda_bundle(&progs, TargetArch::CudaSm120a)
