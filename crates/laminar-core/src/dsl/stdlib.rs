@@ -193,7 +193,7 @@ pub const MISTRAL5_KERNEL_NAMES: &[&str] = &[
     "ml5_dsa_indexer_scores_int4",
 ];
 
-/// Canonical names of all 42 unified Muse Glimmer 1.5 (+ DFlash-2) Metal + CUDA kernels.
+/// Canonical names of all 46 unified Muse Glimmer 1.5 (+ DFlash-2) Metal + CUDA kernels.
 pub const MUSE_GLIMMER_KERNEL_NAMES: &[&str] = &[
     "mg_embed_nvfp4",
     "mg_rmsnorm_bf16",
@@ -237,6 +237,10 @@ pub const MUSE_GLIMMER_KERNEL_NAMES: &[&str] = &[
     "mg_gemm_nvfp4_w4a4_prefill_qkvg_bf16",
     "mg_gemm_nvfp4_w4a4_prefill_gate_up_swiglu_bf16",
     "mg_sample_topkp_dflash_f32",
+    "mg_quant_act_fp8_e4m3",
+    "mg_gemm_nvfp4_w4a8_prefill_bf16",
+    "mg_gemm_nvfp4_w4a8_prefill_qkvg_bf16",
+    "mg_gemm_nvfp4_w4a8_prefill_gate_up_swiglu_bf16",
 ];
 
 /// Environment variable specifying colon/semicolon-separated directories of external `*.lam`
@@ -699,7 +703,7 @@ pub fn mistral5_suite_programs() -> Vec<KernelProgram> {
         .collect()
 }
 
-/// Returns all 20 unified Muse Glimmer 1.5 (+ DFlash-2) Metal + CUDA kernel programs
+/// Returns all 46 unified Muse Glimmer 1.5 (+ DFlash-2) Metal + CUDA kernel programs
 /// from `stdlib/muse_glimmer.lam` in canonical order.
 #[must_use]
 pub fn muse_glimmer_suite_programs() -> Vec<KernelProgram> {
@@ -771,7 +775,7 @@ mod tests {
     #[test]
     fn muse_glimmer_suite_emits_metal_and_cuda_bundles() {
         let progs = muse_glimmer_suite_programs();
-        assert_eq!(progs.len(), 42);
+        assert_eq!(progs.len(), 46);
 
         let metal_src = emit_metal_bundle(&progs).expect("emit Muse Glimmer Metal bundle");
         let cuda_sm120 = emit_cuda_bundle(&progs, TargetArch::CudaSm120a)
