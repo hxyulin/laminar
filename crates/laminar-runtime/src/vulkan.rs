@@ -9,13 +9,13 @@
 //! submission overhead to ~40–80 µs.
 
 use std::{
-    fs,
+    fmt, fs,
     path::PathBuf,
     process::Command,
     ptr, slice,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -226,6 +226,44 @@ fn bytes_to_spirv_words(bytes: &[u8]) -> anyhow::Result<Vec<u32>> {
 // Device Info, Runtime Context, Unified Buffers, Pipelines, & Graph Replay
 // ============================================================================
 
+const DEFAULT_MIN_STORAGE_BUFFER_OFFSET_ALIGNMENT: u64 = 256;
+
+const fn default_min_storage_buffer_offset_alignment() -> u64 {
+    DEFAULT_MIN_STORAGE_BUFFER_OFFSET_ALIGNMENT
+}
+
+/// Validates that a sub-buffer slice `(byte_offset, byte_len)` is non-empty and fits within
+/// `buffer_byte_len` without integer overflow.
+fn validate_buffer_slice_bounds(
+    buffer_byte_len: u64,
+    byte_offset: u64,
+    byte_len: u64,
+) -> anyhow::Result<()> {
+    ensure!(byte_len > 0, "VulkanBufferSlice byte_len must be > 0");
+    let end = byte_offset.checked_add(byte_len).ok_or_else(|| {
+        anyhow::anyhow!("VulkanBufferSlice offset ({byte_offset}) + len ({byte_len}) overflows u64")
+    })?;
+    ensure!(
+        end <= buffer_byte_len,
+        "VulkanBufferSlice [{byte_offset}..{end}) exceeds buffer byte_len ({buffer_byte_len})"
+    );
+    Ok(())
+}
+
+/// Validates that `byte_offset` satisfies the device's `minStorageBufferOffsetAlignment`.
+fn validate_buffer_slice_alignment(
+    byte_offset: u64,
+    min_storage_buffer_offset_alignment: u64,
+) -> anyhow::Result<()> {
+    if min_storage_buffer_offset_alignment > 0 {
+        ensure!(
+            byte_offset.is_multiple_of(min_storage_buffer_offset_alignment),
+            "VulkanBufferSlice byte_offset ({byte_offset}) is not aligned to min_storage_buffer_offset_alignment ({min_storage_buffer_offset_alignment})"
+        );
+    }
+    Ok(())
+}
+
 /// Hardware properties queried from the active Vulkan compute physical device.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[expect(
@@ -247,6 +285,9 @@ pub struct VulkanDeviceInfo {
     pub max_compute_smem_bytes: u32,
     /// Maximum push constant block size in bytes.
     pub max_push_constants_size: u32,
+    /// Minimum required byte alignment for `STORAGE_BUFFER` descriptor offsets (`minStorageBufferOffsetAlignment`).
+    #[serde(default = "default_min_storage_buffer_offset_alignment")]
+    pub min_storage_buffer_offset_alignment: u64,
     /// Reported hardware subgroup width.
     pub subgroup_size: u32,
     /// True when the device supports native FP16 arithmetic (`shaderFloat16`).
@@ -261,6 +302,28 @@ pub struct VulkanDeviceInfo {
     pub timestamp_period_ns: f32,
     /// Selected compute queue family index.
     pub compute_queue_family: u32,
+}
+
+impl Default for VulkanDeviceInfo {
+    fn default() -> Self {
+        Self {
+            device_name: String::new(),
+            vendor_id: 0,
+            device_id: 0,
+            device_type: "other".to_owned(),
+            api_version: (1, 3, 0),
+            max_compute_smem_bytes: 16_384,
+            max_push_constants_size: 128,
+            min_storage_buffer_offset_alignment: DEFAULT_MIN_STORAGE_BUFFER_OFFSET_ALIGNMENT,
+            subgroup_size: 32,
+            supports_fp16: false,
+            supports_16bit_storage: false,
+            supports_subgroup_size_control: false,
+            unified_memory: false,
+            timestamp_period_ns: 1.0,
+            compute_queue_family: 0,
+        }
+    }
 }
 
 struct VulkanContextInner {
@@ -559,6 +622,7 @@ impl VulkanRuntime {
             api_version,
             max_compute_smem_bytes: props.limits.max_compute_shared_memory_size,
             max_push_constants_size: props.limits.max_push_constants_size,
+            min_storage_buffer_offset_alignment: props.limits.min_storage_buffer_offset_alignment,
             subgroup_size,
             supports_fp16,
             supports_16bit_storage,
@@ -911,8 +975,21 @@ impl VulkanRuntime {
         push_constants: &[u8],
         workgroups: [u32; 3],
     ) -> anyhow::Result<()> {
+        let slices: Vec<VulkanBufferSlice<'_>> =
+            buffers.iter().map(|b| b.as_slice_full()).collect();
+        self.dispatch_slices_sync(pipeline, &slices, push_constants, workgroups)
+    }
+
+    /// Executes a single compute dispatch synchronously using sub-buffer byte-offset slices.
+    pub fn dispatch_slices_sync(
+        &self,
+        pipeline: &VulkanPipeline,
+        slices: &[VulkanBufferSlice<'_>],
+        push_constants: &[u8],
+        workgroups: [u32; 3],
+    ) -> anyhow::Result<()> {
         let mut builder = self.begin_graph(false)?;
-        builder.add_dispatch(pipeline, buffers, push_constants, workgroups, false)?;
+        builder.add_dispatch_slices(pipeline, slices, push_constants, workgroups, false)?;
         let graph = builder.build()?;
         graph.replay()
     }
@@ -942,11 +1019,58 @@ pub struct VulkanBuffer {
 // SAFETY: Host-coherent persistently mapped Vulkan memory may be moved between threads.
 unsafe impl Send for VulkanBuffer {}
 
+/// Borrowed byte-offset sub-range of a [`VulkanBuffer`] for zero-copy arena descriptor binding.
+#[derive(Clone, Copy)]
+pub struct VulkanBufferSlice<'a> {
+    /// Backing storage buffer.
+    pub buffer: &'a VulkanBuffer,
+    /// Byte offset from the start of `buffer` (must satisfy `minStorageBufferOffsetAlignment`).
+    pub byte_offset: u64,
+    /// Length of the bound range in bytes (`> 0`).
+    pub byte_len: u64,
+}
+
+impl fmt::Debug for VulkanBufferSlice<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VulkanBufferSlice")
+            .field("byte_offset", &self.byte_offset)
+            .field("byte_len", &self.byte_len)
+            .field("buffer_byte_len", &self.buffer.byte_len())
+            .finish()
+    }
+}
+
 impl VulkanBuffer {
     /// Buffer length in bytes.
     #[must_use]
     pub const fn byte_len(&self) -> usize {
         self.byte_len
+    }
+
+    /// Underlying Vulkan `VkBuffer` handle.
+    #[must_use]
+    pub const fn raw_buffer(&self) -> vk::Buffer {
+        self.buffer
+    }
+
+    /// Returns a [`VulkanBufferSlice`] spanning the entire buffer (`offset = 0`, `len = byte_len`).
+    #[must_use]
+    pub const fn as_slice_full(&self) -> VulkanBufferSlice<'_> {
+        VulkanBufferSlice {
+            buffer: self,
+            byte_offset: 0,
+            byte_len: self.byte_len as u64,
+        }
+    }
+
+    /// Returns a bounds-checked [`VulkanBufferSlice`] for `[byte_offset .. byte_offset + byte_len)`.
+    pub fn slice(&self, byte_offset: u64, byte_len: u64) -> anyhow::Result<VulkanBufferSlice<'_>> {
+        validate_buffer_slice_bounds(self.byte_len as u64, byte_offset, byte_len)?;
+        Ok(VulkanBufferSlice {
+            buffer: self,
+            byte_offset,
+            byte_len,
+        })
     }
 
     /// Zero-copy read slice of raw bytes directly in unified memory.
@@ -1061,7 +1185,7 @@ struct RecordedDispatch {
     set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
-    buffers: Vec<(vk::Buffer, vk::DeviceSize)>,
+    buffers: Vec<(vk::Buffer, vk::DeviceSize, vk::DeviceSize)>,
     push_constants: Vec<u8>,
     workgroups: [u32; 3],
     barrier_after: bool,
@@ -1075,7 +1199,7 @@ pub struct VulkanGraphBuilder {
 }
 
 impl VulkanGraphBuilder {
-    /// Appends a compute dispatch to the command buffer.
+    /// Appends a compute dispatch binding full [`VulkanBuffer`] ranges to the command buffer.
     ///
     /// Set `barrier_after = true` when subsequent dispatches read outputs written by this step.
     /// Set `barrier_after = false` for independent parallel branches (e.g. FPN lateral + upsample
@@ -1088,11 +1212,28 @@ impl VulkanGraphBuilder {
         workgroups: [u32; 3],
         barrier_after: bool,
     ) -> anyhow::Result<&mut Self> {
+        let slices: Vec<VulkanBufferSlice<'_>> =
+            buffers.iter().map(|b| b.as_slice_full()).collect();
+        self.add_dispatch_slices(pipeline, &slices, push_constants, workgroups, barrier_after)?;
+        Ok(self)
+    }
+
+    /// Appends a compute dispatch binding sub-buffer [`VulkanBufferSlice`] byte ranges to the
+    /// command buffer, validating descriptor count, push-constant size, slice bounds, and device
+    /// `minStorageBufferOffsetAlignment`.
+    pub fn add_dispatch_slices(
+        &mut self,
+        pipeline: &VulkanPipeline,
+        slices: &[VulkanBufferSlice<'_>],
+        push_constants: &[u8],
+        workgroups: [u32; 3],
+        barrier_after: bool,
+    ) -> anyhow::Result<()> {
         ensure!(
-            buffers.len() == pipeline.num_bindings as usize,
+            slices.len() == pipeline.num_bindings as usize,
             "pipeline expects {} buffer bindings, got {}",
             pipeline.num_bindings,
-            buffers.len()
+            slices.len()
         );
         ensure!(
             push_constants.len() == pipeline.push_constant_bytes as usize,
@@ -1100,19 +1241,25 @@ impl VulkanGraphBuilder {
             pipeline.push_constant_bytes,
             push_constants.len()
         );
+        let min_align = self.ctx.info.min_storage_buffer_offset_alignment;
+        let mut bound = Vec::with_capacity(slices.len());
+        for (idx, s) in slices.iter().enumerate() {
+            validate_buffer_slice_bounds(s.buffer.byte_len() as u64, s.byte_offset, s.byte_len)
+                .with_context(|| format!("invalid buffer slice at binding {idx}"))?;
+            validate_buffer_slice_alignment(s.byte_offset, min_align)
+                .with_context(|| format!("misaligned buffer slice at binding {idx}"))?;
+            bound.push((s.buffer.raw_buffer(), s.byte_offset, s.byte_len));
+        }
         self.steps.push(RecordedDispatch {
             set_layout: pipeline.set_layout,
             pipeline_layout: pipeline.pipeline_layout,
             pipeline: pipeline.pipeline,
-            buffers: buffers
-                .iter()
-                .map(|b| (b.buffer, b.byte_len as vk::DeviceSize))
-                .collect(),
+            buffers: bound,
             push_constants: push_constants.to_vec(),
             workgroups,
             barrier_after,
         });
-        Ok(self)
+        Ok(())
     }
 
     /// Finalizes and records the primary reusable `VkCommandBuffer`, descriptor sets, fence,
@@ -1168,10 +1315,10 @@ impl VulkanGraphBuilder {
             let buf_infos: Vec<vk::DescriptorBufferInfo> = step
                 .buffers
                 .iter()
-                .map(|&(buffer, range)| {
+                .map(|&(buffer, offset, range)| {
                     vk::DescriptorBufferInfo::default()
                         .buffer(buffer)
-                        .offset(0)
+                        .offset(offset)
                         .range(range)
                 })
                 .collect();
@@ -1379,6 +1526,7 @@ impl VulkanGraphBuilder {
             fence,
             query_pool,
             dispatch_count: self.steps.len(),
+            in_flight: AtomicBool::new(false),
         })
     }
 }
@@ -1391,6 +1539,7 @@ pub struct VulkanGraph {
     fence: vk::Fence,
     query_pool: Option<vk::QueryPool>,
     dispatch_count: usize,
+    in_flight: AtomicBool,
 }
 
 impl VulkanGraph {
@@ -1414,10 +1563,12 @@ impl VulkanGraph {
                 .device
                 .queue_submit(self.ctx.queue, &[submit], self.fence)
                 .context("vkQueueSubmit failed")?;
+            self.in_flight.store(true, Ordering::Release);
             self.ctx
                 .device
                 .wait_for_fences(&[self.fence], true, u64::MAX)
                 .context("vkWaitForFences failed")?;
+            self.in_flight.store(false, Ordering::Release);
         }
         Ok(())
     }
@@ -1448,8 +1599,19 @@ impl VulkanGraph {
 impl Drop for VulkanGraph {
     fn drop(&mut self) {
         // SAFETY: Graph owns its fence, command buffer, query pool, and descriptor pool.
+        // Only synchronize if a submission is still marked in-flight (e.g. wait_for_fences failed);
+        // normal `replay()` calls already wait on `self.fence` before returning so dropping a
+        // completed or never-submitted graph never stalls unrelated GPU work with `device_wait_idle`.
         unsafe {
-            let _ = self.ctx.device.device_wait_idle();
+            if self.in_flight.load(Ordering::Acquire)
+                && self
+                    .ctx
+                    .device
+                    .wait_for_fences(&[self.fence], true, u64::MAX)
+                    .is_err()
+            {
+                let _ = self.ctx.device.device_wait_idle();
+            }
             self.ctx.device.destroy_fence(self.fence, None);
             if let Some(qp) = self.query_pool {
                 self.ctx.device.destroy_query_pool(qp, None);
@@ -1483,5 +1645,76 @@ mod tests {
     fn availability_probe_does_not_panic() {
         // Should cleanly return true (when Vulkan GPU + loader present) or false (e.g. macOS without MoltenVK).
         let _avail = VulkanRuntime::is_available();
+    }
+
+    #[test]
+    fn buffer_slice_bounds_validation_checks_zero_oob_and_overflow() {
+        // Full range and sub-ranges within bounds succeed.
+        validate_buffer_slice_bounds(1024, 0, 1024).expect("full buffer slice valid");
+        validate_buffer_slice_bounds(1024, 256, 512).expect("middle slice valid");
+        validate_buffer_slice_bounds(1024, 768, 256).expect("tail slice valid");
+
+        // Zero-length slice must be rejected.
+        let err = validate_buffer_slice_bounds(1024, 0, 0).expect_err("zero len must fail");
+        assert!(err.to_string().contains("byte_len"));
+
+        // Out-of-bounds slice must be rejected.
+        let err = validate_buffer_slice_bounds(1024, 768, 257).expect_err("oob must fail");
+        assert!(err.to_string().contains("exceeds"));
+
+        // Offset + len u64 overflow must be rejected.
+        let err = validate_buffer_slice_bounds(1024, u64::MAX - 8, 16)
+            .expect_err("u64 overflow must fail");
+        assert!(err.to_string().contains("overflows"));
+    }
+
+    #[test]
+    fn buffer_slice_alignment_validation_enforces_device_limit() {
+        // Aligned offsets pass.
+        validate_buffer_slice_alignment(0, 256).expect("0 aligned to 256");
+        validate_buffer_slice_alignment(256, 256).expect("256 aligned to 256");
+        validate_buffer_slice_alignment(512, 64).expect("512 aligned to 64");
+
+        // Zero alignment (unconstrained) allows any offset.
+        validate_buffer_slice_alignment(13, 0).expect("0 alignment skips check");
+        validate_buffer_slice_alignment(13, 1).expect("1 alignment allows any offset");
+
+        // Misaligned offsets fail with descriptive error.
+        let err = validate_buffer_slice_alignment(128, 256).expect_err("128 not aligned to 256");
+        assert!(
+            err.to_string()
+                .contains("min_storage_buffer_offset_alignment")
+        );
+        let err = validate_buffer_slice_alignment(4, 16).expect_err("4 not aligned to 16");
+        assert!(err.to_string().contains("16"));
+    }
+
+    #[test]
+    fn vulkan_device_info_defaults_and_serde_backcompat() {
+        let info = VulkanDeviceInfo::default();
+        assert_eq!(info.api_version, (1, 3, 0));
+        assert_eq!(info.max_compute_smem_bytes, 16_384);
+        assert_eq!(info.max_push_constants_size, 128);
+        assert_eq!(info.min_storage_buffer_offset_alignment, 256);
+        assert_eq!(info.subgroup_size, 32);
+        assert!(!info.supports_fp16);
+        assert!(!info.unified_memory);
+
+        // Round-trip serialization preserves min_storage_buffer_offset_alignment.
+        let mut custom = info.clone();
+        custom.min_storage_buffer_offset_alignment = 64;
+        let json = serde_json::to_string(&custom).expect("serialize VulkanDeviceInfo");
+        let parsed: VulkanDeviceInfo =
+            serde_json::from_str(&json).expect("deserialize VulkanDeviceInfo");
+        assert_eq!(parsed.min_storage_buffer_offset_alignment, 64);
+
+        // Legacy JSON missing `min_storage_buffer_offset_alignment` defaults cleanly to 256.
+        let mut obj: serde_json::Value = serde_json::from_str(&json).expect("parse json value");
+        obj.as_object_mut()
+            .expect("json object")
+            .remove("min_storage_buffer_offset_alignment");
+        let legacy: VulkanDeviceInfo =
+            serde_json::from_value(obj).expect("deserialize legacy VulkanDeviceInfo");
+        assert_eq!(legacy.min_storage_buffer_offset_alignment, 256);
     }
 }

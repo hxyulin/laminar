@@ -111,7 +111,7 @@ pub use vision_session_l0::{
 };
 #[cfg(feature = "vulkan")]
 pub use vulkan::{
-    VulkanBuffer, VulkanDeviceInfo, VulkanGraph, VulkanGraphBuilder, VulkanPipeline, VulkanRuntime,
-    compile_glsl_cached, compile_glsl_to_spirv, find_glslang_validator, find_glslc, find_spirv_val,
-    validate_spirv,
+    VulkanBuffer, VulkanBufferSlice, VulkanDeviceInfo, VulkanGraph, VulkanGraphBuilder,
+    VulkanPipeline, VulkanRuntime, compile_glsl_cached, compile_glsl_to_spirv,
+    find_glslang_validator, find_glslc, find_spirv_val, validate_spirv,
 };
