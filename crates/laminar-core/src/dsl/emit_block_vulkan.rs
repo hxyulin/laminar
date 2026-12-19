@@ -109,11 +109,222 @@ float silu_f32(float x) {
 }
 ";
 
+#[derive(Default)]
+struct VulkanSubgroupNeeds {
+    basic: bool,
+    shuffle: bool,
+    arithmetic: bool,
+}
+
+fn scan_vk_block_stmts(stmts: &[BlockStmt], needs: &mut VulkanSubgroupNeeds) {
+    for stmt in stmts {
+        match stmt {
+            BlockStmt::Let { expr, .. }
+            | BlockStmt::Assign { expr, .. }
+            | BlockStmt::UniformEarlyReturn { cond: expr } => scan_vk_expr(expr, needs),
+            BlockStmt::BlockReduce { value, .. } => {
+                needs.basic = true;
+                needs.arithmetic = true;
+                scan_vk_expr(value, needs);
+            }
+            BlockStmt::Store { index, value, .. } => {
+                scan_vk_expr(index, needs);
+                scan_vk_expr(value, needs);
+            }
+            BlockStmt::VecStore(vs) => {
+                scan_vk_expr(&vs.index, needs);
+                if let Some(v) = &vs.value {
+                    scan_vk_expr(v, needs);
+                }
+            }
+            BlockStmt::UniformIf {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                scan_vk_expr(cond, needs);
+                scan_vk_block_stmts(then_body, needs);
+                scan_vk_block_stmts(else_body, needs);
+            }
+            BlockStmt::UniformFor {
+                start,
+                end,
+                step,
+                body,
+                ..
+            } => {
+                scan_vk_expr(start, needs);
+                scan_vk_expr(end, needs);
+                if let ForStep::Add(s) = step {
+                    scan_vk_expr(s, needs);
+                }
+                scan_vk_block_stmts(body, needs);
+            }
+            BlockStmt::LanePredicated { cond, body } => {
+                scan_vk_expr(cond, needs);
+                scan_vk_lane_stmts(body, needs);
+            }
+            BlockStmt::LaneIf {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                scan_vk_expr(cond, needs);
+                scan_vk_lane_stmts(then_body, needs);
+                scan_vk_lane_stmts(else_body, needs);
+            }
+            BlockStmt::LaneFor {
+                start,
+                end,
+                step,
+                body,
+                ..
+            } => {
+                scan_vk_expr(start, needs);
+                scan_vk_expr(end, needs);
+                if let ForStep::Add(s) = step {
+                    scan_vk_expr(s, needs);
+                }
+                scan_vk_lane_stmts(body, needs);
+            }
+            BlockStmt::AsyncCopy(AsyncCopyOp::Copy {
+                dst_index,
+                src_index,
+                ..
+            }) => {
+                scan_vk_expr(dst_index, needs);
+                scan_vk_expr(src_index, needs);
+            }
+            BlockStmt::MmaTile(mma) => {
+                scan_vk_block_stmts(&mma.fast_body, needs);
+                if let MmaTailGuard::UniformGuarded {
+                    guard_cond,
+                    tail_fallback,
+                } = &mma.tail_guard
+                {
+                    scan_vk_expr(guard_cond, needs);
+                    scan_vk_block_stmts(tail_fallback, needs);
+                }
+            }
+            BlockStmt::LocalArray { .. }
+            | BlockStmt::Sync(_)
+            | BlockStmt::AsyncCopy(AsyncCopyOp::CommitGroup | AsyncCopyOp::WaitGroup { .. })
+            | BlockStmt::Pdl(_)
+            | BlockStmt::Comment(_) => {}
+        }
+    }
+}
+
+fn scan_vk_lane_stmts(stmts: &[LaneStmt], needs: &mut VulkanSubgroupNeeds) {
+    for stmt in stmts {
+        match stmt {
+            LaneStmt::Let { expr, .. } | LaneStmt::Assign { expr, .. } => {
+                scan_vk_expr(expr, needs);
+            }
+            LaneStmt::Store { index, value, .. } => {
+                scan_vk_expr(index, needs);
+                scan_vk_expr(value, needs);
+            }
+            LaneStmt::VecStore(vs) => {
+                scan_vk_expr(&vs.index, needs);
+                if let Some(v) = &vs.value {
+                    scan_vk_expr(v, needs);
+                }
+            }
+            LaneStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                scan_vk_expr(cond, needs);
+                scan_vk_lane_stmts(then_body, needs);
+                scan_vk_lane_stmts(else_body, needs);
+            }
+            LaneStmt::For {
+                start,
+                end,
+                step,
+                body,
+                ..
+            } => {
+                scan_vk_expr(start, needs);
+                scan_vk_expr(end, needs);
+                if let ForStep::Add(s) = step {
+                    scan_vk_expr(s, needs);
+                }
+                scan_vk_lane_stmts(body, needs);
+            }
+            LaneStmt::LocalArray { .. } | LaneStmt::Comment(_) => {}
+        }
+    }
+}
+
+fn scan_vk_expr(expr: &BlockExpr, needs: &mut VulkanSubgroupNeeds) {
+    match expr {
+        BlockExpr::Builtin(BlockBuiltin::WarpId | BlockBuiltin::LaneId) => {
+            needs.basic = true;
+        }
+        BlockExpr::WarpShuffleXor { value, mask } => {
+            needs.basic = true;
+            needs.shuffle = true;
+            scan_vk_expr(value, needs);
+            scan_vk_expr(mask, needs);
+        }
+        BlockExpr::WarpReduce { value, .. } => {
+            needs.basic = true;
+            needs.arithmetic = true;
+            scan_vk_expr(value, needs);
+        }
+        BlockExpr::Cast { expr, .. }
+        | BlockExpr::CodecConvert { expr, .. }
+        | BlockExpr::Unary { expr, .. } => scan_vk_expr(expr, needs),
+        BlockExpr::Binary { lhs, rhs, .. } => {
+            scan_vk_expr(lhs, needs);
+            scan_vk_expr(rhs, needs);
+        }
+        BlockExpr::Fma { a, b, c } => {
+            scan_vk_expr(a, needs);
+            scan_vk_expr(b, needs);
+            scan_vk_expr(c, needs);
+        }
+        BlockExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            scan_vk_expr(cond, needs);
+            scan_vk_expr(then_val, needs);
+            scan_vk_expr(else_val, needs);
+        }
+        BlockExpr::Load { index, .. } => scan_vk_expr(index, needs),
+        BlockExpr::VecLoad(vl) => scan_vk_expr(&vl.index, needs),
+        BlockExpr::QuantRead(q) => {
+            scan_vk_expr(&q.data_base, needs);
+            scan_vk_expr(&q.scale_base, needs);
+            scan_vk_expr(&q.block_index, needs);
+            scan_vk_expr(&q.n_blocks, needs);
+            scan_vk_expr(&q.elem_in_block, needs);
+            if let Some(o) = &q.outer_scale {
+                scan_vk_expr(o, needs);
+            }
+        }
+        BlockExpr::IntLit(..)
+        | BlockExpr::UIntLit(..)
+        | BlockExpr::FloatLit(..)
+        | BlockExpr::BoolLit(_)
+        | BlockExpr::Var(_)
+        | BlockExpr::Builtin(_) => {}
+    }
+}
+
 /// Emits a verified [`BlockKernel`] as a complete standalone Vulkan 1.3 GLSL 4.60 compute
 /// shader into `out`.
 ///
 /// Returns `kernel.launch.default_grid`.
 pub fn emit_block_kernel_vulkan(out: &mut String, kernel: &BlockKernel) -> [u32; 3] {
+    let mut sg_needs = VulkanSubgroupNeeds::default();
+    scan_vk_block_stmts(&kernel.body, &mut sg_needs);
+
     let _ = writeln!(out, "#version 460");
     let _ = writeln!(out, "#extension GL_EXT_shader_16bit_storage : require");
     let _ = writeln!(
@@ -125,6 +336,18 @@ pub fn emit_block_kernel_vulkan(out: &mut String, kernel: &BlockKernel) -> [u32;
         out,
         "#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require"
     );
+    if sg_needs.basic {
+        let _ = writeln!(out, "#extension GL_KHR_shader_subgroup_basic : require");
+    }
+    if sg_needs.shuffle {
+        let _ = writeln!(out, "#extension GL_KHR_shader_subgroup_shuffle : require");
+    }
+    if sg_needs.arithmetic {
+        let _ = writeln!(
+            out,
+            "#extension GL_KHR_shader_subgroup_arithmetic : require"
+        );
+    }
     let _ = writeln!(
         out,
         "// Lowered via Laminar BlockIr (4-pass verified) — {}",
@@ -191,6 +414,8 @@ pub fn emit_block_kernel_vulkan(out: &mut String, kernel: &BlockKernel) -> [u32;
         buf_elem_tys,
         var_types,
         reduce_id: 0,
+        block_x: lx,
+        use_subgroups: sg_needs.basic,
     };
     ctx.emit_block_stmts(out, &kernel.body, 1);
     let _ = writeln!(out, "}}");
@@ -203,6 +428,8 @@ struct VulkanPrinter {
     buf_elem_tys: BTreeMap<String, ScalarType>,
     var_types: BTreeMap<String, ScalarType>,
     reduce_id: usize,
+    block_x: u32,
+    use_subgroups: bool,
 }
 
 impl VulkanPrinter {
@@ -369,33 +596,33 @@ impl VulkanPrinter {
                     let val = self.emit_expr(value);
                     let rid = self.reduce_id;
                     self.reduce_id += 1;
-                    let half = (*width).max(2) / 2;
-                    let comb = match op {
-                        BlockReduceOp::Sum => {
-                            format!(
-                                "{sscr}[gl_LocalInvocationID.x] += {sscr}[gl_LocalInvocationID.x + _rs_{rid}];"
-                            )
-                        }
-                        BlockReduceOp::Max => format!(
-                            "{sscr}[gl_LocalInvocationID.x] = max({sscr}[gl_LocalInvocationID.x], {sscr}[gl_LocalInvocationID.x + _rs_{rid}]);"
-                        ),
-                        BlockReduceOp::Min => format!(
-                            "{sscr}[gl_LocalInvocationID.x] = min({sscr}[gl_LocalInvocationID.x], {sscr}[gl_LocalInvocationID.x + _rs_{rid}]);"
-                        ),
+                    let (sg_fn, identity) = match op {
+                        BlockReduceOp::Sum => ("subgroupAdd", "0.0"),
+                        BlockReduceOp::Max => ("subgroupMax", "-3.402823466e38"),
+                        BlockReduceOp::Min => ("subgroupMin", "3.402823466e38"),
                     };
-                    let _ = writeln!(out, "{pad}{sscr}[gl_LocalInvocationID.x] = {val};");
+                    let lane_val = if *width >= self.block_x {
+                        val
+                    } else {
+                        format!("((gl_LocalInvocationID.x < {width}u) ? ({val}) : {identity})")
+                    };
+                    let comb = match op {
+                        BlockReduceOp::Sum => format!("{sdst} += {sscr}[_rs_{rid}];"),
+                        BlockReduceOp::Max => format!("{sdst} = max({sdst}, {sscr}[_rs_{rid}]);"),
+                        BlockReduceOp::Min => format!("{sdst} = min({sdst}, {sscr}[_rs_{rid}]);"),
+                    };
+                    // 2-level subgroup + SMEM reduction (cuts barriers from log2(W)+1 to 1-2).
+                    let _ = writeln!(out, "{pad}float _sg_{rid} = {sg_fn}({lane_val});");
+                    let _ = writeln!(
+                        out,
+                        "{pad}if (gl_SubgroupInvocationID == 0u) {sscr}[gl_SubgroupID] = _sg_{rid};"
+                    );
                     let _ = writeln!(out, "{pad}memoryBarrierShared(); barrier();");
+                    let _ = writeln!(out, "{pad}float {sdst} = {identity};");
                     let _ = writeln!(
                         out,
-                        "{pad}for (uint _rs_{rid} = {half}u; _rs_{rid} > 0u; _rs_{rid} >>= 1u) {{"
+                        "{pad}for (uint _rs_{rid} = 0u; _rs_{rid} < gl_NumSubgroups; ++_rs_{rid}) {{ {comb} }}"
                     );
-                    let _ = writeln!(
-                        out,
-                        "{pad}    if (gl_LocalInvocationID.x < _rs_{rid}) {{ {comb} }}"
-                    );
-                    let _ = writeln!(out, "{pad}    memoryBarrierShared(); barrier();");
-                    let _ = writeln!(out, "{pad}}}");
-                    let _ = writeln!(out, "{pad}float {sdst} = {sscr}[0];");
                     if *trailing_barrier {
                         let _ = writeln!(out, "{pad}memoryBarrierShared(); barrier();");
                     }
@@ -553,7 +780,39 @@ impl VulkanPrinter {
             .value
             .as_ref()
             .map_or_else(|| "0".to_owned(), |v| self.emit_expr(v));
-        let _ = writeln!(out, "{pad}{sbuf}[uint({idx})] = {val};");
+        let actual = self
+            .buf_elem_tys
+            .get(&vs.buf)
+            .copied()
+            .unwrap_or(vs.elem_ty);
+        if matches!(vs.lanes, 2 | 4) {
+            let comps: &[&str] = if vs.lanes == 2 {
+                &["x", "y"]
+            } else {
+                &["x", "y", "z", "w"]
+            };
+            let vty = glsl_vec_type(vs.elem_ty, vs.lanes);
+            let _ = writeln!(out, "{pad}{{");
+            let _ = writeln!(out, "{pad}    uint _vb = uint({idx});");
+            let _ = writeln!(out, "{pad}    {vty} _vv = {val};");
+            for (i, comp) in comps.iter().enumerate() {
+                let elem_expr = format!("_vv.{comp}");
+                let cast_elem = match actual {
+                    ScalarType::U8 => format!("uint8_t({elem_expr})"),
+                    ScalarType::I8 => format!("int8_t({elem_expr})"),
+                    ScalarType::U16 | ScalarType::Bf16 | ScalarType::F16 => {
+                        format!("uint16_t({elem_expr})")
+                    }
+                    ScalarType::I32 => format!("int({elem_expr})"),
+                    ScalarType::U32 => format!("uint({elem_expr})"),
+                    _ => elem_expr,
+                };
+                let _ = writeln!(out, "{pad}    {sbuf}[_vb + {i}u] = {cast_elem};");
+            }
+            let _ = writeln!(out, "{pad}}}");
+        } else {
+            let _ = writeln!(out, "{pad}{sbuf}[uint({idx})] = {val};");
+        }
     }
 
     fn emit_store_value(&self, buf: &str, elem_ty: ScalarType, value: &BlockExpr) -> String {
@@ -605,8 +864,18 @@ impl VulkanPrinter {
                 BlockBuiltin::ThreadIdxZ => "gl_LocalInvocationID.z".to_owned(),
                 BlockBuiltin::BlockDimX => "gl_WorkGroupSize.x".to_owned(),
                 BlockBuiltin::GridDimX => "gl_NumWorkGroups.x".to_owned(),
-                BlockBuiltin::WarpId => "(gl_LocalInvocationID.x >> 5u)".to_owned(),
-                BlockBuiltin::LaneId => "(gl_LocalInvocationID.x & 31u)".to_owned(),
+                BlockBuiltin::WarpId => if self.use_subgroups {
+                    "gl_SubgroupID"
+                } else {
+                    "(gl_LocalInvocationID.x >> 5u)"
+                }
+                .to_owned(),
+                BlockBuiltin::LaneId => if self.use_subgroups {
+                    "gl_SubgroupInvocationID"
+                } else {
+                    "(gl_LocalInvocationID.x & 31u)"
+                }
+                .to_owned(),
             },
             BlockExpr::Cast { expr, to } => {
                 let x = self.emit_expr(expr);
@@ -700,11 +969,40 @@ impl VulkanPrinter {
             }
             BlockExpr::VecLoad(vl) => {
                 let sbuf = glsl_safe_ident(&vl.buf);
-                format!("{sbuf}[uint({})]", self.emit_expr(&vl.index))
+                let idx = self.emit_expr(&vl.index);
+                if matches!(vl.lanes, 2 | 4) {
+                    let vty = glsl_vec_type(vl.elem_ty, vl.lanes);
+                    let elem_cast = |e: String| match vl.elem_ty {
+                        ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64 => {
+                            format!("uint({e})")
+                        }
+                        ScalarType::I8 | ScalarType::I16 | ScalarType::I32 | ScalarType::I64 => {
+                            format!("int({e})")
+                        }
+                        ScalarType::F32 | ScalarType::F64 => format!("float({e})"),
+                        _ => e,
+                    };
+                    let elems: Vec<String> = (0..vl.lanes)
+                        .map(|i| elem_cast(format!("{sbuf}[uint({idx}) + {i}u]")))
+                        .collect();
+                    format!("{vty}({})", elems.join(", "))
+                } else {
+                    format!("{sbuf}[uint({idx})]")
+                }
             }
             BlockExpr::QuantRead(q) => self.emit_quant_read(q),
-            BlockExpr::WarpShuffleXor { value, .. } | BlockExpr::WarpReduce { value, .. } => {
-                self.emit_expr(value)
+            BlockExpr::WarpShuffleXor { value, mask } => format!(
+                "subgroupShuffleXor({}, uint({}))",
+                self.emit_expr(value),
+                self.emit_expr(mask)
+            ),
+            BlockExpr::WarpReduce { op, value } => {
+                let fn_name = match op {
+                    BlockReduceOp::Sum => "subgroupAdd",
+                    BlockReduceOp::Max => "subgroupMax",
+                    BlockReduceOp::Min => "subgroupMin",
+                };
+                format!("{fn_name}({})", self.emit_expr(value))
             }
         }
     }
@@ -760,6 +1058,7 @@ fn glsl_safe_ident(name: &str) -> String {
         "shared" => "shared_buf".to_owned(),
         "buffer" => "buf_data".to_owned(),
         "sample" => "sample_buf".to_owned(),
+        "active" => "active_v".to_owned(),
         other => other.replace("__", "_t_"),
     }
 }
@@ -793,10 +1092,22 @@ const fn glsl_scalar_type(ty: ScalarType) -> &'static str {
     }
 }
 
+const fn glsl_vec_type(elem: ScalarType, lanes: u8) -> &'static str {
+    match (elem, lanes) {
+        (ScalarType::F32 | ScalarType::F64, 2) => "vec2",
+        (ScalarType::F32 | ScalarType::F64, 4) => "vec4",
+        (ScalarType::I8 | ScalarType::I16 | ScalarType::I32 | ScalarType::I64, 2) => "ivec2",
+        (ScalarType::I8 | ScalarType::I16 | ScalarType::I32 | ScalarType::I64, 4) => "ivec4",
+        (ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64, 2) => "uvec2",
+        (ScalarType::U8 | ScalarType::U16 | ScalarType::U32 | ScalarType::U64, 4) => "uvec4",
+        _ => glsl_scalar_type(elem),
+    }
+}
+
 const fn glsl_block_type(ty: BlockType) -> &'static str {
     match ty {
         BlockType::Scalar(s) | BlockType::Array { elem: s, .. } => glsl_scalar_type(s),
-        BlockType::Vector { elem, .. } => glsl_scalar_type(elem),
+        BlockType::Vector { elem, lanes } => glsl_vec_type(elem, lanes),
     }
 }
 

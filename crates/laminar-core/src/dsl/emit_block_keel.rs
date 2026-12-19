@@ -135,6 +135,8 @@ struct HelperNeeds {
     cosf: bool,
     powf: bool,
     f32_to_bf16: bool,
+    f16_to_f32: bool,
+    f32_to_f16: bool,
     e4m3_to_f32: bool,
     f32_to_e4m3: bool,
     e2m1_lut: bool,
@@ -200,6 +202,12 @@ pub fn emit_block_kernel_keel(kernel: &BlockKernel, report: &BlockPassReport) ->
     if needs.f32_to_bf16 {
         emit_helper_f32_to_bf16(&mut module);
     }
+    if needs.f16_to_f32 {
+        emit_helper_f16_to_f32(&mut module);
+    }
+    if needs.f32_to_f16 {
+        emit_helper_f32_to_f16(&mut module);
+    }
     if needs.e4m3_to_f32 {
         emit_helper_e4m3_to_f32(&mut module);
     }
@@ -212,6 +220,7 @@ pub fn emit_block_kernel_keel(kernel: &BlockKernel, report: &BlockPassReport) ->
 
     let mut emitter = KeelFuncEmitter::new(kernel, report);
     emitter.emit_function(&mut module);
+    emit_grid_loop_thunk(&mut module, kernel);
     module
 }
 
@@ -228,12 +237,16 @@ struct KeelFuncEmitter<'a> {
     buffers: BTreeMap<String, (usize, ScalarType)>,
     /// Scalar ABI param value IDs and their scalar/Keel types.
     scalars: BTreeMap<String, (usize, ScalarType, KTy)>,
-    /// Implicit grid coordinate parameter value IDs (`bx`, `by`, `grid_x`).
+    /// Implicit grid coordinate parameter value IDs (`bx`, `by`, `bz`, `grid_x`).
     param_bx: usize,
     param_by: usize,
+    param_bz: usize,
     param_grid_x: usize,
     /// Current `tid` SSA value (`i32`) when inside a per-lane SPMD phase loop.
     cur_tid: Option<usize>,
+    /// Precomputed warp-op results for the current barrier-split statement:
+    /// maps AST node pointer -> `(slot_id, result_ty, indexed_by_warp)`.
+    warp_precomputed: BTreeMap<usize, (usize, KTy, bool)>,
     /// Basic block buffers: `(header_line, inst_lines)`.
     blocks: Vec<(String, Vec<String>)>,
     cur_block: usize,
@@ -254,8 +267,10 @@ impl<'a> KeelFuncEmitter<'a> {
             scalars: BTreeMap::new(),
             param_bx: 0,
             param_by: 0,
+            param_bz: 0,
             param_grid_x: 0,
             cur_tid: None,
+            warp_precomputed: BTreeMap::new(),
             blocks: Vec::new(),
             cur_block: 0,
             terminated: false,
@@ -338,11 +353,13 @@ impl<'a> KeelFuncEmitter<'a> {
         }
         self.param_bx = self.fresh_val();
         self.param_by = self.fresh_val();
+        self.param_bz = self.fresh_val();
         self.param_grid_x = self.fresh_val();
-        sig_tys.extend([KTy::I32, KTy::I32, KTy::I32]);
+        sig_tys.extend([KTy::I32, KTy::I32, KTy::I32, KTy::I32]);
         entry_params.extend([
             (self.param_bx, KTy::I32),
             (self.param_by, KTy::I32),
+            (self.param_bz, KTy::I32),
             (self.param_grid_x, KTy::I32),
         ]);
 
@@ -590,9 +607,13 @@ impl<'a> KeelFuncEmitter<'a> {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "Lowers CTA-uniform control flow, early returns, loops, and BlockReduce into Keel SSA basic blocks."
+        reason = "Lowers CTA-uniform control flow, early returns, loops, warp ops, and BlockReduce into Keel SSA basic blocks."
     )]
     fn lower_cta_stmt(&mut self, stmt: &BlockStmt) {
+        if block_stmt_has_warp_op(stmt) {
+            self.lower_warp_op_stmt(stmt);
+            return;
+        }
         match stmt {
             BlockStmt::Let { name, expr, .. } | BlockStmt::Assign { name, expr } => {
                 let (val, vty) = self.emit_expr(expr);
@@ -765,6 +786,284 @@ impl<'a> KeelFuncEmitter<'a> {
                     self.switch_to(merge_blk);
                 }
             },
+            _ => {}
+        }
+    }
+
+    fn lower_warp_op_stmt(&mut self, stmt: &BlockStmt) {
+        self.warp_precomputed.clear();
+        match stmt {
+            BlockStmt::Let { expr, .. } | BlockStmt::Assign { expr, .. } => {
+                self.precompute_warp_ops_in_expr(expr);
+            }
+            BlockStmt::Store { index, value, .. } => {
+                self.precompute_warp_ops_in_expr(index);
+                self.precompute_warp_ops_in_expr(value);
+            }
+            BlockStmt::VecStore(vs) => {
+                self.precompute_warp_ops_in_expr(&vs.index);
+                if let Some(v) = &vs.value {
+                    self.precompute_warp_ops_in_expr(v);
+                }
+            }
+            _ => {}
+        }
+        self.lower_spmd_phase(std::slice::from_ref(stmt));
+        self.warp_precomputed.clear();
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Recursively lowers WarpShuffleXor and WarpReduce into multi-phase SPMD stack-slot exchanges."
+    )]
+    fn precompute_warp_ops_in_expr(&mut self, expr: &BlockExpr) {
+        match expr {
+            BlockExpr::WarpShuffleXor { value, mask } => {
+                self.precompute_warp_ops_in_expr(value);
+                self.precompute_warp_ops_in_expr(mask);
+
+                // Phase 1: evaluate `value` and `mask` for all lanes `tid = 0..block_threads`.
+                let in_slot = self.alloc_slot(8u32.saturating_mul(self.block_threads), 8);
+                let mask_slot = self.alloc_slot(4u32.saturating_mul(self.block_threads), 4);
+
+                let init_tid = self.emit_iconst(KTy::I32, 0);
+                let tid_p = self.fresh_val();
+                let hdr1 = self.new_block(&[(tid_p, KTy::I32)]);
+                let body1 = self.new_block(&[]);
+                let exit1 = self.new_block(&[]);
+                self.terminate(format!("jump b{hdr1}(v{init_tid})"));
+
+                self.switch_to(hdr1);
+                let lim1 = self.emit_iconst(KTy::I32, i64::from(self.block_threads));
+                let cond1 = self.emit_icmp("ult", tid_p, lim1);
+                self.terminate(format!("brif v{cond1}, b{body1}, b{exit1}"));
+
+                self.switch_to(body1);
+                let prev_tid = self.cur_tid.replace(tid_p);
+                let (vv, val_ty) = self.emit_expr(value);
+                let (mv, mt) = self.emit_expr(mask);
+                let m32 = self.coerce_val(mv, mt, KTy::I32, true);
+                self.cur_tid = prev_tid;
+
+                let tid64 = self.coerce_val(tid_p, KTy::I32, KTy::I64, true);
+                let eight = self.emit_iconst(KTy::I64, 8);
+                let in_off = self.emit_bin("imul", tid64, eight);
+                let in_base = self.emit_stack_addr(in_slot);
+                let in_addr = self.emit_bin("ptradd", in_base, in_off);
+                self.push_inst(format!("store v{vv}, v{in_addr}"));
+
+                let four = self.emit_iconst(KTy::I64, 4);
+                let m_off = self.emit_bin("imul", tid64, four);
+                let m_base = self.emit_stack_addr(mask_slot);
+                let m_addr = self.emit_bin("ptradd", m_base, m_off);
+                self.push_inst(format!("store v{m32}, v{m_addr}"));
+
+                let one1 = self.emit_iconst(KTy::I32, 1);
+                let next1 = self.emit_bin("iadd", tid_p, one1);
+                self.terminate(format!("jump b{hdr1}(v{next1})"));
+
+                self.switch_to(exit1);
+
+                // Phase 2: exchange across 32-lane warp peers (`peer = tid ^ (mask & 31)`).
+                let out_slot = self.alloc_slot(8u32.saturating_mul(self.block_threads), 8);
+                let init_tid2 = self.emit_iconst(KTy::I32, 0);
+                let tid_p2 = self.fresh_val();
+                let hdr2 = self.new_block(&[(tid_p2, KTy::I32)]);
+                let body2 = self.new_block(&[]);
+                let exit2 = self.new_block(&[]);
+                self.terminate(format!("jump b{hdr2}(v{init_tid2})"));
+
+                self.switch_to(hdr2);
+                let lim2 = self.emit_iconst(KTy::I32, i64::from(self.block_threads));
+                let cond2 = self.emit_icmp("ult", tid_p2, lim2);
+                self.terminate(format!("brif v{cond2}, b{body2}, b{exit2}"));
+
+                self.switch_to(body2);
+                let tid64_2 = self.coerce_val(tid_p2, KTy::I32, KTy::I64, true);
+                let four2 = self.emit_iconst(KTy::I64, 4);
+                let m_off2 = self.emit_bin("imul", tid64_2, four2);
+                let m_base2 = self.emit_stack_addr(mask_slot);
+                let m_addr2 = self.emit_bin("ptradd", m_base2, m_off2);
+                let m_ld = self.fresh_val();
+                self.push_inst(format!("v{m_ld} = load.i32 v{m_addr2}"));
+                let mask31 = self.emit_iconst(KTy::I32, 31);
+                let m_clamped = self.emit_bin("and", m_ld, mask31);
+                let raw_peer = self.emit_bin("xor", tid_p2, m_clamped);
+                let lim_p = self.emit_iconst(KTy::I32, i64::from(self.block_threads));
+                let peer_ok = self.emit_icmp("ult", raw_peer, lim_p);
+                let peer = self.fresh_val();
+                self.push_inst(format!(
+                    "v{peer} = select v{peer_ok}, v{raw_peer}, v{tid_p2}"
+                ));
+                let peer64 = self.coerce_val(peer, KTy::I32, KTy::I64, true);
+                let eight2 = self.emit_iconst(KTy::I64, 8);
+                let src_off = self.emit_bin("imul", peer64, eight2);
+                let src_base = self.emit_stack_addr(in_slot);
+                let src_addr = self.emit_bin("ptradd", src_base, src_off);
+                let peer_val = self.fresh_val();
+                self.push_inst(format!("v{peer_val} = load.{} v{src_addr}", val_ty.name()));
+
+                let dst_off = self.emit_bin("imul", tid64_2, eight2);
+                let dst_base = self.emit_stack_addr(out_slot);
+                let dst_addr = self.emit_bin("ptradd", dst_base, dst_off);
+                self.push_inst(format!("store v{peer_val}, v{dst_addr}"));
+
+                let one2 = self.emit_iconst(KTy::I32, 1);
+                let next2 = self.emit_bin("iadd", tid_p2, one2);
+                self.terminate(format!("jump b{hdr2}(v{next2})"));
+
+                self.switch_to(exit2);
+                self.warp_precomputed
+                    .insert(std::ptr::from_ref(expr) as usize, (out_slot, val_ty, false));
+            }
+            BlockExpr::WarpReduce { op, value } => {
+                self.precompute_warp_ops_in_expr(value);
+
+                // Phase 1: evaluate `value` as f32 for all lanes `tid = 0..block_threads`.
+                let in_slot = self.alloc_slot(4u32.saturating_mul(self.block_threads), 4);
+                let num_warps = self.block_threads.div_ceil(32).max(1);
+                let out_slot = self.alloc_slot(4u32.saturating_mul(num_warps), 4);
+
+                let init_tid = self.emit_iconst(KTy::I32, 0);
+                let tid_p = self.fresh_val();
+                let hdr1 = self.new_block(&[(tid_p, KTy::I32)]);
+                let body1 = self.new_block(&[]);
+                let exit1 = self.new_block(&[]);
+                self.terminate(format!("jump b{hdr1}(v{init_tid})"));
+
+                self.switch_to(hdr1);
+                let lim1 = self.emit_iconst(KTy::I32, i64::from(self.block_threads));
+                let cond1 = self.emit_icmp("ult", tid_p, lim1);
+                self.terminate(format!("brif v{cond1}, b{body1}, b{exit1}"));
+
+                self.switch_to(body1);
+                let prev_tid = self.cur_tid.replace(tid_p);
+                let (vv, vt) = self.emit_expr(value);
+                let vf = self.coerce_val(vv, vt, KTy::F32, false);
+                self.cur_tid = prev_tid;
+
+                let tid64 = self.coerce_val(tid_p, KTy::I32, KTy::I64, true);
+                let four = self.emit_iconst(KTy::I64, 4);
+                let off = self.emit_bin("imul", tid64, four);
+                let base = self.emit_stack_addr(in_slot);
+                let addr = self.emit_bin("ptradd", base, off);
+                self.push_inst(format!("store v{vf}, v{addr}"));
+                let one = self.emit_iconst(KTy::I32, 1);
+                let next_tid = self.emit_bin("iadd", tid_p, one);
+                self.terminate(format!("jump b{hdr1}(v{next_tid})"));
+
+                self.switch_to(exit1);
+
+                // Phase 2: reduce each 32-lane warp independently into `out_slot[w]`.
+                let init_bits: f32 = match op {
+                    BlockReduceOp::Sum => 0.0,
+                    BlockReduceOp::Max => -3.402_823_5e38,
+                    BlockReduceOp::Min => 3.402_823_5e38,
+                };
+                let comb_op = match op {
+                    BlockReduceOp::Sum => "fadd",
+                    BlockReduceOp::Max => "fmax",
+                    BlockReduceOp::Min => "fmin",
+                };
+                let init_w = self.emit_iconst(KTy::I32, 0);
+                let w_p = self.fresh_val();
+                let w_hdr = self.new_block(&[(w_p, KTy::I32)]);
+                let w_body = self.new_block(&[]);
+                let w_exit = self.new_block(&[]);
+                self.terminate(format!("jump b{w_hdr}(v{init_w})"));
+
+                self.switch_to(w_hdr);
+                let w_lim = self.emit_iconst(KTy::I32, i64::from(num_warps));
+                let w_cond = self.emit_icmp("ult", w_p, w_lim);
+                self.terminate(format!("brif v{w_cond}, b{w_body}, b{w_exit}"));
+
+                self.switch_to(w_body);
+                let five = self.emit_iconst(KTy::I32, 5);
+                let w_start = self.emit_bin("shl", w_p, five);
+                let c32 = self.emit_iconst(KTy::I32, 32);
+                let w_end_raw = self.emit_bin("iadd", w_start, c32);
+                let bt_lim = self.emit_iconst(KTy::I32, i64::from(self.block_threads));
+                let use_raw = self.emit_icmp("ult", w_end_raw, bt_lim);
+                let w_end = self.fresh_val();
+                self.push_inst(format!(
+                    "v{w_end} = select v{use_raw}, v{w_end_raw}, v{bt_lim}"
+                ));
+                let init_acc = self.emit_fconst_f32(init_bits);
+
+                let l_p = self.fresh_val();
+                let acc_p = self.fresh_val();
+                let l_hdr = self.new_block(&[(l_p, KTy::I32), (acc_p, KTy::F32)]);
+                let l_body = self.new_block(&[]);
+                let l_exit = self.new_block(&[]);
+                self.terminate(format!("jump b{l_hdr}(v{w_start}, v{init_acc})"));
+
+                self.switch_to(l_hdr);
+                let l_cond = self.emit_icmp("ult", l_p, w_end);
+                self.terminate(format!("brif v{l_cond}, b{l_body}, b{l_exit}"));
+
+                self.switch_to(l_body);
+                let l64 = self.coerce_val(l_p, KTy::I32, KTy::I64, true);
+                let four_l = self.emit_iconst(KTy::I64, 4);
+                let l_off = self.emit_bin("imul", l64, four_l);
+                let in_base2 = self.emit_stack_addr(in_slot);
+                let l_addr = self.emit_bin("ptradd", in_base2, l_off);
+                let l_val = self.fresh_val();
+                self.push_inst(format!("v{l_val} = load.f32 v{l_addr}"));
+                let next_acc = self.emit_bin(comb_op, acc_p, l_val);
+                let one_l = self.emit_iconst(KTy::I32, 1);
+                let next_l = self.emit_bin("iadd", l_p, one_l);
+                self.terminate(format!("jump b{l_hdr}(v{next_l}, v{next_acc})"));
+
+                self.switch_to(l_exit);
+                let w64 = self.coerce_val(w_p, KTy::I32, KTy::I64, true);
+                let four_w = self.emit_iconst(KTy::I64, 4);
+                let w_off = self.emit_bin("imul", w64, four_w);
+                let out_base = self.emit_stack_addr(out_slot);
+                let w_addr = self.emit_bin("ptradd", out_base, w_off);
+                self.push_inst(format!("store v{acc_p}, v{w_addr}"));
+                let one_w = self.emit_iconst(KTy::I32, 1);
+                let next_w = self.emit_bin("iadd", w_p, one_w);
+                self.terminate(format!("jump b{w_hdr}(v{next_w})"));
+
+                self.switch_to(w_exit);
+                self.warp_precomputed.insert(
+                    std::ptr::from_ref(expr) as usize,
+                    (out_slot, KTy::F32, true),
+                );
+            }
+            BlockExpr::Cast { expr, .. }
+            | BlockExpr::CodecConvert { expr, .. }
+            | BlockExpr::Unary { expr, .. } => self.precompute_warp_ops_in_expr(expr),
+            BlockExpr::Binary { lhs, rhs, .. } => {
+                self.precompute_warp_ops_in_expr(lhs);
+                self.precompute_warp_ops_in_expr(rhs);
+            }
+            BlockExpr::Fma { a, b, c } => {
+                self.precompute_warp_ops_in_expr(a);
+                self.precompute_warp_ops_in_expr(b);
+                self.precompute_warp_ops_in_expr(c);
+            }
+            BlockExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                self.precompute_warp_ops_in_expr(cond);
+                self.precompute_warp_ops_in_expr(then_val);
+                self.precompute_warp_ops_in_expr(else_val);
+            }
+            BlockExpr::Load { index, .. } => self.precompute_warp_ops_in_expr(index),
+            BlockExpr::VecLoad(vl) => self.precompute_warp_ops_in_expr(&vl.index),
+            BlockExpr::QuantRead(q) => {
+                self.precompute_warp_ops_in_expr(&q.data_base);
+                self.precompute_warp_ops_in_expr(&q.scale_base);
+                self.precompute_warp_ops_in_expr(&q.block_index);
+                self.precompute_warp_ops_in_expr(&q.n_blocks);
+                self.precompute_warp_ops_in_expr(&q.elem_in_block);
+                if let Some(o) = &q.outer_scale {
+                    self.precompute_warp_ops_in_expr(o);
+                }
+            }
             _ => {}
         }
     }
@@ -1095,7 +1394,8 @@ impl<'a> KeelFuncEmitter<'a> {
             BlockExpr::Builtin(b) => match b {
                 BlockBuiltin::BlockIdxX => (self.param_bx, KTy::I32),
                 BlockBuiltin::BlockIdxY => (self.param_by, KTy::I32),
-                BlockBuiltin::BlockIdxZ | BlockBuiltin::ThreadIdxY | BlockBuiltin::ThreadIdxZ => {
+                BlockBuiltin::BlockIdxZ => (self.param_bz, KTy::I32),
+                BlockBuiltin::ThreadIdxY | BlockBuiltin::ThreadIdxZ => {
                     (self.emit_iconst(KTy::I32, 0), KTy::I32)
                 }
                 BlockBuiltin::ThreadIdxX => {
@@ -1142,20 +1442,23 @@ impl<'a> KeelFuncEmitter<'a> {
                         self.push_inst(format!("v{r} = bitcast.f32 v{shifted}"));
                         (r, KTy::F32)
                     }
-                    CodecConvertOp::F32ToBf16 | CodecConvertOp::F32ToF16 => {
+                    CodecConvertOp::F32ToBf16 => {
                         let f = self.coerce_val(v, vt, KTy::F32, false);
                         let r = self.fresh_val();
                         self.push_inst(format!("v{r} = call @laminar_f32_to_bf16(v{f})"));
                         (r, KTy::I16)
                     }
                     CodecConvertOp::F16ToF32 => {
-                        // Reuse BF16-style bitcast fallback for non-F16 Phase 1 ops.
-                        let u32v = self.coerce_val(v, vt, KTy::I32, true);
-                        let sh = self.emit_iconst(KTy::I32, 16);
-                        let shifted = self.emit_bin("shl", u32v, sh);
+                        let u = self.coerce_val(v, vt, KTy::I32, true);
                         let r = self.fresh_val();
-                        self.push_inst(format!("v{r} = bitcast.f32 v{shifted}"));
+                        self.push_inst(format!("v{r} = call @laminar_f16_to_f32(v{u})"));
                         (r, KTy::F32)
+                    }
+                    CodecConvertOp::F32ToF16 => {
+                        let f = self.coerce_val(v, vt, KTy::F32, false);
+                        let r = self.fresh_val();
+                        self.push_inst(format!("v{r} = call @laminar_f32_to_f16(v{f})"));
+                        (r, KTy::I16)
                     }
                     CodecConvertOp::E4m3ToF32 => {
                         let u = self.coerce_val(v, vt, KTy::I32, true);
@@ -1352,7 +1655,30 @@ impl<'a> KeelFuncEmitter<'a> {
             }
             BlockExpr::QuantRead(q) => self.emit_quant_read(q),
             BlockExpr::WarpShuffleXor { value, .. } | BlockExpr::WarpReduce { value, .. } => {
-                self.emit_expr(value)
+                if let Some(&(slot_id, res_ty, by_warp)) = self
+                    .warp_precomputed
+                    .get(&(std::ptr::from_ref(expr) as usize))
+                {
+                    let tid = self
+                        .cur_tid
+                        .unwrap_or_else(|| self.emit_iconst(KTy::I32, 0));
+                    let idx32 = if by_warp {
+                        let five = self.emit_iconst(KTy::I32, 5);
+                        self.emit_bin("ushr", tid, five)
+                    } else {
+                        tid
+                    };
+                    let idx64 = self.coerce_val(idx32, KTy::I32, KTy::I64, true);
+                    let stride = self.emit_iconst(KTy::I64, if by_warp { 4 } else { 8 });
+                    let off = self.emit_bin("imul", idx64, stride);
+                    let base = self.emit_stack_addr(slot_id);
+                    let addr = self.emit_bin("ptradd", base, off);
+                    let r = self.fresh_val();
+                    self.push_inst(format!("v{r} = load.{} v{addr}", res_ty.name()));
+                    (r, res_ty)
+                } else {
+                    self.emit_expr(value)
+                }
             }
         }
     }
@@ -1470,12 +1796,39 @@ impl<'a> KeelFuncEmitter<'a> {
     }
 
     fn emit_quant_read(&mut self, q: &BlockQuantAccess) -> (usize, KTy) {
+        let (biv, bit) = self.emit_expr(&q.block_index);
+        let bi64 = self.coerce_val(biv, bit, KTy::I64, true);
+        if q.predicated {
+            let (nbv, nbt) = self.emit_expr(&q.n_blocks);
+            let nb64 = self.coerce_val(nbv, nbt, KTy::I64, true);
+            let in_bounds = self.emit_icmp("ult", bi64, nb64);
+            let read_blk = self.new_block(&[]);
+            let oob_blk = self.new_block(&[]);
+            let res_p = self.fresh_val();
+            let merge_blk = self.new_block(&[(res_p, KTy::F32)]);
+            self.terminate(format!("brif v{in_bounds}, b{read_blk}, b{oob_blk}"));
+
+            self.switch_to(read_blk);
+            let prod = self.emit_quant_read_unchecked(q, bi64);
+            self.terminate(format!("jump b{merge_blk}(v{prod})"));
+
+            self.switch_to(oob_blk);
+            let z = self.emit_fconst_f32(0.0);
+            self.terminate(format!("jump b{merge_blk}(v{z})"));
+
+            self.switch_to(merge_blk);
+            (res_p, KTy::F32)
+        } else {
+            let prod = self.emit_quant_read_unchecked(q, bi64);
+            (prod, KTy::F32)
+        }
+    }
+
+    fn emit_quant_read_unchecked(&mut self, q: &BlockQuantAccess, bi64: usize) -> usize {
         let (dbv, dbt) = self.emit_expr(&q.data_base);
         let db64 = self.coerce_val(dbv, dbt, KTy::I64, true);
         let (sbv, sbt) = self.emit_expr(&q.scale_base);
         let sb64 = self.coerce_val(sbv, sbt, KTy::I64, true);
-        let (biv, bit) = self.emit_expr(&q.block_index);
-        let bi64 = self.coerce_val(biv, bit, KTy::I64, true);
         let (eiv, eit) = self.emit_expr(&q.elem_in_block);
         let ei32 = self.coerce_val(eiv, eit, KTy::I32, true);
 
@@ -1517,8 +1870,7 @@ impl<'a> KeelFuncEmitter<'a> {
         } else {
             sc_f
         };
-        let prod = self.emit_bin("fmul", qval, full_sc);
-        (prod, KTy::F32)
+        self.emit_bin("fmul", qval, full_sc)
     }
 
     fn emit_e2m1_lut_load(&mut self, nib_i32: usize) -> usize {
@@ -1651,7 +2003,50 @@ impl<'a> KeelFuncEmitter<'a> {
     }
 }
 
+fn block_stmt_has_warp_op(stmt: &BlockStmt) -> bool {
+    match stmt {
+        BlockStmt::Let { expr, .. } | BlockStmt::Assign { expr, .. } => expr_has_warp_op(expr),
+        BlockStmt::Store { index, value, .. } => expr_has_warp_op(index) || expr_has_warp_op(value),
+        BlockStmt::VecStore(vs) => {
+            expr_has_warp_op(&vs.index) || vs.value.as_ref().is_some_and(expr_has_warp_op)
+        }
+        _ => false,
+    }
+}
+
+fn expr_has_warp_op(expr: &BlockExpr) -> bool {
+    match expr {
+        BlockExpr::WarpShuffleXor { .. } | BlockExpr::WarpReduce { .. } => true,
+        BlockExpr::Cast { expr, .. }
+        | BlockExpr::CodecConvert { expr, .. }
+        | BlockExpr::Unary { expr, .. } => expr_has_warp_op(expr),
+        BlockExpr::Binary { lhs, rhs, .. } => expr_has_warp_op(lhs) || expr_has_warp_op(rhs),
+        BlockExpr::Fma { a, b, c } => {
+            expr_has_warp_op(a) || expr_has_warp_op(b) || expr_has_warp_op(c)
+        }
+        BlockExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => expr_has_warp_op(cond) || expr_has_warp_op(then_val) || expr_has_warp_op(else_val),
+        BlockExpr::Load { index, .. } => expr_has_warp_op(index),
+        BlockExpr::VecLoad(vl) => expr_has_warp_op(&vl.index),
+        BlockExpr::QuantRead(q) => {
+            expr_has_warp_op(&q.data_base)
+                || expr_has_warp_op(&q.scale_base)
+                || expr_has_warp_op(&q.block_index)
+                || expr_has_warp_op(&q.n_blocks)
+                || expr_has_warp_op(&q.elem_in_block)
+                || q.outer_scale.as_deref().is_some_and(expr_has_warp_op)
+        }
+        _ => false,
+    }
+}
+
 fn is_cta_level_stmt(stmt: &BlockStmt, report: &BlockPassReport) -> bool {
+    if block_stmt_has_warp_op(stmt) {
+        return true;
+    }
     match stmt {
         BlockStmt::UniformIf { .. }
         | BlockStmt::UniformFor { .. }
@@ -1828,7 +2223,9 @@ fn scan_expr_helpers(expr: &BlockExpr, needs: &mut HelperNeeds) {
     match expr {
         BlockExpr::CodecConvert { op, expr } => {
             match op {
-                CodecConvertOp::F32ToBf16 | CodecConvertOp::F32ToF16 => needs.f32_to_bf16 = true,
+                CodecConvertOp::F32ToBf16 => needs.f32_to_bf16 = true,
+                CodecConvertOp::F16ToF32 => needs.f16_to_f32 = true,
+                CodecConvertOp::F32ToF16 => needs.f32_to_f16 = true,
                 CodecConvertOp::E4m3ToF32 => needs.e4m3_to_f32 = true,
                 CodecConvertOp::F32ToE4m3 => needs.f32_to_e4m3 = true,
                 CodecConvertOp::E2m1NibbleToF32 => needs.e2m1_lut = true,
@@ -1908,8 +2305,281 @@ fn emit_e2m1_lut_data(out: &mut String) {
         .collect();
     let _ = writeln!(
         out,
-        "data @laminar_e2m1_lut = const align 4 {{ {} }}",
+        "data @laminar_e2m1_lut = local const align 4 {{ {} }}",
         items.join(", ")
+    );
+}
+
+/// Emits a uniform 5-arg C grid-loop thunk:
+/// `void @<sym>_thunk(void** bufs_arr, const uint64_t* scalars_arr, int32_t gx, int32_t gy, int32_t gz)`
+/// unpacking `bufs_arr[i]` and 8-byte `scalars_arr[j]` slots (with exact bitcasts for f32/f64)
+/// and invoking `@<sym>(..., bx, by, bz, gx)` over `bz in 0..gz`, `by in 0..gy`, `bx in 0..gx`.
+#[expect(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    reason = "Emits the complete 5-arg C grid-loop thunk (bx/by/bz loops + ABI unpacking) in one self-contained textual emitter."
+)]
+fn emit_grid_loop_thunk(out: &mut String, kernel: &BlockKernel) {
+    let mut next_v = 5usize;
+    let mut fresh = || {
+        let id = next_v;
+        next_v += 1;
+        id
+    };
+
+    let mut insts = Vec::new();
+    let mut call_args = Vec::new();
+    let mut buf_idx = 0i64;
+    let mut scl_idx = 0i64;
+
+    for param in &kernel.abi.params {
+        match param {
+            KernelAbiParam::Buffer(_) => {
+                let off_v = fresh();
+                insts.push(format!("    v{off_v} = iconst.i64 {}", buf_idx * 8));
+                let addr_v = fresh();
+                insts.push(format!("    v{addr_v} = ptradd v0, v{off_v}"));
+                let ptr_v = fresh();
+                insts.push(format!("    v{ptr_v} = load.ptr v{addr_v}"));
+                call_args.push(format!("v{ptr_v}"));
+                buf_idx += 1;
+            }
+            KernelAbiParam::Scalar(s) => {
+                let st = ScalarType::from_quant_encoding(s.encoding);
+                let kt = KTy::reg_from_scalar(st);
+                let off_v = fresh();
+                insts.push(format!("    v{off_v} = iconst.i64 {}", scl_idx * 8));
+                let addr_v = fresh();
+                insts.push(format!("    v{addr_v} = ptradd v1, v{off_v}"));
+                let val_v = match kt {
+                    KTy::F32 => {
+                        let bits_v = fresh();
+                        insts.push(format!("    v{bits_v} = load.i32 v{addr_v}"));
+                        let fv = fresh();
+                        insts.push(format!("    v{fv} = bitcast.f32 v{bits_v}"));
+                        fv
+                    }
+                    KTy::F64 => {
+                        let bits_v = fresh();
+                        insts.push(format!("    v{bits_v} = load.i64 v{addr_v}"));
+                        let fv = fresh();
+                        insts.push(format!("    v{fv} = bitcast.f64 v{bits_v}"));
+                        fv
+                    }
+                    other => {
+                        let iv = fresh();
+                        insts.push(format!("    v{iv} = load.{} v{addr_v}", other.name()));
+                        iv
+                    }
+                };
+                call_args.push(format!("v{val_v}"));
+                scl_idx += 1;
+            }
+        }
+    }
+
+    let zero_v = fresh();
+    let one_v = fresh();
+    let bz_v = fresh();
+    let bz_cmp = fresh();
+    let by_v = fresh();
+    let by_cmp = fresh();
+    let bx_v = fresh();
+    let bx_cmp = fresh();
+    let next_bx = fresh();
+    let next_by = fresh();
+    let next_bz = fresh();
+
+    call_args.push(format!("v{bx_v}"));
+    call_args.push(format!("v{by_v}"));
+    call_args.push(format!("v{bz_v}"));
+    call_args.push("v2".to_owned());
+
+    let _ = writeln!(
+        out,
+        "\nfunc @{}_thunk(ptr, ptr, i32, i32, i32) cc(c) {{",
+        kernel.name
+    );
+    let _ = writeln!(out, "b0(v0: ptr, v1: ptr, v2: i32, v3: i32, v4: i32):");
+    for line in &insts {
+        let _ = writeln!(out, "{line}");
+    }
+    let _ = writeln!(out, "    v{zero_v} = iconst.i32 0");
+    let _ = writeln!(out, "    v{one_v} = iconst.i32 1");
+    let _ = writeln!(out, "    jump b1(v{zero_v})");
+    let _ = writeln!(out, "b1(v{bz_v}: i32):");
+    let _ = writeln!(out, "    v{bz_cmp} = icmp.slt v{bz_v}, v4");
+    let _ = writeln!(out, "    brif v{bz_cmp}, b2, b7");
+    let _ = writeln!(out, "b2:");
+    let _ = writeln!(out, "    jump b3(v{zero_v})");
+    let _ = writeln!(out, "b3(v{by_v}: i32):");
+    let _ = writeln!(out, "    v{by_cmp} = icmp.slt v{by_v}, v3");
+    let _ = writeln!(out, "    brif v{by_cmp}, b4, b6");
+    let _ = writeln!(out, "b4:");
+    let _ = writeln!(out, "    jump b5(v{zero_v})");
+    let _ = writeln!(out, "b5(v{bx_v}: i32):");
+    let _ = writeln!(out, "    v{bx_cmp} = icmp.slt v{bx_v}, v2");
+    let _ = writeln!(out, "    brif v{bx_cmp}, b8, b9");
+    let _ = writeln!(out, "b8:");
+    let _ = writeln!(out, "    call @{}({})", kernel.name, call_args.join(", "));
+    let _ = writeln!(out, "    v{next_bx} = iadd v{bx_v}, v{one_v}");
+    let _ = writeln!(out, "    jump b5(v{next_bx})");
+    let _ = writeln!(out, "b9:");
+    let _ = writeln!(out, "    v{next_by} = iadd v{by_v}, v{one_v}");
+    let _ = writeln!(out, "    jump b3(v{next_by})");
+    let _ = writeln!(out, "b6:");
+    let _ = writeln!(out, "    v{next_bz} = iadd v{bz_v}, v{one_v}");
+    let _ = writeln!(out, "    jump b1(v{next_bz})");
+    let _ = writeln!(out, "b7:");
+    let _ = writeln!(out, "    return");
+    let _ = writeln!(out, "}}");
+}
+
+fn emit_helper_f16_to_f32(out: &mut String) {
+    out.push_str(
+        r"
+func @laminar_f16_to_f32(i32) -> f32 cc(c) local {
+b0(v0: i32):
+    v1 = iconst.i32 32768
+    v2 = and v0, v1
+    v3 = iconst.i32 16
+    v4 = shl v2, v3
+    v5 = iconst.i32 10
+    v6 = ushr v0, v5
+    v7 = iconst.i32 31
+    v8 = and v6, v7
+    v9 = iconst.i32 1023
+    v10 = and v0, v9
+    v11 = iconst.i32 0
+    v12 = icmp.eq v8, v11
+    brif v12, b1, b2
+b1:
+    v13 = icmp.eq v10, v11
+    brif v13, b3, b4
+b3:
+    v14 = bitcast.f32 v4
+    return v14
+b4:
+    v15 = uitofp.f32 v10
+    v16 = fconst.f32 0x33800000
+    v17 = fmul v15, v16
+    v18 = bitcast.i32 v17
+    v19 = or v4, v18
+    v20 = bitcast.f32 v19
+    return v20
+b2:
+    v21 = icmp.eq v8, v7
+    brif v21, b5, b6
+b5:
+    v22 = iconst.i32 2139095040
+    v23 = iconst.i32 13
+    v24 = shl v10, v23
+    v25 = or v4, v22
+    v26 = or v25, v24
+    v27 = bitcast.f32 v26
+    return v27
+b6:
+    v28 = iconst.i32 112
+    v29 = iadd v8, v28
+    v30 = iconst.i32 23
+    v31 = shl v29, v30
+    v32 = iconst.i32 13
+    v33 = shl v10, v32
+    v34 = or v4, v31
+    v35 = or v34, v33
+    v36 = bitcast.f32 v35
+    return v36
+}
+",
+    );
+}
+
+fn emit_helper_f32_to_f16(out: &mut String) {
+    out.push_str(
+        r"
+func @laminar_f32_to_f16(f32) -> i16 cc(c) local {
+b0(v0: f32):
+    v1 = bitcast.i32 v0
+    v2 = iconst.i32 16
+    v3 = ushr v1, v2
+    v4 = iconst.i32 32768
+    v5 = and v3, v4
+    v6 = iconst.i32 23
+    v7 = ushr v1, v6
+    v8 = iconst.i32 255
+    v9 = and v7, v8
+    v10 = iconst.i32 8388607
+    v11 = and v1, v10
+    v12 = icmp.eq v9, v8
+    brif v12, b1, b2
+b1:
+    v13 = iconst.i32 0
+    v14 = icmp.ne v11, v13
+    v15 = iconst.i32 32256
+    v16 = iconst.i32 31744
+    v17 = select v14, v15, v16
+    v18 = or v5, v17
+    v19 = trunc.i16 v18
+    return v19
+b2:
+    v20 = iconst.i32 112
+    v21 = isub v9, v20
+    v22 = iconst.i32 31
+    v23 = icmp.sge v21, v22
+    brif v23, b3, b4
+b3:
+    v24 = iconst.i32 31744
+    v25 = or v5, v24
+    v26 = trunc.i16 v25
+    return v26
+b4:
+    v27 = iconst.i32 0
+    v28 = icmp.sle v21, v27
+    brif v28, b5, b6
+b5:
+    v29 = iconst.i32 -10
+    v30 = icmp.slt v21, v29
+    brif v30, b7, b8
+b7:
+    v31 = trunc.i16 v5
+    return v31
+b8:
+    v32 = iconst.i32 8388608
+    v33 = or v11, v32
+    v34 = iconst.i32 14
+    v35 = isub v34, v21
+    v36 = iconst.i32 1
+    v37 = isub v35, v36
+    v38 = shl v36, v37
+    v39 = isub v38, v36
+    v40 = ushr v33, v35
+    v41 = and v40, v36
+    v42 = iadd v33, v39
+    v43 = iadd v42, v41
+    v44 = ushr v43, v35
+    v45 = or v5, v44
+    v46 = trunc.i16 v45
+    return v46
+b6:
+    v47 = iconst.i32 13
+    v48 = ushr v11, v47
+    v49 = iconst.i32 1
+    v50 = and v48, v49
+    v51 = iconst.i32 4095
+    v52 = iadd v11, v51
+    v53 = iadd v52, v50
+    v54 = ushr v53, v47
+    v55 = iconst.i32 10
+    v56 = shl v21, v55
+    v57 = iadd v56, v54
+    v58 = iconst.i32 31744
+    v59 = icmp.sge v57, v58
+    v60 = select v59, v58, v57
+    v61 = or v5, v60
+    v62 = trunc.i16 v61
+    return v62
+}
+",
     );
 }
 
@@ -2019,13 +2689,30 @@ b4:
     v28 = and v20, v27
     v29 = iconst.i32 20
     v30 = ushr v28, v29
+    v42 = iconst.i32 1048575
+    v43 = and v28, v42
+    v44 = iconst.i32 524288
+    v45 = icmp.ugt v43, v44
+    v46 = icmp.eq v43, v44
+    v47 = iconst.i32 1
+    v48 = and v30, v47
+    v49 = icmp.ne v48, v4
+    v50 = and v46, v49
+    v51 = or v45, v50
+    v52 = select v51, v47, v4
+    v53 = iadd v30, v52
+    v54 = iconst.i32 8
+    v55 = icmp.uge v53, v54
+    v56 = select v55, v4, v53
+    v57 = select v55, v47, v4
+    v58 = iadd v26, v57
     v31 = iconst.i32 15
-    v32 = icmp.sge v26, v31
-    v33 = select v32, v31, v26
+    v32 = icmp.sge v58, v31
+    v33 = select v32, v31, v58
     v34 = iconst.i32 6
-    v35 = icmp.ugt v30, v34
+    v35 = icmp.ugt v56, v34
     v36 = and v32, v35
-    v37 = select v36, v34, v30
+    v37 = select v36, v34, v56
     v38 = iconst.i32 3
     v39 = shl v33, v38
     v40 = or v5, v39

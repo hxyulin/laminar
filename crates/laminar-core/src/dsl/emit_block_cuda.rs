@@ -685,6 +685,7 @@ impl CudaPrinter {
                 self.is_float_expr(lhs) || self.is_float_expr(rhs)
             }
             BlockExpr::Select { then_val, .. } => self.is_float_expr(then_val),
+            BlockExpr::WarpShuffleXor { value, .. } => self.is_float_expr(value),
             _ => false,
         }
     }
