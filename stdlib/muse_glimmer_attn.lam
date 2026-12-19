@@ -1102,6 +1102,7 @@ kernel mg_gqa_attn_bf16(
 
     intrinsic metal {
         body r#"#if __METAL_VERSION__ >= 400
+    threadgroup bfloat sTail[2 * 16 * 128];
     uint kvh = tgid.x;
     uint t = tgid.y * 2u + sg;
     if (kvh >= p.n_kv || t >= p.n_toks) return;
@@ -1149,14 +1150,14 @@ kernel mg_gqa_attn_bf16(
             if (p.is_ring != 0u) step = min(step, p.kv_cap - slot0);
 
             ulong kv_base = (ulong(slot0) * ulong(p.n_kv) + ulong(kvh)) * 128ul;
-            auto tK = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
-                const_cast<device bfloat*>(kv_k) + kv_base, dextents<int, 2>(kv_stride, int(step))
-            );
-            auto cS = opQK.get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
-            opQK.run(tQ, tK, cS);
-
-            float m0 = -1e30f, m1 = -1e30f;
             if (step == BKV) {
+                auto tK = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+                    const_cast<device bfloat*>(kv_k) + kv_base, dextents<int, 2>(kv_stride, int(BKV))
+                );
+                auto cS = opQK.get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
+                opQK.run(tQ, tK, cS);
+
+                float m0 = -1e30f, m1 = -1e30f;
                 #pragma clang loop unroll(full)
                 for (int i = 0; i < cS.get_capacity(); ++i) {
                     if (cS.is_valid_element(i)) {
@@ -1167,62 +1168,127 @@ kernel mg_gqa_attn_bf16(
                         else                   m1 = max(m1, sv);
                     }
                 }
-            } else {
+                m0 = max(m0, simd_shuffle_xor(m0, 1)); m0 = max(m0, simd_shuffle_xor(m0, 8));
+                m1 = max(m1, simd_shuffle_xor(m1, 1)); m1 = max(m1, simd_shuffle_xor(m1, 8));
+
+                float m_new0 = max(m_run0, m0);
+                float m_new1 = max(m_run1, m1);
+                float alpha0 = (m_run0 > -1e29f) ? exp2(m_run0 - m_new0) : 0.0f;
+                float alpha1 = (m_run1 > -1e29f) ? exp2(m_run1 - m_new1) : 0.0f;
+
+                float l0 = 0.0f, l1 = 0.0f;
                 #pragma clang loop unroll(full)
                 for (int i = 0; i < cS.get_capacity(); ++i) {
                     if (cS.is_valid_element(i)) {
                         auto idx = cS.get_multidimensional_index(i);
-                        float sv = (uint(idx[0]) < step) ? (cS[i] * scale_log2) : -1e30f;
-                        cS[i] = sv;
-                        if (uint(idx[1]) < 8u) m0 = max(m0, sv);
-                        else                   m1 = max(m1, sv);
+                        float sv = cS[i];
+                        if (uint(idx[1]) < 8u) {
+                            float pw = (sv > -1e29f) ? exp2(sv - m_new0) : 0.0f;
+                            cP[i] = bfloat(pw);
+                            l0 += pw;
+                        } else {
+                            float pw = (sv > -1e29f) ? exp2(sv - m_new1) : 0.0f;
+                            cP[i] = bfloat(pw);
+                            l1 += pw;
+                        }
+                    }
+                }
+                l0 += simd_shuffle_xor(l0, 1); l0 += simd_shuffle_xor(l0, 8);
+                l1 += simd_shuffle_xor(l1, 1); l1 += simd_shuffle_xor(l1, 8);
+                l_run0 = fma(l_run0, alpha0, l0);
+                l_run1 = fma(l_run1, alpha1, l1);
+                m_run0 = m_new0;
+                m_run1 = m_new1;
+
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < cO.get_capacity(); ++i) {
+                    if (cO.is_valid_element(i)) {
+                        auto idx = cO.get_multidimensional_index(i);
+                        cO[i] *= (uint(idx[1]) < 8u) ? alpha0 : alpha1;
+                    }
+                }
+
+                auto tV = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+                    const_cast<device bfloat*>(kv_v) + kv_base, dextents<int, 2>(kv_stride, int(BKV))
+                );
+                opPV.run(cP, tV, cO);
+            } else {
+                constexpr auto dQK16 = mpp::tensor_ops::matmul2d_descriptor(
+                    16, 16, 128, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply
+                );
+                mpp::tensor_ops::matmul2d<dQK16, execution_simdgroup> opQK16;
+                constexpr auto dPV16 = mpp::tensor_ops::matmul2d_descriptor(
+                    16, 128, 16, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply
+                );
+                mpp::tensor_ops::matmul2d<dPV16, execution_simdgroup> opPV16;
+                auto cP16 = opPV16.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+                threadgroup bfloat* sT = sTail + (sg & 1u) * (16u * 128u);
+                auto tTail = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(sT, dextents<int, 2>(128, 16));
+
+                for (uint r0 = 0u; r0 < step; r0 += 16u) {
+                    uint rem = min(16u, step - r0);
+                    for (uint r = 0u; r < 16u; ++r) {
+                        bfloat4 kv = (r < rem)
+                            ? *(device const bfloat4*)(kv_k + kv_base + ulong(r0 + r) * ulong(kv_stride) + ulong(lane) * 4ul)
+                            : bfloat4(0.0bf);
+                        *(threadgroup bfloat4*)(sT + r * 128u + lane * 4u) = kv;
+                    }
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    auto cS16 = opQK16.get_destination_cooperative_tensor<decltype(tQ), decltype(tTail), float>();
+                    opQK16.run(tQ, tTail, cS16);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                    for (uint r = 0u; r < 16u; ++r) {
+                        bfloat4 vv = (r < rem)
+                            ? *(device const bfloat4*)(kv_v + kv_base + ulong(r0 + r) * ulong(kv_stride) + ulong(lane) * 4ul)
+                            : bfloat4(0.0bf);
+                        *(threadgroup bfloat4*)(sT + r * 128u + lane * 4u) = vv;
+                    }
+
+                    float m0 = -1e30f, m1 = -1e30f;
+                    #pragma clang loop unroll(full)
+                    for (int i = 0; i < cS16.get_capacity(); ++i) {
+                        if (cS16.is_valid_element(i)) {
+                            auto idx = cS16.get_multidimensional_index(i);
+                            float sv = (uint(idx[0]) < rem) ? (cS16[i] * scale_log2) : -1e30f;
+                            cS16[i] = sv;
+                            if (uint(idx[1]) < 8u) m0 = max(m0, sv); else m1 = max(m1, sv);
+                        }
+                    }
+                    m0 = max(m0, simd_shuffle_xor(m0, 1)); m0 = max(m0, simd_shuffle_xor(m0, 8));
+                    m1 = max(m1, simd_shuffle_xor(m1, 1)); m1 = max(m1, simd_shuffle_xor(m1, 8));
+
+                    float m_new0 = max(m_run0, m0), m_new1 = max(m_run1, m1);
+                    float alpha0 = (m_run0 > -1e29f) ? exp2(m_run0 - m_new0) : 0.0f;
+                    float alpha1 = (m_run1 > -1e29f) ? exp2(m_run1 - m_new1) : 0.0f;
+                    float l0 = 0.0f, l1 = 0.0f;
+                    #pragma clang loop unroll(full)
+                    for (int i = 0; i < cS16.get_capacity(); ++i) {
+                        if (cS16.is_valid_element(i)) {
+                            auto idx = cS16.get_multidimensional_index(i);
+                            float sv = cS16[i];
+                            if (uint(idx[1]) < 8u) { float pw = (sv > -1e29f) ? exp2(sv - m_new0) : 0.0f; cP16[i] = bfloat(pw); l0 += pw; }
+                            else                   { float pw = (sv > -1e29f) ? exp2(sv - m_new1) : 0.0f; cP16[i] = bfloat(pw); l1 += pw; }
+                        }
+                    }
+                    l0 += simd_shuffle_xor(l0, 1); l0 += simd_shuffle_xor(l0, 8);
+                    l1 += simd_shuffle_xor(l1, 1); l1 += simd_shuffle_xor(l1, 8);
+                    l_run0 = fma(l_run0, alpha0, l0); l_run1 = fma(l_run1, alpha1, l1);
+                    m_run0 = m_new0; m_run1 = m_new1;
+
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    auto cO16 = opPV16.get_destination_cooperative_tensor<decltype(cP16), decltype(tTail), float>();
+                    opPV16.run(cP16, tTail, cO16);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    #pragma clang loop unroll(full)
+                    for (int i = 0; i < cO.get_capacity(); ++i) {
+                        if (cO.is_valid_element(i)) {
+                            auto idx = cO.get_multidimensional_index(i);
+                            cO[i] = fma(cO[i], (uint(idx[1]) < 8u) ? alpha0 : alpha1, cO16[i]);
+                        }
                     }
                 }
             }
-            m0 = max(m0, simd_shuffle_xor(m0, 1)); m0 = max(m0, simd_shuffle_xor(m0, 8));
-            m1 = max(m1, simd_shuffle_xor(m1, 1)); m1 = max(m1, simd_shuffle_xor(m1, 8));
-
-            float m_new0 = max(m_run0, m0);
-            float m_new1 = max(m_run1, m1);
-            float alpha0 = (m_run0 > -1e29f) ? exp2(m_run0 - m_new0) : 0.0f;
-            float alpha1 = (m_run1 > -1e29f) ? exp2(m_run1 - m_new1) : 0.0f;
-
-            float l0 = 0.0f, l1 = 0.0f;
-            #pragma clang loop unroll(full)
-            for (int i = 0; i < cS.get_capacity(); ++i) {
-                if (cS.is_valid_element(i)) {
-                    auto idx = cS.get_multidimensional_index(i);
-                    float sv = cS[i];
-                    if (uint(idx[1]) < 8u) {
-                        float pw = (sv > -1e29f) ? exp2(sv - m_new0) : 0.0f;
-                        cP[i] = bfloat(pw);
-                        l0 += pw;
-                    } else {
-                        float pw = (sv > -1e29f) ? exp2(sv - m_new1) : 0.0f;
-                        cP[i] = bfloat(pw);
-                        l1 += pw;
-                    }
-                }
-            }
-            l0 += simd_shuffle_xor(l0, 1); l0 += simd_shuffle_xor(l0, 8);
-            l1 += simd_shuffle_xor(l1, 1); l1 += simd_shuffle_xor(l1, 8);
-            l_run0 = fma(l_run0, alpha0, l0);
-            l_run1 = fma(l_run1, alpha1, l1);
-            m_run0 = m_new0;
-            m_run1 = m_new1;
-
-            #pragma clang loop unroll(full)
-            for (int i = 0; i < cO.get_capacity(); ++i) {
-                if (cO.is_valid_element(i)) {
-                    auto idx = cO.get_multidimensional_index(i);
-                    cO[i] *= (uint(idx[1]) < 8u) ? alpha0 : alpha1;
-                }
-            }
-
-            auto tV = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
-                const_cast<device bfloat*>(kv_v) + kv_base, dextents<int, 2>(kv_stride, int(step))
-            );
-            opPV.run(cP, tV, cO);
             k0 += step;
         }
 
@@ -2456,6 +2522,7 @@ kernel mg_gqa_attn_bf16_splitk(
     constexpr float LN2 = 0.6931471805599453f;
 
 #if __METAL_VERSION__ >= 400
+    threadgroup bfloat sTail[4 * 16 * 128];
     if (p.n_toks >= 4u && p.head_dim == 128u && gqa <= 16u) {
         uint t = tgid.y * 4u + sg;
         if (t >= p.n_toks) return;
@@ -2511,14 +2578,14 @@ kernel mg_gqa_attn_bf16_splitk(
             if (p.is_ring != 0u) step = min(step, p.kv_cap - slot0);
 
             ulong kv_base = (ulong(slot0) * ulong(p.n_kv) + ulong(kvh)) * 128ul;
-            auto tK = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
-                const_cast<device bfloat*>(kv_k) + kv_base, dextents<int, 2>(kv_stride, int(step))
-            );
-            auto cS = opQK.get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
-            opQK.run(tQ, tK, cS);
-
-            float m0 = -1e30f, m1 = -1e30f;
             if (step == BKV) {
+                auto tK = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+                    const_cast<device bfloat*>(kv_k) + kv_base, dextents<int, 2>(kv_stride, int(BKV))
+                );
+                auto cS = opQK.get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
+                opQK.run(tQ, tK, cS);
+
+                float m0 = -1e30f, m1 = -1e30f;
                 #pragma clang loop unroll(full)
                 for (int i = 0; i < cS.get_capacity(); ++i) {
                     if (cS.is_valid_element(i)) {
@@ -2527,48 +2594,115 @@ kernel mg_gqa_attn_bf16_splitk(
                         if (uint(idx[1]) < 8u) m0 = max(m0, sv); else m1 = max(m1, sv);
                     }
                 }
-            } else {
+                m0 = max(m0, simd_shuffle_xor(m0, 1)); m0 = max(m0, simd_shuffle_xor(m0, 8));
+                m1 = max(m1, simd_shuffle_xor(m1, 1)); m1 = max(m1, simd_shuffle_xor(m1, 8));
+
+                float m_new0 = max(m_run0, m0), m_new1 = max(m_run1, m1);
+                float alpha0 = (m_run0 > -1e29f) ? exp2(m_run0 - m_new0) : 0.0f;
+                float alpha1 = (m_run1 > -1e29f) ? exp2(m_run1 - m_new1) : 0.0f;
+                float l0 = 0.0f, l1 = 0.0f;
                 #pragma clang loop unroll(full)
                 for (int i = 0; i < cS.get_capacity(); ++i) {
                     if (cS.is_valid_element(i)) {
                         auto idx = cS.get_multidimensional_index(i);
-                        float sv = (uint(idx[0]) < step) ? (cS[i] * scale_log2) : -1e30f; cS[i] = sv;
-                        if (uint(idx[1]) < 8u) m0 = max(m0, sv); else m1 = max(m1, sv);
+                        float sv = cS[i];
+                        if (uint(idx[1]) < 8u) { float pw = (sv > -1e29f) ? exp2(sv - m_new0) : 0.0f; cP[i] = bfloat(pw); l0 += pw; }
+                        else                   { float pw = (sv > -1e29f) ? exp2(sv - m_new1) : 0.0f; cP[i] = bfloat(pw); l1 += pw; }
+                    }
+                }
+                l0 += simd_shuffle_xor(l0, 1); l0 += simd_shuffle_xor(l0, 8);
+                l1 += simd_shuffle_xor(l1, 1); l1 += simd_shuffle_xor(l1, 8);
+                l_run0 = fma(l_run0, alpha0, l0); l_run1 = fma(l_run1, alpha1, l1);
+                m_run0 = m_new0; m_run1 = m_new1;
+
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < cO.get_capacity(); ++i) {
+                    if (cO.is_valid_element(i)) {
+                        auto idx = cO.get_multidimensional_index(i);
+                        cO[i] *= (uint(idx[1]) < 8u) ? alpha0 : alpha1;
+                    }
+                }
+                auto tV = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
+                    const_cast<device bfloat*>(kv_v) + kv_base, dextents<int, 2>(kv_stride, int(BKV))
+                );
+                opPV.run(cP, tV, cO);
+            } else {
+                constexpr auto dQK16 = mpp::tensor_ops::matmul2d_descriptor(
+                    16, 16, 128, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply
+                );
+                mpp::tensor_ops::matmul2d<dQK16, execution_simdgroup> opQK16;
+                constexpr auto dPV16 = mpp::tensor_ops::matmul2d_descriptor(
+                    16, 128, 16, false, false, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply
+                );
+                mpp::tensor_ops::matmul2d<dPV16, execution_simdgroup> opPV16;
+                auto cP16 = opPV16.get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+                threadgroup bfloat* sT = sTail + sg * (16u * 128u);
+                auto tTail = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>(sT, dextents<int, 2>(128, 16));
+
+                for (uint r0 = 0u; r0 < step; r0 += 16u) {
+                    uint rem = min(16u, step - r0);
+                    for (uint r = 0u; r < 16u; ++r) {
+                        bfloat4 kv = (r < rem)
+                            ? *(device const bfloat4*)(kv_k + kv_base + ulong(r0 + r) * ulong(kv_stride) + ulong(lane) * 4ul)
+                            : bfloat4(0.0bf);
+                        *(threadgroup bfloat4*)(sT + r * 128u + lane * 4u) = kv;
+                    }
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    auto cS16 = opQK16.get_destination_cooperative_tensor<decltype(tQ), decltype(tTail), float>();
+                    opQK16.run(tQ, tTail, cS16);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                    for (uint r = 0u; r < 16u; ++r) {
+                        bfloat4 vv = (r < rem)
+                            ? *(device const bfloat4*)(kv_v + kv_base + ulong(r0 + r) * ulong(kv_stride) + ulong(lane) * 4ul)
+                            : bfloat4(0.0bf);
+                        *(threadgroup bfloat4*)(sT + r * 128u + lane * 4u) = vv;
+                    }
+
+                    float m0 = -1e30f, m1 = -1e30f;
+                    #pragma clang loop unroll(full)
+                    for (int i = 0; i < cS16.get_capacity(); ++i) {
+                        if (cS16.is_valid_element(i)) {
+                            auto idx = cS16.get_multidimensional_index(i);
+                            float sv = (uint(idx[0]) < rem) ? (cS16[i] * scale_log2) : -1e30f;
+                            cS16[i] = sv;
+                            if (uint(idx[1]) < 8u) m0 = max(m0, sv); else m1 = max(m1, sv);
+                        }
+                    }
+                    m0 = max(m0, simd_shuffle_xor(m0, 1)); m0 = max(m0, simd_shuffle_xor(m0, 8));
+                    m1 = max(m1, simd_shuffle_xor(m1, 1)); m1 = max(m1, simd_shuffle_xor(m1, 8));
+
+                    float m_new0 = max(m_run0, m0), m_new1 = max(m_run1, m1);
+                    float alpha0 = (m_run0 > -1e29f) ? exp2(m_run0 - m_new0) : 0.0f;
+                    float alpha1 = (m_run1 > -1e29f) ? exp2(m_run1 - m_new1) : 0.0f;
+                    float l0 = 0.0f, l1 = 0.0f;
+                    #pragma clang loop unroll(full)
+                    for (int i = 0; i < cS16.get_capacity(); ++i) {
+                        if (cS16.is_valid_element(i)) {
+                            auto idx = cS16.get_multidimensional_index(i);
+                            float sv = cS16[i];
+                            if (uint(idx[1]) < 8u) { float pw = (sv > -1e29f) ? exp2(sv - m_new0) : 0.0f; cP16[i] = bfloat(pw); l0 += pw; }
+                            else                   { float pw = (sv > -1e29f) ? exp2(sv - m_new1) : 0.0f; cP16[i] = bfloat(pw); l1 += pw; }
+                        }
+                    }
+                    l0 += simd_shuffle_xor(l0, 1); l0 += simd_shuffle_xor(l0, 8);
+                    l1 += simd_shuffle_xor(l1, 1); l1 += simd_shuffle_xor(l1, 8);
+                    l_run0 = fma(l_run0, alpha0, l0); l_run1 = fma(l_run1, alpha1, l1);
+                    m_run0 = m_new0; m_run1 = m_new1;
+
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    auto cO16 = opPV16.get_destination_cooperative_tensor<decltype(cP16), decltype(tTail), float>();
+                    opPV16.run(cP16, tTail, cO16);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    #pragma clang loop unroll(full)
+                    for (int i = 0; i < cO.get_capacity(); ++i) {
+                        if (cO.is_valid_element(i)) {
+                            auto idx = cO.get_multidimensional_index(i);
+                            cO[i] = fma(cO[i], (uint(idx[1]) < 8u) ? alpha0 : alpha1, cO16[i]);
+                        }
                     }
                 }
             }
-            m0 = max(m0, simd_shuffle_xor(m0, 1)); m0 = max(m0, simd_shuffle_xor(m0, 8));
-            m1 = max(m1, simd_shuffle_xor(m1, 1)); m1 = max(m1, simd_shuffle_xor(m1, 8));
-
-            float m_new0 = max(m_run0, m0), m_new1 = max(m_run1, m1);
-            float alpha0 = (m_run0 > -1e29f) ? exp2(m_run0 - m_new0) : 0.0f;
-            float alpha1 = (m_run1 > -1e29f) ? exp2(m_run1 - m_new1) : 0.0f;
-            float l0 = 0.0f, l1 = 0.0f;
-            #pragma clang loop unroll(full)
-            for (int i = 0; i < cS.get_capacity(); ++i) {
-                if (cS.is_valid_element(i)) {
-                    auto idx = cS.get_multidimensional_index(i);
-                    float sv = cS[i];
-                    if (uint(idx[1]) < 8u) { float pw = (sv > -1e29f) ? exp2(sv - m_new0) : 0.0f; cP[i] = bfloat(pw); l0 += pw; }
-                    else                   { float pw = (sv > -1e29f) ? exp2(sv - m_new1) : 0.0f; cP[i] = bfloat(pw); l1 += pw; }
-                }
-            }
-            l0 += simd_shuffle_xor(l0, 1); l0 += simd_shuffle_xor(l0, 8);
-            l1 += simd_shuffle_xor(l1, 1); l1 += simd_shuffle_xor(l1, 8);
-            l_run0 = fma(l_run0, alpha0, l0); l_run1 = fma(l_run1, alpha1, l1);
-            m_run0 = m_new0; m_run1 = m_new1;
-
-            #pragma clang loop unroll(full)
-            for (int i = 0; i < cO.get_capacity(); ++i) {
-                if (cO.is_valid_element(i)) {
-                    auto idx = cO.get_multidimensional_index(i);
-                    cO[i] *= (uint(idx[1]) < 8u) ? alpha0 : alpha1;
-                }
-            }
-            auto tV = tensor<device bfloat, dextents<int, 2>, tensor_inline>(
-                const_cast<device bfloat*>(kv_v) + kv_base, dextents<int, 2>(kv_stride, int(step))
-            );
-            opPV.run(cP, tV, cO);
             k0 += step;
         }
 
