@@ -557,8 +557,8 @@ impl CudaPrinter {
                     BlockUnaryOp::Floor => format!("floorf({x})"),
                     BlockUnaryOp::Ceil => format!("ceilf({x})"),
                     BlockUnaryOp::RoundEven => format!("rintf({x})"),
-                    BlockUnaryOp::Sin => format!("sinf({x})"),
-                    BlockUnaryOp::Cos => format!("cosf({x})"),
+                    BlockUnaryOp::Sin => format!("__sinf({x})"),
+                    BlockUnaryOp::Cos => format!("__cosf({x})"),
                 }
             }
             BlockExpr::Binary { op, lhs, rhs } => {
