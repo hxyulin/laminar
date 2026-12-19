@@ -6601,6 +6601,7 @@ fn emit_custom_metal(
         params.push(format!("constant {sym}_params& p [[buffer({buf_idx})]]"));
     }
     params.push("uint3 tgid [[threadgroup_position_in_grid]]".to_owned());
+    params.push("uint3 ntg [[threadgroups_per_grid]]".to_owned());
     params.push("uint tid [[thread_index_in_threadgroup]]".to_owned());
     params.push("uint sg [[simdgroup_index_in_threadgroup]]".to_owned());
     params.push("uint lane [[thread_index_in_simdgroup]]".to_owned());
@@ -6613,7 +6614,10 @@ fn emit_custom_metal(
     if let Some(idx) = isolate_helper_ns {
         let _ = writeln!(out, "    using namespace laminar_k_{idx};");
     }
-    let _ = writeln!(out, "    (void)tgid; (void)tid; (void)sg; (void)lane;");
+    let _ = writeln!(
+        out,
+        "    (void)tgid; (void)ntg; (void)tid; (void)sg; (void)lane;"
+    );
 
     let default_out_enc = req
         .quantize_out
