@@ -3836,3 +3836,23 @@ fn test_live_metal_muse_glimmer_suite_compiles_all_48_kernels() {
             .unwrap_or_else(|e| panic!("Metal pipeline `{name}` failed to build: {e}"));
     }
 }
+
+#[test]
+fn test_live_metal_mistral5_suite_compiles_all_50_kernels() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = KernelCache::new(dir.path()).expect("KernelCache::new");
+    if !MetalRuntime::is_available(&cache) {
+        eprintln!("skipping live Metal Mistral 5 suite compile test (no Metal GPU)");
+        return;
+    }
+    let mtl = MetalRuntime::new(&cache).expect("MetalRuntime::new");
+    let progs = laminar_core::dsl::mistral5_suite_programs();
+    assert_eq!(progs.len(), 50);
+    let lib = mtl
+        .compile_bundle(&progs)
+        .expect("compile full 50-kernel Mistral 5 Metal bundle");
+    for &name in laminar_core::dsl::MISTRAL5_KERNEL_NAMES {
+        mtl.library_pipeline(&lib, name)
+            .unwrap_or_else(|e| panic!("Metal pipeline `{name}` failed to build: {e}"));
+    }
+}

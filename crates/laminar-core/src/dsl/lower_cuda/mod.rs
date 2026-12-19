@@ -1838,6 +1838,512 @@ fn emit_header(out: &mut String, program: &KernelProgram, arch: TargetArch, pdl_
              return y;\n\
          }}\n\
          \n\
+         __device__ __forceinline__ float e2m1_to_f32(uint32_t nib) {{\n\
+             const uint32_t m = nib & 7u;\n\
+             uint32_t bits = (m == 0u) ? 0u\n\
+                           : (m == 1u) ? 0x3F000000u\n\
+                           : (((126u + (m >> 1u)) << 23u) | ((m & 1u) << 22u));\n\
+             bits |= (nib & 8u) << 28u;\n\
+             return __uint_as_float(bits);\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {{\n\
+             return pack_bf16x2_f32(lo, hi);\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ uint4 load_u4_stream(const uint4* p) {{\n\
+             return load_weight_stream(p);\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ uint32_t load_u16_stream(const uint16_t* p) {{\n\
+             uint16_t v;\n\
+         #if SIPHON_HAS_AMPERE\n\
+             asm volatile(\"ld.global.L1::no_allocate.u16 %0, [%1];\" : \"=h\"(v) : \"l\"(p));\n\
+         #else\n\
+             v = ld_global_cs_u16(p);\n\
+         #endif\n\
+             return static_cast<uint32_t>(v);\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ float dot16_nvfp4_bf16(\n\
+             const __nv_bfloat16* __restrict__ x_blk,\n\
+             const uint8_t* __restrict__ w_blk8,\n\
+             uint8_t sc_byte\n\
+         ) {{\n\
+             const uint2 packed = *reinterpret_cast<const uint2*>(w_blk8);\n\
+             const float sc = e4m3_to_f32(sc_byte);\n\
+             return dot16_e2m1_bf16(reinterpret_cast<const uint32_t*>(x_blk), packed.x, packed.y) * sc;\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ float dot32_nvfp4_bf16(\n\
+             const __nv_bfloat16* __restrict__ x_blk32,\n\
+             const uint8_t* __restrict__ w_blk16,\n\
+             const uint8_t* __restrict__ sc_pair\n\
+         ) {{\n\
+             const uint4 wv = *reinterpret_cast<const uint4*>(w_blk16);\n\
+             const uint32_t s_bits = static_cast<uint32_t>(sc_pair[0]) | (static_cast<uint32_t>(sc_pair[1]) << 8u);\n\
+             const float2 sc = e4m3x2_to_float2(s_bits);\n\
+             const uint32_t* xp = reinterpret_cast<const uint32_t*>(x_blk32);\n\
+             const float d0 = dot16_e2m1_bf16(xp, wv.x, wv.y);\n\
+             const float d1 = dot16_e2m1_bf16(xp + 8, wv.z, wv.w);\n\
+             return fmaf(d1, sc.y, d0 * sc.x);\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ void dot8_split_reg(uint32_t w, uint4 xv, float& a0, float& a1) {{\n\
+             const float2 p0 = e2m1x2_to_float2(w & 0xFFu);\n\
+             const float2 p1 = e2m1x2_to_float2((w >> 8u) & 0xFFu);\n\
+             const float2 p2 = e2m1x2_to_float2((w >> 16u) & 0xFFu);\n\
+             const float2 p3 = e2m1x2_to_float2(w >> 24u);\n\
+             a0 = fmaf(bf16_lo(xv.x), p0.x, a0);\n\
+             a1 = fmaf(bf16_hi(xv.x), p0.y, a1);\n\
+             a0 = fmaf(bf16_lo(xv.y), p1.x, a0);\n\
+             a1 = fmaf(bf16_hi(xv.y), p1.y, a1);\n\
+             a0 = fmaf(bf16_lo(xv.z), p2.x, a0);\n\
+             a1 = fmaf(bf16_hi(xv.z), p2.y, a1);\n\
+             a0 = fmaf(bf16_lo(xv.w), p3.x, a0);\n\
+             a1 = fmaf(bf16_hi(xv.w), p3.y, a1);\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ float dot32_nvfp4_reg(\n\
+             uint4 x0, uint4 x1, uint4 x2, uint4 x3,\n\
+             uint4 wv, uint32_t s_bits\n\
+         ) {{\n\
+             const float2 sc = e4m3x2_to_float2(s_bits);\n\
+             float g0a = 0.0f, g0b = 0.0f;\n\
+             dot8_split_reg(wv.x, x0, g0a, g0b);\n\
+             dot8_split_reg(wv.y, x1, g0a, g0b);\n\
+             float g1a = 0.0f, g1b = 0.0f;\n\
+             dot8_split_reg(wv.z, x2, g1a, g1b);\n\
+             dot8_split_reg(wv.w, x3, g1a, g1b);\n\
+             return fmaf(sc.y, g1a + g1b, sc.x * (g0a + g0b));\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ int q_offset(int row, int u) {{\n\
+             return row * 64 + ((u ^ ((row >> 1) & 3)) << 4);\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ void cp_async16_cg_zfill(uint32_t dst_smem, const void* src, int src_bytes) {{\n\
+         #if SIPHON_HAS_AMPERE\n\
+             asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16, %2;\\n\"\n\
+                          :: \"r\"(dst_smem), \"l\"(src), \"r\"(src_bytes) : \"memory\");\n\
+         #else\n\
+             (void)dst_smem; (void)src; (void)src_bytes;\n\
+         #endif\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ void cp_async16_cg_evict_zfill(uint32_t dst_smem, const void* src, int src_bytes, uint64_t policy) {{\n\
+         #if SIPHON_HAS_AMPERE\n\
+             asm volatile(\"cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;\\n\"\n\
+                          :: \"r\"(dst_smem), \"l\"(src), \"r\"(src_bytes), \"l\"(policy) : \"memory\");\n\
+         #else\n\
+             (void)dst_smem; (void)src; (void)src_bytes; (void)policy;\n\
+         #endif\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ void cp_async16_ca_zfill(uint32_t dst_smem, const void* src, int src_bytes) {{\n\
+         #if SIPHON_HAS_AMPERE\n\
+             asm volatile(\"cp.async.ca.shared.global [%0], [%1], 16, %2;\\n\"\n\
+                          :: \"r\"(dst_smem), \"l\"(src), \"r\"(src_bytes) : \"memory\");\n\
+         #else\n\
+             (void)dst_smem; (void)src; (void)src_bytes;\n\
+         #endif\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ void cp_async8_ca_zfill(uint32_t dst_smem, const void* src, int src_bytes) {{\n\
+         #if SIPHON_HAS_AMPERE\n\
+             asm volatile(\"cp.async.ca.shared.global [%0], [%1], 8, %2;\\n\"\n\
+                          :: \"r\"(dst_smem), \"l\"(src), \"r\"(src_bytes) : \"memory\");\n\
+         #else\n\
+             (void)dst_smem; (void)src; (void)src_bytes;\n\
+         #endif\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ void cp_async4_ca_zfill(uint32_t dst_smem, const void* src, int src_bytes) {{\n\
+         #if SIPHON_HAS_AMPERE\n\
+             asm volatile(\"cp.async.ca.shared.global [%0], [%1], 4, %2;\\n\"\n\
+                          :: \"r\"(dst_smem), \"l\"(src), \"r\"(src_bytes) : \"memory\");\n\
+         #else\n\
+             (void)dst_smem; (void)src; (void)src_bytes;\n\
+         #endif\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ void cp_async16_cg_ptr(void* dst, const void* src) {{\n\
+             const uint32_t smem = smem_addr(dst);\n\
+             asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16;\" :: \"r\"(smem), \"l\"(src));\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ void cp_async16_cg_evict_ptr(void* dst, const void* src, uint64_t policy) {{\n\
+             const uint32_t smem = smem_addr(dst);\n\
+             asm volatile(\"cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\" :: \"r\"(smem), \"l\"(src), \"l\"(policy));\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ void cp_async16_cg_evict_ptr_zfill(void* dst, const void* src, int valid_bytes, uint64_t policy) {{\n\
+             const uint32_t smem = smem_addr(dst);\n\
+             asm volatile(\"cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;\"\n\
+                          :: \"r\"(smem), \"l\"(src), \"r\"(valid_bytes), \"l\"(policy));\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ void cp_async16_cg_ptr_zfill(void* dst, const void* src, int valid_bytes) {{\n\
+             const uint32_t smem = smem_addr(dst);\n\
+             asm volatile(\"cp.async.cg.shared.global [%0], [%1], 16, %2;\" :: \"r\"(smem), \"l\"(src), \"r\"(valid_bytes));\n\
+         }}\n\
+         \n\
+         template <int kN>\n\
+         __device__ __forceinline__ void cp_async_wait_n() {{\n\
+         #if SIPHON_HAS_AMPERE\n\
+             asm volatile(\"cp.async.wait_group %0;\\n\" :: \"n\"(kN) : \"memory\");\n\
+         #endif\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ uint32_t f16x2_to_scaled_bf16x2(uint32_t u) {{\n\
+             return ((u & 0x7fff7fffu) >> 3u) | (u & 0x80008000u);\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ void e4m3x2_scale_pairs(uint32_t bits, uint32_t& lo_pair, uint32_t& hi_pair) {{\n\
+             const uint32_t scaled = f16x2_to_scaled_bf16x2(e4m3x2_to_f16x2(bits));\n\
+             const uint32_t lifted = bf16x2_mul(bf16x2_mul(scaled, 0x77807780u), 0x77807780u);\n\
+             const uint32_t lo = lifted & 0xffffu;\n\
+             const uint32_t hi = lifted >> 16u;\n\
+             lo_pair = lo | (lo << 16u);\n\
+             hi_pair = hi | (hi << 16u);\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ uint32_t e2m1x2_to_scaled_bf16x2(uint32_t byte) {{\n\
+         #if SIPHON_HAS_BLACKWELL_FP4\n\
+             uint32_t h;\n\
+             asm(\"{{ .reg .b8 b0, b1, b2, b3; mov.b32 {{b0, b1, b2, b3}}, %1; cvt.rn.f16x2.e2m1x2 %0, b0; }}\" : \"=r\"(h) : \"r\"(byte));\n\
+             return f16x2_to_scaled_bf16x2(h);\n\
+         #else\n\
+             const uint32_t select = ((byte & 0x7u) << 4u) | ((byte & 0x70u) << 8u);\n\
+             uint32_t h;\n\
+             asm(\"prmt.b32 %0, %1, %2, %3;\" : \"=r\"(h) : \"r\"(0x3e3c3800u), \"r\"(0x46444240u), \"r\"(select));\n\
+             return (h >> 3u) | ((byte & 0x8u) << 12u) | ((byte & 0x80u) << 24u);\n\
+         #endif\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ uint32_t e2m1x2_to_bf16x2_scaled(uint32_t byte, uint32_t scale_p112) {{\n\
+             return bf16x2_mul(e2m1x2_to_scaled_bf16x2(byte), scale_p112);\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ uint32_t pack_e4m3x4_f32(float a, float b, float c, float d) {{\n\
+         #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890\n\
+             uint32_t r;\n\
+             asm(\"{{\\n.reg .b16 lo, hi;\\n\"\n\
+                 \"cvt.rn.satfinite.e4m3x2.f32 lo, %2, %1;\\n\"\n\
+                 \"cvt.rn.satfinite.e4m3x2.f32 hi, %4, %3;\\n\"\n\
+                 \"mov.b32 %0, {{lo, hi}};\\n}}\"\n\
+                 : \"=r\"(r)\n\
+                 : \"f\"(a), \"f\"(b), \"f\"(c), \"f\"(d));\n\
+             return r;\n\
+         #else\n\
+             return static_cast<uint32_t>(f32_to_fp8_e4m3_bits(a))\n\
+                  | (static_cast<uint32_t>(f32_to_fp8_e4m3_bits(b)) << 8u)\n\
+                  | (static_cast<uint32_t>(f32_to_fp8_e4m3_bits(c)) << 16u)\n\
+                  | (static_cast<uint32_t>(f32_to_fp8_e4m3_bits(d)) << 24u);\n\
+         #endif\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ uint32_t pack_e4m3x4_f16x2(uint32_t h0, uint32_t h1) {{\n\
+         #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890\n\
+             uint32_t r;\n\
+             asm(\"{{\\n.reg .b16 lo, hi;\\n\"\n\
+                 \"cvt.rn.satfinite.e4m3x2.f16x2 lo, %1;\\n\"\n\
+                 \"cvt.rn.satfinite.e4m3x2.f16x2 hi, %2;\\n\"\n\
+                 \"mov.b32 %0, {{lo, hi}};\\n}}\"\n\
+                 : \"=r\"(r)\n\
+                 : \"r\"(h0), \"r\"(h1));\n\
+             return r;\n\
+         #else\n\
+             const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));\n\
+             const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));\n\
+             return pack_e4m3x4_f32(f0.x, f0.y, f1.x, f1.y);\n\
+         #endif\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ uint32_t e2m1x2_to_f16x2(uint32_t byte) {{\n\
+         #if SIPHON_HAS_BLACKWELL_FP4\n\
+             uint32_t h;\n\
+             asm(\"{{ .reg .b8 b0, b1, b2, b3; mov.b32 {{b0, b1, b2, b3}}, %1; cvt.rn.f16x2.e2m1x2 %0, b0; }}\"\n\
+                 : \"=r\"(h) : \"r\"(byte));\n\
+             return h;\n\
+         #else\n\
+             const uint32_t select = ((byte & 0x7u) << 4u) | ((byte & 0x70u) << 8u);\n\
+             uint32_t h;\n\
+             asm(\"prmt.b32 %0, %1, %2, %3;\" : \"=r\"(h) : \"r\"(0x3e3c3800u), \"r\"(0x46444240u), \"r\"(select));\n\
+             return h | ((byte & 0x8u) << 12u) | ((byte & 0x80u) << 24u);\n\
+         #endif\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ uint32_t e2m1x4_scaled_to_e4m3x4(uint32_t w2bytes, __half2 hr) {{\n\
+             const uint32_t h0_u = e2m1x2_to_f16x2(w2bytes);\n\
+             const uint32_t h1_u = e2m1x2_to_f16x2(w2bytes >> 8u);\n\
+             const __half2 m0 = __hmul2(*reinterpret_cast<const __half2*>(&h0_u), hr);\n\
+             const __half2 m1 = __hmul2(*reinterpret_cast<const __half2*>(&h1_u), hr);\n\
+             return pack_e4m3x4_f16x2(\n\
+                 *reinterpret_cast<const uint32_t*>(&m0),\n\
+                 *reinterpret_cast<const uint32_t*>(&m1)\n\
+             );\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ void w4a8_load_nvfp4_pair(\n\
+             const uint8_t* __restrict__ w_u8,\n\
+             const uint8_t* __restrict__ sc_u8,\n\
+             uint32_t row, uint32_t n, uint32_t k, uint32_t half_k, uint32_t n_blk,\n\
+             uint32_t k_off, uint4& wv, uint32_t& sc_pair\n\
+         ) {{\n\
+             if (row < n && k_off + 32u <= k) {{\n\
+                 const uint64_t w_byte = static_cast<uint64_t>(row) * static_cast<uint64_t>(half_k) + (k_off >> 1u);\n\
+                 if ((half_k & 15u) == 0u) {{\n\
+                     wv = *reinterpret_cast<const uint4*>(w_u8 + w_byte);\n\
+                 }} else {{\n\
+                     const uint2 lo = *reinterpret_cast<const uint2*>(w_u8 + w_byte);\n\
+                     const uint2 hi = *reinterpret_cast<const uint2*>(w_u8 + w_byte + 8u);\n\
+                     wv = make_uint4(lo.x, lo.y, hi.x, hi.y);\n\
+                 }}\n\
+                 const uint8_t* sp = sc_u8 + static_cast<uint64_t>(row) * static_cast<uint64_t>(n_blk) + (k_off >> 4u);\n\
+                 sc_pair = static_cast<uint32_t>(sp[0]) | (static_cast<uint32_t>(sp[1]) << 8u);\n\
+             }} else if (row < n && k_off + 16u <= k) {{\n\
+                 const uint64_t w_byte = static_cast<uint64_t>(row) * static_cast<uint64_t>(half_k) + (k_off >> 1u);\n\
+                 const uint2 lo = *reinterpret_cast<const uint2*>(w_u8 + w_byte);\n\
+                 wv = make_uint4(lo.x, lo.y, 0u, 0u);\n\
+                 const uint8_t* sp = sc_u8 + static_cast<uint64_t>(row) * static_cast<uint64_t>(n_blk) + (k_off >> 4u);\n\
+                 sc_pair = static_cast<uint32_t>(sp[0]);\n\
+             }} else {{\n\
+                 wv = make_uint4(0u, 0u, 0u, 0u);\n\
+                 sc_pair = 0u;\n\
+             }}\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ void w4a8_unpack_pair_to_smem(\n\
+             uint4 wv, uint32_t sc_pair,\n\
+             uint8_t* __restrict__ b_smem_base,\n\
+             float* __restrict__ spair_dst,\n\
+             int nr, int hk\n\
+         ) {{\n\
+             const uint32_t sh2 = e4m3x2_to_f16x2(sc_pair);\n\
+             const float2 fs = __half22float2(*reinterpret_cast<const __half2*>(&sh2));\n\
+             const float s_pair = fmaxf(fabsf(fs.x), fabsf(fs.y));\n\
+             const float inv_sp = (s_pair > 0.0f) ? __fdividef(1.0f, s_pair) : 0.0f;\n\
+             const __half2 hr0 = __float2half2_rn(fs.x * inv_sp);\n\
+             const __half2 hr1 = __float2half2_rn(fs.y * inv_sp);\n\
+             uint4 out0, out1;\n\
+             out0.x = e2m1x4_scaled_to_e4m3x4(wv.x, hr0);\n\
+             out0.y = e2m1x4_scaled_to_e4m3x4(wv.x >> 16u, hr0);\n\
+             out0.z = e2m1x4_scaled_to_e4m3x4(wv.y, hr0);\n\
+             out0.w = e2m1x4_scaled_to_e4m3x4(wv.y >> 16u, hr0);\n\
+             out1.x = e2m1x4_scaled_to_e4m3x4(wv.z, hr1);\n\
+             out1.y = e2m1x4_scaled_to_e4m3x4(wv.z >> 16u, hr1);\n\
+             out1.z = e2m1x4_scaled_to_e4m3x4(wv.w, hr1);\n\
+             out1.w = e2m1x4_scaled_to_e4m3x4(wv.w >> 16u, hr1);\n\
+             *reinterpret_cast<uint4*>(b_smem_base + q_offset(nr, 2 * hk + 0)) = out0;\n\
+             *reinterpret_cast<uint4*>(b_smem_base + q_offset(nr, 2 * hk + 1)) = out1;\n\
+             *spair_dst = s_pair;\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ float2 lds_float2(uint32_t smem_addr_u) {{\n\
+             float2 v;\n\
+             asm volatile(\"ld.shared.v2.f32 {{%0, %1}}, [%2];\\n\" : \"=f\"(v.x), \"=f\"(v.y) : \"r\"(smem_addr_u));\n\
+             return v;\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ void mma_fp8_m16n8k32_f16_zero(\n\
+             uint32_t& h0, uint32_t& h1,\n\
+             const uint32_t (&a)[4],\n\
+             uint32_t b0, uint32_t b1\n\
+         ) {{\n\
+         #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890\n\
+             const uint32_t zero = 0u;\n\
+             asm volatile(\n\
+                 \"mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 \"\n\
+                 \"{{%0,%1}}, {{%2,%3,%4,%5}}, {{%6,%7}}, {{%8,%8}};\\n\"\n\
+                 : \"=r\"(h0), \"=r\"(h1)\n\
+                 : \"r\"(a[0]), \"r\"(a[1]), \"r\"(a[2]), \"r\"(a[3]), \"r\"(b0), \"r\"(b1), \"r\"(zero)\n\
+             );\n\
+         #else\n\
+             h0 = 0u; h1 = 0u;\n\
+             (void)a; (void)b0; (void)b1;\n\
+         #endif\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ void f16x4_fma_cols(\n\
+             float (&c)[4], uint32_t h0, uint32_t h1, float sc0, float sc1\n\
+         ) {{\n\
+             const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));\n\
+             const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));\n\
+             c[0] = fmaf(f0.x, sc0, c[0]);\n\
+             c[1] = fmaf(f0.y, sc1, c[1]);\n\
+             c[2] = fmaf(f1.x, sc0, c[2]);\n\
+             c[3] = fmaf(f1.y, sc1, c[3]);\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ uint32_t bf16x2_to_f16x2_div16(uint32_t bx2) {{\n\
+             const float lo = __uint_as_float(bx2 << 16u) * 0.0625f;\n\
+             const float hi = __uint_as_float(bx2 & 0xffff0000u) * 0.0625f;\n\
+             const __half2 h = __floats2half2_rn(lo, hi);\n\
+             return *reinterpret_cast<const uint32_t*>(&h);\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ float2 e4m3x2_to_f32_pair(uint32_t bits) {{\n\
+             const uint32_t h = e4m3x2_to_f16x2(bits);\n\
+             return __half22float2(*reinterpret_cast<const __half2*>(&h));\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ void mma_f16_m16n8k16_zero(\n\
+             uint32_t& h0, uint32_t& h1,\n\
+             uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,\n\
+             uint32_t b0, uint32_t b1\n\
+         ) {{\n\
+             const uint32_t zero = 0u;\n\
+             asm volatile(\n\
+                 \"mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 \"\n\
+                 \"{{%0,%1}}, {{%2,%3,%4,%5}}, {{%6,%7}}, {{%8,%8}};\\n\"\n\
+                 : \"=r\"(h0), \"=r\"(h1)\n\
+                 : \"r\"(a0), \"r\"(a1), \"r\"(a2), \"r\"(a3), \"r\"(b0), \"r\"(b1), \"r\"(zero)\n\
+             );\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ void sm89_m16_stage_step(\n\
+             const uint4* __restrict__ slot,\n\
+             const uint32_t* __restrict__ xp0_u32,\n\
+             const uint32_t* __restrict__ xp1_u32,\n\
+             uint32_t st, uint32_t half_k,\n\
+             bool live0, bool live1,\n\
+             uint32_t g, uint32_t t,\n\
+             float (&acc0)[4], float (&acc1)[4]\n\
+         ) {{\n\
+             constexpr uint32_t kValVecs = 128u;\n\
+             auto val_idx = [](uint32_t r, uint32_t c) -> uint32_t {{ return r * 8u + (c ^ (r & 7u)); }};\n\
+             const uint16_t* sc0a = reinterpret_cast<const uint16_t*>(slot + kValVecs + (2u * t));\n\
+             const uint16_t* sc0b = reinterpret_cast<const uint16_t*>(slot + kValVecs + (2u * t + 1u));\n\
+             const uint16_t* sc1a = reinterpret_cast<const uint16_t*>(slot + kValVecs + (8u + 2u * t));\n\
+             const uint16_t* sc1b = reinterpret_cast<const uint16_t*>(slot + kValVecs + (8u + 2u * t + 1u));\n\
+             const uint32_t k_base_u32 = st * 128u;\n\
+             const uint32_t sh = t << 3u;\n\
+             #pragma unroll 2\n\
+             for (uint32_t c = 0u; c < 8u; ++c) {{\n\
+                 const uint4 w0_v = slot[val_idx(g, c)];\n\
+                 const uint4 w8_v = slot[val_idx(g + 8u, c)];\n\
+                 const float2 s0a = e4m3x2_to_f32_pair(sc0a[c]);\n\
+                 const float2 s0b = e4m3x2_to_f32_pair(sc0b[c]);\n\
+                 const float2 s1a = e4m3x2_to_f32_pair(sc1a[c]);\n\
+                 const float2 s1b = e4m3x2_to_f32_pair(sc1b[c]);\n\
+                 const uint32_t k_u32 = k_base_u32 + c * 16u;\n\
+                 uint32_t d00, d01, d10, d11;\n\
+                 {{\n\
+                     const uint32_t x0_lo = (live0 && k_u32 + t < half_k) ? __ldg(xp0_u32 + k_u32 + t) : 0u;\n\
+                     const uint32_t x0_hi = (live0 && k_u32 + 4u + t < half_k) ? __ldg(xp0_u32 + k_u32 + 4u + t) : 0u;\n\
+                     const uint32_t x1_lo = (live1 && k_u32 + t < half_k) ? __ldg(xp1_u32 + k_u32 + t) : 0u;\n\
+                     const uint32_t x1_hi = (live1 && k_u32 + 4u + t < half_k) ? __ldg(xp1_u32 + k_u32 + 4u + t) : 0u;\n\
+                     const uint32_t a0 = bf16x2_to_f16x2_div16(x0_lo);\n\
+                     const uint32_t a1 = bf16x2_to_f16x2_div16(x1_lo);\n\
+                     const uint32_t a2 = bf16x2_to_f16x2_div16(x0_hi);\n\
+                     const uint32_t a3 = bf16x2_to_f16x2_div16(x1_hi);\n\
+                     mma_f16_m16n8k16_zero(d00, d01, a0, a1, a2, a3, e2m1x2_to_f16x2(w0_v.x >> sh), e2m1x2_to_f16x2(w0_v.y >> sh));\n\
+                     mma_f16_m16n8k16_zero(d10, d11, a0, a1, a2, a3, e2m1x2_to_f16x2(w8_v.x >> sh), e2m1x2_to_f16x2(w8_v.y >> sh));\n\
+                     f16x4_fma_cols(acc0, d00, d01, s0a.x, s0b.x);\n\
+                     f16x4_fma_cols(acc1, d10, d11, s1a.x, s1b.x);\n\
+                 }}\n\
+                 {{\n\
+                     const uint32_t x0_lo = (live0 && k_u32 + 8u + t < half_k) ? __ldg(xp0_u32 + k_u32 + 8u + t) : 0u;\n\
+                     const uint32_t x0_hi = (live0 && k_u32 + 12u + t < half_k) ? __ldg(xp0_u32 + k_u32 + 12u + t) : 0u;\n\
+                     const uint32_t x1_lo = (live1 && k_u32 + 8u + t < half_k) ? __ldg(xp1_u32 + k_u32 + 8u + t) : 0u;\n\
+                     const uint32_t x1_hi = (live1 && k_u32 + 12u + t < half_k) ? __ldg(xp1_u32 + k_u32 + 12u + t) : 0u;\n\
+                     const uint32_t a0 = bf16x2_to_f16x2_div16(x0_lo);\n\
+                     const uint32_t a1 = bf16x2_to_f16x2_div16(x1_lo);\n\
+                     const uint32_t a2 = bf16x2_to_f16x2_div16(x0_hi);\n\
+                     const uint32_t a3 = bf16x2_to_f16x2_div16(x1_hi);\n\
+                     mma_f16_m16n8k16_zero(d00, d01, a0, a1, a2, a3, e2m1x2_to_f16x2(w0_v.z >> sh), e2m1x2_to_f16x2(w0_v.w >> sh));\n\
+                     mma_f16_m16n8k16_zero(d10, d11, a0, a1, a2, a3, e2m1x2_to_f16x2(w8_v.z >> sh), e2m1x2_to_f16x2(w8_v.w >> sh));\n\
+                     f16x4_fma_cols(acc0, d00, d01, s0a.y, s0b.y);\n\
+                     f16x4_fma_cols(acc1, d10, d11, s1a.y, s1b.y);\n\
+                 }}\n\
+             }}\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ void sm89_m16_stage_step_dual(\n\
+             const uint4* __restrict__ sg_slot,\n\
+             const uint4* __restrict__ su_slot,\n\
+             const uint32_t* __restrict__ xp0_u32,\n\
+             const uint32_t* __restrict__ xp1_u32,\n\
+             uint32_t st, uint32_t half_k,\n\
+             bool live0, bool live1,\n\
+             uint32_t g, uint32_t t,\n\
+             float (&ag0)[4], float (&ag1)[4],\n\
+             float (&au0)[4], float (&au1)[4]\n\
+         ) {{\n\
+             constexpr uint32_t kValVecs = 128u;\n\
+             auto val_idx = [](uint32_t r, uint32_t c) -> uint32_t {{ return r * 8u + (c ^ (r & 7u)); }};\n\
+             const uint16_t* scg0a = reinterpret_cast<const uint16_t*>(sg_slot + kValVecs + (2u * t));\n\
+             const uint16_t* scg0b = reinterpret_cast<const uint16_t*>(sg_slot + kValVecs + (2u * t + 1u));\n\
+             const uint16_t* scg1a = reinterpret_cast<const uint16_t*>(sg_slot + kValVecs + (8u + 2u * t));\n\
+             const uint16_t* scg1b = reinterpret_cast<const uint16_t*>(sg_slot + kValVecs + (8u + 2u * t + 1u));\n\
+             const uint16_t* scu0a = reinterpret_cast<const uint16_t*>(su_slot + kValVecs + (2u * t));\n\
+             const uint16_t* scu0b = reinterpret_cast<const uint16_t*>(su_slot + kValVecs + (2u * t + 1u));\n\
+             const uint16_t* scu1a = reinterpret_cast<const uint16_t*>(su_slot + kValVecs + (8u + 2u * t));\n\
+             const uint16_t* scu1b = reinterpret_cast<const uint16_t*>(su_slot + kValVecs + (8u + 2u * t + 1u));\n\
+             const uint32_t k_base_u32 = st * 128u;\n\
+             const uint32_t sh = t << 3u;\n\
+             #pragma unroll 1\n\
+             for (uint32_t c = 0u; c < 8u; ++c) {{\n\
+                 const uint4 wg0_v = sg_slot[val_idx(g, c)];\n\
+                 const uint4 wg8_v = sg_slot[val_idx(g + 8u, c)];\n\
+                 const uint4 wu0_v = su_slot[val_idx(g, c)];\n\
+                 const uint4 wu8_v = su_slot[val_idx(g + 8u, c)];\n\
+                 const float2 sg0a = e4m3x2_to_f32_pair(scg0a[c]);\n\
+                 const float2 sg0b = e4m3x2_to_f32_pair(scg0b[c]);\n\
+                 const float2 sg1a = e4m3x2_to_f32_pair(scg1a[c]);\n\
+                 const float2 sg1b = e4m3x2_to_f32_pair(scg1b[c]);\n\
+                 const float2 su0a = e4m3x2_to_f32_pair(scu0a[c]);\n\
+                 const float2 su0b = e4m3x2_to_f32_pair(scu0b[c]);\n\
+                 const float2 su1a = e4m3x2_to_f32_pair(scu1a[c]);\n\
+                 const float2 su1b = e4m3x2_to_f32_pair(scu1b[c]);\n\
+                 const uint32_t k_u32 = k_base_u32 + c * 16u;\n\
+                 uint32_t dg00, dg01, dg10, dg11, du00, du01, du10, du11;\n\
+                 {{\n\
+                     const uint32_t x0_lo = (live0 && k_u32 + t < half_k) ? __ldg(xp0_u32 + k_u32 + t) : 0u;\n\
+                     const uint32_t x0_hi = (live0 && k_u32 + 4u + t < half_k) ? __ldg(xp0_u32 + k_u32 + 4u + t) : 0u;\n\
+                     const uint32_t x1_lo = (live1 && k_u32 + t < half_k) ? __ldg(xp1_u32 + k_u32 + t) : 0u;\n\
+                     const uint32_t x1_hi = (live1 && k_u32 + 4u + t < half_k) ? __ldg(xp1_u32 + k_u32 + 4u + t) : 0u;\n\
+                     const uint32_t a0 = bf16x2_to_f16x2_div16(x0_lo);\n\
+                     const uint32_t a1 = bf16x2_to_f16x2_div16(x1_lo);\n\
+                     const uint32_t a2 = bf16x2_to_f16x2_div16(x0_hi);\n\
+                     const uint32_t a3 = bf16x2_to_f16x2_div16(x1_hi);\n\
+                     mma_f16_m16n8k16_zero(dg00, dg01, a0, a1, a2, a3, e2m1x2_to_f16x2(wg0_v.x >> sh), e2m1x2_to_f16x2(wg0_v.y >> sh));\n\
+                     mma_f16_m16n8k16_zero(dg10, dg11, a0, a1, a2, a3, e2m1x2_to_f16x2(wg8_v.x >> sh), e2m1x2_to_f16x2(wg8_v.y >> sh));\n\
+                     mma_f16_m16n8k16_zero(du00, du01, a0, a1, a2, a3, e2m1x2_to_f16x2(wu0_v.x >> sh), e2m1x2_to_f16x2(wu0_v.y >> sh));\n\
+                     mma_f16_m16n8k16_zero(du10, du11, a0, a1, a2, a3, e2m1x2_to_f16x2(wu8_v.x >> sh), e2m1x2_to_f16x2(wu8_v.y >> sh));\n\
+                     f16x4_fma_cols(ag0, dg00, dg01, sg0a.x, sg0b.x);\n\
+                     f16x4_fma_cols(ag1, dg10, dg11, sg1a.x, sg1b.x);\n\
+                     f16x4_fma_cols(au0, du00, du01, su0a.x, su0b.x);\n\
+                     f16x4_fma_cols(au1, du10, du11, su1a.x, su1b.x);\n\
+                 }}\n\
+                 {{\n\
+                     const uint32_t x0_lo = (live0 && k_u32 + 8u + t < half_k) ? __ldg(xp0_u32 + k_u32 + 8u + t) : 0u;\n\
+                     const uint32_t x0_hi = (live0 && k_u32 + 12u + t < half_k) ? __ldg(xp0_u32 + k_u32 + 12u + t) : 0u;\n\
+                     const uint32_t x1_lo = (live1 && k_u32 + 8u + t < half_k) ? __ldg(xp1_u32 + k_u32 + 8u + t) : 0u;\n\
+                     const uint32_t x1_hi = (live1 && k_u32 + 12u + t < half_k) ? __ldg(xp1_u32 + k_u32 + 12u + t) : 0u;\n\
+                     const uint32_t a0 = bf16x2_to_f16x2_div16(x0_lo);\n\
+                     const uint32_t a1 = bf16x2_to_f16x2_div16(x1_lo);\n\
+                     const uint32_t a2 = bf16x2_to_f16x2_div16(x0_hi);\n\
+                     const uint32_t a3 = bf16x2_to_f16x2_div16(x1_hi);\n\
+                     mma_f16_m16n8k16_zero(dg00, dg01, a0, a1, a2, a3, e2m1x2_to_f16x2(wg0_v.z >> sh), e2m1x2_to_f16x2(wg0_v.w >> sh));\n\
+                     mma_f16_m16n8k16_zero(dg10, dg11, a0, a1, a2, a3, e2m1x2_to_f16x2(wg8_v.z >> sh), e2m1x2_to_f16x2(wg8_v.w >> sh));\n\
+                     mma_f16_m16n8k16_zero(du00, du01, a0, a1, a2, a3, e2m1x2_to_f16x2(wu0_v.z >> sh), e2m1x2_to_f16x2(wu0_v.w >> sh));\n\
+                     mma_f16_m16n8k16_zero(du10, du11, a0, a1, a2, a3, e2m1x2_to_f16x2(wu8_v.z >> sh), e2m1x2_to_f16x2(wu8_v.w >> sh));\n\
+                     f16x4_fma_cols(ag0, dg00, dg01, sg0a.y, sg0b.y);\n\
+                     f16x4_fma_cols(ag1, dg10, dg11, sg1a.y, sg1b.y);\n\
+                     f16x4_fma_cols(au0, du00, du01, su0a.y, su0b.y);\n\
+                     f16x4_fma_cols(au1, du10, du11, su1a.y, su1b.y);\n\
+                 }}\n\
+             }}\n\
+         }}\n\
+         \n\
+         __device__ __forceinline__ uint32_t float_to_ordered_u32(float f) {{\n\
+             const uint32_t u = __float_as_uint(f);\n\
+             const uint32_t mask = (u & 0x80000000u) ? 0xffffffffu : 0x80000000u;\n\
+             return u ^ mask;\n\
+         }}\n\
+         \n\
          __device__ __forceinline__ void mma_f16_m16n8k8_f32(\n\
              float* c, uint32_t a0, uint32_t a1, uint32_t b0) {{\n\
              asm volatile(\n\

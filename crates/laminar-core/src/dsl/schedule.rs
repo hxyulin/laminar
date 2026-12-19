@@ -987,7 +987,7 @@ impl TileSchedule {
         }
 
         if let Some(limit) = arch.max_smem_bytes() {
-            let needed = self.estimate_smem_bytes(body);
+            let needed = self.estimate_smem_bytes_for_arch(body, arch);
             ensure!(
                 needed <= limit,
                 "shared memory budget overflow on {arch}: schedule requires {needed} bytes (declared dynamic {}), exceeding limit of {limit} bytes",
@@ -1058,7 +1058,7 @@ impl TileSchedule {
                     _ => MmaInst::CudaM16n8k8F16,
                 };
                 s.vec_bytes = s.vec_bytes.clamp(4, 16).next_power_of_two().min(16);
-                s.clamp_smem_for_limit(body, CUDA_SM75_MAX_SMEM_BYTES);
+                s.clamp_smem_for_limit(body, arch, CUDA_SM75_MAX_SMEM_BYTES);
             }
             TargetArch::CudaSm80 | TargetArch::CudaSm86 => {
                 s.pdl = PdlPolicy::disabled();
@@ -1131,7 +1131,7 @@ impl TileSchedule {
                 } else {
                     CUDA_MAX_SMEM_BYTES
                 };
-                s.clamp_smem_for_limit(body, smem_limit);
+                s.clamp_smem_for_limit(body, arch, smem_limit);
             }
             TargetArch::CudaSm89 => {
                 s.pdl = PdlPolicy::disabled();
@@ -1208,7 +1208,7 @@ impl TileSchedule {
                 ) {
                     s.occupancy.min_blocks_per_sm = s.occupancy.min_blocks_per_sm.min(6);
                 }
-                s.clamp_smem_for_limit(body, CUDA_MAX_SMEM_BYTES);
+                s.clamp_smem_for_limit(body, arch, CUDA_MAX_SMEM_BYTES);
             }
             TargetArch::CudaSm90a => {
                 if let ReduceScope::Cluster { size } = s.reduce_scope {
@@ -1244,7 +1244,7 @@ impl TileSchedule {
                     other => other,
                 };
                 s.vec_bytes = s.vec_bytes.clamp(4, 16).next_power_of_two().min(16);
-                s.clamp_smem_for_limit(body, CUDA_SM90_MAX_SMEM_BYTES);
+                s.clamp_smem_for_limit(body, arch, CUDA_SM90_MAX_SMEM_BYTES);
             }
             TargetArch::CudaSm120a => {
                 if let ReduceScope::Cluster { size } = s.reduce_scope {
@@ -1297,7 +1297,7 @@ impl TileSchedule {
                     };
                 }
                 s.vec_bytes = s.vec_bytes.clamp(4, 16).next_power_of_two().min(16);
-                s.clamp_smem_for_limit(body, CUDA_MAX_SMEM_BYTES);
+                s.clamp_smem_for_limit(body, arch, CUDA_MAX_SMEM_BYTES);
             }
             TargetArch::Metal => {
                 s.pdl = PdlPolicy::disabled();
@@ -1337,7 +1337,7 @@ impl TileSchedule {
                     s.rows_per_warp = 2;
                 }
                 s.vec_bytes = s.vec_bytes.clamp(4, 16).next_power_of_two().min(16);
-                s.clamp_smem_for_limit(body, METAL_MAX_SMEM_BYTES);
+                s.clamp_smem_for_limit(body, arch, METAL_MAX_SMEM_BYTES);
             }
             TargetArch::VulkanCoopMat => {
                 s.pdl = PdlPolicy::disabled();
@@ -1362,7 +1362,7 @@ impl TileSchedule {
                     MmaInst::None
                 };
                 s.vec_bytes = s.vec_bytes.clamp(4, 16).next_power_of_two().min(16);
-                s.clamp_smem_for_limit(body, VULKAN_MAX_SMEM_BYTES);
+                s.clamp_smem_for_limit(body, arch, VULKAN_MAX_SMEM_BYTES);
             }
             TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => {
                 s.pdl = PdlPolicy::disabled();
@@ -1446,9 +1446,20 @@ impl TileSchedule {
         s
     }
 
-    fn clamp_smem_for_limit(&mut self, body: &KernelBody, limit: usize) {
+    /// Estimates shared memory bytes required by `body` under this schedule on `arch`.
+    #[must_use]
+    pub fn estimate_smem_bytes_for_arch(&self, body: &KernelBody, arch: TargetArch) -> usize {
+        if let KernelBody::TiledGemmDesc(g) = body {
+            return g
+                .estimated_smem_bytes_for_arch(arch)
+                .max(self.occupancy.max_dynamic_smem);
+        }
+        self.estimate_smem_bytes(body)
+    }
+
+    fn clamp_smem_for_limit(&mut self, body: &KernelBody, arch: TargetArch, limit: usize) {
         self.occupancy.max_dynamic_smem = self.occupancy.max_dynamic_smem.min(limit);
-        while self.estimate_smem_bytes(body) > limit {
+        while self.estimate_smem_bytes_for_arch(body, arch) > limit {
             if self.stages > 1 {
                 self.stages -= 1;
                 self.preload_stages = self.preload_stages.min(self.stages);

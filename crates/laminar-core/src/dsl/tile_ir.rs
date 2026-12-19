@@ -504,6 +504,47 @@ pub enum TileUnaryOp {
     RoundTo(QuantEncoding),
 }
 
+/// Normalization weight scaling mode for declarative RMSNorm / centered-norm macros in [`TileProgramSpec`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NormWeightMode {
+    /// Standard RMSNorm scaling: `x * rsqrt(mean(x^2) + eps) * w`.
+    #[default]
+    Standard,
+    /// Gemma / Qwen / Muse Glimmer `(1 + w)` RMSNorm scaling: `x * rsqrt(mean(x^2) + eps) * (1 + w)`.
+    OnePlusW,
+    /// Mean-centered RMSNorm (weight-only LayerNorm): `(x - mean(x)) * rsqrt(mean((x - mean(x))^2) + eps) * w`.
+    Centered,
+    /// Weightless RMSNorm: `x * rsqrt(mean(x^2) + eps)`.
+    Weightless,
+}
+
+impl NormWeightMode {
+    /// Canonical lowercase `.lam` keyword.
+    #[must_use]
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::OnePlusW => "one_plus_w",
+            Self::Centered => "centered",
+            Self::Weightless => "weightless",
+        }
+    }
+
+    /// Builds a declarative [`TileExpr`] RMSNorm macro for this weight mode.
+    #[must_use]
+    pub fn build_expr(self, x: TileExpr, w: Option<TileExpr>, eps: TileExpr) -> TileExpr {
+        match self {
+            Self::Standard => TileExpr::rms_norm(x, w.unwrap_or(TileExpr::ConstF32(1.0)), eps),
+            Self::OnePlusW => TileExpr::rms_norm_1p(x, w.unwrap_or(TileExpr::ConstF32(0.0)), eps),
+            Self::Centered => {
+                TileExpr::rms_norm_centered(x, w.unwrap_or(TileExpr::ConstF32(1.0)), eps)
+            }
+            Self::Weightless => TileExpr::rms_norm_weightless(x, eps),
+        }
+    }
+}
+
 /// High-level expression macro alias preserved for lossless `.lam` round-trip formatting and
 /// expanded via [`TileExpr::desugar`] / [`TileProgramSpec::lowered_form`] prior to backend lowering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -513,6 +554,12 @@ pub enum TileMacroOp {
     RmsNorm,
     /// `rms_norm_1p(x, w, eps)` -> `x * rsqrt(mean(x * x) + eps) * (1.0 + w)`.
     RmsNorm1p,
+    /// `rms_norm_centered(x, w, eps)` -> `(x - mean(x)) * rsqrt(mean((x - mean(x))^2) + eps) * w`.
+    RmsNormCentered,
+    /// `rms_norm_weightless(x, eps)` -> `x * rsqrt(mean(x * x) + eps)`.
+    RmsNormWeightless,
+    /// `rms_norm_mode(x, w, eps, plus_one)` -> `x * rsqrt(mean(x * x) + eps) * (select(plus_one, 1.0, 0.0) + w)`.
+    RmsNormMode,
     /// `silu_mul(gate, up)` -> `silu(gate) * up`.
     SiluMul,
     /// `gated_add(gate, val, acc)` -> `fma(sigmoid(gate), val, acc)`.
@@ -538,6 +585,9 @@ impl TileMacroOp {
         match self {
             Self::RmsNorm => "rms_norm",
             Self::RmsNorm1p => "rms_norm_1p",
+            Self::RmsNormCentered => "rms_norm_centered",
+            Self::RmsNormWeightless => "rms_norm_weightless",
+            Self::RmsNormMode => "rms_norm_mode",
             Self::SiluMul => "silu_mul",
             Self::GatedAdd => "gated_add",
             Self::UnitNorm => "unit_norm",
@@ -553,9 +603,13 @@ impl TileMacroOp {
     #[must_use]
     pub const fn arity(self) -> usize {
         match self {
-            Self::UpsampleAdd => 4,
-            Self::RmsNorm | Self::RmsNorm1p | Self::GatedAdd => 3,
-            Self::SiluMul | Self::UnitNorm | Self::Softcap | Self::RequantU8 => 2,
+            Self::UpsampleAdd | Self::RmsNormMode => 4,
+            Self::RmsNorm | Self::RmsNorm1p | Self::RmsNormCentered | Self::GatedAdd => 3,
+            Self::RmsNormWeightless
+            | Self::SiluMul
+            | Self::UnitNorm
+            | Self::Softcap
+            | Self::RequantU8 => 2,
             Self::Relu | Self::SoftmaxNorm => 1,
         }
     }
@@ -565,7 +619,13 @@ impl TileMacroOp {
     pub const fn introduces_reduction(self) -> bool {
         matches!(
             self,
-            Self::RmsNorm | Self::RmsNorm1p | Self::UnitNorm | Self::SoftmaxNorm
+            Self::RmsNorm
+                | Self::RmsNorm1p
+                | Self::RmsNormCentered
+                | Self::RmsNormWeightless
+                | Self::RmsNormMode
+                | Self::UnitNorm
+                | Self::SoftmaxNorm
         )
     }
 }
@@ -820,6 +880,33 @@ impl TileExpr {
         }
     }
 
+    /// Helper for `rms_norm_centered(x, w, eps)`.
+    #[must_use]
+    pub fn rms_norm_centered(x: Self, w: Self, eps: Self) -> Self {
+        Self::Macro {
+            op: TileMacroOp::RmsNormCentered,
+            args: vec![x, w, eps],
+        }
+    }
+
+    /// Helper for `rms_norm_weightless(x, eps)`.
+    #[must_use]
+    pub fn rms_norm_weightless(x: Self, eps: Self) -> Self {
+        Self::Macro {
+            op: TileMacroOp::RmsNormWeightless,
+            args: vec![x, eps],
+        }
+    }
+
+    /// Helper for `rms_norm_mode(x, w, eps, plus_one)` (runtime `Standard` vs `OnePlusW`).
+    #[must_use]
+    pub fn rms_norm_mode(x: Self, w: Self, eps: Self, plus_one: Self) -> Self {
+        Self::Macro {
+            op: TileMacroOp::RmsNormMode,
+            args: vec![x, w, eps, plus_one],
+        }
+    }
+
     /// Helper for `silu_mul(gate, up)`.
     #[must_use]
     pub fn silu_mul(gate: Self, up: Self) -> Self {
@@ -963,6 +1050,58 @@ impl TileExpr {
                             TileBinaryOp::Mul,
                             Self::binary(TileBinaryOp::Mul, x.clone(), inv_rms),
                             Self::binary(TileBinaryOp::Add, Self::ConstF32(1.0), w.clone()),
+                        )
+                    }
+                    (TileMacroOp::RmsNormCentered, [x, w, eps]) => {
+                        let centered =
+                            Self::binary(TileBinaryOp::Sub, x.clone(), Self::mean(x.clone()));
+                        let inv_std = Self::unary(
+                            TileUnaryOp::Rsqrt,
+                            Self::binary(
+                                TileBinaryOp::Add,
+                                Self::mean(Self::binary(
+                                    TileBinaryOp::Mul,
+                                    centered.clone(),
+                                    centered.clone(),
+                                )),
+                                eps.clone(),
+                            ),
+                        );
+                        Self::binary(
+                            TileBinaryOp::Mul,
+                            Self::binary(TileBinaryOp::Mul, centered, inv_std),
+                            w.clone(),
+                        )
+                    }
+                    (TileMacroOp::RmsNormWeightless, [x, eps]) => {
+                        let inv_rms = Self::unary(
+                            TileUnaryOp::Rsqrt,
+                            Self::binary(
+                                TileBinaryOp::Add,
+                                Self::mean(Self::binary(TileBinaryOp::Mul, x.clone(), x.clone())),
+                                eps.clone(),
+                            ),
+                        );
+                        Self::binary(TileBinaryOp::Mul, x.clone(), inv_rms)
+                    }
+                    (TileMacroOp::RmsNormMode, [x, w, eps, plus_one]) => {
+                        let inv_rms = Self::unary(
+                            TileUnaryOp::Rsqrt,
+                            Self::binary(
+                                TileBinaryOp::Add,
+                                Self::mean(Self::binary(TileBinaryOp::Mul, x.clone(), x.clone())),
+                                eps.clone(),
+                            ),
+                        );
+                        let bias = Self::select(
+                            plus_one.clone(),
+                            Self::ConstF32(1.0),
+                            Self::ConstF32(0.0),
+                        );
+                        Self::binary(
+                            TileBinaryOp::Mul,
+                            Self::binary(TileBinaryOp::Mul, x.clone(), inv_rms),
+                            Self::binary(TileBinaryOp::Add, bias, w.clone()),
                         )
                     }
                     (TileMacroOp::SiluMul, [gate, up]) => Self::binary(
@@ -3693,6 +3832,142 @@ fn expand_macros_in_expr(
                         scale,
                     )
                 }
+                (TileMacroOp::RmsNormCentered, [x, w, eps]) => {
+                    let x_ref = if is_trivial_tile_expr(x) {
+                        x.clone()
+                    } else {
+                        let tmp = format!("__tile_arg_{}", *next_tmp);
+                        *next_tmp += 1;
+                        hoisted.push(TileStmt::Let {
+                            name: tmp.clone(),
+                            mutable: false,
+                            expr: x.clone(),
+                        });
+                        TileExpr::Var(tmp)
+                    };
+                    let mean_name = format!("__tile_mean_{}", *next_tmp);
+                    *next_tmp += 1;
+                    hoisted.push(TileStmt::Let {
+                        name: mean_name.clone(),
+                        mutable: false,
+                        expr: TileExpr::mean(x_ref.clone()),
+                    });
+                    let diff_name = format!("__tile_diff_{}", *next_tmp);
+                    *next_tmp += 1;
+                    hoisted.push(TileStmt::Let {
+                        name: diff_name.clone(),
+                        mutable: false,
+                        expr: TileExpr::binary(TileBinaryOp::Sub, x_ref, TileExpr::Var(mean_name)),
+                    });
+                    let inv_name = format!("__tile_inv_std_{}", *next_tmp);
+                    *next_tmp += 1;
+                    hoisted.push(TileStmt::Let {
+                        name: inv_name.clone(),
+                        mutable: false,
+                        expr: TileExpr::unary(
+                            TileUnaryOp::Rsqrt,
+                            TileExpr::binary(
+                                TileBinaryOp::Add,
+                                TileExpr::mean(TileExpr::binary(
+                                    TileBinaryOp::Mul,
+                                    TileExpr::Var(diff_name.clone()),
+                                    TileExpr::Var(diff_name.clone()),
+                                )),
+                                eps.clone(),
+                            ),
+                        ),
+                    });
+                    TileExpr::binary(
+                        TileBinaryOp::Mul,
+                        TileExpr::binary(
+                            TileBinaryOp::Mul,
+                            TileExpr::Var(diff_name),
+                            TileExpr::Var(inv_name),
+                        ),
+                        w.clone(),
+                    )
+                }
+                (TileMacroOp::RmsNormWeightless, [x, eps]) => {
+                    let x_ref = if is_trivial_tile_expr(x) {
+                        x.clone()
+                    } else {
+                        let tmp = format!("__tile_arg_{}", *next_tmp);
+                        *next_tmp += 1;
+                        hoisted.push(TileStmt::Let {
+                            name: tmp.clone(),
+                            mutable: false,
+                            expr: x.clone(),
+                        });
+                        TileExpr::Var(tmp)
+                    };
+                    let inv_name = format!("__tile_inv_rms_{}", *next_tmp);
+                    *next_tmp += 1;
+                    hoisted.push(TileStmt::Let {
+                        name: inv_name.clone(),
+                        mutable: false,
+                        expr: TileExpr::unary(
+                            TileUnaryOp::Rsqrt,
+                            TileExpr::binary(
+                                TileBinaryOp::Add,
+                                TileExpr::mean(TileExpr::binary(
+                                    TileBinaryOp::Mul,
+                                    x_ref.clone(),
+                                    x_ref.clone(),
+                                )),
+                                eps.clone(),
+                            ),
+                        ),
+                    });
+                    TileExpr::binary(TileBinaryOp::Mul, x_ref, TileExpr::Var(inv_name))
+                }
+                (TileMacroOp::RmsNormMode, [x, w, eps, plus_one]) => {
+                    let x_ref = if is_trivial_tile_expr(x) {
+                        x.clone()
+                    } else {
+                        let tmp = format!("__tile_arg_{}", *next_tmp);
+                        *next_tmp += 1;
+                        hoisted.push(TileStmt::Let {
+                            name: tmp.clone(),
+                            mutable: false,
+                            expr: x.clone(),
+                        });
+                        TileExpr::Var(tmp)
+                    };
+                    let inv_name = format!("__tile_inv_rms_{}", *next_tmp);
+                    *next_tmp += 1;
+                    hoisted.push(TileStmt::Let {
+                        name: inv_name.clone(),
+                        mutable: false,
+                        expr: TileExpr::unary(
+                            TileUnaryOp::Rsqrt,
+                            TileExpr::binary(
+                                TileBinaryOp::Add,
+                                TileExpr::mean(TileExpr::binary(
+                                    TileBinaryOp::Mul,
+                                    x_ref.clone(),
+                                    x_ref.clone(),
+                                )),
+                                eps.clone(),
+                            ),
+                        ),
+                    });
+                    let bias_name = format!("__tile_norm_bias_{}", *next_tmp);
+                    *next_tmp += 1;
+                    hoisted.push(TileStmt::Let {
+                        name: bias_name.clone(),
+                        mutable: false,
+                        expr: TileExpr::select(
+                            plus_one.clone(),
+                            TileExpr::ConstF32(1.0),
+                            TileExpr::ConstF32(0.0),
+                        ),
+                    });
+                    TileExpr::binary(
+                        TileBinaryOp::Mul,
+                        TileExpr::binary(TileBinaryOp::Mul, x_ref, TileExpr::Var(inv_name)),
+                        TileExpr::binary(TileBinaryOp::Add, TileExpr::Var(bias_name), w.clone()),
+                    )
+                }
                 (TileMacroOp::UnitNorm, [x, eps]) => {
                     let x_ref = if is_trivial_tile_expr(x) {
                         x.clone()
@@ -4706,6 +4981,77 @@ kernel alias_showcase(
             TargetArch::CpuNeon,
         ] {
             let emitted = p.emit(arch).expect("emit alias_showcase");
+            assert_ne!(emitted.source, "");
+        }
+    }
+
+    #[test]
+    fn norm_weight_mode_macros_roundtrip_and_emit() {
+        use super::{NormWeightMode, TileExpr};
+
+        let x = TileExpr::Var("x".to_owned());
+        let w = TileExpr::Var("w".to_owned());
+        let eps = TileExpr::Param("eps".to_owned());
+        assert_eq!(NormWeightMode::Standard.keyword(), "standard");
+        assert_eq!(NormWeightMode::OnePlusW.keyword(), "one_plus_w");
+        assert_eq!(NormWeightMode::Centered.keyword(), "centered");
+        assert_eq!(NormWeightMode::Weightless.keyword(), "weightless");
+        for mode in [
+            NormWeightMode::Standard,
+            NormWeightMode::OnePlusW,
+            NormWeightMode::Centered,
+            NormWeightMode::Weightless,
+        ] {
+            let expr = mode.build_expr(x.clone(), Some(w.clone()), eps.clone());
+            assert!(expr.contains_reduction());
+        }
+
+        let src = r"
+kernel norm_modes_test(
+    act x: bf16,
+    weight w: bf16,
+    out out: bf16,
+    param rows: u32,
+    param width: u32,
+    param eps: f32,
+    param plus_one: u32,
+) {
+    tile_program rows(rows = rows, width = width) {
+        let xv = load_tile(x, row * width);
+        let wt = load_tile(w, 0);
+        let a = rms_norm_centered(xv, wt, eps);
+        let b = rms_norm_weightless(a, eps);
+        let c = rms_norm_mode(b, wt, eps, plus_one);
+        store_tile(out, row * width, c);
+    }
+}
+";
+        let p = parse_lam_single(src).expect("parse norm_modes_test");
+        let printed = format_lam(&p);
+        for macro_name in [
+            "rms_norm_centered(",
+            "rms_norm_weightless(",
+            "rms_norm_mode(",
+        ] {
+            assert!(
+                printed.contains(macro_name),
+                "formatted .lam must preserve `{macro_name}`:\n{printed}"
+            );
+        }
+        assert_eq!(
+            p,
+            parse_lam_single(&printed).expect("reparse norm_modes_test"),
+            "norm_modes_test roundtrip must be lossless"
+        );
+        for arch in [
+            TargetArch::CudaSm120a,
+            TargetArch::CudaSm89,
+            TargetArch::Metal,
+        ] {
+            let emitted = p
+                .adapted_for(arch)
+                .emit(arch)
+                .expect("emit norm_modes_test");
             assert_ne!(emitted.source, "");
         }
     }

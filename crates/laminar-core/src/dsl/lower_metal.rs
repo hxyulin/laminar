@@ -78,7 +78,7 @@ fn emit_needed_metal_preludes(out: &mut String, programs: &[KernelProgram]) {
 /// Lowers `program` into Apple Silicon MSL 3.x / Metal 4 source code.
 pub fn emit_metal(program: &KernelProgram) -> anyhow::Result<EmittedKernelSource> {
     let sched = &program.schedule;
-    let smem_bytes = sched.estimate_smem_bytes(&program.body);
+    let smem_bytes = sched.estimate_smem_bytes_for_arch(&program.body, TargetArch::Metal);
     let entry_symbol = metal_entry_symbol(program);
 
     let mut src = String::with_capacity(6144);
@@ -680,6 +680,7 @@ fn emit_header(out: &mut String, program: &KernelProgram) {
          // Description: {}\n\
          \n\
          #include <metal_stdlib>\n\
+         #include <metal_simdgroup>\n\
          #include <metal_simdgroup_matrix>\n\
          #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)\n\
          #include <metal_tensor>\n\
@@ -870,7 +871,155 @@ fn emit_header(out: &mut String, program: &KernelProgram) {
              float res = red_smem[0];\n\
              threadgroup_barrier(mem_flags::mem_threadgroup);\n\
              return res;\n\
-         }}\n",
+         }}\n\
+         \n\
+         namespace laminar_metal {{\n\
+         \n\
+         constant float E2M1_LUT[16] = {{\n\
+             0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,\n\
+            -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f\n\
+         }};\n\
+         \n\
+         constant float E4M3_POS_F[128] = {{\n\
+             0.0f, 0.001953125f, 0.00390625f, 0.005859375f, 0.0078125f, 0.009765625f, 0.01171875f, 0.013671875f,\n\
+             0.015625f, 0.017578125f, 0.01953125f, 0.021484375f, 0.0234375f, 0.025390625f, 0.02734375f, 0.029296875f,\n\
+             0.03125f, 0.03515625f, 0.0390625f, 0.04296875f, 0.046875f, 0.05078125f, 0.0546875f, 0.05859375f,\n\
+             0.0625f, 0.0703125f, 0.078125f, 0.0859375f, 0.09375f, 0.1015625f, 0.109375f, 0.1171875f,\n\
+             0.125f, 0.140625f, 0.15625f, 0.171875f, 0.1875f, 0.203125f, 0.21875f, 0.234375f,\n\
+             0.25f, 0.28125f, 0.3125f, 0.34375f, 0.375f, 0.40625f, 0.4375f, 0.46875f,\n\
+             0.5f, 0.5625f, 0.625f, 0.6875f, 0.75f, 0.8125f, 0.875f, 0.9375f,\n\
+             1.0f, 1.125f, 1.25f, 1.375f, 1.5f, 1.625f, 1.75f, 1.875f,\n\
+             2.0f, 2.25f, 2.5f, 2.75f, 3.0f, 3.25f, 3.5f, 3.75f,\n\
+             4.0f, 4.5f, 5.0f, 5.5f, 6.0f, 6.5f, 7.0f, 7.5f,\n\
+             8.0f, 9.0f, 10.0f, 11.0f, 12.0f, 13.0f, 14.0f, 15.0f,\n\
+             16.0f, 18.0f, 20.0f, 22.0f, 24.0f, 26.0f, 28.0f, 30.0f,\n\
+             32.0f, 36.0f, 40.0f, 44.0f, 48.0f, 52.0f, 56.0f, 60.0f,\n\
+             64.0f, 72.0f, 80.0f, 88.0f, 96.0f, 104.0f, 112.0f, 120.0f,\n\
+             128.0f, 144.0f, 160.0f, 176.0f, 192.0f, 208.0f, 224.0f, 240.0f,\n\
+             256.0f, 288.0f, 320.0f, 352.0f, 384.0f, 416.0f, 448.0f, 480.0f,\n\
+         }};\n\
+         \n\
+         constant half E4M3_POS_H[128] = {{\n\
+             half(0.0f), half(0.001953125f), half(0.00390625f), half(0.005859375f), half(0.0078125f), half(0.009765625f), half(0.01171875f), half(0.013671875f),\n\
+             half(0.015625f), half(0.017578125f), half(0.01953125f), half(0.021484375f), half(0.0234375f), half(0.025390625f), half(0.02734375f), half(0.029296875f),\n\
+             half(0.03125f), half(0.03515625f), half(0.0390625f), half(0.04296875f), half(0.046875f), half(0.05078125f), half(0.0546875f), half(0.05859375f),\n\
+             half(0.0625f), half(0.0703125f), half(0.078125f), half(0.0859375f), half(0.09375f), half(0.1015625f), half(0.109375f), half(0.1171875f),\n\
+             half(0.125f), half(0.140625f), half(0.15625f), half(0.171875f), half(0.1875f), half(0.203125f), half(0.21875f), half(0.234375f),\n\
+             half(0.25f), half(0.28125f), half(0.3125f), half(0.34375f), half(0.375f), half(0.40625f), half(0.4375f), half(0.46875f),\n\
+             half(0.5f), half(0.5625f), half(0.625f), half(0.6875f), half(0.75f), half(0.8125f), half(0.875f), half(0.9375f),\n\
+             half(1.0f), half(1.125f), half(1.25f), half(1.375f), half(1.5f), half(1.625f), half(1.75f), half(1.875f),\n\
+             half(2.0f), half(2.25f), half(2.5f), half(2.75f), half(3.0f), half(3.25f), half(3.5f), half(3.75f),\n\
+             half(4.0f), half(4.5f), half(5.0f), half(5.5f), half(6.0f), half(6.5f), half(7.0f), half(7.5f),\n\
+             half(8.0f), half(9.0f), half(10.0f), half(11.0f), half(12.0f), half(13.0f), half(14.0f), half(15.0f),\n\
+             half(16.0f), half(18.0f), half(20.0f), half(22.0f), half(24.0f), half(26.0f), half(28.0f), half(30.0f),\n\
+             half(32.0f), half(36.0f), half(40.0f), half(44.0f), half(48.0f), half(52.0f), half(56.0f), half(60.0f),\n\
+             half(64.0f), half(72.0f), half(80.0f), half(88.0f), half(96.0f), half(104.0f), half(112.0f), half(120.0f),\n\
+             half(128.0f), half(144.0f), half(160.0f), half(176.0f), half(192.0f), half(208.0f), half(224.0f), half(240.0f),\n\
+             half(256.0f), half(288.0f), half(320.0f), half(352.0f), half(384.0f), half(416.0f), half(448.0f), half(480.0f),\n\
+         }};\n\
+         \n\
+         constant half2 E2M1_PAIR_H2[256] = {{\n\
+             half2(0.0h, 0.0h), half2(0.5h, 0.0h), half2(1.0h, 0.0h), half2(1.5h, 0.0h),\n\
+             half2(2.0h, 0.0h), half2(3.0h, 0.0h), half2(4.0h, 0.0h), half2(6.0h, 0.0h),\n\
+             half2(-0.0h, 0.0h), half2(-0.5h, 0.0h), half2(-1.0h, 0.0h), half2(-1.5h, 0.0h),\n\
+             half2(-2.0h, 0.0h), half2(-3.0h, 0.0h), half2(-4.0h, 0.0h), half2(-6.0h, 0.0h),\n\
+             half2(0.0h, 0.5h), half2(0.5h, 0.5h), half2(1.0h, 0.5h), half2(1.5h, 0.5h),\n\
+             half2(2.0h, 0.5h), half2(3.0h, 0.5h), half2(4.0h, 0.5h), half2(6.0h, 0.5h),\n\
+             half2(-0.0h, 0.5h), half2(-0.5h, 0.5h), half2(-1.0h, 0.5h), half2(-1.5h, 0.5h),\n\
+             half2(-2.0h, 0.5h), half2(-3.0h, 0.5h), half2(-4.0h, 0.5h), half2(-6.0h, 0.5h),\n\
+             half2(0.0h, 1.0h), half2(0.5h, 1.0h), half2(1.0h, 1.0h), half2(1.5h, 1.0h),\n\
+             half2(2.0h, 1.0h), half2(3.0h, 1.0h), half2(4.0h, 1.0h), half2(6.0h, 1.0h),\n\
+             half2(-0.0h, 1.0h), half2(-0.5h, 1.0h), half2(-1.0h, 1.0h), half2(-1.5h, 1.0h),\n\
+             half2(-2.0h, 1.0h), half2(-3.0h, 1.0h), half2(-4.0h, 1.0h), half2(-6.0h, 1.0h),\n\
+             half2(0.0h, 1.5h), half2(0.5h, 1.5h), half2(1.0h, 1.5h), half2(1.5h, 1.5h),\n\
+             half2(2.0h, 1.5h), half2(3.0h, 1.5h), half2(4.0h, 1.5h), half2(6.0h, 1.5h),\n\
+             half2(-0.0h, 1.5h), half2(-0.5h, 1.5h), half2(-1.0h, 1.5h), half2(-1.5h, 1.5h),\n\
+             half2(-2.0h, 1.5h), half2(-3.0h, 1.5h), half2(-4.0h, 1.5h), half2(-6.0h, 1.5h),\n\
+             half2(0.0h, 2.0h), half2(0.5h, 2.0h), half2(1.0h, 2.0h), half2(1.5h, 2.0h),\n\
+             half2(2.0h, 2.0h), half2(3.0h, 2.0h), half2(4.0h, 2.0h), half2(6.0h, 2.0h),\n\
+             half2(-0.0h, 2.0h), half2(-0.5h, 2.0h), half2(-1.0h, 2.0h), half2(-1.5h, 2.0h),\n\
+             half2(-2.0h, 2.0h), half2(-3.0h, 2.0h), half2(-4.0h, 2.0h), half2(-6.0h, 2.0h),\n\
+             half2(0.0h, 3.0h), half2(0.5h, 3.0h), half2(1.0h, 3.0h), half2(1.5h, 3.0h),\n\
+             half2(2.0h, 3.0h), half2(3.0h, 3.0h), half2(4.0h, 3.0h), half2(6.0h, 3.0h),\n\
+             half2(-0.0h, 3.0h), half2(-0.5h, 3.0h), half2(-1.0h, 3.0h), half2(-1.5h, 3.0h),\n\
+             half2(-2.0h, 3.0h), half2(-3.0h, 3.0h), half2(-4.0h, 3.0h), half2(-6.0h, 3.0h),\n\
+             half2(0.0h, 4.0h), half2(0.5h, 4.0h), half2(1.0h, 4.0h), half2(1.5h, 4.0h),\n\
+             half2(2.0h, 4.0h), half2(3.0h, 4.0h), half2(4.0h, 4.0h), half2(6.0h, 4.0h),\n\
+             half2(-0.0h, 4.0h), half2(-0.5h, 4.0h), half2(-1.0h, 4.0h), half2(-1.5h, 4.0h),\n\
+             half2(-2.0h, 4.0h), half2(-3.0h, 4.0h), half2(-4.0h, 4.0h), half2(-6.0h, 4.0h),\n\
+             half2(0.0h, 6.0h), half2(0.5h, 6.0h), half2(1.0h, 6.0h), half2(1.5h, 6.0h),\n\
+             half2(2.0h, 6.0h), half2(3.0h, 6.0h), half2(4.0h, 6.0h), half2(6.0h, 6.0h),\n\
+             half2(-0.0h, 6.0h), half2(-0.5h, 6.0h), half2(-1.0h, 6.0h), half2(-1.5h, 6.0h),\n\
+             half2(-2.0h, 6.0h), half2(-3.0h, 6.0h), half2(-4.0h, 6.0h), half2(-6.0h, 6.0h),\n\
+             half2(0.0h, -0.0h), half2(0.5h, -0.0h), half2(1.0h, -0.0h), half2(1.5h, -0.0h),\n\
+             half2(2.0h, -0.0h), half2(3.0h, -0.0h), half2(4.0h, -0.0h), half2(6.0h, -0.0h),\n\
+             half2(-0.0h, -0.0h), half2(-0.5h, -0.0h), half2(-1.0h, -0.0h), half2(-1.5h, -0.0h),\n\
+             half2(-2.0h, -0.0h), half2(-3.0h, -0.0h), half2(-4.0h, -0.0h), half2(-6.0h, -0.0h),\n\
+             half2(0.0h, -0.5h), half2(0.5h, -0.5h), half2(1.0h, -0.5h), half2(1.5h, -0.5h),\n\
+             half2(2.0h, -0.5h), half2(3.0h, -0.5h), half2(4.0h, -0.5h), half2(6.0h, -0.5h),\n\
+             half2(-0.0h, -0.5h), half2(-0.5h, -0.5h), half2(-1.0h, -0.5h), half2(-1.5h, -0.5h),\n\
+             half2(-2.0h, -0.5h), half2(-3.0h, -0.5h), half2(-4.0h, -0.5h), half2(-6.0h, -0.5h),\n\
+             half2(0.0h, -1.0h), half2(0.5h, -1.0h), half2(1.0h, -1.0h), half2(1.5h, -1.0h),\n\
+             half2(2.0h, -1.0h), half2(3.0h, -1.0h), half2(4.0h, -1.0h), half2(6.0h, -1.0h),\n\
+             half2(-0.0h, -1.0h), half2(-0.5h, -1.0h), half2(-1.0h, -1.0h), half2(-1.5h, -1.0h),\n\
+             half2(-2.0h, -1.0h), half2(-3.0h, -1.0h), half2(-4.0h, -1.0h), half2(-6.0h, -1.0h),\n\
+             half2(0.0h, -1.5h), half2(0.5h, -1.5h), half2(1.0h, -1.5h), half2(1.5h, -1.5h),\n\
+             half2(2.0h, -1.5h), half2(3.0h, -1.5h), half2(4.0h, -1.5h), half2(6.0h, -1.5h),\n\
+             half2(-0.0h, -1.5h), half2(-0.5h, -1.5h), half2(-1.0h, -1.5h), half2(-1.5h, -1.5h),\n\
+             half2(-2.0h, -1.5h), half2(-3.0h, -1.5h), half2(-4.0h, -1.5h), half2(-6.0h, -1.5h),\n\
+             half2(0.0h, -2.0h), half2(0.5h, -2.0h), half2(1.0h, -2.0h), half2(1.5h, -2.0h),\n\
+             half2(2.0h, -2.0h), half2(3.0h, -2.0h), half2(4.0h, -2.0h), half2(6.0h, -2.0h),\n\
+             half2(-0.0h, -2.0h), half2(-0.5h, -2.0h), half2(-1.0h, -2.0h), half2(-1.5h, -2.0h),\n\
+             half2(-2.0h, -2.0h), half2(-3.0h, -2.0h), half2(-4.0h, -2.0h), half2(-6.0h, -2.0h),\n\
+             half2(0.0h, -3.0h), half2(0.5h, -3.0h), half2(1.0h, -3.0h), half2(1.5h, -3.0h),\n\
+             half2(2.0h, -3.0h), half2(3.0h, -3.0h), half2(4.0h, -3.0h), half2(6.0h, -3.0h),\n\
+             half2(-0.0h, -3.0h), half2(-0.5h, -3.0h), half2(-1.0h, -3.0h), half2(-1.5h, -3.0h),\n\
+             half2(-2.0h, -3.0h), half2(-3.0h, -3.0h), half2(-4.0h, -3.0h), half2(-6.0h, -3.0h),\n\
+             half2(0.0h, -4.0h), half2(0.5h, -4.0h), half2(1.0h, -4.0h), half2(1.5h, -4.0h),\n\
+             half2(2.0h, -4.0h), half2(3.0h, -4.0h), half2(4.0h, -4.0h), half2(6.0h, -4.0h),\n\
+             half2(-0.0h, -4.0h), half2(-0.5h, -4.0h), half2(-1.0h, -4.0h), half2(-1.5h, -4.0h),\n\
+             half2(-2.0h, -4.0h), half2(-3.0h, -4.0h), half2(-4.0h, -4.0h), half2(-6.0h, -4.0h),\n\
+             half2(0.0h, -6.0h), half2(0.5h, -6.0h), half2(1.0h, -6.0h), half2(1.5h, -6.0h),\n\
+             half2(2.0h, -6.0h), half2(3.0h, -6.0h), half2(4.0h, -6.0h), half2(6.0h, -6.0h),\n\
+             half2(-0.0h, -6.0h), half2(-0.5h, -6.0h), half2(-1.0h, -6.0h), half2(-1.5h, -6.0h),\n\
+             half2(-2.0h, -6.0h), half2(-3.0h, -6.0h), half2(-4.0h, -6.0h), half2(-6.0h, -6.0h),\n\
+         }};\n\
+         \n\
+         inline float dot32_nvfp4_h4(\n\
+             half4 x0, half4 x1, half4 x2, half4 x3,\n\
+             half4 x4, half4 x5, half4 x6, half4 x7,\n\
+             uint4 wv, ushort sc_pair\n\
+         ) {{\n\
+             half d0 = dot(half4(E2M1_PAIR_H2[wv.x & 255u],        E2M1_PAIR_H2[(wv.x >> 8u) & 255u]), x0)\n\
+                     + dot(half4(E2M1_PAIR_H2[(wv.x >> 16u) & 255u], E2M1_PAIR_H2[wv.x >> 24u]),       x1)\n\
+                     + dot(half4(E2M1_PAIR_H2[wv.y & 255u],        E2M1_PAIR_H2[(wv.y >> 8u) & 255u]), x2)\n\
+                     + dot(half4(E2M1_PAIR_H2[(wv.y >> 16u) & 255u], E2M1_PAIR_H2[wv.y >> 24u]),       x3);\n\
+             half d1 = dot(half4(E2M1_PAIR_H2[wv.z & 255u],        E2M1_PAIR_H2[(wv.z >> 8u) & 255u]), x4)\n\
+                     + dot(half4(E2M1_PAIR_H2[(wv.z >> 16u) & 255u], E2M1_PAIR_H2[wv.z >> 24u]),       x5)\n\
+                     + dot(half4(E2M1_PAIR_H2[wv.w & 255u],        E2M1_PAIR_H2[(wv.w >> 8u) & 255u]), x6)\n\
+                     + dot(half4(E2M1_PAIR_H2[(wv.w >> 16u) & 255u], E2M1_PAIR_H2[wv.w >> 24u]),       x7);\n\
+             return fma(float(d1), E4M3_POS_F[(sc_pair >> 8u) & 0x7Fu], float(d0) * E4M3_POS_F[sc_pair & 0x7Fu]);\n\
+         }}\n\
+         \n\
+         inline void unpack32_nvfp4_to_half4(threadgroup half4* sw4, uint4 wv, ushort sc_pair) {{\n\
+             half2 s0 = half2(E4M3_POS_H[sc_pair & 0x7Fu]);\n\
+             half2 s1 = half2(E4M3_POS_H[(sc_pair >> 8u) & 0x7Fu]);\n\
+             sw4[0] = half4(E2M1_PAIR_H2[wv.x & 255u] * s0, E2M1_PAIR_H2[(wv.x >> 8u) & 255u] * s0);\n\
+             sw4[1] = half4(E2M1_PAIR_H2[(wv.x >> 16u) & 255u] * s0, E2M1_PAIR_H2[wv.x >> 24u] * s0);\n\
+             sw4[2] = half4(E2M1_PAIR_H2[wv.y & 255u] * s0, E2M1_PAIR_H2[(wv.y >> 8u) & 255u] * s0);\n\
+             sw4[3] = half4(E2M1_PAIR_H2[(wv.y >> 16u) & 255u] * s0, E2M1_PAIR_H2[wv.y >> 24u] * s0);\n\
+             sw4[4] = half4(E2M1_PAIR_H2[wv.z & 255u] * s1, E2M1_PAIR_H2[(wv.z >> 8u) & 255u] * s1);\n\
+             sw4[5] = half4(E2M1_PAIR_H2[(wv.z >> 16u) & 255u] * s1, E2M1_PAIR_H2[wv.z >> 24u] * s1);\n\
+             sw4[6] = half4(E2M1_PAIR_H2[wv.w & 255u] * s1, E2M1_PAIR_H2[(wv.w >> 8u) & 255u] * s1);\n\
+             sw4[7] = half4(E2M1_PAIR_H2[(wv.w >> 16u) & 255u] * s1, E2M1_PAIR_H2[wv.w >> 24u] * s1);\n\
+         }}\n\
+         \n\
+         inline uint float_to_ordered_u32(float f) {{\n\
+             uint u = as_type<uint>(f);\n\
+             return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);\n\
+         }}\n\
+         \n\
+         }} // namespace laminar_metal\n",
         program.name,
         program.body.kind_name(),
         program.description,

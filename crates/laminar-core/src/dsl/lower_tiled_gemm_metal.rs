@@ -77,6 +77,12 @@ pub fn emit_tiled_gemm_desc_metal(
         }
     }
 
+    if spec.is_modelopt_nvfp4() {
+        return super::lower_tiled_gemm_metal_nvfp4::emit_modelopt_nvfp4_metal(
+            out, sym, spec, &buffers, &scalars,
+        );
+    }
+
     let _ = writeln!(
         out,
         "\n// Composable TiledGemm IR (simdgroup_matrix) | A: {} | B: {} | C: {} | Apple Silicon MSL 3.1",

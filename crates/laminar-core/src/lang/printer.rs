@@ -8,9 +8,9 @@ use std::fmt::Write as _;
 use crate::dsl::{
     ArgRole, ContractGeometry, ContractSpec, CustomKernelOp, EpilogueOp, IndexCond, IndexExpr,
     InlineTarget, KReductionOrder, KernelArgSpec, KernelBody, KernelProgram, L2Swizzle, LoadPolicy,
-    MemLayout, MmaInst, OccupancyContract, PdlPolicy, PdlTrigger, QuantEncoding, ReduceScope,
-    ScanExecMode, ScanKind, ScanSpec, StagingMode, TileBinaryOp, TileDomain, TileExpr, TileParam,
-    TileProgramSpec, TileReduceKind, TileSchedule, TileStmt, TileStoreOp, TileUnaryOp,
+    MemLayout, MmaInst, OccupancyContract, OutputFusion, PdlPolicy, PdlTrigger, QuantEncoding,
+    ReduceScope, ScanExecMode, ScanKind, ScanSpec, StagingMode, TileBinaryOp, TileDomain, TileExpr,
+    TileParam, TileProgramSpec, TileReduceKind, TileSchedule, TileStmt, TileStoreOp, TileUnaryOp,
     TiledGemmSpec, TiledGemmSwizzle, TuneSpace, WarpSpecialize,
 };
 
@@ -1618,6 +1618,9 @@ fn write_tiled_gemm_desc_body(out: &mut String, gemm: &TiledGemmSpec) {
     if gemm.swizzle != TiledGemmSwizzle::Xor128B {
         let _ = writeln!(out, "        swizzle = {},", gemm.swizzle.keyword());
     }
+    if gemm.output_fusion != OutputFusion::Single {
+        let _ = writeln!(out, "        fusion = {},", gemm.output_fusion.keyword());
+    }
     if gemm.trans_a {
         out.push_str("        trans_a = true,\n");
     }
@@ -1629,6 +1632,9 @@ fn write_tiled_gemm_desc_body(out: &mut String, gemm: &TiledGemmSpec) {
     }
     if gemm.interleaved_scales {
         out.push_str("        interleaved_scales = true,\n");
+    }
+    if gemm.scalar_outer_scale {
+        out.push_str("        scalar_outer_scale = true,\n");
     }
     if let Some(epi) = &gemm.epilogue {
         out.push_str("    ) {\n");

@@ -134,6 +134,12 @@ pub fn emit_tiled_gemm_desc_cuda(
     let sig = format_cuda_signature(&full_params, pdl_enabled);
     let attrs = attrs_for(sched, is_sm89);
 
+    if spec.is_modelopt_nvfp4() {
+        return super::lower_tiled_gemm_cuda_nvfp4::emit_modelopt_nvfp4_cuda(
+            out, sym, spec, program, &sig, &attrs,
+        );
+    }
+
     let bm = sched.tile_m.max(16);
     let bn = sched.tile_n.max(16);
     let is_int8_tc = spec.act_enc == QuantEncoding::Int8 && spec.weight_enc == QuantEncoding::Int8;

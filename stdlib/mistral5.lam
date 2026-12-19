@@ -1,12 +1,8 @@
 prelude metal ml5_common {
-    r#"#include <metal_simdgroup>
+    r#"namespace ml5_metal {
 
-namespace ml5_metal {
-
-constant float E2M1_LUT[16] = {
-    0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-   -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
-};
+using laminar_metal::E2M1_LUT;
+using laminar_metal::float_to_ordered_u32;
 
 inline float fp8_e4m3_to_float(uchar b) { return ::e4m3_to_f32(b); }
 inline float fast_sigmoid(float x) { return ::sigmoid_f32(x); }
@@ -19,11 +15,6 @@ inline bfloat apply_clamped_relu2(float x, float clamp_scale, float inv_clamp_sc
     float c = float(bfloat(clamp_scale * tanh(scaled)));
     float r = max(0.0f, c);
     return bfloat(r * r);
-}
-
-inline uint float_to_ordered_u32(float f) {
-    uint u = as_type<uint>(f);
-    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
 }
 
 inline uchar e2m1_encode_nibble(float u) { return ::f32_to_e2m1_nibble(u); }
@@ -121,8 +112,7 @@ __device__ __forceinline__ __nv_bfloat16 apply_clamped_relu2(
 }
 
 __device__ __forceinline__ uint32_t float_to_ordered_u32(float f) {
-    uint32_t u = __float_as_uint(f);
-    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+    return siphon_dsl::float_to_ordered_u32(f);
 }
 
 __device__ __forceinline__ uint16_t f32_to_bf16_bits(float x) {
@@ -305,12 +295,7 @@ __device__ __forceinline__ void gemv_mxfp8_rows(
 }
 
 __device__ __forceinline__ uint8_t e2m1_encode_nibble(float u) {
-    const uint8_t sgn = (u < 0.0f) ? 8u : 0u;
-    const float a = fabsf(u);
-    const uint8_t mag = (a < 0.25f) ? 0u : (a < 0.75f) ? 1u : (a < 1.25f) ? 2u :
-                        (a < 1.75f) ? 3u : (a < 2.50f) ? 4u : (a < 3.50f) ? 5u :
-                        (a < 5.00f) ? 6u : 7u;
-    return sgn | mag;
+    return siphon_dsl::f32_to_e2m1_nibble(u);
 }
 
 __device__ __forceinline__ void fwht256_warp(float v[8], uint32_t lane) {

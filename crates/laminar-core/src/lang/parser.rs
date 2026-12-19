@@ -8,9 +8,9 @@ use std::{collections::BTreeMap, str::FromStr as _};
 use crate::dsl::{
     ArgRole, BlockQuantSpec, ContractGeometry, ContractSpec, CustomKernelOp, EpilogueOp,
     IndexCmpOp, IndexCond, IndexExpr, InlineTarget, KReductionOrder, KernelArgSpec, KernelBody,
-    KernelProgram, L2Swizzle, LoadPolicy, MemLayout, MmaInst, OccupancyContract, PdlMode,
-    PdlPolicy, PdlTrigger, QuantEncoding, QuantFormat, ReduceScope, ScanExecMode, ScanKind,
-    ScanSpec, SourceLoc, StagingMode, TileBinaryOp, TileDomain, TileExpr, TileParam,
+    KernelProgram, L2Swizzle, LoadPolicy, MemLayout, MmaInst, OccupancyContract, OutputFusion,
+    PdlMode, PdlPolicy, PdlTrigger, QuantEncoding, QuantFormat, ReduceScope, ScanExecMode,
+    ScanKind, ScanSpec, SourceLoc, StagingMode, TileBinaryOp, TileDomain, TileExpr, TileParam,
     TileProgramSpec, TileReduceKind, TileSchedule, TileStmt, TileStoreOp, TileUnaryOp,
     TiledGemmSpec, TiledGemmSwizzle, TuneBinOp, TuneConstraint, TuneExpr, TuneParam, TuneSpace,
     TuneUnaryOp, TuneValue, WarpSpecialize,
@@ -4939,17 +4939,34 @@ impl Parser {
                                 self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
                             TileExpr::unary(op, inner)
                         }
-                        "rms_norm" | "rms_norm_1p" => {
+                        "rms_norm" | "rms_norm_1p" | "rms_norm_centered" => {
                             let x = self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
                             self.expect(&TokenKind::Comma)?;
                             let w = self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
                             self.expect(&TokenKind::Comma)?;
                             let eps = self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
-                            if name == "rms_norm" {
-                                TileExpr::rms_norm(x, w, eps)
-                            } else {
-                                TileExpr::rms_norm_1p(x, w, eps)
+                            match name.as_str() {
+                                "rms_norm" => TileExpr::rms_norm(x, w, eps),
+                                "rms_norm_1p" => TileExpr::rms_norm_1p(x, w, eps),
+                                _ => TileExpr::rms_norm_centered(x, w, eps),
                             }
+                        }
+                        "rms_norm_weightless" => {
+                            let x = self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                            self.expect(&TokenKind::Comma)?;
+                            let eps = self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                            TileExpr::rms_norm_weightless(x, eps)
+                        }
+                        "rms_norm_mode" => {
+                            let x = self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                            self.expect(&TokenKind::Comma)?;
+                            let w = self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                            self.expect(&TokenKind::Comma)?;
+                            let eps = self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                            self.expect(&TokenKind::Comma)?;
+                            let plus_one =
+                                self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
+                            TileExpr::rms_norm_mode(x, w, eps, plus_one)
                         }
                         "silu_mul" => {
                             let gate =
@@ -5368,10 +5385,12 @@ impl Parser {
         let mut out_enc: Option<QuantEncoding> = None;
         let mut stages: Option<u32> = None;
         let mut swizzle: Option<TiledGemmSwizzle> = None;
+        let mut output_fusion: Option<OutputFusion> = None;
         let mut trans_a: Option<bool> = None;
         let mut trans_b: Option<bool> = None;
         let mut accumulate: Option<bool> = None;
         let mut interleaved_scales: Option<bool> = None;
+        let mut scalar_outer_scale: Option<bool> = None;
 
         while !self.at(&TokenKind::RParen) {
             let (field, fspan) = self.expect_ident("tiled_gemm parameter name")?;
@@ -5420,6 +5439,24 @@ impl Parser {
                     };
                     set_once(&mut swizzle, parsed, "swizzle", fspan)?;
                 }
+                "fusion" | "output_fusion" => {
+                    let (fu, fu_span) = self.expect_ident("output_fusion mode")?;
+                    let parsed = match fu.as_str() {
+                        "single" => OutputFusion::Single,
+                        "dual_swiglu" => OutputFusion::DualSwiGlu,
+                        "multi_concat" => OutputFusion::MultiConcat,
+                        "lm_head" => OutputFusion::LmHead,
+                        other => {
+                            return Err(ParseError::new(
+                                fu_span,
+                                format!(
+                                    "unknown output_fusion `{other}`; expected `single`, `dual_swiglu`, `multi_concat`, or `lm_head`"
+                                ),
+                            ));
+                        }
+                    };
+                    set_once(&mut output_fusion, parsed, "fusion", fspan)?;
+                }
                 "trans_a" => {
                     set_once(&mut trans_a, self.expect_bool("trans_a")?, "trans_a", fspan)?;
                 }
@@ -5436,6 +5473,12 @@ impl Parser {
                     &mut interleaved_scales,
                     self.expect_bool("interleaved_scales")?,
                     "interleaved_scales",
+                    fspan,
+                )?,
+                "scalar_outer_scale" => set_once(
+                    &mut scalar_outer_scale,
+                    self.expect_bool("scalar_outer_scale")?,
+                    "scalar_outer_scale",
                     fspan,
                 )?,
                 other => {
@@ -5502,10 +5545,12 @@ impl Parser {
             out_enc: out_enc.unwrap_or(QuantEncoding::Bf16),
             stages: stages.unwrap_or(2),
             swizzle: swizzle.unwrap_or_default(),
+            output_fusion: output_fusion.unwrap_or_default(),
             trans_a: trans_a.unwrap_or(false),
             trans_b: trans_b.unwrap_or(true),
             accumulate: accumulate.unwrap_or(false),
             interleaved_scales: interleaved_scales.unwrap_or(false),
+            scalar_outer_scale: scalar_outer_scale.unwrap_or(false),
             extra_params: Vec::new(),
             epilogue: epilogue_expr,
         })

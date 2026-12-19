@@ -25,7 +25,9 @@ pub mod lower_scan_metal;
 pub mod lower_tile_cuda;
 pub mod lower_tile_metal;
 pub mod lower_tiled_gemm_cuda;
+mod lower_tiled_gemm_cuda_nvfp4;
 pub mod lower_tiled_gemm_metal;
+mod lower_tiled_gemm_metal_nvfp4;
 pub mod lower_vulkan;
 pub mod manifest;
 pub mod memory_model;
@@ -86,10 +88,11 @@ pub use stdlib::{
 };
 pub use tactic::{KernelContract, KernelRequirements, KernelTactic, ResolvedTacticCandidate};
 pub use tile_ir::{
-    IndexCmpOp, IndexCond, IndexExpr, TileBinaryOp, TileDomain, TileExpr, TileMacroOp, TileParam,
-    TileProgramSpec, TileReduceKind, TileStmt, TileStoreOp, TileUnaryOp, ValueKind,
+    IndexCmpOp, IndexCond, IndexExpr, NormWeightMode, TileBinaryOp, TileDomain, TileExpr,
+    TileMacroOp, TileParam, TileProgramSpec, TileReduceKind, TileStmt, TileStoreOp, TileUnaryOp,
+    ValueKind,
 };
-pub use tiled_gemm_ir::{TiledGemmSpec, TiledGemmSwizzle};
+pub use tiled_gemm_ir::{OutputFusion, TiledGemmSpec, TiledGemmSwizzle};
 pub use tune::{
     KNOWN_SCHEDULE_FIELDS, KNOWN_TARGET_PROPS, TuneBinOp, TuneConstraint, TuneExpr, TuneParam,
     TuneSpace, TuneUnaryOp, TuneValue, lookup_target_prop, schedule_context_for,
