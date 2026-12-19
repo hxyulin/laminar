@@ -508,24 +508,26 @@ fn emit_w4a4_prefill_body(out: &mut String, fusion: OutputFusion) {
                      const float sg0 = xo0 * gs2_gate, su0 = xo0 * gs2_up, sg1 = xo1 * gs2_gate, su1 = xo1 * gs2_up;\n\
                      if (r0 < m) {{\n\
                          __nv_bfloat16* yr0 = y + static_cast<uint64_t>(r0) * static_cast<uint64_t>(n);\n\
+                         const bool aligned0 = ((n & 1u) == 0u) || ((r0 & 1u) == 0u);\n\
                          #pragma unroll\n\
                          for (uint32_t ni = 0u; ni < 2u; ++ni) {{\n\
                              const uint32_t c0 = n0 + warp_n * 16u + ni * 8u + 2u * t;\n\
                              const float v0 = siphon_dsl::fast_silu_f32(acc_g[mi][ni][0] * sg0) * (acc_u[mi][ni][0] * su0);\n\
                              const float v1 = siphon_dsl::fast_silu_f32(acc_g[mi][ni][1] * sg0) * (acc_u[mi][ni][1] * su0);\n\
-                             if (c0 + 1u < n) *reinterpret_cast<uint32_t*>(yr0 + c0) = siphon_dsl::pack_bf16x2(v0, v1);\n\
-                             else if (c0 < n) yr0[c0] = __float2bfloat16_rn(v0);\n\
+                             if (aligned0 && (c0 + 1u < n)) *reinterpret_cast<uint32_t*>(yr0 + c0) = siphon_dsl::pack_bf16x2(v0, v1);\n\
+                             else {{ if (c0 < n) yr0[c0] = __float2bfloat16_rn(v0); if (c0 + 1u < n) yr0[c0 + 1u] = __float2bfloat16_rn(v1); }}\n\
                          }}\n\
                      }}\n\
                      if (r1 < m) {{\n\
                          __nv_bfloat16* yr1 = y + static_cast<uint64_t>(r1) * static_cast<uint64_t>(n);\n\
+                         const bool aligned1 = ((n & 1u) == 0u) || ((r1 & 1u) == 0u);\n\
                          #pragma unroll\n\
                          for (uint32_t ni = 0u; ni < 2u; ++ni) {{\n\
                              const uint32_t c0 = n0 + warp_n * 16u + ni * 8u + 2u * t;\n\
                              const float v2 = siphon_dsl::fast_silu_f32(acc_g[mi][ni][2] * sg1) * (acc_u[mi][ni][2] * su1);\n\
                              const float v3 = siphon_dsl::fast_silu_f32(acc_g[mi][ni][3] * sg1) * (acc_u[mi][ni][3] * su1);\n\
-                             if (c0 + 1u < n) *reinterpret_cast<uint32_t*>(yr1 + c0) = siphon_dsl::pack_bf16x2(v2, v3);\n\
-                             else if (c0 < n) yr1[c0] = __float2bfloat16_rn(v2);\n\
+                             if (aligned1 && (c0 + 1u < n)) *reinterpret_cast<uint32_t*>(yr1 + c0) = siphon_dsl::pack_bf16x2(v2, v3);\n\
+                             else {{ if (c0 < n) yr1[c0] = __float2bfloat16_rn(v2); if (c0 + 1u < n) yr1[c0 + 1u] = __float2bfloat16_rn(v3); }}\n\
                          }}\n\
                      }}\n\
                  }}\n\
@@ -636,20 +638,22 @@ fn emit_w4a4_prefill_body(out: &mut String, fusion: OutputFusion) {
                  const float sc0 = sh_x_outer[r0_loc] * gs2, sc1 = sh_x_outer[r1_loc] * gs2;\n\
                  if (r0 < m) {{\n\
                      __nv_bfloat16* yr0 = y + static_cast<uint64_t>(r0) * static_cast<uint64_t>(n);\n\
+                     const bool aligned0 = ((n & 1u) == 0u) || ((r0 & 1u) == 0u);\n\
                      #pragma unroll\n\
                      for (uint32_t ni = 0u; ni < 4u; ++ni) {{\n\
                          const uint32_t c0 = n0 + warp_n * 32u + ni * 8u + 2u * t;\n\
-                         if (c0 + 1u < n) *reinterpret_cast<uint32_t*>(yr0 + c0) = siphon_dsl::pack_bf16x2(acc[mi][ni][0] * sc0, acc[mi][ni][1] * sc0);\n\
-                         else if (c0 < n) yr0[c0] = __float2bfloat16_rn(acc[mi][ni][0] * sc0);\n\
+                         if (aligned0 && (c0 + 1u < n)) *reinterpret_cast<uint32_t*>(yr0 + c0) = siphon_dsl::pack_bf16x2(acc[mi][ni][0] * sc0, acc[mi][ni][1] * sc0);\n\
+                         else {{ if (c0 < n) yr0[c0] = __float2bfloat16_rn(acc[mi][ni][0] * sc0); if (c0 + 1u < n) yr0[c0 + 1u] = __float2bfloat16_rn(acc[mi][ni][1] * sc0); }}\n\
                      }}\n\
                  }}\n\
                  if (r1 < m) {{\n\
                      __nv_bfloat16* yr1 = y + static_cast<uint64_t>(r1) * static_cast<uint64_t>(n);\n\
+                     const bool aligned1 = ((n & 1u) == 0u) || ((r1 & 1u) == 0u);\n\
                      #pragma unroll\n\
                      for (uint32_t ni = 0u; ni < 4u; ++ni) {{\n\
                          const uint32_t c0 = n0 + warp_n * 32u + ni * 8u + 2u * t;\n\
-                         if (c0 + 1u < n) *reinterpret_cast<uint32_t*>(yr1 + c0) = siphon_dsl::pack_bf16x2(acc[mi][ni][2] * sc1, acc[mi][ni][3] * sc1);\n\
-                         else if (c0 < n) yr1[c0] = __float2bfloat16_rn(acc[mi][ni][2] * sc1);\n\
+                         if (aligned1 && (c0 + 1u < n)) *reinterpret_cast<uint32_t*>(yr1 + c0) = siphon_dsl::pack_bf16x2(acc[mi][ni][2] * sc1, acc[mi][ni][3] * sc1);\n\
+                         else {{ if (c0 < n) yr1[c0] = __float2bfloat16_rn(acc[mi][ni][2] * sc1); if (c0 + 1u < n) yr1[c0 + 1u] = __float2bfloat16_rn(acc[mi][ni][3] * sc1); }}\n\
                      }}\n\
                  }}\n\
              }}\n\
@@ -953,21 +957,33 @@ fn emit_w4a16_gemv_body(out: &mut String, fusion: OutputFusion) {
             "    const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;\n\
                  const uint32_t row = blockIdx.x * 4u + warp;\n\
                  if (row >= n) return;\n\
-                 const uint32_t half_k = k >> 1u, n_blk = k >> 4u, n_pairs = n_blk >> 1u;\n\
-                 const uint4* x_u4 = reinterpret_cast<const uint4*>(x);\n\
-                 const uint4* wg_u4 = reinterpret_cast<const uint4*>(w_gate + static_cast<uint64_t>(row) * static_cast<uint64_t>(half_k));\n\
-                 const uint4* wu_u4 = reinterpret_cast<const uint4*>(w_up + static_cast<uint64_t>(row) * static_cast<uint64_t>(half_k));\n\
-                 const uint16_t* sg_u16 = reinterpret_cast<const uint16_t*>(sc_gate + static_cast<uint64_t>(row) * static_cast<uint64_t>(n_blk));\n\
-                 const uint16_t* su_u16 = reinterpret_cast<const uint16_t*>(sc_up + static_cast<uint64_t>(row) * static_cast<uint64_t>(n_blk));\n\
+                 const uint32_t half_k = k >> 1u, n_blk = k >> 4u;\n\
+                 const uint8_t* wg = w_gate + static_cast<uint64_t>(row) * static_cast<uint64_t>(half_k);\n\
+                 const uint8_t* wu = w_up + static_cast<uint64_t>(row) * static_cast<uint64_t>(half_k);\n\
+                 const uint8_t* sg = sc_gate + static_cast<uint64_t>(row) * static_cast<uint64_t>(n_blk);\n\
+                 const uint8_t* su = sc_up + static_cast<uint64_t>(row) * static_cast<uint64_t>(n_blk);\n\
                  float acc_g = 0.0f, acc_u = 0.0f;\n\
-                 for (uint32_t p = lane; p < n_pairs; p += 32u) {{\n\
-                     const uint4 wvg = siphon_dsl::load_u4_stream(wg_u4 + p);\n\
-                     const uint32_t svg = siphon_dsl::load_u16_stream(sg_u16 + p);\n\
-                     const uint4 wvu = siphon_dsl::load_u4_stream(wu_u4 + p);\n\
-                     const uint32_t svu = siphon_dsl::load_u16_stream(su_u16 + p);\n\
-                     const uint4 x0 = x_u4[p * 4u + 0u], x1 = x_u4[p * 4u + 1u], x2 = x_u4[p * 4u + 2u], x3 = x_u4[p * 4u + 3u];\n\
-                     acc_g += siphon_dsl::dot32_nvfp4_reg(x0, x1, x2, x3, wvg, svg);\n\
-                     acc_u += siphon_dsl::dot32_nvfp4_reg(x0, x1, x2, x3, wvu, svu);\n\
+                 if ((n_blk & 1u) == 0u) {{\n\
+                     const uint32_t n_pairs = n_blk >> 1u;\n\
+                     const uint4* x_u4 = reinterpret_cast<const uint4*>(x);\n\
+                     const uint4* wg_u4 = reinterpret_cast<const uint4*>(wg);\n\
+                     const uint4* wu_u4 = reinterpret_cast<const uint4*>(wu);\n\
+                     const uint16_t* sg_u16 = reinterpret_cast<const uint16_t*>(sg);\n\
+                     const uint16_t* su_u16 = reinterpret_cast<const uint16_t*>(su);\n\
+                     for (uint32_t p = lane; p < n_pairs; p += 32u) {{\n\
+                         const uint4 wvg = siphon_dsl::load_u4_stream(wg_u4 + p);\n\
+                         const uint32_t svg = siphon_dsl::load_u16_stream(sg_u16 + p);\n\
+                         const uint4 wvu = siphon_dsl::load_u4_stream(wu_u4 + p);\n\
+                         const uint32_t svu = siphon_dsl::load_u16_stream(su_u16 + p);\n\
+                         const uint4 x0 = x_u4[p * 4u + 0u], x1 = x_u4[p * 4u + 1u], x2 = x_u4[p * 4u + 2u], x3 = x_u4[p * 4u + 3u];\n\
+                         acc_g += siphon_dsl::dot32_nvfp4_reg(x0, x1, x2, x3, wvg, svg);\n\
+                         acc_u += siphon_dsl::dot32_nvfp4_reg(x0, x1, x2, x3, wvu, svu);\n\
+                     }}\n\
+                 }} else {{\n\
+                     for (uint32_t b = lane; b < n_blk; b += 32u) {{\n\
+                         acc_g += siphon_dsl::dot16_nvfp4_bf16(x + b * 16u, wg + b * 8u, sg[b]);\n\
+                         acc_u += siphon_dsl::dot16_nvfp4_bf16(x + b * 16u, wu + b * 8u, su[b]);\n\
+                     }}\n\
                  }}\n\
                  const float g = siphon_dsl::warp_sum_f32(acc_g) * gs2_gate;\n\
                  const float u = siphon_dsl::warp_sum_f32(acc_u) * gs2_up;\n\
@@ -1058,8 +1074,18 @@ fn emit_w4a16_splitk_body(out: &mut String, fusion: OutputFusion, split_k: u32) 
                              const int wrem = static_cast<int>(half_k) - static_cast<int>(woff);\n\
                              const int wbytes = (wrem >= 16) ? 16 : (wrem > 0 ? wrem : 0);\n\
                              const uint64_t row_off = static_cast<uint64_t>(row) * static_cast<uint64_t>(half_k) + woff;\n\
-                             siphon_dsl::cp_async16_cg_evict_ptr_zfill(slot_g + val_idx(r, c), w_gate + row_off, wbytes, policy);\n\
-                             siphon_dsl::cp_async16_cg_evict_ptr_zfill(slot_u + val_idx(r, c), w_up + row_off, wbytes, policy);\n\
+                             if ((half_k & 15u) == 0u) {{\n\
+                                 siphon_dsl::cp_async16_cg_evict_ptr_zfill(slot_g + val_idx(r, c), w_gate + row_off, wbytes, policy);\n\
+                                 siphon_dsl::cp_async16_cg_evict_ptr_zfill(slot_u + val_idx(r, c), w_up + row_off, wbytes, policy);\n\
+                             }} else {{\n\
+                                 uint8_t* dg = reinterpret_cast<uint8_t*>(slot_g + val_idx(r, c));\n\
+                                 uint8_t* du = reinterpret_cast<uint8_t*>(slot_u + val_idx(r, c));\n\
+                                 #pragma unroll\n\
+                                 for (int b = 0; b < 16; ++b) {{\n\
+                                     dg[b] = (b < wbytes) ? w_gate[row_off + static_cast<uint64_t>(b)] : 0u;\n\
+                                     du[b] = (b < wbytes) ? w_up[row_off + static_cast<uint64_t>(b)] : 0u;\n\
+                                 }}\n\
+                             }}\n\
                          }}\n\
                          if (lane < kTileRows) {{\n\
                              const uint32_t row = min(r0 + lane, n - 1u), soff = st * 16u;\n\
@@ -1230,17 +1256,27 @@ fn emit_w4a16_splitk_body(out: &mut String, fusion: OutputFusion, split_k: u32) 
                  const uint32_t col0 = r0 + 2u * t, col1 = r0 + 8u + 2u * t;\n\
                  if (live0) {{\n\
                      __nv_bfloat16* yr0 = y + static_cast<uint64_t>(m_row0) * static_cast<uint64_t>(n);\n\
-                     if (col0 + 1u < n) *reinterpret_cast<uint32_t*>(yr0 + col0) = siphon_dsl::pack_bf16x2(siphon_dsl::fast_silu_f32(ag0[0] * gs2_gate) * (au0[0] * gs2_up), siphon_dsl::fast_silu_f32(ag0[1] * gs2_gate) * (au0[1] * gs2_up));\n\
-                     else if (col0 < n) yr0[col0] = __float2bfloat16_rn(siphon_dsl::fast_silu_f32(ag0[0] * gs2_gate) * (au0[0] * gs2_up));\n\
-                     if (col1 + 1u < n) *reinterpret_cast<uint32_t*>(yr0 + col1) = siphon_dsl::pack_bf16x2(siphon_dsl::fast_silu_f32(ag1[0] * gs2_gate) * (au1[0] * gs2_up), siphon_dsl::fast_silu_f32(ag1[1] * gs2_gate) * (au1[1] * gs2_up));\n\
-                     else if (col1 < n) yr0[col1] = __float2bfloat16_rn(siphon_dsl::fast_silu_f32(ag1[0] * gs2_gate) * (au1[0] * gs2_up));\n\
+                     const bool aligned0 = ((n & 1u) == 0u) || ((m_row0 & 1u) == 0u);\n\
+                     const float g00 = siphon_dsl::fast_silu_f32(ag0[0] * gs2_gate) * (au0[0] * gs2_up);\n\
+                     const float g01 = siphon_dsl::fast_silu_f32(ag0[1] * gs2_gate) * (au0[1] * gs2_up);\n\
+                     const float g10 = siphon_dsl::fast_silu_f32(ag1[0] * gs2_gate) * (au1[0] * gs2_up);\n\
+                     const float g11 = siphon_dsl::fast_silu_f32(ag1[1] * gs2_gate) * (au1[1] * gs2_up);\n\
+                     if (aligned0 && (col0 + 1u < n)) *reinterpret_cast<uint32_t*>(yr0 + col0) = siphon_dsl::pack_bf16x2(g00, g01);\n\
+                     else {{ if (col0 < n) yr0[col0] = __float2bfloat16_rn(g00); if (col0 + 1u < n) yr0[col0 + 1u] = __float2bfloat16_rn(g01); }}\n\
+                     if (aligned0 && (col1 + 1u < n)) *reinterpret_cast<uint32_t*>(yr0 + col1) = siphon_dsl::pack_bf16x2(g10, g11);\n\
+                     else {{ if (col1 < n) yr0[col1] = __float2bfloat16_rn(g10); if (col1 + 1u < n) yr0[col1 + 1u] = __float2bfloat16_rn(g11); }}\n\
                  }}\n\
                  if (live1) {{\n\
                      __nv_bfloat16* yr1 = y + static_cast<uint64_t>(m_row1) * static_cast<uint64_t>(n);\n\
-                     if (col0 + 1u < n) *reinterpret_cast<uint32_t*>(yr1 + col0) = siphon_dsl::pack_bf16x2(siphon_dsl::fast_silu_f32(ag0[2] * gs2_gate) * (au0[2] * gs2_up), siphon_dsl::fast_silu_f32(ag0[3] * gs2_gate) * (au0[3] * gs2_up));\n\
-                     else if (col0 < n) yr1[col0] = __float2bfloat16_rn(siphon_dsl::fast_silu_f32(ag0[2] * gs2_gate) * (au0[2] * gs2_up));\n\
-                     if (col1 + 1u < n) *reinterpret_cast<uint32_t*>(yr1 + col1) = siphon_dsl::pack_bf16x2(siphon_dsl::fast_silu_f32(ag1[2] * gs2_gate) * (au1[2] * gs2_up), siphon_dsl::fast_silu_f32(ag1[3] * gs2_gate) * (au1[3] * gs2_up));\n\
-                     else if (col1 < n) yr1[col1] = __float2bfloat16_rn(siphon_dsl::fast_silu_f32(ag1[2] * gs2_gate) * (au1[2] * gs2_up));\n\
+                     const bool aligned1 = ((n & 1u) == 0u) || ((m_row1 & 1u) == 0u);\n\
+                     const float g02 = siphon_dsl::fast_silu_f32(ag0[2] * gs2_gate) * (au0[2] * gs2_up);\n\
+                     const float g03 = siphon_dsl::fast_silu_f32(ag0[3] * gs2_gate) * (au0[3] * gs2_up);\n\
+                     const float g12 = siphon_dsl::fast_silu_f32(ag1[2] * gs2_gate) * (au1[2] * gs2_up);\n\
+                     const float g13 = siphon_dsl::fast_silu_f32(ag1[3] * gs2_gate) * (au1[3] * gs2_up);\n\
+                     if (aligned1 && (col0 + 1u < n)) *reinterpret_cast<uint32_t*>(yr1 + col0) = siphon_dsl::pack_bf16x2(g02, g03);\n\
+                     else {{ if (col0 < n) yr1[col0] = __float2bfloat16_rn(g02); if (col0 + 1u < n) yr1[col0 + 1u] = __float2bfloat16_rn(g03); }}\n\
+                     if (aligned1 && (col1 + 1u < n)) *reinterpret_cast<uint32_t*>(yr1 + col1) = siphon_dsl::pack_bf16x2(g12, g13);\n\
+                     else {{ if (col1 < n) yr1[col1] = __float2bfloat16_rn(g12); if (col1 + 1u < n) yr1[col1 + 1u] = __float2bfloat16_rn(g13); }}\n\
                  }}"
         );
         return;
@@ -1304,15 +1340,10 @@ fn emit_w4a16_splitk_body(out: &mut String, fusion: OutputFusion, split_k: u32) 
         "    constexpr uint32_t kSlots = 2u, kTileRows = 16u, kValVecs = 128u, kSlotVecs = 144u;"
     );
     if fusion == OutputFusion::MultiConcat {
+        emit_qkvg_mux_cuda(out, 16, 4, "blockIdx.x", false);
         let _ = writeln!(
             out,
-            "    const uint32_t g_row0 = blockIdx.x * kTileRows;\n\
-                 const uint8_t* w_u8; const uint8_t* sc_u8; __nv_bfloat16* y; float gs2; uint32_t n; uint32_t r0;\n\
-                 if (g_row0 < n_q) {{ w_u8 = w_q; sc_u8 = sc_q; y = y_q; gs2 = gs2_q; n = n_q; r0 = g_row0; }}\n\
-                 else if (g_row0 < n_q + n_kv) {{ w_u8 = w_k; sc_u8 = sc_k; y = y_k; gs2 = gs2_k; n = n_kv; r0 = g_row0 - n_q; }}\n\
-                 else if (g_row0 < n_q + 2u * n_kv) {{ w_u8 = w_v; sc_u8 = sc_v; y = y_v; gs2 = gs2_v; n = n_kv; r0 = g_row0 - n_q - n_kv; }}\n\
-                 else {{ w_u8 = w_g; sc_u8 = sc_g; y = y_g; gs2 = gs2_g; n = n_q; r0 = g_row0 - n_q - 2u * n_kv; }}\n\
-                 if (r0 >= n) return;"
+            "    const uint32_t r0 = local_bx * kTileRows;\n    if (r0 >= n) return;"
         );
     } else {
         let _ = writeln!(out, "    const uint32_t r0 = blockIdx.x * kTileRows;");
@@ -1343,7 +1374,14 @@ fn emit_w4a16_splitk_body(out: &mut String, fusion: OutputFusion, split_k: u32) 
                          const uint32_t row = min(r0 + r, {n_dim} - 1u), woff = st * 128u + c * 16u;\n\
                          const int wrem = static_cast<int>(half_k) - static_cast<int>(woff);\n\
                          const int wbytes = (wrem >= 16) ? 16 : (wrem > 0 ? wrem : 0);\n\
-                         siphon_dsl::cp_async16_cg_evict_ptr_zfill(slot + val_idx(r, c), w_u8 + static_cast<uint64_t>(row) * static_cast<uint64_t>(half_k) + woff, wbytes, policy);\n\
+                         const uint8_t* w_src = w_u8 + static_cast<uint64_t>(row) * static_cast<uint64_t>(half_k) + woff;\n\
+                         if ((half_k & 15u) == 0u) {{\n\
+                             siphon_dsl::cp_async16_cg_evict_ptr_zfill(slot + val_idx(r, c), w_src, wbytes, policy);\n\
+                         }} else {{\n\
+                             uint8_t* dst_w = reinterpret_cast<uint8_t*>(slot + val_idx(r, c));\n\
+                             #pragma unroll\n\
+                             for (int b = 0; b < 16; ++b) dst_w[b] = (b < wbytes) ? w_src[b] : 0u;\n\
+                         }}\n\
                      }}\n\
                      if (lane < kTileRows) {{\n\
                          const uint32_t row = min(r0 + lane, {n_dim} - 1u), soff = st * 16u;\n\
@@ -1513,17 +1551,19 @@ fn emit_w4a16_splitk_body(out: &mut String, fusion: OutputFusion, split_k: u32) 
                  }};\n\
                  if (live0) {{\n\
                      float* lr0 = logits + static_cast<uint64_t>(m_row0) * static_cast<uint64_t>(vocab);\n\
-                     if (col0 + 1u < vocab) *reinterpret_cast<float2*>(lr0 + col0) = make_float2(fin(acc0[0]), fin(acc0[1]));\n\
-                     else if (col0 < vocab) lr0[col0] = fin(acc0[0]);\n\
-                     if (col1 + 1u < vocab) *reinterpret_cast<float2*>(lr0 + col1) = make_float2(fin(acc1[0]), fin(acc1[1]));\n\
-                     else if (col1 < vocab) lr0[col1] = fin(acc1[0]);\n\
+                     const bool aligned0 = ((vocab & 1u) == 0u) || ((m_row0 & 1u) == 0u);\n\
+                     if (aligned0 && (col0 + 1u < vocab)) *reinterpret_cast<float2*>(lr0 + col0) = make_float2(fin(acc0[0]), fin(acc0[1]));\n\
+                     else {{ if (col0 < vocab) lr0[col0] = fin(acc0[0]); if (col0 + 1u < vocab) lr0[col0 + 1u] = fin(acc0[1]); }}\n\
+                     if (aligned0 && (col1 + 1u < vocab)) *reinterpret_cast<float2*>(lr0 + col1) = make_float2(fin(acc1[0]), fin(acc1[1]));\n\
+                     else {{ if (col1 < vocab) lr0[col1] = fin(acc1[0]); if (col1 + 1u < vocab) lr0[col1 + 1u] = fin(acc1[1]); }}\n\
                  }}\n\
                  if (live1) {{\n\
                      float* lr1 = logits + static_cast<uint64_t>(m_row1) * static_cast<uint64_t>(vocab);\n\
-                     if (col0 + 1u < vocab) *reinterpret_cast<float2*>(lr1 + col0) = make_float2(fin(acc0[2]), fin(acc0[3]));\n\
-                     else if (col0 < vocab) lr1[col0] = fin(acc0[2]);\n\
-                     if (col1 + 1u < vocab) *reinterpret_cast<float2*>(lr1 + col1) = make_float2(fin(acc1[2]), fin(acc1[3]));\n\
-                     else if (col1 < vocab) lr1[col1] = fin(acc1[2]);\n\
+                     const bool aligned1 = ((vocab & 1u) == 0u) || ((m_row1 & 1u) == 0u);\n\
+                     if (aligned1 && (col0 + 1u < vocab)) *reinterpret_cast<float2*>(lr1 + col0) = make_float2(fin(acc0[2]), fin(acc0[3]));\n\
+                     else {{ if (col0 < vocab) lr1[col0] = fin(acc0[2]); if (col0 + 1u < vocab) lr1[col0 + 1u] = fin(acc0[3]); }}\n\
+                     if (aligned1 && (col1 + 1u < vocab)) *reinterpret_cast<float2*>(lr1 + col1) = make_float2(fin(acc1[2]), fin(acc1[3]));\n\
+                     else {{ if (col1 < vocab) lr1[col1] = fin(acc1[2]); if (col1 + 1u < vocab) lr1[col1 + 1u] = fin(acc1[3]); }}\n\
                  }}"
         );
     } else {
@@ -1531,17 +1571,19 @@ fn emit_w4a16_splitk_body(out: &mut String, fusion: OutputFusion, split_k: u32) 
             out,
             "    if (live0) {{\n\
                      __nv_bfloat16* yr0 = y + static_cast<uint64_t>(m_row0) * static_cast<uint64_t>(n);\n\
-                     if (col0 + 1u < n) *reinterpret_cast<uint32_t*>(yr0 + col0) = siphon_dsl::pack_bf16x2(gs2 * acc0[0], gs2 * acc0[1]);\n\
-                     else if (col0 < n) yr0[col0] = __float2bfloat16_rn(gs2 * acc0[0]);\n\
-                     if (col1 + 1u < n) *reinterpret_cast<uint32_t*>(yr0 + col1) = siphon_dsl::pack_bf16x2(gs2 * acc1[0], gs2 * acc1[1]);\n\
-                     else if (col1 < n) yr0[col1] = __float2bfloat16_rn(gs2 * acc1[0]);\n\
+                     const bool aligned0 = ((n & 1u) == 0u) || ((m_row0 & 1u) == 0u);\n\
+                     if (aligned0 && (col0 + 1u < n)) *reinterpret_cast<uint32_t*>(yr0 + col0) = siphon_dsl::pack_bf16x2(gs2 * acc0[0], gs2 * acc0[1]);\n\
+                     else {{ if (col0 < n) yr0[col0] = __float2bfloat16_rn(gs2 * acc0[0]); if (col0 + 1u < n) yr0[col0 + 1u] = __float2bfloat16_rn(gs2 * acc0[1]); }}\n\
+                     if (aligned0 && (col1 + 1u < n)) *reinterpret_cast<uint32_t*>(yr0 + col1) = siphon_dsl::pack_bf16x2(gs2 * acc1[0], gs2 * acc1[1]);\n\
+                     else {{ if (col1 < n) yr0[col1] = __float2bfloat16_rn(gs2 * acc1[0]); if (col1 + 1u < n) yr0[col1 + 1u] = __float2bfloat16_rn(gs2 * acc1[1]); }}\n\
                  }}\n\
                  if (live1) {{\n\
                      __nv_bfloat16* yr1 = y + static_cast<uint64_t>(m_row1) * static_cast<uint64_t>(n);\n\
-                     if (col0 + 1u < n) *reinterpret_cast<uint32_t*>(yr1 + col0) = siphon_dsl::pack_bf16x2(gs2 * acc0[2], gs2 * acc0[3]);\n\
-                     else if (col0 < n) yr1[col0] = __float2bfloat16_rn(gs2 * acc0[2]);\n\
-                     if (col1 + 1u < n) *reinterpret_cast<uint32_t*>(yr1 + col1) = siphon_dsl::pack_bf16x2(gs2 * acc1[2], gs2 * acc1[3]);\n\
-                     else if (col1 < n) yr1[col1] = __float2bfloat16_rn(gs2 * acc1[2]);\n\
+                     const bool aligned1 = ((n & 1u) == 0u) || ((m_row1 & 1u) == 0u);\n\
+                     if (aligned1 && (col0 + 1u < n)) *reinterpret_cast<uint32_t*>(yr1 + col0) = siphon_dsl::pack_bf16x2(gs2 * acc0[2], gs2 * acc0[3]);\n\
+                     else {{ if (col0 < n) yr1[col0] = __float2bfloat16_rn(gs2 * acc0[2]); if (col0 + 1u < n) yr1[col0 + 1u] = __float2bfloat16_rn(gs2 * acc0[3]); }}\n\
+                     if (aligned1 && (col1 + 1u < n)) *reinterpret_cast<uint32_t*>(yr1 + col1) = siphon_dsl::pack_bf16x2(gs2 * acc1[2], gs2 * acc1[3]);\n\
+                     else {{ if (col1 < n) yr1[col1] = __float2bfloat16_rn(gs2 * acc1[2]); if (col1 + 1u < n) yr1[col1 + 1u] = __float2bfloat16_rn(gs2 * acc1[3]); }}\n\
                  }}"
         );
     }
@@ -1590,12 +1632,26 @@ fn emit_w4a16_prefill_body(out: &mut String, fusion: OutputFusion) {
                      const uint32_t w_off = s * 32u;\n\
                      const int wrem = static_cast<int>(half_k) - static_cast<int>(w_off + w_ld_c * 16u);\n\
                      const int wbytes = (wrem >= 16) ? 16 : (wrem > 0 ? wrem : 0);\n\
-                     siphon_dsl::cp_async16_cg_zfill(base + w_ld_dst, w_src + w_off, w_valid ? wbytes : 0);\n\
+                     const int wb = w_valid ? wbytes : 0;\n\
+                     if ((half_k & 15u) == 0u) {{\n\
+                         siphon_dsl::cp_async16_cg_zfill(base + w_ld_dst, w_src + w_off, wb);\n\
+                     }} else {{\n\
+                         uint8_t* dst_w = smem + st * kStageBytes + w_ld_dst;\n\
+                         #pragma unroll\n\
+                         for (int b = 0; b < 16; ++b) dst_w[b] = (b < wb) ? w_src[w_off + static_cast<uint32_t>(b)] : 0u;\n\
+                     }}\n\
                      if (sc_lane) {{\n\
                          const uint32_t sc_off = s * 4u;\n\
                          const int srem = static_cast<int>(n_blk) - static_cast<int>(sc_off);\n\
                          const int sbytes = (srem >= 4) ? 4 : (srem > 0 ? srem : 0);\n\
-                         siphon_dsl::cp_async4_ca_zfill(base + kScOff + tid * 4u, sc_src + sc_off, sc_valid ? sbytes : 0);\n\
+                         const int sb = sc_valid ? sbytes : 0;\n\
+                         if ((n_blk & 3u) == 0u) {{\n\
+                             siphon_dsl::cp_async4_ca_zfill(base + kScOff + tid * 4u, sc_src + sc_off, sb);\n\
+                         }} else {{\n\
+                             uint8_t* dst_s = smem + st * kStageBytes + kScOff + tid * 4u;\n\
+                             #pragma unroll\n\
+                             for (int b = 0; b < 4; ++b) dst_s[b] = (b < sb) ? sc_src[sc_off + static_cast<uint32_t>(b)] : 0u;\n\
+                         }}\n\
                      }}\n\
                      siphon_dsl::cp_async_commit();\n\
                  }};\n\
@@ -1727,12 +1783,26 @@ fn emit_w4a16_prefill_body(out: &mut String, fusion: OutputFusion) {
                  const uint32_t w_off = s * 32u;\n\
                  const int wrem = static_cast<int>(half_k) - static_cast<int>(w_off + w_ld_c * 16u);\n\
                  const int wbytes = (wrem >= 16) ? 16 : (wrem > 0 ? wrem : 0);\n\
-                 siphon_dsl::cp_async16_cg_zfill(base + w_ld_dst, w_src + w_off, w_valid ? wbytes : 0);\n\
+                 const int wb = w_valid ? wbytes : 0;\n\
+                 if ((half_k & 15u) == 0u) {{\n\
+                     siphon_dsl::cp_async16_cg_zfill(base + w_ld_dst, w_src + w_off, wb);\n\
+                 }} else {{\n\
+                     uint8_t* dst_w = smem + st * kStageBytes + w_ld_dst;\n\
+                     #pragma unroll\n\
+                     for (int b = 0; b < 16; ++b) dst_w[b] = (b < wb) ? w_src[w_off + static_cast<uint32_t>(b)] : 0u;\n\
+                 }}\n\
                  if (sc_lane) {{\n\
                      const uint32_t sc_off = s * 4u;\n\
                      const int srem = static_cast<int>(n_blk) - static_cast<int>(sc_off);\n\
                      const int sbytes = (srem >= 4) ? 4 : (srem > 0 ? srem : 0);\n\
-                     siphon_dsl::cp_async4_ca_zfill(base + kXBytes + kWBytes + tid * 4u, sc_src + sc_off, sc_valid ? sbytes : 0);\n\
+                     const int sb = sc_valid ? sbytes : 0;\n\
+                     if ((n_blk & 3u) == 0u) {{\n\
+                         siphon_dsl::cp_async4_ca_zfill(base + kXBytes + kWBytes + tid * 4u, sc_src + sc_off, sb);\n\
+                     }} else {{\n\
+                         uint8_t* dst_s = smem + st * kStageBytes + kXBytes + kWBytes + tid * 4u;\n\
+                         #pragma unroll\n\
+                         for (int b = 0; b < 4; ++b) dst_s[b] = (b < sb) ? sc_src[sc_off + static_cast<uint32_t>(b)] : 0u;\n\
+                     }}\n\
                  }}\n\
                  siphon_dsl::cp_async_commit();\n\
              }};\n\

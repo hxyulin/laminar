@@ -1370,9 +1370,138 @@ pub(crate) fn emit_attention_desc_vulkan(out: &mut String, spec: &AttentionSpec)
                  }}"
             );
         }
-        AttentionOp::DflashQkNormKvAppend
-        | AttentionOp::DflashBlockAttn
-        | AttentionOp::DsaKvAppend
+        AttentionOp::DflashQkNormKvAppend => {
+            let _ = writeln!(
+                out,
+                "shared float s_red[128];\n\
+                 void main() {{\n\
+                     uint h_idx = gl_WorkGroupID.x;\n\
+                     uint t = gl_WorkGroupID.y;\n\
+                     uint tid = gl_LocalInvocationID.x;\n\
+                     if (t >= pc.n_toks) return;\n\
+                     bool is_q = (pc.do_q != 0u) && (h_idx < pc.n_q);\n\
+                     if (!is_q && ((pc.do_q != 0u) ? (h_idx >= pc.n_q + pc.n_kv) : (h_idx >= pc.n_kv))) return;\n\
+                     uint pos = pc.pos0 + t;\n\
+                     uint half_d = pc.head_dim >> 1u;\n\
+                     if (is_q) {{\n\
+                         uint off = (t * pc.n_q + h_idx) * pc.head_dim;\n\
+                         float ss = 0.0;\n\
+                         for (uint d = tid; d < pc.head_dim; d += 128u) {{\n\
+                             float val = bf16_to_f32(q[off + d]);\n\
+                             ss = fma(val, val, ss);\n\
+                         }}\n\
+                         s_red[tid] = ss;\n\
+                         memoryBarrierShared(); barrier();\n\
+                         for (uint s = 64u; s > 0u; s >>= 1u) {{ if (tid < s) s_red[tid] += s_red[tid + s]; memoryBarrierShared(); barrier(); }}\n\
+                         float inv = inversesqrt(s_red[0] / float(pc.head_dim) + pc.eps);\n\
+                         for (uint d = tid; d < half_d; d += 128u) {{\n\
+                             float x0 = bf16_to_f32(q[off + d]) * inv * bf16_to_f32(q_norm_w[d]);\n\
+                             float x1 = bf16_to_f32(q[off + d + half_d]) * inv * bf16_to_f32(q_norm_w[d + half_d]);\n\
+                             float freq = float(pos) * pow(pc.rope_theta, -float(2u * d) / float(pc.head_dim));\n\
+                             float cs = cos(freq), sn = sin(freq);\n\
+                             q[off + d] = f32_to_bf16(x0 * cs - x1 * sn);\n\
+                             q[off + d + half_d] = f32_to_bf16(x1 * cs + x0 * sn);\n\
+                         }}\n\
+                     }} else {{\n\
+                         uint h = (pc.do_q != 0u) ? (h_idx - pc.n_q) : h_idx;\n\
+                         uint off = (t * pc.n_kv + h) * pc.head_dim;\n\
+                         float ss = 0.0;\n\
+                         for (uint d = tid; d < pc.head_dim; d += 128u) {{\n\
+                             float val = bf16_to_f32(k[off + d]);\n\
+                             ss = fma(val, val, ss);\n\
+                         }}\n\
+                         s_red[tid] = ss;\n\
+                         memoryBarrierShared(); barrier();\n\
+                         for (uint s = 64u; s > 0u; s >>= 1u) {{ if (tid < s) s_red[tid] += s_red[tid + s]; memoryBarrierShared(); barrier(); }}\n\
+                         float inv = inversesqrt(s_red[0] / float(pc.head_dim) + pc.eps);\n\
+                         uint slot = (pc.kv_cap > 0u) ? (pos % pc.kv_cap) : pos;\n\
+                         uint dst = (slot * pc.n_kv + h) * pc.head_dim;\n\
+                         for (uint d = tid; d < half_d; d += 128u) {{\n\
+                             float x0 = bf16_to_f32(k[off + d]) * inv * bf16_to_f32(k_norm_w[d]);\n\
+                             float x1 = bf16_to_f32(k[off + d + half_d]) * inv * bf16_to_f32(k_norm_w[d + half_d]);\n\
+                             float freq = float(pos) * pow(pc.rope_theta, -float(2u * d) / float(pc.head_dim));\n\
+                             float cs = cos(freq), sn = sin(freq);\n\
+                             uint16_t b0 = f32_to_bf16(x0 * cs - x1 * sn);\n\
+                             uint16_t b1 = f32_to_bf16(x1 * cs + x0 * sn);\n\
+                             k[off + d] = b0;\n\
+                             k[off + d + half_d] = b1;\n\
+                             if (pc.write_kv != 0u) {{\n\
+                                 kv_k[dst + d] = b0;\n\
+                                 kv_k[dst + d + half_d] = b1;\n\
+                                 kv_v[dst + d] = v[off + d];\n\
+                                 kv_v[dst + d + half_d] = v[off + d + half_d];\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                 }}"
+            );
+        }
+        AttentionOp::DflashBlockAttn => {
+            let _ = writeln!(
+                out,
+                "shared float s_q[256];\n\
+                 shared float s_red[128];\n\
+                 void main() {{\n\
+                     uint qh = gl_WorkGroupID.x;\n\
+                     uint t = gl_WorkGroupID.y;\n\
+                     uint tid = gl_LocalInvocationID.x;\n\
+                     if (qh >= pc.n_q || t >= pc.blk_len) return;\n\
+                     uint gqa = pc.n_q / pc.n_kv;\n\
+                     uint kvh = qh / gqa;\n\
+                     uint q_off = (t * pc.n_q + qh) * pc.head_dim;\n\
+                     for (uint d = tid; d < pc.head_dim; d += 128u) s_q[d] = bf16_to_f32(q[q_off + d]);\n\
+                     memoryBarrierShared(); barrier();\n\
+                     uint q_pos = pc.ctx_len + t;\n\
+                     uint ctx_start = (pc.window > 0u && q_pos + 1u > pc.window) ? (q_pos + 1u - pc.window) : 0u;\n\
+                     float acc0 = 0.0, acc1 = 0.0;\n\
+                     float m_run = -3.402823466e38;\n\
+                     float l_run = 0.0;\n\
+                     for (uint p_idx = ctx_start; p_idx < pc.ctx_len; ++p_idx) {{\n\
+                         uint slot = (pc.kv_cap > 0u) ? (p_idx % pc.kv_cap) : p_idx;\n\
+                         uint kv_off = (slot * pc.n_kv + kvh) * pc.head_dim;\n\
+                         float dot_p = 0.0;\n\
+                         if (tid < pc.head_dim) dot_p = fma(s_q[tid], bf16_to_f32(kv_k[kv_off + tid]), dot_p);\n\
+                         if (tid + 128u < pc.head_dim) dot_p = fma(s_q[tid + 128u], bf16_to_f32(kv_k[kv_off + tid + 128u]), dot_p);\n\
+                         s_red[tid] = dot_p;\n\
+                         memoryBarrierShared(); barrier();\n\
+                         for (uint s = 64u; s > 0u; s >>= 1u) {{ if (tid < s) s_red[tid] += s_red[tid + s]; memoryBarrierShared(); barrier(); }}\n\
+                         float sc = s_red[0] * pc.scale;\n\
+                         float m_new = max(m_run, sc);\n\
+                         float alpha = (l_run > 0.0) ? exp(m_run - m_new) : 0.0;\n\
+                         float pw = exp(sc - m_new);\n\
+                         acc0 *= alpha;\n\
+                         acc1 *= alpha;\n\
+                         if (tid < pc.head_dim) acc0 = fma(pw, bf16_to_f32(kv_v[kv_off + tid]), acc0);\n\
+                         if (tid + 128u < pc.head_dim) acc1 = fma(pw, bf16_to_f32(kv_v[kv_off + tid + 128u]), acc1);\n\
+                         l_run = l_run * alpha + pw;\n\
+                         m_run = m_new;\n\
+                     }}\n\
+                     for (uint b_idx = 0u; b_idx < pc.blk_len; ++b_idx) {{\n\
+                         uint kv_off = (b_idx * pc.n_kv + kvh) * pc.head_dim;\n\
+                         float dot_p = 0.0;\n\
+                         if (tid < pc.head_dim) dot_p = fma(s_q[tid], bf16_to_f32(k_blk[kv_off + tid]), dot_p);\n\
+                         if (tid + 128u < pc.head_dim) dot_p = fma(s_q[tid + 128u], bf16_to_f32(k_blk[kv_off + tid + 128u]), dot_p);\n\
+                         s_red[tid] = dot_p;\n\
+                         memoryBarrierShared(); barrier();\n\
+                         for (uint s = 64u; s > 0u; s >>= 1u) {{ if (tid < s) s_red[tid] += s_red[tid + s]; memoryBarrierShared(); barrier(); }}\n\
+                         float sc = s_red[0] * pc.scale;\n\
+                         float m_new = max(m_run, sc);\n\
+                         float alpha = (l_run > 0.0) ? exp(m_run - m_new) : 0.0;\n\
+                         float pw = exp(sc - m_new);\n\
+                         acc0 *= alpha;\n\
+                         acc1 *= alpha;\n\
+                         if (tid < pc.head_dim) acc0 = fma(pw, bf16_to_f32(v_blk[kv_off + tid]), acc0);\n\
+                         if (tid + 128u < pc.head_dim) acc1 = fma(pw, bf16_to_f32(v_blk[kv_off + tid + 128u]), acc1);\n\
+                         l_run = l_run * alpha + pw;\n\
+                         m_run = m_new;\n\
+                     }}\n\
+                     float inv_l = (l_run > 0.0) ? (1.0 / l_run) : 0.0;\n\
+                     if (tid < pc.head_dim) out_y[q_off + tid] = f32_to_bf16(acc0 * inv_l);\n\
+                     if (tid + 128u < pc.head_dim) out_y[q_off + tid + 128u] = f32_to_bf16(acc1 * inv_l);\n\
+                 }}"
+            );
+        }
+        AttentionOp::DsaKvAppend
         | AttentionOp::MqaAttn
         | AttentionOp::DsaIndexerScores
         | AttentionOp::DsaIdxKNormAppend
@@ -1512,9 +1641,10 @@ pub(crate) fn emit_moe_desc_vulkan(out: &mut String, spec: &MoeSpec) -> [u32; 3]
                         out,
                         "void main() {{\n\
                              uint n = gl_GlobalInvocationID.x;\n\
-                             uint ts = gl_WorkGroupID.y;\n\
-                             if (n >= pc.hidden_dim || ts >= pc.num_tokens * pc.topk) return;\n\
-                             uint t = ts / pc.topk;\n\
+                             uint s = gl_WorkGroupID.y;\n\
+                             uint t = gl_WorkGroupID.z;\n\
+                             if (n >= pc.hidden_dim || s >= pc.topk || t >= pc.num_tokens) return;\n\
+                             uint ts = t * pc.topk + s;\n\
                              uint e = topk_ids[ts];\n\
                              uint row_q = pc.latent_dim >> 1u;\n\
                              uint row_s = pc.latent_dim >> 4u;\n\
@@ -1541,9 +1671,10 @@ pub(crate) fn emit_moe_desc_vulkan(out: &mut String, spec: &MoeSpec) -> [u32; 3]
                         out,
                         "void main() {{\n\
                              uint n = gl_GlobalInvocationID.x;\n\
-                             uint ts = gl_WorkGroupID.y;\n\
-                             if (n >= pc.hidden_dim || ts >= pc.num_tokens * pc.topk) return;\n\
-                             uint t = ts / pc.topk;\n\
+                             uint s = gl_WorkGroupID.y;\n\
+                             uint t = gl_WorkGroupID.z;\n\
+                             if (n >= pc.hidden_dim || s >= pc.topk || t >= pc.num_tokens) return;\n\
+                             uint ts = t * pc.topk + s;\n\
                              uint e = topk_ids[ts];\n\
                              uint row_q = pc.latent_dim >> 1u;\n\
                              uint row_s = pc.latent_dim >> 5u;\n\
@@ -1576,9 +1707,10 @@ pub(crate) fn emit_moe_desc_vulkan(out: &mut String, spec: &MoeSpec) -> [u32; 3]
                     out,
                     "void main() {{\n\
                          uint n = gl_GlobalInvocationID.x;\n\
-                         uint ts = gl_WorkGroupID.y;\n\
-                         if (n >= pc.inter_dim || ts >= pc.num_tokens * pc.topk) return;\n\
-                         uint t = ts / pc.topk;\n\
+                         uint s = gl_WorkGroupID.y;\n\
+                         uint t = gl_WorkGroupID.z;\n\
+                         if (n >= pc.inter_dim || s >= pc.topk || t >= pc.num_tokens) return;\n\
+                         uint ts = t * pc.topk + s;\n\
                          uint e = topk_ids[ts];\n\
                          uint row_q = pc.hidden_dim >> 1u;\n\
                          uint row_s = pc.hidden_dim >> 4u;\n\
@@ -1610,9 +1742,10 @@ pub(crate) fn emit_moe_desc_vulkan(out: &mut String, spec: &MoeSpec) -> [u32; 3]
                     out,
                     "void main() {{\n\
                          uint n = gl_GlobalInvocationID.x;\n\
-                         uint ts = gl_WorkGroupID.y;\n\
-                         if (n >= pc.inter_dim || ts >= pc.num_tokens * pc.topk) return;\n\
-                         uint t = ts / pc.topk;\n\
+                         uint s = gl_WorkGroupID.y;\n\
+                         uint t = gl_WorkGroupID.z;\n\
+                         if (n >= pc.inter_dim || s >= pc.topk || t >= pc.num_tokens) return;\n\
+                         uint ts = t * pc.topk + s;\n\
                          uint e = topk_ids[ts];\n\
                          uint erow = e * pc.inter_dim + n;\n\
                          float ag = 0.0, au = 0.0;\n\
@@ -1760,9 +1893,587 @@ pub(crate) fn emit_dflash_desc_vulkan(out: &mut String, spec: &DflashSpec) -> [u
             }
             let _ = writeln!(out, "}}");
         }
+        DflashOp::SampleTopkpVerify => {
+            out.push_str(GLSL_SAMPLE_TOPKP_BODY);
+        }
         _ => {
             let _ = writeln!(out, "void main() {{}}");
         }
     }
     [1, 1, 1]
 }
+
+const GLSL_SAMPLE_TOPKP_BODY: &str = r"
+shared uint s_hist[2048];
+shared uint s_bin_mass[2048];
+shared float s_cand_v[512];
+shared uint s_cand_id[512];
+shared float s_red_v[256];
+shared uint s_red_id[256];
+shared uint s_d_ids[32];
+shared float s_d_qs[32];
+shared uint s_meta[16];
+
+uint float_to_ordered_u32(float v) {
+    uint u = floatBitsToUint(v);
+    uint mask = ((u & 0x80000000u) != 0u) ? 0xFFFFFFFFu : 0x80000000u;
+    return u ^ mask;
+}
+
+void sh_atomic_add_f32(uint idx, float val) {
+    uint expected = s_bin_mass[idx];
+    while (true) {
+        uint desired = floatBitsToUint(uintBitsToFloat(expected) + val);
+        uint prev = atomicCompSwap(s_bin_mass[idx], expected, desired);
+        if (prev == expected) break;
+        expected = prev;
+    }
+}
+
+void bitonic_sort_512(uint tid) {
+    for (uint k_sz = 2u; k_sz <= 512u; k_sz <<= 1u) {
+        for (uint j = k_sz >> 1u; j > 0u; j >>= 1u) {
+            uint block_id = tid / j;
+            uint in_block = tid % j;
+            uint ix = block_id * (2u * j) + in_block;
+            uint iy = ix + j;
+            bool desc = ((ix & k_sz) == 0u);
+            float vx = s_cand_v[ix], vy = s_cand_v[iy];
+            uint idx = s_cand_id[ix], idy = s_cand_id[iy];
+            bool x_gt_y = (vx > vy) || (vx == vy && idx < idy);
+            if (desc ? !x_gt_y : x_gt_y) {
+                s_cand_v[ix] = vy; s_cand_id[ix] = idy;
+                s_cand_v[iy] = vx; s_cand_id[iy] = idx;
+            }
+            memoryBarrierShared(); barrier();
+        }
+    }
+}
+
+float sample_prob_of_v(
+    float v,
+    float min_p_thresh,
+    bool use_topp,
+    uint topp_min_bin,
+    float g_max_v,
+    float inv_sum
+) {
+    if (v < min_p_thresh) return 0.0;
+    if (use_topp && (float_to_ordered_u32(v) >> 21u) < topp_min_bin) return 0.0;
+    return exp(v - g_max_v) * inv_sum;
+}
+
+void finish_from_smem_sorted(
+    uint tid,
+    uint e,
+    bool is_verify,
+    uint kc,
+    uint n_cand_sorted,
+    uint k_cap,
+    float g_max_v,
+    bool use_topp,
+    float u_acc,
+    float u_samp
+) {
+    uint kk = min(n_cand_sorted, k_cap);
+    if (tid < 256u) {
+        float w = 0.0;
+        if (tid < kk) {
+            float ex = exp(s_cand_v[tid] - g_max_v);
+            w = (pc.min_p > 0.0 && tid > 0u && ex < pc.min_p) ? 0.0 : ex;
+        }
+        s_red_v[tid] = w;
+    }
+    memoryBarrierShared(); barrier();
+
+    if (tid == 0u) {
+        float sum_w = 0.0;
+        for (uint j = 0u; j < kk; ++j) sum_w += s_red_v[j];
+        float inv_w = (sum_w > 0.0) ? (1.0 / sum_w) : 0.0;
+        for (uint j = 0u; j < kk; ++j) s_red_v[j] *= inv_w;
+
+        uint kept = kk;
+        if (use_topp) {
+            float cdf = 0.0;
+            uint cut = kk;
+            for (uint j = 0u; j < kk; ++j) {
+                cdf += s_red_v[j];
+                if (cdf >= pc.top_p) {
+                    cut = j + 1u;
+                    break;
+                }
+            }
+            kept = max(1u, cut);
+            float renorm = 0.0;
+            for (uint j = 0u; j < kept; ++j) renorm += s_red_v[j];
+            float inv_r = (renorm > 0.0) ? (1.0 / renorm) : 0.0;
+            for (uint j = 0u; j < kept; ++j) s_red_v[j] *= inv_r;
+        }
+
+        if (is_verify) {
+            uint d_tok = draft_toks[e];
+            float p_draft = 0.0;
+            for (uint j = 0u; j < kept; ++j) {
+                if (s_cand_id[j] == d_tok) { p_draft = s_red_v[j]; break; }
+            }
+            float q_draft = 0.0;
+            for (uint c = 0u; c < kc; ++c) {
+                if (s_d_ids[c] == d_tok) { q_draft = s_d_qs[c]; break; }
+            }
+            out_accept[e] = (q_draft > 0.0 && u_acc * q_draft <= p_draft) ? 1u : 0u;
+
+            float res_sum = 0.0;
+            for (uint j = 0u; j < kept; ++j) {
+                uint idj = s_cand_id[j];
+                float qj = 0.0;
+                for (uint c = 0u; c < kc; ++c) {
+                    if (s_d_ids[c] == idj) qj += s_d_qs[c];
+                }
+                float rv = max(0.0, s_red_v[j] - qj);
+                s_red_v[j] = rv;
+                res_sum += rv;
+            }
+            uint corr = s_cand_id[0];
+            if (res_sum > 1e-12) {
+                float target = u_samp * res_sum;
+                float acc = 0.0;
+                corr = s_cand_id[kept - 1u];
+                for (uint j = 0u; j < kept; ++j) {
+                    acc += s_red_v[j];
+                    if (target < acc) { corr = s_cand_id[j]; break; }
+                }
+            }
+            out_corr[e] = corr;
+        } else if (e == pc.n_slots) {
+            float acc = 0.0;
+            uint bonus = s_cand_id[kept - 1u];
+            for (uint j = 0u; j < kept; ++j) {
+                acc += s_red_v[j];
+                if (u_samp < acc) { bonus = s_cand_id[j]; break; }
+            }
+            out_bonus[0] = bonus;
+        }
+    }
+}
+
+void main() {
+    uint e = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (e >= pc.blk_size) return;
+    uint lr_base = e * pc.vocab;
+
+    bool is_verify = (e < pc.n_slots);
+    uint kc = min(pc.k_cand, 32u);
+    if (is_verify && tid < kc) {
+        s_d_ids[tid] = cand_ids[e * pc.k_cand + tid];
+        s_d_qs[tid]  = q_rows[e * pc.k_cand + tid];
+    }
+
+    bool greedy = (pc.temperature <= 0.0);
+    float inv_t = greedy ? 1.0 : (1.0 / max(pc.temperature, 1e-6));
+    bool use_topk = (!greedy) && (pc.top_k > 0u) && (pc.top_k <= 256u);
+    bool use_topp = (!greedy) && (pc.top_p > 0.0) && (pc.top_p < 1.0);
+    bool need_hist = use_topk || use_topp;
+
+    if (need_hist) {
+        for (uint i = tid; i < 2048u; i += 256u) {
+            s_hist[i] = 0u;
+        }
+    }
+    memoryBarrierShared(); barrier();
+
+    float max_v = -1e38;
+    uint max_id = 0u;
+    for (uint i = tid; i < pc.vocab; i += 256u) {
+        float raw = logits[lr_base + i];
+        float v = (!isnan(raw)) ? (raw * inv_t) : -1e38;
+        if (v > max_v || (v == max_v && i < max_id)) {
+            max_v = v;
+            max_id = i;
+        }
+        if (need_hist) {
+            uint b = float_to_ordered_u32(v) >> 21u;
+            atomicAdd(s_hist[b], 1u);
+        }
+    }
+
+    s_red_v[tid] = max_v;
+    s_red_id[tid] = max_id;
+    memoryBarrierShared(); barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            float ov = s_red_v[tid + stride];
+            uint oi = s_red_id[tid + stride];
+            if (ov > s_red_v[tid] || (ov == s_red_v[tid] && oi < s_red_id[tid])) {
+                s_red_v[tid] = ov;
+                s_red_id[tid] = oi;
+            }
+        }
+        memoryBarrierShared(); barrier();
+    }
+    float g_max_v = s_red_v[0];
+    uint g_argmax = s_red_id[0];
+
+    if (greedy) {
+        if (tid == 0u) {
+            if (is_verify) {
+                out_accept[e] = (g_argmax == draft_toks[e]) ? 1u : 0u;
+                out_corr[e] = g_argmax;
+            } else if (e == pc.n_slots) {
+                out_bonus[0] = g_argmax;
+            }
+        }
+        return;
+    }
+
+    float u_acc  = rng_u[2u * e + 0u];
+    float u_samp = rng_u[2u * e + 1u];
+
+    if (use_topk) {
+        if (tid == 0u) {
+            uint cum = 0u;
+            uint b1 = 0u;
+            for (int b = 2047; b >= 0; --b) {
+                uint c = s_hist[b];
+                if (cum + c >= pc.top_k) {
+                    b1 = uint(b);
+                    break;
+                }
+                cum += c;
+            }
+            s_meta[0] = b1;
+            s_meta[1] = cum;
+            s_meta[2] = cum + s_hist[b1];
+            s_meta[3] = 0u;
+            s_meta[4] = 0u;
+        }
+        memoryBarrierShared(); barrier();
+
+        uint b1 = s_meta[0];
+        if (s_meta[2] <= 512u) {
+            for (uint i = tid; i < 512u; i += 256u) {
+                s_cand_v[i] = -1e38;
+                s_cand_id[i] = 0xffffffffu;
+            }
+            memoryBarrierShared(); barrier();
+            for (uint i = tid; i < pc.vocab; i += 256u) {
+                float raw = logits[lr_base + i];
+                float v = (!isnan(raw)) ? (raw * inv_t) : -1e38;
+                if ((float_to_ordered_u32(v) >> 21u) >= b1) {
+                    uint pos = atomicAdd(s_meta[3], 1u);
+                    if (pos < 512u) {
+                        s_cand_v[pos] = v;
+                        s_cand_id[pos] = i;
+                    }
+                }
+            }
+            memoryBarrierShared(); barrier();
+            bitonic_sort_512(tid);
+            finish_from_smem_sorted(
+                tid, e, is_verify, kc,
+                min(s_meta[3], 512u), pc.top_k,
+                g_max_v, use_topp, u_acc, u_samp
+            );
+            return;
+        }
+
+        for (uint i = tid; i < 2048u; i += 256u) {
+            s_hist[i] = 0u;
+        }
+        memoryBarrierShared(); barrier();
+        for (uint i = tid; i < pc.vocab; i += 256u) {
+            float raw = logits[lr_base + i];
+            float v = (!isnan(raw)) ? (raw * inv_t) : -1e38;
+            uint key = float_to_ordered_u32(v);
+            if ((key >> 21u) == b1) {
+                atomicAdd(s_hist[(key >> 10u) & 2047u], 1u);
+            }
+        }
+        memoryBarrierShared(); barrier();
+        if (tid == 0u) {
+            uint cum = s_meta[1];
+            uint b2 = 0u;
+            for (int b = 2047; b >= 0; --b) {
+                uint c = s_hist[b];
+                if (cum + c >= pc.top_k) { b2 = uint(b); break; }
+                cum += c;
+            }
+            s_meta[5] = (b1 << 11u) | b2;
+            s_meta[6] = cum;
+            s_meta[7] = cum + s_hist[b2];
+        }
+        memoryBarrierShared(); barrier();
+        uint p2 = s_meta[5];
+
+        for (uint i = tid; i < 1024u; i += 256u) {
+            s_hist[i] = 0u;
+        }
+        memoryBarrierShared(); barrier();
+        for (uint i = tid; i < pc.vocab; i += 256u) {
+            float raw = logits[lr_base + i];
+            float v = (!isnan(raw)) ? (raw * inv_t) : -1e38;
+            uint key = float_to_ordered_u32(v);
+            if ((key >> 10u) == p2) {
+                atomicAdd(s_hist[key & 1023u], 1u);
+            }
+        }
+        memoryBarrierShared(); barrier();
+        if (tid == 0u) {
+            uint cum = s_meta[6];
+            uint b3 = 0u;
+            for (int b = 1023; b >= 0; --b) {
+                uint c = s_hist[b];
+                if (cum + c >= pc.top_k) { b3 = uint(b); break; }
+                cum += c;
+            }
+            s_meta[8] = (p2 << 10u) | b3;
+            s_meta[9] = cum;
+            s_meta[3] = 0u;
+            s_meta[4] = 0u;
+        }
+        memoryBarrierShared(); barrier();
+
+        uint kth_key = s_meta[8];
+        uint strict_above = s_meta[9];
+        uint tie_need = pc.top_k - strict_above;
+        for (uint i = tid; i < 512u; i += 256u) {
+            s_cand_v[i] = -1e38;
+            s_cand_id[i] = 0xffffffffu;
+        }
+        memoryBarrierShared(); barrier();
+        for (uint i = tid; i < pc.vocab; i += 256u) {
+            float raw = logits[lr_base + i];
+            float v = (!isnan(raw)) ? (raw * inv_t) : -1e38;
+            uint key = float_to_ordered_u32(v);
+            if (key > kth_key) {
+                uint pos = atomicAdd(s_meta[3], 1u);
+                if (pos < 512u) {
+                    s_cand_v[pos] = v;
+                    s_cand_id[pos] = i;
+                }
+            } else if (key == kth_key) {
+                uint tp = atomicAdd(s_meta[4], 1u);
+                if (tp < tie_need && strict_above + tp < 512u) {
+                    s_cand_v[strict_above + tp] = v;
+                    s_cand_id[strict_above + tp] = i;
+                }
+            }
+        }
+        memoryBarrierShared(); barrier();
+        bitonic_sort_512(tid);
+        finish_from_smem_sorted(
+            tid, e, is_verify, kc,
+            pc.top_k, pc.top_k,
+            g_max_v, use_topp, u_acc, u_samp
+        );
+        return;
+    }
+
+    float min_p_thresh = (pc.min_p > 0.0) ? (g_max_v + log(pc.min_p)) : -1e37;
+    if (use_topp) {
+        for (uint i = tid; i < 2048u; i += 256u) {
+            s_bin_mass[i] = 0u;
+        }
+        memoryBarrierShared(); barrier();
+    }
+
+    float local_sum = 0.0;
+    for (uint i = tid; i < pc.vocab; i += 256u) {
+        float raw = logits[lr_base + i];
+        float v = (!isnan(raw)) ? (raw * inv_t) : -1e38;
+        float w = (v >= min_p_thresh) ? exp(v - g_max_v) : 0.0;
+        local_sum += w;
+        if (use_topp && w > 0.0) {
+            uint b = float_to_ordered_u32(v) >> 21u;
+            sh_atomic_add_f32(b, w);
+        }
+    }
+
+    s_red_v[tid] = local_sum;
+    memoryBarrierShared(); barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) s_red_v[tid] += s_red_v[tid + stride];
+        memoryBarrierShared(); barrier();
+    }
+    float total_exp = max(s_red_v[0], 1e-30);
+
+    uint topp_min_bin = 0u;
+    if (use_topp) {
+        if (tid == 0u) {
+            float cum_m = 0.0;
+            uint cum_cnt = 0u;
+            uint b_cut = 0u;
+            float target_m = pc.top_p * total_exp;
+            for (int b = 2047; b >= 0; --b) {
+                cum_m += uintBitsToFloat(s_bin_mass[b]);
+                cum_cnt += s_hist[b];
+                if (cum_m >= target_m) {
+                    b_cut = uint(b);
+                    break;
+                }
+            }
+            s_meta[0] = b_cut;
+            s_meta[1] = cum_cnt;
+            s_meta[2] = floatBitsToUint(cum_m);
+            s_meta[3] = 0u;
+        }
+        memoryBarrierShared(); barrier();
+        topp_min_bin = s_meta[0];
+        if (s_meta[1] <= 512u) {
+            for (uint i = tid; i < 512u; i += 256u) {
+                s_cand_v[i] = -1e38;
+                s_cand_id[i] = 0xffffffffu;
+            }
+            memoryBarrierShared(); barrier();
+            for (uint i = tid; i < pc.vocab; i += 256u) {
+                float raw = logits[lr_base + i];
+                float v = (!isnan(raw)) ? (raw * inv_t) : -1e38;
+                if (v >= min_p_thresh && (float_to_ordered_u32(v) >> 21u) >= topp_min_bin) {
+                    uint pos = atomicAdd(s_meta[3], 1u);
+                    if (pos < 512u) {
+                        s_cand_v[pos] = v;
+                        s_cand_id[pos] = i;
+                    }
+                }
+            }
+            memoryBarrierShared(); barrier();
+            bitonic_sort_512(tid);
+            finish_from_smem_sorted(
+                tid, e, is_verify, kc,
+                min(s_meta[3], 512u), 256u,
+                g_max_v, use_topp, u_acc, u_samp
+            );
+            return;
+        }
+        total_exp = max(uintBitsToFloat(s_meta[2]), 1e-30);
+    }
+
+    float inv_sum = 1.0 / total_exp;
+
+    if (tid == 0u && is_verify) {
+        uint d_tok = draft_toks[e];
+        float vd_raw = logits[lr_base + d_tok];
+        float vd = (!isnan(vd_raw)) ? (vd_raw * inv_t) : -1e38;
+        float p_draft = sample_prob_of_v(vd, min_p_thresh, use_topp, topp_min_bin, g_max_v, inv_sum);
+        float q_draft = 0.0;
+        for (uint c = 0u; c < kc; ++c) {
+            if (s_d_ids[c] == d_tok) { q_draft = s_d_qs[c]; break; }
+        }
+        out_accept[e] = (q_draft > 0.0 && u_acc * q_draft <= p_draft) ? 1u : 0u;
+
+        float sub_mass = 0.0;
+        for (uint c = 0u; c < kc; ++c) {
+            uint cid = s_d_ids[c];
+            bool dup = false;
+            for (uint q_i = 0u; q_i < c; ++q_i) {
+                if (s_d_ids[q_i] == cid) { dup = true; break; }
+            }
+            if (!dup && cid < pc.vocab) {
+                float qc = 0.0;
+                for (uint q_i = c; q_i < kc; ++q_i) {
+                    if (s_d_ids[q_i] == cid) qc += s_d_qs[q_i];
+                }
+                float vc_raw = logits[lr_base + cid];
+                float vc = (!isnan(vc_raw)) ? (vc_raw * inv_t) : -1e38;
+                float p_cand = sample_prob_of_v(vc, min_p_thresh, use_topp, topp_min_bin, g_max_v, inv_sum);
+                sub_mass += min(p_cand, qc);
+            }
+        }
+        float res_sum = max(0.0, 1.0 - sub_mass);
+        s_meta[10] = floatBitsToUint(res_sum);
+    }
+    memoryBarrierShared(); barrier();
+
+    if (is_verify) {
+        float res_sum = uintBitsToFloat(s_meta[10]);
+        if (res_sum <= 1e-12) {
+            if (tid == 0u) out_corr[e] = g_argmax;
+            return;
+        }
+    }
+
+    uint chunk = (pc.vocab + 255u) >> 8u;
+    uint lo = tid * chunk;
+    uint hi = min(pc.vocab, lo + chunk);
+
+    float chunk_mass = 0.0;
+    for (uint i = lo; i < hi; ++i) {
+        float raw = logits[lr_base + i];
+        float v = (!isnan(raw)) ? (raw * inv_t) : -1e38;
+        chunk_mass += sample_prob_of_v(v, min_p_thresh, use_topp, topp_min_bin, g_max_v, inv_sum);
+    }
+    if (is_verify) {
+        for (uint c = 0u; c < kc; ++c) {
+            uint cid = s_d_ids[c];
+            if (cid >= lo && cid < hi) {
+                bool dup = false;
+                for (uint q_i = 0u; q_i < c; ++q_i) {
+                    if (s_d_ids[q_i] == cid) { dup = true; break; }
+                }
+                if (!dup) {
+                    float qc = 0.0;
+                    for (uint q_i = c; q_i < kc; ++q_i) {
+                        if (s_d_ids[q_i] == cid) qc += s_d_qs[q_i];
+                    }
+                    float vc_raw = logits[lr_base + cid];
+                    float vc = (!isnan(vc_raw)) ? (vc_raw * inv_t) : -1e38;
+                    float p_cand = sample_prob_of_v(vc, min_p_thresh, use_topp, topp_min_bin, g_max_v, inv_sum);
+                    chunk_mass -= min(p_cand, qc);
+                }
+            }
+        }
+        chunk_mass = max(0.0, chunk_mass);
+    }
+
+    s_red_v[tid] = chunk_mass;
+    memoryBarrierShared(); barrier();
+
+    if (tid == 0u) {
+        float acc = 0.0;
+        for (uint i = 0u; i < 256u; ++i) {
+            acc += s_red_v[i];
+            s_red_v[i] = acc;
+        }
+        float target = u_samp * acc;
+        uint chosen_chunk = 255u;
+        for (uint i = 0u; i < 256u; ++i) {
+            if (target < s_red_v[i]) {
+                chosen_chunk = i;
+                break;
+            }
+        }
+        float prev_mass = (chosen_chunk > 0u) ? s_red_v[chosen_chunk - 1u] : 0.0;
+        s_meta[11] = chosen_chunk;
+        s_meta[12] = floatBitsToUint(max(0.0, target - prev_mass));
+    }
+    memoryBarrierShared(); barrier();
+
+    if (tid == s_meta[11]) {
+        float local_target = uintBitsToFloat(s_meta[12]);
+        float acc = 0.0;
+        uint sampled = (hi > lo) ? (hi - 1u) : g_argmax;
+        for (uint i = lo; i < hi; ++i) {
+            float raw = logits[lr_base + i];
+            float v = (!isnan(raw)) ? (raw * inv_t) : -1e38;
+            float pi = sample_prob_of_v(v, min_p_thresh, use_topp, topp_min_bin, g_max_v, inv_sum);
+            if (is_verify && pi > 0.0) {
+                float qi = 0.0;
+                for (uint c = 0u; c < kc; ++c) {
+                    if (s_d_ids[c] == i) qi += s_d_qs[c];
+                }
+                pi = max(0.0, pi - qi);
+            }
+            acc += pi;
+            if (local_target < acc) {
+                sampled = i;
+                break;
+            }
+        }
+        if (is_verify) {
+            out_corr[e] = sampled;
+        } else if (e == pc.n_slots) {
+            out_bonus[0] = sampled;
+        }
+    }
+}
+";

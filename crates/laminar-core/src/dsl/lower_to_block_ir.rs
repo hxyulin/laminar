@@ -3051,11 +3051,6 @@ fn build_moe_router_sigmoid_bias(
         BlockStmt::LanePredicated {
             cond: tid.bin(BlockBinaryOp::Eq, BlockExpr::u32_lit(0)),
             body: vec![
-                LaneStmt::LocalArray {
-                    name: "chosen".to_owned(),
-                    elem_ty: ScalarType::U32,
-                    len: 16,
-                },
                 LaneStmt::Let {
                     name: "w_sum".to_owned(),
                     ty: BlockType::scalar(ScalarType::F32),
@@ -3115,8 +3110,8 @@ fn build_moe_router_sigmoid_bias(
                             ],
                         },
                         LaneStmt::Store {
-                            space: MemSpace::Register,
-                            buf: "chosen".to_owned(),
+                            space: MemSpace::Shared,
+                            buf: "tg_chosen".to_owned(),
                             elem_ty: ScalarType::U32,
                             index: BlockExpr::var("k"),
                             value: BlockExpr::var("best_e"),
@@ -3175,10 +3170,11 @@ fn build_moe_router_sigmoid_bias(
                         LaneStmt::Let {
                             name: "e".to_owned(),
                             ty: BlockType::scalar(ScalarType::U32),
-                            expr: BlockExpr::load_local(
-                                "chosen",
+                            expr: BlockExpr::load_shared(
+                                "tg_chosen",
                                 ScalarType::U32,
                                 BlockExpr::var("k"),
+                                AccessScope::SingleThread,
                             ),
                         },
                         LaneStmt::Store {
@@ -3224,6 +3220,7 @@ fn build_moe_router_sigmoid_bias(
         vec![
             SharedAlloc::new("tg_keys", ScalarType::F32, 512, 0),
             SharedAlloc::new("tg_scores", ScalarType::F32, 512, 512 * 4),
+            SharedAlloc::new("tg_chosen", ScalarType::U32, 16, 1024 * 4),
         ],
         body,
     )
@@ -3386,16 +3383,6 @@ fn build_moe_router_softmax(name: &str, abi: KernelAbi, launch: LaunchGeometry) 
                         align: AlignProof::Unaligned,
                     }],
                 },
-                LaneStmt::LocalArray {
-                    name: "chosen".to_owned(),
-                    elem_ty: ScalarType::I32,
-                    len: 16,
-                },
-                LaneStmt::LocalArray {
-                    name: "ws".to_owned(),
-                    elem_ty: ScalarType::F32,
-                    len: 16,
-                },
                 LaneStmt::Let {
                     name: "w_sum".to_owned(),
                     ty: BlockType::scalar(ScalarType::F32),
@@ -3455,8 +3442,8 @@ fn build_moe_router_softmax(name: &str, abi: KernelAbi, launch: LaunchGeometry) 
                             ],
                         },
                         LaneStmt::Store {
-                            space: MemSpace::Register,
-                            buf: "chosen".to_owned(),
+                            space: MemSpace::Shared,
+                            buf: "tg_chosen".to_owned(),
                             elem_ty: ScalarType::I32,
                             index: BlockExpr::var("k"),
                             value: BlockExpr::var("bi"),
@@ -3464,8 +3451,8 @@ fn build_moe_router_softmax(name: &str, abi: KernelAbi, launch: LaunchGeometry) 
                             align: AlignProof::Unaligned,
                         },
                         LaneStmt::Store {
-                            space: MemSpace::Register,
-                            buf: "ws".to_owned(),
+                            space: MemSpace::Shared,
+                            buf: "tg_ws".to_owned(),
                             elem_ty: ScalarType::F32,
                             index: BlockExpr::var("k"),
                             value: BlockExpr::var("bv"),
@@ -3523,10 +3510,11 @@ fn build_moe_router_softmax(name: &str, abi: KernelAbi, launch: LaunchGeometry) 
                             buf: "topk_ids".to_owned(),
                             elem_ty: ScalarType::I32,
                             index: BlockExpr::var("out_idx").cast(ScalarType::U64),
-                            value: BlockExpr::load_local(
-                                "chosen",
+                            value: BlockExpr::load_shared(
+                                "tg_chosen",
                                 ScalarType::I32,
                                 BlockExpr::var("k"),
+                                AccessScope::SingleThread,
                             ),
                             scope: AccessScope::SingleThread,
                             align: AlignProof::Unaligned,
@@ -3536,10 +3524,11 @@ fn build_moe_router_softmax(name: &str, abi: KernelAbi, launch: LaunchGeometry) 
                             buf: "topk_weights".to_owned(),
                             elem_ty: ScalarType::F32,
                             index: BlockExpr::var("out_idx").cast(ScalarType::U64),
-                            value: BlockExpr::load_local(
-                                "ws",
+                            value: BlockExpr::load_shared(
+                                "tg_ws",
                                 ScalarType::F32,
                                 BlockExpr::var("k"),
+                                AccessScope::SingleThread,
                             )
                             .bin(BlockBinaryOp::Mul, BlockExpr::var("inv"))
                             .codec(CodecConvertOp::F32ToBf16)
@@ -3557,7 +3546,11 @@ fn build_moe_router_softmax(name: &str, abi: KernelAbi, launch: LaunchGeometry) 
         name,
         abi,
         launch,
-        vec![SharedAlloc::new("tg_p", ScalarType::F32, 256, 0)],
+        vec![
+            SharedAlloc::new("tg_p", ScalarType::F32, 256, 0),
+            SharedAlloc::new("tg_chosen", ScalarType::I32, 16, 256 * 4),
+            SharedAlloc::new("tg_ws", ScalarType::F32, 16, (256 + 16) * 4),
+        ],
         body,
     )
 }

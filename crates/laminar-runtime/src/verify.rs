@@ -3014,10 +3014,9 @@ fn verify_gemm_suite(
         ];
         let (grid, block) = if m == 1 {
             match kind {
-                ActiveBackendKind::Metal4 | ActiveBackendKind::Metal31 => {
-                    ([(vocab as u32).div_ceil(8), 1, 1], [128, 1, 1])
-                }
-                ActiveBackendKind::Cuda => ([(vocab as u32).div_ceil(16), 1, 1], [128, 1, 1]),
+                ActiveBackendKind::Metal4
+                | ActiveBackendKind::Metal31
+                | ActiveBackendKind::Cuda => ([(vocab as u32).div_ceil(8), 1, 1], [128, 1, 1]),
                 ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => {
                     ([(vocab as u32).div_ceil(16), 1, 1], [16, 16, 1])
                 }
@@ -3122,7 +3121,14 @@ fn verify_gemm_suite(
                     [(n as u32).div_ceil(32), (m as u32).div_ceil(16), 1]
                 }
             }
-            ActiveBackendKind::Cuda | ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => {
+            ActiveBackendKind::Cuda => {
+                if m == 1 {
+                    [(n as u32).div_ceil(4), 1, 1]
+                } else {
+                    [(n as u32).div_ceil(16), (m as u32).div_ceil(16), 1]
+                }
+            }
+            ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => {
                 [(n as u32).div_ceil(16), (m as u32).div_ceil(16), 1]
             }
         };
