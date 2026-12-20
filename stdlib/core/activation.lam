@@ -36,3 +36,48 @@ kernel laminar_relu2_bf16(
         tile: (1, 1, 256),
     }
 }
+
+#[doc("Canonical clamped/alpha SwiGLU: clamp(gate, -limit, limit) * sigmoid(alpha * clamp(gate, -limit, limit)) * (clamp(up, -limit, limit) + up_offset).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_clipped_swiglu_bf16(
+    act gate: bf16,
+    act up: bf16,
+    out y: bf16,
+    param n_elems: u32,
+    param alpha: f32,
+    param limit: f32,
+    param up_offset: f32,
+) {
+    tile_program elements(count = n_elems) {
+        let g_raw = load_tile(gate, 0);
+        let u_raw = load_tile(up, 0);
+        let g = min(max(g_raw, -limit), limit);
+        let u = min(max(u_raw, -limit), limit);
+        store_tile(y, 0, g * sigmoid(alpha * g) * (u + up_offset));
+    }
+
+    schedule {
+        threads: 256,
+        tile: (1, 1, 256),
+    }
+}
+
+#[doc("Canonical SiTU activation: y = x * sigmoid(beta * x) + linear_beta * x.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_situ_bf16(
+    act x: bf16,
+    out y: bf16,
+    param n_elems: u32,
+    param beta: f32,
+    param linear_beta: f32,
+) {
+    tile_program elements(count = n_elems) {
+        let xv = load_tile(x, 0);
+        store_tile(y, 0, xv * sigmoid(beta * xv) + linear_beta * xv);
+    }
+
+    schedule {
+        threads: 256,
+        tile: (1, 1, 256),
+    }
+}

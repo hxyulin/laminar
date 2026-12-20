@@ -57,6 +57,9 @@ pub enum AttentionOp {
     DsaIdxKNormAppend,
     /// Exact GPU top-K selection via 32-bit monotonic ordered-float binary search + compaction.
     DsaIndexerTopk,
+    /// Causal / sliding-window GQA attention over BF16 KV cache with learned per-head attention
+    /// sink logit initialized into online softmax (`m = sinks[q_head], l = 1.0`).
+    GqaAttnSink,
 }
 
 impl AttentionOp {
@@ -75,6 +78,7 @@ impl AttentionOp {
             Self::DsaIndexerScores => "dsa_indexer_scores",
             Self::DsaIdxKNormAppend => "dsa_idx_k_norm_append",
             Self::DsaIndexerTopk => "dsa_indexer_topk",
+            Self::GqaAttnSink => "gqa_attn_sink",
         }
     }
 }
@@ -281,7 +285,8 @@ impl AttentionSpec {
             AttentionOp::GqaAttn
             | AttentionOp::SplitkReduce
             | AttentionOp::MqaAttn
-            | AttentionOp::DflashBlockAttn => QuantEncoding::Bf16,
+            | AttentionOp::DflashBlockAttn
+            | AttentionOp::GqaAttnSink => QuantEncoding::Bf16,
         }
     }
 
@@ -675,6 +680,23 @@ impl AttentionSpec {
                 scl("topk", QuantEncoding::U32),
                 scl("score_stride", QuantEncoding::U32),
             ],
+            AttentionOp::GqaAttnSink => vec![
+                buf("q", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf("k_cache", ArgRole::State, self.kv_enc, true),
+                buf("v_cache", ArgRole::State, self.kv_enc, true),
+                buf("sinks", ArgRole::ReadOnlyWeight, QuantEncoding::F32, true),
+                buf("out", ArgRole::Output, QuantEncoding::Bf16, false),
+                scl("pos0", QuantEncoding::U32),
+                scl("n_toks", QuantEncoding::U32),
+                scl("n_q_heads", QuantEncoding::U32),
+                scl("n_kv_heads", QuantEncoding::U32),
+                scl("head_dim", QuantEncoding::U32),
+                scl("kv_cap", QuantEncoding::U32),
+                scl("window", QuantEncoding::U32),
+                scl("is_ring", QuantEncoding::U32),
+                scl("scale", QuantEncoding::F32),
+                scl("softcap", QuantEncoding::F32),
+            ],
         }
     }
 
@@ -727,6 +749,7 @@ impl AttentionSpec {
             AttentionOp::DsaIdxKNormAppend => 4 * 4,
             AttentionOp::DsaIndexerTopk => 9 * 4,
             AttentionOp::MqaAttn => 4 * 256 * 4 + 32,
+            AttentionOp::GqaAttnSink => (256 * 2 + 8) * 4,
         }
     }
 
@@ -759,6 +782,7 @@ impl AttentionSpec {
                 AttentionOp::DsaIdxKNormAppend => 4 * 4,
                 AttentionOp::DsaIndexerTopk => 9 * 4,
                 AttentionOp::MqaAttn => 4 * 256 * 4 + 32,
+                AttentionOp::GqaAttnSink => (256 * 2 + 8) * 4,
             };
         }
         self.estimated_smem_bytes()
@@ -780,7 +804,8 @@ impl AttentionSpec {
             | AttentionOp::GqaSplitk
             | AttentionOp::SplitkReduce
             | AttentionOp::DflashBlockAttn
-            | AttentionOp::DsaIdxKNormAppend => (128, 1, 128, 1),
+            | AttentionOp::DsaIdxKNormAppend
+            | AttentionOp::GqaAttnSink => (128, 1, 128, 1),
             AttentionOp::DsaIndexerScores => (128, 1, 128, 4),
             AttentionOp::DsaIndexerTopk => (256, 1, 256, 1),
             AttentionOp::DsaKvAppend => {

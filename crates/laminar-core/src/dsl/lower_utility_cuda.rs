@@ -89,7 +89,11 @@ pub fn emit_utility_desc_cuda(
         UtilityOp::EmbedQuant
         | UtilityOp::Argmax
         | UtilityOp::QuantActNvfp4
-        | UtilityOp::QuantActFp8E4m3 => unreachable!("lowered by BlockIr Phase 1"),
+        | UtilityOp::QuantActFp8E4m3
+        | UtilityOp::AttnResMix
+        | UtilityOp::MhcMix
+        | UtilityOp::Conv1dShort
+        | UtilityOp::DeltaRuleStep => unreachable!("lowered by BlockIr"),
         UtilityOp::QuantActInt8 => {
             let _ = writeln!(
                 out,

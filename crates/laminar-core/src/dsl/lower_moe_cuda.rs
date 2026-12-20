@@ -302,8 +302,8 @@ fn emit_router_cuda(
     pdl_enabled: bool,
 ) -> [u32; 3] {
     match spec.router_mode {
-        MoeRouterMode::SigmoidBias | MoeRouterMode::Softmax => {
-            unreachable!("lowered by BlockIr Phase 1")
+        MoeRouterMode::SigmoidBias | MoeRouterMode::Softmax | MoeRouterMode::GroupTopk => {
+            unreachable!("lowered by BlockIr")
         }
         MoeRouterMode::Softmax256 => {
             let pdl_hooks = if pdl_enabled {

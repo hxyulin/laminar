@@ -80,3 +80,13 @@ kernel laminar_dflash_attn_bf16 {
         mask = sliding_window,
     );
 }
+
+#[doc("Canonical causal / sliding-window GQA attention over BF16 KV cache with learned per-head attention sink logit and optional logit softcap.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_gqa_attn_sink_bf16 {
+    attention_desc(
+        op = gqa_attn_sink,
+        kv_enc = bf16,
+        mask = sliding_window,
+    );
+}

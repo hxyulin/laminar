@@ -21,3 +21,19 @@ kernel laminar_mamba_rmsnorm_gated_bf16 {
         op = mamba_rmsnorm_gated,
     );
 }
+
+#[doc("Canonical causal depthwise short Conv1D over rolling shift state with optional bias and SiLU.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_conv1d_short_bf16 {
+    utility_desc(
+        op = conv1d_short,
+    );
+}
+
+#[doc("Canonical Gated Delta-Rule / KDA / GDN linear-attention recurrence (scalar or per-key-dim vector decay).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_delta_rule_step_bf16 {
+    utility_desc(
+        op = delta_rule_step,
+    );
+}

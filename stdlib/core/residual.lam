@@ -16,3 +16,42 @@ kernel laminar_add_inplace_bf16(
         tile: (1, 1, 256),
     }
 }
+
+#[doc("Canonical broadcast row bias add: y[row, c] = x[row, c] + bias[c] (in-place or out-of-place).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_add_bias_bf16(
+    act x: bf16,
+    weight bias: bf16,
+    out y: bf16,
+    param dim: u32,
+    param rows: u32,
+) {
+    tile_program rows(rows = rows, width = dim) {
+        let xv = load_tile(x, row * dim);
+        let bv = load_tile(bias, 0);
+        store_tile(y, row * dim, xv + bv);
+    }
+
+    schedule {
+        threads: 256,
+        tile: (1, 1, 256),
+        unroll: 4,
+        reduce: block,
+    }
+}
+
+#[doc("Canonical Attention-over-Residuals (AttnRes): RMSNorm(states) dot q -> softmax -> weighted sum over K stacked block states.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_attn_res_mix_bf16 {
+    utility_desc(
+        op = attn_res_mix,
+    );
+}
+
+#[doc("Canonical Multi-stream Hyper-Connections (mHC): doubly-stochastic SxS stream mixing + branch injection.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_mhc_mix_bf16 {
+    utility_desc(
+        op = mhc_mix,
+    );
+}

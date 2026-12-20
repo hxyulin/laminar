@@ -551,6 +551,7 @@ impl CudaPrinter {
                     BlockUnaryOp::Sqrt => format!("sqrtf({x})"),
                     BlockUnaryOp::Rsqrt => format!("rsqrtf({x})"),
                     BlockUnaryOp::Exp => format!("expf({x})"),
+                    BlockUnaryOp::Log => format!("logf({x})"),
                     BlockUnaryOp::Tanh => format!("tanhf({x})"),
                     BlockUnaryOp::Sigmoid => format!("siphon_dsl::fast_sigmoid_f32({x})"),
                     BlockUnaryOp::Silu => format!("siphon_dsl::fast_silu_f32({x})"),

@@ -7359,6 +7359,7 @@ impl Parser {
                         "dsa_indexer_scores" => AttentionOp::DsaIndexerScores,
                         "dsa_idx_k_norm_append" => AttentionOp::DsaIdxKNormAppend,
                         "dsa_indexer_topk" => AttentionOp::DsaIndexerTopk,
+                        "gqa_attn_sink" => AttentionOp::GqaAttnSink,
                         other => {
                             return Err(ParseError::new(
                                 sp,
@@ -7594,6 +7595,10 @@ impl Parser {
                         "mamba2_conv1d_silu" => UtilityOp::Mamba2Conv1dSilu,
                         "mamba2_ssd_scan" => UtilityOp::Mamba2SsdScan,
                         "mamba_rmsnorm_gated" => UtilityOp::MambaRmsnormGated,
+                        "attn_res_mix" => UtilityOp::AttnResMix,
+                        "mhc_mix" => UtilityOp::MhcMix,
+                        "conv1d_short" => UtilityOp::Conv1dShort,
+                        "delta_rule_step" => UtilityOp::DeltaRuleStep,
                         other => {
                             return Err(ParseError::new(
                                 sp,
@@ -7633,7 +7638,11 @@ impl Parser {
             | UtilityOp::LinearInt8Dp4a
             | UtilityOp::Mamba2Conv1dSilu
             | UtilityOp::Mamba2SsdScan
-            | UtilityOp::MambaRmsnormGated => QuantEncoding::Bf16,
+            | UtilityOp::MambaRmsnormGated
+            | UtilityOp::AttnResMix
+            | UtilityOp::MhcMix
+            | UtilityOp::Conv1dShort
+            | UtilityOp::DeltaRuleStep => QuantEncoding::Bf16,
         };
         let default_out = match op_val {
             UtilityOp::EmbedQuant
@@ -7641,7 +7650,11 @@ impl Parser {
             | UtilityOp::LinearInt8Dp4a
             | UtilityOp::Mamba2Conv1dSilu
             | UtilityOp::Mamba2SsdScan
-            | UtilityOp::MambaRmsnormGated => QuantEncoding::Bf16,
+            | UtilityOp::MambaRmsnormGated
+            | UtilityOp::AttnResMix
+            | UtilityOp::MhcMix
+            | UtilityOp::Conv1dShort
+            | UtilityOp::DeltaRuleStep => QuantEncoding::Bf16,
             UtilityOp::Argmax => QuantEncoding::U32,
             UtilityOp::QuantActNvfp4 => QuantEncoding::Nvfp4,
             UtilityOp::QuantActFp8E4m3 => QuantEncoding::Fp8E4m3,
@@ -7724,6 +7737,7 @@ impl Parser {
                         "sigmoid_bias" => MoeRouterMode::SigmoidBias,
                         "softmax" => MoeRouterMode::Softmax,
                         "softmax_256" => MoeRouterMode::Softmax256,
+                        "group_topk" => MoeRouterMode::GroupTopk,
                         other => {
                             return Err(ParseError::new(
                                 sp,

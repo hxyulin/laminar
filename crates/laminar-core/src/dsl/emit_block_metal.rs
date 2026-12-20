@@ -502,6 +502,7 @@ impl MetalPrinter {
                     BlockUnaryOp::Sqrt => format!("sqrt({x})"),
                     BlockUnaryOp::Rsqrt => format!("rsqrt({x})"),
                     BlockUnaryOp::Exp => format!("exp({x})"),
+                    BlockUnaryOp::Log => format!("log({x})"),
                     BlockUnaryOp::Tanh => format!("tanh({x})"),
                     BlockUnaryOp::Sigmoid => format!("::sigmoid_f32({x})"),
                     BlockUnaryOp::Silu => format!("::silu_f32({x})"),

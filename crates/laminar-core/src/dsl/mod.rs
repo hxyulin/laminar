@@ -48,6 +48,7 @@ mod lower_tiled_gemm_cuda_nvfp4;
 pub mod lower_tiled_gemm_metal;
 mod lower_tiled_gemm_metal_nvfp4;
 pub mod lower_to_block_ir;
+mod lower_to_block_ir_frontier;
 mod lower_to_block_ir_phase2b;
 pub mod lower_utility_cuda;
 pub mod lower_utility_metal;
@@ -95,11 +96,12 @@ pub use block_passes::{
 };
 pub use builder::{KernelBuilder, LamModuleBuilder};
 pub use canonical::{
-    CANONICAL_CORE_KERNEL_NAMES, CanonicalAttentionKind, CanonicalBundleSpec, CanonicalKvPrecision,
-    CanonicalMoeKind, CanonicalOpSet, CanonicalWeightPrecision, DecoderKernelRequirements,
-    canonical_core_programs, emit_canonical_decoder_cuda_source,
-    emit_canonical_decoder_level_zero_source, emit_canonical_decoder_metal_source,
-    emit_canonical_decoder_vulkan_shaders, select_canonical_decoder_programs,
+    CANONICAL_CORE_KERNEL_NAMES, CANONICAL_FRONTIER_KERNEL_NAMES, CanonicalAttentionKind,
+    CanonicalBundleSpec, CanonicalKvPrecision, CanonicalMoeKind, CanonicalOpSet,
+    CanonicalWeightPrecision, DecoderKernelRequirements, canonical_core_programs,
+    emit_canonical_decoder_cuda_source, emit_canonical_decoder_level_zero_source,
+    emit_canonical_decoder_metal_source, emit_canonical_decoder_vulkan_shaders,
+    select_canonical_decoder_programs,
 };
 pub use codec::{CompanionNaming, CudaCodecTier, FormatCodec};
 pub use codec_proofs::{
@@ -127,8 +129,9 @@ pub use lower_level_zero::{
 };
 pub use lower_metal::emit_metal_bundle;
 pub use lower_to_block_ir::{
-    BLOCK_IR_CANONICAL_KERNEL_NAMES, BLOCK_IR_PHASE1_KERNEL_NAMES, BLOCK_IR_PHASE2A_KERNEL_NAMES,
-    BLOCK_IR_PHASE2B_KERNEL_NAMES, apply_schedule_transforms, try_lower_to_block_ir,
+    BLOCK_IR_CANONICAL_KERNEL_NAMES, BLOCK_IR_FRONTIER_KERNEL_NAMES, BLOCK_IR_PHASE1_KERNEL_NAMES,
+    BLOCK_IR_PHASE2A_KERNEL_NAMES, BLOCK_IR_PHASE2B_KERNEL_NAMES, apply_schedule_transforms,
+    try_lower_to_block_ir,
 };
 pub use lowered_verifier::{
     LoweredBackend, LoweredHazard, LoweredHazardKind, LoweredVerificationReport,
@@ -149,18 +152,20 @@ pub use reference_eval::{
     MoeRouterOutput, Nvfp4GemmInput, Nvfp4GemmOutput, QuantActFp8Ref, QuantActNvfp4Ref,
     SampleTopkpRef, bf16_to_f64, dequant_int8_row, dequant_mxfp4_block32, dequant_mxfp8_block32,
     dequant_nvfp4_block16, f16_to_f64, f64_to_bf16, f64_to_f16, f64_to_fp4_e2m1, f64_to_fp8_e4m3,
-    f64_to_ue8m0, fp4_e2m1_to_f64, fp8_e4m3_to_f64, gdn_decay_f64, ref_add_inplace_bf16,
-    ref_argmax_f32, ref_dflash_attn_bf16, ref_dflash_conv_apply, ref_dflash_pack_taps,
-    ref_dflash_qk_norm_rope_kv_append, ref_dflash_selector_score, ref_dflash_topk_vocab,
-    ref_embed_nvfp4_bf16, ref_gemm_bf16, ref_gemm_nvfp4_w4a16, ref_gqa_attn_bf16,
-    ref_gqa_attn_bf16_batched, ref_gqa_attn_bf16_splitk, ref_gqa_attn_nvfp4,
-    ref_gqa_attn_nvfp4_batched, ref_moe_bf16_down_combine, ref_moe_bf16_gate_up_swiglu,
-    ref_moe_expert_nvfp4, ref_moe_mxfp4_w1_act, ref_moe_mxfp4_w2_combine, ref_moe_nvfp4_w2_combine,
-    ref_moe_router_topk, ref_post_norm_add_rmsnorm_bf16, ref_qk_norm_kv_append_nvfp4,
-    ref_qk_norm_kv_append_nvfp4_batched, ref_qk_norm_rope_kv_append_bf16,
-    ref_qk_norm_rope_kv_append_bf16_batched, ref_quant_act_fp8_e4m3, ref_quant_act_nvfp4,
-    ref_rmsnorm_bf16, ref_sample_topkp_dflash_f32, ref_scan_delta_rule, ref_swiglu_bf16,
-    ue8m0_to_f64,
+    f64_to_ue8m0, fp4_e2m1_to_f64, fp8_e4m3_to_f64, gdn_decay_f64, ref_add_bias_bf16,
+    ref_add_inplace_bf16, ref_argmax_f32, ref_attn_res_mix_bf16, ref_clipped_swiglu_bf16,
+    ref_conv1d_short_bf16, ref_delta_rule_step_bf16, ref_dflash_attn_bf16, ref_dflash_conv_apply,
+    ref_dflash_pack_taps, ref_dflash_qk_norm_rope_kv_append, ref_dflash_selector_score,
+    ref_dflash_topk_vocab, ref_embed_nvfp4_bf16, ref_gemm_bf16, ref_gemm_nvfp4_w4a16,
+    ref_gqa_attn_bf16, ref_gqa_attn_bf16_batched, ref_gqa_attn_bf16_splitk, ref_gqa_attn_nvfp4,
+    ref_gqa_attn_nvfp4_batched, ref_gqa_attn_sink_bf16, ref_layernorm_bf16, ref_mhc_mix_bf16,
+    ref_moe_bf16_down_combine, ref_moe_bf16_gate_up_swiglu, ref_moe_expert_nvfp4,
+    ref_moe_mxfp4_w1_act, ref_moe_mxfp4_w2_combine, ref_moe_nvfp4_w2_combine,
+    ref_moe_router_group_topk, ref_moe_router_topk, ref_post_norm_add_rmsnorm_bf16,
+    ref_qk_norm_kv_append_nvfp4, ref_qk_norm_kv_append_nvfp4_batched,
+    ref_qk_norm_rope_kv_append_bf16, ref_qk_norm_rope_kv_append_bf16_batched,
+    ref_quant_act_fp8_e4m3, ref_quant_act_nvfp4, ref_rmsnorm_bf16, ref_sample_topkp_dflash_f32,
+    ref_scan_delta_rule, ref_situ_bf16, ref_swiglu_bf16, ue8m0_to_f64,
 };
 pub use scan_ir::{ScanExecMode, ScanKind, ScanSpec};
 pub use schedule::{

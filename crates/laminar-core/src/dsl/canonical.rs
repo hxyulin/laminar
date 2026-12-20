@@ -19,14 +19,34 @@ use crate::{
     target::TargetSpec,
 };
 
-/// Canonical names of all model-agnostic declarative kernels in `stdlib/core/mod.lam`.
+/// Canonical names of the 10 generic frontier operators added across `stdlib/core/*.lam`.
+pub const CANONICAL_FRONTIER_KERNEL_NAMES: &[&str] = &[
+    "laminar_layernorm_bf16",
+    "laminar_add_bias_bf16",
+    "laminar_clipped_swiglu_bf16",
+    "laminar_situ_bf16",
+    "laminar_moe_router_group_topk",
+    "laminar_attn_res_mix_bf16",
+    "laminar_mhc_mix_bf16",
+    "laminar_conv1d_short_bf16",
+    "laminar_delta_rule_step_bf16",
+    "laminar_gqa_attn_sink_bf16",
+];
+
+/// Canonical names of all 73 model-agnostic declarative kernels in `stdlib/core/mod.lam`.
 pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
-    // Elementwise, norms, and utilities (9)
+    // Elementwise, norms, residuals, and utilities (15)
     "laminar_rmsnorm_bf16",
     "laminar_post_norm_add_rmsnorm_bf16",
+    "laminar_layernorm_bf16",
     "laminar_swiglu_bf16",
     "laminar_relu2_bf16",
+    "laminar_clipped_swiglu_bf16",
+    "laminar_situ_bf16",
     "laminar_add_inplace_bf16",
+    "laminar_add_bias_bf16",
+    "laminar_attn_res_mix_bf16",
+    "laminar_mhc_mix_bf16",
     "laminar_embed_nvfp4_bf16",
     "laminar_argmax_f32",
     "laminar_quant_act_nvfp4",
@@ -56,7 +76,7 @@ pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     // Dense BF16 GEMM (2)
     "laminar_gemm_bf16",
     "laminar_gemm_bf16_small_n",
-    // Attention (11)
+    // Attention & RoPE (12)
     "laminar_qk_norm_rope_kv_append_bf16",
     "laminar_qk_norm_rope_kv_append_bf16_batched",
     "laminar_qk_norm_kv_append_nvfp4",
@@ -68,9 +88,11 @@ pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     "laminar_gqa_attn_nvfp4_splitk",
     "laminar_gqa_attn_nvfp4_splitk_batched",
     "laminar_gqa_attn_splitk_reduce",
-    // MoE (11)
+    "laminar_gqa_attn_sink_bf16",
+    // MoE (12)
     "laminar_moe_router_sigmoid_bias_topk",
     "laminar_moe_router_softmax_topk",
+    "laminar_moe_router_group_topk",
     "laminar_moe_mxfp4_w1_act",
     "laminar_moe_mxfp4_w2_combine",
     "laminar_moe_nvfp4_w1_act",
@@ -80,10 +102,12 @@ pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     "laminar_moe_bf16_down_combine",
     "laminar_moe_bf16_w1_relu2",
     "laminar_moe_nvfp4_w1_relu2",
-    // Mamba-2 SSM (3)
+    // SSM / Linear Attention (5)
     "laminar_mamba2_conv1d_silu",
     "laminar_mamba2_ssd_scan",
     "laminar_mamba_rmsnorm_gated_bf16",
+    "laminar_conv1d_short_bf16",
+    "laminar_delta_rule_step_bf16",
     // DFlash-2 Speculative Draft & Verify (7)
     "laminar_dflash_qk_norm_rope_kv_append",
     "laminar_dflash_conv_apply",
@@ -157,7 +181,11 @@ pub enum CanonicalMoeKind {
 }
 
 /// Declarative feature specification selecting a minimal, exact cross-model kernel bundle
-/// from `stdlib/core_ops.lam`.
+/// from `stdlib/core/mod.lam`.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Orthogonal optional feature toggles (dflash, nvfp4_embed, mamba2, frontier_ops) map directly to kernel subsets."
+)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CanonicalBundleSpec {
     /// Weight precision families needed for linear projections & LM head.
@@ -175,6 +203,11 @@ pub struct CanonicalBundleSpec {
     /// Whether to include generic Mamba-2 SSM kernels (`conv1d_silu`, `ssd_scan`, `rmsnorm_gated`).
     #[serde(default)]
     pub include_mamba2: bool,
+    /// Whether to include the 10 generic frontier operators (`layernorm`, `add_bias`,
+    /// `clipped_swiglu`, `situ`, `moe_router_group_topk`, `attn_res_mix`, `mhc_mix`,
+    /// `conv1d_short`, `delta_rule_step`, `gqa_attn_sink`).
+    #[serde(default)]
+    pub include_frontier_ops: bool,
 }
 
 /// Alias emphasizing architecture-level kernel requirements for `GenericDecoderEngine`.
@@ -187,7 +220,7 @@ impl Default for CanonicalBundleSpec {
 }
 
 impl CanonicalBundleSpec {
-    /// Full canonical suite containing all 63 declarative kernels in `stdlib/core_ops.lam`.
+    /// Full canonical suite containing all 73 declarative kernels in `stdlib/core/mod.lam`.
     #[must_use]
     pub fn full() -> Self {
         Self {
@@ -207,6 +240,7 @@ impl CanonicalBundleSpec {
             include_dflash: true,
             include_nvfp4_embed: true,
             include_mamba2: true,
+            include_frontier_ops: true,
         }
     }
 
@@ -230,6 +264,7 @@ impl CanonicalBundleSpec {
             include_dflash: false,
             include_nvfp4_embed: true,
             include_mamba2: false,
+            include_frontier_ops: false,
         }
     }
 
@@ -247,6 +282,7 @@ impl CanonicalBundleSpec {
             include_dflash: false,
             include_nvfp4_embed: false,
             include_mamba2: false,
+            include_frontier_ops: false,
         }
     }
 
@@ -267,6 +303,7 @@ impl CanonicalBundleSpec {
             include_dflash: false,
             include_nvfp4_embed: true,
             include_mamba2: false,
+            include_frontier_ops: false,
         }
     }
 
@@ -426,6 +463,12 @@ impl CanonicalBundleSpec {
             selected.insert("laminar_mamba2_conv1d_silu");
             selected.insert("laminar_mamba2_ssd_scan");
             selected.insert("laminar_mamba_rmsnorm_gated_bf16");
+        }
+
+        if self.include_frontier_ops {
+            for &name in CANONICAL_FRONTIER_KERNEL_NAMES {
+                selected.insert(name);
+            }
         }
 
         if self.include_dflash {

@@ -64,6 +64,9 @@ pub enum MoeRouterMode {
     Softmax,
     /// Fast 1-warp 256-expert softmax router with PDL wait/trigger (Qwen 4 decode).
     Softmax256,
+    /// Unified DeepSeek-V3/V4 / GLM-5 / Kimi-K3 grouped Top-K router (softmax / sigmoid /
+    /// sqrtsoftplus, optional bias, `n_group` + `topk_group`, renorm, and `routed_scaling_factor`).
+    GroupTopk,
 }
 
 impl MoeRouterMode {
@@ -74,6 +77,7 @@ impl MoeRouterMode {
             Self::SigmoidBias => "sigmoid_bias",
             Self::Softmax => "softmax",
             Self::Softmax256 => "softmax_256",
+            Self::GroupTopk => "group_topk",
         }
     }
 }
@@ -269,7 +273,7 @@ impl MoeSpec {
     pub const fn primary_encoding(&self) -> QuantEncoding {
         match self.op {
             MoeOp::RouterTopK => match self.router_mode {
-                MoeRouterMode::SigmoidBias => QuantEncoding::F32,
+                MoeRouterMode::SigmoidBias | MoeRouterMode::GroupTopk => QuantEncoding::F32,
                 MoeRouterMode::Softmax | MoeRouterMode::Softmax256 => QuantEncoding::Bf16,
             },
             MoeOp::ExpertW1Act | MoeOp::ExpertGateUp | MoeOp::ExpertDownCombine => {
@@ -343,6 +347,21 @@ impl MoeSpec {
                     scl("rows", QuantEncoding::I32),
                     scl("top_k", QuantEncoding::I32),
                     scl("norm_topk", QuantEncoding::I32),
+                ],
+                MoeRouterMode::GroupTopk => vec![
+                    buf("logits", ArgRole::ActivationIn, QuantEncoding::F32, true),
+                    buf("bias", ArgRole::ReadOnlyWeight, QuantEncoding::F32, true),
+                    buf("topk_ids", ArgRole::Output, QuantEncoding::U32, false),
+                    buf("topk_weights", ArgRole::Output, QuantEncoding::F32, false),
+                    scl("n_tokens", QuantEncoding::U32),
+                    scl("num_experts", QuantEncoding::U32),
+                    scl("top_k", QuantEncoding::U32),
+                    scl("n_group", QuantEncoding::U32),
+                    scl("topk_group", QuantEncoding::U32),
+                    scl("scoring_mode", QuantEncoding::U32),
+                    scl("has_bias", QuantEncoding::U32),
+                    scl("renorm", QuantEncoding::U32),
+                    scl("routed_scaling_factor", QuantEncoding::F32),
                 ],
             },
             MoeOp::ExpertW1Act => {
@@ -656,6 +675,7 @@ impl MoeSpec {
                 MoeRouterMode::SigmoidBias => (512 * 2 + 4 * 2 + 16) * 4,
                 MoeRouterMode::Softmax => (8 * 3 + 16 * 2 + 1) * 4,
                 MoeRouterMode::Softmax256 => 0,
+                MoeRouterMode::GroupTopk => (512 * 2 + 64 * 2 + 8) * 4,
             },
             MoeOp::ExpertW1Act | MoeOp::ExpertGateUp | MoeOp::ExpertDownCombine => 0,
             MoeOp::ExpertGroup => (1024 * 2 + 32) * 4,
@@ -677,6 +697,7 @@ impl MoeSpec {
                 MoeRouterMode::SigmoidBias => (128, 1, 512, ReduceScope::Block, 1, 2),
                 MoeRouterMode::Softmax => (256, 1, 256, ReduceScope::Block, 1, 0),
                 MoeRouterMode::Softmax256 => (256, 1, 256, ReduceScope::Warp, 1, 0),
+                MoeRouterMode::GroupTopk => (256, 1, 512, ReduceScope::Block, 1, 2),
             },
             MoeOp::ExpertGroup => (1024, 1, 1, ReduceScope::Block, 1, 1),
             MoeOp::ExpertW1Act | MoeOp::ExpertGateUp | MoeOp::ExpertDownCombine => {
@@ -740,7 +761,10 @@ impl MoeSpec {
                 "moe_desc `router_topk` supports `top_k <= 16` (got {})",
                 self.top_k
             );
-            if matches!(self.router_mode, MoeRouterMode::SigmoidBias) {
+            if matches!(
+                self.router_mode,
+                MoeRouterMode::SigmoidBias | MoeRouterMode::GroupTopk
+            ) {
                 ensure!(
                     self.num_experts <= 512,
                     "moe_desc `sigmoid_bias` router supports `num_experts <= 512` (got {})",

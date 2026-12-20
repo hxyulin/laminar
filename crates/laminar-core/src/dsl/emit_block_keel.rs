@@ -130,6 +130,7 @@ struct SlotInfo {
 )]
 struct HelperNeeds {
     expf: bool,
+    logf: bool,
     tanhf: bool,
     sinf: bool,
     cosf: bool,
@@ -183,6 +184,9 @@ pub fn emit_block_kernel_keel(kernel: &BlockKernel, report: &BlockPassReport) ->
 
     if needs.expf {
         let _ = writeln!(module, "decl @expf(f32) -> f32");
+    }
+    if needs.logf {
+        let _ = writeln!(module, "decl @logf(f32) -> f32");
     }
     if needs.tanhf {
         let _ = writeln!(module, "decl @tanhf(f32) -> f32");
@@ -1544,6 +1548,12 @@ impl<'a> KeelFuncEmitter<'a> {
                         self.push_inst(format!("v{r} = call @expf(v{f})"));
                         (r, KTy::F32)
                     }
+                    BlockUnaryOp::Log => {
+                        let f = self.coerce_val(v, vt, KTy::F32, false);
+                        let r = self.fresh_val();
+                        self.push_inst(format!("v{r} = call @logf(v{f})"));
+                        (r, KTy::F32)
+                    }
                     BlockUnaryOp::Tanh => {
                         let f = self.coerce_val(v, vt, KTy::F32, false);
                         let r = self.fresh_val();
@@ -2239,6 +2249,7 @@ fn scan_expr_helpers(expr: &BlockExpr, needs: &mut HelperNeeds) {
                 BlockUnaryOp::Exp | BlockUnaryOp::Sigmoid | BlockUnaryOp::Silu => {
                     needs.expf = true;
                 }
+                BlockUnaryOp::Log => needs.logf = true,
                 BlockUnaryOp::Tanh => needs.tanhf = true,
                 BlockUnaryOp::Sin => needs.sinf = true,
                 BlockUnaryOp::Cos => needs.cosf = true,

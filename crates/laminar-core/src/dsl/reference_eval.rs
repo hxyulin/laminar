@@ -2997,6 +2997,522 @@ pub fn ref_mamba_rmsnorm_gated_bf16(
     out
 }
 
+/// Pure-Rust `f64` oracle for `laminar_layernorm_bf16`:
+/// `y[r, c] = bf16((x[r, c] - mean) / sqrt(var + eps) * gamma[c] + (has_bias ? beta[c] : 0))`.
+#[must_use]
+pub fn ref_layernorm_bf16(
+    x: &[u16],
+    gamma: &[u16],
+    beta: Option<&[u16]>,
+    rows: usize,
+    dim: usize,
+    eps: f64,
+) -> Vec<u16> {
+    assert_eq!(x.len(), rows * dim);
+    assert_eq!(gamma.len(), dim);
+    if let Some(b) = beta {
+        assert_eq!(b.len(), dim);
+    }
+    let mut out = vec![0u16; rows * dim];
+    for r in 0..rows {
+        let base = r * dim;
+        let mean = (0..dim).map(|c| bf16_to_f64(x[base + c])).sum::<f64>() / (dim as f64);
+        let var = (0..dim)
+            .map(|c| {
+                let d = bf16_to_f64(x[base + c]) - mean;
+                d * d
+            })
+            .sum::<f64>()
+            / (dim as f64);
+        let inv_std = 1.0 / (var + eps).sqrt();
+        for c in 0..dim {
+            let mut v = (bf16_to_f64(x[base + c]) - mean) * inv_std * bf16_to_f64(gamma[c]);
+            if let Some(b) = beta {
+                v += bf16_to_f64(b[c]);
+            }
+            out[base + c] = f64_to_bf16(v);
+        }
+    }
+    out
+}
+
+/// Pure-Rust `f64` oracle for `laminar_add_bias_bf16`:
+/// `y[r, c] = bf16(x[r, c] + bias[c])`.
+#[must_use]
+pub fn ref_add_bias_bf16(x: &[u16], bias: &[u16], rows: usize, dim: usize) -> Vec<u16> {
+    assert_eq!(x.len(), rows * dim);
+    assert_eq!(bias.len(), dim);
+    let mut out = vec![0u16; rows * dim];
+    for r in 0..rows {
+        let base = r * dim;
+        for c in 0..dim {
+            out[base + c] = f64_to_bf16(bf16_to_f64(x[base + c]) + bf16_to_f64(bias[c]));
+        }
+    }
+    out
+}
+
+/// Pure-Rust `f64` oracle for `laminar_clipped_swiglu_bf16`:
+/// `g = clamp(gate, -limit, limit); u = clamp(up, -limit, limit);`
+/// `y = bf16(g * sigmoid(alpha * g) * (u + up_offset))`.
+#[must_use]
+pub fn ref_clipped_swiglu_bf16(
+    gate: &[u16],
+    up: &[u16],
+    alpha: f64,
+    limit: f64,
+    up_offset: f64,
+) -> Vec<u16> {
+    assert_eq!(gate.len(), up.len());
+    gate.iter()
+        .zip(up.iter())
+        .map(|(&g_bits, &u_bits)| {
+            let g = bf16_to_f64(g_bits).clamp(-limit, limit);
+            let u = bf16_to_f64(u_bits).clamp(-limit, limit);
+            let sig = 1.0 / (1.0 + (-alpha * g).exp());
+            f64_to_bf16(g * sig * (u + up_offset))
+        })
+        .collect()
+}
+
+/// Pure-Rust `f64` oracle for `laminar_situ_bf16`:
+/// `y[i] = bf16(x[i] * sigmoid(beta * x[i]) + linear_beta * x[i])`.
+#[must_use]
+pub fn ref_situ_bf16(x: &[u16], beta: f64, linear_beta: f64) -> Vec<u16> {
+    x.iter()
+        .map(|&bits| {
+            let v = bf16_to_f64(bits);
+            let sig = 1.0 / (1.0 + (-beta * v).exp());
+            f64_to_bf16(v * sig + linear_beta * v)
+        })
+        .collect()
+}
+
+/// Pure-Rust `f64` oracle for `laminar_moe_router_group_topk`:
+/// - `scoring_mode`: `0 = softmax`, `1 = sigmoid`, `2 = sqrtsoftplus` (`sqrt(log(1 + exp(x)))`)
+/// - Optional `bias` added to selection scores only
+/// - Grouped selection (`n_group > 1 && topk_group < n_group`: top-2 sum per group)
+/// - Deterministic top-K (lower index breaks ties), optional renorm (`w / (w_sum + 1e-20)`),
+///   and `routed_scaling_factor`.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Matches laminar_moe_router_group_topk exact ABI parameters and implements all 3 scoring modes plus grouped top-K."
+)]
+#[must_use]
+pub fn ref_moe_router_group_topk(
+    logits: &[f32],
+    bias: Option<&[f32]>,
+    n_tokens: usize,
+    num_experts: usize,
+    top_k: usize,
+    n_group: usize,
+    topk_group: usize,
+    scoring_mode: u32,
+    renorm: bool,
+    routed_scaling_factor: f64,
+) -> (Vec<u32>, Vec<f32>) {
+    assert_eq!(logits.len(), n_tokens * num_experts);
+    if let Some(b) = bias {
+        assert_eq!(b.len(), num_experts);
+    }
+    let mut out_ids = vec![0u32; n_tokens * top_k];
+    let mut out_w = vec![0.0_f32; n_tokens * top_k];
+
+    for tok in 0..n_tokens {
+        let row = &logits[tok * num_experts..(tok + 1) * num_experts];
+        let mut scores = vec![0.0_f64; num_experts];
+        match scoring_mode {
+            0 => {
+                let max_v = row
+                    .iter()
+                    .copied()
+                    .map(f64::from)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let mut sum = 0.0_f64;
+                for (e, &lv) in row.iter().enumerate() {
+                    let ex = (f64::from(lv) - max_v).exp();
+                    scores[e] = ex;
+                    sum += ex;
+                }
+                let inv = 1.0 / (sum + 1e-20);
+                for s in &mut scores {
+                    *s *= inv;
+                }
+            }
+            1 => {
+                for (e, &lv) in row.iter().enumerate() {
+                    scores[e] = 1.0 / (1.0 + (-f64::from(lv)).exp());
+                }
+            }
+            _ => {
+                for (e, &lv) in row.iter().enumerate() {
+                    let x = f64::from(lv);
+                    let sp = if x > 20.0 { x } else { (1.0 + x.exp()).ln() };
+                    scores[e] = sp.max(0.0).sqrt();
+                }
+            }
+        }
+
+        let mut sel: Vec<f64> = scores
+            .iter()
+            .enumerate()
+            .map(|(e, &s)| s + bias.map_or(0.0, |b| f64::from(b[e])))
+            .collect();
+
+        if n_group > 1 && topk_group < n_group {
+            let gs = num_experts / n_group;
+            let mut grp_scores = vec![0.0_f64; n_group];
+            for g in 0..n_group {
+                let mut b1 = -1e30_f64;
+                let mut b2 = -1e30_f64;
+                for j in 0..gs {
+                    let v = sel[g * gs + j];
+                    if v > b1 {
+                        b2 = b1;
+                        b1 = v;
+                    } else if v > b2 {
+                        b2 = v;
+                    }
+                }
+                grp_scores[g] = if gs >= 2 { b1 + b2 } else { b1 };
+            }
+            let mut grp_ok = vec![false; n_group];
+            for _ in 0..topk_group {
+                let mut best_v = f64::NEG_INFINITY;
+                let mut best_g = 0usize;
+                for g in 0..n_group {
+                    if !grp_ok[g] && grp_scores[g] > best_v {
+                        best_v = grp_scores[g];
+                        best_g = g;
+                    }
+                }
+                grp_ok[best_g] = true;
+            }
+            for (e, sv) in sel.iter_mut().enumerate() {
+                if !grp_ok[e / gs] {
+                    *sv = -1e30_f64;
+                }
+            }
+        }
+
+        let mut w_sum = 0.0_f64;
+        let mut chosen_w = vec![0.0_f64; top_k];
+        for k in 0..top_k {
+            let mut best_v = f64::NEG_INFINITY;
+            let mut best_e = 0usize;
+            for (e, &sv) in sel.iter().enumerate() {
+                if sv > best_v {
+                    best_v = sv;
+                    best_e = e;
+                }
+            }
+            out_ids[tok * top_k + k] = best_e as u32;
+            chosen_w[k] = scores[best_e];
+            w_sum += scores[best_e];
+            sel[best_e] = -1e30_f64;
+        }
+        let scale = if renorm {
+            routed_scaling_factor / (w_sum + 1e-20)
+        } else {
+            routed_scaling_factor
+        };
+        for k in 0..top_k {
+            out_w[tok * top_k + k] = (chosen_w[k] * scale) as f32;
+        }
+    }
+    (out_ids, out_w)
+}
+
+/// Pure-Rust `f64` oracle for `laminar_attn_res_mix_bf16`:
+/// Attention-over-Residuals (`RMSNorm(states) · q -> softmax -> weighted sum`).
+#[must_use]
+pub fn ref_attn_res_mix_bf16(
+    states: &[u16],
+    q: &[u16],
+    norm_w: Option<&[u16]>,
+    n_tokens: usize,
+    num_states: usize,
+    dim: usize,
+    eps: f64,
+) -> Vec<u16> {
+    assert_eq!(states.len(), n_tokens * num_states * dim);
+    assert_eq!(q.len(), dim);
+    if let Some(w) = norm_w {
+        assert_eq!(w.len(), dim);
+    }
+    let mut out = vec![0u16; n_tokens * dim];
+    for t in 0..n_tokens {
+        let mut logits = vec![0.0_f64; num_states];
+        for (k, logit_slot) in logits.iter_mut().enumerate().take(num_states) {
+            let base = (t * num_states + k) * dim;
+            let mut ss = 0.0_f64;
+            let mut dot = 0.0_f64;
+            for h in 0..dim {
+                let sv = bf16_to_f64(states[base + h]);
+                let nw = norm_w.map_or(1.0, |w| bf16_to_f64(w[h]));
+                ss += sv * sv;
+                dot += sv * nw * bf16_to_f64(q[h]);
+            }
+            let inv_rms = 1.0 / (ss / (dim as f64) + eps).sqrt();
+            *logit_slot = dot * inv_rms;
+        }
+        let m_max = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let exp_vals: Vec<f64> = logits.iter().map(|&l| (l - m_max).exp()).collect();
+        let w_sum: f64 = exp_vals.iter().sum::<f64>() + 1e-20;
+        let weights: Vec<f64> = exp_vals.iter().map(|&e| e / w_sum).collect();
+
+        for h in 0..dim {
+            let mut acc = 0.0_f64;
+            for (k, &wk) in weights.iter().enumerate() {
+                acc += wk * bf16_to_f64(states[(t * num_states + k) * dim + h]);
+            }
+            out[t * dim + h] = f64_to_bf16(acc);
+        }
+    }
+    out
+}
+
+/// Pure-Rust `f64` oracle for `laminar_mhc_mix_bf16`:
+/// Multi-stream Hyper-Connections (`streams_out[t, s_out, h] = sum_{s_in} H_res[s_out, s_in] * streams_in[t, s_in, h] + H_post[s_out] * branch[t, h]`).
+#[must_use]
+pub fn ref_mhc_mix_bf16(
+    streams_in: &[u16],
+    branch: &[u16],
+    h_res: &[f32],
+    h_post: &[f32],
+    n_tokens: usize,
+    num_streams: usize,
+    dim: usize,
+) -> Vec<u16> {
+    assert_eq!(streams_in.len(), n_tokens * num_streams * dim);
+    assert_eq!(branch.len(), n_tokens * dim);
+    assert_eq!(h_res.len(), num_streams * num_streams);
+    assert_eq!(h_post.len(), num_streams);
+    let mut out = vec![0u16; n_tokens * num_streams * dim];
+    for t in 0..n_tokens {
+        for s_out in 0..num_streams {
+            let hp = f64::from(h_post[s_out]);
+            for h in 0..dim {
+                let mut acc = hp * bf16_to_f64(branch[t * dim + h]);
+                for s_in in 0..num_streams {
+                    acc += f64::from(h_res[s_out * num_streams + s_in])
+                        * bf16_to_f64(streams_in[(t * num_streams + s_in) * dim + h]);
+                }
+                out[(t * num_streams + s_out) * dim + h] = f64_to_bf16(acc);
+            }
+        }
+    }
+    out
+}
+
+/// Pure-Rust `f64` oracle for `laminar_conv1d_short_bf16`:
+/// General causal depthwise short Conv1D over rolling shift state `[channels, k_size - 1]`
+/// with optional bias and optional SiLU.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Matches laminar_conv1d_short_bf16 exact ABI parameters."
+)]
+#[must_use]
+pub fn ref_conv1d_short_bf16(
+    x: &[u16],
+    conv_w: &[f32],
+    conv_b: Option<&[f32]>,
+    conv_state: &mut [f32],
+    n_tokens: usize,
+    channels: usize,
+    k_size: usize,
+    apply_silu: bool,
+) -> Vec<u16> {
+    let state_len = k_size.saturating_sub(1);
+    assert_eq!(x.len(), n_tokens * channels);
+    assert_eq!(conv_w.len(), channels * k_size);
+    assert_eq!(conv_state.len(), channels * state_len);
+    if let Some(b) = conv_b {
+        assert_eq!(b.len(), channels);
+    }
+    let mut out = vec![0u16; n_tokens * channels];
+    for c in 0..channels {
+        let bias = conv_b.map_or(0.0_f64, |b| f64::from(b[c]));
+        let st_base = c * state_len;
+        let w_base = c * k_size;
+        let mut st: Vec<f64> = (0..state_len)
+            .map(|k| f64::from(conv_state[st_base + k]))
+            .collect();
+        for t in 0..n_tokens {
+            let xt = bf16_to_f64(x[t * channels + c]);
+            let mut acc = bias;
+            for (k, &sv) in st.iter().enumerate() {
+                acc += sv * f64::from(conv_w[w_base + k]);
+            }
+            acc += xt * f64::from(conv_w[w_base + state_len]);
+            if state_len > 0 {
+                for k in 0..(state_len - 1) {
+                    st[k] = st[k + 1];
+                }
+                st[state_len - 1] = xt;
+            }
+            let val = if apply_silu { silu_f64(acc) } else { acc };
+            out[t * channels + c] = f64_to_bf16(val);
+        }
+        for k in 0..state_len {
+            conv_state[st_base + k] = st[k] as f32;
+        }
+    }
+    out
+}
+
+/// Pure-Rust `f64` oracle for `laminar_delta_rule_step_bf16`:
+/// Gated Delta-Rule / KDA / GDN linear-attention recurrence (`state` layout `[n_heads, k_dim, v_dim]`).
+#[expect(
+    clippy::too_many_arguments,
+    clippy::many_single_char_names,
+    reason = "Matches laminar_delta_rule_step_bf16 exact ABI parameters (q, k, v, h, t, d, j)."
+)]
+#[must_use]
+pub fn ref_delta_rule_step_bf16(
+    q: &[u16],
+    k: &[u16],
+    v: &[u16],
+    decay: &[f32],
+    beta: &[f32],
+    state: &mut [f32],
+    n_tokens: usize,
+    n_heads: usize,
+    k_dim: usize,
+    v_dim: usize,
+    vector_decay: bool,
+) -> Vec<u16> {
+    assert_eq!(q.len(), n_tokens * n_heads * k_dim);
+    assert_eq!(k.len(), n_tokens * n_heads * k_dim);
+    assert_eq!(v.len(), n_tokens * n_heads * v_dim);
+    assert_eq!(
+        decay.len(),
+        if vector_decay {
+            n_tokens * n_heads * k_dim
+        } else {
+            n_tokens * n_heads
+        }
+    );
+    assert_eq!(beta.len(), n_tokens * n_heads);
+    assert_eq!(state.len(), n_heads * k_dim * v_dim);
+
+    let mut st: Vec<f64> = state.iter().copied().map(f64::from).collect();
+    let mut out = vec![0u16; n_tokens * n_heads * v_dim];
+    for h in 0..n_heads {
+        let h_base = h * k_dim * v_dim;
+        for t in 0..n_tokens {
+            let th = t * n_heads + h;
+            let qk_base = th * k_dim;
+            let v_base = th * v_dim;
+            let b = f64::from(beta[th]);
+
+            for j in 0..v_dim {
+                let mut v_pred = 0.0_f64;
+                for d in 0..k_dim {
+                    let g = if vector_decay {
+                        f64::from(decay[qk_base + d])
+                    } else {
+                        f64::from(decay[th])
+                    };
+                    let idx = h_base + d * v_dim + j;
+                    st[idx] *= g;
+                    v_pred += st[idx] * bf16_to_f64(k[qk_base + d]);
+                }
+                let delta = b * (bf16_to_f64(v[v_base + j]) - v_pred);
+                let mut y_acc = 0.0_f64;
+                for d in 0..k_dim {
+                    let idx = h_base + d * v_dim + j;
+                    st[idx] += bf16_to_f64(k[qk_base + d]) * delta;
+                    y_acc += st[idx] * bf16_to_f64(q[qk_base + d]);
+                }
+                out[v_base + j] = f64_to_bf16(y_acc);
+            }
+        }
+    }
+    for (dst, src) in state.iter_mut().zip(st.iter()) {
+        *dst = *src as f32;
+    }
+    out
+}
+
+/// Pure-Rust `f64` oracle for `laminar_gqa_attn_sink_bf16`:
+/// Causal / sliding-window GQA attention over BF16 KV cache with learned per-head attention
+/// sink logit initialized into online softmax (`m = sinks[q_head], l = 1.0`) and optional
+/// logit softcap (`softcap > 0.0`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Matches laminar_gqa_attn_sink_bf16 exact ABI parameters."
+)]
+#[must_use]
+pub fn ref_gqa_attn_sink_bf16(
+    q: &[u16],
+    k_cache: &[u16],
+    v_cache: &[u16],
+    sinks: &[f32],
+    pos0: usize,
+    n_toks: usize,
+    n_q_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    kv_cap: usize,
+    window: usize,
+    is_ring: bool,
+    scale: f64,
+    softcap: f64,
+) -> Vec<u16> {
+    assert_eq!(q.len(), n_toks * n_q_heads * head_dim);
+    assert_eq!(k_cache.len(), kv_cap * n_kv_heads * head_dim);
+    assert_eq!(v_cache.len(), kv_cap * n_kv_heads * head_dim);
+    assert_eq!(sinks.len(), n_q_heads);
+    let gqa = n_q_heads / n_kv_heads;
+    let mut out = vec![0u16; n_toks * n_q_heads * head_dim];
+
+    for t in 0..n_toks {
+        let q_pos = pos0 + t;
+        let end_pos = q_pos + 1;
+        let start_pos = if window > 0 && end_pos > window {
+            end_pos - window
+        } else {
+            0
+        };
+        for (qh, &sink_val) in sinks.iter().enumerate().take(n_q_heads) {
+            let kvh = qh / gqa;
+            let q_base = (t * n_q_heads + qh) * head_dim;
+            let mut m = f64::from(sink_val);
+            let mut l = 1.0_f64;
+            let mut acc = vec![0.0_f64; head_dim];
+
+            for p in start_pos..end_pos {
+                let slot = if is_ring { p % kv_cap } else { p };
+                let kv_base = (slot * n_kv_heads + kvh) * head_dim;
+                let mut dot = 0.0_f64;
+                for d in 0..head_dim {
+                    dot += bf16_to_f64(q[q_base + d]) * bf16_to_f64(k_cache[kv_base + d]);
+                }
+                let raw = dot * scale;
+                let logit = if softcap > 0.0 {
+                    softcap * (raw / softcap).tanh()
+                } else {
+                    raw
+                };
+                let m_new = m.max(logit);
+                let alpha = (m - m_new).exp();
+                let prob = (logit - m_new).exp();
+                l = l * alpha + prob;
+                for d in 0..head_dim {
+                    acc[d] = acc[d] * alpha + prob * bf16_to_f64(v_cache[kv_base + d]);
+                }
+                m = m_new;
+            }
+            for d in 0..head_dim {
+                out[q_base + d] = f64_to_bf16(acc[d] / l);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

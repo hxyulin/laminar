@@ -621,6 +621,8 @@ pub enum BlockUnaryOp {
     Rsqrt,
     /// Natural exponential (`expf` / `exp`).
     Exp,
+    /// Natural logarithm (`logf` / `log`).
+    Log,
     /// Hyperbolic tangent (`tanhf` / `tanh`).
     Tanh,
     /// Logistic sigmoid (`1 / (1 + exp(-x))`).

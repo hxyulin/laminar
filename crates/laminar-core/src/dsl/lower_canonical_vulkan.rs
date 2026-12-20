@@ -313,7 +313,11 @@ pub(crate) fn emit_utility_desc_vulkan(out: &mut String, spec: &UtilitySpec) -> 
         UtilityOp::EmbedQuant
         | UtilityOp::Argmax
         | UtilityOp::QuantActNvfp4
-        | UtilityOp::QuantActFp8E4m3 => unreachable!("lowered by BlockIr Phase 1"),
+        | UtilityOp::QuantActFp8E4m3
+        | UtilityOp::AttnResMix
+        | UtilityOp::MhcMix
+        | UtilityOp::Conv1dShort
+        | UtilityOp::DeltaRuleStep => unreachable!("lowered by BlockIr"),
         UtilityOp::QuantActInt8 => {
             let _ = writeln!(
                 out,
@@ -2026,8 +2030,8 @@ pub(crate) fn emit_attention_desc_vulkan(out: &mut String, spec: &AttentionSpec)
                  }}"
             );
         }
-        AttentionOp::DsaKvAppend | AttentionOp::DsaIdxKNormAppend => {
-            unreachable!("DsaKvAppend / DsaIdxKNormAppend are lowered by BlockIr Phase 2B")
+        AttentionOp::DsaKvAppend | AttentionOp::DsaIdxKNormAppend | AttentionOp::GqaAttnSink => {
+            unreachable!("DsaKvAppend / DsaIdxKNormAppend / GqaAttnSink are lowered by BlockIr")
         }
         AttentionOp::MqaAttn | AttentionOp::DsaIndexerScores | AttentionOp::DsaIndexerTopk => {
             let _ = writeln!(out, "void main() {{}}");
@@ -2058,8 +2062,8 @@ pub(crate) fn emit_moe_desc_vulkan(out: &mut String, spec: &MoeSpec) -> [u32; 3]
 
     match spec.op {
         MoeOp::RouterTopK => match spec.router_mode {
-            MoeRouterMode::SigmoidBias | MoeRouterMode::Softmax => {
-                unreachable!("lowered by BlockIr Phase 1")
+            MoeRouterMode::SigmoidBias | MoeRouterMode::Softmax | MoeRouterMode::GroupTopk => {
+                unreachable!("lowered by BlockIr")
             }
             MoeRouterMode::Softmax256 => {
                 let _ = writeln!(

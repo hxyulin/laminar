@@ -57,3 +57,39 @@ kernel laminar_post_norm_add_rmsnorm_bf16(
         reduce: block,
     }
 }
+
+#[doc("Canonical classic LayerNorm: y = (x - mean) / sqrt(var + eps) * gamma (+ beta when has_bias != 0).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_layernorm_bf16(
+    act x: bf16,
+    weight gamma: bf16,
+    weight beta: bf16,
+    out y: bf16,
+    param eps: f32,
+    param dim: u32,
+    param rows: u32,
+    param has_bias: u32,
+) {
+    tile_program rows(rows = rows, width = dim) {
+        let xv = load_tile(x, row * dim);
+        let mu = mean(xv);
+        let dx = xv - mu;
+        let inv = rsqrt(mean(dx * dx) + eps);
+        let g = load_tile(gamma, 0);
+        let scaled = dx * inv * g;
+        if has_bias != 0 {
+            let b = load_tile(beta, 0);
+            store_tile(y, row * dim, scaled + b);
+        }
+        if has_bias == 0 {
+            store_tile(y, row * dim, scaled);
+        }
+    }
+
+    schedule {
+        threads: 256,
+        tile: (1, 1, 256),
+        unroll: 4,
+        reduce: block,
+    }
+}

@@ -100,3 +100,13 @@ kernel laminar_moe_nvfp4_w1_relu2 {
         activation = relu2,
     );
 }
+
+#[doc("Canonical unified grouped Top-K MoE router (softmax / sigmoid / sqrtsoftplus, optional bias, n_group + topk_group, renorm, scaling).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_router_group_topk {
+    moe_desc(
+        op = router_topk,
+        router = group_topk,
+        top_k = 8,
+    );
+}

@@ -645,8 +645,8 @@ pub fn emit_attention_desc_metal(
             );
             [512, 1, 1]
         }
-        AttentionOp::DsaIdxKNormAppend => {
-            unreachable!("AttentionOp::DsaIdxKNormAppend is lowered by BlockIr Phase 2B")
+        AttentionOp::DsaIdxKNormAppend | AttentionOp::GqaAttnSink => {
+            unreachable!("AttentionOp is lowered by BlockIr")
         }
         AttentionOp::DsaIndexerTopk => {
             let _ = writeln!(

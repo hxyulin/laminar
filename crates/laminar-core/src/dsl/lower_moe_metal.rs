@@ -188,8 +188,8 @@ pub fn emit_moe_desc_metal(out: &mut String, sym: &str, spec: &MoeSpec) -> [u32;
 
 fn emit_router_metal(out: &mut String, sym: &str, spec: &MoeSpec, sig: &str) -> [u32; 3] {
     match spec.router_mode {
-        MoeRouterMode::SigmoidBias | MoeRouterMode::Softmax => {
-            unreachable!("lowered by BlockIr Phase 1")
+        MoeRouterMode::SigmoidBias | MoeRouterMode::Softmax | MoeRouterMode::GroupTopk => {
+            unreachable!("lowered by BlockIr")
         }
         MoeRouterMode::Softmax256 => {
             let _ = writeln!(

@@ -32,18 +32,22 @@ use laminar_core::{
         reference_eval::{
             MoeExpertNvfp4Input, MoeRouterInput, Nvfp4GemmInput, Nvfp4GemmOutput, bf16_to_f64,
             dequant_nvfp4_block16, f64_to_bf16, f64_to_fp8_e4m3, fp8_e4m3_to_f64,
-            ref_add_inplace_bf16, ref_argmax_f32, ref_dflash_attn_bf16, ref_dflash_conv_apply,
-            ref_dflash_pack_taps, ref_dflash_qk_norm_rope_kv_append, ref_dflash_selector_score,
-            ref_dflash_topk_vocab, ref_embed_nvfp4_bf16, ref_gemm_bf16, ref_gemm_nvfp4_w4a16,
-            ref_gqa_attn_bf16, ref_gqa_attn_bf16_batched, ref_gqa_attn_nvfp4,
-            ref_gqa_attn_nvfp4_batched, ref_mamba_rmsnorm_gated_bf16, ref_mamba2_conv1d_silu,
-            ref_mamba2_ssd_scan, ref_moe_bf16_down_combine, ref_moe_bf16_gate_up_swiglu,
-            ref_moe_bf16_w1_relu2, ref_moe_expert_nvfp4, ref_moe_mxfp4_w1_act,
-            ref_moe_mxfp4_w2_combine, ref_moe_nvfp4_w2_combine, ref_moe_router_topk,
+            ref_add_bias_bf16, ref_add_inplace_bf16, ref_argmax_f32, ref_attn_res_mix_bf16,
+            ref_clipped_swiglu_bf16, ref_conv1d_short_bf16, ref_delta_rule_step_bf16,
+            ref_dflash_attn_bf16, ref_dflash_conv_apply, ref_dflash_pack_taps,
+            ref_dflash_qk_norm_rope_kv_append, ref_dflash_selector_score, ref_dflash_topk_vocab,
+            ref_embed_nvfp4_bf16, ref_gemm_bf16, ref_gemm_nvfp4_w4a16, ref_gqa_attn_bf16,
+            ref_gqa_attn_bf16_batched, ref_gqa_attn_nvfp4, ref_gqa_attn_nvfp4_batched,
+            ref_gqa_attn_sink_bf16, ref_layernorm_bf16, ref_mamba_rmsnorm_gated_bf16,
+            ref_mamba2_conv1d_silu, ref_mamba2_ssd_scan, ref_mhc_mix_bf16,
+            ref_moe_bf16_down_combine, ref_moe_bf16_gate_up_swiglu, ref_moe_bf16_w1_relu2,
+            ref_moe_expert_nvfp4, ref_moe_mxfp4_w1_act, ref_moe_mxfp4_w2_combine,
+            ref_moe_nvfp4_w2_combine, ref_moe_router_group_topk, ref_moe_router_topk,
             ref_post_norm_add_rmsnorm_bf16, ref_qk_norm_kv_append_nvfp4,
             ref_qk_norm_kv_append_nvfp4_batched, ref_qk_norm_rope_kv_append_bf16,
             ref_qk_norm_rope_kv_append_bf16_batched, ref_quant_act_fp8_e4m3, ref_quant_act_nvfp4,
-            ref_relu2_bf16, ref_rmsnorm_bf16, ref_sample_topkp_dflash_f32, ref_swiglu_bf16,
+            ref_relu2_bf16, ref_rmsnorm_bf16, ref_sample_topkp_dflash_f32, ref_situ_bf16,
+            ref_swiglu_bf16,
         },
         verify_program_memory_model,
     },
@@ -224,6 +228,8 @@ pub enum VerifySuiteFilter {
     Dflash,
     /// Generic Mamba-2 SSM kernels (conv1d_silu, ssd_scan, rmsnorm_gated).
     Mamba,
+    /// Generic frontier canonical ops (layernorm, add_bias, clipped_swiglu, situ, group_topk, attn_res, mhc, conv1d_short, delta_rule, gqa_sink).
+    Frontier,
 }
 
 impl VerifySuiteFilter {
@@ -237,8 +243,9 @@ impl VerifySuiteFilter {
             "moe" | "router" => Ok(Self::Moe),
             "dflash" | "spec" | "draft" => Ok(Self::Dflash),
             "mamba" | "mamba2" | "ssm" => Ok(Self::Mamba),
+            "frontier" => Ok(Self::Frontier),
             other => bail!(
-                "unknown verify suite `{other}` (expected: all, norm, gemm, attn, moe, dflash, mamba)"
+                "unknown verify suite `{other}` (expected: all, norm, gemm, attn, moe, dflash, mamba, frontier)"
             ),
         }
     }
@@ -265,6 +272,10 @@ impl VerifySuiteFilter {
 
     const fn includes_mamba(self) -> bool {
         matches!(self, Self::All | Self::Mamba)
+    }
+
+    const fn includes_frontier(self) -> bool {
+        matches!(self, Self::All | Self::Frontier)
     }
 }
 
@@ -712,15 +723,21 @@ enum GpuExecutor {
     },
 }
 
-/// All 53 Metal + CPU + Vulkan + CUDA canonical kernels from `stdlib/core_ops.lam`
-/// (100% of non-W4A4/W4A8 kernels; the remaining 10/63 are CUDA-only W4A4/W4A8 TC GEMMs).
+/// All 63 Metal + CPU + Vulkan + CUDA canonical kernels from `stdlib/core/mod.lam`
+/// (100% of non-W4A4/W4A8 kernels; the remaining 10/73 are CUDA-only W4A4/W4A8 TC GEMMs).
 pub const VERIFIED_CANONICAL_KERNELS: &[&str] = &[
-    // Norm / Elementwise / Utility (9)
+    // Norm / Elementwise / Residual / Utility (15)
     "laminar_rmsnorm_bf16",
     "laminar_post_norm_add_rmsnorm_bf16",
+    "laminar_layernorm_bf16",
     "laminar_swiglu_bf16",
     "laminar_relu2_bf16",
+    "laminar_clipped_swiglu_bf16",
+    "laminar_situ_bf16",
     "laminar_add_inplace_bf16",
+    "laminar_add_bias_bf16",
+    "laminar_attn_res_mix_bf16",
+    "laminar_mhc_mix_bf16",
     "laminar_embed_nvfp4_bf16",
     "laminar_argmax_f32",
     "laminar_quant_act_nvfp4",
@@ -738,7 +755,7 @@ pub const VERIFIED_CANONICAL_KERNELS: &[&str] = &[
     "laminar_lm_head_nvfp4_f32",
     "laminar_gemm_bf16",
     "laminar_gemm_bf16_small_n",
-    // Attention: QK-Norm / RoPE / KV-Append + GQA Monolithic & Split-K, Single & Batched (11)
+    // Attention: QK-Norm / RoPE / KV-Append + GQA Monolithic, Split-K & Sink (12)
     "laminar_qk_norm_rope_kv_append_bf16",
     "laminar_qk_norm_rope_kv_append_bf16_batched",
     "laminar_qk_norm_kv_append_nvfp4",
@@ -750,9 +767,11 @@ pub const VERIFIED_CANONICAL_KERNELS: &[&str] = &[
     "laminar_gqa_attn_nvfp4_splitk",
     "laminar_gqa_attn_nvfp4_splitk_batched",
     "laminar_gqa_attn_splitk_reduce",
-    // MoE Routers & Routed Experts (11)
+    "laminar_gqa_attn_sink_bf16",
+    // MoE Routers & Routed Experts (12)
     "laminar_moe_router_sigmoid_bias_topk",
     "laminar_moe_router_softmax_topk",
+    "laminar_moe_router_group_topk",
     "laminar_moe_mxfp4_w1_act",
     "laminar_moe_mxfp4_w2_combine",
     "laminar_moe_nvfp4_w1_act",
@@ -762,10 +781,12 @@ pub const VERIFIED_CANONICAL_KERNELS: &[&str] = &[
     "laminar_moe_bf16_down_combine",
     "laminar_moe_bf16_w1_relu2",
     "laminar_moe_nvfp4_w1_relu2",
-    // Mamba-2 SSM (3)
+    // SSM / Linear Attention (5)
     "laminar_mamba2_conv1d_silu",
     "laminar_mamba2_ssd_scan",
     "laminar_mamba_rmsnorm_gated_bf16",
+    "laminar_conv1d_short_bf16",
+    "laminar_delta_rule_step_bf16",
     // DFlash-2 Draft & Coupled Verification Kernels (7)
     "laminar_dflash_qk_norm_rope_kv_append",
     "laminar_dflash_conv_apply",
@@ -6513,6 +6534,930 @@ fn verify_dflash_suite(
     Ok(())
 }
 
+/// Verifies all 10 generic frontier canonical operators (`layernorm`, `add_bias`,
+/// `clipped_swiglu`, `situ`, `moe_router_group_topk`, `attn_res_mix`, `mhc_mix`,
+/// `conv1d_short`, `delta_rule_step`, `gqa_attn_sink`) against independent `f64` oracles,
+/// `0x7FC0` qNaN guard canaries, and bit-exact determinism.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Verifies all 10 frontier operators across normal and stress/edge configurations."
+)]
+fn verify_frontier_suite(
+    exec: &mut GpuExecutor,
+    cfg: &VerifyConfig,
+    results: &mut Vec<VerifyCaseResult>,
+) -> anyhow::Result<()> {
+    let guard = cfg.guard_canary_bytes;
+    let backend = exec.label().to_owned();
+
+    // 1. laminar_layernorm_bf16 (with bias + without bias, non-multiple dim)
+    for (case_name, rows, dim, has_bias, suite_tag) in [
+        (
+            "r4_d130_bias",
+            4usize,
+            130usize,
+            true,
+            VerifyInputSuite::NormalRandom,
+        ),
+        (
+            "r3_d257_nobias",
+            3usize,
+            257usize,
+            false,
+            VerifyInputSuite::PartialTileAndRingWrap,
+        ),
+    ] {
+        if !cfg.stress && suite_tag != VerifyInputSuite::NormalRandom {
+            continue;
+        }
+        let eps = 1e-5_f32;
+        let x = synth_bf16(rows * dim, TestInputSuite::NormalRandom, 5101 + dim as u64);
+        let gamma = synth_bf16(dim, TestInputSuite::NormalRandom, 5102 + dim as u64);
+        let beta = if has_bias {
+            synth_bf16(dim, TestInputSuite::NormalRandom, 5103 + dim as u64)
+        } else {
+            vec![0u16; 1]
+        };
+        let expected_u16 = ref_layernorm_bf16(
+            &x,
+            &gamma,
+            if has_bias { Some(&beta) } else { None },
+            rows,
+            dim,
+            f64::from(eps),
+        );
+        let expected: Vec<f64> = expected_u16.iter().copied().map(bf16_to_f64).collect();
+        let bufs = vec![
+            GuardedBufArg::input_bf16(&x),
+            GuardedBufArg::input_bf16(&gamma),
+            GuardedBufArg::input_bf16(&beta),
+            GuardedBufArg::output_bf16(rows * dim),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_layernorm_bf16",
+            buf_indices: vec![0, 1, 2, 3],
+            scalars: vec![
+                ScalarArg::F32(eps),
+                ScalarArg::U32(dim as u32),
+                ScalarArg::U32(rows as u32),
+                ScalarArg::U32(u32::from(has_bias)),
+            ],
+            grid: [rows as u32, 1, 1],
+            block: [256, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        results.push(evaluate_output_contract(
+            "laminar_layernorm_bf16",
+            case_name,
+            suite_tag,
+            &backend,
+            OutputElemFormat::Bf16,
+            &expected,
+            &out.run1[3],
+            &out.run2[3],
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 0.04,
+                max_rel_l2_err: 1.5e-2,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        ));
+    }
+
+    // 2. laminar_add_bias_bf16
+    {
+        let (rows, dim) = (5usize, 131usize);
+        let x = synth_bf16(rows * dim, TestInputSuite::NormalRandom, 5201);
+        let bias = synth_bf16(dim, TestInputSuite::NormalRandom, 5202);
+        let expected_u16 = ref_add_bias_bf16(&x, &bias, rows, dim);
+        let expected: Vec<f64> = expected_u16.iter().copied().map(bf16_to_f64).collect();
+        let bufs = vec![
+            GuardedBufArg::input_bf16(&x),
+            GuardedBufArg::input_bf16(&bias),
+            GuardedBufArg::output_bf16(rows * dim),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_add_bias_bf16",
+            buf_indices: vec![0, 1, 2],
+            scalars: vec![ScalarArg::U32(dim as u32), ScalarArg::U32(rows as u32)],
+            grid: [rows as u32, 1, 1],
+            block: [256, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        results.push(evaluate_output_contract(
+            "laminar_add_bias_bf16",
+            "r5_d131",
+            VerifyInputSuite::NormalRandom,
+            &backend,
+            OutputElemFormat::Bf16,
+            &expected,
+            &out.run1[2],
+            &out.run2[2],
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 0.02,
+                max_rel_l2_err: 1e-2,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        ));
+    }
+
+    // 3. laminar_clipped_swiglu_bf16 (GPT-OSS alpha=1.702, limit=7.0, up_offset=1.0 + unclamped)
+    for (case_name, n_elems, alpha, limit, up_offset, suite_tag) in [
+        (
+            "gpt_oss_clamp7_alpha1702_off1",
+            517usize,
+            1.702_f32,
+            7.0_f32,
+            1.0_f32,
+            VerifyInputSuite::NormalRandom,
+        ),
+        (
+            "standard_unclamped_n259",
+            259usize,
+            1.0_f32,
+            1e6_f32,
+            0.0_f32,
+            VerifyInputSuite::PartialTileAndRingWrap,
+        ),
+    ] {
+        if !cfg.stress && suite_tag != VerifyInputSuite::NormalRandom {
+            continue;
+        }
+        // Span [-12, +12] to thoroughly exercise both clamp saturation and interior values.
+        let gate: Vec<u16> = (0..n_elems)
+            .map(|i| f64_to_bf16(((i as f64) * 0.37).sin() * 12.0))
+            .collect();
+        let up: Vec<u16> = (0..n_elems)
+            .map(|i| f64_to_bf16(((i as f64) * 0.29 + 0.5).cos() * 11.0))
+            .collect();
+        let expected_u16 = ref_clipped_swiglu_bf16(
+            &gate,
+            &up,
+            f64::from(alpha),
+            f64::from(limit),
+            f64::from(up_offset),
+        );
+        let expected: Vec<f64> = expected_u16.iter().copied().map(bf16_to_f64).collect();
+        let bufs = vec![
+            GuardedBufArg::input_bf16(&gate),
+            GuardedBufArg::input_bf16(&up),
+            GuardedBufArg::output_bf16(n_elems),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_clipped_swiglu_bf16",
+            buf_indices: vec![0, 1, 2],
+            scalars: vec![
+                ScalarArg::U32(n_elems as u32),
+                ScalarArg::F32(alpha),
+                ScalarArg::F32(limit),
+                ScalarArg::F32(up_offset),
+            ],
+            grid: [(n_elems as u32).div_ceil(256), 1, 1],
+            block: [256, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        results.push(evaluate_output_contract(
+            "laminar_clipped_swiglu_bf16",
+            case_name,
+            suite_tag,
+            &backend,
+            OutputElemFormat::Bf16,
+            &expected,
+            &out.run1[2],
+            &out.run2[2],
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 0.25,
+                max_rel_l2_err: 1.5e-2,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        ));
+    }
+
+    // 4. laminar_situ_bf16
+    for (case_name, n_elems, beta, linear_beta, suite_tag) in [
+        (
+            "beta15_lin025_n515",
+            515usize,
+            1.5_f32,
+            0.25_f32,
+            VerifyInputSuite::NormalRandom,
+        ),
+        (
+            "silu_equiv_n257",
+            257usize,
+            1.0_f32,
+            0.0_f32,
+            VerifyInputSuite::PartialTileAndRingWrap,
+        ),
+    ] {
+        if !cfg.stress && suite_tag != VerifyInputSuite::NormalRandom {
+            continue;
+        }
+        let x: Vec<u16> = (0..n_elems)
+            .map(|i| f64_to_bf16(((i as f64) * 0.23 - 0.4).sin() * 4.0))
+            .collect();
+        let expected_u16 = ref_situ_bf16(&x, f64::from(beta), f64::from(linear_beta));
+        let expected: Vec<f64> = expected_u16.iter().copied().map(bf16_to_f64).collect();
+        let bufs = vec![
+            GuardedBufArg::input_bf16(&x),
+            GuardedBufArg::output_bf16(n_elems),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_situ_bf16",
+            buf_indices: vec![0, 1],
+            scalars: vec![
+                ScalarArg::U32(n_elems as u32),
+                ScalarArg::F32(beta),
+                ScalarArg::F32(linear_beta),
+            ],
+            grid: [(n_elems as u32).div_ceil(256), 1, 1],
+            block: [256, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        results.push(evaluate_output_contract(
+            "laminar_situ_bf16",
+            case_name,
+            suite_tag,
+            &backend,
+            OutputElemFormat::Bf16,
+            &expected,
+            &out.run1[1],
+            &out.run2[1],
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 0.05,
+                max_rel_l2_err: 1.5e-2,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        ));
+    }
+
+    // 5. laminar_moe_router_group_topk (softmax flat, sigmoid+bias grouped, sqrtsoftplus+bias grouped)
+    for (
+        case_name,
+        n_tokens,
+        num_experts,
+        top_k,
+        n_group,
+        topk_group,
+        scoring_mode,
+        has_bias,
+        renorm,
+        scale,
+        suite_tag,
+    ) in [
+        (
+            "sigmoid_bias_g8_tkg4_e64_k8",
+            3usize,
+            64usize,
+            8usize,
+            8usize,
+            4usize,
+            1u32,
+            true,
+            true,
+            2.5_f32,
+            VerifyInputSuite::NormalRandom,
+        ),
+        (
+            "softmax_flat_g1_e32_k4",
+            2usize,
+            32usize,
+            4usize,
+            1usize,
+            1usize,
+            0u32,
+            false,
+            true,
+            1.0_f32,
+            VerifyInputSuite::PartialTileAndRingWrap,
+        ),
+        (
+            "sqrtsoftplus_bias_g4_tkg2_e32_k4",
+            2usize,
+            32usize,
+            4usize,
+            4usize,
+            2usize,
+            2u32,
+            true,
+            true,
+            1.5_f32,
+            VerifyInputSuite::ScaleRescaleStress,
+        ),
+    ] {
+        if !cfg.stress && suite_tag != VerifyInputSuite::NormalRandom {
+            continue;
+        }
+        // Choose distinct deterministic logits (avoid exact ties across FP32/FP64) including
+        // >20.0 values for sqrtsoftplus overflow-stability stress.
+        let logits: Vec<f32> = (0..n_tokens * num_experts)
+            .map(|i| {
+                let base =
+                    ((i as f32) * 1.17 + 0.31).sin() * 4.5 + ((i % num_experts) as f32) * 0.031;
+                if scoring_mode == 2 && i % 11 == 0 {
+                    24.0 + (i as f32) * 0.07
+                } else {
+                    base
+                }
+            })
+            .collect();
+        let bias: Vec<f32> = if has_bias {
+            (0..num_experts)
+                .map(|e| ((e as f32) * 0.43 + 0.1).cos() * 0.15)
+                .collect()
+        } else {
+            vec![0.0_f32; 1]
+        };
+        let (ref_ids, ref_w) = ref_moe_router_group_topk(
+            &logits,
+            if has_bias { Some(&bias) } else { None },
+            n_tokens,
+            num_experts,
+            top_k,
+            n_group,
+            topk_group,
+            scoring_mode,
+            renorm,
+            f64::from(scale),
+        );
+        let bufs = vec![
+            GuardedBufArg::input_f32(&logits),
+            GuardedBufArg::input_f32(&bias),
+            GuardedBufArg::output_u32(n_tokens * top_k),
+            GuardedBufArg::output_f32(n_tokens * top_k),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_moe_router_group_topk",
+            buf_indices: vec![0, 1, 2, 3],
+            scalars: vec![
+                ScalarArg::U32(n_tokens as u32),
+                ScalarArg::U32(num_experts as u32),
+                ScalarArg::U32(top_k as u32),
+                ScalarArg::U32(n_group as u32),
+                ScalarArg::U32(topk_group as u32),
+                ScalarArg::U32(scoring_mode),
+                ScalarArg::U32(u32::from(has_bias)),
+                ScalarArg::U32(u32::from(renorm)),
+                ScalarArg::F32(scale),
+            ],
+            grid: [n_tokens as u32, 1, 1],
+            block: [256, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        let expected_ids: Vec<f64> = ref_ids.iter().copied().map(f64::from).collect();
+        let expected_w: Vec<f64> = ref_w.iter().copied().map(f64::from).collect();
+        results.push(evaluate_output_contract(
+            "laminar_moe_router_group_topk",
+            &format!("{case_name}_ids"),
+            suite_tag,
+            &backend,
+            OutputElemFormat::U32,
+            &expected_ids,
+            &out.run1[2],
+            &out.run2[2],
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 0.0,
+                max_rel_l2_err: 0.0,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        ));
+        results.push(evaluate_output_contract(
+            "laminar_moe_router_group_topk",
+            &format!("{case_name}_weights"),
+            suite_tag,
+            &backend,
+            OutputElemFormat::F32,
+            &expected_w,
+            &out.run1[3],
+            &out.run2[3],
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 1e-4,
+                max_rel_l2_err: 1e-4,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        ));
+    }
+
+    // 6. laminar_attn_res_mix_bf16 (with norm_w + weightless)
+    for (case_name, n_tokens, num_states, dim, has_norm_w, suite_tag) in [
+        (
+            "t3_k6_d130_weighted",
+            3usize,
+            6usize,
+            130usize,
+            true,
+            VerifyInputSuite::NormalRandom,
+        ),
+        (
+            "t2_k4_d257_weightless",
+            2usize,
+            4usize,
+            257usize,
+            false,
+            VerifyInputSuite::PartialTileAndRingWrap,
+        ),
+    ] {
+        if !cfg.stress && suite_tag != VerifyInputSuite::NormalRandom {
+            continue;
+        }
+        let eps = 1e-6_f32;
+        let states = synth_bf16(
+            n_tokens * num_states * dim,
+            TestInputSuite::NormalRandom,
+            5601 + dim as u64,
+        );
+        let q = synth_bf16(dim, TestInputSuite::NormalRandom, 5602 + dim as u64);
+        let norm_w = if has_norm_w {
+            synth_bf16(dim, TestInputSuite::NormalRandom, 5603 + dim as u64)
+        } else {
+            vec![0u16; 1]
+        };
+        let expected_u16 = ref_attn_res_mix_bf16(
+            &states,
+            &q,
+            if has_norm_w { Some(&norm_w) } else { None },
+            n_tokens,
+            num_states,
+            dim,
+            f64::from(eps),
+        );
+        let expected: Vec<f64> = expected_u16.iter().copied().map(bf16_to_f64).collect();
+        let bufs = vec![
+            GuardedBufArg::input_bf16(&states),
+            GuardedBufArg::input_bf16(&q),
+            GuardedBufArg::input_bf16(&norm_w),
+            GuardedBufArg::output_bf16(n_tokens * dim),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_attn_res_mix_bf16",
+            buf_indices: vec![0, 1, 2, 3],
+            scalars: vec![
+                ScalarArg::U32(n_tokens as u32),
+                ScalarArg::U32(num_states as u32),
+                ScalarArg::U32(dim as u32),
+                ScalarArg::F32(eps),
+                ScalarArg::U32(u32::from(has_norm_w)),
+            ],
+            grid: [n_tokens as u32, 1, 1],
+            block: [256, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        results.push(evaluate_output_contract(
+            "laminar_attn_res_mix_bf16",
+            case_name,
+            suite_tag,
+            &backend,
+            OutputElemFormat::Bf16,
+            &expected,
+            &out.run1[3],
+            &out.run2[3],
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 0.04,
+                max_rel_l2_err: 1.5e-2,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        ));
+    }
+
+    // 7. laminar_mhc_mix_bf16 (S=4 doubly-stochastic mixing + branch injection)
+    {
+        let (n_tokens, num_streams, dim) = (3usize, 4usize, 130usize);
+        let streams_in = synth_bf16(
+            n_tokens * num_streams * dim,
+            TestInputSuite::NormalRandom,
+            5701,
+        );
+        let branch = synth_bf16(n_tokens * dim, TestInputSuite::NormalRandom, 5702);
+        // Doubly-stochastic 4x4 mixing matrix (rows and columns each sum to 1.0).
+        let h_res: Vec<f32> = vec![
+            0.55, 0.20, 0.15, 0.10, 0.15, 0.55, 0.10, 0.20, 0.20, 0.10, 0.55, 0.15, 0.10, 0.15,
+            0.20, 0.55,
+        ];
+        let h_post: Vec<f32> = vec![0.40, 0.25, 0.20, 0.15];
+        let expected_u16 = ref_mhc_mix_bf16(
+            &streams_in,
+            &branch,
+            &h_res,
+            &h_post,
+            n_tokens,
+            num_streams,
+            dim,
+        );
+        let expected: Vec<f64> = expected_u16.iter().copied().map(bf16_to_f64).collect();
+        let bufs = vec![
+            GuardedBufArg::input_bf16(&streams_in),
+            GuardedBufArg::input_bf16(&branch),
+            GuardedBufArg::input_f32(&h_res),
+            GuardedBufArg::input_f32(&h_post),
+            GuardedBufArg::output_bf16(n_tokens * num_streams * dim),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_mhc_mix_bf16",
+            buf_indices: vec![0, 1, 2, 3, 4],
+            scalars: vec![
+                ScalarArg::U32(n_tokens as u32),
+                ScalarArg::U32(num_streams as u32),
+                ScalarArg::U32(dim as u32),
+            ],
+            grid: [n_tokens as u32, num_streams as u32, 1],
+            block: [256, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        results.push(evaluate_output_contract(
+            "laminar_mhc_mix_bf16",
+            "t3_s4_d130",
+            VerifyInputSuite::NormalRandom,
+            &backend,
+            OutputElemFormat::Bf16,
+            &expected,
+            &out.run1[4],
+            &out.run2[4],
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 0.03,
+                max_rel_l2_err: 1.5e-2,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        ));
+    }
+
+    // 8. laminar_conv1d_short_bf16 (k=4 with bias+silu, and k=3 without bias/silu)
+    for (case_name, n_tokens, channels, k_size, has_bias, apply_silu, suite_tag) in [
+        (
+            "k4_bias_silu_t4_c260",
+            4usize,
+            260usize,
+            4usize,
+            true,
+            true,
+            VerifyInputSuite::NormalRandom,
+        ),
+        (
+            "k3_nobias_linear_t3_c131",
+            3usize,
+            131usize,
+            3usize,
+            false,
+            false,
+            VerifyInputSuite::PartialTileAndRingWrap,
+        ),
+    ] {
+        if !cfg.stress && suite_tag != VerifyInputSuite::NormalRandom {
+            continue;
+        }
+        let state_len = k_size - 1;
+        let x = synth_bf16(
+            n_tokens * channels,
+            TestInputSuite::NormalRandom,
+            5801 + channels as u64,
+        );
+        let conv_w: Vec<f32> = (0..channels * k_size)
+            .map(|i| ((i as f32) * 0.17 + 0.1).sin() * 0.45)
+            .collect();
+        let conv_b: Vec<f32> = if has_bias {
+            (0..channels)
+                .map(|i| ((i as f32) * 0.09).cos() * 0.2)
+                .collect()
+        } else {
+            vec![0.0_f32; 1]
+        };
+        let conv_state_init: Vec<f32> = (0..channels * state_len)
+            .map(|i| ((i as f32) * 0.21).sin() * 0.35)
+            .collect();
+        let mut ref_state = conv_state_init.clone();
+        let expected_y_u16 = ref_conv1d_short_bf16(
+            &x,
+            &conv_w,
+            if has_bias { Some(&conv_b) } else { None },
+            &mut ref_state,
+            n_tokens,
+            channels,
+            k_size,
+            apply_silu,
+        );
+        let expected_y: Vec<f64> = expected_y_u16.iter().copied().map(bf16_to_f64).collect();
+        let expected_st: Vec<f64> = ref_state.iter().copied().map(f64::from).collect();
+
+        let bufs = vec![
+            GuardedBufArg::input_bf16(&x),
+            GuardedBufArg::input_f32(&conv_w),
+            GuardedBufArg::input_f32(&conv_b),
+            GuardedBufArg::inout_f32(&conv_state_init),
+            GuardedBufArg::output_bf16(n_tokens * channels),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_conv1d_short_bf16",
+            buf_indices: vec![0, 1, 2, 3, 4],
+            scalars: vec![
+                ScalarArg::U32(n_tokens as u32),
+                ScalarArg::U32(channels as u32),
+                ScalarArg::U32(k_size as u32),
+                ScalarArg::U32(u32::from(has_bias)),
+                ScalarArg::U32(u32::from(apply_silu)),
+            ],
+            grid: [(channels as u32).div_ceil(256), 1, 1],
+            block: [256, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        results.push(evaluate_output_contract(
+            "laminar_conv1d_short_bf16",
+            &format!("{case_name}_y"),
+            suite_tag,
+            &backend,
+            OutputElemFormat::Bf16,
+            &expected_y,
+            &out.run1[4],
+            &out.run2[4],
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 0.03,
+                max_rel_l2_err: 1.5e-2,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        ));
+        results.push(evaluate_output_contract(
+            "laminar_conv1d_short_bf16",
+            &format!("{case_name}_state"),
+            suite_tag,
+            &backend,
+            OutputElemFormat::F32,
+            &expected_st,
+            &out.run1[3],
+            &out.run2[3],
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 1e-5,
+                max_rel_l2_err: 1e-5,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        ));
+    }
+
+    // 9. laminar_delta_rule_step_bf16 (scalar per-head decay GDN + per-key vector decay KDA)
+    for (case_name, n_tokens, n_heads, k_dim, v_dim, vector_decay, suite_tag) in [
+        (
+            "gdn_scalar_decay_t3_h4_k32_v64",
+            3usize,
+            4usize,
+            32usize,
+            64usize,
+            false,
+            VerifyInputSuite::NormalRandom,
+        ),
+        (
+            "kda_vector_decay_t2_h3_k48_v65",
+            2usize,
+            3usize,
+            48usize,
+            65usize,
+            true,
+            VerifyInputSuite::PartialTileAndRingWrap,
+        ),
+    ] {
+        if !cfg.stress && suite_tag != VerifyInputSuite::NormalRandom {
+            continue;
+        }
+        let q: Vec<u16> = (0..n_tokens * n_heads * k_dim)
+            .map(|i| f64_to_bf16(((i as f64) * 0.13).sin() * 0.25))
+            .collect();
+        let k: Vec<u16> = (0..n_tokens * n_heads * k_dim)
+            .map(|i| f64_to_bf16(((i as f64) * 0.19 + 0.3).cos() * 0.2))
+            .collect();
+        let v: Vec<u16> = (0..n_tokens * n_heads * v_dim)
+            .map(|i| f64_to_bf16(((i as f64) * 0.11 - 0.2).sin() * 0.5))
+            .collect();
+        let decay_len = if vector_decay {
+            n_tokens * n_heads * k_dim
+        } else {
+            n_tokens * n_heads
+        };
+        let decay: Vec<f32> = (0..decay_len)
+            .map(|i| 0.75 + 0.20 * ((i as f32) * 0.27).sin().abs())
+            .collect();
+        let beta: Vec<f32> = (0..n_tokens * n_heads)
+            .map(|i| 0.25 + 0.5 * ((i as f32) * 0.31).cos().abs())
+            .collect();
+        let state_init: Vec<f32> = (0..n_heads * k_dim * v_dim)
+            .map(|i| ((i as f32) * 0.07).sin() * 0.15)
+            .collect();
+        let mut ref_state = state_init.clone();
+        let expected_y_u16 = ref_delta_rule_step_bf16(
+            &q,
+            &k,
+            &v,
+            &decay,
+            &beta,
+            &mut ref_state,
+            n_tokens,
+            n_heads,
+            k_dim,
+            v_dim,
+            vector_decay,
+        );
+        let expected_y: Vec<f64> = expected_y_u16.iter().copied().map(bf16_to_f64).collect();
+        let expected_st: Vec<f64> = ref_state.iter().copied().map(f64::from).collect();
+
+        let bufs = vec![
+            GuardedBufArg::input_bf16(&q),
+            GuardedBufArg::input_bf16(&k),
+            GuardedBufArg::input_bf16(&v),
+            GuardedBufArg::input_f32(&decay),
+            GuardedBufArg::input_f32(&beta),
+            GuardedBufArg::inout_f32(&state_init),
+            GuardedBufArg::output_bf16(n_tokens * n_heads * v_dim),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_delta_rule_step_bf16",
+            buf_indices: vec![0, 1, 2, 3, 4, 5, 6],
+            scalars: vec![
+                ScalarArg::U32(n_tokens as u32),
+                ScalarArg::U32(n_heads as u32),
+                ScalarArg::U32(k_dim as u32),
+                ScalarArg::U32(v_dim as u32),
+                ScalarArg::U32(u32::from(vector_decay)),
+            ],
+            grid: [n_heads as u32, 1, 1],
+            block: [256, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        results.push(evaluate_output_contract(
+            "laminar_delta_rule_step_bf16",
+            &format!("{case_name}_y"),
+            suite_tag,
+            &backend,
+            OutputElemFormat::Bf16,
+            &expected_y,
+            &out.run1[6],
+            &out.run2[6],
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 0.03,
+                max_rel_l2_err: 1.5e-2,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        ));
+        results.push(evaluate_output_contract(
+            "laminar_delta_rule_step_bf16",
+            &format!("{case_name}_state"),
+            suite_tag,
+            &backend,
+            OutputElemFormat::F32,
+            &expected_st,
+            &out.run1[5],
+            &out.run2[5],
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 1e-4,
+                max_rel_l2_err: 1e-4,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        ));
+    }
+
+    // 10. laminar_gqa_attn_sink_bf16 (full causal + sink, and SWA ring-wrap + softcap + sink)
+    for (
+        case_name,
+        pos0,
+        n_toks,
+        n_q_heads,
+        n_kv_heads,
+        head_dim,
+        kv_cap,
+        window,
+        is_ring,
+        softcap,
+        suite_tag,
+    ) in [
+        (
+            "causal_sink_q8_kv2_d64_p15",
+            15usize,
+            2usize,
+            8usize,
+            2usize,
+            64usize,
+            32usize,
+            0usize,
+            false,
+            0.0_f32,
+            VerifyInputSuite::NormalRandom,
+        ),
+        (
+            "swa_ring_softcap_sink_q8_kv2_d128_p40",
+            40usize,
+            3usize,
+            8usize,
+            2usize,
+            128usize,
+            32usize,
+            16usize,
+            true,
+            30.0_f32,
+            VerifyInputSuite::PartialTileAndRingWrap,
+        ),
+    ] {
+        if !cfg.stress && suite_tag != VerifyInputSuite::NormalRandom {
+            continue;
+        }
+        let scale = 1.0_f32 / (head_dim as f32).sqrt();
+        let q = synth_bf16(
+            n_toks * n_q_heads * head_dim,
+            TestInputSuite::NormalRandom,
+            6001 + head_dim as u64,
+        );
+        let k_cache = synth_bf16(
+            kv_cap * n_kv_heads * head_dim,
+            TestInputSuite::NormalRandom,
+            6002 + head_dim as u64,
+        );
+        let v_cache = synth_bf16(
+            kv_cap * n_kv_heads * head_dim,
+            TestInputSuite::NormalRandom,
+            6003 + head_dim as u64,
+        );
+        let sinks: Vec<f32> = (0..n_q_heads).map(|h| -1.5 + (h as f32) * 0.75).collect();
+        let expected_u16 = ref_gqa_attn_sink_bf16(
+            &q,
+            &k_cache,
+            &v_cache,
+            &sinks,
+            pos0,
+            n_toks,
+            n_q_heads,
+            n_kv_heads,
+            head_dim,
+            kv_cap,
+            window,
+            is_ring,
+            f64::from(scale),
+            f64::from(softcap),
+        );
+        let expected: Vec<f64> = expected_u16.iter().copied().map(bf16_to_f64).collect();
+        let bufs = vec![
+            GuardedBufArg::input_bf16(&q),
+            GuardedBufArg::input_bf16(&k_cache),
+            GuardedBufArg::input_bf16(&v_cache),
+            GuardedBufArg::input_f32(&sinks),
+            GuardedBufArg::output_bf16(n_toks * n_q_heads * head_dim),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_gqa_attn_sink_bf16",
+            buf_indices: vec![0, 1, 2, 3, 4],
+            scalars: vec![
+                ScalarArg::U32(pos0 as u32),
+                ScalarArg::U32(n_toks as u32),
+                ScalarArg::U32(n_q_heads as u32),
+                ScalarArg::U32(n_kv_heads as u32),
+                ScalarArg::U32(head_dim as u32),
+                ScalarArg::U32(kv_cap as u32),
+                ScalarArg::U32(window as u32),
+                ScalarArg::U32(u32::from(is_ring)),
+                ScalarArg::F32(scale),
+                ScalarArg::F32(softcap),
+            ],
+            grid: [n_q_heads as u32, n_toks as u32, 1],
+            block: [128, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        results.push(evaluate_output_contract(
+            "laminar_gqa_attn_sink_bf16",
+            case_name,
+            suite_tag,
+            &backend,
+            OutputElemFormat::Bf16,
+            &expected,
+            &out.run1[4],
+            &out.run2[4],
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 0.04,
+                max_rel_l2_err: 1.5e-2,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        ));
+    }
+
+    Ok(())
+}
+
 /// Validates any user-provided `.lam` files via the parser and static CTA SMEM barrier-epoch
 /// race verifier ([`verify_program_memory_model`]), recording one contract result per file.
 fn verify_extra_lam_files(
@@ -6585,6 +7530,9 @@ pub fn verify_canonical_contracts(cfg: &VerifyConfig) -> anyhow::Result<VerifyRe
     }
     if cfg.suite.includes_mamba() {
         verify_mamba_suite(&mut exec, cfg, &mut results)?;
+    }
+    if cfg.suite.includes_frontier() {
+        verify_frontier_suite(&mut exec, cfg, &mut results)?;
     }
     if !cfg.lam_files.is_empty() {
         verify_extra_lam_files(&cfg.lam_files, &target, &mut results)?;
@@ -6771,25 +7719,25 @@ mod tests {
     }
 
     #[test]
-    fn verified_canonical_kernels_covers_all_53_non_w4a4_w4a8_kernels() {
+    fn verified_canonical_kernels_covers_all_63_non_w4a4_w4a8_kernels() {
         use std::collections::BTreeSet;
         let all_core = canonical_core_programs();
-        let expected_53: BTreeSet<&str> = all_core
+        let expected_63: BTreeSet<&str> = all_core
             .iter()
             .map(|p| p.name.as_str())
             .filter(|name| !name.contains("_w4a4_") && !name.contains("_w4a8_"))
             .collect();
         let verified_set: BTreeSet<&str> = VERIFIED_CANONICAL_KERNELS.iter().copied().collect();
-        assert_eq!(expected_53.len(), 53);
-        assert_eq!(verified_set.len(), 53);
+        assert_eq!(expected_63.len(), 63);
+        assert_eq!(verified_set.len(), 63);
         assert_eq!(
-            verified_set, expected_53,
+            verified_set, expected_63,
             "VERIFIED_CANONICAL_KERNELS must cover 100% of non-W4A4/W4A8 canonical kernels"
         );
     }
 
     #[test]
-    fn cpu_rust_backend_verifies_all_99_canonical_contracts() {
+    fn cpu_rust_backend_verifies_all_125_canonical_contracts() {
         let cfg = VerifyConfig {
             target: VerifyTarget::CpuRust,
             suite: VerifySuiteFilter::All,
@@ -6805,8 +7753,8 @@ mod tests {
             "cpu-rust contract failures:\n{}",
             report.format_table()
         );
-        assert_eq!(report.total, 99);
-        assert_eq!(report.passed_count, 99);
+        assert_eq!(report.total, 125);
+        assert_eq!(report.passed_count, 125);
         assert_eq!(report.failed_count, 0);
     }
 }

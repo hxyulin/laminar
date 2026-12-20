@@ -48,6 +48,14 @@ pub enum UtilityOp {
     Mamba2SsdScan,
     /// Multi-token Mamba-2 gated per-group RMSNorm (`norm_before_gate = false`: `RMSNorm(y * silu(z)) * w`).
     MambaRmsnormGated,
+    /// Attention-over-Residuals (`AttnRes`): RMSNorm(states) · q -> softmax -> weighted sum over K stacked states.
+    AttnResMix,
+    /// Multi-stream Hyper-Connections (`mHC`): doubly-stochastic SxS residual stream mixing + branch injection.
+    MhcMix,
+    /// General causal depthwise short Conv1d over rolling shift state with optional bias and SiLU.
+    Conv1dShort,
+    /// Generic Gated Delta-Rule / KDA / GDN linear-attention recurrence (scalar or per-key-dim vector decay).
+    DeltaRuleStep,
 }
 
 impl UtilityOp {
@@ -66,6 +74,10 @@ impl UtilityOp {
             Self::Mamba2Conv1dSilu => "mamba2_conv1d_silu",
             Self::Mamba2SsdScan => "mamba2_ssd_scan",
             Self::MambaRmsnormGated => "mamba_rmsnorm_gated",
+            Self::AttnResMix => "attn_res_mix",
+            Self::MhcMix => "mhc_mix",
+            Self::Conv1dShort => "conv1d_short",
+            Self::DeltaRuleStep => "delta_rule_step",
         }
     }
 }
@@ -106,7 +118,11 @@ impl UtilitySpec {
             | UtilityOp::EmbedWideInit
             | UtilityOp::Mamba2Conv1dSilu
             | UtilityOp::Mamba2SsdScan
-            | UtilityOp::MambaRmsnormGated => self.in_enc,
+            | UtilityOp::MambaRmsnormGated
+            | UtilityOp::AttnResMix
+            | UtilityOp::MhcMix
+            | UtilityOp::Conv1dShort
+            | UtilityOp::DeltaRuleStep => self.in_enc,
         }
     }
 
@@ -120,7 +136,11 @@ impl UtilitySpec {
             | UtilityOp::LinearInt8Dp4a
             | UtilityOp::Mamba2Conv1dSilu
             | UtilityOp::Mamba2SsdScan
-            | UtilityOp::MambaRmsnormGated => self.out_enc,
+            | UtilityOp::MambaRmsnormGated
+            | UtilityOp::AttnResMix
+            | UtilityOp::MhcMix
+            | UtilityOp::Conv1dShort
+            | UtilityOp::DeltaRuleStep => self.out_enc,
             UtilityOp::Argmax => QuantEncoding::U32,
             UtilityOp::QuantActNvfp4 | UtilityOp::QuantActFp8E4m3 => QuantEncoding::U8,
             UtilityOp::QuantActInt8 => QuantEncoding::Int8,
@@ -260,6 +280,58 @@ impl UtilitySpec {
                 scl("gate_offset", QuantEncoding::U32),
                 scl("eps", QuantEncoding::F32),
             ],
+            UtilityOp::AttnResMix => vec![
+                buf("states", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf("q", ArgRole::ReadOnlyWeight, QuantEncoding::Bf16, true),
+                buf("norm_w", ArgRole::ReadOnlyWeight, QuantEncoding::Bf16, true),
+                buf("out", ArgRole::Output, QuantEncoding::Bf16, false),
+                scl("n_tokens", QuantEncoding::U32),
+                scl("num_states", QuantEncoding::U32),
+                scl("dim", QuantEncoding::U32),
+                scl("eps", QuantEncoding::F32),
+                scl("has_norm_w", QuantEncoding::U32),
+            ],
+            UtilityOp::MhcMix => vec![
+                buf(
+                    "streams_in",
+                    ArgRole::ActivationIn,
+                    QuantEncoding::Bf16,
+                    true,
+                ),
+                buf("branch", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf("h_res", ArgRole::ReadOnlyWeight, QuantEncoding::F32, true),
+                buf("h_post", ArgRole::ReadOnlyWeight, QuantEncoding::F32, true),
+                buf("streams_out", ArgRole::Output, QuantEncoding::Bf16, false),
+                scl("n_tokens", QuantEncoding::U32),
+                scl("num_streams", QuantEncoding::U32),
+                scl("dim", QuantEncoding::U32),
+            ],
+            UtilityOp::Conv1dShort => vec![
+                buf("x", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf("conv_w", ArgRole::ReadOnlyWeight, QuantEncoding::F32, true),
+                buf("conv_b", ArgRole::ReadOnlyWeight, QuantEncoding::F32, true),
+                buf("conv_state", ArgRole::State, QuantEncoding::F32, false),
+                buf("y", ArgRole::Output, QuantEncoding::Bf16, false),
+                scl("n_tokens", QuantEncoding::U32),
+                scl("channels", QuantEncoding::U32),
+                scl("k_size", QuantEncoding::U32),
+                scl("has_bias", QuantEncoding::U32),
+                scl("apply_silu", QuantEncoding::U32),
+            ],
+            UtilityOp::DeltaRuleStep => vec![
+                buf("q", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf("k", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf("v", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf("decay", ArgRole::ActivationIn, QuantEncoding::F32, true),
+                buf("beta", ArgRole::ActivationIn, QuantEncoding::F32, true),
+                buf("state", ArgRole::State, QuantEncoding::F32, false),
+                buf("y", ArgRole::Output, QuantEncoding::Bf16, false),
+                scl("n_tokens", QuantEncoding::U32),
+                scl("n_heads", QuantEncoding::U32),
+                scl("k_dim", QuantEncoding::U32),
+                scl("v_dim", QuantEncoding::U32),
+                scl("vector_decay", QuantEncoding::U32),
+            ],
         }
     }
 
@@ -292,12 +364,16 @@ impl UtilitySpec {
             | UtilityOp::QuantActFp8E4m3
             | UtilityOp::MambaRmsnormGated => 8 * 4,
             UtilityOp::Argmax => 8 * 8,
+            UtilityOp::AttnResMix => (64 * 2 + 8) * 4,
             UtilityOp::QuantActInt8
             | UtilityOp::EmbedWideInit
             | UtilityOp::GemvFp8
             | UtilityOp::LinearInt8Dp4a
             | UtilityOp::Mamba2Conv1dSilu
-            | UtilityOp::Mamba2SsdScan => 0,
+            | UtilityOp::Mamba2SsdScan
+            | UtilityOp::MhcMix
+            | UtilityOp::Conv1dShort
+            | UtilityOp::DeltaRuleStep => 0,
         }
     }
 
@@ -311,12 +387,16 @@ impl UtilitySpec {
                 | UtilityOp::QuantActFp8E4m3
                 | UtilityOp::MambaRmsnormGated => 8 * 4,
                 UtilityOp::Argmax => 256 * 8,
+                UtilityOp::AttnResMix => (64 * 2 + 8) * 4,
                 UtilityOp::QuantActInt8
                 | UtilityOp::EmbedWideInit
                 | UtilityOp::GemvFp8
                 | UtilityOp::LinearInt8Dp4a
                 | UtilityOp::Mamba2Conv1dSilu
-                | UtilityOp::Mamba2SsdScan => 0,
+                | UtilityOp::Mamba2SsdScan
+                | UtilityOp::MhcMix
+                | UtilityOp::Conv1dShort
+                | UtilityOp::DeltaRuleStep => 0,
             };
         }
         self.estimated_smem_bytes()
@@ -391,7 +471,11 @@ impl UtilitySpec {
             }
             UtilityOp::Mamba2Conv1dSilu
             | UtilityOp::Mamba2SsdScan
-            | UtilityOp::MambaRmsnormGated => {
+            | UtilityOp::MambaRmsnormGated
+            | UtilityOp::AttnResMix
+            | UtilityOp::MhcMix
+            | UtilityOp::Conv1dShort
+            | UtilityOp::DeltaRuleStep => {
                 ensure!(
                     self.in_enc == QuantEncoding::Bf16 && self.out_enc == QuantEncoding::Bf16,
                     "utility_desc `{}` requires `in_enc = bf16` and `out_enc = bf16`",
