@@ -1,6 +1,11 @@
 //! DFlash-2 draft, selector, tap-packing, and top-k/top-p sampler `f64` reference oracles.
 
-use super::{bf16_to_f64, f64_to_bf16};
+use crate::dsl::eval_block_ir::EvalScalar;
+
+use super::{
+    bf16_to_f64, bytes_to_u16, bytes_to_u32, copy_bytes_to_u16, f32_to_bytes, f64_to_bf16,
+    run_f64_block_ir, u16_to_bytes, u32_to_bytes,
+};
 
 /// Pure `f64` reference for `laminar_dflash_qk_norm_rope_kv_append`:
 /// weighted standard QK-RMSNorm (`x * inv * nw`) + half-split RoPE at `pos = pos0 + t` +
@@ -31,48 +36,41 @@ pub fn ref_dflash_qk_norm_rope_kv_append(
     assert!(head_dim.is_multiple_of(2));
     assert_eq!(q_norm_w.len(), head_dim);
     assert_eq!(k_norm_w.len(), head_dim);
-    let half_d = head_dim / 2;
-
-    let norm_rope = |vec: &mut [u16], nw: &[u16], pos: usize| {
-        let ss: f64 = vec
-            .iter()
-            .map(|&b| {
-                let x = bf16_to_f64(b);
-                x * x
-            })
-            .sum();
-        let inv = 1.0 / (ss / (head_dim as f64) + eps).sqrt();
-        for d in 0..half_d {
-            let x0 = bf16_to_f64(vec[d]) * inv * bf16_to_f64(nw[d]);
-            let x1 = bf16_to_f64(vec[d + half_d]) * inv * bf16_to_f64(nw[d + half_d]);
-            let freq = (pos as f64) / rope_theta.powf((2 * d) as f64 / (head_dim as f64));
-            let (sn, cs) = freq.sin_cos();
-            let r0 = x0 * cs - x1 * sn;
-            let r1 = x1 * cs + x0 * sn;
-            vec[d] = f64_to_bf16(r0);
-            vec[d + half_d] = f64_to_bf16(r1);
-        }
-    };
-
-    for t in 0..n_toks {
-        let pos = pos0 + t;
-        if do_q {
-            for h in 0..n_q {
-                let off = (t * n_q + h) * head_dim;
-                norm_rope(&mut q[off..off + head_dim], q_norm_w, pos);
-            }
-        }
-        let slot = pos % kv_cap;
-        for h in 0..n_kv {
-            let off = (t * n_kv + h) * head_dim;
-            norm_rope(&mut k[off..off + head_dim], k_norm_w, pos);
-            if write_kv {
-                let dst = (slot * n_kv + h) * head_dim;
-                kv_k[dst..dst + head_dim].copy_from_slice(&k[off..off + head_dim]);
-                kv_v[dst..dst + head_dim].copy_from_slice(&v[off..off + head_dim]);
-            }
-        }
-    }
+    let mut qb = u16_to_bytes(q);
+    let mut kb = u16_to_bytes(k);
+    let mut vb = u16_to_bytes(v);
+    let mut qnb = u16_to_bytes(q_norm_w);
+    let mut knb = u16_to_bytes(k_norm_w);
+    let mut cache_k = u16_to_bytes(kv_k);
+    let mut cache_v = u16_to_bytes(kv_v);
+    run_f64_block_ir(
+        "laminar_dflash_qk_norm_rope_kv_append",
+        &mut [
+            &mut qb,
+            &mut kb,
+            &mut vb,
+            &mut qnb,
+            &mut knb,
+            &mut cache_k,
+            &mut cache_v,
+        ],
+        &[
+            EvalScalar::U32(pos0 as u32),
+            EvalScalar::U32(n_toks as u32),
+            EvalScalar::U32(n_q as u32),
+            EvalScalar::U32(n_kv as u32),
+            EvalScalar::U32(head_dim as u32),
+            EvalScalar::F64(eps),
+            EvalScalar::F64(rope_theta),
+            EvalScalar::U32(kv_cap as u32),
+            EvalScalar::U32(u32::from(do_q)),
+            EvalScalar::U32(u32::from(write_kv)),
+        ],
+    );
+    copy_bytes_to_u16(&qb, q);
+    copy_bytes_to_u16(&kb, k);
+    copy_bytes_to_u16(&cache_k, kv_k);
+    copy_bytes_to_u16(&cache_v, kv_v);
 }
 
 /// Pure `f64` reference for `laminar_dflash_conv_apply` (grouped 2-tap dynamic convolution).
@@ -88,24 +86,21 @@ pub fn ref_dflash_conv_apply(
 ) -> Vec<u16> {
     assert!(hidden.is_multiple_of(group_size));
     assert_eq!(x.len(), block_len * hidden);
-    let num_groups = hidden / group_size;
-    let b_base = (side * 2) * hidden;
-    let mut y = vec![0u16; block_len * hidden];
-    for r in 0..block_len {
-        let d_base = (r * 4 + side * 2) * num_groups;
-        for c in 0..hidden {
-            let g = c / group_size;
-            let c0 = bf16_to_f64(base_k[b_base + c]) + bf16_to_f64(delta[d_base + g]);
-            let c1 = bf16_to_f64(base_k[b_base + hidden + c])
-                + bf16_to_f64(delta[d_base + num_groups + g]);
-            let mut acc = c0 * bf16_to_f64(x[r * hidden + c]);
-            if r > 0 {
-                acc += c1 * bf16_to_f64(x[(r - 1) * hidden + c]);
-            }
-            y[r * hidden + c] = f64_to_bf16(acc);
-        }
-    }
-    y
+    let mut xb = u16_to_bytes(x);
+    let mut bkb = u16_to_bytes(base_k);
+    let mut db = u16_to_bytes(delta);
+    let mut yb = vec![0u8; block_len * hidden * 2];
+    run_f64_block_ir(
+        "laminar_dflash_conv_apply",
+        &mut [&mut xb, &mut bkb, &mut db, &mut yb],
+        &[
+            EvalScalar::U32(block_len as u32),
+            EvalScalar::U32(hidden as u32),
+            EvalScalar::U32(group_size as u32),
+            EvalScalar::U32(side as u32),
+        ],
+    );
+    bytes_to_u16(&yb)
 }
 
 /// Pure `f64` reference for `laminar_dflash_attn_bf16` (hybrid context SWA ring + bidirectional block GQA).
@@ -213,22 +208,22 @@ pub fn ref_dflash_topk_vocab(
 ) -> DflashTopkRef {
     assert_eq!(logits.len(), n_rows * vocab);
     assert!(k_top <= vocab);
-    let mut top_ids = Vec::with_capacity(n_rows * k_top);
-    let mut top_vals = Vec::with_capacity(n_rows * k_top);
-    for r in 0..n_rows {
-        let row = &logits[r * vocab..(r + 1) * vocab];
-        let mut pairs: Vec<(f32, u32)> = row
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| (v, i as u32))
-            .collect();
-        pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        for &(v, id) in pairs.iter().take(k_top) {
-            top_ids.push(id);
-            top_vals.push(v);
-        }
+    let mut lb = f32_to_bytes(logits);
+    let mut ids_b = vec![0u8; n_rows * k_top * 4];
+    let mut vals_b = vec![0u8; n_rows * k_top * 4];
+    run_f64_block_ir(
+        "laminar_dflash_topk_vocab",
+        &mut [&mut lb, &mut ids_b, &mut vals_b],
+        &[
+            EvalScalar::U32(n_rows as u32),
+            EvalScalar::U32(vocab as u32),
+            EvalScalar::U32(k_top as u32),
+        ],
+    );
+    DflashTopkRef {
+        top_ids: bytes_to_u32(&ids_b),
+        top_vals: super::bytes_to_f32(&vals_b),
     }
-    DflashTopkRef { top_ids, top_vals }
 }
 
 /// Pure `f64` reference for `laminar_dflash_selector_score` (bilinear candidate selector lattice scoring).
@@ -251,30 +246,23 @@ pub fn ref_dflash_selector_score(
     assert_eq!(cand_ids.len(), n_slots * top_k);
     assert_eq!(unary_logits.len(), n_slots * top_k);
     assert_eq!(h_proj.len(), n_slots * rank);
-    let mut scores_out = vec![0.0_f32; n_slots * top_k * top_k];
-    for e in 0..n_slots {
-        let p_limit = if e == 0 { 1 } else { top_k };
-        for p_idx in 0..p_limit {
-            let pred_tok = if e == 0 {
-                anchor_tok as usize
-            } else {
-                cand_ids[(e - 1) * top_k + p_idx] as usize
-            };
-            for c in 0..top_k {
-                let succ_tok = cand_ids[e * top_k + c] as usize;
-                let mut dot = 0.0_f64;
-                for d in 0..rank {
-                    let ph = bf16_to_f64(pred_cb[pred_tok * rank + d])
-                        * bf16_to_f64(h_proj[e * rank + d]);
-                    let sv = bf16_to_f64(succ_cb[succ_tok * rank + d]);
-                    dot += ph * sv;
-                }
-                let val = f64::from(unary_logits[e * top_k + c]) + dot;
-                scores_out[(e * top_k + p_idx) * top_k + c] = val as f32;
-            }
-        }
-    }
-    scores_out
+    let mut cb = u32_to_bytes(cand_ids);
+    let mut ub = f32_to_bytes(unary_logits);
+    let mut hb = u16_to_bytes(h_proj);
+    let mut pb = u16_to_bytes(pred_cb);
+    let mut sb = u16_to_bytes(succ_cb);
+    let mut out_b = vec![0u8; n_slots * top_k * top_k * 4];
+    run_f64_block_ir(
+        "laminar_dflash_selector_score",
+        &mut [&mut cb, &mut ub, &mut hb, &mut pb, &mut sb, &mut out_b],
+        &[
+            EvalScalar::U32(anchor_tok),
+            EvalScalar::U32(n_slots as u32),
+            EvalScalar::U32(top_k as u32),
+            EvalScalar::U32(rank as u32),
+        ],
+    );
+    super::bytes_to_f32(&out_b)
 }
 
 /// Pure `f64` reference for `laminar_dflash_pack_taps` (concatenates `taps` along hidden axis).
@@ -283,6 +271,23 @@ pub fn ref_dflash_pack_taps(taps: &[&[u16]], n_toks: usize, hidden: usize) -> Ve
     let n_taps = taps.len();
     for tap in taps {
         assert_eq!(tap.len(), n_toks * hidden);
+    }
+    if n_taps == 5 {
+        let mut t0 = u16_to_bytes(taps[0]);
+        let mut t1 = u16_to_bytes(taps[1]);
+        let mut t2 = u16_to_bytes(taps[2]);
+        let mut t3 = u16_to_bytes(taps[3]);
+        let mut t4 = u16_to_bytes(taps[4]);
+        let mut packed_b = vec![0u8; n_toks * 5 * hidden * 2];
+        run_f64_block_ir(
+            "laminar_dflash_pack_taps",
+            &mut [&mut t0, &mut t1, &mut t2, &mut t3, &mut t4, &mut packed_b],
+            &[
+                EvalScalar::U32(n_toks as u32),
+                EvalScalar::U32(hidden as u32),
+            ],
+        );
+        return bytes_to_u16(&packed_b);
     }
     let mut packed = vec![0u16; n_toks * n_taps * hidden];
     for t in 0..n_toks {

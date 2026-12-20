@@ -685,7 +685,7 @@ mod tests {
         ];
 
         let programs = canonical_core_programs();
-        assert!(!programs.is_empty());
+        assert_ne!(programs.len(), 0);
         assert_eq!(programs.len(), CANONICAL_CORE_KERNEL_NAMES.len());
 
         for prog in &programs {

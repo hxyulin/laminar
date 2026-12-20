@@ -1,57 +1,10 @@
-//! NVFP4 block-16 packing and NVFP4-to-AbsVQ re-quantization CPU kernels.
+//! NVFP4-to-AbsVQ re-quantization CPU kernels (BlockIr-backed `quant_pack_nvfp4_b16_bf16` runs via `eval_block_ir`).
 
 use anyhow::ensure;
 
-use super::{
-    E2M1_LUT, FP8_E4M3_LUT, RustCpuRuntime, RustCpuScalar, f32_to_e2m1, f32_to_fp8_e4m3, read_bf16,
-    read_f32, write_f16_from_f32,
-};
+use super::{E2M1_LUT, FP8_E4M3_LUT, RustCpuRuntime, RustCpuScalar, read_f32, write_f16_from_f32};
 
 impl RustCpuRuntime {
-    pub(super) fn k_quant_pack_nvfp4_b16_bf16(
-        bufs: &mut [&mut [u8]],
-        scalars: &[RustCpuScalar],
-    ) -> anyhow::Result<()> {
-        ensure!(
-            bufs.len() >= 3 && scalars.len() >= 2,
-            "quant_pack_nvfp4_b16_bf16 ABI"
-        );
-        let n_rows = scalars[0].as_usize();
-        let dim = scalars[1].as_usize();
-        if n_rows == 0 || dim == 0 {
-            return Ok(());
-        }
-        ensure!(dim.is_multiple_of(16), "quant_pack_nvfp4_b16 dim % 16 != 0");
-        let n_blk = dim / 16;
-        let (ins, outs) = bufs.split_at_mut(1);
-        let (q_arr, s_arr) = outs.split_at_mut(1);
-        let src: &[u8] = ins[0];
-        let dst_q: &mut [u8] = q_arr[0];
-        let dst_s: &mut [u8] = s_arr[0];
-        let amax_floor = 6.0_f32 / 512.0_f32;
-        for r in 0..n_rows {
-            for b in 0..n_blk {
-                let mut vals = [0.0_f32; 16];
-                let mut amax = amax_floor;
-                for (i, slot) in vals.iter_mut().enumerate() {
-                    let v = read_bf16(src, r * dim + b * 16 + i);
-                    *slot = v;
-                    amax = amax.max(v.abs());
-                }
-                let sc_byte = f32_to_fp8_e4m3(amax / 6.0_f32);
-                let sc = FP8_E4M3_LUT[usize::from(sc_byte)];
-                let inv_sc = if sc > 0.0_f32 { 1.0_f32 / sc } else { 0.0_f32 };
-                dst_s[r * n_blk + b] = sc_byte;
-                for j in 0..8 {
-                    let lo = f32_to_e2m1(vals[2 * j] * inv_sc);
-                    let hi = f32_to_e2m1(vals[2 * j + 1] * inv_sc);
-                    dst_q[r * (dim / 2) + b * 8 + j] = (lo & 0x0F) | ((hi & 0x0F) << 4);
-                }
-            }
-        }
-        Ok(())
-    }
-
     #[expect(
         clippy::too_many_lines,
         reason = "Mirrors GPU NVFP4 -> AbsVQ-4D-256 (H_256 FWHT + GRID=9, CD=2) quantizer bit-for-bit."

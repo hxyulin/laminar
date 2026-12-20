@@ -1,8 +1,11 @@
 //! Attention, QK-norm, RoPE, KV-append, and indexer `f64` reference oracles.
 
+use crate::dsl::eval_block_ir::EvalScalar;
+
 use super::{
-    bf16_to_f64, dequant_nvfp4_block16, f64_to_bf16, f64_to_fp4_e2m1, f64_to_fp8_e4m3,
-    fp8_e4m3_to_f64, sigmoid_f64,
+    bf16_to_f64, bytes_to_f32, bytes_to_u16, copy_bytes_to_u16, dequant_nvfp4_block16,
+    f32_to_bytes, f64_to_bf16, i32_to_bytes, run_f64_block_ir, sigmoid_f64, u16_to_bytes,
+    u32_to_bytes,
 };
 
 /// Pure `f64` reference for `laminar_qk_norm_rope_kv_append_bf16`:
@@ -35,48 +38,31 @@ pub fn ref_qk_norm_rope_kv_append_bf16(
     assert_eq!(q.len(), n_toks * n_q * head_dim);
     assert_eq!(k.len(), n_toks * n_kv * head_dim);
     assert_eq!(v.len(), n_toks * n_kv * head_dim);
-    let half_d = head_dim / 2;
-
-    let norm_and_rope = |vec: &mut [u16], pos: usize| {
-        let ss: f64 = vec
-            .iter()
-            .map(|&b| {
-                let x = bf16_to_f64(b);
-                x * x
-            })
-            .sum();
-        let inv = 1.0 / (ss / (head_dim as f64) + eps).sqrt();
-        for d in 0..half_d {
-            let mut x0 = bf16_to_f64(vec[d]) * inv;
-            let mut x1 = bf16_to_f64(vec[d + half_d]) * inv;
-            if use_rope {
-                let freq = (pos as f64) / rope_theta.powf((2 * d) as f64 / (head_dim as f64));
-                let (sn, cs) = freq.sin_cos();
-                let r0 = x0 * cs - x1 * sn;
-                let r1 = x1 * cs + x0 * sn;
-                x0 = r0;
-                x1 = r1;
-            }
-            vec[d] = f64_to_bf16(x0);
-            vec[d + half_d] = f64_to_bf16(x1);
-        }
-    };
-
-    for t in 0..n_toks {
-        let pos = pos0 + t;
-        for h in 0..n_q {
-            let off = (t * n_q + h) * head_dim;
-            norm_and_rope(&mut q[off..off + head_dim], pos);
-        }
-        let slot = if is_ring { pos % kv_cap } else { pos };
-        for h in 0..n_kv {
-            let off = (t * n_kv + h) * head_dim;
-            norm_and_rope(&mut k[off..off + head_dim], pos);
-            let dst = (slot * n_kv + h) * head_dim;
-            kv_k[dst..dst + head_dim].copy_from_slice(&k[off..off + head_dim]);
-            kv_v[dst..dst + head_dim].copy_from_slice(&v[off..off + head_dim]);
-        }
-    }
+    let mut qb = u16_to_bytes(q);
+    let mut kb = u16_to_bytes(k);
+    let mut vb = u16_to_bytes(v);
+    let mut cache_k = u16_to_bytes(kv_k);
+    let mut cache_v = u16_to_bytes(kv_v);
+    run_f64_block_ir(
+        "laminar_qk_norm_rope_kv_append_bf16",
+        &mut [&mut qb, &mut kb, &mut vb, &mut cache_k, &mut cache_v],
+        &[
+            EvalScalar::U32(pos0 as u32),
+            EvalScalar::U32(n_toks as u32),
+            EvalScalar::U32(n_q as u32),
+            EvalScalar::U32(n_kv as u32),
+            EvalScalar::U32(head_dim as u32),
+            EvalScalar::F64(eps),
+            EvalScalar::F64(rope_theta),
+            EvalScalar::U32(u32::from(use_rope)),
+            EvalScalar::U32(kv_cap as u32),
+            EvalScalar::U32(u32::from(is_ring)),
+        ],
+    );
+    copy_bytes_to_u16(&qb, q);
+    copy_bytes_to_u16(&kb, k);
+    copy_bytes_to_u16(&cache_k, kv_k);
+    copy_bytes_to_u16(&cache_v, kv_v);
 }
 
 /// Pure `f64` reference for `laminar_qk_norm_kv_append_nvfp4`:
@@ -107,75 +93,25 @@ pub fn ref_qk_norm_kv_append_nvfp4(
     assert_eq!(q.len(), n_toks * n_q * head_dim);
     assert_eq!(k.len(), n_toks * n_kv * head_dim);
     assert_eq!(v.len(), n_toks * n_kv * head_dim);
-    let n_blk = head_dim / 16;
-    let half_d = head_dim / 2;
-
-    let quant_vec = |src: &[f64], dst_u8: &mut [u8], dst_sc: &mut [u8]| {
-        for b in 0..n_blk {
-            let slice = &src[b * 16..(b + 1) * 16];
-            let amax = slice.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
-            let sc_b = f64_to_fp8_e4m3((amax / 6.0).max(1.0 / 512.0));
-            let inv_sc = 1.0 / fp8_e4m3_to_f64(sc_b);
-            dst_sc[b] = sc_b;
-            for j in 0..8 {
-                let n0 = f64_to_fp4_e2m1(slice[2 * j] * inv_sc);
-                let n1 = f64_to_fp4_e2m1(slice[2 * j + 1] * inv_sc);
-                dst_u8[b * 8 + j] = n0 | (n1 << 4);
-            }
-        }
-    };
-
-    for t in 0..n_toks {
-        let pos = pos0 + t;
-        for h in 0..n_q {
-            let off = (t * n_q + h) * head_dim;
-            let vec = &mut q[off..off + head_dim];
-            let ss: f64 = vec
-                .iter()
-                .map(|&b| {
-                    let x = bf16_to_f64(b);
-                    x * x
-                })
-                .sum();
-            let inv = 1.0 / (ss / (head_dim as f64) + eps).sqrt();
-            for item in vec.iter_mut() {
-                *item = f64_to_bf16(bf16_to_f64(*item) * inv);
-            }
-        }
-        for h in 0..n_kv {
-            let off = (t * n_kv + h) * head_dim;
-            let vec = &mut k[off..off + head_dim];
-            let ss: f64 = vec
-                .iter()
-                .map(|&b| {
-                    let x = bf16_to_f64(b);
-                    x * x
-                })
-                .sum();
-            let inv = 1.0 / (ss / (head_dim as f64) + eps).sqrt();
-            let mut k_normed = vec![0.0_f64; head_dim];
-            for d in 0..head_dim {
-                let normed = bf16_to_f64(vec[d]) * inv;
-                k_normed[d] = normed;
-                vec[d] = f64_to_bf16(normed);
-            }
-            let v_f64: Vec<f64> = v[off..off + head_dim]
-                .iter()
-                .map(|&b| bf16_to_f64(b))
-                .collect();
-            let slot_h = pos * n_kv + h;
-            quant_vec(
-                &k_normed,
-                &mut kv_k_u8[slot_h * half_d..(slot_h + 1) * half_d],
-                &mut kv_k_sc[slot_h * n_blk..(slot_h + 1) * n_blk],
-            );
-            quant_vec(
-                &v_f64,
-                &mut kv_v_u8[slot_h * half_d..(slot_h + 1) * half_d],
-                &mut kv_v_sc[slot_h * n_blk..(slot_h + 1) * n_blk],
-            );
-        }
-    }
+    let mut qb = u16_to_bytes(q);
+    let mut kb = u16_to_bytes(k);
+    let mut vb = u16_to_bytes(v);
+    run_f64_block_ir(
+        "laminar_qk_norm_kv_append_nvfp4",
+        &mut [
+            &mut qb, &mut kb, &mut vb, kv_k_u8, kv_k_sc, kv_v_u8, kv_v_sc,
+        ],
+        &[
+            EvalScalar::U32(pos0 as u32),
+            EvalScalar::U32(n_toks as u32),
+            EvalScalar::U32(n_q as u32),
+            EvalScalar::U32(n_kv as u32),
+            EvalScalar::U32(head_dim as u32),
+            EvalScalar::F64(eps),
+        ],
+    );
+    copy_bytes_to_u16(&qb, q);
+    copy_bytes_to_u16(&kb, k);
 }
 
 /// Pure `f64` reference for causal / sliding-window ring-buffer GQA attention over BF16 KV cache
@@ -492,30 +428,39 @@ pub fn ref_qk_norm_rope_kv_append_bf16_batched(
     assert_eq!(q.len(), batch * n_q * head_dim);
     assert_eq!(k.len(), batch * n_kv * head_dim);
     assert_eq!(v.len(), batch * n_kv * head_dim);
-    for (b, &pos_u32) in pos_ids.iter().enumerate() {
-        let q_slice = &mut q[b * n_q * head_dim..(b + 1) * n_q * head_dim];
-        let k_slice = &mut k[b * n_kv * head_dim..(b + 1) * n_kv * head_dim];
-        let v_slice = &v[b * n_kv * head_dim..(b + 1) * n_kv * head_dim];
-        let slot_k = &mut kv_k[b * slot_kv_stride..(b + 1) * slot_kv_stride];
-        let slot_v = &mut kv_v[b * slot_kv_stride..(b + 1) * slot_kv_stride];
-        ref_qk_norm_rope_kv_append_bf16(
-            q_slice,
-            k_slice,
-            v_slice,
-            slot_k,
-            slot_v,
-            pos_u32 as usize,
-            1,
-            n_q,
-            n_kv,
-            head_dim,
-            eps,
-            rope_theta,
-            use_rope,
-            kv_cap,
-            is_ring,
-        );
-    }
+    let mut qb = u16_to_bytes(q);
+    let mut kb = u16_to_bytes(k);
+    let mut vb = u16_to_bytes(v);
+    let mut cache_k = u16_to_bytes(kv_k);
+    let mut cache_v = u16_to_bytes(kv_v);
+    let mut pos_b = u32_to_bytes(pos_ids);
+    run_f64_block_ir(
+        "laminar_qk_norm_rope_kv_append_bf16_batched",
+        &mut [
+            &mut qb,
+            &mut kb,
+            &mut vb,
+            &mut cache_k,
+            &mut cache_v,
+            &mut pos_b,
+        ],
+        &[
+            EvalScalar::U32(batch as u32),
+            EvalScalar::U32(n_q as u32),
+            EvalScalar::U32(n_kv as u32),
+            EvalScalar::U32(head_dim as u32),
+            EvalScalar::F64(eps),
+            EvalScalar::F64(rope_theta),
+            EvalScalar::U32(u32::from(use_rope)),
+            EvalScalar::U32(kv_cap as u32),
+            EvalScalar::U32(u32::from(is_ring)),
+            EvalScalar::U32(slot_kv_stride as u32),
+        ],
+    );
+    copy_bytes_to_u16(&qb, q);
+    copy_bytes_to_u16(&kb, k);
+    copy_bytes_to_u16(&cache_k, kv_k);
+    copy_bytes_to_u16(&cache_v, kv_v);
 }
 
 /// Pure `f64` reference for `laminar_qk_norm_kv_append_nvfp4_batched`:
@@ -544,16 +489,26 @@ pub fn ref_qk_norm_kv_append_nvfp4_batched(
 ) {
     assert_eq!(pos_ids.len(), batch);
     assert_eq!(slot_tok_offsets.len(), batch);
-    for b in 0..batch {
-        let tok_slot = (slot_tok_offsets[b] + pos_ids[b]) as usize;
-        let q_slice = &mut q[b * n_q * head_dim..(b + 1) * n_q * head_dim];
-        let k_slice = &mut k[b * n_kv * head_dim..(b + 1) * n_kv * head_dim];
-        let v_slice = &v[b * n_kv * head_dim..(b + 1) * n_kv * head_dim];
-        ref_qk_norm_kv_append_nvfp4(
-            q_slice, k_slice, v_slice, kv_k_u8, kv_k_sc, kv_v_u8, kv_v_sc, tok_slot, 1, n_q, n_kv,
-            head_dim, eps,
-        );
-    }
+    let mut qb = u16_to_bytes(q);
+    let mut kb = u16_to_bytes(k);
+    let mut vb = u16_to_bytes(v);
+    let mut pos_b = u32_to_bytes(pos_ids);
+    let mut off_b = u32_to_bytes(slot_tok_offsets);
+    run_f64_block_ir(
+        "laminar_qk_norm_kv_append_nvfp4_batched",
+        &mut [
+            &mut qb, &mut kb, &mut vb, kv_k_u8, kv_k_sc, kv_v_u8, kv_v_sc, &mut pos_b, &mut off_b,
+        ],
+        &[
+            EvalScalar::U32(batch as u32),
+            EvalScalar::U32(n_q as u32),
+            EvalScalar::U32(n_kv as u32),
+            EvalScalar::U32(head_dim as u32),
+            EvalScalar::F64(eps),
+        ],
+    );
+    copy_bytes_to_u16(&qb, q);
+    copy_bytes_to_u16(&kb, k);
 }
 
 /// Pure `f64` reference for batched multi-stream causal / SWA ring GQA attention over BF16 KV
@@ -692,52 +647,28 @@ pub fn ref_gqa_attn_sink_bf16(
     assert_eq!(k_cache.len(), kv_cap * n_kv_heads * head_dim);
     assert_eq!(v_cache.len(), kv_cap * n_kv_heads * head_dim);
     assert_eq!(sinks.len(), n_q_heads);
-    let gqa = n_q_heads / n_kv_heads;
-    let mut out = vec![0u16; n_toks * n_q_heads * head_dim];
-
-    for t in 0..n_toks {
-        let q_pos = pos0 + t;
-        let end_pos = q_pos + 1;
-        let start_pos = if window > 0 && end_pos > window {
-            end_pos - window
-        } else {
-            0
-        };
-        for (qh, &sink_val) in sinks.iter().enumerate().take(n_q_heads) {
-            let kvh = qh / gqa;
-            let q_base = (t * n_q_heads + qh) * head_dim;
-            let mut m = f64::from(sink_val);
-            let mut l = 1.0_f64;
-            let mut acc = vec![0.0_f64; head_dim];
-
-            for p in start_pos..end_pos {
-                let slot = if is_ring { p % kv_cap } else { p };
-                let kv_base = (slot * n_kv_heads + kvh) * head_dim;
-                let mut dot = 0.0_f64;
-                for d in 0..head_dim {
-                    dot += bf16_to_f64(q[q_base + d]) * bf16_to_f64(k_cache[kv_base + d]);
-                }
-                let raw = dot * scale;
-                let logit = if softcap > 0.0 {
-                    softcap * (raw / softcap).tanh()
-                } else {
-                    raw
-                };
-                let m_new = m.max(logit);
-                let alpha = (m - m_new).exp();
-                let prob = (logit - m_new).exp();
-                l = l * alpha + prob;
-                for d in 0..head_dim {
-                    acc[d] = acc[d] * alpha + prob * bf16_to_f64(v_cache[kv_base + d]);
-                }
-                m = m_new;
-            }
-            for d in 0..head_dim {
-                out[q_base + d] = f64_to_bf16(acc[d] / l);
-            }
-        }
-    }
-    out
+    let mut qb = u16_to_bytes(q);
+    let mut kb = u16_to_bytes(k_cache);
+    let mut vb = u16_to_bytes(v_cache);
+    let mut sb = f32_to_bytes(sinks);
+    let mut ob = vec![0u8; n_toks * n_q_heads * head_dim * 2];
+    run_f64_block_ir(
+        "laminar_gqa_attn_sink_bf16",
+        &mut [&mut qb, &mut kb, &mut vb, &mut sb, &mut ob],
+        &[
+            EvalScalar::U32(pos0 as u32),
+            EvalScalar::U32(n_toks as u32),
+            EvalScalar::U32(n_q_heads as u32),
+            EvalScalar::U32(n_kv_heads as u32),
+            EvalScalar::U32(head_dim as u32),
+            EvalScalar::U32(kv_cap as u32),
+            EvalScalar::U32(window as u32),
+            EvalScalar::U32(u32::from(is_ring)),
+            EvalScalar::F64(scale),
+            EvalScalar::F64(softcap),
+        ],
+    );
+    bytes_to_u16(&ob)
 }
 
 /// FP64 reference oracle for `laminar_sparse_kv_attn_sink_bf16`.
@@ -758,48 +689,24 @@ pub fn ref_sparse_kv_attn_sink_bf16(
     max_k: usize,
     softmax_scale: f64,
 ) -> Vec<u16> {
-    let mut out = vec![0u16; n_tokens * n_heads * head_dim];
-    for t in 0..n_tokens {
-        for (h, &sink_f32) in attn_sink.iter().enumerate().take(n_heads) {
-            let q_base = (t * n_heads + h) * head_dim;
-            let mut valid = Vec::new();
-            let mut max_score = -1e30_f64;
-            for j in 0..max_k {
-                let raw = topk_idxs[t * max_k + j];
-                if let Ok(idx) = usize::try_from(raw)
-                    && idx < kv_len
-                {
-                    let mut dot = 0.0_f64;
-                    for d in 0..head_dim {
-                        dot += bf16_to_f64(q[q_base + d]) * bf16_to_f64(kv[idx * head_dim + d]);
-                    }
-                    let sc = dot * softmax_scale;
-                    if sc > max_score {
-                        max_score = sc;
-                    }
-                    valid.push((idx, sc));
-                }
-            }
-            if valid.is_empty() {
-                continue;
-            }
-            let sink = f64::from(sink_f32);
-            let m_final = max_score.max(sink);
-            let mut sum_exp = (sink - m_final).exp();
-            let mut acc = vec![0.0_f64; head_dim];
-            for &(idx, sc) in &valid {
-                let w = (sc - m_final).exp();
-                sum_exp += w;
-                for d in 0..head_dim {
-                    acc[d] += w * bf16_to_f64(kv[idx * head_dim + d]);
-                }
-            }
-            for d in 0..head_dim {
-                out[q_base + d] = f64_to_bf16(acc[d] / sum_exp);
-            }
-        }
-    }
-    out
+    let mut qb = u16_to_bytes(q);
+    let mut kvb = u16_to_bytes(kv);
+    let mut tb = i32_to_bytes(topk_idxs);
+    let mut sb = f32_to_bytes(attn_sink);
+    let mut ob = vec![0u8; n_tokens * n_heads * head_dim * 2];
+    run_f64_block_ir(
+        "laminar_sparse_kv_attn_sink_bf16",
+        &mut [&mut qb, &mut kvb, &mut tb, &mut sb, &mut ob],
+        &[
+            EvalScalar::U32(n_tokens as u32),
+            EvalScalar::U32(n_heads as u32),
+            EvalScalar::U32(head_dim as u32),
+            EvalScalar::U32(kv_len as u32),
+            EvalScalar::U32(max_k as u32),
+            EvalScalar::F64(softmax_scale),
+        ],
+    );
+    bytes_to_u16(&ob)
 }
 
 /// FP64 reference oracle for `laminar_indexer_score_bf16`.
@@ -813,22 +720,21 @@ pub fn ref_indexer_score_bf16(
     head_dim: usize,
     kv_len: usize,
 ) -> Vec<f32> {
-    let mut out = vec![0.0_f32; n_tokens * kv_len];
-    for t in 0..n_tokens {
-        for s in 0..kv_len {
-            let mut total = 0.0_f64;
-            for h in 0..n_heads {
-                let q_base = (t * n_heads + h) * head_dim;
-                let mut dot = 0.0_f64;
-                for d in 0..head_dim {
-                    dot += bf16_to_f64(q[q_base + d]) * bf16_to_f64(k[s * head_dim + d]);
-                }
-                total += dot.max(0.0) * f64::from(weights[t * n_heads + h]);
-            }
-            out[t * kv_len + s] = total as f32;
-        }
-    }
-    out
+    let mut qb = u16_to_bytes(q);
+    let mut kb = u16_to_bytes(k);
+    let mut wb = f32_to_bytes(weights);
+    let mut ob = vec![0u8; n_tokens * kv_len * 4];
+    run_f64_block_ir(
+        "laminar_indexer_score_bf16",
+        &mut [&mut qb, &mut kb, &mut wb, &mut ob],
+        &[
+            EvalScalar::U32(n_tokens as u32),
+            EvalScalar::U32(n_heads as u32),
+            EvalScalar::U32(head_dim as u32),
+            EvalScalar::U32(kv_len as u32),
+        ],
+    );
+    bytes_to_f32(&ob)
 }
 
 /// FP64 reference oracle for `laminar_sparse_kv_attn_sink_nvfp4`.
@@ -850,57 +756,30 @@ pub fn ref_sparse_kv_attn_sink_nvfp4(
     max_k: usize,
     softmax_scale: f64,
 ) -> Vec<u16> {
-    let half_d = head_dim / 2;
-    let n_blk16 = head_dim / 16;
-    let mut kv_f64 = vec![0.0_f64; kv_len * head_dim];
-    for r in 0..kv_len {
-        for b in 0..n_blk16 {
-            let vals = dequant_nvfp4_block16(
-                &kv_q[r * half_d + b * 8..r * half_d + (b + 1) * 8],
-                kv_s[r * n_blk16 + b],
-                1.0,
-            );
-            kv_f64[r * head_dim + b * 16..r * head_dim + (b + 1) * 16].copy_from_slice(&vals);
-        }
-    }
-    let mut out = vec![0u16; n_tokens * n_heads * head_dim];
-    for t in 0..n_tokens {
-        for (h, &sink_f32) in attn_sink.iter().enumerate().take(n_heads) {
-            let q_base = (t * n_heads + h) * head_dim;
-            let mut valid = Vec::new();
-            let mut scores = Vec::new();
-            for j in 0..max_k {
-                let raw = topk_idxs[t * max_k + j];
-                if let Ok(row) = usize::try_from(raw)
-                    && row < kv_len
-                {
-                    let mut dot = 0.0_f64;
-                    for d in 0..head_dim {
-                        dot += bf16_to_f64(q[q_base + d]) * kv_f64[row * head_dim + d];
-                    }
-                    valid.push(row);
-                    scores.push(dot * softmax_scale);
-                }
-            }
-            if valid.is_empty() {
-                continue;
-            }
-            let sink = f64::from(sink_f32);
-            let m = scores.iter().copied().fold(sink, f64::max);
-            let mut denom = (sink - m).exp();
-            let mut acc = vec![0.0_f64; head_dim];
-            for (&row, &sc) in valid.iter().zip(&scores) {
-                let w = (sc - m).exp();
-                denom += w;
-                for d in 0..head_dim {
-                    acc[d] += w * kv_f64[row * head_dim + d];
-                }
-            }
-            let inv = 1.0 / denom;
-            for d in 0..head_dim {
-                out[q_base + d] = f64_to_bf16(acc[d] * inv);
-            }
-        }
-    }
-    out
+    let mut qb = u16_to_bytes(q);
+    let mut quant_bytes = kv_q.to_vec();
+    let mut scale_bytes = kv_s.to_vec();
+    let mut tb = i32_to_bytes(topk_idxs);
+    let mut sb = f32_to_bytes(attn_sink);
+    let mut ob = vec![0u8; n_tokens * n_heads * head_dim * 2];
+    run_f64_block_ir(
+        "laminar_sparse_kv_attn_sink_nvfp4",
+        &mut [
+            &mut qb,
+            &mut quant_bytes,
+            &mut scale_bytes,
+            &mut tb,
+            &mut sb,
+            &mut ob,
+        ],
+        &[
+            EvalScalar::U32(n_tokens as u32),
+            EvalScalar::U32(n_heads as u32),
+            EvalScalar::U32(head_dim as u32),
+            EvalScalar::U32(kv_len as u32),
+            EvalScalar::U32(max_k as u32),
+            EvalScalar::F64(softmax_scale),
+        ],
+    );
+    bytes_to_u16(&ob)
 }

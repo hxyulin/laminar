@@ -1,18 +1,15 @@
 //! MoE routers and standard MXFP4/NVFP4/BF16 routed expert `f64` reference oracles.
 
-use crate::dsl::{moe_ir::MoeActivation, moe_ir::MoeRouterMode};
+use crate::dsl::{eval_block_ir::EvalScalar, moe_ir::MoeActivation, moe_ir::MoeRouterMode};
 
 use super::{
-    MoeExpertNvfp4Input, MoeRouterInput, MoeRouterOutput, bf16_to_f64, dequant_mxfp4_block32,
-    dequant_nvfp4_block16, f64_to_bf16, sigmoid_f64, silu_f64,
+    MoeExpertNvfp4Input, MoeRouterInput, MoeRouterOutput, bf16_to_f64, bytes_to_f32, bytes_to_u32,
+    dequant_mxfp4_block32, dequant_nvfp4_block16, f32_to_bytes, f64_to_bf16, run_f64_block_ir,
+    silu_f64, u16_to_bytes,
 };
 
 /// Pure `f64` reference for MoE top-K routers (`SigmoidBias` and `Softmax`).
 #[must_use]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Covers both SigmoidBias and Softmax MoE top-K routers in one unified reference."
-)]
 pub fn ref_moe_router_topk(input: &MoeRouterInput<'_>) -> MoeRouterOutput {
     match input {
         MoeRouterInput::SigmoidBias {
@@ -26,45 +23,24 @@ pub fn ref_moe_router_topk(input: &MoeRouterInput<'_>) -> MoeRouterOutput {
         } => {
             assert_eq!(logits.len(), num_tokens * num_experts);
             assert_eq!(biases.len(), *num_experts);
-            let mut topk_ids = vec![0u32; num_tokens * topk];
-            let mut topk_weights = vec![0.0_f32; num_tokens * topk];
-
-            for r in 0..*num_tokens {
-                let rl = &logits[r * num_experts..(r + 1) * num_experts];
-                let mut scores = vec![0.0_f64; *num_experts];
-                let mut keys = vec![0.0_f64; *num_experts];
-                for e in 0..*num_experts {
-                    let l = f64::from(rl[e]);
-                    let sc = sigmoid_f64(l);
-                    let b = f64::from(biases[e]);
-                    scores[e] = sc;
-                    keys[e] = if *bias_on_logits { l + b } else { sc + b };
-                }
-                let mut used = vec![false; *num_experts];
-                let mut chosen = Vec::with_capacity(*topk);
-                let mut w_sum = 0.0_f64;
-                for _ in 0..*topk {
-                    let mut best_k = f64::NEG_INFINITY;
-                    let mut best_e = 0usize;
-                    for e in 0..*num_experts {
-                        if !used[e] && keys[e] > best_k {
-                            best_k = keys[e];
-                            best_e = e;
-                        }
-                    }
-                    used[best_e] = true;
-                    chosen.push(best_e);
-                    w_sum += scores[best_e];
-                }
-                let inv_sum = routed_scale / (w_sum + 1e-20_f64);
-                for (k, &e) in chosen.iter().enumerate() {
-                    topk_ids[r * topk + k] = e as u32;
-                    topk_weights[r * topk + k] = (scores[e] * inv_sum) as f32;
-                }
-            }
+            let mut lb = f32_to_bytes(logits);
+            let mut bb = f32_to_bytes(biases);
+            let mut ids_b = vec![0u8; num_tokens * topk * 4];
+            let mut w_b = vec![0u8; num_tokens * topk * 4];
+            run_f64_block_ir(
+                "laminar_moe_router_sigmoid_bias_topk",
+                &mut [&mut lb, &mut bb, &mut ids_b, &mut w_b],
+                &[
+                    EvalScalar::U32(*num_tokens as u32),
+                    EvalScalar::U32(*num_experts as u32),
+                    EvalScalar::U32(*topk as u32),
+                    EvalScalar::U32(u32::from(*bias_on_logits)),
+                    EvalScalar::F64(*routed_scale),
+                ],
+            );
             MoeRouterOutput {
-                topk_ids,
-                topk_weights,
+                topk_ids: bytes_to_u32(&ids_b),
+                topk_weights: bytes_to_f32(&w_b),
             }
         }
         MoeRouterInput::Softmax {
@@ -75,48 +51,22 @@ pub fn ref_moe_router_topk(input: &MoeRouterInput<'_>) -> MoeRouterOutput {
             norm_topk,
         } => {
             assert_eq!(logits_bf16.len(), rows * num_experts);
-            let mut topk_ids = vec![0u32; rows * top_k];
-            let mut topk_weights = vec![0.0_f32; rows * top_k];
-
-            for r in 0..*rows {
-                let rl = &logits_bf16[r * num_experts..(r + 1) * num_experts];
-                let vals: Vec<f64> = rl.iter().map(|&b| bf16_to_f64(b)).collect();
-                let max_v = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                let mut probs: Vec<f64> = vals.iter().map(|&v| (v - max_v).exp()).collect();
-                let total: f64 = probs.iter().sum();
-                let inv_tot = if total > 0.0 { 1.0 / total } else { 0.0 };
-                for p in &mut probs {
-                    *p *= inv_tot;
-                }
-                let mut used = vec![false; *num_experts];
-                let mut chosen = Vec::with_capacity(*top_k);
-                let mut w_sum = 0.0_f64;
-                for _ in 0..*top_k {
-                    let mut best_v = -2.0_f64;
-                    let mut best_e = 0usize;
-                    for e in 0..*num_experts {
-                        if !used[e] && probs[e] > best_v {
-                            best_v = probs[e];
-                            best_e = e;
-                        }
-                    }
-                    used[best_e] = true;
-                    chosen.push((best_e, best_v));
-                    w_sum += best_v;
-                }
-                let inv = if *norm_topk && w_sum > 0.0 {
-                    1.0 / w_sum
-                } else {
-                    1.0
-                };
-                for (k, &(e, w)) in chosen.iter().enumerate() {
-                    topk_ids[r * top_k + k] = e as u32;
-                    topk_weights[r * top_k + k] = bf16_to_f64(f64_to_bf16(w * inv)) as f32;
-                }
-            }
+            let mut lb = u16_to_bytes(logits_bf16);
+            let mut ids_b = vec![0u8; rows * top_k * 4];
+            let mut w_b = vec![0u8; rows * top_k * 4];
+            run_f64_block_ir(
+                "laminar_moe_router_softmax_topk",
+                &mut [&mut lb, &mut ids_b, &mut w_b],
+                &[
+                    EvalScalar::U32(*rows as u32),
+                    EvalScalar::U32(*num_experts as u32),
+                    EvalScalar::U32(*top_k as u32),
+                    EvalScalar::U32(u32::from(*norm_topk)),
+                ],
+            );
             MoeRouterOutput {
-                topk_ids,
-                topk_weights,
+                topk_ids: bytes_to_u32(&ids_b),
+                topk_weights: bytes_to_f32(&w_b),
             }
         }
     }
@@ -540,8 +490,7 @@ pub fn ref_moe_bf16_w1_relu2(
 ///   and `routed_scaling_factor`.
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "Matches laminar_moe_router_group_topk exact ABI parameters and implements all 3 scoring modes plus grouped top-K."
+    reason = "Matches laminar_moe_router_group_topk exact ABI parameters."
 )]
 #[must_use]
 pub fn ref_moe_router_group_topk(
@@ -560,110 +509,24 @@ pub fn ref_moe_router_group_topk(
     if let Some(b) = bias {
         assert_eq!(b.len(), num_experts);
     }
-    let mut out_ids = vec![0u32; n_tokens * top_k];
-    let mut out_w = vec![0.0_f32; n_tokens * top_k];
-
-    for tok in 0..n_tokens {
-        let row = &logits[tok * num_experts..(tok + 1) * num_experts];
-        let mut scores = vec![0.0_f64; num_experts];
-        match scoring_mode {
-            0 => {
-                let max_v = row
-                    .iter()
-                    .copied()
-                    .map(f64::from)
-                    .fold(f64::NEG_INFINITY, f64::max);
-                let mut sum = 0.0_f64;
-                for (e, &lv) in row.iter().enumerate() {
-                    let ex = (f64::from(lv) - max_v).exp();
-                    scores[e] = ex;
-                    sum += ex;
-                }
-                let inv = 1.0 / (sum + 1e-20);
-                for s in &mut scores {
-                    *s *= inv;
-                }
-            }
-            1 => {
-                for (e, &lv) in row.iter().enumerate() {
-                    scores[e] = 1.0 / (1.0 + (-f64::from(lv)).exp());
-                }
-            }
-            _ => {
-                for (e, &lv) in row.iter().enumerate() {
-                    let x = f64::from(lv);
-                    let sp = if x > 20.0 { x } else { (1.0 + x.exp()).ln() };
-                    scores[e] = sp.max(0.0).sqrt();
-                }
-            }
-        }
-
-        let mut sel: Vec<f64> = scores
-            .iter()
-            .enumerate()
-            .map(|(e, &s)| s + bias.map_or(0.0, |b| f64::from(b[e])))
-            .collect();
-
-        if n_group > 1 && topk_group < n_group {
-            let gs = num_experts / n_group;
-            let mut grp_scores = vec![0.0_f64; n_group];
-            for g in 0..n_group {
-                let mut b1 = -1e30_f64;
-                let mut b2 = -1e30_f64;
-                for j in 0..gs {
-                    let v = sel[g * gs + j];
-                    if v > b1 {
-                        b2 = b1;
-                        b1 = v;
-                    } else if v > b2 {
-                        b2 = v;
-                    }
-                }
-                grp_scores[g] = if gs >= 2 { b1 + b2 } else { b1 };
-            }
-            let mut grp_ok = vec![false; n_group];
-            for _ in 0..topk_group {
-                let mut best_v = f64::NEG_INFINITY;
-                let mut best_g = 0usize;
-                for g in 0..n_group {
-                    if !grp_ok[g] && grp_scores[g] > best_v {
-                        best_v = grp_scores[g];
-                        best_g = g;
-                    }
-                }
-                grp_ok[best_g] = true;
-            }
-            for (e, sv) in sel.iter_mut().enumerate() {
-                if !grp_ok[e / gs] {
-                    *sv = -1e30_f64;
-                }
-            }
-        }
-
-        let mut w_sum = 0.0_f64;
-        let mut chosen_w = vec![0.0_f64; top_k];
-        for k in 0..top_k {
-            let mut best_v = f64::NEG_INFINITY;
-            let mut best_e = 0usize;
-            for (e, &sv) in sel.iter().enumerate() {
-                if sv > best_v {
-                    best_v = sv;
-                    best_e = e;
-                }
-            }
-            out_ids[tok * top_k + k] = best_e as u32;
-            chosen_w[k] = scores[best_e];
-            w_sum += scores[best_e];
-            sel[best_e] = -1e30_f64;
-        }
-        let scale = if renorm {
-            routed_scaling_factor / (w_sum + 1e-20)
-        } else {
-            routed_scaling_factor
-        };
-        for k in 0..top_k {
-            out_w[tok * top_k + k] = (chosen_w[k] * scale) as f32;
-        }
-    }
-    (out_ids, out_w)
+    let mut lb = f32_to_bytes(logits);
+    let mut bb = bias.map_or_else(|| vec![0u8; num_experts.max(1) * 4], f32_to_bytes);
+    let mut ids_b = vec![0u8; n_tokens * top_k * 4];
+    let mut w_b = vec![0u8; n_tokens * top_k * 4];
+    run_f64_block_ir(
+        "laminar_moe_router_group_topk",
+        &mut [&mut lb, &mut bb, &mut ids_b, &mut w_b],
+        &[
+            EvalScalar::U32(n_tokens as u32),
+            EvalScalar::U32(num_experts as u32),
+            EvalScalar::U32(top_k as u32),
+            EvalScalar::U32(n_group as u32),
+            EvalScalar::U32(topk_group as u32),
+            EvalScalar::U32(scoring_mode),
+            EvalScalar::U32(u32::from(bias.is_some())),
+            EvalScalar::U32(u32::from(renorm)),
+            EvalScalar::F64(routed_scaling_factor),
+        ],
+    );
+    (bytes_to_u32(&ids_b), bytes_to_f32(&w_b))
 }

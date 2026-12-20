@@ -364,3 +364,85 @@ pub(super) fn fwht256_in_place_f64(v: &mut [f64; 256]) {
         *x *= 0.0625;
     }
 }
+
+pub(super) fn u16_to_bytes(src: &[u16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.len() * 2);
+    for &v in src {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+pub(super) fn bytes_to_u16(src: &[u8]) -> Vec<u16> {
+    src.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .collect()
+}
+
+pub(super) fn copy_bytes_to_u16(src: &[u8], dst: &mut [u16]) {
+    for (d, &c) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
+        *d = u16::from_le_bytes(c);
+    }
+}
+
+pub(super) fn u32_to_bytes(src: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.len() * 4);
+    for &v in src {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+pub(super) fn bytes_to_u32(src: &[u8]) -> Vec<u32> {
+    src.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| u32::from_le_bytes(c))
+        .collect()
+}
+
+pub(super) fn i32_to_bytes(src: &[i32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.len() * 4);
+    for &v in src {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+pub(super) fn f32_to_bytes(src: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.len() * 4);
+    for &v in src {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+pub(super) fn bytes_to_f32(src: &[u8]) -> Vec<f32> {
+    src.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect()
+}
+
+pub(super) fn copy_bytes_to_f32(src: &[u8], dst: &mut [f32]) {
+    for (d, &c) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
+        *d = f32::from_le_bytes(c);
+    }
+}
+
+pub(super) fn run_f64_block_ir(
+    symbol: &str,
+    bufs: &mut [&mut [u8]],
+    scalars: &[crate::dsl::eval_block_ir::EvalScalar],
+) {
+    crate::dsl::eval_block_ir::eval_canonical_block_ir(
+        symbol,
+        bufs,
+        scalars,
+        crate::dsl::eval_block_ir::EvalPrecision::F64,
+    )
+    .unwrap_or_else(|e| panic!("eval_block_ir(F64) failed for `{symbol}`: {e}"));
+}

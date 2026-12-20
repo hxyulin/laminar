@@ -3,8 +3,8 @@
 use anyhow::ensure;
 
 use super::{
-    FP8_E4M3_LUT, RustCpuRuntime, RustCpuScalar, UE8M0_LUT, decode_bf16_row_to_f32, dot_bf16_f32,
-    dot_f32_nvfp4_row, read_bf16, read_f32, silu_f32, write_bf16, write_f32,
+    RustCpuRuntime, RustCpuScalar, decode_bf16_row_to_f32, dot_bf16_f32, dot_f32_nvfp4_row,
+    read_f32, silu_f32, write_bf16, write_f32,
 };
 
 impl RustCpuRuntime {
@@ -451,60 +451,6 @@ impl RustCpuRuntime {
                     }
                 },
             );
-        }
-        Ok(())
-    }
-
-    #[expect(
-        clippy::many_single_char_names,
-        reason = "Matches the matrix dimensions (m, n, k) and operands (x, w, y) of GEMM."
-    )]
-    pub(super) fn k_gemm_fp8_b32_ue8m0_bf16(
-        bufs: &mut [&mut [u8]],
-        scalars: &[RustCpuScalar],
-    ) -> anyhow::Result<()> {
-        ensure!(
-            bufs.len() >= 4 && scalars.len() >= 4,
-            "gemm_fp8_b32_ue8m0_bf16 ABI"
-        );
-        let m = scalars[0].as_usize();
-        let n = scalars[1].as_usize();
-        let k = scalars[2].as_usize();
-        let s_stride = scalars[3].as_usize();
-        if m == 0 || n == 0 || k == 0 {
-            return Ok(());
-        }
-        let (ins, outs) = bufs.split_at_mut(3);
-        let x: &[u8] = ins[0];
-        let w: &[u8] = ins[1];
-        let scale: &[u8] = ins[2];
-        let y: &mut [u8] = outs[0];
-        let n_blk_n = n.div_ceil(32);
-        let n_blk_k = k.div_ceil(32);
-        ensure!(
-            x.len() >= m * k * 2
-                && w.len() >= n * k
-                && s_stride >= n_blk_k
-                && scale.len() >= n_blk_n * s_stride
-                && y.len() >= m * n * 2,
-            "gemm_fp8_b32_ue8m0_bf16 buffer too small"
-        );
-        for row in 0..m {
-            for col in 0..n {
-                let s_row = (col >> 5) * s_stride;
-                let mut acc = 0.0_f32;
-                for bk in 0..n_blk_k {
-                    let sc = UE8M0_LUT[usize::from(scale[s_row + bk])];
-                    let k0 = bk << 5;
-                    let k1 = (k0 + 32).min(k);
-                    for kk in k0..k1 {
-                        let xv = read_bf16(x, row * k + kk);
-                        let wv = FP8_E4M3_LUT[usize::from(w[col * k + kk])];
-                        acc = (xv * wv).mul_add(sc, acc);
-                    }
-                }
-                write_bf16(y, row * n + col, acc);
-            }
         }
         Ok(())
     }

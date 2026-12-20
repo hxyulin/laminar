@@ -2,9 +2,7 @@
 
 use crate::dsl::tiled_gemm_ir::OutputFusion;
 
-use super::{
-    bf16_to_f64, dequant_nvfp4_block16, f64_to_bf16, fp8_e4m3_to_f64, silu_f64, ue8m0_to_f64,
-};
+use super::{bf16_to_f64, dequant_nvfp4_block16, f64_to_bf16, silu_f64};
 
 /// Input specification for [`ref_gemm_nvfp4_w4a16`] across all [`OutputFusion`] topologies.
 pub enum Nvfp4GemmInput<'a> {
@@ -258,19 +256,21 @@ pub fn ref_gemm_fp8_b32_ue8m0_bf16(
     k: usize,
     s_stride: usize,
 ) -> Vec<u16> {
-    let mut y = vec![0u16; m * n];
-    for row in 0..m {
-        for col in 0..n {
-            let mut acc = 0.0_f64;
-            for kk in 0..k {
-                let sc = ue8m0_to_f64(scale[(col / 32) * s_stride + (kk / 32)]);
-                let wv = fp8_e4m3_to_f64(w[col * k + kk]) * sc;
-                acc += bf16_to_f64(x[row * k + kk]) * wv;
-            }
-            y[row * n + col] = f64_to_bf16(acc);
-        }
-    }
-    y
+    let mut xb = super::u16_to_bytes(x);
+    let mut wb = w.to_vec();
+    let mut sb = scale.to_vec();
+    let mut yb = vec![0u8; m * n * 2];
+    super::run_f64_block_ir(
+        "laminar_gemm_fp8_b32_ue8m0_bf16",
+        &mut [&mut xb, &mut wb, &mut sb, &mut yb],
+        &[
+            crate::dsl::eval_block_ir::EvalScalar::U32(m as u32),
+            crate::dsl::eval_block_ir::EvalScalar::U32(n as u32),
+            crate::dsl::eval_block_ir::EvalScalar::U32(k as u32),
+            crate::dsl::eval_block_ir::EvalScalar::U32(s_stride as u32),
+        ],
+    );
+    super::bytes_to_u16(&yb)
 }
 
 /// FP64 reference oracle for `laminar_gemv_int8_rowwise_f32`.

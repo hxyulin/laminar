@@ -1,8 +1,10 @@
 //! Dynamic activation quantizers and NVFP4-to-AbsVQ re-quantization `f64` reference oracles.
 
+use crate::dsl::eval_block_ir::EvalScalar;
+
 use super::{
-    bf16_to_f64, dequant_nvfp4_block16, f16_to_f64, f64_to_f16, f64_to_fp4_e2m1, f64_to_fp8_e4m3,
-    fp4_e2m1_to_f64, fp8_e4m3_to_f64, fwht256_in_place_f64,
+    bytes_to_f32, dequant_nvfp4_block16, f16_to_f64, f64_to_f16, fwht256_in_place_f64,
+    run_f64_block_ir, u16_to_bytes,
 };
 
 /// Output bundle of [`ref_quant_act_nvfp4`].
@@ -21,80 +23,19 @@ pub struct QuantActNvfp4Ref {
 pub fn ref_quant_act_nvfp4(x: &[u16], m: usize, k: usize) -> QuantActNvfp4Ref {
     assert_eq!(x.len(), m * k);
     assert!(k.is_multiple_of(16), "NVFP4 k must be multiple of 16");
-    let half_k = k / 2;
-    let n_blk = k / 16;
-    let mut x_u8 = vec![0u8; m * half_k];
-    let mut x_sc = vec![0u8; m * n_blk];
-    let mut x_outer = vec![0.0_f32; m];
-
-    let eval_cand = |blk: &[f64; 16], sc: f64, inv: f64, outer: f64| -> (f64, [u8; 8]) {
-        let mut err = 0.0_f64;
-        let mut packed = [0u8; 8];
-        for i in 0..8 {
-            let n0 = f64_to_fp4_e2m1(blk[2 * i] * inv);
-            let n1 = f64_to_fp4_e2m1(blk[2 * i + 1] * inv);
-            packed[i] = n0 | (n1 << 4);
-            let d0 = fp4_e2m1_to_f64(n0) * sc * outer - blk[2 * i];
-            let d1 = fp4_e2m1_to_f64(n1) * sc * outer - blk[2 * i + 1];
-            err += d0 * d0 + d1 * d1;
-        }
-        (err, packed)
-    };
-
-    for r in 0..m {
-        let xr = &x[r * k..(r + 1) * k];
-        let row_amax = xr
-            .iter()
-            .map(|&b| bf16_to_f64(b).abs())
-            .fold(0.0_f64, f64::max);
-        let encoder = if row_amax > 0.0 {
-            (1536.0 / row_amax).min(f64::from(f32::MAX))
-        } else {
-            f64::from(f32::MAX)
-        };
-        let decoder = 1.0 / encoder;
-        let outer = row_amax / 1536.0;
-        x_outer[r] = outer as f32;
-        let enc6 = encoder / 6.0;
-        let enc4 = encoder / 4.0;
-
-        for b in 0..n_blk {
-            let mut blk = [0.0_f64; 16];
-            let mut bmax = 0.0_f64;
-            for j in 0..16 {
-                let v = bf16_to_f64(xr[b * 16 + j]);
-                blk[j] = v;
-                bmax = bmax.max(v.abs());
-            }
-            let sc6_bits = f64_to_fp8_e4m3((bmax * enc6).min(448.0));
-            let sc4_bits = f64_to_fp8_e4m3((bmax * enc4).min(448.0));
-            let sc6 = fp8_e4m3_to_f64(sc6_bits);
-            let sc4 = fp8_e4m3_to_f64(sc4_bits);
-            let inv6 = if sc6 * decoder > 0.0 {
-                (1.0 / (sc6 * decoder)).min(f64::from(f32::MAX))
-            } else {
-                f64::from(f32::MAX)
-            };
-            let inv4 = if sc4 * decoder > 0.0 {
-                (1.0 / (sc4 * decoder)).min(f64::from(f32::MAX))
-            } else {
-                f64::from(f32::MAX)
-            };
-            let (e6, p6) = eval_cand(&blk, sc6, inv6, outer);
-            let (e4, p4) = eval_cand(&blk, sc4, inv4, outer);
-            let use4 = e4 < e6;
-            x_sc[r * n_blk + b] = if use4 { sc4_bits } else { sc6_bits };
-            x_u8[r * half_k + b * 8..r * half_k + (b + 1) * 8].copy_from_slice(if use4 {
-                &p4
-            } else {
-                &p6
-            });
-        }
-    }
+    let mut xb = u16_to_bytes(x);
+    let mut x_u8 = vec![0u8; m * (k / 2)];
+    let mut x_sc = vec![0u8; m * (k / 16)];
+    let mut x_outer_b = vec![0u8; m * 4];
+    run_f64_block_ir(
+        "laminar_quant_act_nvfp4",
+        &mut [&mut xb, &mut x_u8, &mut x_sc, &mut x_outer_b],
+        &[EvalScalar::U32(m as u32), EvalScalar::U32(k as u32)],
+    );
     QuantActNvfp4Ref {
         x_u8,
         x_sc,
-        x_outer,
+        x_outer: bytes_to_f32(&x_outer_b),
     }
 }
 
@@ -111,52 +52,32 @@ pub struct QuantActFp8Ref {
 #[must_use]
 pub fn ref_quant_act_fp8_e4m3(x: &[u16], m: usize, k: usize) -> QuantActFp8Ref {
     assert_eq!(x.len(), m * k);
+    let mut xb = u16_to_bytes(x);
     let mut x_fp8 = vec![0u8; m * k];
-    let mut x_scale = vec![0.0_f32; m];
-    for r in 0..m {
-        let xr = &x[r * k..(r + 1) * k];
-        let amax = xr
-            .iter()
-            .map(|&b| bf16_to_f64(b).abs())
-            .fold(0.0_f64, f64::max);
-        let scale = (amax / 240.0).max(1e-12);
-        x_scale[r] = scale as f32;
-        let inv = 1.0 / scale;
-        for c in 0..k {
-            x_fp8[r * k + c] = f64_to_fp8_e4m3(bf16_to_f64(xr[c]) * inv);
-        }
+    let mut x_scale_b = vec![0u8; m * 4];
+    run_f64_block_ir(
+        "laminar_quant_act_fp8_e4m3",
+        &mut [&mut xb, &mut x_fp8, &mut x_scale_b],
+        &[EvalScalar::U32(m as u32), EvalScalar::U32(k as u32)],
+    );
+    QuantActFp8Ref {
+        x_fp8,
+        x_scale: bytes_to_f32(&x_scale_b),
     }
-    QuantActFp8Ref { x_fp8, x_scale }
 }
 
 /// FP64 reference oracle for `laminar_quant_pack_nvfp4_b16_bf16`.
 /// Returns `(dst_q[n_rows * dim / 2], dst_s[n_rows * dim / 16])`.
 #[must_use]
 pub fn ref_quant_pack_nvfp4_b16_bf16(src: &[u16], n_rows: usize, dim: usize) -> (Vec<u8>, Vec<u8>) {
-    let n_blk = dim / 16;
-    let half_d = dim / 2;
-    let mut dst_q = vec![0u8; n_rows * half_d];
-    let mut dst_s = vec![0u8; n_rows * n_blk];
-    for r in 0..n_rows {
-        for b in 0..n_blk {
-            let mut blk = [0.0_f64; 16];
-            let mut amax = 0.011_718_75_f64; // 6 * 2^-9
-            for j in 0..16 {
-                let v = bf16_to_f64(src[r * dim + b * 16 + j]);
-                blk[j] = v;
-                amax = amax.max(v.abs());
-            }
-            let sc_u8 = f64_to_fp8_e4m3((amax / 6.0).min(448.0));
-            dst_s[r * n_blk + b] = sc_u8;
-            let sc = fp8_e4m3_to_f64(sc_u8);
-            let inv = if sc > 0.0 { 1.0 / sc } else { 0.0 };
-            for j in 0..8 {
-                let q0 = f64_to_fp4_e2m1(blk[2 * j] * inv);
-                let q1 = f64_to_fp4_e2m1(blk[2 * j + 1] * inv);
-                dst_q[r * half_d + b * 8 + j] = (q0 & 0xF) | ((q1 & 0xF) << 4);
-            }
-        }
-    }
+    let mut src_b = u16_to_bytes(src);
+    let mut dst_q = vec![0u8; n_rows * (dim / 2)];
+    let mut dst_s = vec![0u8; n_rows * (dim / 16)];
+    run_f64_block_ir(
+        "laminar_quant_pack_nvfp4_b16_bf16",
+        &mut [&mut src_b, &mut dst_q, &mut dst_s],
+        &[EvalScalar::U32(n_rows as u32), EvalScalar::U32(dim as u32)],
+    );
     (dst_q, dst_s)
 }
 

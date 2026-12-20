@@ -35,7 +35,6 @@ mod tests;
 
 use simd::{
     axpy_f32_bf16, axpy_f32_nvfp4, dot_bf16_f32, dot_f32, dot_f32_mxfp4_row, dot_f32_nvfp4_row,
-    sum_sq_bf16,
 };
 
 /// All 95 canonical kernels natively accelerated by [`RustCpuRuntime`].
@@ -408,12 +407,6 @@ pub(super) fn write_u32(bytes: &mut [u8], idx: usize, val: u32) {
 }
 
 #[inline]
-pub(super) fn read_i32(bytes: &[u8], idx: usize) -> i32 {
-    let off = idx * 4;
-    i32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
-}
-
-#[inline]
 pub(super) fn write_i32(bytes: &mut [u8], idx: usize, val: i32) {
     let off = idx * 4;
     let le = val.to_le_bytes();
@@ -594,21 +587,23 @@ impl RustCpuRuntime {
         bufs: &mut [&mut [u8]],
         scalars: &[RustCpuScalar],
     ) -> anyhow::Result<()> {
+        if laminar_core::dsl::canonical_compiled_block_kernel(symbol).is_some() {
+            let eval_scalars: Vec<laminar_core::dsl::EvalScalar> = scalars
+                .iter()
+                .map(|&s| match s {
+                    RustCpuScalar::U32(v) => laminar_core::dsl::EvalScalar::U32(v),
+                    RustCpuScalar::F32(v) => laminar_core::dsl::EvalScalar::F32(v),
+                })
+                .collect();
+            return laminar_core::dsl::eval_canonical_block_ir(
+                symbol,
+                bufs,
+                &eval_scalars,
+                laminar_core::dsl::EvalPrecision::F32,
+            );
+        }
         match symbol {
-            // --- Group 1: Norm / Elementwise / Utility (8) ---
-            "laminar_rmsnorm_bf16" => self.k_rmsnorm_bf16(bufs, scalars),
-            "laminar_post_norm_add_rmsnorm_bf16" => {
-                self.k_post_norm_add_rmsnorm_bf16(bufs, scalars)
-            }
-            "laminar_swiglu_bf16" => self.k_swiglu_bf16(bufs, scalars),
-            "laminar_relu2_bf16" => self.k_relu2_bf16(bufs, scalars),
-            "laminar_add_inplace_bf16" => self.k_add_inplace_bf16(bufs, scalars),
-            "laminar_embed_nvfp4_bf16" => self.k_embed_nvfp4_bf16(bufs, scalars),
-            "laminar_argmax_f32" => self.k_argmax_f32(bufs, scalars),
-            "laminar_quant_act_nvfp4" => Self::k_quant_act_nvfp4(bufs, scalars),
-            "laminar_quant_act_fp8_e4m3" => self.k_quant_act_fp8_e4m3(bufs, scalars),
-
-            // --- Group 2: NVFP4 W4A16 & Dense BF16 GEMV/GEMM (12) ---
+            // --- NVFP4 W4A16 & Dense BF16 GEMV/GEMM (11) ---
             "laminar_gemv_nvfp4_bf16" => self.k_gemv_nvfp4_bf16(bufs, scalars),
             "laminar_gemv_nvfp4_qkvg_bf16" => self.k_gemv_nvfp4_qkvg_bf16(bufs, scalars),
             "laminar_gemv_nvfp4_gate_up_swiglu_bf16" => {
@@ -625,19 +620,10 @@ impl RustCpuRuntime {
                 self.k_gemm_nvfp4_gate_up_swiglu_bf16(bufs, scalars)
             }
             "laminar_lm_head_nvfp4_f32" => self.k_lm_head_nvfp4_f32(bufs, scalars),
-            "laminar_gemm_bf16" | "laminar_gemm_bf16_small_n" => self.k_gemm_bf16(bufs, scalars),
+            "laminar_gemm_bf16" => self.k_gemm_bf16(bufs, scalars),
+            "laminar_gemv_int8_rowwise_f32" => Self::k_gemv_int8_rowwise_f32(bufs, scalars),
 
-            // --- Group 3: Attention (11) ---
-            "laminar_qk_norm_rope_kv_append_bf16" => {
-                Self::k_qk_norm_rope_kv_append_bf16(bufs, scalars)
-            }
-            "laminar_qk_norm_rope_kv_append_bf16_batched" => {
-                Self::k_qk_norm_rope_kv_append_bf16_batched(bufs, scalars)
-            }
-            "laminar_qk_norm_kv_append_nvfp4" => Self::k_qk_norm_kv_append_nvfp4(bufs, scalars),
-            "laminar_qk_norm_kv_append_nvfp4_batched" => {
-                Self::k_qk_norm_kv_append_nvfp4_batched(bufs, scalars)
-            }
+            // --- GQA Attention (6) ---
             "laminar_gqa_attn_bf16" => self.k_gqa_attn_bf16(bufs, scalars),
             "laminar_gqa_attn_bf16_batched" => self.k_gqa_attn_bf16_batched(bufs, scalars),
             "laminar_gqa_attn_bf16_splitk" => self.k_gqa_attn_bf16_splitk(bufs, scalars),
@@ -648,13 +634,8 @@ impl RustCpuRuntime {
             "laminar_gqa_attn_nvfp4_splitk_batched" => {
                 self.k_gqa_attn_nvfp4_splitk_batched(bufs, scalars)
             }
-            "laminar_gqa_attn_splitk_reduce" => self.k_gqa_attn_splitk_reduce(bufs, scalars),
 
-            // --- Group 4: MoE (9) ---
-            "laminar_moe_router_sigmoid_bias_topk" => {
-                self.k_moe_router_sigmoid_bias_topk(bufs, scalars)
-            }
-            "laminar_moe_router_softmax_topk" => self.k_moe_router_softmax_topk(bufs, scalars),
+            // --- MoE Routed Experts (9) ---
             "laminar_moe_mxfp4_w1_act" => self.k_moe_mxfp4_w1_act(bufs, scalars),
             "laminar_moe_mxfp4_w2_combine" => self.k_moe_mxfp4_w2_combine(bufs, scalars),
             "laminar_moe_nvfp4_w1_act" => self.k_moe_nvfp4_w1_act(bufs, scalars),
@@ -665,51 +646,28 @@ impl RustCpuRuntime {
             "laminar_moe_bf16_w1_relu2" => self.k_moe_bf16_w1_relu2(bufs, scalars),
             "laminar_moe_nvfp4_w1_relu2" => self.k_moe_nvfp4_w1_relu2(bufs, scalars),
 
-            // --- Group 5: Mamba-2 SSM (3) ---
+            // --- Mamba-2 SSM & TopK (4) ---
             "laminar_mamba2_conv1d_silu" => self.k_mamba2_conv1d_silu(bufs, scalars),
             "laminar_mamba2_ssd_scan" => self.k_mamba2_ssd_scan(bufs, scalars),
             "laminar_mamba_rmsnorm_gated_bf16" => self.k_mamba_rmsnorm_gated_bf16(bufs, scalars),
+            "laminar_topk_f32_i32" => Self::k_topk_f32_i32(bufs, scalars),
 
-            // --- Group 6: Frontier Generic Ops (10) ---
-            "laminar_layernorm_bf16" => self.k_layernorm_bf16(bufs, scalars),
-            "laminar_add_bias_bf16" => self.k_add_bias_bf16(bufs, scalars),
-            "laminar_clipped_swiglu_bf16" => Self::k_clipped_swiglu_bf16(bufs, scalars),
-            "laminar_situ_bf16" => Self::k_situ_bf16(bufs, scalars),
-            "laminar_moe_router_group_topk" => Self::k_moe_router_group_topk(bufs, scalars),
-            "laminar_attn_res_mix_bf16" => Self::k_attn_res_mix_bf16(bufs, scalars),
-            "laminar_mhc_mix_bf16" => Self::k_mhc_mix_bf16(bufs, scalars),
-            "laminar_conv1d_short_bf16" => Self::k_conv1d_short_bf16(bufs, scalars),
-            "laminar_delta_rule_step_bf16" => Self::k_delta_rule_step_bf16(bufs, scalars),
-            "laminar_gqa_attn_sink_bf16" => Self::k_gqa_attn_sink_bf16(bufs, scalars),
-
-            // --- Group 7: Frontier Extended + AbsVQ/MXFP4/NVFP4-PE SwiGLU MoE (15) ---
-            "laminar_mhc_sinkhorn_f32" => Self::k_mhc_sinkhorn_f32(bufs, scalars),
-            "laminar_mhc_pre_bf16" => Self::k_mhc_pre_bf16(bufs, scalars),
-            "laminar_mhc_post_bf16" => Self::k_mhc_post_bf16(bufs, scalars),
-            "laminar_gated_stream_inject_bf16" => Self::k_gated_stream_inject_bf16(bufs, scalars),
-            "laminar_rope_interleaved_partial_bf16" => {
-                Self::k_rope_interleaved_partial_bf16(bufs, scalars)
-            }
-            "laminar_sparse_kv_attn_sink_bf16" => Self::k_sparse_kv_attn_sink_bf16(bufs, scalars),
-            "laminar_indexer_score_bf16" => Self::k_indexer_score_bf16(bufs, scalars),
-            "laminar_gemm_fp8_b32_ue8m0_bf16" => Self::k_gemm_fp8_b32_ue8m0_bf16(bufs, scalars),
+            // --- AbsVQ / MXFP4 / NVFP4-PE SwiGLU & CSR MoE + Quantizers (23) ---
             "laminar_fwht256_bf16_to_f32" => Self::k_fwht256_bf16_to_f32(bufs, scalars),
+            "laminar_fwht256_bf16" => Self::k_fwht256_bf16(bufs, scalars),
             "laminar_moe_absvq4d256_gate_up_swiglu" => {
                 Self::k_moe_absvq4d256_gate_up_swiglu(bufs, scalars)
             }
             "laminar_moe_absvq4d256_w2_combine" => Self::k_moe_absvq4d256_w2_combine(bufs, scalars),
             "laminar_moe_absvq4096_w2_combine" => Self::k_moe_absvq4096_w2_combine(bufs, scalars),
+            "laminar_moe_absvq4096_gate_up_swiglu" => {
+                Self::k_moe_absvq4096_gate_up_swiglu(bufs, scalars)
+            }
             "laminar_moe_mxfp4_gate_up_swiglu" => Self::k_moe_mxfp4_gate_up_swiglu(bufs, scalars),
             "laminar_moe_nvfp4_pe_gate_up_swiglu" => {
                 Self::k_moe_nvfp4_pe_gate_up_swiglu(bufs, scalars)
             }
             "laminar_moe_nvfp4_pe_w2_combine" => Self::k_moe_nvfp4_pe_w2_combine(bufs, scalars),
-
-            // --- Group 8: Track A/B CSR MoE, AbsVQ-4096 Gate+Up, TopK, NVFP4 Sparse KV, INT8 GEMV & GPU AbsVQ Quantizers (17) ---
-            "laminar_fwht256_bf16" => Self::k_fwht256_bf16(bufs, scalars),
-            "laminar_moe_absvq4096_gate_up_swiglu" => {
-                Self::k_moe_absvq4096_gate_up_swiglu(bufs, scalars)
-            }
             "laminar_moe_csr_group_u32" => Self::k_moe_csr_group_u32(bufs, scalars),
             "laminar_moe_nvfp4_pe_gate_up_swiglu_csr" => {
                 Self::k_moe_nvfp4_pe_gate_up_swiglu_csr(bufs, scalars)
@@ -757,24 +715,13 @@ impl RustCpuRuntime {
             "laminar_moe_absvq8d16_w2_combine_csr" => {
                 Self::k_moe_absvq8d_small_w2_combine_csr(bufs, scalars, true)
             }
-            "laminar_topk_f32_i32" => Self::k_topk_f32_i32(bufs, scalars),
-            "laminar_sparse_kv_attn_sink_nvfp4" => Self::k_sparse_kv_attn_sink_nvfp4(bufs, scalars),
-            "laminar_quant_pack_nvfp4_b16_bf16" => Self::k_quant_pack_nvfp4_b16_bf16(bufs, scalars),
-            "laminar_gemv_int8_rowwise_f32" => Self::k_gemv_int8_rowwise_f32(bufs, scalars),
             "laminar_quant_nvfp4_to_absvq4d256" => Self::k_quant_nvfp4_to_absvq4d256(bufs, scalars),
             "laminar_quant_nvfp4_to_absvq4096" => Self::k_quant_nvfp4_to_absvq4096(bufs, scalars),
             "laminar_quant_nvfp4_to_absvq8d256" => Self::k_quant_nvfp4_to_absvq8d256(bufs, scalars),
             "laminar_quant_nvfp4_to_absvq8d16" => Self::k_quant_nvfp4_to_absvq8d16(bufs, scalars),
 
-            // --- Group 5: DFlash-2 (7) ---
-            "laminar_dflash_qk_norm_rope_kv_append" => {
-                Self::k_dflash_qk_norm_rope_kv_append(bufs, scalars)
-            }
-            "laminar_dflash_conv_apply" => self.k_dflash_conv_apply(bufs, scalars),
+            // --- DFlash-2 (2) ---
             "laminar_dflash_attn_bf16" => self.k_dflash_attn_bf16(bufs, scalars),
-            "laminar_dflash_topk_vocab" => self.k_dflash_topk_vocab(bufs, scalars),
-            "laminar_dflash_selector_score" => self.k_dflash_selector_score(bufs, scalars),
-            "laminar_dflash_pack_taps" => self.k_dflash_pack_taps(bufs, scalars),
             "laminar_sample_topkp_dflash_f32" => Self::k_sample_topkp_dflash_f32(bufs, scalars),
 
             other => bail!("unsupported Rust CPU kernel symbol `{other}`"),

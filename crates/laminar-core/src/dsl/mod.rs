@@ -9,6 +9,7 @@
 
 pub mod abi;
 pub mod attention_ir;
+pub mod block_dsl;
 pub mod block_ir;
 pub mod block_passes;
 pub mod builder;
@@ -24,6 +25,7 @@ pub mod emit_block_keel;
 pub mod emit_block_metal;
 pub mod emit_block_vulkan;
 pub mod epilogue;
+pub mod eval_block_ir;
 pub mod ext;
 pub mod lower_attention_cuda;
 pub mod lower_attention_metal;
@@ -120,6 +122,11 @@ pub use emit_block_keel::{emit_block_kernel_keel, emit_keel_ir};
 pub use emit_block_metal::emit_block_kernel_metal;
 pub use emit_block_vulkan::emit_block_kernel_vulkan;
 pub use epilogue::{EpilogueContext, EpilogueOp, EpilogueRequirements};
+pub use eval_block_ir::{
+    CompiledBlockKernel, EvalPrecision, EvalScalar, canonical_block_launch,
+    canonical_compiled_block_kernel, eval_block_ir, eval_canonical_block_ir,
+    eval_compiled_block_ir,
+};
 pub use ext::{CustomKernelOp, InlineTarget, PdlMode, SourceLoc};
 pub use lower_cpu::emit_cpu_bundle;
 pub use lower_cuda::emit_cuda_bundle;

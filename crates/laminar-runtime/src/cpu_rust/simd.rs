@@ -39,18 +39,6 @@ fn dot_bf16_f32_scalar(a_bf16: &[u8], b_f32: &[f32]) -> f32 {
 
 #[cfg(any(miri, kani, not(target_arch = "aarch64")))]
 #[inline]
-fn sum_sq_bf16_scalar(x_bf16: &[u8], n: usize) -> f32 {
-    assert!(x_bf16.len() >= n * 2);
-    let mut ss = 0.0_f32;
-    for i in 0..n {
-        let v = read_bf16(x_bf16, i);
-        ss += v * v;
-    }
-    ss
-}
-
-#[cfg(any(miri, kani, not(target_arch = "aarch64")))]
-#[inline]
 fn dot_f32_nvfp4_row_scalar(x_f32: &[f32], w_u8: &[u8], sc_u8: &[u8]) -> f32 {
     let k = x_f32.len();
     let n_blk = k / 16;
@@ -204,50 +192,6 @@ fn dot_bf16_f32_neon(a_bf16: &[u8], b_f32: &[f32]) -> f32 {
         i += 1;
     }
     sum
-}
-
-#[cfg(all(target_arch = "aarch64", not(any(miri, kani))))]
-#[inline]
-fn sum_sq_bf16_neon(x_bf16: &[u8], n: usize) -> f32 {
-    use std::arch::aarch64::{
-        vaddq_f32, vaddvq_f32, vdupq_n_f32, vfmaq_f32, vld1_u8, vreinterpret_u16_u8,
-        vreinterpretq_f32_u32, vshll_n_u16,
-    };
-    assert!(x_bf16.len() >= n * 2);
-    let mut acc0 = unsafe { vdupq_n_f32(0.0) };
-    let mut acc1 = unsafe { vdupq_n_f32(0.0) };
-    let mut i = 0usize;
-    while i + 8 <= n {
-        // SAFETY: `i + 8 <= n` and `x_bf16.len() >= 2*n`.
-        unsafe {
-            let a0 = vreinterpretq_f32_u32(vshll_n_u16::<16>(vreinterpret_u16_u8(vld1_u8(
-                x_bf16.as_ptr().add(i * 2),
-            ))));
-            let a1 = vreinterpretq_f32_u32(vshll_n_u16::<16>(vreinterpret_u16_u8(vld1_u8(
-                x_bf16.as_ptr().add((i + 4) * 2),
-            ))));
-            acc0 = vfmaq_f32(acc0, a0, a0);
-            acc1 = vfmaq_f32(acc1, a1, a1);
-        }
-        i += 8;
-    }
-    while i + 4 <= n {
-        // SAFETY: `i + 4 <= n` and `x_bf16.len() >= 2*n`.
-        unsafe {
-            let a0 = vreinterpretq_f32_u32(vshll_n_u16::<16>(vreinterpret_u16_u8(vld1_u8(
-                x_bf16.as_ptr().add(i * 2),
-            ))));
-            acc0 = vfmaq_f32(acc0, a0, a0);
-        }
-        i += 4;
-    }
-    let mut ss = unsafe { vaddvq_f32(vaddq_f32(acc0, acc1)) };
-    while i < n {
-        let v = read_bf16(x_bf16, i);
-        ss += v * v;
-        i += 1;
-    }
-    ss
 }
 
 #[cfg(all(target_arch = "aarch64", not(any(miri, kani))))]
@@ -640,18 +584,6 @@ pub(super) fn dot_bf16_f32(a_bf16: &[u8], b_f32: &[f32]) -> f32 {
     #[cfg(any(miri, kani, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
     {
         dot_bf16_f32_scalar(a_bf16, b_f32)
-    }
-}
-
-#[inline]
-pub(super) fn sum_sq_bf16(x_bf16: &[u8], n: usize) -> f32 {
-    #[cfg(all(target_arch = "aarch64", not(any(miri, kani))))]
-    {
-        sum_sq_bf16_neon(x_bf16, n)
-    }
-    #[cfg(any(miri, kani, not(target_arch = "aarch64")))]
-    {
-        sum_sq_bf16_scalar(x_bf16, n)
     }
 }
 

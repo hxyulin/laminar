@@ -1,10 +1,11 @@
 //! Normalization, elementwise, residual/mHC, Conv1D, GDN/Mamba-2 scan, and top-k `f64` reference oracles.
 
-use crate::dsl::{spec::QuantEncoding, tile_ir::NormWeightMode};
+use crate::dsl::{eval_block_ir::EvalScalar, spec::QuantEncoding, tile_ir::NormWeightMode};
 
 use super::{
-    bf16_to_f64, dequant_nvfp4_block16, f16_to_f64, f64_to_bf16, f64_to_f16, f64_to_fp8_e4m3,
-    fp8_e4m3_to_f64, silu_f64, softplus_f64,
+    bf16_to_f64, bytes_to_f32, bytes_to_u16, bytes_to_u32, copy_bytes_to_f32, copy_bytes_to_u16,
+    f16_to_f64, f32_to_bytes, f64_to_bf16, f64_to_f16, f64_to_fp8_e4m3, fp8_e4m3_to_f64,
+    run_f64_block_ir, silu_f64, softplus_f64, u16_to_bytes, u32_to_bytes,
 };
 
 /// Pure `f64` reference for `laminar_rmsnorm_bf16` across all [`NormWeightMode`] variants:
@@ -25,6 +26,22 @@ pub fn ref_rmsnorm_bf16(
     if !matches!(mode, NormWeightMode::Weightless) {
         assert_eq!(w.map(<[u16]>::len), Some(dim));
     }
+    if matches!(mode, NormWeightMode::Standard | NormWeightMode::OnePlusW) {
+        let mut xb = u16_to_bytes(x);
+        let mut wb = u16_to_bytes(w.expect("weight required"));
+        let mut yb = vec![0u8; rows * dim * 2];
+        run_f64_block_ir(
+            "laminar_rmsnorm_bf16",
+            &mut [&mut xb, &mut wb, &mut yb],
+            &[
+                EvalScalar::F64(eps),
+                EvalScalar::U32(dim as u32),
+                EvalScalar::U32(rows as u32),
+                EvalScalar::U32(u32::from(mode == NormWeightMode::OnePlusW)),
+            ],
+        );
+        return bytes_to_u16(&yb);
+    }
     let mut y = vec![0u16; rows * dim];
     for r in 0..rows {
         let row_x = &x[r * dim..(r + 1) * dim];
@@ -44,12 +61,10 @@ pub fn ref_rmsnorm_bf16(
         let inv = 1.0 / (ss / (dim as f64) + eps).sqrt();
         for c in 0..dim {
             let v = (bf16_to_f64(row_x[c]) - mean) * inv;
-            let scaled = match mode {
-                NormWeightMode::Standard | NormWeightMode::Centered => {
-                    v * bf16_to_f64(w.expect("weight required")[c])
-                }
-                NormWeightMode::OnePlusW => v * (1.0 + bf16_to_f64(w.expect("weight required")[c])),
-                NormWeightMode::Weightless => v,
+            let scaled = if mode == NormWeightMode::Centered {
+                v * bf16_to_f64(w.expect("weight required")[c])
+            } else {
+                v
             };
             row_y[c] = f64_to_bf16(scaled);
         }
@@ -81,69 +96,69 @@ pub fn ref_post_norm_add_rmsnorm_bf16(
     assert_eq!(sub_out.len(), rows * dim);
     assert_eq!(w_post.len(), dim);
     assert_eq!(w_next.len(), dim);
-
-    let post = ref_rmsnorm_bf16(
-        sub_out,
-        Some(w_post),
-        rows,
-        dim,
-        post_eps,
-        NormWeightMode::OnePlusW,
+    let mut rb = u16_to_bytes(residual);
+    let mut sb = u16_to_bytes(sub_out);
+    let mut wpb = u16_to_bytes(w_post);
+    let mut wnb = u16_to_bytes(w_next);
+    let mut ob = vec![0u8; rows * dim * 2];
+    run_f64_block_ir(
+        "laminar_post_norm_add_rmsnorm_bf16",
+        &mut [&mut rb, &mut sb, &mut wpb, &mut wnb, &mut ob],
+        &[
+            EvalScalar::F64(post_eps),
+            EvalScalar::F64(next_eps),
+            EvalScalar::U32(dim as u32),
+            EvalScalar::U32(rows as u32),
+            EvalScalar::U32(u32::from(do_next)),
+        ],
     );
-    for (r, &p) in residual.iter_mut().zip(&post) {
-        *r = f64_to_bf16(bf16_to_f64(*r) + bf16_to_f64(p));
-    }
-    if do_next {
-        ref_rmsnorm_bf16(
-            residual,
-            Some(w_next),
-            rows,
-            dim,
-            next_eps,
-            NormWeightMode::OnePlusW,
-        )
-    } else {
-        vec![0u16; rows * dim]
-    }
+    copy_bytes_to_u16(&rb, residual);
+    bytes_to_u16(&ob)
 }
 
 /// Pure `f64` reference for `laminar_swiglu_bf16`: `y[i] = bf16(silu(gate[i]) * up[i])`.
 #[must_use]
 pub fn ref_swiglu_bf16(gate: &[u16], up: &[u16]) -> Vec<u16> {
     assert_eq!(gate.len(), up.len());
-    gate.iter()
-        .zip(up)
-        .map(|(&g, &u)| f64_to_bf16(silu_f64(bf16_to_f64(g)) * bf16_to_f64(u)))
-        .collect()
+    let mut gb = u16_to_bytes(gate);
+    let mut ub = u16_to_bytes(up);
+    let mut ob = vec![0u8; gate.len() * 2];
+    run_f64_block_ir(
+        "laminar_swiglu_bf16",
+        &mut [&mut gb, &mut ub, &mut ob],
+        &[EvalScalar::U32(gate.len() as u32)],
+    );
+    bytes_to_u16(&ob)
 }
 
 /// Pure `f64` reference for `laminar_add_inplace_bf16`: `a[i] = bf16(a[i] + b[i])`.
 pub fn ref_add_inplace_bf16(a: &mut [u16], b: &[u16]) {
     assert_eq!(a.len(), b.len());
-    for (av, &bv) in a.iter_mut().zip(b) {
-        *av = f64_to_bf16(bf16_to_f64(*av) + bf16_to_f64(bv));
-    }
+    let mut ab = u16_to_bytes(a);
+    let mut bb = u16_to_bytes(b);
+    run_f64_block_ir(
+        "laminar_add_inplace_bf16",
+        &mut [&mut ab, &mut bb],
+        &[EvalScalar::U32(a.len() as u32)],
+    );
+    copy_bytes_to_u16(&ab, a);
 }
 
 /// Pure `f64` reference for `laminar_argmax_f32` with deterministic lowest-index tie breaking.
 #[must_use]
 pub fn ref_argmax_f32(logits: &[f32], n_rows: usize, vocab: usize) -> Vec<u32> {
     assert_eq!(logits.len(), n_rows * vocab);
-    let mut out = vec![0u32; n_rows];
-    for r in 0..n_rows {
-        let row = &logits[r * vocab..(r + 1) * vocab];
-        let mut best_v = f64::NEG_INFINITY;
-        let mut best_i = 0u32;
-        for (i, &v) in row.iter().enumerate() {
-            let vf = f64::from(v);
-            if vf > best_v || (vf.to_bits() == best_v.to_bits() && (i as u32) < best_i) {
-                best_v = vf;
-                best_i = i as u32;
-            }
-        }
-        out[r] = best_i;
-    }
-    out
+    let mut lb = f32_to_bytes(logits);
+    let mut ob = vec![0u8; n_rows * 4];
+    run_f64_block_ir(
+        "laminar_argmax_f32",
+        &mut [&mut lb, &mut ob],
+        &[
+            EvalScalar::U32(n_rows as u32),
+            EvalScalar::U32(vocab as u32),
+        ],
+    );
+    bytes_to_u32(&ob)
 }
 
 /// Pure `f64` reference for `laminar_embed_nvfp4_bf16` (NVFP4 embedding table lookup with
@@ -159,33 +174,22 @@ pub fn ref_embed_nvfp4_bf16(
     apply_norm: bool,
 ) -> Vec<u16> {
     assert!(hidden.is_multiple_of(16), "NVFP4 hidden must be mult of 16");
-    let half_h = hidden / 2;
-    let n_blk = hidden / 16;
-    let mut y = vec![0u16; token_ids.len() * hidden];
-
-    for (row, &tok_u32) in token_ids.iter().enumerate() {
-        let tok = tok_u32 as usize;
-        let w_row = &w_u8[tok * half_h..(tok + 1) * half_h];
-        let s_row = &sc_u8[tok * n_blk..(tok + 1) * n_blk];
-        let y_row = &mut y[row * hidden..(row + 1) * hidden];
-
-        let mut ss = 0.0_f64;
-        for b in 0..n_blk {
-            let vals = dequant_nvfp4_block16(&w_row[b * 8..(b + 1) * 8], s_row[b], gs2);
-            for j in 0..16 {
-                let v = vals[j];
-                y_row[b * 16 + j] = f64_to_bf16(v);
-                ss += v * v;
-            }
-        }
-        if apply_norm {
-            let inv = 1.0 / (ss / (hidden as f64) + eps).sqrt();
-            for item in y_row.iter_mut() {
-                *item = f64_to_bf16(bf16_to_f64(*item) * inv);
-            }
-        }
-    }
-    y
+    let mut tb = u32_to_bytes(token_ids);
+    let mut wb = w_u8.to_vec();
+    let mut sb = sc_u8.to_vec();
+    let mut yb = vec![0u8; token_ids.len() * hidden * 2];
+    run_f64_block_ir(
+        "laminar_embed_nvfp4_bf16",
+        &mut [&mut tb, &mut wb, &mut sb, &mut yb],
+        &[
+            EvalScalar::F64(gs2),
+            EvalScalar::F64(eps),
+            EvalScalar::U32(hidden as u32),
+            EvalScalar::U32(token_ids.len() as u32),
+            EvalScalar::U32(u32::from(apply_norm)),
+        ],
+    );
+    bytes_to_u16(&yb)
 }
 
 /// Input specification for [`ref_moe_router_topk`].
@@ -449,13 +453,14 @@ pub fn gdn_decay_f64(a_log: f64, a_val: f64, dt_bias: f64) -> f64 {
 /// Pure `f64` reference for `laminar_relu2_bf16`: `y[i] = bf16(max(0, x[i])^2)`.
 #[must_use]
 pub fn ref_relu2_bf16(x_bf16: &[u16]) -> Vec<u16> {
-    x_bf16
-        .iter()
-        .map(|&b| {
-            let r = bf16_to_f64(b).max(0.0);
-            f64_to_bf16(r * r)
-        })
-        .collect()
+    let mut xb = u16_to_bytes(x_bf16);
+    let mut ob = vec![0u8; x_bf16.len() * 2];
+    run_f64_block_ir(
+        "laminar_relu2_bf16",
+        &mut [&mut xb, &mut ob],
+        &[EvalScalar::U32(x_bf16.len() as u32)],
+    );
+    bytes_to_u16(&ob)
 }
 
 /// Output of [`ref_mamba2_conv1d_silu`].
@@ -657,27 +662,21 @@ pub fn ref_layernorm_bf16(
     if let Some(b) = beta {
         assert_eq!(b.len(), dim);
     }
-    let mut out = vec![0u16; rows * dim];
-    for r in 0..rows {
-        let base = r * dim;
-        let mean = (0..dim).map(|c| bf16_to_f64(x[base + c])).sum::<f64>() / (dim as f64);
-        let var = (0..dim)
-            .map(|c| {
-                let d = bf16_to_f64(x[base + c]) - mean;
-                d * d
-            })
-            .sum::<f64>()
-            / (dim as f64);
-        let inv_std = 1.0 / (var + eps).sqrt();
-        for c in 0..dim {
-            let mut v = (bf16_to_f64(x[base + c]) - mean) * inv_std * bf16_to_f64(gamma[c]);
-            if let Some(b) = beta {
-                v += bf16_to_f64(b[c]);
-            }
-            out[base + c] = f64_to_bf16(v);
-        }
-    }
-    out
+    let mut xb = u16_to_bytes(x);
+    let mut gb = u16_to_bytes(gamma);
+    let mut bb = beta.map_or_else(|| vec![0u8; dim.max(1) * 2], u16_to_bytes);
+    let mut yb = vec![0u8; rows * dim * 2];
+    run_f64_block_ir(
+        "laminar_layernorm_bf16",
+        &mut [&mut xb, &mut gb, &mut bb, &mut yb],
+        &[
+            EvalScalar::F64(eps),
+            EvalScalar::U32(dim as u32),
+            EvalScalar::U32(rows as u32),
+            EvalScalar::U32(u32::from(beta.is_some())),
+        ],
+    );
+    bytes_to_u16(&yb)
 }
 
 /// Pure-Rust `f64` oracle for `laminar_add_bias_bf16`:
@@ -686,14 +685,15 @@ pub fn ref_layernorm_bf16(
 pub fn ref_add_bias_bf16(x: &[u16], bias: &[u16], rows: usize, dim: usize) -> Vec<u16> {
     assert_eq!(x.len(), rows * dim);
     assert_eq!(bias.len(), dim);
-    let mut out = vec![0u16; rows * dim];
-    for r in 0..rows {
-        let base = r * dim;
-        for c in 0..dim {
-            out[base + c] = f64_to_bf16(bf16_to_f64(x[base + c]) + bf16_to_f64(bias[c]));
-        }
-    }
-    out
+    let mut xb = u16_to_bytes(x);
+    let mut bb = u16_to_bytes(bias);
+    let mut yb = vec![0u8; rows * dim * 2];
+    run_f64_block_ir(
+        "laminar_add_bias_bf16",
+        &mut [&mut xb, &mut bb, &mut yb],
+        &[EvalScalar::U32(dim as u32), EvalScalar::U32(rows as u32)],
+    );
+    bytes_to_u16(&yb)
 }
 
 /// Pure-Rust `f64` oracle for `laminar_clipped_swiglu_bf16`:
@@ -708,28 +708,38 @@ pub fn ref_clipped_swiglu_bf16(
     up_offset: f64,
 ) -> Vec<u16> {
     assert_eq!(gate.len(), up.len());
-    gate.iter()
-        .zip(up.iter())
-        .map(|(&g_bits, &u_bits)| {
-            let g = bf16_to_f64(g_bits).clamp(-limit, limit);
-            let u = bf16_to_f64(u_bits).clamp(-limit, limit);
-            let sig = 1.0 / (1.0 + (-alpha * g).exp());
-            f64_to_bf16(g * sig * (u + up_offset))
-        })
-        .collect()
+    let mut gb = u16_to_bytes(gate);
+    let mut ub = u16_to_bytes(up);
+    let mut ob = vec![0u8; gate.len() * 2];
+    run_f64_block_ir(
+        "laminar_clipped_swiglu_bf16",
+        &mut [&mut gb, &mut ub, &mut ob],
+        &[
+            EvalScalar::U32(gate.len() as u32),
+            EvalScalar::F64(alpha),
+            EvalScalar::F64(limit),
+            EvalScalar::F64(up_offset),
+        ],
+    );
+    bytes_to_u16(&ob)
 }
 
 /// Pure-Rust `f64` oracle for `laminar_situ_bf16`:
 /// `y[i] = bf16(x[i] * sigmoid(beta * x[i]) + linear_beta * x[i])`.
 #[must_use]
 pub fn ref_situ_bf16(x: &[u16], beta: f64, linear_beta: f64) -> Vec<u16> {
-    x.iter()
-        .map(|&bits| {
-            let v = bf16_to_f64(bits);
-            let sig = 1.0 / (1.0 + (-beta * v).exp());
-            f64_to_bf16(v * sig + linear_beta * v)
-        })
-        .collect()
+    let mut xb = u16_to_bytes(x);
+    let mut ob = vec![0u8; x.len() * 2];
+    run_f64_block_ir(
+        "laminar_situ_bf16",
+        &mut [&mut xb, &mut ob],
+        &[
+            EvalScalar::U32(x.len() as u32),
+            EvalScalar::F64(beta),
+            EvalScalar::F64(linear_beta),
+        ],
+    );
+    bytes_to_u16(&ob)
 }
 
 /// Pure-Rust `f64` oracle for `laminar_attn_res_mix_bf16`:
@@ -749,36 +759,22 @@ pub fn ref_attn_res_mix_bf16(
     if let Some(w) = norm_w {
         assert_eq!(w.len(), dim);
     }
-    let mut out = vec![0u16; n_tokens * dim];
-    for t in 0..n_tokens {
-        let mut logits = vec![0.0_f64; num_states];
-        for (k, logit_slot) in logits.iter_mut().enumerate().take(num_states) {
-            let base = (t * num_states + k) * dim;
-            let mut ss = 0.0_f64;
-            let mut dot = 0.0_f64;
-            for h in 0..dim {
-                let sv = bf16_to_f64(states[base + h]);
-                let nw = norm_w.map_or(1.0, |w| bf16_to_f64(w[h]));
-                ss += sv * sv;
-                dot += sv * nw * bf16_to_f64(q[h]);
-            }
-            let inv_rms = 1.0 / (ss / (dim as f64) + eps).sqrt();
-            *logit_slot = dot * inv_rms;
-        }
-        let m_max = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let exp_vals: Vec<f64> = logits.iter().map(|&l| (l - m_max).exp()).collect();
-        let w_sum: f64 = exp_vals.iter().sum::<f64>() + 1e-20;
-        let weights: Vec<f64> = exp_vals.iter().map(|&e| e / w_sum).collect();
-
-        for h in 0..dim {
-            let mut acc = 0.0_f64;
-            for (k, &wk) in weights.iter().enumerate() {
-                acc += wk * bf16_to_f64(states[(t * num_states + k) * dim + h]);
-            }
-            out[t * dim + h] = f64_to_bf16(acc);
-        }
-    }
-    out
+    let mut sb = u16_to_bytes(states);
+    let mut qb = u16_to_bytes(q);
+    let mut wb = norm_w.map_or_else(|| vec![0u8; dim.max(1) * 2], u16_to_bytes);
+    let mut ob = vec![0u8; n_tokens * dim * 2];
+    run_f64_block_ir(
+        "laminar_attn_res_mix_bf16",
+        &mut [&mut sb, &mut qb, &mut wb, &mut ob],
+        &[
+            EvalScalar::U32(n_tokens as u32),
+            EvalScalar::U32(num_states as u32),
+            EvalScalar::U32(dim as u32),
+            EvalScalar::F64(eps),
+            EvalScalar::U32(u32::from(norm_w.is_some())),
+        ],
+    );
+    bytes_to_u16(&ob)
 }
 
 /// Pure-Rust `f64` oracle for `laminar_mhc_mix_bf16`:
@@ -797,21 +793,21 @@ pub fn ref_mhc_mix_bf16(
     assert_eq!(branch.len(), n_tokens * dim);
     assert_eq!(h_res.len(), num_streams * num_streams);
     assert_eq!(h_post.len(), num_streams);
-    let mut out = vec![0u16; n_tokens * num_streams * dim];
-    for t in 0..n_tokens {
-        for s_out in 0..num_streams {
-            let hp = f64::from(h_post[s_out]);
-            for h in 0..dim {
-                let mut acc = hp * bf16_to_f64(branch[t * dim + h]);
-                for s_in in 0..num_streams {
-                    acc += f64::from(h_res[s_out * num_streams + s_in])
-                        * bf16_to_f64(streams_in[(t * num_streams + s_in) * dim + h]);
-                }
-                out[(t * num_streams + s_out) * dim + h] = f64_to_bf16(acc);
-            }
-        }
-    }
-    out
+    let mut sib = u16_to_bytes(streams_in);
+    let mut brb = u16_to_bytes(branch);
+    let mut hrb = f32_to_bytes(h_res);
+    let mut hpb = f32_to_bytes(h_post);
+    let mut ob = vec![0u8; n_tokens * num_streams * dim * 2];
+    run_f64_block_ir(
+        "laminar_mhc_mix_bf16",
+        &mut [&mut sib, &mut brb, &mut hrb, &mut hpb, &mut ob],
+        &[
+            EvalScalar::U32(n_tokens as u32),
+            EvalScalar::U32(num_streams as u32),
+            EvalScalar::U32(dim as u32),
+        ],
+    );
+    bytes_to_u16(&ob)
 }
 
 /// Pure-Rust `f64` oracle for `laminar_conv1d_short_bf16`:
@@ -839,43 +835,31 @@ pub fn ref_conv1d_short_bf16(
     if let Some(b) = conv_b {
         assert_eq!(b.len(), channels);
     }
-    let mut out = vec![0u16; n_tokens * channels];
-    for c in 0..channels {
-        let bias = conv_b.map_or(0.0_f64, |b| f64::from(b[c]));
-        let st_base = c * state_len;
-        let w_base = c * k_size;
-        let mut st: Vec<f64> = (0..state_len)
-            .map(|k| f64::from(conv_state[st_base + k]))
-            .collect();
-        for t in 0..n_tokens {
-            let xt = bf16_to_f64(x[t * channels + c]);
-            let mut acc = bias;
-            for (k, &sv) in st.iter().enumerate() {
-                acc += sv * f64::from(conv_w[w_base + k]);
-            }
-            acc += xt * f64::from(conv_w[w_base + state_len]);
-            if state_len > 0 {
-                for k in 0..(state_len - 1) {
-                    st[k] = st[k + 1];
-                }
-                st[state_len - 1] = xt;
-            }
-            let val = if apply_silu { silu_f64(acc) } else { acc };
-            out[t * channels + c] = f64_to_bf16(val);
-        }
-        for k in 0..state_len {
-            conv_state[st_base + k] = st[k] as f32;
-        }
-    }
-    out
+    let mut xb = u16_to_bytes(x);
+    let mut wb = f32_to_bytes(conv_w);
+    let mut bb = conv_b.map_or_else(|| vec![0u8; channels.max(1) * 4], f32_to_bytes);
+    let mut sb = f32_to_bytes(conv_state);
+    let mut ob = vec![0u8; n_tokens * channels * 2];
+    run_f64_block_ir(
+        "laminar_conv1d_short_bf16",
+        &mut [&mut xb, &mut wb, &mut bb, &mut sb, &mut ob],
+        &[
+            EvalScalar::U32(n_tokens as u32),
+            EvalScalar::U32(channels as u32),
+            EvalScalar::U32(k_size as u32),
+            EvalScalar::U32(u32::from(conv_b.is_some())),
+            EvalScalar::U32(u32::from(apply_silu)),
+        ],
+    );
+    copy_bytes_to_f32(&sb, conv_state);
+    bytes_to_u16(&ob)
 }
 
 /// Pure-Rust `f64` oracle for `laminar_delta_rule_step_bf16`:
 /// Gated Delta-Rule / KDA / GDN linear-attention recurrence (`state` layout `[n_heads, k_dim, v_dim]`).
 #[expect(
     clippy::too_many_arguments,
-    clippy::many_single_char_names,
-    reason = "Matches laminar_delta_rule_step_bf16 exact ABI parameters (q, k, v, h, t, d, j)."
+    reason = "Matches laminar_delta_rule_step_bf16 exact ABI parameters."
 )]
 #[must_use]
 pub fn ref_delta_rule_step_bf16(
@@ -904,44 +888,28 @@ pub fn ref_delta_rule_step_bf16(
     );
     assert_eq!(beta.len(), n_tokens * n_heads);
     assert_eq!(state.len(), n_heads * k_dim * v_dim);
-
-    let mut st: Vec<f64> = state.iter().copied().map(f64::from).collect();
-    let mut out = vec![0u16; n_tokens * n_heads * v_dim];
-    for h in 0..n_heads {
-        let h_base = h * k_dim * v_dim;
-        for t in 0..n_tokens {
-            let th = t * n_heads + h;
-            let qk_base = th * k_dim;
-            let v_base = th * v_dim;
-            let b = f64::from(beta[th]);
-
-            for j in 0..v_dim {
-                let mut v_pred = 0.0_f64;
-                for d in 0..k_dim {
-                    let g = if vector_decay {
-                        f64::from(decay[qk_base + d])
-                    } else {
-                        f64::from(decay[th])
-                    };
-                    let idx = h_base + d * v_dim + j;
-                    st[idx] *= g;
-                    v_pred += st[idx] * bf16_to_f64(k[qk_base + d]);
-                }
-                let delta = b * (bf16_to_f64(v[v_base + j]) - v_pred);
-                let mut y_acc = 0.0_f64;
-                for d in 0..k_dim {
-                    let idx = h_base + d * v_dim + j;
-                    st[idx] += bf16_to_f64(k[qk_base + d]) * delta;
-                    y_acc += st[idx] * bf16_to_f64(q[qk_base + d]);
-                }
-                out[v_base + j] = f64_to_bf16(y_acc);
-            }
-        }
-    }
-    for (dst, src) in state.iter_mut().zip(st.iter()) {
-        *dst = *src as f32;
-    }
-    out
+    let mut qb = u16_to_bytes(q);
+    let mut kb = u16_to_bytes(k);
+    let mut vb = u16_to_bytes(v);
+    let mut db = f32_to_bytes(decay);
+    let mut bb = f32_to_bytes(beta);
+    let mut sb = f32_to_bytes(state);
+    let mut ob = vec![0u8; n_tokens * n_heads * v_dim * 2];
+    run_f64_block_ir(
+        "laminar_delta_rule_step_bf16",
+        &mut [
+            &mut qb, &mut kb, &mut vb, &mut db, &mut bb, &mut sb, &mut ob,
+        ],
+        &[
+            EvalScalar::U32(n_tokens as u32),
+            EvalScalar::U32(n_heads as u32),
+            EvalScalar::U32(k_dim as u32),
+            EvalScalar::U32(v_dim as u32),
+            EvalScalar::U32(u32::from(vector_decay)),
+        ],
+    );
+    copy_bytes_to_f32(&sb, state);
+    bytes_to_u16(&ob)
 }
 
 /// FP64 reference oracle for `laminar_mhc_sinkhorn_f32`.
@@ -956,86 +924,34 @@ pub fn ref_mhc_sinkhorn_f32(
     sinkhorn_iters: usize,
     eps: f64,
 ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-    let s = num_streams;
-    let ss = s * s;
-    let stride = (2 + s) * s;
-    let mut pre = vec![0.0_f32; n_tokens * s];
-    let mut post = vec![0.0_f32; n_tokens * s];
-    let mut comb = vec![0.0_f32; n_tokens * ss];
-    let sc0 = f64::from(scale[0]);
-    let sc1 = f64::from(scale[1]);
-    let sc2 = f64::from(scale[2]);
-    let sigmoid = |x: f64| 1.0 / (1.0 + (-x).exp());
-
-    for t in 0..n_tokens {
-        let mb = t * stride;
-        for j in 0..s {
-            let p_in = f64::from(mixes[mb + j]) * sc0 + f64::from(base[j]);
-            pre[t * s + j] = (sigmoid(p_in) + eps) as f32;
-            let q_in = f64::from(mixes[mb + s + j]) * sc1 + f64::from(base[s + j]);
-            post[t * s + j] = (2.0 * sigmoid(q_in)) as f32;
-        }
-        let mut mat = vec![0.0_f64; ss];
-        for idx in 0..ss {
-            mat[idx] = f64::from(mixes[mb + 2 * s + idx]) * sc2 + f64::from(base[2 * s + idx]);
-        }
-        if sinkhorn_iters > 0 {
-            // Iter 0: row-softmax + eps
-            for j in 0..s {
-                let mut rmax = f64::NEG_INFINITY;
-                for k in 0..s {
-                    rmax = rmax.max(mat[j * s + k]);
-                }
-                let mut rsum = 0.0_f64;
-                for k in 0..s {
-                    let ev = (mat[j * s + k] - rmax).exp();
-                    mat[j * s + k] = ev;
-                    rsum += ev;
-                }
-                for k in 0..s {
-                    mat[j * s + k] = mat[j * s + k] / rsum + eps;
-                }
-            }
-            // Iter 0: col-normalize
-            for k in 0..s {
-                let mut csum = 0.0_f64;
-                for j in 0..s {
-                    csum += mat[j * s + k];
-                }
-                let denom = csum + eps;
-                for j in 0..s {
-                    mat[j * s + k] /= denom;
-                }
-            }
-            // Iters 1..sinkhorn_iters
-            for _ in 1..sinkhorn_iters {
-                for j in 0..s {
-                    let mut rsum = 0.0_f64;
-                    for k in 0..s {
-                        rsum += mat[j * s + k];
-                    }
-                    let denom = rsum + eps;
-                    for k in 0..s {
-                        mat[j * s + k] /= denom;
-                    }
-                }
-                for k in 0..s {
-                    let mut csum = 0.0_f64;
-                    for j in 0..s {
-                        csum += mat[j * s + k];
-                    }
-                    let denom = csum + eps;
-                    for j in 0..s {
-                        mat[j * s + k] /= denom;
-                    }
-                }
-            }
-        }
-        for idx in 0..ss {
-            comb[t * ss + idx] = mat[idx] as f32;
-        }
-    }
-    (pre, post, comb)
+    let mut mb = f32_to_bytes(mixes);
+    let mut scb = f32_to_bytes(scale);
+    let mut bb = f32_to_bytes(base);
+    let mut pre_b = vec![0u8; n_tokens * num_streams * 4];
+    let mut post_b = vec![0u8; n_tokens * num_streams * 4];
+    let mut comb_b = vec![0u8; n_tokens * num_streams * num_streams * 4];
+    run_f64_block_ir(
+        "laminar_mhc_sinkhorn_f32",
+        &mut [
+            &mut mb,
+            &mut scb,
+            &mut bb,
+            &mut pre_b,
+            &mut post_b,
+            &mut comb_b,
+        ],
+        &[
+            EvalScalar::U32(n_tokens as u32),
+            EvalScalar::U32(num_streams as u32),
+            EvalScalar::U32(sinkhorn_iters as u32),
+            EvalScalar::F64(eps),
+        ],
+    );
+    (
+        bytes_to_f32(&pre_b),
+        bytes_to_f32(&post_b),
+        bytes_to_f32(&comb_b),
+    )
 }
 
 /// FP64 reference oracle for `laminar_mhc_pre_bf16`.
@@ -1047,18 +963,19 @@ pub fn ref_mhc_pre_bf16(
     num_streams: usize,
     dim: usize,
 ) -> Vec<u16> {
-    let mut y = vec![0u16; n_tokens * dim];
-    for t in 0..n_tokens {
-        for d in 0..dim {
-            let mut acc = 0.0_f64;
-            for j in 0..num_streams {
-                acc += f64::from(pre[t * num_streams + j])
-                    * bf16_to_f64(x[(t * num_streams + j) * dim + d]);
-            }
-            y[t * dim + d] = f64_to_bf16(acc);
-        }
-    }
-    y
+    let mut xb = u16_to_bytes(x);
+    let mut pb = f32_to_bytes(pre);
+    let mut yb = vec![0u8; n_tokens * dim * 2];
+    run_f64_block_ir(
+        "laminar_mhc_pre_bf16",
+        &mut [&mut xb, &mut pb, &mut yb],
+        &[
+            EvalScalar::U32(n_tokens as u32),
+            EvalScalar::U32(num_streams as u32),
+            EvalScalar::U32(dim as u32),
+        ],
+    );
+    bytes_to_u16(&yb)
 }
 
 /// FP64 reference oracle for `laminar_mhc_post_bf16` (column contraction `comb[t, j, k]`).
@@ -1072,29 +989,27 @@ pub fn ref_mhc_post_bf16(
     num_streams: usize,
     dim: usize,
 ) -> Vec<u16> {
-    let s = num_streams;
-    let mut out = vec![0u16; n_tokens * s * dim];
-    for t in 0..n_tokens {
-        for k in 0..s {
-            let pk = f64::from(post[t * s + k]);
-            for d in 0..dim {
-                let mut acc = pk * bf16_to_f64(branch[t * dim + d]);
-                for j in 0..s {
-                    let c_jk = f64::from(comb[(t * s + j) * s + k]);
-                    acc += c_jk * bf16_to_f64(residual[(t * s + j) * dim + d]);
-                }
-                out[(t * s + k) * dim + d] = f64_to_bf16(acc);
-            }
-        }
-    }
-    out
+    let mut rb = u16_to_bytes(residual);
+    let mut brb = u16_to_bytes(branch);
+    let mut pb = f32_to_bytes(post);
+    let mut cb = f32_to_bytes(comb);
+    let mut ob = vec![0u8; n_tokens * num_streams * dim * 2];
+    run_f64_block_ir(
+        "laminar_mhc_post_bf16",
+        &mut [&mut rb, &mut brb, &mut pb, &mut cb, &mut ob],
+        &[
+            EvalScalar::U32(n_tokens as u32),
+            EvalScalar::U32(num_streams as u32),
+            EvalScalar::U32(dim as u32),
+        ],
+    );
+    bytes_to_u16(&ob)
 }
 
 /// FP64 reference oracle for `laminar_gated_stream_inject_bf16`.
 #[expect(
     clippy::too_many_arguments,
-    clippy::similar_names,
-    reason = "Matches the exact ABI and math notation (h2 / k2) of laminar_gated_stream_inject_bf16."
+    reason = "Matches the exact ABI of laminar_gated_stream_inject_bf16."
 )]
 #[must_use]
 pub fn ref_gated_stream_inject_bf16(
@@ -1108,42 +1023,29 @@ pub fn ref_gated_stream_inject_bf16(
     eps: f64,
     clamp_min: f64,
 ) -> Vec<u16> {
-    let mut out = vec![0u16; n_tokens * num_streams * dim];
-    for t in 0..n_tokens {
-        for s in 0..num_streams {
-            let base = (t * num_streams + s) * dim;
-            let mut sum_h2 = 0.0_f64;
-            let mut sum_k2 = 0.0_f64;
-            let mut sum_dot = 0.0_f64;
-            for d in 0..dim {
-                let hv = bf16_to_f64(h[base + d]);
-                let kv = bf16_to_f64(key[base + d]);
-                let wv = bf16_to_f64(qk_weight[s * dim + d]);
-                sum_h2 += hv * hv;
-                sum_k2 += kv * kv;
-                sum_dot += hv * wv * kv;
-            }
-            let rstd_h = 1.0 / (sum_h2 / (dim as f64) + eps).sqrt();
-            let rstd_k = 1.0 / (sum_k2 / (dim as f64) + eps).sqrt();
-            let dot = sum_dot * rstd_h * rstd_k / (dim as f64).sqrt();
-            let mag = dot.abs().max(clamp_min).sqrt();
-            let signed_mag = if dot < 0.0 { -mag } else { mag };
-            let gate = 1.0 / (1.0 + (-signed_mag).exp());
-            for d in 0..dim {
-                let hv = bf16_to_f64(h[base + d]);
-                let vv = bf16_to_f64(value[t * dim + d]);
-                out[base + d] = f64_to_bf16(hv + gate * vv);
-            }
-        }
-    }
-    out
+    let mut hb = u16_to_bytes(h);
+    let mut kb = u16_to_bytes(key);
+    let mut vb = u16_to_bytes(value);
+    let mut wb = u16_to_bytes(qk_weight);
+    let mut ob = vec![0u8; n_tokens * num_streams * dim * 2];
+    run_f64_block_ir(
+        "laminar_gated_stream_inject_bf16",
+        &mut [&mut hb, &mut kb, &mut vb, &mut wb, &mut ob],
+        &[
+            EvalScalar::U32(n_tokens as u32),
+            EvalScalar::U32(num_streams as u32),
+            EvalScalar::U32(dim as u32),
+            EvalScalar::F64(eps),
+            EvalScalar::F64(clamp_min),
+        ],
+    );
+    bytes_to_u16(&ob)
 }
 
 /// FP64 reference oracle for `laminar_rope_interleaved_partial_bf16`.
 #[expect(
     clippy::too_many_arguments,
-    clippy::many_single_char_names,
-    reason = "Matches the exact ABI and math notation (a, b, c, s) of laminar_rope_interleaved_partial_bf16."
+    reason = "Matches the exact ABI of laminar_rope_interleaved_partial_bf16."
 )]
 #[must_use]
 pub fn ref_rope_interleaved_partial_bf16(
@@ -1158,24 +1060,23 @@ pub fn ref_rope_interleaved_partial_bf16(
     rope_dim: usize,
     inverse: bool,
 ) -> Vec<u16> {
-    let mut out = x.to_vec();
-    let half_rope = rope_dim / 2;
-    for (t, &pos_u32) in pos_ids.iter().enumerate().take(n_tokens) {
-        let pos = pos_u32 as usize;
-        for h in 0..n_heads {
-            let base = (t * n_heads + h) * head_dim + rope_offset;
-            for i in 0..half_rope {
-                let c = f64::from(cos_table[pos * half_rope + i]);
-                let s_raw = f64::from(sin_table[pos * half_rope + i]);
-                let s = if inverse { -s_raw } else { s_raw };
-                let a = bf16_to_f64(out[base + 2 * i]);
-                let b = bf16_to_f64(out[base + 2 * i + 1]);
-                out[base + 2 * i] = f64_to_bf16(a * c - b * s);
-                out[base + 2 * i + 1] = f64_to_bf16(a * s + b * c);
-            }
-        }
-    }
-    out
+    let mut xb = u16_to_bytes(x);
+    let mut cb = f32_to_bytes(cos_table);
+    let mut sb = f32_to_bytes(sin_table);
+    let mut pb = u32_to_bytes(pos_ids);
+    run_f64_block_ir(
+        "laminar_rope_interleaved_partial_bf16",
+        &mut [&mut xb, &mut cb, &mut sb, &mut pb],
+        &[
+            EvalScalar::U32(n_tokens as u32),
+            EvalScalar::U32(n_heads as u32),
+            EvalScalar::U32(head_dim as u32),
+            EvalScalar::U32(rope_offset as u32),
+            EvalScalar::U32(rope_dim as u32),
+            EvalScalar::U32(u32::from(inverse)),
+        ],
+    );
+    bytes_to_u16(&xb)
 }
 
 /// Exact reference oracle for `laminar_topk_f32_i32`.
