@@ -52,9 +52,12 @@ Axiom is shared with Flux and Keel via `~/.local/bin/keel-lock`:
 
 ## Mandatory Verification Gates
 
-### Fast Iteration vs. Final Push Gate
-To avoid redundant full-workspace rebuilds and repeated remote SSH roundtrips during development:
-- **During iteration (and intermediate subagents)**: run **targeted** checks only (`cargo check -p <crate>` + `cargo test --release -p <crate> --lib <filter>`), keep subagent scopes focused (3–5 tightly-coupled items), and batch remote Talos checks (`nvcc` + `laminar audit` + `cargo test`) into **one single SSH invocation** (`rsync` once, not 5–8 separate `scripts/remote.sh` calls).
+### Fast Iteration vs. Final Push Gate & Token/Turn Efficiency
+To avoid redundant full-workspace rebuilds, repeated remote SSH roundtrips, and high input/output token burn during development:
+- **Prototype CUDA kernels standalone on Talos first**: Before editing Rust `dsl/lower_cuda*.rs` lowering code, prototype and tune the kernel in a small standalone `/tmp/laminar_proto_*.cu` directly on Talos (`nvcc -O3 -arch=sm_120a -Xptxas=-v` + quick microbench/parity harness — ~3 s/tweak instead of 4–5 min Rust rebuild + `rsync` per tweak). Port into Rust lowering only once registers, spills (`0B`), and GB/s are locked in.
+- **Batch remote Talos work into ONE SSH script**: `rsync` once, then run `nvcc` (`sm_120a` & `sm_89`) + `laminar audit` + `laminar verify` + live benchmark together inside a single `ssh -o BatchMode=yes hxyulin_talos 'bash -s' <<'EOF'` invocation (never 5–20 micro-SSH turns).
+- **Minimize Cargo turns & compile time**: During edits, use `cargo check -p <crate> --tests` (fast typecheck, no codegen). For verification, chain `cargo fmt --all -- --check && cargo clippy ... && cargo test ...` into a single `keel-lock` command instead of separate turns.
+- **Keep files small & modular (<= ~1,500 lines) to save read/write tokens**: Avoid growing monolithic files (`verify.rs`, `cpu_rust.rs`, `lower_metal.rs`, `lower_vulkan.rs`, `reference_eval.rs`). Place new op families in dedicated submodules (following `dsl/lower_cuda/`), use `rg -n` for targeted line offsets before `read_file` with tight `StartLine`/`EndLine` ranges, and make batched multi-hunk `edit_file` calls instead of sequential single-hunk edits.
 - **Final push / release gate (once before pushing)**: run the full matrix below.
 
 Run all applicable gates before committing or reporting completion:
