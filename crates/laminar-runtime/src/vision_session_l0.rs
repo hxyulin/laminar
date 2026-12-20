@@ -166,7 +166,8 @@ pub enum KeypointHeadKind {
         hidden: usize,
         out_dim: usize,
     },
-    /// v3 `MaskedPool`: `[GAP(s16), GMP(s16), CornerGaussAvg(fuse8), CornerGaussMax(fuse8)] -> MLP`.
+    /// v3/v4 `MaskedPool`: `[GAP(s16), GMP(s16), CornerGaussAvg(fuse8), CornerGaussMax(fuse8)`
+    /// (plus optional multi-scale `CornerGaussAvg(fuse4), CornerGaussMax(fuse4)`)] -> MLP.
     MaskedPoolMlp {
         s16_ch: usize,
         s16_h: usize,
@@ -174,6 +175,7 @@ pub enum KeypointHeadKind {
         f8_ch: usize,
         f8_h: usize,
         f8_w: usize,
+        f4_shape: Option<(usize, usize, usize)>,
         hidden: usize,
         out_dim: usize,
     },
@@ -324,11 +326,25 @@ pub(crate) enum ParsedOp {
         w2_name: String,
         b2_name: String,
     },
+    CoordAttn {
+        input: String,
+        output: String,
+        shape: TensorShape,
+        mid: usize,
+        ws_name: String,
+        bs_name: String,
+        wh_name: String,
+        bh_name: String,
+        ww_name: String,
+        bw_name: String,
+    },
     MaskedPoolMlp {
         s16_input: String,
         f8_input: String,
+        f4_input: Option<String>,
         s16_shape: TensorShape,
         f8_shape: TensorShape,
+        f4_shape: Option<TensorShape>,
         hidden: usize,
         out_dim: usize,
         w1_name: String,
@@ -355,6 +371,19 @@ enum CompiledOp {
         lat: String,
         output: String,
     },
+    CoordAttn {
+        kern: Arc<LevelZeroKernel>,
+        group_count: [u32; 3],
+        group_size: [u32; 3],
+        input: String,
+        output: String,
+        ws_idx: usize,
+        bs_idx: usize,
+        wh_idx: usize,
+        bh_idx: usize,
+        ww_idx: usize,
+        bw_idx: usize,
+    },
     Dsnt {
         spec: VisionKernelSpec,
         kern: Arc<LevelZeroKernel>,
@@ -375,6 +404,7 @@ enum CompiledOp {
         group_size: [u32; 3],
         s16_input: String,
         f8_input: String,
+        f4_input: Option<String>,
         w1_idx: usize,
         b1_idx: usize,
         w2_idx: usize,
@@ -581,11 +611,60 @@ impl KeypointRefinerL0Session {
                         b2_idx,
                     });
                 }
+                ParsedOp::CoordAttn {
+                    input,
+                    output,
+                    shape,
+                    mid,
+                    ws_name,
+                    bs_name,
+                    wh_name,
+                    bh_name,
+                    ww_name,
+                    bw_name,
+                } => {
+                    let (src, entry, wg) =
+                        emit_l0_coord_attn(&target, shape.ch, shape.h, shape.w, mid, config.dtype);
+                    let module = rt.compile_opencl_module(&src)?;
+                    let kern = module.create_kernel(&entry)?;
+                    let mut push_f32 = |name: &str| -> anyhow::Result<usize> {
+                        let t = onnx
+                            .initializers
+                            .get(name)
+                            .ok_or_else(|| anyhow!("missing CoordAttn initializer {name}"))?;
+                        let buf = rt.alloc_host_f32(&t.floats)?;
+                        weight_bytes += buf.byte_len();
+                        let idx = weight_bufs.len();
+                        weight_bufs.push(buf);
+                        Ok(idx)
+                    };
+                    let ws_idx = push_f32(&ws_name)?;
+                    let bs_idx = push_f32(&bs_name)?;
+                    let wh_idx = push_f32(&wh_name)?;
+                    let bh_idx = push_f32(&bh_name)?;
+                    let ww_idx = push_f32(&ww_name)?;
+                    let bw_idx = push_f32(&bw_name)?;
+                    compiled_ops.push(CompiledOp::CoordAttn {
+                        kern,
+                        group_count: [u32::try_from(max_batch)?, 1, 1],
+                        group_size: [wg, 1, 1],
+                        input,
+                        output,
+                        ws_idx,
+                        bs_idx,
+                        wh_idx,
+                        bh_idx,
+                        ww_idx,
+                        bw_idx,
+                    });
+                }
                 ParsedOp::MaskedPoolMlp {
                     s16_input,
                     f8_input,
+                    f4_input,
                     s16_shape,
                     f8_shape,
+                    f4_shape,
                     hidden,
                     out_dim,
                     w1_name,
@@ -593,6 +672,7 @@ impl KeypointRefinerL0Session {
                     w2_name,
                     b2_name,
                 } => {
+                    let f4_dims = f4_shape.as_ref().map(|s| (s.ch, s.h, s.w));
                     let (src, entry, wg) = emit_l0_masked_pool_corner_pool_mlp(
                         &target,
                         s16_shape.ch,
@@ -601,6 +681,7 @@ impl KeypointRefinerL0Session {
                         f8_shape.ch,
                         f8_shape.h,
                         f8_shape.w,
+                        f4_dims,
                         hidden,
                         out_dim,
                         config.dtype,
@@ -623,7 +704,7 @@ impl KeypointRefinerL0Session {
                         .initializers
                         .get(&b2_name)
                         .ok_or_else(|| anyhow!("missing MaskedPool b2 {b2_name}"))?;
-                    // Store MaskedPool MLP weights in FP32 (only ~170 KB) for crisp classification parity.
+                    // Store MaskedPool MLP weights in FP32 (only ~215 KB) for crisp classification parity.
                     let w1 = rt.alloc_host_f32(&w1_t.floats)?;
                     let b1 = rt.alloc_host_f32(&b1_t.floats)?;
                     let w2 = rt.alloc_host_f32(&w2_t.floats)?;
@@ -643,6 +724,7 @@ impl KeypointRefinerL0Session {
                         group_size: [wg, 1, 1],
                         s16_input,
                         f8_input,
+                        f4_input,
                         w1_idx,
                         b1_idx,
                         w2_idx,
@@ -682,6 +764,10 @@ impl KeypointRefinerL0Session {
                     last_use.insert(lat.clone(), step);
                     produced_at.insert(output.clone(), step);
                 }
+                CompiledOp::CoordAttn { input, output, .. } => {
+                    last_use.insert(input.clone(), step);
+                    produced_at.insert(output.clone(), step);
+                }
                 CompiledOp::Dsnt { logits, .. } => {
                     last_use.insert(logits.clone(), step);
                 }
@@ -691,10 +777,14 @@ impl KeypointRefinerL0Session {
                 CompiledOp::MaskedPoolMlp {
                     s16_input,
                     f8_input,
+                    f4_input,
                     ..
                 } => {
                     last_use.insert(s16_input.clone(), step);
                     last_use.insert(f8_input.clone(), step);
+                    if let Some(f4) = f4_input {
+                        last_use.insert(f4.clone(), step);
+                    }
                 }
             }
         }
@@ -832,6 +922,36 @@ impl KeypointRefinerL0Session {
                             gs,
                         )?;
                     }
+                    CompiledOp::CoordAttn {
+                        kern,
+                        group_count,
+                        group_size,
+                        input,
+                        output,
+                        ws_idx,
+                        bs_idx,
+                        wh_idx,
+                        bh_idx,
+                        ww_idx,
+                        bw_idx,
+                    } => {
+                        gb.add_dispatch(
+                            kern,
+                            &[
+                                arg_for(input)?,
+                                LevelZeroArg::Buffer(&weight_bufs[*ws_idx]),
+                                LevelZeroArg::Buffer(&weight_bufs[*bs_idx]),
+                                LevelZeroArg::Buffer(&weight_bufs[*wh_idx]),
+                                LevelZeroArg::Buffer(&weight_bufs[*bh_idx]),
+                                LevelZeroArg::Buffer(&weight_bufs[*ww_idx]),
+                                LevelZeroArg::Buffer(&weight_bufs[*bw_idx]),
+                                arg_for(output)?,
+                                LevelZeroArg::U32(bu),
+                            ],
+                            *group_count,
+                            *group_size,
+                        )?;
+                    }
                     CompiledOp::Dsnt { spec, kern, logits } => {
                         let (gc, gs) = level_zero_dispatch_dims(spec, bu);
                         gb.add_dispatch(
@@ -877,27 +997,48 @@ impl KeypointRefinerL0Session {
                         group_size,
                         s16_input,
                         f8_input,
+                        f4_input,
                         w1_idx,
                         b1_idx,
                         w2_idx,
                         b2_idx,
                     } => {
-                        gb.add_dispatch(
-                            kern,
-                            &[
-                                arg_for(s16_input)?,
-                                arg_for(f8_input)?,
-                                LevelZeroArg::Buffer(&corners_buf),
-                                LevelZeroArg::Buffer(&weight_bufs[*w1_idx]),
-                                LevelZeroArg::Buffer(&weight_bufs[*b1_idx]),
-                                LevelZeroArg::Buffer(&weight_bufs[*w2_idx]),
-                                LevelZeroArg::Buffer(&weight_bufs[*b2_idx]),
-                                LevelZeroArg::Buffer(&sem_buf),
-                                LevelZeroArg::U32(bu),
-                            ],
-                            *group_count,
-                            *group_size,
-                        )?;
+                        if let Some(f4_name) = f4_input {
+                            gb.add_dispatch(
+                                kern,
+                                &[
+                                    arg_for(s16_input)?,
+                                    arg_for(f8_input)?,
+                                    arg_for(f4_name)?,
+                                    LevelZeroArg::Buffer(&corners_buf),
+                                    LevelZeroArg::Buffer(&weight_bufs[*w1_idx]),
+                                    LevelZeroArg::Buffer(&weight_bufs[*b1_idx]),
+                                    LevelZeroArg::Buffer(&weight_bufs[*w2_idx]),
+                                    LevelZeroArg::Buffer(&weight_bufs[*b2_idx]),
+                                    LevelZeroArg::Buffer(&sem_buf),
+                                    LevelZeroArg::U32(bu),
+                                ],
+                                *group_count,
+                                *group_size,
+                            )?;
+                        } else {
+                            gb.add_dispatch(
+                                kern,
+                                &[
+                                    arg_for(s16_input)?,
+                                    arg_for(f8_input)?,
+                                    LevelZeroArg::Buffer(&corners_buf),
+                                    LevelZeroArg::Buffer(&weight_bufs[*w1_idx]),
+                                    LevelZeroArg::Buffer(&weight_bufs[*b1_idx]),
+                                    LevelZeroArg::Buffer(&weight_bufs[*w2_idx]),
+                                    LevelZeroArg::Buffer(&weight_bufs[*b2_idx]),
+                                    LevelZeroArg::Buffer(&sem_buf),
+                                    LevelZeroArg::U32(bu),
+                                ],
+                                *group_count,
+                                *group_size,
+                            )?;
+                        }
                     }
                 }
             }
@@ -1511,6 +1652,159 @@ pub(crate) fn parse_keypoint_refiner_dag(
                     output: out_name,
                 });
             }
+            "ReduceMean" => {
+                // Match zero-init residual Coordinate Attention subgraph:
+                //   ReduceMean(x, axes=[3], keepdims=1) + Transpose(ReduceMean(x, axes=[2], keepdims=1))
+                //   -> Concat(axis=2) -> Conv1x1(C->mid) -> Relu
+                //   -> Slice_h -> Conv1x1(mid->C)  &  Slice_w -> Transpose -> Conv1x1(mid->C)
+                //   -> Add -> Tanh -> Mul(0.5) -> Add(1.0) -> Mul(x, gate)
+                let axes = n.attr_int_lists.get("axes");
+                let keepdims = n.attr_ints.get("keepdims").copied().unwrap_or(0);
+                if axes.map(Vec::as_slice) == Some(&[3])
+                    && keepdims == 1
+                    && let Some(x_name) = n.inputs.first()
+                    && let Some(x_sh) = shapes.get(x_name).cloned()
+                    && let Some(c_rm) = consumers.get(&n.outputs[0])
+                    && c_rm.len() == 1
+                    && onnx.nodes[c_rm[0]].op_type == "Concat"
+                    && onnx.nodes[c_rm[0]].inputs.len() == 2
+                {
+                    let cat_i = c_rm[0];
+                    let cat_n = &onnx.nodes[cat_i];
+                    let other_cat = if cat_n.inputs[0] == n.outputs[0] {
+                        &cat_n.inputs[1]
+                    } else {
+                        &cat_n.inputs[0]
+                    };
+                    let rm_w_i = producer
+                        .get(other_cat)
+                        .and_then(|&tr_i| {
+                            let tr_n = &onnx.nodes[tr_i];
+                            (tr_n.op_type == "Transpose")
+                                .then(|| tr_n.inputs.first().and_then(|s| producer.get(s)).copied())
+                                .flatten()
+                        })
+                        .filter(|&ri| {
+                            let rn = &onnx.nodes[ri];
+                            rn.op_type == "ReduceMean"
+                                && rn.inputs.first().map(String::as_str) == Some(x_name.as_str())
+                        });
+                    let conv_s_i = consumers
+                        .get(&cat_n.outputs[0])
+                        .filter(|c| c.len() == 1 && onnx.nodes[c[0]].op_type == "Conv")
+                        .map(|c| c[0]);
+                    let relu_s_i = conv_s_i.and_then(|ci| {
+                        consumers
+                            .get(&onnx.nodes[ci].outputs[0])
+                            .filter(|c| c.len() == 1 && onnx.nodes[c[0]].op_type == "Relu")
+                            .map(|c| c[0])
+                    });
+                    if let (Some(rm_w_i), Some(conv_s_i), Some(relu_s_i)) =
+                        (rm_w_i, conv_s_i, relu_s_i)
+                        && let Some(sl_cons) = consumers.get(&onnx.nodes[relu_s_i].outputs[0])
+                        && sl_cons.len() == 2
+                        && sl_cons.iter().all(|&si| onnx.nodes[si].op_type == "Slice")
+                    {
+                        let mut conv_h_i: Option<usize> = None;
+                        let mut conv_w_i: Option<usize> = None;
+                        for &si in sl_cons {
+                            if let Some(sc) = consumers.get(&onnx.nodes[si].outputs[0])
+                                && sc.len() == 1
+                            {
+                                let c0 = sc[0];
+                                if onnx.nodes[c0].op_type == "Conv" {
+                                    conv_h_i = Some(c0);
+                                } else if onnx.nodes[c0].op_type == "Transpose"
+                                    && let Some(tc) = consumers.get(&onnx.nodes[c0].outputs[0])
+                                    && tc.len() == 1
+                                    && onnx.nodes[tc[0]].op_type == "Conv"
+                                {
+                                    conv_w_i = Some(tc[0]);
+                                }
+                            }
+                        }
+                        if let (Some(ch_i), Some(cw_i)) = (conv_h_i, conv_w_i) {
+                            let ch_n = &onnx.nodes[ch_i];
+                            let cw_n = &onnx.nodes[cw_i];
+                            let add_hw_i = consumers
+                                .get(&ch_n.outputs[0])
+                                .filter(|c| c.len() == 1 && onnx.nodes[c[0]].op_type == "Add")
+                                .map(|c| c[0])
+                                .filter(|&ai| {
+                                    consumers
+                                        .get(&cw_n.outputs[0])
+                                        .is_some_and(|c| c.len() == 1 && c[0] == ai)
+                                });
+                            let single_op = |src_i: usize, op: &str| -> Option<usize> {
+                                consumers
+                                    .get(&onnx.nodes[src_i].outputs[0])
+                                    .filter(|c| c.len() == 1 && onnx.nodes[c[0]].op_type == op)
+                                    .map(|c| c[0])
+                            };
+                            if let Some(add_hw_i) = add_hw_i
+                                && let Some(tanh_i) = single_op(add_hw_i, "Tanh")
+                                && let Some(mul_half_i) = single_op(tanh_i, "Mul")
+                                && let Some(add_one_i) = single_op(mul_half_i, "Add")
+                                && let Some(mul_out_i) = single_op(add_one_i, "Mul")
+                                && onnx.nodes[mul_out_i].inputs.iter().any(|inp| inp == x_name)
+                            {
+                                let cs_n = &onnx.nodes[conv_s_i];
+                                let ws_name = cs_n.inputs[1].clone();
+                                let bs_name = cs_n
+                                    .inputs
+                                    .get(2)
+                                    .ok_or_else(|| anyhow!("CoordAttn shared conv missing bias"))?
+                                    .clone();
+                                let wh_name = ch_n.inputs[1].clone();
+                                let bh_name = ch_n
+                                    .inputs
+                                    .get(2)
+                                    .ok_or_else(|| anyhow!("CoordAttn h conv missing bias"))?
+                                    .clone();
+                                let ww_name = cw_n.inputs[1].clone();
+                                let bw_name = cw_n
+                                    .inputs
+                                    .get(2)
+                                    .ok_or_else(|| anyhow!("CoordAttn w conv missing bias"))?
+                                    .clone();
+                                let ws_t = onnx
+                                    .initializers
+                                    .get(&ws_name)
+                                    .ok_or_else(|| anyhow!("missing CoordAttn weight {ws_name}"))?;
+                                ensure!(
+                                    ws_t.dims.len() == 4
+                                        && ws_t.dims[1] == x_sh.ch
+                                        && ws_t.dims[2] == 1
+                                        && ws_t.dims[3] == 1,
+                                    "unexpected CoordAttn shared weight dims {:?}",
+                                    ws_t.dims
+                                );
+                                let mid = ws_t.dims[0];
+                                for ci in [
+                                    rm_w_i, conv_s_i, relu_s_i, ch_i, cw_i, add_hw_i, tanh_i,
+                                    mul_half_i, add_one_i, mul_out_i,
+                                ] {
+                                    consumed.insert(ci);
+                                }
+                                let out_name = onnx.nodes[mul_out_i].outputs[0].clone();
+                                shapes.insert(out_name.clone(), x_sh.clone());
+                                ops.push(ParsedOp::CoordAttn {
+                                    input: x_name.clone(),
+                                    output: out_name,
+                                    shape: x_sh,
+                                    mid,
+                                    ws_name,
+                                    bs_name,
+                                    wh_name,
+                                    bh_name,
+                                    ww_name,
+                                    bw_name,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
             "Gemm" => {
                 gemm_nodes.push(idx);
             }
@@ -1617,8 +1911,9 @@ pub(crate) fn parse_keypoint_refiner_dag(
                 out_dim,
             }
         }
-        4 => {
-            // v3 MaskedPool: Concat([ReduceMean(s16), ReduceMax(s16), Div(ReduceSum(f8*M), clip), ReduceMax(f8*M)])
+        4 | 6 => {
+            // v3 MaskedPool (arity 4): [GAP(s16), GMP(s16), MaskAvg(f8), MaskMax(f8)]
+            // v4 Multi-Scale MaskedPool (arity 6): + [MaskAvg(f4), MaskMax(f4)]
             let rm_i = *producer
                 .get(&concat_n.inputs[0])
                 .ok_or_else(|| anyhow!("missing MaskedPool ReduceMean producer"))?;
@@ -1628,33 +1923,49 @@ pub(crate) fn parse_keypoint_refiner_dag(
                 .ok_or_else(|| anyhow!("missing shape for MaskedPool s16 tensor {s16_name}"))?
                 .clone();
 
-            // Trace input 3 (ReduceMax(Mul(fuse8, exp_mask))) back to fuse8 tensor.
-            let rmax_f8_i = *producer
-                .get(&concat_n.inputs[3])
-                .ok_or_else(|| anyhow!("missing MaskedPool masked ReduceMax producer"))?;
-            let mul_i = *producer
-                .get(&onnx.nodes[rmax_f8_i].inputs[0])
-                .ok_or_else(|| anyhow!("missing MaskedPool masked Mul producer"))?;
-            let mul_n = &onnx.nodes[mul_i];
-            let f8_name = mul_n
-                .inputs
-                .iter()
-                .find(|inp| shapes.contains_key(*inp))
-                .ok_or_else(|| anyhow!("could not locate MaskedPool fuse8 feature tensor"))?
-                .clone();
-            let f8_sh = shapes[&f8_name].clone();
+            let trace_masked_branch = |rmax_out: &str,
+                                       label: &str|
+             -> anyhow::Result<(String, TensorShape)> {
+                let rmax_i = *producer
+                    .get(rmax_out)
+                    .ok_or_else(|| anyhow!("missing MaskedPool {label} ReduceMax producer"))?;
+                let mul_i = *producer
+                    .get(&onnx.nodes[rmax_i].inputs[0])
+                    .ok_or_else(|| anyhow!("missing MaskedPool {label} Mul producer"))?;
+                let mul_n = &onnx.nodes[mul_i];
+                let feat_name = mul_n
+                    .inputs
+                    .iter()
+                    .find(|inp| shapes.contains_key(*inp))
+                    .ok_or_else(|| anyhow!("could not locate MaskedPool {label} feature tensor"))?
+                    .clone();
+                let feat_sh = shapes[&feat_name].clone();
+                Ok((feat_name, feat_sh))
+            };
+
+            let (f8_name, f8_sh) = trace_masked_branch(&concat_n.inputs[3], "f8")?;
+            let (f4_input, f4_shape) = if concat_n.inputs.len() == 6 {
+                let (n4, s4) = trace_masked_branch(&concat_n.inputs[5], "f4")?;
+                (Some(n4), Some(s4))
+            } else {
+                (None, None)
+            };
+            let f4_ch = f4_shape.as_ref().map_or(0, |s| s.ch);
 
             ensure!(
-                s16_sh.ch * 2 + f8_sh.ch * 2 == feat_dim,
-                "MaskedPool feat_dim {feat_dim} != 2*{} + 2*{}",
+                s16_sh.ch * 2 + f8_sh.ch * 2 + f4_ch * 2 == feat_dim,
+                "MaskedPool feat_dim {feat_dim} != 2*{} + 2*{} + 2*{f4_ch}",
                 s16_sh.ch,
                 f8_sh.ch
             );
+            let f4_dims = f4_shape.as_ref().map(|s| (s.ch, s.h, s.w));
             ops.push(ParsedOp::MaskedPoolMlp {
                 s16_input: s16_name,
                 f8_input: f8_name,
+                f4_input,
                 s16_shape: s16_sh.clone(),
                 f8_shape: f8_sh.clone(),
+                f4_shape,
                 hidden,
                 out_dim,
                 w1_name,
@@ -1669,61 +1980,47 @@ pub(crate) fn parse_keypoint_refiner_dag(
                 f8_ch: f8_sh.ch,
                 f8_h: f8_sh.h,
                 f8_w: f8_sh.w,
+                f4_shape: f4_dims,
                 hidden,
                 out_dim,
             }
         }
-        other => bail!("unsupported semantic head Concat arity {other} (expected 2 or 4)"),
+        other => bail!("unsupported semantic head Concat arity {other} (expected 2, 4, or 6)"),
     };
 
     Ok((ops, shapes, sem_head))
 }
 
 // ============================================================================
-// Level Zero OpenCL-C Emitter for MaskedPool Corner-Gaussian Masked Pool + MLP
+// Level Zero OpenCL-C Emitters for CoordAttn and MaskedPool + MLP
 // ============================================================================
 
+/// Emits a single fused SLM workgroup kernel for zero-init residual Coordinate Attention
+/// directly in `fsv16` tensor layout:
+/// `y = relu(Conv1x1_s([mean_W(x), mean_H(x)]))`, `out = x * (1 + 0.5 * tanh(Conv1x1_h(y_h) + Conv1x1_w(y_w)))`.
 #[expect(
-    clippy::too_many_arguments,
     clippy::too_many_lines,
-    clippy::similar_names,
-    reason = "emits fused MaskedPool GAP/GMP(s16) + corner-Gaussian masked pool(fuse8) + 2-layer MLP kernel"
+    reason = "emits fused 1D H/W pooling + bottleneck 1x1 convs + residual tanh gate in fsv16 layout"
 )]
-fn emit_l0_masked_pool_corner_pool_mlp(
+fn emit_l0_coord_attn(
     target: &TargetSpec,
-    s16_ch: usize,
-    s16_h: usize,
-    s16_w: usize,
-    f8_ch: usize,
-    f8_h: usize,
-    f8_w: usize,
-    hidden: usize,
-    out_dim: usize,
+    ch: usize,
+    h: usize,
+    w: usize,
+    mid: usize,
     dtype: VisionDType,
 ) -> (String, String, u32) {
-    let s16_c16 = s16_ch.div_ceil(16);
-    let f8_c16 = f8_ch.div_ceil(16);
-    let s16_hw = s16_h * s16_w;
-    let f8_hw = f8_h * f8_w;
-    let feat_dim = s16_ch * 2 + f8_ch * 2;
-    let wg = s16_ch
-        .max(f8_ch)
-        .max(f8_hw)
-        .max(hidden)
-        .max(out_dim)
-        .next_power_of_two()
-        .clamp(64, 256) as u32;
+    let c16 = ch.div_ceil(16);
+    let hw = h * w;
+    let wg: u32 = if ch * hw <= 4096 { 128 } else { 256 };
     let need_f16 = dtype == VisionDType::F16;
     let s_ty = if need_f16 { "half" } else { "float" };
-    let entry = format!(
-        "l0_masked_pool_c{s16_ch}x{s16_h}x{s16_w}_f{f8_ch}x{f8_h}x{f8_w}_h{hidden}_o{out_dim}_{}",
-        dtype.label()
-    );
+    let entry = format!("l0_coord_attn_c{ch}x{h}x{w}_m{mid}_{}", dtype.label());
 
     let mut out = String::with_capacity(4096);
     let _ = writeln!(
         out,
-        "// Auto-generated by Laminar Level Zero MaskedPool Corner-Gaussian Pool + MLP Emitter\n\
+        "// Auto-generated by Laminar Level Zero Coordinate Attention Emitter\n\
          // Target: {}",
         target.id
     );
@@ -1734,8 +2031,266 @@ fn emit_l0_masked_pool_corner_pool_mlp(
         out,
         "__attribute__((reqd_work_group_size({wg}, 1, 1)))\n\
          kernel void {entry}(\n\
+             global const {s_ty}* restrict in_data,\n\
+             global const float* restrict ws_data,\n\
+             global const float* restrict bs_data,\n\
+             global const float* restrict wh_data,\n\
+             global const float* restrict bh_data,\n\
+             global const float* restrict ww_data,\n\
+             global const float* restrict bw_data,\n\
+             global {s_ty}* restrict out_data,\n\
+             uint batch\n\
+         ) {{\n\
+             const uint C = {ch}u;\n\
+             const uint C16 = {c16}u;\n\
+             const uint H = {h}u;\n\
+             const uint W = {w}u;\n\
+             const uint HW = {hw}u;\n\
+             const uint MID = {mid}u;\n\
+             const uint WG = {wg}u;\n\
+             const float INV_W = {inv_w:.10e}f;\n\
+             const float INV_H = {inv_h:.10e}f;\n\
+             local float s_xh[{ch_h}];\n\
+             local float s_xw[{ch_w}];\n\
+             local float s_yh[{mid_h}];\n\
+             local float s_yw[{mid_w}];\n\
+             \n\
+             uint b = get_group_id(0);\n\
+             if (b >= batch) return;\n\
+             uint tid = get_local_id(0);\n\
+             \n\
+             // 1. Directional 1D average pooling along W (s_xh[C, H]) and H (s_xw[C, W]).\n\
+             for (uint idx = tid; idx < C * H; idx += WG) {{\n\
+                 uint c = idx / H;\n\
+                 uint y = idx - c * H;\n\
+                 uint c16 = c >> 4u;\n\
+                 uint lane = c & 15u;\n\
+                 uint row_base = ((b * C16 + c16) * HW + y * W) * 16u + lane;\n\
+                 float sum = 0.0f;\n\
+                 for (uint x = 0u; x < W; ++x) {{\n\
+                     sum += (float)in_data[row_base + x * 16u];\n\
+                 }}\n\
+                 s_xh[idx] = sum * INV_W;\n\
+             }}\n\
+             for (uint idx = tid; idx < C * W; idx += WG) {{\n\
+                 uint c = idx / W;\n\
+                 uint x = idx - c * W;\n\
+                 uint c16 = c >> 4u;\n\
+                 uint lane = c & 15u;\n\
+                 uint col_base = ((b * C16 + c16) * HW + x) * 16u + lane;\n\
+                 float sum = 0.0f;\n\
+                 for (uint y = 0u; y < H; ++y) {{\n\
+                     sum += (float)in_data[col_base + y * W * 16u];\n\
+                 }}\n\
+                 s_xw[idx] = sum * INV_H;\n\
+             }}\n\
+             barrier(CLK_LOCAL_MEM_FENCE);\n\
+             \n\
+             // 2. Shared 1x1 bottleneck projection + ReLU.\n\
+             for (uint idx = tid; idx < MID * H; idx += WG) {{\n\
+                 uint m = idx / H;\n\
+                 uint y = idx - m * H;\n\
+                 float acc = bs_data[m];\n\
+                 uint wrow = m * C;\n\
+                 for (uint c = 0u; c < C; ++c) {{\n\
+                     acc = fma(ws_data[wrow + c], s_xh[c * H + y], acc);\n\
+                 }}\n\
+                 s_yh[idx] = fmax(acc, 0.0f);\n\
+             }}\n\
+             for (uint idx = tid; idx < MID * W; idx += WG) {{\n\
+                 uint m = idx / W;\n\
+                 uint x = idx - m * W;\n\
+                 float acc = bs_data[m];\n\
+                 uint wrow = m * C;\n\
+                 for (uint c = 0u; c < C; ++c) {{\n\
+                     acc = fma(ws_data[wrow + c], s_xw[c * W + x], acc);\n\
+                 }}\n\
+                 s_yw[idx] = fmax(acc, 0.0f);\n\
+             }}\n\
+             barrier(CLK_LOCAL_MEM_FENCE);\n\
+             \n\
+             // 3. Directional 1x1 expansions (reuse s_xh/s_xw SLM for g_h/g_w).\n\
+             for (uint idx = tid; idx < C * H; idx += WG) {{\n\
+                 uint c = idx / H;\n\
+                 uint y = idx - c * H;\n\
+                 float acc = bh_data[c];\n\
+                 uint wrow = c * MID;\n\
+                 for (uint m = 0u; m < MID; ++m) {{\n\
+                     acc = fma(wh_data[wrow + m], s_yh[m * H + y], acc);\n\
+                 }}\n\
+                 s_xh[idx] = acc;\n\
+             }}\n\
+             for (uint idx = tid; idx < C * W; idx += WG) {{\n\
+                 uint c = idx / W;\n\
+                 uint x = idx - c * W;\n\
+                 float acc = bw_data[c];\n\
+                 uint wrow = c * MID;\n\
+                 for (uint m = 0u; m < MID; ++m) {{\n\
+                     acc = fma(ww_data[wrow + m], s_yw[m * W + x], acc);\n\
+                 }}\n\
+                 s_xw[idx] = acc;\n\
+             }}\n\
+             barrier(CLK_LOCAL_MEM_FENCE);\n\
+             \n\
+             // 4. Apply residual gate x * (1 + 0.5 * tanh(g_h + g_w)) in coalesced fsv16 order.\n\
+             const uint total_fsv = C16 * HW * 16u;\n\
+             const uint batch_off = b * total_fsv;\n\
+             for (uint idx = tid; idx < total_fsv; idx += WG) {{\n\
+                 uint lane = idx & 15u;\n\
+                 uint tmp = idx >> 4u;\n\
+                 uint c16 = tmp / HW;\n\
+                 uint hw = tmp - c16 * HW;\n\
+                 uint c = (c16 << 4u) + lane;\n\
+                 if (c < C) {{\n\
+                     uint y = hw / W;\n\
+                     uint x = hw - y * W;\n\
+                     float v = (float)in_data[batch_off + idx];\n\
+                     float gate = fma(0.5f, tanh(s_xh[c * H + y] + s_xw[c * W + x]), 1.0f);\n\
+                     out_data[batch_off + idx] = ({s_ty})(v * gate);\n\
+                 }} else {{\n\
+                     out_data[batch_off + idx] = ({s_ty})(0.0f);\n\
+                 }}\n\
+             }}\n\
+         }}",
+        inv_w = 1.0f64 / (w as f64),
+        inv_h = 1.0f64 / (h as f64),
+        ch_h = ch * h,
+        ch_w = ch * w,
+        mid_h = mid * h,
+        mid_w = mid * w,
+    );
+
+    (out, entry, wg)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::similar_names,
+    reason = "emits fused MaskedPool GAP/GMP(s16) + single/multi-scale corner-Gaussian masked pool + 2-layer MLP kernel"
+)]
+fn emit_l0_masked_pool_corner_pool_mlp(
+    target: &TargetSpec,
+    s16_ch: usize,
+    s16_h: usize,
+    s16_w: usize,
+    f8_ch: usize,
+    f8_h: usize,
+    f8_w: usize,
+    f4: Option<(usize, usize, usize)>,
+    hidden: usize,
+    out_dim: usize,
+    dtype: VisionDType,
+) -> (String, String, u32) {
+    let s16_c16 = s16_ch.div_ceil(16);
+    let f8_c16 = f8_ch.div_ceil(16);
+    let s16_hw = s16_h * s16_w;
+    let f8_hw = f8_h * f8_w;
+    let (f4_ch, f4_h, f4_w) = f4.unwrap_or((0, 0, 0));
+    let f4_c16 = f4_ch.div_ceil(16);
+    let f4_hw = f4_h * f4_w;
+    let has_f4 = f4.is_some();
+    let feat_dim = s16_ch * 2 + f8_ch * 2 + f4_ch * 2;
+    let wg = s16_ch
+        .max(f8_ch)
+        .max(f4_ch)
+        .max(f8_hw)
+        .max(f4_hw)
+        .max(hidden)
+        .max(out_dim)
+        .next_power_of_two()
+        .clamp(64, 256) as u32;
+    let need_f16 = dtype == VisionDType::F16;
+    let s_ty = if need_f16 { "half" } else { "float" };
+    let entry = if has_f4 {
+        format!(
+            "l0_masked_pool_c{s16_ch}x{s16_h}x{s16_w}_f{f8_ch}x{f8_h}x{f8_w}_m{f4_ch}x{f4_h}x{f4_w}_h{hidden}_o{out_dim}_{}",
+            dtype.label()
+        )
+    } else {
+        format!(
+            "l0_masked_pool_c{s16_ch}x{s16_h}x{s16_w}_f{f8_ch}x{f8_h}x{f8_w}_h{hidden}_o{out_dim}_{}",
+            dtype.label()
+        )
+    };
+
+    let mut out = String::with_capacity(5120);
+    let _ = writeln!(
+        out,
+        "// Auto-generated by Laminar Level Zero MaskedPool Corner-Gaussian Pool + MLP Emitter\n\
+         // Target: {}",
+        target.id
+    );
+    if need_f16 {
+        let _ = writeln!(out, "#pragma OPENCL EXTENSION cl_khr_fp16 : enable");
+    }
+    let f4_param = if has_f4 {
+        format!("             global const {s_ty}* restrict f4_data,\n")
+    } else {
+        String::new()
+    };
+    let f4_decls = if has_f4 {
+        format!(
+            "             const uint F4_CH = {f4_ch}u;\n\
+             const uint F4_C16 = {f4_c16}u;\n\
+             const uint F4_H = {f4_h}u;\n\
+             const uint F4_W = {f4_w}u;\n\
+             const uint F4_HW = {f4_hw}u;\n\
+             local float s_mask4[{f4_hw}];\n\
+             local float s_mask4_sum;\n"
+        )
+    } else {
+        String::new()
+    };
+    let f4_mask_fill = if has_f4 {
+        format!(
+            "             for (uint i = tid; i < F4_HW; i += {wg}u) {{\n\
+                 uint gy_i = i / F4_W;\n\
+                 uint gx_i = i - gy_i * F4_W;\n\
+                 float gx = ((float)gx_i + 0.5f) / (float)F4_W;\n\
+                 float gy = ((float)gy_i + 0.5f) / (float)F4_H;\n\
+                 float dx = (gx - cx) / sx;\n\
+                 float dy = (gy - cy) / sy;\n\
+                 s_mask4[i] = exp(-0.5f * (dx * dx + dy * dy));\n\
+             }}\n"
+        )
+    } else {
+        String::new()
+    };
+    let f4_mask_sum = if has_f4 {
+        "                 float ms4 = 0.0f;\n\
+                 for (uint i = 0u; i < F4_HW; ++i) ms4 += s_mask4[i];\n\
+                 s_mask4_sum = fmax(ms4, 1e-4f);\n"
+    } else {
+        ""
+    };
+    let f4_pool = if has_f4 {
+        "             // 3b. Pool high-res feature map with Gaussian mask into s_feat[2*S16_CH + 2*F8_CH ..].\n\
+             if (tid < F4_CH) {\n\
+                 uint c16 = tid >> 4u;\n\
+                 uint lane = tid & 15u;\n\
+                 uint base = (b * F4_C16 + c16) * (F4_HW * 16u) + lane;\n\
+                 float sum_v = 0.0f;\n\
+                 float max_v = -3.402823466e+38f;\n\
+                 for (uint i = 0u; i < F4_HW; ++i) {\n\
+                     float v = (float)f4_data[base + i * 16u] * s_mask4[i];\n\
+                     sum_v += v;\n\
+                     max_v = fmax(max_v, v);\n\
+                 }\n\
+                 uint f4_off = S16_CH * 2u + F8_CH * 2u;\n\
+                 s_feat[f4_off + tid] = sum_v / s_mask4_sum;\n\
+                 s_feat[f4_off + F4_CH + tid] = max_v;\n\
+             }\n"
+    } else {
+        ""
+    };
+    let _ = writeln!(
+        out,
+        "__attribute__((reqd_work_group_size({wg}, 1, 1)))\n\
+         kernel void {entry}(\n\
              global const {s_ty}* restrict s16_data,\n\
              global const {s_ty}* restrict f8_data,\n\
+{f4_param}\
              global const float* restrict corners_data,\n\
              global const float* restrict w1_data,\n\
              global const float* restrict b1_data,\n\
@@ -1757,6 +2312,7 @@ fn emit_l0_masked_pool_corner_pool_mlp(
              const uint OUT_DIM = {out_dim}u;\n\
              local float s_mask[{f8_hw}];\n\
              local float s_mask_sum;\n\
+{f4_decls}\
              local float s_feat[{feat_dim}];\n\
              local float s_hid[{hidden}];\n\
              \n\
@@ -1764,34 +2320,36 @@ fn emit_l0_masked_pool_corner_pool_mlp(
              if (b >= batch) return;\n\
              uint tid = get_local_id(0);\n\
              \n\
-             // 1. Compute 8x8 corner-centered Gaussian spatial mask from DSNT corners [b, 4, 2].\n\
-             if (tid < F8_HW) {{\n\
-                 uint cb = b * 8u;\n\
-                 float x0 = corners_data[cb + 0u]; float y0 = corners_data[cb + 1u];\n\
-                 float x1 = corners_data[cb + 2u]; float y1 = corners_data[cb + 3u];\n\
-                 float x2 = corners_data[cb + 4u]; float y2 = corners_data[cb + 5u];\n\
-                 float x3 = corners_data[cb + 6u]; float y3 = corners_data[cb + 7u];\n\
-                 float cx = 0.25f * (x0 + x1 + x2 + x3);\n\
-                 float cy = 0.25f * (y0 + y1 + y2 + y3);\n\
-                 float min_x = fmin(fmin(x0, x1), fmin(x2, x3));\n\
-                 float max_x = fmax(fmax(x0, x1), fmax(x2, x3));\n\
-                 float min_y = fmin(fmin(y0, y1), fmin(y2, y3));\n\
-                 float max_y = fmax(fmax(y0, y1), fmax(y2, y3));\n\
-                 float sx = clamp((max_x - min_x) * 0.5f, 0.14f, 0.5f);\n\
-                 float sy = clamp((max_y - min_y) * 0.5f, 0.14f, 0.5f);\n\
-                 uint gy_i = tid / F8_W;\n\
-                 uint gx_i = tid - gy_i * F8_W;\n\
+             // 1. Compute corner-centered Gaussian spatial mask(s) from DSNT corners [b, 4, 2].\n\
+             uint cb = b * 8u;\n\
+             float x0 = corners_data[cb + 0u]; float y0 = corners_data[cb + 1u];\n\
+             float x1 = corners_data[cb + 2u]; float y1 = corners_data[cb + 3u];\n\
+             float x2 = corners_data[cb + 4u]; float y2 = corners_data[cb + 5u];\n\
+             float x3 = corners_data[cb + 6u]; float y3 = corners_data[cb + 7u];\n\
+             float cx = 0.25f * (x0 + x1 + x2 + x3);\n\
+             float cy = 0.25f * (y0 + y1 + y2 + y3);\n\
+             float min_x = fmin(fmin(x0, x1), fmin(x2, x3));\n\
+             float max_x = fmax(fmax(x0, x1), fmax(x2, x3));\n\
+             float min_y = fmin(fmin(y0, y1), fmin(y2, y3));\n\
+             float max_y = fmax(fmax(y0, y1), fmax(y2, y3));\n\
+             float sx = clamp((max_x - min_x) * 0.5f, 0.14f, 0.5f);\n\
+             float sy = clamp((max_y - min_y) * 0.5f, 0.14f, 0.5f);\n\
+             for (uint i = tid; i < F8_HW; i += {wg}u) {{\n\
+                 uint gy_i = i / F8_W;\n\
+                 uint gx_i = i - gy_i * F8_W;\n\
                  float gx = ((float)gx_i + 0.5f) / (float)F8_W;\n\
                  float gy = ((float)gy_i + 0.5f) / (float)F8_H;\n\
                  float dx = (gx - cx) / sx;\n\
                  float dy = (gy - cy) / sy;\n\
-                 s_mask[tid] = exp(-0.5f * (dx * dx + dy * dy));\n\
+                 s_mask[i] = exp(-0.5f * (dx * dx + dy * dy));\n\
              }}\n\
+{f4_mask_fill}\
              barrier(CLK_LOCAL_MEM_FENCE);\n\
              if (tid == 0u) {{\n\
                  float ms = 0.0f;\n\
                  for (uint i = 0u; i < F8_HW; ++i) ms += s_mask[i];\n\
                  s_mask_sum = fmax(ms, 1e-4f);\n\
+{f4_mask_sum}\
              }}\n\
              barrier(CLK_LOCAL_MEM_FENCE);\n\
              \n\
@@ -1826,6 +2384,7 @@ fn emit_l0_masked_pool_corner_pool_mlp(
                  s_feat[f8_off + tid] = sum_v / s_mask_sum;\n\
                  s_feat[f8_off + F8_CH + tid] = max_v;\n\
              }}\n\
+{f4_pool}\
              barrier(CLK_LOCAL_MEM_FENCE);\n\
              \n\
              // 4. 2-layer semantic MLP (FEAT_DIM -> HIDDEN -> OUT_DIM).\n\
@@ -5204,11 +5763,59 @@ impl UnifiedVisionL0Session {
                         b2_idx,
                     });
                 }
+                ParsedOp::CoordAttn {
+                    input,
+                    output,
+                    shape,
+                    mid,
+                    ws_name,
+                    bs_name,
+                    wh_name,
+                    bh_name,
+                    ww_name,
+                    bw_name,
+                } => {
+                    let (src, entry, wg) = emit_l0_coord_attn(
+                        &target,
+                        shape.ch,
+                        shape.h,
+                        shape.w,
+                        mid,
+                        config.roi_dtype,
+                    );
+                    let kern = compile_or_get(&mut kernel_cache, src, &entry)?;
+                    let mut push_f32 = |name: &str| -> anyhow::Result<usize> {
+                        let t = roi_onnx
+                            .initializers
+                            .get(name)
+                            .ok_or_else(|| anyhow!("missing CoordAttn initializer {name}"))?;
+                        let buf = rt.alloc_host_f32(&t.floats)?;
+                        weight_bytes += buf.byte_len();
+                        let idx = s2_weight_bufs.len();
+                        s2_weight_bufs.push(buf);
+                        Ok(idx)
+                    };
+                    s2_ops.push(CompiledOp::CoordAttn {
+                        kern,
+                        group_count: [u32::try_from(max_batch)?, 1, 1],
+                        group_size: [wg, 1, 1],
+                        input,
+                        output,
+                        ws_idx: push_f32(&ws_name)?,
+                        bs_idx: push_f32(&bs_name)?,
+                        wh_idx: push_f32(&wh_name)?,
+                        bh_idx: push_f32(&bh_name)?,
+                        ww_idx: push_f32(&ww_name)?,
+                        bw_idx: push_f32(&bw_name)?,
+                    });
+                }
                 ParsedOp::MaskedPoolMlp {
                     s16_input,
                     f8_input,
+                    f4_input,
                     s16_shape,
                     f8_shape,
+                    f4_shape,
                     hidden,
                     out_dim,
                     w1_name,
@@ -5216,6 +5823,7 @@ impl UnifiedVisionL0Session {
                     w2_name,
                     b2_name,
                 } => {
+                    let f4_dims = f4_shape.as_ref().map(|s| (s.ch, s.h, s.w));
                     let (src, entry, wg) = emit_l0_masked_pool_corner_pool_mlp(
                         &target,
                         s16_shape.ch,
@@ -5224,6 +5832,7 @@ impl UnifiedVisionL0Session {
                         f8_shape.ch,
                         f8_shape.h,
                         f8_shape.w,
+                        f4_dims,
                         hidden,
                         out_dim,
                         config.roi_dtype,
@@ -5264,6 +5873,7 @@ impl UnifiedVisionL0Session {
                         group_size: [wg, 1, 1],
                         s16_input,
                         f8_input,
+                        f4_input,
                         w1_idx,
                         b1_idx,
                         w2_idx,
@@ -5304,6 +5914,10 @@ impl UnifiedVisionL0Session {
                     s2_last.insert(lat.clone(), step);
                     s2_prod.insert(output.clone(), step);
                 }
+                CompiledOp::CoordAttn { input, output, .. } => {
+                    s2_last.insert(input.clone(), step);
+                    s2_prod.insert(output.clone(), step);
+                }
                 CompiledOp::Dsnt { logits, .. } => {
                     s2_last.insert(logits.clone(), step);
                 }
@@ -5313,10 +5927,14 @@ impl UnifiedVisionL0Session {
                 CompiledOp::MaskedPoolMlp {
                     s16_input,
                     f8_input,
+                    f4_input,
                     ..
                 } => {
                     s2_last.insert(s16_input.clone(), step);
                     s2_last.insert(f8_input.clone(), step);
+                    if let Some(f4) = f4_input {
+                        s2_last.insert(f4.clone(), step);
+                    }
                 }
             }
         }
@@ -5914,6 +6532,36 @@ impl UnifiedVisionL0Session {
                         gs,
                     )?;
                 }
+                CompiledOp::CoordAttn {
+                    kern,
+                    group_count,
+                    group_size,
+                    input,
+                    output,
+                    ws_idx,
+                    bs_idx,
+                    wh_idx,
+                    bh_idx,
+                    ww_idx,
+                    bw_idx,
+                } => {
+                    gb.add_dispatch(
+                        kern,
+                        &[
+                            s2_arg(input)?,
+                            LevelZeroArg::Buffer(&self.s2_weight_bufs[*ws_idx]),
+                            LevelZeroArg::Buffer(&self.s2_weight_bufs[*bs_idx]),
+                            LevelZeroArg::Buffer(&self.s2_weight_bufs[*wh_idx]),
+                            LevelZeroArg::Buffer(&self.s2_weight_bufs[*bh_idx]),
+                            LevelZeroArg::Buffer(&self.s2_weight_bufs[*ww_idx]),
+                            LevelZeroArg::Buffer(&self.s2_weight_bufs[*bw_idx]),
+                            s2_arg(output)?,
+                            LevelZeroArg::U32(bu),
+                        ],
+                        *group_count,
+                        *group_size,
+                    )?;
+                }
                 CompiledOp::Dsnt { spec, kern, logits } => {
                     let (gc, gs) = level_zero_dispatch_dims(spec, bu);
                     gb.add_dispatch(
@@ -5959,27 +6607,48 @@ impl UnifiedVisionL0Session {
                     group_size,
                     s16_input,
                     f8_input,
+                    f4_input,
                     w1_idx,
                     b1_idx,
                     w2_idx,
                     b2_idx,
                 } => {
-                    gb.add_dispatch(
-                        kern,
-                        &[
-                            s2_arg(s16_input)?,
-                            s2_arg(f8_input)?,
-                            LevelZeroArg::Buffer(&self.corners_buf),
-                            LevelZeroArg::Buffer(&self.s2_weight_bufs[*w1_idx]),
-                            LevelZeroArg::Buffer(&self.s2_weight_bufs[*b1_idx]),
-                            LevelZeroArg::Buffer(&self.s2_weight_bufs[*w2_idx]),
-                            LevelZeroArg::Buffer(&self.s2_weight_bufs[*b2_idx]),
-                            LevelZeroArg::Buffer(&self.sem_buf),
-                            LevelZeroArg::U32(bu),
-                        ],
-                        *group_count,
-                        *group_size,
-                    )?;
+                    if let Some(f4_name) = f4_input {
+                        gb.add_dispatch(
+                            kern,
+                            &[
+                                s2_arg(s16_input)?,
+                                s2_arg(f8_input)?,
+                                s2_arg(f4_name)?,
+                                LevelZeroArg::Buffer(&self.corners_buf),
+                                LevelZeroArg::Buffer(&self.s2_weight_bufs[*w1_idx]),
+                                LevelZeroArg::Buffer(&self.s2_weight_bufs[*b1_idx]),
+                                LevelZeroArg::Buffer(&self.s2_weight_bufs[*w2_idx]),
+                                LevelZeroArg::Buffer(&self.s2_weight_bufs[*b2_idx]),
+                                LevelZeroArg::Buffer(&self.sem_buf),
+                                LevelZeroArg::U32(bu),
+                            ],
+                            *group_count,
+                            *group_size,
+                        )?;
+                    } else {
+                        gb.add_dispatch(
+                            kern,
+                            &[
+                                s2_arg(s16_input)?,
+                                s2_arg(f8_input)?,
+                                LevelZeroArg::Buffer(&self.corners_buf),
+                                LevelZeroArg::Buffer(&self.s2_weight_bufs[*w1_idx]),
+                                LevelZeroArg::Buffer(&self.s2_weight_bufs[*b1_idx]),
+                                LevelZeroArg::Buffer(&self.s2_weight_bufs[*w2_idx]),
+                                LevelZeroArg::Buffer(&self.s2_weight_bufs[*b2_idx]),
+                                LevelZeroArg::Buffer(&self.sem_buf),
+                                LevelZeroArg::U32(bu),
+                            ],
+                            *group_count,
+                            *group_size,
+                        )?;
+                    }
                 }
             }
         }
@@ -6387,6 +7056,7 @@ mod tests {
             64,
             8,
             8,
+            None,
             128,
             15,
             VisionDType::F16,
@@ -6396,6 +7066,31 @@ mod tests {
         assert!(src.contains("s_mask[64]"));
         assert!(src.contains("s_feat[320]"));
         assert_eq!(wg, 128);
+
+        let (src_ms, entry_ms, wg_ms) = emit_l0_masked_pool_corner_pool_mlp(
+            &target,
+            96,
+            4,
+            4,
+            64,
+            8,
+            8,
+            Some((48, 16, 16)),
+            128,
+            25,
+            VisionDType::F16,
+        );
+        assert!(src_ms.contains(&entry_ms));
+        assert!(src_ms.contains("s_mask4[256]"));
+        assert!(src_ms.contains("s_feat[416]"));
+        assert_eq!(wg_ms, 256);
+
+        let (src_ca, entry_ca, wg_ca) =
+            emit_l0_coord_attn(&target, 48, 16, 16, 16, VisionDType::F16);
+        assert!(src_ca.contains(&entry_ca));
+        assert!(src_ca.contains("s_xh[768]"));
+        assert!(src_ca.contains("tanh("));
+        assert_eq!(wg_ca, 256);
     }
 
     #[test]

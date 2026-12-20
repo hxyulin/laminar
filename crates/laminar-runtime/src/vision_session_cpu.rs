@@ -1222,14 +1222,25 @@ impl KeypointRefinerCpuSession {
                 ParsedOp::Dsnt { logits, .. } => {
                     last_use.insert(logits.clone(), step);
                 }
+                ParsedOp::CoordAttn { .. } => {
+                    anyhow::bail!(
+                        "CoordAttn is not yet supported on KeypointRefinerCpuSession; use KeypointRefinerL0Session"
+                    );
+                }
                 ParsedOp::GapGmpMlp { input, .. } => {
                     last_use.insert(input.clone(), step);
                 }
                 ParsedOp::MaskedPoolMlp {
                     s16_input,
                     f8_input,
+                    f4_input,
                     ..
                 } => {
+                    if f4_input.is_some() {
+                        anyhow::bail!(
+                            "multi-scale MaskedPoolMlp is not yet supported on KeypointRefinerCpuSession; use KeypointRefinerL0Session"
+                        );
+                    }
                     last_use.insert(s16_input.clone(), step);
                     last_use.insert(f8_input.clone(), step);
                 }
@@ -1329,6 +1340,11 @@ impl KeypointRefinerCpuSession {
                 }
                 ParsedOp::UpsampleAdd { .. } => backings.push(RoiBacking::Upsample),
                 ParsedOp::Dsnt { .. } => backings.push(RoiBacking::Dsnt),
+                ParsedOp::CoordAttn { .. } => {
+                    anyhow::bail!(
+                        "CoordAttn is not yet supported on KeypointRefinerCpuSession; use KeypointRefinerL0Session"
+                    );
+                }
                 ParsedOp::GapGmpMlp {
                     w1_name,
                     b1_name,
