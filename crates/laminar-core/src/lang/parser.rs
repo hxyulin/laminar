@@ -7360,6 +7360,9 @@ impl Parser {
                         "dsa_idx_k_norm_append" => AttentionOp::DsaIdxKNormAppend,
                         "dsa_indexer_topk" => AttentionOp::DsaIndexerTopk,
                         "gqa_attn_sink" => AttentionOp::GqaAttnSink,
+                        "rope_interleaved_partial" => AttentionOp::RopeInterleavedPartial,
+                        "sparse_kv_attn_sink" => AttentionOp::SparseKvAttnSink,
+                        "indexer_score" => AttentionOp::IndexerScore,
                         other => {
                             return Err(ParseError::new(
                                 sp,
@@ -7571,6 +7574,10 @@ impl Parser {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Parses all UtilityOp variants and derives canonical default encodings."
+    )]
     fn parse_utility_desc_block(&mut self, block_span: Span) -> Result<UtilitySpec, ParseError> {
         self.expect(&TokenKind::LParen)?;
         let mut op: Option<UtilityOp> = None;
@@ -7599,6 +7606,11 @@ impl Parser {
                         "mhc_mix" => UtilityOp::MhcMix,
                         "conv1d_short" => UtilityOp::Conv1dShort,
                         "delta_rule_step" => UtilityOp::DeltaRuleStep,
+                        "mhc_sinkhorn" => UtilityOp::MhcSinkhorn,
+                        "mhc_pre" => UtilityOp::MhcPre,
+                        "mhc_post" => UtilityOp::MhcPost,
+                        "gated_stream_inject" => UtilityOp::GatedStreamInject,
+                        "gemm_fp8_b32_ue8m0" => UtilityOp::GemmFp8B32Ue8m0,
                         other => {
                             return Err(ParseError::new(
                                 sp,
@@ -7628,7 +7640,7 @@ impl Parser {
 
         let op_val = require_field(op, "op", "utility_desc", block_span)?;
         let default_in = match op_val {
-            UtilityOp::Argmax => QuantEncoding::F32,
+            UtilityOp::Argmax | UtilityOp::MhcSinkhorn => QuantEncoding::F32,
             UtilityOp::EmbedQuant => QuantEncoding::Nvfp4,
             UtilityOp::QuantActNvfp4
             | UtilityOp::QuantActFp8E4m3
@@ -7642,7 +7654,11 @@ impl Parser {
             | UtilityOp::AttnResMix
             | UtilityOp::MhcMix
             | UtilityOp::Conv1dShort
-            | UtilityOp::DeltaRuleStep => QuantEncoding::Bf16,
+            | UtilityOp::DeltaRuleStep
+            | UtilityOp::MhcPre
+            | UtilityOp::MhcPost
+            | UtilityOp::GatedStreamInject
+            | UtilityOp::GemmFp8B32Ue8m0 => QuantEncoding::Bf16,
         };
         let default_out = match op_val {
             UtilityOp::EmbedQuant
@@ -7654,12 +7670,16 @@ impl Parser {
             | UtilityOp::AttnResMix
             | UtilityOp::MhcMix
             | UtilityOp::Conv1dShort
-            | UtilityOp::DeltaRuleStep => QuantEncoding::Bf16,
+            | UtilityOp::DeltaRuleStep
+            | UtilityOp::MhcPre
+            | UtilityOp::MhcPost
+            | UtilityOp::GatedStreamInject
+            | UtilityOp::GemmFp8B32Ue8m0 => QuantEncoding::Bf16,
             UtilityOp::Argmax => QuantEncoding::U32,
             UtilityOp::QuantActNvfp4 => QuantEncoding::Nvfp4,
             UtilityOp::QuantActFp8E4m3 => QuantEncoding::Fp8E4m3,
             UtilityOp::QuantActInt8 => QuantEncoding::Int8,
-            UtilityOp::EmbedWideInit => QuantEncoding::F32,
+            UtilityOp::EmbedWideInit | UtilityOp::MhcSinkhorn => QuantEncoding::F32,
         };
         Ok(UtilitySpec {
             op: op_val,
@@ -7717,6 +7737,7 @@ impl Parser {
                         "mxfp8" => MoeWeightEnc::Mxfp8,
                         "mxfp4" => MoeWeightEnc::Mxfp4,
                         "nvfp4" => MoeWeightEnc::Nvfp4,
+                        "nvfp4_pe" => MoeWeightEnc::Nvfp4Pe,
                         "int8" => MoeWeightEnc::Int8,
                         "absvq_256" => MoeWeightEnc::AbsVq256,
                         "absvq_4096" => MoeWeightEnc::AbsVq4096,
@@ -7752,6 +7773,7 @@ impl Parser {
                     let parsed = match kw.as_str() {
                         "none" => MoeActivation::None,
                         "swiglu" => MoeActivation::SwiGlu,
+                        "clamped_swiglu" => MoeActivation::ClampedSwiGlu,
                         "clamped_relu2" => MoeActivation::ClampedRelu2,
                         "relu2" => MoeActivation::Relu2,
                         other => {

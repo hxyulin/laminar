@@ -364,3 +364,11 @@ kernel laminar_gemm_bf16_small_n {
         u32_dims = true,
     );
 }
+
+#[doc("Canonical block-32x32 FP8 E4M3 + UE8M0 W8A16 GEMV/GEMM.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_gemm_fp8_b32_ue8m0_bf16 {
+    utility_desc(
+        op = gemm_fp8_b32_ue8m0,
+    );
+}

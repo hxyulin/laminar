@@ -55,3 +55,35 @@ kernel laminar_mhc_mix_bf16 {
         op = mhc_mix,
     );
 }
+
+#[doc("Canonical dynamic per-token mHC Sinkhorn projection (mixes -> pre, post, doubly-stochastic comb).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_mhc_sinkhorn_f32 {
+    utility_desc(
+        op = mhc_sinkhorn,
+    );
+}
+
+#[doc("Canonical dynamic per-token mHC stream pre-contraction: y[t, d] = sum_j pre[t, j] * x[t, j, d].")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_mhc_pre_bf16 {
+    utility_desc(
+        op = mhc_pre,
+    );
+}
+
+#[doc("Canonical dynamic per-token mHC stream post-update: out[t, k, d] = post[t, k] * branch[t, d] + sum_j comb[t, j, k] * residual[t, j, d].")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_mhc_post_bf16 {
+    utility_desc(
+        op = mhc_post,
+    );
+}
+
+#[doc("Canonical multi-stream gated residual injection: out[t, s, d] = h[t, s, d] + gate(h, key, qk_weight) * value[t, d].")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_gated_stream_inject_bf16 {
+    utility_desc(
+        op = gated_stream_inject,
+    );
+}

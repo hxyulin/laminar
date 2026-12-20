@@ -90,3 +90,22 @@ kernel laminar_gqa_attn_sink_bf16 {
         mask = sliding_window,
     );
 }
+
+#[doc("Canonical sparse indirect shared-KV (K == V) attention with -1 sentinel skip and per-head attention sink.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_sparse_kv_attn_sink_bf16 {
+    attention_desc(
+        op = sparse_kv_attn_sink,
+        kv_enc = bf16,
+        mask = sparse_topk,
+    );
+}
+
+#[doc("Canonical sparse indexer scoring: scores[t, s] = sum_h relu(dot(q[t, h], k[s])) * weights[t, h].")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_indexer_score_bf16 {
+    attention_desc(
+        op = indexer_score,
+        kv_enc = bf16,
+    );
+}

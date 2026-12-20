@@ -4559,7 +4559,6 @@ fn sanitize_glsl_ident(name: &str) -> String {
 #[expect(
     clippy::too_many_lines,
     clippy::items_after_statements,
-    clippy::if_not_else,
     reason = "Vulkan GLSL 4.60 compute shader lowering for composable TileProgramSpec."
 )]
 fn emit_tile_program_vulkan(
@@ -4926,6 +4925,9 @@ fn emit_tile_program_vulkan(
         }
     }
 
+    if spec.has_fwht256() {
+        let _ = writeln!(out, "\nshared float _vk_fwht[256];");
+    }
     let _ = writeln!(out, "\nvoid main() {{");
     let _ = writeln!(out, "    int tid = int(gl_LocalInvocationID.x);");
     let has_red = spec.has_reduction();
@@ -5139,7 +5141,73 @@ fn emit_tile_program_vulkan(
         }
     }
 
-    if !has_red {
+    if !has_red && spec.has_fwht256() {
+        // 3-phase shared-memory 256-point normalized FWHT (wave32/wave64 agnostic).
+        let fwht_idx = spec.stmts.iter().position(|s| {
+            matches!(
+                s,
+                TileStmt::Let {
+                    expr: TileExpr::Fwht256(_),
+                    ..
+                }
+            )
+        });
+        if let Some(fidx) = fwht_idx
+            && let TileStmt::Let {
+                name: dst_var,
+                expr: TileExpr::Fwht256(inner),
+                ..
+            } = &spec.stmts[fidx]
+        {
+            let _ = writeln!(
+                out,
+                "    for (int _e = {init_e}; _e < {extent_expr}; _e += {stride_expr}) {{"
+            );
+            emit_vk_body(
+                out,
+                "        ",
+                &spec.stmts[..fidx],
+                &scalar_names,
+                &buf_encs,
+                "_e",
+            );
+            let inner_s = glsl_expr(inner, &scalar_names, &buf_encs, "_e");
+            let _ = writeln!(out, "        _vk_fwht[_e] = {inner_s};");
+            let _ = writeln!(out, "    }}");
+            let _ = writeln!(out, "    memoryBarrierShared(); barrier();");
+            let _ = writeln!(out, "    for (int _st = 1; _st < 256; _st <<= 1) {{");
+            let _ = writeln!(
+                out,
+                "        for (int _p = tid; _p < 128; _p += {threads}) {{"
+            );
+            let _ = writeln!(out, "            int _g = _p / _st;");
+            let _ = writeln!(out, "            int _o = _p - _g * _st;");
+            let _ = writeln!(out, "            int _i0 = _g * (_st << 1) + _o;");
+            let _ = writeln!(out, "            int _i1 = _i0 + _st;");
+            let _ = writeln!(out, "            float _a = _vk_fwht[_i0];");
+            let _ = writeln!(out, "            float _b = _vk_fwht[_i1];");
+            let _ = writeln!(out, "            _vk_fwht[_i0] = _a + _b;");
+            let _ = writeln!(out, "            _vk_fwht[_i1] = _a - _b;");
+            let _ = writeln!(out, "        }}");
+            let _ = writeln!(out, "        memoryBarrierShared(); barrier();");
+            let _ = writeln!(out, "    }}");
+            let sdst = sanitize_glsl_ident(dst_var);
+            let _ = writeln!(
+                out,
+                "    for (int _e = {init_e}; _e < {extent_expr}; _e += {stride_expr}) {{"
+            );
+            let _ = writeln!(out, "        float {sdst} = _vk_fwht[_e] * 0.0625;");
+            emit_vk_body(
+                out,
+                "        ",
+                &spec.stmts[fidx + 1..],
+                &scalar_names,
+                &buf_encs,
+                "_e",
+            );
+            let _ = writeln!(out, "    }}");
+        }
+    } else if !has_red {
         let _ = writeln!(
             out,
             "    for (int _e = {init_e}; _e < {extent_expr}; _e += {stride_expr}) {{"

@@ -56,6 +56,16 @@ pub enum UtilityOp {
     Conv1dShort,
     /// Generic Gated Delta-Rule / KDA / GDN linear-attention recurrence (scalar or per-key-dim vector decay).
     DeltaRuleStep,
+    /// Dynamic per-token mHC Sinkhorn projection (`mixes -> pre, post, doubly-stochastic comb`).
+    MhcSinkhorn,
+    /// Dynamic per-token mHC stream pre-contraction (`y[t, d] = sum_j pre[t, j] * x[t, j, d]`).
+    MhcPre,
+    /// Dynamic per-token mHC stream post-update (`out[t, k, d] = post[t, k] * branch[t, d] + sum_j comb[t, j, k] * residual[t, j, d]`).
+    MhcPost,
+    /// Multi-stream gated residual injection (`out[t, s, d] = h[t, s, d] + gate(h, key, qk_weight) * value[t, d]`).
+    GatedStreamInject,
+    /// Block-32x32 FP8 E4M3 + UE8M0 W8A16 GEMV/GEMM (`y[m, n] = sum_k x[m, k] * fp8(w[n, k]) * 2^(scale[n/32, k/32] - 127)`).
+    GemmFp8B32Ue8m0,
 }
 
 impl UtilityOp {
@@ -78,6 +88,11 @@ impl UtilityOp {
             Self::MhcMix => "mhc_mix",
             Self::Conv1dShort => "conv1d_short",
             Self::DeltaRuleStep => "delta_rule_step",
+            Self::MhcSinkhorn => "mhc_sinkhorn",
+            Self::MhcPre => "mhc_pre",
+            Self::MhcPost => "mhc_post",
+            Self::GatedStreamInject => "gated_stream_inject",
+            Self::GemmFp8B32Ue8m0 => "gemm_fp8_b32_ue8m0",
         }
     }
 }
@@ -112,7 +127,9 @@ impl UtilitySpec {
     pub const fn primary_encoding(&self) -> QuantEncoding {
         match self.op {
             UtilityOp::EmbedQuant | UtilityOp::QuantActNvfp4 => QuantEncoding::Nvfp4,
-            UtilityOp::QuantActFp8E4m3 | UtilityOp::GemvFp8 => QuantEncoding::Fp8E4m3,
+            UtilityOp::QuantActFp8E4m3 | UtilityOp::GemvFp8 | UtilityOp::GemmFp8B32Ue8m0 => {
+                QuantEncoding::Fp8E4m3
+            }
             UtilityOp::QuantActInt8 | UtilityOp::LinearInt8Dp4a => QuantEncoding::Int8,
             UtilityOp::Argmax
             | UtilityOp::EmbedWideInit
@@ -122,7 +139,11 @@ impl UtilitySpec {
             | UtilityOp::AttnResMix
             | UtilityOp::MhcMix
             | UtilityOp::Conv1dShort
-            | UtilityOp::DeltaRuleStep => self.in_enc,
+            | UtilityOp::DeltaRuleStep
+            | UtilityOp::MhcSinkhorn
+            | UtilityOp::MhcPre
+            | UtilityOp::MhcPost
+            | UtilityOp::GatedStreamInject => self.in_enc,
         }
     }
 
@@ -140,7 +161,12 @@ impl UtilitySpec {
             | UtilityOp::AttnResMix
             | UtilityOp::MhcMix
             | UtilityOp::Conv1dShort
-            | UtilityOp::DeltaRuleStep => self.out_enc,
+            | UtilityOp::DeltaRuleStep
+            | UtilityOp::MhcSinkhorn
+            | UtilityOp::MhcPre
+            | UtilityOp::MhcPost
+            | UtilityOp::GatedStreamInject
+            | UtilityOp::GemmFp8B32Ue8m0 => self.out_enc,
             UtilityOp::Argmax => QuantEncoding::U32,
             UtilityOp::QuantActNvfp4 | UtilityOp::QuantActFp8E4m3 => QuantEncoding::U8,
             UtilityOp::QuantActInt8 => QuantEncoding::Int8,
@@ -332,6 +358,63 @@ impl UtilitySpec {
                 scl("v_dim", QuantEncoding::U32),
                 scl("vector_decay", QuantEncoding::U32),
             ],
+            UtilityOp::MhcSinkhorn => vec![
+                buf("mixes", ArgRole::ActivationIn, QuantEncoding::F32, true),
+                buf("scale", ArgRole::ReadOnlyWeight, QuantEncoding::F32, true),
+                buf("base", ArgRole::ReadOnlyWeight, QuantEncoding::F32, true),
+                buf("pre", ArgRole::Output, QuantEncoding::F32, false),
+                buf("post", ArgRole::Output, QuantEncoding::F32, false),
+                buf("comb", ArgRole::Output, QuantEncoding::F32, false),
+                scl("n_tokens", QuantEncoding::U32),
+                scl("num_streams", QuantEncoding::U32),
+                scl("sinkhorn_iters", QuantEncoding::U32),
+                scl("eps", QuantEncoding::F32),
+            ],
+            UtilityOp::MhcPre => vec![
+                buf("x", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf("pre", ArgRole::ActivationIn, QuantEncoding::F32, true),
+                buf("y", ArgRole::Output, QuantEncoding::Bf16, false),
+                scl("n_tokens", QuantEncoding::U32),
+                scl("num_streams", QuantEncoding::U32),
+                scl("dim", QuantEncoding::U32),
+            ],
+            UtilityOp::MhcPost => vec![
+                buf("residual", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf("branch", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf("post", ArgRole::ActivationIn, QuantEncoding::F32, true),
+                buf("comb", ArgRole::ActivationIn, QuantEncoding::F32, true),
+                buf("out", ArgRole::Output, QuantEncoding::Bf16, false),
+                scl("n_tokens", QuantEncoding::U32),
+                scl("num_streams", QuantEncoding::U32),
+                scl("dim", QuantEncoding::U32),
+            ],
+            UtilityOp::GatedStreamInject => vec![
+                buf("h", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf("key", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf("value", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf(
+                    "qk_weight",
+                    ArgRole::ReadOnlyWeight,
+                    QuantEncoding::Bf16,
+                    true,
+                ),
+                buf("out", ArgRole::Output, QuantEncoding::Bf16, false),
+                scl("n_tokens", QuantEncoding::U32),
+                scl("num_streams", QuantEncoding::U32),
+                scl("dim", QuantEncoding::U32),
+                scl("eps", QuantEncoding::F32),
+                scl("clamp_min", QuantEncoding::F32),
+            ],
+            UtilityOp::GemmFp8B32Ue8m0 => vec![
+                buf("x", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf("w", ArgRole::ReadOnlyWeight, QuantEncoding::U8, true),
+                buf("scale", ArgRole::ReadOnlyWeight, QuantEncoding::U8, true),
+                buf("y", ArgRole::Output, QuantEncoding::Bf16, false),
+                scl("m", QuantEncoding::U32),
+                scl("n", QuantEncoding::U32),
+                scl("k", QuantEncoding::U32),
+                scl("s_stride", QuantEncoding::U32),
+            ],
         }
     }
 
@@ -365,6 +448,8 @@ impl UtilitySpec {
             | UtilityOp::MambaRmsnormGated => 8 * 4,
             UtilityOp::Argmax => 8 * 8,
             UtilityOp::AttnResMix => (64 * 2 + 8) * 4,
+            UtilityOp::MhcSinkhorn => 64 * 4,
+            UtilityOp::GatedStreamInject => 256 * 4,
             UtilityOp::QuantActInt8
             | UtilityOp::EmbedWideInit
             | UtilityOp::GemvFp8
@@ -373,7 +458,10 @@ impl UtilitySpec {
             | UtilityOp::Mamba2SsdScan
             | UtilityOp::MhcMix
             | UtilityOp::Conv1dShort
-            | UtilityOp::DeltaRuleStep => 0,
+            | UtilityOp::DeltaRuleStep
+            | UtilityOp::MhcPre
+            | UtilityOp::MhcPost
+            | UtilityOp::GemmFp8B32Ue8m0 => 0,
         }
     }
 
@@ -388,6 +476,8 @@ impl UtilitySpec {
                 | UtilityOp::MambaRmsnormGated => 8 * 4,
                 UtilityOp::Argmax => 256 * 8,
                 UtilityOp::AttnResMix => (64 * 2 + 8) * 4,
+                UtilityOp::MhcSinkhorn => 64 * 4,
+                UtilityOp::GatedStreamInject => 256 * 4,
                 UtilityOp::QuantActInt8
                 | UtilityOp::EmbedWideInit
                 | UtilityOp::GemvFp8
@@ -396,7 +486,10 @@ impl UtilitySpec {
                 | UtilityOp::Mamba2SsdScan
                 | UtilityOp::MhcMix
                 | UtilityOp::Conv1dShort
-                | UtilityOp::DeltaRuleStep => 0,
+                | UtilityOp::DeltaRuleStep
+                | UtilityOp::MhcPre
+                | UtilityOp::MhcPost
+                | UtilityOp::GemmFp8B32Ue8m0 => 0,
             };
         }
         self.estimated_smem_bytes()
@@ -406,7 +499,8 @@ impl UtilitySpec {
     #[must_use]
     pub const fn default_schedule(&self) -> TileSchedule {
         let block_threads = match self.op {
-            UtilityOp::Mamba2SsdScan => 128,
+            UtilityOp::MhcSinkhorn => 64,
+            UtilityOp::Mamba2SsdScan | UtilityOp::GemmFp8B32Ue8m0 => 128,
             _ => 256,
         };
         TileSchedule {
@@ -469,13 +563,23 @@ impl UtilitySpec {
                     "utility_desc `embed_wide_init` requires `in_enc = bf16` and `out_enc = f32`"
                 );
             }
+            UtilityOp::MhcSinkhorn => {
+                ensure!(
+                    self.in_enc == QuantEncoding::F32 && self.out_enc == QuantEncoding::F32,
+                    "utility_desc `mhc_sinkhorn` requires `in_enc = f32` and `out_enc = f32`"
+                );
+            }
             UtilityOp::Mamba2Conv1dSilu
             | UtilityOp::Mamba2SsdScan
             | UtilityOp::MambaRmsnormGated
             | UtilityOp::AttnResMix
             | UtilityOp::MhcMix
             | UtilityOp::Conv1dShort
-            | UtilityOp::DeltaRuleStep => {
+            | UtilityOp::DeltaRuleStep
+            | UtilityOp::MhcPre
+            | UtilityOp::MhcPost
+            | UtilityOp::GatedStreamInject
+            | UtilityOp::GemmFp8B32Ue8m0 => {
                 ensure!(
                     self.in_enc == QuantEncoding::Bf16 && self.out_enc == QuantEncoding::Bf16,
                     "utility_desc `{}` requires `in_enc = bf16` and `out_enc = bf16`",

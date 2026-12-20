@@ -13,3 +13,23 @@ kernel laminar_quant_act_fp8_e4m3 {
         op = quant_act_fp8_e4m3,
     );
 }
+
+#[doc("Canonical batched 256-point normalized Fast Walsh-Hadamard Transform (BF16 -> F32, 1 warp per 256-chunk).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_fwht256_bf16_to_f32(
+    act src: bf16,
+    out dst: f32,
+    param rows: u32,
+    param k: u32,
+) {
+    tile_program group_rows(rows = k / 256, groups = rows, width = 256) {
+        let x = load_tile(src, group * k + row * 256);
+        let y = fwht256(x);
+        store_tile(dst, group * k + row * 256, y);
+    }
+
+    schedule {
+        threads: 32,
+        tile: (1, 1, 256),
+    }
+}

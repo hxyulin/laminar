@@ -55,3 +55,13 @@ kernel laminar_dflash_qk_norm_rope_kv_append {
         qk_norm = standard,
     );
 }
+
+#[doc("Canonical in-place interleaved adjacent-pair partial RoPE (forward or conjugate inverse) on [rope_offset .. rope_offset + rope_dim].")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_rope_interleaved_partial_bf16 {
+    attention_desc(
+        op = rope_interleaved_partial,
+        kv_enc = bf16,
+        pos_enc = rope_interleaved,
+    );
+}

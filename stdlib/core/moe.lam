@@ -110,3 +110,60 @@ kernel laminar_moe_router_group_topk {
         top_k = 8,
     );
 }
+
+#[doc("Canonical AbsVQ-4D-256 (3.0625 bpw) routed expert fused Gate + Up + clamped SwiGLU.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_absvq4d256_gate_up_swiglu {
+    moe_desc(
+        op = expert_gate_up,
+        weight = absvq_4d256,
+        activation = clamped_swiglu,
+    );
+}
+
+#[doc("Canonical AbsVQ-4D-256 (3.0625 bpw) routed expert W2 + weighted combine.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_absvq4d256_w2_combine {
+    moe_desc(
+        op = expert_down_combine,
+        weight = absvq_4d256,
+    );
+}
+
+#[doc("Canonical AbsVQ-8D-4096 (2.5625 bpw) routed expert W2 + weighted combine.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_absvq4096_w2_combine {
+    moe_desc(
+        op = expert_down_combine,
+        weight = absvq_4096,
+    );
+}
+
+#[doc("Canonical OCP MXFP4 routed expert fused Gate + Up + clamped SwiGLU.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_mxfp4_gate_up_swiglu {
+    moe_desc(
+        op = expert_gate_up,
+        weight = mxfp4,
+        activation = clamped_swiglu,
+    );
+}
+
+#[doc("Canonical ModelOpt NVFP4 routed expert fused Gate + Up + clamped SwiGLU with per-expert F32 w_gs2 arrays.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_nvfp4_pe_gate_up_swiglu {
+    moe_desc(
+        op = expert_gate_up,
+        weight = nvfp4_pe,
+        activation = clamped_swiglu,
+    );
+}
+
+#[doc("Canonical ModelOpt NVFP4 routed expert W2 + weighted combine with per-expert F32 w_gs2 array.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_nvfp4_pe_w2_combine {
+    moe_desc(
+        op = expert_down_combine,
+        weight = nvfp4_pe,
+    );
+}

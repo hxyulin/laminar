@@ -645,7 +645,11 @@ pub fn emit_attention_desc_metal(
             );
             [512, 1, 1]
         }
-        AttentionOp::DsaIdxKNormAppend | AttentionOp::GqaAttnSink => {
+        AttentionOp::DsaIdxKNormAppend
+        | AttentionOp::GqaAttnSink
+        | AttentionOp::RopeInterleavedPartial
+        | AttentionOp::SparseKvAttnSink
+        | AttentionOp::IndexerScore => {
             unreachable!("AttentionOp is lowered by BlockIr")
         }
         AttentionOp::DsaIndexerTopk => {

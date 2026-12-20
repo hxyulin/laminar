@@ -49,6 +49,7 @@ pub mod lower_tiled_gemm_metal;
 mod lower_tiled_gemm_metal_nvfp4;
 pub mod lower_to_block_ir;
 mod lower_to_block_ir_frontier;
+mod lower_to_block_ir_frontier_ext;
 mod lower_to_block_ir_phase2b;
 pub mod lower_utility_cuda;
 pub mod lower_utility_metal;
@@ -156,16 +157,21 @@ pub use reference_eval::{
     ref_add_inplace_bf16, ref_argmax_f32, ref_attn_res_mix_bf16, ref_clipped_swiglu_bf16,
     ref_conv1d_short_bf16, ref_delta_rule_step_bf16, ref_dflash_attn_bf16, ref_dflash_conv_apply,
     ref_dflash_pack_taps, ref_dflash_qk_norm_rope_kv_append, ref_dflash_selector_score,
-    ref_dflash_topk_vocab, ref_embed_nvfp4_bf16, ref_gemm_bf16, ref_gemm_nvfp4_w4a16,
+    ref_dflash_topk_vocab, ref_embed_nvfp4_bf16, ref_fwht256_bf16_to_f32,
+    ref_gated_stream_inject_bf16, ref_gemm_bf16, ref_gemm_fp8_b32_ue8m0_bf16, ref_gemm_nvfp4_w4a16,
     ref_gqa_attn_bf16, ref_gqa_attn_bf16_batched, ref_gqa_attn_bf16_splitk, ref_gqa_attn_nvfp4,
-    ref_gqa_attn_nvfp4_batched, ref_gqa_attn_sink_bf16, ref_layernorm_bf16, ref_mhc_mix_bf16,
+    ref_gqa_attn_nvfp4_batched, ref_gqa_attn_sink_bf16, ref_indexer_score_bf16, ref_layernorm_bf16,
+    ref_mhc_mix_bf16, ref_mhc_post_bf16, ref_mhc_pre_bf16, ref_mhc_sinkhorn_f32,
+    ref_moe_absvq4d256_gate_up_swiglu, ref_moe_absvq4d256_w2_combine, ref_moe_absvq4096_w2_combine,
     ref_moe_bf16_down_combine, ref_moe_bf16_gate_up_swiglu, ref_moe_expert_nvfp4,
-    ref_moe_mxfp4_w1_act, ref_moe_mxfp4_w2_combine, ref_moe_nvfp4_w2_combine,
+    ref_moe_mxfp4_gate_up_swiglu, ref_moe_mxfp4_w1_act, ref_moe_mxfp4_w2_combine,
+    ref_moe_nvfp4_pe_gate_up_swiglu, ref_moe_nvfp4_pe_w2_combine, ref_moe_nvfp4_w2_combine,
     ref_moe_router_group_topk, ref_moe_router_topk, ref_post_norm_add_rmsnorm_bf16,
     ref_qk_norm_kv_append_nvfp4, ref_qk_norm_kv_append_nvfp4_batched,
     ref_qk_norm_rope_kv_append_bf16, ref_qk_norm_rope_kv_append_bf16_batched,
-    ref_quant_act_fp8_e4m3, ref_quant_act_nvfp4, ref_rmsnorm_bf16, ref_sample_topkp_dflash_f32,
-    ref_scan_delta_rule, ref_situ_bf16, ref_swiglu_bf16, ue8m0_to_f64,
+    ref_quant_act_fp8_e4m3, ref_quant_act_nvfp4, ref_rmsnorm_bf16,
+    ref_rope_interleaved_partial_bf16, ref_sample_topkp_dflash_f32, ref_scan_delta_rule,
+    ref_situ_bf16, ref_sparse_kv_attn_sink_bf16, ref_swiglu_bf16, ue8m0_to_f64,
 };
 pub use scan_ir::{ScanExecMode, ScanKind, ScanSpec};
 pub use schedule::{

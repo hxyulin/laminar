@@ -20,9 +20,9 @@ use anyhow::{Context as _, bail, ensure};
 
 use crate::cpu_pool::RustHybridPool;
 
-/// All 63 canonical kernels natively accelerated by [`RustCpuRuntime`].
+/// All 78 canonical kernels natively accelerated by [`RustCpuRuntime`].
 pub const RUST_CPU_CANONICAL_KERNELS: &[&str] = &[
-    // Norm / Elementwise / Residual / Utility (15)
+    // Norm / Elementwise / Residual / Utility (20)
     "laminar_rmsnorm_bf16",
     "laminar_post_norm_add_rmsnorm_bf16",
     "laminar_layernorm_bf16",
@@ -34,11 +34,16 @@ pub const RUST_CPU_CANONICAL_KERNELS: &[&str] = &[
     "laminar_add_bias_bf16",
     "laminar_attn_res_mix_bf16",
     "laminar_mhc_mix_bf16",
+    "laminar_mhc_sinkhorn_f32",
+    "laminar_mhc_pre_bf16",
+    "laminar_mhc_post_bf16",
+    "laminar_gated_stream_inject_bf16",
     "laminar_embed_nvfp4_bf16",
     "laminar_argmax_f32",
     "laminar_quant_act_nvfp4",
     "laminar_quant_act_fp8_e4m3",
-    // NVFP4 W4A16 GEMV / GEMM / Prefill / LM-Head + Dense BF16 GEMM (12)
+    "laminar_fwht256_bf16_to_f32",
+    // NVFP4 W4A16 GEMV / GEMM / Prefill / LM-Head + Dense BF16 & FP8 B32 GEMM (13)
     "laminar_gemv_nvfp4_bf16",
     "laminar_gemv_nvfp4_qkvg_bf16",
     "laminar_gemv_nvfp4_gate_up_swiglu_bf16",
@@ -51,11 +56,13 @@ pub const RUST_CPU_CANONICAL_KERNELS: &[&str] = &[
     "laminar_lm_head_nvfp4_f32",
     "laminar_gemm_bf16",
     "laminar_gemm_bf16_small_n",
-    // Attention (12)
+    "laminar_gemm_fp8_b32_ue8m0_bf16",
+    // Attention & RoPE (15)
     "laminar_qk_norm_rope_kv_append_bf16",
     "laminar_qk_norm_rope_kv_append_bf16_batched",
     "laminar_qk_norm_kv_append_nvfp4",
     "laminar_qk_norm_kv_append_nvfp4_batched",
+    "laminar_rope_interleaved_partial_bf16",
     "laminar_gqa_attn_bf16",
     "laminar_gqa_attn_bf16_batched",
     "laminar_gqa_attn_bf16_splitk",
@@ -64,19 +71,27 @@ pub const RUST_CPU_CANONICAL_KERNELS: &[&str] = &[
     "laminar_gqa_attn_nvfp4_splitk_batched",
     "laminar_gqa_attn_splitk_reduce",
     "laminar_gqa_attn_sink_bf16",
-    // MoE (12)
+    "laminar_sparse_kv_attn_sink_bf16",
+    "laminar_indexer_score_bf16",
+    // MoE (18)
     "laminar_moe_router_sigmoid_bias_topk",
     "laminar_moe_router_softmax_topk",
     "laminar_moe_router_group_topk",
     "laminar_moe_mxfp4_w1_act",
+    "laminar_moe_mxfp4_gate_up_swiglu",
     "laminar_moe_mxfp4_w2_combine",
     "laminar_moe_nvfp4_w1_act",
     "laminar_moe_nvfp4_w2_combine",
     "laminar_moe_nvfp4_gate_up_swiglu",
+    "laminar_moe_nvfp4_pe_gate_up_swiglu",
+    "laminar_moe_nvfp4_pe_w2_combine",
     "laminar_moe_bf16_gate_up_swiglu",
     "laminar_moe_bf16_down_combine",
     "laminar_moe_bf16_w1_relu2",
     "laminar_moe_nvfp4_w1_relu2",
+    "laminar_moe_absvq4d256_gate_up_swiglu",
+    "laminar_moe_absvq4d256_w2_combine",
+    "laminar_moe_absvq4096_w2_combine",
     // SSM / Linear Attention (5)
     "laminar_mamba2_conv1d_silu",
     "laminar_mamba2_ssd_scan",
@@ -1182,6 +1197,10 @@ impl RustCpuRuntime {
 
     /// Dispatches one of the 47 canonical kernels over strictly bounded byte slices and typed
     /// scalars matching `stdlib/core_ops.lam` / `full_cuda_params()` ABI order.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Central dispatch table mapping all 78 canonical kernel symbols to their native Rust CPU implementations."
+    )]
     pub fn dispatch(
         &self,
         symbol: &str,
@@ -1275,6 +1294,29 @@ impl RustCpuRuntime {
             "laminar_conv1d_short_bf16" => Self::k_conv1d_short_bf16(bufs, scalars),
             "laminar_delta_rule_step_bf16" => Self::k_delta_rule_step_bf16(bufs, scalars),
             "laminar_gqa_attn_sink_bf16" => Self::k_gqa_attn_sink_bf16(bufs, scalars),
+
+            // --- Group 7: Frontier Extended + AbsVQ/MXFP4/NVFP4-PE SwiGLU MoE (15) ---
+            "laminar_mhc_sinkhorn_f32" => Self::k_mhc_sinkhorn_f32(bufs, scalars),
+            "laminar_mhc_pre_bf16" => Self::k_mhc_pre_bf16(bufs, scalars),
+            "laminar_mhc_post_bf16" => Self::k_mhc_post_bf16(bufs, scalars),
+            "laminar_gated_stream_inject_bf16" => Self::k_gated_stream_inject_bf16(bufs, scalars),
+            "laminar_rope_interleaved_partial_bf16" => {
+                Self::k_rope_interleaved_partial_bf16(bufs, scalars)
+            }
+            "laminar_sparse_kv_attn_sink_bf16" => Self::k_sparse_kv_attn_sink_bf16(bufs, scalars),
+            "laminar_indexer_score_bf16" => Self::k_indexer_score_bf16(bufs, scalars),
+            "laminar_gemm_fp8_b32_ue8m0_bf16" => Self::k_gemm_fp8_b32_ue8m0_bf16(bufs, scalars),
+            "laminar_fwht256_bf16_to_f32" => Self::k_fwht256_bf16_to_f32(bufs, scalars),
+            "laminar_moe_absvq4d256_gate_up_swiglu" => {
+                Self::k_moe_absvq4d256_gate_up_swiglu(bufs, scalars)
+            }
+            "laminar_moe_absvq4d256_w2_combine" => Self::k_moe_absvq4d256_w2_combine(bufs, scalars),
+            "laminar_moe_absvq4096_w2_combine" => Self::k_moe_absvq4096_w2_combine(bufs, scalars),
+            "laminar_moe_mxfp4_gate_up_swiglu" => Self::k_moe_mxfp4_gate_up_swiglu(bufs, scalars),
+            "laminar_moe_nvfp4_pe_gate_up_swiglu" => {
+                Self::k_moe_nvfp4_pe_gate_up_swiglu(bufs, scalars)
+            }
+            "laminar_moe_nvfp4_pe_w2_combine" => Self::k_moe_nvfp4_pe_w2_combine(bufs, scalars),
 
             // --- Group 5: DFlash-2 (7) ---
             "laminar_dflash_qk_norm_rope_kv_append" => {
@@ -5465,6 +5507,1000 @@ impl RustCpuRuntime {
         }
         Ok(())
     }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Encodes per-token mHC pre/post sigmoid and doubly-stochastic Sinkhorn iterations."
+    )]
+    fn k_mhc_sinkhorn_f32(bufs: &mut [&mut [u8]], scalars: &[RustCpuScalar]) -> anyhow::Result<()> {
+        ensure!(
+            bufs.len() >= 6 && scalars.len() >= 4,
+            "mhc_sinkhorn_f32 ABI"
+        );
+        let n_tokens = scalars[0].as_usize();
+        let num_streams = scalars[1].as_usize();
+        let sinkhorn_iters = scalars[2].as_usize();
+        let eps = scalars[3].as_f32();
+        if n_tokens == 0 || num_streams == 0 {
+            return Ok(());
+        }
+        let s = num_streams;
+        let ss = s * s;
+        let stride = (2 + s) * s;
+        let (ins, outs) = bufs.split_at_mut(3);
+        let mixes: &[u8] = ins[0];
+        let scale: &[u8] = ins[1];
+        let base: &[u8] = ins[2];
+        let (pre_b, rest) = outs.split_at_mut(1);
+        let (post_b, comb_b) = rest.split_at_mut(1);
+        let pre = &mut pre_b[0];
+        let post = &mut post_b[0];
+        let comb = &mut comb_b[0];
+        ensure!(
+            mixes.len() >= n_tokens * stride * 4
+                && scale.len() >= 12
+                && base.len() >= stride * 4
+                && pre.len() >= n_tokens * s * 4
+                && post.len() >= n_tokens * s * 4
+                && comb.len() >= n_tokens * ss * 4,
+            "mhc_sinkhorn_f32 buffer too small"
+        );
+        let sc0 = read_f32(scale, 0);
+        let sc1 = read_f32(scale, 1);
+        let sc2 = read_f32(scale, 2);
+        let sigmoid = |x: f32| 1.0_f32 / (1.0_f32 + (-x).exp());
+        let mut mat = vec![0.0_f32; ss];
+        for t in 0..n_tokens {
+            let mb = t * stride;
+            for j in 0..s {
+                let p_in = read_f32(mixes, mb + j).mul_add(sc0, read_f32(base, j));
+                write_f32(pre, t * s + j, sigmoid(p_in) + eps);
+                let q_in = read_f32(mixes, mb + s + j).mul_add(sc1, read_f32(base, s + j));
+                write_f32(post, t * s + j, 2.0_f32 * sigmoid(q_in));
+            }
+            for (idx, m_slot) in mat.iter_mut().enumerate().take(ss) {
+                *m_slot =
+                    read_f32(mixes, mb + 2 * s + idx).mul_add(sc2, read_f32(base, 2 * s + idx));
+            }
+            if sinkhorn_iters > 0 {
+                for j in 0..s {
+                    let mut rmax = mat[j * s];
+                    for k in 1..s {
+                        rmax = rmax.max(mat[j * s + k]);
+                    }
+                    let mut rsum = 0.0_f32;
+                    for k in 0..s {
+                        let ev = (mat[j * s + k] - rmax).exp();
+                        mat[j * s + k] = ev;
+                        rsum += ev;
+                    }
+                    let inv_r = 1.0_f32 / rsum;
+                    for k in 0..s {
+                        mat[j * s + k] = mat[j * s + k].mul_add(inv_r, eps);
+                    }
+                }
+                for k in 0..s {
+                    let mut csum = 0.0_f32;
+                    for j in 0..s {
+                        csum += mat[j * s + k];
+                    }
+                    let inv_c = 1.0_f32 / (csum + eps);
+                    for j in 0..s {
+                        mat[j * s + k] *= inv_c;
+                    }
+                }
+                for _ in 1..sinkhorn_iters {
+                    for j in 0..s {
+                        let mut rsum = 0.0_f32;
+                        for k in 0..s {
+                            rsum += mat[j * s + k];
+                        }
+                        let inv_r = 1.0_f32 / (rsum + eps);
+                        for k in 0..s {
+                            mat[j * s + k] *= inv_r;
+                        }
+                    }
+                    for k in 0..s {
+                        let mut csum = 0.0_f32;
+                        for j in 0..s {
+                            csum += mat[j * s + k];
+                        }
+                        let inv_c = 1.0_f32 / (csum + eps);
+                        for j in 0..s {
+                            mat[j * s + k] *= inv_c;
+                        }
+                    }
+                }
+            }
+            for (idx, &v) in mat.iter().enumerate().take(ss) {
+                write_f32(comb, t * ss + idx, v);
+            }
+        }
+        Ok(())
+    }
+
+    fn k_mhc_pre_bf16(bufs: &mut [&mut [u8]], scalars: &[RustCpuScalar]) -> anyhow::Result<()> {
+        ensure!(bufs.len() >= 3 && scalars.len() >= 3, "mhc_pre_bf16 ABI");
+        let n_tokens = scalars[0].as_usize();
+        let num_streams = scalars[1].as_usize();
+        let dim = scalars[2].as_usize();
+        if n_tokens == 0 || num_streams == 0 || dim == 0 {
+            return Ok(());
+        }
+        let (ins, outs) = bufs.split_at_mut(2);
+        let x: &[u8] = ins[0];
+        let pre: &[u8] = ins[1];
+        let y: &mut [u8] = outs[0];
+        ensure!(
+            x.len() >= n_tokens * num_streams * dim * 2
+                && pre.len() >= n_tokens * num_streams * 4
+                && y.len() >= n_tokens * dim * 2,
+            "mhc_pre_bf16 buffer too small"
+        );
+        for t in 0..n_tokens {
+            for d in 0..dim {
+                let mut acc = 0.0_f32;
+                for j in 0..num_streams {
+                    acc = read_f32(pre, t * num_streams + j)
+                        .mul_add(read_bf16(x, (t * num_streams + j) * dim + d), acc);
+                }
+                write_bf16(y, t * dim + d, acc);
+            }
+        }
+        Ok(())
+    }
+
+    fn k_mhc_post_bf16(bufs: &mut [&mut [u8]], scalars: &[RustCpuScalar]) -> anyhow::Result<()> {
+        ensure!(bufs.len() >= 5 && scalars.len() >= 3, "mhc_post_bf16 ABI");
+        let n_tokens = scalars[0].as_usize();
+        let num_streams = scalars[1].as_usize();
+        let dim = scalars[2].as_usize();
+        if n_tokens == 0 || num_streams == 0 || dim == 0 {
+            return Ok(());
+        }
+        let s = num_streams;
+        let (ins, outs) = bufs.split_at_mut(4);
+        let residual: &[u8] = ins[0];
+        let branch: &[u8] = ins[1];
+        let post: &[u8] = ins[2];
+        let comb: &[u8] = ins[3];
+        let out: &mut [u8] = outs[0];
+        ensure!(
+            residual.len() >= n_tokens * s * dim * 2
+                && branch.len() >= n_tokens * dim * 2
+                && post.len() >= n_tokens * s * 4
+                && comb.len() >= n_tokens * s * s * 4
+                && out.len() >= n_tokens * s * dim * 2,
+            "mhc_post_bf16 buffer too small"
+        );
+        for t in 0..n_tokens {
+            for k in 0..s {
+                let pk = read_f32(post, t * s + k);
+                for d in 0..dim {
+                    let mut acc = pk * read_bf16(branch, t * dim + d);
+                    for j in 0..s {
+                        let c_jk = read_f32(comb, (t * s + j) * s + k);
+                        acc = c_jk.mul_add(read_bf16(residual, (t * s + j) * dim + d), acc);
+                    }
+                    write_bf16(out, (t * s + k) * dim + d, acc);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::similar_names,
+        reason = "Matches the math notation (sum_h2 / sum_k2) of gated_stream_inject."
+    )]
+    fn k_gated_stream_inject_bf16(
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        ensure!(
+            bufs.len() >= 5 && scalars.len() >= 5,
+            "gated_stream_inject_bf16 ABI"
+        );
+        let n_tokens = scalars[0].as_usize();
+        let num_streams = scalars[1].as_usize();
+        let dim = scalars[2].as_usize();
+        let eps = scalars[3].as_f32();
+        let clamp_min = scalars[4].as_f32();
+        if n_tokens == 0 || num_streams == 0 || dim == 0 {
+            return Ok(());
+        }
+        let (ins, outs) = bufs.split_at_mut(4);
+        let h: &[u8] = ins[0];
+        let key: &[u8] = ins[1];
+        let value: &[u8] = ins[2];
+        let qk_weight: &[u8] = ins[3];
+        let out: &mut [u8] = outs[0];
+        ensure!(
+            h.len() >= n_tokens * num_streams * dim * 2
+                && key.len() >= n_tokens * num_streams * dim * 2
+                && value.len() >= n_tokens * dim * 2
+                && qk_weight.len() >= num_streams * dim * 2
+                && out.len() >= n_tokens * num_streams * dim * 2,
+            "gated_stream_inject_bf16 buffer too small"
+        );
+        let dim_f = dim as f32;
+        let inv_d = 1.0_f32 / dim_f;
+        let inv_sqrt_d = 1.0_f32 / dim_f.sqrt();
+        for t in 0..n_tokens {
+            for s in 0..num_streams {
+                let base = (t * num_streams + s) * dim;
+                let mut sum_h2 = 0.0_f32;
+                let mut sum_k2 = 0.0_f32;
+                let mut sum_dot = 0.0_f32;
+                for d in 0..dim {
+                    let hv = read_bf16(h, base + d);
+                    let kv = read_bf16(key, base + d);
+                    let wv = read_bf16(qk_weight, s * dim + d);
+                    sum_h2 = hv.mul_add(hv, sum_h2);
+                    sum_k2 = kv.mul_add(kv, sum_k2);
+                    sum_dot = (hv * wv).mul_add(kv, sum_dot);
+                }
+                let rstd_h = 1.0_f32 / sum_h2.mul_add(inv_d, eps).sqrt();
+                let rstd_k = 1.0_f32 / sum_k2.mul_add(inv_d, eps).sqrt();
+                let dot = sum_dot * (rstd_h * rstd_k) * inv_sqrt_d;
+                let mag = dot.abs().max(clamp_min).sqrt();
+                let signed_mag = if dot < 0.0_f32 { -mag } else { mag };
+                let gate = 1.0_f32 / (1.0_f32 + (-signed_mag).exp());
+                for d in 0..dim {
+                    let hv = read_bf16(h, base + d);
+                    let vv = read_bf16(value, t * dim + d);
+                    write_bf16(out, base + d, gate.mul_add(vv, hv));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::many_single_char_names,
+        reason = "Matches the rotation notation (x, a, b, c, s) of interleaved RoPE."
+    )]
+    fn k_rope_interleaved_partial_bf16(
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        ensure!(
+            bufs.len() >= 4 && scalars.len() >= 6,
+            "rope_interleaved_partial_bf16 ABI"
+        );
+        let n_tokens = scalars[0].as_usize();
+        let n_heads = scalars[1].as_usize();
+        let head_dim = scalars[2].as_usize();
+        let rope_offset = scalars[3].as_usize();
+        let rope_dim = scalars[4].as_usize();
+        let inverse = scalars[5].as_u32() != 0;
+        if n_tokens == 0 || n_heads == 0 || rope_dim == 0 {
+            return Ok(());
+        }
+        let half_rope = rope_dim / 2;
+        let (x_slice, rest) = bufs.split_at_mut(1);
+        let x: &mut [u8] = x_slice[0];
+        let cos_table: &[u8] = rest[0];
+        let sin_table: &[u8] = rest[1];
+        let pos_ids: &[u8] = rest[2];
+        ensure!(
+            x.len() >= n_tokens * n_heads * head_dim * 2
+                && pos_ids.len() >= n_tokens * 4
+                && rope_offset + rope_dim <= head_dim,
+            "rope_interleaved_partial_bf16 buffer too small"
+        );
+        for t in 0..n_tokens {
+            let pos = read_u32(pos_ids, t) as usize;
+            let tbl_base = pos * half_rope;
+            ensure!(
+                cos_table.len() >= (tbl_base + half_rope) * 4
+                    && sin_table.len() >= (tbl_base + half_rope) * 4,
+                "rope_interleaved_partial_bf16 cos/sin table out of bounds"
+            );
+            for h in 0..n_heads {
+                let base = (t * n_heads + h) * head_dim + rope_offset;
+                for i in 0..half_rope {
+                    let c = read_f32(cos_table, tbl_base + i);
+                    let s_raw = read_f32(sin_table, tbl_base + i);
+                    let s = if inverse { -s_raw } else { s_raw };
+                    let a = read_bf16(x, base + 2 * i);
+                    let b = read_bf16(x, base + 2 * i + 1);
+                    write_bf16(x, base + 2 * i, a * c - b * s);
+                    write_bf16(x, base + 2 * i + 1, a.mul_add(s, b * c));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn k_sparse_kv_attn_sink_bf16(
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        ensure!(
+            bufs.len() >= 5 && scalars.len() >= 6,
+            "sparse_kv_attn_sink_bf16 ABI"
+        );
+        let n_tokens = scalars[0].as_usize();
+        let n_heads = scalars[1].as_usize();
+        let head_dim = scalars[2].as_usize();
+        let kv_len = scalars[3].as_usize();
+        let max_k = scalars[4].as_usize();
+        let softmax_scale = scalars[5].as_f32();
+        if n_tokens == 0 || n_heads == 0 || head_dim == 0 {
+            return Ok(());
+        }
+        let (ins, outs) = bufs.split_at_mut(4);
+        let q: &[u8] = ins[0];
+        let kv: &[u8] = ins[1];
+        let topk_idxs: &[u8] = ins[2];
+        let attn_sink: &[u8] = ins[3];
+        let out: &mut [u8] = outs[0];
+        ensure!(
+            q.len() >= n_tokens * n_heads * head_dim * 2
+                && kv.len() >= kv_len * head_dim * 2
+                && topk_idxs.len() >= n_tokens * max_k * 4
+                && attn_sink.len() >= n_heads * 4
+                && out.len() >= n_tokens * n_heads * head_dim * 2,
+            "sparse_kv_attn_sink_bf16 buffer too small"
+        );
+        let mut acc = vec![0.0_f32; head_dim];
+        for t in 0..n_tokens {
+            for h in 0..n_heads {
+                let q_base = (t * n_heads + h) * head_dim;
+                let mut max_score = -1e30_f32;
+                let mut sum_exp = 0.0_f32;
+                let mut valid_cnt = 0usize;
+                acc.fill(0.0_f32);
+                for j in 0..max_k {
+                    let raw = read_u32(topk_idxs, t * max_k + j).cast_signed();
+                    if let Ok(idx) = usize::try_from(raw)
+                        && idx < kv_len
+                    {
+                        valid_cnt += 1;
+                        let kv_base = idx * head_dim;
+                        let mut dot = 0.0_f32;
+                        for d in 0..head_dim {
+                            dot = read_bf16(q, q_base + d).mul_add(read_bf16(kv, kv_base + d), dot);
+                        }
+                        let score = dot * softmax_scale;
+                        let new_max = max_score.max(score);
+                        let alpha = (max_score - new_max).exp();
+                        let prob = (score - new_max).exp();
+                        sum_exp = sum_exp.mul_add(alpha, prob);
+                        max_score = new_max;
+                        for (d, a_slot) in acc.iter_mut().enumerate().take(head_dim) {
+                            *a_slot = prob.mul_add(read_bf16(kv, kv_base + d), *a_slot * alpha);
+                        }
+                    }
+                }
+                let inv_denom = if valid_cnt > 0 {
+                    let sink = read_f32(attn_sink, h);
+                    let m_final = max_score.max(sink);
+                    let scale_prev = (max_score - m_final).exp();
+                    let sink_exp = (sink - m_final).exp();
+                    scale_prev / sum_exp.mul_add(scale_prev, sink_exp)
+                } else {
+                    0.0_f32
+                };
+                for (d, &a_val) in acc.iter().enumerate().take(head_dim) {
+                    write_bf16(out, q_base + d, a_val * inv_denom);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn k_indexer_score_bf16(
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        ensure!(
+            bufs.len() >= 4 && scalars.len() >= 4,
+            "indexer_score_bf16 ABI"
+        );
+        let n_tokens = scalars[0].as_usize();
+        let n_heads = scalars[1].as_usize();
+        let head_dim = scalars[2].as_usize();
+        let kv_len = scalars[3].as_usize();
+        if n_tokens == 0 || kv_len == 0 {
+            return Ok(());
+        }
+        let (ins, outs) = bufs.split_at_mut(3);
+        let q: &[u8] = ins[0];
+        let k: &[u8] = ins[1];
+        let weights: &[u8] = ins[2];
+        let scores_out: &mut [u8] = outs[0];
+        ensure!(
+            q.len() >= n_tokens * n_heads * head_dim * 2
+                && k.len() >= kv_len * head_dim * 2
+                && weights.len() >= n_tokens * n_heads * 4
+                && scores_out.len() >= n_tokens * kv_len * 4,
+            "indexer_score_bf16 buffer too small"
+        );
+        for t in 0..n_tokens {
+            for s in 0..kv_len {
+                let mut total = 0.0_f32;
+                for h in 0..n_heads {
+                    let q_base = (t * n_heads + h) * head_dim;
+                    let mut dot = 0.0_f32;
+                    for d in 0..head_dim {
+                        dot = read_bf16(q, q_base + d).mul_add(read_bf16(k, s * head_dim + d), dot);
+                    }
+                    total = dot
+                        .max(0.0_f32)
+                        .mul_add(read_f32(weights, t * n_heads + h), total);
+                }
+                write_f32(scores_out, t * kv_len + s, total);
+            }
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::many_single_char_names,
+        reason = "Matches the matrix dimensions (m, n, k) and operands (x, w, y) of GEMM."
+    )]
+    fn k_gemm_fp8_b32_ue8m0_bf16(
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        ensure!(
+            bufs.len() >= 4 && scalars.len() >= 4,
+            "gemm_fp8_b32_ue8m0_bf16 ABI"
+        );
+        let m = scalars[0].as_usize();
+        let n = scalars[1].as_usize();
+        let k = scalars[2].as_usize();
+        let s_stride = scalars[3].as_usize();
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        let (ins, outs) = bufs.split_at_mut(3);
+        let x: &[u8] = ins[0];
+        let w: &[u8] = ins[1];
+        let scale: &[u8] = ins[2];
+        let y: &mut [u8] = outs[0];
+        let n_blk_n = n.div_ceil(32);
+        let n_blk_k = k.div_ceil(32);
+        ensure!(
+            x.len() >= m * k * 2
+                && w.len() >= n * k
+                && s_stride >= n_blk_k
+                && scale.len() >= n_blk_n * s_stride
+                && y.len() >= m * n * 2,
+            "gemm_fp8_b32_ue8m0_bf16 buffer too small"
+        );
+        for row in 0..m {
+            for col in 0..n {
+                let s_row = (col >> 5) * s_stride;
+                let mut acc = 0.0_f32;
+                for bk in 0..n_blk_k {
+                    let sc = UE8M0_LUT[usize::from(scale[s_row + bk])];
+                    let k0 = bk << 5;
+                    let k1 = (k0 + 32).min(k);
+                    for kk in k0..k1 {
+                        let xv = read_bf16(x, row * k + kk);
+                        let wv = FP8_E4M3_LUT[usize::from(w[col * k + kk])];
+                        acc = (xv * wv).mul_add(sc, acc);
+                    }
+                }
+                write_bf16(y, row * n + col, acc);
+            }
+        }
+        Ok(())
+    }
+
+    fn fwht256_in_place_f32(v: &mut [f32; 256]) {
+        let mut step = 1usize;
+        while step < 256 {
+            let mut i = 0usize;
+            while i < 256 {
+                for j in 0..step {
+                    let a = v[i + j];
+                    let b = v[i + j + step];
+                    v[i + j] = a + b;
+                    v[i + j + step] = a - b;
+                }
+                i += step * 2;
+            }
+            step <<= 1;
+        }
+        for x in v.iter_mut() {
+            *x *= 0.0625_f32;
+        }
+    }
+
+    fn read_f16_as_f32(bytes: &[u8], idx: usize) -> f32 {
+        let off = idx * 2;
+        let bits = u16::from_le_bytes([bytes[off], bytes[off + 1]]);
+        laminar_core::dsl::reference_eval::f16_to_f64(bits) as f32
+    }
+
+    fn apply_clamped_swiglu_f32(gate: f32, up: f32, limit: f32) -> f32 {
+        let (g, u) = if limit > 0.0_f32 {
+            (gate.min(limit), up.clamp(-limit, limit))
+        } else {
+            (gate, up)
+        };
+        let silu = g / (1.0_f32 + (-g).exp());
+        silu * u
+    }
+
+    fn k_fwht256_bf16_to_f32(
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        ensure!(
+            bufs.len() >= 2 && scalars.len() >= 2,
+            "fwht256_bf16_to_f32 ABI"
+        );
+        let rows = scalars[0].as_usize();
+        let k = scalars[1].as_usize();
+        if rows == 0 || k == 0 {
+            return Ok(());
+        }
+        ensure!(k.is_multiple_of(256), "fwht256 k must be multiple of 256");
+        let (ins, outs) = bufs.split_at_mut(1);
+        let src: &[u8] = ins[0];
+        let dst: &mut [u8] = outs[0];
+        ensure!(
+            src.len() >= rows * k * 2 && dst.len() >= rows * k * 4,
+            "fwht256_bf16_to_f32 buffer too small"
+        );
+        let mut buf = [0.0_f32; 256];
+        for r in 0..rows {
+            for ch in 0..(k / 256) {
+                let base = r * k + ch * 256;
+                for (i, slot) in buf.iter_mut().enumerate() {
+                    *slot = read_bf16(src, base + i);
+                }
+                Self::fwht256_in_place_f32(&mut buf);
+                for (i, &val) in buf.iter().enumerate() {
+                    write_f32(dst, base + i, val);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn k_moe_absvq4d256_gate_up_swiglu(
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        ensure!(
+            bufs.len() >= 8 && scalars.len() >= 6,
+            "moe_absvq4d256_gate_up_swiglu ABI"
+        );
+        let num_tokens = scalars[0].as_usize();
+        let topk = scalars[1].as_usize();
+        let hidden_dim = scalars[2].as_usize();
+        let inter_dim = scalars[3].as_usize();
+        let group_shift = scalars[4].as_usize();
+        let swiglu_limit = scalars[5].as_f32();
+        if num_tokens == 0 || topk == 0 || hidden_dim == 0 || inter_dim == 0 {
+            return Ok(());
+        }
+        let n_chunks = hidden_dim / 256;
+        let row_bytes = n_chunks * 96;
+        let row_scales = hidden_dim >> group_shift;
+        let (ins, outs) = bufs.split_at_mut(7);
+        let x: &[u8] = ins[0];
+        let topk_ids: &[u8] = ins[1];
+        let w_gate_q: &[u8] = ins[2];
+        let w_gate_s: &[u8] = ins[3];
+        let w_up_q: &[u8] = ins[4];
+        let w_up_s: &[u8] = ins[5];
+        let cb_u8: &[u8] = ins[6];
+        let expert_hidden: &mut [u8] = outs[0];
+        let mut rx = vec![0.0_f32; hidden_dim];
+        for t in 0..num_tokens {
+            for ch in 0..n_chunks {
+                let mut buf = [0.0_f32; 256];
+                for (i, slot) in buf.iter_mut().enumerate() {
+                    *slot = read_bf16(x, t * hidden_dim + ch * 256 + i);
+                }
+                Self::fwht256_in_place_f32(&mut buf);
+                rx[ch * 256..(ch + 1) * 256].copy_from_slice(&buf);
+            }
+            for s in 0..topk {
+                let ts = t * topk + s;
+                let e = read_u32(topk_ids, ts) as usize;
+                for n in 0..inter_dim {
+                    let erow = e * inter_dim + n;
+                    let mut acc_g = 0.0_f32;
+                    let mut acc_u = 0.0_f32;
+                    for ch in 0..n_chunks {
+                        let c0 = ch * 256;
+                        let gq = &w_gate_q[erow * row_bytes + ch * 96..];
+                        let uq = &w_up_q[erow * row_bytes + ch * 96..];
+                        for ln in 0..32 {
+                            let s_idx = erow * row_scales + ((c0 + ln * 8) >> group_shift);
+                            let gsc = Self::read_f16_as_f32(w_gate_s, s_idx) * 0.015_625_f32;
+                            let usc = Self::read_f16_as_f32(w_up_s, s_idx) * 0.015_625_f32;
+                            let gi0 = usize::from(gq[ln * 2]);
+                            let gi1 = usize::from(gq[ln * 2 + 1]);
+                            let gsgn = gq[64 + ln];
+                            let ui0 = usize::from(uq[ln * 2]);
+                            let ui1 = usize::from(uq[ln * 2 + 1]);
+                            let usgn = uq[64 + ln];
+                            let mut sg = 0.0_f32;
+                            let mut su = 0.0_f32;
+                            for j in 0..4 {
+                                let xv0 = rx[c0 + ln * 8 + j];
+                                let xv1 = rx[c0 + ln * 8 + 4 + j];
+                                let gc0 = f32::from(cb_u8[gi0 * 4 + j]);
+                                let gc1 = f32::from(cb_u8[gi1 * 4 + j]);
+                                let uc0 = f32::from(cb_u8[ui0 * 4 + j]);
+                                let uc1 = f32::from(cb_u8[ui1 * 4 + j]);
+                                sg = (if ((gsgn >> j) & 1) != 0 { -gc0 } else { gc0 })
+                                    .mul_add(xv0, sg);
+                                sg = (if ((gsgn >> (j + 4)) & 1) != 0 {
+                                    -gc1
+                                } else {
+                                    gc1
+                                })
+                                .mul_add(xv1, sg);
+                                su = (if ((usgn >> j) & 1) != 0 { -uc0 } else { uc0 })
+                                    .mul_add(xv0, su);
+                                su = (if ((usgn >> (j + 4)) & 1) != 0 {
+                                    -uc1
+                                } else {
+                                    uc1
+                                })
+                                .mul_add(xv1, su);
+                            }
+                            acc_g = sg.mul_add(gsc, acc_g);
+                            acc_u = su.mul_add(usc, acc_u);
+                        }
+                    }
+                    write_bf16(
+                        expert_hidden,
+                        ts * inter_dim + n,
+                        Self::apply_clamped_swiglu_f32(acc_g, acc_u, swiglu_limit),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn k_moe_absvq4d256_w2_combine(
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        ensure!(
+            bufs.len() >= 7 && scalars.len() >= 5,
+            "moe_absvq4d256_w2_combine ABI"
+        );
+        let num_tokens = scalars[0].as_usize();
+        let topk = scalars[1].as_usize();
+        let latent_dim = scalars[2].as_usize();
+        let hidden_dim = scalars[3].as_usize();
+        let group_shift = scalars[4].as_usize();
+        if num_tokens == 0 || topk == 0 || latent_dim == 0 || hidden_dim == 0 {
+            return Ok(());
+        }
+        let n_chunks = hidden_dim / 256;
+        let row_bytes = n_chunks * 96;
+        let row_scales = hidden_dim >> group_shift;
+        let (ins, outs) = bufs.split_at_mut(6);
+        let expert_hidden: &[u8] = ins[0];
+        let topk_ids: &[u8] = ins[1];
+        let topk_weights: &[u8] = ins[2];
+        let w2_q: &[u8] = ins[3];
+        let w2_s: &[u8] = ins[4];
+        let cb_u8: &[u8] = ins[5];
+        let latent_out: &mut [u8] = outs[0];
+        let mut rx = vec![0.0_f32; topk * hidden_dim];
+        for t in 0..num_tokens {
+            for s in 0..topk {
+                let ts = t * topk + s;
+                for ch in 0..n_chunks {
+                    let mut buf = [0.0_f32; 256];
+                    for (i, slot) in buf.iter_mut().enumerate() {
+                        *slot = read_bf16(expert_hidden, ts * hidden_dim + ch * 256 + i);
+                    }
+                    Self::fwht256_in_place_f32(&mut buf);
+                    rx[s * hidden_dim + ch * 256..s * hidden_dim + (ch + 1) * 256]
+                        .copy_from_slice(&buf);
+                }
+            }
+            for d in 0..latent_dim {
+                let mut tot = 0.0_f32;
+                for s in 0..topk {
+                    let ts = t * topk + s;
+                    let e = read_u32(topk_ids, ts) as usize;
+                    let wt = read_f32(topk_weights, ts);
+                    let erow = e * latent_dim + d;
+                    let mut acc = 0.0_f32;
+                    for ch in 0..n_chunks {
+                        let c0 = ch * 256;
+                        let q_ch = &w2_q[erow * row_bytes + ch * 96..];
+                        for ln in 0..32 {
+                            let s_idx = erow * row_scales + ((c0 + ln * 8) >> group_shift);
+                            let sc = Self::read_f16_as_f32(w2_s, s_idx) * 0.015_625_f32;
+                            let i0 = usize::from(q_ch[ln * 2]);
+                            let i1 = usize::from(q_ch[ln * 2 + 1]);
+                            let sgn = q_ch[64 + ln];
+                            let mut sub = 0.0_f32;
+                            for j in 0..4 {
+                                let xv0 = rx[s * hidden_dim + c0 + ln * 8 + j];
+                                let xv1 = rx[s * hidden_dim + c0 + ln * 8 + 4 + j];
+                                let c0v = f32::from(cb_u8[i0 * 4 + j]);
+                                let c1v = f32::from(cb_u8[i1 * 4 + j]);
+                                sub = (if ((sgn >> j) & 1) != 0 { -c0v } else { c0v })
+                                    .mul_add(xv0, sub);
+                                sub = (if ((sgn >> (j + 4)) & 1) != 0 {
+                                    -c1v
+                                } else {
+                                    c1v
+                                })
+                                .mul_add(xv1, sub);
+                            }
+                            acc = sub.mul_add(sc, acc);
+                        }
+                    }
+                    tot = acc.mul_add(wt, tot);
+                }
+                write_bf16(latent_out, t * latent_dim + d, tot);
+            }
+        }
+        Ok(())
+    }
+
+    fn k_moe_absvq4096_w2_combine(
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        ensure!(
+            bufs.len() >= 7 && scalars.len() >= 5,
+            "moe_absvq4096_w2_combine ABI"
+        );
+        let num_tokens = scalars[0].as_usize();
+        let topk = scalars[1].as_usize();
+        let latent_dim = scalars[2].as_usize();
+        let hidden_dim = scalars[3].as_usize();
+        let group_shift = scalars[4].as_usize();
+        if num_tokens == 0 || topk == 0 || latent_dim == 0 || hidden_dim == 0 {
+            return Ok(());
+        }
+        let n_chunks = hidden_dim / 256;
+        let row_bytes = n_chunks * 80;
+        let row_scales = hidden_dim >> group_shift;
+        let (ins, outs) = bufs.split_at_mut(6);
+        let expert_hidden: &[u8] = ins[0];
+        let topk_ids: &[u8] = ins[1];
+        let topk_weights: &[u8] = ins[2];
+        let w2_q: &[u8] = ins[3];
+        let w2_s: &[u8] = ins[4];
+        let cb_u8: &[u8] = ins[5];
+        let latent_out: &mut [u8] = outs[0];
+        let mut rx = vec![0.0_f32; topk * hidden_dim];
+        for t in 0..num_tokens {
+            for s in 0..topk {
+                let ts = t * topk + s;
+                for ch in 0..n_chunks {
+                    let mut buf = [0.0_f32; 256];
+                    for (i, slot) in buf.iter_mut().enumerate() {
+                        *slot = read_bf16(expert_hidden, ts * hidden_dim + ch * 256 + i);
+                    }
+                    Self::fwht256_in_place_f32(&mut buf);
+                    rx[s * hidden_dim + ch * 256..s * hidden_dim + (ch + 1) * 256]
+                        .copy_from_slice(&buf);
+                }
+            }
+            for d in 0..latent_dim {
+                let mut tot = 0.0_f32;
+                for s in 0..topk {
+                    let ts = t * topk + s;
+                    let e = read_u32(topk_ids, ts) as usize;
+                    let wt = read_f32(topk_weights, ts);
+                    let erow = e * latent_dim + d;
+                    let mut acc = 0.0_f32;
+                    for ch in 0..n_chunks {
+                        let c0 = ch * 256;
+                        let q_ch = &w2_q[erow * row_bytes + ch * 80..];
+                        for ln in 0..32 {
+                            let pair_off = (ln >> 1) * 3;
+                            let idx = if (ln & 1) != 0 {
+                                (usize::from(q_ch[pair_off + 1]) >> 4)
+                                    | (usize::from(q_ch[pair_off + 2]) << 4)
+                            } else {
+                                usize::from(q_ch[pair_off])
+                                    | ((usize::from(q_ch[pair_off + 1]) & 0x0F) << 8)
+                            };
+                            let sgn = q_ch[48 + ln];
+                            let s_idx = erow * row_scales + ((c0 + ln * 8) >> group_shift);
+                            let sc = Self::read_f16_as_f32(w2_s, s_idx) * 0.015_625_f32;
+                            let mut sub = 0.0_f32;
+                            for j in 0..8 {
+                                let xv = rx[s * hidden_dim + c0 + ln * 8 + j];
+                                let cv = f32::from(cb_u8[idx * 8 + j]);
+                                sub =
+                                    (if ((sgn >> j) & 1) != 0 { -cv } else { cv }).mul_add(xv, sub);
+                            }
+                            acc = sub.mul_add(sc, acc);
+                        }
+                    }
+                    tot = acc.mul_add(wt, tot);
+                }
+                write_bf16(latent_out, t * latent_dim + d, tot);
+            }
+        }
+        Ok(())
+    }
+
+    fn k_moe_mxfp4_gate_up_swiglu(
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        ensure!(
+            bufs.len() >= 7 && scalars.len() >= 5,
+            "moe_mxfp4_gate_up_swiglu ABI"
+        );
+        let num_tokens = scalars[0].as_usize();
+        let topk = scalars[1].as_usize();
+        let hidden_dim = scalars[2].as_usize();
+        let inter_dim = scalars[3].as_usize();
+        let swiglu_limit = scalars[4].as_f32();
+        if num_tokens == 0 || topk == 0 || hidden_dim == 0 || inter_dim == 0 {
+            return Ok(());
+        }
+        let n_blk = hidden_dim / 32;
+        let row_q = hidden_dim / 2;
+        let (ins, outs) = bufs.split_at_mut(6);
+        let x: &[u8] = ins[0];
+        let topk_ids: &[u8] = ins[1];
+        let w_gate_q: &[u8] = ins[2];
+        let w_gate_s: &[u8] = ins[3];
+        let w_up_q: &[u8] = ins[4];
+        let w_up_s: &[u8] = ins[5];
+        let expert_hidden: &mut [u8] = outs[0];
+        let mut x_f32 = vec![0.0_f32; hidden_dim];
+        for t in 0..num_tokens {
+            for (d, slot) in x_f32.iter_mut().enumerate().take(hidden_dim) {
+                *slot = read_bf16(x, t * hidden_dim + d);
+            }
+            for s in 0..topk {
+                let ts = t * topk + s;
+                let e = read_u32(topk_ids, ts) as usize;
+                for n in 0..inter_dim {
+                    let erow = e * inter_dim + n;
+                    let g = dot_f32_mxfp4_row(
+                        &x_f32,
+                        &w_gate_q[erow * row_q..(erow + 1) * row_q],
+                        &w_gate_s[erow * n_blk..(erow + 1) * n_blk],
+                    );
+                    let u = dot_f32_mxfp4_row(
+                        &x_f32,
+                        &w_up_q[erow * row_q..(erow + 1) * row_q],
+                        &w_up_s[erow * n_blk..(erow + 1) * n_blk],
+                    );
+                    write_bf16(
+                        expert_hidden,
+                        ts * inter_dim + n,
+                        Self::apply_clamped_swiglu_f32(g, u, swiglu_limit),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn k_moe_nvfp4_pe_gate_up_swiglu(
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        ensure!(
+            bufs.len() >= 9 && scalars.len() >= 5,
+            "moe_nvfp4_pe_gate_up_swiglu ABI"
+        );
+        let num_tokens = scalars[0].as_usize();
+        let topk = scalars[1].as_usize();
+        let hidden_dim = scalars[2].as_usize();
+        let inter_dim = scalars[3].as_usize();
+        let swiglu_limit = scalars[4].as_f32();
+        if num_tokens == 0 || topk == 0 || hidden_dim == 0 || inter_dim == 0 {
+            return Ok(());
+        }
+        let n_blk = hidden_dim / 16;
+        let row_q = hidden_dim / 2;
+        let (ins, outs) = bufs.split_at_mut(8);
+        let x: &[u8] = ins[0];
+        let topk_ids: &[u8] = ins[1];
+        let w_gate_q: &[u8] = ins[2];
+        let w_gate_s: &[u8] = ins[3];
+        let w_gate_gs2: &[u8] = ins[4];
+        let w_up_q: &[u8] = ins[5];
+        let w_up_s: &[u8] = ins[6];
+        let w_up_gs2: &[u8] = ins[7];
+        let expert_hidden: &mut [u8] = outs[0];
+        let mut x_f32 = vec![0.0_f32; hidden_dim];
+        for t in 0..num_tokens {
+            for (d, slot) in x_f32.iter_mut().enumerate().take(hidden_dim) {
+                *slot = read_bf16(x, t * hidden_dim + d);
+            }
+            for s in 0..topk {
+                let ts = t * topk + s;
+                let e = read_u32(topk_ids, ts) as usize;
+                let gs2_g = read_f32(w_gate_gs2, e);
+                let gs2_u = read_f32(w_up_gs2, e);
+                for n in 0..inter_dim {
+                    let erow = e * inter_dim + n;
+                    let g = dot_f32_nvfp4_row(
+                        &x_f32,
+                        &w_gate_q[erow * row_q..(erow + 1) * row_q],
+                        &w_gate_s[erow * n_blk..(erow + 1) * n_blk],
+                    ) * gs2_g;
+                    let u = dot_f32_nvfp4_row(
+                        &x_f32,
+                        &w_up_q[erow * row_q..(erow + 1) * row_q],
+                        &w_up_s[erow * n_blk..(erow + 1) * n_blk],
+                    ) * gs2_u;
+                    write_bf16(
+                        expert_hidden,
+                        ts * inter_dim + n,
+                        Self::apply_clamped_swiglu_f32(g, u, swiglu_limit),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn k_moe_nvfp4_pe_w2_combine(
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        ensure!(
+            bufs.len() >= 7 && scalars.len() >= 4,
+            "moe_nvfp4_pe_w2_combine ABI"
+        );
+        let num_tokens = scalars[0].as_usize();
+        let topk = scalars[1].as_usize();
+        let latent_dim = scalars[2].as_usize();
+        let hidden_dim = scalars[3].as_usize();
+        if num_tokens == 0 || topk == 0 || latent_dim == 0 || hidden_dim == 0 {
+            return Ok(());
+        }
+        let n_blk = hidden_dim / 16;
+        let row_q = hidden_dim / 2;
+        let (ins, outs) = bufs.split_at_mut(6);
+        let expert_hidden: &[u8] = ins[0];
+        let topk_ids: &[u8] = ins[1];
+        let topk_weights: &[u8] = ins[2];
+        let w2_q: &[u8] = ins[3];
+        let w2_s: &[u8] = ins[4];
+        let w_gs2: &[u8] = ins[5];
+        let latent_out: &mut [u8] = outs[0];
+        let mut h_f32 = vec![0.0_f32; topk * hidden_dim];
+        for t in 0..num_tokens {
+            for s in 0..topk {
+                let ts = t * topk + s;
+                for d in 0..hidden_dim {
+                    h_f32[s * hidden_dim + d] = read_bf16(expert_hidden, ts * hidden_dim + d);
+                }
+            }
+            for d in 0..latent_dim {
+                let mut tot = 0.0_f32;
+                for s in 0..topk {
+                    let ts = t * topk + s;
+                    let e = read_u32(topk_ids, ts) as usize;
+                    let wt = read_f32(topk_weights, ts) * read_f32(w_gs2, e);
+                    let erow = e * latent_dim + d;
+                    let acc = dot_f32_nvfp4_row(
+                        &h_f32[s * hidden_dim..(s + 1) * hidden_dim],
+                        &w2_q[erow * row_q..(erow + 1) * row_q],
+                        &w2_s[erow * n_blk..(erow + 1) * n_blk],
+                    );
+                    tot = acc.mul_add(wt, tot);
+                }
+                write_bf16(latent_out, t * latent_dim + d, tot);
+            }
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5817,13 +6853,13 @@ mod tests {
     }
 
     #[test]
-    fn supported_kernels_list_has_63_unique_symbols() {
+    fn supported_kernels_list_has_78_unique_symbols() {
         use std::collections::BTreeSet;
         let set: BTreeSet<&str> = RustCpuRuntime::supported_kernels()
             .iter()
             .copied()
             .collect();
-        assert_eq!(set.len(), 63);
-        assert_eq!(RustCpuRuntime::supported_kernels().len(), 63);
+        assert_eq!(set.len(), 78);
+        assert_eq!(RustCpuRuntime::supported_kernels().len(), 78);
     }
 }

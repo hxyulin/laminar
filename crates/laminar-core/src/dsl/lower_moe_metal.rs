@@ -249,7 +249,9 @@ fn emit_expert_w1_metal(out: &mut String, sym: &str, spec: &MoeSpec, sig: &str) 
             "expert_hidden[dst] = laminar_moe_metal::apply_clamped_relu2(acc, p.clamp_scale, p.inv_clamp_scale);"
         }
         MoeActivation::Relu2 => "expert_hidden[dst] = bfloat(::relu2_f32(acc));",
-        MoeActivation::SwiGlu => "expert_hidden[dst] = bfloat(::silu_f32(acc));",
+        MoeActivation::SwiGlu | MoeActivation::ClampedSwiGlu => {
+            "expert_hidden[dst] = bfloat(::silu_f32(acc));"
+        }
         MoeActivation::None => "expert_hidden[dst] = bfloat(acc);",
     };
 
@@ -282,7 +284,7 @@ fn emit_expert_w1_metal(out: &mut String, sym: &str, spec: &MoeSpec, sig: &str) 
     }
     acc = simd_sum(acc);"
         }
-        MoeWeightEnc::Nvfp4 => {
+        MoeWeightEnc::Nvfp4 | MoeWeightEnc::Nvfp4Pe => {
             r"    uint n_blocks16 = p.latent_dim >> 4u;
     uint row_q_bytes = p.latent_dim >> 1u;
     ulong expert_row = ulong(expert_id) * ulong(p.hidden_dim) + ulong(out_n);
@@ -453,6 +455,10 @@ fn emit_expert_w1_metal(out: &mut String, sym: &str, spec: &MoeSpec, sig: &str) 
     ]
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Emits exact Metal routed expert Gate+Up+SwiGLU across NVFP4, NVFP4-PE, MXFP4, AbsVQ-4D-256, and BF16."
+)]
 fn emit_expert_gate_up_metal(out: &mut String, sym: &str, spec: &MoeSpec, sig: &str) -> [u32; 3] {
     let body = match spec.weight_enc {
         MoeWeightEnc::Nvfp4 => {
@@ -492,6 +498,112 @@ fn emit_expert_gate_up_metal(out: &mut String, sym: &str, spec: &MoeSpec, sig: &
     acc_g = simd_sum(acc_g) * p.gs2_gate;
     acc_u = simd_sum(acc_u) * p.gs2_up;"
         }
+        MoeWeightEnc::Nvfp4Pe => {
+            r"    uint n_blocks16 = p.hidden_dim >> 4u;
+    uint row_q_bytes = p.hidden_dim >> 1u;
+    ulong expert_row = ulong(expert_id) * ulong(p.inter_dim) + ulong(out_n);
+    device const uchar* gq = w_gate_q + expert_row * ulong(row_q_bytes);
+    device const uchar* gs = w_gate_s + expert_row * ulong(n_blocks16);
+    device const uchar* uq = w_up_q + expert_row * ulong(row_q_bytes);
+    device const uchar* us = w_up_s + expert_row * ulong(n_blocks16);
+    device const bfloat* x_ptr = x + ulong(row) * ulong(p.hidden_dim);
+    uint lane_blk = lane >> 2u;
+    uint lane_sub = (lane & 3u) * 2u;
+    uint lane_x = (lane & 3u) * 4u;
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+    for (uint b0 = 0u; b0 < n_blocks16; b0 += 8u) {
+        uint b = b0 + lane_blk;
+        if (b < n_blocks16) {
+            bfloat4 xv = *(device const bfloat4*)(x_ptr + b * 16u + lane_x);
+            uchar g0 = gq[b * 8u + lane_sub], g1 = gq[b * 8u + lane_sub + 1u];
+            float sg_v = ::e4m3_to_f32(gs[b]);
+            float dg = fma(laminar_metal::E2M1_LUT[g0 & 0xFu], float(xv.x),
+                       fma(laminar_metal::E2M1_LUT[g0 >> 4u],  float(xv.y),
+                       fma(laminar_metal::E2M1_LUT[g1 & 0xFu], float(xv.z),
+                           laminar_metal::E2M1_LUT[g1 >> 4u] * float(xv.w))));
+            acc_g = fma(dg, sg_v, acc_g);
+            uchar u0 = uq[b * 8u + lane_sub], u1 = uq[b * 8u + lane_sub + 1u];
+            float su_v = ::e4m3_to_f32(us[b]);
+            float du = fma(laminar_metal::E2M1_LUT[u0 & 0xFu], float(xv.x),
+                       fma(laminar_metal::E2M1_LUT[u0 >> 4u],  float(xv.y),
+                       fma(laminar_metal::E2M1_LUT[u1 & 0xFu], float(xv.z),
+                           laminar_metal::E2M1_LUT[u1 >> 4u] * float(xv.w))));
+            acc_u = fma(du, su_v, acc_u);
+        }
+    }
+    acc_g = simd_sum(acc_g) * w_gate_gs2[expert_id];
+    acc_u = simd_sum(acc_u) * w_up_gs2[expert_id];"
+        }
+        MoeWeightEnc::Mxfp4 => {
+            r"    uint n_blocks = p.hidden_dim >> 5u;
+    uint row_q_bytes = p.hidden_dim >> 1u;
+    ulong expert_row = ulong(expert_id) * ulong(p.inter_dim) + ulong(out_n);
+    device const uchar* gq = w_gate_q + expert_row * ulong(row_q_bytes);
+    device const uchar* gs = w_gate_s + expert_row * ulong(n_blocks);
+    device const uchar* uq = w_up_q + expert_row * ulong(row_q_bytes);
+    device const uchar* us = w_up_s + expert_row * ulong(n_blocks);
+    device const bfloat* x_ptr = x + ulong(row) * ulong(p.hidden_dim);
+    uint lane_blk = lane >> 3u;
+    uint lane_in_blk = (lane & 7u) * 2u;
+    uint lane_x_off = (lane & 7u) * 4u;
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+    for (uint b0 = 0u; b0 < n_blocks; b0 += 4u) {
+        uint b = b0 + lane_blk;
+        if (b < n_blocks) {
+            uint q_off = b * 16u + lane_in_blk;
+            bfloat4 xv = *(device const bfloat4*)(x_ptr + b * 32u + lane_x_off);
+            float scg = laminar_moe_metal::e8m0_to_float(gs[b]);
+            uchar g0 = gq[q_off], g1 = gq[q_off + 1u];
+            float dg = fma(laminar_metal::E2M1_LUT[g0 & 0xFu], float(xv.x),
+                       fma(laminar_metal::E2M1_LUT[g0 >> 4u],  float(xv.y),
+                       fma(laminar_metal::E2M1_LUT[g1 & 0xFu], float(xv.z),
+                           laminar_metal::E2M1_LUT[g1 >> 4u] * float(xv.w))));
+            acc_g = fma(dg, scg, acc_g);
+            float scu = laminar_moe_metal::e8m0_to_float(us[b]);
+            uchar u0 = uq[q_off], u1 = uq[q_off + 1u];
+            float du = fma(laminar_metal::E2M1_LUT[u0 & 0xFu], float(xv.x),
+                       fma(laminar_metal::E2M1_LUT[u0 >> 4u],  float(xv.y),
+                       fma(laminar_metal::E2M1_LUT[u1 & 0xFu], float(xv.z),
+                           laminar_metal::E2M1_LUT[u1 >> 4u] * float(xv.w))));
+            acc_u = fma(du, scu, acc_u);
+        }
+    }
+    acc_g = simd_sum(acc_g);
+    acc_u = simd_sum(acc_u);"
+        }
+        MoeWeightEnc::AbsVq4d256 => {
+            r"    uint n_chunks = p.hidden_dim >> 8u;
+    uint row_bytes = n_chunks * 96u;
+    uint row_scales = p.hidden_dim >> p.group_shift;
+    ulong expert_row = ulong(expert_id) * ulong(p.inter_dim) + ulong(out_n);
+    device const uchar* gq_ptr = w_gate_q + expert_row * ulong(row_bytes);
+    device const half* gs_ptr = w_gate_s + expert_row * ulong(row_scales);
+    device const uchar* uq_ptr = w_up_q + expert_row * ulong(row_bytes);
+    device const half* us_ptr = w_up_s + expert_row * ulong(row_scales);
+    device const bfloat* x_ptr = x + ulong(row) * ulong(p.hidden_dim);
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+    for (uint ch = 0u; ch < n_chunks; ++ch) {
+        uint c0 = ch << 8u;
+        bfloat4 x0 = *(device const bfloat4*)(x_ptr + c0 + lane * 8u);
+        bfloat4 x1 = *(device const bfloat4*)(x_ptr + c0 + lane * 8u + 4u);
+        float rx[8] = { float(x0.x), float(x0.y), float(x0.z), float(x0.w), float(x1.x), float(x1.y), float(x1.z), float(x1.w) };
+        laminar_moe_metal::fwht256_simd(rx, lane);
+        uint s_idx = (c0 + lane * 8u) >> p.group_shift;
+        device const uchar* g_ch = gq_ptr + ulong(ch) * 96ul;
+        uint g_idxs = uint(*(device const ushort*)(g_ch + lane * 2u));
+        float g_sc = float(gs_ptr[s_idx]) * 0.015625f;
+        acc_g += laminar_moe_metal::absvq_dot4x2(cb_u8, g_idxs & 0xffu, g_idxs >> 8u, uint(g_ch[64u + lane]), g_sc, rx);
+        device const uchar* u_ch = uq_ptr + ulong(ch) * 96ul;
+        uint u_idxs = uint(*(device const ushort*)(u_ch + lane * 2u));
+        float u_sc = float(us_ptr[s_idx]) * 0.015625f;
+        acc_u += laminar_moe_metal::absvq_dot4x2(cb_u8, u_idxs & 0xffu, u_idxs >> 8u, uint(u_ch[64u + lane]), u_sc, rx);
+    }
+    acc_g = simd_sum(acc_g);
+    acc_u = simd_sum(acc_u);"
+        }
         _ => {
             r"    ulong expert_row = ulong(expert_id) * ulong(p.inter_dim) + ulong(out_n);
     device const bfloat* wg = w_gate + expert_row * ulong(p.hidden_dim);
@@ -508,6 +620,12 @@ fn emit_expert_gate_up_metal(out: &mut String, sym: &str, spec: &MoeSpec, sig: &
     acc_u = simd_sum(acc_u);"
         }
     };
+    let act_store = if spec.activation == MoeActivation::ClampedSwiGlu {
+        "if (p.swiglu_limit > 0.0f) { acc_g = min(acc_g, p.swiglu_limit); acc_u = clamp(acc_u, -p.swiglu_limit, p.swiglu_limit); }\n\
+                 expert_hidden[dst] = bfloat(::silu_f32(acc_g) * acc_u);"
+    } else {
+        "expert_hidden[dst] = bfloat(::silu_f32(acc_g) * acc_u);"
+    };
     let _ = writeln!(
         out,
         "// Composable MoE IR (routed expert fused Gate+Up+SwiGLU, weight = {})\n\
@@ -522,7 +640,7 @@ fn emit_expert_gate_up_metal(out: &mut String, sym: &str, spec: &MoeSpec, sig: &
          {body}\n\
              if (lane == 0u) {{\n\
                  ulong dst = (ulong(row) * ulong(p.topk) + ulong(slot)) * ulong(p.inter_dim) + ulong(out_n);\n\
-                 expert_hidden[dst] = bfloat(::silu_f32(acc_g) * acc_u);\n\
+                 {act_store}\n\
              }}\n\
          }}",
         spec.weight_enc.keyword()
@@ -591,6 +709,39 @@ fn emit_expert_w2_combine_metal(
         ulong slot_idx = ulong(row) * ulong(p.topk) + ulong(slot);
         uint expert_id = topk_ids[slot_idx];
         float weight = topk_weights[slot_idx] * p.global_scale;
+        ulong expert_row = ulong(expert_id) * ulong(p.latent_dim) + ulong(out_d);
+        device const uchar* q_ptr = w2_q + expert_row * ulong(row_q_bytes);
+        device const uchar* s_ptr = w2_s + expert_row * ulong(n_blocks16);
+        device const bfloat* h_ptr = expert_hidden + slot_idx * ulong(p.hidden_dim);
+        float acc = 0.0f;
+        for (uint b0 = 0u; b0 < n_blocks16; b0 += 8u) {
+            uint b = b0 + lane_blk;
+            if (b < n_blocks16) {
+                float sc = ::e4m3_to_f32(s_ptr[b]);
+                uchar b_lo = q_ptr[b * 8u + lane_sub];
+                uchar b_hi = q_ptr[b * 8u + lane_sub + 1u];
+                bfloat4 hv = *(device const bfloat4*)(h_ptr + b * 16u + lane_x);
+                float sub = fma(laminar_metal::E2M1_LUT[b_lo & 0xFu], float(hv.x),
+                            fma(laminar_metal::E2M1_LUT[b_lo >> 4u],  float(hv.y),
+                            fma(laminar_metal::E2M1_LUT[b_hi & 0xFu], float(hv.z),
+                                laminar_metal::E2M1_LUT[b_hi >> 4u] * float(hv.w))));
+                acc = fma(sub, sc, acc);
+            }
+        }
+        total = fma(acc, weight, total);
+    }"
+        }
+        MoeWeightEnc::Nvfp4Pe => {
+            r"    uint n_blocks16 = p.hidden_dim >> 4u;
+    uint row_q_bytes = p.hidden_dim >> 1u;
+    uint lane_blk = lane >> 2u;
+    uint lane_sub = (lane & 3u) * 2u;
+    uint lane_x = (lane & 3u) * 4u;
+    float total = 0.0f;
+    for (uint slot = 0u; slot < p.topk; ++slot) {
+        ulong slot_idx = ulong(row) * ulong(p.topk) + ulong(slot);
+        uint expert_id = topk_ids[slot_idx];
+        float weight = topk_weights[slot_idx] * w_gs2[expert_id];
         ulong expert_row = ulong(expert_id) * ulong(p.latent_dim) + ulong(out_d);
         device const uchar* q_ptr = w2_q + expert_row * ulong(row_q_bytes);
         device const uchar* s_ptr = w2_s + expert_row * ulong(n_blocks16);

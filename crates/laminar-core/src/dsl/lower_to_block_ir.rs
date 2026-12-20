@@ -78,8 +78,8 @@ pub const BLOCK_IR_PHASE2B_KERNEL_NAMES: [&str; 2] = [
     "laminar_gemm_bf16_small_n",
 ];
 
-/// All 10 generic frontier canonical operators lowered end-to-end through `BlockIr`.
-pub const BLOCK_IR_FRONTIER_KERNEL_NAMES: [&str; 10] = [
+/// All 18 generic frontier canonical operators lowered end-to-end through `BlockIr`.
+pub const BLOCK_IR_FRONTIER_KERNEL_NAMES: [&str; 18] = [
     "laminar_layernorm_bf16",
     "laminar_add_bias_bf16",
     "laminar_clipped_swiglu_bf16",
@@ -87,14 +87,22 @@ pub const BLOCK_IR_FRONTIER_KERNEL_NAMES: [&str; 10] = [
     "laminar_moe_router_group_topk",
     "laminar_attn_res_mix_bf16",
     "laminar_mhc_mix_bf16",
+    "laminar_mhc_sinkhorn_f32",
+    "laminar_mhc_pre_bf16",
+    "laminar_mhc_post_bf16",
+    "laminar_gated_stream_inject_bf16",
     "laminar_conv1d_short_bf16",
     "laminar_delta_rule_step_bf16",
     "laminar_gqa_attn_sink_bf16",
+    "laminar_rope_interleaved_partial_bf16",
+    "laminar_sparse_kv_attn_sink_bf16",
+    "laminar_indexer_score_bf16",
+    "laminar_gemm_fp8_b32_ue8m0_bf16",
 ];
 
-/// All 32 canonical `stdlib/core/mod.lam` kernels lowered end-to-end through `BlockIr`
-/// (Phase 1 + Phase 2A + Wave L1 + Phase 2B + 10 Frontier Ops).
-pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: [&str; 32] = [
+/// All 40 canonical `stdlib/core/mod.lam` kernels lowered end-to-end through `BlockIr`
+/// (Phase 1 + Phase 2A + Wave L1 + Phase 2B + 18 Frontier Ops).
+pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: [&str; 40] = [
     "laminar_rmsnorm_bf16",
     "laminar_post_norm_add_rmsnorm_bf16",
     "laminar_layernorm_bf16",
@@ -106,11 +114,16 @@ pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: [&str; 32] = [
     "laminar_add_bias_bf16",
     "laminar_attn_res_mix_bf16",
     "laminar_mhc_mix_bf16",
+    "laminar_mhc_sinkhorn_f32",
+    "laminar_mhc_pre_bf16",
+    "laminar_mhc_post_bf16",
+    "laminar_gated_stream_inject_bf16",
     "laminar_embed_nvfp4_bf16",
     "laminar_argmax_f32",
     "laminar_quant_act_nvfp4",
     "laminar_quant_act_fp8_e4m3",
     "laminar_gemm_bf16_small_n",
+    "laminar_gemm_fp8_b32_ue8m0_bf16",
     "laminar_dflash_conv_apply",
     "laminar_dflash_pack_taps",
     "laminar_dflash_selector_score",
@@ -123,6 +136,9 @@ pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: [&str; 32] = [
     "laminar_delta_rule_step_bf16",
     "laminar_gqa_attn_splitk_reduce",
     "laminar_gqa_attn_sink_bf16",
+    "laminar_sparse_kv_attn_sink_bf16",
+    "laminar_indexer_score_bf16",
+    "laminar_rope_interleaved_partial_bf16",
     "laminar_qk_norm_rope_kv_append_bf16",
     "laminar_qk_norm_rope_kv_append_bf16_batched",
     "laminar_qk_norm_kv_append_nvfp4",
@@ -196,6 +212,25 @@ pub fn try_lower_to_block_ir(
             }
             UtilityOp::DeltaRuleStep if u.in_enc == QuantEncoding::Bf16 => {
                 super::lower_to_block_ir_frontier::build_delta_rule_step_bf16(sym, abi, launch)
+            }
+            UtilityOp::MhcSinkhorn if u.in_enc == QuantEncoding::F32 => {
+                super::lower_to_block_ir_frontier_ext::build_mhc_sinkhorn_f32(sym, abi, launch)
+            }
+            UtilityOp::MhcPre if u.in_enc == QuantEncoding::Bf16 => {
+                super::lower_to_block_ir_frontier_ext::build_mhc_pre_bf16(sym, abi, launch)
+            }
+            UtilityOp::MhcPost if u.in_enc == QuantEncoding::Bf16 => {
+                super::lower_to_block_ir_frontier_ext::build_mhc_post_bf16(sym, abi, launch)
+            }
+            UtilityOp::GatedStreamInject if u.in_enc == QuantEncoding::Bf16 => {
+                super::lower_to_block_ir_frontier_ext::build_gated_stream_inject_bf16(
+                    sym, abi, launch,
+                )
+            }
+            UtilityOp::GemmFp8B32Ue8m0 if u.in_enc == QuantEncoding::Bf16 => {
+                super::lower_to_block_ir_frontier_ext::build_gemm_fp8_b32_ue8m0_bf16(
+                    sym, abi, launch,
+                )
             }
             _ => return None,
         },
@@ -271,6 +306,19 @@ pub fn try_lower_to_block_ir(
             }
             AttentionOp::GqaAttnSink if a.kv_enc == QuantEncoding::Bf16 => {
                 super::lower_to_block_ir_frontier::build_gqa_attn_sink_bf16(sym, abi, launch)
+            }
+            AttentionOp::RopeInterleavedPartial if a.kv_enc == QuantEncoding::Bf16 => {
+                super::lower_to_block_ir_frontier_ext::build_rope_interleaved_partial_bf16(
+                    sym, abi, launch,
+                )
+            }
+            AttentionOp::SparseKvAttnSink if a.kv_enc == QuantEncoding::Bf16 => {
+                super::lower_to_block_ir_frontier_ext::build_sparse_kv_attn_sink_bf16(
+                    sym, abi, launch,
+                )
+            }
+            AttentionOp::IndexerScore if a.kv_enc == QuantEncoding::Bf16 => {
+                super::lower_to_block_ir_frontier_ext::build_indexer_score_bf16(sym, abi, launch)
             }
             _ => return None,
         },
@@ -1048,7 +1096,14 @@ fn launch_from_program(program: &KernelProgram) -> LaunchGeometry {
         KernelBody::AttentionDesc(a) if a.op == AttentionOp::GqaAttn => {
             [a.num_kv_heads as u32, 1, 1]
         }
-        KernelBody::AttentionDesc(a) if a.op == AttentionOp::GqaAttnSink => {
+        KernelBody::AttentionDesc(a)
+            if matches!(
+                a.op,
+                AttentionOp::GqaAttnSink
+                    | AttentionOp::RopeInterleavedPartial
+                    | AttentionOp::SparseKvAttnSink
+            ) =>
+        {
             [a.num_q_heads as u32, 1, 1]
         }
         KernelBody::AttentionDesc(a) if a.op == AttentionOp::GqaSplitk => {

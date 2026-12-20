@@ -2110,7 +2110,7 @@ fn write_utility_desc_body(out: &mut String, util: &UtilitySpec) {
     out.push_str("    utility_desc(\n");
     let _ = writeln!(out, "        op = {},", util.op.keyword());
     let default_in = match util.op {
-        UtilityOp::Argmax => QuantEncoding::F32,
+        UtilityOp::Argmax | UtilityOp::MhcSinkhorn => QuantEncoding::F32,
         UtilityOp::EmbedQuant => QuantEncoding::Nvfp4,
         UtilityOp::QuantActNvfp4
         | UtilityOp::QuantActFp8E4m3
@@ -2124,7 +2124,11 @@ fn write_utility_desc_body(out: &mut String, util: &UtilitySpec) {
         | UtilityOp::AttnResMix
         | UtilityOp::MhcMix
         | UtilityOp::Conv1dShort
-        | UtilityOp::DeltaRuleStep => QuantEncoding::Bf16,
+        | UtilityOp::DeltaRuleStep
+        | UtilityOp::MhcPre
+        | UtilityOp::MhcPost
+        | UtilityOp::GatedStreamInject
+        | UtilityOp::GemmFp8B32Ue8m0 => QuantEncoding::Bf16,
     };
     let default_out = match util.op {
         UtilityOp::EmbedQuant
@@ -2136,12 +2140,16 @@ fn write_utility_desc_body(out: &mut String, util: &UtilitySpec) {
         | UtilityOp::AttnResMix
         | UtilityOp::MhcMix
         | UtilityOp::Conv1dShort
-        | UtilityOp::DeltaRuleStep => QuantEncoding::Bf16,
+        | UtilityOp::DeltaRuleStep
+        | UtilityOp::MhcPre
+        | UtilityOp::MhcPost
+        | UtilityOp::GatedStreamInject
+        | UtilityOp::GemmFp8B32Ue8m0 => QuantEncoding::Bf16,
         UtilityOp::Argmax => QuantEncoding::U32,
         UtilityOp::QuantActNvfp4 => QuantEncoding::Nvfp4,
         UtilityOp::QuantActFp8E4m3 => QuantEncoding::Fp8E4m3,
         UtilityOp::QuantActInt8 => QuantEncoding::Int8,
-        UtilityOp::EmbedWideInit => QuantEncoding::F32,
+        UtilityOp::EmbedWideInit | UtilityOp::MhcSinkhorn => QuantEncoding::F32,
     };
     if util.in_enc != default_in {
         let _ = writeln!(out, "        in_enc = {},", util.in_enc);

@@ -99,6 +99,8 @@ pub enum MoeWeightEnc {
     Mxfp4,
     /// NVIDIA NVFP4 (E2M1 + FP8 E4M3 block-16 scales + F32 global scale).
     Nvfp4,
+    /// NVIDIA NVFP4 with per-expert F32 `w_gs2[num_experts]` scale2 arrays (ModelOpt MoE).
+    Nvfp4Pe,
     /// Symmetric INT8 expert weights.
     Int8,
     /// AbsVQ-8D-256 (uint16 codes + F16 group scales + 2 KB u8 LUT + FWHT-256).
@@ -122,6 +124,7 @@ impl MoeWeightEnc {
             Self::Mxfp8 => "mxfp8",
             Self::Mxfp4 => "mxfp4",
             Self::Nvfp4 => "nvfp4",
+            Self::Nvfp4Pe => "nvfp4_pe",
             Self::Int8 => "int8",
             Self::AbsVq256 => "absvq_256",
             Self::AbsVq4096 => "absvq_4096",
@@ -140,6 +143,7 @@ impl MoeWeightEnc {
             Self::Int8 => QuantEncoding::Int8,
             Self::Mxfp4
             | Self::Nvfp4
+            | Self::Nvfp4Pe
             | Self::AbsVq256
             | Self::AbsVq4096
             | Self::AbsVq4d256
@@ -166,6 +170,8 @@ pub enum MoeActivation {
     None,
     /// Fused SwiGLU (`silu(gate) * up`).
     SwiGlu,
+    /// Clamped SwiGLU (`gate = min(gate, limit); up = clamp(up, -limit, limit); silu(gate) * up` when `limit > 0`, else unclamped).
+    ClampedSwiGlu,
     /// Clamped tanh + squared ReLU (`relu(bf16(clamp_scale * tanh(clamp(x * inv_clamp_scale, -10, 10))))^2`).
     ClampedRelu2,
     /// Unclamped squared ReLU (`max(0.0, x) * max(0.0, x)`).
@@ -179,6 +185,7 @@ impl MoeActivation {
         match self {
             Self::None => "none",
             Self::SwiGlu => "swiglu",
+            Self::ClampedSwiGlu => "clamped_swiglu",
             Self::ClampedRelu2 => "clamped_relu2",
             Self::Relu2 => "relu2",
         }
@@ -372,6 +379,7 @@ impl MoeSpec {
                 match self.weight_enc {
                     MoeWeightEnc::Mxfp4
                     | MoeWeightEnc::Nvfp4
+                    | MoeWeightEnc::Nvfp4Pe
                     | MoeWeightEnc::Fp8E4m3
                     | MoeWeightEnc::Fp8B128
                     | MoeWeightEnc::Mxfp8 => {
@@ -502,6 +510,110 @@ impl MoeSpec {
                             true,
                         ));
                     }
+                    MoeWeightEnc::Nvfp4Pe => {
+                        params.push(buf(
+                            "w_gate_q",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::U8,
+                            true,
+                        ));
+                        params.push(buf(
+                            "w_gate_s",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::U8,
+                            true,
+                        ));
+                        params.push(buf(
+                            "w_gate_gs2",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::F32,
+                            true,
+                        ));
+                        params.push(buf(
+                            "w_up_q",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::U8,
+                            true,
+                        ));
+                        params.push(buf(
+                            "w_up_s",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::U8,
+                            true,
+                        ));
+                        params.push(buf(
+                            "w_up_gs2",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::F32,
+                            true,
+                        ));
+                    }
+                    MoeWeightEnc::AbsVq4d256
+                    | MoeWeightEnc::AbsVq4096
+                    | MoeWeightEnc::AbsVq8d16 => {
+                        params.push(buf(
+                            "w_gate_q",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::U8,
+                            true,
+                        ));
+                        params.push(buf(
+                            "w_gate_s",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::F16,
+                            true,
+                        ));
+                        params.push(buf(
+                            "w_up_q",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::U8,
+                            true,
+                        ));
+                        params.push(buf(
+                            "w_up_s",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::F16,
+                            true,
+                        ));
+                        params.push(buf(
+                            "cb_u8",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::U8,
+                            true,
+                        ));
+                    }
+                    MoeWeightEnc::AbsVq256 => {
+                        params.push(buf(
+                            "w_gate_q",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::U16,
+                            true,
+                        ));
+                        params.push(buf(
+                            "w_gate_s",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::F16,
+                            true,
+                        ));
+                        params.push(buf(
+                            "w_up_q",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::U16,
+                            true,
+                        ));
+                        params.push(buf(
+                            "w_up_s",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::F16,
+                            true,
+                        ));
+                        params.push(buf(
+                            "cb_u8",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::U8,
+                            true,
+                        ));
+                    }
                     _ => {
                         params.push(buf(
                             "w_gate",
@@ -525,6 +637,12 @@ impl MoeSpec {
                 if self.weight_enc == MoeWeightEnc::Nvfp4 {
                     params.push(scl("gs2_gate", QuantEncoding::F32));
                     params.push(scl("gs2_up", QuantEncoding::F32));
+                }
+                if self.weight_enc.is_absvq() {
+                    params.push(scl("group_shift", QuantEncoding::U32));
+                }
+                if self.activation == MoeActivation::ClampedSwiGlu {
+                    params.push(scl("swiglu_limit", QuantEncoding::F32));
                 }
                 params
             }
@@ -550,6 +668,26 @@ impl MoeSpec {
                             "w2_s",
                             ArgRole::ReadOnlyWeight,
                             QuantEncoding::U8,
+                            true,
+                        ));
+                    }
+                    MoeWeightEnc::Nvfp4Pe => {
+                        params.push(buf(
+                            "w2_q",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::U8,
+                            true,
+                        ));
+                        params.push(buf(
+                            "w2_s",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::U8,
+                            true,
+                        ));
+                        params.push(buf(
+                            "w_gs2",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::F32,
                             true,
                         ));
                     }
@@ -702,7 +840,7 @@ impl MoeSpec {
             MoeOp::ExpertGroup => (1024, 1, 1, ReduceScope::Block, 1, 1),
             MoeOp::ExpertW1Act | MoeOp::ExpertGateUp | MoeOp::ExpertDownCombine => {
                 let tk = match self.weight_enc {
-                    MoeWeightEnc::Nvfp4 => 512,
+                    MoeWeightEnc::Nvfp4 | MoeWeightEnc::Nvfp4Pe => 512,
                     MoeWeightEnc::Mxfp4 | MoeWeightEnc::AbsVq256 | MoeWeightEnc::AbsVq4096
                         if matches!(self.op, MoeOp::ExpertDownCombine) =>
                     {

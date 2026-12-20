@@ -93,7 +93,12 @@ pub fn emit_utility_desc_cuda(
         | UtilityOp::AttnResMix
         | UtilityOp::MhcMix
         | UtilityOp::Conv1dShort
-        | UtilityOp::DeltaRuleStep => unreachable!("lowered by BlockIr"),
+        | UtilityOp::DeltaRuleStep
+        | UtilityOp::MhcSinkhorn
+        | UtilityOp::MhcPre
+        | UtilityOp::MhcPost
+        | UtilityOp::GatedStreamInject
+        | UtilityOp::GemmFp8B32Ue8m0 => unreachable!("lowered by BlockIr"),
         UtilityOp::QuantActInt8 => {
             let _ = writeln!(
                 out,
