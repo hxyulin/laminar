@@ -41,7 +41,7 @@ pub(super) fn verify_attn_suite(
     let kind = exec.kind();
 
     // 10. laminar_qk_norm_rope_kv_append_bf16 (with SWA ring wrap: kv_cap = 2080, pos0 = 2140!)
-    {
+    if cfg.matches_kernel("laminar_qk_norm_rope_kv_append_bf16") {
         let n_q = 8usize;
         let n_kv = 2usize;
         let head_dim = 128usize;
@@ -140,7 +140,7 @@ pub(super) fn verify_attn_suite(
     }
 
     // 11. laminar_qk_norm_kv_append_nvfp4 (including ScaleRescaleStress V magnitudes 24..448!)
-    {
+    if cfg.matches_kernel("laminar_qk_norm_kv_append_nvfp4") {
         let n_q = 8usize;
         let n_kv = 2usize;
         let head_dim = 128usize;
@@ -329,222 +329,78 @@ pub(super) fn verify_attn_suite(
             VerifyInputSuite::PartialTileAndRingWrap,
         ),
     ];
-    for &(case_name, pos0, n_toks, kv_slots, window, kv_cap, is_ring, suite_tag) in attn_cases {
-        if !cfg.stress && case_name != "partial_step15" && case_name != "swa_ring_wrap_2080_pos2143"
-        {
-            continue;
-        }
-        let n_q = 16usize;
-        let n_kv = 2usize;
-        let head_dim = 128usize;
-        let scale = 1.0_f32 / (head_dim as f32).sqrt();
-        let use_gate = 1u32;
-
-        let q = synth_bf16(
-            n_toks * n_q * head_dim,
-            TestInputSuite::NormalRandom,
-            1201 + pos0 as u64,
-        );
-        let kv_k = synth_bf16(
-            kv_slots * n_kv * head_dim,
-            TestInputSuite::NormalRandom,
-            1202 + pos0 as u64,
-        );
-        let kv_v = synth_bf16(
-            kv_slots * n_kv * head_dim,
-            TestInputSuite::NormalRandom,
-            1203 + pos0 as u64,
-        );
-        let gate = synth_bf16(
-            n_toks * n_q * head_dim,
-            TestInputSuite::NormalRandom,
-            1204 + pos0 as u64,
-        );
-
-        let ref_y = ref_gqa_attn_bf16(
-            &q,
-            &kv_k,
-            &kv_v,
-            Some(&gate),
-            pos0,
-            n_toks,
-            n_q,
-            n_kv,
-            head_dim,
-            f64::from(scale),
-            window,
-            kv_cap,
-            is_ring,
-        );
-
-        let bufs = vec![
-            GuardedBufArg::input_bf16(&q),
-            GuardedBufArg::input_bf16(&kv_k),
-            GuardedBufArg::input_bf16(&kv_v),
-            GuardedBufArg::input_bf16(&gate),
-            GuardedBufArg::output_bf16(n_toks * n_q * head_dim),
-        ];
-        let (grid, block) = match kind {
-            ActiveBackendKind::Metal4 => {
-                ([n_kv as u32, (n_toks as u32).div_ceil(2), 1], [64, 1, 1])
+    if cfg.matches_kernel("laminar_gqa_attn_bf16") {
+        for &(case_name, pos0, n_toks, kv_slots, window, kv_cap, is_ring, suite_tag) in attn_cases {
+            if !cfg.stress
+                && case_name != "partial_step15"
+                && case_name != "swa_ring_wrap_2080_pos2143"
+            {
+                continue;
             }
-            ActiveBackendKind::Metal31 => {
-                ([n_kv as u32, (n_toks as u32).div_ceil(2), 1], [128, 1, 1])
-            }
-            ActiveBackendKind::Cuda => ([n_kv as u32, n_toks as u32, 1], [128, 1, 1]),
-            ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => {
-                ([n_q as u32, n_toks as u32, 1], [128, 1, 1])
-            }
-        };
-        let steps = vec![DispatchStep {
-            symbol: "laminar_gqa_attn_bf16",
-            buf_indices: vec![0, 1, 2, 3, 4],
-            scalars: vec![
-                ScalarArg::U32(pos0 as u32),
-                ScalarArg::U32(n_toks as u32),
-                ScalarArg::U32(n_q as u32),
-                ScalarArg::U32(n_kv as u32),
-                ScalarArg::U32(head_dim as u32),
-                ScalarArg::F32(scale),
-                ScalarArg::U32(window as u32),
-                ScalarArg::U32(kv_cap as u32),
-                ScalarArg::U32(u32::from(is_ring)),
-                ScalarArg::U32(use_gate),
-            ],
-            grid,
-            block,
-        }];
-        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
-        let contract = VerifyContract {
-            max_abs_err: 0.05,
-            max_rel_l2_err: 2.0e-2,
-            guard_canary_bytes: guard,
-            ..VerifyContract::default()
-        };
-        results.push(evaluate_output_contract(
-            "laminar_gqa_attn_bf16",
-            case_name,
-            suite_tag,
-            &backend,
-            OutputElemFormat::Bf16,
-            &bf16_vec_to_f64(&ref_y),
-            &out.run1[4],
-            &out.run2[4],
-            out.guard_corrupted,
-            &contract,
-        ));
-    }
+            let n_q = 16usize;
+            let n_kv = 2usize;
+            let head_dim = 128usize;
+            let scale = 1.0_f32 / (head_dim as f32).sqrt();
+            let use_gate = 1u32;
 
-    // 13. laminar_gqa_attn_bf16_splitk + laminar_gqa_attn_splitk_reduce
-    //     Covers BOTH n_toks=1 (decode) AND n_toks=4 (Metal 4 BKV=64 + sTail) + SWA ring wrap!
-    for (case_name, pos0, n_toks, kv_slots, window, kv_cap, is_ring, n_splits) in [
-        (
-            "decode_ring_wrap_2080_sp4",
-            2143usize,
-            1usize,
-            2080usize,
-            2048usize,
-            2080usize,
-            true,
-            4usize,
-        ),
-        (
-            "verify4_ring_wrap_2080_sp4",
-            2140usize,
-            4usize,
-            2080usize,
-            2048usize,
-            2080usize,
-            true,
-            4usize,
-        ),
-    ] {
-        if !cfg.stress && n_toks == 4 {
-            continue;
-        }
-        let n_q = 16usize;
-        let n_kv = 2usize;
-        let head_dim = 128usize;
-        let scale = 1.0_f32 / (head_dim as f32).sqrt();
-        let use_gate = 1u32;
+            let q = synth_bf16(
+                n_toks * n_q * head_dim,
+                TestInputSuite::NormalRandom,
+                1201 + pos0 as u64,
+            );
+            let kv_k = synth_bf16(
+                kv_slots * n_kv * head_dim,
+                TestInputSuite::NormalRandom,
+                1202 + pos0 as u64,
+            );
+            let kv_v = synth_bf16(
+                kv_slots * n_kv * head_dim,
+                TestInputSuite::NormalRandom,
+                1203 + pos0 as u64,
+            );
+            let gate = synth_bf16(
+                n_toks * n_q * head_dim,
+                TestInputSuite::NormalRandom,
+                1204 + pos0 as u64,
+            );
 
-        let q = synth_bf16(
-            n_toks * n_q * head_dim,
-            TestInputSuite::NormalRandom,
-            1301 + n_toks as u64,
-        );
-        let kv_k = synth_bf16(
-            kv_slots * n_kv * head_dim,
-            TestInputSuite::NormalRandom,
-            1302,
-        );
-        let kv_v = synth_bf16(
-            kv_slots * n_kv * head_dim,
-            TestInputSuite::NormalRandom,
-            1303,
-        );
-        let gate = synth_bf16(
-            n_toks * n_q * head_dim,
-            TestInputSuite::NormalRandom,
-            1304 + n_toks as u64,
-        );
+            let ref_y = ref_gqa_attn_bf16(
+                &q,
+                &kv_k,
+                &kv_v,
+                Some(&gate),
+                pos0,
+                n_toks,
+                n_q,
+                n_kv,
+                head_dim,
+                f64::from(scale),
+                window,
+                kv_cap,
+                is_ring,
+            );
 
-        let ref_y = ref_gqa_attn_bf16(
-            &q,
-            &kv_k,
-            &kv_v,
-            Some(&gate),
-            pos0,
-            n_toks,
-            n_q,
-            n_kv,
-            head_dim,
-            f64::from(scale),
-            window,
-            kv_cap,
-            is_ring,
-        );
-
-        let part_o_elems = n_toks * n_q * n_splits * head_dim;
-        let part_ml_elems = n_toks * n_q * n_splits * 2;
-        let bufs = vec![
-            GuardedBufArg::input_bf16(&q),
-            GuardedBufArg::input_bf16(&kv_k),
-            GuardedBufArg::input_bf16(&kv_v),
-            GuardedBufArg::output_f32(part_o_elems),
-            GuardedBufArg::output_f32(part_ml_elems),
-            GuardedBufArg::input_bf16(&gate),
-            GuardedBufArg::output_bf16(n_toks * n_q * head_dim),
-        ];
-
-        let (sk_grid, sk_block, red_block) = match kind {
-            ActiveBackendKind::Metal4 => {
-                let gy = if n_toks >= 4 {
-                    (n_toks as u32).div_ceil(4)
-                } else {
-                    n_toks as u32
-                };
-                ([n_kv as u32, gy, n_splits as u32], [128, 1, 1], [32, 1, 1])
-            }
-            ActiveBackendKind::Metal31 => (
-                [n_kv as u32, n_toks as u32, n_splits as u32],
-                [128, 1, 1],
-                [32, 1, 1],
-            ),
-            ActiveBackendKind::Cuda => (
-                [n_q as u32, n_toks as u32, n_splits as u32],
-                [32, 1, 1],
-                [head_dim as u32, 1, 1],
-            ),
-            ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => (
-                [n_q as u32, n_toks as u32, n_splits as u32],
-                [128, 1, 1],
-                [128, 1, 1],
-            ),
-        };
-        let steps = vec![
-            DispatchStep {
-                symbol: "laminar_gqa_attn_bf16_splitk",
+            let bufs = vec![
+                GuardedBufArg::input_bf16(&q),
+                GuardedBufArg::input_bf16(&kv_k),
+                GuardedBufArg::input_bf16(&kv_v),
+                GuardedBufArg::input_bf16(&gate),
+                GuardedBufArg::output_bf16(n_toks * n_q * head_dim),
+            ];
+            let (grid, block) = match kind {
+                ActiveBackendKind::Metal4 => {
+                    ([n_kv as u32, (n_toks as u32).div_ceil(2), 1], [64, 1, 1])
+                }
+                ActiveBackendKind::Metal31 => {
+                    ([n_kv as u32, (n_toks as u32).div_ceil(2), 1], [128, 1, 1])
+                }
+                ActiveBackendKind::Cuda => ([n_kv as u32, n_toks as u32, 1], [128, 1, 1]),
+                ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => {
+                    ([n_q as u32, n_toks as u32, 1], [128, 1, 1])
+                }
+            };
+            let steps = vec![DispatchStep {
+                symbol: "laminar_gqa_attn_bf16",
                 buf_indices: vec![0, 1, 2, 3, 4],
                 scalars: vec![
                     ScalarArg::U32(pos0 as u32),
@@ -556,224 +412,376 @@ pub(super) fn verify_attn_suite(
                     ScalarArg::U32(window as u32),
                     ScalarArg::U32(kv_cap as u32),
                     ScalarArg::U32(u32::from(is_ring)),
-                    ScalarArg::U32(n_splits as u32),
-                ],
-                grid: sk_grid,
-                block: sk_block,
-            },
-            DispatchStep {
-                symbol: "laminar_gqa_attn_splitk_reduce",
-                buf_indices: vec![3, 4, 5, 6],
-                scalars: vec![
-                    ScalarArg::U32(n_toks as u32),
-                    ScalarArg::U32(n_q as u32),
-                    ScalarArg::U32(head_dim as u32),
-                    ScalarArg::U32(n_splits as u32),
                     ScalarArg::U32(use_gate),
                 ],
-                grid: [n_q as u32, n_toks as u32, 1],
-                block: red_block,
-            },
-        ];
-        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
-        let contract = VerifyContract {
-            max_abs_err: 0.05,
-            max_rel_l2_err: 2.0e-2,
-            guard_canary_bytes: guard,
-            ..VerifyContract::default()
-        };
-        results.push(evaluate_output_contract(
-            "laminar_gqa_attn_bf16_splitk",
-            case_name,
-            VerifyInputSuite::PartialTileAndRingWrap,
-            &backend,
-            OutputElemFormat::Bf16,
-            &bf16_vec_to_f64(&ref_y),
-            &out.run1[6],
-            &out.run2[6],
-            out.guard_corrupted,
-            &contract,
-        ));
+                grid,
+                block,
+            }];
+            let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+            let contract = VerifyContract {
+                max_abs_err: 0.05,
+                max_rel_l2_err: 2.0e-2,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            };
+            results.push(evaluate_output_contract(
+                "laminar_gqa_attn_bf16",
+                case_name,
+                suite_tag,
+                &backend,
+                OutputElemFormat::Bf16,
+                &bf16_vec_to_f64(&ref_y),
+                &out.run1[4],
+                &out.run2[4],
+                out.guard_corrupted,
+                &contract,
+            ));
+        }
+    }
+
+    // 13. laminar_gqa_attn_bf16_splitk + laminar_gqa_attn_splitk_reduce
+    //     Covers BOTH n_toks=1 (decode) AND n_toks=4 (Metal 4 BKV=64 + sTail) + SWA ring wrap!
+    if cfg.matches_kernel("laminar_gqa_attn_bf16_splitk") {
+        for (case_name, pos0, n_toks, kv_slots, window, kv_cap, is_ring, n_splits) in [
+            (
+                "decode_ring_wrap_2080_sp4",
+                2143usize,
+                1usize,
+                2080usize,
+                2048usize,
+                2080usize,
+                true,
+                4usize,
+            ),
+            (
+                "verify4_ring_wrap_2080_sp4",
+                2140usize,
+                4usize,
+                2080usize,
+                2048usize,
+                2080usize,
+                true,
+                4usize,
+            ),
+        ] {
+            if !cfg.stress && n_toks == 4 {
+                continue;
+            }
+            let n_q = 16usize;
+            let n_kv = 2usize;
+            let head_dim = 128usize;
+            let scale = 1.0_f32 / (head_dim as f32).sqrt();
+            let use_gate = 1u32;
+
+            let q = synth_bf16(
+                n_toks * n_q * head_dim,
+                TestInputSuite::NormalRandom,
+                1301 + n_toks as u64,
+            );
+            let kv_k = synth_bf16(
+                kv_slots * n_kv * head_dim,
+                TestInputSuite::NormalRandom,
+                1302,
+            );
+            let kv_v = synth_bf16(
+                kv_slots * n_kv * head_dim,
+                TestInputSuite::NormalRandom,
+                1303,
+            );
+            let gate = synth_bf16(
+                n_toks * n_q * head_dim,
+                TestInputSuite::NormalRandom,
+                1304 + n_toks as u64,
+            );
+
+            let ref_y = ref_gqa_attn_bf16(
+                &q,
+                &kv_k,
+                &kv_v,
+                Some(&gate),
+                pos0,
+                n_toks,
+                n_q,
+                n_kv,
+                head_dim,
+                f64::from(scale),
+                window,
+                kv_cap,
+                is_ring,
+            );
+
+            let part_o_elems = n_toks * n_q * n_splits * head_dim;
+            let part_ml_elems = n_toks * n_q * n_splits * 2;
+            let bufs = vec![
+                GuardedBufArg::input_bf16(&q),
+                GuardedBufArg::input_bf16(&kv_k),
+                GuardedBufArg::input_bf16(&kv_v),
+                GuardedBufArg::output_f32(part_o_elems),
+                GuardedBufArg::output_f32(part_ml_elems),
+                GuardedBufArg::input_bf16(&gate),
+                GuardedBufArg::output_bf16(n_toks * n_q * head_dim),
+            ];
+
+            let (sk_grid, sk_block, red_block) = match kind {
+                ActiveBackendKind::Metal4 => {
+                    let gy = if n_toks >= 4 {
+                        (n_toks as u32).div_ceil(4)
+                    } else {
+                        n_toks as u32
+                    };
+                    ([n_kv as u32, gy, n_splits as u32], [128, 1, 1], [32, 1, 1])
+                }
+                ActiveBackendKind::Metal31 => (
+                    [n_kv as u32, n_toks as u32, n_splits as u32],
+                    [128, 1, 1],
+                    [32, 1, 1],
+                ),
+                ActiveBackendKind::Cuda => (
+                    [n_q as u32, n_toks as u32, n_splits as u32],
+                    [32, 1, 1],
+                    [head_dim as u32, 1, 1],
+                ),
+                ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => (
+                    [n_q as u32, n_toks as u32, n_splits as u32],
+                    [128, 1, 1],
+                    [128, 1, 1],
+                ),
+            };
+            let steps = vec![
+                DispatchStep {
+                    symbol: "laminar_gqa_attn_bf16_splitk",
+                    buf_indices: vec![0, 1, 2, 3, 4],
+                    scalars: vec![
+                        ScalarArg::U32(pos0 as u32),
+                        ScalarArg::U32(n_toks as u32),
+                        ScalarArg::U32(n_q as u32),
+                        ScalarArg::U32(n_kv as u32),
+                        ScalarArg::U32(head_dim as u32),
+                        ScalarArg::F32(scale),
+                        ScalarArg::U32(window as u32),
+                        ScalarArg::U32(kv_cap as u32),
+                        ScalarArg::U32(u32::from(is_ring)),
+                        ScalarArg::U32(n_splits as u32),
+                    ],
+                    grid: sk_grid,
+                    block: sk_block,
+                },
+                DispatchStep {
+                    symbol: "laminar_gqa_attn_splitk_reduce",
+                    buf_indices: vec![3, 4, 5, 6],
+                    scalars: vec![
+                        ScalarArg::U32(n_toks as u32),
+                        ScalarArg::U32(n_q as u32),
+                        ScalarArg::U32(head_dim as u32),
+                        ScalarArg::U32(n_splits as u32),
+                        ScalarArg::U32(use_gate),
+                    ],
+                    grid: [n_q as u32, n_toks as u32, 1],
+                    block: red_block,
+                },
+            ];
+            let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+            let contract = VerifyContract {
+                max_abs_err: 0.05,
+                max_rel_l2_err: 2.0e-2,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            };
+            results.push(evaluate_output_contract(
+                "laminar_gqa_attn_bf16_splitk",
+                case_name,
+                VerifyInputSuite::PartialTileAndRingWrap,
+                &backend,
+                OutputElemFormat::Bf16,
+                &bf16_vec_to_f64(&ref_y),
+                &out.run1[6],
+                &out.run2[6],
+                out.guard_corrupted,
+                &contract,
+            ));
+        }
     }
 
     // 14. laminar_gqa_attn_nvfp4_splitk + laminar_gqa_attn_splitk_reduce
     //     DIRECTLY stresses the FP16 fast-math overflow bug: E4M3 scales >= 4.0 up to 448.0
     //     (v_max = 24..2688) AND subnormal 1/512 scales, across BOTH decode (n_toks=1) and
     //     Metal 4 Mode A (n_toks=4) with partial KV tail steps (pos0=127)!
-    for (case_name, pos0, n_toks, n_splits, stress, suite_tag) in [
-        (
-            "decode_normal_pos63_sp4",
-            63usize,
-            1usize,
-            4usize,
-            false,
-            VerifyInputSuite::NormalRandom,
-        ),
-        (
-            "scale_stress_vmax448_t1",
-            63usize,
-            1usize,
-            4usize,
-            true,
-            VerifyInputSuite::ScaleRescaleStress,
-        ),
-        (
-            "scale_stress_vmax448_t4_oob",
-            127usize,
-            4usize,
-            4usize,
-            true,
-            VerifyInputSuite::ScaleRescaleStress,
-        ),
-    ] {
-        if !cfg.stress && stress {
-            continue;
-        }
-        let n_q = 16usize;
-        let n_kv = 2usize;
-        let head_dim = 128usize;
-        let kv_len = pos0 + n_toks;
-        let scale = 1.0_f32 / (head_dim as f32).sqrt();
-        let use_gate = 1u32;
-
-        // Keep Q modest in ScaleRescaleStress so Q*K stays well-conditioned while K/V scales
-        // directly stress E4M3 >= 4.0 (4.0, 16.0, 64.0, 448.0) and subnormal 1/512!
-        let mut q = synth_bf16(
-            n_toks * n_q * head_dim,
-            TestInputSuite::NormalRandom,
-            1401 + pos0 as u64,
-        );
-        if stress {
-            for item in &mut q {
-                *item = f64_to_bf16(bf16_to_f64(*item) * 0.05);
-            }
-        }
-        let gate = synth_bf16(
-            n_toks * n_q * head_dim,
-            TestInputSuite::NormalRandom,
-            1402 + n_toks as u64,
-        );
-
-        let kv_rows = kv_len * n_kv;
-        let (kv_k_u8, mut kv_k_sc, _) = synth_nvfp4_weights(kv_rows, head_dim, false, 1403);
-        let (kv_v_u8, kv_v_sc, _) = synth_nvfp4_weights(kv_rows, head_dim, stress, 1404);
-        if stress {
-            // Stress K scales with >= 4.0 (4.0, 8.0, 16.0) + subnormal 1/512 so BOTH K and V
-            // unpackers hit the s0 >= 4.0h FP16 fast-math stress regime!
-            let k_stress = [
-                f64_to_fp8_e4m3(4.0),
-                f64_to_fp8_e4m3(8.0),
-                f64_to_fp8_e4m3(16.0),
-                f64_to_fp8_e4m3(1.0 / 512.0),
-            ];
-            for (i, s) in kv_k_sc.iter_mut().enumerate() {
-                *s = k_stress[i % k_stress.len()];
-            }
-        }
-
-        let ref_y = ref_gqa_attn_nvfp4(
-            &q,
-            &kv_k_u8,
-            &kv_k_sc,
-            &kv_v_u8,
-            &kv_v_sc,
-            Some(&gate),
-            pos0,
-            n_toks,
-            n_q,
-            n_kv,
-            head_dim,
-            f64::from(scale),
-        );
-
-        let part_o_elems = n_toks * n_q * n_splits * head_dim;
-        let part_ml_elems = n_toks * n_q * n_splits * 2;
-        let bufs = vec![
-            GuardedBufArg::input_bf16(&q),
-            GuardedBufArg::input_u8(kv_k_u8),
-            GuardedBufArg::input_u8(kv_k_sc),
-            GuardedBufArg::input_u8(kv_v_u8),
-            GuardedBufArg::input_u8(kv_v_sc),
-            GuardedBufArg::output_f32(part_o_elems),
-            GuardedBufArg::output_f32(part_ml_elems),
-            GuardedBufArg::input_bf16(&gate),
-            GuardedBufArg::output_bf16(n_toks * n_q * head_dim),
-        ];
-
-        let (sk_grid, red_block) = match kind {
-            ActiveBackendKind::Metal4 => {
-                let gy = if n_toks >= 4 {
-                    (n_toks as u32).div_ceil(4)
-                } else {
-                    n_toks as u32
-                };
-                ([n_kv as u32, gy, n_splits as u32], [32, 1, 1])
-            }
-            ActiveBackendKind::Metal31 => {
-                ([n_kv as u32, n_toks as u32, n_splits as u32], [32, 1, 1])
-            }
-            ActiveBackendKind::Cuda => (
-                [n_kv as u32, n_toks as u32, n_splits as u32],
-                [head_dim as u32, 1, 1],
+    if cfg.matches_kernel("laminar_gqa_attn_nvfp4_splitk") {
+        for (case_name, pos0, n_toks, n_splits, stress, suite_tag) in [
+            (
+                "decode_normal_pos63_sp4",
+                63usize,
+                1usize,
+                4usize,
+                false,
+                VerifyInputSuite::NormalRandom,
             ),
-            ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => {
-                ([n_q as u32, n_toks as u32, n_splits as u32], [128, 1, 1])
+            (
+                "scale_stress_vmax448_t1",
+                63usize,
+                1usize,
+                4usize,
+                true,
+                VerifyInputSuite::ScaleRescaleStress,
+            ),
+            (
+                "scale_stress_vmax448_t4_oob",
+                127usize,
+                4usize,
+                4usize,
+                true,
+                VerifyInputSuite::ScaleRescaleStress,
+            ),
+        ] {
+            if !cfg.stress && stress {
+                continue;
             }
-        };
-        let steps = vec![
-            DispatchStep {
-                symbol: "laminar_gqa_attn_nvfp4_splitk",
-                buf_indices: vec![0, 1, 2, 3, 4, 5, 6],
-                scalars: vec![
-                    ScalarArg::U32(pos0 as u32),
-                    ScalarArg::U32(n_toks as u32),
-                    ScalarArg::U32(n_q as u32),
-                    ScalarArg::U32(n_kv as u32),
-                    ScalarArg::U32(head_dim as u32),
-                    ScalarArg::F32(scale),
-                    ScalarArg::U32(n_splits as u32),
-                ],
-                grid: sk_grid,
-                block: [128, 1, 1],
-            },
-            DispatchStep {
-                symbol: "laminar_gqa_attn_splitk_reduce",
-                buf_indices: vec![5, 6, 7, 8],
-                scalars: vec![
-                    ScalarArg::U32(n_toks as u32),
-                    ScalarArg::U32(n_q as u32),
-                    ScalarArg::U32(head_dim as u32),
-                    ScalarArg::U32(n_splits as u32),
-                    ScalarArg::U32(use_gate),
-                ],
-                grid: [n_q as u32, n_toks as u32, 1],
-                block: red_block,
-            },
-        ];
-        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
-        // Under ScaleRescaleStress V reaches ~2688 (BF16 ULP ~ 16.0); relative L2 stays tight (~2.5%).
-        let contract = VerifyContract {
-            max_abs_err: if stress { 32.0 } else { 0.1 },
-            max_rel_l2_err: 2.5e-2,
-            guard_canary_bytes: guard,
-            ..VerifyContract::default()
-        };
-        results.push(evaluate_output_contract(
-            "laminar_gqa_attn_nvfp4_splitk",
-            case_name,
-            suite_tag,
-            &backend,
-            OutputElemFormat::Bf16,
-            &bf16_vec_to_f64(&ref_y),
-            &out.run1[8],
-            &out.run2[8],
-            out.guard_corrupted,
-            &contract,
-        ));
+            let n_q = 16usize;
+            let n_kv = 2usize;
+            let head_dim = 128usize;
+            let kv_len = pos0 + n_toks;
+            let scale = 1.0_f32 / (head_dim as f32).sqrt();
+            let use_gate = 1u32;
+
+            // Keep Q modest in ScaleRescaleStress so Q*K stays well-conditioned while K/V scales
+            // directly stress E4M3 >= 4.0 (4.0, 16.0, 64.0, 448.0) and subnormal 1/512!
+            let mut q = synth_bf16(
+                n_toks * n_q * head_dim,
+                TestInputSuite::NormalRandom,
+                1401 + pos0 as u64,
+            );
+            if stress {
+                for item in &mut q {
+                    *item = f64_to_bf16(bf16_to_f64(*item) * 0.05);
+                }
+            }
+            let gate = synth_bf16(
+                n_toks * n_q * head_dim,
+                TestInputSuite::NormalRandom,
+                1402 + n_toks as u64,
+            );
+
+            let kv_rows = kv_len * n_kv;
+            let (kv_k_u8, mut kv_k_sc, _) = synth_nvfp4_weights(kv_rows, head_dim, false, 1403);
+            let (kv_v_u8, kv_v_sc, _) = synth_nvfp4_weights(kv_rows, head_dim, stress, 1404);
+            if stress {
+                // Stress K scales with >= 4.0 (4.0, 8.0, 16.0) + subnormal 1/512 so BOTH K and V
+                // unpackers hit the s0 >= 4.0h FP16 fast-math stress regime!
+                let k_stress = [
+                    f64_to_fp8_e4m3(4.0),
+                    f64_to_fp8_e4m3(8.0),
+                    f64_to_fp8_e4m3(16.0),
+                    f64_to_fp8_e4m3(1.0 / 512.0),
+                ];
+                for (i, s) in kv_k_sc.iter_mut().enumerate() {
+                    *s = k_stress[i % k_stress.len()];
+                }
+            }
+
+            let ref_y = ref_gqa_attn_nvfp4(
+                &q,
+                &kv_k_u8,
+                &kv_k_sc,
+                &kv_v_u8,
+                &kv_v_sc,
+                Some(&gate),
+                pos0,
+                n_toks,
+                n_q,
+                n_kv,
+                head_dim,
+                f64::from(scale),
+            );
+
+            let part_o_elems = n_toks * n_q * n_splits * head_dim;
+            let part_ml_elems = n_toks * n_q * n_splits * 2;
+            let bufs = vec![
+                GuardedBufArg::input_bf16(&q),
+                GuardedBufArg::input_u8(kv_k_u8),
+                GuardedBufArg::input_u8(kv_k_sc),
+                GuardedBufArg::input_u8(kv_v_u8),
+                GuardedBufArg::input_u8(kv_v_sc),
+                GuardedBufArg::output_f32(part_o_elems),
+                GuardedBufArg::output_f32(part_ml_elems),
+                GuardedBufArg::input_bf16(&gate),
+                GuardedBufArg::output_bf16(n_toks * n_q * head_dim),
+            ];
+
+            let (sk_grid, red_block) = match kind {
+                ActiveBackendKind::Metal4 => {
+                    let gy = if n_toks >= 4 {
+                        (n_toks as u32).div_ceil(4)
+                    } else {
+                        n_toks as u32
+                    };
+                    ([n_kv as u32, gy, n_splits as u32], [32, 1, 1])
+                }
+                ActiveBackendKind::Metal31 => {
+                    ([n_kv as u32, n_toks as u32, n_splits as u32], [32, 1, 1])
+                }
+                ActiveBackendKind::Cuda => (
+                    [n_kv as u32, n_toks as u32, n_splits as u32],
+                    [head_dim as u32, 1, 1],
+                ),
+                ActiveBackendKind::Vulkan | ActiveBackendKind::Cpu => {
+                    ([n_q as u32, n_toks as u32, n_splits as u32], [128, 1, 1])
+                }
+            };
+            let steps = vec![
+                DispatchStep {
+                    symbol: "laminar_gqa_attn_nvfp4_splitk",
+                    buf_indices: vec![0, 1, 2, 3, 4, 5, 6],
+                    scalars: vec![
+                        ScalarArg::U32(pos0 as u32),
+                        ScalarArg::U32(n_toks as u32),
+                        ScalarArg::U32(n_q as u32),
+                        ScalarArg::U32(n_kv as u32),
+                        ScalarArg::U32(head_dim as u32),
+                        ScalarArg::F32(scale),
+                        ScalarArg::U32(n_splits as u32),
+                    ],
+                    grid: sk_grid,
+                    block: [128, 1, 1],
+                },
+                DispatchStep {
+                    symbol: "laminar_gqa_attn_splitk_reduce",
+                    buf_indices: vec![5, 6, 7, 8],
+                    scalars: vec![
+                        ScalarArg::U32(n_toks as u32),
+                        ScalarArg::U32(n_q as u32),
+                        ScalarArg::U32(head_dim as u32),
+                        ScalarArg::U32(n_splits as u32),
+                        ScalarArg::U32(use_gate),
+                    ],
+                    grid: [n_q as u32, n_toks as u32, 1],
+                    block: red_block,
+                },
+            ];
+            let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+            // Under ScaleRescaleStress V reaches ~2688 (BF16 ULP ~ 16.0); relative L2 stays tight (~2.5%).
+            let contract = VerifyContract {
+                max_abs_err: if stress { 32.0 } else { 0.1 },
+                max_rel_l2_err: 2.5e-2,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            };
+            results.push(evaluate_output_contract(
+                "laminar_gqa_attn_nvfp4_splitk",
+                case_name,
+                suite_tag,
+                &backend,
+                OutputElemFormat::Bf16,
+                &bf16_vec_to_f64(&ref_y),
+                &out.run1[8],
+                &out.run2[8],
+                out.guard_corrupted,
+                &contract,
+            ));
+        }
     }
 
     // 15. laminar_qk_norm_rope_kv_append_bf16_batched (multi-stream SWA ring wrap)
-    {
+    if cfg.matches_kernel("laminar_qk_norm_rope_kv_append_bf16_batched") {
         let batch = 3usize;
         let n_q = 8usize;
         let n_kv = 2usize;
@@ -874,7 +882,7 @@ pub(super) fn verify_attn_suite(
     }
 
     // 16. laminar_qk_norm_kv_append_nvfp4_batched (multi-stream indirect offsets + V scale stress)
-    {
+    if cfg.matches_kernel("laminar_qk_norm_kv_append_nvfp4_batched") {
         let batch = 3usize;
         let n_q = 8usize;
         let n_kv = 2usize;
@@ -1008,7 +1016,7 @@ pub(super) fn verify_attn_suite(
     }
 
     // 17. laminar_gqa_attn_bf16_batched (multi-stream SWA ring wrap + sigmoid gate)
-    {
+    if cfg.matches_kernel("laminar_gqa_attn_bf16_batched") {
         let batch = 3usize;
         let n_q = 16usize;
         let n_kv = 2usize;
@@ -1098,7 +1106,7 @@ pub(super) fn verify_attn_suite(
     }
 
     // 18. laminar_gqa_attn_bf16_batched_splitk (+ laminar_gqa_attn_splitk_reduce)
-    {
+    if cfg.matches_kernel("laminar_gqa_attn_bf16_batched_splitk") {
         let batch = 3usize;
         let n_q = 16usize;
         let n_kv = 2usize;
@@ -1216,7 +1224,7 @@ pub(super) fn verify_attn_suite(
     }
 
     // 19. laminar_gqa_attn_nvfp4_splitk_batched (+ ScaleRescaleStress on K/V)
-    {
+    if cfg.matches_kernel("laminar_gqa_attn_nvfp4_splitk_batched") {
         let batch = 3usize;
         let n_q = 16usize;
         let n_kv = 2usize;
@@ -1352,7 +1360,7 @@ pub(super) fn verify_attn_suite(
     }
 
     // 20. laminar_gqa_attn_splitk_reduce (standalone direct LSE reduction with empty split + gate)
-    {
+    if cfg.matches_kernel("laminar_gqa_attn_splitk_reduce") {
         let n_toks = 2usize;
         let n_q = 8usize;
         let head_dim = 128usize;

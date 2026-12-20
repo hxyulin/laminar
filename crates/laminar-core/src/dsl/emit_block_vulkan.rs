@@ -1087,6 +1087,9 @@ fn glsl_safe_ident(name: &str) -> String {
         "half" => "half_v".to_owned(),
         "short" => "short_v".to_owned(),
         "long" => "long_v".to_owned(),
+        "sampler" | "texture" | "patch" | "resource" | "superp" | "fixed" | "inout" | "uniform"
+        | "varying" | "attribute" | "centroid" | "flat" | "smooth" | "noperspective"
+        | "invariant" | "precision" | "lowp" | "mediump" | "highp" | "pc" => format!("{name}_v"),
         other => other.replace("__", "_t_"),
     }
 }

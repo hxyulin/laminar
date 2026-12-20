@@ -141,12 +141,14 @@ pub use canonical::{
     CanonicalOpSet, CanonicalWeightPrecision, DecoderKernelRequirements, canonical_core_programs,
     canonical_spatial_programs, emit_canonical_decoder_cuda_source,
     emit_canonical_decoder_level_zero_source, emit_canonical_decoder_metal_source,
-    emit_canonical_decoder_vulkan_shaders, select_canonical_decoder_programs,
+    emit_canonical_decoder_vulkan_shaders, kernel_pattern_matches,
+    select_canonical_decoder_programs,
 };
 pub use codec::{CompanionNaming, CudaCodecTier, FormatCodec};
 pub use codec_proofs::{
-    Fp4PackProofSummary, Fp4ScalePairProofSummary, SwaRingProofSummary, e2m1_nibble_to_f16_bits,
-    e2m1_u16_to_h4_bits, e4m3_to_f32_alu, prove_bf16_exhaustive, prove_fp4_e2m1_all_u16_packs,
+    AbsVqBf16ProofSummary, Fp4PackProofSummary, Fp4ScalePairProofSummary, SwaRingProofSummary,
+    absvq_sign_bf16u4_words, e2m1_nibble_to_f16_bits, e2m1_u16_to_h4_bits, e4m3_to_f32_alu,
+    prove_absvq_u8_bf16_exhaustive, prove_bf16_exhaustive, prove_fp4_e2m1_all_u16_packs,
     prove_fp4_e2m1_x_e4m3_all_pairs, prove_fp8_e4m3_exhaustive, prove_fp16_exhaustive,
     prove_swa_ring_buffer_exhaustive,
 };
@@ -183,7 +185,7 @@ pub use lower_to_block_ir::{
 };
 pub use lowered_verifier::{
     LoweredBackend, LoweredHazard, LoweredHazardKind, LoweredVerificationReport,
-    verify_emitted_kernel, verify_lowered_source, verify_program_lowered,
+    verify_emitted_abi, verify_emitted_kernel, verify_lowered_source, verify_program_lowered,
 };
 pub use manifest::{DispatchKey, LaminarManifest, ManifestEntry, sha256_hex};
 pub use memory_model::{

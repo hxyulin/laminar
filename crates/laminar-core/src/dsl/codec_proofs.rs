@@ -432,6 +432,135 @@ pub fn prove_fp16_exhaustive() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Summary statistics returned by [`prove_absvq_u8_bf16_exhaustive`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AbsVqBf16ProofSummary {
+    /// Total unsigned 8-bit codebook magnitudes checked (`256`).
+    pub total_magnitudes: usize,
+    /// Total `(u8, sign)` patterns checked (`512`).
+    pub total_signed_patterns: usize,
+    /// Total 8-lane packed `absvq_sign_bf16u4` sign-mask patterns checked (`256`).
+    pub total_packed_sign_masks: usize,
+}
+
+/// Exact Rust mirror of `lower_moe_cuda.rs::absvq_sign_bf16u4`: toggles the BF16 sign bit
+/// (bit 15 of each 16-bit lane inside four packed `u32` words) according to the 8-bit sign mask.
+#[must_use]
+pub const fn absvq_sign_bf16u4_words(cv: [u32; 4], sgn: u8) -> [u32; 4] {
+    let s = sgn as u32;
+    [
+        cv[0] ^ (((s & 1) << 15) | ((s & 2) << 30)),
+        cv[1] ^ (((s & 4) << 13) | ((s & 8) << 28)),
+        cv[2] ^ (((s & 16) << 11) | ((s & 32) << 26)),
+        cv[3] ^ (((s & 64) << 9) | ((s & 128) << 24)),
+    ]
+}
+
+/// Exhaustively proves over all `256` `u8` magnitudes × `2` signs (`512` patterns) that:
+/// 1. Every `AbsVq` codebook entry `u8 / 64.0` (`(mag as f32) * 0.015625f32`) is **0-ULP bit-exact**
+///    in IEEE-754 BF16 (the bottom 16 bits of the FP32 representation are identically zero, so
+///    `f64_to_bf16(f64::from(mag) / 64.0)` has zero rounding error and decodes back to the exact
+///    rational value `mag / 64.0`).
+/// 2. Toggling bit 15 (`bf16_bits ^ 0x8000`) produces the exact IEEE-754 negated BF16 value for
+///    every magnitude `0..=255` (including `0 -> +0.0` (`0x0000`) toggled to `-0.0` (`0x8000`),
+///    matching IEEE-754 negation `-(0.0)` and comparing equal to `0.0`).
+/// 3. The 8-lane packed `uint4` bit-toggling schedule (`absvq_sign_bf16u4` in `lower_moe_cuda.rs`)
+///    toggles the exact sign bit of every lane `0..8` across all `256` `sgn: u8` masks.
+pub fn prove_absvq_u8_bf16_exhaustive() -> anyhow::Result<AbsVqBf16ProofSummary> {
+    let mut total_signed_patterns = 0usize;
+
+    for mag in 0u8..=u8::MAX {
+        let exact_f64 = f64::from(mag) / 64.0;
+        let exact_f32 = f32::from(mag) * 0.015_625_f32;
+        let f32_bits = exact_f32.to_bits();
+
+        // Since every u8 has <= 8 significant bits and / 64 is an exact exponent shift (-6),
+        // the low 16 bits of the FP32 significand MUST be identically 0 (0-ULP exact in BF16).
+        ensure!(
+            f32_bits.trailing_zeros() >= 16,
+            "AbsVq u8={mag} / 64.0 has non-zero low 16 FP32 bits: 0x{f32_bits:08x}"
+        );
+
+        let bf16_pos = f64_to_bf16(exact_f64);
+        ensure!(
+            bf16_pos == (f32_bits >> 16) as u16,
+            "AbsVq u8={mag}: f64_to_bf16 0x{bf16_pos:04x} != f32>>16 0x{:04x}",
+            f32_bits >> 16
+        );
+
+        // Positive sign (sign = false): 0-ULP bit-exact in f64.
+        let dec_pos = bf16_to_f64(bf16_pos);
+        ensure!(
+            dec_pos.is_finite() && dec_pos.to_bits() == exact_f64.to_bits(),
+            "AbsVq u8={mag} (+): decoded {dec_pos} (0x{:016x}) != exact {exact_f64} (0x{:016x})",
+            dec_pos.to_bits(),
+            exact_f64.to_bits()
+        );
+        total_signed_patterns += 1;
+
+        // Negative sign (sign = true): XOR bit 15 (`^ 0x8000`) matches IEEE-754 negation bit-for-bit,
+        // including `0 -> 0x8000` (`-0.0`) whose numeric value is `-0.0 == 0.0`.
+        let bf16_neg = bf16_pos ^ 0x8000;
+        let expected_neg = -exact_f64;
+        let dec_neg = bf16_to_f64(bf16_neg);
+        ensure!(
+            dec_neg.is_finite() && dec_neg.to_bits() == expected_neg.to_bits(),
+            "AbsVq u8={mag} (-): toggled 0x{bf16_neg:04x} decoded {dec_neg} (0x{:016x}) != expected {expected_neg} (0x{:016x})",
+            dec_neg.to_bits(),
+            expected_neg.to_bits()
+        );
+        ensure!(
+            bf16_neg == f64_to_bf16(expected_neg),
+            "AbsVq u8={mag} (-): toggled 0x{bf16_neg:04x} != f64_to_bf16(-exact) 0x{:04x}",
+            f64_to_bf16(expected_neg)
+        );
+        if mag == 0 {
+            ensure!(bf16_pos == 0x0000 && bf16_neg == 0x8000);
+            ensure!(dec_neg == 0.0 && dec_neg.is_sign_negative());
+        }
+        total_signed_patterns += 1;
+    }
+
+    // Exhaustively verify the 8-lane packed uint4 bit-toggling schedule (`absvq_sign_bf16u4`)
+    // across all 256 possible 8-bit sign masks.
+    let sample_mags: [u8; 8] = [0, 1, 17, 64, 127, 128, 200, 255];
+    let pos_bf16: [u16; 8] = sample_mags.map(|m| f64_to_bf16(f64::from(m) / 64.0));
+    let packed_pos: [u32; 4] = [
+        u32::from(pos_bf16[0]) | (u32::from(pos_bf16[1]) << 16),
+        u32::from(pos_bf16[2]) | (u32::from(pos_bf16[3]) << 16),
+        u32::from(pos_bf16[4]) | (u32::from(pos_bf16[5]) << 16),
+        u32::from(pos_bf16[6]) | (u32::from(pos_bf16[7]) << 16),
+    ];
+    for sgn in 0u8..=u8::MAX {
+        let signed_words = absvq_sign_bf16u4_words(packed_pos, sgn);
+        for lane in 0usize..8 {
+            let word = signed_words[lane / 2];
+            let got_bits = if (lane & 1) == 0 {
+                (word & 0xFFFF) as u16
+            } else {
+                (word >> 16) as u16
+            };
+            let bit_set = ((sgn >> lane) & 1) != 0;
+            let expected_val = if bit_set {
+                -(f64::from(sample_mags[lane]) / 64.0)
+            } else {
+                f64::from(sample_mags[lane]) / 64.0
+            };
+            let got_val = bf16_to_f64(got_bits);
+            ensure!(
+                got_val.to_bits() == expected_val.to_bits(),
+                "absvq_sign_bf16u4 mismatch at sgn=0x{sgn:02x} lane={lane}: got 0x{got_bits:04x} ({got_val}) != {expected_val}"
+            );
+        }
+    }
+
+    Ok(AbsVqBf16ProofSummary {
+        total_magnitudes: 256,
+        total_signed_patterns,
+        total_packed_sign_masks: 256,
+    })
+}
+
 /// Summary statistics returned by [`prove_swa_ring_buffer_exhaustive`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SwaRingProofSummary {
@@ -628,6 +757,14 @@ mod tests {
     #[test]
     fn exhaustive_fp16_all_65536_patterns() {
         prove_fp16_exhaustive().expect("FP16 65,536-pattern proof");
+    }
+
+    #[test]
+    fn exhaustive_absvq_u8_div64_bf16_all_512_signed_patterns() {
+        let summary = prove_absvq_u8_bf16_exhaustive().expect("AbsVq BF16 512-pattern proof");
+        assert_eq!(summary.total_magnitudes, 256);
+        assert_eq!(summary.total_signed_patterns, 512);
+        assert_eq!(summary.total_packed_sign_masks, 256);
     }
 
     #[test]

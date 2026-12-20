@@ -292,6 +292,38 @@ impl NvrtcApi {
     }
 }
 
+/// Returns a cached process-wide identifier of the host CUDA compiler toolchain (`nvcc --version`
+/// or `ptxas --version`) used to key persistent audit caches.
+#[must_use]
+pub fn cuda_compiler_version_tag() -> &'static str {
+    static TAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TAG.get_or_init(|| {
+        for (tool, label) in [(find_nvcc(), "nvcc"), (find_ptxas(), "ptxas")] {
+            if let Some(bin) = tool
+                && let Ok(out) = Command::new(&bin).arg("--version").output()
+                && out.status.success()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let line = text
+                    .lines()
+                    .find(|l| l.contains("release") || l.contains("Build") || l.contains('V'))
+                    .or_else(|| text.lines().last())
+                    .unwrap_or("")
+                    .trim();
+                if !line.is_empty() {
+                    return format!("{label}:{line}");
+                }
+            }
+        }
+        "cuda-unknown".to_owned()
+    })
+}
+
+fn next_cuda_tmp_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Locates `nvcc` (`$LAMINAR_NVCC`, `PATH`, `/usr/local/cuda/bin/nvcc`, or cached toolkits).
 #[must_use]
 pub fn find_nvcc() -> Option<PathBuf> {
@@ -530,8 +562,9 @@ pub fn compile_ptx_cached_with_flags(
         "neither libnvrtc.so nor nvcc found; set LAMINAR_NVCC or LAMINAR_NVRTC, or add nvcc to PATH",
     )?;
     let pid = std::process::id();
-    let cu_tmp = ptx_path.with_extension(format!("tmp.{pid}.cu"));
-    let out_tmp = ptx_path.with_extension(format!("tmp.{pid}.ptx"));
+    let seq = next_cuda_tmp_seq();
+    let cu_tmp = ptx_path.with_extension(format!("tmp.{pid}.{seq}.cu"));
+    let out_tmp = ptx_path.with_extension(format!("tmp.{pid}.{seq}.ptx"));
     fs::write(&cu_tmp, source)?;
     let mut cmd = Command::new(&nvcc);
     let has_std = extra_flags
@@ -631,8 +664,9 @@ pub fn compile_ptx_to_cubin_with_stats(
     let ptxas =
         find_ptxas().context("ptxas not found; set LAMINAR_PTXAS or add CUDA bin to PATH")?;
     let pid = std::process::id();
-    let ptx_tmp = cubin_path.with_extension(format!("tmp.{pid}.ptx"));
-    let out_tmp = cubin_path.with_extension(format!("tmp.{pid}.cubin"));
+    let seq = next_cuda_tmp_seq();
+    let ptx_tmp = cubin_path.with_extension(format!("tmp.{pid}.{seq}.ptx"));
+    let out_tmp = cubin_path.with_extension(format!("tmp.{pid}.{seq}.cubin"));
     fs::write(&ptx_tmp, ptx_source)?;
     let mut cmd = Command::new(&ptxas);
     cmd.args(["-v", "-O3", &format!("-arch={arch_flag}")]);
@@ -745,8 +779,9 @@ pub fn compile_cubin_with_stats_and_flags(
     }
     let nvcc = find_nvcc().context("nvcc not found; set LAMINAR_NVCC or add nvcc to PATH")?;
     let pid = std::process::id();
-    let cu_tmp = cubin_path.with_extension(format!("tmp.{pid}.cu"));
-    let out_tmp = cubin_path.with_extension(format!("tmp.{pid}.cubin"));
+    let seq = next_cuda_tmp_seq();
+    let cu_tmp = cubin_path.with_extension(format!("tmp.{pid}.{seq}.cu"));
+    let out_tmp = cubin_path.with_extension(format!("tmp.{pid}.{seq}.cubin"));
     fs::write(&cu_tmp, source)?;
     let mut cmd = Command::new(&nvcc);
     let has_std = extra_flags

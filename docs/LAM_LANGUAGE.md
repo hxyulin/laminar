@@ -131,8 +131,8 @@ Builtin graph ops: `rms_norm`, `linear`, `add` (`+`), `mul` (`*`), `silu_mul`, `
 | `laminar emit <file\|kernel> --target <arch>` | Emit CUDA / Metal / Vulkan / CPU / Level Zero / Keel source |
 | `laminar build <files...>` | Compile `.lam` modules into a drop-in bundle + `manifest.json` + optional Rust bindings |
 | `laminar jit <file\|kernel> --out-dir <dir>` | Compile single `.lam` kernel to `.cubin` / `.metal` for `SIPHON_JIT_DIR` hot-swap |
-| `laminar audit <file.lam\|.cu\|.cubin> --target rtx5090` | Static PTX + SASS spill, `LDL`/`STL`, register cap, and PDL dataflow audit |
-| `laminar verify --target <cpu-rust\|metal\|cuda\|vulkan> --suite <all\|spatial\|...>` | Live hardware verification against FP64 oracles, qNaN guard canaries, determinism |
+| `laminar audit <file.lam\|.cu\|.cubin> --target rtx5090 [--kernel <pat>] [--jobs <N>] [--no-cache] [--verify-lowered]` | Static PTX + SASS spill, `LDL`/`STL`, register cap, and PDL dataflow audit (parallelized with `--jobs`, content-addressed persistent cache under `~/.cache/laminar/audit_cache/`, wildcard/substring `--kernel` filtering) |
+| `laminar verify --target <cpu-rust\|metal\|cuda\|vulkan> [--suite <all\|norm\|gemm\|attn\|moe\|dflash\|mamba\|frontier\|spatial>] [--kernel <pat>]` | Live hardware verification against FP64 oracles, qNaN guard canaries, determinism; `--kernel` accepts comma-separated substrings or `*` wildcards and compiles/runs only matching kernels |
 | `laminar inspect / auto-schedule / autotune` | Schedule space inspection, analytical scoring, and empirical GPU autotuning |
 | `laminar graph / co-opt / solve / compile-model` | HF `config.json` -> `ModelGraph` fusion, VRAM/offload solver, Rust dispatch codegen |
 | `laminar doctor / targets / recipes` | Probe host GPUs/toolchains, hardware presets, and schedule recipes |

@@ -103,7 +103,12 @@ Defined in `crates/laminar-core/src/dsl/moe_ir.rs` (`MoeQuantDecodeSpec`):
 
 ---
 
-## 6. Backend & Verification Gotchas
-- **Vulkan GLSL reserved words**: `emit_block_vulkan.rs` escapes GLSL keywords (`input`, `output`, `filter`, `common`, `half`, `short`, `long`) via `glsl_safe_ident` — still avoid using them as `.lam` parameter names if possible.
+## 6. Verification Architecture & Backend Gotchas
+- **Tiered static + differential verification**:
+  - `lowered_verifier.rs` (`< 50 ms` local static gate): checks uniform barriers, CUDA `cp.async` waits/alignment, Metal `matmul2d` tails / `16384.0h` overflow, Vulkan `memoryBarrierShared()` pairing, CPU UB patterns, **backend reserved-keyword declarations** (CUDA/Metal/Vulkan), **1-to-1 `verify_emitted_abi(program, emitted)`** across all canonical `BlockIr` kernels, and **deterministic codegen stability** (`moe.lam` + `linear.lam` SHA-256 hashes).
+  - `codec_proofs.rs` (`< 50 ms`): exhaustive bit-pattern proofs across all `65,536` FP4 E2M1 packs, `4,096` `(E2M1, E4M3)` pairs, `256` FP8 E4M3 codes, `65,536` BF16/FP16 codes, `512` signed `AbsVq` `u8 / 64.0` BF16 0-ULP + `^ 0x8000` sign-toggle patterns (plus `256` 8-lane packed `absvq_sign_bf16u4` masks), and SWA ring-buffer geometries.
+  - `crates/laminar-runtime/tests/codegen_fuzzer_tests.rs`: seeded `SplitMix64` differential fuzzer generating 60 valid `.lam` `ScalarKernel` programs (`map`, 1-pass & 2-pass `reduce_rows`, bounded `for` + `let mut` + `if/else if/else`, `u32`/`i32` bitwise ops, `bf16`/`f16`/`f32`, edge shapes, tricky keyword parameter names) verified across parse/format idempotence, `BlockIr` 4-pass checks, `verify_emitted_kernel` + `verify_emitted_abi`, `eval_block_ir(F64)` vs `F32`, combined-library live Metal 4 / CUDA GPU execution, Vulkan `glslc` + `spirv-val`, and live Keel JIT (`--features keel`).
+  - Fast CLI filtering & caching: `laminar verify --kernel <pattern>` compiles and runs only matching kernels; `laminar audit` supports `--kernel <pattern>`, `--jobs <N>` parallel worker pool, and content-addressed persistent caching (`~/.cache/laminar/audit_cache/`, bypassable with `--no-cache`).
+- **Backend keyword escaping**: `emit_block_vulkan.rs` (`glsl_safe_ident`), `emit_block_metal.rs` (`metal_safe_ident`), and `emit_block_cuda.rs` (`cuda_safe_ident`) automatically escape backend-reserved keywords (`input`, `output`, `filter`, `common`, `half`, `device`, `threadgroup`, `texture`, `threadIdx`, etc.).
 - **CUDA `0B` spills**: Test BOTH `sm_120a` AND `sm_89` with `nvcc --cubin -O3 -Xptxas=-v` (`0B` stack, `0B` spill stores/loads). Prototype non-trivial CUDA kernels in `/tmp/laminar_proto_*.cu` on Talos first (~3 s/tweak).
 - **Dynamic test invariants**: Never add hardcoded kernel/contract count assertions (`assert_eq!(len, 120)`); assert set equality (`verified_set == expected`) and `passed_count == total && failed_count == 0`.

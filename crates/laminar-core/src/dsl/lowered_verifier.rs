@@ -100,6 +100,12 @@ pub enum LoweredHazardKind {
     VulkanMissingSharedMemoryBarrier,
     /// Emitted CPU C++20 kernel contains a static undefined-behavior pattern.
     CpuUndefinedBehaviorPattern,
+    /// Emitted CUDA, Metal MSL, or Vulkan GLSL declares a parameter, struct field, or local
+    /// variable whose identifier is a reserved keyword on that backend.
+    ReservedKeywordIdentifier,
+    /// Emitted CUDA, Metal MSL, or Vulkan GLSL kernel signature/bindings do not match
+    /// `KernelProgram::kernel_abi()` buffer and scalar parameter counts 1-to-1.
+    AbiSignatureMismatch,
 }
 
 /// One concrete hazard reported by [`verify_lowered_source`].
@@ -146,14 +152,17 @@ pub fn verify_lowered_source(
         LoweredBackend::Cuda => {
             check_uniform_barriers(backend, kernel_name, &cleaned, &mut hazards);
             check_cuda_async_copy(kernel_name, &cleaned, &mut hazards);
+            check_reserved_keyword_declarations(backend, kernel_name, &cleaned, &mut hazards);
         }
         LoweredBackend::Metal => {
             check_uniform_barriers(backend, kernel_name, &cleaned, &mut hazards);
             check_metal_matmul2d_and_fast_math(kernel_name, &cleaned, &mut hazards);
+            check_reserved_keyword_declarations(backend, kernel_name, &cleaned, &mut hazards);
         }
         LoweredBackend::Vulkan => {
             check_uniform_barriers(backend, kernel_name, &cleaned, &mut hazards);
             check_vulkan_shared_barrier_pairing(kernel_name, &cleaned, &mut hazards);
+            check_reserved_keyword_declarations(backend, kernel_name, &cleaned, &mut hazards);
         }
         LoweredBackend::Cpu => {
             check_cpu_ub_patterns(kernel_name, &cleaned, &mut hazards);
@@ -175,6 +184,73 @@ pub fn verify_lowered_source(
 pub fn verify_emitted_kernel(emitted: &EmittedKernelSource) -> LoweredVerificationReport {
     let backend = LoweredBackend::from_target_arch(emitted.arch);
     verify_lowered_source(backend, &emitted.entry_symbol, &emitted.source)
+}
+
+/// Structurally verifies that emitted CUDA `__global__ void <sym>(...)`, Metal
+/// `kernel void <sym>(...)` (+ `struct <sym>_params`), or Vulkan GLSL
+/// `layout(set = 0, binding = N)` / `layout(push_constant)` declarations match
+/// `program.kernel_abi()` buffer binding count and scalar parameter count 1-to-1.
+#[must_use]
+pub fn verify_emitted_abi(
+    program: &KernelProgram,
+    emitted: &EmittedKernelSource,
+) -> LoweredVerificationReport {
+    let backend = LoweredBackend::from_target_arch(emitted.arch);
+    let cleaned = strip_comments_preserving_lines(&emitted.source);
+    let mut hazards = Vec::new();
+
+    let Some(abi) = program.kernel_abi() else {
+        return LoweredVerificationReport {
+            backend,
+            kernel_name: emitted.entry_symbol.clone(),
+            passed: true,
+            hazards,
+        };
+    };
+
+    let expected_buffers = abi.params.iter().filter(|p| p.is_buffer()).count();
+    let expected_scalars = abi.params.iter().filter(|p| p.is_scalar()).count();
+    let sym = emitted.entry_symbol.as_str();
+
+    match backend {
+        LoweredBackend::Cuda => {
+            verify_cuda_emitted_abi(
+                sym,
+                &cleaned,
+                expected_buffers,
+                expected_scalars,
+                &mut hazards,
+            );
+        }
+        LoweredBackend::Metal => {
+            verify_metal_emitted_abi(
+                sym,
+                &cleaned,
+                expected_buffers,
+                expected_scalars,
+                &mut hazards,
+            );
+        }
+        LoweredBackend::Vulkan => {
+            verify_vulkan_emitted_abi(
+                sym,
+                &cleaned,
+                expected_buffers,
+                expected_scalars,
+                &mut hazards,
+            );
+        }
+        LoweredBackend::Cpu => {}
+    }
+
+    hazards.sort_by_key(|h| (h.line, h.kind as u8));
+    hazards.dedup();
+    LoweredVerificationReport {
+        backend,
+        kernel_name: emitted.entry_symbol.clone(),
+        passed: hazards.is_empty(),
+        hazards,
+    }
 }
 
 /// Lowers `program` for `arch` (adapting schedule knobs when appropriate) and runs the
@@ -861,12 +937,39 @@ fn extract_cuda_global_kernels(cleaned: &str) -> Vec<(usize, String, &str)> {
 }
 
 fn extract_fn_name_from_header(header: &str) -> Option<String> {
+    // Prefer the identifier immediately after `void ` so CUDA attributes like
+    // `__launch_bounds__(256)` or `SIPHON_CLUSTER_DIMS(4)` before `void <sym>(` are skipped.
+    if let Some(vpos) = header.find("void ") {
+        let after_void = &header[vpos + "void ".len()..];
+        if let Some(paren) = after_void.find('(') {
+            let before = after_void[..paren].trim();
+            if let Some(token) = before
+                .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .find(|s| !s.is_empty())
+            {
+                return Some(token.to_owned());
+            }
+        }
+    }
     let paren = header.find('(')?;
     let before = header[..paren].trim();
     let token = before
         .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .find(|s| !s.is_empty())?;
     Some(token.to_owned())
+}
+
+/// Finds the parameter-list opening `(` belonging to the kernel function declaration (skipping
+/// earlier attribute parentheses such as `__launch_bounds__(256)`).
+fn find_kernel_param_open_paren(body: &str) -> Option<usize> {
+    let brace = body.find('{').unwrap_or(body.len());
+    let header = &body[..brace];
+    if let Some(vpos) = header.find("void ")
+        && let Some(rel) = header[vpos + "void ".len()..].find('(')
+    {
+        return Some(vpos + "void ".len() + rel);
+    }
+    header.find('(')
 }
 
 // ============================================================================
@@ -1291,6 +1394,721 @@ fn has_strict_aliasing_type_pun(line: &str) -> bool {
     // Byte pointers (`char*`, `unsigned char*`, `uint8_t*`, `std::byte*`) are exempt under C++20 strict aliasing.
     let is_byte_ptr = ty.contains("char") || ty.contains("byte") || ty.contains("uint8_t");
     !is_byte_ptr
+}
+
+// ============================================================================
+// Rule 6: Reserved-Keyword Declaration Hygiene (CUDA, Metal MSL, Vulkan GLSL)
+// ============================================================================
+
+const GLSL_RESERVED_DECL_KEYWORDS: &[&str] = &[
+    "input",
+    "output",
+    "filter",
+    "common",
+    "half",
+    "short",
+    "long",
+    "sampler",
+    "texture",
+    "patch",
+    "sample",
+    "active",
+    "resource",
+    "superp",
+    "packed",
+    "shared",
+    "buffer",
+    "in",
+    "out",
+    "inout",
+    "uniform",
+    "varying",
+    "attribute",
+    "centroid",
+    "flat",
+    "smooth",
+    "noperspective",
+    "invariant",
+    "precision",
+    "lowp",
+    "mediump",
+    "highp",
+    "fixed",
+    "asm",
+    "class",
+    "union",
+    "enum",
+    "typedef",
+    "template",
+    "this",
+    "goto",
+    "sizeof",
+    "cast",
+    "namespace",
+    "using",
+    "extern",
+    "external",
+    "interface",
+    "public",
+    "static",
+    "inline",
+    "noinline",
+    "volatile",
+    "unsigned",
+];
+
+const METAL_RESERVED_DECL_KEYWORDS: &[&str] = &[
+    "device",
+    "threadgroup",
+    "constant",
+    "kernel",
+    "half",
+    "bfloat",
+    "texture",
+    "sampler",
+    "thread",
+    "vertex",
+    "fragment",
+    "metal",
+    "mesh",
+    "object",
+];
+
+const CUDA_RESERVED_DECL_KEYWORDS: &[&str] = &[
+    "__global__",
+    "__device__",
+    "__host__",
+    "__shared__",
+    "__constant__",
+    "__restrict__",
+    "threadIdx",
+    "blockIdx",
+    "blockDim",
+    "gridDim",
+    "warpSize",
+    "half",
+    "nv_bfloat16",
+];
+
+fn is_reserved_decl_ident(backend: LoweredBackend, ident: &str) -> bool {
+    let list = match backend {
+        LoweredBackend::Vulkan => GLSL_RESERVED_DECL_KEYWORDS,
+        LoweredBackend::Metal => METAL_RESERVED_DECL_KEYWORDS,
+        LoweredBackend::Cuda => CUDA_RESERVED_DECL_KEYWORDS,
+        LoweredBackend::Cpu => return false,
+    };
+    list.contains(&ident)
+}
+
+fn line_number_at_offset(src: &str, byte_offset: usize) -> usize {
+    src[..byte_offset.min(src.len())]
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .count()
+        + 1
+}
+
+/// Splits a comma-separated parameter list at top-level (ignoring commas inside `<...>`, `(...)`, `[...]`).
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let (mut paren, mut angle, mut bracket) = (0i32, 0i32, 0i32);
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => paren += 1,
+            ')' => paren -= 1,
+            '<' => angle += 1,
+            '>' => {
+                if angle > 0 {
+                    angle -= 1;
+                }
+            }
+            '[' => bracket += 1,
+            ']' => bracket -= 1,
+            ',' if paren == 0 && angle == 0 && bracket == 0 => {
+                let part = s[start..i].trim();
+                if !part.is_empty() {
+                    out.push(part);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+/// Extracts the declared parameter name from a C++/CUDA/MSL parameter string (stripping `[[...]]`,
+/// default value `= ...`, and array suffix `[...]`).
+fn extract_param_decl_ident(param: &str) -> Option<&str> {
+    let mut s = param.trim();
+    // Strip trailing `[[...]]` Metal attributes repeatedly.
+    while let Some(attr_start) = s.rfind("[[") {
+        if s.ends_with("]]") {
+            s = s[..attr_start].trim_end();
+        } else {
+            break;
+        }
+    }
+    // Strip default value `= ...`.
+    if let Some(eq) = s.find('=') {
+        s = s[..eq].trim_end();
+    }
+    // Strip array suffix `[...]`.
+    if let Some(br) = s.find('[') {
+        s = s[..br].trim_end();
+    }
+    let ident = s
+        .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .find(|tok| !tok.is_empty())?;
+    // Single-token parameters like `void` have no variable name.
+    if ident == s {
+        return None;
+    }
+    Some(ident)
+}
+
+/// Extracts local variable identifiers declared on `line` when `line` starts with a known concrete
+/// backend type token (`float x = ...;`, `uint32_t k = 0;`, `for (uint i = 0; ...)`, etc.).
+#[expect(
+    clippy::too_many_lines,
+    reason = "Matches concrete backend type declarations across CUDA, Metal, and Vulkan."
+)]
+fn extract_local_decl_ident(backend: LoweredBackend, raw_line: &str) -> Option<&str> {
+    let mut s = raw_line.trim();
+    if s.is_empty()
+        || s.starts_with('#')
+        || s.starts_with("return")
+        || s.starts_with("if")
+        || s.starts_with("else")
+        || s.starts_with("while")
+        || s.starts_with("switch")
+        || s.starts_with("case")
+        || s.starts_with("struct ")
+        || s.starts_with("namespace ")
+        || s.starts_with("extern ")
+        || s.starts_with("typedef ")
+        || s.starts_with("using ")
+        || s.starts_with("asm ")
+        || s.starts_with("asm(")
+        || s.starts_with("layout(")
+        || s.starts_with("kernel ")
+        || s.starts_with("__global__")
+        || s.starts_with("__device__")
+        || s.starts_with("static ")
+    {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix("for") {
+        let rest = rest.trim_start();
+        let inner = rest.strip_prefix('(')?;
+        s = inner.split(';').next().unwrap_or("").trim();
+    }
+    // Strip leading storage/const qualifiers (at most 3).
+    for _ in 0..3 {
+        let mut stripped = false;
+        for q in [
+            "const ",
+            "constexpr ",
+            "shared ",
+            "__shared__ ",
+            "threadgroup ",
+            "device ",
+            "thread ",
+            "unsigned ",
+            "signed ",
+        ] {
+            if let Some(r) = s.strip_prefix(q) {
+                s = r.trim_start();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    let known_types: &[&str] = match backend {
+        LoweredBackend::Vulkan => &[
+            "bool",
+            "int",
+            "uint",
+            "float",
+            "double",
+            "int8_t",
+            "uint8_t",
+            "int16_t",
+            "uint16_t",
+            "int64_t",
+            "uint64_t",
+            "float16_t",
+            "vec2",
+            "vec3",
+            "vec4",
+            "ivec2",
+            "ivec3",
+            "ivec4",
+            "uvec2",
+            "uvec3",
+            "uvec4",
+            "bvec2",
+            "bvec3",
+            "bvec4",
+        ],
+        LoweredBackend::Metal => &[
+            "bool", "char", "uchar", "short", "ushort", "int", "uint", "long", "ulong", "half",
+            "half2", "half4", "bfloat", "bfloat2", "bfloat4", "float", "float2", "float4", "uint2",
+            "uint3", "uint4", "int2", "int4", "uchar4", "size_t",
+        ],
+        LoweredBackend::Cuda => &[
+            "bool",
+            "char",
+            "short",
+            "int",
+            "long",
+            "float",
+            "double",
+            "int8_t",
+            "uint8_t",
+            "int16_t",
+            "uint16_t",
+            "int32_t",
+            "uint32_t",
+            "int64_t",
+            "uint64_t",
+            "size_t",
+            "__half",
+            "__half2",
+            "__nv_bfloat16",
+            "__nv_bfloat162",
+            "float2",
+            "float4",
+            "uint2",
+            "uint4",
+            "int2",
+            "int4",
+            "uchar4",
+        ],
+        LoweredBackend::Cpu => return None,
+    };
+    let mut parts = s.split_whitespace();
+    let first = parts.next()?;
+    let base_ty = first.trim_end_matches('*').trim_end_matches('&');
+    if !known_types.contains(&base_ty) {
+        return None;
+    }
+    let rest = s[first.len()..].trim_start();
+    // Skip pointer/reference tokens like `* __restrict__` between type and identifier.
+    let mut rem = rest;
+    loop {
+        let trimmed = rem.trim_start_matches(['*', '&']).trim_start();
+        if let Some(r) = trimmed.strip_prefix("__restrict__") {
+            rem = r.trim_start();
+            continue;
+        }
+        if let Some(r) = trimmed.strip_prefix("const ") {
+            rem = r.trim_start();
+            continue;
+        }
+        rem = trimmed;
+        break;
+    }
+    // Exclude function definitions `float foo(...) {`.
+    let ident_end = rem
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rem.len());
+    if ident_end == 0 {
+        return None;
+    }
+    let ident = &rem[..ident_end];
+    let after = rem[ident_end..].trim_start();
+    // Must be followed by `=`, `[`, `;`, or `,` (not `(` which is a function declaration/call).
+    if after.starts_with('=')
+        || after.starts_with('[')
+        || after.starts_with(';')
+        || after.starts_with(',')
+    {
+        Some(ident)
+    } else {
+        None
+    }
+}
+
+/// Checks CUDA, Metal MSL, and Vulkan GLSL parameter, struct/block field, and local variable
+/// declarations against each backend's reserved keywords.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Checks parameter lists, struct/SSBO/push_constant fields, and local declarations per backend."
+)]
+fn check_reserved_keyword_declarations(
+    backend: LoweredBackend,
+    kernel_name: &str,
+    cleaned: &str,
+    hazards: &mut Vec<LoweredHazard>,
+) {
+    let mut report = |line_no: usize, ident: &str, role: &str| {
+        hazards.push(LoweredHazard {
+            kind: LoweredHazardKind::ReservedKeywordIdentifier,
+            backend,
+            kernel_name: kernel_name.to_owned(),
+            line: line_no,
+            snippet: nth_line_trimmed(cleaned, line_no),
+            message: format!(
+                "{role} `{ident}` is a reserved keyword on {backend:?}; escape identifier in emitter"
+            ),
+        });
+    };
+
+    match backend {
+        LoweredBackend::Cuda => {
+            for (start_line, _kname, body) in extract_cuda_global_kernels(cleaned) {
+                if let Some(lp) = find_kernel_param_open_paren(body)
+                    && let Some(rp) = find_matching_paren(body, lp)
+                {
+                    let params = &body[lp + 1..rp];
+                    for p in split_top_level_commas(params) {
+                        if let Some(ident) = extract_param_decl_ident(p)
+                            && is_reserved_decl_ident(backend, ident)
+                        {
+                            report(start_line, ident, "CUDA kernel parameter");
+                        }
+                    }
+                }
+                if let Some(brace) = body.find('{') {
+                    let body_lines_offset = body[..brace].bytes().filter(|&b| b == b'\n').count();
+                    for (rel, line) in body[brace + 1..].lines().enumerate() {
+                        if let Some(ident) = extract_local_decl_ident(backend, line)
+                            && is_reserved_decl_ident(backend, ident)
+                        {
+                            report(
+                                start_line + body_lines_offset + rel,
+                                ident,
+                                "CUDA local variable",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        LoweredBackend::Metal => {
+            // 1. Check `kernel void <sym>(...)` parameter declarations and local variables.
+            for (start_line, _kname, body) in extract_metal_kernels(cleaned) {
+                if let Some(lp) = body.find('(')
+                    && let Some(rp) = find_matching_paren(body, lp)
+                {
+                    let params = &body[lp + 1..rp];
+                    for p in split_top_level_commas(params) {
+                        if let Some(ident) = extract_param_decl_ident(p)
+                            && is_reserved_decl_ident(backend, ident)
+                        {
+                            report(start_line, ident, "Metal kernel parameter");
+                        }
+                    }
+                }
+                if let Some(brace) = body.find('{') {
+                    let body_lines_offset = body[..brace].bytes().filter(|&b| b == b'\n').count();
+                    for (rel, line) in body[brace + 1..].lines().enumerate() {
+                        if let Some(ident) = extract_local_decl_ident(backend, line)
+                            && is_reserved_decl_ident(backend, ident)
+                        {
+                            report(
+                                start_line + body_lines_offset + rel,
+                                ident,
+                                "Metal local variable",
+                            );
+                        }
+                    }
+                }
+            }
+            // 2. Check `struct <sym>_params { ... };` field names.
+            let mut pos = 0usize;
+            while let Some(rel) = cleaned[pos..].find("struct ") {
+                let spos = pos + rel;
+                let Some(brace_rel) = cleaned[spos..].find('{') else {
+                    break;
+                };
+                let brace = spos + brace_rel;
+                let Some(close_rel) = cleaned[brace..].find('}') else {
+                    break;
+                };
+                let close = brace + close_rel;
+                let header = cleaned[spos..brace].trim();
+                if header.ends_with("_params") {
+                    let fields_str = &cleaned[brace + 1..close];
+                    let base_line = line_number_at_offset(cleaned, brace + 1);
+                    for (rel_l, fline) in fields_str.lines().enumerate() {
+                        if let Some(ident) = extract_local_decl_ident(backend, fline)
+                            && is_reserved_decl_ident(backend, ident)
+                        {
+                            report(base_line + rel_l, ident, "Metal params struct field");
+                        }
+                    }
+                }
+                pos = close + 1;
+            }
+        }
+        LoweredBackend::Vulkan => {
+            // 1. Check `layout(...) ... { ... } <inst>;` SSBO buffer arrays and push_constant fields.
+            let mut pos = 0usize;
+            while let Some(rel) = cleaned[pos..].find("layout(") {
+                let lpos = pos + rel;
+                let Some(semi_or_brace) = cleaned[lpos..].find([';', '{']) else {
+                    break;
+                };
+                if cleaned.as_bytes()[lpos + semi_or_brace] == b';' {
+                    pos = lpos + semi_or_brace + 1;
+                    continue;
+                }
+                let brace = lpos + semi_or_brace;
+                let Some(close_rel) = cleaned[brace..].find('}') else {
+                    break;
+                };
+                let close = brace + close_rel;
+                let block_body = &cleaned[brace + 1..close];
+                let base_line = line_number_at_offset(cleaned, brace + 1);
+                for (rel_l, raw_part) in block_body.lines().enumerate() {
+                    for stmt in raw_part.split(';') {
+                        let stmt = stmt.trim();
+                        if stmt.is_empty() {
+                            continue;
+                        }
+                        if let Some(ident) = extract_local_decl_ident(backend, &format!("{stmt};"))
+                            && is_reserved_decl_ident(backend, ident)
+                        {
+                            report(base_line + rel_l, ident, "Vulkan interface field");
+                        }
+                    }
+                }
+                if let Some(after_semi) = cleaned[close + 1..].find(';') {
+                    let inst = cleaned[close + 1..close + 1 + after_semi].trim();
+                    if !inst.is_empty() && is_reserved_decl_ident(backend, inst) {
+                        report(
+                            line_number_at_offset(cleaned, close + 1),
+                            inst,
+                            "Vulkan block instance",
+                        );
+                    }
+                    pos = close + 1 + after_semi + 1;
+                } else {
+                    pos = close + 1;
+                }
+            }
+            // 2. Check `shared` declarations and `void main()` local variable declarations.
+            for (idx, line) in cleaned.lines().enumerate() {
+                if let Some(ident) = extract_local_decl_ident(backend, line)
+                    && is_reserved_decl_ident(backend, ident)
+                {
+                    report(idx + 1, ident, "Vulkan local/shared variable");
+                }
+            }
+        }
+        LoweredBackend::Cpu => {}
+    }
+}
+
+fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (rel, ch) in s[open_idx..].char_indices() {
+        if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(open_idx + rel);
+            }
+        }
+    }
+    None
+}
+
+// ============================================================================
+// Rule 7: Emitted Signature vs KernelAbi Structural Verification
+// ============================================================================
+
+fn verify_cuda_emitted_abi(
+    sym: &str,
+    cleaned: &str,
+    expected_buffers: usize,
+    expected_scalars: usize,
+    hazards: &mut Vec<LoweredHazard>,
+) {
+    let kernels = extract_cuda_global_kernels(cleaned);
+    let Some((start_line, _, body)) = kernels.into_iter().find(|(_, name, _)| name == sym) else {
+        hazards.push(LoweredHazard {
+            kind: LoweredHazardKind::AbiSignatureMismatch,
+            backend: LoweredBackend::Cuda,
+            kernel_name: sym.to_owned(),
+            line: 1,
+            snippet: String::new(),
+            message: format!("CUDA source does not define `__global__ void {sym}(...)`"),
+        });
+        return;
+    };
+    let Some(lp) = find_kernel_param_open_paren(body) else {
+        return;
+    };
+    let Some(rp) = find_matching_paren(body, lp) else {
+        return;
+    };
+    let params = split_top_level_commas(&body[lp + 1..rp]);
+    let mut emitted_buffers = 0usize;
+    let mut emitted_scalars = 0usize;
+    for p in params {
+        if p.contains('*') {
+            emitted_buffers += 1;
+        } else {
+            emitted_scalars += 1;
+        }
+    }
+    if emitted_buffers != expected_buffers || emitted_scalars != expected_scalars {
+        hazards.push(LoweredHazard {
+            kind: LoweredHazardKind::AbiSignatureMismatch,
+            backend: LoweredBackend::Cuda,
+            kernel_name: sym.to_owned(),
+            line: start_line,
+            snippet: nth_line_trimmed(cleaned, start_line),
+            message: format!(
+                "CUDA ABI mismatch for `{sym}`: emitted {emitted_buffers} buffer(s) + {emitted_scalars} scalar(s), expected {expected_buffers} buffer(s) + {expected_scalars} scalar(s)"
+            ),
+        });
+    }
+}
+
+fn verify_metal_emitted_abi(
+    sym: &str,
+    cleaned: &str,
+    expected_buffers: usize,
+    expected_scalars: usize,
+    hazards: &mut Vec<LoweredHazard>,
+) {
+    let kernels = extract_metal_kernels(cleaned);
+    let Some((start_line, _, body)) = kernels.into_iter().find(|(_, name, _)| name == sym) else {
+        hazards.push(LoweredHazard {
+            kind: LoweredHazardKind::AbiSignatureMismatch,
+            backend: LoweredBackend::Metal,
+            kernel_name: sym.to_owned(),
+            line: 1,
+            snippet: String::new(),
+            message: format!("Metal source does not define `kernel void {sym}(...)`"),
+        });
+        return;
+    };
+    let Some(lp) = find_kernel_param_open_paren(body) else {
+        return;
+    };
+    let Some(rp) = find_matching_paren(body, lp) else {
+        return;
+    };
+    let params = split_top_level_commas(&body[lp + 1..rp]);
+    let mut emitted_buffers = 0usize;
+    let mut has_params_struct_arg = false;
+    let params_struct_name = format!("{sym}_params");
+    for p in params {
+        if !p.contains("[[buffer(") {
+            continue;
+        }
+        if p.contains("constant ") && p.contains(&params_struct_name) {
+            has_params_struct_arg = true;
+        } else if p.contains("device ") || p.contains('*') {
+            emitted_buffers += 1;
+        }
+    }
+
+    let mut emitted_scalars = 0usize;
+    if has_params_struct_arg {
+        let struct_pat = format!("struct {params_struct_name}");
+        if let Some(spos) = cleaned.find(&struct_pat)
+            && let Some(brace_rel) = cleaned[spos..].find('{')
+            && let Some(close_rel) = cleaned[spos + brace_rel..].find('}')
+        {
+            let fields_str = &cleaned[spos + brace_rel + 1..spos + brace_rel + close_rel];
+            emitted_scalars = fields_str
+                .split(';')
+                .filter(|f| !f.trim().is_empty())
+                .count();
+        }
+    }
+
+    if emitted_buffers != expected_buffers
+        || emitted_scalars != expected_scalars
+        || (expected_scalars > 0 && !has_params_struct_arg)
+    {
+        hazards.push(LoweredHazard {
+            kind: LoweredHazardKind::AbiSignatureMismatch,
+            backend: LoweredBackend::Metal,
+            kernel_name: sym.to_owned(),
+            line: start_line,
+            snippet: nth_line_trimmed(cleaned, start_line),
+            message: format!(
+                "Metal ABI mismatch for `{sym}`: emitted {emitted_buffers} buffer(s) + {emitted_scalars} scalar(s) (params_struct={has_params_struct_arg}), expected {expected_buffers} buffer(s) + {expected_scalars} scalar(s)"
+            ),
+        });
+    }
+}
+
+fn verify_vulkan_emitted_abi(
+    sym: &str,
+    cleaned: &str,
+    expected_buffers: usize,
+    expected_scalars: usize,
+    hazards: &mut Vec<LoweredHazard>,
+) {
+    let mut bindings = BTreeSet::new();
+    let mut emitted_scalars = 0usize;
+    let mut pos = 0usize;
+
+    while let Some(rel) = cleaned[pos..].find("layout(") {
+        let lpos = pos + rel;
+        let Some(rp) = find_matching_paren(cleaned, lpos + "layout".len()) else {
+            break;
+        };
+        let layout_args = &cleaned[lpos + "layout(".len()..rp];
+        let after_layout = &cleaned[rp + 1..];
+
+        if layout_args.contains("push_constant") {
+            if let Some(brace_rel) = after_layout.find('{')
+                && let Some(close_rel) = after_layout[brace_rel..].find('}')
+            {
+                let fields_str = &after_layout[brace_rel + 1..brace_rel + close_rel];
+                emitted_scalars += fields_str
+                    .split(';')
+                    .filter(|f| !f.trim().is_empty())
+                    .count();
+                pos = rp + 1 + brace_rel + close_rel + 1;
+                continue;
+            }
+        } else if let Some(bpos) = layout_args.find("binding") {
+            let after_b = layout_args[bpos + "binding".len()..]
+                .trim_start()
+                .trim_start_matches('=')
+                .trim_start();
+            let digits: String = after_b.chars().take_while(char::is_ascii_digit).collect();
+            if let Ok(bidx) = digits.parse::<usize>() {
+                bindings.insert(bidx);
+            }
+        }
+        pos = rp + 1;
+    }
+
+    let bindings_contiguous =
+        bindings.len() == expected_buffers && (0..expected_buffers).all(|i| bindings.contains(&i));
+    if !bindings_contiguous || emitted_scalars != expected_scalars {
+        hazards.push(LoweredHazard {
+            kind: LoweredHazardKind::AbiSignatureMismatch,
+            backend: LoweredBackend::Vulkan,
+            kernel_name: sym.to_owned(),
+            line: 1,
+            snippet: format!("bindings={bindings:?}, push_constant_scalars={emitted_scalars}"),
+            message: format!(
+                "Vulkan ABI mismatch for `{sym}`: emitted {} binding(s) ({bindings:?}) + {emitted_scalars} push_constant scalar(s), expected {expected_buffers} binding(s) + {expected_scalars} scalar(s)",
+                bindings.len()
+            ),
+        });
+    }
 }
 
 // ============================================================================
@@ -1739,6 +2557,229 @@ extern "C" uint32_t bad_cpu(float x) {
             out.status.success(),
             "{compiler} -std=c++20 -O2 -Wall -Wextra -Werror failed on TileProgram CPU kernels:\n{}",
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Exercises negative and positive reserved-keyword declaration checks across CUDA, Metal, and Vulkan."
+    )]
+    fn negative_and_positive_reserved_keyword_declaration_checks() {
+        // Negative Vulkan GLSL: `input`, `output`, `filter`, `half`, `common` declared raw.
+        let vk_bad = r"
+#version 460
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer B0 { float input[]; };
+layout(set = 0, binding = 1) writeonly buffer B1 { float output[]; };
+layout(push_constant) uniform Params { uint filter; float half; } pc;
+void main() {
+    float common = 1.0;
+}
+";
+        let r_vk = verify_lowered_source(LoweredBackend::Vulkan, "vk_bad_kw", vk_bad);
+        assert!(
+            !r_vk.passed,
+            "must catch GLSL reserved keyword declarations"
+        );
+        let kw_count = r_vk
+            .hazards
+            .iter()
+            .filter(|h| h.kind == LoweredHazardKind::ReservedKeywordIdentifier)
+            .count();
+        assert!(
+            kw_count >= 5,
+            "expected >= 5 GLSL reserved keyword hazards, got {kw_count}: {:?}",
+            r_vk.hazards
+        );
+
+        // Negative Metal MSL: `half`, `device`, `texture` declared as parameter/field/local.
+        let msl_bad = r"
+struct bad_msl_params {
+    uint texture;
+};
+kernel void bad_msl(
+    device const float* half [[buffer(0)]],
+    constant bad_msl_params& p [[buffer(1)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    float device = 0.0f;
+}
+";
+        let r_msl = verify_lowered_source(LoweredBackend::Metal, "bad_msl", msl_bad);
+        assert!(!r_msl.passed, "must catch Metal reserved keywords");
+        let msl_kw = r_msl
+            .hazards
+            .iter()
+            .filter(|h| h.kind == LoweredHazardKind::ReservedKeywordIdentifier)
+            .count();
+        assert!(
+            msl_kw >= 3,
+            "expected >= 3 Metal reserved keyword hazards, got {msl_kw}: {:?}",
+            r_msl.hazards
+        );
+
+        // Negative CUDA: `half` and `threadIdx` used as parameter / local variable.
+        let cuda_bad = r#"
+extern "C" __global__ void bad_cuda_kw(const float* half, uint32_t blockIdx) {
+    float threadIdx = 1.0f;
+}
+"#;
+        let r_cuda = verify_lowered_source(LoweredBackend::Cuda, "bad_cuda_kw", cuda_bad);
+        assert!(!r_cuda.passed, "must catch CUDA reserved keywords");
+        let cuda_kw = r_cuda
+            .hazards
+            .iter()
+            .filter(|h| h.kind == LoweredHazardKind::ReservedKeywordIdentifier)
+            .count();
+        assert!(
+            cuda_kw >= 3,
+            "expected >= 3 CUDA reserved keyword hazards, got {cuda_kw}: {:?}",
+            r_cuda.hazards
+        );
+
+        // Positive: a `.lam` ScalarKernel with tricky parameter names (`input`, `output`, `filter`,
+        // `half`, `common`) MUST escape cleanly on CUDA, Metal, and Vulkan and pass 0 hazards!
+        let tricky_lam = r"
+kernel tricky_kw_test(
+    act input: f32,
+    act filter: f32,
+    out output: f32,
+    param half: f32,
+    param common: u32,
+) {
+    map idx in 0..common {
+        output[idx] = input[idx] * filter[idx] + half;
+    }
+}
+";
+        let prog = crate::lang::parse_lam_single(tricky_lam).expect("parse tricky_kw_test");
+        for arch in [
+            TargetArch::CudaSm120a,
+            TargetArch::Metal,
+            TargetArch::VulkanCoopMat,
+        ] {
+            let emitted = prog
+                .adapted_for(arch)
+                .emit(arch)
+                .unwrap_or_else(|e| panic!("emit tricky_kw_test for {arch}: {e}"));
+            let rep = verify_emitted_kernel(&emitted);
+            assert!(
+                rep.passed,
+                "escaped tricky_kw_test must pass on {arch}, got {:?}",
+                rep.hazards
+            );
+            let abi_rep = verify_emitted_abi(&prog, &emitted);
+            assert!(
+                abi_rep.passed,
+                "verify_emitted_abi must pass for tricky_kw_test on {arch}, got {:?}",
+                abi_rep.hazards
+            );
+        }
+    }
+
+    #[test]
+    fn verifies_emitted_abi_across_all_canonical_block_ir_kernels_and_catches_mismatch() {
+        let programs = canonical_core_programs();
+        let mut block_ir_checked = 0usize;
+        let mut failures = Vec::new();
+
+        for prog in &programs {
+            if crate::dsl::try_lower_to_block_ir(prog).is_none() {
+                continue;
+            }
+            block_ir_checked += 1;
+            for arch in [
+                TargetArch::CudaSm120a,
+                TargetArch::Metal,
+                TargetArch::VulkanCoopMat,
+            ] {
+                let adapted = prog.adapted_for(arch);
+                let emitted = adapted
+                    .emit(arch)
+                    .unwrap_or_else(|e| panic!("emit `{}` for {arch}: {e}", prog.name));
+                let rep = verify_emitted_abi(&adapted, &emitted);
+                if !rep.passed {
+                    for h in &rep.hazards {
+                        failures.push(format!("[{} / {arch}] {}", prog.name, h.message));
+                    }
+                }
+            }
+        }
+        assert!(
+            block_ir_checked >= 47,
+            "expected >= 47 canonical BlockIr kernels checked by verify_emitted_abi, got {block_ir_checked}"
+        );
+        assert!(
+            failures.is_empty(),
+            "verify_emitted_abi found {} mismatch(es):\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+
+        // Negative test: tamper with emitted Vulkan binding count and verify mismatch is caught.
+        let sample = programs
+            .iter()
+            .find(|p| p.name == "laminar_rmsnorm_bf16")
+            .expect("rmsnorm");
+        let mut bad_vk = sample
+            .adapted_for(TargetArch::VulkanCoopMat)
+            .emit(TargetArch::VulkanCoopMat)
+            .expect("emit rmsnorm vulkan");
+        bad_vk.source = bad_vk.source.replace("binding = 2", "binding = 99");
+        let bad_rep = verify_emitted_abi(sample, &bad_vk);
+        assert!(
+            !bad_rep.passed,
+            "tampered Vulkan binding must fail ABI check"
+        );
+        assert!(
+            bad_rep
+                .hazards
+                .iter()
+                .any(|h| h.kind == LoweredHazardKind::AbiSignatureMismatch)
+        );
+    }
+
+    #[test]
+    fn deterministic_codegen_stability_moe_and_linear_stdlib() {
+        let stdlib_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib/core");
+        let files = ["moe.lam", "linear.lam"];
+        let arches = [
+            TargetArch::CudaSm120a,
+            TargetArch::Metal,
+            TargetArch::VulkanCoopMat,
+        ];
+
+        let mut total_checked = 0usize;
+        for fname in files {
+            let path = stdlib_dir.join(fname);
+            let module = crate::lang::parse_lam_module_with_imports(&path)
+                .unwrap_or_else(|e| panic!("failed to parse {}: {e}", path.display()));
+            assert!(!module.kernels.is_empty(), "expected kernels in {fname}");
+            for prog in &module.kernels {
+                for arch in arches {
+                    let e1 = prog
+                        .adapted_for(arch)
+                        .emit(arch)
+                        .unwrap_or_else(|e| panic!("run 1 emit `{}` ({arch}): {e}", prog.name));
+                    let e2 = prog
+                        .adapted_for(arch)
+                        .emit(arch)
+                        .unwrap_or_else(|e| panic!("run 2 emit `{}` ({arch}): {e}", prog.name));
+                    let h1 = crate::dsl::sha256_hex(e1.source.as_bytes());
+                    let h2 = crate::dsl::sha256_hex(e2.source.as_bytes());
+                    assert_eq!(
+                        h1, h2,
+                        "non-deterministic codegen detected for `{}` on {arch} ({fname})",
+                        prog.name
+                    );
+                    total_checked += 1;
+                }
+            }
+        }
+        assert!(
+            total_checked >= 150,
+            "expected >= 150 (kernel x backend) determinism checks across moe.lam + linear.lam, got {total_checked}"
         );
     }
 }

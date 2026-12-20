@@ -36,11 +36,12 @@ pub mod vulkan;
 
 pub use allocator::{BufferHandle, DeviceAllocator, HostBufferAllocator};
 pub use audit::{
-    AuditConfig, AuditPolicy, AuditStructFieldConfig, AuditViolation, CombinedAuditReport,
-    InstructionMix, KernelAuditContract, LocalMemSite, PtxAuditReport, PtxKernelAudit,
-    SassAuditReport, SassKernelAudit, SassLoadTrace, StructFieldLayout, ViolationKind,
-    audit_compiled_kernel, audit_cubin_file, audit_ptx_source, audit_sass_text,
-    audit_sass_text_with_resources, discover_cuda_sources, parse_cuda_kernel_signatures,
+    AuditCache, AuditConfig, AuditPolicy, AuditStructFieldConfig, AuditViolation,
+    CombinedAuditReport, InstructionMix, KernelAuditContract, LocalMemSite, PtxAuditReport,
+    PtxKernelAudit, SassAuditReport, SassKernelAudit, SassLoadTrace, StructFieldLayout,
+    ViolationKind, audit_cache_key, audit_compiled_kernel, audit_cubin_file, audit_ptx_source,
+    audit_sass_text, audit_sass_text_with_resources, discover_cuda_sources,
+    parse_cuda_kernel_signatures,
 };
 #[cfg(feature = "autotune")]
 pub use autotune::{
@@ -63,8 +64,8 @@ pub use cuda::{
     compile_cubin_cached, compile_cubin_with_stats, compile_cubin_with_stats_and_flags,
     compile_cuda_jit_pipeline, compile_cuda_jit_pipeline_with_flags, compile_ptx_cached,
     compile_ptx_cached_with_flags, compile_ptx_nvrtc, compile_ptx_nvrtc_with_flags,
-    compile_ptx_to_cubin_with_stats, find_cuda_include_dirs, find_cuobjdump, find_nvcc, find_ptxas,
-    parse_ptxas_stats, preprocess_cuda_source,
+    compile_ptx_to_cubin_with_stats, cuda_compiler_version_tag, find_cuda_include_dirs,
+    find_cuobjdump, find_nvcc, find_ptxas, parse_ptxas_stats, preprocess_cuda_source,
 };
 pub use dlpack::{
     DLDataType, DLDevice, DLDeviceType, DLManagedTensor, DLTensor, consume_dlpack_cpu,

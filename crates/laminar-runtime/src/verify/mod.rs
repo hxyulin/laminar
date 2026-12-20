@@ -28,6 +28,7 @@ use anyhow::{Context as _, bail, ensure};
 use laminar_core::{
     dsl::{
         KernelProgram, TargetArch, canonical_core_programs, emit_cuda_bundle, emit_metal_bundle,
+        kernel_pattern_matches,
         reference_eval::{bf16_to_f64, f64_to_fp8_e4m3},
         verify_program_memory_model,
     },
@@ -307,6 +308,9 @@ pub struct VerifyConfig {
     pub target: VerifyTarget,
     /// Kernel family filter (`All`, `Norm`, `Gemm`, `Attn`, `Moe`).
     pub suite: VerifySuiteFilter,
+    /// Optional comma-separated substring / `*`-wildcard kernel name filter (e.g. `"rmsnorm"`,
+    /// `"*absvq8d256*"`, `"rmsnorm,swiglu"`). When set, compiles and verifies ONLY matching kernels.
+    pub kernel_filter: Option<String>,
     /// Include extended `ScaleRescaleStress` + `PartialTileAndRingWrap` stress contracts.
     pub stress: bool,
     /// Enable backend hardware/memory sanitizers:
@@ -325,11 +329,28 @@ pub struct VerifyConfig {
     pub lam_files: Vec<PathBuf>,
 }
 
+impl VerifyConfig {
+    /// Returns `true` if `kernel_name` passes `self.kernel_filter` (or if no filter is set).
+    #[must_use]
+    pub fn matches_kernel(&self, kernel_name: &str) -> bool {
+        let Some(pat) = self.kernel_filter.as_deref() else {
+            return true;
+        };
+        let exact_mode = !pat.contains(',') && !pat.contains('*');
+        if exact_mode && VERIFIED_CANONICAL_KERNELS.contains(&pat) {
+            kernel_name == pat
+        } else {
+            kernel_pattern_matches(kernel_name, pat)
+        }
+    }
+}
+
 impl Default for VerifyConfig {
     fn default() -> Self {
         Self {
             target: VerifyTarget::Auto,
             suite: VerifySuiteFilter::All,
+            kernel_filter: None,
             stress: true,
             sanitize: false,
             guard_canary_bytes: DEFAULT_GUARD_CANARY_BYTES,
@@ -862,9 +883,116 @@ pub const VERIFIED_CANONICAL_KERNELS: &[&str] = &[
     "laminar_softmax2d_spatial_f32",
 ];
 
-fn select_verified_programs() -> Vec<KernelProgram> {
-    let all = canonical_core_programs();
+fn suite_for_verified_kernel(name: &str) -> VerifySuiteFilter {
+    match name {
+        "laminar_rmsnorm_bf16"
+        | "laminar_post_norm_add_rmsnorm_bf16"
+        | "laminar_swiglu_bf16"
+        | "laminar_relu2_bf16"
+        | "laminar_add_inplace_bf16"
+        | "laminar_embed_nvfp4_bf16"
+        | "laminar_argmax_f32"
+        | "laminar_quant_act_nvfp4"
+        | "laminar_quant_act_fp8_e4m3" => VerifySuiteFilter::Norm,
+
+        "laminar_gemv_nvfp4_bf16"
+        | "laminar_gemv_nvfp4_qkvg_bf16"
+        | "laminar_gemv_nvfp4_gate_up_swiglu_bf16"
+        | "laminar_gemm_nvfp4_bf16"
+        | "laminar_gemm_nvfp4_qkvg_bf16"
+        | "laminar_gemm_nvfp4_gate_up_swiglu_bf16"
+        | "laminar_gemm_nvfp4_prefill_bf16"
+        | "laminar_gemm_nvfp4_prefill_qkvg_bf16"
+        | "laminar_gemm_nvfp4_prefill_gate_up_swiglu_bf16"
+        | "laminar_lm_head_nvfp4_f32"
+        | "laminar_gemm_bf16"
+        | "laminar_gemm_bf16_small_n" => VerifySuiteFilter::Gemm,
+
+        "laminar_qk_norm_rope_kv_append_bf16"
+        | "laminar_qk_norm_rope_kv_append_bf16_batched"
+        | "laminar_qk_norm_kv_append_nvfp4"
+        | "laminar_qk_norm_kv_append_nvfp4_batched"
+        | "laminar_gqa_attn_bf16"
+        | "laminar_gqa_attn_bf16_batched"
+        | "laminar_gqa_attn_bf16_splitk"
+        | "laminar_gqa_attn_bf16_batched_splitk"
+        | "laminar_gqa_attn_nvfp4_splitk"
+        | "laminar_gqa_attn_nvfp4_splitk_batched"
+        | "laminar_gqa_attn_splitk_reduce" => VerifySuiteFilter::Attn,
+
+        "laminar_moe_router_sigmoid_bias_topk"
+        | "laminar_moe_router_softmax_topk"
+        | "laminar_moe_mxfp4_w1_act"
+        | "laminar_moe_mxfp4_w2_combine"
+        | "laminar_moe_nvfp4_w1_act"
+        | "laminar_moe_nvfp4_w2_combine"
+        | "laminar_moe_nvfp4_gate_up_swiglu"
+        | "laminar_moe_bf16_gate_up_swiglu"
+        | "laminar_moe_bf16_down_combine"
+        | "laminar_moe_bf16_w1_relu2"
+        | "laminar_moe_nvfp4_w1_relu2" => VerifySuiteFilter::Moe,
+
+        "laminar_mamba2_conv1d_silu"
+        | "laminar_mamba2_ssd_scan"
+        | "laminar_mamba_rmsnorm_gated_bf16" => VerifySuiteFilter::Mamba,
+
+        "laminar_dflash_qk_norm_rope_kv_append"
+        | "laminar_dflash_conv_apply"
+        | "laminar_dflash_attn_bf16"
+        | "laminar_dflash_topk_vocab"
+        | "laminar_dflash_selector_score"
+        | "laminar_dflash_pack_taps"
+        | "laminar_sample_topkp_dflash_f32" => VerifySuiteFilter::Dflash,
+
+        "laminar_conv2d_nchw_f32"
+        | "laminar_dwconv2d_nchw_f32"
+        | "laminar_maxpool2d_nchw_f32"
+        | "laminar_bilinear_resize_add_nchw_f32"
+        | "laminar_softmax2d_spatial_f32" => VerifySuiteFilter::Spatial,
+
+        _ => VerifySuiteFilter::Frontier,
+    }
+}
+
+fn suite_matches_filter(suite_filter: VerifySuiteFilter, kernel_suite: VerifySuiteFilter) -> bool {
+    suite_filter == VerifySuiteFilter::All || suite_filter == kernel_suite
+}
+
+fn suite_has_any_matching_kernel(cfg: &VerifyConfig, target_suite: VerifySuiteFilter) -> bool {
     VERIFIED_CANONICAL_KERNELS
+        .iter()
+        .any(|&name| suite_for_verified_kernel(name) == target_suite && cfg.matches_kernel(name))
+}
+
+fn select_verified_programs(cfg: &VerifyConfig) -> anyhow::Result<Vec<KernelProgram>> {
+    let all = canonical_core_programs();
+    let mut selected_names: Vec<&'static str> = VERIFIED_CANONICAL_KERNELS
+        .iter()
+        .copied()
+        .filter(|&name| {
+            suite_matches_filter(cfg.suite, suite_for_verified_kernel(name))
+                && cfg.matches_kernel(name)
+        })
+        .collect();
+
+    // Multi-step Split-K attention contracts dispatch `laminar_gqa_attn_splitk_reduce` as step 2.
+    if selected_names.iter().any(|n| n.contains("_splitk"))
+        && !selected_names.contains(&"laminar_gqa_attn_splitk_reduce")
+    {
+        selected_names.push("laminar_gqa_attn_splitk_reduce");
+    }
+
+    if selected_names.is_empty()
+        && cfg.lam_files.is_empty()
+        && let Some(ref pat) = cfg.kernel_filter
+    {
+        bail!(
+            "no canonical verification kernels matched `--kernel {pat}` (suite={:?})",
+            cfg.suite
+        );
+    }
+
+    Ok(selected_names
         .iter()
         .map(|&name| {
             all.iter()
@@ -872,7 +1000,7 @@ fn select_verified_programs() -> Vec<KernelProgram> {
                 .unwrap_or_else(|| panic!("missing canonical kernel `{name}`"))
                 .clone()
         })
-        .collect()
+        .collect())
 }
 
 impl GpuExecutor {
@@ -898,7 +1026,7 @@ impl GpuExecutor {
         }
 
         let cache = KernelCache::default_dir()?;
-        let programs = select_verified_programs();
+        let programs = select_verified_programs(cfg)?;
 
         let resolved = match cfg.target {
             VerifyTarget::Auto => {
@@ -1597,32 +1725,46 @@ pub fn verify_canonical_contracts(cfg: &VerifyConfig) -> anyhow::Result<VerifyRe
     let device_name = exec.device_name().to_owned();
     let mut results = Vec::new();
 
-    if cfg.suite.includes_norm() {
+    if cfg.suite.includes_norm() && suite_has_any_matching_kernel(cfg, VerifySuiteFilter::Norm) {
         verify_norm_suite(&mut exec, cfg, &mut results)?;
     }
-    if cfg.suite.includes_gemm() {
+    if cfg.suite.includes_gemm() && suite_has_any_matching_kernel(cfg, VerifySuiteFilter::Gemm) {
         verify_gemm_suite(&mut exec, cfg, &mut results)?;
     }
-    if cfg.suite.includes_attn() {
+    if cfg.suite.includes_attn() && suite_has_any_matching_kernel(cfg, VerifySuiteFilter::Attn) {
         verify_attn_suite(&mut exec, cfg, &mut results)?;
     }
-    if cfg.suite.includes_moe() {
+    if cfg.suite.includes_moe() && suite_has_any_matching_kernel(cfg, VerifySuiteFilter::Moe) {
         verify_moe_suite(&mut exec, cfg, &mut results)?;
     }
-    if cfg.suite.includes_dflash() {
+    if cfg.suite.includes_dflash() && suite_has_any_matching_kernel(cfg, VerifySuiteFilter::Dflash)
+    {
         verify_dflash_suite(&mut exec, cfg, &mut results)?;
     }
-    if cfg.suite.includes_mamba() {
+    if cfg.suite.includes_mamba() && suite_has_any_matching_kernel(cfg, VerifySuiteFilter::Mamba) {
         verify_mamba_suite(&mut exec, cfg, &mut results)?;
     }
-    if cfg.suite.includes_frontier() {
+    if cfg.suite.includes_frontier()
+        && suite_has_any_matching_kernel(cfg, VerifySuiteFilter::Frontier)
+    {
         verify_frontier_suite(&mut exec, cfg, &mut results)?;
     }
-    if cfg.suite.includes_spatial() {
+    if cfg.suite.includes_spatial()
+        && suite_has_any_matching_kernel(cfg, VerifySuiteFilter::Spatial)
+    {
         verify_spatial_suite(&mut exec, cfg, &mut results)?;
     }
     if !cfg.lam_files.is_empty() {
         verify_extra_lam_files(&cfg.lam_files, &target, &mut results)?;
+    }
+
+    if results.is_empty()
+        && let Some(ref pat) = cfg.kernel_filter
+    {
+        bail!(
+            "no canonical verification kernels matched `--kernel {pat}` (suite={:?})",
+            cfg.suite
+        );
     }
 
     let total = results.len();

@@ -189,3 +189,59 @@ fn cpu_rust_backend_verifies_all_canonical_contracts() {
     assert_eq!(report.passed_count, report.total);
     assert_eq!(report.failed_count, 0);
 }
+
+#[test]
+fn kernel_filter_compiles_and_executes_only_matching_kernels() {
+    // Substring filter: `rmsnorm`
+    let cfg = VerifyConfig {
+        target: VerifyTarget::CpuRust,
+        suite: VerifySuiteFilter::All,
+        kernel_filter: Some("rmsnorm".to_owned()),
+        stress: false,
+        guard_canary_bytes: 256,
+        ..VerifyConfig::default()
+    };
+    let report = verify_canonical_contracts(&cfg).expect("rmsnorm filtered verify");
+    assert!(report.passed);
+    assert!(report.total >= 2);
+    assert!(
+        report.results.iter().all(|r| r.kernel.contains("rmsnorm")),
+        "expected only rmsnorm kernels, got: {:?}",
+        report.results.iter().map(|r| &r.kernel).collect::<Vec<_>>()
+    );
+
+    // Wildcard + comma-separated filter
+    let cfg2 = VerifyConfig {
+        target: VerifyTarget::CpuRust,
+        suite: VerifySuiteFilter::All,
+        kernel_filter: Some("*swiglu_bf16,laminar_softmax2d_spatial_f32".to_owned()),
+        stress: false,
+        guard_canary_bytes: 256,
+        ..VerifyConfig::default()
+    };
+    let report2 = verify_canonical_contracts(&cfg2).expect("wildcard + comma filtered verify");
+    assert!(report2.passed);
+    let kernels: std::collections::BTreeSet<&str> =
+        report2.results.iter().map(|r| r.kernel.as_str()).collect();
+    assert!(kernels.contains("laminar_swiglu_bf16"));
+    assert!(kernels.contains("laminar_softmax2d_spatial_f32"));
+    assert!(!kernels.contains("laminar_rmsnorm_bf16"));
+
+    // Split-K selection automatically includes helper `laminar_gqa_attn_splitk_reduce` in bundle
+    let splitk_cfg = VerifyConfig {
+        kernel_filter: Some("laminar_gqa_attn_bf16_splitk".to_owned()),
+        ..VerifyConfig::default()
+    };
+    let selected = select_verified_programs(&splitk_cfg).expect("select splitk");
+    let sel_names: Vec<&str> = selected.iter().map(|p| p.name.as_str()).collect();
+    assert!(sel_names.contains(&"laminar_gqa_attn_bf16_splitk"));
+    assert!(sel_names.contains(&"laminar_gqa_attn_splitk_reduce"));
+
+    // Non-matching filter must return a clear error
+    let empty_cfg = VerifyConfig {
+        target: VerifyTarget::CpuRust,
+        kernel_filter: Some("definitely_does_not_exist_xyz".to_owned()),
+        ..VerifyConfig::default()
+    };
+    assert!(verify_canonical_contracts(&empty_cfg).is_err());
+}

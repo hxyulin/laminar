@@ -462,7 +462,11 @@ unsafe fn dot_bf16_f32_avx2(a_bf16: &[u8], b_f32: &[f32]) -> f32 {
     let mut acc = _mm256_setzero_ps();
     let mut i = 0usize;
     while i + 8 <= n {
-        // SAFETY: `i + 8 <= n`, `a_bf16` has >= 2*n bytes.
+        // SAFETY: `i + 8 <= n`, `a_bf16` has >= 2*n bytes; `_mm_loadu_si128` supports unaligned pointers.
+        #[expect(
+            clippy::cast_ptr_alignment,
+            reason = "_mm_loadu_si128 is an explicit unaligned 128-bit load."
+        )]
         unsafe {
             let raw = _mm_loadu_si128(a_bf16.as_ptr().add(i * 2).cast::<__m128i>());
             let a_f = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(raw)));

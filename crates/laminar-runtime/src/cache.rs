@@ -3,10 +3,13 @@
 use std::{
     env, fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use anyhow::Context as _;
 use laminar_core::dsl::sha256_hex;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Content-addressed disk cache for compiled kernel artifacts (`.cubin`, `.dylib`, `.so`, `.spv`).
 #[derive(Debug, Clone)]
@@ -73,7 +76,8 @@ impl KernelCache {
             fs::create_dir_all(parent)?;
         }
         let pid = std::process::id();
-        let tmp = path.with_extension(format!("tmp.{pid}"));
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp.{pid}.{seq}"));
         fs::write(&tmp, bytes)?;
         fs::rename(&tmp, path)?;
         Ok(())

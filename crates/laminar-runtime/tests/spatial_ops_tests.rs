@@ -30,6 +30,7 @@ fn max_abs_diff_f32(a: &[f32], b: &[f32]) -> f64 {
         .fold(0.0_f64, f64::max)
 }
 
+#[cfg(target_os = "macos")]
 fn pack_u32_params(vals: &[u32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vals.len() * 4);
     for &v in vals {

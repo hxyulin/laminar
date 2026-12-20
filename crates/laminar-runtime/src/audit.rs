@@ -30,13 +30,16 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use anyhow::{Context as _, bail};
-use laminar_core::dsl::{KernelBody, KernelProgram, KernelRequirements};
+use laminar_core::dsl::{
+    KernelBody, KernelProgram, KernelRequirements, TargetArch, kernel_pattern_matches, sha256_hex,
+};
 use serde::{Deserialize, Serialize};
 
-use crate::cuda::{PtxasStats, find_cuobjdump, find_nvcc};
+use crate::cuda::{PtxasStats, cuda_compiler_version_tag, find_cuobjdump, find_nvcc};
 
 /// Default constant-bank-0 parameter base offset on Hopper / Blackwell (`sm_90+`).
 /// Actual base is parsed per kernel from ELF `EIATTR_PARAM_CBANK` when available
@@ -751,15 +754,36 @@ impl CombinedAuditReport {
         sass_n.max(ptx_n)
     }
 
-    /// Returns a copy of this report filtered to a single kernel function name.
+    /// Returns a copy of this report filtered to kernels matching `pattern` (exact name,
+    /// substring, or comma-separated `*` wildcards).
     #[must_use]
-    pub fn filter_kernel(&self, kernel_name: &str) -> Self {
+    pub fn filter_kernel(&self, pattern: &str) -> Self {
+        let exact_mode = !pattern.contains(',') && !pattern.contains('*');
+        let has_exact_ptx = exact_mode
+            && self
+                .ptx
+                .as_ref()
+                .is_some_and(|p| p.kernels.iter().any(|k| k.name == pattern));
+        let has_exact_sass = exact_mode
+            && self
+                .sass
+                .as_ref()
+                .is_some_and(|s| s.kernels.iter().any(|k| k.name == pattern));
+        let use_exact = has_exact_ptx || has_exact_sass;
+        let matches = |name: &str| {
+            if use_exact {
+                name == pattern
+            } else {
+                kernel_pattern_matches(name, pattern)
+            }
+        };
+
         let mut violations = Vec::new();
         let ptx = self.ptx.as_ref().map(|p| {
             let kernels: Vec<PtxKernelAudit> = p
                 .kernels
                 .iter()
-                .filter(|k| k.name == kernel_name)
+                .filter(|k| matches(&k.name))
                 .cloned()
                 .collect();
             for k in &kernels {
@@ -772,7 +796,7 @@ impl CombinedAuditReport {
             let kernels: Vec<SassKernelAudit> = s
                 .kernels
                 .iter()
-                .filter(|k| k.name == kernel_name)
+                .filter(|k| matches(&k.name))
                 .cloned()
                 .collect();
             for k in &kernels {
@@ -2807,6 +2831,100 @@ pub fn audit_cubin_file(
     ))
 }
 
+/// Content-addressed persistent disk cache for serialized [`CombinedAuditReport`] JSON files
+/// (`$LAMINAR_CACHE_DIR/audit_cache` or `~/.cache/laminar/audit_cache`).
+#[derive(Clone, Debug)]
+pub struct AuditCache {
+    dir: PathBuf,
+}
+
+static AUDIT_CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+impl AuditCache {
+    /// Opens (or creates) the default audit cache directory (`$LAMINAR_CACHE_DIR/audit_cache` or
+    /// `~/.cache/laminar/audit_cache`).
+    pub fn default_dir() -> anyhow::Result<Self> {
+        let root = if let Ok(explicit) = std::env::var("LAMINAR_CACHE_DIR") {
+            PathBuf::from(explicit)
+        } else if let Ok(home) = std::env::var("HOME") {
+            PathBuf::from(home).join(".cache").join("laminar")
+        } else {
+            std::env::temp_dir().join("laminar_cache")
+        };
+        Self::new(root.join("audit_cache"))
+    }
+
+    /// Opens (or creates) an audit cache rooted at `dir`.
+    pub fn new(dir: impl Into<PathBuf>) -> anyhow::Result<Self> {
+        let dir = dir.into();
+        fs::create_dir_all(&dir)
+            .with_context(|| format!("failed to create audit cache dir {}", dir.display()))?;
+        Ok(Self { dir })
+    }
+
+    /// Returns the directory where cached audit JSON files are stored.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Returns the path for a cache entry identified by its SHA-256 hex digest.
+    #[must_use]
+    pub fn entry_path(&self, key_hex: &str) -> PathBuf {
+        self.dir.join(format!("{key_hex}.json"))
+    }
+
+    /// Looks up a previously cached [`CombinedAuditReport`] by key.
+    #[must_use]
+    pub fn get(&self, key_hex: &str) -> Option<CombinedAuditReport> {
+        let path = self.entry_path(key_hex);
+        let raw = fs::read_to_string(path).ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    /// Atomically stores a [`CombinedAuditReport`] under `key_hex`.
+    pub fn put(&self, key_hex: &str, report: &CombinedAuditReport) -> anyhow::Result<()> {
+        let path = self.entry_path(key_hex);
+        let json = serde_json::to_string(report)?;
+        let pid = std::process::id();
+        let seq = AUDIT_CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = self.dir.join(format!(".{key_hex}.tmp.{pid}.{seq}"));
+        fs::write(&tmp, json.as_bytes())
+            .with_context(|| format!("failed to write temp audit cache {}", tmp.display()))?;
+        fs::rename(&tmp, &path)
+            .with_context(|| format!("failed to commit audit cache {}", path.display()))?;
+        Ok(())
+    }
+}
+
+/// Computes a deterministic 256-bit SHA-256 hex cache key for a CUDA kernel audit from
+/// `(emitted_source, target_arch, policy, effective_max_registers, extra_nvcc_flags, compiler_version_tag)`.
+#[must_use]
+pub fn audit_cache_key(
+    emitted_source: &str,
+    target_arch: TargetArch,
+    policy: &AuditPolicy,
+    effective_max_registers: Option<u32>,
+    extra_nvcc_flags: &[String],
+    compiler_version_tag: Option<&str>,
+) -> String {
+    let policy_json = serde_json::to_string(policy).unwrap_or_default();
+    let ver = match compiler_version_tag {
+        Some(v) => v,
+        None => cuda_compiler_version_tag(),
+    };
+    let mut payload = String::with_capacity(emitted_source.len() + policy_json.len() + 256);
+    let _ = writeln!(payload, "laminar-audit-cache-v1");
+    let _ = writeln!(payload, "arch={}", target_arch.as_str());
+    let _ = writeln!(payload, "compiler={ver}");
+    let _ = writeln!(payload, "max_regs={effective_max_registers:?}");
+    let _ = writeln!(payload, "flags={}", extra_nvcc_flags.join("\x1f"));
+    let _ = writeln!(payload, "policy={policy_json}");
+    let _ = writeln!(payload, "source_len={}", emitted_source.len());
+    payload.push_str(emitted_source);
+    sha256_hex(payload.as_bytes())
+}
+
 /// Runs both PTX static audit and SASS/ELF cubin audit (gracefully falling back to PTX + PTXAS
 /// checks if `cuobjdump` is not installed on the current host).
 #[must_use]
@@ -3389,5 +3507,81 @@ Function : custom_pdl_contract_test
             rep.kernels[0].violations
         );
         assert_eq!(rep.kernels[0].pre_wait_loads[0].params, vec!["my_ro_lut"]);
+    }
+
+    #[test]
+    fn audit_cache_roundtrip_and_key_invalidation() {
+        let dir =
+            std::env::temp_dir().join(format!("laminar_audit_cache_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cache = AuditCache::new(&dir).expect("create AuditCache");
+        let policy = AuditPolicy::default();
+        let src = "__global__ void demo(float* y) { y[0] = 1.0f; }";
+
+        let k1 = audit_cache_key(
+            src,
+            TargetArch::CudaSm120a,
+            &policy,
+            None,
+            &[],
+            Some("nvcc-13.5"),
+        );
+        let k2 = audit_cache_key(
+            src,
+            TargetArch::CudaSm120a,
+            &policy,
+            None,
+            &[],
+            Some("nvcc-13.5"),
+        );
+        assert_eq!(k1, k2, "identical inputs must produce identical cache keys");
+
+        let k_arch = audit_cache_key(
+            src,
+            TargetArch::CudaSm89,
+            &policy,
+            None,
+            &[],
+            Some("nvcc-13.5"),
+        );
+        assert_ne!(k1, k_arch, "changing target_arch must invalidate cache key");
+
+        let k_ver = audit_cache_key(
+            src,
+            TargetArch::CudaSm120a,
+            &policy,
+            None,
+            &[],
+            Some("nvcc-13.6"),
+        );
+        assert_ne!(
+            k1, k_ver,
+            "changing compiler version tag must invalidate cache key"
+        );
+
+        let mut p2 = policy.clone();
+        p2.max_registers = Some(64);
+        let k_pol = audit_cache_key(
+            src,
+            TargetArch::CudaSm120a,
+            &p2,
+            Some(64),
+            &[],
+            Some("nvcc-13.5"),
+        );
+        assert_ne!(k1, k_pol, "changing policy must invalidate cache key");
+
+        assert!(cache.get(&k1).is_none());
+        let rep = CombinedAuditReport {
+            ptx: None,
+            sass: None,
+            violations: Vec::new(),
+            notes: vec!["cached-test".to_owned()],
+            passed: true,
+        };
+        cache.put(&k1, &rep).expect("put report");
+        let loaded = cache.get(&k1).expect("cache hit");
+        assert_eq!(loaded, rep);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

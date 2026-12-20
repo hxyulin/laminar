@@ -669,7 +669,12 @@ fn main() -> ExitCode {
             let target = sub_m
                 .remove_one::<TargetSpec>("target")
                 .unwrap_or_else(|| TargetSpec::from_preset("rtx5090").expect("rtx5090 preset"));
-            let kernel = sub_m.remove_one::<String>("kernel");
+            let kernel_list: Vec<String> = sub_m
+                .remove_many::<String>("kernel")
+                .map_or_else(Vec::new, Iterator::collect);
+            let kernel = (!kernel_list.is_empty()).then(|| kernel_list.join(","));
+            let no_cache = sub_m.get_flag("no_cache");
+            let jobs = sub_m.remove_one::<usize>("jobs");
             let mut includes: Vec<PathBuf> = sub_m
                 .remove_many::<PathBuf>("include")
                 .map_or_else(Vec::new, Iterator::collect);
@@ -772,6 +777,8 @@ fn main() -> ExitCode {
                         &includes,
                         &policy,
                         audit_config.as_ref(),
+                        no_cache,
+                        jobs,
                         verbose,
                         json,
                     )
@@ -954,6 +961,10 @@ fn main() -> ExitCode {
             let suite = sub_m
                 .remove_one::<String>("suite")
                 .unwrap_or_else(|| "all".to_owned());
+            let kernel_list: Vec<String> = sub_m
+                .remove_many::<String>("kernel")
+                .map_or_else(Vec::new, Iterator::collect);
+            let kernel_filter = (!kernel_list.is_empty()).then(|| kernel_list.join(","));
             let stress = sub_m.get_flag("stress");
             let sanitize = sub_m.get_flag("sanitize");
             let guard_bytes = sub_m.remove_one::<usize>("guard_bytes").unwrap_or(4096);
@@ -969,6 +980,7 @@ fn main() -> ExitCode {
             run_verify(
                 &target,
                 &suite,
+                kernel_filter,
                 stress,
                 sanitize,
                 guard_bytes,
@@ -1582,6 +1594,8 @@ kernel demo_tunable {
                 &[],
                 &base_policy,
                 None,
+                true,
+                None,
                 false,
                 true,
             )
@@ -1597,6 +1611,8 @@ kernel demo_tunable {
             &[],
             &base_policy,
             Some(&cfg),
+            true,
+            None,
             false,
             true,
         )

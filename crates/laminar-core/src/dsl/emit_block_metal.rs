@@ -38,13 +38,13 @@ pub fn emit_block_kernel_metal(out: &mut String, kernel: &BlockKernel) -> [u32; 
                 let mty = arg.encoding.metal_storage_type();
                 sig_parts.push(format!(
                     "device {const_q}{mty}* {} [[buffer({buf_idx})]]",
-                    arg.name
+                    metal_safe_ident(&arg.name)
                 ));
                 buf_idx += 1;
             }
             KernelAbiParam::Scalar(s) => {
                 let mty = metal_abi_scalar_type(s.encoding);
-                scalar_fields.push(format!("    {mty} {};", s.name));
+                scalar_fields.push(format!("    {mty} {};", metal_safe_ident(&s.name)));
                 scalar_names.insert(s.name.clone());
                 var_types.insert(s.name.clone(), ScalarType::from_quant_encoding(s.encoding));
             }
@@ -84,11 +84,8 @@ pub fn emit_block_kernel_metal(out: &mut String, kernel: &BlockKernel) -> [u32; 
 
     for alloc in &kernel.shared_allocs {
         let mty = metal_scalar_type(alloc.elem_ty);
-        let _ = writeln!(
-            out,
-            "    threadgroup {mty} {}[{}];",
-            alloc.name, alloc.count
-        );
+        let sname = metal_safe_ident(&alloc.name);
+        let _ = writeln!(out, "    threadgroup {mty} {sname}[{}];", alloc.count);
     }
 
     let mut ctx = MetalPrinter {
@@ -122,23 +119,27 @@ impl MetalPrinter {
                         self.var_types.insert(name.clone(), *st);
                     }
                     let mty = metal_block_type(*ty);
+                    let sname = metal_safe_ident(name);
                     let rhs = self.emit_expr(expr);
-                    let _ = writeln!(out, "{pad}{mty} {name} = {rhs};");
+                    let _ = writeln!(out, "{pad}{mty} {sname} = {rhs};");
                 }
                 BlockStmt::LocalArray { name, elem_ty, len } => {
                     let mty = metal_scalar_type(*elem_ty);
-                    let _ = writeln!(out, "{pad}{mty} {name}[{len}];");
+                    let sname = metal_safe_ident(name);
+                    let _ = writeln!(out, "{pad}{mty} {sname}[{len}];");
                 }
                 BlockStmt::Assign { name, expr } => {
+                    let sname = metal_safe_ident(name);
                     let rhs = self.emit_expr(expr);
-                    let _ = writeln!(out, "{pad}{name} = {rhs};");
+                    let _ = writeln!(out, "{pad}{sname} = {rhs};");
                 }
                 BlockStmt::Store {
                     buf, index, value, ..
                 } => {
+                    let sbuf = metal_safe_ident(buf);
                     let idx = self.emit_expr(index);
                     let val = self.emit_expr(value);
-                    let _ = writeln!(out, "{pad}{buf}[{idx}] = {val};");
+                    let _ = writeln!(out, "{pad}{sbuf}[{idx}] = {val};");
                 }
                 BlockStmt::VecStore(vs) => {
                     self.emit_vec_store(out, vs, &pad);
@@ -172,6 +173,7 @@ impl MetalPrinter {
                 } => {
                     self.var_types.insert(var.clone(), *ty);
                     let mty = metal_scalar_type(*ty);
+                    let svar = metal_safe_ident(var);
                     let s = self.emit_expr(start);
                     let e = self.emit_expr(end);
                     match step {
@@ -179,13 +181,13 @@ impl MetalPrinter {
                             let st_s = self.emit_expr(st);
                             let _ = writeln!(
                                 out,
-                                "{pad}for ({mty} {var} = {s}; {var} < {e}; {var} += {st_s}) {{"
+                                "{pad}for ({mty} {svar} = {s}; {svar} < {e}; {svar} += {st_s}) {{"
                             );
                         }
                         ForStep::Shr(shift) => {
                             let _ = writeln!(
                                 out,
-                                "{pad}for ({mty} {var} = {s}; {var} > {e}; {var} >>= {shift}u) {{"
+                                "{pad}for ({mty} {svar} = {s}; {svar} > {e}; {svar} >>= {shift}u) {{"
                             );
                         }
                     }
@@ -223,6 +225,7 @@ impl MetalPrinter {
                 } => {
                     self.var_types.insert(var.clone(), *ty);
                     let mty = metal_scalar_type(*ty);
+                    let svar = metal_safe_ident(var);
                     let s = self.emit_expr(start);
                     let e = self.emit_expr(end);
                     match step {
@@ -230,13 +233,13 @@ impl MetalPrinter {
                             let st_s = self.emit_expr(st);
                             let _ = writeln!(
                                 out,
-                                "{pad}for ({mty} {var} = {s}; {var} < {e}; {var} += {st_s}) {{"
+                                "{pad}for ({mty} {svar} = {s}; {svar} < {e}; {svar} += {st_s}) {{"
                             );
                         }
                         ForStep::Shr(shift) => {
                             let _ = writeln!(
                                 out,
-                                "{pad}for ({mty} {var} = {s}; {var} > {e}; {var} >>= {shift}u) {{"
+                                "{pad}for ({mty} {svar} = {s}; {svar} > {e}; {svar} >>= {shift}u) {{"
                             );
                         }
                     }
@@ -255,6 +258,8 @@ impl MetalPrinter {
                     trailing_barrier,
                 } => {
                     self.var_types.insert(dst.clone(), ScalarType::F32);
+                    let sdst = metal_safe_ident(dst);
+                    let sscr = metal_safe_ident(scratch);
                     let val = self.emit_expr(value);
                     let rid = self.reduce_id;
                     self.reduce_id += 1;
@@ -271,17 +276,17 @@ impl MetalPrinter {
                     };
                     let comb = match op {
                         BlockReduceOp::Sum => {
-                            format!("_rtot_{rid} += {scratch}[_rsg_{rid}]")
+                            format!("_rtot_{rid} += {sscr}[_rsg_{rid}]")
                         }
                         BlockReduceOp::Max => {
-                            format!("_rtot_{rid} = max(_rtot_{rid}, {scratch}[_rsg_{rid}])")
+                            format!("_rtot_{rid} = max(_rtot_{rid}, {sscr}[_rsg_{rid}])")
                         }
                         BlockReduceOp::Min => {
-                            format!("_rtot_{rid} = min(_rtot_{rid}, {scratch}[_rsg_{rid}])")
+                            format!("_rtot_{rid} = min(_rtot_{rid}, {sscr}[_rsg_{rid}])")
                         }
                     };
                     let _ = writeln!(out, "{pad}float _rv_{rid} = {simd_fn}({val});");
-                    let _ = writeln!(out, "{pad}if (lane == 0u) {scratch}[sg] = _rv_{rid};");
+                    let _ = writeln!(out, "{pad}if (lane == 0u) {sscr}[sg] = _rv_{rid};");
                     let _ = writeln!(out, "{pad}threadgroup_barrier(mem_flags::mem_threadgroup);");
                     let _ = writeln!(out, "{pad}if (tid == 0u) {{");
                     let _ = writeln!(out, "{pad}    float _rtot_{rid} = {init_lit};");
@@ -289,10 +294,10 @@ impl MetalPrinter {
                         out,
                         "{pad}    for (uint _rsg_{rid} = 0u; _rsg_{rid} < {sgs}u; ++_rsg_{rid}) {comb};"
                     );
-                    let _ = writeln!(out, "{pad}    {scratch}[0] = _rtot_{rid};");
+                    let _ = writeln!(out, "{pad}    {sscr}[0] = _rtot_{rid};");
                     let _ = writeln!(out, "{pad}}}");
                     let _ = writeln!(out, "{pad}threadgroup_barrier(mem_flags::mem_threadgroup);");
-                    let _ = writeln!(out, "{pad}float {dst} = {scratch}[0];");
+                    let _ = writeln!(out, "{pad}float {sdst} = {sscr}[0];");
                     if *trailing_barrier {
                         let _ =
                             writeln!(out, "{pad}threadgroup_barrier(mem_flags::mem_threadgroup);");
@@ -305,9 +310,11 @@ impl MetalPrinter {
                     src_index,
                     ..
                 }) => {
+                    let sd = metal_safe_ident(dst_shared);
+                    let sg = metal_safe_ident(src_global);
                     let di = self.emit_expr(dst_index);
                     let si = self.emit_expr(src_index);
-                    let _ = writeln!(out, "{pad}{dst_shared}[{di}] = {src_global}[{si}];");
+                    let _ = writeln!(out, "{pad}{sd}[{di}] = {sg}[{si}];");
                 }
                 BlockStmt::AsyncCopy(AsyncCopyOp::CommitGroup | AsyncCopyOp::WaitGroup { .. })
                 | BlockStmt::Pdl(PdlOp::Wait | PdlOp::Trigger) => {}
@@ -358,23 +365,27 @@ impl MetalPrinter {
                         self.var_types.insert(name.clone(), *st);
                     }
                     let mty = metal_block_type(*ty);
+                    let sname = metal_safe_ident(name);
                     let rhs = self.emit_expr(expr);
-                    let _ = writeln!(out, "{pad}{mty} {name} = {rhs};");
+                    let _ = writeln!(out, "{pad}{mty} {sname} = {rhs};");
                 }
                 LaneStmt::LocalArray { name, elem_ty, len } => {
                     let mty = metal_scalar_type(*elem_ty);
-                    let _ = writeln!(out, "{pad}{mty} {name}[{len}];");
+                    let sname = metal_safe_ident(name);
+                    let _ = writeln!(out, "{pad}{mty} {sname}[{len}];");
                 }
                 LaneStmt::Assign { name, expr } => {
+                    let sname = metal_safe_ident(name);
                     let rhs = self.emit_expr(expr);
-                    let _ = writeln!(out, "{pad}{name} = {rhs};");
+                    let _ = writeln!(out, "{pad}{sname} = {rhs};");
                 }
                 LaneStmt::Store {
                     buf, index, value, ..
                 } => {
+                    let sbuf = metal_safe_ident(buf);
                     let idx = self.emit_expr(index);
                     let val = self.emit_expr(value);
-                    let _ = writeln!(out, "{pad}{buf}[{idx}] = {val};");
+                    let _ = writeln!(out, "{pad}{sbuf}[{idx}] = {val};");
                 }
                 LaneStmt::VecStore(vs) => {
                     self.emit_vec_store(out, vs, &pad);
@@ -404,6 +415,7 @@ impl MetalPrinter {
                 } => {
                     self.var_types.insert(var.clone(), *ty);
                     let mty = metal_scalar_type(*ty);
+                    let svar = metal_safe_ident(var);
                     let s = self.emit_expr(start);
                     let e = self.emit_expr(end);
                     match step {
@@ -411,13 +423,13 @@ impl MetalPrinter {
                             let st_s = self.emit_expr(st);
                             let _ = writeln!(
                                 out,
-                                "{pad}for ({mty} {var} = {s}; {var} < {e}; {var} += {st_s}) {{"
+                                "{pad}for ({mty} {svar} = {s}; {svar} < {e}; {svar} += {st_s}) {{"
                             );
                         }
                         ForStep::Shr(shift) => {
                             let _ = writeln!(
                                 out,
-                                "{pad}for ({mty} {var} = {s}; {var} > {e}; {var} >>= {shift}u) {{"
+                                "{pad}for ({mty} {svar} = {s}; {svar} > {e}; {svar} >>= {shift}u) {{"
                             );
                         }
                     }
@@ -433,12 +445,13 @@ impl MetalPrinter {
 
     fn emit_vec_store(&self, out: &mut String, vs: &VecLoadStore, pad: &str) {
         let vty = metal_vec_type(vs.elem_ty, vs.lanes);
+        let sbuf = metal_safe_ident(&vs.buf);
         let idx = self.emit_expr(&vs.index);
         let val = vs
             .value
             .as_ref()
             .map_or_else(|| "{}".to_owned(), |v| self.emit_expr(v));
-        let _ = writeln!(out, "{pad}*(device {vty}*)(&{}[{idx}]) = {val};", vs.buf);
+        let _ = writeln!(out, "{pad}*(device {vty}*)(&{sbuf}[{idx}]) = {val};");
     }
 
     #[expect(
@@ -456,10 +469,11 @@ impl MetalPrinter {
             BlockExpr::FloatLit(v, _) => format_f32_lit(*v),
             BlockExpr::BoolLit(b) => if *b { "true" } else { "false" }.to_owned(),
             BlockExpr::Var(name) => {
+                let sname = metal_safe_ident(name);
                 if self.scalar_names.contains(name) {
-                    format!("p.{name}")
+                    format!("p.{sname}")
                 } else {
-                    name.clone()
+                    sname
                 }
             }
             BlockExpr::Builtin(b) => match b {
@@ -539,12 +553,14 @@ impl MetalPrinter {
                 self.emit_expr(then_val),
                 self.emit_expr(else_val)
             ),
-            BlockExpr::Load { buf, index, .. } => format!("{buf}[{}]", self.emit_expr(index)),
+            BlockExpr::Load { buf, index, .. } => {
+                format!("{}[{}]", metal_safe_ident(buf), self.emit_expr(index))
+            }
             BlockExpr::VecLoad(vl) => {
                 let vty = metal_vec_type(vl.elem_ty, vl.lanes);
                 format!(
                     "(*(device const {vty}*)(&{}[{}]))",
-                    vl.buf,
+                    metal_safe_ident(&vl.buf),
                     self.emit_expr(&vl.index)
                 )
             }
@@ -583,8 +599,14 @@ impl MetalPrinter {
         let eib = self.emit_expr(&q.elem_in_block);
         let byte_idx = format!("({dbase} + ulong({bi}) * 8ul + ulong(({eib}) >> 1u))");
         let shift = format!("((({eib}) & 1u) << 2u)");
-        let nib = format!("((uint({}[{byte_idx}]) >> {shift}) & 0xFu)", q.data_buf);
-        let sc = format!("::e4m3_to_f32({}[{sbase} + ulong({bi})])", q.scale_buf);
+        let nib = format!(
+            "((uint({}[{byte_idx}]) >> {shift}) & 0xFu)",
+            metal_safe_ident(&q.data_buf)
+        );
+        let sc = format!(
+            "::e4m3_to_f32({}[{sbase} + ulong({bi})])",
+            metal_safe_ident(&q.scale_buf)
+        );
         let full_sc = match &q.outer_scale {
             Some(os) => format!("({sc} * ({}))", self.emit_expr(os)),
             None => sc,
@@ -612,6 +634,16 @@ fn emit_metal_sync(out: &mut String, op: &SyncOp, pad: &str) {
         SyncScope::Cta | SyncScope::Cluster | SyncScope::Device => {
             let _ = writeln!(out, "{pad}threadgroup_barrier({flag});");
         }
+    }
+}
+
+fn metal_safe_ident(name: &str) -> String {
+    match name {
+        "device" | "threadgroup" | "constant" | "kernel" | "half" | "half2" | "half4"
+        | "bfloat" | "bfloat2" | "bfloat4" | "texture" | "sampler" | "thread" | "vertex"
+        | "fragment" | "metal" | "mesh" | "object" | "p" | "tid" | "tgid" | "grid_size"
+        | "tpg_v" | "sg" | "lane" => format!("{name}_v"),
+        other => other.to_owned(),
     }
 }
 

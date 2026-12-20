@@ -34,96 +34,98 @@ pub(super) fn verify_frontier_quant_suite(
     let backend = exec.label().to_owned();
 
     // 37. laminar_topk_f32_i32 (exact radix top-K + lowest-index ties + -inf/NaN + sparse pad)
-    for &(case_name, n_rows, len, score_stride, top_k, index_offset, sparse) in &[
-        (
-            "rows2_len1536_k64_ties_nan",
-            2usize,
-            1536usize,
-            1600usize,
-            64usize,
-            128i32,
-            false,
-        ),
-        (
-            "rows2_sparse_pad_neg1",
-            2usize,
-            48usize,
-            64usize,
-            32usize,
-            0i32,
-            true,
-        ),
-    ] {
-        let mut scores = vec![f32::NEG_INFINITY; n_rows * score_stride];
-        for r in 0..n_rows {
-            for i in 0..len {
-                if sparse {
-                    if i % 4 == 0 {
-                        scores[r * score_stride + i] = ((i as f32) * 0.13 - (r as f32)).sin();
-                    }
-                } else {
-                    let v = if i % 29 == 0 {
-                        f32::NEG_INFINITY
-                    } else if i % 43 == 0 {
-                        f32::NAN
-                    } else if i % 17 == 0 {
-                        // Deliberate boundary ties
-                        2.5_f32
-                    } else if i % 31 == 0 {
-                        -0.0_f32
+    if cfg.matches_kernel("laminar_topk_f32_i32") {
+        for &(case_name, n_rows, len, score_stride, top_k, index_offset, sparse) in &[
+            (
+                "rows2_len1536_k64_ties_nan",
+                2usize,
+                1536usize,
+                1600usize,
+                64usize,
+                128i32,
+                false,
+            ),
+            (
+                "rows2_sparse_pad_neg1",
+                2usize,
+                48usize,
+                64usize,
+                32usize,
+                0i32,
+                true,
+            ),
+        ] {
+            let mut scores = vec![f32::NEG_INFINITY; n_rows * score_stride];
+            for r in 0..n_rows {
+                for i in 0..len {
+                    if sparse {
+                        if i % 4 == 0 {
+                            scores[r * score_stride + i] = ((i as f32) * 0.13 - (r as f32)).sin();
+                        }
                     } else {
-                        let h = ((r * 131 + i * 73 + 17) % 997) as f32;
-                        (h - 500.0_f32) * 0.01_f32
-                    };
-                    scores[r * score_stride + i] = v;
+                        let v = if i % 29 == 0 {
+                            f32::NEG_INFINITY
+                        } else if i % 43 == 0 {
+                            f32::NAN
+                        } else if i % 17 == 0 {
+                            // Deliberate boundary ties
+                            2.5_f32
+                        } else if i % 31 == 0 {
+                            -0.0_f32
+                        } else {
+                            let h = ((r * 131 + i * 73 + 17) % 997) as f32;
+                            (h - 500.0_f32) * 0.01_f32
+                        };
+                        scores[r * score_stride + i] = v;
+                    }
                 }
             }
+            let expected_i32 =
+                ref_topk_f32_i32(&scores, n_rows, len, score_stride, top_k, index_offset);
+            let expected_u32_f64: Vec<f64> = expected_i32
+                .iter()
+                .map(|&v| f64::from(v.cast_unsigned()))
+                .collect();
+            let bufs = vec![
+                GuardedBufArg::input_f32(&scores),
+                GuardedBufArg::output_u32(n_rows * top_k),
+            ];
+            let steps = vec![DispatchStep {
+                symbol: "laminar_topk_f32_i32",
+                buf_indices: vec![0, 1],
+                scalars: vec![
+                    ScalarArg::U32(n_rows as u32),
+                    ScalarArg::U32(len as u32),
+                    ScalarArg::U32(score_stride as u32),
+                    ScalarArg::U32(top_k as u32),
+                    ScalarArg::U32(index_offset.cast_unsigned()),
+                ],
+                grid: [n_rows as u32, 1, 1],
+                block: [256, 1, 1],
+            }];
+            let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+            results.push(evaluate_output_contract(
+                "laminar_topk_f32_i32",
+                case_name,
+                VerifyInputSuite::PartialTileAndRingWrap,
+                &backend,
+                OutputElemFormat::U32,
+                &expected_u32_f64,
+                &out.run1[1],
+                &out.run2[1],
+                out.guard_corrupted,
+                &VerifyContract {
+                    max_abs_err: 0.0,
+                    max_rel_l2_err: 0.0,
+                    guard_canary_bytes: guard,
+                    ..VerifyContract::default()
+                },
+            ));
         }
-        let expected_i32 =
-            ref_topk_f32_i32(&scores, n_rows, len, score_stride, top_k, index_offset);
-        let expected_u32_f64: Vec<f64> = expected_i32
-            .iter()
-            .map(|&v| f64::from(v.cast_unsigned()))
-            .collect();
-        let bufs = vec![
-            GuardedBufArg::input_f32(&scores),
-            GuardedBufArg::output_u32(n_rows * top_k),
-        ];
-        let steps = vec![DispatchStep {
-            symbol: "laminar_topk_f32_i32",
-            buf_indices: vec![0, 1],
-            scalars: vec![
-                ScalarArg::U32(n_rows as u32),
-                ScalarArg::U32(len as u32),
-                ScalarArg::U32(score_stride as u32),
-                ScalarArg::U32(top_k as u32),
-                ScalarArg::U32(index_offset.cast_unsigned()),
-            ],
-            grid: [n_rows as u32, 1, 1],
-            block: [256, 1, 1],
-        }];
-        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
-        results.push(evaluate_output_contract(
-            "laminar_topk_f32_i32",
-            case_name,
-            VerifyInputSuite::PartialTileAndRingWrap,
-            &backend,
-            OutputElemFormat::U32,
-            &expected_u32_f64,
-            &out.run1[1],
-            &out.run2[1],
-            out.guard_corrupted,
-            &VerifyContract {
-                max_abs_err: 0.0,
-                max_rel_l2_err: 0.0,
-                guard_canary_bytes: guard,
-                ..VerifyContract::default()
-            },
-        ));
     }
 
     // 38. laminar_sparse_kv_attn_sink_nvfp4 (shared packed NVFP4 KV + attention sink + -1 sentinel)
-    {
+    if cfg.matches_kernel("laminar_sparse_kv_attn_sink_nvfp4") {
         let (n_tokens, n_heads, head_dim, kv_len, max_k) =
             (2usize, 4usize, 512usize, 12usize, 6usize);
         let q = synth_bf16(
@@ -196,7 +198,7 @@ pub(super) fn verify_frontier_quant_suite(
     }
 
     // 39. laminar_quant_pack_nvfp4_b16_bf16 (block-16 E2M1 + E4M3 with 6*2^-9 floor)
-    {
+    if cfg.matches_kernel("laminar_quant_pack_nvfp4_b16_bf16") {
         let (n_rows, dim) = (4usize, 512usize);
         let mut src = synth_bf16(n_rows * dim, TestInputSuite::NormalRandom, 6215);
         // Zero out one block to verify the 6*2^-9 amax floor cleanly.
@@ -267,86 +269,88 @@ pub(super) fn verify_frontier_quant_suite(
     }
 
     // 40. laminar_gemv_int8_rowwise_f32 (16-aligned T_TILE=4 + softcap AND unaligned tail)
-    for &(case_name, m, n, k, out_mul, softcap) in &[
-        ("m1_n37_k1040", 1usize, 37usize, 1040usize, 1.0_f32, 0.0_f32),
-        (
-            "m6_n32_k256_softcap",
-            6usize,
-            32usize,
-            256usize,
-            0.5_f32,
-            30.0_f32,
-        ),
-        (
-            "m2_n17_k130_tail",
-            2usize,
-            17usize,
-            130usize,
-            1.0_f32,
-            0.0_f32,
-        ),
-    ] {
-        let x = synth_bf16(m * k, TestInputSuite::NormalRandom, 6220 + k as u64);
-        let weights_i8: Vec<i8> = (0..n * k)
-            .map(|i| {
-                let raw = ((i.wrapping_mul(37).wrapping_add(11)) % 255) as u8;
-                i8::try_from(i16::from(raw) - 127).unwrap_or(0)
-            })
+    if cfg.matches_kernel("laminar_gemv_int8_rowwise_f32") {
+        for &(case_name, m, n, k, out_mul, softcap) in &[
+            ("m1_n37_k1040", 1usize, 37usize, 1040usize, 1.0_f32, 0.0_f32),
+            (
+                "m6_n32_k256_softcap",
+                6usize,
+                32usize,
+                256usize,
+                0.5_f32,
+                30.0_f32,
+            ),
+            (
+                "m2_n17_k130_tail",
+                2usize,
+                17usize,
+                130usize,
+                1.0_f32,
+                0.0_f32,
+            ),
+        ] {
+            let x = synth_bf16(m * k, TestInputSuite::NormalRandom, 6220 + k as u64);
+            let weights_i8: Vec<i8> = (0..n * k)
+                .map(|i| {
+                    let raw = ((i.wrapping_mul(37).wrapping_add(11)) % 255) as u8;
+                    i8::try_from(i16::from(raw) - 127).unwrap_or(0)
+                })
+                .collect();
+            let weights_bytes: Vec<u8> = weights_i8.iter().map(|&v| v.cast_unsigned()).collect();
+            let w_scale: Vec<f32> = (0..n)
+                .map(|i| 0.008_f32 + 0.003_f32 * ((i % 7) as f32))
+                .collect();
+            let expected: Vec<f64> = ref_gemv_int8_rowwise_f32(
+                &x,
+                &weights_i8,
+                &w_scale,
+                m,
+                n,
+                k,
+                f64::from(out_mul),
+                f64::from(softcap),
+            )
+            .into_iter()
+            .map(f64::from)
             .collect();
-        let weights_bytes: Vec<u8> = weights_i8.iter().map(|&v| v.cast_unsigned()).collect();
-        let w_scale: Vec<f32> = (0..n)
-            .map(|i| 0.008_f32 + 0.003_f32 * ((i % 7) as f32))
-            .collect();
-        let expected: Vec<f64> = ref_gemv_int8_rowwise_f32(
-            &x,
-            &weights_i8,
-            &w_scale,
-            m,
-            n,
-            k,
-            f64::from(out_mul),
-            f64::from(softcap),
-        )
-        .into_iter()
-        .map(f64::from)
-        .collect();
-        let bufs = vec![
-            GuardedBufArg::input_bf16(&x),
-            GuardedBufArg::input_u8(weights_bytes),
-            GuardedBufArg::input_f32(&w_scale),
-            GuardedBufArg::output_f32(m * n),
-        ];
-        let steps = vec![DispatchStep {
-            symbol: "laminar_gemv_int8_rowwise_f32",
-            buf_indices: vec![0, 1, 2, 3],
-            scalars: vec![
-                ScalarArg::U32(m as u32),
-                ScalarArg::U32(n as u32),
-                ScalarArg::U32(k as u32),
-                ScalarArg::F32(out_mul),
-                ScalarArg::F32(softcap),
-            ],
-            grid: [(n as u32).div_ceil(4), (m as u32).div_ceil(4), 1],
-            block: [128, 1, 1],
-        }];
-        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
-        results.push(evaluate_output_contract(
-            "laminar_gemv_int8_rowwise_f32",
-            case_name,
-            VerifyInputSuite::PartialTileAndRingWrap,
-            &backend,
-            OutputElemFormat::F32,
-            &expected,
-            &out.run1[3],
-            &out.run2[3],
-            out.guard_corrupted,
-            &VerifyContract {
-                max_abs_err: 2e-3,
-                max_rel_l2_err: 1e-3,
-                guard_canary_bytes: guard,
-                ..VerifyContract::default()
-            },
-        ));
+            let bufs = vec![
+                GuardedBufArg::input_bf16(&x),
+                GuardedBufArg::input_u8(weights_bytes),
+                GuardedBufArg::input_f32(&w_scale),
+                GuardedBufArg::output_f32(m * n),
+            ];
+            let steps = vec![DispatchStep {
+                symbol: "laminar_gemv_int8_rowwise_f32",
+                buf_indices: vec![0, 1, 2, 3],
+                scalars: vec![
+                    ScalarArg::U32(m as u32),
+                    ScalarArg::U32(n as u32),
+                    ScalarArg::U32(k as u32),
+                    ScalarArg::F32(out_mul),
+                    ScalarArg::F32(softcap),
+                ],
+                grid: [(n as u32).div_ceil(4), (m as u32).div_ceil(4), 1],
+                block: [128, 1, 1],
+            }];
+            let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+            results.push(evaluate_output_contract(
+                "laminar_gemv_int8_rowwise_f32",
+                case_name,
+                VerifyInputSuite::PartialTileAndRingWrap,
+                &backend,
+                OutputElemFormat::F32,
+                &expected,
+                &out.run1[3],
+                &out.run2[3],
+                out.guard_corrupted,
+                &VerifyContract {
+                    max_abs_err: 2e-3,
+                    max_rel_l2_err: 1e-3,
+                    guard_canary_bytes: guard,
+                    ..VerifyContract::default()
+                },
+            ));
+        }
     }
 
     let build_synth_absvq4d256_cb = || -> Vec<u8> { ABSVQ_4D256_CB.to_vec() };
@@ -370,7 +374,7 @@ pub(super) fn verify_frontier_quant_suite(
     };
 
     // 41. laminar_quant_nvfp4_to_absvq4d256 (H_256 FWHT + GRID=9, CD=2 + SQNR > 16 dB)
-    {
+    if cfg.matches_kernel("laminar_quant_nvfp4_to_absvq4d256") {
         let (rows, k, rows_per_expert, group_shift) = (8usize, 512usize, 4usize, 7usize);
         let n_chunks = k / 256;
         let row_scales = k >> group_shift;
@@ -498,7 +502,7 @@ pub(super) fn verify_frontier_quant_suite(
     }
 
     // 42. laminar_quant_nvfp4_to_absvq4096 (H_256 FWHT + GRID=9, CD=2 + SQNR > 13 dB)
-    {
+    if cfg.matches_kernel("laminar_quant_nvfp4_to_absvq4096") {
         let (rows, k, rows_per_expert, group_shift) = (2usize, 512usize, 1usize, 7usize);
         let n_chunks = k / 256;
         let row_scales = k >> group_shift;
@@ -604,7 +608,7 @@ pub(super) fn verify_frontier_quant_suite(
     }
 
     // 43. laminar_quant_nvfp4_to_absvq8d256 (H_256 FWHT + GRID=9, CD=2 + SQNR > 9.5 dB, g256)
-    {
+    if cfg.matches_kernel("laminar_quant_nvfp4_to_absvq8d256") {
         let (rows, k, rows_per_expert, group_shift) = (4usize, 512usize, 2usize, 8usize);
         let n_chunks = k / 256;
         let row_scales = k >> group_shift;
@@ -716,7 +720,7 @@ pub(super) fn verify_frontier_quant_suite(
     }
 
     // 44. laminar_quant_nvfp4_to_absvq8d16 (H_256 FWHT + GRID=9, CD=2 + SQNR > 6.5 dB, g256)
-    {
+    if cfg.matches_kernel("laminar_quant_nvfp4_to_absvq8d16") {
         let (rows, k, rows_per_expert, group_shift) = (4usize, 512usize, 2usize, 8usize);
         let n_chunks = k / 256;
         let row_scales = k >> group_shift;
@@ -886,342 +890,117 @@ pub(super) fn verify_frontier_quant_suite(
         };
 
         // Non-CSR Gate+Up+SwiGLU: unclamped, clamped, multi-burst 9 chunks (2304), 11 chunks (2816) + partial CTA
-        for &(case_name, hidden_dim, inter_dim, group_shift, swiglu_limit) in &[
-            ("h256_g128_unclamped", 256usize, 12usize, 7usize, 0.0_f32),
-            ("h256_g256_clamped7", 256usize, 12usize, 8usize, 7.0_f32),
-            (
-                "h2304_n13_g256_clamped7",
-                2304usize,
-                13usize,
-                8usize,
-                7.0_f32,
-            ),
-            (
-                "h2816_n13_g128_clamped7",
-                2816usize,
-                13usize,
-                7usize,
-                7.0_f32,
-            ),
-        ] {
-            let (num_tokens, num_experts, topk) = (2usize, 4usize, 2usize);
-            let x = synth_bf16(num_tokens * hidden_dim, TestInputSuite::NormalRandom, 7101);
-            let topk_ids = vec![1u32, 3, 2, 0];
-            let (w_gate_q, w_gate_s) = synth_nvfp4_and_encode(
-                num_experts * inter_dim,
-                hidden_dim,
-                inter_dim,
-                group_shift as u32,
-                0xA511_u64.wrapping_add(hidden_dim as u64),
-            );
-            let (w_up_q, w_up_s) = synth_nvfp4_and_encode(
-                num_experts * inter_dim,
-                hidden_dim,
-                inter_dim,
-                group_shift as u32,
-                0xB723_u64.wrapping_add(hidden_dim as u64),
-            );
-            let expected: Vec<f64> = if is_8d16 {
-                ref_moe_absvq8d16_gate_up_swiglu(
-                    &x,
-                    &topk_ids,
-                    &w_gate_q,
-                    &w_gate_s,
-                    &w_up_q,
-                    &w_up_s,
-                    &cb_u8,
-                    num_tokens,
-                    topk,
+        if cfg.matches_kernel(gu_sym) {
+            for &(case_name, hidden_dim, inter_dim, group_shift, swiglu_limit) in &[
+                ("h256_g128_unclamped", 256usize, 12usize, 7usize, 0.0_f32),
+                ("h256_g256_clamped7", 256usize, 12usize, 8usize, 7.0_f32),
+                (
+                    "h2304_n13_g256_clamped7",
+                    2304usize,
+                    13usize,
+                    8usize,
+                    7.0_f32,
+                ),
+                (
+                    "h2816_n13_g128_clamped7",
+                    2816usize,
+                    13usize,
+                    7usize,
+                    7.0_f32,
+                ),
+            ] {
+                let (num_tokens, num_experts, topk) = (2usize, 4usize, 2usize);
+                let x = synth_bf16(num_tokens * hidden_dim, TestInputSuite::NormalRandom, 7101);
+                let topk_ids = vec![1u32, 3, 2, 0];
+                let (w_gate_q, w_gate_s) = synth_nvfp4_and_encode(
+                    num_experts * inter_dim,
                     hidden_dim,
                     inter_dim,
-                    group_shift,
-                    f64::from(swiglu_limit),
-                )
-            } else {
-                ref_moe_absvq8d256_gate_up_swiglu(
-                    &x,
-                    &topk_ids,
-                    &w_gate_q,
-                    &w_gate_s,
-                    &w_up_q,
-                    &w_up_s,
-                    &cb_u8,
-                    num_tokens,
-                    topk,
+                    group_shift as u32,
+                    0xA511_u64.wrapping_add(hidden_dim as u64),
+                );
+                let (w_up_q, w_up_s) = synth_nvfp4_and_encode(
+                    num_experts * inter_dim,
                     hidden_dim,
                     inter_dim,
-                    group_shift,
-                    f64::from(swiglu_limit),
-                )
-            }
-            .into_iter()
-            .map(bf16_to_f64)
-            .collect();
-            let bufs = vec![
-                GuardedBufArg::input_bf16(&x),
-                GuardedBufArg::input_u32(&topk_ids),
-                GuardedBufArg::input_u8(w_gate_q),
-                GuardedBufArg::input_u8(u16_to_bytes(&w_gate_s)),
-                GuardedBufArg::input_u8(w_up_q),
-                GuardedBufArg::input_u8(u16_to_bytes(&w_up_s)),
-                GuardedBufArg::input_u8(cb_u8.clone()),
-                GuardedBufArg::output_bf16(num_tokens * topk * inter_dim),
-            ];
-            let steps = vec![DispatchStep {
-                symbol: gu_sym,
-                buf_indices: vec![0, 1, 2, 3, 4, 5, 6, 7],
-                scalars: vec![
-                    ScalarArg::U32(num_tokens as u32),
-                    ScalarArg::U32(topk as u32),
-                    ScalarArg::U32(hidden_dim as u32),
-                    ScalarArg::U32(inter_dim as u32),
-                    ScalarArg::U32(group_shift as u32),
-                    ScalarArg::F32(swiglu_limit),
-                ],
-                grid: [
-                    (inter_dim as u32).div_ceil(4),
-                    topk as u32,
-                    num_tokens as u32,
-                ],
-                block: [128, 1, 1],
-            }];
-            let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
-            results.push(evaluate_output_contract(
-                gu_sym,
-                case_name,
-                VerifyInputSuite::NormalRandom,
-                &backend,
-                OutputElemFormat::Bf16,
-                &expected,
-                &out.run1[7],
-                &out.run2[7],
-                out.guard_corrupted,
-                &VerifyContract {
-                    max_abs_err: 0.25,
-                    max_rel_l2_err: 1.5e-2,
-                    guard_canary_bytes: guard,
-                    ..VerifyContract::default()
-                },
-            ));
-        }
-
-        // Non-CSR W2+Combine: 1-chunk, 9-chunk (<=12 SMEM cache), 13-chunk (>12 streaming fallback)
-        for &(case_name, latent_dim, hidden_dim, group_shift) in &[
-            ("h256_d12_g128", 12usize, 256usize, 7usize),
-            ("h2304_d13_g256", 13usize, 2304usize, 8usize),
-            ("h3328_d13_g256", 13usize, 3328usize, 8usize),
-        ] {
-            let (num_tokens, num_experts, topk) = (2usize, 4usize, 2usize);
-            let eh = synth_bf16(
-                num_tokens * topk * hidden_dim,
-                TestInputSuite::NormalRandom,
-                7105,
-            );
-            let topk_ids = vec![2u32, 0, 3, 1];
-            let topk_weights = vec![0.6_f32, 0.4, 0.35, 0.65];
-            let (w2_q, w2_s) = synth_nvfp4_and_encode(
-                num_experts * latent_dim,
-                hidden_dim,
-                latent_dim,
-                group_shift as u32,
-                0xC937_u64.wrapping_add(hidden_dim as u64),
-            );
-            let expected: Vec<f64> = if is_8d16 {
-                ref_moe_absvq8d16_w2_combine(
-                    &eh,
-                    &topk_ids,
-                    &topk_weights,
-                    &w2_q,
-                    &w2_s,
-                    &cb_u8,
-                    num_tokens,
-                    topk,
-                    latent_dim,
-                    hidden_dim,
-                    group_shift,
-                )
-            } else {
-                ref_moe_absvq8d256_w2_combine(
-                    &eh,
-                    &topk_ids,
-                    &topk_weights,
-                    &w2_q,
-                    &w2_s,
-                    &cb_u8,
-                    num_tokens,
-                    topk,
-                    latent_dim,
-                    hidden_dim,
-                    group_shift,
-                )
-            }
-            .into_iter()
-            .map(bf16_to_f64)
-            .collect();
-            let bufs = vec![
-                GuardedBufArg::input_bf16(&eh),
-                GuardedBufArg::input_u32(&topk_ids),
-                GuardedBufArg::input_f32(&topk_weights),
-                GuardedBufArg::input_u8(w2_q),
-                GuardedBufArg::input_u8(u16_to_bytes(&w2_s)),
-                GuardedBufArg::input_u8(cb_u8.clone()),
-                GuardedBufArg::output_bf16(num_tokens * latent_dim),
-            ];
-            let steps = vec![DispatchStep {
-                symbol: w2_sym,
-                buf_indices: vec![0, 1, 2, 3, 4, 5, 6],
-                scalars: vec![
-                    ScalarArg::U32(num_tokens as u32),
-                    ScalarArg::U32(topk as u32),
-                    ScalarArg::U32(latent_dim as u32),
-                    ScalarArg::U32(hidden_dim as u32),
-                    ScalarArg::U32(group_shift as u32),
-                ],
-                grid: [(latent_dim as u32).div_ceil(4), num_tokens as u32, 1],
-                block: [128, 1, 1],
-            }];
-            let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
-            results.push(evaluate_output_contract(
-                w2_sym,
-                case_name,
-                VerifyInputSuite::NormalRandom,
-                &backend,
-                OutputElemFormat::Bf16,
-                &expected,
-                &out.run1[6],
-                &out.run2[6],
-                out.guard_corrupted,
-                &VerifyContract {
-                    max_abs_err: 0.12,
-                    max_rel_l2_err: 1.5e-2,
-                    guard_canary_bytes: guard,
-                    ..VerifyContract::default()
-                },
-            ));
-        }
-
-        // CSR Gate+Up+SwiGLU and W2+Combine (pre_rotated = 0 & 1, 1-chunk & 9-chunk & 13-chunk, partial CTA)
-        for &(dim_tag, hidden_dim, inter_dim, latent_dim, group_shift) in &[
-            ("h256_g128", 256usize, 12usize, 12usize, 7usize),
-            ("h2304_n13_g256", 2304usize, 13usize, 13usize, 8usize),
-            ("h3328_n13_g256", 3328usize, 13usize, 13usize, 8usize),
-        ] {
-            let x = synth_bf16(
-                csr_num_tokens * hidden_dim,
-                TestInputSuite::NormalRandom,
-                7200,
-            );
-            let eh = synth_bf16(
-                csr_num_tokens * csr_topk * hidden_dim,
-                TestInputSuite::NormalRandom,
-                7201,
-            );
-            let (w_gate_q, w_gate_s) = synth_nvfp4_and_encode(
-                csr_num_experts * inter_dim,
-                hidden_dim,
-                inter_dim,
-                group_shift as u32,
-                0xD111_u64.wrapping_add(hidden_dim as u64),
-            );
-            let (w_up_q, w_up_s) = synth_nvfp4_and_encode(
-                csr_num_experts * inter_dim,
-                hidden_dim,
-                inter_dim,
-                group_shift as u32,
-                0xE222_u64.wrapping_add(hidden_dim as u64),
-            );
-            let (w2_q, w2_s) = synth_nvfp4_and_encode(
-                csr_num_experts * latent_dim,
-                hidden_dim,
-                latent_dim,
-                group_shift as u32,
-                0xF333_u64.wrapping_add(hidden_dim as u64),
-            );
-            for &(rot_tag, pre_rot) in &[("csr_rot0", 0u32), ("csr_prerot1", 1u32)] {
-                let case_name = format!("{dim_tag}_{rot_tag}");
-                let expected_gu: Vec<f64> = if is_8d16 {
-                    ref_moe_absvq8d16_gate_up_swiglu_csr(
+                    group_shift as u32,
+                    0xB723_u64.wrapping_add(hidden_dim as u64),
+                );
+                let expected: Vec<f64> = if is_8d16 {
+                    ref_moe_absvq8d16_gate_up_swiglu(
                         &x,
-                        &csr_ue,
-                        &csr_off,
-                        &csr_sts,
-                        csr_nu as usize,
+                        &topk_ids,
                         &w_gate_q,
                         &w_gate_s,
                         &w_up_q,
                         &w_up_s,
                         &cb_u8,
-                        csr_num_tokens,
-                        csr_topk,
+                        num_tokens,
+                        topk,
                         hidden_dim,
                         inter_dim,
-                        group_shift as u32,
-                        7.0_f32,
-                        pre_rot != 0,
+                        group_shift,
+                        f64::from(swiglu_limit),
                     )
                 } else {
-                    ref_moe_absvq8d256_gate_up_swiglu_csr(
+                    ref_moe_absvq8d256_gate_up_swiglu(
                         &x,
-                        &csr_ue,
-                        &csr_off,
-                        &csr_sts,
-                        csr_nu as usize,
+                        &topk_ids,
                         &w_gate_q,
                         &w_gate_s,
                         &w_up_q,
                         &w_up_s,
                         &cb_u8,
-                        csr_num_tokens,
-                        csr_topk,
+                        num_tokens,
+                        topk,
                         hidden_dim,
                         inter_dim,
-                        group_shift as u32,
-                        7.0_f32,
-                        pre_rot != 0,
+                        group_shift,
+                        f64::from(swiglu_limit),
                     )
                 }
                 .into_iter()
                 .map(bf16_to_f64)
                 .collect();
-                let bufs_gu = vec![
+                let bufs = vec![
                     GuardedBufArg::input_bf16(&x),
-                    GuardedBufArg::input_u32(&csr_ue),
-                    GuardedBufArg::input_u32(&csr_off),
-                    GuardedBufArg::input_u32(&csr_sts),
-                    GuardedBufArg::input_u32(&csr_nu_vec),
-                    GuardedBufArg::input_u8(w_gate_q.clone()),
+                    GuardedBufArg::input_u32(&topk_ids),
+                    GuardedBufArg::input_u8(w_gate_q),
                     GuardedBufArg::input_u8(u16_to_bytes(&w_gate_s)),
-                    GuardedBufArg::input_u8(w_up_q.clone()),
+                    GuardedBufArg::input_u8(w_up_q),
                     GuardedBufArg::input_u8(u16_to_bytes(&w_up_s)),
                     GuardedBufArg::input_u8(cb_u8.clone()),
-                    GuardedBufArg::output_bf16(csr_num_tokens * csr_topk * inter_dim),
+                    GuardedBufArg::output_bf16(num_tokens * topk * inter_dim),
                 ];
-                let steps_gu = vec![DispatchStep {
-                    symbol: gu_csr_sym,
-                    buf_indices: vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+                let steps = vec![DispatchStep {
+                    symbol: gu_sym,
+                    buf_indices: vec![0, 1, 2, 3, 4, 5, 6, 7],
                     scalars: vec![
-                        ScalarArg::U32(csr_num_tokens as u32),
-                        ScalarArg::U32(csr_topk as u32),
+                        ScalarArg::U32(num_tokens as u32),
+                        ScalarArg::U32(topk as u32),
                         ScalarArg::U32(hidden_dim as u32),
                         ScalarArg::U32(inter_dim as u32),
                         ScalarArg::U32(group_shift as u32),
-                        ScalarArg::F32(7.0),
-                        ScalarArg::U32(pre_rot),
+                        ScalarArg::F32(swiglu_limit),
                     ],
-                    grid: [(inter_dim as u32).div_ceil(4), csr_max_unique, 1],
+                    grid: [
+                        (inter_dim as u32).div_ceil(4),
+                        topk as u32,
+                        num_tokens as u32,
+                    ],
                     block: [128, 1, 1],
                 }];
-                let out_gu = exec.run_guarded_twice(&bufs_gu, &steps_gu, guard)?;
+                let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
                 results.push(evaluate_output_contract(
-                    gu_csr_sym,
-                    &case_name,
-                    VerifyInputSuite::PartialTileAndRingWrap,
+                    gu_sym,
+                    case_name,
+                    VerifyInputSuite::NormalRandom,
                     &backend,
                     OutputElemFormat::Bf16,
-                    &expected_gu,
-                    &out_gu.run1[10],
-                    &out_gu.run2[10],
-                    out_gu.guard_corrupted,
+                    &expected,
+                    &out.run1[7],
+                    &out.run2[7],
+                    out.guard_corrupted,
                     &VerifyContract {
                         max_abs_err: 0.25,
                         max_rel_l2_err: 1.5e-2,
@@ -1229,88 +1008,96 @@ pub(super) fn verify_frontier_quant_suite(
                         ..VerifyContract::default()
                     },
                 ));
+            }
+        }
 
-                let expected_w2: Vec<f64> = if is_8d16 {
-                    ref_moe_absvq8d16_w2_combine_csr(
+        // Non-CSR W2+Combine: 1-chunk, 9-chunk (<=12 SMEM cache), 13-chunk (>12 streaming fallback)
+        if cfg.matches_kernel(w2_sym) {
+            for &(case_name, latent_dim, hidden_dim, group_shift) in &[
+                ("h256_d12_g128", 12usize, 256usize, 7usize),
+                ("h2304_d13_g256", 13usize, 2304usize, 8usize),
+                ("h3328_d13_g256", 13usize, 3328usize, 8usize),
+            ] {
+                let (num_tokens, num_experts, topk) = (2usize, 4usize, 2usize);
+                let eh = synth_bf16(
+                    num_tokens * topk * hidden_dim,
+                    TestInputSuite::NormalRandom,
+                    7105,
+                );
+                let topk_ids = vec![2u32, 0, 3, 1];
+                let topk_weights = vec![0.6_f32, 0.4, 0.35, 0.65];
+                let (w2_q, w2_s) = synth_nvfp4_and_encode(
+                    num_experts * latent_dim,
+                    hidden_dim,
+                    latent_dim,
+                    group_shift as u32,
+                    0xC937_u64.wrapping_add(hidden_dim as u64),
+                );
+                let expected: Vec<f64> = if is_8d16 {
+                    ref_moe_absvq8d16_w2_combine(
                         &eh,
-                        &csr_weights,
-                        &csr_ue,
-                        &csr_off,
-                        &csr_sts,
-                        csr_nu as usize,
+                        &topk_ids,
+                        &topk_weights,
                         &w2_q,
                         &w2_s,
                         &cb_u8,
-                        csr_num_tokens,
-                        csr_topk,
+                        num_tokens,
+                        topk,
                         latent_dim,
                         hidden_dim,
-                        group_shift as u32,
-                        pre_rot != 0,
+                        group_shift,
                     )
                 } else {
-                    ref_moe_absvq8d256_w2_combine_csr(
+                    ref_moe_absvq8d256_w2_combine(
                         &eh,
-                        &csr_weights,
-                        &csr_ue,
-                        &csr_off,
-                        &csr_sts,
-                        csr_nu as usize,
+                        &topk_ids,
+                        &topk_weights,
                         &w2_q,
                         &w2_s,
                         &cb_u8,
-                        csr_num_tokens,
-                        csr_topk,
+                        num_tokens,
+                        topk,
                         latent_dim,
                         hidden_dim,
-                        group_shift as u32,
-                        pre_rot != 0,
+                        group_shift,
                     )
                 }
                 .into_iter()
                 .map(bf16_to_f64)
                 .collect();
-                let bufs_w2 = vec![
+                let bufs = vec![
                     GuardedBufArg::input_bf16(&eh),
-                    GuardedBufArg::input_f32(&csr_weights),
-                    GuardedBufArg::input_u32(&csr_ue),
-                    GuardedBufArg::input_u32(&csr_off),
-                    GuardedBufArg::input_u32(&csr_sts),
-                    GuardedBufArg::input_u32(&csr_nu_vec),
-                    GuardedBufArg::input_u8(w2_q.clone()),
+                    GuardedBufArg::input_u32(&topk_ids),
+                    GuardedBufArg::input_f32(&topk_weights),
+                    GuardedBufArg::input_u8(w2_q),
                     GuardedBufArg::input_u8(u16_to_bytes(&w2_s)),
                     GuardedBufArg::input_u8(cb_u8.clone()),
-                    GuardedBufArg::output_bf16(csr_num_tokens * latent_dim),
+                    GuardedBufArg::output_bf16(num_tokens * latent_dim),
                 ];
-                let steps_w2 = vec![DispatchStep {
-                    symbol: w2_csr_sym,
-                    buf_indices: vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+                let steps = vec![DispatchStep {
+                    symbol: w2_sym,
+                    buf_indices: vec![0, 1, 2, 3, 4, 5, 6],
                     scalars: vec![
-                        ScalarArg::U32(csr_num_tokens as u32),
-                        ScalarArg::U32(csr_topk as u32),
+                        ScalarArg::U32(num_tokens as u32),
+                        ScalarArg::U32(topk as u32),
                         ScalarArg::U32(latent_dim as u32),
                         ScalarArg::U32(hidden_dim as u32),
                         ScalarArg::U32(group_shift as u32),
-                        ScalarArg::U32(pre_rot),
                     ],
-                    grid: [
-                        (latent_dim as u32).div_ceil(4),
-                        (csr_num_tokens as u32).div_ceil(8),
-                        1,
-                    ],
+                    grid: [(latent_dim as u32).div_ceil(4), num_tokens as u32, 1],
                     block: [128, 1, 1],
                 }];
-                let out_w2 = exec.run_guarded_twice(&bufs_w2, &steps_w2, guard)?;
+                let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
                 results.push(evaluate_output_contract(
-                    w2_csr_sym,
-                    &case_name,
-                    VerifyInputSuite::PartialTileAndRingWrap,
+                    w2_sym,
+                    case_name,
+                    VerifyInputSuite::NormalRandom,
                     &backend,
                     OutputElemFormat::Bf16,
-                    &expected_w2,
-                    &out_w2.run1[9],
-                    &out_w2.run2[9],
-                    out_w2.guard_corrupted,
+                    &expected,
+                    &out.run1[6],
+                    &out.run2[6],
+                    out.guard_corrupted,
                     &VerifyContract {
                         max_abs_err: 0.12,
                         max_rel_l2_err: 1.5e-2,
@@ -1318,6 +1105,233 @@ pub(super) fn verify_frontier_quant_suite(
                         ..VerifyContract::default()
                     },
                 ));
+            }
+        }
+
+        // CSR Gate+Up+SwiGLU and W2+Combine (pre_rotated = 0 & 1, 1-chunk & 9-chunk & 13-chunk, partial CTA)
+        if cfg.matches_kernel(gu_csr_sym) || cfg.matches_kernel(w2_csr_sym) {
+            for &(dim_tag, hidden_dim, inter_dim, latent_dim, group_shift) in &[
+                ("h256_g128", 256usize, 12usize, 12usize, 7usize),
+                ("h2304_n13_g256", 2304usize, 13usize, 13usize, 8usize),
+                ("h3328_n13_g256", 3328usize, 13usize, 13usize, 8usize),
+            ] {
+                let x = synth_bf16(
+                    csr_num_tokens * hidden_dim,
+                    TestInputSuite::NormalRandom,
+                    7200,
+                );
+                let eh = synth_bf16(
+                    csr_num_tokens * csr_topk * hidden_dim,
+                    TestInputSuite::NormalRandom,
+                    7201,
+                );
+                let (w_gate_q, w_gate_s) = synth_nvfp4_and_encode(
+                    csr_num_experts * inter_dim,
+                    hidden_dim,
+                    inter_dim,
+                    group_shift as u32,
+                    0xD111_u64.wrapping_add(hidden_dim as u64),
+                );
+                let (w_up_q, w_up_s) = synth_nvfp4_and_encode(
+                    csr_num_experts * inter_dim,
+                    hidden_dim,
+                    inter_dim,
+                    group_shift as u32,
+                    0xE222_u64.wrapping_add(hidden_dim as u64),
+                );
+                let (w2_q, w2_s) = synth_nvfp4_and_encode(
+                    csr_num_experts * latent_dim,
+                    hidden_dim,
+                    latent_dim,
+                    group_shift as u32,
+                    0xF333_u64.wrapping_add(hidden_dim as u64),
+                );
+                for &(rot_tag, pre_rot) in &[("csr_rot0", 0u32), ("csr_prerot1", 1u32)] {
+                    let case_name = format!("{dim_tag}_{rot_tag}");
+                    if cfg.matches_kernel(gu_csr_sym) {
+                        let expected_gu: Vec<f64> = if is_8d16 {
+                            ref_moe_absvq8d16_gate_up_swiglu_csr(
+                                &x,
+                                &csr_ue,
+                                &csr_off,
+                                &csr_sts,
+                                csr_nu as usize,
+                                &w_gate_q,
+                                &w_gate_s,
+                                &w_up_q,
+                                &w_up_s,
+                                &cb_u8,
+                                csr_num_tokens,
+                                csr_topk,
+                                hidden_dim,
+                                inter_dim,
+                                group_shift as u32,
+                                7.0_f32,
+                                pre_rot != 0,
+                            )
+                        } else {
+                            ref_moe_absvq8d256_gate_up_swiglu_csr(
+                                &x,
+                                &csr_ue,
+                                &csr_off,
+                                &csr_sts,
+                                csr_nu as usize,
+                                &w_gate_q,
+                                &w_gate_s,
+                                &w_up_q,
+                                &w_up_s,
+                                &cb_u8,
+                                csr_num_tokens,
+                                csr_topk,
+                                hidden_dim,
+                                inter_dim,
+                                group_shift as u32,
+                                7.0_f32,
+                                pre_rot != 0,
+                            )
+                        }
+                        .into_iter()
+                        .map(bf16_to_f64)
+                        .collect();
+                        let bufs_gu = vec![
+                            GuardedBufArg::input_bf16(&x),
+                            GuardedBufArg::input_u32(&csr_ue),
+                            GuardedBufArg::input_u32(&csr_off),
+                            GuardedBufArg::input_u32(&csr_sts),
+                            GuardedBufArg::input_u32(&csr_nu_vec),
+                            GuardedBufArg::input_u8(w_gate_q.clone()),
+                            GuardedBufArg::input_u8(u16_to_bytes(&w_gate_s)),
+                            GuardedBufArg::input_u8(w_up_q.clone()),
+                            GuardedBufArg::input_u8(u16_to_bytes(&w_up_s)),
+                            GuardedBufArg::input_u8(cb_u8.clone()),
+                            GuardedBufArg::output_bf16(csr_num_tokens * csr_topk * inter_dim),
+                        ];
+                        let steps_gu = vec![DispatchStep {
+                            symbol: gu_csr_sym,
+                            buf_indices: vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+                            scalars: vec![
+                                ScalarArg::U32(csr_num_tokens as u32),
+                                ScalarArg::U32(csr_topk as u32),
+                                ScalarArg::U32(hidden_dim as u32),
+                                ScalarArg::U32(inter_dim as u32),
+                                ScalarArg::U32(group_shift as u32),
+                                ScalarArg::F32(7.0),
+                                ScalarArg::U32(pre_rot),
+                            ],
+                            grid: [(inter_dim as u32).div_ceil(4), csr_max_unique, 1],
+                            block: [128, 1, 1],
+                        }];
+                        let out_gu = exec.run_guarded_twice(&bufs_gu, &steps_gu, guard)?;
+                        results.push(evaluate_output_contract(
+                            gu_csr_sym,
+                            &case_name,
+                            VerifyInputSuite::PartialTileAndRingWrap,
+                            &backend,
+                            OutputElemFormat::Bf16,
+                            &expected_gu,
+                            &out_gu.run1[10],
+                            &out_gu.run2[10],
+                            out_gu.guard_corrupted,
+                            &VerifyContract {
+                                max_abs_err: 0.25,
+                                max_rel_l2_err: 1.5e-2,
+                                guard_canary_bytes: guard,
+                                ..VerifyContract::default()
+                            },
+                        ));
+                    }
+
+                    if cfg.matches_kernel(w2_csr_sym) {
+                        let expected_w2: Vec<f64> = if is_8d16 {
+                            ref_moe_absvq8d16_w2_combine_csr(
+                                &eh,
+                                &csr_weights,
+                                &csr_ue,
+                                &csr_off,
+                                &csr_sts,
+                                csr_nu as usize,
+                                &w2_q,
+                                &w2_s,
+                                &cb_u8,
+                                csr_num_tokens,
+                                csr_topk,
+                                latent_dim,
+                                hidden_dim,
+                                group_shift as u32,
+                                pre_rot != 0,
+                            )
+                        } else {
+                            ref_moe_absvq8d256_w2_combine_csr(
+                                &eh,
+                                &csr_weights,
+                                &csr_ue,
+                                &csr_off,
+                                &csr_sts,
+                                csr_nu as usize,
+                                &w2_q,
+                                &w2_s,
+                                &cb_u8,
+                                csr_num_tokens,
+                                csr_topk,
+                                latent_dim,
+                                hidden_dim,
+                                group_shift as u32,
+                                pre_rot != 0,
+                            )
+                        }
+                        .into_iter()
+                        .map(bf16_to_f64)
+                        .collect();
+                        let bufs_w2 = vec![
+                            GuardedBufArg::input_bf16(&eh),
+                            GuardedBufArg::input_f32(&csr_weights),
+                            GuardedBufArg::input_u32(&csr_ue),
+                            GuardedBufArg::input_u32(&csr_off),
+                            GuardedBufArg::input_u32(&csr_sts),
+                            GuardedBufArg::input_u32(&csr_nu_vec),
+                            GuardedBufArg::input_u8(w2_q.clone()),
+                            GuardedBufArg::input_u8(u16_to_bytes(&w2_s)),
+                            GuardedBufArg::input_u8(cb_u8.clone()),
+                            GuardedBufArg::output_bf16(csr_num_tokens * latent_dim),
+                        ];
+                        let steps_w2 = vec![DispatchStep {
+                            symbol: w2_csr_sym,
+                            buf_indices: vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+                            scalars: vec![
+                                ScalarArg::U32(csr_num_tokens as u32),
+                                ScalarArg::U32(csr_topk as u32),
+                                ScalarArg::U32(latent_dim as u32),
+                                ScalarArg::U32(hidden_dim as u32),
+                                ScalarArg::U32(group_shift as u32),
+                                ScalarArg::U32(pre_rot),
+                            ],
+                            grid: [
+                                (latent_dim as u32).div_ceil(4),
+                                (csr_num_tokens as u32).div_ceil(8),
+                                1,
+                            ],
+                            block: [128, 1, 1],
+                        }];
+                        let out_w2 = exec.run_guarded_twice(&bufs_w2, &steps_w2, guard)?;
+                        results.push(evaluate_output_contract(
+                            w2_csr_sym,
+                            &case_name,
+                            VerifyInputSuite::PartialTileAndRingWrap,
+                            &backend,
+                            OutputElemFormat::Bf16,
+                            &expected_w2,
+                            &out_w2.run1[9],
+                            &out_w2.run2[9],
+                            out_w2.guard_corrupted,
+                            &VerifyContract {
+                                max_abs_err: 0.12,
+                                max_rel_l2_err: 1.5e-2,
+                                guard_canary_bytes: guard,
+                                ..VerifyContract::default()
+                            },
+                        ));
+                    }
+                }
             }
         }
     }

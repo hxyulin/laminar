@@ -3,6 +3,8 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Instant,
 };
 
 use anyhow::{Context as _, bail, ensure};
@@ -46,8 +48,23 @@ pub(crate) fn audit_command() -> Command {
         .arg(
             Arg::new("kernel")
                 .long("kernel")
-                .value_name("NAME")
-                .help("Filter to a specific kernel name or .cu file stem when auditing a multi-kernel .lam, .cu file, or directory"),
+                .value_name("PATTERN")
+                .action(ArgAction::Append)
+                .help("Filter kernels by exact name, substring, or '*' wildcard (comma-separated or repeatable)"),
+        )
+        .arg(
+            Arg::new("no_cache")
+                .long("no-cache")
+                .action(ArgAction::SetTrue)
+                .help("Bypass the persistent content-addressed audit report cache"),
+        )
+        .arg(
+            Arg::new("jobs")
+                .short('j')
+                .long("jobs")
+                .value_name("N")
+                .value_parser(value_parser!(usize))
+                .help("Maximum parallel worker threads for multi-kernel audits (default: CPU count, capped at 16)"),
         )
         .arg(
             Arg::new("include")
@@ -665,10 +682,10 @@ pub(crate) fn run_audit_lowered(
         } else {
             let mut progs = canonical_core_programs();
             if let Some(wanted) = kernel_filter {
-                progs.retain(|p| p.name == wanted);
+                progs.retain(|p| laminar_core::dsl::kernel_pattern_matches(&p.name, wanted));
                 ensure!(
                     !progs.is_empty(),
-                    "canonical stdlib: kernel `{wanted}` not found"
+                    "canonical stdlib: no kernel matched `{wanted}`"
                 );
             }
             progs
@@ -728,10 +745,13 @@ pub(crate) fn run_audit_lowered(
     Ok(())
 }
 
+type AuditSlot =
+    std::sync::Mutex<Option<anyhow::Result<(String, laminar_runtime::CombinedAuditReport)>>>;
+
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "Direct CLI handler mapping `laminar audit` options onto single-file, directory-scan, and .lam PTX/SASS/ELF auditing."
+    reason = "Direct CLI handler mapping `laminar audit` options onto single-file, directory-scan, and .lam PTX/SASS/ELF auditing with persistent caching and parallel workers."
 )]
 pub(crate) fn run_audit(
     stdlib: &KernelStdlib,
@@ -741,9 +761,27 @@ pub(crate) fn run_audit(
     includes: &[PathBuf],
     base_policy: &laminar_runtime::AuditPolicy,
     audit_config: Option<&laminar_runtime::AuditConfig>,
+    no_cache: bool,
+    jobs: Option<usize>,
     verbose: bool,
     json: bool,
 ) -> anyhow::Result<()> {
+    let started = Instant::now();
+    let max_workers = jobs
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map_or(4, usize::from)
+                .clamp(1, 16)
+        })
+        .max(1);
+    let audit_cache = if no_cache {
+        None
+    } else {
+        Some(laminar_runtime::AuditCache::default_dir()?)
+    };
+    let cache_hits = AtomicUsize::new(0);
+    let cache_misses = AtomicUsize::new(0);
+
     if target.arch == TargetArch::Metal {
         let programs = load_programs_for_inspect(stdlib, spec, kernel_filter)?;
         let cache = laminar_runtime::KernelCache::default_dir()?;
@@ -766,6 +804,12 @@ pub(crate) fn run_audit(
                 }
                 print!("{}", rep.format_report(verbose));
             }
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "\nAudit summary: {} kernel(s) | metal | {:.1} ms",
+                metal_reports.len(),
+                elapsed_ms
+            );
         }
         if any_failed {
             bail!(
@@ -797,12 +841,17 @@ pub(crate) fn run_audit(
             path.display()
         );
         // If `--kernel` matches one or more `.cu` filenames/stems, compile only those files;
-        // otherwise compile all discovered `.cu` files and filter kernels by exact function name.
+        // otherwise compile all discovered `.cu` files and filter kernels by pattern.
         let mut filter_by_kernel_name = kernel_filter;
         if let Some(kf) = kernel_filter {
             let file_matches: Vec<PathBuf> = cu_files
                 .iter()
-                .filter(|p| laminar_runtime::AuditConfig::matches_file(p, kf))
+                .filter(|p| {
+                    laminar_runtime::AuditConfig::matches_file(p, kf)
+                        || p.file_stem()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|stem| laminar_core::dsl::kernel_pattern_matches(stem, kf))
+                })
                 .cloned()
                 .collect();
             if !file_matches.is_empty() {
@@ -818,27 +867,55 @@ pub(crate) fn run_audit(
             dir_includes.push(root_inc);
         }
         let extra_nvcc_flags = audit_config.map_or(&[][..], |cfg| cfg.extra_nvcc_flags.as_slice());
-        for cu_path in &cu_files {
-            let file_policy = policy_for(Some(cu_path));
-            let mut rep = audit_single_cu_file(
-                &cache,
-                cu_path,
-                target,
-                &dir_includes,
-                extra_nvcc_flags,
-                &file_policy,
-            )?;
+
+        let n_files = cu_files.len();
+        let workers = max_workers.min(n_files).max(1);
+        let next_idx = AtomicUsize::new(0);
+        let slot_results: Vec<AuditSlot> =
+            (0..n_files).map(|_| std::sync::Mutex::new(None)).collect();
+
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    loop {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= n_files {
+                            break;
+                        }
+                        let cu_path = &cu_files[idx];
+                        let file_policy = policy_for(Some(cu_path));
+                        let label = cu_path
+                            .strip_prefix(path)
+                            .unwrap_or(cu_path)
+                            .to_string_lossy()
+                            .into_owned();
+                        let res = audit_single_cu_file(
+                            &cache,
+                            cu_path,
+                            target,
+                            &dir_includes,
+                            extra_nvcc_flags,
+                            &file_policy,
+                        )
+                        .map(|rep| (label, rep));
+                        cache_misses.fetch_add(1, Ordering::Relaxed);
+                        *slot_results[idx].lock().expect("slot lock") = Some(res);
+                    }
+                });
+            }
+        });
+
+        for slot in slot_results {
+            let (label, mut rep) = slot
+                .into_inner()
+                .expect("slot unlock")
+                .expect("slot filled")?;
             if let Some(kf) = filter_by_kernel_name {
                 rep = rep.filter_kernel(kf);
                 if rep.kernel_count() == 0 {
                     continue;
                 }
             }
-            let label = cu_path
-                .strip_prefix(path)
-                .unwrap_or(cu_path)
-                .to_string_lossy()
-                .into_owned();
             reports.push((label, rep));
         }
         if let Some(kf) = filter_by_kernel_name {
@@ -865,7 +942,7 @@ pub(crate) fn run_audit(
                     rep = rep.filter_kernel(kf);
                     ensure!(
                         rep.kernel_count() > 0,
-                        "no kernel named `{kf}` found in {}",
+                        "no kernel matching `{kf}` found in {}",
                         path.display()
                     );
                 }
@@ -884,7 +961,7 @@ pub(crate) fn run_audit(
                     rep = rep.filter_kernel(kf);
                     ensure!(
                         rep.kernel_count() > 0,
-                        "no kernel named `{kf}` found in {}",
+                        "no kernel matching `{kf}` found in {}",
                         path.display()
                     );
                 }
@@ -903,11 +980,12 @@ pub(crate) fn run_audit(
                     extra_nvcc_flags,
                     &file_policy,
                 )?;
+                cache_misses.fetch_add(1, Ordering::Relaxed);
                 if let Some(kf) = kernel_filter {
                     rep = rep.filter_kernel(kf);
                     ensure!(
                         rep.kernel_count() > 0,
-                        "no kernel named `{kf}` found in {}",
+                        "no kernel matching `{kf}` found in {}",
                         path.display()
                     );
                 }
@@ -916,36 +994,94 @@ pub(crate) fn run_audit(
             _ => {
                 let programs = load_programs_for_inspect(stdlib, spec, kernel_filter)?;
                 let cache = laminar_runtime::KernelCache::default_dir()?;
-                for prog in &programs {
-                    let adapted = prog.adapted_for(target.arch);
-                    let emitted = adapted.emit(target.arch)?;
-                    let mut policy = policy_for(path.is_file().then_some(path));
-                    policy
-                        .read_only_params
-                        .extend(adapted.read_only_param_names());
-                    let artifacts = laminar_runtime::compile_cuda_jit_pipeline(
-                        &cache,
-                        &emitted.source,
-                        target.arch,
-                        policy
-                            .max_registers
-                            .or(adapted.schedule.occupancy.max_registers),
-                        includes,
-                    )?;
-                    let rep = laminar_runtime::audit_compiled_kernel(
-                        Some(&artifacts.ptx_source),
-                        Some(&artifacts.cubin_path),
-                        Some(&emitted.source),
-                        Some(artifacts.ptxas),
-                        &policy,
+                let extra_nvcc_flags =
+                    audit_config.map_or(&[][..], |cfg| cfg.extra_nvcc_flags.as_slice());
+                let file_path_opt = path.is_file().then_some(path);
+                let n_progs = programs.len();
+                let workers = max_workers.min(n_progs).max(1);
+                let next_idx = AtomicUsize::new(0);
+                let slot_results: Vec<AuditSlot> =
+                    (0..n_progs).map(|_| std::sync::Mutex::new(None)).collect();
+
+                std::thread::scope(|s| {
+                    for _ in 0..workers {
+                        s.spawn(|| {
+                            loop {
+                                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                                if idx >= n_progs {
+                                    break;
+                                }
+                                let prog = &programs[idx];
+                                let res = (|| -> anyhow::Result<(String, laminar_runtime::CombinedAuditReport)> {
+                                    let adapted = prog.adapted_for(target.arch);
+                                    let emitted = adapted.emit(target.arch)?;
+                                    let mut policy = policy_for(file_path_opt);
+                                    policy
+                                        .read_only_params
+                                        .extend(adapted.read_only_param_names());
+                                    let eff_max_regs = policy
+                                        .max_registers
+                                        .or(adapted.schedule.occupancy.max_registers);
+                                    let cache_key = audit_cache.as_ref().map(|_| {
+                                        laminar_runtime::audit_cache_key(
+                                            &emitted.source,
+                                            target.arch,
+                                            &policy,
+                                            eff_max_regs,
+                                            extra_nvcc_flags,
+                                            None,
+                                        )
+                                    });
+                                    if let (Some(ac), Some(key)) = (&audit_cache, &cache_key)
+                                        && let Some(hit) = ac.get(key)
+                                    {
+                                        cache_hits.fetch_add(1, Ordering::Relaxed);
+                                        return Ok((adapted.name, hit));
+                                    }
+                                    cache_misses.fetch_add(1, Ordering::Relaxed);
+                                    let artifacts = laminar_runtime::compile_cuda_jit_pipeline_with_flags(
+                                        &cache,
+                                        &emitted.source,
+                                        target.arch,
+                                        eff_max_regs,
+                                        includes,
+                                        extra_nvcc_flags,
+                                    )?;
+                                    let rep = laminar_runtime::audit_compiled_kernel(
+                                        Some(&artifacts.ptx_source),
+                                        Some(&artifacts.cubin_path),
+                                        Some(&emitted.source),
+                                        Some(artifacts.ptxas),
+                                        &policy,
+                                    );
+                                    if let (Some(ac), Some(key)) = (&audit_cache, &cache_key) {
+                                        let _ = ac.put(key, &rep);
+                                    }
+                                    Ok((adapted.name, rep))
+                                })();
+                                *slot_results[idx].lock().expect("slot lock") = Some(res);
+                            }
+                        });
+                    }
+                });
+
+                for slot in slot_results {
+                    reports.push(
+                        slot.into_inner()
+                            .expect("slot unlock")
+                            .expect("slot filled")?,
                     );
-                    reports.push((adapted.name, rep));
                 }
             }
         }
     }
 
-    let any_failed = reports.iter().any(|(_, r)| !r.passed);
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let hits = cache_hits.load(Ordering::Relaxed);
+    let misses = cache_misses.load(Ordering::Relaxed);
+    let passed_n = reports.iter().filter(|(_, r)| r.passed).count();
+    let failed_n = reports.len() - passed_n;
+    let any_failed = failed_n > 0;
     if json {
         let json_list: Vec<&laminar_runtime::CombinedAuditReport> =
             reports.iter().map(|(_, r)| r).collect();
@@ -958,6 +1094,16 @@ pub(crate) fn run_audit(
             println!("Target: {label} ({})", target.arch);
             print!("{}", rep.format_report(verbose));
         }
+        println!(
+            "\nAudit summary: {}/{} passed ({} failed) | cache: {} hits / {} misses | {:.1} ms (jobs={})",
+            passed_n,
+            reports.len(),
+            failed_n,
+            hits,
+            misses,
+            elapsed_ms,
+            max_workers.min(reports.len().max(1)),
+        );
     }
 
     if any_failed {

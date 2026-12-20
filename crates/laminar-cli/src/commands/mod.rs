@@ -362,8 +362,23 @@ pub(crate) fn load_programs_for_inspect(
     };
 
     if let Some(wanted) = kernel_filter {
-        programs.retain(|p| p.name == wanted || kernel_entry_symbol(p) == wanted);
-        ensure!(!programs.is_empty(), "{spec}: kernel `{wanted}` not found");
+        let exact_mode = !wanted.contains(',') && !wanted.contains('*');
+        let has_exact = exact_mode
+            && programs
+                .iter()
+                .any(|p| p.name == wanted || kernel_entry_symbol(p) == wanted);
+        if has_exact {
+            programs.retain(|p| p.name == wanted || kernel_entry_symbol(p) == wanted);
+        } else {
+            programs.retain(|p| {
+                laminar_core::dsl::kernel_pattern_matches(&p.name, wanted)
+                    || laminar_core::dsl::kernel_pattern_matches(kernel_entry_symbol(p), wanted)
+            });
+        }
+        ensure!(
+            !programs.is_empty(),
+            "{spec}: no kernel matched filter `{wanted}`"
+        );
     }
 
     ensure!(

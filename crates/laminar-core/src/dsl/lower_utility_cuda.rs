@@ -1437,8 +1437,8 @@ pub fn emit_utility_desc_cuda(
                          uint32_t my_idx[9];\n\
                          #pragma unroll\n\
                          for (int g = 0; g < 9; ++g) my_idx[g] = 0u;\n\
-                         for (uint32_t half = 0u; half < 2u; ++half) {{\n\
-                             const uint32_t src_r0 = (half << 4u) + gid;\n\
+                         for (uint32_t half_idx = 0u; half_idx < 2u; ++half_idx) {{\n\
+                             const uint32_t src_r0 = (half_idx << 4u) + gid;\n\
                              const uint32_t src_r1 = src_r0 + 8u;\n\
                              const uint32_t r0_p0 = __shfl_sync(0xffffffffu, my_h01, static_cast<int>(src_r0));\n\
                              const uint32_t r0_p1 = __shfl_sync(0xffffffffu, my_h23, static_cast<int>(src_r0));\n\
@@ -1499,7 +1499,7 @@ pub fn emit_utility_desc_cuda(
                                      bk_r1[g] = max(bk_r1[g], static_cast<int32_t>(__byte_perm(i3_inv, tc23_u, 0x7610u)));\n\
                                  }}\n\
                              }}\n\
-                             const bool in_half = ((lane >> 4u) == half);\n\
+                             const bool in_half = ((lane >> 4u) == half_idx);\n\
                              const int src_gid_lane = static_cast<int>((lane & 7u) << 2u);\n\
                              #pragma unroll\n\
                              for (int g = 0; g < 9; ++g) {{\n\

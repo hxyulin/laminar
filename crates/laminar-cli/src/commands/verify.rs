@@ -29,7 +29,14 @@ pub(crate) fn verify_command() -> Command {
                 .long("suite")
                 .value_name("SUITE")
                 .default_value("all")
-                .help("Canonical kernel family filter (all, norm, gemm, attn, moe, dflash)"),
+                .help("Canonical kernel family filter (all, norm, gemm, attn, moe, dflash, mamba, frontier, spatial)"),
+        )
+        .arg(
+            Arg::new("kernel")
+                .long("kernel")
+                .value_name("PATTERN")
+                .action(ArgAction::Append)
+                .help("Filter kernels by exact name, substring, or '*' wildcard (comma-separated or repeatable); compiles & runs only matching kernels"),
         )
         .arg(
             Arg::new("stress")
@@ -186,6 +193,7 @@ fn maybe_reexec_under_sanitizer(target: VerifyTarget) -> anyhow::Result<bool> {
 pub(crate) fn run_verify(
     target_str: &str,
     suite_str: &str,
+    kernel_filter: Option<String>,
     stress: bool,
     sanitize: bool,
     guard_bytes: usize,
@@ -207,6 +215,7 @@ pub(crate) fn run_verify(
     let cfg = VerifyConfig {
         target,
         suite,
+        kernel_filter,
         stress,
         sanitize,
         guard_canary_bytes: guard_bytes.max(64).max(if guard_bytes == 0 {

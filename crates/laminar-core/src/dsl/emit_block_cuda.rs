@@ -38,11 +38,14 @@ pub fn emit_block_kernel_cuda(
                 } else {
                     ""
                 };
-                sig_params.push(format!("{const_q}{c_ty}*{restrict_q} {}", arg.name));
+                sig_params.push(format!(
+                    "{const_q}{c_ty}*{restrict_q} {}",
+                    cuda_safe_ident(&arg.name)
+                ));
             }
             KernelAbiParam::Scalar(s) => {
                 var_types.insert(s.name.clone(), ScalarType::from_quant_encoding(s.encoding));
-                sig_params.push(format!("{} {}", s.c_type(), s.name));
+                sig_params.push(format!("{} {}", s.c_type(), cuda_safe_ident(&s.name)));
             }
         }
     }
@@ -76,7 +79,8 @@ pub fn emit_block_kernel_cuda(
 
     for alloc in &kernel.shared_allocs {
         let ty = cuda_scalar_type(alloc.elem_ty);
-        let _ = writeln!(out, "    __shared__ {ty} {}[{}];", alloc.name, alloc.count);
+        let sname = cuda_safe_ident(&alloc.name);
+        let _ = writeln!(out, "    __shared__ {ty} {sname}[{}];", alloc.count);
     }
 
     let mut ctx = CudaPrinter {
@@ -108,23 +112,27 @@ impl CudaPrinter {
                         self.var_types.insert(name.clone(), *st);
                     }
                     let cty = cuda_block_type(*ty);
+                    let sname = cuda_safe_ident(name);
                     let rhs = self.emit_expr(expr);
-                    let _ = writeln!(out, "{pad}{cty} {name} = {rhs};");
+                    let _ = writeln!(out, "{pad}{cty} {sname} = {rhs};");
                 }
                 BlockStmt::LocalArray { name, elem_ty, len } => {
                     let cty = cuda_scalar_type(*elem_ty);
-                    let _ = writeln!(out, "{pad}{cty} {name}[{len}];");
+                    let sname = cuda_safe_ident(name);
+                    let _ = writeln!(out, "{pad}{cty} {sname}[{len}];");
                 }
                 BlockStmt::Assign { name, expr } => {
+                    let sname = cuda_safe_ident(name);
                     let rhs = self.emit_expr(expr);
-                    let _ = writeln!(out, "{pad}{name} = {rhs};");
+                    let _ = writeln!(out, "{pad}{sname} = {rhs};");
                 }
                 BlockStmt::Store {
                     buf, index, value, ..
                 } => {
+                    let sbuf = cuda_safe_ident(buf);
                     let idx = self.emit_expr(index);
                     let val = self.emit_expr(value);
-                    let _ = writeln!(out, "{pad}{buf}[{idx}] = {val};");
+                    let _ = writeln!(out, "{pad}{sbuf}[{idx}] = {val};");
                 }
                 BlockStmt::VecStore(vs) => {
                     self.emit_vec_store(out, vs, &pad);
@@ -158,6 +166,7 @@ impl CudaPrinter {
                 } => {
                     self.var_types.insert(var.clone(), *ty);
                     let cty = cuda_scalar_type(*ty);
+                    let svar = cuda_safe_ident(var);
                     let s = self.emit_expr(start);
                     let e = self.emit_expr(end);
                     if let Some(u) = unroll {
@@ -172,13 +181,13 @@ impl CudaPrinter {
                             let st_s = self.emit_expr(st);
                             let _ = writeln!(
                                 out,
-                                "{pad}for ({cty} {var} = {s}; {var} < {e}; {var} += {st_s}) {{"
+                                "{pad}for ({cty} {svar} = {s}; {svar} < {e}; {svar} += {st_s}) {{"
                             );
                         }
                         ForStep::Shr(shift) => {
                             let _ = writeln!(
                                 out,
-                                "{pad}for ({cty} {var} = {s}; {var} > {e}; {var} >>= {shift}u) {{"
+                                "{pad}for ({cty} {svar} = {s}; {svar} > {e}; {svar} >>= {shift}u) {{"
                             );
                         }
                     }
@@ -216,6 +225,7 @@ impl CudaPrinter {
                 } => {
                     self.var_types.insert(var.clone(), *ty);
                     let cty = cuda_scalar_type(*ty);
+                    let svar = cuda_safe_ident(var);
                     let s = self.emit_expr(start);
                     let e = self.emit_expr(end);
                     if let Some(u) = unroll {
@@ -230,13 +240,13 @@ impl CudaPrinter {
                             let st_s = self.emit_expr(st);
                             let _ = writeln!(
                                 out,
-                                "{pad}for ({cty} {var} = {s}; {var} < {e}; {var} += {st_s}) {{"
+                                "{pad}for ({cty} {svar} = {s}; {svar} < {e}; {svar} += {st_s}) {{"
                             );
                         }
                         ForStep::Shr(shift) => {
                             let _ = writeln!(
                                 out,
-                                "{pad}for ({cty} {var} = {s}; {var} > {e}; {var} >>= {shift}u) {{"
+                                "{pad}for ({cty} {svar} = {s}; {svar} > {e}; {svar} >>= {shift}u) {{"
                             );
                         }
                     }
@@ -255,6 +265,8 @@ impl CudaPrinter {
                     trailing_barrier,
                 } => {
                     self.var_types.insert(dst.clone(), ScalarType::F32);
+                    let sdst = cuda_safe_ident(dst);
+                    let sscr = cuda_safe_ident(scratch);
                     let val = self.emit_expr(value);
                     let rid = self.reduce_id;
                     self.reduce_id += 1;
@@ -276,12 +288,12 @@ impl CudaPrinter {
                         BlockReduceOp::Max => format!("{acc} = fmaxf({acc}, {item})"),
                         BlockReduceOp::Min => format!("{acc} = fminf({acc}, {item})"),
                     };
-                    let comb = combine(&format!("_rtot_{rid}"), &format!("{scratch}[_rw_{rid}]"));
+                    let comb = combine(&format!("_rtot_{rid}"), &format!("{sscr}[_rw_{rid}]"));
                     let _ = writeln!(out, "{pad}float _rv_{rid} = {val};");
                     let _ = writeln!(out, "{pad}_rv_{rid} = {warp_fn};");
                     let _ = writeln!(
                         out,
-                        "{pad}if ((threadIdx.x & 31u) == 0u) {scratch}[threadIdx.x >> 5u] = _rv_{rid};"
+                        "{pad}if ((threadIdx.x & 31u) == 0u) {sscr}[threadIdx.x >> 5u] = _rv_{rid};"
                     );
                     let _ = writeln!(out, "{pad}__syncthreads();");
                     let _ = writeln!(out, "{pad}if (threadIdx.x == 0u) {{");
@@ -290,10 +302,10 @@ impl CudaPrinter {
                         out,
                         "{pad}    #pragma unroll\n{pad}    for (uint32_t _rw_{rid} = 0u; _rw_{rid} < {warps}u; ++_rw_{rid}) {comb};"
                     );
-                    let _ = writeln!(out, "{pad}    {scratch}[0] = _rtot_{rid};");
+                    let _ = writeln!(out, "{pad}    {sscr}[0] = _rtot_{rid};");
                     let _ = writeln!(out, "{pad}}}");
                     let _ = writeln!(out, "{pad}__syncthreads();");
-                    let _ = writeln!(out, "{pad}float {dst} = {scratch}[0];");
+                    let _ = writeln!(out, "{pad}float {sdst} = {sscr}[0];");
                     if *trailing_barrier {
                         let _ = writeln!(out, "{pad}__syncthreads();");
                     }
@@ -307,17 +319,19 @@ impl CudaPrinter {
                         bytes,
                         ..
                     } => {
+                        let sd = cuda_safe_ident(dst_shared);
+                        let sg = cuda_safe_ident(src_global);
                         let di = self.emit_expr(dst_index);
                         let si = self.emit_expr(src_index);
                         if *bytes == 16 {
                             let _ = writeln!(
                                 out,
-                                "{pad}siphon_dsl::cp_async16_cg(&{dst_shared}[{di}], &{src_global}[{si}]);"
+                                "{pad}siphon_dsl::cp_async16_cg(&{sd}[{di}], &{sg}[{si}]);"
                             );
                         } else {
                             let _ = writeln!(
                                 out,
-                                "{pad}asm volatile(\"cp.async.ca.shared.global [%0], [%1], {bytes};\\n\" :: \"r\"(static_cast<uint32_t>(__cvta_generic_to_shared(&{dst_shared}[{di}]))), \"l\"(&{src_global}[{si}]));"
+                                "{pad}asm volatile(\"cp.async.ca.shared.global [%0], [%1], {bytes};\\n\" :: \"r\"(static_cast<uint32_t>(__cvta_generic_to_shared(&{sd}[{di}]))), \"l\"(&{sg}[{si}]));"
                             );
                         }
                     }
@@ -384,23 +398,27 @@ impl CudaPrinter {
                         self.var_types.insert(name.clone(), *st);
                     }
                     let cty = cuda_block_type(*ty);
+                    let sname = cuda_safe_ident(name);
                     let rhs = self.emit_expr(expr);
-                    let _ = writeln!(out, "{pad}{cty} {name} = {rhs};");
+                    let _ = writeln!(out, "{pad}{cty} {sname} = {rhs};");
                 }
                 LaneStmt::LocalArray { name, elem_ty, len } => {
                     let cty = cuda_scalar_type(*elem_ty);
-                    let _ = writeln!(out, "{pad}{cty} {name}[{len}];");
+                    let sname = cuda_safe_ident(name);
+                    let _ = writeln!(out, "{pad}{cty} {sname}[{len}];");
                 }
                 LaneStmt::Assign { name, expr } => {
+                    let sname = cuda_safe_ident(name);
                     let rhs = self.emit_expr(expr);
-                    let _ = writeln!(out, "{pad}{name} = {rhs};");
+                    let _ = writeln!(out, "{pad}{sname} = {rhs};");
                 }
                 LaneStmt::Store {
                     buf, index, value, ..
                 } => {
+                    let sbuf = cuda_safe_ident(buf);
                     let idx = self.emit_expr(index);
                     let val = self.emit_expr(value);
-                    let _ = writeln!(out, "{pad}{buf}[{idx}] = {val};");
+                    let _ = writeln!(out, "{pad}{sbuf}[{idx}] = {val};");
                 }
                 LaneStmt::VecStore(vs) => {
                     self.emit_vec_store(out, vs, &pad);
@@ -430,6 +448,7 @@ impl CudaPrinter {
                 } => {
                     self.var_types.insert(var.clone(), *ty);
                     let cty = cuda_scalar_type(*ty);
+                    let svar = cuda_safe_ident(var);
                     let s = self.emit_expr(start);
                     let e = self.emit_expr(end);
                     if let Some(u) = unroll {
@@ -444,13 +463,13 @@ impl CudaPrinter {
                             let st_s = self.emit_expr(st);
                             let _ = writeln!(
                                 out,
-                                "{pad}for ({cty} {var} = {s}; {var} < {e}; {var} += {st_s}) {{"
+                                "{pad}for ({cty} {svar} = {s}; {svar} < {e}; {svar} += {st_s}) {{"
                             );
                         }
                         ForStep::Shr(shift) => {
                             let _ = writeln!(
                                 out,
-                                "{pad}for ({cty} {var} = {s}; {var} > {e}; {var} >>= {shift}u) {{"
+                                "{pad}for ({cty} {svar} = {s}; {svar} > {e}; {svar} >>= {shift}u) {{"
                             );
                         }
                     }
@@ -466,6 +485,7 @@ impl CudaPrinter {
 
     fn emit_vec_store(&self, out: &mut String, vs: &VecLoadStore, pad: &str) {
         let vty = cuda_vec_type(vs.elem_ty, vs.lanes);
+        let sbuf = cuda_safe_ident(&vs.buf);
         let idx = self.emit_expr(&vs.index);
         let val = vs
             .value
@@ -473,8 +493,7 @@ impl CudaPrinter {
             .map_or_else(|| "{}".to_owned(), |v| self.emit_expr(v));
         let _ = writeln!(
             out,
-            "{pad}*reinterpret_cast<{vty}*>(&{}[{idx}]) = {val};",
-            vs.buf
+            "{pad}*reinterpret_cast<{vty}*>(&{sbuf}[{idx}]) = {val};"
         );
     }
 
@@ -497,7 +516,7 @@ impl CudaPrinter {
             }
             BlockExpr::FloatLit(v, _) => format_f32_lit(*v),
             BlockExpr::BoolLit(b) => if *b { "true" } else { "false" }.to_owned(),
-            BlockExpr::Var(name) => name.clone(),
+            BlockExpr::Var(name) => cuda_safe_ident(name),
             BlockExpr::Builtin(b) => match b {
                 BlockBuiltin::BlockIdxX => "blockIdx.x".to_owned(),
                 BlockBuiltin::BlockIdxY => "blockIdx.y".to_owned(),
@@ -621,13 +640,13 @@ impl CudaPrinter {
                 self.emit_expr(else_val)
             ),
             BlockExpr::Load { buf, index, .. } => {
-                format!("{buf}[{}]", self.emit_expr(index))
+                format!("{}[{}]", cuda_safe_ident(buf), self.emit_expr(index))
             }
             BlockExpr::VecLoad(vl) => {
                 let vty = cuda_vec_type(vl.elem_ty, vl.lanes);
                 format!(
                     "(*reinterpret_cast<const {vty}*>(&{}[{}]))",
-                    vl.buf,
+                    cuda_safe_ident(&vl.buf),
                     self.emit_expr(&vl.index)
                 )
             }
@@ -683,9 +702,12 @@ impl CudaPrinter {
         let shift = format!("((({eib}) & 1u) << 2u)");
         let nib = format!(
             "((static_cast<uint32_t>({}[{byte_idx}]) >> {shift}) & 0xFu)",
-            q.data_buf
+            cuda_safe_ident(&q.data_buf)
         );
-        let sc = format!("siphon_dsl::e4m3_to_f32({}[{sbase} + ({bi})])", q.scale_buf);
+        let sc = format!(
+            "siphon_dsl::e4m3_to_f32({}[{sbase} + ({bi})])",
+            cuda_safe_ident(&q.scale_buf)
+        );
         let full_sc = match &q.outer_scale {
             Some(os) => format!("({sc} * ({}))", self.emit_expr(os)),
             None => sc,
@@ -756,6 +778,15 @@ fn emit_cuda_sync(out: &mut String, op: &SyncOp, pad: &str) {
         SyncScope::Device => {
             let _ = writeln!(out, "{pad}__threadfence();");
         }
+    }
+}
+
+fn cuda_safe_ident(name: &str) -> String {
+    match name {
+        "__global__" | "__device__" | "__host__" | "__shared__" | "__constant__"
+        | "__restrict__" | "threadIdx" | "blockIdx" | "blockDim" | "gridDim" | "warpSize"
+        | "half" | "half2" | "bfloat16" | "nv_bfloat16" => format!("{name}_v"),
+        other => other.to_owned(),
     }
 }
 

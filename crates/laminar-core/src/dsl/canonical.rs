@@ -19,6 +19,62 @@ use crate::{
     target::TargetSpec,
 };
 
+/// Matches `kernel_name` against a comma-separated list of substring or `*`-wildcard patterns
+/// (ASCII case-insensitive).
+///
+/// - If a pattern contains `*`, matches the entire `kernel_name` against the `*` glob.
+/// - Otherwise, matches if `kernel_name` contains the pattern as a substring (which also matches
+///   exact kernel names).
+/// - Multiple patterns may be separated by `,` (OR semantics); empty patterns are ignored.
+#[must_use]
+pub fn kernel_pattern_matches(kernel_name: &str, pattern_list: &str) -> bool {
+    let name_lc = kernel_name.to_ascii_lowercase();
+    let mut any_nonempty = false;
+    for raw_pat in pattern_list.split(',') {
+        let pat = raw_pat.trim().to_ascii_lowercase();
+        if pat.is_empty() {
+            continue;
+        }
+        any_nonempty = true;
+        if pat.contains('*') {
+            if wildcard_match(&name_lc, &pat) {
+                return true;
+            }
+        } else if name_lc.contains(&pat) {
+            return true;
+        }
+    }
+    !any_nonempty
+}
+
+fn wildcard_match(text: &str, pattern: &str) -> bool {
+    let t = text.as_bytes();
+    let p = pattern.as_bytes();
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let mut star_pattern_idx: Option<usize> = None;
+    let mut star_text_idx = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            ti += 1;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pattern_idx = Some(pi);
+            pi += 1;
+            star_text_idx = ti;
+        } else if let Some(sp) = star_pattern_idx {
+            pi = sp + 1;
+            star_text_idx += 1;
+            ti = star_text_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 /// Canonical names of the generic frontier operators added across `stdlib/core/*.lam`.
 pub const CANONICAL_FRONTIER_KERNEL_NAMES: &[&str] = &[
     "laminar_layernorm_bf16",
