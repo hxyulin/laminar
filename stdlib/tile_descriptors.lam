@@ -1,4 +1,4 @@
-#[doc("Composable TileProgram Qwen 4 Gemma-style 1-centered grouped RMSNorm using high-level `rms_norm_1p` alias (exact 7-arg ABI). Supported aliases: rms_norm, rms_norm_1p, silu_mul, gated_add, unit_norm, gelu_tanh, relu2, softcap.")]
+#[doc("Declarative ScalarKernel Qwen 4 Gemma-style 1-centered grouped RMSNorm (exact 7-arg ABI).")]
 #[pdl(enabled = false, wait_after_preload = false, trigger = early_stage(0))]
 #[occupancy(min_blocks = 4, max_spills = 0)]
 kernel tile_qwen4_rms_norm_1p(
@@ -10,14 +10,15 @@ kernel tile_qwen4_rms_norm_1p(
     param weight_len: i32,
     param eps: f32,
 ) {
-    tile_program rows(rows = total_groups, width = group_size) {
-        let wt = load_tile(w, row * group_size % weight_len);
-        let xv = load_tile(x, row * group_size);
-        store_tile(out, row * group_size, rms_norm_1p(xv, wt, eps));
+    reduce_rows r in 0..total_groups, c in 0..group_size {
+        let w_base = r * u32(group_size) % u32(weight_len);
+        let xv = x[r, c];
+        let inv = rsqrt(mean(xv * xv) + eps);
+        out[r, c] = xv * inv * (1.0 + w[w_base + c]);
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 4-stream Hyper-Connections residual broadcast-inject (exact 6-arg ABI).")]
+#[doc("Declarative ScalarKernel Qwen 4 4-stream Hyper-Connections residual broadcast-inject (exact 6-arg ABI).")]
 #[pdl(enabled = false, wait_after_preload = false, trigger = early_stage(0))]
 #[occupancy(min_blocks = 4, max_spills = 0)]
 kernel tile_qwen4_hc_inject(
@@ -28,14 +29,14 @@ kernel tile_qwen4_hc_inject(
     param hidden: i32,
     param hc_count: i32,
 ) {
-    tile_program group_rows(rows = rows, groups = hc_count, width = hidden) {
-        let iw = load_scalar(inj_w, row * hc_count + group);
-        let b = load_tile(block_out, row * hidden);
-        store_tile(hyper, (row * hc_count + group) * hidden, b * iw, +=);
+    reduce_rows g in 0..hc_count, r in 0..rows, c in 0..hidden {
+        let iw = inj_w[r * u32(hc_count) + g];
+        let h_base = (r * u32(hc_count) + g) * u32(hidden);
+        hyper[h_base + c] = fma(block_out[r, c], iw, hyper[h_base + c]);
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 fused HC residual inject + 1-centered RMSNorm with automatic PDL weight preload (exact 10-arg ABI).")]
+#[doc("Declarative ScalarKernel Qwen 4 fused HC residual inject + 1-centered RMSNorm with automatic PDL weight preload (exact 10-arg ABI).")]
 #[pdl(wait_after_preload = true, trigger = early_stage(0))]
 #[occupancy(min_blocks = 1, max_spills = 0)]
 kernel tile_qwen4_hc_inject_rms_norm_1p(
@@ -50,18 +51,18 @@ kernel tile_qwen4_hc_inject_rms_norm_1p(
     param weight_len: i32,
     param eps: f32,
 ) {
-    tile_program group_rows(rows = rows, groups = hc_count, width = hidden) {
-        let w = load_tile(norm_w, group * hidden % weight_len);
-        let iw = load_scalar(inj_w, row * hc_count + group);
-        let h = load_tile(hyper, (row * hc_count + group) * hidden);
-        let b = load_tile(block_out, row * hidden);
-        let nh = round_to(bf16, fma(b, iw, h));
-        store_tile(hyper, (row * hc_count + group) * hidden, nh);
-        store_tile(hyper_normed, (row * hc_count + group) * hidden, rms_norm_1p(nh, w, eps));
+    reduce_rows g in 0..hc_count, r in 0..rows, c in 0..hidden {
+        let w_base = g * u32(hidden) % u32(weight_len);
+        let iw = inj_w[r * u32(hc_count) + g];
+        let h_base = (r * u32(hc_count) + g) * u32(hidden);
+        hyper[h_base + c] = fma(block_out[r, c], iw, hyper[h_base + c]);
+        let nh = hyper[h_base + c];
+        let inv = rsqrt(mean(nh * nh) + eps);
+        hyper_normed[h_base + c] = nh * inv * (1.0 + norm_w[w_base + c]);
     }
 }
 
-#[doc("Composable TileProgram Inkling 2 Mini 2304-wide BF16 RMSNorm (576 threads x 4 elems, BF16 round before weight multiply, exact 4-arg ABI).")]
+#[doc("Declarative ScalarKernel Inkling 2 Mini 2304-wide BF16 RMSNorm (576 threads x 4 elems, BF16 round before weight multiply, exact 4-arg ABI).")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel tile_inkling2_rms_norm_bf16_2304(
     act x: bf16,
@@ -69,11 +70,10 @@ kernel tile_inkling2_rms_norm_bf16_2304(
     out out: bf16,
     param eps: f32,
 ) {
-    tile_program rows(rows = grid_rows, width = 2304) {
-        let xv = load_tile(x, row * 2304);
+    reduce_rows r in 0..grid_rows, c in 0..2304 {
+        let xv = x[r, c];
         let inv_rms = rsqrt(mean(xv * xv) + eps);
-        let w = load_tile(weight, 0);
-        store_tile(out, row * 2304, round_to(bf16, xv * inv_rms) * w);
+        out[r, c] = round_to(bf16, xv * inv_rms) * weight[c];
     }
 
     schedule {
@@ -85,7 +85,7 @@ kernel tile_inkling2_rms_norm_bf16_2304(
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 4-stream Hyper-Connections up-mix + fused (1+w) RMSNorm in BF16 (portable CUDA + Metal).")]
+#[doc("Declarative ScalarKernel Qwen 4 4-stream Hyper-Connections up-mix + fused (1+w) RMSNorm in BF16 (portable CUDA + Metal).")]
 #[occupancy(min_blocks = 4, max_spills = 0)]
 kernel tile_qwen4_hc_up_mix_bf16(
     act hyper: bf16,
@@ -96,14 +96,18 @@ kernel tile_qwen4_hc_up_mix_bf16(
     param hidden: i32,
     param eps: f32,
 ) {
-    tile_program rows(rows = rows, width = hidden) {
-        let w = load_tile(norm_w, 0);
-        let mut m = 0.0;
-        for s in 0..4 {
-            let hs = load_tile(hyper, (row * 4 + s) * hidden);
-            let hp = load_scalar(h_pre, row * 4 + s);
-            m = fma(hs, hp, m);
-        }
-        store_tile(out_norm, row * hidden, rms_norm_1p(m, w, eps));
+    reduce_rows r in 0..rows, c in 0..hidden {
+        let hp0 = h_pre[r * 4];
+        let hp1 = h_pre[r * 4 + 1];
+        let hp2 = h_pre[r * 4 + 2];
+        let hp3 = h_pre[r * 4 + 3];
+        let h_u = u32(hidden);
+        let b0 = r * 4 * h_u;
+        let b1 = (r * 4 + 1) * h_u;
+        let b2 = (r * 4 + 2) * h_u;
+        let b3 = (r * 4 + 3) * h_u;
+        let m = fma(hyper[b3 + c], hp3, fma(hyper[b2 + c], hp2, fma(hyper[b1 + c], hp1, hyper[b0 + c] * hp0)));
+        let inv = rsqrt(mean(m * m) + eps);
+        out_norm[r, c] = m * inv * (1.0 + norm_w[c]);
     }
 }

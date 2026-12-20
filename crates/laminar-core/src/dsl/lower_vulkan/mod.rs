@@ -16,14 +16,15 @@ use crate::dsl::{
 };
 
 mod attention;
+mod contract;
 mod gemm_moe;
 mod norm_train;
 mod recurrent;
-mod tile_ir;
 
 use attention::{
     emit_attention_decode, emit_attention_prefill, emit_attention_split_reduce, emit_mla_decode,
 };
+use contract::{emit_contract_vulkan, emit_scan_vulkan, emit_tiled_gemm_desc_vulkan};
 use gemm_moe::{emit_moe_combine, emit_quant_gemv, emit_swiglu_fused, emit_tiled_gemm};
 use norm_train::{
     emit_adamw_step, emit_attention_bwd, emit_cross_entropy_loss, emit_embed_bwd,
@@ -33,9 +34,6 @@ use norm_train::{
 };
 use recurrent::{
     emit_causal_conv1d, emit_recurrent_gdn, emit_recurrent_ssm, emit_rope_qknorm_kv_write,
-};
-use tile_ir::{
-    emit_contract_vulkan, emit_scan_vulkan, emit_tile_program_vulkan, emit_tiled_gemm_desc_vulkan,
 };
 
 /// Lowers `program` into a Vulkan GLSL 4.60 compute shader.
@@ -403,7 +401,6 @@ pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSourc
             );
             [1, 1, 1]
         }
-        KernelBody::TileProgram(tp) => emit_tile_program_vulkan(&mut src, tp, program),
         KernelBody::ScalarKernel(_) => {
             unreachable!("ScalarKernel is always lowered via try_lower_to_block_ir")
         }

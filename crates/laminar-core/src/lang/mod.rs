@@ -1391,9 +1391,9 @@ kernel suite_k1(
             "mod/import round-trip formatting must be exact"
         );
 
-        let k_a = "kernel k_a(act x: bf16, out y: bf16, param n: u32) {\n    tile_program elements(count = n) {\n        store_tile(y, 0, load_tile(x, 0));\n    }\n}\n";
-        let k_b = "import \"shared/extra.lam\";\n\nkernel k_b(act x: bf16, out y: bf16, param n: u32) {\n    tile_program elements(count = n) {\n        store_tile(y, 0, load_tile(x, 0));\n    }\n}\n";
-        let k_extra = "kernel k_extra(act x: bf16, out y: bf16, param n: u32) {\n    tile_program elements(count = n) {\n        store_tile(y, 0, load_tile(x, 0));\n    }\n}\n";
+        let k_a = "kernel k_a(act x: bf16, out y: bf16, param n: u32) {\n    map idx in 0..n {\n        y[idx] = x[idx];\n    }\n}\n";
+        let k_b = "import \"shared/extra.lam\";\n\nkernel k_b(act x: bf16, out y: bf16, param n: u32) {\n    map idx in 0..n {\n        y[idx] = x[idx];\n    }\n}\n";
+        let k_extra = "kernel k_extra(act x: bf16, out y: bf16, param n: u32) {\n    map idx in 0..n {\n        y[idx] = x[idx];\n    }\n}\n";
 
         let vfs: BTreeMap<&str, &str> = BTreeMap::from([
             ("pkg/mod.lam", root_src),

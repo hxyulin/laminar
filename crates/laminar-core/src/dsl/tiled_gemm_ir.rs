@@ -14,12 +14,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::dsl::{
     codec::{CompanionNaming, FormatCodec},
+    epilogue_expr::{TileExpr, TileParam},
     schedule::{
         KReductionOrder, L2Swizzle, LoadPolicy, MmaInst, OccupancyContract, PdlPolicy, ReduceScope,
         StagingMode, TargetArch, TileSchedule, WarpSpecialize,
     },
     spec::{ArgRole, KernelArgSpec, MemLayout, QuantEncoding},
-    tile_ir::{TileExpr, TileParam},
 };
 
 /// Shared-memory / L2 swizzle strategy for [`TiledGemmSpec`].

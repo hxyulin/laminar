@@ -3,12 +3,12 @@
 use std::fmt::Write as _;
 
 use crate::dsl::{
+    epilogue_expr::TileParam,
     moe_ir::{
         MoeActivation, MoeBatchMode, MoeOp, MoeQuantDecodeSpec, MoeRouterMode, MoeSpec,
         MoeWeightEnc,
     },
     spec::QuantEncoding,
-    tile_ir::TileParam,
 };
 
 fn metal_absvq_dot_call(q: MoeQuantDecodeSpec, pfx: &str, sc_var: &str, x_var: &str) -> String {

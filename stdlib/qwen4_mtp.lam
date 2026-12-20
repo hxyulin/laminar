@@ -1,73 +1,89 @@
-#[doc("Composable TileProgram Qwen 4 MTP speculative verify token packer (exact 11-arg ABI, PDL).")]
-#[pdl(wait_after_preload = false, trigger = early_stage(0))]
+#[doc("Qwen 4 MTP speculative verify token packer (exact 11-arg ABI, PDL).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_pack_mtp_verify_tokens(
+kernel qwen4_pack_mtp_verify_tokens<N: dim = 1>(
     param root_token: u32,
-    state draft_tokens: u32,
-    act last_draft_tok: u32,
-    out verify_tokens: u32,
-    out pos_dev: i32,
-    out branch_parent_dev: i32,
+    state draft_tokens: Tensor<[N], u32>,
+    act last_draft_tok: Tensor<[N], u32>,
+    out verify_tokens: Tensor<[N], u32>,
+    out pos_dev: Tensor<[N], i32>,
+    out branch_parent_dev: Tensor<[N], i32>,
     param start_pos: i32,
     param k: i32,
     param has_leaf: i32,
     param leaf_token: u32,
     param branch_parent: i32,
 ) {
-    tile_program elements(count = k + 2) {
-        if elem == 0 {
-            store_int(verify_tokens, 0, root_token);
-            store_int(pos_dev, 0, start_pos);
-            if non_null(branch_parent_dev) {
-                store_int(branch_parent_dev, 0, branch_parent);
+    schedule {
+        threads: 256,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = auto) {
+        body r#"    siphon_dsl::pdl_trigger();
+    const int64_t total = static_cast<int64_t>(k) + 2;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) + static_cast<int64_t>(threadIdx.x);
+         idx < total; idx += stride) {
+        if (idx == 0) {
+            verify_tokens[0] = root_token;
+            pos_dev[0] = start_pos;
+            if (branch_parent_dev != nullptr) {
+                branch_parent_dev[0] = branch_parent;
             }
-        } else if elem <= k {
-            if elem == k && non_null(last_draft_tok) {
-                let_int t = load_idx(last_draft_tok, 0);
-                store_int(draft_tokens, k - 1, t);
-                store_int(verify_tokens, k, t);
+        } else if (idx <= static_cast<int64_t>(k)) {
+            if (idx == static_cast<int64_t>(k) && last_draft_tok != nullptr) {
+                const uint32_t t = last_draft_tok[0];
+                draft_tokens[k - 1] = t;
+                verify_tokens[k] = t;
             } else {
-                store_int(verify_tokens, elem, load_idx(draft_tokens, elem - 1));
+                verify_tokens[idx] = draft_tokens[idx - 1];
             }
-        } else if has_leaf != 0 && elem == k + 1 {
-            store_int(verify_tokens, elem, leaf_token);
+        } else if (has_leaf != 0 && idx == static_cast<int64_t>(k) + 1) {
+            verify_tokens[idx] = leaf_token;
         }
+    }"#;
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 MTP inter-draft chain step copy + metadata update (exact 12-arg ABI, 128-bit vectorized, PDL).")]
-#[pdl(wait_after_preload = false, trigger = early_stage(0))]
+#[doc("Qwen 4 MTP inter-draft chain step copy + metadata update (exact 12-arg ABI, PDL).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_mtp_chain_step(
-    act hyper_out: bf16,
-    out hyper_in: bf16,
-    act pending_t1_tok: u32,
-    out token_ids: u32,
-    out draft_tokens: u32,
-    out mtp_pos_dev: i32,
-    out mtp_sample_pos_dev: i32,
+kernel qwen4_mtp_chain_step<N: dim = 1>(
+    act hyper_out: Tensor<[N], bf16>,
+    out hyper_in: Tensor<[N], bf16>,
+    act pending_t1_tok: Tensor<[N], u32>,
+    out token_ids: Tensor<[N], u32>,
+    out draft_tokens: Tensor<[N], u32>,
+    out mtp_pos_dev: Tensor<[N], i32>,
+    out mtp_sample_pos_dev: Tensor<[N], i32>,
     param hc_h: i32,
     param prev_draft_slot: i32,
     param cur_mtp_pos: i32,
     param cur_sample_pos: i32,
     param rope_delta: i32,
 ) {
-    tile_program elements(count = hc_h) {
-        let v = load_tile(hyper_out, 0);
-        store_tile(hyper_in, 0, v);
-        once {
-            let_int tok = load_idx(pending_t1_tok, 0);
-            store_int(token_ids, 0, tok);
-            if prev_draft_slot >= 0 && non_null(draft_tokens) {
-                store_int(draft_tokens, prev_draft_slot, tok);
-            }
-            store_int(mtp_pos_dev, 0, cur_mtp_pos);
-            store_int(mtp_pos_dev, 1, rope_delta);
-            if non_null(mtp_sample_pos_dev) {
-                store_int(mtp_sample_pos_dev, 0, cur_sample_pos);
-                store_int(mtp_sample_pos_dev, 1, rope_delta);
-            }
+    schedule {
+        threads: 256,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = auto) {
+        body r#"    siphon_dsl::pdl_trigger();
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) + static_cast<int64_t>(threadIdx.x);
+         idx < static_cast<int64_t>(hc_h); idx += stride) {
+        hyper_in[idx] = hyper_out[idx];
+    }
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        const uint32_t tok = pending_t1_tok[0];
+        token_ids[0] = tok;
+        if (prev_draft_slot >= 0 && draft_tokens != nullptr) {
+            draft_tokens[prev_draft_slot] = tok;
         }
+        mtp_pos_dev[0] = cur_mtp_pos;
+        mtp_pos_dev[1] = rope_delta;
+        if (mtp_sample_pos_dev != nullptr) {
+            mtp_sample_pos_dev[0] = cur_sample_pos;
+            mtp_sample_pos_dev[1] = rope_delta;
+        }
+    }"#;
     }
 }
 
@@ -206,7 +222,7 @@ kernel qwen4_qsa_ple_commit_batch<N: dim = 1>(
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 speculative verify token packer (exact 6-arg ABI).")]
+#[doc("Declarative ScalarKernel Qwen 4 speculative verify token packer (exact 6-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_pack_verify_tokens(
     param root_token: u32,
@@ -216,17 +232,17 @@ kernel qwen4_pack_verify_tokens(
     param start_pos: i32,
     param k: i32,
 ) {
-    tile_program elements(count = k + 1) {
-        if elem == 0 {
-            store_int(verify_tokens, 0, root_token);
-            store_int(pos_dev, 0, start_pos);
+    map idx in 0..k + 1 {
+        if idx == 0 {
+            verify_tokens[0] = root_token;
+            pos_dev[0] = start_pos;
         } else {
-            store_int(verify_tokens, elem, load_idx(draft_ids, elem - 1));
+            verify_tokens[idx] = u32(draft_ids[idx - 1]);
         }
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 DMTP verify token packer (exact 7-arg ABI).")]
+#[doc("Declarative ScalarKernel Qwen 4 DMTP verify token packer (exact 7-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_pack_dmtp_verify_tokens(
     param root_token: u32,
@@ -237,14 +253,14 @@ kernel qwen4_pack_dmtp_verify_tokens(
     param start_pos: i32,
     param tail_k: i32,
 ) {
-    tile_program elements(count = 2 + tail_k) {
-        if elem == 0 {
-            store_int(verify_tokens, 0, root_token);
-            store_int(pos_dev, 0, start_pos);
-        } else if elem == 1 {
-            store_int(verify_tokens, 1, load_idx(t1_ptr, 0));
+    map idx in 0..2 + tail_k {
+        if idx == 0 {
+            verify_tokens[0] = root_token;
+            pos_dev[0] = start_pos;
+        } else if idx == 1 {
+            verify_tokens[1] = t1_ptr[0];
         } else {
-            store_int(verify_tokens, elem, load_idx(tail_ids, elem - 2));
+            verify_tokens[idx] = u32(tail_ids[idx - 2]);
         }
     }
 }
@@ -326,14 +342,14 @@ kernel qwen4_argmax_bf16<N: dim = 1>(
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 scalar i32 in-place increment (exact 2-arg ABI).")]
+#[doc("Declarative ScalarKernel Qwen 4 scalar i32 in-place increment (exact 2-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_add_i32(
     out ptr: i32,
     param delta: i32,
 ) {
-    tile_program elements(count = 1) {
-        store_scalar(ptr, 0, delta, +=);
+    map idx in 0..1 {
+        ptr[0] = ptr[0] + delta;
     }
 }
 
@@ -1050,16 +1066,17 @@ kernel qwen4_dequant_nvfp4_unit_rows<N: dim = 1>(
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 FlashHead unit-norm BF16 rows using `unit_norm` alias (exact 3-arg ABI, 2048-wide single-pass fast path).")]
+#[doc("Declarative ScalarKernel Qwen 4 FlashHead unit-norm BF16 rows (exact 3-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_unit_norm_bf16_rows(
     weight src: bf16,
     out out_unit: bf16,
     param rows: i32,
 ) {
-    tile_program rows(rows = rows, width = 2048) {
-        let x = load_tile(src, row * 2048);
-        store_tile(out_unit, row * 2048, unit_norm(x, 0.000000000001));
+    reduce_rows r in 0..rows, c in 0..2048 {
+        let xv = src[r, c];
+        let inv = rsqrt(sum(xv * xv) + 1e-12);
+        out_unit[r, c] = xv * inv;
     }
 }
 
@@ -1543,7 +1560,7 @@ kernel qwen4_lm_head_nvfp4_flashhead_logits_1row<N: dim = 1>(
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 fixed-2048 BF16 row gather (exact 4-arg ABI, 128-bit vectorized).")]
+#[doc("Declarative ScalarKernel Qwen 4 fixed-2048 BF16 row gather (exact 4-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_gather_bf16_rows(
     weight src: bf16,
@@ -1551,9 +1568,9 @@ kernel qwen4_gather_bf16_rows(
     out dst: bf16,
     param n: i32,
 ) {
-    tile_program rows(rows = n, width = 2048) {
-        let v = load_tile(src, load_idx(row_ids, row) * 2048);
-        store_tile(dst, row * 2048, v);
+    reduce_rows r in 0..n, c in 0..2048 {
+        let rid = row_ids[r];
+        dst[r, c] = src[rid * 2048 + c];
     }
 }
 
@@ -2216,7 +2233,7 @@ kernel qwen4_argmax_bf16_rows_small<N: dim = 1>(
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 DFlash tap copy (exact 6-arg ABI, 128-bit vectorized).")]
+#[doc("Declarative ScalarKernel Qwen 4 DFlash tap copy (exact 6-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_copy_tap(
     weight src: bf16,
@@ -2226,13 +2243,12 @@ kernel qwen4_copy_tap(
     param num_taps: i32,
     param tap_idx: i32,
 ) {
-    tile_program rows(rows = rows, width = hidden) {
-        let v = load_tile(src, row * hidden);
-        store_tile(taps, (row * num_taps + tap_idx) * hidden, v);
+    reduce_rows r in 0..rows, c in 0..hidden {
+        taps[(r * u32(num_taps) + u32(tap_idx)) * u32(hidden) + c] = src[r, c];
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 HC stream mean tap writer (exact 7-arg ABI, 128-bit vectorized).")]
+#[doc("Declarative ScalarKernel Qwen 4 HC stream mean tap writer (exact 7-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_hc_mean_tap(
     weight hyper: bf16,
@@ -2243,17 +2259,17 @@ kernel qwen4_hc_mean_tap(
     param num_taps: i32,
     param tap_idx: i32,
 ) {
-    tile_program rows(rows = rows, width = hidden) {
-        let inv_hc = 1.0 / hc_count;
+    reduce_rows r in 0..rows, c in 0..hidden {
+        let inv_hc = 1.0 / f32(hc_count);
         let mut acc = 0.0;
         for s in 0..hc_count {
-            acc += load_tile(hyper, (row * hc_count + s) * hidden);
+            acc = acc + hyper[(r * u32(hc_count) + s) * u32(hidden) + c];
         }
-        store_tile(taps, (row * num_taps + tap_idx) * hidden, acc * inv_hc);
+        taps[(r * u32(num_taps) + u32(tap_idx)) * u32(hidden) + c] = acc * inv_hc;
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 DFlash 2 RMSNorm using `rms_norm` alias with automatic PDL weight preload (exact 6-arg ABI).")]
+#[doc("Declarative ScalarKernel Qwen 4 DFlash 2 RMSNorm with automatic PDL weight preload (exact 6-arg ABI).")]
 #[pdl(wait_after_preload = true, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_dflash2_rms_norm(
@@ -2264,14 +2280,14 @@ kernel qwen4_dflash2_rms_norm(
     param hidden: i32,
     param eps: f32,
 ) {
-    tile_program rows(rows = rows, width = hidden) {
-        let wt = load_tile(w, 0);
-        let xv = load_tile(x, row * hidden);
-        store_tile(out, row * hidden, rms_norm(xv, wt, eps));
+    reduce_rows r in 0..rows, c in 0..hidden {
+        let xv = x[r, c];
+        let inv = rsqrt(mean(xv * xv) + eps);
+        out[r, c] = xv * inv * w[c];
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 DFlash 2 anchor + mask block input gather (exact 7-arg ABI, 128-bit vectorized, PDL).")]
+#[doc("Declarative ScalarKernel Qwen 4 DFlash 2 anchor + mask block input gather (exact 7-arg ABI, PDL).")]
 #[pdl(wait_after_preload = false, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_dflash2_block_input(
@@ -2283,50 +2299,60 @@ kernel qwen4_dflash2_block_input(
     param block_size: i32,
     param hidden: i32,
 ) {
-    tile_program rows(rows = block_size, width = hidden) {
-        let_int tok = select_idx(row == 0, load_idx(anchor_ptr, 0), mask_token_id);
+    reduce_rows r in 0..block_size, c in 0..hidden {
+        let tok = select(r == 0, anchor_ptr[0], mask_token_id);
         if tok >= 0 && tok < vocab {
-            let v = load_tile(embed, tok * hidden);
-            store_tile(out, row * hidden, v);
+            out[r, c] = embed[u32(tok) * u32(hidden) + c];
         } else {
-            store_tile(out, row * hidden, 0.0);
+            out[r, c] = 0.0;
         }
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 DMTP dual-anchor block input gather + HC broadcast (exact 11-arg ABI, 128-bit vectorized).")]
+#[doc("Qwen 4 DMTP dual-anchor block input gather + HC broadcast (exact 11-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_dmtp_block_input(
-    weight anchor_ptr: i32,
-    weight t1_ptr: u32,
-    weight t1_delta: bf16,
-    weight embed: bf16,
+kernel qwen4_dmtp_block_input<N: dim = 1>(
+    weight anchor_ptr: Tensor<[N], i32>,
+    weight t1_ptr: Tensor<[N], u32>,
+    weight t1_delta: Tensor<[N], bf16>,
+    weight embed: Tensor<[N], bf16>,
     param vocab: i32,
     param mask_token_id: i32,
-    out out: bf16,
-    out select_control: i32,
+    out out: Tensor<[N], bf16>,
+    out select_control: Tensor<[N], i32>,
     param block_size: i32,
     param hidden: i32,
     param hc_count: i32,
 ) {
-    tile_program rows(rows = block_size, width = hidden) {
-        let_int t1_u = load_idx(t1_ptr, 0);
-        once {
-            if row == 0 && non_null(select_control) {
-                store_int(select_control, 2, t1_u);
-            }
+    schedule {
+        threads: 256,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
+        body r#"    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (row >= block_size) return;
+
+    const int t1_u = static_cast<int>(t1_ptr[0]);
+    if (row == 0 && tid == 0 && select_control != nullptr) {
+        select_control[2] = t1_u;
+    }
+    const int tok = (row == 0) ? anchor_ptr[0] : ((row == 1) ? t1_u : mask_token_id);
+    const uint64_t h = static_cast<uint64_t>(hidden);
+    const uint64_t hc = static_cast<uint64_t>(hc_count);
+    for (int c = tid; c < hidden; c += static_cast<int>(blockDim.x)) {
+        float val = 0.0f;
+        if (tok >= 0 && tok < vocab) {
+            val = siphon_dsl::bf16_to_f32(embed[static_cast<uint64_t>(tok) * h + static_cast<uint64_t>(c)]);
         }
-        let_int tok = select_idx(row == 0, load_idx(anchor_ptr, 0), select_idx(row == 1, t1_u, mask_token_id));
-        let mut val = 0.0;
-        if tok >= 0 && tok < vocab {
-            val = load_tile(embed, tok * hidden);
+        if (row == 1) {
+            val = siphon_dsl::bf16_to_f32(siphon_dsl::f32_to_bf16(val + siphon_dsl::bf16_to_f32(t1_delta[c])));
         }
-        if row == 1 {
-            val = round_to(bf16, val + load_tile(t1_delta, 0));
+        const __nv_bfloat16 bval = siphon_dsl::f32_to_bf16(val);
+        for (int s = 0; s < hc_count; ++s) {
+            out[(static_cast<uint64_t>(row) * hc + static_cast<uint64_t>(s)) * h + static_cast<uint64_t>(c)] = bval;
         }
-        for s in 0..hc_count {
-            store_tile(out, (row * hc_count + s) * hidden, val);
-        }
+    }"#;
     }
 }
 
@@ -3005,7 +3031,7 @@ kernel qwen4_dflash2_attention_256_gated<N: dim = 1>(
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 dynamic-width BF16 row gather (exact 5-arg ABI, 128-bit vectorized).")]
+#[doc("Declarative ScalarKernel Qwen 4 dynamic-width BF16 row gather (exact 5-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_batch_gather_rows_bf16(
     weight src: bf16,
@@ -3014,55 +3040,79 @@ kernel qwen4_batch_gather_rows_bf16(
     param count: i32,
     param row_elems: i32,
 ) {
-    tile_program rows(rows = count, width = row_elems) {
-        let v = load_tile(src, load_idx(src_rows, row) * row_elems);
-        store_tile(dst, row * row_elems, v);
+    reduce_rows r in 0..count, c in 0..row_elems {
+        let sr = u32(src_rows[r]);
+        dst[r, c] = src[sr * u32(row_elems) + c];
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 batched indirect pointer BF16 row copy (exact 7-arg ABI, 128-bit vectorized).")]
+#[doc("Qwen 4 batched indirect pointer BF16 row copy (exact 7-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_batch_ptr_copy_bf16(
-    weight ptr_table: u64,
-    weight slot_ids: i32,
-    state packed: bf16,
-    weight packed_rows: i32,
+kernel qwen4_batch_ptr_copy_bf16<N: dim = 1>(
+    weight ptr_table: Tensor<[N], u64>,
+    weight slot_ids: Tensor<[N], i32>,
+    state packed: Tensor<[N], bf16>,
+    weight packed_rows: Tensor<[N], i32>,
     param count: i32,
     param row_elems: i32,
     param to_slot: i32,
 ) {
-    tile_program rows(rows = count, width = row_elems) {
-        let_int slot_p = load_idx(ptr_table, load_idx(slot_ids, row));
-        if to_slot == 0 {
-            let v = load_ptr_tile(bf16, slot_p, 0);
-            store_tile(packed, row * row_elems, v);
-        } else {
-            let_int pr = load_idx(packed_rows, row);
-            let v = load_tile(packed, pr * row_elems);
-            store_ptr_tile(bf16, slot_p, 0, v);
+    schedule {
+        threads: 256,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
+        body r#"    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (row >= count) return;
+
+    __nv_bfloat16* slot_p =
+        reinterpret_cast<__nv_bfloat16*>(static_cast<uintptr_t>(ptr_table[slot_ids[row]]));
+    const uint64_t re = static_cast<uint64_t>(row_elems);
+    if (to_slot == 0) {
+        const uint64_t dst_base = static_cast<uint64_t>(row) * re;
+        for (int c = tid; c < row_elems; c += static_cast<int>(blockDim.x)) {
+            packed[dst_base + static_cast<uint64_t>(c)] = slot_p[c];
         }
+    } else {
+        const uint64_t src_base = static_cast<uint64_t>(packed_rows[row]) * re;
+        for (int c = tid; c < row_elems; c += static_cast<int>(blockDim.x)) {
+            slot_p[c] = packed[src_base + static_cast<uint64_t>(c)];
+        }
+    }"#;
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 batched indirect pointer-pair BF16 copy (exact 5-arg ABI, 128-bit vectorized).")]
+#[doc("Qwen 4 batched indirect pointer-pair BF16 copy (exact 5-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_batch_ptr_pair_copy_bf16(
-    weight src_ptrs: u64,
-    weight dst_ptrs: u64,
-    weight slot_ids: i32,
+kernel qwen4_batch_ptr_pair_copy_bf16<N: dim = 1>(
+    weight src_ptrs: Tensor<[N], u64>,
+    weight dst_ptrs: Tensor<[N], u64>,
+    weight slot_ids: Tensor<[N], i32>,
     param count: i32,
     param row_elems: i32,
 ) {
-    tile_program rows(rows = count, width = row_elems) {
-        let_int s = load_idx(slot_ids, row);
-        let_int src_p = load_idx(src_ptrs, s);
-        let_int dst_p = load_idx(dst_ptrs, s);
-        let v = load_ptr_tile(bf16, src_p, 0);
-        store_ptr_tile(bf16, dst_p, 0, v);
+    schedule {
+        threads: 256,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
+        body r#"    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (row >= count) return;
+
+    const int s = slot_ids[row];
+    const __nv_bfloat16* src_p =
+        reinterpret_cast<const __nv_bfloat16*>(static_cast<uintptr_t>(src_ptrs[s]));
+    __nv_bfloat16* dst_p =
+        reinterpret_cast<__nv_bfloat16*>(static_cast<uintptr_t>(dst_ptrs[s]));
+    for (int c = tid; c < row_elems; c += static_cast<int>(blockDim.x)) {
+        dst_p[c] = src_p[c];
+    }"#;
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 batched speculative verify token packer (exact 5-arg ABI).")]
+#[doc("Declarative ScalarKernel Qwen 4 batched speculative verify token packer (exact 5-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_pack_batch_verify_tokens(
     weight root_tokens: u32,
@@ -3071,14 +3121,14 @@ kernel qwen4_pack_batch_verify_tokens(
     param batch: i32,
     param k_draft: i32,
 ) {
-    tile_program elements(count = batch * (k_draft + 1)) {
-        let_int w = k_draft + 1;
-        let_int i = elem / w;
-        let_int j = elem - i * w;
+    map idx in 0..batch * (k_draft + 1) {
+        let w = u32(k_draft + 1);
+        let i = idx / w;
+        let j = idx - i * w;
         if j == 0 {
-            store_int(out_verify_tokens, elem, load_idx(root_tokens, i));
+            out_verify_tokens[idx] = root_tokens[i];
         } else {
-            store_int(out_verify_tokens, elem, load_idx(draft_steps, (j - 1) * batch + i));
+            out_verify_tokens[idx] = draft_steps[(j - 1) * u32(batch) + i];
         }
     }
 }

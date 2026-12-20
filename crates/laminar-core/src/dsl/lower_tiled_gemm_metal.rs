@@ -9,9 +9,9 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::dsl::{
+    epilogue_expr::TileParam,
     lower_contract_metal::emit_metal_epilogue_expr,
     spec::{KernelProgram, QuantEncoding},
-    tile_ir::TileParam,
     tiled_gemm_ir::TiledGemmSpec,
 };
 

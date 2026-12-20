@@ -14,11 +14,11 @@ use std::fmt::Write as _;
 
 use crate::dsl::{
     codec::{CudaCodecTier, FormatCodec},
+    epilogue_expr::TileParam,
     lower_contract_cuda::emit_cuda_epilogue_expr,
     lower_cuda::{cuda_launch_attrs, format_cuda_tile_signature},
     schedule::{PdlTrigger, TargetArch, TileSchedule},
     spec::{KernelProgram, QuantEncoding},
-    tile_ir::TileParam,
     tiled_gemm_ir::{TiledGemmSpec, TiledGemmSwizzle},
 };
 

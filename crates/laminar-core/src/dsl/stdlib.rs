@@ -735,10 +735,6 @@ impl KernelStdlib {
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Classifies every KernelBody operator family into stdlib category and tags."
-)]
 fn classify_program(program: &KernelProgram) -> (String, Vec<String>) {
     let mut tags = Vec::new();
     let category = match &program.body {
@@ -775,14 +771,6 @@ fn classify_program(program: &KernelProgram) -> (String, Vec<String>) {
         | KernelBody::PleGatherAdd { .. }
         | KernelBody::H256QuantB256f { .. }
         | KernelBody::ArgmaxPartials { .. } => "elementwise",
-        KernelBody::TileProgram(_) => {
-            tags.push("tile_program".to_owned());
-            if program.name.contains("norm") {
-                "norm"
-            } else {
-                "elementwise"
-            }
-        }
         KernelBody::ScalarKernel(_) => {
             tags.push("scalar_kernel".to_owned());
             if program.name.contains("norm") {

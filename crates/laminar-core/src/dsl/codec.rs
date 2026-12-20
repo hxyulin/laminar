@@ -12,10 +12,10 @@
 use std::fmt::Write as _;
 
 use crate::dsl::{
+    epilogue_expr::TileParam,
     quant::QuantFormat,
     schedule::{LoadPolicy, TargetArch},
     spec::{ArgRole, MemLayout, QuantEncoding},
-    tile_ir::TileParam,
 };
 
 /// CUDA ISA specialization tier for quantized format decoding.

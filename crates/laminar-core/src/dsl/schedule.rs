@@ -817,13 +817,6 @@ impl TileSchedule {
             KernelBody::RecurrentSsmStep { d_state, .. } => (*d_state) * 4 * 2 + warps * 4,
             KernelBody::RopeQkNormKvWrite { head_dim, .. } => 2 * (*head_dim) * 4 + warps * 8 + 64,
             KernelBody::AttentionBwd { head_dim, .. } => 4 * (*head_dim) * 4 + warps * 8,
-            KernelBody::TileProgram(tp) => {
-                if tp.has_reduction() && warps > 1 {
-                    warps * 4
-                } else {
-                    0
-                }
-            }
             KernelBody::ScalarKernel(s) => {
                 if s.has_reduction() {
                     (self.block_threads as usize) * 4
@@ -2083,9 +2076,6 @@ fn validate_body_structural(body: &KernelBody) -> anyhow::Result<()> {
                     && *top_k > 0,
                 "Hint4XlMoe requires hidden ({hidden}) and intermediate ({intermediate}) multiples of 256, top_k > 0 ({top_k})"
             );
-        }
-        KernelBody::TileProgram(tp) => {
-            tp.validate()?;
         }
         KernelBody::ScalarKernel(s) => {
             s.validate()?;

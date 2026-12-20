@@ -16,8 +16,8 @@ use std::fmt::Write as _;
 
 use crate::dsl::{
     attention_ir::{AttentionBatchMode, AttentionOp, AttentionSpec},
+    epilogue_expr::TileParam,
     spec::{KernelProgram, QuantEncoding},
-    tile_ir::TileParam,
 };
 
 /// Shared MSL device helpers for `AttentionSpec` (emitted once per TU when any

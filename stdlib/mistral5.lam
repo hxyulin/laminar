@@ -39,7 +39,7 @@ kernel ml5_wide_residual_op(
     param read2_logit_2: f32,
     param read2_logit_3: f32,
 ) {
-    tile_program rows(rows = num_tokens, width = dim) {
+    reduce_rows r in 0..num_tokens, c in 0..dim {
         let wf0 = 2.0 * sigmoid(write_logit_0);
         let wf1 = 2.0 * sigmoid(write_logit_1);
         let wf2 = 2.0 * sigmoid(write_logit_2);
@@ -56,70 +56,51 @@ kernel ml5_wide_residual_op(
         let r2_1 = sigmoid(read2_logit_1);
         let r2_2 = sigmoid(read2_logit_2);
         let r2_3 = sigmoid(read2_logit_3);
-        let_int s_base = row * num_streams * dim;
-        if flags % 2 != 0 {
-            let mut upd = load_tile(update1, row * dim);
-            if flags / 2 % 2 != 0 {
-                upd += load_tile(update2, row * dim);
+        let s_base = r * num_streams * dim;
+        if flags & 1 != 0 {
+            let mut upd = update1[r, c];
+            if flags & 2 != 0 {
+                upd = upd + update2[r, c];
             }
             if num_streams > 0 {
-                let s0 = load_tile(streams, s_base);
-                store_tile(streams, s_base, fma(upd, wf0, s0 * rf0));
+                streams[s_base + c] = fma(upd, wf0, streams[s_base + c] * rf0);
             }
             if num_streams > 1 {
-                let s1 = load_tile(streams, s_base + dim);
-                store_tile(streams, s_base + dim, fma(upd, wf1, s1 * rf1));
+                streams[s_base + dim + c] = fma(upd, wf1, streams[s_base + dim + c] * rf1);
             }
             if num_streams > 2 {
-                let s2 = load_tile(streams, s_base + dim * 2);
-                store_tile(streams, s_base + dim * 2, fma(upd, wf2, s2 * rf2));
+                streams[s_base + dim * 2 + c] = fma(upd, wf2, streams[s_base + dim * 2 + c] * rf2);
             }
             if num_streams > 3 {
-                let s3 = load_tile(streams, s_base + dim * 3);
-                store_tile(streams, s_base + dim * 3, fma(upd, wf3, s3 * rf3));
+                streams[s_base + dim * 3 + c] = fma(upd, wf3, streams[s_base + dim * 3 + c] * rf3);
             }
         }
-        let mut mx1 = 0.0;
-        let mut mx2 = 0.0;
-        if flags / 4 % 2 != 0 {
-            if num_streams > 0 {
-                mx1 = fma(r1_0, load_tile(streams, s_base), mx1);
-            }
-            if num_streams > 1 {
-                mx1 = fma(r1_1, load_tile(streams, s_base + dim), mx1);
-            }
-            if num_streams > 2 {
-                mx1 = fma(r1_2, load_tile(streams, s_base + dim * 2), mx1);
-            }
-            if num_streams > 3 {
-                mx1 = fma(r1_3, load_tile(streams, s_base + dim * 3), mx1);
-            }
-        }
-        if flags / 8 % 2 != 0 {
-            if num_streams > 0 {
-                mx2 = fma(r2_0, load_tile(streams, s_base), mx2);
-            }
-            if num_streams > 1 {
-                mx2 = fma(r2_1, load_tile(streams, s_base + dim), mx2);
-            }
-            if num_streams > 2 {
-                mx2 = fma(r2_2, load_tile(streams, s_base + dim * 2), mx2);
-            }
-            if num_streams > 3 {
-                mx2 = fma(r2_3, load_tile(streams, s_base + dim * 3), mx2);
-            }
-        }
+        let s1_off = select(num_streams > 1, s_base + dim + c, s_base + c);
+        let s2_off = select(num_streams > 2, s_base + dim * 2 + c, s_base + c);
+        let s3_off = select(num_streams > 3, s_base + dim * 3 + c, s_base + c);
+        let w1_0 = select(flags & 4 != 0 && num_streams > 0, r1_0, 0.0);
+        let w1_1 = select(flags & 4 != 0 && num_streams > 1, r1_1, 0.0);
+        let w1_2 = select(flags & 4 != 0 && num_streams > 2, r1_2, 0.0);
+        let w1_3 = select(flags & 4 != 0 && num_streams > 3, r1_3, 0.0);
+        let w2_0 = select(flags & 8 != 0 && num_streams > 0, r2_0, 0.0);
+        let w2_1 = select(flags & 8 != 0 && num_streams > 1, r2_1, 0.0);
+        let w2_2 = select(flags & 8 != 0 && num_streams > 2, r2_2, 0.0);
+        let w2_3 = select(flags & 8 != 0 && num_streams > 3, r2_3, 0.0);
+        let sv0 = select(num_streams > 0, streams[s_base + c], 0.0);
+        let sv1 = select(num_streams > 1, streams[s1_off], 0.0);
+        let sv2 = select(num_streams > 2, streams[s2_off], 0.0);
+        let sv3 = select(num_streams > 3, streams[s3_off], 0.0);
+        let mx1 = fma(w1_3, sv3, fma(w1_2, sv2, fma(w1_1, sv1, w1_0 * sv0)));
+        let mx2 = fma(w2_3, sv3, fma(w2_2, sv2, fma(w2_1, sv1, w2_0 * sv0)));
         let o1 = round_to(bf16, mx1);
         let o2 = round_to(bf16, mx2);
         let inv_rms1 = rsqrt(mean(o1 * o1) + eps);
         let inv_rms2 = rsqrt(mean(o2 * o2) + eps);
-        if flags / 4 % 2 != 0 {
-            let nw1 = load_tile(norm1_w, 0);
-            store_tile(out1, row * dim, o1 * inv_rms1 * nw1);
+        if flags & 4 != 0 {
+            out1[r, c] = o1 * inv_rms1 * norm1_w[c];
         }
-        if flags / 8 % 2 != 0 {
-            let nw2 = load_tile(norm2_w, 0);
-            store_tile(out2, row * dim, o2 * inv_rms2 * nw2);
+        if flags & 8 != 0 {
+            out2[r, c] = o2 * inv_rms2 * norm2_w[c];
         }
     }
 
@@ -136,7 +117,7 @@ kernel ml5_wide_residual_op(
     }
 }
 
-#[doc("Mistral 5 standalone BF16 -> BF16 RMSNorm (declarative TileProgram).")]
+#[doc("Mistral 5 standalone BF16 -> BF16 RMSNorm (declarative ScalarKernel).")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel ml5_rmsnorm_bf16(
     act x: bf16,
@@ -146,21 +127,14 @@ kernel ml5_rmsnorm_bf16(
     param dim: u32,
     param eps: f32,
 ) {
-    tile_program rows(rows = num_tokens, width = dim) {
-        let xv = load_tile(x, row * dim);
-        let wt = load_tile(w, 0);
-        store_tile(y, row * dim, rms_norm(xv, wt, eps));
-    }
-
-    schedule {
-        threads: 256,
-        tile: (1, 1, 256),
-        unroll: 4,
-        reduce: block,
+    reduce_rows r in 0..num_tokens, c in 0..dim {
+        let xv = x[r, c];
+        let inv = rsqrt(mean(xv * xv) + eps);
+        y[r, c] = xv * inv * w[c];
     }
 }
 
-#[doc("Mistral 5 standalone BF16 -> BF16 LayerNorm (declarative TileProgram).")]
+#[doc("Mistral 5 standalone BF16 -> BF16 LayerNorm (declarative ScalarKernel).")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel ml5_layernorm_bf16(
     act x: bf16,
@@ -171,21 +145,12 @@ kernel ml5_layernorm_bf16(
     param dim: u32,
     param eps: f32,
 ) {
-    tile_program rows(rows = num_tokens, width = dim) {
-        let xv = load_tile(x, row * dim);
+    reduce_rows r in 0..num_tokens, c in 0..dim {
+        let xv = x[r, c];
         let m = mean(xv);
         let d = xv - m;
         let inv_std = rsqrt(mean(d * d) + eps);
-        let wt = load_tile(w, 0);
-        let bt = load_tile(b, 0);
-        store_tile(y, row * dim, fma(d * inv_std, wt, bt));
-    }
-
-    schedule {
-        threads: 256,
-        tile: (1, 1, 256),
-        unroll: 4,
-        reduce: block,
+        y[r, c] = fma(d * inv_std, w[c], b[c]);
     }
 }
 
@@ -388,7 +353,7 @@ kernel ml5_gdp_delta_householder3(
     );
 }
 
-#[doc("Mistral 5 GDP Mamba-2 gated RMSNorm (norm_before_gate = false, group_size = 64, declarative TileProgram).")]
+#[doc("Mistral 5 GDP Mamba-2 gated RMSNorm (norm_before_gate = false, group_size = 64, declarative ScalarKernel).")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel ml5_gdp_mamba2_gated_rmsnorm(
     state out: bf16,
@@ -401,13 +366,13 @@ kernel ml5_gdp_mamba2_gated_rmsnorm(
     param gate_offset: u32,
     param eps: f32,
 ) {
-    tile_program group_rows(rows = n_heads, groups = num_tokens, width = head_v_dim) {
-        let_int o_base = group * n_heads * head_v_dim + row * head_v_dim;
-        let_int g_base = group * gate_stride + gate_offset + row * head_v_dim;
-        let_int w_base = row * head_v_dim;
-        let xv = load_tile(out, o_base) * silu(load_tile(qkv_gate, g_base));
-        let wt = load_tile(norm_w, w_base);
-        store_tile(out, o_base, rms_norm(xv, wt, eps));
+    reduce_rows g in 0..num_tokens, r in 0..n_heads, c in 0..head_v_dim {
+        let o_base = g * n_heads * head_v_dim + r * head_v_dim;
+        let g_base = g * gate_stride + gate_offset + r * head_v_dim;
+        let w_base = r * head_v_dim;
+        let xv = out[o_base + c] * silu(qkv_gate[g_base + c]);
+        let inv = rsqrt(mean(xv * xv) + eps);
+        out[o_base + c] = xv * inv * norm_w[w_base + c];
     }
 
     schedule {
@@ -441,7 +406,7 @@ kernel ml5_dsa_kv_append_nvfp4 {
     );
 }
 
-#[doc("Mistral 5 DSA lightning indexer K LayerNorm + cache append (idx_dim = 128, declarative TileProgram).")]
+#[doc("Mistral 5 DSA lightning indexer K LayerNorm + cache append (idx_dim = 128, declarative ScalarKernel).")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel ml5_dsa_idx_k_norm_append(
     act kw: bf16,
@@ -454,14 +419,12 @@ kernel ml5_dsa_idx_k_norm_append(
     param kw_stride: u32,
     param eps: f32,
 ) {
-    tile_program rows(rows = num_tokens, width = idx_dim) {
-        let xv = load_tile(kw, row * kw_stride);
+    reduce_rows r in 0..num_tokens, c in 0..idx_dim {
+        let xv = kw[r * kw_stride + c];
         let m = mean(xv);
         let d = xv - m;
         let inv_std = rsqrt(mean(d * d) + eps);
-        let wt = load_tile(k_norm_w, 0);
-        let bt = load_tile(k_norm_b, 0);
-        store_tile(idx_k_cache, (start_pos + row) * idx_dim, fma(d * inv_std, wt, bt));
+        idx_k_cache[(start_pos + r) * idx_dim + c] = fma(d * inv_std, k_norm_w[c], k_norm_b[c]);
     }
 
     schedule {
@@ -519,7 +482,7 @@ kernel ml5_dsa_mqa_attention_nvfp4 {
     );
 }
 
-#[doc("Mistral 5 in-place clamped squared-ReLU activation on BF16 tensor (declarative TileProgram).")]
+#[doc("Mistral 5 in-place clamped squared-ReLU activation on BF16 tensor (declarative ScalarKernel).")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel ml5_clamped_relu2_inplace(
     state x: bf16,
@@ -527,15 +490,10 @@ kernel ml5_clamped_relu2_inplace(
     param clamp_scale: f32,
     param inv_clamp_scale: f32,
 ) {
-    tile_program elements(count = num_elements) {
-        let v = load_tile(x, 0);
-        let c = round_to(bf16, clamp_scale * tanh(min(max(v * inv_clamp_scale, -10.0), 10.0)));
-        store_tile(x, 0, relu2(c));
-    }
-
-    schedule {
-        threads: 256,
-        tile: (1, 1, 256),
+    map idx in 0..num_elements {
+        let v = x[idx];
+        let c = round_to(bf16, clamp_scale * tanh(clamp(v * inv_clamp_scale, -10.0, 10.0)));
+        x[idx] = relu2(c);
     }
 }
 
@@ -661,24 +619,12 @@ kernel ml5_moe_nvfp4_w2_combine {
     );
 }
 
-#[doc("Mistral 5 batched 256-point Fast Walsh-Hadamard Transform (BF16 -> F32, 1 warp per 256-chunk, declarative TileProgram).")]
+#[doc("Mistral 5 batched 256-point Fast Walsh-Hadamard Transform (BF16 -> F32, 1 warp per 256-chunk).")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
-kernel ml5_fwht256_bf16_to_f32(
-    act src: bf16,
-    out dst: f32,
-    param rows: u32,
-    param k: u32,
-) {
-    tile_program group_rows(rows = k / 256, groups = rows, width = 256) {
-        let x = load_tile(src, group * k + row * 256);
-        let y = fwht256(x);
-        store_tile(dst, group * k + row * 256, y);
-    }
-
-    schedule {
-        threads: 32,
-        tile: (1, 1, 256),
-    }
+kernel ml5_fwht256_bf16_to_f32 {
+    utility_desc(
+        op = fwht256_bf16_to_f32,
+    );
 }
 
 #[doc("Mistral 5 fast pre-rotated AbsVQ-4D-256 W1 + clamped squared-ReLU (declarative Contract IR, SMEM LUT, autotuned on RTX 5090).")]
@@ -775,7 +721,7 @@ kernel ml5_moe_absvq256_w2_combine_rot {
     }
 }
 
-#[doc("Mistral 5 DSA lightning indexer K LayerNorm + FP8 E4M3 per-token scaled cache append (132 B/tok/layer, declarative TileProgram).")]
+#[doc("Mistral 5 DSA lightning indexer K LayerNorm + FP8 E4M3 per-token scaled cache append (132 B/tok/layer, declarative ScalarKernel).")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel ml5_dsa_idx_k_norm_append_fp8(
     act kw: bf16,
@@ -789,16 +735,18 @@ kernel ml5_dsa_idx_k_norm_append_fp8(
     param kw_stride: u32,
     param eps: f32,
 ) {
-    tile_program rows(rows = num_tokens, width = idx_dim) {
-        let xv = load_tile(kw, row * kw_stride);
+    reduce_rows r in 0..num_tokens, c in 0..idx_dim {
+        let xv = kw[r * kw_stride + c];
         let m = mean(xv);
         let d = xv - m;
         let inv_std = rsqrt(mean(d * d) + eps);
-        let y = fma(d * inv_std, load_tile(k_norm_w, 0), load_tile(k_norm_b, 0));
-        let amax = reduce_max(abs(y));
-        let sc = max(amax * 0.002232143, 0.000000000001);
-        store_tile(idx_k_q, (start_pos + row) * idx_dim, y / sc);
-        store_scalar(idx_k_s, start_pos + row, sc);
+        let y = fma(d * inv_std, k_norm_w[c], k_norm_b[c]);
+        let amax = max(abs(y));
+        let sc = max(amax * 2.232143e-3, 1e-12);
+        idx_k_q[(start_pos + r) * idx_dim + c] = y / sc;
+        once {
+            idx_k_s[start_pos + r] = sc;
+        }
     }
 
     schedule {
@@ -819,7 +767,7 @@ kernel ml5_dsa_indexer_scores_fp8 {
     );
 }
 
-#[doc("Mistral 5 GPU F32 slice copy helper for GDP snapshot rollback (declarative TileProgram).")]
+#[doc("Mistral 5 GPU F32 slice copy helper for GDP snapshot rollback (declarative ScalarKernel).")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel ml5_copy_f32(
     act src: f32,
@@ -827,18 +775,12 @@ kernel ml5_copy_f32(
     param num_elements: u32,
     param src_offset: u32,
 ) {
-    tile_program elements(count = num_elements) {
-        let v = load_tile(src, src_offset);
-        store_tile(dst, 0, v);
-    }
-
-    schedule {
-        threads: 256,
-        tile: (1, 1, 256),
+    map idx in 0..num_elements {
+        dst[idx] = src[src_offset + idx];
     }
 }
 
-#[doc("Mistral 5 fused MTP input preparation: gather embed + optional RMSNorms + concat [e || h] (declarative TileProgram).")]
+#[doc("Mistral 5 fused MTP input preparation: gather embed + optional RMSNorms + concat [e || h] (declarative ScalarKernel).")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel ml5_mtp_embed_concat_norm(
     weight embed_table: bf16,
@@ -852,32 +794,23 @@ kernel ml5_mtp_embed_concat_norm(
     param apply_norms: u32,
     param eps: f32,
 ) {
-    tile_program rows(rows = num_tokens, width = dim) {
-        let_int tok = load_idx(token_ids, row);
-        let ev = load_tile(embed_table, tok * dim);
-        let hv = load_tile(h_in, row * dim);
+    reduce_rows r in 0..num_tokens, c in 0..dim {
+        let tok = token_ids[r];
+        let ev = embed_table[tok * dim + c];
+        let hv = h_in[r, c];
         let inv_e = rsqrt(mean(ev * ev) + eps);
         let inv_h = rsqrt(mean(hv * hv) + eps);
         if apply_norms == 0 {
-            store_tile(out, row * dim * 2, ev);
-            store_tile(out, row * dim * 2 + dim, hv);
+            out[r * dim * 2 + c] = ev;
+            out[r * dim * 2 + dim + c] = hv;
         } else {
-            let we = load_tile(norm_e_w, 0);
-            let wh = load_tile(norm_h_w, 0);
-            store_tile(out, row * dim * 2, ev * inv_e * we);
-            store_tile(out, row * dim * 2 + dim, hv * inv_h * wh);
+            out[r * dim * 2 + c] = ev * inv_e * norm_e_w[c];
+            out[r * dim * 2 + dim + c] = hv * inv_h * norm_h_w[c];
         }
-    }
-
-    schedule {
-        threads: 256,
-        tile: (1, 1, 256),
-        unroll: 4,
-        reduce: block,
     }
 }
 
-#[doc("Mistral 5 fused residual add (1 or 2 deltas) + RMSNorm in BF16 (declarative TileProgram).")]
+#[doc("Mistral 5 fused residual add (1 or 2 deltas) + RMSNorm in BF16 (declarative ScalarKernel).")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel ml5_add_rmsnorm_bf16(
     state residual: bf16,
@@ -890,22 +823,15 @@ kernel ml5_add_rmsnorm_bf16(
     param has_delta2: u32,
     param eps: f32,
 ) {
-    tile_program rows(rows = num_tokens, width = dim) {
-        let mut v = load_tile(residual, row * dim) + load_tile(delta1, row * dim);
+    reduce_rows r in 0..num_tokens, c in 0..dim {
         if has_delta2 != 0 {
-            v += load_tile(delta2, row * dim);
+            residual[r, c] = residual[r, c] + delta1[r, c] + delta2[r, c];
+        } else {
+            residual[r, c] = residual[r, c] + delta1[r, c];
         }
-        let vb = round_to(bf16, v);
-        store_tile(residual, row * dim, vb);
-        let wt = load_tile(norm_w, 0);
-        store_tile(out, row * dim, rms_norm(vb, wt, eps));
-    }
-
-    schedule {
-        threads: 256,
-        tile: (1, 1, 256),
-        unroll: 4,
-        reduce: block,
+        let vb = residual[r, c];
+        let inv = rsqrt(mean(vb * vb) + eps);
+        out[r, c] = vb * inv * norm_w[c];
     }
 }
 
@@ -924,13 +850,13 @@ kernel ml5_dsa_kv_gather_nvfp4(
     param n_tok: u32,
     param use_sparse: u32,
 ) {
-    tile_program rows(rows = n_tok, width = 32) {
-        let_int k_pos = select_idx(use_sparse != 0, load_idx(topk_indices, row), row);
-        store_int(dst_k_q, row * 32 + elem, load_idx(src_k_q, k_pos * 32 + elem));
-        store_int(dst_v_q, row * 32 + elem, load_idx(src_v_q, k_pos * 32 + elem));
-        if elem < 8 {
-            store_int(dst_k_s, row * 8 + elem, load_idx(src_k_s, k_pos * 8 + elem));
-            store_int(dst_v_s, row * 8 + elem, load_idx(src_v_s, k_pos * 8 + elem));
+    reduce_rows r in 0..n_tok, c in 0..32 {
+        let k_pos = select(use_sparse != 0, topk_indices[r], r);
+        dst_k_q[r * 32 + c] = src_k_q[k_pos * 32 + c];
+        dst_v_q[r * 32 + c] = src_v_q[k_pos * 32 + c];
+        if c < 8 {
+            dst_k_s[r * 8 + c] = src_k_s[k_pos * 8 + c];
+            dst_v_s[r * 8 + c] = src_v_s[k_pos * 8 + c];
         }
     }
 

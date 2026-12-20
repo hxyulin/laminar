@@ -29,13 +29,13 @@ use crate::dsl::{
         BlockBinaryOp, BlockExpr, BlockKernel, BlockReduceOp, BlockStmt, BlockType, LaneStmt,
         LaunchGeometry, PdlOp, ScalarType, SharedAlloc,
     },
+    epilogue_expr::TileParam,
     eval_block_ir::EvalScalar,
     schedule::{
         KReductionOrder, L2Swizzle, LoadPolicy, MmaInst, OccupancyContract, PdlPolicy, PdlTrigger,
         ReduceScope, StagingMode, TileSchedule, WarpSpecialize,
     },
     spec::QuantEncoding,
-    tile_ir::TileParam,
 };
 
 /// Upper bound of a `0..bound` range in a [`ScalarDomain`] or `for` loop.
@@ -1085,7 +1085,7 @@ pub fn lower_scalar_kernel_to_block_ir_with_schedule(
             let threads = launch.block_dim[0];
             ctx.var_types.insert(idx_var.clone(), ScalarType::U32);
             let mut body = Vec::new();
-            if schedule.pdl.enabled && schedule.pdl.wait_after_preload {
+            if schedule.pdl.enabled {
                 body.push(BlockStmt::Pdl(PdlOp::Wait));
             }
             if schedule.pdl.enabled && matches!(schedule.pdl.trigger, PdlTrigger::EarlyStage(_)) {
@@ -1677,7 +1677,7 @@ fn lower_reduce_rows(
             var(row_var).to_u64() * cols_u32_expr.to_u64(),
         ));
     }
-    if schedule.pdl.enabled && schedule.pdl.wait_after_preload {
+    if schedule.pdl.enabled {
         full_body.push(BlockStmt::Pdl(PdlOp::Wait));
     }
     if schedule.pdl.enabled && matches!(schedule.pdl.trigger, PdlTrigger::EarlyStage(_)) {

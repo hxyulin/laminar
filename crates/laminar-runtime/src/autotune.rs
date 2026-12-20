@@ -537,16 +537,6 @@ impl GpuParityOracle {
             _ => 8u64,
         };
         let declared_outputs: std::collections::BTreeSet<String> = match &prog.body {
-            KernelBody::TileProgram(tp) => tp
-                .params
-                .iter()
-                .filter_map(|p| match p {
-                    laminar_core::dsl::TileParam::Buffer {
-                        name, read_only, ..
-                    } if !*read_only => Some(name.clone()),
-                    _ => None,
-                })
-                .collect(),
             KernelBody::ScalarKernel(sk) => sk
                 .params
                 .iter()
@@ -970,27 +960,19 @@ fn resolve_scalar_usize(program: &KernelProgram, ctx: CostContext, param_name: &
                 _ => 1,
             }
         }
-        KernelBody::TileProgram(tp) => {
-            let w = tp.static_width().unwrap_or(3072);
-            match lower.as_str() {
-                "hidden" | "k" | "cols" | "width" | "dim" | "d" | "n" => w,
-                "rows" | "m" | "num_rows" | "num_tokens" => ctx.batch.max(1),
-                "streams" | "num_streams" => 3,
-                "groups" | "num_groups" | "heads" | "num_heads" => 4,
-                "flags" => 15,
-                "num_elems" | "count" | "total" | "total_elems" => (ctx.batch.max(4) * w).max(4096),
-                "inter" | "intermediate" => 1152,
-                _ => 1,
-            }
-        }
         KernelBody::ScalarKernel(sk) => {
             let w = sk.static_width().unwrap_or(3072);
             match lower.as_str() {
-                "hidden" | "k" | "cols" | "width" | "dim" | "d" | "n" => w,
-                "rows" | "m" | "num_rows" | "num_tokens" => ctx.batch.max(1),
+                "hidden" | "k" | "cols" | "width" | "dim" | "d" | "n" | "group_size"
+                | "weight_len" => w,
+                "rows" | "m" | "num_rows" | "num_tokens" | "total_groups" => ctx.batch.max(1),
+                "streams" | "num_streams" | "hc_count" | "groups" | "num_groups" | "heads"
+                | "num_heads" => 4,
+                "flags" => 15,
                 "n_elems" | "num_elems" | "count" | "total" | "total_elems" => {
                     (ctx.batch.max(4) * w).max(4096)
                 }
+                "inter" | "intermediate" => 1152,
                 _ => 1,
             }
         }

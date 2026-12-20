@@ -481,10 +481,6 @@ pub fn verify_program_memory_model(
             ];
             m.verify(&ops)
         }
-        KernelBody::TileProgram(tp) => {
-            let (model, ops) = synthesize_tile_program_memory_model(tp, sched.block_threads);
-            model.verify(&ops)
-        }
         KernelBody::ScalarKernel(_) => {
             // Verified by all 4 BlockIr passes (including Pass 2 barrier synthesis & Pass 4 SMEM epochs).
             Ok(())
@@ -552,98 +548,6 @@ pub fn verify_program_memory_model(
         }
         _ => Ok(()),
     }
-}
-
-/// Synthesizes the exact CTA shared-memory model and synchronization skeleton for a
-/// [`crate::dsl::tile_ir::TileProgramSpec`] reduction schedule.
-#[must_use]
-pub fn synthesize_tile_program_memory_model(
-    spec: &crate::dsl::tile_ir::TileProgramSpec,
-    block_threads: u32,
-) -> (CtaMemoryModel, Vec<SyncOp>) {
-    use crate::dsl::tile_ir::TileStmt;
-
-    fn emit_reduce_sync_ops(region: usize, need_trailing: bool, out: &mut Vec<SyncOp>) {
-        out.push(SyncOp::Access(SharedAccess {
-            label: "write_warp_reduce".to_owned(),
-            region,
-            kind: AccessKind::Write,
-            scope: AccessScope::DisjointPerLane,
-        }));
-        out.push(SyncOp::CtaBarrier);
-        out.push(SyncOp::Access(SharedAccess {
-            label: "read_warp_reduce".to_owned(),
-            region,
-            kind: AccessKind::Read,
-            scope: AccessScope::CrossWarp,
-        }));
-        if need_trailing {
-            out.push(SyncOp::CtaBarrier);
-        }
-    }
-
-    fn walk_stmts(stmts: &[TileStmt], region: usize, need_trailing: bool, out: &mut Vec<SyncOp>) {
-        for stmt in stmts {
-            match stmt {
-                TileStmt::Let { expr, .. } | TileStmt::Assign { expr, .. } => {
-                    if expr.contains_reduction() {
-                        emit_reduce_sync_ops(region, need_trailing, out);
-                    }
-                }
-                TileStmt::Store { value, .. }
-                | TileStmt::StoreScalar { value, .. }
-                | TileStmt::StorePtrTile { value, .. } => {
-                    if value.contains_reduction() {
-                        emit_reduce_sync_ops(region, need_trailing, out);
-                    }
-                }
-                TileStmt::LetInt { .. }
-                | TileStmt::AssignInt { .. }
-                | TileStmt::StoreInt { .. }
-                | TileStmt::StorePtrInt { .. } => {}
-                TileStmt::If {
-                    then_body,
-                    else_body,
-                    ..
-                } => {
-                    walk_stmts(then_body, region, need_trailing, out);
-                    walk_stmts(else_body, region, need_trailing, out);
-                }
-                TileStmt::Once { body } => {
-                    walk_stmts(body, region, need_trailing, out);
-                }
-                TileStmt::ForUnroll { var, body, .. } => {
-                    let mut inner = Vec::new();
-                    walk_stmts(body, region, need_trailing, &mut inner);
-                    if !inner.is_empty() {
-                        out.push(SyncOp::Loop {
-                            label: format!("for_{var}"),
-                            body: inner,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    let mut m = CtaMemoryModel::new();
-    let threads = block_threads.max(32);
-    let warps = (threads.div_ceil(32)) as usize;
-    if !spec.has_reduction()
-        || warps <= 1
-        || matches!(
-            spec.domain,
-            crate::dsl::tile_ir::TileDomain::WarpRowParallel { .. }
-        )
-    {
-        return (m, Vec::new());
-    }
-    let tile_smem = m.add_region("tile_smem", 0, warps * 4);
-    let need_trailing_barrier = spec.count_reductions() > 1 || spec.has_reduction_in_loop();
-
-    let mut ops = Vec::new();
-    walk_stmts(&spec.stmts, tile_smem, need_trailing_barrier, &mut ops);
-    (m, ops)
 }
 
 fn verify_hc_prefill_mxfp8_pattern() -> Result<(), Vec<MemoryRace>> {

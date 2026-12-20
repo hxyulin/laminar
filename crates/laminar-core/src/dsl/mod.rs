@@ -70,10 +70,6 @@ mod lower_scan_cuda_gdn;
 #[cfg(feature = "backend-metal")]
 pub mod lower_scan_metal;
 #[cfg(feature = "backend-cuda")]
-pub mod lower_tile_cuda;
-#[cfg(feature = "backend-metal")]
-pub mod lower_tile_metal;
-#[cfg(feature = "backend-cuda")]
 pub mod lower_tiled_gemm_cuda;
 #[cfg(feature = "backend-cuda")]
 mod lower_tiled_gemm_cuda_nvfp4;
@@ -100,13 +96,13 @@ pub mod quant;
 #[cfg(feature = "reference-eval")]
 pub mod reference_eval;
 pub mod scalar_codec;
+pub(crate) mod scalar_helpers;
 pub mod scalar_ir;
 pub mod scan_ir;
 pub mod schedule;
 pub mod spec;
 pub mod stdlib;
 pub mod tactic;
-pub mod tile_ir;
 pub mod tiled_gemm_ir;
 pub mod tune;
 pub mod utility_ir;
@@ -275,7 +271,6 @@ pub use stdlib::{
     stdlib_qwen4_experts_down_combine_nvfp4_decode,
 };
 pub use tactic::{KernelContract, KernelRequirements, KernelTactic, ResolvedTacticCandidate};
-pub use tile_ir::{TileDomain, TileProgramSpec, TileStmt, TileStoreOp, ValueKind};
 pub use tiled_gemm_ir::{OutputFusion, TiledGemmSpec, TiledGemmSwizzle};
 pub use tune::{
     KNOWN_SCHEDULE_FIELDS, KNOWN_TARGET_PROPS, TuneBinOp, TuneConstraint, TuneExpr, TuneParam,

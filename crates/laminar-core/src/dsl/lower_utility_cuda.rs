@@ -3,9 +3,9 @@
 use std::fmt::Write as _;
 
 use crate::dsl::{
+    epilogue_expr::TileParam,
     lower_cuda::{cuda_launch_attrs, format_cuda_tile_signature},
     spec::KernelProgram,
-    tile_ir::TileParam,
     utility_ir::{UtilityOp, UtilitySpec},
 };
 

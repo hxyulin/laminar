@@ -4,8 +4,8 @@ use std::fmt::Write as _;
 
 use crate::dsl::{
     dflash_ir::{DflashOp, DflashSpec},
+    epilogue_expr::TileParam,
     spec::QuantEncoding,
-    tile_ir::TileParam,
 };
 
 /// Emits shared self-contained Metal helper functions for `DflashDesc` kernels.

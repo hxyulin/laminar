@@ -21,7 +21,6 @@ use crate::{
         moe_ir::MoeSpec,
         scan_ir::ScanSpec,
         schedule::{TargetArch, TileSchedule},
-        tile_ir::TileProgramSpec,
         tiled_gemm_ir::TiledGemmSpec,
         tune::TuneSpace,
         utility_ir::UtilitySpec,
@@ -812,8 +811,6 @@ pub enum KernelBody {
         /// Reduction block size (e.g. `256`).
         block_threads: usize,
     },
-    /// Composable Row/Tile Descriptor IR lowering to zero-overhead CUDA, Metal, Vulkan, and CPU code.
-    TileProgram(TileProgramSpec),
     /// First-class inline `.lam` scalar kernel (`map` / `reduce_rows`) lowered directly to
     /// 4-pass-verified [`BlockIr`](super::block_ir) for CUDA, Metal, Vulkan, Keel, CPU, and FP64 oracle.
     ScalarKernel(super::scalar_ir::ScalarKernelSpec),
@@ -883,7 +880,6 @@ impl KernelBody {
             Self::Hint4XlMoe { .. } => "hint4xl_moe",
             Self::MoeRouter { .. } => "moe_router",
             Self::ArgmaxPartials { .. } => "argmax_partials",
-            Self::TileProgram(_) => "tile_program",
             Self::ScalarKernel(_) => "scalar_kernel",
             Self::Contract(_) => "contract",
             Self::TiledGemmDesc(_) => "tiled_gemm_desc",
@@ -933,7 +929,6 @@ impl KernelBody {
             Self::Hint4XlGemm { .. } | Self::Hint4XlMoe { .. } => QuantEncoding::Int8,
             Self::MoeRouter { .. } | Self::ArgmaxPartials { .. } => QuantEncoding::F32,
             Self::AdamWStep { param_enc, .. } => *param_enc,
-            Self::TileProgram(tp) => tp.primary_encoding(),
             Self::ScalarKernel(s) => s.primary_encoding(),
             Self::Contract(c) => c.weight_enc,
             Self::TiledGemmDesc(g) => g.weight_enc,
@@ -1048,9 +1043,6 @@ impl KernelProgram {
     pub fn read_only_param_names(&self) -> std::collections::BTreeSet<String> {
         let mut out = std::collections::BTreeSet::new();
         match &self.body {
-            KernelBody::TileProgram(tp) => {
-                out.extend(tp.read_only_param_names());
-            }
             KernelBody::ScalarKernel(s) => {
                 out.extend(s.read_only_param_names());
             }

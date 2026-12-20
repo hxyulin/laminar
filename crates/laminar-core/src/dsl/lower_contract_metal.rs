@@ -17,9 +17,9 @@ use std::fmt::Write as _;
 use crate::dsl::{
     codec::FormatCodec,
     contract_ir::{AbsVqVariant, ContractGeometry, ContractSpec},
+    epilogue_expr::{IndexExpr, TileBinaryOp, TileExpr, TileParam, TileUnaryOp},
     schedule::TileSchedule,
     spec::{KernelProgram, QuantEncoding},
-    tile_ir::{IndexExpr, TileBinaryOp, TileExpr, TileParam, TileUnaryOp},
 };
 
 /// Emits a [`ContractSpec`] as an Apple Silicon Metal `kernel void` function into `out`.

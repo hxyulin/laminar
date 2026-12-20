@@ -228,13 +228,13 @@ pub(super) fn emit_fused_elementwise(
     act_enc: QuantEncoding,
     program: &KernelProgram,
 ) -> [u32; 3] {
-    if let Some(tp) = crate::dsl::tile_ir::TileProgramSpec::try_from_pointwise(
+    if let Some(sk) = crate::dsl::scalar_ir::ScalarKernelSpec::try_from_pointwise(
         num_inputs,
         steps,
         output_steps,
         act_enc,
     ) {
-        return crate::dsl::lower_tile_metal::emit_tile_program_metal(out, sym, &tp, program);
+        return crate::dsl::scalar_helpers::emit_scalar_helper_metal(out, sym, &sk, program);
     }
     let threads = program.schedule.block_threads.max(32);
     let ty = act_enc.metal_storage_type();
@@ -321,8 +321,8 @@ pub(super) fn emit_layer_norm(
     act_enc: QuantEncoding,
     program: &KernelProgram,
 ) -> [u32; 3] {
-    let tp = crate::dsl::tile_ir::TileProgramSpec::layer_norm(has_bias, act_enc);
-    let _ = crate::dsl::lower_tile_metal::emit_tile_program_metal(out, sym, &tp, program);
+    let sk = crate::dsl::scalar_ir::ScalarKernelSpec::layer_norm(has_bias, act_enc);
+    let _ = crate::dsl::scalar_helpers::emit_scalar_helper_metal(out, sym, &sk, program);
     [1, 1, 1]
 }
 
@@ -372,7 +372,7 @@ pub(super) fn emit_softmax(
     backward: bool,
     program: &KernelProgram,
 ) -> [u32; 3] {
-    let tp = crate::dsl::tile_ir::TileProgramSpec::softmax(backward, act_enc);
-    let _ = crate::dsl::lower_tile_metal::emit_tile_program_metal(out, sym, &tp, program);
+    let sk = crate::dsl::scalar_ir::ScalarKernelSpec::softmax(backward, act_enc);
+    let _ = crate::dsl::scalar_helpers::emit_scalar_helper_metal(out, sym, &sk, program);
     [1, 1, 1]
 }

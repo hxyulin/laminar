@@ -203,6 +203,7 @@ struct KernelRowSliceCtx {
     int32_t out_row_base;
 };
 
+#define LAMINAR_HAS_ROW_SLICE 1
 static thread_local KernelRowSliceCtx tl_row_slice{-1, -1, 0, 0};
 
 struct RowSliceGuard {

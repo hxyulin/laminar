@@ -1468,7 +1468,7 @@ fn level_zero_declarative_vision_lam_parity_and_bench() {
     use std::time::Instant;
 
     use laminar_core::dsl::{
-        emit_level_zero, level_zero_contract_conv2d_dispatch, level_zero_tile_program_dispatch,
+        emit_level_zero, level_zero_contract_conv2d_dispatch,
         pack_weights_oihw_to_cpu_vnni_oc16_ic4,
     };
 
@@ -1782,7 +1782,7 @@ fn level_zero_declarative_vision_lam_parity_and_bench() {
         let blo = rt.alloc_host_f32(&lo).unwrap();
         let blat = rt.alloc_host_f32(&lat).unwrap();
         let bout = rt.alloc_host(pixels * ch * 4).unwrap();
-        let (gc, gs) = level_zero_tile_program_dispatch(pixels);
+        let (gc, gs) = ([pixels as u32, 1, 1], em.launch_block);
         imm.dispatch_sync(
             &kern,
             &[
@@ -1828,7 +1828,7 @@ fn level_zero_declarative_vision_lam_parity_and_bench() {
         let bgx = rt.alloc_host_f32(&gx).unwrap();
         let bgy = rt.alloc_host_f32(&gy).unwrap();
         let bc = rt.alloc_host(num_maps * 2 * 4).unwrap();
-        let (gc_d, gs_d) = level_zero_tile_program_dispatch(num_maps);
+        let (gc_d, gs_d) = ([num_maps as u32, 1, 1], em_d.launch_block);
         imm.dispatch_sync(
             &kern_d,
             &[

@@ -29,27 +29,37 @@ kernel qwen4_tiny_gemv_bf16_rows<N: dim = 1>(
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 HC down SiLU/hc_count + optional inject weight sigmoid (exact 6-arg ABI).")]
-#[pdl(enabled = false, wait_after_preload = false, trigger = early_stage(0))]
+#[doc("Qwen 4 HC down SiLU/hc_count + optional inject weight sigmoid (exact 6-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_hc_silu_div(
-    out down: bf16,
-    weight inj_logits: bf16,
-    out inj_w: f32,
+kernel qwen4_hc_silu_div<N: dim = 1>(
+    out down: Tensor<[N], bf16>,
+    weight inj_logits: Tensor<[N], bf16>,
+    out inj_w: Tensor<[N], f32>,
     param rows: i32,
     param hc_lowrank: i32,
     param hc_count: i32,
 ) {
-    tile_program elements(count = select_idx(rows * hc_lowrank > rows * hc_count, rows * hc_lowrank, rows * hc_count)) {
-        let inv_hc = 1.0 / hc_count;
-        if elem < rows * hc_lowrank {
-            let d = load_scalar(down, elem);
-            store_scalar(down, elem, silu(d * inv_hc));
+    schedule {
+        threads: 256,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
+        body r#"    const int64_t n_down = static_cast<int64_t>(rows) * static_cast<int64_t>(hc_lowrank);
+    const int64_t n_inj = static_cast<int64_t>(rows) * static_cast<int64_t>(hc_count);
+    const int64_t total = (n_down > n_inj) ? n_down : n_inj;
+    const float inv_hc = 1.0f / static_cast<float>(hc_count);
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) + static_cast<int64_t>(threadIdx.x);
+         idx < total; idx += stride) {
+        if (idx < n_down) {
+            const float d = siphon_dsl::bf16_to_f32(down[idx]);
+            down[idx] = siphon_dsl::f32_to_bf16(siphon_dsl::siluf(d * inv_hc));
         }
-        if non_null(inj_logits) && non_null(inj_w) && elem < rows * hc_count {
-            let il = load_scalar(inj_logits, elem);
-            store_scalar(inj_w, elem, 2.0 * sigmoid(il * inv_hc));
+        if (inj_logits != nullptr && inj_w != nullptr && idx < n_inj) {
+            const float il = siphon_dsl::bf16_to_f32(inj_logits[idx]);
+            inj_w[idx] = 2.0f * siphon_dsl::sigmoidf_fast(il * inv_hc);
         }
+    }"#;
     }
 }
 
@@ -720,7 +730,7 @@ kernel qwen4_hc_down_fp8_rows<N: dim = 1>(
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 hyper-connection sigmoid-weighted stream mix (exact 6-arg ABI, 128-bit vectorized).")]
+#[doc("Declarative ScalarKernel Qwen 4 hyper-connection sigmoid-weighted stream mix (exact 6-arg ABI).")]
 #[occupancy(min_blocks = 4, max_spills = 0)]
 kernel qwen4_hc_mix(
     weight up_logits: bf16,
@@ -730,19 +740,18 @@ kernel qwen4_hc_mix(
     param hidden: i32,
     param hc_count: i32,
 ) {
-    tile_program rows(rows = rows, width = hidden) {
-        let inv_hc = 1.0 / hc_count;
+    reduce_rows r in 0..rows, c in 0..hidden {
+        let inv_hc = 1.0 / f32(hc_count);
         let mut acc = 0.0;
         for s in 0..hc_count {
-            let u = load_tile(up_logits, (row * hc_count + s) * hidden);
-            let h = load_tile(hyper_normed, (row * hc_count + s) * hidden);
-            acc += sigmoid(u) * h;
+            let off = (r * u32(hc_count) + s) * u32(hidden) + c;
+            acc = acc + sigmoid(up_logits[off]) * hyper_normed[off];
         }
-        store_tile(mixed, row * hidden, acc * inv_hc);
+        mixed[r, c] = acc * inv_hc;
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 hyper-connection fused RMSNorm1p + stream mix (exact 9-arg ABI, 128-bit vectorized).")]
+#[doc("Declarative ScalarKernel Qwen 4 hyper-connection fused RMSNorm1p + stream mix (exact 9-arg ABI).")]
 #[occupancy(min_blocks = 4, max_spills = 0)]
 kernel qwen4_hc_mix_from_hyper(
     weight up_logits: bf16,
@@ -755,17 +764,17 @@ kernel qwen4_hc_mix_from_hyper(
     param hc_count: i32,
     param weight_len: i32,
 ) {
-    tile_program rows(rows = rows, width = hidden) {
-        let inv_hc = 1.0 / hc_count;
+    reduce_rows r in 0..rows, c in 0..hidden {
+        let inv_hc = 1.0 / f32(hc_count);
         let mut acc = 0.0;
         for s in 0..hc_count {
-            let u = load_tile(up_logits, (row * hc_count + s) * hidden);
-            let h = load_tile(hyper, (row * hc_count + s) * hidden);
-            let w = load_tile(norm_w, s * hidden % weight_len);
-            let ir = load_scalar(inv_rms, row * hc_count + s);
-            acc += sigmoid(u) * round_to(bf16, h * ir * (1.0 + w));
+            let sr = r * u32(hc_count) + s;
+            let off = sr * u32(hidden) + c;
+            let w_off = s * u32(hidden) % u32(weight_len) + c;
+            let ir = inv_rms[sr];
+            acc = acc + sigmoid(up_logits[off]) * round_to(bf16, hyper[off] * ir * (1.0 + norm_w[w_off]));
         }
-        store_tile(mixed, row * hidden, acc * inv_hc);
+        mixed[r, c] = acc * inv_hc;
     }
 }
 
@@ -1305,7 +1314,7 @@ kernel qwen4_ple_gather_bf16<N: dim = 1>(
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 staged FP8 E4M3 -> BF16 PLE dequantization (exact 4-arg ABI).")]
+#[doc("Declarative ScalarKernel Qwen 4 staged FP8 E4M3 -> BF16 PLE dequantization (exact 4-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_ple_dequant_staged_fp8(
     weight staged_fp8: fp8_e4m3,
@@ -1313,46 +1322,44 @@ kernel qwen4_ple_dequant_staged_fp8(
     out out: bf16,
     param total_elems: i32,
 ) {
-    tile_program elements(count = total_elems) {
-        let v = load_tile(staged_fp8, 0);
-        store_tile(out, 0, v * ple_weight_scale);
+    map idx in 0..total_elems {
+        out[idx] = staged_fp8[idx] * ple_weight_scale;
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 staged BF16 PLE vectorized copy (exact 3-arg ABI).")]
+#[doc("Declarative ScalarKernel Qwen 4 staged BF16 PLE copy (exact 3-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_ple_copy_staged_bf16(
     weight staged_bf16: bf16,
     out out: bf16,
     param total_elems: i32,
 ) {
-    tile_program elements(count = total_elems) {
-        let v = load_tile(staged_bf16, 0);
-        store_tile(out, 0, v);
+    map idx in 0..total_elems {
+        out[idx] = staged_bf16[idx];
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 PLE 2-token history update (exact 3-arg ABI).")]
+#[doc("Declarative ScalarKernel Qwen 4 PLE 2-token history update (exact 3-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_ple_update_hist(
     weight token_ids: u32,
     out token_hist: i64,
     param rows: i32,
 ) {
-    tile_program elements(count = 1) {
+    map idx in 0..1 {
         if rows > 0 {
             if rows == 1 {
-                store_int(token_hist, 0, load_idx(token_hist, 1));
-                store_int(token_hist, 1, load_idx(token_ids, 0));
+                token_hist[0] = token_hist[1];
+                token_hist[1] = i64(token_ids[0]);
             } else {
-                store_int(token_hist, 0, load_idx(token_ids, rows - 2));
-                store_int(token_hist, 1, load_idx(token_ids, rows - 1));
+                token_hist[0] = i64(token_ids[u32(rows - 2)]);
+                token_hist[1] = i64(token_ids[u32(rows - 1)]);
             }
         }
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 PLE signed-sqrt gating (exact 7-arg ABI, 128-bit vectorized fast path).")]
+#[doc("Declarative ScalarKernel Qwen 4 PLE signed-sqrt gating (exact 7-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_ple_gate(
     weight key_normed: bf16,
@@ -1363,13 +1370,11 @@ kernel qwen4_ple_gate(
     param hidden: i32,
     param hc_count: i32,
 ) {
-    tile_program rows(rows = rows * hc_count, width = hidden) {
-        let k = load_tile(key_normed, row * hidden);
-        let q = load_tile(query_normed, row * hidden);
-        let g_raw = reduce_sum(k * q) * rsqrt(hidden);
-        let sig = sigmoid(sign(g_raw) * sqrt(max(abs(g_raw), 0.000001)));
-        let v = load_tile(value, row / hc_count * hidden);
-        store_tile(gated_value, row * hidden, sig * v);
+    reduce_rows r in 0..rows * hc_count, c in 0..hidden {
+        let g_raw = sum(key_normed[r, c] * query_normed[r, c]) * rsqrt(f32(hidden));
+        let sig = sigmoid(sign(g_raw) * sqrt(max(abs(g_raw), 1e-6)));
+        let v_row = r / u32(hc_count);
+        gated_value[r, c] = sig * value[v_row * u32(hidden) + c];
     }
 }
 
@@ -1577,18 +1582,26 @@ kernel qwen4_ple_gather_bf16_batch<N: dim = 1>(
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 batched PLE 2-token history update via pointer table (exact 4-arg ABI).")]
+#[doc("Qwen 4 batched PLE 2-token history update via pointer table (exact 4-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_ple_update_hist_batch(
-    weight token_ids: u32,
-    weight hist_ptrs: u64,
-    weight slot_ids: i32,
+kernel qwen4_ple_update_hist_batch<N: dim = 1>(
+    weight token_ids: Tensor<[N], u32>,
+    weight hist_ptrs: Tensor<[N], u64>,
+    weight slot_ids: Tensor<[N], i32>,
     param batch: i32,
 ) {
-    tile_program elements(count = batch) {
-        let_int hist_p = load_idx(hist_ptrs, load_idx(slot_ids, elem));
-        store_ptr_int(i64, hist_p, 0, load_ptr_idx(i64, hist_p, 1));
-        store_ptr_int(i64, hist_p, 1, load_idx(token_ids, elem));
+    schedule {
+        threads: 256,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
+        body r#"    const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) + static_cast<int64_t>(threadIdx.x);
+         idx < static_cast<int64_t>(batch); idx += stride) {
+        int64_t* hist = reinterpret_cast<int64_t*>(static_cast<uintptr_t>(hist_ptrs[slot_ids[idx]]));
+        hist[0] = hist[1];
+        hist[1] = static_cast<int64_t>(token_ids[idx]);
+    }"#;
     }
 }
 
@@ -1768,44 +1781,59 @@ kernel qwen4_ple_dilated_conv_add_batch_verify(
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 batched PLE conv + token-history speculative commit (exact 9-arg ABI, 128-bit vectorized).")]
+#[doc("Qwen 4 batched PLE conv + token-history speculative commit (exact 9-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_ple_commit_batch(
-    weight x_hist: bf16,
-    weight token_ids: u32,
-    weight conv_ptrs: u64,
-    weight hist_ptrs: u64,
-    weight slot_ids: i32,
-    weight keep_per_stream: i32,
+kernel qwen4_ple_commit_batch<N: dim = 1>(
+    weight x_hist: Tensor<[N], bf16>,
+    weight token_ids: Tensor<[N], u32>,
+    weight conv_ptrs: Tensor<[N], u64>,
+    weight hist_ptrs: Tensor<[N], u64>,
+    weight slot_ids: Tensor<[N], i32>,
+    weight keep_per_stream: Tensor<[N], i32>,
     param batch: i32,
     param w: i32,
     param channels: i32,
 ) {
-    tile_program rows(rows = batch, width = channels) {
-        let_int slot = load_idx(slot_ids, row);
-        let_int keep = load_idx(keep_per_stream, row);
-        once {
-            let_int hist_p = load_idx(hist_ptrs, slot);
-            let_int mut h0 = load_ptr_idx(i64, hist_p, 0);
-            let_int mut h1 = load_ptr_idx(i64, hist_p, 1);
-            for j in 0..keep {
-                set_int h0 = h1;
-                set_int h1 = load_idx(token_ids, row * w + j);
-            }
-            store_ptr_int(i64, hist_p, 0, h0);
-            store_ptr_int(i64, hist_p, 1, h1);
+    schedule {
+        threads: 256,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
+        body r#"    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (row >= batch) return;
+
+    const int slot = slot_ids[row];
+    const int keep = keep_per_stream[row];
+    if (tid == 0) {
+        int64_t* hist = reinterpret_cast<int64_t*>(static_cast<uintptr_t>(hist_ptrs[slot]));
+        int64_t h0 = hist[0];
+        int64_t h1 = hist[1];
+        for (int j = 0; j < keep; ++j) {
+            h0 = h1;
+            h1 = static_cast<int64_t>(token_ids[static_cast<uint64_t>(row) * static_cast<uint64_t>(w) + static_cast<uint64_t>(j)]);
         }
-        let_int conv_p = load_idx(conv_ptrs, slot);
-        let_int keep_old = select_idx(9 - keep > 0, 9 - keep, 0);
-        for i in 0..keep_old {
-            let v = load_ptr_tile(bf16, conv_p, (i + keep) * channels);
-            store_ptr_tile(bf16, conv_p, i * channels, v);
+        hist[0] = h0;
+        hist[1] = h1;
+    }
+
+    __nv_bfloat16* conv = reinterpret_cast<__nv_bfloat16*>(static_cast<uintptr_t>(conv_ptrs[slot]));
+    const int keep_old = (9 - keep > 0) ? (9 - keep) : 0;
+    const int hist_start = (keep - 9 > 0) ? (keep - 9) : 0;
+    const uint64_t ch = static_cast<uint64_t>(channels);
+    for (int i = 0; i < keep_old; ++i) {
+        for (int c = tid; c < channels; c += static_cast<int>(blockDim.x)) {
+            conv[static_cast<uint64_t>(i) * ch + static_cast<uint64_t>(c)] =
+                conv[static_cast<uint64_t>(i + keep) * ch + static_cast<uint64_t>(c)];
         }
-        let_int hist_start = select_idx(keep - 9 > 0, keep - 9, 0);
-        for i in keep_old..9 {
-            let_int j = hist_start + i - keep_old;
-            let v = load_tile(x_hist, (row * w + j) * channels);
-            store_ptr_tile(bf16, conv_p, i * channels, v);
+    }
+    for (int i = keep_old; i < 9; ++i) {
+        const int j = hist_start + i - keep_old;
+        const uint64_t src_base = (static_cast<uint64_t>(row) * static_cast<uint64_t>(w) + static_cast<uint64_t>(j)) * ch;
+        for (int c = tid; c < channels; c += static_cast<int>(blockDim.x)) {
+            conv[static_cast<uint64_t>(i) * ch + static_cast<uint64_t>(c)] =
+                x_hist[src_base + static_cast<uint64_t>(c)];
         }
+    }"#;
     }
 }

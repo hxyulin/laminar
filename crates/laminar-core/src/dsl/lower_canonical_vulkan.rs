@@ -12,12 +12,12 @@ use std::fmt::Write as _;
 use crate::dsl::{
     attention_ir::{AttentionBatchMode, AttentionOp, AttentionSpec},
     dflash_ir::{DflashOp, DflashSpec},
+    epilogue_expr::TileParam,
     moe_ir::{
         MoeActivation, MoeBatchMode, MoeOp, MoeQuantDecodeSpec, MoeRouterMode, MoeSpec,
         MoeWeightEnc,
     },
     spec::QuantEncoding,
-    tile_ir::TileParam,
     tiled_gemm_ir::{OutputFusion, TiledGemmSpec},
     utility_ir::{UtilityOp, UtilitySpec},
 };

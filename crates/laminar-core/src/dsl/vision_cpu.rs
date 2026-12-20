@@ -300,7 +300,7 @@ fn emit_inline_lam_vision_kernels(arch: TargetArch) -> String {
         }
     }
 
-    let tile_kernels: &[(&str, &str)] = &[
+    let scalar_kernels: &[(&str, &str)] = &[
         (
             "laminar_vision_upsample_add_fp32",
             "\
@@ -315,35 +315,45 @@ kernel laminar_vision_upsample_add_fp32(
     param out_w: i32,
     param c_pad: i32,
 ) {
-    tile_program rows(rows = total_rows, width = c_pad) {
-        let_int bi = row / out_h;
-        let_int oy = row % out_h;
-        let_int y0 = select_idx(oy == 0, 0, select_idx(oy >= out_h - 1, in_h - 1, (oy - 1) / 2));
-        let_int y1 = select_idx(y0 + 1 < in_h, y0 + 1, in_h - 1);
-        let_int wy4 = select_idx(oy == 0, 0, select_idx(oy >= out_h - 1, 0, select_idx((oy % 2) == 1, 1, 3)));
-        let wy = float_idx(wy4) * 0.25;
+    reduce_rows r in 0..total_rows, c in 0..c_pad {
+        let oh = u32(out_h);
+        let ow = u32(out_w);
+        let ih = u32(in_h);
+        let iw = u32(in_w);
+        let cp = u32(c_pad);
+        let bi = r / oh;
+        let oy = r % oh;
+        let y0 = select(oy == 0, 0, select(oy >= oh - 1, ih - 1, (oy - 1) / 2));
+        let y1 = select(y0 + 1 < ih, y0 + 1, ih - 1);
+        let wy4 = select(oy == 0, 0, select(oy >= oh - 1, 0, select((oy % 2) == 1, 1, 3)));
+        let wy = f32(wy4) * 0.25;
         let iwy = 1.0 - wy;
-        let_int low_r0 = (bi * in_h + y0) * in_w * c_pad;
-        let_int low_r1 = (bi * in_h + y1) * in_w * c_pad;
-        let_int out_r = row * out_w * c_pad;
+        let low_r0 = (bi * ih + y0) * iw * cp;
+        let low_r1 = (bi * ih + y1) * iw * cp;
+        let out_r = r * ow * cp;
         for ox in 0..out_w {
-            let_int x0 = select_idx(ox == 0, 0, select_idx(ox >= out_w - 1, in_w - 1, (ox - 1) / 2));
-            let_int x1 = select_idx(x0 + 1 < in_w, x0 + 1, in_w - 1);
-            let_int wx4 = select_idx(ox == 0, 0, select_idx(ox >= out_w - 1, 0, select_idx((ox % 2) == 1, 1, 3)));
-            let wx = float_idx(wx4) * 0.25;
+            let x0 = select(ox == 0, 0, select(ox >= ow - 1, iw - 1, (ox - 1) / 2));
+            let x1 = select(x0 + 1 < iw, x0 + 1, iw - 1);
+            let wx4 = select(ox == 0, 0, select(ox >= ow - 1, 0, select((ox % 2) == 1, 1, 3)));
+            let wx = f32(wx4) * 0.25;
             let iwx = 1.0 - wx;
             let w00 = iwy * iwx;
             let w01 = iwy * wx;
             let w10 = wy * iwx;
             let w11 = wy * wx;
-            store_tile(
-                dst,
-                out_r + ox * c_pad,
-                fma(w00, load_tile(low, low_r0 + x0 * c_pad),
-                fma(w01, load_tile(low, low_r0 + x1 * c_pad),
-                fma(w10, load_tile(low, low_r1 + x0 * c_pad),
-                fma(w11, load_tile(low, low_r1 + x1 * c_pad),
-                    load_tile(lat, out_r + ox * c_pad))))),
+            let dst_off = out_r + ox * cp + c;
+            dst[dst_off] = fma(
+                w00,
+                low[low_r0 + x0 * cp + c],
+                fma(
+                    w01,
+                    low[low_r0 + x1 * cp + c],
+                    fma(
+                        w10,
+                        low[low_r1 + x0 * cp + c],
+                        fma(w11, low[low_r1 + x1 * cp + c], lat[dst_off]),
+                    ),
+                ),
             );
         }
     }
@@ -367,11 +377,16 @@ kernel laminar_vision_upsample_add_u8(
     param s_low_eff: f32,
     param s_lat_eff: f32,
 ) {
-    tile_program rows(rows = out_h, width = ch) {
-        let_int y0 = select_idx(row == 0, 0, select_idx(row >= out_h - 1, in_h - 1, (row - 1) / 2));
-        let_int y1 = select_idx(y0 + 1 < in_h, y0 + 1, in_h - 1);
-        let_int wy4 = select_idx(row == 0, 0, select_idx(row >= out_h - 1, 0, select_idx((row % 2) == 1, 1, 3)));
-        let wy = float_idx(wy4) * 0.25;
+    reduce_rows r in 0..out_h, c in 0..ch {
+        let oh = u32(out_h);
+        let ow = u32(out_w);
+        let ih = u32(in_h);
+        let iw = u32(in_w);
+        let cp = u32(c_pad);
+        let y0 = select(r == 0, 0, select(r >= oh - 1, ih - 1, (r - 1) / 2));
+        let y1 = select(y0 + 1 < ih, y0 + 1, ih - 1);
+        let wy4 = select(r == 0, 0, select(r >= oh - 1, 0, select((r % 2) == 1, 1, 3)));
+        let wy = f32(wy4) * 0.25;
         let iwy = 1.0 - wy;
         let w_top = iwy * s_low_eff;
         let w_bot = wy * s_low_eff;
@@ -379,56 +394,48 @@ kernel laminar_vision_upsample_add_u8(
         let a01 = w_top * 0.25;
         let a10 = w_bot * 0.75;
         let a11 = w_bot * 0.25;
-        let_int low_r0 = y0 * in_w * c_pad;
-        let_int low_r1 = y1 * in_w * c_pad;
-        let_int lat_r = (row - lat_row_base) * out_w * c_pad;
-        let_int out_r = (row - out_row_base) * out_w * c_pad;
-        store_tile(
-            dst,
-            out_r,
-            fma(w_top, load_tile(low, low_r0),
-            fma(w_bot, load_tile(low, low_r1),
-                load_tile(lat, lat_r) * s_lat_eff)),
+        let low_r0 = y0 * iw * cp;
+        let low_r1 = y1 * iw * cp;
+        let lat_r = u32(i32(r) - lat_row_base) * ow * cp;
+        let out_r = u32(i32(r) - out_row_base) * ow * cp;
+        let v0 = fma(
+            w_top,
+            f32(low[low_r0 + c]),
+            fma(w_bot, f32(low[low_r1 + c]), f32(lat[lat_r + c]) * s_lat_eff),
         );
-        for ix in 0..(in_w - 1) {
-            let_int x0_off = ix * c_pad;
-            let_int x1_off = (ix + 1) * c_pad;
-            let_int ox_a = (ix * 2 + 1) * c_pad;
-            let_int ox_b = (ix * 2 + 2) * c_pad;
-            store_tile(
-                dst,
-                out_r + ox_a,
-                fma(a00, load_tile(low, low_r0 + x0_off),
-                fma(a01, load_tile(low, low_r0 + x1_off),
-                fma(a10, load_tile(low, low_r1 + x0_off),
-                fma(a11, load_tile(low, low_r1 + x1_off),
-                    load_tile(lat, lat_r + ox_a) * s_lat_eff)))),
-            );
-            store_tile(
-                dst,
-                out_r + ox_b,
-                fma(a01, load_tile(low, low_r0 + x0_off),
-                fma(a00, load_tile(low, low_r0 + x1_off),
-                fma(a11, load_tile(low, low_r1 + x0_off),
-                fma(a10, load_tile(low, low_r1 + x1_off),
-                    load_tile(lat, lat_r + ox_b) * s_lat_eff)))),
-            );
+        dst[out_r + c] = u32(clamp(v0, 0.0, 255.0) + 0.5);
+        let inner_w = select(in_w > 1, in_w - 1, 0);
+        for ix in 0..inner_w {
+            let x0_off = ix * cp + c;
+            let x1_off = (ix + 1) * cp + c;
+            let ox_a = (ix * 2 + 1) * cp + c;
+            let ox_b = (ix * 2 + 2) * cp + c;
+            let l00 = f32(low[low_r0 + x0_off]);
+            let l01 = f32(low[low_r0 + x1_off]);
+            let l10 = f32(low[low_r1 + x0_off]);
+            let l11 = f32(low[low_r1 + x1_off]);
+            let va = fma(a00, l00, fma(a01, l01, fma(a10, l10, fma(a11, l11, f32(lat[lat_r + ox_a]) * s_lat_eff))));
+            let vb = fma(a01, l00, fma(a00, l01, fma(a11, l10, fma(a10, l11, f32(lat[lat_r + ox_b]) * s_lat_eff))));
+            dst[out_r + ox_a] = u32(clamp(va, 0.0, 255.0) + 0.5);
+            dst[out_r + ox_b] = u32(clamp(vb, 0.0, 255.0) + 0.5);
         }
         if out_w > 1 {
-            let_int last_in = (in_w - 1) * c_pad;
-            let_int last_out = (out_w - 1) * c_pad;
-            store_tile(
-                dst,
-                out_r + last_out,
-                fma(w_top, load_tile(low, low_r0 + last_in),
-                fma(w_bot, load_tile(low, low_r1 + last_in),
-                    load_tile(lat, lat_r + last_out) * s_lat_eff)),
+            let last_in = (iw - 1) * cp + c;
+            let last_out = (ow - 1) * cp + c;
+            let vl = fma(
+                w_top,
+                f32(low[low_r0 + last_in]),
+                fma(w_bot, f32(low[low_r1 + last_in]), f32(lat[lat_r + last_out]) * s_lat_eff),
             );
+            dst[out_r + last_out] = u32(clamp(vl, 0.0, 255.0) + 0.5);
         }
-        if ch < c_pad {
-            for ox in 0..out_w {
-                for k in ch..c_pad {
-                    store_scalar(dst, out_r + ox * c_pad + k, 0.0);
+        once {
+            if ch < c_pad {
+                let pad_len = c_pad - ch;
+                for ox in 0..out_w {
+                    for dk in 0..pad_len {
+                        dst[out_r + ox * cp + u32(ch) + dk] = 0;
+                    }
                 }
             }
         }
@@ -451,17 +458,19 @@ kernel laminar_vision_head_1x1_u8(
     param in_row_base: i32,
     param act_s: f32,
 ) {
-    tile_program rows(rows = h, width = in_ch) {
-        let_int hw = h * w_dim;
-        let_int in_r = (row - in_row_base) * w_dim * in_c_pad;
-        for oc in 0..out_ch {
-            let bv = load_scalar(b, oc);
-            let_int w_off = oc * in_ch;
-            let_int dst_r = oc * hw + row * w_dim;
-            for ox in 0..w_dim {
-                let dot = reduce_sum(load_tile(x, in_r + ox * in_c_pad) * load_tile(w, w_off));
-                store_scalar(dst, dst_r + ox, fma(dot, act_s, bv));
+    reduce_rows r in 0..h, oc in 0..out_ch {
+        let hw = u32(h) * u32(w_dim);
+        let in_r = u32(i32(r) - in_row_base) * u32(w_dim) * u32(in_c_pad);
+        let bv = b[oc];
+        let w_off = oc * u32(in_ch);
+        let dst_r = oc * hw + r * u32(w_dim);
+        for ox in 0..w_dim {
+            let x_off = in_r + ox * u32(in_c_pad);
+            let mut dot = 0.0;
+            for c in 0..in_ch {
+                dot = fma(f32(x[x_off + c]), w[w_off + c], dot);
             }
+            dst[dst_r + ox] = fma(dot, act_s, bv);
         }
     }
 }",
@@ -481,17 +490,19 @@ kernel laminar_vision_head_1x1_fp32(
     param out_ch: i32,
     param in_row_base: i32,
 ) {
-    tile_program rows(rows = h, width = in_ch) {
-        let_int hw = h * w_dim;
-        let_int in_r = (row - in_row_base) * w_dim * in_c_pad;
-        for oc in 0..out_ch {
-            let bv = load_scalar(b, oc);
-            let_int w_off = oc * in_ch;
-            let_int dst_r = oc * hw + row * w_dim;
-            for ox in 0..w_dim {
-                let dot = reduce_sum(load_tile(x, in_r + ox * in_c_pad) * load_tile(w, w_off));
-                store_scalar(dst, dst_r + ox, bv + dot);
+    reduce_rows r in 0..h, oc in 0..out_ch {
+        let hw = u32(h) * u32(w_dim);
+        let in_r = u32(i32(r) - in_row_base) * u32(w_dim) * u32(in_c_pad);
+        let bv = b[oc];
+        let w_off = oc * u32(in_ch);
+        let dst_r = oc * hw + r * u32(w_dim);
+        for ox in 0..w_dim {
+            let x_off = in_r + ox * u32(in_c_pad);
+            let mut dot = 0.0;
+            for c in 0..in_ch {
+                dot = fma(x[x_off + c], w[w_off + c], dot);
             }
+            dst[dst_r + ox] = bv + dot;
         }
     }
 }",
@@ -511,18 +522,29 @@ kernel laminar_vision_dsnt2d_soft_argmax(
     param inv_w: f32,
     param inv_h: f32,
 ) {
-    tile_program rows(rows = total_rows, width = hw) {
-        let p = softmax_norm(load_scalar(logits, (row / num_kp) * hw * c_pad + elem * c_pad + (row % num_kp)));
-        let gx = (float_idx(elem % w) + 0.5) * inv_w;
-        let gy = (float_idx(elem / w) + 0.5) * inv_h;
-        let ex = reduce_sum(p * gx);
-        let ey = reduce_sum(p * gy);
+    reduce_rows r in 0..total_rows, c in 0..hw {
+        let nkp = u32(num_kp);
+        let cp = u32(c_pad);
+        let base = (r / nkp) * u32(hw) * cp + (r % nkp);
+        let v = logits[base + c * cp];
+        let m = max(v);
+        let e = exp(v - m);
+        let inv_s = 1.0 / sum(e);
+        let p = e * inv_s;
+        let gx = (f32(c % u32(w)) + 0.5) * inv_w;
+        let gy = (f32(c / u32(w)) + 0.5) * inv_h;
+        let ex = sum(p * gx);
+        let ey = sum(p * gy);
         let dx = gx - ex;
         let dy = gy - ey;
-        store_scalar(corners, row * 2, ex);
-        store_scalar(corners, row * 2 + 1, ey);
-        store_scalar(vars, row * 2, reduce_sum(p * dx * dx));
-        store_scalar(vars, row * 2 + 1, reduce_sum(p * dy * dy));
+        let vx = sum(p * dx * dx);
+        let vy = sum(p * dy * dy);
+        once {
+            corners[r * 2] = ex;
+            corners[r * 2 + 1] = ey;
+            vars[r * 2] = vx;
+            vars[r * 2 + 1] = vy;
+        }
     }
 }",
         ),
@@ -537,10 +559,14 @@ kernel laminar_vision_pool_gap_gmp(
     param c_pad: i32,
     param inv_hw: f32,
 ) {
-    tile_program rows(rows = ch, width = hw) {
-        let v = load_scalar(x, elem * c_pad + row);
-        store_scalar(dst, row, reduce_sum(v) * inv_hw);
-        store_scalar(dst, ch + row, reduce_max(v));
+    reduce_rows r in 0..ch, c in 0..hw {
+        let v = x[c * u32(c_pad) + r];
+        let s = sum(v) * inv_hw;
+        let mx = max(v);
+        once {
+            dst[r] = s;
+            dst[u32(ch) + r] = mx;
+        }
     }
 }",
         ),
@@ -556,10 +582,14 @@ kernel laminar_vision_masked_pool_f8(
     param c_pad: i32,
     param inv_msum: f32,
 ) {
-    tile_program rows(rows = ch, width = hw) {
-        let v = load_scalar(x, elem * c_pad + row) * load_tile(mask, 0);
-        store_scalar(dst, row, reduce_sum(v) * inv_msum);
-        store_scalar(dst, ch + row, reduce_max(v));
+    reduce_rows r in 0..ch, c in 0..hw {
+        let v = x[c * u32(c_pad) + r] * mask[c];
+        let s = sum(v) * inv_msum;
+        let mx = max(v);
+        once {
+            dst[r] = s;
+            dst[u32(ch) + r] = mx;
+        }
     }
 }",
         ),
@@ -574,9 +604,11 @@ kernel laminar_vision_mlp_linear_relu(
     param out_dim: i32,
     param in_dim: i32,
 ) {
-    tile_program rows(rows = out_dim, width = in_dim) {
-        let v = load_scalar(b, row) + reduce_sum(load_tile(x, 0) * load_tile(w, row * in_dim));
-        store_scalar(dst, row, relu(v));
+    reduce_rows r in 0..out_dim, c in 0..in_dim {
+        let v = b[r] + sum(x[c] * w[r, c]);
+        once {
+            dst[r] = relu(v);
+        }
     }
 }",
         ),
@@ -591,14 +623,16 @@ kernel laminar_vision_mlp_linear(
     param out_dim: i32,
     param in_dim: i32,
 ) {
-    tile_program rows(rows = out_dim, width = in_dim) {
-        let v = load_scalar(b, row) + reduce_sum(load_tile(x, 0) * load_tile(w, row * in_dim));
-        store_scalar(dst, row, v);
+    reduce_rows r in 0..out_dim, c in 0..in_dim {
+        let v = b[r] + sum(x[c] * w[r, c]);
+        once {
+            dst[r] = v;
+        }
     }
 }",
         ),
     ];
-    for &(sym, lam) in tile_kernels {
+    for &(sym, lam) in scalar_kernels {
         let prog = crate::lang::parse_lam_single(lam)
             .unwrap_or_else(|e| panic!("inline {sym} .lam kernel must parse: {e}"));
         let _ = emit_cpu_program_body(&mut out, sym, &prog, arch)

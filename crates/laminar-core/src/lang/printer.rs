@@ -12,9 +12,8 @@ use crate::dsl::{
     MoeActivation, MoeBatchMode, MoeOp, MoeRouterMode, MoeSpec, MoeWeightEnc, OccupancyContract,
     OutputFusion, OutputGateKind, PdlPolicy, PdlTrigger, PosEncKind, QkNormKind, QuantEncoding,
     ReduceScope, ScanExecMode, ScanKind, ScanSpec, ScheduleTransform, StagingMode, TileBinaryOp,
-    TileDomain, TileExpr, TileParam, TileProgramSpec, TileReduceKind, TileSchedule, TileStmt,
-    TileStoreOp, TileUnaryOp, TiledGemmSpec, TiledGemmSwizzle, TuneSpace, UtilityOp, UtilitySpec,
-    VectorizeProofHint, WarpSpecialize,
+    TileExpr, TileParam, TileReduceKind, TileSchedule, TileUnaryOp, TiledGemmSpec,
+    TiledGemmSwizzle, TuneSpace, UtilityOp, UtilitySpec, VectorizeProofHint, WarpSpecialize,
 };
 
 use super::{
@@ -156,26 +155,6 @@ fn write_program(out: &mut String, program: &KernelProgram) {
     write_occupancy_attr(out, program.schedule.occupancy);
 
     match &program.body {
-        KernelBody::TileProgram(tp) => {
-            write_tile_program_header(out, &program.name, tp);
-            write_tile_program_body(out, tp);
-            let default_sched =
-                tp.default_schedule(program.schedule.pdl, program.schedule.occupancy);
-            if program.schedule != default_sched {
-                out.push('\n');
-                write_schedule(out, &program.schedule, true);
-            }
-            if !program.epilogue.is_empty() {
-                out.push('\n');
-                write_epilogue(out, &program.epilogue);
-            }
-            if let Some(tune) = &program.tune_space
-                && !tune.is_empty()
-            {
-                out.push('\n');
-                write_tune_space(out, tune);
-            }
-        }
         KernelBody::ScalarKernel(sk) => {
             write_scalar_kernel_header(out, &program.name, sk);
             write_scalar_kernel_body(out, sk);
@@ -1345,7 +1324,6 @@ fn write_op_decl(out: &mut String, body: &KernelBody) {
             let _ = writeln!(out, "        out = {out_enc},");
             out.push_str("    );\n");
         }
-        KernelBody::TileProgram(_) => unreachable!("TileProgram body handled separately"),
         KernelBody::ScalarKernel(_) => unreachable!("ScalarKernel body handled separately"),
         KernelBody::Contract(_) => unreachable!("Contract body handled separately"),
         KernelBody::TiledGemmDesc(_) => unreachable!("TiledGemmDesc body handled separately"),
@@ -1809,16 +1787,6 @@ pub fn format_raw_string(s: &str) -> String {
         }
         hashes += 1;
     }
-}
-
-fn write_tile_program_header(out: &mut String, name: &str, tp: &TileProgramSpec) {
-    if tp.params.is_empty() {
-        let _ = writeln!(out, "kernel {name}() {{");
-        return;
-    }
-    let _ = writeln!(out, "kernel {name}(");
-    write_tile_params(out, &tp.params);
-    out.push_str(") {\n");
 }
 
 fn write_scalar_kernel_header(out: &mut String, name: &str, sk: &crate::dsl::ScalarKernelSpec) {
@@ -2559,246 +2527,6 @@ const fn format_tile_scalar_enc(enc: QuantEncoding) -> &'static str {
         QuantEncoding::Int8 => "int8",
         QuantEncoding::U16 => "u16",
         _ => "i32",
-    }
-}
-
-fn write_tile_program_body(out: &mut String, tp: &TileProgramSpec) {
-    match &tp.domain {
-        TileDomain::RowParallel { rows, width } => {
-            let _ = writeln!(
-                out,
-                "    tile_program rows(rows = {}, width = {}) {{",
-                format_tile_index(rows, 0),
-                format_tile_index(width, 0)
-            );
-        }
-        TileDomain::WarpRowParallel { rows, width } => {
-            let _ = writeln!(
-                out,
-                "    tile_program warp_rows(rows = {}, width = {}) {{",
-                format_tile_index(rows, 0),
-                format_tile_index(width, 0)
-            );
-        }
-        TileDomain::GroupRowParallel {
-            rows,
-            groups,
-            group_width,
-        } => {
-            let _ = writeln!(
-                out,
-                "    tile_program group_rows(rows = {}, groups = {}, width = {}) {{",
-                format_tile_index(rows, 0),
-                format_tile_index(groups, 0),
-                format_tile_index(group_width, 0)
-            );
-        }
-        TileDomain::ElementParallel { count } => {
-            let _ = writeln!(
-                out,
-                "    tile_program elements(count = {}) {{",
-                format_tile_index(count, 0)
-            );
-        }
-    }
-    write_tile_stmts(out, &tp.stmts, "        ");
-    out.push_str("    }\n");
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "Formats all TileStmt variants including integer locals, indirect pointer ops, conditionals, and loops."
-)]
-fn write_tile_stmts(out: &mut String, stmts: &[TileStmt], indent: &str) {
-    for stmt in stmts {
-        match stmt {
-            TileStmt::Let {
-                name,
-                mutable,
-                expr,
-            } => {
-                let mut_kw = if *mutable { "mut " } else { "" };
-                let _ = writeln!(
-                    out,
-                    "{indent}let {mut_kw}{name} = {};",
-                    format_tile_expr(expr, 0)
-                );
-            }
-            TileStmt::Assign { name, expr, op } => {
-                let op_str = match op {
-                    TileStoreOp::Assign => "=",
-                    TileStoreOp::AddAssign => "+=",
-                };
-                let _ = writeln!(
-                    out,
-                    "{indent}{name} {op_str} {};",
-                    format_tile_expr(expr, 0)
-                );
-            }
-            TileStmt::Store {
-                buf,
-                base,
-                value,
-                op,
-            } => {
-                let base_s = format_tile_index(base, 0);
-                let val_s = format_tile_expr(value, 0);
-                match op {
-                    TileStoreOp::Assign => {
-                        let _ = writeln!(out, "{indent}store_tile({buf}, {base_s}, {val_s});");
-                    }
-                    TileStoreOp::AddAssign => {
-                        let _ = writeln!(out, "{indent}store_tile({buf}, {base_s}, {val_s}, +=);");
-                    }
-                }
-            }
-            TileStmt::StoreScalar {
-                buf,
-                index,
-                value,
-                op,
-            } => {
-                let idx_s = format_tile_index(index, 0);
-                let val_s = format_tile_expr(value, 0);
-                match op {
-                    TileStoreOp::Assign => {
-                        let _ = writeln!(out, "{indent}store_scalar({buf}, {idx_s}, {val_s});");
-                    }
-                    TileStoreOp::AddAssign => {
-                        let _ = writeln!(out, "{indent}store_scalar({buf}, {idx_s}, {val_s}, +=);");
-                    }
-                }
-            }
-            TileStmt::LetInt {
-                name,
-                mutable,
-                expr,
-            } => {
-                let mut_kw = if *mutable { "mut " } else { "" };
-                let _ = writeln!(
-                    out,
-                    "{indent}let_int {mut_kw}{name} = {};",
-                    format_tile_index(expr, 0)
-                );
-            }
-            TileStmt::AssignInt { name, expr } => {
-                let _ = writeln!(
-                    out,
-                    "{indent}set_int {name} = {};",
-                    format_tile_index(expr, 0)
-                );
-            }
-            TileStmt::StoreInt { buf, index, value } => {
-                let _ = writeln!(
-                    out,
-                    "{indent}store_int({buf}, {}, {});",
-                    format_tile_index(index, 0),
-                    format_tile_index(value, 0)
-                );
-            }
-            TileStmt::StorePtrInt {
-                ptr,
-                encoding,
-                index,
-                value,
-            } => {
-                let _ = writeln!(
-                    out,
-                    "{indent}store_ptr_int({encoding}, {}, {}, {});",
-                    format_tile_index(ptr, 0),
-                    format_tile_index(index, 0),
-                    format_tile_index(value, 0)
-                );
-            }
-            TileStmt::StorePtrTile {
-                ptr,
-                encoding,
-                base,
-                value,
-                op,
-            } => {
-                let ptr_s = format_tile_index(ptr, 0);
-                let base_s = format_tile_index(base, 0);
-                let val_s = format_tile_expr(value, 0);
-                match op {
-                    TileStoreOp::Assign => {
-                        let _ = writeln!(
-                            out,
-                            "{indent}store_ptr_tile({encoding}, {ptr_s}, {base_s}, {val_s});"
-                        );
-                    }
-                    TileStoreOp::AddAssign => {
-                        let _ = writeln!(
-                            out,
-                            "{indent}store_ptr_tile({encoding}, {ptr_s}, {base_s}, {val_s}, +=);"
-                        );
-                    }
-                }
-            }
-            TileStmt::If {
-                cond,
-                then_body,
-                else_body,
-            } => {
-                write_tile_if(out, cond, then_body, else_body, indent, false);
-            }
-            TileStmt::Once { body } => {
-                let _ = writeln!(out, "{indent}once {{");
-                write_tile_stmts(out, body, &format!("{indent}    "));
-                let _ = writeln!(out, "{indent}}}");
-            }
-            TileStmt::ForUnroll {
-                var,
-                start,
-                bound,
-                body,
-            } => {
-                let start_s = start
-                    .as_ref()
-                    .map_or_else(|| "0".to_owned(), |s| format_tile_index(s, 0));
-                let _ = writeln!(
-                    out,
-                    "{indent}for {var} in {start_s}..{} {{",
-                    format_tile_index(bound, 0)
-                );
-                write_tile_stmts(out, body, &format!("{indent}    "));
-                let _ = writeln!(out, "{indent}}}");
-            }
-        }
-    }
-}
-
-fn write_tile_if(
-    out: &mut String,
-    cond: &IndexCond,
-    then_body: &[TileStmt],
-    else_body: &[TileStmt],
-    indent: &str,
-    is_else_if: bool,
-) {
-    let prefix = if is_else_if { " else if " } else { "" };
-    if is_else_if {
-        let _ = writeln!(out, "{prefix}{} {{", format_tile_cond(cond, 0));
-    } else {
-        let _ = writeln!(out, "{indent}if {} {{", format_tile_cond(cond, 0));
-    }
-    write_tile_stmts(out, then_body, &format!("{indent}    "));
-    if else_body.is_empty() {
-        let _ = writeln!(out, "{indent}}}");
-    } else if let [
-        TileStmt::If {
-            cond: next_cond,
-            then_body: next_then,
-            else_body: next_else,
-        },
-    ] = else_body
-    {
-        let _ = write!(out, "{indent}}}");
-        write_tile_if(out, next_cond, next_then, next_else, indent, true);
-    } else {
-        let _ = writeln!(out, "{indent}}} else {{");
-        write_tile_stmts(out, else_body, &format!("{indent}    "));
-        let _ = writeln!(out, "{indent}}}");
     }
 }
 

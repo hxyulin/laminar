@@ -15,12 +15,12 @@ use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 
 use crate::dsl::{
+    epilogue_expr::TileParam,
     schedule::{
         KReductionOrder, L2Swizzle, LoadPolicy, MmaInst, OccupancyContract, PdlPolicy, ReduceScope,
         StagingMode, TargetArch, TileSchedule, WarpSpecialize,
     },
     spec::{ArgRole, KernelArgSpec, MemLayout, QuantEncoding},
-    tile_ir::TileParam,
 };
 
 /// Core MoE operation family described by [`MoeSpec`].

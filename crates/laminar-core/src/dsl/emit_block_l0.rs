@@ -48,6 +48,8 @@ pub fn emit_block_kernel_l0(out: &mut String, kernel: &BlockKernel) -> ([u32; 3]
     let threads = kernel.launch.block_dim[0].max(if needs_warp32 { 32 } else { 16 });
     let sub_group_attr = if needs_warp32 {
         "__attribute__((intel_reqd_sub_group_size(32)))\n"
+    } else if threads.is_multiple_of(16) {
+        "__attribute__((intel_reqd_sub_group_size(16)))\n"
     } else {
         ""
     };

@@ -3,8 +3,8 @@
 use std::fmt::Write as _;
 
 use crate::dsl::{
+    epilogue_expr::TileParam,
     spec::QuantEncoding,
-    tile_ir::TileParam,
     utility_ir::{UtilityOp, UtilitySpec},
 };
 

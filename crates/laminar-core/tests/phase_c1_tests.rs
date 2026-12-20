@@ -361,8 +361,8 @@ fn fwht256_block_ir_parity_and_zero_tile_program_in_stdlib_core() {
     let progs = canonical_core_programs();
     for p in &progs {
         assert!(
-            !matches!(p.body, KernelBody::TileProgram(_)),
-            "stdlib/core kernel `{}` must not use legacy TileProgram",
+            !matches!(p.body, KernelBody::Custom(_)),
+            "stdlib/core kernel `{}` must not use opaque Custom body",
             p.name
         );
     }
@@ -538,4 +538,74 @@ kernel test_cpu_l0_softmax(
         let l0 = emit_level_zero(prog, &l0_target).expect("emit_level_zero");
         assert!(l0.source.contains(&format!("kernel void {}", prog.name)));
     }
+}
+
+#[test]
+fn tile_descriptors_stdlib_parse_roundtrip_and_emit_all_backends() {
+    use laminar_core::{
+        codegen_rust::{HostCodegenTarget, emit_rust_bindings},
+        dsl::verify_program_memory_model,
+        lang::{parse_lam_module, parse_lam_single},
+    };
+
+    let src = include_str!("../../../stdlib/tile_descriptors.lam");
+    let programs = parse_lam(src).expect("parse stdlib/tile_descriptors.lam");
+    assert_eq!(programs.len(), 5);
+
+    for prog in &programs {
+        assert_eq!(prog.body.kind_name(), "scalar_kernel");
+        let formatted = format_lam(prog);
+        let reparsed = parse_lam_single(&formatted).unwrap_or_else(|e| {
+            panic!(
+                "round-trip parse failed for {}: {e}\n{formatted}",
+                prog.name
+            )
+        });
+        assert_eq!(
+            prog, &reparsed,
+            "round-trip mismatch for {}:\n{formatted}",
+            prog.name
+        );
+
+        verify_program_memory_model(prog)
+            .unwrap_or_else(|r| panic!("memory model race in {}: {r:?}", prog.name));
+
+        for arch in [
+            TargetArch::CudaSm120a,
+            TargetArch::CudaSm89,
+            TargetArch::Metal,
+            TargetArch::VulkanCoopMat,
+            TargetArch::CpuNeon,
+        ] {
+            let adapted = prog.adapted_for(arch);
+            let emitted = adapted
+                .emit(arch)
+                .unwrap_or_else(|e| panic!("emit {} for {arch} failed: {e}", prog.name));
+            assert!(emitted.pdl_safe);
+            assert_ne!(emitted.source, "");
+        }
+    }
+
+    let module = parse_lam_module(src).expect("parse module");
+    let rust_cuda = emit_rust_bindings(
+        &module,
+        HostCodegenTarget::CudaRust,
+        TargetArch::CudaSm120a,
+        "TileCuda",
+    )
+    .expect("rust cuda");
+    assert!(rust_cuda.contains("pub fn launch_tile_qwen4_hc_inject_rms_norm_1p"));
+    assert!(rust_cuda.contains("pub fn launch_tile_qwen4_rms_norm_1p"));
+    assert!(rust_cuda.contains("pub fn launch_tile_qwen4_hc_inject"));
+    assert!(rust_cuda.contains("pub fn launch_tile_inkling2_rms_norm_bf16_2304"));
+    assert!(rust_cuda.contains("pub fn launch_tile_qwen4_hc_up_mix_bf16"));
+
+    let rust_metal = emit_rust_bindings(
+        &module,
+        HostCodegenTarget::MetalRust,
+        TargetArch::Metal,
+        "TileMetal",
+    )
+    .expect("rust metal");
+    assert!(rust_metal.contains("pub fn tile_qwen4_hc_up_mix_bf16_buffers"));
 }

@@ -126,7 +126,7 @@ kernel vision_conv2d_u8_i8_k1s1_tail_packed(
     }
 }
 
-#[doc("Declarative TileProgram FPN lateral fusion using `upsample_add` + `relu` aliases across spatial rows and channels.")]
+#[doc("Declarative ScalarKernel FPN lateral fusion across spatial rows and channels.")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel vision_fpn_fuse_add_f32(
     act low_up: f32,
@@ -137,14 +137,12 @@ kernel vision_fpn_fuse_add_f32(
     param scale_low: f32,
     param scale_lat: f32,
 ) {
-    tile_program rows(rows = pixels, width = channels) {
-        let lo = load_tile(low_up, row * channels);
-        let lat = load_tile(lateral, row * channels);
-        store_tile(fused, row * channels, relu(upsample_add(lo, lat, scale_low, scale_lat)));
+    reduce_rows r in 0..pixels, c in 0..channels {
+        fused[r, c] = relu(fma(low_up[r, c], scale_low, lateral[r, c] * scale_lat));
     }
 }
 
-#[doc("Declarative TileProgram 2D spatial soft-argmax (DSNT) using the `softmax_norm` alias to compute expected (x, y) coordinates per heatmap.")]
+#[doc("Declarative ScalarKernel 2D spatial soft-argmax (DSNT) computing expected (x, y) coordinates per heatmap.")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel vision_dsnt_soft_argmax(
     act logits: f32,
@@ -154,13 +152,17 @@ kernel vision_dsnt_soft_argmax(
     param num_maps: i32,
     param hw: i32,
 ) {
-    tile_program rows(rows = num_maps, width = hw) {
-        let p = softmax_norm(load_tile(logits, row * hw));
-        let gx = load_tile(grid_x, 0);
-        let gy = load_tile(grid_y, 0);
-        let cx = reduce_sum(p * gx);
-        let cy = reduce_sum(p * gy);
-        store_scalar(coords, row * 2, cx);
-        store_scalar(coords, row * 2 + 1, cy);
+    reduce_rows r in 0..num_maps, c in 0..hw {
+        let v = logits[r, c];
+        let m = max(v);
+        let e = exp(v - m);
+        let inv_s = 1.0 / sum(e);
+        let p = e * inv_s;
+        let cx = sum(p * grid_x[c]);
+        let cy = sum(p * grid_y[c]);
+        once {
+            coords[r * 2] = cx;
+            coords[r * 2 + 1] = cy;
+        }
     }
 }

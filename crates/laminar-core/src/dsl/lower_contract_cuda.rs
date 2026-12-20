@@ -15,10 +15,10 @@ use std::fmt::Write as _;
 use crate::dsl::{
     codec::{CudaCodecTier, FormatCodec},
     contract_ir::{AbsVqVariant, ContractGeometry, ContractSpec},
+    epilogue_expr::{IndexExpr, TileBinaryOp, TileExpr, TileParam, TileUnaryOp},
     lower_cuda::{cuda_launch_attrs, format_cuda_tile_signature},
     schedule::{LoadPolicy, PdlTrigger, TargetArch, TileSchedule},
     spec::{KernelProgram, QuantEncoding},
-    tile_ir::{IndexExpr, TileBinaryOp, TileExpr, TileParam, TileUnaryOp},
 };
 
 /// Emits a [`ContractSpec`] as a zero-overhead CUDA `__global__` kernel into `out`.

@@ -961,15 +961,6 @@ fn emit_cuda_body(
             *out_enc,
             program,
         ),
-        KernelBody::TileProgram(tp) => super::lower_tile_cuda::emit_tile_program_cuda(
-            src,
-            entry_symbol,
-            tp,
-            program,
-            arch,
-            is_sm89,
-            pdl_enabled,
-        ),
         KernelBody::ScalarKernel(_) => {
             unreachable!("ScalarKernel is always lowered via try_lower_to_block_ir")
         }
@@ -1121,14 +1112,14 @@ pub(super) fn launch_bounds_attr(sched: &TileSchedule) -> String {
 
 /// Formats a declarative `TileParam` list as a CUDA `__global__` parameter list.
 pub(crate) fn format_cuda_tile_signature(
-    params: &[crate::dsl::tile_ir::TileParam],
+    params: &[crate::dsl::epilogue_expr::TileParam],
     pdl_enabled: bool,
     restrict_output: bool,
 ) -> String {
     params
         .iter()
         .map(|p| match p {
-            crate::dsl::tile_ir::TileParam::Buffer {
+            crate::dsl::epilogue_expr::TileParam::Buffer {
                 name,
                 role,
                 encoding,
@@ -1146,7 +1137,7 @@ pub(crate) fn format_cuda_tile_signature(
                 };
                 format!("{const_q}{c_ty}*{restrict_q} {name}")
             }
-            crate::dsl::tile_ir::TileParam::Scalar { name, encoding } => {
+            crate::dsl::epilogue_expr::TileParam::Scalar { name, encoding } => {
                 let c_ty = match encoding {
                     QuantEncoding::I32 => "int",
                     other => other.cuda_storage_type(),

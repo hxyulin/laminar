@@ -10,12 +10,12 @@ use std::{collections::BTreeSet, fmt::Write as _};
 use serde::{Deserialize, Serialize};
 
 use crate::dsl::{
+    epilogue_expr::TileParam,
     ext::CustomKernelOp,
     schedule::TargetArch,
     spec::{
         ArgRole, HcInjectMode, KernelArgSpec, KernelBody, KernelProgram, MemLayout, QuantEncoding,
     },
-    tile_ir::TileParam,
 };
 
 /// Strongly-typed scalar kernel parameter pairing identifier and element encoding.
@@ -459,7 +459,6 @@ impl KernelProgram {
             };
 
         match &self.body {
-            KernelBody::TileProgram(tp) => Some(KernelAbi::from_tile_params(&tp.params)),
             KernelBody::ScalarKernel(s) => Some(KernelAbi::from_tile_params(&s.params)),
             KernelBody::Contract(c) => Some(KernelAbi::from_tile_params(&c.full_cuda_params())),
             KernelBody::TiledGemmDesc(g) => {

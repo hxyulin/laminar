@@ -228,7 +228,7 @@ kernel qwen4_experts_down_nvfp4_tc<N: dim = 1>(
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 routed+shared expert combine using `gated_add` alias (exact 8-arg ABI, PDL).")]
+#[doc("Declarative ScalarKernel Qwen 4 routed+shared expert combine (exact 8-arg ABI, PDL).")]
 #[pdl(wait_after_preload = false, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_experts_combine_shared(
@@ -241,20 +241,19 @@ kernel qwen4_experts_combine_shared(
     param top_k: i32,
     param hidden: i32,
 ) {
-    tile_program rows(rows = rows, width = hidden) {
-        let sg = load_scalar(shared_gate, row);
+    reduce_rows r in 0..rows, c in 0..hidden {
+        let sg = shared_gate[r];
         let mut acc = 0.0;
         for slot in 0..top_k {
-            let w = load_scalar(topk_weights, row * top_k + slot);
-            let dp = load_tile(down_pair, (row * top_k + slot) * hidden);
+            let w = topk_weights[r * u32(top_k) + slot];
+            let dp = down_pair[(r * u32(top_k) + slot) * u32(hidden) + c];
             acc = fma(dp, w, acc);
         }
-        let sh = load_tile(shared_out, row * hidden);
-        store_tile(out, row * hidden, gated_add(sg, sh, acc));
+        out[r, c] = fma(sigmoid(sg), shared_out[r, c], acc);
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 sliced routed+shared expert combine using `gated_add` alias (exact 9-arg ABI with stride + width, PDL).")]
+#[doc("Declarative ScalarKernel Qwen 4 sliced routed+shared expert combine (exact 9-arg ABI with stride + width, PDL).")]
 #[pdl(wait_after_preload = false, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_experts_combine_shared_slice(
@@ -268,15 +267,15 @@ kernel qwen4_experts_combine_shared_slice(
     param stride: i32,
     param width: i32,
 ) {
-    tile_program rows(rows = rows, width = width) {
-        let sg = load_scalar(shared_gate, row);
+    reduce_rows r in 0..rows, c in 0..width {
+        let sg = shared_gate[r];
         let mut acc = 0.0;
         for slot in 0..top_k {
-            let w = load_scalar(topk_weights, row * top_k + slot);
-            let dp = load_tile(down_pair, (row * top_k + slot) * width);
+            let w = topk_weights[r * u32(top_k) + slot];
+            let dp = down_pair[(r * u32(top_k) + slot) * u32(width) + c];
             acc = fma(dp, w, acc);
         }
-        let sh = load_tile(shared_out, row * stride);
-        store_tile(out, row * stride, gated_add(sg, sh, acc));
+        let s_off = r * u32(stride) + c;
+        out[s_off] = fma(sigmoid(sg), shared_out[s_off], acc);
     }
 }

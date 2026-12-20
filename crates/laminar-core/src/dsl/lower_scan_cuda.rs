@@ -14,12 +14,12 @@ use std::fmt::Write as _;
 
 use crate::dsl::{
     codec::FormatCodec,
+    epilogue_expr::{TileExpr, TileParam, TileUnaryOp},
     lower_contract_cuda::emit_cuda_epilogue_expr,
     lower_cuda::{cuda_launch_attrs, format_cuda_tile_signature},
     scan_ir::{ScanExecMode, ScanKind, ScanSpec},
     schedule::{PdlTrigger, TargetArch, TileSchedule},
     spec::{KernelProgram, QuantEncoding},
-    tile_ir::{TileExpr, TileParam, TileUnaryOp},
 };
 
 fn is_pure_silu_acc(epilogue: Option<&TileExpr>) -> bool {

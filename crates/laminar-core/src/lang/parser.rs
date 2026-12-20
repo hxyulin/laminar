@@ -18,10 +18,10 @@ use crate::dsl::{
     MoeBatchMode, MoeOp, MoeRouterMode, MoeSpec, MoeWeightEnc, OccupancyContract, OutputFusion,
     OutputGateKind, PdlMode, PdlPolicy, PdlTrigger, PosEncKind, QkNormKind, QuantEncoding,
     QuantFormat, ReduceScope, ScalarDomain, ScalarKernelSpec, ScalarStmt, ScanExecMode, ScanKind,
-    ScanSpec, ScheduleTransform, SourceLoc, StageCopyKind, StagingMode, TileBinaryOp, TileDomain,
-    TileExpr, TileParam, TileProgramSpec, TileReduceKind, TileSchedule, TileStmt, TileStoreOp,
-    TileUnaryOp, TiledGemmSpec, TiledGemmSwizzle, TuneBinOp, TuneConstraint, TuneExpr, TuneParam,
-    TuneSpace, TuneUnaryOp, TuneValue, UtilityOp, UtilitySpec, VectorizeProofHint, WarpSpecialize,
+    ScanSpec, ScheduleTransform, SourceLoc, StageCopyKind, StagingMode, TileBinaryOp, TileExpr,
+    TileParam, TileReduceKind, TileSchedule, TileUnaryOp, TiledGemmSpec, TiledGemmSwizzle,
+    TuneBinOp, TuneConstraint, TuneExpr, TuneParam, TuneSpace, TuneUnaryOp, TuneValue, UtilityOp,
+    UtilitySpec, VectorizeProofHint, WarpSpecialize,
 };
 
 use super::{
@@ -910,7 +910,6 @@ impl Parser {
         self.expect(&TokenKind::LBrace)?;
 
         let mut op_body: Option<KernelBody> = None;
-        let mut tile_program_body: Option<(TileDomain, Vec<TileStmt>)> = None;
         let mut scalar_kernel_body: Option<(ScalarDomain, Vec<ScalarStmt>)> = None;
         let mut contract_body: Option<ContractSpec> = None;
         let mut tiled_gemm_body: Option<TiledGemmSpec> = None;
@@ -944,15 +943,6 @@ impl Parser {
                         ));
                     }
                     op_body = Some(self.parse_op_decl()?);
-                }
-                "tile_program" => {
-                    if tile_program_body.is_some() {
-                        return Err(ParseError::new(
-                            kw_span,
-                            format!("duplicate `tile_program` block in kernel `{name}`"),
-                        ));
-                    }
-                    tile_program_body = Some(self.parse_tile_program_block(&scalar_name_set)?);
                 }
                 "map" => {
                     if scalar_kernel_body.is_some() {
@@ -1161,7 +1151,6 @@ impl Parser {
 
         if let Some(mut spec) = tiled_gemm_body {
             if op_body.is_some()
-                || tile_program_body.is_some()
                 || contract_body.is_some()
                 || scan_body.is_some()
                 || !targets.is_empty()
@@ -1225,7 +1214,6 @@ impl Parser {
 
         if let Some(mut spec) = scan_body {
             if op_body.is_some()
-                || tile_program_body.is_some()
                 || contract_body.is_some()
                 || !targets.is_empty()
                 || !uses_preludes.is_empty()
@@ -1288,7 +1276,6 @@ impl Parser {
 
         if let Some(mut spec) = attention_desc_body {
             if op_body.is_some()
-                || tile_program_body.is_some()
                 || contract_body.is_some()
                 || tiled_gemm_body.is_some()
                 || !targets.is_empty()
@@ -1354,7 +1341,6 @@ impl Parser {
 
         if let Some(mut spec) = dflash_desc_body {
             if op_body.is_some()
-                || tile_program_body.is_some()
                 || contract_body.is_some()
                 || tiled_gemm_body.is_some()
                 || !targets.is_empty()
@@ -1420,7 +1406,6 @@ impl Parser {
 
         if let Some(mut spec) = utility_desc_body {
             if op_body.is_some()
-                || tile_program_body.is_some()
                 || contract_body.is_some()
                 || tiled_gemm_body.is_some()
                 || !targets.is_empty()
@@ -1486,7 +1471,6 @@ impl Parser {
 
         if let Some(mut spec) = moe_desc_body {
             if op_body.is_some()
-                || tile_program_body.is_some()
                 || contract_body.is_some()
                 || tiled_gemm_body.is_some()
                 || !targets.is_empty()
@@ -1551,11 +1535,7 @@ impl Parser {
         }
 
         if let Some(mut spec) = contract_body {
-            if op_body.is_some()
-                || tile_program_body.is_some()
-                || !targets.is_empty()
-                || !uses_preludes.is_empty()
-            {
+            if op_body.is_some() || !targets.is_empty() || !uses_preludes.is_empty() {
                 return Err(ParseError::new(
                     kernel_span,
                     format!(
@@ -1609,11 +1589,7 @@ impl Parser {
         }
 
         if let Some((domain, stmts)) = scalar_kernel_body {
-            if op_body.is_some()
-                || tile_program_body.is_some()
-                || !targets.is_empty()
-                || !uses_preludes.is_empty()
-            {
+            if op_body.is_some() || !targets.is_empty() || !uses_preludes.is_empty() {
                 return Err(ParseError::new(
                     kernel_span,
                     format!(
@@ -1663,64 +1639,6 @@ impl Parser {
                 name,
                 entry_symbol: attrs.entry,
                 body: KernelBody::ScalarKernel(spec),
-                schedule,
-                epilogue: epilogue.unwrap_or_default(),
-                tune_space,
-                description: attrs.doc.unwrap_or_default(),
-            });
-        }
-
-        if let Some((domain, stmts)) = tile_program_body {
-            if op_body.is_some() || !targets.is_empty() || !uses_preludes.is_empty() {
-                return Err(ParseError::new(
-                    kernel_span,
-                    format!(
-                        "kernel `{name}` cannot combine `tile_program` with `op`, `uses`, or `intrinsic` blocks"
-                    ),
-                ));
-            }
-            let mut tile_params = Vec::with_capacity(raw_order.len());
-            let mut ai = 0usize;
-            let mut si = 0usize;
-            for &is_arg in &raw_order {
-                if is_arg {
-                    let a = &args[ai];
-                    tile_params.push(TileParam::Buffer {
-                        name: a.name.clone(),
-                        role: a.role,
-                        encoding: a.encoding,
-                        read_only: a.read_only,
-                        layout: a.layout,
-                        shape: a.shape.clone(),
-                    });
-                    ai += 1;
-                } else {
-                    let (ty, pname) = &scalar_params[si];
-                    let enc = c_scalar_to_quant_encoding(ty, kernel_span)?;
-                    tile_params.push(TileParam::Scalar {
-                        name: pname.clone(),
-                        encoding: enc,
-                    });
-                    si += 1;
-                }
-            }
-            let spec = TileProgramSpec {
-                params: tile_params,
-                domain,
-                stmts,
-            };
-            let schedule = if let Some((sched, _, _)) = schedule_parsed {
-                sched
-            } else {
-                spec.default_schedule(
-                    attrs.pdl.unwrap_or_else(PdlPolicy::disabled),
-                    attrs.occupancy.unwrap_or_default(),
-                )
-            };
-            return Ok(KernelProgram {
-                name,
-                entry_symbol: attrs.entry,
-                body: KernelBody::TileProgram(spec),
                 schedule,
                 epilogue: epilogue.unwrap_or_default(),
                 tune_space,
@@ -5938,384 +5856,6 @@ impl Parser {
         ))
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Parses all three tile_program domain headers (`rows`, `group_rows`, `elements`) and body statements."
-    )]
-    fn parse_tile_program_block(
-        &mut self,
-        scalar_params: &std::collections::BTreeSet<String>,
-    ) -> Result<(TileDomain, Vec<TileStmt>), ParseError> {
-        let (dom_kw, dom_span) =
-            self.expect_ident("tile_program domain (`rows`, `group_rows`, or `elements`)")?;
-        self.expect(&TokenKind::LParen)?;
-        let empty_loops = std::collections::BTreeSet::new();
-        let domain = match dom_kw.as_str() {
-            "rows" | "warp_rows" => {
-                let mut rows = None;
-                let mut width = None;
-                while !self.at(&TokenKind::RParen) {
-                    let (k, kspan) = self.expect_ident("`rows` or `width`")?;
-                    self.expect(&TokenKind::Eq)?;
-                    let val = self.parse_tile_index_expr(&empty_loops)?;
-                    match k.as_str() {
-                        "rows" => set_once(&mut rows, val, "rows", kspan)?,
-                        "width" => set_once(&mut width, val, "width", kspan)?,
-                        other => {
-                            return Err(ParseError::new(
-                                kspan,
-                                format!(
-                                    "unknown `{dom_kw}(...)` field `{other}`; expected `rows` or `width`"
-                                ),
-                            ));
-                        }
-                    }
-                    if self.at(&TokenKind::Comma) {
-                        self.bump();
-                    } else {
-                        break;
-                    }
-                }
-                self.expect(&TokenKind::RParen)?;
-                let rows = rows.ok_or_else(|| {
-                    ParseError::new(
-                        dom_span,
-                        format!("missing `rows` in `tile_program {dom_kw}(...)`"),
-                    )
-                })?;
-                let width = width.ok_or_else(|| {
-                    ParseError::new(
-                        dom_span,
-                        format!("missing `width` in `tile_program {dom_kw}(...)`"),
-                    )
-                })?;
-                if dom_kw == "warp_rows" {
-                    TileDomain::WarpRowParallel { rows, width }
-                } else {
-                    TileDomain::RowParallel { rows, width }
-                }
-            }
-            "group_rows" => {
-                let mut rows = None;
-                let mut groups = None;
-                let mut width = None;
-                while !self.at(&TokenKind::RParen) {
-                    let (k, kspan) = self.expect_ident("`rows`, `groups`, or `width`")?;
-                    self.expect(&TokenKind::Eq)?;
-                    let val = self.parse_tile_index_expr(&empty_loops)?;
-                    match k.as_str() {
-                        "rows" => set_once(&mut rows, val, "rows", kspan)?,
-                        "groups" => set_once(&mut groups, val, "groups", kspan)?,
-                        "width" | "group_width" => set_once(&mut width, val, "width", kspan)?,
-                        other => {
-                            return Err(ParseError::new(
-                                kspan,
-                                format!(
-                                    "unknown `group_rows(...)` field `{other}`; expected `rows`, `groups`, or `width`"
-                                ),
-                            ));
-                        }
-                    }
-                    if self.at(&TokenKind::Comma) {
-                        self.bump();
-                    } else {
-                        break;
-                    }
-                }
-                self.expect(&TokenKind::RParen)?;
-                TileDomain::GroupRowParallel {
-                    rows: rows.ok_or_else(|| {
-                        ParseError::new(
-                            dom_span,
-                            "missing `rows` in `tile_program group_rows(...)`",
-                        )
-                    })?,
-                    groups: groups.ok_or_else(|| {
-                        ParseError::new(
-                            dom_span,
-                            "missing `groups` in `tile_program group_rows(...)`",
-                        )
-                    })?,
-                    group_width: width.ok_or_else(|| {
-                        ParseError::new(
-                            dom_span,
-                            "missing `width` in `tile_program group_rows(...)`",
-                        )
-                    })?,
-                }
-            }
-            "elements" => {
-                let mut count = None;
-                while !self.at(&TokenKind::RParen) {
-                    let (k, kspan) = self.expect_ident("`count`")?;
-                    self.expect(&TokenKind::Eq)?;
-                    let val = self.parse_tile_index_expr(&empty_loops)?;
-                    match k.as_str() {
-                        "count" => set_once(&mut count, val, "count", kspan)?,
-                        other => {
-                            return Err(ParseError::new(
-                                kspan,
-                                format!(
-                                    "unknown `elements(...)` field `{other}`; expected `count`"
-                                ),
-                            ));
-                        }
-                    }
-                    if self.at(&TokenKind::Comma) {
-                        self.bump();
-                    } else {
-                        break;
-                    }
-                }
-                self.expect(&TokenKind::RParen)?;
-                TileDomain::ElementParallel {
-                    count: count.ok_or_else(|| {
-                        ParseError::new(dom_span, "missing `count` in `tile_program elements(...)`")
-                    })?,
-                }
-            }
-            other => {
-                return Err(ParseError::new(
-                    dom_span,
-                    format!(
-                        "unknown `tile_program` domain `{other}`; expected `rows`, `group_rows`, or `elements`"
-                    ),
-                ));
-            }
-        };
-
-        self.expect(&TokenKind::LBrace)?;
-        let mut local_vars = std::collections::BTreeSet::new();
-        let mut loop_vars = std::collections::BTreeSet::new();
-        let stmts = self.parse_tile_stmts(scalar_params, &mut local_vars, &mut loop_vars)?;
-        self.expect(&TokenKind::RBrace)?;
-        Ok((domain, stmts))
-    }
-
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Parses `let`, `store_tile`, `for`, and local variable assignment statements."
-    )]
-    fn parse_tile_stmts(
-        &mut self,
-        scalar_params: &std::collections::BTreeSet<String>,
-        local_vars: &mut std::collections::BTreeSet<String>,
-        loop_vars: &mut std::collections::BTreeSet<String>,
-    ) -> Result<Vec<TileStmt>, ParseError> {
-        let mut stmts = Vec::new();
-        while !self.at(&TokenKind::RBrace) {
-            let (kw, kw_span) =
-                self.expect_ident("tile statement (`let`, `store_tile`, `for`, or assignment)")?;
-            match kw.as_str() {
-                "let" => {
-                    let mutable = matches!(&self.peek().kind, TokenKind::Ident(s) if s == "mut");
-                    if mutable {
-                        self.bump();
-                    }
-                    let (vname, _) = self.expect_ident("local variable name")?;
-                    self.expect(&TokenKind::Eq)?;
-                    let expr = self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
-                    self.expect(&TokenKind::Semi)?;
-                    local_vars.insert(vname.clone());
-                    stmts.push(TileStmt::Let {
-                        name: vname,
-                        mutable,
-                        expr,
-                    });
-                }
-                "store_tile" | "store_tile_add" | "store_scalar" | "store_scalar_add" => {
-                    let is_scalar = kw == "store_scalar" || kw == "store_scalar_add";
-                    let mut op = if kw == "store_tile_add" || kw == "store_scalar_add" {
-                        TileStoreOp::AddAssign
-                    } else {
-                        TileStoreOp::Assign
-                    };
-                    self.expect(&TokenKind::LParen)?;
-                    let (buf, _) = self.expect_ident("destination buffer name")?;
-                    self.expect(&TokenKind::Comma)?;
-                    let base = self.parse_tile_index_expr(loop_vars)?;
-                    self.expect(&TokenKind::Comma)?;
-                    let value = self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
-                    if self.at(&TokenKind::Comma) {
-                        self.bump();
-                        if self.at(&TokenKind::Plus) {
-                            self.bump();
-                            self.expect(&TokenKind::Eq)?;
-                            op = TileStoreOp::AddAssign;
-                        } else if self.at(&TokenKind::Eq) {
-                            self.bump();
-                            op = TileStoreOp::Assign;
-                        }
-                    }
-                    self.expect(&TokenKind::RParen)?;
-                    self.expect(&TokenKind::Semi)?;
-                    if is_scalar {
-                        stmts.push(TileStmt::StoreScalar {
-                            buf,
-                            index: base,
-                            value,
-                            op,
-                        });
-                    } else {
-                        stmts.push(TileStmt::Store {
-                            buf,
-                            base,
-                            value,
-                            op,
-                        });
-                    }
-                }
-                "let_int" => {
-                    let mutable = matches!(&self.peek().kind, TokenKind::Ident(s) if s == "mut");
-                    if mutable {
-                        self.bump();
-                    }
-                    let (vname, _) = self.expect_ident("local integer variable name")?;
-                    self.expect(&TokenKind::Eq)?;
-                    let expr = self.parse_tile_index_expr(loop_vars)?;
-                    self.expect(&TokenKind::Semi)?;
-                    loop_vars.insert(vname.clone());
-                    stmts.push(TileStmt::LetInt {
-                        name: vname,
-                        mutable,
-                        expr,
-                    });
-                }
-                "set_int" => {
-                    let (vname, _) = self.expect_ident("mutable integer variable name")?;
-                    self.expect(&TokenKind::Eq)?;
-                    let expr = self.parse_tile_index_expr(loop_vars)?;
-                    self.expect(&TokenKind::Semi)?;
-                    stmts.push(TileStmt::AssignInt { name: vname, expr });
-                }
-                "store_int" => {
-                    self.expect(&TokenKind::LParen)?;
-                    let (buf, _) = self.expect_ident("destination integer buffer name")?;
-                    self.expect(&TokenKind::Comma)?;
-                    let index = self.parse_tile_index_expr(loop_vars)?;
-                    self.expect(&TokenKind::Comma)?;
-                    let value = self.parse_tile_index_expr(loop_vars)?;
-                    self.expect(&TokenKind::RParen)?;
-                    self.expect(&TokenKind::Semi)?;
-                    stmts.push(TileStmt::StoreInt { buf, index, value });
-                }
-                "store_ptr_int" => {
-                    self.expect(&TokenKind::LParen)?;
-                    let encoding = self.expect_encoding()?;
-                    self.expect(&TokenKind::Comma)?;
-                    let ptr = self.parse_tile_index_expr(loop_vars)?;
-                    self.expect(&TokenKind::Comma)?;
-                    let index = self.parse_tile_index_expr(loop_vars)?;
-                    self.expect(&TokenKind::Comma)?;
-                    let value = self.parse_tile_index_expr(loop_vars)?;
-                    self.expect(&TokenKind::RParen)?;
-                    self.expect(&TokenKind::Semi)?;
-                    stmts.push(TileStmt::StorePtrInt {
-                        ptr,
-                        encoding,
-                        index,
-                        value,
-                    });
-                }
-                "store_ptr_tile" => {
-                    self.expect(&TokenKind::LParen)?;
-                    let encoding = self.expect_encoding()?;
-                    self.expect(&TokenKind::Comma)?;
-                    let ptr = self.parse_tile_index_expr(loop_vars)?;
-                    self.expect(&TokenKind::Comma)?;
-                    let base = self.parse_tile_index_expr(loop_vars)?;
-                    self.expect(&TokenKind::Comma)?;
-                    let value = self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
-                    let mut op = TileStoreOp::Assign;
-                    if self.at(&TokenKind::Comma) {
-                        self.bump();
-                        if self.at(&TokenKind::Plus) {
-                            self.bump();
-                            self.expect(&TokenKind::Eq)?;
-                            op = TileStoreOp::AddAssign;
-                        } else if self.at(&TokenKind::Eq) {
-                            self.bump();
-                            op = TileStoreOp::Assign;
-                        }
-                    }
-                    self.expect(&TokenKind::RParen)?;
-                    self.expect(&TokenKind::Semi)?;
-                    stmts.push(TileStmt::StorePtrTile {
-                        ptr,
-                        encoding,
-                        base,
-                        value,
-                        op,
-                    });
-                }
-                "if" => {
-                    let stmt = self.parse_tile_if_stmt(scalar_params, local_vars, loop_vars)?;
-                    stmts.push(stmt);
-                }
-                "once" => {
-                    self.expect(&TokenKind::LBrace)?;
-                    let mut inner_locals = local_vars.clone();
-                    let mut inner_loops = loop_vars.clone();
-                    let body =
-                        self.parse_tile_stmts(scalar_params, &mut inner_locals, &mut inner_loops)?;
-                    self.expect(&TokenKind::RBrace)?;
-                    stmts.push(TileStmt::Once { body });
-                }
-                "for" => {
-                    let (var, _) = self.expect_ident("loop induction variable")?;
-                    self.expect_keyword("in")?;
-                    let start_expr = self.parse_tile_index_expr(loop_vars)?;
-                    let start = if start_expr == IndexExpr::Const(0) {
-                        None
-                    } else {
-                        Some(start_expr)
-                    };
-                    self.expect(&TokenKind::Dot)?;
-                    self.expect(&TokenKind::Dot)?;
-                    let bound = self.parse_tile_index_expr(loop_vars)?;
-                    self.expect(&TokenKind::LBrace)?;
-                    let mut inner_loops = loop_vars.clone();
-                    inner_loops.insert(var.clone());
-                    let mut inner_locals = local_vars.clone();
-                    let body =
-                        self.parse_tile_stmts(scalar_params, &mut inner_locals, &mut inner_loops)?;
-                    self.expect(&TokenKind::RBrace)?;
-                    stmts.push(TileStmt::ForUnroll {
-                        var,
-                        start,
-                        bound,
-                        body,
-                    });
-                }
-                var_name => {
-                    let op = if self.at(&TokenKind::Plus) {
-                        self.bump();
-                        self.expect(&TokenKind::Eq)?;
-                        TileStoreOp::AddAssign
-                    } else if self.at(&TokenKind::Eq) {
-                        self.bump();
-                        TileStoreOp::Assign
-                    } else {
-                        return Err(ParseError::new(
-                            kw_span,
-                            format!(
-                                "unexpected tile statement `{var_name}`; expected `let`, `store_tile`, `for`, or `<var> = ...` / `<var> += ...`"
-                            ),
-                        ));
-                    };
-                    let expr = self.parse_tile_expr(scalar_params, local_vars, loop_vars)?;
-                    self.expect(&TokenKind::Semi)?;
-                    stmts.push(TileStmt::Assign {
-                        name: var_name.to_owned(),
-                        expr,
-                        op,
-                    });
-                }
-            }
-        }
-        Ok(stmts)
-    }
-
     fn parse_tile_index_expr(
         &mut self,
         loop_vars: &std::collections::BTreeSet<String>,
@@ -6435,42 +5975,6 @@ impl Parser {
                 format!("expected index expression, found {}", tok.kind.describe()),
             )),
         }
-    }
-
-    fn parse_tile_if_stmt(
-        &mut self,
-        scalar_params: &std::collections::BTreeSet<String>,
-        local_vars: &std::collections::BTreeSet<String>,
-        loop_vars: &std::collections::BTreeSet<String>,
-    ) -> Result<TileStmt, ParseError> {
-        let cond = self.parse_tile_index_cond(loop_vars)?;
-        self.expect(&TokenKind::LBrace)?;
-        let mut then_locals = local_vars.clone();
-        let mut then_loops = loop_vars.clone();
-        let then_body = self.parse_tile_stmts(scalar_params, &mut then_locals, &mut then_loops)?;
-        self.expect(&TokenKind::RBrace)?;
-        let else_body = if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "else") {
-            self.bump();
-            if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "if") {
-                self.bump();
-                vec![self.parse_tile_if_stmt(scalar_params, local_vars, loop_vars)?]
-            } else {
-                self.expect(&TokenKind::LBrace)?;
-                let mut else_locals = local_vars.clone();
-                let mut else_loops = loop_vars.clone();
-                let body =
-                    self.parse_tile_stmts(scalar_params, &mut else_locals, &mut else_loops)?;
-                self.expect(&TokenKind::RBrace)?;
-                body
-            }
-        } else {
-            Vec::new()
-        };
-        Ok(TileStmt::If {
-            cond,
-            then_body,
-            else_body,
-        })
     }
 
     fn parse_tile_index_cond(

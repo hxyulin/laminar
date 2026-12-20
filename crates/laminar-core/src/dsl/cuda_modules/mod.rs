@@ -135,7 +135,7 @@ fn inline_includes(
     Ok(())
 }
 
-/// Declarative Laminar `TileProgram` kernels that replaced handwritten CUDA in `elementwise.cu`.
+/// Declarative Laminar `ScalarKernel` kernels that replaced handwritten CUDA in `elementwise.cu`.
 #[cfg(feature = "backend-cuda")]
 const ELEMENTWISE_DECLARATIVE_LAM: &str = r"
 #[pdl(wait_after_preload = false, trigger = early_stage(0))]
@@ -146,10 +146,8 @@ kernel attention_gate_bf16(
     out out: bf16,
     param n: u64,
 ) {
-    tile_program elements(count = n) {
-        let a = load_tile(attn, 0);
-        let g = load_tile(gate, 0);
-        store_tile(out, 0, a * sigmoid(g));
+    map idx in 0..n {
+        out[idx] = attn[idx] * sigmoid(gate[idx]);
     }
 }
 
@@ -162,17 +160,16 @@ kernel log_scale_bf16(
     param alpha: f32,
     param n_floor: f32,
 ) {
-    tile_program rows(rows = grid_rows, width = row_width) {
-        let pos = load_scalar(start, 0) + row;
+    reduce_rows r in 0..grid_rows, c in 0..row_width {
+        let pos = f32(start[0] + r);
         let ratio = max((pos + 1.0) / n_floor, 1.0);
         let tau = 1.0 + alpha * log(ratio);
-        let xv = load_tile(x, row * row_width);
-        store_tile(x, row * row_width, xv * tau);
+        x[r, c] = x[r, c] * tau;
     }
 }
 ";
 
-/// Declarative Laminar `TileProgram` kernels that replaced handwritten CUDA in `norm.cu`.
+/// Declarative Laminar `ScalarKernel` kernels that replaced handwritten CUDA in `norm.cu`.
 #[cfg(feature = "backend-cuda")]
 const NORM_DECLARATIVE_LAM: &str = r"
 #[pdl(enabled = false, wait_after_preload = false, trigger = none)]
@@ -187,11 +184,10 @@ kernel rms_norm_bf16_2304(
         threads: 576,
     }
 
-    tile_program rows(rows = grid_rows, width = 2304) {
-        let xv = load_tile(x, row * 2304);
-        let w = load_tile(weight, 0);
+    reduce_rows r in 0..grid_rows, c in 0..2304 {
+        let xv = x[r, c];
         let inv = rsqrt(mean(xv * xv) + eps);
-        store_tile(out, row * 2304, round_to(bf16, xv * inv) * w);
+        out[r, c] = round_to(bf16, xv * inv) * weight[c];
     }
 }
 
@@ -206,10 +202,10 @@ kernel unweighted_rms_norm_bf16_f32_2304(
         threads: 576,
     }
 
-    tile_program rows(rows = grid_rows, width = 2304) {
-        let xv = load_tile(x, row * 2304);
+    reduce_rows r in 0..grid_rows, c in 0..2304 {
+        let xv = x[r, c];
         let inv = rsqrt(mean(xv * xv) + eps);
-        store_tile(out, row * 2304, xv * inv);
+        out[r, c] = xv * inv;
     }
 }
 
@@ -224,10 +220,10 @@ kernel unweighted_rms_norm_bf16_bf16_2304(
         threads: 576,
     }
 
-    tile_program rows(rows = grid_rows, width = 2304) {
-        let xv = load_tile(x, row * 2304);
+    reduce_rows r in 0..grid_rows, c in 0..2304 {
+        let xv = x[r, c];
         let inv = rsqrt(mean(xv * xv) + eps);
-        store_tile(out, row * 2304, xv * inv);
+        out[r, c] = xv * inv;
     }
 }
 ";
@@ -266,12 +262,13 @@ pub fn emit_cuda_stdlib_module(module: &str, arch: TargetArch) -> anyhow::Result
         _ => None,
     };
     if let Some(lam_src) = declarative_lam {
-        let parsed = crate::lang::parse_lam_module(lam_src)
-            .map_err(|e| anyhow::anyhow!("declarative `{module}` TileProgram parse failed: {e}"))?;
+        let parsed = crate::lang::parse_lam_module(lam_src).map_err(|e| {
+            anyhow::anyhow!("declarative `{module}` ScalarKernel parse failed: {e}")
+        })?;
         let lowered = crate::dsl::lower_cuda::emit_cuda_bundle(&parsed.kernels, arch)?;
-        out.push_str("\n// --- begin Laminar declarative TileProgram kernels ---\n");
+        out.push_str("\n// --- begin Laminar declarative ScalarKernel kernels ---\n");
         out.push_str(&lowered);
-        out.push_str("// --- end Laminar declarative TileProgram kernels ---\n");
+        out.push_str("// --- end Laminar declarative ScalarKernel kernels ---\n");
     }
     Ok(out)
 }

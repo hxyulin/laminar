@@ -92,7 +92,7 @@ fn emit_metal_h256_helpers(out: &mut String) {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Passes unpacked HyperConnectionsMix fields to TileProgram delegation and down-mix MSL codegen."
+    reason = "Passes unpacked HyperConnectionsMix fields to ScalarKernel delegation and down-mix MSL codegen."
 )]
 pub(super) fn emit_hyper_connections_mix(
     out: &mut String,
@@ -105,8 +105,8 @@ pub(super) fn emit_hyper_connections_mix(
     program: &KernelProgram,
 ) -> [u32; 3] {
     if !is_down {
-        let tp = crate::dsl::tile_ir::TileProgramSpec::hc_up_mix(streams, act_enc);
-        let _ = crate::dsl::lower_tile_metal::emit_tile_program_metal(out, sym, &tp, program);
+        let sk = crate::dsl::scalar_ir::ScalarKernelSpec::hc_up_mix(streams, act_enc);
+        let _ = crate::dsl::scalar_helpers::emit_scalar_helper_metal(out, sym, &sk, program);
         return [1, 1, 1];
     }
     let threads = program.schedule.block_threads.max(32);

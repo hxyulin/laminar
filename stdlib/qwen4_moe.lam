@@ -21,7 +21,7 @@ kernel qwen4_moe_router_256 {
     );
 }
 
-#[doc("Composable TileProgram Qwen 4 small BF16 dot-product batch K=2048 N=1 (exact 4-arg ABI, 128-thread PDL).")]
+#[doc("Declarative ScalarKernel Qwen 4 small BF16 dot-product batch K=2048 N=1 (exact 4-arg ABI, 128-thread PDL).")]
 #[pdl(wait_after_preload = false, trigger = early_stage(0))]
 #[occupancy(min_blocks = 8, max_spills = 0)]
 kernel qwen4_small_bf16_k2048_n1_batch(
@@ -30,11 +30,11 @@ kernel qwen4_small_bf16_k2048_n1_batch(
     out out0: bf16,
     param rows: i32,
 ) {
-    tile_program rows(rows = rows, width = 2048) {
-        let w = load_tile(w0, 0);
-        let xv = load_tile(x, row * 2048);
-        let acc = reduce_sum(w * xv);
-        store_scalar(out0, row, acc);
+    reduce_rows r in 0..rows, c in 0..2048 {
+        let acc = sum(w0[c] * x[r, c]);
+        once {
+            out0[r] = acc;
+        }
     }
 
     schedule {
@@ -342,7 +342,7 @@ kernel qwen4_linear_fp8_k4096_warp_rows16<N: dim = 1>(
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 BF16 SwiGLU elementwise activation using `silu_mul` alias (exact 4-arg ABI, PDL).")]
+#[doc("Declarative ScalarKernel Qwen 4 BF16 SwiGLU elementwise activation (exact 4-arg ABI, PDL).")]
 #[pdl(wait_after_preload = false, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_swiglu(
@@ -351,10 +351,8 @@ kernel qwen4_swiglu(
     out out: bf16,
     param total: i32,
 ) {
-    tile_program elements(count = total) {
-        let g = load_tile(gate, 0);
-        let u = load_tile(up, 0);
-        store_tile(out, 0, silu_mul(g, u));
+    map idx in 0..total {
+        out[idx] = silu(gate[idx]) * up[idx];
     }
 }
 
@@ -467,7 +465,7 @@ kernel qwen4_cpu_moe_wait_combine<N: dim = 1>(
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 MoE top-8 expert reduction + gated shared expert combine (exact 7-arg ABI, PDL).")]
+#[doc("Declarative ScalarKernel Qwen 4 MoE top-8 expert reduction + gated shared expert combine (exact 7-arg ABI, PDL).")]
 #[pdl(wait_after_preload = false, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_experts_reduce_shared(
@@ -479,16 +477,15 @@ kernel qwen4_experts_reduce_shared(
     param rows: i32,
     param hidden: i32,
 ) {
-    tile_program rows(rows = rows, width = hidden) {
-        let sg = sigmoid(load_scalar(shared_gate, row));
-        let sh = load_tile(shared_out, row * hidden);
+    reduce_rows r in 0..rows, c in 0..hidden {
+        let sg = sigmoid(shared_gate[r]);
         let mut acc = 0.0;
         for slot in 0..8 {
-            let tw = load_scalar(topk_weights, row * 8 + slot);
-            let dp = load_tile(down_part, (row * 8 + slot) * hidden);
-            acc += dp * tw;
+            let tw = topk_weights[r * 8 + slot];
+            let dp = down_part[(r * 8 + slot) * u32(hidden) + c];
+            acc = fma(dp, tw, acc);
         }
-        store_tile(out, row * hidden, fma(sg, sh, acc));
+        out[r, c] = fma(sg, shared_out[r, c], acc);
     }
 }
 

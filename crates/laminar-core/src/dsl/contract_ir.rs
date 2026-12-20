@@ -5,7 +5,7 @@
 //! - **Geometry / Indexing** ([`ContractGeometry`])
 //! - **Operand Formats** (`weight_enc`, `act_enc`, `out_enc` lowered via [`crate::dsl::codec::FormatCodec`])
 //! - **Typed Extra Epilogue Parameters** (`extra_params: Vec<TileParam>`) preserving exact drop-in C ABIs
-//! - **Shared [`TileExpr`] Epilogue DAG** (reusing [`crate::dsl::tile_ir::TileExpr`] directly instead
+//! - **Shared [`TileExpr`] Epilogue DAG** (reusing [`crate::dsl::epilogue_expr::TileExpr`] directly instead
 //!   of proliferating fixed `EpilogueOp` variants)
 
 use std::collections::BTreeSet;
@@ -15,12 +15,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::dsl::{
     codec::{CompanionNaming, FormatCodec},
+    epilogue_expr::{IndexExpr, TileExpr, TileParam},
     schedule::{
         KReductionOrder, L2Swizzle, LoadPolicy, MmaInst, OccupancyContract, PdlPolicy, ReduceScope,
         StagingMode, TileSchedule, WarpSpecialize,
     },
     spec::{ArgRole, KernelArgSpec, MemLayout, QuantEncoding},
-    tile_ir::{IndexExpr, TileExpr, TileParam},
 };
 
 /// AbsVQ codebook geometry variant for declarative MoE vector-quantized contractions.
@@ -262,11 +262,11 @@ impl ContractSpec {
             extra_params: Vec::new(),
             epilogue: Some(TileExpr::silu_mul(
                 TileExpr::unary(
-                    crate::dsl::tile_ir::TileUnaryOp::RoundTo(QuantEncoding::Bf16),
+                    crate::dsl::epilogue_expr::TileUnaryOp::RoundTo(QuantEncoding::Bf16),
                     TileExpr::Var("gate".to_owned()),
                 ),
                 TileExpr::unary(
-                    crate::dsl::tile_ir::TileUnaryOp::RoundTo(QuantEncoding::Bf16),
+                    crate::dsl::epilogue_expr::TileUnaryOp::RoundTo(QuantEncoding::Bf16),
                     TileExpr::Var("up".to_owned()),
                 ),
             )),
@@ -1398,7 +1398,7 @@ fn validate_epilogue_index(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dsl::tile_ir::{TileBinaryOp, TileUnaryOp};
+    use crate::dsl::epilogue_expr::{TileBinaryOp, TileUnaryOp};
 
     #[test]
     fn down_combine_abi_matches_exact_12_arg_siphon_signature() {

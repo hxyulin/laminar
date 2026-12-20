@@ -10,10 +10,10 @@ use std::fmt::Write as _;
 
 use crate::dsl::{
     codec::FormatCodec,
+    epilogue_expr::TileParam,
     lower_contract_metal::emit_metal_epilogue_expr,
     scan_ir::{ScanExecMode, ScanKind, ScanSpec},
     spec::{KernelProgram, QuantEncoding},
-    tile_ir::TileParam,
 };
 
 fn decode_metal(enc: QuantEncoding, raw: &str) -> String {

@@ -66,9 +66,16 @@ pub fn emit_block_kernel_cpu(
              const uint32_t _gy = static_cast<uint32_t>({});\n\
              const uint32_t _gz = static_cast<uint32_t>({});\n\
              (void)_kThreads;\n\
+         #if defined(LAMINAR_HAS_ROW_SLICE)\n\
+             const uint32_t _bx_lo = (tl_row_slice.row_lo >= 0) ? static_cast<uint32_t>(tl_row_slice.row_lo) : 0u;\n\
+             const uint32_t _bx_hi = (tl_row_slice.row_lo >= 0) ? std::min(static_cast<uint32_t>(tl_row_slice.row_hi), _gx) : _gx;\n\
+         #else\n\
+             const uint32_t _bx_lo = 0u;\n\
+             const uint32_t _bx_hi = _gx;\n\
+         #endif\n\
              for (uint32_t _bz = 0u; _bz < _gz; ++_bz) {{\n\
                  for (uint32_t _by = 0u; _by < _gy; ++_by) {{\n\
-                     for (uint32_t _bx = 0u; _bx < _gx; ++_bx) {{\n\
+                     for (uint32_t _bx = _bx_lo; _bx < _bx_hi; ++_bx) {{\n\
                          (void)_bx; (void)_by; (void)_bz;",
         kernel.name,
         sig_params.join(",\n    "),

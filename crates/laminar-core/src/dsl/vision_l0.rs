@@ -103,7 +103,7 @@ pub fn emit_level_zero_vision(
             in_w,
             dtype,
         } => {
-            return emit_l0_bilinear_upsample_add_fsv16_via_tile_program(
+            return emit_l0_bilinear_upsample_add_fsv16_via_scalar_kernel(
                 target,
                 &entry_symbol,
                 *channels,
@@ -118,7 +118,7 @@ pub fn emit_level_zero_vision(
             width,
             dtype,
         } => {
-            return emit_l0_dsnt2d_fsv16_via_tile_program(
+            return emit_l0_dsnt2d_fsv16_via_scalar_kernel(
                 target,
                 &entry_symbol,
                 *num_keypoints,
@@ -135,7 +135,7 @@ pub fn emit_level_zero_vision(
             out_dim,
             dtype,
         } => {
-            return emit_l0_gap_gmp_mlp_fsv16_via_tile_program(
+            return Ok(emit_l0_gap_gmp_mlp_fsv16(
                 target,
                 &entry_symbol,
                 *in_ch,
@@ -144,7 +144,7 @@ pub fn emit_level_zero_vision(
                 *hidden,
                 *out_dim,
                 *dtype,
-            );
+            ));
         }
         _ => {}
     }
@@ -266,8 +266,8 @@ fn emit_l0_conv2d_fsv16_via_contract(
 }
 
 /// Lowers 2× bilinear upsample + residual add over `fsv16` tensors from declarative `.lam`
-/// `tile_program` via [`emit_level_zero`] (zero SLM, zero workgroup barriers, straight-line SIMD16).
-fn emit_l0_bilinear_upsample_add_fsv16_via_tile_program(
+/// `ScalarKernel` via [`emit_level_zero`] (zero SLM, zero workgroup barriers, straight-line SIMD16).
+fn emit_l0_bilinear_upsample_add_fsv16_via_scalar_kernel(
     target: &TargetSpec,
     entry: &str,
     channels: usize,
@@ -292,32 +292,43 @@ fn emit_l0_bilinear_upsample_add_fsv16_via_tile_program(
              out out_data: {ty},\n\
              param batch: u32,\n\
          ) {{\n\
-             tile_program rows(rows = batch * {rows_per_batch}, width = 16) {{\n\
-                 let_int bc16 = row / {out_spatial};\n\
-                 let_int rem = row % {out_spatial};\n\
-                 let_int oy = rem / {out_w};\n\
-                 let_int ox = rem % {out_w};\n\
-                 let_int y0 = select_idx(oy == 0, 0, select_idx(oy >= {}, {}, (oy - 1) / 2));\n\
-                 let_int y1 = select_idx(y0 + 1 < {in_h}, y0 + 1, {});\n\
-                 let_int wy4 = select_idx(oy == 0, 0, select_idx(oy >= {}, 0, select_idx((oy % 2) == 1, 1, 3)));\n\
-                 let_int x0 = select_idx(ox == 0, 0, select_idx(ox >= {}, {}, (ox - 1) / 2));\n\
-                 let_int x1 = select_idx(x0 + 1 < {in_w}, x0 + 1, {});\n\
-                 let_int wx4 = select_idx(ox == 0, 0, select_idx(ox >= {}, 0, select_idx((ox % 2) == 1, 1, 3)));\n\
-                 let wy = float_idx(wy4) * 0.25;\n\
-                 let wx = float_idx(wx4) * 0.25;\n\
+             reduce_rows r in 0..batch * {rows_per_batch}, c in 0..16 {{\n\
+                 let bc16 = r / {out_spatial};\n\
+                 let rem = r % {out_spatial};\n\
+                 let oy = rem / {out_w};\n\
+                 let ox = rem % {out_w};\n\
+                 let y0 = select(oy == 0, 0, select(oy >= {}, {}, (oy - 1) / 2));\n\
+                 let y1 = select(y0 + 1 < {in_h}, y0 + 1, {});\n\
+                 let wy4 = select(oy == 0, 0, select(oy >= {}, 0, select((oy % 2) == 1, 1, 3)));\n\
+                 let x0 = select(ox == 0, 0, select(ox >= {}, {}, (ox - 1) / 2));\n\
+                 let x1 = select(x0 + 1 < {in_w}, x0 + 1, {});\n\
+                 let wx4 = select(ox == 0, 0, select(ox >= {}, 0, select((ox % 2) == 1, 1, 3)));\n\
+                 let wy = f32(wy4) * 0.25;\n\
+                 let wx = f32(wx4) * 0.25;\n\
                  let iwy = 1.0 - wy;\n\
                  let iwx = 1.0 - wx;\n\
-                 let_int low_b = bc16 * {in_hw16};\n\
-                 let_int out_b = row * 16;\n\
-                 store_tile(\n\
-                     out_data,\n\
-                     out_b,\n\
-                     fma(iwy * iwx, load_tile(low_data, low_b + (y0 * {in_w} + x0) * 16),\n\
-                     fma(iwy * wx,  load_tile(low_data, low_b + (y0 * {in_w} + x1) * 16),\n\
-                     fma(wy * iwx,  load_tile(low_data, low_b + (y1 * {in_w} + x0) * 16),\n\
-                     fma(wy * wx,   load_tile(low_data, low_b + (y1 * {in_w} + x1) * 16),\n\
-                         load_tile(lat_data, out_b))))),\n\
+                 let low_b = bc16 * {in_hw16};\n\
+                 let out_b = r * 16;\n\
+                 out_data[out_b + c] = fma(\n\
+                     iwy * iwx,\n\
+                     low_data[low_b + (y0 * {in_w} + x0) * 16 + c],\n\
+                     fma(\n\
+                         iwy * wx,\n\
+                         low_data[low_b + (y0 * {in_w} + x1) * 16 + c],\n\
+                         fma(\n\
+                             wy * iwx,\n\
+                             low_data[low_b + (y1 * {in_w} + x0) * 16 + c],\n\
+                             fma(\n\
+                                 wy * wx,\n\
+                                 low_data[low_b + (y1 * {in_w} + x1) * 16 + c],\n\
+                                 lat_data[out_b + c],\n\
+                             ),\n\
+                         ),\n\
+                     ),\n\
                  );\n\
+             }}\n\
+             schedule {{\n\
+                 threads: 16,\n\
              }}\n\
          }}",
         out_h - 1,
@@ -336,9 +347,9 @@ fn emit_l0_bilinear_upsample_add_fsv16_via_tile_program(
     Ok(emitted)
 }
 
-/// Lowers 2D DSNT soft-argmax over `fsv16` heatmaps from declarative `.lam` source via
-/// [`crate::dsl::emit_level_zero`] (zero SLM, zero workgroup barriers, hardware `sub_group_reduce_*`).
-fn emit_l0_dsnt2d_fsv16_via_tile_program(
+/// Lowers 2D DSNT soft-argmax over `fsv16` heatmaps from declarative `.lam` `ScalarKernel` via
+/// [`crate::dsl::emit_level_zero`] (hardware `sub_group_reduce_*`).
+fn emit_l0_dsnt2d_fsv16_via_scalar_kernel(
     target: &TargetSpec,
     entry: &str,
     num_keypoints: usize,
@@ -362,18 +373,30 @@ fn emit_l0_dsnt2d_fsv16_via_tile_program(
              out vars: f32,\n\
              param batch: u32,\n\
          ) {{\n\
-             tile_program rows(rows = batch * {num_keypoints}, width = {hw}) {{\n\
-                 let p = softmax_norm(load_scalar(logits, (((row / {num_keypoints}) * {kp_c16} + (row % {num_keypoints}) / 16) * {hw16} + (row % {num_keypoints}) % 16) + elem * 16));\n\
-                 let gx = (float_idx(elem % {width}) + 0.5) * {inv_w:.8e};\n\
-                 let gy = (float_idx(elem / {width}) + 0.5) * {inv_h:.8e};\n\
-                 let ex = reduce_sum(p * gx);\n\
-                 let ey = reduce_sum(p * gy);\n\
+             reduce_rows r in 0..batch * {num_keypoints}, c in 0..{hw} {{\n\
+                 let base = ((r / {num_keypoints}) * {kp_c16} + (r % {num_keypoints}) / 16) * {hw16} + (r % {num_keypoints}) % 16;\n\
+                 let v = logits[base + c * 16];\n\
+                 let m = max(v);\n\
+                 let e = exp(v - m);\n\
+                 let inv_s = 1.0 / sum(e);\n\
+                 let p = e * inv_s;\n\
+                 let gx = (f32(c % {width}) + 0.5) * {inv_w:.8e};\n\
+                 let gy = (f32(c / {width}) + 0.5) * {inv_h:.8e};\n\
+                 let ex = sum(p * gx);\n\
+                 let ey = sum(p * gy);\n\
                  let dx = gx - ex;\n\
                  let dy = gy - ey;\n\
-                 store_scalar(corners, row * 2, ex);\n\
-                 store_scalar(corners, row * 2 + 1, ey);\n\
-                 store_scalar(vars, row * 2, reduce_sum(p * dx * dx));\n\
-                 store_scalar(vars, row * 2 + 1, reduce_sum(p * dy * dy));\n\
+                 let vx = sum(p * dx * dx);\n\
+                 let vy = sum(p * dy * dy);\n\
+                 once {{\n\
+                     corners[r * 2] = ex;\n\
+                     corners[r * 2 + 1] = ey;\n\
+                     vars[r * 2] = vx;\n\
+                     vars[r * 2 + 1] = vy;\n\
+                 }}\n\
+             }}\n\
+             schedule {{\n\
+                 threads: 16,\n\
              }}\n\
          }}"
     );
@@ -460,14 +483,13 @@ fn emit_l0_warp_projective_crop_fsv16(
     0
 }
 
-/// Lowers fused `GAP + GMP + 2-layer ReLU MLP` over `fsv16` tensors from declarative `.lam`
-/// `tile_program` via [`emit_level_zero`] (private lane registers, hardware `sub_group_reduce_add`,
-/// zero SLM, zero workgroup barriers, coalesced `fsv16` and `w1` reads).
+/// Emits fused `GAP + GMP + 2-layer ReLU MLP` over `fsv16` tensors in OpenCL-C 2.0
+/// (private lane registers, hardware `sub_group_reduce_add`, zero SLM, zero workgroup barriers).
 #[expect(
     clippy::too_many_arguments,
-    reason = "Maps VisionKernelSpec::GapGmpMlp fields into a declarative .lam tile_program"
+    reason = "Maps VisionKernelSpec::GapGmpMlp fields into specialized SIMD16 OpenCL-C 2.0."
 )]
-fn emit_l0_gap_gmp_mlp_fsv16_via_tile_program(
+fn emit_l0_gap_gmp_mlp_fsv16(
     target: &TargetSpec,
     entry: &str,
     in_ch: usize,
@@ -476,38 +498,55 @@ fn emit_l0_gap_gmp_mlp_fsv16_via_tile_program(
     hidden: usize,
     out_dim: usize,
     dtype: VisionDType,
-) -> anyhow::Result<EmittedKernelSource> {
+) -> EmittedKernelSource {
     let c16_groups = in_ch.div_ceil(16);
     let feat_dim = in_ch * 2;
     let hw = height * width;
     let hw16 = hw * 16;
     let inv_hw = 1.0_f32 / (hw as f32);
-    let ty = match dtype {
-        VisionDType::F16 => "f16",
-        VisionDType::F32 => "f32",
-    };
+    let need_f16 = dtype == VisionDType::F16;
+    let s_ty = if need_f16 { "half" } else { "float" };
+    let iters = in_ch.div_ceil(16);
 
-    let mut lam = String::with_capacity(2048);
+    let mut out = String::with_capacity(4096);
+    emit_l0_preamble(&mut out, target, entry, need_f16);
     let _ = writeln!(
-        lam,
-        "kernel {entry}(\n\
-             act in_data: {ty},\n\
-             act w1_data: {ty},\n\
-             act b1_data: {ty},\n\
-             act w2_data: {ty},\n\
-             act b2_data: {ty},\n\
-             out out_data: f32,\n\
-             param batch: u32,\n\
+        out,
+        "__attribute__((intel_reqd_sub_group_size(16)))\n\
+         __attribute__((reqd_work_group_size(16, 1, 1)))\n\
+         kernel void {entry}(\n\
+             global const {s_ty}* restrict in_data,\n\
+             global const {s_ty}* restrict w1_data,\n\
+             global const {s_ty}* restrict b1_data,\n\
+             global const {s_ty}* restrict w2_data,\n\
+             global const {s_ty}* restrict b2_data,\n\
+             global float* restrict out_data,\n\
+             uint batch\n\
          ) {{\n\
-             tile_program rows(rows = batch, width = {in_ch}) {{\n\
-                 let mut gap = load_scalar(in_data, (row * {c16_groups} + elem / 16) * {hw16} + elem % 16);\n\
-                 let mut gmp = gap;\n\
-                 for i in 1..{hw} {{\n\
-                     let v = load_scalar(in_data, (row * {c16_groups} + elem / 16) * {hw16} + i * 16 + elem % 16);\n\
-                     gap += v;\n\
-                     gmp = max(gmp, v);\n\
+             const uint row = get_group_id(0);\n\
+             const uint lane = get_local_id(0);\n\
+             if (row >= batch) return;\n\
+             float gap[{iters}];\n\
+             float gmp[{iters}];\n\
+             #pragma unroll\n\
+             for (uint it = 0u; it < {iters}u; ++it) {{\n\
+                 uint elem = it * 16u + lane;\n\
+                 if (elem < {in_ch}u) {{\n\
+                     uint base = (row * {c16_groups}u + (elem >> 4)) * {hw16}u + (elem & 15u);\n\
+                     float acc = (float)in_data[base];\n\
+                     float mx = acc;\n\
+                     for (uint i = 1u; i < {hw}u; ++i) {{\n\
+                         float v = (float)in_data[base + i * 16u];\n\
+                         acc += v;\n\
+                         mx = fmax(mx, v);\n\
+                     }}\n\
+                     gap[it] = acc * {inv_hw:.8e}f;\n\
+                     gmp[it] = mx;\n\
+                 }} else {{\n\
+                     gap[it] = 0.0f;\n\
+                     gmp[it] = 0.0f;\n\
                  }}\n\
-                 gap = gap * {inv_hw:.8e};"
+             }}"
     );
 
     let chunk = if out_dim <= 32 { out_dim } else { 16 };
@@ -515,36 +554,52 @@ fn emit_l0_gap_gmp_mlp_fsv16_via_tile_program(
     while o_start < out_dim {
         let o_end = (o_start + chunk).min(out_dim);
         for o in o_start..o_end {
-            let _ = writeln!(lam, "        let mut acc_{o} = load_scalar(b2_data, {o});");
+            let _ = writeln!(out, "    float acc_{o} = (float)b2_data[{o}u];");
         }
         let _ = writeln!(
-            lam,
-            "        for h in 0..{hidden} {{\n\
-                 let hv = relu(load_scalar(b1_data, h) + reduce_sum(gap * load_tile(w1_data, h * {feat_dim}) + gmp * load_tile(w1_data, h * {feat_dim} + {in_ch})));"
+            out,
+            "    for (uint h = 0u; h < {hidden}u; ++h) {{\n\
+                 float partial = 0.0f;\n\
+                 #pragma unroll\n\
+                 for (uint it = 0u; it < {iters}u; ++it) {{\n\
+                     uint elem = it * 16u + lane;\n\
+                     if (elem < {in_ch}u) {{\n\
+                         uint w1_off = h * {feat_dim}u + elem;\n\
+                         partial = fma(gap[it], (float)w1_data[w1_off], partial);\n\
+                         partial = fma(gmp[it], (float)w1_data[w1_off + {in_ch}u], partial);\n\
+                     }}\n\
+                 }}\n\
+                 float hv = fmax(0.0f, (float)b1_data[h] + sub_group_reduce_add(partial));"
         );
         for o in o_start..o_end {
             let _ = writeln!(
-                lam,
-                "            acc_{o} = fma(load_scalar(w2_data, {} + h), hv, acc_{o});",
+                out,
+                "        acc_{o} = fma((float)w2_data[{}u + h], hv, acc_{o});",
                 o * hidden
             );
         }
-        let _ = writeln!(lam, "        }}");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out, "    if (lane == 0u) {{");
         for o in o_start..o_end {
-            let _ = writeln!(
-                lam,
-                "        store_scalar(out_data, row * {out_dim} + {o}, acc_{o});"
-            );
+            let _ = writeln!(out, "        out_data[row * {out_dim}u + {o}u] = acc_{o};");
         }
+        let _ = writeln!(out, "    }}");
         o_start = o_end;
     }
 
-    let _ = writeln!(lam, "    }}\n}}");
-    let prog = crate::lang::parse_lam_single(&lam)?;
-    let mut emitted = emit_level_zero(&prog, target)?;
-    emitted.launch_grid = [1, 1, 1];
-    emitted.launch_block = [16, 1, 1];
-    Ok(emitted)
+    let _ = writeln!(out, "}}");
+    EmittedKernelSource {
+        program_name: entry.to_owned(),
+        arch: TargetArch::LevelZero,
+        file_ext: "cl".to_owned(),
+        entry_symbol: entry.to_owned(),
+        source: out,
+        compile_flags: vec!["-cl-std=CL2.0".to_owned(), "-cl-mad-enable".to_owned()],
+        launch_grid: [1, 1, 1],
+        launch_block: [16, 1, 1],
+        dynamic_smem_bytes: 0,
+        pdl_safe: true,
+    }
 }
 
 fn emit_l0_bgr_to_nv12(

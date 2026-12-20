@@ -1,6 +1,6 @@
 //! Normalization, elementwise, residual/mHC, Conv1D, GDN/Mamba-2 scan, and top-k `f64` reference oracles.
 
-use crate::dsl::{eval_block_ir::EvalScalar, spec::QuantEncoding, tile_ir::NormWeightMode};
+use crate::dsl::{epilogue_expr::NormWeightMode, eval_block_ir::EvalScalar, spec::QuantEncoding};
 
 use super::{
     bf16_to_f64, bytes_to_f32, bytes_to_u16, bytes_to_u32, copy_bytes_to_f32, copy_bytes_to_u16,

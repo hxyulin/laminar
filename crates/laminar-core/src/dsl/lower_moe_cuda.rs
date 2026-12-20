@@ -7,13 +7,13 @@
 use std::fmt::Write as _;
 
 use crate::dsl::{
+    epilogue_expr::TileParam,
     lower_cuda::{cuda_launch_attrs, format_cuda_tile_signature},
     moe_ir::{
         MoeActivation, MoeBatchMode, MoeOp, MoeQuantDecodeSpec, MoeRouterMode, MoeSpec,
         MoeWeightEnc,
     },
     spec::KernelProgram,
-    tile_ir::TileParam,
 };
 
 /// Emits shared self-contained CUDA helper functions for `MoeDesc` kernels (FWHT-256, AbsVQ dot

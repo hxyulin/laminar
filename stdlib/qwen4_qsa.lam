@@ -921,7 +921,7 @@ kernel qwen4_qsa_indexer_update_k_groups_fp8<N: dim = 1>(
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 QSA indexer 4-slot tail ring updater (exact 4-arg ABI).")]
+#[doc("Declarative ScalarKernel Qwen 4 QSA indexer 4-slot tail ring updater (exact 4-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_qsa_indexer_update_tail(
     weight idx_qk: bf16,
@@ -929,14 +929,15 @@ kernel qwen4_qsa_indexer_update_tail(
     weight start_pos_ptr: i32,
     param rows: i32,
 ) {
-    tile_program rows(rows = 1, width = 128) {
+    reduce_rows r in 0..1, c in 0..128 {
         if rows > 0 {
-            let_int start_pos = load_idx(start_pos_ptr, 0);
-            let_int first = select_idx(rows > 4, rows - 4, 0);
-            for r in first..rows {
-                let_int slot = (start_pos + r) % 4;
-                let v = load_tile(idx_qk, r * 640 + 512);
-                store_tile(idx_tail, slot * 128, v);
+            let start_pos = start_pos_ptr[0];
+            let first = select(rows > 4, rows - 4, 0);
+            let cnt = rows - first;
+            for k in 0..cnt {
+                let rr = first + i32(k);
+                let slot = u32(start_pos + rr) % 4;
+                idx_tail[slot * 128 + c] = idx_qk[u32(rr) * 640 + 512 + c];
             }
         }
     }
@@ -4314,34 +4315,41 @@ kernel qwen4_qsa_indexer_update_k_batch_verify_fp8<N: dim = 1>(
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 QSA batched indexer tail commit across layers (exact 6-arg ABI).")]
+#[doc("Qwen 4 QSA batched indexer tail commit across layers (exact 6-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_qsa_indexer_commit_batch(
-    weight layer_ptrs: u64,
-    weight slot_ids: i32,
-    weight base_positions: i32,
-    weight keep_per_stream: i32,
+kernel qwen4_qsa_indexer_commit_batch<N: dim = 1>(
+    weight layer_ptrs: Tensor<[N], u64>,
+    weight slot_ids: Tensor<[N], i32>,
+    weight base_positions: Tensor<[N], i32>,
+    weight keep_per_stream: Tensor<[N], i32>,
     param batch: i32,
     param w: i32,
 ) {
-    tile_program group_rows(rows = batch, groups = grid_groups, width = 128) {
-        let_int tail_ptrs_p = load_idx(layer_ptrs, group * 2);
-        let_int idx_k_hist_p = load_idx(layer_ptrs, group * 2 + 1);
-        let_int idx_tail_p = load_ptr_idx(u64, tail_ptrs_p, load_idx(slot_ids, row));
-        let_int base_pos = load_idx(base_positions, row);
-        let_int keep = load_idx(keep_per_stream, row);
-        for j in 0..keep {
-            let_int tail_slot = (base_pos + j) % 4;
-            let v = load_ptr_tile(bf16, idx_k_hist_p, (row * w + j) * 128);
-            store_ptr_tile(bf16, idx_tail_p, tail_slot * 128, v);
-        }
-    }
-
     schedule {
         threads: 128,
-        tile: (1, 1, 128),
-        vec_bytes: 8,
-        unroll: 4,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
+        body r#"    const int row = static_cast<int>(blockIdx.x);
+    const int group = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (row >= batch || tid >= 128) return;
+
+    const uint64_t tail_ptrs_p = layer_ptrs[static_cast<uint64_t>(group) * 2ULL];
+    const uint64_t idx_k_hist_p = layer_ptrs[static_cast<uint64_t>(group) * 2ULL + 1ULL];
+    const uint64_t idx_tail_p =
+        reinterpret_cast<const uint64_t*>(static_cast<uintptr_t>(tail_ptrs_p))[slot_ids[row]];
+    const int base_pos = base_positions[row];
+    const int keep = keep_per_stream[row];
+    const __nv_bfloat16* src =
+        reinterpret_cast<const __nv_bfloat16*>(static_cast<uintptr_t>(idx_k_hist_p));
+    __nv_bfloat16* dst =
+        reinterpret_cast<__nv_bfloat16*>(static_cast<uintptr_t>(idx_tail_p));
+    for (int j = 0; j < keep; ++j) {
+        const uint64_t tail_slot = static_cast<uint64_t>((base_pos + j) & 3);
+        const uint64_t src_off = (static_cast<uint64_t>(row) * static_cast<uint64_t>(w) + static_cast<uint64_t>(j)) * 128ULL;
+        dst[tail_slot * 128ULL + static_cast<uint64_t>(tid)] = src[src_off + static_cast<uint64_t>(tid)];
+    }"#;
     }
 }
 

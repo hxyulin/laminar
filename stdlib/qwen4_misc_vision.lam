@@ -1,4 +1,4 @@
-#[doc("Composable TileProgram Qwen 4 visual embedding broadcast-scatter into Hyper-Connections streams (exact 6-arg ABI).")]
+#[doc("Declarative ScalarKernel Qwen 4 visual embedding broadcast-scatter into Hyper-Connections streams (exact 6-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_scatter_hyper(
     weight src: bf16,
@@ -8,15 +8,15 @@ kernel qwen4_scatter_hyper(
     param hidden: i32,
     param hc_count: i32,
 ) {
-    tile_program rows(rows = count, width = hidden) {
-        let v = load_tile(src, row * hidden);
+    reduce_rows r in 0..count, c in 0..hidden {
+        let v = src[r, c];
         for s in 0..hc_count {
-            store_tile(dst, ((dst_row + row) * hc_count + s) * hidden, v);
+            dst[((u32(dst_row) + r) * u32(hc_count) + s) * u32(hidden) + c] = v;
         }
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 token embedding lookup + hyper-stream repeat (exact 6-arg ABI, 128-bit vectorized).")]
+#[doc("Declarative ScalarKernel Qwen 4 token embedding lookup + hyper-stream repeat (exact 6-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_embed_repeat(
     weight embed: bf16,
@@ -26,15 +26,16 @@ kernel qwen4_embed_repeat(
     param hidden: i32,
     param hc_count: i32,
 ) {
-    tile_program rows(rows = rows, width = hidden) {
-        let e = load_tile(embed, load_idx(token_ids, row) * hidden);
+    reduce_rows r in 0..rows, c in 0..hidden {
+        let tok = token_ids[r];
+        let e = embed[tok * u32(hidden) + c];
         for s in 0..hc_count {
-            store_tile(out, (row * hc_count + s) * hidden, e);
+            out[(r * u32(hc_count) + s) * u32(hidden) + c] = e;
         }
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 token embedding lookup (exact 5-arg ABI, 128-bit vectorized).")]
+#[doc("Declarative ScalarKernel Qwen 4 token embedding lookup (exact 5-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_embed_only(
     weight embed: bf16,
@@ -43,13 +44,13 @@ kernel qwen4_embed_only(
     param rows: i32,
     param hidden: i32,
 ) {
-    tile_program rows(rows = rows, width = hidden) {
-        let e = load_tile(embed, load_idx(token_ids, row) * hidden);
-        store_tile(out, row * hidden, e);
+    reduce_rows r in 0..rows, c in 0..hidden {
+        let tok = token_ids[r];
+        out[r, c] = embed[tok * u32(hidden) + c];
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 MTP fuse-add across hyper streams (exact 6-arg ABI, vectorized).")]
+#[doc("Declarative ScalarKernel Qwen 4 MTP fuse-add across hyper streams (exact 6-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_mtp_fuse_add(
     weight h_proj: bf16,
@@ -59,10 +60,9 @@ kernel qwen4_mtp_fuse_add(
     param hidden: i32,
     param hc_count: i32,
 ) {
-    tile_program rows(rows = rows, width = hc_count * hidden) {
-        let hv = load_tile(h_proj, row * hc_count * hidden);
-        let ev = load_scalar(e_proj, row * hidden + elem % hidden);
-        store_tile(out, row * hc_count * hidden, hv + ev);
+    reduce_rows r in 0..rows, c in 0..hc_count * hidden {
+        let ev = e_proj[r * u32(hidden) + c % u32(hidden)];
+        out[r, c] = h_proj[r, c] + ev;
     }
 }
 
@@ -617,7 +617,7 @@ kernel qwen4_project_out_basis<N: dim = 1>(
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 outer-scaled F32 -> BF16 cast (exact 6-arg ABI, vectorized).")]
+#[doc("Declarative ScalarKernel Qwen 4 outer-scaled F32 -> BF16 cast (exact 6-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_scale_f32_to_bf16(
     weight raw: f32,
@@ -627,24 +627,22 @@ kernel qwen4_scale_f32_to_bf16(
     param m: i32,
     param n: i32,
 ) {
-    tile_program elements(count = m * n) {
-        let v = load_tile(raw, 0);
-        let xs = load_scalar(x_scale, elem / n);
-        let ws = load_scalar(w_scale, elem % n);
-        store_tile(out, 0, v * xs * ws);
+    map idx in 0..m * n {
+        let xs = x_scale[idx / u32(n)];
+        let ws = w_scale[idx % u32(n)];
+        out[idx] = raw[idx] * xs * ws;
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 vision F32 -> BF16 vectorized conversion (exact 3-arg ABI).")]
+#[doc("Declarative ScalarKernel Qwen 4 vision F32 -> BF16 conversion (exact 3-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_vision_f32_to_bf16(
     weight in: f32,
     out out: bf16,
     param n: i64,
 ) {
-    tile_program elements(count = n) {
-        let v = load_tile(in, 0);
-        store_tile(out, 0, v);
+    map idx in 0..n {
+        out[idx] = in[idx];
     }
 }
 
@@ -848,37 +846,56 @@ kernel qwen4_vision_qkv_rope<N: dim = 1>(
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 vision in-place optional bias + GELU-tanh (exact 4-arg ABI, 128-bit vectorized).")]
+#[doc("Qwen 4 vision in-place optional bias + GELU-tanh (exact 4-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_vision_gelu_tanh(
-    out h: bf16,
-    weight bias: bf16,
+kernel qwen4_vision_gelu_tanh<N: dim = 1>(
+    out h: Tensor<[N], bf16>,
+    weight bias: Tensor<[N], bf16>,
     param cols: i32,
     param n: i64,
 ) {
-    tile_program elements(count = n) {
-        let x = load_tile(h, 0);
-        let b = load_scalar_or(bias, elem % cols, 0.0);
-        store_tile(h, 0, gelu_tanh(x + b));
+    schedule {
+        threads: 256,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
+        body r#"    const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+    const int64_t c64 = static_cast<int64_t>(cols);
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) + static_cast<int64_t>(threadIdx.x);
+         idx < n; idx += stride) {
+        const float x = siphon_dsl::bf16_to_f32(h[idx]) +
+                        ((bias != nullptr) ? siphon_dsl::bf16_to_f32(bias[idx % c64]) : 0.0f);
+        const float inner = 0.7978845608f * (x + 0.044715f * x * x * x);
+        h[idx] = siphon_dsl::f32_to_bf16(0.5f * x * (1.0f + tanhf(inner)));
+    }"#;
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 vision in-place optional bias + GELU-erf (exact 4-arg ABI, 128-bit vectorized).")]
+#[doc("Qwen 4 vision in-place optional bias + GELU-erf (exact 4-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
-kernel qwen4_vision_gelu_erf(
-    out h: bf16,
-    weight bias: bf16,
+kernel qwen4_vision_gelu_erf<N: dim = 1>(
+    out h: Tensor<[N], bf16>,
+    weight bias: Tensor<[N], bf16>,
     param cols: i32,
     param n: i64,
 ) {
-    tile_program elements(count = n) {
-        let x = load_tile(h, 0);
-        let b = load_scalar_or(bias, elem % cols, 0.0);
-        store_tile(h, 0, gelu_erf(x + b));
+    schedule {
+        threads: 256,
+    }
+
+    intrinsic cuda(min_sm = 80, pdl = off) {
+        body r#"    const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+    const int64_t c64 = static_cast<int64_t>(cols);
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) + static_cast<int64_t>(threadIdx.x);
+         idx < n; idx += stride) {
+        const float x = siphon_dsl::bf16_to_f32(h[idx]) +
+                        ((bias != nullptr) ? siphon_dsl::bf16_to_f32(bias[idx % c64]) : 0.0f);
+        h[idx] = siphon_dsl::f32_to_bf16(0.5f * x * (1.0f + erff(x * 0.7071067811865475f)));
+    }"#;
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 vision in-place bias add (exact 4-arg ABI, vectorized).")]
+#[doc("Declarative ScalarKernel Qwen 4 vision in-place bias add (exact 4-arg ABI).")]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_vision_add_bias(
     out h: bf16,
@@ -886,9 +903,8 @@ kernel qwen4_vision_add_bias(
     param cols: i32,
     param n: i64,
 ) {
-    tile_program elements(count = n) {
-        let b = load_scalar(bias, elem % cols);
-        store_tile(h, 0, b, +=);
+    map idx in 0..n {
+        h[idx] = h[idx] + bias[idx % u32(cols)];
     }
 }
 

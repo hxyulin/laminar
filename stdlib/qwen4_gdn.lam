@@ -1428,7 +1428,7 @@ kernel qwen4_gdn_chunk64_out<N: dim = 1>(
     }
 }
 
-#[doc("Composable TileProgram Qwen 4 gated per-head RMSNorm (1 warp per 128-wide head, exact 7-arg ABI, PDL).")]
+#[doc("Declarative ScalarKernel Qwen 4 gated per-head RMSNorm (1 warp per 128-wide head, exact 7-arg ABI, PDL).")]
 #[pdl(wait_after_preload = false, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
 kernel qwen4_rms_norm_gated(
@@ -1440,15 +1440,14 @@ kernel qwen4_rms_norm_gated(
     param eps: f32,
     param use_sigmoid: i32,
 ) {
-    tile_program warp_rows(rows = total_heads, width = 128) {
-        let w = load_tile(weight, 0);
-        let g = load_tile(gate, row * 128);
-        let xv = load_tile(x, row * 128);
+    reduce_rows r in 0..total_heads, c in 0..128 {
+        let xv = x[r, c];
         let inv = rsqrt(mean(xv * xv) + eps);
         let n = round_to(bf16, xv * inv);
-        let sc = round_to(bf16, w * n);
-        let act_v = select(use_sigmoid, sigmoid(g), silu(g));
-        store_tile(out, row * 128, sc * act_v);
+        let sc = round_to(bf16, weight[c] * n);
+        let g = gate[r, c];
+        let act_v = select(use_sigmoid != 0, sigmoid(g), silu(g));
+        out[r, c] = sc * act_v;
     }
 
     schedule {

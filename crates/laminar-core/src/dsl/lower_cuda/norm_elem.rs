@@ -40,26 +40,25 @@ pub(super) fn emit_rms_norm(
     let sched = &program.schedule;
     let is_sm89 = arch == TargetArch::CudaSm89;
     if round_normed_bf16 {
-        let tp = crate::dsl::tile_ir::TileProgramSpec::rms_norm_round_bf16(hidden, one_plus_weight);
-        let _ = crate::dsl::lower_tile_cuda::emit_tile_program_cuda(
+        let sk =
+            crate::dsl::scalar_ir::ScalarKernelSpec::rms_norm_round_bf16(hidden, one_plus_weight);
+        let _ = crate::dsl::scalar_helpers::emit_scalar_helper_cuda(
             out,
             sym,
-            &tp,
+            &sk,
             program,
-            arch,
             is_sm89,
             pdl_enabled,
         );
         return [1, 1, 1];
     }
     if grouped {
-        let tp = crate::dsl::tile_ir::TileProgramSpec::rms_norm_grouped(one_plus_weight);
-        let _ = crate::dsl::lower_tile_cuda::emit_tile_program_cuda(
+        let sk = crate::dsl::scalar_ir::ScalarKernelSpec::rms_norm_grouped(one_plus_weight);
+        let _ = crate::dsl::scalar_helpers::emit_scalar_helper_cuda(
             out,
             sym,
-            &tp,
+            &sk,
             program,
-            arch,
             is_sm89,
             pdl_enabled,
         );
@@ -648,7 +647,7 @@ fn cuda_pointwise_expr(op: PointwiseOp, args: &[String]) -> String {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Delegates TileExpr-expressible fused elementwise DAGs to TileProgram and keeps a compact scalar fallback."
+    reason = "Delegates ScalarExpr-expressible fused elementwise DAGs to ScalarKernel and keeps a compact scalar fallback."
 )]
 pub(super) fn emit_fused_elementwise(
     out: &mut String,
@@ -658,22 +657,21 @@ pub(super) fn emit_fused_elementwise(
     output_steps: &[usize],
     act_enc: QuantEncoding,
     program: &KernelProgram,
-    arch: TargetArch,
+    _arch: TargetArch,
     is_sm89: bool,
     pdl_enabled: bool,
 ) -> [u32; 3] {
-    if let Some(tp) = crate::dsl::tile_ir::TileProgramSpec::try_from_pointwise(
+    if let Some(sk) = crate::dsl::scalar_ir::ScalarKernelSpec::try_from_pointwise(
         num_inputs,
         steps,
         output_steps,
         act_enc,
     ) {
-        return crate::dsl::lower_tile_cuda::emit_tile_program_cuda(
+        return crate::dsl::scalar_helpers::emit_scalar_helper_cuda(
             out,
             sym,
-            &tp,
+            &sk,
             program,
-            arch,
             is_sm89,
             pdl_enabled,
         );
@@ -780,7 +778,7 @@ pub(super) fn emit_embed_lookup(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Delegates LayerNorm directly through TileProgramSpec."
+    reason = "Delegates LayerNorm directly through ScalarKernelSpec."
 )]
 pub(super) fn emit_layer_norm(
     out: &mut String,
@@ -790,17 +788,16 @@ pub(super) fn emit_layer_norm(
     has_bias: bool,
     act_enc: QuantEncoding,
     program: &KernelProgram,
-    arch: TargetArch,
+    _arch: TargetArch,
     is_sm89: bool,
     pdl_enabled: bool,
 ) -> [u32; 3] {
-    let tp = crate::dsl::tile_ir::TileProgramSpec::layer_norm(has_bias, act_enc);
-    let _ = crate::dsl::lower_tile_cuda::emit_tile_program_cuda(
+    let sk = crate::dsl::scalar_ir::ScalarKernelSpec::layer_norm(has_bias, act_enc);
+    let _ = crate::dsl::scalar_helpers::emit_scalar_helper_cuda(
         out,
         sym,
-        &tp,
+        &sk,
         program,
-        arch,
         is_sm89,
         pdl_enabled,
     );
@@ -855,7 +852,7 @@ pub(super) fn emit_quantize_mxfp8(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Delegates Softmax forward/backward directly through TileProgramSpec."
+    reason = "Delegates Softmax forward/backward directly through ScalarKernelSpec."
 )]
 pub(super) fn emit_softmax(
     out: &mut String,
@@ -864,17 +861,16 @@ pub(super) fn emit_softmax(
     act_enc: QuantEncoding,
     backward: bool,
     program: &KernelProgram,
-    arch: TargetArch,
+    _arch: TargetArch,
     is_sm89: bool,
     pdl_enabled: bool,
 ) -> [u32; 3] {
-    let tp = crate::dsl::tile_ir::TileProgramSpec::softmax(backward, act_enc);
-    let _ = crate::dsl::lower_tile_cuda::emit_tile_program_cuda(
+    let sk = crate::dsl::scalar_ir::ScalarKernelSpec::softmax(backward, act_enc);
+    let _ = crate::dsl::scalar_helpers::emit_scalar_helper_cuda(
         out,
         sym,
-        &tp,
+        &sk,
         program,
-        arch,
         is_sm89,
         pdl_enabled,
     );
@@ -883,7 +879,7 @@ pub(super) fn emit_softmax(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Passes unpacked HyperConnectionsMix fields to TileProgram delegation and down-mix codegen."
+    reason = "Passes unpacked HyperConnectionsMix fields to ScalarKernel delegation and down-mix codegen."
 )]
 pub(super) fn emit_hyper_connections_mix_cuda(
     out: &mut String,
@@ -895,46 +891,43 @@ pub(super) fn emit_hyper_connections_mix_cuda(
     act_enc: QuantEncoding,
     inject_mode: HcInjectMode,
     program: &KernelProgram,
-    arch: TargetArch,
+    _arch: TargetArch,
     is_sm89: bool,
     pdl_enabled: bool,
 ) -> [u32; 3] {
     let sched = &program.schedule;
     let threads = sched.block_threads.max(32);
     if inject_mode == HcInjectMode::Inject {
-        let tp = crate::dsl::tile_ir::TileProgramSpec::hc_inject(act_enc);
-        let _ = crate::dsl::lower_tile_cuda::emit_tile_program_cuda(
+        let sk = crate::dsl::scalar_ir::ScalarKernelSpec::hc_inject(act_enc);
+        let _ = crate::dsl::scalar_helpers::emit_scalar_helper_cuda(
             out,
             sym,
-            &tp,
+            &sk,
             program,
-            arch,
             is_sm89,
             pdl_enabled,
         );
         return [1, streams as u32, 1];
     }
     if inject_mode == HcInjectMode::InjectRmsNorm1p {
-        let tp = crate::dsl::tile_ir::TileProgramSpec::hc_inject_rms_norm_1p(act_enc);
-        let _ = crate::dsl::lower_tile_cuda::emit_tile_program_cuda(
+        let sk = crate::dsl::scalar_ir::ScalarKernelSpec::hc_inject_rms_norm_1p(act_enc);
+        let _ = crate::dsl::scalar_helpers::emit_scalar_helper_cuda(
             out,
             sym,
-            &tp,
+            &sk,
             program,
-            arch,
             is_sm89,
             pdl_enabled,
         );
         return [1, streams as u32, 1];
     }
     if !is_down {
-        let tp = crate::dsl::tile_ir::TileProgramSpec::hc_up_mix(streams, act_enc);
-        let _ = crate::dsl::lower_tile_cuda::emit_tile_program_cuda(
+        let sk = crate::dsl::scalar_ir::ScalarKernelSpec::hc_up_mix(streams, act_enc);
+        let _ = crate::dsl::scalar_helpers::emit_scalar_helper_cuda(
             out,
             sym,
-            &tp,
+            &sk,
             program,
-            arch,
             is_sm89,
             pdl_enabled,
         );

@@ -15,12 +15,12 @@ use anyhow::{bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::dsl::{
+    epilogue_expr::{TileExpr, TileParam},
     schedule::{
         KReductionOrder, L2Swizzle, LoadPolicy, MmaInst, OccupancyContract, PdlPolicy, ReduceScope,
         StagingMode, TileSchedule, WarpSpecialize,
     },
     spec::{KernelArgSpec, QuantEncoding},
-    tile_ir::{TileExpr, TileParam},
 };
 
 /// Algorithmic scan family described by [`ScanSpec`].
