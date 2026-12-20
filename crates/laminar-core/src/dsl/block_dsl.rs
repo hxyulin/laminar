@@ -469,6 +469,12 @@ pub const fn gdim_x() -> BlockExpr {
     BlockExpr::Builtin(BlockBuiltin::GridDimX)
 }
 
+/// `gridDim.y`
+#[must_use]
+pub const fn gdim_y() -> BlockExpr {
+    BlockExpr::Builtin(BlockBuiltin::GridDimY)
+}
+
 /// `warp_id` (`threadIdx.x >> 5`)
 #[must_use]
 pub const fn warp_id() -> BlockExpr {
@@ -512,6 +518,12 @@ pub fn warp_reduce_sum(value: BlockExpr) -> BlockExpr {
 #[must_use]
 pub fn warp_reduce_max(value: BlockExpr) -> BlockExpr {
     warp_reduce(BlockReduceOp::Max, value)
+}
+
+/// Intra-warp min reduction expression.
+#[must_use]
+pub fn warp_reduce_min(value: BlockExpr) -> BlockExpr {
+    warp_reduce(BlockReduceOp::Min, value)
 }
 
 /// Intra-warp XOR butterfly shuffle expression.

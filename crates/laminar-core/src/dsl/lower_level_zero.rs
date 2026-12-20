@@ -438,6 +438,15 @@ pub fn emit_level_zero(
             emit_l0_attention_desc(&mut src, &entry_symbol, spec, target)
         }
         KernelBody::MoeDesc(spec) => emit_l0_moe_desc(&mut src, &entry_symbol, spec, target),
+        KernelBody::UtilityDesc(spec)
+            if matches!(
+                spec.op,
+                crate::dsl::utility_ir::UtilityOp::Fwht256Bf16ToF32
+                    | crate::dsl::utility_ir::UtilityOp::Fwht256Bf16
+            ) =>
+        {
+            emit_l0_block_program(&mut src, &entry_symbol, program, target)?
+        }
         KernelBody::UtilityDesc(spec) => {
             emit_l0_utility_desc(&mut src, &entry_symbol, spec, target)
         }
@@ -550,6 +559,28 @@ static inline float l0_e4m3_to_f32(uchar bits) {
 static inline float l0_ue8m0_to_f32(uchar bits) {
     uint u = (bits == 0) ? 0x00400000u : (((uint)bits) << 23u);
     return as_float(u);
+}
+
+static inline uchar l0_f32_to_e4m3(float v) {
+    uint sign = (v < 0.0f) ? 0x80u : 0u;
+    float a = clamp(fabs(v), 0.0f, 448.0f);
+    if (a < 0.015625f) {
+        int sm = (int)rint(a * 512.0f);
+        return (uchar)(sign | (uint)clamp(sm, 0, 7));
+    }
+    uint bits = as_uint(a);
+    int exp_v = (int)((bits >> 23u) & 0xFFu) - 120;
+    uint mant = bits & 0x7FFFFFu;
+    int rounded = (int)((mant + 0x80000u) >> 20u);
+    if (rounded >= 8) {
+        rounded = 0;
+        exp_v += 1;
+    }
+    if (exp_v >= 15 && rounded >= 7) {
+        exp_v = 15;
+        rounded = 6;
+    }
+    return (uchar)(sign | ((uint)clamp(exp_v, 1, 15) << 3u) | (uint)(rounded & 7));
 }
 
 static inline float l0_sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
@@ -1332,6 +1363,21 @@ fn emit_ocl_idx(idx: &IndexExpr, row_c: &str, group_c: &str, elem_c: &str) -> St
     }
 }
 
+fn emit_l0_block_program(
+    out: &mut String,
+    sym: &str,
+    program: &KernelProgram,
+    target: &TargetSpec,
+) -> anyhow::Result<([u32; 3], [u32; 3])> {
+    let (mut kernel, _) = crate::dsl::try_lower_to_block_ir(program)
+        .ok_or_else(|| anyhow::anyhow!("BlockIr kernel `{sym}` failed to lower"))??;
+    sym.clone_into(&mut kernel.name);
+    let need_f16 = super::emit_block_l0::block_kernel_needs_l0_f16(&kernel);
+    emit_opencl_preamble(out, target, sym, need_f16);
+    out.push_str(L0_CANONICAL_HELPERS);
+    Ok(super::emit_block_l0::emit_block_kernel_l0(out, &kernel))
+}
+
 fn emit_l0_scalar_kernel(
     out: &mut String,
     sym: &str,
@@ -1339,413 +1385,9 @@ fn emit_l0_scalar_kernel(
     program: &KernelProgram,
     target: &TargetSpec,
 ) -> anyhow::Result<([u32; 3], [u32; 3])> {
-    let (kernel, _) = crate::dsl::try_lower_to_block_ir(program)
-        .ok_or_else(|| anyhow::anyhow!("ScalarKernel `{sym}` failed to lower to BlockIr"))??;
-
-    let need_f16 = spec.params.iter().any(|p| {
-        matches!(
-            p,
-            TileParam::Buffer {
-                encoding: QuantEncoding::F16,
-                ..
-            }
-        )
-    });
-    let has_bf16_buf = spec.params.iter().any(|p| {
-        matches!(
-            p,
-            TileParam::Buffer {
-                encoding: QuantEncoding::Bf16,
-                ..
-            }
-        )
-    });
-    emit_opencl_preamble(out, target, sym, need_f16);
-    if has_bf16_buf {
-        out.push_str(L0_CANONICAL_HELPERS);
-    }
-
-    let mut sig = Vec::with_capacity(spec.params.len());
-    for p in &spec.params {
-        match p {
-            TileParam::Buffer {
-                name,
-                encoding,
-                read_only,
-                ..
-            } => {
-                let cq = if *read_only { "const " } else { "" };
-                sig.push(format!(
-                    "global {cq}{}* restrict {name}",
-                    ocl_storage_ty(*encoding)
-                ));
-            }
-            TileParam::Scalar { name, encoding } => {
-                let ty = match encoding {
-                    QuantEncoding::I32 => "int",
-                    other => ocl_storage_ty(*other),
-                };
-                sig.push(format!("{ty} {name}"));
-            }
-        }
-    }
-
-    let threads = kernel.launch.block_dim[0].max(16);
-    let _ = writeln!(
-        out,
-        "__attribute__((reqd_work_group_size({threads}, 1, 1)))\n\
-         kernel void {sym}(\n    {}\n) {{",
-        sig.join(",\n    ")
-    );
-    for sh in &kernel.shared_allocs {
-        let _ = writeln!(
-            out,
-            "    local {} {}[{}];",
-            ocl_block_scalar_ty(sh.elem_ty),
-            sh.name,
-            sh.count
-        );
-    }
-    for stmt in &kernel.body {
-        emit_l0_block_stmt(out, stmt, "    ");
-    }
-    out.push_str("}\n");
-
-    Ok((spec.default_grid(threads), [threads, 1, 1]))
-}
-
-const fn ocl_block_scalar_ty(ty: crate::dsl::ScalarType) -> &'static str {
-    use crate::dsl::ScalarType;
-    match ty {
-        ScalarType::I8 => "char",
-        ScalarType::U8 => "uchar",
-        ScalarType::I16 => "short",
-        ScalarType::U16 | ScalarType::Bf16 => "ushort",
-        ScalarType::Bool | ScalarType::I32 => "int",
-        ScalarType::U32 => "uint",
-        ScalarType::I64 => "long",
-        ScalarType::U64 => "ulong",
-        ScalarType::F16 => "half",
-        ScalarType::F32 => "float",
-        ScalarType::F64 => "double",
-    }
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "Formats all BlockIr scalar expressions into OpenCL-C 2.0."
-)]
-fn emit_l0_block_expr(expr: &crate::dsl::BlockExpr) -> String {
-    use crate::dsl::{
-        BlockBinaryOp, BlockBuiltin, BlockExpr, BlockUnaryOp, CodecConvertOp, ScalarType,
-    };
-    match expr {
-        BlockExpr::BoolLit(b) => if *b { "1" } else { "0" }.to_owned(),
-        BlockExpr::IntLit(v, ScalarType::I64) => format!("{v}L"),
-        BlockExpr::IntLit(v, _) => format!("{v}"),
-        BlockExpr::UIntLit(v, ScalarType::U64) => format!("{v}UL"),
-        BlockExpr::UIntLit(v, _) => format!("{v}u"),
-        BlockExpr::FloatLit(v, ScalarType::F64) => format!("({v:.17e})"),
-        BlockExpr::FloatLit(v, _) => format!("({:.9e}f)", *v as f32),
-        BlockExpr::Var(n) => n.clone(),
-        BlockExpr::Builtin(b) => match b {
-            BlockBuiltin::BlockIdxX => "((uint)get_group_id(0))".to_owned(),
-            BlockBuiltin::BlockIdxY => "((uint)get_group_id(1))".to_owned(),
-            BlockBuiltin::BlockIdxZ => "((uint)get_group_id(2))".to_owned(),
-            BlockBuiltin::ThreadIdxX => "((uint)get_local_id(0))".to_owned(),
-            BlockBuiltin::ThreadIdxY => "((uint)get_local_id(1))".to_owned(),
-            BlockBuiltin::ThreadIdxZ => "((uint)get_local_id(2))".to_owned(),
-            BlockBuiltin::BlockDimX => "((uint)get_local_size(0))".to_owned(),
-            BlockBuiltin::GridDimX => "((uint)get_num_groups(0))".to_owned(),
-            BlockBuiltin::WarpId => "((uint)(get_local_id(0) >> 4))".to_owned(),
-            BlockBuiltin::LaneId => "((uint)(get_local_id(0) & 15))".to_owned(),
-        },
-        BlockExpr::Load { buf, index, .. } => format!("{buf}[{}]", emit_l0_block_expr(index)),
-        BlockExpr::Unary { op, expr } => {
-            let x = emit_l0_block_expr(expr);
-            match op {
-                BlockUnaryOp::Neg => format!("(-({x}))"),
-                BlockUnaryOp::Not => format!("(!({x}))"),
-                BlockUnaryOp::Abs => format!("fabs({x})"),
-                BlockUnaryOp::Sqrt => format!("sqrt({x})"),
-                BlockUnaryOp::Rsqrt => format!("rsqrt({x})"),
-                BlockUnaryOp::Exp => format!("exp({x})"),
-                BlockUnaryOp::Log => format!("log({x})"),
-                BlockUnaryOp::Tanh => format!("tanh({x})"),
-                BlockUnaryOp::Sigmoid => format!("(1.0f / (1.0f + exp(-({x}))))"),
-                BlockUnaryOp::Silu => format!("(({x}) / (1.0f + exp(-({x}))))"),
-                BlockUnaryOp::Floor => format!("floor({x})"),
-                BlockUnaryOp::Ceil => format!("ceil({x})"),
-                BlockUnaryOp::RoundEven => format!("rint({x})"),
-                BlockUnaryOp::Sin => format!("sin({x})"),
-                BlockUnaryOp::Cos => format!("cos({x})"),
-            }
-        }
-        BlockExpr::Binary { op, lhs, rhs } => {
-            let l = emit_l0_block_expr(lhs);
-            let r = emit_l0_block_expr(rhs);
-            match op {
-                BlockBinaryOp::Min => format!("fmin({l}, {r})"),
-                BlockBinaryOp::Max => format!("fmax({l}, {r})"),
-                BlockBinaryOp::Pow => format!("pow({l}, {r})"),
-                _ => {
-                    let tok = match op {
-                        BlockBinaryOp::Add => "+",
-                        BlockBinaryOp::Sub => "-",
-                        BlockBinaryOp::Mul => "*",
-                        BlockBinaryOp::Div => "/",
-                        BlockBinaryOp::Rem => "%",
-                        BlockBinaryOp::BitAnd => "&",
-                        BlockBinaryOp::BitOr => "|",
-                        BlockBinaryOp::BitXor => "^",
-                        BlockBinaryOp::Shl => "<<",
-                        BlockBinaryOp::Shr => ">>",
-                        BlockBinaryOp::Eq => "==",
-                        BlockBinaryOp::Ne => "!=",
-                        BlockBinaryOp::Lt => "<",
-                        BlockBinaryOp::Le => "<=",
-                        BlockBinaryOp::Gt => ">",
-                        BlockBinaryOp::Ge => ">=",
-                        BlockBinaryOp::And => "&&",
-                        BlockBinaryOp::Or => "||",
-                        BlockBinaryOp::Min | BlockBinaryOp::Max | BlockBinaryOp::Pow => {
-                            unreachable!()
-                        }
-                    };
-                    format!("(({l}) {tok} ({r}))")
-                }
-            }
-        }
-        BlockExpr::Fma { a, b, c } => format!(
-            "fma({}, {}, {})",
-            emit_l0_block_expr(a),
-            emit_l0_block_expr(b),
-            emit_l0_block_expr(c)
-        ),
-        BlockExpr::Select {
-            cond,
-            then_val,
-            else_val,
-        } => format!(
-            "(({}) ? ({}) : ({}))",
-            emit_l0_block_expr(cond),
-            emit_l0_block_expr(then_val),
-            emit_l0_block_expr(else_val)
-        ),
-        BlockExpr::Cast { expr, to } => {
-            format!(
-                "(({})({}))",
-                ocl_block_scalar_ty(*to),
-                emit_l0_block_expr(expr)
-            )
-        }
-        BlockExpr::CodecConvert { op, expr } => {
-            let x = emit_l0_block_expr(expr);
-            match op {
-                CodecConvertOp::Bf16ToF32 => format!("l0_bf16_to_f32({x})"),
-                CodecConvertOp::F32ToBf16 => format!("l0_f32_to_bf16({x})"),
-                CodecConvertOp::F16ToF32 => format!("((float)({x}))"),
-                CodecConvertOp::F32ToF16 => format!("((half)({x}))"),
-                _ => x,
-            }
-        }
-        _ => "0.0f".to_owned(),
-    }
-}
-
-fn emit_l0_lane_stmt(out: &mut String, stmt: &crate::dsl::LaneStmt, ind: &str) {
-    use crate::dsl::{BlockType, ForStep, LaneStmt};
-    match stmt {
-        LaneStmt::Let { name, ty, expr } => {
-            let ty_s = match ty {
-                BlockType::Scalar(s) => ocl_block_scalar_ty(*s),
-                _ => "float",
-            };
-            let _ = writeln!(out, "{ind}{ty_s} {name} = {};", emit_l0_block_expr(expr));
-        }
-        LaneStmt::Assign { name, expr } => {
-            let _ = writeln!(out, "{ind}{name} = {};", emit_l0_block_expr(expr));
-        }
-        LaneStmt::Store {
-            buf, index, value, ..
-        } => {
-            let _ = writeln!(
-                out,
-                "{ind}{buf}[{}] = {};",
-                emit_l0_block_expr(index),
-                emit_l0_block_expr(value)
-            );
-        }
-        LaneStmt::If {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            let _ = writeln!(out, "{ind}if ({}) {{", emit_l0_block_expr(cond));
-            let inner = format!("{ind}    ");
-            for s in then_body {
-                emit_l0_lane_stmt(out, s, &inner);
-            }
-            if !else_body.is_empty() {
-                let _ = writeln!(out, "{ind}}} else {{");
-                for s in else_body {
-                    emit_l0_lane_stmt(out, s, &inner);
-                }
-            }
-            let _ = writeln!(out, "{ind}}}");
-        }
-        LaneStmt::For {
-            var,
-            ty,
-            start,
-            end,
-            step,
-            body,
-            ..
-        } => {
-            let ty_s = ocl_block_scalar_ty(*ty);
-            let (cmp, inc) = match step {
-                ForStep::Add(s) => ("<", format!("{var} += {}", emit_l0_block_expr(s))),
-                ForStep::Shr(sh) => (">", format!("{var} >>= {sh}u")),
-            };
-            let _ = writeln!(
-                out,
-                "{ind}for ({ty_s} {var} = {}; {var} {cmp} {}; {inc}) {{",
-                emit_l0_block_expr(start),
-                emit_l0_block_expr(end)
-            );
-            let inner = format!("{ind}    ");
-            for s in body {
-                emit_l0_lane_stmt(out, s, &inner);
-            }
-            let _ = writeln!(out, "{ind}}}");
-        }
-        _ => {}
-    }
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "Formats CTA-level BlockIr statements including tree reductions into OpenCL-C 2.0."
-)]
-fn emit_l0_block_stmt(out: &mut String, stmt: &crate::dsl::BlockStmt, ind: &str) {
-    use crate::dsl::{BlockReduceOp, BlockStmt, BlockType, ForStep};
-    match stmt {
-        BlockStmt::Let { name, ty, expr } => {
-            let ty_s = match ty {
-                BlockType::Scalar(s) => ocl_block_scalar_ty(*s),
-                _ => "float",
-            };
-            let _ = writeln!(out, "{ind}{ty_s} {name} = {};", emit_l0_block_expr(expr));
-        }
-        BlockStmt::Assign { name, expr } => {
-            let _ = writeln!(out, "{ind}{name} = {};", emit_l0_block_expr(expr));
-        }
-        BlockStmt::Store {
-            buf, index, value, ..
-        } => {
-            let _ = writeln!(
-                out,
-                "{ind}{buf}[{}] = {};",
-                emit_l0_block_expr(index),
-                emit_l0_block_expr(value)
-            );
-        }
-        BlockStmt::UniformEarlyReturn { cond } => {
-            let _ = writeln!(out, "{ind}if ({}) return;", emit_l0_block_expr(cond));
-        }
-        BlockStmt::LanePredicated { cond, body } => {
-            let _ = writeln!(out, "{ind}if ({}) {{", emit_l0_block_expr(cond));
-            let inner = format!("{ind}    ");
-            for s in body {
-                emit_l0_lane_stmt(out, s, &inner);
-            }
-            let _ = writeln!(out, "{ind}}}");
-        }
-        BlockStmt::LaneIf {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            let _ = writeln!(out, "{ind}if ({}) {{", emit_l0_block_expr(cond));
-            let inner = format!("{ind}    ");
-            for s in then_body {
-                emit_l0_lane_stmt(out, s, &inner);
-            }
-            if !else_body.is_empty() {
-                let _ = writeln!(out, "{ind}}} else {{");
-                for s in else_body {
-                    emit_l0_lane_stmt(out, s, &inner);
-                }
-            }
-            let _ = writeln!(out, "{ind}}}");
-        }
-        BlockStmt::LaneFor {
-            var,
-            ty,
-            start,
-            end,
-            step,
-            body,
-            ..
-        } => {
-            let ty_s = ocl_block_scalar_ty(*ty);
-            let (cmp, inc) = match step {
-                ForStep::Add(s) => ("<", format!("{var} += {}", emit_l0_block_expr(s))),
-                ForStep::Shr(sh) => (">", format!("{var} >>= {sh}u")),
-            };
-            let _ = writeln!(
-                out,
-                "{ind}for ({ty_s} {var} = {}; {var} {cmp} {}; {inc}) {{",
-                emit_l0_block_expr(start),
-                emit_l0_block_expr(end)
-            );
-            let inner = format!("{ind}    ");
-            for s in body {
-                emit_l0_lane_stmt(out, s, &inner);
-            }
-            let _ = writeln!(out, "{ind}}}");
-        }
-        BlockStmt::BlockReduce {
-            dst,
-            op,
-            value,
-            scratch,
-            width,
-            trailing_barrier,
-        } => {
-            let _ = writeln!(
-                out,
-                "{ind}{scratch}[get_local_id(0)] = {};",
-                emit_l0_block_expr(value)
-            );
-            let _ = writeln!(out, "{ind}barrier(CLK_LOCAL_MEM_FENCE);");
-            let combine = match op {
-                BlockReduceOp::Sum => {
-                    format!("{scratch}[get_local_id(0)] += {scratch}[get_local_id(0) + __s];")
-                }
-                BlockReduceOp::Max => format!(
-                    "{scratch}[get_local_id(0)] = fmax({scratch}[get_local_id(0)], {scratch}[get_local_id(0) + __s]);"
-                ),
-                BlockReduceOp::Min => format!(
-                    "{scratch}[get_local_id(0)] = fmin({scratch}[get_local_id(0)], {scratch}[get_local_id(0) + __s]);"
-                ),
-            };
-            let half = width / 2;
-            let _ = writeln!(
-                out,
-                "{ind}for (uint __s = {half}u; __s > 0u; __s >>= 1u) {{\n\
-                 {ind}    if ((uint)get_local_id(0) < __s) {{ {combine} }}\n\
-                 {ind}    barrier(CLK_LOCAL_MEM_FENCE);\n\
-                 {ind}}}"
-            );
-            let _ = writeln!(out, "{ind}float {dst} = {scratch}[0];");
-            if *trailing_barrier {
-                let _ = writeln!(out, "{ind}barrier(CLK_LOCAL_MEM_FENCE);");
-            }
-        }
-        _ => {}
-    }
+    let (_, block) = emit_l0_block_program(out, sym, program, target)?;
+    let grid = spec.default_grid_with_reduce(block[0], program.schedule.reduce_scope);
+    Ok((grid, block))
 }
 
 #[expect(

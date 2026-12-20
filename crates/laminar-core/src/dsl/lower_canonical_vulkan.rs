@@ -472,7 +472,9 @@ pub(crate) fn emit_utility_desc_vulkan(out: &mut String, spec: &UtilitySpec) -> 
         | UtilityOp::MhcPost
         | UtilityOp::GatedStreamInject
         | UtilityOp::GemmFp8B32Ue8m0
-        | UtilityOp::QuantPackNvfp4B16 => unreachable!("lowered by BlockIr"),
+        | UtilityOp::QuantPackNvfp4B16
+        | UtilityOp::Fwht256Bf16ToF32
+        | UtilityOp::Fwht256Bf16 => unreachable!("lowered by BlockIr"),
         UtilityOp::QuantActInt8 => {
             let _ = writeln!(
                 out,

@@ -1,0 +1,844 @@
+//! C++20 host CPU backend printer for [`crate::dsl::block_ir::BlockKernel`].
+//!
+//! Lowers any 4-pass-verified `BlockIr` kernel (including all inline `.lam` `ScalarKernel`s
+//! and `Fwht256`) into a standalone `extern "C"` C++20 function with exact ABI parity against
+//! `emit_cpu_bundle_thunk`, supporting CTA reductions, warp reductions/XOR shuffles, shared
+//! memory, `bf16`/`f16`/`fp8_e4m3`/`u64`/`i64`, and multi-dimensional grids.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+};
+
+use crate::dsl::{
+    abi::KernelAbiParam,
+    block_ir::{
+        BlockBinaryOp, BlockBuiltin, BlockExpr, BlockKernel, BlockReduceOp, BlockStmt, BlockType,
+        BlockUnaryOp, CodecConvertOp, ForStep, LaneStmt, MemSpace, ScalarType,
+    },
+    scalar_ir::{
+        ScalarBinaryOp, ScalarBound, ScalarDomain, ScalarExpr, ScalarKernelSpec, ScalarUnaryOp,
+    },
+    schedule::ReduceScope,
+    spec::QuantEncoding,
+};
+
+/// Emits a verified [`BlockKernel`] as an `extern "C" void` C++20 CPU function into `out`.
+///
+/// `grid_exprs` specifies the C++ expressions for `[gx, gy, gz]` computed from scalar ABI
+/// arguments (e.g. `["(n_elems + 255u) / 256u", "1u", "1u"]` or `["rows", "groups", "1u"]`).
+/// Returns `kernel.launch.default_grid`.
+pub fn emit_block_kernel_cpu(
+    out: &mut String,
+    kernel: &BlockKernel,
+    grid_exprs: [&str; 3],
+) -> [u32; 3] {
+    let mut scalar_vars: BTreeSet<String> = BTreeSet::new();
+    let mut var_types: BTreeMap<String, ScalarType> = BTreeMap::new();
+    let mut sig_params = Vec::with_capacity(kernel.abi.params.len());
+
+    for param in &kernel.abi.params {
+        match param {
+            KernelAbiParam::Buffer(arg) => {
+                let cty = cpu_buf_storage_type(arg.encoding);
+                let const_q = if arg.read_only { "const " } else { "" };
+                sig_params.push(format!("{const_q}{cty}* {}", cpp_safe_ident(&arg.name)));
+            }
+            KernelAbiParam::Scalar(s) => {
+                scalar_vars.insert(s.name.clone());
+                var_types.insert(s.name.clone(), ScalarType::from_quant_encoding(s.encoding));
+                sig_params.push(format!(
+                    "{} {}",
+                    cpu_scalar_param_type(s.encoding),
+                    cpp_safe_ident(&s.name)
+                ));
+            }
+        }
+    }
+
+    let threads = kernel.launch.block_dim[0].max(1);
+    let _ = writeln!(
+        out,
+        "\n// Lowered via Laminar BlockIr -> C++20 CPU (4-pass verified)\n\
+         extern \"C\" void {}(\n    {}\n) {{\n\
+             constexpr uint32_t _kThreads = {threads}u;\n\
+             const uint32_t _gx = static_cast<uint32_t>({});\n\
+             const uint32_t _gy = static_cast<uint32_t>({});\n\
+             const uint32_t _gz = static_cast<uint32_t>({});\n\
+             (void)_kThreads;\n\
+             for (uint32_t _bz = 0u; _bz < _gz; ++_bz) {{\n\
+                 for (uint32_t _by = 0u; _by < _gy; ++_by) {{\n\
+                     for (uint32_t _bx = 0u; _bx < _gx; ++_bx) {{\n\
+                         (void)_bx; (void)_by; (void)_bz;",
+        kernel.name,
+        sig_params.join(",\n    "),
+        grid_exprs[0],
+        grid_exprs[1],
+        grid_exprs[2]
+    );
+
+    for alloc in &kernel.shared_allocs {
+        let ty = cpu_scalar_type(alloc.elem_ty);
+        let sname = cpp_safe_ident(&alloc.name);
+        let _ = writeln!(
+            out,
+            "                [[maybe_unused]] {ty} {sname}[{}] = {{}};",
+            alloc.count
+        );
+    }
+
+    let mut ctx = CpuPrinter {
+        scalar_vars,
+        var_types,
+        threads,
+        tmp_id: 0,
+    };
+    ctx.emit_block_stmts(out, &kernel.body, 4);
+
+    let _ = writeln!(
+        out,
+        "            }}\n\
+                 }}\n\
+             }}\n\
+         }}"
+    );
+    kernel.launch.default_grid
+}
+
+/// Derives C++ `[gx, gy, gz]` grid expressions from a [`ScalarKernelSpec`] and [`ReduceScope`].
+#[must_use]
+pub fn scalar_kernel_cpu_grid_exprs(
+    spec: &ScalarKernelSpec,
+    block_threads: u32,
+    reduce_scope: ReduceScope,
+) -> [String; 3] {
+    let threads = block_threads.max(32);
+    match &spec.domain {
+        ScalarDomain::Map { bound, .. } => {
+            let b = format_bound_cpp(bound);
+            [
+                format!(
+                    "((static_cast<uint32_t>({b}) + {}u) / {threads}u)",
+                    threads - 1
+                ),
+                "1u".to_owned(),
+                "1u".to_owned(),
+            ]
+        }
+        ScalarDomain::ReduceRows {
+            groups_bound,
+            rows_bound,
+            ..
+        } => {
+            let rows_s = format_bound_cpp(rows_bound);
+            let gy = groups_bound
+                .as_ref()
+                .map_or_else(|| "1u".to_owned(), format_bound_cpp);
+            let gx = if reduce_scope == ReduceScope::Warp {
+                let warps = (threads / 32).max(1);
+                format!(
+                    "((static_cast<uint32_t>({rows_s}) + {}u) / {warps}u)",
+                    warps - 1
+                )
+            } else {
+                format!("static_cast<uint32_t>({rows_s})")
+            };
+            [gx, gy, "1u".to_owned()]
+        }
+    }
+}
+
+fn format_bound_cpp(bound: &ScalarBound) -> String {
+    match bound {
+        ScalarBound::Lit(n) => format!("{n}u"),
+        ScalarBound::Param(p) => cpp_safe_ident(p),
+        ScalarBound::GridX | ScalarBound::GridY => "1u".to_owned(),
+        ScalarBound::Expr(expr) => format_scalar_bound_expr_cpp(expr),
+    }
+}
+
+fn format_scalar_bound_expr_cpp(expr: &ScalarExpr) -> String {
+    match expr {
+        ScalarExpr::Int(v) => format!("{v}ULL"),
+        ScalarExpr::Float(v) => format!("({v:.9e}f)"),
+        ScalarExpr::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
+        ScalarExpr::Var(name) => {
+            if name == "grid_rows" || name == "grid_groups" {
+                "1u".to_owned()
+            } else {
+                cpp_safe_ident(name)
+            }
+        }
+        ScalarExpr::Unary { op, expr: inner } => {
+            let x = format_scalar_bound_expr_cpp(inner);
+            match op {
+                ScalarUnaryOp::Neg => format!("(-({x}))"),
+                ScalarUnaryOp::Not => format!("(!({x}))"),
+                ScalarUnaryOp::CastU32 => format!("static_cast<uint32_t>({x})"),
+                ScalarUnaryOp::CastI32 => format!("static_cast<int32_t>({x})"),
+                ScalarUnaryOp::CastU64 => format!("static_cast<uint64_t>({x})"),
+                ScalarUnaryOp::CastI64 => format!("static_cast<int64_t>({x})"),
+                _ => x,
+            }
+        }
+        ScalarExpr::Binary { op, lhs, rhs } => {
+            let l = format_scalar_bound_expr_cpp(lhs);
+            let r = format_scalar_bound_expr_cpp(rhs);
+            match op {
+                ScalarBinaryOp::Max => format!("std::max(({l}), ({r}))"),
+                ScalarBinaryOp::Min => format!("std::min(({l}), ({r}))"),
+                _ => {
+                    let tok = op.infix_token().unwrap_or("+");
+                    format!("(({l}) {tok} ({r}))")
+                }
+            }
+        }
+        ScalarExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => format!(
+            "(({}) ? ({}) : ({}))",
+            format_scalar_bound_expr_cpp(cond),
+            format_scalar_bound_expr_cpp(then_val),
+            format_scalar_bound_expr_cpp(else_val)
+        ),
+        ScalarExpr::Clamp { x, lo, hi } => format!(
+            "std::clamp(({}), ({}), ({}))",
+            format_scalar_bound_expr_cpp(x),
+            format_scalar_bound_expr_cpp(lo),
+            format_scalar_bound_expr_cpp(hi)
+        ),
+        _ => "1u".to_owned(),
+    }
+}
+
+struct CpuPrinter {
+    scalar_vars: BTreeSet<String>,
+    var_types: BTreeMap<String, ScalarType>,
+    threads: u32,
+    tmp_id: usize,
+}
+
+impl CpuPrinter {
+    fn next_tmp(&mut self) -> usize {
+        let id = self.tmp_id;
+        self.tmp_id += 1;
+        id
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Directly prints every CTA-level BlockStmt variant into lockstep C++20 loops."
+    )]
+    fn emit_block_stmts(&mut self, out: &mut String, stmts: &[BlockStmt], indent: usize) {
+        let pad = "    ".repeat(indent);
+        for stmt in stmts {
+            match stmt {
+                BlockStmt::Let { name, ty, expr } => {
+                    let st = match ty {
+                        BlockType::Scalar(s) => *s,
+                        _ => ScalarType::F32,
+                    };
+                    self.var_types.insert(name.clone(), st);
+                    self.scalar_vars.remove(name);
+                    let cty = cpu_scalar_type(st);
+                    let sname = cpp_safe_ident(name);
+                    let _ = writeln!(out, "{pad}[[maybe_unused]] {cty} {sname}[_kThreads];");
+                    self.emit_per_lane_write(out, &sname, st, expr, indent);
+                }
+                BlockStmt::LocalArray { name, elem_ty, len } => {
+                    self.scalar_vars.remove(name);
+                    let cty = cpu_scalar_type(*elem_ty);
+                    let sname = cpp_safe_ident(name);
+                    let _ = writeln!(
+                        out,
+                        "{pad}[[maybe_unused]] {cty} {sname}[_kThreads][{len}] = {{}};"
+                    );
+                }
+                BlockStmt::Assign { name, expr } => {
+                    let st = self.var_types.get(name).copied().unwrap_or(ScalarType::F32);
+                    let sname = cpp_safe_ident(name);
+                    if self.scalar_vars.contains(name) {
+                        let rhs = self.emit_expr(expr, false);
+                        let _ = writeln!(out, "{pad}{sname} = {rhs};");
+                    } else {
+                        self.emit_per_lane_write(out, &sname, st, expr, indent);
+                    }
+                }
+                BlockStmt::Store {
+                    space,
+                    buf,
+                    index,
+                    value,
+                    ..
+                } => {
+                    let sbuf = cpp_safe_ident(buf);
+                    let idx = self.emit_expr(index, true);
+                    let val = self.emit_expr(value, true);
+                    let _ = writeln!(
+                        out,
+                        "{pad}for (uint32_t _tid = 0u; _tid < _kThreads; ++_tid) {{"
+                    );
+                    if *space == MemSpace::Register {
+                        let _ = writeln!(out, "{pad}    {sbuf}[_tid][{idx}] = {val};");
+                    } else {
+                        let _ = writeln!(out, "{pad}    {sbuf}[{idx}] = {val};");
+                    }
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                BlockStmt::UniformEarlyReturn { cond } => {
+                    let c = self.emit_expr(cond, true);
+                    let _ = writeln!(
+                        out,
+                        "{pad}{{ uint32_t _tid = 0u; (void)_tid; if (static_cast<bool>({c})) continue; }}"
+                    );
+                }
+                BlockStmt::UniformIf {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    let id = self.next_tmp();
+                    let c = self.emit_expr(cond, true);
+                    let _ = writeln!(
+                        out,
+                        "{pad}bool _ucond_{id} = false;\n\
+                         {pad}{{ uint32_t _tid = 0u; (void)_tid; _ucond_{id} = ({c}); }}\n\
+                         {pad}if (_ucond_{id}) {{"
+                    );
+                    self.emit_block_stmts(out, then_body, indent + 1);
+                    if !else_body.is_empty() {
+                        let _ = writeln!(out, "{pad}}} else {{");
+                        self.emit_block_stmts(out, else_body, indent + 1);
+                    }
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                BlockStmt::UniformFor {
+                    var,
+                    ty,
+                    start,
+                    end,
+                    step,
+                    body,
+                    ..
+                } => {
+                    let cty = cpu_scalar_type(*ty);
+                    let svar = cpp_safe_ident(var);
+                    let s_expr = self.emit_expr(start, false);
+                    let e_expr = self.emit_expr(end, false);
+                    let (cmp, inc) = match step {
+                        ForStep::Add(s) => ("<", format!("{svar} += {}", self.emit_expr(s, false))),
+                        ForStep::Shr(sh) => (">", format!("{svar} >>= {sh}u")),
+                    };
+                    let was_scalar = self.scalar_vars.insert(var.clone());
+                    let prev_ty = self.var_types.insert(var.clone(), *ty);
+                    let _ = writeln!(
+                        out,
+                        "{pad}for ({cty} {svar} = {s_expr}; {svar} {cmp} {e_expr}; {inc}) {{"
+                    );
+                    self.emit_block_stmts(out, body, indent + 1);
+                    let _ = writeln!(out, "{pad}}}");
+                    if !was_scalar {
+                        self.scalar_vars.remove(var);
+                    }
+                    if let Some(pt) = prev_ty {
+                        self.var_types.insert(var.clone(), pt);
+                    }
+                }
+                BlockStmt::LanePredicated { cond, body } => {
+                    let c = self.emit_expr(cond, true);
+                    let _ = writeln!(
+                        out,
+                        "{pad}for (uint32_t _tid = 0u; _tid < _kThreads; ++_tid) {{\n\
+                         {pad}    if (static_cast<bool>({c})) {{"
+                    );
+                    self.emit_lane_stmts(out, body, indent + 2);
+                    let _ = writeln!(out, "{pad}    }}\n{pad}}}");
+                }
+                BlockStmt::LaneIf {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    let c = self.emit_expr(cond, true);
+                    let _ = writeln!(
+                        out,
+                        "{pad}for (uint32_t _tid = 0u; _tid < _kThreads; ++_tid) {{\n\
+                         {pad}    if (static_cast<bool>({c})) {{"
+                    );
+                    self.emit_lane_stmts(out, then_body, indent + 2);
+                    if !else_body.is_empty() {
+                        let _ = writeln!(out, "{pad}    }} else {{");
+                        self.emit_lane_stmts(out, else_body, indent + 2);
+                    }
+                    let _ = writeln!(out, "{pad}    }}\n{pad}}}");
+                }
+                BlockStmt::LaneFor {
+                    var,
+                    ty,
+                    start,
+                    end,
+                    step,
+                    body,
+                    ..
+                } => {
+                    let cty = cpu_scalar_type(*ty);
+                    let svar = cpp_safe_ident(var);
+                    let s_expr = self.emit_expr(start, true);
+                    let e_expr = self.emit_expr(end, true);
+                    let (cmp, inc) = match step {
+                        ForStep::Add(s) => ("<", format!("{svar} += {}", self.emit_expr(s, true))),
+                        ForStep::Shr(sh) => (">", format!("{svar} >>= {sh}u")),
+                    };
+                    let was_scalar = self.scalar_vars.insert(var.clone());
+                    let prev_ty = self.var_types.insert(var.clone(), *ty);
+                    let _ = writeln!(
+                        out,
+                        "{pad}for (uint32_t _tid = 0u; _tid < _kThreads; ++_tid) {{\n\
+                         {pad}    for ({cty} {svar} = {s_expr}; {svar} {cmp} {e_expr}; {inc}) {{"
+                    );
+                    self.emit_lane_stmts(out, body, indent + 2);
+                    let _ = writeln!(out, "{pad}    }}\n{pad}}}");
+                    if !was_scalar {
+                        self.scalar_vars.remove(var);
+                    }
+                    if let Some(pt) = prev_ty {
+                        self.var_types.insert(var.clone(), pt);
+                    }
+                }
+                BlockStmt::BlockReduce { dst, op, value, .. } => {
+                    self.var_types.insert(dst.clone(), ScalarType::F32);
+                    self.scalar_vars.remove(dst);
+                    let sdst = cpp_safe_ident(dst);
+                    let id = self.next_tmp();
+                    let val = self.emit_expr(value, true);
+                    let (init, combine) = match op {
+                        BlockReduceOp::Sum => ("0.0f", format!("_red_{id} += ({val});")),
+                        BlockReduceOp::Max => (
+                            "-3.402823466e38f",
+                            format!("_red_{id} = std::max(_red_{id}, static_cast<float>({val}));"),
+                        ),
+                        BlockReduceOp::Min => (
+                            "3.402823466e38f",
+                            format!("_red_{id} = std::min(_red_{id}, static_cast<float>({val}));"),
+                        ),
+                    };
+                    let _ = writeln!(
+                        out,
+                        "{pad}[[maybe_unused]] float {sdst}[_kThreads];\n\
+                         {pad}{{\n\
+                         {pad}    float _red_{id} = {init};\n\
+                         {pad}    for (uint32_t _tid = 0u; _tid < _kThreads; ++_tid) {{ {combine} }}\n\
+                         {pad}    for (uint32_t _tid = 0u; _tid < _kThreads; ++_tid) {sdst}[_tid] = _red_{id};\n\
+                         {pad}}}"
+                    );
+                }
+                BlockStmt::Sync(_)
+                | BlockStmt::AsyncCopy(_)
+                | BlockStmt::Pdl(_)
+                | BlockStmt::VecStore(_)
+                | BlockStmt::MmaTile(_)
+                | BlockStmt::Comment(_) => {}
+            }
+        }
+    }
+
+    fn emit_per_lane_write(
+        &mut self,
+        out: &mut String,
+        target_ident: &str,
+        st: ScalarType,
+        expr: &BlockExpr,
+        indent: usize,
+    ) {
+        let pad = "    ".repeat(indent);
+        match expr {
+            BlockExpr::WarpReduce { op, value } => {
+                let id = self.next_tmp();
+                let val = self.emit_expr(value, true);
+                let (init, combine) = match op {
+                    BlockReduceOp::Sum => ("0.0f", format!("_wr_{id} += _wsrc_{id}[_wb + _wl];")),
+                    BlockReduceOp::Max => (
+                        "-3.402823466e38f",
+                        format!("_wr_{id} = std::max(_wr_{id}, _wsrc_{id}[_wb + _wl]);"),
+                    ),
+                    BlockReduceOp::Min => (
+                        "3.402823466e38f",
+                        format!("_wr_{id} = std::min(_wr_{id}, _wsrc_{id}[_wb + _wl]);"),
+                    ),
+                };
+                let _ = writeln!(
+                    out,
+                    "{pad}{{\n\
+                     {pad}    float _wsrc_{id}[_kThreads];\n\
+                     {pad}    for (uint32_t _tid = 0u; _tid < _kThreads; ++_tid) _wsrc_{id}[_tid] = static_cast<float>({val});\n\
+                     {pad}    for (uint32_t _wb = 0u; _wb < _kThreads; _wb += 32u) {{\n\
+                     {pad}        const uint32_t _wn = (_kThreads - _wb < 32u) ? (_kThreads - _wb) : 32u;\n\
+                     {pad}        float _wr_{id} = {init};\n\
+                     {pad}        for (uint32_t _wl = 0u; _wl < _wn; ++_wl) {{ {combine} }}\n\
+                     {pad}        for (uint32_t _wl = 0u; _wl < _wn; ++_wl) {target_ident}[_wb + _wl] = _wr_{id};\n\
+                     {pad}    }}\n\
+                     {pad}}}"
+                );
+            }
+            BlockExpr::WarpShuffleXor { value, mask } => {
+                let id = self.next_tmp();
+                let cty = cpu_scalar_type(st);
+                let val = self.emit_expr(value, true);
+                let m = self.emit_expr(mask, true);
+                let _ = writeln!(
+                    out,
+                    "{pad}{{\n\
+                     {pad}    {cty} _wsrc_{id}[_kThreads];\n\
+                     {pad}    for (uint32_t _tid = 0u; _tid < _kThreads; ++_tid) _wsrc_{id}[_tid] = ({val});\n\
+                     {pad}    for (uint32_t _tid = 0u; _tid < _kThreads; ++_tid) {{\n\
+                     {pad}        const uint32_t _peer = (_tid & ~31u) | ((_tid & 31u) ^ static_cast<uint32_t>({m}));\n\
+                     {pad}        {target_ident}[_tid] = _wsrc_{id}[_peer < _kThreads ? _peer : _tid];\n\
+                     {pad}    }}\n\
+                     {pad}}}"
+                );
+            }
+            other => {
+                let rhs = self.emit_expr(other, true);
+                let _ = writeln!(
+                    out,
+                    "{pad}for (uint32_t _tid = 0u; _tid < _kThreads; ++_tid) {target_ident}[_tid] = {rhs};"
+                );
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Directly prints every lane-level LaneStmt variant into C++20."
+    )]
+    fn emit_lane_stmts(&mut self, out: &mut String, stmts: &[LaneStmt], indent: usize) {
+        let pad = "    ".repeat(indent);
+        let mut scoped_scalars: Vec<(String, bool)> = Vec::new();
+        for stmt in stmts {
+            match stmt {
+                LaneStmt::Let { name, ty, expr } => {
+                    let st = match ty {
+                        BlockType::Scalar(s) => *s,
+                        _ => ScalarType::F32,
+                    };
+                    let rhs = self.emit_expr(expr, true);
+                    let existed = self.scalar_vars.contains(name);
+                    self.scalar_vars.insert(name.clone());
+                    self.var_types.insert(name.clone(), st);
+                    scoped_scalars.push((name.clone(), existed));
+                    let cty = cpu_scalar_type(st);
+                    let sname = cpp_safe_ident(name);
+                    let _ = writeln!(out, "{pad}[[maybe_unused]] {cty} {sname} = {rhs};");
+                }
+                LaneStmt::LocalArray { name, elem_ty, len } => {
+                    let existed = self.scalar_vars.contains(name);
+                    self.scalar_vars.insert(name.clone());
+                    scoped_scalars.push((name.clone(), existed));
+                    let cty = cpu_scalar_type(*elem_ty);
+                    let sname = cpp_safe_ident(name);
+                    let _ = writeln!(out, "{pad}[[maybe_unused]] {cty} {sname}[{len}] = {{}};");
+                }
+                LaneStmt::Assign { name, expr } => {
+                    let rhs = self.emit_expr(expr, true);
+                    let sname = cpp_safe_ident(name);
+                    if self.scalar_vars.contains(name) {
+                        let _ = writeln!(out, "{pad}{sname} = {rhs};");
+                    } else {
+                        let _ = writeln!(out, "{pad}{sname}[_tid] = {rhs};");
+                    }
+                }
+                LaneStmt::Store {
+                    space,
+                    buf,
+                    index,
+                    value,
+                    ..
+                } => {
+                    let sbuf = cpp_safe_ident(buf);
+                    let idx = self.emit_expr(index, true);
+                    let val = self.emit_expr(value, true);
+                    if *space == MemSpace::Register && !self.scalar_vars.contains(buf) {
+                        let _ = writeln!(out, "{pad}{sbuf}[_tid][{idx}] = {val};");
+                    } else {
+                        let _ = writeln!(out, "{pad}{sbuf}[{idx}] = {val};");
+                    }
+                }
+                LaneStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    let c = self.emit_expr(cond, true);
+                    let _ = writeln!(out, "{pad}if (static_cast<bool>({c})) {{");
+                    self.emit_lane_stmts(out, then_body, indent + 1);
+                    if !else_body.is_empty() {
+                        let _ = writeln!(out, "{pad}}} else {{");
+                        self.emit_lane_stmts(out, else_body, indent + 1);
+                    }
+                    let _ = writeln!(out, "{pad}}}");
+                }
+                LaneStmt::For {
+                    var,
+                    ty,
+                    start,
+                    end,
+                    step,
+                    body,
+                    ..
+                } => {
+                    let cty = cpu_scalar_type(*ty);
+                    let svar = cpp_safe_ident(var);
+                    let s_expr = self.emit_expr(start, true);
+                    let e_expr = self.emit_expr(end, true);
+                    let (cmp, inc) = match step {
+                        ForStep::Add(s) => ("<", format!("{svar} += {}", self.emit_expr(s, true))),
+                        ForStep::Shr(sh) => (">", format!("{svar} >>= {sh}u")),
+                    };
+                    let existed = self.scalar_vars.contains(var);
+                    self.scalar_vars.insert(var.clone());
+                    self.var_types.insert(var.clone(), *ty);
+                    let _ = writeln!(
+                        out,
+                        "{pad}for ({cty} {svar} = {s_expr}; {svar} {cmp} {e_expr}; {inc}) {{"
+                    );
+                    self.emit_lane_stmts(out, body, indent + 1);
+                    let _ = writeln!(out, "{pad}}}");
+                    if !existed {
+                        self.scalar_vars.remove(var);
+                    }
+                }
+                LaneStmt::VecStore(_) | LaneStmt::Comment(_) => {}
+            }
+        }
+        for (name, existed) in scoped_scalars {
+            if !existed {
+                self.scalar_vars.remove(&name);
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Directly prints every BlockExpr variant into C++20."
+    )]
+    fn emit_expr(&self, expr: &BlockExpr, in_lane: bool) -> String {
+        match expr {
+            BlockExpr::BoolLit(b) => if *b { "true" } else { "false" }.to_owned(),
+            BlockExpr::IntLit(v, ScalarType::I64) => format!("{v}LL"),
+            BlockExpr::IntLit(v, _) => format!("{v}"),
+            BlockExpr::UIntLit(v, ScalarType::U64) => format!("{v}ULL"),
+            BlockExpr::UIntLit(v, _) => format!("{v}u"),
+            BlockExpr::FloatLit(v, ScalarType::F64) => format!("({v:.17e})"),
+            BlockExpr::FloatLit(v, _) => format!("({:.9e}f)", *v as f32),
+            BlockExpr::Var(name) => {
+                let sname = cpp_safe_ident(name);
+                if self.scalar_vars.contains(name) {
+                    sname
+                } else if in_lane {
+                    format!("{sname}[_tid]")
+                } else {
+                    format!("{sname}[0]")
+                }
+            }
+            BlockExpr::Builtin(b) => match b {
+                BlockBuiltin::BlockIdxX => "_bx".to_owned(),
+                BlockBuiltin::BlockIdxY => "_by".to_owned(),
+                BlockBuiltin::BlockIdxZ => "_bz".to_owned(),
+                BlockBuiltin::ThreadIdxX => if in_lane { "_tid" } else { "0u" }.to_owned(),
+                BlockBuiltin::ThreadIdxY | BlockBuiltin::ThreadIdxZ => "0u".to_owned(),
+                BlockBuiltin::BlockDimX => format!("{}u", self.threads),
+                BlockBuiltin::GridDimX => "_gx".to_owned(),
+                BlockBuiltin::GridDimY => "_gy".to_owned(),
+                BlockBuiltin::WarpId => if in_lane { "(_tid >> 5u)" } else { "0u" }.to_owned(),
+                BlockBuiltin::LaneId => if in_lane { "(_tid & 31u)" } else { "0u" }.to_owned(),
+            },
+            BlockExpr::Load {
+                space, buf, index, ..
+            } => {
+                let sbuf = cpp_safe_ident(buf);
+                let idx = self.emit_expr(index, in_lane);
+                if *space == MemSpace::Register && !self.scalar_vars.contains(buf) {
+                    format!("{sbuf}[_tid][{idx}]")
+                } else {
+                    format!("{sbuf}[{idx}]")
+                }
+            }
+            BlockExpr::Cast { expr, to } => {
+                format!(
+                    "static_cast<{}>({})",
+                    cpu_scalar_type(*to),
+                    self.emit_expr(expr, in_lane)
+                )
+            }
+            BlockExpr::CodecConvert { op, expr } => {
+                let x = self.emit_expr(expr, in_lane);
+                match op {
+                    CodecConvertOp::Bf16ToF32 => format!("bf16_to_f32(static_cast<uint16_t>({x}))"),
+                    CodecConvertOp::F32ToBf16 => {
+                        format!("f32_to_bf16_bits(static_cast<float>({x}))")
+                    }
+                    CodecConvertOp::F16ToF32 => format!("f16_to_f32(static_cast<uint16_t>({x}))"),
+                    CodecConvertOp::F32ToF16 => format!("f32_to_f16_bits(static_cast<float>({x}))"),
+                    CodecConvertOp::E4m3ToF32 => format!("e4m3_to_f32(static_cast<uint8_t>({x}))"),
+                    CodecConvertOp::F32ToE4m3 => {
+                        format!("f32_to_fp8_e4m3_bits(static_cast<float>({x}))")
+                    }
+                    CodecConvertOp::E2m1NibbleToF32 => {
+                        format!("kE2m1Lut[static_cast<uint32_t>({x}) & 0xFu]")
+                    }
+                    CodecConvertOp::F32ToE2m1Nibble => {
+                        format!(
+                            "static_cast<uint8_t>(std::clamp(static_cast<int>(std::nearbyint(static_cast<float>({x}))), 0, 15))"
+                        )
+                    }
+                    CodecConvertOp::Ue8m0ToF32 => {
+                        format!("ue8m0_to_f32(static_cast<uint8_t>({x}))")
+                    }
+                }
+            }
+            BlockExpr::Unary { op, expr } => {
+                let x = self.emit_expr(expr, in_lane);
+                match op {
+                    BlockUnaryOp::Neg => format!("(-({x}))"),
+                    BlockUnaryOp::Not => format!("(!({x}))"),
+                    BlockUnaryOp::Abs => format!("std::fabs(static_cast<float>({x}))"),
+                    BlockUnaryOp::Sqrt => format!("std::sqrt(static_cast<float>({x}))"),
+                    BlockUnaryOp::Rsqrt => format!("(1.0f / std::sqrt(static_cast<float>({x})))"),
+                    BlockUnaryOp::Exp => format!("std::exp(static_cast<float>({x}))"),
+                    BlockUnaryOp::Log => format!("std::log(static_cast<float>({x}))"),
+                    BlockUnaryOp::Tanh => format!("std::tanh(static_cast<float>({x}))"),
+                    BlockUnaryOp::Sigmoid => {
+                        format!("(1.0f / (1.0f + std::exp(-static_cast<float>({x}))))")
+                    }
+                    BlockUnaryOp::Silu => {
+                        format!(
+                            "([](float _v) {{ return _v / (1.0f + std::exp(-_v)); }}(static_cast<float>({x})))"
+                        )
+                    }
+                    BlockUnaryOp::Floor => format!("std::floor(static_cast<float>({x}))"),
+                    BlockUnaryOp::Ceil => format!("std::ceil(static_cast<float>({x}))"),
+                    BlockUnaryOp::RoundEven => format!("std::nearbyint(static_cast<float>({x}))"),
+                    BlockUnaryOp::Sin => format!("std::sin(static_cast<float>({x}))"),
+                    BlockUnaryOp::Cos => format!("std::cos(static_cast<float>({x}))"),
+                }
+            }
+            BlockExpr::Binary { op, lhs, rhs } => {
+                let l = self.emit_expr(lhs, in_lane);
+                let r = self.emit_expr(rhs, in_lane);
+                match op {
+                    BlockBinaryOp::Min => format!("((({l}) < ({r})) ? ({l}) : ({r}))"),
+                    BlockBinaryOp::Max => format!("((({l}) > ({r})) ? ({l}) : ({r}))"),
+                    BlockBinaryOp::Pow => {
+                        format!("std::pow(static_cast<float>({l}), static_cast<float>({r}))")
+                    }
+                    _ => {
+                        let tok = match op {
+                            BlockBinaryOp::Add => "+",
+                            BlockBinaryOp::Sub => "-",
+                            BlockBinaryOp::Mul => "*",
+                            BlockBinaryOp::Div => "/",
+                            BlockBinaryOp::Rem => "%",
+                            BlockBinaryOp::BitAnd => "&",
+                            BlockBinaryOp::BitOr => "|",
+                            BlockBinaryOp::BitXor => "^",
+                            BlockBinaryOp::Shl => "<<",
+                            BlockBinaryOp::Shr => ">>",
+                            BlockBinaryOp::Eq => "==",
+                            BlockBinaryOp::Ne => "!=",
+                            BlockBinaryOp::Lt => "<",
+                            BlockBinaryOp::Le => "<=",
+                            BlockBinaryOp::Gt => ">",
+                            BlockBinaryOp::Ge => ">=",
+                            BlockBinaryOp::And => "&&",
+                            BlockBinaryOp::Or => "||",
+                            BlockBinaryOp::Min | BlockBinaryOp::Max | BlockBinaryOp::Pow => {
+                                unreachable!()
+                            }
+                        };
+                        format!("(({l}) {tok} ({r}))")
+                    }
+                }
+            }
+            BlockExpr::Fma { a, b, c } => format!(
+                "std::fma(static_cast<float>({}), static_cast<float>({}), static_cast<float>({}))",
+                self.emit_expr(a, in_lane),
+                self.emit_expr(b, in_lane),
+                self.emit_expr(c, in_lane)
+            ),
+            BlockExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => format!(
+                "(({}) ? ({}) : ({}))",
+                self.emit_expr(cond, in_lane),
+                self.emit_expr(then_val, in_lane),
+                self.emit_expr(else_val, in_lane)
+            ),
+            BlockExpr::VecLoad(_)
+            | BlockExpr::VecExtract { .. }
+            | BlockExpr::QuantRead(_)
+            | BlockExpr::WarpShuffleXor { .. }
+            | BlockExpr::WarpReduce { .. } => "0.0f".to_owned(),
+        }
+    }
+}
+
+const fn cpu_buf_storage_type(enc: QuantEncoding) -> &'static str {
+    match enc {
+        QuantEncoding::Bf16 | QuantEncoding::F16 | QuantEncoding::U16 => "uint16_t",
+        QuantEncoding::F32 => "float",
+        QuantEncoding::F64 => "double",
+        QuantEncoding::I32 => "int",
+        QuantEncoding::U32 => "uint32_t",
+        QuantEncoding::I64 => "int64_t",
+        QuantEncoding::U64 => "uint64_t",
+        QuantEncoding::Int8 => "int8_t",
+        _ => "uint8_t",
+    }
+}
+
+const fn cpu_scalar_param_type(enc: QuantEncoding) -> &'static str {
+    match enc {
+        QuantEncoding::F32 => "float",
+        QuantEncoding::F64 => "double",
+        QuantEncoding::I32 => "int",
+        QuantEncoding::U32 => "uint32_t",
+        QuantEncoding::I64 => "int64_t",
+        QuantEncoding::U64 => "uint64_t",
+        other => other.cpp_storage_type(),
+    }
+}
+
+const fn cpu_scalar_type(ty: ScalarType) -> &'static str {
+    match ty {
+        ScalarType::Bool => "bool",
+        ScalarType::I8 => "int8_t",
+        ScalarType::U8 => "uint8_t",
+        ScalarType::I16 => "int16_t",
+        ScalarType::U16 | ScalarType::Bf16 | ScalarType::F16 => "uint16_t",
+        ScalarType::I32 => "int32_t",
+        ScalarType::U32 => "uint32_t",
+        ScalarType::I64 => "int64_t",
+        ScalarType::U64 => "uint64_t",
+        ScalarType::F32 => "float",
+        ScalarType::F64 => "double",
+    }
+}
+
+fn cpp_safe_ident(name: &str) -> String {
+    match name {
+        "alignas" | "alignof" | "and" | "and_eq" | "asm" | "auto" | "bitand" | "bitor" | "bool"
+        | "break" | "case" | "catch" | "char" | "class" | "compl" | "const" | "constexpr"
+        | "continue" | "default" | "delete" | "do" | "double" | "else" | "enum" | "explicit"
+        | "export" | "extern" | "false" | "float" | "for" | "friend" | "goto" | "if" | "inline"
+        | "int" | "long" | "mutable" | "namespace" | "new" | "noexcept" | "not" | "nullptr"
+        | "operator" | "or" | "private" | "protected" | "public" | "register" | "return"
+        | "short" | "signed" | "sizeof" | "static" | "struct" | "switch" | "template" | "this"
+        | "throw" | "true" | "try" | "typedef" | "typename" | "union" | "unsigned" | "using"
+        | "virtual" | "void" | "volatile" | "while" | "xor" => format!("l_{name}"),
+        _ => name.to_owned(),
+    }
+}

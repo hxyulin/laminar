@@ -21,15 +21,20 @@ pub mod contract_ir;
 pub mod cpu_microkernels;
 pub mod cuda_modules;
 pub mod dflash_ir;
+#[cfg(feature = "backend-cpu-cpp")]
+pub mod emit_block_cpu;
 #[cfg(feature = "backend-cuda")]
 pub mod emit_block_cuda;
 #[cfg(feature = "backend-keel")]
 pub mod emit_block_keel;
+#[cfg(feature = "backend-level-zero")]
+pub mod emit_block_l0;
 #[cfg(feature = "backend-metal")]
 pub mod emit_block_metal;
 #[cfg(feature = "backend-vulkan")]
 pub mod emit_block_vulkan;
 pub mod epilogue;
+pub mod epilogue_expr;
 pub mod eval_block_ir;
 pub mod ext;
 #[cfg(feature = "backend-cuda")]
@@ -157,15 +162,23 @@ pub use contract_ir::{AbsVqVariant, ContractGeometry, ContractSpec};
 pub use cpu_microkernels::{CpuMmaShape, cpu_mma_shape, resolve_cpu_mma};
 pub use cuda_modules::{STDLIB_CUDA_MODULES, emit_cuda_stdlib_module};
 pub use dflash_ir::{DflashOp, DflashSpec};
+#[cfg(feature = "backend-cpu-cpp")]
+pub use emit_block_cpu::{emit_block_kernel_cpu, scalar_kernel_cpu_grid_exprs};
 #[cfg(feature = "backend-cuda")]
 pub use emit_block_cuda::emit_block_kernel_cuda;
 #[cfg(feature = "backend-keel")]
 pub use emit_block_keel::emit_block_kernel_keel;
+#[cfg(feature = "backend-level-zero")]
+pub use emit_block_l0::emit_block_kernel_l0;
 #[cfg(feature = "backend-metal")]
 pub use emit_block_metal::emit_block_kernel_metal;
 #[cfg(feature = "backend-vulkan")]
 pub use emit_block_vulkan::emit_block_kernel_vulkan;
 pub use epilogue::{EpilogueContext, EpilogueOp, EpilogueRequirements};
+pub use epilogue_expr::{
+    IndexCmpOp, IndexCond, IndexExpr, NormWeightMode, TileBinaryOp, TileExpr, TileMacroOp,
+    TileParam, TileReduceKind, TileUnaryOp,
+};
 pub use eval_block_ir::{
     CompiledBlockKernel, EvalPrecision, EvalScalar, canonical_block_launch,
     canonical_compiled_block_kernel, eval_block_ir, eval_canonical_block_ir,
@@ -242,6 +255,7 @@ pub use scalar_codec::{
 pub use scalar_ir::{
     ScalarBinaryOp, ScalarBound, ScalarDomain, ScalarExpr, ScalarIndex, ScalarKernelSpec,
     ScalarReduceOp, ScalarStmt, ScalarUnaryOp, lower_scalar_kernel_to_block_ir,
+    lower_scalar_kernel_to_block_ir_with_schedule,
 };
 pub use scan_ir::{ScanExecMode, ScanKind, ScanSpec};
 pub use schedule::{
@@ -261,11 +275,7 @@ pub use stdlib::{
     stdlib_qwen4_experts_down_combine_nvfp4_decode,
 };
 pub use tactic::{KernelContract, KernelRequirements, KernelTactic, ResolvedTacticCandidate};
-pub use tile_ir::{
-    IndexCmpOp, IndexCond, IndexExpr, NormWeightMode, TileBinaryOp, TileDomain, TileExpr,
-    TileMacroOp, TileParam, TileProgramSpec, TileReduceKind, TileStmt, TileStoreOp, TileUnaryOp,
-    ValueKind,
-};
+pub use tile_ir::{TileDomain, TileProgramSpec, TileStmt, TileStoreOp, ValueKind};
 pub use tiled_gemm_ir::{OutputFusion, TiledGemmSpec, TiledGemmSwizzle};
 pub use tune::{
     KNOWN_SCHEDULE_FIELDS, KNOWN_TARGET_PROPS, TuneBinOp, TuneConstraint, TuneExpr, TuneParam,

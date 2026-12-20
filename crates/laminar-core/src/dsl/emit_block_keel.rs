@@ -241,11 +241,12 @@ struct KeelFuncEmitter<'a> {
     buffers: BTreeMap<String, (usize, ScalarType)>,
     /// Scalar ABI param value IDs and their scalar/Keel types.
     scalars: BTreeMap<String, (usize, ScalarType, KTy)>,
-    /// Implicit grid coordinate parameter value IDs (`bx`, `by`, `bz`, `grid_x`).
+    /// Implicit grid coordinate parameter value IDs (`bx`, `by`, `bz`, `grid_x`, `grid_y`).
     param_bx: usize,
     param_by: usize,
     param_bz: usize,
     param_grid_x: usize,
+    param_grid_y: usize,
     /// Current `tid` SSA value (`i32`) when inside a per-lane SPMD phase loop.
     cur_tid: Option<usize>,
     /// Precomputed warp-op results for the current barrier-split statement:
@@ -273,6 +274,7 @@ impl<'a> KeelFuncEmitter<'a> {
             param_by: 0,
             param_bz: 0,
             param_grid_x: 0,
+            param_grid_y: 0,
             cur_tid: None,
             warp_precomputed: BTreeMap::new(),
             blocks: Vec::new(),
@@ -359,12 +361,14 @@ impl<'a> KeelFuncEmitter<'a> {
         self.param_by = self.fresh_val();
         self.param_bz = self.fresh_val();
         self.param_grid_x = self.fresh_val();
-        sig_tys.extend([KTy::I32, KTy::I32, KTy::I32, KTy::I32]);
+        self.param_grid_y = self.fresh_val();
+        sig_tys.extend([KTy::I32, KTy::I32, KTy::I32, KTy::I32, KTy::I32]);
         entry_params.extend([
             (self.param_bx, KTy::I32),
             (self.param_by, KTy::I32),
             (self.param_bz, KTy::I32),
             (self.param_grid_x, KTy::I32),
+            (self.param_grid_y, KTy::I32),
         ]);
 
         // 2. Pre-allocate stack slots for all SharedAllocs and all local variables/arrays.
@@ -1447,6 +1451,7 @@ impl<'a> KeelFuncEmitter<'a> {
                     KTy::I32,
                 ),
                 BlockBuiltin::GridDimX => (self.param_grid_x, KTy::I32),
+                BlockBuiltin::GridDimY => (self.param_grid_y, KTy::I32),
                 BlockBuiltin::WarpId => {
                     let t = self
                         .cur_tid
@@ -2466,6 +2471,7 @@ fn emit_grid_loop_thunk(out: &mut String, kernel: &BlockKernel) {
     call_args.push(format!("v{by_v}"));
     call_args.push(format!("v{bz_v}"));
     call_args.push("v2".to_owned());
+    call_args.push("v3".to_owned());
 
     let _ = writeln!(
         out,

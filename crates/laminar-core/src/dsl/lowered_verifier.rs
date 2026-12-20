@@ -2493,12 +2493,25 @@ extern "C" uint32_t bad_cpu(float x) {
             TargetArch::CpuAvx2
         };
 
-        // Non-TileProgram canonical descriptors (TiledGemmDesc/AttentionDesc/DflashDesc/UtilityDesc/MoeDesc)
+        // ScalarKernel and BlockIr FWHT256 kernels emit C++20 CPU via `emit_block_cpu`;
+        // retired hardware descriptors (TiledGemmDesc/AttentionDesc/DflashDesc/MoeDesc/other UtilityDesc)
         // must return a clear error pointing callers to `laminar_runtime::cpu_rust::RustCpuRuntime`.
-        let mut tile_progs = Vec::new();
+        let mut cpu_progs = Vec::new();
         for prog in &programs {
-            if matches!(prog.body, crate::dsl::KernelBody::TileProgram(_)) {
-                tile_progs.push(prog.clone());
+            let is_cpu_block = matches!(
+                prog.body,
+                crate::dsl::KernelBody::TileProgram(_) | crate::dsl::KernelBody::ScalarKernel(_)
+            ) || matches!(
+                &prog.body,
+                crate::dsl::KernelBody::UtilityDesc(u)
+                    if matches!(
+                        u.op,
+                        crate::dsl::utility_ir::UtilityOp::Fwht256Bf16ToF32
+                            | crate::dsl::utility_ir::UtilityOp::Fwht256Bf16
+                    )
+            );
+            if is_cpu_block {
+                cpu_progs.push(prog.clone());
             } else {
                 let err = prog
                     .adapted_for(arch)
@@ -2512,12 +2525,12 @@ extern "C" uint32_t bad_cpu(float x) {
             }
         }
         assert!(
-            !tile_progs.is_empty(),
-            "expected canonical TileProgram kernels"
+            !cpu_progs.is_empty(),
+            "expected canonical ScalarKernel / FWHT256 CPU kernels"
         );
 
-        let emitted = emit_cpu_bundle("laminar_tile_program_strict", &tile_progs, arch)
-            .expect("emit_cpu_bundle for canonical TileProgram kernels");
+        let emitted = emit_cpu_bundle("laminar_block_cpu_strict", &cpu_progs, arch)
+            .expect("emit_cpu_bundle for canonical ScalarKernel / FWHT256 kernels");
         let report = verify_emitted_kernel(&emitted);
         assert!(
             report.passed,

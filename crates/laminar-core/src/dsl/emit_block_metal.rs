@@ -484,6 +484,7 @@ impl MetalPrinter {
                 BlockBuiltin::ThreadIdxY | BlockBuiltin::ThreadIdxZ => "0u".to_owned(),
                 BlockBuiltin::BlockDimX => "tpg_v.x".to_owned(),
                 BlockBuiltin::GridDimX => "grid_size.x".to_owned(),
+                BlockBuiltin::GridDimY => "grid_size.y".to_owned(),
                 BlockBuiltin::WarpId => "sg".to_owned(),
                 BlockBuiltin::LaneId => "lane".to_owned(),
             },

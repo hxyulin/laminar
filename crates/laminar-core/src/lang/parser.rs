@@ -7947,6 +7947,8 @@ impl Parser {
                         "quant_nvfp4_to_absvq4096" => UtilityOp::QuantNvfp4ToAbsvq4096,
                         "quant_nvfp4_to_absvq8d256" => UtilityOp::QuantNvfp4ToAbsvq8d256,
                         "quant_nvfp4_to_absvq8d16" => UtilityOp::QuantNvfp4ToAbsvq8d16,
+                        "fwht256_bf16_to_f32" => UtilityOp::Fwht256Bf16ToF32,
+                        "fwht256_bf16" => UtilityOp::Fwht256Bf16,
                         other => {
                             return Err(ParseError::new(
                                 sp,
@@ -8002,7 +8004,9 @@ impl Parser {
             | UtilityOp::MhcPost
             | UtilityOp::GatedStreamInject
             | UtilityOp::GemmFp8B32Ue8m0
-            | UtilityOp::GemvInt8RowwiseF32 => QuantEncoding::Bf16,
+            | UtilityOp::GemvInt8RowwiseF32
+            | UtilityOp::Fwht256Bf16ToF32
+            | UtilityOp::Fwht256Bf16 => QuantEncoding::Bf16,
         };
         let default_out = match op_val {
             UtilityOp::EmbedQuant
@@ -8018,7 +8022,8 @@ impl Parser {
             | UtilityOp::MhcPre
             | UtilityOp::MhcPost
             | UtilityOp::GatedStreamInject
-            | UtilityOp::GemmFp8B32Ue8m0 => QuantEncoding::Bf16,
+            | UtilityOp::GemmFp8B32Ue8m0
+            | UtilityOp::Fwht256Bf16 => QuantEncoding::Bf16,
             UtilityOp::Argmax => QuantEncoding::U32,
             UtilityOp::TopkF32I32 => QuantEncoding::I32,
             UtilityOp::QuantActNvfp4
@@ -8029,9 +8034,10 @@ impl Parser {
             | UtilityOp::QuantNvfp4ToAbsvq8d16 => QuantEncoding::Nvfp4,
             UtilityOp::QuantActFp8E4m3 => QuantEncoding::Fp8E4m3,
             UtilityOp::QuantActInt8 => QuantEncoding::Int8,
-            UtilityOp::EmbedWideInit | UtilityOp::MhcSinkhorn | UtilityOp::GemvInt8RowwiseF32 => {
-                QuantEncoding::F32
-            }
+            UtilityOp::EmbedWideInit
+            | UtilityOp::MhcSinkhorn
+            | UtilityOp::GemvInt8RowwiseF32
+            | UtilityOp::Fwht256Bf16ToF32 => QuantEncoding::F32,
         };
         Ok(UtilitySpec {
             op: op_val,

@@ -81,6 +81,10 @@ pub enum UtilityOp {
     QuantNvfp4ToAbsvq8d256,
     /// GPU NVFP4 -> AbsVQ-8D-16 (`48 B / 256w` + `f16` scales) quantizer via `H_256` FWHT + `GRID=9, CD=2` codebook search.
     QuantNvfp4ToAbsvq8d16,
+    /// Batched 256-point normalized Fast Walsh-Hadamard Transform (`BF16 -> F32`, 1 warp per 256-chunk).
+    Fwht256Bf16ToF32,
+    /// Batched 256-point normalized Fast Walsh-Hadamard Transform (`BF16 -> BF16`, 1 warp per 256-chunk).
+    Fwht256Bf16,
 }
 
 impl UtilityOp {
@@ -115,6 +119,8 @@ impl UtilityOp {
             Self::QuantNvfp4ToAbsvq4096 => "quant_nvfp4_to_absvq4096",
             Self::QuantNvfp4ToAbsvq8d256 => "quant_nvfp4_to_absvq8d256",
             Self::QuantNvfp4ToAbsvq8d16 => "quant_nvfp4_to_absvq8d16",
+            Self::Fwht256Bf16ToF32 => "fwht256_bf16_to_f32",
+            Self::Fwht256Bf16 => "fwht256_bf16",
         }
     }
 }
@@ -174,7 +180,9 @@ impl UtilitySpec {
             | UtilityOp::MhcSinkhorn
             | UtilityOp::MhcPre
             | UtilityOp::MhcPost
-            | UtilityOp::GatedStreamInject => self.in_enc,
+            | UtilityOp::GatedStreamInject
+            | UtilityOp::Fwht256Bf16ToF32
+            | UtilityOp::Fwht256Bf16 => self.in_enc,
         }
     }
 
@@ -198,7 +206,9 @@ impl UtilitySpec {
             | UtilityOp::MhcPost
             | UtilityOp::GatedStreamInject
             | UtilityOp::GemmFp8B32Ue8m0
-            | UtilityOp::GemvInt8RowwiseF32 => self.out_enc,
+            | UtilityOp::GemvInt8RowwiseF32
+            | UtilityOp::Fwht256Bf16ToF32
+            | UtilityOp::Fwht256Bf16 => self.out_enc,
             UtilityOp::Argmax => QuantEncoding::U32,
             UtilityOp::TopkF32I32 => QuantEncoding::I32,
             UtilityOp::QuantActNvfp4
@@ -276,6 +286,18 @@ impl UtilitySpec {
                 buf("dst_scale", ArgRole::Output, QuantEncoding::F32, false),
                 scl("rows", QuantEncoding::I32),
                 scl("k", QuantEncoding::I32),
+            ],
+            UtilityOp::Fwht256Bf16ToF32 => vec![
+                buf("src", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf("dst", ArgRole::Output, QuantEncoding::F32, false),
+                scl("rows", QuantEncoding::U32),
+                scl("k", QuantEncoding::U32),
+            ],
+            UtilityOp::Fwht256Bf16 => vec![
+                buf("src", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf("dst", ArgRole::Output, QuantEncoding::Bf16, false),
+                scl("rows", QuantEncoding::U32),
+                scl("k", QuantEncoding::U32),
             ],
             UtilityOp::EmbedWideInit => vec![
                 buf("embed_table", ArgRole::ReadOnlyWeight, self.in_enc, true),
@@ -554,7 +576,9 @@ impl UtilitySpec {
             | UtilityOp::MhcPre
             | UtilityOp::MhcPost
             | UtilityOp::GemmFp8B32Ue8m0
-            | UtilityOp::GemvInt8RowwiseF32 => 0,
+            | UtilityOp::GemvInt8RowwiseF32
+            | UtilityOp::Fwht256Bf16ToF32
+            | UtilityOp::Fwht256Bf16 => 0,
         }
     }
 
@@ -589,7 +613,9 @@ impl UtilitySpec {
                 | UtilityOp::MhcPre
                 | UtilityOp::MhcPost
                 | UtilityOp::GemmFp8B32Ue8m0
-                | UtilityOp::GemvInt8RowwiseF32 => 0,
+                | UtilityOp::GemvInt8RowwiseF32
+                | UtilityOp::Fwht256Bf16ToF32
+                | UtilityOp::Fwht256Bf16 => 0,
             };
         }
         self.estimated_smem_bytes()
@@ -599,6 +625,7 @@ impl UtilitySpec {
     #[must_use]
     pub const fn default_schedule(&self) -> TileSchedule {
         let block_threads = match self.op {
+            UtilityOp::Fwht256Bf16ToF32 | UtilityOp::Fwht256Bf16 => 32,
             UtilityOp::MhcSinkhorn | UtilityOp::QuantPackNvfp4B16 => 64,
             UtilityOp::Mamba2SsdScan
             | UtilityOp::GemmFp8B32Ue8m0
@@ -608,6 +635,10 @@ impl UtilitySpec {
             | UtilityOp::QuantNvfp4ToAbsvq8d256
             | UtilityOp::QuantNvfp4ToAbsvq8d16 => 128,
             _ => 256,
+        };
+        let reduce_scope = match self.op {
+            UtilityOp::Fwht256Bf16ToF32 | UtilityOp::Fwht256Bf16 => ReduceScope::Warp,
+            _ => ReduceScope::Block,
         };
         TileSchedule {
             block_threads,
@@ -621,7 +652,7 @@ impl UtilitySpec {
             load_policy: LoadPolicy::CachedCa,
             stages: 1,
             preload_stages: 0,
-            reduce_scope: ReduceScope::Block,
+            reduce_scope,
             mma: MmaInst::None,
             pdl: PdlPolicy::disabled(),
             occupancy: OccupancyContract {
@@ -672,7 +703,9 @@ impl UtilitySpec {
                     "utility_desc activation quantizer requires `in_enc = bf16`"
                 );
             }
-            UtilityOp::EmbedWideInit | UtilityOp::GemvInt8RowwiseF32 => {
+            UtilityOp::EmbedWideInit
+            | UtilityOp::GemvInt8RowwiseF32
+            | UtilityOp::Fwht256Bf16ToF32 => {
                 ensure!(
                     self.in_enc == QuantEncoding::Bf16 && self.out_enc == QuantEncoding::F32,
                     "utility_desc `{}` requires `in_enc = bf16` and `out_enc = f32`",
@@ -695,7 +728,8 @@ impl UtilitySpec {
             | UtilityOp::MhcPre
             | UtilityOp::MhcPost
             | UtilityOp::GatedStreamInject
-            | UtilityOp::GemmFp8B32Ue8m0 => {
+            | UtilityOp::GemmFp8B32Ue8m0
+            | UtilityOp::Fwht256Bf16 => {
                 ensure!(
                     self.in_enc == QuantEncoding::Bf16 && self.out_enc == QuantEncoding::Bf16,
                     "utility_desc `{}` requires `in_enc = bf16` and `out_enc = bf16`",

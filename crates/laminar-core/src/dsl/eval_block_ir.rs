@@ -1724,6 +1724,7 @@ impl LaneCtx<'_, '_> {
                 BlockBuiltin::ThreadIdxZ => Val::U32(tc.tid[2]),
                 BlockBuiltin::BlockDimX => Val::U32(tc.bdim[0]),
                 BlockBuiltin::GridDimX => Val::U32(tc.gdim[0]),
+                BlockBuiltin::GridDimY => Val::U32(tc.gdim[1]),
                 BlockBuiltin::WarpId => Val::U32(tc.linear_tid >> 5),
                 BlockBuiltin::LaneId => Val::U32(tc.linear_tid & 31),
             }),
@@ -2948,6 +2949,10 @@ pub fn canonical_compiled_block_kernel(symbol: &str) -> Option<&'static Compiled
 /// Resolves the exact `(grid, block)` launch geometry from `scalars` for any of the 42
 /// canonical `BLOCK_IR_CANONICAL_KERNEL_NAMES`.
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Maps canonical BlockIr kernel names to their runtime (grid, block) launch tuples."
+)]
 pub fn canonical_block_launch(
     symbol: &str,
     scalars: &[EvalScalar],
@@ -2984,6 +2989,10 @@ pub fn canonical_block_launch(
         | "laminar_moe_router_softmax_topk"
         | "laminar_moe_router_group_topk"
         | "laminar_softmax2d_spatial_f32" => Some(([u(0)?, 1, 1], [256, 1, 1])),
+        // 32-thread 2D FWHT256: scalars = [rows, k], grid = [k / 256, rows, 1]
+        "laminar_fwht256_bf16_to_f32" | "laminar_fwht256_bf16" => {
+            Some(([u(1)? / 256, u(0)?, 1], [32, 1, 1]))
+        }
         // 64-thread row-per-CTA
         "laminar_mhc_sinkhorn_f32" | "laminar_quant_pack_nvfp4_b16_bf16" => {
             Some(([u(0)?, 1, 1], [64, 1, 1]))

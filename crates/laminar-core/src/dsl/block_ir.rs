@@ -557,6 +557,8 @@ pub enum BlockBuiltin {
     BlockDimX,
     /// `gridDim.x` / `grid_size.x` / `gl_NumWorkGroups.x` (`CtaUniform`).
     GridDimX,
+    /// `gridDim.y` / `grid_size.y` / `gl_NumWorkGroups.y` (`CtaUniform`).
+    GridDimY,
     /// Warp / simdgroup / subgroup index within CTA (`WarpUniform`).
     WarpId,
     /// Lane index within warp / simdgroup / subgroup (`LaneVarying`).
@@ -572,7 +574,8 @@ impl BlockBuiltin {
             | Self::BlockIdxY
             | Self::BlockIdxZ
             | Self::BlockDimX
-            | Self::GridDimX => Uniformity::CtaUniform,
+            | Self::GridDimX
+            | Self::GridDimY => Uniformity::CtaUniform,
             Self::WarpId => Uniformity::WarpUniform,
             Self::ThreadIdxX | Self::ThreadIdxY | Self::ThreadIdxZ | Self::LaneId => {
                 Uniformity::LaneVarying

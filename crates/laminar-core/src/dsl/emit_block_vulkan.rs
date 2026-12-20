@@ -865,6 +865,7 @@ impl VulkanPrinter {
                 BlockBuiltin::ThreadIdxZ => "gl_LocalInvocationID.z".to_owned(),
                 BlockBuiltin::BlockDimX => "gl_WorkGroupSize.x".to_owned(),
                 BlockBuiltin::GridDimX => "gl_NumWorkGroups.x".to_owned(),
+                BlockBuiltin::GridDimY => "gl_NumWorkGroups.y".to_owned(),
                 BlockBuiltin::WarpId => if self.use_subgroups {
                     "gl_SubgroupID"
                 } else {

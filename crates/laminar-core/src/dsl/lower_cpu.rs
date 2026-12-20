@@ -722,10 +722,22 @@ pub(crate) fn emit_cpu_program_body(
             [1, 1, 1]
         }
         KernelBody::TileProgram(tp) => emit_tile_program_cpu(src, entry_symbol, tp, program),
-        KernelBody::ScalarKernel(_) => {
-            anyhow::bail!(
-                "ScalarKernel `{entry_symbol}` runs natively via `laminar_runtime::cpu_rust::RustCpuRuntime` / `eval_block_ir`"
+        KernelBody::ScalarKernel(spec) => {
+            let (mut kernel, _report) = super::lower_to_block_ir::try_lower_to_block_ir(program)
+                .ok_or_else(|| {
+                anyhow::anyhow!("ScalarKernel `{entry_symbol}` failed to lower to BlockIr")
+            })??;
+            entry_symbol.clone_into(&mut kernel.name);
+            let grid_exprs = super::emit_block_cpu::scalar_kernel_cpu_grid_exprs(
+                spec,
+                kernel.launch.block_dim[0],
+                program.schedule.reduce_scope,
             );
+            super::emit_block_cpu::emit_block_kernel_cpu(
+                src,
+                &kernel,
+                [&grid_exprs[0], &grid_exprs[1], &grid_exprs[2]],
+            )
         }
         KernelBody::Contract(c) => emit_contract_cpu(src, entry_symbol, c, program, arch),
         KernelBody::TiledGemmDesc(g) => {
@@ -746,6 +758,20 @@ pub(crate) fn emit_cpu_program_body(
             anyhow::bail!(
                 "canonical DflashDesc `{entry_symbol}` C++ CPU lowering has been retired; use `laminar_runtime::cpu_rust::RustCpuRuntime`"
             );
+        }
+        KernelBody::UtilityDesc(u)
+            if matches!(
+                u.op,
+                crate::dsl::utility_ir::UtilityOp::Fwht256Bf16ToF32
+                    | crate::dsl::utility_ir::UtilityOp::Fwht256Bf16
+            ) =>
+        {
+            let (mut kernel, _report) = super::lower_to_block_ir::try_lower_to_block_ir(program)
+                .ok_or_else(|| {
+                anyhow::anyhow!("UtilityDesc `{entry_symbol}` failed to lower to BlockIr")
+            })??;
+            entry_symbol.clone_into(&mut kernel.name);
+            super::emit_block_cpu::emit_block_kernel_cpu(src, &kernel, ["(k / 256u)", "rows", "1u"])
         }
         KernelBody::UtilityDesc(_) => {
             anyhow::bail!(

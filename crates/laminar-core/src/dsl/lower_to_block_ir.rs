@@ -102,9 +102,9 @@ pub const BLOCK_IR_SPATIAL_KERNEL_NAMES: [&str; 5] = [
     "laminar_softmax2d_spatial_f32",
 ];
 
-/// All 47 canonical `stdlib/core/mod.lam` kernels lowered end-to-end through `BlockIr`
-/// (Phase 1 + Phase 2A + Wave L1 + Phase 2B + 20 Frontier Ops + 5 Spatial Ops).
-pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: [&str; 47] = [
+/// All 49 canonical `stdlib/core/mod.lam` kernels lowered end-to-end through `BlockIr`
+/// (Phase 1 + Phase 2A + Wave L1 + Phase 2B + 20 Frontier Ops + 2 FWHT256 Ops + 5 Spatial Ops).
+pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: [&str; 49] = [
     "laminar_rmsnorm_bf16",
     "laminar_post_norm_add_rmsnorm_bf16",
     "laminar_layernorm_bf16",
@@ -125,6 +125,8 @@ pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: [&str; 47] = [
     "laminar_quant_act_nvfp4",
     "laminar_quant_act_fp8_e4m3",
     "laminar_quant_pack_nvfp4_b16_bf16",
+    "laminar_fwht256_bf16_to_f32",
+    "laminar_fwht256_bf16",
     "laminar_gemm_bf16_small_n",
     "laminar_gemm_fp8_b32_ue8m0_bf16",
     "laminar_dflash_conv_apply",
@@ -176,7 +178,13 @@ pub fn try_lower_to_block_ir(
 
     let mut kernel = match &program.body {
         KernelBody::ScalarKernel(spec) => {
-            match super::scalar_ir::lower_scalar_kernel_to_block_ir(sym, abi, launch, spec) {
+            match super::scalar_ir::lower_scalar_kernel_to_block_ir_with_schedule(
+                sym,
+                abi,
+                launch,
+                spec,
+                &program.schedule,
+            ) {
                 Ok(k) => k,
                 Err(e) => return Some(Err(e)),
             }
@@ -193,6 +201,12 @@ pub fn try_lower_to_block_ir(
             }
             UtilityOp::QuantActFp8E4m3 if u.in_enc == QuantEncoding::Bf16 => {
                 build_quant_act_fp8_e4m3(sym, abi, launch)
+            }
+            UtilityOp::Fwht256Bf16ToF32 => {
+                super::lower_to_block_ir_frontier::build_fwht256(sym, abi, launch, false)
+            }
+            UtilityOp::Fwht256Bf16 => {
+                super::lower_to_block_ir_frontier::build_fwht256(sym, abi, launch, true)
             }
             UtilityOp::AttnResMix if u.in_enc == QuantEncoding::Bf16 => {
                 super::lower_to_block_ir_frontier::build_attn_res_mix_bf16(sym, abi, launch)
@@ -1123,6 +1137,9 @@ fn launch_from_program(program: &KernelProgram) -> LaunchGeometry {
         ],
         KernelBody::TiledGemmDesc(g) if g.is_strided_io() && g.bm <= 8 => {
             [u32::try_from(g.n.div_ceil(4)).unwrap_or(1).max(1), 1, 1]
+        }
+        KernelBody::ScalarKernel(spec) => {
+            spec.default_grid_with_reduce(sched.block_threads.max(32), sched.reduce_scope)
         }
         _ => [1, 1, 1],
     };

@@ -91,7 +91,9 @@ pub fn emit_utility_desc_cuda(
         | UtilityOp::MhcPre
         | UtilityOp::MhcPost
         | UtilityOp::GatedStreamInject
-        | UtilityOp::QuantPackNvfp4B16 => unreachable!("lowered by BlockIr"),
+        | UtilityOp::QuantPackNvfp4B16
+        | UtilityOp::Fwht256Bf16ToF32
+        | UtilityOp::Fwht256Bf16 => unreachable!("lowered by BlockIr"),
         UtilityOp::GemmFp8B32Ue8m0 => {
             let opt_attrs = {
                 let min_b = program.schedule.occupancy.min_blocks_per_sm.max(8);

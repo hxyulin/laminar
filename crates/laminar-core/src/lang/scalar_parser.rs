@@ -103,25 +103,22 @@ impl ScalarCursor<'_> {
         }
         self.expect(&TokenKind::Dot)?;
         self.expect(&TokenKind::Dot)?;
-        let end_tok = self.bump();
-        match end_tok.kind {
-            TokenKind::Ident(name) => Ok(ScalarBound::Param(name)),
-            TokenKind::Int(n) => {
+        let expr_span = self.peek().span;
+        let expr = self.parse_expr(false)?;
+        match expr {
+            ScalarExpr::Var(ref name) if name == "grid_rows" => Ok(ScalarBound::GridX),
+            ScalarExpr::Var(ref name) if name == "grid_groups" => Ok(ScalarBound::GridY),
+            ScalarExpr::Var(name) => Ok(ScalarBound::Param(name)),
+            ScalarExpr::Int(n) => {
                 let n32 = u32::try_from(n).map_err(|_| {
                     ParseError::new(
-                        end_tok.span,
+                        expr_span,
                         format!("range upper bound `{n}` exceeds u32::MAX"),
                     )
                 })?;
                 Ok(ScalarBound::Lit(n32))
             }
-            other => Err(ParseError::new(
-                end_tok.span,
-                format!(
-                    "expected scalar parameter name or integer bound after `0..`, found {}",
-                    other.describe()
-                ),
-            )),
+            other => Ok(ScalarBound::Expr(Box::new(other))),
         }
     }
 
@@ -157,6 +154,12 @@ impl ScalarCursor<'_> {
 
         if self.at_ident("if") {
             return self.parse_if_stmt(is_reduce_rows);
+        }
+
+        if self.at_ident("once") {
+            self.bump();
+            let body = self.parse_block_stmts(is_reduce_rows)?;
+            return Ok(ScalarStmt::Once { body });
         }
 
         if self.at_ident("for") {
@@ -538,7 +541,10 @@ impl ScalarCursor<'_> {
             "silu" => Some(ScalarUnaryOp::Silu),
             "sigmoid" => Some(ScalarUnaryOp::Sigmoid),
             "gelu" => Some(ScalarUnaryOp::Gelu),
+            "erf" => Some(ScalarUnaryOp::Erf),
             "relu" => Some(ScalarUnaryOp::Relu),
+            "relu2" => Some(ScalarUnaryOp::Relu2),
+            "sign" => Some(ScalarUnaryOp::Sign),
             "exp" => Some(ScalarUnaryOp::Exp),
             "log" => Some(ScalarUnaryOp::Log),
             "sqrt" => Some(ScalarUnaryOp::Sqrt),
@@ -552,6 +558,8 @@ impl ScalarCursor<'_> {
             "f32" => Some(ScalarUnaryOp::CastF32),
             "u32" => Some(ScalarUnaryOp::CastU32),
             "i32" => Some(ScalarUnaryOp::CastI32),
+            "u64" => Some(ScalarUnaryOp::CastU64),
+            "i64" => Some(ScalarUnaryOp::CastI64),
             _ => None,
         };
         if let Some(op) = unary {
@@ -683,23 +691,35 @@ pub(super) fn parse_scalar_map_block(
     Ok((ScalarDomain::Map { var, bound }, stmts))
 }
 
-/// Parses `reduce_rows <row> in 0..<rows>, <col> in 0..<cols> { <stmts> }`
+/// Parses `reduce_rows [g in 0..groups,] r in 0..rows, c in 0..cols { <stmts> }`
 /// (after `reduce_rows` keyword has already been consumed).
 pub(super) fn parse_scalar_reduce_rows_block(
     tokens: &[Token],
     pos: &mut usize,
 ) -> Result<(ScalarDomain, Vec<ScalarStmt>), ParseError> {
     let mut cur = ScalarCursor { tokens, pos };
-    let (row_var, _) = cur.expect_ident("reduce_rows row variable")?;
+    let (var1, _) = cur.expect_ident("reduce_rows axis variable")?;
     cur.expect_keyword("in")?;
-    let rows_bound = cur.parse_zero_to_bound()?;
+    let bound1 = cur.parse_zero_to_bound()?;
     cur.expect(&TokenKind::Comma)?;
-    let (col_var, _) = cur.expect_ident("reduce_rows column variable")?;
+    let (var2, _) = cur.expect_ident("reduce_rows second axis variable")?;
     cur.expect_keyword("in")?;
-    let cols_bound = cur.parse_zero_to_bound()?;
+    let bound2 = cur.parse_zero_to_bound()?;
+    let (group_var, groups_bound, row_var, rows_bound, col_var, cols_bound) =
+        if cur.at(&TokenKind::Comma) {
+            cur.bump();
+            let (var3, _) = cur.expect_ident("reduce_rows column variable")?;
+            cur.expect_keyword("in")?;
+            let bound3 = cur.parse_zero_to_bound()?;
+            (Some(var1), Some(bound1), var2, bound2, var3, bound3)
+        } else {
+            (None, None, var1, bound1, var2, bound2)
+        };
     let stmts = cur.parse_block_stmts(true)?;
     Ok((
         ScalarDomain::ReduceRows {
+            group_var,
+            groups_bound,
             row_var,
             rows_bound,
             col_var,

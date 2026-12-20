@@ -1835,6 +1835,9 @@ fn format_scalar_bound(bound: &crate::dsl::ScalarBound) -> String {
     match bound {
         crate::dsl::ScalarBound::Param(name) => name.clone(),
         crate::dsl::ScalarBound::Lit(n) => format!("{n}"),
+        crate::dsl::ScalarBound::Expr(expr) => format_scalar_expr(expr, 0),
+        crate::dsl::ScalarBound::GridX => "grid_rows".to_owned(),
+        crate::dsl::ScalarBound::GridY => "grid_groups".to_owned(),
     }
 }
 
@@ -1994,6 +1997,12 @@ fn write_scalar_stmts(out: &mut String, stmts: &[crate::dsl::ScalarStmt], indent
                     let _ = writeln!(out, "{indent}}}");
                 }
             }
+            ScalarStmt::Once { body } => {
+                let _ = writeln!(out, "{indent}once {{");
+                let inner = format!("{indent}    ");
+                write_scalar_stmts(out, body, &inner);
+                let _ = writeln!(out, "{indent}}}");
+            }
             ScalarStmt::For { var, bound, body } => {
                 let _ = writeln!(
                     out,
@@ -2014,17 +2023,29 @@ fn write_scalar_kernel_body(out: &mut String, sk: &crate::dsl::ScalarKernelSpec)
             let _ = writeln!(out, "    map {var} in 0..{} {{", format_scalar_bound(bound));
         }
         crate::dsl::ScalarDomain::ReduceRows {
+            group_var,
+            groups_bound,
             row_var,
             rows_bound,
             col_var,
             cols_bound,
         } => {
-            let _ = writeln!(
-                out,
-                "    reduce_rows {row_var} in 0..{}, {col_var} in 0..{} {{",
-                format_scalar_bound(rows_bound),
-                format_scalar_bound(cols_bound)
-            );
+            if let (Some(gv), Some(gb)) = (group_var, groups_bound) {
+                let _ = writeln!(
+                    out,
+                    "    reduce_rows {gv} in 0..{}, {row_var} in 0..{}, {col_var} in 0..{} {{",
+                    format_scalar_bound(gb),
+                    format_scalar_bound(rows_bound),
+                    format_scalar_bound(cols_bound)
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "    reduce_rows {row_var} in 0..{}, {col_var} in 0..{} {{",
+                    format_scalar_bound(rows_bound),
+                    format_scalar_bound(cols_bound)
+                );
+            }
         }
     }
     write_scalar_stmts(out, &sk.stmts, "        ");
@@ -2446,7 +2467,9 @@ fn write_utility_desc_body(out: &mut String, util: &UtilitySpec) {
         | UtilityOp::MhcPost
         | UtilityOp::GatedStreamInject
         | UtilityOp::GemmFp8B32Ue8m0
-        | UtilityOp::GemvInt8RowwiseF32 => QuantEncoding::Bf16,
+        | UtilityOp::GemvInt8RowwiseF32
+        | UtilityOp::Fwht256Bf16ToF32
+        | UtilityOp::Fwht256Bf16 => QuantEncoding::Bf16,
     };
     let default_out = match util.op {
         UtilityOp::EmbedQuant
@@ -2462,7 +2485,8 @@ fn write_utility_desc_body(out: &mut String, util: &UtilitySpec) {
         | UtilityOp::MhcPre
         | UtilityOp::MhcPost
         | UtilityOp::GatedStreamInject
-        | UtilityOp::GemmFp8B32Ue8m0 => QuantEncoding::Bf16,
+        | UtilityOp::GemmFp8B32Ue8m0
+        | UtilityOp::Fwht256Bf16 => QuantEncoding::Bf16,
         UtilityOp::Argmax => QuantEncoding::U32,
         UtilityOp::TopkF32I32 => QuantEncoding::I32,
         UtilityOp::QuantActNvfp4
@@ -2473,9 +2497,10 @@ fn write_utility_desc_body(out: &mut String, util: &UtilitySpec) {
         | UtilityOp::QuantNvfp4ToAbsvq8d16 => QuantEncoding::Nvfp4,
         UtilityOp::QuantActFp8E4m3 => QuantEncoding::Fp8E4m3,
         UtilityOp::QuantActInt8 => QuantEncoding::Int8,
-        UtilityOp::EmbedWideInit | UtilityOp::MhcSinkhorn | UtilityOp::GemvInt8RowwiseF32 => {
-            QuantEncoding::F32
-        }
+        UtilityOp::EmbedWideInit
+        | UtilityOp::MhcSinkhorn
+        | UtilityOp::GemvInt8RowwiseF32
+        | UtilityOp::Fwht256Bf16ToF32 => QuantEncoding::F32,
     };
     if util.in_enc != default_in {
         let _ = writeln!(out, "        in_enc = {},", util.in_enc);

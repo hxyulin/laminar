@@ -21,9 +21,9 @@ use crate::dsl::{
         assign, bid_x, bid_y, block_reduce_max, block_reduce_sum, early_return_if, f32_lit, fma,
         grid_stride_for, l_add_assign, l_assign, l_fma_assign, l_for_u32, l_if, l_let_f32,
         l_let_u32, l_let_u64, l_store_bf16, l_store_f32, l_store_shared_f32, l_store_shared_u32,
-        l_when, lane_pred, let_f32, let_u32, let_u64, load_bf16, load_f32, load_shared_f32,
-        load_shared_u32, mk_kernel, select, sync_cta, tid_x, u32_lit, u64_lit, uniform_for_u32,
-        uniform_if, var,
+        l_when, lane_id, lane_pred, let_bool, let_f32, let_u32, let_u64, load_bf16, load_f32,
+        load_shared_f32, load_shared_u32, mk_kernel, select, store_bf16, store_f32, sync_cta,
+        tid_x, u32_lit, u64_lit, uniform_for_u32, uniform_if, var, warp_shfl_xor,
     },
     block_ir::{
         AlignProof, BlockExpr, BlockKernel, LaneStmt, LaunchGeometry, MemSpace, ScalarType,
@@ -1083,4 +1083,93 @@ pub(crate) fn build_gqa_attn_sink_bf16(
         ],
         body,
     )
+}
+
+/// 11. `laminar_fwht256_bf16_to_f32` / `laminar_fwht256_bf16`
+///
+/// Batched 256-point orthonormal Fast Walsh-Hadamard Transform (`1/16 * H_256 * x`),
+/// 1 warp (32 lanes x 8 contiguous elements) per 256-element chunk.
+/// 2D launch grid: `(k / 256, rows, 1)`, block = `(32, 1, 1)`.
+pub(super) fn build_fwht256(
+    name: &str,
+    abi: KernelAbi,
+    launch: LaunchGeometry,
+    dst_bf16: bool,
+) -> BlockKernel {
+    let mut body = vec![
+        let_u32("chunk", bid_x()),
+        let_u32("row", bid_y()),
+        early_return_if(
+            var("row")
+                .ge(var("rows"))
+                .or(var("chunk").ge(var("k") >> u32_lit(8))),
+        ),
+        let_u32("lane", lane_id()),
+        let_u64(
+            "base",
+            var("row").to_u64() * var("k").to_u64()
+                + (var("chunk") << u32_lit(8)).to_u64()
+                + (var("lane") << u32_lit(3)).to_u64(),
+        ),
+    ];
+
+    for i in 0..8u32 {
+        let idx = if i == 0 {
+            var("base")
+        } else {
+            var("base") + u64_lit(u64::from(i))
+        };
+        body.push(let_f32(format!("v{i}"), load_bf16("src", idx)));
+    }
+
+    // Local radix-2 Walsh-Hadamard stages (stride 1, 2, 4 within each lane's 8 elements).
+    for (stage, pairs) in [
+        (1usize, [(0, 1), (2, 3), (4, 5), (6, 7)]),
+        (2usize, [(0, 2), (1, 3), (4, 6), (5, 7)]),
+        (3usize, [(0, 4), (1, 5), (2, 6), (3, 7)]),
+    ] {
+        for (a, b) in pairs {
+            let ta = format!("s{stage}_a_{a}");
+            let tb = format!("s{stage}_b_{b}");
+            body.push(let_f32(&ta, var(format!("v{a}"))));
+            body.push(let_f32(&tb, var(format!("v{b}"))));
+            body.push(assign(format!("v{a}"), var(&ta) + var(&tb)));
+            body.push(assign(format!("v{b}"), var(&ta) - var(&tb)));
+        }
+    }
+
+    // Cross-lane warp XOR butterfly stages (stride 8, 16, 32, 64, 128 -> lane bit 1, 2, 4, 8, 16).
+    for bit in [1u32, 2, 4, 8, 16] {
+        let lo_name = format!("lo_{bit}");
+        body.push(let_bool(
+            &lo_name,
+            (var("lane") & u32_lit(bit)).eq_val(u32_lit(0)),
+        ));
+        for i in 0..8u32 {
+            let vi = format!("v{i}");
+            let peer = format!("o_{bit}_{i}");
+            body.push(let_f32(&peer, warp_shfl_xor(var(&vi), u32_lit(bit))));
+            body.push(assign(
+                &vi,
+                select(var(&lo_name), var(&vi) + var(&peer), var(&peer) - var(&vi)),
+            ));
+        }
+    }
+
+    // Scale by 1 / sqrt(256) = 1 / 16 = 0.0625 and store.
+    for i in 0..8u32 {
+        let idx = if i == 0 {
+            var("base")
+        } else {
+            var("base") + u64_lit(u64::from(i))
+        };
+        let scaled = var(format!("v{i}")) * f32_lit(0.0625);
+        if dst_bf16 {
+            body.push(store_bf16("dst", idx, scaled));
+        } else {
+            body.push(store_f32("dst", idx, scaled));
+        }
+    }
+
+    mk_kernel(name, abi, launch, Vec::new(), body)
 }

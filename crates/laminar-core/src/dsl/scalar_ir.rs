@@ -19,32 +19,39 @@ use serde::{Deserialize, Serialize};
 use crate::dsl::{
     abi::KernelAbi,
     block_dsl::{
-        bid_x, block_reduce, early_return_if, f32_lit, fma, gdim_x, grid_stride_for, i32_lit,
-        l_add_assign, l_assign, l_fma_assign, l_for_u32, l_if, l_let, l_store_bf16, l_store_f16,
-        l_store_global, lane_pred, let_u32, let_u64, load_bf16, load_f16, load_global, mk_kernel,
-        row_reduce_1d, select, tid_x, u32_lit, uniform_if, var,
+        bdim_x, bid_x, bid_y, block_reduce, bool_lit, early_return_if, f32_lit, fma, gdim_x,
+        gdim_y, grid_stride_for, i32_lit, l_add_assign, l_assign, l_fma_assign, l_for_u32, l_if,
+        l_let, l_store_bf16, l_store_f16, l_store_global, lane_id, lane_pred, let_bool, let_u32,
+        let_u64, load_bf16, load_e4m3, load_f16, load_global, mk_kernel, row_reduce_1d, select,
+        tid_x, u32_lit, u64_lit, uniform_if, var, warp_id, warp_reduce,
     },
     block_ir::{
         BlockBinaryOp, BlockExpr, BlockKernel, BlockReduceOp, BlockStmt, BlockType, LaneStmt,
-        LaunchGeometry, ScalarType, SharedAlloc,
+        LaunchGeometry, PdlOp, ScalarType, SharedAlloc,
     },
     eval_block_ir::EvalScalar,
     schedule::{
-        KReductionOrder, L2Swizzle, LoadPolicy, MmaInst, OccupancyContract, PdlPolicy, ReduceScope,
-        StagingMode, TileSchedule, WarpSpecialize,
+        KReductionOrder, L2Swizzle, LoadPolicy, MmaInst, OccupancyContract, PdlPolicy, PdlTrigger,
+        ReduceScope, StagingMode, TileSchedule, WarpSpecialize,
     },
     spec::QuantEncoding,
     tile_ir::TileParam,
 };
 
-/// Upper bound of a `0..bound` range in a [`ScalarDomain`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Upper bound of a `0..bound` range in a [`ScalarDomain`] or `for` loop.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScalarBound {
     /// Named scalar kernel parameter (e.g., `n_elems`, `rows`, `dim`).
     Param(String),
     /// Static unsigned 32-bit integer literal bound (e.g., `1024`).
     Lit(u32),
+    /// Arbitrary integer expression bound (e.g., `m * n`, `k + 2`, `batch * (k_draft + 1)`).
+    Expr(Box<ScalarExpr>),
+    /// Launch grid X dimension (`grid_rows` -> `gridDim.x` / `grid_size.x` / `gl_NumWorkGroups.x`).
+    GridX,
+    /// Launch grid Y dimension (`grid_groups` -> `gridDim.y` / `grid_size.y` / `gl_NumWorkGroups.y`).
+    GridY,
 }
 
 impl ScalarBound {
@@ -53,14 +60,7 @@ impl ScalarBound {
     pub const fn as_const(&self) -> Option<u32> {
         match self {
             Self::Lit(n) => Some(*n),
-            Self::Param(_) => None,
-        }
-    }
-
-    fn to_block_u32(&self) -> BlockExpr {
-        match self {
-            Self::Param(name) => var(name),
-            Self::Lit(n) => u32_lit(*n),
+            Self::Param(_) | Self::Expr(_) | Self::GridX | Self::GridY => None,
         }
     }
 
@@ -68,12 +68,108 @@ impl ScalarBound {
         match self {
             Self::Param(name) => ScalarExpr::Var(name.clone()),
             Self::Lit(n) => ScalarExpr::Int(u64::from(*n)),
+            Self::Expr(e) => (**e).clone(),
+            Self::GridX => ScalarExpr::Var("grid_rows".to_owned()),
+            Self::GridY => ScalarExpr::Var("grid_groups".to_owned()),
+        }
+    }
+
+    fn eval_u32(&self, scalar_map: &HashMap<&str, u32>) -> anyhow::Result<u32> {
+        match self {
+            Self::Lit(n) => Ok(*n),
+            Self::Param(p) => scalar_map.get(p.as_str()).copied().with_context(|| {
+                format!("missing runtime scalar argument `{p}` for ScalarKernel bound")
+            }),
+            Self::GridX | Self::GridY => Ok(1),
+            Self::Expr(expr) => eval_bound_expr_i64(expr, scalar_map)
+                .map(|v| u32::try_from(v.max(0)).unwrap_or(u32::MAX)),
         }
     }
 }
 
+fn eval_bound_expr_i64(expr: &ScalarExpr, scalar_map: &HashMap<&str, u32>) -> anyhow::Result<i64> {
+    match expr {
+        ScalarExpr::Int(n) => Ok((*n).cast_signed()),
+        ScalarExpr::Bool(b) => Ok(i64::from(*b)),
+        ScalarExpr::Var(name) => {
+            if name == "grid_rows" || name == "grid_groups" {
+                return Ok(1);
+            }
+            scalar_map
+                .get(name.as_str())
+                .map(|&v| i64::from(v))
+                .with_context(|| {
+                    format!("missing runtime scalar argument `{name}` for ScalarKernel bound")
+                })
+        }
+        ScalarExpr::Unary { op, expr: inner } => {
+            let v = eval_bound_expr_i64(inner, scalar_map)?;
+            match op {
+                ScalarUnaryOp::Neg => Ok(-v),
+                ScalarUnaryOp::Not => Ok(i64::from(v == 0)),
+                ScalarUnaryOp::CastU32
+                | ScalarUnaryOp::CastI32
+                | ScalarUnaryOp::CastU64
+                | ScalarUnaryOp::CastI64 => Ok(v),
+                _ => bail!("unsupported unary op `{op:?}` in launch bound expression"),
+            }
+        }
+        ScalarExpr::Binary { op, lhs, rhs } => {
+            let l = eval_bound_expr_i64(lhs, scalar_map)?;
+            let r = eval_bound_expr_i64(rhs, scalar_map)?;
+            Ok(match op {
+                ScalarBinaryOp::Add => l.wrapping_add(r),
+                ScalarBinaryOp::Sub => l.wrapping_sub(r),
+                ScalarBinaryOp::Mul => l.wrapping_mul(r),
+                ScalarBinaryOp::Div => {
+                    ensure!(r != 0, "division by zero in launch bound expression");
+                    l / r
+                }
+                ScalarBinaryOp::Rem => {
+                    ensure!(r != 0, "remainder by zero in launch bound expression");
+                    l % r
+                }
+                ScalarBinaryOp::Max => l.max(r),
+                ScalarBinaryOp::Min => l.min(r),
+                ScalarBinaryOp::BitAnd => l & r,
+                ScalarBinaryOp::BitOr => l | r,
+                ScalarBinaryOp::BitXor => l ^ r,
+                ScalarBinaryOp::Shl => l.wrapping_shl(u32::try_from(r.max(0)).unwrap_or(0)),
+                ScalarBinaryOp::Shr => l.wrapping_shr(u32::try_from(r.max(0)).unwrap_or(0)),
+                ScalarBinaryOp::Eq => i64::from(l == r),
+                ScalarBinaryOp::Ne => i64::from(l != r),
+                ScalarBinaryOp::Lt => i64::from(l < r),
+                ScalarBinaryOp::Le => i64::from(l <= r),
+                ScalarBinaryOp::Gt => i64::from(l > r),
+                ScalarBinaryOp::Ge => i64::from(l >= r),
+                ScalarBinaryOp::And => i64::from(l != 0 && r != 0),
+                ScalarBinaryOp::Or => i64::from(l != 0 || r != 0),
+                ScalarBinaryOp::Pow => bail!("unsupported `pow` in launch bound expression"),
+            })
+        }
+        ScalarExpr::Clamp { x, lo, hi } => {
+            let xv = eval_bound_expr_i64(x, scalar_map)?;
+            let lov = eval_bound_expr_i64(lo, scalar_map)?;
+            let hiv = eval_bound_expr_i64(hi, scalar_map)?;
+            Ok(xv.clamp(lov, hiv))
+        }
+        ScalarExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            if eval_bound_expr_i64(cond, scalar_map)? != 0 {
+                eval_bound_expr_i64(then_val, scalar_map)
+            } else {
+                eval_bound_expr_i64(else_val, scalar_map)
+            }
+        }
+        _ => bail!("non-integer expression `{expr:?}` in ScalarKernel launch bound"),
+    }
+}
+
 /// Execution domain of an inline `.lam` scalar kernel.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScalarDomain {
     /// 1D elementwise parallel map: `map idx in 0..n_elems { ... }`.
@@ -83,8 +179,15 @@ pub enum ScalarDomain {
         /// Exclusive upper bound (`0..bound`).
         bound: ScalarBound,
     },
-    /// 2D row-parallel CTA map / reduction: `reduce_rows r in 0..rows, c in 0..cols { ... }`.
+    /// 2D/3D row-parallel CTA or warp map / reduction:
+    /// `reduce_rows [g in 0..groups,] r in 0..rows, c in 0..cols { ... }`.
     ReduceRows {
+        /// Optional 2D group axis variable name (`bid_y()`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group_var: Option<String>,
+        /// Optional exclusive group upper bound (`0..groups`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        groups_bound: Option<ScalarBound>,
         /// Row index variable name (e.g. `r`).
         row_var: String,
         /// Exclusive row upper bound (`0..rows`).
@@ -120,8 +223,14 @@ pub enum ScalarUnaryOp {
     Sigmoid,
     /// Tanh-approximated GELU (`0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`).
     Gelu,
+    /// Gauss error function (`erf(x)` via Abramowitz-Stegun 7.1.26, `|err| < 1.5e-7`).
+    Erf,
     /// ReLU (`max(0.0, x)`).
     Relu,
+    /// Squared ReLU (`max(0.0, x)^2`).
+    Relu2,
+    /// Signum (`+1.0` if `x > 0`, `-1.0` if `x < 0`, `0.0` otherwise).
+    Sign,
     /// Natural exponential (`exp(x)`).
     Exp,
     /// Natural logarithm (`log(x)`).
@@ -148,6 +257,10 @@ pub enum ScalarUnaryOp {
     CastU32,
     /// Explicit cast to `i32`.
     CastI32,
+    /// Explicit cast to `u64`.
+    CastU64,
+    /// Explicit cast to `i64`.
+    CastI64,
     /// Explicit round-trip quantization `f32 -> bf16 -> f32` (`round_to(bf16, x)`).
     RoundToBf16,
     /// Explicit round-trip quantization `f32 -> f16 -> f32` (`round_to(f16, x)`).
@@ -163,7 +276,10 @@ impl ScalarUnaryOp {
             Self::Silu => Some("silu"),
             Self::Sigmoid => Some("sigmoid"),
             Self::Gelu => Some("gelu"),
+            Self::Erf => Some("erf"),
             Self::Relu => Some("relu"),
+            Self::Relu2 => Some("relu2"),
+            Self::Sign => Some("sign"),
             Self::Exp => Some("exp"),
             Self::Log => Some("log"),
             Self::Sqrt => Some("sqrt"),
@@ -177,6 +293,8 @@ impl ScalarUnaryOp {
             Self::CastF32 => Some("f32"),
             Self::CastU32 => Some("u32"),
             Self::CastI32 => Some("i32"),
+            Self::CastU64 => Some("u64"),
+            Self::CastI64 => Some("i64"),
         }
     }
 }
@@ -415,6 +533,11 @@ pub enum ScalarStmt {
         /// Optional `else` statements.
         else_stmts: Vec<Self>,
     },
+    /// Single-leader block inside `reduce_rows` (`tid_x() == 0` in block mode, `lane == 0` in warp mode).
+    Once {
+        /// Statements executed once per row.
+        body: Vec<Self>,
+    },
     /// Bounded inner loop: `for var in 0..bound { ... }`.
     For {
         /// Loop induction variable name (`u32`).
@@ -476,14 +599,37 @@ impl ScalarKernelSpec {
     /// Returns a conservative default launch grid `[gx, gy, gz]` for cost estimation.
     #[must_use]
     pub fn default_grid(&self, block_threads: u32) -> [u32; 3] {
+        self.default_grid_with_reduce(block_threads, ReduceScope::Block)
+    }
+
+    /// Returns a conservative default launch grid `[gx, gy, gz]` honoring `reduce_scope`.
+    #[must_use]
+    pub fn default_grid_with_reduce(
+        &self,
+        block_threads: u32,
+        reduce_scope: ReduceScope,
+    ) -> [u32; 3] {
         match &self.domain {
             ScalarDomain::Map { bound, .. } => {
                 let n = bound.as_const().unwrap_or(4096);
                 [n.div_ceil(block_threads.max(1)).max(1), 1, 1]
             }
-            ScalarDomain::ReduceRows { rows_bound, .. } => {
+            ScalarDomain::ReduceRows {
+                groups_bound,
+                rows_bound,
+                ..
+            } => {
                 let rows = rows_bound.as_const().unwrap_or(16).max(1);
-                [rows, 1, 1]
+                let groups = groups_bound
+                    .as_ref()
+                    .map_or(1, |b| b.as_const().unwrap_or(1).max(1));
+                let gx = if reduce_scope == ReduceScope::Warp {
+                    let warps = (block_threads / 32).max(1);
+                    rows.div_ceil(warps).max(1)
+                } else {
+                    rows
+                };
+                [gx, groups, 1]
             }
         }
     }
@@ -500,6 +646,20 @@ impl ScalarKernelSpec {
         scalars: &[EvalScalar],
         block_threads: u32,
     ) -> anyhow::Result<([u32; 3], [u32; 3])> {
+        self.resolve_launch_with_reduce(scalars, block_threads, ReduceScope::Block)
+    }
+
+    /// Resolves the exact `(grid, block)` launch geometry from runtime scalar arguments and
+    /// [`ReduceScope`] (1 CTA per row for `Block`, 1 warp per row for `Warp`).
+    ///
+    /// # Errors
+    /// Returns an error if a bound parameter name is missing from `scalars`.
+    pub fn resolve_launch_with_reduce(
+        &self,
+        scalars: &[EvalScalar],
+        block_threads: u32,
+        reduce_scope: ReduceScope,
+    ) -> anyhow::Result<([u32; 3], [u32; 3])> {
         let threads = block_threads.max(32);
         let scalar_map: HashMap<&str, u32> = self
             .params
@@ -512,23 +672,28 @@ impl ScalarKernelSpec {
             .map(|(name, val)| (name, val.as_u32()))
             .collect();
 
-        let eval_bound = |b: &ScalarBound| -> anyhow::Result<u32> {
-            match b {
-                ScalarBound::Lit(n) => Ok(*n),
-                ScalarBound::Param(p) => scalar_map.get(p.as_str()).copied().with_context(|| {
-                    format!("missing runtime scalar argument `{p}` for ScalarKernel bound")
-                }),
-            }
-        };
-
         match &self.domain {
             ScalarDomain::Map { bound, .. } => {
-                let n = eval_bound(bound)?;
+                let n = bound.eval_u32(&scalar_map)?;
                 Ok(([n.div_ceil(threads).max(1), 1, 1], [threads, 1, 1]))
             }
-            ScalarDomain::ReduceRows { rows_bound, .. } => {
-                let rows = eval_bound(rows_bound)?;
-                Ok(([rows.max(1), 1, 1], [threads, 1, 1]))
+            ScalarDomain::ReduceRows {
+                groups_bound,
+                rows_bound,
+                ..
+            } => {
+                let rows = rows_bound.eval_u32(&scalar_map)?;
+                let groups = match groups_bound {
+                    Some(gb) => gb.eval_u32(&scalar_map)?.max(1),
+                    None => 1,
+                };
+                let gx = if reduce_scope == ReduceScope::Warp {
+                    let warps = (threads / 32).max(1);
+                    rows.div_ceil(warps).max(1)
+                } else {
+                    rows.max(1)
+                };
+                Ok(([gx, groups, 1], [threads, 1, 1]))
             }
         }
     }
@@ -614,16 +779,13 @@ impl ScalarKernelSpec {
         let mut env: HashSet<String> = scalars.iter().map(|&s| s.to_owned()).collect();
         let is_reduce_rows = match &self.domain {
             ScalarDomain::Map { var, bound } => {
-                if let ScalarBound::Param(p) = bound {
-                    ensure!(
-                        scalars.contains(p.as_str()),
-                        "map upper bound `{p}` is not a declared scalar `param`"
-                    );
-                }
+                validate_bound(bound, "map upper bound", &buffers, &env)?;
                 env.insert(var.clone());
                 false
             }
             ScalarDomain::ReduceRows {
+                group_var,
+                groups_bound,
                 row_var,
                 rows_bound,
                 col_var,
@@ -633,17 +795,19 @@ impl ScalarKernelSpec {
                     row_var != col_var,
                     "reduce_rows row variable `{row_var}` and column variable `{col_var}` must be distinct"
                 );
-                if let ScalarBound::Param(p) = rows_bound {
+                if let Some(gv) = group_var {
                     ensure!(
-                        scalars.contains(p.as_str()),
-                        "reduce_rows rows bound `{p}` is not a declared scalar `param`"
+                        gv != row_var && gv != col_var,
+                        "reduce_rows group variable `{gv}` must be distinct from `{row_var}` and `{col_var}`"
                     );
                 }
-                if let ScalarBound::Param(p) = cols_bound {
-                    ensure!(
-                        scalars.contains(p.as_str()),
-                        "reduce_rows cols bound `{p}` is not a declared scalar `param`"
-                    );
+                if let Some(gb) = groups_bound {
+                    validate_bound(gb, "reduce_rows groups bound", &buffers, &env)?;
+                }
+                validate_bound(rows_bound, "reduce_rows rows bound", &buffers, &env)?;
+                validate_bound(cols_bound, "reduce_rows cols bound", &buffers, &env)?;
+                if let Some(gv) = group_var {
+                    env.insert(gv.clone());
                 }
                 env.insert(row_var.clone());
                 env.insert(col_var.clone());
@@ -729,13 +893,28 @@ fn validate_stmts(
                     true,
                 )?;
             }
+            ScalarStmt::Once { body } => {
+                ensure!(
+                    is_reduce_rows,
+                    "`once {{ ... }}` is only valid inside `reduce_rows` kernels"
+                );
+                ensure!(
+                    !inside_control,
+                    "`once {{ ... }}` cannot appear nested inside `if`, `for`, or another `once`"
+                );
+                let mut body_env = env.clone();
+                let mut body_mut = mut_vars.clone();
+                validate_stmts(
+                    body,
+                    buffers,
+                    &mut body_env,
+                    &mut body_mut,
+                    is_reduce_rows,
+                    true,
+                )?;
+            }
             ScalarStmt::For { var, bound, body } => {
-                if let ScalarBound::Param(p) = bound {
-                    ensure!(
-                        env.contains(p),
-                        "for loop upper bound `{p}` is not a declared parameter or local variable"
-                    );
-                }
+                validate_bound(bound, "for loop upper bound", buffers, env)?;
                 let mut body_env = env.clone();
                 let mut body_mut = mut_vars.clone();
                 body_env.insert(var.clone());
@@ -752,6 +931,30 @@ fn validate_stmts(
         }
     }
     Ok(())
+}
+
+fn validate_bound(
+    bound: &ScalarBound,
+    label: &str,
+    buffers: &HashMap<&str, (QuantEncoding, bool)>,
+    env: &HashSet<String>,
+) -> anyhow::Result<()> {
+    match bound {
+        ScalarBound::Lit(_) | ScalarBound::GridX | ScalarBound::GridY => Ok(()),
+        ScalarBound::Param(p) => {
+            ensure!(
+                env.contains(p),
+                "{label} `{p}` is not a declared scalar parameter or local variable"
+            );
+            Ok(())
+        }
+        ScalarBound::Expr(expr) => {
+            let mut bound_env = env.clone();
+            bound_env.insert("grid_rows".to_owned());
+            bound_env.insert("grid_groups".to_owned());
+            validate_expr(expr, buffers, &bound_env, false, true)
+        }
+    }
 }
 
 fn validate_index(
@@ -844,14 +1047,7 @@ fn validate_expr(
 // ============================================================================
 
 /// Lowers a validated [`ScalarKernelSpec`] directly into a [`BlockKernel`] using
-/// [`block_dsl`](super::block_dsl) combinators.
-///
-/// Supports:
-/// - 1D elementwise `map` -> grid-stride loop over `0..bound`
-/// - 2D `reduce_rows` -> row-per-CTA via [`row_reduce_1d`] with automatic multi-pass staging for
-///   zero, one, or chained CTA-wide reductions (`sum`, `max`, `min`, `mean`)
-/// - Automatic `bf16` / `f16` <-> `f32` promotion on buffer loads and stores
-/// - Automatic integer-to-float promotion (e.g. `sum(xv * xv) / dim`)
+/// [`block_dsl`](super::block_dsl) combinators with default schedule settings.
 ///
 /// # Errors
 /// Returns an error if validation fails or an expression has an incompatible type.
@@ -861,59 +1057,115 @@ pub fn lower_scalar_kernel_to_block_ir(
     launch: LaunchGeometry,
     spec: &ScalarKernelSpec,
 ) -> anyhow::Result<BlockKernel> {
+    let default_sched = spec.default_schedule(PdlPolicy::disabled(), OccupancyContract::default());
+    lower_scalar_kernel_to_block_ir_with_schedule(name, abi, launch, spec, &default_sched)
+}
+
+/// Lowers a validated [`ScalarKernelSpec`] directly into a [`BlockKernel`], honoring
+/// `schedule.reduce_scope` (`Block` vs `Warp`), `schedule.pdl` (`wait_after_preload` / `trigger`),
+/// 2D group axes, expression/grid bounds, `fp8_e4m3`, `erf`/`relu2`/`sign`, and `once`.
+///
+/// # Errors
+/// Returns an error if validation fails or an expression has an incompatible type.
+pub fn lower_scalar_kernel_to_block_ir_with_schedule(
+    name: &str,
+    abi: KernelAbi,
+    launch: LaunchGeometry,
+    spec: &ScalarKernelSpec,
+    schedule: &TileSchedule,
+) -> anyhow::Result<BlockKernel> {
     spec.validate()?;
 
     let mut ctx = LowerCtx::new(&spec.params, &spec.domain);
-    match &spec.domain {
+    let mut kernel = match &spec.domain {
         ScalarDomain::Map {
             var: idx_var,
             bound,
         } => {
             let threads = launch.block_dim[0];
             ctx.var_types.insert(idx_var.clone(), ScalarType::U32);
+            let mut body = Vec::new();
+            if schedule.pdl.enabled && schedule.pdl.wait_after_preload {
+                body.push(BlockStmt::Pdl(PdlOp::Wait));
+            }
+            if schedule.pdl.enabled && matches!(schedule.pdl.trigger, PdlTrigger::EarlyStage(_)) {
+                body.push(BlockStmt::Pdl(PdlOp::Trigger));
+            }
+            let bound_u32 = ctx.lower_bound_u32_cta(bound, &mut body)?;
             let mut lane_body = Vec::new();
             for stmt in &spec.stmts {
                 ctx.lower_lane_stmt(stmt, &mut lane_body)?;
             }
-            let body = vec![grid_stride_for(
+            body.push(grid_stride_for(
                 idx_var,
                 bid_x() * u32_lit(threads) + tid_x(),
-                bound.to_block_u32(),
+                bound_u32,
                 gdim_x() * u32_lit(threads),
                 lane_body,
-            )];
-            Ok(mk_kernel(name, abi, launch, Vec::new(), body))
+            ));
+            if schedule.pdl.enabled
+                && matches!(
+                    schedule.pdl.trigger,
+                    PdlTrigger::BeforeEpilogue | PdlTrigger::AfterStore
+                )
+            {
+                body.push(BlockStmt::Pdl(PdlOp::Trigger));
+            }
+            mk_kernel(name, abi, launch, Vec::new(), body)
         }
         ScalarDomain::ReduceRows {
+            group_var,
+            groups_bound,
             row_var,
             rows_bound,
             col_var,
             cols_bound,
         } => lower_reduce_rows(
-            name, abi, launch, spec, &mut ctx, row_var, rows_bound, col_var, cols_bound,
-        ),
+            name,
+            abi,
+            launch,
+            spec,
+            schedule,
+            &mut ctx,
+            group_var.as_deref(),
+            groups_bound.as_ref(),
+            row_var,
+            rows_bound,
+            col_var,
+            cols_bound,
+        )?,
+    };
+
+    if schedule.pdl.enabled {
+        kernel.pdl = schedule.pdl;
+        kernel.populate_pdl_readonly_from_abi();
     }
+    Ok(kernel)
 }
 
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "Unpacks ReduceRows domain bounds and lowers multi-pass CTA reductions and column-varying stores in one cohesive pass."
+    reason = "Unpacks ReduceRows domain bounds (optional 2D group axis, block/warp reduce modes, PDL, once) and lowers multi-pass reductions."
 )]
 fn lower_reduce_rows(
     name: &str,
     abi: KernelAbi,
     launch: LaunchGeometry,
     spec: &ScalarKernelSpec,
+    schedule: &TileSchedule,
     ctx: &mut LowerCtx,
+    group_var: Option<&str>,
+    groups_bound: Option<&ScalarBound>,
     row_var: &str,
     rows_bound: &ScalarBound,
     col_var: &str,
     cols_bound: &ScalarBound,
 ) -> anyhow::Result<BlockKernel> {
     let threads = launch.block_dim[0];
+    let warp_mode = schedule.reduce_scope == ReduceScope::Warp;
     let total_reductions = count_reductions_stmts(&spec.stmts);
-    let shared_allocs = if total_reductions > 0 {
+    let shared_allocs = if !warp_mode && total_reductions > 0 {
         vec![SharedAlloc::new(
             "s_red",
             ScalarType::F32,
@@ -924,13 +1176,20 @@ fn lower_reduce_rows(
         Vec::new()
     };
 
+    if let Some(gv) = group_var {
+        ctx.var_types.insert(gv.to_owned(), ScalarType::U32);
+    }
     ctx.var_types.insert(row_var.to_owned(), ScalarType::U32);
     ctx.var_types.insert(col_var.to_owned(), ScalarType::U32);
 
-    let use_row_reduce_combinator = matches!(
-        (rows_bound, cols_bound),
-        (ScalarBound::Param(_), ScalarBound::Param(_))
-    ) && !ctx.has_param("row")
+    let use_row_reduce_combinator = !warp_mode
+        && group_var.is_none()
+        && !schedule.pdl.enabled
+        && matches!(
+            (rows_bound, cols_bound),
+            (ScalarBound::Param(_), ScalarBound::Param(_))
+        )
+        && !ctx.has_param("row")
         && !ctx.has_param("row_base");
 
     let row_base_name = if use_row_reduce_combinator {
@@ -938,9 +1197,26 @@ fn lower_reduce_rows(
     } else {
         "l_row_base"
     };
+
+    let mut prologue: Vec<BlockStmt> = Vec::new();
+    let cols_u32_expr = match cols_bound {
+        ScalarBound::Param(p) => {
+            let ty = ctx.var_types.get(p).copied().unwrap_or(ScalarType::U32);
+            coerce_expr(var(p), ty, ScalarType::U32)?
+        }
+        ScalarBound::Lit(n) => u32_lit(*n),
+        other => {
+            let e = ctx.lower_bound_u32_cta(other, &mut prologue)?;
+            prologue.push(let_u32("l_cols_bound", e));
+            ctx.var_types
+                .insert("l_cols_bound".to_owned(), ScalarType::U32);
+            var("l_cols_bound")
+        }
+    };
+
     ctx.row_context = Some(RowContext {
         row_var: row_var.to_owned(),
-        cols_bound: cols_bound.clone(),
+        cols_expr_u32: cols_u32_expr.clone(),
         row_base_name: row_base_name.to_owned(),
     });
 
@@ -952,6 +1228,29 @@ fn lower_reduce_rows(
     let mut pending_written_bufs: HashSet<String> = HashSet::new();
     let mut next_red_id = 0usize;
     let mut remaining_reductions = total_reductions;
+
+    let emit_col_loop = |cta_body: &mut Vec<BlockStmt>, lane_body: Vec<LaneStmt>| {
+        if warp_mode {
+            cta_body.push(lane_pred(
+                var("l_r_valid"),
+                vec![l_for_u32(
+                    col_var,
+                    lane_id(),
+                    cols_u32_expr.clone(),
+                    u32_lit(32),
+                    lane_body,
+                )],
+            ));
+        } else {
+            cta_body.push(grid_stride_for(
+                col_var,
+                tid_x(),
+                cols_u32_expr.clone(),
+                u32_lit(threads),
+                lane_body,
+            ));
+        }
+    };
 
     let flush_pending_col = |pending: &mut Vec<ScalarStmt>,
                              pending_written: &mut HashSet<String>,
@@ -978,13 +1277,7 @@ fn lower_reduce_rows(
             ctx.lower_lane_stmt(s, &mut lane_body)?;
         }
         ctx.var_types = saved_types;
-        cta_body.push(grid_stride_for(
-            col_var,
-            tid_x(),
-            cols_bound.to_block_u32(),
-            u32_lit(threads),
-            lane_body,
-        ));
+        emit_col_loop(cta_body, lane_body);
         mark_stale_col_defs_for_writes(col_defs, &written, stale);
         Ok(())
     };
@@ -992,7 +1285,7 @@ fn lower_reduce_rows(
     for orig_stmt in &spec.stmts {
         let mut stmt = orig_stmt.clone();
 
-        // Hoist any CTA-wide reductions inside this statement in post-order.
+        // Hoist any CTA/warp reductions inside this statement in post-order.
         if count_reductions_stmt(&stmt) > 0 {
             flush_pending_col(
                 &mut pending_col_stmts,
@@ -1063,21 +1356,23 @@ fn lower_reduce_rows(
                 }
                 ctx.var_types = saved_types;
 
-                cta_body.push(grid_stride_for(
-                    col_var,
-                    tid_x(),
-                    cols_bound.to_block_u32(),
-                    u32_lit(threads),
-                    lane_body,
-                ));
-                cta_body.push(block_reduce(
-                    &red_name,
-                    block_op,
-                    var(&acc_name),
-                    "s_red",
-                    threads,
-                    remaining_reductions > 0,
-                ));
+                emit_col_loop(&mut cta_body, lane_body);
+                if warp_mode {
+                    cta_body.push(BlockStmt::Let {
+                        name: red_name.clone(),
+                        ty: BlockType::scalar(ScalarType::F32),
+                        expr: warp_reduce(block_op, var(&acc_name)),
+                    });
+                } else {
+                    cta_body.push(block_reduce(
+                        &red_name,
+                        block_op,
+                        var(&acc_name),
+                        "s_red",
+                        threads,
+                        remaining_reductions > 0,
+                    ));
+                }
                 ctx.var_types.insert(red_name, ScalarType::F32);
             }
         }
@@ -1117,14 +1412,58 @@ fn lower_reduce_rows(
                         &col_defs,
                         ctx,
                     )?;
-                    let (be, ty) = ctx.lower_expr_cta(&expr, &mut cta_body)?;
-                    cta_body.push(BlockStmt::Let {
-                        name: var_name.clone(),
-                        ty: BlockType::scalar(ty),
-                        expr: be,
-                    });
-                    ctx.var_types.insert(var_name, ty);
+                    let mut loaded = HashSet::new();
+                    collect_loaded_bufs_expr(&expr, &mut loaded);
+                    if warp_mode && !loaded.is_empty() {
+                        let ty = ctx.infer_expr_type(&expr)?;
+                        cta_body.push(BlockStmt::Let {
+                            name: var_name.clone(),
+                            ty: BlockType::scalar(ty),
+                            expr: zero_lit_for_scalar_type(ty),
+                        });
+                        let mut lane_body = Vec::new();
+                        let (be, ety) = ctx.lower_expr_lane(&expr, &mut lane_body)?;
+                        let coerced = coerce_expr(be, ety, ty)?;
+                        lane_body.push(l_assign(&var_name, coerced));
+                        cta_body.push(lane_pred(var("l_r_valid"), lane_body));
+                        ctx.var_types.insert(var_name, ty);
+                    } else {
+                        let (be, ty) = ctx.lower_expr_cta(&expr, &mut cta_body)?;
+                        cta_body.push(BlockStmt::Let {
+                            name: var_name.clone(),
+                            ty: BlockType::scalar(ty),
+                            expr: be,
+                        });
+                        ctx.var_types.insert(var_name, ty);
+                    }
                 }
+            }
+            ScalarStmt::Once { body } => {
+                flush_pending_col(
+                    &mut pending_col_stmts,
+                    &mut pending_written_bufs,
+                    &mut stale_col_defs,
+                    &mut cta_body,
+                    &col_defs,
+                    ctx,
+                )?;
+                let mut written = HashSet::new();
+                for s in &body {
+                    collect_written_bufs_stmt(s, &mut written);
+                }
+                let saved_types = ctx.var_types.clone();
+                let mut lane_body = Vec::new();
+                for s in &body {
+                    ctx.lower_lane_stmt(s, &mut lane_body)?;
+                }
+                ctx.var_types = saved_types;
+                let leader_cond = if warp_mode {
+                    var("l_r_valid").and(lane_id().eq_val(u32_lit(0)))
+                } else {
+                    tid_x().eq_val(u32_lit(0))
+                };
+                cta_body.push(lane_pred(leader_cond, lane_body));
+                mark_stale_col_defs_for_writes(&col_defs, &written, &mut stale_col_defs);
             }
             ScalarStmt::Store {
                 ref buf,
@@ -1133,7 +1472,7 @@ fn lower_reduce_rows(
             } if !index_depends_on_col(index, col_var, &col_def_names)
                 && !expr_depends_on_col(value, col_var, &col_def_names) =>
             {
-                // Row-uniform scalar store (e.g. `row_out[r] = sum(x[r, c]);`): emit once on thread 0.
+                // Row-uniform scalar store (e.g. `row_out[r] = sum(x[r, c]);`): emit once on leader lane.
                 flush_pending_col(
                     &mut pending_col_stmts,
                     &mut pending_written_bufs,
@@ -1144,14 +1483,22 @@ fn lower_reduce_rows(
                 )?;
                 let mut lane_body = Vec::new();
                 ctx.lower_store_lane(buf, index, value, &mut lane_body)?;
-                cta_body.push(lane_pred(tid_x().eq_val(u32_lit(0)), lane_body));
+                let leader_cond = if warp_mode {
+                    var("l_r_valid").and(lane_id().eq_val(u32_lit(0)))
+                } else {
+                    tid_x().eq_val(u32_lit(0))
+                };
+                cta_body.push(lane_pred(leader_cond, lane_body));
+                let mut written = HashSet::new();
+                written.insert(buf.clone());
+                mark_stale_col_defs_for_writes(&col_defs, &written, &mut stale_col_defs);
             }
             ScalarStmt::If {
                 cond,
                 then_stmts,
                 else_stmts,
             } if !expr_depends_on_col(&cond, col_var, &col_def_names) => {
-                // CTA-uniform branch (e.g. `if do_next != 0 { out_normed[r, c] = ...; }`):
+                // Row/CTA-uniform branch (e.g. `if do_next != 0 { out_normed[r, c] = ...; }`):
                 // hoist outside the column grid-stride loop so disabled branches skip the loop.
                 flush_pending_col(
                     &mut pending_col_stmts,
@@ -1161,43 +1508,86 @@ fn lower_reduce_rows(
                     &col_defs,
                     ctx,
                 )?;
-                let (cond_e, cond_t) = ctx.lower_expr_cta(&cond, &mut cta_body)?;
-                ensure!(
-                    cond_t == ScalarType::Bool,
-                    "`if` condition must be boolean, got {cond_t:?}"
-                );
                 let mut branch_written = HashSet::new();
-                let mut lower_branch = |bstmts: &[ScalarStmt]| -> anyhow::Result<Vec<BlockStmt>> {
-                    if bstmts.is_empty() {
-                        return Ok(Vec::new());
-                    }
-                    for s in bstmts {
-                        collect_written_bufs_stmt(s, &mut branch_written);
-                    }
-                    let needed = collect_needed_col_defs_stmts(bstmts, &col_defs);
-                    check_not_stale(&needed, &stale_col_defs)?;
-                    let saved_types = ctx.var_types.clone();
-                    let mut lane_body = Vec::new();
-                    for (def_name, def_expr) in &needed {
-                        let (be, ty) = ctx.lower_expr_lane(def_expr, &mut lane_body)?;
-                        lane_body.push(l_let(def_name, ty, be));
-                        ctx.var_types.insert(def_name.clone(), ty);
-                    }
-                    for s in bstmts {
-                        ctx.lower_lane_stmt(s, &mut lane_body)?;
-                    }
-                    ctx.var_types = saved_types;
-                    Ok(vec![grid_stride_for(
-                        col_var,
-                        tid_x(),
-                        cols_bound.to_block_u32(),
-                        u32_lit(threads),
-                        lane_body,
-                    )])
-                };
-                let then_cta = lower_branch(&then_stmts)?;
-                let else_cta = lower_branch(&else_stmts)?;
-                cta_body.push(uniform_if(cond_e, then_cta, else_cta));
+                if warp_mode {
+                    let mut outer_lane = Vec::new();
+                    let (cond_e, cond_t) = ctx.lower_expr_lane(&cond, &mut outer_lane)?;
+                    ensure!(
+                        cond_t == ScalarType::Bool,
+                        "`if` condition must be boolean, got {cond_t:?}"
+                    );
+                    let mut lower_warp_branch =
+                        |bstmts: &[ScalarStmt]| -> anyhow::Result<Vec<LaneStmt>> {
+                            if bstmts.is_empty() {
+                                return Ok(Vec::new());
+                            }
+                            for s in bstmts {
+                                collect_written_bufs_stmt(s, &mut branch_written);
+                            }
+                            let needed = collect_needed_col_defs_stmts(bstmts, &col_defs);
+                            check_not_stale(&needed, &stale_col_defs)?;
+                            let saved_types = ctx.var_types.clone();
+                            let mut lane_body = Vec::new();
+                            for (def_name, def_expr) in &needed {
+                                let (be, ty) = ctx.lower_expr_lane(def_expr, &mut lane_body)?;
+                                lane_body.push(l_let(def_name, ty, be));
+                                ctx.var_types.insert(def_name.clone(), ty);
+                            }
+                            for s in bstmts {
+                                ctx.lower_lane_stmt(s, &mut lane_body)?;
+                            }
+                            ctx.var_types = saved_types;
+                            Ok(vec![l_for_u32(
+                                col_var,
+                                lane_id(),
+                                cols_u32_expr.clone(),
+                                u32_lit(32),
+                                lane_body,
+                            )])
+                        };
+                    let then_lane = lower_warp_branch(&then_stmts)?;
+                    let else_lane = lower_warp_branch(&else_stmts)?;
+                    outer_lane.push(l_if(cond_e, then_lane, else_lane));
+                    cta_body.push(lane_pred(var("l_r_valid"), outer_lane));
+                } else {
+                    let (cond_e, cond_t) = ctx.lower_expr_cta(&cond, &mut cta_body)?;
+                    ensure!(
+                        cond_t == ScalarType::Bool,
+                        "`if` condition must be boolean, got {cond_t:?}"
+                    );
+                    let mut lower_branch =
+                        |bstmts: &[ScalarStmt]| -> anyhow::Result<Vec<BlockStmt>> {
+                            if bstmts.is_empty() {
+                                return Ok(Vec::new());
+                            }
+                            for s in bstmts {
+                                collect_written_bufs_stmt(s, &mut branch_written);
+                            }
+                            let needed = collect_needed_col_defs_stmts(bstmts, &col_defs);
+                            check_not_stale(&needed, &stale_col_defs)?;
+                            let saved_types = ctx.var_types.clone();
+                            let mut lane_body = Vec::new();
+                            for (def_name, def_expr) in &needed {
+                                let (be, ty) = ctx.lower_expr_lane(def_expr, &mut lane_body)?;
+                                lane_body.push(l_let(def_name, ty, be));
+                                ctx.var_types.insert(def_name.clone(), ty);
+                            }
+                            for s in bstmts {
+                                ctx.lower_lane_stmt(s, &mut lane_body)?;
+                            }
+                            ctx.var_types = saved_types;
+                            Ok(vec![grid_stride_for(
+                                col_var,
+                                tid_x(),
+                                cols_u32_expr.clone(),
+                                u32_lit(threads),
+                                lane_body,
+                            )])
+                        };
+                    let then_cta = lower_branch(&then_stmts)?;
+                    let else_cta = lower_branch(&else_stmts)?;
+                    cta_body.push(uniform_if(cond_e, then_cta, else_cta));
+                }
                 mark_stale_col_defs_for_writes(&col_defs, &branch_written, &mut stale_col_defs);
             }
             other => {
@@ -1215,6 +1605,15 @@ fn lower_reduce_rows(
         &col_defs,
         ctx,
     )?;
+
+    if schedule.pdl.enabled
+        && matches!(
+            schedule.pdl.trigger,
+            PdlTrigger::BeforeEpilogue | PdlTrigger::AfterStore
+        )
+    {
+        cta_body.push(BlockStmt::Pdl(PdlOp::Trigger));
+    }
 
     if use_row_reduce_combinator
         && let (ScalarBound::Param(rows_p), ScalarBound::Param(cols_p)) = (rows_bound, cols_bound)
@@ -1237,21 +1636,74 @@ fn lower_reduce_rows(
         ));
     }
 
-    let mut full_body = vec![
-        let_u32(row_var, bid_x()),
-        early_return_if(var(row_var).ge(rows_bound.to_block_u32())),
-        let_u64(
+    let mut full_body: Vec<BlockStmt> = Vec::new();
+    if let (Some(gv), Some(gb)) = (group_var, groups_bound) {
+        full_body.push(let_u32(gv, bid_y()));
+        if !matches!(gb, ScalarBound::GridY) {
+            let gb_u32 = ctx.lower_bound_u32_cta(gb, &mut full_body)?;
+            full_body.push(early_return_if(var(gv).ge(gb_u32)));
+        }
+    }
+    if warp_mode {
+        full_body.push(let_u32(
+            row_var,
+            bid_x() * (bdim_x() >> u32_lit(5)) + warp_id(),
+        ));
+        let r_valid_expr = if matches!(rows_bound, ScalarBound::GridX) {
+            bool_lit(true)
+        } else {
+            let rb_u32 = ctx.lower_bound_u32_cta(rows_bound, &mut full_body)?;
+            var(row_var).lt(rb_u32)
+        };
+        full_body.push(let_bool("l_r_valid", r_valid_expr));
+        full_body.extend(prologue);
+        full_body.push(let_u64(
             row_base_name,
-            var(row_var).to_u64() * cols_bound.to_block_u32().to_u64(),
-        ),
-    ];
+            select(
+                var("l_r_valid"),
+                var(row_var).to_u64() * cols_u32_expr.to_u64(),
+                u64_lit(0),
+            ),
+        ));
+    } else {
+        full_body.push(let_u32(row_var, bid_x()));
+        if !matches!(rows_bound, ScalarBound::GridX) {
+            let rb_u32 = ctx.lower_bound_u32_cta(rows_bound, &mut full_body)?;
+            full_body.push(early_return_if(var(row_var).ge(rb_u32)));
+        }
+        full_body.extend(prologue);
+        full_body.push(let_u64(
+            row_base_name,
+            var(row_var).to_u64() * cols_u32_expr.to_u64(),
+        ));
+    }
+    if schedule.pdl.enabled && schedule.pdl.wait_after_preload {
+        full_body.push(BlockStmt::Pdl(PdlOp::Wait));
+    }
+    if schedule.pdl.enabled && matches!(schedule.pdl.trigger, PdlTrigger::EarlyStage(_)) {
+        full_body.push(BlockStmt::Pdl(PdlOp::Trigger));
+    }
     full_body.extend(cta_body);
     Ok(mk_kernel(name, abi, launch, shared_allocs, full_body))
 }
 
+fn zero_lit_for_scalar_type(ty: ScalarType) -> BlockExpr {
+    match ty {
+        ScalarType::Bool => bool_lit(false),
+        ScalarType::F32 => f32_lit(0.0),
+        ScalarType::F64 => BlockExpr::FloatLit(0.0, ScalarType::F64),
+        ScalarType::F16 => BlockExpr::FloatLit(0.0, ScalarType::F16),
+        ScalarType::Bf16 => BlockExpr::FloatLit(0.0, ScalarType::Bf16),
+        ScalarType::I64 => BlockExpr::IntLit(0, ScalarType::I64),
+        ScalarType::U64 => u64_lit(0),
+        ScalarType::I8 | ScalarType::I16 | ScalarType::I32 => i32_lit(0).cast(ty),
+        ScalarType::U8 | ScalarType::U16 | ScalarType::U32 => u32_lit(0).cast(ty),
+    }
+}
+
 struct RowContext {
     row_var: String,
-    cols_bound: ScalarBound,
+    cols_expr_u32: BlockExpr,
     row_base_name: String,
 }
 
@@ -1299,13 +1751,75 @@ impl LowerCtx {
         format!("l_{prefix}_{id}")
     }
 
+    fn lower_bound_u32_cta(
+        &mut self,
+        bound: &ScalarBound,
+        out: &mut Vec<BlockStmt>,
+    ) -> anyhow::Result<BlockExpr> {
+        match bound {
+            ScalarBound::Lit(n) => Ok(u32_lit(*n)),
+            ScalarBound::GridX => Ok(gdim_x()),
+            ScalarBound::GridY => Ok(gdim_y()),
+            ScalarBound::Param(p) => {
+                let ty = *self
+                    .var_types
+                    .get(p)
+                    .with_context(|| format!("unknown bound parameter `{p}`"))?;
+                ensure!(ty.is_int(), "bound `{p}` must be an integer, got {ty:?}");
+                coerce_expr(var(p), ty, ScalarType::U32)
+            }
+            ScalarBound::Expr(expr) => {
+                let (e, ty) = self.lower_expr_cta(expr, out)?;
+                ensure!(
+                    ty.is_int(),
+                    "bound expression must be an integer, got {ty:?}"
+                );
+                coerce_expr(e, ty, ScalarType::U32)
+            }
+        }
+    }
+
+    fn lower_bound_u32_lane(
+        &mut self,
+        bound: &ScalarBound,
+        out: &mut Vec<LaneStmt>,
+    ) -> anyhow::Result<BlockExpr> {
+        match bound {
+            ScalarBound::Lit(n) => Ok(u32_lit(*n)),
+            ScalarBound::GridX => Ok(gdim_x()),
+            ScalarBound::GridY => Ok(gdim_y()),
+            ScalarBound::Param(p) => {
+                let ty = *self
+                    .var_types
+                    .get(p)
+                    .with_context(|| format!("unknown loop bound `{p}`"))?;
+                ensure!(
+                    ty.is_int(),
+                    "for loop bound `{p}` must be an integer, got {ty:?}"
+                );
+                coerce_expr(var(p), ty, ScalarType::U32)
+            }
+            ScalarBound::Expr(expr) => {
+                let (e, ty) = self.lower_expr_lane(expr, out)?;
+                ensure!(
+                    ty.is_int(),
+                    "for loop bound expression must be an integer, got {ty:?}"
+                );
+                coerce_expr(e, ty, ScalarType::U32)
+            }
+        }
+    }
+
     fn loaded_scalar_type(&self, buf: &str) -> anyhow::Result<ScalarType> {
         let enc = *self
             .buffers
             .get(buf)
             .with_context(|| format!("unknown buffer `{buf}`"))?;
         Ok(match enc {
-            QuantEncoding::Bf16 | QuantEncoding::F16 | QuantEncoding::F32 => ScalarType::F32,
+            QuantEncoding::Bf16
+            | QuantEncoding::F16
+            | QuantEncoding::F32
+            | QuantEncoding::Fp8E4m3 => ScalarType::F32,
             other => ScalarType::from_quant_encoding(other),
         })
     }
@@ -1315,20 +1829,30 @@ impl LowerCtx {
             ScalarExpr::Float(_) | ScalarExpr::Fma { .. } | ScalarExpr::Reduce { .. } => {
                 Ok(ScalarType::F32)
             }
-            ScalarExpr::Int(_) => Ok(ScalarType::U32),
+            ScalarExpr::Int(v) => Ok(if *v > u64::from(u32::MAX) {
+                ScalarType::U64
+            } else {
+                ScalarType::U32
+            }),
             ScalarExpr::Bool(_) => Ok(ScalarType::Bool),
-            ScalarExpr::Var(name) => self
-                .var_types
-                .get(name)
-                .copied()
-                .with_context(|| format!("unknown variable `{name}`")),
+            ScalarExpr::Var(name) => {
+                if let Some(&ty) = self.var_types.get(name) {
+                    Ok(ty)
+                } else if name == "grid_rows" || name == "grid_groups" {
+                    Ok(ScalarType::U32)
+                } else {
+                    bail!("unknown variable `{name}`")
+                }
+            }
             ScalarExpr::Load { buf, .. } => self.loaded_scalar_type(buf),
             ScalarExpr::Unary { op, expr } => {
                 let inner = self.infer_expr_type(expr)?;
                 Ok(match op {
                     ScalarUnaryOp::Neg => {
-                        if inner.is_float() {
+                        if inner.is_float() || inner.is_signed_int() {
                             inner
+                        } else if inner == ScalarType::U64 {
+                            ScalarType::I64
                         } else {
                             ScalarType::I32
                         }
@@ -1336,6 +1860,8 @@ impl LowerCtx {
                     ScalarUnaryOp::Not => ScalarType::Bool,
                     ScalarUnaryOp::CastU32 => ScalarType::U32,
                     ScalarUnaryOp::CastI32 => ScalarType::I32,
+                    ScalarUnaryOp::CastU64 => ScalarType::U64,
+                    ScalarUnaryOp::CastI64 => ScalarType::I64,
                     _ => ScalarType::F32,
                 })
             }
@@ -1431,25 +1957,17 @@ impl LowerCtx {
                 self.var_types = saved;
                 out.push(l_if(cond_e, then_body, else_body));
             }
+            ScalarStmt::Once { .. } => {
+                bail!(
+                    "internal error: `once` block cannot be nested inside lane-level control flow"
+                )
+            }
             ScalarStmt::For {
                 var: loop_var,
                 bound,
                 body,
             } => {
-                let end_expr = match bound {
-                    ScalarBound::Lit(n) => u32_lit(*n),
-                    ScalarBound::Param(p) => {
-                        let ty = *self
-                            .var_types
-                            .get(p)
-                            .with_context(|| format!("unknown loop bound `{p}`"))?;
-                        ensure!(
-                            ty.is_int(),
-                            "for loop bound `{p}` must be an integer, got {ty:?}"
-                        );
-                        coerce_expr(var(p), ty, ScalarType::U32)?
-                    }
-                };
+                let end_expr = self.lower_bound_u32_lane(bound, out)?;
                 let saved = self.var_types.clone();
                 self.var_types.insert(loop_var.clone(), ScalarType::U32);
                 let mut loop_body = Vec::new();
@@ -1491,6 +2009,10 @@ impl LowerCtx {
                 let f32_v = coerce_expr(rhs_e, rhs_t, ScalarType::F32)?;
                 l_store_f16(buf, idx_u64, f32_v)
             }
+            QuantEncoding::Fp8E4m3 => {
+                let f32_v = coerce_expr(rhs_e, rhs_t, ScalarType::F32)?;
+                l_store_global(buf, ScalarType::U8, idx_u64, f32_v.f32_to_e4m3())
+            }
             other => {
                 let elem_ty = ScalarType::from_quant_encoding(other);
                 let coerced = coerce_expr(rhs_e, rhs_t, elem_ty)?;
@@ -1524,8 +2046,8 @@ impl LowerCtx {
                     .row_context
                     .as_ref()
                     .context("2D index requires reduce_rows context")?
-                    .cols_bound
-                    .to_block_u32()
+                    .cols_expr_u32
+                    .clone()
                     .to_u64();
                 let (re, rt) = self.lower_expr_lane(r_expr, out)?;
                 let (ce, ct) = self.lower_expr_lane(c_expr, out)?;
@@ -1549,8 +2071,8 @@ impl LowerCtx {
                     .row_context
                     .as_ref()
                     .context("2D index requires reduce_rows context")?
-                    .cols_bound
-                    .to_block_u32()
+                    .cols_expr_u32
+                    .clone()
                     .to_u64();
                 let (re, rt) = self.lower_expr_cta(r_expr, out)?;
                 let (ce, ct) = self.lower_expr_cta(c_expr, out)?;
@@ -1567,6 +2089,7 @@ impl LowerCtx {
         Ok(match enc {
             QuantEncoding::Bf16 => (load_bf16(buf, idx_u64), ScalarType::F32),
             QuantEncoding::F16 => (load_f16(buf, idx_u64), ScalarType::F32),
+            QuantEncoding::Fp8E4m3 => (load_e4m3(buf, idx_u64), ScalarType::F32),
             QuantEncoding::F32 => (load_global(buf, ScalarType::F32, idx_u64), ScalarType::F32),
             other => {
                 let elem_ty = ScalarType::from_quant_encoding(other);
@@ -1575,6 +2098,10 @@ impl LowerCtx {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Lowers all ScalarExpr variants (including inline gelu, relu2, sign, erf expansions) in lane scope."
+    )]
     fn lower_expr_lane(
         &mut self,
         expr: &ScalarExpr,
@@ -1582,14 +2109,24 @@ impl LowerCtx {
     ) -> anyhow::Result<(BlockExpr, ScalarType)> {
         match expr {
             ScalarExpr::Float(v) => Ok((f32_lit(*v as f32), ScalarType::F32)),
-            ScalarExpr::Int(v) => Ok((u32_lit(*v as u32), ScalarType::U32)),
+            ScalarExpr::Int(v) => {
+                if *v > u64::from(u32::MAX) {
+                    Ok((u64_lit(*v), ScalarType::U64))
+                } else {
+                    Ok((u32_lit(*v as u32), ScalarType::U32))
+                }
+            }
             ScalarExpr::Bool(b) => Ok((BlockExpr::BoolLit(*b), ScalarType::Bool)),
             ScalarExpr::Var(name) => {
-                let ty = *self
-                    .var_types
-                    .get(name)
-                    .with_context(|| format!("unknown variable `{name}`"))?;
-                Ok((var(name), ty))
+                if let Some(&ty) = self.var_types.get(name) {
+                    Ok((var(name), ty))
+                } else if name == "grid_rows" {
+                    Ok((gdim_x(), ScalarType::U32))
+                } else if name == "grid_groups" {
+                    Ok((gdim_y(), ScalarType::U32))
+                } else {
+                    bail!("unknown variable `{name}`")
+                }
             }
             ScalarExpr::Load { buf, index } => {
                 let idx = self.lower_index_lane(index, out)?;
@@ -1609,6 +2146,63 @@ impl LowerCtx {
                     var(&tmp)
                 };
                 Ok((gelu_tanh_expr(&x_var), ScalarType::F32))
+            }
+            ScalarExpr::Unary {
+                op: ScalarUnaryOp::Relu2,
+                expr: inner,
+            } => {
+                let (x_e, x_t) = self.lower_expr_lane(inner, out)?;
+                let x_f = coerce_expr(x_e, x_t, ScalarType::F32)?;
+                let tmp = self.fresh_temp("relu2");
+                out.push(l_let(&tmp, ScalarType::F32, x_f.max(f32_lit(0.0))));
+                Ok((var(&tmp) * var(&tmp), ScalarType::F32))
+            }
+            ScalarExpr::Unary {
+                op: ScalarUnaryOp::Sign,
+                expr: inner,
+            } => {
+                let (x_e, x_t) = self.lower_expr_lane(inner, out)?;
+                let x_f = coerce_expr(x_e, x_t, ScalarType::F32)?;
+                let x_v = if matches!(x_f, BlockExpr::Var(_)) {
+                    x_f
+                } else {
+                    let tmp = self.fresh_temp("sign");
+                    out.push(l_let(&tmp, ScalarType::F32, x_f));
+                    var(&tmp)
+                };
+                Ok((sign_expr(&x_v), ScalarType::F32))
+            }
+            ScalarExpr::Unary {
+                op: ScalarUnaryOp::Erf,
+                expr: inner,
+            } => {
+                let (x_e, x_t) = self.lower_expr_lane(inner, out)?;
+                let x_f = coerce_expr(x_e, x_t, ScalarType::F32)?;
+                let x_v = if matches!(x_f, BlockExpr::Var(_)) {
+                    x_f
+                } else {
+                    let tmp = self.fresh_temp("erfx");
+                    out.push(l_let(&tmp, ScalarType::F32, x_f));
+                    var(&tmp)
+                };
+                let ax_name = self.fresh_temp("erfax");
+                out.push(l_let(&ax_name, ScalarType::F32, x_v.clone().abs()));
+                let t_name = self.fresh_temp("erft");
+                out.push(l_let(
+                    &t_name,
+                    ScalarType::F32,
+                    f32_lit(1.0) / fma(f32_lit(0.327_591_1), var(&ax_name), f32_lit(1.0)),
+                ));
+                let y_name = self.fresh_temp("erfy");
+                out.push(l_let(
+                    &y_name,
+                    ScalarType::F32,
+                    erf_mag_expr(&var(&ax_name), &var(&t_name)),
+                ));
+                Ok((
+                    select(x_v.lt(f32_lit(0.0)), -var(&y_name), var(&y_name)),
+                    ScalarType::F32,
+                ))
             }
             ScalarExpr::Unary { op, expr: inner } => {
                 let (e, t) = self.lower_expr_lane(inner, out)?;
@@ -1670,6 +2264,10 @@ impl LowerCtx {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Lowers all ScalarExpr variants (including inline gelu, relu2, sign, erf expansions) in CTA scope."
+    )]
     fn lower_expr_cta(
         &mut self,
         expr: &ScalarExpr,
@@ -1677,14 +2275,24 @@ impl LowerCtx {
     ) -> anyhow::Result<(BlockExpr, ScalarType)> {
         match expr {
             ScalarExpr::Float(v) => Ok((f32_lit(*v as f32), ScalarType::F32)),
-            ScalarExpr::Int(v) => Ok((u32_lit(*v as u32), ScalarType::U32)),
+            ScalarExpr::Int(v) => {
+                if *v > u64::from(u32::MAX) {
+                    Ok((u64_lit(*v), ScalarType::U64))
+                } else {
+                    Ok((u32_lit(*v as u32), ScalarType::U32))
+                }
+            }
             ScalarExpr::Bool(b) => Ok((BlockExpr::BoolLit(*b), ScalarType::Bool)),
             ScalarExpr::Var(name) => {
-                let ty = *self
-                    .var_types
-                    .get(name)
-                    .with_context(|| format!("unknown variable `{name}`"))?;
-                Ok((var(name), ty))
+                if let Some(&ty) = self.var_types.get(name) {
+                    Ok((var(name), ty))
+                } else if name == "grid_rows" {
+                    Ok((gdim_x(), ScalarType::U32))
+                } else if name == "grid_groups" {
+                    Ok((gdim_y(), ScalarType::U32))
+                } else {
+                    bail!("unknown variable `{name}`")
+                }
             }
             ScalarExpr::Load { buf, index } => {
                 let idx = self.lower_index_cta(index, out)?;
@@ -1708,6 +2316,79 @@ impl LowerCtx {
                     var(&tmp)
                 };
                 Ok((gelu_tanh_expr(&x_var), ScalarType::F32))
+            }
+            ScalarExpr::Unary {
+                op: ScalarUnaryOp::Relu2,
+                expr: inner,
+            } => {
+                let (x_e, x_t) = self.lower_expr_cta(inner, out)?;
+                let x_f = coerce_expr(x_e, x_t, ScalarType::F32)?;
+                let tmp = self.fresh_temp("relu2");
+                out.push(BlockStmt::Let {
+                    name: tmp.clone(),
+                    ty: BlockType::scalar(ScalarType::F32),
+                    expr: x_f.max(f32_lit(0.0)),
+                });
+                Ok((var(&tmp) * var(&tmp), ScalarType::F32))
+            }
+            ScalarExpr::Unary {
+                op: ScalarUnaryOp::Sign,
+                expr: inner,
+            } => {
+                let (x_e, x_t) = self.lower_expr_cta(inner, out)?;
+                let x_f = coerce_expr(x_e, x_t, ScalarType::F32)?;
+                let x_v = if matches!(x_f, BlockExpr::Var(_)) {
+                    x_f
+                } else {
+                    let tmp = self.fresh_temp("sign");
+                    out.push(BlockStmt::Let {
+                        name: tmp.clone(),
+                        ty: BlockType::scalar(ScalarType::F32),
+                        expr: x_f,
+                    });
+                    var(&tmp)
+                };
+                Ok((sign_expr(&x_v), ScalarType::F32))
+            }
+            ScalarExpr::Unary {
+                op: ScalarUnaryOp::Erf,
+                expr: inner,
+            } => {
+                let (x_e, x_t) = self.lower_expr_cta(inner, out)?;
+                let x_f = coerce_expr(x_e, x_t, ScalarType::F32)?;
+                let x_v = if matches!(x_f, BlockExpr::Var(_)) {
+                    x_f
+                } else {
+                    let tmp = self.fresh_temp("erfx");
+                    out.push(BlockStmt::Let {
+                        name: tmp.clone(),
+                        ty: BlockType::scalar(ScalarType::F32),
+                        expr: x_f,
+                    });
+                    var(&tmp)
+                };
+                let ax_name = self.fresh_temp("erfax");
+                out.push(BlockStmt::Let {
+                    name: ax_name.clone(),
+                    ty: BlockType::scalar(ScalarType::F32),
+                    expr: x_v.clone().abs(),
+                });
+                let t_name = self.fresh_temp("erft");
+                out.push(BlockStmt::Let {
+                    name: t_name.clone(),
+                    ty: BlockType::scalar(ScalarType::F32),
+                    expr: f32_lit(1.0) / fma(f32_lit(0.327_591_1), var(&ax_name), f32_lit(1.0)),
+                });
+                let y_name = self.fresh_temp("erfy");
+                out.push(BlockStmt::Let {
+                    name: y_name.clone(),
+                    ty: BlockType::scalar(ScalarType::F32),
+                    expr: erf_mag_expr(&var(&ax_name), &var(&t_name)),
+                });
+                Ok((
+                    select(x_v.lt(f32_lit(0.0)), -var(&y_name), var(&y_name)),
+                    ScalarType::F32,
+                ))
             }
             ScalarExpr::Unary { op, expr: inner } => {
                 let (e, t) = self.lower_expr_cta(inner, out)?;
@@ -1777,6 +2458,27 @@ fn gelu_tanh_expr(x: &BlockExpr) -> BlockExpr {
     f32_lit(0.5) * x * (f32_lit(1.0) + inner.tanh())
 }
 
+fn sign_expr(x: &BlockExpr) -> BlockExpr {
+    select(
+        x.clone().gt(f32_lit(0.0)),
+        f32_lit(1.0),
+        select(x.clone().lt(f32_lit(0.0)), f32_lit(-1.0), f32_lit(0.0)),
+    )
+}
+
+fn erf_mag_expr(ax: &BlockExpr, t: &BlockExpr) -> BlockExpr {
+    // Abramowitz & Stegun 7.1.26 (|err| < 1.5e-7)
+    let p = fma(t.clone(), f32_lit(1.061_405_4), f32_lit(-1.453_152));
+    let p = fma(p, t.clone(), f32_lit(1.421_413_7));
+    let p = fma(p, t.clone(), f32_lit(-0.284_496_74));
+    let p = fma(p, t.clone(), f32_lit(0.254_829_6));
+    f32_lit(1.0) - (p * t.clone()) * (-(ax * ax)).exp()
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Dispatches all ScalarUnaryOp math, rounding, and integer cast operators into BlockExpr."
+)]
 fn lower_unary_op(
     op: ScalarUnaryOp,
     expr: BlockExpr,
@@ -1786,6 +2488,12 @@ fn lower_unary_op(
         ScalarUnaryOp::Neg => {
             if ty.is_float() || ty.is_signed_int() {
                 (-expr, ty)
+            } else if ty == ScalarType::U64 {
+                let signed = match expr {
+                    BlockExpr::UIntLit(n, _) => BlockExpr::IntLit(n.cast_signed(), ScalarType::I64),
+                    other => other.cast(ScalarType::I64),
+                };
+                (-signed, ScalarType::I64)
             } else {
                 // Negating an unsigned literal/int -> i32 (promotes to f32 if combined with f32)
                 let signed = match expr {
@@ -1811,6 +2519,21 @@ fn lower_unary_op(
             coerce_expr(expr, ty, ScalarType::F32)?.max(f32_lit(0.0)),
             ScalarType::F32,
         ),
+        ScalarUnaryOp::Relu2 => {
+            let r = coerce_expr(expr, ty, ScalarType::F32)?.max(f32_lit(0.0));
+            (r.clone() * r, ScalarType::F32)
+        }
+        ScalarUnaryOp::Sign => {
+            let x = coerce_expr(expr, ty, ScalarType::F32)?;
+            (sign_expr(&x), ScalarType::F32)
+        }
+        ScalarUnaryOp::Erf => {
+            let x = coerce_expr(expr, ty, ScalarType::F32)?;
+            let ax = x.clone().abs();
+            let t = f32_lit(1.0) / fma(f32_lit(0.327_591_1), ax.clone(), f32_lit(1.0));
+            let y = erf_mag_expr(&ax, &t);
+            (select(x.lt(f32_lit(0.0)), -y.clone(), y), ScalarType::F32)
+        }
         ScalarUnaryOp::Exp => (
             coerce_expr(expr, ty, ScalarType::F32)?.exp(),
             ScalarType::F32,
@@ -1858,6 +2581,8 @@ fn lower_unary_op(
         ScalarUnaryOp::CastF32 => (coerce_expr(expr, ty, ScalarType::F32)?, ScalarType::F32),
         ScalarUnaryOp::CastU32 => (coerce_expr(expr, ty, ScalarType::U32)?, ScalarType::U32),
         ScalarUnaryOp::CastI32 => (coerce_expr(expr, ty, ScalarType::I32)?, ScalarType::I32),
+        ScalarUnaryOp::CastU64 => (coerce_expr(expr, ty, ScalarType::U64)?, ScalarType::U64),
+        ScalarUnaryOp::CastI64 => (coerce_expr(expr, ty, ScalarType::I64)?, ScalarType::I64),
         ScalarUnaryOp::RoundToBf16 => (
             coerce_expr(expr, ty, ScalarType::F32)?
                 .f32_to_bf16()
@@ -2060,7 +2785,7 @@ fn count_reductions_stmt(stmt: &ScalarStmt) -> usize {
                 + count_reductions_stmts(then_stmts)
                 + count_reductions_stmts(else_stmts)
         }
-        ScalarStmt::For { body, .. } => count_reductions_stmts(body),
+        ScalarStmt::Once { body } | ScalarStmt::For { body, .. } => count_reductions_stmts(body),
     }
 }
 
@@ -2127,7 +2852,7 @@ fn hoist_reductions_in_stmt(
                 hoist_reductions_in_stmt(s, cols_bound, next_id, out);
             }
         }
-        ScalarStmt::For { body, .. } => {
+        ScalarStmt::Once { body } | ScalarStmt::For { body, .. } => {
             for s in body {
                 hoist_reductions_in_stmt(s, cols_bound, next_id, out);
             }
@@ -2326,9 +3051,16 @@ fn collect_free_vars_stmts(stmts: &[ScalarStmt], out: &mut HashSet<String>) {
                 collect_free_vars_stmts(then_stmts, out);
                 collect_free_vars_stmts(else_stmts, out);
             }
+            ScalarStmt::Once { body } => {
+                collect_free_vars_stmts(body, out);
+            }
             ScalarStmt::For { bound, body, .. } => {
-                if let ScalarBound::Param(p) = bound {
-                    out.insert(p.clone());
+                match bound {
+                    ScalarBound::Param(p) => {
+                        out.insert(p.clone());
+                    }
+                    ScalarBound::Expr(e) => collect_free_vars_expr(e, out),
+                    ScalarBound::Lit(_) | ScalarBound::GridX | ScalarBound::GridY => {}
                 }
                 collect_free_vars_stmts(body, out);
             }
@@ -2416,7 +3148,7 @@ fn collect_written_bufs_stmt(stmt: &ScalarStmt, out: &mut HashSet<String>) {
                 collect_written_bufs_stmt(s, out);
             }
         }
-        ScalarStmt::For { body, .. } => {
+        ScalarStmt::Once { body } | ScalarStmt::For { body, .. } => {
             for s in body {
                 collect_written_bufs_stmt(s, out);
             }

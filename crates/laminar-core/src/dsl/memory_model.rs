@@ -1583,7 +1583,11 @@ fn verify_backend_seq(
             BackendSyncOp::Loop { body, .. } => {
                 let mut iter1 = state.clone();
                 verify_backend_seq(backend, model, body, &mut iter1, violations);
-                let mut iter2 = BackendEpochState::default();
+                let mut iter2 = BackendEpochState {
+                    cuda_pdl_waited: iter1.cuda_pdl_waited,
+                    vulkan_pending_mem: iter1.vulkan_pending_mem,
+                    ..BackendEpochState::default()
+                };
                 iter2.merge_from(&iter1, true);
                 verify_backend_seq(backend, model, body, &mut iter2, violations);
                 state.merge_from(&iter1, false);

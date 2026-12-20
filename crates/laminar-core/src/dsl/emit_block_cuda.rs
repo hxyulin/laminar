@@ -86,6 +86,7 @@ pub fn emit_block_kernel_cuda(
     let mut ctx = CudaPrinter {
         var_types,
         reduce_id: 0,
+        pdl_enabled,
     };
     ctx.emit_block_stmts(out, &kernel.body, 1);
 
@@ -96,6 +97,7 @@ pub fn emit_block_kernel_cuda(
 struct CudaPrinter {
     var_types: BTreeMap<String, ScalarType>,
     reduce_id: usize,
+    pdl_enabled: bool,
 }
 
 impl CudaPrinter {
@@ -377,10 +379,14 @@ impl CudaPrinter {
                     }
                 },
                 BlockStmt::Pdl(PdlOp::Wait) => {
-                    let _ = writeln!(out, "{pad}siphon_dsl::pdl_wait();");
+                    if self.pdl_enabled {
+                        let _ = writeln!(out, "{pad}siphon_dsl::pdl_wait();");
+                    }
                 }
                 BlockStmt::Pdl(PdlOp::Trigger) => {
-                    let _ = writeln!(out, "{pad}siphon_dsl::pdl_trigger();");
+                    if self.pdl_enabled {
+                        let _ = writeln!(out, "{pad}siphon_dsl::pdl_trigger();");
+                    }
                 }
                 BlockStmt::Comment(c) => {
                     let _ = writeln!(out, "{pad}// {c}");
@@ -526,6 +532,7 @@ impl CudaPrinter {
                 BlockBuiltin::ThreadIdxZ => "threadIdx.z".to_owned(),
                 BlockBuiltin::BlockDimX => "blockDim.x".to_owned(),
                 BlockBuiltin::GridDimX => "gridDim.x".to_owned(),
+                BlockBuiltin::GridDimY => "gridDim.y".to_owned(),
                 BlockBuiltin::WarpId => "(threadIdx.x >> 5u)".to_owned(),
                 BlockBuiltin::LaneId => "(threadIdx.x & 31u)".to_owned(),
             },
