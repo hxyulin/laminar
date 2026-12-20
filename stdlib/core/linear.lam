@@ -372,3 +372,11 @@ kernel laminar_gemm_fp8_b32_ue8m0_bf16 {
         op = gemm_fp8_b32_ue8m0,
     );
 }
+
+#[doc("Canonical row-wise symmetric INT8 weight + per-row F32 scale x BF16 activations -> FP32 logits GEMV/GEMM (with optional out_mul and softcap).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_gemv_int8_rowwise_f32 {
+    utility_desc(
+        op = gemv_int8_rowwise_f32,
+    );
+}

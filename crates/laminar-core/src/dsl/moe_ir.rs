@@ -37,6 +37,8 @@ pub enum MoeOp {
     ExpertDownCombine,
     /// Block-1024 expert token-pair histogram, prefix scan, tile generation, and permutation.
     ExpertGroup,
+    /// Single-CTA deterministic GPU unique-expert CSR grouping (`topk_ids[N*K] -> unique_expert_ids, csr_offsets, sorted_tok_slot, num_unique_out`), skipping `>= num_experts` / `u32::MAX` masked slots.
+    ExpertCsrGroup,
 }
 
 impl MoeOp {
@@ -49,6 +51,7 @@ impl MoeOp {
             Self::ExpertGateUp => "expert_gate_up",
             Self::ExpertDownCombine => "expert_down_combine",
             Self::ExpertGroup => "expert_group",
+            Self::ExpertCsrGroup => "expert_csr_group",
         }
     }
 }
@@ -201,6 +204,8 @@ pub enum MoeBatchMode {
     TokenParallel,
     /// Grouped-expert tile dispatch over permuted token-expert pairs.
     Grouped,
+    /// Unique-expert CSR weight-reuse dispatch over compacted `(unique_expert_ids, csr_offsets, sorted_tok_slot, num_unique_out)`.
+    Csr,
 }
 
 impl MoeBatchMode {
@@ -210,6 +215,7 @@ impl MoeBatchMode {
         match self {
             Self::TokenParallel => "token_parallel",
             Self::Grouped => "grouped",
+            Self::Csr => "csr",
         }
     }
 }
@@ -287,6 +293,7 @@ impl MoeSpec {
                 self.weight_enc.to_quant_encoding()
             }
             MoeOp::ExpertGroup => QuantEncoding::I32,
+            MoeOp::ExpertCsrGroup => QuantEncoding::U32,
         }
     }
 
@@ -296,6 +303,7 @@ impl MoeSpec {
         match self.op {
             MoeOp::RouterTopK => QuantEncoding::F32,
             MoeOp::ExpertGroup => QuantEncoding::I32,
+            MoeOp::ExpertCsrGroup => QuantEncoding::U32,
             MoeOp::ExpertW1Act | MoeOp::ExpertGateUp | MoeOp::ExpertDownCombine => self.out_enc,
         }
     }
@@ -479,10 +487,35 @@ impl MoeSpec {
                 params
             }
             MoeOp::ExpertGateUp => {
-                let mut params = vec![
-                    buf("x", ArgRole::ActivationIn, self.act_enc, true),
-                    buf("topk_ids", ArgRole::Metadata, QuantEncoding::U32, true),
-                ];
+                let mut params = if self.batch_mode == MoeBatchMode::Csr {
+                    vec![
+                        buf("x", ArgRole::ActivationIn, self.act_enc, true),
+                        buf(
+                            "unique_expert_ids",
+                            ArgRole::Metadata,
+                            QuantEncoding::U32,
+                            true,
+                        ),
+                        buf("csr_offsets", ArgRole::Metadata, QuantEncoding::U32, true),
+                        buf(
+                            "sorted_tok_slot",
+                            ArgRole::Metadata,
+                            QuantEncoding::U32,
+                            true,
+                        ),
+                        buf(
+                            "num_unique_out",
+                            ArgRole::Metadata,
+                            QuantEncoding::U32,
+                            true,
+                        ),
+                    ]
+                } else {
+                    vec![
+                        buf("x", ArgRole::ActivationIn, self.act_enc, true),
+                        buf("topk_ids", ArgRole::Metadata, QuantEncoding::U32, true),
+                    ]
+                };
                 match self.weight_enc {
                     MoeWeightEnc::Nvfp4 | MoeWeightEnc::Mxfp4 => {
                         params.push(buf(
@@ -644,14 +677,43 @@ impl MoeSpec {
                 if self.activation == MoeActivation::ClampedSwiGlu {
                     params.push(scl("swiglu_limit", QuantEncoding::F32));
                 }
+                if self.batch_mode == MoeBatchMode::Csr && self.weight_enc.is_absvq() {
+                    params.push(scl("pre_rotated", QuantEncoding::U32));
+                }
                 params
             }
             MoeOp::ExpertDownCombine => {
-                let mut params = vec![
-                    buf("expert_hidden", ArgRole::ActivationIn, self.act_enc, true),
-                    buf("topk_ids", ArgRole::Metadata, QuantEncoding::U32, true),
-                    buf("topk_weights", ArgRole::Metadata, QuantEncoding::F32, true),
-                ];
+                let mut params = if self.batch_mode == MoeBatchMode::Csr {
+                    vec![
+                        buf("expert_hidden", ArgRole::ActivationIn, self.act_enc, true),
+                        buf("topk_weights", ArgRole::Metadata, QuantEncoding::F32, true),
+                        buf(
+                            "unique_expert_ids",
+                            ArgRole::Metadata,
+                            QuantEncoding::U32,
+                            true,
+                        ),
+                        buf("csr_offsets", ArgRole::Metadata, QuantEncoding::U32, true),
+                        buf(
+                            "sorted_tok_slot",
+                            ArgRole::Metadata,
+                            QuantEncoding::U32,
+                            true,
+                        ),
+                        buf(
+                            "num_unique_out",
+                            ArgRole::Metadata,
+                            QuantEncoding::U32,
+                            true,
+                        ),
+                    ]
+                } else {
+                    vec![
+                        buf("expert_hidden", ArgRole::ActivationIn, self.act_enc, true),
+                        buf("topk_ids", ArgRole::Metadata, QuantEncoding::U32, true),
+                        buf("topk_weights", ArgRole::Metadata, QuantEncoding::F32, true),
+                    ]
+                };
                 match self.weight_enc {
                     MoeWeightEnc::Mxfp4
                     | MoeWeightEnc::Nvfp4
@@ -766,6 +828,9 @@ impl MoeSpec {
                 }
                 if self.weight_enc.is_absvq() {
                     params.push(scl("group_shift", QuantEncoding::U32));
+                    if self.batch_mode == MoeBatchMode::Csr {
+                        params.push(scl("pre_rotated", QuantEncoding::U32));
+                    }
                 }
                 params
             }
@@ -781,6 +846,25 @@ impl MoeSpec {
                 buf("group_counts", ArgRole::Output, QuantEncoding::I32, false),
                 scl("pairs", QuantEncoding::I32),
                 scl("num_experts", QuantEncoding::I32),
+            ],
+            MoeOp::ExpertCsrGroup => vec![
+                buf("topk_ids", ArgRole::Metadata, QuantEncoding::U32, true),
+                buf(
+                    "unique_expert_ids",
+                    ArgRole::Output,
+                    QuantEncoding::U32,
+                    false,
+                ),
+                buf("csr_offsets", ArgRole::Output, QuantEncoding::U32, false),
+                buf(
+                    "sorted_tok_slot",
+                    ArgRole::Output,
+                    QuantEncoding::U32,
+                    false,
+                ),
+                buf("num_unique_out", ArgRole::Output, QuantEncoding::U32, false),
+                scl("total_slots", QuantEncoding::U32),
+                scl("num_experts", QuantEncoding::U32),
             ],
         }
     }
@@ -815,8 +899,16 @@ impl MoeSpec {
                 MoeRouterMode::Softmax256 => 0,
                 MoeRouterMode::GroupTopk => (512 * 2 + 64 * 2 + 8) * 4,
             },
-            MoeOp::ExpertW1Act | MoeOp::ExpertGateUp | MoeOp::ExpertDownCombine => 0,
+            MoeOp::ExpertW1Act | MoeOp::ExpertGateUp => 0,
+            MoeOp::ExpertDownCombine => {
+                if matches!(self.batch_mode, MoeBatchMode::Csr) {
+                    4 * 8 * 4
+                } else {
+                    0
+                }
+            }
             MoeOp::ExpertGroup => (1024 * 2 + 32) * 4,
+            MoeOp::ExpertCsrGroup => (512 * 2 + 16) * 4,
         }
     }
 
@@ -838,6 +930,7 @@ impl MoeSpec {
                 MoeRouterMode::GroupTopk => (256, 1, 512, ReduceScope::Block, 1, 2),
             },
             MoeOp::ExpertGroup => (1024, 1, 1, ReduceScope::Block, 1, 1),
+            MoeOp::ExpertCsrGroup => (256, 1, 512, ReduceScope::Block, 1, 2),
             MoeOp::ExpertW1Act | MoeOp::ExpertGateUp | MoeOp::ExpertDownCombine => {
                 let tk = match self.weight_enc {
                     MoeWeightEnc::Nvfp4 | MoeWeightEnc::Nvfp4Pe => 512,

@@ -19,7 +19,7 @@ use crate::{
     target::TargetSpec,
 };
 
-/// Canonical names of the 18 generic frontier operators added across `stdlib/core/*.lam`.
+/// Canonical names of the 22 generic frontier operators added across `stdlib/core/*.lam`.
 pub const CANONICAL_FRONTIER_KERNEL_NAMES: &[&str] = &[
     "laminar_layernorm_bf16",
     "laminar_add_bias_bf16",
@@ -37,13 +37,19 @@ pub const CANONICAL_FRONTIER_KERNEL_NAMES: &[&str] = &[
     "laminar_gqa_attn_sink_bf16",
     "laminar_rope_interleaved_partial_bf16",
     "laminar_sparse_kv_attn_sink_bf16",
+    "laminar_sparse_kv_attn_sink_nvfp4",
     "laminar_indexer_score_bf16",
     "laminar_gemm_fp8_b32_ue8m0_bf16",
+    "laminar_gemv_int8_rowwise_f32",
+    "laminar_topk_f32_i32",
+    "laminar_quant_pack_nvfp4_b16_bf16",
+    "laminar_quant_nvfp4_to_absvq4d256",
+    "laminar_quant_nvfp4_to_absvq4096",
 ];
 
-/// Canonical names of all 88 model-agnostic declarative kernels in `stdlib/core/mod.lam`.
+/// Canonical names of all 105 model-agnostic declarative kernels in `stdlib/core/mod.lam`.
 pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
-    // Elementwise, norms, residuals, and utilities (20)
+    // Elementwise, norms, residuals, and utilities (25)
     "laminar_rmsnorm_bf16",
     "laminar_post_norm_add_rmsnorm_bf16",
     "laminar_layernorm_bf16",
@@ -61,9 +67,14 @@ pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     "laminar_gated_stream_inject_bf16",
     "laminar_embed_nvfp4_bf16",
     "laminar_argmax_f32",
+    "laminar_topk_f32_i32",
     "laminar_quant_act_nvfp4",
     "laminar_quant_act_fp8_e4m3",
+    "laminar_quant_pack_nvfp4_b16_bf16",
+    "laminar_quant_nvfp4_to_absvq4d256",
+    "laminar_quant_nvfp4_to_absvq4096",
     "laminar_fwht256_bf16_to_f32",
+    "laminar_fwht256_bf16",
     // NVFP4 W4A16 GEMV/GEMM/LM-head (10)
     "laminar_gemv_nvfp4_bf16",
     "laminar_gemv_nvfp4_qkvg_bf16",
@@ -86,11 +97,12 @@ pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     "laminar_gemm_nvfp4_w4a8_prefill_bf16",
     "laminar_gemm_nvfp4_w4a8_prefill_qkvg_bf16",
     "laminar_gemm_nvfp4_w4a8_prefill_gate_up_swiglu_bf16",
-    // Dense BF16 & FP8 Block-32 UE8M0 GEMM (3)
+    // Dense BF16, FP8 Block-32 UE8M0, & INT8 Rowwise GEMM/GEMV (4)
     "laminar_gemm_bf16",
     "laminar_gemm_bf16_small_n",
     "laminar_gemm_fp8_b32_ue8m0_bf16",
-    // Attention & RoPE (15)
+    "laminar_gemv_int8_rowwise_f32",
+    // Attention & RoPE (16)
     "laminar_qk_norm_rope_kv_append_bf16",
     "laminar_qk_norm_rope_kv_append_bf16_batched",
     "laminar_qk_norm_kv_append_nvfp4",
@@ -105,26 +117,37 @@ pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     "laminar_gqa_attn_splitk_reduce",
     "laminar_gqa_attn_sink_bf16",
     "laminar_sparse_kv_attn_sink_bf16",
+    "laminar_sparse_kv_attn_sink_nvfp4",
     "laminar_indexer_score_bf16",
-    // MoE (18)
+    // MoE (28)
     "laminar_moe_router_sigmoid_bias_topk",
     "laminar_moe_router_softmax_topk",
     "laminar_moe_router_group_topk",
+    "laminar_moe_csr_group_u32",
     "laminar_moe_mxfp4_w1_act",
     "laminar_moe_mxfp4_gate_up_swiglu",
     "laminar_moe_mxfp4_w2_combine",
+    "laminar_moe_mxfp4_gate_up_swiglu_csr",
+    "laminar_moe_mxfp4_w2_combine_csr",
     "laminar_moe_nvfp4_w1_act",
     "laminar_moe_nvfp4_w2_combine",
     "laminar_moe_nvfp4_gate_up_swiglu",
     "laminar_moe_nvfp4_pe_gate_up_swiglu",
     "laminar_moe_nvfp4_pe_w2_combine",
+    "laminar_moe_nvfp4_pe_gate_up_swiglu_csr",
+    "laminar_moe_nvfp4_pe_w2_combine_csr",
     "laminar_moe_bf16_gate_up_swiglu",
     "laminar_moe_bf16_down_combine",
     "laminar_moe_bf16_w1_relu2",
     "laminar_moe_nvfp4_w1_relu2",
     "laminar_moe_absvq4d256_gate_up_swiglu",
     "laminar_moe_absvq4d256_w2_combine",
+    "laminar_moe_absvq4d256_gate_up_swiglu_csr",
+    "laminar_moe_absvq4d256_w2_combine_csr",
+    "laminar_moe_absvq4096_gate_up_swiglu",
     "laminar_moe_absvq4096_w2_combine",
+    "laminar_moe_absvq4096_gate_up_swiglu_csr",
+    "laminar_moe_absvq4096_w2_combine_csr",
     // SSM / Linear Attention (5)
     "laminar_mamba2_conv1d_silu",
     "laminar_mamba2_ssd_scan",
@@ -483,43 +506,71 @@ impl CanonicalBundleSpec {
                 selected.insert("laminar_moe_router_group_topk");
                 selected.insert("laminar_moe_router_sigmoid_bias_topk");
                 selected.insert("laminar_moe_router_softmax_topk");
+                selected.insert("laminar_moe_csr_group_u32");
                 selected.insert("laminar_fwht256_bf16_to_f32");
+                selected.insert("laminar_fwht256_bf16");
+                selected.insert("laminar_quant_nvfp4_to_absvq4d256");
+                selected.insert("laminar_quant_nvfp4_to_absvq4096");
                 selected.insert("laminar_moe_absvq4d256_gate_up_swiglu");
                 selected.insert("laminar_moe_absvq4d256_w2_combine");
+                selected.insert("laminar_moe_absvq4d256_gate_up_swiglu_csr");
+                selected.insert("laminar_moe_absvq4d256_w2_combine_csr");
+                selected.insert("laminar_moe_absvq4096_gate_up_swiglu");
                 selected.insert("laminar_moe_absvq4096_w2_combine");
+                selected.insert("laminar_moe_absvq4096_gate_up_swiglu_csr");
+                selected.insert("laminar_moe_absvq4096_w2_combine_csr");
             }
             CanonicalMoeKind::Mxfp4SwiGlu => {
                 selected.insert("laminar_moe_router_group_topk");
                 selected.insert("laminar_moe_router_softmax_topk");
+                selected.insert("laminar_moe_csr_group_u32");
                 selected.insert("laminar_moe_mxfp4_gate_up_swiglu");
                 selected.insert("laminar_moe_mxfp4_w2_combine");
+                selected.insert("laminar_moe_mxfp4_gate_up_swiglu_csr");
+                selected.insert("laminar_moe_mxfp4_w2_combine_csr");
             }
             CanonicalMoeKind::Nvfp4PeSwiGlu => {
                 selected.insert("laminar_moe_router_group_topk");
                 selected.insert("laminar_moe_router_softmax_topk");
+                selected.insert("laminar_moe_csr_group_u32");
                 selected.insert("laminar_moe_nvfp4_pe_gate_up_swiglu");
                 selected.insert("laminar_moe_nvfp4_pe_w2_combine");
+                selected.insert("laminar_moe_nvfp4_pe_gate_up_swiglu_csr");
+                selected.insert("laminar_moe_nvfp4_pe_w2_combine_csr");
             }
             CanonicalMoeKind::All => {
                 selected.insert("laminar_fwht256_bf16_to_f32");
+                selected.insert("laminar_fwht256_bf16");
+                selected.insert("laminar_quant_nvfp4_to_absvq4d256");
+                selected.insert("laminar_quant_nvfp4_to_absvq4096");
                 selected.insert("laminar_moe_router_sigmoid_bias_topk");
                 selected.insert("laminar_moe_router_softmax_topk");
                 selected.insert("laminar_moe_router_group_topk");
+                selected.insert("laminar_moe_csr_group_u32");
                 selected.insert("laminar_moe_mxfp4_w1_act");
                 selected.insert("laminar_moe_mxfp4_gate_up_swiglu");
                 selected.insert("laminar_moe_mxfp4_w2_combine");
+                selected.insert("laminar_moe_mxfp4_gate_up_swiglu_csr");
+                selected.insert("laminar_moe_mxfp4_w2_combine_csr");
                 selected.insert("laminar_moe_nvfp4_w1_act");
                 selected.insert("laminar_moe_nvfp4_w2_combine");
                 selected.insert("laminar_moe_nvfp4_gate_up_swiglu");
                 selected.insert("laminar_moe_nvfp4_pe_gate_up_swiglu");
                 selected.insert("laminar_moe_nvfp4_pe_w2_combine");
+                selected.insert("laminar_moe_nvfp4_pe_gate_up_swiglu_csr");
+                selected.insert("laminar_moe_nvfp4_pe_w2_combine_csr");
                 selected.insert("laminar_moe_bf16_gate_up_swiglu");
                 selected.insert("laminar_moe_bf16_down_combine");
                 selected.insert("laminar_moe_bf16_w1_relu2");
                 selected.insert("laminar_moe_nvfp4_w1_relu2");
                 selected.insert("laminar_moe_absvq4d256_gate_up_swiglu");
                 selected.insert("laminar_moe_absvq4d256_w2_combine");
+                selected.insert("laminar_moe_absvq4d256_gate_up_swiglu_csr");
+                selected.insert("laminar_moe_absvq4d256_w2_combine_csr");
+                selected.insert("laminar_moe_absvq4096_gate_up_swiglu");
                 selected.insert("laminar_moe_absvq4096_w2_combine");
+                selected.insert("laminar_moe_absvq4096_gate_up_swiglu_csr");
+                selected.insert("laminar_moe_absvq4096_w2_combine_csr");
             }
         }
 

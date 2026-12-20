@@ -20,9 +20,9 @@ use anyhow::{Context as _, bail, ensure};
 
 use crate::cpu_pool::RustHybridPool;
 
-/// All 78 canonical kernels natively accelerated by [`RustCpuRuntime`].
+/// All 95 canonical kernels natively accelerated by [`RustCpuRuntime`].
 pub const RUST_CPU_CANONICAL_KERNELS: &[&str] = &[
-    // Norm / Elementwise / Residual / Utility (20)
+    // Norm / Elementwise / Residual / Utility (25)
     "laminar_rmsnorm_bf16",
     "laminar_post_norm_add_rmsnorm_bf16",
     "laminar_layernorm_bf16",
@@ -40,10 +40,15 @@ pub const RUST_CPU_CANONICAL_KERNELS: &[&str] = &[
     "laminar_gated_stream_inject_bf16",
     "laminar_embed_nvfp4_bf16",
     "laminar_argmax_f32",
+    "laminar_topk_f32_i32",
     "laminar_quant_act_nvfp4",
     "laminar_quant_act_fp8_e4m3",
+    "laminar_quant_pack_nvfp4_b16_bf16",
+    "laminar_quant_nvfp4_to_absvq4d256",
+    "laminar_quant_nvfp4_to_absvq4096",
     "laminar_fwht256_bf16_to_f32",
-    // NVFP4 W4A16 GEMV / GEMM / Prefill / LM-Head + Dense BF16 & FP8 B32 GEMM (13)
+    "laminar_fwht256_bf16",
+    // NVFP4 W4A16 GEMV / GEMM / Prefill / LM-Head + Dense BF16, FP8 B32 & INT8 GEMV (14)
     "laminar_gemv_nvfp4_bf16",
     "laminar_gemv_nvfp4_qkvg_bf16",
     "laminar_gemv_nvfp4_gate_up_swiglu_bf16",
@@ -54,10 +59,11 @@ pub const RUST_CPU_CANONICAL_KERNELS: &[&str] = &[
     "laminar_gemm_nvfp4_prefill_qkvg_bf16",
     "laminar_gemm_nvfp4_prefill_gate_up_swiglu_bf16",
     "laminar_lm_head_nvfp4_f32",
+    "laminar_gemv_int8_rowwise_f32",
     "laminar_gemm_bf16",
     "laminar_gemm_bf16_small_n",
     "laminar_gemm_fp8_b32_ue8m0_bf16",
-    // Attention & RoPE (15)
+    // Attention & RoPE (16)
     "laminar_qk_norm_rope_kv_append_bf16",
     "laminar_qk_norm_rope_kv_append_bf16_batched",
     "laminar_qk_norm_kv_append_nvfp4",
@@ -72,26 +78,37 @@ pub const RUST_CPU_CANONICAL_KERNELS: &[&str] = &[
     "laminar_gqa_attn_splitk_reduce",
     "laminar_gqa_attn_sink_bf16",
     "laminar_sparse_kv_attn_sink_bf16",
+    "laminar_sparse_kv_attn_sink_nvfp4",
     "laminar_indexer_score_bf16",
-    // MoE (18)
+    // MoE (28)
     "laminar_moe_router_sigmoid_bias_topk",
     "laminar_moe_router_softmax_topk",
     "laminar_moe_router_group_topk",
+    "laminar_moe_csr_group_u32",
     "laminar_moe_mxfp4_w1_act",
     "laminar_moe_mxfp4_gate_up_swiglu",
     "laminar_moe_mxfp4_w2_combine",
+    "laminar_moe_mxfp4_gate_up_swiglu_csr",
+    "laminar_moe_mxfp4_w2_combine_csr",
     "laminar_moe_nvfp4_w1_act",
     "laminar_moe_nvfp4_w2_combine",
     "laminar_moe_nvfp4_gate_up_swiglu",
     "laminar_moe_nvfp4_pe_gate_up_swiglu",
     "laminar_moe_nvfp4_pe_w2_combine",
+    "laminar_moe_nvfp4_pe_gate_up_swiglu_csr",
+    "laminar_moe_nvfp4_pe_w2_combine_csr",
     "laminar_moe_bf16_gate_up_swiglu",
     "laminar_moe_bf16_down_combine",
     "laminar_moe_bf16_w1_relu2",
     "laminar_moe_nvfp4_w1_relu2",
     "laminar_moe_absvq4d256_gate_up_swiglu",
     "laminar_moe_absvq4d256_w2_combine",
+    "laminar_moe_absvq4d256_gate_up_swiglu_csr",
+    "laminar_moe_absvq4d256_w2_combine_csr",
+    "laminar_moe_absvq4096_gate_up_swiglu",
     "laminar_moe_absvq4096_w2_combine",
+    "laminar_moe_absvq4096_gate_up_swiglu_csr",
+    "laminar_moe_absvq4096_w2_combine_csr",
     // SSM / Linear Attention (5)
     "laminar_mamba2_conv1d_silu",
     "laminar_mamba2_ssd_scan",
@@ -368,6 +385,31 @@ fn write_u32(bytes: &mut [u8], idx: usize, val: u32) {
     bytes[off + 1] = le[1];
     bytes[off + 2] = le[2];
     bytes[off + 3] = le[3];
+}
+
+#[inline]
+fn read_i32(bytes: &[u8], idx: usize) -> i32 {
+    let off = idx * 4;
+    i32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+}
+
+#[inline]
+fn write_i32(bytes: &mut [u8], idx: usize, val: i32) {
+    let off = idx * 4;
+    let le = val.to_le_bytes();
+    bytes[off] = le[0];
+    bytes[off + 1] = le[1];
+    bytes[off + 2] = le[2];
+    bytes[off + 3] = le[3];
+}
+
+#[inline]
+fn write_f16_from_f32(bytes: &mut [u8], idx: usize, val: f32) {
+    let off = idx * 2;
+    let bits = laminar_core::dsl::reference_eval::f64_to_f16(f64::from(val));
+    let le = bits.to_le_bytes();
+    bytes[off] = le[0];
+    bytes[off + 1] = le[1];
 }
 
 #[inline]
@@ -1317,6 +1359,41 @@ impl RustCpuRuntime {
                 Self::k_moe_nvfp4_pe_gate_up_swiglu(bufs, scalars)
             }
             "laminar_moe_nvfp4_pe_w2_combine" => Self::k_moe_nvfp4_pe_w2_combine(bufs, scalars),
+
+            // --- Group 8: Track A/B CSR MoE, AbsVQ-4096 Gate+Up, TopK, NVFP4 Sparse KV, INT8 GEMV & GPU AbsVQ Quantizers (17) ---
+            "laminar_fwht256_bf16" => Self::k_fwht256_bf16(bufs, scalars),
+            "laminar_moe_absvq4096_gate_up_swiglu" => {
+                Self::k_moe_absvq4096_gate_up_swiglu(bufs, scalars)
+            }
+            "laminar_moe_csr_group_u32" => Self::k_moe_csr_group_u32(bufs, scalars),
+            "laminar_moe_nvfp4_pe_gate_up_swiglu_csr" => {
+                Self::k_moe_nvfp4_pe_gate_up_swiglu_csr(bufs, scalars)
+            }
+            "laminar_moe_nvfp4_pe_w2_combine_csr" => {
+                Self::k_moe_nvfp4_pe_w2_combine_csr(bufs, scalars)
+            }
+            "laminar_moe_mxfp4_gate_up_swiglu_csr" => {
+                Self::k_moe_mxfp4_gate_up_swiglu_csr(bufs, scalars)
+            }
+            "laminar_moe_mxfp4_w2_combine_csr" => Self::k_moe_mxfp4_w2_combine_csr(bufs, scalars),
+            "laminar_moe_absvq4d256_gate_up_swiglu_csr" => {
+                Self::k_moe_absvq4d256_gate_up_swiglu_csr(bufs, scalars)
+            }
+            "laminar_moe_absvq4d256_w2_combine_csr" => {
+                Self::k_moe_absvq4d256_w2_combine_csr(bufs, scalars)
+            }
+            "laminar_moe_absvq4096_gate_up_swiglu_csr" => {
+                Self::k_moe_absvq4096_gate_up_swiglu_csr(bufs, scalars)
+            }
+            "laminar_moe_absvq4096_w2_combine_csr" => {
+                Self::k_moe_absvq4096_w2_combine_csr(bufs, scalars)
+            }
+            "laminar_topk_f32_i32" => Self::k_topk_f32_i32(bufs, scalars),
+            "laminar_sparse_kv_attn_sink_nvfp4" => Self::k_sparse_kv_attn_sink_nvfp4(bufs, scalars),
+            "laminar_quant_pack_nvfp4_b16_bf16" => Self::k_quant_pack_nvfp4_b16_bf16(bufs, scalars),
+            "laminar_gemv_int8_rowwise_f32" => Self::k_gemv_int8_rowwise_f32(bufs, scalars),
+            "laminar_quant_nvfp4_to_absvq4d256" => Self::k_quant_nvfp4_to_absvq4d256(bufs, scalars),
+            "laminar_quant_nvfp4_to_absvq4096" => Self::k_quant_nvfp4_to_absvq4096(bufs, scalars),
 
             // --- Group 5: DFlash-2 (7) ---
             "laminar_dflash_qk_norm_rope_kv_append" => {
@@ -6501,6 +6578,1304 @@ impl RustCpuRuntime {
         }
         Ok(())
     }
+
+    // -----------------------------------------------------------------------
+    // Group 8: Track A/B CSR MoE, AbsVQ-4096 Gate+Up, TopK, NVFP4 Sparse KV,
+    //          INT8 Rowwise GEMV, and GPU NVFP4 -> AbsVQ Quantizers (17)
+    // -----------------------------------------------------------------------
+
+    fn k_fwht256_bf16(bufs: &mut [&mut [u8]], scalars: &[RustCpuScalar]) -> anyhow::Result<()> {
+        ensure!(bufs.len() >= 2 && scalars.len() >= 2, "fwht256_bf16 ABI");
+        let rows = scalars[0].as_usize();
+        let k = scalars[1].as_usize();
+        if rows == 0 || k == 0 {
+            return Ok(());
+        }
+        ensure!(
+            k.is_multiple_of(256),
+            "fwht256_bf16 k must be multiple of 256"
+        );
+        let (ins, outs) = bufs.split_at_mut(1);
+        let src: &[u8] = ins[0];
+        let dst: &mut [u8] = outs[0];
+        ensure!(
+            src.len() >= rows * k * 2 && dst.len() >= rows * k * 2,
+            "fwht256_bf16 buffer too small"
+        );
+        let mut buf = [0.0_f32; 256];
+        for r in 0..rows {
+            for ch in 0..(k / 256) {
+                let base = r * k + ch * 256;
+                for (i, slot) in buf.iter_mut().enumerate() {
+                    *slot = read_bf16(src, base + i);
+                }
+                Self::fwht256_in_place_f32(&mut buf);
+                for (i, &val) in buf.iter().enumerate() {
+                    write_bf16(dst, base + i, val);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn dot_absvq4d256_row_f32(
+        rx: &[f32],
+        w_q: &[u8],
+        w_s: &[u8],
+        cb_u8: &[u8],
+        erow: usize,
+        k: usize,
+        group_shift: usize,
+    ) -> f32 {
+        let n_chunks = k / 256;
+        let row_bytes = n_chunks * 96;
+        let row_scales = k >> group_shift;
+        let mut acc = 0.0_f32;
+        for ch in 0..n_chunks {
+            let c0 = ch * 256;
+            let q_ch = &w_q[erow * row_bytes + ch * 96..];
+            for ln in 0..32 {
+                let s_idx = erow * row_scales + ((c0 + ln * 8) >> group_shift);
+                let sc = Self::read_f16_as_f32(w_s, s_idx) * 0.015_625_f32;
+                let i0 = usize::from(q_ch[ln * 2]);
+                let i1 = usize::from(q_ch[ln * 2 + 1]);
+                let sgn = q_ch[64 + ln];
+                let mut sub = 0.0_f32;
+                for j in 0..4 {
+                    let xv0 = rx[c0 + ln * 8 + j];
+                    let xv1 = rx[c0 + ln * 8 + 4 + j];
+                    let c0v = f32::from(cb_u8[i0 * 4 + j]);
+                    let c1v = f32::from(cb_u8[i1 * 4 + j]);
+                    sub = (if ((sgn >> j) & 1) != 0 { -c0v } else { c0v }).mul_add(xv0, sub);
+                    sub = (if ((sgn >> (j + 4)) & 1) != 0 {
+                        -c1v
+                    } else {
+                        c1v
+                    })
+                    .mul_add(xv1, sub);
+                }
+                acc = sub.mul_add(sc, acc);
+            }
+        }
+        acc
+    }
+
+    fn dot_absvq4096_row_f32(
+        rx: &[f32],
+        w_q: &[u8],
+        w_s: &[u8],
+        cb_u8: &[u8],
+        erow: usize,
+        k: usize,
+        group_shift: usize,
+    ) -> f32 {
+        let n_chunks = k / 256;
+        let row_bytes = n_chunks * 80;
+        let row_scales = k >> group_shift;
+        let mut acc = 0.0_f32;
+        for ch in 0..n_chunks {
+            let c0 = ch * 256;
+            let q_ch = &w_q[erow * row_bytes + ch * 80..];
+            for ln in 0..32 {
+                let pair_off = (ln >> 1) * 3;
+                let idx = if (ln & 1) != 0 {
+                    (usize::from(q_ch[pair_off + 1]) >> 4) | (usize::from(q_ch[pair_off + 2]) << 4)
+                } else {
+                    usize::from(q_ch[pair_off]) | ((usize::from(q_ch[pair_off + 1]) & 0x0F) << 8)
+                };
+                let sgn = q_ch[48 + ln];
+                let s_idx = erow * row_scales + ((c0 + ln * 8) >> group_shift);
+                let sc = Self::read_f16_as_f32(w_s, s_idx) * 0.015_625_f32;
+                let mut sub = 0.0_f32;
+                for j in 0..8 {
+                    let xv = rx[c0 + ln * 8 + j];
+                    let cv = f32::from(cb_u8[idx * 8 + j]);
+                    sub = (if ((sgn >> j) & 1) != 0 { -cv } else { cv }).mul_add(xv, sub);
+                }
+                acc = sub.mul_add(sc, acc);
+            }
+        }
+        acc
+    }
+
+    fn k_moe_absvq4096_gate_up_swiglu(
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        ensure!(
+            bufs.len() >= 8 && scalars.len() >= 6,
+            "moe_absvq4096_gate_up_swiglu ABI"
+        );
+        let num_tokens = scalars[0].as_usize();
+        let topk = scalars[1].as_usize();
+        let hidden_dim = scalars[2].as_usize();
+        let inter_dim = scalars[3].as_usize();
+        let group_shift = scalars[4].as_usize();
+        let swiglu_limit = scalars[5].as_f32();
+        if num_tokens == 0 || topk == 0 || hidden_dim == 0 || inter_dim == 0 {
+            return Ok(());
+        }
+        let n_chunks = hidden_dim / 256;
+        let (ins, outs) = bufs.split_at_mut(7);
+        let x: &[u8] = ins[0];
+        let topk_ids: &[u8] = ins[1];
+        let w_gate_q: &[u8] = ins[2];
+        let w_gate_s: &[u8] = ins[3];
+        let w_up_q: &[u8] = ins[4];
+        let w_up_s: &[u8] = ins[5];
+        let cb_u8: &[u8] = ins[6];
+        let expert_hidden: &mut [u8] = outs[0];
+        let mut rx = vec![0.0_f32; hidden_dim];
+        for t in 0..num_tokens {
+            for ch in 0..n_chunks {
+                let mut buf = [0.0_f32; 256];
+                for (i, slot) in buf.iter_mut().enumerate() {
+                    *slot = read_bf16(x, t * hidden_dim + ch * 256 + i);
+                }
+                Self::fwht256_in_place_f32(&mut buf);
+                rx[ch * 256..(ch + 1) * 256].copy_from_slice(&buf);
+            }
+            for s in 0..topk {
+                let ts = t * topk + s;
+                let e = read_u32(topk_ids, ts) as usize;
+                for n in 0..inter_dim {
+                    let erow = e * inter_dim + n;
+                    let g = Self::dot_absvq4096_row_f32(
+                        &rx,
+                        w_gate_q,
+                        w_gate_s,
+                        cb_u8,
+                        erow,
+                        hidden_dim,
+                        group_shift,
+                    );
+                    let u = Self::dot_absvq4096_row_f32(
+                        &rx,
+                        w_up_q,
+                        w_up_s,
+                        cb_u8,
+                        erow,
+                        hidden_dim,
+                        group_shift,
+                    );
+                    write_bf16(
+                        expert_hidden,
+                        ts * inter_dim + n,
+                        Self::apply_clamped_swiglu_f32(g, u, swiglu_limit),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn k_moe_csr_group_u32(
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        ensure!(
+            bufs.len() >= 5 && scalars.len() >= 2,
+            "moe_csr_group_u32 ABI"
+        );
+        let total_slots = scalars[0].as_usize();
+        let num_experts = scalars[1].as_usize();
+        let (ins, outs) = bufs.split_at_mut(1);
+        let (ue_s, r1) = outs.split_at_mut(1);
+        let (off_s, r2) = r1.split_at_mut(1);
+        let (sts_s, nu_s) = r2.split_at_mut(1);
+        let topk_ids: &[u8] = ins[0];
+        let unique_expert_ids: &mut [u8] = ue_s[0];
+        let csr_offsets: &mut [u8] = off_s[0];
+        let sorted_tok_slot: &mut [u8] = sts_s[0];
+        let num_unique_out: &mut [u8] = nu_s[0];
+
+        let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); num_experts];
+        for ts in 0..total_slots {
+            let e = read_u32(topk_ids, ts) as usize;
+            if e < num_experts {
+                buckets[e].push(ts as u32);
+            }
+        }
+        let mut uniq_idx = 0usize;
+        let mut acc = 0u32;
+        for (e, slots) in buckets.iter().enumerate() {
+            if !slots.is_empty() {
+                write_u32(unique_expert_ids, uniq_idx, e as u32);
+                write_u32(csr_offsets, uniq_idx, acc);
+                for &ts in slots {
+                    write_u32(sorted_tok_slot, acc as usize, ts);
+                    acc += 1;
+                }
+                uniq_idx += 1;
+            }
+        }
+        write_u32(csr_offsets, uniq_idx, acc);
+        write_u32(num_unique_out, 0, uniq_idx as u32);
+        Ok(())
+    }
+
+    #[expect(
+        clippy::many_single_char_names,
+        reason = "Matches standard MoE Gate+Up tensor notation (x, e, t, g, u)."
+    )]
+    fn k_moe_nvfp4_pe_gate_up_swiglu_csr(
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        ensure!(
+            bufs.len() >= 12 && scalars.len() >= 5,
+            "moe_nvfp4_pe_gate_up_swiglu_csr ABI"
+        );
+        let num_tokens = scalars[0].as_usize();
+        let topk = scalars[1].as_usize();
+        let hidden_dim = scalars[2].as_usize();
+        let inter_dim = scalars[3].as_usize();
+        let swiglu_limit = scalars[4].as_f32();
+        if num_tokens == 0 || topk == 0 || hidden_dim == 0 || inter_dim == 0 {
+            return Ok(());
+        }
+        let n_blk = hidden_dim / 16;
+        let row_q = hidden_dim / 2;
+        let (ins, outs) = bufs.split_at_mut(11);
+        let x: &[u8] = ins[0];
+        let unique_expert_ids: &[u8] = ins[1];
+        let csr_offsets: &[u8] = ins[2];
+        let sorted_tok_slot: &[u8] = ins[3];
+        let num_unique_out: &[u8] = ins[4];
+        let w_gate_q: &[u8] = ins[5];
+        let w_gate_s: &[u8] = ins[6];
+        let w_gate_gs2: &[u8] = ins[7];
+        let w_up_q: &[u8] = ins[8];
+        let w_up_s: &[u8] = ins[9];
+        let w_up_gs2: &[u8] = ins[10];
+        let expert_hidden: &mut [u8] = outs[0];
+        let num_unique = read_u32(num_unique_out, 0) as usize;
+        let mut x_all = vec![0.0_f32; num_tokens * hidden_dim];
+        for t in 0..num_tokens {
+            decode_bf16_row_to_f32(
+                &x[t * hidden_dim * 2..(t + 1) * hidden_dim * 2],
+                &mut x_all[t * hidden_dim..(t + 1) * hidden_dim],
+            );
+        }
+        for u_idx in 0..num_unique {
+            let e = read_u32(unique_expert_ids, u_idx) as usize;
+            let start = read_u32(csr_offsets, u_idx) as usize;
+            let end = read_u32(csr_offsets, u_idx + 1) as usize;
+            let gs2_g = read_f32(w_gate_gs2, e);
+            let gs2_u = read_f32(w_up_gs2, e);
+            for p in start..end {
+                let ts = read_u32(sorted_tok_slot, p) as usize;
+                let t = ts / topk;
+                let x_row = &x_all[t * hidden_dim..(t + 1) * hidden_dim];
+                for n in 0..inter_dim {
+                    let erow = e * inter_dim + n;
+                    let g = dot_f32_nvfp4_row(
+                        x_row,
+                        &w_gate_q[erow * row_q..(erow + 1) * row_q],
+                        &w_gate_s[erow * n_blk..(erow + 1) * n_blk],
+                    ) * gs2_g;
+                    let u = dot_f32_nvfp4_row(
+                        x_row,
+                        &w_up_q[erow * row_q..(erow + 1) * row_q],
+                        &w_up_s[erow * n_blk..(erow + 1) * n_blk],
+                    ) * gs2_u;
+                    write_bf16(
+                        expert_hidden,
+                        ts * inter_dim + n,
+                        Self::apply_clamped_swiglu_f32(g, u, swiglu_limit),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn k_moe_nvfp4_pe_w2_combine_csr(
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        ensure!(
+            bufs.len() >= 10 && scalars.len() >= 4,
+            "moe_nvfp4_pe_w2_combine_csr ABI"
+        );
+        let num_tokens = scalars[0].as_usize();
+        let topk = scalars[1].as_usize();
+        let latent_dim = scalars[2].as_usize();
+        let hidden_dim = scalars[3].as_usize();
+        if num_tokens == 0 || topk == 0 || latent_dim == 0 || hidden_dim == 0 {
+            return Ok(());
+        }
+        let n_blk = hidden_dim / 16;
+        let row_q = hidden_dim / 2;
+        let (ins, outs) = bufs.split_at_mut(9);
+        let expert_hidden: &[u8] = ins[0];
+        let topk_weights: &[u8] = ins[1];
+        let unique_expert_ids: &[u8] = ins[2];
+        let csr_offsets: &[u8] = ins[3];
+        let sorted_tok_slot: &[u8] = ins[4];
+        let num_unique_out: &[u8] = ins[5];
+        let w2_q: &[u8] = ins[6];
+        let w2_s: &[u8] = ins[7];
+        let w_gs2: &[u8] = ins[8];
+        let latent_out: &mut [u8] = outs[0];
+        let num_unique = read_u32(num_unique_out, 0) as usize;
+        let mut h_all = vec![0.0_f32; num_tokens * topk * hidden_dim];
+        for ts in 0..(num_tokens * topk) {
+            decode_bf16_row_to_f32(
+                &expert_hidden[ts * hidden_dim * 2..(ts + 1) * hidden_dim * 2],
+                &mut h_all[ts * hidden_dim..(ts + 1) * hidden_dim],
+            );
+        }
+        let mut acc_out = vec![0.0_f32; num_tokens * latent_dim];
+        for u_idx in 0..num_unique {
+            let e = read_u32(unique_expert_ids, u_idx) as usize;
+            let gs2 = read_f32(w_gs2, e);
+            let start = read_u32(csr_offsets, u_idx) as usize;
+            let end = read_u32(csr_offsets, u_idx + 1) as usize;
+            for p in start..end {
+                let ts = read_u32(sorted_tok_slot, p) as usize;
+                let t = ts / topk;
+                let wt = read_f32(topk_weights, ts) * gs2;
+                let h_row = &h_all[ts * hidden_dim..(ts + 1) * hidden_dim];
+                for d in 0..latent_dim {
+                    let erow = e * latent_dim + d;
+                    let dot = dot_f32_nvfp4_row(
+                        h_row,
+                        &w2_q[erow * row_q..(erow + 1) * row_q],
+                        &w2_s[erow * n_blk..(erow + 1) * n_blk],
+                    );
+                    acc_out[t * latent_dim + d] = dot.mul_add(wt, acc_out[t * latent_dim + d]);
+                }
+            }
+        }
+        for (i, &val) in acc_out.iter().enumerate() {
+            write_bf16(latent_out, i, val);
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::many_single_char_names,
+        reason = "Matches standard MoE Gate+Up tensor notation (x, e, t, g, u)."
+    )]
+    fn k_moe_mxfp4_gate_up_swiglu_csr(
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        ensure!(
+            bufs.len() >= 10 && scalars.len() >= 5,
+            "moe_mxfp4_gate_up_swiglu_csr ABI"
+        );
+        let num_tokens = scalars[0].as_usize();
+        let topk = scalars[1].as_usize();
+        let hidden_dim = scalars[2].as_usize();
+        let inter_dim = scalars[3].as_usize();
+        let swiglu_limit = scalars[4].as_f32();
+        if num_tokens == 0 || topk == 0 || hidden_dim == 0 || inter_dim == 0 {
+            return Ok(());
+        }
+        let n_blk = hidden_dim / 32;
+        let row_q = hidden_dim / 2;
+        let (ins, outs) = bufs.split_at_mut(9);
+        let x: &[u8] = ins[0];
+        let unique_expert_ids: &[u8] = ins[1];
+        let csr_offsets: &[u8] = ins[2];
+        let sorted_tok_slot: &[u8] = ins[3];
+        let num_unique_out: &[u8] = ins[4];
+        let w_gate_q: &[u8] = ins[5];
+        let w_gate_s: &[u8] = ins[6];
+        let w_up_q: &[u8] = ins[7];
+        let w_up_s: &[u8] = ins[8];
+        let expert_hidden: &mut [u8] = outs[0];
+        let num_unique = read_u32(num_unique_out, 0) as usize;
+        let mut x_all = vec![0.0_f32; num_tokens * hidden_dim];
+        for t in 0..num_tokens {
+            decode_bf16_row_to_f32(
+                &x[t * hidden_dim * 2..(t + 1) * hidden_dim * 2],
+                &mut x_all[t * hidden_dim..(t + 1) * hidden_dim],
+            );
+        }
+        for u_idx in 0..num_unique {
+            let e = read_u32(unique_expert_ids, u_idx) as usize;
+            let start = read_u32(csr_offsets, u_idx) as usize;
+            let end = read_u32(csr_offsets, u_idx + 1) as usize;
+            for p in start..end {
+                let ts = read_u32(sorted_tok_slot, p) as usize;
+                let t = ts / topk;
+                let x_row = &x_all[t * hidden_dim..(t + 1) * hidden_dim];
+                for n in 0..inter_dim {
+                    let erow = e * inter_dim + n;
+                    let g = dot_f32_mxfp4_row(
+                        x_row,
+                        &w_gate_q[erow * row_q..(erow + 1) * row_q],
+                        &w_gate_s[erow * n_blk..(erow + 1) * n_blk],
+                    );
+                    let u = dot_f32_mxfp4_row(
+                        x_row,
+                        &w_up_q[erow * row_q..(erow + 1) * row_q],
+                        &w_up_s[erow * n_blk..(erow + 1) * n_blk],
+                    );
+                    write_bf16(
+                        expert_hidden,
+                        ts * inter_dim + n,
+                        Self::apply_clamped_swiglu_f32(g, u, swiglu_limit),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn k_moe_mxfp4_w2_combine_csr(
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        ensure!(
+            bufs.len() >= 9 && scalars.len() >= 4,
+            "moe_mxfp4_w2_combine_csr ABI"
+        );
+        let num_tokens = scalars[0].as_usize();
+        let topk = scalars[1].as_usize();
+        let latent_dim = scalars[2].as_usize();
+        let hidden_dim = scalars[3].as_usize();
+        if num_tokens == 0 || topk == 0 || latent_dim == 0 || hidden_dim == 0 {
+            return Ok(());
+        }
+        let n_blk = hidden_dim / 32;
+        let row_q = hidden_dim / 2;
+        let (ins, outs) = bufs.split_at_mut(8);
+        let expert_hidden: &[u8] = ins[0];
+        let topk_weights: &[u8] = ins[1];
+        let unique_expert_ids: &[u8] = ins[2];
+        let csr_offsets: &[u8] = ins[3];
+        let sorted_tok_slot: &[u8] = ins[4];
+        let num_unique_out: &[u8] = ins[5];
+        let w2_q: &[u8] = ins[6];
+        let w2_s: &[u8] = ins[7];
+        let latent_out: &mut [u8] = outs[0];
+        let num_unique = read_u32(num_unique_out, 0) as usize;
+        let mut h_all = vec![0.0_f32; num_tokens * topk * hidden_dim];
+        for ts in 0..(num_tokens * topk) {
+            decode_bf16_row_to_f32(
+                &expert_hidden[ts * hidden_dim * 2..(ts + 1) * hidden_dim * 2],
+                &mut h_all[ts * hidden_dim..(ts + 1) * hidden_dim],
+            );
+        }
+        let mut acc_out = vec![0.0_f32; num_tokens * latent_dim];
+        for u_idx in 0..num_unique {
+            let e = read_u32(unique_expert_ids, u_idx) as usize;
+            let start = read_u32(csr_offsets, u_idx) as usize;
+            let end = read_u32(csr_offsets, u_idx + 1) as usize;
+            for p in start..end {
+                let ts = read_u32(sorted_tok_slot, p) as usize;
+                let t = ts / topk;
+                let wt = read_f32(topk_weights, ts);
+                let h_row = &h_all[ts * hidden_dim..(ts + 1) * hidden_dim];
+                for d in 0..latent_dim {
+                    let erow = e * latent_dim + d;
+                    let dot = dot_f32_mxfp4_row(
+                        h_row,
+                        &w2_q[erow * row_q..(erow + 1) * row_q],
+                        &w2_s[erow * n_blk..(erow + 1) * n_blk],
+                    );
+                    acc_out[t * latent_dim + d] = dot.mul_add(wt, acc_out[t * latent_dim + d]);
+                }
+            }
+        }
+        for (i, &val) in acc_out.iter().enumerate() {
+            write_bf16(latent_out, i, val);
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::many_single_char_names,
+        clippy::too_many_lines,
+        reason = "Shared CSR AbsVQ-4D256/8D4096 Gate+Up SwiGLU dispatcher."
+    )]
+    fn k_moe_absvq_gate_up_swiglu_csr_impl(
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+        is_4096: bool,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            bufs.len() >= 11 && scalars.len() >= 7,
+            "moe_absvq_gate_up_swiglu_csr ABI"
+        );
+        let num_tokens = scalars[0].as_usize();
+        let topk = scalars[1].as_usize();
+        let hidden_dim = scalars[2].as_usize();
+        let inter_dim = scalars[3].as_usize();
+        let group_shift = scalars[4].as_usize();
+        let swiglu_limit = scalars[5].as_f32();
+        let pre_rotated = scalars[6].as_u32() != 0;
+        if num_tokens == 0 || topk == 0 || hidden_dim == 0 || inter_dim == 0 {
+            return Ok(());
+        }
+        let n_chunks = hidden_dim / 256;
+        let (ins, outs) = bufs.split_at_mut(10);
+        let x: &[u8] = ins[0];
+        let unique_expert_ids: &[u8] = ins[1];
+        let csr_offsets: &[u8] = ins[2];
+        let sorted_tok_slot: &[u8] = ins[3];
+        let num_unique_out: &[u8] = ins[4];
+        let w_gate_q: &[u8] = ins[5];
+        let w_gate_s: &[u8] = ins[6];
+        let w_up_q: &[u8] = ins[7];
+        let w_up_s: &[u8] = ins[8];
+        let cb_u8: &[u8] = ins[9];
+        let expert_hidden: &mut [u8] = outs[0];
+        let num_unique = read_u32(num_unique_out, 0) as usize;
+        let mut rx_all = vec![0.0_f32; num_tokens * hidden_dim];
+        for t in 0..num_tokens {
+            for ch in 0..n_chunks {
+                let mut buf = [0.0_f32; 256];
+                for (i, slot) in buf.iter_mut().enumerate() {
+                    *slot = read_bf16(x, t * hidden_dim + ch * 256 + i);
+                }
+                if !pre_rotated {
+                    Self::fwht256_in_place_f32(&mut buf);
+                }
+                rx_all[t * hidden_dim + ch * 256..t * hidden_dim + (ch + 1) * 256]
+                    .copy_from_slice(&buf);
+            }
+        }
+        for u_idx in 0..num_unique {
+            let e = read_u32(unique_expert_ids, u_idx) as usize;
+            let start = read_u32(csr_offsets, u_idx) as usize;
+            let end = read_u32(csr_offsets, u_idx + 1) as usize;
+            for p in start..end {
+                let ts = read_u32(sorted_tok_slot, p) as usize;
+                let t = ts / topk;
+                let rx_row = &rx_all[t * hidden_dim..(t + 1) * hidden_dim];
+                for n in 0..inter_dim {
+                    let erow = e * inter_dim + n;
+                    let (g, u) = if is_4096 {
+                        (
+                            Self::dot_absvq4096_row_f32(
+                                rx_row,
+                                w_gate_q,
+                                w_gate_s,
+                                cb_u8,
+                                erow,
+                                hidden_dim,
+                                group_shift,
+                            ),
+                            Self::dot_absvq4096_row_f32(
+                                rx_row,
+                                w_up_q,
+                                w_up_s,
+                                cb_u8,
+                                erow,
+                                hidden_dim,
+                                group_shift,
+                            ),
+                        )
+                    } else {
+                        (
+                            Self::dot_absvq4d256_row_f32(
+                                rx_row,
+                                w_gate_q,
+                                w_gate_s,
+                                cb_u8,
+                                erow,
+                                hidden_dim,
+                                group_shift,
+                            ),
+                            Self::dot_absvq4d256_row_f32(
+                                rx_row,
+                                w_up_q,
+                                w_up_s,
+                                cb_u8,
+                                erow,
+                                hidden_dim,
+                                group_shift,
+                            ),
+                        )
+                    };
+                    write_bf16(
+                        expert_hidden,
+                        ts * inter_dim + n,
+                        Self::apply_clamped_swiglu_f32(g, u, swiglu_limit),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn k_moe_absvq_w2_combine_csr_impl(
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+        is_4096: bool,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            bufs.len() >= 10 && scalars.len() >= 6,
+            "moe_absvq_w2_combine_csr ABI"
+        );
+        let num_tokens = scalars[0].as_usize();
+        let topk = scalars[1].as_usize();
+        let latent_dim = scalars[2].as_usize();
+        let hidden_dim = scalars[3].as_usize();
+        let group_shift = scalars[4].as_usize();
+        let pre_rotated = scalars[5].as_u32() != 0;
+        if num_tokens == 0 || topk == 0 || latent_dim == 0 || hidden_dim == 0 {
+            return Ok(());
+        }
+        let n_chunks = hidden_dim / 256;
+        let (ins, outs) = bufs.split_at_mut(9);
+        let expert_hidden: &[u8] = ins[0];
+        let topk_weights: &[u8] = ins[1];
+        let unique_expert_ids: &[u8] = ins[2];
+        let csr_offsets: &[u8] = ins[3];
+        let sorted_tok_slot: &[u8] = ins[4];
+        let num_unique_out: &[u8] = ins[5];
+        let w2_q: &[u8] = ins[6];
+        let w2_s: &[u8] = ins[7];
+        let cb_u8: &[u8] = ins[8];
+        let latent_out: &mut [u8] = outs[0];
+        let num_unique = read_u32(num_unique_out, 0) as usize;
+        let mut rx_all = vec![0.0_f32; num_tokens * topk * hidden_dim];
+        for ts in 0..(num_tokens * topk) {
+            for ch in 0..n_chunks {
+                let mut buf = [0.0_f32; 256];
+                for (i, slot) in buf.iter_mut().enumerate() {
+                    *slot = read_bf16(expert_hidden, ts * hidden_dim + ch * 256 + i);
+                }
+                if !pre_rotated {
+                    Self::fwht256_in_place_f32(&mut buf);
+                }
+                rx_all[ts * hidden_dim + ch * 256..ts * hidden_dim + (ch + 1) * 256]
+                    .copy_from_slice(&buf);
+            }
+        }
+        let mut acc_out = vec![0.0_f32; num_tokens * latent_dim];
+        for u_idx in 0..num_unique {
+            let e = read_u32(unique_expert_ids, u_idx) as usize;
+            let start = read_u32(csr_offsets, u_idx) as usize;
+            let end = read_u32(csr_offsets, u_idx + 1) as usize;
+            for p in start..end {
+                let ts = read_u32(sorted_tok_slot, p) as usize;
+                let t = ts / topk;
+                let wt = read_f32(topk_weights, ts);
+                let rx_row = &rx_all[ts * hidden_dim..(ts + 1) * hidden_dim];
+                for d in 0..latent_dim {
+                    let erow = e * latent_dim + d;
+                    let dot = if is_4096 {
+                        Self::dot_absvq4096_row_f32(
+                            rx_row,
+                            w2_q,
+                            w2_s,
+                            cb_u8,
+                            erow,
+                            hidden_dim,
+                            group_shift,
+                        )
+                    } else {
+                        Self::dot_absvq4d256_row_f32(
+                            rx_row,
+                            w2_q,
+                            w2_s,
+                            cb_u8,
+                            erow,
+                            hidden_dim,
+                            group_shift,
+                        )
+                    };
+                    acc_out[t * latent_dim + d] = dot.mul_add(wt, acc_out[t * latent_dim + d]);
+                }
+            }
+        }
+        for (i, &val) in acc_out.iter().enumerate() {
+            write_bf16(latent_out, i, val);
+        }
+        Ok(())
+    }
+
+    fn k_moe_absvq4d256_gate_up_swiglu_csr(
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        Self::k_moe_absvq_gate_up_swiglu_csr_impl(bufs, scalars, false)
+    }
+
+    fn k_moe_absvq4d256_w2_combine_csr(
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        Self::k_moe_absvq_w2_combine_csr_impl(bufs, scalars, false)
+    }
+
+    fn k_moe_absvq4096_gate_up_swiglu_csr(
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        Self::k_moe_absvq_gate_up_swiglu_csr_impl(bufs, scalars, true)
+    }
+
+    fn k_moe_absvq4096_w2_combine_csr(
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        Self::k_moe_absvq_w2_combine_csr_impl(bufs, scalars, true)
+    }
+
+    fn k_topk_f32_i32(bufs: &mut [&mut [u8]], scalars: &[RustCpuScalar]) -> anyhow::Result<()> {
+        ensure!(bufs.len() >= 2 && scalars.len() >= 5, "topk_f32_i32 ABI");
+        let n_rows = scalars[0].as_usize();
+        let len = scalars[1].as_usize();
+        let score_stride = scalars[2].as_usize();
+        let top_k = scalars[3].as_usize();
+        let index_offset = scalars[4].as_u32().cast_signed();
+        if n_rows == 0 || top_k == 0 {
+            return Ok(());
+        }
+        let (ins, outs) = bufs.split_at_mut(1);
+        let scores: &[u8] = ins[0];
+        let topk_out: &mut [u8] = outs[0];
+        for r in 0..n_rows {
+            let mut valid: Vec<(f32, usize)> = Vec::with_capacity(len);
+            for i in 0..len {
+                let v = read_f32(scores, r * score_stride + i);
+                if v.is_finite() {
+                    let vn = if v == 0.0_f32 { 0.0_f32 } else { v };
+                    valid.push((vn, i));
+                }
+            }
+            valid.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let take = valid.len().min(top_k);
+            let mut chosen: Vec<i32> = valid[..take]
+                .iter()
+                .map(|&(_, idx)| {
+                    i32::try_from(idx)
+                        .unwrap_or(i32::MAX)
+                        .wrapping_add(index_offset)
+                })
+                .collect();
+            chosen.sort_unstable();
+            for j in 0..top_k {
+                let out_v = if j < chosen.len() { chosen[j] } else { -1 };
+                write_i32(topk_out, r * top_k + j, out_v);
+            }
+        }
+        Ok(())
+    }
+
+    fn k_sparse_kv_attn_sink_nvfp4(
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        ensure!(
+            bufs.len() >= 6 && scalars.len() >= 6,
+            "sparse_kv_attn_sink_nvfp4 ABI"
+        );
+        let n_tokens = scalars[0].as_usize();
+        let n_heads = scalars[1].as_usize();
+        let head_dim = scalars[2].as_usize();
+        let kv_len = scalars[3].as_usize();
+        let max_k = scalars[4].as_usize();
+        let softmax_scale = scalars[5].as_f32();
+        if n_tokens == 0 || n_heads == 0 || head_dim == 0 {
+            return Ok(());
+        }
+        let row_q = head_dim / 2;
+        let row_s = head_dim / 16;
+        let (ins, outs) = bufs.split_at_mut(5);
+        let q: &[u8] = ins[0];
+        let kv_q: &[u8] = ins[1];
+        let kv_s: &[u8] = ins[2];
+        let topk_idxs: &[u8] = ins[3];
+        let attn_sink: &[u8] = ins[4];
+        let out: &mut [u8] = outs[0];
+        let mut q_row = vec![0.0_f32; head_dim];
+        let mut kv_row = vec![0.0_f32; head_dim];
+        let mut acc = vec![0.0_f32; head_dim];
+        for t in 0..n_tokens {
+            for h in 0..n_heads {
+                let q_base = (t * n_heads + h) * head_dim;
+                for (d, slot) in q_row.iter_mut().enumerate().take(head_dim) {
+                    *slot = read_bf16(q, q_base + d);
+                }
+                let mut m = read_f32(attn_sink, h);
+                let mut l = 1.0_f32;
+                acc.fill(0.0_f32);
+                for k_slot in 0..max_k {
+                    let ki = read_i32(topk_idxs, t * max_k + k_slot);
+                    let Ok(kv_idx) = usize::try_from(ki) else {
+                        continue;
+                    };
+                    if kv_idx >= kv_len {
+                        continue;
+                    }
+                    let q_slice = &kv_q[kv_idx * row_q..(kv_idx + 1) * row_q];
+                    let s_slice = &kv_s[kv_idx * row_s..(kv_idx + 1) * row_s];
+                    for b in 0..row_s {
+                        let sc = FP8_E4M3_LUT[usize::from(s_slice[b])];
+                        for j in 0..8 {
+                            let byte = q_slice[b * 8 + j];
+                            kv_row[b * 16 + 2 * j] = E2M1_LUT[usize::from(byte & 0x0F)] * sc;
+                            kv_row[b * 16 + 2 * j + 1] = E2M1_LUT[usize::from(byte >> 4)] * sc;
+                        }
+                    }
+                    let score = dot_f32(&q_row, &kv_row) * softmax_scale;
+                    let m_new = m.max(score);
+                    let alpha = (m - m_new).exp();
+                    let p = (score - m_new).exp();
+                    for d in 0..head_dim {
+                        acc[d] = acc[d] * alpha + p * kv_row[d];
+                    }
+                    l = l * alpha + p;
+                    m = m_new;
+                }
+                let inv_l = 1.0_f32 / l;
+                for (d, &val) in acc.iter().enumerate().take(head_dim) {
+                    write_bf16(out, q_base + d, val * inv_l);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn k_quant_pack_nvfp4_b16_bf16(
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        ensure!(
+            bufs.len() >= 3 && scalars.len() >= 2,
+            "quant_pack_nvfp4_b16_bf16 ABI"
+        );
+        let n_rows = scalars[0].as_usize();
+        let dim = scalars[1].as_usize();
+        if n_rows == 0 || dim == 0 {
+            return Ok(());
+        }
+        ensure!(dim.is_multiple_of(16), "quant_pack_nvfp4_b16 dim % 16 != 0");
+        let n_blk = dim / 16;
+        let (ins, outs) = bufs.split_at_mut(1);
+        let (q_arr, s_arr) = outs.split_at_mut(1);
+        let src: &[u8] = ins[0];
+        let dst_q: &mut [u8] = q_arr[0];
+        let dst_s: &mut [u8] = s_arr[0];
+        let amax_floor = 6.0_f32 / 512.0_f32;
+        for r in 0..n_rows {
+            for b in 0..n_blk {
+                let mut vals = [0.0_f32; 16];
+                let mut amax = amax_floor;
+                for (i, slot) in vals.iter_mut().enumerate() {
+                    let v = read_bf16(src, r * dim + b * 16 + i);
+                    *slot = v;
+                    amax = amax.max(v.abs());
+                }
+                let sc_byte = f32_to_fp8_e4m3(amax / 6.0_f32);
+                let sc = FP8_E4M3_LUT[usize::from(sc_byte)];
+                let inv_sc = if sc > 0.0_f32 { 1.0_f32 / sc } else { 0.0_f32 };
+                dst_s[r * n_blk + b] = sc_byte;
+                for j in 0..8 {
+                    let lo = f32_to_e2m1(vals[2 * j] * inv_sc);
+                    let hi = f32_to_e2m1(vals[2 * j + 1] * inv_sc);
+                    dst_q[r * (dim / 2) + b * 8 + j] = (lo & 0x0F) | ((hi & 0x0F) << 4);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::many_single_char_names,
+        reason = "Matches standard GEMV dimensions (m, n, k) and operands (x, w, y)."
+    )]
+    fn k_gemv_int8_rowwise_f32(
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        ensure!(
+            bufs.len() >= 4 && scalars.len() >= 5,
+            "gemv_int8_rowwise_f32 ABI"
+        );
+        let m = scalars[0].as_usize();
+        let n = scalars[1].as_usize();
+        let k = scalars[2].as_usize();
+        let out_mul = scalars[3].as_f32();
+        let softcap = scalars[4].as_f32();
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        let (ins, outs) = bufs.split_at_mut(3);
+        let x: &[u8] = ins[0];
+        let w_q: &[u8] = ins[1];
+        let w_scale: &[u8] = ins[2];
+        let y: &mut [u8] = outs[0];
+        let mut x_row = vec![0.0_f32; k];
+        for row in 0..m {
+            decode_bf16_row_to_f32(&x[row * k * 2..(row + 1) * k * 2], &mut x_row);
+            for col in 0..n {
+                let sc = read_f32(w_scale, col);
+                let w_row = &w_q[col * k..(col + 1) * k];
+                let mut acc = 0.0_f32;
+                for kk in 0..k {
+                    acc = x_row[kk].mul_add(f32::from(w_row[kk].cast_signed()), acc);
+                }
+                let mut out_v = acc * sc * out_mul;
+                if softcap > 0.0_f32 {
+                    out_v = softcap * (out_v / softcap).tanh();
+                }
+                write_f32(y, row * n + col, out_v);
+            }
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Mirrors GPU NVFP4 -> AbsVQ-4D-256 (H_256 FWHT + GRID=9, CD=2) quantizer bit-for-bit."
+    )]
+    fn k_quant_nvfp4_to_absvq4d256(
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        const GRID9: [f32; 9] = [0.82, 0.88, 0.93, 0.97, 1.00, 1.03, 1.07, 1.13, 1.20];
+        ensure!(
+            bufs.len() >= 6 && scalars.len() >= 4,
+            "quant_nvfp4_to_absvq4d256 ABI"
+        );
+        let rows = scalars[0].as_usize();
+        let k = scalars[1].as_usize();
+        let rows_per_expert = scalars[2].as_usize();
+        let group_shift = scalars[3].as_usize();
+        if rows == 0 || k == 0 {
+            return Ok(());
+        }
+        ensure!(
+            k.is_multiple_of(256),
+            "quant_nvfp4_to_absvq4d256 k % 256 != 0"
+        );
+        let n_chunks = k / 256;
+        let gsize = 1usize << group_shift;
+        let groups_per_chunk = 256 / gsize;
+        let row_q = k / 2;
+        let nv_row_s = k / 16;
+        let row_scales = k >> group_shift;
+        let (ins, outs) = bufs.split_at_mut(4);
+        let (codes_arr, scales_arr) = outs.split_at_mut(1);
+        let w_q: &[u8] = ins[0];
+        let w_s: &[u8] = ins[1];
+        let gs2_per_expert: &[u8] = ins[2];
+        let cb_u8: &[u8] = ins[3];
+        let codes_out: &mut [u8] = codes_arr[0];
+        let scales_out: &mut [u8] = scales_arr[0];
+
+        let mut cb_f = [[0.0_f32; 4]; 256];
+        let mut hn2 = [0.0_f32; 256];
+        for i in 0..256 {
+            let mut n2 = 0.0_f32;
+            for j in 0..4 {
+                let c = f32::from(cb_u8[i * 4 + j]);
+                cb_f[i][j] = c;
+                n2 = c.mul_add(c, n2);
+            }
+            hn2[i] = 0.5_f32 * n2;
+        }
+
+        let mut chunk_v = [0.0_f32; 256];
+        for r in 0..rows {
+            let exp_idx = r.checked_div(rows_per_expert).unwrap_or(0);
+            let gs2 = read_f32(gs2_per_expert, exp_idx);
+            for ch in 0..n_chunks {
+                let c_base = ch * 256;
+                for b in 0..16 {
+                    let b16 = (c_base >> 4) + b;
+                    let nv_sc = FP8_E4M3_LUT[usize::from(w_s[r * nv_row_s + b16])] * gs2;
+                    for j in 0..8 {
+                        let byte = w_q[r * row_q + b16 * 8 + j];
+                        chunk_v[b * 16 + 2 * j] = E2M1_LUT[usize::from(byte & 0x0F)] * nv_sc;
+                        chunk_v[b * 16 + 2 * j + 1] = E2M1_LUT[usize::from(byte >> 4)] * nv_sc;
+                    }
+                }
+                Self::fwht256_in_place_f32(&mut chunk_v);
+                let chunk_id = r * n_chunks + ch;
+                let dst_ch = &mut codes_out[chunk_id * 96..(chunk_id + 1) * 96];
+                for ln in 0..32 {
+                    let mut sgn = 0u8;
+                    for j in 0..8 {
+                        if chunk_v[ln * 8 + j] < 0.0_f32 {
+                            sgn |= 1u8 << j;
+                        }
+                    }
+                    dst_ch[64 + ln] = sgn;
+                }
+                for g in 0..groups_per_chunk {
+                    let g0 = g * gsize;
+                    let mut g_ss = 0.0_f32;
+                    for &v in &chunk_v[g0..g0 + gsize] {
+                        g_ss = v.mul_add(v, g_ss);
+                    }
+                    let rms = (g_ss / (gsize as f32)).sqrt().max(1e-8_f32);
+                    let n_vec = gsize / 4;
+                    let mut best_codes = vec![0u8; n_vec];
+                    let mut cur_codes = vec![0usize; n_vec];
+                    let mut best_s = rms;
+                    let mut best_err = f32::MAX;
+                    for &gm in &GRID9 {
+                        let mut s = rms * gm;
+                        for _ in 0..2 {
+                            let inv_s64 = if s > 1e-12_f32 { 64.0_f32 / s } else { 0.0_f32 };
+                            let mut num = 0.0_f32;
+                            let mut den = 0.0_f32;
+                            for vi in 0..n_vec {
+                                let a0 = chunk_v[g0 + vi * 4].abs();
+                                let a1 = chunk_v[g0 + vi * 4 + 1].abs();
+                                let a2 = chunk_v[g0 + vi * 4 + 2].abs();
+                                let a3 = chunk_v[g0 + vi * 4 + 3].abs();
+                                let u0 = a0 * inv_s64;
+                                let u1 = a1 * inv_s64;
+                                let u2 = a2 * inv_s64;
+                                let u3 = a3 * inv_s64;
+                                let mut bs = f32::NEG_INFINITY;
+                                let mut bi = 0usize;
+                                for idx in 0..256 {
+                                    let sc = u3.mul_add(
+                                        cb_f[idx][3],
+                                        u2.mul_add(
+                                            cb_f[idx][2],
+                                            u1.mul_add(cb_f[idx][1], u0 * cb_f[idx][0]),
+                                        ),
+                                    ) - hn2[idx];
+                                    if sc > bs {
+                                        bs = sc;
+                                        bi = idx;
+                                    }
+                                }
+                                cur_codes[vi] = bi;
+                                let c = cb_f[bi];
+                                num += a0 * c[0] + a1 * c[1] + a2 * c[2] + a3 * c[3];
+                                den += c[0] * c[0] + c[1] * c[1] + c[2] * c[2] + c[3] * c[3];
+                            }
+                            let opt_s = if den > 1e-12_f32 {
+                                (num / den) * 64.0_f32
+                            } else {
+                                rms
+                            };
+                            let h = laminar_core::dsl::reference_eval::f64_to_f16(f64::from(opt_s));
+                            s = laminar_core::dsl::reference_eval::f16_to_f64(h) as f32;
+                        }
+                        let s64 = s * 0.015_625_f32;
+                        let mut err = 0.0_f32;
+                        for (vi, &ci) in cur_codes.iter().enumerate() {
+                            for j in 0..4 {
+                                let d = chunk_v[g0 + vi * 4 + j].abs() - cb_f[ci][j] * s64;
+                                err = d.mul_add(d, err);
+                            }
+                        }
+                        if err < best_err {
+                            best_err = err;
+                            best_s = s;
+                            for (dst, &ci) in best_codes.iter_mut().zip(&cur_codes) {
+                                *dst = ci as u8;
+                            }
+                        }
+                    }
+                    let v0 = g0 / 4;
+                    for (vi, &code) in best_codes.iter().enumerate() {
+                        dst_ch[v0 + vi] = code;
+                    }
+                    write_f16_from_f32(
+                        scales_out,
+                        r * row_scales + ((c_base + g0) >> group_shift),
+                        best_s,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        clippy::many_single_char_names,
+        reason = "Mirrors GPU NVFP4 -> AbsVQ-8D-4096 (H_256 FWHT + GRID=9, CD=2) quantizer bit-for-bit."
+    )]
+    fn k_quant_nvfp4_to_absvq4096(
+        bufs: &mut [&mut [u8]],
+        scalars: &[RustCpuScalar],
+    ) -> anyhow::Result<()> {
+        const GRID9: [f32; 9] = [0.82, 0.88, 0.93, 0.97, 1.00, 1.03, 1.07, 1.13, 1.20];
+        ensure!(
+            bufs.len() >= 6 && scalars.len() >= 4,
+            "quant_nvfp4_to_absvq4096 ABI"
+        );
+        let rows = scalars[0].as_usize();
+        let k = scalars[1].as_usize();
+        let rows_per_expert = scalars[2].as_usize();
+        let group_shift = scalars[3].as_usize();
+        if rows == 0 || k == 0 {
+            return Ok(());
+        }
+        ensure!(
+            k.is_multiple_of(256),
+            "quant_nvfp4_to_absvq4096 k % 256 != 0"
+        );
+        let n_chunks = k / 256;
+        let gsize = 1usize << group_shift;
+        let groups_per_chunk = 256 / gsize;
+        let row_q = k / 2;
+        let nv_row_s = k / 16;
+        let row_scales = k >> group_shift;
+        let (ins, outs) = bufs.split_at_mut(4);
+        let (codes_arr, scales_arr) = outs.split_at_mut(1);
+        let w_q: &[u8] = ins[0];
+        let w_s: &[u8] = ins[1];
+        let gs2_per_expert: &[u8] = ins[2];
+        let cb_u8: &[u8] = ins[3];
+        let codes_out: &mut [u8] = codes_arr[0];
+        let scales_out: &mut [u8] = scales_arr[0];
+
+        let mut cb_f = vec![[0.0_f32; 8]; 4096];
+        let mut hn2 = vec![0.0_f32; 4096];
+        for i in 0..4096 {
+            let mut n2 = 0.0_f32;
+            for j in 0..8 {
+                let c = f32::from(cb_u8[i * 8 + j]);
+                cb_f[i][j] = c;
+                n2 = c.mul_add(c, n2);
+            }
+            hn2[i] = 0.5_f32 * n2;
+        }
+
+        let mut chunk_v = [0.0_f32; 256];
+        let mut chunk_codes = [0u16; 32];
+        for r in 0..rows {
+            let exp_idx = r.checked_div(rows_per_expert).unwrap_or(0);
+            let gs2 = read_f32(gs2_per_expert, exp_idx);
+            for ch in 0..n_chunks {
+                let c_base = ch * 256;
+                for b in 0..16 {
+                    let b16 = (c_base >> 4) + b;
+                    let nv_sc = FP8_E4M3_LUT[usize::from(w_s[r * nv_row_s + b16])] * gs2;
+                    for j in 0..8 {
+                        let byte = w_q[r * row_q + b16 * 8 + j];
+                        chunk_v[b * 16 + 2 * j] = E2M1_LUT[usize::from(byte & 0x0F)] * nv_sc;
+                        chunk_v[b * 16 + 2 * j + 1] = E2M1_LUT[usize::from(byte >> 4)] * nv_sc;
+                    }
+                }
+                Self::fwht256_in_place_f32(&mut chunk_v);
+                let chunk_id = r * n_chunks + ch;
+                let dst_ch = &mut codes_out[chunk_id * 80..(chunk_id + 1) * 80];
+                for ln in 0..32 {
+                    let mut sgn = 0u8;
+                    for j in 0..8 {
+                        if chunk_v[ln * 8 + j] < 0.0_f32 {
+                            sgn |= 1u8 << j;
+                        }
+                    }
+                    dst_ch[48 + ln] = sgn;
+                }
+                for g in 0..groups_per_chunk {
+                    let g0 = g * gsize;
+                    let mut g_ss = 0.0_f32;
+                    for &v in &chunk_v[g0..g0 + gsize] {
+                        g_ss = v.mul_add(v, g_ss);
+                    }
+                    let rms = (g_ss / (gsize as f32)).sqrt().max(1e-8_f32);
+                    let n_vec = gsize / 8;
+                    let mut best_codes = vec![0u16; n_vec];
+                    let mut cur_codes = vec![0usize; n_vec];
+                    let mut best_s = rms;
+                    let mut best_err = f32::MAX;
+                    for &gm in &GRID9 {
+                        let mut s = rms * gm;
+                        for _ in 0..2 {
+                            let inv_s64 = if s > 1e-12_f32 { 64.0_f32 / s } else { 0.0_f32 };
+                            let mut num = 0.0_f32;
+                            let mut den = 0.0_f32;
+                            for vi in 0..n_vec {
+                                let mut a = [0.0_f32; 8];
+                                let mut u = [0.0_f32; 8];
+                                for j in 0..8 {
+                                    a[j] = chunk_v[g0 + vi * 8 + j].abs();
+                                    u[j] = a[j] * inv_s64;
+                                }
+                                let mut bs = f32::NEG_INFINITY;
+                                let mut bi = 0usize;
+                                for idx in 0..4096 {
+                                    let c = cb_f[idx];
+                                    let dot = u[7].mul_add(
+                                        c[7],
+                                        u[6].mul_add(
+                                            c[6],
+                                            u[5].mul_add(
+                                                c[5],
+                                                u[4].mul_add(
+                                                    c[4],
+                                                    u[3].mul_add(
+                                                        c[3],
+                                                        u[2].mul_add(
+                                                            c[2],
+                                                            u[1].mul_add(c[1], u[0] * c[0]),
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                    );
+                                    let sc = dot - hn2[idx];
+                                    if sc > bs {
+                                        bs = sc;
+                                        bi = idx;
+                                    }
+                                }
+                                cur_codes[vi] = bi;
+                                let c = cb_f[bi];
+                                for j in 0..8 {
+                                    num = a[j].mul_add(c[j], num);
+                                    den = c[j].mul_add(c[j], den);
+                                }
+                            }
+                            let opt_s = if den > 1e-12_f32 {
+                                (num / den) * 64.0_f32
+                            } else {
+                                rms
+                            };
+                            let h = laminar_core::dsl::reference_eval::f64_to_f16(f64::from(opt_s));
+                            s = laminar_core::dsl::reference_eval::f16_to_f64(h) as f32;
+                        }
+                        let s64 = s * 0.015_625_f32;
+                        let mut err = 0.0_f32;
+                        for (vi, &ci) in cur_codes.iter().enumerate() {
+                            for j in 0..8 {
+                                let d = chunk_v[g0 + vi * 8 + j].abs() - cb_f[ci][j] * s64;
+                                err = d.mul_add(d, err);
+                            }
+                        }
+                        if err < best_err {
+                            best_err = err;
+                            best_s = s;
+                            for (dst, &ci) in best_codes.iter_mut().zip(&cur_codes) {
+                                *dst = ci as u16;
+                            }
+                        }
+                    }
+                    let v0 = g0 / 8;
+                    for (vi, &code) in best_codes.iter().enumerate() {
+                        chunk_codes[v0 + vi] = code;
+                    }
+                    write_f16_from_f32(
+                        scales_out,
+                        r * row_scales + ((c_base + g0) >> group_shift),
+                        best_s,
+                    );
+                }
+                for pair in 0..16 {
+                    let a = chunk_codes[pair * 2];
+                    let b = chunk_codes[pair * 2 + 1];
+                    let po = pair * 3;
+                    dst_ch[po] = (a & 0xFF) as u8;
+                    dst_ch[po + 1] = (((a >> 8) & 0x0F) | ((b & 0x0F) << 4)) as u8;
+                    dst_ch[po + 2] = ((b >> 4) & 0xFF) as u8;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6853,13 +8228,13 @@ mod tests {
     }
 
     #[test]
-    fn supported_kernels_list_has_78_unique_symbols() {
+    fn supported_kernels_list_has_95_unique_symbols() {
         use std::collections::BTreeSet;
         let set: BTreeSet<&str> = RustCpuRuntime::supported_kernels()
             .iter()
             .copied()
             .collect();
-        assert_eq!(set.len(), 78);
-        assert_eq!(RustCpuRuntime::supported_kernels().len(), 78);
+        assert_eq!(set.len(), 95);
+        assert_eq!(RustCpuRuntime::supported_kernels().len(), 95);
     }
 }

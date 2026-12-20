@@ -98,7 +98,8 @@ pub fn emit_utility_desc_cuda(
         | UtilityOp::MhcPre
         | UtilityOp::MhcPost
         | UtilityOp::GatedStreamInject
-        | UtilityOp::GemmFp8B32Ue8m0 => unreachable!("lowered by BlockIr"),
+        | UtilityOp::GemmFp8B32Ue8m0
+        | UtilityOp::QuantPackNvfp4B16 => unreachable!("lowered by BlockIr"),
         UtilityOp::QuantActInt8 => {
             let _ = writeln!(
                 out,
@@ -743,6 +744,534 @@ pub fn emit_utility_desc_cuda(
                  }}"
             );
             [8, 1, 1]
+        }
+        UtilityOp::TopkF32I32 => {
+            let _ = writeln!(
+                out,
+                "\n// Composable Utility IR (zero-host-sync GPU top-K selection, K <= 512, sorted ascending by index)\n\
+                 extern \"C\" __global__ {attrs} void {sym}(\n\
+                     {sig}\n\
+                 ) {{\n\
+                     const uint32_t row = blockIdx.x;\n\
+                     const uint32_t tid = threadIdx.x;\n\
+                     if (row >= n_rows || top_k == 0u) return;\n\
+                     const uint32_t k_cap = (top_k <= 512u) ? top_k : 512u;\n\
+                     const float* row_scores = scores + static_cast<uint64_t>(row) * static_cast<uint64_t>(score_stride);\n\
+                     int* row_out = topk_out + static_cast<uint64_t>(row) * static_cast<uint64_t>(top_k);\n\
+                     __shared__ uint32_t s_hist[2048];\n\
+                     __shared__ uint32_t s_cand_id[512];\n\
+                     __shared__ uint32_t s_tie_cnt[256];\n\
+                     __shared__ uint32_t s_meta[16];\n\
+                     for (uint32_t i = tid; i < 2048u; i += 256u) s_hist[i] = 0u;\n\
+                     if (tid < 16u) s_meta[tid] = 0u;\n\
+                     __syncthreads();\n\
+                     uint32_t local_valid = 0u;\n\
+                     for (uint32_t i = tid; i < len; i += 256u) {{\n\
+                         float v = row_scores[i];\n\
+                         if (isfinite(v)) {{\n\
+                             if (v == 0.0f) v = 0.0f;\n\
+                             local_valid += 1u;\n\
+                             const uint32_t key = siphon_dsl::float_to_ordered_u32(v);\n\
+                             atomicAdd(&s_hist[key >> 21u], 1u);\n\
+                         }}\n\
+                     }}\n\
+                     s_tie_cnt[tid] = local_valid;\n\
+                     __syncthreads();\n\
+                     if (tid == 0u) {{\n\
+                         uint32_t tot_v = 0u;\n\
+                         for (uint32_t i = 0u; i < 256u; ++i) tot_v += s_tie_cnt[i];\n\
+                         s_meta[12] = tot_v;\n\
+                     }}\n\
+                     __syncthreads();\n\
+                     const uint32_t valid_count = s_meta[12];\n\
+                     if (valid_count == 0u) {{\n\
+                         for (uint32_t j = tid; j < top_k; j += 256u) row_out[j] = -1;\n\
+                         return;\n\
+                     }}\n\
+                     s_cand_id[tid] = 0xffffffffu;\n\
+                     s_cand_id[tid + 256u] = 0xffffffffu;\n\
+                     __syncthreads();\n\
+                     uint32_t keep = (valid_count < k_cap) ? valid_count : k_cap;\n\
+                     if (valid_count <= k_cap) {{\n\
+                         for (uint32_t i = tid; i < len; i += 256u) {{\n\
+                             const float v = row_scores[i];\n\
+                             if (isfinite(v)) {{\n\
+                                 const uint32_t pos = atomicAdd(&s_meta[3], 1u);\n\
+                                 if (pos < 512u) s_cand_id[pos] = i;\n\
+                             }}\n\
+                         }}\n\
+                         __syncthreads();\n\
+                     }} else {{\n\
+                         if (tid == 0u) {{\n\
+                             uint32_t cum = 0u, b1 = 0u;\n\
+                             for (int b = 2047; b >= 0; --b) {{\n\
+                                 const uint32_t c = s_hist[b];\n\
+                                 if (cum + c >= k_cap) {{ b1 = static_cast<uint32_t>(b); break; }}\n\
+                                 cum += c;\n\
+                             }}\n\
+                             s_meta[0] = b1;\n\
+                             s_meta[1] = cum;\n\
+                         }}\n\
+                         __syncthreads();\n\
+                         const uint32_t b1 = s_meta[0];\n\
+                         for (uint32_t i = tid; i < 2048u; i += 256u) s_hist[i] = 0u;\n\
+                         __syncthreads();\n\
+                         for (uint32_t i = tid; i < len; i += 256u) {{\n\
+                             float v = row_scores[i];\n\
+                             if (isfinite(v)) {{\n\
+                                 if (v == 0.0f) v = 0.0f;\n\
+                                 const uint32_t key = siphon_dsl::float_to_ordered_u32(v);\n\
+                                 if ((key >> 21u) == b1) atomicAdd(&s_hist[(key >> 10u) & 2047u], 1u);\n\
+                             }}\n\
+                         }}\n\
+                         __syncthreads();\n\
+                         if (tid == 0u) {{\n\
+                             uint32_t cum = s_meta[1], b2 = 0u;\n\
+                             for (int b = 2047; b >= 0; --b) {{\n\
+                                 const uint32_t c = s_hist[b];\n\
+                                 if (cum + c >= k_cap) {{ b2 = static_cast<uint32_t>(b); break; }}\n\
+                                 cum += c;\n\
+                             }}\n\
+                             s_meta[5] = (b1 << 11u) | b2;\n\
+                             s_meta[6] = cum;\n\
+                         }}\n\
+                         __syncthreads();\n\
+                         const uint32_t p2 = s_meta[5];\n\
+                         for (uint32_t i = tid; i < 1024u; i += 256u) s_hist[i] = 0u;\n\
+                         __syncthreads();\n\
+                         for (uint32_t i = tid; i < len; i += 256u) {{\n\
+                             float v = row_scores[i];\n\
+                             if (isfinite(v)) {{\n\
+                                 if (v == 0.0f) v = 0.0f;\n\
+                                 const uint32_t key = siphon_dsl::float_to_ordered_u32(v);\n\
+                                 if ((key >> 10u) == p2) atomicAdd(&s_hist[key & 1023u], 1u);\n\
+                             }}\n\
+                         }}\n\
+                         __syncthreads();\n\
+                         if (tid == 0u) {{\n\
+                             uint32_t cum = s_meta[6], b3 = 0u;\n\
+                             for (int b = 1023; b >= 0; --b) {{\n\
+                                 const uint32_t c = s_hist[b];\n\
+                                 if (cum + c >= k_cap) {{ b3 = static_cast<uint32_t>(b); break; }}\n\
+                                 cum += c;\n\
+                             }}\n\
+                             s_meta[8] = (p2 << 10u) | b3;\n\
+                             s_meta[9] = cum;\n\
+                             s_meta[3] = 0u;\n\
+                         }}\n\
+                         __syncthreads();\n\
+                         const uint32_t kth_key = s_meta[8];\n\
+                         const uint32_t strict_above = s_meta[9];\n\
+                         const uint32_t tie_need = k_cap - strict_above;\n\
+                         const uint32_t chunk = (len + 255u) >> 8u;\n\
+                         const uint32_t lo = tid * chunk;\n\
+                         const uint32_t hi = (lo + chunk < len) ? (lo + chunk) : len;\n\
+                         uint32_t local_ties = 0u;\n\
+                         for (uint32_t i = lo; i < hi; ++i) {{\n\
+                             float v = row_scores[i];\n\
+                             if (isfinite(v)) {{\n\
+                                 if (v == 0.0f) v = 0.0f;\n\
+                                 const uint32_t key = siphon_dsl::float_to_ordered_u32(v);\n\
+                                 if (key > kth_key) {{\n\
+                                     const uint32_t pos = atomicAdd(&s_meta[3], 1u);\n\
+                                     if (pos < strict_above) s_cand_id[pos] = i;\n\
+                                 }} else if (key == kth_key) {{\n\
+                                     local_ties += 1u;\n\
+                                 }}\n\
+                             }}\n\
+                         }}\n\
+                         s_tie_cnt[tid] = local_ties;\n\
+                         __syncthreads();\n\
+                         if (tid == 0u) {{\n\
+                             uint32_t pref = 0u;\n\
+                             #pragma unroll 1\n\
+                             for (uint32_t i = 0u; i < 256u; ++i) {{\n\
+                                 const uint32_t c = s_tie_cnt[i];\n\
+                                 s_hist[i] = pref;\n\
+                                 pref += c;\n\
+                             }}\n\
+                         }}\n\
+                         __syncthreads();\n\
+                         uint32_t tie_off = s_hist[tid];\n\
+                         if (local_ties > 0u && tie_off < tie_need) {{\n\
+                             for (uint32_t i = lo; i < hi && tie_off < tie_need; ++i) {{\n\
+                                 float v = row_scores[i];\n\
+                                 if (isfinite(v)) {{\n\
+                                     if (v == 0.0f) v = 0.0f;\n\
+                                     if (siphon_dsl::float_to_ordered_u32(v) == kth_key) {{\n\
+                                         s_cand_id[strict_above + tie_off] = i;\n\
+                                         tie_off += 1u;\n\
+                                     }}\n\
+                                 }}\n\
+                             }}\n\
+                         }}\n\
+                         __syncthreads();\n\
+                     }}\n\
+                     for (uint32_t ks = 2u; ks <= 512u; ks <<= 1u) {{\n\
+                         for (uint32_t js = ks >> 1u; js > 0u; js >>= 1u) {{\n\
+                             for (uint32_t idx = tid; idx < 512u; idx += 256u) {{\n\
+                                 const uint32_t ixj = idx ^ js;\n\
+                                 if (ixj > idx) {{\n\
+                                     const uint32_t a = s_cand_id[idx];\n\
+                                     const uint32_t b = s_cand_id[ixj];\n\
+                                     const bool asc = ((idx & ks) == 0u);\n\
+                                     if ((asc && a > b) || (!asc && a < b)) {{\n\
+                                         s_cand_id[idx] = b;\n\
+                                         s_cand_id[ixj] = a;\n\
+                                     }}\n\
+                                 }}\n\
+                             }}\n\
+                             __syncthreads();\n\
+                         }}\n\
+                     }}\n\
+                     for (uint32_t j = tid; j < top_k; j += 256u) {{\n\
+                         row_out[j] = (j < keep) ? (static_cast<int>(s_cand_id[j]) + index_offset) : -1;\n\
+                     }}\n\
+                 }}"
+            );
+            [1, 1, 1]
+        }
+        UtilityOp::GemvInt8RowwiseF32 => {
+            let _ = writeln!(
+                out,
+                "\n// Composable Utility IR (row-wise symmetric INT8 weight x BF16 activations -> FP32 logits, multi-token weight reuse)\n\
+                 extern \"C\" __global__ {attrs} void {sym}(\n\
+                     {sig}\n\
+                 ) {{\n\
+                     const uint32_t warp_id = threadIdx.x >> 5u;\n\
+                     const uint32_t lane = threadIdx.x & 31u;\n\
+                     const uint32_t out_n = blockIdx.x * 4u + warp_id;\n\
+                     const uint32_t t_base = blockIdx.y * 4u;\n\
+                     if (out_n >= n || t_base >= m) return;\n\
+                     const uint32_t tc = (m - t_base < 4u) ? (m - t_base) : 4u;\n\
+                     const int8_t* w_row = w_q + static_cast<uint64_t>(out_n) * static_cast<uint64_t>(k);\n\
+                     const __nv_bfloat16* x0 = x + static_cast<uint64_t>(t_base) * static_cast<uint64_t>(k);\n\
+                     const __nv_bfloat16* x1 = (tc >= 2u) ? (x0 + k) : x0;\n\
+                     const __nv_bfloat16* x2 = (tc >= 3u) ? (x1 + k) : x0;\n\
+                     const __nv_bfloat16* x3 = (tc >= 4u) ? (x2 + k) : x0;\n\
+                     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;\n\
+                     if ((k & 15u) == 0u) {{\n\
+                         const uint32_t n_vec = k >> 4u;\n\
+                         auto dot16_i8_bf16 = [](uint4 wv, const __nv_bfloat16* xp) -> float {{\n\
+                             const uint4 a0 = *reinterpret_cast<const uint4*>(xp);\n\
+                             const uint4 a1 = *reinterpret_cast<const uint4*>(xp + 8u);\n\
+                             float s = 0.0f;\n\
+                             s = fmaf(static_cast<float>(static_cast<int8_t>(wv.x & 0xffu)), siphon_dsl::bf16_lo(a0.x), s);\n\
+                             s = fmaf(static_cast<float>(static_cast<int8_t>((wv.x >> 8u) & 0xffu)), siphon_dsl::bf16_hi(a0.x), s);\n\
+                             s = fmaf(static_cast<float>(static_cast<int8_t>((wv.x >> 16u) & 0xffu)), siphon_dsl::bf16_lo(a0.y), s);\n\
+                             s = fmaf(static_cast<float>(static_cast<int8_t>(wv.x >> 24u)), siphon_dsl::bf16_hi(a0.y), s);\n\
+                             s = fmaf(static_cast<float>(static_cast<int8_t>(wv.y & 0xffu)), siphon_dsl::bf16_lo(a0.z), s);\n\
+                             s = fmaf(static_cast<float>(static_cast<int8_t>((wv.y >> 8u) & 0xffu)), siphon_dsl::bf16_hi(a0.z), s);\n\
+                             s = fmaf(static_cast<float>(static_cast<int8_t>((wv.y >> 16u) & 0xffu)), siphon_dsl::bf16_lo(a0.w), s);\n\
+                             s = fmaf(static_cast<float>(static_cast<int8_t>(wv.y >> 24u)), siphon_dsl::bf16_hi(a0.w), s);\n\
+                             s = fmaf(static_cast<float>(static_cast<int8_t>(wv.z & 0xffu)), siphon_dsl::bf16_lo(a1.x), s);\n\
+                             s = fmaf(static_cast<float>(static_cast<int8_t>((wv.z >> 8u) & 0xffu)), siphon_dsl::bf16_hi(a1.x), s);\n\
+                             s = fmaf(static_cast<float>(static_cast<int8_t>((wv.z >> 16u) & 0xffu)), siphon_dsl::bf16_lo(a1.y), s);\n\
+                             s = fmaf(static_cast<float>(static_cast<int8_t>(wv.z >> 24u)), siphon_dsl::bf16_hi(a1.y), s);\n\
+                             s = fmaf(static_cast<float>(static_cast<int8_t>(wv.w & 0xffu)), siphon_dsl::bf16_lo(a1.z), s);\n\
+                             s = fmaf(static_cast<float>(static_cast<int8_t>((wv.w >> 8u) & 0xffu)), siphon_dsl::bf16_hi(a1.z), s);\n\
+                             s = fmaf(static_cast<float>(static_cast<int8_t>((wv.w >> 16u) & 0xffu)), siphon_dsl::bf16_lo(a1.w), s);\n\
+                             s = fmaf(static_cast<float>(static_cast<int8_t>(wv.w >> 24u)), siphon_dsl::bf16_hi(a1.w), s);\n\
+                             return s;\n\
+                         }};\n\
+                         if (tc == 1u) {{\n\
+                             for (uint32_t v = lane; v < n_vec; v += 32u) {{\n\
+                                 uint4 wv;\n\
+                                 asm volatile(\"ld.global.nc.L1::no_allocate.v4.u32 {{%0, %1, %2, %3}}, [%4];\"\n\
+                                              : \"=r\"(wv.x), \"=r\"(wv.y), \"=r\"(wv.z), \"=r\"(wv.w)\n\
+                                              : \"l\"(w_row + (static_cast<uint64_t>(v) << 4u)));\n\
+                                 acc0 += dot16_i8_bf16(wv, x0 + (static_cast<uint64_t>(v) << 4u));\n\
+                             }}\n\
+                         }} else {{\n\
+                             for (uint32_t v = lane; v < n_vec; v += 32u) {{\n\
+                                 uint4 wv;\n\
+                                 asm volatile(\"ld.global.nc.L1::no_allocate.v4.u32 {{%0, %1, %2, %3}}, [%4];\"\n\
+                                              : \"=r\"(wv.x), \"=r\"(wv.y), \"=r\"(wv.z), \"=r\"(wv.w)\n\
+                                              : \"l\"(w_row + (static_cast<uint64_t>(v) << 4u)));\n\
+                                 const uint64_t off = static_cast<uint64_t>(v) << 4u;\n\
+                                 acc0 += dot16_i8_bf16(wv, x0 + off);\n\
+                                 acc1 += dot16_i8_bf16(wv, x1 + off);\n\
+                                 if (tc >= 3u) acc2 += dot16_i8_bf16(wv, x2 + off);\n\
+                                 if (tc >= 4u) acc3 += dot16_i8_bf16(wv, x3 + off);\n\
+                             }}\n\
+                         }}\n\
+                     }} else {{\n\
+                         for (uint32_t c = lane; c < k; c += 32u) {{\n\
+                             const float wf = static_cast<float>(w_row[c]);\n\
+                             acc0 = fmaf(wf, __bfloat162float(x0[c]), acc0);\n\
+                             if (tc >= 2u) acc1 = fmaf(wf, __bfloat162float(x1[c]), acc1);\n\
+                             if (tc >= 3u) acc2 = fmaf(wf, __bfloat162float(x2[c]), acc2);\n\
+                             if (tc >= 4u) acc3 = fmaf(wf, __bfloat162float(x3[c]), acc3);\n\
+                         }}\n\
+                     }}\n\
+                     const float sc = w_scale[out_n] * out_mul;\n\
+                     acc0 = siphon_dsl::warp_sum_f32(acc0) * sc;\n\
+                     if (tc >= 2u) acc1 = siphon_dsl::warp_sum_f32(acc1) * sc;\n\
+                     if (tc >= 3u) acc2 = siphon_dsl::warp_sum_f32(acc2) * sc;\n\
+                     if (tc >= 4u) acc3 = siphon_dsl::warp_sum_f32(acc3) * sc;\n\
+                     if (lane == 0u) {{\n\
+                         if (softcap > 0.0f) {{\n\
+                             const float inv_sc = 1.0f / softcap;\n\
+                             acc0 = softcap * siphon_dsl::fast_tanh_f32(acc0 * inv_sc);\n\
+                             if (tc >= 2u) acc1 = softcap * siphon_dsl::fast_tanh_f32(acc1 * inv_sc);\n\
+                             if (tc >= 3u) acc2 = softcap * siphon_dsl::fast_tanh_f32(acc2 * inv_sc);\n\
+                             if (tc >= 4u) acc3 = softcap * siphon_dsl::fast_tanh_f32(acc3 * inv_sc);\n\
+                         }}\n\
+                         y[static_cast<uint64_t>(t_base) * static_cast<uint64_t>(n) + out_n] = acc0;\n\
+                         if (tc >= 2u) y[static_cast<uint64_t>(t_base + 1u) * static_cast<uint64_t>(n) + out_n] = acc1;\n\
+                         if (tc >= 3u) y[static_cast<uint64_t>(t_base + 2u) * static_cast<uint64_t>(n) + out_n] = acc2;\n\
+                         if (tc >= 4u) y[static_cast<uint64_t>(t_base + 3u) * static_cast<uint64_t>(n) + out_n] = acc3;\n\
+                     }}\n\
+                 }}"
+            );
+            [1, 1, 1]
+        }
+        UtilityOp::QuantNvfp4ToAbsvq4d256 => {
+            let _ = writeln!(
+                out,
+                "\n// Composable Utility IR (GPU NVFP4 -> AbsVQ-4D-256 quantizer: H_256 FWHT + GRID=9, CD=2)\n\
+                 extern \"C\" __global__ {attrs} void {sym}(\n\
+                     {sig}\n\
+                 ) {{\n\
+                     __shared__ float s_cb[256][4];\n\
+                     __shared__ float s_hn2[256];\n\
+                     const uint32_t tid = threadIdx.x;\n\
+                     for (uint32_t i = tid; i < 256u; i += 128u) {{\n\
+                         const uint32_t raw = *reinterpret_cast<const uint32_t*>(cb_u8 + i * 4u);\n\
+                         const float c0 = static_cast<float>(raw & 0xffu);\n\
+                         const float c1 = static_cast<float>((raw >> 8u) & 0xffu);\n\
+                         const float c2 = static_cast<float>((raw >> 16u) & 0xffu);\n\
+                         const float c3 = static_cast<float>(raw >> 24u);\n\
+                         s_cb[i][0] = c0; s_cb[i][1] = c1; s_cb[i][2] = c2; s_cb[i][3] = c3;\n\
+                         s_hn2[i] = 0.5f * (c0 * c0 + c1 * c1 + c2 * c2 + c3 * c3);\n\
+                     }}\n\
+                     __syncthreads();\n\
+                     const uint32_t warp_id = tid >> 5u;\n\
+                     const uint32_t lane = tid & 31u;\n\
+                     const uint32_t n_chunks_row = k >> 8u;\n\
+                     const uint64_t total_chunks = static_cast<uint64_t>(rows) * static_cast<uint64_t>(n_chunks_row);\n\
+                     const uint64_t chunk_id = static_cast<uint64_t>(blockIdx.x) * 4ull + warp_id;\n\
+                     if (chunk_id >= total_chunks || n_chunks_row == 0u) return;\n\
+                     const uint32_t row = static_cast<uint32_t>(chunk_id / n_chunks_row);\n\
+                     const uint32_t ch = static_cast<uint32_t>(chunk_id % n_chunks_row);\n\
+                     const uint32_t exp_idx = (rows_per_expert > 0u) ? (row / rows_per_expert) : 0u;\n\
+                     const float gs2 = gs2_per_expert[exp_idx];\n\
+                     const uint32_t c0 = (ch << 8u) + (lane << 3u);\n\
+                     const uint32_t b16 = c0 >> 4u;\n\
+                     const float nv_sc = siphon_dsl::e4m3_to_f32(w_s[static_cast<uint64_t>(row) * static_cast<uint64_t>(k >> 4u) + b16]) * gs2;\n\
+                     const uint32_t q4 = *reinterpret_cast<const uint32_t*>(w_q + static_cast<uint64_t>(row) * static_cast<uint64_t>(k >> 1u) + (c0 >> 1u));\n\
+                     const float2 p0 = siphon_dsl::e2m1x2_to_float2(q4 & 0xffu);\n\
+                     const float2 p1 = siphon_dsl::e2m1x2_to_float2((q4 >> 8u) & 0xffu);\n\
+                     const float2 p2 = siphon_dsl::e2m1x2_to_float2((q4 >> 16u) & 0xffu);\n\
+                     const float2 p3 = siphon_dsl::e2m1x2_to_float2(q4 >> 24u);\n\
+                     float v0 = p0.x * nv_sc, v1 = p0.y * nv_sc, v2 = p1.x * nv_sc, v3 = p1.y * nv_sc;\n\
+                     float v4 = p2.x * nv_sc, v5 = p2.y * nv_sc, v6 = p3.x * nv_sc, v7 = p3.y * nv_sc;\n\
+                     {{ float t; t = v0 - v1; v0 = v0 + v1; v1 = t; t = v2 - v3; v2 = v2 + v3; v3 = t; t = v4 - v5; v4 = v4 + v5; v5 = t; t = v6 - v7; v6 = v6 + v7; v7 = t; }}\n\
+                     {{ float a0 = v0, a1 = v1, b0 = v2, b1 = v3; v0 = a0 + b0; v1 = a1 + b1; v2 = a0 - b0; v3 = a1 - b1; }}\n\
+                     {{ float a0 = v4, a1 = v5, b0 = v6, b1 = v7; v4 = a0 + b0; v5 = a1 + b1; v6 = a0 - b0; v7 = a1 - b1; }}\n\
+                     {{ float t; t = v0 - v4; v0 = v0 + v4; v4 = t; t = v1 - v5; v1 = v1 + v5; v5 = t; t = v2 - v6; v2 = v2 + v6; v6 = t; t = v3 - v7; v3 = v3 + v7; v7 = t; }}\n\
+                     #pragma unroll\n\
+                     for (uint32_t bit = 1u; bit <= 16u; bit <<= 1u) {{\n\
+                         const bool lower = ((lane & bit) == 0u);\n\
+                         float o0 = __shfl_xor_sync(0xffffffffu, v0, static_cast<int>(bit)); v0 = lower ? (v0 + o0) : (o0 - v0);\n\
+                         float o1 = __shfl_xor_sync(0xffffffffu, v1, static_cast<int>(bit)); v1 = lower ? (v1 + o1) : (o1 - v1);\n\
+                         float o2 = __shfl_xor_sync(0xffffffffu, v2, static_cast<int>(bit)); v2 = lower ? (v2 + o2) : (o2 - v2);\n\
+                         float o3 = __shfl_xor_sync(0xffffffffu, v3, static_cast<int>(bit)); v3 = lower ? (v3 + o3) : (o3 - v3);\n\
+                         float o4 = __shfl_xor_sync(0xffffffffu, v4, static_cast<int>(bit)); v4 = lower ? (v4 + o4) : (o4 - v4);\n\
+                         float o5 = __shfl_xor_sync(0xffffffffu, v5, static_cast<int>(bit)); v5 = lower ? (v5 + o5) : (o5 - v5);\n\
+                         float o6 = __shfl_xor_sync(0xffffffffu, v6, static_cast<int>(bit)); v6 = lower ? (v6 + o6) : (o6 - v6);\n\
+                         float o7 = __shfl_xor_sync(0xffffffffu, v7, static_cast<int>(bit)); v7 = lower ? (v7 + o7) : (o7 - v7);\n\
+                     }}\n\
+                     v0 *= 0.0625f; v1 *= 0.0625f; v2 *= 0.0625f; v3 *= 0.0625f;\n\
+                     v4 *= 0.0625f; v5 *= 0.0625f; v6 *= 0.0625f; v7 *= 0.0625f;\n\
+                     const uint32_t sgn = ((v0 < 0.0f) ? 1u : 0u) | ((v1 < 0.0f) ? 2u : 0u) | ((v2 < 0.0f) ? 4u : 0u) | ((v3 < 0.0f) ? 8u : 0u)\n\
+                         | ((v4 < 0.0f) ? 16u : 0u) | ((v5 < 0.0f) ? 32u : 0u) | ((v6 < 0.0f) ? 64u : 0u) | ((v7 < 0.0f) ? 128u : 0u);\n\
+                     const float a0 = fabsf(v0), a1 = fabsf(v1), a2 = fabsf(v2), a3 = fabsf(v3);\n\
+                     const float a4 = fabsf(v4), a5 = fabsf(v5), a6 = fabsf(v6), a7 = fabsf(v7);\n\
+                     const uint32_t group_lanes = 1u << (group_shift - 3u);\n\
+                     float g_ss = a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3 + a4 * a4 + a5 * a5 + a6 * a6 + a7 * a7;\n\
+                     for (uint32_t off = 1u; off < group_lanes; off <<= 1u) g_ss += __shfl_xor_sync(0xffffffffu, g_ss, static_cast<int>(off));\n\
+                     const float rms = fmaxf(sqrtf(g_ss / static_cast<float>(1u << group_shift)), 1e-8f);\n\
+                     static constexpr float kGrid9[9] = {{0.82f, 0.88f, 0.93f, 0.97f, 1.00f, 1.03f, 1.07f, 1.13f, 1.20f}};\n\
+                     uint32_t best_i0 = 0u, best_i1 = 0u;\n\
+                     __half best_sh = __float2half_rn(rms);\n\
+                     float best_err = 3.402823466e38f;\n\
+                     for (int gi = 0; gi < 9; ++gi) {{\n\
+                         float s = rms * kGrid9[gi];\n\
+                         uint32_t ci0 = 0u, ci1 = 0u;\n\
+                         for (int cd = 0; cd < 2; ++cd) {{\n\
+                             const float inv_s64 = (s > 1e-12f) ? (64.0f / s) : 0.0f;\n\
+                             const float u0 = a0 * inv_s64, u1 = a1 * inv_s64, u2 = a2 * inv_s64, u3 = a3 * inv_s64;\n\
+                             const float u4 = a4 * inv_s64, u5 = a5 * inv_s64, u6 = a6 * inv_s64, u7 = a7 * inv_s64;\n\
+                             float bs0 = -3.402823466e38f, bs1 = -3.402823466e38f;\n\
+                             uint32_t bi0 = 0u, bi1 = 0u;\n\
+                             for (uint32_t idx = 0u; idx < 256u; ++idx) {{\n\
+                                 const float cb0 = s_cb[idx][0], cb1 = s_cb[idx][1], cb2 = s_cb[idx][2], cb3 = s_cb[idx][3];\n\
+                                 const float hn = s_hn2[idx];\n\
+                                 const float sc0 = fmaf(u3, cb3, fmaf(u2, cb2, fmaf(u1, cb1, u0 * cb0))) - hn;\n\
+                                 if (sc0 > bs0) {{ bs0 = sc0; bi0 = idx; }}\n\
+                                 const float sc1 = fmaf(u7, cb3, fmaf(u6, cb2, fmaf(u5, cb1, u4 * cb0))) - hn;\n\
+                                 if (sc1 > bs1) {{ bs1 = sc1; bi1 = idx; }}\n\
+                             }}\n\
+                             ci0 = bi0; ci1 = bi1;\n\
+                             const float q00 = s_cb[ci0][0], q01 = s_cb[ci0][1], q02 = s_cb[ci0][2], q03 = s_cb[ci0][3];\n\
+                             const float q10 = s_cb[ci1][0], q11 = s_cb[ci1][1], q12 = s_cb[ci1][2], q13 = s_cb[ci1][3];\n\
+                             float num = a0 * q00 + a1 * q01 + a2 * q02 + a3 * q03 + a4 * q10 + a5 * q11 + a6 * q12 + a7 * q13;\n\
+                             float den = q00 * q00 + q01 * q01 + q02 * q02 + q03 * q03 + q10 * q10 + q11 * q11 + q12 * q12 + q13 * q13;\n\
+                             for (uint32_t off = 1u; off < group_lanes; off <<= 1u) {{\n\
+                                 num += __shfl_xor_sync(0xffffffffu, num, static_cast<int>(off));\n\
+                                 den += __shfl_xor_sync(0xffffffffu, den, static_cast<int>(off));\n\
+                             }}\n\
+                             const float opt_s = (den > 1e-12f) ? ((num / den) * 64.0f) : rms;\n\
+                             s = __half2float(__float2half_rn(opt_s));\n\
+                         }}\n\
+                         const float s64 = s * 0.015625f;\n\
+                         const float d0 = a0 - s_cb[ci0][0] * s64, d1 = a1 - s_cb[ci0][1] * s64;\n\
+                         const float d2 = a2 - s_cb[ci0][2] * s64, d3 = a3 - s_cb[ci0][3] * s64;\n\
+                         const float d4 = a4 - s_cb[ci1][0] * s64, d5 = a5 - s_cb[ci1][1] * s64;\n\
+                         const float d6 = a6 - s_cb[ci1][2] * s64, d7 = a7 - s_cb[ci1][3] * s64;\n\
+                         float err = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4 + d5 * d5 + d6 * d6 + d7 * d7;\n\
+                         for (uint32_t off = 1u; off < group_lanes; off <<= 1u) err += __shfl_xor_sync(0xffffffffu, err, static_cast<int>(off));\n\
+                         if (err < best_err) {{ best_err = err; best_sh = __float2half_rn(s); best_i0 = ci0; best_i1 = ci1; }}\n\
+                     }}\n\
+                     uint8_t* dst_ch = codes_out + chunk_id * 96ull;\n\
+                     dst_ch[lane * 2u] = static_cast<uint8_t>(best_i0);\n\
+                     dst_ch[lane * 2u + 1u] = static_cast<uint8_t>(best_i1);\n\
+                     dst_ch[64u + lane] = static_cast<uint8_t>(sgn);\n\
+                     if ((lane & (group_lanes - 1u)) == 0u) {{\n\
+                         scales_out[static_cast<uint64_t>(row) * static_cast<uint64_t>(k >> group_shift) + (c0 >> group_shift)] = best_sh;\n\
+                     }}\n\
+                 }}"
+            );
+            [1, 1, 1]
+        }
+        UtilityOp::QuantNvfp4ToAbsvq4096 => {
+            let _ = writeln!(
+                out,
+                "\n// Composable Utility IR (GPU NVFP4 -> AbsVQ-8D-4096 quantizer: H_256 FWHT + GRID=9, CD=2)\n\
+                 extern \"C\" __global__ {attrs} void {sym}(\n\
+                     {sig}\n\
+                 ) {{\n\
+                     const uint32_t tid = threadIdx.x;\n\
+                     const uint32_t warp_id = tid >> 5u;\n\
+                     const uint32_t lane = tid & 31u;\n\
+                     const uint32_t n_chunks_row = k >> 8u;\n\
+                     const uint64_t total_chunks = static_cast<uint64_t>(rows) * static_cast<uint64_t>(n_chunks_row);\n\
+                     const uint64_t chunk_id = static_cast<uint64_t>(blockIdx.x) * 4ull + warp_id;\n\
+                     if (chunk_id >= total_chunks || n_chunks_row == 0u) return;\n\
+                     const uint32_t row = static_cast<uint32_t>(chunk_id / n_chunks_row);\n\
+                     const uint32_t ch = static_cast<uint32_t>(chunk_id % n_chunks_row);\n\
+                     const uint32_t exp_idx = (rows_per_expert > 0u) ? (row / rows_per_expert) : 0u;\n\
+                     const float gs2 = gs2_per_expert[exp_idx];\n\
+                     const uint32_t c0 = (ch << 8u) + (lane << 3u);\n\
+                     const uint32_t b16 = c0 >> 4u;\n\
+                     const float nv_sc = siphon_dsl::e4m3_to_f32(w_s[static_cast<uint64_t>(row) * static_cast<uint64_t>(k >> 4u) + b16]) * gs2;\n\
+                     const uint32_t q4 = *reinterpret_cast<const uint32_t*>(w_q + static_cast<uint64_t>(row) * static_cast<uint64_t>(k >> 1u) + (c0 >> 1u));\n\
+                     const float2 p0 = siphon_dsl::e2m1x2_to_float2(q4 & 0xffu);\n\
+                     const float2 p1 = siphon_dsl::e2m1x2_to_float2((q4 >> 8u) & 0xffu);\n\
+                     const float2 p2 = siphon_dsl::e2m1x2_to_float2((q4 >> 16u) & 0xffu);\n\
+                     const float2 p3 = siphon_dsl::e2m1x2_to_float2(q4 >> 24u);\n\
+                     float v0 = p0.x * nv_sc, v1 = p0.y * nv_sc, v2 = p1.x * nv_sc, v3 = p1.y * nv_sc;\n\
+                     float v4 = p2.x * nv_sc, v5 = p2.y * nv_sc, v6 = p3.x * nv_sc, v7 = p3.y * nv_sc;\n\
+                     {{ float t; t = v0 - v1; v0 = v0 + v1; v1 = t; t = v2 - v3; v2 = v2 + v3; v3 = t; t = v4 - v5; v4 = v4 + v5; v5 = t; t = v6 - v7; v6 = v6 + v7; v7 = t; }}\n\
+                     {{ float a0 = v0, a1 = v1, b0 = v2, b1 = v3; v0 = a0 + b0; v1 = a1 + b1; v2 = a0 - b0; v3 = a1 - b1; }}\n\
+                     {{ float a0 = v4, a1 = v5, b0 = v6, b1 = v7; v4 = a0 + b0; v5 = a1 + b1; v6 = a0 - b0; v7 = a1 - b1; }}\n\
+                     {{ float t; t = v0 - v4; v0 = v0 + v4; v4 = t; t = v1 - v5; v1 = v1 + v5; v5 = t; t = v2 - v6; v2 = v2 + v6; v6 = t; t = v3 - v7; v3 = v3 + v7; v7 = t; }}\n\
+                     #pragma unroll\n\
+                     for (uint32_t bit = 1u; bit <= 16u; bit <<= 1u) {{\n\
+                         const bool lower = ((lane & bit) == 0u);\n\
+                         float o0 = __shfl_xor_sync(0xffffffffu, v0, static_cast<int>(bit)); v0 = lower ? (v0 + o0) : (o0 - v0);\n\
+                         float o1 = __shfl_xor_sync(0xffffffffu, v1, static_cast<int>(bit)); v1 = lower ? (v1 + o1) : (o1 - v1);\n\
+                         float o2 = __shfl_xor_sync(0xffffffffu, v2, static_cast<int>(bit)); v2 = lower ? (v2 + o2) : (o2 - v2);\n\
+                         float o3 = __shfl_xor_sync(0xffffffffu, v3, static_cast<int>(bit)); v3 = lower ? (v3 + o3) : (o3 - v3);\n\
+                         float o4 = __shfl_xor_sync(0xffffffffu, v4, static_cast<int>(bit)); v4 = lower ? (v4 + o4) : (o4 - v4);\n\
+                         float o5 = __shfl_xor_sync(0xffffffffu, v5, static_cast<int>(bit)); v5 = lower ? (v5 + o5) : (o5 - v5);\n\
+                         float o6 = __shfl_xor_sync(0xffffffffu, v6, static_cast<int>(bit)); v6 = lower ? (v6 + o6) : (o6 - v6);\n\
+                         float o7 = __shfl_xor_sync(0xffffffffu, v7, static_cast<int>(bit)); v7 = lower ? (v7 + o7) : (o7 - v7);\n\
+                     }}\n\
+                     v0 *= 0.0625f; v1 *= 0.0625f; v2 *= 0.0625f; v3 *= 0.0625f;\n\
+                     v4 *= 0.0625f; v5 *= 0.0625f; v6 *= 0.0625f; v7 *= 0.0625f;\n\
+                     const uint32_t sgn = ((v0 < 0.0f) ? 1u : 0u) | ((v1 < 0.0f) ? 2u : 0u) | ((v2 < 0.0f) ? 4u : 0u) | ((v3 < 0.0f) ? 8u : 0u)\n\
+                         | ((v4 < 0.0f) ? 16u : 0u) | ((v5 < 0.0f) ? 32u : 0u) | ((v6 < 0.0f) ? 64u : 0u) | ((v7 < 0.0f) ? 128u : 0u);\n\
+                     const float a0 = fabsf(v0), a1 = fabsf(v1), a2 = fabsf(v2), a3 = fabsf(v3);\n\
+                     const float a4 = fabsf(v4), a5 = fabsf(v5), a6 = fabsf(v6), a7 = fabsf(v7);\n\
+                     const uint32_t group_lanes = 1u << (group_shift - 3u);\n\
+                     float g_ss = a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3 + a4 * a4 + a5 * a5 + a6 * a6 + a7 * a7;\n\
+                     for (uint32_t off = 1u; off < group_lanes; off <<= 1u) g_ss += __shfl_xor_sync(0xffffffffu, g_ss, static_cast<int>(off));\n\
+                     const float rms = fmaxf(sqrtf(g_ss / static_cast<float>(1u << group_shift)), 1e-8f);\n\
+                     static constexpr float kGrid9[9] = {{0.82f, 0.88f, 0.93f, 0.97f, 1.00f, 1.03f, 1.07f, 1.13f, 1.20f}};\n\
+                     const uint2* cb_u2 = reinterpret_cast<const uint2*>(cb_u8);\n\
+                     uint32_t best_idx = 0u;\n\
+                     __half best_sh = __float2half_rn(rms);\n\
+                     float best_err = 3.402823466e38f;\n\
+                     for (int gi = 0; gi < 9; ++gi) {{\n\
+                         float s = rms * kGrid9[gi];\n\
+                         uint32_t ci = 0u;\n\
+                         for (int cd = 0; cd < 2; ++cd) {{\n\
+                             const float inv_s64 = (s > 1e-12f) ? (64.0f / s) : 0.0f;\n\
+                             const float u0 = a0 * inv_s64, u1 = a1 * inv_s64, u2 = a2 * inv_s64, u3 = a3 * inv_s64;\n\
+                             const float u4 = a4 * inv_s64, u5 = a5 * inv_s64, u6 = a6 * inv_s64, u7 = a7 * inv_s64;\n\
+                             float bs = -3.402823466e38f;\n\
+                             uint32_t bi = 0u;\n\
+                             for (uint32_t idx = 0u; idx < 4096u; ++idx) {{\n\
+                                 const uint2 cv = __ldg(cb_u2 + idx);\n\
+                                 const float cb0 = static_cast<float>(cv.x & 0xffu);\n\
+                                 const float cb1 = static_cast<float>((cv.x >> 8u) & 0xffu);\n\
+                                 const float cb2 = static_cast<float>((cv.x >> 16u) & 0xffu);\n\
+                                 const float cb3 = static_cast<float>(cv.x >> 24u);\n\
+                                 const float cb4 = static_cast<float>(cv.y & 0xffu);\n\
+                                 const float cb5 = static_cast<float>((cv.y >> 8u) & 0xffu);\n\
+                                 const float cb6 = static_cast<float>((cv.y >> 16u) & 0xffu);\n\
+                                 const float cb7 = static_cast<float>(cv.y >> 24u);\n\
+                                 const float dot = fmaf(u7, cb7, fmaf(u6, cb6, fmaf(u5, cb5, fmaf(u4, cb4, fmaf(u3, cb3, fmaf(u2, cb2, fmaf(u1, cb1, u0 * cb0)))))));\n\
+                                 const float n2 = fmaf(cb7, cb7, fmaf(cb6, cb6, fmaf(cb5, cb5, fmaf(cb4, cb4, fmaf(cb3, cb3, fmaf(cb2, cb2, fmaf(cb1, cb1, cb0 * cb0)))))));\n\
+                                 const float sc = fmaf(-0.5f, n2, dot);\n\
+                                 if (sc > bs) {{ bs = sc; bi = idx; }}\n\
+                             }}\n\
+                             ci = bi;\n\
+                             const uint2 cv = __ldg(cb_u2 + ci);\n\
+                             const float q0 = static_cast<float>(cv.x & 0xffu), q1 = static_cast<float>((cv.x >> 8u) & 0xffu);\n\
+                             const float q2 = static_cast<float>((cv.x >> 16u) & 0xffu), q3 = static_cast<float>(cv.x >> 24u);\n\
+                             const float q4 = static_cast<float>(cv.y & 0xffu), q5 = static_cast<float>((cv.y >> 8u) & 0xffu);\n\
+                             const float q6 = static_cast<float>((cv.y >> 16u) & 0xffu), q7 = static_cast<float>(cv.y >> 24u);\n\
+                             float num = a0 * q0 + a1 * q1 + a2 * q2 + a3 * q3 + a4 * q4 + a5 * q5 + a6 * q6 + a7 * q7;\n\
+                             float den = q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3 + q4 * q4 + q5 * q5 + q6 * q6 + q7 * q7;\n\
+                             for (uint32_t off = 1u; off < group_lanes; off <<= 1u) {{\n\
+                                 num += __shfl_xor_sync(0xffffffffu, num, static_cast<int>(off));\n\
+                                 den += __shfl_xor_sync(0xffffffffu, den, static_cast<int>(off));\n\
+                             }}\n\
+                             const float opt_s = (den > 1e-12f) ? ((num / den) * 64.0f) : rms;\n\
+                             s = __half2float(__float2half_rn(opt_s));\n\
+                         }}\n\
+                         const float s64 = s * 0.015625f;\n\
+                         const uint2 cv = __ldg(cb_u2 + ci);\n\
+                         const float d0 = a0 - static_cast<float>(cv.x & 0xffu) * s64;\n\
+                         const float d1 = a1 - static_cast<float>((cv.x >> 8u) & 0xffu) * s64;\n\
+                         const float d2 = a2 - static_cast<float>((cv.x >> 16u) & 0xffu) * s64;\n\
+                         const float d3 = a3 - static_cast<float>(cv.x >> 24u) * s64;\n\
+                         const float d4 = a4 - static_cast<float>(cv.y & 0xffu) * s64;\n\
+                         const float d5 = a5 - static_cast<float>((cv.y >> 8u) & 0xffu) * s64;\n\
+                         const float d6 = a6 - static_cast<float>((cv.y >> 16u) & 0xffu) * s64;\n\
+                         const float d7 = a7 - static_cast<float>(cv.y >> 24u) * s64;\n\
+                         float err = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4 + d5 * d5 + d6 * d6 + d7 * d7;\n\
+                         for (uint32_t off = 1u; off < group_lanes; off <<= 1u) err += __shfl_xor_sync(0xffffffffu, err, static_cast<int>(off));\n\
+                         if (err < best_err) {{ best_err = err; best_sh = __float2half_rn(s); best_idx = ci; }}\n\
+                     }}\n\
+                     const uint32_t partner_b = __shfl_xor_sync(0xffffffffu, best_idx, 1);\n\
+                     uint8_t* dst_ch = codes_out + chunk_id * 80ull;\n\
+                     if ((lane & 1u) == 0u) {{\n\
+                         const uint32_t po = (lane >> 1u) * 3u;\n\
+                         dst_ch[po] = static_cast<uint8_t>(best_idx & 0xffu);\n\
+                         dst_ch[po + 1u] = static_cast<uint8_t>(((best_idx >> 8u) & 0x0fu) | ((partner_b & 0x0fu) << 4u));\n\
+                         dst_ch[po + 2u] = static_cast<uint8_t>((partner_b >> 4u) & 0xffu);\n\
+                     }}\n\
+                     dst_ch[48u + lane] = static_cast<uint8_t>(sgn);\n\
+                     if ((lane & (group_lanes - 1u)) == 0u) {{\n\
+                         scales_out[static_cast<uint64_t>(row) * static_cast<uint64_t>(k >> group_shift) + (c0 >> group_shift)] = best_sh;\n\
+                     }}\n\
+                 }}"
+            );
+            [1, 1, 1]
         }
     }
 }

@@ -7611,6 +7611,11 @@ impl Parser {
                         "mhc_post" => UtilityOp::MhcPost,
                         "gated_stream_inject" => UtilityOp::GatedStreamInject,
                         "gemm_fp8_b32_ue8m0" => UtilityOp::GemmFp8B32Ue8m0,
+                        "topk_f32_i32" => UtilityOp::TopkF32I32,
+                        "quant_pack_nvfp4_b16" => UtilityOp::QuantPackNvfp4B16,
+                        "gemv_int8_rowwise_f32" => UtilityOp::GemvInt8RowwiseF32,
+                        "quant_nvfp4_to_absvq4d256" => UtilityOp::QuantNvfp4ToAbsvq4d256,
+                        "quant_nvfp4_to_absvq4096" => UtilityOp::QuantNvfp4ToAbsvq4096,
                         other => {
                             return Err(ParseError::new(
                                 sp,
@@ -7640,11 +7645,16 @@ impl Parser {
 
         let op_val = require_field(op, "op", "utility_desc", block_span)?;
         let default_in = match op_val {
-            UtilityOp::Argmax | UtilityOp::MhcSinkhorn => QuantEncoding::F32,
-            UtilityOp::EmbedQuant => QuantEncoding::Nvfp4,
+            UtilityOp::Argmax | UtilityOp::MhcSinkhorn | UtilityOp::TopkF32I32 => {
+                QuantEncoding::F32
+            }
+            UtilityOp::EmbedQuant
+            | UtilityOp::QuantNvfp4ToAbsvq4d256
+            | UtilityOp::QuantNvfp4ToAbsvq4096 => QuantEncoding::Nvfp4,
             UtilityOp::QuantActNvfp4
             | UtilityOp::QuantActFp8E4m3
             | UtilityOp::QuantActInt8
+            | UtilityOp::QuantPackNvfp4B16
             | UtilityOp::EmbedWideInit
             | UtilityOp::GemvFp8
             | UtilityOp::LinearInt8Dp4a
@@ -7658,7 +7668,8 @@ impl Parser {
             | UtilityOp::MhcPre
             | UtilityOp::MhcPost
             | UtilityOp::GatedStreamInject
-            | UtilityOp::GemmFp8B32Ue8m0 => QuantEncoding::Bf16,
+            | UtilityOp::GemmFp8B32Ue8m0
+            | UtilityOp::GemvInt8RowwiseF32 => QuantEncoding::Bf16,
         };
         let default_out = match op_val {
             UtilityOp::EmbedQuant
@@ -7676,10 +7687,16 @@ impl Parser {
             | UtilityOp::GatedStreamInject
             | UtilityOp::GemmFp8B32Ue8m0 => QuantEncoding::Bf16,
             UtilityOp::Argmax => QuantEncoding::U32,
-            UtilityOp::QuantActNvfp4 => QuantEncoding::Nvfp4,
+            UtilityOp::TopkF32I32 => QuantEncoding::I32,
+            UtilityOp::QuantActNvfp4
+            | UtilityOp::QuantPackNvfp4B16
+            | UtilityOp::QuantNvfp4ToAbsvq4d256
+            | UtilityOp::QuantNvfp4ToAbsvq4096 => QuantEncoding::Nvfp4,
             UtilityOp::QuantActFp8E4m3 => QuantEncoding::Fp8E4m3,
             UtilityOp::QuantActInt8 => QuantEncoding::Int8,
-            UtilityOp::EmbedWideInit | UtilityOp::MhcSinkhorn => QuantEncoding::F32,
+            UtilityOp::EmbedWideInit | UtilityOp::MhcSinkhorn | UtilityOp::GemvInt8RowwiseF32 => {
+                QuantEncoding::F32
+            }
         };
         Ok(UtilitySpec {
             op: op_val,
@@ -7719,6 +7736,7 @@ impl Parser {
                         "expert_gate_up" => MoeOp::ExpertGateUp,
                         "expert_down_combine" => MoeOp::ExpertDownCombine,
                         "expert_group" => MoeOp::ExpertGroup,
+                        "expert_csr_group" => MoeOp::ExpertCsrGroup,
                         other => {
                             return Err(ParseError::new(
                                 sp,
@@ -7815,6 +7833,7 @@ impl Parser {
                     let parsed = match kw.as_str() {
                         "token_parallel" => MoeBatchMode::TokenParallel,
                         "grouped" => MoeBatchMode::Grouped,
+                        "csr" => MoeBatchMode::Csr,
                         other => {
                             return Err(ParseError::new(
                                 sp,

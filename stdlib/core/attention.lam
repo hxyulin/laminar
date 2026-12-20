@@ -101,6 +101,16 @@ kernel laminar_sparse_kv_attn_sink_bf16 {
     );
 }
 
+#[doc("Canonical sparse indirect shared-KV (K == V) attention over packed block-16 NVFP4 (E2M1 + FP8 E4M3 scales) KV cache with -1 sentinel skip and per-head attention sink.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_sparse_kv_attn_sink_nvfp4 {
+    attention_desc(
+        op = sparse_kv_attn_sink,
+        kv_enc = nvfp4,
+        mask = sparse_topk,
+    );
+}
+
 #[doc("Canonical sparse indexer scoring: scores[t, s] = sum_h relu(dot(q[t, h], k[s])) * weights[t, h].")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel laminar_indexer_score_bf16 {

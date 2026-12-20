@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use crate::dsl::{
-    moe_ir::{MoeActivation, MoeOp, MoeRouterMode, MoeSpec, MoeWeightEnc},
+    moe_ir::{MoeActivation, MoeBatchMode, MoeOp, MoeRouterMode, MoeSpec, MoeWeightEnc},
     spec::QuantEncoding,
     tile_ir::TileParam,
 };
@@ -78,6 +78,44 @@ inline float absvq_dot4x2(device const uchar* cb4d_u8, uint idx0, uint idx1, uin
     return sub * sc64;
 }
 
+inline void absvq_decode8(device const uchar* cb_u8, uint idx, uint sgn, float sc64, thread float w[8]) {
+    uchar4 b0 = *(device const uchar4*)(cb_u8 + ulong(idx) * 8ul);
+    uchar4 b1 = *(device const uchar4*)(cb_u8 + ulong(idx) * 8ul + 4ul);
+    w[0] = ((sgn & 1u) != 0u ? -float(b0.x) : float(b0.x)) * sc64;
+    w[1] = ((sgn & 2u) != 0u ? -float(b0.y) : float(b0.y)) * sc64;
+    w[2] = ((sgn & 4u) != 0u ? -float(b0.z) : float(b0.z)) * sc64;
+    w[3] = ((sgn & 8u) != 0u ? -float(b0.w) : float(b0.w)) * sc64;
+    w[4] = ((sgn & 16u) != 0u ? -float(b1.x) : float(b1.x)) * sc64;
+    w[5] = ((sgn & 32u) != 0u ? -float(b1.y) : float(b1.y)) * sc64;
+    w[6] = ((sgn & 64u) != 0u ? -float(b1.z) : float(b1.z)) * sc64;
+    w[7] = ((sgn & 128u) != 0u ? -float(b1.w) : float(b1.w)) * sc64;
+}
+
+inline void absvq_decode4x2(device const uchar* cb4d_u8, uint idx0, uint idx1, uint sgn, float sc64, thread float w[8]) {
+    uchar4 b0 = *(device const uchar4*)(cb4d_u8 + ulong(idx0) * 4ul);
+    uchar4 b1 = *(device const uchar4*)(cb4d_u8 + ulong(idx1) * 4ul);
+    w[0] = ((sgn & 1u) != 0u ? -float(b0.x) : float(b0.x)) * sc64;
+    w[1] = ((sgn & 2u) != 0u ? -float(b0.y) : float(b0.y)) * sc64;
+    w[2] = ((sgn & 4u) != 0u ? -float(b0.z) : float(b0.z)) * sc64;
+    w[3] = ((sgn & 8u) != 0u ? -float(b0.w) : float(b0.w)) * sc64;
+    w[4] = ((sgn & 16u) != 0u ? -float(b1.x) : float(b1.x)) * sc64;
+    w[5] = ((sgn & 32u) != 0u ? -float(b1.y) : float(b1.y)) * sc64;
+    w[6] = ((sgn & 64u) != 0u ? -float(b1.z) : float(b1.z)) * sc64;
+    w[7] = ((sgn & 128u) != 0u ? -float(b1.w) : float(b1.w)) * sc64;
+}
+
+inline float dot8_f32(thread const float w[8], thread const float x[8]) {
+    float s = fma(w[0], x[0], 0.0f);
+    s = fma(w[1], x[1], s);
+    s = fma(w[2], x[2], s);
+    s = fma(w[3], x[3], s);
+    s = fma(w[4], x[4], s);
+    s = fma(w[5], x[5], s);
+    s = fma(w[6], x[6], s);
+    s = fma(w[7], x[7], s);
+    return s;
+}
+
 } // namespace laminar_moe_metal
 ",
     );
@@ -148,6 +186,8 @@ pub fn emit_moe_desc_metal(out: &mut String, sym: &str, spec: &MoeSpec) -> [u32;
                      }}"
                 );
                 [1, 1, 1]
+            } else if spec.batch_mode == MoeBatchMode::Csr {
+                emit_expert_gate_up_csr_metal(out, sym, spec, &sig)
             } else {
                 emit_expert_gate_up_metal(out, sym, spec, &sig)
             }
@@ -167,6 +207,8 @@ pub fn emit_moe_desc_metal(out: &mut String, sym: &str, spec: &MoeSpec) -> [u32;
                      }}"
                 );
                 [1, 1, 1]
+            } else if spec.batch_mode == MoeBatchMode::Csr {
+                emit_expert_w2_combine_csr_metal(out, sym, spec, &sig)
             } else {
                 emit_expert_w2_combine_metal(out, sym, spec, &sig)
             }
@@ -183,6 +225,7 @@ pub fn emit_moe_desc_metal(out: &mut String, sym: &str, spec: &MoeSpec) -> [u32;
             );
             [1, 1, 1]
         }
+        MoeOp::ExpertCsrGroup => emit_expert_csr_group_metal(out, sym, &sig),
     }
 }
 
@@ -604,6 +647,43 @@ fn emit_expert_gate_up_metal(out: &mut String, sym: &str, spec: &MoeSpec, sig: &
     acc_g = simd_sum(acc_g);
     acc_u = simd_sum(acc_u);"
         }
+        MoeWeightEnc::AbsVq4096 => {
+            r"    uint n_chunks = p.hidden_dim >> 8u;
+    uint row_bytes = n_chunks * 80u;
+    uint row_scales = p.hidden_dim >> p.group_shift;
+    uint pair_off = (lane >> 1u) * 3u;
+    bool odd_lane = (lane & 1u) != 0u;
+    ulong expert_row = ulong(expert_id) * ulong(p.inter_dim) + ulong(out_n);
+    device const uchar* gq_ptr = w_gate_q + expert_row * ulong(row_bytes);
+    device const half* gs_ptr = w_gate_s + expert_row * ulong(row_scales);
+    device const uchar* uq_ptr = w_up_q + expert_row * ulong(row_bytes);
+    device const half* us_ptr = w_up_s + expert_row * ulong(row_scales);
+    device const bfloat* x_ptr = x + ulong(row) * ulong(p.hidden_dim);
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+    for (uint ch = 0u; ch < n_chunks; ++ch) {
+        uint c0 = ch << 8u;
+        bfloat4 x0 = *(device const bfloat4*)(x_ptr + c0 + lane * 8u);
+        bfloat4 x1 = *(device const bfloat4*)(x_ptr + c0 + lane * 8u + 4u);
+        float rx[8] = { float(x0.x), float(x0.y), float(x0.z), float(x0.w), float(x1.x), float(x1.y), float(x1.z), float(x1.w) };
+        laminar_moe_metal::fwht256_simd(rx, lane);
+        uint s_idx = (c0 + lane * 8u) >> p.group_shift;
+        device const uchar* g_ch = gq_ptr + ulong(ch) * 80ul;
+        uint g_idx = odd_lane
+            ? ((uint(g_ch[pair_off + 1u]) >> 4u) | (uint(g_ch[pair_off + 2u]) << 4u))
+            : (uint(g_ch[pair_off]) | ((uint(g_ch[pair_off + 1u]) & 0x0fu) << 8u));
+        float g_sc = float(gs_ptr[s_idx]) * 0.015625f;
+        acc_g += laminar_moe_metal::absvq_dot8(cb_u8, g_idx, uint(g_ch[48u + lane]), g_sc, rx);
+        device const uchar* u_ch = uq_ptr + ulong(ch) * 80ul;
+        uint u_idx = odd_lane
+            ? ((uint(u_ch[pair_off + 1u]) >> 4u) | (uint(u_ch[pair_off + 2u]) << 4u))
+            : (uint(u_ch[pair_off]) | ((uint(u_ch[pair_off + 1u]) & 0x0fu) << 8u));
+        float u_sc = float(us_ptr[s_idx]) * 0.015625f;
+        acc_u += laminar_moe_metal::absvq_dot8(cb_u8, u_idx, uint(u_ch[48u + lane]), u_sc, rx);
+    }
+    acc_g = simd_sum(acc_g);
+    acc_u = simd_sum(acc_u);"
+        }
         _ => {
             r"    ulong expert_row = ulong(expert_id) * ulong(p.inter_dim) + ulong(out_n);
     device const bfloat* wg = w_gate + expert_row * ulong(p.hidden_dim);
@@ -923,6 +1003,764 @@ fn emit_expert_w2_combine_metal(
              total = simd_sum(total);\n\
              if (lane == 0u) {{\n\
                  latent_out[ulong(row) * ulong(p.latent_dim) + ulong(out_d)] = bfloat(total);\n\
+             }}\n\
+         }}",
+        spec.weight_enc.keyword()
+    );
+    [
+        u32::try_from(spec.hidden_dim.div_ceil(4))
+            .unwrap_or(1)
+            .max(1),
+        1,
+        1,
+    ]
+}
+
+fn emit_expert_csr_group_metal(out: &mut String, sym: &str, sig: &str) -> [u32; 3] {
+    let _ = writeln!(
+        out,
+        "// Composable MoE IR (single-TG deterministic GPU unique-expert CSR grouping, <=512 experts)\n\
+         kernel void {sym}(\n\
+             {sig}\n\
+         ) {{\n\
+             (void)tgid; (void)sg; (void)lane;\n\
+             threadgroup atomic_uint s_counts[512];\n\
+             threadgroup atomic_uint s_offsets[512];\n\
+             threadgroup uint s_num_unique;\n\
+             uint n_exp = min(p.num_experts, 512u);\n\
+             atomic_store_explicit(&s_counts[tid], 0u, memory_order_relaxed);\n\
+             atomic_store_explicit(&s_counts[tid + 256u], 0u, memory_order_relaxed);\n\
+             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             for (uint i = tid; i < p.total_slots; i += 256u) {{\n\
+                 uint e = topk_ids[i];\n\
+                 if (e < n_exp) atomic_fetch_add_explicit(&s_counts[e], 1u, memory_order_relaxed);\n\
+             }}\n\
+             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             if (tid == 0u) {{\n\
+                 uint u = 0u;\n\
+                 uint off = 0u;\n\
+                 for (uint e = 0u; e < n_exp; ++e) {{\n\
+                     uint c = atomic_load_explicit(&s_counts[e], memory_order_relaxed);\n\
+                     if (c > 0u) {{\n\
+                         unique_expert_ids[u] = e;\n\
+                         csr_offsets[u] = off;\n\
+                         atomic_store_explicit(&s_offsets[e], off, memory_order_relaxed);\n\
+                         u += 1u;\n\
+                         off += c;\n\
+                     }}\n\
+                 }}\n\
+                 csr_offsets[u] = off;\n\
+                 num_unique_out[0] = u;\n\
+                 s_num_unique = u;\n\
+             }}\n\
+             threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             if (p.total_slots <= 1024u) {{\n\
+                 if (tid == 0u) {{\n\
+                     for (uint i = 0u; i < p.total_slots; ++i) {{\n\
+                         uint e = topk_ids[i];\n\
+                         if (e < n_exp) {{\n\
+                             uint pos = atomic_fetch_add_explicit(&s_offsets[e], 1u, memory_order_relaxed);\n\
+                             sorted_tok_slot[pos] = i;\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+             }} else {{\n\
+                 for (uint i = tid; i < p.total_slots; i += 256u) {{\n\
+                     uint e = topk_ids[i];\n\
+                     if (e < n_exp) {{\n\
+                         uint pos = atomic_fetch_add_explicit(&s_offsets[e], 1u, memory_order_relaxed);\n\
+                         sorted_tok_slot[pos] = i;\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+             threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n\
+             if (p.total_slots > 1024u) {{\n\
+                 uint nu = s_num_unique;\n\
+                 for (uint u = tid; u < nu; u += 256u) {{\n\
+                     uint lo = csr_offsets[u];\n\
+                     uint hi = csr_offsets[u + 1u];\n\
+                     for (uint a = lo + 1u; a < hi; ++a) {{\n\
+                         uint key = sorted_tok_slot[a];\n\
+                         uint b = a;\n\
+                         while (b > lo && sorted_tok_slot[b - 1u] > key) {{\n\
+                             sorted_tok_slot[b] = sorted_tok_slot[b - 1u];\n\
+                             b -= 1u;\n\
+                         }}\n\
+                         sorted_tok_slot[b] = key;\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Emits Metal CSR multi-token weight-reuse Gate+Up+SwiGLU across NVFP4-PE, MXFP4, AbsVQ-4D256, and AbsVQ-8D4096."
+)]
+fn emit_expert_gate_up_csr_metal(
+    out: &mut String,
+    sym: &str,
+    spec: &MoeSpec,
+    sig: &str,
+) -> [u32; 3] {
+    let body = match spec.weight_enc {
+        MoeWeightEnc::Nvfp4Pe => {
+            r"    uint n_blocks16 = p.hidden_dim >> 4u;
+    uint row_q_bytes = p.hidden_dim >> 1u;
+    ulong expert_row = ulong(expert_id) * ulong(p.inter_dim) + ulong(out_n);
+    device const uchar* gq = w_gate_q + expert_row * ulong(row_q_bytes);
+    device const uchar* gs = w_gate_s + expert_row * ulong(n_blocks16);
+    device const uchar* uq = w_up_q + expert_row * ulong(row_q_bytes);
+    device const uchar* us = w_up_s + expert_row * ulong(n_blocks16);
+    float g_gs2 = w_gate_gs2[expert_id];
+    float u_gs2 = w_up_gs2[expert_id];
+    uint lane_blk = lane >> 2u;
+    uint lane_sub = (lane & 3u) * 2u;
+    uint lane_x = (lane & 3u) * 4u;
+    uint idx = start;
+    while (idx < end) {
+        uint bc = min(4u, end - idx);
+        uint ts0 = sorted_tok_slot[idx];
+        uint ts1 = (bc >= 2u) ? sorted_tok_slot[idx + 1u] : ts0;
+        uint ts2 = (bc >= 3u) ? sorted_tok_slot[idx + 2u] : ts0;
+        uint ts3 = (bc >= 4u) ? sorted_tok_slot[idx + 3u] : ts0;
+        device const bfloat* x0 = x + ulong(ts0 / p.topk) * ulong(p.hidden_dim);
+        device const bfloat* x1 = x + ulong(ts1 / p.topk) * ulong(p.hidden_dim);
+        device const bfloat* x2 = x + ulong(ts2 / p.topk) * ulong(p.hidden_dim);
+        device const bfloat* x3 = x + ulong(ts3 / p.topk) * ulong(p.hidden_dim);
+        float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
+        float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
+        for (uint b0 = 0u; b0 < n_blocks16; b0 += 8u) {
+            uint b = b0 + lane_blk;
+            if (b < n_blocks16) {
+                uchar g0 = gq[b * 8u + lane_sub], g1 = gq[b * 8u + lane_sub + 1u];
+                float sg_v = ::e4m3_to_f32(gs[b]);
+                float4 wg = float4(laminar_metal::E2M1_LUT[g0 & 0xFu], laminar_metal::E2M1_LUT[g0 >> 4u], laminar_metal::E2M1_LUT[g1 & 0xFu], laminar_metal::E2M1_LUT[g1 >> 4u]) * sg_v;
+                uchar u0 = uq[b * 8u + lane_sub], u1 = uq[b * 8u + lane_sub + 1u];
+                float su_v = ::e4m3_to_f32(us[b]);
+                float4 wu = float4(laminar_metal::E2M1_LUT[u0 & 0xFu], laminar_metal::E2M1_LUT[u0 >> 4u], laminar_metal::E2M1_LUT[u1 & 0xFu], laminar_metal::E2M1_LUT[u1 >> 4u]) * su_v;
+                uint xoff = b * 16u + lane_x;
+                float4 xv0 = float4(*(device const bfloat4*)(x0 + xoff));
+                ag0 += dot(wg, xv0); au0 += dot(wu, xv0);
+                if (bc >= 2u) { float4 xv1 = float4(*(device const bfloat4*)(x1 + xoff)); ag1 += dot(wg, xv1); au1 += dot(wu, xv1); }
+                if (bc >= 3u) { float4 xv2 = float4(*(device const bfloat4*)(x2 + xoff)); ag2 += dot(wg, xv2); au2 += dot(wu, xv2); }
+                if (bc >= 4u) { float4 xv3 = float4(*(device const bfloat4*)(x3 + xoff)); ag3 += dot(wg, xv3); au3 += dot(wu, xv3); }
+            }
+        }
+        ag0 = simd_sum(ag0) * g_gs2; au0 = simd_sum(au0) * u_gs2;
+        if (bc >= 2u) { ag1 = simd_sum(ag1) * g_gs2; au1 = simd_sum(au1) * u_gs2; }
+        if (bc >= 3u) { ag2 = simd_sum(ag2) * g_gs2; au2 = simd_sum(au2) * u_gs2; }
+        if (bc >= 4u) { ag3 = simd_sum(ag3) * g_gs2; au3 = simd_sum(au3) * u_gs2; }
+        if (lane == 0u) {
+            if (p.swiglu_limit > 0.0f) {
+                ag0 = min(ag0, p.swiglu_limit); au0 = clamp(au0, -p.swiglu_limit, p.swiglu_limit);
+                if (bc >= 2u) { ag1 = min(ag1, p.swiglu_limit); au1 = clamp(au1, -p.swiglu_limit, p.swiglu_limit); }
+                if (bc >= 3u) { ag2 = min(ag2, p.swiglu_limit); au2 = clamp(au2, -p.swiglu_limit, p.swiglu_limit); }
+                if (bc >= 4u) { ag3 = min(ag3, p.swiglu_limit); au3 = clamp(au3, -p.swiglu_limit, p.swiglu_limit); }
+            }
+            expert_hidden[ulong(ts0) * ulong(p.inter_dim) + ulong(out_n)] = bfloat(::silu_f32(ag0) * au0);
+            if (bc >= 2u) expert_hidden[ulong(ts1) * ulong(p.inter_dim) + ulong(out_n)] = bfloat(::silu_f32(ag1) * au1);
+            if (bc >= 3u) expert_hidden[ulong(ts2) * ulong(p.inter_dim) + ulong(out_n)] = bfloat(::silu_f32(ag2) * au2);
+            if (bc >= 4u) expert_hidden[ulong(ts3) * ulong(p.inter_dim) + ulong(out_n)] = bfloat(::silu_f32(ag3) * au3);
+        }
+        idx += bc;
+    }"
+        }
+        MoeWeightEnc::Mxfp4 => {
+            r"    uint n_blocks = p.hidden_dim >> 5u;
+    uint row_q_bytes = p.hidden_dim >> 1u;
+    ulong expert_row = ulong(expert_id) * ulong(p.inter_dim) + ulong(out_n);
+    device const uchar* gq = w_gate_q + expert_row * ulong(row_q_bytes);
+    device const uchar* gs = w_gate_s + expert_row * ulong(n_blocks);
+    device const uchar* uq = w_up_q + expert_row * ulong(row_q_bytes);
+    device const uchar* us = w_up_s + expert_row * ulong(n_blocks);
+    uint lane_blk = lane >> 3u;
+    uint lane_in_blk = (lane & 7u) * 2u;
+    uint lane_x_off = (lane & 7u) * 4u;
+    uint idx = start;
+    while (idx < end) {
+        uint bc = min(4u, end - idx);
+        uint ts0 = sorted_tok_slot[idx];
+        uint ts1 = (bc >= 2u) ? sorted_tok_slot[idx + 1u] : ts0;
+        uint ts2 = (bc >= 3u) ? sorted_tok_slot[idx + 2u] : ts0;
+        uint ts3 = (bc >= 4u) ? sorted_tok_slot[idx + 3u] : ts0;
+        device const bfloat* x0 = x + ulong(ts0 / p.topk) * ulong(p.hidden_dim);
+        device const bfloat* x1 = x + ulong(ts1 / p.topk) * ulong(p.hidden_dim);
+        device const bfloat* x2 = x + ulong(ts2 / p.topk) * ulong(p.hidden_dim);
+        device const bfloat* x3 = x + ulong(ts3 / p.topk) * ulong(p.hidden_dim);
+        float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
+        float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
+        for (uint b0 = 0u; b0 < n_blocks; b0 += 4u) {
+            uint b = b0 + lane_blk;
+            if (b < n_blocks) {
+                uint q_off = b * 16u + lane_in_blk;
+                float scg = laminar_moe_metal::e8m0_to_float(gs[b]);
+                uchar g0 = gq[q_off], g1 = gq[q_off + 1u];
+                float4 wg = float4(laminar_metal::E2M1_LUT[g0 & 0xFu], laminar_metal::E2M1_LUT[g0 >> 4u], laminar_metal::E2M1_LUT[g1 & 0xFu], laminar_metal::E2M1_LUT[g1 >> 4u]) * scg;
+                float scu = laminar_moe_metal::e8m0_to_float(us[b]);
+                uchar u0 = uq[q_off], u1 = uq[q_off + 1u];
+                float4 wu = float4(laminar_metal::E2M1_LUT[u0 & 0xFu], laminar_metal::E2M1_LUT[u0 >> 4u], laminar_metal::E2M1_LUT[u1 & 0xFu], laminar_metal::E2M1_LUT[u1 >> 4u]) * scu;
+                uint xoff = b * 32u + lane_x_off;
+                float4 xv0 = float4(*(device const bfloat4*)(x0 + xoff));
+                ag0 += dot(wg, xv0); au0 += dot(wu, xv0);
+                if (bc >= 2u) { float4 xv1 = float4(*(device const bfloat4*)(x1 + xoff)); ag1 += dot(wg, xv1); au1 += dot(wu, xv1); }
+                if (bc >= 3u) { float4 xv2 = float4(*(device const bfloat4*)(x2 + xoff)); ag2 += dot(wg, xv2); au2 += dot(wu, xv2); }
+                if (bc >= 4u) { float4 xv3 = float4(*(device const bfloat4*)(x3 + xoff)); ag3 += dot(wg, xv3); au3 += dot(wu, xv3); }
+            }
+        }
+        ag0 = simd_sum(ag0); au0 = simd_sum(au0);
+        if (bc >= 2u) { ag1 = simd_sum(ag1); au1 = simd_sum(au1); }
+        if (bc >= 3u) { ag2 = simd_sum(ag2); au2 = simd_sum(au2); }
+        if (bc >= 4u) { ag3 = simd_sum(ag3); au3 = simd_sum(au3); }
+        if (lane == 0u) {
+            if (p.swiglu_limit > 0.0f) {
+                ag0 = min(ag0, p.swiglu_limit); au0 = clamp(au0, -p.swiglu_limit, p.swiglu_limit);
+                if (bc >= 2u) { ag1 = min(ag1, p.swiglu_limit); au1 = clamp(au1, -p.swiglu_limit, p.swiglu_limit); }
+                if (bc >= 3u) { ag2 = min(ag2, p.swiglu_limit); au2 = clamp(au2, -p.swiglu_limit, p.swiglu_limit); }
+                if (bc >= 4u) { ag3 = min(ag3, p.swiglu_limit); au3 = clamp(au3, -p.swiglu_limit, p.swiglu_limit); }
+            }
+            expert_hidden[ulong(ts0) * ulong(p.inter_dim) + ulong(out_n)] = bfloat(::silu_f32(ag0) * au0);
+            if (bc >= 2u) expert_hidden[ulong(ts1) * ulong(p.inter_dim) + ulong(out_n)] = bfloat(::silu_f32(ag1) * au1);
+            if (bc >= 3u) expert_hidden[ulong(ts2) * ulong(p.inter_dim) + ulong(out_n)] = bfloat(::silu_f32(ag2) * au2);
+            if (bc >= 4u) expert_hidden[ulong(ts3) * ulong(p.inter_dim) + ulong(out_n)] = bfloat(::silu_f32(ag3) * au3);
+        }
+        idx += bc;
+    }"
+        }
+        MoeWeightEnc::AbsVq4d256 => {
+            r"    uint n_chunks = p.hidden_dim >> 8u;
+    uint row_bytes = n_chunks * 96u;
+    uint row_scales = p.hidden_dim >> p.group_shift;
+    ulong expert_row = ulong(expert_id) * ulong(p.inter_dim) + ulong(out_n);
+    device const uchar* gq_ptr = w_gate_q + expert_row * ulong(row_bytes);
+    device const half* gs_ptr = w_gate_s + expert_row * ulong(row_scales);
+    device const uchar* uq_ptr = w_up_q + expert_row * ulong(row_bytes);
+    device const half* us_ptr = w_up_s + expert_row * ulong(row_scales);
+    uint idx = start;
+    while (idx < end) {
+        uint bc = min(4u, end - idx);
+        uint ts0 = sorted_tok_slot[idx];
+        uint ts1 = (bc >= 2u) ? sorted_tok_slot[idx + 1u] : ts0;
+        uint ts2 = (bc >= 3u) ? sorted_tok_slot[idx + 2u] : ts0;
+        uint ts3 = (bc >= 4u) ? sorted_tok_slot[idx + 3u] : ts0;
+        device const bfloat* x0 = x + ulong(ts0 / p.topk) * ulong(p.hidden_dim);
+        device const bfloat* x1 = x + ulong(ts1 / p.topk) * ulong(p.hidden_dim);
+        device const bfloat* x2 = x + ulong(ts2 / p.topk) * ulong(p.hidden_dim);
+        device const bfloat* x3 = x + ulong(ts3 / p.topk) * ulong(p.hidden_dim);
+        float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
+        float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
+        for (uint ch = 0u; ch < n_chunks; ++ch) {
+            uint c0 = ch << 8u;
+            uint s_idx = (c0 + lane * 8u) >> p.group_shift;
+            device const uchar* g_ch = gq_ptr + ulong(ch) * 96ul;
+            uint g_idxs = uint(*(device const ushort*)(g_ch + lane * 2u));
+            float g_sc = float(gs_ptr[s_idx]) * 0.015625f;
+            float wg[8];
+            laminar_moe_metal::absvq_decode4x2(cb_u8, g_idxs & 0xffu, g_idxs >> 8u, uint(g_ch[64u + lane]), g_sc, wg);
+            device const uchar* u_ch = uq_ptr + ulong(ch) * 96ul;
+            uint u_idxs = uint(*(device const ushort*)(u_ch + lane * 2u));
+            float u_sc = float(us_ptr[s_idx]) * 0.015625f;
+            float wu[8];
+            laminar_moe_metal::absvq_decode4x2(cb_u8, u_idxs & 0xffu, u_idxs >> 8u, uint(u_ch[64u + lane]), u_sc, wu);
+            {
+                bfloat4 a0 = *(device const bfloat4*)(x0 + c0 + lane * 8u);
+                bfloat4 a1 = *(device const bfloat4*)(x0 + c0 + lane * 8u + 4u);
+                float rx[8] = { float(a0.x), float(a0.y), float(a0.z), float(a0.w), float(a1.x), float(a1.y), float(a1.z), float(a1.w) };
+                if (p.pre_rotated == 0u) laminar_moe_metal::fwht256_simd(rx, lane);
+                ag0 += laminar_moe_metal::dot8_f32(wg, rx); au0 += laminar_moe_metal::dot8_f32(wu, rx);
+            }
+            if (bc >= 2u) {
+                bfloat4 a0 = *(device const bfloat4*)(x1 + c0 + lane * 8u);
+                bfloat4 a1 = *(device const bfloat4*)(x1 + c0 + lane * 8u + 4u);
+                float rx[8] = { float(a0.x), float(a0.y), float(a0.z), float(a0.w), float(a1.x), float(a1.y), float(a1.z), float(a1.w) };
+                if (p.pre_rotated == 0u) laminar_moe_metal::fwht256_simd(rx, lane);
+                ag1 += laminar_moe_metal::dot8_f32(wg, rx); au1 += laminar_moe_metal::dot8_f32(wu, rx);
+            }
+            if (bc >= 3u) {
+                bfloat4 a0 = *(device const bfloat4*)(x2 + c0 + lane * 8u);
+                bfloat4 a1 = *(device const bfloat4*)(x2 + c0 + lane * 8u + 4u);
+                float rx[8] = { float(a0.x), float(a0.y), float(a0.z), float(a0.w), float(a1.x), float(a1.y), float(a1.z), float(a1.w) };
+                if (p.pre_rotated == 0u) laminar_moe_metal::fwht256_simd(rx, lane);
+                ag2 += laminar_moe_metal::dot8_f32(wg, rx); au2 += laminar_moe_metal::dot8_f32(wu, rx);
+            }
+            if (bc >= 4u) {
+                bfloat4 a0 = *(device const bfloat4*)(x3 + c0 + lane * 8u);
+                bfloat4 a1 = *(device const bfloat4*)(x3 + c0 + lane * 8u + 4u);
+                float rx[8] = { float(a0.x), float(a0.y), float(a0.z), float(a0.w), float(a1.x), float(a1.y), float(a1.z), float(a1.w) };
+                if (p.pre_rotated == 0u) laminar_moe_metal::fwht256_simd(rx, lane);
+                ag3 += laminar_moe_metal::dot8_f32(wg, rx); au3 += laminar_moe_metal::dot8_f32(wu, rx);
+            }
+        }
+        ag0 = simd_sum(ag0); au0 = simd_sum(au0);
+        if (bc >= 2u) { ag1 = simd_sum(ag1); au1 = simd_sum(au1); }
+        if (bc >= 3u) { ag2 = simd_sum(ag2); au2 = simd_sum(au2); }
+        if (bc >= 4u) { ag3 = simd_sum(ag3); au3 = simd_sum(au3); }
+        if (lane == 0u) {
+            if (p.swiglu_limit > 0.0f) {
+                ag0 = min(ag0, p.swiglu_limit); au0 = clamp(au0, -p.swiglu_limit, p.swiglu_limit);
+                if (bc >= 2u) { ag1 = min(ag1, p.swiglu_limit); au1 = clamp(au1, -p.swiglu_limit, p.swiglu_limit); }
+                if (bc >= 3u) { ag2 = min(ag2, p.swiglu_limit); au2 = clamp(au2, -p.swiglu_limit, p.swiglu_limit); }
+                if (bc >= 4u) { ag3 = min(ag3, p.swiglu_limit); au3 = clamp(au3, -p.swiglu_limit, p.swiglu_limit); }
+            }
+            expert_hidden[ulong(ts0) * ulong(p.inter_dim) + ulong(out_n)] = bfloat(::silu_f32(ag0) * au0);
+            if (bc >= 2u) expert_hidden[ulong(ts1) * ulong(p.inter_dim) + ulong(out_n)] = bfloat(::silu_f32(ag1) * au1);
+            if (bc >= 3u) expert_hidden[ulong(ts2) * ulong(p.inter_dim) + ulong(out_n)] = bfloat(::silu_f32(ag2) * au2);
+            if (bc >= 4u) expert_hidden[ulong(ts3) * ulong(p.inter_dim) + ulong(out_n)] = bfloat(::silu_f32(ag3) * au3);
+        }
+        idx += bc;
+    }"
+        }
+        MoeWeightEnc::AbsVq4096 => {
+            r"    uint n_chunks = p.hidden_dim >> 8u;
+    uint row_bytes = n_chunks * 80u;
+    uint row_scales = p.hidden_dim >> p.group_shift;
+    uint pair_off = (lane >> 1u) * 3u;
+    bool odd_lane = (lane & 1u) != 0u;
+    ulong expert_row = ulong(expert_id) * ulong(p.inter_dim) + ulong(out_n);
+    device const uchar* gq_ptr = w_gate_q + expert_row * ulong(row_bytes);
+    device const half* gs_ptr = w_gate_s + expert_row * ulong(row_scales);
+    device const uchar* uq_ptr = w_up_q + expert_row * ulong(row_bytes);
+    device const half* us_ptr = w_up_s + expert_row * ulong(row_scales);
+    uint idx = start;
+    while (idx < end) {
+        uint bc = min(4u, end - idx);
+        uint ts0 = sorted_tok_slot[idx];
+        uint ts1 = (bc >= 2u) ? sorted_tok_slot[idx + 1u] : ts0;
+        uint ts2 = (bc >= 3u) ? sorted_tok_slot[idx + 2u] : ts0;
+        uint ts3 = (bc >= 4u) ? sorted_tok_slot[idx + 3u] : ts0;
+        device const bfloat* x0 = x + ulong(ts0 / p.topk) * ulong(p.hidden_dim);
+        device const bfloat* x1 = x + ulong(ts1 / p.topk) * ulong(p.hidden_dim);
+        device const bfloat* x2 = x + ulong(ts2 / p.topk) * ulong(p.hidden_dim);
+        device const bfloat* x3 = x + ulong(ts3 / p.topk) * ulong(p.hidden_dim);
+        float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
+        float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
+        for (uint ch = 0u; ch < n_chunks; ++ch) {
+            uint c0 = ch << 8u;
+            uint s_idx = (c0 + lane * 8u) >> p.group_shift;
+            device const uchar* g_ch = gq_ptr + ulong(ch) * 80ul;
+            uint g_idx = odd_lane
+                ? ((uint(g_ch[pair_off + 1u]) >> 4u) | (uint(g_ch[pair_off + 2u]) << 4u))
+                : (uint(g_ch[pair_off]) | ((uint(g_ch[pair_off + 1u]) & 0x0fu) << 8u));
+            float g_sc = float(gs_ptr[s_idx]) * 0.015625f;
+            float wg[8];
+            laminar_moe_metal::absvq_decode8(cb_u8, g_idx, uint(g_ch[48u + lane]), g_sc, wg);
+            device const uchar* u_ch = uq_ptr + ulong(ch) * 80ul;
+            uint u_idx = odd_lane
+                ? ((uint(u_ch[pair_off + 1u]) >> 4u) | (uint(u_ch[pair_off + 2u]) << 4u))
+                : (uint(u_ch[pair_off]) | ((uint(u_ch[pair_off + 1u]) & 0x0fu) << 8u));
+            float u_sc = float(us_ptr[s_idx]) * 0.015625f;
+            float wu[8];
+            laminar_moe_metal::absvq_decode8(cb_u8, u_idx, uint(u_ch[48u + lane]), u_sc, wu);
+            {
+                bfloat4 a0 = *(device const bfloat4*)(x0 + c0 + lane * 8u);
+                bfloat4 a1 = *(device const bfloat4*)(x0 + c0 + lane * 8u + 4u);
+                float rx[8] = { float(a0.x), float(a0.y), float(a0.z), float(a0.w), float(a1.x), float(a1.y), float(a1.z), float(a1.w) };
+                if (p.pre_rotated == 0u) laminar_moe_metal::fwht256_simd(rx, lane);
+                ag0 += laminar_moe_metal::dot8_f32(wg, rx); au0 += laminar_moe_metal::dot8_f32(wu, rx);
+            }
+            if (bc >= 2u) {
+                bfloat4 a0 = *(device const bfloat4*)(x1 + c0 + lane * 8u);
+                bfloat4 a1 = *(device const bfloat4*)(x1 + c0 + lane * 8u + 4u);
+                float rx[8] = { float(a0.x), float(a0.y), float(a0.z), float(a0.w), float(a1.x), float(a1.y), float(a1.z), float(a1.w) };
+                if (p.pre_rotated == 0u) laminar_moe_metal::fwht256_simd(rx, lane);
+                ag1 += laminar_moe_metal::dot8_f32(wg, rx); au1 += laminar_moe_metal::dot8_f32(wu, rx);
+            }
+            if (bc >= 3u) {
+                bfloat4 a0 = *(device const bfloat4*)(x2 + c0 + lane * 8u);
+                bfloat4 a1 = *(device const bfloat4*)(x2 + c0 + lane * 8u + 4u);
+                float rx[8] = { float(a0.x), float(a0.y), float(a0.z), float(a0.w), float(a1.x), float(a1.y), float(a1.z), float(a1.w) };
+                if (p.pre_rotated == 0u) laminar_moe_metal::fwht256_simd(rx, lane);
+                ag2 += laminar_moe_metal::dot8_f32(wg, rx); au2 += laminar_moe_metal::dot8_f32(wu, rx);
+            }
+            if (bc >= 4u) {
+                bfloat4 a0 = *(device const bfloat4*)(x3 + c0 + lane * 8u);
+                bfloat4 a1 = *(device const bfloat4*)(x3 + c0 + lane * 8u + 4u);
+                float rx[8] = { float(a0.x), float(a0.y), float(a0.z), float(a0.w), float(a1.x), float(a1.y), float(a1.z), float(a1.w) };
+                if (p.pre_rotated == 0u) laminar_moe_metal::fwht256_simd(rx, lane);
+                ag3 += laminar_moe_metal::dot8_f32(wg, rx); au3 += laminar_moe_metal::dot8_f32(wu, rx);
+            }
+        }
+        ag0 = simd_sum(ag0); au0 = simd_sum(au0);
+        if (bc >= 2u) { ag1 = simd_sum(ag1); au1 = simd_sum(au1); }
+        if (bc >= 3u) { ag2 = simd_sum(ag2); au2 = simd_sum(au2); }
+        if (bc >= 4u) { ag3 = simd_sum(ag3); au3 = simd_sum(au3); }
+        if (lane == 0u) {
+            if (p.swiglu_limit > 0.0f) {
+                ag0 = min(ag0, p.swiglu_limit); au0 = clamp(au0, -p.swiglu_limit, p.swiglu_limit);
+                if (bc >= 2u) { ag1 = min(ag1, p.swiglu_limit); au1 = clamp(au1, -p.swiglu_limit, p.swiglu_limit); }
+                if (bc >= 3u) { ag2 = min(ag2, p.swiglu_limit); au2 = clamp(au2, -p.swiglu_limit, p.swiglu_limit); }
+                if (bc >= 4u) { ag3 = min(ag3, p.swiglu_limit); au3 = clamp(au3, -p.swiglu_limit, p.swiglu_limit); }
+            }
+            expert_hidden[ulong(ts0) * ulong(p.inter_dim) + ulong(out_n)] = bfloat(::silu_f32(ag0) * au0);
+            if (bc >= 2u) expert_hidden[ulong(ts1) * ulong(p.inter_dim) + ulong(out_n)] = bfloat(::silu_f32(ag1) * au1);
+            if (bc >= 3u) expert_hidden[ulong(ts2) * ulong(p.inter_dim) + ulong(out_n)] = bfloat(::silu_f32(ag2) * au2);
+            if (bc >= 4u) expert_hidden[ulong(ts3) * ulong(p.inter_dim) + ulong(out_n)] = bfloat(::silu_f32(ag3) * au3);
+        }
+        idx += bc;
+    }"
+        }
+        _ => unreachable!("unsupported Metal CSR Gate+Up weight encoding"),
+    };
+    let _ = writeln!(
+        out,
+        "// Composable MoE IR (CSR multi-token weight-reuse Gate+Up+SwiGLU, weight = {})\n\
+         kernel void {sym}(\n\
+             {sig}\n\
+         ) {{\n\
+             (void)tid;\n\
+             uint out_n = tgid.x * 4u + sg;\n\
+             uint u = tgid.y;\n\
+             if (out_n >= p.inter_dim || u >= num_unique_out[0] || p.num_tokens == 0u || p.topk == 0u) return;\n\
+             uint expert_id = unique_expert_ids[u];\n\
+             uint start = csr_offsets[u];\n\
+             uint end = csr_offsets[u + 1u];\n\
+         {body}\n\
+         }}",
+        spec.weight_enc.keyword()
+    );
+    [
+        u32::try_from(spec.intermediate_dim.div_ceil(4))
+            .unwrap_or(1)
+            .max(1),
+        u32::try_from(spec.top_k).unwrap_or(1).max(1),
+        1,
+    ]
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Emits Metal 0-atomic deterministic CSR multi-token weight-reuse W2+Combine across NVFP4-PE, MXFP4, AbsVQ-4D256, and AbsVQ-8D4096."
+)]
+fn emit_expert_w2_combine_csr_metal(
+    out: &mut String,
+    sym: &str,
+    spec: &MoeSpec,
+    sig: &str,
+) -> [u32; 3] {
+    let body = match spec.weight_enc {
+        MoeWeightEnc::Nvfp4Pe => {
+            r"    uint n_blocks16 = p.hidden_dim >> 4u;
+    uint row_q_bytes = p.hidden_dim >> 1u;
+    uint lane_blk = lane >> 2u;
+    uint lane_sub = (lane & 3u) * 2u;
+    uint lane_x = (lane & 3u) * 4u;
+    for (uint u = 0u; u < n_uniq; ++u) {
+        uint expert_id = unique_expert_ids[u];
+        uint start = csr_offsets[u];
+        uint end = csr_offsets[u + 1u];
+        ulong expert_row = ulong(expert_id) * ulong(p.latent_dim) + ulong(out_d);
+        device const uchar* q_ptr = w2_q + expert_row * ulong(row_q_bytes);
+        device const uchar* s_ptr = w2_s + expert_row * ulong(n_blocks16);
+        float gs = w_gs2[expert_id];
+        uint idx = start;
+        while (idx < end) {
+            uint ts0 = 0u, ts1 = 0u, ts2 = 0u, ts3 = 0u;
+            uint lt0 = 0u, lt1 = 0u, lt2 = 0u, lt3 = 0u;
+            uint bc = 0u;
+            while (idx < end && bc < 4u) {
+                uint ts = sorted_tok_slot[idx++];
+                uint tok = ts / p.topk;
+                if (tok >= t_base && tok < t_end) {
+                    uint lt = tok - t_base;
+                    if (bc == 0u) { ts0 = ts; lt0 = lt; }
+                    else if (bc == 1u) { ts1 = ts; lt1 = lt; }
+                    else if (bc == 2u) { ts2 = ts; lt2 = lt; }
+                    else { ts3 = ts; lt3 = lt; }
+                    bc += 1u;
+                }
+            }
+            if (bc == 0u) break;
+            device const bfloat* h0 = expert_hidden + ulong(ts0) * ulong(p.hidden_dim);
+            device const bfloat* h1 = expert_hidden + ulong(ts1) * ulong(p.hidden_dim);
+            device const bfloat* h2 = expert_hidden + ulong(ts2) * ulong(p.hidden_dim);
+            device const bfloat* h3 = expert_hidden + ulong(ts3) * ulong(p.hidden_dim);
+            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+            for (uint b0 = 0u; b0 < n_blocks16; b0 += 8u) {
+                uint b = b0 + lane_blk;
+                if (b < n_blocks16) {
+                    float sc = ::e4m3_to_f32(s_ptr[b]);
+                    uchar b_lo = q_ptr[b * 8u + lane_sub];
+                    uchar b_hi = q_ptr[b * 8u + lane_sub + 1u];
+                    float4 wv = float4(laminar_metal::E2M1_LUT[b_lo & 0xFu], laminar_metal::E2M1_LUT[b_lo >> 4u], laminar_metal::E2M1_LUT[b_hi & 0xFu], laminar_metal::E2M1_LUT[b_hi >> 4u]) * sc;
+                    uint hoff = b * 16u + lane_x;
+                    acc0 += dot(wv, float4(*(device const bfloat4*)(h0 + hoff)));
+                    if (bc >= 2u) acc1 += dot(wv, float4(*(device const bfloat4*)(h1 + hoff)));
+                    if (bc >= 3u) acc2 += dot(wv, float4(*(device const bfloat4*)(h2 + hoff)));
+                    if (bc >= 4u) acc3 += dot(wv, float4(*(device const bfloat4*)(h3 + hoff)));
+                }
+            }
+            acc0 = simd_sum(acc0);
+            if (bc >= 2u) acc1 = simd_sum(acc1);
+            if (bc >= 3u) acc2 = simd_sum(acc2);
+            if (bc >= 4u) acc3 = simd_sum(acc3);
+            if (lane == 0u) {
+                s_tot[sg][lt0] = fma(acc0, topk_weights[ts0] * gs, s_tot[sg][lt0]);
+                if (bc >= 2u) s_tot[sg][lt1] = fma(acc1, topk_weights[ts1] * gs, s_tot[sg][lt1]);
+                if (bc >= 3u) s_tot[sg][lt2] = fma(acc2, topk_weights[ts2] * gs, s_tot[sg][lt2]);
+                if (bc >= 4u) s_tot[sg][lt3] = fma(acc3, topk_weights[ts3] * gs, s_tot[sg][lt3]);
+            }
+        }
+    }"
+        }
+        MoeWeightEnc::Mxfp4 => {
+            r"    uint n_blocks = p.hidden_dim >> 5u;
+    uint row_q_bytes = p.hidden_dim >> 1u;
+    uint lane_blk = lane >> 3u;
+    uint lane_in_blk = (lane & 7u) * 2u;
+    uint lane_x_off = (lane & 7u) * 4u;
+    for (uint u = 0u; u < n_uniq; ++u) {
+        uint expert_id = unique_expert_ids[u];
+        uint start = csr_offsets[u];
+        uint end = csr_offsets[u + 1u];
+        ulong expert_row = ulong(expert_id) * ulong(p.latent_dim) + ulong(out_d);
+        device const uchar* q_ptr = w2_q + expert_row * ulong(row_q_bytes);
+        device const uchar* s_ptr = w2_s + expert_row * ulong(n_blocks);
+        uint idx = start;
+        while (idx < end) {
+            uint ts0 = 0u, ts1 = 0u, ts2 = 0u, ts3 = 0u;
+            uint lt0 = 0u, lt1 = 0u, lt2 = 0u, lt3 = 0u;
+            uint bc = 0u;
+            while (idx < end && bc < 4u) {
+                uint ts = sorted_tok_slot[idx++];
+                uint tok = ts / p.topk;
+                if (tok >= t_base && tok < t_end) {
+                    uint lt = tok - t_base;
+                    if (bc == 0u) { ts0 = ts; lt0 = lt; }
+                    else if (bc == 1u) { ts1 = ts; lt1 = lt; }
+                    else if (bc == 2u) { ts2 = ts; lt2 = lt; }
+                    else { ts3 = ts; lt3 = lt; }
+                    bc += 1u;
+                }
+            }
+            if (bc == 0u) break;
+            device const bfloat* h0 = expert_hidden + ulong(ts0) * ulong(p.hidden_dim);
+            device const bfloat* h1 = expert_hidden + ulong(ts1) * ulong(p.hidden_dim);
+            device const bfloat* h2 = expert_hidden + ulong(ts2) * ulong(p.hidden_dim);
+            device const bfloat* h3 = expert_hidden + ulong(ts3) * ulong(p.hidden_dim);
+            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+            for (uint b0 = 0u; b0 < n_blocks; b0 += 4u) {
+                uint b = b0 + lane_blk;
+                if (b < n_blocks) {
+                    float sc = laminar_moe_metal::e8m0_to_float(s_ptr[b]);
+                    uint q_off = b * 16u + lane_in_blk;
+                    uchar b0_q = q_ptr[q_off], b1_q = q_ptr[q_off + 1u];
+                    float4 wv = float4(laminar_metal::E2M1_LUT[b0_q & 0xFu], laminar_metal::E2M1_LUT[b0_q >> 4u], laminar_metal::E2M1_LUT[b1_q & 0xFu], laminar_metal::E2M1_LUT[b1_q >> 4u]) * sc;
+                    uint hoff = b * 32u + lane_x_off;
+                    acc0 += dot(wv, float4(*(device const bfloat4*)(h0 + hoff)));
+                    if (bc >= 2u) acc1 += dot(wv, float4(*(device const bfloat4*)(h1 + hoff)));
+                    if (bc >= 3u) acc2 += dot(wv, float4(*(device const bfloat4*)(h2 + hoff)));
+                    if (bc >= 4u) acc3 += dot(wv, float4(*(device const bfloat4*)(h3 + hoff)));
+                }
+            }
+            acc0 = simd_sum(acc0);
+            if (bc >= 2u) acc1 = simd_sum(acc1);
+            if (bc >= 3u) acc2 = simd_sum(acc2);
+            if (bc >= 4u) acc3 = simd_sum(acc3);
+            if (lane == 0u) {
+                s_tot[sg][lt0] = fma(acc0, topk_weights[ts0], s_tot[sg][lt0]);
+                if (bc >= 2u) s_tot[sg][lt1] = fma(acc1, topk_weights[ts1], s_tot[sg][lt1]);
+                if (bc >= 3u) s_tot[sg][lt2] = fma(acc2, topk_weights[ts2], s_tot[sg][lt2]);
+                if (bc >= 4u) s_tot[sg][lt3] = fma(acc3, topk_weights[ts3], s_tot[sg][lt3]);
+            }
+        }
+    }"
+        }
+        MoeWeightEnc::AbsVq4d256 => {
+            r"    uint n_chunks = p.hidden_dim >> 8u;
+    uint row_bytes = n_chunks * 96u;
+    uint row_scales = p.hidden_dim >> p.group_shift;
+    for (uint u = 0u; u < n_uniq; ++u) {
+        uint expert_id = unique_expert_ids[u];
+        uint start = csr_offsets[u];
+        uint end = csr_offsets[u + 1u];
+        ulong expert_row = ulong(expert_id) * ulong(p.latent_dim) + ulong(out_d);
+        device const uchar* q_ptr = w2_q + expert_row * ulong(row_bytes);
+        device const half* s_ptr = w2_s + expert_row * ulong(row_scales);
+        uint idx = start;
+        while (idx < end) {
+            uint ts0 = 0u, ts1 = 0u, ts2 = 0u, ts3 = 0u;
+            uint lt0 = 0u, lt1 = 0u, lt2 = 0u, lt3 = 0u;
+            uint bc = 0u;
+            while (idx < end && bc < 4u) {
+                uint ts = sorted_tok_slot[idx++];
+                uint tok = ts / p.topk;
+                if (tok >= t_base && tok < t_end) {
+                    uint lt = tok - t_base;
+                    if (bc == 0u) { ts0 = ts; lt0 = lt; }
+                    else if (bc == 1u) { ts1 = ts; lt1 = lt; }
+                    else if (bc == 2u) { ts2 = ts; lt2 = lt; }
+                    else { ts3 = ts; lt3 = lt; }
+                    bc += 1u;
+                }
+            }
+            if (bc == 0u) break;
+            device const bfloat* h0 = expert_hidden + ulong(ts0) * ulong(p.hidden_dim);
+            device const bfloat* h1 = expert_hidden + ulong(ts1) * ulong(p.hidden_dim);
+            device const bfloat* h2 = expert_hidden + ulong(ts2) * ulong(p.hidden_dim);
+            device const bfloat* h3 = expert_hidden + ulong(ts3) * ulong(p.hidden_dim);
+            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+            for (uint ch = 0u; ch < n_chunks; ++ch) {
+                uint c0 = ch << 8u;
+                device const uchar* ch_q = q_ptr + ulong(ch) * 96ul;
+                uint idxs = uint(*(device const ushort*)(ch_q + lane * 2u));
+                uint s_idx = (c0 + lane * 8u) >> p.group_shift;
+                float sc64 = float(s_ptr[s_idx]) * 0.015625f;
+                float wv[8];
+                laminar_moe_metal::absvq_decode4x2(cb_u8, idxs & 0xffu, idxs >> 8u, uint(ch_q[64u + lane]), sc64, wv);
+                {
+                    bfloat4 a0 = *(device const bfloat4*)(h0 + c0 + lane * 8u);
+                    bfloat4 a1 = *(device const bfloat4*)(h0 + c0 + lane * 8u + 4u);
+                    float x[8] = { float(a0.x), float(a0.y), float(a0.z), float(a0.w), float(a1.x), float(a1.y), float(a1.z), float(a1.w) };
+                    if (p.pre_rotated == 0u) laminar_moe_metal::fwht256_simd(x, lane);
+                    acc0 += laminar_moe_metal::dot8_f32(wv, x);
+                }
+                if (bc >= 2u) {
+                    bfloat4 a0 = *(device const bfloat4*)(h1 + c0 + lane * 8u);
+                    bfloat4 a1 = *(device const bfloat4*)(h1 + c0 + lane * 8u + 4u);
+                    float x[8] = { float(a0.x), float(a0.y), float(a0.z), float(a0.w), float(a1.x), float(a1.y), float(a1.z), float(a1.w) };
+                    if (p.pre_rotated == 0u) laminar_moe_metal::fwht256_simd(x, lane);
+                    acc1 += laminar_moe_metal::dot8_f32(wv, x);
+                }
+                if (bc >= 3u) {
+                    bfloat4 a0 = *(device const bfloat4*)(h2 + c0 + lane * 8u);
+                    bfloat4 a1 = *(device const bfloat4*)(h2 + c0 + lane * 8u + 4u);
+                    float x[8] = { float(a0.x), float(a0.y), float(a0.z), float(a0.w), float(a1.x), float(a1.y), float(a1.z), float(a1.w) };
+                    if (p.pre_rotated == 0u) laminar_moe_metal::fwht256_simd(x, lane);
+                    acc2 += laminar_moe_metal::dot8_f32(wv, x);
+                }
+                if (bc >= 4u) {
+                    bfloat4 a0 = *(device const bfloat4*)(h3 + c0 + lane * 8u);
+                    bfloat4 a1 = *(device const bfloat4*)(h3 + c0 + lane * 8u + 4u);
+                    float x[8] = { float(a0.x), float(a0.y), float(a0.z), float(a0.w), float(a1.x), float(a1.y), float(a1.z), float(a1.w) };
+                    if (p.pre_rotated == 0u) laminar_moe_metal::fwht256_simd(x, lane);
+                    acc3 += laminar_moe_metal::dot8_f32(wv, x);
+                }
+            }
+            acc0 = simd_sum(acc0);
+            if (bc >= 2u) acc1 = simd_sum(acc1);
+            if (bc >= 3u) acc2 = simd_sum(acc2);
+            if (bc >= 4u) acc3 = simd_sum(acc3);
+            if (lane == 0u) {
+                s_tot[sg][lt0] = fma(acc0, topk_weights[ts0], s_tot[sg][lt0]);
+                if (bc >= 2u) s_tot[sg][lt1] = fma(acc1, topk_weights[ts1], s_tot[sg][lt1]);
+                if (bc >= 3u) s_tot[sg][lt2] = fma(acc2, topk_weights[ts2], s_tot[sg][lt2]);
+                if (bc >= 4u) s_tot[sg][lt3] = fma(acc3, topk_weights[ts3], s_tot[sg][lt3]);
+            }
+        }
+    }"
+        }
+        MoeWeightEnc::AbsVq4096 => {
+            r"    uint n_chunks = p.hidden_dim >> 8u;
+    uint row_bytes = n_chunks * 80u;
+    uint row_scales = p.hidden_dim >> p.group_shift;
+    uint pair_off = (lane >> 1u) * 3u;
+    bool odd_lane = (lane & 1u) != 0u;
+    for (uint u = 0u; u < n_uniq; ++u) {
+        uint expert_id = unique_expert_ids[u];
+        uint start = csr_offsets[u];
+        uint end = csr_offsets[u + 1u];
+        ulong expert_row = ulong(expert_id) * ulong(p.latent_dim) + ulong(out_d);
+        device const uchar* q_ptr = w2_q + expert_row * ulong(row_bytes);
+        device const half* s_ptr = w2_s + expert_row * ulong(row_scales);
+        uint idx = start;
+        while (idx < end) {
+            uint ts0 = 0u, ts1 = 0u, ts2 = 0u, ts3 = 0u;
+            uint lt0 = 0u, lt1 = 0u, lt2 = 0u, lt3 = 0u;
+            uint bc = 0u;
+            while (idx < end && bc < 4u) {
+                uint ts = sorted_tok_slot[idx++];
+                uint tok = ts / p.topk;
+                if (tok >= t_base && tok < t_end) {
+                    uint lt = tok - t_base;
+                    if (bc == 0u) { ts0 = ts; lt0 = lt; }
+                    else if (bc == 1u) { ts1 = ts; lt1 = lt; }
+                    else if (bc == 2u) { ts2 = ts; lt2 = lt; }
+                    else { ts3 = ts; lt3 = lt; }
+                    bc += 1u;
+                }
+            }
+            if (bc == 0u) break;
+            device const bfloat* h0 = expert_hidden + ulong(ts0) * ulong(p.hidden_dim);
+            device const bfloat* h1 = expert_hidden + ulong(ts1) * ulong(p.hidden_dim);
+            device const bfloat* h2 = expert_hidden + ulong(ts2) * ulong(p.hidden_dim);
+            device const bfloat* h3 = expert_hidden + ulong(ts3) * ulong(p.hidden_dim);
+            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+            for (uint ch = 0u; ch < n_chunks; ++ch) {
+                uint c0 = ch << 8u;
+                device const uchar* ch_q = q_ptr + ulong(ch) * 80ul;
+                uint q_idx = odd_lane
+                    ? ((uint(ch_q[pair_off + 1u]) >> 4u) | (uint(ch_q[pair_off + 2u]) << 4u))
+                    : (uint(ch_q[pair_off]) | ((uint(ch_q[pair_off + 1u]) & 0x0fu) << 8u));
+                uint s_idx = (c0 + lane * 8u) >> p.group_shift;
+                float sc64 = float(s_ptr[s_idx]) * 0.015625f;
+                float wv[8];
+                laminar_moe_metal::absvq_decode8(cb_u8, q_idx, uint(ch_q[48u + lane]), sc64, wv);
+                {
+                    bfloat4 a0 = *(device const bfloat4*)(h0 + c0 + lane * 8u);
+                    bfloat4 a1 = *(device const bfloat4*)(h0 + c0 + lane * 8u + 4u);
+                    float x[8] = { float(a0.x), float(a0.y), float(a0.z), float(a0.w), float(a1.x), float(a1.y), float(a1.z), float(a1.w) };
+                    if (p.pre_rotated == 0u) laminar_moe_metal::fwht256_simd(x, lane);
+                    acc0 += laminar_moe_metal::dot8_f32(wv, x);
+                }
+                if (bc >= 2u) {
+                    bfloat4 a0 = *(device const bfloat4*)(h1 + c0 + lane * 8u);
+                    bfloat4 a1 = *(device const bfloat4*)(h1 + c0 + lane * 8u + 4u);
+                    float x[8] = { float(a0.x), float(a0.y), float(a0.z), float(a0.w), float(a1.x), float(a1.y), float(a1.z), float(a1.w) };
+                    if (p.pre_rotated == 0u) laminar_moe_metal::fwht256_simd(x, lane);
+                    acc1 += laminar_moe_metal::dot8_f32(wv, x);
+                }
+                if (bc >= 3u) {
+                    bfloat4 a0 = *(device const bfloat4*)(h2 + c0 + lane * 8u);
+                    bfloat4 a1 = *(device const bfloat4*)(h2 + c0 + lane * 8u + 4u);
+                    float x[8] = { float(a0.x), float(a0.y), float(a0.z), float(a0.w), float(a1.x), float(a1.y), float(a1.z), float(a1.w) };
+                    if (p.pre_rotated == 0u) laminar_moe_metal::fwht256_simd(x, lane);
+                    acc2 += laminar_moe_metal::dot8_f32(wv, x);
+                }
+                if (bc >= 4u) {
+                    bfloat4 a0 = *(device const bfloat4*)(h3 + c0 + lane * 8u);
+                    bfloat4 a1 = *(device const bfloat4*)(h3 + c0 + lane * 8u + 4u);
+                    float x[8] = { float(a0.x), float(a0.y), float(a0.z), float(a0.w), float(a1.x), float(a1.y), float(a1.z), float(a1.w) };
+                    if (p.pre_rotated == 0u) laminar_moe_metal::fwht256_simd(x, lane);
+                    acc3 += laminar_moe_metal::dot8_f32(wv, x);
+                }
+            }
+            acc0 = simd_sum(acc0);
+            if (bc >= 2u) acc1 = simd_sum(acc1);
+            if (bc >= 3u) acc2 = simd_sum(acc2);
+            if (bc >= 4u) acc3 = simd_sum(acc3);
+            if (lane == 0u) {
+                s_tot[sg][lt0] = fma(acc0, topk_weights[ts0], s_tot[sg][lt0]);
+                if (bc >= 2u) s_tot[sg][lt1] = fma(acc1, topk_weights[ts1], s_tot[sg][lt1]);
+                if (bc >= 3u) s_tot[sg][lt2] = fma(acc2, topk_weights[ts2], s_tot[sg][lt2]);
+                if (bc >= 4u) s_tot[sg][lt3] = fma(acc3, topk_weights[ts3], s_tot[sg][lt3]);
+            }
+        }
+    }"
+        }
+        _ => unreachable!("unsupported Metal CSR W2+Combine weight encoding"),
+    };
+    let _ = writeln!(
+        out,
+        "// Composable MoE IR (CSR multi-token weight-reuse W2+Combine, 0-atomic deterministic, weight = {})\n\
+         kernel void {sym}(\n\
+             {sig}\n\
+         ) {{\n\
+             (void)tid;\n\
+             threadgroup float s_tot[4][8];\n\
+             uint out_d = tgid.x * 4u + sg;\n\
+             uint t_base = tgid.y * 8u;\n\
+             if (out_d >= p.latent_dim || t_base >= p.num_tokens || p.topk == 0u) return;\n\
+             uint tc = min(8u, p.num_tokens - t_base);\n\
+             uint t_end = t_base + tc;\n\
+             if (lane < 8u) s_tot[sg][lane] = 0.0f;\n\
+             simdgroup_barrier(mem_flags::mem_threadgroup);\n\
+             uint n_uniq = num_unique_out[0];\n\
+         {body}\n\
+             simdgroup_barrier(mem_flags::mem_threadgroup);\n\
+             if (lane < tc) {{\n\
+                 latent_out[ulong(t_base + lane) * ulong(p.latent_dim) + ulong(out_d)] = bfloat(s_tot[sg][lane]);\n\
              }}\n\
          }}",
         spec.weight_enc.keyword()

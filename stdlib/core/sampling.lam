@@ -6,6 +6,14 @@ kernel laminar_argmax_f32 {
     );
 }
 
+#[doc("Canonical zero-host-sync GPU top-K selection (K <= 512) over FP32 scores, sorted ascending by index with index_offset and -1 sentinel padding.")]
+#[occupancy(min_blocks = 1, max_spills = 0)]
+kernel laminar_topk_f32_i32 {
+    utility_desc(
+        op = topk_f32_i32,
+    );
+}
+
 #[doc("Canonical DFlash-2 grouped 2-tap dynamic convolution across a draft block.")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel laminar_dflash_conv_apply {

@@ -33,3 +33,47 @@ kernel laminar_fwht256_bf16_to_f32(
         tile: (1, 1, 256),
     }
 }
+
+#[doc("Canonical batched 256-point normalized Fast Walsh-Hadamard Transform (BF16 -> BF16, 1 warp per 256-chunk, for hoisted pre-rotated AbsVQ MoE).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_fwht256_bf16(
+    act src: bf16,
+    out dst: bf16,
+    param rows: u32,
+    param k: u32,
+) {
+    tile_program group_rows(rows = k / 256, groups = rows, width = 256) {
+        let x = load_tile(src, group * k + row * 256);
+        let y = fwht256(x);
+        store_tile(dst, group * k + row * 256, y);
+    }
+
+    schedule {
+        threads: 32,
+        tile: (1, 1, 256),
+    }
+}
+
+#[doc("Canonical model-native block-16 NVFP4 (E2M1 nibbles + FP8 E4M3 scales with amax floor 6 * 2^-9) packer from BF16 rows.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_quant_pack_nvfp4_b16_bf16 {
+    utility_desc(
+        op = quant_pack_nvfp4_b16,
+    );
+}
+
+#[doc("Canonical GPU NVFP4 -> AbsVQ-4D-256 (96 B / 256w + f16 scales) quantizer via H_256 FWHT + GRID=9, CD=2.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_quant_nvfp4_to_absvq4d256 {
+    utility_desc(
+        op = quant_nvfp4_to_absvq4d256,
+    );
+}
+
+#[doc("Canonical GPU NVFP4 -> AbsVQ-8D-4096 (80 B / 256w + f16 scales) quantizer via H_256 FWHT + GRID=9, CD=2.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_quant_nvfp4_to_absvq4096 {
+    utility_desc(
+        op = quant_nvfp4_to_absvq4096,
+    );
+}

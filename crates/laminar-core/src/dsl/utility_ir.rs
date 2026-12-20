@@ -66,6 +66,17 @@ pub enum UtilityOp {
     GatedStreamInject,
     /// Block-32x32 FP8 E4M3 + UE8M0 W8A16 GEMV/GEMM (`y[m, n] = sum_k x[m, k] * fp8(w[n, k]) * 2^(scale[n/32, k/32] - 127)`).
     GemmFp8B32Ue8m0,
+    /// Zero-host-sync GPU top-K selection (`K <= 512`) over FP32 scores `[n_rows, score_stride]`,
+    /// sorted ascending by index with `index_offset` added and `-1` padding for masked (`-inf`/NaN) slots.
+    TopkF32I32,
+    /// Model-native block-16 NVFP4 (E2M1 nibbles + FP8 E4M3 scales with `amax = max(amax, 6 * 2^-9)`) packer from BF16 `[n_rows, dim]`.
+    QuantPackNvfp4B16,
+    /// Fast row-wise symmetric INT8 weight `[n, k]` + per-row F32 scale `[n]` x BF16 `x[m, k]` -> FP32 `y[m, n]` (with optional `out_mul` and `softcap`).
+    GemvInt8RowwiseF32,
+    /// GPU NVFP4 -> AbsVQ-4D-256 (`96 B / 256w` + `f16` scales) quantizer via `H_256` FWHT + `GRID=9, CD=2` codebook search.
+    QuantNvfp4ToAbsvq4d256,
+    /// GPU NVFP4 -> AbsVQ-8D-4096 (`80 B / 256w` + `f16` scales) quantizer via `H_256` FWHT + `GRID=9, CD=2` codebook search.
+    QuantNvfp4ToAbsvq4096,
 }
 
 impl UtilityOp {
@@ -93,6 +104,11 @@ impl UtilityOp {
             Self::MhcPost => "mhc_post",
             Self::GatedStreamInject => "gated_stream_inject",
             Self::GemmFp8B32Ue8m0 => "gemm_fp8_b32_ue8m0",
+            Self::TopkF32I32 => "topk_f32_i32",
+            Self::QuantPackNvfp4B16 => "quant_pack_nvfp4_b16",
+            Self::GemvInt8RowwiseF32 => "gemv_int8_rowwise_f32",
+            Self::QuantNvfp4ToAbsvq4d256 => "quant_nvfp4_to_absvq4d256",
+            Self::QuantNvfp4ToAbsvq4096 => "quant_nvfp4_to_absvq4096",
         }
     }
 }
@@ -126,12 +142,19 @@ impl UtilitySpec {
     #[must_use]
     pub const fn primary_encoding(&self) -> QuantEncoding {
         match self.op {
-            UtilityOp::EmbedQuant | UtilityOp::QuantActNvfp4 => QuantEncoding::Nvfp4,
+            UtilityOp::EmbedQuant
+            | UtilityOp::QuantActNvfp4
+            | UtilityOp::QuantPackNvfp4B16
+            | UtilityOp::QuantNvfp4ToAbsvq4d256
+            | UtilityOp::QuantNvfp4ToAbsvq4096 => QuantEncoding::Nvfp4,
             UtilityOp::QuantActFp8E4m3 | UtilityOp::GemvFp8 | UtilityOp::GemmFp8B32Ue8m0 => {
                 QuantEncoding::Fp8E4m3
             }
-            UtilityOp::QuantActInt8 | UtilityOp::LinearInt8Dp4a => QuantEncoding::Int8,
+            UtilityOp::QuantActInt8 | UtilityOp::LinearInt8Dp4a | UtilityOp::GemvInt8RowwiseF32 => {
+                QuantEncoding::Int8
+            }
             UtilityOp::Argmax
+            | UtilityOp::TopkF32I32
             | UtilityOp::EmbedWideInit
             | UtilityOp::Mamba2Conv1dSilu
             | UtilityOp::Mamba2SsdScan
@@ -166,9 +189,15 @@ impl UtilitySpec {
             | UtilityOp::MhcPre
             | UtilityOp::MhcPost
             | UtilityOp::GatedStreamInject
-            | UtilityOp::GemmFp8B32Ue8m0 => self.out_enc,
+            | UtilityOp::GemmFp8B32Ue8m0
+            | UtilityOp::GemvInt8RowwiseF32 => self.out_enc,
             UtilityOp::Argmax => QuantEncoding::U32,
-            UtilityOp::QuantActNvfp4 | UtilityOp::QuantActFp8E4m3 => QuantEncoding::U8,
+            UtilityOp::TopkF32I32 => QuantEncoding::I32,
+            UtilityOp::QuantActNvfp4
+            | UtilityOp::QuantActFp8E4m3
+            | UtilityOp::QuantPackNvfp4B16
+            | UtilityOp::QuantNvfp4ToAbsvq4d256
+            | UtilityOp::QuantNvfp4ToAbsvq4096 => QuantEncoding::U8,
             UtilityOp::QuantActInt8 => QuantEncoding::Int8,
         }
     }
@@ -415,6 +444,50 @@ impl UtilitySpec {
                 scl("k", QuantEncoding::U32),
                 scl("s_stride", QuantEncoding::U32),
             ],
+            UtilityOp::TopkF32I32 => vec![
+                buf("scores", ArgRole::ActivationIn, QuantEncoding::F32, true),
+                buf("topk_out", ArgRole::Output, QuantEncoding::I32, false),
+                scl("n_rows", QuantEncoding::U32),
+                scl("len", QuantEncoding::U32),
+                scl("score_stride", QuantEncoding::U32),
+                scl("top_k", QuantEncoding::U32),
+                scl("index_offset", QuantEncoding::I32),
+            ],
+            UtilityOp::QuantPackNvfp4B16 => vec![
+                buf("src", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf("dst_q", ArgRole::Output, QuantEncoding::U8, false),
+                buf("dst_s", ArgRole::Output, QuantEncoding::U8, false),
+                scl("n_rows", QuantEncoding::U32),
+                scl("dim", QuantEncoding::U32),
+            ],
+            UtilityOp::GemvInt8RowwiseF32 => vec![
+                buf("x", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                buf("w_q", ArgRole::ReadOnlyWeight, QuantEncoding::Int8, true),
+                buf("w_scale", ArgRole::ReadOnlyWeight, QuantEncoding::F32, true),
+                buf("y", ArgRole::Output, QuantEncoding::F32, false),
+                scl("m", QuantEncoding::U32),
+                scl("n", QuantEncoding::U32),
+                scl("k", QuantEncoding::U32),
+                scl("out_mul", QuantEncoding::F32),
+                scl("softcap", QuantEncoding::F32),
+            ],
+            UtilityOp::QuantNvfp4ToAbsvq4d256 | UtilityOp::QuantNvfp4ToAbsvq4096 => vec![
+                buf("w_q", ArgRole::ReadOnlyWeight, QuantEncoding::U8, true),
+                buf("w_s", ArgRole::ReadOnlyWeight, QuantEncoding::U8, true),
+                buf(
+                    "gs2_per_expert",
+                    ArgRole::ReadOnlyWeight,
+                    QuantEncoding::F32,
+                    true,
+                ),
+                buf("cb_u8", ArgRole::ReadOnlyWeight, QuantEncoding::U8, true),
+                buf("codes_out", ArgRole::Output, QuantEncoding::U8, false),
+                buf("scales_out", ArgRole::Output, QuantEncoding::F16, false),
+                scl("rows", QuantEncoding::U32),
+                scl("k", QuantEncoding::U32),
+                scl("rows_per_expert", QuantEncoding::U32),
+                scl("group_shift", QuantEncoding::U32),
+            ],
         }
     }
 
@@ -450,7 +523,11 @@ impl UtilitySpec {
             UtilityOp::AttnResMix => (64 * 2 + 8) * 4,
             UtilityOp::MhcSinkhorn => 64 * 4,
             UtilityOp::GatedStreamInject => 256 * 4,
+            UtilityOp::TopkF32I32 => (2048 + 512 + 256 + 16) * 4,
+            UtilityOp::QuantNvfp4ToAbsvq4d256 => (256 * 4 + 256) * 4,
             UtilityOp::QuantActInt8
+            | UtilityOp::QuantPackNvfp4B16
+            | UtilityOp::QuantNvfp4ToAbsvq4096
             | UtilityOp::EmbedWideInit
             | UtilityOp::GemvFp8
             | UtilityOp::LinearInt8Dp4a
@@ -461,7 +538,8 @@ impl UtilitySpec {
             | UtilityOp::DeltaRuleStep
             | UtilityOp::MhcPre
             | UtilityOp::MhcPost
-            | UtilityOp::GemmFp8B32Ue8m0 => 0,
+            | UtilityOp::GemmFp8B32Ue8m0
+            | UtilityOp::GemvInt8RowwiseF32 => 0,
         }
     }
 
@@ -478,7 +556,11 @@ impl UtilitySpec {
                 UtilityOp::AttnResMix => (64 * 2 + 8) * 4,
                 UtilityOp::MhcSinkhorn => 64 * 4,
                 UtilityOp::GatedStreamInject => 256 * 4,
+                UtilityOp::TopkF32I32 => (2048 + 512 + 256 + 16) * 4,
+                UtilityOp::QuantNvfp4ToAbsvq4d256 => (256 * 4 + 256) * 4,
                 UtilityOp::QuantActInt8
+                | UtilityOp::QuantPackNvfp4B16
+                | UtilityOp::QuantNvfp4ToAbsvq4096
                 | UtilityOp::EmbedWideInit
                 | UtilityOp::GemvFp8
                 | UtilityOp::LinearInt8Dp4a
@@ -489,7 +571,8 @@ impl UtilitySpec {
                 | UtilityOp::DeltaRuleStep
                 | UtilityOp::MhcPre
                 | UtilityOp::MhcPost
-                | UtilityOp::GemmFp8B32Ue8m0 => 0,
+                | UtilityOp::GemmFp8B32Ue8m0
+                | UtilityOp::GemvInt8RowwiseF32 => 0,
             };
         }
         self.estimated_smem_bytes()
@@ -499,8 +582,12 @@ impl UtilitySpec {
     #[must_use]
     pub const fn default_schedule(&self) -> TileSchedule {
         let block_threads = match self.op {
-            UtilityOp::MhcSinkhorn => 64,
-            UtilityOp::Mamba2SsdScan | UtilityOp::GemmFp8B32Ue8m0 => 128,
+            UtilityOp::MhcSinkhorn | UtilityOp::QuantPackNvfp4B16 => 64,
+            UtilityOp::Mamba2SsdScan
+            | UtilityOp::GemmFp8B32Ue8m0
+            | UtilityOp::GemvInt8RowwiseF32
+            | UtilityOp::QuantNvfp4ToAbsvq4d256
+            | UtilityOp::QuantNvfp4ToAbsvq4096 => 128,
             _ => 256,
         };
         TileSchedule {
@@ -551,16 +638,26 @@ impl UtilitySpec {
                     "utility_desc `argmax` requires `in_enc = f32`"
                 );
             }
-            UtilityOp::QuantActNvfp4 | UtilityOp::QuantActFp8E4m3 | UtilityOp::QuantActInt8 => {
+            UtilityOp::TopkF32I32 => {
+                ensure!(
+                    self.in_enc == QuantEncoding::F32 && self.out_enc == QuantEncoding::I32,
+                    "utility_desc `topk_f32_i32` requires `in_enc = f32` and `out_enc = i32`"
+                );
+            }
+            UtilityOp::QuantActNvfp4
+            | UtilityOp::QuantActFp8E4m3
+            | UtilityOp::QuantActInt8
+            | UtilityOp::QuantPackNvfp4B16 => {
                 ensure!(
                     self.in_enc == QuantEncoding::Bf16,
                     "utility_desc activation quantizer requires `in_enc = bf16`"
                 );
             }
-            UtilityOp::EmbedWideInit => {
+            UtilityOp::EmbedWideInit | UtilityOp::GemvInt8RowwiseF32 => {
                 ensure!(
                     self.in_enc == QuantEncoding::Bf16 && self.out_enc == QuantEncoding::F32,
-                    "utility_desc `embed_wide_init` requires `in_enc = bf16` and `out_enc = f32`"
+                    "utility_desc `{}` requires `in_enc = bf16` and `out_enc = f32`",
+                    self.op.keyword()
                 );
             }
             UtilityOp::MhcSinkhorn => {
@@ -586,7 +683,10 @@ impl UtilitySpec {
                     self.op.keyword()
                 );
             }
-            UtilityOp::GemvFp8 | UtilityOp::LinearInt8Dp4a => {}
+            UtilityOp::GemvFp8
+            | UtilityOp::LinearInt8Dp4a
+            | UtilityOp::QuantNvfp4ToAbsvq4d256
+            | UtilityOp::QuantNvfp4ToAbsvq4096 => {}
         }
         Ok(())
     }

@@ -2110,11 +2110,14 @@ fn write_utility_desc_body(out: &mut String, util: &UtilitySpec) {
     out.push_str("    utility_desc(\n");
     let _ = writeln!(out, "        op = {},", util.op.keyword());
     let default_in = match util.op {
-        UtilityOp::Argmax | UtilityOp::MhcSinkhorn => QuantEncoding::F32,
-        UtilityOp::EmbedQuant => QuantEncoding::Nvfp4,
+        UtilityOp::Argmax | UtilityOp::MhcSinkhorn | UtilityOp::TopkF32I32 => QuantEncoding::F32,
+        UtilityOp::EmbedQuant
+        | UtilityOp::QuantNvfp4ToAbsvq4d256
+        | UtilityOp::QuantNvfp4ToAbsvq4096 => QuantEncoding::Nvfp4,
         UtilityOp::QuantActNvfp4
         | UtilityOp::QuantActFp8E4m3
         | UtilityOp::QuantActInt8
+        | UtilityOp::QuantPackNvfp4B16
         | UtilityOp::EmbedWideInit
         | UtilityOp::GemvFp8
         | UtilityOp::LinearInt8Dp4a
@@ -2128,7 +2131,8 @@ fn write_utility_desc_body(out: &mut String, util: &UtilitySpec) {
         | UtilityOp::MhcPre
         | UtilityOp::MhcPost
         | UtilityOp::GatedStreamInject
-        | UtilityOp::GemmFp8B32Ue8m0 => QuantEncoding::Bf16,
+        | UtilityOp::GemmFp8B32Ue8m0
+        | UtilityOp::GemvInt8RowwiseF32 => QuantEncoding::Bf16,
     };
     let default_out = match util.op {
         UtilityOp::EmbedQuant
@@ -2146,10 +2150,16 @@ fn write_utility_desc_body(out: &mut String, util: &UtilitySpec) {
         | UtilityOp::GatedStreamInject
         | UtilityOp::GemmFp8B32Ue8m0 => QuantEncoding::Bf16,
         UtilityOp::Argmax => QuantEncoding::U32,
-        UtilityOp::QuantActNvfp4 => QuantEncoding::Nvfp4,
+        UtilityOp::TopkF32I32 => QuantEncoding::I32,
+        UtilityOp::QuantActNvfp4
+        | UtilityOp::QuantPackNvfp4B16
+        | UtilityOp::QuantNvfp4ToAbsvq4d256
+        | UtilityOp::QuantNvfp4ToAbsvq4096 => QuantEncoding::Nvfp4,
         UtilityOp::QuantActFp8E4m3 => QuantEncoding::Fp8E4m3,
         UtilityOp::QuantActInt8 => QuantEncoding::Int8,
-        UtilityOp::EmbedWideInit | UtilityOp::MhcSinkhorn => QuantEncoding::F32,
+        UtilityOp::EmbedWideInit | UtilityOp::MhcSinkhorn | UtilityOp::GemvInt8RowwiseF32 => {
+            QuantEncoding::F32
+        }
     };
     if util.in_enc != default_in {
         let _ = writeln!(out, "        in_enc = {},", util.in_enc);

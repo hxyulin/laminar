@@ -733,24 +733,48 @@ impl AttentionSpec {
                 scl("rope_dim", QuantEncoding::U32),
                 scl("inverse", QuantEncoding::U32),
             ],
-            AttentionOp::SparseKvAttnSink => vec![
-                buf("q", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
-                buf("kv", ArgRole::ActivationIn, self.kv_enc, true),
-                buf("topk_idxs", ArgRole::Metadata, QuantEncoding::I32, true),
-                buf(
-                    "attn_sink",
-                    ArgRole::ReadOnlyWeight,
-                    QuantEncoding::F32,
-                    true,
-                ),
-                buf("out", ArgRole::Output, QuantEncoding::Bf16, false),
-                scl("n_tokens", QuantEncoding::U32),
-                scl("n_heads", QuantEncoding::U32),
-                scl("head_dim", QuantEncoding::U32),
-                scl("kv_len", QuantEncoding::U32),
-                scl("max_k", QuantEncoding::U32),
-                scl("softmax_scale", QuantEncoding::F32),
-            ],
+            AttentionOp::SparseKvAttnSink => {
+                if self.kv_enc == QuantEncoding::Nvfp4 {
+                    vec![
+                        buf("q", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                        buf("kv_q", ArgRole::ActivationIn, QuantEncoding::U8, true),
+                        buf("kv_s", ArgRole::ActivationIn, QuantEncoding::U8, true),
+                        buf("topk_idxs", ArgRole::Metadata, QuantEncoding::I32, true),
+                        buf(
+                            "attn_sink",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::F32,
+                            true,
+                        ),
+                        buf("out", ArgRole::Output, QuantEncoding::Bf16, false),
+                        scl("n_tokens", QuantEncoding::U32),
+                        scl("n_heads", QuantEncoding::U32),
+                        scl("head_dim", QuantEncoding::U32),
+                        scl("kv_len", QuantEncoding::U32),
+                        scl("max_k", QuantEncoding::U32),
+                        scl("softmax_scale", QuantEncoding::F32),
+                    ]
+                } else {
+                    vec![
+                        buf("q", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
+                        buf("kv", ArgRole::ActivationIn, self.kv_enc, true),
+                        buf("topk_idxs", ArgRole::Metadata, QuantEncoding::I32, true),
+                        buf(
+                            "attn_sink",
+                            ArgRole::ReadOnlyWeight,
+                            QuantEncoding::F32,
+                            true,
+                        ),
+                        buf("out", ArgRole::Output, QuantEncoding::Bf16, false),
+                        scl("n_tokens", QuantEncoding::U32),
+                        scl("n_heads", QuantEncoding::U32),
+                        scl("head_dim", QuantEncoding::U32),
+                        scl("kv_len", QuantEncoding::U32),
+                        scl("max_k", QuantEncoding::U32),
+                        scl("softmax_scale", QuantEncoding::F32),
+                    ]
+                }
+            }
             AttentionOp::IndexerScore => vec![
                 buf("q", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
                 buf("k", ArgRole::ActivationIn, QuantEncoding::Bf16, true),
@@ -815,7 +839,13 @@ impl AttentionSpec {
             AttentionOp::DsaIndexerTopk => 9 * 4,
             AttentionOp::MqaAttn => 4 * 256 * 4 + 32,
             AttentionOp::GqaAttnSink => (256 * 2 + 8) * 4,
-            AttentionOp::SparseKvAttnSink => (1024 * 2 + 128) * 4,
+            AttentionOp::SparseKvAttnSink => {
+                if matches!(self.kv_enc, QuantEncoding::Nvfp4) {
+                    (1024 * 3 + 128) * 4
+                } else {
+                    (1024 * 2 + 128) * 4
+                }
+            }
             AttentionOp::IndexerScore => 128 * 4,
         }
     }
@@ -851,7 +881,13 @@ impl AttentionSpec {
                 AttentionOp::DsaIndexerTopk => 9 * 4,
                 AttentionOp::MqaAttn => 4 * 256 * 4 + 32,
                 AttentionOp::GqaAttnSink => (256 * 2 + 8) * 4,
-                AttentionOp::SparseKvAttnSink => (1024 * 2 + 128) * 4,
+                AttentionOp::SparseKvAttnSink => {
+                    if matches!(self.kv_enc, QuantEncoding::Nvfp4) {
+                        (1024 * 3 + 128) * 4
+                    } else {
+                        (1024 * 2 + 128) * 4
+                    }
+                }
                 AttentionOp::IndexerScore => 128 * 4,
             };
         }

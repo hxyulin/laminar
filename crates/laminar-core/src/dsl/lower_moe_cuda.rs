@@ -7,7 +7,7 @@
 use std::fmt::Write as _;
 
 use crate::dsl::{
-    moe_ir::{MoeActivation, MoeOp, MoeRouterMode, MoeSpec, MoeWeightEnc},
+    moe_ir::{MoeActivation, MoeBatchMode, MoeOp, MoeRouterMode, MoeSpec, MoeWeightEnc},
     schedule::{ReduceScope, TileSchedule},
     spec::{ArgRole, KernelProgram, QuantEncoding},
     tile_ir::TileParam,
@@ -96,6 +96,72 @@ __device__ __forceinline__ float absvq_dot8(
     sub = fmaf(((sgn & 64u)  != 0u ? -c6 : c6), x[6], sub);
     sub = fmaf(((sgn & 128u) != 0u ? -c7 : c7), x[7], sub);
     return sub * sc64;
+}
+
+__device__ __forceinline__ void absvq_decode8(
+    const uint8_t* __restrict__ cb_u8,
+    uint32_t idx,
+    uint32_t sgn,
+    float sc64,
+    float w[8]
+) {
+    const uint2 cv = *reinterpret_cast<const uint2*>(cb_u8 + static_cast<uint64_t>(idx) * 8ull);
+    const float c0 = static_cast<float>(cv.x & 0xffu) * sc64;
+    const float c1 = static_cast<float>((cv.x >> 8u) & 0xffu) * sc64;
+    const float c2 = static_cast<float>((cv.x >> 16u) & 0xffu) * sc64;
+    const float c3 = static_cast<float>(cv.x >> 24u) * sc64;
+    const float c4 = static_cast<float>(cv.y & 0xffu) * sc64;
+    const float c5 = static_cast<float>((cv.y >> 8u) & 0xffu) * sc64;
+    const float c6 = static_cast<float>((cv.y >> 16u) & 0xffu) * sc64;
+    const float c7 = static_cast<float>(cv.y >> 24u) * sc64;
+    w[0] = ((sgn & 1u) != 0u) ? -c0 : c0;
+    w[1] = ((sgn & 2u) != 0u) ? -c1 : c1;
+    w[2] = ((sgn & 4u) != 0u) ? -c2 : c2;
+    w[3] = ((sgn & 8u) != 0u) ? -c3 : c3;
+    w[4] = ((sgn & 16u) != 0u) ? -c4 : c4;
+    w[5] = ((sgn & 32u) != 0u) ? -c5 : c5;
+    w[6] = ((sgn & 64u) != 0u) ? -c6 : c6;
+    w[7] = ((sgn & 128u) != 0u) ? -c7 : c7;
+}
+
+__device__ __forceinline__ void absvq_decode4x2(
+    const uint8_t* __restrict__ cb4d_u8,
+    uint32_t idx0,
+    uint32_t idx1,
+    uint32_t sgn,
+    float sc64,
+    float w[8]
+) {
+    const uint32_t cv0 = *reinterpret_cast<const uint32_t*>(cb4d_u8 + static_cast<uint64_t>(idx0) * 4ull);
+    const uint32_t cv1 = *reinterpret_cast<const uint32_t*>(cb4d_u8 + static_cast<uint64_t>(idx1) * 4ull);
+    const float c0 = static_cast<float>(cv0 & 0xffu) * sc64;
+    const float c1 = static_cast<float>((cv0 >> 8u) & 0xffu) * sc64;
+    const float c2 = static_cast<float>((cv0 >> 16u) & 0xffu) * sc64;
+    const float c3 = static_cast<float>(cv0 >> 24u) * sc64;
+    const float c4 = static_cast<float>(cv1 & 0xffu) * sc64;
+    const float c5 = static_cast<float>((cv1 >> 8u) & 0xffu) * sc64;
+    const float c6 = static_cast<float>((cv1 >> 16u) & 0xffu) * sc64;
+    const float c7 = static_cast<float>(cv1 >> 24u) * sc64;
+    w[0] = ((sgn & 1u) != 0u) ? -c0 : c0;
+    w[1] = ((sgn & 2u) != 0u) ? -c1 : c1;
+    w[2] = ((sgn & 4u) != 0u) ? -c2 : c2;
+    w[3] = ((sgn & 8u) != 0u) ? -c3 : c3;
+    w[4] = ((sgn & 16u) != 0u) ? -c4 : c4;
+    w[5] = ((sgn & 32u) != 0u) ? -c5 : c5;
+    w[6] = ((sgn & 64u) != 0u) ? -c6 : c6;
+    w[7] = ((sgn & 128u) != 0u) ? -c7 : c7;
+}
+
+__device__ __forceinline__ float dot8_f32(const float w[8], const float x[8]) {
+    float s = fmaf(w[0], x[0], 0.0f);
+    s = fmaf(w[1], x[1], s);
+    s = fmaf(w[2], x[2], s);
+    s = fmaf(w[3], x[3], s);
+    s = fmaf(w[4], x[4], s);
+    s = fmaf(w[5], x[5], s);
+    s = fmaf(w[6], x[6], s);
+    s = fmaf(w[7], x[7], s);
+    return s;
 }
 
 __device__ __forceinline__ float absvq_dot4x2(
@@ -275,6 +341,8 @@ pub fn emit_moe_desc_cuda(
                 .any(|p| matches!(p, TileParam::Scalar { name, .. } if name == "inter"))
             {
                 emit_qwen4_expert_gate_up_cuda(out, sym, spec, &params, &sig, &attrs)
+            } else if spec.batch_mode == MoeBatchMode::Csr {
+                emit_expert_gate_up_csr_cuda(out, sym, spec, &sig, &attrs)
             } else {
                 emit_expert_gate_up_cuda(out, sym, spec, &sig, &attrs)
             }
@@ -285,11 +353,14 @@ pub fn emit_moe_desc_cuda(
                 .any(|p| matches!(p, TileParam::Buffer { name, .. } if name == "shared_out"))
             {
                 emit_qwen4_expert_down_combine_cuda(out, sym, spec, &params, &sig, &attrs)
+            } else if spec.batch_mode == MoeBatchMode::Csr {
+                emit_expert_w2_combine_csr_cuda(out, sym, spec, &sig, &attrs)
             } else {
                 emit_expert_w2_combine_cuda(out, sym, spec, &sig, &attrs)
             }
         }
         MoeOp::ExpertGroup => emit_expert_group_cuda(out, sym, &sig, &attrs),
+        MoeOp::ExpertCsrGroup => emit_expert_csr_group_cuda(out, sym, &sig, &attrs),
     }
 }
 
@@ -764,6 +835,46 @@ fn emit_expert_gate_up_cuda(
         const uint32_t u_idxs = *reinterpret_cast<const uint16_t*>(u_ch + lane * 2u);
         const float u_sc = __half2float(us_ptr[s_idx]) * 0.015625f;
         acc_u += siphon_moe_cuda::absvq_dot4x2(cb_u8, u_idxs & 0xffu, u_idxs >> 8u, u_ch[64u + lane], u_sc, rx);
+    }
+    acc_g = siphon_dsl::warp_sum_f32(acc_g);
+    acc_u = siphon_dsl::warp_sum_f32(acc_u);"
+        }
+        MoeWeightEnc::AbsVq4096 => {
+            r"    const uint32_t n_chunks = hidden_dim >> 8u;
+    const uint32_t row_bytes = n_chunks * 80u;
+    const uint32_t row_scales = hidden_dim >> group_shift;
+    const uint32_t pair_off = (lane >> 1u) * 3u;
+    const bool odd_lane = (lane & 1u) != 0u;
+    const uint64_t expert_row = static_cast<uint64_t>(expert_id) * static_cast<uint64_t>(inter_dim) + out_n;
+    const uint8_t* gq_ptr = w_gate_q + expert_row * static_cast<uint64_t>(row_bytes);
+    const __half* gs_ptr = w_gate_s + expert_row * static_cast<uint64_t>(row_scales);
+    const uint8_t* uq_ptr = w_up_q + expert_row * static_cast<uint64_t>(row_bytes);
+    const __half* us_ptr = w_up_s + expert_row * static_cast<uint64_t>(row_scales);
+    const __nv_bfloat16* x_ptr = x + static_cast<uint64_t>(row) * static_cast<uint64_t>(hidden_dim);
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+    for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+        const uint32_t c0 = ch << 8u;
+        const uint4 xv = *reinterpret_cast<const uint4*>(x_ptr + c0 + lane * 8u);
+        float rx[8];
+        rx[0] = siphon_dsl::bf16_lo(xv.x); rx[1] = siphon_dsl::bf16_hi(xv.x);
+        rx[2] = siphon_dsl::bf16_lo(xv.y); rx[3] = siphon_dsl::bf16_hi(xv.y);
+        rx[4] = siphon_dsl::bf16_lo(xv.z); rx[5] = siphon_dsl::bf16_hi(xv.z);
+        rx[6] = siphon_dsl::bf16_lo(xv.w); rx[7] = siphon_dsl::bf16_hi(xv.w);
+        siphon_moe_cuda::fwht256_warp(rx, lane);
+        const uint32_t s_idx = (c0 + lane * 8u) >> group_shift;
+        const uint8_t* g_ch = gq_ptr + static_cast<uint64_t>(ch) * 80ull;
+        const uint32_t g_idx = odd_lane
+            ? ((static_cast<uint32_t>(g_ch[pair_off + 1u]) >> 4u) | (static_cast<uint32_t>(g_ch[pair_off + 2u]) << 4u))
+            : (static_cast<uint32_t>(g_ch[pair_off]) | ((static_cast<uint32_t>(g_ch[pair_off + 1u]) & 0x0fu) << 8u));
+        const float g_sc = __half2float(gs_ptr[s_idx]) * 0.015625f;
+        acc_g += siphon_moe_cuda::absvq_dot8(cb_u8, g_idx, g_ch[48u + lane], g_sc, rx);
+        const uint8_t* u_ch = uq_ptr + static_cast<uint64_t>(ch) * 80ull;
+        const uint32_t u_idx = odd_lane
+            ? ((static_cast<uint32_t>(u_ch[pair_off + 1u]) >> 4u) | (static_cast<uint32_t>(u_ch[pair_off + 2u]) << 4u))
+            : (static_cast<uint32_t>(u_ch[pair_off]) | ((static_cast<uint32_t>(u_ch[pair_off + 1u]) & 0x0fu) << 8u));
+        const float u_sc = __half2float(us_ptr[s_idx]) * 0.015625f;
+        acc_u += siphon_moe_cuda::absvq_dot8(cb_u8, u_idx, u_ch[48u + lane], u_sc, rx);
     }
     acc_g = siphon_dsl::warp_sum_f32(acc_g);
     acc_u = siphon_dsl::warp_sum_f32(acc_u);"
@@ -1578,4 +1689,982 @@ fn emit_qwen4_expert_down_combine_cuda(
         spec.weight_enc.keyword()
     );
     [1, 1, 1]
+}
+
+fn emit_expert_csr_group_cuda(out: &mut String, sym: &str, sig: &str, attrs: &str) -> [u32; 3] {
+    let _ = writeln!(
+        out,
+        "\n// Composable MoE IR (single-CTA deterministic GPU unique-expert CSR grouping, <=512 experts)\n\
+         extern \"C\" __global__ {attrs} void {sym}(\n\
+             {sig}\n\
+         ) {{\n\
+             __shared__ uint32_t s_counts[512];\n\
+             __shared__ uint32_t s_offsets[512];\n\
+             __shared__ uint32_t s_num_unique;\n\
+             const uint32_t tid = threadIdx.x;\n\
+             const uint32_t n_exp = (num_experts <= 512u) ? num_experts : 512u;\n\
+             s_counts[tid] = 0u;\n\
+             s_counts[tid + 256u] = 0u;\n\
+             __syncthreads();\n\
+             for (uint32_t i = tid; i < total_slots; i += 256u) {{\n\
+                 const uint32_t e = topk_ids[i];\n\
+                 if (e < n_exp) atomicAdd(&s_counts[e], 1u);\n\
+             }}\n\
+             __syncthreads();\n\
+             if (tid == 0u) {{\n\
+                 uint32_t u = 0u;\n\
+                 uint32_t off = 0u;\n\
+                 for (uint32_t e = 0u; e < n_exp; ++e) {{\n\
+                     const uint32_t c = s_counts[e];\n\
+                     if (c > 0u) {{\n\
+                         unique_expert_ids[u] = e;\n\
+                         csr_offsets[u] = off;\n\
+                         s_offsets[e] = off;\n\
+                         u += 1u;\n\
+                         off += c;\n\
+                     }}\n\
+                 }}\n\
+                 csr_offsets[u] = off;\n\
+                 num_unique_out[0] = u;\n\
+                 s_num_unique = u;\n\
+             }}\n\
+             __syncthreads();\n\
+             if (total_slots <= 1024u) {{\n\
+                 if (tid == 0u) {{\n\
+                     for (uint32_t i = 0u; i < total_slots; ++i) {{\n\
+                         const uint32_t e = topk_ids[i];\n\
+                         if (e < n_exp) {{\n\
+                             const uint32_t pos = s_offsets[e];\n\
+                             s_offsets[e] = pos + 1u;\n\
+                             sorted_tok_slot[pos] = i;\n\
+                         }}\n\
+                     }}\n\
+                 }}\n\
+             }} else {{\n\
+                 for (uint32_t i = tid; i < total_slots; i += 256u) {{\n\
+                     const uint32_t e = topk_ids[i];\n\
+                     if (e < n_exp) {{\n\
+                         const uint32_t pos = atomicAdd(&s_offsets[e], 1u);\n\
+                         sorted_tok_slot[pos] = i;\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+             __syncthreads();\n\
+             if (total_slots > 1024u) {{\n\
+                 const uint32_t nu = s_num_unique;\n\
+                 for (uint32_t u = tid; u < nu; u += 256u) {{\n\
+                     const uint32_t lo = csr_offsets[u];\n\
+                     const uint32_t hi = csr_offsets[u + 1u];\n\
+                     for (uint32_t a = lo + 1u; a < hi; ++a) {{\n\
+                         const uint32_t key = sorted_tok_slot[a];\n\
+                         uint32_t b = a;\n\
+                         while (b > lo && sorted_tok_slot[b - 1u] > key) {{\n\
+                             sorted_tok_slot[b] = sorted_tok_slot[b - 1u];\n\
+                             b -= 1u;\n\
+                         }}\n\
+                         sorted_tok_slot[b] = key;\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+         }}"
+    );
+    [1, 1, 1]
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Emits zero-spill CUDA CSR multi-token weight-reuse Gate+Up+SwiGLU across NVFP4-PE, MXFP4, AbsVQ-4D256, and AbsVQ-8D4096."
+)]
+fn emit_expert_gate_up_csr_cuda(
+    out: &mut String,
+    sym: &str,
+    spec: &MoeSpec,
+    sig: &str,
+    attrs: &str,
+) -> [u32; 3] {
+    let body = match spec.weight_enc {
+        MoeWeightEnc::Nvfp4Pe => {
+            r"    const uint32_t n_blocks16 = hidden_dim >> 4u;
+    const uint32_t row_q_bytes = hidden_dim >> 1u;
+    const uint64_t expert_row = static_cast<uint64_t>(expert_id) * static_cast<uint64_t>(inter_dim) + out_n;
+    const uint8_t* gq = w_gate_q + expert_row * static_cast<uint64_t>(row_q_bytes);
+    const uint8_t* gs = w_gate_s + expert_row * static_cast<uint64_t>(n_blocks16);
+    const uint8_t* uq = w_up_q + expert_row * static_cast<uint64_t>(row_q_bytes);
+    const uint8_t* us = w_up_s + expert_row * static_cast<uint64_t>(n_blocks16);
+    const float g_gs2 = w_gate_gs2[expert_id];
+    const float u_gs2 = w_up_gs2[expert_id];
+    uint32_t p = start;
+    while (p < end) {
+        const uint32_t bc = (end - p >= 4u) ? 4u : (end - p);
+        const uint32_t ts0 = sorted_tok_slot[p];
+        const __nv_bfloat16* x0 = x + static_cast<uint64_t>(ts0 / topk) * static_cast<uint64_t>(hidden_dim);
+        if (bc == 1u) {
+            float ag0 = 0.0f, au0 = 0.0f;
+            for (uint32_t b = lane; b < n_blocks16; b += 32u) {
+                const uint2 qg = *reinterpret_cast<const uint2*>(gq + (b << 3u));
+                const uint2 qu = *reinterpret_cast<const uint2*>(uq + (b << 3u));
+                const float scg = siphon_dsl::e4m3_to_f32(gs[b]);
+                const float scu = siphon_dsl::e4m3_to_f32(us[b]);
+                const uint32_t* xp0 = reinterpret_cast<const uint32_t*>(x0 + (b << 4u));
+                ag0 = fmaf(siphon_dsl::dot16_e2m1_bf16(xp0, qg.x, qg.y), scg, ag0);
+                au0 = fmaf(siphon_dsl::dot16_e2m1_bf16(xp0, qu.x, qu.y), scu, au0);
+            }
+            ag0 = siphon_dsl::warp_sum_f32(ag0) * g_gs2;
+            au0 = siphon_dsl::warp_sum_f32(au0) * u_gs2;
+            if (lane == 0u) {
+                if (swiglu_limit > 0.0f) { ag0 = fminf(ag0, swiglu_limit); au0 = fminf(fmaxf(au0, -swiglu_limit), swiglu_limit); }
+                expert_hidden[static_cast<uint64_t>(ts0) * static_cast<uint64_t>(inter_dim) + out_n] = __float2bfloat16_rn(siphon_dsl::fast_silu_f32(ag0) * au0);
+            }
+        } else {
+            const uint32_t ts1 = sorted_tok_slot[p + 1u];
+            const uint32_t ts2 = (bc >= 3u) ? sorted_tok_slot[p + 2u] : ts0;
+            const uint32_t ts3 = (bc >= 4u) ? sorted_tok_slot[p + 3u] : ts0;
+            const __nv_bfloat16* x1 = x + static_cast<uint64_t>(ts1 / topk) * static_cast<uint64_t>(hidden_dim);
+            const __nv_bfloat16* x2 = x + static_cast<uint64_t>(ts2 / topk) * static_cast<uint64_t>(hidden_dim);
+            const __nv_bfloat16* x3 = x + static_cast<uint64_t>(ts3 / topk) * static_cast<uint64_t>(hidden_dim);
+            float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
+            float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
+            for (uint32_t b = lane; b < n_blocks16; b += 32u) {
+                const uint2 qg = *reinterpret_cast<const uint2*>(gq + (b << 3u));
+                const uint2 qu = *reinterpret_cast<const uint2*>(uq + (b << 3u));
+                const float scg = siphon_dsl::e4m3_to_f32(gs[b]);
+                const float scu = siphon_dsl::e4m3_to_f32(us[b]);
+                const uint32_t off = b << 4u;
+                const uint32_t* xp0 = reinterpret_cast<const uint32_t*>(x0 + off);
+                ag0 = fmaf(siphon_dsl::dot16_e2m1_bf16(xp0, qg.x, qg.y), scg, ag0);
+                au0 = fmaf(siphon_dsl::dot16_e2m1_bf16(xp0, qu.x, qu.y), scu, au0);
+                const uint32_t* xp1 = reinterpret_cast<const uint32_t*>(x1 + off);
+                ag1 = fmaf(siphon_dsl::dot16_e2m1_bf16(xp1, qg.x, qg.y), scg, ag1);
+                au1 = fmaf(siphon_dsl::dot16_e2m1_bf16(xp1, qu.x, qu.y), scu, au1);
+                if (bc >= 3u) {
+                    const uint32_t* xp2 = reinterpret_cast<const uint32_t*>(x2 + off);
+                    ag2 = fmaf(siphon_dsl::dot16_e2m1_bf16(xp2, qg.x, qg.y), scg, ag2);
+                    au2 = fmaf(siphon_dsl::dot16_e2m1_bf16(xp2, qu.x, qu.y), scu, au2);
+                }
+                if (bc >= 4u) {
+                    const uint32_t* xp3 = reinterpret_cast<const uint32_t*>(x3 + off);
+                    ag3 = fmaf(siphon_dsl::dot16_e2m1_bf16(xp3, qg.x, qg.y), scg, ag3);
+                    au3 = fmaf(siphon_dsl::dot16_e2m1_bf16(xp3, qu.x, qu.y), scu, au3);
+                }
+            }
+            ag0 = siphon_dsl::warp_sum_f32(ag0) * g_gs2; au0 = siphon_dsl::warp_sum_f32(au0) * u_gs2;
+            ag1 = siphon_dsl::warp_sum_f32(ag1) * g_gs2; au1 = siphon_dsl::warp_sum_f32(au1) * u_gs2;
+            if (bc >= 3u) { ag2 = siphon_dsl::warp_sum_f32(ag2) * g_gs2; au2 = siphon_dsl::warp_sum_f32(au2) * u_gs2; }
+            if (bc >= 4u) { ag3 = siphon_dsl::warp_sum_f32(ag3) * g_gs2; au3 = siphon_dsl::warp_sum_f32(au3) * u_gs2; }
+            if (lane == 0u) {
+                if (swiglu_limit > 0.0f) {
+                    ag0 = fminf(ag0, swiglu_limit); au0 = fminf(fmaxf(au0, -swiglu_limit), swiglu_limit);
+                    ag1 = fminf(ag1, swiglu_limit); au1 = fminf(fmaxf(au1, -swiglu_limit), swiglu_limit);
+                    if (bc >= 3u) { ag2 = fminf(ag2, swiglu_limit); au2 = fminf(fmaxf(au2, -swiglu_limit), swiglu_limit); }
+                    if (bc >= 4u) { ag3 = fminf(ag3, swiglu_limit); au3 = fminf(fmaxf(au3, -swiglu_limit), swiglu_limit); }
+                }
+                expert_hidden[static_cast<uint64_t>(ts0) * static_cast<uint64_t>(inter_dim) + out_n] = __float2bfloat16_rn(siphon_dsl::fast_silu_f32(ag0) * au0);
+                expert_hidden[static_cast<uint64_t>(ts1) * static_cast<uint64_t>(inter_dim) + out_n] = __float2bfloat16_rn(siphon_dsl::fast_silu_f32(ag1) * au1);
+                if (bc >= 3u) expert_hidden[static_cast<uint64_t>(ts2) * static_cast<uint64_t>(inter_dim) + out_n] = __float2bfloat16_rn(siphon_dsl::fast_silu_f32(ag2) * au2);
+                if (bc >= 4u) expert_hidden[static_cast<uint64_t>(ts3) * static_cast<uint64_t>(inter_dim) + out_n] = __float2bfloat16_rn(siphon_dsl::fast_silu_f32(ag3) * au3);
+            }
+        }
+        p += bc;
+    }"
+        }
+        MoeWeightEnc::Mxfp4 => {
+            r"    const uint32_t n_blocks = hidden_dim >> 5u;
+    const uint32_t row_q_bytes = hidden_dim >> 1u;
+    const uint64_t expert_row = static_cast<uint64_t>(expert_id) * static_cast<uint64_t>(inter_dim) + out_n;
+    const uint8_t* gq = w_gate_q + expert_row * static_cast<uint64_t>(row_q_bytes);
+    const uint8_t* gs = w_gate_s + expert_row * static_cast<uint64_t>(n_blocks);
+    const uint8_t* uq = w_up_q + expert_row * static_cast<uint64_t>(row_q_bytes);
+    const uint8_t* us = w_up_s + expert_row * static_cast<uint64_t>(n_blocks);
+    const uint32_t lane_blk16 = lane >> 1u;
+    const uint32_t lane_half = lane & 1u;
+    uint32_t p = start;
+    while (p < end) {
+        const uint32_t bc = (end - p >= 4u) ? 4u : (end - p);
+        const uint32_t ts0 = sorted_tok_slot[p];
+        const __nv_bfloat16* x0 = x + static_cast<uint64_t>(ts0 / topk) * static_cast<uint64_t>(hidden_dim);
+        if (bc == 1u) {
+            float ag0 = 0.0f, au0 = 0.0f;
+            uint32_t b0 = 0u;
+            for (; b0 + 16u <= n_blocks; b0 += 16u) {
+                const uint32_t b = b0 + lane_blk16;
+                const float scg = siphon_moe_cuda::e8m0_to_float(gs[b]);
+                const float scu = siphon_moe_cuda::e8m0_to_float(us[b]);
+                const uint32_t q_off = (b << 4u) + (lane_half << 3u);
+                const uint2 qg = *reinterpret_cast<const uint2*>(gq + q_off);
+                const uint2 qu = *reinterpret_cast<const uint2*>(uq + q_off);
+                const uint32_t* xp0 = reinterpret_cast<const uint32_t*>(x0 + (b << 5u) + (lane_half << 4u));
+                ag0 = fmaf(siphon_dsl::dot16_e2m1_bf16(xp0, qg.x, qg.y), scg, ag0);
+                au0 = fmaf(siphon_dsl::dot16_e2m1_bf16(xp0, qu.x, qu.y), scu, au0);
+            }
+            for (uint32_t b = b0; b < n_blocks; ++b) {
+                const float scg = siphon_moe_cuda::e8m0_to_float(gs[b]);
+                const float scu = siphon_moe_cuda::e8m0_to_float(us[b]);
+                const float2 wgf = siphon_dsl::e2m1x2_to_float2(gq[(b << 4u) + (lane >> 1u)]);
+                const float2 wuf = siphon_dsl::e2m1x2_to_float2(uq[(b << 4u) + (lane >> 1u)]);
+                const float wgv = ((lane & 1u) == 0u) ? wgf.x : wgf.y;
+                const float wuv = ((lane & 1u) == 0u) ? wuf.x : wuf.y;
+                const float xv0 = __bfloat162float(x0[(b << 5u) + lane]);
+                ag0 = fmaf(wgv * xv0, scg, ag0);
+                au0 = fmaf(wuv * xv0, scu, au0);
+            }
+            ag0 = siphon_dsl::warp_sum_f32(ag0);
+            au0 = siphon_dsl::warp_sum_f32(au0);
+            if (lane == 0u) {
+                if (swiglu_limit > 0.0f) { ag0 = fminf(ag0, swiglu_limit); au0 = fminf(fmaxf(au0, -swiglu_limit), swiglu_limit); }
+                expert_hidden[static_cast<uint64_t>(ts0) * static_cast<uint64_t>(inter_dim) + out_n] = __float2bfloat16_rn(siphon_dsl::fast_silu_f32(ag0) * au0);
+            }
+        } else {
+            const uint32_t ts1 = sorted_tok_slot[p + 1u];
+            const uint32_t ts2 = (bc >= 3u) ? sorted_tok_slot[p + 2u] : ts0;
+            const uint32_t ts3 = (bc >= 4u) ? sorted_tok_slot[p + 3u] : ts0;
+            const __nv_bfloat16* x1 = x + static_cast<uint64_t>(ts1 / topk) * static_cast<uint64_t>(hidden_dim);
+            const __nv_bfloat16* x2 = x + static_cast<uint64_t>(ts2 / topk) * static_cast<uint64_t>(hidden_dim);
+            const __nv_bfloat16* x3 = x + static_cast<uint64_t>(ts3 / topk) * static_cast<uint64_t>(hidden_dim);
+            float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
+            float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
+            uint32_t b0 = 0u;
+            for (; b0 + 16u <= n_blocks; b0 += 16u) {
+                const uint32_t b = b0 + lane_blk16;
+                const float scg = siphon_moe_cuda::e8m0_to_float(gs[b]);
+                const float scu = siphon_moe_cuda::e8m0_to_float(us[b]);
+                const uint32_t q_off = (b << 4u) + (lane_half << 3u);
+                const uint2 qg = *reinterpret_cast<const uint2*>(gq + q_off);
+                const uint2 qu = *reinterpret_cast<const uint2*>(uq + q_off);
+                const uint32_t x_off = (b << 5u) + (lane_half << 4u);
+                const uint32_t* xp0 = reinterpret_cast<const uint32_t*>(x0 + x_off);
+                ag0 = fmaf(siphon_dsl::dot16_e2m1_bf16(xp0, qg.x, qg.y), scg, ag0);
+                au0 = fmaf(siphon_dsl::dot16_e2m1_bf16(xp0, qu.x, qu.y), scu, au0);
+                const uint32_t* xp1 = reinterpret_cast<const uint32_t*>(x1 + x_off);
+                ag1 = fmaf(siphon_dsl::dot16_e2m1_bf16(xp1, qg.x, qg.y), scg, ag1);
+                au1 = fmaf(siphon_dsl::dot16_e2m1_bf16(xp1, qu.x, qu.y), scu, au1);
+                if (bc >= 3u) {
+                    const uint32_t* xp2 = reinterpret_cast<const uint32_t*>(x2 + x_off);
+                    ag2 = fmaf(siphon_dsl::dot16_e2m1_bf16(xp2, qg.x, qg.y), scg, ag2);
+                    au2 = fmaf(siphon_dsl::dot16_e2m1_bf16(xp2, qu.x, qu.y), scu, au2);
+                }
+                if (bc >= 4u) {
+                    const uint32_t* xp3 = reinterpret_cast<const uint32_t*>(x3 + x_off);
+                    ag3 = fmaf(siphon_dsl::dot16_e2m1_bf16(xp3, qg.x, qg.y), scg, ag3);
+                    au3 = fmaf(siphon_dsl::dot16_e2m1_bf16(xp3, qu.x, qu.y), scu, au3);
+                }
+            }
+            for (uint32_t b = b0; b < n_blocks; ++b) {
+                const float scg = siphon_moe_cuda::e8m0_to_float(gs[b]);
+                const float scu = siphon_moe_cuda::e8m0_to_float(us[b]);
+                const float2 wgf = siphon_dsl::e2m1x2_to_float2(gq[(b << 4u) + (lane >> 1u)]);
+                const float2 wuf = siphon_dsl::e2m1x2_to_float2(uq[(b << 4u) + (lane >> 1u)]);
+                const float wgv = ((lane & 1u) == 0u) ? wgf.x : wgf.y;
+                const float wuv = ((lane & 1u) == 0u) ? wuf.x : wuf.y;
+                const uint32_t idx = (b << 5u) + lane;
+                const float xv0 = __bfloat162float(x0[idx]);
+                ag0 = fmaf(wgv * xv0, scg, ag0); au0 = fmaf(wuv * xv0, scu, au0);
+                const float xv1 = __bfloat162float(x1[idx]);
+                ag1 = fmaf(wgv * xv1, scg, ag1); au1 = fmaf(wuv * xv1, scu, au1);
+                if (bc >= 3u) { const float xv2 = __bfloat162float(x2[idx]); ag2 = fmaf(wgv * xv2, scg, ag2); au2 = fmaf(wuv * xv2, scu, au2); }
+                if (bc >= 4u) { const float xv3 = __bfloat162float(x3[idx]); ag3 = fmaf(wgv * xv3, scg, ag3); au3 = fmaf(wuv * xv3, scu, au3); }
+            }
+            ag0 = siphon_dsl::warp_sum_f32(ag0); au0 = siphon_dsl::warp_sum_f32(au0);
+            ag1 = siphon_dsl::warp_sum_f32(ag1); au1 = siphon_dsl::warp_sum_f32(au1);
+            if (bc >= 3u) { ag2 = siphon_dsl::warp_sum_f32(ag2); au2 = siphon_dsl::warp_sum_f32(au2); }
+            if (bc >= 4u) { ag3 = siphon_dsl::warp_sum_f32(ag3); au3 = siphon_dsl::warp_sum_f32(au3); }
+            if (lane == 0u) {
+                if (swiglu_limit > 0.0f) {
+                    ag0 = fminf(ag0, swiglu_limit); au0 = fminf(fmaxf(au0, -swiglu_limit), swiglu_limit);
+                    ag1 = fminf(ag1, swiglu_limit); au1 = fminf(fmaxf(au1, -swiglu_limit), swiglu_limit);
+                    if (bc >= 3u) { ag2 = fminf(ag2, swiglu_limit); au2 = fminf(fmaxf(au2, -swiglu_limit), swiglu_limit); }
+                    if (bc >= 4u) { ag3 = fminf(ag3, swiglu_limit); au3 = fminf(fmaxf(au3, -swiglu_limit), swiglu_limit); }
+                }
+                expert_hidden[static_cast<uint64_t>(ts0) * static_cast<uint64_t>(inter_dim) + out_n] = __float2bfloat16_rn(siphon_dsl::fast_silu_f32(ag0) * au0);
+                expert_hidden[static_cast<uint64_t>(ts1) * static_cast<uint64_t>(inter_dim) + out_n] = __float2bfloat16_rn(siphon_dsl::fast_silu_f32(ag1) * au1);
+                if (bc >= 3u) expert_hidden[static_cast<uint64_t>(ts2) * static_cast<uint64_t>(inter_dim) + out_n] = __float2bfloat16_rn(siphon_dsl::fast_silu_f32(ag2) * au2);
+                if (bc >= 4u) expert_hidden[static_cast<uint64_t>(ts3) * static_cast<uint64_t>(inter_dim) + out_n] = __float2bfloat16_rn(siphon_dsl::fast_silu_f32(ag3) * au3);
+            }
+        }
+        p += bc;
+    }"
+        }
+        MoeWeightEnc::AbsVq4d256 => {
+            r"    const uint32_t n_chunks = hidden_dim >> 8u;
+    const uint32_t row_bytes = n_chunks * 96u;
+    const uint32_t row_scales = hidden_dim >> group_shift;
+    const uint64_t expert_row = static_cast<uint64_t>(expert_id) * static_cast<uint64_t>(inter_dim) + out_n;
+    const uint8_t* gq_ptr = w_gate_q + expert_row * static_cast<uint64_t>(row_bytes);
+    const __half* gs_ptr = w_gate_s + expert_row * static_cast<uint64_t>(row_scales);
+    const uint8_t* uq_ptr = w_up_q + expert_row * static_cast<uint64_t>(row_bytes);
+    const __half* us_ptr = w_up_s + expert_row * static_cast<uint64_t>(row_scales);
+    uint32_t p = start;
+    while (p < end) {
+        const uint32_t bc = (end - p >= 4u) ? 4u : (end - p);
+        const uint32_t ts0 = sorted_tok_slot[p];
+        const __nv_bfloat16* x0 = x + static_cast<uint64_t>(ts0 / topk) * static_cast<uint64_t>(hidden_dim);
+        if (bc == 1u) {
+            float ag0 = 0.0f, au0 = 0.0f;
+            for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+                const uint32_t c0 = ch << 8u;
+                const uint4 xv = *reinterpret_cast<const uint4*>(x0 + c0 + lane * 8u);
+                float rx[8];
+                rx[0] = siphon_dsl::bf16_lo(xv.x); rx[1] = siphon_dsl::bf16_hi(xv.x);
+                rx[2] = siphon_dsl::bf16_lo(xv.y); rx[3] = siphon_dsl::bf16_hi(xv.y);
+                rx[4] = siphon_dsl::bf16_lo(xv.z); rx[5] = siphon_dsl::bf16_hi(xv.z);
+                rx[6] = siphon_dsl::bf16_lo(xv.w); rx[7] = siphon_dsl::bf16_hi(xv.w);
+                if (pre_rotated == 0u) siphon_moe_cuda::fwht256_warp(rx, lane);
+                const uint32_t s_idx = (c0 + lane * 8u) >> group_shift;
+                const uint8_t* g_ch = gq_ptr + static_cast<uint64_t>(ch) * 96ull;
+                const uint32_t g_idxs = *reinterpret_cast<const uint16_t*>(g_ch + lane * 2u);
+                const float g_sc = __half2float(gs_ptr[s_idx]) * 0.015625f;
+                ag0 += siphon_moe_cuda::absvq_dot4x2(cb_u8, g_idxs & 0xffu, g_idxs >> 8u, g_ch[64u + lane], g_sc, rx);
+                const uint8_t* u_ch = uq_ptr + static_cast<uint64_t>(ch) * 96ull;
+                const uint32_t u_idxs = *reinterpret_cast<const uint16_t*>(u_ch + lane * 2u);
+                const float u_sc = __half2float(us_ptr[s_idx]) * 0.015625f;
+                au0 += siphon_moe_cuda::absvq_dot4x2(cb_u8, u_idxs & 0xffu, u_idxs >> 8u, u_ch[64u + lane], u_sc, rx);
+            }
+            ag0 = siphon_dsl::warp_sum_f32(ag0); au0 = siphon_dsl::warp_sum_f32(au0);
+            if (lane == 0u) {
+                if (swiglu_limit > 0.0f) { ag0 = fminf(ag0, swiglu_limit); au0 = fminf(fmaxf(au0, -swiglu_limit), swiglu_limit); }
+                expert_hidden[static_cast<uint64_t>(ts0) * static_cast<uint64_t>(inter_dim) + out_n] = __float2bfloat16_rn(siphon_dsl::fast_silu_f32(ag0) * au0);
+            }
+        } else {
+            const uint32_t ts1 = sorted_tok_slot[p + 1u];
+            const uint32_t ts2 = (bc >= 3u) ? sorted_tok_slot[p + 2u] : ts0;
+            const uint32_t ts3 = (bc >= 4u) ? sorted_tok_slot[p + 3u] : ts0;
+            const __nv_bfloat16* x1 = x + static_cast<uint64_t>(ts1 / topk) * static_cast<uint64_t>(hidden_dim);
+            const __nv_bfloat16* x2 = x + static_cast<uint64_t>(ts2 / topk) * static_cast<uint64_t>(hidden_dim);
+            const __nv_bfloat16* x3 = x + static_cast<uint64_t>(ts3 / topk) * static_cast<uint64_t>(hidden_dim);
+            float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
+            float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
+            for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+                const uint32_t c0 = ch << 8u;
+                const uint32_t s_idx = (c0 + lane * 8u) >> group_shift;
+                const uint8_t* g_ch = gq_ptr + static_cast<uint64_t>(ch) * 96ull;
+                const uint32_t g_idxs = *reinterpret_cast<const uint16_t*>(g_ch + lane * 2u);
+                const float g_sc = __half2float(gs_ptr[s_idx]) * 0.015625f;
+                float wg[8];
+                siphon_moe_cuda::absvq_decode4x2(cb_u8, g_idxs & 0xffu, g_idxs >> 8u, g_ch[64u + lane], g_sc, wg);
+                const uint8_t* u_ch = uq_ptr + static_cast<uint64_t>(ch) * 96ull;
+                const uint32_t u_idxs = *reinterpret_cast<const uint16_t*>(u_ch + lane * 2u);
+                const float u_sc = __half2float(us_ptr[s_idx]) * 0.015625f;
+                float wu[8];
+                siphon_moe_cuda::absvq_decode4x2(cb_u8, u_idxs & 0xffu, u_idxs >> 8u, u_ch[64u + lane], u_sc, wu);
+                float rx[8];
+                {
+                    const uint4 xv = *reinterpret_cast<const uint4*>(x0 + c0 + lane * 8u);
+                    rx[0] = siphon_dsl::bf16_lo(xv.x); rx[1] = siphon_dsl::bf16_hi(xv.x); rx[2] = siphon_dsl::bf16_lo(xv.y); rx[3] = siphon_dsl::bf16_hi(xv.y);
+                    rx[4] = siphon_dsl::bf16_lo(xv.z); rx[5] = siphon_dsl::bf16_hi(xv.z); rx[6] = siphon_dsl::bf16_lo(xv.w); rx[7] = siphon_dsl::bf16_hi(xv.w);
+                    if (pre_rotated == 0u) siphon_moe_cuda::fwht256_warp(rx, lane);
+                    ag0 += siphon_moe_cuda::dot8_f32(wg, rx); au0 += siphon_moe_cuda::dot8_f32(wu, rx);
+                }
+                {
+                    const uint4 xv = *reinterpret_cast<const uint4*>(x1 + c0 + lane * 8u);
+                    rx[0] = siphon_dsl::bf16_lo(xv.x); rx[1] = siphon_dsl::bf16_hi(xv.x); rx[2] = siphon_dsl::bf16_lo(xv.y); rx[3] = siphon_dsl::bf16_hi(xv.y);
+                    rx[4] = siphon_dsl::bf16_lo(xv.z); rx[5] = siphon_dsl::bf16_hi(xv.z); rx[6] = siphon_dsl::bf16_lo(xv.w); rx[7] = siphon_dsl::bf16_hi(xv.w);
+                    if (pre_rotated == 0u) siphon_moe_cuda::fwht256_warp(rx, lane);
+                    ag1 += siphon_moe_cuda::dot8_f32(wg, rx); au1 += siphon_moe_cuda::dot8_f32(wu, rx);
+                }
+                if (bc >= 3u) {
+                    const uint4 xv = *reinterpret_cast<const uint4*>(x2 + c0 + lane * 8u);
+                    rx[0] = siphon_dsl::bf16_lo(xv.x); rx[1] = siphon_dsl::bf16_hi(xv.x); rx[2] = siphon_dsl::bf16_lo(xv.y); rx[3] = siphon_dsl::bf16_hi(xv.y);
+                    rx[4] = siphon_dsl::bf16_lo(xv.z); rx[5] = siphon_dsl::bf16_hi(xv.z); rx[6] = siphon_dsl::bf16_lo(xv.w); rx[7] = siphon_dsl::bf16_hi(xv.w);
+                    if (pre_rotated == 0u) siphon_moe_cuda::fwht256_warp(rx, lane);
+                    ag2 += siphon_moe_cuda::dot8_f32(wg, rx); au2 += siphon_moe_cuda::dot8_f32(wu, rx);
+                }
+                if (bc >= 4u) {
+                    const uint4 xv = *reinterpret_cast<const uint4*>(x3 + c0 + lane * 8u);
+                    rx[0] = siphon_dsl::bf16_lo(xv.x); rx[1] = siphon_dsl::bf16_hi(xv.x); rx[2] = siphon_dsl::bf16_lo(xv.y); rx[3] = siphon_dsl::bf16_hi(xv.y);
+                    rx[4] = siphon_dsl::bf16_lo(xv.z); rx[5] = siphon_dsl::bf16_hi(xv.z); rx[6] = siphon_dsl::bf16_lo(xv.w); rx[7] = siphon_dsl::bf16_hi(xv.w);
+                    if (pre_rotated == 0u) siphon_moe_cuda::fwht256_warp(rx, lane);
+                    ag3 += siphon_moe_cuda::dot8_f32(wg, rx); au3 += siphon_moe_cuda::dot8_f32(wu, rx);
+                }
+            }
+            ag0 = siphon_dsl::warp_sum_f32(ag0); au0 = siphon_dsl::warp_sum_f32(au0);
+            ag1 = siphon_dsl::warp_sum_f32(ag1); au1 = siphon_dsl::warp_sum_f32(au1);
+            if (bc >= 3u) { ag2 = siphon_dsl::warp_sum_f32(ag2); au2 = siphon_dsl::warp_sum_f32(au2); }
+            if (bc >= 4u) { ag3 = siphon_dsl::warp_sum_f32(ag3); au3 = siphon_dsl::warp_sum_f32(au3); }
+            if (lane == 0u) {
+                if (swiglu_limit > 0.0f) {
+                    ag0 = fminf(ag0, swiglu_limit); au0 = fminf(fmaxf(au0, -swiglu_limit), swiglu_limit);
+                    ag1 = fminf(ag1, swiglu_limit); au1 = fminf(fmaxf(au1, -swiglu_limit), swiglu_limit);
+                    if (bc >= 3u) { ag2 = fminf(ag2, swiglu_limit); au2 = fminf(fmaxf(au2, -swiglu_limit), swiglu_limit); }
+                    if (bc >= 4u) { ag3 = fminf(ag3, swiglu_limit); au3 = fminf(fmaxf(au3, -swiglu_limit), swiglu_limit); }
+                }
+                expert_hidden[static_cast<uint64_t>(ts0) * static_cast<uint64_t>(inter_dim) + out_n] = __float2bfloat16_rn(siphon_dsl::fast_silu_f32(ag0) * au0);
+                expert_hidden[static_cast<uint64_t>(ts1) * static_cast<uint64_t>(inter_dim) + out_n] = __float2bfloat16_rn(siphon_dsl::fast_silu_f32(ag1) * au1);
+                if (bc >= 3u) expert_hidden[static_cast<uint64_t>(ts2) * static_cast<uint64_t>(inter_dim) + out_n] = __float2bfloat16_rn(siphon_dsl::fast_silu_f32(ag2) * au2);
+                if (bc >= 4u) expert_hidden[static_cast<uint64_t>(ts3) * static_cast<uint64_t>(inter_dim) + out_n] = __float2bfloat16_rn(siphon_dsl::fast_silu_f32(ag3) * au3);
+            }
+        }
+        p += bc;
+    }"
+        }
+        MoeWeightEnc::AbsVq4096 => {
+            r"    const uint32_t n_chunks = hidden_dim >> 8u;
+    const uint32_t row_bytes = n_chunks * 80u;
+    const uint32_t row_scales = hidden_dim >> group_shift;
+    const uint32_t pair_off = (lane >> 1u) * 3u;
+    const bool odd_lane = (lane & 1u) != 0u;
+    const uint64_t expert_row = static_cast<uint64_t>(expert_id) * static_cast<uint64_t>(inter_dim) + out_n;
+    const uint8_t* gq_ptr = w_gate_q + expert_row * static_cast<uint64_t>(row_bytes);
+    const __half* gs_ptr = w_gate_s + expert_row * static_cast<uint64_t>(row_scales);
+    const uint8_t* uq_ptr = w_up_q + expert_row * static_cast<uint64_t>(row_bytes);
+    const __half* us_ptr = w_up_s + expert_row * static_cast<uint64_t>(row_scales);
+    uint32_t p = start;
+    while (p < end) {
+        const uint32_t bc = (end - p >= 4u) ? 4u : (end - p);
+        const uint32_t ts0 = sorted_tok_slot[p];
+        const __nv_bfloat16* x0 = x + static_cast<uint64_t>(ts0 / topk) * static_cast<uint64_t>(hidden_dim);
+        if (bc == 1u) {
+            float ag0 = 0.0f, au0 = 0.0f;
+            for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+                const uint32_t c0 = ch << 8u;
+                const uint4 xv = *reinterpret_cast<const uint4*>(x0 + c0 + lane * 8u);
+                float rx[8];
+                rx[0] = siphon_dsl::bf16_lo(xv.x); rx[1] = siphon_dsl::bf16_hi(xv.x);
+                rx[2] = siphon_dsl::bf16_lo(xv.y); rx[3] = siphon_dsl::bf16_hi(xv.y);
+                rx[4] = siphon_dsl::bf16_lo(xv.z); rx[5] = siphon_dsl::bf16_hi(xv.z);
+                rx[6] = siphon_dsl::bf16_lo(xv.w); rx[7] = siphon_dsl::bf16_hi(xv.w);
+                if (pre_rotated == 0u) siphon_moe_cuda::fwht256_warp(rx, lane);
+                const uint32_t s_idx = (c0 + lane * 8u) >> group_shift;
+                const uint8_t* g_ch = gq_ptr + static_cast<uint64_t>(ch) * 80ull;
+                const uint32_t g_idx = odd_lane
+                    ? ((static_cast<uint32_t>(g_ch[pair_off + 1u]) >> 4u) | (static_cast<uint32_t>(g_ch[pair_off + 2u]) << 4u))
+                    : (static_cast<uint32_t>(g_ch[pair_off]) | ((static_cast<uint32_t>(g_ch[pair_off + 1u]) & 0x0fu) << 8u));
+                const float g_sc = __half2float(gs_ptr[s_idx]) * 0.015625f;
+                ag0 += siphon_moe_cuda::absvq_dot8(cb_u8, g_idx, g_ch[48u + lane], g_sc, rx);
+                const uint8_t* u_ch = uq_ptr + static_cast<uint64_t>(ch) * 80ull;
+                const uint32_t u_idx = odd_lane
+                    ? ((static_cast<uint32_t>(u_ch[pair_off + 1u]) >> 4u) | (static_cast<uint32_t>(u_ch[pair_off + 2u]) << 4u))
+                    : (static_cast<uint32_t>(u_ch[pair_off]) | ((static_cast<uint32_t>(u_ch[pair_off + 1u]) & 0x0fu) << 8u));
+                const float u_sc = __half2float(us_ptr[s_idx]) * 0.015625f;
+                au0 += siphon_moe_cuda::absvq_dot8(cb_u8, u_idx, u_ch[48u + lane], u_sc, rx);
+            }
+            ag0 = siphon_dsl::warp_sum_f32(ag0); au0 = siphon_dsl::warp_sum_f32(au0);
+            if (lane == 0u) {
+                if (swiglu_limit > 0.0f) { ag0 = fminf(ag0, swiglu_limit); au0 = fminf(fmaxf(au0, -swiglu_limit), swiglu_limit); }
+                expert_hidden[static_cast<uint64_t>(ts0) * static_cast<uint64_t>(inter_dim) + out_n] = __float2bfloat16_rn(siphon_dsl::fast_silu_f32(ag0) * au0);
+            }
+        } else {
+            const uint32_t ts1 = sorted_tok_slot[p + 1u];
+            const uint32_t ts2 = (bc >= 3u) ? sorted_tok_slot[p + 2u] : ts0;
+            const uint32_t ts3 = (bc >= 4u) ? sorted_tok_slot[p + 3u] : ts0;
+            const __nv_bfloat16* x1 = x + static_cast<uint64_t>(ts1 / topk) * static_cast<uint64_t>(hidden_dim);
+            const __nv_bfloat16* x2 = x + static_cast<uint64_t>(ts2 / topk) * static_cast<uint64_t>(hidden_dim);
+            const __nv_bfloat16* x3 = x + static_cast<uint64_t>(ts3 / topk) * static_cast<uint64_t>(hidden_dim);
+            float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
+            float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
+            for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+                const uint32_t c0 = ch << 8u;
+                const uint32_t s_idx = (c0 + lane * 8u) >> group_shift;
+                const uint8_t* g_ch = gq_ptr + static_cast<uint64_t>(ch) * 80ull;
+                const uint32_t g_idx = odd_lane
+                    ? ((static_cast<uint32_t>(g_ch[pair_off + 1u]) >> 4u) | (static_cast<uint32_t>(g_ch[pair_off + 2u]) << 4u))
+                    : (static_cast<uint32_t>(g_ch[pair_off]) | ((static_cast<uint32_t>(g_ch[pair_off + 1u]) & 0x0fu) << 8u));
+                const float g_sc = __half2float(gs_ptr[s_idx]) * 0.015625f;
+                float wg[8];
+                siphon_moe_cuda::absvq_decode8(cb_u8, g_idx, g_ch[48u + lane], g_sc, wg);
+                const uint8_t* u_ch = uq_ptr + static_cast<uint64_t>(ch) * 80ull;
+                const uint32_t u_idx = odd_lane
+                    ? ((static_cast<uint32_t>(u_ch[pair_off + 1u]) >> 4u) | (static_cast<uint32_t>(u_ch[pair_off + 2u]) << 4u))
+                    : (static_cast<uint32_t>(u_ch[pair_off]) | ((static_cast<uint32_t>(u_ch[pair_off + 1u]) & 0x0fu) << 8u));
+                const float u_sc = __half2float(us_ptr[s_idx]) * 0.015625f;
+                float wu[8];
+                siphon_moe_cuda::absvq_decode8(cb_u8, u_idx, u_ch[48u + lane], u_sc, wu);
+                float rx[8];
+                {
+                    const uint4 xv = *reinterpret_cast<const uint4*>(x0 + c0 + lane * 8u);
+                    rx[0] = siphon_dsl::bf16_lo(xv.x); rx[1] = siphon_dsl::bf16_hi(xv.x); rx[2] = siphon_dsl::bf16_lo(xv.y); rx[3] = siphon_dsl::bf16_hi(xv.y);
+                    rx[4] = siphon_dsl::bf16_lo(xv.z); rx[5] = siphon_dsl::bf16_hi(xv.z); rx[6] = siphon_dsl::bf16_lo(xv.w); rx[7] = siphon_dsl::bf16_hi(xv.w);
+                    if (pre_rotated == 0u) siphon_moe_cuda::fwht256_warp(rx, lane);
+                    ag0 += siphon_moe_cuda::dot8_f32(wg, rx); au0 += siphon_moe_cuda::dot8_f32(wu, rx);
+                }
+                {
+                    const uint4 xv = *reinterpret_cast<const uint4*>(x1 + c0 + lane * 8u);
+                    rx[0] = siphon_dsl::bf16_lo(xv.x); rx[1] = siphon_dsl::bf16_hi(xv.x); rx[2] = siphon_dsl::bf16_lo(xv.y); rx[3] = siphon_dsl::bf16_hi(xv.y);
+                    rx[4] = siphon_dsl::bf16_lo(xv.z); rx[5] = siphon_dsl::bf16_hi(xv.z); rx[6] = siphon_dsl::bf16_lo(xv.w); rx[7] = siphon_dsl::bf16_hi(xv.w);
+                    if (pre_rotated == 0u) siphon_moe_cuda::fwht256_warp(rx, lane);
+                    ag1 += siphon_moe_cuda::dot8_f32(wg, rx); au1 += siphon_moe_cuda::dot8_f32(wu, rx);
+                }
+                if (bc >= 3u) {
+                    const uint4 xv = *reinterpret_cast<const uint4*>(x2 + c0 + lane * 8u);
+                    rx[0] = siphon_dsl::bf16_lo(xv.x); rx[1] = siphon_dsl::bf16_hi(xv.x); rx[2] = siphon_dsl::bf16_lo(xv.y); rx[3] = siphon_dsl::bf16_hi(xv.y);
+                    rx[4] = siphon_dsl::bf16_lo(xv.z); rx[5] = siphon_dsl::bf16_hi(xv.z); rx[6] = siphon_dsl::bf16_lo(xv.w); rx[7] = siphon_dsl::bf16_hi(xv.w);
+                    if (pre_rotated == 0u) siphon_moe_cuda::fwht256_warp(rx, lane);
+                    ag2 += siphon_moe_cuda::dot8_f32(wg, rx); au2 += siphon_moe_cuda::dot8_f32(wu, rx);
+                }
+                if (bc >= 4u) {
+                    const uint4 xv = *reinterpret_cast<const uint4*>(x3 + c0 + lane * 8u);
+                    rx[0] = siphon_dsl::bf16_lo(xv.x); rx[1] = siphon_dsl::bf16_hi(xv.x); rx[2] = siphon_dsl::bf16_lo(xv.y); rx[3] = siphon_dsl::bf16_hi(xv.y);
+                    rx[4] = siphon_dsl::bf16_lo(xv.z); rx[5] = siphon_dsl::bf16_hi(xv.z); rx[6] = siphon_dsl::bf16_lo(xv.w); rx[7] = siphon_dsl::bf16_hi(xv.w);
+                    if (pre_rotated == 0u) siphon_moe_cuda::fwht256_warp(rx, lane);
+                    ag3 += siphon_moe_cuda::dot8_f32(wg, rx); au3 += siphon_moe_cuda::dot8_f32(wu, rx);
+                }
+            }
+            ag0 = siphon_dsl::warp_sum_f32(ag0); au0 = siphon_dsl::warp_sum_f32(au0);
+            ag1 = siphon_dsl::warp_sum_f32(ag1); au1 = siphon_dsl::warp_sum_f32(au1);
+            if (bc >= 3u) { ag2 = siphon_dsl::warp_sum_f32(ag2); au2 = siphon_dsl::warp_sum_f32(au2); }
+            if (bc >= 4u) { ag3 = siphon_dsl::warp_sum_f32(ag3); au3 = siphon_dsl::warp_sum_f32(au3); }
+            if (lane == 0u) {
+                if (swiglu_limit > 0.0f) {
+                    ag0 = fminf(ag0, swiglu_limit); au0 = fminf(fmaxf(au0, -swiglu_limit), swiglu_limit);
+                    ag1 = fminf(ag1, swiglu_limit); au1 = fminf(fmaxf(au1, -swiglu_limit), swiglu_limit);
+                    if (bc >= 3u) { ag2 = fminf(ag2, swiglu_limit); au2 = fminf(fmaxf(au2, -swiglu_limit), swiglu_limit); }
+                    if (bc >= 4u) { ag3 = fminf(ag3, swiglu_limit); au3 = fminf(fmaxf(au3, -swiglu_limit), swiglu_limit); }
+                }
+                expert_hidden[static_cast<uint64_t>(ts0) * static_cast<uint64_t>(inter_dim) + out_n] = __float2bfloat16_rn(siphon_dsl::fast_silu_f32(ag0) * au0);
+                expert_hidden[static_cast<uint64_t>(ts1) * static_cast<uint64_t>(inter_dim) + out_n] = __float2bfloat16_rn(siphon_dsl::fast_silu_f32(ag1) * au1);
+                if (bc >= 3u) expert_hidden[static_cast<uint64_t>(ts2) * static_cast<uint64_t>(inter_dim) + out_n] = __float2bfloat16_rn(siphon_dsl::fast_silu_f32(ag2) * au2);
+                if (bc >= 4u) expert_hidden[static_cast<uint64_t>(ts3) * static_cast<uint64_t>(inter_dim) + out_n] = __float2bfloat16_rn(siphon_dsl::fast_silu_f32(ag3) * au3);
+            }
+        }
+        p += bc;
+    }"
+        }
+        _ => unreachable!("unsupported CSR Gate+Up weight encoding"),
+    };
+    let _ = writeln!(
+        out,
+        "\n// Composable MoE IR (CSR multi-token weight-reuse Gate+Up+SwiGLU, weight = {})\n\
+         extern \"C\" __global__ {attrs} void {sym}(\n\
+             {sig}\n\
+         ) {{\n\
+             const uint32_t warp_id = threadIdx.x >> 5u;\n\
+             const uint32_t lane = threadIdx.x & 31u;\n\
+             const uint32_t out_n = blockIdx.x * 4u + warp_id;\n\
+             const uint32_t u = blockIdx.y;\n\
+             if (out_n >= inter_dim || u >= num_unique_out[0] || num_tokens == 0u || topk == 0u) return;\n\
+             const uint32_t expert_id = unique_expert_ids[u];\n\
+             const uint32_t start = csr_offsets[u];\n\
+             const uint32_t end = csr_offsets[u + 1u];\n\
+         {body}\n\
+         }}",
+        spec.weight_enc.keyword()
+    );
+    [
+        u32::try_from(spec.intermediate_dim.div_ceil(4))
+            .unwrap_or(1)
+            .max(1),
+        u32::try_from(spec.top_k).unwrap_or(1).max(1),
+        1,
+    ]
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Emits zero-spill, 0-atomic, 100% deterministic CUDA CSR multi-token weight-reuse W2+Combine across NVFP4-PE, MXFP4, AbsVQ-4D256, and AbsVQ-8D4096."
+)]
+fn emit_expert_w2_combine_csr_cuda(
+    out: &mut String,
+    sym: &str,
+    spec: &MoeSpec,
+    sig: &str,
+    attrs: &str,
+) -> [u32; 3] {
+    let body = match spec.weight_enc {
+        MoeWeightEnc::Nvfp4Pe => {
+            r"    const uint32_t n_blocks16 = hidden_dim >> 4u;
+    const uint32_t row_q_bytes = hidden_dim >> 1u;
+    for (uint32_t u = 0u; u < n_uniq; ++u) {
+        const uint32_t expert_id = unique_expert_ids[u];
+        const uint32_t start = csr_offsets[u];
+        const uint32_t end = csr_offsets[u + 1u];
+        const uint64_t expert_row = static_cast<uint64_t>(expert_id) * static_cast<uint64_t>(latent_dim) + out_d;
+        const uint8_t* q_ptr = w2_q + expert_row * static_cast<uint64_t>(row_q_bytes);
+        const uint8_t* s_ptr = w2_s + expert_row * static_cast<uint64_t>(n_blocks16);
+        const float gs = w_gs2[expert_id];
+        uint32_t p = start;
+        while (p < end) {
+            uint32_t ts0 = 0u, ts1 = 0u, ts2 = 0u, ts3 = 0u;
+            uint32_t lt0 = 0u, lt1 = 0u, lt2 = 0u, lt3 = 0u;
+            uint32_t bc = 0u;
+            while (p < end && bc < 4u) {
+                const uint32_t ts = sorted_tok_slot[p++];
+                const uint32_t tok = ts / topk;
+                if (tok >= t_base && tok < t_end) {
+                    const uint32_t lt = tok - t_base;
+                    if (bc == 0u) { ts0 = ts; lt0 = lt; }
+                    else if (bc == 1u) { ts1 = ts; lt1 = lt; }
+                    else if (bc == 2u) { ts2 = ts; lt2 = lt; }
+                    else { ts3 = ts; lt3 = lt; }
+                    bc += 1u;
+                }
+            }
+            if (bc == 0u) break;
+            const __nv_bfloat16* h0 = expert_hidden + static_cast<uint64_t>(ts0) * static_cast<uint64_t>(hidden_dim);
+            if (bc == 1u) {
+                float acc0 = 0.0f;
+                for (uint32_t b = lane; b < n_blocks16; b += 32u) {
+                    const float sc = siphon_dsl::e4m3_to_f32(s_ptr[b]);
+                    const uint2 q8 = *reinterpret_cast<const uint2*>(q_ptr + (b << 3u));
+                    const uint32_t* hp0 = reinterpret_cast<const uint32_t*>(h0 + (b << 4u));
+                    acc0 = fmaf(siphon_dsl::dot16_e2m1_bf16(hp0, q8.x, q8.y), sc, acc0);
+                }
+                acc0 = siphon_dsl::warp_sum_f32(acc0);
+                if (lane == 0u) s_tot[warp_id][lt0] = fmaf(acc0, topk_weights[ts0] * gs, s_tot[warp_id][lt0]);
+            } else {
+                const __nv_bfloat16* h1 = expert_hidden + static_cast<uint64_t>(ts1) * static_cast<uint64_t>(hidden_dim);
+                const __nv_bfloat16* h2 = expert_hidden + static_cast<uint64_t>(ts2) * static_cast<uint64_t>(hidden_dim);
+                const __nv_bfloat16* h3 = expert_hidden + static_cast<uint64_t>(ts3) * static_cast<uint64_t>(hidden_dim);
+                float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+                for (uint32_t b = lane; b < n_blocks16; b += 32u) {
+                    const float sc = siphon_dsl::e4m3_to_f32(s_ptr[b]);
+                    const uint2 q8 = *reinterpret_cast<const uint2*>(q_ptr + (b << 3u));
+                    const uint32_t off = b << 4u;
+                    acc0 = fmaf(siphon_dsl::dot16_e2m1_bf16(reinterpret_cast<const uint32_t*>(h0 + off), q8.x, q8.y), sc, acc0);
+                    acc1 = fmaf(siphon_dsl::dot16_e2m1_bf16(reinterpret_cast<const uint32_t*>(h1 + off), q8.x, q8.y), sc, acc1);
+                    if (bc >= 3u) acc2 = fmaf(siphon_dsl::dot16_e2m1_bf16(reinterpret_cast<const uint32_t*>(h2 + off), q8.x, q8.y), sc, acc2);
+                    if (bc >= 4u) acc3 = fmaf(siphon_dsl::dot16_e2m1_bf16(reinterpret_cast<const uint32_t*>(h3 + off), q8.x, q8.y), sc, acc3);
+                }
+                acc0 = siphon_dsl::warp_sum_f32(acc0);
+                acc1 = siphon_dsl::warp_sum_f32(acc1);
+                if (bc >= 3u) acc2 = siphon_dsl::warp_sum_f32(acc2);
+                if (bc >= 4u) acc3 = siphon_dsl::warp_sum_f32(acc3);
+                if (lane == 0u) {
+                    s_tot[warp_id][lt0] = fmaf(acc0, topk_weights[ts0] * gs, s_tot[warp_id][lt0]);
+                    s_tot[warp_id][lt1] = fmaf(acc1, topk_weights[ts1] * gs, s_tot[warp_id][lt1]);
+                    if (bc >= 3u) s_tot[warp_id][lt2] = fmaf(acc2, topk_weights[ts2] * gs, s_tot[warp_id][lt2]);
+                    if (bc >= 4u) s_tot[warp_id][lt3] = fmaf(acc3, topk_weights[ts3] * gs, s_tot[warp_id][lt3]);
+                }
+            }
+        }
+    }"
+        }
+        MoeWeightEnc::Mxfp4 => {
+            r"    const uint32_t n_blocks = hidden_dim >> 5u;
+    const uint32_t row_q_bytes = hidden_dim >> 1u;
+    const uint32_t lane_blk16 = lane >> 1u;
+    const uint32_t lane_half = lane & 1u;
+    for (uint32_t u = 0u; u < n_uniq; ++u) {
+        const uint32_t expert_id = unique_expert_ids[u];
+        const uint32_t start = csr_offsets[u];
+        const uint32_t end = csr_offsets[u + 1u];
+        const uint64_t expert_row = static_cast<uint64_t>(expert_id) * static_cast<uint64_t>(latent_dim) + out_d;
+        const uint8_t* q_ptr = w2_q + expert_row * static_cast<uint64_t>(row_q_bytes);
+        const uint8_t* s_ptr = w2_s + expert_row * static_cast<uint64_t>(n_blocks);
+        uint32_t p = start;
+        while (p < end) {
+            uint32_t ts0 = 0u, ts1 = 0u, ts2 = 0u, ts3 = 0u;
+            uint32_t lt0 = 0u, lt1 = 0u, lt2 = 0u, lt3 = 0u;
+            uint32_t bc = 0u;
+            while (p < end && bc < 4u) {
+                const uint32_t ts = sorted_tok_slot[p++];
+                const uint32_t tok = ts / topk;
+                if (tok >= t_base && tok < t_end) {
+                    const uint32_t lt = tok - t_base;
+                    if (bc == 0u) { ts0 = ts; lt0 = lt; }
+                    else if (bc == 1u) { ts1 = ts; lt1 = lt; }
+                    else if (bc == 2u) { ts2 = ts; lt2 = lt; }
+                    else { ts3 = ts; lt3 = lt; }
+                    bc += 1u;
+                }
+            }
+            if (bc == 0u) break;
+            const __nv_bfloat16* h0 = expert_hidden + static_cast<uint64_t>(ts0) * static_cast<uint64_t>(hidden_dim);
+            if (bc == 1u) {
+                float acc0 = 0.0f;
+                uint32_t b0 = 0u;
+                for (; b0 + 16u <= n_blocks; b0 += 16u) {
+                    const uint32_t b = b0 + lane_blk16;
+                    const float sc = siphon_moe_cuda::e8m0_to_float(s_ptr[b]);
+                    const uint2 q8 = *reinterpret_cast<const uint2*>(q_ptr + (b << 4u) + (lane_half << 3u));
+                    const uint32_t* hp0 = reinterpret_cast<const uint32_t*>(h0 + (b << 5u) + (lane_half << 4u));
+                    acc0 = fmaf(siphon_dsl::dot16_e2m1_bf16(hp0, q8.x, q8.y), sc, acc0);
+                }
+                for (uint32_t b = b0; b < n_blocks; ++b) {
+                    const float sc = siphon_moe_cuda::e8m0_to_float(s_ptr[b]);
+                    const float2 wf = siphon_dsl::e2m1x2_to_float2(q_ptr[(b << 4u) + (lane >> 1u)]);
+                    const float wv = ((lane & 1u) == 0u) ? wf.x : wf.y;
+                    acc0 = fmaf(wv * __bfloat162float(h0[(b << 5u) + lane]), sc, acc0);
+                }
+                acc0 = siphon_dsl::warp_sum_f32(acc0);
+                if (lane == 0u) s_tot[warp_id][lt0] = fmaf(acc0, topk_weights[ts0], s_tot[warp_id][lt0]);
+            } else {
+                const __nv_bfloat16* h1 = expert_hidden + static_cast<uint64_t>(ts1) * static_cast<uint64_t>(hidden_dim);
+                const __nv_bfloat16* h2 = expert_hidden + static_cast<uint64_t>(ts2) * static_cast<uint64_t>(hidden_dim);
+                const __nv_bfloat16* h3 = expert_hidden + static_cast<uint64_t>(ts3) * static_cast<uint64_t>(hidden_dim);
+                float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+                uint32_t b0 = 0u;
+                for (; b0 + 16u <= n_blocks; b0 += 16u) {
+                    const uint32_t b = b0 + lane_blk16;
+                    const float sc = siphon_moe_cuda::e8m0_to_float(s_ptr[b]);
+                    const uint2 q8 = *reinterpret_cast<const uint2*>(q_ptr + (b << 4u) + (lane_half << 3u));
+                    const uint32_t off = (b << 5u) + (lane_half << 4u);
+                    acc0 = fmaf(siphon_dsl::dot16_e2m1_bf16(reinterpret_cast<const uint32_t*>(h0 + off), q8.x, q8.y), sc, acc0);
+                    acc1 = fmaf(siphon_dsl::dot16_e2m1_bf16(reinterpret_cast<const uint32_t*>(h1 + off), q8.x, q8.y), sc, acc1);
+                    if (bc >= 3u) acc2 = fmaf(siphon_dsl::dot16_e2m1_bf16(reinterpret_cast<const uint32_t*>(h2 + off), q8.x, q8.y), sc, acc2);
+                    if (bc >= 4u) acc3 = fmaf(siphon_dsl::dot16_e2m1_bf16(reinterpret_cast<const uint32_t*>(h3 + off), q8.x, q8.y), sc, acc3);
+                }
+                for (uint32_t b = b0; b < n_blocks; ++b) {
+                    const float sc = siphon_moe_cuda::e8m0_to_float(s_ptr[b]);
+                    const float2 wf = siphon_dsl::e2m1x2_to_float2(q_ptr[(b << 4u) + (lane >> 1u)]);
+                    const float wv = ((lane & 1u) == 0u) ? wf.x : wf.y;
+                    const uint32_t idx = (b << 5u) + lane;
+                    acc0 = fmaf(wv * __bfloat162float(h0[idx]), sc, acc0);
+                    acc1 = fmaf(wv * __bfloat162float(h1[idx]), sc, acc1);
+                    if (bc >= 3u) acc2 = fmaf(wv * __bfloat162float(h2[idx]), sc, acc2);
+                    if (bc >= 4u) acc3 = fmaf(wv * __bfloat162float(h3[idx]), sc, acc3);
+                }
+                acc0 = siphon_dsl::warp_sum_f32(acc0);
+                acc1 = siphon_dsl::warp_sum_f32(acc1);
+                if (bc >= 3u) acc2 = siphon_dsl::warp_sum_f32(acc2);
+                if (bc >= 4u) acc3 = siphon_dsl::warp_sum_f32(acc3);
+                if (lane == 0u) {
+                    s_tot[warp_id][lt0] = fmaf(acc0, topk_weights[ts0], s_tot[warp_id][lt0]);
+                    s_tot[warp_id][lt1] = fmaf(acc1, topk_weights[ts1], s_tot[warp_id][lt1]);
+                    if (bc >= 3u) s_tot[warp_id][lt2] = fmaf(acc2, topk_weights[ts2], s_tot[warp_id][lt2]);
+                    if (bc >= 4u) s_tot[warp_id][lt3] = fmaf(acc3, topk_weights[ts3], s_tot[warp_id][lt3]);
+                }
+            }
+        }
+    }"
+        }
+        MoeWeightEnc::AbsVq4d256 => {
+            r"    const uint32_t n_chunks = hidden_dim >> 8u;
+    const uint32_t row_bytes = n_chunks * 96u;
+    const uint32_t row_scales = hidden_dim >> group_shift;
+    for (uint32_t u = 0u; u < n_uniq; ++u) {
+        const uint32_t expert_id = unique_expert_ids[u];
+        const uint32_t start = csr_offsets[u];
+        const uint32_t end = csr_offsets[u + 1u];
+        const uint64_t expert_row = static_cast<uint64_t>(expert_id) * static_cast<uint64_t>(latent_dim) + out_d;
+        const uint8_t* q_ptr = w2_q + expert_row * static_cast<uint64_t>(row_bytes);
+        const __half* s_ptr = w2_s + expert_row * static_cast<uint64_t>(row_scales);
+        uint32_t p = start;
+        while (p < end) {
+            uint32_t ts0 = 0u, ts1 = 0u, ts2 = 0u, ts3 = 0u;
+            uint32_t lt0 = 0u, lt1 = 0u, lt2 = 0u, lt3 = 0u;
+            uint32_t bc = 0u;
+            while (p < end && bc < 4u) {
+                const uint32_t ts = sorted_tok_slot[p++];
+                const uint32_t tok = ts / topk;
+                if (tok >= t_base && tok < t_end) {
+                    const uint32_t lt = tok - t_base;
+                    if (bc == 0u) { ts0 = ts; lt0 = lt; }
+                    else if (bc == 1u) { ts1 = ts; lt1 = lt; }
+                    else if (bc == 2u) { ts2 = ts; lt2 = lt; }
+                    else { ts3 = ts; lt3 = lt; }
+                    bc += 1u;
+                }
+            }
+            if (bc == 0u) break;
+            const __nv_bfloat16* h0 = expert_hidden + static_cast<uint64_t>(ts0) * static_cast<uint64_t>(hidden_dim);
+            if (bc == 1u) {
+                float acc0 = 0.0f;
+                for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+                    const uint32_t c0 = ch << 8u;
+                    const uint4 hv = *reinterpret_cast<const uint4*>(h0 + c0 + lane * 8u);
+                    float x[8];
+                    x[0] = siphon_dsl::bf16_lo(hv.x); x[1] = siphon_dsl::bf16_hi(hv.x);
+                    x[2] = siphon_dsl::bf16_lo(hv.y); x[3] = siphon_dsl::bf16_hi(hv.y);
+                    x[4] = siphon_dsl::bf16_lo(hv.z); x[5] = siphon_dsl::bf16_hi(hv.z);
+                    x[6] = siphon_dsl::bf16_lo(hv.w); x[7] = siphon_dsl::bf16_hi(hv.w);
+                    if (pre_rotated == 0u) siphon_moe_cuda::fwht256_warp(x, lane);
+                    const uint8_t* ch_q = q_ptr + static_cast<uint64_t>(ch) * 96ull;
+                    const uint32_t idxs = *reinterpret_cast<const uint16_t*>(ch_q + lane * 2u);
+                    const uint32_t s_idx = (c0 + lane * 8u) >> group_shift;
+                    const float sc64 = __half2float(s_ptr[s_idx]) * 0.015625f;
+                    acc0 += siphon_moe_cuda::absvq_dot4x2(cb_u8, idxs & 0xffu, idxs >> 8u, ch_q[64u + lane], sc64, x);
+                }
+                acc0 = siphon_dsl::warp_sum_f32(acc0);
+                if (lane == 0u) s_tot[warp_id][lt0] = fmaf(acc0, topk_weights[ts0], s_tot[warp_id][lt0]);
+            } else {
+                const __nv_bfloat16* h1 = expert_hidden + static_cast<uint64_t>(ts1) * static_cast<uint64_t>(hidden_dim);
+                const __nv_bfloat16* h2 = expert_hidden + static_cast<uint64_t>(ts2) * static_cast<uint64_t>(hidden_dim);
+                const __nv_bfloat16* h3 = expert_hidden + static_cast<uint64_t>(ts3) * static_cast<uint64_t>(hidden_dim);
+                float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+                for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+                    const uint32_t c0 = ch << 8u;
+                    const uint8_t* ch_q = q_ptr + static_cast<uint64_t>(ch) * 96ull;
+                    const uint32_t idxs = *reinterpret_cast<const uint16_t*>(ch_q + lane * 2u);
+                    const uint32_t s_idx = (c0 + lane * 8u) >> group_shift;
+                    const float sc64 = __half2float(s_ptr[s_idx]) * 0.015625f;
+                    float wv[8];
+                    siphon_moe_cuda::absvq_decode4x2(cb_u8, idxs & 0xffu, idxs >> 8u, ch_q[64u + lane], sc64, wv);
+                    float x[8];
+                    {
+                        const uint4 hv = *reinterpret_cast<const uint4*>(h0 + c0 + lane * 8u);
+                        x[0] = siphon_dsl::bf16_lo(hv.x); x[1] = siphon_dsl::bf16_hi(hv.x); x[2] = siphon_dsl::bf16_lo(hv.y); x[3] = siphon_dsl::bf16_hi(hv.y);
+                        x[4] = siphon_dsl::bf16_lo(hv.z); x[5] = siphon_dsl::bf16_hi(hv.z); x[6] = siphon_dsl::bf16_lo(hv.w); x[7] = siphon_dsl::bf16_hi(hv.w);
+                        if (pre_rotated == 0u) siphon_moe_cuda::fwht256_warp(x, lane);
+                        acc0 += siphon_moe_cuda::dot8_f32(wv, x);
+                    }
+                    {
+                        const uint4 hv = *reinterpret_cast<const uint4*>(h1 + c0 + lane * 8u);
+                        x[0] = siphon_dsl::bf16_lo(hv.x); x[1] = siphon_dsl::bf16_hi(hv.x); x[2] = siphon_dsl::bf16_lo(hv.y); x[3] = siphon_dsl::bf16_hi(hv.y);
+                        x[4] = siphon_dsl::bf16_lo(hv.z); x[5] = siphon_dsl::bf16_hi(hv.z); x[6] = siphon_dsl::bf16_lo(hv.w); x[7] = siphon_dsl::bf16_hi(hv.w);
+                        if (pre_rotated == 0u) siphon_moe_cuda::fwht256_warp(x, lane);
+                        acc1 += siphon_moe_cuda::dot8_f32(wv, x);
+                    }
+                    if (bc >= 3u) {
+                        const uint4 hv = *reinterpret_cast<const uint4*>(h2 + c0 + lane * 8u);
+                        x[0] = siphon_dsl::bf16_lo(hv.x); x[1] = siphon_dsl::bf16_hi(hv.x); x[2] = siphon_dsl::bf16_lo(hv.y); x[3] = siphon_dsl::bf16_hi(hv.y);
+                        x[4] = siphon_dsl::bf16_lo(hv.z); x[5] = siphon_dsl::bf16_hi(hv.z); x[6] = siphon_dsl::bf16_lo(hv.w); x[7] = siphon_dsl::bf16_hi(hv.w);
+                        if (pre_rotated == 0u) siphon_moe_cuda::fwht256_warp(x, lane);
+                        acc2 += siphon_moe_cuda::dot8_f32(wv, x);
+                    }
+                    if (bc >= 4u) {
+                        const uint4 hv = *reinterpret_cast<const uint4*>(h3 + c0 + lane * 8u);
+                        x[0] = siphon_dsl::bf16_lo(hv.x); x[1] = siphon_dsl::bf16_hi(hv.x); x[2] = siphon_dsl::bf16_lo(hv.y); x[3] = siphon_dsl::bf16_hi(hv.y);
+                        x[4] = siphon_dsl::bf16_lo(hv.z); x[5] = siphon_dsl::bf16_hi(hv.z); x[6] = siphon_dsl::bf16_lo(hv.w); x[7] = siphon_dsl::bf16_hi(hv.w);
+                        if (pre_rotated == 0u) siphon_moe_cuda::fwht256_warp(x, lane);
+                        acc3 += siphon_moe_cuda::dot8_f32(wv, x);
+                    }
+                }
+                acc0 = siphon_dsl::warp_sum_f32(acc0);
+                acc1 = siphon_dsl::warp_sum_f32(acc1);
+                if (bc >= 3u) acc2 = siphon_dsl::warp_sum_f32(acc2);
+                if (bc >= 4u) acc3 = siphon_dsl::warp_sum_f32(acc3);
+                if (lane == 0u) {
+                    s_tot[warp_id][lt0] = fmaf(acc0, topk_weights[ts0], s_tot[warp_id][lt0]);
+                    s_tot[warp_id][lt1] = fmaf(acc1, topk_weights[ts1], s_tot[warp_id][lt1]);
+                    if (bc >= 3u) s_tot[warp_id][lt2] = fmaf(acc2, topk_weights[ts2], s_tot[warp_id][lt2]);
+                    if (bc >= 4u) s_tot[warp_id][lt3] = fmaf(acc3, topk_weights[ts3], s_tot[warp_id][lt3]);
+                }
+            }
+        }
+    }"
+        }
+        MoeWeightEnc::AbsVq4096 => {
+            r"    const uint32_t n_chunks = hidden_dim >> 8u;
+    const uint32_t row_bytes = n_chunks * 80u;
+    const uint32_t row_scales = hidden_dim >> group_shift;
+    const uint32_t pair_off = (lane >> 1u) * 3u;
+    const bool odd_lane = (lane & 1u) != 0u;
+    for (uint32_t u = 0u; u < n_uniq; ++u) {
+        const uint32_t expert_id = unique_expert_ids[u];
+        const uint32_t start = csr_offsets[u];
+        const uint32_t end = csr_offsets[u + 1u];
+        const uint64_t expert_row = static_cast<uint64_t>(expert_id) * static_cast<uint64_t>(latent_dim) + out_d;
+        const uint8_t* q_ptr = w2_q + expert_row * static_cast<uint64_t>(row_bytes);
+        const __half* s_ptr = w2_s + expert_row * static_cast<uint64_t>(row_scales);
+        uint32_t p = start;
+        while (p < end) {
+            uint32_t ts0 = 0u, ts1 = 0u, ts2 = 0u, ts3 = 0u;
+            uint32_t lt0 = 0u, lt1 = 0u, lt2 = 0u, lt3 = 0u;
+            uint32_t bc = 0u;
+            while (p < end && bc < 4u) {
+                const uint32_t ts = sorted_tok_slot[p++];
+                const uint32_t tok = ts / topk;
+                if (tok >= t_base && tok < t_end) {
+                    const uint32_t lt = tok - t_base;
+                    if (bc == 0u) { ts0 = ts; lt0 = lt; }
+                    else if (bc == 1u) { ts1 = ts; lt1 = lt; }
+                    else if (bc == 2u) { ts2 = ts; lt2 = lt; }
+                    else { ts3 = ts; lt3 = lt; }
+                    bc += 1u;
+                }
+            }
+            if (bc == 0u) break;
+            const __nv_bfloat16* h0 = expert_hidden + static_cast<uint64_t>(ts0) * static_cast<uint64_t>(hidden_dim);
+            if (bc == 1u) {
+                float acc0 = 0.0f;
+                for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+                    const uint32_t c0 = ch << 8u;
+                    const uint4 hv = *reinterpret_cast<const uint4*>(h0 + c0 + lane * 8u);
+                    float x[8];
+                    x[0] = siphon_dsl::bf16_lo(hv.x); x[1] = siphon_dsl::bf16_hi(hv.x);
+                    x[2] = siphon_dsl::bf16_lo(hv.y); x[3] = siphon_dsl::bf16_hi(hv.y);
+                    x[4] = siphon_dsl::bf16_lo(hv.z); x[5] = siphon_dsl::bf16_hi(hv.z);
+                    x[6] = siphon_dsl::bf16_lo(hv.w); x[7] = siphon_dsl::bf16_hi(hv.w);
+                    if (pre_rotated == 0u) siphon_moe_cuda::fwht256_warp(x, lane);
+                    const uint8_t* ch_q = q_ptr + static_cast<uint64_t>(ch) * 80ull;
+                    const uint32_t idx = odd_lane
+                        ? ((static_cast<uint32_t>(ch_q[pair_off + 1u]) >> 4u) | (static_cast<uint32_t>(ch_q[pair_off + 2u]) << 4u))
+                        : (static_cast<uint32_t>(ch_q[pair_off]) | ((static_cast<uint32_t>(ch_q[pair_off + 1u]) & 0x0fu) << 8u));
+                    const uint32_t s_idx = (c0 + lane * 8u) >> group_shift;
+                    const float sc64 = __half2float(s_ptr[s_idx]) * 0.015625f;
+                    acc0 += siphon_moe_cuda::absvq_dot8(cb_u8, idx, ch_q[48u + lane], sc64, x);
+                }
+                acc0 = siphon_dsl::warp_sum_f32(acc0);
+                if (lane == 0u) s_tot[warp_id][lt0] = fmaf(acc0, topk_weights[ts0], s_tot[warp_id][lt0]);
+            } else {
+                const __nv_bfloat16* h1 = expert_hidden + static_cast<uint64_t>(ts1) * static_cast<uint64_t>(hidden_dim);
+                const __nv_bfloat16* h2 = expert_hidden + static_cast<uint64_t>(ts2) * static_cast<uint64_t>(hidden_dim);
+                const __nv_bfloat16* h3 = expert_hidden + static_cast<uint64_t>(ts3) * static_cast<uint64_t>(hidden_dim);
+                float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+                for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+                    const uint32_t c0 = ch << 8u;
+                    const uint8_t* ch_q = q_ptr + static_cast<uint64_t>(ch) * 80ull;
+                    const uint32_t idx = odd_lane
+                        ? ((static_cast<uint32_t>(ch_q[pair_off + 1u]) >> 4u) | (static_cast<uint32_t>(ch_q[pair_off + 2u]) << 4u))
+                        : (static_cast<uint32_t>(ch_q[pair_off]) | ((static_cast<uint32_t>(ch_q[pair_off + 1u]) & 0x0fu) << 8u));
+                    const uint32_t s_idx = (c0 + lane * 8u) >> group_shift;
+                    const float sc64 = __half2float(s_ptr[s_idx]) * 0.015625f;
+                    float wv[8];
+                    siphon_moe_cuda::absvq_decode8(cb_u8, idx, ch_q[48u + lane], sc64, wv);
+                    float x[8];
+                    {
+                        const uint4 hv = *reinterpret_cast<const uint4*>(h0 + c0 + lane * 8u);
+                        x[0] = siphon_dsl::bf16_lo(hv.x); x[1] = siphon_dsl::bf16_hi(hv.x); x[2] = siphon_dsl::bf16_lo(hv.y); x[3] = siphon_dsl::bf16_hi(hv.y);
+                        x[4] = siphon_dsl::bf16_lo(hv.z); x[5] = siphon_dsl::bf16_hi(hv.z); x[6] = siphon_dsl::bf16_lo(hv.w); x[7] = siphon_dsl::bf16_hi(hv.w);
+                        if (pre_rotated == 0u) siphon_moe_cuda::fwht256_warp(x, lane);
+                        acc0 += siphon_moe_cuda::dot8_f32(wv, x);
+                    }
+                    {
+                        const uint4 hv = *reinterpret_cast<const uint4*>(h1 + c0 + lane * 8u);
+                        x[0] = siphon_dsl::bf16_lo(hv.x); x[1] = siphon_dsl::bf16_hi(hv.x); x[2] = siphon_dsl::bf16_lo(hv.y); x[3] = siphon_dsl::bf16_hi(hv.y);
+                        x[4] = siphon_dsl::bf16_lo(hv.z); x[5] = siphon_dsl::bf16_hi(hv.z); x[6] = siphon_dsl::bf16_lo(hv.w); x[7] = siphon_dsl::bf16_hi(hv.w);
+                        if (pre_rotated == 0u) siphon_moe_cuda::fwht256_warp(x, lane);
+                        acc1 += siphon_moe_cuda::dot8_f32(wv, x);
+                    }
+                    if (bc >= 3u) {
+                        const uint4 hv = *reinterpret_cast<const uint4*>(h2 + c0 + lane * 8u);
+                        x[0] = siphon_dsl::bf16_lo(hv.x); x[1] = siphon_dsl::bf16_hi(hv.x); x[2] = siphon_dsl::bf16_lo(hv.y); x[3] = siphon_dsl::bf16_hi(hv.y);
+                        x[4] = siphon_dsl::bf16_lo(hv.z); x[5] = siphon_dsl::bf16_hi(hv.z); x[6] = siphon_dsl::bf16_lo(hv.w); x[7] = siphon_dsl::bf16_hi(hv.w);
+                        if (pre_rotated == 0u) siphon_moe_cuda::fwht256_warp(x, lane);
+                        acc2 += siphon_moe_cuda::dot8_f32(wv, x);
+                    }
+                    if (bc >= 4u) {
+                        const uint4 hv = *reinterpret_cast<const uint4*>(h3 + c0 + lane * 8u);
+                        x[0] = siphon_dsl::bf16_lo(hv.x); x[1] = siphon_dsl::bf16_hi(hv.x); x[2] = siphon_dsl::bf16_lo(hv.y); x[3] = siphon_dsl::bf16_hi(hv.y);
+                        x[4] = siphon_dsl::bf16_lo(hv.z); x[5] = siphon_dsl::bf16_hi(hv.z); x[6] = siphon_dsl::bf16_lo(hv.w); x[7] = siphon_dsl::bf16_hi(hv.w);
+                        if (pre_rotated == 0u) siphon_moe_cuda::fwht256_warp(x, lane);
+                        acc3 += siphon_moe_cuda::dot8_f32(wv, x);
+                    }
+                }
+                acc0 = siphon_dsl::warp_sum_f32(acc0);
+                acc1 = siphon_dsl::warp_sum_f32(acc1);
+                if (bc >= 3u) acc2 = siphon_dsl::warp_sum_f32(acc2);
+                if (bc >= 4u) acc3 = siphon_dsl::warp_sum_f32(acc3);
+                if (lane == 0u) {
+                    s_tot[warp_id][lt0] = fmaf(acc0, topk_weights[ts0], s_tot[warp_id][lt0]);
+                    s_tot[warp_id][lt1] = fmaf(acc1, topk_weights[ts1], s_tot[warp_id][lt1]);
+                    if (bc >= 3u) s_tot[warp_id][lt2] = fmaf(acc2, topk_weights[ts2], s_tot[warp_id][lt2]);
+                    if (bc >= 4u) s_tot[warp_id][lt3] = fmaf(acc3, topk_weights[ts3], s_tot[warp_id][lt3]);
+                }
+            }
+        }
+    }"
+        }
+        _ => unreachable!("unsupported CSR W2+Combine weight encoding"),
+    };
+    let _ = writeln!(
+        out,
+        "\n// Composable MoE IR (CSR multi-token weight-reuse W2+Combine, 0-atomic deterministic, weight = {})\n\
+         extern \"C\" __global__ {attrs} void {sym}(\n\
+             {sig}\n\
+         ) {{\n\
+             __shared__ float s_tot[4][8];\n\
+             const uint32_t warp_id = threadIdx.x >> 5u;\n\
+             const uint32_t lane = threadIdx.x & 31u;\n\
+             const uint32_t out_d = blockIdx.x * 4u + warp_id;\n\
+             const uint32_t t_base = blockIdx.y * 8u;\n\
+             if (out_d >= latent_dim || t_base >= num_tokens || topk == 0u) return;\n\
+             const uint32_t tc = (num_tokens - t_base < 8u) ? (num_tokens - t_base) : 8u;\n\
+             const uint32_t t_end = t_base + tc;\n\
+             if (lane < 8u) s_tot[warp_id][lane] = 0.0f;\n\
+             __syncwarp();\n\
+             const uint32_t n_uniq = num_unique_out[0];\n\
+         {body}\n\
+             __syncwarp();\n\
+             if (lane < tc) {{\n\
+                 latent_out[static_cast<uint64_t>(t_base + lane) * static_cast<uint64_t>(latent_dim) + out_d] = __float2bfloat16_rn(s_tot[warp_id][lane]);\n\
+             }}\n\
+         }}",
+        spec.weight_enc.keyword()
+    );
+    [
+        u32::try_from(spec.hidden_dim.div_ceil(4))
+            .unwrap_or(1)
+            .max(1),
+        1,
+        1,
+    ]
 }

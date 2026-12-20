@@ -4304,6 +4304,1265 @@ pub fn ref_moe_nvfp4_pe_w2_combine(
     out
 }
 
+/// FP64 reference oracle for `laminar_fwht256_bf16`.
+#[must_use]
+pub fn ref_fwht256_bf16(src: &[u16], rows: usize, k: usize) -> Vec<u16> {
+    assert_eq!(k % 256, 0);
+    let mut out = vec![0u16; rows * k];
+    for r in 0..rows {
+        for ch in 0..(k / 256) {
+            let base = r * k + ch * 256;
+            let mut buf = [0.0_f64; 256];
+            for j in 0..256 {
+                buf[j] = bf16_to_f64(src[base + j]);
+            }
+            fwht256_in_place_f64(&mut buf);
+            for j in 0..256 {
+                out[base + j] = f64_to_bf16(buf[j]);
+            }
+        }
+    }
+    out
+}
+
+/// FP64 reference oracle for `laminar_moe_absvq4096_gate_up_swiglu`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Matches the exact ABI of laminar_moe_absvq4096_gate_up_swiglu."
+)]
+#[must_use]
+pub fn ref_moe_absvq4096_gate_up_swiglu(
+    x: &[u16],
+    topk_ids: &[u32],
+    w_gate_q: &[u8],
+    w_gate_s: &[u16],
+    w_up_q: &[u8],
+    w_up_s: &[u16],
+    cb_u8: &[u8],
+    num_tokens: usize,
+    topk: usize,
+    hidden_dim: usize,
+    inter_dim: usize,
+    group_shift: u32,
+    swiglu_limit: f32,
+) -> Vec<u16> {
+    let n_chunks = hidden_dim / 256;
+    let row_bytes = n_chunks * 80;
+    let row_scales = hidden_dim >> group_shift;
+    let mut out = vec![0u16; num_tokens * topk * inter_dim];
+    for t in 0..num_tokens {
+        let mut x_rot = vec![0.0_f64; hidden_dim];
+        for ch in 0..n_chunks {
+            let mut buf = [0.0_f64; 256];
+            for j in 0..256 {
+                buf[j] = bf16_to_f64(x[t * hidden_dim + ch * 256 + j]);
+            }
+            fwht256_in_place_f64(&mut buf);
+            x_rot[ch * 256..(ch + 1) * 256].copy_from_slice(&buf);
+        }
+        for s in 0..topk {
+            let ts = t * topk + s;
+            let e = topk_ids[ts] as usize;
+            for n in 0..inter_dim {
+                let erow = e * inter_dim + n;
+                let mut ag = 0.0_f64;
+                let mut au = 0.0_f64;
+                for ch in 0..n_chunks {
+                    let gq =
+                        &w_gate_q[erow * row_bytes + ch * 80..erow * row_bytes + (ch + 1) * 80];
+                    let uq = &w_up_q[erow * row_bytes + ch * 80..erow * row_bytes + (ch + 1) * 80];
+                    for ln in 0..32 {
+                        let po = (ln >> 1) * 3;
+                        let gidx = if (ln & 1) == 0 {
+                            usize::from(gq[po]) | (usize::from(gq[po + 1] & 0x0F) << 8)
+                        } else {
+                            usize::from(gq[po + 1] >> 4) | (usize::from(gq[po + 2]) << 4)
+                        };
+                        let gsgn = gq[48 + ln];
+                        let uidx = if (ln & 1) == 0 {
+                            usize::from(uq[po]) | (usize::from(uq[po + 1] & 0x0F) << 8)
+                        } else {
+                            usize::from(uq[po + 1] >> 4) | (usize::from(uq[po + 2]) << 4)
+                        };
+                        let usgn = uq[48 + ln];
+                        let s_idx = erow * row_scales + ((ch * 256 + ln * 8) >> group_shift);
+                        let gsc = f16_to_f64(w_gate_s[s_idx]) * (1.0 / 64.0);
+                        let usc = f16_to_f64(w_up_s[s_idx]) * (1.0 / 64.0);
+                        let mut sg = 0.0_f64;
+                        let mut su = 0.0_f64;
+                        for j in 0..8 {
+                            let xv = x_rot[ch * 256 + ln * 8 + j];
+                            let gc = f64::from(cb_u8[gidx * 8 + j]);
+                            let uc = f64::from(cb_u8[uidx * 8 + j]);
+                            sg += if ((gsgn >> j) & 1) != 0 { -gc } else { gc } * xv;
+                            su += if ((usgn >> j) & 1) != 0 { -uc } else { uc } * xv;
+                        }
+                        ag += sg * gsc;
+                        au += su * usc;
+                    }
+                }
+                out[ts * inter_dim + n] =
+                    f64_to_bf16(apply_clamped_swiglu_f64(ag, au, f64::from(swiglu_limit)));
+            }
+        }
+    }
+    out
+}
+
+/// Output tuple from [`ref_moe_csr_group_u32`]:
+/// `(unique_expert_ids, csr_offsets, sorted_tok_slot, num_unique)`.
+pub type MoeCsrGroupOutput = (Vec<u32>, Vec<u32>, Vec<u32>, u32);
+
+/// Exact reference oracle for `laminar_moe_csr_group_u32`.
+#[must_use]
+pub fn ref_moe_csr_group_u32(topk_ids: &[u32], num_experts: usize) -> MoeCsrGroupOutput {
+    let n_exp = num_experts.min(512);
+    let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); n_exp];
+    for (i, &e) in topk_ids.iter().enumerate() {
+        let eu = e as usize;
+        if eu < n_exp {
+            buckets[eu].push(i as u32);
+        }
+    }
+    let mut unique_expert_ids = Vec::new();
+    let mut csr_offsets = Vec::new();
+    let mut sorted_tok_slot = Vec::new();
+    let mut off = 0u32;
+    for (e, slots) in buckets.iter().enumerate() {
+        if !slots.is_empty() {
+            unique_expert_ids.push(e as u32);
+            csr_offsets.push(off);
+            sorted_tok_slot.extend_from_slice(slots);
+            off += slots.len() as u32;
+        }
+    }
+    csr_offsets.push(off);
+    let num_unique = unique_expert_ids.len() as u32;
+    (unique_expert_ids, csr_offsets, sorted_tok_slot, num_unique)
+}
+
+/// FP64 reference oracle for `laminar_moe_nvfp4_pe_gate_up_swiglu_csr`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Matches the exact ABI of laminar_moe_nvfp4_pe_gate_up_swiglu_csr."
+)]
+#[must_use]
+pub fn ref_moe_nvfp4_pe_gate_up_swiglu_csr(
+    x: &[u16],
+    unique_expert_ids: &[u32],
+    csr_offsets: &[u32],
+    sorted_tok_slot: &[u32],
+    num_unique: usize,
+    w_gate_q: &[u8],
+    w_gate_s: &[u8],
+    w_gate_gs2: &[f32],
+    w_up_q: &[u8],
+    w_up_s: &[u8],
+    w_up_gs2: &[f32],
+    num_tokens: usize,
+    topk: usize,
+    hidden_dim: usize,
+    inter_dim: usize,
+    swiglu_limit: f32,
+) -> Vec<u16> {
+    let n_blk = hidden_dim / 16;
+    let row_q = hidden_dim / 2;
+    let mut out = vec![0u16; num_tokens * topk * inter_dim];
+    for u in 0..num_unique {
+        let e = unique_expert_ids[u] as usize;
+        let start = csr_offsets[u] as usize;
+        let end = csr_offsets[u + 1] as usize;
+        let g_gs2 = f64::from(w_gate_gs2[e]);
+        let u_gs2 = f64::from(w_up_gs2[e]);
+        for &ts_u32 in &sorted_tok_slot[start..end] {
+            let ts = ts_u32 as usize;
+            let tok_idx = ts / topk;
+            for n in 0..inter_dim {
+                let erow = e * inter_dim + n;
+                let mut ag = 0.0_f64;
+                let mut au = 0.0_f64;
+                for b in 0..n_blk {
+                    let wg = dequant_nvfp4_block16(
+                        &w_gate_q[erow * row_q + b * 8..erow * row_q + (b + 1) * 8],
+                        w_gate_s[erow * n_blk + b],
+                        g_gs2,
+                    );
+                    let wu = dequant_nvfp4_block16(
+                        &w_up_q[erow * row_q + b * 8..erow * row_q + (b + 1) * 8],
+                        w_up_s[erow * n_blk + b],
+                        u_gs2,
+                    );
+                    for j in 0..16 {
+                        let xv = bf16_to_f64(x[tok_idx * hidden_dim + b * 16 + j]);
+                        ag += wg[j] * xv;
+                        au += wu[j] * xv;
+                    }
+                }
+                out[ts * inter_dim + n] =
+                    f64_to_bf16(apply_clamped_swiglu_f64(ag, au, f64::from(swiglu_limit)));
+            }
+        }
+    }
+    out
+}
+
+/// FP64 reference oracle for `laminar_moe_nvfp4_pe_w2_combine_csr`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Matches the exact ABI of laminar_moe_nvfp4_pe_w2_combine_csr."
+)]
+#[must_use]
+pub fn ref_moe_nvfp4_pe_w2_combine_csr(
+    expert_hidden: &[u16],
+    topk_weights: &[f32],
+    unique_expert_ids: &[u32],
+    csr_offsets: &[u32],
+    sorted_tok_slot: &[u32],
+    num_unique: usize,
+    w2_q: &[u8],
+    w2_s: &[u8],
+    w_gs2: &[f32],
+    num_tokens: usize,
+    topk: usize,
+    latent_dim: usize,
+    hidden_dim: usize,
+) -> Vec<u16> {
+    let n_blk = hidden_dim / 16;
+    let row_q = hidden_dim / 2;
+    let mut acc_out = vec![0.0_f64; num_tokens * latent_dim];
+    for u in 0..num_unique {
+        let e = unique_expert_ids[u] as usize;
+        let start = csr_offsets[u] as usize;
+        let end = csr_offsets[u + 1] as usize;
+        let gs2 = f64::from(w_gs2[e]);
+        for &ts_u32 in &sorted_tok_slot[start..end] {
+            let ts = ts_u32 as usize;
+            let tok_idx = ts / topk;
+            let wt = f64::from(topk_weights[ts]);
+            for d in 0..latent_dim {
+                let erow = e * latent_dim + d;
+                let mut acc = 0.0_f64;
+                for b in 0..n_blk {
+                    let wv = dequant_nvfp4_block16(
+                        &w2_q[erow * row_q + b * 8..erow * row_q + (b + 1) * 8],
+                        w2_s[erow * n_blk + b],
+                        gs2,
+                    );
+                    for j in 0..16 {
+                        acc += wv[j] * bf16_to_f64(expert_hidden[ts * hidden_dim + b * 16 + j]);
+                    }
+                }
+                acc_out[tok_idx * latent_dim + d] += wt * acc;
+            }
+        }
+    }
+    acc_out.into_iter().map(f64_to_bf16).collect()
+}
+
+/// FP64 reference oracle for `laminar_moe_mxfp4_gate_up_swiglu_csr`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Matches the exact ABI of laminar_moe_mxfp4_gate_up_swiglu_csr."
+)]
+#[must_use]
+pub fn ref_moe_mxfp4_gate_up_swiglu_csr(
+    x: &[u16],
+    unique_expert_ids: &[u32],
+    csr_offsets: &[u32],
+    sorted_tok_slot: &[u32],
+    num_unique: usize,
+    w_gate_q: &[u8],
+    w_gate_s: &[u8],
+    w_up_q: &[u8],
+    w_up_s: &[u8],
+    num_tokens: usize,
+    topk: usize,
+    hidden_dim: usize,
+    inter_dim: usize,
+    swiglu_limit: f32,
+) -> Vec<u16> {
+    let n_blk = hidden_dim / 32;
+    let row_q = hidden_dim / 2;
+    let mut out = vec![0u16; num_tokens * topk * inter_dim];
+    for u in 0..num_unique {
+        let e = unique_expert_ids[u] as usize;
+        let start = csr_offsets[u] as usize;
+        let end = csr_offsets[u + 1] as usize;
+        for &ts_u32 in &sorted_tok_slot[start..end] {
+            let ts = ts_u32 as usize;
+            let tok_idx = ts / topk;
+            for n in 0..inter_dim {
+                let erow = e * inter_dim + n;
+                let mut ag = 0.0_f64;
+                let mut au = 0.0_f64;
+                for b in 0..n_blk {
+                    let scg = ue8m0_to_f64(w_gate_s[erow * n_blk + b]);
+                    let scu = ue8m0_to_f64(w_up_s[erow * n_blk + b]);
+                    for j in 0..16 {
+                        let xv0 = bf16_to_f64(x[tok_idx * hidden_dim + b * 32 + 2 * j]);
+                        let xv1 = bf16_to_f64(x[tok_idx * hidden_dim + b * 32 + 2 * j + 1]);
+                        let bg = w_gate_q[erow * row_q + b * 16 + j];
+                        let bu = w_up_q[erow * row_q + b * 16 + j];
+                        ag += (fp4_e2m1_to_f64(bg & 0xF) * xv0 + fp4_e2m1_to_f64(bg >> 4) * xv1)
+                            * scg;
+                        au += (fp4_e2m1_to_f64(bu & 0xF) * xv0 + fp4_e2m1_to_f64(bu >> 4) * xv1)
+                            * scu;
+                    }
+                }
+                out[ts * inter_dim + n] =
+                    f64_to_bf16(apply_clamped_swiglu_f64(ag, au, f64::from(swiglu_limit)));
+            }
+        }
+    }
+    out
+}
+
+/// FP64 reference oracle for `laminar_moe_mxfp4_w2_combine_csr`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Matches the exact ABI of laminar_moe_mxfp4_w2_combine_csr."
+)]
+#[must_use]
+pub fn ref_moe_mxfp4_w2_combine_csr(
+    expert_hidden: &[u16],
+    topk_weights: &[f32],
+    unique_expert_ids: &[u32],
+    csr_offsets: &[u32],
+    sorted_tok_slot: &[u32],
+    num_unique: usize,
+    w2_q: &[u8],
+    w2_s: &[u8],
+    num_tokens: usize,
+    topk: usize,
+    latent_dim: usize,
+    hidden_dim: usize,
+) -> Vec<u16> {
+    let n_blk = hidden_dim / 32;
+    let row_q = hidden_dim / 2;
+    let mut acc_out = vec![0.0_f64; num_tokens * latent_dim];
+    for u in 0..num_unique {
+        let e = unique_expert_ids[u] as usize;
+        let start = csr_offsets[u] as usize;
+        let end = csr_offsets[u + 1] as usize;
+        for &ts_u32 in &sorted_tok_slot[start..end] {
+            let ts = ts_u32 as usize;
+            let tok_idx = ts / topk;
+            let wt = f64::from(topk_weights[ts]);
+            for d in 0..latent_dim {
+                let erow = e * latent_dim + d;
+                let mut acc = 0.0_f64;
+                for b in 0..n_blk {
+                    let sc = ue8m0_to_f64(w2_s[erow * n_blk + b]);
+                    for j in 0..16 {
+                        let hv0 = bf16_to_f64(expert_hidden[ts * hidden_dim + b * 32 + 2 * j]);
+                        let hv1 = bf16_to_f64(expert_hidden[ts * hidden_dim + b * 32 + 2 * j + 1]);
+                        let bq = w2_q[erow * row_q + b * 16 + j];
+                        acc +=
+                            (fp4_e2m1_to_f64(bq & 0xF) * hv0 + fp4_e2m1_to_f64(bq >> 4) * hv1) * sc;
+                    }
+                }
+                acc_out[tok_idx * latent_dim + d] += wt * acc;
+            }
+        }
+    }
+    acc_out.into_iter().map(f64_to_bf16).collect()
+}
+
+/// FP64 reference oracle for `laminar_moe_absvq4d256_gate_up_swiglu_csr`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Matches the exact ABI of laminar_moe_absvq4d256_gate_up_swiglu_csr."
+)]
+#[must_use]
+pub fn ref_moe_absvq4d256_gate_up_swiglu_csr(
+    x: &[u16],
+    unique_expert_ids: &[u32],
+    csr_offsets: &[u32],
+    sorted_tok_slot: &[u32],
+    num_unique: usize,
+    w_gate_q: &[u8],
+    w_gate_s: &[u16],
+    w_up_q: &[u8],
+    w_up_s: &[u16],
+    cb_u8: &[u8],
+    num_tokens: usize,
+    topk: usize,
+    hidden_dim: usize,
+    inter_dim: usize,
+    group_shift: u32,
+    swiglu_limit: f32,
+    pre_rotated: bool,
+) -> Vec<u16> {
+    let n_chunks = hidden_dim / 256;
+    let row_bytes = n_chunks * 96;
+    let row_scales = hidden_dim >> group_shift;
+    let mut x_rot = vec![0.0_f64; num_tokens * hidden_dim];
+    for t in 0..num_tokens {
+        for ch in 0..n_chunks {
+            let mut buf = [0.0_f64; 256];
+            for j in 0..256 {
+                buf[j] = bf16_to_f64(x[t * hidden_dim + ch * 256 + j]);
+            }
+            if !pre_rotated {
+                fwht256_in_place_f64(&mut buf);
+            }
+            x_rot[t * hidden_dim + ch * 256..t * hidden_dim + (ch + 1) * 256].copy_from_slice(&buf);
+        }
+    }
+    let mut out = vec![0u16; num_tokens * topk * inter_dim];
+    for u in 0..num_unique {
+        let e = unique_expert_ids[u] as usize;
+        let start = csr_offsets[u] as usize;
+        let end = csr_offsets[u + 1] as usize;
+        for &ts_u32 in &sorted_tok_slot[start..end] {
+            let ts = ts_u32 as usize;
+            let tok_idx = ts / topk;
+            for n in 0..inter_dim {
+                let erow = e * inter_dim + n;
+                let mut ag = 0.0_f64;
+                let mut au = 0.0_f64;
+                for ch in 0..n_chunks {
+                    let gq =
+                        &w_gate_q[erow * row_bytes + ch * 96..erow * row_bytes + (ch + 1) * 96];
+                    let uq = &w_up_q[erow * row_bytes + ch * 96..erow * row_bytes + (ch + 1) * 96];
+                    for ln in 0..32 {
+                        let gi0 = usize::from(gq[ln * 2]);
+                        let gi1 = usize::from(gq[ln * 2 + 1]);
+                        let gsgn = gq[64 + ln];
+                        let ui0 = usize::from(uq[ln * 2]);
+                        let ui1 = usize::from(uq[ln * 2 + 1]);
+                        let usgn = uq[64 + ln];
+                        let s_idx = erow * row_scales + ((ch * 256 + ln * 8) >> group_shift);
+                        let gsc = f16_to_f64(w_gate_s[s_idx]) * (1.0 / 64.0);
+                        let usc = f16_to_f64(w_up_s[s_idx]) * (1.0 / 64.0);
+                        let mut sg = 0.0_f64;
+                        let mut su = 0.0_f64;
+                        for j in 0..4 {
+                            let xv0 = x_rot[tok_idx * hidden_dim + ch * 256 + ln * 8 + j];
+                            let xv1 = x_rot[tok_idx * hidden_dim + ch * 256 + ln * 8 + 4 + j];
+                            let gc0 = f64::from(cb_u8[gi0 * 4 + j]);
+                            let gc1 = f64::from(cb_u8[gi1 * 4 + j]);
+                            let uc0 = f64::from(cb_u8[ui0 * 4 + j]);
+                            let uc1 = f64::from(cb_u8[ui1 * 4 + j]);
+                            sg += if ((gsgn >> j) & 1) != 0 { -gc0 } else { gc0 } * xv0;
+                            sg += if ((gsgn >> (j + 4)) & 1) != 0 {
+                                -gc1
+                            } else {
+                                gc1
+                            } * xv1;
+                            su += if ((usgn >> j) & 1) != 0 { -uc0 } else { uc0 } * xv0;
+                            su += if ((usgn >> (j + 4)) & 1) != 0 {
+                                -uc1
+                            } else {
+                                uc1
+                            } * xv1;
+                        }
+                        ag += sg * gsc;
+                        au += su * usc;
+                    }
+                }
+                out[ts * inter_dim + n] =
+                    f64_to_bf16(apply_clamped_swiglu_f64(ag, au, f64::from(swiglu_limit)));
+            }
+        }
+    }
+    out
+}
+
+/// FP64 reference oracle for `laminar_moe_absvq4d256_w2_combine_csr`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Matches the exact ABI of laminar_moe_absvq4d256_w2_combine_csr."
+)]
+#[must_use]
+pub fn ref_moe_absvq4d256_w2_combine_csr(
+    expert_hidden: &[u16],
+    topk_weights: &[f32],
+    unique_expert_ids: &[u32],
+    csr_offsets: &[u32],
+    sorted_tok_slot: &[u32],
+    num_unique: usize,
+    w2_q: &[u8],
+    w2_s: &[u16],
+    cb_u8: &[u8],
+    num_tokens: usize,
+    topk: usize,
+    latent_dim: usize,
+    hidden_dim: usize,
+    group_shift: u32,
+    pre_rotated: bool,
+) -> Vec<u16> {
+    let n_chunks = hidden_dim / 256;
+    let row_bytes = n_chunks * 96;
+    let row_scales = hidden_dim >> group_shift;
+    let mut acc_out = vec![0.0_f64; num_tokens * latent_dim];
+    for u in 0..num_unique {
+        let e = unique_expert_ids[u] as usize;
+        let start = csr_offsets[u] as usize;
+        let end = csr_offsets[u + 1] as usize;
+        for &ts_u32 in &sorted_tok_slot[start..end] {
+            let ts = ts_u32 as usize;
+            let tok_idx = ts / topk;
+            let wt = f64::from(topk_weights[ts]);
+            let mut h_rot = vec![0.0_f64; hidden_dim];
+            for ch in 0..n_chunks {
+                let mut buf = [0.0_f64; 256];
+                for j in 0..256 {
+                    buf[j] = bf16_to_f64(expert_hidden[ts * hidden_dim + ch * 256 + j]);
+                }
+                if !pre_rotated {
+                    fwht256_in_place_f64(&mut buf);
+                }
+                h_rot[ch * 256..(ch + 1) * 256].copy_from_slice(&buf);
+            }
+            for d in 0..latent_dim {
+                let erow = e * latent_dim + d;
+                let mut acc = 0.0_f64;
+                for ch in 0..n_chunks {
+                    let q = &w2_q[erow * row_bytes + ch * 96..erow * row_bytes + (ch + 1) * 96];
+                    for ln in 0..32 {
+                        let i0 = usize::from(q[ln * 2]);
+                        let i1 = usize::from(q[ln * 2 + 1]);
+                        let sgn = q[64 + ln];
+                        let s_idx = erow * row_scales + ((ch * 256 + ln * 8) >> group_shift);
+                        let sc = f16_to_f64(w2_s[s_idx]) * (1.0 / 64.0);
+                        let mut sub = 0.0_f64;
+                        for j in 0..4 {
+                            let hv0 = h_rot[ch * 256 + ln * 8 + j];
+                            let hv1 = h_rot[ch * 256 + ln * 8 + 4 + j];
+                            let c0 = f64::from(cb_u8[i0 * 4 + j]);
+                            let c1 = f64::from(cb_u8[i1 * 4 + j]);
+                            sub += if ((sgn >> j) & 1) != 0 { -c0 } else { c0 } * hv0;
+                            sub += if ((sgn >> (j + 4)) & 1) != 0 { -c1 } else { c1 } * hv1;
+                        }
+                        acc += sub * sc;
+                    }
+                }
+                acc_out[tok_idx * latent_dim + d] += wt * acc;
+            }
+        }
+    }
+    acc_out.into_iter().map(f64_to_bf16).collect()
+}
+
+/// FP64 reference oracle for `laminar_moe_absvq4096_gate_up_swiglu_csr`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Matches the exact ABI of laminar_moe_absvq4096_gate_up_swiglu_csr."
+)]
+#[must_use]
+pub fn ref_moe_absvq4096_gate_up_swiglu_csr(
+    x: &[u16],
+    unique_expert_ids: &[u32],
+    csr_offsets: &[u32],
+    sorted_tok_slot: &[u32],
+    num_unique: usize,
+    w_gate_q: &[u8],
+    w_gate_s: &[u16],
+    w_up_q: &[u8],
+    w_up_s: &[u16],
+    cb_u8: &[u8],
+    num_tokens: usize,
+    topk: usize,
+    hidden_dim: usize,
+    inter_dim: usize,
+    group_shift: u32,
+    swiglu_limit: f32,
+    pre_rotated: bool,
+) -> Vec<u16> {
+    let n_chunks = hidden_dim / 256;
+    let row_bytes = n_chunks * 80;
+    let row_scales = hidden_dim >> group_shift;
+    let mut x_rot = vec![0.0_f64; num_tokens * hidden_dim];
+    for t in 0..num_tokens {
+        for ch in 0..n_chunks {
+            let mut buf = [0.0_f64; 256];
+            for j in 0..256 {
+                buf[j] = bf16_to_f64(x[t * hidden_dim + ch * 256 + j]);
+            }
+            if !pre_rotated {
+                fwht256_in_place_f64(&mut buf);
+            }
+            x_rot[t * hidden_dim + ch * 256..t * hidden_dim + (ch + 1) * 256].copy_from_slice(&buf);
+        }
+    }
+    let mut out = vec![0u16; num_tokens * topk * inter_dim];
+    for u in 0..num_unique {
+        let e = unique_expert_ids[u] as usize;
+        let start = csr_offsets[u] as usize;
+        let end = csr_offsets[u + 1] as usize;
+        for &ts_u32 in &sorted_tok_slot[start..end] {
+            let ts = ts_u32 as usize;
+            let tok_idx = ts / topk;
+            for n in 0..inter_dim {
+                let erow = e * inter_dim + n;
+                let mut ag = 0.0_f64;
+                let mut au = 0.0_f64;
+                for ch in 0..n_chunks {
+                    let gq =
+                        &w_gate_q[erow * row_bytes + ch * 80..erow * row_bytes + (ch + 1) * 80];
+                    let uq = &w_up_q[erow * row_bytes + ch * 80..erow * row_bytes + (ch + 1) * 80];
+                    for ln in 0..32 {
+                        let po = (ln >> 1) * 3;
+                        let gidx = if (ln & 1) == 0 {
+                            usize::from(gq[po]) | (usize::from(gq[po + 1] & 0x0F) << 8)
+                        } else {
+                            usize::from(gq[po + 1] >> 4) | (usize::from(gq[po + 2]) << 4)
+                        };
+                        let gsgn = gq[48 + ln];
+                        let uidx = if (ln & 1) == 0 {
+                            usize::from(uq[po]) | (usize::from(uq[po + 1] & 0x0F) << 8)
+                        } else {
+                            usize::from(uq[po + 1] >> 4) | (usize::from(uq[po + 2]) << 4)
+                        };
+                        let usgn = uq[48 + ln];
+                        let s_idx = erow * row_scales + ((ch * 256 + ln * 8) >> group_shift);
+                        let gsc = f16_to_f64(w_gate_s[s_idx]) * (1.0 / 64.0);
+                        let usc = f16_to_f64(w_up_s[s_idx]) * (1.0 / 64.0);
+                        let mut sg = 0.0_f64;
+                        let mut su = 0.0_f64;
+                        for j in 0..8 {
+                            let xv = x_rot[tok_idx * hidden_dim + ch * 256 + ln * 8 + j];
+                            let gc = f64::from(cb_u8[gidx * 8 + j]);
+                            let uc = f64::from(cb_u8[uidx * 8 + j]);
+                            sg += if ((gsgn >> j) & 1) != 0 { -gc } else { gc } * xv;
+                            su += if ((usgn >> j) & 1) != 0 { -uc } else { uc } * xv;
+                        }
+                        ag += sg * gsc;
+                        au += su * usc;
+                    }
+                }
+                out[ts * inter_dim + n] =
+                    f64_to_bf16(apply_clamped_swiglu_f64(ag, au, f64::from(swiglu_limit)));
+            }
+        }
+    }
+    out
+}
+
+/// FP64 reference oracle for `laminar_moe_absvq4096_w2_combine_csr`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Matches the exact ABI of laminar_moe_absvq4096_w2_combine_csr."
+)]
+#[must_use]
+pub fn ref_moe_absvq4096_w2_combine_csr(
+    expert_hidden: &[u16],
+    topk_weights: &[f32],
+    unique_expert_ids: &[u32],
+    csr_offsets: &[u32],
+    sorted_tok_slot: &[u32],
+    num_unique: usize,
+    w2_q: &[u8],
+    w2_s: &[u16],
+    cb_u8: &[u8],
+    num_tokens: usize,
+    topk: usize,
+    latent_dim: usize,
+    hidden_dim: usize,
+    group_shift: u32,
+    pre_rotated: bool,
+) -> Vec<u16> {
+    let n_chunks = hidden_dim / 256;
+    let row_bytes = n_chunks * 80;
+    let row_scales = hidden_dim >> group_shift;
+    let mut acc_out = vec![0.0_f64; num_tokens * latent_dim];
+    for u in 0..num_unique {
+        let e = unique_expert_ids[u] as usize;
+        let start = csr_offsets[u] as usize;
+        let end = csr_offsets[u + 1] as usize;
+        for &ts_u32 in &sorted_tok_slot[start..end] {
+            let ts = ts_u32 as usize;
+            let tok_idx = ts / topk;
+            let wt = f64::from(topk_weights[ts]);
+            let mut h_rot = vec![0.0_f64; hidden_dim];
+            for ch in 0..n_chunks {
+                let mut buf = [0.0_f64; 256];
+                for j in 0..256 {
+                    buf[j] = bf16_to_f64(expert_hidden[ts * hidden_dim + ch * 256 + j]);
+                }
+                if !pre_rotated {
+                    fwht256_in_place_f64(&mut buf);
+                }
+                h_rot[ch * 256..(ch + 1) * 256].copy_from_slice(&buf);
+            }
+            for d in 0..latent_dim {
+                let erow = e * latent_dim + d;
+                let mut acc = 0.0_f64;
+                for ch in 0..n_chunks {
+                    let q = &w2_q[erow * row_bytes + ch * 80..erow * row_bytes + (ch + 1) * 80];
+                    for ln in 0..32 {
+                        let po = (ln >> 1) * 3;
+                        let idx = if (ln & 1) == 0 {
+                            usize::from(q[po]) | (usize::from(q[po + 1] & 0x0F) << 8)
+                        } else {
+                            usize::from(q[po + 1] >> 4) | (usize::from(q[po + 2]) << 4)
+                        };
+                        let sgn = q[48 + ln];
+                        let s_idx = erow * row_scales + ((ch * 256 + ln * 8) >> group_shift);
+                        let sc = f16_to_f64(w2_s[s_idx]) * (1.0 / 64.0);
+                        let mut sub = 0.0_f64;
+                        for j in 0..8 {
+                            let hv = h_rot[ch * 256 + ln * 8 + j];
+                            let cv = f64::from(cb_u8[idx * 8 + j]);
+                            sub += if ((sgn >> j) & 1) != 0 { -cv } else { cv } * hv;
+                        }
+                        acc += sub * sc;
+                    }
+                }
+                acc_out[tok_idx * latent_dim + d] += wt * acc;
+            }
+        }
+    }
+    acc_out.into_iter().map(f64_to_bf16).collect()
+}
+
+/// Exact reference oracle for `laminar_topk_f32_i32`.
+#[must_use]
+pub fn ref_topk_f32_i32(
+    scores: &[f32],
+    n_rows: usize,
+    len: usize,
+    score_stride: usize,
+    top_k: usize,
+    index_offset: i32,
+) -> Vec<i32> {
+    let k_cap = top_k.min(512);
+    let mut out = vec![-1_i32; n_rows * top_k];
+    for r in 0..n_rows {
+        let row = &scores[r * score_stride..r * score_stride + len];
+        let mut valid: Vec<(usize, f32)> = row
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, v)| v.is_finite())
+            .map(|(i, v)| (i, if v == 0.0 { 0.0 } else { v }))
+            .collect();
+        valid.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let keep = k_cap.min(valid.len());
+        let mut picks: Vec<usize> = valid[..keep].iter().map(|&(i, _)| i).collect();
+        picks.sort_unstable();
+        for (j, &idx) in picks.iter().enumerate() {
+            out[r * top_k + j] = i32::try_from(idx).unwrap_or(i32::MAX) + index_offset;
+        }
+    }
+    out
+}
+
+/// FP64 reference oracle for `laminar_sparse_kv_attn_sink_nvfp4`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Matches the exact ABI of laminar_sparse_kv_attn_sink_nvfp4."
+)]
+#[must_use]
+pub fn ref_sparse_kv_attn_sink_nvfp4(
+    q: &[u16],
+    kv_q: &[u8],
+    kv_s: &[u8],
+    topk_idxs: &[i32],
+    attn_sink: &[f32],
+    n_tokens: usize,
+    n_heads: usize,
+    head_dim: usize,
+    kv_len: usize,
+    max_k: usize,
+    softmax_scale: f64,
+) -> Vec<u16> {
+    let half_d = head_dim / 2;
+    let n_blk16 = head_dim / 16;
+    let mut kv_f64 = vec![0.0_f64; kv_len * head_dim];
+    for r in 0..kv_len {
+        for b in 0..n_blk16 {
+            let vals = dequant_nvfp4_block16(
+                &kv_q[r * half_d + b * 8..r * half_d + (b + 1) * 8],
+                kv_s[r * n_blk16 + b],
+                1.0,
+            );
+            kv_f64[r * head_dim + b * 16..r * head_dim + (b + 1) * 16].copy_from_slice(&vals);
+        }
+    }
+    let mut out = vec![0u16; n_tokens * n_heads * head_dim];
+    for t in 0..n_tokens {
+        for (h, &sink_f32) in attn_sink.iter().enumerate().take(n_heads) {
+            let q_base = (t * n_heads + h) * head_dim;
+            let mut valid = Vec::new();
+            let mut scores = Vec::new();
+            for j in 0..max_k {
+                let raw = topk_idxs[t * max_k + j];
+                if let Ok(row) = usize::try_from(raw)
+                    && row < kv_len
+                {
+                    let mut dot = 0.0_f64;
+                    for d in 0..head_dim {
+                        dot += bf16_to_f64(q[q_base + d]) * kv_f64[row * head_dim + d];
+                    }
+                    valid.push(row);
+                    scores.push(dot * softmax_scale);
+                }
+            }
+            if valid.is_empty() {
+                continue;
+            }
+            let sink = f64::from(sink_f32);
+            let m = scores.iter().copied().fold(sink, f64::max);
+            let mut denom = (sink - m).exp();
+            let mut acc = vec![0.0_f64; head_dim];
+            for (&row, &sc) in valid.iter().zip(&scores) {
+                let w = (sc - m).exp();
+                denom += w;
+                for d in 0..head_dim {
+                    acc[d] += w * kv_f64[row * head_dim + d];
+                }
+            }
+            let inv = 1.0 / denom;
+            for d in 0..head_dim {
+                out[q_base + d] = f64_to_bf16(acc[d] * inv);
+            }
+        }
+    }
+    out
+}
+
+/// FP64 reference oracle for `laminar_quant_pack_nvfp4_b16_bf16`.
+/// Returns `(dst_q[n_rows * dim / 2], dst_s[n_rows * dim / 16])`.
+#[must_use]
+pub fn ref_quant_pack_nvfp4_b16_bf16(src: &[u16], n_rows: usize, dim: usize) -> (Vec<u8>, Vec<u8>) {
+    let n_blk = dim / 16;
+    let half_d = dim / 2;
+    let mut dst_q = vec![0u8; n_rows * half_d];
+    let mut dst_s = vec![0u8; n_rows * n_blk];
+    for r in 0..n_rows {
+        for b in 0..n_blk {
+            let mut blk = [0.0_f64; 16];
+            let mut amax = 0.011_718_75_f64; // 6 * 2^-9
+            for j in 0..16 {
+                let v = bf16_to_f64(src[r * dim + b * 16 + j]);
+                blk[j] = v;
+                amax = amax.max(v.abs());
+            }
+            let sc_u8 = f64_to_fp8_e4m3((amax / 6.0).min(448.0));
+            dst_s[r * n_blk + b] = sc_u8;
+            let sc = fp8_e4m3_to_f64(sc_u8);
+            let inv = if sc > 0.0 { 1.0 / sc } else { 0.0 };
+            for j in 0..8 {
+                let q0 = f64_to_fp4_e2m1(blk[2 * j] * inv);
+                let q1 = f64_to_fp4_e2m1(blk[2 * j + 1] * inv);
+                dst_q[r * half_d + b * 8 + j] = (q0 & 0xF) | ((q1 & 0xF) << 4);
+            }
+        }
+    }
+    (dst_q, dst_s)
+}
+
+/// FP64 reference oracle for `laminar_gemv_int8_rowwise_f32`.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::many_single_char_names,
+    reason = "Matches the exact ABI and matrix dimensions (m, n, k) of laminar_gemv_int8_rowwise_f32."
+)]
+#[must_use]
+pub fn ref_gemv_int8_rowwise_f32(
+    x: &[u16],
+    w_q: &[i8],
+    w_scale: &[f32],
+    m: usize,
+    n: usize,
+    k: usize,
+    out_mul: f64,
+    softcap: f64,
+) -> Vec<f32> {
+    let mut out = vec![0.0_f32; m * n];
+    for row in 0..m {
+        for col in 0..n {
+            let mut acc = 0.0_f64;
+            for c in 0..k {
+                acc += bf16_to_f64(x[row * k + c]) * f64::from(w_q[col * k + c]);
+            }
+            let mut v = acc * f64::from(w_scale[col]) * out_mul;
+            if softcap > 0.0 {
+                v = softcap * (v / softcap).tanh();
+            }
+            out[row * n + col] = v as f32;
+        }
+    }
+    out
+}
+
+const REF_ABSVQ_GRID9: [f64; 9] = [0.82, 0.88, 0.93, 0.97, 1.00, 1.03, 1.07, 1.13, 1.20];
+
+/// FP64 reference oracle for `laminar_quant_nvfp4_to_absvq4d256`.
+/// Returns `(codes_out[rows * (k/256) * 96], scales_out[rows * (k >> group_shift)])`.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Matches the exact ABI and full GRID=9 CD=2 reference algorithm of laminar_quant_nvfp4_to_absvq4d256."
+)]
+#[must_use]
+pub fn ref_quant_nvfp4_to_absvq4d256(
+    w_q: &[u8],
+    w_s: &[u8],
+    gs2_per_expert: &[f32],
+    cb_u8: &[u8],
+    rows: usize,
+    k: usize,
+    rows_per_expert: usize,
+    group_shift: u32,
+) -> (Vec<u8>, Vec<u16>) {
+    assert_eq!(k % 256, 0);
+    let n_chunks = k / 256;
+    let group_size = 1usize << group_shift;
+    let n_v8 = group_size / 8;
+    let row_scales = k >> group_shift;
+    let mut cb = [[0.0_f64; 4]; 256];
+    let mut hn2 = [0.0_f64; 256];
+    for i in 0..256 {
+        let mut s = 0.0_f64;
+        for j in 0..4 {
+            let f = f64::from(cb_u8[i * 4 + j]) / 64.0;
+            cb[i][j] = f;
+            s += f * f;
+        }
+        hn2[i] = 0.5 * s;
+    }
+    let mut codes_out = vec![0u8; rows * n_chunks * 96];
+    let mut scales_out = vec![0u16; rows * row_scales];
+    for r in 0..rows {
+        let exp_idx = r.checked_div(rows_per_expert).unwrap_or(0);
+        let gs2 = f64::from(gs2_per_expert[exp_idx]);
+        let mut frow = vec![0.0_f64; k];
+        for b in 0..(k / 16) {
+            let vals = dequant_nvfp4_block16(
+                &w_q[r * (k / 2) + b * 8..r * (k / 2) + (b + 1) * 8],
+                w_s[r * (k / 16) + b],
+                gs2,
+            );
+            frow[b * 16..(b + 1) * 16].copy_from_slice(&vals);
+        }
+        for ch in 0..n_chunks {
+            let mut buf = [0.0_f64; 256];
+            buf.copy_from_slice(&frow[ch * 256..(ch + 1) * 256]);
+            fwht256_in_place_f64(&mut buf);
+            let ch_out = &mut codes_out[(r * n_chunks + ch) * 96..(r * n_chunks + ch + 1) * 96];
+            for g in 0..(256 / group_size) {
+                let g0 = g * group_size;
+                let mut sgns = [0u8; 32];
+                let mut abs_g = [0.0_f64; 256];
+                let mut ss = 0.0_f64;
+                for v8 in 0..n_v8 {
+                    let mut sg = 0u8;
+                    for j in 0..8 {
+                        let v = buf[g0 + v8 * 8 + j];
+                        if v < 0.0 {
+                            sg |= 1u8 << j;
+                        }
+                        let av = v.abs();
+                        abs_g[v8 * 8 + j] = av;
+                        ss += av * av;
+                    }
+                    sgns[v8] = sg;
+                }
+                let rms = (ss / (group_size as f64)).sqrt().max(1e-8);
+                let mut best_i0 = [0u8; 32];
+                let mut best_i1 = [0u8; 32];
+                let mut cur_i0 = [0u8; 32];
+                let mut cur_i1 = [0u8; 32];
+                let mut best_s = f64_to_f16(rms);
+                let mut best_err = f64::INFINITY;
+                for &mult in &REF_ABSVQ_GRID9 {
+                    let mut s = rms * mult;
+                    for _cd in 0..2 {
+                        let inv_s = if s > 1e-12 { 1.0 / s } else { 0.0 };
+                        let mut num = 0.0_f64;
+                        let mut den = 0.0_f64;
+                        for v8 in 0..n_v8 {
+                            let off = v8 * 8;
+                            let mut bs0 = f64::NEG_INFINITY;
+                            let mut bi0 = 0usize;
+                            let mut bs1 = f64::NEG_INFINITY;
+                            let mut bi1 = 0usize;
+                            for idx in 0..256 {
+                                let sc0 = (abs_g[off] * cb[idx][0]
+                                    + abs_g[off + 1] * cb[idx][1]
+                                    + abs_g[off + 2] * cb[idx][2]
+                                    + abs_g[off + 3] * cb[idx][3])
+                                    * inv_s
+                                    - hn2[idx];
+                                if sc0 > bs0 {
+                                    bs0 = sc0;
+                                    bi0 = idx;
+                                }
+                                let sc1 = (abs_g[off + 4] * cb[idx][0]
+                                    + abs_g[off + 5] * cb[idx][1]
+                                    + abs_g[off + 6] * cb[idx][2]
+                                    + abs_g[off + 7] * cb[idx][3])
+                                    * inv_s
+                                    - hn2[idx];
+                                if sc1 > bs1 {
+                                    bs1 = sc1;
+                                    bi1 = idx;
+                                }
+                            }
+                            cur_i0[v8] = bi0 as u8;
+                            cur_i1[v8] = bi1 as u8;
+                            for j in 0..4 {
+                                num +=
+                                    abs_g[off + j] * cb[bi0][j] + abs_g[off + 4 + j] * cb[bi1][j];
+                                den += cb[bi0][j] * cb[bi0][j] + cb[bi1][j] * cb[bi1][j];
+                            }
+                        }
+                        let opt_s = if den > 1e-12 { num / den } else { rms };
+                        s = f16_to_f64(f64_to_f16(opt_s));
+                    }
+                    let mut err = 0.0_f64;
+                    for v8 in 0..n_v8 {
+                        let off = v8 * 8;
+                        let bi0 = usize::from(cur_i0[v8]);
+                        let bi1 = usize::from(cur_i1[v8]);
+                        for j in 0..4 {
+                            let d0 = abs_g[off + j] - cb[bi0][j] * s;
+                            let d1 = abs_g[off + 4 + j] - cb[bi1][j] * s;
+                            err += d0 * d0 + d1 * d1;
+                        }
+                    }
+                    if err < best_err {
+                        best_err = err;
+                        best_s = f64_to_f16(s);
+                        best_i0[..n_v8].copy_from_slice(&cur_i0[..n_v8]);
+                        best_i1[..n_v8].copy_from_slice(&cur_i1[..n_v8]);
+                    }
+                }
+                let lane_base = g0 / 8;
+                for v8 in 0..n_v8 {
+                    let ln = lane_base + v8;
+                    ch_out[ln * 2] = best_i0[v8];
+                    ch_out[ln * 2 + 1] = best_i1[v8];
+                    ch_out[64 + ln] = sgns[v8];
+                }
+                scales_out[r * row_scales + ((ch * 256 + g0) >> group_shift)] = best_s;
+            }
+        }
+    }
+    (codes_out, scales_out)
+}
+
+/// FP64 reference oracle for `laminar_quant_nvfp4_to_absvq4096`.
+/// Returns `(codes_out[rows * (k/256) * 80], scales_out[rows * (k >> group_shift)])`.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Matches the exact ABI and full GRID=9 CD=2 reference algorithm of laminar_quant_nvfp4_to_absvq4096."
+)]
+#[must_use]
+pub fn ref_quant_nvfp4_to_absvq4096(
+    w_q: &[u8],
+    w_s: &[u8],
+    gs2_per_expert: &[f32],
+    cb_u8: &[u8],
+    rows: usize,
+    k: usize,
+    rows_per_expert: usize,
+    group_shift: u32,
+) -> (Vec<u8>, Vec<u16>) {
+    assert_eq!(k % 256, 0);
+    let n_chunks = k / 256;
+    let group_size = 1usize << group_shift;
+    let n_v8 = group_size / 8;
+    let row_scales = k >> group_shift;
+    let mut cb = vec![[0.0_f64; 8]; 4096];
+    let mut hn2 = vec![0.0_f64; 4096];
+    for i in 0..4096 {
+        let mut s = 0.0_f64;
+        for j in 0..8 {
+            let f = f64::from(cb_u8[i * 8 + j]) / 64.0;
+            cb[i][j] = f;
+            s += f * f;
+        }
+        hn2[i] = 0.5 * s;
+    }
+    let mut codes_out = vec![0u8; rows * n_chunks * 80];
+    let mut scales_out = vec![0u16; rows * row_scales];
+    for r in 0..rows {
+        let exp_idx = r.checked_div(rows_per_expert).unwrap_or(0);
+        let gs2 = f64::from(gs2_per_expert[exp_idx]);
+        let mut frow = vec![0.0_f64; k];
+        for b in 0..(k / 16) {
+            let vals = dequant_nvfp4_block16(
+                &w_q[r * (k / 2) + b * 8..r * (k / 2) + (b + 1) * 8],
+                w_s[r * (k / 16) + b],
+                gs2,
+            );
+            frow[b * 16..(b + 1) * 16].copy_from_slice(&vals);
+        }
+        for ch in 0..n_chunks {
+            let mut buf = [0.0_f64; 256];
+            buf.copy_from_slice(&frow[ch * 256..(ch + 1) * 256]);
+            fwht256_in_place_f64(&mut buf);
+            let mut idxs = [0u16; 32];
+            let mut sgns = [0u8; 32];
+            for g in 0..(256 / group_size) {
+                let g0 = g * group_size;
+                let mut g_sgns = [0u8; 32];
+                let mut abs_g = [0.0_f64; 256];
+                let mut ss = 0.0_f64;
+                for v8 in 0..n_v8 {
+                    let mut sg = 0u8;
+                    for j in 0..8 {
+                        let v = buf[g0 + v8 * 8 + j];
+                        if v < 0.0 {
+                            sg |= 1u8 << j;
+                        }
+                        let av = v.abs();
+                        abs_g[v8 * 8 + j] = av;
+                        ss += av * av;
+                    }
+                    g_sgns[v8] = sg;
+                }
+                let rms = (ss / (group_size as f64)).sqrt().max(1e-8);
+                let mut best_idxs = [0u16; 32];
+                let mut cur_idxs = [0u16; 32];
+                let mut best_s = f64_to_f16(rms);
+                let mut best_err = f64::INFINITY;
+                for &mult in &REF_ABSVQ_GRID9 {
+                    let mut s = rms * mult;
+                    for _cd in 0..2 {
+                        let inv_s = if s > 1e-12 { 1.0 / s } else { 0.0 };
+                        let mut num = 0.0_f64;
+                        let mut den = 0.0_f64;
+                        for (v8, idx_slot) in cur_idxs.iter_mut().enumerate().take(n_v8) {
+                            let off = v8 * 8;
+                            let mut bs = f64::NEG_INFINITY;
+                            let mut bi = 0usize;
+                            for idx in 0..4096 {
+                                let c = &cb[idx];
+                                let mut dot = 0.0_f64;
+                                for j in 0..8 {
+                                    dot += abs_g[off + j] * c[j];
+                                }
+                                let sc = dot * inv_s - hn2[idx];
+                                if sc > bs {
+                                    bs = sc;
+                                    bi = idx;
+                                }
+                            }
+                            *idx_slot = bi as u16;
+                            for j in 0..8 {
+                                num += abs_g[off + j] * cb[bi][j];
+                                den += cb[bi][j] * cb[bi][j];
+                            }
+                        }
+                        let opt_s = if den > 1e-12 { num / den } else { rms };
+                        s = f16_to_f64(f64_to_f16(opt_s));
+                    }
+                    let mut err = 0.0_f64;
+                    for (v8, &cur_bi) in cur_idxs.iter().enumerate().take(n_v8) {
+                        let off = v8 * 8;
+                        let bi = usize::from(cur_bi);
+                        for j in 0..8 {
+                            let d = abs_g[off + j] - cb[bi][j] * s;
+                            err += d * d;
+                        }
+                    }
+                    if err < best_err {
+                        best_err = err;
+                        best_s = f64_to_f16(s);
+                        best_idxs[..n_v8].copy_from_slice(&cur_idxs[..n_v8]);
+                    }
+                }
+                let lane_base = g0 / 8;
+                idxs[lane_base..lane_base + n_v8].copy_from_slice(&best_idxs[..n_v8]);
+                sgns[lane_base..lane_base + n_v8].copy_from_slice(&g_sgns[..n_v8]);
+                scales_out[r * row_scales + ((ch * 256 + g0) >> group_shift)] = best_s;
+            }
+            let ch_out = &mut codes_out[(r * n_chunks + ch) * 80..(r * n_chunks + ch + 1) * 80];
+            for p in 0..16 {
+                let a = idxs[2 * p];
+                let b = idxs[2 * p + 1];
+                ch_out[p * 3] = (a & 0xFF) as u8;
+                ch_out[p * 3 + 1] = ((a >> 8) as u8 & 0x0F) | (((b & 0x0F) as u8) << 4);
+                ch_out[p * 3 + 2] = (b >> 4) as u8;
+            }
+            ch_out[48..80].copy_from_slice(&sgns);
+        }
+    }
+    (codes_out, scales_out)
+}
+
+/// FP64 dequantizer for AbsVQ-4D-256 rows (for SQNR verification against NVFP4 source).
+#[must_use]
+pub fn ref_dequant_absvq4d256_f64(
+    codes: &[u8],
+    scales: &[u16],
+    cb_u8: &[u8],
+    rows: usize,
+    k: usize,
+    group_shift: u32,
+) -> Vec<f64> {
+    let n_chunks = k / 256;
+    let row_scales = k >> group_shift;
+    let mut out = vec![0.0_f64; rows * k];
+    for r in 0..rows {
+        for ch in 0..n_chunks {
+            let src = &codes[(r * n_chunks + ch) * 96..(r * n_chunks + ch + 1) * 96];
+            let mut buf = [0.0_f64; 256];
+            for ln in 0..32 {
+                let i0 = usize::from(src[ln * 2]);
+                let i1 = usize::from(src[ln * 2 + 1]);
+                let sgn = src[64 + ln];
+                let sc = f16_to_f64(scales[r * row_scales + ((ch * 256 + ln * 8) >> group_shift)])
+                    / 64.0;
+                for j in 0..4 {
+                    let m0 = f64::from(cb_u8[i0 * 4 + j]) * sc;
+                    let m1 = f64::from(cb_u8[i1 * 4 + j]) * sc;
+                    buf[ln * 8 + j] = if ((sgn >> j) & 1) != 0 { -m0 } else { m0 };
+                    buf[ln * 8 + 4 + j] = if ((sgn >> (j + 4)) & 1) != 0 { -m1 } else { m1 };
+                }
+            }
+            fwht256_in_place_f64(&mut buf);
+            out[r * k + ch * 256..r * k + (ch + 1) * 256].copy_from_slice(&buf);
+        }
+    }
+    out
+}
+
+/// FP64 dequantizer for AbsVQ-8D-4096 rows (for SQNR verification against NVFP4 source).
+#[must_use]
+pub fn ref_dequant_absvq4096_f64(
+    codes: &[u8],
+    scales: &[u16],
+    cb_u8: &[u8],
+    rows: usize,
+    k: usize,
+    group_shift: u32,
+) -> Vec<f64> {
+    let n_chunks = k / 256;
+    let row_scales = k >> group_shift;
+    let mut out = vec![0.0_f64; rows * k];
+    for r in 0..rows {
+        for ch in 0..n_chunks {
+            let src = &codes[(r * n_chunks + ch) * 80..(r * n_chunks + ch + 1) * 80];
+            let mut buf = [0.0_f64; 256];
+            for ln in 0..32 {
+                let po = (ln >> 1) * 3;
+                let idx = if (ln & 1) == 0 {
+                    usize::from(src[po]) | (usize::from(src[po + 1] & 0x0F) << 8)
+                } else {
+                    usize::from(src[po + 1] >> 4) | (usize::from(src[po + 2]) << 4)
+                };
+                let sgn = src[48 + ln];
+                let sc = f16_to_f64(scales[r * row_scales + ((ch * 256 + ln * 8) >> group_shift)])
+                    / 64.0;
+                for j in 0..8 {
+                    let m = f64::from(cb_u8[idx * 8 + j]) * sc;
+                    buf[ln * 8 + j] = if ((sgn >> j) & 1) != 0 { -m } else { m };
+                }
+            }
+            fwht256_in_place_f64(&mut buf);
+            out[r * k + ch * 256..r * k + (ch + 1) * 256].copy_from_slice(&buf);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -130,6 +130,16 @@ kernel laminar_moe_absvq4d256_w2_combine {
     );
 }
 
+#[doc("Canonical AbsVQ-8D-4096 (2.5625 bpw) routed expert fused Gate + Up + clamped SwiGLU.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_absvq4096_gate_up_swiglu {
+    moe_desc(
+        op = expert_gate_up,
+        weight = absvq_4096,
+        activation = clamped_swiglu,
+    );
+}
+
 #[doc("Canonical AbsVQ-8D-4096 (2.5625 bpw) routed expert W2 + weighted combine.")]
 #[occupancy(min_blocks = 2, max_spills = 0)]
 kernel laminar_moe_absvq4096_w2_combine {
@@ -165,5 +175,97 @@ kernel laminar_moe_nvfp4_pe_w2_combine {
     moe_desc(
         op = expert_down_combine,
         weight = nvfp4_pe,
+    );
+}
+
+#[doc("Canonical single-CTA deterministic GPU unique-expert CSR grouping (<=512 experts, skips >=num_experts / u32::MAX masked slots).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_csr_group_u32 {
+    moe_desc(
+        op = expert_csr_group,
+    );
+}
+
+#[doc("Canonical CSR multi-token weight-reuse ModelOpt NVFP4-PE routed expert Gate + Up + clamped SwiGLU.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_nvfp4_pe_gate_up_swiglu_csr {
+    moe_desc(
+        op = expert_gate_up,
+        weight = nvfp4_pe,
+        activation = clamped_swiglu,
+        batch_mode = csr,
+    );
+}
+
+#[doc("Canonical CSR multi-token weight-reuse ModelOpt NVFP4-PE routed expert W2 + weighted combine.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_nvfp4_pe_w2_combine_csr {
+    moe_desc(
+        op = expert_down_combine,
+        weight = nvfp4_pe,
+        batch_mode = csr,
+    );
+}
+
+#[doc("Canonical CSR multi-token weight-reuse AbsVQ-4D-256 routed expert Gate + Up + clamped SwiGLU (supports pre_rotated hoisted FWHT).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_absvq4d256_gate_up_swiglu_csr {
+    moe_desc(
+        op = expert_gate_up,
+        weight = absvq_4d256,
+        activation = clamped_swiglu,
+        batch_mode = csr,
+    );
+}
+
+#[doc("Canonical CSR multi-token weight-reuse AbsVQ-4D-256 routed expert W2 + weighted combine (supports pre_rotated hoisted FWHT).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_absvq4d256_w2_combine_csr {
+    moe_desc(
+        op = expert_down_combine,
+        weight = absvq_4d256,
+        batch_mode = csr,
+    );
+}
+
+#[doc("Canonical CSR multi-token weight-reuse AbsVQ-8D-4096 routed expert Gate + Up + clamped SwiGLU (supports pre_rotated hoisted FWHT).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_absvq4096_gate_up_swiglu_csr {
+    moe_desc(
+        op = expert_gate_up,
+        weight = absvq_4096,
+        activation = clamped_swiglu,
+        batch_mode = csr,
+    );
+}
+
+#[doc("Canonical CSR multi-token weight-reuse AbsVQ-8D-4096 routed expert W2 + weighted combine (supports pre_rotated hoisted FWHT).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_absvq4096_w2_combine_csr {
+    moe_desc(
+        op = expert_down_combine,
+        weight = absvq_4096,
+        batch_mode = csr,
+    );
+}
+
+#[doc("Canonical CSR multi-token weight-reuse OCP MXFP4 routed expert Gate + Up + clamped SwiGLU.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_mxfp4_gate_up_swiglu_csr {
+    moe_desc(
+        op = expert_gate_up,
+        weight = mxfp4,
+        activation = clamped_swiglu,
+        batch_mode = csr,
+    );
+}
+
+#[doc("Canonical CSR multi-token weight-reuse OCP MXFP4 routed expert W2 + weighted combine.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_mxfp4_w2_combine_csr {
+    moe_desc(
+        op = expert_down_combine,
+        weight = mxfp4,
+        batch_mode = csr,
     );
 }

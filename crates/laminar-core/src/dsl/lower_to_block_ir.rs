@@ -78,8 +78,8 @@ pub const BLOCK_IR_PHASE2B_KERNEL_NAMES: [&str; 2] = [
     "laminar_gemm_bf16_small_n",
 ];
 
-/// All 18 generic frontier canonical operators lowered end-to-end through `BlockIr`.
-pub const BLOCK_IR_FRONTIER_KERNEL_NAMES: [&str; 18] = [
+/// All 20 generic frontier canonical operators lowered end-to-end through `BlockIr`.
+pub const BLOCK_IR_FRONTIER_KERNEL_NAMES: [&str; 20] = [
     "laminar_layernorm_bf16",
     "laminar_add_bias_bf16",
     "laminar_clipped_swiglu_bf16",
@@ -96,13 +96,15 @@ pub const BLOCK_IR_FRONTIER_KERNEL_NAMES: [&str; 18] = [
     "laminar_gqa_attn_sink_bf16",
     "laminar_rope_interleaved_partial_bf16",
     "laminar_sparse_kv_attn_sink_bf16",
+    "laminar_sparse_kv_attn_sink_nvfp4",
     "laminar_indexer_score_bf16",
     "laminar_gemm_fp8_b32_ue8m0_bf16",
+    "laminar_quant_pack_nvfp4_b16_bf16",
 ];
 
-/// All 40 canonical `stdlib/core/mod.lam` kernels lowered end-to-end through `BlockIr`
-/// (Phase 1 + Phase 2A + Wave L1 + Phase 2B + 18 Frontier Ops).
-pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: [&str; 40] = [
+/// All 42 canonical `stdlib/core/mod.lam` kernels lowered end-to-end through `BlockIr`
+/// (Phase 1 + Phase 2A + Wave L1 + Phase 2B + 20 Frontier Ops).
+pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: [&str; 42] = [
     "laminar_rmsnorm_bf16",
     "laminar_post_norm_add_rmsnorm_bf16",
     "laminar_layernorm_bf16",
@@ -122,6 +124,7 @@ pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: [&str; 40] = [
     "laminar_argmax_f32",
     "laminar_quant_act_nvfp4",
     "laminar_quant_act_fp8_e4m3",
+    "laminar_quant_pack_nvfp4_b16_bf16",
     "laminar_gemm_bf16_small_n",
     "laminar_gemm_fp8_b32_ue8m0_bf16",
     "laminar_dflash_conv_apply",
@@ -137,6 +140,7 @@ pub const BLOCK_IR_CANONICAL_KERNEL_NAMES: [&str; 40] = [
     "laminar_gqa_attn_splitk_reduce",
     "laminar_gqa_attn_sink_bf16",
     "laminar_sparse_kv_attn_sink_bf16",
+    "laminar_sparse_kv_attn_sink_nvfp4",
     "laminar_indexer_score_bf16",
     "laminar_rope_interleaved_partial_bf16",
     "laminar_qk_norm_rope_kv_append_bf16",
@@ -232,6 +236,11 @@ pub fn try_lower_to_block_ir(
                     sym, abi, launch,
                 )
             }
+            UtilityOp::QuantPackNvfp4B16 if u.in_enc == QuantEncoding::Bf16 => {
+                super::lower_to_block_ir_frontier_ext::build_quant_pack_nvfp4_b16_bf16(
+                    sym, abi, launch,
+                )
+            }
             _ => return None,
         },
         KernelBody::DflashDesc(d) if d.params.is_empty() => match d.op {
@@ -314,6 +323,11 @@ pub fn try_lower_to_block_ir(
             }
             AttentionOp::SparseKvAttnSink if a.kv_enc == QuantEncoding::Bf16 => {
                 super::lower_to_block_ir_frontier_ext::build_sparse_kv_attn_sink_bf16(
+                    sym, abi, launch,
+                )
+            }
+            AttentionOp::SparseKvAttnSink if a.kv_enc == QuantEncoding::Nvfp4 => {
+                super::lower_to_block_ir_frontier_ext::build_sparse_kv_attn_sink_nvfp4(
                     sym, abi, launch,
                 )
             }
