@@ -12,6 +12,13 @@ use serde::{Deserialize, Serialize};
 
 use super::ir::{BufferKind, Dim, ModelGraph, NodeId, OpKind, Shape, StreamId, TensorId};
 
+pub use super::placement::{
+    ClusterNode, ClusterPlacementPlan, DEFAULT_PCIE_BW_GB_S, DEFAULT_PCIE_RTT_MS,
+    DEFAULT_SAFETY_HEADROOM_FRAC, DeviceTier, HostHardwareSpec, PlacementLayerSpec,
+    PlacementModelSpec, PlacementObjective, PlacementRequest, PlacementStrategy, QuantTierOption,
+    StagePlacement, plan_cluster_placement,
+};
+
 /// Distributed parallelism / memory sharding strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "strategy", rename_all = "snake_case")]
@@ -1059,5 +1066,613 @@ mod tests {
                 }
             );
         }
+    }
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const GB: u64 = 1_000_000_000;
+
+    fn dgx_spark_node(host_id: &str, disk_gb: u64) -> ClusterNode {
+        HostHardwareSpec {
+            host_id: host_id.to_owned(),
+            gpu_vram_bytes: 118 * GIB,
+            gpu_bandwidth_gb_s: 273.0,
+            gpu_tier: DeviceTier::Unified,
+            p2p_domain: None,
+            total_host_ram_bytes: 128 * GIB,
+            os_reserve_bytes: 10 * GIB,
+            cpu_offload_max_bytes: 0,
+            cpu_bandwidth_gb_s: 273.0,
+            pcie_bw_gb_s: 50.0,
+            pcie_rtt_ms: 0.02,
+            disk_bytes: disk_gb * GB,
+            lan_rtt_ms: 0.05,
+            lan_bw_gb_s: 25.0,
+        }
+        .expand_nodes()
+        .remove(0)
+    }
+
+    fn deepseek_v4_1_spec() -> PlacementModelSpec {
+        let mut layers = Vec::with_capacity(40);
+        for l in 0..40 {
+            let (kv_bytes_per_tok, kv_source_layer) = match l {
+                2 | 8 | 14 | 20 => (16_384, None),
+                3..=7 => (0, Some(2)),
+                9..=13 => (0, Some(8)),
+                15..=19 => (0, Some(14)),
+                21..=25 => (0, Some(20)),
+                _ => (4_096, None),
+            };
+            let candidate_source_layer = if l >= 21 { Some(20) } else { None };
+            let (sparse_table_bytes, sparse_table_lru_ram_bytes) = if l == 1 || l == 14 {
+                (52_250_000_000, 2 * GB)
+            } else {
+                (0, 0)
+            };
+            layers.push(PlacementLayerSpec {
+                dense_weight_bytes: 550_000_000,
+                dense_active_bytes_per_tok: 550_000_000,
+                moe_weight_bytes: 6 * GB,
+                moe_active_bytes_per_tok: 250_000_000,
+                kv_bytes_per_tok,
+                kv_source_layer,
+                candidate_source_layer,
+                sparse_table_bytes,
+                sparse_table_lru_ram_bytes,
+            });
+        }
+        PlacementModelSpec {
+            num_layers: 40,
+            embed_bytes: 1_500_000_000,
+            lm_head_bytes: 1_500_000_000,
+            drafter_bytes: 2 * GB,
+            activation_bytes_per_tok: 4 * 5120 * 2,
+            target_context_tokens: 65_536,
+            drafter_target_layers: vec![28, 32, 36, 37, 38, 39],
+            layers,
+            quant_tiers: vec![
+                QuantTierOption {
+                    name: "native".to_owned(),
+                    offload_sparse_tables_to_disk: false,
+                    moe_weight_scale: 1.0,
+                    moe_active_scale: 1.0,
+                    quality_penalty: 0.0,
+                },
+                QuantTierOption {
+                    name: "nvme-offload".to_owned(),
+                    offload_sparse_tables_to_disk: true,
+                    moe_weight_scale: 1.0,
+                    moe_active_scale: 1.0,
+                    quality_penalty: 0.0,
+                },
+                QuantTierOption {
+                    name: "absvq-3.06bpw".to_owned(),
+                    offload_sparse_tables_to_disk: true,
+                    moe_weight_scale: 3.0625 / 4.50,
+                    moe_active_scale: 3.0625 / 4.50,
+                    quality_penalty: 0.05,
+                },
+                QuantTierOption {
+                    name: "absvq-2.90bpw".to_owned(),
+                    offload_sparse_tables_to_disk: true,
+                    moe_weight_scale: 2.896 / 4.50,
+                    moe_active_scale: 2.896 / 4.50,
+                    quality_penalty: 0.10,
+                },
+                QuantTierOption {
+                    name: "absvq-2.56bpw".to_owned(),
+                    offload_sparse_tables_to_disk: true,
+                    moe_weight_scale: 2.5625 / 4.50,
+                    moe_active_scale: 2.5625 / 4.50,
+                    quality_penalty: 0.20,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn cluster_placement_deepseek_v4_1_on_2x_dgx_spark_auto_splits_zero_kv_crossing() {
+        let spark_a = dgx_spark_node("spark-a", 2829);
+        let spark_b = dgx_spark_node("spark-b", 234);
+
+        // Verify both input orders ([A, B] and reversed [B, A]) place [0..20) with the
+        // 104.5 GB Engram sparse tables on Spark A (2829 GB disk) and [20..40) on Spark B.
+        for nodes in [
+            vec![spark_a.clone(), spark_b.clone()],
+            vec![spark_b, spark_a],
+        ] {
+            let plan = plan_cluster_placement(&PlacementRequest {
+                nodes,
+                model: deepseek_v4_1_spec(),
+                objective: PlacementObjective::MinLatency,
+                safety_headroom_frac: DEFAULT_SAFETY_HEADROOM_FRAC,
+                prefer_dp_for_concurrency: false,
+            })
+            .expect("2x DGX Spark placement must succeed");
+
+            assert_eq!(plan.strategy, PlacementStrategy::PipelineParallel);
+            assert!(plan.offload_sparse_tables_to_disk);
+            assert_eq!(plan.selected_quant_tier, "absvq-3.06bpw");
+            assert!(plan.zero_kv_crossings);
+            assert_eq!(plan.stages.len(), 2);
+
+            assert_eq!(plan.stages[0].host_id, "spark-a");
+            assert_eq!(plan.stages[0].layer_start, 0);
+            assert_eq!(plan.stages[0].layer_end, 20);
+            assert_eq!(plan.stages[0].est_disk_bytes, 104_500_000_000);
+
+            assert_eq!(plan.stages[1].host_id, "spark-b");
+            assert_eq!(plan.stages[1].layer_start, 20);
+            assert_eq!(plan.stages[1].layer_end, 40);
+            assert_eq!(plan.stages[1].est_disk_bytes, 0);
+            assert!(plan.est_decode_ms > 0.0 && plan.est_tok_per_sec > 0.0);
+        }
+    }
+
+    #[test]
+    fn cluster_placement_deepseek_v4_1_on_4x_dgx_spark_keeps_native_weights() {
+        let nodes = vec![
+            dgx_spark_node("spark-a", 2829),
+            dgx_spark_node("spark-b", 234),
+            dgx_spark_node("spark-c", 234),
+            dgx_spark_node("spark-d", 234),
+        ];
+
+        let plan = plan_cluster_placement(&PlacementRequest {
+            nodes,
+            model: deepseek_v4_1_spec(),
+            objective: PlacementObjective::MinLatency,
+            safety_headroom_frac: DEFAULT_SAFETY_HEADROOM_FRAC,
+            prefer_dp_for_concurrency: false,
+        })
+        .expect("4x DGX Spark placement must succeed");
+
+        assert_eq!(plan.strategy, PlacementStrategy::PipelineParallel);
+        assert_eq!(plan.selected_quant_tier, "nvme-offload");
+        assert!(plan.offload_sparse_tables_to_disk);
+        assert!(plan.zero_kv_crossings);
+        assert_eq!(plan.stages.first().unwrap().layer_start, 0);
+        assert_eq!(plan.stages.last().unwrap().layer_end, 40);
+    }
+
+    #[test]
+    fn cluster_placement_glm53_flash_204gb_on_2x_dgx_spark_1m_context_stays_native() {
+        // 204 GB total model weights (48 layers * 4.2 GB + 1.2 GB embed + 1.2 GB lm_head)
+        // with compact KV cache at 1M context tokens across 2x DGX Spark.
+        let layers = (0..48)
+            .map(|_| PlacementLayerSpec {
+                dense_weight_bytes: 700_000_000,
+                dense_active_bytes_per_tok: 700_000_000,
+                moe_weight_bytes: 3_500_000_000,
+                moe_active_bytes_per_tok: 180_000_000,
+                kv_bytes_per_tok: 128, // 128 B/tok/layer * 48 * 1M ~= 6.44 GB total KV at 1M ctx
+                kv_source_layer: None,
+                candidate_source_layer: None,
+                sparse_table_bytes: 0,
+                sparse_table_lru_ram_bytes: 0,
+            })
+            .collect();
+
+        let model = PlacementModelSpec {
+            num_layers: 48,
+            embed_bytes: 1_200_000_000,
+            lm_head_bytes: 1_200_000_000,
+            drafter_bytes: 0,
+            activation_bytes_per_tok: 16_384,
+            target_context_tokens: 1_048_576,
+            drafter_target_layers: Vec::new(),
+            layers,
+            quant_tiers: vec![
+                QuantTierOption::native(),
+                QuantTierOption {
+                    name: "absvq-3.06bpw".to_owned(),
+                    offload_sparse_tables_to_disk: false,
+                    moe_weight_scale: 3.0625 / 4.50,
+                    moe_active_scale: 3.0625 / 4.50,
+                    quality_penalty: 0.05,
+                },
+            ],
+        };
+
+        let plan = plan_cluster_placement(&PlacementRequest {
+            nodes: vec![
+                dgx_spark_node("spark-a", 2829),
+                dgx_spark_node("spark-b", 234),
+            ],
+            model,
+            objective: PlacementObjective::Balanced,
+            safety_headroom_frac: DEFAULT_SAFETY_HEADROOM_FRAC,
+            prefer_dp_for_concurrency: false,
+        })
+        .expect("2x DGX Spark 1M context placement must succeed");
+
+        assert_eq!(plan.strategy, PlacementStrategy::PipelineParallel);
+        assert_eq!(plan.selected_quant_tier, "native");
+        assert!(!plan.offload_sparse_tables_to_disk);
+        assert!(plan.zero_kv_crossings);
+        assert_eq!(plan.stages.len(), 2);
+        assert_eq!(plan.stages[0].layer_start, 0);
+        // Balanced split around 24/24 (shifting 1 layer to stage 0 balances stage 1's lm_head).
+        assert!((23..=25).contains(&plan.stages[0].layer_end));
+        assert_eq!(plan.stages[1].layer_start, plan.stages[0].layer_end);
+        assert_eq!(plan.stages[1].layer_end, 48);
+        assert!(
+            (plan.stages[0].est_decode_ms - plan.stages[1].est_decode_ms).abs() < 3.0,
+            "2-stage balanced PP should equalize decode latency: {:.2} vs {:.2} ms",
+            plan.stages[0].est_decode_ms,
+            plan.stages[1].est_decode_ms
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Tests both 14 GB single-node fast-path and 70 GB heterogeneous PP packing on Talos + Axiom."
+    )]
+    fn cluster_placement_uneven_talos_5090_and_axiom_m5_max() {
+        let talos = HostHardwareSpec {
+            host_id: "talos".to_owned(),
+            gpu_vram_bytes: 32 * GIB,
+            gpu_bandwidth_gb_s: 1792.0,
+            gpu_tier: DeviceTier::Gpu,
+            p2p_domain: None,
+            total_host_ram_bytes: 128 * GIB,
+            os_reserve_bytes: 16 * GIB,
+            cpu_offload_max_bytes: 0,
+            cpu_bandwidth_gb_s: 80.0,
+            pcie_bw_gb_s: 50.0,
+            pcie_rtt_ms: 0.02,
+            disk_bytes: 2000 * GB,
+            lan_rtt_ms: 0.2,
+            lan_bw_gb_s: 1.25,
+        }
+        .expand_nodes();
+
+        let axiom = HostHardwareSpec {
+            host_id: "axiom".to_owned(),
+            gpu_vram_bytes: 100 * GIB,
+            gpu_bandwidth_gb_s: 546.0,
+            gpu_tier: DeviceTier::Unified,
+            p2p_domain: None,
+            total_host_ram_bytes: 128 * GIB,
+            os_reserve_bytes: 28 * GIB,
+            cpu_offload_max_bytes: 0,
+            cpu_bandwidth_gb_s: 546.0,
+            pcie_bw_gb_s: 50.0,
+            pcie_rtt_ms: 0.02,
+            disk_bytes: 2000 * GB,
+            lan_rtt_ms: 0.2,
+            lan_bw_gb_s: 1.25,
+        }
+        .expand_nodes();
+
+        let mut cluster = talos;
+        cluster.extend(axiom);
+        assert_eq!(cluster.len(), 2);
+
+        // 1) 14 GB model: Talos RTX 5090 alone is much faster than splitting across LAN/Axiom.
+        let model_14g = PlacementModelSpec {
+            num_layers: 28,
+            embed_bytes: 500_000_000,
+            lm_head_bytes: 500_000_000,
+            drafter_bytes: 0,
+            activation_bytes_per_tok: 16_384,
+            target_context_tokens: 8_192,
+            drafter_target_layers: Vec::new(),
+            layers: vec![
+                PlacementLayerSpec {
+                    dense_weight_bytes: 460_000_000,
+                    dense_active_bytes_per_tok: 460_000_000,
+                    moe_weight_bytes: 0,
+                    moe_active_bytes_per_tok: 0,
+                    kv_bytes_per_tok: 4_096,
+                    ..PlacementLayerSpec::default()
+                };
+                28
+            ],
+            quant_tiers: vec![QuantTierOption::native()],
+        };
+        let plan_14g = plan_cluster_placement(&PlacementRequest {
+            nodes: cluster.clone(),
+            model: model_14g,
+            objective: PlacementObjective::MinLatency,
+            safety_headroom_frac: DEFAULT_SAFETY_HEADROOM_FRAC,
+            prefer_dp_for_concurrency: false,
+        })
+        .expect("14 GB placement");
+
+        assert_eq!(plan_14g.strategy, PlacementStrategy::SingleNode);
+        assert_eq!(plan_14g.stages.len(), 1);
+        assert_eq!(plan_14g.stages[0].node_id, "talos:gpu0");
+
+        // 2) 70 GB model (MinLatency): packs maximum layers onto Talos (<= 28.8 GiB) and
+        //    assigns only the remainder to Axiom M5 Max.
+        let per_layer_bytes = 1_700_000_000u64;
+        let model_70g = PlacementModelSpec {
+            num_layers: 40,
+            embed_bytes: 1_000_000_000,
+            lm_head_bytes: 1_000_000_000,
+            drafter_bytes: 0,
+            activation_bytes_per_tok: 16_384,
+            target_context_tokens: 8_192,
+            drafter_target_layers: Vec::new(),
+            layers: vec![
+                PlacementLayerSpec {
+                    dense_weight_bytes: per_layer_bytes,
+                    dense_active_bytes_per_tok: per_layer_bytes,
+                    moe_weight_bytes: 0,
+                    moe_active_bytes_per_tok: 0,
+                    kv_bytes_per_tok: 2_048,
+                    ..PlacementLayerSpec::default()
+                };
+                40
+            ],
+            quant_tiers: vec![QuantTierOption::native()],
+        };
+        let talos_budget = cluster[0].vram_budget(DEFAULT_SAFETY_HEADROOM_FRAC);
+        let plan_70g = plan_cluster_placement(&PlacementRequest {
+            nodes: cluster,
+            model: model_70g,
+            objective: PlacementObjective::MinLatency,
+            safety_headroom_frac: DEFAULT_SAFETY_HEADROOM_FRAC,
+            prefer_dp_for_concurrency: false,
+        })
+        .expect("70 GB placement");
+
+        assert_eq!(plan_70g.strategy, PlacementStrategy::PipelineParallel);
+        assert_eq!(plan_70g.stages.len(), 2);
+
+        let talos_stage = plan_70g
+            .stages
+            .iter()
+            .find(|s| s.node_id == "talos:gpu0")
+            .expect("talos stage");
+        let axiom_stage = plan_70g
+            .stages
+            .iter()
+            .find(|s| s.node_id == "axiom:gpu0")
+            .expect("axiom stage");
+
+        assert!(
+            talos_stage.est_vram_bytes <= talos_budget,
+            "talos VRAM {} exceeded 90% budget {}",
+            talos_stage.est_vram_bytes,
+            talos_budget
+        );
+        // Verify Talos is packed to maximum feasible layers (1 more layer would exceed budget).
+        assert!(
+            talos_stage.est_vram_bytes + per_layer_bytes > talos_budget,
+            "talos should be packed to maximum feasible layers"
+        );
+        assert_eq!(
+            (talos_stage.layer_end - talos_stage.layer_start)
+                + (axiom_stage.layer_end - axiom_stage.layer_start),
+            40
+        );
+    }
+
+    #[test]
+    fn cluster_placement_opt_in_tier2_cpu_host_ram_accounting_and_spillover() {
+        let base_host = HostHardwareSpec {
+            host_id: "talos".to_owned(),
+            gpu_vram_bytes: 32 * GIB,
+            gpu_bandwidth_gb_s: 1792.0,
+            gpu_tier: DeviceTier::Gpu,
+            p2p_domain: None,
+            total_host_ram_bytes: 128 * GIB,
+            os_reserve_bytes: 16 * GIB,
+            cpu_offload_max_bytes: 0,
+            cpu_bandwidth_gb_s: 80.0,
+            pcie_bw_gb_s: 50.0,
+            pcie_rtt_ms: 0.02,
+            disk_bytes: 2000 * GB,
+            lan_rtt_ms: 0.2,
+            lan_bw_gb_s: 1.25,
+        };
+
+        // Default (cpu_offload_max_bytes = 0): 1 GPU node with 112 GiB attached host RAM, zero CPU nodes.
+        let default_nodes = base_host.expand_nodes();
+        assert_eq!(default_nodes.len(), 1);
+        assert_eq!(default_nodes[0].id, "talos:gpu0");
+        assert_eq!(default_nodes[0].tier, DeviceTier::Gpu);
+        assert_eq!(default_nodes[0].attached_host_ram_bytes, 112 * GIB);
+
+        // Opt-in (cpu_offload_max_bytes = 64 GiB): GPU gets 48 GiB attached host RAM + CpuHost gets 64 GiB.
+        let opt_in_host = HostHardwareSpec {
+            cpu_offload_max_bytes: 64 * GIB,
+            ..base_host
+        };
+        let opt_in_nodes = opt_in_host.expand_nodes();
+        assert_eq!(opt_in_nodes.len(), 2);
+        assert_eq!(opt_in_nodes[0].id, "talos:gpu0");
+        assert_eq!(opt_in_nodes[0].tier, DeviceTier::Gpu);
+        assert_eq!(opt_in_nodes[0].attached_host_ram_bytes, 48 * GIB);
+        assert_eq!(opt_in_nodes[1].id, "talos:cpu");
+        assert_eq!(opt_in_nodes[1].tier, DeviceTier::CpuHost);
+        assert_eq!(opt_in_nodes[1].usable_vram_bytes, 64 * GIB);
+        assert_eq!(opt_in_nodes[1].attached_host_ram_bytes, 0);
+
+        // 60 GB model: max layers packed onto RTX 5090 first, only overflow spilled to talos:cpu.
+        let per_layer_bytes = 1_450_000_000u64;
+        let model_60g = PlacementModelSpec {
+            num_layers: 40,
+            embed_bytes: 1_000_000_000,
+            lm_head_bytes: 1_000_000_000,
+            drafter_bytes: 0,
+            activation_bytes_per_tok: 16_384,
+            target_context_tokens: 4_096,
+            drafter_target_layers: Vec::new(),
+            layers: vec![
+                PlacementLayerSpec {
+                    dense_weight_bytes: per_layer_bytes,
+                    dense_active_bytes_per_tok: per_layer_bytes,
+                    moe_weight_bytes: 0,
+                    moe_active_bytes_per_tok: 0,
+                    kv_bytes_per_tok: 2_048,
+                    ..PlacementLayerSpec::default()
+                };
+                40
+            ],
+            quant_tiers: vec![QuantTierOption::native()],
+        };
+
+        let gpu_budget = opt_in_nodes[0].vram_budget(DEFAULT_SAFETY_HEADROOM_FRAC);
+        let plan = plan_cluster_placement(&PlacementRequest {
+            nodes: opt_in_nodes,
+            model: model_60g,
+            objective: PlacementObjective::MinLatency,
+            safety_headroom_frac: DEFAULT_SAFETY_HEADROOM_FRAC,
+            prefer_dp_for_concurrency: false,
+        })
+        .expect("GPU + opt-in CPU spillover placement");
+
+        assert_eq!(plan.strategy, PlacementStrategy::PipelineParallel);
+        assert_eq!(plan.stages.len(), 2);
+        assert_eq!(plan.stages[0].node_id, "talos:gpu0");
+        assert_eq!(plan.stages[0].tier, DeviceTier::Gpu);
+        assert_eq!(plan.stages[0].layer_start, 0);
+
+        assert!(plan.stages[0].est_vram_bytes <= gpu_budget);
+        assert!(
+            plan.stages[0].est_vram_bytes + per_layer_bytes > gpu_budget,
+            "RTX 5090 must be filled to max layers before spilling to CPU"
+        );
+
+        assert_eq!(plan.stages[1].node_id, "talos:cpu");
+        assert_eq!(plan.stages[1].tier, DeviceTier::CpuHost);
+        assert_eq!(plan.stages[1].layer_start, plan.stages[0].layer_end);
+        assert_eq!(plan.stages[1].layer_end, 40);
+    }
+
+    #[test]
+    fn cluster_placement_same_node_p2p_chooses_tp_vs_cross_numa_sys_chooses_pp() {
+        let make_dual_5090 = |p2p_domain: Option<u32>| {
+            vec![
+                ClusterNode {
+                    id: "node0:gpu0".to_owned(),
+                    host_id: "node0".to_owned(),
+                    tier: DeviceTier::Gpu,
+                    usable_vram_bytes: 32 * GIB,
+                    attached_host_ram_bytes: 64 * GIB,
+                    bandwidth_gb_s: 1792.0,
+                    disk_bytes: 2000 * GB,
+                    p2p_domain,
+                    lan_rtt_ms: 0.2,
+                    lan_bw_gb_s: 1.25,
+                },
+                ClusterNode {
+                    id: "node0:gpu1".to_owned(),
+                    host_id: "node0".to_owned(),
+                    tier: DeviceTier::Gpu,
+                    usable_vram_bytes: 32 * GIB,
+                    attached_host_ram_bytes: 64 * GIB,
+                    bandwidth_gb_s: 1792.0,
+                    disk_bytes: 2000 * GB,
+                    p2p_domain,
+                    lan_rtt_ms: 0.2,
+                    lan_bw_gb_s: 1.25,
+                },
+            ]
+        };
+
+        // 48 GB model (doesn't fit on 1x 32 GB GPU, fits cleanly on 2x 32 GB GPUs).
+        let model_48g = PlacementModelSpec {
+            num_layers: 40,
+            embed_bytes: 1_000_000_000,
+            lm_head_bytes: 1_000_000_000,
+            drafter_bytes: 0,
+            activation_bytes_per_tok: 16_384,
+            target_context_tokens: 8_192,
+            drafter_target_layers: Vec::new(),
+            layers: vec![
+                PlacementLayerSpec {
+                    dense_weight_bytes: 1_150_000_000,
+                    dense_active_bytes_per_tok: 1_150_000_000,
+                    moe_weight_bytes: 0,
+                    moe_active_bytes_per_tok: 0,
+                    kv_bytes_per_tok: 2_048,
+                    ..PlacementLayerSpec::default()
+                };
+                40
+            ],
+            quant_tiers: vec![QuantTierOption::native()],
+        };
+
+        let p2p_plan = plan_cluster_placement(&PlacementRequest {
+            nodes: make_dual_5090(Some(0)),
+            model: model_48g.clone(),
+            objective: PlacementObjective::MinLatency,
+            safety_headroom_frac: DEFAULT_SAFETY_HEADROOM_FRAC,
+            prefer_dp_for_concurrency: false,
+        })
+        .expect("same-node P2P placement");
+        assert_eq!(p2p_plan.strategy, PlacementStrategy::TensorParallel);
+        assert_eq!(p2p_plan.stages.len(), 2);
+        assert!(p2p_plan.zero_kv_crossings);
+        assert_eq!(p2p_plan.stages[0].layer_start, 0);
+        assert_eq!(p2p_plan.stages[0].layer_end, 40);
+        assert_eq!(p2p_plan.stages[1].layer_start, 0);
+        assert_eq!(p2p_plan.stages[1].layer_end, 40);
+
+        let sys_plan = plan_cluster_placement(&PlacementRequest {
+            nodes: make_dual_5090(None),
+            model: model_48g,
+            objective: PlacementObjective::MinLatency,
+            safety_headroom_frac: DEFAULT_SAFETY_HEADROOM_FRAC,
+            prefer_dp_for_concurrency: false,
+        })
+        .expect("cross-NUMA SYS placement");
+        assert_eq!(sys_plan.strategy, PlacementStrategy::PipelineParallel);
+        assert_eq!(sys_plan.stages.len(), 2);
+        assert!(sys_plan.zero_kv_crossings);
+        assert_eq!(sys_plan.stages[0].layer_start, 0);
+        assert_eq!(sys_plan.stages[1].layer_end, 40);
+        assert_eq!(sys_plan.stages[0].layer_end, sys_plan.stages[1].layer_start);
+        assert!(
+            p2p_plan.est_decode_ms < sys_plan.est_decode_ms,
+            "TP ({:.2} ms) should beat cross-NUMA PP ({:.2} ms) for B=1 MinLatency",
+            p2p_plan.est_decode_ms,
+            sys_plan.est_decode_ms
+        );
+    }
+
+    #[test]
+    fn cluster_placement_prefer_dp_for_concurrency_replicates_across_tier1() {
+        let model_10g = PlacementModelSpec {
+            num_layers: 20,
+            embed_bytes: 500_000_000,
+            lm_head_bytes: 500_000_000,
+            drafter_bytes: 0,
+            activation_bytes_per_tok: 8_192,
+            target_context_tokens: 4_096,
+            drafter_target_layers: Vec::new(),
+            layers: vec![
+                PlacementLayerSpec {
+                    dense_weight_bytes: 450_000_000,
+                    dense_active_bytes_per_tok: 450_000_000,
+                    kv_bytes_per_tok: 2_048,
+                    ..PlacementLayerSpec::default()
+                };
+                20
+            ],
+            quant_tiers: vec![QuantTierOption::native()],
+        };
+
+        let plan = plan_cluster_placement(&PlacementRequest {
+            nodes: vec![
+                dgx_spark_node("spark-a", 2829),
+                dgx_spark_node("spark-b", 234),
+            ],
+            model: model_10g,
+            objective: PlacementObjective::MinLatency,
+            safety_headroom_frac: DEFAULT_SAFETY_HEADROOM_FRAC,
+            prefer_dp_for_concurrency: true,
+        })
+        .expect("DP placement");
+
+        assert_eq!(plan.strategy, PlacementStrategy::DataParallel);
+        assert_eq!(plan.stages.len(), 2);
+        assert!(plan.zero_kv_crossings);
+        assert!(plan.est_tok_per_sec > 1000.0 / plan.est_decode_ms * 1.5);
     }
 }

@@ -21,6 +21,7 @@ pub mod exec;
 pub mod ir;
 pub mod lowering;
 pub mod models;
+pub mod placement;
 pub mod planner;
 pub mod solver;
 pub mod state;
@@ -42,8 +43,12 @@ pub use coopt::{
     coopt_model_preset,
 };
 pub use distributed::{
-    DistributedConfig, DistributedGraphReport, LiveCutTensor, ShardingStrategy, StageCutTransport,
-    WeightShardKind, WeightShardSpec, apply_distributed_pass,
+    ClusterNode, ClusterPlacementPlan, DEFAULT_PCIE_BW_GB_S, DEFAULT_PCIE_RTT_MS,
+    DEFAULT_SAFETY_HEADROOM_FRAC, DeviceTier, DistributedConfig, DistributedGraphReport,
+    HostHardwareSpec, LiveCutTensor, PlacementLayerSpec, PlacementModelSpec, PlacementObjective,
+    PlacementRequest, PlacementStrategy, QuantTierOption, ShardingStrategy, StageCutTransport,
+    StagePlacement, WeightShardKind, WeightShardSpec, apply_distributed_pass,
+    plan_cluster_placement,
 };
 pub use exec::{
     CustomCpuFn, GraphBackend, GraphInputs, GraphOutputs, ReferenceCpuBackend, TensorData,
