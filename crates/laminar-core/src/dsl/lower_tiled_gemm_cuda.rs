@@ -15,8 +15,9 @@ use std::fmt::Write as _;
 use crate::dsl::{
     codec::{CudaCodecTier, FormatCodec},
     lower_contract_cuda::emit_cuda_epilogue_expr,
-    schedule::{PdlTrigger, ReduceScope, TargetArch, TileSchedule},
-    spec::{ArgRole, KernelProgram, QuantEncoding},
+    lower_cuda::{cuda_launch_attrs, format_cuda_tile_signature},
+    schedule::{PdlTrigger, TargetArch, TileSchedule},
+    spec::{KernelProgram, QuantEncoding},
     tile_ir::TileParam,
     tiled_gemm_ir::{TiledGemmSpec, TiledGemmSwizzle},
 };
@@ -47,63 +48,6 @@ fn pick_warp_grid(m_tiles: u32, n_tiles: u32, num_warps: u32) -> (u32, u32) {
     best
 }
 
-fn format_cuda_signature(params: &[TileParam], pdl_enabled: bool) -> String {
-    params
-        .iter()
-        .map(|p| match p {
-            TileParam::Buffer {
-                name,
-                role,
-                encoding,
-                read_only,
-                ..
-            } => {
-                let c_ty = encoding.cuda_storage_type();
-                let const_q = if *read_only { "const " } else { "" };
-                let restrict_q = if role.allows_cuda_restrict(pdl_enabled)
-                    || (*role == ArgRole::Output && !*read_only)
-                {
-                    " __restrict__"
-                } else {
-                    ""
-                };
-                format!("{const_q}{c_ty}*{restrict_q} {name}")
-            }
-            TileParam::Scalar { name, encoding } => {
-                let c_ty = match encoding {
-                    QuantEncoding::I32 => "int",
-                    other => other.cuda_storage_type(),
-                };
-                format!("{c_ty} {name}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(",\n    ")
-}
-
-fn attrs_for(sched: &TileSchedule, is_sm89: bool) -> String {
-    let cluster = if is_sm89 {
-        String::new()
-    } else if let ReduceScope::Cluster { size } = sched.reduce_scope {
-        if size > 8 {
-            format!("SIPHON_CLUSTER16_DIMS({size}) ")
-        } else {
-            format!("SIPHON_CLUSTER_DIMS({size}) ")
-        }
-    } else {
-        String::new()
-    };
-    let threads = sched.block_threads.max(32);
-    if sched.occupancy.min_blocks_per_sm > 0 {
-        format!(
-            "{cluster}__launch_bounds__({}, {})",
-            threads, sched.occupancy.min_blocks_per_sm
-        )
-    } else {
-        format!("{cluster}__launch_bounds__({threads})")
-    }
-}
-
 /// Emits a [`TiledGemmSpec`] as a Tensor Core CUDA `__global__` kernel into `out`.
 ///
 /// Returns the default launch grid `[gx, gy, gz]`.
@@ -131,8 +75,8 @@ pub fn emit_tiled_gemm_desc_cuda(
             TileParam::Scalar { .. } => None,
         })
         .collect();
-    let sig = format_cuda_signature(&full_params, pdl_enabled);
-    let attrs = attrs_for(sched, is_sm89);
+    let sig = format_cuda_tile_signature(&full_params, pdl_enabled, true);
+    let attrs = cuda_launch_attrs(sched, is_sm89);
 
     if spec.is_modelopt_nvfp4() {
         return super::lower_tiled_gemm_cuda_nvfp4::emit_modelopt_nvfp4_cuda(

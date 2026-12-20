@@ -12,12 +12,153 @@ use std::fmt::Write as _;
 use crate::dsl::{
     attention_ir::{AttentionBatchMode, AttentionOp, AttentionSpec},
     dflash_ir::{DflashOp, DflashSpec},
-    moe_ir::{MoeActivation, MoeBatchMode, MoeOp, MoeRouterMode, MoeSpec, MoeWeightEnc},
+    moe_ir::{
+        MoeActivation, MoeBatchMode, MoeOp, MoeQuantDecodeSpec, MoeRouterMode, MoeSpec,
+        MoeWeightEnc,
+    },
     spec::QuantEncoding,
     tile_ir::TileParam,
     tiled_gemm_ir::{OutputFusion, TiledGemmSpec},
     utility_ir::{UtilityOp, UtilitySpec},
 };
+
+/// Shared Vulkan GLSL NVFP4 decode + SMEM H_256 FWHT + sign extraction + group RMS prologue
+/// for `QuantNvfp4ToAbsvq*` kernels.
+const VK_ABSVQ_QUANT_FWHT_PROLOGUE: &str = r"                     uint n_chunks_row = pc.k >> 8u;
+                     uint total_chunks = pc.rows * n_chunks_row;
+                     uint chunk_id = gl_WorkGroupID.x * 4u + grp;
+                     bool active_c = (chunk_id < total_chunks && n_chunks_row > 0u);
+                     uint row = active_c ? (chunk_id / n_chunks_row) : 0u;
+                     uint ch = active_c ? (chunk_id % n_chunks_row) : 0u;
+                     uint c0 = (ch << 8u) + (lane << 3u);
+                     if (active_c) {
+                         uint exp_idx = (pc.rows_per_expert > 0u) ? (row / pc.rows_per_expert) : 0u;
+                         float nv_sc = e4m3_to_f32(uint(w_s[row * (pc.k >> 4u) + (c0 >> 4u)])) * gs2_per_expert[exp_idx];
+                         uint qb = row * (pc.k >> 1u) + (c0 >> 1u);
+                         for (uint j = 0u; j < 4u; ++j) {
+                             uint b = uint(w_q[qb + j]);
+                             s_rot[grp][lane * 8u + 2u * j] = E2M1_LUT[b & 0xFu] * nv_sc;
+                             s_rot[grp][lane * 8u + 2u * j + 1u] = E2M1_LUT[(b >> 4u) & 0xFu] * nv_sc;
+                         }
+                     }
+                     memoryBarrierShared(); barrier();
+                     for (uint st = 1u; st < 256u; st <<= 1u) {
+                         if (active_c) {
+                             for (uint p = lane; p < 128u; p += 32u) {
+                                 uint g = p / st; uint off = p - g * st;
+                                 uint i0 = g * (st << 1u) + off; uint i1 = i0 + st;
+                                 float a = s_rot[grp][i0], b = s_rot[grp][i1];
+                                 s_rot[grp][i0] = a + b; s_rot[grp][i1] = a - b;
+                             }
+                         }
+                         memoryBarrierShared(); barrier();
+                     }
+                     float v[8]; uint sgn = 0u;
+                     if (active_c) {
+                         for (uint j = 0u; j < 8u; ++j) {
+                             float val = s_rot[grp][lane * 8u + j] * 0.0625;
+                             if (val < 0.0) sgn |= (1u << j);
+                             v[j] = abs(val);
+                         }
+                     } else { for (uint j = 0u; j < 8u; ++j) v[j] = 0.0; }
+                     vec4 av0 = vec4(v[0], v[1], v[2], v[3]);
+                     vec4 av1 = vec4(v[4], v[5], v[6], v[7]);
+                     uint group_lanes = 1u << (pc.group_shift - 3u);
+                     uint g_base = (lane & ~(group_lanes - 1u)) + grp * 32u;
+                     s_num[tid] = dot(av0, av0) + dot(av1, av1);
+                     memoryBarrierShared(); barrier();
+                     float g_ss = 0.0;
+                     for (uint i = 0u; i < group_lanes; ++i) g_ss += s_num[g_base + i];
+                     float rms = max(sqrt(g_ss / float(1u << pc.group_shift)), 1e-8);
+                     const float kGrid9[9] = float[9](0.82, 0.88, 0.93, 0.97, 1.00, 1.03, 1.07, 1.13, 1.20);
+";
+
+/// Shared Vulkan GLSL 128-thread cooperative SMEM H_256 butterfly over `s_rot[256]`.
+const VK_SMEM_FWHT256_LOOP: &str = r"for (uint st = 1u; st < 256u; st <<= 1u) {
+    uint g_fw = tid / st;
+    uint off_fw = tid - g_fw * st;
+    uint i0_fw = g_fw * (st << 1u) + off_fw;
+    uint i1_fw = i0_fw + st;
+    float a_fw = s_rot[i0_fw], b_fw = s_rot[i1_fw];
+    s_rot[i0_fw] = a_fw + b_fw;
+    s_rot[i1_fw] = a_fw - b_fw;
+    memoryBarrierShared(); barrier();
+}";
+
+fn vk_absvq_gate_up_lane_body(q: MoeQuantDecodeSpec, ln: &str, xmul: &str) -> String {
+    let ext_g = q.vulkan_extract_absvq_chunk("w_gate_q", ln, "g");
+    let ext_u = q.vulkan_extract_absvq_chunk("w_up_q", ln, "u");
+    let dot_loop = if q.is_4d {
+        format!(
+            "float sg = 0.0, su = 0.0;\n\
+             for (uint j = 0u; j < 4u; ++j) {{\n\
+                 float xv0 = s_rot[{ln} * 8u + j] * {xmul};\n\
+                 float xv1 = s_rot[{ln} * 8u + 4u + j] * {xmul};\n\
+                 float gc0 = float(uint(cb_u8[gi0 * 4u + j]));\n\
+                 float gc1 = float(uint(cb_u8[gi1 * 4u + j]));\n\
+                 float uc0 = float(uint(cb_u8[ui0 * 4u + j]));\n\
+                 float uc1 = float(uint(cb_u8[ui1 * 4u + j]));\n\
+                 sg = fma((((gsgn >> j) & 1u) != 0u ? -gc0 : gc0), xv0, sg);\n\
+                 sg = fma((((gsgn >> (j + 4u)) & 1u) != 0u ? -gc1 : gc1), xv1, sg);\n\
+                 su = fma((((usgn >> j) & 1u) != 0u ? -uc0 : uc0), xv0, su);\n\
+                 su = fma((((usgn >> (j + 4u)) & 1u) != 0u ? -uc1 : uc1), xv1, su);\n\
+             }}"
+        )
+    } else {
+        format!(
+            "float sg = 0.0, su = 0.0;\n\
+             for (uint j = 0u; j < 8u; ++j) {{\n\
+                 float xv = s_rot[{ln} * 8u + j] * {xmul};\n\
+                 float gc = float(uint(cb_u8[gidx * 8u + j]));\n\
+                 float uc = float(uint(cb_u8[uidx * 8u + j]));\n\
+                 sg = fma((((gsgn >> j) & 1u) != 0u ? -gc : gc), xv, sg);\n\
+                 su = fma((((usgn >> j) & 1u) != 0u ? -uc : uc), xv, su);\n\
+             }}"
+        )
+    };
+    format!(
+        "{ext_g}\n{ext_u}\n\
+         uint s_idx = erow * row_scales + ((c0 + {ln} * 8u) >> pc.group_shift);\n\
+         float gsc = unpackHalf2x16(uint(w_gate_s[s_idx])).x * 0.015625;\n\
+         float usc = unpackHalf2x16(uint(w_up_s[s_idx])).x * 0.015625;\n\
+         {dot_loop}\n\
+         ag = fma(sg, gsc, ag);\n\
+         au = fma(su, usc, au);"
+    )
+}
+
+fn vk_absvq_w2_lane_body(q: MoeQuantDecodeSpec, ln: &str, xmul: &str) -> String {
+    let ext = q.vulkan_extract_absvq_chunk("w2_q", ln, "");
+    let dot_loop = if q.is_4d {
+        format!(
+            "float sub = 0.0;\n\
+             for (uint j = 0u; j < 4u; ++j) {{\n\
+                 float xv0 = s_rot[{ln} * 8u + j] * {xmul};\n\
+                 float xv1 = s_rot[{ln} * 8u + 4u + j] * {xmul};\n\
+                 float c0v = float(uint(cb_u8[i0 * 4u + j]));\n\
+                 float c1v = float(uint(cb_u8[i1 * 4u + j]));\n\
+                 sub = fma((((sgn >> j) & 1u) != 0u ? -c0v : c0v), xv0, sub);\n\
+                 sub = fma((((sgn >> (j + 4u)) & 1u) != 0u ? -c1v : c1v), xv1, sub);\n\
+             }}"
+        )
+    } else {
+        format!(
+            "float sub = 0.0;\n\
+             for (uint j = 0u; j < 8u; ++j) {{\n\
+                 float xv = s_rot[{ln} * 8u + j] * {xmul};\n\
+                 float cv = float(uint(cb_u8[idx * 8u + j]));\n\
+                 sub = fma((((sgn >> j) & 1u) != 0u ? -cv : cv), xv, sub);\n\
+             }}"
+        )
+    };
+    format!(
+        "{ext}\n\
+         uint s_idx = erow * row_scales + ((c0 + {ln} * 8u) >> pc.group_shift);\n\
+         float sc = unpackHalf2x16(uint(w2_s[s_idx])).x * 0.015625;\n\
+         {dot_loop}\n\
+         acc = fma(sub, sc, acc);"
+    )
+}
 
 const GLSL_CANONICAL_HELPERS: &str = r"
 const float E2M1_LUT[16] = float[16](
@@ -835,53 +976,7 @@ pub(crate) fn emit_utility_desc_vulkan(out: &mut String, spec: &UtilitySpec) -> 
                          s_hn2[i] = 0.5 * dot(cf, cf);\n\
                      }}\n\
                      memoryBarrierShared(); barrier();\n\
-                     uint n_chunks_row = pc.k >> 8u;\n\
-                     uint total_chunks = pc.rows * n_chunks_row;\n\
-                     uint chunk_id = gl_WorkGroupID.x * 4u + grp;\n\
-                     bool active_c = (chunk_id < total_chunks && n_chunks_row > 0u);\n\
-                     uint row = active_c ? (chunk_id / n_chunks_row) : 0u;\n\
-                     uint ch = active_c ? (chunk_id % n_chunks_row) : 0u;\n\
-                     uint c0 = (ch << 8u) + (lane << 3u);\n\
-                     if (active_c) {{\n\
-                         uint exp_idx = (pc.rows_per_expert > 0u) ? (row / pc.rows_per_expert) : 0u;\n\
-                         float nv_sc = e4m3_to_f32(uint(w_s[row * (pc.k >> 4u) + (c0 >> 4u)])) * gs2_per_expert[exp_idx];\n\
-                         uint qb = row * (pc.k >> 1u) + (c0 >> 1u);\n\
-                         for (uint j = 0u; j < 4u; ++j) {{\n\
-                             uint b = uint(w_q[qb + j]);\n\
-                             s_rot[grp][lane * 8u + 2u * j] = E2M1_LUT[b & 0xFu] * nv_sc;\n\
-                             s_rot[grp][lane * 8u + 2u * j + 1u] = E2M1_LUT[(b >> 4u) & 0xFu] * nv_sc;\n\
-                         }}\n\
-                     }}\n\
-                     memoryBarrierShared(); barrier();\n\
-                     for (uint st = 1u; st < 256u; st <<= 1u) {{\n\
-                         if (active_c) {{\n\
-                             for (uint p = lane; p < 128u; p += 32u) {{\n\
-                                 uint g = p / st; uint off = p - g * st;\n\
-                                 uint i0 = g * (st << 1u) + off; uint i1 = i0 + st;\n\
-                                 float a = s_rot[grp][i0], b = s_rot[grp][i1];\n\
-                                 s_rot[grp][i0] = a + b; s_rot[grp][i1] = a - b;\n\
-                             }}\n\
-                         }}\n\
-                         memoryBarrierShared(); barrier();\n\
-                     }}\n\
-                     float v[8]; uint sgn = 0u;\n\
-                     if (active_c) {{\n\
-                         for (uint j = 0u; j < 8u; ++j) {{\n\
-                             float val = s_rot[grp][lane * 8u + j] * 0.0625;\n\
-                             if (val < 0.0) sgn |= (1u << j);\n\
-                             v[j] = abs(val);\n\
-                         }}\n\
-                     }} else {{ for (uint j = 0u; j < 8u; ++j) v[j] = 0.0; }}\n\
-                     vec4 av0 = vec4(v[0], v[1], v[2], v[3]);\n\
-                     vec4 av1 = vec4(v[4], v[5], v[6], v[7]);\n\
-                     uint group_lanes = 1u << (pc.group_shift - 3u);\n\
-                     uint g_base = (lane & ~(group_lanes - 1u)) + grp * 32u;\n\
-                     s_num[tid] = dot(av0, av0) + dot(av1, av1);\n\
-                     memoryBarrierShared(); barrier();\n\
-                     float g_ss = 0.0;\n\
-                     for (uint i = 0u; i < group_lanes; ++i) g_ss += s_num[g_base + i];\n\
-                     float rms = max(sqrt(g_ss / float(1u << pc.group_shift)), 1e-8);\n\
-                     const float kGrid9[9] = float[9](0.82, 0.88, 0.93, 0.97, 1.00, 1.03, 1.07, 1.13, 1.20);\n\
+{VK_ABSVQ_QUANT_FWHT_PROLOGUE}\
                      uint best_i0 = 0u, best_i1 = 0u;\n\
                      uint16_t best_sh = uint16_t(packHalf2x16(vec2(rms, 0.0)) & 0xFFFFu);\n\
                      float best_err = 3.402823466e38;\n\
@@ -946,53 +1041,7 @@ pub(crate) fn emit_utility_desc_vulkan(out: &mut String, spec: &UtilitySpec) -> 
                      uint tid = gl_LocalInvocationID.x;\n\
                      uint grp = tid >> 5u;\n\
                      uint lane = tid & 31u;\n\
-                     uint n_chunks_row = pc.k >> 8u;\n\
-                     uint total_chunks = pc.rows * n_chunks_row;\n\
-                     uint chunk_id = gl_WorkGroupID.x * 4u + grp;\n\
-                     bool active_c = (chunk_id < total_chunks && n_chunks_row > 0u);\n\
-                     uint row = active_c ? (chunk_id / n_chunks_row) : 0u;\n\
-                     uint ch = active_c ? (chunk_id % n_chunks_row) : 0u;\n\
-                     uint c0 = (ch << 8u) + (lane << 3u);\n\
-                     if (active_c) {{\n\
-                         uint exp_idx = (pc.rows_per_expert > 0u) ? (row / pc.rows_per_expert) : 0u;\n\
-                         float nv_sc = e4m3_to_f32(uint(w_s[row * (pc.k >> 4u) + (c0 >> 4u)])) * gs2_per_expert[exp_idx];\n\
-                         uint qb = row * (pc.k >> 1u) + (c0 >> 1u);\n\
-                         for (uint j = 0u; j < 4u; ++j) {{\n\
-                             uint b = uint(w_q[qb + j]);\n\
-                             s_rot[grp][lane * 8u + 2u * j] = E2M1_LUT[b & 0xFu] * nv_sc;\n\
-                             s_rot[grp][lane * 8u + 2u * j + 1u] = E2M1_LUT[(b >> 4u) & 0xFu] * nv_sc;\n\
-                         }}\n\
-                     }}\n\
-                     memoryBarrierShared(); barrier();\n\
-                     for (uint st = 1u; st < 256u; st <<= 1u) {{\n\
-                         if (active_c) {{\n\
-                             for (uint p = lane; p < 128u; p += 32u) {{\n\
-                                 uint g = p / st; uint off = p - g * st;\n\
-                                 uint i0 = g * (st << 1u) + off; uint i1 = i0 + st;\n\
-                                 float a = s_rot[grp][i0], b = s_rot[grp][i1];\n\
-                                 s_rot[grp][i0] = a + b; s_rot[grp][i1] = a - b;\n\
-                             }}\n\
-                         }}\n\
-                         memoryBarrierShared(); barrier();\n\
-                     }}\n\
-                     float v[8]; uint sgn = 0u;\n\
-                     if (active_c) {{\n\
-                         for (uint j = 0u; j < 8u; ++j) {{\n\
-                             float val = s_rot[grp][lane * 8u + j] * 0.0625;\n\
-                             if (val < 0.0) sgn |= (1u << j);\n\
-                             v[j] = abs(val);\n\
-                         }}\n\
-                     }} else {{ for (uint j = 0u; j < 8u; ++j) v[j] = 0.0; }}\n\
-                     vec4 av0 = vec4(v[0], v[1], v[2], v[3]);\n\
-                     vec4 av1 = vec4(v[4], v[5], v[6], v[7]);\n\
-                     uint group_lanes = 1u << (pc.group_shift - 3u);\n\
-                     uint g_base = (lane & ~(group_lanes - 1u)) + grp * 32u;\n\
-                     s_num[tid] = dot(av0, av0) + dot(av1, av1);\n\
-                     memoryBarrierShared(); barrier();\n\
-                     float g_ss = 0.0;\n\
-                     for (uint i = 0u; i < group_lanes; ++i) g_ss += s_num[g_base + i];\n\
-                     float rms = max(sqrt(g_ss / float(1u << pc.group_shift)), 1e-8);\n\
-                     const float kGrid9[9] = float[9](0.82, 0.88, 0.93, 0.97, 1.00, 1.03, 1.07, 1.13, 1.20);\n\
+{VK_ABSVQ_QUANT_FWHT_PROLOGUE}\
                      uint best_idx = 0u;\n\
                      uint16_t best_sh = uint16_t(packHalf2x16(vec2(rms, 0.0)) & 0xFFFFu);\n\
                      float best_err = 3.402823466e38;\n\
@@ -1107,53 +1156,7 @@ pub(crate) fn emit_utility_desc_vulkan(out: &mut String, spec: &UtilitySpec) -> 
                          s_hn2[i] = 0.5 * (dot(c0f, c0f) + dot(c1f, c1f));\n\
                      }}\n\
                      memoryBarrierShared(); barrier();\n\
-                     uint n_chunks_row = pc.k >> 8u;\n\
-                     uint total_chunks = pc.rows * n_chunks_row;\n\
-                     uint chunk_id = gl_WorkGroupID.x * 4u + grp;\n\
-                     bool active_c = (chunk_id < total_chunks && n_chunks_row > 0u);\n\
-                     uint row = active_c ? (chunk_id / n_chunks_row) : 0u;\n\
-                     uint ch = active_c ? (chunk_id % n_chunks_row) : 0u;\n\
-                     uint c0 = (ch << 8u) + (lane << 3u);\n\
-                     if (active_c) {{\n\
-                         uint exp_idx = (pc.rows_per_expert > 0u) ? (row / pc.rows_per_expert) : 0u;\n\
-                         float nv_sc = e4m3_to_f32(uint(w_s[row * (pc.k >> 4u) + (c0 >> 4u)])) * gs2_per_expert[exp_idx];\n\
-                         uint qb = row * (pc.k >> 1u) + (c0 >> 1u);\n\
-                         for (uint j = 0u; j < 4u; ++j) {{\n\
-                             uint b = uint(w_q[qb + j]);\n\
-                             s_rot[grp][lane * 8u + 2u * j] = E2M1_LUT[b & 0xFu] * nv_sc;\n\
-                             s_rot[grp][lane * 8u + 2u * j + 1u] = E2M1_LUT[(b >> 4u) & 0xFu] * nv_sc;\n\
-                         }}\n\
-                     }}\n\
-                     memoryBarrierShared(); barrier();\n\
-                     for (uint st = 1u; st < 256u; st <<= 1u) {{\n\
-                         if (active_c) {{\n\
-                             for (uint p = lane; p < 128u; p += 32u) {{\n\
-                                 uint g = p / st; uint off = p - g * st;\n\
-                                 uint i0 = g * (st << 1u) + off; uint i1 = i0 + st;\n\
-                                 float a = s_rot[grp][i0], b = s_rot[grp][i1];\n\
-                                 s_rot[grp][i0] = a + b; s_rot[grp][i1] = a - b;\n\
-                             }}\n\
-                         }}\n\
-                         memoryBarrierShared(); barrier();\n\
-                     }}\n\
-                     float v[8]; uint sgn = 0u;\n\
-                     if (active_c) {{\n\
-                         for (uint j = 0u; j < 8u; ++j) {{\n\
-                             float val = s_rot[grp][lane * 8u + j] * 0.0625;\n\
-                             if (val < 0.0) sgn |= (1u << j);\n\
-                             v[j] = abs(val);\n\
-                         }}\n\
-                     }} else {{ for (uint j = 0u; j < 8u; ++j) v[j] = 0.0; }}\n\
-                     vec4 av0 = vec4(v[0], v[1], v[2], v[3]);\n\
-                     vec4 av1 = vec4(v[4], v[5], v[6], v[7]);\n\
-                     uint group_lanes = 1u << (pc.group_shift - 3u);\n\
-                     uint g_base = (lane & ~(group_lanes - 1u)) + grp * 32u;\n\
-                     s_num[tid] = dot(av0, av0) + dot(av1, av1);\n\
-                     memoryBarrierShared(); barrier();\n\
-                     float g_ss = 0.0;\n\
-                     for (uint i = 0u; i < group_lanes; ++i) g_ss += s_num[g_base + i];\n\
-                     float rms = max(sqrt(g_ss / float(1u << pc.group_shift)), 1e-8);\n\
-                     const float kGrid9[9] = float[9](0.82, 0.88, 0.93, 0.97, 1.00, 1.03, 1.07, 1.13, 1.20);\n\
+{VK_ABSVQ_QUANT_FWHT_PROLOGUE}\
                      uint best_idx = 0u;\n\
                      uint16_t best_sh = uint16_t(packHalf2x16(vec2(rms, 0.0)) & 0xFFFFu);\n\
                      float best_err = 3.402823466e38;\n\
@@ -2759,7 +2762,13 @@ pub(crate) fn emit_moe_desc_vulkan(out: &mut String, spec: &MoeSpec) -> [u32; 3]
                 MoeActivation::None => "float out_v = val;",
             };
             match spec.weight_enc {
-                MoeWeightEnc::Nvfp4 => {
+                MoeWeightEnc::Nvfp4 | MoeWeightEnc::Mxfp4 => {
+                    let is_mx = spec.weight_enc == MoeWeightEnc::Mxfp4;
+                    let (blk_shift, sc_fn, j_end, blk_elems, blk_bytes, gs_mul) = if is_mx {
+                        (5u32, "ue8m0_to_f32", 16u32, 32u32, 16u32, "")
+                    } else {
+                        (4u32, "e4m3_to_f32", 8u32, 16u32, 8u32, " * pc.global_scale")
+                    };
                     let _ = writeln!(
                         out,
                         "void main() {{\n\
@@ -2770,50 +2779,20 @@ pub(crate) fn emit_moe_desc_vulkan(out: &mut String, spec: &MoeSpec) -> [u32; 3]
                              uint ts = t * pc.topk + s;\n\
                              uint e = topk_ids[ts];\n\
                              uint row_q = pc.latent_dim >> 1u;\n\
-                             uint row_s = pc.latent_dim >> 4u;\n\
+                             uint row_s = pc.latent_dim >> {blk_shift}u;\n\
                              uint erow = e * pc.hidden_dim + n;\n\
                              float acc = 0.0;\n\
                              for (uint b = 0u; b < row_s; ++b) {{\n\
-                                 float sc = e4m3_to_f32(uint(w1_s[erow * row_s + b]));\n\
+                                 float sc = {sc_fn}(uint(w1_s[erow * row_s + b]));\n\
                                  float bsum = 0.0;\n\
-                                 for (uint j = 0u; j < 8u; ++j) {{\n\
-                                     uint pk = uint(w1_q[erow * row_q + b * 8u + j]);\n\
-                                     bsum = fma(E2M1_LUT[pk & 0xFu], bf16_to_f32(latent_in[t * pc.latent_dim + b * 16u + 2u * j]), bsum);\n\
-                                     bsum = fma(E2M1_LUT[(pk >> 4u) & 0xFu], bf16_to_f32(latent_in[t * pc.latent_dim + b * 16u + 2u * j + 1u]), bsum);\n\
+                                 for (uint j = 0u; j < {j_end}u; ++j) {{\n\
+                                     uint pk = uint(w1_q[erow * row_q + b * {blk_bytes}u + j]);\n\
+                                     bsum = fma(E2M1_LUT[pk & 0xFu], bf16_to_f32(latent_in[t * pc.latent_dim + b * {blk_elems}u + 2u * j]), bsum);\n\
+                                     bsum = fma(E2M1_LUT[(pk >> 4u) & 0xFu], bf16_to_f32(latent_in[t * pc.latent_dim + b * {blk_elems}u + 2u * j + 1u]), bsum);\n\
                                  }}\n\
                                  acc = fma(sc, bsum, acc);\n\
                              }}\n\
-                             float val = acc * pc.global_scale;\n\
-                             {act_expr}\n\
-                             expert_hidden[ts * pc.hidden_dim + n] = f32_to_bf16(out_v);\n\
-                         }}"
-                    );
-                }
-                MoeWeightEnc::Mxfp4 => {
-                    let _ = writeln!(
-                        out,
-                        "void main() {{\n\
-                             uint n = gl_GlobalInvocationID.x;\n\
-                             uint s = gl_WorkGroupID.y;\n\
-                             uint t = gl_WorkGroupID.z;\n\
-                             if (n >= pc.hidden_dim || s >= pc.topk || t >= pc.num_tokens) return;\n\
-                             uint ts = t * pc.topk + s;\n\
-                             uint e = topk_ids[ts];\n\
-                             uint row_q = pc.latent_dim >> 1u;\n\
-                             uint row_s = pc.latent_dim >> 5u;\n\
-                             uint erow = e * pc.hidden_dim + n;\n\
-                             float acc = 0.0;\n\
-                             for (uint b = 0u; b < row_s; ++b) {{\n\
-                                 float sc = ue8m0_to_f32(uint(w1_s[erow * row_s + b]));\n\
-                                 float bsum = 0.0;\n\
-                                 for (uint j = 0u; j < 16u; ++j) {{\n\
-                                     uint pk = uint(w1_q[erow * row_q + b * 16u + j]);\n\
-                                     bsum = fma(E2M1_LUT[pk & 0xFu], bf16_to_f32(latent_in[t * pc.latent_dim + b * 32u + 2u * j]), bsum);\n\
-                                     bsum = fma(E2M1_LUT[(pk >> 4u) & 0xFu], bf16_to_f32(latent_in[t * pc.latent_dim + b * 32u + 2u * j + 1u]), bsum);\n\
-                                 }}\n\
-                                 acc = fma(sc, bsum, acc);\n\
-                             }}\n\
-                             float val = acc;\n\
+                             float val = acc{gs_mul};\n\
                              {act_expr}\n\
                              expert_hidden[ts * pc.hidden_dim + n] = f32_to_bf16(out_v);\n\
                          }}"
@@ -2848,622 +2827,180 @@ pub(crate) fn emit_moe_desc_vulkan(out: &mut String, spec: &MoeSpec) -> [u32; 3]
         MoeOp::ExpertGateUp if spec.batch_mode == MoeBatchMode::Csr => {
             emit_vk_moe_gate_up_csr(out, spec);
         }
-        MoeOp::ExpertGateUp => match spec.weight_enc {
-            MoeWeightEnc::Nvfp4 => {
-                let _ = writeln!(
-                    out,
-                    "void main() {{\n\
-                         uint n = gl_GlobalInvocationID.x;\n\
-                         uint s = gl_WorkGroupID.y;\n\
-                         uint t = gl_WorkGroupID.z;\n\
-                         if (n >= pc.inter_dim || s >= pc.topk || t >= pc.num_tokens) return;\n\
-                         uint ts = t * pc.topk + s;\n\
-                         uint e = topk_ids[ts];\n\
-                         uint row_q = pc.hidden_dim >> 1u;\n\
-                         uint row_s = pc.hidden_dim >> 4u;\n\
-                         uint erow = e * pc.inter_dim + n;\n\
-                         float ag = 0.0, au = 0.0;\n\
-                         for (uint b = 0u; b < row_s; ++b) {{\n\
-                             float scg = e4m3_to_f32(uint(w_gate_s[erow * row_s + b]));\n\
-                             float scu = e4m3_to_f32(uint(w_up_s[erow * row_s + b]));\n\
-                             float bg = 0.0, bu = 0.0;\n\
-                             for (uint j = 0u; j < 8u; ++j) {{\n\
-                                 float xv0 = bf16_to_f32(x[t * pc.hidden_dim + b * 16u + 2u * j]);\n\
-                                 float xv1 = bf16_to_f32(x[t * pc.hidden_dim + b * 16u + 2u * j + 1u]);\n\
-                                 uint pkg = uint(w_gate_q[erow * row_q + b * 8u + j]);\n\
-                                 uint pku = uint(w_up_q[erow * row_q + b * 8u + j]);\n\
-                                 bg = fma(E2M1_LUT[pkg & 0xFu], xv0, bg);\n\
-                                 bg = fma(E2M1_LUT[(pkg >> 4u) & 0xFu], xv1, bg);\n\
-                                 bu = fma(E2M1_LUT[pku & 0xFu], xv0, bu);\n\
-                                 bu = fma(E2M1_LUT[(pku >> 4u) & 0xFu], xv1, bu);\n\
+        MoeOp::ExpertGateUp => {
+            let clamp_stmt = if spec.activation == MoeActivation::ClampedSwiGlu {
+                "if (pc.swiglu_limit > 0.0) { ag = min(ag, pc.swiglu_limit); au = clamp(au, -pc.swiglu_limit, pc.swiglu_limit); }\n                         "
+            } else {
+                ""
+            };
+            match spec.weight_enc {
+                MoeWeightEnc::Nvfp4 | MoeWeightEnc::Nvfp4Pe | MoeWeightEnc::Mxfp4 => {
+                    let is_mx = spec.weight_enc == MoeWeightEnc::Mxfp4;
+                    let (blk_shift, sc_fn, j_end, blk_elems, blk_bytes) = if is_mx {
+                        (5u32, "ue8m0_to_f32", 16u32, 32u32, 16u32)
+                    } else {
+                        (4u32, "e4m3_to_f32", 8u32, 16u32, 8u32)
+                    };
+                    let gs_scale = match spec.weight_enc {
+                        MoeWeightEnc::Nvfp4 => {
+                            "ag *= pc.gs2_gate; au *= pc.gs2_up;\n                         "
+                        }
+                        MoeWeightEnc::Nvfp4Pe => {
+                            "ag *= w_gate_gs2[e]; au *= w_up_gs2[e];\n                         "
+                        }
+                        _ => "",
+                    };
+                    let _ = writeln!(
+                        out,
+                        "void main() {{\n\
+                             uint n = gl_GlobalInvocationID.x;\n\
+                             uint s = gl_WorkGroupID.y;\n\
+                             uint t = gl_WorkGroupID.z;\n\
+                             if (n >= pc.inter_dim || s >= pc.topk || t >= pc.num_tokens) return;\n\
+                             uint ts = t * pc.topk + s;\n\
+                             uint e = topk_ids[ts];\n\
+                             uint row_q = pc.hidden_dim >> 1u;\n\
+                             uint row_s = pc.hidden_dim >> {blk_shift}u;\n\
+                             uint erow = e * pc.inter_dim + n;\n\
+                             float ag = 0.0, au = 0.0;\n\
+                             for (uint b = 0u; b < row_s; ++b) {{\n\
+                                 float scg = {sc_fn}(uint(w_gate_s[erow * row_s + b]));\n\
+                                 float scu = {sc_fn}(uint(w_up_s[erow * row_s + b]));\n\
+                                 float bg = 0.0, bu = 0.0;\n\
+                                 for (uint j = 0u; j < {j_end}u; ++j) {{\n\
+                                     float xv0 = bf16_to_f32(x[t * pc.hidden_dim + b * {blk_elems}u + 2u * j]);\n\
+                                     float xv1 = bf16_to_f32(x[t * pc.hidden_dim + b * {blk_elems}u + 2u * j + 1u]);\n\
+                                     uint pkg = uint(w_gate_q[erow * row_q + b * {blk_bytes}u + j]);\n\
+                                     uint pku = uint(w_up_q[erow * row_q + b * {blk_bytes}u + j]);\n\
+                                     bg = fma(E2M1_LUT[pkg & 0xFu], xv0, bg);\n\
+                                     bg = fma(E2M1_LUT[(pkg >> 4u) & 0xFu], xv1, bg);\n\
+                                     bu = fma(E2M1_LUT[pku & 0xFu], xv0, bu);\n\
+                                     bu = fma(E2M1_LUT[(pku >> 4u) & 0xFu], xv1, bu);\n\
+                                 }}\n\
+                                 ag = fma(scg, bg, ag);\n\
+                                 au = fma(scu, bu, au);\n\
                              }}\n\
-                             ag = fma(scg, bg, ag);\n\
-                             au = fma(scu, bu, au);\n\
-                         }}\n\
-                         expert_hidden[ts * pc.inter_dim + n] = f32_to_bf16(silu_f32(ag * pc.gs2_gate) * (au * pc.gs2_up));\n\
-                     }}"
-                );
-            }
-            MoeWeightEnc::Nvfp4Pe => {
-                let clamp_stmt = if spec.activation == MoeActivation::ClampedSwiGlu {
-                    "if (pc.swiglu_limit > 0.0) { ag = min(ag, pc.swiglu_limit); au = clamp(au, -pc.swiglu_limit, pc.swiglu_limit); }\n                         "
-                } else {
-                    ""
-                };
-                let _ = writeln!(
-                    out,
-                    "void main() {{\n\
-                         uint n = gl_GlobalInvocationID.x;\n\
-                         uint s = gl_WorkGroupID.y;\n\
-                         uint t = gl_WorkGroupID.z;\n\
-                         if (n >= pc.inter_dim || s >= pc.topk || t >= pc.num_tokens) return;\n\
-                         uint ts = t * pc.topk + s;\n\
-                         uint e = topk_ids[ts];\n\
-                         uint row_q = pc.hidden_dim >> 1u;\n\
-                         uint row_s = pc.hidden_dim >> 4u;\n\
-                         uint erow = e * pc.inter_dim + n;\n\
-                         float ag = 0.0, au = 0.0;\n\
-                         for (uint b = 0u; b < row_s; ++b) {{\n\
-                             float scg = e4m3_to_f32(uint(w_gate_s[erow * row_s + b]));\n\
-                             float scu = e4m3_to_f32(uint(w_up_s[erow * row_s + b]));\n\
-                             float bg = 0.0, bu = 0.0;\n\
-                             for (uint j = 0u; j < 8u; ++j) {{\n\
-                                 float xv0 = bf16_to_f32(x[t * pc.hidden_dim + b * 16u + 2u * j]);\n\
-                                 float xv1 = bf16_to_f32(x[t * pc.hidden_dim + b * 16u + 2u * j + 1u]);\n\
-                                 uint pkg = uint(w_gate_q[erow * row_q + b * 8u + j]);\n\
-                                 uint pku = uint(w_up_q[erow * row_q + b * 8u + j]);\n\
-                                 bg = fma(E2M1_LUT[pkg & 0xFu], xv0, bg);\n\
-                                 bg = fma(E2M1_LUT[(pkg >> 4u) & 0xFu], xv1, bg);\n\
-                                 bu = fma(E2M1_LUT[pku & 0xFu], xv0, bu);\n\
-                                 bu = fma(E2M1_LUT[(pku >> 4u) & 0xFu], xv1, bu);\n\
-                             }}\n\
-                             ag = fma(scg, bg, ag);\n\
-                             au = fma(scu, bu, au);\n\
-                         }}\n\
-                         ag *= w_gate_gs2[e];\n\
-                         au *= w_up_gs2[e];\n\
-                         {clamp_stmt}expert_hidden[ts * pc.inter_dim + n] = f32_to_bf16(silu_f32(ag) * au);\n\
-                     }}"
-                );
-            }
-            MoeWeightEnc::Mxfp4 => {
-                let clamp_stmt = if spec.activation == MoeActivation::ClampedSwiGlu {
-                    "if (pc.swiglu_limit > 0.0) { ag = min(ag, pc.swiglu_limit); au = clamp(au, -pc.swiglu_limit, pc.swiglu_limit); }\n                         "
-                } else {
-                    ""
-                };
-                let _ = writeln!(
-                    out,
-                    "void main() {{\n\
-                         uint n = gl_GlobalInvocationID.x;\n\
-                         uint s = gl_WorkGroupID.y;\n\
-                         uint t = gl_WorkGroupID.z;\n\
-                         if (n >= pc.inter_dim || s >= pc.topk || t >= pc.num_tokens) return;\n\
-                         uint ts = t * pc.topk + s;\n\
-                         uint e = topk_ids[ts];\n\
-                         uint row_q = pc.hidden_dim >> 1u;\n\
-                         uint row_s = pc.hidden_dim >> 5u;\n\
-                         uint erow = e * pc.inter_dim + n;\n\
-                         float ag = 0.0, au = 0.0;\n\
-                         for (uint b = 0u; b < row_s; ++b) {{\n\
-                             float scg = ue8m0_to_f32(uint(w_gate_s[erow * row_s + b]));\n\
-                             float scu = ue8m0_to_f32(uint(w_up_s[erow * row_s + b]));\n\
-                             float bg = 0.0, bu = 0.0;\n\
-                             for (uint j = 0u; j < 16u; ++j) {{\n\
-                                 float xv0 = bf16_to_f32(x[t * pc.hidden_dim + b * 32u + 2u * j]);\n\
-                                 float xv1 = bf16_to_f32(x[t * pc.hidden_dim + b * 32u + 2u * j + 1u]);\n\
-                                 uint pkg = uint(w_gate_q[erow * row_q + b * 16u + j]);\n\
-                                 uint pku = uint(w_up_q[erow * row_q + b * 16u + j]);\n\
-                                 bg = fma(E2M1_LUT[pkg & 0xFu], xv0, bg);\n\
-                                 bg = fma(E2M1_LUT[(pkg >> 4u) & 0xFu], xv1, bg);\n\
-                                 bu = fma(E2M1_LUT[pku & 0xFu], xv0, bu);\n\
-                                 bu = fma(E2M1_LUT[(pku >> 4u) & 0xFu], xv1, bu);\n\
-                             }}\n\
-                             ag = fma(scg, bg, ag);\n\
-                             au = fma(scu, bu, au);\n\
-                         }}\n\
-                         {clamp_stmt}expert_hidden[ts * pc.inter_dim + n] = f32_to_bf16(silu_f32(ag) * au);\n\
-                     }}"
-                );
-            }
-            MoeWeightEnc::AbsVq4d256 => {
-                let clamp_stmt = if spec.activation == MoeActivation::ClampedSwiGlu {
-                    "if (pc.swiglu_limit > 0.0) { ag = min(ag, pc.swiglu_limit); au = clamp(au, -pc.swiglu_limit, pc.swiglu_limit); }\n                         "
-                } else {
-                    ""
-                };
-                let _ = writeln!(
-                    out,
-                    "shared float s_rot[256];\n\
-                     void main() {{\n\
-                         uint tid = gl_LocalInvocationID.x;\n\
-                         uint n = gl_GlobalInvocationID.x;\n\
-                         uint s = gl_WorkGroupID.y;\n\
-                         uint t = gl_WorkGroupID.z;\n\
-                         if (s >= pc.topk || t >= pc.num_tokens) return;\n\
-                         uint ts = t * pc.topk + s;\n\
-                         uint e = topk_ids[ts];\n\
-                         uint n_chunks = pc.hidden_dim >> 8u;\n\
-                         uint row_bytes = n_chunks * 96u;\n\
-                         uint row_scales = pc.hidden_dim >> pc.group_shift;\n\
-                         uint erow = e * pc.inter_dim + min(n, pc.inter_dim - 1u);\n\
-                         float ag = 0.0, au = 0.0;\n\
-                         for (uint ch = 0u; ch < n_chunks; ++ch) {{\n\
-                             uint c0 = ch << 8u;\n\
-                             s_rot[tid] = bf16_to_f32(x[t * pc.hidden_dim + c0 + tid]);\n\
-                             s_rot[tid + 128u] = bf16_to_f32(x[t * pc.hidden_dim + c0 + tid + 128u]);\n\
-                             memoryBarrierShared(); barrier();\n\
-                             for (uint st = 1u; st < 256u; st <<= 1u) {{\n\
-                                 uint grp = tid / st;\n\
-                                 uint off = tid - grp * st;\n\
-                                 uint i0 = grp * (st << 1u) + off;\n\
-                                 uint i1 = i0 + st;\n\
-                                 float a = s_rot[i0], b = s_rot[i1];\n\
-                                 s_rot[i0] = a + b;\n\
-                                 s_rot[i1] = a - b;\n\
+                             {gs_scale}{clamp_stmt}expert_hidden[ts * pc.inter_dim + n] = f32_to_bf16(silu_f32(ag) * au);\n\
+                         }}"
+                    );
+                }
+                enc if enc.is_absvq() && enc != MoeWeightEnc::AbsVq256 => {
+                    let q = enc.quant_decode_spec().expect("absvq decode spec");
+                    let ch_bytes = q.chunk_bytes;
+                    let lane_body = vk_absvq_gate_up_lane_body(q, "ln", "0.0625");
+                    let _ = writeln!(
+                        out,
+                        "shared float s_rot[256];\n\
+                         void main() {{\n\
+                             uint tid = gl_LocalInvocationID.x;\n\
+                             uint n = gl_GlobalInvocationID.x;\n\
+                             uint s = gl_WorkGroupID.y;\n\
+                             uint t = gl_WorkGroupID.z;\n\
+                             if (s >= pc.topk || t >= pc.num_tokens) return;\n\
+                             uint ts = t * pc.topk + s;\n\
+                             uint e = topk_ids[ts];\n\
+                             uint n_chunks = pc.hidden_dim >> 8u;\n\
+                             uint row_bytes = n_chunks * {ch_bytes}u;\n\
+                             uint row_scales = pc.hidden_dim >> pc.group_shift;\n\
+                             uint erow = e * pc.inter_dim + min(n, pc.inter_dim - 1u);\n\
+                             float ag = 0.0, au = 0.0;\n\
+                             for (uint ch = 0u; ch < n_chunks; ++ch) {{\n\
+                                 uint c0 = ch << 8u;\n\
+                                 s_rot[tid] = bf16_to_f32(x[t * pc.hidden_dim + c0 + tid]);\n\
+                                 s_rot[tid + 128u] = bf16_to_f32(x[t * pc.hidden_dim + c0 + tid + 128u]);\n\
+                                 memoryBarrierShared(); barrier();\n\
+                                 {VK_SMEM_FWHT256_LOOP}\n\
+                                 if (n < pc.inter_dim) {{\n\
+                                     uint q_base = erow * row_bytes + ch * {ch_bytes}u;\n\
+                                     for (uint ln = 0u; ln < 32u; ++ln) {{\n\
+                                         {lane_body}\n\
+                                     }}\n\
+                                 }}\n\
                                  memoryBarrierShared(); barrier();\n\
                              }}\n\
                              if (n < pc.inter_dim) {{\n\
-                                 uint q_base = erow * row_bytes + ch * 96u;\n\
-                                 for (uint ln = 0u; ln < 32u; ++ln) {{\n\
-                                     uint s_idx = erow * row_scales + ((c0 + ln * 8u) >> pc.group_shift);\n\
-                                     float gsc = unpackHalf2x16(uint(w_gate_s[s_idx])).x * 0.015625;\n\
-                                     float usc = unpackHalf2x16(uint(w_up_s[s_idx])).x * 0.015625;\n\
-                                     uint gi0 = uint(w_gate_q[q_base + ln * 2u]);\n\
-                                     uint gi1 = uint(w_gate_q[q_base + ln * 2u + 1u]);\n\
-                                     uint gsgn = uint(w_gate_q[q_base + 64u + ln]);\n\
-                                     uint ui0 = uint(w_up_q[q_base + ln * 2u]);\n\
-                                     uint ui1 = uint(w_up_q[q_base + ln * 2u + 1u]);\n\
-                                     uint usgn = uint(w_up_q[q_base + 64u + ln]);\n\
-                                     float sg = 0.0, su = 0.0;\n\
-                                     for (uint j = 0u; j < 4u; ++j) {{\n\
-                                         float xv0 = s_rot[ln * 8u + j] * 0.0625;\n\
-                                         float xv1 = s_rot[ln * 8u + 4u + j] * 0.0625;\n\
-                                         float gc0 = float(uint(cb_u8[gi0 * 4u + j]));\n\
-                                         float gc1 = float(uint(cb_u8[gi1 * 4u + j]));\n\
-                                         float uc0 = float(uint(cb_u8[ui0 * 4u + j]));\n\
-                                         float uc1 = float(uint(cb_u8[ui1 * 4u + j]));\n\
-                                         sg = fma((((gsgn >> j) & 1u) != 0u ? -gc0 : gc0), xv0, sg);\n\
-                                         sg = fma((((gsgn >> (j + 4u)) & 1u) != 0u ? -gc1 : gc1), xv1, sg);\n\
-                                         su = fma((((usgn >> j) & 1u) != 0u ? -uc0 : uc0), xv0, su);\n\
-                                         su = fma((((usgn >> (j + 4u)) & 1u) != 0u ? -uc1 : uc1), xv1, su);\n\
-                                     }}\n\
-                                     ag = fma(sg, gsc, ag);\n\
-                                     au = fma(su, usc, au);\n\
-                                 }}\n\
+                                 {clamp_stmt}expert_hidden[ts * pc.inter_dim + n] = f32_to_bf16(silu_f32(ag) * au);\n\
                              }}\n\
-                             memoryBarrierShared(); barrier();\n\
-                         }}\n\
-                         if (n < pc.inter_dim) {{\n\
-                             {clamp_stmt}expert_hidden[ts * pc.inter_dim + n] = f32_to_bf16(silu_f32(ag) * au);\n\
-                         }}\n\
-                     }}"
-                );
-            }
-            MoeWeightEnc::AbsVq4096 => {
-                let clamp_stmt = if spec.activation == MoeActivation::ClampedSwiGlu {
-                    "if (pc.swiglu_limit > 0.0) { ag = min(ag, pc.swiglu_limit); au = clamp(au, -pc.swiglu_limit, pc.swiglu_limit); }\n                         "
-                } else {
-                    ""
-                };
-                let _ = writeln!(
-                    out,
-                    "shared float s_rot[256];\n\
-                     void main() {{\n\
-                         uint tid = gl_LocalInvocationID.x;\n\
-                         uint n = gl_GlobalInvocationID.x;\n\
-                         uint s = gl_WorkGroupID.y;\n\
-                         uint t = gl_WorkGroupID.z;\n\
-                         if (s >= pc.topk || t >= pc.num_tokens) return;\n\
-                         uint ts = t * pc.topk + s;\n\
-                         uint e = topk_ids[ts];\n\
-                         uint n_chunks = pc.hidden_dim >> 8u;\n\
-                         uint row_bytes = n_chunks * 80u;\n\
-                         uint row_scales = pc.hidden_dim >> pc.group_shift;\n\
-                         uint erow = e * pc.inter_dim + min(n, pc.inter_dim - 1u);\n\
-                         float ag = 0.0, au = 0.0;\n\
-                         for (uint ch = 0u; ch < n_chunks; ++ch) {{\n\
-                             uint c0 = ch << 8u;\n\
-                             s_rot[tid] = bf16_to_f32(x[t * pc.hidden_dim + c0 + tid]);\n\
-                             s_rot[tid + 128u] = bf16_to_f32(x[t * pc.hidden_dim + c0 + tid + 128u]);\n\
-                             memoryBarrierShared(); barrier();\n\
-                             for (uint st = 1u; st < 256u; st <<= 1u) {{\n\
-                                 uint grp = tid / st;\n\
-                                 uint off = tid - grp * st;\n\
-                                 uint i0 = grp * (st << 1u) + off;\n\
-                                 uint i1 = i0 + st;\n\
-                                 float a = s_rot[i0], b = s_rot[i1];\n\
-                                 s_rot[i0] = a + b;\n\
-                                 s_rot[i1] = a - b;\n\
-                                 memoryBarrierShared(); barrier();\n\
+                         }}"
+                    );
+                }
+                MoeWeightEnc::Bf16 => {
+                    let _ = writeln!(
+                        out,
+                        "void main() {{\n\
+                             uint n = gl_GlobalInvocationID.x;\n\
+                             uint s = gl_WorkGroupID.y;\n\
+                             uint t = gl_WorkGroupID.z;\n\
+                             if (n >= pc.inter_dim || s >= pc.topk || t >= pc.num_tokens) return;\n\
+                             uint ts = t * pc.topk + s;\n\
+                             uint e = topk_ids[ts];\n\
+                             uint erow = e * pc.inter_dim + n;\n\
+                             float ag = 0.0, au = 0.0;\n\
+                             for (uint kk = 0u; kk < pc.hidden_dim; ++kk) {{\n\
+                                 float xv = bf16_to_f32(x[t * pc.hidden_dim + kk]);\n\
+                                 ag = fma(xv, bf16_to_f32(w_gate[erow * pc.hidden_dim + kk]), ag);\n\
+                                 au = fma(xv, bf16_to_f32(w_up[erow * pc.hidden_dim + kk]), au);\n\
                              }}\n\
-                             if (n < pc.inter_dim) {{\n\
-                                 uint q_base = erow * row_bytes + ch * 80u;\n\
-                                 for (uint ln = 0u; ln < 32u; ++ln) {{\n\
-                                     uint pair_off = (ln >> 1u) * 3u;\n\
-                                     uint gidx = ((ln & 1u) != 0u)\n\
-                                         ? ((uint(w_gate_q[q_base + pair_off + 1u]) >> 4u) | (uint(w_gate_q[q_base + pair_off + 2u]) << 4u))\n\
-                                         : (uint(w_gate_q[q_base + pair_off]) | ((uint(w_gate_q[q_base + pair_off + 1u]) & 0xFu) << 8u));\n\
-                                     uint gsgn = uint(w_gate_q[q_base + 48u + ln]);\n\
-                                     uint uidx = ((ln & 1u) != 0u)\n\
-                                         ? ((uint(w_up_q[q_base + pair_off + 1u]) >> 4u) | (uint(w_up_q[q_base + pair_off + 2u]) << 4u))\n\
-                                         : (uint(w_up_q[q_base + pair_off]) | ((uint(w_up_q[q_base + pair_off + 1u]) & 0xFu) << 8u));\n\
-                                     uint usgn = uint(w_up_q[q_base + 48u + ln]);\n\
-                                     uint s_idx = erow * row_scales + ((c0 + ln * 8u) >> pc.group_shift);\n\
-                                     float gsc = unpackHalf2x16(uint(w_gate_s[s_idx])).x * 0.015625;\n\
-                                     float usc = unpackHalf2x16(uint(w_up_s[s_idx])).x * 0.015625;\n\
-                                     float sg = 0.0, su = 0.0;\n\
-                                     for (uint j = 0u; j < 8u; ++j) {{\n\
-                                         float xv = s_rot[ln * 8u + j] * 0.0625;\n\
-                                         float gc = float(uint(cb_u8[gidx * 8u + j]));\n\
-                                         float uc = float(uint(cb_u8[uidx * 8u + j]));\n\
-                                         sg = fma((((gsgn >> j) & 1u) != 0u ? -gc : gc), xv, sg);\n\
-                                         su = fma((((usgn >> j) & 1u) != 0u ? -uc : uc), xv, su);\n\
-                                     }}\n\
-                                     ag = fma(sg, gsc, ag);\n\
-                                     au = fma(su, usc, au);\n\
-                                 }}\n\
-                             }}\n\
-                             memoryBarrierShared(); barrier();\n\
-                         }}\n\
-                         if (n < pc.inter_dim) {{\n\
-                             {clamp_stmt}expert_hidden[ts * pc.inter_dim + n] = f32_to_bf16(silu_f32(ag) * au);\n\
-                         }}\n\
-                     }}"
-                );
+                             expert_hidden[ts * pc.inter_dim + n] = f32_to_bf16(silu_f32(ag) * au);\n\
+                         }}"
+                    );
+                }
+                _ => {
+                    let _ = writeln!(out, "void main() {{}}");
+                }
             }
-            MoeWeightEnc::AbsVq8d256 | MoeWeightEnc::AbsVq8d16 => {
-                let is_8d16 = spec.weight_enc == MoeWeightEnc::AbsVq8d16;
-                let (ch_bytes, extract_gu) = if is_8d16 {
-                    (
-                        48u32,
-                        "uint gnb = uint(w_gate_q[q_base + (ln >> 1u)]);\n\
-                                     uint gidx = ((ln & 1u) != 0u) ? (gnb >> 4u) : (gnb & 0xFu);\n\
-                                     uint gsgn = uint(w_gate_q[q_base + 16u + ln]);\n\
-                                     uint unb = uint(w_up_q[q_base + (ln >> 1u)]);\n\
-                                     uint uidx = ((ln & 1u) != 0u) ? (unb >> 4u) : (unb & 0xFu);\n\
-                                     uint usgn = uint(w_up_q[q_base + 16u + ln]);",
-                    )
-                } else {
-                    (
-                        64u32,
-                        "uint gidx = uint(w_gate_q[q_base + ln * 2u]);\n\
-                                     uint gsgn = uint(w_gate_q[q_base + ln * 2u + 1u]);\n\
-                                     uint uidx = uint(w_up_q[q_base + ln * 2u]);\n\
-                                     uint usgn = uint(w_up_q[q_base + ln * 2u + 1u]);",
-                    )
-                };
-                let clamp_stmt = if spec.activation == MoeActivation::ClampedSwiGlu {
-                    "if (pc.swiglu_limit > 0.0) { ag = min(ag, pc.swiglu_limit); au = clamp(au, -pc.swiglu_limit, pc.swiglu_limit); }\n                         "
-                } else {
-                    ""
-                };
-                let _ = writeln!(
-                    out,
-                    "shared float s_rot[256];\n\
-                     void main() {{\n\
-                         uint tid = gl_LocalInvocationID.x;\n\
-                         uint n = gl_GlobalInvocationID.x;\n\
-                         uint s = gl_WorkGroupID.y;\n\
-                         uint t = gl_WorkGroupID.z;\n\
-                         if (s >= pc.topk || t >= pc.num_tokens) return;\n\
-                         uint ts = t * pc.topk + s;\n\
-                         uint e = topk_ids[ts];\n\
-                         uint n_chunks = pc.hidden_dim >> 8u;\n\
-                         uint row_bytes = n_chunks * {ch_bytes}u;\n\
-                         uint row_scales = pc.hidden_dim >> pc.group_shift;\n\
-                         uint erow = e * pc.inter_dim + min(n, pc.inter_dim - 1u);\n\
-                         float ag = 0.0, au = 0.0;\n\
-                         for (uint ch = 0u; ch < n_chunks; ++ch) {{\n\
-                             uint c0 = ch << 8u;\n\
-                             s_rot[tid] = bf16_to_f32(x[t * pc.hidden_dim + c0 + tid]);\n\
-                             s_rot[tid + 128u] = bf16_to_f32(x[t * pc.hidden_dim + c0 + tid + 128u]);\n\
-                             memoryBarrierShared(); barrier();\n\
-                             for (uint st = 1u; st < 256u; st <<= 1u) {{\n\
-                                 uint grp = tid / st;\n\
-                                 uint off = tid - grp * st;\n\
-                                 uint i0 = grp * (st << 1u) + off;\n\
-                                 uint i1 = i0 + st;\n\
-                                 float a = s_rot[i0], b = s_rot[i1];\n\
-                                 s_rot[i0] = a + b;\n\
-                                 s_rot[i1] = a - b;\n\
-                                 memoryBarrierShared(); barrier();\n\
-                             }}\n\
-                             if (n < pc.inter_dim) {{\n\
-                                 uint q_base = erow * row_bytes + ch * {ch_bytes}u;\n\
-                                 for (uint ln = 0u; ln < 32u; ++ln) {{\n\
-                                     {extract_gu}\n\
-                                     uint s_idx = erow * row_scales + ((c0 + ln * 8u) >> pc.group_shift);\n\
-                                     float gsc = unpackHalf2x16(uint(w_gate_s[s_idx])).x * 0.015625;\n\
-                                     float usc = unpackHalf2x16(uint(w_up_s[s_idx])).x * 0.015625;\n\
-                                     float sg = 0.0, su = 0.0;\n\
-                                     for (uint j = 0u; j < 8u; ++j) {{\n\
-                                         float xv = s_rot[ln * 8u + j] * 0.0625;\n\
-                                         float gc = float(uint(cb_u8[gidx * 8u + j]));\n\
-                                         float uc = float(uint(cb_u8[uidx * 8u + j]));\n\
-                                         sg = fma((((gsgn >> j) & 1u) != 0u ? -gc : gc), xv, sg);\n\
-                                         su = fma((((usgn >> j) & 1u) != 0u ? -uc : uc), xv, su);\n\
-                                     }}\n\
-                                     ag = fma(sg, gsc, ag);\n\
-                                     au = fma(su, usc, au);\n\
-                                 }}\n\
-                             }}\n\
-                             memoryBarrierShared(); barrier();\n\
-                         }}\n\
-                         if (n < pc.inter_dim) {{\n\
-                             {clamp_stmt}expert_hidden[ts * pc.inter_dim + n] = f32_to_bf16(silu_f32(ag) * au);\n\
-                         }}\n\
-                     }}"
-                );
-            }
-            MoeWeightEnc::Bf16 => {
-                let _ = writeln!(
-                    out,
-                    "void main() {{\n\
-                         uint n = gl_GlobalInvocationID.x;\n\
-                         uint s = gl_WorkGroupID.y;\n\
-                         uint t = gl_WorkGroupID.z;\n\
-                         if (n >= pc.inter_dim || s >= pc.topk || t >= pc.num_tokens) return;\n\
-                         uint ts = t * pc.topk + s;\n\
-                         uint e = topk_ids[ts];\n\
-                         uint erow = e * pc.inter_dim + n;\n\
-                         float ag = 0.0, au = 0.0;\n\
-                         for (uint kk = 0u; kk < pc.hidden_dim; ++kk) {{\n\
-                             float xv = bf16_to_f32(x[t * pc.hidden_dim + kk]);\n\
-                             ag = fma(xv, bf16_to_f32(w_gate[erow * pc.hidden_dim + kk]), ag);\n\
-                             au = fma(xv, bf16_to_f32(w_up[erow * pc.hidden_dim + kk]), au);\n\
-                         }}\n\
-                         expert_hidden[ts * pc.inter_dim + n] = f32_to_bf16(silu_f32(ag) * au);\n\
-                     }}"
-                );
-            }
-            _ => {
-                let _ = writeln!(out, "void main() {{}}");
-            }
-        },
+        }
         MoeOp::ExpertDownCombine if spec.batch_mode == MoeBatchMode::Csr => {
             emit_vk_moe_w2_combine_csr(out, spec);
         }
         MoeOp::ExpertDownCombine => match spec.weight_enc {
-            MoeWeightEnc::Nvfp4 => {
-                let _ = writeln!(
-                    out,
-                    "void main() {{\n\
-                         uint d = gl_GlobalInvocationID.x;\n\
-                         uint t = gl_WorkGroupID.y;\n\
-                         if (d >= pc.latent_dim || t >= pc.num_tokens) return;\n\
-                         uint row_q = pc.hidden_dim >> 1u;\n\
-                         uint row_s = pc.hidden_dim >> 4u;\n\
-                         float tot = 0.0;\n\
-                         for (uint s = 0u; s < pc.topk; ++s) {{\n\
-                             uint ts = t * pc.topk + s;\n\
-                             uint e = topk_ids[ts];\n\
-                             float wt = topk_weights[ts] * pc.global_scale;\n\
-                             uint erow = e * pc.latent_dim + d;\n\
-                             float acc = 0.0;\n\
-                             for (uint b = 0u; b < row_s; ++b) {{\n\
-                                 float sc = e4m3_to_f32(uint(w2_s[erow * row_s + b]));\n\
-                                 float bsum = 0.0;\n\
-                                 for (uint j = 0u; j < 8u; ++j) {{\n\
-                                     uint pk = uint(w2_q[erow * row_q + b * 8u + j]);\n\
-                                     bsum = fma(E2M1_LUT[pk & 0xFu], bf16_to_f32(expert_hidden[ts * pc.hidden_dim + b * 16u + 2u * j]), bsum);\n\
-                                     bsum = fma(E2M1_LUT[(pk >> 4u) & 0xFu], bf16_to_f32(expert_hidden[ts * pc.hidden_dim + b * 16u + 2u * j + 1u]), bsum);\n\
-                                 }}\n\
-                                 acc = fma(sc, bsum, acc);\n\
-                             }}\n\
-                             tot = fma(wt, acc, tot);\n\
-                         }}\n\
-                         latent_out[t * pc.latent_dim + d] = f32_to_bf16(tot);\n\
-                     }}"
-                );
-            }
-            MoeWeightEnc::Mxfp4 => {
-                let _ = writeln!(
-                    out,
-                    "void main() {{\n\
-                         uint d = gl_GlobalInvocationID.x;\n\
-                         uint t = gl_WorkGroupID.y;\n\
-                         if (d >= pc.latent_dim || t >= pc.num_tokens) return;\n\
-                         uint row_q = pc.hidden_dim >> 1u;\n\
-                         uint row_s = pc.hidden_dim >> 5u;\n\
-                         float tot = 0.0;\n\
-                         for (uint s = 0u; s < pc.topk; ++s) {{\n\
-                             uint ts = t * pc.topk + s;\n\
-                             uint e = topk_ids[ts];\n\
-                             float wt = topk_weights[ts];\n\
-                             uint erow = e * pc.latent_dim + d;\n\
-                             float acc = 0.0;\n\
-                             for (uint b = 0u; b < row_s; ++b) {{\n\
-                                 float sc = ue8m0_to_f32(uint(w2_s[erow * row_s + b]));\n\
-                                 float bsum = 0.0;\n\
-                                 for (uint j = 0u; j < 16u; ++j) {{\n\
-                                     uint pk = uint(w2_q[erow * row_q + b * 16u + j]);\n\
-                                     bsum = fma(E2M1_LUT[pk & 0xFu], bf16_to_f32(expert_hidden[ts * pc.hidden_dim + b * 32u + 2u * j]), bsum);\n\
-                                     bsum = fma(E2M1_LUT[(pk >> 4u) & 0xFu], bf16_to_f32(expert_hidden[ts * pc.hidden_dim + b * 32u + 2u * j + 1u]), bsum);\n\
-                                 }}\n\
-                                 acc = fma(sc, bsum, acc);\n\
-                             }}\n\
-                             tot = fma(wt, acc, tot);\n\
-                         }}\n\
-                         latent_out[t * pc.latent_dim + d] = f32_to_bf16(tot);\n\
-                     }}"
-                );
-            }
-            MoeWeightEnc::Nvfp4Pe => {
-                let _ = writeln!(
-                    out,
-                    "void main() {{\n\
-                         uint d = gl_GlobalInvocationID.x;\n\
-                         uint t = gl_WorkGroupID.y;\n\
-                         if (d >= pc.latent_dim || t >= pc.num_tokens) return;\n\
-                         uint row_q = pc.hidden_dim >> 1u;\n\
-                         uint row_s = pc.hidden_dim >> 4u;\n\
-                         float tot = 0.0;\n\
-                         for (uint s = 0u; s < pc.topk; ++s) {{\n\
-                             uint ts = t * pc.topk + s;\n\
-                             uint e = topk_ids[ts];\n\
-                             float wt = topk_weights[ts] * w_gs2[e];\n\
-                             uint erow = e * pc.latent_dim + d;\n\
-                             float acc = 0.0;\n\
-                             for (uint b = 0u; b < row_s; ++b) {{\n\
-                                 float sc = e4m3_to_f32(uint(w2_s[erow * row_s + b]));\n\
-                                 float bsum = 0.0;\n\
-                                 for (uint j = 0u; j < 8u; ++j) {{\n\
-                                     uint pk = uint(w2_q[erow * row_q + b * 8u + j]);\n\
-                                     bsum = fma(E2M1_LUT[pk & 0xFu], bf16_to_f32(expert_hidden[ts * pc.hidden_dim + b * 16u + 2u * j]), bsum);\n\
-                                     bsum = fma(E2M1_LUT[(pk >> 4u) & 0xFu], bf16_to_f32(expert_hidden[ts * pc.hidden_dim + b * 16u + 2u * j + 1u]), bsum);\n\
-                                 }}\n\
-                                 acc = fma(sc, bsum, acc);\n\
-                             }}\n\
-                             tot = fma(wt, acc, tot);\n\
-                         }}\n\
-                         latent_out[t * pc.latent_dim + d] = f32_to_bf16(tot);\n\
-                     }}"
-                );
-            }
-            MoeWeightEnc::AbsVq4d256 => {
-                let _ = writeln!(
-                    out,
-                    "shared float s_rot[256];\n\
-                     void main() {{\n\
-                         uint tid = gl_LocalInvocationID.x;\n\
-                         uint d = gl_GlobalInvocationID.x;\n\
-                         uint t = gl_WorkGroupID.y;\n\
-                         if (t >= pc.num_tokens) return;\n\
-                         uint n_chunks = pc.hidden_dim >> 8u;\n\
-                         uint row_bytes = n_chunks * 96u;\n\
-                         uint row_scales = pc.hidden_dim >> pc.group_shift;\n\
-                         float tot = 0.0;\n\
-                         for (uint s = 0u; s < pc.topk; ++s) {{\n\
-                             uint ts = t * pc.topk + s;\n\
-                             uint e = topk_ids[ts];\n\
-                             float wt = topk_weights[ts];\n\
-                             uint erow = e * pc.latent_dim + min(d, pc.latent_dim - 1u);\n\
-                             float acc = 0.0;\n\
-                             for (uint ch = 0u; ch < n_chunks; ++ch) {{\n\
-                                 uint c0 = ch << 8u;\n\
-                                 s_rot[tid] = bf16_to_f32(expert_hidden[ts * pc.hidden_dim + c0 + tid]);\n\
-                                 s_rot[tid + 128u] = bf16_to_f32(expert_hidden[ts * pc.hidden_dim + c0 + tid + 128u]);\n\
-                                 memoryBarrierShared(); barrier();\n\
-                                 for (uint st = 1u; st < 256u; st <<= 1u) {{\n\
-                                     uint grp = tid / st;\n\
-                                     uint off = tid - grp * st;\n\
-                                     uint i0 = grp * (st << 1u) + off;\n\
-                                     uint i1 = i0 + st;\n\
-                                     float a = s_rot[i0], b = s_rot[i1];\n\
-                                     s_rot[i0] = a + b;\n\
-                                     s_rot[i1] = a - b;\n\
-                                     memoryBarrierShared(); barrier();\n\
-                                 }}\n\
-                                 if (d < pc.latent_dim) {{\n\
-                                     uint q_base = erow * row_bytes + ch * 96u;\n\
-                                     for (uint ln = 0u; ln < 32u; ++ln) {{\n\
-                                         uint s_idx = erow * row_scales + ((c0 + ln * 8u) >> pc.group_shift);\n\
-                                         float sc = unpackHalf2x16(uint(w2_s[s_idx])).x * 0.015625;\n\
-                                         uint i0 = uint(w2_q[q_base + ln * 2u]);\n\
-                                         uint i1 = uint(w2_q[q_base + ln * 2u + 1u]);\n\
-                                         uint sgn = uint(w2_q[q_base + 64u + ln]);\n\
-                                         float sub = 0.0;\n\
-                                         for (uint j = 0u; j < 4u; ++j) {{\n\
-                                             float xv0 = s_rot[ln * 8u + j] * 0.0625;\n\
-                                             float xv1 = s_rot[ln * 8u + 4u + j] * 0.0625;\n\
-                                             float c0v = float(uint(cb_u8[i0 * 4u + j]));\n\
-                                             float c1v = float(uint(cb_u8[i1 * 4u + j]));\n\
-                                             sub = fma((((sgn >> j) & 1u) != 0u ? -c0v : c0v), xv0, sub);\n\
-                                             sub = fma((((sgn >> (j + 4u)) & 1u) != 0u ? -c1v : c1v), xv1, sub);\n\
-                                         }}\n\
-                                         acc = fma(sub, sc, acc);\n\
-                                     }}\n\
-                                 }}\n\
-                                 memoryBarrierShared(); barrier();\n\
-                             }}\n\
-                             tot = fma(wt, acc, tot);\n\
-                         }}\n\
-                         if (d < pc.latent_dim) {{\n\
-                             latent_out[t * pc.latent_dim + d] = f32_to_bf16(tot);\n\
-                         }}\n\
-                     }}"
-                );
-            }
-            MoeWeightEnc::AbsVq4096 => {
-                let _ = writeln!(
-                    out,
-                    "shared float s_rot[256];\n\
-                     void main() {{\n\
-                         uint tid = gl_LocalInvocationID.x;\n\
-                         uint d = gl_GlobalInvocationID.x;\n\
-                         uint t = gl_WorkGroupID.y;\n\
-                         if (t >= pc.num_tokens) return;\n\
-                         uint n_chunks = pc.hidden_dim >> 8u;\n\
-                         uint row_bytes = n_chunks * 80u;\n\
-                         uint row_scales = pc.hidden_dim >> pc.group_shift;\n\
-                         float tot = 0.0;\n\
-                         for (uint s = 0u; s < pc.topk; ++s) {{\n\
-                             uint ts = t * pc.topk + s;\n\
-                             uint e = topk_ids[ts];\n\
-                             float wt = topk_weights[ts];\n\
-                             uint erow = e * pc.latent_dim + min(d, pc.latent_dim - 1u);\n\
-                             float acc = 0.0;\n\
-                             for (uint ch = 0u; ch < n_chunks; ++ch) {{\n\
-                                 uint c0 = ch << 8u;\n\
-                                 s_rot[tid] = bf16_to_f32(expert_hidden[ts * pc.hidden_dim + c0 + tid]);\n\
-                                 s_rot[tid + 128u] = bf16_to_f32(expert_hidden[ts * pc.hidden_dim + c0 + tid + 128u]);\n\
-                                 memoryBarrierShared(); barrier();\n\
-                                 for (uint st = 1u; st < 256u; st <<= 1u) {{\n\
-                                     uint grp = tid / st;\n\
-                                     uint off = tid - grp * st;\n\
-                                     uint i0 = grp * (st << 1u) + off;\n\
-                                     uint i1 = i0 + st;\n\
-                                     float a = s_rot[i0], b = s_rot[i1];\n\
-                                     s_rot[i0] = a + b;\n\
-                                     s_rot[i1] = a - b;\n\
-                                     memoryBarrierShared(); barrier();\n\
-                                 }}\n\
-                                 if (d < pc.latent_dim) {{\n\
-                                     uint q_base = erow * row_bytes + ch * 80u;\n\
-                                     for (uint ln = 0u; ln < 32u; ++ln) {{\n\
-                                         uint pair_off = (ln >> 1u) * 3u;\n\
-                                         uint idx = ((ln & 1u) != 0u)\n\
-                                             ? ((uint(w2_q[q_base + pair_off + 1u]) >> 4u) | (uint(w2_q[q_base + pair_off + 2u]) << 4u))\n\
-                                             : (uint(w2_q[q_base + pair_off]) | ((uint(w2_q[q_base + pair_off + 1u]) & 0xFu) << 8u));\n\
-                                         uint sgn = uint(w2_q[q_base + 48u + ln]);\n\
-                                         uint s_idx = erow * row_scales + ((c0 + ln * 8u) >> pc.group_shift);\n\
-                                         float sc = unpackHalf2x16(uint(w2_s[s_idx])).x * 0.015625;\n\
-                                         float sub = 0.0;\n\
-                                         for (uint j = 0u; j < 8u; ++j) {{\n\
-                                             float xv = s_rot[ln * 8u + j] * 0.0625;\n\
-                                             float cv = float(uint(cb_u8[idx * 8u + j]));\n\
-                                             sub = fma((((sgn >> j) & 1u) != 0u ? -cv : cv), xv, sub);\n\
-                                         }}\n\
-                                         acc = fma(sub, sc, acc);\n\
-                                     }}\n\
-                                 }}\n\
-                                 memoryBarrierShared(); barrier();\n\
-                             }}\n\
-                             tot = fma(wt, acc, tot);\n\
-                         }}\n\
-                         if (d < pc.latent_dim) {{\n\
-                             latent_out[t * pc.latent_dim + d] = f32_to_bf16(tot);\n\
-                         }}\n\
-                     }}"
-                );
-            }
-            MoeWeightEnc::AbsVq8d256 | MoeWeightEnc::AbsVq8d16 => {
-                let is_8d16 = spec.weight_enc == MoeWeightEnc::AbsVq8d16;
-                let (ch_bytes, extract_q) = if is_8d16 {
-                    (
-                        48u32,
-                        "uint nb = uint(w2_q[q_base + (ln >> 1u)]);\n\
-                                         uint idx = ((ln & 1u) != 0u) ? (nb >> 4u) : (nb & 0xFu);\n\
-                                         uint sgn = uint(w2_q[q_base + 16u + ln]);",
-                    )
+            MoeWeightEnc::Nvfp4 | MoeWeightEnc::Nvfp4Pe | MoeWeightEnc::Mxfp4 => {
+                let is_mx = spec.weight_enc == MoeWeightEnc::Mxfp4;
+                let (blk_shift, sc_fn, j_end, blk_elems, blk_bytes) = if is_mx {
+                    (5u32, "ue8m0_to_f32", 16u32, 32u32, 16u32)
                 } else {
-                    (
-                        64u32,
-                        "uint idx = uint(w2_q[q_base + ln * 2u]);\n\
-                                         uint sgn = uint(w2_q[q_base + ln * 2u + 1u]);",
-                    )
+                    (4u32, "e4m3_to_f32", 8u32, 16u32, 8u32)
                 };
+                let wt_mul = match spec.weight_enc {
+                    MoeWeightEnc::Nvfp4 => " * pc.global_scale",
+                    MoeWeightEnc::Nvfp4Pe => " * w_gs2[e]",
+                    _ => "",
+                };
+                let _ = writeln!(
+                    out,
+                    "void main() {{\n\
+                         uint d = gl_GlobalInvocationID.x;\n\
+                         uint t = gl_WorkGroupID.y;\n\
+                         if (d >= pc.latent_dim || t >= pc.num_tokens) return;\n\
+                         uint row_q = pc.hidden_dim >> 1u;\n\
+                         uint row_s = pc.hidden_dim >> {blk_shift}u;\n\
+                         float tot = 0.0;\n\
+                         for (uint s = 0u; s < pc.topk; ++s) {{\n\
+                             uint ts = t * pc.topk + s;\n\
+                             uint e = topk_ids[ts];\n\
+                             float wt = topk_weights[ts]{wt_mul};\n\
+                             uint erow = e * pc.latent_dim + d;\n\
+                             float acc = 0.0;\n\
+                             for (uint b = 0u; b < row_s; ++b) {{\n\
+                                 float sc = {sc_fn}(uint(w2_s[erow * row_s + b]));\n\
+                                 float bsum = 0.0;\n\
+                                 for (uint j = 0u; j < {j_end}u; ++j) {{\n\
+                                     uint pk = uint(w2_q[erow * row_q + b * {blk_bytes}u + j]);\n\
+                                     bsum = fma(E2M1_LUT[pk & 0xFu], bf16_to_f32(expert_hidden[ts * pc.hidden_dim + b * {blk_elems}u + 2u * j]), bsum);\n\
+                                     bsum = fma(E2M1_LUT[(pk >> 4u) & 0xFu], bf16_to_f32(expert_hidden[ts * pc.hidden_dim + b * {blk_elems}u + 2u * j + 1u]), bsum);\n\
+                                 }}\n\
+                                 acc = fma(sc, bsum, acc);\n\
+                             }}\n\
+                             tot = fma(wt, acc, tot);\n\
+                         }}\n\
+                         latent_out[t * pc.latent_dim + d] = f32_to_bf16(tot);\n\
+                     }}"
+                );
+            }
+            enc if enc.is_absvq() && enc != MoeWeightEnc::AbsVq256 => {
+                let q = enc.quant_decode_spec().expect("absvq decode spec");
+                let ch_bytes = q.chunk_bytes;
+                let lane_body = vk_absvq_w2_lane_body(q, "ln", "0.0625");
                 let _ = writeln!(
                     out,
                     "shared float s_rot[256];\n\
@@ -3487,29 +3024,11 @@ pub(crate) fn emit_moe_desc_vulkan(out: &mut String, spec: &MoeSpec) -> [u32; 3]
                                  s_rot[tid] = bf16_to_f32(expert_hidden[ts * pc.hidden_dim + c0 + tid]);\n\
                                  s_rot[tid + 128u] = bf16_to_f32(expert_hidden[ts * pc.hidden_dim + c0 + tid + 128u]);\n\
                                  memoryBarrierShared(); barrier();\n\
-                                 for (uint st = 1u; st < 256u; st <<= 1u) {{\n\
-                                     uint grp = tid / st;\n\
-                                     uint off = tid - grp * st;\n\
-                                     uint i0 = grp * (st << 1u) + off;\n\
-                                     uint i1 = i0 + st;\n\
-                                     float a = s_rot[i0], b = s_rot[i1];\n\
-                                     s_rot[i0] = a + b;\n\
-                                     s_rot[i1] = a - b;\n\
-                                     memoryBarrierShared(); barrier();\n\
-                                 }}\n\
+                                 {VK_SMEM_FWHT256_LOOP}\n\
                                  if (d < pc.latent_dim) {{\n\
                                      uint q_base = erow * row_bytes + ch * {ch_bytes}u;\n\
                                      for (uint ln = 0u; ln < 32u; ++ln) {{\n\
-                                         {extract_q}\n\
-                                         uint s_idx = erow * row_scales + ((c0 + ln * 8u) >> pc.group_shift);\n\
-                                         float sc = unpackHalf2x16(uint(w2_s[s_idx])).x * 0.015625;\n\
-                                         float sub = 0.0;\n\
-                                         for (uint j = 0u; j < 8u; ++j) {{\n\
-                                             float xv = s_rot[ln * 8u + j] * 0.0625;\n\
-                                             float cv = float(uint(cb_u8[idx * 8u + j]));\n\
-                                             sub = fma((((sgn >> j) & 1u) != 0u ? -cv : cv), xv, sub);\n\
-                                         }}\n\
-                                         acc = fma(sub, sc, acc);\n\
+                                         {lane_body}\n\
                                      }}\n\
                                  }}\n\
                                  memoryBarrierShared(); barrier();\n\
@@ -3642,301 +3161,84 @@ fn emit_vk_moe_gate_up_csr(out: &mut String, spec: &MoeSpec) {
         ""
     };
     match spec.weight_enc {
-        MoeWeightEnc::Nvfp4Pe => {
-            let _ = writeln!(
-                out,
-                "shared float s_ag[128];\n\
-                 shared float s_au[128];\n\
-                 void main() {{\n\
-                     uint tid = gl_LocalInvocationID.x;\n\
-                     uint grp = tid >> 5u;\n\
-                     uint lane = tid & 31u;\n\
-                     uint out_n = gl_WorkGroupID.x * 4u + grp;\n\
-                     uint u = gl_WorkGroupID.y;\n\
-                     if (u >= num_unique_out[0] || pc.num_tokens == 0u || pc.topk == 0u) return;\n\
-                     uint e = unique_expert_ids[u];\n\
-                     uint start = csr_offsets[u];\n\
-                     uint end = csr_offsets[u + 1u];\n\
-                     uint row_q = pc.hidden_dim >> 1u;\n\
-                     uint row_s = pc.hidden_dim >> 4u;\n\
-                     uint erow = e * pc.inter_dim + min(out_n, pc.inter_dim - 1u);\n\
-                     for (uint p = start; p < end; ++p) {{\n\
-                         uint ts = sorted_tok_slot[p];\n\
-                         uint tok = ts / pc.topk;\n\
-                         float ag = 0.0, au = 0.0;\n\
-                         if (out_n < pc.inter_dim) {{\n\
-                             for (uint b = lane; b < row_s; b += 32u) {{\n\
-                                 float scg = e4m3_to_f32(uint(w_gate_s[erow * row_s + b]));\n\
-                                 float scu = e4m3_to_f32(uint(w_up_s[erow * row_s + b]));\n\
-                                 float bg = 0.0, bu = 0.0;\n\
-                                 for (uint j = 0u; j < 8u; ++j) {{\n\
-                                     float xv0 = bf16_to_f32(x[tok * pc.hidden_dim + b * 16u + 2u * j]);\n\
-                                     float xv1 = bf16_to_f32(x[tok * pc.hidden_dim + b * 16u + 2u * j + 1u]);\n\
-                                     uint pkg = uint(w_gate_q[erow * row_q + b * 8u + j]);\n\
-                                     uint pku = uint(w_up_q[erow * row_q + b * 8u + j]);\n\
-                                     bg = fma(E2M1_LUT[pkg & 0xFu], xv0, bg);\n\
-                                     bg = fma(E2M1_LUT[(pkg >> 4u) & 0xFu], xv1, bg);\n\
-                                     bu = fma(E2M1_LUT[pku & 0xFu], xv0, bu);\n\
-                                     bu = fma(E2M1_LUT[(pku >> 4u) & 0xFu], xv1, bu);\n\
-                                 }}\n\
-                                 ag = fma(scg, bg, ag);\n\
-                                 au = fma(scu, bu, au);\n\
-                             }}\n\
-                         }}\n\
-                         s_ag[tid] = ag; s_au[tid] = au;\n\
-                         memoryBarrierShared(); barrier();\n\
-                         if (lane == 0u && out_n < pc.inter_dim) {{\n\
-                             float sg = 0.0, su = 0.0;\n\
-                             for (uint i = 0u; i < 32u; ++i) {{ sg += s_ag[grp * 32u + i]; su += s_au[grp * 32u + i]; }}\n\
-                             ag = sg * w_gate_gs2[e]; au = su * w_up_gs2[e];\n\
-                             {clamp_stmt}expert_hidden[ts * pc.inter_dim + out_n] = f32_to_bf16(silu_f32(ag) * au);\n\
-                         }}\n\
-                         memoryBarrierShared(); barrier();\n\
-                     }}\n\
-                 }}"
-            );
-        }
-        MoeWeightEnc::Mxfp4 => {
-            let _ = writeln!(
-                out,
-                "shared float s_ag[128];\n\
-                 shared float s_au[128];\n\
-                 void main() {{\n\
-                     uint tid = gl_LocalInvocationID.x;\n\
-                     uint grp = tid >> 5u;\n\
-                     uint lane = tid & 31u;\n\
-                     uint out_n = gl_WorkGroupID.x * 4u + grp;\n\
-                     uint u = gl_WorkGroupID.y;\n\
-                     if (u >= num_unique_out[0] || pc.num_tokens == 0u || pc.topk == 0u) return;\n\
-                     uint e = unique_expert_ids[u];\n\
-                     uint start = csr_offsets[u];\n\
-                     uint end = csr_offsets[u + 1u];\n\
-                     uint row_q = pc.hidden_dim >> 1u;\n\
-                     uint row_s = pc.hidden_dim >> 5u;\n\
-                     uint erow = e * pc.inter_dim + min(out_n, pc.inter_dim - 1u);\n\
-                     for (uint p = start; p < end; ++p) {{\n\
-                         uint ts = sorted_tok_slot[p];\n\
-                         uint tok = ts / pc.topk;\n\
-                         float ag = 0.0, au = 0.0;\n\
-                         if (out_n < pc.inter_dim) {{\n\
-                             for (uint b = lane; b < row_s; b += 32u) {{\n\
-                                 float scg = ue8m0_to_f32(uint(w_gate_s[erow * row_s + b]));\n\
-                                 float scu = ue8m0_to_f32(uint(w_up_s[erow * row_s + b]));\n\
-                                 float bg = 0.0, bu = 0.0;\n\
-                                 for (uint j = 0u; j < 16u; ++j) {{\n\
-                                     float xv0 = bf16_to_f32(x[tok * pc.hidden_dim + b * 32u + 2u * j]);\n\
-                                     float xv1 = bf16_to_f32(x[tok * pc.hidden_dim + b * 32u + 2u * j + 1u]);\n\
-                                     uint pkg = uint(w_gate_q[erow * row_q + b * 16u + j]);\n\
-                                     uint pku = uint(w_up_q[erow * row_q + b * 16u + j]);\n\
-                                     bg = fma(E2M1_LUT[pkg & 0xFu], xv0, bg);\n\
-                                     bg = fma(E2M1_LUT[(pkg >> 4u) & 0xFu], xv1, bg);\n\
-                                     bu = fma(E2M1_LUT[pku & 0xFu], xv0, bu);\n\
-                                     bu = fma(E2M1_LUT[(pku >> 4u) & 0xFu], xv1, bu);\n\
-                                 }}\n\
-                                 ag = fma(scg, bg, ag);\n\
-                                 au = fma(scu, bu, au);\n\
-                             }}\n\
-                         }}\n\
-                         s_ag[tid] = ag; s_au[tid] = au;\n\
-                         memoryBarrierShared(); barrier();\n\
-                         if (lane == 0u && out_n < pc.inter_dim) {{\n\
-                             float sg = 0.0, su = 0.0;\n\
-                             for (uint i = 0u; i < 32u; ++i) {{ sg += s_ag[grp * 32u + i]; su += s_au[grp * 32u + i]; }}\n\
-                             ag = sg; au = su;\n\
-                             {clamp_stmt}expert_hidden[ts * pc.inter_dim + out_n] = f32_to_bf16(silu_f32(ag) * au);\n\
-                         }}\n\
-                         memoryBarrierShared(); barrier();\n\
-                     }}\n\
-                 }}"
-            );
-        }
-        MoeWeightEnc::AbsVq4d256 => {
-            let _ = writeln!(
-                out,
-                "shared float s_rot[256];\n\
-                 shared float s_ag[128];\n\
-                 shared float s_au[128];\n\
-                 void main() {{\n\
-                     uint tid = gl_LocalInvocationID.x;\n\
-                     uint grp = tid >> 5u;\n\
-                     uint lane = tid & 31u;\n\
-                     uint out_n = gl_WorkGroupID.x * 4u + grp;\n\
-                     uint u = gl_WorkGroupID.y;\n\
-                     if (u >= num_unique_out[0] || pc.num_tokens == 0u || pc.topk == 0u) return;\n\
-                     uint e = unique_expert_ids[u];\n\
-                     uint start = csr_offsets[u];\n\
-                     uint end = csr_offsets[u + 1u];\n\
-                     uint n_chunks = pc.hidden_dim >> 8u;\n\
-                     uint row_bytes = n_chunks * 96u;\n\
-                     uint row_scales = pc.hidden_dim >> pc.group_shift;\n\
-                     uint erow = e * pc.inter_dim + min(out_n, pc.inter_dim - 1u);\n\
-                     for (uint p = start; p < end; ++p) {{\n\
-                         uint ts = sorted_tok_slot[p];\n\
-                         uint tok = ts / pc.topk;\n\
-                         float ag = 0.0, au = 0.0;\n\
-                         for (uint ch = 0u; ch < n_chunks; ++ch) {{\n\
-                             uint c0 = ch << 8u;\n\
-                             s_rot[tid] = bf16_to_f32(x[tok * pc.hidden_dim + c0 + tid]);\n\
-                             s_rot[tid + 128u] = bf16_to_f32(x[tok * pc.hidden_dim + c0 + tid + 128u]);\n\
-                             memoryBarrierShared(); barrier();\n\
-                             if (pc.pre_rotated == 0u) {{\n\
-                                 for (uint st = 1u; st < 256u; st <<= 1u) {{\n\
-                                     uint g = tid / st;\n\
-                                     uint off = tid - g * st;\n\
-                                     uint i0 = g * (st << 1u) + off;\n\
-                                     uint i1 = i0 + st;\n\
-                                     float a = s_rot[i0], b = s_rot[i1];\n\
-                                     s_rot[i0] = a + b;\n\
-                                     s_rot[i1] = a - b;\n\
-                                     memoryBarrierShared(); barrier();\n\
-                                 }}\n\
-                             }}\n\
-                             if (out_n < pc.inter_dim) {{\n\
-                                 uint q_base = erow * row_bytes + ch * 96u;\n\
-                                 uint s_idx = erow * row_scales + ((c0 + lane * 8u) >> pc.group_shift);\n\
-                                 float gsc = unpackHalf2x16(uint(w_gate_s[s_idx])).x * 0.015625;\n\
-                                 float usc = unpackHalf2x16(uint(w_up_s[s_idx])).x * 0.015625;\n\
-                                 uint gi0 = uint(w_gate_q[q_base + lane * 2u]);\n\
-                                 uint gi1 = uint(w_gate_q[q_base + lane * 2u + 1u]);\n\
-                                 uint gsgn = uint(w_gate_q[q_base + 64u + lane]);\n\
-                                 uint ui0 = uint(w_up_q[q_base + lane * 2u]);\n\
-                                 uint ui1 = uint(w_up_q[q_base + lane * 2u + 1u]);\n\
-                                 uint usgn = uint(w_up_q[q_base + 64u + lane]);\n\
-                                 float xmul = (pc.pre_rotated == 0u) ? 0.0625 : 1.0;\n\
-                                 float sg = 0.0, su = 0.0;\n\
-                                 for (uint j = 0u; j < 4u; ++j) {{\n\
-                                     float xv0 = s_rot[lane * 8u + j] * xmul;\n\
-                                     float xv1 = s_rot[lane * 8u + 4u + j] * xmul;\n\
-                                     float gc0 = float(uint(cb_u8[gi0 * 4u + j]));\n\
-                                     float gc1 = float(uint(cb_u8[gi1 * 4u + j]));\n\
-                                     float uc0 = float(uint(cb_u8[ui0 * 4u + j]));\n\
-                                     float uc1 = float(uint(cb_u8[ui1 * 4u + j]));\n\
-                                     sg = fma((((gsgn >> j) & 1u) != 0u ? -gc0 : gc0), xv0, sg);\n\
-                                     sg = fma((((gsgn >> (j + 4u)) & 1u) != 0u ? -gc1 : gc1), xv1, sg);\n\
-                                     su = fma((((usgn >> j) & 1u) != 0u ? -uc0 : uc0), xv0, su);\n\
-                                     su = fma((((usgn >> (j + 4u)) & 1u) != 0u ? -uc1 : uc1), xv1, su);\n\
-                                 }}\n\
-                                 ag = fma(sg, gsc, ag);\n\
-                                 au = fma(su, usc, au);\n\
-                             }}\n\
-                             memoryBarrierShared(); barrier();\n\
-                         }}\n\
-                         s_ag[tid] = ag; s_au[tid] = au;\n\
-                         memoryBarrierShared(); barrier();\n\
-                         if (lane == 0u && out_n < pc.inter_dim) {{\n\
-                             float sg = 0.0, su = 0.0;\n\
-                             for (uint i = 0u; i < 32u; ++i) {{ sg += s_ag[grp * 32u + i]; su += s_au[grp * 32u + i]; }}\n\
-                             ag = sg; au = su;\n\
-                             {clamp_stmt}expert_hidden[ts * pc.inter_dim + out_n] = f32_to_bf16(silu_f32(ag) * au);\n\
-                         }}\n\
-                         memoryBarrierShared(); barrier();\n\
-                     }}\n\
-                 }}"
-            );
-        }
-        MoeWeightEnc::AbsVq4096 => {
-            let _ = writeln!(
-                out,
-                "shared float s_rot[256];\n\
-                 shared float s_ag[128];\n\
-                 shared float s_au[128];\n\
-                 void main() {{\n\
-                     uint tid = gl_LocalInvocationID.x;\n\
-                     uint grp = tid >> 5u;\n\
-                     uint lane = tid & 31u;\n\
-                     uint out_n = gl_WorkGroupID.x * 4u + grp;\n\
-                     uint u = gl_WorkGroupID.y;\n\
-                     if (u >= num_unique_out[0] || pc.num_tokens == 0u || pc.topk == 0u) return;\n\
-                     uint e = unique_expert_ids[u];\n\
-                     uint start = csr_offsets[u];\n\
-                     uint end = csr_offsets[u + 1u];\n\
-                     uint n_chunks = pc.hidden_dim >> 8u;\n\
-                     uint row_bytes = n_chunks * 80u;\n\
-                     uint row_scales = pc.hidden_dim >> pc.group_shift;\n\
-                     uint erow = e * pc.inter_dim + min(out_n, pc.inter_dim - 1u);\n\
-                     uint pair_off = (lane >> 1u) * 3u;\n\
-                     for (uint p = start; p < end; ++p) {{\n\
-                         uint ts = sorted_tok_slot[p];\n\
-                         uint tok = ts / pc.topk;\n\
-                         float ag = 0.0, au = 0.0;\n\
-                         for (uint ch = 0u; ch < n_chunks; ++ch) {{\n\
-                             uint c0 = ch << 8u;\n\
-                             s_rot[tid] = bf16_to_f32(x[tok * pc.hidden_dim + c0 + tid]);\n\
-                             s_rot[tid + 128u] = bf16_to_f32(x[tok * pc.hidden_dim + c0 + tid + 128u]);\n\
-                             memoryBarrierShared(); barrier();\n\
-                             if (pc.pre_rotated == 0u) {{\n\
-                                 for (uint st = 1u; st < 256u; st <<= 1u) {{\n\
-                                     uint g = tid / st;\n\
-                                     uint off = tid - g * st;\n\
-                                     uint i0 = g * (st << 1u) + off;\n\
-                                     uint i1 = i0 + st;\n\
-                                     float a = s_rot[i0], b = s_rot[i1];\n\
-                                     s_rot[i0] = a + b;\n\
-                                     s_rot[i1] = a - b;\n\
-                                     memoryBarrierShared(); barrier();\n\
-                                 }}\n\
-                             }}\n\
-                             if (out_n < pc.inter_dim) {{\n\
-                                 uint q_base = erow * row_bytes + ch * 80u;\n\
-                                 uint gidx = ((lane & 1u) != 0u)\n\
-                                     ? ((uint(w_gate_q[q_base + pair_off + 1u]) >> 4u) | (uint(w_gate_q[q_base + pair_off + 2u]) << 4u))\n\
-                                     : (uint(w_gate_q[q_base + pair_off]) | ((uint(w_gate_q[q_base + pair_off + 1u]) & 0xFu) << 8u));\n\
-                                 uint gsgn = uint(w_gate_q[q_base + 48u + lane]);\n\
-                                 uint uidx = ((lane & 1u) != 0u)\n\
-                                     ? ((uint(w_up_q[q_base + pair_off + 1u]) >> 4u) | (uint(w_up_q[q_base + pair_off + 2u]) << 4u))\n\
-                                     : (uint(w_up_q[q_base + pair_off]) | ((uint(w_up_q[q_base + pair_off + 1u]) & 0xFu) << 8u));\n\
-                                 uint usgn = uint(w_up_q[q_base + 48u + lane]);\n\
-                                 uint s_idx = erow * row_scales + ((c0 + lane * 8u) >> pc.group_shift);\n\
-                                 float gsc = unpackHalf2x16(uint(w_gate_s[s_idx])).x * 0.015625;\n\
-                                 float usc = unpackHalf2x16(uint(w_up_s[s_idx])).x * 0.015625;\n\
-                                 float xmul = (pc.pre_rotated == 0u) ? 0.0625 : 1.0;\n\
-                                 float sg = 0.0, su = 0.0;\n\
-                                 for (uint j = 0u; j < 8u; ++j) {{\n\
-                                     float xv = s_rot[lane * 8u + j] * xmul;\n\
-                                     float gc = float(uint(cb_u8[gidx * 8u + j]));\n\
-                                     float uc = float(uint(cb_u8[uidx * 8u + j]));\n\
-                                     sg = fma((((gsgn >> j) & 1u) != 0u ? -gc : gc), xv, sg);\n\
-                                     su = fma((((usgn >> j) & 1u) != 0u ? -uc : uc), xv, su);\n\
-                                 }}\n\
-                                 ag = fma(sg, gsc, ag);\n\
-                                 au = fma(su, usc, au);\n\
-                             }}\n\
-                             memoryBarrierShared(); barrier();\n\
-                         }}\n\
-                         s_ag[tid] = ag; s_au[tid] = au;\n\
-                         memoryBarrierShared(); barrier();\n\
-                         if (lane == 0u && out_n < pc.inter_dim) {{\n\
-                             float sg = 0.0, su = 0.0;\n\
-                             for (uint i = 0u; i < 32u; ++i) {{ sg += s_ag[grp * 32u + i]; su += s_au[grp * 32u + i]; }}\n\
-                             ag = sg; au = su;\n\
-                             {clamp_stmt}expert_hidden[ts * pc.inter_dim + out_n] = f32_to_bf16(silu_f32(ag) * au);\n\
-                         }}\n\
-                         memoryBarrierShared(); barrier();\n\
-                     }}\n\
-                 }}"
-            );
-        }
-        MoeWeightEnc::AbsVq8d256 | MoeWeightEnc::AbsVq8d16 => {
-            let is_8d16 = spec.weight_enc == MoeWeightEnc::AbsVq8d16;
-            let (ch_bytes, extract_gu) = if is_8d16 {
+        MoeWeightEnc::Nvfp4Pe | MoeWeightEnc::Mxfp4 => {
+            let is_mx = spec.weight_enc == MoeWeightEnc::Mxfp4;
+            let (blk_shift, sc_fn, j_end, blk_elems, blk_bytes, gs_apply) = if is_mx {
                 (
-                    48u32,
-                    "uint gnb = uint(w_gate_q[q_base + (lane >> 1u)]);\n\
-                                 uint gidx = ((lane & 1u) != 0u) ? (gnb >> 4u) : (gnb & 0xFu);\n\
-                                 uint gsgn = uint(w_gate_q[q_base + 16u + lane]);\n\
-                                 uint unb = uint(w_up_q[q_base + (lane >> 1u)]);\n\
-                                 uint uidx = ((lane & 1u) != 0u) ? (unb >> 4u) : (unb & 0xFu);\n\
-                                 uint usgn = uint(w_up_q[q_base + 16u + lane]);",
+                    5u32,
+                    "ue8m0_to_f32",
+                    16u32,
+                    32u32,
+                    16u32,
+                    "ag = sg; au = su;",
                 )
             } else {
                 (
-                    64u32,
-                    "uint gidx = uint(w_gate_q[q_base + lane * 2u]);\n\
-                                 uint gsgn = uint(w_gate_q[q_base + lane * 2u + 1u]);\n\
-                                 uint uidx = uint(w_up_q[q_base + lane * 2u]);\n\
-                                 uint usgn = uint(w_up_q[q_base + lane * 2u + 1u]);",
+                    4u32,
+                    "e4m3_to_f32",
+                    8u32,
+                    16u32,
+                    8u32,
+                    "ag = sg * w_gate_gs2[e]; au = su * w_up_gs2[e];",
                 )
             };
+            let _ = writeln!(
+                out,
+                "shared float s_ag[128];\n\
+                 shared float s_au[128];\n\
+                 void main() {{\n\
+                     uint tid = gl_LocalInvocationID.x;\n\
+                     uint grp = tid >> 5u;\n\
+                     uint lane = tid & 31u;\n\
+                     uint out_n = gl_WorkGroupID.x * 4u + grp;\n\
+                     uint u = gl_WorkGroupID.y;\n\
+                     if (u >= num_unique_out[0] || pc.num_tokens == 0u || pc.topk == 0u) return;\n\
+                     uint e = unique_expert_ids[u];\n\
+                     uint start = csr_offsets[u];\n\
+                     uint end = csr_offsets[u + 1u];\n\
+                     uint row_q = pc.hidden_dim >> 1u;\n\
+                     uint row_s = pc.hidden_dim >> {blk_shift}u;\n\
+                     uint erow = e * pc.inter_dim + min(out_n, pc.inter_dim - 1u);\n\
+                     for (uint p = start; p < end; ++p) {{\n\
+                         uint ts = sorted_tok_slot[p];\n\
+                         uint tok = ts / pc.topk;\n\
+                         float ag = 0.0, au = 0.0;\n\
+                         if (out_n < pc.inter_dim) {{\n\
+                             for (uint b = lane; b < row_s; b += 32u) {{\n\
+                                 float scg = {sc_fn}(uint(w_gate_s[erow * row_s + b]));\n\
+                                 float scu = {sc_fn}(uint(w_up_s[erow * row_s + b]));\n\
+                                 float bg = 0.0, bu = 0.0;\n\
+                                 for (uint j = 0u; j < {j_end}u; ++j) {{\n\
+                                     float xv0 = bf16_to_f32(x[tok * pc.hidden_dim + b * {blk_elems}u + 2u * j]);\n\
+                                     float xv1 = bf16_to_f32(x[tok * pc.hidden_dim + b * {blk_elems}u + 2u * j + 1u]);\n\
+                                     uint pkg = uint(w_gate_q[erow * row_q + b * {blk_bytes}u + j]);\n\
+                                     uint pku = uint(w_up_q[erow * row_q + b * {blk_bytes}u + j]);\n\
+                                     bg = fma(E2M1_LUT[pkg & 0xFu], xv0, bg);\n\
+                                     bg = fma(E2M1_LUT[(pkg >> 4u) & 0xFu], xv1, bg);\n\
+                                     bu = fma(E2M1_LUT[pku & 0xFu], xv0, bu);\n\
+                                     bu = fma(E2M1_LUT[(pku >> 4u) & 0xFu], xv1, bu);\n\
+                                 }}\n\
+                                 ag = fma(scg, bg, ag);\n\
+                                 au = fma(scu, bu, au);\n\
+                             }}\n\
+                         }}\n\
+                         s_ag[tid] = ag; s_au[tid] = au;\n\
+                         memoryBarrierShared(); barrier();\n\
+                         if (lane == 0u && out_n < pc.inter_dim) {{\n\
+                             float sg = 0.0, su = 0.0;\n\
+                             for (uint i = 0u; i < 32u; ++i) {{ sg += s_ag[grp * 32u + i]; su += s_au[grp * 32u + i]; }}\n\
+                             {gs_apply}\n\
+                             {clamp_stmt}expert_hidden[ts * pc.inter_dim + out_n] = f32_to_bf16(silu_f32(ag) * au);\n\
+                         }}\n\
+                         memoryBarrierShared(); barrier();\n\
+                     }}\n\
+                 }}"
+            );
+        }
+        enc if enc.is_absvq() && enc != MoeWeightEnc::AbsVq256 => {
+            let q = enc.quant_decode_spec().expect("absvq decode spec");
+            let ch_bytes = q.chunk_bytes;
+            let lane_body = vk_absvq_gate_up_lane_body(q, "lane", "xmul");
             let _ = writeln!(
                 out,
                 "shared float s_rot[256];\n\
@@ -3956,6 +3258,7 @@ fn emit_vk_moe_gate_up_csr(out: &mut String, spec: &MoeSpec) {
                      uint row_bytes = n_chunks * {ch_bytes}u;\n\
                      uint row_scales = pc.hidden_dim >> pc.group_shift;\n\
                      uint erow = e * pc.inter_dim + min(out_n, pc.inter_dim - 1u);\n\
+                     float xmul = (pc.pre_rotated == 0u) ? 0.0625 : 1.0;\n\
                      for (uint p = start; p < end; ++p) {{\n\
                          uint ts = sorted_tok_slot[p];\n\
                          uint tok = ts / pc.topk;\n\
@@ -3966,34 +3269,11 @@ fn emit_vk_moe_gate_up_csr(out: &mut String, spec: &MoeSpec) {
                              s_rot[tid + 128u] = bf16_to_f32(x[tok * pc.hidden_dim + c0 + tid + 128u]);\n\
                              memoryBarrierShared(); barrier();\n\
                              if (pc.pre_rotated == 0u) {{\n\
-                                 for (uint st = 1u; st < 256u; st <<= 1u) {{\n\
-                                     uint g = tid / st;\n\
-                                     uint off = tid - g * st;\n\
-                                     uint i0 = g * (st << 1u) + off;\n\
-                                     uint i1 = i0 + st;\n\
-                                     float a = s_rot[i0], b = s_rot[i1];\n\
-                                     s_rot[i0] = a + b;\n\
-                                     s_rot[i1] = a - b;\n\
-                                     memoryBarrierShared(); barrier();\n\
-                                 }}\n\
+                                 {VK_SMEM_FWHT256_LOOP}\n\
                              }}\n\
                              if (out_n < pc.inter_dim) {{\n\
                                  uint q_base = erow * row_bytes + ch * {ch_bytes}u;\n\
-                                 {extract_gu}\n\
-                                 uint s_idx = erow * row_scales + ((c0 + lane * 8u) >> pc.group_shift);\n\
-                                 float gsc = unpackHalf2x16(uint(w_gate_s[s_idx])).x * 0.015625;\n\
-                                 float usc = unpackHalf2x16(uint(w_up_s[s_idx])).x * 0.015625;\n\
-                                 float xmul = (pc.pre_rotated == 0u) ? 0.0625 : 1.0;\n\
-                                 float sg = 0.0, su = 0.0;\n\
-                                 for (uint j = 0u; j < 8u; ++j) {{\n\
-                                     float xv = s_rot[lane * 8u + j] * xmul;\n\
-                                     float gc = float(uint(cb_u8[gidx * 8u + j]));\n\
-                                     float uc = float(uint(cb_u8[uidx * 8u + j]));\n\
-                                     sg = fma((((gsgn >> j) & 1u) != 0u ? -gc : gc), xv, sg);\n\
-                                     su = fma((((usgn >> j) & 1u) != 0u ? -uc : uc), xv, su);\n\
-                                 }}\n\
-                                 ag = fma(sg, gsc, ag);\n\
-                                 au = fma(su, usc, au);\n\
+                                 {lane_body}\n\
                              }}\n\
                              memoryBarrierShared(); barrier();\n\
                          }}\n\
@@ -4018,314 +3298,86 @@ fn emit_vk_moe_gate_up_csr(out: &mut String, spec: &MoeSpec) {
 
 #[expect(
     clippy::too_many_lines,
-    reason = "Emits Vulkan GLSL 4.60 0-atomic deterministic CSR W2+Combine for NVFP4-PE, MXFP4, AbsVQ-4D256, and AbsVQ-8D4096."
+    reason = "Emits Vulkan GLSL 4.60 0-atomic deterministic CSR W2+Combine for NVFP4-PE, MXFP4, and AbsVQ."
 )]
 fn emit_vk_moe_w2_combine_csr(out: &mut String, spec: &MoeSpec) {
     match spec.weight_enc {
-        MoeWeightEnc::Nvfp4Pe => {
-            let _ = writeln!(
-                out,
-                "shared float s_tot[4][8];\n\
-                 shared float s_acc[128];\n\
-                 void main() {{\n\
-                     uint tid = gl_LocalInvocationID.x;\n\
-                     uint grp = tid >> 5u;\n\
-                     uint lane = tid & 31u;\n\
-                     uint out_d = gl_WorkGroupID.x * 4u + grp;\n\
-                     uint t_base = gl_WorkGroupID.y * 8u;\n\
-                     if (t_base >= pc.num_tokens || pc.topk == 0u) return;\n\
-                     uint tc = min(8u, pc.num_tokens - t_base);\n\
-                     uint t_end = t_base + tc;\n\
-                     if (lane < 8u) s_tot[grp][lane] = 0.0;\n\
-                     memoryBarrierShared(); barrier();\n\
-                     uint n_uniq = num_unique_out[0];\n\
-                     uint row_q = pc.hidden_dim >> 1u;\n\
-                     uint row_s = pc.hidden_dim >> 4u;\n\
-                     for (uint u = 0u; u < n_uniq; ++u) {{\n\
-                         uint e = unique_expert_ids[u];\n\
-                         uint start = csr_offsets[u];\n\
-                         uint end = csr_offsets[u + 1u];\n\
-                         uint erow = e * pc.latent_dim + min(out_d, pc.latent_dim - 1u);\n\
-                         float gs = w_gs2[e];\n\
-                         for (uint p = start; p < end; ++p) {{\n\
-                             uint ts = sorted_tok_slot[p];\n\
-                             uint tok = ts / pc.topk;\n\
-                             if (tok >= t_base && tok < t_end) {{\n\
-                                 float acc = 0.0;\n\
-                                 if (out_d < pc.latent_dim) {{\n\
-                                     for (uint b = lane; b < row_s; b += 32u) {{\n\
-                                         float sc = e4m3_to_f32(uint(w2_s[erow * row_s + b]));\n\
-                                         float bsum = 0.0;\n\
-                                         for (uint j = 0u; j < 8u; ++j) {{\n\
-                                             uint pk = uint(w2_q[erow * row_q + b * 8u + j]);\n\
-                                             bsum = fma(E2M1_LUT[pk & 0xFu], bf16_to_f32(expert_hidden[ts * pc.hidden_dim + b * 16u + 2u * j]), bsum);\n\
-                                             bsum = fma(E2M1_LUT[(pk >> 4u) & 0xFu], bf16_to_f32(expert_hidden[ts * pc.hidden_dim + b * 16u + 2u * j + 1u]), bsum);\n\
-                                         }}\n\
-                                         acc = fma(sc, bsum, acc);\n\
-                                     }}\n\
-                                 }}\n\
-                                 s_acc[tid] = acc;\n\
-                                 memoryBarrierShared(); barrier();\n\
-                                 if (lane == 0u && out_d < pc.latent_dim) {{\n\
-                                     float sum = 0.0;\n\
-                                     for (uint i = 0u; i < 32u; ++i) sum += s_acc[grp * 32u + i];\n\
-                                     s_tot[grp][tok - t_base] = fma(sum, topk_weights[ts] * gs, s_tot[grp][tok - t_base]);\n\
-                                 }}\n\
-                                 memoryBarrierShared(); barrier();\n\
-                             }}\n\
-                         }}\n\
-                     }}\n\
-                     if (lane < tc && out_d < pc.latent_dim) {{\n\
-                         latent_out[(t_base + lane) * pc.latent_dim + out_d] = f32_to_bf16(s_tot[grp][lane]);\n\
-                     }}\n\
-                 }}"
-            );
-        }
-        MoeWeightEnc::Mxfp4 => {
-            let _ = writeln!(
-                out,
-                "shared float s_tot[4][8];\n\
-                 shared float s_acc[128];\n\
-                 void main() {{\n\
-                     uint tid = gl_LocalInvocationID.x;\n\
-                     uint grp = tid >> 5u;\n\
-                     uint lane = tid & 31u;\n\
-                     uint out_d = gl_WorkGroupID.x * 4u + grp;\n\
-                     uint t_base = gl_WorkGroupID.y * 8u;\n\
-                     if (t_base >= pc.num_tokens || pc.topk == 0u) return;\n\
-                     uint tc = min(8u, pc.num_tokens - t_base);\n\
-                     uint t_end = t_base + tc;\n\
-                     if (lane < 8u) s_tot[grp][lane] = 0.0;\n\
-                     memoryBarrierShared(); barrier();\n\
-                     uint n_uniq = num_unique_out[0];\n\
-                     uint row_q = pc.hidden_dim >> 1u;\n\
-                     uint row_s = pc.hidden_dim >> 5u;\n\
-                     for (uint u = 0u; u < n_uniq; ++u) {{\n\
-                         uint e = unique_expert_ids[u];\n\
-                         uint start = csr_offsets[u];\n\
-                         uint end = csr_offsets[u + 1u];\n\
-                         uint erow = e * pc.latent_dim + min(out_d, pc.latent_dim - 1u);\n\
-                         for (uint p = start; p < end; ++p) {{\n\
-                             uint ts = sorted_tok_slot[p];\n\
-                             uint tok = ts / pc.topk;\n\
-                             if (tok >= t_base && tok < t_end) {{\n\
-                                 float acc = 0.0;\n\
-                                 if (out_d < pc.latent_dim) {{\n\
-                                     for (uint b = lane; b < row_s; b += 32u) {{\n\
-                                         float sc = ue8m0_to_f32(uint(w2_s[erow * row_s + b]));\n\
-                                         float bsum = 0.0;\n\
-                                         for (uint j = 0u; j < 16u; ++j) {{\n\
-                                             uint pk = uint(w2_q[erow * row_q + b * 16u + j]);\n\
-                                             bsum = fma(E2M1_LUT[pk & 0xFu], bf16_to_f32(expert_hidden[ts * pc.hidden_dim + b * 32u + 2u * j]), bsum);\n\
-                                             bsum = fma(E2M1_LUT[(pk >> 4u) & 0xFu], bf16_to_f32(expert_hidden[ts * pc.hidden_dim + b * 32u + 2u * j + 1u]), bsum);\n\
-                                         }}\n\
-                                         acc = fma(sc, bsum, acc);\n\
-                                     }}\n\
-                                 }}\n\
-                                 s_acc[tid] = acc;\n\
-                                 memoryBarrierShared(); barrier();\n\
-                                 if (lane == 0u && out_d < pc.latent_dim) {{\n\
-                                     float sum = 0.0;\n\
-                                     for (uint i = 0u; i < 32u; ++i) sum += s_acc[grp * 32u + i];\n\
-                                     s_tot[grp][tok - t_base] = fma(sum, topk_weights[ts], s_tot[grp][tok - t_base]);\n\
-                                 }}\n\
-                                 memoryBarrierShared(); barrier();\n\
-                             }}\n\
-                         }}\n\
-                     }}\n\
-                     if (lane < tc && out_d < pc.latent_dim) {{\n\
-                         latent_out[(t_base + lane) * pc.latent_dim + out_d] = f32_to_bf16(s_tot[grp][lane]);\n\
-                     }}\n\
-                 }}"
-            );
-        }
-        MoeWeightEnc::AbsVq4d256 => {
-            let _ = writeln!(
-                out,
-                "shared float s_tot[4][8];\n\
-                 shared float s_rot[256];\n\
-                 shared float s_acc[128];\n\
-                 void main() {{\n\
-                     uint tid = gl_LocalInvocationID.x;\n\
-                     uint grp = tid >> 5u;\n\
-                     uint lane = tid & 31u;\n\
-                     uint out_d = gl_WorkGroupID.x * 4u + grp;\n\
-                     uint t_base = gl_WorkGroupID.y * 8u;\n\
-                     if (t_base >= pc.num_tokens || pc.topk == 0u) return;\n\
-                     uint tc = min(8u, pc.num_tokens - t_base);\n\
-                     uint t_end = t_base + tc;\n\
-                     if (lane < 8u) s_tot[grp][lane] = 0.0;\n\
-                     memoryBarrierShared(); barrier();\n\
-                     uint n_uniq = num_unique_out[0];\n\
-                     uint n_chunks = pc.hidden_dim >> 8u;\n\
-                     uint row_bytes = n_chunks * 96u;\n\
-                     uint row_scales = pc.hidden_dim >> pc.group_shift;\n\
-                     float xmul = (pc.pre_rotated == 0u) ? 0.0625 : 1.0;\n\
-                     for (uint u = 0u; u < n_uniq; ++u) {{\n\
-                         uint e = unique_expert_ids[u];\n\
-                         uint start = csr_offsets[u];\n\
-                         uint end = csr_offsets[u + 1u];\n\
-                         uint erow = e * pc.latent_dim + min(out_d, pc.latent_dim - 1u);\n\
-                         for (uint p = start; p < end; ++p) {{\n\
-                             uint ts = sorted_tok_slot[p];\n\
-                             uint tok = ts / pc.topk;\n\
-                             if (tok >= t_base && tok < t_end) {{\n\
-                                 float acc = 0.0;\n\
-                                 for (uint ch = 0u; ch < n_chunks; ++ch) {{\n\
-                                     uint c0 = ch << 8u;\n\
-                                     s_rot[tid] = bf16_to_f32(expert_hidden[ts * pc.hidden_dim + c0 + tid]);\n\
-                                     s_rot[tid + 128u] = bf16_to_f32(expert_hidden[ts * pc.hidden_dim + c0 + tid + 128u]);\n\
-                                     memoryBarrierShared(); barrier();\n\
-                                     if (pc.pre_rotated == 0u) {{\n\
-                                         for (uint st = 1u; st < 256u; st <<= 1u) {{\n\
-                                             uint g = tid / st;\n\
-                                             uint off = tid - g * st;\n\
-                                             uint i0 = g * (st << 1u) + off;\n\
-                                             uint i1 = i0 + st;\n\
-                                             float a = s_rot[i0], b = s_rot[i1];\n\
-                                             s_rot[i0] = a + b;\n\
-                                             s_rot[i1] = a - b;\n\
-                                             memoryBarrierShared(); barrier();\n\
-                                         }}\n\
-                                     }}\n\
-                                     if (out_d < pc.latent_dim) {{\n\
-                                         uint q_base = erow * row_bytes + ch * 96u;\n\
-                                         uint s_idx = erow * row_scales + ((c0 + lane * 8u) >> pc.group_shift);\n\
-                                         float sc = unpackHalf2x16(uint(w2_s[s_idx])).x * 0.015625;\n\
-                                         uint i0 = uint(w2_q[q_base + lane * 2u]);\n\
-                                         uint i1 = uint(w2_q[q_base + lane * 2u + 1u]);\n\
-                                         uint sgn = uint(w2_q[q_base + 64u + lane]);\n\
-                                         float sub = 0.0;\n\
-                                         for (uint j = 0u; j < 4u; ++j) {{\n\
-                                             float xv0 = s_rot[lane * 8u + j] * xmul;\n\
-                                             float xv1 = s_rot[lane * 8u + 4u + j] * xmul;\n\
-                                             float c0v = float(uint(cb_u8[i0 * 4u + j]));\n\
-                                             float c1v = float(uint(cb_u8[i1 * 4u + j]));\n\
-                                             sub = fma((((sgn >> j) & 1u) != 0u ? -c0v : c0v), xv0, sub);\n\
-                                             sub = fma((((sgn >> (j + 4u)) & 1u) != 0u ? -c1v : c1v), xv1, sub);\n\
-                                         }}\n\
-                                         acc = fma(sub, sc, acc);\n\
-                                     }}\n\
-                                     memoryBarrierShared(); barrier();\n\
-                                 }}\n\
-                                 s_acc[tid] = acc;\n\
-                                 memoryBarrierShared(); barrier();\n\
-                                 if (lane == 0u && out_d < pc.latent_dim) {{\n\
-                                     float sum = 0.0;\n\
-                                     for (uint i = 0u; i < 32u; ++i) sum += s_acc[grp * 32u + i];\n\
-                                     s_tot[grp][tok - t_base] = fma(sum, topk_weights[ts], s_tot[grp][tok - t_base]);\n\
-                                 }}\n\
-                                 memoryBarrierShared(); barrier();\n\
-                             }}\n\
-                         }}\n\
-                     }}\n\
-                     if (lane < tc && out_d < pc.latent_dim) {{\n\
-                         latent_out[(t_base + lane) * pc.latent_dim + out_d] = f32_to_bf16(s_tot[grp][lane]);\n\
-                     }}\n\
-                 }}"
-            );
-        }
-        MoeWeightEnc::AbsVq4096 => {
-            let _ = writeln!(
-                out,
-                "shared float s_tot[4][8];\n\
-                 shared float s_rot[256];\n\
-                 shared float s_acc[128];\n\
-                 void main() {{\n\
-                     uint tid = gl_LocalInvocationID.x;\n\
-                     uint grp = tid >> 5u;\n\
-                     uint lane = tid & 31u;\n\
-                     uint out_d = gl_WorkGroupID.x * 4u + grp;\n\
-                     uint t_base = gl_WorkGroupID.y * 8u;\n\
-                     if (t_base >= pc.num_tokens || pc.topk == 0u) return;\n\
-                     uint tc = min(8u, pc.num_tokens - t_base);\n\
-                     uint t_end = t_base + tc;\n\
-                     if (lane < 8u) s_tot[grp][lane] = 0.0;\n\
-                     memoryBarrierShared(); barrier();\n\
-                     uint n_uniq = num_unique_out[0];\n\
-                     uint n_chunks = pc.hidden_dim >> 8u;\n\
-                     uint row_bytes = n_chunks * 80u;\n\
-                     uint row_scales = pc.hidden_dim >> pc.group_shift;\n\
-                     uint pair_off = (lane >> 1u) * 3u;\n\
-                     float xmul = (pc.pre_rotated == 0u) ? 0.0625 : 1.0;\n\
-                     for (uint u = 0u; u < n_uniq; ++u) {{\n\
-                         uint e = unique_expert_ids[u];\n\
-                         uint start = csr_offsets[u];\n\
-                         uint end = csr_offsets[u + 1u];\n\
-                         uint erow = e * pc.latent_dim + min(out_d, pc.latent_dim - 1u);\n\
-                         for (uint p = start; p < end; ++p) {{\n\
-                             uint ts = sorted_tok_slot[p];\n\
-                             uint tok = ts / pc.topk;\n\
-                             if (tok >= t_base && tok < t_end) {{\n\
-                                 float acc = 0.0;\n\
-                                 for (uint ch = 0u; ch < n_chunks; ++ch) {{\n\
-                                     uint c0 = ch << 8u;\n\
-                                     s_rot[tid] = bf16_to_f32(expert_hidden[ts * pc.hidden_dim + c0 + tid]);\n\
-                                     s_rot[tid + 128u] = bf16_to_f32(expert_hidden[ts * pc.hidden_dim + c0 + tid + 128u]);\n\
-                                     memoryBarrierShared(); barrier();\n\
-                                     if (pc.pre_rotated == 0u) {{\n\
-                                         for (uint st = 1u; st < 256u; st <<= 1u) {{\n\
-                                             uint g = tid / st;\n\
-                                             uint off = tid - g * st;\n\
-                                             uint i0 = g * (st << 1u) + off;\n\
-                                             uint i1 = i0 + st;\n\
-                                             float a = s_rot[i0], b = s_rot[i1];\n\
-                                             s_rot[i0] = a + b;\n\
-                                             s_rot[i1] = a - b;\n\
-                                             memoryBarrierShared(); barrier();\n\
-                                         }}\n\
-                                     }}\n\
-                                     if (out_d < pc.latent_dim) {{\n\
-                                         uint q_base = erow * row_bytes + ch * 80u;\n\
-                                         uint idx = ((lane & 1u) != 0u)\n\
-                                             ? ((uint(w2_q[q_base + pair_off + 1u]) >> 4u) | (uint(w2_q[q_base + pair_off + 2u]) << 4u))\n\
-                                             : (uint(w2_q[q_base + pair_off]) | ((uint(w2_q[q_base + pair_off + 1u]) & 0xFu) << 8u));\n\
-                                         uint sgn = uint(w2_q[q_base + 48u + lane]);\n\
-                                         uint s_idx = erow * row_scales + ((c0 + lane * 8u) >> pc.group_shift);\n\
-                                         float sc = unpackHalf2x16(uint(w2_s[s_idx])).x * 0.015625;\n\
-                                         float sub = 0.0;\n\
-                                         for (uint j = 0u; j < 8u; ++j) {{\n\
-                                             float xv = s_rot[lane * 8u + j] * xmul;\n\
-                                             float cv = float(uint(cb_u8[idx * 8u + j]));\n\
-                                             sub = fma((((sgn >> j) & 1u) != 0u ? -cv : cv), xv, sub);\n\
-                                         }}\n\
-                                         acc = fma(sub, sc, acc);\n\
-                                     }}\n\
-                                     memoryBarrierShared(); barrier();\n\
-                                 }}\n\
-                                 s_acc[tid] = acc;\n\
-                                 memoryBarrierShared(); barrier();\n\
-                                 if (lane == 0u && out_d < pc.latent_dim) {{\n\
-                                     float sum = 0.0;\n\
-                                     for (uint i = 0u; i < 32u; ++i) sum += s_acc[grp * 32u + i];\n\
-                                     s_tot[grp][tok - t_base] = fma(sum, topk_weights[ts], s_tot[grp][tok - t_base]);\n\
-                                 }}\n\
-                                 memoryBarrierShared(); barrier();\n\
-                             }}\n\
-                         }}\n\
-                     }}\n\
-                     if (lane < tc && out_d < pc.latent_dim) {{\n\
-                         latent_out[(t_base + lane) * pc.latent_dim + out_d] = f32_to_bf16(s_tot[grp][lane]);\n\
-                     }}\n\
-                 }}"
-            );
-        }
-        MoeWeightEnc::AbsVq8d256 | MoeWeightEnc::AbsVq8d16 => {
-            let is_8d16 = spec.weight_enc == MoeWeightEnc::AbsVq8d16;
-            let (ch_bytes, extract_q) = if is_8d16 {
-                (
-                    48u32,
-                    "uint nb = uint(w2_q[q_base + (lane >> 1u)]);\n\
-                                         uint idx = ((lane & 1u) != 0u) ? (nb >> 4u) : (nb & 0xFu);\n\
-                                         uint sgn = uint(w2_q[q_base + 16u + lane]);",
-                )
+        MoeWeightEnc::Nvfp4Pe | MoeWeightEnc::Mxfp4 => {
+            let is_mx = spec.weight_enc == MoeWeightEnc::Mxfp4;
+            let (blk_shift, sc_fn, j_end, blk_elems, blk_bytes, gs_decl, gs_mul) = if is_mx {
+                (5u32, "ue8m0_to_f32", 16u32, 32u32, 16u32, "", "")
             } else {
                 (
-                    64u32,
-                    "uint idx = uint(w2_q[q_base + lane * 2u]);\n\
-                                         uint sgn = uint(w2_q[q_base + lane * 2u + 1u]);",
+                    4u32,
+                    "e4m3_to_f32",
+                    8u32,
+                    16u32,
+                    8u32,
+                    "float gs = w_gs2[e];\n                         ",
+                    " * gs",
                 )
             };
+            let _ = writeln!(
+                out,
+                "shared float s_tot[4][8];\n\
+                 shared float s_acc[128];\n\
+                 void main() {{\n\
+                     uint tid = gl_LocalInvocationID.x;\n\
+                     uint grp = tid >> 5u;\n\
+                     uint lane = tid & 31u;\n\
+                     uint out_d = gl_WorkGroupID.x * 4u + grp;\n\
+                     uint t_base = gl_WorkGroupID.y * 8u;\n\
+                     if (t_base >= pc.num_tokens || pc.topk == 0u) return;\n\
+                     uint tc = min(8u, pc.num_tokens - t_base);\n\
+                     uint t_end = t_base + tc;\n\
+                     if (lane < 8u) s_tot[grp][lane] = 0.0;\n\
+                     memoryBarrierShared(); barrier();\n\
+                     uint n_uniq = num_unique_out[0];\n\
+                     uint row_q = pc.hidden_dim >> 1u;\n\
+                     uint row_s = pc.hidden_dim >> {blk_shift}u;\n\
+                     for (uint u = 0u; u < n_uniq; ++u) {{\n\
+                         uint e = unique_expert_ids[u];\n\
+                         uint start = csr_offsets[u];\n\
+                         uint end = csr_offsets[u + 1u];\n\
+                         uint erow = e * pc.latent_dim + min(out_d, pc.latent_dim - 1u);\n\
+                         {gs_decl}for (uint p = start; p < end; ++p) {{\n\
+                             uint ts = sorted_tok_slot[p];\n\
+                             uint tok = ts / pc.topk;\n\
+                             if (tok >= t_base && tok < t_end) {{\n\
+                                 float acc = 0.0;\n\
+                                 if (out_d < pc.latent_dim) {{\n\
+                                     for (uint b = lane; b < row_s; b += 32u) {{\n\
+                                         float sc = {sc_fn}(uint(w2_s[erow * row_s + b]));\n\
+                                         float bsum = 0.0;\n\
+                                         for (uint j = 0u; j < {j_end}u; ++j) {{\n\
+                                             uint pk = uint(w2_q[erow * row_q + b * {blk_bytes}u + j]);\n\
+                                             bsum = fma(E2M1_LUT[pk & 0xFu], bf16_to_f32(expert_hidden[ts * pc.hidden_dim + b * {blk_elems}u + 2u * j]), bsum);\n\
+                                             bsum = fma(E2M1_LUT[(pk >> 4u) & 0xFu], bf16_to_f32(expert_hidden[ts * pc.hidden_dim + b * {blk_elems}u + 2u * j + 1u]), bsum);\n\
+                                         }}\n\
+                                         acc = fma(sc, bsum, acc);\n\
+                                     }}\n\
+                                 }}\n\
+                                 s_acc[tid] = acc;\n\
+                                 memoryBarrierShared(); barrier();\n\
+                                 if (lane == 0u && out_d < pc.latent_dim) {{\n\
+                                     float sum = 0.0;\n\
+                                     for (uint i = 0u; i < 32u; ++i) sum += s_acc[grp * 32u + i];\n\
+                                     s_tot[grp][tok - t_base] = fma(sum, topk_weights[ts]{gs_mul}, s_tot[grp][tok - t_base]);\n\
+                                 }}\n\
+                                 memoryBarrierShared(); barrier();\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+                     if (lane < tc && out_d < pc.latent_dim) {{\n\
+                         latent_out[(t_base + lane) * pc.latent_dim + out_d] = f32_to_bf16(s_tot[grp][lane]);\n\
+                     }}\n\
+                 }}"
+            );
+        }
+        enc if enc.is_absvq() && enc != MoeWeightEnc::AbsVq256 => {
+            let q = enc.quant_decode_spec().expect("absvq decode spec");
+            let ch_bytes = q.chunk_bytes;
+            let lane_body = vk_absvq_w2_lane_body(q, "lane", "xmul");
             let _ = writeln!(
                 out,
                 "shared float s_tot[4][8];\n\
@@ -4363,29 +3415,11 @@ fn emit_vk_moe_w2_combine_csr(out: &mut String, spec: &MoeSpec) {
                                      s_rot[tid + 128u] = bf16_to_f32(expert_hidden[ts * pc.hidden_dim + c0 + tid + 128u]);\n\
                                      memoryBarrierShared(); barrier();\n\
                                      if (pc.pre_rotated == 0u) {{\n\
-                                         for (uint st = 1u; st < 256u; st <<= 1u) {{\n\
-                                             uint g = tid / st;\n\
-                                             uint off = tid - g * st;\n\
-                                             uint i0 = g * (st << 1u) + off;\n\
-                                             uint i1 = i0 + st;\n\
-                                             float a = s_rot[i0], b = s_rot[i1];\n\
-                                             s_rot[i0] = a + b;\n\
-                                             s_rot[i1] = a - b;\n\
-                                             memoryBarrierShared(); barrier();\n\
-                                         }}\n\
+                                         {VK_SMEM_FWHT256_LOOP}\n\
                                      }}\n\
                                      if (out_d < pc.latent_dim) {{\n\
                                          uint q_base = erow * row_bytes + ch * {ch_bytes}u;\n\
-                                         {extract_q}\n\
-                                         uint s_idx = erow * row_scales + ((c0 + lane * 8u) >> pc.group_shift);\n\
-                                         float sc = unpackHalf2x16(uint(w2_s[s_idx])).x * 0.015625;\n\
-                                         float sub = 0.0;\n\
-                                         for (uint j = 0u; j < 8u; ++j) {{\n\
-                                             float xv = s_rot[lane * 8u + j] * xmul;\n\
-                                             float cv = float(uint(cb_u8[idx * 8u + j]));\n\
-                                             sub = fma((((sgn >> j) & 1u) != 0u ? -cv : cv), xv, sub);\n\
-                                         }}\n\
-                                         acc = fma(sub, sc, acc);\n\
+                                         {lane_body}\n\
                                      }}\n\
                                      memoryBarrierShared(); barrier();\n\
                                  }}\n\

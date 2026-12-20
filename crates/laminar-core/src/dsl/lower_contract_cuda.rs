@@ -15,7 +15,8 @@ use std::fmt::Write as _;
 use crate::dsl::{
     codec::{CudaCodecTier, FormatCodec},
     contract_ir::{AbsVqVariant, ContractGeometry, ContractSpec},
-    schedule::{LoadPolicy, PdlTrigger, ReduceScope, TargetArch, TileSchedule},
+    lower_cuda::{cuda_launch_attrs, format_cuda_tile_signature},
+    schedule::{LoadPolicy, PdlTrigger, TargetArch, TileSchedule},
     spec::{KernelProgram, QuantEncoding},
     tile_ir::{IndexExpr, TileBinaryOp, TileExpr, TileParam, TileUnaryOp},
 };
@@ -56,12 +57,8 @@ pub fn emit_contract_cuda(
             TileParam::Scalar { .. } => None,
         })
         .collect();
-    let sig = format_cuda_signature(&full_params, pdl_enabled);
-    let attrs = format!(
-        "{}{}",
-        cluster_attr(sched, is_sm89),
-        launch_bounds_attr(sched)
-    );
+    let sig = format_cuda_tile_signature(&full_params, pdl_enabled, true);
+    let attrs = cuda_launch_attrs(sched, is_sm89);
 
     match spec.geometry {
         ContractGeometry::DenseGemv { m, k } => emit_dense_gemv_cuda(
@@ -212,67 +209,6 @@ pub fn emit_contract_cuda(
             );
             spec.default_grid(sched)
         }
-    }
-}
-
-fn format_cuda_signature(params: &[TileParam], pdl_enabled: bool) -> String {
-    params
-        .iter()
-        .map(|p| match p {
-            TileParam::Buffer {
-                name,
-                role,
-                encoding,
-                read_only,
-                ..
-            } => {
-                let c_ty = encoding.cuda_storage_type();
-                let const_q = if *read_only { "const " } else { "" };
-                let restrict_q = if role.allows_cuda_restrict(pdl_enabled)
-                    || (*role == crate::dsl::ArgRole::Output && !*read_only)
-                {
-                    " __restrict__"
-                } else {
-                    ""
-                };
-                format!("{const_q}{c_ty}*{restrict_q} {name}")
-            }
-            TileParam::Scalar { name, encoding } => {
-                let c_ty = match encoding {
-                    QuantEncoding::I32 => "int",
-                    other => other.cuda_storage_type(),
-                };
-                format!("{c_ty} {name}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(",\n    ")
-}
-
-fn cluster_attr(sched: &TileSchedule, is_sm89: bool) -> String {
-    if is_sm89 {
-        return String::new();
-    }
-    if let ReduceScope::Cluster { size } = sched.reduce_scope {
-        if size > 8 {
-            format!("SIPHON_CLUSTER16_DIMS({size}) ")
-        } else {
-            format!("SIPHON_CLUSTER_DIMS({size}) ")
-        }
-    } else {
-        String::new()
-    }
-}
-
-fn launch_bounds_attr(sched: &TileSchedule) -> String {
-    let threads = sched.block_threads.max(32);
-    if sched.occupancy.min_blocks_per_sm > 0 {
-        format!(
-            "__launch_bounds__({}, {})",
-            threads, sched.occupancy.min_blocks_per_sm
-        )
-    } else {
-        format!("__launch_bounds__({threads})")
     }
 }
 

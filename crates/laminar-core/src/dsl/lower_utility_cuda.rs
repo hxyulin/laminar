@@ -3,68 +3,61 @@
 use std::fmt::Write as _;
 
 use crate::dsl::{
-    schedule::{ReduceScope, TileSchedule},
-    spec::{ArgRole, KernelProgram, QuantEncoding},
+    lower_cuda::{cuda_launch_attrs, format_cuda_tile_signature},
+    spec::KernelProgram,
     tile_ir::TileParam,
     utility_ir::{UtilityOp, UtilitySpec},
 };
 
-fn format_cuda_signature(params: &[TileParam], pdl_enabled: bool) -> String {
-    params
-        .iter()
-        .map(|p| match p {
-            TileParam::Buffer {
-                name,
-                role,
-                encoding,
-                read_only,
-                ..
-            } => {
-                let c_ty = encoding.cuda_storage_type();
-                let const_q = if *read_only { "const " } else { "" };
-                let restrict_q = if role.allows_cuda_restrict(pdl_enabled)
-                    || (*role == ArgRole::Output && !*read_only)
-                {
-                    " __restrict__"
-                } else {
-                    ""
-                };
-                format!("{const_q}{c_ty}*{restrict_q} {name}")
-            }
-            TileParam::Scalar { name, encoding } => {
-                let c_ty = match encoding {
-                    QuantEncoding::I32 => "int",
-                    other => other.cuda_storage_type(),
-                };
-                format!("{c_ty} {name}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(",\n    ")
-}
-
-fn attrs_for(sched: &TileSchedule, is_sm89: bool) -> String {
-    let cluster = if is_sm89 {
-        String::new()
-    } else if let ReduceScope::Cluster { size } = sched.reduce_scope {
-        if size > 8 {
-            format!("SIPHON_CLUSTER16_DIMS({size}) ")
-        } else {
-            format!("SIPHON_CLUSTER_DIMS({size}) ")
-        }
-    } else {
-        String::new()
-    };
-    let threads = sched.block_threads.max(32);
-    if sched.occupancy.min_blocks_per_sm > 0 {
-        format!(
-            "{cluster}__launch_bounds__({}, {})",
-            threads, sched.occupancy.min_blocks_per_sm
-        )
-    } else {
-        format!("{cluster}__launch_bounds__({threads})")
-    }
-}
+/// Shared CUDA NVFP4 dequant + H_256 FWHT + sign extraction + group RMS prologue for
+/// `QuantNvfp4ToAbsvq*` kernels.
+const CUDA_ABSVQ_QUANT_FWHT_PROLOGUE: &str = r"                     const uint32_t warp_id = tid >> 5u;
+                     const uint32_t lane = tid & 31u;
+                     const uint32_t n_chunks_row = k >> 8u;
+                     const uint64_t total_chunks = static_cast<uint64_t>(rows) * static_cast<uint64_t>(n_chunks_row);
+                     const uint64_t chunk_id = static_cast<uint64_t>(blockIdx.x) * 4ull + warp_id;
+                     if (chunk_id >= total_chunks || n_chunks_row == 0u) return;
+                     const uint32_t row = static_cast<uint32_t>(chunk_id / n_chunks_row);
+                     const uint32_t ch = static_cast<uint32_t>(chunk_id % n_chunks_row);
+                     const uint32_t exp_idx = (rows_per_expert > 0u) ? (row / rows_per_expert) : 0u;
+                     const float gs2 = gs2_per_expert[exp_idx];
+                     const uint32_t c0 = (ch << 8u) + (lane << 3u);
+                     const uint32_t b16 = c0 >> 4u;
+                     const float nv_sc = siphon_dsl::e4m3_to_f32(w_s[static_cast<uint64_t>(row) * static_cast<uint64_t>(k >> 4u) + b16]) * gs2;
+                     const uint32_t q4 = *reinterpret_cast<const uint32_t*>(w_q + static_cast<uint64_t>(row) * static_cast<uint64_t>(k >> 1u) + (c0 >> 1u));
+                     const float2 p0 = siphon_dsl::e2m1x2_to_float2(q4 & 0xffu);
+                     const float2 p1 = siphon_dsl::e2m1x2_to_float2((q4 >> 8u) & 0xffu);
+                     const float2 p2 = siphon_dsl::e2m1x2_to_float2((q4 >> 16u) & 0xffu);
+                     const float2 p3 = siphon_dsl::e2m1x2_to_float2(q4 >> 24u);
+                     float v0 = p0.x * nv_sc, v1 = p0.y * nv_sc, v2 = p1.x * nv_sc, v3 = p1.y * nv_sc;
+                     float v4 = p2.x * nv_sc, v5 = p2.y * nv_sc, v6 = p3.x * nv_sc, v7 = p3.y * nv_sc;
+                     { float t; t = v0 - v1; v0 = v0 + v1; v1 = t; t = v2 - v3; v2 = v2 + v3; v3 = t; t = v4 - v5; v4 = v4 + v5; v5 = t; t = v6 - v7; v6 = v6 + v7; v7 = t; }
+                     { float a0 = v0, a1 = v1, b0 = v2, b1 = v3; v0 = a0 + b0; v1 = a1 + b1; v2 = a0 - b0; v3 = a1 - b1; }
+                     { float a0 = v4, a1 = v5, b0 = v6, b1 = v7; v4 = a0 + b0; v5 = a1 + b1; v6 = a0 - b0; v7 = a1 - b1; }
+                     { float t; t = v0 - v4; v0 = v0 + v4; v4 = t; t = v1 - v5; v1 = v1 + v5; v5 = t; t = v2 - v6; v2 = v2 + v6; v6 = t; t = v3 - v7; v3 = v3 + v7; v7 = t; }
+                     #pragma unroll
+                     for (uint32_t bit = 1u; bit <= 16u; bit <<= 1u) {
+                         const bool lower = ((lane & bit) == 0u);
+                         float o0 = __shfl_xor_sync(0xffffffffu, v0, static_cast<int>(bit)); v0 = lower ? (v0 + o0) : (o0 - v0);
+                         float o1 = __shfl_xor_sync(0xffffffffu, v1, static_cast<int>(bit)); v1 = lower ? (v1 + o1) : (o1 - v1);
+                         float o2 = __shfl_xor_sync(0xffffffffu, v2, static_cast<int>(bit)); v2 = lower ? (v2 + o2) : (o2 - v2);
+                         float o3 = __shfl_xor_sync(0xffffffffu, v3, static_cast<int>(bit)); v3 = lower ? (v3 + o3) : (o3 - v3);
+                         float o4 = __shfl_xor_sync(0xffffffffu, v4, static_cast<int>(bit)); v4 = lower ? (v4 + o4) : (o4 - v4);
+                         float o5 = __shfl_xor_sync(0xffffffffu, v5, static_cast<int>(bit)); v5 = lower ? (v5 + o5) : (o5 - v5);
+                         float o6 = __shfl_xor_sync(0xffffffffu, v6, static_cast<int>(bit)); v6 = lower ? (v6 + o6) : (o6 - v6);
+                         float o7 = __shfl_xor_sync(0xffffffffu, v7, static_cast<int>(bit)); v7 = lower ? (v7 + o7) : (o7 - v7);
+                     }
+                     v0 *= 0.0625f; v1 *= 0.0625f; v2 *= 0.0625f; v3 *= 0.0625f;
+                     v4 *= 0.0625f; v5 *= 0.0625f; v6 *= 0.0625f; v7 *= 0.0625f;
+                     const uint32_t sgn = ((v0 < 0.0f) ? 1u : 0u) | ((v1 < 0.0f) ? 2u : 0u) | ((v2 < 0.0f) ? 4u : 0u) | ((v3 < 0.0f) ? 8u : 0u)
+                         | ((v4 < 0.0f) ? 16u : 0u) | ((v5 < 0.0f) ? 32u : 0u) | ((v6 < 0.0f) ? 64u : 0u) | ((v7 < 0.0f) ? 128u : 0u);
+                     const float a0 = fabsf(v0), a1 = fabsf(v1), a2 = fabsf(v2), a3 = fabsf(v3);
+                     const float a4 = fabsf(v4), a5 = fabsf(v5), a6 = fabsf(v6), a7 = fabsf(v7);
+                     const uint32_t group_lanes = 1u << (group_shift - 3u);
+                     float g_ss = a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3 + a4 * a4 + a5 * a5 + a6 * a6 + a7 * a7;
+                     for (uint32_t off = 1u; off < group_lanes; off <<= 1u) g_ss += __shfl_xor_sync(0xffffffffu, g_ss, static_cast<int>(off));
+                     const float rms = fmaxf(sqrtf(g_ss / static_cast<float>(1u << group_shift)), 1e-8f);
+";
 
 /// Emits a [`UtilitySpec`] as a CUDA `__global__` kernel into `out`.
 ///
@@ -82,8 +75,8 @@ pub fn emit_utility_desc_cuda(
     pdl_enabled: bool,
 ) -> [u32; 3] {
     let params = spec.full_cuda_params();
-    let sig = format_cuda_signature(&params, pdl_enabled);
-    let attrs = attrs_for(&program.schedule, is_sm89);
+    let sig = format_cuda_tile_signature(&params, pdl_enabled, true);
+    let attrs = cuda_launch_attrs(&program.schedule, is_sm89);
 
     match spec.op {
         UtilityOp::EmbedQuant
@@ -1317,52 +1310,7 @@ pub fn emit_utility_desc_cuda(
                          s_hn2[i] = 0.5f * (c0 * c0 + c1 * c1 + c2 * c2 + c3 * c3);\n\
                      }}\n\
                      __syncthreads();\n\
-                     const uint32_t warp_id = tid >> 5u;\n\
-                     const uint32_t lane = tid & 31u;\n\
-                     const uint32_t n_chunks_row = k >> 8u;\n\
-                     const uint64_t total_chunks = static_cast<uint64_t>(rows) * static_cast<uint64_t>(n_chunks_row);\n\
-                     const uint64_t chunk_id = static_cast<uint64_t>(blockIdx.x) * 4ull + warp_id;\n\
-                     if (chunk_id >= total_chunks || n_chunks_row == 0u) return;\n\
-                     const uint32_t row = static_cast<uint32_t>(chunk_id / n_chunks_row);\n\
-                     const uint32_t ch = static_cast<uint32_t>(chunk_id % n_chunks_row);\n\
-                     const uint32_t exp_idx = (rows_per_expert > 0u) ? (row / rows_per_expert) : 0u;\n\
-                     const float gs2 = gs2_per_expert[exp_idx];\n\
-                     const uint32_t c0 = (ch << 8u) + (lane << 3u);\n\
-                     const uint32_t b16 = c0 >> 4u;\n\
-                     const float nv_sc = siphon_dsl::e4m3_to_f32(w_s[static_cast<uint64_t>(row) * static_cast<uint64_t>(k >> 4u) + b16]) * gs2;\n\
-                     const uint32_t q4 = *reinterpret_cast<const uint32_t*>(w_q + static_cast<uint64_t>(row) * static_cast<uint64_t>(k >> 1u) + (c0 >> 1u));\n\
-                     const float2 p0 = siphon_dsl::e2m1x2_to_float2(q4 & 0xffu);\n\
-                     const float2 p1 = siphon_dsl::e2m1x2_to_float2((q4 >> 8u) & 0xffu);\n\
-                     const float2 p2 = siphon_dsl::e2m1x2_to_float2((q4 >> 16u) & 0xffu);\n\
-                     const float2 p3 = siphon_dsl::e2m1x2_to_float2(q4 >> 24u);\n\
-                     float v0 = p0.x * nv_sc, v1 = p0.y * nv_sc, v2 = p1.x * nv_sc, v3 = p1.y * nv_sc;\n\
-                     float v4 = p2.x * nv_sc, v5 = p2.y * nv_sc, v6 = p3.x * nv_sc, v7 = p3.y * nv_sc;\n\
-                     {{ float t; t = v0 - v1; v0 = v0 + v1; v1 = t; t = v2 - v3; v2 = v2 + v3; v3 = t; t = v4 - v5; v4 = v4 + v5; v5 = t; t = v6 - v7; v6 = v6 + v7; v7 = t; }}\n\
-                     {{ float a0 = v0, a1 = v1, b0 = v2, b1 = v3; v0 = a0 + b0; v1 = a1 + b1; v2 = a0 - b0; v3 = a1 - b1; }}\n\
-                     {{ float a0 = v4, a1 = v5, b0 = v6, b1 = v7; v4 = a0 + b0; v5 = a1 + b1; v6 = a0 - b0; v7 = a1 - b1; }}\n\
-                     {{ float t; t = v0 - v4; v0 = v0 + v4; v4 = t; t = v1 - v5; v1 = v1 + v5; v5 = t; t = v2 - v6; v2 = v2 + v6; v6 = t; t = v3 - v7; v3 = v3 + v7; v7 = t; }}\n\
-                     #pragma unroll\n\
-                     for (uint32_t bit = 1u; bit <= 16u; bit <<= 1u) {{\n\
-                         const bool lower = ((lane & bit) == 0u);\n\
-                         float o0 = __shfl_xor_sync(0xffffffffu, v0, static_cast<int>(bit)); v0 = lower ? (v0 + o0) : (o0 - v0);\n\
-                         float o1 = __shfl_xor_sync(0xffffffffu, v1, static_cast<int>(bit)); v1 = lower ? (v1 + o1) : (o1 - v1);\n\
-                         float o2 = __shfl_xor_sync(0xffffffffu, v2, static_cast<int>(bit)); v2 = lower ? (v2 + o2) : (o2 - v2);\n\
-                         float o3 = __shfl_xor_sync(0xffffffffu, v3, static_cast<int>(bit)); v3 = lower ? (v3 + o3) : (o3 - v3);\n\
-                         float o4 = __shfl_xor_sync(0xffffffffu, v4, static_cast<int>(bit)); v4 = lower ? (v4 + o4) : (o4 - v4);\n\
-                         float o5 = __shfl_xor_sync(0xffffffffu, v5, static_cast<int>(bit)); v5 = lower ? (v5 + o5) : (o5 - v5);\n\
-                         float o6 = __shfl_xor_sync(0xffffffffu, v6, static_cast<int>(bit)); v6 = lower ? (v6 + o6) : (o6 - v6);\n\
-                         float o7 = __shfl_xor_sync(0xffffffffu, v7, static_cast<int>(bit)); v7 = lower ? (v7 + o7) : (o7 - v7);\n\
-                     }}\n\
-                     v0 *= 0.0625f; v1 *= 0.0625f; v2 *= 0.0625f; v3 *= 0.0625f;\n\
-                     v4 *= 0.0625f; v5 *= 0.0625f; v6 *= 0.0625f; v7 *= 0.0625f;\n\
-                     const uint32_t sgn = ((v0 < 0.0f) ? 1u : 0u) | ((v1 < 0.0f) ? 2u : 0u) | ((v2 < 0.0f) ? 4u : 0u) | ((v3 < 0.0f) ? 8u : 0u)\n\
-                         | ((v4 < 0.0f) ? 16u : 0u) | ((v5 < 0.0f) ? 32u : 0u) | ((v6 < 0.0f) ? 64u : 0u) | ((v7 < 0.0f) ? 128u : 0u);\n\
-                     const float a0 = fabsf(v0), a1 = fabsf(v1), a2 = fabsf(v2), a3 = fabsf(v3);\n\
-                     const float a4 = fabsf(v4), a5 = fabsf(v5), a6 = fabsf(v6), a7 = fabsf(v7);\n\
-                     const uint32_t group_lanes = 1u << (group_shift - 3u);\n\
-                     float g_ss = a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3 + a4 * a4 + a5 * a5 + a6 * a6 + a7 * a7;\n\
-                     for (uint32_t off = 1u; off < group_lanes; off <<= 1u) g_ss += __shfl_xor_sync(0xffffffffu, g_ss, static_cast<int>(off));\n\
-                     const float rms = fmaxf(sqrtf(g_ss / static_cast<float>(1u << group_shift)), 1e-8f);\n\
+{CUDA_ABSVQ_QUANT_FWHT_PROLOGUE}\
                      static constexpr float kGrid9[9] = {{0.82f, 0.88f, 0.93f, 0.97f, 1.00f, 1.03f, 1.07f, 1.13f, 1.20f}};\n\
                      uint32_t best_i0 = 0u, best_i1 = 0u;\n\
                      __half best_sh = __float2half_rn(rms);\n\
@@ -1462,52 +1410,7 @@ pub fn emit_utility_desc_cuda(
                          s_nhn2[i] = __float2half_rn(1.0f - n2 * 0.0001220703125f);\n\
                      }}\n\
                      __syncthreads();\n\
-                     const uint32_t warp_id = tid >> 5u;\n\
-                     const uint32_t lane = tid & 31u;\n\
-                     const uint32_t n_chunks_row = k >> 8u;\n\
-                     const uint64_t total_chunks = static_cast<uint64_t>(rows) * static_cast<uint64_t>(n_chunks_row);\n\
-                     const uint64_t chunk_id = static_cast<uint64_t>(blockIdx.x) * 4ull + warp_id;\n\
-                     if (chunk_id >= total_chunks || n_chunks_row == 0u) return;\n\
-                     const uint32_t row = static_cast<uint32_t>(chunk_id / n_chunks_row);\n\
-                     const uint32_t ch = static_cast<uint32_t>(chunk_id % n_chunks_row);\n\
-                     const uint32_t exp_idx = (rows_per_expert > 0u) ? (row / rows_per_expert) : 0u;\n\
-                     const float gs2 = gs2_per_expert[exp_idx];\n\
-                     const uint32_t c0 = (ch << 8u) + (lane << 3u);\n\
-                     const uint32_t b16 = c0 >> 4u;\n\
-                     const float nv_sc = siphon_dsl::e4m3_to_f32(w_s[static_cast<uint64_t>(row) * static_cast<uint64_t>(k >> 4u) + b16]) * gs2;\n\
-                     const uint32_t q4 = *reinterpret_cast<const uint32_t*>(w_q + static_cast<uint64_t>(row) * static_cast<uint64_t>(k >> 1u) + (c0 >> 1u));\n\
-                     const float2 p0 = siphon_dsl::e2m1x2_to_float2(q4 & 0xffu);\n\
-                     const float2 p1 = siphon_dsl::e2m1x2_to_float2((q4 >> 8u) & 0xffu);\n\
-                     const float2 p2 = siphon_dsl::e2m1x2_to_float2((q4 >> 16u) & 0xffu);\n\
-                     const float2 p3 = siphon_dsl::e2m1x2_to_float2(q4 >> 24u);\n\
-                     float v0 = p0.x * nv_sc, v1 = p0.y * nv_sc, v2 = p1.x * nv_sc, v3 = p1.y * nv_sc;\n\
-                     float v4 = p2.x * nv_sc, v5 = p2.y * nv_sc, v6 = p3.x * nv_sc, v7 = p3.y * nv_sc;\n\
-                     {{ float t; t = v0 - v1; v0 = v0 + v1; v1 = t; t = v2 - v3; v2 = v2 + v3; v3 = t; t = v4 - v5; v4 = v4 + v5; v5 = t; t = v6 - v7; v6 = v6 + v7; v7 = t; }}\n\
-                     {{ float a0 = v0, a1 = v1, b0 = v2, b1 = v3; v0 = a0 + b0; v1 = a1 + b1; v2 = a0 - b0; v3 = a1 - b1; }}\n\
-                     {{ float a0 = v4, a1 = v5, b0 = v6, b1 = v7; v4 = a0 + b0; v5 = a1 + b1; v6 = a0 - b0; v7 = a1 - b1; }}\n\
-                     {{ float t; t = v0 - v4; v0 = v0 + v4; v4 = t; t = v1 - v5; v1 = v1 + v5; v5 = t; t = v2 - v6; v2 = v2 + v6; v6 = t; t = v3 - v7; v3 = v3 + v7; v7 = t; }}\n\
-                     #pragma unroll\n\
-                     for (uint32_t bit = 1u; bit <= 16u; bit <<= 1u) {{\n\
-                         const bool lower = ((lane & bit) == 0u);\n\
-                         float o0 = __shfl_xor_sync(0xffffffffu, v0, static_cast<int>(bit)); v0 = lower ? (v0 + o0) : (o0 - v0);\n\
-                         float o1 = __shfl_xor_sync(0xffffffffu, v1, static_cast<int>(bit)); v1 = lower ? (v1 + o1) : (o1 - v1);\n\
-                         float o2 = __shfl_xor_sync(0xffffffffu, v2, static_cast<int>(bit)); v2 = lower ? (v2 + o2) : (o2 - v2);\n\
-                         float o3 = __shfl_xor_sync(0xffffffffu, v3, static_cast<int>(bit)); v3 = lower ? (v3 + o3) : (o3 - v3);\n\
-                         float o4 = __shfl_xor_sync(0xffffffffu, v4, static_cast<int>(bit)); v4 = lower ? (v4 + o4) : (o4 - v4);\n\
-                         float o5 = __shfl_xor_sync(0xffffffffu, v5, static_cast<int>(bit)); v5 = lower ? (v5 + o5) : (o5 - v5);\n\
-                         float o6 = __shfl_xor_sync(0xffffffffu, v6, static_cast<int>(bit)); v6 = lower ? (v6 + o6) : (o6 - v6);\n\
-                         float o7 = __shfl_xor_sync(0xffffffffu, v7, static_cast<int>(bit)); v7 = lower ? (v7 + o7) : (o7 - v7);\n\
-                     }}\n\
-                     v0 *= 0.0625f; v1 *= 0.0625f; v2 *= 0.0625f; v3 *= 0.0625f;\n\
-                     v4 *= 0.0625f; v5 *= 0.0625f; v6 *= 0.0625f; v7 *= 0.0625f;\n\
-                     const uint32_t sgn = ((v0 < 0.0f) ? 1u : 0u) | ((v1 < 0.0f) ? 2u : 0u) | ((v2 < 0.0f) ? 4u : 0u) | ((v3 < 0.0f) ? 8u : 0u)\n\
-                         | ((v4 < 0.0f) ? 16u : 0u) | ((v5 < 0.0f) ? 32u : 0u) | ((v6 < 0.0f) ? 64u : 0u) | ((v7 < 0.0f) ? 128u : 0u);\n\
-                     const float a0 = fabsf(v0), a1 = fabsf(v1), a2 = fabsf(v2), a3 = fabsf(v3);\n\
-                     const float a4 = fabsf(v4), a5 = fabsf(v5), a6 = fabsf(v6), a7 = fabsf(v7);\n\
-                     const uint32_t group_lanes = 1u << (group_shift - 3u);\n\
-                     float g_ss = a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3 + a4 * a4 + a5 * a5 + a6 * a6 + a7 * a7;\n\
-                     for (uint32_t off = 1u; off < group_lanes; off <<= 1u) g_ss += __shfl_xor_sync(0xffffffffu, g_ss, static_cast<int>(off));\n\
-                     const float rms = fmaxf(sqrtf(g_ss / static_cast<float>(1u << group_shift)), 1e-8f);\n\
+{CUDA_ABSVQ_QUANT_FWHT_PROLOGUE}\
                      const float inv_rms = 1.0f / rms;\n\
                      const __half2 h01_t = __floats2half2_rn(a0 * inv_rms, a1 * inv_rms);\n\
                      const __half2 h23_t = __floats2half2_rn(a2 * inv_rms, a3 * inv_rms);\n\
@@ -1675,52 +1578,7 @@ pub fn emit_utility_desc_cuda(
                          s_hn2[tid] = 0.5f * (c0 * c0 + c1 * c1 + c2 * c2 + c3 * c3 + c4 * c4 + c5 * c5 + c6 * c6 + c7 * c7);\n\
                      }}\n\
                      __syncthreads();\n\
-                     const uint32_t warp_id = tid >> 5u;\n\
-                     const uint32_t lane = tid & 31u;\n\
-                     const uint32_t n_chunks_row = k >> 8u;\n\
-                     const uint64_t total_chunks = static_cast<uint64_t>(rows) * static_cast<uint64_t>(n_chunks_row);\n\
-                     const uint64_t chunk_id = static_cast<uint64_t>(blockIdx.x) * 4ull + warp_id;\n\
-                     if (chunk_id >= total_chunks || n_chunks_row == 0u) return;\n\
-                     const uint32_t row = static_cast<uint32_t>(chunk_id / n_chunks_row);\n\
-                     const uint32_t ch = static_cast<uint32_t>(chunk_id % n_chunks_row);\n\
-                     const uint32_t exp_idx = (rows_per_expert > 0u) ? (row / rows_per_expert) : 0u;\n\
-                     const float gs2 = gs2_per_expert[exp_idx];\n\
-                     const uint32_t c0 = (ch << 8u) + (lane << 3u);\n\
-                     const uint32_t b16 = c0 >> 4u;\n\
-                     const float nv_sc = siphon_dsl::e4m3_to_f32(w_s[static_cast<uint64_t>(row) * static_cast<uint64_t>(k >> 4u) + b16]) * gs2;\n\
-                     const uint32_t q4 = *reinterpret_cast<const uint32_t*>(w_q + static_cast<uint64_t>(row) * static_cast<uint64_t>(k >> 1u) + (c0 >> 1u));\n\
-                     const float2 p0 = siphon_dsl::e2m1x2_to_float2(q4 & 0xffu);\n\
-                     const float2 p1 = siphon_dsl::e2m1x2_to_float2((q4 >> 8u) & 0xffu);\n\
-                     const float2 p2 = siphon_dsl::e2m1x2_to_float2((q4 >> 16u) & 0xffu);\n\
-                     const float2 p3 = siphon_dsl::e2m1x2_to_float2(q4 >> 24u);\n\
-                     float v0 = p0.x * nv_sc, v1 = p0.y * nv_sc, v2 = p1.x * nv_sc, v3 = p1.y * nv_sc;\n\
-                     float v4 = p2.x * nv_sc, v5 = p2.y * nv_sc, v6 = p3.x * nv_sc, v7 = p3.y * nv_sc;\n\
-                     {{ float t; t = v0 - v1; v0 = v0 + v1; v1 = t; t = v2 - v3; v2 = v2 + v3; v3 = t; t = v4 - v5; v4 = v4 + v5; v5 = t; t = v6 - v7; v6 = v6 + v7; v7 = t; }}\n\
-                     {{ float a0 = v0, a1 = v1, b0 = v2, b1 = v3; v0 = a0 + b0; v1 = a1 + b1; v2 = a0 - b0; v3 = a1 - b1; }}\n\
-                     {{ float a0 = v4, a1 = v5, b0 = v6, b1 = v7; v4 = a0 + b0; v5 = a1 + b1; v6 = a0 - b0; v7 = a1 - b1; }}\n\
-                     {{ float t; t = v0 - v4; v0 = v0 + v4; v4 = t; t = v1 - v5; v1 = v1 + v5; v5 = t; t = v2 - v6; v2 = v2 + v6; v6 = t; t = v3 - v7; v3 = v3 + v7; v7 = t; }}\n\
-                     #pragma unroll\n\
-                     for (uint32_t bit = 1u; bit <= 16u; bit <<= 1u) {{\n\
-                         const bool lower = ((lane & bit) == 0u);\n\
-                         float o0 = __shfl_xor_sync(0xffffffffu, v0, static_cast<int>(bit)); v0 = lower ? (v0 + o0) : (o0 - v0);\n\
-                         float o1 = __shfl_xor_sync(0xffffffffu, v1, static_cast<int>(bit)); v1 = lower ? (v1 + o1) : (o1 - v1);\n\
-                         float o2 = __shfl_xor_sync(0xffffffffu, v2, static_cast<int>(bit)); v2 = lower ? (v2 + o2) : (o2 - v2);\n\
-                         float o3 = __shfl_xor_sync(0xffffffffu, v3, static_cast<int>(bit)); v3 = lower ? (v3 + o3) : (o3 - v3);\n\
-                         float o4 = __shfl_xor_sync(0xffffffffu, v4, static_cast<int>(bit)); v4 = lower ? (v4 + o4) : (o4 - v4);\n\
-                         float o5 = __shfl_xor_sync(0xffffffffu, v5, static_cast<int>(bit)); v5 = lower ? (v5 + o5) : (o5 - v5);\n\
-                         float o6 = __shfl_xor_sync(0xffffffffu, v6, static_cast<int>(bit)); v6 = lower ? (v6 + o6) : (o6 - v6);\n\
-                         float o7 = __shfl_xor_sync(0xffffffffu, v7, static_cast<int>(bit)); v7 = lower ? (v7 + o7) : (o7 - v7);\n\
-                     }}\n\
-                     v0 *= 0.0625f; v1 *= 0.0625f; v2 *= 0.0625f; v3 *= 0.0625f;\n\
-                     v4 *= 0.0625f; v5 *= 0.0625f; v6 *= 0.0625f; v7 *= 0.0625f;\n\
-                     const uint32_t sgn = ((v0 < 0.0f) ? 1u : 0u) | ((v1 < 0.0f) ? 2u : 0u) | ((v2 < 0.0f) ? 4u : 0u) | ((v3 < 0.0f) ? 8u : 0u)\n\
-                         | ((v4 < 0.0f) ? 16u : 0u) | ((v5 < 0.0f) ? 32u : 0u) | ((v6 < 0.0f) ? 64u : 0u) | ((v7 < 0.0f) ? 128u : 0u);\n\
-                     const float a0 = fabsf(v0), a1 = fabsf(v1), a2 = fabsf(v2), a3 = fabsf(v3);\n\
-                     const float a4 = fabsf(v4), a5 = fabsf(v5), a6 = fabsf(v6), a7 = fabsf(v7);\n\
-                     const uint32_t group_lanes = 1u << (group_shift - 3u);\n\
-                     float g_ss = a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3 + a4 * a4 + a5 * a5 + a6 * a6 + a7 * a7;\n\
-                     for (uint32_t off = 1u; off < group_lanes; off <<= 1u) g_ss += __shfl_xor_sync(0xffffffffu, g_ss, static_cast<int>(off));\n\
-                     const float rms = fmaxf(sqrtf(g_ss / static_cast<float>(1u << group_shift)), 1e-8f);\n\
+{CUDA_ABSVQ_QUANT_FWHT_PROLOGUE}\
                      static constexpr float kGrid9[9] = {{0.82f, 0.88f, 0.93f, 0.97f, 1.00f, 1.03f, 1.07f, 1.13f, 1.20f}};\n\
                      float dots[16];\n\
                      #pragma unroll\n\

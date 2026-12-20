@@ -15,66 +15,12 @@ use std::fmt::Write as _;
 use crate::dsl::{
     codec::FormatCodec,
     lower_contract_cuda::emit_cuda_epilogue_expr,
+    lower_cuda::{cuda_launch_attrs, format_cuda_tile_signature},
     scan_ir::{ScanExecMode, ScanKind, ScanSpec},
-    schedule::{PdlTrigger, ReduceScope, TargetArch, TileSchedule},
+    schedule::{PdlTrigger, TargetArch, TileSchedule},
     spec::{KernelProgram, QuantEncoding},
     tile_ir::{TileExpr, TileParam, TileUnaryOp},
 };
-
-fn format_cuda_signature(params: &[TileParam], pdl_enabled: bool) -> String {
-    params
-        .iter()
-        .map(|p| match p {
-            TileParam::Buffer {
-                name,
-                role,
-                encoding,
-                read_only,
-                ..
-            } => {
-                let c_ty = encoding.cuda_storage_type();
-                let const_q = if *read_only { "const " } else { "" };
-                let restrict_q = if role.allows_cuda_restrict(pdl_enabled) {
-                    " __restrict__"
-                } else {
-                    ""
-                };
-                format!("{const_q}{c_ty}*{restrict_q} {name}")
-            }
-            TileParam::Scalar { name, encoding } => {
-                let c_ty = match encoding {
-                    QuantEncoding::I32 => "int",
-                    other => other.cuda_storage_type(),
-                };
-                format!("{c_ty} {name}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(",\n    ")
-}
-
-fn attrs_for(sched: &TileSchedule, is_sm89: bool) -> String {
-    let cluster = if is_sm89 {
-        String::new()
-    } else if let ReduceScope::Cluster { size } = sched.reduce_scope {
-        if size > 8 {
-            format!("SIPHON_CLUSTER16_DIMS({size}) ")
-        } else {
-            format!("SIPHON_CLUSTER_DIMS({size}) ")
-        }
-    } else {
-        String::new()
-    };
-    let threads = sched.block_threads.max(32);
-    if sched.occupancy.min_blocks_per_sm > 0 {
-        format!(
-            "{cluster}__launch_bounds__({}, {})",
-            threads, sched.occupancy.min_blocks_per_sm
-        )
-    } else {
-        format!("{cluster}__launch_bounds__({threads})")
-    }
-}
 
 fn is_pure_silu_acc(epilogue: Option<&TileExpr>) -> bool {
     matches!(
@@ -148,8 +94,8 @@ pub fn emit_scan_cuda(
 ) -> [u32; 3] {
     let sched = &program.schedule;
     let threads = sched.block_threads.max(32);
-    let sig = format_cuda_signature(&spec.params, pdl_enabled);
-    let attrs = attrs_for(sched, is_sm89);
+    let sig = format_cuda_tile_signature(&spec.params, pdl_enabled, false);
+    let attrs = cuda_launch_attrs(sched, is_sm89);
     let buf_encs: BTreeMap<&str, QuantEncoding> = spec
         .params
         .iter()

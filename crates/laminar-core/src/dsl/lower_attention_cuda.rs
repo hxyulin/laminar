@@ -12,9 +12,9 @@ use std::fmt::Write as _;
 
 use crate::dsl::{
     attention_ir::{AttentionBatchMode, AttentionOp, AttentionSpec},
-    schedule::{ReduceScope, TargetArch, TileSchedule},
+    lower_cuda::{cuda_launch_attrs, format_cuda_tile_signature},
+    schedule::TargetArch,
     spec::{KernelProgram, QuantEncoding},
-    tile_ir::TileParam,
 };
 
 /// Shared CUDA device helpers for `AttentionSpec` (emitted once per TU when any
@@ -643,61 +643,6 @@ pub fn emit_attention_cuda_prelude(out: &mut String) {
     out.push_str(ATTENTION_CUDA_PRELUDE);
 }
 
-fn format_cuda_signature(params: &[TileParam], pdl_enabled: bool) -> String {
-    params
-        .iter()
-        .map(|p| match p {
-            TileParam::Buffer {
-                name,
-                role,
-                encoding,
-                read_only,
-                ..
-            } => {
-                let c_ty = encoding.cuda_storage_type();
-                let const_q = if *read_only { "const " } else { "" };
-                let restrict_q = if role.allows_cuda_restrict(pdl_enabled) {
-                    " __restrict__"
-                } else {
-                    ""
-                };
-                format!("{const_q}{c_ty}*{restrict_q} {name}")
-            }
-            TileParam::Scalar { name, encoding } => {
-                let c_ty = match encoding {
-                    QuantEncoding::I32 => "int",
-                    other => other.cuda_storage_type(),
-                };
-                format!("{c_ty} {name}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(",\n    ")
-}
-
-fn attrs_for(sched: &TileSchedule, is_sm89: bool) -> String {
-    let cluster = if is_sm89 {
-        String::new()
-    } else if let ReduceScope::Cluster { size } = sched.reduce_scope {
-        if size > 8 {
-            format!("SIPHON_CLUSTER16_DIMS({size}) ")
-        } else {
-            format!("SIPHON_CLUSTER_DIMS({size}) ")
-        }
-    } else {
-        String::new()
-    };
-    let threads = sched.block_threads.max(32);
-    if sched.occupancy.min_blocks_per_sm > 0 {
-        format!(
-            "{cluster}__launch_bounds__({}, {})",
-            threads, sched.occupancy.min_blocks_per_sm
-        )
-    } else {
-        format!("{cluster}__launch_bounds__({threads})")
-    }
-}
-
 /// Lowers an [`AttentionSpec`] into a zero-spill CUDA `__global__` kernel.
 ///
 /// Returns the default launch grid `[gx, gy, gz]`.
@@ -716,8 +661,8 @@ pub fn emit_attention_desc_cuda(
 ) -> [u32; 3] {
     let sched = &program.schedule;
     let params = spec.full_cuda_params();
-    let sig = format_cuda_signature(&params, pdl_enabled);
-    let attrs = attrs_for(sched, is_sm89);
+    let sig = format_cuda_tile_signature(&params, pdl_enabled, false);
+    let attrs = cuda_launch_attrs(sched, is_sm89);
     let is_batched = spec.batch_mode == AttentionBatchMode::BatchedIndirect;
 
     let _ = writeln!(

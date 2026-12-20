@@ -8,6 +8,53 @@ use crate::dsl::{
     utility_ir::{UtilityOp, UtilitySpec},
 };
 
+/// Shared Metal NVFP4 dequant + H_256 FWHT + sign extraction + group RMS prologue for
+/// `QuantNvfp4ToAbsvq*` kernels.
+const METAL_ABSVQ_QUANT_FWHT_PROLOGUE: &str = r"                     uint n_chunks_row = p.k >> 8u;
+                     ulong total_chunks = ulong(p.rows) * ulong(n_chunks_row);
+                     ulong chunk_id = ulong(tgid.x) * 4ul + ulong(sg);
+                     if (chunk_id >= total_chunks || n_chunks_row == 0u) return;
+                     uint row = uint(chunk_id / ulong(n_chunks_row));
+                     uint ch = uint(chunk_id % ulong(n_chunks_row));
+                     uint exp_idx = (p.rows_per_expert > 0u) ? (row / p.rows_per_expert) : 0u;
+                     float gs2 = gs2_per_expert[exp_idx];
+                     uint c0 = (ch << 8u) + (lane << 3u);
+                     uint b16 = c0 >> 4u;
+                     float nv_sc = ::e4m3_to_f32(w_s[ulong(row) * ulong(p.k >> 4u) + ulong(b16)]) * gs2;
+                     device const uchar* qp = w_q + ulong(row) * ulong(p.k >> 1u) + ulong(c0 >> 1u);
+                     uchar q0 = qp[0], q1 = qp[1], q2 = qp[2], q3 = qp[3];
+                     float v0 = laminar_metal::E2M1_LUT[q0 & 0xfu] * nv_sc, v1 = laminar_metal::E2M1_LUT[q0 >> 4u] * nv_sc;
+                     float v2 = laminar_metal::E2M1_LUT[q1 & 0xfu] * nv_sc, v3 = laminar_metal::E2M1_LUT[q1 >> 4u] * nv_sc;
+                     float v4 = laminar_metal::E2M1_LUT[q2 & 0xfu] * nv_sc, v5 = laminar_metal::E2M1_LUT[q2 >> 4u] * nv_sc;
+                     float v6 = laminar_metal::E2M1_LUT[q3 & 0xfu] * nv_sc, v7 = laminar_metal::E2M1_LUT[q3 >> 4u] * nv_sc;
+                     { float t; t = v0 - v1; v0 = v0 + v1; v1 = t; t = v2 - v3; v2 = v2 + v3; v3 = t; t = v4 - v5; v4 = v4 + v5; v5 = t; t = v6 - v7; v6 = v6 + v7; v7 = t; }
+                     { float a0 = v0, a1 = v1, b0 = v2, b1 = v3; v0 = a0 + b0; v1 = a1 + b1; v2 = a0 - b0; v3 = a1 - b1; }
+                     { float a0 = v4, a1 = v5, b0 = v6, b1 = v7; v4 = a0 + b0; v5 = a1 + b1; v6 = a0 - b0; v7 = a1 - b1; }
+                     { float t; t = v0 - v4; v0 = v0 + v4; v4 = t; t = v1 - v5; v1 = v1 + v5; v5 = t; t = v2 - v6; v2 = v2 + v6; v6 = t; t = v3 - v7; v3 = v3 + v7; v7 = t; }
+                     for (uint bit = 1u; bit <= 16u; bit <<= 1u) {
+                         bool lower = ((lane & bit) == 0u);
+                         float o0 = simd_shuffle_xor(v0, ushort(bit)); v0 = lower ? (v0 + o0) : (o0 - v0);
+                         float o1 = simd_shuffle_xor(v1, ushort(bit)); v1 = lower ? (v1 + o1) : (o1 - v1);
+                         float o2 = simd_shuffle_xor(v2, ushort(bit)); v2 = lower ? (v2 + o2) : (o2 - v2);
+                         float o3 = simd_shuffle_xor(v3, ushort(bit)); v3 = lower ? (v3 + o3) : (o3 - v3);
+                         float o4 = simd_shuffle_xor(v4, ushort(bit)); v4 = lower ? (v4 + o4) : (o4 - v4);
+                         float o5 = simd_shuffle_xor(v5, ushort(bit)); v5 = lower ? (v5 + o5) : (o5 - v5);
+                         float o6 = simd_shuffle_xor(v6, ushort(bit)); v6 = lower ? (v6 + o6) : (o6 - v6);
+                         float o7 = simd_shuffle_xor(v7, ushort(bit)); v7 = lower ? (v7 + o7) : (o7 - v7);
+                     }
+                     v0 *= 0.0625f; v1 *= 0.0625f; v2 *= 0.0625f; v3 *= 0.0625f;
+                     v4 *= 0.0625f; v5 *= 0.0625f; v6 *= 0.0625f; v7 *= 0.0625f;
+                     uint sgn = ((v0 < 0.0f) ? 1u : 0u) | ((v1 < 0.0f) ? 2u : 0u) | ((v2 < 0.0f) ? 4u : 0u) | ((v3 < 0.0f) ? 8u : 0u)
+                         | ((v4 < 0.0f) ? 16u : 0u) | ((v5 < 0.0f) ? 32u : 0u) | ((v6 < 0.0f) ? 64u : 0u) | ((v7 < 0.0f) ? 128u : 0u);
+                     float4 av0 = float4(fabs(v0), fabs(v1), fabs(v2), fabs(v3));
+                     float4 av1 = float4(fabs(v4), fabs(v5), fabs(v6), fabs(v7));
+                     uint group_lanes = 1u << (p.group_shift - 3u);
+                     float g_ss = dot(av0, av0) + dot(av1, av1);
+                     for (uint off = 1u; off < group_lanes; off <<= 1u) g_ss += simd_shuffle_xor(g_ss, ushort(off));
+                     float rms = max(sqrt(g_ss / float(1u << p.group_shift)), 1e-8f);
+                     constexpr float kGrid9[9] = {0.82f, 0.88f, 0.93f, 0.97f, 1.00f, 1.03f, 1.07f, 1.13f, 1.20f};
+";
+
 /// Emits a [`UtilitySpec`] as a Metal compute kernel into `out`.
 ///
 /// Returns the default threadgroup dispatch grid `[gx, gy, gz]`.
@@ -568,49 +615,7 @@ pub fn emit_utility_desc_metal(out: &mut String, sym: &str, spec: &UtilitySpec) 
                          s_hn2[i] = 0.5f * dot(cf, cf);\n\
                      }}\n\
                      threadgroup_barrier(mem_flags::mem_threadgroup);\n\
-                     uint n_chunks_row = p.k >> 8u;\n\
-                     ulong total_chunks = ulong(p.rows) * ulong(n_chunks_row);\n\
-                     ulong chunk_id = ulong(tgid.x) * 4ul + ulong(sg);\n\
-                     if (chunk_id >= total_chunks || n_chunks_row == 0u) return;\n\
-                     uint row = uint(chunk_id / ulong(n_chunks_row));\n\
-                     uint ch = uint(chunk_id % ulong(n_chunks_row));\n\
-                     uint exp_idx = (p.rows_per_expert > 0u) ? (row / p.rows_per_expert) : 0u;\n\
-                     float gs2 = gs2_per_expert[exp_idx];\n\
-                     uint c0 = (ch << 8u) + (lane << 3u);\n\
-                     uint b16 = c0 >> 4u;\n\
-                     float nv_sc = ::e4m3_to_f32(w_s[ulong(row) * ulong(p.k >> 4u) + ulong(b16)]) * gs2;\n\
-                     device const uchar* qp = w_q + ulong(row) * ulong(p.k >> 1u) + ulong(c0 >> 1u);\n\
-                     uchar q0 = qp[0], q1 = qp[1], q2 = qp[2], q3 = qp[3];\n\
-                     float v0 = laminar_metal::E2M1_LUT[q0 & 0xfu] * nv_sc, v1 = laminar_metal::E2M1_LUT[q0 >> 4u] * nv_sc;\n\
-                     float v2 = laminar_metal::E2M1_LUT[q1 & 0xfu] * nv_sc, v3 = laminar_metal::E2M1_LUT[q1 >> 4u] * nv_sc;\n\
-                     float v4 = laminar_metal::E2M1_LUT[q2 & 0xfu] * nv_sc, v5 = laminar_metal::E2M1_LUT[q2 >> 4u] * nv_sc;\n\
-                     float v6 = laminar_metal::E2M1_LUT[q3 & 0xfu] * nv_sc, v7 = laminar_metal::E2M1_LUT[q3 >> 4u] * nv_sc;\n\
-                     {{ float t; t = v0 - v1; v0 = v0 + v1; v1 = t; t = v2 - v3; v2 = v2 + v3; v3 = t; t = v4 - v5; v4 = v4 + v5; v5 = t; t = v6 - v7; v6 = v6 + v7; v7 = t; }}\n\
-                     {{ float a0 = v0, a1 = v1, b0 = v2, b1 = v3; v0 = a0 + b0; v1 = a1 + b1; v2 = a0 - b0; v3 = a1 - b1; }}\n\
-                     {{ float a0 = v4, a1 = v5, b0 = v6, b1 = v7; v4 = a0 + b0; v5 = a1 + b1; v6 = a0 - b0; v7 = a1 - b1; }}\n\
-                     {{ float t; t = v0 - v4; v0 = v0 + v4; v4 = t; t = v1 - v5; v1 = v1 + v5; v5 = t; t = v2 - v6; v2 = v2 + v6; v6 = t; t = v3 - v7; v3 = v3 + v7; v7 = t; }}\n\
-                     for (uint bit = 1u; bit <= 16u; bit <<= 1u) {{\n\
-                         bool lower = ((lane & bit) == 0u);\n\
-                         float o0 = simd_shuffle_xor(v0, ushort(bit)); v0 = lower ? (v0 + o0) : (o0 - v0);\n\
-                         float o1 = simd_shuffle_xor(v1, ushort(bit)); v1 = lower ? (v1 + o1) : (o1 - v1);\n\
-                         float o2 = simd_shuffle_xor(v2, ushort(bit)); v2 = lower ? (v2 + o2) : (o2 - v2);\n\
-                         float o3 = simd_shuffle_xor(v3, ushort(bit)); v3 = lower ? (v3 + o3) : (o3 - v3);\n\
-                         float o4 = simd_shuffle_xor(v4, ushort(bit)); v4 = lower ? (v4 + o4) : (o4 - v4);\n\
-                         float o5 = simd_shuffle_xor(v5, ushort(bit)); v5 = lower ? (v5 + o5) : (o5 - v5);\n\
-                         float o6 = simd_shuffle_xor(v6, ushort(bit)); v6 = lower ? (v6 + o6) : (o6 - v6);\n\
-                         float o7 = simd_shuffle_xor(v7, ushort(bit)); v7 = lower ? (v7 + o7) : (o7 - v7);\n\
-                     }}\n\
-                     v0 *= 0.0625f; v1 *= 0.0625f; v2 *= 0.0625f; v3 *= 0.0625f;\n\
-                     v4 *= 0.0625f; v5 *= 0.0625f; v6 *= 0.0625f; v7 *= 0.0625f;\n\
-                     uint sgn = ((v0 < 0.0f) ? 1u : 0u) | ((v1 < 0.0f) ? 2u : 0u) | ((v2 < 0.0f) ? 4u : 0u) | ((v3 < 0.0f) ? 8u : 0u)\n\
-                         | ((v4 < 0.0f) ? 16u : 0u) | ((v5 < 0.0f) ? 32u : 0u) | ((v6 < 0.0f) ? 64u : 0u) | ((v7 < 0.0f) ? 128u : 0u);\n\
-                     float4 av0 = float4(fabs(v0), fabs(v1), fabs(v2), fabs(v3));\n\
-                     float4 av1 = float4(fabs(v4), fabs(v5), fabs(v6), fabs(v7));\n\
-                     uint group_lanes = 1u << (p.group_shift - 3u);\n\
-                     float g_ss = dot(av0, av0) + dot(av1, av1);\n\
-                     for (uint off = 1u; off < group_lanes; off <<= 1u) g_ss += simd_shuffle_xor(g_ss, ushort(off));\n\
-                     float rms = max(sqrt(g_ss / float(1u << p.group_shift)), 1e-8f);\n\
-                     constexpr float kGrid9[9] = {{0.82f, 0.88f, 0.93f, 0.97f, 1.00f, 1.03f, 1.07f, 1.13f, 1.20f}};\n\
+{METAL_ABSVQ_QUANT_FWHT_PROLOGUE}\
                      uint best_i0 = 0u, best_i1 = 0u;\n\
                      half best_sh = half(rms);\n\
                      float best_err = 3.402823466e38f;\n\
@@ -667,49 +672,7 @@ pub fn emit_utility_desc_metal(out: &mut String, sym: &str, spec: &UtilitySpec) 
                      {sig}\n\
                  ) {{\n\
                      (void)tid;\n\
-                     uint n_chunks_row = p.k >> 8u;\n\
-                     ulong total_chunks = ulong(p.rows) * ulong(n_chunks_row);\n\
-                     ulong chunk_id = ulong(tgid.x) * 4ul + ulong(sg);\n\
-                     if (chunk_id >= total_chunks || n_chunks_row == 0u) return;\n\
-                     uint row = uint(chunk_id / ulong(n_chunks_row));\n\
-                     uint ch = uint(chunk_id % ulong(n_chunks_row));\n\
-                     uint exp_idx = (p.rows_per_expert > 0u) ? (row / p.rows_per_expert) : 0u;\n\
-                     float gs2 = gs2_per_expert[exp_idx];\n\
-                     uint c0 = (ch << 8u) + (lane << 3u);\n\
-                     uint b16 = c0 >> 4u;\n\
-                     float nv_sc = ::e4m3_to_f32(w_s[ulong(row) * ulong(p.k >> 4u) + ulong(b16)]) * gs2;\n\
-                     device const uchar* qp = w_q + ulong(row) * ulong(p.k >> 1u) + ulong(c0 >> 1u);\n\
-                     uchar q0 = qp[0], q1 = qp[1], q2 = qp[2], q3 = qp[3];\n\
-                     float v0 = laminar_metal::E2M1_LUT[q0 & 0xfu] * nv_sc, v1 = laminar_metal::E2M1_LUT[q0 >> 4u] * nv_sc;\n\
-                     float v2 = laminar_metal::E2M1_LUT[q1 & 0xfu] * nv_sc, v3 = laminar_metal::E2M1_LUT[q1 >> 4u] * nv_sc;\n\
-                     float v4 = laminar_metal::E2M1_LUT[q2 & 0xfu] * nv_sc, v5 = laminar_metal::E2M1_LUT[q2 >> 4u] * nv_sc;\n\
-                     float v6 = laminar_metal::E2M1_LUT[q3 & 0xfu] * nv_sc, v7 = laminar_metal::E2M1_LUT[q3 >> 4u] * nv_sc;\n\
-                     {{ float t; t = v0 - v1; v0 = v0 + v1; v1 = t; t = v2 - v3; v2 = v2 + v3; v3 = t; t = v4 - v5; v4 = v4 + v5; v5 = t; t = v6 - v7; v6 = v6 + v7; v7 = t; }}\n\
-                     {{ float a0 = v0, a1 = v1, b0 = v2, b1 = v3; v0 = a0 + b0; v1 = a1 + b1; v2 = a0 - b0; v3 = a1 - b1; }}\n\
-                     {{ float a0 = v4, a1 = v5, b0 = v6, b1 = v7; v4 = a0 + b0; v5 = a1 + b1; v6 = a0 - b0; v7 = a1 - b1; }}\n\
-                     {{ float t; t = v0 - v4; v0 = v0 + v4; v4 = t; t = v1 - v5; v1 = v1 + v5; v5 = t; t = v2 - v6; v2 = v2 + v6; v6 = t; t = v3 - v7; v3 = v3 + v7; v7 = t; }}\n\
-                     for (uint bit = 1u; bit <= 16u; bit <<= 1u) {{\n\
-                         bool lower = ((lane & bit) == 0u);\n\
-                         float o0 = simd_shuffle_xor(v0, ushort(bit)); v0 = lower ? (v0 + o0) : (o0 - v0);\n\
-                         float o1 = simd_shuffle_xor(v1, ushort(bit)); v1 = lower ? (v1 + o1) : (o1 - v1);\n\
-                         float o2 = simd_shuffle_xor(v2, ushort(bit)); v2 = lower ? (v2 + o2) : (o2 - v2);\n\
-                         float o3 = simd_shuffle_xor(v3, ushort(bit)); v3 = lower ? (v3 + o3) : (o3 - v3);\n\
-                         float o4 = simd_shuffle_xor(v4, ushort(bit)); v4 = lower ? (v4 + o4) : (o4 - v4);\n\
-                         float o5 = simd_shuffle_xor(v5, ushort(bit)); v5 = lower ? (v5 + o5) : (o5 - v5);\n\
-                         float o6 = simd_shuffle_xor(v6, ushort(bit)); v6 = lower ? (v6 + o6) : (o6 - v6);\n\
-                         float o7 = simd_shuffle_xor(v7, ushort(bit)); v7 = lower ? (v7 + o7) : (o7 - v7);\n\
-                     }}\n\
-                     v0 *= 0.0625f; v1 *= 0.0625f; v2 *= 0.0625f; v3 *= 0.0625f;\n\
-                     v4 *= 0.0625f; v5 *= 0.0625f; v6 *= 0.0625f; v7 *= 0.0625f;\n\
-                     uint sgn = ((v0 < 0.0f) ? 1u : 0u) | ((v1 < 0.0f) ? 2u : 0u) | ((v2 < 0.0f) ? 4u : 0u) | ((v3 < 0.0f) ? 8u : 0u)\n\
-                         | ((v4 < 0.0f) ? 16u : 0u) | ((v5 < 0.0f) ? 32u : 0u) | ((v6 < 0.0f) ? 64u : 0u) | ((v7 < 0.0f) ? 128u : 0u);\n\
-                     float4 av0 = float4(fabs(v0), fabs(v1), fabs(v2), fabs(v3));\n\
-                     float4 av1 = float4(fabs(v4), fabs(v5), fabs(v6), fabs(v7));\n\
-                     uint group_lanes = 1u << (p.group_shift - 3u);\n\
-                     float g_ss = dot(av0, av0) + dot(av1, av1);\n\
-                     for (uint off = 1u; off < group_lanes; off <<= 1u) g_ss += simd_shuffle_xor(g_ss, ushort(off));\n\
-                     float rms = max(sqrt(g_ss / float(1u << p.group_shift)), 1e-8f);\n\
-                     constexpr float kGrid9[9] = {{0.82f, 0.88f, 0.93f, 0.97f, 1.00f, 1.03f, 1.07f, 1.13f, 1.20f}};\n\
+{METAL_ABSVQ_QUANT_FWHT_PROLOGUE}\
                      device const uchar4* cb4 = (device const uchar4*)cb_u8;\n\
                      uint best_idx = 0u;\n\
                      half best_sh = half(rms);\n\
@@ -802,49 +765,7 @@ pub fn emit_utility_desc_metal(out: &mut String, sym: &str, spec: &UtilitySpec) 
                          s_hn2[i] = 0.5f * (dot(c0f, c0f) + dot(c1f, c1f));\n\
                      }}\n\
                      threadgroup_barrier(mem_flags::mem_threadgroup);\n\
-                     uint n_chunks_row = p.k >> 8u;\n\
-                     ulong total_chunks = ulong(p.rows) * ulong(n_chunks_row);\n\
-                     ulong chunk_id = ulong(tgid.x) * 4ul + ulong(sg);\n\
-                     if (chunk_id >= total_chunks || n_chunks_row == 0u) return;\n\
-                     uint row = uint(chunk_id / ulong(n_chunks_row));\n\
-                     uint ch = uint(chunk_id % ulong(n_chunks_row));\n\
-                     uint exp_idx = (p.rows_per_expert > 0u) ? (row / p.rows_per_expert) : 0u;\n\
-                     float gs2 = gs2_per_expert[exp_idx];\n\
-                     uint c0 = (ch << 8u) + (lane << 3u);\n\
-                     uint b16 = c0 >> 4u;\n\
-                     float nv_sc = ::e4m3_to_f32(w_s[ulong(row) * ulong(p.k >> 4u) + ulong(b16)]) * gs2;\n\
-                     device const uchar* qp = w_q + ulong(row) * ulong(p.k >> 1u) + ulong(c0 >> 1u);\n\
-                     uchar q0 = qp[0], q1 = qp[1], q2 = qp[2], q3 = qp[3];\n\
-                     float v0 = laminar_metal::E2M1_LUT[q0 & 0xfu] * nv_sc, v1 = laminar_metal::E2M1_LUT[q0 >> 4u] * nv_sc;\n\
-                     float v2 = laminar_metal::E2M1_LUT[q1 & 0xfu] * nv_sc, v3 = laminar_metal::E2M1_LUT[q1 >> 4u] * nv_sc;\n\
-                     float v4 = laminar_metal::E2M1_LUT[q2 & 0xfu] * nv_sc, v5 = laminar_metal::E2M1_LUT[q2 >> 4u] * nv_sc;\n\
-                     float v6 = laminar_metal::E2M1_LUT[q3 & 0xfu] * nv_sc, v7 = laminar_metal::E2M1_LUT[q3 >> 4u] * nv_sc;\n\
-                     {{ float t; t = v0 - v1; v0 = v0 + v1; v1 = t; t = v2 - v3; v2 = v2 + v3; v3 = t; t = v4 - v5; v4 = v4 + v5; v5 = t; t = v6 - v7; v6 = v6 + v7; v7 = t; }}\n\
-                     {{ float a0 = v0, a1 = v1, b0 = v2, b1 = v3; v0 = a0 + b0; v1 = a1 + b1; v2 = a0 - b0; v3 = a1 - b1; }}\n\
-                     {{ float a0 = v4, a1 = v5, b0 = v6, b1 = v7; v4 = a0 + b0; v5 = a1 + b1; v6 = a0 - b0; v7 = a1 - b1; }}\n\
-                     {{ float t; t = v0 - v4; v0 = v0 + v4; v4 = t; t = v1 - v5; v1 = v1 + v5; v5 = t; t = v2 - v6; v2 = v2 + v6; v6 = t; t = v3 - v7; v3 = v3 + v7; v7 = t; }}\n\
-                     for (uint bit = 1u; bit <= 16u; bit <<= 1u) {{\n\
-                         bool lower = ((lane & bit) == 0u);\n\
-                         float o0 = simd_shuffle_xor(v0, ushort(bit)); v0 = lower ? (v0 + o0) : (o0 - v0);\n\
-                         float o1 = simd_shuffle_xor(v1, ushort(bit)); v1 = lower ? (v1 + o1) : (o1 - v1);\n\
-                         float o2 = simd_shuffle_xor(v2, ushort(bit)); v2 = lower ? (v2 + o2) : (o2 - v2);\n\
-                         float o3 = simd_shuffle_xor(v3, ushort(bit)); v3 = lower ? (v3 + o3) : (o3 - v3);\n\
-                         float o4 = simd_shuffle_xor(v4, ushort(bit)); v4 = lower ? (v4 + o4) : (o4 - v4);\n\
-                         float o5 = simd_shuffle_xor(v5, ushort(bit)); v5 = lower ? (v5 + o5) : (o5 - v5);\n\
-                         float o6 = simd_shuffle_xor(v6, ushort(bit)); v6 = lower ? (v6 + o6) : (o6 - v6);\n\
-                         float o7 = simd_shuffle_xor(v7, ushort(bit)); v7 = lower ? (v7 + o7) : (o7 - v7);\n\
-                     }}\n\
-                     v0 *= 0.0625f; v1 *= 0.0625f; v2 *= 0.0625f; v3 *= 0.0625f;\n\
-                     v4 *= 0.0625f; v5 *= 0.0625f; v6 *= 0.0625f; v7 *= 0.0625f;\n\
-                     uint sgn = ((v0 < 0.0f) ? 1u : 0u) | ((v1 < 0.0f) ? 2u : 0u) | ((v2 < 0.0f) ? 4u : 0u) | ((v3 < 0.0f) ? 8u : 0u)\n\
-                         | ((v4 < 0.0f) ? 16u : 0u) | ((v5 < 0.0f) ? 32u : 0u) | ((v6 < 0.0f) ? 64u : 0u) | ((v7 < 0.0f) ? 128u : 0u);\n\
-                     float4 av0 = float4(fabs(v0), fabs(v1), fabs(v2), fabs(v3));\n\
-                     float4 av1 = float4(fabs(v4), fabs(v5), fabs(v6), fabs(v7));\n\
-                     uint group_lanes = 1u << (p.group_shift - 3u);\n\
-                     float g_ss = dot(av0, av0) + dot(av1, av1);\n\
-                     for (uint off = 1u; off < group_lanes; off <<= 1u) g_ss += simd_shuffle_xor(g_ss, ushort(off));\n\
-                     float rms = max(sqrt(g_ss / float(1u << p.group_shift)), 1e-8f);\n\
-                     constexpr float kGrid9[9] = {{0.82f, 0.88f, 0.93f, 0.97f, 1.00f, 1.03f, 1.07f, 1.13f, 1.20f}};\n\
+{METAL_ABSVQ_QUANT_FWHT_PROLOGUE}\
                      uint best_idx = 0u;\n\
                      half best_sh = half(rms);\n\
                      float best_err = 3.402823466e38f;\n\

@@ -15,8 +15,10 @@ use crate::dsl::{
     schedule::{PdlTrigger, ReduceScope, TargetArch, TileSchedule},
     spec::{ArgRole, KernelProgram, QuantEncoding},
     tile_ir::{
-        IndexCond, IndexExpr, TileBinaryOp, TileDomain, TileExpr, TileParam, TileProgramSpec,
-        TileReduceKind, TileStmt, TileStoreOp, TileUnaryOp, ValueKind,
+        ExtractedReduce, IndexCond, IndexExpr, TileBinaryOp, TileDomain, TileExpr, TileParam,
+        TileProgramSpec, TileReduceKind, TileStmt, TileStoreOp, TileUnaryOp, ValueKind,
+        body_has_store, body_mutates_any, collect_stmt_vars, extract_reductions, reduce_identity,
+        stmt_contains_reduction, stmt_defined_or_mutated_var,
     },
 };
 
@@ -2707,78 +2709,6 @@ impl CudaLowerCtx<'_> {
     }
 }
 
-struct ExtractedReduce {
-    id: usize,
-    kind: TileReduceKind,
-    is_mean: bool,
-    inner: TileExpr,
-}
-
-fn extract_reductions(
-    expr: &TileExpr,
-    out: &mut Vec<ExtractedReduce>,
-    next_id: &mut usize,
-) -> TileExpr {
-    match expr {
-        TileExpr::Reduce { kind, expr: inner } => {
-            let id = *next_id;
-            *next_id += 1;
-            out.push(ExtractedReduce {
-                id,
-                kind: *kind,
-                is_mean: false,
-                inner: (**inner).clone(),
-            });
-            TileExpr::Var(format!("_red_{id}"))
-        }
-        TileExpr::Mean(inner) => {
-            let id = *next_id;
-            *next_id += 1;
-            out.push(ExtractedReduce {
-                id,
-                kind: TileReduceKind::Sum,
-                is_mean: true,
-                inner: (**inner).clone(),
-            });
-            TileExpr::Var(format!("_red_{id}"))
-        }
-        TileExpr::Fwht256(inner) => TileExpr::fwht256(extract_reductions(inner, out, next_id)),
-        TileExpr::Unary { op, operand } => TileExpr::Unary {
-            op: *op,
-            operand: Box::new(extract_reductions(operand, out, next_id)),
-        },
-        TileExpr::Binary { op, lhs, rhs } => TileExpr::Binary {
-            op: *op,
-            lhs: Box::new(extract_reductions(lhs, out, next_id)),
-            rhs: Box::new(extract_reductions(rhs, out, next_id)),
-        },
-        TileExpr::Fma { a, b, c } => TileExpr::Fma {
-            a: Box::new(extract_reductions(a, out, next_id)),
-            b: Box::new(extract_reductions(b, out, next_id)),
-            c: Box::new(extract_reductions(c, out, next_id)),
-        },
-        TileExpr::LoadScalarOpt {
-            buf,
-            index,
-            default,
-        } => TileExpr::LoadScalarOpt {
-            buf: buf.clone(),
-            index: index.clone(),
-            default: Box::new(extract_reductions(default, out, next_id)),
-        },
-        TileExpr::Select {
-            cond,
-            then_val,
-            else_val,
-        } => TileExpr::Select {
-            cond: Box::new(extract_reductions(cond, out, next_id)),
-            then_val: Box::new(extract_reductions(then_val, out, next_id)),
-            else_val: Box::new(extract_reductions(else_val, out, next_id)),
-        },
-        other => other.clone(),
-    }
-}
-
 fn emit_unpack_packed_bf16(
     out: &mut String,
     indent: &str,
@@ -2874,14 +2804,6 @@ fn emit_binary_cuda(op: TileBinaryOp, lhs: &str, rhs: &str) -> String {
         TileBinaryOp::Div => format!("({lhs} / {rhs})"),
         TileBinaryOp::Max => format!("fmaxf({lhs}, {rhs})"),
         TileBinaryOp::Min => format!("fminf({lhs}, {rhs})"),
-    }
-}
-
-const fn reduce_identity(kind: TileReduceKind) -> &'static str {
-    match kind {
-        TileReduceKind::Sum => "0.0f",
-        TileReduceKind::Max => "-3.402823466e+38f",
-        TileReduceKind::Min => "3.402823466e+38f",
     }
 }
 
@@ -3140,120 +3062,4 @@ fn index_uses_load_int(expr: &IndexExpr) -> bool {
         } => index_uses_load_int(then_val) || index_uses_load_int(else_val),
         _ => false,
     }
-}
-
-fn stmt_contains_reduction(stmt: &TileStmt) -> bool {
-    match stmt {
-        TileStmt::Let { expr, .. } | TileStmt::Assign { expr, .. } => expr.contains_reduction(),
-        TileStmt::Store { value, .. }
-        | TileStmt::StoreScalar { value, .. }
-        | TileStmt::StorePtrTile { value, .. } => value.contains_reduction(),
-        TileStmt::LetInt { .. }
-        | TileStmt::AssignInt { .. }
-        | TileStmt::StoreInt { .. }
-        | TileStmt::StorePtrInt { .. } => false,
-        TileStmt::If {
-            then_body,
-            else_body,
-            ..
-        } => {
-            then_body.iter().any(stmt_contains_reduction)
-                || else_body.iter().any(stmt_contains_reduction)
-        }
-        TileStmt::Once { body } | TileStmt::ForUnroll { body, .. } => {
-            body.iter().any(stmt_contains_reduction)
-        }
-    }
-}
-
-fn collect_stmt_vars(stmt: &TileStmt, out: &mut BTreeSet<String>) {
-    match stmt {
-        TileStmt::Let { expr, .. } => expr.collect_vars(out),
-        TileStmt::Assign { name, expr, .. } => {
-            out.insert(name.clone());
-            expr.collect_vars(out);
-        }
-        TileStmt::Store { value, .. }
-        | TileStmt::StoreScalar { value, .. }
-        | TileStmt::StorePtrTile { value, .. } => {
-            value.collect_vars(out);
-        }
-        TileStmt::LetInt { .. }
-        | TileStmt::AssignInt { .. }
-        | TileStmt::StoreInt { .. }
-        | TileStmt::StorePtrInt { .. } => {}
-        TileStmt::If {
-            then_body,
-            else_body,
-            ..
-        } => {
-            for s in then_body {
-                collect_stmt_vars(s, out);
-            }
-            for s in else_body {
-                collect_stmt_vars(s, out);
-            }
-        }
-        TileStmt::Once { body } | TileStmt::ForUnroll { body, .. } => {
-            for s in body {
-                collect_stmt_vars(s, out);
-            }
-        }
-    }
-}
-
-fn stmt_defined_or_mutated_var(stmt: &TileStmt) -> Option<&str> {
-    match stmt {
-        TileStmt::Let { name, .. } | TileStmt::Assign { name, .. } => Some(name.as_str()),
-        TileStmt::Store { .. }
-        | TileStmt::StoreScalar { .. }
-        | TileStmt::LetInt { .. }
-        | TileStmt::AssignInt { .. }
-        | TileStmt::StoreInt { .. }
-        | TileStmt::StorePtrInt { .. }
-        | TileStmt::StorePtrTile { .. }
-        | TileStmt::If { .. }
-        | TileStmt::Once { .. }
-        | TileStmt::ForUnroll { .. } => None,
-    }
-}
-
-fn body_has_store(body: &[TileStmt]) -> bool {
-    body.iter().any(|s| match s {
-        TileStmt::Store { .. }
-        | TileStmt::StoreScalar { .. }
-        | TileStmt::StoreInt { .. }
-        | TileStmt::StorePtrInt { .. }
-        | TileStmt::StorePtrTile { .. } => true,
-        TileStmt::If {
-            then_body,
-            else_body,
-            ..
-        } => body_has_store(then_body) || body_has_store(else_body),
-        TileStmt::Once { body: inner } | TileStmt::ForUnroll { body: inner, .. } => {
-            body_has_store(inner)
-        }
-        _ => false,
-    })
-}
-
-fn body_mutates_any(body: &[TileStmt], vars: &BTreeSet<String>) -> bool {
-    body.iter().any(|s| match s {
-        TileStmt::Assign { name, .. } | TileStmt::Let { name, .. } => vars.contains(name),
-        TileStmt::If {
-            then_body,
-            else_body,
-            ..
-        } => body_mutates_any(then_body, vars) || body_mutates_any(else_body, vars),
-        TileStmt::Once { body: inner } | TileStmt::ForUnroll { body: inner, .. } => {
-            body_mutates_any(inner, vars)
-        }
-        TileStmt::Store { .. }
-        | TileStmt::StoreScalar { .. }
-        | TileStmt::LetInt { .. }
-        | TileStmt::AssignInt { .. }
-        | TileStmt::StoreInt { .. }
-        | TileStmt::StorePtrInt { .. }
-        | TileStmt::StorePtrTile { .. } => false,
-    })
 }

@@ -1116,6 +1116,59 @@ pub(super) fn launch_bounds_attr(sched: &TileSchedule) -> String {
     }
 }
 
+/// Formats a declarative `TileParam` list as a CUDA `__global__` parameter list.
+pub(crate) fn format_cuda_tile_signature(
+    params: &[crate::dsl::tile_ir::TileParam],
+    pdl_enabled: bool,
+    restrict_output: bool,
+) -> String {
+    params
+        .iter()
+        .map(|p| match p {
+            crate::dsl::tile_ir::TileParam::Buffer {
+                name,
+                role,
+                encoding,
+                read_only,
+                ..
+            } => {
+                let c_ty = encoding.cuda_storage_type();
+                let const_q = if *read_only { "const " } else { "" };
+                let restrict_q = if role.allows_cuda_restrict(pdl_enabled)
+                    || (restrict_output && *role == ArgRole::Output && !*read_only)
+                {
+                    " __restrict__"
+                } else {
+                    ""
+                };
+                format!("{const_q}{c_ty}*{restrict_q} {name}")
+            }
+            crate::dsl::tile_ir::TileParam::Scalar { name, encoding } => {
+                let c_ty = match encoding {
+                    QuantEncoding::I32 => "int",
+                    other => other.cuda_storage_type(),
+                };
+                format!("{c_ty} {name}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",\n    ")
+}
+
+/// Formats cluster + `__launch_bounds__` CUDA attributes for declarative IR kernels.
+pub(crate) fn cuda_launch_attrs(sched: &TileSchedule, is_sm89: bool) -> String {
+    let cluster = cluster_attr(sched, is_sm89);
+    let threads = sched.block_threads.max(32);
+    if sched.occupancy.min_blocks_per_sm > 0 {
+        format!(
+            "{cluster}__launch_bounds__({}, {})",
+            threads, sched.occupancy.min_blocks_per_sm
+        )
+    } else {
+        format!("{cluster}__launch_bounds__({threads})")
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "Emits self-contained CUDA PTX helper prologue matching Siphon headers."

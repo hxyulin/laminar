@@ -170,6 +170,211 @@ impl MoeWeightEnc {
                 | Self::AbsVq8d16
         )
     }
+
+    /// Returns the shared [`MoeQuantDecodeSpec`] for quantized MoE encodings
+    /// (`AbsVq4d256`, `AbsVq4096`, `AbsVq8d256`, `AbsVq8d16`, `AbsVq256`, `Mxfp4`, `Nvfp4`,
+    /// `Nvfp4Pe`), or `None` for dense / non-block formats.
+    #[must_use]
+    pub(crate) const fn quant_decode_spec(self) -> Option<MoeQuantDecodeSpec> {
+        MoeQuantDecodeSpec::for_enc(self)
+    }
+}
+
+/// Compact per-encoding schedule & bit-layout specification shared across CUDA, Metal, and
+/// Vulkan MoE codegen for AbsVQ (`4d256`, `4096`, `8d256`, `8d16`, `256`) and E2M1 block
+/// (`Mxfp4`, `Nvfp4`, `Nvfp4Pe`) formats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MoeQuantDecodeSpec {
+    pub(crate) enc: MoeWeightEnc,
+    /// Bytes per 256-weight AbsVQ chunk (`96`, `80`, `64`, `48`; `0` for non-AbsVQ).
+    pub(crate) chunk_bytes: u32,
+    /// 128-bit `uint4` loads per 256-weight AbsVQ chunk (`chunk_bytes / 16`: `6`, `5`, `4`, `3`).
+    pub(crate) u4_per_chunk: u32,
+    /// Number of codebook entries (`256`, `4096`, `16`; `0` for non-AbsVQ).
+    pub(crate) cb_entries: u32,
+    /// True for 4D codebook (2 indices per 8-element lane); false for 8D codebook.
+    pub(crate) is_4d: bool,
+    /// True for legacy `AbsVq256` (`uint16_t*` code buffer instead of `uint8_t*`).
+    pub(crate) is_u16_codes: bool,
+    /// True when the CUDA SMEM codebook + pipelined `uint4` streaming schedule applies.
+    pub(crate) has_smem_lut_pipeline: bool,
+    /// Number of `float4` entries in Metal threadgroup codebook LUT (`256`, `512`, `32`).
+    pub(crate) metal_tg_cb_f4: u32,
+    /// E2M1 block size log2 (`4` for NVFP4 block-16, `5` for MXFP4 block-32; `0` otherwise).
+    pub(crate) e2m1_block_shift: u32,
+}
+
+impl MoeQuantDecodeSpec {
+    #[must_use]
+    pub(crate) const fn for_enc(enc: MoeWeightEnc) -> Option<Self> {
+        match enc {
+            MoeWeightEnc::AbsVq4d256 => Some(Self {
+                enc,
+                chunk_bytes: 96,
+                u4_per_chunk: 6,
+                cb_entries: 256,
+                is_4d: true,
+                is_u16_codes: false,
+                has_smem_lut_pipeline: true,
+                metal_tg_cb_f4: 256,
+                e2m1_block_shift: 0,
+            }),
+            MoeWeightEnc::AbsVq4096 => Some(Self {
+                enc,
+                chunk_bytes: 80,
+                u4_per_chunk: 5,
+                cb_entries: 4096,
+                is_4d: false,
+                is_u16_codes: false,
+                has_smem_lut_pipeline: false,
+                metal_tg_cb_f4: 0,
+                e2m1_block_shift: 0,
+            }),
+            MoeWeightEnc::AbsVq8d256 => Some(Self {
+                enc,
+                chunk_bytes: 64,
+                u4_per_chunk: 4,
+                cb_entries: 256,
+                is_4d: false,
+                is_u16_codes: false,
+                has_smem_lut_pipeline: true,
+                metal_tg_cb_f4: 512,
+                e2m1_block_shift: 0,
+            }),
+            MoeWeightEnc::AbsVq8d16 => Some(Self {
+                enc,
+                chunk_bytes: 48,
+                u4_per_chunk: 3,
+                cb_entries: 16,
+                is_4d: false,
+                is_u16_codes: false,
+                has_smem_lut_pipeline: true,
+                metal_tg_cb_f4: 32,
+                e2m1_block_shift: 0,
+            }),
+            MoeWeightEnc::AbsVq256 => Some(Self {
+                enc,
+                chunk_bytes: 64,
+                u4_per_chunk: 4,
+                cb_entries: 256,
+                is_4d: false,
+                is_u16_codes: true,
+                has_smem_lut_pipeline: false,
+                metal_tg_cb_f4: 0,
+                e2m1_block_shift: 0,
+            }),
+            MoeWeightEnc::Mxfp4 => Some(Self {
+                enc,
+                chunk_bytes: 0,
+                u4_per_chunk: 0,
+                cb_entries: 0,
+                is_4d: false,
+                is_u16_codes: false,
+                has_smem_lut_pipeline: false,
+                metal_tg_cb_f4: 0,
+                e2m1_block_shift: 5,
+            }),
+            MoeWeightEnc::Nvfp4 | MoeWeightEnc::Nvfp4Pe => Some(Self {
+                enc,
+                chunk_bytes: 0,
+                u4_per_chunk: 0,
+                cb_entries: 0,
+                is_4d: false,
+                is_u16_codes: false,
+                has_smem_lut_pipeline: false,
+                metal_tg_cb_f4: 0,
+                e2m1_block_shift: 4,
+            }),
+            _ => None,
+        }
+    }
+
+    /// CUDA extraction of `{pfx}idx` / `{pfx}sgn` (or `{pfx}idxs` for 4D) from an AbsVQ chunk
+    /// pointer `sq_var` (`const uint8_t*`) for one lane.
+    #[must_use]
+    pub(crate) fn cuda_extract_absvq_chunk(self, sq_var: &str, pfx: &str) -> String {
+        match self.enc {
+            MoeWeightEnc::AbsVq8d16 => format!(
+                "const uint8_t {pfx}nb = {sq_var}[lane >> 1u];\n\
+                 const uint32_t {pfx}idx = ((lane & 1u) != 0u) ? ({pfx}nb >> 4u) : ({pfx}nb & 0x0fu);\n\
+                 const uint32_t {pfx}sgn = {sq_var}[16u + lane];"
+            ),
+            MoeWeightEnc::AbsVq8d256 => format!(
+                "const uint16_t {pfx}cd = reinterpret_cast<const uint16_t*>({sq_var})[lane];\n\
+                 const uint32_t {pfx}idx = {pfx}cd & 0xffu;\n\
+                 const uint32_t {pfx}sgn = {pfx}cd >> 8u;"
+            ),
+            MoeWeightEnc::AbsVq4096 => format!(
+                "const uint32_t {pfx}idx = odd_lane\n\
+                     ? ((static_cast<uint32_t>({sq_var}[pair_off + 1u]) >> 4u) | (static_cast<uint32_t>({sq_var}[pair_off + 2u]) << 4u))\n\
+                     : (static_cast<uint32_t>({sq_var}[pair_off]) | ((static_cast<uint32_t>({sq_var}[pair_off + 1u]) & 0x0fu) << 8u));\n\
+                 const uint32_t {pfx}sgn = {sq_var}[48u + lane];"
+            ),
+            MoeWeightEnc::AbsVq4d256 => format!(
+                "const uint32_t {pfx}idxs = *reinterpret_cast<const uint16_t*>({sq_var} + lane * 2u);\n\
+                 const uint32_t {pfx}sgn = {sq_var}[64u + lane];"
+            ),
+            _ => unreachable!("not a byte-packed AbsVQ chunk encoding"),
+        }
+    }
+
+    /// Metal extraction of `{pfx}idx`/`{pfx}sgn` (or `{pfx}idxs`/`{pfx}sgn` for 4D) from `ch_var`.
+    #[must_use]
+    pub(crate) fn metal_extract_absvq_chunk(self, ch_var: &str, pfx: &str) -> String {
+        match self.enc {
+            MoeWeightEnc::AbsVq8d16 => format!(
+                "uchar {pfx}nb = {ch_var}[lane >> 1u];\n\
+                 uint {pfx}idx = ((lane & 1u) != 0u) ? uint({pfx}nb >> 4u) : uint({pfx}nb & 0x0fu);\n\
+                 uint {pfx}sgn = uint({ch_var}[16u + lane]);"
+            ),
+            MoeWeightEnc::AbsVq8d256 => format!(
+                "ushort {pfx}cd = *(device const ushort*)({ch_var} + lane * 2u);\n\
+                 uint {pfx}idx = uint({pfx}cd & 0xffu);\n\
+                 uint {pfx}sgn = uint({pfx}cd >> 8u);"
+            ),
+            MoeWeightEnc::AbsVq4096 => format!(
+                "uint {pfx}idx = odd_lane\n\
+                     ? ((uint({ch_var}[pair_off + 1u]) >> 4u) | (uint({ch_var}[pair_off + 2u]) << 4u))\n\
+                     : (uint({ch_var}[pair_off]) | ((uint({ch_var}[pair_off + 1u]) & 0x0fu) << 8u));\n\
+                 uint {pfx}sgn = uint({ch_var}[48u + lane]);"
+            ),
+            MoeWeightEnc::AbsVq4d256 => format!(
+                "uint {pfx}idxs = uint(*(device const ushort*)({ch_var} + lane * 2u));\n\
+                 uint {pfx}sgn = uint({ch_var}[64u + lane]);"
+            ),
+            _ => unreachable!("not a byte-packed AbsVQ chunk encoding"),
+        }
+    }
+
+    /// Vulkan GLSL extraction of `{pfx}i0`/`{pfx}i1`/`{pfx}sgn` (4D) or `{pfx}idx`/`{pfx}sgn` (8D)
+    /// from buffer `buf` at offset `q_base` for lane variable `ln_var`.
+    #[must_use]
+    pub(crate) fn vulkan_extract_absvq_chunk(self, buf: &str, ln_var: &str, pfx: &str) -> String {
+        match self.enc {
+            MoeWeightEnc::AbsVq4d256 => format!(
+                "uint {pfx}i0 = uint({buf}[q_base + {ln_var} * 2u]);\n\
+                 uint {pfx}i1 = uint({buf}[q_base + {ln_var} * 2u + 1u]);\n\
+                 uint {pfx}sgn = uint({buf}[q_base + 64u + {ln_var}]);"
+            ),
+            MoeWeightEnc::AbsVq4096 => format!(
+                "uint {pfx}po = ({ln_var} >> 1u) * 3u;\n\
+                 uint {pfx}idx = (({ln_var} & 1u) != 0u)\n\
+                     ? ((uint({buf}[q_base + {pfx}po + 1u]) >> 4u) | (uint({buf}[q_base + {pfx}po + 2u]) << 4u))\n\
+                     : (uint({buf}[q_base + {pfx}po]) | ((uint({buf}[q_base + {pfx}po + 1u]) & 0xFu) << 8u));\n\
+                 uint {pfx}sgn = uint({buf}[q_base + 48u + {ln_var}]);"
+            ),
+            MoeWeightEnc::AbsVq8d256 => format!(
+                "uint {pfx}idx = uint({buf}[q_base + {ln_var} * 2u]);\n\
+                 uint {pfx}sgn = uint({buf}[q_base + {ln_var} * 2u + 1u]);"
+            ),
+            MoeWeightEnc::AbsVq8d16 => format!(
+                "uint {pfx}nb = uint({buf}[q_base + ({ln_var} >> 1u)]);\n\
+                 uint {pfx}idx = (({ln_var} & 1u) != 0u) ? ({pfx}nb >> 4u) : ({pfx}nb & 0xFu);\n\
+                 uint {pfx}sgn = uint({buf}[q_base + 16u + {ln_var}]);"
+            ),
+            _ => unreachable!("not a byte-packed AbsVQ chunk encoding"),
+        }
+    }
 }
 
 /// Fused activation function for routed expert projections.
