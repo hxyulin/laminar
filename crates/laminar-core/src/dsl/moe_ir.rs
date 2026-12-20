@@ -174,6 +174,11 @@ impl MoeWeightEnc {
     /// Returns the shared [`MoeQuantDecodeSpec`] for quantized MoE encodings
     /// (`AbsVq4d256`, `AbsVq4096`, `AbsVq8d256`, `AbsVq8d16`, `AbsVq256`, `Mxfp4`, `Nvfp4`,
     /// `Nvfp4Pe`), or `None` for dense / non-block formats.
+    #[cfg(any(
+        feature = "backend-cuda",
+        feature = "backend-metal",
+        feature = "backend-vulkan"
+    ))]
     #[must_use]
     pub(crate) const fn quant_decode_spec(self) -> Option<MoeQuantDecodeSpec> {
         MoeQuantDecodeSpec::for_enc(self)
@@ -183,6 +188,11 @@ impl MoeWeightEnc {
 /// Compact per-encoding schedule & bit-layout specification shared across CUDA, Metal, and
 /// Vulkan MoE codegen for AbsVQ (`4d256`, `4096`, `8d256`, `8d16`, `256`) and E2M1 block
 /// (`Mxfp4`, `Nvfp4`, `Nvfp4Pe`) formats.
+#[cfg(any(
+    feature = "backend-cuda",
+    feature = "backend-metal",
+    feature = "backend-vulkan"
+))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MoeQuantDecodeSpec {
     pub(crate) enc: MoeWeightEnc,
@@ -204,6 +214,11 @@ pub(crate) struct MoeQuantDecodeSpec {
     pub(crate) e2m1_block_shift: u32,
 }
 
+#[cfg(any(
+    feature = "backend-cuda",
+    feature = "backend-metal",
+    feature = "backend-vulkan"
+))]
 impl MoeQuantDecodeSpec {
     #[must_use]
     pub(crate) const fn for_enc(enc: MoeWeightEnc) -> Option<Self> {
@@ -291,6 +306,7 @@ impl MoeQuantDecodeSpec {
 
     /// CUDA extraction of `{pfx}idx` / `{pfx}sgn` (or `{pfx}idxs` for 4D) from an AbsVQ chunk
     /// pointer `sq_var` (`const uint8_t*`) for one lane.
+    #[cfg(feature = "backend-cuda")]
     #[must_use]
     pub(crate) fn cuda_extract_absvq_chunk(self, sq_var: &str, pfx: &str) -> String {
         match self.enc {
@@ -319,6 +335,7 @@ impl MoeQuantDecodeSpec {
     }
 
     /// Metal extraction of `{pfx}idx`/`{pfx}sgn` (or `{pfx}idxs`/`{pfx}sgn` for 4D) from `ch_var`.
+    #[cfg(feature = "backend-metal")]
     #[must_use]
     pub(crate) fn metal_extract_absvq_chunk(self, ch_var: &str, pfx: &str) -> String {
         match self.enc {
@@ -348,6 +365,7 @@ impl MoeQuantDecodeSpec {
 
     /// Vulkan GLSL extraction of `{pfx}i0`/`{pfx}i1`/`{pfx}sgn` (4D) or `{pfx}idx`/`{pfx}sgn` (8D)
     /// from buffer `buf` at offset `q_base` for lane variable `ln_var`.
+    #[cfg(feature = "backend-vulkan")]
     #[must_use]
     pub(crate) fn vulkan_extract_absvq_chunk(self, buf: &str, ln_var: &str, pfx: &str) -> String {
         match self.enc {

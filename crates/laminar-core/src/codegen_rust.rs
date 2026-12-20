@@ -10,18 +10,19 @@
 
 use std::fmt::Write as _;
 
+#[cfg(feature = "graph")]
 use anyhow::Context as _;
 
+#[cfg(feature = "graph")]
+use crate::graph::{
+    BackendProfile, DEFAULT_BUFFER_ALIGN, MemoryPlan, OptimizationReport, optimize_graph,
+    plan_memory,
+};
+#[cfg(feature = "graph")]
+use crate::lang::typecheck::lower_checked_graph_to_ir;
 use crate::{
     dsl::{KernelAbiParam, KernelBody, KernelProgram, QuantEncoding, TargetArch},
-    graph::{
-        BackendProfile, DEFAULT_BUFFER_ALIGN, MemoryPlan, OptimizationReport, optimize_graph,
-        plan_memory,
-    },
-    lang::{
-        graph_ast::LamModule,
-        typecheck::{lower_checked_graph_to_ir, typecheck_module},
-    },
+    lang::{graph_ast::LamModule, typecheck::typecheck_module},
 };
 
 /// Target host Rust binding flavor emitted by [`emit_rust_bindings`].
@@ -73,27 +74,35 @@ pub fn emit_rust_bindings(
         }
     }
 
-    let profile = match arch {
-        TargetArch::CudaSm120a | TargetArch::CudaSm121a => BackendProfile::CudaSm120,
-        TargetArch::CudaSm90a => BackendProfile::CudaSm90,
-        TargetArch::CudaSm89 => BackendProfile::CudaSm89,
-        TargetArch::CudaSm80 | TargetArch::CudaSm86 => BackendProfile::CudaSm80,
-        TargetArch::CudaSm75 => BackendProfile::CudaSm75,
-        TargetArch::Metal => BackendProfile::Metal,
-        TargetArch::VulkanCoopMat | TargetArch::LevelZero => BackendProfile::Vulkan,
-        TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => {
-            BackendProfile::CpuSimd
-        }
-    };
+    #[cfg(feature = "graph")]
+    {
+        let profile = match arch {
+            TargetArch::CudaSm120a | TargetArch::CudaSm121a => BackendProfile::CudaSm120,
+            TargetArch::CudaSm90a => BackendProfile::CudaSm90,
+            TargetArch::CudaSm89 => BackendProfile::CudaSm89,
+            TargetArch::CudaSm80 | TargetArch::CudaSm86 => BackendProfile::CudaSm80,
+            TargetArch::CudaSm75 => BackendProfile::CudaSm75,
+            TargetArch::Metal => BackendProfile::Metal,
+            TargetArch::VulkanCoopMat | TargetArch::LevelZero => BackendProfile::Vulkan,
+            TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => {
+                BackendProfile::CpuSimd
+            }
+        };
 
-    for cg in &checked_graphs {
-        let ir = lower_checked_graph_to_ir(cg)
-            .with_context(|| format!("lowering graph `{}` for Rust plan codegen", cg.def.name))?;
-        let report = optimize_graph(&ir, &profile.caps());
-        let batch = cg.defaults.get("B").copied().unwrap_or(1) as usize;
-        let seq = cg.defaults.get("S").copied().unwrap_or(1) as usize;
-        let plan = plan_memory(&report.graph, batch, seq, DEFAULT_BUFFER_ALIGN)?;
-        emit_graph_arena_plan(&mut out, &cg.def.name, &report, &plan);
+        for cg in &checked_graphs {
+            let ir = lower_checked_graph_to_ir(cg).with_context(|| {
+                format!("lowering graph `{}` for Rust plan codegen", cg.def.name)
+            })?;
+            let report = optimize_graph(&ir, &profile.caps());
+            let batch = cg.defaults.get("B").copied().unwrap_or(1) as usize;
+            let seq = cg.defaults.get("S").copied().unwrap_or(1) as usize;
+            let plan = plan_memory(&report.graph, batch, seq, DEFAULT_BUFFER_ALIGN)?;
+            emit_graph_arena_plan(&mut out, &cg.def.name, &report, &plan);
+        }
+    }
+    #[cfg(not(feature = "graph"))]
+    if !checked_graphs.is_empty() {
+        anyhow::bail!("laminar-core was built without the `graph` feature");
     }
 
     Ok(out)
@@ -497,6 +506,7 @@ fn has_similar_param_names(names: &[String]) -> bool {
     false
 }
 
+#[cfg(feature = "graph")]
 fn emit_graph_arena_plan(
     out: &mut String,
     graph_name: &str,
@@ -603,6 +613,7 @@ fn rust_ident(raw: &str) -> String {
     }
 }
 
+#[cfg(feature = "graph")]
 fn to_pascal_case(snake: &str) -> String {
     snake
         .split('_')

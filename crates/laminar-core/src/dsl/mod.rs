@@ -17,44 +17,74 @@ pub mod canonical;
 pub mod codec;
 pub mod codec_proofs;
 pub mod contract_ir;
+#[cfg(feature = "backend-cpu-cpp")]
 pub mod cpu_microkernels;
 pub mod cuda_modules;
 pub mod dflash_ir;
+#[cfg(feature = "backend-cuda")]
 pub mod emit_block_cuda;
+#[cfg(feature = "backend-keel")]
 pub mod emit_block_keel;
+#[cfg(feature = "backend-metal")]
 pub mod emit_block_metal;
+#[cfg(feature = "backend-vulkan")]
 pub mod emit_block_vulkan;
 pub mod epilogue;
 pub mod eval_block_ir;
 pub mod ext;
+#[cfg(feature = "backend-cuda")]
 pub mod lower_attention_cuda;
+#[cfg(feature = "backend-metal")]
 pub mod lower_attention_metal;
+#[cfg(feature = "backend-vulkan")]
 pub mod lower_canonical_vulkan;
+#[cfg(feature = "backend-cuda")]
 pub mod lower_contract_cuda;
+#[cfg(feature = "backend-metal")]
 pub mod lower_contract_metal;
+#[cfg(feature = "backend-cpu-cpp")]
 pub mod lower_cpu;
+#[cfg(feature = "backend-cuda")]
 pub mod lower_cuda;
+#[cfg(feature = "backend-cuda")]
 pub mod lower_dflash_cuda;
+#[cfg(feature = "backend-metal")]
 pub mod lower_dflash_metal;
+#[cfg(feature = "backend-level-zero")]
 pub mod lower_level_zero;
+#[cfg(feature = "backend-metal")]
 pub mod lower_metal;
+#[cfg(feature = "backend-cuda")]
 pub mod lower_moe_cuda;
+#[cfg(feature = "backend-metal")]
 pub mod lower_moe_metal;
+#[cfg(feature = "backend-cuda")]
 pub mod lower_scan_cuda;
+#[cfg(feature = "backend-cuda")]
 mod lower_scan_cuda_gdn;
+#[cfg(feature = "backend-metal")]
 pub mod lower_scan_metal;
+#[cfg(feature = "backend-cuda")]
 pub mod lower_tile_cuda;
+#[cfg(feature = "backend-metal")]
 pub mod lower_tile_metal;
+#[cfg(feature = "backend-cuda")]
 pub mod lower_tiled_gemm_cuda;
+#[cfg(feature = "backend-cuda")]
 mod lower_tiled_gemm_cuda_nvfp4;
+#[cfg(feature = "backend-metal")]
 pub mod lower_tiled_gemm_metal;
+#[cfg(feature = "backend-metal")]
 mod lower_tiled_gemm_metal_nvfp4;
 pub mod lower_to_block_ir;
 mod lower_to_block_ir_frontier;
 mod lower_to_block_ir_frontier_ext;
 mod lower_to_block_ir_phase2b;
+#[cfg(feature = "backend-cuda")]
 pub mod lower_utility_cuda;
+#[cfg(feature = "backend-metal")]
 pub mod lower_utility_metal;
+#[cfg(feature = "backend-vulkan")]
 pub mod lower_vulkan;
 pub mod lowered_verifier;
 pub mod manifest;
@@ -62,7 +92,9 @@ pub mod memory_model;
 pub mod moe_ir;
 pub mod presets;
 pub mod quant;
+#[cfg(feature = "reference-eval")]
 pub mod reference_eval;
+pub mod scalar_codec;
 pub mod scalar_ir;
 pub mod scan_ir;
 pub mod schedule;
@@ -73,9 +105,13 @@ pub mod tile_ir;
 pub mod tiled_gemm_ir;
 pub mod tune;
 pub mod utility_ir;
+#[cfg(feature = "vision")]
 pub mod vision;
+#[cfg(all(feature = "vision", feature = "backend-cpu-cpp"))]
 pub mod vision_cpu;
+#[cfg(all(feature = "vision", feature = "backend-level-zero"))]
 pub mod vision_l0;
+#[cfg(feature = "vision")]
 pub mod vision_l0_cnn;
 
 use serde::{Deserialize, Serialize};
@@ -115,12 +151,17 @@ pub use codec_proofs::{
     prove_swa_ring_buffer_exhaustive,
 };
 pub use contract_ir::{AbsVqVariant, ContractGeometry, ContractSpec};
+#[cfg(feature = "backend-cpu-cpp")]
 pub use cpu_microkernels::{CpuMmaShape, cpu_mma_shape, resolve_cpu_mma};
 pub use cuda_modules::{STDLIB_CUDA_MODULES, emit_cuda_stdlib_module};
 pub use dflash_ir::{DflashOp, DflashSpec};
+#[cfg(feature = "backend-cuda")]
 pub use emit_block_cuda::emit_block_kernel_cuda;
-pub use emit_block_keel::{emit_block_kernel_keel, emit_keel_ir};
+#[cfg(feature = "backend-keel")]
+pub use emit_block_keel::emit_block_kernel_keel;
+#[cfg(feature = "backend-metal")]
 pub use emit_block_metal::emit_block_kernel_metal;
+#[cfg(feature = "backend-vulkan")]
 pub use emit_block_vulkan::emit_block_kernel_vulkan;
 pub use epilogue::{EpilogueContext, EpilogueOp, EpilogueRequirements};
 pub use eval_block_ir::{
@@ -129,14 +170,12 @@ pub use eval_block_ir::{
     eval_compiled_block_ir,
 };
 pub use ext::{CustomKernelOp, InlineTarget, PdlMode, SourceLoc};
-pub use lower_cpu::emit_cpu_bundle;
-pub use lower_cuda::emit_cuda_bundle;
+#[cfg(feature = "backend-level-zero")]
 pub use lower_level_zero::{
-    emit_level_zero, emit_level_zero_bundle, emit_level_zero_conv2d_fsv16,
-    level_zero_contract_conv2d_dispatch, level_zero_conv2d_fsv16_dispatch,
-    level_zero_conv2d_fsv16_tile, level_zero_tile_program_dispatch,
+    emit_level_zero_conv2d_fsv16, level_zero_contract_conv2d_dispatch,
+    level_zero_conv2d_fsv16_dispatch, level_zero_conv2d_fsv16_tile,
+    level_zero_tile_program_dispatch,
 };
-pub use lower_metal::emit_metal_bundle;
 pub use lower_to_block_ir::{
     BLOCK_IR_CANONICAL_KERNEL_NAMES, BLOCK_IR_FRONTIER_KERNEL_NAMES, BLOCK_IR_PHASE1_KERNEL_NAMES,
     BLOCK_IR_PHASE2A_KERNEL_NAMES, BLOCK_IR_PHASE2B_KERNEL_NAMES, apply_schedule_transforms,
@@ -156,19 +195,18 @@ pub use memory_model::{
 pub use moe_ir::{MoeActivation, MoeBatchMode, MoeOp, MoeRouterMode, MoeSpec, MoeWeightEnc};
 pub use presets::{PRESET_NAMES, all_presets, preset_by_name};
 pub use quant::{BlockQuantSpec, QuantFormat, ScaleDType, TileLayout};
+#[cfg(feature = "reference-eval")]
 pub use reference_eval::{
-    DeltaRuleConfig, DflashTopkRef, E2M1_TABLE_F64, MoeCsrGroupOutput, MoeExpertNvfp4Input,
-    MoeRouterInput, MoeRouterOutput, Nvfp4GemmInput, Nvfp4GemmOutput, QuantActFp8Ref,
-    QuantActNvfp4Ref, SampleTopkpRef, bf16_to_f64, dequant_int8_row, dequant_mxfp4_block32,
-    dequant_mxfp8_block32, dequant_nvfp4_block16, f16_to_f64, f64_to_bf16, f64_to_f16,
-    f64_to_fp4_e2m1, f64_to_fp8_e4m3, f64_to_ue8m0, fp4_e2m1_to_f64, fp8_e4m3_to_f64,
-    gdn_decay_f64, ref_add_bias_bf16, ref_add_inplace_bf16, ref_argmax_f32, ref_attn_res_mix_bf16,
-    ref_clipped_swiglu_bf16, ref_conv1d_short_bf16, ref_delta_rule_step_bf16,
-    ref_dequant_absvq4d256_f64, ref_dequant_absvq8d16_f64, ref_dequant_absvq8d256_f64,
-    ref_dequant_absvq4096_f64, ref_dflash_attn_bf16, ref_dflash_conv_apply, ref_dflash_pack_taps,
-    ref_dflash_qk_norm_rope_kv_append, ref_dflash_selector_score, ref_dflash_topk_vocab,
-    ref_embed_nvfp4_bf16, ref_fwht256_bf16, ref_fwht256_bf16_to_f32, ref_gated_stream_inject_bf16,
-    ref_gemm_bf16, ref_gemm_fp8_b32_ue8m0_bf16, ref_gemm_nvfp4_w4a16, ref_gemv_int8_rowwise_f32,
+    DeltaRuleConfig, DflashTopkRef, MoeCsrGroupOutput, MoeExpertNvfp4Input, MoeRouterInput,
+    MoeRouterOutput, Nvfp4GemmInput, Nvfp4GemmOutput, QuantActFp8Ref, QuantActNvfp4Ref,
+    SampleTopkpRef, gdn_decay_f64, ref_add_bias_bf16, ref_add_inplace_bf16, ref_argmax_f32,
+    ref_attn_res_mix_bf16, ref_clipped_swiglu_bf16, ref_conv1d_short_bf16,
+    ref_delta_rule_step_bf16, ref_dequant_absvq4d256_f64, ref_dequant_absvq8d16_f64,
+    ref_dequant_absvq8d256_f64, ref_dequant_absvq4096_f64, ref_dflash_attn_bf16,
+    ref_dflash_conv_apply, ref_dflash_pack_taps, ref_dflash_qk_norm_rope_kv_append,
+    ref_dflash_selector_score, ref_dflash_topk_vocab, ref_embed_nvfp4_bf16, ref_fwht256_bf16,
+    ref_fwht256_bf16_to_f32, ref_gated_stream_inject_bf16, ref_gemm_bf16,
+    ref_gemm_fp8_b32_ue8m0_bf16, ref_gemm_nvfp4_w4a16, ref_gemv_int8_rowwise_f32,
     ref_gqa_attn_bf16, ref_gqa_attn_bf16_batched, ref_gqa_attn_bf16_splitk, ref_gqa_attn_nvfp4,
     ref_gqa_attn_nvfp4_batched, ref_gqa_attn_sink_bf16, ref_indexer_score_bf16, ref_layernorm_bf16,
     ref_mhc_mix_bf16, ref_mhc_post_bf16, ref_mhc_pre_bf16, ref_mhc_sinkhorn_f32,
@@ -192,7 +230,12 @@ pub use reference_eval::{
     ref_quant_nvfp4_to_absvq4096, ref_quant_pack_nvfp4_b16_bf16, ref_rmsnorm_bf16,
     ref_rope_interleaved_partial_bf16, ref_sample_topkp_dflash_f32, ref_scan_delta_rule,
     ref_situ_bf16, ref_sparse_kv_attn_sink_bf16, ref_sparse_kv_attn_sink_nvfp4, ref_swiglu_bf16,
-    ref_topk_f32_i32, ue8m0_to_f64,
+    ref_topk_f32_i32,
+};
+pub use scalar_codec::{
+    E2M1_TABLE_F64, bf16_to_f64, dequant_int8_row, dequant_mxfp4_block32, dequant_mxfp8_block32,
+    dequant_nvfp4_block16, f16_to_f64, f64_to_bf16, f64_to_f16, f64_to_fp4_e2m1, f64_to_fp8_e4m3,
+    f64_to_ue8m0, fp4_e2m1_to_f64, fp8_e4m3_to_f64, ue8m0_to_f64,
 };
 pub use scalar_ir::{
     ScalarBinaryOp, ScalarBound, ScalarDomain, ScalarExpr, ScalarIndex, ScalarKernelSpec,
@@ -227,6 +270,7 @@ pub use tune::{
     TuneSpace, TuneUnaryOp, TuneValue, lookup_target_prop, schedule_context_for,
 };
 pub use utility_ir::{UtilityOp, UtilitySpec};
+#[cfg(feature = "vision")]
 pub use vision::{
     VisionDType, VisionKernelSpec, VisionLayout, emit_vision_vulkan,
     emit_vision_vulkan_with_layout, f16_bits_to_f32, f32_to_f16_bits, fsv16_to_nchw,
@@ -237,15 +281,18 @@ pub use vision::{
     reference_dsnt2d_soft_argmax_f64, reference_gap_gmp_mlp_f64,
     reference_warp_projective_crop_f64,
 };
+#[cfg(all(feature = "vision", feature = "backend-cpu-cpp"))]
 pub use vision_cpu::{
     CpuVisionOpKind, LaminarCpuOp, emit_cpu_vision_library, pack_weights_oihw_to_cpu_f32_oc8,
     pack_weights_oihw_to_cpu_vnni_oc16_ic4,
 };
+#[cfg(all(feature = "vision", feature = "backend-level-zero"))]
 pub use vision_l0::{
     emit_l0_bayer_rg8_to_nv12, emit_l0_warp_projective_crop_bayer_rg8, emit_level_zero_vision,
     l0_bayer_rg8_to_nv12_dispatch_dims, l0_warp_projective_crop_bayer_rg8_dispatch_dims,
     level_zero_dispatch_dims, reference_bayer_rg8_to_bgr,
 };
+#[cfg(feature = "vision")]
 pub use vision_l0_cnn::{
     L0Activation, L0ResidualMode, L0VisionSpec, emit_level_zero_cnn, level_zero_cnn_dispatch_dims,
     pack_nchw_i8_to_dp4a_isv64, pack_nchw_u8_to_dp4a_isv64, pack_weights_dw3x3_to_fsv16,
@@ -253,6 +300,176 @@ pub use vision_l0_cnn::{
     reference_bgr_letterbox_stem_f64, reference_c2psa_attn_pe_f64, reference_conv2d_dp4a_i8_f64,
     reference_conv2d_l0_f64, reference_dwconv3x3_f64, reference_sppf_maxpool5x5_f64,
 };
+
+/// Validates and lowers `program` into target backend source code for `arch`.
+///
+/// Returns an error if `laminar-core` was built without the corresponding `backend-*` feature.
+pub fn emit_kernel(
+    program: &KernelProgram,
+    arch: TargetArch,
+) -> anyhow::Result<EmittedKernelSource> {
+    program.emit(arch)
+}
+
+/// Lowers `program` into CUDA C++ source for `arch`.
+///
+/// Returns an error if `laminar-core` was built without the `backend-cuda` feature.
+pub fn emit_cuda(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<EmittedKernelSource> {
+    #[cfg(feature = "backend-cuda")]
+    {
+        lower_cuda::emit_cuda(program, arch)
+    }
+    #[cfg(not(feature = "backend-cuda"))]
+    {
+        let _ = (program, arch);
+        anyhow::bail!("laminar-core was built without the `backend-cuda` feature")
+    }
+}
+
+/// Lowers a slice of `programs` into a single self-contained CUDA C++ source bundle for `arch`.
+///
+/// Returns an error if `laminar-core` was built without the `backend-cuda` feature.
+pub fn emit_cuda_bundle(programs: &[KernelProgram], arch: TargetArch) -> anyhow::Result<String> {
+    #[cfg(feature = "backend-cuda")]
+    {
+        lower_cuda::emit_cuda_bundle(programs, arch)
+    }
+    #[cfg(not(feature = "backend-cuda"))]
+    {
+        let _ = (programs, arch);
+        anyhow::bail!("laminar-core was built without the `backend-cuda` feature")
+    }
+}
+
+/// Lowers `program` into Apple Metal Shading Language (MSL) source.
+///
+/// Returns an error if `laminar-core` was built without the `backend-metal` feature.
+pub fn emit_metal(program: &KernelProgram) -> anyhow::Result<EmittedKernelSource> {
+    #[cfg(feature = "backend-metal")]
+    {
+        lower_metal::emit_metal(program)
+    }
+    #[cfg(not(feature = "backend-metal"))]
+    {
+        let _ = program;
+        anyhow::bail!("laminar-core was built without the `backend-metal` feature")
+    }
+}
+
+/// Lowers a slice of `programs` into a single self-contained Apple Metal (MSL) source bundle.
+///
+/// Returns an error if `laminar-core` was built without the `backend-metal` feature.
+pub fn emit_metal_bundle(programs: &[KernelProgram]) -> anyhow::Result<String> {
+    #[cfg(feature = "backend-metal")]
+    {
+        lower_metal::emit_metal_bundle(programs)
+    }
+    #[cfg(not(feature = "backend-metal"))]
+    {
+        let _ = programs;
+        anyhow::bail!("laminar-core was built without the `backend-metal` feature")
+    }
+}
+
+/// Lowers `program` into Vulkan GLSL 4.60 compute shader source.
+///
+/// Returns an error if `laminar-core` was built without the `backend-vulkan` feature.
+pub fn emit_vulkan(program: &KernelProgram) -> anyhow::Result<EmittedKernelSource> {
+    #[cfg(feature = "backend-vulkan")]
+    {
+        lower_vulkan::emit_vulkan(program)
+    }
+    #[cfg(not(feature = "backend-vulkan"))]
+    {
+        let _ = program;
+        anyhow::bail!("laminar-core was built without the `backend-vulkan` feature")
+    }
+}
+
+/// Lowers `program` into C++20 host CPU SIMD source for `arch`.
+///
+/// Returns an error if `laminar-core` was built without the `backend-cpu-cpp` feature.
+pub fn emit_cpu(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<EmittedKernelSource> {
+    #[cfg(feature = "backend-cpu-cpp")]
+    {
+        lower_cpu::emit_cpu(program, arch)
+    }
+    #[cfg(not(feature = "backend-cpu-cpp"))]
+    {
+        let _ = (program, arch);
+        anyhow::bail!("laminar-core was built without the `backend-cpu-cpp` feature")
+    }
+}
+
+/// Lowers a slice of `programs` into a single C++20 host CPU SIMD source bundle for `arch`.
+///
+/// Returns an error if `laminar-core` was built without the `backend-cpu-cpp` feature.
+pub fn emit_cpu_bundle(
+    bundle_name: &str,
+    programs: &[KernelProgram],
+    arch: TargetArch,
+) -> anyhow::Result<EmittedKernelSource> {
+    #[cfg(feature = "backend-cpu-cpp")]
+    {
+        lower_cpu::emit_cpu_bundle(bundle_name, programs, arch)
+    }
+    #[cfg(not(feature = "backend-cpu-cpp"))]
+    {
+        let _ = (bundle_name, programs, arch);
+        anyhow::bail!("laminar-core was built without the `backend-cpu-cpp` feature")
+    }
+}
+
+/// Lowers `program` into Intel Level Zero OpenCL-C 2.0 source.
+///
+/// Returns an error if `laminar-core` was built without the `backend-level-zero` feature.
+pub fn emit_level_zero(
+    program: &KernelProgram,
+    target: &crate::target::TargetSpec,
+) -> anyhow::Result<EmittedKernelSource> {
+    #[cfg(feature = "backend-level-zero")]
+    {
+        lower_level_zero::emit_level_zero(program, target)
+    }
+    #[cfg(not(feature = "backend-level-zero"))]
+    {
+        let _ = (program, target);
+        anyhow::bail!("laminar-core was built without the `backend-level-zero` feature")
+    }
+}
+
+/// Lowers a slice of `programs` into a single Intel Level Zero OpenCL-C 2.0 source bundle.
+///
+/// Returns an error if `laminar-core` was built without the `backend-level-zero` feature.
+pub fn emit_level_zero_bundle(
+    programs: &[KernelProgram],
+    target: &crate::target::TargetSpec,
+) -> anyhow::Result<String> {
+    #[cfg(feature = "backend-level-zero")]
+    {
+        lower_level_zero::emit_level_zero_bundle(programs, target)
+    }
+    #[cfg(not(feature = "backend-level-zero"))]
+    {
+        let _ = (programs, target);
+        anyhow::bail!("laminar-core was built without the `backend-level-zero` feature")
+    }
+}
+
+/// Lowers `program` into Keel SSA IR text for JIT compilation.
+///
+/// Returns an error if `laminar-core` was built without the `backend-keel` feature.
+pub fn emit_keel_ir(program: &KernelProgram, arch: TargetArch) -> anyhow::Result<String> {
+    #[cfg(feature = "backend-keel")]
+    {
+        emit_block_keel::emit_keel_ir(program, arch)
+    }
+    #[cfg(not(feature = "backend-keel"))]
+    {
+        let _ = (program, arch);
+        anyhow::bail!("laminar-core was built without the `backend-keel` feature")
+    }
+}
 
 /// Emitted backend source artifact and launch metadata returned by all DSL lowerers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1558,15 +1775,18 @@ kernel swiglu_sm89_check {
             }
         }
 
-        // Verify consumer GeForce 2x INT8 vs BF16/FP8-F32 roofline in cost_model.
-        let rtx4090 = crate::target::TargetSpec::from_preset("rtx4090").expect("rtx4090");
-        let rtx5090 = crate::target::TargetSpec::from_preset("rtx5090").expect("rtx5090");
-        let i8_4090 = crate::cost_model::peak_tflops_for(&rtx4090, MmaInst::CudaM16n8k32Int8);
-        let bf_4090 = crate::cost_model::peak_tflops_for(&rtx4090, MmaInst::CudaM16n8k16Bf16);
-        assert!(i8_4090 >= bf_4090 * 1.95 && i8_4090 > 650.0);
-        let i8_5090 = crate::cost_model::peak_tflops_for(&rtx5090, MmaInst::CudaM16n8k32Int8);
-        let bf_5090 = crate::cost_model::peak_tflops_for(&rtx5090, MmaInst::CudaM16n8k16Bf16);
-        assert!(i8_5090 >= bf_5090 * 1.95 && i8_5090 > 830.0);
+        #[cfg(feature = "graph")]
+        {
+            // Verify consumer GeForce 2x INT8 vs BF16/FP8-F32 roofline in cost_model.
+            let rtx4090 = crate::target::TargetSpec::from_preset("rtx4090").expect("rtx4090");
+            let rtx5090 = crate::target::TargetSpec::from_preset("rtx5090").expect("rtx5090");
+            let i8_4090 = crate::cost_model::peak_tflops_for(&rtx4090, MmaInst::CudaM16n8k32Int8);
+            let bf_4090 = crate::cost_model::peak_tflops_for(&rtx4090, MmaInst::CudaM16n8k16Bf16);
+            assert!(i8_4090 >= bf_4090 * 1.95 && i8_4090 > 650.0);
+            let i8_5090 = crate::cost_model::peak_tflops_for(&rtx5090, MmaInst::CudaM16n8k32Int8);
+            let bf_5090 = crate::cost_model::peak_tflops_for(&rtx5090, MmaInst::CudaM16n8k16Bf16);
+            assert!(i8_5090 >= bf_5090 * 1.95 && i8_5090 > 830.0);
+        }
 
         // Verify embedded_program lookup and multi-kernel emit_cuda_bundle isolation.
         let bundle_progs: Vec<KernelProgram> = [

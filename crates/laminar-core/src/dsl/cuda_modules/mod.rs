@@ -5,13 +5,16 @@
 //! (`#pragma once`) from Laminar's embedded header set so the resulting `.cu` compiles standalone
 //! on any supported CUDA target (`sm_80` through `sm_120a`) with zero external include paths.
 
+#[cfg(feature = "backend-cuda")]
 use std::collections::BTreeSet;
 
+#[cfg(feature = "backend-cuda")]
 use anyhow::{bail, ensure};
 
 use crate::dsl::schedule::TargetArch;
 
 /// Embedded shared CUDA headers resolved when emitting [`STDLIB_CUDA_MODULES`].
+#[cfg(feature = "backend-cuda")]
 const HEADERS: &[(&str, &str)] = &[
     ("arch.cuh", include_str!("include/arch.cuh")),
     (
@@ -35,6 +38,7 @@ const HEADERS: &[(&str, &str)] = &[
 ];
 
 /// Embedded CUDA stdlib translation units `(stem, source)`.
+#[cfg(feature = "backend-cuda")]
 const MODULES: &[(&str, &str)] = &[
     ("attention_decode", include_str!("attention_decode.cu")),
     ("attention_prefill", include_str!("attention_prefill.cu")),
@@ -84,14 +88,17 @@ pub const STDLIB_CUDA_MODULES: &[&str] = &[
     "vision",
 ];
 
+#[cfg(feature = "backend-cuda")]
 fn lookup_header(name: &str) -> Option<&'static str> {
     HEADERS.iter().find(|(k, _)| *k == name).map(|(_, v)| *v)
 }
 
+#[cfg(feature = "backend-cuda")]
 fn lookup_module(name: &str) -> Option<&'static str> {
     MODULES.iter().find(|(k, _)| *k == name).map(|(_, v)| *v)
 }
 
+#[cfg(feature = "backend-cuda")]
 fn inline_includes(
     source: &str,
     seen: &mut BTreeSet<String>,
@@ -129,6 +136,7 @@ fn inline_includes(
 }
 
 /// Declarative Laminar `TileProgram` kernels that replaced handwritten CUDA in `elementwise.cu`.
+#[cfg(feature = "backend-cuda")]
 const ELEMENTWISE_DECLARATIVE_LAM: &str = r"
 #[pdl(wait_after_preload = false, trigger = early_stage(0))]
 #[occupancy(min_blocks = 0, max_spills = 0)]
@@ -165,6 +173,7 @@ kernel log_scale_bf16(
 ";
 
 /// Declarative Laminar `TileProgram` kernels that replaced handwritten CUDA in `norm.cu`.
+#[cfg(feature = "backend-cuda")]
 const NORM_DECLARATIVE_LAM: &str = r"
 #[pdl(enabled = false, wait_after_preload = false, trigger = none)]
 #[occupancy(min_blocks = 0, max_spills = 0)]
@@ -233,6 +242,7 @@ kernel unweighted_rms_norm_bf16_bf16_2304(
 ///
 /// Returns an error if `arch` is not a CUDA target, `module` is unknown, or any local header
 /// reference cannot be resolved.
+#[cfg(feature = "backend-cuda")]
 pub fn emit_cuda_stdlib_module(module: &str, arch: TargetArch) -> anyhow::Result<String> {
     ensure!(
         arch.is_cuda(),
@@ -266,7 +276,15 @@ pub fn emit_cuda_stdlib_module(module: &str, arch: TargetArch) -> anyhow::Result
     Ok(out)
 }
 
-#[cfg(test)]
+/// Emits a self-contained CUDA translation unit for a registered stdlib CUDA module stem.
+///
+/// Returns an error when `laminar-core` is built without the `backend-cuda` feature.
+#[cfg(not(feature = "backend-cuda"))]
+pub fn emit_cuda_stdlib_module(_module: &str, _arch: TargetArch) -> anyhow::Result<String> {
+    anyhow::bail!("laminar-core was built without the `backend-cuda` feature")
+}
+
+#[cfg(all(test, feature = "backend-cuda"))]
 mod tests {
     use super::*;
 

@@ -6,17 +6,23 @@
 //! checkpoints into fused SSA [`graph::ModelGraph`] representations with static activation
 //! arena plans.
 
+#[cfg(feature = "graph")]
 pub mod checkpoint;
 pub mod codegen_rust;
 pub mod config;
+#[cfg(feature = "graph")]
 pub mod cost_model;
 pub mod dsl;
+pub mod dtype;
 pub mod format;
+#[cfg(feature = "graph")]
 pub mod graph;
 pub mod lang;
+#[cfg(feature = "graph")]
 pub mod nn;
 pub mod recipes;
 pub mod target;
+#[cfg(feature = "graph")]
 pub mod tensor;
 
 pub use config::{
@@ -24,6 +30,7 @@ pub use config::{
     Qwen4RopeParameters, TextConfig, TokenIdOrList, TransformerConfig, detect_model_arch,
     detect_model_arch_str,
 };
+#[cfg(feature = "graph")]
 pub use cost_model::{
     AutoScheduleReport, CostContext, CostEstimate, KernelBottleneck, RankedSchedule, WaveMetrics,
     auto_schedule, auto_schedule_with_context, estimate_kernel_cost,
@@ -37,4 +44,5 @@ pub use recipes::{
     RecipeEntry, RecipeMatch, RecipeOpKind, RecipeSet, ScheduleOverride, ShapeBucket,
 };
 pub use target::{CpuSimdKind, DetectedHostReport, TargetSpec};
+#[cfg(feature = "graph")]
 pub use tensor::{CompiledTrainingPlan, CpuInputsBuilder, GradCheckReport, Graph, Tensor};

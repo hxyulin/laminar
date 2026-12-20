@@ -5,6 +5,12 @@
 //! activations (`SiLU`, `SwiGLU`, `GELU`), output quantization (`MXFP8`, `FP8`, `BF16`,
 //! `F16`, `NVFP4`), MoE weighted scatter-add, and split-K atomic accumulation.
 
+#[cfg(any(
+    feature = "backend-cuda",
+    feature = "backend-metal",
+    feature = "backend-vulkan",
+    feature = "backend-cpu-cpp"
+))]
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -119,6 +125,7 @@ pub struct EpilogueContext<'a> {
 }
 
 /// Lowers an ordered `&[EpilogueOp]` into inline CUDA C++ statements, including the final store.
+#[cfg(feature = "backend-cuda")]
 #[must_use]
 pub fn emit_cuda_epilogue(ops: &[EpilogueOp], ctx: &EpilogueContext<'_>) -> String {
     let mut out = String::new();
@@ -191,6 +198,7 @@ pub fn emit_cuda_epilogue(ops: &[EpilogueOp], ctx: &EpilogueContext<'_>) -> Stri
     out
 }
 
+#[cfg(feature = "backend-cuda")]
 fn emit_cuda_plain_store(out: &mut String, enc: QuantEncoding, ctx: &EpilogueContext<'_>) {
     let ind = ctx.indent;
     let buf = ctx.out_buf;
@@ -248,6 +256,7 @@ fn emit_cuda_plain_store(out: &mut String, enc: QuantEncoding, ctx: &EpilogueCon
     }
 }
 
+#[cfg(feature = "backend-cuda")]
 fn emit_cuda_quantize_store(out: &mut String, enc: QuantEncoding, ctx: &EpilogueContext<'_>) {
     let ind = ctx.indent;
     let acc = ctx.acc;
@@ -288,6 +297,7 @@ fn emit_cuda_quantize_store(out: &mut String, enc: QuantEncoding, ctx: &Epilogue
 }
 
 /// Lowers an ordered `&[EpilogueOp]` into inline Metal Shading Language (MSL 3.x) statements.
+#[cfg(feature = "backend-metal")]
 #[must_use]
 pub fn emit_metal_epilogue(ops: &[EpilogueOp], ctx: &EpilogueContext<'_>) -> String {
     let mut out = String::new();
@@ -357,6 +367,7 @@ pub fn emit_metal_epilogue(ops: &[EpilogueOp], ctx: &EpilogueContext<'_>) -> Str
     out
 }
 
+#[cfg(feature = "backend-metal")]
 fn emit_metal_plain_store(out: &mut String, enc: QuantEncoding, ctx: &EpilogueContext<'_>) {
     let ind = ctx.indent;
     let buf = ctx.out_buf;
@@ -405,6 +416,7 @@ fn emit_metal_plain_store(out: &mut String, enc: QuantEncoding, ctx: &EpilogueCo
     }
 }
 
+#[cfg(feature = "backend-metal")]
 fn emit_metal_quantize_store(out: &mut String, enc: QuantEncoding, ctx: &EpilogueContext<'_>) {
     let ind = ctx.indent;
     let acc = ctx.acc;
@@ -434,6 +446,7 @@ fn emit_metal_quantize_store(out: &mut String, enc: QuantEncoding, ctx: &Epilogu
 }
 
 /// Lowers an ordered `&[EpilogueOp]` into inline Vulkan GLSL 4.60 statements.
+#[cfg(feature = "backend-vulkan")]
 #[must_use]
 pub fn emit_vulkan_epilogue(ops: &[EpilogueOp], ctx: &EpilogueContext<'_>) -> String {
     let mut out = String::new();
@@ -503,6 +516,7 @@ pub fn emit_vulkan_epilogue(ops: &[EpilogueOp], ctx: &EpilogueContext<'_>) -> St
     out
 }
 
+#[cfg(feature = "backend-vulkan")]
 fn emit_vulkan_plain_store(out: &mut String, enc: QuantEncoding, ctx: &EpilogueContext<'_>) {
     let ind = ctx.indent;
     let buf = ctx.out_buf;
@@ -539,6 +553,7 @@ fn emit_vulkan_plain_store(out: &mut String, enc: QuantEncoding, ctx: &EpilogueC
     }
 }
 
+#[cfg(feature = "backend-vulkan")]
 fn emit_vulkan_quantize_store(out: &mut String, enc: QuantEncoding, ctx: &EpilogueContext<'_>) {
     let ind = ctx.indent;
     let acc = ctx.acc;
@@ -565,6 +580,7 @@ fn emit_vulkan_quantize_store(out: &mut String, enc: QuantEncoding, ctx: &Epilog
 }
 
 /// Lowers an ordered `&[EpilogueOp]` into inline C++20 host SIMD scalar-tail statements.
+#[cfg(feature = "backend-cpu-cpp")]
 #[must_use]
 pub fn emit_cpu_epilogue(ops: &[EpilogueOp], ctx: &EpilogueContext<'_>) -> String {
     let mut out = String::new();
@@ -633,6 +649,7 @@ pub fn emit_cpu_epilogue(ops: &[EpilogueOp], ctx: &EpilogueContext<'_>) -> Strin
     out
 }
 
+#[cfg(feature = "backend-cpu-cpp")]
 fn emit_cpu_plain_store(out: &mut String, enc: QuantEncoding, ctx: &EpilogueContext<'_>) {
     let ind = ctx.indent;
     let buf = ctx.out_buf;
@@ -684,6 +701,7 @@ fn emit_cpu_plain_store(out: &mut String, enc: QuantEncoding, ctx: &EpilogueCont
     }
 }
 
+#[cfg(feature = "backend-cpu-cpp")]
 fn emit_cpu_quantize_store(out: &mut String, enc: QuantEncoding, ctx: &EpilogueContext<'_>) {
     let ind = ctx.indent;
     let acc = ctx.acc;

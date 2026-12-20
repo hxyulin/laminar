@@ -3,15 +3,18 @@
 
 use std::ffi::{CStr, CString, c_char, c_int};
 
+#[cfg(feature = "graph")]
+use laminar_core::graph::{
+    CompileModelOptions, GraphBackend as _, GraphInputs, ModelGraph, ReferenceCpuBackend,
+    TensorData, TensorId, TrainConfig, build_training_graph, compile_model_graph, plan_memory,
+};
 use laminar_core::{
     TargetSpec,
     dsl::{KernelProgram, TargetArch},
-    graph::{
-        CompileModelOptions, GraphBackend as _, GraphInputs, ModelGraph, ReferenceCpuBackend,
-        TensorData, TensorId, TrainConfig, build_training_graph, compile_model_graph, plan_memory,
-    },
 };
-use serde::{Deserialize, Serialize};
+#[cfg(feature = "graph")]
+use serde::Deserialize;
+use serde::Serialize;
 
 use crate::{cache::KernelCache, comm::NcclLoader, cuda::CudaRuntime, metal::MetalRuntime};
 
@@ -116,6 +119,7 @@ pub unsafe extern "C" fn laminar_rt_emit_kernel_json(
     }
 }
 
+#[cfg(feature = "graph")]
 #[derive(Deserialize)]
 struct EvalRequest {
     graph: ModelGraph,
@@ -135,6 +139,7 @@ struct EvalRequest {
 ///
 /// # Safety
 /// `req_json` must be a valid NUL-terminated UTF-8 C string.
+#[cfg(feature = "graph")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn laminar_rt_eval_graph_json(req_json: *const c_char) -> *mut c_char {
     if req_json.is_null() {
@@ -193,6 +198,7 @@ pub unsafe extern "C" fn laminar_rt_eval_graph_json(req_json: *const c_char) -> 
     }
 }
 
+#[cfg(feature = "graph")]
 #[derive(Deserialize)]
 struct CompileGraphReq {
     graph: ModelGraph,
@@ -212,6 +218,7 @@ struct CompileGraphReq {
 ///
 /// # Safety
 /// `req_json` must be a valid NUL-terminated UTF-8 C string.
+#[cfg(feature = "graph")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn laminar_rt_compile_graph_json(req_json: *const c_char) -> *mut c_char {
     if req_json.is_null() {

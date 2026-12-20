@@ -7,7 +7,7 @@ use crate::{
         epilogue::EpilogueContext, epilogue::EpilogueRequirements, epilogue::emit_metal_epilogue,
         spec::KernelProgram, spec::QuantEncoding,
     },
-    graph::{PointwiseOp, PointwiseStep},
+    dtype::{PointwiseOp, PointwiseStep},
 };
 
 use super::{msl_load_fn, msl_store_fn};

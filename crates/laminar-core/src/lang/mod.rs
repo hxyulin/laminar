@@ -21,9 +21,12 @@ pub use graph_ast::{
     GraphAttrValue, GraphDef, GraphParam, GraphStmt, LamModule, PatternExpr, PreludeDef,
     RewriteCmpOp, RewriteDef, RewriteGuard, RewriteParam, RewriteParamType, RewriteVerifyReport,
 };
+#[cfg(feature = "graph")]
+pub use typecheck::lower_checked_graph_to_ir;
+#[cfg(feature = "reference-eval")]
+pub use typecheck::verify_rewrite_soundness;
 pub use typecheck::{
-    CheckedGraph, lower_checked_graph_to_ir, typecheck_graph, typecheck_kernel, typecheck_module,
-    typecheck_rewrite, verify_rewrite_soundness,
+    CheckedGraph, typecheck_graph, typecheck_kernel, typecheck_module, typecheck_rewrite,
 };
 pub use types::{BlockQuantType, DimExpr, DimParam, TensorType, TileType};
 

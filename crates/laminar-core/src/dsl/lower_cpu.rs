@@ -16,7 +16,7 @@ use crate::{
         schedule::{MmaInst, TargetArch},
         spec::{ArgRole, KernelBody, KernelProgram, QuantEncoding},
     },
-    graph::{PointwiseOp, PointwiseStep},
+    dtype::{PointwiseOp, PointwiseStep},
 };
 
 /// Lowers `program` into C++20 SIMD source for `arch` (`CpuAvx512`, `CpuAvx2`, or `CpuNeon`).

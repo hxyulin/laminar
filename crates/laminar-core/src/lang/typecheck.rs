@@ -13,19 +13,24 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context as _, bail, ensure};
 
+#[cfg(feature = "reference-eval")]
+use crate::dsl::{
+    NormWeightMode, bf16_to_f64, f16_to_f64, f64_to_bf16, f64_to_f16, ref_add_inplace_bf16,
+    ref_gemm_bf16, ref_post_norm_add_rmsnorm_bf16, ref_rmsnorm_bf16, ref_swiglu_bf16,
+};
+#[cfg(feature = "graph")]
+use crate::graph::{Dim, ExecTarget, ModelGraph, OpKind, Shape, TensorId};
 use crate::{
-    dsl::{
-        ArgRole, KernelBody, KernelProgram, NormWeightMode, QuantEncoding, bf16_to_f64, f16_to_f64,
-        f64_to_bf16, f64_to_f16, ref_add_inplace_bf16, ref_gemm_bf16,
-        ref_post_norm_add_rmsnorm_bf16, ref_rmsnorm_bf16, ref_swiglu_bf16,
-    },
-    graph::{DType, Dim, ExecTarget, ModelGraph, OpKind, Shape, TensorId},
+    dsl::{ArgRole, KernelBody, KernelProgram, QuantEncoding},
+    dtype::DType,
 };
 
+#[cfg(feature = "reference-eval")]
+use super::graph_ast::RewriteVerifyReport;
 use super::{
     graph_ast::{
         GraphAttrValue, GraphDef, GraphStmt, LamModule, PatternExpr, RewriteCmpOp, RewriteDef,
-        RewriteGuard, RewriteParamType, RewriteVerifyReport,
+        RewriteGuard, RewriteParamType,
     },
     types::{DimExpr, TensorType},
 };
@@ -585,6 +590,7 @@ fn attr_encoding(stmt: &GraphStmt, key: &str) -> Option<QuantEncoding> {
     }
 }
 
+#[cfg(feature = "graph")]
 fn attr_f32(stmt: &GraphStmt, key: &str, default: f32) -> f32 {
     match stmt.attrs.get(key) {
         Some(GraphAttrValue::Float(f)) => *f as f32,
@@ -593,6 +599,7 @@ fn attr_f32(stmt: &GraphStmt, key: &str, default: f32) -> f32 {
     }
 }
 
+#[cfg(feature = "graph")]
 fn attr_bool(stmt: &GraphStmt, key: &str, default: bool) -> bool {
     match stmt.attrs.get(key) {
         Some(GraphAttrValue::Bool(b)) => *b,
@@ -622,6 +629,7 @@ pub const fn encoding_to_dtype(enc: QuantEncoding) -> DType {
     }
 }
 
+#[cfg(feature = "graph")]
 fn dim_expr_to_ir_dim(expr: &DimExpr, defaults: &BTreeMap<String, u64>) -> Dim {
     match expr.simplify() {
         DimExpr::Sym(ref s) if s == "B" => Dim::Batch,
@@ -636,6 +644,7 @@ fn dim_expr_to_ir_dim(expr: &DimExpr, defaults: &BTreeMap<String, u64>) -> Dim {
     }
 }
 
+#[cfg(feature = "graph")]
 fn tensor_type_to_ir_shape(tt: &TensorType, defaults: &BTreeMap<String, u64>) -> Shape {
     Shape::new(
         tt.shape
@@ -647,6 +656,7 @@ fn tensor_type_to_ir_shape(tt: &TensorType, defaults: &BTreeMap<String, u64>) ->
 
 /// Lowers a statically verified [`CheckedGraph`] directly into a [`ModelGraph`] IR suitable
 /// for [`crate::graph::optimize_graph`] and [`crate::graph::plan_memory`].
+#[cfg(feature = "graph")]
 #[expect(
     clippy::too_many_lines,
     reason = "Lowers every canonical .lam graph operator into its corresponding ModelGraph OpKind."
@@ -1192,6 +1202,7 @@ fn infer_pattern_type(
     }
 }
 
+#[cfg(feature = "reference-eval")]
 #[derive(Clone)]
 struct EvalTensor {
     shape: Vec<usize>,
@@ -1199,6 +1210,7 @@ struct EvalTensor {
     data: Vec<f64>,
 }
 
+#[cfg(feature = "reference-eval")]
 impl EvalTensor {
     fn quantize_round_trip(dtype: QuantEncoding, val: f64) -> f64 {
         match dtype {
@@ -1221,6 +1233,7 @@ impl EvalTensor {
 /// # Errors
 /// Returns a descriptive `Err(String)` if typechecking fails, an operator is unsupported,
 /// any NaN/Inf is produced, or `max_abs_diff > rw.max_abs_tol`.
+#[cfg(feature = "reference-eval")]
 #[expect(
     clippy::too_many_lines,
     reason = "Instantiates deterministic + edge-case input vectors, evaluates lhs/rhs via reference_eval, and verifies tolerance."
@@ -1357,6 +1370,7 @@ pub fn verify_rewrite_soundness(rw: &RewriteDef) -> Result<RewriteVerifyReport, 
     })
 }
 
+#[cfg(feature = "reference-eval")]
 fn eval_attr_f64(
     attrs: &BTreeMap<String, GraphAttrValue>,
     key: &str,
@@ -1379,6 +1393,7 @@ fn eval_attr_f64(
     }
 }
 
+#[cfg(feature = "reference-eval")]
 fn eval_attr_bool(
     attrs: &BTreeMap<String, GraphAttrValue>,
     key: &str,
@@ -1400,6 +1415,7 @@ fn eval_attr_bool(
     }
 }
 
+#[cfg(feature = "reference-eval")]
 #[expect(
     clippy::too_many_lines,
     reason = "Reference evaluator for pattern expressions backed by reference_eval primitives."
@@ -1713,7 +1729,7 @@ fn eval_pattern_expr(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "reference-eval"))]
 mod rewrite_tests {
     use super::*;
     use crate::lang::{format_lam_module, parse_lam_module};

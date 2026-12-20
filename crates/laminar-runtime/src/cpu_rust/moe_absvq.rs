@@ -31,7 +31,7 @@ impl RustCpuRuntime {
     pub(super) fn read_f16_as_f32(bytes: &[u8], idx: usize) -> f32 {
         let off = idx * 2;
         let bits = u16::from_le_bytes([bytes[off], bytes[off + 1]]);
-        laminar_core::dsl::reference_eval::f16_to_f64(bits) as f32
+        laminar_core::dsl::f16_to_f64(bits) as f32
     }
 
     pub(super) fn apply_clamped_swiglu_f32(gate: f32, up: f32, limit: f32) -> f32 {

@@ -2027,7 +2027,13 @@ fn collect_needed_col_defs_stmts(
     resolve_transitive_col_defs(vars, col_defs)
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    feature = "backend-cuda",
+    feature = "backend-metal",
+    feature = "backend-vulkan",
+    feature = "backend-keel"
+))]
 mod tests {
     use crate::{
         dsl::{
@@ -2035,7 +2041,7 @@ mod tests {
             emit_block_kernel_keel, emit_block_kernel_metal, emit_block_kernel_vulkan,
             eval_block_ir,
             lowered_verifier::{LoweredBackend, verify_lowered_source},
-            reference_eval::{bf16_to_f64, f16_to_f64, f64_to_bf16, f64_to_f16},
+            scalar_codec::{bf16_to_f64, f16_to_f64, f64_to_bf16, f64_to_f16},
             try_lower_to_block_ir,
         },
         lang::{format_lam as format_program, parse_lam_single},

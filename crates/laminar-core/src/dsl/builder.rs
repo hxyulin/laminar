@@ -1094,6 +1094,7 @@ mod tests {
         assert_eq!(parsed[3].name, "moe_swiglu_h2304_i1152");
 
         // Every generated kernel must emit valid sm_89 CUDA source cleanly.
+        #[cfg(feature = "backend-cuda")]
         for prog in &parsed {
             let adapted = prog.adapted_for(TargetArch::CudaSm89);
             let emitted = adapted.emit(TargetArch::CudaSm89).expect("emit sm_89 CUDA");
@@ -1101,23 +1102,27 @@ mod tests {
         }
 
         // Verify Tensor Graph -> canonical `.lam` export works end to end.
-        let g = crate::tensor::Graph::new("tiny_decoder");
-        let x = g.input(
-            "x",
-            [crate::graph::Dim::BatchSeq, crate::graph::Dim::Const(512)],
-            crate::graph::DType::Bf16,
-        );
-        let norm = crate::nn::RmsNorm::new(&g, "norm", 512, 1e-6, true, crate::graph::DType::Bf16);
-        let mlp = crate::nn::SwiGluMlp::new(&g, "mlp", 512, 1024, crate::graph::DType::Nvfp4);
-        let y = x.clone() + mlp.forward(&norm.forward(&x));
-        g.output("out", &y);
+        #[cfg(feature = "graph")]
+        {
+            let g = crate::tensor::Graph::new("tiny_decoder");
+            let x = g.input(
+                "x",
+                [crate::graph::Dim::BatchSeq, crate::graph::Dim::Const(512)],
+                crate::graph::DType::Bf16,
+            );
+            let norm =
+                crate::nn::RmsNorm::new(&g, "norm", 512, 1e-6, true, crate::graph::DType::Bf16);
+            let mlp = crate::nn::SwiGluMlp::new(&g, "mlp", 512, 1024, crate::graph::DType::Nvfp4);
+            let y = x.clone() + mlp.forward(&norm.forward(&x));
+            g.output("out", &y);
 
-        let rtx4090 = TargetSpec::from_preset("rtx4090").expect("rtx4090");
-        let graph_lam = g.to_lam(&rtx4090).expect("export Graph to canonical .lam");
-        let graph_progs = parse_lam(&graph_lam).expect("parse Graph-generated .lam");
-        assert!(
-            !graph_progs.is_empty(),
-            "Graph::to_lam must emit at least one canonical kernel"
-        );
+            let rtx4090 = TargetSpec::from_preset("rtx4090").expect("rtx4090");
+            let graph_lam = g.to_lam(&rtx4090).expect("export Graph to canonical .lam");
+            let graph_progs = parse_lam(&graph_lam).expect("parse Graph-generated .lam");
+            assert!(
+                !graph_progs.is_empty(),
+                "Graph::to_lam must emit at least one canonical kernel"
+            );
+        }
     }
 }

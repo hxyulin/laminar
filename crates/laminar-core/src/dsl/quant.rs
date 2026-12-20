@@ -11,7 +11,7 @@ use anyhow::{bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    dsl::schedule::TileSchedule, dsl::spec::QuantEncoding, graph::DType, target::TargetSpec,
+    dsl::schedule::TileSchedule, dsl::spec::QuantEncoding, dtype::DType, target::TargetSpec,
 };
 
 /// Logical weight / activation element format for [`BlockQuantSpec`].

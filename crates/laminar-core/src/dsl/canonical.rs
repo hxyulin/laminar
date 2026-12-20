@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     dsl::{
         KernelProgram, TargetArch, embedded_program, emit_cuda_bundle, emit_level_zero_bundle,
-        emit_metal_bundle, lower_vulkan,
+        emit_metal_bundle, emit_vulkan,
     },
     target::TargetSpec,
 };
@@ -731,7 +731,7 @@ pub fn emit_canonical_decoder_vulkan_shaders(
     let programs = select_canonical_decoder_programs(spec);
     let mut shaders = Vec::with_capacity(programs.len());
     for prog in &programs {
-        let emitted = lower_vulkan::emit_vulkan(prog)?;
+        let emitted = emit_vulkan(prog)?;
         shaders.push((prog.name.clone(), emitted.source));
     }
     Ok(shaders)
@@ -755,6 +755,7 @@ mod tests {
     use crate::dsl::KernelBody;
 
     #[test]
+    #[cfg(all(feature = "backend-cuda", feature = "backend-metal"))]
     fn canonical_core_suite_is_100_percent_declarative_and_emits_cuda_metal() {
         let progs = canonical_core_programs();
         assert_eq!(progs.len(), CANONICAL_CORE_KERNEL_NAMES.len());
@@ -822,6 +823,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "backend-cuda")]
     fn canonical_decoder_and_bundle_emit_for_dgx_spark_sm121a() {
         let spec = CanonicalBundleSpec::full();
         let cuda_sm121 = emit_canonical_decoder_cuda_source(&spec, TargetArch::CudaSm121a)
@@ -879,6 +881,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(feature = "backend-vulkan", feature = "backend-level-zero"))]
     fn canonical_core_suite_emits_all_for_vulkan_and_level_zero() {
         let spec = CanonicalBundleSpec::full();
 

@@ -16,7 +16,9 @@
 //! - **Bounded slice ABI**: every kernel executes over strictly bounded `&mut [u8]` logical slices
 //!   (impossible to touch trailing guard canaries).
 
-use anyhow::{Context as _, bail, ensure};
+#[cfg(feature = "verify")]
+use anyhow::ensure;
+use anyhow::{Context as _, bail};
 
 use crate::cpu_pool::RustHybridPool;
 
@@ -30,7 +32,7 @@ mod moe_absvq;
 mod norm_elem;
 mod quant;
 mod simd;
-#[cfg(test)]
+#[cfg(all(test, feature = "verify"))]
 mod tests;
 
 use simd::{
@@ -419,7 +421,7 @@ pub(super) fn write_i32(bytes: &mut [u8], idx: usize, val: i32) {
 #[inline]
 pub(super) fn write_f16_from_f32(bytes: &mut [u8], idx: usize, val: f32) {
     let off = idx * 2;
-    let bits = laminar_core::dsl::reference_eval::f64_to_f16(f64::from(val));
+    let bits = laminar_core::dsl::f64_to_f16(f64::from(val));
     let le = bits.to_le_bytes();
     bytes[off] = le[0];
     bytes[off + 1] = le[1];
@@ -459,6 +461,7 @@ impl Default for RustCpuRuntime {
 /// Safe helper that borrows distinct mutable sub-slices from `backing` according to `indices` and
 /// `logical_lens` (guaranteeing every slice passed to [`RustCpuRuntime::dispatch`] is strictly
 /// bounded to its logical length and never exposes guard canary tails).
+#[cfg(feature = "verify")]
 pub(crate) fn with_disjoint_logical_slices<R>(
     backing: &mut [Vec<u8>],
     indices: &[usize],

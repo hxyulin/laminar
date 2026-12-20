@@ -26,7 +26,7 @@
 
 use anyhow::{bail, ensure};
 
-use crate::dsl::reference_eval::{
+use crate::dsl::scalar_codec::{
     E2M1_TABLE_F64, bf16_to_f64, f16_to_f64, f64_to_bf16, f64_to_f16, f64_to_fp8_e4m3,
     fp8_e4m3_to_f64,
 };

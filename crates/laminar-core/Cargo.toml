@@ -7,6 +7,26 @@ license.workspace = true
 readme.workspace = true
 description = "Tile-Schedule Kernel DSL, Graph IR, fusion passes, and static activation arena planner"
 
+[features]
+default = ["all-backends", "graph", "vision", "reference-eval"]
+all-backends = [
+    "backend-cuda",
+    "backend-metal",
+    "backend-vulkan",
+    "backend-cpu-cpp",
+    "backend-level-zero",
+    "backend-keel",
+]
+backend-cuda = []
+backend-metal = []
+backend-vulkan = []
+backend-cpu-cpp = []
+backend-level-zero = []
+backend-keel = []
+graph = []
+vision = []
+reference-eval = []
+
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true

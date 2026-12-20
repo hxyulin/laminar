@@ -7,7 +7,7 @@ use crate::{
         epilogue::EpilogueContext, epilogue::EpilogueRequirements, epilogue::emit_vulkan_epilogue,
         spec::KernelProgram, spec::QuantEncoding,
     },
-    graph::{PointwiseOp, PointwiseStep},
+    dtype::{PointwiseOp, PointwiseStep},
 };
 
 use super::{emit_common_preamble, emit_quant_helpers};

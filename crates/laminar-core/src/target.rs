@@ -11,10 +11,9 @@ use std::{fmt, str::FromStr};
 use anyhow::{bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    dsl::TargetArch,
-    graph::{BackendCaps, BackendProfile},
-};
+use crate::dsl::TargetArch;
+#[cfg(feature = "graph")]
+use crate::graph::{BackendCaps, BackendProfile};
 
 /// Host CPU SIMD instruction set capability used for CPU-SIMD MoE offload and host execution.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -959,6 +958,7 @@ impl TargetSpec {
     }
 
     /// Maps this target's architecture to the corresponding Graph IR [`BackendProfile`].
+    #[cfg(feature = "graph")]
     #[must_use]
     pub const fn backend_profile(&self) -> BackendProfile {
         match self.arch {
@@ -976,6 +976,7 @@ impl TargetSpec {
     }
 
     /// Derives [`BackendCaps`] for Graph IR fusion passes directly from this hardware target.
+    #[cfg(feature = "graph")]
     #[must_use]
     pub const fn backend_caps(&self) -> BackendCaps {
         let mut caps = self.backend_profile().caps();
@@ -1472,6 +1473,7 @@ mod tests {
         assert!((t5090.pcie_bw_gbs - 53.6).abs() < 1e-6);
         assert_eq!(t5090.cpu_simd, CpuSimdKind::Avx512Bf16);
         assert!(t5090.pdl_overlap && t5090.native_fp4_mma && t5090.tma);
+        #[cfg(feature = "graph")]
         assert_eq!(t5090.backend_profile(), BackendProfile::CudaSm120);
 
         let t4090 = TargetSpec::from_preset("rtx4090").expect("rtx4090");
@@ -1481,6 +1483,7 @@ mod tests {
         assert!(t4090.native_fp8_mma);
         assert!((t4090.host_ram_gib - 31.0).abs() < 1e-6);
         assert_eq!(t4090.cpu_simd, CpuSimdKind::Avx2);
+        #[cfg(feature = "graph")]
         assert_eq!(t4090.backend_profile(), BackendProfile::CudaSm89);
 
         let m5 = TargetSpec::from_preset("metal-m5-max").expect("metal-m5-max");
@@ -1543,6 +1546,7 @@ mod tests {
         assert!((spark.host_ram_gib - 128.0).abs() < 1e-6);
         assert!((spark.cpu_ddr_bw_gbs - 273.0).abs() < 1e-6);
         assert_eq!(spark.cpu_simd, CpuSimdKind::Neon);
+        #[cfg(feature = "graph")]
         assert_eq!(spark.backend_profile(), BackendProfile::CudaSm120);
         spark.validate().expect("dgx-spark must validate");
 

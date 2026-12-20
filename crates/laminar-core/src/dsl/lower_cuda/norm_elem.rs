@@ -9,7 +9,7 @@ use crate::{
         schedule::{PdlTrigger, TargetArch},
         spec::{ArgRole, HcInjectMode, KernelProgram, QuantEncoding},
     },
-    graph::{PointwiseOp, PointwiseStep},
+    dtype::{PointwiseOp, PointwiseStep},
 };
 
 use super::{

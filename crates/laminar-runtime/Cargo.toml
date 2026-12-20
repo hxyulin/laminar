@@ -12,11 +12,37 @@ name = "laminar_runtime"
 crate-type = ["rlib", "cdylib"]
 
 [features]
-default = ["vision-cpu", "level-zero", "vulkan"]
-keel = ["dep:keel-ir", "dep:keel-opt", "dep:keel-jit", "dep:keel-codegen"]
-level-zero = []
-vision-cpu = ["level-zero"]
-vulkan = ["dep:ash"]
+default = [
+    "autotune",
+    "graph",
+    "verify",
+    "vision-cpu",
+    "level-zero",
+    "vulkan",
+    "laminar-core/backend-cuda",
+    "laminar-core/backend-metal",
+]
+autotune = ["laminar-core/graph"]
+graph = ["laminar-core/graph"]
+verify = ["laminar-core/reference-eval"]
+keel = [
+    "dep:keel-ir",
+    "dep:keel-opt",
+    "dep:keel-jit",
+    "dep:keel-codegen",
+    "laminar-core/backend-keel",
+]
+level-zero = ["laminar-core/backend-level-zero", "laminar-core/vision"]
+vision-cpu = ["level-zero", "laminar-core/backend-cpu-cpp", "laminar-core/vision"]
+vulkan = ["dep:ash", "laminar-core/backend-vulkan"]
+
+[[test]]
+name = "runtime_tests"
+required-features = ["autotune", "graph"]
+
+[[test]]
+name = "verify_contracts_tests"
+required-features = ["verify"]
 
 [[test]]
 name = "keel_jit_tests"
@@ -49,7 +75,7 @@ keel-codegen = { git = "https://github.com/hxyulin/keel.git", rev = "5a94b8faa",
 keel-ir = { git = "https://github.com/hxyulin/keel.git", rev = "5a94b8faa", optional = true }
 keel-jit = { git = "https://github.com/hxyulin/keel.git", rev = "5a94b8faa", optional = true }
 keel-opt = { git = "https://github.com/hxyulin/keel.git", rev = "5a94b8faa", optional = true }
-laminar-core.workspace = true
+laminar-core = { workspace = true, default-features = false }
 libloading = "0.8"
 serde.workspace = true
 serde_json.workspace = true

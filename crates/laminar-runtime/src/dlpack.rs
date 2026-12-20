@@ -6,7 +6,7 @@
 use std::ffi::c_void;
 
 use anyhow::{bail, ensure};
-use laminar_core::graph::DType;
+use laminar_core::dtype::DType;
 
 /// Standard DLPack `DLDeviceType` constants.
 #[repr(i32)]

@@ -135,8 +135,8 @@ impl RustCpuRuntime {
                             } else {
                                 rms
                             };
-                            let h = laminar_core::dsl::reference_eval::f64_to_f16(f64::from(opt_s));
-                            s = laminar_core::dsl::reference_eval::f16_to_f64(h) as f32;
+                            let h = laminar_core::dsl::f64_to_f16(f64::from(opt_s));
+                            s = laminar_core::dsl::f16_to_f64(h) as f32;
                         }
                         let s64 = s * 0.015_625_f32;
                         let mut err = 0.0_f32;
@@ -315,8 +315,8 @@ impl RustCpuRuntime {
                             } else {
                                 rms
                             };
-                            let h = laminar_core::dsl::reference_eval::f64_to_f16(f64::from(opt_s));
-                            s = laminar_core::dsl::reference_eval::f16_to_f64(h) as f32;
+                            let h = laminar_core::dsl::f64_to_f16(f64::from(opt_s));
+                            s = laminar_core::dsl::f16_to_f64(h) as f32;
                         }
                         let s64 = s * 0.015_625_f32;
                         let mut err = 0.0_f32;
@@ -503,8 +503,8 @@ impl RustCpuRuntime {
                             } else {
                                 rms
                             };
-                            let h = laminar_core::dsl::reference_eval::f64_to_f16(f64::from(opt_s));
-                            s = laminar_core::dsl::reference_eval::f16_to_f64(h) as f32;
+                            let h = laminar_core::dsl::f64_to_f16(f64::from(opt_s));
+                            s = laminar_core::dsl::f16_to_f64(h) as f32;
                         }
                         let s64 = s * 0.015_625_f32;
                         let mut err = 0.0_f32;

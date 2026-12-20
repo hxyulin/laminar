@@ -12,11 +12,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(feature = "graph")]
 use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "graph")]
+use crate::cost_model::{CostContext, apply_tune_point, estimate_kernel_cost_with_context};
 use crate::{
-    cost_model::{CostContext, apply_tune_point, estimate_kernel_cost_with_context},
     dsl::{
         ContractGeometry, KernelBody, KernelBuilder, KernelProgram, LoadPolicy, PdlTrigger,
         TargetArch, TuneConstraint, TuneExpr, TuneValue, sha256_hex,
@@ -671,6 +673,7 @@ impl KernelContract {
 
     /// Expands all applicable tactics (or the baseline if no tactics were explicitly added)
     /// for `target`, pruning illegal schedules and sorting by ascending analytical latency.
+    #[cfg(feature = "graph")]
     #[expect(
         clippy::too_many_lines,
         reason = "Validates constraints, expands auto/manual tactics and TuneSpaces, deduplicates schedules, and ranks candidates."
@@ -813,6 +816,7 @@ impl KernelContract {
     }
 }
 
+#[cfg(feature = "graph")]
 fn apply_requirements_to_program(
     prog: &mut KernelProgram,
     req: &KernelRequirements,
@@ -836,6 +840,7 @@ fn apply_requirements_to_program(
     }
 }
 
+#[cfg(feature = "graph")]
 fn validate_against_requirements(
     prog: &KernelProgram,
     req: &KernelRequirements,
@@ -853,7 +858,7 @@ fn validate_against_requirements(
     true
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "graph"))]
 mod tests {
     use super::*;
     use crate::dsl::{LoadPolicy, PdlTrigger, QuantEncoding, TuneBinOp};

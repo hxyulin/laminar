@@ -23,7 +23,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{
     dsl::{BlockQuantSpec, QuantEncoding, QuantFormat, ScaleDType},
-    graph::DType,
+    dtype::DType,
 };
 
 /// Extensible scalar element format hook for user-defined or exotic number representations

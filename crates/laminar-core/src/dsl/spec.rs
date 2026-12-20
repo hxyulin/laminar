@@ -18,7 +18,6 @@ use crate::{
         dflash_ir::DflashSpec,
         epilogue::EpilogueOp,
         ext::CustomKernelOp,
-        lower_cpu, lower_cuda, lower_metal, lower_vulkan,
         moe_ir::MoeSpec,
         scan_ir::ScanSpec,
         schedule::{TargetArch, TileSchedule},
@@ -27,7 +26,7 @@ use crate::{
         tune::TuneSpace,
         utility_ir::UtilitySpec,
     },
-    graph::PointwiseStep,
+    dtype::PointwiseStep,
     lang::types::DimExpr,
 };
 
@@ -1193,15 +1192,15 @@ impl KernelProgram {
             | TargetArch::CudaSm89
             | TargetArch::CudaSm90a
             | TargetArch::CudaSm120a
-            | TargetArch::CudaSm121a => lower_cuda::emit_cuda(self, arch),
-            TargetArch::Metal => lower_metal::emit_metal(self),
-            TargetArch::VulkanCoopMat => lower_vulkan::emit_vulkan(self),
-            TargetArch::LevelZero => super::lower_level_zero::emit_level_zero(
+            | TargetArch::CudaSm121a => super::emit_cuda(self, arch),
+            TargetArch::Metal => super::emit_metal(self),
+            TargetArch::VulkanCoopMat => super::emit_vulkan(self),
+            TargetArch::LevelZero => super::emit_level_zero(
                 self,
                 &crate::target::TargetSpec::for_arch(TargetArch::LevelZero),
             ),
             TargetArch::CpuAvx512 | TargetArch::CpuAvx2 | TargetArch::CpuNeon => {
-                lower_cpu::emit_cpu(self, arch)
+                super::emit_cpu(self, arch)
             }
         }
     }

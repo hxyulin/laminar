@@ -4,6 +4,7 @@
 
 pub mod allocator;
 pub mod audit;
+#[cfg(feature = "autotune")]
 pub mod autotune;
 pub mod cache;
 pub mod comm;
@@ -19,8 +20,10 @@ pub mod keel;
 #[cfg(feature = "level-zero")]
 pub mod level_zero;
 pub mod metal;
+#[cfg(feature = "autotune")]
 pub mod metal_tools;
 pub mod parity;
+#[cfg(feature = "verify")]
 pub mod verify;
 #[cfg(feature = "level-zero")]
 pub mod vision_onnx_l0;
@@ -39,6 +42,7 @@ pub use audit::{
     audit_compiled_kernel, audit_cubin_file, audit_ptx_source, audit_sass_text,
     audit_sass_text_with_resources, discover_cuda_sources, parse_cuda_kernel_signatures,
 };
+#[cfg(feature = "autotune")]
 pub use autotune::{
     AutotuneCandidateResult, AutotuneConfig, AutotuneReport, TacticCandidateResult,
     TacticTuneReport, audit_cuda_candidates, autotune_contract, autotune_cuda_kernel,
@@ -79,6 +83,7 @@ pub use metal::{
     MetalBuffer, MetalLanguageVersion, MetalLibrary, MetalPipeline, MetalPipelineStats,
     MetalRuntime,
 };
+#[cfg(feature = "autotune")]
 pub use metal_tools::{
     APPLE_GPU_MAX_TG_MEM_BYTES, MetalAuditReport, audit_metal_candidates, audit_metal_program,
     autotune_metal_contract, autotune_metal_kernel,
@@ -88,6 +93,7 @@ pub use parity::{
     NumberFormat, ParityReport, ParityTolerance, QuantRole, ScaleTransform, TensorFormat,
     TestInputSuite, compare_buffers, synthesize_buffer, synthesize_buffer_for_role,
 };
+#[cfg(feature = "verify")]
 pub use verify::{
     BF16_QNAN_BITS, DEFAULT_GUARD_CANARY_BYTES, F32_QNAN_BITS, GuardCanaryPattern,
     KernelContractCheck, OutputElemFormat, VERIFIED_CANONICAL_KERNELS, VerifyCaseResult,

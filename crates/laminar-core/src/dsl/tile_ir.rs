@@ -2601,11 +2601,11 @@ impl TileProgramSpec {
     #[must_use]
     pub fn try_from_pointwise(
         num_inputs: usize,
-        steps: &[crate::graph::PointwiseStep],
+        steps: &[crate::dtype::PointwiseStep],
         output_steps: &[usize],
         act_enc: QuantEncoding,
     ) -> Option<Self> {
-        use crate::graph::PointwiseOp;
+        use crate::dtype::PointwiseOp;
         let mut params = Vec::with_capacity(num_inputs + output_steps.len() + 1);
         let mut stmts = Vec::with_capacity(num_inputs + steps.len() + output_steps.len());
         for i in 0..num_inputs {
@@ -4672,6 +4672,7 @@ fn stmts_have_elem_scalar_ops(stmts: &[TileStmt]) -> bool {
 }
 
 /// An extracted `Reduce` or `Mean` subexpression hoisted out of a `TileExpr`.
+#[cfg(any(feature = "backend-cuda", feature = "backend-metal"))]
 pub(crate) struct ExtractedReduce {
     pub(crate) id: usize,
     pub(crate) kind: TileReduceKind,
@@ -4680,6 +4681,7 @@ pub(crate) struct ExtractedReduce {
 }
 
 /// Hoists `Reduce`/`Mean` nodes out of `expr` into `out`, substituting `_red_<id>` vars.
+#[cfg(any(feature = "backend-cuda", feature = "backend-metal"))]
 pub(crate) fn extract_reductions(
     expr: &TileExpr,
     out: &mut Vec<ExtractedReduce>,
@@ -4746,6 +4748,7 @@ pub(crate) fn extract_reductions(
 }
 
 /// C/MSL identity literal for a [`TileReduceKind`].
+#[cfg(any(feature = "backend-cuda", feature = "backend-metal"))]
 pub(crate) const fn reduce_identity(kind: TileReduceKind) -> &'static str {
     match kind {
         TileReduceKind::Sum => "0.0f",
@@ -4755,6 +4758,7 @@ pub(crate) const fn reduce_identity(kind: TileReduceKind) -> &'static str {
 }
 
 /// Returns true if `stmt` contains any nested `Reduce` or `Mean` expression.
+#[cfg(any(feature = "backend-cuda", feature = "backend-metal"))]
 pub(crate) fn stmt_contains_reduction(stmt: &TileStmt) -> bool {
     match stmt {
         TileStmt::Let { expr, .. } | TileStmt::Assign { expr, .. } => expr.contains_reduction(),
@@ -4780,6 +4784,7 @@ pub(crate) fn stmt_contains_reduction(stmt: &TileStmt) -> bool {
 }
 
 /// Collects all variable names referenced by `stmt` into `out`.
+#[cfg(any(feature = "backend-cuda", feature = "backend-metal"))]
 pub(crate) fn collect_stmt_vars(stmt: &TileStmt, out: &mut BTreeSet<String>) {
     match stmt {
         TileStmt::Let { expr, .. } => expr.collect_vars(out),
@@ -4817,6 +4822,7 @@ pub(crate) fn collect_stmt_vars(stmt: &TileStmt, out: &mut BTreeSet<String>) {
 }
 
 /// Returns the variable name defined or assigned by a top-level `Let`/`Assign` statement.
+#[cfg(any(feature = "backend-cuda", feature = "backend-metal"))]
 pub(crate) fn stmt_defined_or_mutated_var(stmt: &TileStmt) -> Option<&str> {
     match stmt {
         TileStmt::Let { name, .. } | TileStmt::Assign { name, .. } => Some(name.as_str()),
@@ -4834,6 +4840,7 @@ pub(crate) fn stmt_defined_or_mutated_var(stmt: &TileStmt) -> Option<&str> {
 }
 
 /// Returns true if any statement in `body` performs a buffer store.
+#[cfg(any(feature = "backend-cuda", feature = "backend-metal"))]
 pub(crate) fn body_has_store(body: &[TileStmt]) -> bool {
     body.iter().any(|s| match s {
         TileStmt::Store { .. }
@@ -4854,6 +4861,7 @@ pub(crate) fn body_has_store(body: &[TileStmt]) -> bool {
 }
 
 /// Returns true if any statement in `body` defines or mutates a variable in `vars`.
+#[cfg(any(feature = "backend-cuda", feature = "backend-metal"))]
 pub(crate) fn body_mutates_any(body: &[TileStmt], vars: &BTreeSet<String>) -> bool {
     body.iter().any(|s| match s {
         TileStmt::Assign { name, .. } | TileStmt::Let { name, .. } => vars.contains(name),

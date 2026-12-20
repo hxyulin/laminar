@@ -26,7 +26,7 @@ use crate::dsl::{
     },
     canonical::canonical_core_programs,
     lower_to_block_ir::try_lower_to_block_ir,
-    reference_eval::{
+    scalar_codec::{
         bf16_to_f64, f16_to_f64, f64_to_bf16, f64_to_f16, f64_to_fp4_e2m1, f64_to_fp8_e4m3,
         fp4_e2m1_to_f64, fp8_e4m3_to_f64, ue8m0_to_f64,
     },
