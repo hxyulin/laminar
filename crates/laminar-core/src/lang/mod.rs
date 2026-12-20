@@ -13,7 +13,7 @@ pub mod printer;
 pub mod typecheck;
 pub mod types;
 
-use std::fmt;
+use std::{fmt, path::Path};
 
 use crate::dsl::KernelProgram;
 pub use graph_ast::{
@@ -98,6 +98,43 @@ pub fn parse_lam_module_with_preludes(
 /// across all files in the suite.
 pub fn parse_lam_suite(files: &[(&str, &str)]) -> Result<LamModule, ParseError> {
     parser::parse_suite(files)
+}
+
+/// Parses a `.lam` file from disk, recursively resolving `mod <name>;` and `import "<rel>";`
+/// directives with cycle detection, diamond deduplication, and cross-module prelude resolution.
+pub fn parse_lam_module_with_imports(path: &Path) -> Result<LamModule, ParseError> {
+    parser::parse_module_with_imports(path)
+}
+
+/// Parses a `.lam` file from disk, recursively resolving `mod <name>;` and `import "<rel>";`
+/// directives without resolving external `uses <name>;` preludes.
+pub fn parse_lam_module_with_imports_unresolved(path: &Path) -> Result<LamModule, ParseError> {
+    parser::parse_module_with_imports_unresolved(path)
+}
+
+/// Parses a `.lam` module from an in-memory virtual filesystem lookup closure, recursively
+/// resolving `mod <name>;` and `import "<rel>";` directives with cycle detection.
+pub fn parse_lam_module_with_imports_vfs<'a, F>(
+    entry_path: &str,
+    lookup: F,
+    extra_preludes: &[PreludeDef],
+) -> Result<LamModule, ParseError>
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
+    parser::parse_module_with_imports_vfs(entry_path, lookup, extra_preludes)
+}
+
+/// Parses a `.lam` module from an in-memory virtual filesystem lookup closure without resolving
+/// external `uses <name>;` preludes.
+pub fn parse_lam_module_with_imports_vfs_unresolved<'a, F>(
+    entry_path: &str,
+    lookup: F,
+) -> Result<LamModule, ParseError>
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
+    parser::parse_module_with_imports_vfs_unresolved(entry_path, lookup)
 }
 
 /// Resolves `uses <name>;` references on custom kernels in `module` against `module.preludes`
@@ -1335,5 +1372,57 @@ kernel suite_k1(
         let dup_err = parse_lam_suite(&[("a.lam", common_src), ("b.lam", common_src)])
             .expect_err("duplicate prelude across files must error");
         assert!(dup_err.message.contains("duplicate `prelude"));
+    }
+
+    #[test]
+    fn parses_formats_and_resolves_mod_and_import_with_cycle_and_diamond_handling() {
+        let root_src = "mod a;\nmod b;\nimport \"shared/extra.lam\";\n";
+        let parsed = parse_lam_module(root_src).expect("parse mod/import module");
+        assert_eq!(parsed.mods, vec!["a", "b"]);
+        assert_eq!(parsed.imports, vec!["shared/extra.lam"]);
+        assert_eq!(
+            format_lam_module(&parsed),
+            root_src,
+            "mod/import round-trip formatting must be exact"
+        );
+
+        let k_a = "kernel k_a(act x: bf16, out y: bf16, param n: u32) {\n    tile_program elements(count = n) {\n        store_tile(y, 0, load_tile(x, 0));\n    }\n}\n";
+        let k_b = "import \"shared/extra.lam\";\n\nkernel k_b(act x: bf16, out y: bf16, param n: u32) {\n    tile_program elements(count = n) {\n        store_tile(y, 0, load_tile(x, 0));\n    }\n}\n";
+        let k_extra = "kernel k_extra(act x: bf16, out y: bf16, param n: u32) {\n    tile_program elements(count = n) {\n        store_tile(y, 0, load_tile(x, 0));\n    }\n}\n";
+
+        let vfs: BTreeMap<&str, &str> = BTreeMap::from([
+            ("pkg/mod.lam", root_src),
+            ("pkg/a.lam", k_a),
+            ("pkg/b.lam", k_b),
+            ("pkg/shared/extra.lam", k_extra),
+        ]);
+
+        // Diamond import (`mod.lam -> b.lam -> shared/extra.lam` and `mod.lam -> shared/extra.lam`)
+        // must deduplicate `k_extra` cleanly.
+        let resolved =
+            parse_lam_module_with_imports_vfs("pkg/mod.lam", |p| vfs.get(p).copied(), &[])
+                .expect("resolve VFS diamond imports");
+        let names: Vec<&str> = resolved.kernels.iter().map(|k| k.name.as_str()).collect();
+        assert_eq!(names, vec!["k_a", "k_extra", "k_b"]);
+
+        // Cycle detection (`x.lam -> y.lam -> x.lam`) must error with clear cycle trace.
+        let cyc_vfs: BTreeMap<&str, &str> = BTreeMap::from([
+            ("x.lam", "import \"y.lam\";\n"),
+            ("y.lam", "import \"x.lam\";\n"),
+        ]);
+        let err = parse_lam_module_with_imports_vfs("x.lam", |p| cyc_vfs.get(p).copied(), &[])
+            .expect_err("cyclic import must fail");
+        assert!(
+            err.message.contains("cyclic `.lam` module import"),
+            "unexpected cycle error: {}",
+            err.message
+        );
+
+        // Disk loader must resolve the real `stdlib/core/mod.lam` tree cleanly.
+        let core_mod =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib/core/mod.lam");
+        let on_disk = parse_lam_module_with_imports(&core_mod).expect("load stdlib/core/mod.lam");
+        assert_eq!(on_disk.mods.len(), 10);
+        assert!(on_disk.kernels.len() >= 63);
     }
 }

@@ -173,10 +173,11 @@ pub use spec::{
     ArgRole, HcInjectMode, KernelArgSpec, KernelBody, KernelProgram, MemLayout, QuantEncoding,
 };
 pub use stdlib::{
-    KernelStdlib, MISTRAL5_KERNEL_NAMES, STDLIB_CUSTOM_NAMES, STDLIB_EMBEDDED_SOURCES,
-    STDLIB_PATH_ENV, STDLIB_SUITE_SOURCES, StdlibEntry, StdlibOrigin, all_stdlib_custom_kernels,
-    builtin_program, embedded_program, mistral5_suite_programs, stdlib_flash_decode_splitkv,
-    stdlib_q4_g64_affine_gemv, stdlib_qwen4_experts_down_combine_nvfp4_decode,
+    KernelStdlib, MISTRAL5_KERNEL_NAMES, STDLIB_CORE_SUBMODULE_SOURCES, STDLIB_CUSTOM_NAMES,
+    STDLIB_EMBEDDED_SOURCES, STDLIB_PATH_ENV, STDLIB_SUITE_SOURCES, StdlibEntry, StdlibOrigin,
+    all_stdlib_custom_kernels, builtin_program, embedded_program, embedded_stdlib_vfs_lookup,
+    mistral5_suite_programs, stdlib_flash_decode_splitkv, stdlib_q4_g64_affine_gemv,
+    stdlib_qwen4_experts_down_combine_nvfp4_decode,
 };
 pub use tactic::{KernelContract, KernelRequirements, KernelTactic, ResolvedTacticCandidate};
 pub use tile_ir::{

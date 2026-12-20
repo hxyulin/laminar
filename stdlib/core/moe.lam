@@ -1,0 +1,102 @@
+#[doc("Canonical MoE sigmoid + load-balancing bias top-K router (<=512 experts).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_router_sigmoid_bias_topk {
+    moe_desc(
+        op = router_topk,
+    );
+}
+
+#[doc("Canonical MoE softmax top-K router (<=256 experts).")]
+#[occupancy(min_blocks = 0, max_spills = 0)]
+kernel laminar_moe_router_softmax_topk {
+    moe_desc(
+        op = router_topk,
+        router = softmax,
+        num_experts = 256,
+        top_k = 8,
+    );
+}
+
+#[doc("Canonical OCP MXFP4 routed expert W1 + clamped ReLU^2.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_mxfp4_w1_act {
+    moe_desc(
+        op = expert_w1_act,
+        weight = mxfp4,
+        activation = clamped_relu2,
+    );
+}
+
+#[doc("Canonical OCP MXFP4 routed expert W2 + weighted combine.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_mxfp4_w2_combine {
+    moe_desc(
+        op = expert_down_combine,
+        weight = mxfp4,
+    );
+}
+
+#[doc("Canonical NVFP4 routed expert W1 + clamped ReLU^2.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_nvfp4_w1_act {
+    moe_desc(
+        op = expert_w1_act,
+        weight = nvfp4,
+        activation = clamped_relu2,
+    );
+}
+
+#[doc("Canonical NVFP4 routed expert W2 + weighted combine.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_nvfp4_w2_combine {
+    moe_desc(
+        op = expert_down_combine,
+        weight = nvfp4,
+    );
+}
+
+#[doc("Canonical NVFP4 routed expert fused Gate + Up + SwiGLU.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_nvfp4_gate_up_swiglu {
+    moe_desc(
+        op = expert_gate_up,
+        weight = nvfp4,
+        activation = swiglu,
+    );
+}
+
+#[doc("Canonical dense BF16 routed expert fused Gate + Up + SwiGLU.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_bf16_gate_up_swiglu {
+    moe_desc(
+        op = expert_gate_up,
+        activation = swiglu,
+    );
+}
+
+#[doc("Canonical dense BF16 routed expert W2 + weighted combine.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_bf16_down_combine {
+    moe_desc(
+        op = expert_down_combine,
+    );
+}
+
+#[doc("Canonical dense BF16 routed expert W1 + unclamped ReLU^2.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_bf16_w1_relu2 {
+    moe_desc(
+        op = expert_w1_act,
+        activation = relu2,
+    );
+}
+
+#[doc("Canonical NVFP4 routed expert W1 + unclamped ReLU^2.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_moe_nvfp4_w1_relu2 {
+    moe_desc(
+        op = expert_w1_act,
+        weight = nvfp4,
+        activation = relu2,
+    );
+}

@@ -1,0 +1,366 @@
+#[doc("Canonical ModelOpt W4A16_NVFP4 embedding lookup with optional weightless RMSNorm.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_embed_nvfp4_bf16 {
+    utility_desc(
+        op = embed_quant,
+    );
+}
+
+#[doc("Canonical ModelOpt W4A16_NVFP4 single-token M=1 GEMV.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_gemv_nvfp4_bf16 {
+    tiled_gemm(
+        m = 1,
+        n = 6656,
+        k = 6656,
+        tile = (1, 8, 128),
+        weight = nvfp4,
+        act = bf16,
+        out = bf16,
+        scalar_outer_scale = true,
+    );
+}
+
+#[doc("Canonical fused 4-way Q/K/V/Gate ModelOpt W4A16_NVFP4 M=1 GEMV.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_gemv_nvfp4_qkvg_bf16 {
+    tiled_gemm(
+        m = 1,
+        n = 8192,
+        k = 6656,
+        tile = (1, 8, 128),
+        weight = nvfp4,
+        act = bf16,
+        out = bf16,
+        fusion = multi_concat,
+        scalar_outer_scale = true,
+    );
+}
+
+#[doc("Canonical fused ModelOpt W4A16_NVFP4 M=1 gate + up + SwiGLU GEMV.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_gemv_nvfp4_gate_up_swiglu_bf16 {
+    tiled_gemm(
+        m = 1,
+        n = 17920,
+        k = 6656,
+        tile = (1, 4, 128),
+        weight = nvfp4,
+        act = bf16,
+        out = bf16,
+        fusion = dual_swiglu,
+        scalar_outer_scale = true,
+    );
+}
+
+#[doc("Canonical ModelOpt W4A16_NVFP4 small-batch tiled GEMM.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_gemm_nvfp4_bf16 {
+    tiled_gemm(
+        m = 16,
+        n = 6656,
+        k = 6656,
+        tile = (16, 16, 256),
+        weight = nvfp4,
+        act = bf16,
+        out = bf16,
+        scalar_outer_scale = true,
+    );
+}
+
+#[doc("Canonical fused 4-way W4A16_NVFP4 Q/K/V/Gate small-batch tiled GEMM.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_gemm_nvfp4_qkvg_bf16 {
+    tiled_gemm(
+        m = 16,
+        n = 8192,
+        k = 6656,
+        tile = (16, 16, 256),
+        weight = nvfp4,
+        act = bf16,
+        out = bf16,
+        fusion = multi_concat,
+        scalar_outer_scale = true,
+    );
+}
+
+#[doc("Canonical fused W4A16_NVFP4 gate + up + SwiGLU small-batch tiled GEMM.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_gemm_nvfp4_gate_up_swiglu_bf16 {
+    tiled_gemm(
+        m = 16,
+        n = 17920,
+        k = 6656,
+        tile = (16, 16, 256),
+        weight = nvfp4,
+        act = bf16,
+        out = bf16,
+        fusion = dual_swiglu,
+        scalar_outer_scale = true,
+    );
+}
+
+#[doc("Canonical large-tile W4A16_NVFP4 prefill GEMM.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_gemm_nvfp4_prefill_bf16 {
+    tiled_gemm(
+        m = 256,
+        n = 6656,
+        k = 6656,
+        tile = (64, 64, 64),
+        weight = nvfp4,
+        act = bf16,
+        out = bf16,
+        stages = 3,
+        swizzle = l2_raster,
+        scalar_outer_scale = true,
+    );
+}
+
+#[doc("Canonical fused 4-way W4A16_NVFP4 Q/K/V/Gate prefill GEMM.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_gemm_nvfp4_prefill_qkvg_bf16 {
+    tiled_gemm(
+        m = 256,
+        n = 8192,
+        k = 6656,
+        tile = (64, 64, 64),
+        weight = nvfp4,
+        act = bf16,
+        out = bf16,
+        stages = 3,
+        swizzle = l2_raster,
+        fusion = multi_concat,
+        scalar_outer_scale = true,
+    );
+}
+
+#[doc("Canonical large-tile fused W4A16_NVFP4 gate + up + SwiGLU prefill GEMM.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_gemm_nvfp4_prefill_gate_up_swiglu_bf16 {
+    tiled_gemm(
+        m = 256,
+        n = 17920,
+        k = 6656,
+        tile = (64, 64, 64),
+        weight = nvfp4,
+        act = bf16,
+        out = bf16,
+        stages = 3,
+        swizzle = l2_raster,
+        fusion = dual_swiglu,
+        scalar_outer_scale = true,
+    );
+}
+
+#[doc("Canonical ModelOpt W4A16_NVFP4 LM head producing FP32 logits with optional output multiplier and softcap.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_lm_head_nvfp4_f32 {
+    tiled_gemm(
+        m = 16,
+        n = 131072,
+        k = 6656,
+        tile = (16, 16, 256),
+        weight = nvfp4,
+        act = bf16,
+        out = f32,
+        fusion = lm_head,
+        scalar_outer_scale = true,
+    );
+}
+
+#[doc("Canonical Blackwell sm_120a native W4A4 block-scaled FP4 TC GEMM.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_gemm_nvfp4_w4a4_bf16 {
+    tiled_gemm(
+        m = 16,
+        n = 6656,
+        k = 6656,
+        tile = (16, 32, 128),
+        weight = nvfp4,
+        act = nvfp4,
+        out = bf16,
+        stages = 3,
+        scalar_outer_scale = true,
+    );
+}
+
+#[doc("Canonical Blackwell sm_120a native W4A4 fused 4-way Q/K/V/Gate GEMM.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_gemm_nvfp4_w4a4_qkvg_bf16 {
+    tiled_gemm(
+        m = 16,
+        n = 8192,
+        k = 6656,
+        tile = (16, 32, 128),
+        weight = nvfp4,
+        act = nvfp4,
+        out = bf16,
+        stages = 3,
+        fusion = multi_concat,
+        scalar_outer_scale = true,
+    );
+}
+
+#[doc("Canonical Blackwell sm_120a native W4A4 fused gate + up + SwiGLU GEMM.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_gemm_nvfp4_w4a4_gate_up_swiglu_bf16 {
+    tiled_gemm(
+        m = 16,
+        n = 17920,
+        k = 6656,
+        tile = (16, 32, 128),
+        weight = nvfp4,
+        act = nvfp4,
+        out = bf16,
+        fusion = dual_swiglu,
+        scalar_outer_scale = true,
+    );
+}
+
+#[doc("Canonical Blackwell sm_120a native W4A4 LM head producing FP32 logits.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_lm_head_nvfp4_w4a4_f32 {
+    tiled_gemm(
+        m = 16,
+        n = 131072,
+        k = 6656,
+        tile = (16, 32, 128),
+        weight = nvfp4,
+        act = nvfp4,
+        out = f32,
+        stages = 3,
+        fusion = lm_head,
+        scalar_outer_scale = true,
+    );
+}
+
+#[doc("Canonical Blackwell sm_120a large-tile W4A4 FP4 TC prefill GEMM.")]
+#[occupancy(min_blocks = 1, max_spills = 0)]
+kernel laminar_gemm_nvfp4_w4a4_prefill_bf16 {
+    tiled_gemm(
+        m = 256,
+        n = 6656,
+        k = 6656,
+        tile = (128, 128, 128),
+        weight = nvfp4,
+        act = nvfp4,
+        out = bf16,
+        swizzle = l2_raster,
+        scalar_outer_scale = true,
+    );
+}
+
+#[doc("Canonical Blackwell sm_120a large-tile W4A4 fused 4-way Q/K/V/Gate prefill GEMM.")]
+#[occupancy(min_blocks = 1, max_spills = 0)]
+kernel laminar_gemm_nvfp4_w4a4_prefill_qkvg_bf16 {
+    tiled_gemm(
+        m = 256,
+        n = 8192,
+        k = 6656,
+        tile = (128, 128, 128),
+        weight = nvfp4,
+        act = nvfp4,
+        out = bf16,
+        swizzle = l2_raster,
+        fusion = multi_concat,
+        scalar_outer_scale = true,
+    );
+}
+
+#[doc("Canonical Blackwell sm_120a large-tile W4A4 fused gate + up + SwiGLU prefill GEMM.")]
+#[occupancy(min_blocks = 1, max_spills = 0)]
+kernel laminar_gemm_nvfp4_w4a4_prefill_gate_up_swiglu_bf16 {
+    tiled_gemm(
+        m = 256,
+        n = 17920,
+        k = 6656,
+        tile = (128, 64, 128),
+        weight = nvfp4,
+        act = nvfp4,
+        out = bf16,
+        swizzle = l2_raster,
+        fusion = dual_swiglu,
+        scalar_outer_scale = true,
+    );
+}
+
+#[doc("Canonical Ada sm_89+ W4A8 prefill GEMM.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_gemm_nvfp4_w4a8_prefill_bf16 {
+    tiled_gemm(
+        m = 256,
+        n = 6656,
+        k = 6656,
+        tile = (128, 128, 64),
+        weight = nvfp4,
+        act = fp8_e4m3,
+        out = bf16,
+        swizzle = l2_raster,
+        scalar_outer_scale = true,
+    );
+}
+
+#[doc("Canonical Ada sm_89+ W4A8 fused 4-way Q/K/V/Gate prefill GEMM.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_gemm_nvfp4_w4a8_prefill_qkvg_bf16 {
+    tiled_gemm(
+        m = 256,
+        n = 8192,
+        k = 6656,
+        tile = (128, 128, 64),
+        weight = nvfp4,
+        act = fp8_e4m3,
+        out = bf16,
+        swizzle = l2_raster,
+        fusion = multi_concat,
+        scalar_outer_scale = true,
+    );
+}
+
+#[doc("Canonical Ada sm_89+ W4A8 fused gate + up + SwiGLU prefill GEMM.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_gemm_nvfp4_w4a8_prefill_gate_up_swiglu_bf16 {
+    tiled_gemm(
+        m = 256,
+        n = 17920,
+        k = 6656,
+        tile = (128, 64, 64),
+        weight = nvfp4,
+        act = fp8_e4m3,
+        out = bf16,
+        swizzle = l2_raster,
+        fusion = dual_swiglu,
+        scalar_outer_scale = true,
+    );
+}
+
+#[doc("Canonical dense BF16 GEMV/GEMM (M=1 GEMV + 16-row Split-K Tensor Core GEMM).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_gemm_bf16 {
+    tiled_gemm(
+        m = 16,
+        n = 1664,
+        k = 6656,
+        tile = (16, 16, 64),
+        weight = bf16,
+        act = bf16,
+        out = bf16,
+        u32_dims = true,
+    );
+}
+
+#[doc("Canonical small-N dense BF16 GEMM (BM=2, BN=4, 8-warp K-reduction).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_gemm_bf16_small_n {
+    tiled_gemm(
+        m = 16,
+        n = 256,
+        k = 6656,
+        tile = (2, 4, 256),
+        weight = bf16,
+        act = bf16,
+        out = bf16,
+        u32_dims = true,
+    );
+}

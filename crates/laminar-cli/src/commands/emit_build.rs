@@ -257,17 +257,13 @@ pub(crate) fn run_check_with_options(
             parsed
         } else if let Some(prog) = stdlib.get(spec) {
             LamModule {
-                preludes: Vec::new(),
                 kernels: vec![prog.clone()],
-                graphs: Vec::new(),
-                rewrites: Vec::new(),
+                ..LamModule::default()
             }
         } else if let Some(prog) = laminar_core::dsl::embedded_program(spec) {
             LamModule {
-                preludes: Vec::new(),
                 kernels: vec![prog],
-                graphs: Vec::new(),
-                rewrites: Vec::new(),
+                ..LamModule::default()
             }
         } else {
             bail!(

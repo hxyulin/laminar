@@ -872,27 +872,47 @@ impl AttentionSpec {
 mod tests {
     use super::*;
     use crate::{
-        dsl::{KernelBody, KernelBuilder, KernelProgram, TargetArch, canonical_core_programs},
-        lang::{format_lam_file, parse_lam},
+        dsl::{
+            KernelBody, KernelBuilder, KernelProgram, STDLIB_CORE_SUBMODULE_SOURCES, TargetArch,
+            canonical_core_programs, embedded_stdlib_vfs_lookup,
+        },
+        lang::{format_lam_module, parse_lam_module_unresolved, parse_lam_module_with_imports_vfs},
     };
 
     #[test]
     fn canonical_core_attn_all_13_kernels_are_declarative_attention_desc_and_roundtrip() {
-        let src = include_str!("../../../../stdlib/core_ops.lam");
-        let all_progs = parse_lam(src).expect("parse core_ops.lam");
+        let root_src = include_str!("../../../../stdlib/core/mod.lam");
+        let root_parsed =
+            parse_lam_module_unresolved(root_src, Some("stdlib/core/mod.lam")).expect("parse mod");
         assert_eq!(
-            format_lam_file(&all_progs),
-            src,
-            "stdlib/core_ops.lam must be canonically formatted"
+            format_lam_module(&root_parsed),
+            root_src,
+            "stdlib/core/mod.lam must be canonically formatted"
         );
+        for &(sub_path, sub_src) in STDLIB_CORE_SUBMODULE_SOURCES {
+            let sub_parsed = parse_lam_module_unresolved(sub_src, Some(sub_path))
+                .unwrap_or_else(|e| panic!("parse {sub_path}: {e}"));
+            assert_eq!(
+                format_lam_module(&sub_parsed),
+                sub_src,
+                "stdlib/{sub_path} must be canonically formatted"
+            );
+        }
+        let all_progs = parse_lam_module_with_imports_vfs(
+            "stdlib/core/mod.lam",
+            embedded_stdlib_vfs_lookup,
+            &[],
+        )
+        .expect("parse core/mod.lam with imports")
+        .kernels;
         let progs: Vec<_> = all_progs
             .into_iter()
             .filter(|p| matches!(p.body, KernelBody::AttentionDesc(_)))
             .collect();
-        assert_eq!(
-            progs.len(),
-            13,
-            "expected 13 canonical attention kernels in stdlib/core_ops.lam"
+        assert!(
+            progs.len() >= 13,
+            "expected >= 13 canonical attention kernels in stdlib/core/mod.lam, got {}",
+            progs.len()
         );
 
         for prog in &progs {

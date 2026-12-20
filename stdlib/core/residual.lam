@@ -1,0 +1,18 @@
+#[doc("Canonical BF16 residual add: a += b.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_add_inplace_bf16(
+    state a: bf16,
+    act b: bf16,
+    param n_elems: u32,
+) {
+    tile_program elements(count = n_elems) {
+        let av = load_tile(a, 0);
+        let bv = load_tile(b, 0);
+        store_tile(a, 0, av + bv);
+    }
+
+    schedule {
+        threads: 256,
+        tile: (1, 1, 256),
+    }
+}

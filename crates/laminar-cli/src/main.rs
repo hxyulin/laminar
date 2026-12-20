@@ -664,9 +664,7 @@ fn main() -> ExitCode {
         }
         "audit" => {
             let stdlib_dir = sub_m.remove_one::<PathBuf>("stdlib");
-            let spec = sub_m
-                .remove_one::<String>("spec")
-                .expect("spec argument is required");
+            let spec = sub_m.remove_one::<String>("spec");
             let config_path = sub_m.remove_one::<PathBuf>("config");
             let target = sub_m
                 .remove_one::<TargetSpec>("target")
@@ -760,9 +758,11 @@ fn main() -> ExitCode {
 
             let verify_lowered = sub_m.get_flag("verify_lowered");
             if verify_lowered {
-                load_stdlib(stdlib_dir.as_deref())
-                    .and_then(|stdlib| run_audit_lowered(&stdlib, &spec, kernel.as_deref(), json))
+                load_stdlib(stdlib_dir.as_deref()).and_then(|stdlib| {
+                    run_audit_lowered(&stdlib, spec.as_deref(), kernel.as_deref(), json)
+                })
             } else {
+                let spec = spec.expect("spec argument is required unless --verify-lowered");
                 load_stdlib(stdlib_dir.as_deref()).and_then(|stdlib| {
                     run_audit(
                         &stdlib,
@@ -1086,7 +1086,7 @@ mod tests {
                 "attn",
                 "--stress",
                 "--json",
-                "stdlib/core_ops.lam",
+                "stdlib/core/mod.lam",
             ])
             .expect("verify should parse");
         let (vsub, vsub_m) = vm.subcommand().expect("verify");

@@ -47,7 +47,7 @@ use laminar_core::{
         },
         verify_program_memory_model,
     },
-    lang::parse_lam,
+    lang::parse_lam_module_with_imports,
 };
 use serde::{Deserialize, Serialize};
 
@@ -6521,10 +6521,9 @@ fn verify_extra_lam_files(
     results: &mut Vec<VerifyCaseResult>,
 ) -> anyhow::Result<()> {
     for path in lam_files {
-        let src = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read .lam file {}", path.display()))?;
-        let programs = parse_lam(&src)
-            .with_context(|| format!("failed to parse .lam file {}", path.display()))?;
+        let programs = parse_lam_module_with_imports(path)
+            .with_context(|| format!("failed to parse .lam file {}", path.display()))?
+            .kernels;
         let mut races = Vec::new();
         for p in &programs {
             if let Err(found) = verify_program_memory_model(p) {

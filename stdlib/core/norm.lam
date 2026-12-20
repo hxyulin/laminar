@@ -1,0 +1,59 @@
+#[doc("Canonical model-agnostic RMSNorm (supports both centered 1+w and standard w modes).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_rmsnorm_bf16(
+    act x: bf16,
+    weight w: bf16,
+    out y: bf16,
+    param eps: f32,
+    param dim: u32,
+    param rows: u32,
+    param plus_one: u32,
+) {
+    tile_program rows(rows = rows, width = dim) {
+        let xv = load_tile(x, row * dim);
+        let wt = load_tile(w, 0);
+        store_tile(y, row * dim, rms_norm_mode(xv, wt, eps, plus_one));
+    }
+
+    schedule {
+        threads: 256,
+        tile: (1, 1, 256),
+        unroll: 4,
+        reduce: block,
+    }
+}
+
+#[doc("Canonical fused post-centered-RMSNorm + residual add + optional next centered-RMSNorm.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_post_norm_add_rmsnorm_bf16(
+    state residual: bf16,
+    act sub_out: bf16,
+    weight w_post: bf16,
+    weight w_next: bf16,
+    out out_normed: bf16,
+    param post_eps: f32,
+    param next_eps: f32,
+    param dim: u32,
+    param rows: u32,
+    param do_next: u32,
+) {
+    tile_program rows(rows = rows, width = dim) {
+        let sr = load_tile(sub_out, row * dim);
+        let wp = load_tile(w_post, 0);
+        let post = round_to(bf16, rms_norm_1p(sr, wp, post_eps));
+        let r_new = round_to(bf16, load_tile(residual, row * dim) + post);
+        store_tile(residual, row * dim, r_new);
+        let inv_next = rsqrt(mean(r_new * r_new) + next_eps);
+        if do_next != 0 {
+            let wn = load_tile(w_next, 0);
+            store_tile(out_normed, row * dim, r_new * inv_next * (1.0 + wn));
+        }
+    }
+
+    schedule {
+        threads: 256,
+        tile: (1, 1, 256),
+        unroll: 4,
+        reduce: block,
+    }
+}

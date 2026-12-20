@@ -1,4 +1,4 @@
-//! Canonical Cross-Model Kernel Library (`stdlib/core_ops.lam`).
+//! Canonical Cross-Model Kernel Library (`stdlib/core/mod.lam`).
 //!
 //! Provides a model-agnostic registry ([`CanonicalOpSet`] / [`DecoderKernelRequirements`] /
 //! [`CanonicalBundleSpec`]) and bundle emitters ([`emit_canonical_decoder_cuda_source`],
@@ -19,7 +19,7 @@ use crate::{
     target::TargetSpec,
 };
 
-/// Canonical names of all 63 model-agnostic declarative kernels in `stdlib/core_ops.lam`.
+/// Canonical names of all model-agnostic declarative kernels in `stdlib/core/mod.lam`.
 pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     // Elementwise, norms, and utilities (9)
     "laminar_rmsnorm_bf16",

@@ -1,0 +1,47 @@
+#[doc("Canonical vectorized GPU greedy argmax over [n_rows, vocab] FP32 logits.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_argmax_f32 {
+    utility_desc(
+        op = argmax,
+    );
+}
+
+#[doc("Canonical DFlash-2 grouped 2-tap dynamic convolution across a draft block.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_dflash_conv_apply {
+    dflash_desc(
+        op = conv_apply,
+    );
+}
+
+#[doc("Canonical DFlash-2 vocab top-K extraction from FP32 logits.")]
+#[occupancy(min_blocks = 1, max_spills = 0)]
+kernel laminar_dflash_topk_vocab {
+    dflash_desc(
+        op = topk_vocab,
+    );
+}
+
+#[doc("Canonical DFlash-2 bilinear candidate selector transition lattice scoring.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_dflash_selector_score {
+    dflash_desc(
+        op = selector_score,
+    );
+}
+
+#[doc("Canonical DFlash-2 5-tap target hidden state packer.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_dflash_pack_taps {
+    dflash_desc(
+        op = pack_taps,
+    );
+}
+
+#[doc("Canonical GPU-side exact temperature / top-k / top-p / min-p coupled rejection verify + sampling.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_sample_topkp_dflash_f32 {
+    dflash_desc(
+        op = sample_topkp_verify,
+    );
+}

@@ -1,0 +1,38 @@
+#[doc("Canonical elementwise SwiGLU: out = silu(gate) * up.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_swiglu_bf16(
+    act gate: bf16,
+    act up: bf16,
+    out y: bf16,
+    param n_elems: u32,
+) {
+    tile_program elements(count = n_elems) {
+        let g = load_tile(gate, 0);
+        let u = load_tile(up, 0);
+        store_tile(y, 0, silu_mul(g, u));
+    }
+
+    schedule {
+        threads: 256,
+        tile: (1, 1, 256),
+    }
+}
+
+#[doc("Canonical elementwise unclamped squared ReLU: out = max(0, x)^2.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_relu2_bf16(
+    act x: bf16,
+    out y: bf16,
+    param n_elems: u32,
+) {
+    tile_program elements(count = n_elems) {
+        let xv = load_tile(x, 0);
+        let r = max(0.0, xv);
+        store_tile(y, 0, r * r);
+    }
+
+    schedule {
+        threads: 256,
+        tile: (1, 1, 256),
+    }
+}

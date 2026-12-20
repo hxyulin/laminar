@@ -30,9 +30,15 @@ pub struct PreludeDef {
     pub code: String,
 }
 
-/// A parsed `.lam` module containing zero or more `prelude`, `kernel`, `graph`, and `rewrite` definitions.
+/// A parsed `.lam` module containing zero or more `mod`, `import`, `prelude`, `kernel`, `graph`, and `rewrite` definitions.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LamModule {
+    /// Top-level `import "<rel_path>";` directives in source order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imports: Vec<String>,
+    /// Top-level `mod <name>;` submodule declarations in source order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mods: Vec<String>,
     /// Named backend prelude blocks in source order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub preludes: Vec<PreludeDef>,

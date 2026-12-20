@@ -1,0 +1,15 @@
+#[doc("Canonical on-the-fly BF16 -> Four-Over-Six NVFP4 activation quantizer for Blackwell W4A4 TC GEMM.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_quant_act_nvfp4 {
+    utility_desc(
+        op = quant_act_nvfp4,
+    );
+}
+
+#[doc("Canonical per-row dynamic FP8 E4M3 activation quantizer for Ada sm_89+ W4A8 TC GEMM.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_quant_act_fp8_e4m3 {
+    utility_desc(
+        op = quant_act_fp8_e4m3,
+    );
+}

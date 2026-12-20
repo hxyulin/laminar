@@ -6,13 +6,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context as _, bail, ensure};
+use anyhow::{bail, ensure};
 use clap::{Arg, ValueHint, value_parser};
 use laminar_core::{
     RecipeSet, TargetSpec,
     dsl::{KernelBody, KernelProgram, KernelStdlib, TargetArch},
     lang::{
-        LamModule, PreludeDef, parse_lam_module_unresolved, resolve_lam_preludes, typecheck_module,
+        LamModule, PreludeDef, parse_lam_module_unresolved,
+        parse_lam_module_with_imports_unresolved, resolve_lam_preludes, typecheck_module,
     },
 };
 
@@ -254,9 +255,7 @@ pub(crate) fn load_recipe_context(
 }
 
 pub(crate) fn parse_lam_module_file(path: &Path) -> anyhow::Result<LamModule> {
-    let text = fs::read_to_string(path)
-        .with_context(|| format!("reading .lam source from {}", path.display()))?;
-    let mut module = parse_lam_module_unresolved(&text, Some(&path.display().to_string()))
+    let mut module = parse_lam_module_with_imports_unresolved(path)
         .map_err(|err| anyhow::anyhow!("{}:{err}", path.display()))?;
     let missing = collect_unresolved_prelude_names(std::slice::from_ref(&module), &[]);
     let extra = discover_sibling_preludes(&[path.to_path_buf()], &missing)?;
@@ -265,15 +264,14 @@ pub(crate) fn parse_lam_module_file(path: &Path) -> anyhow::Result<LamModule> {
     Ok(module)
 }
 
-/// Parses multiple `.lam` files while sharing top-level `prelude` blocks across all files
-/// (and falling back to sibling `*_common.lam` discovery for any remaining external preludes).
+/// Parses multiple `.lam` files (recursively resolving `mod`/`import` statements per file) while
+/// sharing top-level `prelude` blocks across all files (and falling back to sibling `*_common.lam`
+/// discovery for any remaining external preludes).
 pub(crate) fn parse_lam_module_files(files: &[PathBuf]) -> anyhow::Result<Vec<LamModule>> {
     let mut modules = Vec::with_capacity(files.len());
     let mut all_preludes = Vec::new();
     for path in files {
-        let text = fs::read_to_string(path)
-            .with_context(|| format!("reading .lam source from {}", path.display()))?;
-        let parsed = parse_lam_module_unresolved(&text, Some(&path.display().to_string()))
+        let parsed = parse_lam_module_with_imports_unresolved(path)
             .map_err(|err| anyhow::anyhow!("{}:{err}", path.display()))?;
         all_preludes.extend(parsed.preludes.iter().cloned());
         modules.push(parsed);
@@ -294,15 +292,21 @@ pub(crate) fn parse_lam_modules(
     only: &[String],
     exclude: &[String],
 ) -> anyhow::Result<LamModule> {
-    let mut merged = LamModule {
-        preludes: Vec::new(),
-        kernels: Vec::new(),
-        graphs: Vec::new(),
-        rewrites: Vec::new(),
-    };
+    let mut merged = LamModule::default();
+    let mut seen_kernels: BTreeSet<String> = BTreeSet::new();
+    let mut seen_preludes: BTreeSet<String> = BTreeSet::new();
     for mut parsed in parse_lam_module_files(files)? {
-        merged.preludes.append(&mut parsed.preludes);
-        merged.kernels.append(&mut parsed.kernels);
+        for p in parsed.preludes {
+            let key = format!("{}::{}", p.backend, p.name);
+            if seen_preludes.insert(key) {
+                merged.preludes.push(p);
+            }
+        }
+        for k in parsed.kernels {
+            if seen_kernels.insert(k.name.clone()) {
+                merged.kernels.push(k);
+            }
+        }
         merged.graphs.append(&mut parsed.graphs);
         merged.rewrites.append(&mut parsed.rewrites);
     }

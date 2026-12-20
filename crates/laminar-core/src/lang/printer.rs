@@ -26,10 +26,12 @@ use super::{
     types::TensorType,
 };
 
-/// Formats a complete [`LamModule`] (`prelude` + `kernel` + `graph` + `rewrite` items) as canonical `.lam` source.
+/// Formats a complete [`LamModule`] (`mod` + `import` + `prelude` + `kernel` + `graph` + `rewrite` items) as canonical `.lam` source.
 #[must_use]
 pub fn format_module(module: &LamModule) -> String {
-    if module.preludes.is_empty()
+    if module.mods.is_empty()
+        && module.imports.is_empty()
+        && module.preludes.is_empty()
         && module.kernels.is_empty()
         && module.graphs.is_empty()
         && module.rewrites.is_empty()
@@ -38,6 +40,19 @@ pub fn format_module(module: &LamModule) -> String {
     }
     let mut out = String::new();
     let mut first = true;
+    if !module.mods.is_empty() || !module.imports.is_empty() {
+        for m in &module.mods {
+            let _ = writeln!(out, "mod {m};");
+        }
+        for imp in &module.imports {
+            let _ = writeln!(out, "import {};", format_quoted_string(imp));
+        }
+        // Remove trailing newline so the standard `\n\n` separator / final `\n` below applies cleanly.
+        if out.ends_with('\n') {
+            out.pop();
+        }
+        first = false;
+    }
     for prelude in &module.preludes {
         if !first {
             out.push_str("\n\n");

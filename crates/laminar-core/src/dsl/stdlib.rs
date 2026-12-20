@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     dsl::spec::{KernelBody, KernelProgram},
     lang::{
-        PreludeDef, format_lam, parse_lam_module_unresolved, parse_lam_suite, parse_lam_with_file,
-        resolve_lam_preludes,
+        PreludeDef, format_lam, parse_lam_module_with_imports_vfs_unresolved, parse_lam_suite,
+        parse_lam_with_file, resolve_lam_preludes,
     },
 };
 
@@ -137,10 +137,71 @@ pub const STDLIB_SUITE_SOURCES: &[(&str, &str)] = &[
         include_str!("../../../../stdlib/mistral5.lam"),
     ),
     (
-        "core_ops.lam",
-        include_str!("../../../../stdlib/core_ops.lam"),
+        "core/mod.lam",
+        include_str!("../../../../stdlib/core/mod.lam"),
     ),
 ];
+
+/// Modular canonical stdlib submodules imported by `stdlib/core/mod.lam` via `mod <name>;`.
+pub const STDLIB_CORE_SUBMODULE_SOURCES: &[(&str, &str)] = &[
+    (
+        "core/norm.lam",
+        include_str!("../../../../stdlib/core/norm.lam"),
+    ),
+    (
+        "core/activation.lam",
+        include_str!("../../../../stdlib/core/activation.lam"),
+    ),
+    (
+        "core/rope.lam",
+        include_str!("../../../../stdlib/core/rope.lam"),
+    ),
+    (
+        "core/attention.lam",
+        include_str!("../../../../stdlib/core/attention.lam"),
+    ),
+    (
+        "core/linear.lam",
+        include_str!("../../../../stdlib/core/linear.lam"),
+    ),
+    (
+        "core/quant.lam",
+        include_str!("../../../../stdlib/core/quant.lam"),
+    ),
+    (
+        "core/moe.lam",
+        include_str!("../../../../stdlib/core/moe.lam"),
+    ),
+    (
+        "core/ssm.lam",
+        include_str!("../../../../stdlib/core/ssm.lam"),
+    ),
+    (
+        "core/residual.lam",
+        include_str!("../../../../stdlib/core/residual.lam"),
+    ),
+    (
+        "core/sampling.lam",
+        include_str!("../../../../stdlib/core/sampling.lam"),
+    ),
+];
+
+/// Embedded virtual filesystem lookup across all `stdlib/` `.lam` files and `stdlib/core/*.lam`
+/// submodules (accepts both `"core/mod.lam"` and `"stdlib/core/mod.lam"`).
+#[must_use]
+pub fn embedded_stdlib_vfs_lookup(path: &str) -> Option<&'static str> {
+    let key = path.strip_prefix("stdlib/").unwrap_or(path);
+    for &(file, src) in STDLIB_CORE_SUBMODULE_SOURCES
+        .iter()
+        .chain(STDLIB_SUITE_SOURCES.iter())
+        .chain(STDLIB_EMBEDDED_SOURCES.iter())
+    {
+        if file == key {
+            return Some(src);
+        }
+    }
+    None
+}
 
 /// Canonical names of all 34 unified Mistral 5 (`NemoChonk-Nano-95B-A7B`) Metal + CUDA kernels.
 pub const MISTRAL5_KERNEL_NAMES: &[&str] = &[
@@ -221,33 +282,101 @@ fn parsed_embedded_programs() -> &'static [KernelProgram] {
     })
 }
 
+fn scan_suite_names_recursive(
+    file: &str,
+    src: &str,
+    idx: usize,
+    visited: &mut BTreeSet<String>,
+    map: &mut BTreeMap<String, usize>,
+) {
+    if !visited.insert(file.to_owned()) {
+        return;
+    }
+    let dir = file.rsplit_once('/').map_or("", |(d, _)| d);
+    let file_name = file.rsplit_once('/').map_or(file, |(_, f)| f);
+    let stem = file_name.strip_suffix(".lam").unwrap_or(file_name);
+
+    for line in src.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("kernel ") {
+            let ident: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !ident.is_empty() {
+                map.entry(ident).or_insert(idx);
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("#[entry(\"")
+            && let Some(end) = rest.find('"')
+        {
+            let sym = &rest[..end];
+            if !sym.is_empty() {
+                map.entry(sym.to_owned()).or_insert(idx);
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("mod ")
+            && let Some(mod_name) = rest.trim().strip_suffix(';')
+        {
+            let mod_name = mod_name.trim();
+            let candidates = if stem == "mod" {
+                vec![
+                    if dir.is_empty() {
+                        format!("{mod_name}.lam")
+                    } else {
+                        format!("{dir}/{mod_name}.lam")
+                    },
+                    if dir.is_empty() {
+                        format!("{mod_name}/mod.lam")
+                    } else {
+                        format!("{dir}/{mod_name}/mod.lam")
+                    },
+                ]
+            } else {
+                vec![
+                    if dir.is_empty() {
+                        format!("{stem}/{mod_name}.lam")
+                    } else {
+                        format!("{dir}/{stem}/{mod_name}.lam")
+                    },
+                    if dir.is_empty() {
+                        format!("{mod_name}.lam")
+                    } else {
+                        format!("{dir}/{mod_name}.lam")
+                    },
+                ]
+            };
+            for cand in candidates {
+                if let Some(sub_src) = embedded_stdlib_vfs_lookup(&cand) {
+                    scan_suite_names_recursive(&cand, sub_src, idx, visited, map);
+                    break;
+                }
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("import \"")
+            && let Some(end) = rest.find('"')
+        {
+            let rel = &rest[..end];
+            let cand = if dir.is_empty() {
+                rel.to_owned()
+            } else {
+                format!("{dir}/{rel}")
+            };
+            if let Some(sub_src) = embedded_stdlib_vfs_lookup(&cand) {
+                scan_suite_names_recursive(&cand, sub_src, idx, visited, map);
+            }
+        }
+    }
+}
+
 /// Fast zero-parse scan indexing every `kernel <name>` and `#[entry("<sym>")]` in
-/// [`STDLIB_SUITE_SOURCES`] to its file index so [`embedded_program`] only parses the single
-/// `.lam` file needed for a lookup instead of eagerly parsing all 300+ suite kernels.
+/// [`STDLIB_SUITE_SOURCES`] (recursing into `mod`/`import` submodules in the embedded VFS)
+/// to its file index so [`embedded_program`] only parses the single `.lam` root needed for a
+/// lookup instead of eagerly parsing all 300+ suite kernels.
 fn suite_name_index() -> &'static BTreeMap<String, usize> {
     static INDEX: OnceLock<BTreeMap<String, usize>> = OnceLock::new();
     INDEX.get_or_init(|| {
         let mut map = BTreeMap::new();
-        for (idx, &(_file, src)) in STDLIB_SUITE_SOURCES.iter().enumerate() {
-            for line in src.lines() {
-                let trimmed = line.trim_start();
-                if let Some(rest) = trimmed.strip_prefix("kernel ") {
-                    let ident: String = rest
-                        .chars()
-                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                        .collect();
-                    if !ident.is_empty() {
-                        map.entry(ident).or_insert(idx);
-                    }
-                } else if let Some(rest) = trimmed.strip_prefix("#[entry(\"")
-                    && let Some(end) = rest.find('"')
-                {
-                    let sym = &rest[..end];
-                    if !sym.is_empty() {
-                        map.entry(sym.to_owned()).or_insert(idx);
-                    }
-                }
-            }
+        for (idx, &(file, src)) in STDLIB_SUITE_SOURCES.iter().enumerate() {
+            let mut visited = BTreeSet::new();
+            scan_suite_names_recursive(file, src, idx, &mut visited, &mut map);
         }
         map
     })
@@ -293,9 +422,9 @@ fn parsed_suite_preludes(file_idx: usize) -> &'static [PreludeDef] {
             .collect()
     });
     caches[file_idx].get_or_init(|| {
-        let (file, src) = STDLIB_SUITE_SOURCES[file_idx];
+        let (file, _src) = STDLIB_SUITE_SOURCES[file_idx];
         let vpath = format!("stdlib/{file}");
-        parse_lam_module_unresolved(src, Some(&vpath))
+        parse_lam_module_with_imports_vfs_unresolved(&vpath, embedded_stdlib_vfs_lookup)
             .unwrap_or_else(|err| panic!("embedded {vpath} failed to parse: {err}"))
             .preludes
     })
@@ -309,10 +438,11 @@ fn parsed_suite_file(file_idx: usize) -> &'static [KernelProgram] {
             .collect()
     });
     caches[file_idx].get_or_init(|| {
-        let (file, src) = STDLIB_SUITE_SOURCES[file_idx];
+        let (file, _src) = STDLIB_SUITE_SOURCES[file_idx];
         let vpath = format!("stdlib/{file}");
-        let mut module = parse_lam_module_unresolved(src, Some(&vpath))
-            .unwrap_or_else(|err| panic!("embedded {vpath} failed to parse: {err}"));
+        let mut module =
+            parse_lam_module_with_imports_vfs_unresolved(&vpath, embedded_stdlib_vfs_lookup)
+                .unwrap_or_else(|err| panic!("embedded {vpath} failed to parse: {err}"));
 
         let local_names: BTreeSet<&str> = module.preludes.iter().map(|p| p.name.as_str()).collect();
         let mut needed_files: BTreeSet<usize> = BTreeSet::new();

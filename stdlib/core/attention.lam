@@ -1,0 +1,82 @@
+#[doc("Canonical causal / sliding-window GQA attention over BF16 KV cache with optional sigmoid output gate.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_gqa_attn_bf16 {
+    attention_desc(
+        op = gqa_attn,
+        kv_enc = bf16,
+        mask = sliding_window,
+        output_gate = sigmoid_gate,
+    );
+}
+
+#[doc("Canonical batched multi-stream causal / sliding-window GQA attention over BF16 KV cache.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_gqa_attn_bf16_batched {
+    attention_desc(
+        op = gqa_attn,
+        kv_enc = bf16,
+        mask = sliding_window,
+        output_gate = sigmoid_gate,
+        batch_mode = batched_indirect,
+    );
+}
+
+#[doc("Canonical Split-K causal / sliding-window GQA attention over BF16 KV cache.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_gqa_attn_bf16_splitk {
+    attention_desc(
+        op = gqa_splitk,
+        kv_enc = bf16,
+        mask = sliding_window,
+    );
+}
+
+#[doc("Canonical batched multi-stream Split-K causal GQA attention over BF16 KV cache.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_gqa_attn_bf16_batched_splitk {
+    attention_desc(
+        op = gqa_splitk,
+        kv_enc = bf16,
+        mask = sliding_window,
+        batch_mode = batched_indirect,
+    );
+}
+
+#[doc("Canonical Split-K causal GQA attention over unit-scale NVFP4 KV cache.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_gqa_attn_nvfp4_splitk {
+    attention_desc(
+        op = gqa_splitk,
+        kv_enc = nvfp4,
+    );
+}
+
+#[doc("Canonical batched multi-stream Split-K causal GQA attention over unit-scale NVFP4 KV cache.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_gqa_attn_nvfp4_splitk_batched {
+    attention_desc(
+        op = gqa_splitk,
+        kv_enc = nvfp4,
+        batch_mode = batched_indirect,
+    );
+}
+
+#[doc("Canonical Split-K GQA attention log-sum-exp reduction with optional sigmoid output gate.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_gqa_attn_splitk_reduce {
+    attention_desc(
+        op = splitk_reduce,
+        kv_enc = bf16,
+        output_gate = sigmoid_gate,
+    );
+}
+
+#[doc("Canonical DFlash-2 hybrid context-SWA + bidirectional block GQA attention.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_dflash_attn_bf16 {
+    attention_desc(
+        op = dflash_block_attn,
+        kv_enc = bf16,
+        mask = sliding_window,
+    );
+}

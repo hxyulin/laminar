@@ -1,0 +1,23 @@
+#[doc("Canonical multi-token Mamba-2 strided causal depthwise Conv1D + SiLU with in-place F32 conv_state.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_mamba2_conv1d_silu {
+    utility_desc(
+        op = mamba2_conv1d_silu,
+    );
+}
+
+#[doc("Canonical multi-token Mamba-2 grouped SSD state-space scan with in-place F32 ssm_state.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_mamba2_ssd_scan {
+    utility_desc(
+        op = mamba2_ssd_scan,
+    );
+}
+
+#[doc("Canonical multi-token Mamba-2 gated per-group RMSNorm (norm_before_gate = false).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_mamba_rmsnorm_gated_bf16 {
+    utility_desc(
+        op = mamba_rmsnorm_gated,
+    );
+}

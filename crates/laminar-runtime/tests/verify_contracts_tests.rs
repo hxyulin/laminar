@@ -27,7 +27,7 @@ fn live_gpu_canonical_contracts_pass_with_stress_and_qnan_canaries() {
     if MetalRuntime::is_available(&cache) {
         let core_ops = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
-            .join("stdlib/core_ops.lam");
+            .join("stdlib/core/mod.lam");
 
         // 1. Metal 4.0 (or highest supported on macOS) with full stress + qNaN guard canaries.
         let cfg_metal4 = VerifyConfig {

@@ -3,7 +3,12 @@
 //! Parses one or more `kernel` items into [`KernelProgram`] values with precise
 //! `line:col` [`ParseError`] diagnostics.
 
-use std::{collections::BTreeMap, str::FromStr as _};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Component, Path, PathBuf},
+    str::FromStr as _,
+};
 
 use crate::dsl::{
     ArgRole, AttentionBatchMode, AttentionMaskKind, AttentionOp, AttentionSpec, BindAxis,
@@ -58,6 +63,40 @@ fn parse_module_unresolved_with_spans(
         let attrs = parser.parse_attrs()?;
         let tok = parser.peek().clone();
         match &tok.kind {
+            TokenKind::Ident(kw) if kw == "import" => {
+                if attrs.doc.is_some()
+                    || attrs.entry.is_some()
+                    || attrs.op_doc.is_some()
+                    || attrs.pdl.is_some()
+                    || attrs.occupancy.is_some()
+                {
+                    return Err(ParseError::new(
+                        tok.span,
+                        "attributes are not supported on `import` directives",
+                    ));
+                }
+                parser.bump();
+                let (rel_path, _) = parser.expect_string("import path")?;
+                parser.expect(&TokenKind::Semi)?;
+                module.imports.push(rel_path);
+            }
+            TokenKind::Ident(kw) if kw == "mod" => {
+                if attrs.doc.is_some()
+                    || attrs.entry.is_some()
+                    || attrs.op_doc.is_some()
+                    || attrs.pdl.is_some()
+                    || attrs.occupancy.is_some()
+                {
+                    return Err(ParseError::new(
+                        tok.span,
+                        "attributes are not supported on `mod` declarations",
+                    ));
+                }
+                parser.bump();
+                let (mod_name, _) = parser.expect_ident("module name")?;
+                parser.expect(&TokenKind::Semi)?;
+                module.mods.push(mod_name);
+            }
             TokenKind::Ident(kw) if kw == "prelude" => {
                 if attrs.doc.is_some()
                     || attrs.entry.is_some()
@@ -100,7 +139,7 @@ fn parse_module_unresolved_with_spans(
                 return Err(ParseError::new(
                     tok.span,
                     format!(
-                        "expected `prelude`, `kernel`, `graph`, or `rewrite`, found {}",
+                        "expected `mod`, `import`, `prelude`, `kernel`, `graph`, or `rewrite`, found {}",
                         tok.kind.describe()
                     ),
                 ));
@@ -213,6 +252,334 @@ pub fn parse_suite(files: &[(&str, &str)]) -> Result<LamModule, ParseError> {
 
     resolve_preludes_with_spans(&mut merged, &kernel_use_spans, &[])?;
     Ok(merged)
+}
+
+/// Normalizes a relative or virtual path by collapsing `.` and `..` components with `/` separators.
+fn normalize_vfs_path(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+/// Normalizes a filesystem [`Path`] lexically without requiring it to exist yet.
+fn normalize_fs_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Candidate relative paths for `mod <name>;` declared inside `current_path`.
+fn mod_candidates_vfs(current_path: &str, mod_name: &str) -> Vec<String> {
+    let norm = normalize_vfs_path(current_path);
+    let (dir, file_name) = match norm.rsplit_once('/') {
+        Some((d, f)) => (d, f),
+        None => ("", norm.as_str()),
+    };
+    let stem = file_name.strip_suffix(".lam").unwrap_or(file_name);
+    let join = |rel: &str| {
+        if dir.is_empty() {
+            normalize_vfs_path(rel)
+        } else {
+            normalize_vfs_path(&format!("{dir}/{rel}"))
+        }
+    };
+    if stem == "mod" {
+        vec![
+            join(&format!("{mod_name}.lam")),
+            join(&format!("{mod_name}/mod.lam")),
+        ]
+    } else {
+        vec![
+            join(&format!("{stem}/{mod_name}.lam")),
+            join(&format!("{mod_name}.lam")),
+            join(&format!("{mod_name}/mod.lam")),
+        ]
+    }
+}
+
+/// Candidate filesystem paths for `mod <name>;` declared inside `current_path`.
+fn mod_candidates_fs(current_path: &Path, mod_name: &str) -> Vec<PathBuf> {
+    let dir = current_path.parent().unwrap_or_else(|| Path::new(""));
+    let stem = current_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if stem == "mod" {
+        vec![
+            normalize_fs_path(&dir.join(format!("{mod_name}.lam"))),
+            normalize_fs_path(&dir.join(mod_name).join("mod.lam")),
+        ]
+    } else {
+        vec![
+            normalize_fs_path(&dir.join(stem).join(format!("{mod_name}.lam"))),
+            normalize_fs_path(&dir.join(format!("{mod_name}.lam"))),
+            normalize_fs_path(&dir.join(mod_name).join("mod.lam")),
+        ]
+    }
+}
+
+struct ImportLoaderState {
+    merged: LamModule,
+    prelude_owners: BTreeMap<String, String>,
+    kernel_use_spans: Vec<(usize, Span)>,
+    visited: BTreeSet<String>,
+    visiting: Vec<String>,
+}
+
+impl ImportLoaderState {
+    fn new() -> Self {
+        Self {
+            merged: LamModule::default(),
+            prelude_owners: BTreeMap::new(),
+            kernel_use_spans: Vec::new(),
+            visited: BTreeSet::new(),
+            visiting: Vec::new(),
+        }
+    }
+
+    fn merge_parsed(
+        &mut self,
+        file_label: &str,
+        mut parsed: LamModule,
+        spans: Vec<(usize, Span)>,
+    ) -> Result<(), ParseError> {
+        for def in parsed.preludes {
+            let pkey = format!("{}::{}", def.backend, def.name);
+            if let Some(prev) = self.prelude_owners.insert(pkey, file_label.to_owned()) {
+                return Err(ParseError::new(
+                    Span { line: 1, col: 1 },
+                    format!(
+                        "{file_label}: duplicate `prelude {}` definition `{}` (already defined in `{prev}`)",
+                        def.backend, def.name
+                    ),
+                ));
+            }
+            self.merged.preludes.push(def);
+        }
+        let base_idx = self.merged.kernels.len();
+        for (idx, span) in spans {
+            self.kernel_use_spans.push((base_idx + idx, span));
+        }
+        self.merged.kernels.append(&mut parsed.kernels);
+        self.merged.graphs.append(&mut parsed.graphs);
+        self.merged.rewrites.append(&mut parsed.rewrites);
+        Ok(())
+    }
+}
+
+fn load_fs_recursive(
+    path: &Path,
+    is_root: bool,
+    state: &mut ImportLoaderState,
+) -> Result<(), ParseError> {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| normalize_fs_path(path));
+    let key = canonical.display().to_string();
+    if let Some(pos) = state.visiting.iter().position(|p| p == &key) {
+        let mut chain: Vec<&str> = state.visiting[pos..].iter().map(String::as_str).collect();
+        chain.push(&key);
+        return Err(ParseError::new(
+            Span { line: 1, col: 1 },
+            format!(
+                "cyclic `.lam` module import detected: {}",
+                chain.join(" -> ")
+            ),
+        ));
+    }
+    if state.visited.contains(&key) {
+        return Ok(());
+    }
+    let src = fs::read_to_string(path).map_err(|err| {
+        ParseError::new(
+            Span { line: 1, col: 1 },
+            format!("failed to read `{}`: {err}", path.display()),
+        )
+    })?;
+    let label = path.display().to_string();
+    let (parsed, spans) = parse_module_unresolved_with_spans(&src, Some(&label))
+        .map_err(|err| ParseError::new(err.span, format!("{label}: {}", err.message)))?;
+
+    let mods = parsed.mods.clone();
+    let imports = parsed.imports.clone();
+    if is_root {
+        state.merged.mods.clone_from(&mods);
+        state.merged.imports.clone_from(&imports);
+    }
+
+    state.visiting.push(key.clone());
+    let dir = path.parent().unwrap_or_else(|| Path::new(""));
+    for mod_name in &mods {
+        let candidates = mod_candidates_fs(path, mod_name);
+        let Some(target) = candidates.iter().find(|c| c.is_file()) else {
+            let tried: Vec<String> = candidates.iter().map(|c| c.display().to_string()).collect();
+            return Err(ParseError::new(
+                Span { line: 1, col: 1 },
+                format!(
+                    "{label}: cannot resolve `mod {mod_name};` (tried: {})",
+                    tried.join(", ")
+                ),
+            ));
+        };
+        load_fs_recursive(target, false, state)?;
+    }
+    for rel in &imports {
+        let target = normalize_fs_path(&dir.join(rel));
+        if !target.is_file() {
+            return Err(ParseError::new(
+                Span { line: 1, col: 1 },
+                format!(
+                    "{label}: cannot resolve `import \"{rel}\";` (missing `{}`)",
+                    target.display()
+                ),
+            ));
+        }
+        load_fs_recursive(&target, false, state)?;
+    }
+    state.visiting.pop();
+    state.visited.insert(key);
+    state.merge_parsed(&label, parsed, spans)?;
+    Ok(())
+}
+
+/// Parses a `.lam` file from disk, recursively resolving `mod <name>;` and `import "<rel>";`
+/// directives with cycle detection and diamond deduplication, without resolving external preludes.
+pub fn parse_module_with_imports_unresolved(path: &Path) -> Result<LamModule, ParseError> {
+    let mut state = ImportLoaderState::new();
+    load_fs_recursive(path, true, &mut state)?;
+    Ok(state.merged)
+}
+
+/// Parses a `.lam` file from disk, recursively resolving `mod <name>;` and `import "<rel>";`
+/// directives (with cycle detection and diamond deduplication) and resolving all `uses <name>;`
+/// preludes across the imported module graph.
+pub fn parse_module_with_imports(path: &Path) -> Result<LamModule, ParseError> {
+    let mut state = ImportLoaderState::new();
+    load_fs_recursive(path, true, &mut state)?;
+    resolve_preludes_with_spans(&mut state.merged, &state.kernel_use_spans, &[])?;
+    Ok(state.merged)
+}
+
+fn load_vfs_recursive<'a, F>(
+    entry_path: &str,
+    is_root: bool,
+    lookup: &F,
+    state: &mut ImportLoaderState,
+) -> Result<(), ParseError>
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
+    let key = normalize_vfs_path(entry_path);
+    if let Some(pos) = state.visiting.iter().position(|p| p == &key) {
+        let mut chain: Vec<&str> = state.visiting[pos..].iter().map(String::as_str).collect();
+        chain.push(&key);
+        return Err(ParseError::new(
+            Span { line: 1, col: 1 },
+            format!(
+                "cyclic `.lam` module import detected: {}",
+                chain.join(" -> ")
+            ),
+        ));
+    }
+    if state.visited.contains(&key) {
+        return Ok(());
+    }
+    let Some(src) = lookup(&key) else {
+        return Err(ParseError::new(
+            Span { line: 1, col: 1 },
+            format!("embedded `.lam` module `{key}` not found"),
+        ));
+    };
+    let (parsed, spans) = parse_module_unresolved_with_spans(src, Some(&key))
+        .map_err(|err| ParseError::new(err.span, format!("{key}: {}", err.message)))?;
+
+    let mods = parsed.mods.clone();
+    let imports = parsed.imports.clone();
+    if is_root {
+        state.merged.mods.clone_from(&mods);
+        state.merged.imports.clone_from(&imports);
+    }
+
+    state.visiting.push(key.clone());
+    let dir = key.rsplit_once('/').map_or("", |(d, _)| d);
+    for mod_name in &mods {
+        let candidates = mod_candidates_vfs(&key, mod_name);
+        let Some(target) = candidates.iter().find(|c| lookup(c).is_some()) else {
+            return Err(ParseError::new(
+                Span { line: 1, col: 1 },
+                format!(
+                    "{key}: cannot resolve `mod {mod_name};` in virtual FS (tried: {})",
+                    candidates.join(", ")
+                ),
+            ));
+        };
+        load_vfs_recursive(target, false, lookup, state)?;
+    }
+    for rel in &imports {
+        let target = if dir.is_empty() {
+            normalize_vfs_path(rel)
+        } else {
+            normalize_vfs_path(&format!("{dir}/{rel}"))
+        };
+        if lookup(&target).is_none() {
+            return Err(ParseError::new(
+                Span { line: 1, col: 1 },
+                format!(
+                    "{key}: cannot resolve `import \"{rel}\";` in virtual FS (missing `{target}`)"
+                ),
+            ));
+        }
+        load_vfs_recursive(&target, false, lookup, state)?;
+    }
+    state.visiting.pop();
+    state.visited.insert(key.clone());
+    state.merge_parsed(&key, parsed, spans)?;
+    Ok(())
+}
+
+/// Parses a `.lam` module from an in-memory virtual filesystem map, recursively resolving
+/// `mod <name>;` and `import "<rel>";` directives with cycle detection and diamond deduplication.
+pub fn parse_module_with_imports_vfs<'a, F>(
+    entry_path: &str,
+    lookup: F,
+    extra_preludes: &[PreludeDef],
+) -> Result<LamModule, ParseError>
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
+    let mut state = ImportLoaderState::new();
+    load_vfs_recursive(entry_path, true, &lookup, &mut state)?;
+    resolve_preludes_with_spans(&mut state.merged, &state.kernel_use_spans, extra_preludes)?;
+    Ok(state.merged)
+}
+
+/// Parses a `.lam` module from an in-memory virtual filesystem map without resolving external preludes.
+pub fn parse_module_with_imports_vfs_unresolved<'a, F>(
+    entry_path: &str,
+    lookup: F,
+) -> Result<LamModule, ParseError>
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
+    let mut state = ImportLoaderState::new();
+    load_vfs_recursive(entry_path, true, &lookup, &mut state)?;
+    Ok(state.merged)
 }
 
 /// Parses a `.lam` source file containing zero or more `kernel` items.

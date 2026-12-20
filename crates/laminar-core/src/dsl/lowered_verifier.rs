@@ -1325,7 +1325,7 @@ mod tests {
     use super::*;
     use crate::{
         dsl::{canonical_core_programs, emit_cpu_bundle},
-        lang::{parse_lam_module_unresolved, resolve_lam_preludes},
+        lang::resolve_lam_preludes,
     };
 
     // ----- Negative tests proving every single rule catches real bugs -----
@@ -1619,15 +1619,13 @@ extern "C" uint32_t bad_cpu(float x) {
     #[test]
     fn verifies_declarative_stdlib_modules_cuda_and_metal() {
         let stdlib_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib");
-        let files = ["core_ops.lam", "mistral5.lam", "qwen4_gdn_batch_mtp.lam"];
+        let files = ["core/mod.lam", "mistral5.lam", "qwen4_gdn_batch_mtp.lam"];
 
         let mut all_preludes = Vec::new();
         let mut parsed_modules = Vec::new();
         for fname in files {
             let path = stdlib_dir.join(fname);
-            let src = fs::read_to_string(&path)
-                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-            let m = parse_lam_module_unresolved(&src, path.to_str())
+            let m = crate::lang::parse_lam_module_with_imports_unresolved(&path)
                 .unwrap_or_else(|e| panic!("failed to parse {}: {e}", path.display()));
             all_preludes.extend(m.preludes.iter().cloned());
             parsed_modules.push((fname, m));

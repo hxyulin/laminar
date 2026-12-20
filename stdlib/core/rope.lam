@@ -1,0 +1,57 @@
+#[doc("Canonical weightless QK-RMSNorm + half-split RoPE + BF16 KV cache append (linear or SWA ring).")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_qk_norm_rope_kv_append_bf16 {
+    attention_desc(
+        op = qk_norm_kv_append,
+        kv_enc = bf16,
+        pos_enc = rope_half_split,
+        mask = sliding_window,
+        qk_norm = weightless,
+    );
+}
+
+#[doc("Canonical batched multi-stream QK-RMSNorm + half-split RoPE + BF16 KV cache append.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_qk_norm_rope_kv_append_bf16_batched {
+    attention_desc(
+        op = qk_norm_kv_append,
+        kv_enc = bf16,
+        pos_enc = rope_half_split,
+        mask = sliding_window,
+        qk_norm = weightless,
+        batch_mode = batched_indirect,
+    );
+}
+
+#[doc("Canonical weightless QK-RMSNorm + unit-scale NVFP4 global KV append.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_qk_norm_kv_append_nvfp4 {
+    attention_desc(
+        op = qk_norm_kv_append,
+        kv_enc = nvfp4,
+        qk_norm = weightless,
+    );
+}
+
+#[doc("Canonical batched multi-stream QK-RMSNorm + unit-scale NVFP4 global KV append.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_qk_norm_kv_append_nvfp4_batched {
+    attention_desc(
+        op = qk_norm_kv_append,
+        kv_enc = nvfp4,
+        qk_norm = weightless,
+        batch_mode = batched_indirect,
+    );
+}
+
+#[doc("Canonical DFlash-2 weighted QK-RMSNorm + half-split RoPE + SWA ring KV append.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_dflash_qk_norm_rope_kv_append {
+    attention_desc(
+        op = dflash_qk_norm_kv_append,
+        kv_enc = bf16,
+        pos_enc = rope_half_split,
+        mask = sliding_window,
+        qk_norm = standard,
+    );
+}

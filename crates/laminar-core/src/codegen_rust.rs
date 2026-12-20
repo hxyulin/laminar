@@ -716,6 +716,8 @@ mod tests {
                 .cloned()
                 .collect();
             let cuda_module = LamModule {
+                imports: module.imports,
+                mods: module.mods,
                 preludes: module.preludes,
                 kernels: cuda_kernels,
                 graphs: module.graphs,

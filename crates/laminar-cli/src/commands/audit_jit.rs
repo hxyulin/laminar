@@ -24,8 +24,8 @@ pub(crate) fn audit_command() -> Command {
         .arg(
             Arg::new("spec")
                 .value_name("PATH_OR_NAME")
-                .help("Path to a .lam, .cu, .ptx, .cubin file, a directory of .cu files (scanned recursively), or a KernelStdlib program name")
-                .required(true),
+                .help("Path to a .lam, .cu, .ptx, .cubin file, a directory of .cu files (scanned recursively), or a KernelStdlib program name (optional with --verify-lowered to audit all canonical BlockIr kernels)")
+                .required_unless_present("verify_lowered"),
         )
         .arg(
             Arg::new("config")
@@ -639,17 +639,19 @@ pub(crate) fn run_jit(
 /// Runs the offline post-lowering static source verifier (`laminar audit --verify-lowered`).
 pub(crate) fn run_audit_lowered(
     stdlib: &KernelStdlib,
-    spec: &str,
+    spec: Option<&str>,
     kernel_filter: Option<&str>,
     json: bool,
 ) -> anyhow::Result<()> {
     use laminar_core::dsl::{
-        LoweredBackend, LoweredVerificationReport, verify_emitted_kernel, verify_lowered_source,
+        LoweredBackend, LoweredVerificationReport, canonical_core_programs, verify_emitted_kernel,
+        verify_lowered_source,
     };
 
-    let path = Path::new(spec);
     let mut reports: Vec<LoweredVerificationReport> = Vec::new();
-    if path.is_file()
+    if let Some(spec) = spec
+        && let path = Path::new(spec)
+        && path.is_file()
         && let Some(ext) = path.extension().and_then(|e| e.to_str())
         && let Some(backend) = LoweredBackend::from_extension(ext)
     {
@@ -658,7 +660,19 @@ pub(crate) fn run_audit_lowered(
         let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or(spec);
         reports.push(verify_lowered_source(backend, name, &src));
     } else {
-        let programs = load_programs_for_inspect(stdlib, spec, kernel_filter)?;
+        let programs = if let Some(spec) = spec {
+            load_programs_for_inspect(stdlib, spec, kernel_filter)?
+        } else {
+            let mut progs = canonical_core_programs();
+            if let Some(wanted) = kernel_filter {
+                progs.retain(|p| p.name == wanted);
+                ensure!(
+                    !progs.is_empty(),
+                    "canonical stdlib: kernel `{wanted}` not found"
+                );
+            }
+            progs
+        };
         let arches = [
             TargetArch::CudaSm120a,
             TargetArch::Metal,
