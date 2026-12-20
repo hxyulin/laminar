@@ -7616,6 +7616,8 @@ impl Parser {
                         "gemv_int8_rowwise_f32" => UtilityOp::GemvInt8RowwiseF32,
                         "quant_nvfp4_to_absvq4d256" => UtilityOp::QuantNvfp4ToAbsvq4d256,
                         "quant_nvfp4_to_absvq4096" => UtilityOp::QuantNvfp4ToAbsvq4096,
+                        "quant_nvfp4_to_absvq8d256" => UtilityOp::QuantNvfp4ToAbsvq8d256,
+                        "quant_nvfp4_to_absvq8d16" => UtilityOp::QuantNvfp4ToAbsvq8d16,
                         other => {
                             return Err(ParseError::new(
                                 sp,
@@ -7650,7 +7652,9 @@ impl Parser {
             }
             UtilityOp::EmbedQuant
             | UtilityOp::QuantNvfp4ToAbsvq4d256
-            | UtilityOp::QuantNvfp4ToAbsvq4096 => QuantEncoding::Nvfp4,
+            | UtilityOp::QuantNvfp4ToAbsvq4096
+            | UtilityOp::QuantNvfp4ToAbsvq8d256
+            | UtilityOp::QuantNvfp4ToAbsvq8d16 => QuantEncoding::Nvfp4,
             UtilityOp::QuantActNvfp4
             | UtilityOp::QuantActFp8E4m3
             | UtilityOp::QuantActInt8
@@ -7691,7 +7695,9 @@ impl Parser {
             UtilityOp::QuantActNvfp4
             | UtilityOp::QuantPackNvfp4B16
             | UtilityOp::QuantNvfp4ToAbsvq4d256
-            | UtilityOp::QuantNvfp4ToAbsvq4096 => QuantEncoding::Nvfp4,
+            | UtilityOp::QuantNvfp4ToAbsvq4096
+            | UtilityOp::QuantNvfp4ToAbsvq8d256
+            | UtilityOp::QuantNvfp4ToAbsvq8d16 => QuantEncoding::Nvfp4,
             UtilityOp::QuantActFp8E4m3 => QuantEncoding::Fp8E4m3,
             UtilityOp::QuantActInt8 => QuantEncoding::Int8,
             UtilityOp::EmbedWideInit | UtilityOp::MhcSinkhorn | UtilityOp::GemvInt8RowwiseF32 => {

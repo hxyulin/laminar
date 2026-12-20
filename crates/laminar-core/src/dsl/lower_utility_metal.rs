@@ -763,5 +763,128 @@ pub fn emit_utility_desc_metal(out: &mut String, sym: &str, spec: &UtilitySpec) 
             );
             [1, 1, 1]
         }
+        UtilityOp::QuantNvfp4ToAbsvq8d256 | UtilityOp::QuantNvfp4ToAbsvq8d16 => {
+            let is_256 = matches!(spec.op, UtilityOp::QuantNvfp4ToAbsvq8d256);
+            let cb_k: u32 = if is_256 { 256 } else { 16 };
+            let label = if is_256 {
+                "AbsVQ-8D-256"
+            } else {
+                "AbsVQ-8D-16"
+            };
+            let pack_code = if is_256 {
+                "                     device uchar* dst_ch = codes_out + chunk_id * 64ul;\n\
+                     dst_ch[lane * 2u] = uchar(best_idx & 0xffu);\n\
+                     dst_ch[lane * 2u + 1u] = uchar(sgn);\n"
+            } else {
+                "                     uint partner_b = simd_shuffle_xor(best_idx, ushort(1));\n\
+                     device uchar* dst_ch = codes_out + chunk_id * 48ul;\n\
+                     if ((lane & 1u) == 0u) {\n\
+                         dst_ch[lane >> 1u] = uchar((best_idx & 0x0fu) | ((partner_b & 0x0fu) << 4u));\n\
+                     }\n\
+                     dst_ch[16u + lane] = uchar(sgn);\n"
+            };
+            let _ = writeln!(
+                out,
+                "// Composable Utility IR (GPU NVFP4 -> {label} quantizer: H_256 FWHT + GRID=9, CD=2)\n\
+                 kernel void {sym}(\n\
+                     {sig}\n\
+                 ) {{\n\
+                     threadgroup float4 s_cb0[{cb_k}];\n\
+                     threadgroup float4 s_cb1[{cb_k}];\n\
+                     threadgroup float s_hn2[{cb_k}];\n\
+                     for (uint i = tid; i < {cb_k}u; i += 128u) {{\n\
+                         uchar4 c0b = *(device const uchar4*)(cb_u8 + ulong(i) * 8ul);\n\
+                         uchar4 c1b = *(device const uchar4*)(cb_u8 + ulong(i) * 8ul + 4ul);\n\
+                         float4 c0f = float4(c0b);\n\
+                         float4 c1f = float4(c1b);\n\
+                         s_cb0[i] = c0f;\n\
+                         s_cb1[i] = c1f;\n\
+                         s_hn2[i] = 0.5f * (dot(c0f, c0f) + dot(c1f, c1f));\n\
+                     }}\n\
+                     threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     uint n_chunks_row = p.k >> 8u;\n\
+                     ulong total_chunks = ulong(p.rows) * ulong(n_chunks_row);\n\
+                     ulong chunk_id = ulong(tgid.x) * 4ul + ulong(sg);\n\
+                     if (chunk_id >= total_chunks || n_chunks_row == 0u) return;\n\
+                     uint row = uint(chunk_id / ulong(n_chunks_row));\n\
+                     uint ch = uint(chunk_id % ulong(n_chunks_row));\n\
+                     uint exp_idx = (p.rows_per_expert > 0u) ? (row / p.rows_per_expert) : 0u;\n\
+                     float gs2 = gs2_per_expert[exp_idx];\n\
+                     uint c0 = (ch << 8u) + (lane << 3u);\n\
+                     uint b16 = c0 >> 4u;\n\
+                     float nv_sc = ::e4m3_to_f32(w_s[ulong(row) * ulong(p.k >> 4u) + ulong(b16)]) * gs2;\n\
+                     device const uchar* qp = w_q + ulong(row) * ulong(p.k >> 1u) + ulong(c0 >> 1u);\n\
+                     uchar q0 = qp[0], q1 = qp[1], q2 = qp[2], q3 = qp[3];\n\
+                     float v0 = laminar_metal::E2M1_LUT[q0 & 0xfu] * nv_sc, v1 = laminar_metal::E2M1_LUT[q0 >> 4u] * nv_sc;\n\
+                     float v2 = laminar_metal::E2M1_LUT[q1 & 0xfu] * nv_sc, v3 = laminar_metal::E2M1_LUT[q1 >> 4u] * nv_sc;\n\
+                     float v4 = laminar_metal::E2M1_LUT[q2 & 0xfu] * nv_sc, v5 = laminar_metal::E2M1_LUT[q2 >> 4u] * nv_sc;\n\
+                     float v6 = laminar_metal::E2M1_LUT[q3 & 0xfu] * nv_sc, v7 = laminar_metal::E2M1_LUT[q3 >> 4u] * nv_sc;\n\
+                     {{ float t; t = v0 - v1; v0 = v0 + v1; v1 = t; t = v2 - v3; v2 = v2 + v3; v3 = t; t = v4 - v5; v4 = v4 + v5; v5 = t; t = v6 - v7; v6 = v6 + v7; v7 = t; }}\n\
+                     {{ float a0 = v0, a1 = v1, b0 = v2, b1 = v3; v0 = a0 + b0; v1 = a1 + b1; v2 = a0 - b0; v3 = a1 - b1; }}\n\
+                     {{ float a0 = v4, a1 = v5, b0 = v6, b1 = v7; v4 = a0 + b0; v5 = a1 + b1; v6 = a0 - b0; v7 = a1 - b1; }}\n\
+                     {{ float t; t = v0 - v4; v0 = v0 + v4; v4 = t; t = v1 - v5; v1 = v1 + v5; v5 = t; t = v2 - v6; v2 = v2 + v6; v6 = t; t = v3 - v7; v3 = v3 + v7; v7 = t; }}\n\
+                     for (uint bit = 1u; bit <= 16u; bit <<= 1u) {{\n\
+                         bool lower = ((lane & bit) == 0u);\n\
+                         float o0 = simd_shuffle_xor(v0, ushort(bit)); v0 = lower ? (v0 + o0) : (o0 - v0);\n\
+                         float o1 = simd_shuffle_xor(v1, ushort(bit)); v1 = lower ? (v1 + o1) : (o1 - v1);\n\
+                         float o2 = simd_shuffle_xor(v2, ushort(bit)); v2 = lower ? (v2 + o2) : (o2 - v2);\n\
+                         float o3 = simd_shuffle_xor(v3, ushort(bit)); v3 = lower ? (v3 + o3) : (o3 - v3);\n\
+                         float o4 = simd_shuffle_xor(v4, ushort(bit)); v4 = lower ? (v4 + o4) : (o4 - v4);\n\
+                         float o5 = simd_shuffle_xor(v5, ushort(bit)); v5 = lower ? (v5 + o5) : (o5 - v5);\n\
+                         float o6 = simd_shuffle_xor(v6, ushort(bit)); v6 = lower ? (v6 + o6) : (o6 - v6);\n\
+                         float o7 = simd_shuffle_xor(v7, ushort(bit)); v7 = lower ? (v7 + o7) : (o7 - v7);\n\
+                     }}\n\
+                     v0 *= 0.0625f; v1 *= 0.0625f; v2 *= 0.0625f; v3 *= 0.0625f;\n\
+                     v4 *= 0.0625f; v5 *= 0.0625f; v6 *= 0.0625f; v7 *= 0.0625f;\n\
+                     uint sgn = ((v0 < 0.0f) ? 1u : 0u) | ((v1 < 0.0f) ? 2u : 0u) | ((v2 < 0.0f) ? 4u : 0u) | ((v3 < 0.0f) ? 8u : 0u)\n\
+                         | ((v4 < 0.0f) ? 16u : 0u) | ((v5 < 0.0f) ? 32u : 0u) | ((v6 < 0.0f) ? 64u : 0u) | ((v7 < 0.0f) ? 128u : 0u);\n\
+                     float4 av0 = float4(fabs(v0), fabs(v1), fabs(v2), fabs(v3));\n\
+                     float4 av1 = float4(fabs(v4), fabs(v5), fabs(v6), fabs(v7));\n\
+                     uint group_lanes = 1u << (p.group_shift - 3u);\n\
+                     float g_ss = dot(av0, av0) + dot(av1, av1);\n\
+                     for (uint off = 1u; off < group_lanes; off <<= 1u) g_ss += simd_shuffle_xor(g_ss, ushort(off));\n\
+                     float rms = max(sqrt(g_ss / float(1u << p.group_shift)), 1e-8f);\n\
+                     constexpr float kGrid9[9] = {{0.82f, 0.88f, 0.93f, 0.97f, 1.00f, 1.03f, 1.07f, 1.13f, 1.20f}};\n\
+                     uint best_idx = 0u;\n\
+                     half best_sh = half(rms);\n\
+                     float best_err = 3.402823466e38f;\n\
+                     for (int gi = 0; gi < 9; ++gi) {{\n\
+                         float s = rms * kGrid9[gi];\n\
+                         uint ci = 0u;\n\
+                         for (int cd = 0; cd < 2; ++cd) {{\n\
+                             float inv_s64 = (s > 1e-12f) ? (64.0f / s) : 0.0f;\n\
+                             float4 uv0 = av0 * inv_s64, uv1 = av1 * inv_s64;\n\
+                             float bs = -3.402823466e38f;\n\
+                             uint bi = 0u;\n\
+                             for (uint idx = 0u; idx < {cb_k}u; ++idx) {{\n\
+                                 float sc = dot(uv0, s_cb0[idx]) + dot(uv1, s_cb1[idx]) - s_hn2[idx];\n\
+                                 if (sc > bs) {{ bs = sc; bi = idx; }}\n\
+                             }}\n\
+                             ci = bi;\n\
+                             float4 q0v = s_cb0[ci], q1v = s_cb1[ci];\n\
+                             float num = dot(av0, q0v) + dot(av1, q1v);\n\
+                             float den = dot(q0v, q0v) + dot(q1v, q1v);\n\
+                             for (uint off = 1u; off < group_lanes; off <<= 1u) {{\n\
+                                 num += simd_shuffle_xor(num, ushort(off));\n\
+                                 den += simd_shuffle_xor(den, ushort(off));\n\
+                             }}\n\
+                             float opt_s = (den > 1e-12f) ? ((num / den) * 64.0f) : rms;\n\
+                             s = float(half(opt_s));\n\
+                         }}\n\
+                         float s64 = s * 0.015625f;\n\
+                         float4 d0 = av0 - s_cb0[ci] * s64;\n\
+                         float4 d1 = av1 - s_cb1[ci] * s64;\n\
+                         float err = dot(d0, d0) + dot(d1, d1);\n\
+                         for (uint off = 1u; off < group_lanes; off <<= 1u) err += simd_shuffle_xor(err, ushort(off));\n\
+                         if (err < best_err) {{ best_err = err; best_sh = half(s); best_idx = ci; }}\n\
+                     }}\n\
+{pack_code}\
+                     if ((lane & (group_lanes - 1u)) == 0u) {{\n\
+                         scales_out[ulong(row) * ulong(p.k >> p.group_shift) + ulong(c0 >> p.group_shift)] = best_sh;\n\
+                     }}\n\
+                 }}"
+            );
+            [1, 1, 1]
+        }
     }
 }

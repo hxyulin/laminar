@@ -293,6 +293,8 @@ pub(crate) fn emit_utility_desc_vulkan(out: &mut String, spec: &UtilitySpec) -> 
             | UtilityOp::GemvInt8RowwiseF32
             | UtilityOp::QuantNvfp4ToAbsvq4d256
             | UtilityOp::QuantNvfp4ToAbsvq4096
+            | UtilityOp::QuantNvfp4ToAbsvq8d256
+            | UtilityOp::QuantNvfp4ToAbsvq8d16
     ) {
         128
     } else {
@@ -1053,6 +1055,144 @@ pub(crate) fn emit_utility_desc_vulkan(out: &mut String, spec: &UtilitySpec) -> 
                              scales_out[row * (pc.k >> pc.group_shift) + (c0 >> pc.group_shift)] = best_sh;\n\
                          }}\n\
                      }}\n\
+                 }}"
+            );
+        }
+        UtilityOp::QuantNvfp4ToAbsvq8d256 | UtilityOp::QuantNvfp4ToAbsvq8d16 => {
+            let is_256 = matches!(spec.op, UtilityOp::QuantNvfp4ToAbsvq8d256);
+            let cb_k: u32 = if is_256 { 256 } else { 16 };
+            let pack_code = if is_256 {
+                "                     if (active_c) {\n\
+                         uint dst_off = chunk_id * 64u;\n\
+                         codes_out[dst_off + lane * 2u] = uint8_t(best_idx & 0xFFu);\n\
+                         codes_out[dst_off + lane * 2u + 1u] = uint8_t(sgn);\n\
+                         if ((lane & (group_lanes - 1u)) == 0u) {\n\
+                             scales_out[row * (pc.k >> pc.group_shift) + (c0 >> pc.group_shift)] = best_sh;\n\
+                         }\n\
+                     }\n"
+            } else {
+                "                     s_idx_pair[tid] = best_idx;\n\
+                     memoryBarrierShared(); barrier();\n\
+                     if (active_c) {\n\
+                         uint dst_off = chunk_id * 48u;\n\
+                         if ((lane & 1u) == 0u) {\n\
+                             uint partner_b = s_idx_pair[tid + 1u];\n\
+                             codes_out[dst_off + (lane >> 1u)] = uint8_t((best_idx & 0xFu) | ((partner_b & 0xFu) << 4u));\n\
+                         }\n\
+                         codes_out[dst_off + 16u + lane] = uint8_t(sgn);\n\
+                         if ((lane & (group_lanes - 1u)) == 0u) {\n\
+                             scales_out[row * (pc.k >> pc.group_shift) + (c0 >> pc.group_shift)] = best_sh;\n\
+                         }\n\
+                     }\n"
+            };
+            let _ = writeln!(
+                out,
+                "shared float s_rot[4][256];\n\
+                 shared vec4 s_cb0[{cb_k}];\n\
+                 shared vec4 s_cb1[{cb_k}];\n\
+                 shared float s_hn2[{cb_k}];\n\
+                 shared float s_num[128];\n\
+                 shared float s_den[128];\n\
+                 shared uint s_idx_pair[128];\n\
+                 void main() {{\n\
+                     uint tid = gl_LocalInvocationID.x;\n\
+                     uint grp = tid >> 5u;\n\
+                     uint lane = tid & 31u;\n\
+                     for (uint i = tid; i < {cb_k}u; i += 128u) {{\n\
+                         uint b0 = i * 8u;\n\
+                         vec4 c0f = vec4(float(uint(cb_u8[b0])), float(uint(cb_u8[b0 + 1u])), float(uint(cb_u8[b0 + 2u])), float(uint(cb_u8[b0 + 3u])));\n\
+                         vec4 c1f = vec4(float(uint(cb_u8[b0 + 4u])), float(uint(cb_u8[b0 + 5u])), float(uint(cb_u8[b0 + 6u])), float(uint(cb_u8[b0 + 7u])));\n\
+                         s_cb0[i] = c0f;\n\
+                         s_cb1[i] = c1f;\n\
+                         s_hn2[i] = 0.5 * (dot(c0f, c0f) + dot(c1f, c1f));\n\
+                     }}\n\
+                     memoryBarrierShared(); barrier();\n\
+                     uint n_chunks_row = pc.k >> 8u;\n\
+                     uint total_chunks = pc.rows * n_chunks_row;\n\
+                     uint chunk_id = gl_WorkGroupID.x * 4u + grp;\n\
+                     bool active_c = (chunk_id < total_chunks && n_chunks_row > 0u);\n\
+                     uint row = active_c ? (chunk_id / n_chunks_row) : 0u;\n\
+                     uint ch = active_c ? (chunk_id % n_chunks_row) : 0u;\n\
+                     uint c0 = (ch << 8u) + (lane << 3u);\n\
+                     if (active_c) {{\n\
+                         uint exp_idx = (pc.rows_per_expert > 0u) ? (row / pc.rows_per_expert) : 0u;\n\
+                         float nv_sc = e4m3_to_f32(uint(w_s[row * (pc.k >> 4u) + (c0 >> 4u)])) * gs2_per_expert[exp_idx];\n\
+                         uint qb = row * (pc.k >> 1u) + (c0 >> 1u);\n\
+                         for (uint j = 0u; j < 4u; ++j) {{\n\
+                             uint b = uint(w_q[qb + j]);\n\
+                             s_rot[grp][lane * 8u + 2u * j] = E2M1_LUT[b & 0xFu] * nv_sc;\n\
+                             s_rot[grp][lane * 8u + 2u * j + 1u] = E2M1_LUT[(b >> 4u) & 0xFu] * nv_sc;\n\
+                         }}\n\
+                     }}\n\
+                     memoryBarrierShared(); barrier();\n\
+                     for (uint st = 1u; st < 256u; st <<= 1u) {{\n\
+                         if (active_c) {{\n\
+                             for (uint p = lane; p < 128u; p += 32u) {{\n\
+                                 uint g = p / st; uint off = p - g * st;\n\
+                                 uint i0 = g * (st << 1u) + off; uint i1 = i0 + st;\n\
+                                 float a = s_rot[grp][i0], b = s_rot[grp][i1];\n\
+                                 s_rot[grp][i0] = a + b; s_rot[grp][i1] = a - b;\n\
+                             }}\n\
+                         }}\n\
+                         memoryBarrierShared(); barrier();\n\
+                     }}\n\
+                     float v[8]; uint sgn = 0u;\n\
+                     if (active_c) {{\n\
+                         for (uint j = 0u; j < 8u; ++j) {{\n\
+                             float val = s_rot[grp][lane * 8u + j] * 0.0625;\n\
+                             if (val < 0.0) sgn |= (1u << j);\n\
+                             v[j] = abs(val);\n\
+                         }}\n\
+                     }} else {{ for (uint j = 0u; j < 8u; ++j) v[j] = 0.0; }}\n\
+                     vec4 av0 = vec4(v[0], v[1], v[2], v[3]);\n\
+                     vec4 av1 = vec4(v[4], v[5], v[6], v[7]);\n\
+                     uint group_lanes = 1u << (pc.group_shift - 3u);\n\
+                     uint g_base = (lane & ~(group_lanes - 1u)) + grp * 32u;\n\
+                     s_num[tid] = dot(av0, av0) + dot(av1, av1);\n\
+                     memoryBarrierShared(); barrier();\n\
+                     float g_ss = 0.0;\n\
+                     for (uint i = 0u; i < group_lanes; ++i) g_ss += s_num[g_base + i];\n\
+                     float rms = max(sqrt(g_ss / float(1u << pc.group_shift)), 1e-8);\n\
+                     const float kGrid9[9] = float[9](0.82, 0.88, 0.93, 0.97, 1.00, 1.03, 1.07, 1.13, 1.20);\n\
+                     uint best_idx = 0u;\n\
+                     uint16_t best_sh = uint16_t(packHalf2x16(vec2(rms, 0.0)) & 0xFFFFu);\n\
+                     float best_err = 3.402823466e38;\n\
+                     for (int gi = 0; gi < 9; ++gi) {{\n\
+                         float s = rms * kGrid9[gi];\n\
+                         uint ci = 0u;\n\
+                         for (int cd = 0; cd < 2; ++cd) {{\n\
+                             float inv_s64 = (s > 1e-12) ? (64.0 / s) : 0.0;\n\
+                             vec4 uv0 = av0 * inv_s64, uv1 = av1 * inv_s64;\n\
+                             float bs = -3.402823466e38;\n\
+                             uint bi = 0u;\n\
+                             if (active_c) {{\n\
+                                 for (uint idx = 0u; idx < {cb_k}u; ++idx) {{\n\
+                                     float sc = dot(uv0, s_cb0[idx]) + dot(uv1, s_cb1[idx]) - s_hn2[idx];\n\
+                                     if (sc > bs) {{ bs = sc; bi = idx; }}\n\
+                                 }}\n\
+                             }}\n\
+                             ci = bi;\n\
+                             vec4 q0v = s_cb0[ci], q1v = s_cb1[ci];\n\
+                             s_num[tid] = dot(av0, q0v) + dot(av1, q1v);\n\
+                             s_den[tid] = dot(q0v, q0v) + dot(q1v, q1v);\n\
+                             memoryBarrierShared(); barrier();\n\
+                             float num = 0.0, den = 0.0;\n\
+                             for (uint i = 0u; i < group_lanes; ++i) {{ num += s_num[g_base + i]; den += s_den[g_base + i]; }}\n\
+                             float opt_s = (den > 1e-12) ? ((num / den) * 64.0) : rms;\n\
+                             s = unpackHalf2x16(packHalf2x16(vec2(opt_s, 0.0)) & 0xFFFFu).x;\n\
+                             memoryBarrierShared(); barrier();\n\
+                         }}\n\
+                         float s64 = s * 0.015625;\n\
+                         vec4 d0 = av0 - s_cb0[ci] * s64;\n\
+                         vec4 d1 = av1 - s_cb1[ci] * s64;\n\
+                         s_num[tid] = dot(d0, d0) + dot(d1, d1);\n\
+                         memoryBarrierShared(); barrier();\n\
+                         float err = 0.0;\n\
+                         for (uint i = 0u; i < group_lanes; ++i) err += s_num[g_base + i];\n\
+                         if (err < best_err) {{ best_err = err; best_sh = uint16_t(packHalf2x16(vec2(s, 0.0)) & 0xFFFFu); best_idx = ci; }}\n\
+                         memoryBarrierShared(); barrier();\n\
+                     }}\n\
+{pack_code}\
                  }}"
             );
         }

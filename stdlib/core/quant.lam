@@ -77,3 +77,19 @@ kernel laminar_quant_nvfp4_to_absvq4096 {
         op = quant_nvfp4_to_absvq4096,
     );
 }
+
+#[doc("Canonical GPU NVFP4 -> AbsVQ-8D-256 (64 B / 256w + f16 scales) quantizer via H_256 FWHT + GRID=9, CD=2.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_quant_nvfp4_to_absvq8d256 {
+    utility_desc(
+        op = quant_nvfp4_to_absvq8d256,
+    );
+}
+
+#[doc("Canonical GPU NVFP4 -> AbsVQ-8D-16 (48 B / 256w + f16 scales) quantizer via H_256 FWHT + GRID=9, CD=2.")]
+#[occupancy(min_blocks = 2, max_spills = 0)]
+kernel laminar_quant_nvfp4_to_absvq8d16 {
+    utility_desc(
+        op = quant_nvfp4_to_absvq8d16,
+    );
+}

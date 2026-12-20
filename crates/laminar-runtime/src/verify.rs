@@ -34,33 +34,35 @@ use laminar_core::{
             dequant_nvfp4_block16, f64_to_bf16, f64_to_f16, f64_to_fp8_e4m3, fp8_e4m3_to_f64,
             ref_add_bias_bf16, ref_add_inplace_bf16, ref_argmax_f32, ref_attn_res_mix_bf16,
             ref_clipped_swiglu_bf16, ref_conv1d_short_bf16, ref_delta_rule_step_bf16,
-            ref_dequant_absvq4d256_f64, ref_dequant_absvq4096_f64, ref_dflash_attn_bf16,
-            ref_dflash_conv_apply, ref_dflash_pack_taps, ref_dflash_qk_norm_rope_kv_append,
-            ref_dflash_selector_score, ref_dflash_topk_vocab, ref_embed_nvfp4_bf16,
-            ref_fwht256_bf16, ref_fwht256_bf16_to_f32, ref_gated_stream_inject_bf16, ref_gemm_bf16,
-            ref_gemm_fp8_b32_ue8m0_bf16, ref_gemm_nvfp4_w4a16, ref_gemv_int8_rowwise_f32,
-            ref_gqa_attn_bf16, ref_gqa_attn_bf16_batched, ref_gqa_attn_nvfp4,
-            ref_gqa_attn_nvfp4_batched, ref_gqa_attn_sink_bf16, ref_indexer_score_bf16,
-            ref_layernorm_bf16, ref_mamba_rmsnorm_gated_bf16, ref_mamba2_conv1d_silu,
-            ref_mamba2_ssd_scan, ref_mhc_mix_bf16, ref_mhc_post_bf16, ref_mhc_pre_bf16,
-            ref_mhc_sinkhorn_f32, ref_moe_absvq4d256_gate_up_swiglu,
-            ref_moe_absvq4d256_gate_up_swiglu_csr, ref_moe_absvq4d256_w2_combine,
-            ref_moe_absvq4d256_w2_combine_csr, ref_moe_absvq4096_gate_up_swiglu,
-            ref_moe_absvq4096_gate_up_swiglu_csr, ref_moe_absvq4096_w2_combine,
-            ref_moe_absvq4096_w2_combine_csr, ref_moe_bf16_down_combine,
-            ref_moe_bf16_gate_up_swiglu, ref_moe_bf16_w1_relu2, ref_moe_csr_group_u32,
-            ref_moe_expert_nvfp4, ref_moe_mxfp4_gate_up_swiglu, ref_moe_mxfp4_gate_up_swiglu_csr,
-            ref_moe_mxfp4_w1_act, ref_moe_mxfp4_w2_combine, ref_moe_mxfp4_w2_combine_csr,
-            ref_moe_nvfp4_pe_gate_up_swiglu, ref_moe_nvfp4_pe_gate_up_swiglu_csr,
-            ref_moe_nvfp4_pe_w2_combine, ref_moe_nvfp4_pe_w2_combine_csr, ref_moe_nvfp4_w2_combine,
-            ref_moe_router_group_topk, ref_moe_router_topk, ref_post_norm_add_rmsnorm_bf16,
-            ref_qk_norm_kv_append_nvfp4, ref_qk_norm_kv_append_nvfp4_batched,
-            ref_qk_norm_rope_kv_append_bf16, ref_qk_norm_rope_kv_append_bf16_batched,
-            ref_quant_act_fp8_e4m3, ref_quant_act_nvfp4, ref_quant_nvfp4_to_absvq4d256,
-            ref_quant_nvfp4_to_absvq4096, ref_quant_pack_nvfp4_b16_bf16, ref_relu2_bf16,
-            ref_rmsnorm_bf16, ref_rope_interleaved_partial_bf16, ref_sample_topkp_dflash_f32,
-            ref_situ_bf16, ref_sparse_kv_attn_sink_bf16, ref_sparse_kv_attn_sink_nvfp4,
-            ref_swiglu_bf16, ref_topk_f32_i32,
+            ref_dequant_absvq4d256_f64, ref_dequant_absvq8d16_f64, ref_dequant_absvq8d256_f64,
+            ref_dequant_absvq4096_f64, ref_dflash_attn_bf16, ref_dflash_conv_apply,
+            ref_dflash_pack_taps, ref_dflash_qk_norm_rope_kv_append, ref_dflash_selector_score,
+            ref_dflash_topk_vocab, ref_embed_nvfp4_bf16, ref_fwht256_bf16, ref_fwht256_bf16_to_f32,
+            ref_gated_stream_inject_bf16, ref_gemm_bf16, ref_gemm_fp8_b32_ue8m0_bf16,
+            ref_gemm_nvfp4_w4a16, ref_gemv_int8_rowwise_f32, ref_gqa_attn_bf16,
+            ref_gqa_attn_bf16_batched, ref_gqa_attn_nvfp4, ref_gqa_attn_nvfp4_batched,
+            ref_gqa_attn_sink_bf16, ref_indexer_score_bf16, ref_layernorm_bf16,
+            ref_mamba_rmsnorm_gated_bf16, ref_mamba2_conv1d_silu, ref_mamba2_ssd_scan,
+            ref_mhc_mix_bf16, ref_mhc_post_bf16, ref_mhc_pre_bf16, ref_mhc_sinkhorn_f32,
+            ref_moe_absvq4d256_gate_up_swiglu, ref_moe_absvq4d256_gate_up_swiglu_csr,
+            ref_moe_absvq4d256_w2_combine, ref_moe_absvq4d256_w2_combine_csr,
+            ref_moe_absvq4096_gate_up_swiglu, ref_moe_absvq4096_gate_up_swiglu_csr,
+            ref_moe_absvq4096_w2_combine, ref_moe_absvq4096_w2_combine_csr,
+            ref_moe_bf16_down_combine, ref_moe_bf16_gate_up_swiglu, ref_moe_bf16_w1_relu2,
+            ref_moe_csr_group_u32, ref_moe_expert_nvfp4, ref_moe_mxfp4_gate_up_swiglu,
+            ref_moe_mxfp4_gate_up_swiglu_csr, ref_moe_mxfp4_w1_act, ref_moe_mxfp4_w2_combine,
+            ref_moe_mxfp4_w2_combine_csr, ref_moe_nvfp4_pe_gate_up_swiglu,
+            ref_moe_nvfp4_pe_gate_up_swiglu_csr, ref_moe_nvfp4_pe_w2_combine,
+            ref_moe_nvfp4_pe_w2_combine_csr, ref_moe_nvfp4_w2_combine, ref_moe_router_group_topk,
+            ref_moe_router_topk, ref_post_norm_add_rmsnorm_bf16, ref_qk_norm_kv_append_nvfp4,
+            ref_qk_norm_kv_append_nvfp4_batched, ref_qk_norm_rope_kv_append_bf16,
+            ref_qk_norm_rope_kv_append_bf16_batched, ref_quant_act_fp8_e4m3, ref_quant_act_nvfp4,
+            ref_quant_nvfp4_to_absvq4d256, ref_quant_nvfp4_to_absvq8d16,
+            ref_quant_nvfp4_to_absvq8d256, ref_quant_nvfp4_to_absvq4096,
+            ref_quant_pack_nvfp4_b16_bf16, ref_relu2_bf16, ref_rmsnorm_bf16,
+            ref_rope_interleaved_partial_bf16, ref_sample_topkp_dflash_f32, ref_situ_bf16,
+            ref_sparse_kv_attn_sink_bf16, ref_sparse_kv_attn_sink_nvfp4, ref_swiglu_bf16,
+            ref_topk_f32_i32,
         },
         verify_program_memory_model,
     },
@@ -91,6 +93,12 @@ const ABSVQ_4D256_CB: &[u8; 256 * 4] = include_bytes!("../assets/absvq4d_u8_k256
 
 /// Universal synthetic `|N(0, 1)|^8` AbsVQ-8D-4096 Gaussian codebook (`32 KiB`, scale `1/64`).
 const ABSVQ_8D4096_CB: &[u8; 4096 * 8] = include_bytes!("../assets/absvq8d_u8_k4096.bin");
+
+/// Universal synthetic `|N(0, 1)|^8` AbsVQ-8D-256 Gaussian codebook (`2 KiB`, scale `1/64`).
+const ABSVQ_8D256_CB: &[u8; 256 * 8] = include_bytes!("../assets/absvq8d_u8_k256.bin");
+
+/// Universal synthetic `|N(0, 1)|^8` AbsVQ-8D-16 Gaussian codebook (`128 B`, scale `1/64`).
+const ABSVQ_8D16_CB: &[u8; 16 * 8] = include_bytes!("../assets/absvq8d_u8_k16.bin");
 
 /// F32 quiet-NaN bit pattern (`0x7FC0_0000`) used to poison FP32 guard canaries.
 pub const F32_QNAN_BITS: u32 = 0x7FC0_0000;
@@ -742,10 +750,10 @@ enum GpuExecutor {
     },
 }
 
-/// All 95 Metal + CPU + Vulkan + CUDA canonical kernels from `stdlib/core/mod.lam`
-/// (100% of non-W4A4/W4A8 kernels; the remaining 10/105 are CUDA-only W4A4/W4A8 TC GEMMs).
+/// All 97 Metal + CPU + Vulkan + CUDA canonical kernels from `stdlib/core/mod.lam`
+/// (100% of non-W4A4/W4A8 kernels; the remaining 10/107 are CUDA-only W4A4/W4A8 TC GEMMs).
 pub const VERIFIED_CANONICAL_KERNELS: &[&str] = &[
-    // Norm / Elementwise / Residual / Utility (25)
+    // Norm / Elementwise / Residual / Utility (27)
     "laminar_rmsnorm_bf16",
     "laminar_post_norm_add_rmsnorm_bf16",
     "laminar_layernorm_bf16",
@@ -769,6 +777,8 @@ pub const VERIFIED_CANONICAL_KERNELS: &[&str] = &[
     "laminar_quant_pack_nvfp4_b16_bf16",
     "laminar_quant_nvfp4_to_absvq4d256",
     "laminar_quant_nvfp4_to_absvq4096",
+    "laminar_quant_nvfp4_to_absvq8d256",
+    "laminar_quant_nvfp4_to_absvq8d16",
     "laminar_fwht256_bf16_to_f32",
     "laminar_fwht256_bf16",
     // NVFP4 W4A16 GEMV / Small-M / Prefill / LM-Head + Dense BF16, FP8 B32 & INT8 GEMV (14)
@@ -10055,6 +10065,224 @@ fn verify_frontier_suite(
             r.passed = false;
             r.failure_reason = Some(format!(
                 "AbsVQ-8D-4096 SQNR check failed: gpu={sqnr_gpu:.2} dB, ref={sqnr_ref:.2} dB (need >13.0 dB)"
+            ));
+        }
+        results.push(r);
+    }
+
+    // 43. laminar_quant_nvfp4_to_absvq8d256 (H_256 FWHT + GRID=9, CD=2 + SQNR > 9.5 dB, g256)
+    {
+        let (rows, k, rows_per_expert, group_shift) = (4usize, 512usize, 2usize, 8usize);
+        let n_chunks = k / 256;
+        let row_scales = k >> group_shift;
+        let src_bf16 = synth_bf16(rows * k, TestInputSuite::NormalRandom, 6236);
+        let (w_q, w_s) = ref_quant_pack_nvfp4_b16_bf16(&src_bf16, rows, k);
+        let gs2 = vec![1.0_f32, 0.85_f32];
+        let cb_u8 = ABSVQ_8D256_CB.to_vec();
+        let (ref_codes, ref_scales) = ref_quant_nvfp4_to_absvq8d256(
+            &w_q,
+            &w_s,
+            &gs2,
+            &cb_u8,
+            rows,
+            k,
+            rows_per_expert,
+            group_shift as u32,
+        );
+        let ref_recon = ref_dequant_absvq8d256_f64(
+            &ref_codes,
+            &ref_scales,
+            &cb_u8,
+            rows,
+            k,
+            group_shift as u32,
+        );
+        let mut orig_nvfp4 = Vec::with_capacity(rows * k);
+        for r in 0..rows {
+            let gs = f64::from(gs2[r / rows_per_expert]);
+            for b in 0..(k / 16) {
+                orig_nvfp4.extend_from_slice(&dequant_nvfp4_block16(
+                    &w_q[r * (k / 2) + b * 8..r * (k / 2) + (b + 1) * 8],
+                    w_s[r * (k / 16) + b],
+                    gs,
+                ));
+            }
+        }
+        let bufs = vec![
+            GuardedBufArg::input_u8(w_q),
+            GuardedBufArg::input_u8(w_s),
+            GuardedBufArg::input_f32(&gs2),
+            GuardedBufArg::input_u8(cb_u8.clone()),
+            GuardedBufArg::output_u8(rows * n_chunks * 64),
+            GuardedBufArg::output_u8(rows * row_scales * 2),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_quant_nvfp4_to_absvq8d256",
+            buf_indices: vec![0, 1, 2, 3, 4, 5],
+            scalars: vec![
+                ScalarArg::U32(rows as u32),
+                ScalarArg::U32(k as u32),
+                ScalarArg::U32(rows_per_expert as u32),
+                ScalarArg::U32(group_shift as u32),
+            ],
+            grid: [((rows * n_chunks) as u32).div_ceil(4), 1, 1],
+            block: [128, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        let g1_scales = bytes_to_u16_vec(&out.run1[5]);
+        let g2_scales = bytes_to_u16_vec(&out.run2[5]);
+        let g1_recon_f64 = ref_dequant_absvq8d256_f64(
+            &out.run1[4],
+            &g1_scales,
+            &cb_u8,
+            rows,
+            k,
+            group_shift as u32,
+        );
+        let g2_recon_f64 = ref_dequant_absvq8d256_f64(
+            &out.run2[4],
+            &g2_scales,
+            &cb_u8,
+            rows,
+            k,
+            group_shift as u32,
+        );
+        let sqnr_gpu = compute_sqnr_db(&orig_nvfp4, &g1_recon_f64);
+        let sqnr_ref = compute_sqnr_db(&orig_nvfp4, &ref_recon);
+        let g1_f32: Vec<f32> = g1_recon_f64.iter().map(|&v| v as f32).collect();
+        let g2_f32: Vec<f32> = g2_recon_f64.iter().map(|&v| v as f32).collect();
+        let exact_det = out.run1[4] == out.run2[4] && out.run1[5] == out.run2[5];
+        let mut r = evaluate_output_contract(
+            "laminar_quant_nvfp4_to_absvq8d256",
+            "rows4_k512_g256_sqnr",
+            VerifyInputSuite::NormalRandom,
+            &backend,
+            OutputElemFormat::F32,
+            &ref_recon,
+            &f32_slice_to_bytes(&g1_f32),
+            &f32_slice_to_bytes(&g2_f32),
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 0.45,
+                max_rel_l2_err: 5e-2,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        );
+        if !exact_det {
+            r.deterministic = false;
+            r.passed = false;
+            r.failure_reason = Some("nondeterministic absvq8d256 quant output".to_owned());
+        } else if sqnr_gpu < 9.5 || (sqnr_gpu - sqnr_ref).abs() > 0.25 {
+            r.passed = false;
+            r.failure_reason = Some(format!(
+                "AbsVQ-8D-256 SQNR check failed: gpu={sqnr_gpu:.2} dB, ref={sqnr_ref:.2} dB (need >9.5 dB)"
+            ));
+        }
+        results.push(r);
+    }
+
+    // 44. laminar_quant_nvfp4_to_absvq8d16 (H_256 FWHT + GRID=9, CD=2 + SQNR > 6.5 dB, g256)
+    {
+        let (rows, k, rows_per_expert, group_shift) = (4usize, 512usize, 2usize, 8usize);
+        let n_chunks = k / 256;
+        let row_scales = k >> group_shift;
+        let src_bf16 = synth_bf16(rows * k, TestInputSuite::NormalRandom, 6237);
+        let (w_q, w_s) = ref_quant_pack_nvfp4_b16_bf16(&src_bf16, rows, k);
+        let gs2 = vec![1.0_f32, 0.9_f32];
+        let cb_u8 = ABSVQ_8D16_CB.to_vec();
+        let (ref_codes, ref_scales) = ref_quant_nvfp4_to_absvq8d16(
+            &w_q,
+            &w_s,
+            &gs2,
+            &cb_u8,
+            rows,
+            k,
+            rows_per_expert,
+            group_shift as u32,
+        );
+        let ref_recon =
+            ref_dequant_absvq8d16_f64(&ref_codes, &ref_scales, &cb_u8, rows, k, group_shift as u32);
+        let mut orig_nvfp4 = Vec::with_capacity(rows * k);
+        for r in 0..rows {
+            let gs = f64::from(gs2[r / rows_per_expert]);
+            for b in 0..(k / 16) {
+                orig_nvfp4.extend_from_slice(&dequant_nvfp4_block16(
+                    &w_q[r * (k / 2) + b * 8..r * (k / 2) + (b + 1) * 8],
+                    w_s[r * (k / 16) + b],
+                    gs,
+                ));
+            }
+        }
+        let bufs = vec![
+            GuardedBufArg::input_u8(w_q),
+            GuardedBufArg::input_u8(w_s),
+            GuardedBufArg::input_f32(&gs2),
+            GuardedBufArg::input_u8(cb_u8.clone()),
+            GuardedBufArg::output_u8(rows * n_chunks * 48),
+            GuardedBufArg::output_u8(rows * row_scales * 2),
+        ];
+        let steps = vec![DispatchStep {
+            symbol: "laminar_quant_nvfp4_to_absvq8d16",
+            buf_indices: vec![0, 1, 2, 3, 4, 5],
+            scalars: vec![
+                ScalarArg::U32(rows as u32),
+                ScalarArg::U32(k as u32),
+                ScalarArg::U32(rows_per_expert as u32),
+                ScalarArg::U32(group_shift as u32),
+            ],
+            grid: [((rows * n_chunks) as u32).div_ceil(4), 1, 1],
+            block: [128, 1, 1],
+        }];
+        let out = exec.run_guarded_twice(&bufs, &steps, guard)?;
+        let g1_scales = bytes_to_u16_vec(&out.run1[5]);
+        let g2_scales = bytes_to_u16_vec(&out.run2[5]);
+        let g1_recon_f64 = ref_dequant_absvq8d16_f64(
+            &out.run1[4],
+            &g1_scales,
+            &cb_u8,
+            rows,
+            k,
+            group_shift as u32,
+        );
+        let g2_recon_f64 = ref_dequant_absvq8d16_f64(
+            &out.run2[4],
+            &g2_scales,
+            &cb_u8,
+            rows,
+            k,
+            group_shift as u32,
+        );
+        let sqnr_gpu = compute_sqnr_db(&orig_nvfp4, &g1_recon_f64);
+        let sqnr_ref = compute_sqnr_db(&orig_nvfp4, &ref_recon);
+        let g1_f32: Vec<f32> = g1_recon_f64.iter().map(|&v| v as f32).collect();
+        let g2_f32: Vec<f32> = g2_recon_f64.iter().map(|&v| v as f32).collect();
+        let exact_det = out.run1[4] == out.run2[4] && out.run1[5] == out.run2[5];
+        let mut r = evaluate_output_contract(
+            "laminar_quant_nvfp4_to_absvq8d16",
+            "rows4_k512_g256_sqnr",
+            VerifyInputSuite::NormalRandom,
+            &backend,
+            OutputElemFormat::F32,
+            &ref_recon,
+            &f32_slice_to_bytes(&g1_f32),
+            &f32_slice_to_bytes(&g2_f32),
+            out.guard_corrupted,
+            &VerifyContract {
+                max_abs_err: 0.50,
+                max_rel_l2_err: 5e-2,
+                guard_canary_bytes: guard,
+                ..VerifyContract::default()
+            },
+        );
+        if !exact_det {
+            r.deterministic = false;
+            r.passed = false;
+            r.failure_reason = Some("nondeterministic absvq8d16 quant output".to_owned());
+        } else if sqnr_gpu < 6.5 || (sqnr_gpu - sqnr_ref).abs() > 0.25 {
+            r.passed = false;
+            r.failure_reason = Some(format!(
+                "AbsVQ-8D-16 SQNR check failed: gpu={sqnr_gpu:.2} dB, ref={sqnr_ref:.2} dB (need >6.5 dB)"
             ));
         }
         results.push(r);

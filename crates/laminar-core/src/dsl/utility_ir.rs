@@ -77,6 +77,10 @@ pub enum UtilityOp {
     QuantNvfp4ToAbsvq4d256,
     /// GPU NVFP4 -> AbsVQ-8D-4096 (`80 B / 256w` + `f16` scales) quantizer via `H_256` FWHT + `GRID=9, CD=2` codebook search.
     QuantNvfp4ToAbsvq4096,
+    /// GPU NVFP4 -> AbsVQ-8D-256 (`64 B / 256w` + `f16` scales) quantizer via `H_256` FWHT + `GRID=9, CD=2` codebook search.
+    QuantNvfp4ToAbsvq8d256,
+    /// GPU NVFP4 -> AbsVQ-8D-16 (`48 B / 256w` + `f16` scales) quantizer via `H_256` FWHT + `GRID=9, CD=2` codebook search.
+    QuantNvfp4ToAbsvq8d16,
 }
 
 impl UtilityOp {
@@ -109,6 +113,8 @@ impl UtilityOp {
             Self::GemvInt8RowwiseF32 => "gemv_int8_rowwise_f32",
             Self::QuantNvfp4ToAbsvq4d256 => "quant_nvfp4_to_absvq4d256",
             Self::QuantNvfp4ToAbsvq4096 => "quant_nvfp4_to_absvq4096",
+            Self::QuantNvfp4ToAbsvq8d256 => "quant_nvfp4_to_absvq8d256",
+            Self::QuantNvfp4ToAbsvq8d16 => "quant_nvfp4_to_absvq8d16",
         }
     }
 }
@@ -146,7 +152,9 @@ impl UtilitySpec {
             | UtilityOp::QuantActNvfp4
             | UtilityOp::QuantPackNvfp4B16
             | UtilityOp::QuantNvfp4ToAbsvq4d256
-            | UtilityOp::QuantNvfp4ToAbsvq4096 => QuantEncoding::Nvfp4,
+            | UtilityOp::QuantNvfp4ToAbsvq4096
+            | UtilityOp::QuantNvfp4ToAbsvq8d256
+            | UtilityOp::QuantNvfp4ToAbsvq8d16 => QuantEncoding::Nvfp4,
             UtilityOp::QuantActFp8E4m3 | UtilityOp::GemvFp8 | UtilityOp::GemmFp8B32Ue8m0 => {
                 QuantEncoding::Fp8E4m3
             }
@@ -197,7 +205,9 @@ impl UtilitySpec {
             | UtilityOp::QuantActFp8E4m3
             | UtilityOp::QuantPackNvfp4B16
             | UtilityOp::QuantNvfp4ToAbsvq4d256
-            | UtilityOp::QuantNvfp4ToAbsvq4096 => QuantEncoding::U8,
+            | UtilityOp::QuantNvfp4ToAbsvq4096
+            | UtilityOp::QuantNvfp4ToAbsvq8d256
+            | UtilityOp::QuantNvfp4ToAbsvq8d16 => QuantEncoding::U8,
             UtilityOp::QuantActInt8 => QuantEncoding::Int8,
         }
     }
@@ -471,7 +481,10 @@ impl UtilitySpec {
                 scl("out_mul", QuantEncoding::F32),
                 scl("softcap", QuantEncoding::F32),
             ],
-            UtilityOp::QuantNvfp4ToAbsvq4d256 | UtilityOp::QuantNvfp4ToAbsvq4096 => vec![
+            UtilityOp::QuantNvfp4ToAbsvq4d256
+            | UtilityOp::QuantNvfp4ToAbsvq4096
+            | UtilityOp::QuantNvfp4ToAbsvq8d256
+            | UtilityOp::QuantNvfp4ToAbsvq8d16 => vec![
                 buf("w_q", ArgRole::ReadOnlyWeight, QuantEncoding::U8, true),
                 buf("w_s", ArgRole::ReadOnlyWeight, QuantEncoding::U8, true),
                 buf(
@@ -525,9 +538,11 @@ impl UtilitySpec {
             UtilityOp::GatedStreamInject => 256 * 4,
             UtilityOp::TopkF32I32 => (2048 + 512 + 256 + 16) * 4,
             UtilityOp::QuantNvfp4ToAbsvq4d256 => (256 * 4 + 256) * 4,
+            UtilityOp::QuantNvfp4ToAbsvq4096 => 4096 * 2,
+            UtilityOp::QuantNvfp4ToAbsvq8d256 => 256 * 2,
+            UtilityOp::QuantNvfp4ToAbsvq8d16 => (16 * 8 + 16) * 4,
             UtilityOp::QuantActInt8
             | UtilityOp::QuantPackNvfp4B16
-            | UtilityOp::QuantNvfp4ToAbsvq4096
             | UtilityOp::EmbedWideInit
             | UtilityOp::GemvFp8
             | UtilityOp::LinearInt8Dp4a
@@ -558,6 +573,8 @@ impl UtilitySpec {
                 UtilityOp::GatedStreamInject => 256 * 4,
                 UtilityOp::TopkF32I32 => (2048 + 512 + 256 + 16) * 4,
                 UtilityOp::QuantNvfp4ToAbsvq4d256 => (256 * 4 + 256) * 4,
+                UtilityOp::QuantNvfp4ToAbsvq8d256 => (256 * 8 + 256) * 4,
+                UtilityOp::QuantNvfp4ToAbsvq8d16 => (16 * 8 + 16) * 4,
                 UtilityOp::QuantActInt8
                 | UtilityOp::QuantPackNvfp4B16
                 | UtilityOp::QuantNvfp4ToAbsvq4096
@@ -587,7 +604,9 @@ impl UtilitySpec {
             | UtilityOp::GemmFp8B32Ue8m0
             | UtilityOp::GemvInt8RowwiseF32
             | UtilityOp::QuantNvfp4ToAbsvq4d256
-            | UtilityOp::QuantNvfp4ToAbsvq4096 => 128,
+            | UtilityOp::QuantNvfp4ToAbsvq4096
+            | UtilityOp::QuantNvfp4ToAbsvq8d256
+            | UtilityOp::QuantNvfp4ToAbsvq8d16 => 128,
             _ => 256,
         };
         TileSchedule {
@@ -686,7 +705,9 @@ impl UtilitySpec {
             UtilityOp::GemvFp8
             | UtilityOp::LinearInt8Dp4a
             | UtilityOp::QuantNvfp4ToAbsvq4d256
-            | UtilityOp::QuantNvfp4ToAbsvq4096 => {}
+            | UtilityOp::QuantNvfp4ToAbsvq4096
+            | UtilityOp::QuantNvfp4ToAbsvq8d256
+            | UtilityOp::QuantNvfp4ToAbsvq8d16 => {}
         }
         Ok(())
     }

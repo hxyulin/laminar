@@ -2113,7 +2113,9 @@ fn write_utility_desc_body(out: &mut String, util: &UtilitySpec) {
         UtilityOp::Argmax | UtilityOp::MhcSinkhorn | UtilityOp::TopkF32I32 => QuantEncoding::F32,
         UtilityOp::EmbedQuant
         | UtilityOp::QuantNvfp4ToAbsvq4d256
-        | UtilityOp::QuantNvfp4ToAbsvq4096 => QuantEncoding::Nvfp4,
+        | UtilityOp::QuantNvfp4ToAbsvq4096
+        | UtilityOp::QuantNvfp4ToAbsvq8d256
+        | UtilityOp::QuantNvfp4ToAbsvq8d16 => QuantEncoding::Nvfp4,
         UtilityOp::QuantActNvfp4
         | UtilityOp::QuantActFp8E4m3
         | UtilityOp::QuantActInt8
@@ -2154,7 +2156,9 @@ fn write_utility_desc_body(out: &mut String, util: &UtilitySpec) {
         UtilityOp::QuantActNvfp4
         | UtilityOp::QuantPackNvfp4B16
         | UtilityOp::QuantNvfp4ToAbsvq4d256
-        | UtilityOp::QuantNvfp4ToAbsvq4096 => QuantEncoding::Nvfp4,
+        | UtilityOp::QuantNvfp4ToAbsvq4096
+        | UtilityOp::QuantNvfp4ToAbsvq8d256
+        | UtilityOp::QuantNvfp4ToAbsvq8d16 => QuantEncoding::Nvfp4,
         UtilityOp::QuantActFp8E4m3 => QuantEncoding::Fp8E4m3,
         UtilityOp::QuantActInt8 => QuantEncoding::Int8,
         UtilityOp::EmbedWideInit | UtilityOp::MhcSinkhorn | UtilityOp::GemvInt8RowwiseF32 => {

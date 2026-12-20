@@ -1416,14 +1416,265 @@ pub fn emit_utility_desc_cuda(
             );
             [1, 1, 1]
         }
-        UtilityOp::QuantNvfp4ToAbsvq4096 => {
+        UtilityOp::QuantNvfp4ToAbsvq4096 | UtilityOp::QuantNvfp4ToAbsvq8d256 => {
+            let is_4096 = matches!(spec.op, UtilityOp::QuantNvfp4ToAbsvq4096);
+            let cb_k: u32 = if is_4096 { 4096 } else { 256 };
+            let label = if is_4096 {
+                "AbsVQ-8D-4096"
+            } else {
+                "AbsVQ-8D-256"
+            };
+            let pack_code = if is_4096 {
+                "                     const uint32_t partner_b = __shfl_xor_sync(0xffffffffu, best_idx, 1);\n\
+                     uint8_t* dst_ch = codes_out + chunk_id * 80ull;\n\
+                     if ((lane & 1u) == 0u) {\n\
+                         const uint32_t po = (lane >> 1u) * 3u;\n\
+                         dst_ch[po] = static_cast<uint8_t>(best_idx & 0xffu);\n\
+                         dst_ch[po + 1u] = static_cast<uint8_t>(((best_idx >> 8u) & 0x0fu) | ((partner_b & 0x0fu) << 4u));\n\
+                         dst_ch[po + 2u] = static_cast<uint8_t>((partner_b >> 4u) & 0xffu);\n\
+                     }\n\
+                     dst_ch[48u + lane] = static_cast<uint8_t>(sgn);\n"
+            } else {
+                "                     uint8_t* dst_ch = codes_out + chunk_id * 64ull;\n\
+                     dst_ch[lane * 2u] = static_cast<uint8_t>(best_idx & 0xffu);\n\
+                     dst_ch[lane * 2u + 1u] = static_cast<uint8_t>(sgn);\n"
+            };
             let _ = writeln!(
                 out,
-                "\n// Composable Utility IR (GPU NVFP4 -> AbsVQ-8D-4096 quantizer: H_256 FWHT + GRID=9, CD=2)\n\
+                "\n// Composable Utility IR (GPU NVFP4 -> {label} quantizer: H_256 FWHT + L1 CB + SMEM nhn2 + m16n8k8 FP16 TC + branchless PRMT/IMNMX 9-grid batched GRID=9, CD=2)\n\
                  extern \"C\" __global__ {attrs} void {sym}(\n\
                      {sig}\n\
                  ) {{\n\
+                     __shared__ alignas(4) __half s_nhn2[{cb_k}];\n\
                      const uint32_t tid = threadIdx.x;\n\
+                     const uint2* cb_u2 = reinterpret_cast<const uint2*>(cb_u8);\n\
+                     for (uint32_t i = tid; i < {cb_k}u; i += 128u) {{\n\
+                         const uint2 cv = __ldg(cb_u2 + i);\n\
+                         const float c0 = static_cast<float>(cv.x & 0xffu);\n\
+                         const float c1 = static_cast<float>((cv.x >> 8u) & 0xffu);\n\
+                         const float c2 = static_cast<float>((cv.x >> 16u) & 0xffu);\n\
+                         const float c3 = static_cast<float>(cv.x >> 24u);\n\
+                         const float c4 = static_cast<float>(cv.y & 0xffu);\n\
+                         const float c5 = static_cast<float>((cv.y >> 8u) & 0xffu);\n\
+                         const float c6 = static_cast<float>((cv.y >> 16u) & 0xffu);\n\
+                         const float c7 = static_cast<float>(cv.y >> 24u);\n\
+                         const float n2 = c0 * c0 + c1 * c1 + c2 * c2 + c3 * c3 + c4 * c4 + c5 * c5 + c6 * c6 + c7 * c7;\n\
+                         s_nhn2[i] = __float2half_rn(1.0f - n2 * 0.0001220703125f);\n\
+                     }}\n\
+                     __syncthreads();\n\
+                     const uint32_t warp_id = tid >> 5u;\n\
+                     const uint32_t lane = tid & 31u;\n\
+                     const uint32_t n_chunks_row = k >> 8u;\n\
+                     const uint64_t total_chunks = static_cast<uint64_t>(rows) * static_cast<uint64_t>(n_chunks_row);\n\
+                     const uint64_t chunk_id = static_cast<uint64_t>(blockIdx.x) * 4ull + warp_id;\n\
+                     if (chunk_id >= total_chunks || n_chunks_row == 0u) return;\n\
+                     const uint32_t row = static_cast<uint32_t>(chunk_id / n_chunks_row);\n\
+                     const uint32_t ch = static_cast<uint32_t>(chunk_id % n_chunks_row);\n\
+                     const uint32_t exp_idx = (rows_per_expert > 0u) ? (row / rows_per_expert) : 0u;\n\
+                     const float gs2 = gs2_per_expert[exp_idx];\n\
+                     const uint32_t c0 = (ch << 8u) + (lane << 3u);\n\
+                     const uint32_t b16 = c0 >> 4u;\n\
+                     const float nv_sc = siphon_dsl::e4m3_to_f32(w_s[static_cast<uint64_t>(row) * static_cast<uint64_t>(k >> 4u) + b16]) * gs2;\n\
+                     const uint32_t q4 = *reinterpret_cast<const uint32_t*>(w_q + static_cast<uint64_t>(row) * static_cast<uint64_t>(k >> 1u) + (c0 >> 1u));\n\
+                     const float2 p0 = siphon_dsl::e2m1x2_to_float2(q4 & 0xffu);\n\
+                     const float2 p1 = siphon_dsl::e2m1x2_to_float2((q4 >> 8u) & 0xffu);\n\
+                     const float2 p2 = siphon_dsl::e2m1x2_to_float2((q4 >> 16u) & 0xffu);\n\
+                     const float2 p3 = siphon_dsl::e2m1x2_to_float2(q4 >> 24u);\n\
+                     float v0 = p0.x * nv_sc, v1 = p0.y * nv_sc, v2 = p1.x * nv_sc, v3 = p1.y * nv_sc;\n\
+                     float v4 = p2.x * nv_sc, v5 = p2.y * nv_sc, v6 = p3.x * nv_sc, v7 = p3.y * nv_sc;\n\
+                     {{ float t; t = v0 - v1; v0 = v0 + v1; v1 = t; t = v2 - v3; v2 = v2 + v3; v3 = t; t = v4 - v5; v4 = v4 + v5; v5 = t; t = v6 - v7; v6 = v6 + v7; v7 = t; }}\n\
+                     {{ float a0 = v0, a1 = v1, b0 = v2, b1 = v3; v0 = a0 + b0; v1 = a1 + b1; v2 = a0 - b0; v3 = a1 - b1; }}\n\
+                     {{ float a0 = v4, a1 = v5, b0 = v6, b1 = v7; v4 = a0 + b0; v5 = a1 + b1; v6 = a0 - b0; v7 = a1 - b1; }}\n\
+                     {{ float t; t = v0 - v4; v0 = v0 + v4; v4 = t; t = v1 - v5; v1 = v1 + v5; v5 = t; t = v2 - v6; v2 = v2 + v6; v6 = t; t = v3 - v7; v3 = v3 + v7; v7 = t; }}\n\
+                     #pragma unroll\n\
+                     for (uint32_t bit = 1u; bit <= 16u; bit <<= 1u) {{\n\
+                         const bool lower = ((lane & bit) == 0u);\n\
+                         float o0 = __shfl_xor_sync(0xffffffffu, v0, static_cast<int>(bit)); v0 = lower ? (v0 + o0) : (o0 - v0);\n\
+                         float o1 = __shfl_xor_sync(0xffffffffu, v1, static_cast<int>(bit)); v1 = lower ? (v1 + o1) : (o1 - v1);\n\
+                         float o2 = __shfl_xor_sync(0xffffffffu, v2, static_cast<int>(bit)); v2 = lower ? (v2 + o2) : (o2 - v2);\n\
+                         float o3 = __shfl_xor_sync(0xffffffffu, v3, static_cast<int>(bit)); v3 = lower ? (v3 + o3) : (o3 - v3);\n\
+                         float o4 = __shfl_xor_sync(0xffffffffu, v4, static_cast<int>(bit)); v4 = lower ? (v4 + o4) : (o4 - v4);\n\
+                         float o5 = __shfl_xor_sync(0xffffffffu, v5, static_cast<int>(bit)); v5 = lower ? (v5 + o5) : (o5 - v5);\n\
+                         float o6 = __shfl_xor_sync(0xffffffffu, v6, static_cast<int>(bit)); v6 = lower ? (v6 + o6) : (o6 - v6);\n\
+                         float o7 = __shfl_xor_sync(0xffffffffu, v7, static_cast<int>(bit)); v7 = lower ? (v7 + o7) : (o7 - v7);\n\
+                     }}\n\
+                     v0 *= 0.0625f; v1 *= 0.0625f; v2 *= 0.0625f; v3 *= 0.0625f;\n\
+                     v4 *= 0.0625f; v5 *= 0.0625f; v6 *= 0.0625f; v7 *= 0.0625f;\n\
+                     const uint32_t sgn = ((v0 < 0.0f) ? 1u : 0u) | ((v1 < 0.0f) ? 2u : 0u) | ((v2 < 0.0f) ? 4u : 0u) | ((v3 < 0.0f) ? 8u : 0u)\n\
+                         | ((v4 < 0.0f) ? 16u : 0u) | ((v5 < 0.0f) ? 32u : 0u) | ((v6 < 0.0f) ? 64u : 0u) | ((v7 < 0.0f) ? 128u : 0u);\n\
+                     const float a0 = fabsf(v0), a1 = fabsf(v1), a2 = fabsf(v2), a3 = fabsf(v3);\n\
+                     const float a4 = fabsf(v4), a5 = fabsf(v5), a6 = fabsf(v6), a7 = fabsf(v7);\n\
+                     const uint32_t group_lanes = 1u << (group_shift - 3u);\n\
+                     float g_ss = a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3 + a4 * a4 + a5 * a5 + a6 * a6 + a7 * a7;\n\
+                     for (uint32_t off = 1u; off < group_lanes; off <<= 1u) g_ss += __shfl_xor_sync(0xffffffffu, g_ss, static_cast<int>(off));\n\
+                     const float rms = fmaxf(sqrtf(g_ss / static_cast<float>(1u << group_shift)), 1e-8f);\n\
+                     const float inv_rms = 1.0f / rms;\n\
+                     const __half2 h01_t = __floats2half2_rn(a0 * inv_rms, a1 * inv_rms);\n\
+                     const __half2 h23_t = __floats2half2_rn(a2 * inv_rms, a3 * inv_rms);\n\
+                     const __half2 h45_t = __floats2half2_rn(a4 * inv_rms, a5 * inv_rms);\n\
+                     const __half2 h67_t = __floats2half2_rn(a6 * inv_rms, a7 * inv_rms);\n\
+                     const uint32_t my_h01 = *reinterpret_cast<const uint32_t*>(&h01_t);\n\
+                     const uint32_t my_h23 = *reinterpret_cast<const uint32_t*>(&h23_t);\n\
+                     const uint32_t my_h45 = *reinterpret_cast<const uint32_t*>(&h45_t);\n\
+                     const uint32_t my_h67 = *reinterpret_cast<const uint32_t*>(&h67_t);\n\
+                     const uint32_t gid = lane >> 2u;\n\
+                     const uint32_t tig = lane & 3u;\n\
+                     static constexpr float kInvGrid9[9] = {{1.0f / 0.82f, 1.0f / 0.88f, 1.0f / 0.93f, 1.0f / 0.97f, 1.0f, 1.0f / 1.03f, 1.0f / 1.07f, 1.0f / 1.13f, 1.0f / 1.20f}};\n\
+                     float my_alpha[9];\n\
+                     #pragma unroll\n\
+                     for (int g = 0; g < 9; ++g) my_alpha[g] = kInvGrid9[g];\n\
+                     const uint16_t* cb_u16 = reinterpret_cast<const uint16_t*>(cb_u8);\n\
+                     const __half2* s_nhn2_h2 = reinterpret_cast<const __half2*>(s_nhn2);\n\
+                     const uint32_t c16_u32 = 0x4C004C00u;\n\
+                     const __half2 c16_h2 = *reinterpret_cast<const __half2*>(&c16_u32);\n\
+                     uint32_t best_idx = 0u;\n\
+                     __half best_sh = __float2half_rn(rms);\n\
+                     float best_err = 3.402823466e38f;\n\
+                     for (int cd = 0; cd < 2; ++cd) {{\n\
+                         uint32_t my_idx[9];\n\
+                         #pragma unroll\n\
+                         for (int g = 0; g < 9; ++g) my_idx[g] = 0u;\n\
+                         for (uint32_t half = 0u; half < 2u; ++half) {{\n\
+                             const uint32_t src_r0 = (half << 4u) + gid;\n\
+                             const uint32_t src_r1 = src_r0 + 8u;\n\
+                             const uint32_t r0_p0 = __shfl_sync(0xffffffffu, my_h01, static_cast<int>(src_r0));\n\
+                             const uint32_t r0_p1 = __shfl_sync(0xffffffffu, my_h23, static_cast<int>(src_r0));\n\
+                             const uint32_t r0_p2 = __shfl_sync(0xffffffffu, my_h45, static_cast<int>(src_r0));\n\
+                             const uint32_t r0_p3 = __shfl_sync(0xffffffffu, my_h67, static_cast<int>(src_r0));\n\
+                             const uint32_t a_r0 = (tig == 0u) ? r0_p0 : ((tig == 1u) ? r0_p1 : ((tig == 2u) ? r0_p2 : r0_p3));\n\
+                             const uint32_t r1_p0 = __shfl_sync(0xffffffffu, my_h01, static_cast<int>(src_r1));\n\
+                             const uint32_t r1_p1 = __shfl_sync(0xffffffffu, my_h23, static_cast<int>(src_r1));\n\
+                             const uint32_t r1_p2 = __shfl_sync(0xffffffffu, my_h45, static_cast<int>(src_r1));\n\
+                             const uint32_t r1_p3 = __shfl_sync(0xffffffffu, my_h67, static_cast<int>(src_r1));\n\
+                             const uint32_t a_r1 = (tig == 0u) ? r1_p0 : ((tig == 1u) ? r1_p1 : ((tig == 2u) ? r1_p2 : r1_p3));\n\
+                             __half2 inv0_h2[9], inv1_h2[9];\n\
+                             int32_t bk_r0[9], bk_r1[9];\n\
+                             #pragma unroll\n\
+                             for (int g = 0; g < 9; ++g) {{\n\
+                                 inv0_h2[g] = __half2half2(__float2half_rn(__shfl_sync(0xffffffffu, my_alpha[g], static_cast<int>(src_r0))));\n\
+                                 inv1_h2[g] = __half2half2(__float2half_rn(__shfl_sync(0xffffffffu, my_alpha[g], static_cast<int>(src_r1))));\n\
+                                 bk_r0[g] = static_cast<int32_t>(0x80000000u);\n\
+                                 bk_r1[g] = static_cast<int32_t>(0x80000000u);\n\
+                             }}\n\
+                             for (uint32_t k_base = 0u; k_base < {cb_k}u; k_base += 16u) {{\n\
+                                 const uint32_t b0_raw = __byte_perm(static_cast<uint32_t>(__ldg(cb_u16 + (k_base + gid) * 4u + tig)), 0x00004C4Cu, 0x5140u);\n\
+                                 const uint32_t b1_raw = __byte_perm(static_cast<uint32_t>(__ldg(cb_u16 + (k_base + 8u + gid) * 4u + tig)), 0x00004C4Cu, 0x5140u);\n\
+                                 const __half2 b0_h2 = __hsub2(*reinterpret_cast<const __half2*>(&b0_raw), c16_h2);\n\
+                                 const __half2 b1_h2 = __hsub2(*reinterpret_cast<const __half2*>(&b1_raw), c16_h2);\n\
+                                 const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&b0_h2);\n\
+                                 const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&b1_h2);\n\
+                                 uint32_t d0_au, d1_au, d0_bu, d1_bu;\n\
+                                 asm volatile(\"mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {{%0, %1}}, {{%2, %3}}, {{%4}}, {{%5, %6}};\" : \"=r\"(d0_au), \"=r\"(d1_au) : \"r\"(a_r0), \"r\"(a_r1), \"r\"(b0), \"r\"(0u), \"r\"(0u));\n\
+                                 asm volatile(\"mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {{%0, %1}}, {{%2, %3}}, {{%4}}, {{%5, %6}};\" : \"=r\"(d0_bu), \"=r\"(d1_bu) : \"r\"(a_r0), \"r\"(a_r1), \"r\"(b1), \"r\"(0u), \"r\"(0u));\n\
+                                 const __half2 d0_a = *reinterpret_cast<const __half2*>(&d0_au);\n\
+                                 const __half2 d1_a = *reinterpret_cast<const __half2*>(&d1_au);\n\
+                                 const __half2 d0_b = *reinterpret_cast<const __half2*>(&d0_bu);\n\
+                                 const __half2 d1_b = *reinterpret_cast<const __half2*>(&d1_bu);\n\
+                                 const __half2 nh01 = s_nhn2_h2[(k_base >> 1u) + tig];\n\
+                                 const __half2 nh23 = s_nhn2_h2[((k_base + 8u) >> 1u) + tig];\n\
+                                 const uint32_t i0_inv = (k_base + (tig << 1u)) ^ 0xffffu;\n\
+                                 const uint32_t i1_inv = (k_base + (tig << 1u) + 1u) ^ 0xffffu;\n\
+                                 const uint32_t i2_inv = (k_base + 8u + (tig << 1u)) ^ 0xffffu;\n\
+                                 const uint32_t i3_inv = (k_base + 9u + (tig << 1u)) ^ 0xffffu;\n\
+                                 #pragma unroll\n\
+                                 for (int g = 0; g < 9; ++g) {{\n\
+                                     const __half2 sc01 = __hfma2(inv0_h2[g], d0_a, nh01);\n\
+                                     const __half2 sc23 = __hfma2(inv0_h2[g], d0_b, nh23);\n\
+                                     const uint32_t sc01_u = *reinterpret_cast<const uint32_t*>(&sc01);\n\
+                                     const uint32_t sc23_u = *reinterpret_cast<const uint32_t*>(&sc23);\n\
+                                     bk_r0[g] = max(bk_r0[g], static_cast<int32_t>(__byte_perm(i0_inv, sc01_u, 0x5410u)));\n\
+                                     bk_r0[g] = max(bk_r0[g], static_cast<int32_t>(__byte_perm(i1_inv, sc01_u, 0x7610u)));\n\
+                                     bk_r0[g] = max(bk_r0[g], static_cast<int32_t>(__byte_perm(i2_inv, sc23_u, 0x5410u)));\n\
+                                     bk_r0[g] = max(bk_r0[g], static_cast<int32_t>(__byte_perm(i3_inv, sc23_u, 0x7610u)));\n\
+                                     const __half2 tc01 = __hfma2(inv1_h2[g], d1_a, nh01);\n\
+                                     const __half2 tc23 = __hfma2(inv1_h2[g], d1_b, nh23);\n\
+                                     const uint32_t tc01_u = *reinterpret_cast<const uint32_t*>(&tc01);\n\
+                                     const uint32_t tc23_u = *reinterpret_cast<const uint32_t*>(&tc23);\n\
+                                     bk_r1[g] = max(bk_r1[g], static_cast<int32_t>(__byte_perm(i0_inv, tc01_u, 0x5410u)));\n\
+                                     bk_r1[g] = max(bk_r1[g], static_cast<int32_t>(__byte_perm(i1_inv, tc01_u, 0x7610u)));\n\
+                                     bk_r1[g] = max(bk_r1[g], static_cast<int32_t>(__byte_perm(i2_inv, tc23_u, 0x5410u)));\n\
+                                     bk_r1[g] = max(bk_r1[g], static_cast<int32_t>(__byte_perm(i3_inv, tc23_u, 0x7610u)));\n\
+                                 }}\n\
+                             }}\n\
+                             const bool in_half = ((lane >> 4u) == half);\n\
+                             const int src_gid_lane = static_cast<int>((lane & 7u) << 2u);\n\
+                             #pragma unroll\n\
+                             for (int g = 0; g < 9; ++g) {{\n\
+                                 int32_t k0 = bk_r0[g];\n\
+                                 int32_t k1 = bk_r1[g];\n\
+                                 k0 = max(k0, __shfl_xor_sync(0xffffffffu, k0, 1));\n\
+                                 k0 = max(k0, __shfl_xor_sync(0xffffffffu, k0, 2));\n\
+                                 k1 = max(k1, __shfl_xor_sync(0xffffffffu, k1, 1));\n\
+                                 k1 = max(k1, __shfl_xor_sync(0xffffffffu, k1, 2));\n\
+                                 uint32_t ri0 = (static_cast<uint32_t>(k0) & 0xffffu) ^ 0xffffu;\n\
+                                 uint32_t ri1 = (static_cast<uint32_t>(k1) & 0xffffu) ^ 0xffffu;\n\
+                                 if (ri0 >= {cb_k}u) ri0 = 0u;\n\
+                                 if (ri1 >= {cb_k}u) ri1 = 0u;\n\
+                                 const uint32_t got0 = __shfl_sync(0xffffffffu, ri0, src_gid_lane);\n\
+                                 const uint32_t got1 = __shfl_sync(0xffffffffu, ri1, src_gid_lane);\n\
+                                 if (in_half) my_idx[g] = ((lane & 8u) == 0u) ? got0 : got1;\n\
+                             }}\n\
+                         }}\n\
+                         #pragma unroll\n\
+                         for (int g = 0; g < 9; ++g) {{\n\
+                             const uint2 cv = __ldg(cb_u2 + my_idx[g]);\n\
+                             const float q0 = static_cast<float>(cv.x & 0xffu), q1 = static_cast<float>((cv.x >> 8u) & 0xffu);\n\
+                             const float q2 = static_cast<float>((cv.x >> 16u) & 0xffu), q3 = static_cast<float>(cv.x >> 24u);\n\
+                             const float q4 = static_cast<float>(cv.y & 0xffu), q5 = static_cast<float>((cv.y >> 8u) & 0xffu);\n\
+                             const float q6 = static_cast<float>((cv.y >> 16u) & 0xffu), q7 = static_cast<float>(cv.y >> 24u);\n\
+                             float num = a0 * q0 + a1 * q1 + a2 * q2 + a3 * q3 + a4 * q4 + a5 * q5 + a6 * q6 + a7 * q7;\n\
+                             float den = q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3 + q4 * q4 + q5 * q5 + q6 * q6 + q7 * q7;\n\
+                             for (uint32_t off = 1u; off < group_lanes; off <<= 1u) {{\n\
+                                 num += __shfl_xor_sync(0xffffffffu, num, static_cast<int>(off));\n\
+                                 den += __shfl_xor_sync(0xffffffffu, den, static_cast<int>(off));\n\
+                             }}\n\
+                             const float opt_s = (den > 1e-12f) ? ((num / den) * 64.0f) : rms;\n\
+                             const float s_new = __half2float(__float2half_rn(opt_s));\n\
+                             if (cd == 0) {{\n\
+                                 my_alpha[g] = (s_new > 1e-12f) ? fminf(rms / s_new, 256.0f) : 0.0f;\n\
+                             }} else {{\n\
+                                 const float s64 = s_new * 0.015625f;\n\
+                                 const float d0 = a0 - q0 * s64, d1 = a1 - q1 * s64, d2 = a2 - q2 * s64, d3 = a3 - q3 * s64;\n\
+                                 const float d4 = a4 - q4 * s64, d5 = a5 - q5 * s64, d6 = a6 - q6 * s64, d7 = a7 - q7 * s64;\n\
+                                 float err = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4 + d5 * d5 + d6 * d6 + d7 * d7;\n\
+                                 for (uint32_t off = 1u; off < group_lanes; off <<= 1u) err += __shfl_xor_sync(0xffffffffu, err, static_cast<int>(off));\n\
+                                 if (err < best_err) {{ best_err = err; best_sh = __float2half_rn(s_new); best_idx = my_idx[g]; }}\n\
+                             }}\n\
+                         }}\n\
+                     }}\n\
+{pack_code}\
+                     if ((lane & (group_lanes - 1u)) == 0u) {{\n\
+                         scales_out[static_cast<uint64_t>(row) * static_cast<uint64_t>(k >> group_shift) + (c0 >> group_shift)] = best_sh;\n\
+                     }}\n\
+                 }}"
+            );
+            [1, 1, 1]
+        }
+        UtilityOp::QuantNvfp4ToAbsvq8d16 => {
+            let _ = writeln!(
+                out,
+                "\n// Composable Utility IR (GPU NVFP4 -> AbsVQ-8D-16 quantizer: H_256 FWHT + SMEM + 9-grid batched GRID=9, CD=2)\n\
+                 extern \"C\" __global__ {attrs} void {sym}(\n\
+                     {sig}\n\
+                 ) {{\n\
+                     __shared__ float s_cb[16][8];\n\
+                     __shared__ float s_hn2[16];\n\
+                     const uint32_t tid = threadIdx.x;\n\
+                     if (tid < 16u) {{\n\
+                         const uint2 cv = *reinterpret_cast<const uint2*>(cb_u8 + tid * 8u);\n\
+                         const float c0 = static_cast<float>(cv.x & 0xffu);\n\
+                         const float c1 = static_cast<float>((cv.x >> 8u) & 0xffu);\n\
+                         const float c2 = static_cast<float>((cv.x >> 16u) & 0xffu);\n\
+                         const float c3 = static_cast<float>(cv.x >> 24u);\n\
+                         const float c4 = static_cast<float>(cv.y & 0xffu);\n\
+                         const float c5 = static_cast<float>((cv.y >> 8u) & 0xffu);\n\
+                         const float c6 = static_cast<float>((cv.y >> 16u) & 0xffu);\n\
+                         const float c7 = static_cast<float>(cv.y >> 24u);\n\
+                         s_cb[tid][0] = c0; s_cb[tid][1] = c1; s_cb[tid][2] = c2; s_cb[tid][3] = c3;\n\
+                         s_cb[tid][4] = c4; s_cb[tid][5] = c5; s_cb[tid][6] = c6; s_cb[tid][7] = c7;\n\
+                         s_hn2[tid] = 0.5f * (c0 * c0 + c1 * c1 + c2 * c2 + c3 * c3 + c4 * c4 + c5 * c5 + c6 * c6 + c7 * c7);\n\
+                     }}\n\
+                     __syncthreads();\n\
                      const uint32_t warp_id = tid >> 5u;\n\
                      const uint32_t lane = tid & 31u;\n\
                      const uint32_t n_chunks_row = k >> 8u;\n\
@@ -1471,7 +1722,11 @@ pub fn emit_utility_desc_cuda(
                      for (uint32_t off = 1u; off < group_lanes; off <<= 1u) g_ss += __shfl_xor_sync(0xffffffffu, g_ss, static_cast<int>(off));\n\
                      const float rms = fmaxf(sqrtf(g_ss / static_cast<float>(1u << group_shift)), 1e-8f);\n\
                      static constexpr float kGrid9[9] = {{0.82f, 0.88f, 0.93f, 0.97f, 1.00f, 1.03f, 1.07f, 1.13f, 1.20f}};\n\
-                     const uint2* cb_u2 = reinterpret_cast<const uint2*>(cb_u8);\n\
+                     float dots[16];\n\
+                     #pragma unroll\n\
+                     for (uint32_t idx = 0u; idx < 16u; ++idx) {{\n\
+                         dots[idx] = fmaf(a7, s_cb[idx][7], fmaf(a6, s_cb[idx][6], fmaf(a5, s_cb[idx][5], fmaf(a4, s_cb[idx][4], fmaf(a3, s_cb[idx][3], fmaf(a2, s_cb[idx][2], fmaf(a1, s_cb[idx][1], a0 * s_cb[idx][0])))))));\n\
+                     }}\n\
                      uint32_t best_idx = 0u;\n\
                      __half best_sh = __float2half_rn(rms);\n\
                      float best_err = 3.402823466e38f;\n\
@@ -1480,31 +1735,16 @@ pub fn emit_utility_desc_cuda(
                          uint32_t ci = 0u;\n\
                          for (int cd = 0; cd < 2; ++cd) {{\n\
                              const float inv_s64 = (s > 1e-12f) ? (64.0f / s) : 0.0f;\n\
-                             const float u0 = a0 * inv_s64, u1 = a1 * inv_s64, u2 = a2 * inv_s64, u3 = a3 * inv_s64;\n\
-                             const float u4 = a4 * inv_s64, u5 = a5 * inv_s64, u6 = a6 * inv_s64, u7 = a7 * inv_s64;\n\
                              float bs = -3.402823466e38f;\n\
                              uint32_t bi = 0u;\n\
-                             for (uint32_t idx = 0u; idx < 4096u; ++idx) {{\n\
-                                 const uint2 cv = __ldg(cb_u2 + idx);\n\
-                                 const float cb0 = static_cast<float>(cv.x & 0xffu);\n\
-                                 const float cb1 = static_cast<float>((cv.x >> 8u) & 0xffu);\n\
-                                 const float cb2 = static_cast<float>((cv.x >> 16u) & 0xffu);\n\
-                                 const float cb3 = static_cast<float>(cv.x >> 24u);\n\
-                                 const float cb4 = static_cast<float>(cv.y & 0xffu);\n\
-                                 const float cb5 = static_cast<float>((cv.y >> 8u) & 0xffu);\n\
-                                 const float cb6 = static_cast<float>((cv.y >> 16u) & 0xffu);\n\
-                                 const float cb7 = static_cast<float>(cv.y >> 24u);\n\
-                                 const float dot = fmaf(u7, cb7, fmaf(u6, cb6, fmaf(u5, cb5, fmaf(u4, cb4, fmaf(u3, cb3, fmaf(u2, cb2, fmaf(u1, cb1, u0 * cb0)))))));\n\
-                                 const float n2 = fmaf(cb7, cb7, fmaf(cb6, cb6, fmaf(cb5, cb5, fmaf(cb4, cb4, fmaf(cb3, cb3, fmaf(cb2, cb2, fmaf(cb1, cb1, cb0 * cb0)))))));\n\
-                                 const float sc = fmaf(-0.5f, n2, dot);\n\
+                             #pragma unroll\n\
+                             for (uint32_t idx = 0u; idx < 16u; ++idx) {{\n\
+                                 const float sc = fmaf(inv_s64, dots[idx], -s_hn2[idx]);\n\
                                  if (sc > bs) {{ bs = sc; bi = idx; }}\n\
                              }}\n\
                              ci = bi;\n\
-                             const uint2 cv = __ldg(cb_u2 + ci);\n\
-                             const float q0 = static_cast<float>(cv.x & 0xffu), q1 = static_cast<float>((cv.x >> 8u) & 0xffu);\n\
-                             const float q2 = static_cast<float>((cv.x >> 16u) & 0xffu), q3 = static_cast<float>(cv.x >> 24u);\n\
-                             const float q4 = static_cast<float>(cv.y & 0xffu), q5 = static_cast<float>((cv.y >> 8u) & 0xffu);\n\
-                             const float q6 = static_cast<float>((cv.y >> 16u) & 0xffu), q7 = static_cast<float>(cv.y >> 24u);\n\
+                             const float q0 = s_cb[ci][0], q1 = s_cb[ci][1], q2 = s_cb[ci][2], q3 = s_cb[ci][3];\n\
+                             const float q4 = s_cb[ci][4], q5 = s_cb[ci][5], q6 = s_cb[ci][6], q7 = s_cb[ci][7];\n\
                              float num = a0 * q0 + a1 * q1 + a2 * q2 + a3 * q3 + a4 * q4 + a5 * q5 + a6 * q6 + a7 * q7;\n\
                              float den = q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3 + q4 * q4 + q5 * q5 + q6 * q6 + q7 * q7;\n\
                              for (uint32_t off = 1u; off < group_lanes; off <<= 1u) {{\n\
@@ -1515,28 +1755,20 @@ pub fn emit_utility_desc_cuda(
                              s = __half2float(__float2half_rn(opt_s));\n\
                          }}\n\
                          const float s64 = s * 0.015625f;\n\
-                         const uint2 cv = __ldg(cb_u2 + ci);\n\
-                         const float d0 = a0 - static_cast<float>(cv.x & 0xffu) * s64;\n\
-                         const float d1 = a1 - static_cast<float>((cv.x >> 8u) & 0xffu) * s64;\n\
-                         const float d2 = a2 - static_cast<float>((cv.x >> 16u) & 0xffu) * s64;\n\
-                         const float d3 = a3 - static_cast<float>(cv.x >> 24u) * s64;\n\
-                         const float d4 = a4 - static_cast<float>(cv.y & 0xffu) * s64;\n\
-                         const float d5 = a5 - static_cast<float>((cv.y >> 8u) & 0xffu) * s64;\n\
-                         const float d6 = a6 - static_cast<float>((cv.y >> 16u) & 0xffu) * s64;\n\
-                         const float d7 = a7 - static_cast<float>(cv.y >> 24u) * s64;\n\
+                         const float d0 = a0 - s_cb[ci][0] * s64, d1 = a1 - s_cb[ci][1] * s64;\n\
+                         const float d2 = a2 - s_cb[ci][2] * s64, d3 = a3 - s_cb[ci][3] * s64;\n\
+                         const float d4 = a4 - s_cb[ci][4] * s64, d5 = a5 - s_cb[ci][5] * s64;\n\
+                         const float d6 = a6 - s_cb[ci][6] * s64, d7 = a7 - s_cb[ci][7] * s64;\n\
                          float err = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4 + d5 * d5 + d6 * d6 + d7 * d7;\n\
                          for (uint32_t off = 1u; off < group_lanes; off <<= 1u) err += __shfl_xor_sync(0xffffffffu, err, static_cast<int>(off));\n\
                          if (err < best_err) {{ best_err = err; best_sh = __float2half_rn(s); best_idx = ci; }}\n\
                      }}\n\
                      const uint32_t partner_b = __shfl_xor_sync(0xffffffffu, best_idx, 1);\n\
-                     uint8_t* dst_ch = codes_out + chunk_id * 80ull;\n\
+                     uint8_t* dst_ch = codes_out + chunk_id * 48ull;\n\
                      if ((lane & 1u) == 0u) {{\n\
-                         const uint32_t po = (lane >> 1u) * 3u;\n\
-                         dst_ch[po] = static_cast<uint8_t>(best_idx & 0xffu);\n\
-                         dst_ch[po + 1u] = static_cast<uint8_t>(((best_idx >> 8u) & 0x0fu) | ((partner_b & 0x0fu) << 4u));\n\
-                         dst_ch[po + 2u] = static_cast<uint8_t>((partner_b >> 4u) & 0xffu);\n\
+                         dst_ch[lane >> 1u] = static_cast<uint8_t>((best_idx & 0x0fu) | ((partner_b & 0x0fu) << 4u));\n\
                      }}\n\
-                     dst_ch[48u + lane] = static_cast<uint8_t>(sgn);\n\
+                     dst_ch[16u + lane] = static_cast<uint8_t>(sgn);\n\
                      if ((lane & (group_lanes - 1u)) == 0u) {{\n\
                          scales_out[static_cast<uint64_t>(row) * static_cast<uint64_t>(k >> group_shift) + (c0 >> group_shift)] = best_sh;\n\
                      }}\n\

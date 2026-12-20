@@ -5563,6 +5563,282 @@ pub fn ref_dequant_absvq4096_f64(
     out
 }
 
+/// Shared FP64 reference encoder for 8D AbsVQ (`K = 256` -> `64 B/chunk`, `K = 16` -> `48 B/chunk`).
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Matches the exact ABI and full GRID=9 CD=2 reference algorithm of laminar_quant_nvfp4_to_absvq8d{256,16}."
+)]
+fn ref_quant_nvfp4_to_absvq8d_small(
+    w_q: &[u8],
+    w_s: &[u8],
+    gs2_per_expert: &[f32],
+    cb_u8: &[u8],
+    rows: usize,
+    k: usize,
+    rows_per_expert: usize,
+    group_shift: u32,
+    cb_k: usize,
+) -> (Vec<u8>, Vec<u16>) {
+    assert_eq!(k % 256, 0);
+    assert!(cb_k == 256 || cb_k == 16);
+    let chunk_bytes = if cb_k == 256 { 64usize } else { 48usize };
+    let n_chunks = k / 256;
+    let group_size = 1usize << group_shift;
+    let n_v8 = group_size / 8;
+    let row_scales = k >> group_shift;
+    let mut cb = vec![[0.0_f64; 8]; cb_k];
+    let mut hn2 = vec![0.0_f64; cb_k];
+    for i in 0..cb_k {
+        let mut s = 0.0_f64;
+        for j in 0..8 {
+            let f = f64::from(cb_u8[i * 8 + j]) / 64.0;
+            cb[i][j] = f;
+            s += f * f;
+        }
+        hn2[i] = 0.5 * s;
+    }
+    let mut codes_out = vec![0u8; rows * n_chunks * chunk_bytes];
+    let mut scales_out = vec![0u16; rows * row_scales];
+    for r in 0..rows {
+        let exp_idx = r.checked_div(rows_per_expert).unwrap_or(0);
+        let gs2 = f64::from(gs2_per_expert[exp_idx]);
+        let mut frow = vec![0.0_f64; k];
+        for b in 0..(k / 16) {
+            let vals = dequant_nvfp4_block16(
+                &w_q[r * (k / 2) + b * 8..r * (k / 2) + (b + 1) * 8],
+                w_s[r * (k / 16) + b],
+                gs2,
+            );
+            frow[b * 16..(b + 1) * 16].copy_from_slice(&vals);
+        }
+        for ch in 0..n_chunks {
+            let mut buf = [0.0_f64; 256];
+            buf.copy_from_slice(&frow[ch * 256..(ch + 1) * 256]);
+            fwht256_in_place_f64(&mut buf);
+            let mut idxs = [0u8; 32];
+            let mut sgns = [0u8; 32];
+            for g in 0..(256 / group_size) {
+                let g0 = g * group_size;
+                let mut g_sgns = [0u8; 32];
+                let mut abs_g = [0.0_f64; 256];
+                let mut ss = 0.0_f64;
+                for v8 in 0..n_v8 {
+                    let mut sg = 0u8;
+                    for j in 0..8 {
+                        let v = buf[g0 + v8 * 8 + j];
+                        if v < 0.0 {
+                            sg |= 1u8 << j;
+                        }
+                        let av = v.abs();
+                        abs_g[v8 * 8 + j] = av;
+                        ss += av * av;
+                    }
+                    g_sgns[v8] = sg;
+                }
+                let rms = (ss / (group_size as f64)).sqrt().max(1e-8);
+                let mut best_idxs = [0u8; 32];
+                let mut cur_idxs = [0u8; 32];
+                let mut best_s = f64_to_f16(rms);
+                let mut best_err = f64::INFINITY;
+                for &mult in &REF_ABSVQ_GRID9 {
+                    let mut s = rms * mult;
+                    for _cd in 0..2 {
+                        let inv_s = if s > 1e-12 { 1.0 / s } else { 0.0 };
+                        let mut num = 0.0_f64;
+                        let mut den = 0.0_f64;
+                        for (v8, idx_slot) in cur_idxs.iter_mut().enumerate().take(n_v8) {
+                            let off = v8 * 8;
+                            let mut bs = f64::NEG_INFINITY;
+                            let mut bi = 0usize;
+                            for idx in 0..cb_k {
+                                let c = &cb[idx];
+                                let mut dot = 0.0_f64;
+                                for j in 0..8 {
+                                    dot += abs_g[off + j] * c[j];
+                                }
+                                let sc = dot * inv_s - hn2[idx];
+                                if sc > bs {
+                                    bs = sc;
+                                    bi = idx;
+                                }
+                            }
+                            *idx_slot = bi as u8;
+                            for j in 0..8 {
+                                num += abs_g[off + j] * cb[bi][j];
+                                den += cb[bi][j] * cb[bi][j];
+                            }
+                        }
+                        let opt_s = if den > 1e-12 { num / den } else { rms };
+                        s = f16_to_f64(f64_to_f16(opt_s));
+                    }
+                    let mut err = 0.0_f64;
+                    for (v8, &cur_bi) in cur_idxs.iter().enumerate().take(n_v8) {
+                        let off = v8 * 8;
+                        let bi = usize::from(cur_bi);
+                        for j in 0..8 {
+                            let d = abs_g[off + j] - cb[bi][j] * s;
+                            err += d * d;
+                        }
+                    }
+                    if err < best_err {
+                        best_err = err;
+                        best_s = f64_to_f16(s);
+                        best_idxs[..n_v8].copy_from_slice(&cur_idxs[..n_v8]);
+                    }
+                }
+                let lane_base = g0 / 8;
+                idxs[lane_base..lane_base + n_v8].copy_from_slice(&best_idxs[..n_v8]);
+                sgns[lane_base..lane_base + n_v8].copy_from_slice(&g_sgns[..n_v8]);
+                scales_out[r * row_scales + ((ch * 256 + g0) >> group_shift)] = best_s;
+            }
+            let ch_out = &mut codes_out
+                [(r * n_chunks + ch) * chunk_bytes..(r * n_chunks + ch + 1) * chunk_bytes];
+            if cb_k == 256 {
+                for ln in 0..32 {
+                    ch_out[ln * 2] = idxs[ln];
+                    ch_out[ln * 2 + 1] = sgns[ln];
+                }
+            } else {
+                for p in 0..16 {
+                    ch_out[p] = (idxs[2 * p] & 0x0F) | ((idxs[2 * p + 1] & 0x0F) << 4);
+                }
+                ch_out[16..48].copy_from_slice(&sgns);
+            }
+        }
+    }
+    (codes_out, scales_out)
+}
+
+/// FP64 reference oracle for `laminar_quant_nvfp4_to_absvq8d256`.
+/// Returns `(codes_out[rows * (k/256) * 64], scales_out[rows * (k >> group_shift)])`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Matches the exact ABI of laminar_quant_nvfp4_to_absvq8d256."
+)]
+#[must_use]
+pub fn ref_quant_nvfp4_to_absvq8d256(
+    w_q: &[u8],
+    w_s: &[u8],
+    gs2_per_expert: &[f32],
+    cb_u8: &[u8],
+    rows: usize,
+    k: usize,
+    rows_per_expert: usize,
+    group_shift: u32,
+) -> (Vec<u8>, Vec<u16>) {
+    ref_quant_nvfp4_to_absvq8d_small(
+        w_q,
+        w_s,
+        gs2_per_expert,
+        cb_u8,
+        rows,
+        k,
+        rows_per_expert,
+        group_shift,
+        256,
+    )
+}
+
+/// FP64 reference oracle for `laminar_quant_nvfp4_to_absvq8d16`.
+/// Returns `(codes_out[rows * (k/256) * 48], scales_out[rows * (k >> group_shift)])`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Matches the exact ABI of laminar_quant_nvfp4_to_absvq8d16."
+)]
+#[must_use]
+pub fn ref_quant_nvfp4_to_absvq8d16(
+    w_q: &[u8],
+    w_s: &[u8],
+    gs2_per_expert: &[f32],
+    cb_u8: &[u8],
+    rows: usize,
+    k: usize,
+    rows_per_expert: usize,
+    group_shift: u32,
+) -> (Vec<u8>, Vec<u16>) {
+    ref_quant_nvfp4_to_absvq8d_small(
+        w_q,
+        w_s,
+        gs2_per_expert,
+        cb_u8,
+        rows,
+        k,
+        rows_per_expert,
+        group_shift,
+        16,
+    )
+}
+
+/// FP64 dequantizer for AbsVQ-8D-256 rows (`64 B/chunk` = `32 x [idx_u8, sgn_u8]`).
+#[must_use]
+pub fn ref_dequant_absvq8d256_f64(
+    codes: &[u8],
+    scales: &[u16],
+    cb_u8: &[u8],
+    rows: usize,
+    k: usize,
+    group_shift: u32,
+) -> Vec<f64> {
+    let n_chunks = k / 256;
+    let row_scales = k >> group_shift;
+    let mut out = vec![0.0_f64; rows * k];
+    for r in 0..rows {
+        for ch in 0..n_chunks {
+            let src = &codes[(r * n_chunks + ch) * 64..(r * n_chunks + ch + 1) * 64];
+            let mut buf = [0.0_f64; 256];
+            for ln in 0..32 {
+                let idx = usize::from(src[ln * 2]);
+                let sgn = src[ln * 2 + 1];
+                let sc = f16_to_f64(scales[r * row_scales + ((ch * 256 + ln * 8) >> group_shift)])
+                    / 64.0;
+                for j in 0..8 {
+                    let m = f64::from(cb_u8[idx * 8 + j]) * sc;
+                    buf[ln * 8 + j] = if ((sgn >> j) & 1) != 0 { -m } else { m };
+                }
+            }
+            fwht256_in_place_f64(&mut buf);
+            out[r * k + ch * 256..r * k + (ch + 1) * 256].copy_from_slice(&buf);
+        }
+    }
+    out
+}
+
+/// FP64 dequantizer for AbsVQ-8D-16 rows (`48 B/chunk` = `16 B` 4-bit nibbles + `32 B` signs).
+#[must_use]
+pub fn ref_dequant_absvq8d16_f64(
+    codes: &[u8],
+    scales: &[u16],
+    cb_u8: &[u8],
+    rows: usize,
+    k: usize,
+    group_shift: u32,
+) -> Vec<f64> {
+    let n_chunks = k / 256;
+    let row_scales = k >> group_shift;
+    let mut out = vec![0.0_f64; rows * k];
+    for r in 0..rows {
+        for ch in 0..n_chunks {
+            let src = &codes[(r * n_chunks + ch) * 48..(r * n_chunks + ch + 1) * 48];
+            let mut buf = [0.0_f64; 256];
+            for ln in 0..32 {
+                let b = src[ln >> 1];
+                let idx = usize::from(if (ln & 1) == 0 { b & 0x0F } else { b >> 4 });
+                let sgn = src[16 + ln];
+                let sc = f16_to_f64(scales[r * row_scales + ((ch * 256 + ln * 8) >> group_shift)])
+                    / 64.0;
+                for j in 0..8 {
+                    let m = f64::from(cb_u8[idx * 8 + j]) * sc;
+                    buf[ln * 8 + j] = if ((sgn >> j) & 1) != 0 { -m } else { m };
+                }
+            }
+            fwht256_in_place_f64(&mut buf);
+            out[r * k + ch * 256..r * k + (ch + 1) * 256].copy_from_slice(&buf);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

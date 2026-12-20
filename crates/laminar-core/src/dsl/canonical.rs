@@ -45,11 +45,13 @@ pub const CANONICAL_FRONTIER_KERNEL_NAMES: &[&str] = &[
     "laminar_quant_pack_nvfp4_b16_bf16",
     "laminar_quant_nvfp4_to_absvq4d256",
     "laminar_quant_nvfp4_to_absvq4096",
+    "laminar_quant_nvfp4_to_absvq8d256",
+    "laminar_quant_nvfp4_to_absvq8d16",
 ];
 
-/// Canonical names of all 105 model-agnostic declarative kernels in `stdlib/core/mod.lam`.
+/// Canonical names of all 107 model-agnostic declarative kernels in `stdlib/core/mod.lam`.
 pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
-    // Elementwise, norms, residuals, and utilities (25)
+    // Elementwise, norms, residuals, and utilities (27)
     "laminar_rmsnorm_bf16",
     "laminar_post_norm_add_rmsnorm_bf16",
     "laminar_layernorm_bf16",
@@ -73,6 +75,8 @@ pub const CANONICAL_CORE_KERNEL_NAMES: &[&str] = &[
     "laminar_quant_pack_nvfp4_b16_bf16",
     "laminar_quant_nvfp4_to_absvq4d256",
     "laminar_quant_nvfp4_to_absvq4096",
+    "laminar_quant_nvfp4_to_absvq8d256",
+    "laminar_quant_nvfp4_to_absvq8d16",
     "laminar_fwht256_bf16_to_f32",
     "laminar_fwht256_bf16",
     // NVFP4 W4A16 GEMV/GEMM/LM-head (10)
@@ -511,6 +515,8 @@ impl CanonicalBundleSpec {
                 selected.insert("laminar_fwht256_bf16");
                 selected.insert("laminar_quant_nvfp4_to_absvq4d256");
                 selected.insert("laminar_quant_nvfp4_to_absvq4096");
+                selected.insert("laminar_quant_nvfp4_to_absvq8d256");
+                selected.insert("laminar_quant_nvfp4_to_absvq8d16");
                 selected.insert("laminar_moe_absvq4d256_gate_up_swiglu");
                 selected.insert("laminar_moe_absvq4d256_w2_combine");
                 selected.insert("laminar_moe_absvq4d256_gate_up_swiglu_csr");
@@ -543,6 +549,8 @@ impl CanonicalBundleSpec {
                 selected.insert("laminar_fwht256_bf16");
                 selected.insert("laminar_quant_nvfp4_to_absvq4d256");
                 selected.insert("laminar_quant_nvfp4_to_absvq4096");
+                selected.insert("laminar_quant_nvfp4_to_absvq8d256");
+                selected.insert("laminar_quant_nvfp4_to_absvq8d16");
                 selected.insert("laminar_moe_router_sigmoid_bias_topk");
                 selected.insert("laminar_moe_router_softmax_topk");
                 selected.insert("laminar_moe_router_group_topk");
