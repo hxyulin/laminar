@@ -1249,6 +1249,22 @@ impl KeypointRefinerL0Session {
         self.run_slot(slot, homographies_3x3, run_nv12)
     }
 
+    /// Re-runs `WarpProjectiveCrop` + `PatchKeypointNet` on the most recently uploaded frame pair
+    /// `(I_t, I_{t-1})` with updated 3×3 inverse homographies, without re-uploading pixels or
+    /// advancing the temporal ping-pong buffer (useful for second-pass fallback warps on missed
+    /// proposals).
+    pub fn re_infer_last_frame(
+        &mut self,
+        homographies_3x3: &[[f32; 9]],
+    ) -> anyhow::Result<KeypointRefinerOutput<'_>> {
+        ensure!(
+            self.stream_has_prev,
+            "re_infer_last_frame called before any frame was uploaded"
+        );
+        let last_slot = 1 - self.stream_next_slot;
+        self.run_slot(last_slot, homographies_3x3, false)
+    }
+
     /// Uploads a frame into the temporal ping-pong buffer without running Stage 2 (useful on
     /// empty frames when no proposals exist so the next frame has an accurate `I_{t-1}`).
     pub fn record_frame_only(&mut self, bgr_curr: &[u8]) -> anyhow::Result<()> {
@@ -4975,6 +4991,8 @@ pub struct UnifiedVisionOutput<'a> {
     pub scores: Vec<f32>,
     /// Inverse affine crop transforms `([inv_s, 0, inv_tx, 0, inv_s, inv_ty], side)` per slot.
     pub inv_transforms: Vec<([f32; 6], f32)>,
+    /// Full row-major 3×3 inverse projective homographies (`patch_px -> src_px`) per slot.
+    pub inv_homographies: Vec<[f32; 9]>,
     /// Subpixel normalized corner coordinates `[active_k][4][2]` in `[0, 1]`.
     pub corners: Vec<[[f32; 2]; 4]>,
     /// Subpixel 2D spatial variance `[active_k][4][2]`.
@@ -6843,6 +6861,21 @@ impl UnifiedVisionL0Session {
         run_router: bool,
         run_nv12: bool,
     ) -> anyhow::Result<UnifiedVisionOutput<'_>> {
+        self.infer_bayer_with_homographies(bayer, priors, &[], run_router, run_nv12)
+    }
+
+    /// Executes the single-submit unified GPU graph on a raw `BayerRG8` frame with optional
+    /// per-prior 3×3 inverse projective homographies (`patch_px -> src_px`) used on tracked
+    /// steady-state frames. Any entry with `None` (or beyond `prior_h_invs.len()`) falls back to
+    /// the standard axis-aligned crop derived from `priors[k]`.
+    pub fn infer_bayer_with_homographies(
+        &mut self,
+        bayer: &[u8],
+        priors: &[[f32; 4]],
+        prior_h_invs: &[Option<[f32; 9]>],
+        run_router: bool,
+        run_nv12: bool,
+    ) -> anyhow::Result<UnifiedVisionOutput<'_>> {
         if run_nv12 {
             ensure!(
                 self.graphs_discovery_nv12.is_some(),
@@ -6851,7 +6884,7 @@ impl UnifiedVisionL0Session {
         }
         let slot = self.upload_bayer_ping_pong(bayer)?;
         let need_router = run_router || priors.is_empty();
-        let active_override = self.prepare_inputs(priors, need_router)?;
+        let active_override = self.prepare_inputs(priors, prior_h_invs, need_router)?;
         let gpu_ns = match (need_router, run_nv12) {
             (true, false) => self.graphs_discovery[slot].replay_timed_gpu_ns()?,
             (true, true) => self
@@ -6879,6 +6912,19 @@ impl UnifiedVisionL0Session {
         run_router: bool,
         dmabuf_slot: usize,
     ) -> anyhow::Result<UnifiedVisionOutput<'_>> {
+        self.infer_bayer_with_homographies_to_dmabuf(bayer, priors, &[], run_router, dmabuf_slot)
+    }
+
+    /// Single-submit unified GPU graph with optional per-prior 3×3 inverse projective
+    /// homographies and zero-copy VA-API `DMA-BUF` NV12 write.
+    pub fn infer_bayer_with_homographies_to_dmabuf(
+        &mut self,
+        bayer: &[u8],
+        priors: &[[f32; 4]],
+        prior_h_invs: &[Option<[f32; 9]>],
+        run_router: bool,
+        dmabuf_slot: usize,
+    ) -> anyhow::Result<UnifiedVisionOutput<'_>> {
         ensure!(
             dmabuf_slot < self.graphs_discovery_dmabuf.len(),
             "DMA-BUF slot {dmabuf_slot} out of range (attached={})",
@@ -6886,12 +6932,34 @@ impl UnifiedVisionL0Session {
         );
         let slot = self.upload_bayer_ping_pong(bayer)?;
         let need_router = run_router || priors.is_empty();
-        let active_override = self.prepare_inputs(priors, need_router)?;
+        let active_override = self.prepare_inputs(priors, prior_h_invs, need_router)?;
         let gpu_ns = if need_router {
             self.graphs_discovery_dmabuf[dmabuf_slot][slot].replay_timed_gpu_ns()?
         } else {
             self.graphs_tracked_dmabuf[dmabuf_slot][slot].replay_timed_gpu_ns()?
         };
+        Ok(self.read_outputs(active_override, false, gpu_ns))
+    }
+
+    /// Re-runs only the tracked Stage-2 graph (`WarpProjectiveCropBayerRg8 → PatchKeypointNet`)
+    /// on the most recently uploaded Bayer frame pair `(I_t, I_{t-1})` with updated priors /
+    /// homographies, without re-uploading pixels, modifying `I_{t-1}`, or rewriting NV12.
+    pub fn re_infer_last_bayer_with_homographies(
+        &mut self,
+        priors: &[[f32; 4]],
+        prior_h_invs: &[Option<[f32; 9]>],
+    ) -> anyhow::Result<UnifiedVisionOutput<'_>> {
+        ensure!(
+            self.stream_has_prev,
+            "re_infer_last_bayer_with_homographies called before any frame was uploaded"
+        );
+        ensure!(
+            !priors.is_empty(),
+            "re_infer_last_bayer_with_homographies requires at least one prior box"
+        );
+        let last_slot = 1 - self.stream_next_slot;
+        let active_override = self.prepare_inputs(priors, prior_h_invs, false)?;
+        let gpu_ns = self.graphs_tracked[last_slot].replay_timed_gpu_ns()?;
         Ok(self.read_outputs(active_override, false, gpu_ns))
     }
 
@@ -6909,6 +6977,7 @@ impl UnifiedVisionL0Session {
     fn prepare_inputs(
         &mut self,
         priors: &[[f32; 4]],
+        prior_h_invs: &[Option<[f32; 9]>],
         need_router: bool,
     ) -> anyhow::Result<Option<usize>> {
         let max_k = self.stats.max_batch;
@@ -6928,14 +6997,18 @@ impl UnifiedVisionL0Session {
             let mut h_flat = vec![0.0_f32; max_k * 18];
             let mut p_flat = vec![0.0_f32; max_k * 5];
             for (k, &[x1, y1, x2, y2]) in priors.iter().take(num_priors).enumerate() {
-                let cx = f32::midpoint(x1, x2);
-                let cy = f32::midpoint(y1, y2);
-                let side = ((x2 - x1).max(y2 - y1) * self.config.crop_scale)
-                    .clamp(self.config.min_crop_side, self.config.max_crop_side);
-                let inv_s = side / p_f;
-                let origin_x = cx - 0.5 * side;
-                let origin_y = cy - 0.5 * side;
-                let h9 = [inv_s, 0.0, origin_x, 0.0, inv_s, origin_y, 0.0, 0.0, 1.0];
+                let h9 = if let Some(custom) = prior_h_invs.get(k).copied().flatten() {
+                    custom
+                } else {
+                    let cx = f32::midpoint(x1, x2);
+                    let cy = f32::midpoint(y1, y2);
+                    let side = ((x2 - x1).max(y2 - y1) * self.config.crop_scale)
+                        .clamp(self.config.min_crop_side, self.config.max_crop_side);
+                    let inv_s = side / p_f;
+                    let origin_x = cx - 0.5 * side;
+                    let origin_y = cy - 0.5 * side;
+                    [inv_s, 0.0, origin_x, 0.0, inv_s, origin_y, 0.0, 0.0, 1.0]
+                };
                 h_flat[k * 18..k * 18 + 9].copy_from_slice(&h9);
                 h_flat[k * 18 + 9..k * 18 + 18].copy_from_slice(&h9);
                 p_flat[k * 5..k * 5 + 5].copy_from_slice(&[
@@ -6977,6 +7050,7 @@ impl UnifiedVisionL0Session {
         let mut boxes = Vec::with_capacity(active_k);
         let mut scores = Vec::with_capacity(active_k);
         let mut inv_transforms = Vec::with_capacity(active_k);
+        let mut inv_homographies = Vec::with_capacity(active_k);
         let mut corners = Vec::with_capacity(active_k);
         let mut var = Vec::with_capacity(active_k);
         let mut sem = Vec::with_capacity(active_k);
@@ -6991,10 +7065,23 @@ impl UnifiedVisionL0Session {
             ]);
             scores.push(props_raw[po + 4]);
             let ho = k * 18;
-            let inv_s = h_raw[ho];
-            let origin_x = h_raw[ho + 2];
-            let origin_y = h_raw[ho + 5];
-            inv_transforms.push(([inv_s, 0.0, origin_x, 0.0, inv_s, origin_y], inv_s * p_f));
+            let h9 = [
+                h_raw[ho],
+                h_raw[ho + 1],
+                h_raw[ho + 2],
+                h_raw[ho + 3],
+                h_raw[ho + 4],
+                h_raw[ho + 5],
+                h_raw[ho + 6],
+                h_raw[ho + 7],
+                h_raw[ho + 8],
+            ];
+            let w_center = (h9[6] * 0.5 * p_f + h9[7] * 0.5 * p_f + h9[8]).abs().max(1e-6);
+            let scale_x = h9[0].hypot(h9[3]) / w_center;
+            let scale_y = h9[1].hypot(h9[4]) / w_center;
+            let side = 0.5 * (scale_x + scale_y) * p_f;
+            inv_transforms.push(([h9[0], h9[1], h9[2], h9[3], h9[4], h9[5]], side));
+            inv_homographies.push(h9);
 
             let co = k * 8;
             corners.push([
@@ -7027,6 +7114,7 @@ impl UnifiedVisionL0Session {
             boxes,
             scores,
             inv_transforms,
+            inv_homographies,
             corners,
             var,
             sem,
