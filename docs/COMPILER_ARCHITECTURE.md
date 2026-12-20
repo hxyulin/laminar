@@ -107,4 +107,3 @@ Defined in `crates/laminar-core/src/dsl/moe_ir.rs` (`MoeQuantDecodeSpec`):
 - **Vulkan GLSL reserved words**: `emit_block_vulkan.rs` escapes GLSL keywords (`input`, `output`, `filter`, `common`, `half`, `short`, `long`) via `glsl_safe_ident` — still avoid using them as `.lam` parameter names if possible.
 - **CUDA `0B` spills**: Test BOTH `sm_120a` AND `sm_89` with `nvcc --cubin -O3 -Xptxas=-v` (`0B` stack, `0B` spill stores/loads). Prototype non-trivial CUDA kernels in `/tmp/laminar_proto_*.cu` on Talos first (~3 s/tweak).
 - **Dynamic test invariants**: Never add hardcoded kernel/contract count assertions (`assert_eq!(len, 120)`); assert set equality (`verified_set == expected`) and `passed_count == total && failed_count == 0`.
-- **Worktree hygiene**: Never edit or stage pre-existing unstaged `crates/laminar-runtime/src/vision_session_l0.rs`.

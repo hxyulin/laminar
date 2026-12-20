@@ -7076,10 +7076,12 @@ impl UnifiedVisionL0Session {
                 h_raw[ho + 7],
                 h_raw[ho + 8],
             ];
-            let w_center = (h9[6] * 0.5 * p_f + h9[7] * 0.5 * p_f + h9[8]).abs().max(1e-6);
+            let w_center = (h9[6] * 0.5 * p_f + h9[7] * 0.5 * p_f + h9[8])
+                .abs()
+                .max(1e-6);
             let scale_x = h9[0].hypot(h9[3]) / w_center;
             let scale_y = h9[1].hypot(h9[4]) / w_center;
-            let side = 0.5 * (scale_x + scale_y) * p_f;
+            let side = f32::midpoint(scale_x, scale_y) * p_f;
             inv_transforms.push(([h9[0], h9[1], h9[2], h9[3], h9[4], h9[5]], side));
             inv_homographies.push(h9);
 
